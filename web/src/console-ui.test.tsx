@@ -870,12 +870,12 @@ describe('工作流图谱可读性', () => {
   ]
 
   it('选择器短标签、阶段中文名与可读依赖', () => {
-    expect(workflowOptionLabel(workflows[0]!)).toContain('#135')
-    expect(workflowOptionLabel(workflows[0]!)).toContain('已完成')
-    expect(workflowOptionLabel(workflows[0]!)).toContain('11/28')
-    expect(workflowOptionLabel(workflows[1]!)).toContain('#134')
-    expect(workflowOptionLabel(workflows[2]!)).toContain('#187')
-    expect(workflowShortTitle(workflows[0]!.request ?? '')).toHaveLength(18)
+    expect(workflowOptionLabel(workflows[0] as WorkflowRecord)).toContain('#135')
+    expect(workflowOptionLabel(workflows[0] as WorkflowRecord)).toContain('已完成')
+    expect(workflowOptionLabel(workflows[0] as WorkflowRecord)).toContain('11/28')
+    expect(workflowOptionLabel(workflows[1] as WorkflowRecord)).toContain('#134')
+    expect(workflowOptionLabel(workflows[2] as WorkflowRecord)).toContain('#187')
+    expect(workflowShortTitle(workflows[0]?.request ?? '')).toHaveLength(18)
     expect(workflowStageLabel('execute')).toBe('开发')
     expect(workflowStageLabel('land')).toBe('交付')
     expect(workflowStageLabel('archive')).toBe('归档')
@@ -904,7 +904,7 @@ describe('工作流图谱可读性', () => {
 
     const detail: WorkflowDetailResponse = {
       projection: 'jstack-managed-v1',
-      workflow: workflows[0]!,
+      workflow: workflows[0] as WorkflowRecord,
       graph: { version: 1, status: 'COMMITTED', plan_digest: 'graph-digest' },
       nodes,
       evidence,
