@@ -1375,11 +1375,13 @@ describe('Keel AntD 三栏工作台 UI 集成', () => {
     expect(screen.getByText('8fa04df')).toBeTruthy()
     expect(screen.getByText('确认环境故障不会占用代码返工次数')).toBeTruthy()
     expect(screen.getByText(/11月28日/)).toBeTruthy()
-    expect(screen.getByText('开始验证 · 第 1 次尝试')).toBeTruthy()
-    // 关键视图不显示纯运行块；只有显式打开进展明细才出现。
+    expect(screen.getAllByText('开始验证 · 第 1 次尝试').length).toBeGreaterThan(0)
+    // 阶段概览不显示纯运行块；切到全部事件并显式打开进展明细才出现。
     expect(screen.queryByText(/3 条进展/)).toBeNull()
     expect(screen.queryByText('第 2 项通过。')).toBeNull()
 
+    fireEvent.click(screen.getByText('全部事件'))
+    expect(screen.getByText('关键事件')).toBeTruthy()
     fireEvent.click(screen.getByText('显示进展明细'))
     expect(screen.getAllByText(/3 条进展/).length).toBeGreaterThan(0)
     expect(screen.getAllByText('第 2 项通过。').length).toBeGreaterThan(0)

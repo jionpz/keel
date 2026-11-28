@@ -745,6 +745,170 @@ body {
   color: var(--keel-ink-3);
 }
 
+.keel-stage-day {
+  margin: 0 0 8px 2px;
+  color: var(--keel-ink-3);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.keel-stage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.keel-stage-card {
+  overflow: hidden;
+  border: 1px solid var(--keel-border);
+  border-left: 3px solid var(--keel-ink-3);
+  border-radius: 10px;
+  background: var(--keel-surface);
+}
+
+.keel-stage-card.success {
+  border-left-color: var(--keel-emerald);
+}
+
+.keel-stage-card.failed {
+  border-left-color: var(--keel-red);
+}
+
+.keel-stage-card.rework {
+  border-left-color: var(--keel-amber);
+}
+
+.keel-stage-card.running {
+  border-left-color: var(--keel-emerald);
+}
+
+.keel-stage-head {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 13px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.keel-stage-head:hover {
+  background: var(--keel-surface-subtle);
+}
+
+.keel-stage-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  font-size: 15px;
+}
+
+.keel-stage-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.keel-stage-title-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.keel-stage-title {
+  flex: 0 0 auto;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--keel-ink);
+  white-space: nowrap;
+}
+
+.keel-stage-status {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.keel-stage-status.success {
+  background: var(--keel-emerald-wash);
+  color: var(--keel-emerald-ink);
+}
+
+.keel-stage-status.failed {
+  background: var(--keel-red-wash);
+  color: var(--keel-red);
+}
+
+.keel-stage-status.rework {
+  background: var(--keel-amber-wash);
+  color: var(--keel-amber);
+}
+
+.keel-stage-status.running {
+  background: var(--keel-emerald-wash);
+  color: var(--keel-emerald-ink);
+}
+
+.keel-stage-status.info {
+  background: var(--keel-surface-subtle);
+  color: var(--keel-ink-3);
+}
+
+.keel-stage-attempts {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--keel-ink-3);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.keel-stage-highlights {
+  overflow: hidden;
+  color: var(--keel-ink-2);
+  font-size: 12px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.keel-stage-aside {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.keel-stage-range {
+  color: var(--keel-ink-3);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.keel-stage-toggle {
+  color: var(--keel-emerald);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.keel-stage-body {
+  padding: 10px 12px 2px;
+  border-top: 1px solid var(--keel-border-soft);
+}
+
 .keel-feed {
   display: flex;
   flex-direction: column;
