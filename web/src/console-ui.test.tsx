@@ -15,6 +15,13 @@ import {
   groupTimelineByDay,
 } from './utils/detailViewModel.js'
 import {
+  overviewPeriodLabel,
+  periodCardTitle,
+  periodTrendTitle,
+  type StatsDay,
+  sliceStatsForPeriod,
+} from './utils/overviewStats.js'
+import {
   groupByRepo,
   groupWorkItems,
   projectGroupOf,
@@ -47,6 +54,7 @@ beforeAll(() => {
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  window.location.hash = ''
 })
 
 function makeDoneTicket(withPr: boolean): TicketDetailResponse {
@@ -548,6 +556,133 @@ describe('状态三段式与终态语义', () => {
     expect(vm.inspector.currentActionText).not.toContain('CANCELLED:')
     expect(vm.steps.some((step) => step.status === 'active')).toBe(false)
     expect(vm.steps.find((step) => step.key === 'tickets')?.status).toBe('failed')
+  })
+})
+
+function makeStatsDays(): StatsDay[] {
+  return Array.from({ length: 14 }, (_, i) => ({
+    date: `2026-11-${String(15 + i).padStart(2, '0')}`,
+    runs: i + 1,
+    runs_ok: i + 1,
+    runs_failed: 0,
+    cost_usd: '0.10',
+    tasks_done: i % 2 === 0 ? 1 : 0,
+    tasks_failed: 0,
+    issues_solved: 0,
+  }))
+}
+
+describe('总览周期口径', () => {
+  const days = makeStatsDays()
+
+  it('四个周期切片与标题保持一致', () => {
+    expect(sliceStatsForPeriod(days, '14d').runs).toBe(105)
+    expect(sliceStatsForPeriod(days, '7d').runs).toBe(77)
+    expect(sliceStatsForPeriod(days, 'today').runs).toBe(14)
+    expect(sliceStatsForPeriod(days, 'yesterday').runs).toBe(13)
+    expect(periodCardTitle('runs', '14d')).toBe('近 14 天旧版任务执行轮次')
+    expect(periodCardTitle('done', 'yesterday')).toBe('昨日完成任务')
+    expect(periodTrendTitle('today')).toBe('今日执行趋势')
+    expect(overviewPeriodLabel('7d')).toBe('近 7 天')
+  })
+
+  it('App 切换周期时卡片标题、数值与图表标题同步', async () => {
+    window.location.hash = '#mode=overview'
+    const metaTag = document.createElement('meta')
+    metaTag.name = 'keel-console-token'
+    metaTag.content = 'ui-test-token'
+    document.head.appendChild(metaTag)
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: {},
+          managedStageLabels: {},
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: [],
+          repos: [
+            {
+              id: 'r1',
+              provider: 'github',
+              repo: 'https://github.com/jionpz/keel.git',
+              default_branch: 'main',
+            },
+          ],
+        })
+      }
+      if (url === '/api/workflows') {
+        return okJson({
+          workflows: [
+            {
+              id: 'wf-overview',
+              repo: 'https://github.com/jionpz/keel.git',
+              repo_provider: 'github',
+              status: 'DONE',
+              node_count: 1,
+              run_count: 1,
+              tickets: [
+                {
+                  node_key: 'overview',
+                  ticket_task_id: 't-overview',
+                  ticket_id: 'keel-185',
+                  external_issue: 'jionpz/keel#185',
+                  ticket_title: '总览周期口径',
+                  ticket_status: 'DONE',
+                  current_stage: 'land',
+                },
+              ],
+            },
+          ],
+        })
+      }
+      if (url === '/api/stats') {
+        return okJson({
+          days,
+          totals: { tasks: 14, tasks_done: 7, runs: 105, cost_usd: '1.40' },
+          generated_at: '2026-11-28T10:00:00Z',
+        })
+      }
+      return okJson({})
+    })
+
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByText('运行总览')).toBeTruthy()
+    })
+    expect(screen.getByText(/近 14 天旧版任务执行轮次/)).toBeTruthy()
+    expect(screen.getByText('105')).toBeTruthy()
+    expect(screen.getByText('近 14 天执行趋势')).toBeTruthy()
+
+    fireEvent.click(screen.getByText('昨天'))
+    await waitFor(() => {
+      expect(screen.getByText(/昨日旧版任务执行轮次/)).toBeTruthy()
+    })
+    expect(screen.getByText('13')).toBeTruthy()
+    expect(screen.getByText('昨日执行趋势')).toBeTruthy()
+
+    fireEvent.click(screen.getByText('近 7 天'))
+    await waitFor(() => {
+      expect(screen.getByText(/近 7 天旧版任务执行轮次/)).toBeTruthy()
+    })
+    expect(screen.getByText('77')).toBeTruthy()
+    expect(screen.getByText('近 7 天执行趋势')).toBeTruthy()
+    expect(screen.getByText(/累计 1 项/)).toBeTruthy()
+    metaTag.remove()
   })
 })
 

@@ -1,8 +1,16 @@
-import { ArrowRightOutlined, WarningOutlined } from '@ant-design/icons'
-import { Alert, Card, Col, Empty, Row, Segmented, Statistic, Table, Tag } from 'antd'
+import { ArrowRightOutlined, QuestionCircleOutlined, WarningOutlined } from '@ant-design/icons'
+import { Alert, Card, Col, Empty, Row, Segmented, Statistic, Table, Tag, Tooltip } from 'antd'
 import { useMemo, useState } from 'react'
 import type { ConsoleMeta, ProjectGroup, StatsResponse, WorkItem } from '../types.js'
 import { fmtCost, fmtListTime } from '../utils/format.js'
+import {
+  OVERVIEW_PERIOD_OPTIONS,
+  type OverviewPeriod,
+  overviewPeriodLabel,
+  periodCardTitle,
+  periodTrendTitle,
+  sliceStatsForPeriod,
+} from '../utils/overviewStats.js'
 import { isTerminalWorkItem, recordNeedsHuman, statusDisplayLabel } from '../utils/workItems.js'
 
 interface OverviewViewProps {
@@ -24,42 +32,19 @@ export function OverviewView({
   onSelectItem,
   onSelectProject,
 }: OverviewViewProps) {
-  const [period, setPeriod] = useState<'yesterday' | 'today' | '7d' | '14d'>('yesterday')
+  const [period, setPeriod] = useState<OverviewPeriod>('14d')
 
   const activeItems = useMemo(
     () => items.filter((it) => !isTerminalWorkItem(it)).slice(0, 12),
     [items],
   )
 
-  const periodStats = useMemo(() => {
-    const days = stats?.days ?? []
-    if (days.length === 0) {
-      return { runs: 0, ok: 0, failed: 0, done: 0, cost: 0 }
-    }
-    const slice =
-      period === 'today'
-        ? days.slice(-1)
-        : period === 'yesterday'
-          ? days.slice(-2, -1)
-          : period === '7d'
-            ? days.slice(-7)
-            : days
-    return slice.reduce(
-      (acc, d) => ({
-        runs: acc.runs + Number(d.runs || 0),
-        ok: acc.ok + Number(d.runs_ok || 0),
-        failed: acc.failed + Number(d.runs_failed || 0),
-        done: acc.done + Number(d.tasks_done || 0),
-        cost: acc.cost + (Number(d.cost_usd || 0) || 0),
-      }),
-      { runs: 0, ok: 0, failed: 0, done: 0, cost: 0 },
-    )
-  }, [stats, period])
+  const periodStats = useMemo(() => sliceStatsForPeriod(stats?.days ?? [], period), [stats, period])
 
-  const maxRuns = useMemo(() => {
-    const days = stats?.days ?? []
-    return Math.max(1, ...days.map((d) => Number(d.runs || 0)))
-  }, [stats])
+  const maxRuns = useMemo(
+    () => Math.max(1, ...periodStats.days.map((d) => Number(d.runs || 0))),
+    [periodStats.days],
+  )
 
   return (
     <div className="keel-page-scroll">
@@ -78,18 +63,13 @@ export function OverviewView({
               运行总览
             </h1>
             <div style={{ color: 'var(--keel-ink-3)', fontSize: 13, marginTop: 4 }}>
-              全项目工作项实时进展与近 14 天执行统计
+              全项目工作项实时进展与{overviewPeriodLabel(period)}执行统计
             </div>
           </div>
           <Segmented
             value={period}
-            onChange={(v) => setPeriod(v as typeof period)}
-            options={[
-              { label: '昨天', value: 'yesterday' },
-              { label: '今天', value: 'today' },
-              { label: '近 7 天', value: '7d' },
-              { label: '近 14 天', value: '14d' },
-            ]}
+            onChange={(v) => setPeriod(v as OverviewPeriod)}
+            options={[...OVERVIEW_PERIOD_OPTIONS]}
           />
         </div>
 
@@ -105,44 +85,63 @@ export function OverviewView({
         <Row gutter={[16, 16]}>
           <Col xs={12} md={6}>
             <Card size="small">
-              <Statistic title="执行轮次（旧版 Run）" value={periodStats.runs} />
+              <Statistic
+                title={
+                  <span>
+                    {periodCardTitle('runs', period)}{' '}
+                    <Tooltip title="仅统计旧版任务的 Run 次数，与 Managed Ticket 的阶段执行分开。">
+                      <QuestionCircleOutlined style={{ color: 'var(--keel-ink-3)' }} />
+                    </Tooltip>
+                  </span>
+                }
+                value={periodStats.runs}
+              />
             </Card>
           </Col>
           <Col xs={12} md={6}>
             <Card size="small">
-              <Statistic title="成功 / 失败" value={`${periodStats.ok} / ${periodStats.failed}`} />
+              <Statistic
+                title={periodCardTitle('success', period)}
+                value={`${periodStats.ok} / ${periodStats.failed}`}
+              />
             </Card>
           </Col>
           <Col xs={12} md={6}>
             <Card size="small">
-              <Statistic title="完成任务" value={periodStats.done} />
+              <Statistic title={periodCardTitle('done', period)} value={periodStats.done} />
             </Card>
           </Col>
           <Col xs={12} md={6}>
             <Card size="small">
-              <Statistic title="累计成本" value={fmtCost(periodStats.cost)} />
+              <Statistic
+                title={periodCardTitle('cost', period)}
+                value={fmtCost(periodStats.cost)}
+              />
             </Card>
           </Col>
         </Row>
 
-        {stats && stats.days.length > 0 && (
-          <Card size="small" title="近 14 天执行趋势">
+        {periodStats.days.length > 0 && (
+          <Card size="small" title={periodTrendTitle(period)}>
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: `repeat(${stats.days.length}, minmax(0, 1fr))`,
+                gridTemplateColumns: `repeat(${periodStats.days.length}, minmax(0, 1fr))`,
                 gap: 6,
                 alignItems: 'end',
                 height: 110,
                 paddingTop: 12,
+                paddingBottom: 6,
+                borderBottom: '1px solid var(--keel-border-soft)',
               }}
             >
-              {stats.days.map((d) => {
-                const h = Math.max(4, Math.round((Number(d.runs || 0) / maxRuns) * 80))
+              {periodStats.days.map((d) => {
+                const runs = Number(d.runs || 0)
+                const h = runs > 0 ? Math.max(6, Math.round((runs / maxRuns) * 80)) : 1
                 return (
                   <div
                     key={d.date}
-                    title={`${d.date}：${d.runs} 次（成功 ${d.runs_ok} / 失败 ${d.runs_failed}）`}
+                    title={`${d.date}：${runs} 次（成功 ${d.runs_ok} / 失败 ${d.runs_failed}）`}
                     style={{
                       display: 'flex',
                       flexDirection: 'column',
@@ -155,12 +154,14 @@ export function OverviewView({
                         width: '100%',
                         maxWidth: 26,
                         height: h,
-                        borderRadius: 4,
+                        borderRadius: runs > 0 ? 4 : 0,
                         background:
-                          d.runs_failed > 0 && d.runs_ok === 0
-                            ? 'var(--keel-red)'
-                            : 'var(--keel-emerald)',
-                        opacity: d.runs === 0 ? 0.18 : 0.88,
+                          runs === 0
+                            ? 'var(--keel-border-soft)'
+                            : d.runs_failed > 0 && d.runs_ok === 0
+                              ? 'var(--keel-red)'
+                              : 'var(--keel-emerald)',
+                        opacity: runs === 0 ? 1 : 0.88,
                       }}
                     />
                     <span
@@ -173,6 +174,11 @@ export function OverviewView({
                 )
               })}
             </div>
+            {periodStats.runs === 0 && (
+              <div style={{ marginTop: 8, fontSize: 12, color: 'var(--keel-ink-3)' }}>
+                {overviewPeriodLabel(period)}暂无执行记录
+              </div>
+            )}
           </Card>
         )}
 
@@ -245,7 +251,7 @@ export function OverviewView({
                     <div style={{ textAlign: 'left', minWidth: 0 }}>
                       <div style={{ fontWeight: 600, color: 'var(--keel-ink)' }}>{p.shortName}</div>
                       <div style={{ fontSize: 12, color: 'var(--keel-ink-3)' }}>
-                        {p.counts.all} 项 · {p.counts.stage} 进行中 · {p.counts.done} 完成
+                        累计 {p.counts.all} 项 · {p.counts.stage} 进行中 · {p.counts.done} 已完成
                       </div>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
