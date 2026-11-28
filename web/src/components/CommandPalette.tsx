@@ -2,8 +2,8 @@ import { BranchesOutlined, FolderOutlined, SearchOutlined } from '@ant-design/ic
 import { Empty, Input, Modal, Tag } from 'antd'
 import { useMemo, useState } from 'react'
 import type { ConsoleMeta, ProjectGroup, WorkflowRecord, WorkItem } from '../types.js'
-import { shortId, shortRepo } from '../utils/format.js'
-import { recordNeedsHuman, statusDisplayLabel } from '../utils/workItems.js'
+import { extractIssueRefNumber, shortId, shortRepo } from '../utils/format.js'
+import { groupWorkItems, recordNeedsHuman, statusDisplayLabel } from '../utils/workItems.js'
 
 interface CommandPaletteProps {
   readonly open: boolean
@@ -32,26 +32,33 @@ export function CommandPalette({
 
   const q = query.trim().toLowerCase()
 
-  const matchedItems = useMemo(() => {
-    if (!q) return items.slice(0, 8)
-    return items
-      .filter((it) => {
+  const groups = useMemo(() => groupWorkItems(items), [items])
+
+  const matchedGroups = useMemo(() => {
+    if (!q) return groups.slice(0, 8)
+    return groups
+      .filter((group) => {
         const hay = [
-          it.title,
-          it.shortRef,
-          it.id,
-          it.repo,
-          it.work_branch ?? '',
-          it.ticket_id ?? '',
-          it.external_issue ?? '',
-          it.status,
+          group.shortRef,
+          group.title,
+          group.repo,
+          group.primary.id,
+          ...group.children.flatMap((it) => [
+            it.title,
+            it.shortRef,
+            it.id,
+            it.work_branch ?? '',
+            it.ticket_id ?? '',
+            it.external_issue ?? '',
+            it.status,
+          ]),
         ]
           .join(' ')
           .toLowerCase()
         return hay.includes(q)
       })
       .slice(0, 12)
-  }, [items, q])
+  }, [groups, q])
 
   const matchedProjects = useMemo(() => {
     if (!q) return projects.slice(0, 4)
@@ -62,14 +69,26 @@ export function CommandPalette({
 
   const matchedWorkflows = useMemo(() => {
     if (!q) return []
+    const groupedIssueKeys = new Set(matchedGroups.map((group) => group.key))
+    const groupedIds = new Set(
+      matchedGroups.flatMap((group) => group.children.map((item) => item.id)),
+    )
     return workflows
       .filter((w) => {
+        if (
+          w.tickets?.some((t) =>
+            groupedIds.has(t.ticket_task_id ?? `${w.id}:${t.ticket_id ?? t.node_key ?? 'node'}`),
+          )
+        )
+          return false
+        const issueRef = extractIssueRefNumber(w.external_issue)
+        if (issueRef && groupedIssueKeys.has(`${w.repo}|${issueRef}`)) return false
         const hay =
           `${w.id} ${w.request ?? ''} ${w.baseline_commit ?? ''} ${w.repo ?? ''}`.toLowerCase()
         return hay.includes(q)
       })
       .slice(0, 5)
-  }, [workflows, q])
+  }, [workflows, q, matchedGroups])
 
   return (
     <Modal
@@ -103,32 +122,38 @@ export function CommandPalette({
           gap: 12,
         }}
       >
-        {matchedItems.length > 0 && (
+        {matchedGroups.length > 0 && (
           <div>
             <div className="keel-side-label" style={{ marginBottom: 4 }}>
-              任务与 Ticket
+              Issue 组
             </div>
-            {matchedItems.map((it) => {
-              const needsHuman = recordNeedsHuman(it)
+            {matchedGroups.map((group) => {
+              const needsHuman = group.children.some(recordNeedsHuman)
+              const primary = group.primary
               return (
                 <button
-                  key={it.id}
+                  key={group.key}
                   type="button"
                   className="keel-issue-item"
                   onClick={() => {
-                    onSelectItem(it)
+                    onSelectItem(primary)
                     onClose()
                   }}
                 >
                   <span className="keel-issue-text">
-                    <strong style={{ marginRight: 6 }}>{it.shortRef}</strong>
-                    {it.title}
+                    <strong style={{ marginRight: 6 }}>{group.shortRef}</strong>
+                    {group.title}
                     <span style={{ color: 'var(--keel-ink-3)', marginLeft: 8, fontSize: 12 }}>
-                      {shortRepo(it.repo)}
+                      {shortRepo(group.repo)}
                     </span>
+                    {group.children.length > 1 ? (
+                      <span style={{ color: 'var(--keel-ink-3)', marginLeft: 8, fontSize: 12 }}>
+                        {group.children.length} 个对象
+                      </span>
+                    ) : null}
                   </span>
                   <Tag color={needsHuman ? 'warning' : 'default'} style={{ margin: 0 }}>
-                    {statusDisplayLabel(it, meta)}
+                    {statusDisplayLabel(primary, meta)}
                   </Tag>
                 </button>
               )
@@ -188,7 +213,7 @@ export function CommandPalette({
           </div>
         )}
 
-        {matchedItems.length === 0 &&
+        {matchedGroups.length === 0 &&
           matchedProjects.length === 0 &&
           matchedWorkflows.length === 0 && (
             <Empty description="没有匹配的任务或项目" image={Empty.PRESENTED_IMAGE_SIMPLE} />

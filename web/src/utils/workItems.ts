@@ -127,6 +127,70 @@ export function workItems(
   return out
 }
 
+const WORK_ITEM_TYPE_RANK: Record<WorkItem['item_type'], number> = {
+  ticket: 0,
+  task: 1,
+  workflow: 2,
+}
+
+export interface WorkItemGroup {
+  readonly key: string
+  readonly repo: string
+  readonly shortRef: string
+  readonly title: string
+  readonly primary: WorkItem
+  readonly children: readonly WorkItem[]
+  readonly updatedAt: string | null
+}
+
+/**
+ * 展示层按 issue 归组：不合并事实，只把同一 repo + issue 短引用的工作项放在一起。
+ * 主对象优先 ticket，其次 task，最后 workflow；组内顺序决定默认打开的对象。
+ */
+export function groupWorkItems(items: readonly WorkItem[]): WorkItemGroup[] {
+  const map = new Map<string, WorkItem[]>()
+  for (const item of items) {
+    const key = `${item.repo}|${item.shortRef}`
+    const bucket = map.get(key)
+    if (bucket) bucket.push(item)
+    else map.set(key, [item])
+  }
+
+  const groups: WorkItemGroup[] = []
+  for (const [key, bucket] of map) {
+    const children = [...bucket].sort((a, b) => {
+      const rank = WORK_ITEM_TYPE_RANK[a.item_type] - WORK_ITEM_TYPE_RANK[b.item_type]
+      if (rank !== 0) return rank
+      const aMs = a.updated_at ? Date.parse(a.updated_at) : 0
+      const bMs = b.updated_at ? Date.parse(b.updated_at) : 0
+      return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0)
+    })
+    const primary = children[0]
+    if (!primary) continue
+    let updatedAt: string | null = null
+    for (const child of children) {
+      updatedAt = laterTimestamp(updatedAt, child.updated_at)
+    }
+    groups.push({
+      key,
+      repo: primary.repo,
+      shortRef: primary.shortRef,
+      title: primary.title,
+      primary,
+      children,
+      updatedAt,
+    })
+  }
+
+  groups.sort((a, b) => {
+    const aMs = a.updatedAt ? Date.parse(a.updatedAt) : 0
+    const bMs = b.updatedAt ? Date.parse(b.updatedAt) : 0
+    return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0)
+  })
+
+  return groups
+}
+
 export function recordNeedsHuman(item: WorkItem): boolean {
   if (item.item_type === 'task') {
     return isLegacyGateStatus(item.status)

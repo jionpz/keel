@@ -1,5 +1,6 @@
 import {
   BranchesOutlined,
+  DownOutlined,
   ExportOutlined,
   GithubOutlined,
   GitlabOutlined,
@@ -7,15 +8,11 @@ import {
   NodeIndexOutlined,
 } from '@ant-design/icons'
 import { Empty, Tag } from 'antd'
+import { useEffect, useMemo, useState } from 'react'
 import type { ConsoleMeta, ProjectGroup, WorkItem } from '../types.js'
 import type { AssociatedPrItem, RelationPill } from '../utils/detailViewModel.js'
-import { repoBrowserUrl, shortRepoTitle } from '../utils/format.js'
-import {
-  isTerminalWorkItem,
-  recordKind,
-  recordNeedsHuman,
-  statusDisplayLabel,
-} from '../utils/workItems.js'
+import { repoBrowserUrl, shortId, shortRepoTitle } from '../utils/format.js'
+import { groupWorkItems, statusDisplayLabel } from '../utils/workItems.js'
 
 interface ProjectSidebarProps {
   readonly project: ProjectGroup | null
@@ -28,13 +25,10 @@ interface ProjectSidebarProps {
   readonly onJumpToTaskId: (taskId: string) => void
 }
 
-function dotClassForItem(item: WorkItem, meta: ConsoleMeta | null): string {
-  if (recordNeedsHuman(item)) return 'waiting'
-  const kind = recordKind(item, meta)
-  if (kind === 'bad') return 'failed'
-  if (kind === 'done') return 'done'
-  if (kind === 'stage') return 'running'
-  return isTerminalWorkItem(item) ? 'done' : 'paused'
+function itemTypeLabel(item: WorkItem): string {
+  if (item.item_type === 'ticket') return 'Ticket'
+  if (item.item_type === 'workflow') return '工作流'
+  return '旧版任务'
 }
 
 export function ProjectSidebar({
@@ -49,6 +43,28 @@ export function ProjectSidebar({
 }: ProjectSidebarProps) {
   const projTitle = project ? shortRepoTitle(project.repo) : '工作台'
   const browserUrl = project ? repoBrowserUrl(project.repo, project.provider) : null
+  const groups = useMemo(() => groupWorkItems(items), [items])
+  const [expandedKeys, setExpandedKeys] = useState<ReadonlySet<string>>(() => new Set())
+
+  useEffect(() => {
+    const activeGroup = groups.find((g) => g.children.some((c) => c.id === activeItemId))
+    if (!activeGroup || activeGroup.primary.id === activeItemId) return
+    setExpandedKeys((prev) => {
+      if (prev.has(activeGroup.key)) return prev
+      const next = new Set(prev)
+      next.add(activeGroup.key)
+      return next
+    })
+  }, [activeItemId, groups])
+
+  const toggleGroup = (key: string) => {
+    setExpandedKeys((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
 
   return (
     <aside className="keel-col-left" aria-label="项目侧栏">
@@ -68,10 +84,12 @@ export function ProjectSidebar({
       <section className="keel-side-section">
         <div className="keel-side-label">
           <span>Issue</span>
-          <span className="tabular">{items.length}</span>
+          <span className="tabular">
+            {groups.length} 个 Issue · {items.length} 个工作项
+          </span>
         </div>
 
-        {items.length === 0 ? (
+        {groups.length === 0 ? (
           <Empty
             description="该项目暂无任务"
             image={Empty.PRESENTED_IMAGE_SIMPLE}
@@ -79,21 +97,66 @@ export function ProjectSidebar({
           />
         ) : (
           <div className="keel-issue-list">
-            {items.map((item) => {
-              const active = item.id === activeItemId
-              const dotCls = dotClassForItem(item, meta)
-              const label = `${item.shortRef} ${item.title}`.trim()
+            {groups.map((group) => {
+              const expanded = expandedKeys.has(group.key)
+              const groupActive = group.children.some((item) => item.id === activeItemId)
+              const primaryStatus = statusDisplayLabel(group.primary, meta)
+              const historyItems = group.children.filter((item) => item.id !== group.primary.id)
               return (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={`keel-issue-item${active ? ' active' : ''}`}
-                  onClick={() => onSelectItem(item)}
-                  title={`${label}（${statusDisplayLabel(item, meta)}）`}
-                >
-                  <span className="keel-issue-text">{label}</span>
-                  <span className={`keel-status-dot ${dotCls}`} />
-                </button>
+                <div className="keel-issue-group" key={group.key}>
+                  <div className={`keel-issue-row${groupActive ? ' active' : ''}`}>
+                    <button
+                      type="button"
+                      className={`keel-issue-item keel-issue-primary${groupActive ? ' active' : ''}`}
+                      onClick={() => onSelectItem(group.primary)}
+                      title={`${group.shortRef} ${group.title}（${primaryStatus}）`}
+                    >
+                      <span className="keel-issue-text">
+                        <strong className="keel-issue-ref">{group.shortRef}</strong> {group.title}
+                      </span>
+                      <span className="keel-issue-status">{primaryStatus}</span>
+                    </button>
+                    {historyItems.length > 0 ? (
+                      <button
+                        type="button"
+                        className="keel-issue-toggle"
+                        aria-expanded={expanded}
+                        aria-label={`${expanded ? '收起' : '展开'} ${group.shortRef} 的 ${historyItems.length} 个历史工作项`}
+                        onClick={() => toggleGroup(group.key)}
+                      >
+                        <DownOutlined
+                          className={`keel-issue-chevron${expanded ? ' expanded' : ''}`}
+                        />
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {expanded ? (
+                    <div className="keel-issue-children">
+                      {historyItems.map((item) => {
+                        const active = item.id === activeItemId
+                        return (
+                          <button
+                            type="button"
+                            key={item.id}
+                            className={`keel-issue-child${active ? ' active' : ''}`}
+                            onClick={() => onSelectItem(item)}
+                            title={`${item.shortRef} ${item.title}（${statusDisplayLabel(item, meta)}）`}
+                          >
+                            <span className={`keel-type-badge ${item.item_type}`}>
+                              {itemTypeLabel(item)}
+                            </span>
+                            <span className="keel-issue-text">{item.title}</span>
+                            <span className="keel-issue-child-id">{shortId(item.id)}</span>
+                            <span className="keel-issue-status">
+                              {statusDisplayLabel(item, meta)}
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  ) : null}
+                </div>
               )
             })}
           </div>

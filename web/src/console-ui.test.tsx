@@ -6,6 +6,7 @@ import type { TicketDetailResponse } from './types.js'
 import { buildTicketViewModel } from './utils/detailViewModel.js'
 import {
   groupByRepo,
+  groupWorkItems,
   projectGroupOf,
   recordKind,
   recordNeedsHuman,
@@ -120,6 +121,56 @@ describe('WorkItem 投影与项目分组（ADR-0013）', () => {
     expect(projects).toHaveLength(2)
     expect(projects[0]?.needsYou).toBe(2)
     expect(projects[1]?.items).toEqual([])
+  })
+})
+
+describe('Issue 组投影（展示层归组）', () => {
+  it('同一 issue 的 ticket 与历史 workflow 归为一组，主对象优先 ticket', () => {
+    const repo = 'https://github.com/jionpz/keel.git'
+    const items = workItems(
+      [],
+      [
+        {
+          id: 'wf-current',
+          repo,
+          status: 'DONE',
+          external_issue: 'jionpz/keel#135',
+          updated_at: '2026-11-18T04:34:55Z',
+          tickets: [
+            {
+              ticket_task_id: 't-135',
+              ticket_id: 'keel-135',
+              external_issue: 'jionpz/keel#135',
+              ticket_title: 'PR 标题按仓库规范生成',
+              ticket_status: 'DONE',
+              activity_at: '2026-11-18T04:34:55Z',
+            },
+          ],
+        },
+        {
+          id: 'wf-old-1',
+          repo,
+          status: 'CANCELLED',
+          external_issue: 'jionpz/keel#135',
+          request: '旧运行一',
+          updated_at: '2026-11-17T22:02:25Z',
+        },
+        {
+          id: 'wf-old-2',
+          repo,
+          status: 'CANCELLED',
+          external_issue: 'jionpz/keel#135',
+          request: '旧运行二',
+          updated_at: '2026-11-16T12:00:00Z',
+        },
+      ],
+    )
+
+    const groups = groupWorkItems(items)
+    expect(groups).toHaveLength(1)
+    expect(groups[0]?.shortRef).toBe('#135')
+    expect(groups[0]?.children.map((i) => i.item_type)).toEqual(['ticket', 'workflow', 'workflow'])
+    expect(groups[0]?.primary.id).toBe('t-135')
   })
 })
 
@@ -331,6 +382,15 @@ describe('Keel AntD 三栏工作台 UI 集成', () => {
                 },
               ],
             },
+            {
+              id: 'wf-old',
+              repo: 'https://github.com/jionpz/keel.git',
+              repo_provider: 'github',
+              status: 'CANCELLED',
+              external_issue: 'jionpz/keel#173',
+              request: '免复核环境故障的历史运行',
+              updated_at: '2026-11-27T09:00:00Z',
+            },
           ],
         })
       }
@@ -457,6 +517,10 @@ describe('Keel AntD 三栏工作台 UI 集成', () => {
 
     expect(screen.getByText('项目 · keel')).toBeTruthy()
     expect(screen.getByText('GitHub 仓库')).toBeTruthy()
+    expect(screen.getByText('1 个 Issue · 2 个工作项')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /展开 #173 的 1 个历史工作项/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /展开 #173 的 1 个历史工作项/ }))
+    expect(screen.getAllByText('工作流').length).toBeGreaterThan(0)
     expect(screen.getByText('验证 · 当前步骤')).toBeTruthy()
     expect(screen.getByText('8fa04df')).toBeTruthy()
     expect(screen.getByText('确认环境故障不会占用代码返工次数')).toBeTruthy()
