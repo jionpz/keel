@@ -111,7 +111,10 @@ export function TopBar({
   }
 
   const projectDisplay = activeProject ? shortRepoTitle(activeProject.repo) : '全部项目'
-  const itemDisplay = activeItem ? `${activeItem.shortRef} · ${activeItem.title}` : '选择任务'
+  const projectFullName = activeProject?.repo ?? projectDisplay
+  const itemRef = activeItem?.shortRef ?? '选择任务'
+  const itemTitle = activeItem?.title ?? ''
+  const itemDisplay = activeItem ? `${itemRef} · ${itemTitle}` : itemRef
 
   return (
     <header className="keel-topbar">
@@ -152,16 +155,21 @@ export function TopBar({
             <>
               <span className="keel-crumb-sep">/</span>
               <Dropdown menu={projectMenu} trigger={['click']} disabled={projects.length === 0}>
-                <button type="button" className="keel-crumb-btn">
-                  <span>{projectDisplay}</span>
+                <button type="button" className="keel-crumb-btn" title={projectFullName}>
+                  <span className="keel-crumb-ref">{projectDisplay}</span>
                   <DownOutlined style={{ fontSize: 10 }} />
                 </button>
               </Dropdown>
 
               <span className="keel-crumb-sep">/</span>
               <Dropdown menu={itemMenu} trigger={['click']} disabled={projectItems.length === 0}>
-                <button type="button" className="keel-crumb-btn active">
-                  <span>{itemDisplay}</span>
+                <button
+                  type="button"
+                  className="keel-crumb-btn active keel-crumb-item"
+                  title={itemDisplay}
+                >
+                  <span className="keel-crumb-ref">{itemRef}</span>
+                  {itemTitle ? <span className="keel-crumb-title"> · {itemTitle}</span> : null}
                   <DownOutlined style={{ fontSize: 10 }} />
                 </button>
               </Dropdown>
