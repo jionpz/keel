@@ -10,6 +10,7 @@ import type {
   WorkItemKind,
 } from '../types.js'
 import { extractIssueRefNumber, shortId, shortRepo } from './format.js'
+import { humanStatusLabel } from './statusText.js'
 
 const LEGACY_GATE_ACTION_STATUSES = new Set(['S-HUMAN_REVIEW', 'S-NEED_CLARIFICATION'])
 const LEGACY_TERMINAL_STATUSES = new Set(['S-DONE', 'S-FAILED', 'S-ABANDONED', 'S-REJECTED'])
@@ -248,34 +249,12 @@ export function projectGroupOf(item: WorkItem, meta?: ConsoleMeta | null): Proje
 }
 
 export function statusDisplayLabel(item: WorkItem, meta?: ConsoleMeta | null): string {
-  if (item.item_type === 'ticket' && item.decision_status === 'PROCESSING') {
-    return '天问处理中'
-  }
-  if (item.item_type === 'task') {
-    return meta?.statusLabels[item.status] ?? item.status
-  }
-  return meta?.managedStatusLabels?.[item.status] ?? managedFallbackLabel(item.status)
+  if (item.item_type === 'task' && item.control_mode === 'paused') return '已暂停'
+  return humanStatusLabel(item.status, meta)
 }
 
 export function managedFallbackLabel(status: string): string {
-  const map: Record<string, string> = {
-    ROUTING: '路由规划中',
-    PENDING: '等待依赖',
-    READY: '排队等待',
-    RUNNING: '执行中',
-    WAITING_HUMAN: '等待人工',
-    WAITING_GATEWAY: '等待网关',
-    PAUSED: '已暂停',
-    PR_OPENED: 'PR 已创建',
-    CHECKING: 'CI 检查中',
-    PR_READY: '检查通过',
-    PR_CHECKS_FAILED: 'CI 失败',
-    ARCHIVED: '已归档',
-    DONE: '已完成',
-    FAILED: '已失败',
-    CANCELLED: '已取消',
-  }
-  return map[status] ?? status
+  return humanStatusLabel(status)
 }
 
 export function isTerminalWorkItem(item: WorkItem): boolean {

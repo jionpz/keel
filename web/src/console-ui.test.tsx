@@ -2,8 +2,16 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { App } from './App.js'
-import type { TicketDetailResponse } from './types.js'
-import { buildTicketViewModel } from './utils/detailViewModel.js'
+import type {
+  LegacyTaskDetailResponse,
+  TicketDetailResponse,
+  WorkflowDetailResponse,
+} from './types.js'
+import {
+  buildLegacyTaskViewModel,
+  buildTicketViewModel,
+  buildWorkflowFallbackViewModel,
+} from './utils/detailViewModel.js'
 import {
   groupByRepo,
   groupWorkItems,
@@ -307,6 +315,108 @@ describe('Ticket 视图模型映射', () => {
   })
 })
 
+describe('状态三段式与终态语义', () => {
+  const ticketBase: TicketDetailResponse = {
+    projection: 'jstack-managed-v1',
+    ticket: {
+      id: 't-135',
+      repo_id: 'r1',
+      package_digest: 'a'.repeat(64),
+      ticket_id: 'keel-135',
+      ticket_title: 'PR 标题按仓库规范生成',
+      baseline_commit: '75c5fd2',
+      worktree_path: '/tmp/wt',
+      current_stage: 'land',
+      status: 'DONE',
+      completion_target: 'pr_ready',
+      attempts: 11,
+      max_attempts: 30,
+      rework_count: 2,
+      pending_decision_id: null,
+      pending_decision_revision: null,
+      last_error: null,
+      handoff: null,
+      created_at: '2026-11-18T03:00:00Z',
+      updated_at: '2026-11-18T04:34:55Z',
+      repo: 'https://github.com/jionpz/keel.git',
+      repo_provider: 'github',
+    },
+    node: null,
+    siblings: [],
+    stages: [],
+    events: [],
+    decisions: [],
+    proposals: [],
+    resolutions: [],
+    actions: [],
+    checkTargets: [],
+    evidence: [],
+  }
+
+  it('ticket 三段式：总状态 / 当前阶段 / 第 11 次尝试（上限 30）/ 返工次数', () => {
+    const vm = buildTicketViewModel(ticketBase, null, Date.parse('2026-11-18T05:00:00Z'))
+    expect(vm.statusLabel).toBe('已完成')
+    expect(vm.phaseLabel).toBe('结束于 交付')
+    expect(vm.attemptLabel).toBe('第 11 次尝试（上限 30）')
+    expect(vm.reworkLabel).toBe('返工 2 次')
+    expect(vm.subtitle).toBe('工作项编号 keel-135')
+    expect(vm.subtitle).not.toContain('尝试 11/30')
+    expect(vm.steps.some((step) => step.status === 'active')).toBe(false)
+  })
+
+  it('S-ABANDONED 停在终止阶段，不把交付标成进行中，也不暴露内部状态码', () => {
+    const detail: LegacyTaskDetailResponse = {
+      task: {
+        id: 'task-abandoned',
+        title: '澄清超时',
+        status: 'S-ABANDONED',
+        control_mode: 'auto',
+        repo: 'https://github.com/jionpz/keel.git',
+      },
+      runs: [],
+      events: [],
+      artifacts: [],
+      feedbacks: [],
+      timers: [],
+    }
+    const vm = buildLegacyTaskViewModel(detail, null, Date.parse('2026-11-18T05:00:00Z'))
+    expect(vm.statusLabel).toBe('已放弃')
+    expect(vm.phaseLabel).toBe('结束于 需求')
+    expect(vm.modeLabel).toBe('执行模式：自动')
+    expect(vm.subtitle).toBe('旧版任务')
+    expect(vm.steps.some((step) => step.status === 'active')).toBe(false)
+    expect(vm.steps.find((step) => step.key === 'ms-0')?.status).toBe('failed')
+    expect(vm.inspector.headerTitle).toBe('已放弃 · 最终状态')
+  })
+
+  it('CANCELLED workflow 不显示 projection 内部字段，也不留 active 阶段', () => {
+    const detail: WorkflowDetailResponse = {
+      projection: 'jstack-managed-v1',
+      workflow: {
+        id: 'wf-cancelled',
+        repo: 'https://github.com/jionpz/keel.git',
+        status: 'CANCELLED',
+        request: '旧运行',
+        current_graph_version: 1,
+        baseline_commit: '6047e992',
+        run_count: 2,
+        last_error: 'CANCELLED: 旧图保留',
+      },
+      graph: { version: 1, status: 'COMMITTED' },
+      nodes: [],
+      evidence: [],
+    }
+    const vm = buildWorkflowFallbackViewModel(detail, null)
+    expect(vm.statusLabel).toBe('已取消')
+    expect(vm.subtitle).toBe('基线 6047e99')
+    expect(vm.subtitle).not.toContain('projection=')
+    expect(vm.inspector.currentActionText).toBe('已取消：旧图保留')
+    expect(vm.inspector.currentActionText).not.toContain('CANCELLED:')
+    expect(vm.steps.some((step) => step.status === 'active')).toBe(false)
+    expect(vm.steps.find((step) => step.key === 'tickets')?.status).toBe('failed')
+  })
+})
+
 describe('Keel AntD 三栏工作台 UI 集成', () => {
   it('渲染三栏布局、筛选团队动态并在等待人工时提交决策', async () => {
     const ticketUuid = '11111111-1111-4111-8111-111111111111'
@@ -522,6 +632,11 @@ describe('Keel AntD 三栏工作台 UI 集成', () => {
     fireEvent.click(screen.getByRole('button', { name: /展开 #173 的 1 个历史工作项/ }))
     expect(screen.getAllByText('工作流').length).toBeGreaterThan(0)
     expect(screen.getByText('验证 · 当前步骤')).toBeTruthy()
+    expect(screen.getByText('工作项编号 keel-173')).toBeTruthy()
+    expect(screen.getByText('当前阶段：验证')).toBeTruthy()
+    expect(screen.getByText('第 1 次尝试（上限 10）')).toBeTruthy()
+    expect(screen.getByText('返工 0 次')).toBeTruthy()
+    expect(screen.getAllByText('待你处理').length).toBeGreaterThan(0)
     expect(screen.getByText('8fa04df')).toBeTruthy()
     expect(screen.getByText('确认环境故障不会占用代码返工次数')).toBeTruthy()
     // 同一条工具事件会同时出现在中栏时间线和右栏「最新工具事件」，属预期，故按「至少一处」断言。

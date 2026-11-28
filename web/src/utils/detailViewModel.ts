@@ -19,6 +19,7 @@ import {
   shortId,
   shortSha,
 } from './format.js'
+import { humanizeStatusPrefix, humanStatusLabel } from './statusText.js'
 
 export interface StepperNode {
   readonly key: string
@@ -103,6 +104,10 @@ export interface WorkspaceDetailModel {
   readonly subtitle: string
   readonly statusLabel: string
   readonly statusTone: 'running' | 'waiting' | 'paused' | 'done' | 'failed'
+  readonly phaseLabel: string | null
+  readonly attemptLabel: string | null
+  readonly reworkLabel: string | null
+  readonly modeLabel: string | null
   readonly steps: readonly StepperNode[]
   readonly objectiveText: string
   readonly timeline: readonly TimelineEntry[]
@@ -463,7 +468,7 @@ export function buildTicketViewModel(
         tagLabel: '状态',
         summary:
           summarizeStageResult(st.result) ??
-          `${stageDisplayName(st.stage)} 第 ${st.attempt} 次尝试（${st.status}）`,
+          `${stageDisplayName(st.stage)} 第 ${st.attempt} 次尝试（${humanStatusLabel(st.status, meta)}）`,
         isToolEvent: false,
         rawType: `Stage:${st.status}`,
         ...(st.result ? { payload: st.result } : {}),
@@ -490,27 +495,36 @@ export function buildTicketViewModel(
       : lastProgressEv?.occurred_at) ?? null
 
   const liveness = evaluateLiveness(lastProgressIso, null, nowMs)
-  let bannerTone: InspectorModel['bannerTone'] = 'running'
-  let bannerTitle = liveness.label
-  if (ticket.status === 'DONE' || ticket.status === 'PR_READY') {
+  const statusLabel = humanStatusLabel(ticket.status, meta)
+  const isTerminal = [
+    'DONE',
+    'PR_READY',
+    'ARCHIVED',
+    'FAILED',
+    'CANCELLED',
+    'PR_CHECKS_FAILED',
+  ].includes(ticket.status)
+  const phaseLabel = isTerminal ? `结束于 ${currentStageName}` : `当前阶段：${currentStageName}`
+  const attemptLabel = `第 ${ticket.attempts} 次尝试（上限 ${ticket.max_attempts}）`
+  const reworkLabel = `返工 ${ticket.rework_count} 次`
+
+  let bannerTone: InspectorModel['bannerTone'] = 'waiting'
+  let bannerTitle = statusLabel
+  if (ticket.status === 'DONE' || ticket.status === 'PR_READY' || ticket.status === 'ARCHIVED') {
     bannerTone = 'done'
-    bannerTitle = ticket.status === 'PR_READY' ? 'CI 检查已通过' : '已完成交付'
   } else if (
     ticket.status === 'FAILED' ||
     ticket.status === 'CANCELLED' ||
     ticket.status === 'PR_CHECKS_FAILED'
   ) {
     bannerTone = 'failed'
-    bannerTitle = meta?.managedStatusLabels?.[ticket.status] ?? ticket.status
   } else if (ticket.status === 'WAITING_HUMAN' || activeDecision?.status === 'WAITING_HUMAN') {
     bannerTone = 'waiting'
-    bannerTitle = '等待人工决策'
   } else if (ticket.status === 'PAUSED') {
     bannerTone = 'paused'
-    bannerTitle = '已暂停执行'
-  } else if (ticket.status !== 'RUNNING') {
-    bannerTone = 'waiting'
-    bannerTitle = meta?.managedStatusLabels?.[ticket.status] ?? ticket.status
+  } else if (ticket.status === 'RUNNING') {
+    bannerTone = 'running'
+    if (liveness.tone === 'stuck') bannerTitle = `进行中 · ${liveness.label}`
   }
 
   const latestToolEv = [...timeline].reverse().find((t) => t.isToolEvent)
@@ -526,8 +540,8 @@ export function buildTicketViewModel(
       : latestStage?.status === 'RUNNING'
         ? `正在执行 ${currentStageName} 第 ${latestStage.attempt} 次尝试`
         : ticket.last_error
-          ? ticket.last_error
-          : `当前处于 ${currentStageName} 阶段（${meta?.managedStatusLabels?.[ticket.status] ?? ticket.status}）`
+          ? humanizeStatusPrefix(ticket.last_error)
+          : `当前处于 ${currentStageName} 阶段（${statusLabel}）`
 
   const summaryText =
     summarizeStageResult(latestStage?.result ?? null) ??
@@ -624,7 +638,6 @@ export function buildTicketViewModel(
     }
   }
 
-  const isTerminal = ['DONE', 'FAILED', 'CANCELLED'].includes(ticket.status)
   const acceptanceText =
     node?.acceptance && node.acceptance.length > 0
       ? String(node.acceptance[0])
@@ -646,9 +659,13 @@ export function buildTicketViewModel(
   return {
     kind: 'ticket',
     title,
-    subtitle: `${ticket.ticket_id} · 尝试 ${ticket.attempts}/${ticket.max_attempts}`,
-    statusLabel: meta?.managedStatusLabels?.[ticket.status] ?? ticket.status,
+    subtitle: `工作项编号 ${ticket.ticket_id}`,
+    statusLabel,
     statusTone: bannerTone,
+    phaseLabel,
+    attemptLabel,
+    reworkLabel,
+    modeLabel: null,
     steps,
     objectiveText: acceptanceText,
     timeline,
@@ -657,7 +674,7 @@ export function buildTicketViewModel(
     diffPatches,
     artifacts: [],
     inspector: {
-      headerTitle: `${currentStageName} · 当前步骤`,
+      headerTitle: isTerminal ? `${statusLabel} · 最终状态` : `${currentStageName} · 当前步骤`,
       bannerTone,
       bannerTitle,
       currentActionText,
@@ -734,6 +751,25 @@ function mapLegacyMilestoneIndex(status: string): number {
   return 4
 }
 
+function legacyRunMilestoneIndex(stage: string): number | null {
+  if (stage === 'pm' || stage === 'brainstorm' || stage === 'rfc_draft' || stage === 'rfc_ready')
+    return 1
+  if (stage === 'develop') return 2
+  if (stage === 'qa' || stage === 'review') return 3
+  if (stage === 'land' || stage === 'deliver') return 4
+  return null
+}
+
+/** 终态要停在最后实际到达的阶段，而不是一律落到“交付”。 */
+function legacyTerminalMilestoneIndex(status: string, runs: readonly LegacyRunRecord[]): number {
+  const latestRun = runs[runs.length - 1]
+  const runIndex = latestRun ? legacyRunMilestoneIndex(latestRun.stage) : null
+  if (runIndex !== null) return runIndex
+  if (status === 'S-REJECTED') return 2
+  if (status === 'S-DONE') return 4
+  return 0
+}
+
 export function buildLegacyTaskViewModel(
   data: LegacyTaskDetailResponse,
   meta?: ConsoleMeta | null,
@@ -744,8 +780,10 @@ export function buildLegacyTaskViewModel(
   const title = `${ref} ${task.title}`.trim()
 
   const milestones = ['需求', '方案', '开发', '验证与评审', '交付']
-  const curIdx = mapLegacyMilestoneIndex(task.status)
   const isTerminal = ['S-DONE', 'S-FAILED', 'S-REJECTED', 'S-ABANDONED'].includes(task.status)
+  const curIdx = isTerminal
+    ? legacyTerminalMilestoneIndex(task.status, runs)
+    : mapLegacyMilestoneIndex(task.status)
   const isBad = ['S-FAILED', 'S-REJECTED', 'S-ABANDONED'].includes(task.status)
   const isGate = task.status === 'S-HUMAN_REVIEW' || task.status === 'S-NEED_CLARIFICATION'
 
@@ -833,22 +871,29 @@ export function buildLegacyTaskViewModel(
         )
       : null
 
+  const statusLabel =
+    task.control_mode === 'paused' && !isTerminal ? '已暂停' : humanStatusLabel(task.status, meta)
+  const phaseLabel = isTerminal ? `结束于 ${milestones[curIdx]}` : `当前阶段：${milestones[curIdx]}`
+  const attemptLabel = latestRun
+    ? `第 ${latestRun.attempt} 轮（${stageDisplayName(latestRun.stage)}）`
+    : null
+  const modeLabel = `执行模式：${
+    task.control_mode === 'human' ? '人工接管' : task.control_mode === 'paused' ? '已暂停' : '自动'
+  }`
+
   let bannerTone: InspectorModel['bannerTone'] = 'waiting'
-  let bannerTitle = meta?.statusLabels[task.status] ?? task.status
+  let bannerTitle = statusLabel
   if (task.status === 'S-DONE') {
     bannerTone = 'done'
-    bannerTitle = '已完成（终态不可变更 I8）'
   } else if (isBad) {
     bannerTone = 'failed'
   } else if (latestRun?.status === 'RUNNING' && liveness) {
     bannerTone = liveness.tone === 'stuck' ? 'failed' : 'running'
-    bannerTitle = liveness.label
+    bannerTitle = liveness.tone === 'stuck' ? `进行中 · ${liveness.label}` : '进行中'
   } else if (task.control_mode === 'paused') {
     bannerTone = 'paused'
-    bannerTitle = '已暂停（control_mode=paused）'
   } else if (isGate) {
     bannerTone = 'waiting'
-    bannerTitle = task.status === 'S-HUMAN_REVIEW' ? '等待人工评审裁决' : '等待补充需求澄清'
   }
 
   const latestArtifactByKey = new Map<string, LegacyArtifactRecord>()
@@ -960,9 +1005,13 @@ export function buildLegacyTaskViewModel(
   return {
     kind: 'task',
     title,
-    subtitle: `${task.status} · 驾驶模式 ${task.control_mode ?? 'auto'}`,
-    statusLabel: meta?.statusLabels[task.status] ?? task.status,
+    subtitle: task.work_branch ? `分支 ${task.work_branch}` : '旧版任务',
+    statusLabel,
     statusTone: bannerTone,
+    phaseLabel,
+    attemptLabel,
+    reworkLabel: null,
+    modeLabel,
     steps,
     objectiveText:
       (rfc?.body?.title ? `方案《${String(rfc.body.title)}》` : null) ??
@@ -974,16 +1023,18 @@ export function buildLegacyTaskViewModel(
     diffPatches,
     artifacts,
     inspector: {
-      headerTitle: `${latestRun ? stageDisplayName(latestRun.stage) : (meta?.statusLabels[task.status] ?? task.status)} · 当前步骤`,
+      headerTitle: isTerminal
+        ? `${statusLabel} · 最终状态`
+        : `${latestRun ? stageDisplayName(latestRun.stage) : statusLabel} · 当前步骤`,
       bannerTone,
       bannerTitle,
       currentActionText:
         gate?.question ??
         (latestRun
-          ? `Run ${latestRun.stage} #${latestRun.attempt}（${latestRun.status}）`
-          : `当前状态 ${meta?.statusLabels[task.status] ?? task.status}`),
+          ? `第 ${latestRun.attempt} 轮 ${stageDisplayName(latestRun.stage)}（${humanStatusLabel(latestRun.status, meta)}）`
+          : `当前状态：${statusLabel}`),
       summaryText:
-        latestRun?.error_detail ??
+        (latestRun?.error_detail ? humanizeStatusPrefix(latestRun.error_detail) : null) ??
         (rfc?.body?.summary ? String(rfc.body.summary) : null) ??
         `共 ${runs.length} 轮执行，累计耗时 ${fmtDurationMs(totalRunMs)}。`,
       candidateCommit: null,
@@ -1016,22 +1067,30 @@ export function buildWorkflowFallbackViewModel(
   const nodes = data.nodes ?? []
   const title = `${extractIssueRefNumber(wf.external_issue) ?? `WF-${shortId(wf.id)}`} ${wf.request ?? '托管工作流'}`
 
+  const isDone = wf.status === 'DONE' || wf.status === 'ARCHIVED'
+  const isBad = wf.status === 'FAILED' || wf.status === 'CANCELLED'
+  const statusLabel = humanStatusLabel(wf.status, meta)
+
   const steps: StepperNode[] = [
-    { key: 'route', label: '路线规划', status: wf.current_graph_version ? 'done' : 'active' },
+    {
+      key: 'route',
+      label: '路线规划',
+      status: wf.current_graph_version ? 'done' : isBad ? 'failed' : 'active',
+    },
     {
       key: 'graph',
       label: `图 v${wf.current_graph_version ?? 0}`,
-      status: data.graph?.status === 'COMMITTED' ? 'done' : 'pending',
+      status: data.graph?.status === 'COMMITTED' ? 'done' : isBad ? 'failed' : 'active',
     },
     {
       key: 'tickets',
       label: `节点执行 (${nodes.length})`,
-      status: wf.status === 'DONE' ? 'done' : wf.status === 'FAILED' ? 'failed' : 'active',
+      status: isDone ? 'done' : isBad ? 'failed' : 'active',
     },
     {
       key: 'archive',
       label: '归档交付',
-      status: wf.status === 'DONE' ? 'done' : 'pending',
+      status: isDone ? 'done' : isBad ? 'failed' : 'pending',
     },
   ]
 
@@ -1041,7 +1100,7 @@ export function buildWorkflowFallbackViewModel(
     actorName: n.ticket_id ?? n.node_key ?? '节点',
     actorKind: 'system',
     tagLabel: '节点',
-    summary: `${n.ticket_title ?? n.node_key ?? ''}（${meta?.managedStatusLabels?.[n.ticket_status ?? n.status ?? ''] ?? n.ticket_status ?? n.status ?? 'PENDING'}）`,
+    summary: `${n.ticket_title ?? n.node_key ?? ''}（${humanStatusLabel(n.ticket_status ?? n.status ?? 'PENDING', meta)}）`,
     isToolEvent: false,
     rawType: String(n.ticket_status ?? n.status ?? 'PENDING'),
   }))
@@ -1049,16 +1108,19 @@ export function buildWorkflowFallbackViewModel(
   return {
     kind: 'workflow',
     title,
-    subtitle: `projection=jstack-managed-v1 · 图 v${wf.current_graph_version ?? 0}`,
-    statusLabel: meta?.managedStatusLabels?.[wf.status] ?? wf.status,
-    statusTone:
-      wf.status === 'DONE'
-        ? 'done'
-        : wf.status === 'FAILED'
-          ? 'failed'
-          : wf.status === 'RUNNING'
-            ? 'running'
-            : 'waiting',
+    subtitle: wf.baseline_commit ? `基线 ${shortSha(wf.baseline_commit)}` : '托管工作流',
+    statusLabel,
+    statusTone: isDone
+      ? 'done'
+      : isBad
+        ? 'failed'
+        : wf.status === 'RUNNING'
+          ? 'running'
+          : 'waiting',
+    phaseLabel: isDone ? '流程已完成' : isBad ? '流程已终止' : '当前阶段：工作流调度',
+    attemptLabel: wf.run_count ? `共 ${wf.run_count} 轮执行` : null,
+    reworkLabel: null,
+    modeLabel: null,
     steps,
     objectiveText: wf.request ?? '等待图规划与 Ticket 物化',
     timeline,
@@ -1067,11 +1129,17 @@ export function buildWorkflowFallbackViewModel(
     diffPatches: [],
     artifacts: [],
     inspector: {
-      headerTitle: '工作流 · 调度状态',
-      bannerTone: wf.status === 'DONE' ? 'done' : wf.status === 'FAILED' ? 'failed' : 'waiting',
-      bannerTitle: meta?.managedStatusLabels?.[wf.status] ?? wf.status,
+      headerTitle: isDone || isBad ? `${statusLabel} · 最终状态` : '工作流 · 调度状态',
+      bannerTone: isDone
+        ? 'done'
+        : isBad
+          ? 'failed'
+          : wf.status === 'RUNNING'
+            ? 'running'
+            : 'waiting',
+      bannerTitle: statusLabel,
       currentActionText:
-        wf.last_error ??
+        (wf.last_error ? humanizeStatusPrefix(wf.last_error) : null) ??
         `目标 ${wf.completion_target ?? 'branch_ready'}，共 ${nodes.length} 个图节点`,
       summaryText: wf.request ?? '尚未物化 Ticket 执行节点。',
       candidateCommit: shortSha(wf.baseline_commit),

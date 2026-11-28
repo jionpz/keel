@@ -15,6 +15,7 @@ import { Collapse, Empty, Segmented, Tag } from 'antd'
 import { useMemo, useState } from 'react'
 import type { TimelineEntry, WorkspaceDetailModel } from '../utils/detailViewModel.js'
 import { fmtClock } from '../utils/format.js'
+import { humanStatusLabel } from '../utils/statusText.js'
 
 interface CenterTimelineProps {
   readonly model: WorkspaceDetailModel
@@ -52,8 +53,15 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
       <div className="keel-center-header">
         <div>
           <h1 className="keel-center-title">{model.title}</h1>
-          <div style={{ fontSize: 12, color: 'var(--keel-ink-3)', marginTop: 4 }}>
-            {model.subtitle}
+          <div className="keel-center-subtitle">{model.subtitle}</div>
+          <div className="keel-center-statusline">
+            {[model.phaseLabel, model.attemptLabel, model.reworkLabel, model.modeLabel]
+              .filter((text): text is string => Boolean(text))
+              .map((text) => (
+                <span key={text} className="keel-center-status-fact">
+                  {text}
+                </span>
+              ))}
           </div>
         </div>
         <Tag
@@ -154,6 +162,7 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
                 : entry.actorKind === 'human'
                   ? 'emerald'
                   : ''
+            const showRawType = humanStatusLabel(entry.rawType) === '状态未知'
             return (
               <div key={entry.id} className="keel-feed-row">
                 <div className="keel-feed-time">{fmtClock(entry.timeIso)}</div>
@@ -165,12 +174,14 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
                     <ActorIcon kind={entry.actorKind} />
                     <span className="keel-feed-actor-name">{entry.actorName}</span>
                     <span className="keel-feed-tag">{entry.tagLabel}</span>
-                    <span
-                      className="mono"
-                      style={{ fontSize: 11, color: 'var(--keel-ink-3)', marginLeft: 'auto' }}
-                    >
-                      {entry.rawType}
-                    </span>
+                    {showRawType ? (
+                      <span
+                        className="mono"
+                        style={{ fontSize: 11, color: 'var(--keel-ink-3)', marginLeft: 'auto' }}
+                      >
+                        {entry.rawType}
+                      </span>
+                    ) : null}
                   </div>
                   <div className="keel-feed-bubble">
                     <div>{entry.summary}</div>
