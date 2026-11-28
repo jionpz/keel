@@ -184,7 +184,7 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
                       : ''
                 const run = entry.run
                 return (
-                  <div key={entry.id} className="keel-feed-row">
+                  <div key={entry.id} id={`timeline-${entry.id}`} className="keel-feed-row">
                     <div className="keel-feed-time">{fmtClock(entry.timeIso)}</div>
                     <div className="keel-feed-rail">
                       <span className={`keel-feed-dot ${dotTone}`} />

@@ -13,7 +13,6 @@ import {
   RobotOutlined,
   SendOutlined,
   StopOutlined,
-  ToolOutlined,
   UserOutlined,
 } from '@ant-design/icons'
 import { Alert, Button, Collapse, Input, message, Segmented, Space, Tag, Tooltip } from 'antd'
@@ -196,7 +195,7 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
         </Space>
       </div>
 
-      {/* 实时状态条 */}
+      {/* 唯一的状态块：后续动作不再重复状态词 */}
       <div className={`keel-live-banner ${inspector.bannerTone}`}>
         {inspector.bannerTone === 'running' ? (
           <LoadingOutlined spin />
@@ -210,26 +209,37 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
         <span>{inspector.bannerTitle}</span>
       </div>
 
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          gap: 8,
-          fontSize: 13.5,
-          fontWeight: 500,
-        }}
-      >
-        <span
-          style={{
-            width: 8,
-            height: 8,
-            borderRadius: '50%',
-            border: '2px solid var(--keel-ink)',
-            marginTop: 5,
-            flex: '0 0 auto',
-          }}
-        />
-        <span>{inspector.currentActionText}</span>
+      <div className={`keel-next-step ${inspector.nextStep.kind}`}>
+        <div className="keel-next-step-title">{inspector.nextStep.title}</div>
+        {inspector.nextStep.detail && (
+          <div className="keel-next-step-detail">{inspector.nextStep.detail}</div>
+        )}
+        <div className="keel-next-step-actions">
+          {inspector.nextStep.href && (
+            <Button
+              size="small"
+              type="primary"
+              href={inspector.nextStep.href}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {inspector.nextStep.linkLabel ?? '打开链接'}
+            </Button>
+          )}
+          {inspector.latestEventId && (
+            <Button
+              size="small"
+              type="link"
+              onClick={() =>
+                document
+                  .getElementById(`timeline-${inspector.latestEventId}`)
+                  ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+              }
+            >
+              在中栏查看最近事件
+            </Button>
+          )}
+        </div>
       </div>
 
       <Segmented
@@ -257,16 +267,6 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
                 >
                   {inspector.candidateCommit}
                 </button>
-              </div>
-            )}
-            {inspector.latestToolEvent && (
-              <div className="keel-kv-row">
-                <span className="keel-kv-key">
-                  <ToolOutlined /> 最新工具事件
-                </span>
-                <span className="keel-kv-val" title={inspector.latestToolEvent}>
-                  {inspector.latestToolEvent}
-                </span>
               </div>
             )}
             {inspector.workBranch && (
@@ -350,7 +350,7 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
       )}
 
       {/* 对话与人工决策区（summary 和 dialogue Tab 下均可见，dialogue Tab 展开更多历史） */}
-      {tab !== 'diff' && (
+      {tab !== 'diff' && (gate || inspector.dialogueMessages.length > 0) && (
         <div className="keel-dialogue-box">
           <div className="keel-dialogue-head">
             <span>{inspector.dialogueTitle}</span>
@@ -438,34 +438,34 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
             <Alert type={actionMsg.kind} title={actionMsg.text} showIcon style={{ fontSize: 12 }} />
           )}
 
-          <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
-            <Input.TextArea
-              autoSize={{ minRows: 1, maxRows: 3 }}
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              disabled={!isActionableGate || busy}
-              placeholder={
-                !isActionableGate
-                  ? '等待到达人工节点后可回复（运行中只读）…'
-                  : gate.kind === 'legacy_clarify'
+          {isActionableGate && (
+            <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
+              <Input.TextArea
+                autoSize={{ minRows: 1, maxRows: 3 }}
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                disabled={busy}
+                placeholder={
+                  gate.kind === 'legacy_clarify'
                     ? '输入补充澄清说明…'
                     : gate.kind === 'managed_override'
                       ? '填写人工覆盖理由（必填）…'
                       : selectedOption === 'approve'
                         ? '填写裁决理由（可选）…'
                         : '填写理由…'
-              }
-            />
-            <Button
-              type="primary"
-              icon={<SendOutlined />}
-              disabled={submitDisabled}
-              loading={busy}
-              onClick={() => void handleSubmitGate()}
-            >
-              发送
-            </Button>
-          </div>
+                }
+              />
+              <Button
+                type="primary"
+                icon={<SendOutlined />}
+                disabled={submitDisabled}
+                loading={busy}
+                onClick={() => void handleSubmitGate()}
+              >
+                发送
+              </Button>
+            </div>
+          )}
         </div>
       )}
 

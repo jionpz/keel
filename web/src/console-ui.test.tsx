@@ -49,6 +49,138 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+function makeDoneTicket(withPr: boolean): TicketDetailResponse {
+  return {
+    projection: 'jstack-managed-v1',
+    ticket: {
+      id: 't-terminal',
+      repo_id: 'r1',
+      package_digest: 'a'.repeat(64),
+      ticket_id: 'keel-180',
+      ticket_title: '控制台收口',
+      baseline_commit: '75c5fd2',
+      worktree_path: '/tmp/wt',
+      current_stage: 'land',
+      status: 'DONE',
+      completion_target: 'pr_ready',
+      attempts: 3,
+      max_attempts: 10,
+      rework_count: 1,
+      pending_decision_id: null,
+      pending_decision_revision: null,
+      last_error: null,
+      handoff: null,
+      created_at: '2026-11-28T09:00:00Z',
+      updated_at: '2026-11-28T10:00:00Z',
+      repo: 'https://github.com/jionpz/keel.git',
+      repo_provider: 'github',
+    },
+    node: {
+      node_key: 'terminal',
+      external_issue: 'jionpz/keel#180',
+      acceptance: ['控制台收口'],
+    },
+    siblings: [],
+    stages: [],
+    events: [],
+    decisions: [],
+    proposals: [],
+    resolutions: [],
+    actions: [],
+    checkTargets: withPr
+      ? [
+          {
+            id: 'chk-terminal',
+            pr_number: 188,
+            pr_url: 'https://github.com/jionpz/keel/pull/188',
+            base_branch: 'main',
+            head_branch: 'feat/console-react-antd-spa',
+            head_sha: 'df5d875',
+            required_checks: ['ci/test'],
+            status: 'READY',
+            attempts: 1,
+            last_observed_at: '2026-11-28T10:00:00Z',
+            last_error: null,
+            updated_at: '2026-11-28T10:00:00Z',
+          },
+        ]
+      : [],
+    evidence: [],
+  }
+}
+
+function stubConsoleForTicket(detail: TicketDetailResponse) {
+  const metaTag = document.createElement('meta')
+  metaTag.name = 'keel-console-token'
+  metaTag.content = 'ui-test-token'
+  document.head.appendChild(metaTag)
+
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    const url = String(input)
+    const okJson = (data: unknown) =>
+      new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    if (url === '/api/meta') {
+      return okJson({
+        statuses: { stage: [], gate: [], terminal: [] },
+        statusLabels: {},
+        eventLabels: {},
+        managedStatusLabels: { DONE: '已完成' },
+        managedStageLabels: { land: '交付' },
+        managedEventLabels: {},
+        mainPath: [],
+        transitions: [],
+      })
+    }
+    if (url === '/api/tasks') {
+      return okJson({
+        tasks: [],
+        repos: [
+          {
+            id: 'r1',
+            provider: 'github',
+            repo: 'https://github.com/jionpz/keel.git',
+            default_branch: 'main',
+          },
+        ],
+      })
+    }
+    if (url === '/api/workflows') {
+      return okJson({
+        workflows: [
+          {
+            id: 'wf-terminal',
+            repo: 'https://github.com/jionpz/keel.git',
+            repo_provider: 'github',
+            status: 'DONE',
+            waiting_human: 0,
+            node_count: 1,
+            run_count: 2,
+            tickets: [
+              {
+                node_key: 'terminal',
+                ticket_task_id: detail.ticket.id,
+                ticket_id: detail.ticket.ticket_id,
+                external_issue: 'jionpz/keel#180',
+                ticket_title: detail.ticket.ticket_title,
+                ticket_status: 'DONE',
+                current_stage: 'land',
+                activity_at: '2026-11-28T10:00:00Z',
+              },
+            ],
+          },
+        ],
+      })
+    }
+    if (url === `/api/tickets/${detail.ticket.id}`) return okJson(detail)
+    return okJson({})
+  })
+
+  return () => metaTag.remove()
+}
+
 describe('WorkItem 投影与项目分组（ADR-0013）', () => {
   it('零 ticket workflow 保留规划项，有 ticket 后展开真实 ticket', () => {
     const repo = 'https://github.com/jionpz/keel.git'
@@ -310,7 +442,7 @@ describe('Ticket 视图模型映射', () => {
     expect(vm.steps.find((s) => s.key === 'verify')?.status).toBe('active')
     expect(vm.relations[0]?.label).toContain('#173 依赖 #169')
     expect(vm.prs[0]?.title).toBe('PR #173')
-    expect(vm.inspector.headerTitle).toBe('验证 · 当前步骤')
+    expect(vm.inspector.headerTitle).toBe('进展与下一步')
     expect(vm.inspector.candidateCommit).toBe('8fa04df')
     expect(vm.inspector.latestToolEvent).toBe('第 3 项运行中。')
     expect(vm.timeline).toHaveLength(2)
@@ -388,7 +520,7 @@ describe('状态三段式与终态语义', () => {
     expect(vm.subtitle).toBe('旧版任务')
     expect(vm.steps.some((step) => step.status === 'active')).toBe(false)
     expect(vm.steps.find((step) => step.key === 'ms-0')?.status).toBe('failed')
-    expect(vm.inspector.headerTitle).toBe('已放弃 · 最终状态')
+    expect(vm.inspector.headerTitle).toBe('进展与下一步')
   })
 
   it('CANCELLED workflow 不显示 projection 内部字段，也不留 active 阶段', () => {
@@ -416,6 +548,51 @@ describe('状态三段式与终态语义', () => {
     expect(vm.inspector.currentActionText).not.toContain('CANCELLED:')
     expect(vm.steps.some((step) => step.status === 'active')).toBe(false)
     expect(vm.steps.find((step) => step.key === 'tickets')?.status).toBe('failed')
+  })
+})
+
+describe('右栏状态与下一步', () => {
+  it('DONE 无 PR 时给出下一步卡片，不再渲染输入框', () => {
+    const vm = buildTicketViewModel(makeDoneTicket(false), null, Date.parse('2026-11-28T10:00:00Z'))
+    expect(vm.inspector.headerTitle).toBe('进展与下一步')
+    expect(vm.inspector.nextStep.kind).toBe('done_no_pr')
+    expect(vm.inspector.nextStep.title).toBe('已完成，PR 尚未创建')
+    expect(vm.inspector.nextStep.href).toBeNull()
+    expect(vm.inspector.latestEventId).toBeNull()
+  })
+
+  it('DONE 有 PR 时给出可跳转的 PR 链接', () => {
+    const vm = buildTicketViewModel(makeDoneTicket(true), null, Date.parse('2026-11-28T10:00:00Z'))
+    expect(vm.inspector.nextStep.kind).toBe('done_with_pr')
+    expect(vm.inspector.nextStep.title).toBe('已完成，PR 已创建')
+    expect(vm.inspector.nextStep.href).toBe('https://github.com/jionpz/keel/pull/188')
+    expect(vm.inspector.nextStep.linkLabel).toBe('打开 PR')
+    expect(vm.inspector.nextStep.detail).toContain('CI 检查已通过')
+  })
+
+  it('App 终态无 PR：显示下一步且没有 textarea / 发送按钮', async () => {
+    const cleanup = stubConsoleForTicket(makeDoneTicket(false))
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByText('团队动态')).toBeTruthy()
+    })
+    expect(screen.getByText('已完成，PR 尚未创建')).toBeTruthy()
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.queryByRole('button', { name: '发送' })).toBeNull()
+    cleanup()
+  })
+
+  it('App 终态有 PR：显示 PR 链接且没有 textarea', async () => {
+    const cleanup = stubConsoleForTicket(makeDoneTicket(true))
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByText('团队动态')).toBeTruthy()
+    })
+    expect(screen.getByText('已完成，PR 已创建')).toBeTruthy()
+    const link = screen.getByRole('link', { name: '打开 PR' })
+    expect(link.getAttribute('href')).toBe('https://github.com/jionpz/keel/pull/188')
+    expect(screen.queryByRole('textbox')).toBeNull()
+    cleanup()
   })
 })
 
@@ -713,7 +890,9 @@ describe('Keel AntD 三栏工作台 UI 集成', () => {
     expect(screen.getByRole('button', { name: /展开 #173 的 1 个历史工作项/ })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /展开 #173 的 1 个历史工作项/ }))
     expect(screen.getAllByText('工作流').length).toBeGreaterThan(0)
-    expect(screen.getByText('验证 · 当前步骤')).toBeTruthy()
+    expect(screen.getByText('等待你的决定')).toBeTruthy()
+    expect(screen.getByText('等待你确认后继续')).toBeTruthy()
+    expect(screen.getByRole('textbox')).toBeTruthy()
     expect(screen.getByText('工作项编号 keel-173')).toBeTruthy()
     expect(screen.getByText('当前阶段：验证')).toBeTruthy()
     expect(screen.getByText('第 1 次尝试（上限 10）')).toBeTruthy()

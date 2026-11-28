@@ -203,14 +203,34 @@ export interface ActiveDecisionGate {
   readonly cliCommands: readonly string[]
 }
 
+export interface NextStepModel {
+  readonly kind:
+    | 'done_no_pr'
+    | 'done_with_pr'
+    | 'done'
+    | 'waiting_human'
+    | 'running'
+    | 'paused'
+    | 'failed'
+    | 'cancelled'
+    | 'archived'
+    | 'none'
+  readonly title: string
+  readonly detail: string | null
+  readonly href: string | null
+  readonly linkLabel: string | null
+}
+
 export interface InspectorModel {
   readonly headerTitle: string
   readonly bannerTone: 'running' | 'waiting' | 'paused' | 'done' | 'failed'
   readonly bannerTitle: string
   readonly currentActionText: string
+  readonly nextStep: NextStepModel
   readonly summaryText: string
   readonly candidateCommit: string | null
   readonly latestToolEvent: string | null
+  readonly latestEventId: string | null
   readonly workBranch: string | null
   readonly costSummary: string | null
   readonly dialogueTitle: string
@@ -719,6 +739,85 @@ export function buildTicketViewModel(
     latestStage?.input_commit ??
     ticket.baseline_commit
 
+  const firstPr = prs[0] ?? null
+  const prAction = actions.find((action) => action.pr_url)
+  const prUrl = firstPr?.url ?? prAction?.pr_url ?? null
+  const prStatusDetail = firstPr?.statusText ?? (prUrl ? 'PR 已创建，等待检查结果' : null)
+
+  let nextStep: NextStepModel
+  if (ticket.status === 'DONE' || ticket.status === 'PR_READY') {
+    nextStep = prUrl
+      ? {
+          kind: 'done_with_pr',
+          title: '已完成，PR 已创建',
+          detail: prStatusDetail,
+          href: prUrl,
+          linkLabel: '打开 PR',
+        }
+      : {
+          kind: 'done_no_pr',
+          title: '已完成，PR 尚未创建',
+          detail: '工作项已完成；当前没有关联 PR。需要对外交付时，请从 CLI 创建 PR。',
+          href: null,
+          linkLabel: null,
+        }
+  } else if (ticket.status === 'WAITING_HUMAN' || activeDecision?.status === 'WAITING_HUMAN') {
+    nextStep = {
+      kind: 'waiting_human',
+      title: '等待你确认后继续',
+      detail: activeDecision?.question ?? '请在下方选择一个选项后继续。',
+      href: null,
+      linkLabel: null,
+    }
+  } else if (ticket.status === 'PAUSED') {
+    nextStep = {
+      kind: 'paused',
+      title: '已暂停，等待恢复',
+      detail: '可点上方「恢复」交回 Agent 继续执行。',
+      href: null,
+      linkLabel: null,
+    }
+  } else if (ticket.status === 'RUNNING') {
+    nextStep = {
+      kind: 'running',
+      title: `正在执行 ${currentStageName}`,
+      detail:
+        latestStage?.attempt != null
+          ? `第 ${latestStage.attempt} 次尝试${liveness.tone === 'stuck' ? ` · ${liveness.label}` : ''}；当前只读，可暂停。`
+          : '当前只读，可暂停。',
+      href: null,
+      linkLabel: null,
+    }
+  } else if (
+    ticket.status === 'FAILED' ||
+    ticket.status === 'CANCELLED' ||
+    ticket.status === 'PR_CHECKS_FAILED'
+  ) {
+    nextStep = {
+      kind: ticket.status === 'CANCELLED' ? 'cancelled' : 'failed',
+      title: ticket.status === 'CANCELLED' ? '已取消，无后续自动动作' : '执行已失败',
+      detail: ticket.last_error ? humanizeStatusPrefix(ticket.last_error) : null,
+      href: null,
+      linkLabel: null,
+    }
+  } else if (ticket.status === 'ARCHIVED') {
+    nextStep = {
+      kind: 'archived',
+      title: '已归档',
+      detail: '该工作项已归档，仅保留历史记录。',
+      href: null,
+      linkLabel: null,
+    }
+  } else {
+    nextStep = {
+      kind: 'none',
+      title: '暂无下一步',
+      detail: null,
+      href: null,
+      linkLabel: null,
+    }
+  }
+
   const currentActionText =
     activeDecision?.status === 'WAITING_HUMAN'
       ? activeDecision.question
@@ -859,13 +958,15 @@ export function buildTicketViewModel(
     diffPatches,
     artifacts: [],
     inspector: {
-      headerTitle: isTerminal ? `${statusLabel} · 最终状态` : `${currentStageName} · 当前步骤`,
+      headerTitle: nextStep.kind === 'waiting_human' ? '等待你的决定' : '进展与下一步',
       bannerTone,
       bannerTitle,
       currentActionText,
+      nextStep,
       summaryText,
       candidateCommit: shortSha(candidateCommit),
       latestToolEvent: latestToolEv?.summary ?? null,
+      latestEventId: latestToolEv?.id ?? null,
       workBranch: ticket.worktree_path,
       costSummary: null,
       dialogueTitle: `与${currentStageName}代理对话`,
@@ -1208,9 +1309,7 @@ export function buildLegacyTaskViewModel(
     diffPatches,
     artifacts,
     inspector: {
-      headerTitle: isTerminal
-        ? `${statusLabel} · 最终状态`
-        : `${latestRun ? stageDisplayName(latestRun.stage) : statusLabel} · 当前步骤`,
+      headerTitle: isGate ? '等待你的决定' : '进展与下一步',
       bannerTone,
       bannerTitle,
       currentActionText:
@@ -1218,12 +1317,49 @@ export function buildLegacyTaskViewModel(
         (latestRun
           ? `第 ${latestRun.attempt} 轮 ${stageDisplayName(latestRun.stage)}（${humanStatusLabel(latestRun.status, meta)}）`
           : `当前状态：${statusLabel}`),
+      nextStep: isGate
+        ? {
+            kind: 'waiting_human',
+            title: '等待你确认后继续',
+            detail: gate?.question ?? '请在下方选择一个选项后继续。',
+            href: null,
+            linkLabel: null,
+          }
+        : isTerminal
+          ? {
+              kind:
+                task.status === 'S-FAILED' || task.status === 'S-REJECTED'
+                  ? 'failed'
+                  : 'done_no_pr',
+              title: statusLabel,
+              detail: null,
+              href: null,
+              linkLabel: null,
+            }
+          : task.control_mode === 'paused'
+            ? {
+                kind: 'paused',
+                title: '已暂停，等待恢复',
+                detail: '可点上方「恢复」交回 Agent 继续执行。',
+                href: null,
+                linkLabel: null,
+              }
+            : {
+                kind: 'running',
+                title: latestRun
+                  ? `正在执行 ${stageDisplayName(latestRun.stage)}`
+                  : '等待下一步执行',
+                detail: latestRun ? `第 ${latestRun.attempt} 轮执行。` : null,
+                href: null,
+                linkLabel: null,
+              },
       summaryText:
         (latestRun?.error_detail ? humanizeStatusPrefix(latestRun.error_detail) : null) ??
         (rfc?.body?.summary ? String(rfc.body.summary) : null) ??
         `共 ${runs.length} 轮执行，累计耗时 ${fmtDurationMs(totalRunMs)}。`,
       candidateCommit: null,
       latestToolEvent: latestTool?.summary ?? null,
+      latestEventId: latestTool?.id ?? null,
       workBranch: task.work_branch ?? null,
       costSummary: `${fmtCost(totalCost)} · ${totalTokens.toLocaleString('zh-CN')} tokens`,
       dialogueTitle: isGate ? '人工闸门裁决 / 澄清' : '任务上下文与对话',
@@ -1314,7 +1450,7 @@ export function buildWorkflowFallbackViewModel(
     diffPatches: [],
     artifacts: [],
     inspector: {
-      headerTitle: isDone || isBad ? `${statusLabel} · 最终状态` : '工作流 · 调度状态',
+      headerTitle: isBad ? '进展与下一步' : '工作流 · 调度状态',
       bannerTone: isDone
         ? 'done'
         : isBad
@@ -1326,9 +1462,41 @@ export function buildWorkflowFallbackViewModel(
       currentActionText:
         (wf.last_error ? humanizeStatusPrefix(wf.last_error) : null) ??
         `目标 ${wf.completion_target ?? 'branch_ready'}，共 ${nodes.length} 个图节点`,
+      nextStep: isDone
+        ? {
+            kind: 'done',
+            title: '流程已完成',
+            detail: null,
+            href: null,
+            linkLabel: null,
+          }
+        : isBad
+          ? {
+              kind: 'failed',
+              title: '流程已终止',
+              detail: wf.last_error ? humanizeStatusPrefix(wf.last_error) : null,
+              href: null,
+              linkLabel: null,
+            }
+          : wf.status === 'RUNNING'
+            ? {
+                kind: 'running',
+                title: '工作流运行中',
+                detail: '可在上方查看工作流图谱与 Ticket 进展。',
+                href: null,
+                linkLabel: null,
+              }
+            : {
+                kind: 'waiting_human',
+                title: '等待下一步调度',
+                detail: null,
+                href: null,
+                linkLabel: null,
+              },
       summaryText: wf.request ?? '尚未物化 Ticket 执行节点。',
       candidateCommit: shortSha(wf.baseline_commit),
       latestToolEvent: null,
+      latestEventId: null,
       workBranch: null,
       costSummary: null,
       dialogueTitle: '工作流只读摘要',

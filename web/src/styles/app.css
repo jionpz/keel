@@ -877,6 +877,51 @@ body {
   color: var(--keel-ink-2);
 }
 
+.keel-next-step {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border: 1px solid var(--keel-border-soft);
+  border-radius: 8px;
+  background: var(--keel-surface);
+}
+
+.keel-next-step.waiting_human {
+  border-color: var(--keel-amber-border);
+}
+
+.keel-next-step.failed,
+.keel-next-step.cancelled {
+  border-color: var(--keel-red-border);
+  background: var(--keel-red-wash);
+}
+
+.keel-next-step-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--keel-ink);
+}
+
+.keel-next-step-detail {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--keel-ink-3);
+}
+
+.keel-next-step-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.keel-next-step-actions .ant-btn-link {
+  padding: 0;
+  height: auto;
+}
+
 .keel-summary-box {
   background: var(--keel-surface-subtle);
   border-radius: 8px;
