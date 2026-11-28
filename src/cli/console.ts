@@ -21,6 +21,15 @@
 
 import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import {
+  answerManagedTicketDecision,
+  overrideManagedTicketDecision,
+} from '../control/managed/decision-store.js'
+import {
+  cancelManagedTicket,
+  pauseManagedTicket,
+  resumeManagedTicket,
+} from '../control/managed/ticket-control.js'
 import { controlTask } from '../control/task-control.js'
 import { CONTROL_ACTIONS, type ControlAction } from '../control/transition/control-mode.js'
 import { TASK_TRANSITIONS } from '../control/transition/table.js'
@@ -34,7 +43,12 @@ import {
 } from '../shared/ids.js'
 import { type AuthOptions, ConsoleAuth, resolveConsoleAuth } from './console-auth.js'
 import { CONSOLE_LOGIN_HTML } from './console-login-page.js'
-import { CONSOLE_HTML, CONSOLE_TOKEN_PLACEHOLDER } from './console-page.js'
+import {
+  CONSOLE_TOKEN_PLACEHOLDER,
+  readConsoleAsset,
+  renderConsoleIndexHtml,
+  resolveConsoleWebDir,
+} from './console-page.js'
 import { answerTask, DECISIONS, type Decision, decideTask } from './decide.js'
 
 const DEFAULT_PORT = 4321
@@ -142,6 +156,62 @@ const EVENT_LABELS: Record<string, string> = {
   UnrecoverableError: '不可恢复错误',
 }
 
+const MANAGED_STATUS_LABELS: Record<string, string> = {
+  ROUTING: '路由规划中',
+  PENDING: '等待依赖',
+  READY: '就绪排队',
+  RUNNING: '执行中',
+  WAITING_HUMAN: '等待人工',
+  WAITING_GATEWAY: '等待网关',
+  PAUSED: '已暂停',
+  PR_OPENED: 'PR 已创建',
+  CHECKING: 'CI 检查中',
+  PR_READY: '检查通过',
+  PR_CHECKS_FAILED: 'CI 检查失败',
+  ARCHIVED: '已归档',
+  DONE: '已完成',
+  FAILED: '已失败',
+  CANCELLED: '已取消',
+}
+
+const MANAGED_STAGE_LABELS: Record<string, string> = {
+  execute: '开发执行',
+  verify: '质量验证',
+  review: '代码评审',
+  land: '交付合并',
+  archive: '归档收口',
+}
+
+const MANAGED_EVENT_LABELS: Record<string, string> = {
+  ManagedTicketAttemptStarted: '启动执行轮次',
+  ManagedTicketProgress: '执行进展',
+  ManagedTicketStageCompleted: '阶段完成',
+  ManagedTicketReworkRequested: '评审要求返工',
+  ManagedTicketCompleted: 'Ticket 完成',
+  ManagedTicketPaused: '人工暂停',
+  ManagedTicketResumed: '人工恢复',
+  ManagedTicketCancelled: '人工取消',
+  ManagedTicketLeaseExpired: '租约过期',
+  ManagedTicketBudgetExhausted: '重试预算耗尽',
+  ManagedTicketTianwenStarted: '天问分析开始',
+  ManagedTicketTianwenUnavailable: '天问不可用',
+  ManagedTicketTianwenMemoryEscalated: '天问记忆升级',
+  ManagedTicketDecisionDelegated: '天问委托裁决',
+  ManagedTicketDecisionEscalated: '升级至人工决策',
+  ManagedTicketDecisionAnswered: '人工已答复决策',
+  ManagedTicketDecisionOverridden: '人工已覆盖决策',
+  ManagedTicketActionQueued: '外部动作已入队',
+  ManagedActionBlockedByControl: '控制面拦截待发动作',
+  ManagedActionControlBoundary: '外部动作已触发边界提醒',
+  ManagedActionBlocked: '动作已阻塞',
+  ManagedActionSucceeded: 'PR 动作成功',
+  ManagedActionSucceededWhileControlled: '受控态远端动作已完成',
+  ManagedChecksStarted: '开始轮询 CI 检查',
+  ManagedChecksPending: 'CI 检查进行中',
+  ManagedChecksPassed: 'CI 检查全部通过',
+  ManagedChecksFailed: 'CI 检查失败',
+}
+
 /**
  * 概览统计：近 14 天按天聚合 + 全量累计。
  *
@@ -216,6 +286,19 @@ export interface ConsoleActions {
     expectedMode: ControlMode | undefined,
     note: string | undefined,
   ): Promise<ActionReply>
+  ticketDecision?(
+    ticketTaskId: string,
+    requestId: string,
+    revision: number,
+    optionId: string,
+    mode: 'answer' | 'override',
+    reason: string | undefined,
+  ): Promise<ActionReply>
+  ticketControl?(
+    ticketTaskId: string,
+    action: 'pause' | 'resume' | 'cancel',
+    reason: string | undefined,
+  ): Promise<ActionReply>
 }
 
 export interface ConsoleDeps {
@@ -233,6 +316,8 @@ export interface ConsoleDeps {
   readonly boundHost?: string
   /** 经 HTTPS 反代时给会话 Cookie 加 Secure。 */
   readonly secureCookie?: boolean
+  /** Vite 构建产物目录；省略时自动解析 `dist/console-web`。 */
+  readonly webDir?: string
 }
 
 /** 以 keel_control 角色执行只读查询 —— 与 CLI 共用同一套连接与角色解析。 */
@@ -280,6 +365,55 @@ const defaultActions: ConsoleActions = {
     }
     return { status: 200, body: { ok: true, ...r.value } }
   },
+  async ticketDecision(ticketTaskId, requestId, revision, optionId, mode, reason) {
+    const ownerCheck = await asRole('keel_control', async (c) =>
+      c.query<{ managed_ticket_task_id: string | null }>(
+        'SELECT managed_ticket_task_id FROM managed_decision_request WHERE id=$1 AND revision=$2',
+        [requestId, revision],
+      ),
+    )
+    const row = ownerCheck.rows[0]
+    if (row === undefined) {
+      return {
+        status: 404,
+        body: { ok: false, kind: 'NOT_FOUND', error: '找不到 decision request' },
+      }
+    }
+    if (row.managed_ticket_task_id !== ticketTaskId) {
+      return {
+        status: 409,
+        body: { ok: false, kind: 'CONFLICT', error: '该决策请求不属于当前 ticket' },
+      }
+    }
+    const now = new Date().toISOString()
+    const res =
+      mode === 'override'
+        ? await overrideManagedTicketDecision(requestId, revision, optionId, reason ?? '', now)
+        : await answerManagedTicketDecision(requestId, revision, optionId, now)
+    if (!res.ok) {
+      return {
+        status: ACTION_STATUS[res.error.kind] ?? 400,
+        body: { ok: false, kind: res.error.kind, error: res.error.detail },
+      }
+    }
+    return { status: 200, body: { ok: true, ...res.value } }
+  },
+  async ticketControl(ticketTaskId, action, reason) {
+    const now = new Date().toISOString()
+    const res =
+      action === 'pause'
+        ? await pauseManagedTicket(ticketTaskId, reason ?? '控制台人工暂停', now)
+        : action === 'cancel'
+          ? await cancelManagedTicket(ticketTaskId, reason ?? '控制台人工取消', now)
+          : await resumeManagedTicket(ticketTaskId, now)
+    if (!res.ok) {
+      return {
+        status: ACTION_STATUS[res.error.kind] ?? 400,
+        body: { ok: false, kind: res.error.kind, error: res.error.detail },
+      }
+    }
+    return { status: 200, body: { ok: true, ...res.value } }
+  },
 }
 
 function metaPayload() {
@@ -291,6 +425,9 @@ function metaPayload() {
     },
     statusLabels: STATUS_LABELS,
     eventLabels: EVENT_LABELS,
+    managedStatusLabels: MANAGED_STATUS_LABELS,
+    managedStageLabels: MANAGED_STAGE_LABELS,
+    managedEventLabels: MANAGED_EVENT_LABELS,
     mainPath: MAIN_PATH,
     transitions: TASK_TRANSITIONS.map((t) => ({
       id: t.id,
@@ -305,15 +442,15 @@ function metaPayload() {
 /**
  * 页面与 API 统一的安全响应头。
  *
- * CSP 只放行本页真正需要的东西：内联样式 / 脚本（单文件页面的前提）、
- * 同源 fetch、内联 SVG；其余一律拒绝。页面里没有任何外部资源。
+ * CSP 只放行本页真正需要的东西：同源构建产物（/assets/*）、Ant Design 运行时 CSS-in-JS
+ * 注入样式（style-src 'unsafe-inline'）、登录页内联脚本、同源 fetch、内联 SVG；其余一律拒绝。
  */
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
   'referrer-policy': 'no-referrer',
   'content-security-policy':
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -454,7 +591,7 @@ export function createConsoleHandler(
   deps: ConsoleDeps,
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   const token = deps.token ?? randomBytes(16).toString('hex')
-  const page = CONSOLE_HTML.replace(CONSOLE_TOKEN_PLACEHOLDER, token)
+  const webDir = resolveConsoleWebDir(deps.webDir)
   const loginPage = CONSOLE_LOGIN_HTML.replace(CONSOLE_TOKEN_PLACEHOLDER, token)
   const act = deps.act ?? defaultActions
   const auth = new ConsoleAuth(deps.auth)
@@ -527,13 +664,46 @@ export function createConsoleHandler(
       return
     }
 
+    const ticketAction = /^\/api\/tickets\/([^/]+)\/(decision|control)$/.exec(path)
+    if (ticketAction !== null) {
+      await handleTicketAction(
+        act,
+        token,
+        boundHost,
+        req,
+        res,
+        method,
+        ticketAction[1] ?? '',
+        ticketAction[2] ?? '',
+      )
+      return
+    }
+
     if (method !== 'GET' && method !== 'HEAD') {
-      sendJson(res, 405, { error: '只接受 GET；写操作仅有 /api/tasks/:id/decide|answer|control' })
+      sendJson(res, 405, {
+        error:
+          '只接受 GET；写操作仅有 /api/tasks/:id/decide|answer|control 与 /api/tickets/:id/decision|control',
+      })
       return
     }
 
     if (path === '/' || path === '/index.html') {
-      sendText(res, 200, page, 'text/html; charset=utf-8')
+      sendText(res, 200, renderConsoleIndexHtml(webDir, token), 'text/html; charset=utf-8')
+      return
+    }
+
+    if (path.startsWith('/assets/')) {
+      const asset = readConsoleAsset(webDir, path)
+      if (asset === undefined) {
+        sendJson(res, 404, { error: 'asset not found', detail: `找不到静态资源：${path}` })
+        return
+      }
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'content-type': asset.contentType,
+        'cache-control': 'public, max-age=31536000, immutable',
+      })
+      res.end(method === 'HEAD' ? undefined : asset.content)
       return
     }
 
@@ -693,6 +863,33 @@ export function createConsoleHandler(
           ),
         ])
         sendJson(res, 200, { projection: 'legacy-v01', tasks: rows, repos })
+      } catch (e) {
+        sendJson(res, 503, {
+          error: '数据库不可用',
+          detail: message(e),
+          connection: connectionString(),
+        })
+      }
+      return
+    }
+
+    const ticketMatch = /^\/api\/tickets\/([^/]+)$/.exec(path)
+    if (ticketMatch !== null) {
+      const id = decodeURIComponent(ticketMatch[1] ?? '')
+      if (!UUID_RE.test(id)) {
+        sendJson(res, 404, { error: 'ticket not found', detail: `不是合法的 ticket id：${id}` })
+        return
+      }
+      try {
+        const detail = await loadTicketDetail(deps.query, id)
+        if (detail === undefined) {
+          sendJson(res, 404, { error: 'ticket not found', detail: `找不到 ticket ${id}` })
+          return
+        }
+        sendJson(res, 200, {
+          projection: 'jstack-managed-v1',
+          ...(detail as Record<string, unknown>),
+        })
       } catch (e) {
         sendJson(res, 503, {
           error: '数据库不可用',
@@ -913,6 +1110,262 @@ async function handleAction(
     sendJson(res, reply.status, reply.body)
   } catch (e) {
     sendJson(res, 500, { ok: false, error: message(e) })
+  }
+}
+
+const TICKET_CONTROL_ACTIONS = ['pause', 'resume', 'cancel'] as const
+
+async function handleTicketAction(
+  act: ConsoleActions,
+  token: string,
+  boundHost: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  rawId: string,
+  verb: string,
+): Promise<void> {
+  if (method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: '该端点只接受 POST' })
+    return
+  }
+
+  const id = decodeURIComponent(rawId)
+  if (!UUID_RE.test(id)) {
+    sendJson(res, 404, {
+      ok: false,
+      error: 'ticket not found',
+      detail: `不是合法的 ticket id：${id}`,
+    })
+    return
+  }
+
+  const rejected = writeRejection(req, token, boundHost)
+  if (rejected !== undefined) {
+    sendJson(res, rejected.status, { ok: false, error: rejected.error })
+    return
+  }
+
+  let payload: Record<string, unknown> | undefined
+  try {
+    payload = parseBody(await readBody(req))
+  } catch (e) {
+    if (!res.headersSent) sendJson(res, 413, { ok: false, error: message(e) })
+    return
+  }
+  if (payload === undefined) {
+    sendJson(res, 400, { ok: false, error: '请求体必须是 JSON 对象' })
+    return
+  }
+
+  try {
+    if (verb === 'control') {
+      const action = payload.action
+      if (
+        typeof action !== 'string' ||
+        !(TICKET_CONTROL_ACTIONS as readonly string[]).includes(action)
+      ) {
+        sendJson(res, 400, {
+          ok: false,
+          error: `action 必须是 ${TICKET_CONTROL_ACTIONS.join(' / ')}`,
+        })
+        return
+      }
+      if (
+        payload.reason !== undefined &&
+        (typeof payload.reason !== 'string' || payload.reason.length > 8000)
+      ) {
+        sendJson(res, 400, { ok: false, error: 'reason 必须是最多 8000 字的字符串' })
+        return
+      }
+      const reason = optionalText(payload.reason, 2000)
+      const fn = act.ticketControl ?? defaultActions.ticketControl
+      if (fn === undefined) throw new Error('ticketControl 未配置')
+      const reply = await fn(
+        id,
+        action as 'pause' | 'resume' | 'cancel',
+        reason === '' ? undefined : reason,
+      )
+      sendJson(res, reply.status, reply.body)
+      return
+    }
+
+    const requestId = payload.request_id
+    const revision = payload.revision
+    const optionId = payload.option_id
+    const mode = payload.mode === undefined ? 'answer' : payload.mode
+    if (typeof requestId !== 'string' || !UUID_RE.test(requestId)) {
+      sendJson(res, 400, { ok: false, error: 'request_id 必须是合法 UUID' })
+      return
+    }
+    if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 1) {
+      sendJson(res, 400, { ok: false, error: 'revision 必须是正整数' })
+      return
+    }
+    if (typeof optionId !== 'string' || optionId.trim() === '') {
+      sendJson(res, 400, { ok: false, error: 'option_id 不能为空' })
+      return
+    }
+    if (mode !== 'answer' && mode !== 'override') {
+      sendJson(res, 400, { ok: false, error: 'mode 必须是 answer / override' })
+      return
+    }
+    if (
+      payload.reason !== undefined &&
+      (typeof payload.reason !== 'string' || payload.reason.length > 8000)
+    ) {
+      sendJson(res, 400, { ok: false, error: 'reason 必须是最多 8000 字的字符串' })
+      return
+    }
+    const reason = optionalText(payload.reason, 2000)
+    if (mode === 'override' && (reason === undefined || reason === '')) {
+      sendJson(res, 400, { ok: false, error: '覆盖决策必须填写 reason' })
+      return
+    }
+    const fn = act.ticketDecision ?? defaultActions.ticketDecision
+    if (fn === undefined) throw new Error('ticketDecision 未配置')
+    const reply = await fn(
+      id,
+      requestId,
+      revision,
+      optionId.trim(),
+      mode,
+      reason === '' ? undefined : reason,
+    )
+    sendJson(res, reply.status, reply.body)
+  } catch (e) {
+    sendJson(res, 500, { ok: false, error: message(e) })
+  }
+}
+
+async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | undefined> {
+  const tickets = await query(
+    `SELECT t.id, t.repo_id, t.package_digest, t.ticket_id, t.ticket_title,
+            t.baseline_commit, t.worktree_path, t.current_stage, t.status,
+            t.completion_target, t.attempts, t.max_attempts, t.rework_count,
+            t.pending_decision_id, t.pending_decision_revision,
+            t.last_error, t.handoff, t.created_at, t.updated_at,
+            r.remote_url AS repo, r.provider AS repo_provider, r.default_branch
+     FROM managed_ticket_task t
+     JOIN repo r ON r.id = t.repo_id
+     WHERE t.id = $1`,
+    [id],
+  )
+  const ticket = tickets[0]
+  if (ticket === undefined) return undefined
+
+  const [nodes, stages, events, decisions, proposals, resolutions, actions, checkTargets] =
+    await Promise.all([
+      query(
+        `SELECT n.*, w.id AS workflow_id, w.status AS workflow_status, w.request AS workflow_request,
+                w.current_graph_version, w.completion_target AS workflow_completion_target,
+                w.external_issue AS workflow_external_issue, w.baseline_commit AS workflow_baseline_commit
+         FROM managed_workflow_node n
+         JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+         WHERE n.ticket_task_id = $1`,
+        [id],
+      ),
+      query(
+        `SELECT id, task_id, stage, attempt, status, package_digest, baseline_commit,
+                input_commit, output_commit, input_digest, output_digest, evidence_digest,
+                result, evidence, usage, error, reused_from_evidence_id, gate_digest,
+                started_at, ended_at
+         FROM managed_ticket_stage
+         WHERE task_id = $1
+         ORDER BY started_at ASC, attempt ASC`,
+        [id],
+      ),
+      query(
+        `SELECT seq, task_id, type, payload, occurred_at
+         FROM managed_ticket_event
+         WHERE task_id = $1
+         ORDER BY seq ASC`,
+        [id],
+      ),
+      query(
+        `SELECT id, revision, decision_key, kind, question, options, suggested_option_id,
+                constraints, missing_information, impact, action_category, status,
+                expires_at, created_at, updated_at
+         FROM managed_decision_request
+         WHERE managed_ticket_task_id = $1
+         ORDER BY created_at ASC, revision ASC`,
+        [id],
+      ),
+      query(
+        `SELECT p.id, p.request_id, p.request_revision, p.payload, p.created_at
+         FROM managed_tianwen_proposal p
+         JOIN managed_decision_request d ON d.id = p.request_id AND d.revision = p.request_revision
+         WHERE d.managed_ticket_task_id = $1
+         ORDER BY p.created_at ASC`,
+        [id],
+      ),
+      query(
+        `SELECT r.id, r.request_id, r.request_revision, r.disposition, r.answer_option_id,
+                r.answer, r.rationale, r.evidence_grade, r.actor, r.resolved_at
+         FROM managed_decision_resolution r
+         JOIN managed_decision_request d ON d.id = r.request_id AND d.revision = r.request_revision
+         WHERE d.managed_ticket_task_id = $1
+         ORDER BY r.resolved_at ASC`,
+        [id],
+      ),
+      query(
+        `SELECT i.id AS intent_id, i.action, i.remote_url AS target_remote_url,
+                i.base_branch, i.head_branch, i.head_sha, i.pr_title, i.created_at AS intent_created_at,
+                o.id AS outbox_id, o.status AS outbox_status, o.remote_kind, o.remote_id,
+                o.remote_url AS pr_url, o.result AS outbox_result, o.last_error AS outbox_error,
+                o.updated_at AS outbox_updated_at
+         FROM managed_action_intent i
+         LEFT JOIN managed_action_outbox o ON o.action_intent_id = i.id
+         WHERE i.task_id = $1
+         ORDER BY i.created_at DESC`,
+        [id],
+      ),
+      query(
+        `SELECT id, pr_number, pr_url, base_branch, head_branch, head_sha,
+                required_checks, status, attempts, last_observed_at,
+                last_error, updated_at
+         FROM managed_check_target
+         WHERE task_id = $1
+         ORDER BY updated_at DESC`,
+        [id],
+      ),
+    ])
+
+  const node = nodes[0] ?? null
+  let siblings: readonly Row[] = []
+  let evidence: readonly Row[] = []
+  if (node !== null && node.workflow_id !== undefined) {
+    const [siblingRows, evidenceRows] = await Promise.all([
+      query(
+        `SELECT to_jsonb(nodes) AS node FROM (${WORKFLOW_NODE_SELECT}
+         WHERE n.workflow_id = $1 AND n.graph_version = $2
+         ORDER BY n.node_key) nodes`,
+        [node.workflow_id, node.current_graph_version],
+      ),
+      query(
+        `SELECT id, stage, input_commit, target_digest, status, invalidated_reason, created_at
+         FROM managed_workflow_evidence
+         WHERE node_id = $1
+         ORDER BY created_at DESC`,
+        [node.id],
+      ),
+    ])
+    siblings = siblingRows.map((row) => row.node as Row)
+    evidence = evidenceRows
+  }
+
+  return {
+    ticket,
+    node,
+    siblings,
+    stages,
+    events,
+    decisions,
+    proposals,
+    resolutions,
+    actions,
+    checkTargets,
+    evidence,
   }
 }
 

@@ -2,10 +2,14 @@ import { defineConfig } from 'vitest/config'
 import { ACCEPTANCE_GLOB, BASE_EXCLUDE, SHARED_TEST_CONFIG } from './vitest.shared.js'
 
 export default defineConfig({
+  // web/src 下的 .tsx 用 React 17+ 的自动 JSX 运行时；根 tsconfig 不声明 jsx，
+  // 不显式指定时 Vitest 会按 classic 运行时编译，测试里直接报 `React is not defined`。
+  esbuild: { jsx: 'automatic', jsxImportSource: 'react' },
+
   test: {
     ...SHARED_TEST_CONFIG,
 
-    include: ['src/**/*.test.ts'],
+    include: ['src/**/*.test.ts', 'web/src/**/*.test.ts', 'web/src/**/*.test.tsx'],
 
     // 验收测试不进默认 check —— 理由见 src/acceptance/README.md。
     //

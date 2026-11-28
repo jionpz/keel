@@ -1,0 +1,483 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { App } from './App.js'
+import type { TicketDetailResponse } from './types.js'
+import { buildTicketViewModel } from './utils/detailViewModel.js'
+import {
+  groupByRepo,
+  projectGroupOf,
+  recordKind,
+  recordNeedsHuman,
+  workItems,
+} from './utils/workItems.js'
+
+beforeAll(() => {
+  Object.defineProperty(window, 'matchMedia', {
+    writable: true,
+    value: (query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }),
+  })
+  window.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+})
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+describe('WorkItem 投影与项目分组（ADR-0013）', () => {
+  it('零 ticket workflow 保留规划项，有 ticket 后展开真实 ticket', () => {
+    const repo = 'https://github.com/jionpz/keel.git'
+    const items = workItems(
+      [],
+      [
+        {
+          id: 'wf-plan',
+          repo,
+          status: 'ROUTING',
+          request: '规划中的流程',
+          updated_at: '2026-11-28T09:00:00Z',
+        },
+        {
+          id: 'wf-active',
+          repo,
+          status: 'READY',
+          updated_at: '2026-11-28T10:00:00Z',
+          tickets: [
+            {
+              ticket_task_id: 't-173',
+              ticket_id: 'keel-173',
+              external_issue: 'jionpz/keel#173',
+              ticket_title: '验证恢复',
+              ticket_status: 'RUNNING',
+              current_stage: 'verify',
+              activity_at: '2026-11-28T10:10:00Z',
+            },
+          ],
+        },
+      ],
+    )
+    expect(items.map((i) => i.item_type)).toEqual(['ticket', 'workflow'])
+    expect(items[0]?.shortRef).toBe('#173')
+  })
+
+  it('区分天问 PROCESSING 与 WAITING_HUMAN 人工待办计数', () => {
+    const repo = 'https://github.com/jionpz/keel.git'
+    const items = workItems(
+      [{ id: 'legacy-1', title: '人工复核', status: 'S-HUMAN_REVIEW', repo }],
+      [
+        {
+          id: 'wf-1',
+          repo,
+          status: 'WAITING_HUMAN',
+          node_count: 2,
+          run_count: 3,
+          tickets: [
+            {
+              ticket_task_id: 't-1',
+              ticket_id: 'T-1',
+              ticket_status: 'WAITING_HUMAN',
+              decision_status: 'PROCESSING',
+            },
+            {
+              ticket_task_id: 't-2',
+              ticket_id: 'T-2',
+              ticket_status: 'WAITING_HUMAN',
+              decision_status: 'WAITING_HUMAN',
+            },
+          ],
+        },
+      ],
+    )
+    const first = items[0]
+    const tianwen = items.find((i) => i.id === 't-1')
+    const human = items.find((i) => i.id === 't-2')
+    if (!first || !tianwen || !human) throw new Error('缺少测试工作项')
+    expect(recordNeedsHuman(first)).toBe(true)
+    expect(recordNeedsHuman(tianwen)).toBe(false)
+    expect(recordKind(tianwen)).toBe('stage')
+    expect(projectGroupOf(tianwen)).toBe('stage')
+    expect(recordNeedsHuman(human)).toBe(true)
+    expect(projectGroupOf(human)).toBe('needs')
+
+    const projects = groupByRepo(items, [
+      { id: 'r1', provider: 'github', repo },
+      { id: 'r2', provider: 'github', repo: 'https://github.com/jionpz/empty.git' },
+    ])
+    expect(projects).toHaveLength(2)
+    expect(projects[0]?.needsYou).toBe(2)
+    expect(projects[1]?.items).toEqual([])
+  })
+})
+
+describe('Ticket 视图模型映射', () => {
+  it('把 stage、事件、依赖关系与关联 PR 映射到三栏工作台模型', () => {
+    const detail: TicketDetailResponse = {
+      projection: 'jstack-managed-v1',
+      ticket: {
+        id: 't-173',
+        repo_id: 'r1',
+        package_digest: 'a'.repeat(64),
+        ticket_id: 'keel-173',
+        ticket_title: '验证恢复',
+        baseline_commit: '1234567890',
+        worktree_path: '/tmp/wt',
+        current_stage: 'verify',
+        status: 'RUNNING',
+        completion_target: 'pr_ready',
+        attempts: 1,
+        max_attempts: 10,
+        rework_count: 0,
+        pending_decision_id: null,
+        pending_decision_revision: null,
+        last_error: null,
+        handoff: null,
+        created_at: '2026-11-28T10:00:00Z',
+        updated_at: '2026-11-28T10:10:00Z',
+        repo: 'https://github.com/jionpz/keel.git',
+        repo_provider: 'github',
+      },
+      node: {
+        node_key: 'verify-recovery',
+        external_issue: 'jionpz/keel#173',
+        depends_on: ['recovery-policy'],
+        acceptance: ['确认环境故障不会占用代码返工次数'],
+      },
+      siblings: [
+        {
+          node_key: 'recovery-policy',
+          ticket_id: 'keel-169',
+          external_issue: 'jionpz/keel#169',
+          ticket_task_id: 't-169',
+        },
+        {
+          node_key: 'verify-recovery',
+          ticket_id: 'keel-173',
+          external_issue: 'jionpz/keel#173',
+          ticket_task_id: 't-173',
+        },
+      ],
+      stages: [
+        {
+          id: 's1',
+          task_id: 't-173',
+          stage: 'execute',
+          attempt: 1,
+          status: 'SUCCEEDED',
+          baseline_commit: '1234567890',
+          input_commit: '1234567890',
+          output_commit: '8fa04df123456',
+          result: { summary: '已提交回归用例' },
+          evidence: null,
+          usage: null,
+          error: null,
+          started_at: '2026-11-28T10:05:00Z',
+          ended_at: '2026-11-28T10:06:00Z',
+        },
+        {
+          id: 's2',
+          task_id: 't-173',
+          stage: 'verify',
+          attempt: 1,
+          status: 'RUNNING',
+          baseline_commit: '1234567890',
+          input_commit: '8fa04df123456',
+          output_commit: null,
+          result: null,
+          evidence: null,
+          usage: null,
+          error: null,
+          started_at: '2026-11-28T10:07:00Z',
+          ended_at: null,
+        },
+      ],
+      events: [
+        {
+          seq: 1,
+          task_id: 't-173',
+          type: 'ManagedTicketStageCompleted',
+          payload: { stage: 'execute', nextStage: 'verify' },
+          occurred_at: '2026-11-28T10:06:18Z',
+        },
+        {
+          seq: 2,
+          task_id: 't-173',
+          type: 'ManagedTicketProgress',
+          payload: { stage: 'verify', message: '第 3 项运行中。' },
+          occurred_at: '2026-11-28T10:09:58Z',
+        },
+      ],
+      decisions: [],
+      proposals: [],
+      resolutions: [],
+      actions: [],
+      checkTargets: [
+        {
+          id: 'chk-1',
+          pr_number: 173,
+          pr_url: 'https://github.com/jionpz/keel/pull/173',
+          base_branch: 'main',
+          head_branch: 'ai/t-173',
+          head_sha: '8fa04df123456',
+          required_checks: ['ci/test'],
+          status: 'CHECKING',
+          attempts: 1,
+          last_observed_at: '2026-11-28T10:10:00Z',
+          last_error: null,
+          updated_at: '2026-11-28T10:10:00Z',
+        },
+      ],
+      evidence: [],
+    }
+
+    const vm = buildTicketViewModel(detail, null, Date.parse('2026-11-28T10:10:10Z'))
+    expect(vm.title).toBe('#173 验证恢复')
+    expect(vm.steps.find((s) => s.key === 'execute')?.status).toBe('done')
+    expect(vm.steps.find((s) => s.key === 'verify')?.status).toBe('active')
+    expect(vm.relations[0]?.label).toContain('#173 依赖 #169')
+    expect(vm.prs[0]?.title).toBe('PR #173')
+    expect(vm.inspector.headerTitle).toBe('验证 · 当前步骤')
+    expect(vm.inspector.candidateCommit).toBe('8fa04df')
+    expect(vm.inspector.latestToolEvent).toBe('第 3 项运行中。')
+    expect(vm.timeline).toHaveLength(2)
+  })
+})
+
+describe('Keel AntD 三栏工作台 UI 集成', () => {
+  it('渲染三栏布局、筛选团队动态并在等待人工时提交决策', async () => {
+    const ticketUuid = '11111111-1111-4111-8111-111111111111'
+    const decisionUuid = '22222222-2222-4222-8222-222222222222'
+    const calls: { url: string; method: string; body?: string }[] = []
+
+    const metaTag = document.createElement('meta')
+    metaTag.name = 'keel-console-token'
+    metaTag.content = 'ui-test-token'
+    document.head.appendChild(metaTag)
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+      })
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: { WAITING_HUMAN: '等待人工', RUNNING: '执行中' },
+          managedStageLabels: { verify: '质量验证' },
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: [],
+          repos: [
+            {
+              id: 'r1',
+              provider: 'github',
+              repo: 'https://github.com/jionpz/keel.git',
+              default_branch: 'main',
+            },
+          ],
+        })
+      }
+      if (url === '/api/workflows') {
+        return okJson({
+          workflows: [
+            {
+              id: 'wf-1',
+              repo: 'https://github.com/jionpz/keel.git',
+              repo_provider: 'github',
+              status: 'WAITING_HUMAN',
+              waiting_human: 1,
+              node_count: 1,
+              run_count: 2,
+              tickets: [
+                {
+                  node_key: 'verify-recovery',
+                  ticket_task_id: ticketUuid,
+                  ticket_id: 'keel-173',
+                  external_issue: 'jionpz/keel#173',
+                  ticket_title: '验证恢复',
+                  ticket_status: 'WAITING_HUMAN',
+                  current_stage: 'verify',
+                  decision_status: 'WAITING_HUMAN',
+                  decision_question: '是否批准环境故障不计入代码返工次数？',
+                  activity_at: '2026-11-28T10:10:00Z',
+                },
+              ],
+            },
+          ],
+        })
+      }
+      if (url === `/api/tickets/${ticketUuid}`) {
+        return okJson({
+          projection: 'jstack-managed-v1',
+          ticket: {
+            id: ticketUuid,
+            repo_id: 'r1',
+            package_digest: 'a'.repeat(64),
+            ticket_id: 'keel-173',
+            ticket_title: '验证恢复',
+            baseline_commit: '8fa04df1234',
+            worktree_path: '/tmp/wt',
+            current_stage: 'verify',
+            status: 'WAITING_HUMAN',
+            completion_target: 'pr_ready',
+            attempts: 1,
+            max_attempts: 10,
+            rework_count: 0,
+            pending_decision_id: decisionUuid,
+            pending_decision_revision: 1,
+            last_error: null,
+            handoff: null,
+            created_at: '2026-11-28T10:00:00Z',
+            updated_at: '2026-11-28T10:10:00Z',
+            repo: 'https://github.com/jionpz/keel.git',
+            repo_provider: 'github',
+          },
+          node: {
+            node_key: 'verify-recovery',
+            external_issue: 'jionpz/keel#173',
+            depends_on: ['recovery-policy'],
+            acceptance: ['确认环境故障不会占用代码返工次数'],
+          },
+          siblings: [
+            {
+              node_key: 'recovery-policy',
+              external_issue: 'jionpz/keel#169',
+              ticket_id: 'keel-169',
+            },
+            {
+              node_key: 'verify-recovery',
+              external_issue: 'jionpz/keel#173',
+              ticket_id: 'keel-173',
+              ticket_task_id: ticketUuid,
+            },
+          ],
+          stages: [
+            {
+              id: 's1',
+              task_id: ticketUuid,
+              stage: 'execute',
+              attempt: 1,
+              status: 'SUCCEEDED',
+              baseline_commit: '8fa04df1234',
+              input_commit: '8fa04df1234',
+              output_commit: '8fa04df1234',
+              result: { summary: '已提交回归用例' },
+              evidence: null,
+              usage: null,
+              error: null,
+              started_at: '2026-11-28T10:05:00Z',
+              ended_at: '2026-11-28T10:06:00Z',
+            },
+          ],
+          events: [
+            {
+              seq: 1,
+              task_id: ticketUuid,
+              type: 'ManagedTicketAttemptStarted',
+              payload: { stage: 'verify', attempt: 1 },
+              occurred_at: '2026-11-28T10:07:41Z',
+            },
+            {
+              seq: 2,
+              task_id: ticketUuid,
+              type: 'ManagedTicketProgress',
+              payload: { stage: 'verify', message: '第 2 项通过。' },
+              occurred_at: '2026-11-28T10:08:17Z',
+            },
+          ],
+          decisions: [
+            {
+              id: decisionUuid,
+              revision: 1,
+              decision_key: 'verify-env',
+              kind: 'recovery',
+              question: '是否批准环境故障不计入代码返工次数？',
+              options: [
+                { id: 'approve_continue', label: '批准继续' },
+                { id: 'abort', label: '中止取消' },
+              ],
+              suggested_option_id: 'approve_continue',
+              action_category: 'local',
+              status: 'WAITING_HUMAN',
+              created_at: '2026-11-28T10:10:00Z',
+              updated_at: '2026-11-28T10:10:00Z',
+            },
+          ],
+          proposals: [],
+          resolutions: [],
+          actions: [],
+          checkTargets: [],
+          evidence: [],
+        })
+      }
+      if (url === `/api/tickets/${ticketUuid}/decision`) {
+        return okJson({
+          ok: true,
+          requestId: decisionUuid,
+          optionId: 'approve_continue',
+          taskStatus: 'READY',
+        })
+      }
+      return okJson({})
+    })
+
+    render(<App />)
+
+    await waitFor(() => {
+      expect(screen.getByText('团队动态')).toBeTruthy()
+    })
+
+    expect(screen.getByText('项目 · keel')).toBeTruthy()
+    expect(screen.getByText('GitHub 仓库')).toBeTruthy()
+    expect(screen.getByText('验证 · 当前步骤')).toBeTruthy()
+    expect(screen.getByText('8fa04df')).toBeTruthy()
+    expect(screen.getByText('确认环境故障不会占用代码返工次数')).toBeTruthy()
+    // 同一条工具事件会同时出现在中栏时间线和右栏「最新工具事件」，属预期，故按「至少一处」断言。
+    expect(screen.getAllByText('第 2 项通过。').length).toBeGreaterThan(0)
+
+    // 筛选仅工具事件
+    fireEvent.click(screen.getByText('仅工具事件'))
+    expect(screen.queryByText(/开始执行 验证/)).toBeNull()
+    expect(screen.getAllByText('第 2 项通过。').length).toBeGreaterThan(0)
+
+    // 点击发送提交决策
+    fireEvent.click(screen.getByText('发送'))
+    await waitFor(() => {
+      const post = calls.find(
+        (c) => c.url === `/api/tickets/${ticketUuid}/decision` && c.method === 'POST',
+      )
+      expect(post).toBeTruthy()
+      expect(post?.body).toContain('approve_continue')
+    })
+
+    metaTag.remove()
+  })
+})

@@ -4,13 +4,10 @@
 
 ---
 
-## 状态:部分填充
+## 状态:已按 SPA 架构更新
 
-本项目的主体仍是纯后端(TypeScript / Node)。2026-10-27 起多了第一份真实前端代码:
-`src/cli/console.ts` + `src/cli/console-page.ts`(只读 Web 控制台)。
-
-因此**只**填写与它相关的约定;其余文件继续保持留空 ——
-「记录现实而非理想」的规则不变,没有对应代码的地方不凭空发明。
+本项目主体为 TypeScript / Node 后端，前端控制台源码位于 `web/`（React + TypeScript + Ant Design + Vite SPA），
+构建产物位于 `dist/console-web/`，由 `src/cli/console.ts` 与 `src/cli/console-page.ts` 托管。
 
 ---
 
@@ -18,7 +15,7 @@
 
 | Guide | Description | Status |
 |-------|-------------|--------|
-| [Console Guidelines](./console-guidelines.md) | 只读控制台:单文件零构建、GET-only、数据口径与 CLI 一致、404/503 纪律 | ✅ 已填（`10-27-console-and-demo-app`） |
+| [Console Guidelines](./console-guidelines.md) | Web 控制台：React + Ant Design + Vite SPA、三栏工作台、只读 SELECT 与受控写入口、鉴权纪律 | ✅ 已更新 |
 | [Directory Structure](./directory-structure.md) | Module organization and file layout | To fill |
 | [Component Guidelines](./component-guidelines.md) | Component patterns, props, composition | To fill |
 | [Hook Guidelines](./hook-guidelines.md) | Custom hooks, data fetching patterns | To fill |

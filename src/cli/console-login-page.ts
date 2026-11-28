@@ -21,47 +21,26 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
 <title>登录 · Keel 工程运行时控制台</title>
 <style>
   :root {
-    color-scheme: light dark;
-    /* 与 console-page.ts 的 :root 保持同一组值。 */
-    --paper: #edf0f2;
-    --panel: #f8f9fa;
+    color-scheme: light;
+    /* 与新版 Keel 工作台保持同一组翡翠绿 + 净白底色。 */
+    --paper: #f6f8f9;
+    --panel: #f9fafb;
     --panel-2: #ffffff;
-    --code-bg: #e8ecef;
-    --ink: #12181d;
-    --ink-2: #3e4a52;
-    --ink-3: #64707a;
-    --rule: rgba(18, 24, 29, 0.14);
-    --rule-strong: rgba(18, 24, 29, 0.30);
-    --hover: rgba(18, 24, 29, 0.04);
-    --signal: #a65a00;
-    --signal-wash: rgba(166, 90, 0, 0.08);
-    --bad: #8e2f2b;
-    --grid: rgba(18, 24, 29, 0.045);
-    --shadow: rgba(18, 24, 29, 0.38);
-    --inset: rgba(255, 255, 255, 0.55);
+    --code-bg: #f1f4f6;
+    --ink: #111827;
+    --ink-2: #4b5563;
+    --ink-3: #6b7280;
+    --rule: rgba(17, 24, 39, 0.10);
+    --rule-strong: rgba(17, 24, 39, 0.18);
+    --hover: rgba(17, 24, 39, 0.04);
+    --signal: #0d8a65;
+    --signal-wash: rgba(13, 138, 101, 0.10);
+    --bad: #dc2626;
+    --grid: rgba(13, 138, 101, 0.045);
+    --shadow: rgba(17, 24, 39, 0.12);
+    --inset: rgba(255, 255, 255, 0.85);
     --mono: "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
-    --sans: "Avenir Next", "Avenir", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  }
-
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --paper: #10161b;
-      --panel: #151c21;
-      --panel-2: #1a2228;
-      --code-bg: #0c1216;
-      --ink: #e7edf1;
-      --ink-2: #b3bfc7;
-      --ink-3: #7f8c95;
-      --rule: rgba(231, 237, 241, 0.13);
-      --rule-strong: rgba(231, 237, 241, 0.26);
-      --hover: rgba(231, 237, 241, 0.05);
-      --signal: #e0a05c;
-      --signal-wash: rgba(224, 160, 92, 0.12);
-      --bad: #d97a72;
-      --grid: rgba(231, 237, 241, 0.04);
-      --shadow: rgba(0, 0, 0, 0.62);
-      --inset: rgba(255, 255, 255, 0.04);
-    }
+    --sans: "Inter", "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, sans-serif;
   }
 
   * { box-sizing: border-box; }
@@ -246,8 +225,8 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
     margin-top: 20px;
     border: 0;
     border-radius: 9px;
-    background: var(--ink);
-    color: var(--paper);
+    background: var(--signal);
+    color: #ffffff;
     font: 600 14px var(--sans);
     letter-spacing: 0.08em;
     cursor: pointer;
