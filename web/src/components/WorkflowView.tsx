@@ -1,8 +1,17 @@
 import { BranchesOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, Empty, Select, Space, Table, Tag } from 'antd'
+import { Alert, Button, Card, Collapse, Empty, Select, Space, Table, Tag, Tooltip } from 'antd'
 import type { ConsoleMeta, WorkflowDetailResponse, WorkflowRecord } from '../types.js'
-import { fmtTime, shortId, shortSha } from '../utils/format.js'
-import { managedFallbackLabel } from '../utils/workItems.js'
+import { extractIssueRefNumber, fmtTime, shortId, shortSha } from '../utils/format.js'
+import { humanStatusLabel } from '../utils/statusText.js'
+import {
+  completionTargetLabel,
+  dependencyLabels,
+  summarizeEvidence,
+  workflowIssueRef,
+  workflowOptionLabel,
+  workflowShortTitle,
+  workflowStageLabel,
+} from '../utils/workflowView.js'
 
 interface WorkflowViewProps {
   readonly workflows: readonly WorkflowRecord[]
@@ -12,6 +21,19 @@ interface WorkflowViewProps {
   readonly error: string
   readonly onSelectWorkflow: (id: string) => void
   readonly onOpenTicket: (ticketTaskId: string) => void
+}
+
+function nodeRef(node: {
+  external_issue?: string | null
+  ticket_id?: string
+  node_key?: string
+}): string {
+  return (
+    extractIssueRefNumber(node.external_issue ?? null) ??
+    node.ticket_id ??
+    shortId(node.node_key ?? '') ??
+    '未命名节点'
+  )
 }
 
 export function WorkflowView({
@@ -26,6 +48,7 @@ export function WorkflowView({
   const wf = detail?.workflow
   const nodes = detail?.nodes ?? []
   const evidence = detail?.evidence ?? []
+  const evidenceSummary = summarizeEvidence(evidence)
 
   return (
     <div className="keel-page-scroll">
@@ -45,12 +68,12 @@ export function WorkflowView({
               托管工作流图谱
             </h1>
             <div style={{ color: 'var(--keel-ink-3)', fontSize: 12.5, marginTop: 4 }}>
-              projection=jstack-managed-v1 · 只读 DAG 与阶段证据
+              只读运维视图 · 节点、阶段与证据
             </div>
           </div>
 
           <Select
-            style={{ minWidth: 320 }}
+            style={{ minWidth: 480, maxWidth: 640 }}
             value={selectedWorkflowId ?? undefined}
             placeholder="选择托管工作流"
             onChange={(val) => {
@@ -58,7 +81,7 @@ export function WorkflowView({
             }}
             options={workflows.map((w) => ({
               value: w.id,
-              label: `${shortId(w.id)} · ${w.request ?? '未命名工作流'} (${w.status})`,
+              label: <span title={w.request ?? ''}>{workflowOptionLabel(w)}</span>,
             }))}
           />
         </div>
@@ -73,14 +96,20 @@ export function WorkflowView({
           <>
             <Card
               size="small"
-              title={`工作流 ${shortId(wf.id)} · ${wf.request ?? ''}`}
+              title={
+                <Tooltip title={wf.request ?? ''}>
+                  <span>
+                    工作流 {workflowIssueRef(wf)} · {workflowShortTitle(wf.request, 40)}
+                  </span>
+                </Tooltip>
+              }
               extra={
                 <Tag
                   color={
                     wf.status === 'DONE' ? 'success' : wf.status === 'FAILED' ? 'error' : 'green'
                   }
                 >
-                  {meta?.managedStatusLabels?.[wf.status] ?? managedFallbackLabel(wf.status)}
+                  {humanStatusLabel(wf.status, meta)}
                 </Tag>
               }
             >
@@ -92,14 +121,13 @@ export function WorkflowView({
                   </strong>
                 </span>
                 <span>
-                  交付目标：
-                  <strong className="mono">{wf.completion_target ?? 'branch_ready'}</strong>
+                  交付目标：<strong>{completionTargetLabel(wf.completion_target)}</strong>
                 </span>
                 <span>
                   基准提交：<code className="mono">{shortSha(wf.baseline_commit)}</code>
                 </span>
                 <span>
-                  最近更新：<span>{fmtTime(wf.updated_at)}</span>
+                  最近更新：<span>{fmtTime(wf.updated_at ?? wf.activity_at)}</span>
                 </span>
               </Space>
             </Card>
@@ -112,9 +140,9 @@ export function WorkflowView({
                 dataSource={[...nodes]}
                 columns={[
                   {
-                    title: 'node_key',
-                    dataIndex: 'node_key',
-                    render: (v: string) => <code className="mono">{v}</code>,
+                    title: '节点',
+                    key: 'node',
+                    render: (_v, r) => <span style={{ fontWeight: 600 }}>{nodeRef(r)}</span>,
                   },
                   {
                     title: 'Ticket',
@@ -133,10 +161,16 @@ export function WorkflowView({
                       return (
                         <Tag
                           color={
-                            st === 'WAITING_HUMAN' ? 'warning' : st === 'FAILED' ? 'error' : 'green'
+                            st === 'WAITING_HUMAN' || st === 'PENDING'
+                              ? 'warning'
+                              : st === 'FAILED'
+                                ? 'error'
+                                : st === 'DONE'
+                                  ? 'success'
+                                  : 'green'
                           }
                         >
-                          {meta?.managedStatusLabels?.[st] ?? managedFallbackLabel(st)}
+                          {humanStatusLabel(st, meta)}
                         </Tag>
                       )
                     },
@@ -144,13 +178,15 @@ export function WorkflowView({
                   {
                     title: '当前阶段',
                     dataIndex: 'current_stage',
-                    render: (v: string | null) => (v ? <code className="mono">{v}</code> : '—'),
+                    render: (v: string | null) => workflowStageLabel(v),
                   },
                   {
                     title: '依赖',
                     dataIndex: 'depends_on',
-                    render: (deps: readonly string[] | undefined) =>
-                      deps && deps.length > 0 ? deps.join(', ') : '无',
+                    render: (deps: readonly string[] | undefined) => {
+                      const labels = dependencyLabels(deps, nodes)
+                      return labels.length > 0 ? labels.join('、') : '无'
+                    },
                   },
                   {
                     title: '操作',
@@ -165,41 +201,146 @@ export function WorkflowView({
                           打开三栏工作台
                         </Button>
                       ) : (
-                        <span style={{ color: 'var(--keel-ink-3)' }}>尚未物化</span>
+                        <span style={{ color: 'var(--keel-ink-3)' }}>
+                          尚未物化 · 等待调度器创建 Ticket
+                        </span>
                       ),
                   },
                 ]}
               />
             </Card>
 
-            <Card size="small" title={`阶段证据 (${evidence.length})`}>
-              <Table
-                size="small"
-                pagination={false}
-                rowKey={(r) => String(r.id ?? Math.random())}
-                dataSource={[...evidence]}
-                columns={[
-                  {
-                    title: 'stage',
-                    dataIndex: 'stage',
-                    render: (v: string) => <code className="mono">{v}</code>,
-                  },
-                  { title: 'status', dataIndex: 'status', render: (v: string) => <Tag>{v}</Tag> },
-                  {
-                    title: 'input_commit',
-                    dataIndex: 'input_commit',
-                    render: (v: string) => <code className="mono">{shortSha(v)}</code>,
-                  },
-                  {
-                    title: 'target_digest',
-                    dataIndex: 'target_digest',
-                    render: (v: string) => (
-                      <code className="mono">{String(v ?? '').slice(0, 12)}</code>
+            <Card
+              size="small"
+              title={`阶段证据 (${evidenceSummary.length} 个阶段 / ${evidence.length} 条)`}
+            >
+              {evidenceSummary.length === 0 ? (
+                <Empty description="暂无阶段证据" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+              ) : (
+                <Table
+                  size="small"
+                  pagination={false}
+                  rowKey={(r) => r.stage}
+                  dataSource={evidenceSummary}
+                  expandable={{
+                    expandedRowRender: (row) => (
+                      <Table
+                        size="small"
+                        pagination={false}
+                        rowKey={(item) => item.id}
+                        dataSource={[...row.items]}
+                        columns={[
+                          {
+                            title: '状态',
+                            key: 'status',
+                            width: 100,
+                            render: (_v, item) => (
+                              <Tag
+                                color={
+                                  item.statusLabel === '有效'
+                                    ? 'green'
+                                    : item.statusLabel === '已失效'
+                                      ? 'default'
+                                      : 'warning'
+                                }
+                              >
+                                {item.statusLabel}
+                              </Tag>
+                            ),
+                          },
+                          {
+                            title: '时间',
+                            key: 'time',
+                            width: 160,
+                            render: (_v, item) => (
+                              <span className="tabular" style={{ fontSize: 12 }}>
+                                {fmtTime(item.timeIso)}
+                              </span>
+                            ),
+                          },
+                          {
+                            title: '技术详情',
+                            key: 'tech',
+                            render: (_v, item) => (
+                              <Collapse
+                                ghost
+                                size="small"
+                                items={[
+                                  {
+                                    key: 'raw',
+                                    label: '查看原始字段',
+                                    children: (
+                                      <pre
+                                        className="mono"
+                                        style={{
+                                          margin: 0,
+                                          fontSize: 11,
+                                          whiteSpace: 'pre-wrap',
+                                          wordBreak: 'break-all',
+                                        }}
+                                      >
+                                        {JSON.stringify(item.raw, null, 2)}
+                                      </pre>
+                                    ),
+                                  },
+                                ]}
+                              />
+                            ),
+                          },
+                        ]}
+                      />
                     ),
-                  },
-                ]}
-              />
+                  }}
+                  columns={[
+                    {
+                      title: '阶段',
+                      dataIndex: 'label',
+                      render: (v: string) => <strong>{v}</strong>,
+                    },
+                    { title: '有效数', dataIndex: 'valid', width: 90 },
+                    { title: '已失效数', dataIndex: 'invalidated', width: 100 },
+                    {
+                      title: '最近提交',
+                      dataIndex: 'latestCommit',
+                      width: 130,
+                      render: (v: string | null) =>
+                        v ? <code className="mono">{shortSha(v)}</code> : '—',
+                    },
+                  ]}
+                />
+              )}
             </Card>
+
+            <Collapse
+              ghost
+              size="small"
+              items={[
+                {
+                  key: 'workflow-tech',
+                  label: <span style={{ fontWeight: 600, fontSize: 13 }}>技术详情</span>,
+                  children: (
+                    <div
+                      className="mono"
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        fontSize: 11.5,
+                        color: 'var(--keel-ink-3)',
+                        wordBreak: 'break-all',
+                      }}
+                    >
+                      <span>projection={detail.projection}</span>
+                      <span>workflow_id={wf.id}</span>
+                      <span>graph_status={detail.graph?.status ?? '—'}</span>
+                      <span>graph_plan_digest={detail.graph?.plan_digest ?? '—'}</span>
+                      <span>completion_target={wf.completion_target ?? 'branch_ready'}</span>
+                      <span>baseline_commit={wf.baseline_commit ?? '—'}</span>
+                    </div>
+                  ),
+                },
+              ]}
+            />
           </>
         )}
       </div>

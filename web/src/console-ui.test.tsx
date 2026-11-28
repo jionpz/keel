@@ -6,6 +6,8 @@ import type {
   LegacyTaskDetailResponse,
   TicketDetailResponse,
   WorkflowDetailResponse,
+  WorkflowNodeSummary,
+  WorkflowRecord,
 } from './types.js'
 import {
   buildLegacyTaskViewModel,
@@ -21,6 +23,14 @@ import {
   type StatsDay,
   sliceStatsForPeriod,
 } from './utils/overviewStats.js'
+import {
+  completionTargetLabel,
+  dependencyLabels,
+  summarizeEvidence,
+  workflowOptionLabel,
+  workflowShortTitle,
+  workflowStageLabel,
+} from './utils/workflowView.js'
 import {
   groupByRepo,
   groupWorkItems,
@@ -779,6 +789,169 @@ describe('时间线聚合与日期分组', () => {
     const day18 = groups.find((group) => group.label.includes('11月18日'))
     expect(day17?.entries).toHaveLength(1)
     expect(day18?.entries).toHaveLength(2)
+  })
+})
+
+describe('工作流图谱可读性', () => {
+  const workflows: WorkflowRecord[] = [
+    {
+      id: 'wf-1',
+      external_issue: 'jionpz/keel#135',
+      status: 'DONE',
+      request: 'PR 标题按仓库规范生成，正文写清问题、根因、改动与验证，保持已有契约不变',
+      updated_at: '2026-11-28T10:00:00Z',
+      completion_target: 'pr_ready',
+    },
+    {
+      id: 'wf-2',
+      external_issue: 'jionpz/keel#134',
+      status: 'CANCELLED',
+      request: '按仓库配置提交身份与提交信息规范',
+      updated_at: '2026-11-27T09:00:00Z',
+    },
+    {
+      id: 'wf-3',
+      external_issue: 'jionpz/keel#187',
+      status: 'RUNNING',
+      request: '右栏去重与下一步动作',
+      updated_at: '2026-11-28T09:00:00Z',
+    },
+  ]
+
+  const nodes: WorkflowNodeSummary[] = [
+    {
+      id: 'n-134',
+      node_key: 'commit-identity',
+      external_issue: 'jionpz/keel#134',
+      ticket_id: 'keel-134',
+      ticket_title: '提交身份',
+      ticket_status: 'DONE',
+      current_stage: 'execute',
+      ticket_task_id: 't-134',
+    },
+    {
+      id: 'n-135',
+      node_key: 'pr-description',
+      external_issue: 'jionpz/keel#135',
+      ticket_id: 'keel-135',
+      ticket_title: 'PR 标题',
+      ticket_status: 'DONE',
+      current_stage: 'land',
+      depends_on: ['commit-identity'],
+      ticket_task_id: null,
+    },
+  ]
+
+  const evidence = [
+    {
+      id: 'e-1',
+      stage: 'execute',
+      status: 'VALID',
+      input_commit: 'aaaaaaaaaaaa',
+      target_digest: 'digest-1',
+      created_at: '2026-11-28T10:00:00Z',
+    },
+    {
+      id: 'e-2',
+      stage: 'execute',
+      status: 'INVALIDATED',
+      input_commit: 'bbbbbbbbbbbb',
+      target_digest: 'digest-2',
+      created_at: '2026-11-28T10:05:00Z',
+    },
+    {
+      id: 'e-3',
+      stage: 'verify',
+      status: 'VALID',
+      input_commit: 'cccccccccccc',
+      target_digest: 'digest-3',
+      created_at: '2026-11-28T10:06:00Z',
+    },
+  ]
+
+  it('选择器短标签、阶段中文名与可读依赖', () => {
+    expect(workflowOptionLabel(workflows[0]!)).toContain('#135')
+    expect(workflowOptionLabel(workflows[0]!)).toContain('已完成')
+    expect(workflowOptionLabel(workflows[0]!)).toContain('11/28')
+    expect(workflowOptionLabel(workflows[1]!)).toContain('#134')
+    expect(workflowOptionLabel(workflows[2]!)).toContain('#187')
+    expect(workflowShortTitle(workflows[0]!.request ?? '')).toHaveLength(18)
+    expect(workflowStageLabel('execute')).toBe('开发')
+    expect(workflowStageLabel('land')).toBe('交付')
+    expect(workflowStageLabel('archive')).toBe('归档')
+    expect(dependencyLabels(['commit-identity'], nodes)).toEqual(['#134'])
+    expect(completionTargetLabel('branch_ready')).toBe('分支就绪')
+    expect(completionTargetLabel('pr_ready')).toBe('PR 就绪')
+  })
+
+  it('证据按阶段汇总，只看人话状态与最近提交', () => {
+    const summary = summarizeEvidence(evidence)
+    expect(summary).toHaveLength(2)
+    expect(summary[0]?.label).toBe('开发')
+    expect(summary[0]?.valid).toBe(1)
+    expect(summary[0]?.invalidated).toBe(1)
+    expect(summary[0]?.latestCommit).toBe('bbbbbbbbbbbb')
+    expect(summary[1]?.label).toBe('验证')
+    expect(summary[0]?.items[0]?.statusLabel).toBe('有效')
+  })
+
+  it('App 工作流页：中文表头、短选择器与阶段证据', async () => {
+    window.location.hash = '#mode=workflow&workflow=wf-1'
+    const metaTag = document.createElement('meta')
+    metaTag.name = 'keel-console-token'
+    metaTag.content = 'ui-test-token'
+    document.head.appendChild(metaTag)
+
+    const detail: WorkflowDetailResponse = {
+      projection: 'jstack-managed-v1',
+      workflow: workflows[0]!,
+      graph: { version: 1, status: 'COMMITTED', plan_digest: 'graph-digest' },
+      nodes,
+      evidence,
+    }
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: {},
+          managedStageLabels: {},
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') return okJson({ tasks: [], repos: [] })
+      if (url === '/api/workflows') return okJson({ workflows })
+      if (url === '/api/workflows/wf-1') return okJson(detail)
+      return okJson({})
+    })
+
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByText('托管工作流图谱')).toBeTruthy()
+    })
+    expect(screen.getByText(/只读运维视图/)).toBeTruthy()
+    expect(screen.queryByText(/只读 DAG 与阶段证据/)).toBeNull()
+    expect(screen.getAllByText(/#135 · /).length).toBeGreaterThan(0)
+    expect(screen.getByRole('columnheader', { name: '节点' })).toBeTruthy()
+    expect(screen.getByRole('columnheader', { name: '当前阶段' })).toBeTruthy()
+    expect(screen.getByRole('columnheader', { name: '依赖' })).toBeTruthy()
+    expect(screen.getByText('阶段证据 (2 个阶段 / 3 条)')).toBeTruthy()
+    expect(screen.getByText('尚未物化 · 等待调度器创建 Ticket')).toBeTruthy()
+
+    fireEvent.click(screen.getByText('技术详情'))
+    expect(screen.getByText(/projection=jstack-managed-v1/)).toBeTruthy()
+    expect(screen.getByText(/graph_plan_digest=graph-digest/)).toBeTruthy()
+    metaTag.remove()
   })
 })
 
