@@ -14,8 +14,8 @@ import {
 import { Collapse, Empty, Segmented, Tag } from 'antd'
 import { useMemo, useState } from 'react'
 import type { TimelineEntry, WorkspaceDetailModel } from '../utils/detailViewModel.js'
+import { groupTimelineByDay } from '../utils/detailViewModel.js'
 import { fmtClock } from '../utils/format.js'
-import { humanStatusLabel } from '../utils/statusText.js'
 
 interface CenterTimelineProps {
   readonly model: WorkspaceDetailModel
@@ -42,11 +42,14 @@ function ActorIcon({ kind }: { readonly kind: TimelineEntry['actorKind'] }) {
 
 export function CenterTimeline({ model }: CenterTimelineProps) {
   const [filter, setFilter] = useState<'all' | 'tools'>('all')
+  const [view, setView] = useState<'key' | 'detail'>('key')
 
   const entries = useMemo(() => {
     if (filter === 'tools') return model.timeline.filter((e) => e.isToolEvent)
     return model.timeline
   }, [model.timeline, filter])
+
+  const dayGroups = useMemo(() => groupTimelineByDay(entries), [entries])
 
   return (
     <main className="keel-col-center">
@@ -137,16 +140,30 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
 
       <div className="keel-timeline-head">
         <h3>团队动态</h3>
-        <Segmented
-          size="small"
-          value={filter}
-          onChange={(val) => setFilter(val as 'all' | 'tools')}
-          options={[
-            { label: '全部', value: 'all' },
-            { label: '仅工具事件', value: 'tools' },
-          ]}
-        />
+        <div className="keel-timeline-controls">
+          <Segmented
+            size="small"
+            value={view}
+            onChange={(val) => setView(val as 'key' | 'detail')}
+            options={[
+              { label: '关键事件', value: 'key' },
+              { label: '显示进展明细', value: 'detail' },
+            ]}
+          />
+          <Segmented
+            size="small"
+            value={filter}
+            onChange={(val) => setFilter(val as 'all' | 'tools')}
+            options={[
+              { label: '全部', value: 'all' },
+              { label: '仅工具事件', value: 'tools' },
+            ]}
+          />
+        </div>
       </div>
+      <p className="keel-timeline-hint">
+        默认只显示关键事件与运行摘要；「显示进展明细」展开运行块内每条心跳。「仅工具事件」保留工具调用和运行摘要，不展开单条心跳。
+      </p>
 
       {entries.length === 0 ? (
         <Empty
@@ -155,72 +172,96 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
         />
       ) : (
         <div className="keel-feed">
-          {entries.map((entry) => {
-            const dotTone =
-              entry.actorKind === 'tianwen' || entry.actorKind === 'review'
-                ? 'emerald'
-                : entry.actorKind === 'human'
-                  ? 'emerald'
-                  : ''
-            const showRawType = humanStatusLabel(entry.rawType) === '状态未知'
-            return (
-              <div key={entry.id} className="keel-feed-row">
-                <div className="keel-feed-time">{fmtClock(entry.timeIso)}</div>
-                <div className="keel-feed-rail">
-                  <span className={`keel-feed-dot ${dotTone}`} />
-                </div>
-                <div className="keel-feed-content">
-                  <div className="keel-feed-actor">
-                    <ActorIcon kind={entry.actorKind} />
-                    <span className="keel-feed-actor-name">{entry.actorName}</span>
-                    <span className="keel-feed-tag">{entry.tagLabel}</span>
-                    {showRawType ? (
-                      <span
-                        className="mono"
-                        style={{ fontSize: 11, color: 'var(--keel-ink-3)', marginLeft: 'auto' }}
-                      >
-                        {entry.rawType}
-                      </span>
-                    ) : null}
+          {dayGroups.map((day) => (
+            <div key={day.key} className="keel-feed-day-group">
+              <div className="keel-feed-day">{day.label}</div>
+              {day.entries.map((entry) => {
+                const dotTone =
+                  entry.actorKind === 'tianwen' || entry.actorKind === 'review'
+                    ? 'emerald'
+                    : entry.actorKind === 'human'
+                      ? 'emerald'
+                      : ''
+                const run = entry.run
+                return (
+                  <div key={entry.id} className="keel-feed-row">
+                    <div className="keel-feed-time">{fmtClock(entry.timeIso)}</div>
+                    <div className="keel-feed-rail">
+                      <span className={`keel-feed-dot ${dotTone}`} />
+                    </div>
+                    <div className="keel-feed-content">
+                      <div className="keel-feed-actor">
+                        <ActorIcon kind={entry.actorKind} />
+                        <span className="keel-feed-actor-name">{entry.actorName}</span>
+                        <span className="keel-feed-tag">{entry.tagLabel}</span>
+                      </div>
+                      <div className="keel-feed-bubble">
+                        <div>{entry.summary}</div>
+                        {run ? (
+                          <div className="keel-run-meta">
+                            运行 {fmtClock(run.firstIso)} – {fmtClock(run.lastIso)}
+                            {run.attempt !== null ? ` · 第 ${run.attempt} 次尝试` : ''}
+                            {` · ${run.count} 条心跳`}
+                          </div>
+                        ) : null}
+                        {run && view === 'detail' ? (
+                          <div className="keel-run-messages">
+                            {run.messages.map((message) => (
+                              <div key={message.id} className="keel-run-message">
+                                <span className="keel-run-message-time">
+                                  {fmtClock(message.timeIso)}
+                                </span>
+                                <span>{message.summary}</span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+                        <Collapse
+                          ghost
+                          size="small"
+                          style={{ marginTop: 4 }}
+                          items={[
+                            {
+                              key: 'tech',
+                              label: (
+                                <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
+                                  技术详情
+                                </span>
+                              ),
+                              children: (
+                                <div>
+                                  <div
+                                    className="mono"
+                                    style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}
+                                  >
+                                    事件类型：{entry.rawType}
+                                  </div>
+                                  {entry.payload && Object.keys(entry.payload).length > 0 ? (
+                                    <pre
+                                      className="mono"
+                                      style={{
+                                        margin: '6px 0 0',
+                                        fontSize: 11,
+                                        whiteSpace: 'pre-wrap',
+                                        wordBreak: 'break-all',
+                                        color: 'var(--keel-ink-2)',
+                                      }}
+                                    >
+                                      {JSON.stringify(entry.payload, null, 2)}
+                                    </pre>
+                                  ) : null}
+                                </div>
+                              ),
+                            },
+                          ]}
+                        />
+                      </div>
+                    </div>
                   </div>
-                  <div className="keel-feed-bubble">
-                    <div>{entry.summary}</div>
-                    {entry.payload && Object.keys(entry.payload).length > 0 && (
-                      <Collapse
-                        ghost
-                        size="small"
-                        style={{ marginTop: 4 }}
-                        items={[
-                          {
-                            key: 'raw',
-                            label: (
-                              <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
-                                查看事件载荷
-                              </span>
-                            ),
-                            children: (
-                              <pre
-                                className="mono"
-                                style={{
-                                  margin: 0,
-                                  fontSize: 11,
-                                  whiteSpace: 'pre-wrap',
-                                  wordBreak: 'break-all',
-                                  color: 'var(--keel-ink-2)',
-                                }}
-                              >
-                                {JSON.stringify(entry.payload, null, 2)}
-                              </pre>
-                            ),
-                          },
-                        ]}
-                      />
-                    )}
-                  </div>
-                </div>
-              </div>
-            )
-          })}
+                )
+              })}
+            </div>
+          ))}
         </div>
       )}
     </main>

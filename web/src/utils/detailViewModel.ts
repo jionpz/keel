@@ -27,6 +27,16 @@ export interface StepperNode {
   readonly status: 'done' | 'active' | 'pending' | 'failed' | 'waiting'
 }
 
+export interface TimelineRunSummary {
+  readonly stageId: string
+  readonly stage: string
+  readonly attempt: number | null
+  readonly count: number
+  readonly firstIso: string
+  readonly lastIso: string
+  readonly messages: readonly TimelineEntry[]
+}
+
 export interface TimelineEntry {
   readonly id: string
   readonly timeIso: string
@@ -37,6 +47,124 @@ export interface TimelineEntry {
   readonly isToolEvent: boolean
   readonly rawType: string
   readonly payload?: Record<string, unknown>
+  readonly run?: TimelineRunSummary
+}
+
+export interface TimelineDayGroup {
+  readonly key: string
+  readonly label: string
+  readonly entries: readonly TimelineEntry[]
+}
+
+/**
+ * 同一 stageId 的 ManagedTicketProgress 合并成一个运行块。
+ * 没有 stageId 的事件无法可靠归并，保留为单条，避免误吞关键信息。
+ */
+export function collapseTimelineProgress(entries: readonly TimelineEntry[]): TimelineEntry[] {
+  const out: TimelineEntry[] = []
+  const runs = new Map<
+    string,
+    {
+      entry: TimelineEntry
+      run: {
+        stageId: string
+        stage: string
+        attempt: number | null
+        count: number
+        firstIso: string
+        lastIso: string
+        messages: TimelineEntry[]
+      }
+    }
+  >()
+
+  for (const entry of entries) {
+    if (entry.rawType !== 'ManagedTicketProgress') {
+      out.push(entry)
+      continue
+    }
+    const p = entry.payload ?? {}
+    const stageId = typeof p.stageId === 'string' ? p.stageId : null
+    if (!stageId) {
+      out.push(entry)
+      continue
+    }
+    const stage = typeof p.stage === 'string' ? p.stage : 'execute'
+    const attempt =
+      typeof p.attempt === 'number'
+        ? p.attempt
+        : typeof p.attempt === 'string' && Number.isFinite(Number(p.attempt))
+          ? Number(p.attempt)
+          : null
+    let bucket = runs.get(stageId)
+    if (!bucket) {
+      const run = {
+        stageId,
+        stage,
+        attempt,
+        count: 0,
+        firstIso: entry.timeIso,
+        lastIso: entry.timeIso,
+        messages: [] as TimelineEntry[],
+      }
+      const actor = stageActorLabel(stage)
+      const runEntry: TimelineEntry = {
+        id: `run-${stageId}`,
+        timeIso: entry.timeIso,
+        actorName: actor.name,
+        actorKind: actor.kind,
+        tagLabel: '运行',
+        summary: '',
+        isToolEvent: true,
+        rawType: 'ManagedTicketProgress',
+        payload: {},
+        run,
+      }
+      bucket = { entry: runEntry, run }
+      runs.set(stageId, bucket)
+      out.push(runEntry)
+    }
+    bucket.run.count += 1
+    bucket.run.lastIso = entry.timeIso
+    bucket.run.messages.push(entry)
+    const attemptText = bucket.run.attempt !== null ? `第 ${bucket.run.attempt} 次尝试 · ` : ''
+    const mutableEntry = bucket.entry as {
+      summary: string
+      payload?: Record<string, unknown>
+    }
+    mutableEntry.summary = `${stageDisplayName(stage)} · ${attemptText}${bucket.run.count} 条进展`
+    mutableEntry.payload = {
+      stageId,
+      stage,
+      attempt: bucket.run.attempt,
+      count: bucket.run.count,
+      firstIso: bucket.run.firstIso,
+      lastIso: bucket.run.lastIso,
+    }
+  }
+  return out
+}
+
+export function groupTimelineByDay(entries: readonly TimelineEntry[]): TimelineDayGroup[] {
+  const groups: TimelineDayGroup[] = []
+  const map = new Map<string, { key: string; label: string; entries: TimelineEntry[] }>()
+  for (const entry of entries) {
+    const date = new Date(entry.timeIso)
+    const key = Number.isNaN(date.getTime())
+      ? 'unknown'
+      : `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+    let bucket = map.get(key)
+    if (!bucket) {
+      const label = Number.isNaN(date.getTime())
+        ? '日期未知'
+        : `${date.getMonth() + 1}月${date.getDate()}日 · ${['周日', '周一', '周二', '周三', '周四', '周五', '周六'][date.getDay()]}`
+      bucket = { key, label, entries: [] }
+      map.set(key, bucket)
+    }
+    bucket.entries.push(entry)
+  }
+  for (const bucket of map.values()) groups.push(bucket)
+  return groups
 }
 
 export interface DialogueMessage {
@@ -138,6 +266,45 @@ function stageActorLabel(stage: string | null | undefined): {
   if (stage === 'review') return { name: '评审代理', kind: 'review' }
   if (stage === 'land') return { name: '交付代理', kind: 'dev' }
   return { name: '执行代理', kind: 'system' }
+}
+
+/** 主行只显示人话；原始事件名只放进「技术详情」。 */
+function managedEventSummary(
+  type: string,
+  stage: string | null | undefined,
+  meta: ConsoleMeta | null | undefined,
+  message?: string | null,
+): string {
+  if (
+    message &&
+    message !== type &&
+    !/^(Managed|Legacy|SideEffect|Workflow)[A-Za-z]/.test(message)
+  ) {
+    return message
+  }
+  const label = meta?.managedEventLabels?.[type]
+  if (label && label !== type && !/^(Managed|Legacy|SideEffect|Workflow)[A-Za-z]/.test(label)) {
+    return label
+  }
+  const stageName = stageDisplayName(stage ?? 'execute')
+  const map: Record<string, string> = {
+    ManagedTicketBound: '已绑定执行上下文',
+    ManagedTicketStageStarted: `${stageName}阶段开始`,
+    ManagedTicketStageFailed: `${stageName}阶段失败`,
+    ManagedTicketCompleted: 'Ticket 已完成',
+    ManagedTicketTimeoutRecovery: '超时后恢复执行',
+    ManagedTicketPaused: '已暂停执行',
+    ManagedTicketResumed: '已恢复执行',
+    ManagedTicketCancelled: '已取消执行',
+    ManagedTicketDecisionRequested: '已发起人工决策',
+    ManagedTicketDecisionAnswered: '人工决策已答复',
+    ManagedTicketDecisionOverridden: '人工覆盖已登记',
+    ManagedTicketDecisionDelegated: '决策已委托天问',
+    SideEffectApplied: '外部动作已应用',
+  }
+  if (type.startsWith('ManagedChecks')) return '自动检查工具事件'
+  if (type.startsWith('ManagedAction')) return '外部动作工具事件'
+  return map[type] ?? '控制平面状态更新'
 }
 
 function summarizeStageResult(result: Record<string, unknown> | null): string | null {
@@ -328,6 +495,7 @@ export function buildTicketViewModel(
   }
 
   // 团队动态事件流
+  const stageAttemptById = new Map(stages.map((stage) => [stage.id, stage.attempt]))
   const timeline: TimelineEntry[] = events.map((ev) => {
     const p = ev.payload ?? {}
     const stageStr = typeof p.stage === 'string' ? p.stage : ticket.current_stage
@@ -343,7 +511,22 @@ export function buildTicketViewModel(
 
     if (ev.type === 'ManagedTicketProgress') {
       const kind = typeof p.kind === 'string' ? p.kind : 'progress'
-      const text = msg ?? `${stageDisplayName(stageStr)}阶段进展信号（${kind}）`
+      const kindLabel =
+        kind === 'session'
+          ? '会话已建立'
+          : kind === 'message_update'
+            ? '进度更新'
+            : kind === 'heartbeat'
+              ? '心跳'
+              : '进展信号'
+      const stageId = typeof p.stageId === 'string' ? p.stageId : null
+      const attempt =
+        stageId && stageAttemptById.has(stageId)
+          ? stageAttemptById.get(stageId)
+          : typeof p.attempt === 'number'
+            ? p.attempt
+            : null
+      const text = msg ?? `${stageDisplayName(stageStr)}阶段${kindLabel}`
       return {
         id: `ev-${ev.seq}`,
         timeIso: ev.occurred_at,
@@ -353,7 +536,7 @@ export function buildTicketViewModel(
         summary: text,
         isToolEvent: true,
         rawType: ev.type,
-        payload: p,
+        payload: attempt !== null ? { ...p, attempt } : p,
       }
     }
     if (ev.type === 'ManagedTicketAttemptStarted') {
@@ -405,7 +588,7 @@ export function buildTicketViewModel(
         actorName: '天问',
         actorKind: 'tianwen',
         tagLabel: '裁决',
-        summary: meta?.managedEventLabels?.[ev.type] ?? msg ?? ev.type,
+        summary: managedEventSummary(ev.type, stageStr, meta, msg),
         isToolEvent: false,
         rawType: ev.type,
         payload: p,
@@ -424,7 +607,7 @@ export function buildTicketViewModel(
         actorName: '维护者',
         actorKind: 'human',
         tagLabel: '发言',
-        summary: msg ?? meta?.managedEventLabels?.[ev.type] ?? ev.type,
+        summary: managedEventSummary(ev.type, stageStr, meta, msg),
         isToolEvent: false,
         rawType: ev.type,
         payload: p,
@@ -437,7 +620,7 @@ export function buildTicketViewModel(
         actorName: '工具事件',
         actorKind: 'tool',
         tagLabel: '工具',
-        summary: msg ?? meta?.managedEventLabels?.[ev.type] ?? ev.type,
+        summary: managedEventSummary(ev.type, stageStr, meta, msg),
         isToolEvent: true,
         rawType: ev.type,
         payload: p,
@@ -449,7 +632,7 @@ export function buildTicketViewModel(
       actorName: '控制平面',
       actorKind: 'system',
       tagLabel: '状态',
-      summary: msg ?? meta?.managedEventLabels?.[ev.type] ?? ev.type,
+      summary: managedEventSummary(ev.type, stageStr, meta, msg),
       isToolEvent: false,
       rawType: ev.type,
       payload: p,
@@ -475,6 +658,8 @@ export function buildTicketViewModel(
       })
     }
   }
+
+  const groupedTimeline = collapseTimelineProgress(timeline)
 
   // 右侧：当前步骤与对话
   const currentStageName = stageDisplayName(ticket.current_stage)
@@ -527,7 +712,7 @@ export function buildTicketViewModel(
     if (liveness.tone === 'stuck') bannerTitle = `进行中 · ${liveness.label}`
   }
 
-  const latestToolEv = [...timeline].reverse().find((t) => t.isToolEvent)
+  const latestToolEv = [...groupedTimeline].reverse().find((t) => t.isToolEvent)
   const candidateCommit =
     latestStage?.output_commit ??
     node?.output_commit ??
@@ -668,7 +853,7 @@ export function buildTicketViewModel(
     modeLabel: null,
     steps,
     objectiveText: acceptanceText,
-    timeline,
+    timeline: groupedTimeline,
     relations,
     prs,
     diffPatches,

@@ -11,6 +11,8 @@ import {
   buildLegacyTaskViewModel,
   buildTicketViewModel,
   buildWorkflowFallbackViewModel,
+  collapseTimelineProgress,
+  groupTimelineByDay,
 } from './utils/detailViewModel.js'
 import {
   groupByRepo,
@@ -417,6 +419,57 @@ describe('状态三段式与终态语义', () => {
   })
 })
 
+describe('时间线聚合与日期分组', () => {
+  function progressEntry(index: number, stageId?: string) {
+    return {
+      id: `p-${index}`,
+      timeIso: new Date(Date.UTC(2026, 10, 18, 3, 24, 0) + index * 1000).toISOString(),
+      actorName: '工具事件',
+      actorKind: 'tool' as const,
+      tagLabel: '工具',
+      summary: `进展 ${index}`,
+      isToolEvent: true,
+      rawType: 'ManagedTicketProgress',
+      payload: {
+        stage: 'execute',
+        ...(stageId ? { stageId } : {}),
+        attempt: 1,
+        message: `心跳 ${index}`,
+      },
+    }
+  }
+
+  it('309 条同 stageId 心跳合并为一个运行块，展开仍保留每条消息', () => {
+    const raw = Array.from({ length: 309 }, (_, i) => progressEntry(i, 'stage-execute-1'))
+    const collapsed = collapseTimelineProgress(raw)
+    expect(collapsed).toHaveLength(1)
+    expect(collapsed[0]?.run?.count).toBe(309)
+    expect(collapsed[0]?.run?.messages).toHaveLength(309)
+    expect(collapsed[0]?.summary).toBe('开发 · 第 1 次尝试 · 309 条进展')
+    expect(collapsed[0]?.run?.firstIso).toBe(raw[0]?.timeIso)
+    expect(collapsed[0]?.run?.lastIso).toBe(raw[308]?.timeIso)
+  })
+
+  it('没有 stageId 的进展信号降级为单条，不被误合并', () => {
+    const raw = [progressEntry(0), progressEntry(1), progressEntry(2)]
+    expect(collapseTimelineProgress(raw)).toHaveLength(3)
+  })
+
+  it('跨日期事件按本地日期分组', () => {
+    const entries = [
+      { ...progressEntry(0), timeIso: '2026-11-18T10:00:00' },
+      { ...progressEntry(1), timeIso: '2026-11-17T10:00:00' },
+      { ...progressEntry(2), timeIso: '2026-11-18T11:00:00' },
+    ]
+    const groups = groupTimelineByDay(entries)
+    expect(groups).toHaveLength(2)
+    const day17 = groups.find((group) => group.label.includes('11月17日'))
+    const day18 = groups.find((group) => group.label.includes('11月18日'))
+    expect(day17?.entries).toHaveLength(1)
+    expect(day18?.entries).toHaveLength(2)
+  })
+})
+
 describe('Keel AntD 三栏工作台 UI 集成', () => {
   it('渲染三栏布局、筛选团队动态并在等待人工时提交决策', async () => {
     const ticketUuid = '11111111-1111-4111-8111-111111111111'
@@ -579,8 +632,37 @@ describe('Keel AntD 三栏工作台 UI 集成', () => {
               seq: 2,
               task_id: ticketUuid,
               type: 'ManagedTicketProgress',
-              payload: { stage: 'verify', message: '第 2 项通过。' },
+              payload: {
+                stage: 'verify',
+                stageId: 'verify-stage-1',
+                attempt: 1,
+                message: '第 2 项通过。',
+              },
               occurred_at: '2026-11-28T10:08:17Z',
+            },
+            {
+              seq: 3,
+              task_id: ticketUuid,
+              type: 'ManagedTicketProgress',
+              payload: {
+                stage: 'verify',
+                stageId: 'verify-stage-1',
+                attempt: 1,
+                message: '第 3 项运行中。',
+              },
+              occurred_at: '2026-11-28T10:08:47Z',
+            },
+            {
+              seq: 4,
+              task_id: ticketUuid,
+              type: 'ManagedTicketProgress',
+              payload: {
+                stage: 'verify',
+                stageId: 'verify-stage-1',
+                attempt: 1,
+                message: '第 4 项完成。',
+              },
+              occurred_at: '2026-11-28T10:09:17Z',
             },
           ],
           decisions: [
@@ -639,8 +721,14 @@ describe('Keel AntD 三栏工作台 UI 集成', () => {
     expect(screen.getAllByText('待你处理').length).toBeGreaterThan(0)
     expect(screen.getByText('8fa04df')).toBeTruthy()
     expect(screen.getByText('确认环境故障不会占用代码返工次数')).toBeTruthy()
-    // 同一条工具事件会同时出现在中栏时间线和右栏「最新工具事件」，属预期，故按「至少一处」断言。
+    expect(screen.getByText(/11月28日/)).toBeTruthy()
+    expect(screen.getAllByText(/3 条进展/).length).toBeGreaterThan(0)
+    expect(screen.queryByText('第 2 项通过。')).toBeNull()
+
+    // 默认只显示运行摘要；打开进展明细后才出现每条心跳。
+    fireEvent.click(screen.getByText('显示进展明细'))
     expect(screen.getAllByText('第 2 项通过。').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('第 3 项运行中。').length).toBeGreaterThan(0)
 
     // 筛选仅工具事件
     fireEvent.click(screen.getByText('仅工具事件'))
