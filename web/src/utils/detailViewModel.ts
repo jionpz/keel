@@ -1328,9 +1328,11 @@ export function buildLegacyTaskViewModel(
         : isTerminal
           ? {
               kind:
-                task.status === 'S-FAILED' || task.status === 'S-REJECTED'
-                  ? 'failed'
-                  : 'done_no_pr',
+                task.status === 'S-ABANDONED'
+                  ? 'cancelled'
+                  : task.status === 'S-FAILED' || task.status === 'S-REJECTED'
+                    ? 'failed'
+                    : 'done_no_pr',
               title: statusLabel,
               detail: null,
               href: null,

@@ -539,6 +539,7 @@ describe('状态三段式与终态语义', () => {
     expect(vm.steps.some((step) => step.status === 'active')).toBe(false)
     expect(vm.steps.find((step) => step.key === 'ms-0')?.status).toBe('failed')
     expect(vm.inspector.headerTitle).toBe('进展与下一步')
+    expect(vm.inspector.nextStep.kind).toBe('cancelled')
   })
 
   it('CANCELLED workflow 不显示 projection 内部字段，也不留 active 阶段', () => {
