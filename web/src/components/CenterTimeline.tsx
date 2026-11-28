@@ -40,14 +40,45 @@ function ActorIcon({ kind }: { readonly kind: TimelineEntry['actorKind'] }) {
   }
 }
 
+function preview(text: string, max = 110): string {
+  const oneLine = text.replace(/\s+/g, ' ').trim()
+  return oneLine.length > max ? `${oneLine.slice(0, max)}…` : oneLine
+}
+
+function CheckRow({ check }: { readonly check: NonNullable<TimelineEntry['checks']>[number] }) {
+  return (
+    <div className={`keel-check-row${check.passed ? '' : ' failed'}`}>
+      <span className="keel-check-icon">
+        {check.passed ? (
+          <CheckCircleFilled style={{ color: 'var(--keel-emerald)', fontSize: 13 }} />
+        ) : (
+          <CloseCircleFilled style={{ color: 'var(--keel-red)', fontSize: 13 }} />
+        )}
+      </span>
+      <div style={{ minWidth: 0 }}>
+        <div className="keel-check-command" title={check.command}>
+          {check.command}
+        </div>
+        {check.detail ? (
+          <div className="keel-check-detail" title={check.detail}>
+            {check.detail}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
 export function CenterTimeline({ model }: CenterTimelineProps) {
   const [filter, setFilter] = useState<'all' | 'tools'>('all')
   const [view, setView] = useState<'key' | 'detail'>('key')
 
   const entries = useMemo(() => {
-    if (filter === 'tools') return model.timeline.filter((e) => e.isToolEvent)
-    return model.timeline
-  }, [model.timeline, filter])
+    const filtered =
+      filter === 'tools' ? model.timeline.filter((e) => e.isToolEvent) : model.timeline
+    if (view === 'key' && filter === 'all') return filtered.filter((entry) => !entry.run)
+    return filtered
+  }, [model.timeline, filter, view])
 
   const dayGroups = useMemo(() => groupTimelineByDay(entries), [entries])
 
@@ -162,7 +193,7 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
         </div>
       </div>
       <p className="keel-timeline-hint">
-        默认只显示关键事件与运行摘要；「显示进展明细」展开运行块内每条心跳。「仅工具事件」保留工具调用和运行摘要，不展开单条心跳。
+        「关键事件」只保留状态变化和结论；「显示进展明细」额外显示运行过程，只有带文字说明时才展开。仅工具事件只保留工具调用。
       </p>
 
       {entries.length === 0 ? (
@@ -183,6 +214,8 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
                       ? 'emerald'
                       : ''
                 const run = entry.run
+                const failedChecks = entry.checks?.filter((check) => !check.passed) ?? []
+                const passedChecks = entry.checks?.filter((check) => check.passed) ?? []
                 return (
                   <div key={entry.id} id={`timeline-${entry.id}`} className="keel-feed-row">
                     <div className="keel-feed-time">{fmtClock(entry.timeIso)}</div>
@@ -196,17 +229,95 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
                         <span className="keel-feed-tag">{entry.tagLabel}</span>
                       </div>
                       <div className="keel-feed-bubble">
-                        <div>{entry.summary}</div>
+                        <div className="keel-feed-summary">{entry.summary}</div>
+                        {entry.facts && entry.facts.length > 0 ? (
+                          <div className="keel-feed-facts">
+                            {entry.facts.map((fact) => (
+                              <div key={`${fact.label}-${fact.value}`} className="keel-feed-fact">
+                                <span className="keel-feed-fact-label">{fact.label}</span>
+                                <span
+                                  className={`keel-feed-fact-value${fact.mono ? ' mono' : ''}${
+                                    fact.tone ? ` ${fact.tone}` : ''
+                                  }`}
+                                  title={fact.title ?? fact.value}
+                                >
+                                  {fact.value}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+                        {entry.checks && entry.checks.length > 0 ? (
+                          <div className="keel-feed-checks">
+                            <div className="keel-check-title">
+                              <span>本次检查</span>
+                              <span
+                                className={`keel-check-count${failedChecks.length > 0 ? ' failed' : ''}`}
+                              >
+                                {passedChecks.length}/{entry.checks.length} 通过
+                              </span>
+                            </div>
+                            {failedChecks.length > 0 ? (
+                              <div className="keel-check-failed-list">
+                                {failedChecks.map((check) => (
+                                  <CheckRow
+                                    check={check}
+                                    key={`${check.command}-${check.detail ?? ''}`}
+                                  />
+                                ))}
+                              </div>
+                            ) : null}
+                            {passedChecks.length > 0 ? (
+                              <details className="keel-check-passed">
+                                <summary>查看 {passedChecks.length} 项通过检查</summary>
+                                {passedChecks.map((check) => (
+                                  <CheckRow
+                                    check={check}
+                                    key={`${check.command}-${check.detail ?? ''}`}
+                                  />
+                                ))}
+                              </details>
+                            ) : null}
+                          </div>
+                        ) : null}
+                        {entry.findings && entry.findings.length > 0 ? (
+                          <div className="keel-feed-findings">
+                            {entry.findings.map((finding, index) => (
+                              <details
+                                className="keel-finding"
+                                key={`${finding.length}-${finding.slice(0, 48)}`}
+                              >
+                                <summary>
+                                  <span className="keel-finding-index">评审意见 {index + 1}</span>
+                                  <span className="keel-finding-preview">{preview(finding)}</span>
+                                </summary>
+                                <div className="keel-finding-full">{finding}</div>
+                              </details>
+                            ))}
+                          </div>
+                        ) : null}
+                        {entry.files && entry.files.length > 0 ? (
+                          <details className="keel-feed-files">
+                            <summary>保留的 {entry.files.length} 个改动文件</summary>
+                            <ul>
+                              {entry.files.map((file) => (
+                                <li key={file} className="mono">
+                                  {file}
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
+                        ) : null}
                         {run ? (
                           <div className="keel-run-meta">
                             运行 {fmtClock(run.firstIso)} – {fmtClock(run.lastIso)}
                             {run.attempt !== null ? ` · 第 ${run.attempt} 次尝试` : ''}
-                            {` · ${run.count} 条心跳`}
+                            {` · ${run.count} 条进展`}
                           </div>
                         ) : null}
-                        {run && view === 'detail' ? (
+                        {run && view === 'detail' && run.readableMessages.length > 0 ? (
                           <div className="keel-run-messages">
-                            {run.messages.map((message) => (
+                            {run.readableMessages.map((message) => (
                               <div key={message.id} className="keel-run-message">
                                 <span className="keel-run-message-time">
                                   {fmtClock(message.timeIso)}
@@ -214,6 +325,11 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
                                 <span>{message.summary}</span>
                               </div>
                             ))}
+                          </div>
+                        ) : null}
+                        {run && view === 'detail' && run.readableMessages.length === 0 ? (
+                          <div className="keel-run-empty">
+                            这 {run.count} 条进展都是运行信号，没有可读文字；请看上面的阶段结论。
                           </div>
                         ) : null}
                         <Collapse
@@ -230,25 +346,61 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
                               ),
                               children: (
                                 <div>
-                                  <div
-                                    className="mono"
-                                    style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}
-                                  >
-                                    事件类型：{entry.rawType}
-                                  </div>
-                                  {entry.payload && Object.keys(entry.payload).length > 0 ? (
-                                    <pre
-                                      className="mono"
-                                      style={{
-                                        margin: '6px 0 0',
-                                        fontSize: 11,
-                                        whiteSpace: 'pre-wrap',
-                                        wordBreak: 'break-all',
-                                        color: 'var(--keel-ink-2)',
-                                      }}
-                                    >
-                                      {JSON.stringify(entry.payload, null, 2)}
-                                    </pre>
+                                  {entry.techFields && entry.techFields.length > 0 ? (
+                                    <dl className="keel-tech-grid">
+                                      {entry.techFields.map((field) => (
+                                        <div
+                                          className="keel-tech-item"
+                                          key={`${field.label}-${field.value}`}
+                                        >
+                                          <dt>{field.label}</dt>
+                                          <dd
+                                            className={field.mono ? 'mono' : undefined}
+                                            title={field.title ?? field.value}
+                                          >
+                                            {field.value}
+                                          </dd>
+                                        </div>
+                                      ))}
+                                    </dl>
+                                  ) : (
+                                    <div className="keel-tech-grid">
+                                      <div className="keel-tech-item">
+                                        <dt>事件类型</dt>
+                                        <dd className="mono">{entry.rawType}</dd>
+                                      </div>
+                                    </div>
+                                  )}
+                                  {(entry.techRaw ?? entry.payload) ? (
+                                    <Collapse
+                                      ghost
+                                      size="small"
+                                      style={{ marginTop: 4 }}
+                                      items={[
+                                        {
+                                          key: 'raw',
+                                          label: (
+                                            <span
+                                              style={{
+                                                fontSize: 11.5,
+                                                color: 'var(--keel-ink-3)',
+                                              }}
+                                            >
+                                              查看原始数据
+                                            </span>
+                                          ),
+                                          children: (
+                                            <pre className="keel-tech-raw">
+                                              {JSON.stringify(
+                                                entry.techRaw ?? entry.payload,
+                                                null,
+                                                2,
+                                              )}
+                                            </pre>
+                                          ),
+                                        },
+                                      ]}
+                                    />
                                   ) : null}
                                 </div>
                               ),

@@ -5,6 +5,7 @@ import { App } from './App.js'
 import type {
   LegacyTaskDetailResponse,
   TicketDetailResponse,
+  TicketStageRecord,
   WorkflowDetailResponse,
   WorkflowNodeSummary,
   WorkflowRecord,
@@ -23,6 +24,7 @@ import {
   type StatsDay,
   sliceStatsForPeriod,
 } from './utils/overviewStats.js'
+import { describeTimelineEvent, mergeAttemptStarts } from './utils/timelineFacts.js'
 import {
   completionTargetLabel,
   dependencyLabels,
@@ -762,15 +764,30 @@ describe('时间线聚合与日期分组', () => {
     }
   }
 
-  it('309 条同 stageId 心跳合并为一个运行块，展开仍保留每条消息', () => {
+  it('309 条同 stageId 心跳合并为一个运行块，有文字时保留可读消息', () => {
     const raw = Array.from({ length: 309 }, (_, i) => progressEntry(i, 'stage-execute-1'))
     const collapsed = collapseTimelineProgress(raw)
     expect(collapsed).toHaveLength(1)
     expect(collapsed[0]?.run?.count).toBe(309)
     expect(collapsed[0]?.run?.messages).toHaveLength(309)
-    expect(collapsed[0]?.summary).toBe('开发 · 第 1 次尝试 · 309 条进展')
+    expect(collapsed[0]?.run?.readableMessages).toHaveLength(309)
+    expect(collapsed[0]?.summary).toBe('开发执行 · 5m 8s · 309 条进展')
     expect(collapsed[0]?.run?.firstIso).toBe(raw[0]?.timeIso)
     expect(collapsed[0]?.run?.lastIso).toBe(raw[308]?.timeIso)
+  })
+
+  it('纯心跳没有可读消息时不产生可展开消息', () => {
+    const raw = Array.from({ length: 3 }, (_, i) => {
+      const entry = progressEntry(i, 'stage-execute-1')
+      return {
+        ...entry,
+        payload: { ...entry.payload, message: undefined },
+      }
+    })
+    const collapsed = collapseTimelineProgress(raw)
+    expect(collapsed[0]?.run?.readableMessages).toHaveLength(0)
+    expect(collapsed[0]?.run?.messages).toHaveLength(3)
+    expect(collapsed[0]?.facts?.some((fact) => fact.value === '无，全部为运行信号')).toBe(true)
   })
 
   it('没有 stageId 的进展信号降级为单条，不被误合并', () => {
@@ -790,6 +807,154 @@ describe('时间线聚合与日期分组', () => {
     const day18 = groups.find((group) => group.label.includes('11月18日'))
     expect(day17?.entries).toHaveLength(1)
     expect(day18?.entries).toHaveLength(2)
+  })
+})
+
+describe('团队动态事实', () => {
+  const stage: TicketStageRecord = {
+    id: 'stage-execute-1',
+    task_id: 't-1',
+    stage: 'execute',
+    attempt: 1,
+    status: 'SUCCEEDED',
+    baseline_commit: '278d92eba31b7b6b6bf75e61bdc68d22557f317f',
+    input_commit: '278d92eba31b7b6b6bf75e61bdc68d22557f317f',
+    output_commit: '04d44738ab704a0e27d8e4469f8006e3f5b1f3a6',
+    result: {
+      stage: 'execute',
+      checks: [
+        { passed: true, command: 'pnpm test', output_excerpt: '58 passed' },
+        { passed: true, command: 'pnpm typecheck', output_excerpt: '无输出，exit 0' },
+      ],
+    },
+    evidence: null,
+    usage: { cost_usd: 0.0295, tokens_in: 78056, tokens_out: 16966 },
+    error: null,
+    started_at: '2026-11-18T03:39:43+08:00',
+    ended_at: '2026-11-18T03:48:25+08:00',
+  }
+
+  it('绑定节点给出交付目标，技术详情把长 ID 和摘要缩写', () => {
+    const repoId = 'c7928b16-befc-41b1-a6b1-dc80de22430b'
+    const packageDigest = '633d769eacc6d21d9b7f83b3585f77a1357590db9a24c7bf48bcf3bc15c00749'
+    const worktreePath = '/tmp/keel/keel-134-135-private-20261117/50465ec6-pr-description'
+    const detail = describeTimelineEvent(
+      'ManagedTicketBound',
+      {
+        ticketId: 't-1',
+        repoId,
+        packageDigest,
+        baselineCommit: '278d92eba31b7b6b6bf75e61bdc68d22557f317f',
+        completionTarget: 'branch_ready',
+        worktreePath,
+      },
+      [],
+    )
+    expect(detail?.summary).toBe('执行环境已就绪')
+    expect(detail?.facts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ label: '基线', value: '278d92e' }),
+        expect.objectContaining({ label: '交付目标', value: '只交付分支' }),
+        expect.objectContaining({ label: '工作区', value: '50465ec6-pr-description' }),
+      ]),
+    )
+    expect(detail?.techFields).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ label: '仓库 ID', value: 'c7928b16', title: repoId }),
+        expect.objectContaining({ label: '包摘要', value: '633d769eacc6', title: packageDigest }),
+        expect.objectContaining({
+          label: '工作区',
+          value: '50465ec6-pr-description',
+          title: worktreePath,
+        }),
+      ]),
+    )
+  })
+
+  it('阶段开始只给起点，不提前显示整个阶段耗时', () => {
+    const detail = describeTimelineEvent(
+      'ManagedTicketStageStarted',
+      { stage: 'execute', stageId: stage.id, attempt: 1 },
+      [stage],
+    )
+    expect(detail?.summary).toBe('开始开发 · 第 1 次尝试')
+    expect(detail?.facts?.some((fact) => fact.label === '耗时')).toBe(false)
+    expect(detail?.facts?.some((fact) => fact.label === '产出提交')).toBe(false)
+    expect(detail?.facts).toEqual(
+      expect.arrayContaining([expect.objectContaining({ label: '输入提交', value: '278d92e' })]),
+    )
+  })
+
+  it('阶段完成给出耗时、产出提交与检查结果', () => {
+    const detail = describeTimelineEvent(
+      'ManagedTicketStageCompleted',
+      {
+        stage: 'execute',
+        stageId: stage.id,
+        outputCommit: stage.output_commit,
+        nextStage: 'verify',
+      },
+      [stage],
+    )
+    expect(detail?.summary).toBe('开发完成 · 2/2 项检查通过')
+    expect(detail?.checks).toHaveLength(2)
+    expect(detail?.facts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ label: '耗时', value: '8m 42s' }),
+        expect.objectContaining({ label: '产出提交', value: '04d4473' }),
+        expect.objectContaining({ label: '下一步', value: '进入验证' }),
+      ]),
+    )
+    expect(detail?.techFields?.find((field) => field.label === '产出提交')?.value).toBe('04d4473')
+  })
+
+  it('返工节点直接给出评审意见，技术详情不泄漏原始事件名到主行', () => {
+    const detail = describeTimelineEvent(
+      'ManagedTicketReworkRequested',
+      {
+        stage: 'review',
+        reworkCount: 1,
+        findings: ['第一项：文档与实现不一致。', '第二项：legacy 路径没有正文上限。'],
+      },
+      [],
+    )
+    expect(detail?.summary).toBe('评审打回 · 2 项问题')
+    expect(detail?.findings).toEqual([
+      '第一项：文档与实现不一致。',
+      '第二项：legacy 路径没有正文上限。',
+    ])
+    expect(detail?.facts).toEqual(
+      expect.arrayContaining([expect.objectContaining({ label: '返工', value: '第 1 次' })]),
+    )
+    expect(detail?.summary).not.toContain('ManagedTicket')
+  })
+
+  it('AttemptStarted 与同阶段同尝试的 StageStarted 合并，只保留阶段开始', () => {
+    const entries = [
+      {
+        id: 'attempt',
+        timeIso: '2026-11-18T03:39:43+08:00',
+        actorName: '开发代理',
+        actorKind: 'dev' as const,
+        tagLabel: '发言',
+        summary: '开始执行 开发（第 2 次尝试）。',
+        isToolEvent: false,
+        rawType: 'ManagedTicketAttemptStarted',
+        payload: { stage: 'execute', attempt: 2 },
+      },
+      {
+        id: 'stage',
+        timeIso: '2026-11-18T03:39:43+08:00',
+        actorName: '开发代理',
+        actorKind: 'dev' as const,
+        tagLabel: '发言',
+        summary: '开发阶段开始',
+        isToolEvent: false,
+        rawType: 'ManagedTicketStageStarted',
+        payload: { stage: 'execute', attempt: 2, stageId: 'stage-execute-2' },
+      },
+    ]
+    expect(mergeAttemptStarts(entries).map((entry) => entry.id)).toEqual(['stage'])
   })
 })
 
@@ -1210,11 +1375,13 @@ describe('Keel AntD 三栏工作台 UI 集成', () => {
     expect(screen.getByText('8fa04df')).toBeTruthy()
     expect(screen.getByText('确认环境故障不会占用代码返工次数')).toBeTruthy()
     expect(screen.getByText(/11月28日/)).toBeTruthy()
-    expect(screen.getAllByText(/3 条进展/).length).toBeGreaterThan(0)
+    expect(screen.getByText('开始验证 · 第 1 次尝试')).toBeTruthy()
+    // 关键视图不显示纯运行块；只有显式打开进展明细才出现。
+    expect(screen.queryByText(/3 条进展/)).toBeNull()
     expect(screen.queryByText('第 2 项通过。')).toBeNull()
 
-    // 默认只显示运行摘要；打开进展明细后才出现每条心跳。
     fireEvent.click(screen.getByText('显示进展明细'))
+    expect(screen.getAllByText(/3 条进展/).length).toBeGreaterThan(0)
     expect(screen.getAllByText('第 2 项通过。').length).toBeGreaterThan(0)
     expect(screen.getAllByText('第 3 项运行中。').length).toBeGreaterThan(0)
 

@@ -838,6 +838,236 @@ body {
   word-break: break-word;
 }
 
+.keel-feed-summary {
+  font-weight: 500;
+}
+
+.keel-feed-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 12px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--keel-border-soft);
+  font-size: 12px;
+}
+
+.keel-feed-fact {
+  display: contents;
+}
+
+.keel-feed-fact-label {
+  color: var(--keel-ink-3);
+  white-space: nowrap;
+}
+
+.keel-feed-fact-value {
+  color: var(--keel-ink-2);
+  min-width: 0;
+  word-break: break-word;
+}
+
+.keel-feed-fact-value.mono {
+  font-family: var(--keel-mono);
+  font-size: 11.5px;
+}
+
+.keel-feed-fact-value.success {
+  color: var(--keel-emerald);
+}
+
+.keel-feed-fact-value.danger {
+  color: var(--keel-red);
+}
+
+.keel-feed-fact-value.warning {
+  color: var(--keel-amber);
+}
+
+.keel-feed-checks {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--keel-border-soft);
+}
+
+.keel-check-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--keel-ink-2);
+  font-size: 12px;
+}
+
+.keel-check-count {
+  color: var(--keel-emerald);
+  font-variant-numeric: tabular-nums;
+}
+
+.keel-check-count.failed {
+  color: var(--keel-red);
+}
+
+.keel-check-passed {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--keel-ink-3);
+}
+
+.keel-check-passed summary {
+  cursor: pointer;
+}
+
+.keel-check-failed-list {
+  margin-top: 2px;
+}
+
+.keel-check-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 6px;
+  margin-top: 6px;
+  align-items: start;
+}
+
+.keel-check-row.failed .keel-check-count {
+  color: var(--keel-red);
+}
+
+.keel-check-icon {
+  padding-top: 1px;
+}
+
+.keel-check-command {
+  color: var(--keel-ink-2);
+  font-family: var(--keel-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-all;
+}
+
+.keel-check-detail {
+  margin-top: 2px;
+  color: var(--keel-ink-3);
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.keel-feed-findings {
+  margin-top: 9px;
+  padding-top: 2px;
+}
+
+.keel-finding {
+  border-top: 1px dashed var(--keel-border-soft);
+  padding-top: 6px;
+  margin-top: 6px;
+}
+
+.keel-finding summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.keel-finding summary::-webkit-details-marker {
+  display: none;
+}
+
+.keel-finding-index {
+  color: var(--keel-amber);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.keel-finding-preview {
+  color: var(--keel-ink-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.keel-finding-full {
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--keel-surface);
+  color: var(--keel-ink-2);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.keel-feed-files {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--keel-ink-2);
+}
+
+.keel-feed-files summary {
+  cursor: pointer;
+  color: var(--keel-ink-3);
+}
+
+.keel-feed-files ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+.keel-feed-files li {
+  font-size: 11px;
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+.keel-run-empty {
+  margin-top: 8px;
+  color: var(--keel-ink-3);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.keel-tech-grid {
+  display: grid;
+  grid-template-columns: 86px minmax(0, 1fr);
+  gap: 4px 10px;
+  margin: 4px 0 6px;
+  font-size: 11.5px;
+}
+
+.keel-tech-item {
+  display: contents;
+}
+
+.keel-tech-grid dt {
+  color: var(--keel-ink-3);
+  white-space: nowrap;
+}
+
+.keel-tech-grid dd {
+  margin: 0;
+  color: var(--keel-ink-2);
+  min-width: 0;
+  word-break: break-word;
+}
+
+.keel-tech-raw {
+  margin: 4px 0 0;
+  padding: 8px;
+  max-height: 240px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--keel-surface);
+  color: var(--keel-ink-2);
+  font-family: var(--keel-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
 /* ─── Right Inspector ─── */
 .keel-right-title {
   margin: 0;

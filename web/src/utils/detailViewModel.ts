@@ -13,6 +13,7 @@ import type {
 import {
   evaluateLiveness,
   extractIssueRefNumber,
+  fmtClock,
   fmtCost,
   fmtDurationMs,
   parseUnifiedDiff,
@@ -20,6 +21,8 @@ import {
   shortSha,
 } from './format.js'
 import { humanizeStatusPrefix, humanStatusLabel } from './statusText.js'
+import type { TimelineCheck, TimelineFact, TimelineTechnicalField } from './timelineFacts.js'
+import { enrichTimelineDetails, mergeAttemptStarts } from './timelineFacts.js'
 
 export interface StepperNode {
   readonly key: string
@@ -34,6 +37,8 @@ export interface TimelineRunSummary {
   readonly count: number
   readonly firstIso: string
   readonly lastIso: string
+  readonly kindCounts: Readonly<Record<string, number>>
+  readonly readableMessages: readonly TimelineEntry[]
   readonly messages: readonly TimelineEntry[]
 }
 
@@ -48,6 +53,12 @@ export interface TimelineEntry {
   readonly rawType: string
   readonly payload?: Record<string, unknown>
   readonly run?: TimelineRunSummary
+  readonly facts?: readonly TimelineFact[]
+  readonly checks?: readonly TimelineCheck[]
+  readonly findings?: readonly string[]
+  readonly files?: readonly string[]
+  readonly techFields?: readonly TimelineTechnicalField[]
+  readonly techRaw?: Record<string, unknown>
 }
 
 export interface TimelineDayGroup {
@@ -60,6 +71,16 @@ export interface TimelineDayGroup {
  * 同一 stageId 的 ManagedTicketProgress 合并成一个运行块。
  * 没有 stageId 的事件无法可靠归并，保留为单条，避免误吞关键信息。
  */
+const PROGRESS_KIND_LABELS: Readonly<Record<string, string>> = {
+  session: '会话',
+  message_update: '进度',
+  heartbeat: '心跳',
+  tool_execution_start: '工具开始',
+  tool_execution_end: '工具结束',
+  tool_execution_update: '工具更新',
+  turn_end: '回合结束',
+}
+
 export function collapseTimelineProgress(entries: readonly TimelineEntry[]): TimelineEntry[] {
   const out: TimelineEntry[] = []
   const runs = new Map<
@@ -73,6 +94,8 @@ export function collapseTimelineProgress(entries: readonly TimelineEntry[]): Tim
         count: number
         firstIso: string
         lastIso: string
+        kindCounts: Record<string, number>
+        readableMessages: TimelineEntry[]
         messages: TimelineEntry[]
       }
     }
@@ -105,6 +128,8 @@ export function collapseTimelineProgress(entries: readonly TimelineEntry[]): Tim
         count: 0,
         firstIso: entry.timeIso,
         lastIso: entry.timeIso,
+        kindCounts: {} as Record<string, number>,
+        readableMessages: [] as TimelineEntry[],
         messages: [] as TimelineEntry[],
       }
       const actor = stageActorLabel(stage)
@@ -127,12 +152,43 @@ export function collapseTimelineProgress(entries: readonly TimelineEntry[]): Tim
     bucket.run.count += 1
     bucket.run.lastIso = entry.timeIso
     bucket.run.messages.push(entry)
-    const attemptText = bucket.run.attempt !== null ? `第 ${bucket.run.attempt} 次尝试 · ` : ''
+    const kind = typeof p.kind === 'string' ? p.kind : 'progress'
+    bucket.run.kindCounts[kind] = (bucket.run.kindCounts[kind] ?? 0) + 1
+    const hasText = ['message', 'summary', 'reason'].some(
+      (key) => typeof p[key] === 'string' && String(p[key]).trim(),
+    )
+    if (hasText) bucket.run.readableMessages.push(entry)
+
+    const durationMs = Date.parse(bucket.run.lastIso) - Date.parse(bucket.run.firstIso)
+    const durationLabel =
+      Number.isFinite(durationMs) && durationMs > 0 ? fmtDurationMs(durationMs) : null
+    const kindSummary = Object.entries(bucket.run.kindCounts)
+      .map(([kindKey, count]) => `${PROGRESS_KIND_LABELS[kindKey] ?? kindKey} ${count}`)
+      .join(' · ')
+    const summary = `${stageDisplayName(stage)}执行${
+      durationLabel ? ` · ${durationLabel}` : ''
+    } · ${bucket.run.count} 条进展`
+    const facts: TimelineFact[] = [
+      {
+        label: '时段',
+        value: `${fmtClock(bucket.run.firstIso)}–${fmtClock(bucket.run.lastIso)}`,
+      },
+    ]
+    if (durationLabel) facts.push({ label: '持续', value: durationLabel })
+    facts.push({ label: '进展', value: `${bucket.run.count} 条` })
+    if (kindSummary) facts.push({ label: '构成', value: kindSummary })
+    if (bucket.run.readableMessages.length === 0) {
+      facts.push({ label: '可读消息', value: '无，全部为运行信号' })
+    }
     const mutableEntry = bucket.entry as {
       summary: string
       payload?: Record<string, unknown>
+      facts?: readonly TimelineFact[]
+      techFields?: readonly TimelineTechnicalField[]
+      techRaw?: Record<string, unknown>
     }
-    mutableEntry.summary = `${stageDisplayName(stage)} · ${attemptText}${bucket.run.count} 条进展`
+    mutableEntry.summary = summary
+    mutableEntry.facts = facts
     mutableEntry.payload = {
       stageId,
       stage,
@@ -140,7 +196,24 @@ export function collapseTimelineProgress(entries: readonly TimelineEntry[]): Tim
       count: bucket.run.count,
       firstIso: bucket.run.firstIso,
       lastIso: bucket.run.lastIso,
+      kindCounts: bucket.run.kindCounts,
     }
+    mutableEntry.techFields = [
+      { label: '事件类型', value: '执行进展聚合' },
+      { label: '阶段', value: stageDisplayName(stage) },
+      {
+        label: '尝试',
+        value: bucket.run.attempt !== null ? `第 ${bucket.run.attempt} 次` : '未记录',
+      },
+      { label: '阶段 ID', value: shortId(stageId), mono: true, title: stageId },
+      { label: '条数', value: String(bucket.run.count) },
+      {
+        label: '时段',
+        value: `${fmtClock(bucket.run.firstIso)}–${fmtClock(bucket.run.lastIso)}`,
+      },
+      { label: '构成', value: kindSummary || '未记录' },
+    ]
+    mutableEntry.techRaw = mutableEntry.payload
   }
   return out
 }
@@ -679,7 +752,9 @@ export function buildTicketViewModel(
     }
   }
 
-  const groupedTimeline = collapseTimelineProgress(timeline)
+  const describedTimeline = enrichTimelineDetails(timeline, stages)
+  const mergedTimeline = mergeAttemptStarts(describedTimeline)
+  const groupedTimeline = collapseTimelineProgress(mergedTimeline)
 
   // 右侧：当前步骤与对话
   const currentStageName = stageDisplayName(ticket.current_stage)
