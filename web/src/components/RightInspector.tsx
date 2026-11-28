@@ -141,8 +141,13 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
     (gate.kind === 'managed_override' && (!selectedOption || !note.trim())) ||
     (gate.kind === 'managed_decision' && !selectedOption)
 
+  const hasOverviewFacts =
+    Boolean(inspector.workBranch) ||
+    Boolean(inspector.costSummary) ||
+    (inspector.candidateCommit !== null && inspector.candidateCommit !== '—')
+
   const segOptions = [
-    { label: '实时摘要', value: 'summary' },
+    { label: '概览', value: 'summary' },
     { label: '完整对话', value: 'dialogue' },
     ...(model.diffPatches.length > 0 || model.artifacts.length > 0
       ? [{ label: '产物 / Diff', value: 'diff' }]
@@ -251,8 +256,6 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
 
       {tab === 'summary' && (
         <>
-          <div className="keel-summary-box">{inspector.summaryText}</div>
-
           <div className="keel-kv-list">
             {inspector.candidateCommit && inspector.candidateCommit !== '—' && (
               <div className="keel-kv-row">
@@ -288,6 +291,17 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
               </div>
             )}
           </div>
+
+          {inspector.summaryText?.trim() ? (
+            hasOverviewFacts ? (
+              <details className="keel-summary-collapse">
+                <summary>执行摘要（原文）</summary>
+                <div className="keel-summary-box">{inspector.summaryText}</div>
+              </details>
+            ) : (
+              <div className="keel-summary-box">{inspector.summaryText}</div>
+            )
+          ) : null}
         </>
       )}
 

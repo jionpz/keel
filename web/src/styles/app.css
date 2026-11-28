@@ -1152,6 +1152,21 @@ body {
   height: auto;
 }
 
+.keel-summary-collapse {
+  margin-top: 10px;
+  color: var(--keel-ink-3);
+  font-size: 12.5px;
+}
+
+.keel-summary-collapse > summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.keel-summary-collapse[open] > summary {
+  margin-bottom: 8px;
+}
+
 .keel-summary-box {
   background: var(--keel-surface-subtle);
   border-radius: 8px;
@@ -1181,10 +1196,14 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex: 0 0 auto;
+  white-space: nowrap;
   color: var(--keel-ink-3);
 }
 
 .keel-kv-val {
+  min-width: 0;
+  flex: 1 1 auto;
   color: var(--keel-ink);
   font-weight: 500;
   text-align: right;
