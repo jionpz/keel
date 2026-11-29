@@ -101,6 +101,7 @@ import {
   changedFiles,
   commitExists,
   commitMessage,
+  committedMustStopEnabled,
   diffDigest,
   inspectTicketWorktree,
   isAncestor,
@@ -131,6 +132,122 @@ export interface ManagedTicketWorker extends ManagedTicketStageWorker {
   readonly maxRunMs?: number
   readonly decide?: ManagedTicketDecisionRunner
   readonly plan?: ManagedWorkflowPlanRunner
+}
+
+interface IndependentVerifyReport {
+  readonly context_id: string
+  readonly attempt_id: string
+  readonly candidate_commit: string
+  readonly result: ManagedTicketStageResult
+}
+
+function verificationPasses(result: ManagedTicketStageResult): boolean {
+  return (
+    result.status === 'completed' &&
+    (result.checks?.length ?? 0) > 0 &&
+    result.checks?.every((check) => check.passed && check.exit_code === 0) === true &&
+    result.requested_action === undefined
+  )
+}
+
+function combineVerificationUsage(first: Usage, second: Usage): Usage {
+  const sum = (left: number | null, right: number | null) =>
+    left === null || right === null ? null : left + right
+  const cost = sum(first.cost_usd, second.cost_usd)
+  return {
+    tokens_in: sum(first.tokens_in, second.tokens_in),
+    tokens_out: sum(first.tokens_out, second.tokens_out),
+    cost_usd: cost,
+    cost_basis:
+      cost === null
+        ? 'unavailable'
+        : first.cost_basis === 'billed' && second.cost_basis === 'billed'
+          ? 'billed'
+          : 'estimated',
+  }
+}
+
+async function runIndependentVerification(
+  run: ManagedTicketStageRunner,
+  input: ManagedTicketStageInput,
+  branch: string,
+  signal: AbortSignal,
+  reports: IndependentVerifyReport[],
+): ReturnType<ManagedTicketStageRunner> {
+  let usage: Usage | undefined
+  const verify = async (request: ManagedTicketStageInput) => {
+    if (signal.aborted) {
+      return {
+        ok: false as const,
+        error: makeError('RUN_TIMEOUT', '独立验证报告未在本轮预算内齐备'),
+        usage: usage ?? ZERO_USAGE,
+      }
+    }
+    const outcome = await run({ ...request, signal })
+    const observed = outcome.ok ? outcome.value.usage : outcome.usage
+    usage = usage === undefined ? observed : combineVerificationUsage(usage, observed)
+    if (signal.aborted) {
+      return {
+        ok: false as const,
+        error: makeError('RUN_TIMEOUT', '独立验证报告未在本轮预算内齐备'),
+        usage,
+      }
+    }
+    if (!outcome.ok) return { ...outcome, usage }
+    const parsed = validateTicketStageResult(outcome.value.output)
+    if (!parsed.ok) return { ...parsed, usage }
+    if (parsed.value.stage !== 'verify') {
+      return {
+        ok: false as const,
+        error: makeError('PROTOCOL_ERROR', '独立验证返回了其他阶段的结果'),
+        usage,
+      }
+    }
+    const result: ManagedTicketStageResult = {
+      ...parsed.value,
+      ...(parsed.value.checks === undefined
+        ? {}
+        : {
+            checks: parsed.value.checks.map((check) => ({
+              ...check,
+              output_digest: sha256Text(check.output_excerpt),
+            })),
+          }),
+    }
+    const worktree = await inspectTicketWorktree(request.workspace_path)
+    if (!worktree.ok) return { ...worktree, usage }
+    const reportedHead =
+      result.worktree_head === undefined
+        ? null
+        : await resolveCommit(request.workspace_path, result.worktree_head)
+    if (
+      !worktree.value.clean ||
+      worktree.value.head !== request.input_commit ||
+      worktree.value.branch !== branch ||
+      ((verificationPasses(result) || result.worktree_head !== undefined) &&
+        reportedHead !== request.input_commit)
+    ) {
+      return {
+        ok: false as const,
+        error: makeError('STALE_EVIDENCE', '独立验证报告或工作区与输入候选不一致'),
+        usage,
+      }
+    }
+    reports.push({
+      context_id: request.context.context_id,
+      attempt_id: request.attempt_id,
+      candidate_commit: request.input_commit,
+      result,
+    })
+    return { ok: true as const, value: { output: result, usage } }
+  }
+  const first = await verify(input)
+  if (!first.ok || !verificationPasses(first.value.output)) return first
+  return verify({
+    ...input,
+    attempt_id: randomUUID(),
+    context: { ...input.context, context_id: randomUUID() },
+  })
 }
 
 export interface CreateManagedTicketOptions {
@@ -846,9 +963,15 @@ async function buildTicketContext(
     status: record.status,
     input_commit: record.input_commit,
     output_commit: record.output_commit,
-    summary:
-      record.stage === 'verify' ? safeVerifyText(stageSummary(record) ?? '') : stageSummary(record),
-    error: record.error,
+    ...(stage === 'verify'
+      ? {}
+      : {
+          summary:
+            record.stage === 'verify'
+              ? safeVerifyText(stageSummary(record) ?? '')
+              : stageSummary(record),
+          error: record.error,
+        }),
   }))
   const expectedDiff = await diffDigest(
     claim.task.worktree_path,
@@ -1028,6 +1151,7 @@ interface WorkflowNodeReference {
   readonly id: string
   readonly workflow_id: string
   readonly graph_version: number
+  readonly route_size: JstackTicketPackage['route']['size']
   readonly ticket_id: string
   readonly scope_paths: readonly string[]
   readonly acceptance: readonly string[]
@@ -1056,9 +1180,11 @@ async function workflowNodeForTicket(taskId: string): Promise<WorkflowNodeRefere
   const row = await asRole('keel_control', (c) =>
     c.query<WorkflowNodeReference>(
       `SELECT n.id,n.workflow_id,n.graph_version,n.ticket_id,n.scope_paths,n.acceptance,
+         g.plan->>'route_size' AS route_size,
          COALESCE(w.external_issue,n.external_issue) AS external_issue
        FROM managed_workflow_node n
        JOIN managed_workflow w ON w.id=n.workflow_id
+       JOIN managed_workflow_graph g ON g.workflow_id=n.workflow_id AND g.version=n.graph_version
        WHERE n.ticket_task_id=$1 LIMIT 1`,
       [taskId],
     ),
@@ -1934,6 +2060,7 @@ async function failVerifyRunner(
   usage: Usage,
   binding: RecoveryBinding,
   history: readonly RecoveryAttempt[],
+  evidence: Record<string, unknown> = {},
 ): Promise<Result<ManagedTicketTickResult>> {
   const failure: RecoveryFailure = {
     kind: ['HARNESS_UNAVAILABLE', 'RUN_TIMEOUT', 'RUN_STALLED', 'CONFLICT'].includes(error.kind)
@@ -1963,7 +2090,7 @@ async function failVerifyRunner(
     selection.action !== 'retry_stage',
     undefined,
     {
-      evidence: { recovery: { binding, failure, selection } },
+      evidence: { ...evidence, recovery: { binding, failure, selection } },
     },
   )
 }
@@ -2069,6 +2196,32 @@ export async function tickManagedTicket(
     return pauseTicketWithError(claim, 'WORKSPACE_ERROR', STAGE_PREFLIGHT_CLEAN_DETAIL)
   const inputCommit = recovery?.inputCommit ?? expectedInput
   const configuredVerification = verification !== null && verification.contract !== null
+  const flowVerify = stage === 'verify' && stageDefinition.provider === 'flow:verify'
+  let verifyTwice = false
+  if (flowVerify) {
+    const routeSizes = [ticketPackage.route.size, workflowNode?.route_size]
+    verifyTwice =
+      routeSizes.some((size) => size === 'L' || size === 'XL') ||
+      previous.some((record) => {
+        const output = objectRecord(record.result)
+        const action = objectRecord(output?.requested_action)?.action
+        return (
+          output?.status === 'must_stop' ||
+          (typeof action === 'string' && isMustStopAction(action, ticketPackage.must_stop.actions))
+        )
+      })
+    if (!verifyTwice) {
+      for (const commit of new Set([claim.task.baseline_commit, inputCommit])) {
+        const policy = await committedMustStopEnabled(claim.task.worktree_path, commit)
+        if (!policy.ok) return pauseTicketWithError(claim, policy.error.kind, policy.error.detail)
+        if (policy.value) {
+          verifyTwice = true
+          break
+        }
+      }
+    }
+  }
+  const verifyWithWorker = verifyTwice || (flowVerify && ticketPackage.route.size !== 'XS')
   let checks: readonly ProjectCheck[] = []
   let paths: readonly string[] = workflowNode?.scope_paths ?? ['.']
   if (verification !== null && stage !== 'execute') {
@@ -2232,7 +2385,7 @@ export async function tickManagedTicket(
       output_digest: record.output_digest,
     })),
   })
-  if (recovery === null && !retryingVerify && latestVerify?.status !== 'REWORK') {
+  if (!flowVerify && recovery === null && !retryingVerify && latestVerify?.status !== 'REWORK') {
     const reused = await tryReuseStage(
       claim,
       workflowNode,
@@ -2424,7 +2577,16 @@ export async function tickManagedTicket(
   }, 500)
   let outcome: Awaited<ReturnType<ManagedTicketStageRunner>>
   let projectResults: readonly ProjectCheckResult[] | null = null
+  const independentReports: IndependentVerifyReport[] = []
+  const independentEvidence = verifyTwice
+    ? { independent_verification: { required: 2, reports: independentReports } }
+    : {}
+  const verifyTimeoutMs = stageWorker.verifyTimeoutMs ?? worker.maxRunMs ?? MANAGED_STAGE_TIMEOUT_MS
   try {
+    const verifySignal = verifyTwice
+      ? AbortSignal.any([abort.signal, AbortSignal.timeout(verifyTimeoutMs)])
+      : abort.signal
+    let projectOutcome: ManagedTicketStageResult | null = null
     if (stage === 'verify' && configuredVerification) {
       const localChecks = checks.filter((check) => check.kind === 'local')
       if (
@@ -2446,8 +2608,8 @@ export async function tickManagedTicket(
           workspace: claim.task.worktree_path,
           commit: inputCommit,
           checks: localChecks,
-          signal: abort.signal,
-          timeoutMs: stageWorker.verifyTimeoutMs ?? worker.maxRunMs ?? MANAGED_STAGE_TIMEOUT_MS,
+          signal: verifySignal,
+          timeoutMs: verifyTimeoutMs,
         },
         stageWorker.verifyProject,
       )
@@ -2463,26 +2625,34 @@ export async function tickManagedTicket(
           '隔离执行器结果未覆盖已绑定的全部本地检查',
         )
       projectResults = verified.value
-      outcome = {
-        ok: true,
-        value: {
-          usage: ZERO_USAGE,
-          output: {
-            schema_version: '1.0',
-            stage: 'verify',
-            status: 'completed',
-            summary: `隔离执行器已运行 ${localChecks.length} 条本地必要检查，${remoteChecks.length} 条远端检查由 PR 网关核验。`,
-            worktree_head: inputCommit,
-            checks: projectResults.map((check) => ({
-              command: JSON.stringify(check.argv),
-              exit_code: check.exit_code,
-              passed: check.exit_code === 0,
-              output_digest: sha256Text(check.output_excerpt),
-              output_excerpt: check.output_excerpt,
-            })),
-          },
-        },
+      projectOutcome = {
+        schema_version: '1.0',
+        stage: 'verify',
+        status: 'completed',
+        summary: `隔离执行器已运行 ${localChecks.length} 条本地必要检查，${remoteChecks.length} 条远端检查由 PR 网关核验。`,
+        worktree_head: inputCommit,
+        checks: projectResults.map((check) => ({
+          command: JSON.stringify(check.argv),
+          exit_code: check.exit_code,
+          passed: check.exit_code === 0,
+          output_digest: sha256Text(check.output_excerpt),
+          output_excerpt: check.output_excerpt,
+        })),
       }
+    }
+    if (
+      projectOutcome !== null &&
+      (!verifyWithWorker || projectResults?.some((check) => check.exit_code !== 0))
+    ) {
+      outcome = { ok: true, value: { usage: ZERO_USAGE, output: projectOutcome } }
+    } else if (verifyTwice) {
+      outcome = await runIndependentVerification(
+        stageWorker.run,
+        stageInput,
+        worktree.value.branch,
+        verifySignal,
+        independentReports,
+      )
     } else {
       outcome = await stageWorker.run(stageInput)
     }
@@ -2495,6 +2665,7 @@ export async function tickManagedTicket(
         ZERO_USAGE,
         binding,
         verifyHistory,
+        independentEvidence,
       )
     return failStage(claim, stageId, 'HARNESS_UNAVAILABLE', ZERO_USAGE, false)
   } finally {
@@ -2503,7 +2674,15 @@ export async function tickManagedTicket(
   }
   if (!outcome.ok) {
     if (stage === 'verify')
-      return failVerifyRunner(claim, stageId, outcome.error, outcome.usage, binding, verifyHistory)
+      return failVerifyRunner(
+        claim,
+        stageId,
+        outcome.error,
+        outcome.usage,
+        binding,
+        verifyHistory,
+        independentEvidence,
+      )
     const pause = !['HARNESS_UNAVAILABLE', 'PROTOCOL_ERROR', 'RUN_TIMEOUT'].includes(
       outcome.error.kind,
     )
@@ -2567,6 +2746,7 @@ export async function tickManagedTicket(
     checks: result.checks ?? [],
     review: result.review ?? null,
     land: result.land ?? null,
+    ...independentEvidence,
     ...(projectResults === null
       ? stage === 'verify'
         ? { project_verification: { status: 'unconfigured' } }
@@ -2677,7 +2857,7 @@ export async function tickManagedTicket(
   if (stage === 'verify') {
     if (
       result.status !== 'completed' ||
-      (projectResults === null && (result.checks?.length ?? 0) === 0)
+      ((projectResults === null || verifyWithWorker) && (result.checks?.length ?? 0) === 0)
     )
       return failStage(claim, stageId, 'VERIFICATION_EVIDENCE_MISSING', usage, true)
     const verifiedHead =
@@ -2693,7 +2873,13 @@ export async function tickManagedTicket(
       return failStage(claim, stageId, 'STALE_EVIDENCE', usage, true)
     if (reverifySource !== undefined) {
       const originalFailures = failedChecks(reverifySource.result)
-      const commands = new Set(result.checks?.map(({ command }) => command))
+      const commands = new Set([
+        ...(result.checks ?? []).map(({ command }) => command),
+        ...independentReports.flatMap(({ result }) =>
+          (result.checks ?? []).map(({ command }) => command),
+        ),
+        ...(projectResults ?? []).map(({ argv }) => JSON.stringify(argv)),
+      ])
       if (
         originalFailures.length === 0 ||
         originalFailures.some(({ command }) => !commands.has(command))
@@ -2754,6 +2940,8 @@ export async function tickManagedTicket(
         { evidence: recoveryEvidence, output: { commit: inputCommit, result } },
       )
     }
+    if (verifyTwice && new Set(independentReports.map((report) => report.context_id)).size !== 2)
+      return failStage(claim, stageId, 'VERIFICATION_EVIDENCE_MISSING', usage, true)
   }
   if (stage === 'review') {
     if (result.review === undefined)

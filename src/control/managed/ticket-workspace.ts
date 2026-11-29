@@ -87,6 +87,34 @@ export async function inspectTicketWorktree(path: string): Promise<Result<Ticket
   return inspectGitWorktree(path, true)
 }
 
+export async function committedMustStopEnabled(
+  path: string,
+  commit: string,
+): Promise<Result<boolean>> {
+  if (!/^[a-f0-9]{40,64}$/.test(commit))
+    return err(makeError('WORKSPACE_ERROR', '读取 jstack 项目策略需要完整的 Git 提交'))
+  try {
+    const entry = await git(path, ['ls-tree', commit, '--', '.jstack/config.json'])
+    if (entry === '') return ok(false)
+    const blob = /^100(?:644|755) blob ([a-f0-9]{40,64})\t\.jstack\/config\.json$/.exec(entry)?.[1]
+    if (blob === undefined) throw new Error('策略文件必须是已提交的普通文件')
+    const content: unknown = JSON.parse(await git(path, ['cat-file', 'blob', blob], true))
+    if (typeof content !== 'object' || content === null || Array.isArray(content))
+      throw new Error('策略文件必须是 JSON 对象')
+    if (!('must_stop_enabled' in content)) return ok(false)
+    if (typeof content.must_stop_enabled !== 'boolean')
+      throw new Error('must_stop_enabled 必须是布尔值')
+    return ok(content.must_stop_enabled)
+  } catch (error) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `无法读取 jstack 项目策略：${error instanceof Error ? error.message : String(error)}`,
+      ),
+    )
+  }
+}
+
 /** 控制层只读源仓库；它不会成为执行器的可写 workspace。 */
 export async function inspectRepositorySource(path: string): Promise<Result<TicketWorktreeState>> {
   return inspectGitWorktree(path, false)
