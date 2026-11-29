@@ -28,7 +28,9 @@ import { describeTimelineEvent, mergeAttemptStarts } from './utils/timelineFacts
 import {
   completionTargetLabel,
   dependencyLabels,
+  nodeStageHeadline,
   summarizeEvidence,
+  summarizeEvidenceByNode,
   workflowOptionLabel,
   workflowShortTitle,
   workflowStageLabel,
@@ -535,8 +537,18 @@ describe('Ticket 视图模型映射', () => {
     const detail: TicketDetailResponse = {
       ...base,
       stages: [
-        stageRecord({ id: 'exec-1', stage: 'execute', attempt: 1, result: { headline: '第一版实现' } }),
-        stageRecord({ id: 'exec-2', stage: 'execute', attempt: 2, result: { headline: '第二版实现' } }),
+        stageRecord({
+          id: 'exec-1',
+          stage: 'execute',
+          attempt: 1,
+          result: { headline: '第一版实现' },
+        }),
+        stageRecord({
+          id: 'exec-2',
+          stage: 'execute',
+          attempt: 2,
+          result: { headline: '第二版实现' },
+        }),
         stageRecord({
           id: 'review-3',
           stage: 'review',
@@ -1202,6 +1214,51 @@ describe('工作流图谱可读性', () => {
     expect(summary[0]?.items[0]?.statusLabel).toBe('有效')
   })
 
+  it('证据按节点 + 阶段汇总，节点摘要只取最新 VALID', () => {
+    const evidenceWithNodes = [
+      {
+        id: 'e-1',
+        node_id: 'n-134',
+        stage: 'execute',
+        status: 'INVALIDATED',
+        created_at: '2026-11-28T10:05:00Z',
+        input_commit: 'bbbbbbbbbbbb',
+        result: { headline: '过期摘要' },
+      },
+      {
+        id: 'e-2',
+        node_id: 'n-134',
+        stage: 'execute',
+        status: 'VALID',
+        created_at: '2026-11-28T10:00:00Z',
+        input_commit: 'aaaaaaaaaaaa',
+        result: { headline: '实现提交身份规范，改动 3 个文件' },
+      },
+      {
+        id: 'e-3',
+        node_id: 'n-135',
+        stage: 'verify',
+        status: 'VALID',
+        created_at: '2026-11-28T10:06:00Z',
+        input_commit: 'cccccccccccc',
+        result: { headline: '4 项检查全部通过' },
+      },
+    ]
+
+    const summary = summarizeEvidenceByNode(evidenceWithNodes, nodes)
+    expect(summary).toHaveLength(2)
+    expect(summary[0]?.nodeLabel).toBe('#134')
+    expect(summary[0]?.headline).toBe('实现提交身份规范，改动 3 个文件')
+    expect(summary[1]?.nodeLabel).toBe('#135')
+    expect(summary[1]?.headline).toBe('4 项检查全部通过')
+    expect(nodeStageHeadline(nodes[0] as WorkflowNodeSummary, evidenceWithNodes)).toBe(
+      '实现提交身份规范，改动 3 个文件',
+    )
+    expect(nodeStageHeadline(nodes[1] as WorkflowNodeSummary, evidenceWithNodes)).toBe(
+      '4 项检查全部通过',
+    )
+  })
+
   it('App 工作流页：中文表头、短选择器与阶段证据', async () => {
     window.location.hash = '#mode=workflow&workflow=wf-1'
     const metaTag = document.createElement('meta')
@@ -1249,10 +1306,12 @@ describe('工作流图谱可读性', () => {
     expect(screen.getByText(/只读运维视图/)).toBeTruthy()
     expect(screen.queryByText(/只读 DAG 与阶段证据/)).toBeNull()
     expect(screen.getAllByText(/#135 · /).length).toBeGreaterThan(0)
-    expect(screen.getByRole('columnheader', { name: '节点' })).toBeTruthy()
+    expect(screen.getAllByRole('columnheader', { name: '节点' }).length).toBeGreaterThan(0)
     expect(screen.getByRole('columnheader', { name: '当前阶段' })).toBeTruthy()
     expect(screen.getByRole('columnheader', { name: '依赖' })).toBeTruthy()
-    expect(screen.getByText('阶段证据 (2 个阶段 / 3 条)')).toBeTruthy()
+    expect(screen.getByText('阶段证据 (2 个节点阶段 / 3 条)')).toBeTruthy()
+    expect(screen.getByRole('columnheader', { name: '最近阶段摘要' })).toBeTruthy()
+    expect(screen.getByRole('columnheader', { name: '阶段摘要' })).toBeTruthy()
     expect(screen.getByText('尚未物化 · 等待调度器创建 Ticket')).toBeTruthy()
 
     fireEvent.click(screen.getByText('技术详情'))

@@ -1385,6 +1385,15 @@ body {
   color: var(--keel-ink);
 }
 
+.keel-node-headline {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
 .keel-kv-list {
   display: flex;
   flex-direction: column;

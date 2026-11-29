@@ -6,7 +6,8 @@ import { humanStatusLabel } from '../utils/statusText.js'
 import {
   completionTargetLabel,
   dependencyLabels,
-  summarizeEvidence,
+  nodeStageHeadline,
+  summarizeEvidenceByNode,
   workflowIssueRef,
   workflowOptionLabel,
   workflowShortTitle,
@@ -48,7 +49,7 @@ export function WorkflowView({
   const wf = detail?.workflow
   const nodes = detail?.nodes ?? []
   const evidence = detail?.evidence ?? []
-  const evidenceSummary = summarizeEvidence(evidence)
+  const evidenceSummary = summarizeEvidenceByNode(evidence, nodes)
 
   return (
     <div className="keel-page-scroll">
@@ -181,6 +182,21 @@ export function WorkflowView({
                     render: (v: string | null) => workflowStageLabel(v),
                   },
                   {
+                    title: '最近阶段摘要',
+                    key: 'headline',
+                    width: 240,
+                    render: (_v, r) => {
+                      const headline = nodeStageHeadline(r, evidence)
+                      return headline ? (
+                        <Tooltip title={headline}>
+                          <span className="keel-node-headline">{headline}</span>
+                        </Tooltip>
+                      ) : (
+                        <span style={{ color: 'var(--keel-ink-3)' }}>—</span>
+                      )
+                    },
+                  },
+                  {
                     title: '依赖',
                     dataIndex: 'depends_on',
                     render: (deps: readonly string[] | undefined) => {
@@ -212,7 +228,7 @@ export function WorkflowView({
 
             <Card
               size="small"
-              title={`阶段证据 (${evidenceSummary.length} 个阶段 / ${evidence.length} 条)`}
+              title={`阶段证据 (${evidenceSummary.length} 个节点阶段 / ${evidence.length} 条)`}
             >
               {evidenceSummary.length === 0 ? (
                 <Empty description="暂无阶段证据" image={Empty.PRESENTED_IMAGE_SIMPLE} />
@@ -220,7 +236,7 @@ export function WorkflowView({
                 <Table
                   size="small"
                   pagination={false}
-                  rowKey={(r) => r.stage}
+                  rowKey={(r) => `${r.nodeId ?? 'none'}:${r.stage}`}
                   dataSource={evidenceSummary}
                   expandable={{
                     expandedRowRender: (row) => (
@@ -293,9 +309,27 @@ export function WorkflowView({
                   }}
                   columns={[
                     {
+                      title: '节点',
+                      dataIndex: 'nodeLabel',
+                      width: 120,
+                      render: (v: string | null) => v ?? '—',
+                    },
+                    {
                       title: '阶段',
                       dataIndex: 'label',
                       render: (v: string) => <strong>{v}</strong>,
+                    },
+                    {
+                      title: '阶段摘要',
+                      key: 'headline',
+                      render: (_v, r) =>
+                        r.headline ? (
+                          <Tooltip title={r.headline}>
+                            <span className="keel-node-headline">{r.headline}</span>
+                          </Tooltip>
+                        ) : (
+                          <span style={{ color: 'var(--keel-ink-3)' }}>—</span>
+                        ),
                     },
                     { title: '有效数', dataIndex: 'valid', width: 90 },
                     { title: '已失效数', dataIndex: 'invalidated', width: 100 },
