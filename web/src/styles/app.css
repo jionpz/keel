@@ -267,6 +267,7 @@ body {
   overflow-y: auto;
   padding: 20px 28px 28px;
   background: var(--keel-surface);
+  container-type: inline-size;
 }
 
 .keel-col-right {
@@ -684,6 +685,41 @@ body {
 
 .keel-step-line.done {
   background: var(--keel-emerald);
+}
+
+/* 中栏放不下五列时，步进条切成纵向清单：阶段名与摘要都能完整读到，不靠横向换行硬塞。 */
+@container (max-width: 900px) {
+  .keel-stepper {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+
+  .keel-step-item {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+
+  .keel-step-node {
+    padding: 4px 8px;
+  }
+
+  .keel-step-headline {
+    max-width: 100%;
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+  }
+
+  .keel-step-line {
+    width: 1.5px;
+    height: 14px;
+    margin: 0 0 0 14px;
+  }
 }
 
 .keel-objective-line {
