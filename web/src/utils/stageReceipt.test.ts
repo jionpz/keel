@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { TicketStageRecord } from '../types.js'
-import { claimFromResult, receiptFromStage } from './stageReceipt.js'
+import { claimFromResult, receiptFromEvidence, receiptFromStage } from './stageReceipt.js'
 
 function stage(
   overrides: Partial<TicketStageRecord> & Pick<TicketStageRecord, 'stage'>,
@@ -138,5 +138,50 @@ describe('阶段收据投影', () => {
     expect(running.claim).toBeNull()
     expect(running.facts).toEqual([])
     expect(running.next).toBeNull()
+  })
+
+  it('工作流证据行复用同一收据投影，status 优先于 VALID 有效性', () => {
+    const valid = receiptFromEvidence({
+      id: 'e-1',
+      stage: 'verify',
+      status: 'VALID',
+      attempt: 2,
+      input_commit: 'cccccccccccc',
+      created_at: '2026-11-28T10:06:00Z',
+      result: {
+        claim: '验证收据投影与窄屏布局',
+        checks: [
+          {
+            command: 'pnpm test',
+            exit_code: 0,
+            passed: true,
+            output_digest: 'a'.repeat(64),
+            output_excerpt: 'ok',
+          },
+        ],
+      },
+    })
+    expect(valid.title).toBe('验证 · 已完成（第 2 次尝试）')
+    expect(valid.claim).toBe('验证收据投影与窄屏布局')
+    expect(valid.facts).toContainEqual({ label: '检查', value: '1/1 通过' })
+
+    const rework = receiptFromEvidence({
+      id: 'e-2',
+      stage: 'review',
+      status: 'VALID',
+      result: { claim: '评审要求补充边界说明', status: 'rework' },
+    })
+    expect(rework.status).toBe('REWORK')
+    expect(rework.tone).toBe('warning')
+    expect(rework.next).toBe('回到开发')
+
+    const invalid = receiptFromEvidence({
+      id: 'e-3',
+      stage: 'execute',
+      status: 'INVALIDATED',
+      result: { claim: '旧收据' },
+    })
+    expect(invalid.status).toBe('FAILED')
+    expect(invalid.tone).toBe('danger')
   })
 })

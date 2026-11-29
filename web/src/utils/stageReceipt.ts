@@ -23,10 +23,12 @@ export interface StageReceipt {
 }
 
 const STAGE_LABELS: Readonly<Record<string, string>> = {
+  plan: '计划',
   execute: '开发',
   verify: '验证',
   review: '评审',
   land: '交付',
+  archive: '归档',
 }
 
 const STATUS_LABELS: Readonly<Record<TicketStageRecord['status'], string>> = {
@@ -179,4 +181,49 @@ export function receiptFromStage(record: TicketStageRecord): StageReceipt {
     next: nextFor(record.stage, record.status),
     tone: toneFor(record.status),
   }
+}
+
+/**
+ * 工作流证据行也能消费同一份收据。证据的 VALID/INVALIDATED 只说明证据是否仍有效，
+ * 阶段结果里的 status 才是阶段结论；缺失时按证据有效性保守回退。
+ */
+export function receiptFromEvidence(record: Record<string, unknown>): StageReceipt {
+  const result = recordOf(record.result)
+  const stage = textOf(record.stage) ?? 'execute'
+  const resultStatus = textOf(result?.status)
+  const evidenceValid = record.status === 'VALID' || record.status === '有效'
+  const status: TicketStageRecord['status'] =
+    resultStatus === 'rework'
+      ? 'REWORK'
+      : resultStatus === 'blocked' || resultStatus === 'must_stop'
+        ? 'MUST_STOP'
+        : resultStatus === 'completed'
+          ? 'SUCCEEDED'
+          : evidenceValid
+            ? 'SUCCEEDED'
+            : 'FAILED'
+  const rawAttempt = record.attempt
+  const attempt =
+    typeof rawAttempt === 'number' && Number.isFinite(rawAttempt)
+      ? rawAttempt
+      : typeof rawAttempt === 'string' && Number.isFinite(Number(rawAttempt))
+        ? Number(rawAttempt)
+        : 1
+  const at = textOf(record.created_at) ?? textOf(record.observed_at) ?? textOf(record.updated_at)
+  return receiptFromStage({
+    id: String(record.id ?? `${stage}-${attempt}`),
+    task_id: String(record.task_id ?? ''),
+    stage: stage as TicketStageRecord['stage'],
+    attempt,
+    status,
+    baseline_commit: textOf(record.baseline_commit) ?? '',
+    input_commit: textOf(record.input_commit) ?? '',
+    output_commit: textOf(record.output_commit) ?? textOf(record.input_commit),
+    result,
+    evidence: recordOf(record.evidence),
+    usage: recordOf(record.usage),
+    error: textOf(record.error) ?? textOf(result?.reason),
+    started_at: at ?? '',
+    ended_at: at ?? null,
+  })
 }

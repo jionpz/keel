@@ -2,11 +2,12 @@ import { BranchesOutlined } from '@ant-design/icons'
 import { Alert, Button, Card, Collapse, Empty, Select, Space, Table, Tag, Tooltip } from 'antd'
 import type { ConsoleMeta, WorkflowDetailResponse, WorkflowRecord } from '../types.js'
 import { extractIssueRefNumber, fmtTime, shortId, shortSha } from '../utils/format.js'
+import type { StageReceipt } from '../utils/stageReceipt.js'
 import { humanStatusLabel } from '../utils/statusText.js'
 import {
   completionTargetLabel,
   dependencyLabels,
-  nodeStageHeadline,
+  nodeStageReceipt,
   summarizeEvidenceByNode,
   workflowIssueRef,
   workflowOptionLabel,
@@ -34,6 +35,31 @@ function nodeRef(node: {
     node.ticket_id ??
     shortId(node.node_key ?? '') ??
     '未命名节点'
+  )
+}
+
+function ReceiptCell({ receipt }: { readonly receipt: StageReceipt | null }) {
+  if (!receipt) return <span style={{ color: 'var(--keel-ink-3)' }}>—</span>
+  const factText = receipt.facts.map((fact) => `${fact.label} ${fact.value}`).join(' · ')
+  const title = [
+    receipt.title,
+    receipt.claim,
+    factText,
+    receipt.next ? `下一步 ${receipt.next}` : null,
+  ]
+    .filter((part): part is string => Boolean(part))
+    .join(' · ')
+  return (
+    <Tooltip title={title}>
+      <span className="keel-node-receipt">
+        {receipt.claim ? (
+          <span className="keel-node-claim">{receipt.claim}</span>
+        ) : (
+          <span className="keel-node-claim">{receipt.title}</span>
+        )}
+        {factText ? <span className="keel-node-receipt-facts">{factText}</span> : null}
+      </span>
+    </Tooltip>
   )
 }
 
@@ -182,19 +208,10 @@ export function WorkflowView({
                     render: (v: string | null) => workflowStageLabel(v),
                   },
                   {
-                    title: '最近阶段摘要',
-                    key: 'headline',
-                    width: 240,
-                    render: (_v, r) => {
-                      const headline = nodeStageHeadline(r, evidence)
-                      return headline ? (
-                        <Tooltip title={headline}>
-                          <span className="keel-node-headline">{headline}</span>
-                        </Tooltip>
-                      ) : (
-                        <span style={{ color: 'var(--keel-ink-3)' }}>—</span>
-                      )
-                    },
+                    title: '最近阶段收据',
+                    key: 'receipt',
+                    width: 260,
+                    render: (_v, r) => <ReceiptCell receipt={nodeStageReceipt(r, evidence)} />,
                   },
                   {
                     title: '依赖',
@@ -318,18 +335,6 @@ export function WorkflowView({
                       title: '阶段',
                       dataIndex: 'label',
                       render: (v: string) => <strong>{v}</strong>,
-                    },
-                    {
-                      title: '阶段摘要',
-                      key: 'headline',
-                      render: (_v, r) =>
-                        r.headline ? (
-                          <Tooltip title={r.headline}>
-                            <span className="keel-node-headline">{r.headline}</span>
-                          </Tooltip>
-                        ) : (
-                          <span style={{ color: 'var(--keel-ink-3)' }}>—</span>
-                        ),
                     },
                     { title: '有效数', dataIndex: 'valid', width: 90 },
                     { title: '已失效数', dataIndex: 'invalidated', width: 100 },

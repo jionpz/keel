@@ -1440,13 +1440,29 @@ body {
   color: var(--keel-ink);
 }
 
-.keel-node-headline {
+.keel-node-claim {
   display: inline-block;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   vertical-align: bottom;
+}
+
+.keel-node-receipt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.keel-node-receipt-facts {
+  overflow: hidden;
+  color: var(--keel-ink-3);
+  font-size: 11px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .keel-kv-list {

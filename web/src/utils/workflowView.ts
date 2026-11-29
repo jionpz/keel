@@ -1,5 +1,6 @@
 import type { WorkflowNodeSummary, WorkflowRecord } from '../types.js'
 import { extractIssueRefNumber, fmtListTime, shortId } from './format.js'
+import { receiptFromEvidence, type StageReceipt } from './stageReceipt.js'
 import { humanStatusLabel } from './statusText.js'
 
 const STAGE_LABELS: Readonly<Record<string, string>> = {
@@ -74,7 +75,7 @@ export interface EvidenceItem {
   readonly timeIso: string | null
   readonly inputCommit: string | null
   readonly targetDigest: string | null
-  readonly headline: string | null
+  readonly receipt: StageReceipt | null
   readonly raw: Record<string, unknown>
 }
 
@@ -83,7 +84,7 @@ export interface EvidenceStageSummary {
   readonly nodeLabel: string | null
   readonly stage: string
   readonly label: string
-  readonly headline: string | null
+  readonly receipt: StageReceipt | null
   readonly valid: number
   readonly invalidated: number
   readonly total: number
@@ -102,14 +103,8 @@ function stringField(record: Record<string, unknown>, key: string): string | nul
   return typeof value === 'string' && value.trim() ? value : null
 }
 
-function headlineOf(record: Record<string, unknown>): string | null {
-  const result = record.result
-  if (result === null || typeof result !== 'object' || Array.isArray(result)) return null
-  const raw = (result as Record<string, unknown>).headline
-  if (typeof raw !== 'string') return null
-  const text = raw.replace(/\s+/g, ' ').trim()
-  if (text.length === 0) return null
-  return text.length > 160 ? `${text.slice(0, 157)}…` : text
+function receiptOf(record: Record<string, unknown>): StageReceipt {
+  return receiptFromEvidence(record)
 }
 
 function nodeRefLabel(node: WorkflowNodeSummary): string {
@@ -142,16 +137,16 @@ function evidenceItem(
       stringField(record, 'observed_at'),
     inputCommit: stringField(record, 'input_commit'),
     targetDigest: stringField(record, 'target_digest'),
-    headline: headlineOf(record),
+    receipt: receiptOf(record),
     raw: record,
   }
 }
 
-function latestValidHeadline(items: readonly EvidenceItem[]): string | null {
+function latestValidReceipt(items: readonly EvidenceItem[]): StageReceipt | null {
   const valid = items
-    .filter((item) => item.statusLabel === '有效' && item.headline !== null)
+    .filter((item) => item.statusLabel === '有效')
     .sort((a, b) => (b.timeIso ?? '').localeCompare(a.timeIso ?? ''))
-  return valid[0]?.headline ?? null
+  return valid[0]?.receipt ?? null
 }
 
 export function summarizeEvidence(
@@ -177,7 +172,7 @@ export function summarizeEvidence(
       nodeLabel: null,
       stage,
       label: workflowStageLabel(stage),
-      headline: latestValidHeadline(items),
+      receipt: latestValidReceipt(items),
       valid,
       invalidated,
       total: items.length,
@@ -235,7 +230,7 @@ export function summarizeEvidenceByNode(
       nodeLabel: bucket.nodeLabel,
       stage,
       label: workflowStageLabel(stage),
-      headline: latestValidHeadline(items),
+      receipt: latestValidReceipt(items),
       valid,
       invalidated,
       total: items.length,
@@ -259,14 +254,14 @@ export function summarizeEvidenceByNode(
   })
 }
 
-/** 节点表用：该节点最近一条 VALID 证据里的一句话摘要；没有则返回 null。 */
-export function nodeStageHeadline(
+/** 节点表用：该节点最近一条 VALID 证据对应的阶段收据；没有则返回 null。 */
+export function nodeStageReceipt(
   node: WorkflowNodeSummary,
   evidence: readonly Record<string, unknown>[],
-): string | null {
+): StageReceipt | null {
   if (!node.id) return null
   const items = evidence
     .filter((record) => stringField(record, 'node_id') === node.id)
     .map((record, index) => evidenceItem(record, index, nodeRefLabel(node)))
-  return latestValidHeadline(items)
+  return latestValidReceipt(items)
 }
