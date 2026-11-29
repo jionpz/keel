@@ -707,7 +707,8 @@ body {
   }
 
   .keel-step-headline {
-    max-width: 100%;
+    max-width: calc(100% - 20px);
+    margin-left: 20px;
     display: -webkit-box;
     overflow: hidden;
     -webkit-box-orient: vertical;
