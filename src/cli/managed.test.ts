@@ -138,7 +138,7 @@ describe('managed CLI · 参数拒绝', () => {
 })
 
 describe('managed CLI · ticket-stages 输出', () => {
-  it('阶段 result 连同 headline 原样输出，不改变既有 JSON 形状', async () => {
+  it('阶段 result 连同 claim 原样输出，不改变既有 JSON 形状', async () => {
     await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
     const repoId = randomUUID()
     const taskId = randomUUID()
@@ -166,7 +166,7 @@ describe('managed CLI · ticket-stages 输出', () => {
           taskId,
           digest,
           'b'.repeat(64),
-          JSON.stringify({ headline: '按节点展示阶段摘要', summary: '技术证据保持原样' }),
+          JSON.stringify({ claim: '按节点展示阶段收据', summary: '技术证据保持原样' }),
         ],
       )
     })
@@ -184,7 +184,7 @@ describe('managed CLI · ticket-stages 输出', () => {
         stage: 'execute',
         attempt: 1,
         status: 'SUCCEEDED',
-        result: { headline: '按节点展示阶段摘要', summary: '技术证据保持原样' },
+        result: { claim: '按节点展示阶段收据', summary: '技术证据保持原样' },
       })
     } finally {
       log.mockRestore()
