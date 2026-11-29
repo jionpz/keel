@@ -512,6 +512,7 @@ describe('Ticket 视图模型映射', () => {
       '分支已就绪，等待受控网关创建 PR',
     )
     expect(vm.inspector.stageHeadline).toBe('分支已就绪，等待受控网关创建 PR')
+    expect(vm.timeline[0]?.payload?.stage).toBe('land')
 
     const withoutHeadline: TicketDetailResponse = {
       ...base,

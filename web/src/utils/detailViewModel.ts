@@ -809,7 +809,7 @@ export function buildTicketViewModel(
           `${stageDisplayName(st.stage)} 第 ${st.attempt} 次尝试（${humanStatusLabel(st.status, meta)}）`,
         isToolEvent: false,
         rawType: `Stage:${st.status}`,
-        ...(st.result ? { payload: st.result } : {}),
+        payload: { ...(st.result ?? {}), stage: st.stage, attempt: st.attempt },
         stageHeadline: stageHeadline(st),
       })
     }
