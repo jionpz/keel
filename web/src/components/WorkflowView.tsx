@@ -183,6 +183,7 @@ export function WorkflowView({
                   {
                     title: '状态',
                     key: 'status',
+                    width: 90,
                     render: (_v, r) => {
                       const st = r.ticket_status ?? r.status ?? 'PENDING'
                       return (
@@ -205,6 +206,7 @@ export function WorkflowView({
                   {
                     title: '当前阶段',
                     dataIndex: 'current_stage',
+                    width: 100,
                     render: (v: string | null) => workflowStageLabel(v),
                   },
                   {
@@ -216,6 +218,7 @@ export function WorkflowView({
                   {
                     title: '依赖',
                     dataIndex: 'depends_on',
+                    width: 90,
                     render: (deps: readonly string[] | undefined) => {
                       const labels = dependencyLabels(deps, nodes)
                       return labels.length > 0 ? labels.join('、') : '无'

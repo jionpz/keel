@@ -642,6 +642,28 @@ body {
   gap: 6px;
 }
 
+.keel-step-status {
+  color: var(--keel-ink-3);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.keel-step-status.done {
+  color: var(--keel-emerald-ink);
+}
+
+.keel-step-status.active {
+  color: var(--keel-emerald-ink);
+}
+
+.keel-step-status.waiting {
+  color: var(--keel-amber-ink, var(--keel-ink-3));
+}
+
+.keel-step-status.failed {
+  color: var(--keel-red-ink, var(--keel-red));
+}
+
 .keel-step-node.done {
   color: var(--keel-ink);
   font-weight: 600;
@@ -945,9 +967,13 @@ body {
 }
 
 .keel-stage-claim > span:last-child {
+  display: -webkit-box;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .keel-stage-facts {
@@ -987,9 +1013,9 @@ body {
 .keel-stage-aside {
   display: flex;
   flex: 0 0 auto;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 4px;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
 }
 
 .keel-stage-range {

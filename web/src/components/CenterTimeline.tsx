@@ -22,6 +22,16 @@ interface CenterTimelineProps {
 
 type TimelineMode = 'stages' | 'events' | 'tools'
 
+const STEP_STATUS_LABELS: Readonly<
+  Record<WorkspaceDetailModel['steps'][number]['status'], string>
+> = {
+  done: '已完成',
+  active: '执行中',
+  waiting: '等待人工',
+  failed: '未通过',
+  pending: '待开始',
+}
+
 function stageActorKind(stage: string): TimelineEntry['actorKind'] {
   if (stage === 'execute') return 'dev'
   if (stage === 'verify') return 'verify'
@@ -75,6 +85,12 @@ function TimelineStageCard({
             <span className="keel-stage-title">{group.label}</span>
             <ToneTag tone={group.tone} label={group.statusLabel} />
             <span className="keel-stage-attempts">{group.attemptSummary}</span>
+            <span className="keel-stage-aside">
+              <span className="keel-stage-range">
+                {stageRangeLabel(group.firstIso, group.lastIso)}
+              </span>
+              <span className="keel-stage-toggle">{expanded ? '收起' : '展开'}</span>
+            </span>
           </span>
           {receipt?.claim ? (
             <span className="keel-stage-claim" title={receipt.claim}>
@@ -99,10 +115,6 @@ function TimelineStageCard({
             </span>
           ) : null}
           {receipt?.next ? <span className="keel-stage-next">下一步 · {receipt.next}</span> : null}
-        </span>
-        <span className="keel-stage-aside">
-          <span className="keel-stage-range">{stageRangeLabel(group.firstIso, group.lastIso)}</span>
-          <span className="keel-stage-toggle">{expanded ? '收起' : '展开'}</span>
         </span>
       </button>
       {expanded ? (
@@ -230,13 +242,9 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
                   />
                 )}
                 <span>{step.label}</span>
-                {step.status === 'done' ? (
-                  <span style={{ color: 'var(--keel-emerald)', fontSize: 12 }}>✓</span>
-                ) : step.status === 'active' ? (
-                  <span style={{ color: 'var(--keel-emerald)', fontSize: 11 }}>●</span>
-                ) : step.status === 'pending' ? (
-                  <span style={{ color: 'var(--keel-ink-3)', fontSize: 11 }}>○</span>
-                ) : null}
+                <span className={`keel-step-status ${step.status}`}>
+                  {STEP_STATUS_LABELS[step.status]}
+                </span>
               </span>
             </div>
             {idx < model.steps.length - 1 && (
