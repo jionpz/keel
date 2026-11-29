@@ -76,6 +76,8 @@ export function fixtureTicketPackage(
     ticketId?: string
     ticketTitle?: string
     ticketDescription?: string
+    routeSize?: JstackTicketPackage['route']['size']
+    independentVerify?: boolean
     execute?: string
     verify?: string
     review?: string
@@ -93,7 +95,16 @@ export function fixtureTicketPackage(
     review: overrides.review ?? 'review instructions\n',
     land: overrides.land ?? 'land instructions\n',
   }
-  const stages = TICKET_PROVIDERS.map((provider) => ({
+  const providers = TICKET_PROVIDERS.map((provider) =>
+    provider.stage === 'verify' && overrides.independentVerify
+      ? {
+          stage: provider.stage,
+          provider: 'flow:verify',
+          provider_path: 'src/flow/skills/verify/SKILL.md',
+        }
+      : provider,
+  )
+  const stages = providers.map((provider) => ({
     stage: provider.stage,
     provider: provider.provider,
     provider_path: provider.provider_path,
@@ -111,7 +122,7 @@ export function fixtureTicketPackage(
     ['src/flow/skills/route/SKILL.md', instructions.route],
     ['src/flow/skills/route/stages.md', instructions.stages],
     ['src/flow/skills/route/must-stop.md', instructions.must_stop],
-    ...TICKET_PROVIDERS.map((provider): [string, string] => [
+    ...providers.map((provider): [string, string] => [
       provider.provider_path,
       stageText[provider.stage] ?? '',
     ]),
@@ -134,7 +145,7 @@ export function fixtureTicketPackage(
         : { description: overrides.ticketDescription }),
     },
     route: {
-      size: 'S' as const,
+      size: overrides.routeSize ?? 'S',
       stages: ['execute', 'verify', 'review', 'land'] as JstackTicketPackage['route']['stages'],
     },
     stages,

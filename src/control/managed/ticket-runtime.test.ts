@@ -1,14 +1,16 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { makeError, ok } from '../../contracts/errors.js'
+import type { HarnessAdapter, RunSpec } from '../../contracts/harness-adapter.js'
 import type { ManagedTicketStageRunner } from '../../contracts/managed.js'
 import type { LocalProjectCheck } from '../../contracts/project-verification.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
+import { ticketWorkerFromAdapter } from '../../execution/ticket-stage-runner.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { ManagedTicketStageResult, RepoVerificationContract } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
@@ -114,6 +116,7 @@ async function seed(
   options: {
     readonly contract?: RepoVerificationContract
     readonly files?: Readonly<Record<string, string>>
+    readonly ticketPackage?: ReturnType<typeof fixtureTicketPackage>
   } = {},
 ): Promise<{
   repoId: string
@@ -144,7 +147,7 @@ async function seed(
     ),
   )
   const packagePath = join(base, 'ticket-package.json')
-  await writeFile(packagePath, JSON.stringify(fixtureTicketPackage()))
+  await writeFile(packagePath, JSON.stringify(options.ticketPackage ?? fixtureTicketPackage()))
   const created = await createManagedTicketTask(repoId, packagePath, root)
   if (!created.ok) throw new Error(created.error.detail)
   return { repoId, root, base, packagePath, taskId: created.value }
@@ -237,6 +240,7 @@ async function bindWorkflowIssue(
   taskId: string,
   externalIssue: string,
   scopePaths: readonly string[] = ['*'],
+  workflowSize?: 'L' | 'XL',
 ): Promise<void> {
   const workflowId = randomUUID()
   const nodeId = randomUUID()
@@ -276,8 +280,8 @@ async function bindWorkflowIssue(
     )
     await c.query(
       `INSERT INTO managed_workflow_graph(workflow_id,version,plan_digest,plan)
-       VALUES($1,1,$2,'{}'::jsonb)`,
-      [workflowId, 'b'.repeat(64)],
+       VALUES($1,1,$2,$3::jsonb)`,
+      [workflowId, 'b'.repeat(64), JSON.stringify({ route_size: workflowSize })],
     )
     await c.query(
       `INSERT INTO managed_workflow_node(
@@ -759,6 +763,103 @@ describe('managed ticket runtime', () => {
     })
   })
 
+  it('verify 上下文保留任务与约束，但不带入阶段作者摘要或错误标记', async () => {
+    const { repoId, root, taskId } = await seed()
+    await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#63', ['feature.txt'])
+    const contexts = new Map<string, Parameters<ManagedTicketStageRunner>[0]['context']>()
+    const happy = happyWorker(root)
+    let verifyRuns = 0
+    const worker: ManagedTicketWorker = {
+      ...happy,
+      run: async (input) => {
+        contexts.set(input.stage, input.context)
+        if (input.stage === 'verify' && verifyRuns++ === 0) {
+          const commit = await head(root)
+          return {
+            ok: true,
+            value: {
+              output: success('verify', {
+                summary: 'AUTHOR_SUMMARY_MARKER',
+                worktree_head: commit,
+                checks: [
+                  {
+                    command: 'fixture project check',
+                    exit_code: 1,
+                    passed: false,
+                    output_digest: sha256Text('fixture check failure'),
+                    output_excerpt: 'fixture check failure',
+                  },
+                ],
+              }),
+              usage: ZERO_USAGE,
+            },
+          }
+        }
+        if (input.stage === 'verify') {
+          const commit = await head(root)
+          return {
+            ok: true,
+            value: {
+              output: success('verify', {
+                worktree_head: commit,
+                checks: [
+                  {
+                    command: 'fixture project check',
+                    exit_code: 0,
+                    passed: true,
+                    output_digest: sha256Text('fixture check passed'),
+                    output_excerpt: 'fixture check passed',
+                  },
+                ],
+              }),
+              usage: ZERO_USAGE,
+            },
+          }
+        }
+        return happy.run(input)
+      },
+    }
+
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { stage: 'execute' },
+    })
+    const execute = (await listManagedTicketStages(taskId)).find(
+      (record) => record.stage === 'execute',
+    )
+    if (execute === undefined) throw new Error('missing execute stage')
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { stage: 'verify', status: 'READY' },
+    })
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { stage: 'verify', status: 'READY' },
+    })
+    const context = contexts.get('verify')
+    if (context === undefined) throw new Error('missing verify context')
+    const factsText = context.sections.find((entry) => entry.id === 'facts')?.content ?? ''
+    const facts = JSON.parse(factsText)
+    expect(facts.ticket).toMatchObject({ id: 'JT-TEST', title: 'fixture ticket' })
+    expect(facts.input_commit).toBe(execute.output_commit)
+    expect(facts.workflow_node).toMatchObject({
+      scope_paths: ['feature.txt'],
+      acceptance: ['fixture'],
+    })
+    expect(facts.history).toContainEqual(
+      expect.objectContaining({
+        stage: 'execute',
+        status: 'SUCCEEDED',
+        output_commit: execute.output_commit,
+      }),
+    )
+    expect(factsText).not.toContain('AUTHOR_SUMMARY_MARKER')
+    expect(factsText).not.toContain('VERIFICATION_FAILED')
+    expect(context.sections.find((entry) => entry.id === 'stage')?.content).toBe(
+      'verify instructions\n',
+    )
+  })
+
   it('阶段指令把完整验证只交给 verify，execute 只跑定向检查', async () => {
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
@@ -826,6 +927,238 @@ describe('managed ticket runtime', () => {
     expect(intent?.pr_body).toContain('## 交付证据')
     expect(intent?.pr_body).toContain('来源：managed-ticket-stage:')
     expect(intent?.pr_body).toContain(`Closes #129\n<!-- keel:v1 task=${taskId} -->`)
+  })
+
+  it.each([
+    { routeSize: 'XS', workflowSize: undefined, mustStop: false, expected: 1 },
+    { routeSize: 'S', workflowSize: undefined, mustStop: false, expected: 1 },
+    { routeSize: 'M', workflowSize: undefined, mustStop: false, expected: 1 },
+    { routeSize: 'L', workflowSize: undefined, mustStop: false, expected: 2 },
+    { routeSize: 'XS', workflowSize: undefined, mustStop: true, expected: 2 },
+    { routeSize: 'S', workflowSize: 'XL', mustStop: false, expected: 2 },
+  ] as const)(
+    'flow:verify 为 $routeSize 路线派发 $expected 份报告（上层=$workflowSize，must-stop=$mustStop）',
+    async ({ routeSize, workflowSize, mustStop, expected }) => {
+      const { root, repoId, taskId } = await seed({
+        files: { '.jstack/config.json': JSON.stringify({ must_stop_enabled: mustStop }) },
+        ticketPackage: fixtureTicketPackage({ routeSize, independentVerify: true }),
+      })
+      if (workflowSize !== undefined)
+        await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#1', ['*'], workflowSize)
+      const happy = happyWorker(root)
+      await tickManagedTicket(happy, taskId)
+      const candidate = await head(root)
+      const gitStatus = await git(root, 'status', '--porcelain')
+      const report = success('verify', {
+        worktree_head: candidate,
+        checks: [
+          {
+            command: 'git status --porcelain',
+            exit_code: 0,
+            passed: gitStatus === '',
+            output_digest: sha256Text(gitStatus || 'clean'),
+            output_excerpt: gitStatus || 'clean',
+          },
+        ],
+      })
+      const adapter = {
+        describe: () => ({
+          harness_id: 'pi',
+          version: 'fixture',
+          tier: 'L0',
+          capabilities: [],
+          tool_inventory: workerTools,
+          cost_basis: 'unavailable',
+          limits: { max_input_bytes: null, max_wall_clock_s: null },
+        }),
+        startRun: vi.fn(async (spec: RunSpec) => ok({ run_id: spec.run.run_id, harness_id: 'pi' })),
+        awaitResult: async () =>
+          ok({
+            status: 'SUCCEEDED' as const,
+            text: JSON.stringify(report),
+            proposals: [],
+            usage: ZERO_USAGE,
+            session_ref: null,
+          }),
+        interrupt: async () => ok(undefined),
+        collectChanges: async () =>
+          ok({ files_changed: [], patch: '', commits: [], is_dirty: false }),
+        dispose: async () => ok({ session_ref_retained: false, workspace_cleaned: true }),
+      } satisfies HarnessAdapter
+      expect(await tickManagedTicket(ticketWorkerFromAdapter(adapter), taskId)).toMatchObject({
+        ok: true,
+        value: { status: 'READY', stage: 'verify' },
+      })
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: { current_stage: 'review' },
+      })
+      const specs = adapter.startRun.mock.calls.map(([spec]) => spec)
+      expect(specs).toHaveLength(expected)
+      const workspace = await realpath(root)
+      for (const spec of specs) {
+        expect(spec.run).toMatchObject({ stage: 'qa', role: 'QA', task_id: taskId })
+        expect(spec.workspace.path).toBe(workspace)
+        expect(spec.permissions.mode).toBe('deny_unlisted')
+        const facts = JSON.parse(
+          spec.context.sections.find(({ id }) => id === 'facts')?.content ?? '{}',
+        )
+        expect(facts).toMatchObject({
+          ticket: { id: 'JT-TEST', title: 'fixture ticket' },
+          input_commit: candidate,
+          stage_definition: { provider: 'flow:verify' },
+        })
+      }
+      expect(new Set(specs.map((spec) => spec.idempotency_key)).size).toBe(expected)
+      expect(new Set(specs.map((spec) => spec.context.context_id)).size).toBe(expected)
+      if (expected === 2) {
+        expect(specs[0]?.context.sections).toEqual(specs[1]?.context.sections)
+        expect((await listManagedTicketStages(taskId)).at(-1)?.evidence).toMatchObject({
+          independent_verification: {
+            required: 2,
+            reports: specs.map((spec) => ({
+              context_id: spec.context.context_id,
+              attempt_id: spec.run.run_id,
+              candidate_commit: candidate,
+              result: { status: 'completed', worktree_head: candidate },
+            })),
+          },
+        })
+      }
+    },
+  )
+
+  it.each(['missing', 'failed', 'wrong candidate'] as const)(
+    'flow:verify 的第二份报告异常时保持验证门禁（%s）',
+    async (fault) => {
+      const { root, taskId } = await seed({
+        ticketPackage: fixtureTicketPackage({ routeSize: 'L', independentVerify: true }),
+      })
+      const happy = happyWorker(root)
+      await tickManagedTicket(happy, taskId)
+      const dispatch = vi.fn(happy.run).mockImplementationOnce(happy.run)
+      dispatch.mockImplementationOnce(async (input) => {
+        if (fault === 'missing')
+          return { ok: true as const, value: { output: success('verify'), usage: ZERO_USAGE } }
+        const outcome = await happy.run(input)
+        if (!outcome.ok) return outcome
+        const { output } = outcome.value
+        const value = {
+          usage: ZERO_USAGE,
+          output:
+            fault === 'wrong candidate'
+              ? { ...output, worktree_head: input.baseline_commit }
+              : {
+                  ...output,
+                  checks: (output.checks ?? []).map((check) => ({
+                    ...check,
+                    passed: false,
+                    exit_code: 1,
+                  })),
+                },
+        }
+        return { ok: true as const, value }
+      })
+      await tickManagedTicket({ ...happy, run: dispatch }, taskId)
+      expect(dispatch).toHaveBeenCalledTimes(2)
+      expect(await getManagedTicket(taskId)).toMatchObject({
+        ok: true,
+        value: { current_stage: 'verify' },
+      })
+      const stage = (await listManagedTicketStages(taskId)).at(-1)
+      expect(stage?.status).toBe('FAILED')
+      expect(stage?.error).toBe(
+        fault === 'missing'
+          ? 'VERIFICATION_EVIDENCE_MISSING'
+          : fault === 'wrong candidate'
+            ? 'STALE_EVIDENCE'
+            : 'VERIFICATION_FAILED',
+      )
+      const first = dispatch.mock.calls[0]?.[0]
+      expect(stage?.evidence).toMatchObject({
+        independent_verification: {
+          required: 2,
+          reports: expect.arrayContaining([
+            expect.objectContaining({
+              context_id: first?.context.context_id,
+              candidate_commit: first?.input_commit,
+            }),
+          ]),
+        },
+      })
+    },
+  )
+
+  it('flow:verify 在 review 返工改变候选后重新执行两份验证与项目检查', async () => {
+    const { root, taskId } = await seed({
+      contract: {
+        version: '1',
+        checks: [{ id: 'local', kind: 'local', argv: ['git', 'status'] }],
+      },
+      ticketPackage: fixtureTicketPackage({ routeSize: 'L', independentVerify: true }),
+    })
+    const happy = happyWorker(root)
+    const projectCheckHeads: string[] = []
+    const verifyProject: NonNullable<ManagedTicketWorker['verifyProject']> = async (input) => {
+      projectCheckHeads.push(await head(input.workspace))
+      return ok(
+        input.checks.map(({ id, argv }) => ({
+          id,
+          argv,
+          exit_code: 0,
+          output_excerpt: 'checked',
+        })),
+      )
+    }
+    const dispatch = vi.fn(happy.run)
+    const checking = { ...happy, run: dispatch, verifyProject }
+    await tickManagedTicket(happy, taskId)
+    const firstCandidate = await head(root)
+    await tickManagedTicket(checking, taskId)
+    const review = workerWith(async (input) => {
+      const digest = await diffDigest(root, input.baseline_commit, input.input_commit)
+      if (!digest.ok) throw new Error(digest.error.detail)
+      return success('review', {
+        status: 'rework',
+        review: {
+          reviewed_commit: input.input_commit,
+          diff_digest: digest.value,
+          findings: [
+            {
+              id: 'fixture',
+              severity: 'high',
+              disposition: 'open',
+              summary: 'feature needs another case',
+              reason: 'fixture found a missing case',
+            },
+          ],
+        },
+      })
+    })
+    await tickManagedTicket(review, taskId)
+    await tickManagedTicket(
+      workerWith(async () => {
+        const commit = await commitFile(root, 'feature.txt', 'reworked\n')
+        return success('execute', { commit, worktree_head: commit })
+      }),
+      taskId,
+    )
+    const secondCandidate = await head(root)
+    expect(secondCandidate).not.toBe(firstCandidate)
+    await tickManagedTicket(checking, taskId)
+    expect(projectCheckHeads).toEqual([firstCandidate, secondCandidate])
+    const inputs = dispatch.mock.calls.map(([input]) => input)
+    expect(inputs.map((input) => input.input_commit)).toEqual([
+      firstCandidate,
+      firstCandidate,
+      secondCandidate,
+      secondCandidate,
+    ])
+    expect(new Set(inputs.map((input) => input.context.context_id)).size).toBe(4)
+    expect(await getManagedTicket(taskId)).toMatchObject({
+      ok: true,
+      value: { current_stage: 'review' },
+    })
   })
 
   it('verify 没有真实命令证据时暂停，不把模型自报当完成', async () => {
