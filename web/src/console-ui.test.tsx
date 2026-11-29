@@ -526,6 +526,65 @@ describe('Ticket 视图模型映射', () => {
     )
     expect(fallback.inspector.stageHeadline).toBe('交付完成 · 第 1 次尝试')
   })
+
+  it('四阶段取最新尝试 headline，返工与失败回退不空白', () => {
+    const base = makeDoneTicket(false)
+    const now = Date.parse('2026-11-28T10:10:10Z')
+    const longHeadline = '长'.repeat(200)
+
+    const detail: TicketDetailResponse = {
+      ...base,
+      stages: [
+        stageRecord({ id: 'exec-1', stage: 'execute', attempt: 1, result: { headline: '第一版实现' } }),
+        stageRecord({ id: 'exec-2', stage: 'execute', attempt: 2, result: { headline: '第二版实现' } }),
+        stageRecord({
+          id: 'review-3',
+          stage: 'review',
+          attempt: 3,
+          status: 'REWORK',
+          result: {
+            headline: '评审打回，2 条 open finding',
+            review: {
+              reviewed_commit: '384bddb',
+              diff_digest: 'a'.repeat(64),
+              findings: [
+                { id: 'f1', severity: 'high', summary: '一', disposition: 'open', reason: 'x' },
+                { id: 'f2', severity: 'low', summary: '二', disposition: 'open', reason: 'y' },
+              ],
+            },
+          },
+        }),
+        stageRecord({
+          id: 'land-4',
+          stage: 'land',
+          attempt: 4,
+          status: 'FAILED',
+          error: 'LAND_BRANCH_MISSING',
+          result: { headline: longHeadline },
+        }),
+      ],
+    }
+    const vm = buildTicketViewModel(detail, null, now)
+    expect(vm.steps.find((step) => step.key === 'execute')?.headline).toBe('第二版实现')
+    expect(vm.steps.find((step) => step.key === 'review')?.headline).toBe(
+      '评审打回，2 条 open finding',
+    )
+    expect(vm.steps.find((step) => step.key === 'land')?.headline).toBe(`${'长'.repeat(157)}…`)
+
+    const failed: TicketDetailResponse = {
+      ...base,
+      stages: [
+        stageRecord({
+          stage: 'land',
+          status: 'FAILED',
+          error: 'LAND_BRANCH_MISSING',
+          result: null,
+        }),
+      ],
+    }
+    const failedVm = buildTicketViewModel(failed, null, now)
+    expect(failedVm.inspector.stageHeadline).toBe('交付未通过 · LAND_BRANCH_MISSING')
+  })
 })
 
 describe('状态三段式与终态语义', () => {

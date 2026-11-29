@@ -106,7 +106,16 @@ function highlightsFor(
   findingsCount: number,
   headline: string | null,
 ): string[] {
-  if (headline !== null) return [headline]
+  if (headline !== null) {
+    if (
+      stage === 'review' &&
+      last?.rawType === 'ManagedTicketReworkRequested' &&
+      findingsCount > 0
+    ) {
+      return [headline, `${findingsCount} 条 open finding`]
+    }
+    return [headline]
+  }
   if (stage === 'environment') {
     return (last?.facts ?? [])
       .filter((fact) => fact.label === '基线' || fact.label === '交付目标')

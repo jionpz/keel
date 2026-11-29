@@ -426,7 +426,20 @@ function headlineFromResult(result: Record<string, unknown> | null): string | nu
   const raw = result.headline
   if (typeof raw !== 'string') return null
   const text = raw.replace(/\s+/g, ' ').trim()
-  return text.length > 0 ? text : null
+  if (text.length === 0) return null
+  return text.length > 160 ? `${text.slice(0, 157)}…` : text
+}
+
+function openFindingsCount(result: Record<string, unknown> | null): number {
+  const review = result?.review as Record<string, unknown> | undefined
+  const findings = review?.findings
+  if (!Array.isArray(findings)) return 0
+  return findings.filter(
+    (finding) =>
+      finding !== null &&
+      typeof finding === 'object' &&
+      (finding as Record<string, unknown>).disposition === 'open',
+  ).length
 }
 
 /**
@@ -442,10 +455,16 @@ function stageHeadline(record: TicketStageRecord): string | null {
     return `${name}完成 · 第 ${record.attempt} 次尝试`
   }
   if (record.status === 'REWORK') {
-    return `${name}要求返工 · 第 ${record.attempt} 次尝试`
+    const open = openFindingsCount(record.result)
+    return open > 0
+      ? `${name}要求返工 · ${open} 条 open finding`
+      : `${name}要求返工 · 第 ${record.attempt} 次尝试`
   }
-  const error = record.error ? humanizeStatusPrefix(record.error) : null
-  return `${name}未通过${error ? ` · ${error}` : ''}`
+  const rawError =
+    record.error ?? (typeof record.result?.reason === 'string' ? record.result.reason : null)
+  const error = rawError ? humanizeStatusPrefix(rawError) : null
+  const suffix = error ? ` · ${error.length > 60 ? `${error.slice(0, 57)}…` : error}` : ''
+  return `${name}未通过${suffix}`
 }
 
 function managedStepStatus(

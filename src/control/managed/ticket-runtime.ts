@@ -155,12 +155,14 @@ function roleInstruction(stage: ManagedTicketStageName): string {
         ' 在现有提交上运行真实验证命令，逐条记录 command、exit_code、passed、output_digest、output_excerpt。' +
         ' checks 的每一项都是硬门禁，只列本阶段必需的验收检查；必需检查失败必须如实保留，不能省略。' +
         ' 探索性环境诊断写入 summary。预期拒绝的安全负例须由断言预期结果的脚本检查，脚本成功才可 passed=true。' +
+        ' headline 写“检查了什么 + 结论”（例如“4 项检查全部通过：单测、类型、迁移、边界”），不列命令全文。' +
         ' 没有真实命令和结果证据不得输出 completed；不得修改提交。'
       )
     case 'review':
       return (
         common +
         ' 读取 baseline..HEAD 的 diff，逐条给出 findings。每条 finding 只能是 dismissed 或 open。' +
+        ' headline 写评审结论（通过 / 打回）与 open finding 数量，不逐条堆 finding。' +
         ' 不修改代码；需要修改时输出 status=rework 并保留 open findings。' +
         ' reviewed_commit 必须等于当前 HEAD，diff_digest 必须等于实际 diff 摘要。'
       )
@@ -168,6 +170,7 @@ function roleInstruction(stage: ManagedTicketStageName): string {
       return (
         common +
         ' 只生成 branch、commit 与 push_and_pr action_intent，不执行 push、PR、merge 或任何 GitHub 写操作。' +
+        ' headline 写“分支是否就绪、是否已 push、下一步由谁执行”。' +
         ' push/PR 将由后续受控网关执行。'
       )
   }

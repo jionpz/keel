@@ -141,4 +141,19 @@ describe('阶段分组', () => {
     expect(groups[0]?.headline).toBe('实现阶段摘要契约，改动 4 个文件')
     expect(groups[0]?.highlights).toEqual(['实现阶段摘要契约，改动 4 个文件'])
   })
+
+  it('返工时 headline 与 open finding 数量同时保留', () => {
+    const groups = groupTimelineByStage([
+      entry({
+        id: 'review-rework',
+        rawType: 'ManagedTicketReworkRequested',
+        payload: { stage: 'review' },
+        summary: '评审打回',
+        findings: ['文档和实现不一致', 'legacy 路径没有上限'],
+        stageHeadline: '评审打回，2 条 open finding',
+      }),
+    ])
+    expect(groups[0]?.headline).toBe('评审打回，2 条 open finding')
+    expect(groups[0]?.highlights).toEqual(['评审打回，2 条 open finding', '2 条 open finding'])
+  })
 })
