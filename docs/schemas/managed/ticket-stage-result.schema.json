@@ -9,6 +9,13 @@
     "stage": {"enum": ["execute", "verify", "review", "land"]},
     "status": {"enum": ["completed", "rework", "blocked", "must_stop"]},
     "summary": {"type": "string", "minLength": 1, "maxLength": 16000},
+    "headline": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "pattern": "^[^\\r\\n]+$",
+      "description": "面向维护者的一句话阶段结论；不写 SHA、路径或原始日志"
+    },
     "commit": {"type": "string", "pattern": "^[a-f0-9]{7,64}$"},
     "worktree_head": {"type": "string", "pattern": "^[a-f0-9]{7,64}$"},
     "checks": {

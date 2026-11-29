@@ -101,6 +101,36 @@ describe('managed ticket protocol', () => {
         summary: 'claim only',
       }).ok,
     ).toBe(true)
+
+    expect(
+      validateTicketStageResult({
+        schema_version: '1.0',
+        stage: 'execute',
+        status: 'completed',
+        summary: '已实现阶段摘要契约。',
+        headline: '实现阶段摘要契约，改动 4 个文件',
+      }).ok,
+    ).toBe(true)
+
+    expect(
+      validateTicketStageResult({
+        schema_version: '1.0',
+        stage: 'execute',
+        status: 'completed',
+        summary: '已实现阶段摘要契约。',
+        headline: 'a'.repeat(161),
+      }).ok,
+    ).toBe(false)
+
+    expect(
+      validateTicketStageResult({
+        schema_version: '1.0',
+        stage: 'execute',
+        status: 'completed',
+        summary: '已实现阶段摘要契约。',
+        headline: '第一行\n第二行',
+      }).ok,
+    ).toBe(false)
   })
 })
 

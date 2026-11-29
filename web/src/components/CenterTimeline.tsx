@@ -179,42 +179,49 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
 
       <section className="keel-stepper" aria-label="阶段进度">
         {model.steps.map((step, idx) => (
-          <div key={step.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          <div key={step.key} className="keel-step-item">
             <div className={`keel-step-node ${step.status}`}>
-              {step.status === 'done' ? (
-                <CheckCircleFilled style={{ color: 'var(--keel-emerald)' }} />
-              ) : step.status === 'active' ? (
-                <span
-                  style={{
-                    width: 12,
-                    height: 12,
-                    borderRadius: '50%',
-                    background: 'var(--keel-emerald)',
-                    display: 'inline-block',
-                  }}
-                />
-              ) : step.status === 'waiting' ? (
-                <PauseCircleOutlined style={{ color: 'var(--keel-amber)' }} />
-              ) : step.status === 'failed' ? (
-                <CloseCircleFilled style={{ color: 'var(--keel-red)' }} />
-              ) : (
-                <span
-                  style={{
-                    width: 12,
-                    height: 12,
-                    borderRadius: '50%',
-                    border: '1.5px solid var(--keel-ink-3)',
-                    display: 'inline-block',
-                  }}
-                />
-              )}
-              <span>{step.label}</span>
-              {step.status === 'done' ? (
-                <span style={{ color: 'var(--keel-emerald)', fontSize: 12 }}>✓</span>
-              ) : step.status === 'active' ? (
-                <span style={{ color: 'var(--keel-emerald)', fontSize: 11 }}>●</span>
-              ) : step.status === 'pending' ? (
-                <span style={{ color: 'var(--keel-ink-3)', fontSize: 11 }}>○</span>
+              <span className="keel-step-main">
+                {step.status === 'done' ? (
+                  <CheckCircleFilled style={{ color: 'var(--keel-emerald)' }} />
+                ) : step.status === 'active' ? (
+                  <span
+                    style={{
+                      width: 12,
+                      height: 12,
+                      borderRadius: '50%',
+                      background: 'var(--keel-emerald)',
+                      display: 'inline-block',
+                    }}
+                  />
+                ) : step.status === 'waiting' ? (
+                  <PauseCircleOutlined style={{ color: 'var(--keel-amber)' }} />
+                ) : step.status === 'failed' ? (
+                  <CloseCircleFilled style={{ color: 'var(--keel-red)' }} />
+                ) : (
+                  <span
+                    style={{
+                      width: 12,
+                      height: 12,
+                      borderRadius: '50%',
+                      border: '1.5px solid var(--keel-ink-3)',
+                      display: 'inline-block',
+                    }}
+                  />
+                )}
+                <span>{step.label}</span>
+                {step.status === 'done' ? (
+                  <span style={{ color: 'var(--keel-emerald)', fontSize: 12 }}>✓</span>
+                ) : step.status === 'active' ? (
+                  <span style={{ color: 'var(--keel-emerald)', fontSize: 11 }}>●</span>
+                ) : step.status === 'pending' ? (
+                  <span style={{ color: 'var(--keel-ink-3)', fontSize: 11 }}>○</span>
+                ) : null}
+              </span>
+              {step.headline ? (
+                <span className="keel-step-headline" title={step.headline}>
+                  {step.headline}
+                </span>
               ) : null}
             </div>
             {idx < model.steps.length - 1 && (

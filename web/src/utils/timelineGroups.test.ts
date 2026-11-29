@@ -19,6 +19,7 @@ function entry(
     checks: overrides.checks ?? [],
     findings: overrides.findings ?? [],
     files: overrides.files ?? [],
+    stageHeadline: overrides.stageHeadline ?? null,
   }
 }
 
@@ -125,5 +126,19 @@ describe('阶段分组', () => {
     expect(groups[0]?.statusLabel).toBe('执行中')
     expect(groups[0]?.attemptSummary).toBe('1 次尝试')
     expect(groups[0]?.highlights).toEqual(['开始验证 · 第 1 次尝试'])
+  })
+
+  it('阶段 headline 优先作为阶段卡摘要', () => {
+    const groups = groupTimelineByStage([
+      entry({
+        id: 'exec-done',
+        rawType: 'ManagedTicketStageCompleted',
+        payload: { stage: 'execute', attempt: 1 },
+        summary: '开发完成',
+        stageHeadline: '实现阶段摘要契约，改动 4 个文件',
+      }),
+    ])
+    expect(groups[0]?.headline).toBe('实现阶段摘要契约，改动 4 个文件')
+    expect(groups[0]?.highlights).toEqual(['实现阶段摘要契约，改动 4 个文件'])
   })
 })

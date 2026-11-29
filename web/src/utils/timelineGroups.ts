@@ -42,6 +42,7 @@ export interface TimelineStageGroup {
   readonly findingsCount: number
   readonly tone: TimelineStageTone
   readonly statusLabel: string
+  readonly headline: string | null
   readonly highlights: readonly string[]
 }
 
@@ -99,7 +100,13 @@ function toneLabel(tone: TimelineStageTone, stage: string): string {
   return '记录'
 }
 
-function highlightsFor(stage: string, last: TimelineEntry | null, findingsCount: number): string[] {
+function highlightsFor(
+  stage: string,
+  last: TimelineEntry | null,
+  findingsCount: number,
+  headline: string | null,
+): string[] {
+  if (headline !== null) return [headline]
   if (stage === 'environment') {
     return (last?.facts ?? [])
       .filter((fact) => fact.label === '基线' || fact.label === '交付目标')
@@ -185,6 +192,11 @@ export function groupTimelineByStage(entries: readonly TimelineEntry[]): Timelin
         0,
       )
       const sortedAttempts = [...attempts].sort((a, b) => a - b)
+      let headline: string | null = null
+      for (const entry of stageEntries) {
+        const value = entry.stageHeadline
+        if (typeof value === 'string' && value.trim()) headline = value.trim()
+      }
       return {
         id: `stage-${stage}`,
         stage,
@@ -203,7 +215,8 @@ export function groupTimelineByStage(entries: readonly TimelineEntry[]): Timelin
         findingsCount,
         tone,
         statusLabel: toneLabel(tone, stage),
-        highlights: highlightsFor(stage, last ?? latest, findingsCount),
+        headline,
+        highlights: highlightsFor(stage, last ?? latest, findingsCount, headline),
       }
     })
     .sort((a, b) => a.order - b.order || a.firstIso.localeCompare(b.firstIso))

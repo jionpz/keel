@@ -129,6 +129,27 @@ function makeDoneTicket(withPr: boolean): TicketDetailResponse {
   }
 }
 
+function stageRecord(
+  overrides: Partial<TicketStageRecord> & Pick<TicketStageRecord, 'stage'>,
+): TicketStageRecord {
+  return {
+    id: `s-${overrides.stage}`,
+    task_id: 't-terminal',
+    attempt: 1,
+    status: 'SUCCEEDED',
+    baseline_commit: '75c5fd2',
+    input_commit: '75c5fd2',
+    output_commit: '384bddb',
+    result: null,
+    evidence: null,
+    usage: null,
+    error: null,
+    started_at: '2026-11-28T09:30:00Z',
+    ended_at: '2026-11-28T09:40:00Z',
+    ...overrides,
+  }
+}
+
 function stubConsoleForTicket(detail: TicketDetailResponse) {
   const metaTag = document.createElement('meta')
   metaTag.name = 'keel-console-token'
@@ -467,6 +488,44 @@ describe('Ticket 视图模型映射', () => {
     expect(vm.inspector.latestToolEvent).toBe('第 3 项运行中。')
     expect(vm.timeline).toHaveLength(2)
   })
+
+  it('阶段 headline 进入步进条与右栏；缺失时给出确定性回退', () => {
+    const base = makeDoneTicket(false)
+    const now = Date.parse('2026-11-28T10:10:10Z')
+
+    const withHeadline: TicketDetailResponse = {
+      ...base,
+      stages: [
+        stageRecord({
+          stage: 'land',
+          result: {
+            summary: '在分支 ai/t-terminal 上完成 land 阶段的本地部分，HEAD=384bddb。',
+            headline: '分支已就绪，等待受控网关创建 PR',
+          },
+        }),
+      ],
+    }
+    const vm = buildTicketViewModel(withHeadline, null, now)
+    expect(vm.steps.find((step) => step.key === 'land')?.headline).toBe(
+      '分支已就绪，等待受控网关创建 PR',
+    )
+    expect(vm.inspector.stageHeadline).toBe('分支已就绪，等待受控网关创建 PR')
+
+    const withoutHeadline: TicketDetailResponse = {
+      ...base,
+      stages: [
+        stageRecord({
+          stage: 'land',
+          result: { summary: '在分支 ai/t-terminal 上完成 land 阶段的本地部分，HEAD=384bddb。' },
+        }),
+      ],
+    }
+    const fallback = buildTicketViewModel(withoutHeadline, null, now)
+    expect(fallback.steps.find((step) => step.key === 'land')?.headline).toBe(
+      '交付完成 · 第 1 次尝试',
+    )
+    expect(fallback.inspector.stageHeadline).toBe('交付完成 · 第 1 次尝试')
+  })
 })
 
 describe('状态三段式与终态语义', () => {
@@ -740,6 +799,29 @@ describe('右栏状态与下一步', () => {
     const link = screen.getByRole('link', { name: '打开 PR' })
     expect(link.getAttribute('href')).toBe('https://github.com/jionpz/keel/pull/188')
     expect(screen.queryByRole('textbox')).toBeNull()
+    cleanup()
+  })
+
+  it('App 在步进条、阶段卡与右栏展示阶段 headline', async () => {
+    const headline = '分支已就绪，等待受控网关创建 PR'
+    const cleanup = stubConsoleForTicket({
+      ...makeDoneTicket(false),
+      stages: [
+        stageRecord({
+          stage: 'land',
+          result: {
+            summary: '在分支 ai/t-terminal 上完成 land 阶段的本地部分，HEAD=384bddb。',
+            headline,
+          },
+        }),
+      ],
+    })
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByText('团队动态')).toBeTruthy()
+    })
+    expect(screen.getAllByText(headline).length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByText('当前阶段摘要')).toBeTruthy()
     cleanup()
   })
 })

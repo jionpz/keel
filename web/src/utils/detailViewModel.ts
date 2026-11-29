@@ -7,6 +7,7 @@ import type {
   LegacyRunRecord,
   LegacyTaskDetailResponse,
   TicketDetailResponse,
+  TicketStageRecord,
   WorkflowDetailResponse,
   WorkflowNodeSummary,
 } from '../types.js'
@@ -28,6 +29,7 @@ export interface StepperNode {
   readonly key: string
   readonly label: string
   readonly status: 'done' | 'active' | 'pending' | 'failed' | 'waiting'
+  readonly headline?: string | null
 }
 
 export interface TimelineRunSummary {
@@ -59,6 +61,8 @@ export interface TimelineEntry {
   readonly files?: readonly string[]
   readonly techFields?: readonly TimelineTechnicalField[]
   readonly techRaw?: Record<string, unknown>
+  /** 阶段结果里面向用户的 headline；缺失时为 null。 */
+  readonly stageHeadline?: string | null
 }
 
 export interface TimelineDayGroup {
@@ -301,6 +305,7 @@ export interface InspectorModel {
   readonly currentActionText: string
   readonly nextStep: NextStepModel
   readonly summaryText: string
+  readonly stageHeadline: string | null
   readonly candidateCommit: string | null
   readonly latestToolEvent: string | null
   readonly latestEventId: string | null
@@ -415,6 +420,34 @@ function summarizeStageResult(result: Record<string, unknown> | null): string | 
   return null
 }
 
+/** 阶段结果里面向用户的 headline；旧数据没有该字段时返回 null。 */
+function headlineFromResult(result: Record<string, unknown> | null): string | null {
+  if (!result) return null
+  const raw = result.headline
+  if (typeof raw !== 'string') return null
+  const text = raw.replace(/\s+/g, ' ').trim()
+  return text.length > 0 ? text : null
+}
+
+/**
+ * 阶段摘要：优先取执行者提交的 headline；没有 headline 时给出确定性回退，
+ * 避免旧数据或失败阶段在界面上变成空白。RUNNING 不生成内容。
+ */
+function stageHeadline(record: TicketStageRecord): string | null {
+  const headline = headlineFromResult(record.result)
+  if (headline !== null) return headline
+  if (record.status === 'RUNNING') return null
+  const name = stageDisplayName(record.stage)
+  if (record.status === 'SUCCEEDED' || record.status === 'REUSED') {
+    return `${name}完成 · 第 ${record.attempt} 次尝试`
+  }
+  if (record.status === 'REWORK') {
+    return `${name}要求返工 · 第 ${record.attempt} 次尝试`
+  }
+  const error = record.error ? humanizeStatusPrefix(record.error) : null
+  return `${name}未通过${error ? ` · ${error}` : ''}`
+}
+
 function managedStepStatus(
   stepIdx: number,
   currentIdx: number,
@@ -460,19 +493,29 @@ export function buildTicketViewModel(
   const stageOrder = ['execute', 'verify', 'review', 'land'] as const
   const curStageIdx = stageOrder.indexOf(ticket.current_stage)
   const latestStage = stages[stages.length - 1] ?? null
+  const latestByStage = new Map<string, TicketStageRecord>()
+  for (const record of stages) {
+    const current = latestByStage.get(record.stage)
+    if (!current || record.attempt >= current.attempt) latestByStage.set(record.stage, record)
+  }
 
   const steps: StepperNode[] = [
-    { key: 'plan', label: '计划', status: 'done' },
-    ...stageOrder.map((st, idx) => ({
-      key: st,
-      label: stageDisplayName(st),
-      status: managedStepStatus(
+    { key: 'plan', label: '计划', status: 'done', headline: null },
+    ...stageOrder.map((st, idx) => {
+      const status = managedStepStatus(
         idx,
         curStageIdx >= 0 ? curStageIdx : 0,
         ticket.status,
         latestStage?.stage === st ? latestStage.status : null,
-      ),
-    })),
+      )
+      const record = latestByStage.get(st)
+      return {
+        key: st,
+        label: stageDisplayName(st),
+        status,
+        headline: status === 'active' || record === undefined ? null : stageHeadline(record),
+      }
+    }),
   ]
 
   // 关系与依赖（来自同工作流节点）
@@ -748,11 +791,44 @@ export function buildTicketViewModel(
         isToolEvent: false,
         rawType: `Stage:${st.status}`,
         ...(st.result ? { payload: st.result } : {}),
+        stageHeadline: stageHeadline(st),
       })
     }
   }
 
-  const describedTimeline = enrichTimelineDetails(timeline, stages)
+  const headlineByStageAttempt = new Map<string, string>()
+  const headlineByStage = new Map<string, string>()
+  for (const record of stages) {
+    const headline = stageHeadline(record)
+    if (headline === null) continue
+    headlineByStageAttempt.set(`${record.stage}:${record.attempt}`, headline)
+    headlineByStage.set(record.stage, headline)
+  }
+
+  const headlineForEntry = (entry: TimelineEntry): string | null => {
+    if (entry.stageHeadline !== undefined) return entry.stageHeadline
+    const payload = entry.payload ?? {}
+    const stage = typeof payload.stage === 'string' ? payload.stage : null
+    if (stage === null) return null
+    const stageId = typeof payload.stageId === 'string' ? payload.stageId : null
+    const attempt =
+      typeof payload.attempt === 'number'
+        ? payload.attempt
+        : stageId !== null
+          ? (stageAttemptById.get(stageId) ?? null)
+          : null
+    if (attempt !== null) {
+      return headlineByStageAttempt.get(`${stage}:${attempt}`) ?? headlineByStage.get(stage) ?? null
+    }
+    return headlineByStage.get(stage) ?? null
+  }
+
+  const timelineWithHeadlines = timeline.map((entry) => {
+    const headline = headlineForEntry(entry)
+    return headline === null ? entry : { ...entry, stageHeadline: headline }
+  })
+
+  const describedTimeline = enrichTimelineDetails(timelineWithHeadlines, stages)
   const mergedTimeline = mergeAttemptStarts(describedTimeline)
   const groupedTimeline = collapseTimelineProgress(mergedTimeline)
 
@@ -909,6 +985,9 @@ export function buildTicketViewModel(
       ? lastProgressEv.payload.message
       : `已执行 ${stages.length} 个阶段尝试，返工 ${ticket.rework_count} 次。`)
 
+  const currentStageRecord = latestByStage.get(ticket.current_stage) ?? null
+  const currentStageHeadline = currentStageRecord ? stageHeadline(currentStageRecord) : null
+
   // 构建对话流：DecisionRequest 问题 -> 天问 Proposal -> DecisionResolution 人工/委托答复
   const dialogueMessages: DialogueMessage[] = []
   const propByReqRev = new Map<string, (typeof proposals)[number]>()
@@ -1039,6 +1118,7 @@ export function buildTicketViewModel(
       currentActionText,
       nextStep,
       summaryText,
+      stageHeadline: currentStageHeadline,
       candidateCommit: shortSha(candidateCommit),
       latestToolEvent: latestToolEv?.summary ?? null,
       latestEventId: latestToolEv?.id ?? null,
@@ -1434,6 +1514,7 @@ export function buildLegacyTaskViewModel(
         (latestRun?.error_detail ? humanizeStatusPrefix(latestRun.error_detail) : null) ??
         (rfc?.body?.summary ? String(rfc.body.summary) : null) ??
         `共 ${runs.length} 轮执行，累计耗时 ${fmtDurationMs(totalRunMs)}。`,
+      stageHeadline: null,
       candidateCommit: null,
       latestToolEvent: latestTool?.summary ?? null,
       latestEventId: latestTool?.id ?? null,
@@ -1571,6 +1652,7 @@ export function buildWorkflowFallbackViewModel(
                 linkLabel: null,
               },
       summaryText: wf.request ?? '尚未物化 Ticket 执行节点。',
+      stageHeadline: null,
       candidateCommit: shortSha(wf.baseline_commit),
       latestToolEvent: null,
       latestEventId: null,
