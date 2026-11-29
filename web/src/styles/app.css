@@ -642,17 +642,6 @@ body {
   gap: 6px;
 }
 
-.keel-step-headline {
-  max-width: 180px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11.5px;
-  line-height: 1.3;
-  font-weight: 400;
-  color: var(--keel-ink-2);
-}
-
 .keel-step-node.done {
   color: var(--keel-ink);
   font-weight: 600;
@@ -704,16 +693,6 @@ body {
 
   .keel-step-node {
     padding: 4px 8px;
-  }
-
-  .keel-step-headline {
-    max-width: calc(100% - 20px);
-    margin-left: 20px;
-    display: -webkit-box;
-    overflow: hidden;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    white-space: normal;
   }
 
   .keel-step-line {
@@ -943,6 +922,66 @@ body {
   line-height: 1.45;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.keel-stage-claim {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  color: var(--keel-ink);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.keel-stage-claim-label {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--keel-surface-subtle);
+  color: var(--keel-ink-3);
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.keel-stage-claim > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.keel-stage-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+}
+
+.keel-stage-fact {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--keel-ink-2);
+}
+
+.keel-stage-fact-label {
+  color: var(--keel-ink-3);
+}
+
+.keel-stage-fact-value {
+  font-weight: 600;
+  color: var(--keel-ink);
+}
+
+.keel-stage-fact-value.mono {
+  font-family: var(--keel-mono);
+  font-weight: 500;
+}
+
+.keel-stage-next {
+  color: var(--keel-emerald-ink);
+  font-size: 11.5px;
+  font-weight: 600;
 }
 
 .keel-stage-aside {
@@ -1398,27 +1437,6 @@ body {
   padding: 10px 12px;
   font-size: 13px;
   line-height: 1.55;
-  color: var(--keel-ink);
-}
-
-.keel-stage-headline-box {
-  background: var(--keel-surface-subtle);
-  border-left: 3px solid var(--keel-emerald);
-  border-radius: 8px;
-  padding: 9px 12px;
-  margin-bottom: 10px;
-}
-
-.keel-stage-headline-label {
-  margin-bottom: 3px;
-  font-size: 11px;
-  color: var(--keel-ink-3);
-}
-
-.keel-stage-headline-text {
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 1.5;
   color: var(--keel-ink);
 }
 

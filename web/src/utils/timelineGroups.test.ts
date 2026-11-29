@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { TimelineEntry } from './detailViewModel.js'
+import type { StageReceipt } from './stageReceipt.js'
 import { groupTimelineByStage } from './timelineGroups.js'
 
 function entry(
@@ -19,7 +20,22 @@ function entry(
     checks: overrides.checks ?? [],
     findings: overrides.findings ?? [],
     files: overrides.files ?? [],
-    stageHeadline: overrides.stageHeadline ?? null,
+    stageReceipt: overrides.stageReceipt ?? null,
+  }
+}
+
+function receipt(overrides: Partial<StageReceipt>): StageReceipt {
+  return {
+    stage: 'execute',
+    stageLabel: '开发',
+    attempt: 1,
+    status: 'SUCCEEDED',
+    title: '开发 · 已完成（第 1 次尝试）',
+    claim: null,
+    facts: [],
+    next: '进入验证',
+    tone: 'success',
+    ...overrides,
   }
 }
 
@@ -128,21 +144,25 @@ describe('阶段分组', () => {
     expect(groups[0]?.highlights).toEqual(['开始验证 · 第 1 次尝试'])
   })
 
-  it('阶段 headline 优先作为阶段卡摘要', () => {
+  it('阶段收据作为阶段卡主摘要，claim 与 facts 分开', () => {
     const groups = groupTimelineByStage([
       entry({
         id: 'exec-done',
         rawType: 'ManagedTicketStageCompleted',
         payload: { stage: 'execute', attempt: 1 },
         summary: '开发完成',
-        stageHeadline: '实现阶段摘要契约，改动 4 个文件',
+        stageReceipt: receipt({
+          claim: '把阶段结论改为结构化收据',
+          facts: [{ label: '提交', value: '84a18b2', mono: true }],
+        }),
       }),
     ])
-    expect(groups[0]?.headline).toBe('实现阶段摘要契约，改动 4 个文件')
-    expect(groups[0]?.highlights).toEqual(['实现阶段摘要契约，改动 4 个文件'])
+    expect(groups[0]?.receipt?.claim).toBe('把阶段结论改为结构化收据')
+    expect(groups[0]?.receipt?.facts).toEqual([{ label: '提交', value: '84a18b2', mono: true }])
+    expect(groups[0]?.receipt?.next).toBe('进入验证')
   })
 
-  it('返工时 headline 与 open finding 数量同时保留', () => {
+  it('返工时 claim 与 open finding 事实同时保留', () => {
     const groups = groupTimelineByStage([
       entry({
         id: 'review-rework',
@@ -150,10 +170,19 @@ describe('阶段分组', () => {
         payload: { stage: 'review' },
         summary: '评审打回',
         findings: ['文档和实现不一致', 'legacy 路径没有上限'],
-        stageHeadline: '评审打回，2 条 open finding',
+        stageReceipt: receipt({
+          stage: 'review',
+          stageLabel: '评审',
+          status: 'REWORK',
+          tone: 'warning',
+          claim: '评审要求补充边界说明',
+          facts: [{ label: '评审', value: '2 条 open finding' }],
+          next: '回到开发',
+        }),
       }),
     ])
-    expect(groups[0]?.headline).toBe('评审打回，2 条 open finding')
-    expect(groups[0]?.highlights).toEqual(['评审打回，2 条 open finding', '2 条 open finding'])
+    expect(groups[0]?.receipt?.claim).toBe('评审要求补充边界说明')
+    expect(groups[0]?.receipt?.facts).toEqual([{ label: '评审', value: '2 条 open finding' }])
+    expect(groups[0]?.receipt?.next).toBe('回到开发')
   })
 })

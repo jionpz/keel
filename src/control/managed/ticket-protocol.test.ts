@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { sha256Text } from '../../shared/canonical-json.js'
-import { roleInstruction } from './ticket-runtime.js'
 import {
   ticketPackageDigest,
   validateTicketPackage,
   validateTicketStageResult,
 } from './ticket-protocol.js'
+import { roleInstruction } from './ticket-runtime.js'
 import { fixtureTicketPackage } from './ticket-test-utils.js'
 
 describe('managed ticket protocol', () => {

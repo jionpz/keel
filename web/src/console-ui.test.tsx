@@ -491,30 +491,29 @@ describe('Ticket 视图模型映射', () => {
     expect(vm.timeline).toHaveLength(2)
   })
 
-  it('阶段 headline 进入步进条与右栏；缺失时给出确定性回退', () => {
+  it('阶段收据进入阶段卡与时间线；claim 缺失时只给事实，不伪造结论', () => {
     const base = makeDoneTicket(false)
     const now = Date.parse('2026-11-28T10:10:10Z')
 
-    const withHeadline: TicketDetailResponse = {
+    const withClaim: TicketDetailResponse = {
       ...base,
       stages: [
         stageRecord({
           stage: 'land',
           result: {
             summary: '在分支 ai/t-terminal 上完成 land 阶段的本地部分，HEAD=384bddb。',
-            headline: '分支已就绪，等待受控网关创建 PR',
+            claim: '交付控制台阶段收据，保留分支回滚点',
           },
         }),
       ],
     }
-    const vm = buildTicketViewModel(withHeadline, null, now)
-    expect(vm.steps.find((step) => step.key === 'land')?.headline).toBe(
-      '分支已就绪，等待受控网关创建 PR',
-    )
-    expect(vm.inspector.stageHeadline).toBe('分支已就绪，等待受控网关创建 PR')
-    expect(vm.timeline[0]?.payload?.stage).toBe('land')
+    const vm = buildTicketViewModel(withClaim, null, now)
+    const landEntry = vm.timeline.find((entry) => entry.stageReceipt?.stage === 'land')
+    expect(landEntry?.stageReceipt?.claim).toBe('交付控制台阶段收据，保留分支回滚点')
+    expect(vm.steps.find((step) => step.key === 'land')?.status).toBe('done')
+    expect(vm.inspector).not.toHaveProperty('stageHeadline')
 
-    const withoutHeadline: TicketDetailResponse = {
+    const withoutClaim: TicketDetailResponse = {
       ...base,
       stages: [
         stageRecord({
@@ -523,17 +522,16 @@ describe('Ticket 视图模型映射', () => {
         }),
       ],
     }
-    const fallback = buildTicketViewModel(withoutHeadline, null, now)
-    expect(fallback.steps.find((step) => step.key === 'land')?.headline).toBe(
-      '交付完成 · 第 1 次尝试',
-    )
-    expect(fallback.inspector.stageHeadline).toBe('交付完成 · 第 1 次尝试')
+    const fallback = buildTicketViewModel(withoutClaim, null, now)
+    const fallbackEntry = fallback.timeline.find((entry) => entry.stageReceipt?.stage === 'land')
+    expect(fallbackEntry?.stageReceipt?.claim).toBeNull()
+    expect(fallbackEntry?.stageReceipt?.title).toBe('交付 · 已完成（第 1 次尝试）')
   })
 
-  it('四阶段取最新尝试 headline，返工与失败回退不空白', () => {
+  it('四阶段取最新尝试收据，返工与失败由 status/facts 优先', () => {
     const base = makeDoneTicket(false)
     const now = Date.parse('2026-11-28T10:10:10Z')
-    const longHeadline = '长'.repeat(200)
+    const longClaim = '长'.repeat(200)
 
     const detail: TicketDetailResponse = {
       ...base,
@@ -542,13 +540,13 @@ describe('Ticket 视图模型映射', () => {
           id: 'exec-1',
           stage: 'execute',
           attempt: 1,
-          result: { headline: '第一版实现' },
+          result: { claim: '第一版实现' },
         }),
         stageRecord({
           id: 'exec-2',
           stage: 'execute',
           attempt: 2,
-          result: { headline: '第二版实现' },
+          result: { claim: '第二版实现' },
         }),
         stageRecord({
           id: 'review-3',
@@ -556,7 +554,7 @@ describe('Ticket 视图模型映射', () => {
           attempt: 3,
           status: 'REWORK',
           result: {
-            headline: '评审打回，2 条 open finding',
+            claim: '评审要求补充边界说明',
             review: {
               reviewed_commit: '384bddb',
               diff_digest: 'a'.repeat(64),
@@ -573,16 +571,31 @@ describe('Ticket 视图模型映射', () => {
           attempt: 4,
           status: 'FAILED',
           error: 'LAND_BRANCH_MISSING',
-          result: { headline: longHeadline },
+          result: { claim: longClaim },
         }),
       ],
     }
     const vm = buildTicketViewModel(detail, null, now)
-    expect(vm.steps.find((step) => step.key === 'execute')?.headline).toBe('第二版实现')
-    expect(vm.steps.find((step) => step.key === 'review')?.headline).toBe(
-      '评审打回，2 条 open finding',
+    const receipts = vm.timeline
+      .map((entry) => entry.stageReceipt)
+      .filter((receipt): receipt is NonNullable<typeof receipt> => receipt !== null)
+    expect(receipts.filter((receipt) => receipt.stage === 'execute').at(-1)?.claim).toBe(
+      '第二版实现',
     )
-    expect(vm.steps.find((step) => step.key === 'land')?.headline).toBe(`${'长'.repeat(157)}…`)
+    expect(receipts.filter((receipt) => receipt.stage === 'review').at(-1)?.claim).toBe(
+      '评审要求补充边界说明',
+    )
+    expect(receipts.filter((receipt) => receipt.stage === 'review').at(-1)?.facts).toContainEqual({
+      label: '评审',
+      value: '2 条 open finding',
+    })
+    const failedLand = receipts.find((receipt) => receipt.stage === 'land')
+    expect(failedLand?.claim).toBe(`${'长'.repeat(157)}…`)
+    expect(failedLand?.status).toBe('FAILED')
+    expect(failedLand?.facts).toContainEqual({
+      label: '错误',
+      value: 'LAND_BRANCH_MISSING',
+    })
 
     const failed: TicketDetailResponse = {
       ...base,
@@ -596,7 +609,12 @@ describe('Ticket 视图模型映射', () => {
       ],
     }
     const failedVm = buildTicketViewModel(failed, null, now)
-    expect(failedVm.inspector.stageHeadline).toBe('交付未通过 · LAND_BRANCH_MISSING')
+    const failedEntry = failedVm.timeline.find((entry) => entry.stageReceipt?.stage === 'land')
+    expect(failedEntry?.stageReceipt?.facts).toContainEqual({
+      label: '错误',
+      value: 'LAND_BRANCH_MISSING',
+    })
+    expect(failedVm.inspector).not.toHaveProperty('stageHeadline')
   })
 })
 
@@ -874,8 +892,8 @@ describe('右栏状态与下一步', () => {
     cleanup()
   })
 
-  it('App 在步进条、阶段卡与右栏展示阶段 headline', async () => {
-    const headline = '分支已就绪，等待受控网关创建 PR'
+  it('App 只在阶段卡展示 claim，不在步进条与右栏重复全文', async () => {
+    const claim = '交付控制台阶段收据，保留分支回滚点'
     const cleanup = stubConsoleForTicket({
       ...makeDoneTicket(false),
       stages: [
@@ -883,7 +901,7 @@ describe('右栏状态与下一步', () => {
           stage: 'land',
           result: {
             summary: '在分支 ai/t-terminal 上完成 land 阶段的本地部分，HEAD=384bddb。',
-            headline,
+            claim,
           },
         }),
       ],
@@ -892,8 +910,10 @@ describe('右栏状态与下一步', () => {
     await waitFor(() => {
       expect(screen.getByText('团队动态')).toBeTruthy()
     })
-    expect(screen.getAllByText(headline).length).toBeGreaterThanOrEqual(2)
-    expect(screen.getByText('当前阶段摘要')).toBeTruthy()
+    expect(screen.getAllByText(claim)).toHaveLength(1)
+    expect(screen.getByText('执行者说明')).toBeTruthy()
+    expect(screen.getByText('下一步 · 等待工作流归档')).toBeTruthy()
+    expect(screen.queryByText('当前阶段摘要')).toBeNull()
     cleanup()
   })
 })

@@ -292,13 +292,6 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
             )}
           </div>
 
-          {inspector.stageHeadline ? (
-            <div className="keel-stage-headline-box">
-              <div className="keel-stage-headline-label">当前阶段摘要</div>
-              <div className="keel-stage-headline-text">{inspector.stageHeadline}</div>
-            </div>
-          ) : null}
-
           {inspector.summaryText?.trim() ? (
             hasOverviewFacts ? (
               <details className="keel-summary-collapse">

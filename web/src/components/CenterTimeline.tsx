@@ -61,7 +61,9 @@ function TimelineStageCard({
   readonly expanded: boolean
   readonly onToggle: () => void
 }) {
-  const highlight = group.highlights.join(' · ')
+  const fallback = group.highlights.join(' · ')
+  const receipt = group.receipt
+  const facts = receipt?.facts ?? []
   return (
     <div className={`keel-stage-card ${group.tone}`}>
       <button type="button" className="keel-stage-head" aria-expanded={expanded} onClick={onToggle}>
@@ -74,11 +76,29 @@ function TimelineStageCard({
             <ToneTag tone={group.tone} label={group.statusLabel} />
             <span className="keel-stage-attempts">{group.attemptSummary}</span>
           </span>
-          {highlight ? (
-            <span className="keel-stage-highlights" title={highlight}>
-              {highlight}
+          {receipt?.claim ? (
+            <span className="keel-stage-claim" title={receipt.claim}>
+              <span className="keel-stage-claim-label">执行者说明</span>
+              <span>{receipt.claim}</span>
+            </span>
+          ) : fallback ? (
+            <span className="keel-stage-highlights" title={fallback}>
+              {fallback}
             </span>
           ) : null}
+          {facts.length > 0 ? (
+            <span className="keel-stage-facts">
+              {facts.map((fact) => (
+                <span key={`${fact.label}:${fact.value}`} className="keel-stage-fact">
+                  <span className="keel-stage-fact-label">{fact.label}</span>
+                  <span className={`keel-stage-fact-value${fact.mono ? ' mono' : ''}`}>
+                    {fact.value}
+                  </span>
+                </span>
+              ))}
+            </span>
+          ) : null}
+          {receipt?.next ? <span className="keel-stage-next">下一步 · {receipt.next}</span> : null}
         </span>
         <span className="keel-stage-aside">
           <span className="keel-stage-range">{stageRangeLabel(group.firstIso, group.lastIso)}</span>
@@ -218,11 +238,6 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
                   <span style={{ color: 'var(--keel-ink-3)', fontSize: 11 }}>○</span>
                 ) : null}
               </span>
-              {step.headline ? (
-                <span className="keel-step-headline" title={step.headline}>
-                  {step.headline}
-                </span>
-              ) : null}
             </div>
             {idx < model.steps.length - 1 && (
               <span className={`keel-step-line${step.status === 'done' ? ' done' : ''}`} />

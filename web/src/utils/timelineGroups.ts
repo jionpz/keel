@@ -1,4 +1,5 @@
 import type { TimelineEntry } from './detailViewModel.js'
+import type { StageReceipt } from './stageReceipt.js'
 
 const STAGE_TITLES: Readonly<Record<string, string>> = {
   environment: '执行环境',
@@ -42,7 +43,7 @@ export interface TimelineStageGroup {
   readonly findingsCount: number
   readonly tone: TimelineStageTone
   readonly statusLabel: string
-  readonly headline: string | null
+  readonly receipt: StageReceipt | null
   readonly highlights: readonly string[]
 }
 
@@ -100,22 +101,7 @@ function toneLabel(tone: TimelineStageTone, stage: string): string {
   return '记录'
 }
 
-function highlightsFor(
-  stage: string,
-  last: TimelineEntry | null,
-  findingsCount: number,
-  headline: string | null,
-): string[] {
-  if (headline !== null) {
-    if (
-      stage === 'review' &&
-      last?.rawType === 'ManagedTicketReworkRequested' &&
-      findingsCount > 0
-    ) {
-      return [headline, `${findingsCount} 条 open finding`]
-    }
-    return [headline]
-  }
+function highlightsFor(stage: string, last: TimelineEntry | null, findingsCount: number): string[] {
   if (stage === 'environment') {
     return (last?.facts ?? [])
       .filter((fact) => fact.label === '基线' || fact.label === '交付目标')
@@ -201,10 +187,9 @@ export function groupTimelineByStage(entries: readonly TimelineEntry[]): Timelin
         0,
       )
       const sortedAttempts = [...attempts].sort((a, b) => a - b)
-      let headline: string | null = null
+      let receipt: StageReceipt | null = null
       for (const entry of stageEntries) {
-        const value = entry.stageHeadline
-        if (typeof value === 'string' && value.trim()) headline = value.trim()
+        if (entry.stageReceipt) receipt = entry.stageReceipt
       }
       return {
         id: `stage-${stage}`,
@@ -224,8 +209,8 @@ export function groupTimelineByStage(entries: readonly TimelineEntry[]): Timelin
         findingsCount,
         tone,
         statusLabel: toneLabel(tone, stage),
-        headline,
-        highlights: highlightsFor(stage, last ?? latest, findingsCount, headline),
+        receipt,
+        highlights: highlightsFor(stage, last ?? latest, findingsCount),
       }
     })
     .sort((a, b) => a.order - b.order || a.firstIso.localeCompare(b.firstIso))
