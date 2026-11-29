@@ -170,6 +170,7 @@ describe('JT-06 backup / restore-verify', () => {
     expect(() => pgEnvironment('postgres:///database%ZZ')).toThrow(/数据库名百分号编码非法/)
   })
 
+  // 真实备份/恢复走临时目录与 Postgres，单跑约 4.4 秒，默认 5 秒在满载的 check 里会踩线。
   it('真实 ticket/route 包的内容摘要与整包摘要分别校验并完整恢复', async () => {
     const fixture = await seed()
     const packages = [fixtureTicketPackage(), fixtureRoutePackage()]
@@ -197,7 +198,7 @@ describe('JT-06 backup / restore-verify', () => {
     const report = await restoreVerify({ backupDir, databaseUrl: connectionString() })
     expect(report.status).toBe('VERIFIED')
     expect(report.checks.every((check) => check.ok)).toBe(true)
-  })
+  }, 15_000)
 
   it('拒绝真实 ticket/route 包正文或内嵌摘要篡改，不退回整包摘要放行', async () => {
     const fixture = await seed()

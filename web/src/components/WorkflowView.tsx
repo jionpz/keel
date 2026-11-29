@@ -1,0 +1,391 @@
+import { BranchesOutlined } from '@ant-design/icons'
+import { Alert, Button, Card, Collapse, Empty, Select, Space, Table, Tag, Tooltip } from 'antd'
+import type { ConsoleMeta, WorkflowDetailResponse, WorkflowRecord } from '../types.js'
+import { extractIssueRefNumber, fmtTime, shortId, shortSha } from '../utils/format.js'
+import type { StageReceipt } from '../utils/stageReceipt.js'
+import { humanStatusLabel } from '../utils/statusText.js'
+import {
+  completionTargetLabel,
+  dependencyLabels,
+  nodeStageReceipt,
+  summarizeEvidenceByNode,
+  workflowIssueRef,
+  workflowOptionLabel,
+  workflowShortTitle,
+  workflowStageLabel,
+} from '../utils/workflowView.js'
+
+interface WorkflowViewProps {
+  readonly workflows: readonly WorkflowRecord[]
+  readonly selectedWorkflowId: string | null
+  readonly detail: WorkflowDetailResponse | null
+  readonly meta: ConsoleMeta | null
+  readonly error: string
+  readonly onSelectWorkflow: (id: string) => void
+  readonly onOpenTicket: (ticketTaskId: string) => void
+}
+
+function nodeRef(node: {
+  external_issue?: string | null
+  ticket_id?: string
+  node_key?: string
+}): string {
+  return (
+    extractIssueRefNumber(node.external_issue ?? null) ??
+    node.ticket_id ??
+    shortId(node.node_key ?? '') ??
+    '未命名节点'
+  )
+}
+
+function ReceiptCell({ receipt }: { readonly receipt: StageReceipt | null }) {
+  if (!receipt) return <span style={{ color: 'var(--keel-ink-3)' }}>—</span>
+  const factText = receipt.facts.map((fact) => `${fact.label} ${fact.value}`).join(' · ')
+  const title = [
+    receipt.title,
+    receipt.claim,
+    factText,
+    receipt.next ? `下一步 ${receipt.next}` : null,
+  ]
+    .filter((part): part is string => Boolean(part))
+    .join(' · ')
+  return (
+    <Tooltip title={title}>
+      <span className="keel-node-receipt">
+        {receipt.claim ? (
+          <span className="keel-node-claim">{receipt.claim}</span>
+        ) : (
+          <span className="keel-node-claim">{receipt.title}</span>
+        )}
+        {factText ? <span className="keel-node-receipt-facts">{factText}</span> : null}
+      </span>
+    </Tooltip>
+  )
+}
+
+export function WorkflowView({
+  workflows,
+  selectedWorkflowId,
+  detail,
+  meta,
+  error,
+  onSelectWorkflow,
+  onOpenTicket,
+}: WorkflowViewProps) {
+  const wf = detail?.workflow
+  const nodes = detail?.nodes ?? []
+  const evidence = detail?.evidence ?? []
+  const evidenceSummary = summarizeEvidenceByNode(evidence, nodes)
+
+  return (
+    <div className="keel-page-scroll">
+      <div className="keel-page-container">
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 12,
+          }}
+        >
+          <div>
+            <h1 className="keel-center-title" style={{ margin: 0 }}>
+              <BranchesOutlined style={{ marginRight: 8, color: 'var(--keel-emerald)' }} />
+              托管工作流图谱
+            </h1>
+            <div style={{ color: 'var(--keel-ink-3)', fontSize: 12.5, marginTop: 4 }}>
+              只读运维视图 · 节点、阶段与证据
+            </div>
+          </div>
+
+          <Select
+            style={{ minWidth: 480, maxWidth: 640 }}
+            value={selectedWorkflowId ?? undefined}
+            placeholder="选择托管工作流"
+            onChange={(val) => {
+              if (val) onSelectWorkflow(val)
+            }}
+            options={workflows.map((w) => ({
+              value: w.id,
+              label: <span title={w.request ?? ''}>{workflowOptionLabel(w)}</span>,
+            }))}
+          />
+        </div>
+
+        {error && <Alert type="error" showIcon title={error} />}
+
+        {!wf ? (
+          <Card>
+            <Empty description="请选择或创建一个托管工作流" />
+          </Card>
+        ) : (
+          <>
+            <Card
+              size="small"
+              title={
+                <Tooltip title={wf.request ?? ''}>
+                  <span>
+                    工作流 {workflowIssueRef(wf)} · {workflowShortTitle(wf.request, 40)}
+                  </span>
+                </Tooltip>
+              }
+              extra={
+                <Tag
+                  color={
+                    wf.status === 'DONE' ? 'success' : wf.status === 'FAILED' ? 'error' : 'green'
+                  }
+                >
+                  {humanStatusLabel(wf.status, meta)}
+                </Tag>
+              }
+            >
+              <Space wrap size={16} style={{ fontSize: 13 }}>
+                <span>
+                  图版本：
+                  <strong className="mono">
+                    v{detail?.graph?.version ?? wf.current_graph_version ?? 0}
+                  </strong>
+                </span>
+                <span>
+                  交付目标：<strong>{completionTargetLabel(wf.completion_target)}</strong>
+                </span>
+                <span>
+                  基准提交：<code className="mono">{shortSha(wf.baseline_commit)}</code>
+                </span>
+                <span>
+                  最近更新：<span>{fmtTime(wf.updated_at ?? wf.activity_at)}</span>
+                </span>
+              </Space>
+            </Card>
+
+            <Card size="small" title={`依赖图节点 (${nodes.length})`}>
+              <Table
+                size="small"
+                pagination={false}
+                rowKey={(r) => r.id ?? r.node_key ?? r.ticket_id ?? Math.random().toString()}
+                dataSource={[...nodes]}
+                columns={[
+                  {
+                    title: '节点',
+                    key: 'node',
+                    render: (_v, r) => <span style={{ fontWeight: 600 }}>{nodeRef(r)}</span>,
+                  },
+                  {
+                    title: 'Ticket',
+                    key: 'ticket',
+                    render: (_v, r) => (
+                      <div>
+                        <strong>{r.ticket_id}</strong> {r.ticket_title}
+                      </div>
+                    ),
+                  },
+                  {
+                    title: '状态',
+                    key: 'status',
+                    width: 90,
+                    render: (_v, r) => {
+                      const st = r.ticket_status ?? r.status ?? 'PENDING'
+                      return (
+                        <Tag
+                          color={
+                            st === 'WAITING_HUMAN' || st === 'PENDING'
+                              ? 'warning'
+                              : st === 'FAILED'
+                                ? 'error'
+                                : st === 'DONE'
+                                  ? 'success'
+                                  : 'green'
+                          }
+                        >
+                          {humanStatusLabel(st, meta)}
+                        </Tag>
+                      )
+                    },
+                  },
+                  {
+                    title: '当前阶段',
+                    dataIndex: 'current_stage',
+                    width: 100,
+                    render: (v: string | null) => workflowStageLabel(v),
+                  },
+                  {
+                    title: '最近阶段收据',
+                    key: 'receipt',
+                    width: 260,
+                    render: (_v, r) => <ReceiptCell receipt={nodeStageReceipt(r, evidence)} />,
+                  },
+                  {
+                    title: '依赖',
+                    dataIndex: 'depends_on',
+                    width: 90,
+                    render: (deps: readonly string[] | undefined) => {
+                      const labels = dependencyLabels(deps, nodes)
+                      return labels.length > 0 ? labels.join('、') : '无'
+                    },
+                  },
+                  {
+                    title: '操作',
+                    key: 'action',
+                    render: (_v, r) =>
+                      r.ticket_task_id ? (
+                        <Button
+                          type="link"
+                          size="small"
+                          onClick={() => onOpenTicket(r.ticket_task_id ?? '')}
+                        >
+                          打开三栏工作台
+                        </Button>
+                      ) : (
+                        <span style={{ color: 'var(--keel-ink-3)' }}>
+                          尚未物化 · 等待调度器创建 Ticket
+                        </span>
+                      ),
+                  },
+                ]}
+              />
+            </Card>
+
+            <Card
+              size="small"
+              title={`阶段证据 (${evidenceSummary.length} 个节点阶段 / ${evidence.length} 条)`}
+            >
+              {evidenceSummary.length === 0 ? (
+                <Empty description="暂无阶段证据" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+              ) : (
+                <Table
+                  size="small"
+                  pagination={false}
+                  rowKey={(r) => `${r.nodeId ?? 'none'}:${r.stage}`}
+                  dataSource={evidenceSummary}
+                  expandable={{
+                    expandedRowRender: (row) => (
+                      <Table
+                        size="small"
+                        pagination={false}
+                        rowKey={(item) => item.id}
+                        dataSource={[...row.items]}
+                        columns={[
+                          {
+                            title: '状态',
+                            key: 'status',
+                            width: 100,
+                            render: (_v, item) => (
+                              <Tag
+                                color={
+                                  item.statusLabel === '有效'
+                                    ? 'green'
+                                    : item.statusLabel === '已失效'
+                                      ? 'default'
+                                      : 'warning'
+                                }
+                              >
+                                {item.statusLabel}
+                              </Tag>
+                            ),
+                          },
+                          {
+                            title: '时间',
+                            key: 'time',
+                            width: 160,
+                            render: (_v, item) => (
+                              <span className="tabular" style={{ fontSize: 12 }}>
+                                {fmtTime(item.timeIso)}
+                              </span>
+                            ),
+                          },
+                          {
+                            title: '技术详情',
+                            key: 'tech',
+                            render: (_v, item) => (
+                              <Collapse
+                                ghost
+                                size="small"
+                                items={[
+                                  {
+                                    key: 'raw',
+                                    label: '查看原始字段',
+                                    children: (
+                                      <pre
+                                        className="mono"
+                                        style={{
+                                          margin: 0,
+                                          fontSize: 11,
+                                          whiteSpace: 'pre-wrap',
+                                          wordBreak: 'break-all',
+                                        }}
+                                      >
+                                        {JSON.stringify(item.raw, null, 2)}
+                                      </pre>
+                                    ),
+                                  },
+                                ]}
+                              />
+                            ),
+                          },
+                        ]}
+                      />
+                    ),
+                  }}
+                  columns={[
+                    {
+                      title: '节点',
+                      dataIndex: 'nodeLabel',
+                      width: 120,
+                      render: (v: string | null) => v ?? '—',
+                    },
+                    {
+                      title: '阶段',
+                      dataIndex: 'label',
+                      render: (v: string) => <strong>{v}</strong>,
+                    },
+                    { title: '有效数', dataIndex: 'valid', width: 90 },
+                    { title: '已失效数', dataIndex: 'invalidated', width: 100 },
+                    {
+                      title: '最近提交',
+                      dataIndex: 'latestCommit',
+                      width: 130,
+                      render: (v: string | null) =>
+                        v ? <code className="mono">{shortSha(v)}</code> : '—',
+                    },
+                  ]}
+                />
+              )}
+            </Card>
+
+            <Collapse
+              ghost
+              size="small"
+              items={[
+                {
+                  key: 'workflow-tech',
+                  label: <span style={{ fontWeight: 600, fontSize: 13 }}>技术详情</span>,
+                  children: (
+                    <div
+                      className="mono"
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        fontSize: 11.5,
+                        color: 'var(--keel-ink-3)',
+                        wordBreak: 'break-all',
+                      }}
+                    >
+                      <span>projection={detail.projection}</span>
+                      <span>workflow_id={wf.id}</span>
+                      <span>graph_status={detail.graph?.status ?? '—'}</span>
+                      <span>graph_plan_digest={detail.graph?.plan_digest ?? '—'}</span>
+                      <span>completion_target={wf.completion_target ?? 'branch_ready'}</span>
+                      <span>baseline_commit={wf.baseline_commit ?? '—'}</span>
+                    </div>
+                  ),
+                },
+              ]}
+            />
+          </>
+        )}
+      </div>
+    </div>
+  )
+}

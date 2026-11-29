@@ -3,10 +3,13 @@
   "files": {
     "includes": [
       "src/**",
+      "web/**",
       "scripts/**",
+      "vite.config.ts",
       "package.json",
       "tsconfig.json",
       "tsconfig.build.json",
+      "tsconfig.web.json",
       "biome.json",
       "!src/generated"
     ]

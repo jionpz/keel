@@ -20,6 +20,7 @@
 | [0012](./0012-pr-merge-completion.md) | S-DONE 以 PR 合并为准，未合并关闭可重驱动 | **Accepted** — 2026-11-12，issue #132 方案 A |
 | [0013](./0013-console-work-item-projection.md) | 控制台唯一 WorkItem 投影，底层事实分离 | **Accepted** — 2026-11-14，消融实验后落地 |
 | [0014](./0014-managed-private-git.md) | managed 私有 Git 副本与沙箱成员回收 | **Accepted** — 2026-11-17，issue #144 |
+| [0015](./0015-console-react-spa.md) | 控制台前端升级为 React + Ant Design + Vite SPA | **Accepted** — 2026-11-28，owner 要求完全重构并选择 antd |
 
 ## Status 语义
 
