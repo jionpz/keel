@@ -5,6 +5,17 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="keel-console-token" content="__KEEL_CONSOLE_TOKEN__" />
     <title>Keel · AI Engineering Runtime</title>
+    <script>
+      ;(() => {
+        try {
+          const saved = localStorage.getItem('keel-theme')
+          const dark =
+            saved === 'dark' ||
+            (!saved && window.matchMedia?.('(prefers-color-scheme: dark)').matches)
+          document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light')
+        } catch (_e) {}
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>

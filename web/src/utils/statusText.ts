@@ -53,6 +53,74 @@ export function humanStatusLabel(status: string, meta?: ConsoleMeta | null): str
   )
 }
 
+export type StatusTone = 'running' | 'waiting' | 'done' | 'failed' | 'paused' | 'neutral'
+
+/** 统一工作项状态与视觉语义色映射，确保所有视图同一状态同一颜色。 */
+export function statusToneOf(
+  status: string,
+  opts?: {
+    readonly needsHuman?: boolean
+    readonly decisionStatus?: string | null
+    readonly controlMode?: string | null
+  },
+): StatusTone {
+  if (opts?.needsHuman) return 'waiting'
+  if (opts?.controlMode === 'paused') return 'paused'
+  const key = status.trim()
+  if (opts?.decisionStatus === 'PROCESSING' && key === 'WAITING_HUMAN') return 'running'
+  if (key === 'PAUSED' || key === 'S-PAUSED' || key === 'CANCELLED' || key === 'S-ABANDONED') {
+    return key === 'CANCELLED' || key === 'S-ABANDONED' ? 'failed' : 'paused'
+  }
+  if (key === 'WAITING_HUMAN' || key === 'S-HUMAN_REVIEW' || key === 'S-NEED_CLARIFICATION') {
+    return 'waiting'
+  }
+  if (
+    key === 'FAILED' ||
+    key === 'PR_CHECKS_FAILED' ||
+    key === 'S-FAILED' ||
+    key === 'S-REJECTED'
+  ) {
+    return 'failed'
+  }
+  if (
+    key === 'DONE' ||
+    key === 'PR_READY' ||
+    key === 'ARCHIVED' ||
+    key === 'SUCCEEDED' ||
+    key === 'S-DONE'
+  ) {
+    return 'done'
+  }
+  if (key === 'PENDING' || key === 'READY' || key === 'WAITING_GATEWAY') {
+    return 'neutral'
+  }
+  if (
+    key === 'RUNNING' ||
+    key === 'CHECKING' ||
+    key === 'PR_OPENED' ||
+    key === 'ROUTING' ||
+    key.startsWith('S-')
+  ) {
+    return 'running'
+  }
+  return 'neutral'
+}
+
+export function antdTagColor(tone: StatusTone): string {
+  switch (tone) {
+    case 'waiting':
+      return 'warning'
+    case 'failed':
+      return 'error'
+    case 'done':
+      return 'success'
+    case 'running':
+      return 'green'
+    default:
+      return 'default'
+  }
+}
+
 /** 把错误文案开头的内部状态码换成人话，原文其余部分保留。 */
 export function humanizeStatusPrefix(text: string): string {
   const match = /^([A-Z][A-Z0-9_]*|S-[A-Z_]+):\s*([\s\S]+)$/.exec(text.trim())

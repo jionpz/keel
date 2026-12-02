@@ -1,19 +1,22 @@
 import {
   AppstoreOutlined,
   BranchesOutlined,
+  CaretRightOutlined,
   CheckCircleOutlined,
   DownOutlined,
   FolderOutlined,
   LogoutOutlined,
   MoonOutlined,
+  PauseOutlined,
   ReloadOutlined,
   SearchOutlined,
   SunOutlined,
 } from '@ant-design/icons'
 import type { MenuProps } from 'antd'
-import { Badge, Button, Dropdown, Space, Switch, Tooltip } from 'antd'
+import { Badge, Button, Dropdown, Space, Tooltip } from 'antd'
 import type { ProjectGroup, ViewMode, WorkItem } from '../types.js'
 import { shortRepoTitle } from '../utils/format.js'
+import { isMacPlatform } from '../utils/uiHelpers.js'
 
 interface TopBarProps {
   readonly viewMode: ViewMode
@@ -35,6 +38,12 @@ interface TopBarProps {
   readonly onLogout: () => void
 }
 
+const VIEW_TABS: readonly { key: ViewMode; label: string }[] = [
+  { key: 'workspace', label: '工作台' },
+  { key: 'overview', label: '总览' },
+  { key: 'workflow', label: '工作流' },
+]
+
 export function TopBar({
   viewMode,
   onChangeViewMode,
@@ -54,6 +63,10 @@ export function TopBar({
   onToggleTheme,
   onLogout,
 }: TopBarProps) {
+  const isMac = isMacPlatform()
+  const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K'
+  const totalNeedsYou = projects.reduce((sum, p) => sum + p.needsYou, 0)
+
   const viewMenu: MenuProps = {
     items: [
       {
@@ -65,7 +78,7 @@ export function TopBar({
       {
         key: 'overview',
         icon: <AppstoreOutlined />,
-        label: '项目总览与 14 天统计',
+        label: '项目总览与统计',
         onClick: () => onChangeViewMode('overview'),
       },
       {
@@ -116,12 +129,34 @@ export function TopBar({
   const itemTitle = activeItem?.title ?? ''
   const itemDisplay = activeItem ? `${itemRef} · ${itemTitle}` : itemRef
 
+  const dotClass =
+    syncStatus === 'error'
+      ? 'err'
+      : syncStatus === 'partial'
+        ? 'warn'
+        : !autoRefresh
+          ? 'paused'
+          : syncStatus === 'loading'
+            ? 'syncing'
+            : 'ok'
+
+  const syncLabel =
+    syncStatus === 'loading'
+      ? '同步中'
+      : syncStatus === 'error'
+        ? '同步失败'
+        : syncStatus === 'partial'
+          ? '部分同步'
+          : autoRefresh
+            ? '实时同步'
+            : '已暂停'
+
   return (
     <header className="keel-topbar">
       <div className="keel-topbar-left">
         <button
           type="button"
-          className="keel-brand"
+          className="keel-brand keel-pressable-compact"
           onClick={() => onChangeViewMode('workspace')}
           title="返回 Keel 工作台"
         >
@@ -141,9 +176,36 @@ export function TopBar({
 
         <span className="keel-divider-v" />
 
+        {/* 桌面与平板端 1-click 视图切换；超窄屏自动折叠为下拉菜单 */}
+        <nav className="keel-nav-pills" aria-label="主视图">
+          {VIEW_TABS.map((tab) => {
+            const active = viewMode === tab.key
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                aria-current={active ? 'page' : undefined}
+                className={`keel-nav-pill-btn keel-pressable-compact${active ? ' active' : ''}`}
+                onClick={() => onChangeViewMode(tab.key)}
+              >
+                <span>{tab.label}</span>
+                {tab.key === 'workspace' && totalNeedsYou > 0 ? (
+                  <span className="keel-nav-needs-badge" title={`${totalNeedsYou} 项待处理`}>
+                    {totalNeedsYou}
+                  </span>
+                ) : null}
+              </button>
+            )
+          })}
+        </nav>
+
         <nav className="keel-breadcrumb" aria-label="导航路径">
           <Dropdown menu={viewMenu} trigger={['click']}>
-            <button type="button" className="keel-crumb-btn" data-testid="nav-view-switch">
+            <button
+              type="button"
+              className="keel-crumb-btn keel-crumb-view-mobile keel-pressable-compact"
+              data-testid="nav-view-switch"
+            >
               <span>
                 {viewMode === 'overview' ? '总览' : viewMode === 'workflow' ? '工作流' : '项目'}
               </span>
@@ -153,9 +215,13 @@ export function TopBar({
 
           {viewMode === 'workspace' && (
             <>
-              <span className="keel-crumb-sep">/</span>
+              <span className="keel-crumb-sep keel-crumb-view-mobile">/</span>
               <Dropdown menu={projectMenu} trigger={['click']} disabled={projects.length === 0}>
-                <button type="button" className="keel-crumb-btn" title={projectFullName}>
+                <button
+                  type="button"
+                  className="keel-crumb-btn keel-pressable-compact"
+                  title={projectFullName}
+                >
                   <span className="keel-crumb-ref">{projectDisplay}</span>
                   <DownOutlined style={{ fontSize: 10 }} />
                 </button>
@@ -165,7 +231,7 @@ export function TopBar({
               <Dropdown menu={itemMenu} trigger={['click']} disabled={projectItems.length === 0}>
                 <button
                   type="button"
-                  className="keel-crumb-btn active keel-crumb-item"
+                  className="keel-crumb-btn active keel-crumb-item keel-pressable-compact"
                   title={itemDisplay}
                 >
                   <span className="keel-crumb-ref">{itemRef}</span>
@@ -180,63 +246,74 @@ export function TopBar({
 
       <button
         type="button"
-        className="keel-search-trigger"
+        className="keel-search-trigger keel-pressable"
         onClick={onOpenSearch}
         data-testid="global-search-trigger"
+        aria-label={`搜索任务、项目、分支或提交 (${shortcutLabel})`}
       >
         <SearchOutlined />
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          搜索任务、项目、分支或提交 (⌘K)
-        </span>
+        <span className="keel-search-text">搜索任务、项目、分支…</span>
+        <kbd className="keel-kbd">{shortcutLabel}</kbd>
       </button>
 
       <div className="keel-topbar-right">
-        <Tooltip title={autoRefresh ? '每 5 秒自动同步中（可点击切换）' : '自动同步已暂停'}>
-          <div className="keel-sync-pill">
-            <span
-              className={`keel-sync-dot ${
-                syncStatus === 'error' ? 'err' : syncStatus === 'partial' ? 'warn' : ''
-              }`}
-            />
-            <span>{syncText}</span>
-            <Switch
-              size="small"
-              checked={autoRefresh}
-              onChange={onToggleAutoRefresh}
+        <div className="keel-sync-pill" data-status={syncStatus}>
+          <Tooltip title={`${syncText}（点击立即刷新）`}>
+            <button
+              type="button"
+              className="keel-sync-refresh keel-pressable-compact"
+              onClick={onManualRefresh}
+              aria-label="刷新"
+            >
+              <span className={`keel-sync-dot ${dotClass}`} />
+              <span className="keel-sync-label">{syncLabel}</span>
+              <ReloadOutlined
+                spin={syncStatus === 'loading'}
+                style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}
+              />
+            </button>
+          </Tooltip>
+          <span className="keel-sync-sep" aria-hidden="true" />
+          <Tooltip title={autoRefresh ? '暂停 5 秒自动同步' : '恢复 5 秒自动同步'}>
+            <button
+              type="button"
+              className="keel-sync-toggle keel-pressable-compact"
+              onClick={() => onToggleAutoRefresh(!autoRefresh)}
               aria-label="自动刷新"
-            />
-          </div>
-        </Tooltip>
+              aria-pressed={autoRefresh}
+            >
+              {autoRefresh ? <PauseOutlined /> : <CaretRightOutlined />}
+            </button>
+          </Tooltip>
+        </div>
 
-        <Tooltip title="立即刷新">
+        <Tooltip title={isDark ? '切换浅色外观' : '切换深色外观'}>
           <Button
             type="text"
             size="small"
-            icon={<ReloadOutlined spin={syncStatus === 'loading'} />}
-            onClick={onManualRefresh}
-            aria-label="刷新"
-          />
-        </Tooltip>
-
-        <Tooltip title={isDark ? '切换亮色主题' : '切换暗色主题'}>
-          <Button
-            type="text"
-            size="small"
-            icon={isDark ? <SunOutlined /> : <MoonOutlined />}
+            className="keel-pressable-compact"
+            icon={
+              <span key={isDark ? 'sun' : 'moon'} className="keel-icon-swap">
+                {isDark ? <SunOutlined /> : <MoonOutlined />}
+              </span>
+            }
             onClick={onToggleTheme}
             aria-label="切换主题"
           />
         </Tooltip>
 
-        <Tooltip title="退出登录">
+        <span className="keel-divider-v" />
+
+        <Tooltip title="退出控制台登录">
           <Button
             type="text"
             size="small"
+            className="keel-pressable-compact keel-logout-btn"
             icon={<LogoutOutlined />}
             onClick={onLogout}
             data-testid="logout-btn"
           >
-            退出
+            <span className="keel-logout-label">退出</span>
           </Button>
         </Tooltip>
       </div>

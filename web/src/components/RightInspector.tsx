@@ -1,6 +1,7 @@
 import {
   BranchesOutlined,
   CheckCircleOutlined,
+  CheckOutlined,
   ClockCircleOutlined,
   CloseCircleOutlined,
   CopyOutlined,
@@ -15,40 +16,64 @@ import {
   StopOutlined,
   UserOutlined,
 } from '@ant-design/icons'
-import { Alert, Button, Collapse, Input, message, Segmented, Space, Tag, Tooltip } from 'antd'
-import { useState } from 'react'
+import { Alert, Button, Collapse, Input, Popconfirm, Segmented, Space, Tag, Tooltip } from 'antd'
+import { useEffect, useState } from 'react'
 import { postAction } from '../api.js'
 import type { WorkspaceDetailModel } from '../utils/detailViewModel.js'
 import { fmtClock, parseUnifiedDiff } from '../utils/format.js'
+import { isMacPlatform, useCopyFeedback } from '../utils/uiHelpers.js'
+import { Disclosure } from './Disclosure.js'
+import { SmoothCollapse } from './SmoothCollapse.js'
 
 interface RightInspectorProps {
   readonly itemId: string
   readonly model: WorkspaceDetailModel
   readonly onActionSuccess: () => void
+  readonly onFocusTimelineEvent?: (eventId: string) => void
 }
 
-export function RightInspector({ itemId, model, onActionSuccess }: RightInspectorProps) {
+type PendingAction = 'pause' | 'resume' | 'cancel' | 'submit' | null
+
+function tailSegment(pathText: string): string {
+  const parts = pathText.split('/').filter(Boolean)
+  if (parts.length <= 2) return pathText
+  return `…/${parts.slice(-2).join('/')}`
+}
+
+export function RightInspector({
+  itemId,
+  model,
+  onActionSuccess,
+  onFocusTimelineEvent,
+}: RightInspectorProps) {
   const { inspector } = model
   const [tab, setTab] = useState<'summary' | 'dialogue' | 'diff'>('summary')
   const [selectedOption, setSelectedOption] = useState<string>(
     () => inspector.gate?.suggestedOptionId ?? inspector.gate?.options[0]?.id ?? '',
   )
   const [note, setNote] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [pendingAction, setPendingAction] = useState<PendingAction>(null)
   const [actionMsg, setActionMsg] = useState<{ kind: 'success' | 'error'; text: string } | null>(
     null,
   )
   const [showOverride, setShowOverride] = useState(false)
+  const { copiedKey, failedKey, copy } = useCopyFeedback()
+  const isMac = isMacPlatform()
+  const submitShortcut = isMac ? '⌘↵' : 'Ctrl+Enter'
 
-  const copyText = (text: string) => {
-    if (!navigator.clipboard) return
-    void navigator.clipboard.writeText(text).then(() => {
-      void message.success('已复制到剪贴板')
-    })
-  }
+  const busy = pendingAction !== null
+
+  // 成功提示 3.2 秒后温和自动收回，失败提示保持供排查
+  useEffect(() => {
+    if (actionMsg?.kind !== 'success') return undefined
+    const timer = window.setTimeout(() => {
+      setActionMsg((curr) => (curr?.kind === 'success' ? null : curr))
+    }, 3200)
+    return () => window.clearTimeout(timer)
+  }, [actionMsg])
 
   const handleControl = async (action: 'pause' | 'resume' | 'cancel' | 'takeover') => {
-    setBusy(true)
+    setPendingAction(action === 'takeover' ? 'resume' : action)
     setActionMsg(null)
     try {
       if (model.kind === 'ticket') {
@@ -75,14 +100,14 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
         text: err instanceof Error ? err.message : '操作失败',
       })
     } finally {
-      setBusy(false)
+      setPendingAction(null)
     }
   }
 
   const handleSubmitGate = async () => {
     const gate = inspector.gate
     if (!gate) return
-    setBusy(true)
+    setPendingAction('submit')
     setActionMsg(null)
     try {
       if (gate.kind === 'managed_decision' || gate.kind === 'managed_override') {
@@ -125,34 +150,67 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
         text: err instanceof Error ? err.message : '提交失败',
       })
     } finally {
-      setBusy(false)
+      setPendingAction(null)
     }
   }
 
   const gate = inspector.gate
   const isActionableGate = gate !== null && (gate.kind !== 'managed_override' || showOverride)
 
+  // 统一衍生 reasonRequired，使输入框占位文案、禁用状态和提交校验 100% 一致
+  const reasonRequired =
+    isActionableGate &&
+    (gate.kind === 'legacy_clarify' ||
+      gate.kind === 'managed_override' ||
+      (gate.kind === 'legacy_review' && selectedOption !== 'approve'))
+
+  const missingRequiredReason = reasonRequired && !note.trim()
+
   const submitDisabled =
     busy ||
     !isActionableGate ||
-    (gate.kind === 'legacy_clarify' && !note.trim()) ||
-    (gate.kind === 'legacy_review' &&
-      (!selectedOption || (selectedOption !== 'approve' && !note.trim()))) ||
-    (gate.kind === 'managed_override' && (!selectedOption || !note.trim())) ||
+    missingRequiredReason ||
+    (gate.kind === 'legacy_review' && !selectedOption) ||
+    (gate.kind === 'managed_override' && !selectedOption) ||
     (gate.kind === 'managed_decision' && !selectedOption)
+
+  const isDestructiveGate = gate?.kind === 'legacy_review' && selectedOption === 'reject'
 
   const hasOverviewFacts =
     Boolean(inspector.workBranch) ||
     Boolean(inspector.costSummary) ||
     (inspector.candidateCommit !== null && inspector.candidateCommit !== '—')
 
+  const hasDialogue = gate !== null || inspector.dialogueMessages.length > 0
+  const hasDiffOrArtifacts = model.diffPatches.length > 0 || model.artifacts.length > 0
+
   const segOptions = [
     { label: '概览', value: 'summary' },
-    { label: '完整对话', value: 'dialogue' },
-    ...(model.diffPatches.length > 0 || model.artifacts.length > 0
-      ? [{ label: '产物 / Diff', value: 'diff' }]
-      : []),
+    ...(hasDialogue ? [{ label: '完整对话', value: 'dialogue' }] : []),
+    ...(hasDiffOrArtifacts ? [{ label: '产物 / Diff', value: 'diff' }] : []),
   ]
+
+  const effectiveTab =
+    tab === 'dialogue' && !hasDialogue
+      ? 'summary'
+      : tab === 'diff' && !hasDiffOrArtifacts
+        ? 'summary'
+        : tab
+
+  const hasNextStepActions = Boolean(inspector.nextStep.href) || Boolean(inspector.latestEventId)
+
+  const sendButton = (
+    <Button
+      type="primary"
+      danger={isDestructiveGate}
+      icon={<SendOutlined />}
+      disabled={submitDisabled}
+      loading={pendingAction === 'submit'}
+      onClick={isDestructiveGate ? undefined : () => void handleSubmitGate()}
+    >
+      发送
+    </Button>
+  )
 
   return (
     <aside className="keel-col-right" aria-label="当前步骤与对话">
@@ -160,12 +218,13 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
         style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
       >
         <h2 className="keel-right-title">{inspector.headerTitle}</h2>
-        <Space size={4}>
+        <Space size={6}>
           {inspector.canPause && (
             <Tooltip title="暂停执行">
               <Button
                 size="small"
                 icon={<PauseCircleOutlined />}
+                loading={pendingAction === 'pause'}
                 onClick={() => void handleControl('pause')}
                 disabled={busy}
               >
@@ -179,6 +238,7 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
                 size="small"
                 type="primary"
                 icon={<PlayCircleOutlined />}
+                loading={pendingAction === 'resume'}
                 onClick={() => void handleControl('resume')}
                 disabled={busy}
               >
@@ -187,15 +247,27 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
             </Tooltip>
           )}
           {inspector.canCancel && (
-            <Tooltip title="取消该 Ticket">
-              <Button
-                size="small"
-                danger
-                icon={<StopOutlined />}
-                onClick={() => void handleControl('cancel')}
-                disabled={busy}
-              />
-            </Tooltip>
+            <Popconfirm
+              title={`确认取消「${model.title}」？`}
+              description="取消后将进入终态，无法恢复执行。"
+              okText="确认取消"
+              cancelText="先不取消"
+              okButtonProps={{ danger: true, loading: pendingAction === 'cancel' }}
+              placement="bottomRight"
+              onConfirm={() => handleControl('cancel')}
+            >
+              <Tooltip title="取消该 Ticket">
+                <Button
+                  size="small"
+                  danger
+                  icon={<StopOutlined />}
+                  loading={pendingAction === 'cancel'}
+                  disabled={busy}
+                  aria-label="取消该 Ticket"
+                  style={{ marginLeft: 4 }}
+                />
+              </Tooltip>
+            </Popconfirm>
           )}
         </Space>
       </div>
@@ -214,99 +286,146 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
         <span>{inspector.bannerTitle}</span>
       </div>
 
+      {/* 控制或提交反馈常驻此处，确保即使无对话或处于 Diff 标签也清晰可见 */}
+      <SmoothCollapse open={actionMsg !== null}>
+        {actionMsg ? (
+          <Alert
+            type={actionMsg.kind}
+            title={actionMsg.text}
+            showIcon
+            closable={actionMsg.kind === 'error'}
+            onClose={() => setActionMsg(null)}
+            style={{ fontSize: 12 }}
+          />
+        ) : null}
+      </SmoothCollapse>
+
       <div className={`keel-next-step ${inspector.nextStep.kind}`}>
         <div className="keel-next-step-title">{inspector.nextStep.title}</div>
         {inspector.nextStep.detail && (
           <div className="keel-next-step-detail">{inspector.nextStep.detail}</div>
         )}
-        <div className="keel-next-step-actions">
-          {inspector.nextStep.href && (
-            <Button
-              size="small"
-              type="primary"
-              href={inspector.nextStep.href}
-              target="_blank"
-              rel="noreferrer"
-            >
-              {inspector.nextStep.linkLabel ?? '打开链接'}
-            </Button>
-          )}
-          {inspector.latestEventId && (
-            <Button
-              size="small"
-              type="link"
-              onClick={() =>
-                document
-                  .getElementById(`timeline-${inspector.latestEventId}`)
-                  ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-              }
-            >
-              在中栏查看最近事件
-            </Button>
-          )}
-        </div>
-      </div>
-
-      <Segmented
-        block
-        value={tab}
-        onChange={(v) => setTab(v as 'summary' | 'dialogue' | 'diff')}
-        options={segOptions}
-      />
-
-      {tab === 'summary' && (
-        <>
-          <div className="keel-kv-list">
-            {inspector.candidateCommit && inspector.candidateCommit !== '—' && (
-              <div className="keel-kv-row">
-                <span className="keel-kv-key">
-                  <FileTextOutlined /> 候选提交
-                </span>
-                <button
-                  type="button"
-                  className="keel-sha-pill"
-                  onClick={() => copyText(inspector.candidateCommit ?? '')}
-                  title="点击复制"
-                >
-                  {inspector.candidateCommit}
-                </button>
-              </div>
+        {hasNextStepActions && (
+          <div className="keel-next-step-actions">
+            {inspector.nextStep.href && (
+              <Button
+                size="small"
+                type="primary"
+                href={inspector.nextStep.href}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {inspector.nextStep.linkLabel ?? '打开链接'}
+              </Button>
             )}
-            {inspector.workBranch && (
-              <div className="keel-kv-row">
-                <span className="keel-kv-key">
-                  <BranchesOutlined /> 工作路径/分支
-                </span>
-                <span className="keel-kv-val mono" title={inspector.workBranch}>
-                  {inspector.workBranch}
-                </span>
-              </div>
-            )}
-            {inspector.costSummary && (
-              <div className="keel-kv-row">
-                <span className="keel-kv-key">
-                  <DollarOutlined /> 成本与用量
-                </span>
-                <span className="keel-kv-val tabular">{inspector.costSummary}</span>
-              </div>
+            {inspector.latestEventId && (
+              <Button
+                size="small"
+                type="link"
+                onClick={() => {
+                  if (onFocusTimelineEvent && inspector.latestEventId) {
+                    onFocusTimelineEvent(inspector.latestEventId)
+                  } else if (inspector.latestEventId) {
+                    document
+                      .getElementById(`timeline-${inspector.latestEventId}`)
+                      ?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+                  }
+                }}
+              >
+                在中栏查看最近事件
+              </Button>
             )}
           </div>
+        )}
+      </div>
+
+      {segOptions.length > 1 && (
+        <Segmented
+          block
+          value={effectiveTab}
+          onChange={(v) => setTab(v as 'summary' | 'dialogue' | 'diff')}
+          options={segOptions}
+        />
+      )}
+
+      {effectiveTab === 'summary' && (
+        <div key="tab-summary" className="keel-panel-enter keel-inspector-panel">
+          {hasOverviewFacts && (
+            <div className="keel-kv-list">
+              {inspector.candidateCommit && inspector.candidateCommit !== '—' && (
+                <div className="keel-kv-row">
+                  <span className="keel-kv-key">
+                    <FileTextOutlined /> 候选提交
+                  </span>
+                  <button
+                    type="button"
+                    className={`keel-sha-pill keel-pressable-compact${
+                      copiedKey === 'sha' ? ' copied' : failedKey === 'sha' ? ' copy-err' : ''
+                    }`}
+                    onClick={() => void copy('sha', inspector.candidateCommit ?? '')}
+                    title="点击复制提交 SHA"
+                  >
+                    <span>{failedKey === 'sha' ? '复制失败' : inspector.candidateCommit}</span>
+                    {copiedKey === 'sha' ? (
+                      <CheckOutlined className="keel-check-pop" />
+                    ) : (
+                      <CopyOutlined style={{ fontSize: 10.5, opacity: 0.7 }} />
+                    )}
+                  </button>
+                </div>
+              )}
+              {inspector.workBranch && (
+                <div className="keel-kv-row">
+                  <span className="keel-kv-key">
+                    <BranchesOutlined /> 工作路径/分支
+                  </span>
+                  <button
+                    type="button"
+                    className="keel-kv-copy-btn keel-pressable-compact"
+                    onClick={() => void copy('branch', inspector.workBranch ?? '')}
+                    title={`${inspector.workBranch}（点击复制）`}
+                  >
+                    <span className="mono">
+                      {failedKey === 'branch' ? '复制失败' : tailSegment(inspector.workBranch)}
+                    </span>
+                    {copiedKey === 'branch' ? (
+                      <CheckOutlined
+                        className="keel-check-pop"
+                        style={{ color: 'var(--keel-emerald)' }}
+                      />
+                    ) : null}
+                  </button>
+                </div>
+              )}
+              {inspector.costSummary && (
+                <div className="keel-kv-row">
+                  <span className="keel-kv-key">
+                    <DollarOutlined /> 成本与用量
+                  </span>
+                  <span className="keel-kv-val tabular">{inspector.costSummary}</span>
+                </div>
+              )}
+            </div>
+          )}
 
           {inspector.summaryText?.trim() ? (
             hasOverviewFacts ? (
-              <details className="keel-summary-collapse">
-                <summary>执行摘要（原文）</summary>
+              <Disclosure className="keel-summary-collapse" summary="执行摘要（原文）">
                 <div className="keel-summary-box">{inspector.summaryText}</div>
-              </details>
+              </Disclosure>
             ) : (
               <div className="keel-summary-box">{inspector.summaryText}</div>
             )
           ) : null}
-        </>
+        </div>
       )}
 
-      {tab === 'diff' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {effectiveTab === 'diff' && (
+        <div
+          key="tab-diff"
+          className="keel-panel-enter"
+          style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+        >
           {model.diffPatches.map((d) => {
             const parsed = parseUnifiedDiff(d.patch)
             return (
@@ -364,7 +483,7 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
       )}
 
       {/* 对话与人工决策区（summary 和 dialogue Tab 下均可见，dialogue Tab 展开更多历史） */}
-      {tab !== 'diff' && (gate || inspector.dialogueMessages.length > 0) && (
+      {effectiveTab !== 'diff' && hasDialogue && (
         <div className="keel-dialogue-box">
           <div className="keel-dialogue-head">
             <span>{inspector.dialogueTitle}</span>
@@ -383,14 +502,10 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
             )}
           </div>
 
-          {inspector.dialogueMessages.length === 0 ? (
-            <div style={{ fontSize: 12.5, color: 'var(--keel-ink-3)', padding: '6px 0' }}>
-              暂无对话或决策记录。
-            </div>
-          ) : (
+          {inspector.dialogueMessages.length > 0 && (
             <div
               className="keel-chat-thread"
-              style={tab === 'dialogue' ? { maxHeight: 440 } : undefined}
+              style={effectiveTab === 'dialogue' ? { maxHeight: 440 } : undefined}
             >
               {inspector.dialogueMessages.map((msg) => (
                 <div
@@ -426,19 +541,25 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
               )}
               {gate.options.map((opt) => {
                 const isSel = selectedOption === opt.id
+                const isSuggested = gate.suggestedOptionId === opt.id
                 return (
                   <button
                     key={opt.id}
                     type="button"
-                    className={`keel-decision-option${isSel ? ' selected' : ''}`}
+                    className={`keel-decision-option keel-pressable${isSel ? ' selected' : ''}`}
                     style={{ textAlign: 'left' }}
+                    aria-pressed={isSel}
                     onClick={() => setSelectedOption(opt.id)}
                   >
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>
-                      {opt.label ?? opt.text ?? opt.id}
+                    <div className="keel-decision-option-head">
+                      <span className={`keel-option-radio${isSel ? ' selected' : ''}`} />
+                      <span style={{ fontWeight: 600, fontSize: 13 }}>
+                        {opt.label ?? opt.text ?? opt.id}
+                      </span>
+                      {isSuggested && <span className="keel-option-recommend">推荐</span>}
                     </div>
                     {opt.consequence && (
-                      <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)', marginTop: 2 }}>
+                      <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)', marginTop: 3 }}>
                         {opt.consequence}
                       </div>
                     )}
@@ -448,36 +569,50 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
             </div>
           )}
 
-          {actionMsg && (
-            <Alert type={actionMsg.kind} title={actionMsg.text} showIcon style={{ fontSize: 12 }} />
-          )}
-
           {isActionableGate && (
-            <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
-              <Input.TextArea
-                autoSize={{ minRows: 1, maxRows: 3 }}
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                disabled={busy}
-                placeholder={
-                  gate.kind === 'legacy_clarify'
-                    ? '输入补充澄清说明…'
-                    : gate.kind === 'managed_override'
-                      ? '填写人工覆盖理由（必填）…'
-                      : selectedOption === 'approve'
-                        ? '填写裁决理由（可选）…'
-                        : '填写理由…'
-                }
-              />
-              <Button
-                type="primary"
-                icon={<SendOutlined />}
-                disabled={submitDisabled}
-                loading={busy}
-                onClick={() => void handleSubmitGate()}
-              >
-                发送
-              </Button>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
+                <Input.TextArea
+                  autoSize={{ minRows: 1, maxRows: 3 }}
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !submitDisabled) {
+                      e.preventDefault()
+                      if (!isDestructiveGate) void handleSubmitGate()
+                    }
+                  }}
+                  disabled={busy}
+                  placeholder={
+                    gate.kind === 'legacy_clarify'
+                      ? `输入补充澄清说明（${submitShortcut} 发送）…`
+                      : reasonRequired
+                        ? `填写理由（必填，${submitShortcut} 发送）…`
+                        : `填写补充说明（可选，${submitShortcut} 发送）…`
+                  }
+                />
+                {isDestructiveGate ? (
+                  <Popconfirm
+                    title={`确认驳回「${model.title}」？`}
+                    description="驳回后任务将进入终态 S-REJECTED，无法恢复。"
+                    okText="确认驳回"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true, loading: pendingAction === 'submit' }}
+                    placement="topRight"
+                    onConfirm={() => handleSubmitGate()}
+                  >
+                    {sendButton}
+                  </Popconfirm>
+                ) : (
+                  sendButton
+                )}
+              </div>
+              {missingRequiredReason && (
+                <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
+                  当前操作必须填写理由后才可发送。
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -495,18 +630,38 @@ export function RightInspector({ itemId, model, onActionSuccess }: RightInspecto
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <Button
                     size="small"
-                    icon={<CopyOutlined />}
-                    onClick={() => copyText(inspector.cliStatusCmd)}
+                    icon={
+                      copiedKey === 'cli-status' ? (
+                        <CheckOutlined className="keel-check-pop" />
+                      ) : (
+                        <CopyOutlined />
+                      )
+                    }
+                    onClick={() => void copy('cli-status', inspector.cliStatusCmd)}
                   >
-                    复制 status 命令
+                    {copiedKey === 'cli-status'
+                      ? '已复制 status'
+                      : failedKey === 'cli-status'
+                        ? '复制失败'
+                        : '复制 status 命令'}
                   </Button>
                   {inspector.cliTimelineCmd && (
                     <Button
                       size="small"
-                      icon={<CopyOutlined />}
-                      onClick={() => copyText(inspector.cliTimelineCmd ?? '')}
+                      icon={
+                        copiedKey === 'cli-timeline' ? (
+                          <CheckOutlined className="keel-check-pop" />
+                        ) : (
+                          <CopyOutlined />
+                        )
+                      }
+                      onClick={() => void copy('cli-timeline', inspector.cliTimelineCmd ?? '')}
                     >
-                      复制 timeline 命令
+                      {copiedKey === 'cli-timeline'
+                        ? '已复制 timeline'
+                        : failedKey === 'cli-timeline'
+                          ? '复制失败'
+                          : '复制 timeline 命令'}
                     </Button>
                   )}
                 </div>
