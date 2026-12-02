@@ -23,13 +23,17 @@ import type { RoleId } from '../shared/ids.js'
 import { MANAGED_STAGE_CLEANUP_MS, MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
 import type { TimeoutStage } from './model-routing.js'
 import { extractJson } from './session/extract.js'
-import { parseToolPolicy, resolveToolPolicy } from './tool-policy.js'
+import { parseToolPolicy, resolveNeedsToolPolicy, resolveToolPolicy } from './tool-policy.js'
 
 const ROLE_MAP: Readonly<Record<string, RoleId>> = {
   developer: 'Developer',
   verifier: 'QA',
   reviewer: 'Reviewer',
   releaser: 'Developer',
+  execute: 'Developer',
+  verify: 'QA',
+  review: 'Reviewer',
+  land: 'Developer',
 }
 
 /** managed ticket 的 tool-policy role → RunRef.role；未知值按 Developer 解释。 */
@@ -210,14 +214,24 @@ export function ticketWorkerFromAdapter(
       'managed ticket tianwen',
     )
   const plan: ManagedWorkflowPlanRunner = async (input) => {
-    const policy = parseToolPolicy(input.package.tool_policy)
-    if (!policy.ok) return { ok: false, error: policy.error, usage: ZERO_USAGE }
-    const resolved = resolveToolPolicy(policy.value, {
-      stage: 'plan',
-      harness,
-      inventory: toolInventory,
-      allowGrantedSearchFallback: true,
-    })
+    let resolved: ReturnType<typeof resolveToolPolicy>
+    if (input.package.tool_policy !== undefined) {
+      const policy = parseToolPolicy(input.package.tool_policy)
+      if (!policy.ok) return { ok: false, error: policy.error, usage: ZERO_USAGE }
+      resolved = resolveToolPolicy(policy.value, {
+        stage: 'plan',
+        harness,
+        inventory: toolInventory,
+        allowGrantedSearchFallback: true,
+      })
+    } else {
+      resolved = resolveNeedsToolPolicy(['read'], {
+        stage: 'plan',
+        harness,
+        inventory: toolInventory,
+        allowGrantedSearchFallback: true,
+      })
+    }
     if (!resolved.ok) return { ok: false, error: resolved.error, usage: ZERO_USAGE }
     return runStructured<JstackRoutePlan>(
       adapter,

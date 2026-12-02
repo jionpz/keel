@@ -2,10 +2,19 @@ import { readFileSync } from 'node:fs'
 import type { PoolClient } from 'pg'
 import { expect } from 'vitest'
 import type { ManagedTicketStageInput, ManagedTicketStageName } from '../../contracts/managed.js'
-import type { ToolPolicyDocument } from '../../execution/tool-policy.js'
+import type { StageNeed, ToolPolicyDocument } from '../../execution/tool-policy.js'
 import type { JstackTicketPackage } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { ticketPackageDigest } from './ticket-protocol.js'
+
+export type PackageCapabilityMode = 'legacy' | 'transitional' | 'needs-only'
+
+export const DEFAULT_STAGE_NEEDS: Readonly<Record<ManagedTicketStageName, readonly StageNeed[]>> = {
+  execute: ['read', 'edit', 'shell'],
+  verify: ['read', 'shell'],
+  review: ['read', 'shell'],
+  land: ['read', 'shell', 'network'],
+}
 
 export async function waitForTicketLockWaiter(locker: PoolClient): Promise<void> {
   await expect
@@ -77,17 +86,28 @@ export function fixtureTicketPackage(
     ticketTitle?: string
     ticketDescription?: string
     routeSize?: JstackTicketPackage['route']['size']
+    completionTarget?: 'branch_ready' | 'pr_ready'
     independentVerify?: boolean
+    capabilityMode?: PackageCapabilityMode
+    includeMustStop?: boolean
+    includeMustStopSource?: boolean
+    mustStopActions?: NonNullable<JstackTicketPackage['must_stop']>['actions']
+    stageNeeds?: Partial<Readonly<Record<ManagedTicketStageName, readonly StageNeed[]>>>
     execute?: string
     verify?: string
     review?: string
     land?: string
   } = {},
 ): JstackTicketPackage {
+  const capabilityMode = overrides.capabilityMode ?? 'legacy'
+  const includeMustStop = overrides.includeMustStop ?? capabilityMode !== 'needs-only'
+  const includeMustStopSource =
+    overrides.includeMustStopSource ?? (includeMustStop && capabilityMode === 'legacy')
+  const mustStopText = '# must stop\n'
   const instructions = {
     route: '# route\n',
     stages: '# stages\n',
-    must_stop: '# must stop\n',
+    ...(includeMustStop ? { must_stop: mustStopText } : {}),
   }
   const stageText: Record<string, string> = {
     execute: overrides.execute ?? 'execute instructions\n',
@@ -104,24 +124,33 @@ export function fixtureTicketPackage(
         }
       : provider,
   )
-  const stages = providers.map((provider) => ({
-    stage: provider.stage,
-    provider: provider.provider,
-    provider_path: provider.provider_path,
-    gate: `${provider.stage} gate`,
-    tool_profile: {
-      execute: 'developer',
-      verify: 'verifier',
-      review: 'reviewer',
-      land: 'releaser',
-    }[provider.stage] as string,
-    instructions: stageText[provider.stage] ?? '',
-    content_digest: sha256Text(stageText[provider.stage] ?? ''),
-  })) as JstackTicketPackage['stages']
+  const profileMap: Readonly<Record<ManagedTicketStageName, string>> = {
+    execute: 'developer',
+    verify: 'verifier',
+    review: 'reviewer',
+    land: 'releaser',
+  }
+  const stages = providers.map((provider) => {
+    const needs = overrides.stageNeeds?.[provider.stage] ?? DEFAULT_STAGE_NEEDS[provider.stage]
+    return {
+      stage: provider.stage,
+      provider: provider.provider,
+      provider_path: provider.provider_path,
+      gate: `${provider.stage} gate`,
+      ...(capabilityMode === 'needs-only' ? {} : { tool_profile: profileMap[provider.stage] }),
+      ...(capabilityMode === 'legacy' && overrides.stageNeeds?.[provider.stage] === undefined
+        ? {}
+        : { needs: [...needs] }),
+      instructions: stageText[provider.stage] ?? '',
+      content_digest: sha256Text(stageText[provider.stage] ?? ''),
+    }
+  }) as JstackTicketPackage['stages']
   const sourceEntries: Array<[string, string]> = [
     ['src/flow/skills/route/SKILL.md', instructions.route],
     ['src/flow/skills/route/stages.md', instructions.stages],
-    ['src/flow/skills/route/must-stop.md', instructions.must_stop],
+    ...(includeMustStopSource
+      ? ([['src/flow/skills/route/must-stop.md', mustStopText]] as Array<[string, string]>)
+      : []),
     ...providers.map((provider): [string, string] => [
       provider.provider_path,
       stageText[provider.stage] ?? '',
@@ -150,13 +179,22 @@ export function fixtureTicketPackage(
     },
     stages,
     instructions,
-    tool_policy: fixtureToolPolicy(),
-    must_stop: {
-      content: instructions.must_stop,
-      actions: [{ action: 'sudo', hook: 'sudo' }] as JstackTicketPackage['must_stop']['actions'],
-      content_digest: sha256Text(instructions.must_stop),
-    },
-    completion_target: 'pr_ready' as const,
+    ...(capabilityMode === 'needs-only' ? {} : { tool_policy: fixtureToolPolicy() }),
+    ...(includeMustStop
+      ? {
+          must_stop: {
+            content: mustStopText,
+            actions: (overrides.mustStopActions ??
+              (capabilityMode === 'transitional'
+                ? []
+                : [{ action: 'sudo', hook: 'sudo' }])) as NonNullable<
+              JstackTicketPackage['must_stop']
+            >['actions'],
+            content_digest: sha256Text(mustStopText),
+          },
+        }
+      : {}),
+    completion_target: overrides.completionTarget ?? ('pr_ready' as const),
     sources,
   }
   const digest = ticketPackageDigest({

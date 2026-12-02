@@ -13,14 +13,15 @@
 - `ticket`：稳定 ticket id、标题与可选正文（`description`，1..20000 字符）；
 - `route`：`XS`/`S`/`M`/`L`/`XL` 与固定四阶段；route 图中的 managed 节点只取
   `XS`/`S`/`M`，整体 L/XL 由工作流拆成多个节点；
-- `stages`：每个阶段的 provider 引用、provider 源路径、门禁、tool profile、
-  完整 provider 指令与阶段内容摘要；
-- `instructions`：route、阶段表、must-stop 全文；
-- `tool_policy`：jstack 导出的阶段/能力/harness 映射与自身摘要；
-- `must_stop`：动作表、hook 名与全文摘要；
+- `stages`：每个阶段的 provider 引用、provider 源路径、门禁、工具能力声明（过渡期支持 `tool_profile` 与 `needs`（`read` / `edit` / `shell` / `network`）并存；新包可只给 `needs`，至少需提供其一）、完整 provider 指令与阶段内容摘要；
+- `instructions`：route、阶段表，以及可选的 must-stop 全文；
+- `tool_policy`（可选）：jstack 旧包导出的阶段/能力/harness 映射与自身摘要；仅提供 `needs` 时可省略；
+- `must_stop`（可选）：动作表（允许 `actions` 为空数组）、hook 名与全文摘要；jstack 停用 must-stop 守卫后可省略，由消费方忽略；
 - `completion_target`：`branch_ready` 或 `pr_ready`；后者必须继续经过受控网关；
-- `sources`：所有固定来源的路径、SHA256 与字节数；
+- `sources`：所有固定来源的路径、SHA256 与字节数（不再强制要求 `must-stop.md`，若存在则仍核验摘要）；
 - `content_digest`：对整个包（排除该字段本身）做 canonical JSON SHA256。
+
+jstack 阶段表的 `Tier` 列不由 Keel 消费，语义见 jstack 的 `stages.md`。验证阶段检查本地 shell 能力时优先读取阶段的 `needs`（是否含 `shell`），仅在未声明 `needs` 时回退到 `tool_policy.profiles[tool_profile]`。
 
 jstack 交互式 XS/S 默认路线没有 review；managed 写路径强制加入 review 安全门。
 包和文档都明确这是 managed launcher 的安全覆盖，不声称与交互式 route 完全相同。

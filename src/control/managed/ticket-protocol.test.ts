@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import { sha256Text } from '../../shared/canonical-json.js'
 import {
+  stageHasShellCapability,
   ticketPackageDigest,
   validateTicketPackage,
   validateTicketStageResult,
 } from './ticket-protocol.js'
 import { roleInstruction } from './ticket-runtime.js'
-import { fixtureTicketPackage } from './ticket-test-utils.js'
+import { fixtureTicketPackage, fixtureToolPolicy } from './ticket-test-utils.js'
 
 describe('managed ticket protocol', () => {
   it('固定包摘要覆盖完整内容与来源清单', () => {
@@ -15,7 +16,68 @@ describe('managed ticket protocol', () => {
     expect(validated.ok).toBe(true)
     expect(ticketPackageDigest(ticketPackage)).toBe(ticketPackage.content_digest)
     expect(ticketPackage.sources).toHaveLength(7)
-    expect(ticketPackage.tool_policy.content_digest).toMatch(/^[a-f0-9]{64}$/)
+    expect(ticketPackage.tool_policy?.content_digest).toMatch(/^[a-f0-9]{64}$/)
+  })
+
+  it('同时兼容过渡期双字段包与纯 needs 新包，并允许空 must_stop 或省略 must_stop', () => {
+    const transitional = fixtureTicketPackage({ capabilityMode: 'transitional' })
+    expect(transitional.must_stop?.actions).toEqual([])
+    expect(transitional.sources.some((s) => s.path === 'src/flow/skills/route/must-stop.md')).toBe(
+      false,
+    )
+    expect(validateTicketPackage(transitional).ok).toBe(true)
+
+    const needsOnly = fixtureTicketPackage({ capabilityMode: 'needs-only' })
+    expect(needsOnly.tool_policy).toBeUndefined()
+    expect(needsOnly.must_stop).toBeUndefined()
+    expect(needsOnly.instructions.must_stop).toBeUndefined()
+    const validated = validateTicketPackage(needsOnly)
+    expect(validated.ok).toBe(true)
+    if (validated.ok) expect(validated.value.toolPolicy).toBeNull()
+
+    const legacyPolicy = fixtureToolPolicy()
+    expect(
+      stageHasShellCapability({ tool_profile: 'verifier', needs: ['read'] }, legacyPolicy),
+    ).toBe(false)
+    expect(stageHasShellCapability({ needs: ['read', 'shell'] }, null)).toBe(true)
+  })
+
+  it('拒绝缺能力声明、缺 tool_policy 的旧包、以及篡改 must_stop 或 must-stop.md', () => {
+    const missingBoth = fixtureTicketPackage({ capabilityMode: 'needs-only' })
+    const stage0 = missingBoth.stages[0]
+    if (stage0 === undefined) throw new Error('missing stage0')
+    const { needs: ignoredNeeds, tool_profile: ignoredProfile, ...stage0Rest } = stage0
+    void ignoredNeeds
+    void ignoredProfile
+    missingBoth.stages[0] = stage0Rest
+    missingBoth.content_digest = ticketPackageDigest(missingBoth)
+    expect(validateTicketPackage(missingBoth).ok).toBe(false)
+
+    const legacyWithoutPolicy = fixtureTicketPackage({ capabilityMode: 'legacy' })
+    delete legacyWithoutPolicy.tool_policy
+    legacyWithoutPolicy.content_digest = ticketPackageDigest(legacyWithoutPolicy)
+    expect(validateTicketPackage(legacyWithoutPolicy).ok).toBe(false)
+
+    const badMustStopDigest = fixtureTicketPackage({ capabilityMode: 'transitional' })
+    if (badMustStopDigest.must_stop === undefined) throw new Error('missing must_stop')
+    badMustStopDigest.must_stop = {
+      ...badMustStopDigest.must_stop,
+      content_digest: sha256Text('tampered must stop'),
+    }
+    badMustStopDigest.content_digest = ticketPackageDigest(badMustStopDigest)
+    expect(validateTicketPackage(badMustStopDigest).ok).toBe(false)
+
+    const badMustStopSource = fixtureTicketPackage({ capabilityMode: 'legacy' })
+    const idx = badMustStopSource.sources.findIndex(
+      (s) => s.path === 'src/flow/skills/route/must-stop.md',
+    )
+    if (idx < 0 || badMustStopSource.sources[idx] === undefined) throw new Error('missing source')
+    badMustStopSource.sources[idx] = {
+      ...badMustStopSource.sources[idx],
+      sha256: sha256Text('wrong'),
+    }
+    badMustStopSource.content_digest = ticketPackageDigest(badMustStopSource)
+    expect(validateTicketPackage(badMustStopSource).ok).toBe(false)
   })
 
   it('阶段内容变化会改变包摘要', () => {

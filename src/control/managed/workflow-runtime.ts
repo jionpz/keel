@@ -44,6 +44,7 @@ import {
   validateRoutePackage,
   validateRoutePlan,
 } from './route-protocol.js'
+import { stageGateDigest } from './ticket-protocol.js'
 import {
   createManagedTicketTaskFromPackage,
   type ManagedTicketWorker,
@@ -340,7 +341,9 @@ async function buildPlanContext(
     section('workflow', routePackage.instructions.route, 'managed-route:route'),
     section('stages', routePackage.instructions.stages, 'managed-route:stages'),
     section('plan', routePackage.instructions.plan, 'managed-route:plan'),
-    section('must_stop', routePackage.instructions.must_stop, 'managed-route:must-stop'),
+    ...(routePackage.instructions.must_stop === undefined
+      ? []
+      : [section('must_stop', routePackage.instructions.must_stop, 'managed-route:must-stop')]),
     {
       ...section('facts', snapshot, `managed-workflow:${workflow.id}/plan`),
       source_kind: 'artifact' as const,
@@ -836,11 +839,7 @@ async function archiveNode(
         return err(makeError('STALE_EVIDENCE', 'archive diff 与 handoff 不一致'))
       for (const definition of routePackage.stage_templates) {
         const passed = stages.filter((record) => record.stage === definition.stage).at(-1)
-        const gateDigest = sha256CanonicalJson({
-          content_digest: definition.content_digest,
-          gate: sha256Text(definition.gate),
-          tool_profile: definition.tool_profile,
-        })
+        const gateDigest = stageGateDigest(definition)
         if (
           passed === undefined ||
           !['SUCCEEDED', 'REUSED'].includes(passed.status) ||

@@ -30,7 +30,12 @@ import type {
 import type { Context, ContextSection, Usage } from '../../contracts/types.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { inspectWorkspaceIsolation } from '../../execution/isolation/container-spec.js'
-import { resolveToolPolicy, type ToolPolicyDocument } from '../../execution/tool-policy.js'
+import {
+  resolveNeedsToolPolicy,
+  resolveToolPolicy,
+  type ToolPolicyDocument,
+  type ToolResolution,
+} from '../../execution/tool-policy.js'
 import { asRole } from '../../fact/db.js'
 import { gitAuthSecrets, readTokenFromEnv, redactSecrets } from '../../fact/github-auth.js'
 import type {
@@ -80,6 +85,8 @@ import {
   recheckTicketDecisionAuthority,
 } from './decision-store.js'
 import {
+  stageGateDigest,
+  stageHasShellCapability,
   TICKET_STAGE_ORDER,
   ticketPackageDigest,
   ticketStageAt,
@@ -729,21 +736,62 @@ async function loadTicketPackage(
 }
 
 function toolPlan(
-  policy: ToolPolicyDocument,
-  stage: ManagedTicketStageName,
-  profile: string,
+  policy: ToolPolicyDocument | null,
+  stageDefinition: JstackTicketPackage['stages'][number],
   worker: ManagedTicketStageWorker,
 ): Result<ManagedTicketToolPlan> {
-  if (policy.profiles[profile] === undefined)
-    return err(makeError('CAPABILITY_UNSUPPORTED', `tool profile 缺失：${profile}`))
-  if (policy.harnesses[worker.harness] === undefined)
-    return err(makeError('CAPABILITY_UNSUPPORTED', `tool policy 缺少 harness：${worker.harness}`))
-  const resolved = resolveToolPolicy(policy, {
-    stage,
-    harness: worker.harness,
-    inventory: worker.toolInventory,
-    allowGrantedSearchFallback: true,
-  })
+  const stage = stageDefinition.stage
+  const profile = stageDefinition.tool_profile
+  let resolved: Result<ToolResolution>
+  if (profile !== undefined && policy !== null) {
+    if (policy.profiles[profile] === undefined) {
+      if (stageDefinition.needs === undefined) {
+        return err(makeError('CAPABILITY_UNSUPPORTED', `tool profile 缺失：${profile}`))
+      }
+      resolved = resolveNeedsToolPolicy(stageDefinition.needs, {
+        stage,
+        harness: worker.harness,
+        inventory: worker.toolInventory,
+        allowGrantedSearchFallback: true,
+        policy,
+      })
+    } else if (policy.harnesses[worker.harness] === undefined && worker.harness !== 'omp') {
+      if (stageDefinition.needs === undefined) {
+        return err(
+          makeError('CAPABILITY_UNSUPPORTED', `tool policy 缺少 harness：${worker.harness}`),
+        )
+      }
+      resolved = resolveNeedsToolPolicy(stageDefinition.needs, {
+        stage,
+        harness: worker.harness,
+        inventory: worker.toolInventory,
+        allowGrantedSearchFallback: true,
+        policy,
+      })
+    } else {
+      resolved = resolveToolPolicy(policy, {
+        stage,
+        harness: worker.harness,
+        inventory: worker.toolInventory,
+        allowGrantedSearchFallback: true,
+      })
+    }
+  } else if (stageDefinition.needs !== undefined) {
+    resolved = resolveNeedsToolPolicy(stageDefinition.needs, {
+      stage,
+      harness: worker.harness,
+      inventory: worker.toolInventory,
+      allowGrantedSearchFallback: true,
+      policy,
+    })
+  } else {
+    return err(
+      makeError(
+        'CAPABILITY_UNSUPPORTED',
+        profile === undefined ? `阶段 ${stage} 缺少工具能力声明` : `tool profile 缺失：${profile}`,
+      ),
+    )
+  }
   if (!resolved.ok) return resolved
   return ok({
     harness: resolved.value.harness,
@@ -998,7 +1046,7 @@ async function buildTicketContext(
     expected_diff_digest: expectedDiffDigest,
     worktree: claim.task.worktree_path,
     tool_plan: plan,
-    must_stop: ticketPackage.must_stop,
+    ...(ticketPackage.must_stop === undefined ? {} : { must_stop: ticketPackage.must_stop }),
     history,
     workflow_node: workflowNode ?? null,
     ...(recovery?.decisionRequestId === undefined
@@ -1110,7 +1158,9 @@ async function buildTicketContext(
           ),
         ]
       : []),
-    section('must_stop', ticketPackage.instructions.must_stop, 'managed-ticket:must-stop'),
+    ...(ticketPackage.instructions.must_stop === undefined
+      ? []
+      : [section('must_stop', ticketPackage.instructions.must_stop, 'managed-ticket:must-stop')]),
     {
       ...section('facts', snapshot, `managed-ticket:${claim.task.id}/attempt:${claim.attempt}`),
       source_kind: 'artifact' as const,
@@ -1547,14 +1597,6 @@ async function decisionRecoveryForExecute(
   })
 }
 
-function stageGateDigest(stage: JstackTicketPackage['stages'][number]): string {
-  return sha256CanonicalJson({
-    content_digest: stage.content_digest,
-    gate: sha256Text(stage.gate),
-    tool_profile: stage.tool_profile,
-  })
-}
-
 function workflowEvidenceTarget(input: {
   readonly stage: ManagedTicketStageName | 'archive'
   readonly nodeBinding: string
@@ -1699,7 +1741,7 @@ async function recordWorkflowStageEvidence(
 
 function isMustStopAction(
   action: string,
-  actions: JstackTicketPackage['must_stop']['actions'],
+  actions: NonNullable<JstackTicketPackage['must_stop']>['actions'],
 ): boolean {
   const normalized = action.toLowerCase()
   for (const entry of actions) {
@@ -1823,7 +1865,8 @@ async function pauseForDecision(
   verifyRecovery?: VerifyRecoveryEvidence,
 ): Promise<Result<ManagedTicketTickResult>> {
   const requestedIsMustStop =
-    requestedAction !== null && isMustStopAction(requestedAction, ticketPackage.must_stop.actions)
+    requestedAction !== null &&
+    isMustStopAction(requestedAction, ticketPackage.must_stop?.actions ?? [])
   const mustStop = status === 'must_stop' || requestedIsMustStop
   const decision = verifyRecovery === undefined ? result.decision : undefined
   const question =
@@ -2158,7 +2201,7 @@ export async function tickManagedTicket(
   if (stageDefinition === undefined)
     return pauseTicketWithError(claim, 'PROTOCOL_ERROR', `固定包缺少阶段 ${stage}`)
   const stageWorker = worker.selectStage?.(stage) ?? worker
-  const plan = toolPlan(loaded.value.toolPolicy, stage, stageDefinition.tool_profile, stageWorker)
+  const plan = toolPlan(loaded.value.toolPolicy, stageDefinition, stageWorker)
   if (!plan.ok) return pauseTicketWithError(claim, 'TOOL_PROFILE_MISSING', plan.error.detail)
 
   const workflowNode = await workflowNodeForTicket(claim.task.id)
@@ -2214,7 +2257,8 @@ export async function tickManagedTicket(
         const action = objectRecord(output?.requested_action)?.action
         return (
           output?.status === 'must_stop' ||
-          (typeof action === 'string' && isMustStopAction(action, ticketPackage.must_stop.actions))
+          (typeof action === 'string' &&
+            isMustStopAction(action, ticketPackage.must_stop?.actions ?? []))
         )
       })
     if (!verifyTwice) {
@@ -2598,9 +2642,7 @@ export async function tickManagedTicket(
       const localChecks = checks.filter((check) => check.kind === 'local')
       if (
         localChecks.length > 0 &&
-        loaded.value.toolPolicy.profiles[stageDefinition.tool_profile]?.capabilities.includes(
-          'bash',
-        ) !== true
+        !stageHasShellCapability(stageDefinition, loaded.value.toolPolicy)
       )
         return failStage(
           claim,
