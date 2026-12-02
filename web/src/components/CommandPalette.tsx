@@ -217,7 +217,7 @@ export function CommandPalette({
     return map
   }, [flatCommands])
 
-  // 按稳定命令 ID 保持高亮，轮询重排时不会跳错选项；仅当原项消失时回退第一条
+  // 按稳定命令 ID 保持高亮：首次打开或查询重排后立即锁定当前高亮命令 ID，仅在该项消失时回退第一条
   const activeIndex = useMemo(() => {
     if (flatCommands.length === 0) return -1
     if (selectedId) {
@@ -228,6 +228,13 @@ export function CommandPalette({
   }, [flatCommands.length, selectedId, commandById])
 
   const activeCommand = activeIndex >= 0 ? (flatCommands[activeIndex] ?? null) : null
+
+  useEffect(() => {
+    if (!open) return
+    if (activeCommand && selectedId !== activeCommand.id) {
+      setSelectedId(activeCommand.id)
+    }
+  }, [open, activeCommand, selectedId])
 
   // 关闭时重置查询与高亮位置
   useEffect(() => {

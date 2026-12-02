@@ -71,11 +71,43 @@ type LoadedWorkspaceDetail =
       readonly data: WorkflowDetailResponse
     }
 
+interface LoadedWorkflowGraphDetail {
+  readonly workflowId: string
+  readonly data: WorkflowDetailResponse
+}
+
 const DEFAULT_PANE_WIDTHS: PaneWidths = { left: 264, right: 364 }
 const LEFT_WIDTH_MIN = 210
 const LEFT_WIDTH_MAX = 380
 const RIGHT_WIDTH_MIN = 300
 const RIGHT_WIDTH_MAX = 520
+const NARROW_DESKTOP_BREAKPOINT = 1120
+const NARROW_LEFT_WIDTH_MIN = 210
+const NARROW_LEFT_WIDTH_MAX = 260
+const NARROW_RIGHT_WIDTH_MIN = 280
+const NARROW_RIGHT_WIDTH_MAX = 360
+
+function getPaneWidthBounds(viewportWidth?: number) {
+  const width =
+    viewportWidth ??
+    (typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+      ? window.innerWidth
+      : 1440)
+  if (width <= NARROW_DESKTOP_BREAKPOINT) {
+    return {
+      leftMin: NARROW_LEFT_WIDTH_MIN,
+      leftMax: NARROW_LEFT_WIDTH_MAX,
+      rightMin: NARROW_RIGHT_WIDTH_MIN,
+      rightMax: NARROW_RIGHT_WIDTH_MAX,
+    }
+  }
+  return {
+    leftMin: LEFT_WIDTH_MIN,
+    leftMax: LEFT_WIDTH_MAX,
+    rightMin: RIGHT_WIDTH_MIN,
+    rightMax: RIGHT_WIDTH_MAX,
+  }
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
@@ -97,7 +129,7 @@ function readStoredPaneWidths(): PaneWidths {
           : DEFAULT_PANE_WIDTHS.left,
       right:
         typeof parsed.right === 'number'
-          ? clamp(parsed.right, RIGHT_WIDTH_MIN, RIGHT_WIDTH_MAX)
+          ? clamp(parsed.right, NARROW_RIGHT_WIDTH_MIN, RIGHT_WIDTH_MAX)
           : DEFAULT_PANE_WIDTHS.right,
     }
   } catch {
@@ -161,21 +193,29 @@ export function App() {
 
   // 工作台详情与工作流图谱详情彻底分离，且工作台详情必须携带 itemKey 校验身份
   const [loadedDetail, setLoadedDetail] = useState<LoadedWorkspaceDetail | null>(null)
-  const [graphWorkflowDetail, setGraphWorkflowDetail] = useState<WorkflowDetailResponse | null>(
+  const [graphWorkflowDetail, setGraphWorkflowDetail] = useState<LoadedWorkflowGraphDetail | null>(
     null,
   )
   const [detailLoading, setDetailLoading] = useState(false)
   const [showTopProgress, setShowTopProgress] = useState(false)
   const [detailError, setDetailError] = useState<{ itemKey: string; message: string } | null>(null)
-  const [workflowGraphError, setWorkflowGraphError] = useState('')
+  const [workflowGraphError, setWorkflowGraphError] = useState<{
+    workflowId: string
+    message: string
+  } | null>(null)
   const [focusRequest, setFocusRequest] = useState<TimelineFocusRequest | null>(null)
+  const [recordsComplete, setRecordsComplete] = useState(false)
 
   const [paneWidths, setPaneWidths] = useState<PaneWidths>(readStoredPaneWidths)
+  const [paneBounds, setPaneBounds] = useState(() => getPaneWidthBounds())
   const [resizingSide, setResizingSide] = useState<'left' | 'right' | null>(null)
   const workspaceRef = useRef<HTMLDivElement | null>(null)
+  const leftSplitterRef = useRef<HTMLHRElement | null>(null)
+  const rightSplitterRef = useRef<HTMLHRElement | null>(null)
   const dragStateRef = useRef<{
     side: 'left' | 'right'
     startX: number
+    lastClientX: number
     startWidth: number
     currentWidths: PaneWidths
     rafId: number | null
@@ -183,12 +223,71 @@ export function App() {
   const paneWidthsRef = useRef<PaneWidths>(paneWidths)
   paneWidthsRef.current = paneWidths
 
+  const recordsSeqRef = useRef(0)
+  const recordsInFlightRef = useRef(false)
+  const focusSeqRef = useRef(0)
   const inFlightDetailKeysRef = useRef<Set<string>>(new Set())
+  const detailSeqByKeyRef = useRef<Map<string, number>>(new Map())
   const inFlightGraphIdsRef = useRef<Set<string>>(new Set())
+  const graphSeqByIdRef = useRef<Map<string, number>>(new Map())
   const activeItemKeyRef = useRef<string | null>(null)
   const selectedWorkflowIdRef = useRef<string | null>(selectedWorkflowId)
   selectedWorkflowIdRef.current = selectedWorkflowId
   const lastItemByRepoRef = useRef<Map<string, string>>(new Map())
+
+  // ─── 跟手分栏拖拽（拖拽期间直接改 CSS 变量 + RAF 合帧，松手才提交 React 状态） ───
+  const persistWidths = useCallback((next: PaneWidths) => {
+    try {
+      localStorage.setItem('keel-pane-widths', JSON.stringify(next))
+    } catch {
+      // 忽略存储异常
+    }
+  }, [])
+
+  const applyCssWidths = useCallback((widths: PaneWidths) => {
+    const el = workspaceRef.current
+    if (!el) return
+    const bounds = getPaneWidthBounds()
+    const nextLeft = clamp(widths.left, bounds.leftMin, bounds.leftMax)
+    const nextRight = clamp(widths.right, bounds.rightMin, bounds.rightMax)
+    el.style.setProperty('--keel-left-w', `${nextLeft}px`)
+    el.style.setProperty('--keel-right-w', `${nextRight}px`)
+    leftSplitterRef.current?.setAttribute('aria-valuenow', String(nextLeft))
+    rightSplitterRef.current?.setAttribute('aria-valuenow', String(nextRight))
+  }, [])
+
+  // 视口宽度跨越 1120px 断点时同步分栏有效上下限与当前渲染/拖拽宽度
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const onResize = () => {
+      const nextBounds = getPaneWidthBounds(window.innerWidth)
+      setPaneBounds(nextBounds)
+      if (dragStateRef.current) {
+        const clamped = {
+          left: clamp(
+            dragStateRef.current.currentWidths.left,
+            nextBounds.leftMin,
+            nextBounds.leftMax,
+          ),
+          right: clamp(
+            dragStateRef.current.currentWidths.right,
+            nextBounds.rightMin,
+            nextBounds.rightMax,
+          ),
+        }
+        dragStateRef.current.currentWidths = clamped
+        dragStateRef.current.startWidth =
+          dragStateRef.current.side === 'left' ? clamped.left : clamped.right
+        dragStateRef.current.startX = dragStateRef.current.lastClientX
+        setPaneWidths(clamped)
+        applyCssWidths(clamped)
+      } else {
+        applyCssWidths(paneWidthsRef.current)
+      }
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [applyCssWidths])
 
   // 同步主题到 DOM；若用户未显式固定，随系统外观自动变化
   useEffect(() => {
@@ -227,9 +326,10 @@ export function App() {
     })
   }, [])
 
-  // 全局 ⌘K / Ctrl+K 搜索快捷键
+  // 全局 ⌘K / Ctrl+K 搜索快捷键（中文输入法组词态不抢键）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.key === 'Process' || e.keyCode === 229) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setSearchOpen((prev) => !prev)
@@ -263,7 +363,7 @@ export function App() {
 
   const projectItems = useMemo(() => activeProject?.items ?? [], [activeProject])
 
-  // 严格只从当前选中项目挑选工作项；空项目绝不回退到其他仓库
+  // 严格只从当前选中项目挑选工作项；空项目绝不回退到其他仓库；未完成全量加载时不把显式深链回退到其他项
   const activeItem = useMemo(() => {
     if (selectedItemId) {
       const foundInProj = projectItems.find((i) => i.id === selectedItemId)
@@ -272,19 +372,30 @@ export function App() {
         const foundAnywhere = items.find((i) => i.id === selectedItemId)
         if (foundAnywhere) return foundAnywhere
       }
+      if (!recordsComplete) return null
     }
     if (activeProject) {
       return projectItems.find(recordNeedsHuman) ?? projectItems[0] ?? null
     }
     return items.find(recordNeedsHuman) ?? items[0] ?? null
-  }, [selectedItemId, selectedRepo, activeProject, projectItems, items])
+  }, [selectedItemId, selectedRepo, activeProject, projectItems, items, recordsComplete])
 
-  // 首次或切项目后锁定默认选中 ID，避免 5 秒轮询时后台其他项状态变化把用户当前阅读项抢走
+  const unresolvedDeepLink = Boolean(
+    !recordsComplete && selectedItemId && activeItem?.id !== selectedItemId,
+  )
+
+  // 首次加载（即使部分接口失败）无显式 #item 时立即锁定首项，避免下轮被待人工项抢走；
+  // 显式深链 #item=xxx 仅在最近一次同步双接口都成功确认其确实不存在时才回退并改写选中项
   useEffect(() => {
-    if (!selectedItemId && activeItem) {
+    if (!activeItem) return
+    if (!selectedItemId) {
+      setSelectedItemId(activeItem.id)
+      return
+    }
+    if (recordsComplete && selectedItemId !== activeItem.id) {
       setSelectedItemId(activeItem.id)
     }
-  }, [selectedItemId, activeItem])
+  }, [recordsComplete, selectedItemId, activeItem])
 
   const activeItemKey = activeItem ? workItemKey(activeItem) : null
   activeItemKeyRef.current = activeItemKey
@@ -301,56 +412,79 @@ export function App() {
   const activeItemByKeyRef = useRef(activeItemByKey)
   activeItemByKeyRef.current = activeItemByKey
 
-  // 记录每个仓库最后查看的工作项，并在切换工作项时清除未消费的跳转请求
+  // 记录每个仓库最后查看的工作项（部分同步期间不拿临时回退项覆盖记录）
   useEffect(() => {
-    if (activeItem?.repo) {
+    if (activeItem?.repo && !unresolvedDeepLink) {
       lastItemByRepoRef.current.set(activeItem.repo, activeItem.id)
     }
-  }, [activeItem?.repo, activeItem?.id])
+  }, [activeItem?.repo, activeItem?.id, unresolvedDeepLink])
 
-  // 同步 URL Hash
+  // 同步 URL Hash（存在未决深链时保留原 item 与已解析的 repo，同时让 mode 与 workflow 跟随用户切换）
   useEffect(() => {
     const params = new URLSearchParams()
     params.set('mode', viewMode)
-    if (activeProject) params.set('repo', activeProject.repo)
-    if (activeItem) params.set('item', activeItem.id)
+    const currentHashRepo = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('repo')
+    const hashRepo = unresolvedDeepLink ? (selectedRepo ?? currentHashRepo) : activeProject?.repo
+    if (hashRepo) params.set('repo', hashRepo)
+    const hashItemId = unresolvedDeepLink ? selectedItemId : activeItem?.id
+    if (hashItemId) params.set('item', hashItemId)
     if (viewMode === 'workflow' && selectedWorkflowId) params.set('workflow', selectedWorkflowId)
     const nextHash = `#${params.toString()}`
     if (window.location.hash !== nextHash) {
       window.history.replaceState(null, '', nextHash)
     }
-  }, [viewMode, activeProject, activeItem, selectedWorkflowId])
+  }, [
+    unresolvedDeepLink,
+    selectedRepo,
+    selectedItemId,
+    viewMode,
+    activeProject,
+    activeItem,
+    selectedWorkflowId,
+  ])
 
   const loadRecords = useCallback(async (silent = false) => {
+    if (silent && recordsInFlightRef.current) return
+    const nextSeq = recordsSeqRef.current + 1
+    recordsSeqRef.current = nextSeq
+    recordsInFlightRef.current = true
     if (!silent) setSyncing(true)
-    const [tasksRes, workflowsRes] = await Promise.allSettled([
-      fetchJSON<{ tasks: LegacyTaskRow[]; repos?: RepoRecord[] }>('/api/tasks'),
-      fetchJSON<{ workflows: WorkflowRecord[] }>('/api/workflows'),
-    ])
+    try {
+      const [tasksRes, workflowsRes] = await Promise.allSettled([
+        fetchJSON<{ tasks: LegacyTaskRow[]; repos?: RepoRecord[] }>('/api/tasks'),
+        fetchJSON<{ workflows: WorkflowRecord[] }>('/api/workflows'),
+      ])
+      if (recordsSeqRef.current !== nextSeq) return
 
-    let hasErr = false
-    if (tasksRes.status === 'fulfilled') {
-      setTasks(tasksRes.value.tasks ?? [])
-      setRepos(tasksRes.value.repos ?? [])
-      setTasksError('')
-    } else {
-      hasErr = true
-      setTasksError(tasksRes.reason instanceof Error ? tasksRes.reason.message : '无法加载任务')
+      let hasErr = false
+      if (tasksRes.status === 'fulfilled') {
+        setTasks(tasksRes.value.tasks ?? [])
+        setRepos(tasksRes.value.repos ?? [])
+        setTasksError('')
+      } else {
+        hasErr = true
+        setTasksError(tasksRes.reason instanceof Error ? tasksRes.reason.message : '无法加载任务')
+      }
+
+      if (workflowsRes.status === 'fulfilled') {
+        setWorkflows(workflowsRes.value.workflows ?? [])
+        setWorkflowsError('')
+      } else {
+        hasErr = true
+        setWorkflowsError(
+          workflowsRes.reason instanceof Error ? workflowsRes.reason.message : '无法加载工作流',
+        )
+      }
+
+      const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+      setLastSyncText(hasErr ? `部分同步 · ${nowClock}` : `已同步 · ${nowClock}`)
+      setRecordsComplete(tasksRes.status === 'fulfilled' && workflowsRes.status === 'fulfilled')
+    } finally {
+      if (recordsSeqRef.current === nextSeq) {
+        recordsInFlightRef.current = false
+        setSyncing(false)
+      }
     }
-
-    if (workflowsRes.status === 'fulfilled') {
-      setWorkflows(workflowsRes.value.workflows ?? [])
-      setWorkflowsError('')
-    } else {
-      hasErr = true
-      setWorkflowsError(
-        workflowsRes.reason instanceof Error ? workflowsRes.reason.message : '无法加载工作流',
-      )
-    }
-
-    const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-    setLastSyncText(hasErr ? `部分同步 · ${nowClock}` : `已同步 · ${nowClock}`)
-    setSyncing(false)
   }, [])
 
   const loadStats = useCallback(async () => {
@@ -375,15 +509,21 @@ export function App() {
     // 同一个目标已在请求中时，跳过重复静默轮询，避免慢响应（>5s）被覆盖或打断
     if (silent && inFlightDetailKeysRef.current.has(targetKey)) return
 
+    const nextSeq = (detailSeqByKeyRef.current.get(targetKey) ?? 0) + 1
+    detailSeqByKeyRef.current.set(targetKey, nextSeq)
     inFlightDetailKeysRef.current.add(targetKey)
     if (!silent) setDetailLoading(true)
     setDetailError((prev) => (prev?.itemKey === targetKey ? null : prev))
+
+    const isLatestForTarget = () =>
+      activeItemKeyRef.current === targetKey && detailSeqByKeyRef.current.get(targetKey) === nextSeq
+
     try {
       if (item.item_type === 'ticket' && item.ticket_task_id) {
         const data = await fetchJSON<TicketDetailResponse>(
           `/api/tickets/${encodeURIComponent(item.ticket_task_id)}`,
         )
-        if (activeItemKeyRef.current !== targetKey) return
+        if (!isLatestForTarget()) return
         setLoadedDetail({
           itemKey: targetKey,
           targetId: data.ticket.id,
@@ -395,7 +535,7 @@ export function App() {
         const data = await fetchJSON<LegacyTaskDetailResponse>(
           `/api/tasks/${encodeURIComponent(item.id)}`,
         )
-        if (activeItemKeyRef.current !== targetKey) return
+        if (!isLatestForTarget()) return
         setLoadedDetail({
           itemKey: targetKey,
           targetId: data.task.id,
@@ -407,7 +547,7 @@ export function App() {
         const data = await fetchJSON<WorkflowDetailResponse>(
           `/api/workflows/${encodeURIComponent(item.workflow_id)}`,
         )
-        if (activeItemKeyRef.current !== targetKey) return
+        if (!isLatestForTarget()) return
         setLoadedDetail({
           itemKey: targetKey,
           targetId: data.workflow.id,
@@ -417,16 +557,18 @@ export function App() {
         setDetailError(null)
       }
     } catch (err) {
-      if (activeItemKeyRef.current !== targetKey) return
+      if (!isLatestForTarget()) return
       setDetailError({
         itemKey: targetKey,
         message: err instanceof Error ? err.message : '加载详情失败',
       })
     } finally {
-      inFlightDetailKeysRef.current.delete(targetKey)
-      if (activeItemKeyRef.current === targetKey) {
-        setDetailLoading(false)
-        setShowTopProgress(false)
+      if (detailSeqByKeyRef.current.get(targetKey) === nextSeq) {
+        inFlightDetailKeysRef.current.delete(targetKey)
+        if (activeItemKeyRef.current === targetKey) {
+          setDetailLoading(false)
+          setShowTopProgress(false)
+        }
       }
     }
   }, [])
@@ -444,23 +586,36 @@ export function App() {
   const loadWorkflowGraphDetail = useCallback(async (workflowId: string | null, silent = false) => {
     if (!workflowId) {
       setGraphWorkflowDetail(null)
-      setWorkflowGraphError('')
+      setWorkflowGraphError(null)
       return
     }
     if (silent && inFlightGraphIdsRef.current.has(workflowId)) return
+    const nextSeq = (graphSeqByIdRef.current.get(workflowId) ?? 0) + 1
+    graphSeqByIdRef.current.set(workflowId, nextSeq)
     inFlightGraphIdsRef.current.add(workflowId)
+    setWorkflowGraphError((prev) => (prev?.workflowId === workflowId ? null : prev))
+
+    const isLatestForWorkflow = () =>
+      selectedWorkflowIdRef.current === workflowId &&
+      graphSeqByIdRef.current.get(workflowId) === nextSeq
+
     try {
       const data = await fetchJSON<WorkflowDetailResponse>(
         `/api/workflows/${encodeURIComponent(workflowId)}`,
       )
-      if (selectedWorkflowIdRef.current !== workflowId) return
-      setGraphWorkflowDetail(data)
-      setWorkflowGraphError('')
+      if (!isLatestForWorkflow()) return
+      setGraphWorkflowDetail({ workflowId, data })
+      setWorkflowGraphError(null)
     } catch (err) {
-      if (selectedWorkflowIdRef.current !== workflowId) return
-      setWorkflowGraphError(err instanceof Error ? err.message : '加载工作流失败')
+      if (!isLatestForWorkflow()) return
+      setWorkflowGraphError({
+        workflowId,
+        message: err instanceof Error ? err.message : '加载工作流失败',
+      })
     } finally {
-      inFlightGraphIdsRef.current.delete(workflowId)
+      if (graphSeqByIdRef.current.get(workflowId) === nextSeq) {
+        inFlightGraphIdsRef.current.delete(workflowId)
+      }
     }
   }, [])
 
@@ -472,28 +627,29 @@ export function App() {
     void loadRecords(false)
   }, [loadRecords])
 
-  // 选中项或视图切换时加载详情（使用稳定的 activeItemKey，避免 5s 轮询触发重复加载）
+  // 选中项或视图切换时按需加载详情：各视图依赖隔离，避免无关 workflow 轮询重排打断工作台慢详情加载
   const firstWorkflowId = workflows[0]?.id ?? null
   useEffect(() => {
-    if (viewMode === 'workspace') {
-      const target = activeItemKey ? (activeItemByKeyRef.current.get(activeItemKey) ?? null) : null
-      void loadActiveDetail(target, false)
-    } else if (viewMode === 'overview') {
-      void loadStats()
-    } else if (viewMode === 'workflow') {
-      const wfId = selectedWorkflowId ?? firstWorkflowId
-      if (wfId && wfId !== selectedWorkflowId) setSelectedWorkflowId(wfId)
-      void loadWorkflowGraphDetail(wfId, false)
+    if (viewMode !== 'workspace') return
+    const target = activeItemKey ? (activeItemByKeyRef.current.get(activeItemKey) ?? null) : null
+    void loadActiveDetail(target, false)
+  }, [viewMode, activeItemKey, loadActiveDetail])
+
+  useEffect(() => {
+    if (viewMode !== 'overview') return
+    void loadStats()
+  }, [viewMode, loadStats])
+
+  useEffect(() => {
+    if (viewMode === 'workflow' && !selectedWorkflowId && firstWorkflowId) {
+      setSelectedWorkflowId(firstWorkflowId)
     }
-  }, [
-    viewMode,
-    activeItemKey,
-    selectedWorkflowId,
-    firstWorkflowId,
-    loadActiveDetail,
-    loadStats,
-    loadWorkflowGraphDetail,
-  ])
+  }, [viewMode, selectedWorkflowId, firstWorkflowId])
+
+  useEffect(() => {
+    if (viewMode !== 'workflow') return
+    void loadWorkflowGraphDetail(selectedWorkflowId, false)
+  }, [viewMode, selectedWorkflowId, loadWorkflowGraphDetail])
 
   // 5 秒静默轮询
   useEffect(() => {
@@ -537,6 +693,18 @@ export function App() {
 
   const activeDetailError =
     detailError && activeItemKey && detailError.itemKey === activeItemKey ? detailError.message : ''
+
+  const matchedGraphDetail =
+    graphWorkflowDetail &&
+    selectedWorkflowId &&
+    graphWorkflowDetail.workflowId === selectedWorkflowId
+      ? graphWorkflowDetail.data
+      : null
+
+  const activeWorkflowGraphError =
+    workflowGraphError && selectedWorkflowId && workflowGraphError.workflowId === selectedWorkflowId
+      ? workflowGraphError.message
+      : ''
 
   const handleChangeViewMode = useCallback((mode: ViewMode) => {
     if (mode === 'workflow' && activeItemRef.current?.workflow_id) {
@@ -596,33 +764,36 @@ export function App() {
   }
 
   const handleFocusTimelineEvent = useCallback((eventId: string) => {
-    setFocusRequest((prev) => ({ eventId, seq: (prev?.seq ?? 0) + 1 }))
+    focusSeqRef.current += 1
+    setFocusRequest({ eventId, seq: focusSeqRef.current })
   }, [])
 
-  // ─── 跟手分栏拖拽（拖拽期间直接改 CSS 变量 + RAF 合帧，松手才提交 React 状态） ───
-  const persistWidths = useCallback((next: PaneWidths) => {
-    try {
-      localStorage.setItem('keel-pane-widths', JSON.stringify(next))
-    } catch {
-      // 忽略存储异常
-    }
-  }, [])
-
-  const applyCssWidths = useCallback((widths: PaneWidths) => {
-    const el = workspaceRef.current
-    if (!el) return
-    el.style.setProperty('--keel-left-w', `${widths.left}px`)
-    el.style.setProperty('--keel-right-w', `${widths.right}px`)
+  const handleFocusConsumed = useCallback((seq: number) => {
+    setFocusRequest((prev) => (prev && prev.seq === seq ? null : prev))
   }, [])
 
   const startResize = (side: 'left' | 'right', e: ReactPointerEvent<HTMLHRElement>) => {
     e.preventDefault()
     e.currentTarget.setPointerCapture?.(e.pointerId)
+    const bounds = getPaneWidthBounds()
+    const selector = side === 'left' ? '.keel-col-left' : '.keel-col-right'
+    const measuredWidth =
+      workspaceRef.current?.querySelector(selector)?.getBoundingClientRect().width ?? 0
+    const startWidth =
+      measuredWidth > 0
+        ? Math.round(measuredWidth)
+        : side === 'left'
+          ? clamp(paneWidthsRef.current.left, bounds.leftMin, bounds.leftMax)
+          : clamp(paneWidthsRef.current.right, bounds.rightMin, bounds.rightMax)
     dragStateRef.current = {
       side,
       startX: e.clientX,
-      startWidth: side === 'left' ? paneWidthsRef.current.left : paneWidthsRef.current.right,
-      currentWidths: { ...paneWidthsRef.current },
+      lastClientX: e.clientX,
+      startWidth,
+      currentWidths: {
+        ...paneWidthsRef.current,
+        [side]: startWidth,
+      },
       rafId: null,
     }
     setResizingSide(side)
@@ -631,16 +802,18 @@ export function App() {
   const moveResize = (e: ReactPointerEvent<HTMLHRElement>) => {
     const drag = dragStateRef.current
     if (!drag) return
+    drag.lastClientX = e.clientX
+    const bounds = getPaneWidthBounds()
     const dx = e.clientX - drag.startX
     if (drag.side === 'left') {
       drag.currentWidths = {
         ...drag.currentWidths,
-        left: clamp(drag.startWidth + dx, LEFT_WIDTH_MIN, LEFT_WIDTH_MAX),
+        left: clamp(drag.startWidth + dx, bounds.leftMin, bounds.leftMax),
       }
     } else {
       drag.currentWidths = {
         ...drag.currentWidths,
-        right: clamp(drag.startWidth - dx, RIGHT_WIDTH_MIN, RIGHT_WIDTH_MAX),
+        right: clamp(drag.startWidth - dx, bounds.rightMin, bounds.rightMax),
       }
     }
     if (drag.rafId === null) {
@@ -668,9 +841,13 @@ export function App() {
   }
 
   const resetPaneWidth = (side: 'left' | 'right') => {
+    const bounds = getPaneWidthBounds()
     const next = {
       ...paneWidthsRef.current,
-      [side]: DEFAULT_PANE_WIDTHS[side],
+      [side]:
+        side === 'left'
+          ? clamp(DEFAULT_PANE_WIDTHS.left, bounds.leftMin, bounds.leftMax)
+          : clamp(DEFAULT_PANE_WIDTHS.right, bounds.rightMin, bounds.rightMax),
     }
     applyCssWidths(next)
     setPaneWidths(next)
@@ -686,21 +863,34 @@ export function App() {
     }
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
     e.preventDefault()
+    const bounds = getPaneWidthBounds()
+    const selector = side === 'left' ? '.keel-col-left' : '.keel-col-right'
+    const measuredWidth =
+      workspaceRef.current?.querySelector(selector)?.getBoundingClientRect().width ?? 0
+    const baseWidth =
+      measuredWidth > 0
+        ? Math.round(measuredWidth)
+        : side === 'left'
+          ? clamp(paneWidthsRef.current.left, bounds.leftMin, bounds.leftMax)
+          : clamp(paneWidthsRef.current.right, bounds.rightMin, bounds.rightMax)
     const delta = e.key === 'ArrowRight' ? step : -step
     const next =
       side === 'left'
         ? {
             ...paneWidthsRef.current,
-            left: clamp(paneWidthsRef.current.left + delta, LEFT_WIDTH_MIN, LEFT_WIDTH_MAX),
+            left: clamp(baseWidth + delta, bounds.leftMin, bounds.leftMax),
           }
         : {
             ...paneWidthsRef.current,
-            right: clamp(paneWidthsRef.current.right - delta, RIGHT_WIDTH_MIN, RIGHT_WIDTH_MAX),
+            right: clamp(baseWidth - delta, bounds.rightMin, bounds.rightMax),
           }
     applyCssWidths(next)
     setPaneWidths(next)
     persistWidths(next)
   }
+
+  const effectiveLeftWidth = clamp(paneWidths.left, paneBounds.leftMin, paneBounds.leftMax)
+  const effectiveRightWidth = clamp(paneWidths.right, paneBounds.rightMin, paneBounds.rightMax)
 
   const syncStatus: 'ok' | 'partial' | 'error' | 'loading' = syncing
     ? 'loading'
@@ -711,8 +901,8 @@ export function App() {
         : 'ok'
 
   const workspaceStyle = {
-    '--keel-left-w': `${paneWidths.left}px`,
-    '--keel-right-w': `${paneWidths.right}px`,
+    '--keel-left-w': `${effectiveLeftWidth}px`,
+    '--keel-right-w': `${effectiveRightWidth}px`,
   } as CSSProperties
 
   return (
@@ -787,9 +977,9 @@ export function App() {
           <WorkflowView
             workflows={workflows}
             selectedWorkflowId={selectedWorkflowId}
-            detail={graphWorkflowDetail}
+            detail={matchedGraphDetail}
             meta={meta}
-            error={workflowsError || workflowGraphError}
+            error={workflowsError || activeWorkflowGraphError}
             onSelectWorkflow={(id) => setSelectedWorkflowId(id)}
             onOpenTicket={(tid) => handleJumpToTaskId(tid)}
           />
@@ -814,12 +1004,13 @@ export function App() {
             />
 
             <hr
+              ref={leftSplitterRef}
               aria-orientation="vertical"
               tabIndex={0}
               aria-label="调整左侧项目栏宽度（双击恢复默认）"
-              aria-valuemin={LEFT_WIDTH_MIN}
-              aria-valuemax={LEFT_WIDTH_MAX}
-              aria-valuenow={paneWidths.left}
+              aria-valuemin={paneBounds.leftMin}
+              aria-valuemax={paneBounds.leftMax}
+              aria-valuenow={effectiveLeftWidth}
               className={`keel-splitter keel-splitter-left${resizingSide === 'left' ? ' active' : ''}`}
               onPointerDown={(e) => startResize('left', e)}
               onPointerMove={moveResize}
@@ -829,7 +1020,30 @@ export function App() {
               onKeyDown={(e) => handleSplitterKey('left', e)}
             />
 
-            {!activeItem ? (
+            {unresolvedDeepLink ? (
+              syncing ? (
+                <main
+                  className="keel-col-center"
+                  aria-label="正在定位目标工作项"
+                  style={{ gridColumn: '3 / span 3' }}
+                >
+                  <div className="keel-skeleton-wrap">
+                    <Skeleton active title={{ width: '48%' }} paragraph={{ rows: 2 }} />
+                    <Skeleton.Input active block style={{ height: 38 }} />
+                    <Skeleton active title={{ width: '32%' }} paragraph={{ rows: 4 }} />
+                  </div>
+                </main>
+              ) : (
+                <main className="keel-col-center" style={{ gridColumn: '3 / span 3' }}>
+                  <Alert
+                    type="warning"
+                    showIcon
+                    title="目标工作项暂不可用"
+                    description="部分列表同步失败，已保留当前链接且不回退到其他工作项；刷新恢复后将自动打开目标。"
+                  />
+                </main>
+              )
+            ) : !activeItem ? (
               <main
                 className="keel-col-center"
                 style={{ display: 'grid', placeItems: 'center', gridColumn: '3 / span 3' }}
@@ -854,15 +1068,20 @@ export function App() {
               </main>
             ) : (
               <>
-                <CenterTimeline model={detailModel} focusRequest={focusRequest} />
+                <CenterTimeline
+                  model={detailModel}
+                  focusRequest={focusRequest}
+                  onFocusConsumed={handleFocusConsumed}
+                />
 
                 <hr
+                  ref={rightSplitterRef}
                   aria-orientation="vertical"
                   tabIndex={0}
                   aria-label="调整右侧检查器宽度（双击恢复默认）"
-                  aria-valuemin={RIGHT_WIDTH_MIN}
-                  aria-valuemax={RIGHT_WIDTH_MAX}
-                  aria-valuenow={paneWidths.right}
+                  aria-valuemin={paneBounds.rightMin}
+                  aria-valuemax={paneBounds.rightMax}
+                  aria-valuenow={effectiveRightWidth}
                   className={`keel-splitter keel-splitter-right${
                     resizingSide === 'right' ? ' active' : ''
                   }`}

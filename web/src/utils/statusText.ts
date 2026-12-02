@@ -30,6 +30,7 @@ const LEGACY_STATUS_LABELS: Readonly<Record<string, string>> = {
   'S-HUMAN_REVIEW': '待你处理',
   'S-QA': '进行中',
   'S-REVIEW': '进行中',
+  'S-PR_OPEN': 'PR 待合并',
   'S-PAUSED': '已暂停',
   'S-DONE': '已完成',
   'S-FAILED': '已失败',
@@ -64,21 +65,14 @@ export function statusToneOf(
     readonly controlMode?: string | null
   },
 ): StatusTone {
-  if (opts?.needsHuman) return 'waiting'
-  if (opts?.controlMode === 'paused') return 'paused'
   const key = status.trim()
-  if (opts?.decisionStatus === 'PROCESSING' && key === 'WAITING_HUMAN') return 'running'
-  if (key === 'PAUSED' || key === 'S-PAUSED' || key === 'CANCELLED' || key === 'S-ABANDONED') {
-    return key === 'CANCELLED' || key === 'S-ABANDONED' ? 'failed' : 'paused'
-  }
-  if (key === 'WAITING_HUMAN' || key === 'S-HUMAN_REVIEW' || key === 'S-NEED_CLARIFICATION') {
-    return 'waiting'
-  }
   if (
     key === 'FAILED' ||
     key === 'PR_CHECKS_FAILED' ||
+    key === 'CANCELLED' ||
     key === 'S-FAILED' ||
-    key === 'S-REJECTED'
+    key === 'S-REJECTED' ||
+    key === 'S-ABANDONED'
   ) {
     return 'failed'
   }
@@ -90,6 +84,20 @@ export function statusToneOf(
     key === 'S-DONE'
   ) {
     return 'done'
+  }
+  if (opts?.needsHuman) return 'waiting'
+  if (opts?.controlMode === 'paused') return 'paused'
+  if (opts?.decisionStatus === 'PROCESSING' && key === 'WAITING_HUMAN') return 'running'
+  if (key === 'PAUSED' || key === 'S-PAUSED') {
+    return 'paused'
+  }
+  if (
+    key === 'WAITING_HUMAN' ||
+    key === 'S-HUMAN_REVIEW' ||
+    key === 'S-NEED_CLARIFICATION' ||
+    key === 'S-PR_OPEN'
+  ) {
+    return 'waiting'
   }
   if (key === 'PENDING' || key === 'READY' || key === 'WAITING_GATEWAY') {
     return 'neutral'

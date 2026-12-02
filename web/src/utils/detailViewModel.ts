@@ -22,7 +22,12 @@ import {
   shortSha,
 } from './format.js'
 import { receiptFromStage, type StageReceipt } from './stageReceipt.js'
-import { humanizeStatusPrefix, humanStatusLabel, statusToneOf } from './statusText.js'
+import {
+  humanizeStatusPrefix,
+  humanStatusLabel,
+  type StatusTone,
+  statusToneOf,
+} from './statusText.js'
 import type { TimelineCheck, TimelineFact, TimelineTechnicalField } from './timelineFacts.js'
 import { enrichTimelineDetails, mergeAttemptStarts } from './timelineFacts.js'
 
@@ -300,7 +305,7 @@ export interface NextStepModel {
 
 export interface InspectorModel {
   readonly headerTitle: string
-  readonly bannerTone: 'running' | 'waiting' | 'paused' | 'done' | 'failed'
+  readonly bannerTone: StatusTone
   readonly bannerTitle: string
   readonly currentActionText: string
   readonly nextStep: NextStepModel
@@ -328,7 +333,7 @@ export interface WorkspaceDetailModel {
   readonly title: string
   readonly subtitle: string
   readonly statusLabel: string
-  readonly statusTone: 'running' | 'waiting' | 'paused' | 'done' | 'failed'
+  readonly statusTone: StatusTone
   readonly phaseLabel: string | null
   readonly attemptLabel: string | null
   readonly reworkLabel: string | null
@@ -832,26 +837,14 @@ export function buildTicketViewModel(
   const attemptLabel = `第 ${ticket.attempts} 次尝试（上限 ${ticket.max_attempts}）`
   const reworkLabel = `返工 ${ticket.rework_count} 次`
 
-  let bannerTone: InspectorModel['bannerTone'] = 'waiting'
-  let bannerTitle = statusLabel
-  const mappedTone = statusToneOf(ticket.status, {
+  const bannerTone: StatusTone = statusToneOf(ticket.status, {
     needsHuman: ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'WAITING_HUMAN',
     decisionStatus: activeDecision?.status ?? null,
   })
-  if (mappedTone === 'done') {
-    bannerTone = 'done'
-  } else if (mappedTone === 'failed') {
-    bannerTone = 'failed'
-  } else if (mappedTone === 'waiting') {
-    bannerTone = 'waiting'
-  } else if (mappedTone === 'paused') {
-    bannerTone = 'paused'
-  } else if (mappedTone === 'running') {
-    bannerTone = 'running'
-    if (ticket.status === 'RUNNING' && liveness.tone === 'stuck') {
-      bannerTitle = `进行中 · ${liveness.label}`
-    }
-  }
+  const bannerTitle =
+    ticket.status === 'RUNNING' && liveness.tone === 'stuck'
+      ? `进行中 · ${liveness.label}`
+      : statusLabel
 
   const latestToolEv = [...groupedTimeline].reverse().find((t) => t.isToolEvent)
   const candidateCommit =
@@ -1288,19 +1281,15 @@ export function buildLegacyTaskViewModel(
     task.control_mode === 'human' ? '人工接管' : task.control_mode === 'paused' ? '已暂停' : '自动'
   }`
 
-  let bannerTone: InspectorModel['bannerTone'] = 'waiting'
+  const baseTone: StatusTone = statusToneOf(task.status, {
+    needsHuman: isGate,
+    controlMode: task.control_mode ?? null,
+  })
+  let bannerTone: StatusTone = baseTone
   let bannerTitle = statusLabel
-  if (task.status === 'S-DONE') {
-    bannerTone = 'done'
-  } else if (isBad) {
-    bannerTone = 'failed'
-  } else if (latestRun?.status === 'RUNNING' && liveness) {
+  if (latestRun?.status === 'RUNNING' && liveness && !isBad && task.control_mode !== 'paused') {
     bannerTone = liveness.tone === 'stuck' ? 'failed' : 'running'
     bannerTitle = liveness.tone === 'stuck' ? `进行中 · ${liveness.label}` : '进行中'
-  } else if (task.control_mode === 'paused') {
-    bannerTone = 'paused'
-  } else if (isGate) {
-    bannerTone = 'waiting'
   }
 
   const latestArtifactByKey = new Map<string, LegacyArtifactRecord>()
@@ -1549,18 +1538,16 @@ export function buildWorkflowFallbackViewModel(
     rawType: String(n.ticket_status ?? n.status ?? 'PENDING'),
   }))
 
+  const wfTone: StatusTone = statusToneOf(wf.status, {
+    needsHuman: Number(wf.waiting_human ?? 0) > 0,
+  })
+
   return {
     kind: 'workflow',
     title,
     subtitle: wf.baseline_commit ? `基线 ${shortSha(wf.baseline_commit)}` : '托管工作流',
     statusLabel,
-    statusTone: isDone
-      ? 'done'
-      : isBad
-        ? 'failed'
-        : wf.status === 'RUNNING'
-          ? 'running'
-          : 'waiting',
+    statusTone: wfTone,
     phaseLabel: isDone ? '流程已完成' : isBad ? '流程已终止' : '当前阶段：工作流调度',
     attemptLabel: wf.run_count ? `共 ${wf.run_count} 轮执行` : null,
     reworkLabel: null,
@@ -1574,13 +1561,7 @@ export function buildWorkflowFallbackViewModel(
     artifacts: [],
     inspector: {
       headerTitle: isBad ? '进展与下一步' : '工作流 · 调度状态',
-      bannerTone: isDone
-        ? 'done'
-        : isBad
-          ? 'failed'
-          : wf.status === 'RUNNING'
-            ? 'running'
-            : 'waiting',
+      bannerTone: wfTone,
       bannerTitle: statusLabel,
       currentActionText:
         (wf.last_error ? humanizeStatusPrefix(wf.last_error) : null) ??

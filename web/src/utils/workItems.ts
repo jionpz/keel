@@ -249,7 +249,9 @@ export function projectGroupOf(item: WorkItem, meta?: ConsoleMeta | null): Proje
 }
 
 export function statusDisplayLabel(item: WorkItem, meta?: ConsoleMeta | null): string {
-  if (item.item_type === 'task' && item.control_mode === 'paused') return '已暂停'
+  if (item.item_type === 'task' && item.control_mode === 'paused' && !isTerminalWorkItem(item)) {
+    return '已暂停'
+  }
   return humanStatusLabel(item.status, meta)
 }
 

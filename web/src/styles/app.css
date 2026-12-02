@@ -415,11 +415,11 @@ body {
   flex: 1 1 auto;
   display: grid;
   grid-template-columns:
-    var(--keel-left-w, 264px)
+    clamp(210px, var(--keel-left-w, 264px), 380px)
     1px
     minmax(0, 1fr)
     1px
-    var(--keel-right-w, 364px);
+    clamp(300px, var(--keel-right-w, 364px), 520px);
   min-height: 0;
   overflow: hidden;
   background: var(--keel-surface);
@@ -1796,7 +1796,8 @@ body {
   color: var(--keel-red);
 }
 
-.keel-live-banner.paused {
+.keel-live-banner.paused,
+.keel-live-banner.neutral {
   border-color: var(--keel-border);
   background: var(--keel-surface-subtle);
   color: var(--keel-ink-2);

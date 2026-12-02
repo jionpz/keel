@@ -28,6 +28,7 @@ export interface TimelineFocusRequest {
 interface CenterTimelineProps {
   readonly model: WorkspaceDetailModel
   readonly focusRequest?: TimelineFocusRequest | null
+  readonly onFocusConsumed?: (seq: number) => void
 }
 
 type TimelineMode = 'stages' | 'events' | 'tools'
@@ -151,7 +152,11 @@ function TimelineStageCard({
   )
 }
 
-export function CenterTimeline({ model, focusRequest = null }: CenterTimelineProps) {
+export function CenterTimeline({
+  model,
+  focusRequest = null,
+  onFocusConsumed,
+}: CenterTimelineProps) {
   const [mode, setMode] = useState<TimelineMode>('stages')
   const [showProgress, setShowProgress] = useState(false)
   const [expandedStages, setExpandedStages] = useState<ReadonlySet<string>>(new Set())
@@ -159,6 +164,7 @@ export function CenterTimeline({ model, focusRequest = null }: CenterTimelinePro
   const [highlightedStageKey, setHighlightedStageKey] = useState<string | null>(null)
   const reducedMotion = usePrefersReducedMotion()
   const pulseTimerRef = useRef<number | null>(null)
+  const scrollRafRef = useRef<number | null>(null)
   const lastHandledFocusSeqRef = useRef<number>(0)
   const modeRef = useRef<TimelineMode>(mode)
   modeRef.current = mode
@@ -186,6 +192,7 @@ export function CenterTimeline({ model, focusRequest = null }: CenterTimelinePro
   useEffect(() => {
     return () => {
       if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current)
+      if (scrollRafRef.current !== null) window.cancelAnimationFrame(scrollRafRef.current)
     }
   }, [])
 
@@ -221,17 +228,19 @@ export function CenterTimeline({ model, focusRequest = null }: CenterTimelinePro
     }
 
     setHighlightedEventId(target.id)
+    onFocusConsumed?.(focusRequest.seq)
     if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current)
     pulseTimerRef.current = window.setTimeout(() => {
       setHighlightedEventId(null)
     }, 1050)
 
-    const raf = window.requestAnimationFrame(() => {
+    if (scrollRafRef.current !== null) window.cancelAnimationFrame(scrollRafRef.current)
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null
       const el = document.getElementById(`timeline-${target.id}`)
       el?.scrollIntoView?.({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' })
     })
-    return () => window.cancelAnimationFrame(raf)
-  }, [focusRequest, model.timeline, reducedMotion])
+  }, [focusRequest, model.timeline, reducedMotion, onFocusConsumed])
 
   const toggleStage = (stageId: string) => {
     setExpandedStages((previous) => {
