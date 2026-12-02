@@ -5,6 +5,10 @@ import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
 import type { Stage } from '../shared/ids.js'
 
+export const STAGE_NEEDS = ['read', 'edit', 'shell', 'network'] as const
+
+export type StageNeed = (typeof STAGE_NEEDS)[number]
+
 export const TOOL_CAPABILITIES = [
   'read',
   'grep',
@@ -104,6 +108,36 @@ const OMP_TOOL_MAPPING: Readonly<Record<string, HarnessToolMapping>> = {
   bash: { native: ['bash'] },
   delegate: { native: ['task'] },
   web_search: { native: ['web_search'] },
+}
+
+export const BUILTIN_HARNESS_TOOL_MAPPINGS: Readonly<
+  Record<string, Readonly<Record<string, HarnessToolMapping>>>
+> = {
+  omp: OMP_TOOL_MAPPING,
+  pi: {
+    read: { native: ['read'] },
+    grep: { native: ['grep'], fallback: 'bash' },
+    find: { native: ['find'], fallback: 'bash' },
+    ls: { native: ['ls'], fallback: 'bash' },
+    edit: { native: ['edit'] },
+    write: { native: ['write'] },
+    bash: { native: ['bash'] },
+    delegate: { native: ['Agent'], extension: true },
+    web_search: { native: ['web_search'], extension: true },
+    web_fetch: { native: ['fetch_content'], extension: true },
+  },
+  'claude-code': {
+    read: { native: ['Read'] },
+    grep: { native: ['Grep'], fallback: 'Bash' },
+    find: { native: ['Glob'], fallback: 'Bash' },
+    ls: { native: ['LS'], fallback: 'Bash' },
+    edit: { native: ['Edit'] },
+    write: { native: ['Write'] },
+    bash: { native: ['Bash'] },
+    delegate: { native: ['Task', 'Agent'] },
+    web_search: { native: ['WebSearch'] },
+    web_fetch: { native: ['WebFetch'] },
+  },
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -385,57 +419,92 @@ function profileFor(
 }
 
 function harnessMapping(
-  policy: ToolPolicyDocument,
+  policy: ToolPolicyDocument | null | undefined,
   harness: string,
 ): Result<Readonly<Record<string, HarnessToolMapping>>> {
-  const mapped = policy.harnesses[harness]
+  const mapped = policy?.harnesses[harness]
   if (mapped !== undefined) return ok(mapped)
-  if (harness === 'omp') return ok(OMP_TOOL_MAPPING)
+  const builtin = BUILTIN_HARNESS_TOOL_MAPPINGS[harness]
+  if (builtin !== undefined) return ok(builtin)
   return err(makeError('CAPABILITY_UNSUPPORTED', `工具策略没有 harness 映射：${harness}`))
 }
 
-export function resolveToolPolicy(
-  policy: ToolPolicyDocument,
-  opts: ResolveToolPolicyOptions,
-): Result<ToolResolution> {
-  const stage = opts.stage ?? null
-  if (stage === null && opts.role === undefined) {
-    return err(makeError('CAPABILITY_UNSUPPORTED', '解析工具必须给 stage 或 role'))
+const NEED_REQUIRED_CAPABILITIES: Readonly<Record<StageNeed, readonly ToolCapability[]>> = {
+  read: ['read', 'grep', 'find', 'ls'],
+  edit: ['edit', 'write'],
+  shell: ['bash'],
+  network: [],
+}
+
+const NEED_OPTIONAL_CAPABILITIES: Readonly<Record<StageNeed, readonly ToolCapability[]>> = {
+  read: [],
+  edit: [],
+  shell: [],
+  network: ['web_search', 'web_fetch'],
+}
+
+/** 将阶段能力声明（read/edit/shell/network）展开为必需与可选的底层工具能力集合。 */
+export function expandStageNeeds(needs: readonly StageNeed[]): {
+  readonly capabilities: readonly ToolCapability[]
+  readonly optional_capabilities: readonly ToolCapability[]
+} {
+  const required: ToolCapability[] = []
+  const optional: ToolCapability[] = []
+  for (const need of needs) {
+    for (const cap of NEED_REQUIRED_CAPABILITIES[need]) {
+      if (!required.includes(cap)) required.push(cap)
+    }
+    for (const cap of NEED_OPTIONAL_CAPABILITIES[need]) {
+      if (!optional.includes(cap)) optional.push(cap)
+    }
   }
-  const profileName = profileFor(stage ?? '', opts.role, policy)
-  if (!profileName.ok) return profileName
-  const profile = policy.profiles[profileName.value]
-  if (profile === undefined) {
-    return err(makeError('SCHEMA_VIOLATION', `profile 缺失：${profileName.value}`))
-  }
-  const mapping = harnessMapping(policy, opts.harness)
-  if (!mapping.ok) return mapping
-  const inventory = new Set(opts.inventory)
+  return { capabilities: required, optional_capabilities: optional }
+}
+
+/** 判断阶段能力声明是否包含 shell 执行能力。 */
+export function stageNeedsHaveShell(needs: readonly StageNeed[]): boolean {
+  return needs.includes('shell')
+}
+
+function resolveCapabilities(input: {
+  readonly stage: string | null
+  readonly role: string
+  readonly profile: string
+  readonly subjectLabel: string
+  readonly capabilities: readonly ToolCapability[]
+  readonly optionalCapabilities: readonly ToolCapability[]
+  readonly mapping: Readonly<Record<string, HarnessToolMapping>>
+  readonly harness: string
+  readonly inventory: readonly string[]
+  readonly allowShellFallback?: boolean
+  readonly allowGrantedSearchFallback?: boolean
+}): Result<ToolResolution> {
+  const inventory = new Set(input.inventory)
   const native: string[] = []
   const degradations: ToolDegradation[] = []
   const missingOptional: ToolCapability[] = []
-  const shellAllowed = opts.allowShellFallback === true
+  const shellAllowed = input.allowShellFallback === true
 
   const add = (name: string) => {
     if (!native.includes(name)) native.push(name)
   }
   const pick = (capability: ToolCapability): string | null => {
-    const candidates = mapping.value[capability]?.native ?? []
+    const candidates = input.mapping[capability]?.native ?? []
     for (const candidate of candidates) {
       if (inventory.has(candidate)) return candidate
     }
     return null
   }
-  const granted = opts.allowGrantedSearchFallback ? new Set(profile.capabilities.map(pick)) : null
+  const granted = input.allowGrantedSearchFallback ? new Set(input.capabilities.map(pick)) : null
 
-  for (const capability of profile.capabilities) {
+  for (const capability of input.capabilities) {
     const direct = pick(capability)
     if (direct !== null) {
       add(direct)
       continue
     }
-    const expected = mapping.value[capability]?.native ?? []
-    const fallback = mapping.value[capability]?.fallback
+    const expected = input.mapping[capability]?.native ?? []
+    const fallback = input.mapping[capability]?.fallback
     const useGranted =
       fallback !== undefined &&
       SEARCH_CAPABILITIES.has(capability) &&
@@ -458,18 +527,18 @@ export function resolveToolPolicy(
     return err(
       makeError(
         'CAPABILITY_UNSUPPORTED',
-        `profile ${profileName.value} 需要 ${capability}，但 harness ${opts.harness} ` +
+        `${input.subjectLabel} 需要 ${capability}，但 harness ${input.harness} ` +
           `的候选 ${expected.join(', ') || '(无)'} 都不在 inventory 中` +
           (fallback === undefined
             ? '，也没有可用的 fallback'
             : `，fallback ${fallback} ${shellAllowed ? '也不在 inventory 中' : '需要显式允许'}`) +
           '：' +
-          `${opts.inventory.join(', ') || '(空)'}。不会静默丢弃或按品牌猜测。`,
+          `${input.inventory.join(', ') || '(空)'}。不会静默丢弃或按品牌猜测。`,
       ),
     )
   }
 
-  for (const capability of profile.optional_capabilities) {
+  for (const capability of input.optionalCapabilities) {
     const direct = pick(capability)
     if (direct === null) {
       missingOptional.push(capability)
@@ -479,14 +548,85 @@ export function resolveToolPolicy(
   }
 
   return ok({
-    stage,
-    role: profile.role,
-    profile: profileName.value,
-    harness: opts.harness,
+    stage: input.stage,
+    role: input.role,
+    profile: input.profile,
+    harness: input.harness,
     native_tools: native,
     permissions: { allowed_tools: native, mode: 'deny_unlisted' },
     degradations,
     missing_optional: missingOptional,
+  })
+}
+
+export function resolveToolPolicy(
+  policy: ToolPolicyDocument,
+  opts: ResolveToolPolicyOptions,
+): Result<ToolResolution> {
+  const stage = opts.stage ?? null
+  if (stage === null && opts.role === undefined) {
+    return err(makeError('CAPABILITY_UNSUPPORTED', '解析工具必须给 stage 或 role'))
+  }
+  const profileName = profileFor(stage ?? '', opts.role, policy)
+  if (!profileName.ok) return profileName
+  const profile = policy.profiles[profileName.value]
+  if (profile === undefined) {
+    return err(makeError('SCHEMA_VIOLATION', `profile 缺失：${profileName.value}`))
+  }
+  const mapping = harnessMapping(policy, opts.harness)
+  if (!mapping.ok) return mapping
+  return resolveCapabilities({
+    stage,
+    role: profile.role,
+    profile: profileName.value,
+    subjectLabel: `profile ${profileName.value}`,
+    capabilities: profile.capabilities,
+    optionalCapabilities: profile.optional_capabilities,
+    mapping: mapping.value,
+    harness: opts.harness,
+    inventory: opts.inventory,
+    ...(opts.allowShellFallback === undefined
+      ? {}
+      : { allowShellFallback: opts.allowShellFallback }),
+    ...(opts.allowGrantedSearchFallback === undefined
+      ? {}
+      : { allowGrantedSearchFallback: opts.allowGrantedSearchFallback }),
+  })
+}
+
+export interface ResolveNeedsToolPolicyOptions {
+  readonly stage: string
+  readonly harness: string
+  readonly inventory: readonly string[]
+  readonly allowShellFallback?: boolean
+  readonly allowGrantedSearchFallback?: boolean
+  readonly policy?: ToolPolicyDocument | null
+}
+
+/** 直接基于阶段能力声明（needs）解析当前 harness 可用的原生工具集合。 */
+export function resolveNeedsToolPolicy(
+  needs: readonly StageNeed[],
+  opts: ResolveNeedsToolPolicyOptions,
+): Result<ToolResolution> {
+  const mapping = harnessMapping(opts.policy, opts.harness)
+  if (!mapping.ok) return mapping
+  const expanded = expandStageNeeds(needs)
+  return resolveCapabilities({
+    stage: opts.stage,
+    role: opts.stage,
+    profile: opts.stage,
+    subjectLabel: `阶段 ${opts.stage}`,
+    capabilities: expanded.capabilities,
+    optionalCapabilities: expanded.optional_capabilities,
+    mapping: mapping.value,
+    harness: opts.harness,
+    inventory: opts.inventory,
+    ...(opts.allowShellFallback === undefined
+      ? {}
+      : { allowShellFallback: opts.allowShellFallback }),
+    ...(opts.allowGrantedSearchFallback === undefined
+      ? {}
+      : { allowGrantedSearchFallback: opts.allowGrantedSearchFallback }),
   })
 }
 

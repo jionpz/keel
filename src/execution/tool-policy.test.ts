@@ -4,7 +4,9 @@ import {
   KEEL_STAGE_PROFILE,
   parseToolPolicy,
   resolveKeelStageToolPolicy,
+  resolveNeedsToolPolicy,
   resolveToolPolicy,
+  stageNeedsHaveShell,
   type ToolPolicyDocument,
 } from './tool-policy.js'
 
@@ -225,5 +227,51 @@ describe('tool policy 解析与解析器', () => {
     expect(
       resolveToolPolicy(policy, { stage: 'land', harness: 'pi', inventory: ['read'] }).ok,
     ).toBe(false)
+  })
+
+  it('resolveNeedsToolPolicy 支持 pi、claude-code 与 omp 且未知 harness 拒绝', () => {
+    const pi = resolveNeedsToolPolicy(['read', 'edit', 'shell', 'network'], {
+      stage: 'execute',
+      harness: 'pi',
+      inventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'],
+    })
+    expect(pi.ok).toBe(true)
+    if (pi.ok) {
+      expect(pi.value.native_tools).toEqual(['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'])
+      expect(pi.value.missing_optional).toEqual(['web_search', 'web_fetch'])
+    }
+
+    const claude = resolveNeedsToolPolicy(['read', 'shell'], {
+      stage: 'verify',
+      harness: 'claude-code',
+      inventory: ['Read', 'Bash'],
+      allowGrantedSearchFallback: true,
+    })
+    expect(claude.ok).toBe(true)
+    if (claude.ok) {
+      expect(claude.value.native_tools).toEqual(['Read', 'Bash'])
+      expect(claude.value.degradations).toHaveLength(3)
+    }
+
+    const omp = resolveNeedsToolPolicy(['read', 'shell'], {
+      stage: 'verify',
+      harness: 'omp',
+      inventory: ['read', 'grep', 'glob', 'bash'],
+    })
+    expect(omp.ok).toBe(true)
+    if (omp.ok) {
+      expect(omp.value.native_tools).toEqual(['read', 'grep', 'glob', 'bash'])
+    }
+
+    const unknown = resolveNeedsToolPolicy(['read'], {
+      stage: 'verify',
+      harness: 'unknown-harness',
+      inventory: ['read'],
+    })
+    expect(unknown.ok).toBe(false)
+    if (!unknown.ok) expect(unknown.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+
+    expect(stageNeedsHaveShell(['read', 'shell'])).toBe(true)
+    expect(stageNeedsHaveShell(['read', 'network'])).toBe(false)
   })
 })

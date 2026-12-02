@@ -11,11 +11,13 @@
 `jstack managed-export --route` 产出 `JstackRoutePackage`：
 
 - `route_rules`：五档规模与 ticket 数量范围；
-- `stage_templates`：四个固定阶段及 provider、gate、tool profile；
-- `instructions`：route、stages、plan、must-stop 全文；
-- `tool_policy`、`must_stop`、`archive_gate`；
-- `sources`：所有来源路径、SHA256、字节数；
+- `stage_templates`：四个固定阶段及 provider、gate、工具能力声明（过渡期支持 `tool_profile` 与 `needs` 并存；新包可只给 `needs`，至少需提供其一）；
+- `instructions`：route、stages、plan，以及可选的 must-stop 全文；
+- `tool_policy`（可选）、`must_stop`（可选，允许 `actions` 为空数组）、`archive_gate`；
+- `sources`：所有来源路径、SHA256、字节数（不再强制要求 `must-stop.md`）；
 - `content_digest`：排除本字段后的 canonical JSON SHA256。
+
+阶段表的 `Tier` 列不由 Keel 消费，语义见 jstack 的 `stages.md`。
 
 五档规则：
 

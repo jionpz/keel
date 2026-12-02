@@ -1,6 +1,6 @@
 import { Ajv2020 } from 'ajv/dist/2020.js'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
-import { parseToolPolicy, type ToolPolicyDocument } from '../../execution/tool-policy.js'
+import type { ToolPolicyDocument } from '../../execution/tool-policy.js'
 import type {
   JstackRoutePackage,
   JstackRoutePlan,
@@ -11,6 +11,7 @@ import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import {
   TICKET_STAGE_ORDER,
   ticketPackageDigest,
+  validateManagedPackageCore,
   validateTicketPackage,
 } from './ticket-protocol.js'
 
@@ -23,7 +24,7 @@ const PER_TICKET_SIZES = new Set(['XS', 'S', 'M'])
 
 export interface ValidatedRoutePackage {
   readonly package: JstackRoutePackage
-  readonly toolPolicy: ToolPolicyDocument
+  readonly toolPolicy: ToolPolicyDocument | null
 }
 
 export type RouteSize = (typeof SIZE_ORDER)[number]
@@ -86,52 +87,14 @@ export function validateRoutePackage(value: unknown): Result<ValidatedRoutePacka
   }
   const rules = validateRouteRules(routePackage.route_rules)
   if (!rules.ok) return rules
-  if (routePackage.must_stop.content_digest !== sha256Text(routePackage.must_stop.content)) {
-    return err(makeError('SCHEMA_VIOLATION', 'route must-stop content_digest 不一致'))
-  }
-  if (routePackage.instructions.must_stop !== routePackage.must_stop.content) {
-    return err(
-      makeError('SCHEMA_VIOLATION', 'route instructions.must_stop 与 must_stop.content 不一致'),
-    )
-  }
   if (
     routePackage.stage_templates.map((stage) => stage.stage).join(',') !==
     TICKET_STAGE_ORDER.join(',')
   ) {
     return err(makeError('SCHEMA_VIOLATION', 'route stage_templates 缺失、重复或顺序不兼容'))
   }
-  const policy = parseToolPolicy(routePackage.tool_policy)
-  if (!policy.ok) return policy
-  for (const stage of routePackage.stage_templates) {
-    if (stage.content_digest !== sha256Text(stage.instructions)) {
-      return err(makeError('SCHEMA_VIOLATION', `route 阶段 ${stage.stage} 的内容摘要不一致`))
-    }
-    if (policy.value.stages[stage.stage] !== stage.tool_profile) {
-      return err(
-        makeError(
-          'SCHEMA_VIOLATION',
-          `route 阶段 ${stage.stage} 的 tool profile 与 tool_policy 不一致`,
-        ),
-      )
-    }
-    const source = sourceFor(routePackage.sources, stage.provider_path)
-    if (source === undefined || source.sha256 !== stage.content_digest) {
-      return err(
-        makeError('SCHEMA_VIOLATION', `route 阶段 ${stage.stage} 缺少绑定的 provider 来源摘要`),
-      )
-    }
-  }
-  const sourceChecks = [
-    ['src/flow/skills/route/SKILL.md', routePackage.instructions.route],
-    ['src/flow/skills/route/stages.md', routePackage.instructions.stages],
-    ['src/flow/skills/route/must-stop.md', routePackage.instructions.must_stop],
-  ] as const
-  for (const [path, content] of sourceChecks) {
-    const source = sourceFor(routePackage.sources, path)
-    if (source === undefined || source.sha256 !== sha256Text(content)) {
-      return err(makeError('SCHEMA_VIOLATION', `route 固定来源 ${path} 的摘要不一致`))
-    }
-  }
+  const core = validateManagedPackageCore(routePackage, routePackage.stage_templates, 'route ')
+  if (!core.ok) return core
   const planSource = sourceFor(routePackage.sources, 'src/managed/plan.md')
   if (
     planSource === undefined ||
@@ -139,12 +102,7 @@ export function validateRoutePackage(value: unknown): Result<ValidatedRoutePacka
   ) {
     return err(makeError('SCHEMA_VIOLATION', 'route plan 指令来源摘要不一致'))
   }
-  if (
-    new Set(routePackage.sources.map((source) => source.path)).size !== routePackage.sources.length
-  ) {
-    return err(makeError('SCHEMA_VIOLATION', 'route sources 路径重复'))
-  }
-  return ok({ package: routePackage, toolPolicy: policy.value })
+  return ok({ package: routePackage, toolPolicy: core.value })
 }
 
 function isRelativeScopePath(path: string): boolean {
@@ -280,10 +238,12 @@ export function buildTicketPackageForNode(
     instructions: {
       route: routePackage.instructions.route,
       stages: routePackage.instructions.stages,
-      must_stop: routePackage.instructions.must_stop,
+      ...(routePackage.instructions.must_stop === undefined
+        ? {}
+        : { must_stop: routePackage.instructions.must_stop }),
     },
-    tool_policy: routePackage.tool_policy,
-    must_stop: routePackage.must_stop,
+    ...(routePackage.tool_policy === undefined ? {} : { tool_policy: routePackage.tool_policy }),
+    ...(routePackage.must_stop === undefined ? {} : { must_stop: routePackage.must_stop }),
     completion_target: routePackage.completion_target,
     sources: routePackage.sources,
     content_digest: '',

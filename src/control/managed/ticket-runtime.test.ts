@@ -3511,4 +3511,110 @@ describe('managed ticket runtime', () => {
     const dirty = await createManagedTicketTask(repoId, packagePath, root)
     expect(dirty.ok).toBe(false)
   })
+
+  it('纯 needs 新包（无 tool_profile / tool_policy / must_stop）可完整执行四阶段至 DONE', async () => {
+    const { root, taskId } = await seed({
+      contract: {
+        version: '1',
+        checks: [{ id: 'local', kind: 'local', argv: ['git', 'status'] }],
+      },
+      ticketPackage: fixtureTicketPackage({
+        capabilityMode: 'needs-only',
+        completionTarget: 'branch_ready',
+      }),
+    })
+    const seenToolPlans: Array<{ stage: string }> = []
+    let verifyProjectCalls = 0
+    const worker = workerWith(async (input) => {
+      seenToolPlans.push(input.tool_plan)
+      if (input.stage === 'execute') {
+        const commit = await commitFile(root, 'feature.txt', 'needs-only\n')
+        return success('execute', { commit, worktree_head: commit })
+      }
+      const current = await head(root)
+      if (input.stage === 'verify') {
+        return success('verify', {
+          worktree_head: current,
+          checks: [
+            {
+              command: 'git status --porcelain',
+              exit_code: 0,
+              passed: true,
+              output_digest: '0'.repeat(64),
+              output_excerpt: 'clean',
+            },
+          ],
+        })
+      }
+      if (input.stage === 'review') {
+        const digest = await diffDigest(root, input.baseline_commit, current)
+        if (!digest.ok) throw new Error(digest.error.detail)
+        return success('review', {
+          review: { reviewed_commit: current, diff_digest: digest.value, findings: [] },
+        })
+      }
+      return success('land', {
+        land: {
+          branch: 'ai/ticket-test',
+          commit: current,
+          action_intent: {
+            kind: 'push_and_pr',
+            remote: 'origin',
+            pr_title: 'fixture ticket',
+            pr_body: 'fixture body',
+          },
+        },
+      })
+    })
+    const verifyProject: NonNullable<ManagedTicketWorker['verifyProject']> = async (input) => {
+      verifyProjectCalls += 1
+      return ok(
+        input.checks.map(({ id, argv }) => ({
+          id,
+          argv,
+          exit_code: 0,
+          passed: true,
+          output_digest: sha256Text('ok'),
+          output_excerpt: 'ok',
+        })),
+      )
+    }
+
+    for (let i = 0; i < 4; i++) {
+      const tick = await tickManagedTicket({ ...worker, verifyProject }, taskId)
+      expect(tick.ok).toBe(true)
+    }
+    const task = await getManagedTicket(taskId)
+    if (!task.ok) throw new Error(task.error.detail)
+    expect(task.value.status).toBe('DONE')
+    expect(verifyProjectCalls).toBe(1)
+    expect(seenToolPlans.map((plan) => plan.stage)).toEqual(['execute', 'review', 'land'])
+  })
+
+  it('verify 优先依据 needs 判断 shell 能力：过渡期包与纯 needs 包缺 shell 时拒绝本地检查', async () => {
+    for (const mode of ['transitional', 'needs-only'] as const) {
+      const { root, taskId } = await seed({
+        contract: {
+          version: '1',
+          checks: [{ id: 'local', kind: 'local', argv: ['git', 'status'] }],
+        },
+        ticketPackage: fixtureTicketPackage({
+          ticketId: `JT-NOSHELL-${mode}`,
+          capabilityMode: mode,
+          completionTarget: 'branch_ready',
+          stageNeeds: { verify: ['read'] },
+        }),
+      })
+      const worker = happyWorker(root)
+      const first = await tickManagedTicket(worker, taskId)
+      expect(first).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+
+      const second = await tickManagedTicket(worker, taskId)
+      expect(second).toMatchObject({ ok: true, value: { status: 'PAUSED', stage: 'verify' } })
+      const task = await getManagedTicket(taskId)
+      if (!task.ok) throw new Error(task.error.detail)
+      expect(task.value.last_error).toContain('PERMISSION_DENIED')
+      await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
+    }
+  })
 })

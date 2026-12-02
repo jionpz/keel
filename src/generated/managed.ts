@@ -1255,7 +1255,11 @@ stage: ("execute" | "verify" | "review" | "land")
 provider: string
 provider_path: string
 gate: string
-tool_profile: string
+tool_profile?: string
+/**
+ * @minItems 1
+ */
+needs?: [("read" | "edit" | "shell" | "network"), ...(("read" | "edit" | "shell" | "network"))[]]
 instructions: string
 content_digest: string
 }, {
@@ -1263,7 +1267,11 @@ stage: ("execute" | "verify" | "review" | "land")
 provider: string
 provider_path: string
 gate: string
-tool_profile: string
+tool_profile?: string
+/**
+ * @minItems 1
+ */
+needs?: [("read" | "edit" | "shell" | "network"), ...(("read" | "edit" | "shell" | "network"))[]]
 instructions: string
 content_digest: string
 }, {
@@ -1271,7 +1279,11 @@ stage: ("execute" | "verify" | "review" | "land")
 provider: string
 provider_path: string
 gate: string
-tool_profile: string
+tool_profile?: string
+/**
+ * @minItems 1
+ */
+needs?: [("read" | "edit" | "shell" | "network"), ...(("read" | "edit" | "shell" | "network"))[]]
 instructions: string
 content_digest: string
 }, {
@@ -1279,7 +1291,11 @@ stage: ("execute" | "verify" | "review" | "land")
 provider: string
 provider_path: string
 gate: string
-tool_profile: string
+tool_profile?: string
+/**
+ * @minItems 1
+ */
+needs?: [("read" | "edit" | "shell" | "network"), ...(("read" | "edit" | "shell" | "network"))[]]
 instructions: string
 content_digest: string
 }]
@@ -1287,9 +1303,9 @@ instructions: {
 route: string
 stages: string
 plan: string
-must_stop: string
+must_stop?: string
 }
-tool_policy: {
+tool_policy?: {
 protocol_version: "1.0"
 source_commit: string
 stages: {
@@ -1307,18 +1323,12 @@ harnesses: {
 }
 content_digest: string
 }
-must_stop: {
+must_stop?: {
 content: string
-/**
- * @minItems 1
- */
-actions: [{
+actions: {
 action: string
 hook: string
-}, ...({
-action: string
-hook: string
-})[]]
+}[]
 content_digest: string
 }
 archive_gate: string
@@ -5874,7 +5884,11 @@ stage: ("execute" | "verify" | "review" | "land")
 provider: string
 provider_path: string
 gate: string
-tool_profile: string
+tool_profile?: string
+/**
+ * @minItems 1
+ */
+needs?: [("read" | "edit" | "shell" | "network"), ...(("read" | "edit" | "shell" | "network"))[]]
 instructions: string
 content_digest: string
 }, {
@@ -5882,7 +5896,11 @@ stage: ("execute" | "verify" | "review" | "land")
 provider: string
 provider_path: string
 gate: string
-tool_profile: string
+tool_profile?: string
+/**
+ * @minItems 1
+ */
+needs?: [("read" | "edit" | "shell" | "network"), ...(("read" | "edit" | "shell" | "network"))[]]
 instructions: string
 content_digest: string
 }, {
@@ -5890,7 +5908,11 @@ stage: ("execute" | "verify" | "review" | "land")
 provider: string
 provider_path: string
 gate: string
-tool_profile: string
+tool_profile?: string
+/**
+ * @minItems 1
+ */
+needs?: [("read" | "edit" | "shell" | "network"), ...(("read" | "edit" | "shell" | "network"))[]]
 instructions: string
 content_digest: string
 }, {
@@ -5898,16 +5920,20 @@ stage: ("execute" | "verify" | "review" | "land")
 provider: string
 provider_path: string
 gate: string
-tool_profile: string
+tool_profile?: string
+/**
+ * @minItems 1
+ */
+needs?: [("read" | "edit" | "shell" | "network"), ...(("read" | "edit" | "shell" | "network"))[]]
 instructions: string
 content_digest: string
 }]
 instructions: {
 route: string
 stages: string
-must_stop: string
+must_stop?: string
 }
-tool_policy: {
+tool_policy?: {
 protocol_version: "1.0"
 source_commit: string
 stages: {
@@ -5925,18 +5951,12 @@ harnesses: {
 }
 content_digest: string
 }
-must_stop: {
+must_stop?: {
 content: string
-/**
- * @minItems 1
- */
-actions: [{
+actions: {
 action: string
 hook: string
-}, ...({
-action: string
-hook: string
-})[]]
+}[]
 content_digest: string
 }
 completion_target: ("branch_ready" | "pr_ready")
@@ -6059,10 +6079,10 @@ export const MANAGED_SCHEMAS = {"action_intent": {"$schema":"https://json-schema
 "project_memory_content": {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"ProjectMemoryContent","type":"object","additionalProperties":false,"required":["entries"],"properties":{"entries":{"type":"array","maxItems":512,"items":{"type":"object","additionalProperties":false,"required":["project_id","decision_id","decision_key","decision_version","statement","selected_option_id","options","scope","source_type","source_ref","valid_from","conditions","conflicts"],"properties":{"project_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"decision_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"decision_key":{"type":"string","pattern":"^[a-z0-9][a-z0-9._-]{0,127}$"},"decision_version":{"type":"integer","minimum":1},"statement":{"type":"string","minLength":1,"maxLength":16000},"selected_option_id":{"type":"string","minLength":1,"maxLength":100},"options":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{"id":{"type":"string","minLength":1,"maxLength":100},"text":{"type":"string","minLength":1,"maxLength":4000}}}},"scope":{"type":"object","additionalProperties":false,"required":["decision_kinds","actions","resource_selectors","environments","reversibilities"],"properties":{"decision_kinds":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["*","clarification","preference","design","approval","recovery","budget"]}},"actions":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}},"resource_selectors":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":512}},"environments":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["*","local","test","staging","production"]}},"reversibilities":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["*","reversible","partially_reversible","irreversible"]}}}},"source_type":{"enum":["owner_confirmed","imported_candidate","policy_default"]},"source_ref":{"type":"string","minLength":1,"maxLength":1000},"valid_from":{"type":"string","minLength":1,"maxLength":64},"valid_until":{"type":"string","minLength":1,"maxLength":64},"conditions":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":2000}},"conflicts":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":2000}}}}}}},
 "repo_commit_policy": {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"RepoCommitPolicy","description":"仓库管理员可选的提交规范；不是 Artifact 或固定工作流包。缺省字段不改变旧提交行为。","type":"object","additionalProperties":false,"properties":{"commit_author":{"type":"string","maxLength":320,"pattern":"^[^<>\\u0000\\r\\n]+ <[^<>\\u0000\\s@]+@[^<>\\u0000\\s@]+>$"},"commit_message_template":{"type":"string","minLength":1,"maxLength":100,"pattern":"^[^\\u0000\\r\\n]+$"},"commit_message_check":{"type":"string","minLength":1,"maxLength":1000},"commit_types":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","maxLength":32,"pattern":"^[a-z][a-z0-9-]*$"}},"commit_scopes":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","maxLength":64,"pattern":"^[a-z][a-z0-9/-]*$"}}},"dependentRequired":{"commit_message_template":["commit_types","commit_scopes"]}},
 "repo_verification_contract": {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"RepoVerificationContract","type":"object","additionalProperties":false,"required":["version","checks"],"properties":{"version":{"const":"1"},"checks":{"type":"array","minItems":1,"items":{"oneOf":[{"type":"object","additionalProperties":false,"required":["id","kind","argv"],"properties":{"id":{"$ref":"#/$defs/checkId"},"paths":{"$ref":"#/$defs/checkPaths"},"kind":{"const":"local"},"argv":{"type":"array","minItems":1,"items":{"type":"string","maxLength":1000,"pattern":"^[^\\u0000\\r\\n]*$"}}}},{"type":"object","additionalProperties":false,"required":["id","kind","name"],"properties":{"id":{"$ref":"#/$defs/checkId"},"paths":{"$ref":"#/$defs/checkPaths"},"kind":{"const":"remote"},"name":{"type":"string","minLength":1,"maxLength":200,"pattern":"^[^\\u0000\\r\\n]+$"}}}]}}},"$defs":{"checkId":{"type":"string","pattern":"^[a-z0-9][a-z0-9._-]{0,63}$"},"checkPaths":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":500}}}},
-"route_package": {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"JstackRoutePackage","type":"object","additionalProperties":false,"required":["protocol_version","workflow_id","mode","source_commit","completion_target","route_rules","stage_templates","instructions","tool_policy","must_stop","archive_gate","sources","content_digest"],"properties":{"protocol_version":{"const":"1.0"},"workflow_id":{"const":"jstack"},"mode":{"const":"route"},"source_commit":{"type":"string","minLength":1,"maxLength":100},"completion_target":{"enum":["branch_ready","pr_ready"]},"route_rules":{"type":"array","minItems":5,"maxItems":5,"items":{"type":"object","additionalProperties":false,"required":["size","stage_path","min_tickets","max_tickets","description"],"properties":{"size":{"enum":["XS","S","M","L","XL"]},"stage_path":{"type":"array","minItems":4,"maxItems":4,"items":{"enum":["execute","verify","review","land"]}},"min_tickets":{"type":"integer","minimum":1,"maximum":20},"max_tickets":{"type":"integer","minimum":1,"maximum":20},"description":{"type":"string","minLength":1,"maxLength":2000}}}},"stage_templates":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"object","additionalProperties":false,"required":["stage","provider","provider_path","gate","tool_profile","instructions","content_digest"],"properties":{"stage":{"enum":["execute","verify","review","land"]},"provider":{"type":"string","minLength":1,"maxLength":300},"provider_path":{"type":"string","minLength":1,"maxLength":500},"gate":{"type":"string","minLength":1,"maxLength":2000},"tool_profile":{"type":"string","pattern":"^[a-z][a-z0-9-]{0,63}$"},"instructions":{"type":"string","minLength":1,"maxLength":200000},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}}},"instructions":{"type":"object","additionalProperties":false,"required":["route","stages","plan","must_stop"],"properties":{"route":{"type":"string","minLength":1,"maxLength":200000},"stages":{"type":"string","minLength":1,"maxLength":100000},"plan":{"type":"string","minLength":1,"maxLength":100000},"must_stop":{"type":"string","minLength":1,"maxLength":100000}}},"tool_policy":{"type":"object","additionalProperties":false,"required":["protocol_version","source_commit","stages","profiles","harnesses","content_digest"],"properties":{"protocol_version":{"const":"1.0"},"source_commit":{"type":"string","minLength":1,"maxLength":100},"stages":{"type":"object","minProperties":1,"additionalProperties":{"type":"string","minLength":1}},"profiles":{"type":"object","minProperties":1,"additionalProperties":{"type":"object"}},"harnesses":{"type":"object","minProperties":1,"additionalProperties":{"type":"object"}},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}},"must_stop":{"type":"object","additionalProperties":false,"required":["content","actions","content_digest"],"properties":{"content":{"type":"string","minLength":1,"maxLength":100000},"actions":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["action","hook"],"properties":{"action":{"type":"string","minLength":1,"maxLength":2000},"hook":{"type":"string","minLength":1,"maxLength":200}}}},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}},"archive_gate":{"type":"string","minLength":1,"maxLength":4000},"sources":{"type":"array","minItems":5,"items":{"type":"object","additionalProperties":false,"required":["path","sha256","bytes"],"properties":{"path":{"type":"string","minLength":1,"maxLength":500},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"bytes":{"type":"integer","minimum":1}}}},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}},
+"route_package": {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"JstackRoutePackage","type":"object","additionalProperties":false,"required":["protocol_version","workflow_id","mode","source_commit","completion_target","route_rules","stage_templates","instructions","archive_gate","sources","content_digest"],"properties":{"protocol_version":{"const":"1.0"},"workflow_id":{"const":"jstack"},"mode":{"const":"route"},"source_commit":{"type":"string","minLength":1,"maxLength":100},"completion_target":{"enum":["branch_ready","pr_ready"]},"route_rules":{"type":"array","minItems":5,"maxItems":5,"items":{"type":"object","additionalProperties":false,"required":["size","stage_path","min_tickets","max_tickets","description"],"properties":{"size":{"enum":["XS","S","M","L","XL"]},"stage_path":{"type":"array","minItems":4,"maxItems":4,"items":{"enum":["execute","verify","review","land"]}},"min_tickets":{"type":"integer","minimum":1,"maximum":20},"max_tickets":{"type":"integer","minimum":1,"maximum":20},"description":{"type":"string","minLength":1,"maxLength":2000}}}},"stage_templates":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"object","additionalProperties":false,"required":["stage","provider","provider_path","gate","instructions","content_digest"],"properties":{"stage":{"enum":["execute","verify","review","land"]},"provider":{"type":"string","minLength":1,"maxLength":300},"provider_path":{"type":"string","minLength":1,"maxLength":500},"gate":{"type":"string","minLength":1,"maxLength":2000},"tool_profile":{"type":"string","pattern":"^[a-z][a-z0-9-]{0,63}$"},"needs":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["read","edit","shell","network"]}},"instructions":{"type":"string","minLength":1,"maxLength":200000},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}}},"instructions":{"type":"object","additionalProperties":false,"required":["route","stages","plan"],"properties":{"route":{"type":"string","minLength":1,"maxLength":200000},"stages":{"type":"string","minLength":1,"maxLength":100000},"plan":{"type":"string","minLength":1,"maxLength":100000},"must_stop":{"type":"string","minLength":1,"maxLength":100000}}},"tool_policy":{"type":"object","additionalProperties":false,"required":["protocol_version","source_commit","stages","profiles","harnesses","content_digest"],"properties":{"protocol_version":{"const":"1.0"},"source_commit":{"type":"string","minLength":1,"maxLength":100},"stages":{"type":"object","minProperties":1,"additionalProperties":{"type":"string","minLength":1}},"profiles":{"type":"object","minProperties":1,"additionalProperties":{"type":"object"}},"harnesses":{"type":"object","minProperties":1,"additionalProperties":{"type":"object"}},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}},"must_stop":{"type":"object","additionalProperties":false,"required":["content","actions","content_digest"],"properties":{"content":{"type":"string","minLength":1,"maxLength":100000},"actions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["action","hook"],"properties":{"action":{"type":"string","minLength":1,"maxLength":2000},"hook":{"type":"string","minLength":1,"maxLength":200}}}},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}},"archive_gate":{"type":"string","minLength":1,"maxLength":4000},"sources":{"type":"array","minItems":5,"items":{"type":"object","additionalProperties":false,"required":["path","sha256","bytes"],"properties":{"path":{"type":"string","minLength":1,"maxLength":500},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"bytes":{"type":"integer","minimum":1}}}},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}},
 "route_plan": {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"JstackRoutePlan","type":"object","additionalProperties":false,"required":["schema_version","route_size","summary","tickets"],"properties":{"schema_version":{"const":"1.0"},"route_size":{"enum":["XS","S","M","L","XL"]},"summary":{"type":"string","minLength":1,"maxLength":16000},"tickets":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"required":["key","ticket_id","title","size","depends_on","scope_paths","acceptance"],"properties":{"key":{"type":"string","pattern":"^[a-z][a-z0-9._-]{0,63}$"},"ticket_id":{"type":"string","minLength":1,"maxLength":200},"external_issue":{"type":"string","minLength":1,"maxLength":300},"title":{"type":"string","minLength":1,"maxLength":1000},"description":{"type":"string","minLength":1,"maxLength":20000},"size":{"enum":["XS","S","M","L","XL"]},"depends_on":{"type":"array","maxItems":20,"uniqueItems":true,"items":{"type":"string","pattern":"^[a-z][a-z0-9._-]{0,63}$"}},"scope_paths":{"type":"array","minItems":1,"maxItems":50,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":500}},"acceptance":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"string","minLength":1,"maxLength":4000}}}}}}},
 "tianwen_decision": {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"TianwenDecision","type":"object","additionalProperties":false,"required":["recommendation","rationale","basis_refs","assumptions","alternatives","unresolved_conflicts","missing_authority"],"properties":{"recommendation":{"enum":["answer","approve","reject","defer"]},"answer_option_id":{"type":"string","minLength":1,"maxLength":100},"rationale":{"type":"string","minLength":1,"maxLength":16000},"basis_refs":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["kind","id","version"],"properties":{"kind":{"enum":["project_decision","delegation_policy"]},"id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"version":{"type":"integer","minimum":1}}}},"assumptions":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":2000}},"alternatives":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":2000}},"unresolved_conflicts":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":2000}},"missing_authority":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":2000}}}},
 "tianwen_proposal": {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"TianwenProposal","type":"object","additionalProperties":false,"required":["schema_version","request_id","request_revision","input_digest","recommendation","rationale","claimed_evidence_grade","basis_refs","observed_fact_refs","assumptions","alternatives","unresolved_conflicts","missing_authority"],"properties":{"schema_version":{"const":"1.0"},"request_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"request_revision":{"type":"integer","minimum":1},"input_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"},"recommendation":{"enum":["answer","approve","reject","defer"]},"answer_option_id":{"type":"string","minLength":1,"maxLength":100},"rationale":{"type":"string","minLength":1,"maxLength":16000},"claimed_evidence_grade":{"enum":["E0","E1","E2","E3"]},"basis_refs":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["kind","id","version"],"properties":{"kind":{"enum":["project_decision","delegation_policy"]},"id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"version":{"type":"integer","minimum":1}}}},"observed_fact_refs":{"type":"array","maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":1000}},"assumptions":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":2000}},"alternatives":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":2000}},"unresolved_conflicts":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":2000}},"missing_authority":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":2000}},"validation_plan":{"type":"string","minLength":1,"maxLength":8000},"rollback_plan":{"type":"string","minLength":1,"maxLength":8000},"model_profile_version":{"type":"string","minLength":1,"maxLength":300}}},
-"ticket_package": {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"JstackTicketPackage","type":"object","additionalProperties":false,"required":["protocol_version","workflow_id","mode","source_commit","ticket","route","stages","instructions","tool_policy","must_stop","completion_target","sources","content_digest"],"properties":{"protocol_version":{"const":"1.0"},"workflow_id":{"const":"jstack"},"mode":{"const":"ticket"},"project_verification_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"},"source_commit":{"type":"string","minLength":1,"maxLength":100},"ticket":{"type":"object","additionalProperties":false,"required":["id","title"],"properties":{"id":{"type":"string","minLength":1,"maxLength":200},"title":{"type":"string","minLength":1,"maxLength":1000},"description":{"type":"string","minLength":1,"maxLength":20000}}},"route":{"type":"object","additionalProperties":false,"required":["size","stages"],"properties":{"size":{"enum":["XS","S","M","L","XL"]},"stages":{"type":"array","minItems":4,"maxItems":4,"items":{"enum":["execute","verify","review","land"]}}}},"stages":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"object","additionalProperties":false,"required":["stage","provider","provider_path","gate","tool_profile","instructions","content_digest"],"properties":{"stage":{"enum":["execute","verify","review","land"]},"provider":{"type":"string","minLength":1,"maxLength":300},"provider_path":{"type":"string","minLength":1,"maxLength":500},"gate":{"type":"string","minLength":1,"maxLength":2000},"tool_profile":{"type":"string","pattern":"^[a-z][a-z0-9-]{0,63}$"},"instructions":{"type":"string","minLength":1,"maxLength":200000},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}}},"instructions":{"type":"object","additionalProperties":false,"required":["route","stages","must_stop"],"properties":{"route":{"type":"string","minLength":1,"maxLength":200000},"stages":{"type":"string","minLength":1,"maxLength":100000},"must_stop":{"type":"string","minLength":1,"maxLength":100000}}},"tool_policy":{"type":"object","additionalProperties":false,"required":["protocol_version","source_commit","stages","profiles","harnesses","content_digest"],"properties":{"protocol_version":{"const":"1.0"},"source_commit":{"type":"string","minLength":1,"maxLength":100},"stages":{"type":"object","minProperties":1,"additionalProperties":{"type":"string","minLength":1}},"profiles":{"type":"object","minProperties":1,"additionalProperties":{"type":"object"}},"harnesses":{"type":"object","minProperties":1,"additionalProperties":{"type":"object"}},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}},"must_stop":{"type":"object","additionalProperties":false,"required":["content","actions","content_digest"],"properties":{"content":{"type":"string","minLength":1,"maxLength":100000},"actions":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["action","hook"],"properties":{"action":{"type":"string","minLength":1,"maxLength":2000},"hook":{"type":"string","minLength":1,"maxLength":200}}}},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}},"completion_target":{"enum":["branch_ready","pr_ready"]},"sources":{"type":"array","minItems":4,"items":{"type":"object","additionalProperties":false,"required":["path","sha256","bytes"],"properties":{"path":{"type":"string","minLength":1,"maxLength":500},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"bytes":{"type":"integer","minimum":1}}}},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}},
+"ticket_package": {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"JstackTicketPackage","type":"object","additionalProperties":false,"required":["protocol_version","workflow_id","mode","source_commit","ticket","route","stages","instructions","completion_target","sources","content_digest"],"properties":{"protocol_version":{"const":"1.0"},"workflow_id":{"const":"jstack"},"mode":{"const":"ticket"},"project_verification_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"},"source_commit":{"type":"string","minLength":1,"maxLength":100},"ticket":{"type":"object","additionalProperties":false,"required":["id","title"],"properties":{"id":{"type":"string","minLength":1,"maxLength":200},"title":{"type":"string","minLength":1,"maxLength":1000},"description":{"type":"string","minLength":1,"maxLength":20000}}},"route":{"type":"object","additionalProperties":false,"required":["size","stages"],"properties":{"size":{"enum":["XS","S","M","L","XL"]},"stages":{"type":"array","minItems":4,"maxItems":4,"items":{"enum":["execute","verify","review","land"]}}}},"stages":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"object","additionalProperties":false,"required":["stage","provider","provider_path","gate","instructions","content_digest"],"properties":{"stage":{"enum":["execute","verify","review","land"]},"provider":{"type":"string","minLength":1,"maxLength":300},"provider_path":{"type":"string","minLength":1,"maxLength":500},"gate":{"type":"string","minLength":1,"maxLength":2000},"tool_profile":{"type":"string","pattern":"^[a-z][a-z0-9-]{0,63}$"},"needs":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["read","edit","shell","network"]}},"instructions":{"type":"string","minLength":1,"maxLength":200000},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}}},"instructions":{"type":"object","additionalProperties":false,"required":["route","stages"],"properties":{"route":{"type":"string","minLength":1,"maxLength":200000},"stages":{"type":"string","minLength":1,"maxLength":100000},"must_stop":{"type":"string","minLength":1,"maxLength":100000}}},"tool_policy":{"type":"object","additionalProperties":false,"required":["protocol_version","source_commit","stages","profiles","harnesses","content_digest"],"properties":{"protocol_version":{"const":"1.0"},"source_commit":{"type":"string","minLength":1,"maxLength":100},"stages":{"type":"object","minProperties":1,"additionalProperties":{"type":"string","minLength":1}},"profiles":{"type":"object","minProperties":1,"additionalProperties":{"type":"object"}},"harnesses":{"type":"object","minProperties":1,"additionalProperties":{"type":"object"}},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}},"must_stop":{"type":"object","additionalProperties":false,"required":["content","actions","content_digest"],"properties":{"content":{"type":"string","minLength":1,"maxLength":100000},"actions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["action","hook"],"properties":{"action":{"type":"string","minLength":1,"maxLength":2000},"hook":{"type":"string","minLength":1,"maxLength":200}}}},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}},"completion_target":{"enum":["branch_ready","pr_ready"]},"sources":{"type":"array","minItems":4,"items":{"type":"object","additionalProperties":false,"required":["path","sha256","bytes"],"properties":{"path":{"type":"string","minLength":1,"maxLength":500},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"bytes":{"type":"integer","minimum":1}}}},"content_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"}}},
 "ticket_stage_result": {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"ManagedTicketStageResult","type":"object","additionalProperties":false,"required":["schema_version","stage","status","summary"],"properties":{"schema_version":{"const":"1.0"},"stage":{"enum":["execute","verify","review","land"]},"status":{"enum":["completed","rework","blocked","must_stop"]},"summary":{"type":"string","minLength":1,"maxLength":16000},"claim":{"type":"string","minLength":1,"maxLength":160,"pattern":"^[^\\r\\n]+$","description":"执行者对阶段意图的一句话说明；只写做了什么、为什么这样做、给下一阶段留了什么，不写可由 Control 派生的事实"},"commit":{"type":"string","pattern":"^[a-f0-9]{7,64}$"},"worktree_head":{"type":"string","pattern":"^[a-f0-9]{7,64}$"},"checks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["command","exit_code","passed","output_digest","output_excerpt"],"properties":{"command":{"type":"string","minLength":1,"maxLength":4000},"exit_code":{"type":"integer","minimum":0,"maximum":255},"passed":{"type":"boolean"},"output_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"},"output_excerpt":{"type":"string","minLength":1,"maxLength":16000}}}},"review":{"type":"object","additionalProperties":false,"required":["reviewed_commit","diff_digest","findings"],"properties":{"reviewed_commit":{"type":"string","pattern":"^[a-f0-9]{7,64}$"},"diff_digest":{"type":"string","pattern":"^[a-f0-9]{64}$"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","severity","summary","disposition","reason"],"properties":{"id":{"type":"string","minLength":1,"maxLength":200},"severity":{"enum":["low","medium","high","critical"]},"summary":{"type":"string","minLength":1,"maxLength":4000},"disposition":{"enum":["dismissed","open"]},"reason":{"type":"string","minLength":1,"maxLength":4000}}}}}},"land":{"type":"object","additionalProperties":false,"required":["branch","commit","action_intent"],"properties":{"branch":{"type":"string","minLength":1,"maxLength":300},"commit":{"type":"string","pattern":"^[a-f0-9]{7,64}$"},"action_intent":{"type":"object","additionalProperties":false,"required":["kind","remote","pr_title","pr_body"],"properties":{"kind":{"const":"push_and_pr"},"remote":{"type":"string","minLength":1,"maxLength":100},"pr_title":{"type":"string","minLength":1,"maxLength":1000},"pr_body":{"type":"string","minLength":1,"maxLength":16000}}}}},"requested_action":{"type":"object","additionalProperties":false,"required":["action","reason"],"properties":{"action":{"type":"string","minLength":1,"maxLength":500},"reason":{"type":"string","minLength":1,"maxLength":4000}}},"decision":{"type":"object","additionalProperties":false,"required":["decision_key","kind","question","options","action_category","impact"],"properties":{"decision_key":{"type":"string","pattern":"^[a-z0-9][a-z0-9._-]{0,127}$"},"kind":{"enum":["clarification","preference","design","approval","recovery","budget"]},"question":{"type":"string","minLength":1,"maxLength":16000},"options":{"type":"array","minItems":2,"maxItems":12,"items":{"type":"string","minLength":1,"maxLength":4000}},"action_category":{"type":"string","minLength":1,"maxLength":128},"impact":{"type":"object","additionalProperties":false,"required":["environment","reversibility","affected_resources"],"properties":{"environment":{"enum":["local","test","staging","production"]},"reversibility":{"enum":["reversible","partially_reversible","irreversible"]},"affected_resources":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":512}}}}}}}},
 "workflow_package": {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"JstackInvestigationPackage","type":"object","additionalProperties":false,"required":["protocol_version","workflow_id","mode","source_commit","stages","instructions"],"properties":{"protocol_version":{"const":"1.0"},"workflow_id":{"const":"jstack"},"mode":{"const":"investigation"},"source_commit":{"type":"string","minLength":1,"maxLength":100},"stages":{"type":"array","minItems":1,"maxItems":1,"items":{"const":"execute"}},"instructions":{"type":"object","additionalProperties":false,"required":["route","stages","execute"],"properties":{"route":{"type":"string","minLength":1,"maxLength":100000},"stages":{"type":"string","minLength":1,"maxLength":50000},"execute":{"type":"string","minLength":1,"maxLength":30000}}}}}} as const

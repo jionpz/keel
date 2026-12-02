@@ -145,7 +145,9 @@ async function buildTianwenContext(
     section('role', tianwenInstruction(), 'fixed:managed/tianwen-v1'),
     section('workflow', ticketPackage.instructions.route, 'managed-ticket:route'),
     section('stages', ticketPackage.instructions.stages, 'managed-ticket:stages'),
-    section('must_stop', ticketPackage.instructions.must_stop, 'managed-ticket:must-stop'),
+    ...(ticketPackage.instructions.must_stop === undefined
+      ? []
+      : [section('must_stop', ticketPackage.instructions.must_stop, 'managed-ticket:must-stop')]),
     {
       ...section('facts', snapshot, `managed-ticket:${task.id}/decision:${request.id}`),
       source_kind: 'artifact' as const,

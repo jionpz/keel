@@ -166,4 +166,42 @@ describe('managed route protocol', () => {
     expect(built.value.route.stages).toEqual(['execute', 'verify', 'review', 'land'])
     expect(validateTicketPackage(built.value).ok).toBe(true)
   })
+
+  it('accepts transitional and needs-only route packages and preserves format when building ticket', () => {
+    for (const mode of ['legacy', 'transitional', 'needs-only'] as const) {
+      const routePackage = fixtureRoutePackage({ capabilityMode: mode })
+      const validatedRoute = validateRoutePackage(routePackage)
+      expect(validatedRoute.ok, mode).toBe(true)
+
+      const node = fixtureRoutePlan('M', 2).tickets[0]
+      if (node === undefined) throw new Error('缺少 ticket fixture')
+      const built = buildTicketPackageForNode(routePackage, node)
+      expect(built.ok, mode).toBe(true)
+      if (!built.ok) continue
+      expect(validateTicketPackage(built.value).ok, mode).toBe(true)
+      if (mode === 'needs-only') {
+        expect(built.value.tool_policy).toBeUndefined()
+        expect(built.value.must_stop).toBeUndefined()
+        expect(built.value.instructions.must_stop).toBeUndefined()
+      }
+      if (mode === 'transitional') {
+        expect(built.value.must_stop?.actions).toEqual([])
+      }
+    }
+  })
+
+  it('rejects route stage lacking both tool_profile and needs', () => {
+    const routePackage = fixtureRoutePackage({ capabilityMode: 'needs-only' })
+    const first = routePackage.stage_templates[0]
+    if (first === undefined) throw new Error('缺少 stage template')
+    const { needs: ignoredNeeds, tool_profile: ignoredProfile, ...firstRest } = first
+    void ignoredNeeds
+    void ignoredProfile
+    routePackage.stage_templates[0] = firstRest
+    routePackage.content_digest = routePackageDigest({
+      ...routePackage,
+      content_digest: '',
+    } as typeof routePackage)
+    expect(validateRoutePackage(routePackage).ok).toBe(false)
+  })
 })
