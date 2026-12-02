@@ -1,8 +1,17 @@
-import { BranchesOutlined, FolderOutlined, SearchOutlined } from '@ant-design/icons'
+import {
+  AppstoreOutlined,
+  BranchesOutlined,
+  FolderOutlined,
+  MoonOutlined,
+  ReloadOutlined,
+  SearchOutlined,
+  SunOutlined,
+} from '@ant-design/icons'
 import { Empty, Input, Modal, Tag } from 'antd'
-import { useMemo, useState } from 'react'
-import type { ConsoleMeta, ProjectGroup, WorkflowRecord, WorkItem } from '../types.js'
+import { type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from 'react'
+import type { ConsoleMeta, ProjectGroup, ViewMode, WorkflowRecord, WorkItem } from '../types.js'
 import { extractIssueRefNumber, shortId, shortRepo } from '../utils/format.js'
+import { antdTagColor, humanStatusLabel, statusToneOf } from '../utils/statusText.js'
 import { groupWorkItems, recordNeedsHuman, statusDisplayLabel } from '../utils/workItems.js'
 
 interface CommandPaletteProps {
@@ -12,9 +21,24 @@ interface CommandPaletteProps {
   readonly projects: readonly ProjectGroup[]
   readonly workflows: readonly WorkflowRecord[]
   readonly meta: ConsoleMeta | null
+  readonly isDark: boolean
   readonly onSelectItem: (item: WorkItem) => void
   readonly onSelectProject: (repo: string) => void
   readonly onSelectWorkflow: (workflowId: string) => void
+  readonly onChangeViewMode: (mode: ViewMode) => void
+  readonly onToggleTheme: () => void
+  readonly onManualRefresh: () => void
+}
+
+interface PaletteCommand {
+  readonly id: string
+  readonly domId: string
+  readonly section: 'groups' | 'projects' | 'workflows' | 'actions'
+  readonly onExecute: () => void
+}
+
+function toDomOptionId(prefix: string, idx: number): string {
+  return `${prefix}-opt-${idx}`
 }
 
 export function CommandPalette({
@@ -24,11 +48,18 @@ export function CommandPalette({
   projects,
   workflows,
   meta,
+  isDark,
   onSelectItem,
   onSelectProject,
   onSelectWorkflow,
+  onChangeViewMode,
+  onToggleTheme,
+  onManualRefresh,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('')
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const listboxId = useId()
 
   const q = query.trim().toLowerCase()
 
@@ -90,6 +121,153 @@ export function CommandPalette({
       .slice(0, 5)
   }, [workflows, q, matchedGroups])
 
+  const quickActions = useMemo(() => {
+    const all = [
+      {
+        id: 'act-workspace',
+        label: '切换到 Issue 工作台',
+        keywords: '工作台 workspace 三栏 issue',
+        icon: <AppstoreOutlined style={{ marginRight: 6 }} />,
+        run: () => onChangeViewMode('workspace'),
+      },
+      {
+        id: 'act-overview',
+        label: '打开运行总览与统计',
+        keywords: '总览 统计 overview stats',
+        icon: <AppstoreOutlined style={{ marginRight: 6 }} />,
+        run: () => onChangeViewMode('overview'),
+      },
+      {
+        id: 'act-workflow',
+        label: '打开托管工作流图谱',
+        keywords: '工作流 图谱 workflow dag',
+        icon: <BranchesOutlined style={{ marginRight: 6 }} />,
+        run: () => onChangeViewMode('workflow'),
+      },
+      {
+        id: 'act-theme',
+        label: isDark ? '切换为浅色外观' : '切换为深色外观',
+        keywords: '主题 外观 深色 浅色 dark light theme',
+        icon: isDark ? (
+          <SunOutlined style={{ marginRight: 6 }} />
+        ) : (
+          <MoonOutlined style={{ marginRight: 6 }} />
+        ),
+        run: () => onToggleTheme(),
+      },
+      {
+        id: 'act-refresh',
+        label: '立即刷新全部数据',
+        keywords: '刷新 同步 refresh sync',
+        icon: <ReloadOutlined style={{ marginRight: 6 }} />,
+        run: () => onManualRefresh(),
+      },
+    ]
+    if (!q) return []
+    return all.filter((a) => `${a.label} ${a.keywords}`.toLowerCase().includes(q))
+  }, [q, isDark, onChangeViewMode, onToggleTheme, onManualRefresh])
+
+  const flatCommands = useMemo<PaletteCommand[]>(() => {
+    const list: PaletteCommand[] = []
+    const pushCmd = (id: string, section: PaletteCommand['section'], onExecute: () => void) => {
+      list.push({ id, domId: toDomOptionId(listboxId, list.length), section, onExecute })
+    }
+    for (const group of matchedGroups) {
+      pushCmd(`group:${group.key}`, 'groups', () => {
+        onSelectItem(group.primary)
+        onClose()
+      })
+    }
+    for (const p of matchedProjects) {
+      pushCmd(`proj:${p.repo}`, 'projects', () => {
+        onSelectProject(p.repo)
+        onClose()
+      })
+    }
+    for (const w of matchedWorkflows) {
+      pushCmd(`wf:${w.id}`, 'workflows', () => {
+        onSelectWorkflow(w.id)
+        onClose()
+      })
+    }
+    for (const a of quickActions) {
+      pushCmd(`act:${a.id}`, 'actions', () => {
+        a.run()
+        onClose()
+      })
+    }
+    return list
+  }, [
+    listboxId,
+    matchedGroups,
+    matchedProjects,
+    matchedWorkflows,
+    quickActions,
+    onSelectItem,
+    onSelectProject,
+    onSelectWorkflow,
+    onClose,
+  ])
+
+  const commandById = useMemo(() => {
+    const map = new Map<string, { index: number; cmd: PaletteCommand }>()
+    for (const [index, cmd] of flatCommands.entries()) {
+      map.set(cmd.id, { index, cmd })
+    }
+    return map
+  }, [flatCommands])
+
+  // 按稳定命令 ID 保持高亮，轮询重排时不会跳错选项；仅当原项消失时回退第一条
+  const activeIndex = useMemo(() => {
+    if (flatCommands.length === 0) return -1
+    if (selectedId) {
+      const found = commandById.get(selectedId)
+      if (found) return found.index
+    }
+    return 0
+  }, [flatCommands.length, selectedId, commandById])
+
+  const activeCommand = activeIndex >= 0 ? (flatCommands[activeIndex] ?? null) : null
+
+  // 关闭时重置查询与高亮位置
+  useEffect(() => {
+    if (!open) {
+      setQuery('')
+      setSelectedId(null)
+    }
+  }, [open])
+
+  const handleQueryChange = (nextQuery: string) => {
+    setQuery(nextQuery)
+    setSelectedId(null)
+  }
+
+  // 键盘移动时自动滚入可视区域
+  useEffect(() => {
+    if (!activeCommand || !listRef.current) return
+    const el = listRef.current.querySelector<HTMLElement>(`#${CSS.escape(activeCommand.domId)}`)
+    el?.scrollIntoView?.({ block: 'nearest' })
+  }, [activeCommand])
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+    if (flatCommands.length === 0) return
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      const nextIdx = (Math.max(0, activeIndex) + 1) % flatCommands.length
+      setSelectedId(flatCommands[nextIdx]?.id ?? null)
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      const nextIdx = (Math.max(0, activeIndex) - 1 + flatCommands.length) % flatCommands.length
+      setSelectedId(flatCommands[nextIdx]?.id ?? null)
+    } else if (e.key === 'Enter') {
+      if (activeCommand) {
+        e.preventDefault()
+        activeCommand.onExecute()
+      }
+    }
+  }
+
   return (
     <Modal
       open={open}
@@ -99,23 +277,34 @@ export function CommandPalette({
       width={620}
       styles={{ body: { padding: 14 } }}
       destroyOnHidden
+      className="keel-palette-modal"
     >
       <Input
         autoFocus
         size="large"
         variant="borderless"
+        role="combobox"
+        aria-expanded={open}
+        aria-controls={listboxId}
+        aria-autocomplete="list"
+        aria-activedescendant={activeCommand?.domId}
         prefix={<SearchOutlined style={{ color: 'var(--keel-ink-3)' }} />}
-        placeholder="输入 Issue 编号、标题、项目名、分支或提交 SHA…"
+        placeholder="搜索 Issue 编号、标题、项目、分支，或输入「总览 / 深色 / 刷新」…"
         value={query}
-        onChange={(e) => setQuery(e.target.value)}
+        onChange={(e) => handleQueryChange(e.target.value)}
+        onKeyDown={handleKeyDown}
         allowClear
       />
       <div
+        id={listboxId}
+        ref={listRef}
+        role="listbox"
+        aria-label="搜索结果"
         style={{
           borderTop: '1px solid var(--keel-border)',
           marginTop: 8,
           paddingTop: 10,
-          maxHeight: 420,
+          maxHeight: 400,
           overflowY: 'auto',
           display: 'flex',
           flexDirection: 'column',
@@ -130,11 +319,25 @@ export function CommandPalette({
             {matchedGroups.map((group) => {
               const needsHuman = group.children.some(recordNeedsHuman)
               const primary = group.primary
+              const cmdId = `group:${group.key}`
+              const entry = commandById.get(cmdId)
+              const isSelected = activeCommand?.id === cmdId
+              const tone = statusToneOf(primary.status, {
+                needsHuman,
+                decisionStatus: primary.decision_status ?? null,
+                controlMode: primary.control_mode ?? null,
+              })
               return (
                 <button
                   key={group.key}
+                  id={entry?.cmd.domId}
                   type="button"
-                  className="keel-issue-item"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`keel-issue-item keel-palette-row keel-pressable${
+                    isSelected ? ' palette-active' : ''
+                  }`}
+                  onMouseEnter={() => setSelectedId(cmdId)}
                   onClick={() => {
                     onSelectItem(primary)
                     onClose()
@@ -152,7 +355,7 @@ export function CommandPalette({
                       </span>
                     ) : null}
                   </span>
-                  <Tag color={needsHuman ? 'warning' : 'default'} style={{ margin: 0 }}>
+                  <Tag color={antdTagColor(tone)} style={{ margin: 0 }}>
                     {statusDisplayLabel(primary, meta)}
                   </Tag>
                 </button>
@@ -166,25 +369,36 @@ export function CommandPalette({
             <div className="keel-side-label" style={{ marginBottom: 4 }}>
               项目
             </div>
-            {matchedProjects.map((p) => (
-              <button
-                key={p.repo}
-                type="button"
-                className="keel-issue-item"
-                onClick={() => {
-                  onSelectProject(p.repo)
-                  onClose()
-                }}
-              >
-                <span className="keel-issue-text">
-                  <FolderOutlined style={{ marginRight: 6 }} />
-                  {p.shortName}
-                </span>
-                <span style={{ fontSize: 12, color: 'var(--keel-ink-3)' }}>
-                  {p.counts.all} 项{p.needsYou > 0 ? ` · ${p.needsYou} 待处理` : ''}
-                </span>
-              </button>
-            ))}
+            {matchedProjects.map((p) => {
+              const cmdId = `proj:${p.repo}`
+              const entry = commandById.get(cmdId)
+              const isSelected = activeCommand?.id === cmdId
+              return (
+                <button
+                  key={p.repo}
+                  id={entry?.cmd.domId}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`keel-issue-item keel-palette-row keel-pressable${
+                    isSelected ? ' palette-active' : ''
+                  }`}
+                  onMouseEnter={() => setSelectedId(cmdId)}
+                  onClick={() => {
+                    onSelectProject(p.repo)
+                    onClose()
+                  }}
+                >
+                  <span className="keel-issue-text">
+                    <FolderOutlined style={{ marginRight: 6 }} />
+                    {p.shortName}
+                  </span>
+                  <span style={{ fontSize: 12, color: 'var(--keel-ink-3)' }}>
+                    {p.counts.all} 项{p.needsYou > 0 ? ` · ${p.needsYou} 待处理` : ''}
+                  </span>
+                </button>
+              )
+            })}
           </div>
         )}
 
@@ -193,31 +407,88 @@ export function CommandPalette({
             <div className="keel-side-label" style={{ marginBottom: 4 }}>
               工作流图谱
             </div>
-            {matchedWorkflows.map((w) => (
-              <button
-                key={w.id}
-                type="button"
-                className="keel-issue-item"
-                onClick={() => {
-                  onSelectWorkflow(w.id)
-                  onClose()
-                }}
-              >
-                <span className="keel-issue-text">
-                  <BranchesOutlined style={{ marginRight: 6 }} />
-                  {w.request || shortId(w.id)}
-                </span>
-                <Tag style={{ margin: 0 }}>{w.status}</Tag>
-              </button>
-            ))}
+            {matchedWorkflows.map((w) => {
+              const cmdId = `wf:${w.id}`
+              const entry = commandById.get(cmdId)
+              const isSelected = activeCommand?.id === cmdId
+              const wfTone = statusToneOf(w.status)
+              return (
+                <button
+                  key={w.id}
+                  id={entry?.cmd.domId}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`keel-issue-item keel-palette-row keel-pressable${
+                    isSelected ? ' palette-active' : ''
+                  }`}
+                  onMouseEnter={() => setSelectedId(cmdId)}
+                  onClick={() => {
+                    onSelectWorkflow(w.id)
+                    onClose()
+                  }}
+                >
+                  <span className="keel-issue-text">
+                    <BranchesOutlined style={{ marginRight: 6 }} />
+                    {w.request || shortId(w.id)}
+                  </span>
+                  <Tag color={antdTagColor(wfTone)} style={{ margin: 0 }}>
+                    {humanStatusLabel(w.status, meta)}
+                  </Tag>
+                </button>
+              )
+            })}
           </div>
         )}
 
-        {matchedGroups.length === 0 &&
-          matchedProjects.length === 0 &&
-          matchedWorkflows.length === 0 && (
-            <Empty description="没有匹配的任务或项目" image={Empty.PRESENTED_IMAGE_SIMPLE} />
-          )}
+        {quickActions.length > 0 && (
+          <div>
+            <div className="keel-side-label" style={{ marginBottom: 4 }}>
+              快捷操作
+            </div>
+            {quickActions.map((act) => {
+              const cmdId = `act:${act.id}`
+              const entry = commandById.get(cmdId)
+              const isSelected = activeCommand?.id === cmdId
+              return (
+                <button
+                  key={act.id}
+                  id={entry?.cmd.domId}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`keel-issue-item keel-palette-row keel-pressable${
+                    isSelected ? ' palette-active' : ''
+                  }`}
+                  onMouseEnter={() => setSelectedId(cmdId)}
+                  onClick={() => {
+                    act.run()
+                    onClose()
+                  }}
+                >
+                  <span className="keel-issue-text">
+                    {act.icon}
+                    {act.label}
+                  </span>
+                  <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>命令</span>
+                </button>
+              )
+            })}
+          </div>
+        )}
+
+        {flatCommands.length === 0 && (
+          <Empty
+            description="没有匹配的任务、项目或快捷操作"
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+          />
+        )}
+      </div>
+
+      <div className="keel-palette-footer">
+        <span>↑↓ 选择</span>
+        <span>↵ 打开</span>
+        <span>Esc 关闭</span>
       </div>
     </Modal>
   )

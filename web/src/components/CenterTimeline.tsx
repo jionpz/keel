@@ -2,22 +2,32 @@ import {
   CheckCircleFilled,
   CloseCircleFilled,
   CompassOutlined,
+  DownOutlined,
   PauseCircleOutlined,
 } from '@ant-design/icons'
 import { Empty, Segmented, Tag } from 'antd'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { TimelineEntry, WorkspaceDetailModel } from '../utils/detailViewModel.js'
 import { groupTimelineByDay } from '../utils/detailViewModel.js'
 import { fmtClock } from '../utils/format.js'
+import { antdTagColor } from '../utils/statusText.js'
 import {
   groupTimelineByStage,
   type TimelineStageGroup,
   type TimelineStageTone,
 } from '../utils/timelineGroups.js'
+import { usePrefersReducedMotion } from '../utils/uiHelpers.js'
+import { SmoothCollapse } from './SmoothCollapse.js'
 import { ActorIcon, TimelineEventCard } from './TimelineEventCard.js'
+
+export interface TimelineFocusRequest {
+  readonly eventId: string
+  readonly seq: number
+}
 
 interface CenterTimelineProps {
   readonly model: WorkspaceDetailModel
+  readonly focusRequest?: TimelineFocusRequest | null
 }
 
 type TimelineMode = 'stages' | 'events' | 'tools'
@@ -65,18 +75,28 @@ function ToneTag({ tone, label }: { readonly tone: TimelineStageTone; readonly l
 function TimelineStageCard({
   group,
   expanded,
+  highlighted,
   onToggle,
 }: {
   readonly group: TimelineStageGroup
   readonly expanded: boolean
+  readonly highlighted: boolean
   readonly onToggle: () => void
 }) {
   const fallback = group.highlights.join(' · ')
   const receipt = group.receipt
   const facts = receipt?.facts ?? []
   return (
-    <div className={`keel-stage-card ${group.tone}`}>
-      <button type="button" className="keel-stage-head" aria-expanded={expanded} onClick={onToggle}>
+    <div
+      id={`stage-card-${group.stage}`}
+      className={`keel-stage-card ${group.tone}${highlighted ? ' keel-highlight-pulse' : ''}`}
+    >
+      <button
+        type="button"
+        className="keel-stage-head keel-pressable"
+        aria-expanded={expanded}
+        onClick={onToggle}
+      >
         <span className="keel-stage-icon">
           <ActorIcon kind={stageActorKind(group.stage)} />
         </span>
@@ -89,7 +109,10 @@ function TimelineStageCard({
               <span className="keel-stage-range">
                 {stageRangeLabel(group.firstIso, group.lastIso)}
               </span>
-              <span className="keel-stage-toggle">{expanded ? '收起' : '展开'}</span>
+              <span className="keel-stage-toggle">
+                <span>{expanded ? '收起' : '展开'}</span>
+                <DownOutlined className={`keel-stage-chevron${expanded ? ' expanded' : ''}`} />
+              </span>
             </span>
           </span>
           {receipt?.claim ? (
@@ -117,21 +140,33 @@ function TimelineStageCard({
           {receipt?.next ? <span className="keel-stage-next">下一步 · {receipt.next}</span> : null}
         </span>
       </button>
-      {expanded ? (
+      <SmoothCollapse open={expanded}>
         <div className="keel-stage-body">
           {group.entries.map((entry) => (
             <TimelineEventCard key={entry.id} entry={entry} showProgress={false} />
           ))}
         </div>
-      ) : null}
+      </SmoothCollapse>
     </div>
   )
 }
 
-export function CenterTimeline({ model }: CenterTimelineProps) {
+export function CenterTimeline({ model, focusRequest = null }: CenterTimelineProps) {
   const [mode, setMode] = useState<TimelineMode>('stages')
   const [showProgress, setShowProgress] = useState(false)
   const [expandedStages, setExpandedStages] = useState<ReadonlySet<string>>(new Set())
+  const [highlightedEventId, setHighlightedEventId] = useState<string | null>(null)
+  const [highlightedStageKey, setHighlightedStageKey] = useState<string | null>(null)
+  const reducedMotion = usePrefersReducedMotion()
+  const pulseTimerRef = useRef<number | null>(null)
+  const lastHandledFocusSeqRef = useRef<number>(0)
+  const modeRef = useRef<TimelineMode>(mode)
+  modeRef.current = mode
+
+  const hasProgressRuns = useMemo(
+    () => model.timeline.some((entry) => Boolean(entry.run)),
+    [model.timeline],
+  )
 
   const entries = useMemo(() => {
     if (mode === 'tools') return model.timeline.filter((entry) => entry.isToolEvent)
@@ -143,6 +178,16 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
 
   const dayGroups = useMemo(() => groupTimelineByDay(entries), [entries])
   const stageGroups = useMemo(() => groupTimelineByStage(entries), [entries])
+  const availableStageKeys = useMemo(
+    () => new Set(stageGroups.map((group) => group.stage)),
+    [stageGroups],
+  )
+
+  useEffect(() => {
+    return () => {
+      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current)
+    }
+  }, [])
 
   // “查看最近事件”仍要能滚到节点；阶段卡片折叠时，先把最新事件所在阶段展开。
   useEffect(() => {
@@ -157,6 +202,37 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
     )
   }, [model.inspector.latestEventId, model.timeline])
 
+  // 响应外部跳转到指定事件（每条 focusRequest.seq 只消费一次，不打断用户后续切回或轮询）
+  useEffect(() => {
+    if (!focusRequest) return
+    if (focusRequest.seq <= lastHandledFocusSeqRef.current) return
+    const target = model.timeline.find((item) => item.id === focusRequest.eventId)
+    if (!target) return
+    lastHandledFocusSeqRef.current = focusRequest.seq
+
+    if (target.run || target.isToolEvent) {
+      setMode('events')
+      if (target.run) setShowProgress(true)
+    } else if (modeRef.current === 'stages') {
+      const group = groupTimelineByStage([target])[0]
+      if (group) {
+        setExpandedStages((prev) => (prev.has(group.id) ? prev : new Set([...prev, group.id])))
+      }
+    }
+
+    setHighlightedEventId(target.id)
+    if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current)
+    pulseTimerRef.current = window.setTimeout(() => {
+      setHighlightedEventId(null)
+    }, 1050)
+
+    const raf = window.requestAnimationFrame(() => {
+      const el = document.getElementById(`timeline-${target.id}`)
+      el?.scrollIntoView?.({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' })
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [focusRequest, model.timeline, reducedMotion])
+
   const toggleStage = (stageId: string) => {
     setExpandedStages((previous) => {
       const next = new Set(previous)
@@ -166,14 +242,34 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
     })
   }
 
+  const allExpanded =
+    stageGroups.length > 0 && stageGroups.every((group) => expandedStages.has(group.id))
+
+  const toggleAllStages = () => {
+    if (allExpanded) {
+      setExpandedStages(new Set())
+      return
+    }
+    setExpandedStages(new Set(stageGroups.map((group) => group.id)))
+  }
+
+  const handleStepClick = (stepKey: string) => {
+    const stageId = `stage-${stepKey}`
+    setMode('stages')
+    setExpandedStages((prev) => (prev.has(stageId) ? prev : new Set([...prev, stageId])))
+    setHighlightedStageKey(stepKey)
+    if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current)
+    pulseTimerRef.current = window.setTimeout(() => {
+      setHighlightedStageKey(null)
+    }, 1050)
+    window.requestAnimationFrame(() => {
+      const el = document.getElementById(`stage-card-${stepKey}`)
+      el?.scrollIntoView?.({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'nearest' })
+    })
+  }
+
   const emptyDescription =
     mode === 'tools' ? '暂无工具事件记录' : mode === 'stages' ? '暂无阶段记录' : '暂无动态事件'
-  const hint =
-    mode === 'stages'
-      ? '按阶段折叠：每张卡汇总该阶段的尝试、结果和检查；展开可看每次尝试。想看逐条记录，切到全部事件。'
-      : mode === 'tools'
-        ? '只显示工具调用；运行摘要和文字消息需要切到全部事件。'
-        : '关键事件只保留状态变化和结论；显示进展明细会额外列出运行过程，只有带文字说明时才展开。'
 
   return (
     <main className="keel-col-center">
@@ -191,67 +287,57 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
               ))}
           </div>
         </div>
-        <Tag
-          color={
-            model.statusTone === 'done'
-              ? 'success'
-              : model.statusTone === 'failed'
-                ? 'error'
-                : model.statusTone === 'waiting'
-                  ? 'warning'
-                  : model.statusTone === 'running'
-                    ? 'green'
-                    : 'default'
-          }
-          style={{ margin: 0, fontWeight: 600 }}
-        >
+        <Tag color={antdTagColor(model.statusTone)} style={{ margin: 0, fontWeight: 600 }}>
           {model.statusLabel}
         </Tag>
       </div>
 
       <section className="keel-stepper" aria-label="阶段进度">
-        {model.steps.map((step, idx) => (
-          <div key={step.key} className="keel-step-item">
-            <div className={`keel-step-node ${step.status}`}>
-              <span className="keel-step-main">
-                {step.status === 'done' ? (
-                  <CheckCircleFilled style={{ color: 'var(--keel-emerald)' }} />
-                ) : step.status === 'active' ? (
-                  <span
-                    style={{
-                      width: 12,
-                      height: 12,
-                      borderRadius: '50%',
-                      background: 'var(--keel-emerald)',
-                      display: 'inline-block',
-                    }}
-                  />
-                ) : step.status === 'waiting' ? (
-                  <PauseCircleOutlined style={{ color: 'var(--keel-amber)' }} />
-                ) : step.status === 'failed' ? (
-                  <CloseCircleFilled style={{ color: 'var(--keel-red)' }} />
-                ) : (
-                  <span
-                    style={{
-                      width: 12,
-                      height: 12,
-                      borderRadius: '50%',
-                      border: '1.5px solid var(--keel-ink-3)',
-                      display: 'inline-block',
-                    }}
-                  />
-                )}
-                <span>{step.label}</span>
-                <span className={`keel-step-status ${step.status}`}>
-                  {STEP_STATUS_LABELS[step.status]}
-                </span>
+        {model.steps.map((step, idx) => {
+          const canJump = availableStageKeys.has(step.key)
+          const nodeInner = (
+            <span className="keel-step-main">
+              {step.status === 'done' ? (
+                <CheckCircleFilled
+                  className="keel-step-check"
+                  style={{ color: 'var(--keel-emerald)' }}
+                />
+              ) : step.status === 'active' ? (
+                <span className="keel-step-dot-active" />
+              ) : step.status === 'waiting' ? (
+                <PauseCircleOutlined style={{ color: 'var(--keel-amber)' }} />
+              ) : step.status === 'failed' ? (
+                <CloseCircleFilled style={{ color: 'var(--keel-red)' }} />
+              ) : (
+                <span className="keel-step-dot-pending" />
+              )}
+              <span>{step.label}</span>
+              <span className={`keel-step-status ${step.status}`}>
+                {STEP_STATUS_LABELS[step.status]}
               </span>
+            </span>
+          )
+
+          return (
+            <div key={step.key} className="keel-step-item">
+              {canJump ? (
+                <button
+                  type="button"
+                  className={`keel-step-node keel-step-btn keel-pressable-compact ${step.status}`}
+                  onClick={() => handleStepClick(step.key)}
+                  title={`查看「${step.label}」阶段记录`}
+                >
+                  {nodeInner}
+                </button>
+              ) : (
+                <div className={`keel-step-node ${step.status}`}>{nodeInner}</div>
+              )}
+              {idx < model.steps.length - 1 && (
+                <span className={`keel-step-line${step.status === 'done' ? ' done' : ''}`} />
+              )}
             </div>
-            {idx < model.steps.length - 1 && (
-              <span className={`keel-step-line${step.status === 'done' ? ' done' : ''}`} />
-            )}
-          </div>
-        ))}
+          )
+        })}
       </section>
 
       <div className="keel-objective-line">
@@ -272,7 +358,7 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
               { label: '仅工具事件', value: 'tools' },
             ]}
           />
-          {mode === 'events' ? (
+          {mode === 'events' && hasProgressRuns ? (
             <Segmented
               size="small"
               value={showProgress ? 'detail' : 'key'}
@@ -285,40 +371,60 @@ export function CenterTimeline({ model }: CenterTimelineProps) {
           ) : null}
         </div>
       </div>
-      <p className="keel-timeline-hint">{hint}</p>
 
-      {mode === 'stages' ? (
-        stageGroups.length === 0 ? (
+      <div key={mode} className="keel-panel-enter">
+        {mode === 'stages' ? (
+          stageGroups.length === 0 ? (
+            <Empty description={emptyDescription} image={Empty.PRESENTED_IMAGE_SIMPLE} />
+          ) : (
+            <>
+              <div className="keel-stage-bar">
+                <div className="keel-stage-day">
+                  {stageDayLabel(stageGroups[0]?.firstIso ?? '')}
+                </div>
+                {stageGroups.length >= 2 ? (
+                  <button
+                    type="button"
+                    className="keel-stage-expand-all keel-pressable-compact"
+                    onClick={toggleAllStages}
+                  >
+                    {allExpanded ? '全部收起' : '全部展开'}
+                  </button>
+                ) : null}
+              </div>
+              <div className="keel-stage-list">
+                {stageGroups.map((group) => (
+                  <TimelineStageCard
+                    key={group.id}
+                    group={group}
+                    expanded={expandedStages.has(group.id)}
+                    highlighted={highlightedStageKey === group.stage}
+                    onToggle={() => toggleStage(group.id)}
+                  />
+                ))}
+              </div>
+            </>
+          )
+        ) : entries.length === 0 ? (
           <Empty description={emptyDescription} image={Empty.PRESENTED_IMAGE_SIMPLE} />
         ) : (
-          <>
-            <div className="keel-stage-day">{stageDayLabel(stageGroups[0]?.firstIso ?? '')}</div>
-            <div className="keel-stage-list">
-              {stageGroups.map((group) => (
-                <TimelineStageCard
-                  key={group.id}
-                  group={group}
-                  expanded={expandedStages.has(group.id)}
-                  onToggle={() => toggleStage(group.id)}
-                />
-              ))}
-            </div>
-          </>
-        )
-      ) : entries.length === 0 ? (
-        <Empty description={emptyDescription} image={Empty.PRESENTED_IMAGE_SIMPLE} />
-      ) : (
-        <div className="keel-feed">
-          {dayGroups.map((day) => (
-            <div key={day.key} className="keel-feed-day-group">
-              <div className="keel-feed-day">{day.label}</div>
-              {day.entries.map((entry) => (
-                <TimelineEventCard key={entry.id} entry={entry} showProgress={showProgress} />
-              ))}
-            </div>
-          ))}
-        </div>
-      )}
+          <div className="keel-feed">
+            {dayGroups.map((day) => (
+              <div key={day.key} className="keel-feed-day-group">
+                <div className="keel-feed-day">{day.label}</div>
+                {day.entries.map((entry) => (
+                  <TimelineEventCard
+                    key={entry.id}
+                    entry={entry}
+                    showProgress={showProgress}
+                    highlighted={highlightedEventId === entry.id}
+                  />
+                ))}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </main>
   )
 }

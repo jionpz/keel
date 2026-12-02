@@ -11,6 +11,7 @@ import {
   periodTrendTitle,
   sliceStatsForPeriod,
 } from '../utils/overviewStats.js'
+import { antdTagColor, statusToneOf } from '../utils/statusText.js'
 import { isTerminalWorkItem, recordNeedsHuman, statusDisplayLabel } from '../utils/workItems.js'
 
 interface OverviewViewProps {
@@ -47,7 +48,7 @@ export function OverviewView({
   )
 
   return (
-    <div className="keel-page-scroll">
+    <div className="keel-page-scroll keel-view-enter">
       <div className="keel-page-container">
         <div
           style={{
@@ -84,7 +85,7 @@ export function OverviewView({
 
         <Row gutter={[16, 16]}>
           <Col xs={12} md={6}>
-            <Card size="small">
+            <Card size="small" className="keel-stat-card">
               <Statistic
                 title={
                   <span>
@@ -95,27 +96,50 @@ export function OverviewView({
                   </span>
                 }
                 value={periodStats.runs}
+                formatter={(val) => (
+                  <span key={`${period}-runs-${String(val)}`} className="keel-num-tick tabular">
+                    {val}
+                  </span>
+                )}
               />
             </Card>
           </Col>
           <Col xs={12} md={6}>
-            <Card size="small">
+            <Card size="small" className="keel-stat-card">
               <Statistic
                 title={periodCardTitle('success', period)}
                 value={`${periodStats.ok} / ${periodStats.failed}`}
+                formatter={(val) => (
+                  <span key={`${period}-succ-${String(val)}`} className="keel-num-tick tabular">
+                    {val}
+                  </span>
+                )}
               />
             </Card>
           </Col>
           <Col xs={12} md={6}>
-            <Card size="small">
-              <Statistic title={periodCardTitle('done', period)} value={periodStats.done} />
+            <Card size="small" className="keel-stat-card">
+              <Statistic
+                title={periodCardTitle('done', period)}
+                value={periodStats.done}
+                formatter={(val) => (
+                  <span key={`${period}-done-${String(val)}`} className="keel-num-tick tabular">
+                    {val}
+                  </span>
+                )}
+              />
             </Card>
           </Col>
           <Col xs={12} md={6}>
-            <Card size="small">
+            <Card size="small" className="keel-stat-card">
               <Statistic
                 title={periodCardTitle('cost', period)}
                 value={fmtCost(periodStats.cost)}
+                formatter={(val) => (
+                  <span key={`${period}-cost-${String(val)}`} className="keel-num-tick tabular">
+                    {val}
+                  </span>
+                )}
               />
             </Card>
           </Col>
@@ -124,53 +148,36 @@ export function OverviewView({
         {periodStats.days.length > 0 && (
           <Card size="small" title={periodTrendTitle(period)}>
             <div
+              className="keel-trend-grid"
               style={{
-                display: 'grid',
                 gridTemplateColumns: `repeat(${periodStats.days.length}, minmax(0, 1fr))`,
-                gap: 6,
-                alignItems: 'end',
-                height: 110,
-                paddingTop: 12,
-                paddingBottom: 6,
-                borderBottom: '1px solid var(--keel-border-soft)',
               }}
             >
-              {periodStats.days.map((d) => {
+              {periodStats.days.map((d, idx) => {
                 const runs = Number(d.runs || 0)
-                const h = runs > 0 ? Math.max(6, Math.round((runs / maxRuns) * 80)) : 1
+                const ratio = runs > 0 ? Math.max(0.08, Math.min(1, runs / maxRuns)) : 0.02
+                const tone =
+                  runs === 0 ? 'empty' : d.runs_failed > 0 && d.runs_ok === 0 ? 'failed' : 'ok'
+                const showDenseLabel = periodStats.days.length <= 7 || idx % 2 === 0
                 return (
-                  <div
+                  <Tooltip
                     key={d.date}
                     title={`${d.date}：${runs} 次（成功 ${d.runs_ok} / 失败 ${d.runs_failed}）`}
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      alignItems: 'center',
-                      gap: 4,
-                    }}
                   >
-                    <div
-                      style={{
-                        width: '100%',
-                        maxWidth: 26,
-                        height: h,
-                        borderRadius: runs > 0 ? 4 : 0,
-                        background:
-                          runs === 0
-                            ? 'var(--keel-border-soft)'
-                            : d.runs_failed > 0 && d.runs_ok === 0
-                              ? 'var(--keel-red)'
-                              : 'var(--keel-emerald)',
-                        opacity: runs === 0 ? 1 : 0.88,
-                      }}
-                    />
-                    <span
-                      className="tabular"
-                      style={{ fontSize: 10.5, color: 'var(--keel-ink-3)' }}
-                    >
-                      {d.date.slice(5)}
-                    </span>
-                  </div>
+                    <div className="keel-trend-col">
+                      <div className="keel-trend-track">
+                        <div
+                          className={`keel-trend-bar ${tone}`}
+                          style={{ transform: `scaleY(${ratio})` }}
+                        />
+                      </div>
+                      <span
+                        className={`keel-trend-date tabular${showDenseLabel ? '' : ' keel-trend-date-alt'}`}
+                      >
+                        {d.date.slice(5)}
+                      </span>
+                    </div>
+                  </Tooltip>
                 )
               })}
             </div>
@@ -191,10 +198,11 @@ export function OverviewView({
                 <Table
                   size="small"
                   pagination={false}
+                  scroll={{ x: 'max-content' }}
                   rowKey="id"
                   dataSource={activeItems}
                   onRow={(record) => ({
-                    style: { cursor: 'pointer' },
+                    className: 'keel-table-row-link',
                     onClick: () => onSelectItem(record),
                   })}
                   columns={[
@@ -212,11 +220,14 @@ export function OverviewView({
                       title: '状态',
                       key: 'status',
                       width: 120,
-                      render: (_v, r) => (
-                        <Tag color={recordNeedsHuman(r) ? 'warning' : 'green'}>
-                          {statusDisplayLabel(r, meta)}
-                        </Tag>
-                      ),
+                      render: (_v, r) => {
+                        const tone = statusToneOf(r.status, {
+                          needsHuman: recordNeedsHuman(r),
+                          decisionStatus: r.decision_status ?? null,
+                          controlMode: r.control_mode ?? null,
+                        })
+                        return <Tag color={antdTagColor(tone)}>{statusDisplayLabel(r, meta)}</Tag>
+                      },
                     },
                     {
                       title: '更新',
@@ -244,7 +255,7 @@ export function OverviewView({
                   <button
                     key={p.repo}
                     type="button"
-                    className="keel-relation-pill"
+                    className="keel-relation-pill keel-pressable"
                     style={{ justifyContent: 'space-between', padding: '10px 12px' }}
                     onClick={() => onSelectProject(p.repo)}
                   >

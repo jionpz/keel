@@ -24,6 +24,7 @@ import {
   type StatsDay,
   sliceStatsForPeriod,
 } from './utils/overviewStats.js'
+import { antdTagColor, humanStatusLabel, statusToneOf } from './utils/statusText.js'
 import { describeTimelineEvent, mergeAttemptStarts } from './utils/timelineFacts.js'
 import {
   completionTargetLabel,
@@ -62,6 +63,9 @@ beforeAll(() => {
     observe() {}
     unobserve() {}
     disconnect() {}
+  }
+  if (!Element.prototype.scrollIntoView) {
+    Element.prototype.scrollIntoView = vi.fn()
   }
 })
 
@@ -1636,5 +1640,431 @@ describe('Keel AntD 三栏工作台 UI 集成', () => {
     })
 
     metaTag.remove()
+  })
+})
+
+describe('UX 简化与状态一致性补充用例', () => {
+  it('统一状态色映射覆盖 CHECKING / PROCESSING / paused / failed / done', () => {
+    expect(statusToneOf('RUNNING')).toBe('running')
+    expect(statusToneOf('CHECKING')).toBe('running')
+    expect(statusToneOf('PR_OPENED')).toBe('running')
+    expect(antdTagColor(statusToneOf('RUNNING'))).toBe('green')
+    expect(statusToneOf('WAITING_HUMAN')).toBe('waiting')
+    expect(statusToneOf('WAITING_HUMAN', { decisionStatus: 'PROCESSING' })).toBe('running')
+    expect(antdTagColor(statusToneOf('WAITING_HUMAN'))).toBe('warning')
+    expect(statusToneOf('PAUSED')).toBe('paused')
+    expect(antdTagColor(statusToneOf('PAUSED'))).toBe('default')
+    expect(statusToneOf('FAILED')).toBe('failed')
+    expect(antdTagColor(statusToneOf('FAILED'))).toBe('error')
+    expect(statusToneOf('CANCELLED')).toBe('failed')
+    expect(statusToneOf('DONE')).toBe('done')
+    expect(antdTagColor(statusToneOf('DONE'))).toBe('success')
+    expect(statusToneOf('RUNNING', { needsHuman: true })).toBe('waiting')
+    expect(statusToneOf('S-DEVELOPING', { controlMode: 'paused' })).toBe('paused')
+    expect(humanStatusLabel('CANCELLED')).toBe('已取消')
+  })
+
+  it('无 PR 不渲染「暂无关联 PR」，无对话与决策不显示空「完整对话」Tab', async () => {
+    const cleanup = stubConsoleForTicket(makeDoneTicket(false))
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByText('团队动态')).toBeTruthy()
+    })
+    expect(screen.queryByText('暂无关联 PR')).toBeNull()
+    expect(screen.queryByText('完整对话')).toBeNull()
+    cleanup()
+  })
+
+  it('取消 Ticket 需要 Popconfirm 二次确认，控制失败在无对话场景也以 alert 可见', async () => {
+    const base = makeDoneTicket(false)
+    const calls: { url: string; method: string }[] = []
+    let failControl = false
+    const runningDetail: TicketDetailResponse = {
+      ...base,
+      ticket: {
+        ...base.ticket,
+        id: 't-running',
+        current_stage: 'execute',
+        status: 'RUNNING',
+      },
+      stages: [stageRecord({ stage: 'execute', status: 'RUNNING', ended_at: null })],
+      events: [
+        {
+          seq: 1,
+          task_id: 't-running',
+          type: 'ManagedTicketStageStarted',
+          payload: { stage: 'execute', attempt: 1 },
+          occurred_at: '2026-11-28T09:30:00Z',
+        },
+        {
+          seq: 2,
+          task_id: 't-running',
+          type: 'ManagedTicketProgress',
+          payload: { stage: 'execute', stageId: 's-execute', attempt: 1, message: '执行中信号' },
+          occurred_at: '2026-11-28T09:31:00Z',
+        },
+      ],
+    }
+
+    const metaTag = document.createElement('meta')
+    metaTag.name = 'keel-console-token'
+    metaTag.content = 'ui-test-token'
+    document.head.appendChild(metaTag)
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      calls.push({ url, method: init?.method ?? 'GET' })
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: { RUNNING: '进行中' },
+          managedStageLabels: { execute: '开发' },
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: [],
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+        })
+      }
+      if (url === '/api/workflows') {
+        return okJson({
+          workflows: [
+            {
+              id: 'wf-run',
+              repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              tickets: [
+                {
+                  node_key: 'run',
+                  ticket_task_id: 't-running',
+                  ticket_id: 'keel-run',
+                  external_issue: 'jionpz/keel#199',
+                  ticket_title: '运行中任务',
+                  ticket_status: 'RUNNING',
+                  current_stage: 'execute',
+                },
+              ],
+            },
+          ],
+        })
+      }
+      if (url === '/api/tickets/t-running') return okJson(runningDetail)
+      if (url === '/api/tickets/t-running/control') {
+        if (failControl) {
+          return new Response(JSON.stringify({ ok: false, error: '拒绝取消：状态冲突' }), {
+            status: 409,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return okJson({ ok: true })
+      }
+      return okJson({})
+    })
+
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '取消该 Ticket' })).toBeTruthy()
+    })
+
+    // 点击取消按钮：弹出携带标题的确认框，不直接发 POST
+    fireEvent.click(screen.getByRole('button', { name: '取消该 Ticket' }))
+    await waitFor(() => {
+      expect(screen.getByText(/确认取消「#180 控制台收口」？/)).toBeTruthy()
+    })
+    expect(calls.some((c) => c.url.endsWith('/control') && c.method === 'POST')).toBe(false)
+
+    // 先测失败反馈：无对话场景下点击暂停失败也应出现 role="alert"
+    failControl = true
+    fireEvent.click(screen.getByRole('button', { name: /暂\s*停/ }))
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('拒绝取消：状态冲突')
+    })
+
+    // 恢复正常后再确认取消
+    failControl = false
+    fireEvent.click(screen.getByRole('button', { name: '确认取消' }))
+    await waitFor(() => {
+      expect(calls.some((c) => c.url.endsWith('/control') && c.method === 'POST')).toBe(true)
+    })
+
+    metaTag.remove()
+  })
+
+  it('「在中栏查看最近事件」只消费一次，不阻断用户手动切回阶段概览', async () => {
+    const base = makeDoneTicket(false)
+    const detail: TicketDetailResponse = {
+      ...base,
+      ticket: {
+        ...base.ticket,
+        id: 't-jump',
+        current_stage: 'execute',
+        status: 'RUNNING',
+      },
+      stages: [stageRecord({ stage: 'execute', status: 'RUNNING', ended_at: null })],
+      events: [
+        {
+          seq: 1,
+          task_id: 't-jump',
+          type: 'ManagedTicketStageStarted',
+          payload: { stage: 'execute', attempt: 1 },
+          occurred_at: '2026-11-28T09:30:00Z',
+        },
+        {
+          seq: 2,
+          task_id: 't-jump',
+          type: 'ManagedTicketProgress',
+          payload: { stage: 'execute', stageId: 's-execute', attempt: 1, message: '执行中信号' },
+          occurred_at: '2026-11-28T09:31:00Z',
+        },
+      ],
+    }
+
+    const scrollSpy = vi.spyOn(Element.prototype, 'scrollIntoView')
+    const metaTag = document.createElement('meta')
+    metaTag.name = 'keel-console-token'
+    metaTag.content = 'ui-test-token'
+    document.head.appendChild(metaTag)
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: { RUNNING: '进行中' },
+          managedStageLabels: { execute: '开发' },
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: [],
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+        })
+      }
+      if (url === '/api/workflows') {
+        return okJson({
+          workflows: [
+            {
+              id: 'wf-jump',
+              repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              tickets: [
+                {
+                  node_key: 'jump',
+                  ticket_task_id: 't-jump',
+                  ticket_id: 'keel-jump',
+                  external_issue: 'jionpz/keel#200',
+                  ticket_title: '跳转测试',
+                  ticket_status: 'RUNNING',
+                  current_stage: 'execute',
+                },
+              ],
+            },
+          ],
+        })
+      }
+      if (url === '/api/tickets/t-jump') return okJson(detail)
+      return okJson({})
+    })
+
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByText('在中栏查看最近事件')).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByText('在中栏查看最近事件'))
+    await waitFor(() => {
+      expect(screen.getAllByText('执行中信号').length).toBeGreaterThan(0)
+    })
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalledTimes(1)
+    })
+
+    // 用户手动切回「阶段概览」，应停留在阶段概览而不被跳回全部事件
+    fireEvent.click(screen.getByText('阶段概览'))
+    await waitFor(() => {
+      expect(screen.queryByText('执行中信号')).toBeNull()
+    })
+    expect(scrollSpy).toHaveBeenCalledTimes(1)
+    metaTag.remove()
+  })
+
+  it('A 切到延迟加载的 B 时不展示 A 的可写取消按钮，切到空仓库显示空状态', async () => {
+    const base = makeDoneTicket(false)
+    const detailA: TicketDetailResponse = {
+      ...base,
+      ticket: {
+        ...base.ticket,
+        id: 't-a',
+        ticket_id: 'keel-a',
+        ticket_title: 'Ticket A',
+        status: 'RUNNING',
+      },
+      node: { node_key: 'a', external_issue: 'jionpz/keel#101', acceptance: ['A'] },
+    }
+    const detailB: TicketDetailResponse = {
+      ...base,
+      ticket: {
+        ...base.ticket,
+        id: 't-b',
+        ticket_id: 'keel-b',
+        ticket_title: 'Ticket B',
+        status: 'RUNNING',
+      },
+      node: { node_key: 'b', external_issue: 'jionpz/keel#102', acceptance: ['B'] },
+    }
+    let resolveB!: (res: Response) => void
+    const calls: { url: string; method: string }[] = []
+
+    const metaTag = document.createElement('meta')
+    metaTag.name = 'keel-console-token'
+    metaTag.content = 'ui-test-token'
+    document.head.appendChild(metaTag)
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      calls.push({ url, method: init?.method ?? 'GET' })
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: { RUNNING: '进行中' },
+          managedStageLabels: {},
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: [],
+          repos: [
+            { id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' },
+            { id: 'r2', provider: 'github', repo: 'https://github.com/jionpz/empty.git' },
+          ],
+        })
+      }
+      if (url === '/api/workflows') {
+        return okJson({
+          workflows: [
+            {
+              id: 'wf-ab',
+              repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              tickets: [
+                {
+                  node_key: 'a',
+                  ticket_task_id: 't-a',
+                  ticket_id: 'keel-a',
+                  external_issue: 'jionpz/keel#101',
+                  ticket_title: 'Ticket A',
+                  ticket_status: 'RUNNING',
+                },
+                {
+                  node_key: 'b',
+                  ticket_task_id: 't-b',
+                  ticket_id: 'keel-b',
+                  external_issue: 'jionpz/keel#102',
+                  ticket_title: 'Ticket B',
+                  ticket_status: 'RUNNING',
+                },
+              ],
+            },
+          ],
+        })
+      }
+      if (url === '/api/tickets/t-a') return okJson(detailA)
+      if (url === '/api/tickets/t-b') {
+        return new Promise<Response>((resolve) => {
+          resolveB = resolve
+        })
+      }
+      if (url.endsWith('/control')) return okJson({ ok: true })
+      return okJson({})
+    })
+
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '#101 Ticket A' })).toBeTruthy()
+    })
+
+    // 切换到 B（详情仍在加载中）
+    fireEvent.click(screen.getByTitle(/#102 Ticket B/))
+    // 必须隐藏 A 的详情与可写取消按钮，显示加载骨架屏
+    expect(screen.queryByRole('heading', { name: '#101 Ticket A' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '取消该 Ticket' })).toBeNull()
+
+    // B 响应到达后才出现 B 的详情与取消按钮
+    resolveB(
+      new Response(JSON.stringify(detailB), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '#102 Ticket B' })).toBeTruthy()
+    })
+
+    // 切换到空项目 empty，必须显示空态而非保留 keel 的 Ticket B
+    fireEvent.click(screen.getByTestId('global-search-trigger'))
+    const searchInput = await screen.findByRole('combobox')
+    fireEvent.change(searchInput, { target: { value: 'empty' } })
+    fireEvent.keyDown(searchInput, { key: 'Enter' })
+    await waitFor(() => {
+      expect(screen.getByText('当前项目暂无可查看的任务或 Ticket')).toBeTruthy()
+    })
+    expect(screen.queryByRole('button', { name: '取消该 Ticket' })).toBeNull()
+    expect(calls.some((c) => c.method === 'POST')).toBe(false)
+
+    metaTag.remove()
+  })
+
+  it('CommandPalette 支持键盘 ArrowDown 切换目标与 IME 组合保护', async () => {
+    const cleanup = stubConsoleForTicket(makeDoneTicket(false))
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByTestId('global-search-trigger')).toBeTruthy()
+    })
+    fireEvent.click(screen.getByTestId('global-search-trigger'))
+    const input = await screen.findByRole('combobox')
+    // 搜索 "工作" 会匹配多个快捷操作（切换到 Issue 工作台 / 打开托管工作流图谱）
+    fireEvent.change(input, { target: { value: '工作' } })
+    // 组合输入期间的 Enter 不应执行命令
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true, keyCode: 229 })
+    expect(screen.getByRole('listbox')).toBeTruthy()
+
+    // ArrowDown 移到「打开托管工作流图谱」，再 Enter 执行
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => {
+      expect(screen.getByText('托管工作流图谱')).toBeTruthy()
+    })
+    cleanup()
   })
 })

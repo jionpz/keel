@@ -22,7 +22,7 @@ import {
   shortSha,
 } from './format.js'
 import { receiptFromStage, type StageReceipt } from './stageReceipt.js'
-import { humanizeStatusPrefix, humanStatusLabel } from './statusText.js'
+import { humanizeStatusPrefix, humanStatusLabel, statusToneOf } from './statusText.js'
 import type { TimelineCheck, TimelineFact, TimelineTechnicalField } from './timelineFacts.js'
 import { enrichTimelineDetails, mergeAttemptStarts } from './timelineFacts.js'
 
@@ -834,21 +834,23 @@ export function buildTicketViewModel(
 
   let bannerTone: InspectorModel['bannerTone'] = 'waiting'
   let bannerTitle = statusLabel
-  if (ticket.status === 'DONE' || ticket.status === 'PR_READY' || ticket.status === 'ARCHIVED') {
+  const mappedTone = statusToneOf(ticket.status, {
+    needsHuman: ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'WAITING_HUMAN',
+    decisionStatus: activeDecision?.status ?? null,
+  })
+  if (mappedTone === 'done') {
     bannerTone = 'done'
-  } else if (
-    ticket.status === 'FAILED' ||
-    ticket.status === 'CANCELLED' ||
-    ticket.status === 'PR_CHECKS_FAILED'
-  ) {
+  } else if (mappedTone === 'failed') {
     bannerTone = 'failed'
-  } else if (ticket.status === 'WAITING_HUMAN' || activeDecision?.status === 'WAITING_HUMAN') {
+  } else if (mappedTone === 'waiting') {
     bannerTone = 'waiting'
-  } else if (ticket.status === 'PAUSED') {
+  } else if (mappedTone === 'paused') {
     bannerTone = 'paused'
-  } else if (ticket.status === 'RUNNING') {
+  } else if (mappedTone === 'running') {
     bannerTone = 'running'
-    if (liveness.tone === 'stuck') bannerTitle = `进行中 · ${liveness.label}`
+    if (ticket.status === 'RUNNING' && liveness.tone === 'stuck') {
+      bannerTitle = `进行中 · ${liveness.label}`
+    }
   }
 
   const latestToolEv = [...groupedTimeline].reverse().find((t) => t.isToolEvent)

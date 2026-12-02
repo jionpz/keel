@@ -3,7 +3,7 @@ import { Alert, Button, Card, Collapse, Empty, Select, Space, Table, Tag, Toolti
 import type { ConsoleMeta, WorkflowDetailResponse, WorkflowRecord } from '../types.js'
 import { extractIssueRefNumber, fmtTime, shortId, shortSha } from '../utils/format.js'
 import type { StageReceipt } from '../utils/stageReceipt.js'
-import { humanStatusLabel } from '../utils/statusText.js'
+import { antdTagColor, humanStatusLabel, statusToneOf } from '../utils/statusText.js'
 import {
   completionTargetLabel,
   dependencyLabels,
@@ -78,7 +78,7 @@ export function WorkflowView({
   const evidenceSummary = summarizeEvidenceByNode(evidence, nodes)
 
   return (
-    <div className="keel-page-scroll">
+    <div className="keel-page-scroll keel-view-enter">
       <div className="keel-page-container">
         <div
           style={{
@@ -100,7 +100,7 @@ export function WorkflowView({
           </div>
 
           <Select
-            style={{ minWidth: 480, maxWidth: 640 }}
+            style={{ width: 'min(520px, 100%)' }}
             value={selectedWorkflowId ?? undefined}
             placeholder="选择托管工作流"
             onChange={(val) => {
@@ -120,7 +120,11 @@ export function WorkflowView({
             <Empty description="请选择或创建一个托管工作流" />
           </Card>
         ) : (
-          <>
+          <div
+            key={wf.id}
+            className="keel-panel-enter"
+            style={{ display: 'flex', flexDirection: 'column', gap: 20 }}
+          >
             <Card
               size="small"
               title={
@@ -131,11 +135,7 @@ export function WorkflowView({
                 </Tooltip>
               }
               extra={
-                <Tag
-                  color={
-                    wf.status === 'DONE' ? 'success' : wf.status === 'FAILED' ? 'error' : 'green'
-                  }
-                >
+                <Tag color={antdTagColor(statusToneOf(wf.status))}>
                   {humanStatusLabel(wf.status, meta)}
                 </Tag>
               }
@@ -163,8 +163,19 @@ export function WorkflowView({
               <Table
                 size="small"
                 pagination={false}
+                scroll={{ x: 'max-content' }}
                 rowKey={(r) => r.id ?? r.node_key ?? r.ticket_id ?? Math.random().toString()}
                 dataSource={[...nodes]}
+                onRow={(record) =>
+                  record.ticket_task_id
+                    ? {
+                        className: 'keel-table-row-link',
+                        onClick: () => {
+                          if (record.ticket_task_id) onOpenTicket(record.ticket_task_id)
+                        },
+                      }
+                    : {}
+                }
                 columns={[
                   {
                     title: '节点',
@@ -183,24 +194,13 @@ export function WorkflowView({
                   {
                     title: '状态',
                     key: 'status',
-                    width: 90,
+                    width: 96,
                     render: (_v, r) => {
                       const st = r.ticket_status ?? r.status ?? 'PENDING'
-                      return (
-                        <Tag
-                          color={
-                            st === 'WAITING_HUMAN' || st === 'PENDING'
-                              ? 'warning'
-                              : st === 'FAILED'
-                                ? 'error'
-                                : st === 'DONE'
-                                  ? 'success'
-                                  : 'green'
-                          }
-                        >
-                          {humanStatusLabel(st, meta)}
-                        </Tag>
-                      )
+                      const tone = statusToneOf(st, {
+                        needsHuman: r.decision_status === 'WAITING_HUMAN',
+                      })
+                      return <Tag color={antdTagColor(tone)}>{humanStatusLabel(st, meta)}</Tag>
                     },
                   },
                   {
@@ -232,7 +232,10 @@ export function WorkflowView({
                         <Button
                           type="link"
                           size="small"
-                          onClick={() => onOpenTicket(r.ticket_task_id ?? '')}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onOpenTicket(r.ticket_task_id ?? '')
+                          }}
                         >
                           打开三栏工作台
                         </Button>
@@ -256,6 +259,7 @@ export function WorkflowView({
                 <Table
                   size="small"
                   pagination={false}
+                  scroll={{ x: 'max-content' }}
                   rowKey={(r) => `${r.nodeId ?? 'none'}:${r.stage}`}
                   dataSource={evidenceSummary}
                   expandable={{
@@ -383,7 +387,7 @@ export function WorkflowView({
                 },
               ]}
             />
-          </>
+          </div>
         )}
       </div>
     </div>

@@ -1,9 +1,8 @@
 /**
  * keel 控制台登录页 —— 单文件 HTML（内联 CSS / JS，无构建、无外部资源）。
  *
- * 与 `console-page.ts` 同一套「冷纸 / 墨 / 单一信号色」的调色板，但布局独立：
+ * 与 `web/src/styles/app.css` 同一套「净白 / 翡翠绿」双主题调色板，但布局独立：
  * 登录页不加载任何事实数据，也不复用控制台主页面。
- * 改主色时两处一起改（`console-page.ts` 的 :root 与这里的 :root）。
  */
 
 /**
@@ -19,10 +18,19 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
 <meta name="keel-console-token" content="__KEEL_CONSOLE_TOKEN__" />
 <meta name="robots" content="noindex, nofollow" />
 <title>登录 · Keel 工程运行时控制台</title>
+<script>
+  (function () {
+    try {
+      var saved = localStorage.getItem('keel-theme');
+      var dark = saved === 'dark' || (!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    } catch (_e) {}
+  })();
+</script>
 <style>
   :root {
     color-scheme: light;
-    /* 与新版 Keel 工作台保持同一组翡翠绿 + 净白底色。 */
+    --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
     --paper: #f6f8f9;
     --panel: #f9fafb;
     --panel-2: #ffffff;
@@ -34,13 +42,41 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
     --rule-strong: rgba(17, 24, 39, 0.18);
     --hover: rgba(17, 24, 39, 0.04);
     --signal: #0d8a65;
-    --signal-wash: rgba(13, 138, 101, 0.10);
+    --signal-wash: rgba(13, 138, 101, 0.12);
+    --submit-bg: #0a7254;
+    --submit-hover: #085d44;
+    --submit-ink: #ffffff;
     --bad: #dc2626;
+    --bad-wash: rgba(220, 38, 38, 0.12);
     --grid: rgba(13, 138, 101, 0.045);
     --shadow: rgba(17, 24, 39, 0.12);
     --inset: rgba(255, 255, 255, 0.85);
     --mono: "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
     --sans: "Inter", "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --paper: #0f1419;
+    --panel: #1e2730;
+    --panel-2: #161d24;
+    --code-bg: #1e2730;
+    --ink: #f3f4f6;
+    --ink-2: #cbd5e1;
+    --ink-3: #94a3b8;
+    --rule: rgba(255, 255, 255, 0.08);
+    --rule-strong: #2a3541;
+    --hover: rgba(255, 255, 255, 0.06);
+    --signal: #10b981;
+    --signal-wash: rgba(16, 185, 129, 0.16);
+    --submit-bg: #10b981;
+    --submit-hover: #34d399;
+    --submit-ink: #042f24;
+    --bad: #f87171;
+    --bad-wash: rgba(248, 113, 113, 0.18);
+    --grid: rgba(16, 185, 129, 0.06);
+    --shadow: rgba(0, 0, 0, 0.45);
+    --inset: rgba(255, 255, 255, 0.04);
   }
 
   * { box-sizing: border-box; }
@@ -95,7 +131,7 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
     box-shadow:
       var(--inset) 0 1px 0 inset,
       0 28px 70px -40px var(--shadow);
-    animation: rise 0.42s ease both;
+    animation: rise 0.32s var(--ease-out-expo) both;
   }
 
   .brand {
@@ -108,7 +144,7 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
     width: 22px;
     height: 28px;
     flex: none;
-    color: var(--ink);
+    color: var(--signal);
   }
 
   .brand-text {
@@ -169,7 +205,7 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
     font-size: 15px;
     letter-spacing: 0.08em;
     outline: none;
-    transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+    transition: border-color 0.16s var(--ease-out-expo), box-shadow 0.16s var(--ease-out-expo), background 0.16s ease;
   }
 
   #password:focus {
@@ -178,7 +214,10 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
     box-shadow: 0 0 0 3px var(--signal-wash);
   }
 
-  #password[aria-invalid="true"] { border-color: var(--bad); }
+  #password[aria-invalid="true"] {
+    border-color: var(--bad);
+    box-shadow: 0 0 0 3px var(--bad-wash);
+  }
 
   .reveal {
     position: absolute;
@@ -193,11 +232,11 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
     color: var(--ink-3);
     font: 12px var(--sans);
     cursor: pointer;
-    transition: color 0.14s ease, background 0.14s ease;
+    transition: color 0.14s ease, background 0.14s ease, transform 0.1s ease;
   }
 
   .reveal:hover { color: var(--ink); background: var(--hover); }
-
+  .reveal:active { transform: translateY(-50%) scale(0.96); }
   .reveal:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
 
   .remember {
@@ -215,7 +254,7 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
     width: 15px;
     height: 15px;
     margin: 0;
-    accent-color: var(--ink);
+    accent-color: var(--signal);
     cursor: pointer;
   }
 
@@ -225,17 +264,17 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
     margin-top: 20px;
     border: 0;
     border-radius: 9px;
-    background: var(--signal);
-    color: #ffffff;
+    background: var(--submit-bg);
+    color: var(--submit-ink);
     font: 600 14px var(--sans);
     letter-spacing: 0.08em;
     cursor: pointer;
-    transition: opacity 0.16s ease, transform 0.08s ease;
+    transition: background-color 0.16s ease, opacity 0.16s ease, transform 0.1s cubic-bezier(0.2, 0, 0, 1);
   }
 
-  .submit:hover:not(:disabled) { opacity: 0.9; }
-  .submit:active:not(:disabled) { transform: translateY(1px); }
-  .submit:disabled { opacity: 0.55; cursor: progress; }
+  .submit:hover:not(:disabled) { background: var(--submit-hover); }
+  .submit:active:not(:disabled) { transform: scale(0.985); }
+  .submit:disabled { opacity: 0.58; cursor: progress; }
   .submit:focus-visible { outline: 2px solid var(--signal); outline-offset: 3px; }
 
   .error {
@@ -245,6 +284,7 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
     font-size: 12.5px;
     line-height: 1.6;
     color: var(--bad);
+    transition: opacity 0.16s var(--ease-out-expo);
   }
 
   .foot {
@@ -266,22 +306,24 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
   }
 
   @keyframes rise {
-    from { opacity: 0; transform: translateY(8px); }
+    from { opacity: 0; transform: translateY(8px) scale(0.99); }
     to { opacity: 1; transform: none; }
   }
 
   @keyframes shake {
-    10%, 90% { transform: translateX(-1px); }
-    20%, 80% { transform: translateX(2px); }
-    30%, 50%, 70% { transform: translateX(-3px); }
-    40%, 60% { transform: translateX(3px); }
+    0%, 100% { transform: translateX(0); }
+    18% { transform: translateX(-6px); }
+    36% { transform: translateX(5px); }
+    54% { transform: translateX(-3px); }
+    72% { transform: translateX(2px); }
   }
 
-  .card.shake { animation: shake 0.34s ease; }
+  .card.shake { animation: shake 0.32s var(--ease-out-expo); }
 
   @media (prefers-reduced-motion: reduce) {
     .card, .card.shake { animation: none; }
-    .submit { transition: none; }
+    .submit, #password, .reveal, .error { transition: none; }
+    .submit:active:not(:disabled) { transform: none; }
   }
 
   @media (max-width: 440px) {
@@ -293,9 +335,9 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
 </head>
 <body>
 <main class="shell">
-  <section class="card" aria-labelledby="login-title">
+  <section class="card" id="login-card" aria-labelledby="login-title">
     <div class="brand">
-      <svg class="glyph" viewBox="0 0 14 18" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+      <svg class="glyph" viewBox="0 0 14 18" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
         <path d="M1 2V10.4L4.4 15.8h5.2L13 10.4V6.2" stroke-linejoin="miter"/>
       </svg>
       <div class="brand-text">
@@ -343,6 +385,7 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
 </main>
 <script>
 (function () {
+  var card = document.getElementById('login-card');
   var form = document.getElementById('login-form');
   var input = document.getElementById('password');
   var submit = document.getElementById('submit');
@@ -356,10 +399,10 @@ export const CONSOLE_LOGIN_HTML = `<!doctype html>
   function setError(text) {
     error.textContent = text || '';
     input.setAttribute('aria-invalid', text ? 'true' : 'false');
-    if (text) {
-      form.classList.remove('shake');
-      void form.offsetWidth;
-      form.classList.add('shake');
+    if (text && card) {
+      card.classList.remove('shake');
+      void card.offsetWidth;
+      card.classList.add('shake');
     }
   }
 

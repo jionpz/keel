@@ -1,3 +1,5 @@
+@import "./motion.css";
+
 :root {
   --keel-bg: #f6f8f9;
   --keel-surface: #ffffff;
@@ -76,6 +78,7 @@ body {
 
 /* ─── Shell ─── */
 .keel-shell {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100vh;
@@ -90,22 +93,47 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 0 20px;
+  gap: 12px;
+  padding: 0 18px;
   background: var(--keel-surface);
   border-bottom: 1px solid var(--keel-border);
   z-index: 20;
 }
 
+.keel-top-progress {
+  position: absolute;
+  top: 50px;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  z-index: 25;
+  overflow: hidden;
+  background: var(--keel-emerald-wash);
+}
+
+.keel-top-progress::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: var(--keel-emerald);
+  transform-origin: left center;
+  animation: keel-top-bar-slide 1.1s var(--ease-in-out) infinite;
+}
+
 .keel-topbar-left {
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .keel-brand {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 8px;
   font-size: 16px;
@@ -115,22 +143,81 @@ body {
   cursor: pointer;
   border: 0;
   background: transparent;
-  padding: 0;
+  padding: 4px 6px;
+  border-radius: 7px;
+}
+
+.keel-brand:hover {
+  background: var(--keel-surface-subtle);
 }
 
 .keel-divider-v {
   width: 1px;
   height: 18px;
+  flex: 0 0 1px;
   background: var(--keel-border);
+}
+
+.keel-nav-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--keel-surface-subtle);
+  border: 1px solid var(--keel-border-soft);
+  flex: 0 0 auto;
+}
+
+.keel-nav-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--keel-ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.keel-nav-pill-btn:hover {
+  color: var(--keel-ink);
+}
+
+.keel-nav-pill-btn.active {
+  background: var(--keel-surface);
+  color: var(--keel-ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(17, 24, 39, 0.08);
+}
+
+.keel-nav-needs-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--keel-amber-wash);
+  color: var(--keel-amber-ink);
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .keel-breadcrumb {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   font-size: 13.5px;
   color: var(--keel-ink-2);
   min-width: 0;
+  overflow: hidden;
 }
 
 .keel-crumb-btn {
@@ -143,11 +230,16 @@ body {
   padding: 4px 8px;
   border-radius: 6px;
   cursor: pointer;
-  font-size: 13.5px;
+  font-size: 13px;
   max-width: 240px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.keel-crumb-btn.keel-crumb-view-mobile,
+.keel-crumb-view-mobile {
+  display: none;
 }
 
 .keel-crumb-btn:hover {
@@ -184,53 +276,130 @@ body {
 }
 
 .keel-search-trigger {
-  flex: 0 1 360px;
+  flex: 0 1 320px;
   width: 100%;
-  max-width: 380px;
-  height: 34px;
+  max-width: 340px;
+  height: 32px;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 12px;
+  padding: 0 10px;
   border-radius: 8px;
   border: 1px solid var(--keel-border);
   background: var(--keel-surface-subtle);
   color: var(--keel-ink-3);
-  font-size: 13px;
+  font-size: 12.5px;
   cursor: pointer;
-  transition:
-    border-color 0.15s,
-    background 0.15s;
 }
 
 .keel-search-trigger:hover {
   border-color: var(--keel-emerald);
   background: var(--keel-surface);
+  color: var(--keel-ink-2);
+}
+
+.keel-search-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.keel-kbd {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--keel-border);
+  background: var(--keel-surface);
+  color: var(--keel-ink-3);
+  font-family: var(--keel-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
 }
 
 .keel-topbar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex: 0 0 auto;
 }
 
 .keel-sync-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
   border-radius: 999px;
   background: var(--keel-surface-subtle);
+  border: 1px solid var(--keel-border-soft);
   color: var(--keel-ink-2);
   font-size: 12px;
+  overflow: hidden;
+}
+
+.keel-sync-refresh,
+.keel-sync-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  height: 28px;
+}
+
+.keel-sync-refresh {
+  padding: 0 9px 0 10px;
+}
+
+.keel-sync-toggle {
+  padding: 0 9px 0 7px;
+  color: var(--keel-ink-3);
+  font-size: 11px;
+}
+
+.keel-sync-refresh:hover,
+.keel-sync-toggle:hover {
+  background: var(--keel-border-soft);
+  color: var(--keel-ink);
+}
+
+.keel-sync-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--keel-border);
 }
 
 .keel-sync-dot {
+  position: relative;
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--keel-emerald);
+  transition: background-color var(--dur-fast) var(--ease-in-out);
+}
+
+.keel-sync-dot.ok {
+  background: var(--keel-emerald);
+}
+
+.keel-sync-dot.syncing {
+  background: var(--keel-emerald);
+}
+
+.keel-sync-dot.syncing::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: inherit;
+  animation: keel-ring-pulse var(--dur-pulse) var(--ease-in-out) infinite;
+}
+
+.keel-sync-dot.paused {
+  background: var(--keel-ink-3);
 }
 
 .keel-sync-dot.err {
@@ -241,23 +410,72 @@ body {
   background: var(--keel-amber);
 }
 
-/* ─── 3-Column Workspace ─── */
+/* ─── 3-Column Workspace & Resizable Splitters ─── */
 .keel-workspace {
   flex: 1 1 auto;
   display: grid;
-  grid-template-columns: 264px minmax(0, 1fr) 364px;
+  grid-template-columns:
+    var(--keel-left-w, 264px)
+    1px
+    minmax(0, 1fr)
+    1px
+    var(--keel-right-w, 364px);
   min-height: 0;
   overflow: hidden;
   background: var(--keel-surface);
 }
 
+.keel-workspace[data-resizing="true"] {
+  user-select: none;
+}
+
+.keel-splitter {
+  position: relative;
+  width: 7px;
+  height: 100%;
+  align-self: stretch;
+  justify-self: center;
+  margin: 0 -3px;
+  border: 0;
+  background: transparent;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 6;
+}
+
+.keel-splitter::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 1px;
+  background: var(--keel-border);
+  transition: background-color var(--dur-fast) var(--ease-in-out);
+}
+
+.keel-splitter:hover::after,
+.keel-splitter.active::after {
+  background: var(--keel-emerald);
+  width: 2px;
+  left: 2.5px;
+}
+
+.keel-skeleton-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 680px;
+  padding-top: 8px;
+}
+
 .keel-col-left {
-  border-right: 1px solid var(--keel-border);
   background: var(--keel-surface);
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 16px 14px;
   gap: 18px;
 }
@@ -265,18 +483,19 @@ body {
 .keel-col-center {
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 20px 28px 28px;
   background: var(--keel-surface);
   container-type: inline-size;
 }
 
 .keel-col-right {
-  border-left: 1px solid var(--keel-border);
   background: var(--keel-surface);
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 18px 20px;
   gap: 14px;
 }
@@ -347,6 +566,8 @@ body {
   display: flex;
   align-items: stretch;
   gap: 2px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .keel-issue-toggle {
@@ -368,7 +589,7 @@ body {
 
 .keel-issue-chevron {
   font-size: 10px;
-  transition: transform 0.15s ease;
+  transition: transform var(--dur-base) var(--ease-out-expo);
 }
 
 .keel-issue-chevron.expanded {
@@ -386,6 +607,14 @@ body {
   font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
+}
+
+.keel-issue-status.waiting {
+  color: var(--keel-amber);
+}
+
+.keel-issue-status.failed {
+  color: var(--keel-red);
 }
 
 .keel-issue-children {
@@ -455,6 +684,7 @@ body {
 }
 
 .keel-issue-item {
+  position: relative;
   width: 100%;
   border: 0;
   background: transparent;
@@ -468,9 +698,6 @@ body {
   gap: 8px;
   color: var(--keel-ink-2);
   font-size: 13.5px;
-  transition:
-    background 0.12s,
-    color 0.12s;
 }
 
 .keel-issue-item:hover {
@@ -484,12 +711,41 @@ body {
   font-weight: 600;
 }
 
+.keel-issue-item.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--keel-emerald);
+}
+
 .keel-issue-item.active .keel-issue-status {
   color: var(--keel-emerald-ink);
 }
 
+.keel-palette-row.palette-active {
+  background: var(--keel-emerald-wash);
+  color: var(--keel-emerald-ink);
+}
+
+.keel-palette-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 14px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--keel-border-soft);
+  font-size: 11.5px;
+  color: var(--keel-ink-3);
+}
+
 .keel-issue-primary {
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-width: 0;
   border-radius: 8px 0 0 8px;
 }
 
@@ -502,6 +758,7 @@ body {
 }
 
 .keel-status-dot {
+  position: relative;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -516,6 +773,16 @@ body {
   background: var(--keel-amber);
 }
 
+.keel-status-dot.running::after,
+.keel-status-dot.waiting::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: inherit;
+  animation: keel-ring-pulse var(--dur-pulse) var(--ease-in-out) infinite;
+}
+
 .keel-status-dot.failed {
   background: var(--keel-red);
 }
@@ -524,7 +791,8 @@ body {
   background: #10b981;
 }
 
-.keel-status-dot.paused {
+.keel-status-dot.paused,
+.keel-status-dot.neutral {
   background: var(--keel-ink-3);
 }
 
@@ -634,6 +902,50 @@ body {
   font-size: 13px;
   color: var(--keel-ink-3);
   font-weight: 500;
+  border: 0;
+  background: transparent;
+  transition:
+    background-color var(--dur-fast) var(--ease-in-out),
+    color var(--dur-fast) var(--ease-in-out),
+    transform var(--dur-instant) var(--ease-out-fast);
+}
+
+.keel-step-btn {
+  cursor: pointer;
+}
+
+.keel-step-btn:hover {
+  filter: brightness(0.97);
+}
+
+.keel-step-dot-active {
+  position: relative;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--keel-emerald);
+  display: inline-block;
+}
+
+.keel-step-dot-active::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: inherit;
+  animation: keel-ring-pulse var(--dur-pulse) var(--ease-in-out) infinite;
+}
+
+.keel-step-dot-pending {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.5px solid var(--keel-ink-3);
+  display: inline-block;
+}
+
+.keel-step-check {
+  animation: keel-check-pop 220ms var(--ease-spring) both;
 }
 
 .keel-step-main {
@@ -688,14 +1000,26 @@ body {
 }
 
 .keel-step-line {
+  position: relative;
   width: 24px;
   height: 1.5px;
   background: var(--keel-border);
   border-radius: 1px;
+  overflow: hidden;
 }
 
-.keel-step-line.done {
+.keel-step-line::after {
+  content: "";
+  position: absolute;
+  inset: 0;
   background: var(--keel-emerald);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform var(--dur-base) var(--ease-out-expo);
+}
+
+.keel-step-line.done::after {
+  transform: scaleX(1);
 }
 
 /* 中栏放不下五列时，步进条切成纵向清单：阶段名与摘要都能完整读到，不靠横向换行硬塞。 */
@@ -740,11 +1064,15 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   margin-bottom: 16px;
 }
 
 .keel-timeline-head h3 {
   margin: 0;
+  flex: 0 0 auto;
+  white-space: nowrap;
   font-size: 15px;
   font-weight: 700;
   color: var(--keel-ink);
@@ -795,7 +1123,7 @@ body {
 
 .keel-run-message {
   display: grid;
-  grid-template-columns: 48px minmax(0, 1fr);
+  grid-template-columns: 60px minmax(0, 1fr);
   gap: 8px;
   font-size: 12px;
   color: var(--keel-ink-2);
@@ -805,13 +1133,86 @@ body {
   font-family: var(--keel-mono);
   font-size: 11px;
   color: var(--keel-ink-3);
+  white-space: nowrap;
+}
+
+.keel-stage-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 8px 2px;
 }
 
 .keel-stage-day {
-  margin: 0 0 8px 2px;
   color: var(--keel-ink-3);
   font-size: 12px;
   font-weight: 600;
+}
+
+.keel-stage-expand-all {
+  border: 0;
+  background: transparent;
+  color: var(--keel-emerald);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.keel-stage-expand-all:hover {
+  background: var(--keel-emerald-wash);
+}
+
+.keel-stage-chevron {
+  font-size: 10px;
+  margin-left: 3px;
+  transition: transform var(--dur-base) var(--ease-out-expo);
+}
+
+.keel-stage-chevron.expanded {
+  transform: rotate(180deg);
+}
+
+.keel-disclosure-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+}
+
+.keel-disclosure-chevron {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--keel-ink-3);
+  transition: transform var(--dur-base) var(--ease-out-expo);
+}
+
+.keel-disclosure-chevron.expanded {
+  transform: rotate(90deg);
+}
+
+.keel-disclosure-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.keel-disclosure-body {
+  padding-top: 6px;
+}
+
+.keel-finding-summary-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .keel-stage-list {
@@ -1025,6 +1426,8 @@ body {
 }
 
 .keel-stage-toggle {
+  display: inline-flex;
+  align-items: center;
   color: var(--keel-emerald);
   font-size: 11.5px;
   font-weight: 600;
@@ -1046,6 +1449,7 @@ body {
   gap: 10px;
   position: relative;
   padding-bottom: 16px;
+  contain: layout style;
 }
 
 .keel-feed-time {
@@ -1154,7 +1558,8 @@ body {
 .keel-feed-fact-value {
   color: var(--keel-ink-2);
   min-width: 0;
-  word-break: break-word;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 
 .keel-feed-fact-value.mono {
@@ -1528,14 +1933,64 @@ body {
 }
 
 .keel-sha-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-family: var(--keel-mono);
   font-size: 12px;
-  padding: 2px 7px;
+  padding: 2px 8px;
   border-radius: 5px;
   background: var(--keel-surface-subtle);
   color: var(--keel-ink);
   cursor: pointer;
   border: 1px solid var(--keel-border);
+}
+
+.keel-sha-pill:hover {
+  border-color: var(--keel-emerald);
+}
+
+.keel-sha-pill.copied {
+  border-color: var(--keel-emerald);
+  background: var(--keel-emerald-wash);
+  color: var(--keel-emerald-ink);
+}
+
+.keel-sha-pill.copy-err {
+  border-color: var(--keel-red-border);
+  background: var(--keel-red-wash);
+  color: var(--keel-red);
+}
+
+.keel-kv-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 65%;
+  border: 0;
+  background: transparent;
+  padding: 2px 5px;
+  border-radius: 5px;
+  color: var(--keel-ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.keel-kv-copy-btn > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.keel-kv-copy-btn:hover {
+  background: var(--keel-surface-subtle);
+}
+
+.keel-inspector-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 /* ─── Dialogue Section ─── */
@@ -1595,19 +2050,130 @@ body {
 }
 
 .keel-decision-option {
-  padding: 8px 10px;
+  padding: 9px 11px;
   border-radius: 8px;
   border: 1px solid var(--keel-border);
   background: var(--keel-surface);
   cursor: pointer;
-  transition:
-    border-color 0.12s,
-    background 0.12s;
+}
+
+.keel-decision-option:hover {
+  border-color: var(--keel-emerald-border);
+  background: var(--keel-surface-subtle);
 }
 
 .keel-decision-option.selected {
   border-color: var(--keel-emerald);
   background: var(--keel-emerald-wash);
+}
+
+.keel-decision-option-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.keel-option-radio {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  border-radius: 50%;
+  border: 1.5px solid var(--keel-ink-3);
+  position: relative;
+  transition: border-color var(--dur-fast) var(--ease-in-out);
+}
+
+.keel-option-radio.selected {
+  border-color: var(--keel-emerald);
+}
+
+.keel-option-radio.selected::after {
+  content: "";
+  position: absolute;
+  inset: 2.5px;
+  border-radius: 50%;
+  background: var(--keel-emerald);
+  animation: keel-check-pop 180ms var(--ease-spring) both;
+}
+
+.keel-option-recommend {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--keel-emerald-wash);
+  color: var(--keel-emerald-ink);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+/* ─── Overview Trend Chart & Tables ─── */
+.keel-trend-grid {
+  display: grid;
+  gap: 6px;
+  align-items: end;
+  height: 112px;
+  padding-top: 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--keel-border-soft);
+}
+
+.keel-trend-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  cursor: default;
+}
+
+.keel-trend-track {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: 26px;
+  display: flex;
+  align-items: flex-end;
+}
+
+.keel-trend-bar {
+  width: 100%;
+  height: 100%;
+  border-radius: 4px;
+  transform-origin: bottom center;
+  transition:
+    transform var(--dur-base) var(--ease-out-expo),
+    opacity var(--dur-fast) var(--ease-in-out);
+}
+
+.keel-trend-bar.ok {
+  background: var(--keel-emerald);
+  opacity: 0.88;
+}
+
+.keel-trend-bar.failed {
+  background: var(--keel-red);
+  opacity: 0.9;
+}
+
+.keel-trend-bar.empty {
+  background: var(--keel-border-soft);
+  border-radius: 0;
+  opacity: 1;
+}
+
+.keel-trend-col:hover .keel-trend-bar.ok,
+.keel-trend-col:hover .keel-trend-bar.failed {
+  opacity: 1;
+}
+
+.keel-trend-date {
+  font-size: 10.5px;
+  color: var(--keel-ink-3);
+  white-space: nowrap;
+}
+
+.keel-table-row-link {
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-in-out);
 }
 
 /* ─── Diff Viewer ─── */
@@ -1658,7 +2224,12 @@ body {
 /* ─── Responsive ─── */
 @media (max-width: 1120px) {
   .keel-workspace {
-    grid-template-columns: 230px minmax(0, 1fr) 320px;
+    grid-template-columns:
+      clamp(210px, var(--keel-left-w, 230px), 260px)
+      1px
+      minmax(0, 1fr)
+      1px
+      clamp(280px, var(--keel-right-w, 320px), 360px);
   }
   .keel-col-center {
     padding: 16px 18px;
@@ -1671,6 +2242,9 @@ body {
     display: block;
     overflow-y: auto;
   }
+  .keel-splitter {
+    display: none;
+  }
   .keel-col-left,
   .keel-col-center,
   .keel-col-right {
@@ -1678,6 +2252,7 @@ body {
     border-right: 0;
     border-bottom: 1px solid var(--keel-border);
     overflow-y: visible;
+    scrollbar-gutter: auto;
   }
   .keel-col-left {
     padding: 14px 16px;
@@ -1702,11 +2277,55 @@ body {
     display: none;
   }
   .keel-crumb-btn {
-    max-width: 180px;
+    max-width: 150px;
   }
   .keel-search-trigger {
-    flex: 1 1 150px;
-    max-width: 170px;
+    flex: 0 1 180px;
+    max-width: 180px;
     padding: 0 8px;
+  }
+  .keel-kbd,
+  .keel-sync-label,
+  .keel-logout-label,
+  .keel-trend-date-alt {
+    display: none;
+  }
+  .keel-page-scroll {
+    padding: 16px;
+  }
+}
+
+@media (max-width: 720px) {
+  .keel-nav-pills {
+    display: none;
+  }
+  .keel-crumb-btn.keel-crumb-view-mobile,
+  .keel-crumb-view-mobile {
+    display: inline-flex;
+  }
+}
+
+@media (max-width: 640px) {
+  .keel-search-trigger {
+    flex: 0 0 32px;
+    width: 32px;
+    max-width: 32px;
+    padding: 0;
+    justify-content: center;
+  }
+  .keel-search-text {
+    display: none;
+  }
+  .keel-crumb-btn {
+    max-width: 112px;
+    padding: 4px 5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .keel-top-progress::after {
+    width: 100%;
+    animation: none;
+    opacity: 0.72;
   }
 }

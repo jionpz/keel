@@ -12,7 +12,9 @@ import { useEffect, useMemo, useState } from 'react'
 import type { ConsoleMeta, ProjectGroup, WorkItem } from '../types.js'
 import type { AssociatedPrItem, RelationPill } from '../utils/detailViewModel.js'
 import { repoBrowserUrl, shortId, shortRepoTitle } from '../utils/format.js'
-import { groupWorkItems, statusDisplayLabel } from '../utils/workItems.js'
+import { statusToneOf } from '../utils/statusText.js'
+import { groupWorkItems, recordNeedsHuman, statusDisplayLabel } from '../utils/workItems.js'
+import { SmoothCollapse } from './SmoothCollapse.js'
 
 interface ProjectSidebarProps {
   readonly project: ProjectGroup | null
@@ -101,25 +103,33 @@ export function ProjectSidebar({
               const expanded = expandedKeys.has(group.key)
               const groupActive = group.children.some((item) => item.id === activeItemId)
               const primaryStatus = statusDisplayLabel(group.primary, meta)
+              const primaryTone = statusToneOf(group.primary.status, {
+                needsHuman: recordNeedsHuman(group.primary),
+                decisionStatus: group.primary.decision_status ?? null,
+                controlMode: group.primary.control_mode ?? null,
+              })
               const historyItems = group.children.filter((item) => item.id !== group.primary.id)
               return (
                 <div className="keel-issue-group" key={group.key}>
                   <div className={`keel-issue-row${groupActive ? ' active' : ''}`}>
                     <button
                       type="button"
-                      className={`keel-issue-item keel-issue-primary${groupActive ? ' active' : ''}`}
+                      className={`keel-issue-item keel-issue-primary keel-pressable${
+                        groupActive ? ' active' : ''
+                      }`}
                       onClick={() => onSelectItem(group.primary)}
                       title={`${group.shortRef} ${group.title}（${primaryStatus}）`}
                     >
+                      <span className={`keel-status-dot ${primaryTone}`} aria-hidden="true" />
                       <span className="keel-issue-text">
                         <strong className="keel-issue-ref">{group.shortRef}</strong> {group.title}
                       </span>
-                      <span className="keel-issue-status">{primaryStatus}</span>
+                      <span className={`keel-issue-status ${primaryTone}`}>{primaryStatus}</span>
                     </button>
                     {historyItems.length > 0 ? (
                       <button
                         type="button"
-                        className="keel-issue-toggle"
+                        className="keel-issue-toggle keel-pressable-compact"
                         aria-expanded={expanded}
                         aria-label={`${expanded ? '收起' : '展开'} ${group.shortRef} 的 ${historyItems.length} 个历史工作项`}
                         onClick={() => toggleGroup(group.key)}
@@ -131,30 +141,38 @@ export function ProjectSidebar({
                     ) : null}
                   </div>
 
-                  {expanded ? (
-                    <div className="keel-issue-children">
-                      {historyItems.map((item) => {
-                        const active = item.id === activeItemId
-                        return (
-                          <button
-                            type="button"
-                            key={item.id}
-                            className={`keel-issue-child${active ? ' active' : ''}`}
-                            onClick={() => onSelectItem(item)}
-                            title={`${item.shortRef} ${item.title}（${statusDisplayLabel(item, meta)}）`}
-                          >
-                            <span className={`keel-type-badge ${item.item_type}`}>
-                              {itemTypeLabel(item)}
-                            </span>
-                            <span className="keel-issue-text">{item.title}</span>
-                            <span className="keel-issue-child-id">{shortId(item.id)}</span>
-                            <span className="keel-issue-status">
-                              {statusDisplayLabel(item, meta)}
-                            </span>
-                          </button>
-                        )
-                      })}
-                    </div>
+                  {historyItems.length > 0 ? (
+                    <SmoothCollapse open={expanded}>
+                      <div className="keel-issue-children">
+                        {historyItems.map((item) => {
+                          const active = item.id === activeItemId
+                          const childTone = statusToneOf(item.status, {
+                            needsHuman: recordNeedsHuman(item),
+                            decisionStatus: item.decision_status ?? null,
+                            controlMode: item.control_mode ?? null,
+                          })
+                          return (
+                            <button
+                              type="button"
+                              key={item.id}
+                              className={`keel-issue-child keel-pressable${active ? ' active' : ''}`}
+                              onClick={() => onSelectItem(item)}
+                              title={`${item.shortRef} ${item.title}（${statusDisplayLabel(item, meta)}）`}
+                            >
+                              <span className={`keel-status-dot ${childTone}`} aria-hidden="true" />
+                              <span className={`keel-type-badge ${item.item_type}`}>
+                                {itemTypeLabel(item)}
+                              </span>
+                              <span className="keel-issue-text">{item.title}</span>
+                              <span className="keel-issue-child-id">{shortId(item.id)}</span>
+                              <span className="keel-issue-status">
+                                {statusDisplayLabel(item, meta)}
+                              </span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </SmoothCollapse>
                   ) : null}
                 </div>
               )
@@ -170,7 +188,7 @@ export function ProjectSidebar({
             <button
               key={rel.id}
               type="button"
-              className="keel-relation-pill"
+              className="keel-relation-pill keel-pressable"
               onClick={() => {
                 if (rel.targetTaskId) onJumpToTaskId(rel.targetTaskId)
               }}
@@ -187,22 +205,10 @@ export function ProjectSidebar({
         </section>
       )}
 
-      <section className="keel-side-section">
-        <div className="keel-side-label">关联 PR</div>
-        {prs.length === 0 ? (
-          <div
-            style={{
-              padding: '8px 10px',
-              borderRadius: 8,
-              background: 'var(--keel-surface-subtle)',
-              fontSize: 12,
-              color: 'var(--keel-ink-3)',
-            }}
-          >
-            暂无关联 PR
-          </div>
-        ) : (
-          prs.map((pr) => {
+      {prs.length > 0 && (
+        <section className="keel-side-section">
+          <div className="keel-side-label">关联 PR</div>
+          {prs.map((pr) => {
             const tagColor =
               pr.tone === 'ready'
                 ? 'success'
@@ -237,7 +243,7 @@ export function ProjectSidebar({
                 href={pr.url}
                 target="_blank"
                 rel="noreferrer"
-                className="keel-pr-card"
+                className="keel-pr-card keel-pressable"
               >
                 {inner}
               </a>
@@ -246,9 +252,9 @@ export function ProjectSidebar({
                 {inner}
               </div>
             )
-          })
-        )}
-      </section>
+          })}
+        </section>
+      )}
     </aside>
   )
 }

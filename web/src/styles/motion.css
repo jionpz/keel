@@ -1,0 +1,280 @@
+/* ─── Keel 统一动效语言（Apple-level 细腻、克制、可打断、尊重减少动态效果） ─── */
+
+:root {
+  /* 曲线：同一类变化复用同一条曲线 */
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-out-fast: cubic-bezier(0.2, 0, 0, 1);
+
+  /* 节奏：高频操作更快，退出快于进入 */
+  --dur-instant: 100ms;
+  --dur-fast: 160ms;
+  --dur-base: 220ms;
+  --dur-slow: 320ms;
+  --dur-pulse: 2.2s;
+
+  /* 统一表面、阴影与语义色补齐 */
+  --keel-amber-ink: #92400e;
+  --keel-red-ink: #991b1b;
+  --keel-focus-ring: rgba(13, 138, 101, 0.24);
+  --keel-surface-elevated: rgba(255, 255, 255, 0.92);
+  --keel-shadow-sm: 0 1px 2px rgba(17, 24, 39, 0.05), 0 4px 12px rgba(17, 24, 39, 0.04);
+  --keel-shadow-md: 0 8px 28px -8px rgba(17, 24, 39, 0.14), 0 2px 6px rgba(17, 24, 39, 0.05);
+}
+
+:root[data-theme="dark"] {
+  --keel-amber-ink: #fcd34d;
+  --keel-red-ink: #fca5a5;
+  --keel-focus-ring: rgba(16, 185, 129, 0.32);
+  --keel-surface-elevated: rgba(22, 29, 36, 0.92);
+  --keel-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 12px rgba(0, 0, 0, 0.2);
+  --keel-shadow-md: 0 12px 32px -8px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+/* ─── 基础按压、悬停与无障碍焦点反馈 ─── */
+
+.keel-pressable {
+  transition:
+    transform var(--dur-instant) var(--ease-out-fast),
+    background-color var(--dur-fast) var(--ease-in-out),
+    border-color var(--dur-fast) var(--ease-in-out),
+    color var(--dur-fast) var(--ease-in-out),
+    box-shadow var(--dur-fast) var(--ease-in-out);
+}
+
+.keel-pressable:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.keel-pressable-compact {
+  transition:
+    transform var(--dur-instant) var(--ease-out-fast),
+    background-color var(--dur-fast) var(--ease-in-out),
+    border-color var(--dur-fast) var(--ease-in-out),
+    color var(--dur-fast) var(--ease-in-out),
+    opacity var(--dur-fast) var(--ease-in-out);
+}
+
+.keel-pressable-compact:active:not(:disabled) {
+  transform: scale(0.965);
+}
+
+.keel-focus-ring:focus-visible,
+.keel-crumb-btn:focus-visible,
+.keel-search-trigger:focus-visible,
+.keel-issue-item:focus-visible,
+.keel-issue-toggle:focus-visible,
+.keel-issue-child:focus-visible,
+.keel-relation-pill:focus-visible,
+.keel-pr-card:focus-visible,
+.keel-stage-head:focus-visible,
+.keel-decision-option:focus-visible,
+.keel-sha-pill:focus-visible,
+.keel-disclosure-btn:focus-visible,
+.keel-step-btn:focus-visible,
+.keel-nav-pill-btn:focus-visible,
+.keel-sync-refresh:focus-visible,
+.keel-sync-toggle:focus-visible,
+.keel-splitter:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2.5px var(--keel-focus-ring);
+}
+
+/* ─── 平滑折叠容器（可打断、仅 Grid + Opacity + Transform） ─── */
+
+.keel-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--dur-base) var(--ease-out-expo),
+    opacity var(--dur-fast) var(--ease-out-fast);
+}
+
+.keel-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows var(--dur-base) var(--ease-out-expo),
+    opacity var(--dur-base) var(--ease-out-expo);
+}
+
+.keel-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.keel-collapse-content {
+  transform: translateY(-4px);
+  transition: transform var(--dur-base) var(--ease-out-expo);
+}
+
+.keel-collapse[data-open="true"] .keel-collapse-content {
+  transform: translateY(0);
+}
+
+/* ─── 轻量状态进入与反馈关键帧（只走 compositor） ─── */
+
+@keyframes keel-view-enter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes keel-panel-enter {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes keel-num-tick {
+  from {
+    opacity: 0.42;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes keel-check-pop {
+  from {
+    opacity: 0.5;
+    transform: scale(0.72);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes keel-icon-swap {
+  from {
+    opacity: 0.25;
+    transform: rotate(-28deg) scale(0.8);
+  }
+  to {
+    opacity: 1;
+    transform: rotate(0deg) scale(1);
+  }
+}
+
+@keyframes keel-ring-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0;
+    transform: scale(2.15);
+  }
+}
+
+@keyframes keel-highlight-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(13, 138, 101, 0);
+  }
+  22% {
+    box-shadow:
+      0 0 0 3px var(--keel-focus-ring),
+      var(--keel-shadow-sm);
+  }
+  65% {
+    box-shadow: 0 0 0 2px var(--keel-focus-ring);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(13, 138, 101, 0);
+  }
+}
+
+@keyframes keel-top-bar-slide {
+  0% {
+    transform: translateX(-60%) scaleX(0.35);
+  }
+  50% {
+    transform: translateX(35%) scaleX(0.6);
+  }
+  100% {
+    transform: translateX(120%) scaleX(0.35);
+  }
+}
+
+@keyframes keel-shimmer {
+  0% {
+    opacity: 0.48;
+  }
+  50% {
+    opacity: 0.88;
+  }
+  100% {
+    opacity: 0.48;
+  }
+}
+
+.keel-view-enter {
+  animation: keel-view-enter var(--dur-base) var(--ease-out-expo) both;
+}
+
+.keel-panel-enter {
+  animation: keel-panel-enter var(--dur-fast) var(--ease-out-expo) both;
+}
+
+.keel-num-tick {
+  display: inline-block;
+  animation: keel-num-tick 190ms var(--ease-out-expo) both;
+}
+
+.keel-check-pop {
+  display: inline-flex;
+  align-items: center;
+  animation: keel-check-pop 190ms var(--ease-spring) both;
+}
+
+.keel-icon-swap {
+  display: inline-flex;
+  align-items: center;
+  animation: keel-icon-swap 180ms var(--ease-out-expo) both;
+}
+
+.keel-highlight-pulse {
+  animation: keel-highlight-pulse 950ms var(--ease-out-expo) 1;
+  border-radius: 10px;
+}
+
+/* ─── 减少动态效果：完整降级，保留明确静态状态指示 ─── */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-instant: 0.01ms;
+    --dur-fast: 0.01ms;
+    --dur-base: 0.01ms;
+    --dur-slow: 0.01ms;
+    --dur-pulse: 0.01ms;
+  }
+
+  .keel-shell *,
+  .keel-shell *::before,
+  .keel-shell *::after {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
+    scroll-behavior: auto;
+  }
+
+  .keel-pressable:active:not(:disabled),
+  .keel-pressable-compact:active:not(:disabled) {
+    transform: none;
+  }
+}

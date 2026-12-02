@@ -12,6 +12,7 @@ import {
 import { Collapse } from 'antd'
 import type { TimelineEntry } from '../utils/detailViewModel.js'
 import { fmtClock } from '../utils/format.js'
+import { Disclosure } from './Disclosure.js'
 
 export function ActorIcon({ kind }: { readonly kind: TimelineEntry['actorKind'] }) {
   switch (kind) {
@@ -64,21 +65,27 @@ function CheckRow({ check }: { readonly check: NonNullable<TimelineEntry['checks
 interface TimelineEventCardProps {
   readonly entry: TimelineEntry
   readonly showProgress: boolean
+  readonly highlighted?: boolean
 }
 
-export function TimelineEventCard({ entry, showProgress }: TimelineEventCardProps) {
+export function TimelineEventCard({
+  entry,
+  showProgress,
+  highlighted = false,
+}: TimelineEventCardProps) {
   const dotTone =
-    entry.actorKind === 'tianwen' || entry.actorKind === 'review'
+    entry.actorKind === 'tianwen' || entry.actorKind === 'review' || entry.actorKind === 'human'
       ? 'emerald'
-      : entry.actorKind === 'human'
-        ? 'emerald'
-        : ''
+      : ''
   const run = entry.run
   const failedChecks = entry.checks?.filter((check) => !check.passed) ?? []
   const passedChecks = entry.checks?.filter((check) => check.passed) ?? []
 
   return (
-    <div id={`timeline-${entry.id}`} className="keel-feed-row">
+    <div
+      id={`timeline-${entry.id}`}
+      className={`keel-feed-row${highlighted ? ' keel-highlight-pulse' : ''}`}
+    >
       <div className="keel-feed-time">{fmtClock(entry.timeIso)}</div>
       <div className="keel-feed-rail">
         <span className={`keel-feed-dot ${dotTone}`} />
@@ -124,31 +131,40 @@ export function TimelineEventCard({ entry, showProgress }: TimelineEventCardProp
                 </div>
               ) : null}
               {passedChecks.length > 0 ? (
-                <details className="keel-check-passed">
-                  <summary>查看 {passedChecks.length} 项通过检查</summary>
+                <Disclosure
+                  className="keel-check-passed"
+                  summary={`查看 ${passedChecks.length} 项通过检查`}
+                >
                   {passedChecks.map((check) => (
                     <CheckRow check={check} key={`${check.command}-${check.detail ?? ''}`} />
                   ))}
-                </details>
+                </Disclosure>
               ) : null}
             </div>
           ) : null}
           {entry.findings && entry.findings.length > 0 ? (
             <div className="keel-feed-findings">
               {entry.findings.map((finding, index) => (
-                <details className="keel-finding" key={`${finding.length}-${finding.slice(0, 48)}`}>
-                  <summary>
-                    <span className="keel-finding-index">评审意见 {index + 1}</span>
-                    <span className="keel-finding-preview">{preview(finding)}</span>
-                  </summary>
+                <Disclosure
+                  className="keel-finding"
+                  key={`${finding.length}-${finding.slice(0, 48)}`}
+                  summary={
+                    <span className="keel-finding-summary-wrap">
+                      <span className="keel-finding-index">评审意见 {index + 1}</span>
+                      <span className="keel-finding-preview">{preview(finding)}</span>
+                    </span>
+                  }
+                >
                   <div className="keel-finding-full">{finding}</div>
-                </details>
+                </Disclosure>
               ))}
             </div>
           ) : null}
           {entry.files && entry.files.length > 0 ? (
-            <details className="keel-feed-files">
-              <summary>保留的 {entry.files.length} 个改动文件</summary>
+            <Disclosure
+              className="keel-feed-files"
+              summary={`保留的 ${entry.files.length} 个改动文件`}
+            >
               <ul>
                 {entry.files.map((file) => (
                   <li key={file} className="mono">
@@ -156,7 +172,7 @@ export function TimelineEventCard({ entry, showProgress }: TimelineEventCardProp
                   </li>
                 ))}
               </ul>
-            </details>
+            </Disclosure>
           ) : null}
           {run ? (
             <div className="keel-run-meta">
