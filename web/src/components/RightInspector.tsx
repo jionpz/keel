@@ -34,6 +34,25 @@ interface RightInspectorProps {
 
 type PendingAction = 'pause' | 'resume' | 'cancel' | 'submit' | null
 
+function getGateReasonError(
+  gate: NonNullable<WorkspaceDetailModel['inspector']['gate']> | null,
+  selectedOption: string,
+  note: string,
+): { readonly required: boolean; readonly error: string | null } {
+  if (!gate) return { required: false, error: null }
+  const trimmed = note.trim()
+  if (gate.kind === 'legacy_clarify') {
+    return { required: true, error: trimmed ? null : '请填写补充澄清内容' }
+  }
+  if (gate.kind === 'managed_override') {
+    return { required: true, error: trimmed ? null : '人工覆盖必须填写理由' }
+  }
+  if (gate.kind === 'legacy_review' && selectedOption !== 'approve') {
+    return { required: true, error: trimmed ? null : '返工或驳回必须填写理由' }
+  }
+  return { required: false, error: null }
+}
+
 function tailSegment(pathText: string): string {
   const parts = pathText.split('/').filter(Boolean)
   if (parts.length <= 2) return pathText
@@ -110,14 +129,13 @@ export function RightInspector({
     setPendingAction('submit')
     setActionMsg(null)
     try {
+      const reasonCheck = getGateReasonError(gate, selectedOption, note)
+      if (reasonCheck.error) throw new Error(reasonCheck.error)
       if (gate.kind === 'managed_decision' || gate.kind === 'managed_override') {
         if (!gate.requestId || !gate.revision || !selectedOption) {
           throw new Error('请选择一个决策选项')
         }
         const isOverride = gate.kind === 'managed_override'
-        if (isOverride && !note.trim()) {
-          throw new Error('人工覆盖必须填写理由')
-        }
         await postAction(`/api/tickets/${encodeURIComponent(itemId)}/decision`, {
           request_id: gate.requestId,
           revision: gate.revision,
@@ -127,15 +145,11 @@ export function RightInspector({
         })
       } else if (gate.kind === 'legacy_review') {
         if (!selectedOption) throw new Error('请选择裁决选项')
-        if (selectedOption !== 'approve' && !note.trim()) {
-          throw new Error('返工或驳回必须填写理由')
-        }
         await postAction(`/api/tasks/${encodeURIComponent(itemId)}/decide`, {
           decision: selectedOption,
           ...(note.trim() ? { note: note.trim() } : {}),
         })
       } else if (gate.kind === 'legacy_clarify') {
-        if (!note.trim()) throw new Error('请填写补充澄清内容')
         await postAction(`/api/tasks/${encodeURIComponent(itemId)}/answer`, {
           text: note.trim(),
         })
@@ -157,14 +171,12 @@ export function RightInspector({
   const gate = inspector.gate
   const isActionableGate = gate !== null && (gate.kind !== 'managed_override' || showOverride)
 
-  // 统一衍生 reasonRequired，使输入框占位文案、禁用状态和提交校验 100% 一致
-  const reasonRequired =
-    isActionableGate &&
-    (gate.kind === 'legacy_clarify' ||
-      gate.kind === 'managed_override' ||
-      (gate.kind === 'legacy_review' && selectedOption !== 'approve'))
-
-  const missingRequiredReason = reasonRequired && !note.trim()
+  // 统一衍生 reasonCheck，使输入框占位文案、禁用状态和提交校验 100% 一致
+  const reasonCheck = isActionableGate
+    ? getGateReasonError(gate, selectedOption, note)
+    : { required: false, error: null }
+  const reasonRequired = reasonCheck.required
+  const missingRequiredReason = reasonCheck.error !== null
 
   const submitDisabled =
     busy ||

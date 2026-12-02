@@ -1,5 +1,17 @@
 import { BranchesOutlined } from '@ant-design/icons'
-import { Alert, Button, Card, Collapse, Empty, Select, Space, Table, Tag, Tooltip } from 'antd'
+import {
+  Alert,
+  Button,
+  Card,
+  Collapse,
+  Empty,
+  Select,
+  Skeleton,
+  Space,
+  Table,
+  Tag,
+  Tooltip,
+} from 'antd'
 import type { ConsoleMeta, WorkflowDetailResponse, WorkflowRecord } from '../types.js'
 import { extractIssueRefNumber, fmtTime, shortId, shortSha } from '../utils/format.js'
 import type { StageReceipt } from '../utils/stageReceipt.js'
@@ -116,9 +128,15 @@ export function WorkflowView({
         {error && <Alert type="error" showIcon title={error} />}
 
         {!wf ? (
-          <Card>
-            <Empty description="请选择或创建一个托管工作流" />
-          </Card>
+          selectedWorkflowId && !error ? (
+            <Card>
+              <Skeleton active title={{ width: '40%' }} paragraph={{ rows: 4 }} />
+            </Card>
+          ) : (
+            <Card>
+              <Empty description="请选择或创建一个托管工作流" />
+            </Card>
+          )
         ) : (
           <div
             key={wf.id}

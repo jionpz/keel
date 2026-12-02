@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { App } from './App.js'
+import { CommandPalette } from './components/CommandPalette.js'
+import { RightInspector } from './components/RightInspector.js'
 import type {
   LegacyTaskDetailResponse,
   TicketDetailResponse,
@@ -9,6 +11,7 @@ import type {
   WorkflowDetailResponse,
   WorkflowNodeSummary,
   WorkflowRecord,
+  WorkItem,
 } from './types.js'
 import {
   buildLegacyTaskViewModel,
@@ -42,6 +45,7 @@ import {
   projectGroupOf,
   recordKind,
   recordNeedsHuman,
+  statusDisplayLabel,
   workItems,
 } from './utils/workItems.js'
 
@@ -2066,5 +2070,1464 @@ describe('UX 简化与状态一致性补充用例', () => {
       expect(screen.getByText('托管工作流图谱')).toBeTruthy()
     })
     cleanup()
+  })
+
+  it('同 key 手动刷新乱序响应时，迟到的旧快照不会覆盖新快照', async () => {
+    const base = makeDoneTicket(false)
+    const oldDetail: TicketDetailResponse = {
+      ...base,
+      ticket: { ...base.ticket, id: 't-race', ticket_title: 'OLD snapshot', status: 'RUNNING' },
+    }
+    const newDetail: TicketDetailResponse = {
+      ...base,
+      ticket: { ...base.ticket, id: 't-race', ticket_title: 'NEW snapshot', status: 'RUNNING' },
+    }
+    const resolvers: Array<(res: Response) => void> = []
+    let detailCalls = 0
+
+    const metaTag = document.createElement('meta')
+    metaTag.name = 'keel-console-token'
+    metaTag.content = 'ui-test-token'
+    document.head.appendChild(metaTag)
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: { RUNNING: '进行中' },
+          managedStageLabels: {},
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: [],
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+        })
+      }
+      if (url === '/api/workflows') {
+        return okJson({
+          workflows: [
+            {
+              id: 'wf-race',
+              repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              tickets: [
+                {
+                  node_key: 'race',
+                  ticket_task_id: 't-race',
+                  ticket_id: 'keel-race',
+                  external_issue: 'jionpz/keel#301',
+                  ticket_title: '竞态测试',
+                  ticket_status: 'RUNNING',
+                },
+              ],
+            },
+          ],
+        })
+      }
+      if (url === '/api/tickets/t-race') {
+        detailCalls += 1
+        return new Promise<Response>((resolve) => {
+          resolvers.push(resolve)
+        })
+      }
+      return okJson({})
+    })
+
+    render(<App />)
+    await waitFor(() => {
+      expect(detailCalls).toBe(1)
+    })
+
+    // 触发手动刷新（发起第 2 个同 key 请求），并让第 2 个请求先返回
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => {
+      expect(detailCalls).toBe(2)
+    })
+
+    resolvers[1]?.(
+      new Response(JSON.stringify(newDetail), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '#180 NEW snapshot' })).toBeTruthy()
+    })
+
+    // 迟到的第 1 个旧响应随后返回，绝不能覆盖新快照
+    resolvers[0]?.(
+      new Response(JSON.stringify(oldDetail), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '#180 NEW snapshot' })).toBeTruthy()
+    })
+    expect(screen.queryByRole('heading', { name: '#180 OLD snapshot' })).toBeNull()
+    metaTag.remove()
+  })
+
+  it('WorkflowView 从 A 切到延迟加载的 B 时隐藏 A 并展示骨架屏', async () => {
+    window.location.hash = '#mode=workflow&workflow=wf-a'
+    let resolveWfB!: (res: Response) => void
+    const wfADetail: WorkflowDetailResponse = {
+      projection: 'jstack-managed-v1',
+      graph: { version: 1, status: 'ACTIVE' },
+      workflow: {
+        id: 'wf-a',
+        repo: 'https://github.com/jionpz/keel.git',
+        status: 'RUNNING',
+        request: 'jionpz/keel#11 工作流 A',
+      },
+      nodes: [
+        {
+          id: 'n-a',
+          node_key: 'node-a',
+          ticket_id: 'keel-wfa',
+          ticket_title: '工作流 A 专属节点',
+          ticket_status: 'RUNNING',
+        },
+      ],
+      evidence: [],
+    }
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: { RUNNING: '进行中' },
+          managedStageLabels: {},
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: [],
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+        })
+      }
+      if (url === '/api/workflows') {
+        return okJson({
+          workflows: [
+            {
+              id: 'wf-a',
+              repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              request: '工作流 A',
+            },
+            {
+              id: 'wf-b',
+              repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              request: '工作流 B',
+            },
+          ],
+        })
+      }
+      if (url === '/api/workflows/wf-a') return okJson(wfADetail)
+      if (url === '/api/workflows/wf-b') {
+        return new Promise<Response>((resolve) => {
+          resolveWfB = resolve
+        })
+      }
+      return okJson({})
+    })
+
+    const { container } = render(<App />)
+    await waitFor(() => {
+      expect(screen.getByText('工作流 A 专属节点')).toBeTruthy()
+    })
+
+    // 通过 WorkflowView 下拉切换到 wf-b（仍处于加载中）
+    fireEvent.mouseDown(screen.getByRole('combobox'))
+    const wfBOption = await screen.findByTitle('工作流 B')
+    fireEvent.click(wfBOption)
+
+    await waitFor(() => {
+      expect(screen.queryByText('工作流 A 专属节点')).toBeNull()
+      expect(container.querySelector('.ant-skeleton')).toBeTruthy()
+    })
+
+    resolveWfB(
+      new Response(
+        JSON.stringify({
+          workflow: {
+            id: 'wf-b',
+            repo: 'https://github.com/jionpz/keel.git',
+            status: 'RUNNING',
+            request: '工作流 B',
+          },
+          nodes: [
+            {
+              id: 'n-b',
+              node_key: 'node-b',
+              ticket_id: 'keel-wfb',
+              ticket_title: '工作流 B 节点已就绪',
+              ticket_status: 'RUNNING',
+            },
+          ],
+          evidence: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    await waitFor(() => {
+      expect(screen.getByText('工作流 B 节点已就绪')).toBeTruthy()
+    })
+  })
+
+  it('失效的 URL #item=gone 回退后立即锁定 A，后续 B 变为等待人工不会抢走焦点', async () => {
+    window.location.hash = '#mode=workspace&item=gone'
+    const base = makeDoneTicket(false)
+    let itemBWaiting = false
+
+    const makeDetail = (id: string, title: string, extIssue: string): TicketDetailResponse => ({
+      ...base,
+      ticket: { ...base.ticket, id, ticket_id: id, ticket_title: title, status: 'RUNNING' },
+      node: { node_key: id, external_issue: extIssue, acceptance: [] },
+    })
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: { RUNNING: '进行中', WAITING_HUMAN: '待确认' },
+          managedStageLabels: {},
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: [],
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+        })
+      }
+      if (url === '/api/workflows') {
+        return okJson({
+          workflows: [
+            {
+              id: 'wf-lock',
+              repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              tickets: [
+                {
+                  node_key: 'a',
+                  ticket_task_id: 't-a',
+                  ticket_id: 'keel-a',
+                  external_issue: 'jionpz/keel#10',
+                  ticket_title: '工作项 A',
+                  ticket_status: 'RUNNING',
+                },
+                {
+                  node_key: 'b',
+                  ticket_task_id: 't-b',
+                  ticket_id: 'keel-b',
+                  external_issue: 'jionpz/keel#11',
+                  ticket_title: '工作项 B',
+                  ticket_status: itemBWaiting ? 'WAITING_HUMAN' : 'RUNNING',
+                  waiting_human: itemBWaiting ? 1 : 0,
+                },
+              ],
+            },
+          ],
+        })
+      }
+      if (url === '/api/tickets/t-a') return okJson(makeDetail('t-a', '工作项 A', 'jionpz/keel#10'))
+      if (url === '/api/tickets/t-b') return okJson(makeDetail('t-b', '工作项 B', 'jionpz/keel#11'))
+      return okJson({})
+    })
+
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '#10 工作项 A' })).toBeTruthy()
+      expect(window.location.hash).toContain('item=t-a')
+    })
+
+    // 下一轮同步中 B 变成 WAITING_HUMAN，必须先等到 B 的「待你处理」实际渲染，再断言 A 仍被锁定
+    itemBWaiting = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => {
+      expect(screen.getByTitle('#11 工作项 B（待你处理）')).toBeTruthy()
+      expect(screen.getByRole('heading', { name: '#10 工作项 A' })).toBeTruthy()
+      expect(screen.queryByRole('heading', { name: '#11 工作项 B' })).toBeNull()
+      expect(window.location.hash).toContain('item=t-a')
+    })
+  })
+
+  it('切到工作流再切回工作台不会重复消费已处理的 focusRequest', async () => {
+    const base = makeDoneTicket(false)
+    const detail: TicketDetailResponse = {
+      ...base,
+      ticket: { ...base.ticket, id: 't-jump', current_stage: 'execute', status: 'RUNNING' },
+      stages: [stageRecord({ stage: 'execute', status: 'RUNNING', ended_at: null })],
+      events: [
+        {
+          seq: 1,
+          task_id: 't-jump',
+          type: 'ManagedTicketStageStarted',
+          payload: { stage: 'execute', attempt: 1 },
+          occurred_at: '2026-11-28T09:30:00Z',
+        },
+        {
+          seq: 2,
+          task_id: 't-jump',
+          type: 'ManagedTicketProgress',
+          payload: { stage: 'execute', stageId: 's-execute', attempt: 1, message: '执行中信号' },
+          occurred_at: '2026-11-28T09:31:00Z',
+        },
+      ],
+    }
+    const scrollSpy = vi.spyOn(Element.prototype, 'scrollIntoView')
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: { RUNNING: '进行中' },
+          managedStageLabels: { execute: '开发' },
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: [],
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+        })
+      }
+      if (url === '/api/workflows') {
+        return okJson({
+          workflows: [
+            {
+              id: 'wf-jump2',
+              repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              tickets: [
+                {
+                  node_key: 'jump2',
+                  ticket_task_id: 't-jump',
+                  ticket_id: 'keel-jump',
+                  external_issue: 'jionpz/keel#200',
+                  ticket_title: '跳转不重放',
+                  ticket_status: 'RUNNING',
+                  current_stage: 'execute',
+                },
+              ],
+            },
+          ],
+        })
+      }
+      if (url === '/api/tickets/t-jump') return okJson(detail)
+      return okJson({
+        workflow: { id: 'wf-jump2', repo: 'https://github.com/jionpz/keel.git', status: 'RUNNING' },
+        nodes: [],
+        evidence: [],
+      })
+    })
+
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByText('在中栏查看最近事件')).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByText('在中栏查看最近事件'))
+    await waitFor(() => {
+      expect(screen.getAllByText('执行中信号').length).toBeGreaterThan(0)
+      expect(scrollSpy).toHaveBeenCalledTimes(1)
+    })
+
+    // 切回阶段概览后，再切换顶部「工作流」并切回「工作台」，应仍停留在「阶段概览」
+    fireEvent.click(screen.getByText('阶段概览'))
+    await waitFor(() => {
+      expect(screen.queryByText('执行中信号')).toBeNull()
+    })
+
+    fireEvent.click(screen.getByText('工作流'))
+    await waitFor(() => {
+      expect(screen.getByText('托管工作流图谱')).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByText('工作台'))
+    await waitFor(() => {
+      expect(screen.getByText('在中栏查看最近事件')).toBeTruthy()
+    })
+    expect(screen.queryByText('执行中信号')).toBeNull()
+    expect(scrollSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('全局 Ctrl+K 在 IME 组合输入期间不触发命令面板', async () => {
+    const cleanupStub = stubConsoleForTicket(makeDoneTicket(false))
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByTestId('global-search-trigger')).toBeTruthy()
+    })
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true, isComposing: true, keyCode: 229 })
+    expect(screen.queryByRole('listbox')).toBeNull()
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+    await waitFor(() => {
+      expect(screen.getByRole('listbox')).toBeTruthy()
+    })
+    cleanupStub()
+  })
+
+  it('CommandPalette 打开且未按键移动时，轮询重排列表仍锁定初始默认高亮项', async () => {
+    const alpha: WorkItem = {
+      id: 'item-alpha',
+      title: 'Alpha 任务',
+      shortRef: '#101',
+      status: 'RUNNING',
+      repo: 'jionpz/keel',
+      item_type: 'ticket',
+      ticket_task_id: 'item-alpha',
+      updated_at: '2026-11-28T09:00:00Z',
+      raw: { id: 'item-alpha', title: 'Alpha 任务', status: 'RUNNING' },
+    }
+    const beta: WorkItem = {
+      id: 'item-beta',
+      title: 'Beta 任务',
+      shortRef: '#102',
+      status: 'RUNNING',
+      repo: 'jionpz/keel',
+      item_type: 'ticket',
+      ticket_task_id: 'item-beta',
+      updated_at: '2026-11-28T09:00:00Z',
+      raw: { id: 'item-beta', title: 'Beta 任务', status: 'RUNNING' },
+    }
+
+    const { rerender } = render(
+      <CommandPalette
+        open
+        onClose={() => {}}
+        items={[alpha, beta]}
+        projects={[]}
+        workflows={[]}
+        meta={null}
+        isDark={false}
+        onSelectItem={() => {}}
+        onSelectProject={() => {}}
+        onSelectWorkflow={() => {}}
+        onChangeViewMode={() => {}}
+        onToggleTheme={() => {}}
+        onManualRefresh={() => {}}
+      />,
+    )
+
+    await waitFor(() => {
+      const opts = screen.getAllByRole('option')
+      expect(opts[0]?.getAttribute('aria-selected')).toBe('true')
+      expect(opts[0]?.textContent).toContain('Alpha 任务')
+    })
+
+    // 后台轮询把 Beta 排到最前，原默认高亮的 Alpha 必须继续保持 aria-selected="true"
+    rerender(
+      <CommandPalette
+        open
+        onClose={() => {}}
+        items={[beta, alpha]}
+        projects={[]}
+        workflows={[]}
+        meta={null}
+        isDark={false}
+        onSelectItem={() => {}}
+        onSelectProject={() => {}}
+        onSelectWorkflow={() => {}}
+        onChangeViewMode={() => {}}
+        onToggleTheme={() => {}}
+        onManualRefresh={() => {}}
+      />,
+    )
+
+    await waitFor(() => {
+      const selected = screen
+        .getAllByRole('option')
+        .find((el) => el.getAttribute('aria-selected') === 'true')
+      expect(selected?.textContent).toContain('Alpha 任务')
+    })
+  })
+
+  it('READY 状态保持 neutral 语义一致，旧版审核打回与 RightInspector 校验联动', async () => {
+    expect(statusToneOf('READY')).toBe('neutral')
+    const base = makeDoneTicket(false)
+    const readyVm = buildTicketViewModel(
+      {
+        ...base,
+        ticket: { ...base.ticket, status: 'READY', current_stage: 'execute' },
+        stages: [],
+      },
+      null,
+    )
+    expect(readyVm.statusTone).toBe('neutral')
+    expect(readyVm.inspector.bannerTone).toBe('neutral')
+
+    const legacyReviewDetail: LegacyTaskDetailResponse = {
+      task: {
+        id: 'legacy-rev-1',
+        title: '旧版门禁审批校验',
+        repo: 'jionpz/keel',
+        status: 'S-HUMAN_REVIEW',
+        control_mode: 'human',
+        created_at: '2026-11-28T09:00:00Z',
+        updated_at: '2026-11-28T09:05:00Z',
+      },
+      events: [],
+      artifacts: [],
+      feedbacks: [],
+      timers: [],
+      runs: [],
+    }
+    const reviewVm = buildLegacyTaskViewModel(legacyReviewDetail, null)
+    render(<RightInspector itemId="legacy-rev-1" model={reviewVm} onActionSuccess={() => {}} />)
+
+    // 默认「批准（主路径）」无需填写说明
+    const submitBtn = screen.getByRole('button', { name: /发\s*送/ }) as HTMLButtonElement
+    expect(submitBtn.disabled).toBe(false)
+
+    // 切换到「要求返工」后，空说明必须禁用提交
+    fireEvent.click(screen.getByText('要求返工'))
+    await waitFor(() => {
+      expect((screen.getByRole('button', { name: /发\s*送/ }) as HTMLButtonElement).disabled).toBe(
+        true,
+      )
+    })
+
+    // 填写理由后重新可提交
+    const noteBox = screen.getByPlaceholderText(/填写理由（必填/)
+    fireEvent.change(noteBox, { target: { value: '请补充边界单测' } })
+    await waitFor(() => {
+      expect((screen.getByRole('button', { name: /发\s*送/ }) as HTMLButtonElement).disabled).toBe(
+        false,
+      )
+    })
+  })
+
+  it('慢详情请求期间工作流列表重排，不会重复触发请求或一直卡在骨架屏', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const base = makeDoneTicket(false)
+      const targetDetail: TicketDetailResponse = {
+        ...base,
+        ticket: { ...base.ticket, id: 't-slow', ticket_title: '慢加载工作项', status: 'RUNNING' },
+        node: { node_key: 'slow', external_issue: 'jionpz/keel#310', acceptance: [] },
+      }
+      let detailCalls = 0
+      let workflowCalls = 0
+      let resolveDetail!: (res: Response) => void
+      let reorderWorkflows = false
+
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+        const url = String(input)
+        const okJson = (data: unknown) =>
+          new Response(JSON.stringify(data), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        if (url === '/api/meta') {
+          return okJson({
+            statuses: { stage: [], gate: [], terminal: [] },
+            statusLabels: {},
+            eventLabels: {},
+            managedStatusLabels: { RUNNING: '进行中' },
+            managedStageLabels: {},
+            managedEventLabels: {},
+            mainPath: [],
+            transitions: [],
+          })
+        }
+        if (url === '/api/tasks') {
+          return okJson({
+            tasks: [],
+            repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+          })
+        }
+        if (url === '/api/workflows') {
+          workflowCalls += 1
+          const wfFirst = {
+            id: 'wf-1',
+            repo: 'https://github.com/jionpz/keel.git',
+            status: 'RUNNING',
+            tickets: [
+              {
+                node_key: 'slow',
+                ticket_task_id: 't-slow',
+                ticket_id: 'keel-slow',
+                external_issue: 'jionpz/keel#310',
+                ticket_title: '慢加载工作项',
+                ticket_status: 'RUNNING',
+              },
+            ],
+          }
+          const wfSecond = {
+            id: 'wf-2',
+            repo: 'https://github.com/jionpz/keel.git',
+            status: 'RUNNING',
+            tickets: [],
+          }
+          return okJson({ workflows: reorderWorkflows ? [wfSecond, wfFirst] : [wfFirst, wfSecond] })
+        }
+        if (url === '/api/tickets/t-slow') {
+          detailCalls += 1
+          return new Promise<Response>((resolve) => {
+            resolveDetail = resolve
+          })
+        }
+        return okJson({})
+      })
+
+      render(<App />)
+      await waitFor(() => {
+        expect(detailCalls).toBe(1)
+        expect(workflowCalls).toBe(1)
+      })
+
+      // 5s 静默轮询触发 workflows 顺序重排（wf-2 排到 wf-1 前面），不应重发 t-slow 详情请求
+      reorderWorkflows = true
+      await vi.advanceTimersByTimeAsync(5100)
+      await waitFor(() => {
+        expect(workflowCalls).toBeGreaterThanOrEqual(2)
+        expect(detailCalls).toBe(1)
+      })
+
+      resolveDetail(
+        new Response(JSON.stringify(targetDetail), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      await waitFor(() => {
+        expect(screen.getByRole('heading', { name: '#310 慢加载工作项' })).toBeTruthy()
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('/api/workflows 部分 503 时保留有效深链 #item=t-deep 不改写，恢复后准确打开目标 Ticket', async () => {
+    window.location.hash = '#mode=workspace&item=t-deep'
+    const base = makeDoneTicket(false)
+    const deepDetail: TicketDetailResponse = {
+      ...base,
+      ticket: { ...base.ticket, id: 't-deep', ticket_title: '目标深链 Ticket', status: 'RUNNING' },
+      node: { node_key: 'deep', external_issue: 'jionpz/keel#401', acceptance: [] },
+    }
+    let wfAttempt = 0
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: { RUNNING: '进行中' },
+          managedStageLabels: {},
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: [
+            {
+              id: 'legacy-fallback',
+              title: '回退任务',
+              status: 'S-DEVELOPING',
+              repo: 'https://github.com/jionpz/keel.git',
+            },
+          ],
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+        })
+      }
+      if (url === '/api/workflows') {
+        wfAttempt += 1
+        if (wfAttempt === 1) {
+          return new Response(JSON.stringify({ error: 'temporary 503' }), {
+            status: 503,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return okJson({
+          workflows: [
+            {
+              id: 'wf-deep',
+              repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              tickets: [
+                {
+                  node_key: 'deep',
+                  ticket_task_id: 't-deep',
+                  ticket_id: 'keel-deep',
+                  external_issue: 'jionpz/keel#401',
+                  ticket_title: '目标深链 Ticket',
+                  ticket_status: 'RUNNING',
+                },
+              ],
+            },
+          ],
+        })
+      }
+      if (url === '/api/tickets/t-deep') return okJson(deepDetail)
+      return okJson({
+        task: {
+          id: 'legacy-fallback',
+          title: '回退任务',
+          status: 'S-DEVELOPING',
+          repo: 'https://github.com/jionpz/keel.git',
+        },
+        runs: [],
+        events: [],
+        artifacts: [],
+        feedbacks: [],
+        timers: [],
+      })
+    })
+
+    render(<App />)
+    // 首轮 /api/workflows 503 落地后，不得渲染或允许操控无关回退任务，且 hash 保留 t-deep
+    await waitFor(() => {
+      expect(screen.getByText('目标工作项暂不可用')).toBeTruthy()
+      expect(screen.queryByRole('heading', { name: /回退任务/ })).toBeNull()
+      expect(screen.queryByRole('button', { name: /暂\s*停/ })).toBeNull()
+      expect(window.location.hash).toContain('item=t-deep')
+      expect(window.location.hash).not.toContain('item=legacy-fallback')
+    })
+
+    // 刷新恢复后立刻切到目标深链 t-deep
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: '#401 目标深链 Ticket' })).toBeTruthy()
+      expect(window.location.hash).toContain('item=t-deep')
+    })
+  })
+
+  it('loadRecords 乱序响应时，迟到的第一轮列表不能覆盖第二轮新列表', async () => {
+    let resolveFirstTasks!: (res: Response) => void
+    let tasksCall = 0
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: {},
+          managedStageLabels: {},
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        tasksCall += 1
+        if (tasksCall === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirstTasks = resolve
+          })
+        }
+        return okJson({
+          tasks: [
+            {
+              id: 'task-new',
+              title: '最新列表任务',
+              status: 'S-DEVELOPING',
+              repo: 'https://github.com/jionpz/keel.git',
+            },
+          ],
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+        })
+      }
+      if (url === '/api/workflows') return okJson({ workflows: [] })
+      const tid = url.split('/').at(-1) ?? 'task-new'
+      return okJson({
+        task: {
+          id: tid,
+          title: tid === 'task-old' ? '迟到旧任务' : '最新列表任务',
+          status: 'S-DEVELOPING',
+          repo: 'https://github.com/jionpz/keel.git',
+        },
+        runs: [],
+        events: [],
+        artifacts: [],
+        feedbacks: [],
+        timers: [],
+      })
+    })
+
+    render(<App />)
+    await waitFor(() => {
+      expect(tasksCall).toBe(1)
+    })
+
+    // 第二轮更快返回，渲染「最新列表任务」
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /最新列表任务/ })).toBeTruthy()
+    })
+
+    // 释放迟到的第一轮响应并冲刷微任务队列，确认旧任务不会覆盖新列表
+    resolveFirstTasks(
+      new Response(
+        JSON.stringify({
+          tasks: [
+            {
+              id: 'task-old',
+              title: '迟到旧任务',
+              status: 'S-DEVELOPING',
+              repo: 'https://github.com/jionpz/keel.git',
+            },
+          ],
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(screen.getByRole('heading', { name: /最新列表任务/ })).toBeTruthy()
+    expect(screen.queryByText('迟到旧任务')).toBeNull()
+  })
+
+  it('切回阶段概览后第二次点击「在中栏查看最近事件」仍能正常滚动并高亮跳转', async () => {
+    const base = makeDoneTicket(false)
+    const detail: TicketDetailResponse = {
+      ...base,
+      ticket: { ...base.ticket, id: 't-jump-2x', current_stage: 'execute', status: 'RUNNING' },
+      stages: [stageRecord({ stage: 'execute', status: 'RUNNING', ended_at: null })],
+      events: [
+        {
+          seq: 1,
+          task_id: 't-jump-2x',
+          type: 'ManagedTicketStageStarted',
+          payload: { stage: 'execute', attempt: 1 },
+          occurred_at: '2026-11-28T09:30:00Z',
+        },
+        {
+          seq: 2,
+          task_id: 't-jump-2x',
+          type: 'ManagedTicketProgress',
+          payload: { stage: 'execute', stageId: 's-execute', attempt: 1, message: '连续跳转信号' },
+          occurred_at: '2026-11-28T09:31:00Z',
+        },
+      ],
+    }
+    const scrollSpy = vi.spyOn(Element.prototype, 'scrollIntoView')
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: { RUNNING: '进行中' },
+          managedStageLabels: { execute: '开发' },
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: [],
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+        })
+      }
+      if (url === '/api/workflows') {
+        return okJson({
+          workflows: [
+            {
+              id: 'wf-jump-2x',
+              repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              tickets: [
+                {
+                  node_key: 'jump2x',
+                  ticket_task_id: 't-jump-2x',
+                  ticket_id: 'keel-jump-2x',
+                  external_issue: 'jionpz/keel#205',
+                  ticket_title: '二次跳转测试',
+                  ticket_status: 'RUNNING',
+                  current_stage: 'execute',
+                },
+              ],
+            },
+          ],
+        })
+      }
+      if (url === '/api/tickets/t-jump-2x') return okJson(detail)
+      return okJson({})
+    })
+
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByText('在中栏查看最近事件')).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByText('在中栏查看最近事件'))
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalledTimes(1)
+    })
+
+    fireEvent.click(screen.getByText('阶段概览'))
+    await waitFor(() => {
+      expect(screen.queryByText('连续跳转信号')).toBeNull()
+    })
+
+    // 第二次点击「在中栏查看最近事件」，递增的 focusSeqRef 确保仍会再次触发跳转
+    fireEvent.click(screen.getByText('在中栏查看最近事件'))
+    await waitFor(() => {
+      expect(screen.getAllByText('连续跳转信号').length).toBeGreaterThan(0)
+      expect(scrollSpy).toHaveBeenCalledTimes(2)
+    })
+  })
+
+  it('右栏宽度在窄屏重载、跨断点拉伸与拖拽期间均与 ARIA 及 CSS 变量保持一致', async () => {
+    const origWidth = window.innerWidth
+    try {
+      localStorage.setItem('keel-pane-widths', JSON.stringify({ left: 250, right: 280 }))
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1000 })
+
+      const cleanupStub = stubConsoleForTicket(makeDoneTicket(false))
+      const { container } = render(<App />)
+
+      await waitFor(() => {
+        const rightSplitter = screen.getByRole('separator', {
+          name: '调整右侧检查器宽度（双击恢复默认）',
+        })
+        expect(rightSplitter.getAttribute('aria-valuenow')).toBe('280')
+        expect(rightSplitter.getAttribute('aria-valuemin')).toBe('280')
+        expect(rightSplitter.getAttribute('aria-valuemax')).toBe('360')
+        const ws = container.querySelector('.keel-workspace') as HTMLElement
+        expect(ws.style.getPropertyValue('--keel-right-w')).toBe('280px')
+      })
+
+      // 窗口拉宽到 1440px，CSS 与 ARIA 同步夹紧至桌面最小值 300
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 })
+      fireEvent(window, new Event('resize'))
+      await waitFor(() => {
+        const rightSplitter = screen.getByRole('separator', {
+          name: '调整右侧检查器宽度（双击恢复默认）',
+        })
+        expect(rightSplitter.getAttribute('aria-valuenow')).toBe('300')
+        expect(rightSplitter.getAttribute('aria-valuemin')).toBe('300')
+        const ws = container.querySelector('.keel-workspace') as HTMLElement
+        expect(ws.style.getPropertyValue('--keel-right-w')).toBe('300px')
+      })
+
+      // 拖拽期间（松手之前），CSS 变量与 aria-valuenow 应同步更新为 370
+      const rightSplitter = screen.getByRole('separator', {
+        name: '调整右侧检查器宽度（双击恢复默认）',
+      })
+      fireEvent.pointerDown(rightSplitter, { clientX: 500, pointerId: 1 })
+      fireEvent.pointerMove(rightSplitter, { clientX: 430, pointerId: 1 })
+      await waitFor(() => {
+        expect(rightSplitter.getAttribute('aria-valuenow')).toBe('370')
+        const ws = container.querySelector('.keel-workspace') as HTMLElement
+        expect(ws.style.getPropertyValue('--keel-right-w')).toBe('370px')
+      })
+
+      // 按住拖拽期间将窗口拖到 500 后缩小到 1000px，必须即时夹紧 ARIA 与 CSS 变量为 360
+      fireEvent.pointerMove(rightSplitter, { clientX: 300, pointerId: 1 })
+      await waitFor(() => {
+        expect(rightSplitter.getAttribute('aria-valuenow')).toBe('500')
+      })
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1000 })
+      fireEvent(window, new Event('resize'))
+      await waitFor(() => {
+        expect(rightSplitter.getAttribute('aria-valuemax')).toBe('360')
+        expect(rightSplitter.getAttribute('aria-valuenow')).toBe('360')
+        const ws = container.querySelector('.keel-workspace') as HTMLElement
+        expect(ws.style.getPropertyValue('--keel-right-w')).toBe('360px')
+      })
+
+      // 跨断点夹紧后继续向内拖 20px，应以 360 为新起点直接收窄至 340
+      fireEvent.pointerMove(rightSplitter, { clientX: 320, pointerId: 1 })
+      await waitFor(() => {
+        expect(rightSplitter.getAttribute('aria-valuenow')).toBe('340')
+        const ws = container.querySelector('.keel-workspace') as HTMLElement
+        expect(ws.style.getPropertyValue('--keel-right-w')).toBe('340px')
+      })
+      fireEvent.pointerUp(rightSplitter, { clientX: 320, pointerId: 1 })
+      cleanupStub()
+    } finally {
+      localStorage.removeItem('keel-pane-widths')
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth })
+    }
+  })
+
+  it('paused 驾驶模式不遮盖终态标签与语义，S-PR_OPEN 按等待中呈现', () => {
+    expect(statusToneOf('S-FAILED', { controlMode: 'paused' })).toBe('failed')
+    expect(statusToneOf('S-ABANDONED', { controlMode: 'paused' })).toBe('failed')
+    expect(statusToneOf('S-DONE', { controlMode: 'paused' })).toBe('done')
+    expect(statusToneOf('S-PR_OPEN')).toBe('waiting')
+
+    expect(
+      statusDisplayLabel({
+        id: 't-abandoned',
+        title: '放弃任务',
+        shortRef: '#12',
+        status: 'S-ABANDONED',
+        repo: 'jionpz/keel',
+        item_type: 'task',
+        control_mode: 'paused',
+        updated_at: '2026-11-28T09:05:00Z',
+        raw: { id: 't-abandoned', title: '放弃任务', status: 'S-ABANDONED' },
+      }),
+    ).toBe('已放弃')
+
+    const failedPausedVm = buildLegacyTaskViewModel(
+      {
+        task: {
+          id: 'legacy-paused-fail',
+          title: '暂停后失败的任务',
+          repo: 'jionpz/keel',
+          status: 'S-FAILED',
+          control_mode: 'paused',
+          created_at: '2026-11-28T09:00:00Z',
+          updated_at: '2026-11-28T09:05:00Z',
+        },
+        events: [],
+        artifacts: [],
+        feedbacks: [],
+        timers: [],
+        runs: [],
+      },
+      null,
+    )
+    expect(failedPausedVm.statusTone).toBe('failed')
+    expect(failedPausedVm.inspector.bannerTone).toBe('failed')
+
+    const prOpenVm = buildLegacyTaskViewModel(
+      {
+        task: {
+          id: 'legacy-pr-open',
+          title: 'PR 待合并任务',
+          repo: 'jionpz/keel',
+          status: 'S-PR_OPEN',
+          control_mode: 'auto',
+          created_at: '2026-11-28T09:00:00Z',
+          updated_at: '2026-11-28T09:05:00Z',
+        },
+        events: [],
+        artifacts: [],
+        feedbacks: [],
+        timers: [],
+        runs: [],
+      },
+      null,
+    )
+    expect(prOpenVm.statusTone).toBe('waiting')
+    expect(prOpenVm.inspector.bannerTone).toBe('waiting')
+  })
+
+  it('列表请求超过 5 秒时，静默轮询复用在途请求而不丢弃慢响应', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      let tasksCalls = 0
+      let resolveFirstTasks!: (res: Response) => void
+
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+        const url = String(input)
+        const okJson = (data: unknown) =>
+          new Response(JSON.stringify(data), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        if (url === '/api/meta') {
+          return okJson({
+            statuses: { stage: [], gate: [], terminal: [] },
+            statusLabels: {},
+            eventLabels: {},
+            managedStatusLabels: {},
+            managedStageLabels: {},
+            managedEventLabels: {},
+            mainPath: [],
+            transitions: [],
+          })
+        }
+        if (url === '/api/tasks') {
+          tasksCalls += 1
+          if (tasksCalls === 1) {
+            return new Promise<Response>((resolve) => {
+              resolveFirstTasks = resolve
+            })
+          }
+          return okJson({ tasks: [], repos: [] })
+        }
+        if (url === '/api/workflows') return okJson({ workflows: [] })
+        return okJson({
+          task: {
+            id: 'slow-task-1',
+            title: '慢列表最终返回的任务',
+            status: 'S-DEVELOPING',
+            repo: 'https://github.com/jionpz/keel.git',
+          },
+          runs: [],
+          events: [],
+          artifacts: [],
+          feedbacks: [],
+          timers: [],
+        })
+      })
+
+      render(<App />)
+      await waitFor(() => {
+        expect(tasksCalls).toBe(1)
+      })
+
+      // 经过 5.1s 静默轮询窗口，因首轮列表仍在途，不应发第 2 轮把首轮作废
+      await vi.advanceTimersByTimeAsync(5100)
+      expect(tasksCalls).toBe(1)
+
+      resolveFirstTasks(
+        new Response(
+          JSON.stringify({
+            tasks: [
+              {
+                id: 'slow-task-1',
+                title: '慢列表最终返回的任务',
+                status: 'S-DEVELOPING',
+                repo: 'https://github.com/jionpz/keel.git',
+              },
+            ],
+            repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+
+      await waitFor(() => {
+        expect(screen.getByRole('heading', { name: /慢列表最终返回的任务/ })).toBeTruthy()
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('WorkflowView 选中 wf-a 时，首项工作流交替重排不重复打断慢图谱响应', async () => {
+    window.location.hash = '#mode=workflow&workflow=wf-a'
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      let graphCalls = 0
+      let resolveGraph!: (res: Response) => void
+      let flipOrder = false
+
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+        const url = String(input)
+        const okJson = (data: unknown) =>
+          new Response(JSON.stringify(data), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        if (url === '/api/meta') {
+          return okJson({
+            statuses: { stage: [], gate: [], terminal: [] },
+            statusLabels: {},
+            eventLabels: {},
+            managedStatusLabels: { RUNNING: '进行中' },
+            managedStageLabels: {},
+            managedEventLabels: {},
+            mainPath: [],
+            transitions: [],
+          })
+        }
+        if (url === '/api/tasks') {
+          return okJson({
+            tasks: [],
+            repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+          })
+        }
+        if (url === '/api/workflows') {
+          const wfA = {
+            id: 'wf-a',
+            repo: 'https://github.com/jionpz/keel.git',
+            status: 'RUNNING',
+            request: '工作流 A',
+          }
+          const wfB = {
+            id: 'wf-b',
+            repo: 'https://github.com/jionpz/keel.git',
+            status: 'RUNNING',
+            request: '工作流 B',
+          }
+          return okJson({ workflows: flipOrder ? [wfB, wfA] : [wfA, wfB] })
+        }
+        if (url === '/api/workflows/wf-a') {
+          graphCalls += 1
+          return new Promise<Response>((resolve) => {
+            resolveGraph = resolve
+          })
+        }
+        return okJson({})
+      })
+
+      render(<App />)
+      await waitFor(() => {
+        expect(graphCalls).toBe(1)
+      })
+
+      flipOrder = true
+      await vi.advanceTimersByTimeAsync(5100)
+      expect(graphCalls).toBe(1)
+
+      resolveGraph(
+        new Response(
+          JSON.stringify({
+            projection: 'jstack-managed-v1',
+            graph: { version: 1, status: 'ACTIVE' },
+            workflow: {
+              id: 'wf-a',
+              repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              request: '工作流 A',
+            },
+            nodes: [
+              {
+                id: 'n1',
+                node_key: 'n1',
+                ticket_id: 'keel-g1',
+                ticket_title: '图谱节点首屏成功',
+                ticket_status: 'RUNNING',
+              },
+            ],
+            evidence: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+
+      await waitFor(() => {
+        expect(screen.getByText('图谱节点首屏成功')).toBeTruthy()
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('无显式 #item 且 /api/workflows 持续 503 时，仍锁定首项 alpha 不被 B 抢走', async () => {
+    let round = 0
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: {},
+          managedStageLabels: {},
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/workflows') {
+        return new Response(JSON.stringify({ error: 'down' }), { status: 503 })
+      }
+      if (url === '/api/tasks') {
+        round += 1
+        return okJson({
+          tasks: [
+            {
+              id: 'alpha',
+              title: 'Alpha 任务',
+              status: 'S-DEVELOPING',
+              repo: 'https://github.com/jionpz/keel.git',
+            },
+            {
+              id: 'beta',
+              title: 'Beta 待审核',
+              status: round > 1 ? 'S-HUMAN_REVIEW' : 'S-DEVELOPING',
+              repo: 'https://github.com/jionpz/keel.git',
+            },
+          ],
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+        })
+      }
+      const tid = url.split('/').at(-1) ?? 'alpha'
+      return okJson({
+        task: {
+          id: tid,
+          title: tid === 'beta' ? 'Beta 待审核' : 'Alpha 任务',
+          status: tid === 'beta' && round > 1 ? 'S-HUMAN_REVIEW' : 'S-DEVELOPING',
+          repo: 'https://github.com/jionpz/keel.git',
+        },
+        runs: [],
+        events: [],
+        artifacts: [],
+        feedbacks: [],
+        timers: [],
+      })
+    })
+
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /Alpha 任务/ })).toBeTruthy()
+      expect(window.location.hash).toContain('item=alpha')
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => {
+      expect(screen.getByTitle(/Beta 待审核（待你处理）/)).toBeTruthy()
+      expect(screen.getByRole('heading', { name: /Alpha 任务/ })).toBeTruthy()
+      expect(window.location.hash).toContain('item=alpha')
+    })
+  })
+
+  it('完整同步之后再次发生部分 503 且原目标暂缺时，保留原深链并隐藏回退写入控件', async () => {
+    window.location.hash = '#mode=workspace&item=target'
+    let partial = false
+    const writes: string[] = []
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST') {
+        writes.push(url)
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: {},
+          managedStageLabels: {},
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/workflows') {
+        if (partial) {
+          return new Response(JSON.stringify({ error: 'temporary 503' }), { status: 503 })
+        }
+        return okJson({ workflows: [] })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: (partial ? ['fallback'] : ['target', 'fallback']).map((id) => ({
+            id,
+            title: id === 'target' ? '原目标任务' : '无关回退任务',
+            status: 'S-DEVELOPING',
+            control_mode: 'auto',
+            repo: 'https://github.com/jionpz/keel.git',
+          })),
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+        })
+      }
+      const tid = url.split('/').at(-1) ?? 'target'
+      return okJson({
+        task: {
+          id: tid,
+          title: tid === 'target' ? '原目标任务' : '无关回退任务',
+          status: 'S-DEVELOPING',
+          control_mode: 'auto',
+          repo: 'https://github.com/jionpz/keel.git',
+        },
+        runs: [],
+        events: [],
+        artifacts: [],
+        feedbacks: [],
+        timers: [],
+      })
+    })
+
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /原目标任务/ })).toBeTruthy()
+      expect(window.location.hash).toContain('item=target')
+    })
+
+    // 后续部分同步失败且列表暂缺 target 时，不改写 hash，不显示无关回退任务与暂停控件
+    partial = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => {
+      expect(screen.getByText('目标工作项暂不可用')).toBeTruthy()
+      expect(screen.queryByRole('heading', { name: /无关回退任务/ })).toBeNull()
+      expect(screen.queryByRole('button', { name: /暂\s*停/ })).toBeNull()
+      expect(window.location.hash).toContain('item=target')
+      expect(window.location.hash).toContain('repo=https%3A%2F%2Fgithub.com%2Fjionpz%2Fkeel.git')
+      expect(window.location.hash).not.toContain('item=fallback')
+      expect(writes).toHaveLength(0)
+    })
+
+    // 未决深链状态下切换主视图时，hash 中的 mode 必须跟随更新，同时继续保留 item=target 与已解析 repo
+    fireEvent.click(screen.getByText('工作流'))
+    await waitFor(() => {
+      expect(window.location.hash).toContain('mode=workflow')
+      expect(window.location.hash).toContain('repo=https%3A%2F%2Fgithub.com%2Fjionpz%2Fkeel.git')
+      expect(window.location.hash).toContain('item=target')
+    })
   })
 })
