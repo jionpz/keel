@@ -5,6 +5,7 @@ import {
   validateTicketPackage,
   validateTicketStageResult,
 } from './ticket-protocol.js'
+import { roleInstruction } from './ticket-runtime.js'
 import { fixtureTicketPackage } from './ticket-test-utils.js'
 
 describe('managed ticket protocol', () => {
@@ -101,6 +102,46 @@ describe('managed ticket protocol', () => {
         summary: 'claim only',
       }).ok,
     ).toBe(true)
+
+    expect(
+      validateTicketStageResult({
+        schema_version: '1.0',
+        stage: 'execute',
+        status: 'completed',
+        summary: '已实现阶段摘要契约。',
+        claim: '把阶段结论改为结构化收据，模型只写实现意图',
+      }).ok,
+    ).toBe(true)
+
+    expect(
+      validateTicketStageResult({
+        schema_version: '1.0',
+        stage: 'execute',
+        status: 'completed',
+        summary: '已实现阶段摘要契约。',
+        claim: 'a'.repeat(161),
+      }).ok,
+    ).toBe(false)
+
+    expect(
+      validateTicketStageResult({
+        schema_version: '1.0',
+        stage: 'execute',
+        status: 'completed',
+        summary: '已实现阶段摘要契约。',
+        claim: '第一行\n第二行',
+      }).ok,
+    ).toBe(false)
+  })
+
+  it('四阶段 claim 只写意图，禁止自报可派生事实', () => {
+    for (const stage of ['execute', 'verify', 'review', 'land'] as const) {
+      const instruction = roleInstruction(stage)
+      expect(instruction).toContain('claim')
+      expect(instruction).not.toContain('headline')
+      expect(instruction).toContain('不写“通过/失败/完成”')
+      expect(instruction).toContain('summary 继续承载技术诊断')
+    }
   })
 })
 

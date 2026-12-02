@@ -9,6 +9,13 @@
     "stage": {"enum": ["execute", "verify", "review", "land"]},
     "status": {"enum": ["completed", "rework", "blocked", "must_stop"]},
     "summary": {"type": "string", "minLength": 1, "maxLength": 16000},
+    "claim": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "pattern": "^[^\\r\\n]+$",
+      "description": "执行者对阶段意图的一句话说明；只写做了什么、为什么这样做、给下一阶段留了什么，不写可由 Control 派生的事实"
+    },
     "commit": {"type": "string", "pattern": "^[a-f0-9]{7,64}$"},
     "worktree_head": {"type": "string", "pattern": "^[a-f0-9]{7,64}$"},
     "checks": {

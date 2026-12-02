@@ -239,6 +239,61 @@ describe('managed worker · 按阶段选择 Harness', () => {
   })
 })
 
+describe('managed CLI · ticket-stages 输出', () => {
+  it('阶段 result 连同 claim 原样输出，不改变既有 JSON 形状', async () => {
+    await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
+    const repoId = randomUUID()
+    const taskId = randomUUID()
+    const digest = 'a'.repeat(64)
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO repo(id,provider,remote_url,default_branch,local_path)
+         VALUES($1,'local','file:///tmp/keel-cli','main',$2)`,
+        [repoId, `/tmp/keel-cli-${repoId}`],
+      )
+      await c.query(`INSERT INTO managed_package(digest,body) VALUES($1,'{}'::jsonb)`, [digest])
+      await c.query(
+        `INSERT INTO managed_ticket_task(
+           id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,worktree_path,current_stage
+         ) VALUES($1,$2,$3,'#193','控制台阶段摘要','abc1234','/tmp/keel-cli-ticket','execute')`,
+        [taskId, repoId, digest],
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_stage(
+           id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,
+           input_digest,result
+         ) VALUES($1,$2,'execute',1,'SUCCEEDED',$3,'abc1234','abc1234',$4,$5::jsonb)`,
+        [
+          randomUUID(),
+          taskId,
+          digest,
+          'b'.repeat(64),
+          JSON.stringify({ claim: '按节点展示阶段收据', summary: '技术证据保持原样' }),
+        ],
+      )
+    })
+
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    try {
+      await managedMain(['ticket-stages', taskId])
+      expect(process.exitCode).not.toBe(1)
+      const rows = JSON.parse(String(log.mock.calls.at(-1)?.[0] ?? '[]')) as Array<
+        Record<string, unknown>
+      >
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({
+        task_id: taskId,
+        stage: 'execute',
+        attempt: 1,
+        status: 'SUCCEEDED',
+        result: { claim: '按节点展示阶段收据', summary: '技术证据保持原样' },
+      })
+    } finally {
+      log.mockRestore()
+    }
+  })
+})
+
 describe('managed CLI · workflow 接线', () => {
   it('创建、导入计划、查询和列出 route workflow', async () => {
     await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))

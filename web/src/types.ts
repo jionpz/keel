@@ -1,0 +1,421 @@
+export type ViewMode = 'workspace' | 'overview' | 'workflow'
+
+export type WorkItemType = 'ticket' | 'task' | 'workflow'
+
+export type WorkItemKind = 'stage' | 'gate' | 'done' | 'bad'
+
+export type ProjectActionGroup = 'needs' | 'stage' | 'waiting' | 'terminal'
+
+export interface ConsoleMeta {
+  readonly statuses: {
+    readonly stage: readonly string[]
+    readonly gate: readonly string[]
+    readonly terminal: readonly string[]
+  }
+  readonly statusLabels: Readonly<Record<string, string>>
+  readonly eventLabels: Readonly<Record<string, string>>
+  readonly managedStatusLabels?: Readonly<Record<string, string>>
+  readonly managedStageLabels?: Readonly<Record<string, string>>
+  readonly managedEventLabels?: Readonly<Record<string, string>>
+  readonly mainPath: readonly string[]
+  readonly transitions: readonly {
+    readonly id: string
+    readonly from: string
+    readonly to: string
+    readonly on: string
+    readonly guardText: string | null
+  }[]
+}
+
+export interface RepoRecord {
+  readonly id: string
+  readonly provider: string
+  readonly repo: string
+  readonly default_branch?: string | null
+  readonly local_path?: string | null
+  readonly created_at?: string | null
+}
+
+export interface LegacyTaskRow {
+  readonly id: string
+  readonly title: string
+  readonly status: string
+  readonly control_mode?: 'auto' | 'paused' | 'human' | string
+  readonly risk?: string | null
+  readonly complexity?: string | null
+  readonly work_branch?: string | null
+  readonly base_branch?: string | null
+  readonly budget_usd?: string | number | null
+  readonly current_run_id?: string | null
+  readonly created_at?: string | null
+  readonly updated_at?: string | null
+  readonly terminal_at?: string | null
+  readonly repo_id?: string | null
+  readonly repo?: string | null
+  readonly repo_provider?: string | null
+  readonly run_count?: number
+  readonly total_cost_usd?: string | number | null
+  readonly total_tokens?: string | number | null
+  readonly event_count?: number
+}
+
+export interface WorkflowNodeSummary {
+  readonly id?: string
+  readonly workflow_id?: string
+  readonly graph_version?: number
+  readonly node_key?: string
+  readonly ticket_id?: string
+  readonly external_issue?: string | null
+  readonly ticket_title?: string
+  readonly ticket_size?: string
+  readonly depends_on?: readonly string[]
+  readonly scope_paths?: readonly string[]
+  readonly acceptance?: readonly string[]
+  readonly status?: string
+  readonly ticket_task_id?: string | null
+  readonly ticket_status?: string | null
+  readonly current_stage?: string | null
+  readonly ticket_error?: string | null
+  readonly decision_status?: string | null
+  readonly decision_question?: string | null
+  readonly run_count?: number | null
+  readonly latest_stage?: string | null
+  readonly stage_status?: string | null
+  readonly stage_attempt?: number | null
+  readonly stage_error?: string | null
+  readonly stage_started_at?: string | null
+  readonly stage_ended_at?: string | null
+  readonly last_progress_at?: string | null
+  readonly activity_at?: string | null
+  readonly updated_at?: string | null
+  readonly base_commit?: string | null
+  readonly output_commit?: string | null
+  readonly last_error?: string | null
+  readonly workflow_status?: string | null
+  readonly workflow_request?: string | null
+  readonly workflow_external_issue?: string | null
+}
+
+export interface WorkflowRecord {
+  readonly id: string
+  readonly repo_id?: string
+  readonly repo?: string | null
+  readonly repo_provider?: string | null
+  readonly status: string
+  readonly current_graph_version?: number
+  readonly request?: string | null
+  readonly scope_paths?: readonly string[]
+  readonly external_issue?: string | null
+  readonly completion_target?: string | null
+  readonly package_digest?: string | null
+  readonly baseline_commit?: string | null
+  readonly last_error?: string | null
+  readonly created_at?: string | null
+  readonly updated_at?: string | null
+  readonly activity_at?: string | null
+  readonly node_count?: number
+  readonly archived_count?: number
+  readonly waiting_human?: number
+  readonly failed_count?: number
+  readonly run_count?: number | null
+  readonly tickets?: readonly WorkflowNodeSummary[]
+}
+
+export interface WorkItem {
+  readonly id: string
+  readonly item_type: WorkItemType
+  readonly title: string
+  readonly shortRef: string
+  readonly status: string
+  readonly repo: string
+  readonly repo_id?: string | null
+  readonly repo_provider?: string | null
+  readonly workflow_id?: string | null
+  readonly ticket_task_id?: string | null
+  readonly node_key?: string | null
+  readonly ticket_id?: string | null
+  readonly external_issue?: string | null
+  readonly current_stage?: string | null
+  readonly decision_status?: string | null
+  readonly decision_question?: string | null
+  readonly ticket_error?: string | null
+  readonly work_branch?: string | null
+  readonly control_mode?: string | null
+  readonly run_count?: number | null
+  readonly total_cost_usd?: string | number | null
+  readonly updated_at: string | null
+  readonly last_progress_at?: string | null
+  readonly raw: LegacyTaskRow | WorkflowNodeSummary | WorkflowRecord
+}
+
+export interface ProjectGroup {
+  readonly repo: string
+  readonly repoId: string | null
+  readonly shortName: string
+  readonly provider: string | null
+  readonly defaultBranch: string | null
+  readonly items: readonly WorkItem[]
+  readonly counts: {
+    readonly all: number
+    readonly stage: number
+    readonly gate: number
+    readonly done: number
+    readonly bad: number
+  }
+  readonly needsYou: number
+  readonly runs: number
+  readonly nodes: number
+  readonly unknownRuns: number
+  readonly totalCostUsd: number
+  readonly lastUpdated: string | null
+}
+
+export interface TicketStageRecord {
+  readonly id: string
+  readonly task_id: string
+  readonly stage: 'execute' | 'verify' | 'review' | 'land'
+  readonly attempt: number
+  readonly status: 'RUNNING' | 'SUCCEEDED' | 'REUSED' | 'REWORK' | 'FAILED' | 'MUST_STOP'
+  readonly baseline_commit: string
+  readonly input_commit: string
+  readonly output_commit: string | null
+  readonly result: Record<string, unknown> | null
+  readonly evidence: Record<string, unknown> | null
+  readonly usage: Record<string, unknown> | null
+  readonly error: string | null
+  readonly started_at: string
+  readonly ended_at: string | null
+}
+
+export interface TicketEventRecord {
+  readonly seq: number | string
+  readonly task_id: string
+  readonly type: string
+  readonly payload: Record<string, unknown>
+  readonly occurred_at: string
+}
+
+export interface DecisionOption {
+  readonly id: string
+  readonly text?: string
+  readonly label?: string
+  readonly consequence?: string
+}
+
+export interface DecisionRequestRecord {
+  readonly id: string
+  readonly revision: number
+  readonly decision_key: string
+  readonly kind: string
+  readonly question: string
+  readonly options: readonly DecisionOption[]
+  readonly suggested_option_id?: string | null
+  readonly constraints?: readonly unknown[]
+  readonly missing_information?: readonly unknown[]
+  readonly impact?: Record<string, unknown>
+  readonly action_category: string
+  readonly status: 'OPEN' | 'PROCESSING' | 'WAITING_HUMAN' | 'RESOLVED' | 'CANCELLED' | 'SUPERSEDED'
+  readonly expires_at?: string | null
+  readonly created_at: string
+  readonly updated_at: string
+}
+
+export interface TianwenProposalRecord {
+  readonly id: string
+  readonly request_id: string
+  readonly request_revision: number
+  readonly payload: Record<string, unknown>
+  readonly created_at: string
+}
+
+export interface DecisionResolutionRecord {
+  readonly id: string
+  readonly request_id: string
+  readonly request_revision: number
+  readonly disposition: 'delegated' | 'human_confirmed' | 'owner_required' | 'denied'
+  readonly answer_option_id: string | null
+  readonly answer: string | null
+  readonly rationale: string
+  readonly evidence_grade: string
+  readonly actor: Record<string, unknown>
+  readonly resolved_at: string
+}
+
+export interface TicketActionRecord {
+  readonly intent_id: string
+  readonly action: string
+  readonly target_remote_url: string
+  readonly base_branch: string
+  readonly head_branch: string
+  readonly head_sha: string
+  readonly pr_title: string
+  readonly intent_created_at: string
+  readonly outbox_id: string | null
+  readonly outbox_status: string | null
+  readonly remote_id: string | null
+  readonly pr_url: string | null
+  readonly outbox_error: string | null
+  readonly outbox_updated_at: string | null
+}
+
+export interface CheckTargetRecord {
+  readonly id: string
+  readonly pr_number: number
+  readonly pr_url: string
+  readonly base_branch: string
+  readonly head_branch: string
+  readonly head_sha: string
+  readonly required_checks: readonly unknown[]
+  readonly status: 'PENDING' | 'CHECKING' | 'READY' | 'FAILED'
+  readonly attempts: number
+  readonly last_observed_at: string | null
+  readonly last_error: string | null
+  readonly updated_at: string
+}
+
+export interface TicketDetailResponse {
+  readonly projection: string
+  readonly ticket: {
+    readonly id: string
+    readonly repo_id: string
+    readonly package_digest: string
+    readonly ticket_id: string
+    readonly ticket_title: string
+    readonly baseline_commit: string
+    readonly worktree_path: string
+    readonly current_stage: 'execute' | 'verify' | 'review' | 'land'
+    readonly status: string
+    readonly completion_target: string
+    readonly attempts: number
+    readonly max_attempts: number
+    readonly rework_count: number
+    readonly pending_decision_id: string | null
+    readonly pending_decision_revision: number | null
+    readonly last_error: string | null
+    readonly handoff: Record<string, unknown> | null
+    readonly created_at: string
+    readonly updated_at: string
+    readonly repo: string
+    readonly repo_provider: string
+    readonly default_branch?: string | null
+  }
+  readonly node: WorkflowNodeSummary | null
+  readonly siblings: readonly WorkflowNodeSummary[]
+  readonly stages: readonly TicketStageRecord[]
+  readonly events: readonly TicketEventRecord[]
+  readonly decisions: readonly DecisionRequestRecord[]
+  readonly proposals: readonly TianwenProposalRecord[]
+  readonly resolutions: readonly DecisionResolutionRecord[]
+  readonly actions: readonly TicketActionRecord[]
+  readonly checkTargets: readonly CheckTargetRecord[]
+  readonly evidence: readonly Record<string, unknown>[]
+}
+
+export interface LegacyRunRecord {
+  readonly id: string
+  readonly stage: string
+  readonly role: string
+  readonly attempt: number
+  readonly status: string
+  readonly harness_id?: string | null
+  readonly harness_tier?: string | null
+  readonly session_ref?: string | null
+  readonly started_at?: string | null
+  readonly ended_at?: string | null
+  readonly error_kind?: string | null
+  readonly error_detail?: string | null
+  readonly tokens_in?: number | string | null
+  readonly tokens_out?: number | string | null
+  readonly cost_usd?: string | number | null
+  readonly cost_basis?: string | null
+  readonly liveness?: {
+    readonly last_progress_at: string | null
+    readonly silence_threshold_ms: number | null
+    readonly owner_heartbeat_at: string | null
+  } | null
+}
+
+export interface LegacyEventRecord {
+  readonly seq: number | string
+  readonly run_id: string | null
+  readonly type: string
+  readonly payload: Record<string, unknown>
+  readonly trace_id?: string | null
+  readonly span_id?: string | null
+  readonly occurred_at: string
+}
+
+export interface LegacyArtifactRecord {
+  readonly id: string
+  readonly kind: string
+  readonly key: string
+  readonly version: number
+  readonly schema_version?: string
+  readonly produced_by_run?: string | null
+  readonly committed_at?: string | null
+  readonly committed_at_seq?: number | string | null
+  readonly superseded_by?: string | null
+  readonly body: Record<string, unknown>
+}
+
+export interface LegacyFeedbackRecord {
+  readonly id: string
+  readonly source: string
+  readonly external_ref?: string | null
+  readonly body: string
+  readonly received_at: string
+}
+
+export interface LegacyTimerRecord {
+  readonly id: string
+  readonly run_id: string | null
+  readonly kind: string
+  readonly due_at: string
+  readonly state: string
+  readonly fired_at: string | null
+  readonly created_at: string
+  readonly updated_at: string
+}
+
+export interface LegacyTaskDetailResponse {
+  readonly projection?: string
+  readonly task: LegacyTaskRow
+  readonly runs: readonly LegacyRunRecord[]
+  readonly events: readonly LegacyEventRecord[]
+  readonly artifacts: readonly LegacyArtifactRecord[]
+  readonly feedbacks: readonly LegacyFeedbackRecord[]
+  readonly timers: readonly LegacyTimerRecord[]
+}
+
+export interface WorkflowDetailResponse {
+  readonly projection: string
+  readonly workflow: WorkflowRecord
+  readonly graph: {
+    readonly version: number
+    readonly status: string
+    readonly plan_digest?: string
+    readonly committed_at?: string
+  } | null
+  readonly nodes: readonly WorkflowNodeSummary[]
+  readonly evidence: readonly Record<string, unknown>[]
+}
+
+export interface StatsResponse {
+  readonly days: readonly {
+    readonly date: string
+    readonly runs: number
+    readonly runs_ok: number
+    readonly runs_failed: number
+    readonly cost_usd: string
+    readonly tasks_done: number
+    readonly tasks_failed: number
+    readonly issues_solved: number
+  }[]
+  readonly totals: {
+    readonly tasks: number
+    readonly tasks_done: number
+    readonly runs: number
+    readonly cost_usd: string
+  }
+  readonly generated_at: string
+}
