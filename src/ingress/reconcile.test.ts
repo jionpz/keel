@@ -291,3 +291,54 @@ describe('parseIssueNumber', () => {
     }
   })
 })
+
+describe('reconcileClosedIssues · managed workflow', () => {
+  it('managed 且已绑定 PR → 跳过对账，不查 GitHub，也不取消', async () => {
+    const h = harness({
+      listIngestedTasks: async () => [
+        task({
+          taskId: 'wf-1',
+          status: 'PAUSED',
+          hasBoundPr: true,
+          engine: 'managed',
+        }),
+      ],
+    })
+
+    const stats = await reconcileClosedIssues(h.deps, new Set())
+
+    expect(stats).toEqual({ checked: 0, cancelled: 0, skipped: 1, errors: 0 })
+    expect(h.stateCalls).toEqual([])
+    expect(h.cancelCalls).toEqual([])
+    expect(h.logs.find((l) => l.event === 'reconcile_skipped')).toMatchObject({
+      engine: 'managed',
+      reason: 'bound_pr',
+    })
+  })
+
+  it('managed 且无 PR、issue 已关闭 → 按 engine=managed 触发取消并记录日志', async () => {
+    const closed: IssueState = { state: 'closed', closedAt: '2026-12-03T12:00:00Z' }
+    const h = harness({
+      listIngestedTasks: async () => [
+        task({
+          taskId: 'wf-2',
+          status: 'WAITING_HUMAN',
+          hasBoundPr: false,
+          engine: 'managed',
+        }),
+      ],
+      issueState: async () => ok(closed),
+    })
+
+    const stats = await reconcileClosedIssues(h.deps, new Set())
+
+    expect(stats).toEqual({ checked: 1, cancelled: 1, skipped: 0, errors: 0 })
+    expect(h.cancelCalls).toHaveLength(1)
+    expect(h.cancelCalls[0]?.task.engine).toBe('managed')
+    expect(h.logs.find((l) => l.event === 'reconcile_cancelled')).toMatchObject({
+      engine: 'managed',
+      task: 'wf-2',
+      from: 'WAITING_HUMAN',
+    })
+  })
+})

@@ -56,6 +56,14 @@ export interface ManagedIngressConfig {
   readonly scopePaths: readonly string[]
 }
 
+/** 绑定 PR 未合并关闭时可触发新 workflow 的重驱动候选 */
+export interface ManagedRedriveCandidate {
+  readonly previousWorkflowId: string
+  readonly previousStatus: 'PAUSED' | 'DONE'
+  readonly prNumber: number
+  readonly prUrl: string
+}
+
 export interface PollIssueInput {
   readonly issueUrl: string
   readonly repoId: string
@@ -71,6 +79,7 @@ export interface PollIssueInput {
     readonly remoteUrl: string
     readonly routePackagePath: string
     readonly scopePaths: readonly string[]
+    readonly redrive?: ManagedRedriveCandidate
   }
 }
 
@@ -91,10 +100,14 @@ export interface PollerDeps {
    */
   readonly taskStatus: (externalRef: string) => Promise<TaskStatus | undefined>
   readonly runIssue: (input: PollIssueInput) => Promise<Result<PollIssueOutcome>>
-  /** managed 引擎仓库的配置预检与已有 workflow/占用查重（T3 / #216） */
+  /** managed 引擎仓库的配置预检、已有 workflow/占用查重及 PR 未合并重驱动判定 */
   readonly managed?: {
     readonly preflight: (repo: RepoRow) => Promise<Result<ManagedIngressConfig>>
     readonly workflowStatus: (repoId: string, externalRef: string) => Promise<string | undefined>
+    readonly redriveCandidate?: (
+      repoId: string,
+      externalRef: string,
+    ) => Promise<ManagedRedriveCandidate | undefined>
   }
   /**
    * S-PR_OPEN 任务列表：即使 issue 已因合并关闭、不在 open issue 扫描结果里，
@@ -306,12 +319,21 @@ export async function scanOnce(
       claimed.add(externalRef)
 
       let redrive: RedriveCandidate | undefined
+      let managedRedrive: ManagedRedriveCandidate | undefined
       let isNewTask: boolean
       if (managedConfig !== undefined && deps.managed !== undefined) {
         const existingStatus = await deps.managed.workflowStatus(repo.id, externalRef)
         if (existingStatus !== undefined) {
-          stats.skipped += 1
-          continue
+          if (
+            (existingStatus === 'PAUSED' || existingStatus === 'DONE') &&
+            deps.managed.redriveCandidate !== undefined
+          ) {
+            managedRedrive = await deps.managed.redriveCandidate(repo.id, externalRef)
+          }
+          if (managedRedrive === undefined) {
+            stats.skipped += 1
+            continue
+          }
         }
         isNewTask = true
       } else {
@@ -364,6 +386,7 @@ export async function scanOnce(
                   remoteUrl: repo.remote_url,
                   routePackagePath: managedConfig.routePackagePath,
                   scopePaths: managedConfig.scopePaths,
+                  ...(managedRedrive === undefined ? {} : { redrive: managedRedrive }),
                 },
               }),
         },
