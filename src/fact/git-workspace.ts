@@ -170,6 +170,17 @@ export function branchFor(taskId: string): string {
   return `ai/task-${taskId.slice(0, 8)}`
 }
 
+/**
+ * managed workflow 基线固定引用名（位于 `refs/heads/` 下）。
+ *
+ * 放在 `refs/heads/` 下是 `git clone --single-branch --branch` 的前提，
+ * 同时防止远端分支强推后 bare mirror 的 `git gc` 回收工作流基线；
+ * 前缀选用 `keel-baseline/` 避免远端存在名为 `keel` 的分支时触发 ref 冲突。
+ */
+export function managedBaselineBranch(workflowId: string): string {
+  return `keel-baseline/${workflowId}`
+}
+
 export class GitWorkspace {
   private readonly root: string
   private readonly exec: GitExec
@@ -188,6 +199,80 @@ export class GitWorkspace {
 
   private bareRepoPath(repoId: string): string {
     return join(this.root, 'repos', `${repoId}.git`)
+  }
+
+  /** 返回复用的 bare mirror 路径（不触发网络操作）。 */
+  managedMirrorPath(repoId: string): string {
+    return this.bareRepoPath(repoId)
+  }
+
+  /**
+   * 同步远端默认分支并在 bare mirror 中为指定 workflow 钉住基线引用。
+   *
+   * 持与 legacy 相同的 per-repo 锁，避免同一 repo 的并发 clone / fetch 竞态，
+   * 且全程不触碰任何本地绑定工作树。
+   */
+  async prepareManagedBaseline(
+    repoId: string,
+    remoteUrl: string,
+    baseBranch: string,
+    workflowId: string,
+  ): Promise<
+    Result<{ readonly gitDir: string; readonly baseSha: string; readonly pinBranch: string }>
+  > {
+    return this.withRepoLock(repoId, 'managed-baseline', async () => {
+      const ensured = await this.ensureGitDir(repoId, remoteUrl)
+      if (!ensured.ok) return ensured
+
+      const synced = await this.syncBase(ensured.value, remoteUrl, baseBranch)
+      if (!synced.ok) return synced
+
+      if (!/^[a-f0-9]{40}$/.test(synced.value)) {
+        return err(
+          workspaceError('fetch_failed', {
+            git_dir: ensured.value,
+            base: baseBranch,
+            reason: `非法基线 SHA：${synced.value}`,
+          }),
+        )
+      }
+
+      const pinBranch = managedBaselineBranch(workflowId)
+      try {
+        await this.execGit([
+          '-C',
+          ensured.value,
+          'update-ref',
+          `refs/heads/${pinBranch}`,
+          synced.value,
+        ])
+      } catch (e) {
+        return err(
+          workspaceError('fetch_failed', {
+            git_dir: ensured.value,
+            base: baseBranch,
+            reason: this.redact(e),
+          }),
+        )
+      }
+
+      return ok({ gitDir: ensured.value, baseSha: synced.value, pinBranch })
+    })
+  }
+
+  /** 尽力删除 bare mirror 中指定 workflow 的基线引用（例如绑定事务失败时回滚）。 */
+  async releaseManagedBaseline(repoId: string, workflowId: string): Promise<void> {
+    const pinBranch = managedBaselineBranch(workflowId)
+    await this.withRepoLock(repoId, 'managed-baseline-release', async () => {
+      const bare = this.bareRepoPath(repoId)
+      if (!existsSync(bare)) return ok(undefined)
+      try {
+        await this.execGit(['-C', bare, 'update-ref', '-d', `refs/heads/${pinBranch}`])
+      } catch {
+        // 清理失败或引用已不存在时不向上抛错
+      }
+      return ok(undefined)
+    }).catch(() => undefined)
   }
 
   private worktreePath(taskId: string): string {
