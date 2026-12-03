@@ -148,5 +148,5 @@ esac
 echo ""
 echo "常用命令："
 echo "  keel --help"
-echo "  keel doctor --scope ticket"
+echo "  keel doctor"
 echo "  KEEL_DATABASE_URL=postgres://localhost/keel_dev keel-migrate"
