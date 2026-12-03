@@ -174,8 +174,9 @@ github repo，把 open issue 自动 ingest 并驱动到当前可停处。
 label 按**仓库**配置，不是全局开关（A/B/C 多个项目可以用不同 label）：
 
 ```bash
-# 注册时指定扫描 label；不传则默认 keel
-keel register-repo https://github.com/you/project --issue-label keel
+# 注册时指定扫描 label 与接入引擎；不传则默认 keel / legacy
+keel register-repo https://github.com/you/project --issue-label keel \
+  [--ingress-engine legacy|managed] [--route-package FILE] [--default-scope PATH[,PATH]|*]
 
 # 常驻：缺省每 60s 一轮、同时最多 3 个驱动，
 # 缺省 --ci real（需要 GitHub 凭据：KEEL_GITHUB_TOKEN / GITHUB_TOKEN / gh auth login）

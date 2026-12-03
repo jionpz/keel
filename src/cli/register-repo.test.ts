@@ -11,6 +11,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { fixtureRoutePackage } from '../control/managed/route-test-utils.js'
 import { asOwner, closePool } from '../fact/db.js'
 import { registerRepoMain } from './register-repo.js'
 
@@ -48,23 +49,29 @@ function gitRepo(name: string, origin: string): string {
 interface RunResult {
   readonly stdout: string
   readonly stderr: string
+  readonly warn: string
   readonly exitCode: number | string | undefined
 }
 
 async function run(args: readonly string[]): Promise<RunResult> {
   const out: string[] = []
   const err: string[] = []
+  const warns: string[] = []
   vi.spyOn(console, 'log').mockImplementation((...v: unknown[]) => {
     out.push(v.map(String).join(' '))
   })
   vi.spyOn(console, 'error').mockImplementation((...v: unknown[]) => {
     err.push(v.map(String).join(' '))
   })
+  vi.spyOn(console, 'warn').mockImplementation((...v: unknown[]) => {
+    warns.push(v.map(String).join(' '))
+  })
   process.exitCode = undefined
   await registerRepoMain(args)
   return {
     stdout: out.join('\n'),
     stderr: err.join('\n'),
+    warn: warns.join('\n'),
     exitCode: process.exitCode,
   }
 }
@@ -498,5 +505,102 @@ describe('路径唯一性', () => {
     expect(r.stderr).toContain(dir)
     expect(r.stderr).not.toContain(link)
     expect(await repoCount()).toBe(1)
+  })
+})
+
+describe('managed ingress 仓库配置', () => {
+  async function ingressRow(url: string) {
+    return asOwner(
+      async (c) =>
+        (
+          await c.query<{
+            ingress_engine: string
+            route_package_path: string | null
+            default_scope_paths: readonly string[] | null
+          }>(
+            'SELECT ingress_engine, route_package_path, default_scope_paths FROM repo WHERE remote_url=$1',
+            [url],
+          )
+        ).rows[0],
+    )
+  }
+
+  it('新建默认 legacy 与 NULL；可写入 managed、route 包与 * / 多路径 scope；重复注册保留原值', async () => {
+    const plain = remote('ingress-plain')
+    expect((await run([plain])).exitCode).toBeUndefined()
+    expect(await ingressRow(plain)).toEqual({
+      ingress_engine: 'legacy',
+      route_package_path: null,
+      default_scope_paths: null,
+    })
+
+    const url = remote('ingress-managed')
+    const pkgFile = join(sandbox, 'route.json')
+    writeFileSync(pkgFile, JSON.stringify(fixtureRoutePackage()))
+    const noLocal = await run([
+      url,
+      '--ingress-engine',
+      'managed',
+      '--route-package',
+      pkgFile,
+      '--default-scope',
+      '*',
+    ])
+    expect(noLocal.exitCode).toBeUndefined()
+    expect(noLocal.warn).toContain('--local-path')
+    expect(await ingressRow(url)).toEqual({
+      ingress_engine: 'managed',
+      route_package_path: pkgFile,
+      default_scope_paths: ['*'],
+    })
+
+    // 重复注册只改 label 时保留三个 managed ingress 字段
+    const relabeled = await run([url, '--issue-label', 'triage'])
+    expect(relabeled.exitCode).toBeUndefined()
+    expect(await ingressRow(url)).toEqual({
+      ingress_engine: 'managed',
+      route_package_path: pkgFile,
+      default_scope_paths: ['*'],
+    })
+
+    // 绑定 local_path 并更新 default_scope，不再打印缺 local_path 警告
+    const dir = gitRepo('ingress-local', url)
+    const updated = await run([url, '--local-path', dir, '--default-scope', 'src/,docs'])
+    expect(updated.exitCode).toBeUndefined()
+    expect(updated.warn).toBe('')
+    expect(await ingressRow(url)).toEqual({
+      ingress_engine: 'managed',
+      route_package_path: pkgFile,
+      default_scope_paths: ['src', 'docs'],
+    })
+  })
+
+  it('拒绝非法引擎、route 包与非法 scope，且不写库', async () => {
+    const url = remote('ingress-invalid')
+    const dirPath = join(sandbox, 'not-a-file')
+    mkdirSync(dirPath)
+    const badJson = join(sandbox, 'bad.json')
+    writeFileSync(badJson, '{not json')
+    const invalidPkg = join(sandbox, 'invalid-route.json')
+    writeFileSync(invalidPkg, JSON.stringify({ protocol_version: '1.0' }))
+
+    for (const args of [
+      [url, '--ingress-engine', 'auto'],
+      [url, '--ingress-engine'],
+      [url, '--route-package', join(sandbox, 'missing.json')],
+      [url, '--route-package', dirPath],
+      [url, '--route-package', badJson],
+      [url, '--route-package', invalidPkg],
+      [url, '--route-package', '   '],
+      [url, '--default-scope', '..'],
+      [url, '--default-scope', '/abs'],
+      [url, '--default-scope', '.'],
+      [url, '--default-scope', 'src,,docs'],
+      [url, '--default-scope', '   '],
+    ]) {
+      const r = await run(args)
+      expect(r.exitCode, args.join(' ')).toBe(1)
+    }
+    expect(await repoCount()).toBe(0)
   })
 })
