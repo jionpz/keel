@@ -3,8 +3,8 @@
  * 扫描 / 驱动解耦见任务 11-06-poller-nonblocking）。
  *
  * 边界：本模块只做「扫描 + 调度」，是接入层，不参与状态机决策。
- *   - ingest / 驱动全部走注入的 `runIssue`（它内部完成 ingest + runTask），
- *     这里不复制任何一段；
+ *   - legacy 仓库通过注入的 `runIssue`（ingest + runTask），managed 仓库在预检通过后
+ *     经 `deps.managed` 判重并由带 `input.managed` 的 `runIssue` 创建 managed workflow；
  *   - 不引入队列 / 并发框架：排不下的 issue 记为 `deferred`，下一轮重新扫描时再试 ——
  *     幂等来源始终是「每轮重扫 + feedback 唯一键」，内存队列会变成第二份待办状态；
  *   - 并发只做进程内节流；真正的并发事实仍由 claim 的 N3/N4 数据库守卫保证；
@@ -37,13 +37,23 @@ export const DEFAULT_INTERVAL_MS = 60_000
  */
 export const DEFAULT_DRIVE_CONCURRENCY = 3
 
-/** 扫描所需的仓库元数据；`issue_label` 与 `issue_dependency_check` 均为每仓库自己的配置 */
+/** 扫描所需的仓库元数据；`issue_label`、`issue_dependency_check` 与接入引擎配置均为每仓库各自配置 */
 export interface RepoRow {
   readonly id: string
   readonly remote_url: string
   readonly default_branch: string
   readonly issue_label: string
   readonly issue_dependency_check?: 'on' | 'off'
+  readonly ingress_engine?: 'legacy' | 'managed'
+  readonly local_path?: string | null
+  readonly route_package_path?: string | null
+  readonly default_scope_paths?: readonly string[] | null
+}
+
+/** managed 仓库预检通过后传给轮询核心的只读配置 */
+export interface ManagedIngressConfig {
+  readonly routePackagePath: string
+  readonly scopePaths: readonly string[]
 }
 
 export interface PollIssueInput {
@@ -54,6 +64,14 @@ export interface PollIssueInput {
   /** 已确认可重驱动的前序候选；只在前序 Task 因 PR 未合并关闭时出现 */
   readonly redrive?: RedriveCandidate
   readonly observePrOnly?: boolean
+  /** 非空时走 managed workflow 接入引擎，而不是 legacy task */
+  readonly managed?: {
+    readonly externalRef: string
+    readonly issueNumber: number
+    readonly remoteUrl: string
+    readonly routePackagePath: string
+    readonly scopePaths: readonly string[]
+  }
 }
 
 export interface PollIssueOutcome {
@@ -73,6 +91,11 @@ export interface PollerDeps {
    */
   readonly taskStatus: (externalRef: string) => Promise<TaskStatus | undefined>
   readonly runIssue: (input: PollIssueInput) => Promise<Result<PollIssueOutcome>>
+  /** managed 引擎仓库的配置预检与已有 workflow/占用查重（T3 / #216） */
+  readonly managed?: {
+    readonly preflight: (repo: RepoRow) => Promise<Result<ManagedIngressConfig>>
+    readonly workflowStatus: (repoId: string, externalRef: string) => Promise<string | undefined>
+  }
   /**
    * S-PR_OPEN 任务列表：即使 issue 已因合并关闭、不在 open issue 扫描结果里，
    * 也必须继续观察 PR 的最终状态。
@@ -215,6 +238,36 @@ export async function scanOnce(
     }
     const slug = `${parsed.value.owner}/${parsed.value.repo}`
 
+    let managedConfig: ManagedIngressConfig | undefined
+    if ((repo.ingress_engine ?? 'legacy') === 'managed') {
+      if (deps.managed === undefined) {
+        stats.errors += 1
+        deps.log({
+          ts: deps.now(),
+          event: 'repo_error',
+          repo: slug,
+          label: repo.issue_label,
+          kind: 'CAPABILITY_UNSUPPORTED',
+          detail: 'managed ingress 未接线',
+        })
+        continue
+      }
+      const preflight = await deps.managed.preflight(repo)
+      if (!preflight.ok) {
+        stats.errors += 1
+        deps.log({
+          ts: deps.now(),
+          event: 'repo_error',
+          repo: slug,
+          label: repo.issue_label,
+          kind: preflight.error.kind,
+          detail: safeDetail(preflight.error.detail),
+        })
+        continue
+      }
+      managedConfig = preflight.value
+    }
+
     const listed = await deps.listIssues(repo)
     if (!listed.ok) {
       stats.errors += 1
@@ -252,22 +305,32 @@ export async function scanOnce(
       if (claimed.has(externalRef)) continue
       claimed.add(externalRef)
 
-      // 终态 task 跳过；没有 task 或非终态都要驱动（PRD R5）。
-      const status = await deps.taskStatus(externalRef)
       let redrive: RedriveCandidate | undefined
-      if (status !== undefined && isTerminal(status)) {
-        if (status === 'S-ABANDONED' && deps.redriveCandidate !== undefined) {
-          redrive = await deps.redriveCandidate(externalRef)
-        }
-        if (redrive === undefined) {
+      let isNewTask: boolean
+      if (managedConfig !== undefined && deps.managed !== undefined) {
+        const existingStatus = await deps.managed.workflowStatus(repo.id, externalRef)
+        if (existingStatus !== undefined) {
           stats.skipped += 1
           continue
         }
+        isNewTask = true
+      } else {
+        // 终态 task 跳过；没有 task 或非终态都要驱动（PRD R5）。
+        const status = await deps.taskStatus(externalRef)
+        if (status !== undefined && isTerminal(status)) {
+          if (status === 'S-ABANDONED' && deps.redriveCandidate !== undefined) {
+            redrive = await deps.redriveCandidate(externalRef)
+          }
+          if (redrive === undefined) {
+            stats.skipped += 1
+            continue
+          }
+        }
+        isNewTask = status === undefined || redrive !== undefined
       }
 
       // 仅对尚未建单（或即将重驱动新建 Task）的 issue 检查前置依赖；已有非终态 Task 照常续驱。
       // 被阻塞的 open issue 仍保留在 claimed/openRefs 中，避免关闭对账额外回查。
-      const isNewTask = status === undefined || redrive !== undefined
       const openBlockers = issue.openBlockers ?? null
       if (
         isNewTask &&
@@ -292,6 +355,17 @@ export async function scanOnce(
           repoId: repo.id,
           label: repo.issue_label,
           ...(redrive === undefined ? {} : { redrive }),
+          ...(managedConfig === undefined
+            ? {}
+            : {
+                managed: {
+                  externalRef,
+                  issueNumber: issue.number,
+                  remoteUrl: repo.remote_url,
+                  routePackagePath: managedConfig.routePackagePath,
+                  scopePaths: managedConfig.scopePaths,
+                },
+              }),
         },
       })
     }
