@@ -6,7 +6,8 @@ import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedInference, ManagedQuestion, ManagedTask } from '../../contracts/managed.js'
 import type { Context, ContextSection, Usage } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
-import { indexManagedWorkspace, readManagedFiles } from '../../fact/managed-files.js'
+import { indexCommittedFiles, readCommittedFiles } from '../../fact/git-snapshot.js'
+import { readManagedFiles } from '../../fact/managed-files.js'
 import type { JstackInvestigationPackage, TianwenProposal } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import {
@@ -25,6 +26,7 @@ import {
   validateTianwenDecision,
 } from './protocol.js'
 import { claimManagedTask, type ManagedClaim, managedEvent, withManagedClaim } from './store.js'
+import { inspectRepositorySource } from './ticket-workspace.js'
 
 export async function createManagedInvestigation(
   repoId: string,
@@ -56,7 +58,9 @@ export async function createManagedInvestigation(
   } catch {
     return err(makeError('WORKSPACE_ERROR', '绑定目录不可用'))
   }
-  const index = await indexManagedWorkspace(workspace)
+  const source = await inspectRepositorySource(workspace)
+  if (!source.ok) return source
+  const index = await indexCommittedFiles(workspace, source.value.head)
   if (!index.ok) return index
   if (index.value.length === 0)
     return err(makeError('WORKSPACE_ERROR', '调查目录没有可读取的普通文件'))
@@ -68,13 +72,23 @@ export async function createManagedInvestigation(
       [digest, canonicalJson(workflow.value)],
     )
     await c.query(
-      `INSERT INTO managed_task(id,repo_id,package_digest,workspace_path,question,file_index) VALUES($1,$2,$3,$4,$5,$6::jsonb)`,
-      [id, repoId, digest, workspace, question.trim(), JSON.stringify(index.value)],
+      `INSERT INTO managed_task(id,repo_id,package_digest,workspace_path,baseline_commit,question,file_index) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+      [
+        id,
+        repoId,
+        digest,
+        workspace,
+        source.value.head,
+        question.trim(),
+        JSON.stringify(index.value),
+      ],
     )
     await managedEvent(c, id, 'ManagedWorkflowBound', {
       digest,
       mode: 'investigation',
       source_commit: workflow.value.source_commit,
+      baseline_commit: source.value.head,
+      dirty: !source.value.clean,
       repoId,
     })
   })
@@ -474,7 +488,14 @@ export async function tickManaged(
   if (result.outcome === 'read_files') {
     if (result.paths.some((p) => !claim.task.file_index.includes(p)))
       return failManaged(claim, 'PERMISSION_DENIED', outcome.value.usage)
-    const reads = await readManagedFiles(claim.task.workspace_path, result.paths)
+    const reads =
+      claim.task.baseline_commit !== null
+        ? await readCommittedFiles(
+            claim.task.workspace_path,
+            claim.task.baseline_commit,
+            result.paths,
+          )
+        : await readManagedFiles(claim.task.workspace_path, result.paths)
     if (!reads.ok) return failManaged(claim, reads.error.kind, outcome.value.usage)
     const merged = [
       ...claim.task.observations.filter((o) => !result.paths.includes(o.path)),

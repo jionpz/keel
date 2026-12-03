@@ -1,14 +1,16 @@
 /** 确定性协议与真实 PostgreSQL 测试：固定候选只测试接纳/恢复，不代表真实模型验收。 */
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 import { ok } from '../../contracts/errors.js'
 import type { ManagedInference } from '../../contracts/managed.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
-import { readManagedFiles } from '../../fact/managed-files.js'
+import { readCommittedFiles } from '../../fact/git-snapshot.js'
 import type { JstackInvestigationPackage } from '../../generated/managed.js'
 import { recordProjectDecision } from './decision-store.js'
 import { packageDigest } from './protocol.js'
@@ -63,15 +65,43 @@ beforeEach(async () => {
 })
 afterAll(closePool)
 
-async function seed(): Promise<{
+const run = promisify(execFile)
+
+async function git(cwd: string, ...args: readonly string[]): Promise<string> {
+  const result = await run('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    },
+  })
+  return result.stdout.trim()
+}
+
+async function seed(options: { dirty?: boolean } = {}): Promise<{
   taskId: string
   repoId: string
   root: string
+  head: string
   packagePath: string
 }> {
-  const root = await mkdtemp(join(tmpdir(), 'keel-managed-'))
+  const base = await mkdtemp(join(tmpdir(), 'keel-managed-'))
+  const root = join(base, 'repo')
+  await mkdir(root, { recursive: true })
+  await git(root, 'init', '-b', 'main')
+  await git(root, 'config', 'user.name', 'Keel Test')
+  await git(root, 'config', 'user.email', 'keel@example.test')
+  await git(root, 'config', 'commit.gpgsign', 'false')
   await writeFile(join(root, 'README.md'), '本项目采用 pnpm；需要选择报告语言。')
-  const packagePath = join(root, 'workflow.json')
+  await git(root, 'add', 'README.md')
+  await git(root, 'commit', '-m', 'init')
+  const head = await git(root, 'rev-parse', 'HEAD')
+  if (options.dirty) {
+    await writeFile(join(root, 'README.md'), '工作树未提交修改')
+  }
+  const packagePath = join(base, 'workflow.json')
   await writeFile(packagePath, JSON.stringify(workflow))
   const repoId = randomUUID()
   await asOwner((c) =>
@@ -82,7 +112,7 @@ async function seed(): Promise<{
   )
   const created = await createManagedInvestigation(repoId, '说明项目如何运行', packagePath)
   if (!created.ok) throw new Error(created.error.detail)
-  return { taskId: created.value, repoId, root, packagePath }
+  return { taskId: created.value, repoId, root, head, packagePath }
 }
 
 function fixed(value: unknown): ManagedInference {
@@ -100,10 +130,9 @@ async function events(taskId: string): Promise<string[]> {
   )
 }
 
-const linux = process.platform === 'linux'
 const PAST = '2026-01-01T00:00:00.000Z'
 
-describe.skipIf(!linux)('managed investigation · 持久链路', () => {
+describe('managed investigation · 持久链路', () => {
   it('读文件→天问建议→人工答复→新worker完成，顺序和来源可审计', async () => {
     const { taskId } = await seed()
     expect(
@@ -362,8 +391,8 @@ describe.skipIf(!linux)('managed investigation · 持久链路', () => {
   })
 
   it('Execution没有managed事实权限，Control不能改删审计事件', async () => {
-    const { taskId, root } = await seed()
-    expect((await readManagedFiles(root, ['README.md'])).ok).toBe(true)
+    const { taskId, root, head } = await seed()
+    expect((await readCommittedFiles(root, head, ['README.md'])).ok).toBe(true)
     await expect(
       asRole('keel_execution', (c) => c.query('SELECT * FROM managed_task')),
     ).rejects.toThrow()
@@ -424,12 +453,46 @@ describe.skipIf(!linux)('managed investigation · 持久链路', () => {
     )
     expect(JSON.stringify(audit.rows)).not.toContain('private-token-in-stderr')
   })
+  it('绑定记录基线 SHA 与 dirty 状态，且 read_files 只读取已提交内容', async () => {
+    const cleanSeed = await seed()
+    const cleanTask = await getManagedTask(cleanSeed.taskId)
+    expect(cleanTask?.baseline_commit).toBe(cleanSeed.head)
+    const cleanBound = await asRole('keel_control', (c) =>
+      c.query<{ payload: { baseline_commit: string; dirty: boolean } }>(
+        `SELECT payload FROM managed_event WHERE task_id=$1 AND type='ManagedWorkflowBound'`,
+        [cleanSeed.taskId],
+      ),
+    )
+    expect(cleanBound.rows[0]?.payload).toMatchObject({
+      baseline_commit: cleanSeed.head,
+      dirty: false,
+    })
+
+    // 绑定后修改工作树但不提交，read_files 仍读取已提交快照内容。
+    await writeFile(join(cleanSeed.root, 'README.md'), '工作树未提交改动')
+    await tickManaged(fixed({ outcome: 'read_files', paths: ['README.md'] }), cleanSeed.taskId)
+    const observed = (await getManagedTask(cleanSeed.taskId))?.observations[0]
+    expect(observed?.content).toBe('本项目采用 pnpm；需要选择报告语言。')
+
+    const dirtySeed = await seed({ dirty: true })
+    const dirtyBound = await asRole('keel_control', (c) =>
+      c.query<{ payload: { baseline_commit: string; dirty: boolean } }>(
+        `SELECT payload FROM managed_event WHERE task_id=$1 AND type='ManagedWorkflowBound'`,
+        [dirtySeed.taskId],
+      ),
+    )
+    expect(dirtyBound.rows[0]?.payload).toMatchObject({
+      baseline_commit: dirtySeed.head,
+      dirty: true,
+    })
+  })
 })
 
-describe.runIf(!linux)('managed investigation · 非 Linux 能力门', () => {
-  it('创建调查原样上抛 CAPABILITY_UNSUPPORTED，不伪装成工作区错误', async () => {
+describe('managed investigation · Git 仓库门禁', () => {
+  it('非 Git 目录绑定被拒绝（WORKSPACE_ERROR）', async () => {
     const root = await mkdtemp(join(tmpdir(), 'keel-managed-'))
     try {
+      await writeFile(join(root, 'README.md'), 'not a git repo')
       const packagePath = join(root, 'workflow.json')
       await writeFile(packagePath, JSON.stringify(workflow))
       const repoId = randomUUID()
@@ -441,7 +504,7 @@ describe.runIf(!linux)('managed investigation · 非 Linux 能力门', () => {
       )
       const created = await createManagedInvestigation(repoId, '说明项目如何运行', packagePath)
       expect(created.ok).toBe(false)
-      if (!created.ok) expect(created.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+      if (!created.ok) expect(created.error.kind).toBe('WORKSPACE_ERROR')
     } finally {
       await rm(root, { recursive: true, force: true })
     }
