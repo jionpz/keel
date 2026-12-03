@@ -24,6 +24,7 @@ import type { TokenResolver } from '../fact/github-auth.js'
 import { type GitHubProvider, ownerRepo, parseIssueUrl } from '../fact/github-provider.js'
 import { readTaskPullRequestRef } from '../fact/task-pull-request.js'
 import { findLatestGithubTask } from '../ingress/redrive.js'
+import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
 import { parseArgs } from './argv.js'
 import { resolveHumanReviewTtlMs } from './human-review-ttl.js'
 import { ingestIssue } from './ingest-issue.js'
@@ -74,6 +75,7 @@ export interface RunIssueOptions {
   readonly tokenResolver?: TokenResolver
   readonly now?: string
   readonly toolPolicy?: ToolPolicyDocument
+  readonly reviewRework?: ReviewReworkConfig
 }
 
 export interface RunIssueResult extends RunTaskResult {
@@ -86,12 +88,15 @@ export interface RunIssueResult extends RunTaskResult {
 export async function runIssue(opts: RunIssueOptions): Promise<Result<RunIssueResult>> {
   const ci = opts.ci ?? 'passed'
 
-  // TTL 配置先于 ingest 校验：不能让库里多一个「已 ingest 但驱动不了」的 task。
+  // TTL 与外部审核配置先于 ingest 校验：不能让库里多一个「已 ingest 但驱动不了」的 task。
   const humanReviewTtl =
     opts.humanReviewTtlMs === undefined
       ? resolveHumanReviewTtlMs(process.env.KEEL_HUMAN_REVIEW_TTL_H)
       : ok<number | null>(opts.humanReviewTtlMs)
   if (!humanReviewTtl.ok) return humanReviewTtl
+  const reviewRework =
+    opts.reviewRework === undefined ? parseReviewReworkConfig(process.env) : ok(opts.reviewRework)
+  if (!reviewRework.ok) return reviewRework
 
   // 凭据前置于 ingest:缺 token 时不留下一个「已 ingest 但驱动不了」的 task。
   // host 取自 Issue URL —— GHES 部署要按自己的 host 解析 token。
@@ -156,6 +161,7 @@ export async function runIssue(opts: RunIssueOptions): Promise<Result<RunIssueRe
       humanReviewTtlMs: humanReviewTtl.value,
       ...(opts.tokenResolver === undefined ? {} : { tokenResolver: opts.tokenResolver }),
       toolPolicy: toolPolicy.value,
+      reviewRework: reviewRework.value,
       observePrOnly,
       ci,
     })
@@ -165,7 +171,7 @@ export async function runIssue(opts: RunIssueOptions): Promise<Result<RunIssueRe
   const externalRef = `${slug.value}#${target.value.number}`
   const existing = await findLatestGithubTask(externalRef)
 
-  // 已绑定的 PR 可以在 issue 关闭后继续观察。开工前的人工门禁仍须走 ingest。
+  // 已绑定的 PR 可以在 issue 关闭后继续观察或完成返工。开工前的人工门禁仍须走 ingest。
   const prOnly =
     ci === 'real' &&
     existing !== undefined &&
@@ -174,9 +180,12 @@ export async function runIssue(opts: RunIssueOptions): Promise<Result<RunIssueRe
   if (
     existing !== undefined &&
     opts.redrive !== true &&
-    (existing.status === 'S-PR_OPEN' || prOnly)
+    (existing.status === 'S-PR_OPEN' || existing.status === 'S-REVISING' || prOnly)
   ) {
-    const run = await drive(existing.taskId, ci === 'real')
+    const run = await drive(
+      existing.taskId,
+      existing.status !== 'S-PR_OPEN' && existing.status !== 'S-REVISING' && ci === 'real',
+    )
     if (!run.ok) {
       return err(
         makeError(
@@ -256,7 +265,10 @@ profile 按 harness/stage/role 配置模型，非法 JSON、未知 stage/role、
 KEEL_MODEL_ALLOWLIST 可选逗号分隔的允许模型；配置中出现的模型必须命中，否则在 ingest 之前拒绝。
 thinking 只由支持它的 harness（当前 Pi）消费；其它 harness 配了 thinking 会拒绝启动。
 --wall-clock 显式覆盖 stage 墙钟硬上限（秒）；缺省按 stage 策略（develop 12h）；只接受正整数，非法值拒绝。
-KEEL_HUMAN_REVIEW_TTL_H 控制 S-HUMAN_REVIEW 的超时自动弃单（小时，缺省 24；0 = 关闭；非法值启动即报错）。`)
+KEEL_HUMAN_REVIEW_TTL_H 控制 S-HUMAN_REVIEW 的超时自动弃单（小时，缺省 24；0 = 关闭；非法值启动即报错）。
+KEEL_REVIEW_TRUSTED_REVIEWERS 外部 PR 审核可信作者名单（逗号分隔；默认空，为空时关闭外部审核返工）。
+KEEL_REVIEW_HMAC_SECRET 外部 PR 审核标记的 HMAC-SHA256 共享密钥（默认空；配置后要求标记带合法 sig）。
+KEEL_REVIEW_MAX_ROUNDS 每个 PR 外部审核返工轮数上限（默认 2）。`)
     return
   }
   const mode = readLivenessMode('run-issue')

@@ -25,6 +25,7 @@ export const LIVENESS_POLICY: Readonly<Record<Stage, LivenessPolicy>> = {
   develop: { silenceMs: 20 * MINUTE, hardCapS: 12 * 60 * 60 },
   qa: { silenceMs: 10 * MINUTE, hardCapS: 2 * 60 * 60 },
   review: { silenceMs: 10 * MINUTE, hardCapS: 2 * 60 * 60 },
+  revise: { silenceMs: 20 * MINUTE, hardCapS: 12 * 60 * 60 },
 }
 
 /** human 不参与沉默判定，也没有默认硬上限 */

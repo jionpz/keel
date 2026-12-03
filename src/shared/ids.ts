@@ -17,6 +17,7 @@ export const STAGE_STATUSES = [
   'S-DEVELOPING',
   'S-QA',
   'S-REVIEW',
+  'S-REVISING',
 ] as const
 
 /** 关口态：无 Run，等条件或等人 */
@@ -78,8 +79,12 @@ export const STAGES = [
   'develop',
   'qa',
   'review',
+  'revise',
 ] as const
 export type Stage = (typeof STAGES)[number]
+
+/** 每个 PR 外部审核返工的默认轮数上限 */
+export const DEFAULT_REVIEW_MAX_ROUNDS = 2
 
 /**
  * 角色约定(S2,issue #23):`run.role` 是**描述性字段**,DB 无 CHECK 是有意的 ——

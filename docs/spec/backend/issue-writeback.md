@@ -73,3 +73,38 @@ PM 与策略事实校验共用反馈窗口：原始需求和最近 9 条答复�
 
 PM 只将仓库信号当作只读线索。证据不足不得断言已修复；
 继续 `actionable` 并要求后续 RFC 核对风险，或提出明确问题。
+
+## PR 外部审核与返工回写
+
+当 Task 处于 `S-PR_OPEN` 且已绑定 open PR 时，支持读取外部审核者在 PR 上留下的机器可读结论评论，并在原分支触发返工或升级人工。
+
+### 配置项（默认关闭）
+
+| 环境变量 | 默认值 | 语义 |
+|---|---|---|
+| `KEEL_REVIEW_TRUSTED_REVIEWERS` | 空（`""`） | 逗号分隔的 GitHub 用户名名单（忽略大小写）；为空时**整个外部审核返工功能关闭**，现有行为完全不变 |
+| `KEEL_REVIEW_HMAC_SECRET` | 空（`""`） | 共享密钥；非空时要求审核标记必须携带合法 `sig=<hex>` |
+| `KEEL_REVIEW_MAX_ROUNDS` | `2` | 每个 PR 允许的外部审核返工轮数上限（非负整数）；达到或超出后转 `S-HUMAN_REVIEW` |
+
+### 标记格式与 HMAC 签名算法
+
+外部审核评论的最后一个非空行必须严格匹配：
+
+```text
+<!-- review:v1 verdict=<pass|changes> sha=<40位小写提交> -->
+<!-- review:v1 verdict=<pass|changes> sha=<40位小写提交> sig=<64位小写hex> -->
+```
+
+- `sha` 必须等于 PR 当前 `head` 提交，旧提交上的审核结论一律忽略。
+- 排除 Keel 自己发出的评论：同时按 `issue_delivery` 记录的 `comment_id` 与 `<!-- keel:delivery=... -->` / `<!-- keel:v1 ... -->` 标记过滤，即使 Keel 与外部审核共用同一 GitHub 账号也不会误认。
+- 若配置了 `KEEL_REVIEW_HMAC_SECRET`，`sig` 必须等于 `HMAC-SHA256(secret, "<owner>/<repo>#<pr_number>:<verdict>:<sha>")` 的小写十六进制摘要（例如对 `example-org/example-repo#42` 上提交的校验），使用常量时间比对。
+- 在同时满足全部条件的评论中取最新一条：`verdict=pass` 不做任何事；`verdict=changes` 按 `pr_review_revision` 去重（同评论 ID 或同 PR+SHA 重启后也不重复返工）。
+- 传入返工上下文的审核正文会剔除末行标记及所有 HTML 注释，并仅作为待修问题清单（纯数据）与原 Issue 正文一同提供给 `revise` 阶段。
+
+### PR 进度回写节点
+
+PR 评论回写复用 `issue_delivery`（`target_kind='pr'`，不触发 `closeIssue`），不受 `repo.issue_writeback='off'` 阻塞：
+
+- `revision_pushed`（`T-048`）：返工合并目标分支、验证通过并普通 push 后回写 PR，末行带 `event=revision_pushed task=<taskId> state=S-PR_OPEN round=<n>`。
+- `revision_limit`（`T-047`）：达到 `KEEL_REVIEW_MAX_ROUNDS` 上限转 `S-HUMAN_REVIEW` 后回写 PR，末行带 `event=revision_limit task=<taskId> state=S-HUMAN_REVIEW round=<n>`。
+- `human_review`（`T-031` 从 `S-REVISING` 触发）：返工中验证失败重试耗尽转 `S-HUMAN_REVIEW` 时回写 PR 并附失败原因。

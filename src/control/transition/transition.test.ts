@@ -22,9 +22,9 @@ const baseFacts: TransitionFacts = {
 const facts = (over: Partial<TransitionFacts> = {}): TransitionFacts => ({ ...baseFacts, ...over })
 
 describe('转移表完备性', () => {
-  it('状态数与文档一致（15 个）', () => {
-    expect(TASK_STATUSES).toHaveLength(15)
-    expect(STAGE_STATUSES).toHaveLength(6)
+  it('状态数与文档一致（16 个）', () => {
+    expect(TASK_STATUSES).toHaveLength(16)
+    expect(STAGE_STATUSES).toHaveLength(7)
     expect(GATE_STATUSES).toHaveLength(5)
     expect(TERMINAL_STATUSES).toHaveLength(4)
   })

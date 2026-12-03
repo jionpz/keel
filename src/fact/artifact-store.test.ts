@@ -326,10 +326,10 @@ describe('schema 与代码的一致性', () => {
     expect(privs).toEqual(['INSERT', 'SELECT'].sort())
   })
 
-  it('task.status 的 CHECK 取值与 src/shared/ids.ts 的 15 个状态一致', async () => {
+  it('task.status 的 CHECK 取值与 src/shared/ids.ts 的 16 个状态一致', async () => {
     const dbValues = await checkValues('task', 'status')
     expect(dbValues).toEqual([...TASK_STATUSES].sort())
-    expect(dbValues).toHaveLength(15)
+    expect(dbValues).toHaveLength(16)
   })
 
   it('artifact.kind 的 CHECK 取值与 PERSISTED_ARTIFACT_KINDS 一致', async () => {
@@ -352,7 +352,7 @@ describe('schema 与代码的一致性', () => {
   it('run.stage 的 CHECK 取值与 STAGES 一致(R11,issue #23)', async () => {
     const dbValues = await checkValues('run', 'stage')
     expect(dbValues).toEqual([...STAGES].sort())
-    expect(dbValues).toHaveLength(7)
+    expect(dbValues).toHaveLength(8)
   })
 
   it('run.harness_tier 的 CHECK 取值与 HARNESS_TIERS 一致(R11,issue #23)', async () => {
@@ -407,6 +407,7 @@ describe('schema 与代码的一致性', () => {
         'managed_workflow_evidence',
         'managed_workflow_graph',
         'managed_workflow_node',
+        'pr_review_revision',
         'repo',
         'run',
         'run_liveness',
@@ -437,6 +438,26 @@ describe('schema 与代码的一致性', () => {
     )
     const privs = r.rows.map((x) => x.privilege_type).sort()
     expect(privs).toEqual(['INSERT', 'SELECT', 'UPDATE'].sort())
+  })
+
+  it('keel_control 对 pr_review_revision 有 SELECT/INSERT/UPDATE，keel_execution 无写权限', async () => {
+    const controlPrivs = await asOwner((c) =>
+      c.query<{ privilege_type: string }>(
+        `SELECT privilege_type FROM information_schema.role_table_grants
+         WHERE grantee='keel_control' AND table_name='pr_review_revision'`,
+      ),
+    )
+    expect(controlPrivs.rows.map((x) => x.privilege_type).sort()).toEqual(
+      ['INSERT', 'SELECT', 'UPDATE'].sort(),
+    )
+
+    const execPrivs = await asOwner((c) =>
+      c.query<{ privilege_type: string }>(
+        `SELECT privilege_type FROM information_schema.role_table_grants
+         WHERE grantee='keel_execution' AND table_name='pr_review_revision'`,
+      ),
+    )
+    expect(execPrivs.rows).toEqual([])
   })
 
   it('keel_control 只能追加 check observation，不能改删既有证据', async () => {

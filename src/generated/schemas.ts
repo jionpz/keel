@@ -1047,6 +1047,70 @@ export const SCHEMAS = {
             }
           }
         }
+      },
+      {
+        "title": "ReviseOutcome",
+        "description": "外部 PR 审核返工阶段的结构化结论。",
+        "type": "object",
+        "required": [
+          "schema_version",
+          "run_id",
+          "stage",
+          "verdict",
+          "reason"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "schema_version": {
+            "const": "1.0"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "stage": {
+            "const": "revise"
+          },
+          "verdict": {
+            "enum": [
+              "revised",
+              "blocked"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "commit_message": {
+            "description": "仅配置 header 模板时需要；type/scope 还须通过仓库闭合枚举校验，summary 语言跟随 issue。",
+            "type": "object",
+            "required": [
+              "type",
+              "scope",
+              "summary"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "type": "string",
+                "maxLength": 32,
+                "pattern": "^[a-z][a-z0-9-]*$"
+              },
+              "scope": {
+                "type": "string",
+                "maxLength": 64,
+                "pattern": "^[a-z][a-z0-9/-]*$"
+              },
+              "summary": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 72,
+                "pattern": "^[^\\r\\n]+$"
+              }
+            }
+          },
+          "details": {
+            "type": "object"
+          }
+        }
       }
     ]
   },

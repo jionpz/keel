@@ -21,7 +21,7 @@ import { branchFor } from '../../fact/git-workspace.js'
 import { ensureTraceId } from '../../fact/trace.js'
 import type { ControlMode, TaskStatus } from '../../shared/ids.js'
 import { lockIssueOwnership } from '../issue-ownership.js'
-import { enqueueIssueWriteback } from '../issue-writeback.js'
+import { enqueueIssueWriteback, enqueuePrWriteback } from '../issue-writeback.js'
 import { transition } from '../transition/index.js'
 import { TASK_TRANSITIONS } from '../transition/table.js'
 import type { TransitionEvent } from '../transition/types.js'
@@ -117,6 +117,7 @@ export class WorkflowDriver {
     private readonly workspace?: WorkspaceBinding,
     private readonly github?: PullRequestGateway,
     private readonly humanReviewTtlMs?: number | null,
+    private readonly maxRevisionRounds?: number,
   ) {}
 
   /** 编排器校验 Proposal 时用同一个 Policy 实例 —— 裁决必须一致 */
@@ -378,13 +379,19 @@ export class WorkflowDriver {
     return asRole('keel_control', async (c) => {
       // PR 收口与 run 认领共用 task 行锁。观察到已有 run 正在执行时留待下一轮。
       const prTerminal = event.type === 'PRMerged' || event.type === 'PRClosed'
-      const lockTask = prTerminal || event.type === 'HumanApproved' || event.type === 'CIFailed'
+      const lockTask =
+        prTerminal ||
+        event.type === 'HumanApproved' ||
+        event.type === 'CIFailed' ||
+        event.type === 'ReviewChangesRequested' ||
+        event.type === 'RevisionPushed'
       const row = await c.query<{
         status: TaskStatus
         control_mode: ControlMode
         current_run_id: string | null
+        repo_id: string
       }>(
-        `SELECT status, control_mode, current_run_id FROM task WHERE id = $1${lockTask ? ' FOR UPDATE' : ''}`,
+        `SELECT status, control_mode, current_run_id, repo_id FROM task WHERE id = $1${lockTask ? ' FOR UPDATE' : ''}`,
         [taskId],
       )
       const task = row.rows[0]
@@ -395,9 +402,54 @@ export class WorkflowDriver {
         return err(makeError('CONFLICT', '当前轮次已变化，拒绝重放旧轮次的阶段结论。'))
       }
 
+      if (event.type === 'ReviewChangesRequested') {
+        const repoId = event.repoId ?? task.repo_id
+        const existingRevision = await c.query<{ id: string }>(
+          `SELECT id FROM pr_review_revision
+           WHERE (repo_id=$1 AND pr_number=$2 AND comment_id=$3)
+              OR (task_id=$4 AND pr_number=$2 AND head_sha=$5)
+           LIMIT 1`,
+          [repoId, event.prNumber, event.commentId, taskId, event.headSha],
+        )
+        if (existingRevision.rows.length > 0) {
+          const traceId = await ensureTraceId(c, taskId, now)
+          const detail = `审核评论 #${event.commentId} 或提交 ${event.headSha.slice(0, 7)} 已处理，跳过重复返工`
+          await c.query(
+            `INSERT INTO event (task_id, type, payload, trace_id, occurred_at)
+             VALUES ($1,'NoTransition',$2::jsonb,$3,$4)`,
+            [
+              taskId,
+              JSON.stringify({
+                event: event.type,
+                status: task.status,
+                control_mode: task.control_mode,
+                reason: 'duplicate_review_comment',
+                detail,
+                pr_number: event.prNumber,
+                comment_id: event.commentId,
+                head_sha: event.headSha,
+              }),
+              traceId,
+              now,
+            ],
+          )
+          return ok<AdvanceOutcome>({
+            advanced: false,
+            from: task.status,
+            to: task.status,
+            transition_id: null,
+            effects: [],
+            reason: detail,
+          })
+        }
+      }
+
       const facts = await loadTransitionFacts(c, taskId, event, {
         policy: this.policy,
         now,
+        ...(this.maxRevisionRounds === undefined
+          ? {}
+          : { maxRevisionRounds: this.maxRevisionRounds }),
       })
       const note = opts.note?.trim()
       const repair =
@@ -521,6 +573,86 @@ export class WorkflowDriver {
         result.effects,
       )
 
+      let revisionRound: number | undefined
+      let startingAttempt: number | undefined
+      let revisionFailureReason: string | undefined
+
+      if (event.type === 'ReviewChangesRequested') {
+        const repoId = event.repoId ?? task.repo_id
+        if (result.id === 'T-046') {
+          revisionRound = (facts.revision_rounds ?? 0) + 1
+          await c.query(
+            `INSERT INTO pr_review_revision
+             (task_id, repo_id, pr_number, comment_id, head_sha, reviewer, sanitized_body, revision_round, outcome, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'revising',$9::timestamptz,$9::timestamptz)`,
+            [
+              taskId,
+              repoId,
+              event.prNumber,
+              event.commentId,
+              event.headSha,
+              event.reviewer,
+              event.sanitizedBody ?? '',
+              revisionRound,
+              now,
+            ],
+          )
+          const latestAttempt = await c.query<{ attempt: number }>(
+            `SELECT attempt FROM run WHERE task_id=$1 AND stage='revise' ORDER BY attempt DESC LIMIT 1`,
+            [taskId],
+          )
+          startingAttempt = latestAttempt.rows[0]?.attempt ?? 1
+        } else if (result.id === 'T-047') {
+          revisionRound = facts.revision_rounds ?? 0
+          await c.query(
+            `INSERT INTO pr_review_revision
+             (task_id, repo_id, pr_number, comment_id, head_sha, reviewer, sanitized_body, revision_round, outcome, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'limit_reached',$9::timestamptz,$9::timestamptz)`,
+            [
+              taskId,
+              repoId,
+              event.prNumber,
+              event.commentId,
+              event.headSha,
+              event.reviewer,
+              event.sanitizedBody ?? '',
+              revisionRound,
+              now,
+            ],
+          )
+        }
+      } else if (event.type === 'RevisionPushed' && result.id === 'T-048') {
+        revisionRound = event.revisionRound
+        await c.query(
+          `UPDATE pr_review_revision
+           SET outcome='pushed', pushed_sha=$4, updated_at=$5::timestamptz
+           WHERE task_id=$1 AND pr_number=$2 AND comment_id=$3`,
+          [taskId, event.prNumber, event.reviewCommentId, event.headSha, now],
+        )
+      } else if (result.id === 'T-031' && result.from === 'S-REVISING') {
+        const rev = await c.query<{ revision_round: number }>(
+          `UPDATE pr_review_revision
+           SET outcome='human_review', updated_at=$2::timestamptz
+           WHERE id=(SELECT id FROM pr_review_revision WHERE task_id=$1 AND outcome='revising' ORDER BY id DESC LIMIT 1)
+           RETURNING revision_round`,
+          [taskId, now],
+        )
+        revisionRound = rev.rows[0]?.revision_round
+        const failedRun = await c.query<{ error_kind: string | null; error_detail: string | null }>(
+          `SELECT error_kind, error_detail FROM run
+           WHERE task_id=$1 AND stage='revise' AND status IN ('FAILED','TIMEOUT')
+           ORDER BY attempt DESC LIMIT 1`,
+          [taskId],
+        )
+        const latestFailed = failedRun.rows[0]
+        if (latestFailed !== undefined) {
+          revisionFailureReason = [latestFailed.error_kind, latestFailed.error_detail]
+            .filter((part): part is string => typeof part === 'string' && part.trim() !== '')
+            .join(': ')
+            .slice(0, 500)
+        }
+      }
+
       // 放在最后，让它记录最终的 to 状态。
       // payload 含 transition ID —— 使事件流可直接对照转移表核验
       const changed = await c.query<{ seq: string }>(
@@ -547,6 +679,28 @@ export class WorkflowDriver {
                 }
               : {}),
             ...(repair?.allowed === true ? { ci_repair: repair.receipt } : {}),
+            ...(event.type === 'ReviewChangesRequested'
+              ? {
+                  pr_number: event.prNumber,
+                  comment_id: event.commentId,
+                  head_sha: event.headSha,
+                  reviewer: event.reviewer,
+                  ...(revisionRound === undefined ? {} : { revision_round: revisionRound }),
+                  ...(startingAttempt === undefined ? {} : { starting_attempt: startingAttempt }),
+                  ...(result.id === 'T-047'
+                    ? { max_revision_rounds: facts.max_revision_rounds }
+                    : {}),
+                }
+              : {}),
+            ...(event.type === 'RevisionPushed'
+              ? {
+                  pr_number: event.prNumber,
+                  head_sha: event.headSha,
+                  revision_round: event.revisionRound,
+                  comment_id: event.reviewCommentId,
+                }
+              : {}),
+            ...(revisionFailureReason !== undefined ? { reason: revisionFailureReason } : {}),
             // 合并是 S-DONE 的事实依据：时间与 merge SHA 必须能从事件流直接查到。
             ...(event.type === 'PRMerged'
               ? { source: event.source, merged_at: event.mergedAt, merge_sha: event.mergeSha }
@@ -577,6 +731,20 @@ export class WorkflowDriver {
           now,
         })
       }
+      await enqueuePrWriteback(c, {
+        taskId,
+        state: result.next_status,
+        from: result.from,
+        transition: result.id,
+        seq: Number(changed.rows[0]?.seq),
+        now,
+        ...(revisionRound === undefined ? {} : { revisionRound }),
+        ...(facts.max_revision_rounds === undefined
+          ? {}
+          : { maxRevisionRounds: facts.max_revision_rounds }),
+        ...(event.type === 'RevisionPushed' ? { headSha: event.headSha } : {}),
+        ...(revisionFailureReason === undefined ? {} : { failureReason: revisionFailureReason }),
+      })
 
       // 人工理由：与转移同事务落库，避免「状态变了、理由丢了」的中间态。
       // 单独一条事件而不是塞进 TaskStatusChanged —— 时间线要能单独渲染它，

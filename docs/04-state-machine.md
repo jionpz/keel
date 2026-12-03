@@ -47,6 +47,7 @@
 | `S-DEVELOPING` | 开发 |
 | `S-QA` | 测试 |
 | `S-REVIEW` | 代码评审 |
+| `S-REVISING` | 外部 PR 审核要求修改，在原分支返工 |
 
 **关口态**（无 Run，等条件或等人）：
 
@@ -119,6 +120,9 @@
 | `T-043` | 任一非终态 | `PRMerged` | 已绑定 GitHub PR 合并且无在跑 Run | `S-DONE` ★ | 记录合并时间与 merge SHA，取消待执行 Run 和定时器，清理工作区 |
 | `T-044` | 任一非终态 | `PRClosed` | 已绑定 GitHub PR 未合并关闭且无在跑 Run | `S-ABANDONED` ★ | 记录 PR 的关闭事实，取消待执行 Run 和定时器，清理工作区 |
 | `T-045` | `S-HUMAN_REVIEW` | `CIPassed` | 人工等待由 CI 触发且已绑定 GitHub PR 检查通过 | `S-PR_OPEN` | 取消人工等待定时器，继续等 PR 合并/关闭 |
+| `T-046` | `S-PR_OPEN` | `ReviewChangesRequested` | `revision_rounds < max_revision_rounds` | `S-REVISING` | 创建 `run(revise, n+1)`，记录审核评论上下文 |
+| `T-047` | `S-PR_OPEN` | `ReviewChangesRequested` | `revision_rounds >= max_revision_rounds` | `S-HUMAN_REVIEW` | 通知人工（`revision_limit`）；启动 `human_review_ttl` 定时器 |
+| `T-048` | `S-REVISING` | `RevisionPushed` | — | `S-PR_OPEN` | 在 PR 回写 `event=revision_pushed`（含轮次），回到等待 CI 与审核状态 |
 
 真实 GitHub 轮询在记录 CI 终态之前重新核对绑定 PR 的编号、状态和 head SHA。
 未获准重跑或重跑等待结束后，编排器在两次 PR 核对之间重新观察失败证据。网关确认
@@ -127,8 +131,8 @@ PR 恢复到之前 head 的情况。
 
 ### 2.1 通用规则（适用于全部**阶段态**）
 
-阶段态 = `{S-PM_ANALYZING, S-BRAINSTORM, S-RFC_DRAFT, S-DEVELOPING, S-QA, S-REVIEW}`。
-这两条避免为每个阶段重复写六遍失败分支：
+阶段态 = `{S-PM_ANALYZING, S-BRAINSTORM, S-RFC_DRAFT, S-DEVELOPING, S-QA, S-REVIEW, S-REVISING}`。
+这两条避免为每个阶段重复写七遍失败分支：
 
 | ID | from | event | guard | to | side-effect |
 |---|---|---|---|---|---|
@@ -179,11 +183,12 @@ PR 恢复到之前 head 的情况。
 | `S-BRAINSTORM` | `T-003` `T-016` `T-030` |
 | `S-RFC_DRAFT` | `T-004` `T-010` `T-030` |
 | `S-RFC_READY` | `T-011` |
-| `S-HUMAN_REVIEW` | `T-013` `T-020` `T-023` `T-026` `T-031` |
+| `S-HUMAN_REVIEW` | `T-013` `T-020` `T-023` `T-026` `T-031` `T-047` |
 | `S-DEVELOPING` | `T-012` `T-014` `T-019` `T-022` `T-025` `T-030` |
 | `S-QA` | `T-017` `T-030` |
 | `S-REVIEW` | `T-018` `T-030` |
-| `S-PR_OPEN` | `T-021` `T-042`（自环） `T-045` |
+| `S-PR_OPEN` | `T-021` `T-042`（自环） `T-045` `T-048` |
+| `S-REVISING` | `T-046` `T-030` |
 | `S-DONE` | `T-024` `T-043` |
 | `S-REJECTED` | `T-006` `T-015` |
 | `S-ABANDONED` | `T-008` `T-027` `T-028` `T-040` `T-044` |
@@ -205,7 +210,8 @@ PR 恢复到之前 head 的情况。
 | `S-DEVELOPING` | `T-017` `T-030` `T-031` `T-040` `T-041` |
 | `S-QA` | `T-018`–`T-020` `T-030` `T-031` `T-040` `T-041` |
 | `S-REVIEW` | `T-021`–`T-023` `T-030` `T-031` `T-040` `T-041` |
-| `S-PR_OPEN` | `T-024`–`T-027` `T-042` `T-040` `T-041` |
+| `S-PR_OPEN` | `T-024`–`T-027` `T-042` `T-046` `T-047` `T-040` `T-041` |
+| `S-REVISING` | `T-048` `T-030` `T-031` `T-040` `T-041` |
 
 ✅ 无非终态死端。四个终态 `S-DONE` / `S-REJECTED` / `S-ABANDONED` / `S-FAILED` 无出边（符合定义）。
 
@@ -440,6 +446,21 @@ idempotency_key = `${task_id}/${stage}/${attempt}`
 > 未合并关闭后，若 issue 仍 open 且带注册 label，poller 可为同一 issue 创建新 Task
 > （复用原 GitHub Feedback，并追加一条不可变的 `redrive:<previousTaskId>` 说明
 > Feedback 作为 PM 上下文）；`keel run-issue <url> --redrive` 提供同一动作的手动入口。
+>
+> **外部 PR 审核与原分支返工**：Task 处于 `S-PR_OPEN` 且绑定 PR 仍 open 时，
+> 仅当配置了非空可信审核者名单时才启用外部审核识别（默认关闭）。
+> 每轮从 PR 评论中挑选满足全部条件的最新一条：
+>
+> 1. 非 Keel 自己发出的评论（按已持久化的 PR 评论 ID 与 `<!-- keel:... -->` 标记排除）；
+> 2. 作者在 `KEEL_REVIEW_TRUSTED_REVIEWERS` 名单内；
+> 3. 末行严格匹配 `<!-- review:v1 verdict=<pass|changes> sha=<40位提交> -->`（配置共享密钥时还须带 `sig=<64位小写hex>`）；
+> 4. `sha` 严格等于当前 PR 的 head 提交（旧提交上的审核一律忽略）；
+> 5. 若配置了 `KEEL_REVIEW_HMAC_SECRET`，`sig` 必须等于 `HMAC-SHA256(secret, "<owner>/<repo>#<pr_number>:<verdict>:<sha>")`（小写十六进制）。
+>
+> - `verdict=pass`：不做任何事（合并不归 Keel），其他评论照旧不读。
+> - `verdict=changes`：未达 `KEEL_REVIEW_MAX_ROUNDS`（默认 `2`）时走 `T-046` 进入 `S-REVISING`（在原 PR 分支以远端当前 head 为基础合并目标分支，不变基不强推，只修审核问题并跑完验证后普通 push），回写 `keel:v1` 进度评论（`event=revision_pushed`，带轮次）后走 `T-048` 回到 `S-PR_OPEN`；达到上限时走 `T-047` 转入 `S-HUMAN_REVIEW` 并回写 `event=revision_limit`。返工中验证失败按既有 `T-030` / `T-031` 规则重试或转人工并回写原因。
+> - 幂等：同一条审核评论按 `(repo_id, pr_number, comment_id)` 与 `(task_id, pr_number, head_sha)` 持久去重，进程重启后也不重复返工。
+> - 配置项：`KEEL_REVIEW_TRUSTED_REVIEWERS`（默认空，即关闭）、`KEEL_REVIEW_HMAC_SECRET`（默认空，不校验签名）、`KEEL_REVIEW_MAX_ROUNDS`（默认 `2`）。
 
 > **独立 timer worker(issue #26)**：方案 A/B 的收割由编排进程内执行
 > （澄清 branch / watchdog setTimeout）；进程崩溃后到期无人收割。
@@ -468,6 +489,7 @@ idempotency_key = `${task_id}/${stage}/${attempt}`
 | `develop` | 20m | 12h |
 | `qa` | 10m | 2h |
 | `review` | 10m | 2h |
+| `revise` | 20m | 12h |
 
 豁免与降级：
 

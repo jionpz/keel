@@ -217,7 +217,8 @@ export function recordKind(item: WorkItem, meta?: ConsoleMeta | null): WorkItemK
       st === 'S-RFC_DRAFT' ||
       st === 'S-DEVELOPING' ||
       st === 'S-QA' ||
-      st === 'S-REVIEW'
+      st === 'S-REVIEW' ||
+      st === 'S-REVISING'
     ) {
       return 'stage'
     }

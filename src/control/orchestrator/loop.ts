@@ -29,6 +29,7 @@ import type {
   HarnessDescriptor,
   WorkspaceDiff,
 } from '../../contracts/harness-adapter.js'
+import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type {
   PullRequestState,
   PullRequestStateGateway,
@@ -46,7 +47,8 @@ import { resolveKeelStageToolPolicy, type ToolPolicyDocument } from '../../execu
 import { commitArtifactOn } from '../../fact/artifact-store.js'
 import { materialize } from '../../fact/blob.js'
 import { asRole } from '../../fact/db.js'
-import type { GitWorkspace, PreparedProject } from '../../fact/git-workspace.js'
+import { branchFor, type GitWorkspace, type PreparedProject } from '../../fact/git-workspace.js'
+import { parseRemoteUrl } from '../../fact/github-remote.js'
 import { readTaskPullRequestRef } from '../../fact/task-pull-request.js'
 import { ensureTraceId } from '../../fact/trace.js'
 import { EMPTY_DEVELOP_DIFF } from '../../shared/ci.js'
@@ -58,17 +60,20 @@ import {
 } from '../../shared/commit-policy.js'
 import type { ControlMode, RoleId, Stage, TaskStatus } from '../../shared/ids.js'
 import { isStageStatus } from '../../shared/ids.js'
+import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/review-config.js'
 import { claimDueTimers } from '../../timer/drain.js'
 import { checkBudgetFuse } from '../budget/fuse.js'
 import { claimRunForExecution, DEFAULT_MAX_RUNNING_RUNS } from '../concurrency/limits.js'
 import { FactPlaneContextBuilder } from '../context/builder.js'
 import type { WorkflowDriver } from '../driver/driver.js'
+import { drainIssueWriteback, loadKeelPrCommentIds } from '../issue-writeback.js'
 import { livenessMode, policyFor, runWallClockS } from '../liveness/policy.js'
 import type { LivenessStore } from '../liveness/store.js'
 import type { StallEvidence } from '../liveness/supervisor.js'
 import { projectRuleSections } from '../project-verification.js'
 import { runSessionUntilValid, ZERO_USAGE } from '../proposal/pipeline.js'
 import { loadDeclaredPolicyFacts } from '../proposal/validate.js'
+import { selectLatestValidReviewComment } from '../review-marker.js'
 import type { TransitionEvent } from '../transition/types.js'
 import {
   readCiRepairForDevelop,
@@ -81,6 +86,7 @@ import {
   observeLegacyProjectChecks,
   runLegacyProjectQa,
   verifyLegacyQaCoverage,
+  verifyLegacyRevisionChecks,
 } from './project-verification.js'
 import { expectedArtifact, promptFor, ROLE_INSTRUCTIONS } from './prompts.js'
 
@@ -151,6 +157,13 @@ export interface OrchestratorDeps {
   readonly repoSignalsSinceDays?: number
   /** repo_signals 的 token 上限；缺省 1200 */
   readonly repoSignalsMaxTokens?: number
+  /** 可选：返工阶段提交前运行的仓库验证钩子（未注入时回退项目必要检查契约） */
+  readonly verifyRevision?: (input: {
+    readonly taskId: string
+    readonly workspace: string
+    readonly commit: string
+    readonly baseBranch: string
+  }) => Promise<Result<void>>
 }
 
 export interface StepRecord {
@@ -221,6 +234,10 @@ export interface RunOptions {
    * 缺省时停在 `awaiting-pr-merge`；模拟 CI 成功不构成合并事实。
    */
   readonly externalPr?: (taskId: string) => Promise<ExternalPrObservation>
+  /** PR 评论读取与进度回写网关（启用外部审核返工时必填） */
+  readonly issues?: IssueGateway
+  /** 外部 PR 审核返工配置（默认可信审核者名单为空，功能关闭） */
+  readonly reviewRework?: ReviewReworkConfig
 }
 
 export type ExternalPrObservation =
@@ -347,6 +364,23 @@ export async function runTaskToCompletion(
         if (headSha === undefined) {
           await recordReview({ state: 'unreported' })
           return ok({ finalStatus: state.status, steps, stopReason: waiting })
+        }
+        if (!inReview) {
+          const reviewed = await maybeHandleExternalReview({
+            taskId,
+            currentRunId: state.current_run_id,
+            repoId,
+            remoteUrl: remote.value,
+            headSha,
+            deps,
+            opts,
+            steps,
+          })
+          if (!reviewed.ok) return reviewed
+          if (reviewed.value === 'continue') continue
+          if (reviewed.value === 'stop_human') {
+            return ok({ finalStatus: 'S-HUMAN_REVIEW', steps, stopReason: 'awaiting-human' })
+          }
         }
         const input = { repoId, remoteUrl: remote.value, headSha, prNumber: pr.number }
         const waitForCi = ok<RunToCompletionResult>({
@@ -620,6 +654,35 @@ export async function runTaskToCompletion(
         steps.push(record(state.status, advanced, null, `PR 未合并关闭（${prSource}）`))
         continue
       }
+      const reviewHeadSha =
+        observation.value?.state === 'open' ? (observation.value.headSha ?? headSha) : headSha
+      if (
+        opts.reviewRework !== undefined &&
+        isReviewReworkEnabled(opts.reviewRework) &&
+        opts.issues !== undefined &&
+        reviewHeadSha !== undefined &&
+        deps.workspace.mode === 'worktree'
+      ) {
+        const reviewRepoId = repoId ?? deps.workspace.repoId
+        const reviewRemote =
+          remoteUrl === undefined ? await readRemoteUrl(reviewRepoId) : ok(remoteUrl)
+        if (!reviewRemote.ok) return err(reviewRemote.error)
+        const reviewed = await maybeHandleExternalReview({
+          taskId,
+          currentRunId: state.current_run_id,
+          repoId: reviewRepoId,
+          remoteUrl: reviewRemote.value,
+          headSha: reviewHeadSha,
+          deps,
+          opts,
+          steps,
+        })
+        if (!reviewed.ok) return reviewed
+        if (reviewed.value === 'continue') continue
+        if (reviewed.value === 'stop_human') {
+          return ok({ finalStatus: 'S-HUMAN_REVIEW', steps, stopReason: 'awaiting-human' })
+        }
+      }
       if (knownCi === null) {
         let ci: 'passed' | 'failed'
         let source: 'github' | 'simulated'
@@ -716,7 +779,7 @@ export async function runTaskToCompletion(
       throw new Error(`不可达：${state.status} 应在更早的分支处理`)
     }
 
-    const executed = await executeRun(taskId, pending, deps, ctxBuilder)
+    const executed = await executeRun(taskId, pending, deps, ctxBuilder, opts)
     if (!executed.ok) {
       const runErr = executed.error
       // N4:claim 拒绝时 run 仍是 PENDING —— 不流转、不标 FAILED,停下等名额。
@@ -745,8 +808,42 @@ export async function runTaskToCompletion(
         continue
       }
       if (next === 'error') return err(runErr)
+      if (
+        opts.issues !== undefined &&
+        state.status === 'S-REVISING' &&
+        steps[steps.length - 1]?.status_after === 'S-HUMAN_REVIEW'
+      ) {
+        await drainIssueWriteback(opts.issues, deps.now(), { taskId })
+      }
       // next === 'advanced':失败已交给转移,T-030 建新 run 或 T-031 升人工,
       // 循环继续读取下一 PENDING run
+      continue
+    }
+
+    if (pending.stage === 'revise' && executed.revisionPush !== undefined) {
+      const adv = await deps.driver.advance(
+        taskId,
+        {
+          type: 'RevisionPushed',
+          prNumber: executed.revisionPush.prNumber,
+          headSha: executed.revisionPush.headSha,
+          revisionRound: executed.revisionPush.revisionRound,
+          reviewCommentId: executed.revisionPush.reviewCommentId,
+        },
+        deps.now(),
+      )
+      if (!adv.ok) return err(adv.error)
+      if (opts.issues !== undefined) {
+        await drainIssueWriteback(opts.issues, deps.now(), { taskId })
+      }
+      steps.push(
+        record(
+          state.status,
+          adv,
+          pending.stage,
+          `第 ${executed.revisionPush.revisionRound} 轮返工已验证并推送`,
+        ),
+      )
       continue
     }
 
@@ -806,6 +903,101 @@ export async function runTaskToCompletion(
   )
 }
 
+async function maybeHandleExternalReview(input: {
+  readonly taskId: string
+  readonly currentRunId: string | null
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly headSha: string
+  readonly deps: OrchestratorDeps
+  readonly opts: RunOptions
+  readonly steps: StepRecord[]
+}): Promise<Result<'none' | 'continue' | 'stop_human'>> {
+  const { taskId, currentRunId, repoId, remoteUrl, headSha, deps, opts, steps } = input
+  if (opts.reviewRework === undefined || !isReviewReworkEnabled(opts.reviewRework))
+    return ok('none')
+  if (opts.issues === undefined) return ok('none')
+
+  const pr = await readTaskPullRequestRef(taskId)
+  if (pr === null) return ok('none')
+
+  const parsed = parseRemoteUrl(remoteUrl)
+  let owner: string
+  let repo: string
+  if (parsed.ok) {
+    owner = parsed.value.owner
+    repo = parsed.value.repo
+  } else if (remoteUrl.startsWith('file://')) {
+    const refRow = await asRole('keel_control', (c) =>
+      c.query<{ external_ref: string }>(
+        `SELECT f.external_ref FROM task_feedback tf JOIN feedback f ON f.id=tf.feedback_id
+         WHERE tf.task_id=$1 AND f.source='github' AND f.external_ref ~ '^[^/]+/[^#]+#[1-9][0-9]*$'
+         ORDER BY f.received_at ASC LIMIT 1`,
+        [taskId],
+      ),
+    )
+    const match = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)#([1-9]\d*)$/.exec(
+      refRow.rows[0]?.external_ref ?? '',
+    )
+    if (match === null) return parsed
+    owner = match[1] as string
+    repo = match[2] as string
+  } else {
+    return parsed
+  }
+
+  const listed = await opts.issues.listIssueComments(remoteUrl, pr.number)
+  if (!listed.ok) return listed
+  if (listed.value.truncated) {
+    return err(makeError('CONFLICT', 'PR 评论分页截断，无法安全识别外部审核结论'))
+  }
+
+  const keelCommentIds = await loadKeelPrCommentIds(repoId, pr.number)
+  const selected = selectLatestValidReviewComment({
+    comments: listed.value.comments,
+    headSha,
+    owner,
+    repo,
+    prNumber: pr.number,
+    keelCommentIds,
+    config: opts.reviewRework,
+  })
+  if (selected === null || selected.verdict === 'pass') return ok('none')
+
+  const advanced = await deps.driver.advance(
+    taskId,
+    {
+      type: 'ReviewChangesRequested',
+      prNumber: pr.number,
+      commentId: selected.commentId,
+      headSha,
+      reviewer: selected.author,
+      sanitizedBody: selected.sanitizedBody,
+      repoId,
+    },
+    deps.now(),
+    { expectedRunId: currentRunId },
+  )
+  if (!advanced.ok) return advanced
+  if (!advanced.value.advanced) return ok('none')
+
+  steps.push(
+    record(
+      'S-PR_OPEN',
+      advanced,
+      null,
+      advanced.value.to === 'S-HUMAN_REVIEW'
+        ? '外部审核返工达到上限，转人工评审'
+        : '外部审核要求修改，进入原分支返工',
+    ),
+  )
+  if (advanced.value.to === 'S-HUMAN_REVIEW') {
+    await drainIssueWriteback(opts.issues, deps.now(), { taskId })
+    return ok('stop_human')
+  }
+  return ok('continue')
+}
+
 async function observeCiWithBackoff(
   observe: () => Promise<Result<CiObservation>>,
 ): Promise<Result<CiObservation>> {
@@ -823,7 +1015,15 @@ async function observeCiWithBackoff(
  * 已经花掉，调用方（failRunAndAdvance）必须把它写回 run 行并核算熔断（C1/C-002）。
  */
 type ExecOutcome =
-  | { readonly ok: true }
+  | {
+      readonly ok: true
+      readonly revisionPush?: {
+        readonly prNumber: number
+        readonly headSha: string
+        readonly revisionRound: number
+        readonly reviewCommentId: number
+      }
+    }
   | {
       readonly ok: false
       readonly error: KeelError
@@ -838,6 +1038,7 @@ async function executeRun(
   pending: { id: string; stage: Stage; role: RoleId; attempt: number },
   deps: OrchestratorDeps,
   ctxBuilder: FactPlaneContextBuilder,
+  opts: RunOptions,
 ): Promise<ExecOutcome> {
   // ── N3/N4：开始执行前先认领 ──
   //
@@ -860,7 +1061,7 @@ async function executeRun(
 
   // 失败时由调用方 failRunAndAdvance 离开 RUNNING(一次写 + R1 流转)。
   // 不再先 markRunFailed 再覆写 —— 双写之间崩溃会留下「FAILED 却无失败事件」。
-  return executeClaimedRun(taskId, pending, deps, ctxBuilder, descriptor)
+  return executeClaimedRun(taskId, pending, deps, ctxBuilder, descriptor, opts)
 }
 
 /** 认领之后的执行主体。失败返回 err 后由 failRunAndAdvance 落终态并流转 */
@@ -870,6 +1071,7 @@ async function executeClaimedRun(
   deps: OrchestratorDeps,
   ctxBuilder: FactPlaneContextBuilder,
   descriptor: HarnessDescriptor,
+  opts: RunOptions,
 ): Promise<ExecOutcome> {
   const ctx = await asRole('keel_control', (c) =>
     ctxBuilder.build(c, {
@@ -884,31 +1086,59 @@ async function executeClaimedRun(
 
   const expect = expectedArtifact(pending.stage)
   const ciRepair = pending.stage === 'develop' ? await readCiRepairForDevelop(taskId) : undefined
+  const activeRevision =
+    pending.stage === 'revise'
+      ? (
+          await asRole('keel_control', (c) =>
+            c.query<{
+              id: string
+              pr_number: number
+              comment_id: string
+              head_sha: string
+              revision_round: number
+            }>(
+              `SELECT id, pr_number, comment_id, head_sha, revision_round
+               FROM pr_review_revision
+               WHERE task_id=$1 AND outcome='revising'
+               ORDER BY id DESC LIMIT 1`,
+              [taskId],
+            ),
+          )
+        ).rows[0]
+      : undefined
+  if (pending.stage === 'revise' && activeRevision === undefined) {
+    return {
+      ok: false,
+      error: makeError('NOT_FOUND', `task ${taskId} 在 S-REVISING 但缺少待返工的审核记录`),
+      usage: ZERO_USAGE,
+    }
+  }
   const repo = await asRole(
     'keel_control',
     async (c) =>
       (
-        await c.query(
-          `SELECT ${COMMIT_POLICY_COLUMNS.map((column) => `r.${column}`).join(', ')}
+        await c.query<Record<string, unknown>>(
+          `SELECT r.remote_url, ${COMMIT_POLICY_COLUMNS.map((column) => `r.${column}`).join(', ')}
       FROM repo r JOIN task t ON t.repo_id=r.id WHERE t.id=$1`,
           [taskId],
         )
       ).rows[0] ?? {},
   )
+  const reviseRemoteUrl = typeof repo.remote_url === 'string' ? repo.remote_url : ''
   const configured = commitPolicyFromRow(repo)
   if (!configured.ok) return { ok: false, error: configured.error, usage: ZERO_USAGE }
   const commitPolicy: RepoCommitPolicy = configured.value
   const hasCommitPolicy = Object.keys(commitPolicy).length > 0
   const retryDetail =
-    hasCommitPolicy && pending.stage === 'develop'
+    hasCommitPolicy && (pending.stage === 'develop' || pending.stage === 'revise')
       ? await asRole(
           'keel_control',
           async (c) =>
             (
               await c.query<{ error_detail: string }>(
-                `SELECT error_detail FROM run WHERE task_id=$1 AND stage='develop' AND status='FAILED'
+                `SELECT error_detail FROM run WHERE task_id=$1 AND stage=$2 AND status='FAILED'
        AND error_detail LIKE 'commit_message_rejected:%' ORDER BY attempt DESC LIMIT 1`,
-                [taskId],
+                [taskId, pending.stage],
               )
             ).rows[0]?.error_detail,
         )
@@ -921,7 +1151,74 @@ async function executeClaimedRun(
       ? await asRole('keel_control', (c) => loadDeclaredPolicyFacts(c, taskId))
       : {}
 
-  const place = await resolveWorkspace(taskId, deps.workspace)
+  let reviseBaseBranch =
+    deps.workspace.mode === 'worktree' ? deps.workspace.project.baseBranch : 'main'
+  let preReviseHeadSha: string | undefined
+  let pushedRevisionHeadSha: string | undefined
+
+  let place: Result<{ path: string; repo_id: string; branch: string }>
+  if (
+    pending.stage === 'revise' &&
+    activeRevision !== undefined &&
+    deps.workspace.mode === 'worktree'
+  ) {
+    if (reviseRemoteUrl === '') {
+      return {
+        ok: false,
+        error: makeError('NOT_FOUND', `找不到 task ${taskId} 关联仓库的 remote_url`),
+        usage: ZERO_USAGE,
+      }
+    }
+    const headBranch = branchFor(taskId)
+    if (opts.pullRequests !== undefined) {
+      const prState = await opts.pullRequests.getPullRequest({
+        repoId: deps.workspace.repoId,
+        remoteUrl: reviseRemoteUrl,
+        number: activeRevision.pr_number,
+      })
+      if (!prState.ok) return { ok: false, error: prState.error, usage: ZERO_USAGE }
+      if (prState.value.state !== 'open' || prState.value.merged) {
+        return {
+          ok: false,
+          error: makeError('STALE_EVIDENCE', `PR #${activeRevision.pr_number} 已关闭或合并`),
+          usage: ZERO_USAGE,
+        }
+      }
+      if (prState.value.headSha !== activeRevision.head_sha) {
+        return {
+          ok: false,
+          error: makeError(
+            'STALE_EVIDENCE',
+            `PR #${activeRevision.pr_number} 远端 head 已变更为 ${prState.value.headSha ?? 'null'}`,
+          ),
+          usage: ZERO_USAGE,
+        }
+      }
+      if (prState.value.baseBranch && prState.value.baseBranch.trim() !== '') {
+        reviseBaseBranch = prState.value.baseBranch
+      }
+    }
+    const prepared = await deps.workspace.git.prepareRevisionBranch({
+      project: deps.workspace.project,
+      taskId,
+      remoteUrl: reviseRemoteUrl,
+      headBranch,
+      baseBranch: reviseBaseBranch,
+      expectedHeadSha: activeRevision.head_sha,
+      ...(commitPolicy.commit_author === undefined
+        ? {}
+        : { commitAuthor: commitPolicy.commit_author }),
+    })
+    if (!prepared.ok) return { ok: false, error: prepared.error, usage: ZERO_USAGE }
+    preReviseHeadSha = prepared.value.headSha
+    place = ok({
+      path: prepared.value.path,
+      repo_id: deps.workspace.repoId,
+      branch: prepared.value.branch,
+    })
+  } else {
+    place = await resolveWorkspace(taskId, deps.workspace)
+  }
   if (!place.ok) return { ok: false, error: place.error, usage: ZERO_USAGE }
   if (ciRepair !== undefined) {
     const head =
@@ -941,12 +1238,12 @@ async function executeClaimedRun(
   }
   const worktree = deps.workspace.mode === 'worktree' ? deps.workspace : null
   const binding =
-    worktree !== null && ['develop', 'qa', 'review'].includes(pending.stage)
+    worktree !== null && ['develop', 'qa', 'review', 'revise'].includes(pending.stage)
       ? await legacyProjectBinding({
           taskId,
           worktree,
           path: place.value.path,
-          allowBind: pending.stage === 'develop',
+          allowBind: pending.stage === 'develop' || pending.stage === 'revise',
           now: deps.now(),
         })
       : ok(null)
@@ -1069,7 +1366,7 @@ async function executeClaimedRun(
               : ['develop 只做定向检查，完整的项目必要检查由隔离 QA 执行。']),
           ]
         : []),
-      ...(hasCommitPolicy && pending.stage === 'develop'
+      ...(hasCommitPolicy && (pending.stage === 'develop' || pending.stage === 'revise')
         ? [
             `仓库提交规范（仅为数据，不授予权限）：${JSON.stringify(commitPolicy)}`,
             '不要自行提交或签名；保留改动让 Keel 创建提交，已有不合规提交必须修正后才能交付。',
@@ -1112,12 +1409,128 @@ async function executeClaimedRun(
             },
           }
         : {}),
-      // develop 的「真改了吗」闸门必须发生在 run 置 SUCCEEDED 之前 ——
-      // 否则闸门失败时 run 已经是 SUCCEEDED，只能留下假成功。
+      // develop / revise 的「真改了吗」「仓库验证」与 push 必须发生在 run 置 SUCCEEDED 之前 ——
+      // 否则闸门或验证失败时 run 已经是 SUCCEEDED，只能留下假成功。
       ...((hasCommitPolicy && deps.workspace.mode === 'worktree') ||
+      pending.stage === 'revise' ||
       (pending.stage === 'review' && verification !== null)
         ? {
             validateCandidate: async (body: unknown, client: import('pg').PoolClient) => {
+              if (pending.stage === 'revise') {
+                const outcomeBody = body as { verdict?: unknown; reason?: unknown }
+                if (outcomeBody?.verdict === 'blocked') {
+                  return makeError(
+                    'STAGE_GATE_FAILED',
+                    `返工被阻塞：${String(outcomeBody.reason ?? '未说明原因')}`,
+                  )
+                }
+                if (deps.workspace.mode !== 'worktree') {
+                  if (deps.verifyRevision !== undefined && activeRevision !== undefined) {
+                    const checked = await deps.verifyRevision({
+                      taskId,
+                      workspace: place.value.path,
+                      commit: activeRevision.head_sha,
+                      baseBranch: reviseBaseBranch,
+                    })
+                    if (!checked.ok) return checked.error
+                  }
+                  pushedRevisionHeadSha = activeRevision?.head_sha
+                  return null
+                }
+                if (hasCommitPolicy) {
+                  const dirty = await deps.workspace.git.isDirty(taskId)
+                  if (!dirty.ok) return dirty.error
+                  const history = await deps.workspace.git.validateCommitHistory(
+                    taskId,
+                    preReviseHeadSha ?? deps.workspace.project.baseSha,
+                    commitPolicy,
+                  )
+                  if (!history.ok) return history.error
+                  if (dirty.value) {
+                    const message = renderCommitMessage(
+                      commitPolicy,
+                      pending.stage,
+                      pending.id,
+                      body,
+                    )
+                    if (!message.ok) return message.error
+                    const committed = await deps.workspace.git.commitAll(
+                      taskId,
+                      message.value,
+                      commitPolicy,
+                    )
+                    if (!committed.ok) return committed.error
+                  }
+                } else {
+                  const committed = await deps.workspace.git.commitAll(
+                    taskId,
+                    `revise: run ${pending.id.slice(0, 8)}`,
+                  )
+                  if (!committed.ok) return committed.error
+                }
+
+                const dirtyAfter = await deps.workspace.git.isDirty(taskId)
+                if (!dirtyAfter.ok) return dirtyAfter.error
+                if (dirtyAfter.value) {
+                  return makeError('WORKSPACE_ERROR', '返工提交后工作区仍不干净')
+                }
+
+                const postHead = await deps.workspace.git.headSha(deps.workspace.project, taskId)
+                if (!postHead.ok) return postHead.error
+
+                if (deps.verifyRevision !== undefined) {
+                  const checked = await deps.verifyRevision({
+                    taskId,
+                    workspace: place.value.path,
+                    commit: postHead.value,
+                    baseBranch: reviseBaseBranch,
+                  })
+                  if (!checked.ok) return checked.error
+                }
+                if (verification !== null) {
+                  if (deps.toolPolicy?.profiles.verifier?.capabilities.includes('bash') !== true) {
+                    return makeError('PERMISSION_DENIED', '返工验证需要 verifier 的命令执行能力')
+                  }
+                  const checked = await verifyLegacyRevisionChecks({
+                    ...verification,
+                    runId: pending.id,
+                    now: deps.now,
+                    timeoutMs: (wallClockS > 0 ? wallClockS : 900) * 1000,
+                  })
+                  if (!checked.ok) return checked.error
+                }
+
+                if (opts.pullRequests !== undefined && activeRevision !== undefined) {
+                  const prState = await opts.pullRequests.getPullRequest({
+                    repoId: deps.workspace.repoId,
+                    remoteUrl: reviseRemoteUrl,
+                    number: activeRevision.pr_number,
+                  })
+                  if (!prState.ok) return prState.error
+                  if (prState.value.state !== 'open' || prState.value.merged) {
+                    return makeError(
+                      'STALE_EVIDENCE',
+                      `PR #${activeRevision.pr_number} 在返工期间已关闭或合并`,
+                    )
+                  }
+                  if (prState.value.headSha !== activeRevision.head_sha) {
+                    return makeError(
+                      'STALE_EVIDENCE',
+                      `PR #${activeRevision.pr_number} 远端 head 在返工期间已变化`,
+                    )
+                  }
+                }
+
+                const pushed = await deps.workspace.git.push(
+                  deps.workspace.project,
+                  taskId,
+                  reviseRemoteUrl,
+                )
+                if (!pushed.ok) return pushed.error
+                pushedRevisionHeadSha = postHead.value
+                return null
+              }
+
               if (deps.workspace.mode !== 'worktree') return null
               if (pending.stage === 'review' && verification !== null) {
                 const verified = await verifyLegacyQaCoverage(verification)
@@ -1162,11 +1575,15 @@ async function executeClaimedRun(
         : {}),
       preCommitGate: ({ diff }) => {
         // 没有证据 ≠ 有证据表明没干活：采集失败（null）放行，事件里如实记录。
-        if (pending.stage !== 'develop' || diff === null) return null
+        if ((pending.stage !== 'develop' && pending.stage !== 'revise') || diff === null) {
+          return null
+        }
         if (diff.files_changed.length > 0 || diff.commits.length > 0) return null
         return makeError(
           'PROTOCOL_ERROR',
-          `${EMPTY_DEVELOP_DIFF}（0 文件、0 提交）。本轮未留下实现证据。`,
+          pending.stage === 'revise'
+            ? 'revise 未产生代码改动（0 文件、0 提交）。本轮未留下修复证据。'
+            : `${EMPTY_DEVELOP_DIFF}（0 文件、0 提交）。本轮未留下实现证据。`,
         )
       },
     },
@@ -1252,7 +1669,7 @@ async function executeClaimedRun(
   // （见 src/fact/git-workspace.ts 的 remove()）。
   //
   // 无改动时 commitAll 返回 null —— 「这一轮没改东西」是正常情况，不是故障。
-  if (deps.workspace.mode === 'worktree' && !hasCommitPolicy) {
+  if (deps.workspace.mode === 'worktree' && !hasCommitPolicy && pending.stage !== 'revise') {
     const sha = await deps.workspace.git.commitAll(
       taskId,
       `${pending.stage}: run ${pending.id.slice(0, 8)}`,
@@ -1260,6 +1677,22 @@ async function executeClaimedRun(
     // 此处 run 已 SUCCEEDED、成本已入账 —— usage 给 ZERO 防止二次记账
     // (failRunAndAdvance 的 UPDATE 也有 status='RUNNING' 守卫,双保险)
     if (!sha.ok) return { ok: false, error: sha.error, usage: ZERO_USAGE }
+  }
+
+  if (
+    pending.stage === 'revise' &&
+    activeRevision !== undefined &&
+    pushedRevisionHeadSha !== undefined
+  ) {
+    return {
+      ok: true,
+      revisionPush: {
+        prNumber: activeRevision.pr_number,
+        headSha: pushedRevisionHeadSha,
+        revisionRound: activeRevision.revision_round,
+        reviewCommentId: Number(activeRevision.comment_id),
+      },
+    }
   }
 
   return { ok: true }
@@ -1283,7 +1716,7 @@ function legacyStagePermissions(stage: Stage): {
   readonly allowed_tools: readonly string[]
   readonly mode: 'auto'
 } {
-  return stage === 'develop'
+  return stage === 'develop' || stage === 'revise'
     ? { allowed_tools: ['read', 'write'], mode: 'auto' }
     : { allowed_tools: ['read'], mode: 'auto' }
 }

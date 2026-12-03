@@ -83,7 +83,7 @@ const EXTERNAL_REF_NUMBER = /^[^#]+#(\d+)$/
  * 关闭被误判成取消不可逆（终态 I8），宁可漏取消也不能错取消。
  */
 export function cancellationApplies(status: TaskStatus, hasBoundPr = false): boolean {
-  return !hasBoundPr && status !== 'S-PR_OPEN'
+  return !hasBoundPr && status !== 'S-PR_OPEN' && status !== 'S-REVISING'
 }
 
 /**

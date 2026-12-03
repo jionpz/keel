@@ -34,6 +34,7 @@ import {
 import type { CancelOutcome, IngestedTask, IssueState } from '../ingress/reconcile.js'
 import { findRedriveCandidate, type RedriveCandidate } from '../ingress/redrive.js'
 import { type TaskStatus, TERMINAL_STATUSES } from '../shared/ids.js'
+import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
 import { parseArgs } from './argv.js'
 import { runIssue } from './run-issue.js'
 import {
@@ -168,7 +169,7 @@ export async function loadPrOpenGithubTasks(): Promise<readonly PrOpenTask[]> {
       externalRef: row.external_ref,
       repoId: row.repo_id,
       remoteUrl: row.remote_url,
-      ...(row.status === 'S-PR_OPEN' ? {} : { observeOnly: true }),
+      ...(row.status === 'S-PR_OPEN' || row.status === 'S-REVISING' ? {} : { observeOnly: true }),
     }))
   })
 }
@@ -301,6 +302,9 @@ const HELP = `用法: keel poller [--interval <ms>] [--concurrency <n>] [--ci pa
   KEEL_MODEL_PROFILES_FILE 部署方 profile JSON;KEEL_MODEL_PROFILE 选择其中一个 profile
   KEEL_MODEL_ALLOWLIST 逗号分隔的允许模型;配置中出现的模型必须命中,
                       否则启动即失败(不会等每轮 ingest 写库后才在 run 上失败)
+  KEEL_REVIEW_TRUSTED_REVIEWERS 外部 PR 审核可信作者名单（逗号分隔；默认空，为空时关闭外部审核返工）
+  KEEL_REVIEW_HMAC_SECRET 外部 PR 审核标记的 HMAC-SHA256 共享密钥（默认空；配置后要求标记带合法 sig）
+  KEEL_REVIEW_MAX_ROUNDS 每个 PR 外部审核返工轮数上限（默认 2）
 
 label 从 repo.issue_label 读取,不提供 --label:每个仓库可以不同。
 timer-worker 负责到期收割,poller 不处理 wall-clock timer。`
@@ -371,6 +375,7 @@ export interface BuildPollerRuntimeOptions {
   readonly model?: string
   readonly modelRouting?: ModelRoutingSettings
   readonly wallClockS?: number
+  readonly reviewRework?: ReviewReworkConfig
   readonly deps?: PollerMainDeps
   readonly now?: () => string
   readonly log?: (line: Record<string, unknown>) => void
@@ -390,6 +395,14 @@ export interface BuiltPollerRuntime {
 export async function buildPollerRuntime(
   options: BuildPollerRuntimeOptions,
 ): Promise<BuiltPollerRuntime> {
+  const reviewRework =
+    options.reviewRework !== undefined
+      ? options.reviewRework
+      : (() => {
+          const parsed = parseReviewReworkConfig(process.env)
+          if (!parsed.ok) throw new Error(parsed.error.detail)
+          return parsed.value
+        })()
   const deps = options.deps ?? {}
   const listRepos = deps.listRepos ?? loadGithubRepos
   const provider = new GitHubProvider(
@@ -415,6 +428,7 @@ export async function buildPollerRuntime(
           repoId: input.repoId,
           ci: options.ci,
           harness: options.harness,
+          reviewRework,
           ...(input.redrive === undefined ? {} : { redrive: true }),
           ...(input.observePrOnly === true && options.ci === 'real' ? { observePrOnly: true } : {}),
           ...(options.model === undefined ? {} : { model: options.model }),
@@ -523,6 +537,12 @@ export async function pollerMain(
     return
   }
   if (wallClock.value !== undefined) warnWallClockOverride('poller', wallClock.value, mode)
+  const reviewRework = parseReviewReworkConfig(process.env)
+  if (!reviewRework.ok) {
+    console.error(`poller: ${reviewRework.error.detail}`)
+    process.exitCode = 1
+    return
+  }
 
   // 单实例约束先于任何数据库读取：第二个 poller 不应该先把 repo 列一遍、
   // 解析一次 token 再退出。拿不到锁是明确的启动失败，不是等待或静默跳过。
@@ -556,6 +576,7 @@ export async function pollerMain(
       ...(model.value === undefined ? {} : { model: model.value }),
       modelRouting: routing,
       ...(wallClock.value === undefined ? {} : { wallClockS: wallClock.value }),
+      reviewRework: reviewRework.value,
       deps,
     })
 

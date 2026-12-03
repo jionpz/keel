@@ -256,7 +256,7 @@ describe('reconcileClosedIssues · 错误隔离', () => {
 })
 
 describe('cancellationApplies · 关闭≠取消的显式守卫', () => {
-  it('只有 S-PR_OPEN 例外，其余非终态关闭即取消', () => {
+  it('只有 S-PR_OPEN / S-REVISING 例外，其余非终态关闭即取消', () => {
     const statuses: TaskStatus[] = [
       'S-NEW',
       'S-PM_ANALYZING',
@@ -268,10 +268,13 @@ describe('cancellationApplies · 关闭≠取消的显式守卫', () => {
       'S-DEVELOPING',
       'S-QA',
       'S-REVIEW',
+      'S-REVISING',
       'S-PR_OPEN',
     ]
     for (const status of statuses) {
-      expect(cancellationApplies(status), status).toBe(status !== 'S-PR_OPEN')
+      expect(cancellationApplies(status), status).toBe(
+        status !== 'S-PR_OPEN' && status !== 'S-REVISING',
+      )
     }
   })
 })

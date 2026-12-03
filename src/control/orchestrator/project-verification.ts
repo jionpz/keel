@@ -188,6 +188,38 @@ export async function runLegacyProjectQa(
   })
 }
 
+export async function verifyLegacyRevisionChecks(
+  input: LegacyVerificationTarget & {
+    readonly runId: string
+    readonly now: () => string
+    readonly timeoutMs: number
+  },
+): Promise<Result<null>> {
+  const target = await legacyVerificationTarget(input)
+  if (!target.ok) return target
+  const checked = await verifyProjectCommit({
+    ...target.value,
+    checks: target.value.checks.filter((check) => check.kind === 'local'),
+    timeoutMs: input.timeoutMs,
+  })
+  if (!checked.ok) return checked
+  if (!coversLocalProjectChecks(target.value.checks, checked.value))
+    return err(makeError('STAGE_GATE_FAILED', '隔离执行器结果未覆盖全部返工本地检查'))
+  const after = await legacyVerificationTarget(input)
+  if (!after.ok || after.value.commit !== target.value.commit)
+    return err(makeError('STALE_EVIDENCE', '返工验证期间工作树绑定已变化'))
+  const failed = checked.value.filter((check) => check.exit_code !== 0)
+  if (failed.length > 0) {
+    return err(
+      makeError(
+        'STAGE_GATE_FAILED',
+        `返工本地验证未通过：${failed.map((check) => `${check.id}(exit=${check.exit_code})`).join(', ')}`,
+      ),
+    )
+  }
+  return ok(null)
+}
+
 export async function verifyLegacyQaCoverage(
   input: LegacyVerificationTarget,
 ): ReturnType<typeof legacyVerificationTarget> {
