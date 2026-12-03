@@ -1371,4 +1371,80 @@ describe('managed 引擎分派', () => {
       openBlockers: 2,
     })
   })
+
+  it.each(['PAUSED', 'DONE'] as const)(
+    '%s 且存在 PR 未合并关闭候选 → 产出的 drive 携带 managed.redrive',
+    async (previousStatus) => {
+      const candidate = {
+        previousWorkflowId: 'wf-prev',
+        previousStatus,
+        prNumber: 5,
+        prUrl: 'https://github.com/acme/managed/pull/5',
+      }
+      const h = harness({
+        listRepos: async () => [REPO_M],
+        listIssues: async () => issueList([listed(12)]),
+        managed: {
+          preflight: async () => ok({ routePackagePath: '/pkg/route.json', scopePaths: ['*'] }),
+          workflowStatus: async () => previousStatus,
+          redriveCandidate: async () => candidate,
+        },
+      })
+
+      const round = await scanOnce(h.deps)
+      expect(round.stats.skipped).toBe(0)
+      expect(round.drives).toHaveLength(1)
+      expect(round.drives[0]?.input.managed?.redrive).toEqual(candidate)
+    },
+  )
+
+  it('PAUSED 但 redriveCandidate 返回 undefined → 跳过且递增 skipped', async () => {
+    const h = harness({
+      listRepos: async () => [REPO_M],
+      listIssues: async () => issueList([listed(12)]),
+      managed: {
+        preflight: async () => ok({ routePackagePath: '/pkg/route.json', scopePaths: ['*'] }),
+        workflowStatus: async () => 'PAUSED',
+        redriveCandidate: async () => undefined,
+      },
+    })
+
+    const round = await pollOnce(h.deps)
+    expect(round.stats.skipped).toBe(1)
+    expect(round.stats.driven).toBe(0)
+    expect(h.runCalls).toEqual([])
+  })
+
+  it('FAILED 状态不调用 redriveCandidate，直接跳过', async () => {
+    const redriveCandidate = vi.fn(async () => undefined)
+    const h = harness({
+      listRepos: async () => [REPO_M],
+      listIssues: async () => issueList([listed(12)]),
+      managed: {
+        preflight: async () => ok({ routePackagePath: '/pkg/route.json', scopePaths: ['*'] }),
+        workflowStatus: async () => 'FAILED',
+        redriveCandidate,
+      },
+    })
+
+    const round = await pollOnce(h.deps)
+    expect(redriveCandidate).not.toHaveBeenCalled()
+    expect(round.stats.skipped).toBe(1)
+    expect(round.stats.driven).toBe(0)
+  })
+
+  it('未提供 redriveCandidate 时，PAUSED 状态直接跳过', async () => {
+    const h = harness({
+      listRepos: async () => [REPO_M],
+      listIssues: async () => issueList([listed(12)]),
+      managed: {
+        preflight: async () => ok({ routePackagePath: '/pkg/route.json', scopePaths: ['*'] }),
+        workflowStatus: async () => 'PAUSED',
+      },
+    })
+
+    const round = await pollOnce(h.deps)
+    expect(round.stats.skipped).toBe(1)
+    expect(round.stats.driven).toBe(0)
+  })
 })

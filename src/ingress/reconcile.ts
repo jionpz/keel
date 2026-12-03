@@ -12,22 +12,25 @@
  * 刻意不做的事：
  *   - **不重新驱动 closed issue 的任务**：`ingestIssue` 的关闭闸门是授权边界，
  *     对账不绕过它；
- *   - **已绑定 PR 的任务由 PR 事实收口**，issue 关闭不触发取消。
+ *   - **已绑定 PR 的任务由 PR 事实收口**，issue 关闭不触发取消；
+ *   - **managed workflow 同样并入本对账循环**，按 `engine` 分派取消入口。
  *
  * 依赖全部可注入，所以对账逻辑可以脱离数据库与 GitHub 单测。
  */
 
 import type { Result } from '../contracts/errors.js'
+import type { ManagedWorkflowStatus } from '../contracts/managed.js'
 import type { TaskStatus } from '../shared/ids.js'
 
 /** 已 ingest、非终态的 GitHub issue 任务 —— 对账输入 */
 export interface IngestedTask {
   readonly taskId: string
-  readonly status: TaskStatus
-  /** `owner/repo#n` —— 与 feedback(source='github') 的唯一键同源 */
+  readonly status: TaskStatus | ManagedWorkflowStatus
+  /** `owner/repo#n` —— 与 feedback(source='github') / managed_workflow.external_issue 同源 */
   readonly externalRef: string
   readonly remoteUrl: string
   readonly hasBoundPr?: boolean
+  readonly engine?: 'legacy' | 'managed'
 }
 
 /** issue 现状。`closed_at` 原样来自 GitHub，缺失时是 null，不本地补时间 */
@@ -82,7 +85,10 @@ const EXTERNAL_REF_NUMBER = /^[^#]+#(\d+)$/
  * 刻意写成白名单式的显式判断，而不是「默认取消、遇到问题再说」：
  * 关闭被误判成取消不可逆（终态 I8），宁可漏取消也不能错取消。
  */
-export function cancellationApplies(status: TaskStatus, hasBoundPr = false): boolean {
+export function cancellationApplies(
+  status: TaskStatus | ManagedWorkflowStatus,
+  hasBoundPr = false,
+): boolean {
   return !hasBoundPr && status !== 'S-PR_OPEN' && status !== 'S-REVISING'
 }
 
@@ -116,6 +122,7 @@ export async function reconcileClosedIssues(
       deps.log({
         ts: deps.now(),
         event: 'reconcile_skipped',
+        engine: task.engine ?? 'legacy',
         ref: task.externalRef,
         task: task.taskId,
         status: task.status,
@@ -182,6 +189,7 @@ export async function reconcileClosedIssues(
     deps.log({
       ts: deps.now(),
       event: 'reconcile_cancelled',
+      engine: task.engine ?? 'legacy',
       ref: task.externalRef,
       task: task.taskId,
       from: task.status,
