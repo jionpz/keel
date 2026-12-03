@@ -22,7 +22,7 @@ createdb "$DB"
 pnpm run db:migrate
 ```
 
-`createdb` 只创建新库；同名库已存在时换一个 `keel_jt01_console_*` 名称，不要重建或清空旧库。迁移读 `DATABASE_URL`，控制台与 fixture 读 `KEEL_DATABASE_URL`。
+`createdb` 只创建新库；同名库已存在时换一个 `keel_jt01_console_*` 名称，不要重建或清空旧库。迁移、控制台与 fixture 均优先读取 `KEEL_DATABASE_URL`。
 
 ## 创建样本
 

@@ -34,10 +34,13 @@ const SOURCE: NodeJS.ProcessEnv = {
   XDG_CONFIG_HOME: '/Users/operator/.config',
   SSH_AUTH_SOCK: '/tmp/ssh-agent.sock',
   GIT_ASKPASS: '/usr/local/bin/gh',
+  KEEL_DATABASE_URL: 'postgres://localhost/keel_dev',
+  DATABASE_URL: 'postgres://localhost/keel_dev',
+  PGPASSWORD: 'sentinel-pg-password',
 }
 
 describe('buildExecutorEnv', () => {
-  it('只保留 allowlist 与显式注入的 HOME、TMPDIR，不继承凭据或宿主会话变量', () => {
+  it('只保留 allowlist 与显式注入的 HOME、TMPDIR，不继承凭据、数据库连接串或宿主会话变量', () => {
     const env = buildExecutorEnv(SOURCE, {
       home: '/tmp/executor-home',
       tmpdir: '/tmp',
@@ -56,6 +59,9 @@ describe('buildExecutorEnv', () => {
     })
     expect(env.GH_TOKEN).toBeUndefined()
     expect(env.CLAUDE_CODE_SESSION_ID).toBeUndefined()
+    expect(env.KEEL_DATABASE_URL).toBeUndefined()
+    expect(env.DATABASE_URL).toBeUndefined()
+    expect(env.PGPASSWORD).toBeUndefined()
   })
 
   it('未显式提供 HOME 与 TMPDIR 时拒绝构造 PATH-only 环境', () => {
