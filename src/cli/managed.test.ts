@@ -80,9 +80,17 @@ async function expectRejected(argv: readonly string[], message?: string): Promis
 }
 
 async function seedReadyTask(): Promise<{ taskId: string; root: string; packagePath: string }> {
-  const root = await mkdtemp(join(tmpdir(), 'keel-managed-cli-'))
+  const base = await mkdtemp(join(tmpdir(), 'keel-managed-cli-'))
+  const root = join(base, 'repo')
+  await mkdir(root, { recursive: true })
+  await git(root, 'init', '-b', 'main')
+  await git(root, 'config', 'user.name', 'Keel Test')
+  await git(root, 'config', 'user.email', 'keel@example.test')
+  await git(root, 'config', 'commit.gpgsign', 'false')
   await writeFile(join(root, 'README.md'), '项目事实：源码只读。', 'utf8')
-  const packagePath = join(root, 'workflow.json')
+  await git(root, 'add', 'README.md')
+  await git(root, 'commit', '-m', 'init')
+  const packagePath = join(base, 'workflow.json')
   await writeFile(packagePath, JSON.stringify(WORKFLOW), 'utf8')
   const repoId = randomUUID()
   await asOwner((c) =>
@@ -106,7 +114,7 @@ async function seedReadyTask(): Promise<{ taskId: string; root: string; packageP
   const taskId = String(output.mock.calls[0]?.[0] ?? '')
   output.mockRestore()
   expect(taskId).toMatch(/^[0-9a-f-]{36}$/i)
-  return { taskId, root, packagePath }
+  return { taskId, root: base, packagePath }
 }
 
 describe('managed CLI · 参数拒绝', () => {
@@ -364,7 +372,7 @@ describe('managed CLI · workflow 接线', () => {
   })
 })
 
-describe.skipIf(process.platform !== 'linux')('managed worker · harness 预检早于认领', () => {
+describe('managed worker · harness 预检早于认领', () => {
   it('坏 harness 或缺少 omp 时 READY 任务保持未认领', async () => {
     await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
     const { taskId, root } = await seedReadyTask()
@@ -388,8 +396,8 @@ describe.skipIf(process.platform !== 'linux')('managed worker · harness 预检�
   })
 })
 
-describe.runIf(process.platform !== 'linux')('managed CLI · 非 Linux 能力门', () => {
-  it('investigate 明确报告缺少 Linux 文件读取能力', async () => {
+describe('managed CLI · Git 仓库门禁', () => {
+  it('investigate 明确拒绝非 Git 目录', async () => {
     await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
     const root = await mkdtemp(join(tmpdir(), 'keel-managed-cli-'))
     try {
@@ -405,7 +413,7 @@ describe.runIf(process.platform !== 'linux')('managed CLI · 非 Linux 能力门
       )
       await expectRejected(
         ['investigate', '--repo', repoId, '--question', '说明项目约束', '--package', packagePath],
-        '/proc/self/fd',
+        'git',
       )
     } finally {
       await rm(root, { recursive: true, force: true })

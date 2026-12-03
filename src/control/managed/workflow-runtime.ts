@@ -16,7 +16,7 @@ import type {
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type { Context, ContextSection } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
-import { indexManagedWorkspace } from '../../fact/managed-files.js'
+import { indexCommittedFiles } from '../../fact/git-snapshot.js'
 import type {
   JstackRoutePackage,
   JstackRoutePlan,
@@ -318,7 +318,7 @@ async function buildPlanContext(
   routePackage: JstackRoutePackage,
   repoPath: string,
 ): Promise<Context> {
-  const indexed = await indexManagedWorkspace(repoPath)
+  const indexed = await indexCommittedFiles(repoPath, workflow.baseline_commit)
   const files = indexed.ok ? indexed.value.slice(0, 2000) : []
   const snapshot = JSON.stringify({
     request: workflow.request,

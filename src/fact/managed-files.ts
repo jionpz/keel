@@ -4,34 +4,15 @@ import type { FileHandle } from 'node:fs/promises'
 import { access, open, readdir } from 'node:fs/promises'
 import path from 'node:path'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
+import { type FileObservation, safePath, safeSegment } from './git-snapshot.js'
 
-export interface FileObservation {
-  readonly path: string
-  readonly digest: string
-  readonly content: string
-}
+export type { FileObservation }
 
 const MAX_FILE = 64 * 1024
 const MAX_TOTAL = 256 * 1024
 const MAX_FILES = 1000
-const excluded = new Set(['node_modules', 'dist', 'coverage'])
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
 const fileFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
-
-function safeSegment(segment: string): boolean {
-  const lower = segment.toLowerCase()
-  return (
-    segment !== '' &&
-    !segment.startsWith('.') &&
-    !excluded.has(lower) &&
-    !/^(?:env(?:\.|$)|credentials?(?:\.|$)|secrets?(?:\.|$))/.test(lower) &&
-    !/\.(?:pem|key)$/.test(lower)
-  )
-}
-
-function safePath(value: string): boolean {
-  return !value.startsWith('/') && !value.includes('\\') && value.split('/').every(safeSegment)
-}
 
 function childPath(parent: FileHandle, name: string): string {
   return `/proc/self/fd/${parent.fd}/${name}`

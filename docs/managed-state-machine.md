@@ -160,7 +160,8 @@ action 成功只使 ticket 进入 `PR_OPENED`；check gateway 才能推进
 JT-01 调查仍有独立的 `managed_task` 与 `managed_question`：
 
 - task 为 `READY`、`RUNNING`、`WAITING_TIANWEN`、`WAITING_HUMAN`、`DONE`、
-  `FAILED`、`CANCELLED`，phase 为 `investigate` / `tianwen`。
+  `FAILED`、`CANCELLED`，phase 为 `investigate` / `tianwen`；调查读取锚定
+  `managed_task.baseline_commit` 的 Git 快照。
 - question 为 `OPEN`、`WAITING_HUMAN`、`RESOLVED`，由 `runtime.ts` / `store.ts`
   推进；调查 `DONE` 只表示报告完成，不代表 ticket 代码已交付。
 - 调查决策只走 DecisionRequest 台账；缺台账的旧天问结算明确失败

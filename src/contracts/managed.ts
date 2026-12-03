@@ -39,6 +39,7 @@ export interface ManagedTask {
   readonly repo_id: string
   readonly package_digest: string
   readonly workspace_path: string
+  readonly baseline_commit: string | null
   readonly question: string
   readonly file_index: readonly string[]
   readonly observations: readonly ManagedObservation[]

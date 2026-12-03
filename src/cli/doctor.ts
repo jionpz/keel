@@ -117,7 +117,7 @@ const SPECS: readonly HarnessSpec[] = [
     evidence:
       'JT-01 Linux 原生 OMP 真实模型烟测、SIGKILL 恢复与工具负例；见 #86 与 implementation.md。',
     limits: [
-      'managed 受控文件读取只在 Linux /proc/self/fd 下启用。',
+      'managed 受控读取基于 Git 对象快照；调查绑定源必须是本地 Git 仓库。',
       '模型凭据只能由适配器能力与本地配置间接判断，doctor 不读取 token。',
     ],
   },
@@ -391,13 +391,10 @@ export async function collectDoctorReport(
   }
   const githubToken = await (deps.githubToken ?? resolveGitHubToken)('github.com')
   const platform = deps.platform ?? process.platform
-  const managedRead =
-    platform === 'linux'
-      ? { supported: true, detail: 'Linux /proc/self/fd 受控读取可用' }
-      : {
-          supported: false,
-          detail: `managed 受控读取需要 Linux /proc/self/fd；当前 ${platform}`,
-        }
+  const git = run('git', ['--version']).ok
+  const managedRead = git
+    ? { supported: true, detail: 'Git 对象快照受控读取可用' }
+    : { supported: false, detail: '缺少 git，无法进行受控快照读取' }
   const managedWrite = managedWriteReadiness(platform, run)
   const blockers: string[] = []
   const warnings: string[] = []
@@ -417,12 +414,8 @@ export async function collectDoctorReport(
   if (scope === 'full' && !managedRead.supported)
     blockers.push(`managed_read：${managedRead.detail}`)
   if (!managedWrite.supported) blockers.push(`managed_write：${managedWrite.detail}`)
-  if (platform !== 'linux')
-    warnings.push(
-      scope === 'full'
-        ? '调查读取只支持 Linux，写沙箱只支持 macOS；当前没有完整范围就绪的平台。'
-        : 'ticket 范围不覆盖 Linux-only 调查读取；调查能力仍报告不支持。',
-    )
+  if (platform !== 'darwin')
+    warnings.push('写沙箱目前只支持 macOS sandbox-exec；当前平台无法执行 managed 写阶段。')
   if (githubToken === undefined) blockers.push('GitHub 凭据不可用，ingress 与 PR 网关会阻断')
   if (selected.credentials.status === 'unknown')
     warnings.push(`选定 Harness 凭据未验证：${selected.credentials.method}`)
@@ -430,7 +423,6 @@ export async function collectDoctorReport(
     warnings.push('Claude Code 只有确定性契约证据，不应在支持矩阵标为生产已验证。')
   if (selected.id === 'pi') warnings.push('Pi 兼容烟测不等同原生 Pi managed 写执行验收。')
   if (run('pg_dump', ['--version']).ok === false) blockers.push('缺少 pg_dump，无法执行一致性备份')
-  const git = run('git', ['--version']).ok
   if (!git) blockers.push('缺少 git，无法执行工作树与 PR 流程')
 
   let trial: TrialEvaluation | null = null
