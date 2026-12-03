@@ -78,7 +78,30 @@ Fact 与 Execution 之间只有两条单向通道：`Context` 下行、`Proposal
 Workflow engine 推荐 v0.1 自研最小状态机（[`ADR-0003`](./docs/adr/0003-workflow-engine.md)，
 Accepted —— 2026-08-26 查证：硬约束已自动化强制，迁移路径确证）。
 
-## 本地部署
+## 一键安装
+
+前置：Node 24+（见 `.nvmrc`）、PostgreSQL 16（运行时需要数据库连接）。无需提前安装 `pnpm` 或源码克隆。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jionpz/keel/main/install.sh | sh
+```
+
+可选环境变量：
+
+- `KEEL_VERSION=v0.1.0`：安装指定 Release 版本（默认 `latest`）
+- `KEEL_INSTALL_DIR=~/.local/share/keel`：安装目录
+- `KEEL_BIN_DIR=~/.local/bin`：可执行入口（`keel`、`keel-migrate`）安装目录
+
+安装后可直接运行：
+
+```bash
+keel --version
+keel --help
+keel doctor --scope ticket
+DATABASE_URL=postgres://localhost/keel_dev keel-migrate
+```
+
+## 本地部署（源码开发）
 
 前置：Node 24（见 `.nvmrc`）、pnpm 10、PostgreSQL 16。
 
