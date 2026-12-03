@@ -1,7 +1,15 @@
 import { readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
+import type { ManagedWorkflowStatus } from '../contracts/managed.js'
+import type { PullRequestStateGateway } from '../contracts/pull-request-state.js'
+import { observeBoundPullRequest } from '../control/managed/check-reconcile.js'
+import { listCheckEvidence, type ManagedCheckTargetRecord } from '../control/managed/check-store.js'
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
+import {
+  cancelManagedWorkflow,
+  releaseDoneWorkflowIssueClaims,
+} from '../control/managed/workflow-control.js'
 import { createManagedWorkflow } from '../control/managed/workflow-runtime.js'
 import { findLegacyIssueConflict } from '../control/managed/workflow-store.js'
 import { asRole } from '../fact/db.js'
@@ -9,10 +17,12 @@ import type { IssueInfo } from '../fact/github-provider.js'
 import { resolveKeelHome } from '../fact/project-root.js'
 import type {
   ManagedIngressConfig,
+  ManagedRedriveCandidate,
   PollIssueInput,
   PollIssueOutcome,
   RepoRow,
 } from '../ingress/poller.js'
+import type { CancelOutcome, IngestedTask, IssueState } from '../ingress/reconcile.js'
 
 const MAX_ROUTE_PACKAGE_BYTES = 2 * 1024 * 1024
 const MAX_REQUEST_CHARS = 16000
@@ -120,14 +130,161 @@ export async function findManagedIssueWorkflowStatus(
 }
 
 /**
+ * 列出需要参与 issue 关闭对账的非终态 managed workflow。
+ *
+ * 已绑定 PR（当前已有 `managed_check_target`）会在 `reconcileClosedIssues` 中由
+ * `hasBoundPr` 放行跳过，交由 PR 合并/关闭事实收口。
+ */
+export async function loadIngestedManagedWorkflows(): Promise<readonly IngestedTask[]> {
+  return asRole('keel_control', async (c) => {
+    const r = await c.query<{
+      id: string
+      status: ManagedWorkflowStatus
+      external_issue: string
+      remote_url: string
+      has_bound_pr: boolean
+    }>(
+      `SELECT w.id, w.status, w.external_issue, r.remote_url,
+              EXISTS (
+                SELECT 1 FROM managed_check_target t
+                JOIN managed_workflow_node n ON n.ticket_task_id = t.task_id
+                WHERE n.workflow_id = w.id
+              ) AS has_bound_pr
+       FROM managed_workflow w
+       JOIN repo r ON r.id = w.repo_id
+       WHERE r.provider = 'github'
+         AND w.external_issue ~ '^[^#]+#[1-9][0-9]*$'
+         AND w.status NOT IN ('DONE', 'FAILED', 'CANCELLED')
+       ORDER BY w.created_at, w.id`,
+    )
+    return r.rows.map((row) => ({
+      taskId: row.id,
+      status: row.status,
+      externalRef: row.external_issue,
+      remoteUrl: row.remote_url,
+      hasBoundPr: row.has_bound_pr,
+      engine: 'managed' as const,
+    }))
+  })
+}
+
+/** 对外部已关闭且未绑定 PR 的 managed workflow 执行安全取消，冲突时交由下轮重试。 */
+export async function cancelManagedIssueWorkflow(
+  task: IngestedTask,
+  issue: IssueState,
+  now: string,
+): Promise<Result<CancelOutcome>> {
+  const row = await asRole('keel_control', (c) =>
+    c.query<{ current_graph_version: number }>(
+      'SELECT current_graph_version FROM managed_workflow WHERE id=$1',
+      [task.taskId],
+    ),
+  )
+  const gv = row.rows[0]?.current_graph_version
+  if (gv === undefined) {
+    return err(makeError('NOT_FOUND', '找不到 managed workflow'))
+  }
+  const cancelled = await cancelManagedWorkflow(
+    task.taskId,
+    gv,
+    `GitHub issue 已关闭（closed_at=${issue.closedAt ?? 'unknown'}）`,
+    now,
+  )
+  if (!cancelled.ok) {
+    if (cancelled.error.kind === 'CONFLICT') {
+      return ok({ advanced: false, transitionId: null, reason: cancelled.error.detail })
+    }
+    return cancelled
+  }
+  return ok({ advanced: true, transitionId: 'ManagedWorkflowCancelled', reason: null })
+}
+
+/**
+ * 判断同一 issue 的最新 workflow 是否满足「绑定 PR 未合并即被关闭」的重驱动条件。
+ *
+ * 仅针对 `PAUSED` 与 `DONE`，要求图中所有已绑定 PR 均实测为 `CLOSED_UNMERGED`（且至少 1 个）；
+ * 任一 PR 仍 `OPEN`、`MERGED` 或观测失败，均不重驱动。
+ */
+export async function findManagedRedriveCandidate(
+  repoId: string,
+  externalRef: string,
+  deps: {
+    readonly gateway: PullRequestStateGateway
+    readonly listBoundTargets?: (
+      workflowId: string,
+      graphVersion: number,
+    ) => Promise<readonly ManagedCheckTargetRecord[]>
+  },
+): Promise<ManagedRedriveCandidate | undefined> {
+  const wf = await asRole('keel_control', async (c) => {
+    const r = await c.query<{
+      id: string
+      status: ManagedWorkflowStatus
+      current_graph_version: number
+    }>(
+      `SELECT id, status, current_graph_version
+       FROM managed_workflow
+       WHERE repo_id=$1 AND external_issue=$2
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
+      [repoId, externalRef],
+    )
+    return r.rows[0]
+  })
+  if (wf === undefined || (wf.status !== 'PAUSED' && wf.status !== 'DONE')) {
+    return undefined
+  }
+
+  const listTargets =
+    deps.listBoundTargets ??
+    (async (workflowId, graphVersion) => {
+      const nodes = await asRole('keel_control', (c) =>
+        c.query<{ ticket_task_id: string }>(
+          `SELECT ticket_task_id FROM managed_workflow_node
+           WHERE workflow_id=$1 AND graph_version=$2 AND ticket_task_id IS NOT NULL
+           ORDER BY node_key`,
+          [workflowId, graphVersion],
+        ),
+      )
+      const out: ManagedCheckTargetRecord[] = []
+      for (const row of nodes.rows) {
+        for (const view of await listCheckEvidence({ taskId: row.ticket_task_id })) {
+          out.push(view.target)
+        }
+      }
+      return out
+    })
+
+  const targets = await listTargets(wf.id, wf.current_graph_version)
+  const first = targets[0]
+  if (first === undefined) return undefined
+
+  for (const target of targets) {
+    const observed = await observeBoundPullRequest(target, deps.gateway)
+    if (!observed.ok || observed.value.disposition !== 'CLOSED_UNMERGED') {
+      return undefined
+    }
+  }
+
+  return {
+    previousWorkflowId: wf.id,
+    previousStatus: wf.status,
+    prNumber: first.pr_number,
+    prUrl: first.pr_url,
+  }
+}
+
+/**
  * 从 GitHub 读取 issue 详情并在受控镜像基线上创建 `remote_mirror` managed workflow。
  *
+ * 若携带重驱动上下文，会先安全释放前序 workflow 的占用（`PAUSED` 取消 / `DONE` 释放 claim）；
  * 并发冲突或被 legacy 引擎占用（`CONFLICT`）视为已认领，`created: false` 返回而不触发 `issue_error`。
  */
 export async function runManagedIssue(
   input: PollIssueInput,
   deps: {
     getIssue(remoteUrl: string, n: number): Promise<Result<IssueInfo>>
+    readonly now?: () => string
   },
 ): Promise<Result<PollIssueOutcome>> {
   const m = input.managed
@@ -139,7 +296,50 @@ export async function runManagedIssue(
   if (!issue.ok) return issue
   if (issue.value.state === 'closed') return ok({ created: false })
 
-  const rawRequest = `GitHub issue ${m.externalRef}：${issue.value.title}\n\n${issue.value.body}\n\n来源：${input.issueUrl}`
+  let redriveNote: string | undefined
+  if (m.redrive !== undefined) {
+    const redrive = m.redrive
+    const now = (deps.now ?? (() => new Date().toISOString()))()
+    const releaseReason = `PR #${redrive.prNumber} 未合并关闭，重驱动新 workflow`
+    if (redrive.previousStatus === 'PAUSED') {
+      const gvRow = await asRole('keel_control', (c) =>
+        c.query<{ current_graph_version: number }>(
+          'SELECT current_graph_version FROM managed_workflow WHERE id=$1',
+          [redrive.previousWorkflowId],
+        ),
+      )
+      const gv = gvRow.rows[0]?.current_graph_version
+      if (gv === undefined) {
+        return err(makeError('NOT_FOUND', '找不到待重驱动的前序 managed workflow'))
+      }
+      const cancelled = await cancelManagedWorkflow(
+        redrive.previousWorkflowId,
+        gv,
+        releaseReason,
+        now,
+        { allowSucceededActions: true },
+      )
+      if (!cancelled.ok) {
+        if (cancelled.error.kind === 'CONFLICT') return ok({ created: false })
+        return cancelled
+      }
+    } else {
+      const released = await releaseDoneWorkflowIssueClaims(
+        redrive.previousWorkflowId,
+        releaseReason,
+        now,
+      )
+      if (!released.ok) {
+        if (released.error.kind === 'CONFLICT') return ok({ created: false })
+        return released
+      }
+    }
+    redriveNote = `前序 workflow ${redrive.previousWorkflowId} 的 PR #${redrive.prNumber}（${redrive.prUrl}）已关闭且未合并，本次为重驱动。`
+  }
+
+  const bodyBlock =
+    redriveNote === undefined ? issue.value.body : `${redriveNote}\n\n${issue.value.body}`
+  const rawRequest = `GitHub issue ${m.externalRef}：${issue.value.title}\n\n${bodyBlock}\n\n来源：${input.issueUrl}`
   const request = Array.from(rawRequest).slice(0, MAX_REQUEST_CHARS).join('')
 
   const created = await createManagedWorkflow(input.repoId, m.routePackagePath, request, {

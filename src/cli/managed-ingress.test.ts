@@ -6,12 +6,18 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ok } from '../contracts/errors.js'
+import type { PullRequestStateGateway } from '../contracts/pull-request-state.js'
+import type { ManagedCheckTargetRecord } from '../control/managed/check-store.js'
 import { fixtureRoutePackage } from '../control/managed/route-test-utils.js'
+import { cancelManagedWorkflow } from '../control/managed/workflow-control.js'
 import { asOwner, asRole, closePool } from '../fact/db.js'
 import type { IssueInfo } from '../fact/github-provider.js'
 import type { RepoRow } from '../ingress/poller.js'
 import {
+  cancelManagedIssueWorkflow,
   findManagedIssueWorkflowStatus,
+  findManagedRedriveCandidate,
+  loadIngestedManagedWorkflows,
   managedIngressPreflight,
   runManagedIssue,
 } from './managed-ingress.js'
@@ -279,6 +285,263 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       local_path: f.localRepo,
       route_package_path: f.routePkg,
       default_scope_paths: ['src', 'docs'],
+    })
+  })
+
+  describe('关闭对账与 PR 未合并重驱动', () => {
+    function openIssue(number = 7): IssueInfo {
+      return {
+        number,
+        title: `issue-${number}`,
+        body: '修复示例问题',
+        labels: ['keel'],
+        state: 'open',
+        isPullRequest: false,
+        closedAt: null,
+        openBlockers: null,
+      }
+    }
+
+    function issueInput(f: Awaited<ReturnType<typeof seedFixture>>, number = 7) {
+      return {
+        issueUrl: `https://github.com/acme/demo/issues/${number}`,
+        repoId: f.repoId,
+        label: 'keel',
+        managed: {
+          externalRef: `acme/demo#${number}`,
+          issueNumber: number,
+          remoteUrl: f.row.remote_url,
+          routePackagePath: f.routePkg,
+          scopePaths: ['src'],
+        },
+      }
+    }
+
+    it('loadIngestedManagedWorkflows 列出活跃 workflow，取消后不再列出', async () => {
+      const f = await seedFixture()
+      expect(
+        await runManagedIssue(issueInput(f), { getIssue: async () => ok(openIssue()) }),
+      ).toEqual(ok({ created: true }))
+
+      const list = await loadIngestedManagedWorkflows()
+      expect(list).toHaveLength(1)
+      expect(list[0]).toMatchObject({
+        externalRef: 'acme/demo#7',
+        status: 'ROUTING',
+        hasBoundPr: false,
+        engine: 'managed',
+      })
+
+      const wfId = list[0]?.taskId ?? ''
+      await cancelManagedWorkflow(wfId, 0, 'test cancel', new Date().toISOString())
+      expect(await loadIngestedManagedWorkflows()).toEqual([])
+    })
+
+    it('cancelManagedIssueWorkflow 安全取消 ROUTING workflow 并释放 claim', async () => {
+      const f = await seedFixture()
+      await runManagedIssue(issueInput(f), { getIssue: async () => ok(openIssue()) })
+      const [task] = await loadIngestedManagedWorkflows()
+      expect(task).toBeDefined()
+      if (task === undefined) return
+
+      const res = await cancelManagedIssueWorkflow(
+        task,
+        { state: 'closed', closedAt: '2026-12-03T12:00:00Z' },
+        new Date().toISOString(),
+      )
+      expect(res).toEqual(
+        ok({ advanced: true, transitionId: 'ManagedWorkflowCancelled', reason: null }),
+      )
+
+      const wf = await asRole('keel_control', (c) =>
+        c.query<{ status: string }>('SELECT status FROM managed_workflow WHERE id=$1', [
+          task.taskId,
+        ]),
+      )
+      expect(wf.rows[0]?.status).toBe('CANCELLED')
+      const claims = await asRole('keel_control', (c) =>
+        c.query(`SELECT id FROM managed_issue_claim WHERE status='ACTIVE'`),
+      )
+      expect(claims.rowCount).toBe(0)
+      expect(await findManagedIssueWorkflowStatus(f.repoId, 'acme/demo#7')).toBe('CANCELLED')
+    })
+
+    it('findManagedRedriveCandidate 按 workflow 状态、bound targets 与 PR 状态正确判定', async () => {
+      const f = await seedFixture()
+      await runManagedIssue(issueInput(f), { getIssue: async () => ok(openIssue()) })
+      const [wfRow] = (
+        await asRole('keel_control', (c) =>
+          c.query<{ id: string }>('SELECT id FROM managed_workflow WHERE repo_id=$1', [f.repoId]),
+        )
+      ).rows
+      const wfId = wfRow?.id ?? ''
+      const fakeTarget: ManagedCheckTargetRecord = {
+        id: randomUUID(),
+        action_intent_id: randomUUID(),
+        permit_id: randomUUID(),
+        task_id: randomUUID(),
+        project_id: f.repoId,
+        repo_id: f.repoId,
+        remote_url: f.row.remote_url,
+        pr_number: 5,
+        pr_url: 'https://github.com/acme/demo/pull/5',
+        head_branch: 'ai/wf-5',
+        base_branch: 'main',
+        head_sha: 'a'.repeat(40),
+      } as never
+
+      const gatewayWith = (state: 'open' | 'closed', merged: boolean): PullRequestStateGateway => ({
+        getPullRequest: async () =>
+          ok({
+            number: 5,
+            url: 'https://github.com/acme/demo/pull/5',
+            state,
+            merged,
+            mergedAt: null,
+            mergeSha: null,
+            closedAt: state === 'closed' ? '2026-12-03T13:00:00Z' : null,
+            headSha: 'a'.repeat(40),
+            headBranch: 'ai/wf-5',
+            baseBranch: 'main',
+          }),
+      })
+
+      await asOwner((c) =>
+        c.query("UPDATE managed_workflow SET status='PAUSED' WHERE id=$1", [wfId]),
+      )
+      expect(
+        await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+          gateway: gatewayWith('closed', false),
+          listBoundTargets: async () => [fakeTarget],
+        }),
+      ).toEqual({
+        previousWorkflowId: wfId,
+        previousStatus: 'PAUSED',
+        prNumber: 5,
+        prUrl: 'https://github.com/acme/demo/pull/5',
+      })
+
+      expect(
+        await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+          gateway: gatewayWith('open', false),
+          listBoundTargets: async () => [fakeTarget],
+        }),
+      ).toBeUndefined()
+
+      expect(
+        await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+          gateway: gatewayWith('closed', false),
+          listBoundTargets: async () => [],
+        }),
+      ).toBeUndefined()
+
+      await asOwner((c) =>
+        c.query("UPDATE managed_workflow SET status='FAILED' WHERE id=$1", [wfId]),
+      )
+      expect(
+        await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+          gateway: gatewayWith('closed', false),
+          listBoundTargets: async () => [fakeTarget],
+        }),
+      ).toBeUndefined()
+    })
+
+    it('从 PAUSED 重驱动：取消旧 workflow，新建带 PR #5 上下文的 ROUTING workflow', async () => {
+      const f = await seedFixture()
+      await runManagedIssue(issueInput(f), { getIssue: async () => ok(openIssue()) })
+      const [firstWf] = (
+        await asRole('keel_control', (c) =>
+          c.query<{ id: string }>('SELECT id FROM managed_workflow WHERE repo_id=$1', [f.repoId]),
+        )
+      ).rows
+      const firstId = firstWf?.id ?? ''
+      await asOwner((c) =>
+        c.query("UPDATE managed_workflow SET status='PAUSED' WHERE id=$1", [firstId]),
+      )
+
+      const base = issueInput(f)
+      const res = await runManagedIssue(
+        {
+          ...base,
+          managed: {
+            ...base.managed,
+            redrive: {
+              previousWorkflowId: firstId,
+              previousStatus: 'PAUSED',
+              prNumber: 5,
+              prUrl: 'https://github.com/acme/demo/pull/5',
+            },
+          },
+        },
+        { getIssue: async () => ok(openIssue()) },
+      )
+      expect(res).toEqual(ok({ created: true }))
+
+      const rows = (
+        await asRole('keel_control', (c) =>
+          c.query<{ id: string; status: string; request: string }>(
+            'SELECT id, status, request FROM managed_workflow WHERE repo_id=$1 ORDER BY created_at ASC',
+            [f.repoId],
+          ),
+        )
+      ).rows
+      expect(rows).toHaveLength(2)
+      expect(rows[0]).toMatchObject({ id: firstId, status: 'CANCELLED' })
+      expect(rows[1]?.status).toBe('ROUTING')
+      expect(rows[1]?.request).toContain('PR #5')
+      expect(await findManagedIssueWorkflowStatus(f.repoId, 'acme/demo#7')).toBe('ROUTING')
+    })
+
+    it('从 DONE 重驱动：保持旧行 DONE 不变，释放旧 claim 并新建 ROUTING workflow', async () => {
+      const f = await seedFixture()
+      await runManagedIssue(issueInput(f), { getIssue: async () => ok(openIssue()) })
+      const [firstWf] = (
+        await asRole('keel_control', (c) =>
+          c.query<{ id: string }>('SELECT id FROM managed_workflow WHERE repo_id=$1', [f.repoId]),
+        )
+      ).rows
+      const firstId = firstWf?.id ?? ''
+      await asOwner((c) =>
+        c.query("UPDATE managed_workflow SET status='DONE' WHERE id=$1", [firstId]),
+      )
+
+      const base = issueInput(f)
+      const res = await runManagedIssue(
+        {
+          ...base,
+          managed: {
+            ...base.managed,
+            redrive: {
+              previousWorkflowId: firstId,
+              previousStatus: 'DONE',
+              prNumber: 5,
+              prUrl: 'https://github.com/acme/demo/pull/5',
+            },
+          },
+        },
+        { getIssue: async () => ok(openIssue()) },
+      )
+      expect(res).toEqual(ok({ created: true }))
+
+      const rows = (
+        await asRole('keel_control', (c) =>
+          c.query<{ id: string; status: string }>(
+            'SELECT id, status FROM managed_workflow WHERE repo_id=$1 ORDER BY created_at ASC',
+            [f.repoId],
+          ),
+        )
+      ).rows
+      expect(rows).toHaveLength(2)
+      expect(rows[0]).toMatchObject({ id: firstId, status: 'DONE' })
+      expect(rows[1]?.status).toBe('ROUTING')
+
+      const oldActiveClaims = await asRole('keel_control', (c) =>
+        c.query(
+          "SELECT id FROM managed_issue_claim WHERE owner_kind='managed_workflow' AND owner_id=$1 AND status='ACTIVE'",
+          [firstId],
+        ),
+      )
+      expect(oldActiveClaims.rowCount).toBe(0)
     })
   })
 })

@@ -23,6 +23,7 @@ import {
   createSafeDetail,
   DEFAULT_INTERVAL_MS,
   type ManagedIngressConfig,
+  type ManagedRedriveCandidate,
   type PollerDeps,
   type PollerSignalSource,
   type PollIssueInput,
@@ -39,7 +40,10 @@ import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/revi
 import { parseArgs } from './argv.js'
 import { isBlockedByDependenciesError } from './ingest-issue.js'
 import {
+  cancelManagedIssueWorkflow,
   findManagedIssueWorkflowStatus,
+  findManagedRedriveCandidate,
+  loadIngestedManagedWorkflows,
   managedIngressPreflight,
   runManagedIssue,
 } from './managed-ingress.js'
@@ -265,6 +269,10 @@ export interface PollerMainDeps {
     repoId: string,
     externalRef: string,
   ) => Promise<string | undefined>
+  readonly managedRedriveCandidate?: (
+    repoId: string,
+    externalRef: string,
+  ) => Promise<ManagedRedriveCandidate | undefined>
   readonly runManagedIssue?: (input: PollIssueInput) => Promise<Result<PollIssueOutcome>>
   readonly listPrOpenTasks?: () => Promise<readonly PrOpenTask[]>
   readonly redriveCandidate?: (externalRef: string) => Promise<RedriveCandidate | undefined>
@@ -438,6 +446,9 @@ export async function buildPollerRuntime(
     managed: {
       preflight: deps.managedPreflight ?? ((repo) => managedIngressPreflight(repo)),
       workflowStatus: deps.managedWorkflowStatus ?? findManagedIssueWorkflowStatus,
+      redriveCandidate:
+        deps.managedRedriveCandidate ??
+        ((repoId, ref) => findManagedRedriveCandidate(repoId, ref, { gateway: provider })),
     },
     runIssue: async (input) => {
       if (input.managed !== undefined) {
@@ -472,7 +483,12 @@ export async function buildPollerRuntime(
     now,
     log,
     reconcile: {
-      listIngestedTasks: deps.listIngestedTasks ?? loadIngestedGithubTasks,
+      listIngestedTasks:
+        deps.listIngestedTasks ??
+        (async () => [
+          ...(await loadIngestedGithubTasks()),
+          ...(await loadIngestedManagedWorkflows()),
+        ]),
       issueState:
         deps.issueState ??
         (async (remoteUrl, issueNumber) => {
@@ -480,7 +496,12 @@ export async function buildPollerRuntime(
           if (!issue.ok) return issue
           return ok({ state: issue.value.state, closedAt: issue.value.closedAt })
         }),
-      cancelTask: deps.cancelTask ?? cancelClosedIssue,
+      cancelTask:
+        deps.cancelTask ??
+        ((task, issue, now) =>
+          task.engine === 'managed'
+            ? cancelManagedIssueWorkflow(task, issue, now)
+            : cancelClosedIssue(task, issue, now)),
       redactDetail: createSafeDetail(),
       now,
       log,
