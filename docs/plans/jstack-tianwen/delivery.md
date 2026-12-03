@@ -124,7 +124,7 @@ outbox、checks；角色健康与原因码写入 `worker_health`，`service-stat
 - `keel doctor [--harness omp|claude|pi] [--scope full|ticket] [--json]`：
   只读探测 Harness 二进制、版本、capability/tier、凭据可判定性、PostgreSQL schema、
   GitHub 凭据、`git` / `pg_dump`、
-  Linux `/proc/self/fd` managed 读取能力、macOS `sandbox-exec` 写执行能力与试运行
+  Git 对象快照 managed 读取能力（ADR-0016）、macOS `sandbox-exec` 写执行能力与试运行
   门槛；full 同时要求读写，ticket 只要求写执行且不把调查读取伪装成可用。不调用模型、
   不访问 GitHub、不认领队列、不输出 token。
 - `keel trial-start --projects <uuid,uuid> --confirm`、

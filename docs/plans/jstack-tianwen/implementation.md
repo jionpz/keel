@@ -14,7 +14,7 @@
 - `keel doctor [--harness omp|claude|pi] [--scope full|ticket] [--json]`：
   只读探测 Harness 二进制/版本/capability/tier、凭据可判定性、PostgreSQL schema、
   GitHub 凭据、`git`/`pg_dump`、
-  Linux `/proc/self/fd` managed 读取能力、macOS `sandbox-exec` 写执行能力与试运行
+  Git 对象快照 managed 读取能力（ADR-0016）、macOS `sandbox-exec` 写执行能力与试运行
   门槛。`--scope full` 同时要求读写能力，`--scope ticket` 只要求写执行；报告始终
   分开列出两项，不把 ticket 通过写成调查读取可用。不会调用模型、访问 GitHub、
   认领队列，也不会读取或输出 token。
@@ -42,15 +42,15 @@
 
 | Harness | tier | 验证等级 | 当前结论 | 明确限制 |
 |---|---|---|---|---|
-| 原生 OMP | L2 | `native-live` | Linux 原生真实模型、SIGKILL 恢复与工具负例已验 | managed 读取仅 Linux `/proc/self/fd`，写执行沙箱仅 macOS；doctor 不读取 token |
+| 原生 OMP | L2 | `native-live` | Linux 原生真实模型、SIGKILL 恢复与工具负例已验 | managed 读取基于 Git 对象快照（Linux/macOS 均可用，源须为 Git 仓库），写执行沙箱仅 macOS；doctor 不读取 token |
 | Pi | L0 | `compat-live` | 兼容 runner 历史烟测；本轮 macOS ticket 已有真实 PR/CI | 不声明 `CAP-RESUME` / `CAP-STRUCTURED_OUTPUT`；完整原生验收未完成；沙箱能力按平台单独检查 |
 | Claude Code | L2 | `deterministic-only` | adapter 契约/事件解析/spawn 门禁有确定性测试 | 原生 managed 真实 E2E 未验；未声明 `CAP-STRUCTURED_OUTPUT` |
 
-`doctor` 的 `blockers` 才是当前环境的硬阻断。2026-11-11 macOS 本机实测：
-`managed_read` 因无 `/proc/self/fd` 被阻断，`managed_write` 可启动 macOS
-`sandbox-exec`。调查读取只支持 Linux、写沙箱只支持 macOS，当前没有完整范围就绪的
-平台；不能把“换到 Linux”写成完整试运行的充分条件。明确不包含调查的 ticket/workflow
-范围可在 macOS 用 `--scope ticket` 检查，但这不改变任何 Harness 验收等级。
+`doctor` 的 `blockers` 才是当前环境的硬阻断。2026-11-11 macOS 本机实测时 `managed_read`
+曾因无 `/proc/self/fd` 被阻断；2026-12-03 起读取已改为 Git 对象快照（ADR-0016 / #209），
+macOS 上 `keel doctor` 默认 `--scope full` 即可就绪；写沙箱仍只支持 macOS `sandbox-exec`，
+Linux 仍因缺少写沙箱被阻断。明确不包含调查的 ticket/workflow 范围仍可用 `--scope ticket`
+兼容检查，但这不改变任何 Harness 验收等级。
 Pi provider 必须按本地注册模型选择，完整模型 ID 中的 `/` 不一定是 provider 分隔符。
 无论范围，凭据必须可用，且 `doctor.ok` 不替代真实试运行或独立评测。
 
@@ -219,11 +219,10 @@ Executor 环境 allowlist、容器规格与 scope 检查由 JT-02 实现，见
 证据：`.keel/native-tools.A85ly7/evidence.json`。
 macOS 上 managed 读取按能力门拒绝，符合设计，不证明读取功能可用。
 
-## Linux 本机试运行
+## 本机试运行（JT-01 调查读取）
 
-前提：Linux（`/proc/self/fd` 可用）、Node 24、依赖已安装、PostgreSQL 可用；
-OMP/Claude CLI 与推理凭据已配置，凭据不在命令行传入。macOS 不适用本页读取路径，
-不要按下列命令做 Linux 验收。迁移与后续 `worker` / `status` / `answer`
+前提：Linux 或 macOS（`git` 可用；绑定源须为本地 Git 仓库）、Node 24、依赖已安装、PostgreSQL 可用；
+OMP/Claude CLI 与推理凭据已配置，凭据不在命令行传入（注：managed 写执行阶段目前仍需 macOS `sandbox-exec`）。迁移与后续 `worker` / `status` / `answer`
 必须指向同一个专用库。连接串取值顺序是 `KEEL_DATABASE_URL ?? DATABASE_URL ?? 默认库`；
 真正的问题是只在迁移命令前临时赋值不会传给后续命令。已 `export` 的 `DATABASE_URL`
 同样可用；以下示例显式 `export KEEL_DATABASE_URL`。
@@ -252,20 +251,17 @@ pnpm run keel managed answer QUESTION_UUID --text '我的决定'
 pnpm run keel managed status TASK_UUID
 ```
 
-注册本地目录沿用已有 `register-repo --local-path`；没有绑定的 repo 不能创建此类任务。
+注册本地目录沿用已有 `register-repo --local-path`；没有绑定本地 Git 仓库的 repo 不能创建此类任务。
 `managed worker --once` 只推进一次推理，可用于诊断；它不是“直接跑到终态”。
-当前首发仅 Linux（要求 `/proc/self/fd`），单 task 默认最多 12 次模型调用，
+当前 JT-01 调查读取已支持 Linux 与 macOS（Git 对象快照，要求源为 Git 仓库），单 task 默认最多 12 次模型调用，
 每次 90 秒并有清理宽限；上下文和文件读取有硬上限。
 未安装 Harness 时 worker 在认领前退出，任务保留 READY。
 
-进入 JT-07 试运行前，先用同一个专用库执行只读就绪检查。完整范围使用 `--scope full`；
-仅在明确排除 JT-01 调查时，macOS 才使用 `--scope ticket` 检查 ticket/workflow 写执行。
+进入 JT-07 试运行前，先用同一个专用库执行只读就绪检查（默认 `--scope full`；`--scope ticket` 仅作只查写执行的兼容选项）。
 所选范围的阻断项未清零时不要启动试运行：
 
 ```bash
 pnpm run keel doctor --harness omp --scope full
-# 仅 ticket/workflow 范围（macOS）：
-pnpm run keel doctor --harness omp --scope ticket
 pnpm run keel trial-start --projects REPO_UUID_A,REPO_UUID_B --confirm
 pnpm run keel trial-status
 # 连续 7 天、30 个实际代决、5 个完成任务后，owner 抽样复核
@@ -340,6 +336,7 @@ live 备份在隔离库恢复 VERIFIED，六项均通过，两个准确 head 和
   17 条 Linux-only managed 用例全部真实执行。
 - macOS：993 passed / 22 skipped（17 个 Linux-only + 5 个既有 skip）。
 - Linux full check 已通过；macOS 通过只证明非 Linux 能力门拒绝，不证明 managed 读取可用。
+- 注记：2026-12-03 起读取改为 Git 快照，Linux-only 用例已转为全平台，见 ADR-0016 / #209。
 
 ### 当前 PR 本机完整检查（2026-11-10）
 
