@@ -71,7 +71,7 @@ describe('命令分发 · switch 分支与 HELP 清单不得漂移', () => {
   function documentedCommands(): string[] {
     const block = source.match(/^当前工作流:\n([\s\S]*?)\n\n选项:/m)
     expect(block?.[1]).toBeDefined()
-    return [...(block?.[1] ?? '').matchAll(/^  ([a-z][a-z-]*)[ \t]/gm)]
+    return [...(block?.[1] ?? '').matchAll(/^ {2}([a-z][a-z-]*)[ \t]/gm)]
       .map((match) => match[1] as string)
       .sort()
   }

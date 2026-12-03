@@ -111,6 +111,8 @@ export interface IssueInfo {
   /** GitHub 返回的关闭时间；open 时为 null。对账把它写进取消证据，不本地推断 */
   readonly closedAt: string | null
   readonly isPullRequest: boolean
+  /** GitHub 原生未关闭前置依赖数；旧版 GHES 缺失该字段时为 null */
+  readonly openBlockers: number | null
 }
 
 /**
@@ -123,6 +125,8 @@ export interface ListedIssue {
   readonly state: 'open' | 'closed'
   readonly isPullRequest: boolean
   readonly labels: readonly string[]
+  /** GitHub 原生未关闭前置依赖数；字段缺失或测试简写未提供时按无前置处理 */
+  readonly openBlockers?: number | null
 }
 
 export interface IssueList {
@@ -1378,6 +1382,7 @@ export class GitHubProvider
       closed_at?: string | null
       labels?: { name: string }[]
       pull_request?: unknown
+      issue_dependencies_summary?: unknown
     } | null
 
     // 200 但形状不对 = 契约被破坏,不是「没有这个 Issue」。
@@ -1385,6 +1390,9 @@ export class GitHubProvider
     if (raw === null || typeof raw.number !== 'number' || typeof raw.title !== 'string') {
       return err(makeError('PROTOCOL_ERROR', `Issue 响应缺少 number/title:${slug}`))
     }
+
+    const openBlockers = parseOpenBlockers(raw.issue_dependencies_summary)
+    if (!openBlockers.ok) return openBlockers
 
     return ok({
       number: raw.number,
@@ -1394,6 +1402,7 @@ export class GitHubProvider
       state: raw.state === 'closed' ? 'closed' : 'open',
       closedAt: typeof raw.closed_at === 'string' ? raw.closed_at : null,
       isPullRequest: raw.pull_request !== undefined,
+      openBlockers: openBlockers.value,
     })
   }
 }
@@ -1429,17 +1438,34 @@ function parseListedIssue(raw: unknown): Result<ListedIssue> {
     state?: unknown
     labels?: unknown
     pull_request?: unknown
+    issue_dependencies_summary?: unknown
   }
   if (typeof item.number !== 'number' || typeof item.title !== 'string') {
     return err(makeError('PROTOCOL_ERROR', 'Issue 列表元素缺少 number/title'))
   }
+  const openBlockers = parseOpenBlockers(item.issue_dependencies_summary)
+  if (!openBlockers.ok) return openBlockers
   return ok({
     number: item.number,
     title: item.title,
     state: item.state === 'closed' ? 'closed' : 'open',
     isPullRequest: item.pull_request !== undefined,
     labels: labelNames(item.labels),
+    openBlockers: openBlockers.value,
   })
+}
+
+/** 解析 GitHub `issue_dependencies_summary.blocked_by`；字段缺失返回 null，畸形报 PROTOCOL_ERROR */
+function parseOpenBlockers(raw: unknown): Result<number | null> {
+  if (raw === undefined || raw === null) return ok(null)
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return err(makeError('PROTOCOL_ERROR', 'Issue 依赖摘要字段不是对象'))
+  }
+  const blockedBy = (raw as { blocked_by?: unknown }).blocked_by
+  if (typeof blockedBy !== 'number' || !Number.isSafeInteger(blockedBy) || blockedBy < 0) {
+    return err(makeError('PROTOCOL_ERROR', 'Issue 依赖摘要缺少非负整数 blocked_by'))
+  }
+  return ok(blockedBy)
 }
 
 function labelNames(raw: unknown): readonly string[] {

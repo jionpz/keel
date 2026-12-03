@@ -1362,8 +1362,62 @@ describe('getIssue', () => {
       state: 'open',
       closedAt: null,
       isPullRequest: false,
+      openBlockers: null,
     })
   })
+
+  it.each([
+    {
+      name: 'blocked_by > 0',
+      summary: { blocked_by: 2, blocking: 0, total_blocked_by: 4, total_blocking: 0 },
+      expected: 2,
+    },
+    {
+      name: 'blocked_by === 0',
+      summary: { blocked_by: 0, blocking: 1, total_blocked_by: 2, total_blocking: 1 },
+      expected: 0,
+    },
+    { name: '字段缺失', summary: undefined, expected: null },
+  ])('解析 issue_dependencies_summary（$name）', async ({ summary, expected }) => {
+    routes.set(routeKey('GET', '/repos/acme/widget/issues/15'), () => ({
+      status: 200,
+      json: {
+        number: 15,
+        title: 'Blocked issue',
+        body: '',
+        state: 'open',
+        labels: [{ name: 'keel' }],
+        ...(summary === undefined ? {} : { issue_dependencies_summary: summary }),
+      },
+    }))
+
+    const r = await provider().getIssue(REMOTE, 15)
+    expect(r.ok).toBe(true)
+    if (!r.ok) return
+    expect(r.value.openBlockers).toBe(expected)
+  })
+
+  it.each(['invalid', {}, { blocked_by: -1 }, { blocked_by: 1.5 }, { blocked_by: '2' }])(
+    'issue_dependencies_summary 畸形（%j）→ PROTOCOL_ERROR',
+    async (badSummary) => {
+      routes.set(routeKey('GET', '/repos/acme/widget/issues/16'), () => ({
+        status: 200,
+        json: {
+          number: 16,
+          title: 'Malformed summary',
+          body: '',
+          state: 'open',
+          labels: [],
+          issue_dependencies_summary: badSummary,
+        },
+      }))
+
+      const r = await provider().getIssue(REMOTE, 16)
+      expect(r.ok).toBe(false)
+      if (r.ok) return
+      expect(r.error.kind).toBe('PROTOCOL_ERROR')
+    },
+  )
 
   it('closed issue 原样带出 closed_at —— 对账证据不本地编造', async () => {
     routes.set(routeKey('GET', '/repos/acme/widget/issues/8'), () => ({
@@ -1570,8 +1624,43 @@ describe('listOpenIssues —— poller 的扫描入口', () => {
         state: 'open',
         isPullRequest: false,
         labels: ['keel', 'bug'],
+        openBlockers: null,
       },
     ])
+  })
+
+  it('提取列表元素的 issue_dependencies_summary.blocked_by；畸形报 PROTOCOL_ERROR', async () => {
+    routes.set(routeKey('GET', '/repos/acme/widget/issues?'), () => ({
+      status: 200,
+      json: [
+        listed(1, {
+          issue_dependencies_summary: { blocked_by: 3, blocking: 0, total_blocked_by: 3 },
+        }),
+        listed(2, {
+          issue_dependencies_summary: { blocked_by: 0, blocking: 1, total_blocked_by: 1 },
+        }),
+        listed(3),
+      ],
+    }))
+
+    const r = await provider().listOpenIssues(REMOTE, 'keel')
+    expect(r.ok).toBe(true)
+    if (!r.ok) return
+    expect(r.value.issues.map((i) => [i.number, i.openBlockers])).toEqual([
+      [1, 3],
+      [2, 0],
+      [3, null],
+    ])
+
+    for (const bad of ['bad', {}, { blocked_by: -1 }, { blocked_by: '1' }]) {
+      routes.set(routeKey('GET', '/repos/acme/widget/issues?'), () => ({
+        status: 200,
+        json: [listed(4, { issue_dependencies_summary: bad })],
+      }))
+      const malformed = await provider().listOpenIssues(REMOTE, 'keel')
+      expect(malformed.ok).toBe(false)
+      if (!malformed.ok) expect(malformed.error.kind).toBe('PROTOCOL_ERROR')
+    }
   })
 
   it('分页拼接两页，并按 number 丢弃跨页重复', async () => {

@@ -203,6 +203,52 @@ describe('仓库提交配置注册', () => {
 })
 
 describe('首次注册与绑定', () => {
+  it('Issue 依赖检查默认 on，显式更新并在不传参数时保留，非法值零写入', async () => {
+    const url = remote('dependency-check')
+    const checkMode = () =>
+      asOwner(
+        async (client) =>
+          (
+            await client.query<{ issue_dependency_check: string }>(
+              'SELECT issue_dependency_check FROM repo WHERE remote_url=$1',
+              [url],
+            )
+          ).rows[0]?.issue_dependency_check,
+      )
+
+    for (const args of [
+      [url, '--issue-dependency-check'],
+      [url, '--issue-dependency-check', ''],
+      [url, '--issue-dependency-check', 'true'],
+      [url, '--issue-dependency-check', '1'],
+    ]) {
+      const invalid = await run(args)
+      expect(invalid.exitCode).toBe(1)
+      expect(invalid.stderr).toContain('--issue-dependency-check 只接受 on / off')
+    }
+    expect(await repoCount()).toBe(0)
+
+    expect((await run([url])).exitCode).toBeUndefined()
+    expect(await checkMode()).toBe('on')
+
+    const off = await run([url, '--issue-dependency-check', 'off'])
+    expect(off.exitCode).toBeUndefined()
+    expect(off.stdout).toContain('issueDependencyCheck: off')
+    expect(await checkMode()).toBe('off')
+
+    expect((await run([url, '--issue-label', 'ready'])).exitCode).toBeUndefined()
+    expect(await checkMode()).toBe('off')
+
+    const invalidUpdate = await run([url, '--issue-dependency-check', 'true'])
+    expect(invalidUpdate.exitCode).toBe(1)
+    expect(await checkMode()).toBe('off')
+
+    const on = await run([url, '--issue-dependency-check', 'on'])
+    expect(on.exitCode).toBeUndefined()
+    expect(on.stdout).toContain('issueDependencyCheck: on')
+    expect(await checkMode()).toBe('on')
+    expect(await repoCount()).toBe(1)
+  })
   it('Issue 回写默认 off，显式更新并在不传参数时保留，非法值零写入', async () => {
     const url = remote('writeback')
     await run([url])

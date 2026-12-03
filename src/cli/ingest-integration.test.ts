@@ -7,14 +7,14 @@ import { listenTestServer } from '../test-support/http-server.js'
  */
 
 import { createServer, type Server } from 'node:http'
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WorkflowDriver } from '../control/driver/driver.js'
 import { RuleBasedPolicyEngine } from '../control/policy/engine.js'
 import { DEFAULT_RULESET } from '../control/policy/ruleset.js'
 import { asOwner, closePool } from '../fact/db.js'
 import { GitHubProvider } from '../fact/github-provider.js'
-import { ingestIssue } from './ingest-issue.js'
-import { loadIngestedGithubTasks, loadPrOpenGithubTasks } from './poller.js'
+import { ingestIssue, isBlockedByDependenciesError } from './ingest-issue.js'
+import { buildPollerRuntime, loadIngestedGithubTasks, loadPrOpenGithubTasks } from './poller.js'
 import { registerRepoMain } from './register-repo.js'
 
 const NOW = '2026-08-27T12:00:00Z'
@@ -28,6 +28,12 @@ interface IssuePayload {
   state: string
   labels: { name: string }[]
   pull_request?: unknown
+  issue_dependencies_summary?: {
+    blocked_by: number
+    blocking?: number
+    total_blocked_by?: number
+    total_blocking?: number
+  }
 }
 
 const OPEN_LABELED: IssuePayload = {
@@ -61,6 +67,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   await http?.close()
 })
 
@@ -242,5 +249,141 @@ describe('ingest-issue 集成', () => {
     if (!adv.ok || !adv.value.advanced) return
     expect(adv.value.transition_id).toBe('T-002')
     expect(adv.value.to).toBe('S-PM_ANALYZING')
+  })
+
+  it('前置未关闭时拒绝 ingest 且零写库；前置关闭后再 ingest 抓取最新正文建单', async () => {
+    await registerRepoMain([REMOTE])
+    issuePayload = {
+      ...OPEN_LABELED,
+      body: 'stale body while blocked',
+      issue_dependencies_summary: { blocked_by: 2, blocking: 0, total_blocked_by: 2 },
+    }
+
+    const blocked = await ingestIssue({ issueUrl: ISSUE_URL, github: github(), now: NOW })
+    expect(blocked.ok).toBe(false)
+    if (blocked.ok) return
+    expect(blocked.error.kind).toBe('CONFLICT')
+    expect(isBlockedByDependenciesError(blocked.error)).toBe(true)
+    expect(await countRows('feedback')).toBe(0)
+    expect(await countRows('task')).toBe(0)
+
+    issuePayload = {
+      ...OPEN_LABELED,
+      body: 'fresh body after unblocked',
+      issue_dependencies_summary: { blocked_by: 0, blocking: 0, total_blocked_by: 2 },
+    }
+    const unblocked = await ingestIssue({ issueUrl: ISSUE_URL, github: github(), now: NOW })
+    expect(unblocked.ok).toBe(true)
+    if (!unblocked.ok) return
+    expect(unblocked.value.created).toBe(true)
+    const fb = await asOwner((c) =>
+      c.query<{ body: string }>('SELECT body FROM feedback WHERE id = $1', [
+        unblocked.value.feedbackId,
+      ]),
+    )
+    expect(fb.rows[0]?.body).toContain('fresh body after unblocked')
+    expect(await countRows('task')).toBe(1)
+  })
+
+  it('repo --issue-dependency-check off 放行有未关闭前置的 issue；缺失字段时默认放行', async () => {
+    await registerRepoMain([REMOTE, '--issue-dependency-check', 'off'])
+    issuePayload = {
+      ...OPEN_LABELED,
+      issue_dependencies_summary: { blocked_by: 1 },
+    }
+    const offRes = await ingestIssue({ issueUrl: ISSUE_URL, github: github(), now: NOW })
+    expect(offRes.ok).toBe(true)
+    expect(await countRows('task')).toBe(1)
+
+    await asOwner((c) =>
+      c.query(
+        'TRUNCATE artifact, event, task_feedback, run, task, feedback, repo RESTART IDENTITY CASCADE',
+      ),
+    )
+    await registerRepoMain([REMOTE, '--issue-dependency-check', 'on'])
+    issuePayload = { ...OPEN_LABELED }
+    const legacyGhesRes = await ingestIssue({ issueUrl: ISSUE_URL, github: github(), now: NOW })
+    expect(legacyGhesRes.ok).toBe(true)
+    expect(await countRows('task')).toBe(1)
+  })
+
+  it('已建单 issue 即使后续补挂前置仍可幂等重入；pr_closed_unmerged 重驱动受前置阻断且零写 redrive feedback', async () => {
+    await registerRepoMain([REMOTE])
+    const first = await ingestIssue({ issueUrl: ISSUE_URL, github: github(), now: NOW })
+    expect(first.ok).toBe(true)
+    if (!first.ok) return
+
+    issuePayload = {
+      ...OPEN_LABELED,
+      issue_dependencies_summary: { blocked_by: 1 },
+    }
+    const replay = await ingestIssue({ issueUrl: ISSUE_URL, github: github(), now: NOW })
+    expect(replay.ok).toBe(true)
+    if (replay.ok) expect(replay.value.taskId).toBe(first.value.taskId)
+
+    await asOwner(async (c) => {
+      await c.query(`UPDATE task SET status = 'S-ABANDONED' WHERE id = $1`, [first.value.taskId])
+      await c.query(
+        `INSERT INTO event (task_id, type, payload, occurred_at)
+         VALUES ($1, 'TaskStatusChanged', $2::jsonb, $3),
+                ($1, 'SideEffectApplied', $4::jsonb, $3)`,
+        [
+          first.value.taskId,
+          JSON.stringify({
+            from: 'S-PR_OPEN',
+            to: 'S-ABANDONED',
+            transition: 'T-024',
+            event: 'PRClosed',
+            reason: 'pr_closed_unmerged',
+          }),
+          NOW,
+          JSON.stringify({
+            kind: 'CreatePullRequest',
+            pr_url: 'https://github.com/acme/widget/pull/99',
+            pr_number: 99,
+          }),
+        ],
+      )
+    })
+
+    const redriveBlocked = await ingestIssue({
+      issueUrl: ISSUE_URL,
+      github: github(),
+      now: NOW,
+      redrive: true,
+    })
+    expect(redriveBlocked.ok).toBe(false)
+    if (!redriveBlocked.ok) expect(isBlockedByDependenciesError(redriveBlocked.error)).toBe(true)
+    expect(await countRows('feedback')).toBe(1)
+    expect(await countRows('task')).toBe(1)
+  })
+
+  it('buildPollerRuntime 的 runIssue 在认领窗口内命中前置阻塞时映射为 openBlockers 而非失败', async () => {
+    await registerRepoMain([REMOTE])
+    issuePayload = {
+      ...OPEN_LABELED,
+      issue_dependencies_summary: { blocked_by: 3 },
+    }
+    const prevApiRoot = process.env.KEEL_GITHUB_API_ROOT
+    process.env.KEEL_GITHUB_API_ROOT = baseUrl
+    vi.spyOn(globalThis, 'fetch').mockImplementation(http.fetch)
+    try {
+      const runtime = await buildPollerRuntime({
+        ci: 'passed',
+        harness: 'omp',
+        deps: { tokenResolver: async () => 'test' },
+      })
+      const r = await runtime.deps.runIssue({
+        issueUrl: ISSUE_URL,
+        repoId: (await asOwner((c) => c.query<{ id: string }>('SELECT id FROM repo LIMIT 1')))
+          .rows[0]?.id as string,
+        label: 'keel',
+      })
+      expect(r.ok, r.ok ? '' : r.error.detail).toBe(true)
+      if (r.ok) expect(r.value).toEqual({ created: false, openBlockers: 3 })
+    } finally {
+      if (prevApiRoot === undefined) delete process.env.KEEL_GITHUB_API_ROOT
+      else process.env.KEEL_GITHUB_API_ROOT = prevApiRoot
+    }
   })
 })

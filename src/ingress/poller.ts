@@ -37,12 +37,13 @@ export const DEFAULT_INTERVAL_MS = 60_000
  */
 export const DEFAULT_DRIVE_CONCURRENCY = 3
 
-/** 扫描所需的仓库元数据；`issue_label` 是每仓库自己的 label，不是全局配置 */
+/** 扫描所需的仓库元数据；`issue_label` 与 `issue_dependency_check` 均为每仓库自己的配置 */
 export interface RepoRow {
   readonly id: string
   readonly remote_url: string
   readonly default_branch: string
   readonly issue_label: string
+  readonly issue_dependency_check?: 'on' | 'off'
 }
 
 export interface PollIssueInput {
@@ -58,6 +59,8 @@ export interface PollIssueInput {
 export interface PollIssueOutcome {
   /** runIssue 是否新建了 task（false = 复用了已有 task） */
   readonly created: boolean
+  /** 扫描到认领窗口内被新挂上前置依赖时返回未关闭前置数 */
+  readonly openBlockers?: number
 }
 
 export interface PollerDeps {
@@ -94,6 +97,8 @@ export interface ScanStats {
   readonly scanned: number
   /** 已终态、直接跳过的数 */
   readonly skipped: number
+  /** 因仍有未关闭前置依赖而跳过接单的 issue 数 */
+  readonly blocked: number
   /** 本轮纳入观察的 S-PR_OPEN 任务数 */
   readonly prOpen: number
   /** repo 级可预期失败数 */
@@ -167,6 +172,7 @@ export async function scanOnce(
     repos: 0,
     scanned: 0,
     skipped: 0,
+    blocked: 0,
     prOpen: 0,
     errors: 0,
     truncated: false,
@@ -248,23 +254,34 @@ export async function scanOnce(
 
       // 终态 task 跳过；没有 task 或非终态都要驱动（PRD R5）。
       const status = await deps.taskStatus(externalRef)
+      let redrive: RedriveCandidate | undefined
       if (status !== undefined && isTerminal(status)) {
         if (status === 'S-ABANDONED' && deps.redriveCandidate !== undefined) {
-          const candidate = await deps.redriveCandidate(externalRef)
-          if (candidate !== undefined) {
-            drives.push({
-              externalRef,
-              input: {
-                issueUrl: issueUrlFor(parsed.value, issue.number),
-                repoId: repo.id,
-                label: repo.issue_label,
-                redrive: candidate,
-              },
-            })
-            continue
-          }
+          redrive = await deps.redriveCandidate(externalRef)
         }
-        stats.skipped += 1
+        if (redrive === undefined) {
+          stats.skipped += 1
+          continue
+        }
+      }
+
+      // 仅对尚未建单（或即将重驱动新建 Task）的 issue 检查前置依赖；已有非终态 Task 照常续驱。
+      // 被阻塞的 open issue 仍保留在 claimed/openRefs 中，避免关闭对账额外回查。
+      const isNewTask = status === undefined || redrive !== undefined
+      const openBlockers = issue.openBlockers ?? null
+      if (
+        isNewTask &&
+        (repo.issue_dependency_check ?? 'on') === 'on' &&
+        openBlockers !== null &&
+        openBlockers > 0
+      ) {
+        stats.blocked += 1
+        deps.log({
+          ts: deps.now(),
+          event: 'issue_blocked',
+          ref: externalRef,
+          openBlockers,
+        })
         continue
       }
 
@@ -274,6 +291,7 @@ export async function scanOnce(
           issueUrl: issueUrlFor(parsed.value, issue.number),
           repoId: repo.id,
           label: repo.issue_label,
+          ...(redrive === undefined ? {} : { redrive }),
         },
       })
     }
@@ -367,6 +385,17 @@ export async function pollOnce(
       continue
     }
 
+    if (driven.value.openBlockers !== undefined && driven.value.openBlockers > 0) {
+      stats.blocked += 1
+      deps.log({
+        ts: deps.now(),
+        event: 'issue_blocked',
+        ref: req.externalRef,
+        openBlockers: driven.value.openBlockers,
+      })
+      continue
+    }
+
     stats.driven += 1
     if (driven.value.created) stats.ingested += 1
   }
@@ -440,6 +469,15 @@ export function createDriveScheduler(
             ref: req.externalRef,
             kind: driven.error.kind,
             detail: safeDetail(driven.error.detail),
+          })
+          return
+        }
+        if (driven.value.openBlockers !== undefined && driven.value.openBlockers > 0) {
+          deps.log({
+            ts: deps.now(),
+            event: 'issue_blocked',
+            ref: req.externalRef,
+            openBlockers: driven.value.openBlockers,
           })
           return
         }

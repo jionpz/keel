@@ -153,6 +153,8 @@ if (!root.ok) return root
 - `ingest-issue` 的 `parseIssueUrl` 返回规范化 https remote，
   后续 `resolveRepo` 用同一个 `normalizeRemoteUrl` 比对。
 - 不得在 `register-repo` / `ingest-issue` 里新增第二套 host 正则。
+- `listOpenIssues` 与 `getIssue` 同步解析 GitHub 原生 `issue_dependencies_summary.blocked_by` 为
+  `openBlockers: number | null`（字段缺失时为 `null`，存在但非非负整数时返回 `PROTOCOL_ERROR`）。
 
 ---
 

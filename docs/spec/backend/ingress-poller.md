@@ -1,6 +1,7 @@
 # 接入自动化 Poller（`keel poller`）
 
-> 来源：`08-29-ingress-poller`（issue #70 §2）、issue 关闭对账（issue #82）。代码：
+> 来源：`08-29-ingress-poller`（issue #70 §2）、issue 关闭对账（issue #82）、
+> 前置依赖检查（issue #210）。代码：
 > `src/cli/poller.ts`（接线）、`src/ingress/poller.ts`（轮询核心）、
 > `src/ingress/reconcile.ts`（issue 关闭对账）、
 > `src/fact/github-provider.ts`（`listOpenIssues` / `getIssue`）。
@@ -30,19 +31,25 @@ keel poller [--interval <ms>] [--concurrency <n>] [--ci passed|failed|real]
 ALTER TABLE repo ADD COLUMN issue_label text NOT NULL DEFAULT 'keel';
 ALTER TABLE repo ADD CONSTRAINT repo_issue_label_nonempty CHECK (btrim(issue_label) <> '');
 
+// migrations/1000000000028_repo-issue-dependency-check.sql
+ALTER TABLE repo ADD COLUMN issue_dependency_check text NOT NULL DEFAULT 'on'
+  CHECK (issue_dependency_check IN ('on', 'off'));
+
 // src/cli/register-repo.ts
-keel register-repo <remoteUrl> --issue-label <name>
+keel register-repo <remoteUrl> --issue-label <name> --issue-dependency-check on|off
 
 // src/fact/github-provider.ts
-export interface ListedIssue { number; title; state; isPullRequest; labels }
+export interface ListedIssue { number; title; state; isPullRequest; labels; openBlockers?: number | null }
 export interface IssueList { issues: readonly ListedIssue[]; truncated: boolean }
 listOpenIssues(remoteUrl: string, label: string, opts?: { maxPages?: number }): Promise<Result<IssueList>>
 export function issueUrlFor(parsed: ParsedRemote, number: number): string
 
 // src/ingress/poller.ts
+export interface PollIssueOutcome { readonly created: boolean; readonly openBlockers?: number }
+export interface ScanStats { repos; scanned; skipped; blocked; prOpen; errors; truncated }
 export interface PollerDeps {
   listRepos(); listIssues(repo); taskStatus(externalRef)
-  runIssue(input: { issueUrl; repoId; label: string })
+  runIssue(input: { issueUrl; repoId; label: string }): Promise<Result<PollIssueOutcome>>
   reconcile: ReconcileDeps                          // issue 关闭对账（见下）
   now(); log(line: Record<string, unknown>)
 }
@@ -81,9 +88,19 @@ export function cancelClosedIssue(task, issue, now): Promise<Result<CancelOutcom
 
 **扫描范围与 label**
 
-- 每轮 `SELECT id, remote_url, default_branch, issue_label FROM repo WHERE provider='github'`。
+- 每轮 `SELECT id, remote_url, default_branch, issue_label, issue_dependency_check FROM repo WHERE provider='github'`。
 - 每个仓库用**自己的** `issue_label` 拉 issue；`--label` 不存在，传了要明确拒绝。
+- 不提供全局 `--issue-dependency-check`；传了明确拒绝，并指向 `repo.issue_dependency_check`。
 - `ingestIssue` 的 label 闸门用它，所以 `runIssue` 必须收到该仓库的 label。
+
+**前置依赖检查（issue #210）**
+
+- 仅针对**尚未建单**的 issue（`taskStatus === undefined` 或 `S-ABANDONED + pr_closed_unmerged` 即将重驱动新建 Task 前），在 `repo.issue_dependency_check === 'on'`（默认）时检查 `openBlockers`（来自 `issue_dependencies_summary.blocked_by`）：
+  - `poller` 扫描阶段直接消费 `listOpenIssues` 返回的 `openBlockers`，零额外请求；
+  - `ingestIssue`（含 `run-issue`）在 `getIssue` 闸门处、**写入 `feedback` 与 `ensureRedriveFeedback` 之前**复核同一规则，保证阻塞期零写库（保持 `feedback` 不可变），并拦截扫描到认领窗口内新挂上的前置。
+- `openBlockers > 0`：本轮跳过，不建单、不评论、不改标签；`poll` 汇总行计入 `blocked`，并打单条 `issue_blocked` 日志。被阻塞的 open issue 仍保留在 `openRefs` 中，避免关闭对账触发额外 `getIssue` 回查。
+- `openBlockers === 0` 或字段缺失（`null`，旧版 GHES）：正常放行；前置关闭后的下一轮扫描自动建单。
+- **已有非终态 Task**（含 `S-PR_OPEN`）继续按既有逻辑驱动与对账，不受事后补挂依赖影响。
 
 **`listOpenIssues`**
 
@@ -166,7 +183,8 @@ export function cancelClosedIssue(task, issue, now): Promise<Result<CancelOutcom
 **日志**（单行 JSON）
 
 ```json
-{"ts":"...","event":"poll","repos":2,"scanned":5,"skipped":3,"prOpen":1,"errors":0,"truncated":false,"scheduled":2,"deferred":1,"inFlight":3,"reconcile":{"checked":1,"cancelled":1,"skipped":0,"errors":0},"stopped":false}
+{"ts":"...","event":"poll","repos":2,"scanned":5,"skipped":3,"blocked":1,"prOpen":1,"errors":0,"truncated":false,"scheduled":2,"deferred":1,"inFlight":3,"reconcile":{"checked":1,"cancelled":1,"skipped":0,"errors":0},"stopped":false}
+{"ts":"...","event":"issue_blocked","ref":"o/r#15","openBlockers":2}
 {"ts":"...","event":"issue_driven","ref":"o/r#12","created":true}
 {"ts":"...","event":"reconcile_cancelled","ref":"o/r#12","task":"<uuid>","from":"S-HUMAN_REVIEW","transition":"T-040","closed_at":"2026-11-07T12:34:56Z"}
 {"ts":"...","event":"reconcile_skipped","ref":"o/r#12","task":"<uuid>","status":"S-PR_OPEN","reason":"pr_open"}
@@ -177,10 +195,11 @@ export function cancelClosedIssue(task, issue, now): Promise<Result<CancelOutcom
 {"ts":"...","event":"poller","state":"stopped"}
 ```
 
-- 常驻 `poll` 行：`scheduled` 是本轮**启动**的驱动数，不承诺完成数；
+- 常驻 `poll` 行：`blocked` 是本轮因前置未关闭跳过的新接单/重驱动数（与终态 `skipped` 分离）；
+  `scheduled` 是本轮**启动**的驱动数，不承诺完成数；
   `deferred` 是本轮因并发上限未启动的请求数；`inFlight` 是打印时的在途数；
   `reconcile` 是本轮 issue 关闭对账的四项计数。
-- `pollOnce` 的聚合行仍为 `repos / scanned / ingested / driven / skipped / errors /
+- `pollOnce` 的聚合行仍为 `repos / scanned / ingested / driven / skipped / blocked / errors /
   truncated / stopped`（兼容保留）。
 
 - `detail` 过 `redactSecrets`，并额外 `stripUserinfo`：remote 里自带的
@@ -196,7 +215,12 @@ export function cancelClosedIssue(task, issue, now): Promise<Result<CancelOutcom
 | `--concurrency` 超过 `DEFAULT_MAX_RUNNING_RUNS` | 拒绝，文案点名全局上限与调整方式 |
 | `--ci` 只写标志 | 拒绝，不静默回退 `real` |
 | 传 `--label` | 拒绝，并指向 `repo.issue_label` |
+| 传 `--issue-dependency-check` | 拒绝，并指向 `repo.issue_dependency_check` |
 | `--issue-label` 空白 | 写库前拒绝；零写入 |
+| `--issue-dependency-check` 非 `on` / `off`（含只写标志） | 写库前拒绝；零写入 |
+| 未建单（或即将重驱动）且 `openBlockers > 0`（开关 `on`） | poller 跳过并记 `blocked` + `issue_blocked`；`ingestIssue` 返回 `CONFLICT` 且零写入 |
+| `issue_dependencies_summary` 缺失（旧版 GHES） | `openBlockers = null`，正常放行 |
+| `issue_dependencies_summary` 存在但结构畸形 | `PROTOCOL_ERROR`（不静默放行） |
 | 缺少 GitHub token | 进入循环前失败（否则每轮每仓库一条 `AUTH_FAILED` 空转） |
 | 单个 repo 列出失败 | `repo_error` 日志，`errors += 1`，继续下一个 repo |
 | 单个 issue 驱动返回 `err` | `issue_error` 日志，不影响其它在途驱动与后续轮次 |
@@ -299,6 +323,7 @@ token.request()                        // 只置位一次并清空订阅者
 - **扫描先于驱动**：一轮会先扫描完所有仓库再调度，所以停止信号只影响「是否继续调度」，
   不会回滚已经完成的扫描（`pollOnce` 的 `scanned` 因此可能多于旧版）。
 - **与 timer-worker 分工**：poller 管扫描与驱动，timer 管到期收割；poller 不处理 wall-clock timer。
+- **前置依赖检查边界（issue #210）**：只消费 GitHub 原生 `issue_dependencies_summary.blocked_by`（仅统计 `open` 状态前置，天然覆盖跨仓依赖），不解析正文 `Blocked by: #a, #b` 文本，不区分前置关闭原因是 `completed` 还是 `not_planned`，也不校验前置关联 PR 是否已合并；不自动修改标签，不改变同轮多个可接单 issue 的调度顺序。
 - **单进程**：不引入队列 / 并发框架；多实例调度 / 分池不在范围。
   同一数据库上的 poller 单实例由 CLI 启动期的 PostgreSQL advisory lock 强制
   （见 `cli-lifecycle.md` §常驻进程单实例），不会出现两个 poller 扫同一仓库。

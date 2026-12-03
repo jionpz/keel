@@ -21,7 +21,7 @@ import {
 } from '../execution/model-routing.js'
 import { loadConfiguredToolPolicy, type ToolPolicyDocument } from '../execution/tool-policy.js'
 import type { TokenResolver } from '../fact/github-auth.js'
-import { type GitHubProvider, ownerRepo, parseIssueUrl } from '../fact/github-provider.js'
+import { GitHubProvider, ownerRepo, parseIssueUrl } from '../fact/github-provider.js'
 import { readTaskPullRequestRef } from '../fact/task-pull-request.js'
 import { findLatestGithubTask } from '../ingress/redrive.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
@@ -210,7 +210,11 @@ export async function runIssue(opts: RunIssueOptions): Promise<Result<RunIssueRe
     issueUrl: opts.issueUrl,
     ...(opts.label === undefined ? {} : { label: opts.label }),
     ...(opts.repoId === undefined ? {} : { repoId: opts.repoId }),
-    ...(opts.github === undefined ? {} : { github: opts.github }),
+    ...(opts.github !== undefined
+      ? { github: opts.github }
+      : opts.tokenResolver === undefined
+        ? {}
+        : { github: new GitHubProvider({ tokenResolver: opts.tokenResolver }) }),
     ...(opts.now === undefined ? {} : { now: opts.now }),
     ...(opts.redrive === undefined ? {} : { redrive: opts.redrive }),
   })
