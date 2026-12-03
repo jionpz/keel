@@ -37,6 +37,7 @@ ALTER TABLE repo ADD COLUMN issue_dependency_check text NOT NULL DEFAULT 'on'
 
 // src/cli/register-repo.ts
 keel register-repo <remoteUrl> --issue-label <name> --issue-dependency-check on|off
+  --ingress-engine legacy|managed --route-package FILE --default-scope PATH[,PATH]|*
 
 // src/fact/github-provider.ts
 export interface ListedIssue { number; title; state; isPullRequest; labels; openBlockers?: number | null }
@@ -331,3 +332,14 @@ token.request()                        // 只置位一次并清空订阅者
 - **连接池与信号**：poller 自己 `finally { closeDb() }` 只是兜底；CLI 统一在
   `runCli` 的 `finally` 关池（所有碰库子命令共用）。`timer-worker` 的 SIGTERM
   退出同样已收口 —— 两者规则见 `cli-lifecycle.md`。
+
+---
+
+## managed 引擎配置（T1 / #214）
+
+`migrations/1000000000029_repo-managed-ingress.sql` 在 `repo` 表新增三列，表级 `SELECT` 授权与既有行为不变：
+
+- `ingress_engine`（`text NOT NULL DEFAULT 'legacy'`，约束 `'legacy' | 'managed'`）：决定 poller 接入分派目标，由 `register-repo --ingress-engine` 切换。设为 `managed` 时须配合 `--local-path` 绑定本地项目目录；未绑定时 `register-repo` 打印警告但不阻断注册（实际运行由 T3 poller 记 `repo_error`）。
+- `route_package_path`（可空 `text`，绝对路径且 ≤ 4096 字符）：单仓库覆盖 jstack route 包 JSON 文件；`--route-package` 写入前校验为常规文件、≤ 2 MiB 且通过 `validateRoutePackage`。未设置时运行期回退全局 `KEEL_JSTACK_ROUTE_PACKAGE`。
+- `default_scope_paths`（可空 `jsonb`，1..50 项相对规范路径）：`--default-scope` 校验与 `normalizedScopePaths` 共用同一实现（允许 `'*'` 全仓通配，拒绝 `.`、`..`、绝对路径与反斜杠）。未设置时运行期默认全仓 `['*']`。
+- 三个参数均遵循 `register-repo` 既有语义：重复注册不传即保留原值，传入且变化时才更新，非法值写库前拒绝。T3 将在此基础上落地 poller 分派逻辑。

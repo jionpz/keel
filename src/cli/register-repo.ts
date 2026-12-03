@@ -18,8 +18,10 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { open } from 'node:fs/promises'
+import { open, realpath } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
+import { validateRoutePackage } from '../control/managed/route-protocol.js'
 import { asOwner, asOwnerTx } from '../fact/db.js'
 import { validateAttachedDir } from '../fact/project-root.js'
 import { normalizeRemoteUrl } from '../fact/remote-url.js'
@@ -30,6 +32,7 @@ import {
   validateCommitPolicy,
 } from '../shared/commit-policy.js'
 import { parseRepoVerification } from '../shared/project-verification.js'
+import { normalizedScopePaths } from '../shared/scope-paths.js'
 import { parseArgs } from './argv.js'
 
 const PG_UNIQUE_VIOLATION = '23505'
@@ -58,6 +61,56 @@ async function readVerificationContract(path: string) {
  * 纯数字分支名（如 `2024`）会被 argv 解析成 number，仍是合法名称 ——
  * 旧的 `typeof === 'string'` 判断会把它静默换成 `main`，那等于写错基线分支。
  */
+async function readRoutePackagePath(raw: unknown): Promise<Result<string>> {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    return err(makeError('SCHEMA_VIOLATION', '--route-package 需要 route 包 JSON 文件路径'))
+  }
+  const abs = resolve(raw.trim())
+  try {
+    const file = await open(abs)
+    try {
+      const info = await file.stat()
+      if (!info.isFile()) {
+        return err(makeError('SCHEMA_VIOLATION', '--route-package 必须是常规文件'))
+      }
+      const limit = 2 * 1024 * 1024
+      if (info.size > limit) {
+        return err(makeError('CONTEXT_BUDGET_EXCEEDED', 'route 包超过 2MiB'))
+      }
+      const text = await file.readFile({ encoding: 'utf8' })
+      if (Buffer.byteLength(text, 'utf8') > limit) {
+        return err(makeError('CONTEXT_BUDGET_EXCEEDED', 'route 包超过 2MiB'))
+      }
+      const parsed: unknown = JSON.parse(text)
+      const validated = validateRoutePackage(parsed)
+      if (!validated.ok) return validated
+    } finally {
+      await file.close()
+    }
+    const canonical = await realpath(abs)
+    if (!canonical.startsWith('/') || canonical.length > 4096) {
+      return err(makeError('SCHEMA_VIOLATION', '--route-package 路径无效或超过 4096 字符'))
+    }
+    return ok(canonical)
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return err(makeError('SCHEMA_VIOLATION', 'route 包不是合法 JSON'))
+    }
+    return err(makeError('SCHEMA_VIOLATION', 'route 包文件不存在或不可读取'))
+  }
+}
+
+function parseDefaultScope(raw: unknown): Result<readonly string[]> {
+  if ((typeof raw !== 'string' && typeof raw !== 'number') || String(raw).trim() === '') {
+    return err(makeError('SCHEMA_VIOLATION', '--default-scope 需要逗号分隔的相对路径或 *'))
+  }
+  const items = String(raw)
+    .trim()
+    .split(',')
+    .map((item) => item.trim())
+  return normalizedScopePaths(items)
+}
+
 function resolveDefaultBranch(raw: string | number | boolean | undefined): Result<string> {
   if (raw === undefined) return ok('main')
   if (typeof raw !== 'string' && typeof raw !== 'number') {
@@ -83,6 +136,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     console.log(`用法: keel register-repo <remoteUrl> [--default-branch <name>] [--local-path <dir>]
                           [--issue-label <name>] [--issue-writeback off|comment|comment_and_close]
                           [--issue-dependency-check on|off]
+                          [--ingress-engine legacy|managed] [--route-package FILE]
+                          [--default-scope PATH[,PATH]|*]
                           [--commit-author 'Name <email>']
                           [--commit-message-template '{type}({scope}): {summary}']
                           [--commit-types feat,fix] [--commit-scopes control,fact]
@@ -102,6 +157,14 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
   --issue-dependency-check on|off
                            接单前检查 GitHub 原生 blocked_by 依赖（默认 on）。
                            重复执行时不传该参数会保留原值。
+  --ingress-engine legacy|managed
+                           poller 接入引擎（默认 legacy）。设为 managed 时需同时绑定 --local-path。
+                           重复执行时不传该参数会保留原值。
+  --route-package FILE     managed ingress 用的 jstack route 包 JSON 文件（≤ 2MiB）；
+                           未设置时运行期回退全局 KEEL_JSTACK_ROUTE_PACKAGE。重复执行不传保留原值。
+  --default-scope PATH[,PATH]|*
+                           managed ingress 的默认 scope_paths（逗号分隔相对路径或 *）；
+                           未设置时默认全仓。重复执行时不传该参数会保留原值。
   --verification-contract FILE  管理员审核的项目验证 JSON。省略时保留原值。`)
     return
   }
@@ -153,6 +216,38 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     }
     issueDependencyCheck = rawDependencyCheck
   }
+  const rawIngressEngine = flags['ingress-engine']
+  let ingressEngine: 'legacy' | 'managed' | undefined
+  if (rawIngressEngine !== undefined) {
+    if (rawIngressEngine !== 'legacy' && rawIngressEngine !== 'managed') {
+      console.error('register-repo: --ingress-engine 只接受 legacy / managed')
+      process.exitCode = 1
+      return
+    }
+    ingressEngine = rawIngressEngine
+  }
+  let routePackagePath: string | undefined
+  if (flags['route-package'] !== undefined) {
+    const resolved = await readRoutePackagePath(flags['route-package'])
+    if (!resolved.ok) {
+      console.error(`register-repo: ${resolved.error.detail}`)
+      process.exitCode = 1
+      return
+    }
+    routePackagePath = resolved.value
+  }
+  let defaultScopePaths: readonly string[] | undefined
+  if (flags['default-scope'] !== undefined) {
+    const scopes = parseDefaultScope(flags['default-scope'])
+    if (!scopes.ok) {
+      console.error(`register-repo: ${scopes.error.detail}`)
+      process.exitCode = 1
+      return
+    }
+    defaultScopePaths = scopes.value
+  }
+  const defaultScopeJson =
+    defaultScopePaths === undefined ? undefined : JSON.stringify(defaultScopePaths)
   const commitFlags: Record<string, unknown> = {}
   for (const column of COMMIT_POLICY_COLUMNS) {
     const flag = column.replace(/_/g, '-')
@@ -208,16 +303,21 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
   let updatingRepoId: string | undefined
 
   try {
-    const repoId = await asOwnerTx(async (c) => {
+    const outcome = await asOwnerTx(async (c) => {
       const existing = await c.query<
         {
           id: string
           local_path: string | null
           issue_label: string
           issue_dependency_check: 'on' | 'off'
+          ingress_engine: 'legacy' | 'managed'
+          route_package_path: string | null
+          default_scope_paths: readonly string[] | null
         } & Record<string, unknown>
       >(
-        `SELECT id, local_path, issue_label, issue_dependency_check, ${COMMIT_POLICY_COLUMNS.join(', ')} FROM repo
+        `SELECT id, local_path, issue_label, issue_dependency_check,
+           ingress_engine, route_package_path, default_scope_paths,
+           ${COMMIT_POLICY_COLUMNS.join(', ')} FROM repo
          WHERE regexp_replace(regexp_replace(remote_url, '/+$', ''), '\\.git$', '', 'i') = $1
          FOR UPDATE`,
         [normalized],
@@ -236,11 +336,12 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
 
       if (row === undefined) {
         const id = randomUUID()
+        const finalEngine = ingressEngine ?? 'legacy'
         await c.query(
           `INSERT INTO repo (id, provider, remote_url, default_branch, local_path, issue_label, issue_writeback,
-             issue_dependency_check, verification_contract,
+             issue_dependency_check, ingress_engine, route_package_path, default_scope_paths, verification_contract,
              ${COMMIT_POLICY_COLUMNS.join(', ')})
-           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13)`,
+           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14, $15, $16)`,
           [
             id,
             remoteUrl,
@@ -249,11 +350,18 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
             issueLabel ?? 'keel',
             issueWriteback ?? 'off',
             issueDependencyCheck ?? 'on',
+            finalEngine,
+            routePackagePath ?? null,
+            defaultScopeJson ?? null,
             verificationJson ?? null,
             ...commitValues,
           ],
         )
-        return id
+        return {
+          id,
+          ingressEngine: finalEngine,
+          localPath: canonicalPath ?? null,
+        }
       }
 
       // 每个 flag 独立判断「不传即保留 / 传了且不同才写」：
@@ -262,16 +370,31 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       const nextLabel = issueLabel !== undefined && row.issue_label !== issueLabel
       const nextDependencyCheck =
         issueDependencyCheck !== undefined && row.issue_dependency_check !== issueDependencyCheck
+      const nextEngine = ingressEngine !== undefined && row.ingress_engine !== ingressEngine
+      const nextRoutePackage =
+        routePackagePath !== undefined && row.route_package_path !== routePackagePath
+      const nextDefaultScope =
+        defaultScopeJson !== undefined &&
+        JSON.stringify(row.default_scope_paths) !== defaultScopeJson
       const nextCommitPolicy = Object.keys(commitFlags).length > 0
+      const finalEngine = ingressEngine ?? row.ingress_engine
+      const finalLocalPath = canonicalPath ?? row.local_path
       if (
         !nextPath &&
         !nextLabel &&
         !nextDependencyCheck &&
+        !nextEngine &&
+        !nextRoutePackage &&
+        !nextDefaultScope &&
         issueWriteback === undefined &&
         !nextCommitPolicy &&
         verificationJson === undefined
       )
-        return row.id
+        return {
+          id: row.id,
+          ingressEngine: finalEngine,
+          localPath: finalLocalPath,
+        }
 
       updatingRepoId = row.id
       if (nextPath) {
@@ -283,6 +406,21 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       if (nextDependencyCheck) {
         await c.query('UPDATE repo SET issue_dependency_check=$1 WHERE id=$2', [
           issueDependencyCheck,
+          row.id,
+        ])
+      }
+      if (nextEngine) {
+        await c.query('UPDATE repo SET ingress_engine=$1 WHERE id=$2', [ingressEngine, row.id])
+      }
+      if (nextRoutePackage) {
+        await c.query('UPDATE repo SET route_package_path=$1 WHERE id=$2', [
+          routePackagePath,
+          row.id,
+        ])
+      }
+      if (nextDefaultScope) {
+        await c.query('UPDATE repo SET default_scope_paths=$1::jsonb WHERE id=$2', [
+          defaultScopeJson,
           row.id,
         ])
       }
@@ -301,15 +439,29 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           [...commitValues, row.id],
         )
       }
-      return row.id
+      return {
+        id: row.id,
+        ingressEngine: finalEngine,
+        localPath: finalLocalPath,
+      }
     })
 
-    if (repoId === null) return
-    console.log(`repoId: ${repoId}`)
+    if (outcome === null) return
+    console.log(`repoId: ${outcome.id}`)
     if (canonicalPath !== undefined) console.log(`localPath: ${canonicalPath}`)
     if (issueLabel !== undefined) console.log(`issueLabel: ${issueLabel}`)
     if (issueDependencyCheck !== undefined) {
       console.log(`issueDependencyCheck: ${issueDependencyCheck}`)
+    }
+    if (ingressEngine !== undefined) console.log(`ingressEngine: ${ingressEngine}`)
+    if (routePackagePath !== undefined) console.log(`routePackagePath: ${routePackagePath}`)
+    if (defaultScopePaths !== undefined) {
+      console.log(`defaultScopePaths: ${defaultScopePaths.join(',')}`)
+    }
+    if (outcome.ingressEngine === 'managed' && outcome.localPath === null) {
+      console.warn(
+        'register-repo: 警告：--ingress-engine managed 依赖已绑定的 --local-path，未绑定时 poller 将跳过该仓库并记录 repo_error',
+      )
     }
   } catch (e) {
     if (pgCode(e) === PG_UNIQUE_VIOLATION && canonicalPath !== undefined) {
