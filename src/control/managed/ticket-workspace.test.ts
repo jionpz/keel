@@ -13,9 +13,11 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
+import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { assertPrivateGitDirectory } from '../../shared/private-git.js'
 import {
   changedFiles,
+  committedRepoConfigDigest,
   createTicketRepository,
   diffDigest,
   inspectTicketWorktree,
@@ -177,3 +179,31 @@ it.each(['symlink', 'hardlink', 'alternates', 'commondir'] as const)(
     expect(await readFile(outside, 'utf8')).toBe('sentinel\n')
   },
 )
+
+it('committedRepoConfigDigest 正确区分缺失、正常 JSON 与符号链接', async () => {
+  const { repo, base, head } = await fixture()
+  expect(await committedRepoConfigDigest(repo, head)).toBe(sha256Text('absent'))
+
+  const configDir = join(repo, '.jstack')
+  const configFile = join(configDir, 'config.json')
+  await mkdir(configDir, { recursive: true })
+  const rawContent = '{\n  "must_stop_enabled": true,\n  "note": "中文配置"\n}\n'
+  await writeFile(configFile, rawContent)
+  git(repo, 'add', '.jstack/config.json')
+  git(repo, 'commit', '-m', 'add jstack config')
+  const withConfigHead = git(repo, 'rev-parse', 'HEAD')
+  const diskBytes = await readFile(configFile)
+  expect(await committedRepoConfigDigest(repo, withConfigHead)).toBe(
+    sha256CanonicalJson({ path: 'jstack/config.json', bytes: diskBytes.toString('base64') }),
+  )
+
+  const outside = join(base, 'outside-config.json')
+  await writeFile(outside, '{"escaped":true}\n')
+  git(repo, 'rm', '-q', '.jstack/config.json')
+  await mkdir(configDir, { recursive: true })
+  await symlink(outside, configFile)
+  git(repo, 'add', '.jstack/config.json')
+  git(repo, 'commit', '-m', 'symlink jstack config')
+  const symlinkHead = git(repo, 'rev-parse', 'HEAD')
+  expect(await committedRepoConfigDigest(repo, symlinkHead)).toBe(sha256Text('outside-repo-config'))
+})

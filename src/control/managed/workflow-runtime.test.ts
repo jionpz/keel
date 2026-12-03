@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, unlink, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, realpath, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ok } from '../../contracts/errors.js'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { makeError, ok } from '../../contracts/errors.js'
 import type {
   ManagedTicketStageRunner,
   ManagedWorkflowTickResult,
@@ -13,6 +14,7 @@ import type {
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { asOwner, asOwnerTx, asRole, closePool, getPool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
+import { managedBaselineBranch } from '../../fact/git-workspace.js'
 import type { DelegationPolicyVersion, JstackRoutePlan } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { MANAGED_STAGE_CLEANUP_MS } from '../../shared/managed-limits.js'
@@ -1654,5 +1656,225 @@ describe('managed workflow runtime', () => {
       ]),
     )
     expect(ticket.rows[0]?.last_error).toBe('SCOPE_VIOLATION')
+  })
+})
+
+describe('managed ingress remote mirror baseline', () => {
+  const tempRoots: string[] = []
+
+  afterEach(async () => {
+    vi.unstubAllEnvs()
+    for (const root of tempRoots.splice(0)) {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  async function seedRemoteMirrorFixture(options: { readonly attachLocalPath?: boolean } = {}) {
+    const base = await realpath(await mkdtemp(join(tmpdir(), 'keel-wf-mirror-')))
+    tempRoots.push(base)
+    const keelHome = join(base, 'keel-home')
+    await mkdir(keelHome, { recursive: true })
+    vi.stubEnv('KEEL_HOME', keelHome)
+
+    const originBare = join(base, 'origin.git')
+    const seed1 = join(base, 'seed1')
+    const seed2 = join(base, 'seed2')
+    const localRepo = join(base, 'repo')
+    const worktreeRoot = join(base, 'worktrees')
+
+    await run('git', ['init', '--bare', '-b', 'main', originBare])
+    await run('git', ['clone', originBare, seed1])
+    await git(seed1, 'config', 'user.name', 'Keel Test')
+    await git(seed1, 'config', 'user.email', 'keel@example.test')
+    await git(seed1, 'config', 'commit.gpgsign', 'false')
+    const c1 = await commitFile(seed1, 'src/README.md', '# c1\n')
+    await git(seed1, 'push', 'origin', 'main')
+
+    await run('git', ['clone', originBare, localRepo])
+    await git(localRepo, 'config', 'user.name', 'Keel Test')
+    await git(localRepo, 'config', 'user.email', 'keel@example.test')
+    await git(localRepo, 'config', 'commit.gpgsign', 'false')
+    await git(localRepo, 'checkout', '-b', 'feature/wip')
+    await commitFile(localRepo, 'src/LOCAL_ONLY.md', 'wip\n')
+    await writeFile(join(localRepo, 'dirty.txt'), 'uncommitted wip\n')
+
+    await run('git', ['clone', originBare, seed2])
+    await git(seed2, 'config', 'user.name', 'Keel Test')
+    await git(seed2, 'config', 'user.email', 'keel@example.test')
+    await git(seed2, 'config', 'commit.gpgsign', 'false')
+    const c2 = await commitFile(seed2, 'src/NEW.md', 'remote c2\n')
+    await git(seed2, 'push', 'origin', 'main')
+
+    const repoId = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO repo(id,provider,remote_url,default_branch,local_path)
+         VALUES($1,'local',$2,'main',$3)`,
+        [repoId, `file://${originBare}`, options.attachLocalPath === false ? null : localRepo],
+      ),
+    )
+
+    const routePackagePath = join(base, 'route-package.json')
+    await writeFile(
+      routePackagePath,
+      JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' })),
+    )
+
+    return { base, keelHome, originBare, localRepo, worktreeRoot, routePackagePath, repoId, c1, c2 }
+  }
+
+  it('创建时同步远端默认分支、记录 remote_mirror 并对本地工作树零写入', async () => {
+    const f = await seedRemoteMirrorFixture()
+    const beforeRefs = await git(f.localRepo, 'for-each-ref')
+    const beforeStatus = await git(f.localRepo, 'status', '--porcelain')
+    const beforeHead = await head(f.localRepo)
+    const beforeBranch = await git(f.localRepo, 'rev-parse', '--abbrev-ref', 'HEAD')
+
+    const created = await createManagedWorkflow(f.repoId, f.routePackagePath, 'ingress feature', {
+      baselineSource: 'remote_mirror',
+      scopePaths: ['src'],
+      worktreeRoot: f.worktreeRoot,
+      externalIssue: 'fixture/repo#42',
+    })
+    expect(created.ok).toBe(true)
+    if (!created.ok) return
+
+    const projection = await getManagedWorkflowProjection(created.value)
+    expect(projection.ok).toBe(true)
+    if (!projection.ok) return
+    expect(projection.value.workflow.baseline_commit).toBe(f.c2)
+    expect(projection.value.workflow.baseline_source).toBe('remote_mirror')
+
+    expect(await git(f.localRepo, 'for-each-ref')).toBe(beforeRefs)
+    expect(await git(f.localRepo, 'status', '--porcelain')).toBe(beforeStatus)
+    expect(await head(f.localRepo)).toBe(beforeHead)
+    expect(await git(f.localRepo, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe(beforeBranch)
+    await expect(git(f.localRepo, 'cat-file', '-e', f.c2)).rejects.toThrow()
+
+    const mirrorDir = join(f.keelHome, 'repos', `${f.repoId}.git`)
+    const pinRef = `refs/heads/${managedBaselineBranch(created.value)}`
+    expect(await git(mirrorDir, 'rev-parse', pinRef)).toBe(f.c2)
+  })
+
+  it('从 bare mirror 物化节点 worktree 并检出准确基线 C2', async () => {
+    const f = await seedRemoteMirrorFixture()
+    const created = await createManagedWorkflow(
+      f.repoId,
+      f.routePackagePath,
+      'ingress materialize',
+      {
+        baselineSource: 'remote_mirror',
+        scopePaths: ['src'],
+        worktreeRoot: f.worktreeRoot,
+      },
+    )
+    expect(created.ok).toBe(true)
+    if (!created.ok) return
+
+    const committed = await commitManagedWorkflowPlan(created.value, fixtureRoutePlan('S', 1))
+    expect(committed.ok).toBe(true)
+
+    await tickUntil(created.value, happyWorker(), (r) => r.action === 'materialized')
+    const nodeWt = join(f.worktreeRoot, `${created.value.slice(0, 8)}-ticket-1`)
+    expect(await head(nodeWt)).toBe(f.c2)
+    expect(existsSync(join(nodeWt, 'src', 'NEW.md'))).toBe(true)
+  })
+
+  it('规划阶段检出临时基线工作区供 worker.plan 读取并在结束后清理', async () => {
+    const f = await seedRemoteMirrorFixture()
+    const created = await createManagedWorkflow(f.repoId, f.routePackagePath, 'ingress plan', {
+      baselineSource: 'remote_mirror',
+      scopePaths: ['src'],
+      worktreeRoot: f.worktreeRoot,
+    })
+    expect(created.ok).toBe(true)
+    if (!created.ok) return
+
+    let observedPath = ''
+    let observedHead = ''
+    let observedHasNew = false
+    const worker: ManagedWorkflowWorker = {
+      ...happyWorker(),
+      plan: async (input) => {
+        observedPath = input.workspace_path
+        observedHead = await head(input.workspace_path)
+        observedHasNew = existsSync(join(input.workspace_path, 'src', 'NEW.md'))
+        return {
+          ok: false,
+          error: makeError('PROTOCOL_ERROR', 'stop after inspect'),
+          usage: ZERO_USAGE,
+        }
+      },
+    }
+
+    const ticked = await tickManagedWorkflow(worker, created.value)
+    expect(ticked.ok).toBe(true)
+    expect(observedHead).toBe(f.c2)
+    expect(observedHasNew).toBe(true)
+    expect(dirname(observedPath)).toBe(f.worktreeRoot)
+    expect(existsSync(observedPath)).toBe(false)
+
+    const projection = await getManagedWorkflowProjection(created.value)
+    expect(projection.ok).toBe(true)
+    if (!projection.ok) return
+    expect(projection.value.workflow.status).toBe('PAUSED')
+    expect(projection.value.workflow.last_error).toContain('stop after inspect')
+  })
+
+  it('remote_mirror 拒绝传 baselineCommit 且缺少 local_path 时拒绝创建', async () => {
+    const f = await seedRemoteMirrorFixture()
+    const withCommit = await createManagedWorkflow(f.repoId, f.routePackagePath, 'reject commit', {
+      baselineSource: 'remote_mirror',
+      baselineCommit: f.c1,
+      scopePaths: ['src'],
+      worktreeRoot: f.worktreeRoot,
+    })
+    expect(withCommit.ok).toBe(false)
+    if (!withCommit.ok) expect(withCommit.error.kind).toBe('SCHEMA_VIOLATION')
+
+    const noLocal = await seedRemoteMirrorFixture({ attachLocalPath: false })
+    const missingLocal = await createManagedWorkflow(
+      noLocal.repoId,
+      noLocal.routePackagePath,
+      'missing local_path',
+      {
+        baselineSource: 'remote_mirror',
+        scopePaths: ['src'],
+        worktreeRoot: noLocal.worktreeRoot,
+      },
+    )
+    expect(missingLocal.ok).toBe(false)
+    if (!missingLocal.ok) expect(missingLocal.error.kind).toBe('WORKSPACE_ERROR')
+  })
+
+  it('默认 local 手动路径仍拒绝非本地 HEAD 的 baselineCommit', async () => {
+    const f = await seedRemoteMirrorFixture()
+    const rejected = await createManagedWorkflow(f.repoId, f.routePackagePath, 'manual check', {
+      baselineCommit: f.c1,
+      scopePaths: ['src'],
+      worktreeRoot: f.worktreeRoot,
+    })
+    expect(rejected.ok).toBe(false)
+    if (!rejected.ok) {
+      expect(rejected.error.kind).toBe('WORKSPACE_ERROR')
+      expect(rejected.error.detail).toContain('workflow baseline 必须等于 repo 当前 HEAD')
+    }
+  })
+
+  it('数据库触发器禁止篡改 managed_workflow.baseline_source', async () => {
+    const f = await seedRemoteMirrorFixture()
+    const created = await createManagedWorkflow(f.repoId, f.routePackagePath, 'immutable guard', {
+      baselineSource: 'remote_mirror',
+      scopePaths: ['src'],
+      worktreeRoot: f.worktreeRoot,
+    })
+    expect(created.ok).toBe(true)
+    if (!created.ok) return
+
+    await expect(
+      asOwner((c) =>
+        c.query("UPDATE managed_workflow SET baseline_source='local' WHERE id=$1", [created.value]),
+      ),
+    ).rejects.toThrow('managed workflow baseline source is immutable')
   })
 })

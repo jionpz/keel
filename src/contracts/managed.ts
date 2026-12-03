@@ -216,6 +216,7 @@ export interface ManagedWorkflow {
   readonly verification_contract?: unknown
   readonly repo_config_digest: string
   readonly baseline_commit: string
+  readonly baseline_source?: 'local' | 'remote_mirror'
   readonly worktree_root: string
   readonly request: string
   readonly scope_paths: readonly string[]

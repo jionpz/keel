@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, realpath } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rm } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative } from 'node:path'
 import type { PoolClient } from 'pg'
 import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
@@ -17,6 +17,7 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import type { Context, ContextSection } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
 import { indexCommittedFiles } from '../../fact/git-snapshot.js'
+import { GitWorkspace, managedBaselineBranch } from '../../fact/git-workspace.js'
 import type {
   JstackRoutePackage,
   JstackRoutePlan,
@@ -53,6 +54,7 @@ import {
 } from './ticket-runtime.js'
 import {
   commitExists,
+  committedRepoConfigDigest,
   createTicketRepository,
   diffDigest,
   inspectRepositorySource,
@@ -81,6 +83,7 @@ import {
 
 export interface CreateManagedWorkflowOptions {
   readonly baselineCommit?: string
+  readonly baselineSource?: 'local' | 'remote_mirror'
   readonly scopePaths: readonly string[]
   readonly worktreeRoot: string
   readonly externalIssue?: string
@@ -107,6 +110,8 @@ export interface ManagedWorkflowWorker extends ManagedTicketWorker {
 interface RepoLocation {
   readonly id: string
   readonly local_path: string | null
+  readonly remote_url: string
+  readonly default_branch: string
 }
 
 function section(id: string, content: string, source: string): ContextSection {
@@ -120,9 +125,18 @@ function section(id: string, content: string, source: string): ContextSection {
   }
 }
 
-async function repoLocation(repoId: string): Promise<Result<{ id: string; local_path: string }>> {
+async function repoLocation(repoId: string): Promise<
+  Result<{
+    readonly id: string
+    readonly local_path: string
+    readonly remote_url: string
+    readonly default_branch: string
+  }>
+> {
   const result = await asRole('keel_control', (c) =>
-    c.query<RepoLocation>('SELECT id,local_path FROM repo WHERE id=$1', [repoId]),
+    c.query<RepoLocation>('SELECT id,local_path,remote_url,default_branch FROM repo WHERE id=$1', [
+      repoId,
+    ]),
   )
   const repo = result.rows[0]
   if (repo === undefined) return err(makeError('NOT_FOUND', '找不到 repo'))
@@ -134,7 +148,33 @@ async function repoLocation(repoId: string): Promise<Result<{ id: string; local_
   } catch {
     return err(makeError('WORKSPACE_ERROR', 'repo.local_path 不可用'))
   }
-  return ok({ id: repo.id, local_path: path })
+  return ok({
+    id: repo.id,
+    local_path: path,
+    remote_url: repo.remote_url,
+    default_branch: repo.default_branch,
+  })
+}
+
+/**
+ * 解析 workflow 读取与克隆的对象源。
+ *
+ * `local_path` 在两种模式下都作为绑定门槛；`remote_mirror` 从 bare mirror 与
+ * 固定基线引用读取（放在 `refs/heads/` 以兼容 `--single-branch`，并防止远端强推后被 GC 回收）。
+ */
+async function workflowSource(
+  workflow: ManagedWorkflow,
+): Promise<Result<{ readonly path: string; readonly sourceBranch?: string }>> {
+  const repo = await repoLocation(workflow.repo_id)
+  if (!repo.ok) return repo
+  if ((workflow.baseline_source ?? 'local') === 'local') {
+    return ok({ path: repo.value.local_path })
+  }
+  const path = new GitWorkspace().managedMirrorPath(workflow.repo_id)
+  if (!(await commitExists(path, workflow.baseline_commit))) {
+    return err(makeError('WORKSPACE_ERROR', '镜像中缺少 workflow 基线'))
+  }
+  return ok({ path, sourceBranch: managedBaselineBranch(workflow.id) })
 }
 
 async function readRoutePackage(
@@ -188,6 +228,13 @@ export async function createManagedWorkflow(
   request: string,
   options: CreateManagedWorkflowOptions,
 ): Promise<Result<string>> {
+  const id = randomUUID()
+  const baselineSource = options.baselineSource ?? 'local'
+  if (baselineSource === 'remote_mirror' && options.baselineCommit !== undefined) {
+    return err(
+      makeError('SCHEMA_VIOLATION', 'remote_mirror 基线由默认分支决定，不接受 baselineCommit'),
+    )
+  }
   if (!request.trim() || request.length > 16000)
     return err(makeError('SCHEMA_VIOLATION', 'workflow request 必须为 1..16000 字符'))
   let raw: unknown
@@ -207,22 +254,50 @@ export async function createManagedWorkflow(
   if (!repo.ok) return repo
   const root = await prepareWorktreeRoot(options.worktreeRoot, repo.value.local_path)
   if (!root.ok) return root
-  const head = await inspectRepositorySource(repo.value.local_path)
-  if (!head.ok) return head
-  const baseline = options.baselineCommit ?? head.value.head
-  const resolvedBaseline = await resolveCommit(repo.value.local_path, baseline)
-  if (resolvedBaseline === null || resolvedBaseline !== head.value.head)
-    return err(makeError('WORKSPACE_ERROR', 'workflow baseline 必须等于 repo 当前 HEAD'))
   const externalIssue = options.externalIssue?.trim()
   if (externalIssue !== undefined && externalIssue === '')
     return err(makeError('SCHEMA_VIOLATION', 'external_issue 不能为空'))
   if (externalIssue !== undefined && (await findLegacyIssueConflict(repoId, externalIssue)))
     return err(makeError('CONFLICT', `issue 已在 legacy-v01 引擎运行：${externalIssue}`))
+
+  let resolvedBaseline: string
+  let configDigest: string
+  let mirror: GitWorkspace | undefined
+  let pinned = false
+  if (baselineSource === 'local') {
+    const head = await inspectRepositorySource(repo.value.local_path)
+    if (!head.ok) return head
+    const baseline = options.baselineCommit ?? head.value.head
+    const resolved = await resolveCommit(repo.value.local_path, baseline)
+    if (resolved === null || resolved !== head.value.head)
+      return err(makeError('WORKSPACE_ERROR', 'workflow baseline 必须等于 repo 当前 HEAD'))
+    resolvedBaseline = resolved
+    configDigest = await repoConfigDigest(repo.value.local_path)
+  } else {
+    mirror = new GitWorkspace()
+    const prepared = await mirror.prepareManagedBaseline(
+      repoId,
+      repo.value.remote_url,
+      repo.value.default_branch,
+      id,
+    )
+    if (!prepared.ok) return err(makeError('WORKSPACE_ERROR', prepared.error.detail))
+    pinned = true
+    const confirmed = await resolveCommit(prepared.value.gitDir, prepared.value.baseSha)
+    if (confirmed !== prepared.value.baseSha) {
+      await mirror.releaseManagedBaseline(repoId, id)
+      return err(makeError('WORKSPACE_ERROR', '镜像基线 commit 校验失败'))
+    }
+    resolvedBaseline = confirmed
+    configDigest = await committedRepoConfigDigest(prepared.value.gitDir, resolvedBaseline)
+  }
+
   const digest = routePackageDigest(validated.value.package)
-  const id = randomUUID()
-  const configDigest = await repoConfigDigest(repo.value.local_path)
   const verification = await readRepoVerification(repoId)
-  if (!verification.ok) return verification
+  if (!verification.ok) {
+    if (pinned && mirror !== undefined) await mirror.releaseManagedBaseline(repoId, id)
+    return verification
+  }
   try {
     await asRole('keel_control', async (c) => {
       const inserted = await c.query(
@@ -244,15 +319,16 @@ export async function createManagedWorkflow(
       }
       await c.query(
         `INSERT INTO managed_workflow(
-          id,repo_id,package_digest,repo_config_digest,baseline_commit,worktree_root,
+          id,repo_id,package_digest,repo_config_digest,baseline_commit,baseline_source,worktree_root,
           request,scope_paths,external_issue,completion_target,status,verification_contract
-        ) VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,'ROUTING',$11::jsonb)`,
+        ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,'ROUTING',$12::jsonb)`,
         [
           id,
           repoId,
           digest,
           configDigest,
           resolvedBaseline,
+          baselineSource,
           root.value,
           request.trim(),
           JSON.stringify(scopes.value),
@@ -275,6 +351,7 @@ export async function createManagedWorkflow(
         packageDigest: digest,
         sourceCommit: validated.value.package.source_commit,
         baselineCommit: resolvedBaseline,
+        baselineSource,
         repoConfigDigest: configDigest,
         projectVerificationConfigDigest:
           verification.value === null ? null : sha256CanonicalJson(verification.value),
@@ -285,6 +362,7 @@ export async function createManagedWorkflow(
       })
     })
   } catch (error) {
+    if (pinned && mirror !== undefined) await mirror.releaseManagedBaseline(repoId, id)
     return err(errorFrom(error, 'CONFLICT', 'workflow 绑定失败'))
   }
   return ok(id)
@@ -569,6 +647,7 @@ async function ensureWorktree(
   workflow: ManagedWorkflow,
   node: ManagedWorkflowNode,
   baseCommit: string,
+  sourceBranch?: string,
 ): Promise<Result<{ readonly path: string; readonly branch: string }>> {
   const path = join(workflow.worktree_root, `${workflow.id.slice(0, 8)}-${node.node_key}`)
   const branch = nodeBranch(workflow, node)
@@ -588,7 +667,7 @@ async function ensureWorktree(
   }
   await mkdir(dirname(path), { recursive: true })
   try {
-    await createTicketRepository(repoPath, path, branch, baseCommit)
+    await createTicketRepository(repoPath, path, branch, baseCommit, sourceBranch)
   } catch (error) {
     return err(errorFrom(error, 'WORKSPACE_ERROR', '无法创建 ticket worktree'))
   }
@@ -603,8 +682,8 @@ async function materializeOneNode(
   claim: ManagedWorkflowClaim,
   routePackage: JstackRoutePackage,
 ): Promise<Result<{ readonly nodeKey: string } | null>> {
-  const repo = await repoLocation(claim.workflow.repo_id)
-  if (!repo.ok) return repo
+  const source = await workflowSource(claim.workflow)
+  if (!source.ok) return source
   try {
     return await withManagedWorkflowClaim(claim, async (c) => {
       const nodes = await listWorkflowNodesInTx(
@@ -617,7 +696,7 @@ async function materializeOneNode(
           entry.status === 'PENDING' && entry.ticket_task_id === null && depsDone(nodes, entry),
       )
       if (node === undefined) return null
-      const base = await nodeBaseCommit(repo.value.local_path, claim.workflow, nodes, node)
+      const base = await nodeBaseCommit(source.value.path, claim.workflow, nodes, node)
       if (!base.ok) throw base.error
       if (!(await commitExists(base.value.sourcePath, base.value.commit)))
         throw makeError('CONFLICT', '图节点基线 commit 不存在')
@@ -626,6 +705,7 @@ async function materializeOneNode(
         claim.workflow,
         node,
         base.value.commit,
+        base.value.sourcePath === source.value.path ? source.value.sourceBranch : undefined,
       )
       if (!worktree.ok) throw worktree.error
       const plan = await c.query<{ plan: JstackRoutePlan }>(
@@ -1053,44 +1133,74 @@ export async function tickManagedWorkflow(
         'PLAN_REQUIRED: 需要 jstack route 规划器或导入图计划',
       )
     }
-    const repo = await repoLocation(claim.workflow.repo_id)
-    if (!repo.ok) return finish('PAUSED', 'workspace_error', repo.error.detail)
-    const context = await buildPlanContext(claim.workflow, routePackage, repo.value.local_path)
-    if (context.total_tokens > 60000)
-      return finish('PAUSED', 'context_budget', 'context budget exceeded')
-    const planned = await worker.plan({
-      attempt_id: claim.token,
-      workflow_id: claim.workflow.id,
-      repo_id: claim.workflow.repo_id,
-      request: claim.workflow.request,
-      context,
-      workspace_path: repo.value.local_path,
-      scope_paths: claim.workflow.scope_paths,
-      package: routePackage,
-    })
-    if (!planned.ok) {
-      return finish('PAUSED', 'plan_failed', planned.error.detail)
+    const source = await workflowSource(claim.workflow)
+    if (!source.ok) return finish('PAUSED', 'workspace_error', source.error.detail)
+    const isMirror = (claim.workflow.baseline_source ?? 'local') === 'remote_mirror'
+    const id8 = claim.workflow.id.slice(0, 8)
+    const planPath = isMirror
+      ? join(claim.workflow.worktree_root, `.plan-${id8}`)
+      : source.value.path
+    if (isMirror && dirname(planPath) !== claim.workflow.worktree_root) {
+      return finish('PAUSED', 'workspace_error', '规划临时工作区路径非法')
     }
-    const validated = validateRoutePlan(
-      planned.value.output,
-      routePackage,
-      claim.workflow.scope_paths,
-    )
-    if (!validated.ok) {
-      return finish('PAUSED', 'plan_rejected', validated.error.detail)
+    try {
+      if (isMirror) {
+        await rm(planPath, { recursive: true, force: true })
+        try {
+          await createTicketRepository(
+            source.value.path,
+            planPath,
+            `keel-plan-${id8}`,
+            claim.workflow.baseline_commit,
+            source.value.sourceBranch,
+          )
+        } catch (error) {
+          return finish(
+            'PAUSED',
+            'workspace_error',
+            errorFrom(error, 'WORKSPACE_ERROR', '无法创建规划临时工作区').detail,
+          )
+        }
+      }
+      const context = await buildPlanContext(claim.workflow, routePackage, planPath)
+      if (context.total_tokens > 60000)
+        return finish('PAUSED', 'context_budget', 'context budget exceeded')
+      const planned = await worker.plan({
+        attempt_id: claim.token,
+        workflow_id: claim.workflow.id,
+        repo_id: claim.workflow.repo_id,
+        request: claim.workflow.request,
+        context,
+        workspace_path: planPath,
+        scope_paths: claim.workflow.scope_paths,
+        package: routePackage,
+      })
+      if (!planned.ok) {
+        return finish('PAUSED', 'plan_failed', planned.error.detail)
+      }
+      const validated = validateRoutePlan(
+        planned.value.output,
+        routePackage,
+        claim.workflow.scope_paths,
+      )
+      if (!validated.ok) {
+        return finish('PAUSED', 'plan_rejected', validated.error.detail)
+      }
+      const committed = await commitPlanWithClaim(
+        claim,
+        routePackage,
+        validated.value.plan,
+        validated.value.digest,
+      )
+      if (!committed.ok) return committed
+      return ok({
+        workflowId: claim.workflow.id,
+        status: 'READY',
+        action: 'planned',
+      })
+    } finally {
+      if (isMirror) await rm(planPath, { recursive: true, force: true }).catch(() => undefined)
     }
-    const committed = await commitPlanWithClaim(
-      claim,
-      routePackage,
-      validated.value.plan,
-      validated.value.digest,
-    )
-    if (!committed.ok) return committed
-    return ok({
-      workflowId: claim.workflow.id,
-      status: 'READY',
-      action: 'planned',
-    })
   }
 
   for (const node of await listWorkflowNodes(

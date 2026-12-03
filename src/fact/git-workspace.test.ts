@@ -32,6 +32,7 @@ import {
   branchFor,
   type GitExec,
   GitWorkspace,
+  managedBaselineBranch,
   type PreparedProject,
   type ProjectBinding,
 } from './git-workspace.js'
@@ -1748,5 +1749,77 @@ describe('git 传输认证 · https 注入', () => {
     const commit = calls.find((c) => c.args.includes('commit'))
     expect(commit?.args).toContain('commit.gpgsign=false')
     expect(commit?.args).toContain('user.email=keel@localhost')
+  })
+})
+
+describe('managed baseline mirror', () => {
+  it('同步远端分支并按 workflowId 独立固定与释放基线引用', async () => {
+    const bareOrigin = realpathSync(mkdtempSync(join(tmpdir(), 'keel-bare-origin-')))
+    const seedClone = realpathSync(mkdtempSync(join(tmpdir(), 'keel-seed-clone-')))
+    try {
+      execFileSync('git', ['init', '--bare', '-q', '-b', 'main', bareOrigin])
+      execFileSync('git', ['clone', '-q', bareOrigin, seedClone])
+      execFileSync('git', ['config', 'user.email', 'o@test'], { cwd: seedClone })
+      execFileSync('git', ['config', 'user.name', 'o'], { cwd: seedClone })
+      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: seedClone })
+      writeFileSync(join(seedClone, 'a.txt'), 'c1\n')
+      execFileSync('git', ['add', '.'], { cwd: seedClone })
+      execFileSync('git', ['commit', '-q', '-m', 'c1'], { cwd: seedClone })
+      const c1 = headOf(seedClone)
+      execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: seedClone })
+
+      const g = new GitWorkspace({ root })
+      const wf1 = randomUUID()
+      const first = await g.prepareManagedBaseline(repoId, `file://${bareOrigin}`, 'main', wf1)
+      expect(first.ok).toBe(true)
+      if (!first.ok) return
+      expect(first.value.baseSha).toBe(c1)
+      expect(first.value.gitDir).toBe(g.managedMirrorPath(repoId))
+      expect(first.value.pinBranch).toBe(managedBaselineBranch(wf1))
+      const pin1Ref = `refs/heads/${first.value.pinBranch}`
+      expect(
+        execFileSync('git', ['-C', first.value.gitDir, 'rev-parse', pin1Ref], {
+          encoding: 'utf8',
+        }).trim(),
+      ).toBe(c1)
+
+      // 远端推进到 c2 后，新 workflow 拿到 c2，旧 pin 仍停在 c1
+      writeFileSync(join(seedClone, 'b.txt'), 'c2\n')
+      execFileSync('git', ['add', '.'], { cwd: seedClone })
+      execFileSync('git', ['commit', '-q', '-m', 'c2'], { cwd: seedClone })
+      const c2 = headOf(seedClone)
+      execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: seedClone })
+
+      const wf2 = randomUUID()
+      const second = await g.prepareManagedBaseline(repoId, `file://${bareOrigin}`, 'main', wf2)
+      expect(second.ok).toBe(true)
+      if (!second.ok) return
+      expect(second.value.baseSha).toBe(c2)
+      const pin2Ref = `refs/heads/${second.value.pinBranch}`
+      expect(
+        execFileSync('git', ['-C', second.value.gitDir, 'rev-parse', pin2Ref], {
+          encoding: 'utf8',
+        }).trim(),
+      ).toBe(c2)
+      expect(
+        execFileSync('git', ['-C', second.value.gitDir, 'rev-parse', pin1Ref], {
+          encoding: 'utf8',
+        }).trim(),
+      ).toBe(c1)
+
+      // release 后 wf1 的 pin 引用被移除，wf2 不受影响
+      await g.releaseManagedBaseline(repoId, wf1)
+      expect(() =>
+        execFileSync('git', ['-C', second.value.gitDir, 'show-ref', '--verify', pin1Ref]),
+      ).toThrow()
+      expect(
+        execFileSync('git', ['-C', second.value.gitDir, 'rev-parse', pin2Ref], {
+          encoding: 'utf8',
+        }).trim(),
+      ).toBe(c2)
+    } finally {
+      rmSync(bareOrigin, { recursive: true, force: true })
+      rmSync(seedClone, { recursive: true, force: true })
+    }
   })
 })

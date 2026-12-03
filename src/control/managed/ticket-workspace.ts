@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { lstat, realpath } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
-import { sha256Text } from '../../shared/canonical-json.js'
+import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { assertPrivateGitDirectory } from '../../shared/private-git.js'
 import { withTrustedGitDirectory } from '../../shared/trusted-git.js'
 
@@ -10,6 +10,7 @@ const run = promisify(execFile)
 
 // 宿主只读检查不得执行由不可信工作区配置的监控器、hooks 或 diff 驱动。
 const SAFE_GIT_ARGS = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'] as const
+const MAX_REPO_CONFIG_BYTES = 1024 * 1024
 
 export interface TicketWorktreeState {
   readonly path: string
@@ -18,21 +19,35 @@ export interface TicketWorktreeState {
   readonly clean: boolean
 }
 
+function safeGitEnv(): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_OPTIONAL_LOCKS: '0',
+  }
+}
+
 async function git(path: string, args: readonly string[], preserveOutput = false): Promise<string> {
   const result = await run('git', [...SAFE_GIT_ARGS, '-C', path, ...args], {
     encoding: 'utf8',
-    env: {
-      PATH: process.env.PATH ?? '/usr/bin:/bin',
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_TERMINAL_PROMPT: '0',
-      GIT_NO_REPLACE_OBJECTS: '1',
-      GIT_OPTIONAL_LOCKS: '0',
-    },
+    env: safeGitEnv(),
     maxBuffer: 8 * 1024 * 1024,
     timeout: 15000,
   })
   return preserveOutput || args.includes('-z') ? result.stdout : result.stdout.trim()
+}
+
+async function gitBuffer(path: string, args: readonly string[]): Promise<Buffer> {
+  const result = await run('git', [...SAFE_GIT_ARGS, '-C', path, ...args], {
+    encoding: 'buffer',
+    env: safeGitEnv(),
+    maxBuffer: 8 * 1024 * 1024,
+    timeout: 15000,
+  })
+  return result.stdout
 }
 
 export async function committedAgentRules(
@@ -206,16 +221,50 @@ export async function isAncestor(
   }
 }
 
+/** 从已提交的 commit 对象树读取 `.jstack/config.json` 摘要，避免依赖本地工作树检出状态。 */
+export async function committedRepoConfigDigest(path: string, commit: string): Promise<string> {
+  if (!/^[a-f0-9]{40,64}$/.test(commit)) return sha256Text('absent')
+  try {
+    const entry = await git(path, ['ls-tree', commit, '--', '.jstack/config.json'])
+    if (entry === '') return sha256Text('absent')
+    const blob = /^100(?:644|755) blob ([a-f0-9]{40,64})\t\.jstack\/config\.json$/.exec(entry)?.[1]
+    if (blob === undefined) return sha256Text('outside-repo-config')
+    const length = Number(await git(path, ['cat-file', '-s', blob]))
+    if (!Number.isSafeInteger(length) || length > MAX_REPO_CONFIG_BYTES) {
+      return sha256Text('oversize-repo-config')
+    }
+    const bytes = await gitBuffer(path, ['cat-file', 'blob', blob])
+    if (bytes.length > MAX_REPO_CONFIG_BYTES) return sha256Text('oversize-repo-config')
+    return sha256CanonicalJson({ path: 'jstack/config.json', bytes: bytes.toString('base64') })
+  } catch {
+    return sha256Text('absent')
+  }
+}
+
 export async function createTicketRepository(
   repoPath: string,
   path: string,
   branch: string,
   base: string,
+  sourceBranch?: string,
 ): Promise<void> {
-  // --no-local 走 Git 对象传输，不复制源仓库的硬链接、alternates、配置或 hooks。
-  await withTrustedGitDirectory((gitDir) =>
-    git(gitDir, ['clone', '--no-local', '--no-checkout', '--', repoPath, path]),
-  )
+  const cloneArgs =
+    sourceBranch === undefined
+      ? ['clone', '--no-local', '--no-checkout', '--', repoPath, path]
+      : [
+          'clone',
+          '--no-local',
+          '--no-checkout',
+          '--single-branch',
+          '--branch',
+          sourceBranch,
+          '--',
+          repoPath,
+          path,
+        ]
+  // --no-local 走 Git 对象传输，不复制源仓库的硬链接、alternates、配置或 hooks；
+  // 指定 sourceBranch 时仅拉取基线引用，避免把同镜像下其他工作流的基线带入副本。
+  await withTrustedGitDirectory((gitDir) => git(gitDir, cloneArgs))
   await git(path, ['checkout', '-b', branch, base])
   await git(path, ['config', 'user.name', 'Keel Managed Executor'])
   await git(path, ['config', 'user.email', 'keel-managed@invalid'])
