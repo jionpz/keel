@@ -350,7 +350,7 @@ token.request()                        // 只置位一次并清空订阅者
 
 `src/ingress/poller.ts`（扫描/调度层）与 `src/cli/managed-ingress.ts`（CLI 控制面接入适配器）共同实现按仓库 `ingress_engine` 分派：
 
-1. **重复与单引擎持有判定**：同一 issue（`repo_id + external_issue`）只要已有任何 `managed_workflow` 记录（不论活跃或 `DONE` / `FAILED` / `CANCELLED` / `PAUSED` 等状态）、`ACTIVE` 的 `managed_issue_claim`，或任一 `legacy-v01` `task`，均返回非空状态字串并由 `scanOnce` 跳过（`skipped += 1`），不重复创建。PR 未合并关闭后的重驱动与 issue 关闭对账归 T5（`#218`）。
+1. **重复与单引擎持有判定**：同一 issue（`repo_id + external_issue`）只要已有任何 `managed_workflow` 记录（不论活跃或 `DONE` / `FAILED` / `CANCELLED` / `PAUSED` 等状态）、`ACTIVE` 的 `managed_issue_claim`，或任一 `legacy-v01` `task`，均返回非空状态字串并由 `scanOnce` 跳过（`skipped += 1`），不重复创建。PR 未合并关闭后的重驱动与 issue 关闭对账见下文「[managed 关闭对账与重驱动（T5 / #218）](#managed-关闭对账与重驱动t5--218)」。
 2. **暂停与人工等待交由托管组件推进**：`WAITING_HUMAN`、`PAUSED` 等工作流由 `serve` 的 `managed` 组件（`src/control/service/components.ts`）或人工恢复推进，poller 只负责首次建单，不推进、不重建。
 3. **配置预检 fail-closed**：`managedIngressPreflight` 在列出 issue 前依次检查（任一失败记 `repo_error` 并跳过该仓库，不影响同轮其他仓库）：
    - `repo.local_path` 已绑定绝对路径且目录可用；
@@ -361,3 +361,19 @@ token.request()                        // 只置位一次并清空订阅者
 6. **request 文本格式**：组装为 ``GitHub issue ${externalRef}：${title}\n\n${body}\n\n来源：${issueUrl}``，按 Unicode 字符截断至最多 16000 个字符；并发碰撞或与 legacy 抢占返回 `CONFLICT` 时视为已认领（`created: false`）。
 7. **前置依赖检查**：`managed` 仓库在未已有 workflow 时沿用同一 `repo.issue_dependency_check` 门禁（`openBlockers > 0` 记 `issue_blocked` 并跳过）。
 8. **分层约束与统一接线**：`src/ingress/` 不直接依赖控制平面，具体实现由 `src/cli/managed-ingress.ts` 经 `buildPollerRuntime` 注入 `PollerDeps.managed` 与 `runIssue` 分支（`poller` 与 `serve` 共用此入口）；`serve` 端到端验收归 T6（`#219`）。
+
+---
+
+## managed 关闭对账与重驱动（T5 / #218）
+
+`src/ingress/reconcile.ts`、`src/ingress/poller.ts`、`src/cli/managed-ingress.ts` 与 `src/control/managed/workflow-control.ts` 共同将关闭对账和 PR 未合并重驱动扩展到 `managed` workflow，并保持 `legacy-v01` 语义完全不变：
+
+1. **issue 关闭对账**：`loadIngestedManagedWorkflows` 每轮列出带 `external_issue`、所属仓库 `provider = 'github'` 且非终态（不在 `DONE | FAILED | CANCELLED`）的 `managed_workflow`，与 legacy 任务合并喂入 `reconcileClosedIssues`。
+   - 已有 `managed_check_target`（`hasBoundPr = true`）时由 `cancellationApplies` 跳过，记 `reconcile_skipped`（`engine: 'managed'`、`reason: 'bound_pr'`），由 PR 合并/关闭事实收口；
+   - 无绑定 PR 且源 issue 在 GitHub 上已关闭时，调用 `cancelManagedIssueWorkflow`（内部走 `cancelManagedWorkflow`）安全取消并释放 `managed_issue_claim`；返回 `CONFLICT`（例如仍有 `RUNNING` ticket/stage 或在途动作）映射为 `advanced: false` 记 `reconcile_noop`，留待下一轮重试。
+2. **PR 未合并关闭重驱动条件**：对同一 issue 最新 workflow 状态为 `PAUSED` 或 `DONE` 且 issue 仍 `open` 带目标 label 时，调用 `findManagedRedriveCandidate`；仅当当前图至少有 1 个绑定 PR 且所有绑定 PR 通过 `observeBoundPullRequest` 均实测为 `CLOSED_UNMERGED` 时允许重驱动。`FAILED`、`CANCELLED`、任一 PR 仍 `OPEN` / `MERGED` 或观测失败，均不触发重驱动。
+3. **重驱动前的占用释放（含 `DONE` claim 释放方式）**：
+   - 前序为 `PAUSED`：`runManagedIssue` 调用 `cancelManagedWorkflow(..., { allowSucceededActions: true })` 安全取消并释放 claim（此时 PR 已实测未合并关闭，放行已完成的 `SUCCEEDED` push/PR 动作，仍拒绝 `EXECUTING` / `UNCERTAIN`）；
+   - 前序为 `DONE`：受数据库不可变触发器保护，不修改 `managed_workflow` 行字段；调用 `releaseDoneWorkflowIssueClaims` 在 `FOR UPDATE NOWAIT` 事务内锁住 `repo_id + issue_ref` 并将该 workflow 及当前图节点名下全部 `ACTIVE` 的 `managed_issue_claim` 置为 `RELEASED`，同时写入 `ManagedWorkflowIssueReleased` 审计事件。
+4. **重驱动上下文注入**：新创建的 `managed_workflow` 保留原有标题行，在其后、issue 正文前插入 ``前序 workflow ${previousWorkflowId} 的 PR #${prNumber}（${prUrl}）已关闭且未合并，本次为重驱动。``，再整体截断至 16000 字符，避免长正文挤掉重驱动背景。
+5. **分层与复用**：`src/ingress/` 仅依赖 `src/contracts/`（`ManagedWorkflowStatus`），全部数据库查询、取消与占用释放适配保留在 `src/cli/managed-ingress.ts` 与 `src/control/managed/workflow-control.ts`。
