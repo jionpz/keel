@@ -1244,3 +1244,131 @@ describe('前置依赖检查（issue #210）', () => {
     })
   })
 })
+
+describe('managed 引擎分派', () => {
+  const REPO_M: RepoRow = {
+    id: 'repo-m',
+    remote_url: 'https://github.com/acme/managed.git',
+    default_branch: 'main',
+    issue_label: 'keel',
+    ingress_engine: 'managed',
+    local_path: '/x',
+  }
+
+  it('预检成功且无既有 workflow 时产出带 managed 参数的驱动请求，且不查 legacy taskStatus', async () => {
+    const taskStatus = vi.fn(async () => undefined)
+    const h = harness({
+      listRepos: async () => [REPO_M],
+      listIssues: async () => issueList([listed(12)]),
+      taskStatus,
+      managed: {
+        preflight: async () =>
+          ok({ routePackagePath: '/pkg/route.json', scopePaths: ['src', 'docs'] }),
+        workflowStatus: async () => undefined,
+      },
+    })
+
+    const round = await scanOnce(h.deps)
+    expect(round.stats.errors).toBe(0)
+    expect(round.stats.skipped).toBe(0)
+    expect(taskStatus).not.toHaveBeenCalled()
+    expect(round.drives).toEqual([
+      {
+        externalRef: 'acme/managed#12',
+        input: {
+          issueUrl: 'https://github.com/acme/managed/issues/12',
+          repoId: 'repo-m',
+          label: 'keel',
+          managed: {
+            externalRef: 'acme/managed#12',
+            issueNumber: 12,
+            remoteUrl: 'https://github.com/acme/managed.git',
+            routePackagePath: '/pkg/route.json',
+            scopePaths: ['src', 'docs'],
+          },
+        },
+      },
+    ])
+  })
+
+  it('预检失败记 repo_error 且跳过 listIssues，不影响同一轮其他 legacy 仓库', async () => {
+    const listIssues = vi.fn(async (repo: RepoRow) =>
+      repo.id === 'repo-a' ? issueList([listed(3)]) : issueList([listed(99)]),
+    )
+    const h = harness({
+      listRepos: async () => [REPO_M, REPO_A],
+      listIssues,
+      managed: {
+        preflight: async () => err(makeError('WORKSPACE_ERROR', 'missing local_path')),
+        workflowStatus: async () => undefined,
+      },
+    })
+
+    const round = await pollOnce(h.deps)
+    expect(round.stats.errors).toBe(1)
+    expect(round.stats.driven).toBe(1)
+    expect(listIssues).toHaveBeenCalledTimes(1)
+    expect(listIssues).toHaveBeenCalledWith(REPO_A)
+    expect(h.logs.find((l) => l.event === 'repo_error')).toMatchObject({
+      repo: 'acme/managed',
+      kind: 'WORKSPACE_ERROR',
+    })
+    expect(h.runCalls).toHaveLength(1)
+    expect(h.runCalls[0]?.repoId).toBe('repo-a')
+  })
+
+  it.each(['RUNNING', 'DONE', 'CLAIMED', 'LEGACY_OWNED'])(
+    'workflowStatus 返回 %s 时跳过且递增 skipped',
+    async (status) => {
+      const h = harness({
+        listRepos: async () => [REPO_M],
+        listIssues: async () => issueList([listed(5)]),
+        managed: {
+          preflight: async () => ok({ routePackagePath: '/pkg/route.json', scopePaths: ['*'] }),
+          workflowStatus: async () => status,
+        },
+      })
+
+      const round = await pollOnce(h.deps)
+      expect(round.stats.skipped).toBe(1)
+      expect(round.stats.driven).toBe(0)
+      expect(h.runCalls).toEqual([])
+    },
+  )
+
+  it('未注入 deps.managed 时，managed 仓库记 repo_error', async () => {
+    const listIssues = vi.fn(async () => issueList([listed(1)]))
+    const h = harness({
+      listRepos: async () => [REPO_M],
+      listIssues,
+    })
+
+    const round = await pollOnce(h.deps)
+    expect(round.stats.errors).toBe(1)
+    expect(listIssues).not.toHaveBeenCalled()
+    expect(h.logs.find((l) => l.event === 'repo_error')).toMatchObject({
+      repo: 'acme/managed',
+      kind: 'CAPABILITY_UNSUPPORTED',
+    })
+  })
+
+  it('存在未关闭前置依赖且检查开启时，记 issue_blocked 且不驱动', async () => {
+    const h = harness({
+      listRepos: async () => [REPO_M],
+      listIssues: async () => issueList([{ ...listed(15), openBlockers: 2 }]),
+      managed: {
+        preflight: async () => ok({ routePackagePath: '/pkg/route.json', scopePaths: ['*'] }),
+        workflowStatus: async () => undefined,
+      },
+    })
+
+    const round = await pollOnce(h.deps)
+    expect(round.stats.blocked).toBe(1)
+    expect(round.stats.driven).toBe(0)
+    expect(h.runCalls).toEqual([])
+    expect(h.logs.find((l) => l.event === 'issue_blocked')).toMatchObject({
+      ref: 'acme/managed#15',
+      openBlockers: 2,
+    })
+  })
+})

@@ -382,6 +382,61 @@ describe('pollerMain · 依赖接线', () => {
     expect(logs.at(-1)).toMatchObject({ event: 'poller', state: 'stopped' })
   })
 
+  it('managed 仓库按引擎分派到 runManagedIssue，不调用 legacy runIssue', async () => {
+    process.env.KEEL_GITHUB_TOKEN = 'ghp_test_token'
+    const signals = fakeSignals()
+    const runLegacyCalls: unknown[] = []
+    const runManagedCalls: unknown[] = []
+    const managedRepo: RepoRow = {
+      ...REPO,
+      ingress_engine: 'managed',
+      local_path: '/tmp/alpha',
+    }
+
+    await runPollerMain(['--interval', '1'], {
+      listRepos: async () => [managedRepo],
+      listIssues: async () =>
+        ok<IssueList>({
+          issues: [{ number: 7, title: 't', state: 'open', isPullRequest: false, labels: [] }],
+          truncated: false,
+        }),
+      managedPreflight: async () => ok({ routePackagePath: '/pkg/route.json', scopePaths: ['*'] }),
+      managedWorkflowStatus: async () => undefined,
+      runManagedIssue: async (input) => {
+        runManagedCalls.push(input)
+        return ok<PollIssueOutcome>({ created: true })
+      },
+      runIssue: async (input) => {
+        runLegacyCalls.push(input)
+        return ok<PollIssueOutcome>({ created: true })
+      },
+      acquireLock: async () => fakeLock().lock,
+      log: () => undefined,
+      now: () => '2026-11-04T00:00:00.000Z',
+      signals: signals.source,
+      sleep: async () => {
+        signals.fire('SIGTERM')
+      },
+    })
+
+    expect(process.exitCode).toBeUndefined()
+    expect(runLegacyCalls).toEqual([])
+    expect(runManagedCalls).toEqual([
+      {
+        issueUrl: 'https://github.com/acme/alpha/issues/7',
+        repoId: 'repo-a',
+        label: 'triage',
+        managed: {
+          externalRef: 'acme/alpha#7',
+          issueNumber: 7,
+          remoteUrl: 'https://github.com/acme/alpha.git',
+          routePackagePath: '/pkg/route.json',
+          scopePaths: ['*'],
+        },
+      },
+    ])
+  })
+
   it('停止后关闭连接池 —— 否则 pg 的 idle client 让进程挂着不退出', async () => {
     process.env.KEEL_GITHUB_TOKEN = 'ghp_test_token'
     const signals = fakeSignals()

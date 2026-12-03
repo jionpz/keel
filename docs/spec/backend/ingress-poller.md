@@ -342,4 +342,22 @@ token.request()                        // 只置位一次并清空订阅者
 - `ingress_engine`（`text NOT NULL DEFAULT 'legacy'`，约束 `'legacy' | 'managed'`）：决定 poller 接入分派目标，由 `register-repo --ingress-engine` 切换。设为 `managed` 时须配合 `--local-path` 绑定本地项目目录；未绑定时 `register-repo` 打印警告但不阻断注册（实际运行由 T3 poller 记 `repo_error`）。
 - `route_package_path`（可空 `text`，绝对路径且 ≤ 4096 字符）：单仓库覆盖 jstack route 包 JSON 文件；`--route-package` 写入前校验为常规文件、≤ 2 MiB 且通过 `validateRoutePackage`。未设置时运行期回退全局 `KEEL_JSTACK_ROUTE_PACKAGE`。
 - `default_scope_paths`（可空 `jsonb`，1..50 项相对规范路径）：`--default-scope` 校验与 `normalizedScopePaths` 共用同一实现（允许 `'*'` 全仓通配，拒绝 `.`、`..`、绝对路径与反斜杠）。未设置时运行期默认全仓 `['*']`。
-- 三个参数均遵循 `register-repo` 既有语义：重复注册不传即保留原值，传入且变化时才更新，非法值写库前拒绝。T3 将在此基础上落地 poller 分派逻辑。
+- 三个参数均遵循 `register-repo` 既有语义：重复注册不传即保留原值，传入且变化时才更新，非法值写库前拒绝。分派落地见下文「[managed 引擎分派（T3 / #216）](#managed-引擎分派t3--216)」。
+
+---
+
+## managed 引擎分派（T3 / #216）
+
+`src/ingress/poller.ts`（扫描/调度层）与 `src/cli/managed-ingress.ts`（CLI 控制面接入适配器）共同实现按仓库 `ingress_engine` 分派：
+
+1. **重复与单引擎持有判定**：同一 issue（`repo_id + external_issue`）只要已有任何 `managed_workflow` 记录（不论活跃或 `DONE` / `FAILED` / `CANCELLED` / `PAUSED` 等状态）、`ACTIVE` 的 `managed_issue_claim`，或任一 `legacy-v01` `task`，均返回非空状态字串并由 `scanOnce` 跳过（`skipped += 1`），不重复创建。PR 未合并关闭后的重驱动与 issue 关闭对账归 T5（`#218`）。
+2. **暂停与人工等待交由托管组件推进**：`WAITING_HUMAN`、`PAUSED` 等工作流由 `serve` 的 `managed` 组件（`src/control/service/components.ts`）或人工恢复推进，poller 只负责首次建单，不推进、不重建。
+3. **配置预检 fail-closed**：`managedIngressPreflight` 在列出 issue 前依次检查（任一失败记 `repo_error` 并跳过该仓库，不影响同轮其他仓库）：
+   - `repo.local_path` 已绑定绝对路径且目录可用；
+   - route 包可用（≤ 2 MiB、合法 JSON、通过 `validateRoutePackage`）；
+   - route 包的 `completion_target` 必须为 `'pr_ready'`。
+4. **route 包与 scope 优先级**：`repo.route_package_path` 优先；为空时回退读取 `KEEL_JSTACK_ROUTE_PACKAGE`（trim 后非空有效）。默认 scope 取 `repo.default_scope_paths ?? ['*']`。
+5. **工作区根路径**：传入 `createManagedWorkflow` 的 `worktreeRoot` 为 `join(resolveKeelHome(), 'workflows', repoId)`，基线来源为 `baselineSource: 'remote_mirror'`（详见 ADR-0017）。
+6. **request 文本格式**：组装为 ``GitHub issue ${externalRef}：${title}\n\n${body}\n\n来源：${issueUrl}``，按 Unicode 字符截断至最多 16000 个字符；并发碰撞或与 legacy 抢占返回 `CONFLICT` 时视为已认领（`created: false`）。
+7. **前置依赖检查**：`managed` 仓库在未已有 workflow 时沿用同一 `repo.issue_dependency_check` 门禁（`openBlockers > 0` 记 `issue_blocked` 并跳过）。
+8. **分层约束与统一接线**：`src/ingress/` 不直接依赖控制平面，具体实现由 `src/cli/managed-ingress.ts` 经 `buildPollerRuntime` 注入 `PollerDeps.managed` 与 `runIssue` 分支（`poller` 与 `serve` 共用此入口）；`serve` 端到端验收归 T6（`#219`）。
