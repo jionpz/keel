@@ -242,7 +242,7 @@ security_related: boolean
 /**
  * 某阶段的结构化结论。状态机转移守卫的唯一输入源 —— 守卫必须读枚举，不能解析自由文本。建模为按 stage 判别的联合，使守卫在类型层面就能被收窄。
  */
-export type AStageOutcome = (PmOutcome | PmActionableOutcome | PmClarificationOutcome | PmEvidenceRejectionOutcome | PmRejectionOutcome | BrainstormOutcome | RfcDraftOutcome | CriticOutcome | DevelopOutcome | VerificationOutcome)
+export type AStageOutcome = (PmOutcome | PmActionableOutcome | PmClarificationOutcome | PmEvidenceRejectionOutcome | PmRejectionOutcome | BrainstormOutcome | RfcDraftOutcome | CriticOutcome | DevelopOutcome | VerificationOutcome | ReviseOutcome)
 
 export interface PmOutcome {
 schema_version: "1.0"
@@ -360,6 +360,27 @@ reason: string
 details?: {
 failed_criteria?: string[]
 report_ref?: string
+}
+}
+/**
+ * 外部 PR 审核返工阶段的结构化结论。
+ */
+export interface ReviseOutcome {
+schema_version: "1.0"
+run_id: string
+stage: "revise"
+verdict: ("revised" | "blocked")
+reason: string
+/**
+ * 仅配置 header 模板时需要；type/scope 还须通过仓库闭合枚举校验，summary 语言跟随 issue。
+ */
+commit_message?: {
+type: string
+scope: string
+summary: string
+}
+details?: {
+
 }
 }
 

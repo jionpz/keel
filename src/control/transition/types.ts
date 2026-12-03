@@ -73,6 +73,24 @@ export type TransitionEvent =
       readonly closedAt: string | null
       readonly reason: 'pr_closed_unmerged'
     }
+  /** 外部 PR 审核要求修改：进入 S-REVISING 或超过上限转 S-HUMAN_REVIEW */
+  | {
+      readonly type: 'ReviewChangesRequested'
+      readonly prNumber: number
+      readonly commentId: number
+      readonly headSha: string
+      readonly reviewer: string
+      readonly sanitizedBody?: string
+      readonly repoId?: string
+    }
+  /** 返工验证通过并普通推送到原 PR 分支后，回到 S-PR_OPEN 继续等待 */
+  | {
+      readonly type: 'RevisionPushed'
+      readonly prNumber: number
+      readonly headSha: string
+      readonly revisionRound: number
+      readonly reviewCommentId: number
+    }
   /**
    * 取消（T-040）。缺省来源是人工 / 外部命令。
    *
@@ -117,6 +135,10 @@ export interface TransitionFacts {
   readonly max_stage_attempts: number
   /** capability_request 判定点的 Policy 结论 */
   readonly capability_allowed: boolean
+  /** 当前 PR 已触发的外部审核返工轮数（T-046 / T-047 用） */
+  readonly revision_rounds?: number
+  /** 每个 PR 外部审核返工的轮数上限（T-046 / T-047 用） */
+  readonly max_revision_rounds?: number
 }
 
 // ─────────────────────────────── 副作用 ───────────────────────────────

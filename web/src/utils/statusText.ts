@@ -30,6 +30,7 @@ const LEGACY_STATUS_LABELS: Readonly<Record<string, string>> = {
   'S-HUMAN_REVIEW': '待你处理',
   'S-QA': '进行中',
   'S-REVIEW': '进行中',
+  'S-REVISING': '进行中',
   'S-PR_OPEN': 'PR 待合并',
   'S-PAUSED': '已暂停',
   'S-DONE': '已完成',

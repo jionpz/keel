@@ -808,6 +808,192 @@ export class GitWorkspace {
   }
 
   /**
+   * 外部审核返工前同步原 PR 分支：
+   * 1. 从远端 fetch PR 分支与目标分支，核对 PR head SHA 未漂移；
+   * 2. 以远端 PR 分支当前 head 为基础（保留他人已推送的提交），不 rebase、不强推；
+   * 3. 将目标分支合并进 PR 分支（普通 merge 提交，无冲突时完成）。
+   */
+  async prepareRevisionBranch(input: {
+    readonly project: PreparedProject
+    readonly taskId: string
+    readonly remoteUrl: string
+    readonly headBranch: string
+    readonly baseBranch: string
+    readonly expectedHeadSha: string
+    readonly commitAuthor?: string
+  }): Promise<
+    Result<{ readonly path: string; readonly branch: string; readonly headSha: string }>
+  > {
+    const expectedBranch = branchFor(input.taskId)
+    if (input.headBranch !== expectedBranch || !input.headBranch.startsWith('ai/')) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          `返工只允许在任务原分支 ${expectedBranch} 上工作，收到：${input.headBranch}`,
+        ),
+      )
+    }
+    return this.withRepoLock(input.project.repoId, 'revise-prepare', async () => {
+      const { gitDir } = input.project
+      const remoteHeadRef = `refs/remotes/origin/${input.headBranch}`
+      const remoteBaseRef = `refs/remotes/origin/${input.baseBranch}`
+      try {
+        await this.execGit(
+          [
+            '-C',
+            gitDir,
+            'fetch',
+            input.remoteUrl,
+            `+refs/heads/${input.headBranch}:${remoteHeadRef}`,
+            `+refs/heads/${input.baseBranch}:${remoteBaseRef}`,
+          ],
+          { auth: input.remoteUrl },
+        )
+      } catch (e) {
+        return err(
+          makeError(
+            'WORKSPACE_ERROR',
+            `拉取 PR 分支 ${input.headBranch} 与目标分支 ${input.baseBranch} 失败：${this.redact(e)}`,
+          ),
+        )
+      }
+
+      let remoteHeadSha = ''
+      let remoteBaseSha = ''
+      try {
+        remoteHeadSha = (
+          await this.execGit(['-C', gitDir, 'rev-parse', remoteHeadRef])
+        ).stdout.trim()
+        remoteBaseSha = (
+          await this.execGit(['-C', gitDir, 'rev-parse', remoteBaseRef])
+        ).stdout.trim()
+      } catch (e) {
+        return err(makeError('WORKSPACE_ERROR', `解析远端分支提交失败：${this.redact(e)}`))
+      }
+
+      if (remoteHeadSha !== input.expectedHeadSha) {
+        return err(
+          makeError(
+            'STALE_EVIDENCE',
+            `PR 分支远端 HEAD(${remoteHeadSha}) 已变化，不再匹配审核提交 ${input.expectedHeadSha}`,
+          ),
+        )
+      }
+
+      const wt = this.worktreePath(input.taskId)
+      if (existsSync(wt)) {
+        const inspected = await this.inspectWorktree(wt, input.headBranch)
+        if (!inspected.ok) return err(inspected.error)
+        const dirty = await this.isDirty(input.taskId)
+        if (!dirty.ok) return err(dirty.error)
+        if (dirty.value) {
+          return err(makeError('WORKSPACE_ERROR', `返工工作区 ${wt} 不干净，拒绝覆盖本地改动`))
+        }
+      } else {
+        await mkdir(join(this.root, 'worktrees'), { recursive: true })
+        const existsLocal = await this.branchExists(gitDir, input.headBranch)
+        const args = existsLocal
+          ? ['worktree', 'add', wt, input.headBranch]
+          : ['worktree', 'add', '-b', input.headBranch, wt, remoteHeadRef]
+        try {
+          await this.execGit(['-C', gitDir, ...args])
+        } catch (first) {
+          try {
+            await this.execGit(['-C', gitDir, 'worktree', 'prune'])
+            await this.execGit(['-C', gitDir, ...args])
+          } catch (second) {
+            return err(
+              workspaceError('worktree_failed', {
+                path: wt,
+                branch: input.headBranch,
+                reason: this.redact(first),
+                retry_reason: this.redact(second),
+              }),
+            )
+          }
+        }
+      }
+
+      let localHeadSha = ''
+      try {
+        localHeadSha = (await this.execGit(['-C', wt, 'rev-parse', 'HEAD'])).stdout.trim()
+      } catch (e) {
+        return err(makeError('WORKSPACE_ERROR', `读取工作树 HEAD 失败：${this.redact(e)}`))
+      }
+
+      if (localHeadSha !== remoteHeadSha) {
+        if (await this.isAncestor(wt, localHeadSha, remoteHeadSha)) {
+          try {
+            await this.execGit(['-C', wt, 'merge', '--ff-only', remoteHeadRef])
+          } catch (e) {
+            return err(makeError('WORKSPACE_ERROR', `快进同步 PR 远端提交失败：${this.redact(e)}`))
+          }
+        } else if (!(await this.isAncestor(wt, remoteHeadSha, localHeadSha))) {
+          return err(
+            makeError(
+              'CONFLICT',
+              `本地分支 ${input.headBranch}(${localHeadSha}) 与远端(${remoteHeadSha})已分叉，拒绝变基或强推`,
+            ),
+          )
+        }
+      }
+
+      let currentHeadSha = ''
+      try {
+        currentHeadSha = (await this.execGit(['-C', wt, 'rev-parse', 'HEAD'])).stdout.trim()
+      } catch (e) {
+        return err(makeError('WORKSPACE_ERROR', `读取工作树 HEAD 失败：${this.redact(e)}`))
+      }
+
+      if (!(await this.isAncestor(wt, remoteBaseSha, currentHeadSha))) {
+        const identity = commitIdentityFor(input.commitAuthor)
+        try {
+          await this.exec(
+            'git',
+            [
+              '-C',
+              wt,
+              '-c',
+              `user.name=${identity.authorName}`,
+              '-c',
+              `user.email=${identity.authorEmail}`,
+              '-c',
+              'commit.gpgsign=false',
+              'merge',
+              '--no-edit',
+              remoteBaseRef,
+            ],
+            {
+              env: {
+                ...process.env,
+                GIT_AUTHOR_NAME: identity.authorName,
+                GIT_AUTHOR_EMAIL: identity.authorEmail,
+                GIT_COMMITTER_NAME: identity.committerName,
+                GIT_COMMITTER_EMAIL: identity.committerEmail,
+              },
+            },
+          )
+        } catch (e) {
+          await this.execGit(['-C', wt, 'merge', '--abort']).catch(() => undefined)
+          return err(
+            makeError(
+              'WORKSPACE_ERROR',
+              `合并目标分支 ${input.baseBranch} 到 ${input.headBranch} 失败：${this.redact(e)}`,
+            ),
+          )
+        }
+      }
+
+      try {
+        const finalHead = (await this.execGit(['-C', wt, 'rev-parse', 'HEAD'])).stdout.trim()
+        return ok({ path: wt, branch: input.headBranch, headSha: finalHead })
+      } catch (e) {
+        return err(makeError('WORKSPACE_ERROR', `读取合并后 HEAD 失败：${this.redact(e)}`))
+      }
+    })
+  }
+
+  /**
    * 把该 Task 的分支 push 到远程。
    *
    * 只允许 `ai/*` 分支；不使用 `--force`。
@@ -989,6 +1175,15 @@ export class GitWorkspace {
   private async branchExists(gitDir: string, branch: string): Promise<boolean> {
     try {
       await this.execGit(['-C', gitDir, 'rev-parse', '--verify', `refs/heads/${branch}`])
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private async isAncestor(wt: string, ancestor: string, descendant: string): Promise<boolean> {
+    try {
+      await this.execGit(['-C', wt, 'merge-base', '--is-ancestor', ancestor, descendant])
       return true
     } catch {
       return false

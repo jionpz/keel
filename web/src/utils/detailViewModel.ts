@@ -1146,7 +1146,7 @@ function mapLegacyMilestoneIndex(status: string): number {
   if (status === 'S-NEW' || status === 'S-NEED_CLARIFICATION' || status === 'S-PM_ANALYZING')
     return 0
   if (status === 'S-BRAINSTORM' || status === 'S-RFC_DRAFT' || status === 'S-RFC_READY') return 1
-  if (status === 'S-DEVELOPING' || status === 'S-HUMAN_REVIEW') return 2
+  if (status === 'S-DEVELOPING' || status === 'S-HUMAN_REVIEW' || status === 'S-REVISING') return 2
   if (status === 'S-QA' || status === 'S-REVIEW') return 3
   return 4
 }
@@ -1154,7 +1154,7 @@ function mapLegacyMilestoneIndex(status: string): number {
 function legacyRunMilestoneIndex(stage: string): number | null {
   if (stage === 'pm' || stage === 'brainstorm' || stage === 'rfc_draft' || stage === 'rfc_ready')
     return 1
-  if (stage === 'develop') return 2
+  if (stage === 'develop' || stage === 'revise') return 2
   if (stage === 'qa' || stage === 'review') return 3
   if (stage === 'land' || stage === 'deliver') return 4
   return null

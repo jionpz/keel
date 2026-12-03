@@ -47,6 +47,7 @@ import { GitHubProvider } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import { GitHubRepoSignals } from '../fact/github-repo-signals.js'
 import type { TaskStatus } from '../shared/ids.js'
+import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
 import { parseArgs } from './argv.js'
 import { resolveHumanReviewTtlMs } from './human-review-ttl.js'
 import { statusMain } from './status.js'
@@ -360,6 +361,7 @@ export interface RunTaskOptions {
    */
   readonly tokenResolver?: TokenResolver
   readonly toolPolicy?: ToolPolicyDocument
+  readonly reviewRework?: ReviewReworkConfig
 }
 
 export interface RunTaskResult {
@@ -394,6 +396,10 @@ export async function runTask(
 
   const repoSignalsConfig = resolveRepoSignalsConfig()
   if (!repoSignalsConfig.ok) return repoSignalsConfig
+
+  const reviewRework =
+    opts.reviewRework === undefined ? parseReviewReworkConfig(process.env) : ok(opts.reviewRework)
+  if (!reviewRework.ok) return reviewRework
 
   const gateway = await resolveTaskCiGateway(ci, taskId, opts.tokenResolver)
   if (!gateway.ok) return gateway
@@ -452,6 +458,7 @@ export async function runTask(
           binding,
           gateway.value,
           humanReviewTtl.value,
+          reviewRework.value.maxRounds,
         ),
         sessions: new HarnessSessionManager(),
         adapter: createHarnessAdapter(harness.value, undefined),
@@ -471,10 +478,16 @@ export async function runTask(
       },
       {
         maxSteps,
+        reviewRework: reviewRework.value,
         ...(opts.observePrOnly === true ? { observePrOnly: true } : {}),
         ...(gateway.value === undefined
           ? { externalCi: async () => (ci === 'failed' ? 'failed' : 'passed') }
-          : { ci: gateway.value, pullRequests: gateway.value, requiredChecks: gateway.value }),
+          : {
+              ci: gateway.value,
+              pullRequests: gateway.value,
+              requiredChecks: gateway.value,
+              issues: gateway.value,
+            }),
       },
     )
     if (!result.ok) return result
@@ -579,7 +592,10 @@ KEEL_MODEL_ALLOWLIST 可选逗号分隔的允许模型；配置中出现的模�
 thinking 只由支持它的 harness（当前 Pi）消费；其它 harness 配了 thinking 会拒绝启动。
 --wall-clock 显式覆盖 stage 墙钟硬上限（秒）；缺省按 stage 策略（develop 12h）；只接受正整数，非法值拒绝。
 KEEL_HUMAN_REVIEW_TTL_H 控制 S-HUMAN_REVIEW 的超时自动弃单（小时，缺省 24；0 = 关闭；非法值启动即报错）。
-KEEL_REPO_SIGNALS_DAYS PM 仓库信号回看天数（缺省 14）；KEEL_REPO_SIGNALS_MAX_TOKENS 该 section 的 token 上限（缺省 1200）。`)
+KEEL_REPO_SIGNALS_DAYS PM 仓库信号回看天数（缺省 14）；KEEL_REPO_SIGNALS_MAX_TOKENS 该 section 的 token 上限（缺省 1200）。
+KEEL_REVIEW_TRUSTED_REVIEWERS 外部 PR 审核可信作者名单（逗号分隔；默认空，为空时关闭外部审核返工）。
+KEEL_REVIEW_HMAC_SECRET 外部 PR 审核标记的 HMAC-SHA256 共享密钥（默认空；配置后要求标记带合法 sig）。
+KEEL_REVIEW_MAX_ROUNDS 每个 PR 外部审核返工轮数上限（默认 2）。`)
     return
   }
   const mode = readLivenessMode('run-task')

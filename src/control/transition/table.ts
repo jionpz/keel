@@ -8,7 +8,7 @@
  * 表中不含 control_mode 转移（C-*）与 Run 级转移（R-*），它们各有自己的表。
  */
 
-import type { Stage } from '../../shared/ids.js'
+import { DEFAULT_REVIEW_MAX_ROUNDS, type Stage } from '../../shared/ids.js'
 import type { SideEffect, TransitionEvent, TransitionFacts, TransitionRule } from './types.js'
 
 /**
@@ -464,6 +464,39 @@ export const TASK_TRANSITIONS: readonly TransitionRule[] = [
     guardText: '人工等待由 CI 触发且已绑定 GitHub PR 检查通过',
     to: 'S-PR_OPEN',
     effects: [{ kind: 'CancelTimer', timer: 'human_review_ttl' }],
+    ignoresControlMode: false,
+  },
+  {
+    id: 'T-046',
+    from: 'S-PR_OPEN',
+    on: ['ReviewChangesRequested'],
+    guard: (f) => (f.revision_rounds ?? 0) < (f.max_revision_rounds ?? DEFAULT_REVIEW_MAX_ROUNDS),
+    guardText: 'revision_rounds < max_revision_rounds',
+    to: 'S-REVISING',
+    effects: [nextRun('revise')],
+    ignoresControlMode: false,
+  },
+  {
+    id: 'T-047',
+    from: 'S-PR_OPEN',
+    on: ['ReviewChangesRequested'],
+    guard: (f) => (f.revision_rounds ?? 0) >= (f.max_revision_rounds ?? DEFAULT_REVIEW_MAX_ROUNDS),
+    guardText: 'revision_rounds >= max_revision_rounds',
+    to: 'S-HUMAN_REVIEW',
+    effects: [
+      { kind: 'NotifyHuman', reason: 'revision_limit_reached' },
+      { kind: 'StartTimer', timer: 'human_review_ttl' },
+    ],
+    ignoresControlMode: false,
+  },
+  {
+    id: 'T-048',
+    from: 'S-REVISING',
+    on: ['RevisionPushed'],
+    guard: null,
+    guardText: '—',
+    to: 'S-PR_OPEN',
+    effects: [],
     ignoresControlMode: false,
   },
 

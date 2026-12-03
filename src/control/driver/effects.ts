@@ -299,6 +299,7 @@ function roleFor(stage: Stage): string {
     develop: 'Developer',
     qa: 'QA',
     review: 'Reviewer',
+    revise: 'Developer',
   }
   return map[stage]
 }

@@ -84,6 +84,7 @@ export const KEEL_STAGE_PROFILE: Readonly<Record<Stage, string>> = {
   develop: 'developer',
   qa: 'verifier',
   review: 'reviewer',
+  revise: 'developer',
 }
 
 const TOP_LEVEL_KEYS = new Set([

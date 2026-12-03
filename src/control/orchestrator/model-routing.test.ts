@@ -62,6 +62,7 @@ const VERDICTS: Readonly<Record<Stage, string>> = {
   develop: 'implemented',
   qa: 'pass',
   review: 'pass',
+  revise: 'revised',
 }
 
 class RecordingAdapter implements HarnessAdapter {

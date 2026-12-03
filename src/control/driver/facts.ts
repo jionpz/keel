@@ -12,6 +12,7 @@
 import type { PoolClient } from 'pg'
 import type { DecisionPoint, FactSet, PolicyEngine } from '../../contracts/policy-engine.js'
 import { LATEST_CI_REVIEW_SQL, PR_BINDING_FILTER } from '../../fact/task-pull-request.js'
+import { DEFAULT_REVIEW_MAX_ROUNDS } from '../../shared/ids.js'
 import type { TransitionEvent, TransitionFacts } from '../transition/types.js'
 
 /** 重试上限。v0.1 写死，日后从配置读 */
@@ -26,8 +27,24 @@ export const CURRENT_CI_REVIEW_SQL = `
     ORDER BY seq DESC LIMIT 1
   ), false)`
 
-/** 某阶段已用的尝试次数 */
+/** 某阶段已用的尝试次数；revise 阶段按本轮返工起点起算 */
 async function attemptsOf(c: PoolClient, taskId: string, stage: string): Promise<number> {
+  if (stage === 'revise') {
+    const r = await c.query<{ n: string }>(
+      `SELECT count(*) AS n FROM run
+       WHERE task_id = $1 AND stage = 'revise'
+         AND attempt >= COALESCE((
+           SELECT (payload->>'starting_attempt')::integer
+           FROM event
+           WHERE task_id = $1 AND type = 'TaskStatusChanged'
+             AND payload->>'transition' = 'T-046'
+             AND payload ? 'starting_attempt'
+           ORDER BY seq DESC LIMIT 1
+         ), 1)`,
+      [taskId],
+    )
+    return Number(r.rows[0]?.n ?? 0)
+  }
   const r = await c.query<{ n: string }>(
     'SELECT count(*) AS n FROM run WHERE task_id = $1 AND stage = $2',
     [taskId, stage],
@@ -90,7 +107,7 @@ export async function loadTransitionFacts(
   c: PoolClient,
   taskId: string,
   event: TransitionEvent,
-  deps: { policy: PolicyEngine; now: string },
+  deps: { policy: PolicyEngine; now: string; maxRevisionRounds?: number },
 ): Promise<TransitionFacts> {
   const outcome = await latestStageOutcome(c, taskId)
   const devAttempts = await attemptsOf(c, taskId, 'develop')
@@ -99,19 +116,28 @@ export async function loadTransitionFacts(
   const stageAttempts = eventStage === undefined ? 0 : await attemptsOf(c, taskId, eventStage)
 
   const isCapability = event.type === 'CapabilityRequested'
+  const prNumber = event.type === 'ReviewChangesRequested' ? event.prNumber : null
   const pr = await c.query<{
     has_bound_pr: boolean
     awaiting_ci_review: boolean
     has_running_run: boolean
+    revision_rounds: string
   }>(
     `SELECT EXISTS (SELECT 1 FROM event WHERE task_id=$1 AND ${PR_BINDING_FILTER}) AS has_bound_pr,
             (${CURRENT_CI_REVIEW_SQL}) AS awaiting_ci_review,
-            EXISTS (SELECT 1 FROM run WHERE task_id=$1 AND status='RUNNING') AS has_running_run`,
-    [taskId],
+            EXISTS (SELECT 1 FROM run WHERE task_id=$1 AND status='RUNNING') AS has_running_run,
+            (SELECT count(*) FROM pr_review_revision
+             WHERE task_id=$1
+               AND ($2::integer IS NULL OR pr_number=$2)
+               AND outcome IN ('revising', 'pushed', 'human_review')) AS revision_rounds`,
+    [taskId, prNumber],
   )
+  const row = pr.rows[0]
 
   return {
-    ...pr.rows[0],
+    has_bound_pr: row?.has_bound_pr ?? false,
+    awaiting_ci_review: row?.awaiting_ci_review ?? false,
+    has_running_run: row?.has_running_run ?? false,
     verdict: outcome?.verdict ?? null,
     needs_design: outcome?.needs_design ?? false,
     dev_attempts: devAttempts,
@@ -119,6 +145,8 @@ export async function loadTransitionFacts(
     stage_attempts: stageAttempts,
     max_stage_attempts: MAX_STAGE_ATTEMPTS,
     capability_allowed: isCapability ? await capabilityAllowed(c, taskId, deps, event) : false,
+    revision_rounds: Number(row?.revision_rounds ?? 0),
+    max_revision_rounds: deps.maxRevisionRounds ?? DEFAULT_REVIEW_MAX_ROUNDS,
   }
 }
 
