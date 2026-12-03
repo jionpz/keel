@@ -120,7 +120,7 @@ chmod 0755 "${KEEL_BIN_DIR}/keel"
 cat > "${KEEL_BIN_DIR}/keel-migrate" <<EOF
 #!/bin/sh
 set -eu
-export DATABASE_URL="\${DATABASE_URL:-\${KEEL_DATABASE_URL:-}}"
+export DATABASE_URL="\${KEEL_DATABASE_URL:-\${DATABASE_URL:-postgres://localhost/keel_dev}}"
 cd '${escaped_install_dir}/current'
 if [ "\$#" -eq 0 ]; then
   exec ./node_modules/.bin/node-pg-migrate up
@@ -149,4 +149,4 @@ echo ""
 echo "常用命令："
 echo "  keel --help"
 echo "  keel doctor --scope ticket"
-echo "  DATABASE_URL=postgres://localhost/keel_dev keel-migrate"
+echo "  KEEL_DATABASE_URL=postgres://localhost/keel_dev keel-migrate"

@@ -252,5 +252,6 @@ describe('JT-07 doctor', () => {
     expect(report.ok).toBe(false)
     expect(report.trial).toBeNull()
     expect(report.database.detail).toBe('postgres://*** connection refused')
+    expect(report.blockers.join('\n')).toContain('createdb keel_dev && keel-migrate')
   })
 })
