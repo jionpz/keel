@@ -30,7 +30,7 @@ import { type ManagedTicketWorker, tickManagedTicket } from './ticket-runtime.js
 import { claimManagedTicketTask, withManagedTicketClaim } from './ticket-store.js'
 import { waitForTicketLockWaiter } from './ticket-test-utils.js'
 import { diffDigest } from './ticket-workspace.js'
-import { cancelManagedWorkflow } from './workflow-control.js'
+import { cancelManagedWorkflow, releaseDoneWorkflowIssueClaims } from './workflow-control.js'
 import {
   commitManagedWorkflowPlan,
   createManagedWorkflow,
@@ -644,6 +644,79 @@ describe('managed workflow cancellation', () => {
       expect(active.rowCount).toBe(3)
     },
   )
+
+  it.each(['EXECUTING', 'UNCERTAIN', 'SUCCEEDED'])(
+    'allowSucceededActions=true 时：%s 动作只在 EXECUTING/UNCERTAIN 阻止取消，SUCCEEDED 可安全交接',
+    async (status) => {
+      const seeded = await materialized()
+      const action = await actionFor(seeded.node.ticket_task_id, seeded.repoId)
+      await asRole('keel_control', async (c) => {
+        await c.query(`UPDATE managed_action_outbox SET status='LEASED' WHERE id=$1`, [
+          action.outboxId,
+        ])
+        await c.query(`UPDATE managed_action_outbox SET status='EXECUTING' WHERE id=$1`, [
+          action.outboxId,
+        ])
+        if (status !== 'EXECUTING') {
+          await c.query(`UPDATE managed_action_outbox SET status=$2 WHERE id=$1`, [
+            action.outboxId,
+            status,
+          ])
+        }
+      })
+      const res = await cancelManagedWorkflow(seeded.workflowId, 1, reason, now(), {
+        allowSucceededActions: true,
+      })
+      const active = await asRole('keel_control', (c) =>
+        c.query(`SELECT id FROM managed_issue_claim WHERE status='ACTIVE'`),
+      )
+      const projection = await getManagedWorkflowProjection(seeded.workflowId)
+      if (!projection.ok) throw new Error(projection.error.detail)
+      if (status === 'SUCCEEDED') {
+        expect(res.ok).toBe(true)
+        expect(projection.value.workflow.status).toBe('CANCELLED')
+        expect(active.rowCount).toBe(0)
+      } else {
+        expect(res).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+        expect(active.rowCount).toBe(3)
+      }
+    },
+  )
+
+  it('releaseDoneWorkflowIssueClaims 仅对 DONE workflow 释放遗留 claim 并写入事件', async () => {
+    const seeded = await materialized()
+    expect(
+      await releaseDoneWorkflowIssueClaims(seeded.workflowId, 'not done yet', now()),
+    ).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+
+    await asOwner((c) =>
+      c.query("UPDATE managed_workflow SET status='DONE' WHERE id=$1", [seeded.workflowId]),
+    )
+    const released = await releaseDoneWorkflowIssueClaims(
+      seeded.workflowId,
+      'PR #5 closed unmerged',
+      now(),
+    )
+    expect(released.ok).toBe(true)
+    if (!released.ok) return
+    expect(released.value.releasedClaimIds).toHaveLength(3)
+
+    const active = await asRole('keel_control', (c) =>
+      c.query(`SELECT id FROM managed_issue_claim WHERE status='ACTIVE'`),
+    )
+    expect(active.rowCount).toBe(0)
+
+    const events = await asRole('keel_control', (c) =>
+      c.query(
+        "SELECT type, payload FROM managed_workflow_event WHERE workflow_id=$1 AND type='ManagedWorkflowIssueReleased'",
+        [seeded.workflowId],
+      ),
+    )
+    expect(events.rowCount).toBe(1)
+  })
 })
 
 describe('managed workflow runtime', () => {

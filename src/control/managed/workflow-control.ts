@@ -18,12 +18,16 @@ export interface ManagedWorkflowCancellation {
 /**
  * 只在静止边界交接；NOWAIT 锁失败时回滚，避免与决策、gateway 和 archive 的锁序互等。
  * 新流程另行创建，失败可以重试，不改写旧绑定或把旧证据当成新流程通过。
+ *
+ * `options.allowSucceededActions` 仅用于在已核实绑定 PR 未合并关闭后触发重驱动时放行
+ * 已完成的历史 push/PR 动作（仍阻止 EXECUTING / UNCERTAIN）。
  */
 export async function cancelManagedWorkflow(
   workflowId: string,
   graphVersion: number,
   reason: string,
   now: string,
+  options: { readonly allowSucceededActions?: boolean } = {},
 ): Promise<Result<ManagedWorkflowCancellation>> {
   if (!Number.isInteger(graphVersion) || graphVersion < 0 || !reason.trim()) {
     return err(makeError('SCHEMA_VIOLATION', '取消流程需要非负图版本与非空理由'))
@@ -90,9 +94,13 @@ export async function cancelManagedWorkflow(
          WHERE i.task_id=ANY($1::uuid[]) ORDER BY o.id FOR UPDATE OF o NOWAIT`,
         [taskIds],
       )
+      const blockedActionStatuses =
+        options.allowSucceededActions === true
+          ? ['EXECUTING', 'UNCERTAIN']
+          : ['EXECUTING', 'UNCERTAIN', 'SUCCEEDED']
       if (
         [...actions.rows, ...latestActions.rows].some((action) =>
-          ['EXECUTING', 'UNCERTAIN', 'SUCCEEDED'].includes(action.status),
+          blockedActionStatuses.includes(action.status),
         )
       ) {
         return err(makeError('CONFLICT', '未归档节点已有外部动作开始或完成，须先核对远端'))
@@ -189,6 +197,72 @@ export async function cancelManagedWorkflow(
     }
     if (typeof error === 'object' && error !== null && 'kind' in error) {
       return err(errorFrom(error, 'CONFLICT', 'workflow 取消失败'))
+    }
+    throw error
+  }
+}
+
+/**
+ * 释放已进入 `DONE` 的 workflow 及其图节点仍持有的 `managed_issue_claim`。
+ *
+ * 仅用于绑定 PR 未合并关闭后重驱动新 workflow 前的占用交接；受数据库不可变触发器约束，
+ * 不修改 `DONE` workflow 本身的行字段，只释放 claim 并追加审计事件。
+ */
+export async function releaseDoneWorkflowIssueClaims(
+  workflowId: string,
+  reason: string,
+  now: string,
+): Promise<Result<{ readonly releasedClaimIds: readonly string[] }>> {
+  if (!reason.trim()) {
+    return err(makeError('SCHEMA_VIOLATION', '释放 issue 占用需要非空理由'))
+  }
+  if (!Number.isFinite(Date.parse(now))) {
+    return err(makeError('SCHEMA_VIOLATION', '控制时间不是合法时间'))
+  }
+  try {
+    return await asRole('keel_control', async (c) => {
+      const workflow = (
+        await c.query<ManagedWorkflow>(
+          'SELECT * FROM managed_workflow WHERE id=$1 FOR UPDATE NOWAIT',
+          [workflowId],
+        )
+      ).rows[0]
+      if (workflow === undefined) return err(makeError('NOT_FOUND', '找不到 managed workflow'))
+      if (workflow.status !== 'DONE') {
+        return err(
+          makeError('CONFLICT', `workflow 当前是 ${workflow.status}，仅 DONE 状态可释放遗留占用`),
+        )
+      }
+      const nodes = await listWorkflowNodesInTx(c, workflowId, workflow.current_graph_version)
+      const claims = await c.query<{ id: string; repo_id: string; issue_ref: string }>(
+        `SELECT id,repo_id,issue_ref FROM managed_issue_claim
+         WHERE status='ACTIVE' AND (
+           (owner_kind='managed_workflow' AND owner_id=$1)
+           OR (owner_kind='managed_node' AND owner_id=ANY($2::uuid[])))
+         ORDER BY repo_id,issue_ref`,
+        [workflowId, nodes.map((node) => node.id)],
+      )
+      for (const claim of claims.rows) {
+        await lockIssueOwnership(c, claim.repo_id, claim.issue_ref)
+      }
+      const released = await c.query<{ id: string }>(
+        `UPDATE managed_issue_claim SET status='RELEASED',released_at=$2
+         WHERE id=ANY($1::uuid[]) AND status='ACTIVE' RETURNING id`,
+        [claims.rows.map((claim) => claim.id), now],
+      )
+      const releasedClaimIds = released.rows.map((claim) => claim.id)
+      await workflowEvent(c, workflowId, 'ManagedWorkflowIssueReleased', {
+        reason: reason.trim(),
+        releasedClaimIds,
+      })
+      return ok({ releasedClaimIds })
+    })
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === '55P03') {
+      return err(makeError('CONFLICT', '流程正在被其他控制操作推进，请重新核对后重试'))
+    }
+    if (typeof error === 'object' && error !== null && 'kind' in error) {
+      return err(errorFrom(error, 'CONFLICT', '释放 workflow issue 占用失败'))
     }
     throw error
   }
