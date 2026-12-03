@@ -400,7 +400,9 @@ export async function collectDoctorReport(
   const warnings: string[] = []
 
   if (database.status !== 'ready')
-    blockers.push(`数据库 schema 未就绪：${database.detail ?? database.status}`)
+    blockers.push(
+      `数据库 schema 未就绪：${database.detail ?? database.status}（初始化：createdb keel_dev && keel-migrate，或开发环境 pnpm run db:migrate）`,
+    )
   if (!selected.available)
     blockers.push(`选定 Harness（${HARNESS_LABEL[selected.id]}）不可用：${selected.binary}`)
   if (selected.credentials.status === 'missing')

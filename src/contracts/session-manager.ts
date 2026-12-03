@@ -8,8 +8,8 @@
  * Session 能做的只有 emit 一个 Proposal，由 Control Plane 校验后代为写入。
  *
  * 这不是靠自觉 —— 三层防御：
- *   1. 数据库授权（keel_execution 对 artifact/event/task 无写权限）← 硬
- *   2. Proposal 校验流水线第 3 步（平面越界检查）
+ *   1. 外部 Harness 硬边界：执行器环境变量 allowlist（无 DB 连接串）+ OS 沙箱网络拒绝
+ *   2. Proposal 校验流水线第 3 步（平面越界检查）与 PG 角色模块写入纪律（invariants.test.ts）
  *   3. 契约里根本没有这样的 API
  */
 

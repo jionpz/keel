@@ -98,7 +98,7 @@ curl -fsSL https://raw.githubusercontent.com/jionpz/keel/main/install.sh | sh
 keel --version
 keel --help
 keel doctor --scope ticket
-DATABASE_URL=postgres://localhost/keel_dev keel-migrate
+KEEL_DATABASE_URL=postgres://localhost/keel_dev keel-migrate
 ```
 
 ## 本地部署（源码开发）
@@ -111,7 +111,7 @@ createdb keel_dev
 
 # 2. 安装依赖 + 迁移
 pnpm install
-DATABASE_URL=postgres://localhost/keel_dev pnpm run db:migrate
+KEEL_DATABASE_URL=postgres://localhost/keel_dev pnpm run db:migrate
 
 # 3. 构建（可选；CLI 也可以直接用 tsx 跑源码）
 pnpm run build
@@ -120,8 +120,7 @@ pnpm run build
 pnpm run console     # http://127.0.0.1:4321（口令见启动终端）
 ```
 
-⚠️ 迁移脚本读 `DATABASE_URL`，而 CLI / 控制台读 `KEEL_DATABASE_URL` 或 `DATABASE_URL`
-（见 `src/fact/db.ts`）。两个变量指向同一个库即可，不要只设一个就以为另一条路径也生效。
+迁移脚本与 CLI / 控制台共用同一优先级：`KEEL_DATABASE_URL` > `DATABASE_URL` > `postgres://localhost/keel_dev`。
 
 ## 本地项目绑定
 
