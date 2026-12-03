@@ -56,19 +56,19 @@ keel trial-stop --reason TEXT --confirm
 ```
 
 `doctor` 只读：探测二进制/版本/capability/tier、凭据可判定性、数据库 schema、
-GitHub 凭据、`git`/`pg_dump`、Linux `/proc/self/fd` managed 读取能力与试运行状态。
+GitHub 凭据、`git`/`pg_dump`、Git 对象快照 managed 读取能力与试运行状态。
 它不调用模型、不访问 GitHub、不认领队列，也不读取或输出 token。
 
 `--scope full` 是默认范围，同时检查调查读取与 managed 执行沙箱；
-`--scope ticket` 只检查 ticket/workflow 写执行所需能力，适用于明确不包含
-JT-01 调查的受限试运行。报告始终分别列出 `managed_read` 与 `managed_write`：
+`--scope ticket` 只检查 ticket/workflow 写执行所需能力，作为向后兼容选项。
+报告始终分别列出 `managed_read` 与 `managed_write`：
 ticket 范围通过不表示调查读取受支持，也不改变任何动作授权或 Harness 验收等级。
 
-当前安全读取只支持 Linux `/proc/self/fd`，写执行沙箱只支持 macOS
-`sandbox-exec`，因此当前没有完整范围就绪的平台。macOS 可以在显式 ticket 范围内
-验证已有沙箱路径；Linux 缺少写执行后端时必须阻断，不能仅因受控读取可用而报告
-完整就绪。沙箱引擎探测只证明它能启动；文件、网络与凭据边界仍由实际执行 profile
-及真实负例验证。
+当前安全读取已改为 Git 对象快照（[ADR-0016](../../adr/0016-managed-read-git-snapshot.md)），
+Linux 与 macOS 均可用（要求绑定源为 Git 仓库）；写执行沙箱仍只支持 macOS
+`sandbox-exec`。因此 macOS 在默认 `--scope full` 下即可就绪；Linux 缺少写执行后端时
+仍必须阻断，不能仅因受控读取可用而报告完整就绪。沙箱引擎探测只证明它能启动；
+文件、网络与凭据边界仍由实际执行 profile 及真实负例验证。
 
 支持矩阵口径：
 
@@ -101,7 +101,7 @@ capability 声明或 `doctor` 验证等级，不覆盖 Pi SIGKILL 恢复、JT-01
 - 真实 PostgreSQL：项目数量/重复/非法/不存在、单活试运行、窗口外与跨项目排除、
   open question 与 outbox 风险信号、`keel_execution` 权限负例、`keel_control` 无 DELETE。
 - 迁移：专用库 `up → down 1 → up`。
-- `doctor`：Linux/macOS managed 读取差异、Claude 未完成 live 验收时阻断、
+- `doctor`：Linux/macOS managed 读写能力差异（macOS full 就绪、Linux 缺写沙箱阻断、缺 `git` 时 `managed_read` 阻断）、Claude 未完成 live 验收时阻断、
   Pi/GitHub 缺凭据阻断、数据库不可用时不读取试运行、报告不泄漏 token。
 
 不构成生产验收：本规范通过只证明工具与账本可用。真实 2–3 项目连续 7 天试运行、

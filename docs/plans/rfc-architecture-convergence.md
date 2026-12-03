@@ -1,6 +1,6 @@
 # RFC: Keel 架构收敛（修订版，回应 Gemini Carbon 审核）
 
-- **状态**：Proposed（2026-12-03 owner 已接受 Q1/Q2/Q4 的推荐；Phase 0/1 实施见 [#206](https://github.com/jionpz/keel/issues/206)、[#207](https://github.com/jionpz/keel/issues/207)）
+- **状态**：Proposed（2026-12-03 Phase 0/1 已合并 [#208](https://github.com/jionpz/keel/pull/208)、[#209](https://github.com/jionpz/keel/pull/209)；[#206](https://github.com/jionpz/keel/issues/206)、[#207](https://github.com/jionpz/keel/issues/207) 已关闭；owner 已决 Q1–Q4）
 - **日期**：2026-12-03
 - **关联**：[ADR-0004](../adr/0004-persistence.md)、[ADR-0011](../adr/0011-jstack-tianwen-runtime.md)、[ADR-0014](../adr/0014-managed-private-git.md)、GitHub #85、#95、#144
 - **输入**：Gemini Carbon《RFC: Keel 架构诊断与收敛重构方案》（下称“原审核”）
@@ -122,18 +122,20 @@
 
 ```mermaid
 flowchart LR
-  P0["Phase 0：配置统一 + 端口负例 + 表述修正"] --> P1["Phase 1：GitSnapshotReader，macOS 完整范围"]
-  P1 --> T["启动 JT-07 试运行（macOS）"]
-  T --> P2["Phase 2（试运行期间）：工作区度量 + managed ingress ADR"]
+  P0["Phase 0：配置统一 + 端口负例 + 表述修正（已合并 #208）"] --> P1["Phase 1：GitSnapshotReader，macOS 完整范围（已合并 #209）"]
+  P1 --> I["前置：managed GitHub ingress（Q3 已决）"]
+  I --> T["启动 JT-07 试运行（macOS）"]
+  T --> P2["Phase 2（试运行期间）：工作区度量"]
   P2 --> P3["Phase 3（JT-07 后）：legacy contract / 存储重估 / 按需 Linux 沙箱与 CoW"]
 ```
 
 | 阶段 | 内容 | 规模 | 退出条件 |
 |---|---|---|---|
-| Phase 0 | §4.3 第 1–5 项 | 小 | `pnpm run check` 绿；新增负例通过 |
-| Phase 1 | §4.1 | 中 | macOS 上 `keel doctor`（默认 full）无 managed_read / managed_write 阻断 |
+| Phase 0 | §4.3 第 1–5 项 | 小 | 已合并 #208 / 关闭 #206 |
+| Phase 1 | §4.1 | 中 | 已合并 #209 / 关闭 #207，macOS `keel doctor` 默认 full 就绪 |
+| 前置（JT-07 前） | §4.5 前置 1：managed GitHub ingress | L | 自动从 GitHub issue 创建并驱动 managed workflow |
 | JT-07 | 2–3 个项目、7 天、30 次代决、5 个完成任务 | — | #95 验收 |
-| Phase 2 | §4.4 度量、§4.5 前置 1 的 ADR | 小 | 有数据、有 ADR |
+| Phase 2 | §4.4 工作区度量 | 小 | 有数据 |
 | Phase 3 | §4.5、§4.3 重估、§4.2、§4.4 第 3 步 | 大，按需 | 各自 ADR 与负例测试 |
 
 ---
@@ -142,7 +144,7 @@ flowchart LR
 
 | 维度 | 现状 | Phase 1 后 | Phase 3 后（按需） |
 |---|---|---|---|
-| 完整范围就绪平台 | 无 | macOS | macOS + Linux |
+| 完整范围就绪平台 | 无 | macOS（已达成，#209） | macOS + Linux |
 | 调查观察可重放性 | 依赖读取时刻的工作树 | 锚定 baseline commit SHA | 同左 |
 | 外部 Harness 与 Fact 隔离 | env allowlist + 沙箱（未覆盖 PG 端口负例） | 同左 + 端口负例 | 同左 |
 | 数据库配置入口 | 两个变量、两套解析 | 单一解析器 | 视存储重估结果 |
@@ -151,12 +153,12 @@ flowchart LR
 
 ---
 
-## 7. 待 owner 决定
+## 7. 决策记录（原待决定事项）
 
-- **Q1**：JT-01 调查是否接受“只读已提交内容”？（推荐：接受，脏工作树仅记录与提示；否则走 §4.1 备选 B）
-- **Q2**：Linux 主机部署是否在 JT-07 前就是硬需求？（推荐：否）
-- **Q3**：managed issue ingress 放在 JT-07 之前还是之后？（取决于试运行的任务来源是否需要自动接入）
-- **Q4**：JT-07 后是否愿意为嵌入式存储接受“service 独占 DB、CLI 走 socket”的架构变更？
+- **Q1（已决）**：JT-01 调查只读已提交内容，脏工作树仅记录 `dirty: true`（owner 2026-12-03 接受推荐，已在 #209 / ADR-0016 落地）。
+- **Q2（已决）**：JT-07 前不做 Linux 写沙箱（owner 2026-12-03 接受推荐）。
+- **Q3（已决）**：owner 2026-12-03：任务来源需自动接入 GitHub → managed issue ingress 在 JT-07 之前完成；设计见后续 spec issue。
+- **Q4（已决）**：存储引擎重估推迟到 JT-07 之后（owner 2026-12-03 接受推荐）。
 
 ---
 
