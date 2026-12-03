@@ -7,6 +7,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { parseArgs } from './argv.js'
+import { VERSION } from './run.js'
 import {
   CI_MODES,
   createHarnessAdapter,
@@ -267,5 +268,14 @@ describe('claude 副作用前预检不得漂移', () => {
       const src = readFileSync(new URL(file, import.meta.url), 'utf8')
       expect(src, `${file} 未调用 requireClaudeReady`).toMatch(/requireClaudeReady/)
     }
+  })
+})
+
+describe('CLI 版本与 package.json 对齐', () => {
+  it('VERSION 等于 package.json 的 version', () => {
+    const pkg = JSON.parse(
+      readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+    ) as { version: string }
+    expect(VERSION).toBe(pkg.version)
   })
 })

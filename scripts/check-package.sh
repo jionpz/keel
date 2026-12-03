@@ -11,7 +11,7 @@ trap 'rm -rf "$tmp"' 0
 stage="$tmp/keel"
 mkdir -p "$stage"
 cp package.json pnpm-lock.yaml README.md "$stage/"
-cp -R dist migrations "$stage/"
+cp -R dist migrations config "$stage/"
 source_commit="${GITHUB_SHA:-$(git rev-parse HEAD)}"
 printf '%s\n' "$source_commit" > "$stage/SOURCE_COMMIT"
 
@@ -20,6 +20,8 @@ printf '%s\n' "$source_commit" > "$stage/SOURCE_COMMIT"
   # A development install would hide missing runtime dependencies.
   pnpm install --prod --frozen-lockfile --ignore-scripts
   test -s dist/cli/index.js
+  test -s dist/console-web/index.html
+  test -s config/jstack-tools.json
   test -x node_modules/.bin/node-pg-migrate
   node dist/cli/index.js --help >/dev/null
   node dist/cli/index.js --version >/dev/null

@@ -74,3 +74,9 @@ node dist/cli/index.js --help
 ```
 
 **自动 CD 暂不启用**：发布 / 部署要额外核对真实 `doctor` 支持矩阵、JT-07 的 [试运行门槛](./trial-readiness.md)、真实模型/CI/GitHub 行为、数据库备份与恢复演练、`UNCERTAIN` 动作回查，以及明确 owner 授权。当前 Linux 读取与 macOS 写沙箱能力仍有跨平台缺口；**候选包存在不改变生产准入状态**。正式部署目标、环境与回滚方案确定后，再增加需 approval 的部署 job，而不是假设 `main` 绿色就能直接发布。
+
+## Tag 触发的 Release 与一键安装
+
+当维护者显式推送语义化版本 tag（如 `v0.1.0`）时，[Release workflow](../../../.github/workflows/release.yml) 会再次运行完整 `pnpm run check`，调用 `scripts/build-release.sh` 构建自包含发行包 `keel-<tag>.tar.gz`（含编译产物 `dist/`、前端静态资源 `dist/console-web/`、迁移文件 `migrations/`、工具策略 `config/` 与 hoisted 生产依赖 `node_modules/`）及 `.sha256` 校验文件，并用本地 `install.sh` 冒烟验证后发布到 GitHub Releases。
+
+最终用户可通过仓库根目录的 [install.sh](../../../install.sh) 一键安装指定版本或最新版本（默认安装到 `~/.local/share/keel` 并在 `~/.local/bin` 生成 `keel` 与 `keel-migrate` 包装脚本）。该发行通道仅提供 CLI 与迁移工具的便携安装包，仍与真实模型验收及生产服务自动部署解耦。

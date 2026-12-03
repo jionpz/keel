@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: keel
+          POSTGRES_PASSWORD: keel
+          POSTGRES_DB: keel_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      KEEL_DATABASE_URL: postgres://keel:keel@localhost:5432/keel_test
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Select PostgreSQL 16 client
+        shell: bash
+        run: |
+          pg16=/usr/lib/postgresql/16/bin
+          if [[ ! -x "$pg16/pg_dump" || ! -x "$pg16/pg_restore" ]]; then
+            echo "::error::PostgreSQL 16 client missing from ubuntu-24.04 runner"
+            exit 1
+          fi
+          echo "$pg16" >> "$GITHUB_PATH"
+
+      - run: pnpm run check
+
+      - name: Build release archive
+        shell: bash
+        run: sh scripts/build-release.sh "${GITHUB_REF_NAME}" dist-release
+
+      - name: Smoke test one-line installer
+        shell: bash
+        run: |
+          tmp=$(mktemp -d "${RUNNER_TEMP:-/tmp}/keel-install-smoke.XXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          KEEL_VERSION="${GITHUB_REF_NAME}" \
+          KEEL_DOWNLOAD_BASE_URL="file://$PWD/dist-release" \
+          KEEL_INSTALL_DIR="$tmp/install" \
+          KEEL_BIN_DIR="$tmp/bin" \
+          sh ./install.sh
+          "$tmp/bin/keel" --version
+          "$tmp/bin/keel" --help >/dev/null
+          "$tmp/bin/keel-migrate" --help >/dev/null
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          archive="dist-release/keel-${TAG}.tar.gz"
+          checksum="dist-release/keel-${TAG}.tar.gz.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$archive" "$checksum" --clobber
+          else
+            gh release create "$TAG" "$archive" "$checksum" --title "Keel ${TAG}" --generate-notes
+          fi

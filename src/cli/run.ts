@@ -15,6 +15,7 @@
  * 所以收口在分发这一层。
  */
 
+import { readFileSync } from 'node:fs'
 import { closePool } from '../fact/db.js'
 import { backupMain, restoreVerifyMain } from './backup.js'
 import { consoleMain } from './console.js'
@@ -33,7 +34,20 @@ import { timerWorkerMain } from './timer-worker.js'
 import { trialMain } from './trial.js'
 import { unlockMain } from './unlock.js'
 
-export const VERSION = '0.1.0'
+function readPackageVersion(): string {
+  try {
+    const raw = readFileSync(new URL('../../package.json', import.meta.url), 'utf8')
+    const parsed = JSON.parse(raw) as { version?: unknown }
+    if (typeof parsed.version === 'string' && parsed.version.trim().length > 0) {
+      return parsed.version.trim()
+    }
+  } catch {
+    // 兜底默认版本号，避免运行环境缺少清单时崩溃
+  }
+  return '0.1.0'
+}
+
+export const VERSION = readPackageVersion()
 
 export const HELP = `keel — AI Engineering Runtime CLI
 
