@@ -8,6 +8,7 @@ import type {
 } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
+import { isRelativeScopePath } from '../../shared/scope-paths.js'
 import {
   TICKET_STAGE_ORDER,
   ticketPackageDigest,
@@ -103,13 +104,6 @@ export function validateRoutePackage(value: unknown): Result<ValidatedRoutePacka
     return err(makeError('SCHEMA_VIOLATION', 'route plan 指令来源摘要不一致'))
   }
   return ok({ package: routePackage, toolPolicy: core.value })
-}
-
-function isRelativeScopePath(path: string): boolean {
-  if (path.trim() !== path || path === '' || path.includes('\0') || path.includes('\\'))
-    return false
-  if (path.startsWith('/') || /^[A-Za-z]:/.test(path)) return false
-  return path.split('/').every((part) => part !== '' && part !== '.' && part !== '..')
 }
 
 function scopeContains(scope: string, path: string): boolean {

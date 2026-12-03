@@ -26,6 +26,7 @@ import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { canonicalJson, sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { parseRepoVerification } from '../../shared/project-verification.js'
+import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { readRepoVerification } from '../project-verification.js'
 import {
   type BoundPullRequest,
@@ -117,30 +118,6 @@ function section(id: string, content: string, source: string): ContextSection {
     priority: 'required',
     tokens: Math.ceil(content.length / 4),
   }
-}
-
-function isRelativeScopePath(path: string): boolean {
-  if (path.trim() !== path || path === '' || path.includes('\0') || path.includes('\\'))
-    return false
-  if (isAbsolute(path) || /^[A-Za-z]:/.test(path)) return false
-  return path.split('/').every((part) => part !== '' && part !== '.' && part !== '..')
-}
-
-function normalizedScopePaths(paths: readonly string[]): Result<readonly string[]> {
-  if (paths.length === 0 || paths.length > 50)
-    return err(makeError('SCHEMA_VIOLATION', 'scope_paths 必须为 1..50 项'))
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const path of paths) {
-    const normalized = path.replace(/\/+$/, '')
-    if (!isRelativeScopePath(normalized))
-      return err(makeError('SCHEMA_VIOLATION', `非法 scope path：${path}`))
-    if (!seen.has(normalized)) {
-      seen.add(normalized)
-      out.push(normalized)
-    }
-  }
-  return ok(out)
 }
 
 async function repoLocation(repoId: string): Promise<Result<{ id: string; local_path: string }>> {
