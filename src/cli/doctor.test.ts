@@ -119,6 +119,7 @@ describe('JT-07 doctor', () => {
     expect(report.managed_read.supported).toBe(true)
     expect(report.managed_write.supported).toBe(false)
     expect(report.blockers.join('\n')).toContain('managed_write')
+    expect(report.warnings.join('\n')).toContain('写沙箱目前只支持 macOS sandbox-exec')
     expect(report.github.credential).toBe('available')
     const omp = report.harnesses.find((harness) => harness.id === 'omp')
     expect(omp?.verification).toBe('native-live')
@@ -127,14 +128,17 @@ describe('JT-07 doctor', () => {
     expect(JSON.stringify(report)).not.toContain('token-is-not-in-report')
   })
 
-  it('macOS 明确阻断 managed 受控读取，不靠单元测试冒充平台能力', async () => {
+  it('macOS full 范围同时就绪 managed_read 与 managed_write，无平台互斥警告', async () => {
     const report = await collectDoctorReport('omp', deps({ platform: 'darwin', arch: 'arm64' }))
-    expect(report.ok).toBe(false)
-    expect(report.blockers.join('\n')).toContain('/proc/self/fd')
+    expect(report.ok).toBe(true)
+    expect(report.scope).toBe('full')
+    expect(report.managed_read.supported).toBe(true)
     expect(report.managed_write.supported).toBe(true)
+    expect(report.blockers).toEqual([])
+    expect(report.warnings.join('\n')).not.toContain('当前没有完整范围就绪的平台')
   })
 
-  it('macOS ticket 范围只要求写沙箱，不把调查读取伪装成受支持', async () => {
+  it('macOS ticket 范围也报告 Git 快照读取与写沙箱均可用', async () => {
     const report = await collectDoctorReport(
       'omp',
       deps({ platform: 'darwin', arch: 'arm64' }),
@@ -142,12 +146,26 @@ describe('JT-07 doctor', () => {
     )
     expect(report.ok).toBe(true)
     expect(report.scope).toBe('ticket')
-    expect(report.managed_read.supported).toBe(false)
+    expect(report.managed_read.supported).toBe(true)
     expect(report.managed_write).toMatchObject({
       supported: true,
       backend: 'macos-sandbox-exec',
     })
     expect(report.blockers).toEqual([])
+  })
+
+  it('git 不可用时 managed_read 标记为不支持且在 full 范围阻断', async () => {
+    const base = deps({ platform: 'darwin', arch: 'arm64' })
+    const report = await collectDoctorReport('omp', {
+      ...base,
+      run: (bin, args) => {
+        if (bin === 'git') return { ok: false, output: '' }
+        return base.run?.(bin, args) ?? { ok: false, output: '' }
+      },
+    })
+    expect(report.ok).toBe(false)
+    expect(report.managed_read.supported).toBe(false)
+    expect(report.blockers.join('\n')).toContain('managed_read')
   })
 
   it('sandbox-exec 无法启动时 macOS ticket 范围也阻断', async () => {

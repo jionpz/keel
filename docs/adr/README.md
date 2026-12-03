@@ -21,6 +21,7 @@
 | [0013](./0013-console-work-item-projection.md) | 控制台唯一 WorkItem 投影，底层事实分离 | **Accepted** — 2026-11-14，消融实验后落地 |
 | [0014](./0014-managed-private-git.md) | managed 私有 Git 副本与沙箱成员回收 | **Accepted** — 2026-11-17，issue #144 |
 | [0015](./0015-console-react-spa.md) | 控制台前端升级为 React + Ant Design + Vite SPA | **Accepted** — 2026-11-28，owner 要求完全重构并选择 antd |
+| [0016](./0016-managed-read-git-snapshot.md) | managed 调查与规划读取改为 Git 对象快照 | **Accepted** — 2026-12-03，owner 接受 RFC Q1 推荐（#207） |
 
 ## Status 语义
 
