@@ -63,6 +63,9 @@ Task 作用的目标仓库。
 | `commit_message_template` | `text NULL` | 可选单行 header 模板，包含 `{type}`、`{scope}`、`{summary}` |
 | `commit_message_check` | `text NULL` | 可选 header 正则或 `hook`，在交付前拒绝不合规提交 |
 | `commit_types` / `commit_scopes` | `text[] NULL` | 模板所需的仓库闭合枚举，注册未传参数时保留存量值 |
+| `issue_label` | `text` | poller 扫描该仓库使用的 GitHub label，默认 `keel` |
+| `issue_writeback` | `text` | GitHub Issue 回写模式：`off` \| `comment` \| `comment_and_close`，默认 `off` |
+| `issue_dependency_check` | `text` | 接单前是否检查 GitHub 原生 `blocked_by` 前置依赖：`on` \| `off`，默认 `on` |
 | `created_at` | `timestamptz` | |
 
 > `credential_ref` 是引用而非凭据本身 —— 见 `08-cross-cutting.md` 安全模型。

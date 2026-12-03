@@ -240,6 +240,20 @@ describe('pollerMain · 参数与凭据前置', () => {
     expect(text).toContain('repo.issue_label')
   })
 
+  it('--issue-dependency-check 被拒绝并指向 repo.issue_dependency_check', async () => {
+    process.env.KEEL_GITHUB_TOKEN = 't'
+    const listRepos = vi.fn()
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    await runPollerMain(['--issue-dependency-check', 'off'], { listRepos })
+
+    expect(process.exitCode).toBe(1)
+    expect(listRepos).not.toHaveBeenCalled()
+    const text = errSpy.mock.calls.map((c) => String(c[0])).join('\n')
+    expect(text).toContain('--issue-dependency-check')
+    expect(text).toContain('repo.issue_dependency_check')
+  })
+
   it('非法 KEEL_MODEL_PROFILE → 启动即拒绝，不进入轮询', async () => {
     process.env.KEEL_GITHUB_TOKEN = 't'
     const prevProfile = process.env.KEEL_MODEL_PROFILE

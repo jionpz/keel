@@ -3,15 +3,48 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { err, makeError, ok, type Result } from '../contracts/errors.js'
+import { err, type KeelError, makeError, ok, type Result } from '../contracts/errors.js'
 import { WorkflowDriver } from '../control/driver/driver.js'
 import { RuleBasedPolicyEngine } from '../control/policy/engine.js'
 import { DEFAULT_RULESET } from '../control/policy/ruleset.js'
 import { asRole } from '../fact/db.js'
 import { GitHubProvider, ownerRepo, parseIssueUrl } from '../fact/github-provider.js'
 import { normalizeRemoteUrl } from '../fact/remote-url.js'
-import { ensureRedriveFeedback, findRedriveCandidate } from '../ingress/redrive.js'
+import {
+  ensureRedriveFeedback,
+  findLatestGithubTask,
+  findRedriveCandidate,
+} from '../ingress/redrive.js'
 import { parseArgs } from './argv.js'
+
+export type IssueDependencyCheck = 'on' | 'off'
+
+export interface BlockedByDependenciesError extends KeelError {
+  readonly openBlockers: number
+}
+
+export function makeBlockedByDependenciesError(
+  issueNumber: number,
+  openBlockers: number,
+): BlockedByDependenciesError {
+  return {
+    ...makeError(
+      'CONFLICT',
+      `Issue #${issueNumber} 仍有 ${openBlockers} 个未关闭的前置依赖，暂不接单`,
+    ),
+    openBlockers,
+  }
+}
+
+export function isBlockedByDependenciesError(
+  error: KeelError,
+): error is BlockedByDependenciesError {
+  return (
+    error.kind === 'CONFLICT' &&
+    'openBlockers' in error &&
+    typeof (error as { openBlockers?: unknown }).openBlockers === 'number'
+  )
+}
 
 export interface IngestIssueOptions {
   readonly issueUrl: string
@@ -72,6 +105,29 @@ export async function ingestIssue(opts: IngestIssueOptions): Promise<Result<Inge
     )
   }
 
+  const redriveCandidate =
+    opts.redrive === true ? await findRedriveCandidate(externalRef) : undefined
+  if (opts.redrive === true && redriveCandidate === undefined) {
+    return err(
+      makeError(
+        'PERMISSION_DENIED',
+        `Issue #${number} 没有可重驱动的前序 Task：只有 PR 未合并关闭（pr_closed_unmerged）才允许 --redrive`,
+      ),
+    )
+  }
+
+  // 前置依赖守卫必须在 feedback 写入前执行：feedback 不可变，阻塞期不能落库冻结旧正文。
+  // 已有非终态/历史 Task（非 redrive）保持幂等续驱，不受事后补挂依赖阻断。
+  const isNewTask = opts.redrive === true || (await findLatestGithubTask(externalRef)) === undefined
+  if (
+    isNewTask &&
+    repoRow.issue_dependency_check === 'on' &&
+    issue.value.openBlockers !== null &&
+    issue.value.openBlockers > 0
+  ) {
+    return err(makeBlockedByDependenciesError(number, issue.value.openBlockers))
+  }
+
   const body = `${issue.value.title}\n\n${issue.value.body}`
   const feedbackId = await asRole('keel_ingress', async (c) => {
     const id = randomUUID()
@@ -97,17 +153,6 @@ export async function ingestIssue(opts: IngestIssueOptions): Promise<Result<Inge
   })
 
   const driver = new WorkflowDriver(new RuleBasedPolicyEngine(DEFAULT_RULESET))
-
-  const redriveCandidate =
-    opts.redrive === true ? await findRedriveCandidate(externalRef) : undefined
-  if (opts.redrive === true && redriveCandidate === undefined) {
-    return err(
-      makeError(
-        'PERMISSION_DENIED',
-        `Issue #${number} 没有可重驱动的前序 Task：只有 PR 未合并关闭（pr_closed_unmerged）才允许 --redrive`,
-      ),
-    )
-  }
 
   const redriveFeedback =
     redriveCandidate === undefined ? undefined : await ensureRedriveFeedback(redriveCandidate, now)
@@ -145,18 +190,32 @@ export async function ingestIssue(opts: IngestIssueOptions): Promise<Result<Inge
 async function resolveRepo(
   remoteUrl: string,
   explicitRepoId: string | undefined,
-): Promise<{ id: string; default_branch: string } | undefined> {
+): Promise<
+  | {
+      id: string
+      default_branch: string
+      issue_dependency_check: IssueDependencyCheck
+    }
+  | undefined
+> {
   const normalized = normalizeRemoteUrl(remoteUrl)
   return asRole('keel_control', async (c) => {
     if (explicitRepoId !== undefined) {
-      const r = await c.query<{ id: string; default_branch: string }>(
-        'SELECT id, default_branch FROM repo WHERE id = $1',
-        [explicitRepoId],
-      )
+      const r = await c.query<{
+        id: string
+        default_branch: string
+        issue_dependency_check: IssueDependencyCheck
+      }>('SELECT id, default_branch, issue_dependency_check FROM repo WHERE id = $1', [
+        explicitRepoId,
+      ])
       return r.rows[0]
     }
-    const r = await c.query<{ id: string; default_branch: string }>(
-      `SELECT id, default_branch FROM repo
+    const r = await c.query<{
+      id: string
+      default_branch: string
+      issue_dependency_check: IssueDependencyCheck
+    }>(
+      `SELECT id, default_branch, issue_dependency_check FROM repo
        WHERE regexp_replace(regexp_replace(remote_url, '/+$', ''), '\\.git$', '', 'i') = $1`,
       [normalized],
     )

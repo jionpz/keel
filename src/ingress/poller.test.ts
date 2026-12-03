@@ -1109,3 +1109,138 @@ describe('runPollerForever · 扫描与驱动解耦', () => {
     await running
   })
 })
+
+describe('前置依赖检查（issue #210）', () => {
+  it('未建单且 openBlockers > 0 时本轮跳过：不调 runIssue、记 blocked、打 issue_blocked、仍保留 openRefs 零对账请求', async () => {
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async () =>
+        issueList([
+          { ...listed(1), openBlockers: 2 },
+          { ...listed(2), openBlockers: 0 },
+          { ...listed(3), openBlockers: null },
+        ]),
+      reconcile: {
+        listIngestedTasks: async () => [
+          {
+            taskId: 't-1',
+            status: 'S-NEW',
+            externalRef: 'acme/alpha#1',
+            remoteUrl: REPO_A.remote_url,
+          },
+        ],
+        issueState: async () => {
+          throw new Error('blocked 的 open issue 不应触发 reconcile 回查')
+        },
+        cancelTask: async () => ok({ advanced: true, transitionId: 'T-040', reason: null }),
+        redactDetail: (detail) => detail,
+        now: () => '2026-11-04T00:00:00.000Z',
+        log: () => undefined,
+      },
+    })
+
+    const round = await pollOnce(h.deps)
+    expect(round.stats.blocked).toBe(1)
+    expect(round.stats.driven).toBe(2)
+    expect(round.stats.reconcile).toEqual({ checked: 0, cancelled: 0, skipped: 0, errors: 0 })
+    expect(h.runCalls.map((c) => c.issueUrl)).toEqual([
+      'https://github.com/acme/alpha/issues/2',
+      'https://github.com/acme/alpha/issues/3',
+    ])
+    expect(h.logs.find((l) => l.event === 'issue_blocked')).toEqual({
+      ts: '2026-11-04T00:00:00.000Z',
+      event: 'issue_blocked',
+      ref: 'acme/alpha#1',
+      openBlockers: 2,
+    })
+    expect(h.logs.find((l) => l.event === 'poll')).toMatchObject({
+      blocked: 1,
+      skipped: 0,
+      driven: 2,
+    })
+  })
+
+  it('前置关闭后下一轮 openBlockers 归零 → 自动接单', async () => {
+    let blockers = 1
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async () => issueList([{ ...listed(10), openBlockers: blockers }]),
+    })
+
+    const first = await pollOnce(h.deps)
+    expect(first.stats.blocked).toBe(1)
+    expect(first.stats.driven).toBe(0)
+
+    blockers = 0
+    const second = await pollOnce(h.deps)
+    expect(second.stats.blocked).toBe(0)
+    expect(second.stats.driven).toBe(1)
+    expect(h.runCalls).toHaveLength(1)
+  })
+
+  it('已有非终态 Task 不受 openBlockers 阻塞；S-ABANDONED 重驱动新建单则受阻塞', async () => {
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async () =>
+        issueList([
+          { ...listed(1), openBlockers: 3 },
+          { ...listed(2), openBlockers: 2 },
+        ]),
+      taskStatus: async (ref) => {
+        if (ref === 'acme/alpha#1') return 'S-DEVELOPING'
+        if (ref === 'acme/alpha#2') return 'S-ABANDONED'
+        return undefined
+      },
+      redriveCandidate: async (ref) =>
+        ref === 'acme/alpha#2'
+          ? {
+              previousTaskId: 'prev-2',
+              externalRef: ref,
+              prUrl: 'https://github.com/acme/alpha/pull/9',
+              prNumber: 9,
+              closedAt: '2026-11-03T00:00:00Z',
+            }
+          : undefined,
+    })
+
+    const round = await pollOnce(h.deps)
+    expect(round.stats.blocked).toBe(1)
+    expect(round.stats.driven).toBe(1)
+    expect(h.runCalls.map((c) => c.issueUrl)).toEqual(['https://github.com/acme/alpha/issues/1'])
+  })
+
+  it('repo.issue_dependency_check = off 时放行带阻塞前置的 issue', async () => {
+    const h = harness({
+      listRepos: async () => [{ ...REPO_A, issue_dependency_check: 'off' }],
+      listIssues: async () => issueList([{ ...listed(5), openBlockers: 4 }]),
+    })
+
+    const round = await pollOnce(h.deps)
+    expect(round.stats.blocked).toBe(0)
+    expect(round.stats.driven).toBe(1)
+  })
+
+  it('扫描放行到 runIssue 认领期间刚被挂上依赖 → 记为 issue_blocked 而非 issue_error', async () => {
+    const signals = fakeSignals()
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async () => issueList([{ ...listed(8), openBlockers: 0 }]),
+      runIssue: async () => ok<PollIssueOutcome>({ created: false, openBlockers: 1 }),
+    })
+
+    await runPollerForever(h.deps, {
+      intervalMs: 1,
+      signals: signals.source,
+      sleep: async () => {
+        signals.fire('SIGTERM')
+      },
+    })
+
+    expect(h.logs.some((l) => l.event === 'issue_error')).toBe(false)
+    expect(h.logs.some((l) => l.event === 'issue_driven')).toBe(false)
+    expect(h.logs.find((l) => l.event === 'issue_blocked')).toMatchObject({
+      ref: 'acme/alpha#8',
+      openBlockers: 1,
+    })
+  })
+})
