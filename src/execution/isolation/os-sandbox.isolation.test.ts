@@ -1,6 +1,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { createConnection, createServer as createTcpServer } from 'node:net'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -219,6 +220,90 @@ describe('prepareManagedOsSandbox', () => {
     ).rejects.toThrow()
     expect(realRoot).toContain('/private/tmp/')
   })
+
+  it.skipIf(process.platform !== 'darwin')(
+    'managed 沙箱内无法连接 127.0.0.1 上非放行端口（如本地数据库端口）',
+    async () => {
+      const base = await tempDir()
+      const root = join(base, 'root')
+      const home = join(root, 'home')
+      const tmpdir = join(root, 'tmp')
+      const workspace = join(base, 'workspace')
+      const hostHome = join(base, 'host')
+      await Promise.all(
+        [home, tmpdir, workspace, hostHome].map((path) => mkdir(path, { recursive: true })),
+      )
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: workspace, stdio: 'pipe' })
+
+      const server = createTcpServer((socket) => {
+        socket.end('PG_SENTINEL')
+      })
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      cleanups.push(
+        () =>
+          new Promise<void>((resolve) => {
+            server.close(() => resolve())
+          }),
+      )
+      const address = server.address()
+      if (address === null || typeof address === 'string') throw new Error('测试 TCP 服务缺少端口')
+
+      // 对照组：父进程确认端口可达。
+      const parentReachable = await new Promise<boolean>((resolve, reject) => {
+        const client = createConnection({ host: '127.0.0.1', port: address.port }, () => {
+          client.end()
+          resolve(true)
+        })
+        client.on('error', reject)
+      })
+      expect(parentReachable).toBe(true)
+
+      const prepared = await prepareManagedOsSandbox({
+        root,
+        home,
+        tmpdir,
+        workspace,
+        hostHome,
+      })
+      expect(prepared.ok).toBe(true)
+      if (!prepared.ok) return
+
+      const probeScript = `
+        const net = require('node:net');
+        const client = net.createConnection({ host: '127.0.0.1', port: ${address.port} });
+        const timer = setTimeout(() => {
+          console.log(JSON.stringify({ ok: false, code: 'TIMEOUT' }));
+          client.destroy();
+          process.exit(0);
+        }, 2000);
+        client.on('connect', () => {
+          clearTimeout(timer);
+          console.log(JSON.stringify({ ok: true }));
+          client.destroy();
+        });
+        client.on('error', (error) => {
+          clearTimeout(timer);
+          console.log(JSON.stringify({ ok: false, code: error.code || error.message }));
+        });
+      `
+      const result = await execFileAsync(
+        prepared.value.executable,
+        [...prepared.value.prefixArgs, process.execPath, '-e', probeScript],
+        {
+          cwd: await realpath(workspace),
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            HOME: await realpath(home),
+            TMPDIR: await realpath(tmpdir),
+          },
+          timeout: 5000,
+        },
+      )
+      const parsed = JSON.parse(result.stdout) as { ok: boolean; code?: string }
+      expect(parsed.ok).toBe(false)
+      expect(parsed.code).toBe('EPERM')
+    },
+  )
 
   it.skipIf(process.platform !== 'darwin')(
     '私有副本可提交，宿主 worktree 管理目录和 refs 不可写',
