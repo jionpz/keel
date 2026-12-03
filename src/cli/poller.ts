@@ -22,6 +22,7 @@ import { PR_BINDING_FILTER } from '../fact/task-pull-request.js'
 import {
   createSafeDetail,
   DEFAULT_INTERVAL_MS,
+  type ManagedIngressConfig,
   type PollerDeps,
   type PollerSignalSource,
   type PollIssueInput,
@@ -37,6 +38,11 @@ import { type TaskStatus, TERMINAL_STATUSES } from '../shared/ids.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
 import { parseArgs } from './argv.js'
 import { isBlockedByDependenciesError } from './ingest-issue.js'
+import {
+  findManagedIssueWorkflowStatus,
+  managedIngressPreflight,
+  runManagedIssue,
+} from './managed-ingress.js'
 import { runIssue } from './run-issue.js'
 import {
   type CiMode,
@@ -101,7 +107,8 @@ function describeArg(raw: unknown): string {
 export async function loadGithubRepos(): Promise<readonly RepoRow[]> {
   return asRole('keel_control', async (c) => {
     const r = await c.query<RepoRow>(
-      `SELECT id, remote_url, default_branch, issue_label, issue_dependency_check
+      `SELECT id, remote_url, default_branch, issue_label, issue_dependency_check,
+              ingress_engine, local_path, route_package_path, default_scope_paths
        FROM repo
        WHERE provider = 'github'
        ORDER BY created_at, id`,
@@ -253,6 +260,12 @@ export interface PollerMainDeps {
   readonly listIssues?: (repo: RepoRow) => Promise<Result<IssueList>>
   readonly taskStatus?: (externalRef: string) => Promise<TaskStatus | undefined>
   readonly runIssue?: (input: PollIssueInput) => Promise<Result<PollIssueOutcome>>
+  readonly managedPreflight?: (repo: RepoRow) => Promise<Result<ManagedIngressConfig>>
+  readonly managedWorkflowStatus?: (
+    repoId: string,
+    externalRef: string,
+  ) => Promise<string | undefined>
+  readonly runManagedIssue?: (input: PollIssueInput) => Promise<Result<PollIssueOutcome>>
   readonly listPrOpenTasks?: () => Promise<readonly PrOpenTask[]>
   readonly redriveCandidate?: (externalRef: string) => Promise<RedriveCandidate | undefined>
   readonly now?: () => string
@@ -309,6 +322,7 @@ const HELP = `用法: keel poller [--interval <ms>] [--concurrency <n>] [--ci pa
 
 label 从 repo.issue_label 读取,不提供 --label:每个仓库可以不同。
 依赖检查开关从 repo.issue_dependency_check 读取,不提供 --issue-dependency-check。
+仓库 ingress_engine=managed 时创建 managed workflow（需 local_path 与 route 包）。
 timer-worker 负责到期收割,poller 不处理 wall-clock timer。`
 
 /** `--ci` 缺省 real；只写标志（解析成 true）不静默落到 real —— 那会悄悄打真实 GitHub */
@@ -421,29 +435,38 @@ export async function buildPollerRuntime(
     listIssues:
       deps.listIssues ?? ((repo) => provider.listOpenIssues(repo.remote_url, repo.issue_label)),
     taskStatus: deps.taskStatus ?? findTaskStatusByExternalRef,
-    runIssue:
-      deps.runIssue ??
-      (async (input) => {
-        const result = await runIssue({
-          issueUrl: input.issueUrl,
-          label: input.label,
-          repoId: input.repoId,
-          ci: options.ci,
-          harness: options.harness,
-          reviewRework,
-          ...(deps.tokenResolver === undefined ? {} : { tokenResolver: deps.tokenResolver }),
-          ...(input.redrive === undefined ? {} : { redrive: true }),
-          ...(input.observePrOnly === true && options.ci === 'real' ? { observePrOnly: true } : {}),
-          ...(options.model === undefined ? {} : { model: options.model }),
-          ...(options.modelRouting === undefined ? {} : { modelRouting: options.modelRouting }),
-          ...(options.wallClockS === undefined ? {} : { wallClockS: options.wallClockS }),
-        })
-        // 扫描放行到认领之间刚被挂上前置依赖时，按阻塞跳过而非 issue_error 告警
-        if (!result.ok && isBlockedByDependenciesError(result.error)) {
-          return ok({ created: false, openBlockers: result.error.openBlockers })
-        }
-        return result
-      }),
+    managed: {
+      preflight: deps.managedPreflight ?? ((repo) => managedIngressPreflight(repo)),
+      workflowStatus: deps.managedWorkflowStatus ?? findManagedIssueWorkflowStatus,
+    },
+    runIssue: async (input) => {
+      if (input.managed !== undefined) {
+        return (
+          deps.runManagedIssue ??
+          ((item) => runManagedIssue(item, { getIssue: (u, n) => provider.getIssue(u, n) }))
+        )(input)
+      }
+      if (deps.runIssue !== undefined) return deps.runIssue(input)
+      const result = await runIssue({
+        issueUrl: input.issueUrl,
+        label: input.label,
+        repoId: input.repoId,
+        ci: options.ci,
+        harness: options.harness,
+        reviewRework,
+        ...(deps.tokenResolver === undefined ? {} : { tokenResolver: deps.tokenResolver }),
+        ...(input.redrive === undefined ? {} : { redrive: true }),
+        ...(input.observePrOnly === true && options.ci === 'real' ? { observePrOnly: true } : {}),
+        ...(options.model === undefined ? {} : { model: options.model }),
+        ...(options.modelRouting === undefined ? {} : { modelRouting: options.modelRouting }),
+        ...(options.wallClockS === undefined ? {} : { wallClockS: options.wallClockS }),
+      })
+      // 扫描放行到认领之间刚被挂上前置依赖时，按阻塞跳过而非 issue_error 告警
+      if (!result.ok && isBlockedByDependenciesError(result.error)) {
+        return ok({ created: false, openBlockers: result.error.openBlockers })
+      }
+      return result
+    },
     listPrOpenTasks: deps.listPrOpenTasks ?? loadPrOpenGithubTasks,
     redriveCandidate: deps.redriveCandidate ?? redriveCandidateFor,
     now,
