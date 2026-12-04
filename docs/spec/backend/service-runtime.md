@@ -8,18 +8,17 @@
 
 | 角色 | 职责 |
 |---|---|
-| `ingress` | 扫描已注册 GitHub repo 的 issue，驱动 legacy-v01；`--no-ingress` 关闭 |
+| `ingress` | 扫描已注册 GitHub repo 的 open issue，按 `repo.ingress_engine` 分派 `legacy-v01` 任务或创建 `remote_mirror` 基线的 `managed_workflow`，并执行关闭对账与 PR 未合并重驱动；`--no-ingress` 关闭 |
 | `managed` | 天问决策、调查、ticket 与 workflow 四类工作轮转推进 |
 | `memory` | 只生成项目摘要 DRAFT，不自动发布 |
 | `maintenance` | timer drain、人工 TTL 与停滞 run 巡检 |
-| `outbox` | 回查 `UNCERTAIN` 动作并运行受控 action gateway |
+| `outbox` | 回查 `UNCERTAIN` 动作、运行受控 action gateway（`push_and_pr`），并投递 `issue_delivery` 回写评论（覆盖 `legacy` 与 `managed` 事件） |
 | `checks` | required checks 轮询 |
 | `service` | 统一生命周期与自身心跳，不是业务组件 |
 
-`--no-ingress` 只适用于明确只处理已持久化 managed 工作的运维场景。启用 ingress
-时，启动预检会从已注册仓库的 remote 推导 GitHub host；缺凭据直接写
-`ingress=BLOCKED/AUTH_FAILED` 并以非零码退出。独立 `poller` 与 `serve` 启用
-ingress 时通过会话锁互斥。
+在 `keel serve` 中启用 `ingress`（缺省启用）时，`ingress`、`managed`、`outbox` 与 `checks` 协同完成 `managed` 仓库的端到端闭环：`ingress` 按仓库 `issue_label` 认领 open issue，基于远端默认分支（`remote_mirror`）与 `pr_ready` route 包创建 `managed_workflow`（`ROUTING`）；`managed` 轮转完成路线图提交、节点物化与阶段执行；`outbox` 受控执行 `push_and_pr` 并持续排出 `issue_delivery` 队列中的状态评论回写（`accepted`、`waiting_human`、`pr_opened`、`checks_passed`、`paused`、`failed`、`cancelled`）；`checks` 监测精确 SHA 的必需检查后推进节点进入 `PR_READY` 并由 `managed` 归档收口（`DONE`）。当源 issue 在未绑定 PR 时关闭，`ingress` 触发工作流安全取消；当绑定 PR 未合并即被关闭且源 issue 仍 open 时，`ingress` 在下一轮自动重驱动新工作流。
+
+`--no-ingress` 只适用于明确只处理已持久化 managed 工作的运维场景（不再扫描新增 GitHub issue）。启用 ingress 时，启动预检会从已注册仓库的 remote 推导 GitHub host；缺凭据直接写 `ingress=BLOCKED/AUTH_FAILED` 并以非零码退出。独立 `poller` 与 `serve` 启用 ingress 时通过会话锁互斥。
 
 ## 2. 进程与锁
 

@@ -360,7 +360,7 @@ token.request()                        // 只置位一次并清空订阅者
 5. **工作区根路径**：传入 `createManagedWorkflow` 的 `worktreeRoot` 为 `join(resolveKeelHome(), 'workflows', repoId)`，基线来源为 `baselineSource: 'remote_mirror'`（详见 ADR-0017）。
 6. **request 文本格式**：组装为 ``GitHub issue ${externalRef}：${title}\n\n${body}\n\n来源：${issueUrl}``，按 Unicode 字符截断至最多 16000 个字符；并发碰撞或与 legacy 抢占返回 `CONFLICT` 时视为已认领（`created: false`）。
 7. **前置依赖检查**：`managed` 仓库在未已有 workflow 时沿用同一 `repo.issue_dependency_check` 门禁（`openBlockers > 0` 记 `issue_blocked` 并跳过）。
-8. **分层约束与统一接线**：`src/ingress/` 不直接依赖控制平面，具体实现由 `src/cli/managed-ingress.ts` 经 `buildPollerRuntime` 注入 `PollerDeps.managed` 与 `runIssue` 分支（`poller` 与 `serve` 共用此入口）；`serve` 端到端验收归 T6（`#219`）。
+8. **分层约束与统一接线**：`src/ingress/` 不直接依赖控制平面，具体实现由 `src/cli/managed-ingress.ts` 经 `buildPollerRuntime` 注入 `PollerDeps.managed` 与 `runIssue` 分支（`poller` 与 `serve` 共用此入口）；`serve` 端到端接线与验收见下文「[serve 统一接线与端到端闭环（T6 / #219）](#serve-统一接线与端到端闭环t6--219)」。
 
 ---
 
@@ -377,3 +377,14 @@ token.request()                        // 只置位一次并清空订阅者
    - 前序为 `DONE`：受数据库不可变触发器保护，不修改 `managed_workflow` 行字段；调用 `releaseDoneWorkflowIssueClaims` 在 `FOR UPDATE NOWAIT` 事务内锁住 `repo_id + issue_ref` 并将该 workflow 及当前图节点名下全部 `ACTIVE` 的 `managed_issue_claim` 置为 `RELEASED`，同时写入 `ManagedWorkflowIssueReleased` 审计事件。
 4. **重驱动上下文注入**：新创建的 `managed_workflow` 保留原有标题行，在其后、issue 正文前插入 ``前序 workflow ${previousWorkflowId} 的 PR #${prNumber}（${prUrl}）已关闭且未合并，本次为重驱动。``，再整体截断至 16000 字符，避免长正文挤掉重驱动背景。
 5. **分层与复用**：`src/ingress/` 仅依赖 `src/contracts/`（`ManagedWorkflowStatus`），全部数据库查询、取消与占用释放适配保留在 `src/cli/managed-ingress.ts` 与 `src/control/managed/workflow-control.ts`。
+
+---
+
+## serve 统一接线与端到端闭环（T6 / #219）
+
+`src/cli/service.ts`、`src/control/service/components.ts` 与 `src/cli/poller.ts` 将上述分派、回写、对账与重驱动接入统一常驻服务：
+
+1. **统一提供者与回写投递通道**：`serveMain`（`src/cli/service.ts`）把共享 `GitHubProvider` 同时注入 `buildPollerRuntime`、`managed` worker 的 `pullRequests` 对账、受控 `outbox` 的 `createPullRequest` / `issues` 回写通道以及 `checks` 网关。`createOutboxComponent` 在每轮 action outbox 之后调用 `drainIssueWriteback`（基于 `FOR UPDATE OF d SKIP LOCKED` 并发安全），即使配置 `--no-ingress` 不启动 `ingress` 组件，已入队的 `managed` / `legacy` 状态评论仍持续异步送达（详见 [issue-writeback.md](./issue-writeback.md)）。
+2. **`ingress` 即时回写排空**：`buildPollerRuntime` 在 `managed` 引擎新建 workflow（`accepted`）或因源 issue 外部关闭取消 workflow（`cancelled`）后立即排空 `drainIssueWriteback`，缩短用户打 label 后在 GitHub issue 看到接手确认的延迟。
+3. **双引擎帮助与生命周期对齐**：`keel serve --help`、`keel poller --help` 与总帮助（`src/cli/run.ts`）统一反映按仓库 `ingress_engine` 分派 `legacy-v01` 与 `managed` 的双引擎模型及 `KEEL_JSTACK_ROUTE_PACKAGE` 全局回退；角色职责与健康语义见 [service-runtime.md](./service-runtime.md)。
+4. **端到端闭环路径**：启用 ingress 运行 `keel serve` 时，仓库打上目标 label → `ingress` 拉取远端默认分支基线创建 `managed_workflow`（`accepted` 回写）→ `managed` 规划并完成 `execute → verify → review → land` → `outbox` 推送并开 PR（`pr_opened` 回写）→ `checks` 监测必需检查通过进入 `PR_READY`（`checks_passed` 回写）并归档至 `DONE`。

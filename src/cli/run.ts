@@ -66,7 +66,8 @@ export const HELP = `keel — AI Engineering Runtime CLI
   backup --out <目录> [--blob-dir <目录>]      一致性备份数据库与 blob
   restore-verify --backup <目录> [--keep-database]   隔离恢复并校验备份
   console                          观测与人工控制面板(默认 http://127.0.0.1:4321)
-  register-repo <remoteUrl> [--default-branch <name>] [--local-path <dir>] [--issue-label <name>]   注册 repo；可绑定本地项目目录、配置扫描 label
+  register-repo <remoteUrl> [--default-branch <name>] [--local-path <dir>] [--issue-label <name>] [--ingress-engine legacy|managed] [--route-package <file>]   注册 repo；可配置本地目录、扫描 label 与接入引擎
+  poller [--interval <ms>] [--concurrency <n>] [--ci passed|failed|real] [--model <id>] [--harness omp|claude|pi] [--wall-clock <秒>]   常驻扫描各仓库 label 下的 open issue（按 ingress_engine 分派 legacy/managed）
 
 legacy-v01（旧 Task/Run 独立驱动，不创建 managed 工作流）:
   timer-worker [--interval <ms>]   到期收割 timer(默认单次;--interval 常驻)
@@ -79,11 +80,10 @@ legacy-v01（旧 Task/Run 独立驱动，不创建 managed 工作流）:
   takeover <taskId>              执行收尾后安全接管
   ingest-issue <issueUrl> [--label <name>] [--repo <uuid>]   GitHub Issue → task
   run-issue <issueUrl> [--label <name>] [--max-steps N] [--ci passed|failed|real] [--model <id>] [--harness omp|claude|pi] [--wall-clock <秒>]   Issue → task → 驱动到终态
-  poller [--interval <ms>] [--concurrency <n>] [--ci passed|failed|real] [--model <id>] [--harness omp|claude|pi] [--wall-clock <秒>]   常驻扫描各仓库 label 下的 open issue 并驱动
   unlock <repoId> [--force]        清理 SIGKILL 留下的 per-repo 锁（无 --force 只报告持有者）
 
 模拟 --ci passed 只提供 CI 结果，不能充当 PR 合并事实。
-serve 启用 ingress 时仍驱动 legacy issue；仅处理 managed 工作可用 --no-ingress。
+serve 与 poller 按仓库 ingress_engine 分派 legacy 任务或 managed 工作流；仅推进已有持久化工作可用 serve --no-ingress。
 
 选项:
   --help, -h   显示帮助
