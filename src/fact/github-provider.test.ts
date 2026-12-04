@@ -1721,6 +1721,23 @@ describe('listOpenIssues —— poller 的扫描入口', () => {
     const params = new URL(`http://x${requested}`).searchParams
     expect(params.get('labels')).toBe(label)
     expect(params.get('state')).toBe('open')
+    expect(params.get('sort')).toBe('created')
+    expect(params.get('direction')).toBe('asc')
+  })
+
+  it('listOpenIssues 显式按创建时间升序（sort=created&direction=asc）避免老单被压在队尾', async () => {
+    let requested: string | undefined
+    routes.set(routeKey('GET', '/repos/acme/widget/issues?'), (req) => {
+      requested = req.url
+      return { status: 200, json: [] }
+    })
+
+    const r = await provider().listOpenIssues(REMOTE, 'keel')
+    expect(r.ok).toBe(true)
+    expect(requested).toBeDefined()
+    const params = new URL(`http://x${requested}`).searchParams
+    expect(params.get('sort')).toBe('created')
+    expect(params.get('direction')).toBe('asc')
   })
 
   it('空 label 拒绝且不发请求 —— 空 labels 会列出全部 open issue', async () => {
