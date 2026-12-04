@@ -82,6 +82,9 @@ export type ManagedInference = (input: ManagedInferenceInput) => Promise<
   }>
 >
 
+export type ManagedCompletionTarget = 'branch_ready' | 'pr_ready' | 'merged'
+export type ManagedActionKind = 'push_and_pr' | 'merge_pr'
+
 export type ManagedTicketStageName = 'execute' | 'verify' | 'review' | 'land'
 export type ManagedTicketStatus =
   | 'READY'
@@ -93,6 +96,8 @@ export type ManagedTicketStatus =
   | 'CHECKING'
   | 'PR_READY'
   | 'PR_CHECKS_FAILED'
+  | 'MERGING'
+  | 'MERGED'
   | 'DONE'
   | 'FAILED'
   | 'CANCELLED'
@@ -108,7 +113,7 @@ export interface ManagedTicketTask {
   readonly worktree_path: string
   readonly current_stage: ManagedTicketStageName
   readonly status: ManagedTicketStatus
-  readonly completion_target: 'branch_ready' | 'pr_ready'
+  readonly completion_target: ManagedCompletionTarget
   readonly lease_token: string | null
   readonly lease_until: string | null
   readonly attempts: number
@@ -221,7 +226,7 @@ export interface ManagedWorkflow {
   readonly request: string
   readonly scope_paths: readonly string[]
   readonly external_issue: string | null
-  readonly completion_target: 'branch_ready' | 'pr_ready'
+  readonly completion_target: ManagedCompletionTarget
   readonly status: ManagedWorkflowStatus
   readonly current_graph_version: number
   readonly lease_token: string | null

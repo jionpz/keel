@@ -24,6 +24,7 @@ import {
   reconcileAction,
   runActionGatewayOnce,
 } from './action-gateway.js'
+import { validateActionIntent } from './action-protocol.js'
 import {
   claimActionOutbox,
   enqueueActionIntent,
@@ -538,5 +539,100 @@ describe('managed action gateway', () => {
     const task = await getManagedTicket(seeded.taskId)
     expect(task.ok).toBe(true)
     if (task.ok) expect(task.value.status).toBe('PR_OPENED')
+  })
+
+  it('单 ticket 可记录多轮不同 head_sha 的 push_and_pr 与 merge_pr 意图，同 (task,action,sha) 重复被拒绝', async () => {
+    const seeded = await seedAction()
+    const secondSha = 'b'.repeat(40)
+    const digest = 'c'.repeat(64)
+    const secondPush = await asRole('keel_control', (c) =>
+      enqueueActionIntent(c, {
+        task_id: seeded.taskId,
+        project_id: seeded.repoId,
+        repo_id: seeded.repoId,
+        action: 'push_and_pr',
+        remote_url: seeded.remote,
+        base_branch: 'main',
+        head_branch: 'ai/ticket-gateway',
+        head_sha: secondSha,
+        diff_digest: digest,
+        environment: 'production',
+        reversibility: 'reversible',
+        affected_resources: [seeded.remote, 'branch:ai/ticket-gateway', 'base:main'],
+        pr_title: 'JT-02D second push',
+        pr_body: 'second push body',
+        created_at: LATER,
+      }),
+    )
+    const secondOutbox = await getActionOutbox(secondPush.outboxId)
+    expect(secondOutbox).not.toBeNull()
+    const secondIntent =
+      secondOutbox === null ? null : await getActionIntent(secondOutbox.action_intent_id)
+    expect(secondIntent).not.toBeNull()
+    if (secondIntent !== null) {
+      expect(validateActionIntent(secondIntent).ok).toBe(true)
+      expect(secondIntent.head_sha).toBe(secondSha)
+    }
+
+    const mergeEnqueued = await asRole('keel_control', (c) =>
+      enqueueActionIntent(c, {
+        task_id: seeded.taskId,
+        project_id: seeded.repoId,
+        repo_id: seeded.repoId,
+        action: 'merge_pr',
+        remote_url: seeded.remote,
+        base_branch: 'main',
+        head_branch: 'ai/ticket-gateway',
+        head_sha: secondSha,
+        diff_digest: digest,
+        environment: 'production',
+        reversibility: 'partially_reversible',
+        affected_resources: [seeded.remote, 'branch:ai/ticket-gateway', 'base:main'],
+        pr_title: 'JT-02D merge',
+        pr_body: 'merge body',
+        pr_number: 42,
+        merge_method: 'squash',
+        delete_branch: true,
+        review_evidence_digest: 'd'.repeat(64),
+        check_evidence_digest: 'e'.repeat(64),
+        created_at: LATER,
+      }),
+    )
+    const mergeOutbox = await getActionOutbox(mergeEnqueued.outboxId)
+    expect(mergeOutbox).not.toBeNull()
+    const mergeIntent =
+      mergeOutbox === null ? null : await getActionIntent(mergeOutbox.action_intent_id)
+    expect(mergeIntent).toMatchObject({
+      action: 'merge_pr',
+      head_sha: secondSha,
+      pr_number: 42,
+      merge_method: 'squash',
+      delete_branch: true,
+      review_evidence_digest: 'd'.repeat(64),
+      check_evidence_digest: 'e'.repeat(64),
+    })
+    expect(validateActionIntent(mergeIntent).ok).toBe(true)
+
+    await expect(
+      asRole('keel_control', (c) =>
+        enqueueActionIntent(c, {
+          task_id: seeded.taskId,
+          project_id: seeded.repoId,
+          repo_id: seeded.repoId,
+          action: 'push_and_pr',
+          remote_url: seeded.remote,
+          base_branch: 'main',
+          head_branch: 'ai/ticket-gateway',
+          head_sha: secondSha,
+          diff_digest: digest,
+          environment: 'production',
+          reversibility: 'reversible',
+          affected_resources: [seeded.remote, 'branch:ai/ticket-gateway', 'base:main'],
+          pr_title: 'duplicate',
+          pr_body: 'duplicate',
+          created_at: LATER,
+        }),
+      ),
+    ).rejects.toThrow()
   })
 })

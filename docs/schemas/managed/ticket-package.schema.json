@@ -155,7 +155,7 @@
         }
       }
     },
-    "completion_target": {"enum": ["branch_ready", "pr_ready"]},
+    "completion_target": {"enum": ["branch_ready", "pr_ready", "merged"]},
     "sources": {
       "type": "array",
       "minItems": 4,

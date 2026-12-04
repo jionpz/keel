@@ -148,6 +148,12 @@ async function executeClaim(
   deps: ManagedActionGatewayDeps,
   now: string,
 ): Promise<Result<ManagedActionGatewayResult>> {
+  if (claim.intent.action !== 'push_and_pr') {
+    const reason = '当前网关尚未启用 merge_pr 执行（由 T4 接入）'
+    const blocked = await blockAction(claim, reason, now)
+    if (!blocked.ok) return blocked
+    return ok(result(claim, blocked.value.status, { error: reason }))
+  }
   const valid = await revalidate(claim, now)
   if (!valid.ok) {
     const blocked = await blockAction(claim, valid.error.detail, now)

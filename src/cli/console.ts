@@ -171,6 +171,8 @@ const MANAGED_STATUS_LABELS: Record<string, string> = {
   CHECKING: 'CI 检查中',
   PR_READY: '检查通过',
   PR_CHECKS_FAILED: 'CI 检查失败',
+  MERGING: '正在合并',
+  MERGED: '已合并',
   ARCHIVED: '已归档',
   DONE: '已完成',
   FAILED: '已失败',

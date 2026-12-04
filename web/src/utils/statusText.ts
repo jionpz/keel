@@ -12,6 +12,8 @@ const MANAGED_STATUS_LABELS: Readonly<Record<string, string>> = {
   CHECKING: '进行中',
   PR_READY: '已完成',
   PR_CHECKS_FAILED: '已失败',
+  MERGING: '合并中',
+  MERGED: '已完成',
   ARCHIVED: '已归档',
   DONE: '已完成',
   FAILED: '已失败',
@@ -80,6 +82,7 @@ export function statusToneOf(
   if (
     key === 'DONE' ||
     key === 'PR_READY' ||
+    key === 'MERGED' ||
     key === 'ARCHIVED' ||
     key === 'SUCCEEDED' ||
     key === 'S-DONE'

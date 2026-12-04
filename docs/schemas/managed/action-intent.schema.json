@@ -50,7 +50,32 @@
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
     "action": {
-      "const": "push_and_pr"
+      "enum": [
+        "push_and_pr",
+        "merge_pr"
+      ]
+    },
+    "pr_number": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "merge_method": {
+      "enum": [
+        "squash",
+        "merge",
+        "rebase"
+      ]
+    },
+    "delete_branch": {
+      "type": "boolean"
+    },
+    "review_evidence_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "check_evidence_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
     },
     "remote_url": {
       "type": "string",

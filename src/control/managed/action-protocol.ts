@@ -37,9 +37,21 @@ export function actionTargetDigest(
     | 'reversibility'
     | 'affected_resources'
     | 'project_required_checks'
-  >,
+  > &
+    Partial<
+      Pick<
+        ManagedActionIntent,
+        | 'action'
+        | 'pr_number'
+        | 'merge_method'
+        | 'delete_branch'
+        | 'review_evidence_digest'
+        | 'check_evidence_digest'
+      >
+    >,
 ): string {
   return sha256CanonicalJson({
+    ...(intent.action === 'merge_pr' ? { action: 'merge_pr' } : {}),
     remote_url: intent.remote_url,
     base_branch: intent.base_branch,
     head_branch: intent.head_branch,
@@ -51,6 +63,15 @@ export function actionTargetDigest(
     ...(intent.project_required_checks === undefined
       ? {}
       : { project_required_checks: [...intent.project_required_checks].sort() }),
+    ...(intent.pr_number === undefined ? {} : { pr_number: intent.pr_number }),
+    ...(intent.merge_method === undefined ? {} : { merge_method: intent.merge_method }),
+    ...(intent.delete_branch === undefined ? {} : { delete_branch: intent.delete_branch }),
+    ...(intent.review_evidence_digest === undefined
+      ? {}
+      : { review_evidence_digest: intent.review_evidence_digest }),
+    ...(intent.check_evidence_digest === undefined
+      ? {}
+      : { check_evidence_digest: intent.check_evidence_digest }),
   })
 }
 

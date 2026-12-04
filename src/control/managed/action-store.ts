@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
+  ManagedActionKind,
   ManagedActionOutboxClaim,
   ManagedActionOutboxRecord,
   ManagedActionOutboxStatus,
@@ -9,6 +10,7 @@ import type {
 } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type { ManagedActionIntent, ManagedExecutionPermit } from '../../generated/managed.js'
+import type { MergeMethod } from '../../shared/redline-policy.js'
 import type { ActionAuthorization } from './action-authorization.js'
 import { actionTargetDigest } from './action-protocol.js'
 import { insertCheckTarget } from './check-store.js'
@@ -19,6 +21,7 @@ const INTENT_JSON = `jsonb_strip_nulls(to_jsonb(i)) AS body
     SELECT id, '1.0'::text AS schema_version, project_id, repo_id, task_id, action,
       remote_url, base_branch, head_branch, head_sha, diff_digest, environment,
       reversibility, affected_resources, pr_title, pr_body, project_required_checks,
+      pr_number, merge_method, delete_branch, review_evidence_digest, check_evidence_digest,
       CASE WHEN decision_request_id IS NULL THEN NULL ELSE jsonb_build_object(
         'request_id', decision_request_id,
         'request_revision', decision_request_revision,
@@ -77,7 +80,7 @@ function permitRow(row: Record<string, unknown>): ManagedExecutionPermit {
     action_intent_id: String(row.action_intent_id),
     project_id: String(row.project_id),
     repo_id: String(row.repo_id),
-    action: 'push_and_pr',
+    action: row.action as ManagedExecutionPermit['action'],
     authorization: {
       kind: 'delegation_policy',
       id: String(row.authorization_id),
@@ -106,6 +109,7 @@ export interface EnqueueActionInput {
   readonly task_id: string
   readonly project_id: string
   readonly repo_id: string
+  readonly action?: ManagedActionKind
   readonly remote_url: string
   readonly base_branch: string
   readonly head_branch: string
@@ -117,6 +121,11 @@ export interface EnqueueActionInput {
   readonly pr_title: string
   readonly pr_body: string
   readonly project_required_checks?: readonly string[]
+  readonly pr_number?: number
+  readonly merge_method?: MergeMethod
+  readonly delete_branch?: boolean
+  readonly review_evidence_digest?: string
+  readonly check_evidence_digest?: string
   readonly decision?: ManagedActionIntent['decision']
   readonly created_at: string
 }
@@ -132,22 +141,25 @@ export async function enqueueActionIntent(
 ): Promise<EnqueuedAction> {
   const intentId = randomUUID()
   const outboxId = randomUUID()
-  const idempotencyKey = `ticket:${input.task_id}:push_and_pr`
+  const action = input.action ?? 'push_and_pr'
+  const idempotencyKey = `ticket:${input.task_id}:${action}:${input.head_sha}`
   await c.query(
     `INSERT INTO managed_action_intent(
       id,task_id,project_id,repo_id,action,remote_url,base_branch,head_branch,
       head_sha,diff_digest,environment,reversibility,affected_resources,
       pr_title,pr_body,decision_request_id,decision_request_revision,
-      decision_resolution_id,decision_digest,idempotency_key,created_at,project_required_checks
+      decision_resolution_id,decision_digest,idempotency_key,created_at,project_required_checks,
+      pr_number,merge_method,delete_branch,review_evidence_digest,check_evidence_digest
     ) VALUES(
-      $1,$2,$3,$4,'push_and_pr',$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,
-      $15,$16,$17,$18,$19,$20,$21::jsonb
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,
+      $16,$17,$18,$19,$20,$21,$22::jsonb,$23,$24,$25,$26,$27
     )`,
     [
       intentId,
       input.task_id,
       input.project_id,
       input.repo_id,
+      action,
       input.remote_url,
       input.base_branch,
       input.head_branch,
@@ -167,6 +179,11 @@ export async function enqueueActionIntent(
       input.project_required_checks === undefined
         ? null
         : JSON.stringify(input.project_required_checks),
+      input.pr_number ?? null,
+      input.merge_method ?? null,
+      input.delete_branch ?? null,
+      input.review_evidence_digest ?? null,
+      input.check_evidence_digest ?? null,
     ],
   )
   await c.query(
@@ -174,30 +191,32 @@ export async function enqueueActionIntent(
      VALUES($1,$2,'PENDING',$3,$3)`,
     [outboxId, intentId, input.created_at],
   )
-  await c.query(
-    `UPDATE managed_ticket_task SET status='WAITING_GATEWAY',
-       handoff=$2::jsonb,lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=$3
-     WHERE id=$1`,
-    [
-      input.task_id,
-      JSON.stringify({
-        action_intent_id: intentId,
-        outbox_id: outboxId,
-        action: 'push_and_pr',
-        remote_url: input.remote_url,
-        base_branch: input.base_branch,
-        head_branch: input.head_branch,
-        head_sha: input.head_sha,
-        diff_digest: input.diff_digest,
-        completion_target: 'pr_ready',
-      }),
-      input.created_at,
-    ],
-  )
+  if (action === 'push_and_pr') {
+    await c.query(
+      `UPDATE managed_ticket_task SET status='WAITING_GATEWAY',
+         handoff=$2::jsonb,lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=$3
+       WHERE id=$1`,
+      [
+        input.task_id,
+        JSON.stringify({
+          action_intent_id: intentId,
+          outbox_id: outboxId,
+          action,
+          remote_url: input.remote_url,
+          base_branch: input.base_branch,
+          head_branch: input.head_branch,
+          head_sha: input.head_sha,
+          diff_digest: input.diff_digest,
+          completion_target: 'pr_ready',
+        }),
+        input.created_at,
+      ],
+    )
+  }
   await ticketEvent(c, input.task_id, 'ManagedTicketActionQueued', {
     actionIntentId: intentId,
     outboxId,
-    action: 'push_and_pr',
+    action,
     remoteUrl: input.remote_url,
     baseBranch: input.base_branch,
     headBranch: input.head_branch,
@@ -245,15 +264,24 @@ export async function getManagedActionTask(
   return client === undefined ? asRole('keel_control', run) : run(client)
 }
 
+export interface RepoActionBinding {
+  readonly remote_url: string
+  readonly default_branch: string
+  readonly merge_method: MergeMethod
+  readonly delete_branch_on_merge: boolean
+  readonly protected_paths: readonly string[] | null
+  readonly max_auto_merge_files: number
+}
+
 export async function getRepoBinding(
   repoId: string,
   client?: PoolClient,
-): Promise<{ remote_url: string; default_branch: string } | null> {
-  const run = async (
-    c: PoolClient,
-  ): Promise<{ remote_url: string; default_branch: string } | null> => {
-    const row = await c.query<{ remote_url: string; default_branch: string }>(
-      'SELECT remote_url, default_branch FROM repo WHERE id=$1',
+): Promise<RepoActionBinding | null> {
+  const run = async (c: PoolClient): Promise<RepoActionBinding | null> => {
+    const row = await c.query<RepoActionBinding>(
+      `SELECT remote_url, default_branch, merge_method, delete_branch_on_merge,
+              protected_paths, max_auto_merge_files
+       FROM repo WHERE id=$1`,
       [repoId],
     )
     return row.rows[0] ?? null
@@ -379,8 +407,8 @@ export async function issuePermit(
         expected_sha,diff_digest,target_digest,required_checks,environment,
         idempotency_key,issued_at,expires_at
       ) VALUES(
-        $1,$2,$3,$4,'push_and_pr','delegation_policy',$5,$6,$7,$8,$9,$10,$11::jsonb,
-        $12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20,$21,$22,$23
+        $1,$2,$3,$4,$5,'delegation_policy',$6,$7,$8,$9,$10,$11,$12::jsonb,
+        $13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21,$22,$23,$24
       )
       RETURNING *`,
       [
@@ -388,6 +416,7 @@ export async function issuePermit(
         claim.intent.id,
         claim.intent.project_id,
         claim.intent.repo_id,
+        claim.intent.action,
         authorization.policy_id,
         authorization.policy_version,
         authorization.rule_id,
