@@ -14,6 +14,7 @@ import {
 } from '../managed/action-gateway.js'
 import { type ManagedCheckGatewayDeps, runCheckGatewayOnce } from '../managed/check-gateway.js'
 import { createProjectMemorySummary, publishProjectMemorySummary } from '../managed/memory-store.js'
+import { evaluateAndQueueMergeForReadyTicket } from '../managed/merge-controller.js'
 import { tickManaged } from '../managed/runtime.js'
 import { tickManagedTicket } from '../managed/ticket-runtime.js'
 import { tickPendingTicketTianwen } from '../managed/ticket-tianwen.js'
@@ -336,15 +337,19 @@ export function createOutboxComponent(options: {
         reconciled = result.value.length
         lastReconcileAt = now
       }
+      const queuedMerges = await evaluateAndQueueMergeForReadyTicket({ now: () => nowIso })
+      if (!queuedMerges.ok) throw queuedMerges.error
+      const mergeEvaluated = queuedMerges.value.filter((item) => item.outcome !== 'SKIPPED').length
       const action = await runActionGatewayOnce(options.deps)
       if (!action.ok) throw action.error
       const writebacks =
         options.issues === undefined ? 0 : await drainIssueWriteback(options.issues, nowIso)
       return {
-        worked: action.value !== null || reconciled > 0 || writebacks > 0,
+        worked: action.value !== null || reconciled > 0 || mergeEvaluated > 0 || writebacks > 0,
         checkpoint: {
           phase: 'outbox',
           reconciled,
+          ...(mergeEvaluated === 0 ? {} : { merge_evaluated: mergeEvaluated }),
           ...(writebacks === 0 ? {} : { writebacks_delivered: writebacks }),
           ...(action.value === null
             ? {}

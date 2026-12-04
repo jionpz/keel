@@ -836,10 +836,11 @@ async function archiveNode(
   let remote: BoundPullRequest | null = null
   let remoteTargetId: string | null = null
   try {
-    if (workflow.completion_target === 'pr_ready') {
+    if (workflow.completion_target === 'pr_ready' || workflow.completion_target === 'merged') {
       const targets = await listCheckEvidence({ taskId: node.ticket_task_id })
-      const bound = targets.length === 1 ? targets[0] : undefined
-      if (bound === undefined) return err(makeError('STALE_EVIDENCE', 'archive 缺少唯一的绑定 PR'))
+      const readyTargets = targets.filter((entry) => entry.target.status === 'READY')
+      const bound = readyTargets.at(-1) ?? (targets.length === 1 ? targets[0] : undefined)
+      if (bound === undefined) return err(makeError('STALE_EVIDENCE', 'archive 缺少可用的绑定 PR'))
       if (pullRequests === undefined)
         return err(makeError('STAGE_GATE_FAILED', 'archive 缺少可用的 PR 只读对账网关'))
       const observed = await observeBoundPullRequest(bound.target, pullRequests)
@@ -851,6 +852,19 @@ async function archiveNode(
             `PR_CLOSED_UNMERGED: PR #${bound.target.pr_number} 已关闭且未合并`,
           ),
         )
+      if (
+        workflow.completion_target === 'merged' &&
+        (observed.value.disposition !== 'MERGED' ||
+          observed.value.mergeSha === null ||
+          !/^[a-f0-9]{40}$/.test(observed.value.mergeSha))
+      ) {
+        return err(
+          makeError(
+            'STALE_EVIDENCE',
+            `PR_NOT_MERGED: PR #${bound.target.pr_number} 远端尚未确认合并`,
+          ),
+        )
+      }
       remote = observed.value
       remoteTargetId = bound.target.id
     }
@@ -878,7 +892,9 @@ async function archiveNode(
       const canArchive =
         workflow.completion_target === 'pr_ready'
           ? ticket.status === 'PR_READY'
-          : ticket.status === 'DONE'
+          : workflow.completion_target === 'merged'
+            ? ticket.status === 'MERGED'
+            : ticket.status === 'DONE'
       if (!canArchive) return ok(false)
       const stages = (
         await c.query<ManagedTicketStageRecord>(
@@ -901,15 +917,47 @@ async function archiveNode(
       if (!diff.ok) return diff
       if (handoff.diff_digest !== diff.value)
         return err(makeError('STALE_EVIDENCE', 'archive diff 与 handoff 不一致'))
+      const mergeSync =
+        handoff.merge_sync !== null &&
+        typeof handoff.merge_sync === 'object' &&
+        !Array.isArray(handoff.merge_sync)
+          ? (handoff.merge_sync as Record<string, unknown>)
+          : null
+      let syncedExecuteCommit: string | null = null
+      let syncedExecuteDiff: string | null = null
+      if (
+        mergeSync?.conflict !== true &&
+        mergeSync?.synced_head_sha === head &&
+        typeof mergeSync.previous_head_sha === 'string' &&
+        /^[a-f0-9]{40}$/.test(mergeSync.previous_head_sha) &&
+        (await isAncestor(ticket.worktree_path, mergeSync.previous_head_sha, head))
+      ) {
+        const prevDiff = await diffDigest(
+          ticket.worktree_path,
+          ticket.baseline_commit,
+          mergeSync.previous_head_sha,
+        )
+        if (prevDiff.ok) {
+          syncedExecuteCommit = mergeSync.previous_head_sha
+          syncedExecuteDiff = prevDiff.value
+        }
+      }
       for (const definition of routePackage.stage_templates) {
         const passed = stages.filter((record) => record.stage === definition.stage).at(-1)
         const gateDigest = stageGateDigest(definition)
+        const acceptSyncedExecute =
+          definition.stage === 'execute' &&
+          syncedExecuteCommit !== null &&
+          syncedExecuteDiff !== null &&
+          passed?.output_commit === syncedExecuteCommit
+        const expectedCommit = acceptSyncedExecute ? syncedExecuteCommit : head
+        const expectedDiff = acceptSyncedExecute ? syncedExecuteDiff : diff.value
         if (
           passed === undefined ||
           !['SUCCEEDED', 'REUSED'].includes(passed.status) ||
           passed.evidence_digest === null ||
           passed.baseline_commit !== ticket.baseline_commit ||
-          passed.output_commit !== head ||
+          passed.output_commit !== expectedCommit ||
           passed.package_digest !== ticket.package_digest ||
           passed.gate_digest !== gateDigest
         )
@@ -925,8 +973,8 @@ async function archiveNode(
             workflow.id,
             node.graph_version,
             definition.stage,
-            head,
-            diff.value,
+            expectedCommit,
+            expectedDiff,
             gateDigest,
             passed.evidence_digest,
             node.id,
@@ -942,6 +990,8 @@ async function archiveNode(
         handoff.check_gate !== null && typeof handoff.check_gate === 'object'
           ? (handoff.check_gate as Record<string, unknown>)
           : null
+      let boundPrUrl = remote?.url ?? null
+      let boundPrNumber = remote?.number ?? null
       if (remoteTargetId !== null) {
         const [bound] = await listCheckEvidenceInTx(c, {
           taskId: ticket.id,
@@ -956,6 +1006,8 @@ async function archiveNode(
           return err(
             makeError('STALE_EVIDENCE', 'archive 缺少与当前 PR、分支及提交匹配的持久 check 证据'),
           )
+        boundPrUrl = bound.target.pr_url
+        boundPrNumber = bound.target.pr_number
         const repo = await c.query(
           `SELECT id FROM repo WHERE id=$1 AND remote_url=$2 AND default_branch=$3`,
           [bound.target.repo_id, bound.target.remote_url, bound.target.base_branch],
@@ -963,12 +1015,47 @@ async function archiveNode(
         if (repo.rowCount !== 1)
           return err(makeError('STALE_EVIDENCE', 'archive 的 repo remote 或默认分支已变化'))
       }
+      const mergeGate =
+        handoff.merge_gate !== null && typeof handoff.merge_gate === 'object'
+          ? (handoff.merge_gate as Record<string, unknown>)
+          : null
+      if (workflow.completion_target === 'merged') {
+        const expectedMergeSha = remote?.mergeSha ?? null
+        if (
+          mergeGate === null ||
+          expectedMergeSha === null ||
+          mergeGate.merge_sha !== expectedMergeSha ||
+          mergeGate.head_sha !== head ||
+          (boundPrNumber !== null && mergeGate.pr_number !== boundPrNumber)
+        ) {
+          return err(
+            makeError('STALE_EVIDENCE', 'archive 缺少与当前合并提交和 PR 匹配的 merge_gate 证据'),
+          )
+        }
+        const mergeOutbox = await c.query(
+          `SELECT o.id FROM managed_action_outbox o
+           JOIN managed_action_intent i ON i.id=o.action_intent_id
+           WHERE i.task_id=$1
+             AND i.action='merge_pr'
+             AND i.head_sha=$2
+             AND o.status='SUCCEEDED'
+             AND o.result->'merge'->>'merge_sha'=$3
+           LIMIT 1`,
+          [ticket.id, head, expectedMergeSha],
+        )
+        if (mergeOutbox.rowCount !== 1) {
+          return err(
+            makeError('STALE_EVIDENCE', 'archive 缺少已成功结算的受控 merge_pr outbox 证据'),
+          )
+        }
+      }
       const gateDigest = sha256Text(routePackage.archive_gate)
       const target = sha256CanonicalJson({
         node_id: node.id,
         ticket_task_id: ticket.id,
         head_sha: head,
         check_evidence: checkGate?.evidence_digest ?? null,
+        ...(workflow.completion_target === 'merged' ? { merge_sha: remote?.mergeSha ?? null } : {}),
         archive_gate: gateDigest,
       })
       const evidence = {
@@ -978,6 +1065,7 @@ async function archiveNode(
         ticket_task_id: ticket.id,
         head_sha: head,
         pr: checkGate ?? null,
+        ...(mergeGate === null ? {} : { merge_gate: mergeGate }),
         ...(remote === null ? {} : { remote_pr: remote }),
         archive_gate: gateDigest,
         stages: stages.map((record) => ({
@@ -1006,11 +1094,33 @@ async function archiveNode(
         stage_digest: gateDigest,
         branch: '',
         target_digest: target,
-        result_digest: sha256CanonicalJson({ head_sha: head, ticket_status: ticket.status }),
+        result_digest: sha256CanonicalJson({
+          head_sha: head,
+          ticket_status: ticket.status,
+          ...(workflow.completion_target === 'merged'
+            ? { merge_sha: remote?.mergeSha ?? null }
+            : {}),
+        }),
         evidence_digest: sha256CanonicalJson(evidence),
-        result: { head_sha: head, ticket_status: ticket.status },
+        result: {
+          head_sha: head,
+          ticket_status: ticket.status,
+          ...(workflow.completion_target === 'merged'
+            ? { merge_sha: remote?.mergeSha ?? null }
+            : {}),
+        },
         evidence,
       })
+      if (workflow.completion_target === 'merged') {
+        const doneTicket = await c.query(
+          `UPDATE managed_ticket_task SET status='DONE',updated_at=now()
+           WHERE id=$1 AND status='MERGED'`,
+          [ticket.id],
+        )
+        if (doneTicket.rowCount !== 1) {
+          return err(makeError('CONFLICT', 'ticket task 已不在 MERGED 状态，拒绝归档'))
+        }
+      }
       await setNodeStatus(c, node.id, 'ARCHIVED', {
         outputCommit: head,
         lastError: null,
@@ -1019,8 +1129,27 @@ async function archiveNode(
         nodeId: node.id,
         nodeKey: node.node_key,
         headSha: head,
+        ...(remote?.mergeSha ? { mergeSha: remote.mergeSha } : {}),
         targetDigest: target,
       })
+      if (
+        workflow.completion_target === 'merged' &&
+        remote?.mergeSha &&
+        boundPrNumber !== null &&
+        boundPrUrl !== null
+      ) {
+        await enqueueManagedWorkflowWriteback(c, {
+          workflowId: workflow.id,
+          event: 'merged',
+          state: 'DONE',
+          now: new Date().toISOString(),
+          pullRequest: { number: boundPrNumber, url: boundPrUrl },
+          mergeSha: remote.mergeSha,
+          ...(typeof mergeGate?.branch_deleted === 'boolean'
+            ? { branchDeleted: mergeGate.branch_deleted }
+            : {}),
+        })
+      }
       return ok(true)
     })
     if (!archived.ok && archived.error.kind !== 'CONFLICT' && remote?.disposition === 'MERGED')
@@ -1349,7 +1478,8 @@ export async function retryManagedWorkflow(
           return err(makeError('NOT_FOUND', `找不到节点 ${node.node_key} 的 ticket task`))
         const archiveOnly =
           (workflow.completion_target === 'branch_ready' && ticket.status === 'DONE') ||
-          (workflow.completion_target === 'pr_ready' && ticket.status === 'PR_READY')
+          (workflow.completion_target === 'pr_ready' && ticket.status === 'PR_READY') ||
+          (workflow.completion_target === 'merged' && ticket.status === 'MERGED')
         if (!archiveOnly && (await ticketHasBoundCheckTarget(ticket.id, c)))
           return err(
             makeError(

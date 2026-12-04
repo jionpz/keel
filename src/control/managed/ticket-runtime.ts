@@ -1037,7 +1037,7 @@ async function buildTicketContext(
     status: record.status,
     input_commit: record.input_commit,
     output_commit: record.output_commit,
-    ...(stage === 'verify'
+    ...(stage === 'verify' || stage === 'review'
       ? {}
       : {
           summary:
@@ -1102,6 +1102,8 @@ async function buildTicketContext(
             'evidence_contract',
             `review.reviewed_commit 必须精确等于 ${inputCommit}；` +
               `review.diff_digest 必须精确等于 ${expectedDiffDigest}。` +
+              '你处于只读独立评审上下文，请独立核查变更 diff 与验收标准；' +
+              '仅当 open finding 为 0 时才可返回 completed，否则必须返回 rework 并列出具体 finding。' +
               '这两个值由 Keel 从当前工作树计算，不要用近似值或旧摘要。',
             'fixed:ticket/review-evidence-v1',
           ),
@@ -3166,6 +3168,38 @@ export async function tickManagedTicket(
   const rework = result.status === 'rework'
   if ((rework || verifyReworkDelta > 0) && claim.task.rework_count >= MANAGED_TICKET_REWORK_LIMIT)
     return failStage(claim, stageId, 'REWORK_LIMIT', usage, true)
+  const reviewOutput = result.review
+  const finalEvidence: Record<string, unknown> =
+    stage === 'review' && result.status === 'completed' && reviewOutput !== undefined
+      ? await (async () => {
+          const executeHarness = await asRole('keel_control', async (c) => {
+            const row = await c.query<{ harness: string | null }>(
+              `SELECT payload->'toolPlan'->>'harness' AS harness
+               FROM managed_ticket_event
+               WHERE task_id=$1
+                 AND type='ManagedTicketStageStarted'
+                 AND payload->>'stage'='execute'
+               ORDER BY seq DESC
+               LIMIT 1`,
+              [claim.task.id],
+            )
+            return row.rows[0]?.harness ?? null
+          })
+          return {
+            ...evidence,
+            review_gate: {
+              independent_context_id: context.context_id,
+              reviewer_harness: plan.value.harness,
+              author_harness: executeHarness,
+              heterogeneous: executeHarness !== null && executeHarness !== plan.value.harness,
+              reviewed_commit: after.value.head,
+              diff_digest: changedDiff.value,
+              open_findings: 0,
+              total_findings: reviewOutput.findings.length,
+            },
+          }
+        })()
+      : evidence
   try {
     const persisted = await withManagedTicketClaim(claim, async (c) => {
       await c.query(
@@ -3178,9 +3212,9 @@ export async function tickManagedTicket(
           rework ? 'REWORK' : 'SUCCEEDED',
           after.value.head,
           sha256CanonicalJson(result),
-          sha256CanonicalJson(evidence),
+          sha256CanonicalJson(finalEvidence),
           JSON.stringify(result),
-          JSON.stringify(evidence),
+          JSON.stringify(finalEvidence),
           JSON.stringify(usage),
           null,
         ],
@@ -3227,7 +3261,7 @@ export async function tickManagedTicket(
         changedDiff.value,
         stage === 'land' ? after.value.branch : '',
         result,
-        evidence,
+        finalEvidence,
         verificationDigest === undefined ? undefined : claim.task.package_digest,
       )
       if (stage === 'land' && result.land !== undefined && repoBinding !== null) {

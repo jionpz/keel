@@ -86,7 +86,7 @@ export function fixtureTicketPackage(
     ticketTitle?: string
     ticketDescription?: string
     routeSize?: JstackTicketPackage['route']['size']
-    completionTarget?: 'branch_ready' | 'pr_ready'
+    completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
     independentVerify?: boolean
     capabilityMode?: PackageCapabilityMode
     includeMustStop?: boolean

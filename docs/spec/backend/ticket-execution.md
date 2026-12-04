@@ -17,13 +17,13 @@
 - `instructions`：route、阶段表，以及可选的 must-stop 全文；
 - `tool_policy`（可选）：jstack 旧包导出的阶段/能力/harness 映射与自身摘要；仅提供 `needs` 时可省略；
 - `must_stop`（可选）：动作表（允许 `actions` 为空数组）、hook 名与全文摘要；jstack 停用 must-stop 守卫后可省略，由消费方忽略；
-- `completion_target`：`branch_ready` 或 `pr_ready`；后者必须继续经过受控网关；
+- `completion_target`：`branch_ready`、`pr_ready` 或 `merged`；后两者必须继续经过受控网关；
 - `sources`：所有固定来源的路径、SHA256 与字节数（不再强制要求 `must-stop.md`，若存在则仍核验摘要）；
 - `content_digest`：对整个包（排除该字段本身）做 canonical JSON SHA256。
 
 jstack 阶段表的 `Tier` 列不由 Keel 消费，语义见 jstack 的 `stages.md`。验证阶段检查本地 shell 能力时优先读取阶段的 `needs`（是否含 `shell`），仅在未声明 `needs` 时回退到 `tool_policy.profiles[tool_profile]`。
 
-jstack 交互式 XS/S 默认路线没有 review；managed 写路径强制加入 review 安全门。
+jstack 交互式 XS/S 默认路线没有 review；managed 写路径强制加入只读独立 review 安全门：上下文裁剪掉前序阶段的作者自报 `summary`/`error`，完成时向 `evidence.review_gate` 写入 `independent_context_id`、`reviewer_harness`、`author_harness`、`heterogeneous`、`reviewed_commit`、`diff_digest` 与零开放发现校验。
 包和文档都明确这是 managed launcher 的安全覆盖，不声称与交互式 route 完全相同。
 
 Keel 在绑定时读取一次包并保存到 `managed_package`；运行期只按
@@ -63,7 +63,9 @@ route 工作流还会把节点 `scope_paths` 与 `acceptance` 保存到
 | `CHECKING` | check gateway 正在按准确 PR head SHA 观测 required checks |
 | `PR_READY` | PR 准确 head 的全部 required checks 显式成功，证据已持久化 |
 | `PR_CHECKS_FAILED` | check 缺失/失败/超时，或 PR/worktree/permit/policy 证据不一致 |
-| `DONE` | `branch_ready` 的 land 已写 branch/commit handoff；不创建 outbox |
+| `MERGING` | `completion_target=merged` 通过独立 `review_gate` 且未命中红线，已入队受控 `merge_pr` 动作 |
+| `MERGED` | 受控 `merge_pr` 网关已完成远端合并并记录 `handoff.merge_gate` |
+| `DONE` | `branch_ready` 已写 branch/commit handoff；或 `merged` 经 `archiveNode` 核验后完成归档 |
 | `FAILED` | 尝试预算耗尽等不可继续状态 |
 | `CANCELLED` | 人工取消或决策明确选择停止；终态不可恢复 |
 

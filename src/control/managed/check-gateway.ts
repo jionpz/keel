@@ -21,6 +21,7 @@ import {
   type ManagedCheckObservationDraft,
   type ManagedCheckTargetRecord,
 } from './check-store.js'
+import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 
 export interface ManagedCheckGatewayDeps {
@@ -292,7 +293,7 @@ function checkHandoff(
   failedChecks: readonly RequiredCheckFailureSummary[] = [],
 ): unknown {
   return {
-    completion_target: 'pr_ready',
+    completion_target: claim.task.completion_target,
     check_gate: {
       target_id: claim.target.id,
       action_intent_id: claim.target.action_intent_id,
@@ -364,7 +365,7 @@ async function failClaim(
   now: string,
 ): Promise<Result<ManagedCheckGatewayResult>> {
   const handoff = {
-    completion_target: 'pr_ready',
+    completion_target: claim.task.completion_target,
     check_gate: {
       target_id: claim.target.id,
       action_intent_id: claim.target.action_intent_id,
@@ -487,5 +488,11 @@ export async function runCheckGatewayOnce(
     now: () => clock(deps),
   })
   if (!ready.ok) return ready
+  if (claim.task.completion_target === 'merged') {
+    await evaluateAndQueueMergeForReadyTicket({
+      taskId: claim.target.task_id,
+      now: () => clock(deps),
+    })
+  }
   return ok(result(claim, 'READY', { evidenceDigest: digest }))
 }

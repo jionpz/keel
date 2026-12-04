@@ -51,7 +51,7 @@ async function recoveryBinding(c: PoolClient, targetId: string) {
   ).rows[0]
   if (
     task?.status !== 'PR_CHECKS_FAILED' ||
-    task.completion_target !== 'pr_ready' ||
+    (task.completion_target !== 'pr_ready' && task.completion_target !== 'merged') ||
     task.current_stage !== 'land' ||
     task.lease_token !== null ||
     target.status !== 'FAILED' ||

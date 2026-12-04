@@ -136,6 +136,22 @@ push 或 PR 结果不确定时：
 5. 缺失或仍在运行的 check 保持 `CHECKING` 并持久化观察。快照冲突或服务暂不可用时
    只记录诊断并退避重读。到截止时间仍未全绿则以观测超时结束。
 6. 全部成功后 target `READY`、task `PR_READY`，handoff 写入 evidence digest；若 required check 明确失败（`CHECK_RED`），`check-gateway` 写入脱敏后的 `check_gate.failed_checks` 摘要（含 title/summary/excerpt/failedSteps），供后续 CI 自动返工或人工排查。
+7. 当 `task.completion_target = 'merged'` 时，`check-gateway` 在 `finalizeCheckReady` 后即时调用 `evaluateAndQueueMergeForReadyTicket`（同时 `outbox` 组件每轮也会兜底扫描 `PR_READY` 待评估任务）：
+   - 核验最新 `READY` `managed_check_target`、干净工作树、`head_sha`/`diff_digest`，以及最新 `SUCCEEDED`/`REUSED` 独立 `review` 阶段（无开放 finding、精确匹配 `reviewed_commit` 与 `diff_digest`）；
+   - 调用 `evaluateRedline` 比对仓库 `protected_paths` 与 `max_auto_merge_files`（若任务经历过无冲突 `merge_sync`，仅按 `merge_sync.base_sha..head` 计算本次变更文件）：
+     - 命中红线或缺少合格 `review` 证据时，打开 `action_category = 'merge_pr.redline'` 的 `DecisionRequest`（`WAITING_HUMAN`），在 `handoff.redline_downgrade` 记录详情，将任务安全降级停在 `PR_READY + WAITING_HUMAN`，绝不入队 `merge_pr`；
+     - 未命中红线且门禁齐全时，在同一控制事务中写入 `action = 'merge_pr'` 的意图（`environment = 'production'`、`reversibility = 'partially_reversible'`、精确 `review_evidence_digest` / `check_evidence_digest`、`merge_method`、`delete_branch`）并将任务推进到 `MERGING`。
+
+### 6.1 受控 `merge_pr` 网关、分支同步与回查
+
+`action-gateway` 认领 `merge_pr` 后，先再次核验任务状态（`MERGING` / `WAITING_GATEWAY`）、工作树、持久 `review`/`check` 证据及实时红线策略（红线收紧则直接阻塞 outbox 并降级为 `PR_READY + WAITING_HUMAN`），再按 `authorizeAction` 签发 `ExecutionPermit`（`managed_execution_permit_available()` 允许 `merge_pr` 在 `MERGING` 状态通行），之后：
+
+1. 先经 `PullRequestStateGateway.getPullRequest` 只读核验远端 PR：若已合并且含 40 位 `mergeSha` 则幂等结算 `MERGED`（必要时最佳努力清理源分支）；若已关闭未合并或 `headSha` 漂移则结算 `FAILED`；
+2. 若 `mergeableState === 'behind'` 或 `PUT .../merge` 返回 `out-of-date`/`behind` 冲突，调用 `syncTicketBranchWithBase` 在隔离本地 worktree 安全执行 `fetch + merge --no-edit --no-ff FETCH_HEAD`（绝不从网关直接向远端强推）：
+   - 无冲突同步出新提交：标记旧 `merge_pr` 为 `FAILED`，退回 `READY / verify` 并记录 `handoff.merge_sync` 重跑 `verify → review → land → push_and_pr → checks`（上限 2 次，超限转 `PAUSED`）；
+   - 存在合并冲突：`git merge --abort` 保留现场，退回 `READY / execute` 并附带 `handoff.merge_sync_conflict` 交由执行器解决冲突；
+3. 调用 `PullRequestMergeGateway.mergePullRequest`（精确绑定 `expectedHeadSha` 与 `mergeMethod`）；成功且 `delete_branch = true` 时最佳努力调用 `deleteBranch`（硬护栏仅允许 `ai/*` 分支），写入 `handoff.merge_gate` 并将任务置为 `MERGED`（若人工已在执行中暂停/取消，则保持控制态并写 `ManagedActionSucceededWhileControlled`）；
+4. 超时或 5xx 等 `HARNESS_UNAVAILABLE` 使 outbox 进入 `UNCERTAIN`、`task` 进入 `PAUSED`；`reconcileMergeClaim` 通过 `getPullRequest` 确认远端已合并则直接幂等结算 `MERGED`（不重复发起 merge），确认仍未合并则安全重排 `PENDING` + `MERGING`。
 
 每次观察写入 `managed_check_observation`，保存 repo、PR 号、实际 PR head SHA、
 head/base branch、PR 状态、check 名称、事实源、结论、外部 id 与观察时间。
@@ -191,5 +207,4 @@ pnpm keel managed policy-revoke <policy-uuid> --owner <owner> --reason '...' --c
 
 ## 9. 未完成
 
-- 真实单 ticket 端到端验收属 JT-02F；
-- 自动 merge、部署与申请新凭据不在本路径内；`PR_READY` 不表示已合并。
+- 真实 GitHub Zero-Touch Merge 全链路集成与端到端验收将在后续阶段完成；部署与申请新凭据不在本路径内；未配置或禁用自动合并时，`PR_READY` 仍保持等待人工处理。

@@ -25,7 +25,7 @@ const ROUTE_RULES: readonly {
 
 export function fixtureRoutePackage(
   overrides: {
-    readonly completionTarget?: 'branch_ready' | 'pr_ready'
+    readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
     readonly archiveGate?: string
     readonly capabilityMode?: PackageCapabilityMode
     readonly includeMustStop?: boolean

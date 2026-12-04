@@ -1,12 +1,14 @@
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
-import type { PullRequestGateway } from '../../contracts/git-provider.js'
+import type { PullRequestGateway, PullRequestMergeGateway } from '../../contracts/git-provider.js'
 import type { GitPushGateway } from '../../contracts/git-push.js'
 import type {
   ManagedActionGatewayResult,
   ManagedActionOutboxClaim,
   ManagedActionOutboxRecord,
 } from '../../contracts/managed.js'
+import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
+import { syncTicketBranchWithBase } from '../../fact/git-push.js'
 import type { ManagedExecutionPermit } from '../../generated/managed.js'
 import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
 import {
@@ -23,20 +25,52 @@ import {
   listUncertainActions,
   markActionExecuting,
   markReconciledFailure,
+  markReconciledMergeSuccess,
   markReconciledRetry,
   markReconciledSuccess,
+  resetTaskForMergeBranchSync,
   settleActionFailure,
   settleActionSuccess,
+  settleMergeActionSuccess,
 } from './action-store.js'
 import { readTaskAvailableEvidence, readTaskBudgetUsage } from './budget-evidence.js'
 import { listDelegationPoliciesInTx } from './decision-store.js'
+import {
+  downgradeMergeClaimOnRedline,
+  evaluateTaskRedlineForHead,
+  findQualifyingReviewStage,
+} from './merge-controller.js'
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 
 export interface ManagedActionGatewayDeps {
   readonly push: GitPushGateway
   readonly pullRequests: PullRequestGateway
+  readonly pullRequestStates?: PullRequestStateGateway
+  readonly pullRequestMerge?: PullRequestMergeGateway
   readonly now?: () => string
   readonly checkTimeoutMs?: number
+}
+
+const VALID_SHA = /^[a-f0-9]{40}$/
+
+function stateGatewayFor(deps: ManagedActionGatewayDeps): PullRequestStateGateway | undefined {
+  if (deps.pullRequestStates !== undefined) return deps.pullRequestStates
+  const candidate = deps.pullRequests as Partial<PullRequestStateGateway>
+  return typeof candidate.getPullRequest === 'function'
+    ? (candidate as PullRequestStateGateway)
+    : undefined
+}
+
+function mergeGatewayFor(deps: ManagedActionGatewayDeps): PullRequestMergeGateway | undefined {
+  if (deps.pullRequestMerge !== undefined) return deps.pullRequestMerge
+  const candidate = deps.pullRequests as Partial<PullRequestMergeGateway>
+  return typeof candidate.mergePullRequest === 'function'
+    ? (candidate as PullRequestMergeGateway)
+    : undefined
+}
+
+function isBehindConflictMessage(detail: string): boolean {
+  return /\b(out[- ]of[- ]date|behind|update branch)\b/i.test(detail)
 }
 
 function clock(deps: ManagedActionGatewayDeps): string {
@@ -74,7 +108,11 @@ async function revalidate(
 > {
   const task = await getManagedActionTask(claim.intent.task_id)
   if (task === null) return err(makeError('NOT_FOUND', '找不到 ticket task'))
-  if (task.status !== 'WAITING_GATEWAY')
+  const expectedStatusOk =
+    claim.intent.action === 'merge_pr'
+      ? task.status === 'MERGING' || task.status === 'WAITING_GATEWAY'
+      : task.status === 'WAITING_GATEWAY'
+  if (!expectedStatusOk)
     return err(makeError('CONFLICT', `ticket task 当前是 ${task.status}，不等待 gateway`))
   const repo = await getRepoBinding(claim.intent.repo_id)
   if (repo === null) return err(makeError('NOT_FOUND', '找不到 repo 绑定'))
@@ -104,6 +142,10 @@ async function revalidate(
   if (!diff.ok) return diff
   if (diff.value !== claim.intent.diff_digest)
     return err(makeError('CONFLICT', 'baseline..HEAD diff 摘要与 intent 不一致'))
+  if (claim.intent.action === 'merge_pr') {
+    const mergeValid = await validateMergeIntentEvidence(claim, task, repo, diff.value)
+    if (!mergeValid.ok) return mergeValid
+  }
   if (permit !== undefined && !(await executionPermitAvailable(permit.id, now)))
     return err(makeError('CONFLICT', 'ExecutionPermit 的授权、决定或任务控制代次已失效'))
   return ok({
@@ -111,6 +153,58 @@ async function revalidate(
     head: worktree.value.head,
     worktreePath: task.worktree_path,
   })
+}
+
+async function validateMergeIntentEvidence(
+  claim: ManagedActionOutboxClaim,
+  task: Awaited<ReturnType<typeof getManagedActionTask>> & object,
+  repo: NonNullable<Awaited<ReturnType<typeof getRepoBinding>>>,
+  diffValue: string,
+): Promise<Result<null>> {
+  if (
+    claim.intent.pr_number === undefined ||
+    claim.intent.merge_method === undefined ||
+    claim.intent.review_evidence_digest === undefined ||
+    claim.intent.check_evidence_digest === undefined
+  ) {
+    return err(makeError('SCHEMA_VIOLATION', 'merge_pr 意图缺少 PR 编号、合并方式或门禁摘要'))
+  }
+  const dbCheck = await asRole('keel_control', async (c): Promise<Result<null>> => {
+    const review = await findQualifyingReviewStage(
+      c,
+      task.id,
+      claim.intent.head_sha,
+      diffValue,
+      claim.intent.review_evidence_digest,
+    )
+    if (!review.ok) return review
+    const check = await c.query<{ pr_number: number }>(
+      `SELECT pr_number FROM managed_check_target
+       WHERE task_id=$1
+         AND head_sha=$2
+         AND status='READY'
+         AND evidence_digest=$3
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [task.id, claim.intent.head_sha, claim.intent.check_evidence_digest],
+    )
+    if (check.rows[0] === undefined || check.rows[0].pr_number !== claim.intent.pr_number) {
+      return err(
+        makeError('STALE_EVIDENCE', 'merge_pr 缺少与当前提交和 PR 匹配的 READY check 证据'),
+      )
+    }
+    return ok(null)
+  })
+  if (!dbCheck.ok) return dbCheck
+
+  const redline = await evaluateTaskRedlineForHead(task, repo, claim.intent.head_sha)
+  if (!redline.ok) return redline
+  if (redline.value.triggered) {
+    return err(
+      makeError('PERMISSION_DENIED', `REDLINE_DOWNGRADE: ${redline.value.reasons.join('; ')}`),
+    )
+  }
+  return ok(null)
 }
 
 async function authorize(
@@ -153,44 +247,154 @@ function definiteFailure(kind: string): boolean {
   )
 }
 
-async function executeClaim(
+async function resolveCheckTargetPrUrl(
+  taskId: string,
+  headSha: string,
+  prNumber: number,
+  fallbackUrl: string | null,
+): Promise<string> {
+  const row = await asRole('keel_control', async (c) => {
+    const found = await c.query<{ pr_url: string }>(
+      `SELECT pr_url FROM managed_check_target
+       WHERE task_id=$1 AND head_sha=$2 AND status='READY'
+       ORDER BY created_at DESC LIMIT 1`,
+      [taskId, headSha],
+    )
+    return found.rows[0]?.pr_url ?? null
+  })
+  return row ?? fallbackUrl ?? `https://github.com/pulls/${prNumber}`
+}
+
+async function cleanupBranchBestEffort(
+  mergeGw: PullRequestMergeGateway | undefined,
   claim: ManagedActionOutboxClaim,
-  deps: ManagedActionGatewayDeps,
+): Promise<boolean> {
+  if (claim.intent.delete_branch !== true || mergeGw?.deleteBranch === undefined) return false
+  const deleted = await mergeGw.deleteBranch({
+    repoId: claim.intent.repo_id,
+    remoteUrl: claim.intent.remote_url,
+    branch: claim.intent.head_branch,
+  })
+  return deleted.ok && deleted.value
+}
+
+async function handleMergeBranchBehind(
+  claim: ManagedActionOutboxClaim,
+  permit: ManagedExecutionPermit,
+  worktreePath: string,
   now: string,
+  fallbackDetail: string,
 ): Promise<Result<ManagedActionGatewayResult>> {
-  if (claim.intent.action !== 'push_and_pr') {
-    const reason = '当前网关尚未启用 merge_pr 执行（由 T4 接入）'
-    const blocked = await blockAction(claim, reason, now)
-    if (!blocked.ok) return blocked
-    return ok(result(claim, blocked.value.status, { error: reason }))
+  const synced = await syncTicketBranchWithBase({
+    worktreePath,
+    remoteUrl: claim.intent.remote_url,
+    baseBranch: claim.intent.base_branch,
+    headBranch: claim.intent.head_branch,
+  })
+  if (!synced.ok) {
+    const status = definiteFailure(synced.error.kind) ? 'FAILED' : 'UNCERTAIN'
+    const settled = await settleActionFailure(claim, permit, status, synced.error.detail, now)
+    if (!settled.ok) return settled
+    return ok(result(claim, settled.value.status, { error: synced.error.detail }))
   }
+  if (synced.value.status === 'up_to_date') {
+    const settled = await settleActionFailure(claim, permit, 'FAILED', fallbackDetail, now)
+    if (!settled.ok) return settled
+    return ok(result(claim, settled.value.status, { error: fallbackDetail }))
+  }
+  const reset = await resetTaskForMergeBranchSync(claim, permit, synced.value, now)
+  if (!reset.ok) return reset
+  return ok(
+    result(claim, 'FAILED', {
+      error:
+        synced.value.status === 'synced'
+          ? `PR 分支落后于基线，已本地合并基线并退回 verify 重跑：${synced.value.headSha}`
+          : `PR 分支落后且存在合并冲突（${synced.value.conflictFiles.join(', ')}），已退回 execute`,
+    }),
+  )
+}
+
+async function acquireExecutingPermit(
+  claim: ManagedActionOutboxClaim,
+  now: string,
+): Promise<
+  | {
+      readonly ok: true
+      readonly permit: ManagedExecutionPermit
+      readonly worktreePath: string
+    }
+  | { readonly ok: false; readonly response: Result<ManagedActionGatewayResult> }
+> {
   const valid = await revalidate(claim, now)
   if (!valid.ok) {
+    if (claim.intent.action === 'merge_pr' && valid.error.detail.startsWith('REDLINE_DOWNGRADE:')) {
+      const task = await getManagedActionTask(claim.intent.task_id)
+      const repo = await getRepoBinding(claim.intent.repo_id)
+      if (task !== null && repo !== null && claim.intent.pr_number !== undefined) {
+        const redline = await evaluateTaskRedlineForHead(task, repo, claim.intent.head_sha)
+        const prUrl = await resolveCheckTargetPrUrl(
+          claim.intent.task_id,
+          claim.intent.head_sha,
+          claim.intent.pr_number,
+          claim.outbox.remote_url,
+        )
+        const decision = await downgradeMergeClaimOnRedline(
+          claim,
+          {
+            prNumber: claim.intent.pr_number,
+            prUrl,
+            headSha: claim.intent.head_sha,
+            headBranch: claim.intent.head_branch,
+            baseBranch: claim.intent.base_branch,
+            remoteUrl: claim.intent.remote_url,
+            reasons:
+              redline.ok && redline.value.triggered ? redline.value.reasons : [valid.error.detail],
+            matchedFiles: redline.ok && redline.value.triggered ? redline.value.matchedFiles : [],
+            fileCount: redline.ok ? redline.value.fileCount : 0,
+          },
+          now,
+        )
+        if (!decision.ok) return { ok: false, response: decision }
+        return { ok: false, response: ok(result(claim, 'BLOCKED', { error: valid.error.detail })) }
+      }
+    }
     const blocked = await blockAction(claim, valid.error.detail, now)
-    if (!blocked.ok) return blocked
-    return ok(result(claim, blocked.value.status, { error: valid.error.detail }))
+    if (!blocked.ok) return { ok: false, response: blocked }
+    return {
+      ok: false,
+      response: ok(result(claim, blocked.value.status, { error: valid.error.detail })),
+    }
   }
 
   const authorization = await authorize(claim, now)
   if (!authorization.ok) {
     const blocked = await blockAction(claim, authorization.error.detail, now)
-    if (!blocked.ok) return blocked
-    return ok(result(claim, blocked.value.status, { error: authorization.error.detail }))
+    if (!blocked.ok) return { ok: false, response: blocked }
+    return {
+      ok: false,
+      response: ok(result(claim, blocked.value.status, { error: authorization.error.detail })),
+    }
   }
 
   let permit: ManagedExecutionPermit
   try {
     permit = await issuePermit(claim, authorization.value, now)
   } catch (error) {
-    return err(
-      makeError('CONFLICT', error instanceof Error ? error.message : '无法签发 ExecutionPermit'),
-    )
+    return {
+      ok: false,
+      response: err(
+        makeError('CONFLICT', error instanceof Error ? error.message : '无法签发 ExecutionPermit'),
+      ),
+    }
   }
   const executing = await markActionExecuting(claim, permit, now)
   if (!executing.ok) {
     const blocked = await blockAction(claim, executing.error.detail, now)
-    if (!blocked.ok) return blocked
-    return ok(result(claim, blocked.value.status, { error: executing.error.detail }))
+    if (!blocked.ok) return { ok: false, response: blocked }
+    return {
+      ok: false,
+      response: ok(result(claim, blocked.value.status, { error: executing.error.detail })),
+    }
   }
 
   const afterPermit = await revalidate(claim, now, permit)
@@ -202,9 +406,155 @@ async function executeClaim(
       `permit 后事实变化：${afterPermit.error.detail}`,
       now,
     )
-    if (!settled.ok) return settled
-    return ok(result(claim, settled.value.status, { error: afterPermit.error.detail }))
+    if (!settled.ok) return { ok: false, response: settled }
+    return {
+      ok: false,
+      response: ok(result(claim, settled.value.status, { error: afterPermit.error.detail })),
+    }
   }
+
+  return { ok: true, permit, worktreePath: afterPermit.value.worktreePath }
+}
+
+async function executeMergeClaim(
+  claim: ManagedActionOutboxClaim,
+  deps: ManagedActionGatewayDeps,
+  now: string,
+): Promise<Result<ManagedActionGatewayResult>> {
+  const mergeGw = mergeGatewayFor(deps)
+  if (mergeGw === undefined) {
+    const reason = 'ActionGateway 未配置 PullRequestMergeGateway'
+    const blocked = await blockAction(claim, reason, now)
+    if (!blocked.ok) return blocked
+    return ok(result(claim, blocked.value.status, { error: reason }))
+  }
+
+  const acquired = await acquireExecutingPermit(claim, now)
+  if (!acquired.ok) return acquired.response
+  const { permit, worktreePath } = acquired
+
+  const prNumber = claim.intent.pr_number
+  const mergeMethod = claim.intent.merge_method
+  if (prNumber === undefined || mergeMethod === undefined) {
+    const settled = await settleActionFailure(claim, permit, 'FAILED', 'merge_pr 缺少 PR 参数', now)
+    if (!settled.ok) return settled
+    return ok(result(claim, settled.value.status, { error: 'merge_pr 缺少 PR 参数' }))
+  }
+
+  let prUrl: string | undefined
+  const stateGw = stateGatewayFor(deps)
+  if (stateGw !== undefined) {
+    const pr = await stateGw.getPullRequest({
+      repoId: claim.intent.repo_id,
+      remoteUrl: claim.intent.remote_url,
+      number: prNumber,
+    })
+    if (!pr.ok) {
+      const status = definiteFailure(pr.error.kind) ? 'FAILED' : 'UNCERTAIN'
+      const settled = await settleActionFailure(claim, permit, status, pr.error.detail, now)
+      if (!settled.ok) return settled
+      return ok(result(claim, settled.value.status, { error: pr.error.detail }))
+    }
+    prUrl = pr.value.url
+    if (pr.value.merged) {
+      if (pr.value.mergeSha === null || !VALID_SHA.test(pr.value.mergeSha)) {
+        const detail = `PR #${prNumber} 已合并但缺少 40 位 mergeSha`
+        const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now)
+        if (!settled.ok) return settled
+        return ok(result(claim, settled.value.status, { error: detail }))
+      }
+      const branchDeleted = await cleanupBranchBestEffort(mergeGw, claim)
+      const settled = await settleMergeActionSuccess(
+        claim,
+        permit,
+        {
+          prNumber,
+          prUrl: pr.value.url,
+          mergeSha: pr.value.mergeSha,
+          mergeMethod,
+          branchDeleted,
+        },
+        now,
+      )
+      if (!settled.ok) return settled
+      return ok(result(claim, settled.value.status, { prNumber, prUrl: pr.value.url }))
+    }
+    if (pr.value.state === 'closed') {
+      const detail = `PR #${prNumber} 已关闭且未合并`
+      const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now)
+      if (!settled.ok) return settled
+      return ok(result(claim, settled.value.status, { error: detail }))
+    }
+    if (pr.value.headSha !== claim.intent.head_sha) {
+      const detail = `PR #${prNumber} head SHA ${pr.value.headSha ?? '未知'} 与 intent ${claim.intent.head_sha} 不一致`
+      const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now)
+      if (!settled.ok) return settled
+      return ok(result(claim, settled.value.status, { error: detail }))
+    }
+    if (pr.value.mergeableState === 'behind') {
+      return handleMergeBranchBehind(
+        claim,
+        permit,
+        worktreePath,
+        now,
+        `PR #${prNumber} mergeableState=behind`,
+      )
+    }
+  }
+
+  const merged = await mergeGw.mergePullRequest({
+    repoId: claim.intent.repo_id,
+    remoteUrl: claim.intent.remote_url,
+    prNumber,
+    expectedHeadSha: claim.intent.head_sha,
+    mergeMethod,
+  })
+  if (!merged.ok) {
+    if (merged.error.kind === 'CONFLICT' && isBehindConflictMessage(merged.error.detail)) {
+      return handleMergeBranchBehind(claim, permit, worktreePath, now, merged.error.detail)
+    }
+    const status = definiteFailure(merged.error.kind) ? 'FAILED' : 'UNCERTAIN'
+    const settled = await settleActionFailure(claim, permit, status, merged.error.detail, now)
+    if (!settled.ok) return settled
+    return ok(result(claim, settled.value.status, { error: merged.error.detail }))
+  }
+
+  const resolvedUrl =
+    prUrl ??
+    (await resolveCheckTargetPrUrl(
+      claim.intent.task_id,
+      claim.intent.head_sha,
+      prNumber,
+      claim.outbox.remote_url,
+    ))
+  const branchDeleted = await cleanupBranchBestEffort(mergeGw, claim)
+  const settled = await settleMergeActionSuccess(
+    claim,
+    permit,
+    {
+      prNumber,
+      prUrl: resolvedUrl,
+      mergeSha: merged.value.sha,
+      mergeMethod,
+      branchDeleted,
+    },
+    now,
+  )
+  if (!settled.ok) return settled
+  return ok(result(claim, settled.value.status, { prNumber, prUrl: resolvedUrl }))
+}
+
+async function executeClaim(
+  claim: ManagedActionOutboxClaim,
+  deps: ManagedActionGatewayDeps,
+  now: string,
+): Promise<Result<ManagedActionGatewayResult>> {
+  if (claim.intent.action === 'merge_pr') {
+    return executeMergeClaim(claim, deps, now)
+  }
+  const acquired = await acquireExecutingPermit(claim, now)
+  if (!acquired.ok) return acquired.response
+  const { permit, worktreePath } = acquired
 
   const previousHeadSha = await getLastSucceededPushHeadSha(
     claim.intent.task_id,
@@ -212,7 +562,7 @@ async function executeClaim(
     claim.intent.id,
   )
   const push = await deps.push.push({
-    worktreePath: afterPermit.value.worktreePath,
+    worktreePath,
     remoteUrl: claim.intent.remote_url,
     headBranch: claim.intent.head_branch,
     headSha: claim.intent.head_sha,
@@ -274,11 +624,88 @@ export async function runActionGatewayOnce(
   return executeClaim(claim, deps, now)
 }
 
+async function reconcileMergeClaim(
+  claim: ManagedActionOutboxClaim,
+  deps: ManagedActionGatewayDeps,
+  now: string,
+): Promise<Result<ManagedActionGatewayResult>> {
+  const stateGw = stateGatewayFor(deps)
+  if (stateGw === undefined) {
+    return ok(
+      result(claim, 'UNCERTAIN', {
+        error: 'ActionGateway 未配置 PullRequestStateGateway，无法对账',
+      }),
+    )
+  }
+  const prNumber = claim.intent.pr_number
+  const mergeMethod = claim.intent.merge_method
+  if (prNumber === undefined || mergeMethod === undefined) {
+    const failed = await markReconciledFailure(claim, 'merge_pr 意图缺少 PR 编号或合并方式', now)
+    if (!failed.ok) return failed
+    return ok(
+      result(
+        claim,
+        failed.value.status,
+        failed.value.last_error === null ? {} : { error: failed.value.last_error },
+      ),
+    )
+  }
+  const pr = await stateGw.getPullRequest({
+    repoId: claim.intent.repo_id,
+    remoteUrl: claim.intent.remote_url,
+    number: prNumber,
+  })
+  if (!pr.ok) {
+    return ok(result(claim, 'UNCERTAIN', { error: pr.error.detail }))
+  }
+  if (pr.value.merged && pr.value.mergeSha !== null && VALID_SHA.test(pr.value.mergeSha)) {
+    const branchDeleted = await cleanupBranchBestEffort(mergeGatewayFor(deps), claim)
+    const settled = await markReconciledMergeSuccess(
+      claim,
+      {
+        prNumber,
+        prUrl: pr.value.url,
+        mergeSha: pr.value.mergeSha,
+        mergeMethod,
+        branchDeleted,
+      },
+      now,
+    )
+    if (!settled.ok) return settled
+    return ok(result(claim, settled.value.status, { prNumber, prUrl: pr.value.url }))
+  }
+  if (pr.value.state === 'open' && pr.value.headSha === claim.intent.head_sha) {
+    const retried = await markReconciledRetry(
+      claim,
+      '远端 PR 仍处于 open 且 head SHA 未变；已确认尚未合并，安全重排 merge_pr',
+      now,
+    )
+    if (!retried.ok) return retried
+    return ok(result(claim, retried.value.status))
+  }
+  const failed = await markReconciledFailure(
+    claim,
+    `远端 PR #${prNumber} 状态为 ${pr.value.state}（merged=${String(pr.value.merged)}, headSha=${pr.value.headSha ?? '未知'}），不能自动重排`,
+    now,
+  )
+  if (!failed.ok) return failed
+  return ok(
+    result(
+      claim,
+      failed.value.status,
+      failed.value.last_error === null ? {} : { error: failed.value.last_error },
+    ),
+  )
+}
+
 async function reconcileClaim(
   claim: ManagedActionOutboxClaim,
   deps: ManagedActionGatewayDeps,
   now: string,
 ): Promise<Result<ManagedActionGatewayResult>> {
+  if (claim.intent.action === 'merge_pr') {
+    return reconcileMergeClaim(claim, deps, now)
+  }
   const task = await getManagedActionTask(claim.intent.task_id)
   if (task === null) return err(makeError('NOT_FOUND', '找不到 ticket task'))
   const inspect = await deps.push.inspect({
