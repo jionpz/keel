@@ -2,6 +2,7 @@ import { err, errorFrom, makeError, ok, type Result } from '../../contracts/erro
 import type { ManagedTicketTask, ManagedWorkflow } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import { lockIssueOwnership } from '../issue-ownership.js'
+import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
 import { ticketEvent } from './ticket-store.js'
 import { listWorkflowNodesInTx, workflowEvent } from './workflow-store.js'
@@ -187,6 +188,13 @@ export async function cancelManagedWorkflow(
       }
       await workflowEvent(c, workflowId, 'ManagedWorkflowCancelled', {
         ...result,
+        reason: reason.trim(),
+      })
+      await enqueueManagedWorkflowWriteback(c, {
+        workflowId,
+        event: 'cancelled',
+        state: 'CANCELLED',
+        now,
         reason: reason.trim(),
       })
       return ok(result)

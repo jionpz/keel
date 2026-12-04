@@ -4,6 +4,7 @@ import { err, type KeelError, makeError, ok, type Result } from '../../contracts
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type { ManagedActionIntent, ManagedExecutionPermit } from '../../generated/managed.js'
+import { enqueueManagedTicketWriteback } from '../issue-writeback.js'
 import { ticketEvent } from './ticket-store.js'
 
 export type ManagedCheckTargetStatus = 'PENDING' | 'CHECKING' | 'READY' | 'FAILED'
@@ -227,6 +228,15 @@ export async function insertCheckTarget(
       deadlineAt,
     ],
   )
+  await enqueueManagedTicketWriteback(c, {
+    ticketTaskId: intent.task_id,
+    event: 'pr_opened',
+    now,
+    pullRequest: {
+      number: pullRequest.number,
+      url: pullRequest.url,
+    },
+  })
   return id
 }
 
@@ -457,6 +467,16 @@ export async function finalizeCheckReady(
           prNumber: claim.target.pr_number,
           headSha: claim.target.head_sha,
           evidenceDigest,
+        })
+        await enqueueManagedTicketWriteback(c, {
+          ticketTaskId: claim.target.task_id,
+          event: 'checks_passed',
+          now,
+          pullRequest: {
+            number: claim.target.pr_number,
+            url: claim.target.pr_url,
+            headSha: claim.target.head_sha,
+          },
         })
         return targetRow(updated)
       }),
