@@ -288,6 +288,28 @@ export async function handleAutomationApiRequest(
   res: ServerResponse,
   options: AutomationApiOptions,
 ): Promise<void> {
+  try {
+    await handleAutomationApiRequestInner(req, res, options)
+  } catch (error) {
+    if (!res.headersSent) {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      await rejectAndAudit(res, 500, error instanceof Error ? error.message : String(error), {
+        endpoint: url.pathname,
+        method: req.method ?? 'GET',
+        scopeRequired: 'unknown',
+        now: (options.now ?? (() => new Date().toISOString()))(),
+      })
+    } else if (!res.writableEnded) {
+      res.end()
+    }
+  }
+}
+
+async function handleAutomationApiRequestInner(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: AutomationApiOptions,
+): Promise<void> {
   const now = (options.now ?? (() => new Date().toISOString()))()
   const method = req.method ?? 'GET'
   const url = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -1085,21 +1107,24 @@ export async function handleAutomationApiRequest(
       const repo = await getRepoBinding(repoId)
       if (repo !== null) {
         let prFiles: readonly PullRequestFile[] | undefined
+        let prFilesCheckOk = true
         if (options.pullRequestStates?.listPullRequestFiles !== undefined) {
           const listed = await options.pullRequestStates.listPullRequestFiles({
             repoId,
             remoteUrl: repo.remote_url,
             number: prNumber,
           })
-          if (listed.ok) prFiles = listed.value
+          if (!listed.ok) {
+            prFilesCheckOk = false
+            mergeError = listed.error.detail
+          } else {
+            prFiles = listed.value
+          }
         }
-        const governance = await evaluateTaskGovernanceForHead(
-          taskInfo.task,
-          repo,
-          headSha,
-          prFiles,
-        )
-        if (governance.ok && governance.value.tier !== 'redline') {
+        const governance = prFilesCheckOk
+          ? await evaluateTaskGovernanceForHead(taskInfo.task, repo, headSha, prFiles)
+          : null
+        if (governance?.ok && governance.value.tier !== 'redline') {
           const checkElevated = await asRole('keel_control', async (c) => {
             const review = await findQualifyingReviewStage(c, taskId, headSha, diff.value)
             if (!review.ok) return false
@@ -1115,58 +1140,85 @@ export async function handleAutomationApiRequest(
             return verifiedGate.ok
           })
           if (checkElevated) {
-            const unblocked = await asRole('keel_control', async (c) => {
-              const locked = (
-                await c.query<ManagedTicketTask>(
-                  `SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE NOWAIT`,
-                  [taskId],
+            let unblocked = false
+            try {
+              unblocked = await asRole('keel_control', async (c) => {
+                const locked = (
+                  await c.query<ManagedTicketTask>(
+                    `SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE NOWAIT`,
+                    [taskId],
+                  )
+                ).rows[0]
+                if (
+                  locked === undefined ||
+                  locked.status !== 'WAITING_HUMAN' ||
+                  locked.pending_decision_id === null ||
+                  locked.pending_decision_id !== taskInfo.task.pending_decision_id
+                ) {
+                  return false
+                }
+                const decRow = (
+                  await c.query<{ action_category: string; status: string }>(
+                    `SELECT action_category, status FROM managed_decision_request WHERE id=$1 FOR UPDATE`,
+                    [locked.pending_decision_id],
+                  )
+                ).rows[0]
+                if (
+                  decRow === undefined ||
+                  decRow.status !== 'WAITING_HUMAN' ||
+                  decRow.action_category !== 'merge_pr.elevated_review'
+                ) {
+                  return false
+                }
+                await c.query(
+                  `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$2 WHERE id=$1 AND status='WAITING_HUMAN'`,
+                  [locked.pending_decision_id, now],
                 )
-              ).rows[0]
-              if (
-                locked === undefined ||
-                locked.status !== 'WAITING_HUMAN' ||
-                locked.pending_decision_id === null
-              ) {
-                return false
-              }
-              await c.query(
-                `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$2 WHERE id=$1 AND status='WAITING_HUMAN'`,
-                [locked.pending_decision_id, now],
-              )
-              await c.query(
-                `UPDATE managed_ticket_task
-                 SET status='PR_READY',
-                     control_generation=control_generation+1,
-                     pending_decision_id=NULL,
-                     pending_decision_revision=NULL,
-                     last_error=NULL,
-                     updated_at=$2
-                 WHERE id=$1`,
-                [taskId, now],
-              )
-              await c.query(
-                `UPDATE managed_workflow_node
-                 SET status='PR_READY', last_error=NULL, updated_at=$2
-                 WHERE ticket_task_id=$1`,
-                [taskId, now],
-              )
-              await c.query(
-                `UPDATE managed_workflow
-                 SET status='WAITING_GATEWAY', updated_at=$2
-                 WHERE id IN (
-                   SELECT workflow_id FROM managed_workflow_node WHERE ticket_task_id=$1
-                 )
-                   AND status NOT IN ('DONE','FAILED','CANCELLED')`,
-                [taskId, now],
-              )
-              await ticketEvent(c, taskId, 'ManagedExternalReviewEvidenceSatisfied', {
-                evidenceId,
-                reviewerId,
-                profile,
-                headSha,
+                await c.query(
+                  `UPDATE managed_ticket_task
+                   SET status='PR_READY',
+                       control_generation=control_generation+1,
+                       pending_decision_id=NULL,
+                       pending_decision_revision=NULL,
+                       last_error=NULL,
+                       updated_at=$2
+                   WHERE id=$1`,
+                  [taskId, now],
+                )
+                await c.query(
+                  `UPDATE managed_workflow_node
+                   SET status='PR_READY', last_error=NULL, updated_at=$2
+                   WHERE ticket_task_id=$1`,
+                  [taskId, now],
+                )
+                await c.query(
+                  `UPDATE managed_workflow
+                   SET status='WAITING_GATEWAY', updated_at=$2
+                   WHERE id IN (
+                     SELECT workflow_id FROM managed_workflow_node WHERE ticket_task_id=$1
+                   )
+                     AND status NOT IN ('DONE','FAILED','CANCELLED')`,
+                  [taskId, now],
+                )
+                await ticketEvent(c, taskId, 'ManagedExternalReviewEvidenceSatisfied', {
+                  evidenceId,
+                  reviewerId,
+                  profile,
+                  headSha,
+                })
+                return true
               })
-              return true
-            })
+            } catch (error) {
+              const pgCode =
+                typeof error === 'object' && error !== null && 'code' in error
+                  ? String((error as { code?: unknown }).code)
+                  : ''
+              if (pgCode === '55P03') {
+                mergeError = '任务正在并发更新，外部评审证据已入库，暂不自动解除阻塞'
+              } else {
+                throw error
+              }
+            }
             if (unblocked) {
               gateUnblocked = true
               const mergeEval = await evaluateAndQueueMergeForReadyTicket({

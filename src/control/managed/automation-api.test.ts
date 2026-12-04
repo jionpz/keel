@@ -675,6 +675,50 @@ describe('自动化受限令牌通道 /api/v1/automation/* 与丰富降级回写
       )
       expect(wrongSha.status).toBe(409)
 
+      // 4b. 若待决 requestId 与当前任务 pending_decision_id 不一致，则即便发起 reject 也绝不能关 PR 或篡改任务/决议状态。
+      const staleReqToken = await createAutomationToken({
+        repoId,
+        name: 'reject-bot',
+        scopes: ['decide:reject'],
+        createdBy: 'maintainer-cli',
+        now: NOW,
+      })
+      if (!staleReqToken.ok) throw new Error(staleReqToken.error.detail)
+      const wrongReqId = randomUUID()
+      const staleReject = await fetch(
+        `${baseUrl}/api/v1/automation/repos/${repoId}/decisions/${wrongReqId}/resolve`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${staleReqToken.value.rawToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            decision: 'reject',
+            head_sha: gateway.headSha,
+            reason: 'stale race reject must not close PR',
+          }),
+        },
+      )
+      expect(staleReject.status).toBe(404)
+      expect(gateway.closeCalls).toHaveLength(0)
+
+      // 若任务自身 pending_decision_id 已被替换，传旧 requestId 调用 resolveManagedPrDecision 同样 fail-closed 且不关 PR。
+      const { resolveManagedPrDecision } = await import('./pr-decision-control.js')
+      const racedReject = await resolveManagedPrDecision({
+        taskId: task.id,
+        decision: 'reject',
+        headSha: gateway.headSha,
+        expectedRequestId: wrongReqId,
+        reason: 'raced reject must abort atomically',
+        mergeGateway: gateway,
+        now: NOW,
+      })
+      expect(racedReject.ok).toBe(false)
+      expect(gateway.closeCalls).toHaveLength(0)
+      const untouchedTask = await getManagedTicket(task.id)
+      expect(untouchedTask.ok && untouchedTask.value.status).toBe('WAITING_HUMAN')
+
       // 5. 合法 approve + 正确 head_sha 放行 merge_pr；再撤销令牌确认后续 401。
       const approveResp = await fetch(
         `${baseUrl}/api/v1/automation/repos/${repoId}/decisions/${task.pending_decision_id}/resolve`,
