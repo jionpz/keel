@@ -125,6 +125,18 @@ describe('R7（#250）· keel migrate-repo 平滑迁移与在途处置', () => {
         ]),
       )
       expect(stillLegacy.rows[0]?.ingress_engine).toBe('legacy')
+
+      process.exitCode = undefined
+      await registerRepoMain(['https://github.com/acme/no-local.git', '--ingress-engine', 'legacy'])
+      const missingLocal = await migrateRepo({
+        repo: 'https://github.com/acme/no-local.git',
+        routePackagePath: mergedPkgPath,
+        dryRun: true,
+      })
+      expect(missingLocal.ok).toBe(false)
+      if (!missingLocal.ok) {
+        expect(missingLocal.error.kind).toBe('WORKSPACE_ERROR')
+      }
     } finally {
       await rm(base, { recursive: true, force: true })
     }
