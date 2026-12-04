@@ -53,7 +53,6 @@ import { GitCliPushGateway } from '../fact/git-push.js'
 import type { DelegationPolicyVersion } from '../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../shared/canonical-json.js'
 import { listenTestServer } from '../test-support/http-server.js'
-import { migrateRepo } from './migrate-repo.js'
 import { registerRepoMain } from './register-repo.js'
 
 vi.setConfig({ testTimeout: 60_000 })
@@ -251,14 +250,16 @@ describe('R1–R7（#240 / #250）· Post-Zero-Touch 联合端到端验收闭环
         JSON.stringify(fixtureRoutePackage({ completionTarget: 'merged' })),
       )
 
-      // R1 + R4 + R6 + R7：先按 legacy 注册含加审、可信评论名单与合并模板的仓库，再通过 migrateRepo 平滑升级为 managed
+      // R1 + R4 + R6 + R7：以 managed 注册含加审、可信评论名单、route 包与合并模板的仓库
       const remoteUrl = `file://${bareRemote}`
       await registerRepoMain([
         remoteUrl,
         '--local-path',
         repoDir,
         '--ingress-engine',
-        'legacy',
+        'managed',
+        '--route-package',
+        routePkgPath,
         '--issue-writeback',
         'comment_and_close',
         '--elevated-review',
@@ -276,17 +277,17 @@ describe('R1–R7（#240 / #250）· Post-Zero-Touch 联合端到端验收闭环
         '--merge-commit-body-template',
         'Issue=#{issue_number} SHA={head_sha}',
       ])
-      const migrated = await migrateRepo({
-        repo: remoteUrl,
-        routePackagePath: routePkgPath,
-        inFlight: 'drain',
-        confirm: true,
-        now: NOW,
+      const registered = await asOwner(async (client) => {
+        const res = await client.query<{ id: string; ingress_engine: string }>(
+          'SELECT id, ingress_engine FROM repo WHERE remote_url = $1',
+          [remoteUrl],
+        )
+        return res.rows[0]
       })
-      expect(migrated.ok).toBe(true)
-      if (!migrated.ok) return
-      const repoId = migrated.value.repoId
-      expect(migrated.value.targetEngine).toBe('managed')
+      expect(registered).toBeDefined()
+      if (!registered) return
+      expect(registered.ingress_engine).toBe('managed')
+      const repoId = registered.id
 
       // 发布 Zero-Touch delegation policy
       const policy = await recordDelegationPolicy(zeroTouchPolicy(repoId, remoteUrl))

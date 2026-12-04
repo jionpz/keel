@@ -296,8 +296,6 @@ export async function readBackupSummary(client: Client): Promise<BackupDatabaseS
     'managed_action_outbox',
     'managed_check_target',
     'managed_check_observation',
-    'artifact',
-    'event',
   ])
     counts[table] = await relationCount(client, table)
 
@@ -360,8 +358,6 @@ export async function readBackupSummary(client: Client): Promise<BackupDatabaseS
   })
 
   const blobRefs = new Set<string>()
-  const artifactRows = await client.query<{ body: unknown }>('SELECT body FROM artifact')
-  for (const row of artifactRows.rows) collectBlobRefs(row.body, blobRefs)
   const stageRows = await client.query<{ result: unknown; evidence: unknown }>(
     'SELECT result,evidence FROM managed_ticket_stage',
   )

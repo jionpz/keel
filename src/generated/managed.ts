@@ -1,7 +1,7 @@
 /**
  * ⚠️ 本文件由 scripts/generate-types.ts 自动生成 —— 请勿手改。
  *
- * 事实来源：docs/schemas/*.schema.json
+ * 事实来源：docs/schemas/managed/*.schema.json
  * 重新生成：pnpm run generate
  *
  * 手改本文件会立刻产生第二个事实来源，schema 从此不可信。

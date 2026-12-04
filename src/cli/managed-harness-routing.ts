@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { TIMEOUT_STAGES, type TimeoutStage } from '../execution/model-routing.js'
-import { HARNESS_IDS, type HarnessId, resolveHarness } from './run-task.js'
+import { HARNESS_IDS, type HarnessId, resolveHarness } from './harness-options.js'
 
 export interface ManagedHarnessRouting {
   readonly defaultHarness: HarnessId

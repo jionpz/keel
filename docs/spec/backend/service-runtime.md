@@ -8,11 +8,10 @@
 
 | 角色 | 职责 |
 |---|---|
-| `ingress` | 扫描已注册 GitHub repo 的 open issue，按 `repo.ingress_engine` 分派 `legacy-v01` 任务或创建 `remote_mirror` 基线的 `managed_workflow`，并执行关闭对账与 PR 未合并重驱动；`--no-ingress` 关闭 |
+| `ingress` | 扫描已注册 GitHub repo 的 open issue，创建 `remote_mirror` 基线的 `managed_workflow`，并执行关闭对账与 PR 未合并重驱动；`--no-ingress` 关闭 |
 | `managed` | 天问决策、调查、ticket 与 workflow 四类工作轮转推进 |
 | `memory` | 只生成项目摘要 DRAFT，不自动发布 |
-| `maintenance` | timer drain、人工 TTL 与停滞 run 巡检 |
-| `outbox` | 回查 `UNCERTAIN` 动作、运行受控 action gateway（`push_and_pr`），并投递 `issue_delivery` 回写评论（覆盖 `legacy` 与 `managed` 事件） |
+| `outbox` | 回查 `UNCERTAIN` 动作、运行受控 action gateway（`push_and_pr` / `merge_pr`），并投递 `managed` 事件的 `issue_delivery` 回写评论 |
 | `checks` | required checks 轮询 |
 | `service` | 统一生命周期与自身心跳，不是业务组件 |
 
@@ -24,14 +23,13 @@
 
 对于已接入的 `managed_workflow`，维护通道持续扫描源 Issue 评论并经受信任作者边界（`repo.trusted_spec_authors` 或默认 `OWNER/MEMBER/COLLABORATOR`）写入只增不改的 `managed_spec_supplement` 表：建单期注入 `request`（`intake`）、PR 前注入规划/执行上下文并在阶段就绪态回拨 `execute`（`pre_pr`）、PR 开放后取消旧决策/校验并触发受控返工重新推送（`post_pr_rework`）；同时澄清收集 `collectIssueClarifications` 改用 `<!-- keel:` 与持久化评论 ID 过滤机器自身评论，兼容同 GitHub 账号/PAT 下的维护者本人回复。
 
-**`legacy-v01` 维护冻结与仓库迁徙（R7 / #250）**：`legacy-v01` 引擎已冻结在维护模式（仅保留 bugfix 与在途 drain/reconcile/timer 收尾；R1–R6 全部新能力仅针对 `managed` 引擎）。存量仓库通过 `keel migrate-repo <repoId|remoteUrl> --route-package <file> [--local-path <dir>] [--in-flight drain|cancel] [--dry-run] [--confirm]` 升级至 `managed`：`--dry-run` 仅预览并检查在途任务与 route 包；`--in-flight drain`（默认）放行已有在途旧任务自然收尾而新 Issue 全走 `managed`；`--in-flight cancel` 安全取消尚未绑定 PR 的旧任务（已绑定 PR 的任务保留观察直到远端收口）。
+（说明：历史 `legacy-v01` 运行时与 `migrate-repo` 已按 [ADR-0020](../../adr/0020-remove-legacy-v01-and-linux-sandbox.md) 移除；现役服务仅保留 `managed` 单一引擎，无 `maintenance` 组件与 `timer-worker` 锁。）
 
 ## 2. 进程与锁
 
 `serve` 使用 PostgreSQL 会话级 advisory lock：
 
 - `keel-service`：同一数据库只允许一个统一服务；
-- `timer-worker`：维护组件不得与独立 timer worker 双跑；
 - `poller`：仅在 ingress 启用时持有，避免与独立 poller 竞争。
 
 锁绑定专用数据库连接，进程崩溃或 `kill -9` 后由 PostgreSQL 在连接断开时释放。
@@ -56,8 +54,7 @@ managed 的四类队列共享轮转游标；有决策待办不意味着可以饿
 `DEGRADED` 上报，直到失败队列自身恢复。未预期异常仍走组件退避。
 
 `keel service-status` / `keel service-health` 只读 `worker_health` 与队列表；
-查询本身不认领、不调用模型、不访问 GitHub。必需组件为
-`service/managed/memory/maintenance/outbox/checks`，`ingress` 是可选组件。
+查询本身不认领、不调用模型、不访问 GitHub。必需组件为 `service/managed/memory/outbox/checks`，`ingress` 是可选组件。
 是否存在可选组件从 `service` checkpoint 的 `components` 读取，因此
 `--no-ingress` 后遗留的旧 `ingress=STOPPED` 行不会把服务判成不健康。
 

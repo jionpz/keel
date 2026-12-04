@@ -20,8 +20,6 @@ import { TopBar } from './components/TopBar.js'
 import { WorkflowView } from './components/WorkflowView.js'
 import type {
   ConsoleMeta,
-  LegacyTaskDetailResponse,
-  LegacyTaskRow,
   RepoRecord,
   StatsResponse,
   TicketDetailResponse,
@@ -31,7 +29,6 @@ import type {
   WorkItem,
 } from './types.js'
 import {
-  buildLegacyTaskViewModel,
   buildTicketViewModel,
   buildWorkflowFallbackViewModel,
   type WorkspaceDetailModel,
@@ -57,12 +54,6 @@ type LoadedWorkspaceDetail =
       readonly targetId: string
       readonly kind: 'ticket'
       readonly data: TicketDetailResponse
-    }
-  | {
-      readonly itemKey: string
-      readonly targetId: string
-      readonly kind: 'task'
-      readonly data: LegacyTaskDetailResponse
     }
   | {
       readonly itemKey: string
@@ -176,13 +167,11 @@ export function App() {
   const reducedMotion = usePrefersReducedMotion()
 
   const [meta, setMeta] = useState<ConsoleMeta | null>(null)
-  const [tasks, setTasks] = useState<readonly LegacyTaskRow[]>([])
   const [repos, setRepos] = useState<readonly RepoRecord[]>([])
   const [workflows, setWorkflows] = useState<readonly WorkflowRecord[]>([])
   const [stats, setStats] = useState<StatsResponse | null>(null)
   const [statsError, setStatsError] = useState(false)
 
-  const [tasksError, setTasksError] = useState('')
   const [workflowsError, setWorkflowsError] = useState('')
   const [syncing, setSyncing] = useState(true)
   const [lastSyncText, setLastSyncText] = useState('同步中…')
@@ -339,7 +328,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  const items = useMemo(() => workItems(tasks, workflows), [tasks, workflows])
+  const items = useMemo(() => workItems(workflows), [workflows])
   const projects = useMemo(
     () => groupByRepo(items, repos, workflows, meta),
     [items, repos, workflows, meta],
@@ -450,35 +439,22 @@ export function App() {
     recordsInFlightRef.current = true
     if (!silent) setSyncing(true)
     try {
-      const [tasksRes, workflowsRes] = await Promise.allSettled([
-        fetchJSON<{ tasks: LegacyTaskRow[]; repos?: RepoRecord[] }>('/api/tasks'),
-        fetchJSON<{ workflows: WorkflowRecord[] }>('/api/workflows'),
-      ])
+      const res = await fetchJSON<{ workflows: WorkflowRecord[]; repos?: RepoRecord[] }>(
+        '/api/workflows',
+      )
       if (recordsSeqRef.current !== nextSeq) return
-
-      let hasErr = false
-      if (tasksRes.status === 'fulfilled') {
-        setTasks(tasksRes.value.tasks ?? [])
-        setRepos(tasksRes.value.repos ?? [])
-        setTasksError('')
-      } else {
-        hasErr = true
-        setTasksError(tasksRes.reason instanceof Error ? tasksRes.reason.message : '无法加载任务')
-      }
-
-      if (workflowsRes.status === 'fulfilled') {
-        setWorkflows(workflowsRes.value.workflows ?? [])
-        setWorkflowsError('')
-      } else {
-        hasErr = true
-        setWorkflowsError(
-          workflowsRes.reason instanceof Error ? workflowsRes.reason.message : '无法加载工作流',
-        )
-      }
-
+      setWorkflows(res.workflows ?? [])
+      setRepos(res.repos ?? [])
+      setWorkflowsError('')
       const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-      setLastSyncText(hasErr ? `部分同步 · ${nowClock}` : `已同步 · ${nowClock}`)
-      setRecordsComplete(tasksRes.status === 'fulfilled' && workflowsRes.status === 'fulfilled')
+      setLastSyncText(`已同步 · ${nowClock}`)
+      setRecordsComplete(true)
+    } catch (err) {
+      if (recordsSeqRef.current !== nextSeq) return
+      setWorkflowsError(err instanceof Error ? err.message : '无法加载工作流')
+      const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+      setLastSyncText(`同步异常 · ${nowClock}`)
+      setRecordsComplete(false)
     } finally {
       if (recordsSeqRef.current === nextSeq) {
         recordsInFlightRef.current = false
@@ -528,18 +504,6 @@ export function App() {
           itemKey: targetKey,
           targetId: data.ticket.id,
           kind: 'ticket',
-          data,
-        })
-        setDetailError(null)
-      } else if (item.item_type === 'task') {
-        const data = await fetchJSON<LegacyTaskDetailResponse>(
-          `/api/tasks/${encodeURIComponent(item.id)}`,
-        )
-        if (!isLatestForTarget()) return
-        setLoadedDetail({
-          itemKey: targetKey,
-          targetId: data.task.id,
-          kind: 'task',
           data,
         })
         setDetailError(null)
@@ -684,9 +648,6 @@ export function App() {
     if (!matchedLoadedDetail) return null
     if (matchedLoadedDetail.kind === 'ticket') {
       return buildTicketViewModel(matchedLoadedDetail.data, meta)
-    }
-    if (matchedLoadedDetail.kind === 'task') {
-      return buildLegacyTaskViewModel(matchedLoadedDetail.data, meta)
     }
     return buildWorkflowFallbackViewModel(matchedLoadedDetail.data, meta)
   }, [matchedLoadedDetail, meta])
@@ -894,11 +855,9 @@ export function App() {
 
   const syncStatus: 'ok' | 'partial' | 'error' | 'loading' = syncing
     ? 'loading'
-    : tasksError && workflowsError
+    : workflowsError
       ? 'error'
-      : tasksError || workflowsError
-        ? 'partial'
-        : 'ok'
+      : 'ok'
 
   const workspaceStyle = {
     '--keel-left-w': `${effectiveLeftWidth}px`,
@@ -950,13 +909,7 @@ export function App() {
 
         {showTopProgress && <div className="keel-top-progress" aria-hidden="true" />}
 
-        {(tasksError || workflowsError) && (
-          <Alert
-            type="warning"
-            banner
-            title={[tasksError, workflowsError].filter(Boolean).join('；')}
-          />
-        )}
+        {workflowsError && <Alert type="warning" banner title={workflowsError} />}
 
         {viewMode === 'overview' && (
           <OverviewView

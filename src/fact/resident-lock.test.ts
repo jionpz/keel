@@ -3,7 +3,7 @@
  *
  * 这里验证的是锁语义本身：同角色互斥、双角色共存、release 后可重取、
  * 以及「连接断开（等价 kill -9）后锁自动失效」。CLI 层不依赖真实锁状态，
- * 那部分由 `src/cli/poller.test.ts` / `src/cli/timer-worker.test.ts` 注入覆盖。
+ * 那部分由 `src/cli/poller.test.ts` / `src/cli/service.test.ts` 注入覆盖。
  */
 
 import { Client } from 'pg'
@@ -43,9 +43,9 @@ describe('acquireResidentLock', () => {
     expect(second).toBeNull()
   })
 
-  it('poller 与 timer-worker 各自命名空间，可同时持有', async () => {
+  it('poller 与 keel-service 各自命名空间，可同时持有', async () => {
     await acquire('poller')
-    await acquire('timer-worker')
+    await acquire('keel-service')
   })
 
   it('release 后同角色可再次获取；重复 release 幂等', async () => {

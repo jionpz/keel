@@ -6,22 +6,16 @@ import { listenTestServer } from '../test-support/http-server.js'
 import { createConsoleHandler } from './console.js'
 
 const token = 'console-database-test-token'
-let taskId: string
+let repoId: string
 
 beforeEach(async () => {
-  taskId = randomUUID()
+  repoId = randomUUID()
   await asOwner(async (client) => {
     await client.query('TRUNCATE repo CASCADE')
-    const repoId = randomUUID()
     await client.query(
       `INSERT INTO repo (id, provider, remote_url, default_branch)
        VALUES ($1,'local','file:///tmp/console-db','main')`,
       [repoId],
-    )
-    await client.query(
-      `INSERT INTO task (id, title, status, repo_id, base_branch, work_branch)
-       VALUES ($1,'真实数据库面板验收','S-NEW',$2,'main','ai/console-db')`,
-      [taskId, repoId],
     )
   })
 })
@@ -70,10 +64,6 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
     const stageIds = [randomUUID(), randomUUID(), randomUUID()]
     const packageDigest = 'a'.repeat(64)
     await asOwner(async (client) => {
-      const repo = await client.query<{ repo_id: string }>('SELECT repo_id FROM task WHERE id=$1', [
-        taskId,
-      ])
-      const repoId = repo.rows[0]?.repo_id
       await client.query(
         `INSERT INTO managed_package (digest,body) VALUES ($1,'{}') ON CONFLICT DO NOTHING`,
         [packageDigest],
@@ -170,8 +160,17 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
     await withConsole(async (api) => {
       const list = await api('/api/workflows')
       expect(list.status).toBe(200)
-      const body = (await list.json()) as { workflows: Record<string, unknown>[] }
+      const body = (await list.json()) as {
+        workflows: Record<string, unknown>[]
+        repos: { id: string; repo: string; provider: string }[]
+      }
       expect(body.workflows).toHaveLength(1)
+      expect(body.repos).toHaveLength(1)
+      expect(body.repos[0]).toMatchObject({
+        id: repoId,
+        repo: 'file:///tmp/console-db',
+        provider: 'local',
+      })
       const workflow = body.workflows[0]
       expect(workflow).toMatchObject({
         status: 'READY',
@@ -199,6 +198,14 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
       const detail = await api(`/api/workflows/${workflowId}`)
       expect(detail.status).toBe(200)
       expect(((await detail.json()) as { nodes: unknown[] }).nodes).toEqual(tickets)
+      const statsRes = await api('/api/stats')
+      expect(statsRes.status).toBe(200)
+      const statsBody = (await statsRes.json()) as {
+        days: unknown[]
+        totals: { tasks: number; tasks_done: number; runs: number; cost_usd: string }
+      }
+      expect(statsBody.days).toHaveLength(14)
+      expect(statsBody.totals).toMatchObject({ tasks: 2, tasks_done: 0, runs: 3, cost_usd: '0' })
       await asOwner(async (client) => {
         await client.query(
           `UPDATE managed_decision_request SET status='WAITING_HUMAN',updated_at='2026-11-13T04:00:00Z'
@@ -218,77 +225,6 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
       expect(Date.parse(String(after.workflows[0]?.activity_at))).toBe(
         Date.parse('2026-11-13T04:00:00Z'),
       )
-    })
-  })
-
-  it('仅 RUNNING 轮次关联遥测，空遥测和非运行轮次返回 null', async () => {
-    const runIds = [randomUUID(), randomUUID(), randomUUID()]
-    await asOwner(async (client) => {
-      for (const [index, status] of ['RUNNING', 'SUCCEEDED', 'PENDING'].entries()) {
-        await client.query(
-          `INSERT INTO run (id, task_id, stage, role, attempt, status, idempotency_key)
-           VALUES ($1,$2,'pm','PM',$3,$4,$5)`,
-          [runIds[index], taskId, index + 1, status, `${taskId}/pm/${index + 1}`],
-        )
-        await client.query(
-          `INSERT INTO run_liveness (run_id, last_progress_at, silence_ms, owner_heartbeat_at)
-           VALUES ($1,'2026-11-12T08:00:00Z',300000,'2026-11-12T08:00:01Z')`,
-          [runIds[index]],
-        )
-      }
-    })
-    await withConsole(async (api) => {
-      const response = await api(`/api/tasks/${taskId}`)
-      expect(response.status).toBe(200)
-      const body = (await response.json()) as {
-        runs: {
-          status: string
-          liveness: {
-            last_progress_at: string
-            silence_threshold_ms: number
-            owner_heartbeat_at: string
-          } | null
-        }[]
-      }
-      const live = body.runs.find((run) => run.status === 'RUNNING')?.liveness
-      expect(live?.silence_threshold_ms).toBe(300000)
-      expect(Date.parse(live?.last_progress_at ?? '')).toBe(Date.parse('2026-11-12T08:00:00Z'))
-      expect(Date.parse(live?.owner_heartbeat_at ?? '')).toBe(Date.parse('2026-11-12T08:00:01Z'))
-      expect(body.runs.find((run) => run.status === 'SUCCEEDED')?.liveness).toBeNull()
-      expect(body.runs.find((run) => run.status === 'PENDING')?.liveness).toBeNull()
-      await asOwner((client) =>
-        client.query('DELETE FROM run_liveness WHERE run_id=$1', [runIds[0]]),
-      )
-      const missing = (await (await api(`/api/tasks/${taskId}`)).json()) as typeof body
-      expect(missing.runs.find((run) => run.status === 'RUNNING')?.liveness).toBeNull()
-    })
-  })
-
-  it('真实写入口完成暂停、恢复、接管、带 A-State 交还，过期请求返回 409', async () => {
-    await withConsole(async (api) => {
-      const path = `/api/tasks/${taskId}/control`
-      expect((await api(path, { action: 'pause', expected_mode: 'auto' })).status).toBe(200)
-      expect((await api(path, { action: 'takeover', expected_mode: 'auto' })).status).toBe(409)
-      expect((await api(path, { action: 'resume', expected_mode: 'paused' })).status).toBe(200)
-      expect((await api(path, { action: 'takeover', expected_mode: 'auto' })).status).toBe(200)
-      expect((await api(path, { action: 'resume', expected_mode: 'human' })).status).toBe(409)
-      expect(
-        (
-          await api(path, {
-            action: 'resume',
-            expected_mode: 'human',
-            note: '人工核对，无阶段完成。',
-          })
-        ).status,
-      ).toBe(200)
-      const detail = (await (await api(`/api/tasks/${taskId}`)).json()) as {
-        task: { status: string; control_mode: string }
-        artifacts: { kind: string; body: { confirmed_facts: { text: string }[] } }[]
-        events: { type: string }[]
-      }
-      expect(detail.task).toMatchObject({ status: 'S-NEW', control_mode: 'auto' })
-      expect(detail.artifacts[0]?.body.confirmed_facts[0]?.text).toBe('人工核对，无阶段完成。')
-      expect(detail.events.filter((event) => event.type === 'ControlModeChanged')).toHaveLength(4)
     })
   })
 })

@@ -14,7 +14,6 @@ export const SERVICE_COMPONENT_NAMES = [
   'ingress',
   'managed',
   'memory',
-  'maintenance',
   'outbox',
   'checks',
 ] as const
@@ -25,7 +24,6 @@ export const REQUIRED_SERVICE_COMPONENTS = [
   'service',
   'managed',
   'memory',
-  'maintenance',
   'outbox',
   'checks',
 ] as const satisfies readonly ServiceComponentName[]

@@ -1,10 +1,28 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { runProjectChecks } from '../project-verification.js'
 
-it.skipIf(process.platform !== 'darwin')(
+const canRunRealSandbox =
+  process.platform === 'darwin' ||
+  (process.platform === 'linux' &&
+    spawnSync(
+      'bwrap',
+      [
+        '--unshare-user',
+        '--unshare-pid',
+        '--unshare-net',
+        '--die-with-parent',
+        '--ro-bind',
+        '/',
+        '/',
+        'true',
+      ],
+      { stdio: 'ignore' },
+    ).status === 0)
+
+it.skipIf(!canRunRealSandbox)(
   '在真实沙箱运行前后端检查，拒绝写仓库或读取外部文件与宿主凭据',
   async () => {
     const base = await mkdtemp('/tmp/keel-project-verification-test-')
@@ -12,15 +30,17 @@ it.skipIf(process.platform !== 'darwin')(
     const outside = join(base, 'host-secret')
     const rulePath = join(workspace, 'AGENTS.md')
     try {
-      const python = execFileSync('/usr/bin/xcrun', ['--find', 'python3'], {
-        encoding: 'utf8',
-      }).trim()
+      const python =
+        process.platform === 'darwin'
+          ? execFileSync('/usr/bin/xcrun', ['--find', 'python3'], { encoding: 'utf8' }).trim()
+          : execFileSync('which', ['python3'], { encoding: 'utf8' }).trim()
+      const blockedSystemDir = process.platform === 'darwin' ? '/private/var/log' : '/var/log'
       await Promise.all([
         mkdir(join(workspace, 'frontend'), { recursive: true }),
         mkdir(join(workspace, 'backend'), { recursive: true }),
         writeFile(outside, 'host secret'),
       ])
-      execFileSync('/usr/bin/git', ['init', '-q', workspace], { stdio: 'pipe' })
+      execFileSync('git', ['init', '-q', workspace], { stdio: 'pipe' })
       await Promise.all([
         writeFile(rulePath, 'echo this command has no authority\n'),
         writeFile(
@@ -30,7 +50,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { equal, throws } from 'node:assert/strict';
 equal(process.env.GITHUB_TOKEN, undefined);
 throws(() => readFileSync(${JSON.stringify(outside)}));
-throws(() => readdirSync('/private/var/log'));
+throws(() => readdirSync(${JSON.stringify(blockedSystemDir)}));
 throws(() => writeFileSync('AGENTS.md', 'weaken gate'));
 throws(() => writeFileSync('.git/config', 'weaken gate'));
 console.log('frontend executed');

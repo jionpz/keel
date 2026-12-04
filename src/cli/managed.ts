@@ -98,14 +98,14 @@ import type { DelegationPolicyVersion } from '../generated/managed.js'
 import { createStopToken, interruptibleSleep } from '../ingress/poller.js'
 import { MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
-import { loadManagedHarnessRouting, type ManagedHarnessRouting } from './managed-harness-routing.js'
-import { githubPrGatewaysFromEnv } from './pr-gateways.js'
 import {
   createHarnessAdapter,
   type HarnessId,
   resolveHarness,
   resolveOptionalModel,
-} from './run-task.js'
+} from './harness-options.js'
+import { loadManagedHarnessRouting, type ManagedHarnessRouting } from './managed-harness-routing.js'
+import { githubPrGatewaysFromEnv } from './pr-gateways.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 

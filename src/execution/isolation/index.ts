@@ -15,6 +15,16 @@ export {
   isForbiddenExecutorEnvKey,
 } from './executor-env.js'
 export {
+  buildLinuxBwrapArgs,
+  DEFAULT_BWRAP,
+  type LinuxBwrapArgsOptions,
+  type PreparedLinuxBwrap,
+  type PrepareLinuxBwrapOptions,
+  prepareLinuxBwrapSandbox,
+  resolveBwrapExecutable,
+  startHostLoopbackBridge,
+} from './linux-bwrap.js'
+export {
   type ManagedExecutorEnv,
   type ManagedHarness,
   type PrepareManagedEnvOptions,
@@ -22,6 +32,7 @@ export {
 } from './managed-env.js'
 export {
   buildMacSandboxProfile,
+  DEFAULT_MODEL_GATEWAY_PORT,
   type MacSandboxProfileOptions,
   type ManagedOsSandbox,
   type OsSandboxBackend,

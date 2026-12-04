@@ -535,11 +535,11 @@ describe('managed ingress 仓库配置', () => {
     )
   }
 
-  it('新建默认 legacy 与 NULL；可写入 managed、route 包与 * / 多路径 scope；重复注册保留原值', async () => {
+  it('新建默认 managed 与 NULL；可写入 route 包与 * / 多路径 scope；重复注册保留原值', async () => {
     const plain = remote('ingress-plain')
     expect((await run([plain])).exitCode).toBeUndefined()
     expect(await ingressRow(plain)).toEqual({
-      ingress_engine: 'legacy',
+      ingress_engine: 'managed',
       route_package_path: null,
       default_scope_paths: null,
     })
@@ -585,7 +585,7 @@ describe('managed ingress 仓库配置', () => {
     })
   })
 
-  it('拒绝非法引擎、route 包与非法 scope，且不写库', async () => {
+  it('拒绝非法或已移除引擎、route 包与非法 scope，且不写库', async () => {
     const url = remote('ingress-invalid')
     const dirPath = join(sandbox, 'not-a-file')
     mkdirSync(dirPath)
@@ -595,6 +595,7 @@ describe('managed ingress 仓库配置', () => {
     writeFileSync(invalidPkg, JSON.stringify({ protocol_version: '1.0' }))
 
     for (const args of [
+      [url, '--ingress-engine', 'legacy'],
       [url, '--ingress-engine', 'auto'],
       [url, '--ingress-engine'],
       [url, '--route-package', join(sandbox, 'missing.json')],

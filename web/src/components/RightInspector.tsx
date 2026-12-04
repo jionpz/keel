@@ -41,14 +41,8 @@ function getGateReasonError(
 ): { readonly required: boolean; readonly error: string | null } {
   if (!gate) return { required: false, error: null }
   const trimmed = note.trim()
-  if (gate.kind === 'legacy_clarify') {
-    return { required: true, error: trimmed ? null : '请填写补充澄清内容' }
-  }
   if (gate.kind === 'managed_override') {
     return { required: true, error: trimmed ? null : '人工覆盖必须填写理由' }
-  }
-  if (gate.kind === 'legacy_review' && selectedOption !== 'approve') {
-    return { required: true, error: trimmed ? null : '返工或驳回必须填写理由' }
   }
   if (gate.kind === 'managed_pr_decision' && selectedOption !== 'approve') {
     return {
@@ -112,14 +106,6 @@ export function RightInspector({
           action,
           ...(reason ? { reason } : {}),
         })
-      } else if (model.kind === 'task') {
-        await postAction(`/api/tasks/${encodeURIComponent(itemId)}/control`, {
-          action,
-          expected_mode: inspector.controlMode ?? 'auto',
-          ...(inspector.controlMode === 'human' && action === 'resume'
-            ? { note: note.trim() || '控制台交还 Agent 继续执行（无阶段完成标记）' }
-            : {}),
-        })
       }
       setActionMsg({ kind: 'success', text: '控制命令已提交，正在刷新…' })
       onActionSuccess()
@@ -166,16 +152,6 @@ export function RightInspector({
           mode: isOverride ? 'override' : 'answer',
           ...(note.trim() ? { reason: note.trim() } : {}),
         })
-      } else if (gate.kind === 'legacy_review') {
-        if (!selectedOption) throw new Error('请选择裁决选项')
-        await postAction(`/api/tasks/${encodeURIComponent(itemId)}/decide`, {
-          decision: selectedOption,
-          ...(note.trim() ? { note: note.trim() } : {}),
-        })
-      } else if (gate.kind === 'legacy_clarify') {
-        await postAction(`/api/tasks/${encodeURIComponent(itemId)}/answer`, {
-          text: note.trim(),
-        })
       }
       setNote('')
       setShowOverride(false)
@@ -205,14 +181,11 @@ export function RightInspector({
     busy ||
     !isActionableGate ||
     missingRequiredReason ||
-    (gate.kind === 'legacy_review' && !selectedOption) ||
     (gate.kind === 'managed_override' && !selectedOption) ||
     (gate.kind === 'managed_decision' && !selectedOption) ||
     (gate.kind === 'managed_pr_decision' && (!selectedOption || !gate.headSha))
 
-  const isDestructiveGate =
-    (gate?.kind === 'legacy_review' || gate?.kind === 'managed_pr_decision') &&
-    selectedOption === 'reject'
+  const isDestructiveGate = gate?.kind === 'managed_pr_decision' && selectedOption === 'reject'
 
   const hasOverviewFacts =
     Boolean(inspector.workBranch) ||
@@ -220,12 +193,12 @@ export function RightInspector({
     (inspector.candidateCommit !== null && inspector.candidateCommit !== '—')
 
   const hasDialogue = gate !== null || inspector.dialogueMessages.length > 0
-  const hasDiffOrArtifacts = model.diffPatches.length > 0 || model.artifacts.length > 0
+  const hasDiffOrArtifacts = model.diffPatches.length > 0
 
   const segOptions = [
     { label: '概览', value: 'summary' },
     ...(hasDialogue ? [{ label: '完整对话', value: 'dialogue' }] : []),
-    ...(hasDiffOrArtifacts ? [{ label: '产物 / Diff', value: 'diff' }] : []),
+    ...(hasDiffOrArtifacts ? [{ label: '变更 Diff', value: 'diff' }] : []),
   ]
 
   const effectiveTab =
@@ -503,20 +476,6 @@ export function RightInspector({
               </div>
             )
           })}
-          {model.artifacts.length > 0 && (
-            <Collapse
-              size="small"
-              items={model.artifacts.slice(0, 6).map((a) => ({
-                key: a.id,
-                label: `${a.kind} v${a.version}${a.key ? ` (${a.key})` : ''}`,
-                children: (
-                  <pre className="mono" style={{ fontSize: 11, margin: 0, whiteSpace: 'pre-wrap' }}>
-                    {JSON.stringify(a.body, null, 2)}
-                  </pre>
-                ),
-              }))}
-            />
-          )}
         </div>
       )}
 
@@ -623,28 +582,18 @@ export function RightInspector({
                   }}
                   disabled={busy}
                   placeholder={
-                    gate.kind === 'legacy_clarify'
-                      ? `输入补充澄清说明（${submitShortcut} 发送）…`
-                      : gate.kind === 'managed_pr_decision' && selectedOption === 'rework'
-                        ? `输入修改意见（必填，${submitShortcut} 发送）…`
-                        : reasonRequired
-                          ? `填写理由（必填，${submitShortcut} 发送）…`
-                          : `填写补充说明（可选，${submitShortcut} 发送）…`
+                    gate.kind === 'managed_pr_decision' && selectedOption === 'rework'
+                      ? `输入修改意见（必填，${submitShortcut} 发送）…`
+                      : reasonRequired
+                        ? `填写理由（必填，${submitShortcut} 发送）…`
+                        : `填写补充说明（可选，${submitShortcut} 发送）…`
                   }
                 />
                 {isDestructiveGate ? (
                   <Popconfirm
-                    title={
-                      gate.kind === 'managed_pr_decision'
-                        ? `确认否决并关闭 PR「${model.title}」？`
-                        : `确认驳回「${model.title}」？`
-                    }
-                    description={
-                      gate.kind === 'managed_pr_decision'
-                        ? '否决后将关闭对应 PR 并将任务置为终态 CANCELLED，无法恢复。'
-                        : '驳回后任务将进入终态 S-REJECTED，无法恢复。'
-                    }
-                    okText={gate.kind === 'managed_pr_decision' ? '确认否决' : '确认驳回'}
+                    title={`确认否决并关闭 PR「${model.title}」？`}
+                    description="否决后将关闭对应 PR 并将任务置为终态 CANCELLED，无法恢复。"
+                    okText="确认否决"
                     cancelText="取消"
                     okButtonProps={{ danger: true, loading: pendingAction === 'submit' }}
                     placement="topRight"

@@ -357,7 +357,7 @@ describe('serveMain', () => {
     }
     expect(acquired).toEqual([])
     expect(lines.join('\n')).toBe(SERVICE_HELP)
-    expect(lines.join('\n')).toContain('ingress_engine（legacy | managed）')
+    expect(lines.join('\n')).toContain('ingress 扫描 managed 仓库')
   })
 
   it('以 --no-ingress 启动统一服务，获取两把锁并在信号后释放', async () => {
@@ -396,8 +396,8 @@ describe('serveMain', () => {
     } finally {
       process.exitCode = previousExitCode
     }
-    expect(roles).toEqual(['keel-service', 'timer-worker'])
-    expect(released.sort()).toEqual(['keel-service', 'timer-worker'])
+    expect(roles).toEqual(['keel-service'])
+    expect(released.sort()).toEqual(['keel-service'])
   })
 
   it('端到端：打目标 label -> remote_mirror 创建 workflow -> 推进至 PR_READY/DONE 并完成 issue 回写', async () => {
@@ -619,8 +619,6 @@ describe('serveMain', () => {
           '15',
           '--checks-interval',
           '15',
-          '--maintenance-interval',
-          '50',
           '--memory-interval',
           '100',
           '--heartbeat-ms',
@@ -735,8 +733,8 @@ describe('serveMain', () => {
       process.exitCode = previousExitCode
     }
 
-    expect(roles.sort()).toEqual(['keel-service', 'poller', 'timer-worker'])
-    expect(released.sort()).toEqual(['keel-service', 'poller', 'timer-worker'])
+    expect(roles.sort()).toEqual(['keel-service', 'poller'])
+    expect(released.sort()).toEqual(['keel-service', 'poller'])
 
     const wfRow = (
       await asRole('keel_control', (c) =>
@@ -774,11 +772,11 @@ describe('serveMain', () => {
       await asRole('keel_control', (c) =>
         c.query<{ name: string; status: string }>(
           'SELECT name, status FROM worker_health WHERE name = ANY($1::text[])',
-          [['service', 'ingress', 'managed', 'memory', 'maintenance', 'outbox', 'checks']],
+          [['service', 'ingress', 'managed', 'memory', 'outbox', 'checks']],
         ),
       )
     ).rows
-    expect(healthRows.length).toBe(7)
+    expect(healthRows.length).toBe(6)
     expect(healthRows.every((row) => row.status === 'STOPPED')).toBe(true)
   })
 
@@ -859,8 +857,6 @@ describe('serveMain', () => {
           '--outbox-interval',
           '15',
           '--checks-interval',
-          '100',
-          '--maintenance-interval',
           '100',
           '--memory-interval',
           '100',

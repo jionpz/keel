@@ -95,18 +95,6 @@ async function withServer(
 function fakeActions() {
   const calls: string[] = []
   const act: ConsoleActions = {
-    async control(taskId, command, expectedMode, note) {
-      calls.push(`control ${taskId} ${command} ${expectedMode ?? ''} ${note ?? ''}`)
-      return { status: 200, body: { ok: true, from: expectedMode ?? 'auto', to: 'paused' } }
-    },
-    async decide(taskId, decision, note) {
-      calls.push(`decide ${taskId} ${decision} ${note ?? ''}`)
-      return { status: 200, body: { ok: true, from: 'S-HUMAN_REVIEW', to: 'S-DEVELOPING' } }
-    },
-    async answer(taskId, text) {
-      calls.push(`answer ${taskId} ${text}`)
-      return { status: 200, body: { ok: true, from: 'S-NEED_CLARIFICATION', to: 'S-PM_ANALYZING' } }
-    },
     async ticketDecision(ticketTaskId, requestId, revision, optionId, mode, reason) {
       calls.push(
         `ticketDecision ${ticketTaskId} ${requestId}@${revision} ${optionId} ${mode} ${reason ?? ''}`,
@@ -130,19 +118,6 @@ function fakeActions() {
   return { act, calls }
 }
 
-function action(
-  api: ApiFetch,
-  verb: 'decide' | 'answer' | 'control',
-  body: unknown,
-  headers: Record<string, string> = {},
-): Promise<Response> {
-  return api(`/api/tasks/${TASK_ID}/${verb}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-keel-console': TOKEN, ...headers },
-    body: typeof body === 'string' ? body : JSON.stringify(body),
-  })
-}
-
 function ticketAction(
   api: ApiFetch,
   verb: 'decision' | 'control' | 'pr-decision',
@@ -157,14 +132,7 @@ function ticketAction(
 }
 
 function fakeQuery(rows: {
-  tasks?: readonly Row[]
   repos?: readonly Row[]
-  task?: readonly Row[]
-  runs?: readonly Row[]
-  events?: readonly Row[]
-  artifacts?: readonly Row[]
-  feedbacks?: readonly Row[]
-  timers?: readonly Row[]
   statsDays?: readonly Row[]
   statsTotals?: readonly Row[]
   workflows?: readonly Row[]
@@ -201,16 +169,7 @@ function fakeQuery(rows: {
     if (sql.includes('FROM managed_decision_resolution')) return rows.ticketResolutions ?? []
     if (sql.includes('FROM managed_action_intent')) return rows.ticketActions ?? []
     if (sql.includes('FROM managed_check_target')) return rows.ticketChecks ?? []
-    if (sql.includes('FROM repo') && !sql.includes('JOIN task')) return rows.repos ?? []
-    if (sql.includes('FROM task t JOIN repo r') && sql.includes('WHERE t.id = $1')) {
-      return rows.task ?? []
-    }
-    if (sql.includes('FROM task t JOIN repo r')) return rows.tasks ?? []
-    if (sql.includes('FROM run')) return rows.runs ?? []
-    if (sql.includes('FROM event')) return rows.events ?? []
-    if (sql.includes('FROM artifact')) return rows.artifacts ?? []
-    if (sql.includes('FROM task_feedback')) return rows.feedbacks ?? []
-    if (sql.includes('FROM timer')) return rows.timers ?? []
+    if (sql.includes('FROM repo')) return rows.repos ?? []
     return []
   }
 }
@@ -232,13 +191,13 @@ describe('keel console 鉴权与 SPA 静态托管', () => {
 
   it('未登录访问 API 401，不泄漏事实', async () => {
     await withServer(
-      fakeQuery({ tasks: [{ id: TASK_ID, title: 'secret' }] }),
+      fakeQuery({ workflows: [{ id: TASK_ID, status: 'RUNNING' }] }),
       async (base, _api, fetch) => {
         for (const path of [
-          '/api/tasks',
+          '/api/workflows',
           '/api/stats',
           '/api/meta',
-          `/api/tasks/${TASK_ID}`,
+          `/api/workflows/${TASK_ID}`,
           `/api/tickets/${TASK_ID}`,
         ]) {
           const res = await fetch(`${base}${path}`)
@@ -337,14 +296,14 @@ describe('keel console 鉴权与 SPA 静态托管', () => {
     )
 
     await withServer(fakeQuery({}), async (_base, api) => {
-      expect((await api('/api/tasks')).status).toBe(200)
+      expect((await api('/api/workflows')).status).toBe(200)
       const out = await api('/api/logout', {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-keel-console': TOKEN },
         body: '{}',
       })
       expect(out.status).toBe(200)
-      expect((await api('/api/tasks')).status).toBe(401)
+      expect((await api('/api/workflows')).status).toBe(401)
     })
   })
 
@@ -396,20 +355,32 @@ describe('keel console 鉴权与 SPA 静态托管', () => {
 })
 
 describe('keel console 读写 API', () => {
-  it('GET /api/meta 返回 legacy 与 managed 标签映射', async () => {
+  it('GET /api/meta 返回纯 managed 状态、标签与转移表映射', async () => {
     await withServer(fakeQuery({}), async (_base, api) => {
       const res = await api('/api/meta')
       expect(res.status).toBe(200)
       const body = (await res.json()) as {
-        statusLabels: Record<string, string>
+        statuses: {
+          workflow: readonly string[]
+          ticket: readonly string[]
+          stages: readonly string[]
+        }
+        statusLabels?: unknown
         managedStatusLabels: Record<string, string>
         managedStageLabels: Record<string, string>
         managedEventLabels: Record<string, string>
+        workflowTransitions: readonly { id: string }[]
+        ticketTransitions: readonly { id: string }[]
       }
-      expect(body.statusLabels['S-HUMAN_REVIEW']).toBe('人工介入')
+      expect(body.statusLabels).toBeUndefined()
+      expect(body.statuses.workflow).toContain('RUNNING')
+      expect(body.statuses.ticket).toContain('CHECKING')
+      expect(body.statuses.stages).toEqual(['execute', 'verify', 'review', 'land'])
       expect(body.managedStatusLabels.WAITING_HUMAN).toBe('等待人工')
       expect(body.managedStageLabels.verify).toBe('质量验证')
       expect(body.managedEventLabels.ManagedTicketProgress).toBe('执行进展')
+      expect(body.workflowTransitions.some((t) => t.id === 'MW-001')).toBe(true)
+      expect(body.ticketTransitions.some((t) => t.id === 'MT-001')).toBe(true)
     })
   })
 
@@ -620,20 +591,9 @@ describe('keel console 读写 API', () => {
     })
   })
 
-  it('legacy 读写端点（/api/tasks、/api/workflows、/api/stats、/decide|answer|control）保持兼容', async () => {
-    const { act, calls } = fakeActions()
+  it('GET /api/workflows 返回 workflows 与 repos，/api/stats 返回统计，旧 /api/tasks 返回 404', async () => {
     const query = fakeQuery({
-      tasks: [
-        {
-          id: TASK_ID,
-          title: 'demo',
-          status: 'S-DONE',
-          control_mode: 'auto',
-          repo: 'file:///tmp/x',
-        },
-      ],
       repos: [{ id: 'repo-1', repo: 'file:///tmp/x', provider: 'local', default_branch: 'main' }],
-      task: [{ id: TASK_ID, title: 'demo', status: 'S-DONE' }],
       workflows: [{ id: TASK_ID, status: 'RUNNING', current_graph_version: 2, node_count: 1 }],
       workflow: [{ id: TASK_ID, status: 'READY', current_graph_version: 1 }],
       workflowNodes: [{ id: 'n1', node_key: 'ticket-1', status: 'ARCHIVED' }],
@@ -652,25 +612,21 @@ describe('keel console 读写 API', () => {
       statsTotals: [{ tasks: 1, tasks_done: 1, runs: 3, cost_usd: '0.5' }],
     })
 
-    await withServer({ query, act }, async (_base, api) => {
-      expect((await api('/api/tasks')).status).toBe(200)
-      expect((await api(`/api/tasks/${TASK_ID}`)).status).toBe(200)
-      expect((await api('/api/workflows')).status).toBe(200)
+    await withServer({ query }, async (_base, api) => {
+      const workflowsRes = await api('/api/workflows')
+      expect(workflowsRes.status).toBe(200)
+      const workflowsBody = (await workflowsRes.json()) as {
+        projection: string
+        workflows: unknown[]
+        repos: unknown[]
+      }
+      expect(workflowsBody.projection).toBe('jstack-managed-v1')
+      expect(workflowsBody.workflows).toHaveLength(1)
+      expect(workflowsBody.repos).toHaveLength(1)
       expect((await api(`/api/workflows/${TASK_ID}`)).status).toBe(200)
       expect((await api('/api/stats')).status).toBe(200)
-
-      expect((await action(api, 'decide', { decision: 'approve', note: '  通过  ' })).status).toBe(
-        200,
-      )
-      expect((await action(api, 'answer', { text: '补充澄清' })).status).toBe(200)
-      expect(
-        (await action(api, 'control', { action: 'pause', expected_mode: 'auto' })).status,
-      ).toBe(200)
-      expect(calls).toEqual([
-        `decide ${TASK_ID} approve 通过`,
-        `answer ${TASK_ID} 补充澄清`,
-        `control ${TASK_ID} pause auto `,
-      ])
+      expect((await api('/api/tasks')).status).toBe(404)
+      expect((await api(`/api/tasks/${TASK_ID}`)).status).toBe(404)
     })
   })
 

@@ -2,10 +2,6 @@ import type {
   ConsoleMeta,
   DecisionOption,
   DecisionRequestRecord,
-  LegacyArtifactRecord,
-  LegacyEventRecord,
-  LegacyRunRecord,
-  LegacyTaskDetailResponse,
   TicketDetailResponse,
   TicketStageRecord,
   WorkflowDetailResponse,
@@ -15,9 +11,7 @@ import {
   evaluateLiveness,
   extractIssueRefNumber,
   fmtClock,
-  fmtCost,
   fmtDurationMs,
-  parseUnifiedDiff,
   shortId,
   shortSha,
 } from './format.js'
@@ -275,12 +269,7 @@ export interface AssociatedPrItem {
 }
 
 export interface ActiveDecisionGate {
-  readonly kind:
-    | 'managed_decision'
-    | 'managed_pr_decision'
-    | 'legacy_review'
-    | 'legacy_clarify'
-    | 'managed_override'
+  readonly kind: 'managed_decision' | 'managed_pr_decision' | 'managed_override'
   readonly requestId?: string
   readonly revision?: number
   readonly headSha?: string | null
@@ -336,7 +325,7 @@ export interface InspectorModel {
 }
 
 export interface WorkspaceDetailModel {
-  readonly kind: 'ticket' | 'task' | 'workflow'
+  readonly kind: 'ticket' | 'workflow'
   readonly title: string
   readonly subtitle: string
   readonly statusLabel: string
@@ -352,7 +341,6 @@ export interface WorkspaceDetailModel {
   readonly relations: readonly RelationPill[]
   readonly prs: readonly AssociatedPrItem[]
   readonly diffPatches: readonly { label: string; patch: string }[]
-  readonly artifacts: readonly LegacyArtifactRecord[]
 }
 
 function stageDisplayName(stage: string): string {
@@ -1140,7 +1128,6 @@ export function buildTicketViewModel(
     relations,
     prs,
     diffPatches,
-    artifacts: [],
     inspector: {
       headerTitle: nextStep.kind === 'waiting_human' ? '等待你的决定' : '进展与下一步',
       bannerTone,
@@ -1167,397 +1154,6 @@ export function buildTicketViewModel(
       canCancel: !isTerminal,
       logsPayload: { ticket, stages, events, decisions, checkTargets, evidence: data.evidence },
       cliStatusCmd: `pnpm keel managed ticket-status --task-id ${ticket.id}`,
-    },
-  }
-}
-
-function legacyStageRoleName(
-  ev: LegacyEventRecord,
-  runById: Map<string, LegacyRunRecord>,
-): {
-  name: string
-  kind: TimelineEntry['actorKind']
-} {
-  const run = ev.run_id ? runById.get(ev.run_id) : undefined
-  if (run?.role === 'Developer' || run?.stage === 'develop')
-    return { name: '开发代理', kind: 'dev' }
-  if (run?.role === 'QA' || run?.stage === 'qa') return { name: '验证代理', kind: 'verify' }
-  if (run?.role === 'Reviewer' || run?.role === 'Critic' || run?.stage === 'review') {
-    return { name: '评审代理', kind: 'review' }
-  }
-  if (
-    run?.role === 'PM' ||
-    run?.stage === 'pm' ||
-    run?.stage === 'brainstorm' ||
-    run?.stage === 'rfc_draft'
-  ) {
-    return { name: '规划代理', kind: 'tianwen' }
-  }
-  if (
-    ev.type === 'HumanDecision' ||
-    ev.type === 'HumanApproved' ||
-    ev.type === 'HumanRejected' ||
-    ev.type === 'HumanRequestedRework' ||
-    ev.type === 'ClarificationReceived'
-  ) {
-    return { name: '维护者', kind: 'human' }
-  }
-  if (
-    ev.type === 'WorkspaceDiffCollected' ||
-    ev.type.startsWith('CI') ||
-    ev.type.startsWith('PR')
-  ) {
-    return { name: '工具事件', kind: 'tool' }
-  }
-  return { name: '控制平面', kind: 'system' }
-}
-
-function mapLegacyMilestoneIndex(status: string): number {
-  if (status === 'S-NEW' || status === 'S-NEED_CLARIFICATION' || status === 'S-PM_ANALYZING')
-    return 0
-  if (status === 'S-BRAINSTORM' || status === 'S-RFC_DRAFT' || status === 'S-RFC_READY') return 1
-  if (status === 'S-DEVELOPING' || status === 'S-HUMAN_REVIEW' || status === 'S-REVISING') return 2
-  if (status === 'S-QA' || status === 'S-REVIEW') return 3
-  return 4
-}
-
-function legacyRunMilestoneIndex(stage: string): number | null {
-  if (stage === 'pm' || stage === 'brainstorm' || stage === 'rfc_draft' || stage === 'rfc_ready')
-    return 1
-  if (stage === 'develop' || stage === 'revise') return 2
-  if (stage === 'qa' || stage === 'review') return 3
-  if (stage === 'land' || stage === 'deliver') return 4
-  return null
-}
-
-/** 终态要停在最后实际到达的阶段，而不是一律落到“交付”。 */
-function legacyTerminalMilestoneIndex(status: string, runs: readonly LegacyRunRecord[]): number {
-  const latestRun = runs[runs.length - 1]
-  const runIndex = latestRun ? legacyRunMilestoneIndex(latestRun.stage) : null
-  if (runIndex !== null) return runIndex
-  if (status === 'S-REJECTED') return 2
-  if (status === 'S-DONE') return 4
-  return 0
-}
-
-export function buildLegacyTaskViewModel(
-  data: LegacyTaskDetailResponse,
-  meta?: ConsoleMeta | null,
-  nowMs = Date.now(),
-): WorkspaceDetailModel {
-  const { task, runs, events, artifacts, feedbacks } = data
-  const ref = `#${shortId(task.id)}`
-  const title = `${ref} ${task.title}`.trim()
-
-  const milestones = ['需求', '方案', '开发', '验证与评审', '交付']
-  const isTerminal = ['S-DONE', 'S-FAILED', 'S-REJECTED', 'S-ABANDONED'].includes(task.status)
-  const curIdx = isTerminal
-    ? legacyTerminalMilestoneIndex(task.status, runs)
-    : mapLegacyMilestoneIndex(task.status)
-  const isBad = ['S-FAILED', 'S-REJECTED', 'S-ABANDONED'].includes(task.status)
-  const isGate = task.status === 'S-HUMAN_REVIEW' || task.status === 'S-NEED_CLARIFICATION'
-
-  const steps: StepperNode[] = milestones.map((label, idx) => {
-    let status: StepperNode['status'] = 'pending'
-    if (task.status === 'S-DONE') status = 'done'
-    else if (idx < curIdx) status = 'done'
-    else if (idx === curIdx) {
-      status = isBad ? 'failed' : isGate || task.control_mode !== 'auto' ? 'waiting' : 'active'
-    }
-    return { key: `ms-${idx}`, label, status }
-  })
-
-  const runById = new Map<string, LegacyRunRecord>()
-  for (const r of runs) runById.set(r.id, r)
-
-  const timeline: TimelineEntry[] = events.map((ev) => {
-    const actor = legacyStageRoleName(ev, runById)
-    const p = ev.payload ?? {}
-    const isTool =
-      ev.type === 'WorkspaceDiffCollected' ||
-      ev.type === 'CIPassed' ||
-      ev.type === 'CIFailed' ||
-      ev.type === 'PRMerged' ||
-      ev.type === 'PRClosed'
-    let summary = meta?.eventLabels[ev.type] ?? ev.type
-    if (ev.type === 'HumanDecision' && typeof p.note === 'string' && p.note) {
-      summary = `${String(p.decision ?? '裁决')}：${p.note}`
-    } else if (ev.type === 'WorkspaceDiffCollected') {
-      const files = Array.isArray(p.files_changed)
-        ? p.files_changed.length
-        : parseUnifiedDiff(String(p.patch ?? '')).length
-      summary = `采集工作区代码变更（${files} 个文件）`
-    } else if (typeof p.reason === 'string' && p.reason) {
-      summary = `${summary}：${p.reason}`
-    } else if (typeof p.to === 'string' && typeof p.from === 'string') {
-      summary = `${p.from} → ${p.to}`
-    }
-    return {
-      id: `lev-${ev.seq}`,
-      timeIso: ev.occurred_at,
-      actorName: actor.name,
-      actorKind: actor.kind,
-      tagLabel: isTool ? '工具' : actor.kind === 'human' ? '发言' : '状态',
-      summary,
-      isToolEvent: isTool,
-      rawType: ev.type,
-      payload: p,
-    }
-  })
-
-  const prs: AssociatedPrItem[] = []
-  for (const ev of events) {
-    const p = ev.payload ?? {}
-    if (typeof p.pr_url === 'string' || typeof p.pr_number === 'number') {
-      prs.push({
-        id: `lpr-${ev.seq}`,
-        title: `PR ${p.pr_number ? `#${String(p.pr_number)}` : ''}`.trim(),
-        statusText:
-          ev.type === 'PRMerged'
-            ? '已合并'
-            : ev.type === 'CIPassed'
-              ? 'CI 已通过'
-              : ev.type === 'CIFailed'
-                ? 'CI 失败'
-                : 'PR 已关联',
-        url: typeof p.pr_url === 'string' ? p.pr_url : null,
-        tone:
-          ev.type === 'PRMerged' || ev.type === 'CIPassed'
-            ? 'ready'
-            : ev.type === 'CIFailed'
-              ? 'failed'
-              : 'checking',
-      })
-    }
-  }
-
-  const latestRun = runs[runs.length - 1] ?? null
-  const liveness =
-    latestRun?.status === 'RUNNING'
-      ? evaluateLiveness(
-          latestRun.liveness?.last_progress_at ?? null,
-          latestRun.liveness?.silence_threshold_ms ?? null,
-          nowMs,
-        )
-      : null
-
-  const statusLabel =
-    task.control_mode === 'paused' && !isTerminal ? '已暂停' : humanStatusLabel(task.status, meta)
-  const phaseLabel = isTerminal ? `结束于 ${milestones[curIdx]}` : `当前阶段：${milestones[curIdx]}`
-  const attemptLabel = latestRun
-    ? `第 ${latestRun.attempt} 轮（${stageDisplayName(latestRun.stage)}）`
-    : null
-  const modeLabel = `执行模式：${
-    task.control_mode === 'human' ? '人工接管' : task.control_mode === 'paused' ? '已暂停' : '自动'
-  }`
-
-  const baseTone: StatusTone = statusToneOf(task.status, {
-    needsHuman: isGate,
-    controlMode: task.control_mode ?? null,
-  })
-  let bannerTone: StatusTone = baseTone
-  let bannerTitle = statusLabel
-  if (latestRun?.status === 'RUNNING' && liveness && !isBad && task.control_mode !== 'paused') {
-    bannerTone = liveness.tone === 'stuck' ? 'failed' : 'running'
-    bannerTitle = liveness.tone === 'stuck' ? `进行中 · ${liveness.label}` : '进行中'
-  }
-
-  const latestArtifactByKey = new Map<string, LegacyArtifactRecord>()
-  for (const a of artifacts) {
-    const k = `${a.kind}:${a.key}`
-    if (!latestArtifactByKey.has(k)) latestArtifactByKey.set(k, a)
-  }
-  const rfc = latestArtifactByKey.get('rfc:')
-  const pmOutcome = latestArtifactByKey.get('stage_outcome:pm')
-
-  const dialogueMessages: DialogueMessage[] = []
-  for (const fb of feedbacks) {
-    dialogueMessages.push({
-      id: `fb-${fb.id}`,
-      sender: 'human',
-      senderLabel: fb.source === 'manual' || fb.source === 'web' ? '我' : `反馈（${fb.source}）`,
-      timeIso: fb.received_at,
-      text: fb.body,
-    })
-  }
-  if (
-    pmOutcome?.body &&
-    Array.isArray(pmOutcome.body.questions) &&
-    pmOutcome.body.questions.length > 0
-  ) {
-    dialogueMessages.push({
-      id: `pm-q-${pmOutcome.id}`,
-      sender: 'agent',
-      senderLabel: 'PM 代理',
-      timeIso: pmOutcome.committed_at ?? task.updated_at ?? '',
-      text: pmOutcome.body.questions.map((q) => String(q)).join('\n'),
-    })
-  }
-  for (const ev of events) {
-    if (ev.type === 'HumanDecision') {
-      const p = ev.payload ?? {}
-      dialogueMessages.push({
-        id: `hd-${ev.seq}`,
-        sender: 'human',
-        senderLabel: '我',
-        timeIso: ev.occurred_at,
-        text: `${String(p.decision ?? '裁决')}${p.note ? `：${String(p.note)}` : ''}`,
-      })
-    }
-  }
-
-  let gate: ActiveDecisionGate | null = null
-  if (task.status === 'S-HUMAN_REVIEW') {
-    const nextAttempt = runs.filter((r) => r.stage === 'develop').length + 1
-    const branch = task.work_branch || '工作分支'
-    gate = {
-      kind: 'legacy_review',
-      question: '任务停在人工评审，请选择推进方向：',
-      options: [
-        {
-          id: 'approve',
-          label: '批准（主路径）',
-          consequence: `创建分支 ${branch} 并派发 develop 第 ${nextAttempt} 轮开发。`,
-        },
-        {
-          id: 'rework',
-          label: '要求返工',
-          consequence: '回到方案讨论，RFC 将被重写，再从方案走一遍评审（理由必填）。',
-        },
-        {
-          id: 'reject',
-          label: '驳回（终态 · 不可恢复）',
-          consequence: '任务进入终态 S-REJECTED，不再有后续执行（理由必填）。',
-        },
-      ],
-      cliCommands: [
-        `pnpm keel decide ${task.id} --approve`,
-        `pnpm keel decide ${task.id} --rework --note "<原因>"`,
-      ],
-    }
-  } else if (task.status === 'S-NEED_CLARIFICATION') {
-    gate = {
-      kind: 'legacy_clarify',
-      question:
-        (pmOutcome?.body?.reason ? String(pmOutcome.body.reason) : null) ??
-        'PM 需要你补充需求澄清后才能继续推进（超时将收口为 S-ABANDONED）。',
-      options: [],
-      cliCommands: [`pnpm keel answer ${task.id} --text "<补充说明>"`],
-    }
-  }
-
-  const diffPatches: { label: string; patch: string }[] = []
-  for (const ev of events) {
-    if (ev.type === 'WorkspaceDiffCollected' && typeof ev.payload?.patch === 'string') {
-      diffPatches.push({ label: `Diff #${ev.seq}`, patch: ev.payload.patch })
-    }
-  }
-
-  let totalCost = 0
-  let totalTokens = 0
-  for (const r of runs) {
-    if (r.cost_usd != null) totalCost += Number(r.cost_usd) || 0
-    totalTokens += (Number(r.tokens_in ?? 0) || 0) + (Number(r.tokens_out ?? 0) || 0)
-  }
-
-  const totalRunMs = runs.reduce((acc, r) => {
-    if (!r.started_at || !r.ended_at) return acc
-    const diff = Date.parse(r.ended_at) - Date.parse(r.started_at)
-    return Number.isFinite(diff) && diff > 0 ? acc + diff : acc
-  }, 0)
-
-  const latestTool = [...timeline].reverse().find((t) => t.isToolEvent)
-
-  return {
-    kind: 'task',
-    title,
-    subtitle: task.work_branch ? `分支 ${task.work_branch}` : '旧版任务',
-    statusLabel,
-    statusTone: bannerTone,
-    phaseLabel,
-    attemptLabel,
-    reworkLabel: null,
-    modeLabel,
-    steps,
-    objectiveText:
-      (rfc?.body?.title ? `方案《${String(rfc.body.title)}》` : null) ??
-      feedbacks[0]?.body.slice(0, 140) ??
-      `分支 ${task.work_branch ?? '—'} → ${task.base_branch ?? 'main'}`,
-    timeline,
-    relations: [],
-    prs,
-    diffPatches,
-    artifacts,
-    inspector: {
-      headerTitle: isGate ? '等待你的决定' : '进展与下一步',
-      bannerTone,
-      bannerTitle,
-      currentActionText:
-        gate?.question ??
-        (latestRun
-          ? `第 ${latestRun.attempt} 轮 ${stageDisplayName(latestRun.stage)}（${humanStatusLabel(latestRun.status, meta)}）`
-          : `当前状态：${statusLabel}`),
-      nextStep: isGate
-        ? {
-            kind: 'waiting_human',
-            title: '等待你确认后继续',
-            detail: gate?.question ?? '请在下方选择一个选项后继续。',
-            href: null,
-            linkLabel: null,
-          }
-        : isTerminal
-          ? {
-              kind:
-                task.status === 'S-ABANDONED'
-                  ? 'cancelled'
-                  : task.status === 'S-FAILED' || task.status === 'S-REJECTED'
-                    ? 'failed'
-                    : 'done_no_pr',
-              title: statusLabel,
-              detail: null,
-              href: null,
-              linkLabel: null,
-            }
-          : task.control_mode === 'paused'
-            ? {
-                kind: 'paused',
-                title: '已暂停，等待恢复',
-                detail: '可点上方「恢复」交回 Agent 继续执行。',
-                href: null,
-                linkLabel: null,
-              }
-            : {
-                kind: 'running',
-                title: latestRun
-                  ? `正在执行 ${stageDisplayName(latestRun.stage)}`
-                  : '等待下一步执行',
-                detail: latestRun ? `第 ${latestRun.attempt} 轮执行。` : null,
-                href: null,
-                linkLabel: null,
-              },
-      summaryText:
-        (latestRun?.error_detail ? humanizeStatusPrefix(latestRun.error_detail) : null) ??
-        (rfc?.body?.summary ? String(rfc.body.summary) : null) ??
-        `共 ${runs.length} 轮执行，累计耗时 ${fmtDurationMs(totalRunMs)}。`,
-      candidateCommit: null,
-      latestToolEvent: latestTool?.summary ?? null,
-      latestEventId: latestTool?.id ?? null,
-      workBranch: task.work_branch ?? null,
-      costSummary: `${fmtCost(totalCost)} · ${totalTokens.toLocaleString('zh-CN')} tokens`,
-      dialogueTitle: isGate ? '人工闸门裁决 / 澄清' : '任务上下文与对话',
-      dialogueHint:
-        gate !== null
-          ? '当前任务停在人工闸门，提交后将立即触发状态机转移。'
-          : '任务未处于人工闸门；可使用驾驶控制暂停、接管或交回 Agent。',
-      dialogueMessages,
-      gate,
-      canPause: !isTerminal && task.control_mode === 'auto',
-      canResume: !isTerminal && (task.control_mode === 'paused' || task.control_mode === 'human'),
-      canCancel: false,
-      controlMode: task.control_mode ?? 'auto',
-      logsPayload: data,
-      cliStatusCmd: `pnpm keel status ${task.id}`,
-      cliTimelineCmd: `pnpm run timeline -- ${task.id}`,
     },
   }
 }
@@ -1628,7 +1224,6 @@ export function buildWorkflowFallbackViewModel(
     relations: [],
     prs: [],
     diffPatches: [],
-    artifacts: [],
     inspector: {
       headerTitle: isBad ? '进展与下一步' : '工作流 · 调度状态',
       bannerTone: wfTone,

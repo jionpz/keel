@@ -469,21 +469,6 @@ export async function invalidateNodeEvidence(
   )
 }
 
-export async function findLegacyIssueConflict(repoId: string, issueRef: string): Promise<boolean> {
-  return asRole('keel_control', async (c) => {
-    const row = await c.query(
-      `SELECT 1
-       FROM task t
-       JOIN task_feedback tf ON tf.task_id=t.id
-       JOIN feedback f ON f.id=tf.feedback_id
-       WHERE t.repo_id=$1 AND f.external_ref=$2
-       LIMIT 1`,
-      [repoId, issueRef],
-    )
-    return row.rowCount === 1
-  })
-}
-
 export async function claimIssue(
   c: PoolClient,
   input: {
@@ -494,14 +479,6 @@ export async function claimIssue(
   },
 ): Promise<Result<true>> {
   await lockIssueOwnership(c, input.repo_id, input.issue_ref)
-  const legacy = await c.query(
-    `SELECT 1 FROM task t
-     JOIN task_feedback tf ON tf.task_id=t.id JOIN feedback f ON f.id=tf.feedback_id
-     WHERE t.repo_id=$1 AND f.source='github' AND f.external_ref=$2 LIMIT 1`,
-    [input.repo_id, input.issue_ref],
-  )
-  if (legacy.rowCount === 1)
-    return err(makeError('CONFLICT', `issue 已在 legacy-v01 引擎运行：${input.issue_ref}`))
   try {
     await c.query(
       `INSERT INTO managed_issue_claim(id,repo_id,issue_ref,owner_kind,owner_id)

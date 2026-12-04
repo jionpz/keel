@@ -278,7 +278,7 @@ describe('R5（#248）· Issue 排队/阻塞可见性与原地同步', () => {
   })
 
   it('Poller 扫描与并发排队真实同步 blocker / queued 状态，且下轮不变零刷屏', async () => {
-    const { repoId, remoteUrl } = await seedRepo({ ingressEngine: 'legacy' })
+    const { repoId, remoteUrl } = await seedRepo({ ingressEngine: 'managed' })
     const requests: string[] = []
     let blockerState: 'open' | 'closed' = 'open'
     let commentSeq = 500
@@ -355,14 +355,13 @@ describe('R5（#248）· Issue 排队/阻塞可见性与原地同步', () => {
         issue_label: 'keel',
         issue_dependency_check: 'on',
         issue_writeback: 'comment',
-        ingress_engine: 'legacy',
+        ingress_engine: 'managed',
       }
 
       const stop = createStopToken()
       let round = 0
       const activeReleases: Array<() => void> = []
       const runtime = await buildPollerRuntime({
-        ci: 'passed',
         harness: 'omp',
         now: () => NOW,
         log: () => undefined,
@@ -399,10 +398,11 @@ describe('R5（#248）· Issue 排队/阻塞可见性与原地同步', () => {
               ],
               truncated: false,
             }),
-          taskStatus: async () => undefined,
-          listPrOpenTasks: async () => [],
+          managedPreflight: async () =>
+            ok({ routePackagePath: '/tmp/route.json', scopePaths: ['*'] }),
+          managedWorkflowStatus: async () => undefined,
           listIngestedTasks: async () => [],
-          runIssue: async () => {
+          runManagedIssue: async () => {
             await new Promise<void>((resolve) => {
               activeReleases.push(resolve)
             })

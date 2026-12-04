@@ -1,6 +1,5 @@
 import type {
   ConsoleMeta,
-  LegacyTaskRow,
   ProjectActionGroup,
   ProjectGroup,
   RepoRecord,
@@ -12,13 +11,7 @@ import type {
 import { extractIssueRefNumber, shortId, shortRepo } from './format.js'
 import { humanStatusLabel } from './statusText.js'
 
-const LEGACY_GATE_ACTION_STATUSES = new Set(['S-HUMAN_REVIEW', 'S-NEED_CLARIFICATION'])
-const LEGACY_TERMINAL_STATUSES = new Set(['S-DONE', 'S-FAILED', 'S-ABANDONED', 'S-REJECTED'])
 const MANAGED_TERMINAL_STATUSES = new Set(['DONE', 'ARCHIVED', 'FAILED', 'CANCELLED'])
-
-export function isLegacyGateStatus(status: string): boolean {
-  return LEGACY_GATE_ACTION_STATUSES.has(status)
-}
 
 export function laterTimestamp(
   current: string | null | undefined,
@@ -41,30 +34,8 @@ function ticketShortRef(node: WorkflowNodeSummary, fallbackId: string): string {
   return shortId(fallbackId)
 }
 
-export function workItems(
-  tasks: readonly LegacyTaskRow[],
-  workflows: readonly WorkflowRecord[],
-): WorkItem[] {
+export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
   const out: WorkItem[] = []
-
-  for (const task of tasks) {
-    out.push({
-      id: task.id,
-      item_type: 'task',
-      title: task.title || shortId(task.id),
-      shortRef: `#${shortId(task.id)}`,
-      status: task.status,
-      repo: task.repo || '未关联仓库',
-      repo_id: task.repo_id ?? null,
-      repo_provider: task.repo_provider ?? null,
-      work_branch: task.work_branch ?? null,
-      control_mode: task.control_mode ?? 'auto',
-      run_count: task.run_count ?? null,
-      total_cost_usd: task.total_cost_usd ?? null,
-      updated_at: task.updated_at ?? task.created_at ?? null,
-      raw: task,
-    })
-  }
 
   for (const wf of workflows) {
     const tickets = wf.tickets ?? []
@@ -130,8 +101,7 @@ export function workItems(
 
 const WORK_ITEM_TYPE_RANK: Record<WorkItem['item_type'], number> = {
   ticket: 0,
-  task: 1,
-  workflow: 2,
+  workflow: 1,
 }
 
 export interface WorkItemGroup {
@@ -193,9 +163,6 @@ export function groupWorkItems(items: readonly WorkItem[]): WorkItemGroup[] {
 }
 
 export function recordNeedsHuman(item: WorkItem): boolean {
-  if (item.item_type === 'task') {
-    return isLegacyGateStatus(item.status)
-  }
   if (item.item_type === 'ticket') {
     if (item.decision_status === 'WAITING_HUMAN') return true
     if (item.decision_status === 'PROCESSING' || item.decision_status === 'OPEN') return false
@@ -205,26 +172,7 @@ export function recordNeedsHuman(item: WorkItem): boolean {
   return Number(wf.waiting_human ?? 0) > 0
 }
 
-export function recordKind(item: WorkItem, meta?: ConsoleMeta | null): WorkItemKind {
-  if (item.item_type === 'task') {
-    const st = item.status
-    if (st === 'S-DONE') return 'done'
-    if (st === 'S-FAILED' || st === 'S-REJECTED' || st === 'S-ABANDONED') return 'bad'
-    if (
-      meta?.statuses.stage.includes(st) ||
-      st === 'S-PM_ANALYZING' ||
-      st === 'S-BRAINSTORM' ||
-      st === 'S-RFC_DRAFT' ||
-      st === 'S-DEVELOPING' ||
-      st === 'S-QA' ||
-      st === 'S-REVIEW' ||
-      st === 'S-REVISING'
-    ) {
-      return 'stage'
-    }
-    return 'gate'
-  }
-
+export function recordKind(item: WorkItem, _meta?: ConsoleMeta | null): WorkItemKind {
   if (item.item_type === 'ticket') {
     if (item.decision_status === 'PROCESSING') return 'stage'
     const st = item.status
@@ -250,9 +198,6 @@ export function projectGroupOf(item: WorkItem, meta?: ConsoleMeta | null): Proje
 }
 
 export function statusDisplayLabel(item: WorkItem, meta?: ConsoleMeta | null): string {
-  if (item.item_type === 'task' && item.control_mode === 'paused' && !isTerminalWorkItem(item)) {
-    return '已暂停'
-  }
   return humanStatusLabel(item.status, meta)
 }
 
@@ -261,9 +206,7 @@ export function managedFallbackLabel(status: string): string {
 }
 
 export function isTerminalWorkItem(item: WorkItem): boolean {
-  return item.item_type === 'task'
-    ? LEGACY_TERMINAL_STATUSES.has(item.status)
-    : MANAGED_TERMINAL_STATUSES.has(item.status)
+  return MANAGED_TERMINAL_STATUSES.has(item.status)
 }
 
 export function groupByRepo(
@@ -282,7 +225,6 @@ export function groupByRepo(
       items: WorkItem[]
       counts: { all: number; stage: number; gate: number; done: number; bad: number }
       needsYou: number
-      legacyRuns: number
       workflowRuns: Map<string, number | null>
       workflowNodes: Map<string, number>
       totalCostUsd: number
@@ -304,7 +246,6 @@ export function groupByRepo(
       items: [] as WorkItem[],
       counts: { all: 0, stage: 0, gate: 0, done: 0, bad: 0 },
       needsYou: 0,
-      legacyRuns: 0,
       workflowRuns: new Map<string, number | null>(),
       workflowNodes: new Map<string, number>(),
       totalCostUsd: 0,
@@ -339,10 +280,7 @@ export function groupByRepo(
     if (recordNeedsHuman(item)) proj.needsYou += 1
     proj.lastUpdated = laterTimestamp(proj.lastUpdated, item.updated_at)
 
-    if (item.item_type === 'task') {
-      proj.legacyRuns += Number(item.run_count ?? 0)
-      proj.totalCostUsd += Number(item.total_cost_usd ?? 0) || 0
-    } else if (item.workflow_id) {
+    if (item.workflow_id) {
       const wf = workflowById.get(item.workflow_id)
       if (wf) {
         if (!proj.workflowNodes.has(wf.id)) {
@@ -375,7 +313,7 @@ export function groupByRepo(
       items: p.items,
       counts: p.counts,
       needsYou: p.needsYou,
-      runs: p.legacyRuns + wfRunSum,
+      runs: wfRunSum,
       nodes: nodeSum,
       unknownRuns,
       totalCostUsd: p.totalCostUsd,

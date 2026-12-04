@@ -1,310 +1,273 @@
 /**
- * C4：代码转移表 ⟷ 文档转移表一致性检查。
- * Task：id / from / event 集合 / to / guardText；控制表：C-001、C-003～C-006。
- * C-002 由预算熔断独立实现。Run 级没有共享转移表，不在此范围。
- * 只用双向比对，不从文档生成代码；空表、坏行、重复 ID 和缺行均失败。
+ * C4：managed 状态集合与转移表 ⟷ `docs/managed-state-machine.md` 双向一致性检查。
+ *
+ * 比对范围（与 `src/control/managed/state-machine.ts` 1-to-1 对齐）：
+ *   1. Workflow 状态集（`MANAGED_WORKFLOW_STATUSES`）
+ *   2. Ticket 状态集（`MANAGED_TICKET_STATUSES`）
+ *   3. Workflow 转移表（`MW-001`..`MW-020`：`id / from / trigger / to / guardText`）
+ *   4. Ticket 转移表（`MT-001`..`MT-030`：`id / from / trigger / to / guardText`）
+ *
+ * 只做双向比对，不从文档生成代码；空表、坏行、重复 ID 与缺行均失败。
  */
 
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { CONTROL_TRANSITIONS } from '../src/control/transition/control-mode.js'
-import { TASK_TRANSITIONS } from '../src/control/transition/table.js'
-import type { TransitionRule } from '../src/control/transition/types.js'
+import {
+  MANAGED_TICKET_STATUSES,
+  MANAGED_TICKET_TRANSITIONS,
+  MANAGED_WORKFLOW_STATUSES,
+  MANAGED_WORKFLOW_TRANSITIONS,
+  type ManagedTicketTransitionRule,
+  type ManagedWorkflowTransitionRule,
+} from '../src/control/managed/state-machine.js'
 
-const DEFAULT_DOC = 'docs/04-state-machine.md'
+const DEFAULT_DOC = 'docs/managed-state-machine.md'
 const ESCAPED_PIPE = '\u0000'
-const TASK_ROW = /^\s*\|?\s*`?T-[^|`]*`?\s*\|/
-const CONTROL_ROW = /^\s*\|?\s*`?C-[^|`]*`?\s*\|/
-const TASK_ID = /^T-\d{3}[a-z]?$/
-const CONTROL_ID = /^C-\d{3}$/
-const TASK_FIELDS = ['id', 'from', 'event', 'guard', 'to', 'side-effect']
-const CONTROL_FIELDS = ['id', 'from', 'event', 'to', 'side-effect']
+const MW_ROW = /^\s*\|?\s*`?MW-[^|`]*`?\s*\|/
+const MT_ROW = /^\s*\|?\s*`?MT-[^|`]*`?\s*\|/
+const MW_ID = /^MW-\d{3}$/
+const MT_ID = /^MT-\d{3}$/
 
-type ProblemSource = 'task-doc' | 'control-doc' | 'task-code' | 'control-code'
-type TaskRule = Pick<TransitionRule, 'id' | 'from' | 'on' | 'guardText' | 'to'>
-type ControlRule = (typeof CONTROL_TRANSITIONS)[number]
-type RawRow = { id: string; line: number; cells: string[]; offset: number }
-type Parsed<T> = { rows: T[]; problems: TransitionDocProblem[] }
+type ProblemSource = 'workflow-doc' | 'workflow-code' | 'ticket-doc' | 'ticket-code'
 
-export type TransitionDocProblem = { source: ProblemSource; line: number | null; message: string }
-type Count = 'taskDocCount' | 'taskCodeCount' | 'controlDocCount' | 'controlCodeCount'
-export type TransitionCheckReport = Readonly<Record<Count, number>> & {
-  problems: readonly TransitionDocProblem[]
+export interface TransitionDocProblem {
+  readonly source: ProblemSource
+  readonly line: number | null
+  readonly message: string
+}
+
+export interface TransitionCheckReport {
+  readonly workflowDocCount: number
+  readonly workflowCodeCount: number
+  readonly ticketDocCount: number
+  readonly ticketCodeCount: number
+  readonly problems: readonly TransitionDocProblem[]
+}
+
+interface ParsedRule {
+  readonly id: string
+  readonly line: number
+  readonly from: string
+  readonly trigger: string
+  readonly to: string
+  readonly guardText: string
 }
 
 const stripCode = (value: string): string => value.replace(/`/g, '').trim()
-const eventSet = (types: readonly string[]): string => `{${[...new Set(types)].sort().join(', ')}}`
-const fail = (
-  problems: TransitionDocProblem[],
-  source: ProblemSource,
-  line: number | null,
-  message: string,
-): number => problems.push({ source, line, message })
 
 function splitRow(line: string): string[] {
   return line
     .replace(/\\\|/g, ESCAPED_PIPE)
     .split('|')
     .map((cell) => cell.replaceAll(ESCAPED_PIPE, '\\|').trim())
+    .filter((_, idx, arr) => !((idx === 0 || idx === arr.length - 1) && arr[idx]?.trim() === ''))
 }
 
-function normalizeFrom(value: string): string {
-  const text = stripCode(value)
-  if (text === '∅') return 'NULL'
-  if (text.includes('任一阶段态')) return 'ANY_STAGE'
-  if (text.includes('任一非终态')) return 'ANY_NON_TERMINAL'
-  return text.match(/S-[A-Z_]+/)?.[0] ?? text
-}
-
-function normalizeTo(value: string): string {
-  const text = stripCode(value)
-  if (text.includes('⟲') || text.includes('同状态')) return 'SELF'
-  return text.match(/S-[A-Z_]+/)?.[0] ?? text
-}
-
-const normalizeGuard = (value: string | undefined): string | null => {
-  const text = stripCode(value ?? '')
-  return text === '' || text === '—' || text === '——' ? null : text
-}
-
-function eventTypes(value: string, line: number, problems: TransitionDocProblem[]): string[] {
-  const parts = stripCode(value)
-    .split(/\s*\\\|\s*/)
-    .map((part) => part.trim())
-    .filter(Boolean)
-  const types = parts
-    .map((part) => {
-      const type = part.match(/^([A-Z][A-Za-z0-9]*)(?:\s*\([^()]*\))?$/)?.[1]
-      if (type === undefined) fail(problems, 'task-doc', line, `event 片段格式无效：${part}`)
-      return type
-    })
-    .filter((type): type is string => type !== undefined)
-  if (new Set(types).size !== types.length) {
-    fail(problems, 'task-doc', line, 'event 单元格含重复类型')
-  }
-  return [...new Set(types)].sort()
-}
-
-function duplicateIds(
-  rows: readonly { id: string; line?: number | null }[],
-  source: ProblemSource,
-  problems: TransitionDocProblem[],
-): void {
-  const seen = new Map<string, number>()
-  for (const row of rows) {
-    const count = seen.get(row.id) ?? 0
-    if (count === 1) fail(problems, source, row.line ?? null, `重复 ID：${row.id}`)
-    seen.set(row.id, count + 1)
-  }
-}
-
-/** Task / Control 共用行定位、表格边界、字段、重复 ID 与空表校验。 */
-function parseRows<T extends { id: string; line: number }>(
-  text: string,
-  source: 'task-doc' | 'control-doc',
-  label: string,
-  pattern: RegExp,
+function parseTable(
+  documentText: string,
+  rowPattern: RegExp,
   idPattern: RegExp,
-  fields: readonly string[],
-  optional: readonly number[],
-  emptyMessage: string,
-  map: (row: RawRow, problems: TransitionDocProblem[]) => T,
-): Parsed<T> {
-  const rows: T[] = []
+  source: ProblemSource,
+): { rows: ParsedRule[]; problems: TransitionDocProblem[] } {
+  const rows: ParsedRule[] = []
   const problems: TransitionDocProblem[] = []
-  for (const [index, raw] of text.split('\n').entries()) {
-    if (!pattern.test(raw)) continue
-    const line = index + 1
-    const cells = splitRow(raw)
-    const leading = /^\s*\|/.test(raw)
-    const trailing = /\|\s*$/.test(raw)
-    const offset = leading ? 1 : 0
-    if (!leading || !trailing || cells.length !== fields.length + 2) {
-      fail(problems, source, line, `${label}转移行列数错误或边界损坏`)
-    }
-    const id = stripCode(cells[offset] ?? '')
-    if (!idPattern.test(id)) {
-      fail(problems, source, line, `${label}转移 ID 格式无效：${id || '（空）'}`)
+  const seen = new Set<string>()
+  const lines = documentText.split(/\r?\n/)
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i] ?? ''
+    if (!rowPattern.test(rawLine)) continue
+    const lineNo = i + 1
+    const cells = splitRow(rawLine)
+    if (cells.length < 5) {
+      problems.push({ source, line: lineNo, message: `行格式不完整，期望 5 列：${rawLine.trim()}` })
       continue
     }
-    const empty = fields.some(
-      (_, index) => !optional.includes(index) && (cells[offset + index] ?? '').trim() === '',
-    )
-    if (empty) fail(problems, source, line, `${id} 含空字段`)
-    rows.push(map({ id, line, cells, offset }, problems))
+    const id = stripCode(cells[0] ?? '')
+    const from = stripCode(cells[1] ?? '')
+    const trigger = stripCode(cells[2] ?? '')
+    const to = stripCode(cells[3] ?? '')
+    const guardText = stripCode(cells[4] ?? '')
+
+    if (!idPattern.test(id)) {
+      problems.push({ source, line: lineNo, message: `非法转移 ID：${id}` })
+      continue
+    }
+    if (seen.has(id)) {
+      problems.push({ source, line: lineNo, message: `文档存在重复转移 ID：${id}` })
+      continue
+    }
+    seen.add(id)
+    rows.push({ id, line: lineNo, from, trigger, to, guardText })
   }
-  duplicateIds(rows, source, problems)
-  if (rows.length === 0) fail(problems, source, null, emptyMessage)
   return { rows, problems }
 }
 
-export function parseTaskTransitions(text: string) {
-  return parseRows(
-    text,
-    'task-doc',
-    'Task ',
-    TASK_ROW,
-    TASK_ID,
-    TASK_FIELDS,
-    [3],
-    'Task 表解析到 0 条转移 —— 拒绝以“无差异”通过',
-    (row, problems) => {
-      const [, from, event, guard, to] = row.cells.slice(row.offset)
-      return {
-        id: row.id,
-        line: row.line,
-        from: normalizeFrom(from ?? ''),
-        eventTypes: event ? eventTypes(event, row.line, problems) : [],
-        to: normalizeTo(to ?? ''),
-        guardText: normalizeGuard(guard),
-      }
-    },
-  )
+function parseStatusSetFromHostTable(
+  documentText: string,
+  hostName: string,
+  source: ProblemSource,
+): { statuses: string[]; problems: TransitionDocProblem[] } {
+  const problems: TransitionDocProblem[] = []
+  const escaped = hostName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const rowRe = new RegExp(`^\\s*\\|\\s*\`?${escaped}\`?\\s*\\|`)
+  const lines = documentText.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? ''
+    if (!rowRe.test(line)) continue
+    const cells = splitRow(line)
+    const rawList = cells[1] ?? ''
+    const statuses = [...rawList.matchAll(/`([A-Z][A-Z0-9_]*)`/g)].map((m) => m[1] ?? '')
+    if (statuses.length === 0) {
+      problems.push({ source, line: i + 1, message: `${hostName} 状态清单为空` })
+    }
+    return { statuses, problems }
+  }
+  problems.push({ source, line: null, message: `缺少 ${hostName} 状态集合表行` })
+  return { statuses: [], problems }
 }
 
-export function parseControlTransitions(text: string) {
-  return parseRows(
-    text,
-    'control-doc',
-    '控制模式',
-    CONTROL_ROW,
-    CONTROL_ID,
-    CONTROL_FIELDS,
-    [],
-    '控制模式表解析到 0 条转移 —— 拒绝以“无差异”通过',
-    (row) => {
-      const [, from, event, to] = row.cells.slice(row.offset)
-      return {
-        id: row.id,
-        line: row.line,
-        from: stripCode(from ?? ''),
-        event: stripCode(event ?? ''),
-        to: stripCode(to ?? ''),
-      }
-    },
-  )
-}
-
-function compareRows<D extends { id: string; line: number }, C extends { id: string }>(
-  docRows: readonly D[],
-  codeRows: readonly C[],
-  docValues: (row: D) => readonly (string | null)[],
-  codeValues: (rule: C) => readonly (string | null)[],
-  docSource: 'task-doc' | 'control-doc',
-  codeSource: 'task-code' | 'control-code',
-  codeLabel: string,
-  fields: readonly string[],
+function compareStatusSets(
+  label: string,
+  docStatuses: readonly string[],
+  codeStatuses: readonly string[],
+  docSource: ProblemSource,
+  codeSource: ProblemSource,
 ): TransitionDocProblem[] {
   const problems: TransitionDocProblem[] = []
-  duplicateIds(codeRows, codeSource, problems)
-  const doc = new Map(docRows.map((row) => [row.id, row]))
-  const code = new Map(codeRows.map((row) => [row.id, row]))
-  for (const [id, row] of doc) {
-    const rule = code.get(id)
-    if (rule === undefined) {
-      fail(problems, docSource, row.line, `${id} 文档里有，${codeLabel}里没有`)
-      continue
+  const docSet = new Set(docStatuses)
+  const codeSet = new Set(codeStatuses)
+  for (const s of codeSet) {
+    if (!docSet.has(s)) {
+      problems.push({ source: docSource, line: null, message: `${label} 文档缺少状态 ${s}` })
     }
-    const actual = docValues(row)
-    const expected = codeValues(rule)
-    fields.forEach((name, index) => {
-      if (actual[index] !== expected[index]) {
-        fail(
-          problems,
-          docSource,
-          row.line,
-          `${id} ${name} 不一致：${actual[index] ?? '-'} ≠ ${expected[index] ?? '-'}`,
-        )
-      }
-    })
   }
-  for (const id of code.keys()) {
-    if (!doc.has(id)) fail(problems, codeSource, null, `${id} ${codeLabel}里有，文档里没有`)
+  for (const s of docSet) {
+    if (!codeSet.has(s)) {
+      problems.push({ source: codeSource, line: null, message: `${label} 代码缺少状态 ${s}` })
+    }
   }
   return problems
 }
 
-function compareTaskTransitions(
-  docRows: ReturnType<typeof parseTaskTransitions>['rows'],
-  codeRules: readonly TaskRule[],
-): TransitionDocProblem[] {
-  return compareRows(
-    docRows,
-    codeRules,
-    (row) => [row.from, eventSet(row.eventTypes), row.to, row.guardText],
-    (rule) => [rule.from ?? 'NULL', eventSet(rule.on), rule.to, normalizeGuard(rule.guardText)],
-    'task-doc',
-    'task-code',
-    '代码',
-    ['from', 'event', 'to', 'guardText'],
-  )
-}
-
-function compareControlTransitions(
-  docRows: ReturnType<typeof parseControlTransitions>['rows'],
-  codeRules: readonly ControlRule[],
+function compareTransitions(
+  label: string,
+  docRows: readonly ParsedRule[],
+  codeRules: readonly (ManagedWorkflowTransitionRule | ManagedTicketTransitionRule)[],
+  docSource: ProblemSource,
+  codeSource: ProblemSource,
 ): TransitionDocProblem[] {
   const problems: TransitionDocProblem[] = []
-  const budget = docRows.find((row) => row.id === 'C-002')
-  if (budget === undefined) {
-    fail(problems, 'control-doc', null, 'C-002 预算熔断行缺失')
-  } else if (`${budget.from}/${budget.event}/${budget.to}` !== 'auto/BudgetExceeded/paused') {
-    fail(problems, 'control-doc', budget.line, 'C-002 预算契约不一致')
+  if (docRows.length === 0) {
+    problems.push({ source: docSource, line: null, message: `${label} 文档转移表为空` })
+    return problems
   }
-  if (codeRules.some((rule) => rule.id === 'C-002')) {
-    fail(problems, 'control-code', null, 'CONTROL_TRANSITIONS 不得包含 C-002')
+  if (codeRules.length === 0) {
+    problems.push({ source: codeSource, line: null, message: `${label} 代码转移表为空` })
+    return problems
   }
-  return [
-    ...problems,
-    ...compareRows(
-      docRows.filter((row) => row.id !== 'C-002'),
-      codeRules.filter((rule) => rule.id !== 'C-002'),
-      (row) => [row.from, row.event, row.to],
-      (rule) => [rule.from, rule.event, rule.to],
-      'control-doc',
-      'control-code',
-      '共享控制转移表',
-      ['from', 'event', 'to'],
-    ),
-  ]
+
+  const docById = new Map(docRows.map((r) => [r.id, r]))
+  const codeById = new Map<string, ManagedWorkflowTransitionRule | ManagedTicketTransitionRule>()
+  for (const rule of codeRules) {
+    if (codeById.has(rule.id)) {
+      problems.push({
+        source: codeSource,
+        line: null,
+        message: `${label} 代码存在重复 ID：${rule.id}`,
+      })
+    }
+    codeById.set(rule.id, rule)
+  }
+
+  for (const docRow of docRows) {
+    const codeRule = codeById.get(docRow.id)
+    if (codeRule === undefined) {
+      problems.push({
+        source: codeSource,
+        line: docRow.line,
+        message: `${label} 文档声明了 ${docRow.id}，但代码转移表缺失`,
+      })
+      continue
+    }
+    const codeGuard = codeRule.guardText ?? ''
+    if (
+      docRow.from !== codeRule.from ||
+      docRow.trigger !== codeRule.trigger ||
+      docRow.to !== codeRule.to ||
+      docRow.guardText !== codeGuard
+    ) {
+      problems.push({
+        source: docSource,
+        line: docRow.line,
+        message:
+          `${label} ${docRow.id} 不一致：` +
+          `文档=[${docRow.from} / ${docRow.trigger} / ${docRow.to} / ${docRow.guardText}] vs ` +
+          `代码=[${codeRule.from} / ${codeRule.trigger} / ${codeRule.to} / ${codeGuard}]`,
+      })
+    }
+  }
+
+  for (const codeRule of codeRules) {
+    if (!docById.has(codeRule.id)) {
+      problems.push({
+        source: docSource,
+        line: null,
+        message: `${label} 代码定义了 ${codeRule.id}，但文档转移表缺失`,
+      })
+    }
+  }
+
+  return problems
 }
 
-export function checkTransitionDocs(
-  documentText: string,
-  taskRules: readonly TaskRule[] = TASK_TRANSITIONS,
-  controlRules: readonly ControlRule[] = CONTROL_TRANSITIONS,
-): TransitionCheckReport {
-  const task = parseTaskTransitions(documentText)
-  const control = parseControlTransitions(documentText)
+export function checkManagedTransitionDocs(documentText: string): TransitionCheckReport {
+  const wfTable = parseTable(documentText, MW_ROW, MW_ID, 'workflow-doc')
+  const tkTable = parseTable(documentText, MT_ROW, MT_ID, 'ticket-doc')
+  const wfStatuses = parseStatusSetFromHostTable(documentText, 'managed_workflow', 'workflow-doc')
+  const tkStatuses = parseStatusSetFromHostTable(documentText, 'managed_ticket_task', 'ticket-doc')
+
   return {
-    taskDocCount: task.rows.length,
-    taskCodeCount: taskRules.length,
-    controlDocCount: control.rows.length,
-    controlCodeCount: controlRules.length,
+    workflowDocCount: wfTable.rows.length,
+    workflowCodeCount: MANAGED_WORKFLOW_TRANSITIONS.length,
+    ticketDocCount: tkTable.rows.length,
+    ticketCodeCount: MANAGED_TICKET_TRANSITIONS.length,
     problems: [
-      ...task.problems,
-      ...control.problems,
-      ...compareTaskTransitions(task.rows, taskRules),
-      ...compareControlTransitions(control.rows, controlRules),
+      ...wfStatuses.problems,
+      ...tkStatuses.problems,
+      ...compareStatusSets(
+        'Workflow',
+        wfStatuses.statuses,
+        MANAGED_WORKFLOW_STATUSES,
+        'workflow-doc',
+        'workflow-code',
+      ),
+      ...compareStatusSets(
+        'Ticket',
+        tkStatuses.statuses,
+        MANAGED_TICKET_STATUSES,
+        'ticket-doc',
+        'ticket-code',
+      ),
+      ...wfTable.problems,
+      ...tkTable.problems,
+      ...compareTransitions(
+        'Workflow',
+        wfTable.rows,
+        MANAGED_WORKFLOW_TRANSITIONS,
+        'workflow-doc',
+        'workflow-code',
+      ),
+      ...compareTransitions(
+        'Ticket',
+        tkTable.rows,
+        MANAGED_TICKET_TRANSITIONS,
+        'ticket-doc',
+        'ticket-code',
+      ),
     ],
   }
-}
-
-function printProblems(problems: readonly TransitionDocProblem[], docPath: string): void {
-  const details = problems
-    .map(
-      ({ source, line, message }) =>
-        `  ${line === null ? source : `${source}:${line}`}  ${message}`,
-    )
-    .join('\n')
-  console.error(
-    `✗ C4 转移表比对失败（${problems.length} 项，文档 ${docPath}）\n${details}\n\n` +
-      `改动任一侧后，另一侧必须同步：\n  ${docPath} §2 / §3.1\n` +
-      '  Task：src/control/transition/table.ts\n' +
-      '  控制：src/control/transition/control-mode.ts；C-002：src/control/budget/fuse.ts\n' +
-      '  Run 级转移没有共享纯转移表，本检查不作声明。',
-  )
 }
 
 function main(docPath: string): void {
@@ -318,16 +281,25 @@ function main(docPath: string): void {
     process.exitCode = 1
     return
   }
-  const report = checkTransitionDocs(text)
+  const report = checkManagedTransitionDocs(text)
   if (report.problems.length > 0) {
-    printProblems(report.problems, docPath)
+    const details = report.problems
+      .map(
+        ({ source, line, message }) =>
+          `  ${line === null ? source : `${source}:${line}`}  ${message}`,
+      )
+      .join('\n')
+    console.error(
+      `✗ C4 managed 转移表比对失败（${report.problems.length} 项，文档 ${docPath}）\n${details}\n\n` +
+        '改动任一侧后，另一侧必须同步：\n' +
+        `  ${docPath}\n` +
+        '  src/control/managed/state-machine.ts',
+    )
     process.exitCode = 1
     return
   }
   console.log(
-    `✓ C4 转移表一致（Task ${report.taskDocCount} 条：id / from / event / to / guardText；` +
-      `控制 ${report.controlCodeCount} 条：id / from / event / to；` +
-      'C-002 单独核对 auto / BudgetExceeded / paused；Run 未覆盖）',
+    `✓ C4 managed 转移表一致（Workflow ${report.workflowDocCount} 条、Ticket ${report.ticketDocCount} 条：id / from / trigger / to / guardText 及状态全集双向同步）`,
   )
 }
 

@@ -1,7 +1,7 @@
 # 01 · 总览
 
-> 当前主路径为 jstack managed，定义源与运行职责见 ADR-0011。
-> 本文中的旧 PM/RFC 闭环仅解释 `legacy-v01`，不定义 managed 的阶段或完成条件。
+> 当前唯一产品路径为 jstack `managed`，定义源与运行职责见 [ADR-0011](./adr/0011-jstack-tianwen-runtime.md) 与 [ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md)。
+> `legacy-v01` 运行时已退役，历史契约归档于 [`archive/04-state-machine-legacy-v01.md`](./archive/04-state-machine-legacy-v01.md)。
 
 ---
 
@@ -20,15 +20,6 @@
 required checks 成功。工作流全部节点 archive 才到 `DONE`，不自动 merge 或部署。
 天问先处理持久决策请求，确定性接纳器依据有效证据和委托决定是否继续或升级人工。
 详细状态与失败路径见 [managed 状态机](./managed-state-machine.md)。
-
-以下是保留旧任务和审计的 `legacy-v01` 闭环：
-
-```
-用户反馈 → PM 判断 → Brainstorm → RFC → 开发 → QA → Review → PR → CI → 完成
-```
-
-其中推理阶段由 Harness 会话执行；驾驶权控制与接管交还属于旧 Task 的独立维度。
-managed 使用 ticket 控制代次、租约与 DecisionRequest，不复用旧 `control_mode`。
 
 Keel **不是**"又一个 Claude Code" —— 它在编排层之上，把 Claude Code 这类工具当作可替换的执行层。
 

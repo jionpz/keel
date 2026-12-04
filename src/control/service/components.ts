@@ -1,4 +1,4 @@
-/** JT-06 内置服务角色：决策、执行、摘要、巡检、outbox 与 checks。 */
+/** JT-06 内置服务角色：决策、执行、摘要、outbox 与 checks。 */
 
 import type { KeelError, Result } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
@@ -6,8 +6,6 @@ import type { ManagedInference } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
 import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/review-config.js'
-import type { WorkerDeps } from '../../timer/worker.js'
-import { drainAllDueTimers } from '../../timer/worker.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import {
   type ManagedActionGatewayDeps,
@@ -273,47 +271,6 @@ export function createMemoryComponent(
           publish_rejected: publishRejected,
           ...(created.length === 0 ? {} : { draft_ids: created }),
           ...(published.length === 0 ? {} : { published_ids: published }),
-        },
-      }
-    },
-  }
-}
-
-/**
- * 巡检组件复用 timer-worker 的 drain 与 progress 模式下的孤儿巡检。
- * 它不接管 legacy task 状态机的决策，只收割已到期 timer/停滞 run。
- */
-export function createMaintenanceComponent(options: {
-  readonly workerDeps: WorkerDeps
-  readonly intervalMs?: number
-}): ServiceComponent {
-  return {
-    name: 'maintenance',
-    intervalMs: options.intervalMs ?? 5_000,
-    async tick(_context): Promise<ServiceTickResult> {
-      const stats = await drainAllDueTimers(options.workerDeps)
-      // progress 模式下 drainAllDueTimers 已经执行巡检；这里不能再跑一次，
-      // 否则同一轮会重复收割并放大日志与竞争。
-      const patrol = stats.patrol
-      const worked =
-        stats.clarificationFired +
-          stats.humanReviewFired +
-          stats.humanReviewArmed +
-          stats.runTimeout +
-          patrol.reaped +
-          patrol.orphansKilled >
-        0
-      if (patrol.error !== null) throw new Error(patrol.error)
-      return {
-        worked,
-        checkpoint: {
-          phase: 'maintenance',
-          clarification_fired: stats.clarificationFired,
-          human_review_fired: stats.humanReviewFired,
-          human_review_armed: stats.humanReviewArmed,
-          run_timeout: stats.runTimeout,
-          patrol_reaped: patrol.reaped,
-          patrol_orphans_killed: patrol.orphansKilled,
         },
       }
     },

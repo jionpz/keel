@@ -57,7 +57,7 @@ export function periodCardTitle(
   period: OverviewPeriod,
 ): string {
   const label = overviewPeriodLabel(period)
-  if (metric === 'runs') return `${label}旧版任务执行轮次`
+  if (metric === 'runs') return `${label}阶段执行轮次`
   if (metric === 'success') return `${label}成功 / 失败`
   if (metric === 'done') return `${label}完成任务`
   return `${label}成本`

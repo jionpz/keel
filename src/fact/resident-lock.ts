@@ -11,13 +11,13 @@
  * 锁的存活期就不受进程控制；池化连接还可能被 `pool.end()` 提前收掉。
  *
  * classid 固定为 ASCII `KEEL`（0x4b45454c），objid 按角色区分，
- * 于是 poller 与 timer-worker 各自一个命名空间，可以同时运行。
+ * poller 与 keel-service 各自一个命名空间。
  */
 
 import { Client } from 'pg'
 import { connectionString } from './db.js'
 
-export type ResidentRole = 'poller' | 'timer-worker' | 'keel-service'
+export type ResidentRole = 'poller' | 'keel-service'
 
 /** advisory lock 的 classid：ASCII "KEEL" */
 export const RESIDENT_LOCK_CLASS_ID = 0x4b45454c
@@ -25,7 +25,6 @@ export const RESIDENT_LOCK_CLASS_ID = 0x4b45454c
 /** 每个常驻角色一个 objid —— 不同的锁互不阻塞 */
 export const RESIDENT_LOCK_OBJ_IDS = {
   poller: 1,
-  'timer-worker': 2,
   'keel-service': 3,
 } as const satisfies Record<ResidentRole, number>
 
