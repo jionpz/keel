@@ -10,6 +10,7 @@ import type {
 } from '../types.js'
 import { extractIssueRefNumber, shortId, shortRepo } from './format.js'
 import { humanStatusLabel } from './statusText.js'
+import { workflowDisplayTitle } from './workflowRequest.js'
 
 const MANAGED_TERMINAL_STATUSES = new Set(['DONE', 'ARCHIVED', 'FAILED', 'CANCELLED'])
 
@@ -43,7 +44,7 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
       out.push({
         id: wf.id,
         item_type: 'workflow',
-        title: wf.request || `工作流 ${shortId(wf.id)}`,
+        title: workflowDisplayTitle(wf.request, `工作流 ${shortId(wf.id)}`),
         shortRef: extractIssueRefNumber(wf.external_issue) ?? `WF-${shortId(wf.id)}`,
         status: wf.status,
         repo: wf.repo || '未关联仓库',
@@ -64,7 +65,9 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
       out.push({
         id,
         item_type: 'ticket',
-        title: node.ticket_title || node.ticket_id || node.node_key || '未命名 Ticket',
+        title: node.ticket_title
+          ? workflowDisplayTitle(node.ticket_title, node.ticket_title)
+          : node.ticket_id || node.node_key || '未命名 Ticket',
         shortRef: ticketShortRef(node, id),
         status: effectiveStatus,
         repo: wf.repo || '未关联仓库',

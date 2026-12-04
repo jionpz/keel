@@ -1,4 +1,4 @@
-import { BranchesOutlined } from '@ant-design/icons'
+import { BranchesOutlined, ExportOutlined } from '@ant-design/icons'
 import {
   Alert,
   Button,
@@ -16,6 +16,7 @@ import type { ConsoleMeta, WorkflowDetailResponse, WorkflowRecord } from '../typ
 import { extractIssueRefNumber, fmtTime, shortId, shortSha } from '../utils/format.js'
 import type { StageReceipt } from '../utils/stageReceipt.js'
 import { antdTagColor, humanStatusLabel, statusToneOf } from '../utils/statusText.js'
+import { parseWorkflowRequest, workflowDisplayTitle } from '../utils/workflowRequest.js'
 import {
   completionTargetLabel,
   dependencyLabels,
@@ -26,6 +27,8 @@ import {
   workflowShortTitle,
   workflowStageLabel,
 } from '../utils/workflowView.js'
+import { Disclosure } from './Disclosure.js'
+import { MarkdownContent } from './MarkdownContent.js'
 
 interface WorkflowViewProps {
   readonly workflows: readonly WorkflowRecord[]
@@ -85,6 +88,7 @@ export function WorkflowView({
   onOpenTicket,
 }: WorkflowViewProps) {
   const wf = detail?.workflow
+  const parsedWf = wf ? parseWorkflowRequest(wf.request, '未命名工作流') : null
   const nodes = detail?.nodes ?? []
   const evidence = detail?.evidence ?? []
   const evidenceSummary = summarizeEvidenceByNode(evidence, nodes)
@@ -120,7 +124,11 @@ export function WorkflowView({
             }}
             options={workflows.map((w) => ({
               value: w.id,
-              label: <span title={w.request ?? ''}>{workflowOptionLabel(w)}</span>,
+              label: (
+                <span title={workflowDisplayTitle(w.request, '未命名工作流')}>
+                  {workflowOptionLabel(w)}
+                </span>
+              ),
             }))}
           />
         </div>
@@ -146,7 +154,7 @@ export function WorkflowView({
             <Card
               size="small"
               title={
-                <Tooltip title={wf.request ?? ''}>
+                <Tooltip title={parsedWf?.title ?? ''}>
                   <span>
                     工作流 {workflowIssueRef(wf)} · {workflowShortTitle(wf.request, 40)}
                   </span>
@@ -174,7 +182,25 @@ export function WorkflowView({
                 <span>
                   最近更新：<span>{fmtTime(wf.updated_at ?? wf.activity_at)}</span>
                 </span>
+                {parsedWf?.sourceUrl ? (
+                  <span>
+                    原 Issue：
+                    <a
+                      href={parsedWf.sourceUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="keel-issue-source-link"
+                    >
+                      查看原 Issue <ExportOutlined />
+                    </a>
+                  </span>
+                ) : null}
               </Space>
+              {parsedWf?.body ? (
+                <Disclosure className="keel-issue-body-disclosure" summary="查看 Issue / 需求内容">
+                  <MarkdownContent content={parsedWf.body} />
+                </Disclosure>
+              ) : null}
             </Card>
 
             <Card size="small" title={`依赖图节点 (${nodes.length})`}>
@@ -205,7 +231,8 @@ export function WorkflowView({
                     key: 'ticket',
                     render: (_v, r) => (
                       <div>
-                        <strong>{r.ticket_id}</strong> {r.ticket_title}
+                        <strong>{r.ticket_id}</strong>{' '}
+                        {r.ticket_title ? workflowDisplayTitle(r.ticket_title, r.ticket_title) : ''}
                       </div>
                     ),
                   },

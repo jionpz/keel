@@ -24,6 +24,7 @@ import {
 } from './statusText.js'
 import type { TimelineCheck, TimelineFact, TimelineTechnicalField } from './timelineFacts.js'
 import { enrichTimelineDetails, mergeAttemptStarts } from './timelineFacts.js'
+import { parseWorkflowRequest, workflowDisplayTitle } from './workflowRequest.js'
 
 export interface StepperNode {
   readonly key: string
@@ -336,6 +337,9 @@ export interface WorkspaceDetailModel {
   readonly modeLabel: string | null
   readonly steps: readonly StepperNode[]
   readonly objectiveText: string
+  readonly objectiveMarkdown?: string | null
+  readonly issueBodyMarkdown?: string | null
+  readonly sourceUrl?: string | null
   readonly timeline: readonly TimelineEntry[]
   readonly inspector: InspectorModel
   readonly relations: readonly RelationPill[]
@@ -459,7 +463,8 @@ export function buildTicketViewModel(
   } = data
 
   const ref = extractIssueRefNumber(node?.external_issue ?? null) ?? ticket.ticket_id
-  const title = `${ref} ${ticket.ticket_title}`.trim()
+  const cleanTicketTitle = workflowDisplayTitle(ticket.ticket_title, ticket.ticket_title)
+  const title = `${ref} ${cleanTicketTitle}`.trim()
 
   const stageOrder = ['execute', 'verify', 'review', 'land'] as const
   const curStageIdx = stageOrder.indexOf(ticket.current_stage)
@@ -1094,10 +1099,22 @@ export function buildTicketViewModel(
     }
   }
 
-  const acceptanceText =
-    node?.acceptance && node.acceptance.length > 0
-      ? String(node.acceptance[0])
-      : (node?.workflow_request ?? ticket.ticket_title)
+  const parsedReq = node?.workflow_request
+    ? parseWorkflowRequest(node.workflow_request, cleanTicketTitle)
+    : null
+  const hasAcceptance = Boolean(node?.acceptance && node.acceptance.length > 0)
+  const acceptanceList = node?.acceptance ?? []
+  const acceptanceMarkdown = hasAcceptance
+    ? acceptanceList.length === 1
+      ? String(acceptanceList[0])
+      : acceptanceList.map((item) => `- ${String(item)}`).join('\n')
+    : null
+  const objectiveText = hasAcceptance
+    ? (acceptanceMarkdown ?? cleanTicketTitle)
+    : (parsedReq?.body ?? cleanTicketTitle)
+  const objectiveMarkdown = hasAcceptance ? acceptanceMarkdown : (parsedReq?.body ?? null)
+  const issueBodyMarkdown = hasAcceptance ? (parsedReq?.body ?? null) : null
+  const sourceUrl = parsedReq?.sourceUrl ?? null
 
   const diffPatches: { label: string; patch: string }[] = []
   for (const st of stages) {
@@ -1123,7 +1140,10 @@ export function buildTicketViewModel(
     reworkLabel,
     modeLabel: null,
     steps,
-    objectiveText: acceptanceText,
+    objectiveText,
+    objectiveMarkdown,
+    issueBodyMarkdown,
+    sourceUrl,
     timeline: groupedTimeline,
     relations,
     prs,
@@ -1164,7 +1184,9 @@ export function buildWorkflowFallbackViewModel(
 ): WorkspaceDetailModel {
   const wf = data.workflow
   const nodes = data.nodes ?? []
-  const title = `${extractIssueRefNumber(wf.external_issue) ?? `WF-${shortId(wf.id)}`} ${wf.request ?? '托管工作流'}`
+  const parsed = parseWorkflowRequest(wf.request, '托管工作流')
+  const ref = extractIssueRefNumber(wf.external_issue) ?? `WF-${shortId(wf.id)}`
+  const title = `${ref} ${parsed.title}`.trim()
 
   const isDone = wf.status === 'DONE' || wf.status === 'ARCHIVED'
   const isBad = wf.status === 'FAILED' || wf.status === 'CANCELLED'
@@ -1219,7 +1241,10 @@ export function buildWorkflowFallbackViewModel(
     reworkLabel: null,
     modeLabel: null,
     steps,
-    objectiveText: wf.request ?? '等待图规划与 Ticket 物化',
+    objectiveText: parsed.body ?? '等待图规划与 Ticket 物化',
+    objectiveMarkdown: parsed.body,
+    issueBodyMarkdown: null,
+    sourceUrl: parsed.sourceUrl,
     timeline,
     relations: [],
     prs: [],
@@ -1262,7 +1287,10 @@ export function buildWorkflowFallbackViewModel(
                 href: null,
                 linkLabel: null,
               },
-      summaryText: wf.request ?? '尚未物化 Ticket 执行节点。',
+      summaryText:
+        nodes.length > 0
+          ? `已规划 ${nodes.length} 个执行节点。`
+          : '尚未物化 Ticket 执行节点，等待路线规划与图提交。',
       candidateCommit: shortSha(wf.baseline_commit),
       latestToolEvent: null,
       latestEventId: null,
