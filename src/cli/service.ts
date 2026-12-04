@@ -128,13 +128,13 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
 
 说明:
   ingress 按仓库 ingress_engine（legacy | managed）分派 open issue：managed 仓库自动基于
-  remote_mirror 基线创建 workflow 并由本服务持续推进至 PR_READY，含关闭对账与 PR 未合并重驱动；
+  remote_mirror 基线创建 workflow 并由本服务持续推进至 PR_READY 或受控自动合并（merged），含关闭对账与 PR 未合并重驱动；
   --no-ingress 时仅推进已持久化工作。
   outbox 同步投递 issue_delivery 中的 GitHub 评论回写（同时覆盖 legacy 与 managed）。
-  KEEL_JSTACK_ROUTE_PACKAGE 为 managed 仓库提供全局 pr_ready route 包路径回退。
+  KEEL_JSTACK_ROUTE_PACKAGE 为 managed 仓库提供全局 pr_ready/merged route 包路径回退。
   KEEL_MANAGED_HARNESS_ROUTING_FILE 提供 managed 阶段路由；缺省读取 KEEL_HARNESS。
   KEEL_MODEL_PROFILES_FILE / KEEL_MODEL_PROFILE 提供部署方模型路由；项目不预设模型。
-  摘要组件只生成 DRAFT，发布/回滚仍需 owner 显式命令。
+  摘要组件生成 DRAFT 后默认通过确定性校验自动发布为 ACTIVE；owner 仍可显式回滚。
   同一数据库只允许一个 serve；启用 ingress 时还会与独立 poller 互斥。`
 
 function buildDefaultComponents(options: {

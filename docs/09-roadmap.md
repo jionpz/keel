@@ -172,4 +172,17 @@
 
 ---
 
+## 6. Zero-Touch Merge 与红线分级自治（#229，2026-12 已交付）
+
+在 jstack managed 工作流主链之上，完成了「非必要不让人介入、红线变更必停人审」的受控自动合并闭环（Parent `#229` / T1–T6）：
+
+- **T1（`#230` / PR `#236`）**：`completion_target = 'merged'`、`MERGING` / `MERGED` 状态、动作契约、红线路径策略与项目记忆增量校验契约（migration `1000000000032`）。
+- **T2（`#231` / PR `#237`）**：独立 `review` 强制门禁、`PR_CHECKS_FAILED` 自动 CI 返工闭环，以及记忆摘要 `memory` 服务组件自动发布（含持久化回滚与 epoch 失效边界）。
+- **T3（`#232` / PR `#238`）**：`merge-controller.ts` 精确匹配 `merge_pr` 委托授权与红线分级降级（`merge_pr.redline` → `WAITING_HUMAN`）。
+- **T5（`#233` / PR `#239`）**：统一状态投影、`merged` 归档与 `comment_and_close` issue 自动关单回写（`close_reason = 'completed'`）。
+- **T4（`#234` / PR `#242`）**：`action-gateway.ts` 受控 `merge_pr`（`squash` / `merge` / `rebase` + 删除远端分支、`branch behind` 自愈重同步、`UNCERTAIN` 幂等对账与状态隔离迁移 `1000000000033`）。
+- **T6（`#235`）**：`keel serve` / `managed-ingress` `completion_target=merged` 接线、4 场景 `serveMain` 端到端集成测试，以及 `jionpz/keel-demo-app` 真实 GitHub 验收闭环。
+
+---
+
 **返回**：[`README.md`](./README.md)

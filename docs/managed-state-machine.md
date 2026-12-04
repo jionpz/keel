@@ -69,7 +69,7 @@ outbox 并撤销 `VALID` permit。详细约束见
 
 | 宿主 | 状态集合 | 边界 |
 |---|---|---|
-| `managed_ticket_task` | `READY`、`RUNNING`、`WAITING_HUMAN`、`WAITING_GATEWAY`、`PAUSED`、`PR_OPENED`、`CHECKING`、`PR_READY`、`PR_CHECKS_FAILED`、`DONE`、`FAILED`、`CANCELLED` | `ticket-runtime.ts` / `ticket-store.ts` 管阶段；control/decision/action/check 模块只写各自职责下的转移 |
+| `managed_ticket_task` | `READY`、`RUNNING`、`WAITING_HUMAN`、`WAITING_GATEWAY`、`PAUSED`、`PR_OPENED`、`CHECKING`、`PR_READY`、`PR_CHECKS_FAILED`、`MERGING`、`MERGED`、`DONE`、`FAILED`、`CANCELLED` | `ticket-runtime.ts` / `ticket-store.ts` 管阶段；control/decision/action/check 模块只写各自职责下的转移 |
 | `managed_ticket_stage` | `RUNNING`、`SUCCEEDED`、`REUSED`、`REWORK`、`FAILED`、`MUST_STOP` | 一行是一次尝试；结束后不可改写；失败产物只供诊断 |
 
 阶段固定为 `execute → verify → review → land`。首次 check 未通过时，`verify` 记录
@@ -146,9 +146,15 @@ archive 要求 ticket 达到其固定目标：`branch_ready` 必须为 `DONE`，
 | `managed_execution_permit` | `VALID`、`CONSUMED`、`REVOKED`、`EXPIRED` | 精确绑定动作、资源、SHA、diff、授权和控制代次；一次性消费 |
 | `managed_check_target` | `PENDING`、`CHECKING`、`READY`、`FAILED` | `check-store.ts` / `check-gateway.ts`；只读外部 checks，不能把缺失/旧 SHA 当成功 |
 
-action 成功只使 ticket 进入 `PR_OPENED`；check gateway 才能推进
-`CHECKING → PR_READY`。执行进程、租约、outbox、PR 和 CI 各有独立状态，不能从其中
-一个推断另一个成功。
+action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check gateway 才能推进 `CHECKING → PR_READY`。
+对于 `completion_target = 'merged'` 的 ticket，`PR_READY` 后由 `merge-controller.ts` 核验以下全部硬门槛，
+通过后入队 `merge_pr` 并经 `PR_READY → MERGING → MERGED → DONE` 完成闭环：
+
+- 当前工作树、`head_sha`、独立 `review` 证据（`open_findings = 0`）与必需检查 `READY` 证据摘要全部一致；
+- 仓库红线分级策略（`repo.protected_paths`、`max_auto_merge_files` 及内建关键路径如 `.github/workflows/**`、`migrations/**`）未命中；命中时自动降级 `WAITING_HUMAN`（`merge_pr.redline`），保留开放 PR 等待人工确认，绝不调用合并接口；
+- `DelegationPolicyVersion` 对 `merge_pr` 声明了精确匹配（非通配符）的 `resource_selectors`、`environments`、`reversibility` 与 `required_checks`；策略撤销或分支 `behind` 会在 `acquireExecutingPermit` / `executeMergeClaim` 阶段重新校验并阻断或同步返工。
+- PR 必需检查红灯（`PR_CHECKS_FAILED`）先由 `check-rework.ts` 在重试与授权预算内自动派发修复返工；执行进程、租约、outbox、PR 与 CI 各有独立状态，不能从其中
+  一个推断另一个成功。
 
 `PR_CHECKS_FAILED` 的检查红灯与观测超时可以请求人工 `DecisionRequest`。若绑定的 PR
 仍开放，且原授权、控制代次、分支、提交和 diff 全部通过复核，可由操作员答复精确

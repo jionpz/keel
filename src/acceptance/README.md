@@ -53,6 +53,7 @@ R-007 的重试仍可能连续三次不合格。
 | `issue-e2e.acceptance.test.ts` | **真实 GitHub Issue** → S-DONE + 通过 CI 的真实 PR,事件流 T-001 起 T-024 终 | 上述两项 + 已登录的 `gh` CLI(创建/关闭验收用 Issue) |
 | `claude-code-e2e.acceptance.test.ts` | 同上闭环，执行层换成 **Claude Code**（`--harness claude`） | 上述 + `claude` CLI + `ANTHROPIC_API_KEY`（`--bare` 不读 OAuth） |
 | `five-run.acceptance.test.ts` | **五连稳定性战役**：5× 同上,闭合 roadmap §4.1 #2 | 同上；整 batch ~15–25min |
+| `zero-touch-merge.acceptance.test.ts` | **Zero-Touch Merge + 红线降级真实闭环**：`serveMain` + `remote_mirror` + 真实 GitHub Issues / PR / Actions `test` / 受控 squash merge / 删分支 / 关单，以及 `.github/workflows/ci.yml` 红线降级 `WAITING_HUMAN`（只测单文件可用 `pnpm exec vitest run --config vitest.acceptance.config.ts src/acceptance/zero-touch-merge.acceptance.test.ts`） | `KEEL_GITHUB_TOKEN`、`KEEL_TEST_REMOTE_REPO`、已登录 `gh` CLI |
 
 早期的 `merge.acceptance.test.ts`（任务 `08-25-merge-acceptance`）与 `v01-criterion-github`
 跑的是同一条昂贵链路，已删除，不再「保留作对照」：它的终态断言更宽松（容忍
