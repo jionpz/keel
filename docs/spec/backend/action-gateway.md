@@ -161,6 +161,17 @@ head/base branch、PR 状态、check 名称、事实源、结论、外部 id 与
 
 required 列表是策略事实。缺失必需检查会在超时后失败，共用的 CI 观察路径保留该独立门禁。
 
+### 6.2 受限自动化机器通道 `/api/v1/automation/*`（R2 / #246）
+
+控制台进程在浏览器 Cookie + 4 道 CSRF 防护路径之外，提供独立的受限自动化控制通道 `/api/v1/automation/*`：
+
+- 通过 `keel managed token-create --repo <uuid> --name <name> --scopes <csv> [--expires-in-hours N]`、`token-list` 与 `token-revoke` 管理按仓库绑定的 `keel_at_...` 令牌；数据库 `managed_automation_token` 仅存储 prefix 与 SHA-256 摘要。
+- 请求只认 `Authorization: Bearer keel_at_...`，彻底忽略控制台会话 Cookie，且拒绝携带浏览器 `Origin` 头的请求；支持的作用域包括 `read_pending`、`decide:approve`、`decide:reject`、`decide:rework`、`submit_evidence`。
+- `GET /api/v1/automation/repos/:repoId/pending-decisions`（`read_pending`）：只读返回该仓库当前处于 `WAITING_HUMAN` 的 PR 决策项（含 PR 链接、`head_sha`、降级理由与命中路径）。
+- `POST /api/v1/automation/repos/:repoId/decisions/:requestId/resolve`（`decide:approve|reject|rework`）：绑定 `head_sha` 与可选 `evidence_id` 后调用 `resolveManagedPrDecision` 执行受控裁决。
+- `POST /api/v1/automation/repos/:repoId/tickets/:taskId/review-evidence`（`submit_evidence`）：校验 `head_sha` / `diff_digest` / `pr_number` 后写入只增不改的 `managed_external_review_evidence`；`verdict = changes` 触发受控返工，`verdict = pass` 可在满足 `repo.elevated_review_passes` 时解除 `merge_pr.elevated_review` 降级等待并重新评估 `merge_pr`，但**绝不能**绕过 `merge_pr.redline`。
+- 所有接受与拒绝访问（包括 `401` / `403` / `409`）均追加写入只增不改 `managed_automation_audit` 表。
+
 ## 7. 凭据
 
 - GitHub API token 只存在于 gateway 进程；复用 `resolveGitHubToken` 的来源优先级。
@@ -187,6 +198,9 @@ pnpm keel managed ticket-cancel <task-uuid> --reason '...'
 pnpm keel managed ticket-resume <task-uuid>
 pnpm keel managed ticket-override <request-uuid> --revision N --option OPTION --reason '...'
 pnpm keel managed ticket-pr-decide <task-uuid> --decision approve|reject|rework --head-sha <40-hex> [--feedback '...'] [--reason '...']
+pnpm keel managed token-create --repo <repo-uuid> --name <name> --scopes read_pending,submit_evidence
+pnpm keel managed token-list --repo <repo-uuid>
+pnpm keel managed token-revoke <token-uuid> --reason '...'
 pnpm keel managed policy-list --project <repo-uuid>
 pnpm keel managed policy-publish <policy.json> --owner <owner> --confirm
 pnpm keel managed policy-revoke <policy-uuid> --owner <owner> --reason '...' --confirm

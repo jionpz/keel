@@ -30,6 +30,7 @@ export interface ResolveManagedPrDecisionInput {
   readonly taskId: string
   readonly decision: ManagedPrDecisionKind
   readonly headSha: string
+  readonly expectedRequestId?: string
   readonly feedback?: string
   readonly reason?: string
   readonly actorId?: string
@@ -383,6 +384,18 @@ export async function resolveManagedPrDecision(
           })
           return err(makeError('CONFLICT', limitMessage))
         }
+      }
+
+      if (
+        input.expectedRequestId !== undefined &&
+        taskRow.pending_decision_id !== input.expectedRequestId
+      ) {
+        return err(
+          makeError(
+            'CONFLICT',
+            `待决请求 ${input.expectedRequestId} 已失效或不再是当前任务的活动决策`,
+          ),
+        )
       }
 
       let targetRequestId = taskRow.pending_decision_id

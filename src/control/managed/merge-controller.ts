@@ -45,6 +45,12 @@ export interface QualifyingElevatedReviewGate {
   readonly openFindings: number
 }
 
+export interface ExternalElevatedReviewPass {
+  readonly id: string
+  readonly reviewerId: string
+  readonly profile: string
+}
+
 export interface QualifyingReviewGate {
   readonly stageId: string
   readonly evidenceDigest: string
@@ -52,6 +58,7 @@ export interface QualifyingReviewGate {
   readonly heterogeneous: boolean
   readonly independentContextId: string | null
   readonly elevatedReviewGate: QualifyingElevatedReviewGate | null
+  readonly externalElevatedReviews: readonly ExternalElevatedReviewPass[]
 }
 
 /**
@@ -133,6 +140,50 @@ export async function findQualifyingReviewStage(
           openFindings: elevatedRaw.open_findings,
         }
       : null
+  const externalRows = (
+    await c.query<{
+      id: string
+      reviewer_id: string
+      profile: string
+      verdict: 'pass' | 'changes'
+      diff_digest: string
+      finding_count: number
+    }>(
+      `SELECT id, reviewer_id, profile, verdict, diff_digest,
+              jsonb_array_length(findings)::int AS finding_count
+       FROM managed_external_review_evidence
+       WHERE task_id=$1 AND head_sha=$2
+       ORDER BY created_at ASC`,
+      [taskId, headSha],
+    )
+  ).rows
+  const latestByReviewer = new Map<
+    string,
+    {
+      id: string
+      reviewer_id: string
+      profile: string
+      verdict: 'pass' | 'changes'
+      diff_digest: string
+      finding_count: number
+    }
+  >()
+  for (const ext of externalRows) {
+    latestByReviewer.set(ext.reviewer_id, ext)
+  }
+  const externalElevatedReviews: ExternalElevatedReviewPass[] = []
+  for (const latest of latestByReviewer.values()) {
+    if (latest.verdict === 'changes') {
+      return err(makeError('STAGE_GATE_FAILED', '外部评审存在未关闭的返工意见，拒绝自动合并'))
+    }
+    if (latest.diff_digest === expectedDiffDigest && latest.finding_count === 0) {
+      externalElevatedReviews.push({
+        id: latest.id,
+        reviewerId: latest.reviewer_id,
+        profile: latest.profile,
+      })
+    }
+  }
   return ok({
     stageId: row.id,
     evidenceDigest: row.evidence_digest,
@@ -141,6 +192,7 @@ export async function findQualifyingReviewStage(
     independentContextId:
       typeof gate?.independent_context_id === 'string' ? gate.independent_context_id : null,
     elevatedReviewGate,
+    externalElevatedReviews,
   })
 }
 
@@ -150,8 +202,47 @@ export function verifyElevatedReviewGate(
   expectedDiffDigest: string,
   repo: Pick<RepoActionBinding, 'elevated_review_profile' | 'elevated_review_passes'>,
   handoff?: unknown,
+  externalElevatedReviews: readonly ExternalElevatedReviewPass[] = [],
 ): Result<null> {
-  if (gate === null) {
+  if (gate !== null) {
+    if (
+      gate.reviewedCommit !== headSha ||
+      gate.diffDigest !== expectedDiffDigest ||
+      gate.openFindings !== 0
+    ) {
+      return err(makeError('STALE_EVIDENCE', '加审证据与当前提交或发现不一致'))
+    }
+  }
+  const internalMatchingPasses =
+    gate !== null &&
+    (repo.elevated_review_profile === null || gate.profile === repo.elevated_review_profile)
+      ? gate.completedPasses
+      : 0
+  const externalMatchingReviewers = new Set(
+    externalElevatedReviews
+      .filter(
+        (entry) =>
+          repo.elevated_review_profile === null || entry.profile === repo.elevated_review_profile,
+      )
+      .map((entry) => entry.reviewerId),
+  )
+  const totalPasses = internalMatchingPasses + externalMatchingReviewers.size
+  if (totalPasses >= repo.elevated_review_passes) {
+    return ok(null)
+  }
+  if (totalPasses === 0) {
+    if (
+      gate !== null &&
+      repo.elevated_review_profile !== null &&
+      gate.profile !== repo.elevated_review_profile
+    ) {
+      return err(
+        makeError(
+          'STALE_EVIDENCE',
+          `加审证据使用的模型配置 ${gate.profile} 与仓库当前要求 ${repo.elevated_review_profile} 不一致`,
+        ),
+      )
+    }
     const unavailable = objectRecord(objectRecord(handoff)?.elevated_review_unavailable)
     const reason =
       unavailable !== null &&
@@ -161,30 +252,12 @@ export function verifyElevatedReviewGate(
         : '缺少与当前提交和加审配置匹配的独立加审证据'
     return err(makeError('STAGE_GATE_FAILED', reason))
   }
-  if (
-    gate.reviewedCommit !== headSha ||
-    gate.diffDigest !== expectedDiffDigest ||
-    gate.openFindings !== 0
-  ) {
-    return err(makeError('STALE_EVIDENCE', '加审证据与当前提交或发现不一致'))
-  }
-  if (repo.elevated_review_profile !== null && gate.profile !== repo.elevated_review_profile) {
-    return err(
-      makeError(
-        'STALE_EVIDENCE',
-        `加审证据使用的模型配置 ${gate.profile} 与仓库当前要求 ${repo.elevated_review_profile} 不一致`,
-      ),
-    )
-  }
-  if (gate.completedPasses < repo.elevated_review_passes) {
-    return err(
-      makeError(
-        'STAGE_GATE_FAILED',
-        `加审独立遍数不足（已通过 ${gate.completedPasses} 遍，仓库当前要求 ${repo.elevated_review_passes} 遍）`,
-      ),
-    )
-  }
-  return ok(null)
+  return err(
+    makeError(
+      'STAGE_GATE_FAILED',
+      `加审独立遍数不足（已通过 ${totalPasses} 遍，仓库当前要求 ${repo.elevated_review_passes} 遍）`,
+    ),
+  )
 }
 
 /**
@@ -343,6 +416,14 @@ export async function downgradeTaskOnRedlineInTx(
       },
       workflow_digest: task.package_digest,
       initial_status: 'WAITING_HUMAN',
+      writeback_governance: {
+        tier: isElevated ? 'elevated_review' : 'redline',
+        prNumber: details.prNumber,
+        prUrl: details.prUrl,
+        headSha: details.headSha,
+        reasons: [...details.reasons],
+        matchedFiles: [...details.matchedFiles],
+      },
     },
     now,
     c,
@@ -684,6 +765,7 @@ export async function evaluateAndQueueMergeForReadyTicket(
               candidate.diff_digest,
               repo,
               task.handoff,
+              review.value.externalElevatedReviews,
             )
             if (!elevatedCheck.ok) {
               const preview = governance.value.matchedFiles.slice(0, 5).join(', ')

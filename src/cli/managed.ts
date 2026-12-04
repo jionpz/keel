@@ -11,6 +11,13 @@ import {
 } from '../control/managed/action-gateway.js'
 import { listActions, retryAction } from '../control/managed/action-store.js'
 import {
+  AUTOMATION_SCOPES,
+  type AutomationScope,
+  createAutomationToken,
+  listAutomationTokens,
+  revokeAutomationToken,
+} from '../control/managed/automation-token-store.js'
+import {
   type ManagedCheckGatewayDeps,
   runCheckGatewayOnce,
 } from '../control/managed/check-gateway.js'
@@ -813,9 +820,71 @@ execute→verify→review→land；阶段执行器不 push，
         printJson(result.value)
         return
       }
+      case 'token-create': {
+        const flags = parseFlags(rest, ['repo', 'name', 'scopes', 'expires-in-hours', 'actor'])
+        const repoId = uuid(required(flags, 'repo'), '--repo')
+        const name = required(flags, 'name')
+        const scopesRaw = required(flags, 'scopes')
+        const scopes = scopesRaw
+          .split(',')
+          .map((item) => item.trim())
+          .filter((item) => item !== '')
+        for (const s of scopes) {
+          if (!(AUTOMATION_SCOPES as readonly string[]).includes(s)) {
+            throw new Error(`未知作用域 ${s}；允许值：${AUTOMATION_SCOPES.join(', ')}`)
+          }
+        }
+        const nowMs = Date.now()
+        const expiresRaw = optional(flags, 'expires-in-hours')
+        const expiresAt =
+          expiresRaw === undefined
+            ? null
+            : new Date(
+                nowMs + positiveInteger(expiresRaw, '--expires-in-hours') * 3600 * 1000,
+              ).toISOString()
+        const createdBy = optional(flags, 'actor') ?? 'local-operator'
+        const result = await createAutomationToken({
+          repoId,
+          name,
+          scopes: scopes as AutomationScope[],
+          createdBy,
+          expiresAt,
+          now: new Date(nowMs).toISOString(),
+        })
+        if (!result.ok) throw new Error(result.error.detail)
+        console.error('提示：请立即保存 raw_token，后续查询不会再返回明文。')
+        printJson({
+          token: result.value.token,
+          raw_token: result.value.rawToken,
+        })
+        return
+      }
+      case 'token-list': {
+        const flags = parseFlags(rest, ['repo'])
+        const repoId = uuid(required(flags, 'repo'), '--repo')
+        const result = await listAutomationTokens(repoId)
+        if (!result.ok) throw new Error(result.error.detail)
+        printJson(result.value)
+        return
+      }
+      case 'token-revoke': {
+        if (rest[0]?.startsWith('--')) {
+          throw new Error('用法：managed token-revoke <token UUID> --reason TEXT')
+        }
+        const tokenId = uuid(rest[0] ?? '', 'token ID')
+        const flags = parseFlags(rest.slice(1), ['reason'])
+        const result = await revokeAutomationToken(
+          tokenId,
+          required(flags, 'reason'),
+          new Date().toISOString(),
+        )
+        if (!result.ok) throw new Error(result.error.detail)
+        printJson(result.value)
+        return
+      }
       default:
         throw new Error(
-          '用法：managed investigate|status|questions|answer|worker|ticket-create|ticket-status|ticket-stages|ticket-tick|ticket-worker|ticket-answer|ticket-override|ticket-pr-decide|workflow-create|workflow-plan|workflow-status|workflow-list|workflow-retry|workflow-tick|workflow-worker|action-list|action-gateway|action-reconcile|action-retry|action-check-gateway|action-checks|action-check-reconcile|action-check-reobserve|memory-status|memory-summary|memory-publish|memory-reject|memory-rollback|memory-retrieve|memory-promote',
+          '用法：managed investigate|status|questions|answer|worker|ticket-create|ticket-status|ticket-stages|ticket-tick|ticket-worker|ticket-answer|ticket-override|ticket-pr-decide|token-create|token-list|token-revoke|workflow-create|workflow-plan|workflow-status|workflow-list|workflow-retry|workflow-tick|workflow-worker|action-list|action-gateway|action-reconcile|action-retry|action-check-gateway|action-checks|action-check-reconcile|action-check-reobserve|memory-status|memory-summary|memory-publish|memory-reject|memory-rollback|memory-retrieve|memory-promote',
         )
     }
   } catch (error) {

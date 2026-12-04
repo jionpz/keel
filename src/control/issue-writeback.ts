@@ -31,6 +31,15 @@ export type ManagedWorkflowWritebackEvent =
   | 'failed'
   | 'cancelled'
 
+export interface ManagedPrGovernanceWritebackContext {
+  readonly tier: 'redline' | 'elevated_review' | 'pr_review_limit'
+  readonly prNumber: number
+  readonly prUrl: string
+  readonly headSha: string
+  readonly reasons: readonly string[]
+  readonly matchedFiles?: readonly string[]
+}
+
 export type ManagedWorkflowWritebackInput =
   | {
       readonly workflowId: string
@@ -48,6 +57,7 @@ export type ManagedWorkflowWritebackInput =
       readonly question: string
       readonly options: readonly string[]
       readonly rationale?: string
+      readonly governanceContext?: ManagedPrGovernanceWritebackContext
     }
   | {
       readonly workflowId: string
@@ -103,6 +113,7 @@ export type ManagedTicketWritebackInput =
       readonly question: string
       readonly options: readonly string[]
       readonly rationale?: string
+      readonly governanceContext?: ManagedPrGovernanceWritebackContext
     }
   | {
       readonly ticketTaskId: string
@@ -399,12 +410,39 @@ function managedWritebackDetails(
       }
     case 'waiting_human': {
       const rationale = input.rationale?.trim()
+      const gov = input.governanceContext
+      const govLines: string[] = []
+      if (gov !== undefined) {
+        const tierLabel =
+          gov.tier === 'redline'
+            ? '红线阻断（`redline`）'
+            : gov.tier === 'elevated_review'
+              ? '加审门禁（`elevated_review`）'
+              : '外部审核返工上限（`pr_review_limit`）'
+        govLines.push(
+          `- **触发层级**：${tierLabel}`,
+          `- **关联 PR**：#${gov.prNumber}（${gov.prUrl}）· 提交 \`${gov.headSha}\``,
+        )
+        if (gov.reasons.length > 0) {
+          govLines.push(`- **命中规则/原因**：${gov.reasons.join('；')}`)
+        }
+        if (gov.matchedFiles !== undefined && gov.matchedFiles.length > 0) {
+          const preview = gov.matchedFiles
+            .slice(0, 10)
+            .map((f) => `\`${f}\``)
+            .join(', ')
+          const suffix =
+            gov.matchedFiles.length > 10 ? ` 等共 ${gov.matchedFiles.length} 个文件` : ''
+          govLines.push(`- **命中路径**：${preview}${suffix}`)
+        }
+      }
       const message = [
         `Keel 工作流 \`${workflowId}\` 需要人工决策：`,
         input.question,
+        ...govLines,
         ...input.options.map((opt, index) => `${index + 1}. ${opt}`),
         ...(rationale ? [`说明：${rationale}`] : []),
-        `请前往控制台处理决策请求 \`${input.requestId}\`。`,
+        `请前往控制台或通过自动化 API 处理决策请求 \`${input.requestId}\`（revision ${input.revision}）。`,
       ].join('\n\n')
       return {
         state: input.state ?? 'WAITING_HUMAN',

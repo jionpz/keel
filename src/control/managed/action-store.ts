@@ -249,6 +249,64 @@ export interface EnqueueMergeActionInput extends Omit<EnqueueActionInput, 'actio
   readonly extraHandoff?: Readonly<Record<string, unknown>>
 }
 
+async function tryRearmBlockedAutonomousMergeInTx(
+  c: PoolClient,
+  input: EnqueueMergeActionInput,
+): Promise<EnqueuedAction | null> {
+  if (input.decision !== undefined) return null
+  const existing = (
+    await c.query<{
+      intent_id: string
+      outbox_id: string
+      outbox_status: string
+      diff_digest: string
+      pr_number: number | null
+      review_evidence_digest: string | null
+      check_evidence_digest: string | null
+    }>(
+      `SELECT i.id AS intent_id,
+              o.id AS outbox_id,
+              o.status AS outbox_status,
+              i.diff_digest,
+              i.pr_number,
+              i.review_evidence_digest,
+              i.check_evidence_digest
+       FROM managed_action_intent i
+       JOIN managed_action_outbox o ON o.action_intent_id=i.id
+       WHERE i.task_id=$1
+         AND i.action='merge_pr'
+         AND i.head_sha=$2
+         AND i.decision_resolution_id IS NULL
+       LIMIT 1
+       FOR UPDATE OF o`,
+      [input.task_id, input.head_sha],
+    )
+  ).rows[0]
+  if (
+    existing === undefined ||
+    existing.outbox_status !== 'BLOCKED' ||
+    existing.diff_digest !== input.diff_digest ||
+    existing.pr_number !== input.pr_number ||
+    existing.review_evidence_digest !== input.review_evidence_digest ||
+    existing.check_evidence_digest !== input.check_evidence_digest
+  ) {
+    return null
+  }
+  await c.query(
+    `UPDATE managed_action_outbox
+     SET status='PENDING',
+         lease_token=NULL,
+         lease_until=NULL,
+         permit_id=NULL,
+         last_error=NULL,
+         next_attempt_at=$2,
+         updated_at=$2
+     WHERE id=$1`,
+    [existing.outbox_id, input.created_at],
+  )
+  return { intentId: existing.intent_id, outboxId: existing.outbox_id }
+}
+
 /**
  * 在同一控制事务中入队 merge_pr 动作意图与 outbox，并把任务从 PR_READY（或经人批准的 WAITING_HUMAN）推进到 MERGING。
  */
@@ -256,7 +314,8 @@ export async function enqueueMergeActionIntent(
   c: PoolClient,
   input: EnqueueMergeActionInput,
 ): Promise<EnqueuedAction> {
-  const enqueued = await enqueueActionIntent(c, { ...input, action: 'merge_pr' })
+  const rearmed = await tryRearmBlockedAutonomousMergeInTx(c, input)
+  const enqueued = rearmed ?? (await enqueueActionIntent(c, { ...input, action: 'merge_pr' }))
   const allowedStatuses = input.allowedFromStatuses ?? ['PR_READY']
   const extraHandoff = input.extraHandoff ?? {}
   const setClauses = [

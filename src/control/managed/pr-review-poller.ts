@@ -383,6 +383,13 @@ export async function pollManagedPrReviewReworkOnce(
                 },
                 workflow_digest: task.package_digest,
                 initial_status: 'WAITING_HUMAN',
+                writeback_governance: {
+                  tier: 'pr_review_limit',
+                  prNumber: candidate.pr_number,
+                  prUrl: candidate.pr_url,
+                  headSha: selected.sha,
+                  reasons: [limitMessage],
+                },
               },
               now,
               c,

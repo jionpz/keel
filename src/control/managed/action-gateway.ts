@@ -292,6 +292,7 @@ async function validateMergeIntentEvidence(
       diffValue,
       repo,
       task.handoff,
+      dbCheck.value.externalElevatedReviews,
     )
     if (!elevatedCheck.ok) {
       const preview = governance.value.matchedFiles.slice(0, 5).join(', ')
