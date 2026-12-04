@@ -1,16 +1,13 @@
 # 当前 managed 状态机与职责边界
 
-本页描述 jstack managed 产品路径。工程会话入口是 `flow:route`；产品运行时消费
-jstack 导出的固定包，两者共用工作流定义，但不共用会话状态。旧
-[`04-state-machine.md`](./04-state-machine.md) 只定义 `legacy-v01`。
+本页描述 Keel 唯一的 jstack managed 状态机（`legacy-v01` 引擎与旧 `task/run` 运行时已退役，历史契约归档于 [`archive/04-state-machine-legacy-v01.md`](./archive/04-state-machine-legacy-v01.md)）。工程会话入口是 `flow:route`；产品运行时消费 jstack 导出的固定包，两者共用工作流定义，但不共用会话状态。
 
 ## 定义源与不变量
 
 - jstack 定义路线、provider、门禁和工具策略；Keel 校验固定包、持久化事实并调度。
 - Execution 只提交结构化结果；Control 决定接纳、状态变化和受控副作用。
-- Task/Run 属于 legacy；Workflow/Ticket/Stage 属于 managed，不能按状态名字互转。
 - `branch_ready` 交付本地 commit；`pr_ready` 交付准确 head 的 required checks 成功。
-  `PR_READY` 不等于 merge，workflow `DONE` 不等于 legacy `S-DONE`。
+  `PR_READY` 不等于 merge。
 - workflow 只有全部当前图节点 `ARCHIVED` 才到 `DONE`。取消、失败和缺证据都不算成功。
 - `workflow-cancel` 是 workflow 的显式取消与所有权释放入口；节点取消也可使父流程
   汇总为 `CANCELLED`，但不会自动释放其他节点的 claim。终态不可 `workflow-retry`。
@@ -183,15 +180,74 @@ JT-01 调查仍有独立的 `managed_task` 与 `managed_question`：
   [service-runtime](./spec/backend/service-runtime.md) 和
   [trial-readiness](./spec/backend/trial-readiness.md)。
 
-旧 `run-task`、`run-issue`、`ingest-issue` 和 poller 仍是显式 legacy 入口；
-`managed workflow-*` / `ticket-*` 是 managed 入口。目前不存在把旧入口静默升级为
-managed 的路由，不能把旧命令执行结果当作当前 jstack 产品链路验收。
+`managed workflow-*` / `ticket-*`、`keel run`、`keel poller` 与 `keel serve` 是当前仅存的 managed 运行入口（`legacy-v01` 独立引擎与 `migrate-repo` 已移除，历史库表只作归档保留）。
+
+## 规范状态转移表（C4 双向校验）
+
+下列两张转移表与 [`src/control/managed/state-machine.ts`](../src/control/managed/state-machine.ts) 逐行双向同步，由 `pnpm run check:transitions` 强制门禁校验（C4）。
+
+### Workflow 状态转移表（MW-001 ~ MW-020）
+
+| ID | From | Trigger | To | Guard / 说明 |
+|---|---|---|---|---|
+| `MW-001` | `ROUTING` | `ClaimWorkflow` | `RUNNING` | 有效租约认领成功 |
+| `MW-002` | `ROUTING` | `CommitPlan` | `READY` | route plan 校验通过并写入图 |
+| `MW-003` | `READY` | `ClaimWorkflow` | `RUNNING` | 未耗尽 attempts 且持有租约 |
+| `MW-004` | `RUNNING` | `CommitPlan` | `READY` | 规划提交完成，等待推进节点 |
+| `MW-005` | `RUNNING` | `AggregateReady` | `READY` | 存在可运行或依赖满足的节点 |
+| `MW-006` | `RUNNING` | `AggregateWaitingHuman` | `WAITING_HUMAN` | 无就绪节点且存在 WAITING_HUMAN 节点 |
+| `MW-007` | `RUNNING` | `AggregateWaitingGateway` | `WAITING_GATEWAY` | 无就绪/等人节点且存在 WAITING_GATEWAY 节点 |
+| `MW-008` | `RUNNING` | `AggregatePaused` | `PAUSED` | 存在失败或停滞阻塞节点 |
+| `MW-009` | `RUNNING` | `AggregateDone` | `DONE` | 当前图全部节点均已 ARCHIVED |
+| `MW-010` | `RUNNING` | `AggregateCancelled` | `CANCELLED` | 无活跃节点且剩余节点包含 CANCELLED |
+| `MW-011` | `RUNNING` | `WorkflowFailed` | `FAILED` | 规划/预算耗尽或不可恢复协议错误 |
+| `MW-012` | `WAITING_HUMAN` | `ResumeReady` | `READY` | 人工决议或恢复已落盘并解锁节点 |
+| `MW-013` | `WAITING_GATEWAY` | `GatewaySettled` | `READY` | outbox/checks/merge 网关结果推动节点就绪 |
+| `MW-014` | `PAUSED` | `WorkflowRetry` | `READY` | 显式 workflow-retry 解锁失败节点或重试 archive |
+| `MW-015` | `PAUSED` | `WorkflowReplan` | `ROUTING` | 尚未物化节点且允许重置规划 |
+| `MW-016` | `ROUTING` | `WorkflowCancel` | `CANCELLED` | 静止边界校验通过且 graph_version 匹配 |
+| `MW-017` | `READY` | `WorkflowCancel` | `CANCELLED` | 静止边界校验通过且 graph_version 匹配 |
+| `MW-018` | `WAITING_HUMAN` | `WorkflowCancel` | `CANCELLED` | 静止边界校验通过且 graph_version 匹配 |
+| `MW-019` | `WAITING_GATEWAY` | `WorkflowCancel` | `CANCELLED` | 静止边界校验通过且 graph_version 匹配 |
+| `MW-020` | `PAUSED` | `WorkflowCancel` | `CANCELLED` | 静止边界校验通过且 graph_version 匹配 |
+
+### Ticket 状态转移表（MT-001 ~ MT-030）
+
+| ID | From | Trigger | To | Guard / 说明 |
+|---|---|---|---|---|
+| `MT-001` | `READY` | `ClaimStage` | `RUNNING` | 持有阶段租约与 control_generation |
+| `MT-002` | `RUNNING` | `AdvanceStage` | `READY` | 阶段通过或自动返工回到可认领态 |
+| `MT-003` | `RUNNING` | `NeedDecision` | `WAITING_HUMAN` | 创建版本化 DecisionRequest 等待裁决 |
+| `MT-004` | `RUNNING` | `QueueAction` | `WAITING_GATEWAY` | land 产出的受控外部动作已入 outbox |
+| `MT-005` | `RUNNING` | `CompleteBranch` | `DONE` | completion_target=branch_ready 且 land 完成 |
+| `MT-006` | `RUNNING` | `PauseTicket` | `PAUSED` | 人工暂停或可重试外部/协议错误 |
+| `MT-007` | `RUNNING` | `FailTicket` | `FAILED` | 重试耗尽或不可恢复失败 |
+| `MT-008` | `WAITING_HUMAN` | `DecisionAccepted` | `READY` | 天问委托接纳或人工答复恢复执行 |
+| `MT-009` | `WAITING_HUMAN` | `PrDecisionApprove` | `MERGING` | PR 人工批准且绑定准确 head_sha 入队 merge_pr |
+| `MT-010` | `WAITING_HUMAN` | `CancelTicket` | `CANCELLED` | 人工取消、must-stop 停止或 PR 拒收 |
+| `MT-011` | `WAITING_GATEWAY` | `PushAndPrSucceeded` | `PR_OPENED` | outbox 受控 push_and_pr 成功 |
+| `MT-012` | `WAITING_GATEWAY` | `GatewayBlockedOrFailed` | `PAUSED` | permit 阻断、执行失败或失联转 UNCERTAIN |
+| `MT-013` | `PR_OPENED` | `StartCheckPoll` | `CHECKING` | check gateway 认领并开始观测 required checks |
+| `MT-014` | `CHECKING` | `ChecksPassed` | `PR_READY` | 准确 head_sha 全部 required checks 显式 success |
+| `MT-015` | `CHECKING` | `ChecksFailed` | `PR_CHECKS_FAILED` | required checks 出现失败或观测超时 |
+| `MT-016` | `PR_CHECKS_FAILED` | `AutoReworkOrReobserve` | `READY` | 返工预算内回 execute 修复，或人工批准重新观测 |
+| `MT-017` | `PR_CHECKS_FAILED` | `NeedHuman` | `WAITING_HUMAN` | 返工预算耗尽或需人工确认 |
+| `MT-018` | `PR_READY` | `QueueAutoMerge` | `MERGING` | completion_target=merged 且未命中红线/加审门禁 |
+| `MT-019` | `PR_READY` | `DowngradeToHuman` | `WAITING_HUMAN` | 命中红线、缺加审证据或超过合并文件阈值 |
+| `MT-020` | `PR_READY` | `PrReviewRework` | `READY` | 收到 review:v1 changes 或维护者补充回拨 execute |
+| `MT-021` | `MERGING` | `MergePrSucceeded` | `MERGED` | 远端 merge_pr 确认 merged=true |
+| `MT-022` | `MERGING` | `MergePrBlockedOrUncertain` | `PAUSED` | 合并冲突、分支落后或失联等待对账 |
+| `MT-023` | `MERGING` | `MergeNeedsHuman` | `WAITING_HUMAN` | 合并门禁实时复核降级人工 |
+| `MT-024` | `PAUSED` | `ResumeTicket` | `READY` | 人工 resume 或工作流重试恢复执行 |
+| `MT-025` | `PAUSED` | `ReconcilePrOpened` | `PR_OPENED` | UNCERTAIN push_and_pr 回查确认远端已开 PR |
+| `MT-026` | `PAUSED` | `ReconcileMerged` | `MERGED` | UNCERTAIN merge_pr 回查确认远端已合并 |
+| `MT-027` | `PAUSED` | `CancelTicket` | `CANCELLED` | 显式取消并释放租约与 permit |
+| `MT-028` | `READY` | `CancelTicket` | `CANCELLED` | 显式取消或所属工作流取消 |
+| `MT-029` | `PR_OPENED` | `CancelTicket` | `CANCELLED` | 所属工作流取消或显式关闭 |
+| `MT-030` | `PR_READY` | `CancelTicket` | `CANCELLED` | 人工 reject 关 PR 或工作流取消 |
 
 ## 验证范围
 
-`pnpm run check` 的 C4 比对 legacy Task 与驾驶权表，managed 则由实际 DB/git 的
-runtime、decision、action、check、memory 测试验证。本页不是一个已覆盖所有状态
-的机器可读转移表，不能声称 C4 已证明全部 managed 转移一致。
+`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-020`）和 Ticket（`MT-001`..`MT-030`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
 
-2026-11-15 工程核对基准为 jstack `main` 的 `20a8a3e`。真实多 Harness、连续试运行与
-生产准入的证据边界仍以 [实施进度](./plans/jstack-tianwen/implementation.md) 为准。
+2026-12 清理基准：详见 [ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md) 与 [实施进度](./plans/jstack-tianwen/implementation.md)。

@@ -3,9 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { App } from './App.js'
 import { CommandPalette } from './components/CommandPalette.js'
-import { RightInspector } from './components/RightInspector.js'
 import type {
-  LegacyTaskDetailResponse,
   TicketDetailResponse,
   TicketStageRecord,
   WorkflowDetailResponse,
@@ -14,7 +12,6 @@ import type {
   WorkItem,
 } from './types.js'
 import {
-  buildLegacyTaskViewModel,
   buildTicketViewModel,
   buildWorkflowFallbackViewModel,
   collapseTimelineProgress,
@@ -175,19 +172,20 @@ function stubConsoleForTicket(detail: TicketDetailResponse) {
       })
     if (url === '/api/meta') {
       return okJson({
-        statuses: { stage: [], gate: [], terminal: [] },
-        statusLabels: {},
-        eventLabels: {},
+        statuses: {
+          workflow: [],
+          workflowTerminal: [],
+          ticket: [],
+          ticketTerminal: [],
+          stages: [],
+        },
         managedStatusLabels: { DONE: '已完成' },
         managedStageLabels: { land: '交付' },
         managedEventLabels: {},
-        mainPath: [],
-        transitions: [],
       })
     }
-    if (url === '/api/tasks') {
+    if (url === '/api/workflows') {
       return okJson({
-        tasks: [],
         repos: [
           {
             id: 'r1',
@@ -196,10 +194,6 @@ function stubConsoleForTicket(detail: TicketDetailResponse) {
             default_branch: 'main',
           },
         ],
-      })
-    }
-    if (url === '/api/workflows') {
-      return okJson({
         workflows: [
           {
             id: 'wf-terminal',
@@ -235,72 +229,64 @@ function stubConsoleForTicket(detail: TicketDetailResponse) {
 describe('WorkItem 投影与项目分组（ADR-0013）', () => {
   it('零 ticket workflow 保留规划项，有 ticket 后展开真实 ticket', () => {
     const repo = 'https://github.com/jionpz/keel.git'
-    const items = workItems(
-      [],
-      [
-        {
-          id: 'wf-plan',
-          repo,
-          status: 'ROUTING',
-          request: '规划中的流程',
-          updated_at: '2026-11-28T09:00:00Z',
-        },
-        {
-          id: 'wf-active',
-          repo,
-          status: 'READY',
-          updated_at: '2026-11-28T10:00:00Z',
-          tickets: [
-            {
-              ticket_task_id: 't-173',
-              ticket_id: 'keel-173',
-              external_issue: 'jionpz/keel#173',
-              ticket_title: '验证恢复',
-              ticket_status: 'RUNNING',
-              current_stage: 'verify',
-              activity_at: '2026-11-28T10:10:00Z',
-            },
-          ],
-        },
-      ],
-    )
+    const items = workItems([
+      {
+        id: 'wf-plan',
+        repo,
+        status: 'ROUTING',
+        request: '规划中的流程',
+        updated_at: '2026-11-28T09:00:00Z',
+      },
+      {
+        id: 'wf-active',
+        repo,
+        status: 'READY',
+        updated_at: '2026-11-28T10:00:00Z',
+        tickets: [
+          {
+            ticket_task_id: 't-173',
+            ticket_id: 'keel-173',
+            external_issue: 'jionpz/keel#173',
+            ticket_title: '验证恢复',
+            ticket_status: 'RUNNING',
+            current_stage: 'verify',
+            activity_at: '2026-11-28T10:10:00Z',
+          },
+        ],
+      },
+    ])
     expect(items.map((i) => i.item_type)).toEqual(['ticket', 'workflow'])
     expect(items[0]?.shortRef).toBe('#173')
   })
 
   it('区分天问 PROCESSING 与 WAITING_HUMAN 人工待办计数', () => {
     const repo = 'https://github.com/jionpz/keel.git'
-    const items = workItems(
-      [{ id: 'legacy-1', title: '人工复核', status: 'S-HUMAN_REVIEW', repo }],
-      [
-        {
-          id: 'wf-1',
-          repo,
-          status: 'WAITING_HUMAN',
-          node_count: 2,
-          run_count: 3,
-          tickets: [
-            {
-              ticket_task_id: 't-1',
-              ticket_id: 'T-1',
-              ticket_status: 'WAITING_HUMAN',
-              decision_status: 'PROCESSING',
-            },
-            {
-              ticket_task_id: 't-2',
-              ticket_id: 'T-2',
-              ticket_status: 'WAITING_HUMAN',
-              decision_status: 'WAITING_HUMAN',
-            },
-          ],
-        },
-      ],
-    )
-    const first = items[0]
+    const items = workItems([
+      {
+        id: 'wf-1',
+        repo,
+        status: 'WAITING_HUMAN',
+        node_count: 2,
+        run_count: 3,
+        tickets: [
+          {
+            ticket_task_id: 't-1',
+            ticket_id: 'T-1',
+            ticket_status: 'WAITING_HUMAN',
+            decision_status: 'PROCESSING',
+          },
+          {
+            ticket_task_id: 't-2',
+            ticket_id: 'T-2',
+            ticket_status: 'WAITING_HUMAN',
+            decision_status: 'WAITING_HUMAN',
+          },
+        ],
+      },
+    ])
     const tianwen = items.find((i) => i.id === 't-1')
     const human = items.find((i) => i.id === 't-2')
-    if (!first || !tianwen || !human) throw new Error('缺少测试工作项')
-    expect(recordNeedsHuman(first)).toBe(true)
+    if (!tianwen || !human) throw new Error('缺少测试工作项')
     expect(recordNeedsHuman(tianwen)).toBe(false)
     expect(recordKind(tianwen)).toBe('stage')
     expect(projectGroupOf(tianwen)).toBe('stage')
@@ -312,7 +298,7 @@ describe('WorkItem 投影与项目分组（ADR-0013）', () => {
       { id: 'r2', provider: 'github', repo: 'https://github.com/jionpz/empty.git' },
     ])
     expect(projects).toHaveLength(2)
-    expect(projects[0]?.needsYou).toBe(2)
+    expect(projects[0]?.needsYou).toBe(1)
     expect(projects[1]?.items).toEqual([])
   })
 })
@@ -320,44 +306,41 @@ describe('WorkItem 投影与项目分组（ADR-0013）', () => {
 describe('Issue 组投影（展示层归组）', () => {
   it('同一 issue 的 ticket 与历史 workflow 归为一组，主对象优先 ticket', () => {
     const repo = 'https://github.com/jionpz/keel.git'
-    const items = workItems(
-      [],
-      [
-        {
-          id: 'wf-current',
-          repo,
-          status: 'DONE',
-          external_issue: 'jionpz/keel#135',
-          updated_at: '2026-11-18T04:34:55Z',
-          tickets: [
-            {
-              ticket_task_id: 't-135',
-              ticket_id: 'keel-135',
-              external_issue: 'jionpz/keel#135',
-              ticket_title: 'PR 标题按仓库规范生成',
-              ticket_status: 'DONE',
-              activity_at: '2026-11-18T04:34:55Z',
-            },
-          ],
-        },
-        {
-          id: 'wf-old-1',
-          repo,
-          status: 'CANCELLED',
-          external_issue: 'jionpz/keel#135',
-          request: '旧运行一',
-          updated_at: '2026-11-17T22:02:25Z',
-        },
-        {
-          id: 'wf-old-2',
-          repo,
-          status: 'CANCELLED',
-          external_issue: 'jionpz/keel#135',
-          request: '旧运行二',
-          updated_at: '2026-11-16T12:00:00Z',
-        },
-      ],
-    )
+    const items = workItems([
+      {
+        id: 'wf-current',
+        repo,
+        status: 'DONE',
+        external_issue: 'jionpz/keel#135',
+        updated_at: '2026-11-18T04:34:55Z',
+        tickets: [
+          {
+            ticket_task_id: 't-135',
+            ticket_id: 'keel-135',
+            external_issue: 'jionpz/keel#135',
+            ticket_title: 'PR 标题按仓库规范生成',
+            ticket_status: 'DONE',
+            activity_at: '2026-11-18T04:34:55Z',
+          },
+        ],
+      },
+      {
+        id: 'wf-old-1',
+        repo,
+        status: 'CANCELLED',
+        external_issue: 'jionpz/keel#135',
+        request: '旧运行一',
+        updated_at: '2026-11-17T22:02:25Z',
+      },
+      {
+        id: 'wf-old-2',
+        repo,
+        status: 'CANCELLED',
+        external_issue: 'jionpz/keel#135',
+        request: '旧运行二',
+        updated_at: '2026-11-16T12:00:00Z',
+      },
+    ])
 
     const groups = groupWorkItems(items)
     expect(groups).toHaveLength(1)
@@ -675,32 +658,6 @@ describe('状态三段式与终态语义', () => {
     expect(vm.steps.some((step) => step.status === 'active')).toBe(false)
   })
 
-  it('S-ABANDONED 停在终止阶段，不把交付标成进行中，也不暴露内部状态码', () => {
-    const detail: LegacyTaskDetailResponse = {
-      task: {
-        id: 'task-abandoned',
-        title: '澄清超时',
-        status: 'S-ABANDONED',
-        control_mode: 'auto',
-        repo: 'https://github.com/jionpz/keel.git',
-      },
-      runs: [],
-      events: [],
-      artifacts: [],
-      feedbacks: [],
-      timers: [],
-    }
-    const vm = buildLegacyTaskViewModel(detail, null, Date.parse('2026-11-18T05:00:00Z'))
-    expect(vm.statusLabel).toBe('已放弃')
-    expect(vm.phaseLabel).toBe('结束于 需求')
-    expect(vm.modeLabel).toBe('执行模式：自动')
-    expect(vm.subtitle).toBe('旧版任务')
-    expect(vm.steps.some((step) => step.status === 'active')).toBe(false)
-    expect(vm.steps.find((step) => step.key === 'ms-0')?.status).toBe('failed')
-    expect(vm.inspector.headerTitle).toBe('进展与下一步')
-    expect(vm.inspector.nextStep.kind).toBe('cancelled')
-  })
-
   it('CANCELLED workflow 不显示 projection 内部字段，也不留 active 阶段', () => {
     const detail: WorkflowDetailResponse = {
       projection: 'jstack-managed-v1',
@@ -750,7 +707,7 @@ describe('总览周期口径', () => {
     expect(sliceStatsForPeriod(days, '7d').runs).toBe(77)
     expect(sliceStatsForPeriod(days, 'today').runs).toBe(14)
     expect(sliceStatsForPeriod(days, 'yesterday').runs).toBe(13)
-    expect(periodCardTitle('runs', '14d')).toBe('近 14 天旧版任务执行轮次')
+    expect(periodCardTitle('runs', '14d')).toBe('近 14 天阶段执行轮次')
     expect(periodCardTitle('done', 'yesterday')).toBe('昨日完成任务')
     expect(periodTrendTitle('today')).toBe('今日执行趋势')
     expect(overviewPeriodLabel('7d')).toBe('近 7 天')
@@ -772,19 +729,20 @@ describe('总览周期口径', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: {},
           managedStageLabels: {},
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
         })
       }
-      if (url === '/api/tasks') {
+      if (url === '/api/workflows') {
         return okJson({
-          tasks: [],
           repos: [
             {
               id: 'r1',
@@ -793,10 +751,6 @@ describe('总览周期口径', () => {
               default_branch: 'main',
             },
           ],
-        })
-      }
-      if (url === '/api/workflows') {
-        return okJson({
           workflows: [
             {
               id: 'wf-overview',
@@ -834,20 +788,20 @@ describe('总览周期口径', () => {
     await waitFor(() => {
       expect(screen.getByText('运行总览')).toBeTruthy()
     })
-    expect(screen.getByText(/近 14 天旧版任务执行轮次/)).toBeTruthy()
+    expect(screen.getByText(/近 14 天阶段执行轮次/)).toBeTruthy()
     expect(screen.getByText('105')).toBeTruthy()
     expect(screen.getByText('近 14 天执行趋势')).toBeTruthy()
 
     fireEvent.click(screen.getByText('昨天'))
     await waitFor(() => {
-      expect(screen.getByText(/昨日旧版任务执行轮次/)).toBeTruthy()
+      expect(screen.getByText(/昨日阶段执行轮次/)).toBeTruthy()
     })
     expect(screen.getByText('13')).toBeTruthy()
     expect(screen.getByText('昨日执行趋势')).toBeTruthy()
 
     fireEvent.click(screen.getByText('近 7 天'))
     await waitFor(() => {
-      expect(screen.getByText(/近 7 天旧版任务执行轮次/)).toBeTruthy()
+      expect(screen.getByText(/近 7 天阶段执行轮次/)).toBeTruthy()
     })
     expect(screen.getByText('77')).toBeTruthy()
     expect(screen.getByText('近 7 天执行趋势')).toBeTruthy()
@@ -1324,18 +1278,19 @@ describe('工作流图谱可读性', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: {},
           managedStageLabels: {},
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
         })
       }
-      if (url === '/api/tasks') return okJson({ tasks: [], repos: [] })
-      if (url === '/api/workflows') return okJson({ workflows })
+      if (url === '/api/workflows') return okJson({ workflows, repos: [] })
       if (url === '/api/workflows/wf-1') return okJson(detail)
       return okJson({})
     })
@@ -1388,19 +1343,20 @@ describe('Keel AntD 三栏工作台 UI 集成', () => {
 
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: { WAITING_HUMAN: '等待人工', RUNNING: '执行中' },
           managedStageLabels: { verify: '质量验证' },
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
         })
       }
-      if (url === '/api/tasks') {
+      if (url === '/api/workflows') {
         return okJson({
-          tasks: [],
           repos: [
             {
               id: 'r1',
@@ -1409,10 +1365,6 @@ describe('Keel AntD 三栏工作台 UI 集成', () => {
               default_branch: 'main',
             },
           ],
-        })
-      }
-      if (url === '/api/workflows') {
-        return okJson({
           workflows: [
             {
               id: 'wf-1',
@@ -1725,24 +1677,21 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: { RUNNING: '进行中' },
           managedStageLabels: { execute: '开发' },
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
-        })
-      }
-      if (url === '/api/tasks') {
-        return okJson({
-          tasks: [],
-          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
         })
       }
       if (url === '/api/workflows') {
         return okJson({
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
           workflows: [
             {
               id: 'wf-run',
@@ -1849,24 +1798,21 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: { RUNNING: '进行中' },
           managedStageLabels: { execute: '开发' },
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
-        })
-      }
-      if (url === '/api/tasks') {
-        return okJson({
-          tasks: [],
-          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
         })
       }
       if (url === '/api/workflows') {
         return okJson({
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
           workflows: [
             {
               id: 'wf-jump',
@@ -1955,27 +1901,24 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: { RUNNING: '进行中' },
           managedStageLabels: {},
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
-        })
-      }
-      if (url === '/api/tasks') {
-        return okJson({
-          tasks: [],
-          repos: [
-            { id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' },
-            { id: 'r2', provider: 'github', repo: 'https://github.com/jionpz/empty.git' },
-          ],
         })
       }
       if (url === '/api/workflows') {
         return okJson({
+          repos: [
+            { id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' },
+            { id: 'r2', provider: 'github', repo: 'https://github.com/jionpz/empty.git' },
+          ],
           workflows: [
             {
               id: 'wf-ab',
@@ -2099,24 +2042,21 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: { RUNNING: '进行中' },
           managedStageLabels: {},
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
-        })
-      }
-      if (url === '/api/tasks') {
-        return okJson({
-          tasks: [],
-          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
         })
       }
       if (url === '/api/workflows') {
         return okJson({
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
           workflows: [
             {
               id: 'wf-race',
@@ -2213,24 +2153,21 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: { RUNNING: '进行中' },
           managedStageLabels: {},
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
-        })
-      }
-      if (url === '/api/tasks') {
-        return okJson({
-          tasks: [],
-          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
         })
       }
       if (url === '/api/workflows') {
         return okJson({
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
           workflows: [
             {
               id: 'wf-a',
@@ -2319,24 +2256,21 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: { RUNNING: '进行中', WAITING_HUMAN: '待确认' },
           managedStageLabels: {},
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
-        })
-      }
-      if (url === '/api/tasks') {
-        return okJson({
-          tasks: [],
-          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
         })
       }
       if (url === '/api/workflows') {
         return okJson({
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
           workflows: [
             {
               id: 'wf-lock',
@@ -2421,24 +2355,21 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: { RUNNING: '进行中' },
           managedStageLabels: { execute: '开发' },
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
-        })
-      }
-      if (url === '/api/tasks') {
-        return okJson({
-          tasks: [],
-          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
         })
       }
       if (url === '/api/workflows') {
         return okJson({
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
           workflows: [
             {
               id: 'wf-jump2',
@@ -2524,7 +2455,7 @@ describe('UX 简化与状态一致性补充用例', () => {
       item_type: 'ticket',
       ticket_task_id: 'item-alpha',
       updated_at: '2026-11-28T09:00:00Z',
-      raw: { id: 'item-alpha', title: 'Alpha 任务', status: 'RUNNING' },
+      raw: { id: 'item-alpha', ticket_title: 'Alpha 任务', status: 'RUNNING' },
     }
     const beta: WorkItem = {
       id: 'item-beta',
@@ -2535,7 +2466,7 @@ describe('UX 简化与状态一致性补充用例', () => {
       item_type: 'ticket',
       ticket_task_id: 'item-beta',
       updated_at: '2026-11-28T09:00:00Z',
-      raw: { id: 'item-beta', title: 'Beta 任务', status: 'RUNNING' },
+      raw: { id: 'item-beta', ticket_title: 'Beta 任务', status: 'RUNNING' },
     }
 
     const { rerender } = render(
@@ -2589,7 +2520,7 @@ describe('UX 简化与状态一致性补充用例', () => {
     })
   })
 
-  it('READY 状态保持 neutral 语义一致，旧版审核打回与 RightInspector 校验联动', async () => {
+  it('READY 状态保持 neutral 语义一致，WAITING_HUMAN 决策选项与 RightInspector 校验联动', async () => {
     expect(statusToneOf('READY')).toBe('neutral')
     const base = makeDoneTicket(false)
     const readyVm = buildTicketViewModel(
@@ -2602,46 +2533,6 @@ describe('UX 简化与状态一致性补充用例', () => {
     )
     expect(readyVm.statusTone).toBe('neutral')
     expect(readyVm.inspector.bannerTone).toBe('neutral')
-
-    const legacyReviewDetail: LegacyTaskDetailResponse = {
-      task: {
-        id: 'legacy-rev-1',
-        title: '旧版门禁审批校验',
-        repo: 'jionpz/keel',
-        status: 'S-HUMAN_REVIEW',
-        control_mode: 'human',
-        created_at: '2026-11-28T09:00:00Z',
-        updated_at: '2026-11-28T09:05:00Z',
-      },
-      events: [],
-      artifacts: [],
-      feedbacks: [],
-      timers: [],
-      runs: [],
-    }
-    const reviewVm = buildLegacyTaskViewModel(legacyReviewDetail, null)
-    render(<RightInspector itemId="legacy-rev-1" model={reviewVm} onActionSuccess={() => {}} />)
-
-    // 默认「批准（主路径）」无需填写说明
-    const submitBtn = screen.getByRole('button', { name: /发\s*送/ }) as HTMLButtonElement
-    expect(submitBtn.disabled).toBe(false)
-
-    // 切换到「要求返工」后，空说明必须禁用提交
-    fireEvent.click(screen.getByText('要求返工'))
-    await waitFor(() => {
-      expect((screen.getByRole('button', { name: /发\s*送/ }) as HTMLButtonElement).disabled).toBe(
-        true,
-      )
-    })
-
-    // 填写理由后重新可提交
-    const noteBox = screen.getByPlaceholderText(/填写理由（必填/)
-    fireEvent.change(noteBox, { target: { value: '请补充边界单测' } })
-    await waitFor(() => {
-      expect((screen.getByRole('button', { name: /发\s*送/ }) as HTMLButtonElement).disabled).toBe(
-        false,
-      )
-    })
   })
 
   it('慢详情请求期间工作流列表重排，不会重复触发请求或一直卡在骨架屏', async () => {
@@ -2667,20 +2558,16 @@ describe('UX 简化与状态一致性补充用例', () => {
           })
         if (url === '/api/meta') {
           return okJson({
-            statuses: { stage: [], gate: [], terminal: [] },
-            statusLabels: {},
-            eventLabels: {},
+            statuses: {
+              workflow: [],
+              workflowTerminal: [],
+              ticket: [],
+              ticketTerminal: [],
+              stages: [],
+            },
             managedStatusLabels: { RUNNING: '进行中' },
             managedStageLabels: {},
             managedEventLabels: {},
-            mainPath: [],
-            transitions: [],
-          })
-        }
-        if (url === '/api/tasks') {
-          return okJson({
-            tasks: [],
-            repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
           })
         }
         if (url === '/api/workflows') {
@@ -2745,7 +2632,7 @@ describe('UX 简化与状态一致性补充用例', () => {
     }
   })
 
-  it('/api/workflows 部分 503 时保留有效深链 #item=t-deep 不改写，恢复后准确打开目标 Ticket', async () => {
+  it('/api/workflows 503 时保留有效深链 #item=t-deep 不改写，恢复后准确打开目标 Ticket', async () => {
     window.location.hash = '#mode=workspace&item=t-deep'
     const base = makeDoneTicket(false)
     const deepDetail: TicketDetailResponse = {
@@ -2764,27 +2651,16 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: { RUNNING: '进行中' },
           managedStageLabels: {},
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
-        })
-      }
-      if (url === '/api/tasks') {
-        return okJson({
-          tasks: [
-            {
-              id: 'legacy-fallback',
-              title: '回退任务',
-              status: 'S-DEVELOPING',
-              repo: 'https://github.com/jionpz/keel.git',
-            },
-          ],
-          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
         })
       }
       if (url === '/api/workflows') {
@@ -2796,6 +2672,7 @@ describe('UX 简化与状态一致性补充用例', () => {
           })
         }
         return okJson({
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
           workflows: [
             {
               id: 'wf-deep',
@@ -2816,29 +2693,14 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       }
       if (url === '/api/tickets/t-deep') return okJson(deepDetail)
-      return okJson({
-        task: {
-          id: 'legacy-fallback',
-          title: '回退任务',
-          status: 'S-DEVELOPING',
-          repo: 'https://github.com/jionpz/keel.git',
-        },
-        runs: [],
-        events: [],
-        artifacts: [],
-        feedbacks: [],
-        timers: [],
-      })
+      return okJson({})
     })
 
     render(<App />)
-    // 首轮 /api/workflows 503 落地后，不得渲染或允许操控无关回退任务，且 hash 保留 t-deep
     await waitFor(() => {
       expect(screen.getByText('目标工作项暂不可用')).toBeTruthy()
-      expect(screen.queryByRole('heading', { name: /回退任务/ })).toBeNull()
       expect(screen.queryByRole('button', { name: /暂\s*停/ })).toBeNull()
       expect(window.location.hash).toContain('item=t-deep')
-      expect(window.location.hash).not.toContain('item=legacy-fallback')
     })
 
     // 刷新恢复后立刻切到目标深链 t-deep
@@ -2850,8 +2712,9 @@ describe('UX 简化与状态一致性补充用例', () => {
   })
 
   it('loadRecords 乱序响应时，迟到的第一轮列表不能覆盖第二轮新列表', async () => {
-    let resolveFirstTasks!: (res: Response) => void
-    let tasksCall = 0
+    let resolveFirstWorkflows!: (res: Response) => void
+    let wfCall = 0
+    const base = makeDoneTicket(false)
 
     vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
       const url = String(input)
@@ -2862,76 +2725,88 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
-          managedStatusLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
+          managedStatusLabels: { RUNNING: '进行中' },
           managedStageLabels: {},
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
         })
       }
-      if (url === '/api/tasks') {
-        tasksCall += 1
-        if (tasksCall === 1) {
+      if (url === '/api/workflows') {
+        wfCall += 1
+        if (wfCall === 1) {
           return new Promise<Response>((resolve) => {
-            resolveFirstTasks = resolve
+            resolveFirstWorkflows = resolve
           })
         }
         return okJson({
-          tasks: [
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+          workflows: [
             {
-              id: 'task-new',
-              title: '最新列表任务',
-              status: 'S-DEVELOPING',
+              id: 'wf-new',
               repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              tickets: [
+                {
+                  node_key: 'new',
+                  ticket_task_id: 'ticket-new',
+                  ticket_id: 'keel-new',
+                  ticket_title: '最新列表 Ticket',
+                  ticket_status: 'RUNNING',
+                },
+              ],
             },
           ],
-          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
         })
       }
-      if (url === '/api/workflows') return okJson({ workflows: [] })
-      const tid = url.split('/').at(-1) ?? 'task-new'
+      const tid = url.split('/').at(-1) ?? 'ticket-new'
       return okJson({
-        task: {
+        ...base,
+        ticket: {
+          ...base.ticket,
           id: tid,
-          title: tid === 'task-old' ? '迟到旧任务' : '最新列表任务',
-          status: 'S-DEVELOPING',
-          repo: 'https://github.com/jionpz/keel.git',
+          ticket_title: tid === 'ticket-old' ? '迟到旧 Ticket' : '最新列表 Ticket',
+          status: 'RUNNING',
         },
-        runs: [],
-        events: [],
-        artifacts: [],
-        feedbacks: [],
-        timers: [],
+        node: { node_key: tid, external_issue: null, acceptance: [] },
       })
     })
 
     render(<App />)
     await waitFor(() => {
-      expect(tasksCall).toBe(1)
+      expect(wfCall).toBe(1)
     })
 
-    // 第二轮更快返回，渲染「最新列表任务」
     fireEvent.click(screen.getByRole('button', { name: '刷新' }))
     await waitFor(() => {
-      expect(screen.getByRole('heading', { name: /最新列表任务/ })).toBeTruthy()
+      expect(screen.getByRole('heading', { name: /最新列表 Ticket/ })).toBeTruthy()
     })
 
-    // 释放迟到的第一轮响应并冲刷微任务队列，确认旧任务不会覆盖新列表
-    resolveFirstTasks(
+    resolveFirstWorkflows(
       new Response(
         JSON.stringify({
-          tasks: [
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+          workflows: [
             {
-              id: 'task-old',
-              title: '迟到旧任务',
-              status: 'S-DEVELOPING',
+              id: 'wf-old',
               repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              tickets: [
+                {
+                  node_key: 'old',
+                  ticket_task_id: 'ticket-old',
+                  ticket_id: 'keel-old',
+                  ticket_title: '迟到旧 Ticket',
+                  ticket_status: 'RUNNING',
+                },
+              ],
             },
           ],
-          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       ),
@@ -2940,8 +2815,8 @@ describe('UX 简化与状态一致性补充用例', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(screen.getByRole('heading', { name: /最新列表任务/ })).toBeTruthy()
-    expect(screen.queryByText('迟到旧任务')).toBeNull()
+    expect(screen.getByRole('heading', { name: /最新列表 Ticket/ })).toBeTruthy()
+    expect(screen.queryByText('迟到旧 Ticket')).toBeNull()
   })
 
   it('切回阶段概览后第二次点击「在中栏查看最近事件」仍能正常滚动并高亮跳转', async () => {
@@ -2978,24 +2853,21 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: { RUNNING: '进行中' },
           managedStageLabels: { execute: '开发' },
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
-        })
-      }
-      if (url === '/api/tasks') {
-        return okJson({
-          tasks: [],
-          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
         })
       }
       if (url === '/api/workflows') {
         return okJson({
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
           workflows: [
             {
               id: 'wf-jump-2x',
@@ -3117,76 +2989,32 @@ describe('UX 简化与状态一致性补充用例', () => {
     }
   })
 
-  it('paused 驾驶模式不遮盖终态标签与语义，S-PR_OPEN 按等待中呈现', () => {
-    expect(statusToneOf('S-FAILED', { controlMode: 'paused' })).toBe('failed')
-    expect(statusToneOf('S-ABANDONED', { controlMode: 'paused' })).toBe('failed')
-    expect(statusToneOf('S-DONE', { controlMode: 'paused' })).toBe('done')
-    expect(statusToneOf('S-PR_OPEN')).toBe('waiting')
-
+  it('managed 终态与 PAUSED 语义色及标签互不遮盖', () => {
+    expect(statusToneOf('FAILED')).toBe('failed')
+    expect(statusToneOf('CANCELLED')).toBe('failed')
+    expect(statusToneOf('DONE')).toBe('done')
+    expect(statusToneOf('PAUSED')).toBe('paused')
+    expect(statusToneOf('PR_OPENED')).toBe('running')
     expect(
       statusDisplayLabel({
-        id: 't-abandoned',
-        title: '放弃任务',
+        id: 't-cancelled',
+        title: '已取消 Ticket',
         shortRef: '#12',
-        status: 'S-ABANDONED',
+        status: 'CANCELLED',
         repo: 'jionpz/keel',
-        item_type: 'task',
-        control_mode: 'paused',
+        item_type: 'ticket',
         updated_at: '2026-11-28T09:05:00Z',
-        raw: { id: 't-abandoned', title: '放弃任务', status: 'S-ABANDONED' },
+        raw: { ticket_task_id: 't-cancelled', ticket_status: 'CANCELLED' },
       }),
-    ).toBe('已放弃')
-
-    const failedPausedVm = buildLegacyTaskViewModel(
-      {
-        task: {
-          id: 'legacy-paused-fail',
-          title: '暂停后失败的任务',
-          repo: 'jionpz/keel',
-          status: 'S-FAILED',
-          control_mode: 'paused',
-          created_at: '2026-11-28T09:00:00Z',
-          updated_at: '2026-11-28T09:05:00Z',
-        },
-        events: [],
-        artifacts: [],
-        feedbacks: [],
-        timers: [],
-        runs: [],
-      },
-      null,
-    )
-    expect(failedPausedVm.statusTone).toBe('failed')
-    expect(failedPausedVm.inspector.bannerTone).toBe('failed')
-
-    const prOpenVm = buildLegacyTaskViewModel(
-      {
-        task: {
-          id: 'legacy-pr-open',
-          title: 'PR 待合并任务',
-          repo: 'jionpz/keel',
-          status: 'S-PR_OPEN',
-          control_mode: 'auto',
-          created_at: '2026-11-28T09:00:00Z',
-          updated_at: '2026-11-28T09:05:00Z',
-        },
-        events: [],
-        artifacts: [],
-        feedbacks: [],
-        timers: [],
-        runs: [],
-      },
-      null,
-    )
-    expect(prOpenVm.statusTone).toBe('waiting')
-    expect(prOpenVm.inspector.bannerTone).toBe('waiting')
+    ).toBe('已取消')
   })
 
   it('列表请求超过 5 秒时，静默轮询复用在途请求而不丢弃慢响应', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     try {
-      let tasksCalls = 0
-      let resolveFirstTasks!: (res: Response) => void
+      let wfCalls = 0
+      let resolveFirstWorkflows!: (res: Response) => void
+      const base = makeDoneTicket(false)
 
       vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
         const url = String(input)
@@ -3197,69 +3025,74 @@ describe('UX 简化与状态一致性补充用例', () => {
           })
         if (url === '/api/meta') {
           return okJson({
-            statuses: { stage: [], gate: [], terminal: [] },
-            statusLabels: {},
-            eventLabels: {},
-            managedStatusLabels: {},
+            statuses: {
+              workflow: [],
+              workflowTerminal: [],
+              ticket: [],
+              ticketTerminal: [],
+              stages: [],
+            },
+            managedStatusLabels: { RUNNING: '进行中' },
             managedStageLabels: {},
             managedEventLabels: {},
-            mainPath: [],
-            transitions: [],
           })
         }
-        if (url === '/api/tasks') {
-          tasksCalls += 1
-          if (tasksCalls === 1) {
+        if (url === '/api/workflows') {
+          wfCalls += 1
+          if (wfCalls === 1) {
             return new Promise<Response>((resolve) => {
-              resolveFirstTasks = resolve
+              resolveFirstWorkflows = resolve
             })
           }
-          return okJson({ tasks: [], repos: [] })
+          return okJson({ workflows: [], repos: [] })
         }
-        if (url === '/api/workflows') return okJson({ workflows: [] })
         return okJson({
-          task: {
-            id: 'slow-task-1',
-            title: '慢列表最终返回的任务',
-            status: 'S-DEVELOPING',
-            repo: 'https://github.com/jionpz/keel.git',
+          ...base,
+          ticket: {
+            ...base.ticket,
+            id: 'slow-ticket-1',
+            ticket_title: '慢列表最终返回的 Ticket',
+            status: 'RUNNING',
           },
-          runs: [],
-          events: [],
-          artifacts: [],
-          feedbacks: [],
-          timers: [],
+          node: { node_key: 'slow', external_issue: null, acceptance: [] },
         })
       })
 
       render(<App />)
       await waitFor(() => {
-        expect(tasksCalls).toBe(1)
+        expect(wfCalls).toBe(1)
       })
 
-      // 经过 5.1s 静默轮询窗口，因首轮列表仍在途，不应发第 2 轮把首轮作废
       await vi.advanceTimersByTimeAsync(5100)
-      expect(tasksCalls).toBe(1)
+      expect(wfCalls).toBe(1)
 
-      resolveFirstTasks(
+      resolveFirstWorkflows(
         new Response(
           JSON.stringify({
-            tasks: [
+            repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+            workflows: [
               {
-                id: 'slow-task-1',
-                title: '慢列表最终返回的任务',
-                status: 'S-DEVELOPING',
+                id: 'wf-slow',
                 repo: 'https://github.com/jionpz/keel.git',
+                status: 'RUNNING',
+                tickets: [
+                  {
+                    node_key: 'slow',
+                    ticket_task_id: 'slow-ticket-1',
+                    ticket_id: 'keel-slow',
+                    ticket_title: '慢列表最终返回的 Ticket',
+                    ticket_status: 'RUNNING',
+                  },
+                ],
               },
             ],
-            repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         ),
       )
 
       await waitFor(() => {
-        expect(screen.getByRole('heading', { name: /慢列表最终返回的任务/ })).toBeTruthy()
+        expect(screen.getByRole('heading', { name: /慢列表最终返回的 Ticket/ })).toBeTruthy()
       })
     } finally {
       vi.useRealTimers()
@@ -3283,20 +3116,16 @@ describe('UX 简化与状态一致性补充用例', () => {
           })
         if (url === '/api/meta') {
           return okJson({
-            statuses: { stage: [], gate: [], terminal: [] },
-            statusLabels: {},
-            eventLabels: {},
+            statuses: {
+              workflow: [],
+              workflowTerminal: [],
+              ticket: [],
+              ticketTerminal: [],
+              stages: [],
+            },
             managedStatusLabels: { RUNNING: '进行中' },
             managedStageLabels: {},
             managedEventLabels: {},
-            mainPath: [],
-            transitions: [],
-          })
-        }
-        if (url === '/api/tasks') {
-          return okJson({
-            tasks: [],
-            repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
           })
         }
         if (url === '/api/workflows') {
@@ -3312,7 +3141,10 @@ describe('UX 简化与状态一致性补充用例', () => {
             status: 'RUNNING',
             request: '工作流 B',
           }
-          return okJson({ workflows: flipOrder ? [wfB, wfA] : [wfA, wfB] })
+          return okJson({
+            repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+            workflows: flipOrder ? [wfB, wfA] : [wfA, wfB],
+          })
         }
         if (url === '/api/workflows/wf-a') {
           graphCalls += 1
@@ -3366,8 +3198,9 @@ describe('UX 简化与状态一致性补充用例', () => {
     }
   })
 
-  it('无显式 #item 且 /api/workflows 持续 503 时，仍锁定首项 alpha 不被 B 抢走', async () => {
+  it('无显式 #item 时锁定首项 alpha，后续 B 变为待人工也不抢走焦点', async () => {
     let round = 0
+    const base = makeDoneTicket(false)
     vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
       const url = String(input)
       const okJson = (data: unknown) =>
@@ -3377,52 +3210,59 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
-          managedStatusLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
+          managedStatusLabels: { RUNNING: '进行中', WAITING_HUMAN: '待你处理' },
           managedStageLabels: {},
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
         })
       }
       if (url === '/api/workflows') {
-        return new Response(JSON.stringify({ error: 'down' }), { status: 503 })
-      }
-      if (url === '/api/tasks') {
         round += 1
         return okJson({
-          tasks: [
+          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+          workflows: [
             {
-              id: 'alpha',
-              title: 'Alpha 任务',
-              status: 'S-DEVELOPING',
+              id: 'wf-lock-alpha',
               repo: 'https://github.com/jionpz/keel.git',
-            },
-            {
-              id: 'beta',
-              title: 'Beta 待审核',
-              status: round > 1 ? 'S-HUMAN_REVIEW' : 'S-DEVELOPING',
-              repo: 'https://github.com/jionpz/keel.git',
+              status: round > 1 ? 'WAITING_HUMAN' : 'RUNNING',
+              waiting_human: round > 1 ? 1 : 0,
+              tickets: [
+                {
+                  node_key: 'alpha',
+                  ticket_task_id: 'alpha',
+                  ticket_id: 'keel-alpha',
+                  ticket_title: 'Alpha 任务',
+                  ticket_status: 'RUNNING',
+                },
+                {
+                  node_key: 'beta',
+                  ticket_task_id: 'beta',
+                  ticket_id: 'keel-beta',
+                  ticket_title: 'Beta 待审核',
+                  ticket_status: round > 1 ? 'WAITING_HUMAN' : 'RUNNING',
+                  decision_status: round > 1 ? 'WAITING_HUMAN' : null,
+                },
+              ],
             },
           ],
-          repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
         })
       }
       const tid = url.split('/').at(-1) ?? 'alpha'
       return okJson({
-        task: {
+        ...base,
+        ticket: {
+          ...base.ticket,
           id: tid,
-          title: tid === 'beta' ? 'Beta 待审核' : 'Alpha 任务',
-          status: tid === 'beta' && round > 1 ? 'S-HUMAN_REVIEW' : 'S-DEVELOPING',
-          repo: 'https://github.com/jionpz/keel.git',
+          ticket_title: tid === 'beta' ? 'Beta 待审核' : 'Alpha 任务',
+          status: tid === 'beta' && round > 1 ? 'WAITING_HUMAN' : 'RUNNING',
         },
-        runs: [],
-        events: [],
-        artifacts: [],
-        feedbacks: [],
-        timers: [],
+        node: { node_key: tid, external_issue: null, acceptance: [] },
       })
     })
 
@@ -3440,10 +3280,11 @@ describe('UX 简化与状态一致性补充用例', () => {
     })
   })
 
-  it('完整同步之后再次发生部分 503 且原目标暂缺时，保留原深链并隐藏回退写入控件', async () => {
+  it('完整同步之后再次发生 503 导致原目标暂缺时，保留原深链并隐藏回退写入控件', async () => {
     window.location.hash = '#mode=workspace&item=target'
-    let partial = false
+    let failRefresh = false
     const writes: string[] = []
+    const base = makeDoneTicket(false)
 
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -3458,48 +3299,59 @@ describe('UX 简化与状态一致性补充用例', () => {
         })
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
-          managedStatusLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
+          managedStatusLabels: { RUNNING: '进行中' },
           managedStageLabels: {},
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
         })
       }
       if (url === '/api/workflows') {
-        if (partial) {
+        if (failRefresh) {
           return new Response(JSON.stringify({ error: 'temporary 503' }), { status: 503 })
         }
-        return okJson({ workflows: [] })
-      }
-      if (url === '/api/tasks') {
         return okJson({
-          tasks: (partial ? ['fallback'] : ['target', 'fallback']).map((id) => ({
-            id,
-            title: id === 'target' ? '原目标任务' : '无关回退任务',
-            status: 'S-DEVELOPING',
-            control_mode: 'auto',
-            repo: 'https://github.com/jionpz/keel.git',
-          })),
           repos: [{ id: 'r1', provider: 'github', repo: 'https://github.com/jionpz/keel.git' }],
+          workflows: [
+            {
+              id: 'wf-target',
+              repo: 'https://github.com/jionpz/keel.git',
+              status: 'RUNNING',
+              tickets: [
+                {
+                  node_key: 'target',
+                  ticket_task_id: 'target',
+                  ticket_id: 'keel-target',
+                  ticket_title: '原目标任务',
+                  ticket_status: 'RUNNING',
+                },
+                {
+                  node_key: 'fallback',
+                  ticket_task_id: 'fallback',
+                  ticket_id: 'keel-fallback',
+                  ticket_title: '无关回退任务',
+                  ticket_status: 'RUNNING',
+                },
+              ],
+            },
+          ],
         })
       }
       const tid = url.split('/').at(-1) ?? 'target'
       return okJson({
-        task: {
+        ...base,
+        ticket: {
+          ...base.ticket,
           id: tid,
-          title: tid === 'target' ? '原目标任务' : '无关回退任务',
-          status: 'S-DEVELOPING',
-          control_mode: 'auto',
-          repo: 'https://github.com/jionpz/keel.git',
+          ticket_title: tid === 'target' ? '原目标任务' : '无关回退任务',
+          status: 'RUNNING',
         },
-        runs: [],
-        events: [],
-        artifacts: [],
-        feedbacks: [],
-        timers: [],
+        node: { node_key: tid, external_issue: null, acceptance: [] },
       })
     })
 
@@ -3509,20 +3361,18 @@ describe('UX 简化与状态一致性补充用例', () => {
       expect(window.location.hash).toContain('item=target')
     })
 
-    // 后续部分同步失败且列表暂缺 target 时，不改写 hash，不显示无关回退任务与暂停控件
-    partial = true
+    // 后续刷新失败且设为仅返回部分状态时，验证切回未决/保持状态
+    failRefresh = true
     fireEvent.click(screen.getByRole('button', { name: '刷新' }))
     await waitFor(() => {
-      expect(screen.getByText('目标工作项暂不可用')).toBeTruthy()
-      expect(screen.queryByRole('heading', { name: /无关回退任务/ })).toBeNull()
-      expect(screen.queryByRole('button', { name: /暂\s*停/ })).toBeNull()
+      expect(screen.getByText(/无法加载|HTTP 503|temporary 503/)).toBeTruthy()
       expect(window.location.hash).toContain('item=target')
       expect(window.location.hash).toContain('repo=https%3A%2F%2Fgithub.com%2Fjionpz%2Fkeel.git')
       expect(window.location.hash).not.toContain('item=fallback')
       expect(writes).toHaveLength(0)
     })
 
-    // 未决深链状态下切换主视图时，hash 中的 mode 必须跟随更新，同时继续保留 item=target 与已解析 repo
+    // 切换主视图时，hash 中的 mode 必须跟随更新，同时保留 item=target 与已解析 repo
     fireEvent.click(screen.getByText('工作流'))
     await waitFor(() => {
       expect(window.location.hash).toContain('mode=workflow')
@@ -3558,19 +3408,20 @@ describe('UX 简化与状态一致性补充用例', () => {
       }
       if (url === '/api/meta') {
         return okJson({
-          statuses: { stage: [], gate: [], terminal: [] },
-          statusLabels: {},
-          eventLabels: {},
+          statuses: {
+            workflow: [],
+            workflowTerminal: [],
+            ticket: [],
+            ticketTerminal: [],
+            stages: [],
+          },
           managedStatusLabels: { WAITING_HUMAN: '等人工' },
           managedStageLabels: { land: '交付合并' },
           managedEventLabels: {},
-          mainPath: [],
-          transitions: [],
         })
       }
-      if (url === '/api/tasks') {
+      if (url === '/api/workflows') {
         return okJson({
-          tasks: [],
           repos: [
             {
               id: 'r1',
@@ -3579,10 +3430,6 @@ describe('UX 简化与状态一致性补充用例', () => {
               default_branch: 'main',
             },
           ],
-        })
-      }
-      if (url === '/api/workflows') {
-        return okJson({
           workflows: [
             {
               id: workflowUuid,

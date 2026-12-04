@@ -74,7 +74,6 @@ import {
   attachNodeTicket,
   claimIssue,
   claimManagedWorkflow,
-  findLegacyIssueConflict,
   getManagedWorkflow,
   insertWorkflowEvidence,
   listWorkflowEvidence,
@@ -265,8 +264,6 @@ export async function createManagedWorkflow(
   const externalIssue = options.externalIssue?.trim()
   if (externalIssue !== undefined && externalIssue === '')
     return err(makeError('SCHEMA_VIOLATION', 'external_issue 不能为空'))
-  if (externalIssue !== undefined && (await findLegacyIssueConflict(repoId, externalIssue)))
-    return err(makeError('CONFLICT', `issue 已在 legacy-v01 引擎运行：${externalIssue}`))
 
   let resolvedBaseline: string
   let configDigest: string
@@ -604,13 +601,6 @@ export async function commitManagedWorkflowPlan(
   if (!plan.ok) return plan
   const verification = allowReplan ? await readRepoVerification(workflow.repo_id) : ok(undefined)
   if (!verification.ok) return verification
-  for (const ticket of plan.value.plan.tickets) {
-    if (
-      ticket.external_issue !== undefined &&
-      (await findLegacyIssueConflict(workflow.repo_id, ticket.external_issue))
-    )
-      return err(makeError('CONFLICT', `issue 已在 legacy-v01 引擎运行：${ticket.external_issue}`))
-  }
   try {
     const value = await asRole('keel_control', (c) =>
       commitPlanLocked(
@@ -635,13 +625,6 @@ async function commitPlanWithClaim(
   plan: JstackRoutePlan,
   digest: string,
 ): Promise<Result<{ readonly version: number; readonly nodeKeys: readonly string[] }>> {
-  for (const ticket of plan.tickets) {
-    if (
-      ticket.external_issue !== undefined &&
-      (await findLegacyIssueConflict(claim.workflow.repo_id, ticket.external_issue))
-    )
-      return err(makeError('CONFLICT', `issue 已在 legacy-v01 引擎运行：${ticket.external_issue}`))
-  }
   try {
     const committed = await withManagedWorkflowClaim(claim, async (c) =>
       commitPlanLocked(c, claim.workflow, routePackage, plan, digest, false),

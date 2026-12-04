@@ -58,59 +58,24 @@ module.exports = {
     },
 
     {
-      name: 'transition-must-be-pure',
+      name: 'managed-state-machine-must-be-pure',
       severity: 'error',
       comment:
-        'ADR-0003 硬约束：状态转移必须是纯函数，不得内联 I/O。' +
-        '本规则一次性挡住三类违规：Node 内置 I/O 模块、任意 npm 依赖、其他平面。' +
-        '它同时服务于可重放性（docs/04-state-machine.md §5.3）' +
-        '与「日后换 Temporal 不成为陷阱」这两件事。' +
-        '注意：Date.now() / Math.random() 是全局而非 import，本规则看不见 —— ' +
-        '那部分由 scripts/check-purity.ts 覆盖。',
+        'ADR-0003 / ADR-0020 硬约束：managed 状态机与转移表必须是纯函数，不得内联 I/O。' +
+        '本规则一次性挡住三类违规：Node 内置 I/O 模块、任意 npm 依赖、其他实现层。' +
+        'Date.now() / Math.random() / process.* 等全局由 scripts/check-purity.ts 覆盖。',
       from: {
-        path: '^src/control/transition',
-        // 测试文件不是转移函数本身，它是验证转移函数的东西，需要 import vitest。
-        // 放行它的口子由下面的 production-must-not-import-tests 堵住。
-        pathNot: '\\.test\\.ts$',
+        path: '^src/control/managed/state-machine\\.ts$',
       },
-      to: { pathNot: `^src/control/transition|${ONLY_SHARED_AND_GENERATED}` },
+      to: { pathNot: `^src/contracts/managed\\.ts$|${ONLY_SHARED_AND_GENERATED}` },
     },
 
     {
       name: 'production-must-not-import-tests',
       severity: 'error',
-      comment:
-        '生产代码不得 import 测试文件。' +
-        '若无此规则，transition-must-be-pure 对 .test.ts 的豁免就成了口子 —— ' +
-        '可以把不纯的东西写进 .test.ts 再从 index.ts 引进来。',
+      comment: '生产代码不得 import 测试文件。',
       from: { pathNot: '\\.test\\.ts$' },
       to: { path: '\\.test\\.ts$' },
-    },
-
-
-    {
-      name: 'policy-must-be-pure',
-      severity: 'error',
-      comment:
-        'Policy 求值必须是纯函数（docs/05-contracts/policy-engine.md §4.1）：' +
-        'facts 只能来自 Fact Plane，求值不得读时钟、查外部系统或调 LLM。' +
-        '与 transition 同理，这是可重放性的前提。' +
-        'Date.now() 等全局由 scripts/check-purity.ts 覆盖。',
-      from: { path: '^src/control/policy', pathNot: '\\.test\\.ts$' },
-      to: { pathNot: `^src/control/policy|^src/contracts|${ONLY_SHARED_AND_GENERATED}` },
-    },
-
-
-    {
-      name: 'driver-must-not-touch-execution',
-      severity: 'error',
-      comment:
-        'Workflow driver 属 Control Plane，硬约束是「绝不直接调用 LLM」。' +
-        'driver 必须做 I/O（它不是纯的），但它不该依赖 Execution Plane —— ' +
-        '派发会话是 SessionManager 的事，driver 只创建 run 记录。' +
-        '这条规则是「控制平面不调 LLM」的结构性保证。',
-      from: { path: '^src/control/driver', pathNot: '\\.test\\.ts$' },
-      to: { path: '^src/execution' },
     },
 
     {

@@ -112,20 +112,66 @@ describe('JT-07 doctor', () => {
     }
   })
 
-  it('Linux full 因缺少写执行沙箱被阻断，但仍分别报告读取与凭据状态', async () => {
-    const report = await collectDoctorReport('omp', deps())
+  it('Linux 缺少 bwrap 时阻断并给出安装指引，同时保留读取与凭据状态', async () => {
+    const base = deps({ platform: 'linux' })
+    const report = await collectDoctorReport('omp', {
+      ...base,
+      run: (bin, args) => {
+        if (bin === 'bwrap' || bin === '/usr/bin/bwrap') {
+          return { ok: false, output: '', errorCode: 'ENOENT' }
+        }
+        return base.run?.(bin, args) ?? { ok: false, output: '' }
+      },
+    })
     expect(report.ok).toBe(false)
     expect(report.scope).toBe('full')
     expect(report.managed_read.supported).toBe(true)
     expect(report.managed_write.supported).toBe(false)
-    expect(report.blockers.join('\n')).toContain('managed_write')
-    expect(report.warnings.join('\n')).toContain('写沙箱目前只支持 macOS sandbox-exec')
+    expect(report.blockers.join('\n')).toContain('bubblewrap')
     expect(report.github.credential).toBe('available')
     const omp = report.harnesses.find((harness) => harness.id === 'omp')
     expect(omp?.verification).toBe('native-live')
     expect(omp?.credentials.status).toBe('unknown')
     expect(report.warnings.join('\n')).toContain('凭据未验证')
     expect(JSON.stringify(report)).not.toContain('token-is-not-in-report')
+  })
+
+  it('Linux userns/AppArmor 受限时准确诊断阻断原因', async () => {
+    const base = deps({ platform: 'linux' })
+    const report = await collectDoctorReport('omp', {
+      ...base,
+      run: (bin, args) => {
+        if (bin === 'bwrap') {
+          return {
+            ok: false,
+            output: '',
+            stderr: 'bwrap: setting up uid map: Permission denied',
+          }
+        }
+        return base.run?.(bin, args) ?? { ok: false, output: '' }
+      },
+    })
+    expect(report.ok).toBe(false)
+    expect(report.managed_write.supported).toBe(false)
+    expect(report.blockers.join('\n')).toContain('user namespace')
+  })
+
+  it('Linux bwrap 可用时 full 范围就绪，后端为 linux-bwrap', async () => {
+    const report = await collectDoctorReport('omp', deps({ platform: 'linux', arch: 'x64' }))
+    expect(report.ok).toBe(true)
+    expect(report.managed_read.supported).toBe(true)
+    expect(report.managed_write).toMatchObject({
+      supported: true,
+      backend: 'linux-bwrap',
+    })
+    expect(report.blockers).toEqual([])
+  })
+
+  it('不支持的平台（如 win32）在 full 范围阻断并告警', async () => {
+    const report = await collectDoctorReport('omp', deps({ platform: 'win32' }))
+    expect(report.ok).toBe(false)
+    expect(report.managed_write.supported).toBe(false)
+    expect(report.warnings.join('\n')).toContain('macOS sandbox-exec 与 Linux bubblewrap')
   })
 
   it('macOS full 范围同时就绪 managed_read 与 managed_write，无平台互斥警告', async () => {

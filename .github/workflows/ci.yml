@@ -104,6 +104,7 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
 
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - run: pnpm install --frozen-lockfile
       - run: docker version
       - run: pnpm run check:isolation

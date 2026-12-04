@@ -2,14 +2,9 @@
 
 import type { GitPushGateway } from '../contracts/git-push.js'
 import type { ManagedInference } from '../contracts/managed.js'
-import { WorkflowDriver } from '../control/driver/driver.js'
-import { LivenessStore } from '../control/liveness/store.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
-import { RuleBasedPolicyEngine } from '../control/policy/engine.js'
-import { DEFAULT_RULESET } from '../control/policy/ruleset.js'
 import {
   createChecksComponent,
-  createMaintenanceComponent,
   createManagedComponent,
   createMemoryComponent,
   createOutboxComponent,
@@ -39,17 +34,10 @@ import { acquireResidentLock, lockErrorMessage } from '../fact/resident-lock.js'
 import { type PollerSignalSource, runPollerForever } from '../ingress/poller.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
 import { parseArgs } from './argv.js'
-import { resolveHumanReviewTtlMs } from './human-review-ttl.js'
+import { type HarnessId, resolveOptionalModel } from './harness-options.js'
 import { createManagedTicketWorker } from './managed.js'
 import { loadManagedHarnessRouting } from './managed-harness-routing.js'
 import { buildPollerRuntime, type PollerMainDeps } from './poller.js'
-import {
-  type CiMode,
-  type HarnessId,
-  parseCiMode,
-  parseWallClock,
-  resolveOptionalModel,
-} from './run-task.js'
 
 type FlagValue = string | number | boolean
 
@@ -85,13 +73,6 @@ function noPositionals(positionals: readonly string[]): void {
   if (positionals.length > 0) throw new Error(`不接受位置参数：${positionals.join(' ')}`)
 }
 
-function ciMode(flags: Readonly<Record<string, FlagValue>>): CiMode {
-  const raw = optionalString(flags, 'ci')
-  const result = parseCiMode(raw ?? 'real')
-  if (!result.ok) throw new Error(result.error.detail)
-  return result.value
-}
-
 export interface ServiceMainDeps {
   readonly acquireLock?: (role: ResidentRole) => Promise<ResidentLock | null>
   readonly signals?: ServiceSignalSource
@@ -108,31 +89,28 @@ export interface ServiceMainDeps {
 
 export const SERVICE_HELP = `用法: keel serve [选项]
 
-统一常驻服务：GitHub issue 双引擎接入、决策/天问、ticket 与 workflow 执行、
-项目摘要草稿、timer/巡检、受控 action outbox、issue 回写投递和 required checks。
+统一常驻服务：managed GitHub issue 接入、决策/天问、ticket 与 workflow 执行、
+项目摘要草稿、受控 action outbox、issue 回写投递和 required checks。
 SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出。
 
 选项:
   --harness omp|claude|pi   显式指定时统一覆盖 managed 阶段与 ingress 预检的 Harness
   --model <id>              也可设 KEEL_MODEL；未指定时不传模型
   --no-ingress              不运行 GitHub issue 接入 poller（默认运行）
-  --ci passed|failed|real   ingress legacy 任务使用的 CI 模式，缺省 real
   --concurrency <n>         ingress 在途驱动上限，缺省 3
   --ingress-interval <ms>   ingress 扫描间隔，缺省 60000
   --managed-interval <ms>   managed 空闲轮询间隔，缺省 1000
   --outbox-interval <ms>    outbox 空闲轮询间隔，缺省 2000
   --checks-interval <ms>    required checks 轮询间隔，缺省 10000
-  --maintenance-interval <ms> timer/巡检间隔，缺省 5000
   --memory-interval <ms>    摘要草稿扫描间隔，缺省 30000
   --heartbeat-ms <ms>       角色心跳最长间隔，缺省 10000
-  --wall-clock <秒>         --ingress 的 legacy-v01 stage 墙钟覆盖
   --help, -h
 
 说明:
-  ingress 按仓库 ingress_engine（legacy | managed）分派 open issue：managed 仓库自动基于
-  remote_mirror 基线创建 workflow 并由本服务持续推进至 PR_READY 或受控自动合并（merged），含关闭对账与 PR 未合并重驱动；
+  ingress 扫描 managed 仓库，基于 remote_mirror 基线创建 workflow 并由本服务持续推进至
+  PR_READY 或受控自动合并（merged），含关闭对账与 PR 未合并重驱动；
   --no-ingress 时仅推进已持久化工作。
-  outbox 同步投递 issue_delivery 中的 GitHub 评论回写（同时覆盖 legacy 与 managed）。
+  outbox 同步投递 issue_delivery 中的 GitHub 评论回写。
   KEEL_JSTACK_ROUTE_PACKAGE 为 managed 仓库提供全局 pr_ready/merged route 包路径回退。
   KEEL_MANAGED_HARNESS_ROUTING_FILE 提供 managed 阶段路由；缺省读取 KEEL_HARNESS。
   KEEL_MODEL_PROFILES_FILE / KEEL_MODEL_PROFILE 提供部署方模型路由；项目不预设模型。
@@ -149,12 +127,10 @@ function buildDefaultComponents(options: {
   readonly model?: string
   readonly modelRouting: ModelRoutingSettings
   readonly now: () => string
-  readonly liveness: LivenessStore
   readonly intervals: {
     readonly managed: number
     readonly outbox: number
     readonly checks: number
-    readonly maintenance: number
     readonly memory: number
   }
   readonly ingress?: {
@@ -168,8 +144,6 @@ function buildDefaultComponents(options: {
     options.worker.pullRequests === undefined
       ? { ...options.worker, pullRequests: provider }
       : options.worker
-  const ttl = resolveHumanReviewTtlMs(process.env.KEEL_HUMAN_REVIEW_TTL_H)
-  if (!ttl.ok) throw new Error(ttl.error.detail)
   const components: ServiceComponent[] = [
     {
       ...createManagedComponent({
@@ -186,22 +160,6 @@ function buildDefaultComponents(options: {
     {
       ...createMemoryComponent(),
       intervalMs: options.intervals.memory,
-    },
-    {
-      ...createMaintenanceComponent({
-        workerDeps: {
-          driver: new WorkflowDriver(
-            new RuleBasedPolicyEngine(DEFAULT_RULESET),
-            undefined,
-            undefined,
-            ttl.value,
-          ),
-          now: options.now,
-          store: options.liveness,
-          humanReviewTtlMs: ttl.value,
-        },
-      }),
-      intervalMs: options.intervals.maintenance,
     },
     {
       ...createOutboxComponent({
@@ -262,7 +220,6 @@ export async function serveMain(
 ): Promise<void> {
   const now = deps.now ?? (() => new Date().toISOString())
   const locks: ResidentLock[] = []
-  let liveness: LivenessStore | undefined
   try {
     const { positionals, flags } = parseArgs(argv)
     if (flags.help === true) {
@@ -275,16 +232,13 @@ export async function serveMain(
       'model',
       'ingress',
       'no-ingress',
-      'ci',
       'concurrency',
       'ingress-interval',
       'managed-interval',
       'outbox-interval',
       'checks-interval',
-      'maintenance-interval',
       'memory-interval',
       'heartbeat-ms',
-      'wall-clock',
     ])
     for (const key of Object.keys(flags)) {
       if (!allowed.has(key)) throw new Error(`未知选项：--${key}`)
@@ -292,7 +246,6 @@ export async function serveMain(
 
     if (flags.ingress === true && flags['no-ingress'] === true)
       throw new Error('--ingress 与 --no-ingress 不能同时使用')
-    // 单一服务入口默认覆盖接入；--no-ingress 仅用于明确只处理已持久化 managed 工作。
     const withIngress = flags['no-ingress'] !== true
     const cliHarness = optionalString(flags, 'harness')
     const harnessRouting = loadManagedHarnessRouting(cliHarness, process.env)
@@ -309,16 +262,12 @@ export async function serveMain(
       })
       if (!preflight.ok) throw new Error(preflight.error.detail)
     }
-    const ci = ciMode(flags)
     const concurrency = positiveInteger(flags, 'concurrency', 3)
     if (concurrency > 3) throw new Error('--concurrency 不能超过全局 RUNNING 上限 3')
     const ingressInterval = positiveInteger(flags, 'ingress-interval', 60_000)
-    const wallClock = parseWallClock(flags['wall-clock'])
-    if (!wallClock.ok) throw new Error(wallClock.error.detail)
 
     const acquire = deps.acquireLock ?? acquireResidentLock
     locks.push(await acquireLockOrThrow('keel-service', acquire))
-    locks.push(await acquireLockOrThrow('timer-worker', acquire))
     if (withIngress) locks.push(await acquireLockOrThrow('poller', acquire))
 
     await assertServiceSchema()
@@ -340,11 +289,9 @@ export async function serveMain(
               ...(deps.provider === undefined ? {} : { provider: deps.provider }),
             }
       const built = await buildPollerRuntime({
-        ci,
         harness: ingressHarness,
         ...(model.value === undefined ? {} : { model: model.value }),
         modelRouting: routing.value,
-        ...(wallClock.value === undefined ? {} : { wallClockS: wallClock.value }),
         ...(pollerDeps === undefined ? {} : { deps: pollerDeps }),
         now,
       })
@@ -367,7 +314,6 @@ export async function serveMain(
 
     let components = deps.components
     if (components === undefined) {
-      liveness = new LivenessStore()
       const reviewRework =
         deps.reviewRework === undefined
           ? parseReviewReworkConfig(process.env)
@@ -383,12 +329,10 @@ export async function serveMain(
         ...(model.value === undefined ? {} : { model: model.value }),
         modelRouting: routing.value,
         now,
-        liveness,
         intervals: {
           managed: positiveInteger(flags, 'managed-interval', 1_000),
           outbox: positiveInteger(flags, 'outbox-interval', 2_000),
           checks: positiveInteger(flags, 'checks-interval', 10_000),
-          maintenance: positiveInteger(flags, 'maintenance-interval', 5_000),
           memory: positiveInteger(flags, 'memory-interval', 30_000),
         },
         ...(ingressDeps === undefined
@@ -416,7 +360,6 @@ export async function serveMain(
     console.error(`serve: ${detail}`)
     process.exitCode = 1
   } finally {
-    if (liveness !== undefined) await liveness.close().catch(() => undefined)
     for (const lock of locks.reverse()) await lock.release().catch(() => undefined)
     await (deps.closePool ?? closePool)().catch(() => undefined)
   }

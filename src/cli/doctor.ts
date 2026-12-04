@@ -18,14 +18,23 @@ import { OMP_CAPABILITIES } from '../execution/adapters/omp.js'
 import { PI_CAPABILITIES } from '../execution/adapters/pi.js'
 import { tierOf } from '../execution/adapters/tier.js'
 import { selectManagedPiModel } from '../execution/isolation/managed-env.js'
-import { DEFAULT_SANDBOX_EXEC, type OsSandboxBackend } from '../execution/isolation/os-sandbox.js'
+import {
+  DEFAULT_BWRAP,
+  DEFAULT_SANDBOX_EXEC,
+  type OsSandboxBackend,
+} from '../execution/isolation/os-sandbox.js'
 import { asRole } from '../fact/db.js'
 import { resolveGitHubToken } from '../fact/github-auth.js'
 import type { CapabilityId, HarnessTier } from '../shared/ids.js'
 import { parseArgs } from './argv.js'
-import { type HarnessId, resolveHarness } from './run-task.js'
+import { type HarnessId, resolveHarness } from './harness-options.js'
 
-type CommandOutcome = { readonly ok: boolean; readonly output: string }
+type CommandOutcome = {
+  readonly ok: boolean
+  readonly output: string
+  readonly errorCode?: string
+  readonly stderr?: string
+}
 type CredentialStatus = 'ready' | 'missing' | 'unknown'
 type Verification = 'native-live' | 'compat-live' | 'deterministic-only'
 export type DoctorScope = 'full' | 'ticket'
@@ -162,14 +171,17 @@ function defaultRun(bin: string, args: readonly string[]): CommandOutcome {
     })
     return { ok: true, output: String(output) }
   } catch (error) {
-    const output =
-      typeof error === 'object' &&
-      error !== null &&
-      'stdout' in error &&
-      typeof error.stdout === 'string'
-        ? error.stdout
-        : ''
-    return { ok: false, output }
+    const obj =
+      typeof error === 'object' && error !== null ? (error as Record<string, unknown>) : {}
+    const output = typeof obj.stdout === 'string' ? obj.stdout : ''
+    const stderr = typeof obj.stderr === 'string' ? obj.stderr : ''
+    const errorCode = typeof obj.code === 'string' ? obj.code : undefined
+    return {
+      ok: false,
+      output,
+      ...(stderr === '' ? {} : { stderr }),
+      ...(errorCode === undefined ? {} : { errorCode }),
+    }
   }
 }
 
@@ -304,29 +316,77 @@ function safeDetail(error: unknown): string {
   return text.replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgres://***').slice(0, 1000)
 }
 
+const BWRAP_PROBE_ARGS = [
+  '--unshare-user',
+  '--unshare-pid',
+  '--unshare-net',
+  '--die-with-parent',
+  '--ro-bind',
+  '/',
+  '/',
+  'true',
+] as const
+
 function managedWriteReadiness(
   platform: NodeJS.Platform,
   run: (bin: string, args: readonly string[]) => CommandOutcome,
 ): DoctorReport['managed_write'] {
-  if (platform !== 'darwin') {
+  if (platform === 'darwin') {
+    const probe = run(DEFAULT_SANDBOX_EXEC, ['-p', '(version 1)(allow default)', '/usr/bin/true'])
+    if (!probe.ok) {
+      return {
+        supported: false,
+        backend: null,
+        detail: `无法启动 ${DEFAULT_SANDBOX_EXEC}；managed 写执行拒绝无沙箱运行`,
+      }
+    }
     return {
-      supported: false,
-      backend: null,
-      detail: `managed 写执行需要 macOS sandbox-exec；当前 ${platform} 尚未接入`,
+      supported: true,
+      backend: 'macos-sandbox-exec',
+      detail: 'macOS sandbox-exec 可启动；实际文件、网络与凭据边界仍需真实负例验证',
     }
   }
-  const probe = run(DEFAULT_SANDBOX_EXEC, ['-p', '(version 1)(allow default)', '/usr/bin/true'])
-  if (!probe.ok) {
+
+  if (platform === 'linux') {
+    let probe = run('bwrap', BWRAP_PROBE_ARGS)
+    if (!probe.ok && probe.errorCode === 'ENOENT') {
+      const fallback = run(DEFAULT_BWRAP, BWRAP_PROBE_ARGS)
+      if (fallback.ok || fallback.errorCode !== 'ENOENT') probe = fallback
+    }
+    if (!probe.ok) {
+      const text = `${probe.stderr ?? ''}\n${probe.output}`.trim()
+      if (probe.errorCode === 'ENOENT') {
+        return {
+          supported: false,
+          backend: null,
+          detail:
+            '找不到 bubblewrap（bwrap）；请安装（如 apt install bubblewrap），managed 写执行拒绝无沙箱运行',
+        }
+      }
+      if (/uid map|userns|namespace|permission denied|eperm|operation not permitted/i.test(text)) {
+        return {
+          supported: false,
+          backend: null,
+          detail: `bubblewrap 无法创建非特权 user namespace（可能受 AppArmor/sysctl kernel.apparmor_restrict_unprivileged_userns 限制）：${text || 'EPERM'}`,
+        }
+      }
+      return {
+        supported: false,
+        backend: null,
+        detail: `无法启动 bubblewrap（bwrap）${text ? `：${text}` : ''}；managed 写执行拒绝无沙箱运行`,
+      }
+    }
     return {
-      supported: false,
-      backend: null,
-      detail: `无法启动 ${DEFAULT_SANDBOX_EXEC}；managed 写执行拒绝无沙箱运行`,
+      supported: true,
+      backend: 'linux-bwrap',
+      detail: 'Linux bubblewrap（bwrap）可启动；实际文件、网络与凭据边界仍需真实负例验证',
     }
   }
+
   return {
-    supported: true,
-    backend: 'macos-sandbox-exec',
-    detail: 'macOS sandbox-exec 可启动；实际文件、网络与凭据边界仍需真实负例验证',
+    supported: false,
+    backend: null,
+    detail: `managed 写执行仅支持 macOS sandbox-exec 与 Linux bubblewrap；当前 ${platform} 不支持`,
   }
 }
 
@@ -414,8 +474,10 @@ export async function collectDoctorReport(
   if (scope === 'full' && !managedRead.supported)
     blockers.push(`managed_read：${managedRead.detail}`)
   if (!managedWrite.supported) blockers.push(`managed_write：${managedWrite.detail}`)
-  if (platform !== 'darwin')
-    warnings.push('写沙箱目前只支持 macOS sandbox-exec；当前平台无法执行 managed 写阶段。')
+  if (platform !== 'darwin' && platform !== 'linux')
+    warnings.push(
+      '写沙箱目前仅支持 macOS sandbox-exec 与 Linux bubblewrap；当前平台无法执行 managed 写阶段。',
+    )
   if (githubToken === undefined) blockers.push('GitHub 凭据不可用，ingress 与 PR 网关会阻断')
   if (selected.credentials.status === 'unknown')
     warnings.push(`选定 Harness 凭据未验证：${selected.credentials.method}`)

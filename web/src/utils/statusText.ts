@@ -21,26 +21,6 @@ const MANAGED_STATUS_LABELS: Readonly<Record<string, string>> = {
   SUCCEEDED: '已成功',
 }
 
-const LEGACY_STATUS_LABELS: Readonly<Record<string, string>> = {
-  'S-NEW': '进行中',
-  'S-NEED_CLARIFICATION': '待你处理',
-  'S-PM_ANALYZING': '进行中',
-  'S-BRAINSTORM': '进行中',
-  'S-RFC_DRAFT': '进行中',
-  'S-RFC_READY': '进行中',
-  'S-DEVELOPING': '进行中',
-  'S-HUMAN_REVIEW': '待你处理',
-  'S-QA': '进行中',
-  'S-REVIEW': '进行中',
-  'S-REVISING': '进行中',
-  'S-PR_OPEN': 'PR 待合并',
-  'S-PAUSED': '已暂停',
-  'S-DONE': '已完成',
-  'S-FAILED': '已失败',
-  'S-REJECTED': '已放弃',
-  'S-ABANDONED': '已放弃',
-}
-
 /**
  * 主界面只展示统一的人话状态；原始状态码只允许出现在「技术详情」。
  * 已知状态优先本地词表，未知状态才回退 meta 文案，最后给中性占位，避免泄漏内部代码。
@@ -48,13 +28,7 @@ const LEGACY_STATUS_LABELS: Readonly<Record<string, string>> = {
 export function humanStatusLabel(status: string, meta?: ConsoleMeta | null): string {
   const key = status.trim()
   if (!key) return '状态未知'
-  const isLegacy = key.startsWith('S-')
-  const labels = isLegacy ? LEGACY_STATUS_LABELS : MANAGED_STATUS_LABELS
-  return (
-    labels[key] ??
-    (isLegacy ? meta?.statusLabels?.[key] : meta?.managedStatusLabels?.[key]) ??
-    '状态未知'
-  )
+  return MANAGED_STATUS_LABELS[key] ?? meta?.managedStatusLabels?.[key] ?? '状态未知'
 }
 
 export type StatusTone = 'running' | 'waiting' | 'done' | 'failed' | 'paused' | 'neutral'
@@ -69,14 +43,7 @@ export function statusToneOf(
   },
 ): StatusTone {
   const key = status.trim()
-  if (
-    key === 'FAILED' ||
-    key === 'PR_CHECKS_FAILED' ||
-    key === 'CANCELLED' ||
-    key === 'S-FAILED' ||
-    key === 'S-REJECTED' ||
-    key === 'S-ABANDONED'
-  ) {
+  if (key === 'FAILED' || key === 'PR_CHECKS_FAILED' || key === 'CANCELLED') {
     return 'failed'
   }
   if (
@@ -84,35 +51,23 @@ export function statusToneOf(
     key === 'PR_READY' ||
     key === 'MERGED' ||
     key === 'ARCHIVED' ||
-    key === 'SUCCEEDED' ||
-    key === 'S-DONE'
+    key === 'SUCCEEDED'
   ) {
     return 'done'
   }
   if (opts?.needsHuman) return 'waiting'
   if (opts?.controlMode === 'paused') return 'paused'
   if (opts?.decisionStatus === 'PROCESSING' && key === 'WAITING_HUMAN') return 'running'
-  if (key === 'PAUSED' || key === 'S-PAUSED') {
+  if (key === 'PAUSED') {
     return 'paused'
   }
-  if (
-    key === 'WAITING_HUMAN' ||
-    key === 'S-HUMAN_REVIEW' ||
-    key === 'S-NEED_CLARIFICATION' ||
-    key === 'S-PR_OPEN'
-  ) {
+  if (key === 'WAITING_HUMAN') {
     return 'waiting'
   }
   if (key === 'PENDING' || key === 'READY' || key === 'WAITING_GATEWAY') {
     return 'neutral'
   }
-  if (
-    key === 'RUNNING' ||
-    key === 'CHECKING' ||
-    key === 'PR_OPENED' ||
-    key === 'ROUTING' ||
-    key.startsWith('S-')
-  ) {
+  if (key === 'RUNNING' || key === 'CHECKING' || key === 'PR_OPENED' || key === 'ROUTING') {
     return 'running'
   }
   return 'neutral'

@@ -17,7 +17,7 @@
  *   pnpm run test:acceptance -- src/acceptance/zero-touch-merge.acceptance.test.ts
  */
 
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -40,8 +40,43 @@ import { GitHubProvider, ownerRepo } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../generated/managed.js'
 import { sha256Text } from '../shared/canonical-json.js'
-import { gh } from './gh-issue-helpers.js'
-import { preflightGitHub } from './preflight.js'
+
+function gh(args: readonly string[]): string {
+  const t = readTokenFromEnv()
+  const env = t === undefined ? process.env : { ...process.env, GH_TOKEN: t, GITHUB_TOKEN: t }
+  return execFileSync('gh', [...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env,
+  })
+}
+
+async function preflightGitHub(remoteUrl: string, ghToken: string): Promise<void> {
+  const slug = ownerRepo(remoteUrl)
+  const headers = {
+    Authorization: `Bearer ${ghToken}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+  }
+  const repoRes = await fetch(`https://api.github.com/repos/${slug}`, { headers })
+  await repoRes.text()
+  if (repoRes.status !== 200) {
+    throw new Error(`token 读不到 ${slug}（GET /repos → HTTP ${repoRes.status}）`)
+  }
+  const prRes = await fetch(`https://api.github.com/repos/${slug}/pulls`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: '[keel-preflight] permission probe',
+      head: `ai/keel-preflight-${randomUUID().slice(0, 8)}`,
+      base: 'main',
+    }),
+  })
+  await prRes.text()
+  if (prRes.status !== 422) {
+    throw new Error(`PR 写权限探针返回非预期状态（POST /pulls → HTTP ${prRes.status}）`)
+  }
+}
 
 const run = promisify(execFile)
 const token = readTokenFromEnv()
@@ -173,8 +208,8 @@ async function createTempLabelAndIssue(opts: {
   const url = out
     .trim()
     .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.startsWith('https://'))
+    .map((line: string) => line.trim())
+    .filter((line: string) => line.startsWith('https://'))
     .at(-1)
   if (url === undefined) {
     throw new Error(`gh issue create 未返回 URL: ${out}`)
@@ -550,8 +585,6 @@ describe('Zero-Touch Merge + 红线降级真实 GitHub 验收', () => {
           '1000',
           '--checks-interval',
           '2000',
-          '--maintenance-interval',
-          '5000',
           '--memory-interval',
           '10000',
         ],
@@ -785,8 +818,6 @@ describe('Zero-Touch Merge + 红线降级真实 GitHub 验收', () => {
           '1000',
           '--checks-interval',
           '2000',
-          '--maintenance-interval',
-          '5000',
           '--memory-interval',
           '10000',
         ],

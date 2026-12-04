@@ -33,9 +33,9 @@ interface Fixture {
 async function seed(options: { readonly outbox?: 'PENDING' | 'UNCERTAIN' } = {}): Promise<Fixture> {
   const repoId = randomUUID()
   const taskId = randomUUID()
-  const legacyTaskId = randomUUID()
   const questionId = randomUUID()
   const ticketId = randomUUID()
+  const stageId = randomUUID()
   const intentId = randomUUID()
   const outboxId = randomUUID()
   const blobDir = await tempDir('blob')
@@ -62,11 +62,6 @@ async function seed(options: { readonly outbox?: 'PENDING' | 'UNCERTAIN' } = {})
       [taskId, repoId, packageDigest],
     )
     await c.query(
-      `INSERT INTO task(id,status,title,repo_id,base_branch,work_branch)
-       VALUES($1,'S-NEW','backup fixture',$2,'main','ai/backup-fixture')`,
-      [legacyTaskId, repoId],
-    )
-    await c.query(
       `INSERT INTO managed_question(id,task_id,question,options,status)
        VALUES($1,$2,'backup?','["yes","no"]'::jsonb,'WAITING_HUMAN')`,
       [questionId, taskId],
@@ -75,35 +70,36 @@ async function seed(options: { readonly outbox?: 'PENDING' | 'UNCERTAIN' } = {})
       taskId,
       questionId,
     ])
-
-    // artifact 需要一个 event 的全局逻辑序；body 指向内容寻址 blob。
-    const event = await c.query<{ seq: string }>(
-      `INSERT INTO event(task_id,type,payload)
-       VALUES($1,'BackupFixture','{}'::jsonb) RETURNING seq`,
-      [legacyTaskId],
+    await c.query(
+      `INSERT INTO managed_ticket_task(
+        id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
+        worktree_path,current_stage,status
+      ) VALUES($1,$2,$3,'backup-ticket','backup ticket',$4,'/tmp/backup-worktree',
+               'land',$5)`,
+      [
+        ticketId,
+        repoId,
+        packageDigest,
+        'b'.repeat(40),
+        options.outbox === undefined ? 'DONE' : 'WAITING_GATEWAY',
+      ],
     )
     await c.query(
-      `INSERT INTO artifact(
-        id,task_id,kind,key,version,schema_version,body,committed_at_seq
-      ) VALUES($1,$2,'checkpoint','backup',1,'1.0',
-               $3::jsonb,$4)`,
+      `INSERT INTO managed_ticket_stage(
+        id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,
+        input_digest,result,evidence
+      ) VALUES($1,$2,'execute',1,'SUCCEEDED',$3,$4,$4,$5,$6::jsonb,'{}'::jsonb)`,
       [
-        randomUUID(),
-        legacyTaskId,
+        stageId,
+        ticketId,
+        packageDigest,
+        'b'.repeat(40),
+        HASH,
         JSON.stringify({ $ref: `blob://${blobHash}`, size: 20, preview: 'backup' }),
-        event.rows[0]?.seq,
       ],
     )
 
     if (options.outbox !== undefined) {
-      await c.query(
-        `INSERT INTO managed_ticket_task(
-          id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
-          worktree_path,current_stage,status
-        ) VALUES($1,$2,$3,'backup-ticket','backup ticket',$4,'/tmp/backup-worktree',
-                 'land','WAITING_GATEWAY')`,
-        [ticketId, repoId, packageDigest, 'b'.repeat(40)],
-      )
       await c.query(
         `INSERT INTO managed_action_intent(
           id,task_id,project_id,repo_id,action,remote_url,base_branch,head_branch,

@@ -2,17 +2,18 @@
 
 > 状态：环境 allowlist、容器规格校验、真实 Docker 负例探针、Pi/Claude Code/OMP
 > 的真实 agent 级凭据负例、managed ticket worker 的逐次隔离 HOME/TMPDIR，以及
-> macOS 操作系统沙箱已接入。managed 写执行现在要求操作系统沙箱；没有可证明沙箱的
-> 平台在启动期拒绝，不降级为宿主用户权限执行。
+> macOS（`sandbox-exec`）与 Linux（`bubblewrap` / `bwrap`）操作系统沙箱已接入。
+> managed 写执行现在要求操作系统沙箱；没有可证明沙箱的平台在启动期拒绝，
+> 不降级为宿主用户权限执行。
 
 本门禁检查 managed 写执行器的启动边界：环境是否只有 allowlist、容器是否只有
 一个只读 workspace 挂载、workspace 是否为独立 git 顶层、宿主 HOME/gh/SSH 是否
 不挂载、容器是否没有外部网络。它**不宣称**已经证明任意真实 agent 看不到其他项目
 目录：容器探针证明挂载与网络边界，agent 级探针证明隔离 HOME/配置下三种 CLI 拿不到
 GitHub/SSH 凭据。managed 写执行已经通过 outbox / PR 网关开放，但运行仍在宿主用户
-权限内，不能把本文件当作容器级或多租户级隔离证明。macOS 上的沙箱机制是
-`sandbox-exec` 进程沙箱，不是容器，也不是独立低权限用户；它提供文件系统、网络和
-keychain 边界，但宿主 uid 仍是同一用户。
+权限内，不能把本文件当作容器级或多租户级隔离证明。macOS 使用 `sandbox-exec`，
+Linux 使用 `bubblewrap`（`bwrap`）user/pid/net/ipc/uts 命名空间 + Unix socket
+本地网关桥接，两者都提供文件系统、网络与进程树回收边界。
 
 ## 1. 不变量
 

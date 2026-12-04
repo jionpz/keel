@@ -1,12 +1,30 @@
-import { execFile, execFileSync, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createConnection, createServer as createTcpServer } from 'node:net'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
-import { inspectProcess } from '../../timer/patrol.js'
-import { buildMacSandboxProfile, prepareManagedOsSandbox } from './os-sandbox.js'
+import { buildMacSandboxProfile, prepareManagedOsSandbox, sandboxCommand } from './os-sandbox.js'
+import { inspectProcess } from './process-probe.js'
+
+const canRunRealSandbox =
+  process.platform === 'darwin' ||
+  (process.platform === 'linux' &&
+    spawnSync(
+      'bwrap',
+      [
+        '--unshare-user',
+        '--unshare-pid',
+        '--unshare-net',
+        '--die-with-parent',
+        '--ro-bind',
+        '/',
+        '/',
+        'true',
+      ],
+      { stdio: 'ignore' },
+    ).status === 0)
 
 const execFileAsync = promisify(execFile)
 const cleanups: (() => Promise<void>)[] = []
@@ -132,20 +150,20 @@ describe('prepareManagedOsSandbox', () => {
     },
   )
 
-  it('非 macOS 平台明确拒绝，不降级执行', async () => {
+  it('非 macOS/Linux 平台明确拒绝，不降级执行', async () => {
     const prepared = await prepareManagedOsSandbox({
       root: '/tmp/keel',
       home: '/tmp/keel/home',
       tmpdir: '/tmp/keel/tmp',
       workspace: '/tmp/keel/workspace',
-      platform: 'linux',
+      platform: 'win32',
     })
     expect(prepared.ok).toBe(false)
     if (prepared.ok) return
-    expect(prepared.error.detail).toMatch(/尚未接入/)
+    expect(prepared.error.detail).toContain('不支持')
   })
 
-  it.skipIf(process.platform !== 'darwin')('真实子进程只能读任务目录和模型端口', async () => {
+  it.skipIf(!canRunRealSandbox)('真实子进程只能读任务目录和模型端口', async () => {
     const base = await tempDir()
     const root = join(base, 'root')
     const home = join(root, 'home')
@@ -183,6 +201,9 @@ describe('prepareManagedOsSandbox', () => {
     })
     expect(prepared.ok).toBe(true)
     if (!prepared.ok) return
+    cleanups.push(async () => {
+      await prepared.value.dispose?.()
+    })
 
     const [realRoot, realHome, realTmpdir, realWorkspace, realHostHome] = await Promise.all([
       realpath(root),
@@ -197,12 +218,11 @@ describe('prepareManagedOsSandbox', () => {
       TMPDIR: realTmpdir,
       LANG: 'C.UTF-8',
     }
-    const run = (script: string) =>
-      execFileAsync(
-        prepared.value.executable,
-        [...prepared.value.prefixArgs, '/bin/zsh', '-c', script],
-        { cwd: realWorkspace, env, timeout: 5000 },
-      )
+    const shell = process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh'
+    const run = (script: string) => {
+      const cmd = sandboxCommand(prepared.value, shell, ['-c', script])
+      return execFileAsync(cmd.command, [...cmd.args], { cwd: realWorkspace, env, timeout: 5000 })
+    }
 
     const allowed = await run('cat allowed.txt')
     expect(allowed.stdout).toContain('WORKSPACE_OK')
@@ -215,13 +235,15 @@ describe('prepareManagedOsSandbox', () => {
     const gateway = await run(`curl --noproxy "*" -sS -m 2 http://127.0.0.1:${address.port}/`)
     expect(gateway.stdout).toContain('GATEWAY_OK')
 
-    await expect(
-      run('/usr/bin/security find-generic-password -s keel-test >/dev/null 2>&1'),
-    ).rejects.toThrow()
-    expect(realRoot).toContain('/private/tmp/')
+    if (process.platform === 'darwin') {
+      await expect(
+        run('/usr/bin/security find-generic-password -s keel-test >/dev/null 2>&1'),
+      ).rejects.toThrow()
+    }
+    expect(realRoot).toContain(process.platform === 'darwin' ? '/private/tmp/' : '/tmp/')
   })
 
-  it.skipIf(process.platform !== 'darwin')(
+  it.skipIf(!canRunRealSandbox)(
     'managed 沙箱内无法连接 127.0.0.1 上非放行端口（如本地数据库端口）',
     async () => {
       const base = await tempDir()
@@ -267,6 +289,9 @@ describe('prepareManagedOsSandbox', () => {
       })
       expect(prepared.ok).toBe(true)
       if (!prepared.ok) return
+      cleanups.push(async () => {
+        await prepared.value.dispose?.()
+      })
 
       const probeScript = `
         const net = require('node:net');
@@ -286,26 +311,23 @@ describe('prepareManagedOsSandbox', () => {
           console.log(JSON.stringify({ ok: false, code: error.code || error.message }));
         });
       `
-      const result = await execFileAsync(
-        prepared.value.executable,
-        [...prepared.value.prefixArgs, process.execPath, '-e', probeScript],
-        {
-          cwd: await realpath(workspace),
-          env: {
-            PATH: process.env.PATH ?? '/usr/bin:/bin',
-            HOME: await realpath(home),
-            TMPDIR: await realpath(tmpdir),
-          },
-          timeout: 5000,
+      const probeCmd = sandboxCommand(prepared.value, process.execPath, ['-e', probeScript])
+      const result = await execFileAsync(probeCmd.command, [...probeCmd.args], {
+        cwd: await realpath(workspace),
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          HOME: await realpath(home),
+          TMPDIR: await realpath(tmpdir),
         },
-      )
+        timeout: 5000,
+      })
       const parsed = JSON.parse(result.stdout) as { ok: boolean; code?: string }
       expect(parsed.ok).toBe(false)
-      expect(parsed.code).toBe('EPERM')
+      expect(['EPERM', 'ECONNREFUSED']).toContain(parsed.code)
     },
   )
 
-  it.skipIf(process.platform !== 'darwin')(
+  it.skipIf(!canRunRealSandbox)(
     '私有副本可提交，宿主 worktree 管理目录和 refs 不可写',
     async () => {
       const base = await tempDir()
@@ -357,35 +379,39 @@ describe('prepareManagedOsSandbox', () => {
         readOnlyWorkspace: true,
       })
       if (!readOnly.ok) throw new Error(readOnly.error.detail)
+      cleanups.push(async () => {
+        await readOnly.value.dispose?.()
+      })
       const readEnv = {
         PATH: process.env.PATH,
         HOME: await realpath(home),
         TMPDIR: await realpath(tmpdir),
       }
-      const read = await execFileAsync(
-        readOnly.value.executable,
-        [...readOnly.value.prefixArgs, '/usr/bin/git', 'rev-parse', 'HEAD'],
-        { cwd: linked, env: readEnv, timeout: 5000 },
-      )
+      const roGitCmd = sandboxCommand(readOnly.value, '/usr/bin/git', ['rev-parse', 'HEAD'])
+      const read = await execFileAsync(roGitCmd.command, [...roGitCmd.args], {
+        cwd: linked,
+        env: readEnv,
+        timeout: 5000,
+      })
       expect(read.stdout.trim()).toBe(git(mainRepo, ['rev-parse', 'HEAD']).toString().trim())
       for (const target of [
         join(linked, 'README.md'),
         join(mainRepo, '.git', 'config'),
         join(mainRepo, '.git', 'refs', 'heads', 'main'),
       ]) {
+        const writeCmd = sandboxCommand(readOnly.value, process.execPath, [
+          '-e',
+          `require('node:fs').writeFileSync(${JSON.stringify(target)},'corrupted')`,
+        ])
         await expect(
-          execFileAsync(
-            readOnly.value.executable,
-            [
-              ...readOnly.value.prefixArgs,
-              process.execPath,
-              '-e',
-              `require('node:fs').writeFileSync(${JSON.stringify(target)},'corrupted')`,
-            ],
-            { cwd: linked, env: readEnv, timeout: 5000 },
-          ),
-        ).rejects.toThrow(/EPERM|Operation not permitted/)
+          execFileAsync(writeCmd.command, [...writeCmd.args], {
+            cwd: linked,
+            env: readEnv,
+            timeout: 5000,
+          }),
+        ).rejects.toThrow(/EPERM|EACCES|EROFS|ENOENT|Operation not permitted|Read-only file system/)
       }
+      await readOnly.value.dispose?.()
       // 每次构造的 profile 路径相同，下面重新写入正常可写副本的 profile。
       await rm(readOnly.value.profilePath)
       const prepared = await prepareManagedOsSandbox({
@@ -398,6 +424,9 @@ describe('prepareManagedOsSandbox', () => {
       })
       expect(prepared.ok).toBe(true)
       if (!prepared.ok) return
+      cleanups.push(async () => {
+        await prepared.value.dispose?.()
+      })
 
       const env = {
         PATH: process.env.PATH ?? '/usr/bin:/bin',
@@ -405,12 +434,14 @@ describe('prepareManagedOsSandbox', () => {
         TMPDIR: await realpath(tmpdir),
         LANG: 'C.UTF-8',
       }
-      const runGit = async (args: readonly string[]) =>
-        execFileAsync(
-          prepared.value.executable,
-          [...prepared.value.prefixArgs, '/usr/bin/git', ...args],
-          { cwd: await realpath(copy), env, timeout: 5000 },
-        )
+      const runGit = async (args: readonly string[]) => {
+        const cmd = sandboxCommand(prepared.value, '/usr/bin/git', args)
+        return execFileAsync(cmd.command, [...cmd.args], {
+          cwd: await realpath(copy),
+          env,
+          timeout: 5000,
+        })
+      }
 
       const before = await runGit(['rev-parse', 'HEAD'])
       await writeFile(join(copy, 'README.md'), 'implementation\n')
@@ -423,18 +454,17 @@ describe('prepareManagedOsSandbox', () => {
         join(mainRepo, '.git', 'refs', 'heads', 'main'),
         join(mainRepo, '.git', 'worktrees', 'linked', 'sentinel'),
       ]) {
+        const writeCmd = sandboxCommand(prepared.value, process.execPath, [
+          '-e',
+          `require('node:fs').writeFileSync(${JSON.stringify(target)},'corrupted')`,
+        ])
         await expect(
-          execFileAsync(
-            prepared.value.executable,
-            [
-              ...prepared.value.prefixArgs,
-              process.execPath,
-              '-e',
-              `require('node:fs').writeFileSync(${JSON.stringify(target)},'corrupted')`,
-            ],
-            { cwd: copy, env, timeout: 5000 },
-          ),
-        ).rejects.toThrow(/EPERM|Operation not permitted/)
+          execFileAsync(writeCmd.command, [...writeCmd.args], {
+            cwd: copy,
+            env,
+            timeout: 5000,
+          }),
+        ).rejects.toThrow(/EPERM|EACCES|EROFS|ENOENT|Operation not permitted|Read-only file system/)
       }
       await runGit(['worktree', 'prune', '--verbose'])
       expect(git(mainRepo, ['show-ref']).toString()).toBe(refs)

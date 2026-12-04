@@ -178,7 +178,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     console.log(`用法: keel register-repo <remoteUrl> [--default-branch <name>] [--local-path <dir>]
                           [--issue-label <name>] [--issue-writeback off|comment|comment_and_close]
                           [--issue-dependency-check on|off]
-                          [--ingress-engine legacy|managed] [--route-package FILE]
+                          [--ingress-engine managed] [--route-package FILE]
                           [--default-scope PATH[,PATH]|*]
                           [--merge-method squash|merge|rebase]
                           [--delete-branch-on-merge true|false]
@@ -210,8 +210,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
   --issue-dependency-check on|off
                            接单前检查 GitHub 原生 blocked_by 依赖（默认 on）。
                            重复执行时不传该参数会保留原值。
-  --ingress-engine legacy|managed
-                           poller 接入引擎（默认 legacy）。设为 managed 时需同时绑定 --local-path。
+  --ingress-engine managed
+                           poller 接入引擎（默认且仅支持 managed，需同时绑定 --local-path）。
                            重复执行时不传该参数会保留原值。
   --route-package FILE     managed ingress 用的 jstack route 包 JSON 文件（≤ 2MiB）；
                            未设置时运行期回退全局 KEEL_JSTACK_ROUTE_PACKAGE。重复执行不传保留原值。
@@ -288,14 +288,14 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     issueDependencyCheck = rawDependencyCheck
   }
   const rawIngressEngine = flags['ingress-engine']
-  let ingressEngine: 'legacy' | 'managed' | undefined
+  let ingressEngine: 'managed' | undefined
   if (rawIngressEngine !== undefined) {
-    if (rawIngressEngine !== 'legacy' && rawIngressEngine !== 'managed') {
-      console.error('register-repo: --ingress-engine 只接受 legacy / managed')
+    if (rawIngressEngine !== 'managed') {
+      console.error('register-repo: legacy-v01 引擎已移除，--ingress-engine 只接受 managed')
       process.exitCode = 1
       return
     }
-    ingressEngine = rawIngressEngine
+    ingressEngine = 'managed'
   }
   let routePackagePath: string | undefined
   if (flags['route-package'] !== undefined) {
@@ -526,7 +526,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
 
       if (row === undefined) {
         const id = randomUUID()
-        const finalEngine = ingressEngine ?? 'legacy'
+        const finalEngine = ingressEngine ?? 'managed'
         const trustedAuthorsJson = JSON.stringify(trustedSpecAuthors ?? [])
         const insertCommitPlaceholders = COMMIT_POLICY_COLUMNS.map(
           (_, index) => `$${21 + index}`,

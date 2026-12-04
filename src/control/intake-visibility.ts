@@ -12,7 +12,6 @@ import type { IssueGateway } from '../contracts/issue-gateway.js'
 import { asRole } from '../fact/db.js'
 import { normalizeRemoteUrl } from '../fact/remote-url.js'
 import { sha256Text } from '../shared/canonical-json.js'
-import { TERMINAL_STATUSES } from '../shared/ids.js'
 
 export type IntakeVisibilityStatus = 'queued_capacity' | 'blocked_dependency' | 'filtered_out'
 
@@ -57,7 +56,7 @@ export interface QueueStatusRepoSummary {
 }
 
 export interface ActiveQueueItem {
-  readonly engine: 'managed' | 'legacy'
+  readonly engine: 'managed'
   readonly id: string
   readonly status: string
   readonly external_ref: string | null
@@ -570,22 +569,6 @@ export async function queryRepoQueueStatusWithQuery(
      ORDER BY w.updated_at DESC, w.id ASC`,
     [repo.id],
   )
-  const legacyRows = await queryFn(
-    `SELECT t.id, t.status, t.control_mode, t.title, t.updated_at,
-            (
-              SELECT f.external_ref
-              FROM task_feedback tf
-              JOIN feedback f ON f.id = tf.feedback_id
-              WHERE tf.task_id = t.id AND f.source = 'github'
-              ORDER BY f.received_at ASC
-              LIMIT 1
-            ) AS external_ref
-     FROM task t
-     WHERE t.repo_id = $1
-       AND NOT (t.status = ANY($2::text[]))
-     ORDER BY t.updated_at DESC, t.id ASC`,
-    [repo.id, [...TERMINAL_STATUSES]],
-  )
   const intakeRows = await queryFn(
     `SELECT issue_number, issue_title, status, reason, blocker_numbers,
             active_count, concurrency_limit, comment_id::text AS comment_id,
@@ -608,24 +591,6 @@ export async function queryRepoQueueStatusWithQuery(
       status: isWaitingHuman ? 'WAITING_HUMAN' : status,
       external_ref: row.external_issue === null ? null : asString(row.external_issue) || null,
       title: requestHeadline(row.request),
-      updated_at: asIsoString(row.updated_at),
-    }
-    if (isWaitingHuman) {
-      waitingHuman.push(item)
-    } else {
-      running.push(item)
-    }
-  }
-
-  for (const row of legacyRows) {
-    const status = asString(row.status)
-    const isWaitingHuman = status === 'S-HUMAN_REVIEW' || status === 'S-NEED_CLARIFICATION'
-    const item: ActiveQueueItem = {
-      engine: 'legacy',
-      id: asString(row.id),
-      status,
-      external_ref: row.external_ref === null ? null : asString(row.external_ref) || null,
-      title: asString(row.title),
       updated_at: asIsoString(row.updated_at),
     }
     if (isWaitingHuman) {

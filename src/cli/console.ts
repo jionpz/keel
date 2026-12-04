@@ -1,12 +1,11 @@
 /**
  * keel console —— 受口令保护的 Web 控制台。
  *
- * 定位（docs/09-roadmap.md）：UI 是 Fact Plane 的**消费者**，不是被验证的东西。
+ * 定位（docs/01-overview.md）：UI 是 Fact Plane 的**消费者**，不是被验证的东西。
  * 因此本文件：
  *   - 读路径只有 SELECT，以 `keel_control` 角色访问；
- *   - 人工闸门与驾驶控制走 `POST /api/tasks/:id/decide|answer|control`。它不是
- *     「控制台自己改状态」—— 它转调 `decide.ts` 的 `decideTask` / `answerTask`，
- *     驾驶控制转调 `controlTask`，与 CLI 共用控制表和事务；
+ *   - 人工闸门与托管驾驶控制走 `POST /api/tickets/:id/decision|control|pr-decision`，
+ *     与 CLI 共用决策与控制事务，不在这里复制任何状态机逻辑；
  *   - **鉴权**：除 `/login`、`POST /api/login`、`/healthz` 外，所有路由先过会话闸门。
  *     会话是进程内存态（HttpOnly + SameSite=Strict Cookie），重启即失效；
  *   - **写端点**在会话之外仍要求：Host 合法（绑回环时必须回环）、Origin 与 Host
@@ -32,21 +31,20 @@ import {
   resolveManagedPrDecision,
 } from '../control/managed/pr-decision-control.js'
 import {
+  MANAGED_TICKET_STAGES,
+  MANAGED_TICKET_STATUSES,
+  MANAGED_TICKET_TERMINAL_STATUSES,
+  MANAGED_TICKET_TRANSITIONS,
+  MANAGED_WORKFLOW_STATUSES,
+  MANAGED_WORKFLOW_TERMINAL_STATUSES,
+  MANAGED_WORKFLOW_TRANSITIONS,
+} from '../control/managed/state-machine.js'
+import {
   cancelManagedTicket,
   pauseManagedTicket,
   resumeManagedTicket,
 } from '../control/managed/ticket-control.js'
-import { controlTask } from '../control/task-control.js'
-import { CONTROL_ACTIONS, type ControlAction } from '../control/transition/control-mode.js'
-import { TASK_TRANSITIONS } from '../control/transition/table.js'
 import { asRole, closePool, connectionString } from '../fact/db.js'
-import {
-  CONTROL_MODES,
-  type ControlMode,
-  GATE_STATUSES,
-  STAGE_STATUSES,
-  TERMINAL_STATUSES,
-} from '../shared/ids.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
 import { type AuthOptions, ConsoleAuth, resolveConsoleAuth } from './console-auth.js'
 import { CONSOLE_LOGIN_HTML } from './console-login-page.js'
@@ -56,7 +54,6 @@ import {
   renderConsoleIndexHtml,
   resolveConsoleWebDir,
 } from './console-page.js'
-import { answerTask, DECISIONS, type Decision, decideTask } from './decide.js'
 import { githubPrGatewaysFromEnv } from './pr-gateways.js'
 
 const DEFAULT_PORT = 4321
@@ -99,74 +96,11 @@ const WORKFLOW_NODE_SELECT = `
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
- * 主路径（展示用）：docs/04-state-machine.md §1 的正常闭环。
- * 这不是状态机的定义处 —— 转移表在 `src/control/transition/table.ts`，
- * 页面里的「可能的下一次转移」直接来自那张表。
- */
-const MAIN_PATH = [
-  'S-NEW',
-  'S-PM_ANALYZING',
-  'S-BRAINSTORM',
-  'S-RFC_DRAFT',
-  'S-RFC_READY',
-  'S-DEVELOPING',
-  'S-QA',
-  'S-REVIEW',
-  'S-PR_OPEN',
-  'S-DONE',
-] as const
-
-/**
- * 术语的人话层：状态与转移事件的短中文名。
+ * 术语的人话层：托管状态、阶段与事件的短中文名。
  *
- * 只用于 console 呈现 —— 状态集合本身仍由 `src/shared/ids.ts` 与转移表定义，
- * 这里不新增语义，只给每个机器码配一个可读标签。UI 通过 `/api/meta` 消费，
- * 不在页面里硬编码第二份状态列表。
+ * 只用于 console 呈现 —— 状态集合与转移表由 `src/control/managed/state-machine.ts`
+ * 定义，这里不新增语义，只给每个机器码配一个可读标签。UI 通过 `/api/meta` 消费。
  */
-const STATUS_LABELS: Record<string, string> = {
-  'S-NEW': '新建',
-  'S-NEED_CLARIFICATION': '待澄清',
-  'S-PM_ANALYZING': 'PM 分析',
-  'S-BRAINSTORM': '方案讨论',
-  'S-RFC_DRAFT': 'RFC 起草',
-  'S-RFC_READY': 'RFC 就绪',
-  'S-DEVELOPING': '开发中',
-  'S-QA': '质量验证',
-  'S-REVIEW': '评审',
-  'S-REVISING': '返工中',
-  'S-PR_OPEN': 'PR 待合并',
-  'S-HUMAN_REVIEW': '人工介入',
-  'S-DONE': '已完成',
-  'S-REJECTED': '已驳回',
-  'S-ABANDONED': '已放弃',
-  'S-FAILED': '已失败',
-}
-
-const EVENT_LABELS: Record<string, string> = {
-  FeedbackTriaged: '需求立案',
-  Dispatch: '派发执行',
-  RunSucceeded: 'Run 成功',
-  RunFailed: 'Run 失败',
-  RunTimeout: 'Run 超时',
-  ArtifactCommitted: '产物提交',
-  HumanApproved: '人工批准',
-  HumanRejected: '人工驳回',
-  HumanRequestedRework: '要求返工',
-  HumanDecision: '人工裁决',
-  PolicyEvaluated: '策略裁决',
-  CIFailed: 'CI 失败',
-  CIPassed: 'CI 通过',
-  PRMerged: 'PR 合并',
-  PRClosed: 'PR 关闭',
-  ReviewChangesRequested: '审核要求修改',
-  RevisionPushed: '返工已推送',
-  ClarificationReceived: '补充澄清',
-  Cancelled: '取消',
-  CapabilityRequested: '能力请求',
-  TimerFired: '定时触发',
-  UnrecoverableError: '不可恢复错误',
-}
-
 const MANAGED_STATUS_LABELS: Record<string, string> = {
   ROUTING: '路由规划中',
   PENDING: '等待依赖',
@@ -229,14 +163,13 @@ const MANAGED_EVENT_LABELS: Record<string, string> = {
 }
 
 /**
- * 概览统计：近 14 天按天聚合 + 全量累计。
+ * 概览统计：近 14 天按天聚合 + 全量累计（managed 口径，只读聚合）。
  *
- * 口径（与 `keel status` 一致，只读聚合）：
- *  - 运行次数 = run.started_at 落在当天的 Run（含成功 / 失败 / 取消）；
- *  - 完成任务 = terminal_at 落在当天且状态为 S-DONE；
- *  - 问题闭环 = 当天完成、且挂了 feedback 的任务所关联的去重 feedback 数；
- *  - 成本 = 当天启动的 Run 的成本合计（unavailable 记 0，不臆造）。
- * 日期边界用数据库会话时区（当前 Asia/Shanghai）的 00:00，不做二次换算。
+ *  - 执行轮次 = managed_ticket_stage.started_at 落在当天的阶段执行（SUCCEEDED / REUSED 计成功，FAILED / MUST_STOP 计失败）；
+ *  - 完成任务 = managed_ticket_task.updated_at 落在当天且状态为 DONE；
+ *  - 问题闭环 = managed_workflow 当天完成且挂有 external_issue 的去重数量；
+ *  - 成本 = managed_ticket_stage.usage->>'cost_usd' 合法数值之和（unavailable 记 0，不臆造）。
+ * 日期边界用数据库会话时区的 00:00，不做二次换算。
  */
 const STATS_DAYS_SQL = `
   WITH days AS (
@@ -254,34 +187,41 @@ const STATS_DAYS_SQL = `
   FROM days d
   LEFT JOIN LATERAL (
     SELECT count(*) AS runs,
-           count(*) FILTER (WHERE status = 'SUCCEEDED') AS ok,
-           count(*) FILTER (WHERE status IN ('FAILED', 'TIMEOUT')) AS failed,
-           SUM(COALESCE(cost_usd, 0)) AS cost
-    FROM run WHERE started_at >= d.day AND started_at < d.day + interval '1 day'
+           count(*) FILTER (WHERE status IN ('SUCCEEDED', 'REUSED')) AS ok,
+           count(*) FILTER (WHERE status IN ('FAILED', 'MUST_STOP')) AS failed,
+           SUM(CASE WHEN usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                    THEN (usage->>'cost_usd')::numeric ELSE 0 END) AS cost
+    FROM managed_ticket_stage
+    WHERE started_at >= d.day AND started_at < d.day + interval '1 day'
   ) r ON true
   LEFT JOIN LATERAL (
-    SELECT count(*) FILTER (WHERE status = 'S-DONE') AS done,
-           count(*) FILTER (WHERE status IN ('S-FAILED', 'S-REJECTED', 'S-ABANDONED')) AS failed
-    FROM task WHERE terminal_at >= d.day AND terminal_at < d.day + interval '1 day'
+    SELECT count(*) FILTER (WHERE status = 'DONE') AS done,
+           count(*) FILTER (WHERE status IN ('FAILED', 'CANCELLED')) AS failed
+    FROM managed_ticket_task
+    WHERE updated_at >= d.day AND updated_at < d.day + interval '1 day'
   ) t ON true
   LEFT JOIN LATERAL (
-    SELECT count(DISTINCT tf.feedback_id) AS solved
-    FROM task_feedback tf JOIN task tk ON tk.id = tf.task_id
-    WHERE tk.status = 'S-DONE'
-      AND tk.terminal_at >= d.day AND tk.terminal_at < d.day + interval '1 day'
+    SELECT count(DISTINCT external_issue) AS solved
+    FROM managed_workflow
+    WHERE status = 'DONE' AND external_issue IS NOT NULL
+      AND updated_at >= d.day AND updated_at < d.day + interval '1 day'
   ) f ON true
   ORDER BY d.day`
 
 const STATS_TOTALS_SQL = `
-  SELECT (SELECT count(*) FROM task)::int AS tasks,
-         (SELECT count(*) FROM task WHERE status = 'S-DONE')::int AS tasks_done,
-         (SELECT count(*) FROM run)::int AS runs,
-         (SELECT COALESCE(SUM(cost_usd), 0) FROM run)::text AS cost_usd`
+  SELECT (SELECT count(*) FROM managed_ticket_task)::int AS tasks,
+         (SELECT count(*) FROM managed_ticket_task WHERE status = 'DONE')::int AS tasks_done,
+         (SELECT count(*) FROM managed_ticket_stage)::int AS runs,
+         (SELECT COALESCE(
+            SUM(CASE WHEN usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                     THEN (usage->>'cost_usd')::numeric ELSE 0 END),
+            0
+          ) FROM managed_ticket_stage)::text AS cost_usd`
 
 export type Row = Record<string, unknown>
 export type QueryFn = (sql: string, params: readonly unknown[]) => Promise<readonly Row[]>
 
-/** 写端点的回复。控制台不解释业务语义，只把 decide.ts 的结果翻译成 HTTP。 */
+/** 写端点的回复。控制台不解释业务语义，只把控制面结果翻译成 HTTP。 */
 export interface ActionReply {
   readonly status: number
   readonly body: unknown
@@ -290,18 +230,10 @@ export interface ActionReply {
 /**
  * 人工闸门的写入口。
  *
- * 抽成接口只为测试注入 —— 生产实现就是 `decideTask` / `answerTask` 的薄包装，
+ * 抽成接口只为测试注入 —— 生产实现直接调用 managed 决策与控制事务，
  * 不在这里复制任何状态机逻辑。
  */
 export interface ConsoleActions {
-  decide(taskId: string, decision: Decision, note: string | undefined): Promise<ActionReply>
-  answer(taskId: string, text: string): Promise<ActionReply>
-  control(
-    taskId: string,
-    action: ControlAction,
-    expectedMode: ControlMode | undefined,
-    note: string | undefined,
-  ): Promise<ActionReply>
   ticketDecision?(
     ticketTaskId: string,
     requestId: string,
@@ -357,39 +289,6 @@ const ACTION_STATUS: Record<string, number> = {
 }
 
 const defaultActions: ConsoleActions = {
-  async control(taskId, action, expectedMode, note) {
-    const result = await controlTask(taskId, action, new Date().toISOString(), {
-      ...(expectedMode === undefined ? {} : { expectedMode }),
-      ...(note === undefined ? {} : { note }),
-    })
-    if (!result.ok) {
-      return {
-        status: ACTION_STATUS[result.error.kind] ?? 400,
-        body: { ok: false, kind: result.error.kind, error: result.error.detail },
-      }
-    }
-    return { status: 200, body: { ok: true, ...result.value } }
-  },
-  async decide(taskId, decision, note) {
-    const r = await decideTask(taskId, decision, note === undefined ? {} : { note })
-    if (!r.ok) {
-      return {
-        status: ACTION_STATUS[r.error.kind] ?? 400,
-        body: { ok: false, kind: r.error.kind, error: r.error.detail },
-      }
-    }
-    return { status: 200, body: { ok: true, ...r.value } }
-  },
-  async answer(taskId, text) {
-    const r = await answerTask(taskId, text)
-    if (!r.ok) {
-      return {
-        status: ACTION_STATUS[r.error.kind] ?? 400,
-        body: { ok: false, kind: r.error.kind, error: r.error.detail },
-      }
-    }
-    return { status: 200, body: { ok: true, ...r.value } }
-  },
   async ticketDecision(ticketTaskId, requestId, revision, optionId, mode, reason) {
     const ownerCheck = await asRole('keel_control', async (c) =>
       c.query<{ managed_ticket_task_id: string | null }>(
@@ -466,23 +365,17 @@ const defaultActions: ConsoleActions = {
 function metaPayload() {
   return {
     statuses: {
-      stage: STAGE_STATUSES,
-      gate: GATE_STATUSES,
-      terminal: TERMINAL_STATUSES,
+      workflow: MANAGED_WORKFLOW_STATUSES,
+      workflowTerminal: MANAGED_WORKFLOW_TERMINAL_STATUSES,
+      ticket: MANAGED_TICKET_STATUSES,
+      ticketTerminal: MANAGED_TICKET_TERMINAL_STATUSES,
+      stages: MANAGED_TICKET_STAGES,
     },
-    statusLabels: STATUS_LABELS,
-    eventLabels: EVENT_LABELS,
     managedStatusLabels: MANAGED_STATUS_LABELS,
     managedStageLabels: MANAGED_STAGE_LABELS,
     managedEventLabels: MANAGED_EVENT_LABELS,
-    mainPath: MAIN_PATH,
-    transitions: TASK_TRANSITIONS.map((t) => ({
-      id: t.id,
-      from: t.from,
-      to: t.to,
-      on: t.on,
-      guardText: t.guardText,
-    })),
+    workflowTransitions: MANAGED_WORKFLOW_TRANSITIONS,
+    ticketTransitions: MANAGED_TICKET_TRANSITIONS,
   }
 }
 
@@ -715,12 +608,6 @@ export function createConsoleHandler(
       return
     }
 
-    const action = /^\/api\/tasks\/([^/]+)\/(decide|answer|control)$/.exec(path)
-    if (action !== null) {
-      await handleAction(act, token, boundHost, req, res, method, action[1] ?? '', action[2] ?? '')
-      return
-    }
-
     const ticketAction = /^\/api\/tickets\/([^/]+)\/(decision|control|pr-decision)$/.exec(path)
     if (ticketAction !== null) {
       await handleTicketAction(
@@ -738,8 +625,7 @@ export function createConsoleHandler(
 
     if (method !== 'GET' && method !== 'HEAD') {
       sendJson(res, 405, {
-        error:
-          '只接受 GET；写操作仅有 /api/tasks/:id/decide|answer|control 与 /api/tickets/:id/decision|control|pr-decision',
+        error: '只接受 GET；写操作仅有 /api/tickets/:id/decision|control|pr-decision',
       })
       return
     }
@@ -792,40 +678,49 @@ export function createConsoleHandler(
 
     if (path === '/api/workflows') {
       try {
-        const rows = await deps.query(
-          `SELECT w.id, w.repo_id, r.remote_url AS repo, r.provider AS repo_provider,
-                  w.status, w.current_graph_version,
-                  w.request, w.scope_paths, w.external_issue, w.completion_target,
-                  w.package_digest, w.baseline_commit, w.last_error,
-                  w.created_at, w.updated_at,
-                  GREATEST(w.updated_at, n.activity_at) AS activity_at,
-                  COALESCE(n.node_count, 0)::int AS node_count,
-                  COALESCE(n.archived_count, 0)::int AS archived_count,
-                  COALESCE(n.waiting_human, 0)::int AS waiting_human,
-                  COALESCE(n.failed_count, 0)::int AS failed_count,
-                  COALESCE(n.run_count, 0)::int AS run_count,
-                  COALESCE(n.tickets, '[]'::jsonb) AS tickets
-           FROM managed_workflow w
-           JOIN repo r ON r.id = w.repo_id
-           LEFT JOIN LATERAL (
-             SELECT count(*) AS node_count,
-                    count(*) FILTER (WHERE status = 'ARCHIVED') AS archived_count,
-                    count(*) FILTER (WHERE COALESCE(
-                      decision_status = 'WAITING_HUMAN',
-                      COALESCE(ticket_status, status) = 'WAITING_HUMAN'
-                    )) AS waiting_human,
-                    count(*) FILTER (WHERE COALESCE(ticket_status, status) = 'FAILED') AS failed_count,
-                    sum(run_count) AS run_count,
-                    max(activity_at) AS activity_at,
-                    jsonb_agg(to_jsonb(nodes) ORDER BY node_key) AS tickets
-             FROM (${WORKFLOW_NODE_SELECT}
-               WHERE n.workflow_id = w.id AND n.graph_version = w.current_graph_version
-             ) nodes
-           ) n ON true
-           ORDER BY activity_at DESC, w.id`,
-          [],
-        )
-        sendJson(res, 200, { projection: 'jstack-managed-v1', workflows: rows })
+        const [rows, repos] = await Promise.all([
+          deps.query(
+            `SELECT w.id, w.repo_id, r.remote_url AS repo, r.provider AS repo_provider,
+                    w.status, w.current_graph_version,
+                    w.request, w.scope_paths, w.external_issue, w.completion_target,
+                    w.package_digest, w.baseline_commit, w.last_error,
+                    w.created_at, w.updated_at,
+                    GREATEST(w.updated_at, n.activity_at) AS activity_at,
+                    COALESCE(n.node_count, 0)::int AS node_count,
+                    COALESCE(n.archived_count, 0)::int AS archived_count,
+                    COALESCE(n.waiting_human, 0)::int AS waiting_human,
+                    COALESCE(n.failed_count, 0)::int AS failed_count,
+                    COALESCE(n.run_count, 0)::int AS run_count,
+                    COALESCE(n.tickets, '[]'::jsonb) AS tickets
+             FROM managed_workflow w
+             JOIN repo r ON r.id = w.repo_id
+             LEFT JOIN LATERAL (
+               SELECT count(*) AS node_count,
+                      count(*) FILTER (WHERE status = 'ARCHIVED') AS archived_count,
+                      count(*) FILTER (WHERE COALESCE(
+                        decision_status = 'WAITING_HUMAN',
+                        COALESCE(ticket_status, status) = 'WAITING_HUMAN'
+                      )) AS waiting_human,
+                      count(*) FILTER (WHERE COALESCE(ticket_status, status) = 'FAILED') AS failed_count,
+                      sum(run_count) AS run_count,
+                      max(activity_at) AS activity_at,
+                      jsonb_agg(to_jsonb(nodes) ORDER BY node_key) AS tickets
+               FROM (${WORKFLOW_NODE_SELECT}
+                 WHERE n.workflow_id = w.id AND n.graph_version = w.current_graph_version
+               ) nodes
+             ) n ON true
+             ORDER BY activity_at DESC, w.id`,
+            [],
+          ),
+          // 项目下拉与项目视图以注册表为全集；workflow 只补记录，不再定义项目是否存在。
+          deps.query(
+            `SELECT id, provider, remote_url AS repo, default_branch, local_path, created_at
+             FROM repo
+             ORDER BY remote_url, id`,
+            [],
+          ),
+        ])
+        sendJson(res, 200, { projection: 'jstack-managed-v1', workflows: rows, repos })
       } catch (e) {
         sendJson(res, 503, {
           error: '数据库不可用',
@@ -909,51 +804,6 @@ export function createConsoleHandler(
       return
     }
 
-    if (path === '/api/tasks') {
-      try {
-        const [rows, repos] = await Promise.all([
-          deps.query(
-            `SELECT t.id, t.title, t.status, t.control_mode, t.risk, t.complexity,
-                    t.work_branch, t.base_branch, t.budget_usd,
-                    t.created_at, t.updated_at, t.terminal_at,
-                    r.id AS repo_id, r.remote_url AS repo, r.provider AS repo_provider,
-                    COALESCE(rs.run_count, 0)::int AS run_count,
-                    COALESCE(rs.total_cost_usd, 0)::text AS total_cost_usd,
-                    COALESCE(rs.total_tokens, 0)::text AS total_tokens,
-                    COALESCE(es.event_count, 0)::int AS event_count
-             FROM task t JOIN repo r ON r.id = t.repo_id
-             LEFT JOIN LATERAL (
-               SELECT COUNT(*) AS run_count,
-                      SUM(COALESCE(run.cost_usd, 0)) AS total_cost_usd,
-                      SUM(COALESCE(run.tokens_in, 0) + COALESCE(run.tokens_out, 0)) AS total_tokens
-               FROM run WHERE run.task_id = t.id
-             ) rs ON true
-             LEFT JOIN LATERAL (
-               SELECT COUNT(*) AS event_count
-               FROM event WHERE event.task_id = t.id
-             ) es ON true
-             ORDER BY t.updated_at DESC`,
-            [],
-          ),
-          // 项目下拉与项目视图以注册表为全集；task / workflow 只补记录，不再定义项目是否存在。
-          deps.query(
-            `SELECT id, provider, remote_url AS repo, default_branch, local_path, created_at
-             FROM repo
-             ORDER BY remote_url, id`,
-            [],
-          ),
-        ])
-        sendJson(res, 200, { projection: 'legacy-v01', tasks: rows, repos })
-      } catch (e) {
-        sendJson(res, 503, {
-          error: '数据库不可用',
-          detail: message(e),
-          connection: connectionString(),
-        })
-      }
-      return
-    }
-
     const ticketMatch = /^\/api\/tickets\/([^/]+)$/.exec(path)
     if (ticketMatch !== null) {
       const id = decodeURIComponent(ticketMatch[1] ?? '')
@@ -971,30 +821,6 @@ export function createConsoleHandler(
           projection: 'jstack-managed-v1',
           ...(detail as Record<string, unknown>),
         })
-      } catch (e) {
-        sendJson(res, 503, {
-          error: '数据库不可用',
-          detail: message(e),
-          connection: connectionString(),
-        })
-      }
-      return
-    }
-
-    const match = /^\/api\/tasks\/([^/]+)$/.exec(path)
-    if (match !== null) {
-      const id = decodeURIComponent(match[1] ?? '')
-      if (!UUID_RE.test(id)) {
-        sendJson(res, 404, { error: 'task not found', detail: `不是合法的 task id：${id}` })
-        return
-      }
-      try {
-        const detail = await loadTaskDetail(deps.query, id)
-        if (detail === undefined) {
-          sendJson(res, 404, { error: 'task not found', detail: `找不到 task ${id}` })
-          return
-        }
-        sendJson(res, 200, { projection: 'legacy-v01', ...(detail as Record<string, unknown>) })
       } catch (e) {
         sendJson(res, 503, {
           error: '数据库不可用',
@@ -1093,105 +919,6 @@ async function handleLogout(
   auth.logout(headerValue(req, 'cookie'))
   res.setHeader('set-cookie', auth.clearCookie(secureCookie))
   sendJson(res, 200, { ok: true })
-}
-
-async function handleAction(
-  act: ConsoleActions,
-  token: string,
-  boundHost: string,
-  req: IncomingMessage,
-  res: ServerResponse,
-  method: string,
-  rawId: string,
-  verb: string,
-): Promise<void> {
-  if (method !== 'POST') {
-    sendJson(res, 405, { ok: false, error: '该端点只接受 POST' })
-    return
-  }
-
-  const id = decodeURIComponent(rawId)
-  if (!UUID_RE.test(id)) {
-    sendJson(res, 404, { ok: false, error: 'task not found', detail: `不是合法的 task id：${id}` })
-    return
-  }
-
-  const rejected = writeRejection(req, token, boundHost)
-  if (rejected !== undefined) {
-    sendJson(res, rejected.status, { ok: false, error: rejected.error })
-    return
-  }
-
-  let payload: Record<string, unknown> | undefined
-  try {
-    payload = parseBody(await readBody(req))
-  } catch (e) {
-    if (!res.headersSent) sendJson(res, 413, { ok: false, error: message(e) })
-    return
-  }
-  if (payload === undefined) {
-    sendJson(res, 400, { ok: false, error: '请求体必须是 JSON 对象' })
-    return
-  }
-
-  try {
-    if (verb === 'control') {
-      if (
-        typeof payload.action !== 'string' ||
-        !(CONTROL_ACTIONS as readonly string[]).includes(payload.action)
-      ) {
-        sendJson(res, 400, { ok: false, error: `action 必须是 ${CONTROL_ACTIONS.join(' / ')}` })
-        return
-      }
-      if (
-        payload.expected_mode !== undefined &&
-        (typeof payload.expected_mode !== 'string' ||
-          !(CONTROL_MODES as readonly string[]).includes(payload.expected_mode))
-      ) {
-        sendJson(res, 400, { ok: false, error: 'expected_mode 必须是 auto / paused / human' })
-        return
-      }
-      if (
-        payload.note !== undefined &&
-        (typeof payload.note !== 'string' || payload.note.length > 8000)
-      ) {
-        sendJson(res, 400, { ok: false, error: 'note 必须是最多 8000 字的字符串' })
-        return
-      }
-      const reply = await act.control(
-        id,
-        payload.action as ControlAction,
-        payload.expected_mode as ControlMode | undefined,
-        payload.note as string | undefined,
-      )
-      sendJson(res, reply.status, reply.body)
-      return
-    }
-    if (verb === 'decide') {
-      const decision = payload.decision
-      if (typeof decision !== 'string' || !(DECISIONS as readonly string[]).includes(decision)) {
-        sendJson(res, 400, { ok: false, error: `decision 必须是 ${DECISIONS.join(' / ')}` })
-        return
-      }
-      if (payload.note !== undefined && typeof payload.note !== 'string') {
-        sendJson(res, 400, { ok: false, error: 'note 必须是字符串' })
-        return
-      }
-      const note = optionalText(payload.note, 2000)
-      const reply = await act.decide(id, decision as Decision, note === '' ? undefined : note)
-      sendJson(res, reply.status, reply.body)
-      return
-    }
-
-    if (typeof payload.text !== 'string' || payload.text.trim() === '') {
-      sendJson(res, 400, { ok: false, error: 'text 不能为空' })
-      return
-    }
-    const reply = await act.answer(id, payload.text.trim().slice(0, 8000))
-    sendJson(res, reply.status, reply.body)
-  } catch (e) {
-    sendJson(res, 500, { ok: false, error: message(e) })
-  }
 }
 
 const TICKET_CONTROL_ACTIONS = ['pause', 'resume', 'cancel'] as const
@@ -1506,67 +1233,6 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
   }
 }
 
-async function loadTaskDetail(query: QueryFn, id: string): Promise<unknown | undefined> {
-  const tasks = await query(
-    `SELECT t.id, t.title, t.status, t.control_mode, t.repo_id, t.base_branch, t.work_branch,
-            t.risk, t.complexity, t.budget_usd, t.current_run_id,
-            t.created_at, t.updated_at, t.terminal_at,
-            r.remote_url AS repo, r.provider AS repo_provider
-     FROM task t JOIN repo r ON r.id = t.repo_id
-     WHERE t.id = $1`,
-    [id],
-  )
-  const task = tasks[0]
-  if (task === undefined) return undefined
-
-  const runs = await query(
-    `SELECT r.id, r.stage, r.role, r.attempt, r.status, r.harness_id, r.harness_tier, r.session_ref,
-            r.started_at, r.ended_at, r.error_kind, r.error_detail,
-            r.tokens_in, r.tokens_out, r.cost_usd, r.cost_basis,
-            CASE WHEN l.run_id IS NOT NULL THEN json_build_object(
-              'last_progress_at', l.last_progress_at,
-              'silence_threshold_ms', l.silence_ms,
-              'owner_heartbeat_at', l.owner_heartbeat_at
-            ) ELSE NULL END AS liveness
-     FROM run r
-     LEFT JOIN run_liveness l ON l.run_id = r.id AND r.status = 'RUNNING'
-     WHERE r.task_id = $1
-     ORDER BY r.started_at NULLS LAST, r.attempt`,
-    [id],
-  )
-
-  const events = await query(
-    `SELECT seq, run_id, type, payload, trace_id, span_id, occurred_at
-     FROM event WHERE task_id = $1 ORDER BY seq`,
-    [id],
-  )
-
-  const artifacts = await query(
-    `SELECT id, kind, key, version, schema_version, produced_by_run,
-            committed_at, committed_at_seq, superseded_by, body
-     FROM artifact WHERE task_id = $1
-     ORDER BY kind, key, version DESC`,
-    [id],
-  )
-
-  const feedbacks = await query(
-    `SELECT f.id, f.source, f.external_ref, f.body, f.received_at
-     FROM task_feedback tf JOIN feedback f ON f.id = tf.feedback_id
-     WHERE tf.task_id = $1
-     ORDER BY f.received_at`,
-    [id],
-  )
-
-  const timers = await query(
-    `SELECT id, run_id, kind, due_at, state, fired_at, created_at, updated_at
-     FROM timer WHERE task_id = $1
-     ORDER BY created_at`,
-    [id],
-  )
-
-  return { task, runs, events, artifacts, feedbacks, timers }
-}
-
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
@@ -1642,8 +1308,8 @@ Web 控制台，默认 http://${DEFAULT_HOST}:${DEFAULT_PORT}
   KEEL_DATABASE_URL           数据库连接串（与 CLI 共用）
 
 读：全部事实只走 SELECT。
-写：POST /api/tasks/:id/decide|answer|control，
-    与 CLI 共用人工闸门 driver 或驾驶模式控制事务。
+写：POST /api/tickets/:id/decision|control|pr-decision，
+    与 CLI 共用决策与托管控制事务。
 鉴权：除 /login、POST /api/login、POST /api/logout、/healthz 外都需要登录。`)
     return
   }

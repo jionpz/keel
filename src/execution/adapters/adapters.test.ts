@@ -30,7 +30,6 @@ import { describe, expect, it, vi } from 'vitest'
 import type { ProgressEvent, RunSpec } from '../../contracts/harness-adapter.js'
 import { TIER_REQUIREMENTS } from '../../shared/ids.js'
 import { CLAUDE_CAPABILITIES } from './claude-code.js'
-import { HUMAN_CAPABILITIES, HumanAdapter, type HumanInbox } from './human.js'
 import { buildArgv, OMP_CAPABILITIES, OmpAdapter } from './omp.js'
 import { OmpStreamParser, parseOmpStream } from './omp-parse.js'
 import { tierOf } from './tier.js'
@@ -258,10 +257,6 @@ describe('tier 由 capability 推导，不硬编码', () => {
     expect(CLAUDE_CAPABILITIES).not.toContain('CAP-STRUCTURED_OUTPUT')
   })
 
-  it('Human 是 L0', () => {
-    expect(tierOf(HUMAN_CAPABILITIES)).toBe('L0')
-  })
-
   it('去掉 CAP-COST 就降到 L1 —— tier 随能力集合变', () => {
     const without = OMP_CAPABILITIES.filter((c) => c !== 'CAP-COST')
     expect(tierOf(without)).toBe('L1')
@@ -469,132 +464,6 @@ describe('契约拒绝 —— 不得降级执行', () => {
     expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
     // 编程错误而非运行时故障，重试无意义
     expect(r.error.retryable).toBe(false)
-  })
-
-  it('人工同样拒绝 native 模式', async () => {
-    const inbox: HumanInbox = {
-      notify: async () => undefined,
-      await: async () => ({ text: 'x' }),
-      withdraw: async () => undefined,
-    }
-    const r = await new HumanAdapter(inbox).startRun(
-      spec({ output_contract: { schema_ref: 'x', mode: 'native' } }),
-    )
-    expect(r.ok && false).toBe(false)
-    if (r.ok) return
-    expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
-  })
-})
-
-describe('HumanAdapter —— 人工作为一种 Harness', () => {
-  it('成本报 unavailable，不用 0 冒充', async () => {
-    const inbox: HumanInbox = {
-      notify: async () => undefined,
-      await: async () => ({ text: '做完了' }),
-      withdraw: async () => undefined,
-    }
-    const a = new HumanAdapter(inbox)
-    expect(a.describe().cost_basis).toBe('unavailable')
-
-    const started = await a.startRun(spec())
-    expect(started.ok).toBe(true)
-    if (!started.ok) return
-    const res = await a.awaitResult(started.value)
-    expect(res.ok && res.value.status).toBe('SUCCEEDED')
-    // 无 CAP-RESUME：人工没有可恢复的会话句柄
-    expect(res.ok && res.value.session_ref).toBeNull()
-  })
-
-  it('撤回则该次 Run 作废', async () => {
-    const inbox: HumanInbox = {
-      notify: async () => undefined,
-      await: async () => null,
-      withdraw: async () => undefined,
-    }
-    const a = new HumanAdapter(inbox)
-    const started = await a.startRun(spec())
-    if (!started.ok) return
-    const res = await a.awaitResult(started.value)
-    expect(res.ok && res.value.status).toBe('CANCELLED')
-  })
-
-  it('collectChanges 读真实 git 脏树(#1-06)—— 人工改的文件必须可见', async () => {
-    const repo = mkdtempSync(join(tmpdir(), 'keel-human-dirty-'))
-    execFileSync('git', ['init', '-q', '-b', 'main', '.'], { cwd: repo })
-    execFileSync('git', ['config', 'user.email', 'h@test'], { cwd: repo })
-    execFileSync('git', ['config', 'user.name', 'h'], { cwd: repo })
-    writeFileSync(join(repo, 'f.txt'), 'v1\n')
-    execFileSync('git', ['add', '.'], { cwd: repo })
-    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo })
-
-    try {
-      const inbox: HumanInbox = {
-        notify: async () => undefined,
-        await: async () => ({ text: '做完了' }),
-        withdraw: async () => undefined,
-      }
-      const a = new HumanAdapter(inbox)
-      const started = await a.startRun(
-        spec({ workspace: { path: repo, repo_id: 'r', branch: 'main', untrusted: true } }),
-      )
-      expect(started.ok).toBe(true)
-      if (!started.ok) return
-
-      // 干净时
-      const clean = await a.collectChanges(started.value)
-      expect(clean.ok && clean.value.is_dirty).toBe(false)
-
-      // 人工在 worktree 里改了文件
-      writeFileSync(join(repo, 'f.txt'), 'v2\n')
-      const dirty = await a.collectChanges(started.value)
-      expect(dirty.ok, dirty.ok ? '' : dirty.error.detail).toBe(true)
-      if (!dirty.ok) return
-      expect(dirty.value.is_dirty).toBe(true)
-      expect(dirty.value.files_changed.map((f) => f.path)).toContain('f.txt')
-    } finally {
-      rmSync(repo, { recursive: true, force: true })
-    }
-  })
-
-  it('collectChanges 相对 startRun 时的 HEAD —— 自己 commit 过也看得见', async () => {
-    const repo = mkdtempSync(join(tmpdir(), 'keel-human-baseline-'))
-    execFileSync('git', ['init', '-q', '-b', 'main', '.'], { cwd: repo })
-    execFileSync('git', ['config', 'user.email', 'h@test'], { cwd: repo })
-    execFileSync('git', ['config', 'user.name', 'h'], { cwd: repo })
-    writeFileSync(join(repo, 'f.txt'), 'v1\n')
-    execFileSync('git', ['add', '.'], { cwd: repo })
-    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo })
-
-    try {
-      const inbox: HumanInbox = {
-        notify: async () => undefined,
-        await: async () => ({ text: '做完了' }),
-        withdraw: async () => undefined,
-      }
-      const a = new HumanAdapter(inbox)
-      const started = await a.startRun(
-        spec({ workspace: { path: repo, repo_id: 'r', branch: 'main', untrusted: true } }),
-      )
-      expect(started.ok).toBe(true)
-      if (!started.ok) return
-
-      // 人改完**自己提交**了 —— 工作树干净，但这一轮确实干了活
-      writeFileSync(join(repo, 'f.txt'), 'v2\n')
-      execFileSync('git', ['add', '.'], { cwd: repo })
-      execFileSync('git', ['commit', '-q', '-m', 'human commit'], { cwd: repo })
-
-      const diff = await a.collectChanges(started.value)
-      expect(diff.ok, diff.ok ? '' : diff.error.detail).toBe(true)
-      if (!diff.ok) return
-      expect(diff.value.is_dirty, '已提交 → 脏树为 false').toBe(false)
-      expect(
-        diff.value.files_changed.map((f) => f.path),
-        '改动仍必须报出来',
-      ).toContain('f.txt')
-      expect(diff.value.commits.length, '本轮提交数').toBe(1)
-    } finally {
-      rmSync(repo, { recursive: true, force: true })
-    }
   })
 })
 

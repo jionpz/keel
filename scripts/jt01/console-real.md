@@ -58,7 +58,11 @@ pnpm run console
 3. 决策页应显示「为什么停在这里」为 `qa #3` 失败后升人工，「证据」含 QA 3 轮轨迹（最后一轮 `FAILED` / `PROTOCOL_ERROR`），并显示工作分支、`RFC v1《Excel 导出支持日期区间筛选》`、1 个文件。
 4. 展开「查看方案核心要点」的 `details`，确认 goals 与 AC1 / AC2；展开「查看改动的 1 个文件清单」，确认 `src/export/date-range.ts` 与 `+3` / `-1`。
 5. 点击 `data-goto="diff"`，确认 `.diff-block` 含 `+` / `-` 行与 `date-range.ts`；回到 `data-tab="decision"`。
-6. 在 `textarea[data-note-for="approve"]` 填写理由，点击 `button[data-act="approve"]`，抓取 `POST /api/tasks/<TASK_ID>/decide`：期望 200，JSON 含 `"ok": true`、`"from": "S-HUMAN_REVIEW"`、`"to": "S-DEVELOPING"`。
+# JT-01 / Console 联调说明
+
+> 注：本目录中涉及旧 `task`/`run` 快照与 `/api/tasks/:id/decide` 的步骤仅对应已退役的 `legacy-v01` 引擎；现役控制台只提供 managed 工作流与 Ticket 端点（`/api/workflows`、`/api/tickets/:id`、`POST /api/tickets/:id/decision|control|pr-decision`）。
+
+6. （历史 `legacy-v01` 说明已归档；managed 请使用 `POST /api/tickets/<TICKET_TASK_ID>/decision` 或 `pr-decision`。）
 7. 约 600ms 后自动刷新，状态变为「开发中」，决策 Tab 消失，出现 `develop #2 PENDING`。若返回 `base_missing` / `fetch_failed` / `worktree_failed`，按失败报告，不要当作通过。
 
 ## 批准前 SQL

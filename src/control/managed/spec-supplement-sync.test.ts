@@ -7,12 +7,11 @@ import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runManagedIssue } from '../../cli/managed-ingress.js'
 import { registerRepoMain } from '../../cli/register-repo.js'
-import { err, makeError, ok, type Result } from '../../contracts/errors.js'
-import type { IssueComment, IssueCommentPage, IssueGateway } from '../../contracts/issue-gateway.js'
+import { ok, type Result } from '../../contracts/errors.js'
+import type { IssueComment, IssueCommentPage } from '../../contracts/issue-gateway.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { IssueInfo } from '../../fact/github-provider.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
-import { collectIssueClarifications } from '../issue-clarification.js'
 import { parseTrustedSpecAuthorsFlag } from '../trusted-comments.js'
 import { fixtureRoutePackage } from './route-test-utils.js'
 import { syncManagedSpecSupplements } from './spec-supplement-sync.js'
@@ -93,106 +92,6 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
       ),
     )
     expect(cleared.rows[0]?.trusted_spec_authors).toEqual([])
-  })
-
-  it('同账号共享 GitHub PAT 时接收 OWNER 人类澄清答复，同时忽略 Keel 机器评论（含无标记排队评论）', async () => {
-    const repoId = randomUUID()
-    const taskId = randomUUID()
-    const runId = randomUUID()
-    const feedbackId = randomUUID()
-    const remoteUrl = 'https://github.com/jionpz/demo-shared-pat'
-    const comments: IssueComment[] = [
-      {
-        id: 100,
-        body: '请确认超时策略 <!-- keel:v1 event=clarification_requested -->',
-        author: 'jionpz',
-        authorAssociation: 'OWNER',
-        createdAt: NOW,
-      },
-      {
-        id: 101,
-        body: '排队中状态评论（通过 comment_id 识别为机器评论）',
-        author: 'jionpz',
-        authorAssociation: 'OWNER',
-        createdAt: NOW,
-      },
-      {
-        id: 102,
-        body: '请改为 30 分钟超时并保留审计日志',
-        author: 'jionpz',
-        authorAssociation: 'OWNER',
-        createdAt: '2026-12-03T12:01:00.000Z',
-      },
-    ]
-
-    await asOwner(async (c) => {
-      await c.query(
-        `INSERT INTO repo(id, provider, remote_url, default_branch, issue_writeback)
-         VALUES ($1, 'github', $2, 'main', 'comment')`,
-        [repoId, remoteUrl],
-      )
-      await c.query(
-        `INSERT INTO task(id, status, control_mode, title, repo_id, base_branch, work_branch, current_run_id)
-         VALUES ($1, 'S-NEED_CLARIFICATION', 'auto', '共享账号澄清', $2, 'main', 'ai/clarify', $3)`,
-        [taskId, repoId, runId],
-      )
-      await c.query(
-        `INSERT INTO run(id, task_id, stage, role, attempt, status, idempotency_key)
-         VALUES ($1, $2, 'pm', 'PM', 1, 'SUCCEEDED', $3)`,
-        [runId, taskId, `run:${runId}`],
-      )
-      await c.query(
-        `INSERT INTO feedback(id, source, external_ref, body) VALUES ($1, 'github', 'jionpz/demo-shared-pat#5', '原需求')`,
-        [feedbackId],
-      )
-      await c.query(`INSERT INTO task_feedback(task_id, feedback_id) VALUES ($1, $2)`, [
-        taskId,
-        feedbackId,
-      ])
-      await c.query(
-        `INSERT INTO issue_delivery(task_id, repo_id, remote_url, issue_number, event_name, dedupe_key, body, delivered_at, comment_id, created_at)
-         VALUES ($1, $2, $3, 5, 'clarification_requested', 'clarify-5', $4, $5, 100, $5)`,
-        [taskId, repoId, remoteUrl, comments[0]?.body ?? '', NOW],
-      )
-      await c.query(
-        `INSERT INTO repo_issue_intake_status(repo_id, issue_number, issue_title, status, reason, comment_id, first_seen_at, updated_at)
-         VALUES ($1, 5, '共享账号澄清', 'queued_capacity', '等待槽位', 101, $2, $2)`,
-        [repoId, NOW],
-      )
-    })
-
-    const gateway: IssueGateway = {
-      async issueActor() {
-        return ok('jionpz')
-      },
-      async listIssueComments(): Promise<Result<IssueCommentPage>> {
-        return ok({ comments, truncated: false })
-      },
-      async createIssueComment() {
-        return err(makeError('PROTOCOL_ERROR', 'unused'))
-      },
-      async closeIssue() {
-        return ok(undefined)
-      },
-    }
-
-    const resumed = await collectIssueClarifications(gateway, '2026-12-03T12:02:00.000Z')
-    expect(resumed).toBe(1)
-
-    const updated = await asOwner(async (c) => ({
-      task: (await c.query<{ status: string }>('SELECT status FROM task WHERE id=$1', [taskId]))
-        .rows[0],
-      bodies: (
-        await c.query<{ body: string }>(
-          `SELECT f.body FROM feedback f JOIN task_feedback tf ON tf.feedback_id = f.id
-           WHERE tf.task_id = $1 ORDER BY f.received_at, f.id`,
-          [taskId],
-        )
-      ).rows.map((r) => r.body),
-    }))
-    expect(updated.task?.status).toBe('S-PM_ANALYZING')
-    expect(updated.bodies).toContain('请改为 30 分钟超时并保留审计日志')
-    expect(updated.bodies).not.toContain('排队中状态评论（通过 comment_id 识别为机器评论）')
   })
 
   it('覆盖建单 intake、PR 前增量注入 + 回拨 execute、PR 后触发返工及只增不改与权限边界', async () => {

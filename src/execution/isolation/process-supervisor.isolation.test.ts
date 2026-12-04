@@ -1,14 +1,37 @@
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
+import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { prepareManagedOsSandbox, sandboxCommand } from './os-sandbox.js'
 import { supervisedSandboxCommand } from './process-supervisor.js'
 
+const canRunRealSandbox =
+  process.platform === 'darwin' ||
+  (process.platform === 'linux' &&
+    spawnSync(
+      'bwrap',
+      [
+        '--unshare-user',
+        '--unshare-pid',
+        '--unshare-net',
+        '--die-with-parent',
+        '--ro-bind',
+        '/',
+        '/',
+        'true',
+      ],
+      { stdio: 'ignore' },
+    ).status === 0)
+
 const roots: string[] = []
 const children: ChildProcess[] = []
+const disposers: (() => Promise<void>)[] = []
 afterEach(async () => {
   for (const child of children.splice(0)) child.kill('SIGKILL')
+  while (disposers.length > 0) {
+    const dispose = disposers.pop()
+    if (dispose) await dispose().catch(() => undefined)
+  }
   // 即使被测回收失败也收住夹具，不能让失败测试留下后台写进程。
   const rows = execFileSync('/bin/ps', ['-axo', 'pid=,command='], { encoding: 'utf8' })
   for (const row of rows.split('\n')) {
@@ -34,7 +57,7 @@ async function until<T>(fn: () => Promise<T>, predicate: (value: T) => boolean):
   }
 }
 
-describe.skipIf(process.platform !== 'darwin')('same-sandbox supervisor', () => {
+describe.skipIf(!canRunRealSandbox)('same-sandbox supervisor', () => {
   it.each(['success', 'SIGTERM', 'ownerEOF', 'ownerSIGKILL'] as const)(
     '%s 后回收 setsid 双重 fork 且清空 env 的写入进程，不影响其他沙箱或宿主',
     async (ending) => {
@@ -48,6 +71,9 @@ describe.skipIf(process.platform !== 'darwin')('same-sandbox supervisor', () => 
       execFileSync('git', ['init', '-q', workspace])
       const prepared = await prepareManagedOsSandbox({ root, home, tmpdir, workspace })
       if (!prepared.ok) throw new Error(prepared.error.detail)
+      disposers.push(async () => {
+        await prepared.value.dispose?.()
+      })
       const env = { PATH: process.env.PATH, HOME: home, TMPDIR: tmpdir }
 
       const outside = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {

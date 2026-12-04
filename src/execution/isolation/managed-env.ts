@@ -147,6 +147,7 @@ export async function prepareManagedExecutorEnv(
       piExtensions,
       ...(sandbox === undefined ? {} : { sandbox }),
       dispose: async () => {
+        await sandbox?.dispose?.().catch(() => undefined)
         await rm(root, { recursive: true, force: true, maxRetries: 3 })
       },
     })

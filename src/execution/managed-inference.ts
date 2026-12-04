@@ -3,7 +3,7 @@ import { makeError, type ResultWithUsage } from '../contracts/errors.js'
 import type { HarnessAdapter } from '../contracts/harness-adapter.js'
 import type { ManagedInference, ManagedInferenceInput } from '../contracts/managed.js'
 import { ZERO_USAGE } from '../contracts/types.js'
-import { extractJson } from './session/extract.js'
+import { extractJson } from './extract-json.js'
 
 export function managedInference(adapter: HarnessAdapter): ManagedInference {
   return async (

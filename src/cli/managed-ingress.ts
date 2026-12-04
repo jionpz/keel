@@ -16,7 +16,6 @@ import {
   releaseDoneWorkflowIssueClaims,
 } from '../control/managed/workflow-control.js'
 import { createManagedWorkflow } from '../control/managed/workflow-runtime.js'
-import { findLegacyIssueConflict } from '../control/managed/workflow-store.js'
 import { loadKnownBotCommentIds, normalizeTrustedSpecAuthors } from '../control/trusted-comments.js'
 import { asRole } from '../fact/db.js'
 import type { IssueInfo } from '../fact/github-provider.js'
@@ -105,16 +104,16 @@ export async function managedIngressPreflight(
 }
 
 /**
- * 查询同一 issue 在 managed / legacy 引擎下的既有持有状态。
+ * 查询同一 issue 在 managed 引擎下的既有持有状态。
  *
- * 只要存在任何历史或活跃的 `managed_workflow`、`ACTIVE` 的 `managed_issue_claim`，
- * 或任意 `legacy-v01` task，均返回非空状态字串供 poller 跳过建单（双引擎防双跑）。
+ * 只要存在任何历史或活跃的 `managed_workflow` 或 `ACTIVE` 的 `managed_issue_claim`，
+ * 均返回非空状态字串供 poller 跳过建单。
  */
 export async function findManagedIssueWorkflowStatus(
   repoId: string,
   externalRef: string,
 ): Promise<string | undefined> {
-  const managed = await asRole('keel_control', async (c) => {
+  return asRole('keel_control', async (c) => {
     const workflow = await c.query<{ status: string }>(
       `SELECT status FROM managed_workflow
        WHERE repo_id=$1 AND external_issue=$2
@@ -133,10 +132,6 @@ export async function findManagedIssueWorkflowStatus(
     if (claim.rowCount === 1) return 'CLAIMED'
     return undefined
   })
-  if (managed !== undefined) return managed
-
-  if (await findLegacyIssueConflict(repoId, externalRef)) return 'LEGACY_OWNED'
-  return undefined
 }
 
 /**

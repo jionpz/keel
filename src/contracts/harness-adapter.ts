@@ -15,10 +15,9 @@
  * [可延后] 的以注释保留位置 —— 声明了就会有人去实现它。
  */
 
-import type { ACheckpoint } from '../generated/artifacts.js'
 import type { CapabilityId, HarnessTier } from '../shared/ids.js'
 import type { Result } from './errors.js'
-import type { Context, Limits, Proposal, RunRef, Usage, WorkspaceSpec } from './types.js'
+import type { Context, Limits, RunRef, Usage, WorkspaceSpec } from './types.js'
 
 /** 不透明句柄，由 Adapter 实现自行定义内部结构 */
 export interface RunHandle {
@@ -93,7 +92,7 @@ export interface RunResult {
    * 若 Adapter 不带出文本，降级路径就断了。
    */
   readonly text: string | null
-  readonly proposals: readonly Proposal[]
+  readonly proposals: readonly Record<string, unknown>[]
   readonly usage: Usage
   /** 仅 CAP-RESUME 时非空 */
   readonly session_ref: string | null
@@ -181,17 +180,4 @@ export interface HarnessAdapter {
 
   /** [v0.1 必须] 销毁进程与本地资源 */
   dispose(handle: RunHandle): Promise<Result<DisposeReport>>
-
-  // ── [可延后] 以下方法仅在对应 capability 下需要，v0.1 不声明 ──
-  //
-  // resume(checkpoint: ACheckpoint, context: Context): Promise<Result<RunHandle>>
-  //     需 CAP-RESUME。前置条件 checkpoint.resume_hint.mode === 'session_ref'。
-  //     不满足时调用方必须改走 rematerialize 路径。
-  //
-  // observe(handle: RunHandle): AsyncIterator<HarnessEvent>
-  //     需 CAP-STREAM。无它则预算只能在 Run 结束后核算 ——
-  //     意味着熔断触发时超支已经发生。这是能力缺失的真实代价。
 }
-
-/** 仅为上方注释中的签名保留引用，避免 ACheckpoint 未使用告警 */
-export type ResumeCheckpoint = ACheckpoint

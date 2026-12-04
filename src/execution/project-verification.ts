@@ -7,7 +7,7 @@ import type {
   ProjectVerificationRunner,
 } from '../contracts/project-verification.js'
 import { buildExecutorEnv } from './isolation/executor-env.js'
-import { prepareManagedOsSandbox } from './isolation/os-sandbox.js'
+import { type ManagedOsSandbox, prepareManagedOsSandbox } from './isolation/os-sandbox.js'
 import { supervisedSandboxCommand } from './isolation/process-supervisor.js'
 
 export const runProjectChecks: ProjectVerificationRunner = async (input) => {
@@ -20,6 +20,7 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
     const home = join(root, 'home')
     const tmpdir = join(root, 'tmp')
     let cleanupSafe = true
+    let preparedSandbox: ManagedOsSandbox | undefined
     try {
       await Promise.all([mkdir(home, { mode: 0o700 }), mkdir(tmpdir, { mode: 0o700 })])
       const sandbox = await prepareManagedOsSandbox({
@@ -32,6 +33,7 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
         networkPorts: [],
       })
       if (!sandbox.ok) return sandbox
+      preparedSandbox = sandbox.value
       const [program, ...args] = check.argv
       const command = supervisedSandboxCommand(sandbox.value, program, args)
       const result = await new Promise<Result<ProjectCheckResult>>((resolve) => {
@@ -81,6 +83,7 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
       if (!result.ok) return result
       results.push(result.value)
     } finally {
+      await preparedSandbox?.dispose?.().catch(() => undefined)
       if (cleanupSafe) await rm(root, { recursive: true, force: true })
     }
   }

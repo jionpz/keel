@@ -21,8 +21,8 @@ import type {
 } from '../generated/managed.js'
 import type { RoleId } from '../shared/ids.js'
 import { MANAGED_STAGE_CLEANUP_MS, MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
+import { extractJson } from './extract-json.js'
 import type { TimeoutStage } from './model-routing.js'
-import { extractJson } from './session/extract.js'
 import { parseToolPolicy, resolveNeedsToolPolicy, resolveToolPolicy } from './tool-policy.js'
 
 const ROLE_MAP: Readonly<Record<string, RoleId>> = {

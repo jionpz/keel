@@ -4,15 +4,20 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import { assertPrivateGitDirectory } from '../../shared/private-git.js'
+import { DEFAULT_BWRAP, prepareLinuxBwrapSandbox } from './linux-bwrap.js'
 
-export type OsSandboxBackend = 'macos-sandbox-exec'
+export type OsSandboxBackend = 'macos-sandbox-exec' | 'linux-bwrap'
 
 export interface ManagedOsSandbox {
   readonly backend: OsSandboxBackend
   readonly executable: string
   readonly profilePath: string
-  /** 传给 sandbox-exec 的前缀参数；adapter 再把真实 bin/argv 接在后面。 */
+  /** 传给沙箱二进制的前缀参数；adapter 再把真实 bin/argv（或 entryScript）接在后面。 */
   readonly prefixArgs: readonly string[]
+  /** Linux bwrap 在启用 loopback 网关桥接时注入的沙箱内入口脚本。 */
+  readonly entryScript?: string
+  /** 清理宿主侧 Unix socket 代理等资源（macos-sandbox-exec 可省略）。 */
+  readonly dispose?: () => Promise<void>
 }
 
 export interface PrepareOsSandboxOptions {
@@ -42,7 +47,8 @@ export interface MacSandboxProfileOptions {
 }
 
 export const DEFAULT_SANDBOX_EXEC = '/usr/bin/sandbox-exec'
-const DEFAULT_MODEL_GATEWAY_PORT = 3425
+export const DEFAULT_MODEL_GATEWAY_PORT = 3425
+export { DEFAULT_BWRAP }
 
 const SYSTEM_READ_PATHS = [
   '/System',
@@ -78,13 +84,70 @@ export async function prepareManagedOsSandbox(
   options: PrepareOsSandboxOptions,
 ): Promise<Result<ManagedOsSandbox>> {
   const platform = options.platform ?? process.platform
-  if (platform !== 'darwin') {
+  if (platform !== 'darwin' && platform !== 'linux') {
     return err(
       makeError(
         'CAPABILITY_UNSUPPORTED',
-        `managed 写执行缺少可证明的文件系统/网络沙箱：当前平台 ${platform} 尚未接入。拒绝在宿主用户权限下降级执行。`,
+        `managed 写执行缺少可证明的文件系统/网络沙箱：当前平台 ${platform} 不支持（支持 macOS sandbox-exec 与 Linux bubblewrap）。拒绝在宿主用户权限下降级执行。`,
       ),
     )
+  }
+
+  let resolved: {
+    readonly root: string
+    readonly home: string
+    readonly tmpdir: string
+    readonly workspace: string
+    readonly hostHome: string
+    readonly readOnlyGitDirs: readonly string[]
+    readonly runtimePaths: readonly string[]
+    readonly networkPorts: readonly number[]
+  }
+  try {
+    const [root, home, tmpdir, workspace, hostHome] = await Promise.all([
+      canonicalPath(options.root),
+      canonicalPath(options.home),
+      canonicalPath(options.tmpdir),
+      canonicalPath(options.workspace),
+      canonicalPath(options.hostHome ?? homedir()),
+    ])
+    const readOnlyGitDirs = options.readOnlyWorkspace ? await resolveReadOnlyGitDirs(workspace) : []
+    if (!options.readOnlyWorkspace) await assertPrivateGitDirectory(workspace)
+    const runtimePaths = await resolveRuntimePaths(hostHome)
+    const networkPorts = normalizePorts(options.networkPorts ?? [DEFAULT_MODEL_GATEWAY_PORT])
+    resolved = {
+      root,
+      home,
+      tmpdir,
+      workspace,
+      hostHome,
+      readOnlyGitDirs,
+      runtimePaths,
+      networkPorts,
+    }
+  } catch (error) {
+    return err(
+      makeError(
+        'CAPABILITY_UNSUPPORTED',
+        `无法建立 managed 操作系统沙箱：${error instanceof Error ? error.message : String(error)}`,
+      ),
+    )
+  }
+
+  if (platform === 'linux') {
+    return prepareLinuxBwrapSandbox({
+      readOnlyWorkspace: options.readOnlyWorkspace ?? false,
+      restrictFileAccess: options.restrictFileAccess ?? false,
+      readOnlyGitDirs: resolved.readOnlyGitDirs,
+      runtimePaths: resolved.runtimePaths,
+      workspace: resolved.workspace,
+      root: resolved.root,
+      home: resolved.home,
+      tmpdir: resolved.tmpdir,
+      hostHome: resolved.hostHome,
+      networkPorts: resolved.networkPorts,
+      ...(options.executable === undefined ? {} : { executable: options.executable }),
+    })
   }
 
   const executable = options.executable ?? DEFAULT_SANDBOX_EXEC
@@ -100,29 +163,18 @@ export async function prepareManagedOsSandbox(
   }
 
   try {
-    const [root, home, tmpdir, workspace, hostHome] = await Promise.all([
-      canonicalPath(options.root),
-      canonicalPath(options.home),
-      canonicalPath(options.tmpdir),
-      canonicalPath(options.workspace),
-      canonicalPath(options.hostHome ?? homedir()),
-    ])
-    const readOnlyGitDirs = options.readOnlyWorkspace ? await resolveReadOnlyGitDirs(workspace) : []
-    if (!options.readOnlyWorkspace) await assertPrivateGitDirectory(workspace)
-    const runtimePaths = await resolveRuntimePaths(hostHome)
-    const networkPorts = normalizePorts(options.networkPorts ?? [DEFAULT_MODEL_GATEWAY_PORT])
     const profilePath = join(options.root, 'sandbox.sb')
     const profile = buildMacSandboxProfile({
-      root,
-      home,
-      tmpdir,
-      workspace,
-      hostHome,
-      runtimePaths,
-      networkPorts,
+      root: resolved.root,
+      home: resolved.home,
+      tmpdir: resolved.tmpdir,
+      workspace: resolved.workspace,
+      hostHome: resolved.hostHome,
+      runtimePaths: resolved.runtimePaths,
+      networkPorts: resolved.networkPorts,
       readOnlyWorkspace: options.readOnlyWorkspace ?? false,
       restrictFileAccess: options.restrictFileAccess ?? false,
-      readOnlyGitDirs,
+      readOnlyGitDirs: resolved.readOnlyGitDirs,
     })
     await writeFile(profilePath, profile, { mode: 0o400 })
     return ok({
@@ -217,6 +269,12 @@ export function sandboxCommand(
   bin: string,
   args: readonly string[],
 ): { readonly command: string; readonly args: readonly string[] } {
+  if (sandbox.entryScript !== undefined) {
+    return {
+      command: sandbox.executable,
+      args: [...sandbox.prefixArgs, process.execPath, sandbox.entryScript, '--', bin, ...args],
+    }
+  }
   return {
     command: sandbox.executable,
     args: [...sandbox.prefixArgs, bin, ...args],

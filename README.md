@@ -21,13 +21,13 @@
 |---|---|
 | [`docs/README.md`](./docs/README.md) | 索引、阅读顺序、文档约定 |
 | [`docs/05-contracts/`](./docs/05-contracts/) | 7 个核心接口契约 |
-| [`docs/schemas/`](./docs/schemas/) | legacy 产物与 managed 固定包、决策、动作的机器可读 JSON Schema |
+| [`docs/schemas/`](./docs/schemas/) | `managed` 固定包、决策、动作与验证的机器可读 JSON Schema |
 | [`docs/adr/`](./docs/adr/) | 架构决策记录及其采用状态 |
-| [`docs/04-state-machine.md`](./docs/04-state-machine.md) | `legacy-v01` Task/Run 保留契约，不定义 managed |
+| [`docs/managed-state-machine.md`](./docs/managed-state-machine.md) | 当前唯一产品路径的状态机与转移表 |
 | [`docs/plans/jstack-tianwen/`](./docs/plans/jstack-tianwen/) | 当前 jstack + 天问路线（JT-01～JT-07）；进度见 [#85](https://github.com/jionpz/keel/issues/85) |
-| [`docs/archive/`](./docs/archive/) | 立项初稿（已归档，**请勿据其实现**） |
+| [`docs/archive/`](./docs/archive/) | 历史与已退役 `legacy-v01` 文档归档（**请勿据其实现**） |
 
-**产品状态**：历史 v0.1 闭环与连续 5 个真实任务已完成并有归档证据；当前主线是 jstack 主工作流 + 天问。JT-01 至 JT-06 已合入 `main`（JT-06 为 PR #122，merge `1391dec`）。JT-07 的 readiness 工具已实现：`keel doctor` 支持矩阵、`trial-start/status/stop` 试运行账本、迁移 `0021` 与真实 PostgreSQL 集成测试；**真实 2–3 项目连续 7 天试运行、30 个实际代决、5 个完成任务与独立评测仍未完成**，所以完整生产交付未完成。managed 调查与规划读取已改为 Git 对象快照（[ADR-0016](./docs/adr/0016-managed-read-git-snapshot.md)，Linux/macOS 均可用，要求绑定源为 Git 仓库）；managed 写执行沙箱仍只支持 macOS `sandbox-exec`，macOS 上 `keel doctor` 默认完整范围（`--scope full`）可就绪。进度与命令见 [`implementation.md`](./docs/plans/jstack-tianwen/implementation.md)。当前不部署生产服务。
+**产品状态**：`legacy-v01` 运行时已移除（[ADR-0020](./docs/adr/0020-remove-legacy-v01-and-linux-sandbox.md)），当前单一产品路径为 jstack `managed` + 天问。managed 调查、规划读取与写执行沙箱已同时支持 macOS（`sandbox-exec`）与 Linux（`bubblewrap`）；两个平台上 `keel doctor --scope full` 均可就绪。进度与命令见 [`implementation.md`](./docs/plans/jstack-tianwen/implementation.md)。当前不部署生产服务。
 
 ## 中心不变量
 

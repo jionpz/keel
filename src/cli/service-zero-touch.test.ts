@@ -833,8 +833,6 @@ const SERVICE_FAST_ARGS = [
   '25',
   '--checks-interval',
   '25',
-  '--maintenance-interval',
-  '25',
   '--memory-interval',
   '25',
 ] as const

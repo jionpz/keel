@@ -150,3 +150,8 @@ echo "常用命令："
 echo "  keel --help"
 echo "  keel doctor"
 echo "  KEEL_DATABASE_URL=postgres://localhost/keel_dev keel-migrate"
+if [ "$(uname -s)" = "Linux" ] && ! command -v bwrap >/dev/null 2>&1; then
+  echo ""
+  echo "注意：Linux 上 managed 写执行依赖 bubblewrap（bwrap），请安装后使用："
+  echo "  sudo apt-get install -y bubblewrap   # 或使用发行版对应包管理器"
+fi
