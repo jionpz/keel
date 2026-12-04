@@ -59,6 +59,7 @@ type RecoveryReason =
   | 'transient_observation'
   | 'transient_infrastructure'
   | 'verify_same_commit'
+  | 'reverify_failed_auto_rework'
   | 'confirmed_guard_failure'
   | 'authorized_rework'
   | 'budget_exhausted'
@@ -148,7 +149,12 @@ export function selectRecovery(input: RecoveryInput): RecoverySelection {
   )
     return choose('rework', 'authorized_rework')
   const selection = choose('reverify', 'verify_same_commit')
-  if (selection.action === 'decide')
-    return decide(failure.kind === 'environment' ? 'environment_failure' : selection.reason)
+  if (selection.action === 'decide') {
+    if (failure.kind === 'environment') return decide('environment_failure')
+    if (failure.kind === 'unknown' && selection.reason === 'no_progress') {
+      return choose('rework', 'reverify_failed_auto_rework')
+    }
+    return selection
+  }
   return selection
 }

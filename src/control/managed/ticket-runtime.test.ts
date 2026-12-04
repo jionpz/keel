@@ -21,7 +21,6 @@ import {
 } from '../../shared/managed-limits.js'
 import {
   answerManagedTicketDecision,
-  overrideManagedTicketDecision,
   recordDelegationPolicy,
   recordProjectDecision,
 } from './decision-store.js'
@@ -294,33 +293,7 @@ async function bindWorkflowIssue(
   })
 }
 
-async function approveVerifyRework(taskId: string, worker: ManagedTicketWorker) {
-  expect(await tickManagedTicket(worker, taskId)).toMatchObject({
-    ok: true,
-    value: { status: 'WAITING_HUMAN', stage: 'verify' },
-  })
-  const task = await getManagedTicket(taskId)
-  if (
-    !task.ok ||
-    task.value.pending_decision_id === null ||
-    task.value.pending_decision_revision === null
-  )
-    throw new Error('missing targeted rework request')
-  const request = {
-    id: task.value.pending_decision_id,
-    revision: task.value.pending_decision_revision,
-  }
-  expect(
-    await answerManagedTicketDecision(
-      request.id,
-      request.revision,
-      'option-2',
-      new Date().toISOString(),
-    ),
-  ).toMatchObject({
-    ok: true,
-    value: { taskStatus: 'READY' },
-  })
+async function advanceAutoVerifyRework(taskId: string, worker: ManagedTicketWorker) {
   expect(await tickManagedTicket(worker, taskId)).toMatchObject({
     ok: true,
     value: { status: 'READY', stage: 'verify' },
@@ -329,7 +302,6 @@ async function approveVerifyRework(taskId: string, worker: ManagedTicketWorker) 
     ok: true,
     value: { status: 'READY', current_stage: 'execute' },
   })
-  return request
 }
 
 function verifyFailure(): ManagedTicketStageResult {
@@ -1176,7 +1148,7 @@ describe('managed ticket runtime', () => {
     expect(failed?.result).toMatchObject({ stage: 'verify', status: 'completed' })
   })
 
-  it('check 先在同一提交重验，定向返工须由绑定决议授权', async () => {
+  it('check 先在同一提交重验，重验仍失败则免审批自动回流 execute 返工', async () => {
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -1236,7 +1208,11 @@ describe('managed ticket runtime', () => {
     })
     expect(failed?.output_digest).toMatch(/^[a-f0-9]{64}$/)
     expect(failed?.evidence_digest).toMatch(/^[a-f0-9]{64}$/)
-    const request = await approveVerifyRework(taskId, failing)
+    await advanceAutoVerifyRework(taskId, failing)
+    const decisionRows = await asRole('keel_control', (c) =>
+      c.query('SELECT id FROM managed_decision_request WHERE managed_ticket_task_id=$1', [taskId]),
+    )
+    expect(decisionRows.rowCount).toBe(0)
     const failureForRework = (await listManagedTicketStages(taskId)).at(-1)
     const requested = await asRole('keel_control', (c) =>
       c.query<{ payload: unknown }>(
@@ -1250,9 +1226,7 @@ describe('managed ticket runtime', () => {
         stageId: failureForRework?.id,
         stage: 'verify',
         reworkCount: 0,
-        requestId: request.id,
-        requestRevision: request.revision,
-        reason: 'authorized_rework',
+        reason: 'reverify_failed_auto_rework',
       },
     ])
 
@@ -1283,7 +1257,7 @@ describe('managed ticket runtime', () => {
     expect(guidance).toContain('已用 0/3 轮代码返工')
     expect(guidance).toContain('修复根因并提交新 commit')
     expect(guidance).toContain('不是代码造成')
-    expect(guidance).toContain('人工只批准针对该组检查返工一次')
+    expect(guidance).toContain('先判断失败原因，再决定做什么')
     expect(guidance).toContain('输出 status=blocked 与 decision，decision.kind=recovery')
     const facts = JSON.parse(sections.find((entry) => entry.id === 'facts')?.content ?? '{}')
     expect(facts.verify_failure).toEqual({
@@ -1305,7 +1279,11 @@ describe('managed ticket runtime', () => {
     expect(facts.verify_failure.failed_checks[0].output_excerpt).toContain('expected 1 to be 2')
     expect(facts.verify_failure.failed_checks[0].output_excerpt).not.toContain('HEAD-MARKER')
     expect(facts.history).toContainEqual(
-      expect.objectContaining({ stage: 'verify', status: 'MUST_STOP', error: 'DECISION_REQUIRED' }),
+      expect.objectContaining({
+        stage: 'verify',
+        status: 'REWORK',
+        error: 'VERIFICATION_FAILED',
+      }),
     )
 
     // 新提交之后 verify 真实重跑；失败只属于旧提交，不再出现在后续阶段的上下文里。
@@ -1324,7 +1302,7 @@ describe('managed ticket runtime', () => {
     ).toEqual([
       ['execute', 'SUCCEEDED'],
       ['verify', 'FAILED'],
-      ['verify', 'MUST_STOP'],
+      ['verify', 'REWORK'],
       ['execute', 'SUCCEEDED'],
       ['verify', 'SUCCEEDED'],
       ['review', 'SUCCEEDED'],
@@ -1550,7 +1528,7 @@ describe('managed ticket runtime', () => {
           return worker.run(input)
         },
       }
-      await approveVerifyRework(taskId, fixingWorker)
+      await advanceAutoVerifyRework(taskId, fixingWorker)
       expect(await tickManagedTicket(fixingWorker, taskId)).toMatchObject({
         ok: true,
         value: { status: 'READY', stage: 'execute' },
@@ -1558,7 +1536,7 @@ describe('managed ticket runtime', () => {
       const stages = await listManagedTicketStages(taskId)
       expect(stages.filter((row) => row.stage === 'verify')).toMatchObject([
         { status: 'FAILED', input_commit: failedCommit },
-        { status: 'MUST_STOP', input_commit: failedCommit },
+        { status: 'REWORK', input_commit: failedCommit },
       ])
       expect(JSON.stringify(stages)).not.toContain(token)
       expect(JSON.stringify(stages)).not.toContain(basic)
@@ -1682,7 +1660,7 @@ describe('managed ticket runtime', () => {
     })
     expect(failed?.output_digest).toMatch(/^[a-f0-9]{64}$/)
     expect(failed?.evidence_digest).toMatch(/^[a-f0-9]{64}$/)
-    const request = await approveVerifyRework(taskId, failing)
+    await advanceAutoVerifyRework(taskId, failing)
     const failureForRework = (await listManagedTicketStages(taskId)).at(-1)
     const requested = await asRole('keel_control', (c) =>
       c.query<{ payload: unknown }>(
@@ -1696,9 +1674,7 @@ describe('managed ticket runtime', () => {
         stageId: failureForRework?.id,
         stage: 'verify',
         reworkCount: 0,
-        requestId: request.id,
-        requestRevision: request.revision,
-        reason: 'authorized_rework',
+        reason: 'reverify_failed_auto_rework',
       },
     ])
 
@@ -1729,7 +1705,7 @@ describe('managed ticket runtime', () => {
     expect(guidance).toContain('已用 0/3 轮代码返工')
     expect(guidance).toContain('修复根因并提交新 commit')
     expect(guidance).toContain('不是代码造成')
-    expect(guidance).toContain('人工只批准针对该组检查返工一次')
+    expect(guidance).toContain('先判断失败原因，再决定做什么')
     expect(guidance).toContain('输出 status=blocked 与 decision，decision.kind=recovery')
     const facts = JSON.parse(sections.find((entry) => entry.id === 'facts')?.content ?? '{}')
     expect(facts.verify_failure).toEqual({
@@ -1751,7 +1727,11 @@ describe('managed ticket runtime', () => {
     expect(facts.verify_failure.failed_checks[0].output_excerpt).toContain('expected 1 to be 2')
     expect(facts.verify_failure.failed_checks[0].output_excerpt).not.toContain('HEAD-MARKER')
     expect(facts.history).toContainEqual(
-      expect.objectContaining({ stage: 'verify', status: 'MUST_STOP', error: 'DECISION_REQUIRED' }),
+      expect.objectContaining({
+        stage: 'verify',
+        status: 'REWORK',
+        error: 'VERIFICATION_FAILED',
+      }),
     )
 
     // 新提交之后 verify 真实重跑；失败只属于旧提交，不再出现在后续阶段的上下文里。
@@ -1770,7 +1750,7 @@ describe('managed ticket runtime', () => {
     ).toEqual([
       ['execute', 'SUCCEEDED'],
       ['verify', 'FAILED'],
-      ['verify', 'MUST_STOP'],
+      ['verify', 'REWORK'],
       ['execute', 'SUCCEEDED'],
       ['verify', 'SUCCEEDED'],
       ['review', 'SUCCEEDED'],
@@ -2029,7 +2009,7 @@ describe('managed ticket runtime', () => {
         ok: true,
         value: { status: 'READY', stage: 'verify' },
       })
-      await approveVerifyRework(taskId, worker)
+      await advanceAutoVerifyRework(taskId, worker)
       expect(await getManagedTicket(taskId)).toMatchObject({
         ok: true,
         value: { current_stage: 'execute', rework_count: index },
@@ -2095,7 +2075,7 @@ describe('managed ticket runtime', () => {
         }),
       )
       await tickManagedTicket(failing, taskId)
-      const request = await approveVerifyRework(taskId, failing)
+      await advanceAutoVerifyRework(taskId, failing)
       const empty = workerWith(async () => {
         if (emptyCommit) await git(root, 'commit', '--allow-empty', '-m', 'empty rework')
         const commit = await head(root)
@@ -2115,19 +2095,10 @@ describe('managed ticket runtime', () => {
             : 'STAGE_GATE_FAILED',
         },
       })
-      expect(
-        await overrideManagedTicketDecision(
-          request.id,
-          request.revision,
-          'option-2',
-          'fixture repeat approval',
-          new Date().toISOString(),
-        ),
-      ).toMatchObject({ ok: true })
       const repeated = vi.fn(async () => success('execute'))
-      expect(await tickManagedTicket(workerWith(repeated), taskId)).toMatchObject({
+      expect(await tickManagedTicket(workerWith(repeated), taskId)).toEqual({
         ok: true,
-        value: { status: 'PAUSED', stage: 'execute' },
+        value: null,
       })
       expect(repeated).not.toHaveBeenCalled()
     },
@@ -2190,7 +2161,7 @@ describe('managed ticket runtime', () => {
       ok: true,
       value: { status: 'READY', stage: 'verify' },
     })
-    await approveVerifyRework(taskId, failing)
+    await advanceAutoVerifyRework(taskId, failing)
     let context: Parameters<ManagedTicketStageRunner>[0]['context'] | undefined
     const fixing = workerWith(async (input) => {
       context = input.context
@@ -2241,7 +2212,7 @@ describe('managed ticket runtime', () => {
       }),
     )
     await tickManagedTicket(failing, taskId)
-    await approveVerifyRework(taskId, failing)
+    await advanceAutoVerifyRework(taskId, failing)
     // execute 交出新提交即回应了这次失败；之后 verify 通过，review 再要求返工。
     const fixing = workerWith(async () => {
       const commit = await commitFile(root, 'feature.txt', 'fixed\n')

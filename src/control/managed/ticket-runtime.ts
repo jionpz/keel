@@ -2103,6 +2103,62 @@ async function dispatchApprovedVerifyRework(
   })
 }
 
+async function dispatchAutoVerifyRework(
+  claim: ManagedTicketClaim,
+  stageId: string,
+  inputCommit: string,
+  result: ManagedTicketStageResult,
+  recoveryEvidence: Record<string, unknown>,
+  usage: Usage,
+  verifyRecovery: VerifyRecoveryEvidence,
+  workflowNode: WorkflowNodeReference | null,
+): Promise<Result<ManagedTicketTickResult>> {
+  const persisted = await withManagedTicketClaim(claim, async (c) => {
+    await c.query(
+      `UPDATE managed_ticket_stage
+       SET status='REWORK',output_commit=$2,output_digest=$3,
+           evidence_digest=$4,result=$5::jsonb,evidence=$6::jsonb,
+           usage=$7::jsonb,error='VERIFICATION_FAILED',ended_at=now()
+       WHERE id=$1`,
+      [
+        stageId,
+        inputCommit,
+        sha256CanonicalJson(result),
+        sha256CanonicalJson(recoveryEvidence),
+        JSON.stringify(result),
+        JSON.stringify(recoveryEvidence),
+        JSON.stringify(usage),
+      ],
+    )
+    if (workflowNode !== null) {
+      await invalidateNodeEvidence(
+        c,
+        workflowNode.workflow_id,
+        workflowNode.id,
+        'auto rework requested after repeated verify failure',
+        ['verify', 'review', 'land'],
+      )
+    }
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET status='READY',current_stage='execute',
+           lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now()
+       WHERE id=$1`,
+      [claim.task.id],
+    )
+    await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {
+      stage: 'verify',
+      stageId,
+      reason: verifyRecovery.selection.reason,
+      binding: verifyRecovery.binding,
+      fingerprint: verifyRecovery.failure.fingerprint,
+      reworkCount: claim.task.rework_count,
+    })
+  })
+  if (!persisted.ok) return persisted
+  return ok({ taskId: claim.task.id, status: 'READY', stage: 'verify' })
+}
+
 async function failVerifyRunner(
   claim: ManagedTicketClaim,
   stageId: string,
@@ -2960,6 +3016,22 @@ export async function tickManagedTicket(
         recovery: verifyRecovery,
       }
       const reworkAlreadyDispatched = verifyHistory.some((attempt) => attempt.action === 'rework')
+      if (
+        selection.action === 'rework' &&
+        !reworkAlreadyDispatched &&
+        claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT &&
+        claim.attempt + 1 < claim.task.max_attempts
+      )
+        return dispatchAutoVerifyRework(
+          claim,
+          stageId,
+          inputCommit,
+          result,
+          recoveryEvidence,
+          usage,
+          verifyRecovery,
+          workflowNode,
+        )
       if (
         selection.action === 'decide' &&
         !reworkAlreadyDispatched &&
