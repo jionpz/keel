@@ -14,6 +14,7 @@ import type {
   TianwenProposal,
 } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
+import { readTaskObservedFacts } from './budget-evidence.js'
 import {
   decisionContinues,
   escalateDecisionRequestInTx,
@@ -102,6 +103,7 @@ async function buildTianwenContext(
 ): Promise<{ readonly context: Context; readonly memory: ProjectMemoryRetrieval }> {
   const stages = await listManagedTicketStages(task.id)
   const policies = await listDelegationPoliciesInTx(c, task.repo_id)
+  const observedFacts = await readTaskObservedFacts(c, task.id, task.repo_id)
   const memory = await retrieveProjectMemoryInTx(c, {
     project_id: task.repo_id,
     request_id: request.id,
@@ -129,6 +131,7 @@ async function buildTianwenContext(
     request,
     project_memory: memory.value,
     delegation_policies: policies,
+    observed_facts: observedFacts,
     stage_history: stages.map((stage) => ({
       stage: stage.stage,
       attempt: stage.attempt,
@@ -203,11 +206,15 @@ function proposalFrom(request: DecisionRequest, decision: TianwenDecision): Tian
     rationale: decision.rationale,
     claimed_evidence_grade: 'E0',
     basis_refs: decision.basis_refs,
-    observed_fact_refs: [],
+    observed_fact_refs: decision.observed_fact_refs ?? [],
     assumptions: decision.assumptions,
     alternatives: decision.alternatives,
     unresolved_conflicts: decision.unresolved_conflicts,
     missing_authority: decision.missing_authority,
+    ...(decision.validation_plan === undefined
+      ? {}
+      : { validation_plan: decision.validation_plan }),
+    ...(decision.rollback_plan === undefined ? {} : { rollback_plan: decision.rollback_plan }),
   }
 }
 

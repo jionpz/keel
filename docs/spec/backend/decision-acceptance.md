@@ -34,15 +34,15 @@
 
 - **E3**：只接受 `owner_confirmed`、仍有效、作用域匹配的项目决定；选项 ID 与文案都必须匹配。
 - 同一 `decision_key` 存在多条仍有效、作用域匹配但答案不同的决定时一律 `owner_required`。
-- **E1**：只接受 owner 确认、仍有效且显式覆盖当前动作、环境、资源与可逆性的策略规则；
-  提案必须采用该规则声明的默认选项。不可逆影响一律不能走 E1。
+- **E2**：支持 `observed_fact_refs` 引用校验（需与控制平面核验的 `observed_facts` 匹配、所属当前项目、`fresh === true` 且精确绑定 `commit_sha` / `digest`，伪造或过期一律拒绝或升级人工），并可结合作用域匹配的项目决定或有效可逆策略完成确定性接纳；证据等级按实时事实支撑提升为 `E2`。
+- **E1 / 可逆免写死默认**：只接受 owner 确认、仍有效且显式覆盖当前动作、环境、资源与可逆性的策略规则；不可逆影响一律不能自动放行。若策略规则未写死单个 `default_option_id`，非审批类可逆工程决策在提供可验证假设或 `validation_plan` 与明确 `rollback_plan` 时可确定性放行，否则 `owner_required`。
 - `approval` 类请求没有执行网关核对动作与环境时一律 `owner_required`；
   作用域要求至少一个受影响资源，空资源列表不再匹配任意策略；审批类委托必须精确
   声明动作、环境与资源，任何包含 `*` 的 selector（包括 `foo*` 前缀通配）都不能
   自动代批。
-- 策略要求 `required_checks`、`required_evidence` 或预算上限而本切片尚未实现核验时
-  `owner_required`，不会静默忽略。
-- E2 语义复核、observed fact 引用核验不在本切片；出现时 `owner_required`。
+- 策略要求 `required_checks`、`required_evidence` 或 `max_attempts` / `max_tokens` /
+  `max_cost_usd` 预算上限时，由控制平面从持久化阶段用量与真实证据中确定性核验；
+  缺失可信统计、证据不足或超限一律 `owner_required`。
 
 无引用、引用缺失/失效、作用域不匹配或存在未解决冲突时 `owner_required`；
 跨项目、digest/revision/request_id 失配、请求过期、伪造 actor/source、暂停/取消、

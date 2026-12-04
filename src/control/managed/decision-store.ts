@@ -13,9 +13,16 @@ import type {
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { enqueueManagedTicketWriteback } from '../issue-writeback.js'
 import {
+  readTaskAvailableEvidence,
+  readTaskBudgetUsage,
+  readTaskObservedFacts,
+} from './budget-evidence.js'
+import {
   acceptDecision,
   type DecisionAcceptanceControl,
+  type DecisionBudgetUsage,
   recheckDecisionAuthority,
+  type VerifiedObservedFact,
 } from './decision-acceptor.js'
 import {
   decisionRequestDigest,
@@ -666,6 +673,24 @@ export async function submitTianwenProposalInTx(
   return ok(id)
 }
 
+async function acceptanceEvidenceForRequest(
+  c: PoolClient,
+  request: DecisionRequest,
+): Promise<{
+  readonly observed_facts: readonly VerifiedObservedFact[]
+  readonly budget_usage?: DecisionBudgetUsage
+  readonly available_evidence?: readonly string[]
+}> {
+  if (request.managed_ticket_task_id === undefined) return { observed_facts: [] }
+  const taskId = request.managed_ticket_task_id
+  const [observed_facts, budget_usage, available_evidence] = await Promise.all([
+    readTaskObservedFacts(c, taskId, request.project_id),
+    readTaskBudgetUsage(c, taskId),
+    readTaskAvailableEvidence(c, { taskId }),
+  ])
+  return { observed_facts, budget_usage, available_evidence }
+}
+
 async function controlForRequest(
   c: PoolClient,
   request: DecisionRequest,
@@ -759,6 +784,7 @@ export async function resolveTianwenProposalInTx(
   const decisions = await decisionsForProject(c, request.project_id)
   const policies = await currentPolicies(c, request.project_id)
   const control = await controlForRequest(c, request)
+  const evidence = await acceptanceEvidenceForRequest(c, request)
   const accepted = acceptDecision({
     request,
     proposal,
@@ -771,6 +797,7 @@ export async function resolveTianwenProposalInTx(
     },
     decisions,
     policies,
+    ...evidence,
     control,
   })
   if (!accepted.ok) return accepted
@@ -898,6 +925,7 @@ export async function recheckTicketDecisionAuthority(
     )
     const proposal = original.rows[0]?.proposal
     if (original.rowCount !== 1 || proposal === undefined) return false
+    const evidence = await acceptanceEvidenceForRequest(c, request)
     const checked = recheckDecisionAuthority({
       request,
       proposal,
@@ -910,6 +938,7 @@ export async function recheckTicketDecisionAuthority(
       },
       decisions: await decisionsForProject(c, request.project_id),
       policies: await currentPolicies(c, request.project_id),
+      ...evidence,
       control: await controlForRequest(c, request),
     })
     return (

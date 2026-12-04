@@ -651,3 +651,108 @@ export function selectProjectMemoryEntries(
         : null,
   }
 }
+
+export interface MemoryAutoPublishValidation {
+  readonly checkedDecisions: number
+  readonly regressionPassed: number
+}
+
+/**
+ * 在 DRAFT 自动发布为 ACTIVE 前做确定性校验：
+ *   1. Schema、字段与签名对齐；
+ *   2. 严禁复活任何已撤销、被替代或已失效的项目决定；
+ *   3. 严禁丢失当前有效决定的条目或约束；
+ *   4. 对每条有效决定运行确定性检索自回归。
+ */
+export function validateMemoryDraftForAutoPublish(
+  draft: ProjectMemoryContent,
+  projectId: string,
+  allReferencedDecisions: readonly ProjectDecision[],
+  activeDecisions: readonly ProjectDecision[],
+  now: string,
+): Result<MemoryAutoPublishValidation> {
+  if (!UUID.test(projectId)) return err(makeError('SCHEMA_VIOLATION', 'project_id 不是 UUID'))
+  const nowValue = timestamp(now)
+  if (nowValue === null) return err(makeError('SCHEMA_VIOLATION', 'now 不是合法时间'))
+
+  const schemaChecked = validateProjectMemoryContent(draft, projectId)
+  if (!schemaChecked.ok) return err(schemaChecked.error)
+
+  const referencedById = new Map<string, ProjectDecision>()
+  for (const decision of allReferencedDecisions) {
+    if (decision.project_id === projectId) referencedById.set(decision.id, decision)
+  }
+  const activeById = new Map<string, ProjectDecision>()
+  for (const decision of activeDecisions) {
+    if (decision.project_id === projectId && activeAt(decision, nowValue)) {
+      activeById.set(decision.id, decision)
+    }
+  }
+
+  for (const entry of draft.entries) {
+    const ref = referencedById.get(entry.decision_id)
+    if (ref === undefined) {
+      return err(
+        makeError('CONFLICT', `禁止自动发布：记忆条目 ${entry.decision_id} 找不到对应权威决定`),
+      )
+    }
+    if (
+      ref.revoked_at !== undefined ||
+      ref.superseded_by !== undefined ||
+      !activeAt(ref, nowValue)
+    ) {
+      return err(
+        makeError(
+          'CONFLICT',
+          `禁止自动发布：记忆条目 ${entry.decision_id} 试图复活已撤销、被替代或失效决定`,
+        ),
+      )
+    }
+    if (!activeById.has(entry.decision_id)) {
+      return err(
+        makeError('CONFLICT', `禁止自动发布：记忆条目 ${entry.decision_id} 不在当前有效决定集合内`),
+      )
+    }
+  }
+
+  const rebuilt = buildProjectMemoryContent(projectId, [...activeById.values()], now)
+  if (!rebuilt.ok) return err(rebuilt.error)
+  if (sha256CanonicalJson(rebuilt.value) !== sha256CanonicalJson(draft)) {
+    return err(
+      makeError('CONFLICT', '禁止自动发布：草稿与当前权威决定投影不一致（存在约束丢失或篡改）'),
+    )
+  }
+
+  const budgetEntries = Math.max(1, draft.entries.length)
+  const budgetTokens = Math.max(32_000, budgetEntries * 1024)
+  for (const decision of activeById.values()) {
+    const selected = selectProjectMemoryEntries(draft.entries, {
+      project_id: projectId,
+      text: decision.statement,
+      decision_key: decision.decision_key,
+      budget_entries: budgetEntries,
+      budget_tokens: budgetTokens,
+    })
+    if (selected.escalation_reason !== null) {
+      return err(
+        makeError('PROTOCOL_ERROR', `自动发布自回归超出预算：${selected.escalation_reason}`),
+      )
+    }
+    const matched = selected.entries.some(
+      (item) => item.decision_id === decision.id && item.applicable === true,
+    )
+    if (!matched) {
+      return err(
+        makeError(
+          'PROTOCOL_ERROR',
+          `自动发布自回归失败：未命中使用中的决定 ${decision.decision_key}`,
+        ),
+      )
+    }
+  }
+
+  return ok({
+    checkedDecisions: draft.entries.length,
+    regressionPassed: activeById.size,
+  })
+}

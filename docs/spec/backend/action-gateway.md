@@ -69,13 +69,10 @@ gateway 读取项目内当前有效的 `managed_delegation_policy`，只接受�
 - 环境、可逆性与资源选择器匹配；
 - `impact_limits` 覆盖资源数量；
 - 规则模式为 `delegated`；
-- `required_evidence` 与预算上限仍属未实现门禁，命中时拒绝自动许可；
-- `required_checks` 不再拒绝，而是固化进 permit，并由 check gateway 执行。
+- `required_evidence` 与 `max_attempts` / `max_tokens` / `max_cost_usd` 预算上限按持久化控制平面事实真实核验（缺失可信统计、证据缺失或超限时阻断，不静默放行）；
+- `required_checks` 固化进 permit，并由 check gateway 执行。
 
-`max_cost_usd` / `max_tokens` 尚未实现可验证计量，命中即拒绝自动许可；
-`max_attempts` 使用 outbox 的真实认领次数校验。不可逆/部分可逆的高影响动作必须
-精确声明动作、环境与资源，任何包含 `*` 的 selector（包括 `foo*` 前缀通配）都不能
-自动许可。
+`max_cost_usd` / `max_tokens` 汇总任务阶段持久化用量，`max_attempts` 使用 outbox 的真实认领次数校验，`required_evidence` 核对持久化 `diff` / `verify` / `review` / `checks` 证据。不可逆/部分可逆的高影响动作必须精确声明动作、环境与资源，任何包含 `*` 的 selector（包括 `foo*` 前缀通配）都不能自动许可。
 
 多个匹配 delegated 规则的 `required_checks` 取并集；任一匹配规则要求更严格模式时，
 仍按 `deny` > `owner_required` > `delegated` 阻断。

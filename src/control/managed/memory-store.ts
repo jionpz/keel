@@ -19,6 +19,7 @@ import {
   type ProjectMemorySelection,
   projectMemoryContentDigest,
   selectProjectMemoryEntries,
+  validateMemoryDraftForAutoPublish,
   validateProjectMemoryContent,
 } from './memory-protocol.js'
 
@@ -779,7 +780,20 @@ export async function publishProjectMemorySummary(
       if (!parsed.ok) return parsed
       if (parsed.value.content_digest !== projectMemoryContentDigest(parsed.value.content))
         return err(makeError('SCHEMA_VIOLATION', '摘要 content_digest 不匹配'))
+      const referenced = await decisionsByIds(
+        c,
+        input.project_id,
+        parsed.value.content.entries.map((entry) => entry.decision_id),
+      )
       const decisions = await activeDecisionsAt(c, input.project_id, input.now)
+      const autoCheck = validateMemoryDraftForAutoPublish(
+        parsed.value.content,
+        input.project_id,
+        [...referenced, ...decisions],
+        decisions,
+        input.now,
+      )
+      if (!autoCheck.ok) return autoCheck
       const rebuilt = buildProjectMemoryContent(input.project_id, decisions, input.now)
       if (!rebuilt.ok) return rebuilt
       const rebuiltDigest = projectMemoryContentDigest(rebuilt.value)
@@ -796,6 +810,7 @@ export async function publishProjectMemorySummary(
         source_projection: 'exact',
         content_digest: 'ok',
         checked_at: input.now,
+        auto_validation: autoCheck.value,
         regression,
       }
       await c.query('SELECT managed_publish_memory_summary($1,$2,$3,$4,$5,$6::jsonb)', [

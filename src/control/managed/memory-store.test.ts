@@ -9,6 +9,8 @@ import type {
   ProjectMemoryContent,
   TianwenProposal,
 } from '../../generated/managed.js'
+import { createStopToken } from '../../ingress/poller.js'
+import { createMemoryComponent } from '../service/components.js'
 import {
   answerManagedQuestionWithDecision,
   openDecisionRequestFromManagedQuestion,
@@ -1084,5 +1086,72 @@ describe('项目记忆 PostgreSQL store', () => {
       reason: '回退到 v1',
       details: { version: 1, previous_summary_id: summaryV2.id },
     })
+  })
+
+  it('memory 服务组件自动校验并将有效 DRAFT 发布为 ACTIVE，撤销决定复活或约束丢失被拒绝', async () => {
+    const projectId = await seedProject('auto-publish')
+    const activeDecision = await recordDecision(decision(projectId))
+    const memoryComponent = createMemoryComponent({ generatedBy: 'memory-auto-test' })
+    const tick = await memoryComponent.tick?.({
+      now: () => NOW,
+      heartbeat: async () => {},
+      stop: createStopToken(),
+      instanceId: randomUUID(),
+    })
+    expect(tick?.worked).toBe(true)
+    expect(tick?.checkpoint).toMatchObject({
+      drafts_created: 1,
+      drafts_published: 1,
+      publish_rejected: 0,
+    })
+    const state = mustValue(await getProjectMemoryState(projectId))
+    expect(state.active_summary_id).not.toBeNull()
+    expect(state.active_summary_version).toBe(1)
+
+    // 构造复活已撤销决定的伪造 DRAFT：禁止发布
+    const revokedSource = await recordDecision(
+      decision(projectId, {
+        decision_key: 'revoked.rule',
+        statement: '旧规则已被撤销',
+      }),
+    )
+    const draftWithRevoked = await createSummary(projectId, 'forged-draft')
+    mustValue(await revokeProjectDecision(revokedSource.id, 'owner', '撤销测试规则', LATER))
+    const stateAfterRevoke = mustValue(await getProjectMemoryState(projectId))
+    const rejectedRevive = await publishProjectMemorySummary({
+      project_id: projectId,
+      summary_id: draftWithRevoked.id,
+      expected_epoch: stateAfterRevoke.epoch,
+      actor: 'memory-auto-test',
+      now: LATER,
+    })
+    expect(rejectedRevive.ok).toBe(false)
+
+    // 约束条件丢失（conditions 被篡改）的 DRAFT：禁止发布
+    const droppedConstraintContent = await memoryContent(projectId, [activeDecision])
+    const mutatedContent: ProjectMemoryContent = {
+      entries: droppedConstraintContent.entries.map((entry) => ({
+        ...entry,
+        conditions: [],
+      })),
+    }
+    await insertRawSummary(projectId, mutatedContent, 99)
+    const tamperedDraft = await asRole('keel_control', (c) =>
+      c.query<{ id: string }>(
+        'SELECT id FROM managed_project_memory_summary WHERE project_id=$1 AND version=99',
+        [projectId],
+      ),
+    )
+    const tamperedDraftId = tamperedDraft.rows[0]?.id ?? randomUUID()
+    const latestState = mustValue(await getProjectMemoryState(projectId))
+    const rejectedDropped = await publishProjectMemorySummary({
+      project_id: projectId,
+      summary_id: tamperedDraftId,
+      expected_epoch: latestState.epoch,
+      actor: 'memory-auto-test',
+      now: LATER,
+    })
+    expect(rejectedDropped.ok).toBe(false)
+    if (!rejectedDropped.ok) expect(rejectedDropped.error.kind).toBe('CONFLICT')
   })
 })
