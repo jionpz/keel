@@ -371,6 +371,9 @@ Fact Plane  ◀──[ Proposal ]──  Execution Plane      产出 → 校验�
 | 项目记忆 | 从项目有效 `ProjectDecision` 生成、带 epoch/水位与来源的版本化读模型；不是独立事实源，不恢复为可写 Memory 组件 |
 | jstack 固定包 | `JstackInvestigationPackage` / `JstackRoutePackage` / `JstackTicketPackage` 按内容摘要固定来源、阶段、provider、工具策略与门禁；新导出不会改写已绑定任务 |
 | managed projection | `managed_workflow*` / `managed_ticket*` 等表及其状态、证据、队列；与 `legacy-v01` 的 Task/Run 投影不共享状态机 |
+| 加审（Elevated Review） | 位于硬红线与普通自动合并之间的可选仓库治理档（ADR-0019）；命中 `elevated_paths` 时在普通 `review` 0 findings 后追加由 `elevated_review_profile` 执行的独立只读加审，缺失或失败在 `merge_pr` 门禁降级为 `PR_READY + WAITING_HUMAN` |
+| 自动化令牌（Automation Token） | 按仓库签发、限作用域、可撤销的 Bearer 机器令牌（`keel_at_...`），只允许通过 `/api/v1/automation/*` 读取待决事项、提交受控决定或补交绑定 `head_sha` 的外部评审证据，并与浏览器控制台会话严格隔离 |
+| 遗留维护期（Legacy Maintenance Mode） | `legacy-v01` 状态机自 ADR-0019 起冻结新功能，仅保留现有任务的在途排水与缺陷修复；新仓库与迁移后仓库统一运行 `managed` |
 
 ---
 

@@ -21,6 +21,7 @@ import {
   parseModelProfilesDocument,
   parseProfile,
   preflightModelRouting,
+  resolveElevatedReviewRoute,
   resolveModelRoute,
   TIMEOUT_STAGES,
 } from './model-routing.js'
@@ -634,5 +635,49 @@ describe('preflightModelRouting · 启动前检查全部配置', () => {
       },
     })
     expect(missing.ok).toBe(false)
+  })
+
+  it('resolveElevatedReviewRoute 解析独立加审 profile 并支持未设默认 profile 时读取 profiles 文件', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keel-elevated-profiles-'))
+    tempDirs.push(dir)
+    const file = join(dir, 'profiles.json')
+    writeFileSync(
+      file,
+      JSON.stringify({
+        profiles: {
+          'strong-reviewer': {
+            pi: {
+              stages: { review: { model: 'anthropic/claude-opus-4', thinking: 'high' } },
+              roles: { Reviewer: { model: 'anthropic/claude-opus-4-6', thinking: 'high' } },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    const loaded = loadModelRoutingSettings({
+      KEEL_MODEL_PROFILES_FILE: file,
+    })
+    expect(loaded.ok).toBe(true)
+    if (!loaded.ok) return
+    expect(loaded.value.profile).toBeUndefined()
+
+    const resolved = resolveElevatedReviewRoute({
+      harness: 'pi',
+      profile: 'strong-reviewer',
+      routing: loaded.value,
+    })
+    expect(resolved).toEqual({
+      ok: true,
+      value: { model: 'anthropic/claude-opus-4-6', thinking: 'high' },
+    })
+
+    const missingProfile = resolveElevatedReviewRoute({
+      harness: 'pi',
+      profile: 'nonexistent',
+      routing: loaded.value,
+    })
+    expect(missingProfile.ok).toBe(false)
   })
 })

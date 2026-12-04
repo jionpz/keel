@@ -24,6 +24,7 @@
 | [0016](./0016-managed-read-git-snapshot.md) | managed 调查与规划读取改为 Git 对象快照 | **Accepted** — 2026-12-03，owner 接受 RFC Q1 推荐（#207） |
 | [0017](./0017-managed-ingress-baseline.md) | managed GitHub issue ingress 基线获取与本地工作区只读边界 | **Accepted** — 2026-12-03，owner 接受方案（c）（#215） |
 | [0018](./0018-zero-touch-merge-autonomy.md) | Zero-Touch Merge 与红线分级自治 | **Accepted** — 2026-12-04，Spec #229，T1 #230 |
+| [0019](./0019-post-zero-touch-governance-and-visibility.md) | Post-Zero-Touch 治理分级、受控介入通道与可见性增强 | **Accepted** — 2026-12-04，Spec #240，T1 #244 |
 
 ## Status 语义
 

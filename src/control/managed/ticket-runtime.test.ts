@@ -3589,3 +3589,314 @@ describe('managed ticket runtime', () => {
     }
   })
 })
+
+describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
+  it('elevated_review=on 命中路径时在普通 review 后执行多遍独立加审并写 elevated_review_gate，findings 触发返工', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'keel-t1-elevated-'))
+    const remote = join(base, 'remote.git')
+    const root = join(base, 'repo')
+    await run('git', ['init', '--bare', remote])
+    await run('git', ['init', '-b', 'main', root])
+    await git(root, 'config', 'user.name', 'Keel Test')
+    await git(root, 'config', 'user.email', 'keel@example.test')
+    await mkdir(join(root, 'src', 'auth'), { recursive: true })
+    await writeFile(join(root, 'src', 'auth', 'policy.ts'), 'export const allow = false\n')
+    await git(root, 'add', '-A')
+    await git(root, 'commit', '-m', 'init')
+    await git(root, 'remote', 'add', 'origin', remote)
+    await git(root, 'checkout', '-b', 'ai/elevated-test')
+
+    const repoId = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO repo(
+           id,provider,remote_url,default_branch,elevated_review,elevated_paths,
+           elevated_review_profile,elevated_review_passes
+         ) VALUES($1,'github',$2,'main','on',$3::jsonb,'strong-reviewer',2)`,
+        [repoId, `file://${remote}`, JSON.stringify(['src/auth/**'])],
+      ),
+    )
+    const pkgPath = join(base, 'ticket.json')
+    await writeFile(
+      pkgPath,
+      JSON.stringify(
+        fixtureTicketPackage({
+          ticketId: 'JT-ELEVATED-MULTI',
+          capabilityMode: 'needs-only',
+          completionTarget: 'pr_ready',
+        }),
+      ),
+    )
+    const created = await createManagedTicketTask(repoId, pkgPath, root)
+    expect(created.ok).toBe(true)
+    if (!created.ok) return
+    const taskId = created.value
+
+    const reviewCalls: Array<{
+      attemptId: string
+      profile?: string
+      contextId: string
+      hasElevatedPrompt: boolean
+    }> = []
+    let elevatedFindingOnce = true
+
+    const worker = workerWith(async (input) => {
+      if (input.stage === 'execute') {
+        const sha = await commitFile(
+          root,
+          'src/auth/policy.ts',
+          elevatedFindingOnce
+            ? 'export const allow = true\n'
+            : 'export const allow = false // fixed\n',
+        )
+        return success('execute', { commit: sha })
+      }
+      if (input.stage === 'verify') {
+        return success('verify', {
+          worktree_head: input.input_commit,
+          checks: [
+            {
+              command: 'pnpm test',
+              exit_code: 0,
+              passed: true,
+              output_digest: sha256Text('ok'),
+              output_excerpt: 'ok',
+            },
+          ],
+        })
+      }
+      if (input.stage === 'review') {
+        const hasElevatedPrompt = input.context.sections.some((s) => s.id === 'elevated_review')
+        reviewCalls.push({
+          attemptId: input.attempt_id,
+          ...(input.model_profile_override === undefined
+            ? {}
+            : { profile: input.model_profile_override }),
+          contextId: input.context.context_id,
+          hasElevatedPrompt,
+        })
+        const digest = await diffDigest(root, input.baseline_commit, input.input_commit)
+        if (!digest.ok) throw new Error(digest.error.detail)
+        if (hasElevatedPrompt && elevatedFindingOnce) {
+          elevatedFindingOnce = false
+          return {
+            schema_version: '1.0',
+            stage: 'review',
+            status: 'rework',
+            summary: 'elevated security check caught open auth bypass',
+            review: {
+              reviewed_commit: input.input_commit,
+              diff_digest: digest.value,
+              findings: [
+                {
+                  id: 'ELEV-1',
+                  severity: 'high',
+                  summary: 'auth allow flag defaults to true',
+                  disposition: 'open',
+                  reason: 'default must be deny',
+                },
+              ],
+            },
+          }
+        }
+        return success('review', {
+          review: {
+            reviewed_commit: input.input_commit,
+            diff_digest: digest.value,
+            findings: [],
+          },
+        })
+      }
+      return success('land', {
+        land: {
+          commit: input.input_commit,
+          branch: 'ai/elevated-test',
+          action_intent: { kind: 'push_and_pr', remote: 'origin', pr_title: 't', pr_body: 'b' },
+        },
+      })
+    })
+
+    // 第一轮：execute -> verify -> review（普通通过 + 第 1 遍加审发现问题触发 rework）
+    for (let i = 0; i < 3; i++) {
+      const r = await tickManagedTicket(worker, taskId)
+      expect(r.ok).toBe(true)
+    }
+    const afterRework = await getManagedTicket(taskId)
+    if (!afterRework.ok) throw new Error(afterRework.error.detail)
+    expect(afterRework.value.status).toBe('READY')
+    expect(afterRework.value.current_stage).toBe('execute')
+    expect(afterRework.value.rework_count).toBe(1)
+
+    // 第二轮：execute 修复 -> verify -> review（普通 1 遍 + 加审 2 遍独立上下文全部通过）
+    for (let i = 0; i < 3; i++) {
+      const r = await tickManagedTicket(worker, taskId)
+      expect(r.ok).toBe(true)
+    }
+    const beforeLand = await getManagedTicket(taskId)
+    if (!beforeLand.ok) throw new Error(beforeLand.error.detail)
+    expect(beforeLand.value.status).toBe('READY')
+    expect(beforeLand.value.current_stage).toBe('land')
+
+    const stages = await listManagedTicketStages(taskId)
+    const latestReview = stages.filter((s) => s.stage === 'review').at(-1)
+    expect(latestReview?.status).toBe('SUCCEEDED')
+    expect(
+      (latestReview?.evidence as Record<string, unknown> | undefined)?.elevated_review_gate,
+    ).toMatchObject({
+      profile: 'strong-reviewer',
+      required_passes: 2,
+      completed_passes: 2,
+      matched_files: ['src/auth/policy.ts'],
+      open_findings: 0,
+    })
+    // 第一轮 2 次（普通 + 加审第 1 遍）+ 第二轮 3 次（普通 + 加审 2 遍）
+    expect(reviewCalls).toHaveLength(5)
+    expect(reviewCalls.filter((c) => c.hasElevatedPrompt).map((c) => c.profile)).toEqual([
+      'strong-reviewer',
+      'strong-reviewer',
+      'strong-reviewer',
+    ])
+    expect(new Set(reviewCalls.map((c) => c.contextId)).size).toBe(5)
+  })
+
+  it('加审模型不可用时不阻塞推进到 land，仅记录 elevated_review_unavailable 供 merge_pr 门禁降级', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'keel-t1-elevated-unavail-'))
+    const remote = join(base, 'remote.git')
+    const root = join(base, 'repo')
+    await run('git', ['init', '--bare', remote])
+    await run('git', ['init', '-b', 'main', root])
+    await git(root, 'config', 'user.name', 'Keel Test')
+    await git(root, 'config', 'user.email', 'keel@example.test')
+    await mkdir(join(root, 'src', 'auth'), { recursive: true })
+    await writeFile(join(root, 'src', 'auth', 'policy.ts'), 'export const v = 1\n')
+    await git(root, 'add', '-A')
+    await git(root, 'commit', '-m', 'init')
+    await git(root, 'remote', 'add', 'origin', remote)
+    await git(root, 'checkout', '-b', 'ai/elevated-unavail')
+
+    const repoId = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO repo(
+           id,provider,remote_url,default_branch,elevated_review,elevated_paths,
+           elevated_review_profile,elevated_review_passes
+         ) VALUES($1,'github',$2,'main','on',$3::jsonb,'missing-profile',1)`,
+        [repoId, `file://${remote}`, JSON.stringify(['src/auth/**'])],
+      ),
+    )
+    const pkgPath = join(base, 'ticket.json')
+    await writeFile(
+      pkgPath,
+      JSON.stringify(
+        fixtureTicketPackage({
+          ticketId: 'JT-ELEVATED-UNAVAIL',
+          capabilityMode: 'needs-only',
+          completionTarget: 'pr_ready',
+        }),
+      ),
+    )
+    const created = await createManagedTicketTask(repoId, pkgPath, root)
+    if (!created.ok) throw new Error(created.error.detail)
+    const taskId = created.value
+
+    const worker: ManagedTicketWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async (input) => {
+        if (input.model_profile_override !== undefined) {
+          return {
+            ok: false,
+            error: makeError('CAPABILITY_UNSUPPORTED', '加审模型配置不存在'),
+            usage: ZERO_USAGE,
+          }
+        }
+        if (input.stage === 'execute') {
+          return {
+            ok: true,
+            value: {
+              output: success('execute', {
+                commit: await commitFile(root, 'src/auth/policy.ts', 'export const v = 2\n'),
+              }),
+              usage: ZERO_USAGE,
+            },
+          }
+        }
+        if (input.stage === 'verify') {
+          return {
+            ok: true,
+            value: {
+              output: success('verify', {
+                worktree_head: input.input_commit,
+                checks: [
+                  {
+                    command: 'pnpm test',
+                    exit_code: 0,
+                    passed: true,
+                    output_digest: sha256Text('ok'),
+                    output_excerpt: 'ok',
+                  },
+                ],
+              }),
+              usage: ZERO_USAGE,
+            },
+          }
+        }
+        if (input.stage === 'review') {
+          const digest = await diffDigest(root, input.baseline_commit, input.input_commit)
+          if (!digest.ok) throw new Error(digest.error.detail)
+          return {
+            ok: true,
+            value: {
+              output: success('review', {
+                review: {
+                  reviewed_commit: input.input_commit,
+                  diff_digest: digest.value,
+                  findings: [],
+                },
+              }),
+              usage: ZERO_USAGE,
+            },
+          }
+        }
+        return {
+          ok: true,
+          value: {
+            output: success('land', {
+              land: {
+                commit: input.input_commit,
+                branch: 'ai/elevated-unavail',
+                action_intent: {
+                  kind: 'push_and_pr',
+                  remote: 'origin',
+                  pr_title: 't',
+                  pr_body: 'b',
+                },
+              },
+            }),
+            usage: ZERO_USAGE,
+          },
+        }
+      },
+    }
+
+    for (let i = 0; i < 3; i++) {
+      const r = await tickManagedTicket(worker, taskId)
+      expect(r.ok).toBe(true)
+    }
+    const task = await getManagedTicket(taskId)
+    if (!task.ok) throw new Error(task.error.detail)
+    expect(task.value.status).toBe('READY')
+    expect(task.value.current_stage).toBe('land')
+    expect(
+      (task.value.handoff as Record<string, unknown>).elevated_review_unavailable,
+    ).toMatchObject({
+      profile: 'missing-profile',
+      pass: 1,
+    })
+    const stages = await listManagedTicketStages(taskId)
+    const review = stages.find((s) => s.stage === 'review')
+    expect(
+      (review?.evidence as Record<string, unknown> | undefined)?.elevated_review_gate,
+    ).toBeUndefined()
+  })
+})

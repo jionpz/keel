@@ -3,8 +3,14 @@ import {
   DEFAULT_MAX_AUTO_MERGE_FILES,
   DEFAULT_PROTECTED_PATHS,
   effectiveProtectedPaths,
+  evaluateMergeGovernance,
   evaluateRedline,
   matchesProtectedPath,
+  validateElevatedPaths,
+  validateElevatedReviewMode,
+  validateElevatedReviewPasses,
+  validateElevatedReviewPolicy,
+  validateElevatedReviewProfile,
   validateMaxAutoMergeFiles,
   validateMergeMethod,
   validateProtectedPaths,
@@ -103,5 +109,105 @@ describe('redline-policy', () => {
         maxAutoMergeFiles: 0,
       }),
     ).toEqual({ triggered: false, fileCount: 33 })
+  })
+
+  it('validateElevatedReviewPolicy 校验开关、路径、profile 与 passes 合法性', () => {
+    expect(validateElevatedReviewMode('off').ok).toBe(true)
+    expect(validateElevatedReviewMode('on').ok).toBe(true)
+    expect(validateElevatedReviewMode('strict').ok).toBe(false)
+
+    expect(validateElevatedPaths(['src/auth/**']).ok).toBe(true)
+    expect(validateElevatedPaths(['/abs/**']).ok).toBe(false)
+
+    expect(validateElevatedReviewProfile('strong-reviewer_v2').ok).toBe(true)
+    expect(validateElevatedReviewProfile('').ok).toBe(false)
+    expect(validateElevatedReviewProfile('-bad').ok).toBe(false)
+
+    expect(validateElevatedReviewPasses(1).ok).toBe(true)
+    expect(validateElevatedReviewPasses(5).ok).toBe(true)
+    expect(validateElevatedReviewPasses(0).ok).toBe(false)
+    expect(validateElevatedReviewPasses(6).ok).toBe(false)
+
+    expect(
+      validateElevatedReviewPolicy({
+        mode: 'off',
+        paths: null,
+        profile: null,
+        passes: 1,
+      }).ok,
+    ).toBe(true)
+    expect(
+      validateElevatedReviewPolicy({
+        mode: 'on',
+        paths: [],
+        profile: 'strong-reviewer',
+        passes: 1,
+      }).ok,
+    ).toBe(false)
+    expect(
+      validateElevatedReviewPolicy({
+        mode: 'on',
+        paths: ['src/auth/**'],
+        profile: null,
+        passes: 1,
+      }).ok,
+    ).toBe(false)
+    expect(
+      validateElevatedReviewPolicy({
+        mode: 'on',
+        paths: ['src/auth/**'],
+        profile: 'strong-reviewer',
+        passes: 2,
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        mode: 'on',
+        paths: ['src/auth/**'],
+        profile: 'strong-reviewer',
+        passes: 2,
+      },
+    })
+  })
+
+  it('evaluateMergeGovernance 遵循 红线 > 加审 > 普通 优先级且 off 时不触发加审', () => {
+    const elevated = {
+      mode: 'on' as const,
+      paths: ['src/auth/**', 'src/config/**'],
+      profile: 'strong-reviewer',
+      passes: 2,
+    }
+    // 命中红线与加审路径 -> 红线优先
+    expect(
+      evaluateMergeGovernance({
+        changedFiles: ['migrations/001.sql', 'src/auth/login.ts'],
+        redline: { protectedPaths: null, maxAutoMergeFiles: 30 },
+        elevated,
+      }),
+    ).toMatchObject({ tier: 'redline', fileCount: 2 })
+
+    // 未命中红线但命中加审路径 -> 加审
+    expect(
+      evaluateMergeGovernance({
+        changedFiles: ['src/auth/login.ts', 'src/readme.md'],
+        redline: { protectedPaths: null, maxAutoMergeFiles: 30 },
+        elevated,
+      }),
+    ).toEqual({
+      tier: 'elevated',
+      matchedFiles: ['src/auth/login.ts'],
+      profile: 'strong-reviewer',
+      passes: 2,
+      fileCount: 2,
+    })
+
+    // elevated_review=off 时命中路径按普通处理
+    expect(
+      evaluateMergeGovernance({
+        changedFiles: ['src/auth/login.ts'],
+        redline: { protectedPaths: null, maxAutoMergeFiles: 30 },
+        elevated: { ...elevated, mode: 'off' },
+      }),
+    ).toEqual({ tier: 'normal', fileCount: 1 })
   })
 })

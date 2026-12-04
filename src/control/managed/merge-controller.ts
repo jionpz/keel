@@ -1,9 +1,17 @@
 import type { PoolClient } from 'pg'
 import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedActionOutboxClaim, ManagedTicketTask } from '../../contracts/managed.js'
+import type {
+  PullRequestFile,
+  PullRequestStateGateway,
+} from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
-import { evaluateRedline } from '../../shared/redline-policy.js'
+import {
+  evaluateMergeGovernance,
+  evaluateRedline,
+  type MergeGovernanceEvaluation,
+} from '../../shared/redline-policy.js'
 import { enqueueMergeActionIntent, getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
 import { ticketEvent } from './ticket-store.js'
@@ -28,12 +36,22 @@ function hasOpenFindings(result: unknown): boolean {
   })
 }
 
+export interface QualifyingElevatedReviewGate {
+  readonly profile: string
+  readonly requiredPasses: number
+  readonly completedPasses: number
+  readonly reviewedCommit: string
+  readonly diffDigest: string
+  readonly openFindings: number
+}
+
 export interface QualifyingReviewGate {
   readonly stageId: string
   readonly evidenceDigest: string
   readonly reviewerHarness: string | null
   readonly heterogeneous: boolean
   readonly independentContextId: string | null
+  readonly elevatedReviewGate: QualifyingElevatedReviewGate | null
 }
 
 /**
@@ -97,6 +115,24 @@ export async function findQualifyingReviewStage(
       return err(makeError('STALE_EVIDENCE', 'review_gate 元数据与当前提交或发现不一致'))
     }
   }
+  const elevatedRaw = objectRecord(objectRecord(row.evidence)?.elevated_review_gate)
+  const elevatedReviewGate: QualifyingElevatedReviewGate | null =
+    elevatedRaw !== null &&
+    typeof elevatedRaw.profile === 'string' &&
+    typeof elevatedRaw.required_passes === 'number' &&
+    typeof elevatedRaw.completed_passes === 'number' &&
+    typeof elevatedRaw.reviewed_commit === 'string' &&
+    typeof elevatedRaw.diff_digest === 'string' &&
+    typeof elevatedRaw.open_findings === 'number'
+      ? {
+          profile: elevatedRaw.profile,
+          requiredPasses: elevatedRaw.required_passes,
+          completedPasses: elevatedRaw.completed_passes,
+          reviewedCommit: elevatedRaw.reviewed_commit,
+          diffDigest: elevatedRaw.diff_digest,
+          openFindings: elevatedRaw.open_findings,
+        }
+      : null
   return ok({
     stageId: row.id,
     evidenceDigest: row.evidence_digest,
@@ -104,7 +140,51 @@ export async function findQualifyingReviewStage(
     heterogeneous: gate?.heterogeneous === true,
     independentContextId:
       typeof gate?.independent_context_id === 'string' ? gate.independent_context_id : null,
+    elevatedReviewGate,
   })
+}
+
+export function verifyElevatedReviewGate(
+  gate: QualifyingElevatedReviewGate | null,
+  headSha: string,
+  expectedDiffDigest: string,
+  repo: Pick<RepoActionBinding, 'elevated_review_profile' | 'elevated_review_passes'>,
+  handoff?: unknown,
+): Result<null> {
+  if (gate === null) {
+    const unavailable = objectRecord(objectRecord(handoff)?.elevated_review_unavailable)
+    const reason =
+      unavailable !== null &&
+      unavailable.head_sha === headSha &&
+      typeof unavailable.reason === 'string'
+        ? `加审不可用或执行失败（${unavailable.reason}）`
+        : '缺少与当前提交和加审配置匹配的独立加审证据'
+    return err(makeError('STAGE_GATE_FAILED', reason))
+  }
+  if (
+    gate.reviewedCommit !== headSha ||
+    gate.diffDigest !== expectedDiffDigest ||
+    gate.openFindings !== 0
+  ) {
+    return err(makeError('STALE_EVIDENCE', '加审证据与当前提交或发现不一致'))
+  }
+  if (repo.elevated_review_profile !== null && gate.profile !== repo.elevated_review_profile) {
+    return err(
+      makeError(
+        'STALE_EVIDENCE',
+        `加审证据使用的模型配置 ${gate.profile} 与仓库当前要求 ${repo.elevated_review_profile} 不一致`,
+      ),
+    )
+  }
+  if (gate.completedPasses < repo.elevated_review_passes) {
+    return err(
+      makeError(
+        'STAGE_GATE_FAILED',
+        `加审独立遍数不足（已通过 ${gate.completedPasses} 遍，仓库当前要求 ${repo.elevated_review_passes} 遍）`,
+      ),
+    )
+  }
+  return ok(null)
 }
 
 /**
@@ -147,6 +227,56 @@ export async function evaluateTaskRedlineForHead(
   )
 }
 
+export function mergeChangedPathsWithPullRequest(
+  localFiles: readonly string[],
+  prFiles?: readonly PullRequestFile[],
+): readonly string[] {
+  if (prFiles === undefined || prFiles.length === 0) return localFiles
+  const combined = new Set(localFiles)
+  for (const file of prFiles) {
+    combined.add(file.filename)
+    if (file.previousFilename !== null && file.previousFilename !== '') {
+      combined.add(file.previousFilename)
+    }
+  }
+  return [...combined].sort()
+}
+
+export async function evaluateTaskGovernanceForHead(
+  task: Pick<ManagedTicketTask, 'worktree_path' | 'baseline_commit' | 'handoff'>,
+  repo: Pick<
+    RepoActionBinding,
+    | 'protected_paths'
+    | 'max_auto_merge_files'
+    | 'elevated_review'
+    | 'elevated_paths'
+    | 'elevated_review_profile'
+    | 'elevated_review_passes'
+  >,
+  headSha: string,
+  prFiles?: readonly PullRequestFile[],
+): Promise<Result<MergeGovernanceEvaluation>> {
+  const baseCommit = await effectiveRedlineBaseline(task.worktree_path, task, headSha)
+  const files = await changedFiles(task.worktree_path, baseCommit, headSha)
+  if (!files.ok) return files
+  const allPaths = mergeChangedPathsWithPullRequest(files.value, prFiles)
+  return ok(
+    evaluateMergeGovernance({
+      changedFiles: allPaths,
+      redline: {
+        protectedPaths: repo.protected_paths,
+        maxAutoMergeFiles: repo.max_auto_merge_files,
+      },
+      elevated: {
+        mode: repo.elevated_review,
+        paths: repo.elevated_paths,
+        profile: repo.elevated_review_profile,
+        passes: repo.elevated_review_passes,
+      },
+    }),
+  )
+}
+
 interface RedlineDowngradeContext {
   readonly prNumber: number
   readonly prUrl: string
@@ -157,6 +287,7 @@ interface RedlineDowngradeContext {
   readonly reasons: readonly string[]
   readonly matchedFiles: readonly string[]
   readonly fileCount: number
+  readonly actionCategory?: 'merge_pr.redline' | 'merge_pr.elevated_review'
 }
 
 export async function downgradeTaskOnRedlineInTx(
@@ -165,19 +296,26 @@ export async function downgradeTaskOnRedlineInTx(
   details: RedlineDowngradeContext,
   now: string,
 ): Promise<Result<string>> {
-  const decisionKey = `merge-redline.${sha256CanonicalJson({
+  const category = details.actionCategory ?? 'merge_pr.redline'
+  const isElevated = category === 'merge_pr.elevated_review'
+  const decisionKey = `${isElevated ? 'merge-elevated' : 'merge-redline'}.${sha256CanonicalJson({
     taskId: task.id,
     headSha: details.headSha,
     prNumber: details.prNumber,
     reasons: [...details.reasons].sort(),
   })}`
   const summary = details.reasons.join('；')
-  const question =
-    `PR #${details.prNumber}（${details.headSha.slice(0, 8)}）已通过检查与评审，但触发自动合并红线：${summary}` +
-    (details.matchedFiles.length === 0
-      ? ''
-      : `；命中受保护文件：${details.matchedFiles.slice(0, 10).join(', ')}`) +
-    `。任务已安全降级为 PR_READY + WAITING_HUMAN，请人工决定如何处理。`
+  const question = isElevated
+    ? `PR #${details.prNumber}（${details.headSha.slice(0, 8)}）已通过检查与普通评审，但未能满足加审门禁：${summary}` +
+      (details.matchedFiles.length === 0
+        ? ''
+        : `；命中加审文件：${details.matchedFiles.slice(0, 10).join(', ')}`) +
+      `。任务已安全降级为 PR_READY + WAITING_HUMAN，请人工决定如何处理。`
+    : `PR #${details.prNumber}（${details.headSha.slice(0, 8)}）已通过检查与评审，但触发自动合并红线：${summary}` +
+      (details.matchedFiles.length === 0
+        ? ''
+        : `；命中受保护文件：${details.matchedFiles.slice(0, 10).join(', ')}`) +
+      `。任务已安全降级为 PR_READY + WAITING_HUMAN，请人工决定如何处理。`
 
   const decision = await openDecisionRequestForTicket(
     {
@@ -189,7 +327,7 @@ export async function downgradeTaskOnRedlineInTx(
       kind: 'approval',
       question: question.slice(0, 16000),
       options: ['人工完成合并后继续归档', '暂停或取消自动合并'],
-      action_category: 'merge_pr.redline',
+      action_category: category,
       impact: {
         environment: 'production',
         reversibility: 'partially_reversible',
@@ -207,7 +345,38 @@ export async function downgradeTaskOnRedlineInTx(
   )
   if (!decision.ok) return decision
 
-  const reasonText = `REDLINE_DOWNGRADE: ${summary}`
+  const reasonText = `${isElevated ? 'ELEVATED_DOWNGRADE' : 'REDLINE_DOWNGRADE'}: ${summary}`
+  const handoffPatch = isElevated
+    ? {
+        completion_target: 'merged',
+        elevated_review_downgrade: {
+          triggered: true,
+          downgraded_to: 'PR_READY',
+          reasons: [...details.reasons],
+          matched_files: [...details.matchedFiles],
+          file_count: details.fileCount,
+          pr_number: details.prNumber,
+          pr_url: details.prUrl,
+          head_sha: details.headSha,
+          decision_request_id: decision.value.id,
+          evaluated_at: now,
+        },
+      }
+    : {
+        completion_target: 'merged',
+        redline_downgrade: {
+          triggered: true,
+          downgraded_to: 'PR_READY',
+          reasons: [...details.reasons],
+          matched_files: [...details.matchedFiles],
+          file_count: details.fileCount,
+          pr_number: details.prNumber,
+          pr_url: details.prUrl,
+          head_sha: details.headSha,
+          decision_request_id: decision.value.id,
+          evaluated_at: now,
+        },
+      }
   await c.query(
     `UPDATE managed_ticket_task
      SET status='WAITING_HUMAN',
@@ -223,45 +392,40 @@ export async function downgradeTaskOnRedlineInTx(
       now,
       decision.value.id,
       decision.value.revision,
-      JSON.stringify({
-        completion_target: 'merged',
-        redline_downgrade: {
-          triggered: true,
-          downgraded_to: 'PR_READY',
-          reasons: [...details.reasons],
-          matched_files: [...details.matchedFiles],
-          file_count: details.fileCount,
-          pr_number: details.prNumber,
-          pr_url: details.prUrl,
-          head_sha: details.headSha,
-          decision_request_id: decision.value.id,
-          evaluated_at: now,
-        },
-      }),
+      JSON.stringify(handoffPatch),
       reasonText,
       task.id,
     ],
   )
-  await ticketEvent(c, task.id, 'ManagedMergeRedlineDowngraded', {
-    prNumber: details.prNumber,
-    prUrl: details.prUrl,
-    headSha: details.headSha,
-    reasons: [...details.reasons],
-    matchedFiles: [...details.matchedFiles],
-    fileCount: details.fileCount,
-    decisionRequestId: decision.value.id,
-  })
+  await ticketEvent(
+    c,
+    task.id,
+    isElevated ? 'ManagedMergeElevatedReviewDowngraded' : 'ManagedMergeRedlineDowngraded',
+    {
+      prNumber: details.prNumber,
+      prUrl: details.prUrl,
+      headSha: details.headSha,
+      reasons: [...details.reasons],
+      matchedFiles: [...details.matchedFiles],
+      fileCount: details.fileCount,
+      decisionRequestId: decision.value.id,
+    },
+  )
   return ok(decision.value.id)
 }
 
 /**
- * 在 merge_pr 网关二次核验命中收紧后的红线时，阻塞当前 outbox 并安全降级任务到 WAITING_HUMAN。
+ * 在 merge_pr 网关二次核验命中收紧后的红线或加审门禁时，阻塞当前 outbox 并安全降级任务到 WAITING_HUMAN。
  */
 export async function downgradeMergeClaimOnRedline(
   claim: ManagedActionOutboxClaim,
   details: Omit<RedlineDowngradeContext, 'prUrl'> & { readonly prUrl: string },
   now: string,
 ): Promise<Result<string>> {
+  const prefix =
+    details.actionCategory === 'merge_pr.elevated_review'
+      ? 'ELEVATED_DOWNGRADE'
+      : 'REDLINE_DOWNGRADE'
   return asRole('keel_control', async (c) => {
     const outboxClause =
       claim.outbox.status === 'LEASED'
@@ -271,17 +435,12 @@ export async function downgradeMergeClaimOnRedline(
       claim.outbox.status === 'LEASED'
         ? [
             now,
-            `REDLINE_DOWNGRADE: ${details.reasons.join('; ')}`,
+            `${prefix}: ${details.reasons.join('; ')}`,
             claim.outbox.id,
             'LEASED',
             claim.outbox.lease_token,
           ]
-        : [
-            now,
-            `REDLINE_DOWNGRADE: ${details.reasons.join('; ')}`,
-            claim.outbox.id,
-            claim.outbox.status,
-          ]
+        : [now, `${prefix}: ${details.reasons.join('; ')}`, claim.outbox.id, claim.outbox.status]
     await c.query(
       `UPDATE managed_action_outbox
        SET status='BLOCKED',last_error=$2,lease_token=NULL,lease_until=NULL,updated_at=$1
@@ -316,6 +475,7 @@ export interface MergeQueueDecision {
 export interface EvaluateMergeOptions {
   readonly taskId?: string
   readonly now?: () => string
+  readonly pullRequestStates?: PullRequestStateGateway
 }
 
 interface ReadyMergeCandidate {
@@ -426,8 +586,22 @@ export async function evaluateAndQueueMergeForReadyTicket(
       if (diff.value !== candidate.diff_digest) {
         return err(makeError('CONFLICT', 'baseline..HEAD diff_digest 与 check target 不一致'))
       }
-      const redline = await evaluateTaskRedlineForHead(taskPreview, repo, candidate.head_sha)
-      if (!redline.ok) return redline
+      const prFilesResult =
+        options.pullRequestStates?.listPullRequestFiles === undefined
+          ? undefined
+          : await options.pullRequestStates.listPullRequestFiles({
+              repoId: taskPreview.repo_id,
+              remoteUrl: candidate.remote_url,
+              number: candidate.pr_number,
+            })
+      if (prFilesResult !== undefined && !prFilesResult.ok) return prFilesResult
+      const governance = await evaluateTaskGovernanceForHead(
+        taskPreview,
+        repo,
+        candidate.head_sha,
+        prFilesResult?.value,
+      )
+      if (!governance.ok) return governance
 
       const now = nowFn()
       const settled = await asRole(
@@ -466,11 +640,12 @@ export async function evaluateAndQueueMergeForReadyTicket(
             candidate.head_sha,
             candidate.diff_digest,
           )
-          const downgradeReasons = redline.value.triggered ? [...redline.value.reasons] : []
-          if (!review.ok) {
-            downgradeReasons.push(review.error.detail)
-          }
-          if (redline.value.triggered || !review.ok) {
+          if (governance.value.tier === 'redline' || !review.ok) {
+            const downgradeReasons =
+              governance.value.tier === 'redline' ? [...governance.value.redline.reasons] : []
+            if (!review.ok) {
+              downgradeReasons.push(review.error.detail)
+            }
             const decisionId = await downgradeTaskOnRedlineInTx(
               c,
               task,
@@ -482,8 +657,10 @@ export async function evaluateAndQueueMergeForReadyTicket(
                 baseBranch: candidate.base_branch,
                 remoteUrl: candidate.remote_url,
                 reasons: downgradeReasons,
-                matchedFiles: redline.value.triggered ? redline.value.matchedFiles : [],
-                fileCount: redline.value.fileCount,
+                matchedFiles:
+                  governance.value.tier === 'redline' ? governance.value.redline.matchedFiles : [],
+                fileCount: governance.value.fileCount,
+                actionCategory: 'merge_pr.redline',
               },
               now,
             )
@@ -494,6 +671,51 @@ export async function evaluateAndQueueMergeForReadyTicket(
               decisionRequestId: decisionId.value,
               reasons: downgradeReasons,
             })
+          }
+
+          if (governance.value.tier === 'elevated') {
+            const elevatedCheck = verifyElevatedReviewGate(
+              review.value.elevatedReviewGate,
+              candidate.head_sha,
+              candidate.diff_digest,
+              repo,
+              task.handoff,
+            )
+            if (!elevatedCheck.ok) {
+              const preview = governance.value.matchedFiles.slice(0, 5).join(', ')
+              const suffix =
+                governance.value.matchedFiles.length > 5
+                  ? ` 等 ${governance.value.matchedFiles.length} 个文件`
+                  : ''
+              const elevatedReasons = [
+                `命中加审路径（${preview}${suffix}）`,
+                elevatedCheck.error.detail,
+              ]
+              const decisionId = await downgradeTaskOnRedlineInTx(
+                c,
+                task,
+                {
+                  prNumber: candidate.pr_number,
+                  prUrl: candidate.pr_url,
+                  headSha: candidate.head_sha,
+                  headBranch: candidate.head_branch,
+                  baseBranch: candidate.base_branch,
+                  remoteUrl: candidate.remote_url,
+                  reasons: elevatedReasons,
+                  matchedFiles: governance.value.matchedFiles,
+                  fileCount: governance.value.fileCount,
+                  actionCategory: 'merge_pr.elevated_review',
+                },
+                now,
+              )
+              if (!decisionId.ok) return decisionId
+              return ok({
+                taskId: task.id,
+                outcome: 'WAITING_HUMAN',
+                decisionRequestId: decisionId.value,
+                reasons: elevatedReasons,
+              })
+            }
           }
 
           const enqueued = await enqueueMergeActionIntent(c, {

@@ -1,6 +1,7 @@
 import { isTransientCiObservation } from '../../contracts/ci-gateway.js'
 import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedCheckGatewayResult, ManagedTicketTask } from '../../contracts/managed.js'
+import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type {
   RequiredCheckFailureSummary,
   RequiredCheckGateway,
@@ -26,6 +27,7 @@ import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 
 export interface ManagedCheckGatewayDeps {
   readonly checks: RequiredCheckGateway
+  readonly pullRequestStates?: PullRequestStateGateway
   readonly now?: () => string
   readonly pollIntervalMs?: number
 }
@@ -489,9 +491,16 @@ export async function runCheckGatewayOnce(
   })
   if (!ready.ok) return ready
   if (claim.task.completion_target === 'merged') {
+    const candidateStateGw = deps.checks as unknown as Partial<PullRequestStateGateway>
+    const pullRequestStates =
+      deps.pullRequestStates ??
+      (typeof candidateStateGw.getPullRequest === 'function'
+        ? (candidateStateGw as PullRequestStateGateway)
+        : undefined)
     await evaluateAndQueueMergeForReadyTicket({
       taskId: claim.target.task_id,
       now: () => clock(deps),
+      ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
     })
   }
   return ok(result(claim, 'READY', { evidenceDigest: digest }))

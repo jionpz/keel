@@ -16,6 +16,7 @@ import type {
   PullRequestMergeResult,
 } from '../../contracts/git-provider.js'
 import type {
+  PullRequestFile,
   PullRequestState,
   PullRequestStateGateway,
   PullRequestStateInput,
@@ -131,6 +132,7 @@ class FakeGitHubFullGateway
   mergeSha: string | null = null
   mergeableState: string | null = 'clean'
   nextMergeError: ReturnType<typeof makeError> | null = null
+  prFiles: readonly PullRequestFile[] | undefined = undefined
 
   async createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>> {
     this.createCalls.push(input)
@@ -205,6 +207,13 @@ class FakeGitHubFullGateway
     this.deletedBranches.push(input.branch)
     return ok(true)
   }
+
+  async listPullRequestFiles(
+    _input: PullRequestStateInput,
+  ): Promise<Result<readonly PullRequestFile[]>> {
+    if (this.prFiles !== undefined) return ok(this.prFiles)
+    return ok([])
+  }
 }
 
 beforeEach(async () => {
@@ -215,9 +224,15 @@ afterAll(closePool)
 
 interface SetupOptions {
   readonly files: Readonly<Record<string, string>>
+  readonly renameFiles?: readonly { readonly from: string; readonly to: string }[]
   readonly protectedPaths?: readonly string[] | null
   readonly maxAutoMergeFiles?: number
   readonly heterogeneousReview?: boolean
+  readonly elevatedReview?: 'off' | 'on'
+  readonly elevatedPaths?: readonly string[] | null
+  readonly elevatedReviewProfile?: string | null
+  readonly elevatedReviewPasses?: number
+  readonly failElevatedReview?: boolean
 }
 
 async function setupZeroTouchWorkflow(options: SetupOptions) {
@@ -236,6 +251,13 @@ async function setupZeroTouchWorkflow(options: SetupOptions) {
   await writeFile(join(root, 'README.md'), '# base\n')
   await writeFile(join(root, '.github', '.keep'), '')
   await writeFile(join(root, 'src', 'index.ts'), 'export const base = true\n')
+  if (options.renameFiles !== undefined) {
+    for (const pair of options.renameFiles) {
+      const full = join(root, pair.from)
+      await mkdir(dirname(full), { recursive: true })
+      await writeFile(full, `// initial ${pair.from}\n`)
+    }
+  }
   await git(root, 'add', '-A')
   await git(root, 'commit', '-m', 'initial')
   await git(root, 'remote', 'add', 'origin', remote)
@@ -247,14 +269,19 @@ async function setupZeroTouchWorkflow(options: SetupOptions) {
     c.query(
       `INSERT INTO repo(
          id,provider,remote_url,default_branch,local_path,issue_writeback,
-         merge_method,delete_branch_on_merge,protected_paths,max_auto_merge_files
-       ) VALUES($1,'github',$2,'main',$3,'comment_and_close','squash',true,$4,$5)`,
+         merge_method,delete_branch_on_merge,protected_paths,max_auto_merge_files,
+         elevated_review,elevated_paths,elevated_review_profile,elevated_review_passes
+       ) VALUES($1,'github',$2,'main',$3,'comment_and_close','squash',true,$4,$5,$6,$7,$8,$9)`,
       [
         repoId,
         remoteUrl,
         root,
         options.protectedPaths == null ? null : JSON.stringify(options.protectedPaths),
         options.maxAutoMergeFiles ?? 30,
+        options.elevatedReview ?? 'off',
+        options.elevatedPaths == null ? null : JSON.stringify(options.elevatedPaths),
+        options.elevatedReviewProfile ?? null,
+        options.elevatedReviewPasses ?? 1,
       ],
     ),
   )
@@ -300,6 +327,13 @@ async function setupZeroTouchWorkflow(options: SetupOptions) {
           const full = join(input.workspace_path, relPath)
           await mkdir(dirname(full), { recursive: true })
           await writeFile(full, content)
+        }
+        if (options.renameFiles !== undefined) {
+          for (const pair of options.renameFiles) {
+            const targetFull = join(input.workspace_path, pair.to)
+            await mkdir(dirname(targetFull), { recursive: true })
+            await git(input.workspace_path, 'mv', pair.from, pair.to)
+          }
         }
         await git(input.workspace_path, 'add', '-A')
         await git(input.workspace_path, 'commit', '-m', 'feat: implement ticket change')
@@ -354,6 +388,18 @@ async function setupZeroTouchWorkflow(options: SetupOptions) {
         }
       }
       if (stage === 'review') {
+        if (input.model_profile_override !== undefined && options.failElevatedReview) {
+          return {
+            ok: false as const,
+            error: makeError('HARNESS_UNAVAILABLE', '加审模型服务暂时不可用'),
+            usage: {
+              tokens_in: 0,
+              tokens_out: 0,
+              cost_usd: 0,
+              cost_basis: 'billed' as const,
+            },
+          }
+        }
         const snapshot = input.context.sections.find(
           (s) => s.source_kind === 'artifact' && s.id.startsWith('facts'),
         )?.content
@@ -787,5 +833,150 @@ describe('T4 独立评审门禁、红线降级与受控 merge_pr 网关', () => 
     expect(task.ok).toBe(true)
     if (!task.ok) return
     expect(task.value.status).toBe('MERGED')
+  })
+})
+
+describe('T1 可选加审档（elevated_review）与改名/重读门禁', () => {
+  it('elevated_review=off 时命中 elevated_paths 的改动按普通改动自动合，on 时需加审通过才自动合', async () => {
+    const offCtx = await setupZeroTouchWorkflow({
+      files: { 'src/auth/login.ts': 'export const ok = true\n' },
+      elevatedReview: 'off',
+      elevatedPaths: ['src/auth/**'],
+      elevatedReviewProfile: 'strong-reviewer',
+      elevatedReviewPasses: 2,
+    })
+    const offRes = await runActionGatewayOnce(offCtx.actionDeps)
+    expect(offRes.ok).toBe(true)
+    if (!offRes.ok) return
+    expect(offRes.value?.status).toBe('SUCCEEDED')
+    expect(offCtx.gateway.mergeCalls).toHaveLength(1)
+
+    const onCtx = await setupZeroTouchWorkflow({
+      files: { 'src/auth/login.ts': 'export const ok = true\n' },
+      elevatedReview: 'on',
+      elevatedPaths: ['src/auth/**'],
+      elevatedReviewProfile: 'strong-reviewer',
+      elevatedReviewPasses: 2,
+    })
+    const onRes = await runActionGatewayOnce(onCtx.actionDeps)
+    expect(onRes.ok).toBe(true)
+    if (!onRes.ok) return
+    expect(onRes.value?.status).toBe('SUCCEEDED')
+    expect(onCtx.gateway.mergeCalls).toHaveLength(1)
+  })
+
+  it('加审不可用时照常开 PR 跑检查，在 merge_pr 门禁降级为 PR_READY + WAITING_HUMAN', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/auth/guard.ts': 'export const strict = true\n' },
+      elevatedReview: 'on',
+      elevatedPaths: ['src/auth/**'],
+      elevatedReviewProfile: 'strong-reviewer',
+      elevatedReviewPasses: 1,
+      failElevatedReview: true,
+    })
+    expect(ctx.gateway.createCalls).toHaveLength(1)
+    expect(ctx.gateway.mergeCalls).toHaveLength(0)
+
+    const task = await getManagedTicket(ctx.taskId)
+    expect(task.ok).toBe(true)
+    if (!task.ok) return
+    expect(task.value.status).toBe('WAITING_HUMAN')
+    expect(task.value.last_error).toContain('ELEVATED_DOWNGRADE')
+    expect((task.value.handoff as Record<string, unknown>).elevated_review_downgrade).toMatchObject(
+      {
+        triggered: true,
+        downgraded_to: 'PR_READY',
+        matched_files: ['src/auth/guard.ts'],
+      },
+    )
+  })
+
+  it('签发 ExecutionPermit 前重读仓库配置：中途开启加审或收紧路径将拦截缺证据任务', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/auth/token.ts': 'export const v = 1\n' },
+      elevatedReview: 'off',
+    })
+    // 在 merge_pr 队列已入队、尚未签发 ExecutionPermit 前，仓库管理员中途开启加审
+    await asOwner((c) =>
+      c.query(
+        `UPDATE repo
+         SET elevated_review='on', elevated_paths=$2::jsonb,
+             elevated_review_profile='strong-reviewer', elevated_review_passes=1
+         WHERE id=$1`,
+        [ctx.repoId, JSON.stringify(['src/auth/**'])],
+      ),
+    )
+
+    const res = await runActionGatewayOnce(ctx.actionDeps)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.value?.status).toBe('BLOCKED')
+    expect(ctx.gateway.mergeCalls).toHaveLength(0)
+
+    const task = await getManagedTicket(ctx.taskId)
+    expect(task.ok).toBe(true)
+    if (!task.ok) return
+    expect(task.value.status).toBe('WAITING_HUMAN')
+    expect(task.value.last_error).toContain('ELEVATED_DOWNGRADE')
+  })
+
+  it('改名移出加审路径可被本地与 PR previous_filename 识别，且红线优先于加审', async () => {
+    // 1. 从受加审路径 src/auth/legacy.ts 改名移出到 src/public/moved.ts，加审失败应降级
+    const movedOut = await setupZeroTouchWorkflow({
+      files: {},
+      renameFiles: [{ from: 'src/auth/legacy.ts', to: 'src/public/moved.ts' }],
+      elevatedReview: 'on',
+      elevatedPaths: ['src/auth/**'],
+      elevatedReviewProfile: 'strong-reviewer',
+      failElevatedReview: true,
+    })
+    expect(movedOut.gateway.mergeCalls).toHaveLength(0)
+    const movedTask = await getManagedTicket(movedOut.taskId)
+    if (!movedTask.ok) throw new Error(movedTask.error.detail)
+    expect(movedTask.value.status).toBe('WAITING_HUMAN')
+    expect(
+      (movedTask.value.handoff as Record<string, unknown>).elevated_review_downgrade,
+    ).toMatchObject({
+      matched_files: ['src/auth/legacy.ts'],
+    })
+
+    // 2. 同时命中红线与加审路径时，红线优先（merge_pr.redline）
+    const both = await setupZeroTouchWorkflow({
+      files: {
+        '.github/workflows/ci.yml': 'name: ci\n',
+        'src/auth/login.ts': 'export const ok = true\n',
+      },
+      elevatedReview: 'on',
+      elevatedPaths: ['src/auth/**'],
+      elevatedReviewProfile: 'strong-reviewer',
+    })
+    expect(both.gateway.mergeCalls).toHaveLength(0)
+    const bothTask = await getManagedTicket(both.taskId)
+    if (!bothTask.ok) throw new Error(bothTask.error.detail)
+    expect(bothTask.value.status).toBe('WAITING_HUMAN')
+    expect(bothTask.value.last_error).toContain('REDLINE_DOWNGRADE')
+
+    // 3. 中途仅通过 PR files previous_filename 暴露改名前路径命中加审，也会在 permit 前拦截
+    const remoteRename = await setupZeroTouchWorkflow({
+      files: { 'src/public/clean.ts': 'export const c = 1\n' },
+      elevatedReview: 'off',
+    })
+    remoteRename.gateway.prFiles = [
+      { filename: 'src/public/clean.ts', previousFilename: 'src/auth/secret.ts' },
+    ]
+    await asOwner((c) =>
+      c.query(
+        `UPDATE repo
+         SET elevated_review='on', elevated_paths=$2::jsonb,
+             elevated_review_profile='strong-reviewer', elevated_review_passes=1
+         WHERE id=$1`,
+        [remoteRename.repoId, JSON.stringify(['src/auth/**'])],
+      ),
+    )
+    const intercepted = await runActionGatewayOnce(remoteRename.actionDeps)
+    expect(intercepted.ok).toBe(true)
+    if (!intercepted.ok) return
+    expect(intercepted.value?.status).toBe('BLOCKED')
+    expect(remoteRename.gateway.mergeCalls).toHaveLength(0)
   })
 })

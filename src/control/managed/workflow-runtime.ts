@@ -27,6 +27,12 @@ import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { canonicalJson, sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { parseRepoVerification } from '../../shared/project-verification.js'
+import {
+  DEFAULT_ELEVATED_REVIEW_MODE,
+  DEFAULT_ELEVATED_REVIEW_PASSES,
+  type ElevatedReviewMode,
+  type RepoElevatedReviewPolicy,
+} from '../../shared/redline-policy.js'
 import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { readRepoVerification } from '../project-verification.js'
@@ -347,6 +353,32 @@ export async function createManagedWorkflow(
         })
         if (!claimed.ok) throw claimed.error
       }
+      const repoPolicyRow = (
+        await c.query<{
+          elevated_review: ElevatedReviewMode
+          elevated_paths: readonly string[] | null
+          elevated_review_profile: string | null
+          elevated_review_passes: number
+        }>(
+          `SELECT elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes
+           FROM repo WHERE id=$1`,
+          [repoId],
+        )
+      ).rows[0]
+      const elevatedReviewSnapshot: RepoElevatedReviewPolicy =
+        repoPolicyRow === undefined
+          ? {
+              mode: DEFAULT_ELEVATED_REVIEW_MODE,
+              paths: null,
+              profile: null,
+              passes: DEFAULT_ELEVATED_REVIEW_PASSES,
+            }
+          : {
+              mode: repoPolicyRow.elevated_review,
+              paths: repoPolicyRow.elevated_paths,
+              profile: repoPolicyRow.elevated_review_profile,
+              passes: repoPolicyRow.elevated_review_passes,
+            }
       await workflowEvent(c, id, 'ManagedWorkflowBound', {
         repoId,
         packageDigest: digest,
@@ -356,6 +388,7 @@ export async function createManagedWorkflow(
         repoConfigDigest: configDigest,
         projectVerificationConfigDigest:
           verification.value === null ? null : sha256CanonicalJson(verification.value),
+        elevatedReviewSnapshot,
         worktreeRoot: root.value,
         scopePaths: scopes.value,
         externalIssue: externalIssue ?? null,
@@ -729,6 +762,19 @@ async function materializeOneNode(
       const verification =
         rawVerification == null ? ok(null) : parseRepoVerification(rawVerification)
       if (!verification.ok) throw verification.error
+      const boundRow = (
+        await c.query<{ snapshot: RepoElevatedReviewPolicy | null }>(
+          `SELECT payload->'elevatedReviewSnapshot' AS snapshot
+           FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowBound'
+           ORDER BY seq ASC LIMIT 1`,
+          [claim.workflow.id],
+        )
+      ).rows[0]
+      const elevatedReviewSnapshot =
+        boundRow?.snapshot !== null && boundRow?.snapshot !== undefined
+          ? boundRow.snapshot
+          : undefined
       const created = await createManagedTicketTaskFromPackage(
         claim.workflow.repo_id,
         ticketPackage.value,
@@ -738,6 +784,7 @@ async function materializeOneNode(
           taskId: node.id,
           verificationBaselineCommit: claim.workflow.baseline_commit,
           verificationContract: verification.value,
+          ...(elevatedReviewSnapshot === undefined ? {} : { elevatedReviewSnapshot }),
         },
       )
       if (!created.ok) throw created.error

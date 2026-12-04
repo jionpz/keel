@@ -151,7 +151,9 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 通过后入队 `merge_pr` 并经 `PR_READY → MERGING → MERGED → DONE` 完成闭环：
 
 - 当前工作树、`head_sha`、独立 `review` 证据（`open_findings = 0`）与必需检查 `READY` 证据摘要全部一致；
-- 仓库红线分级策略（`repo.protected_paths`、`max_auto_merge_files` 及内建关键路径如 `.github/workflows/**`、`migrations/**`）未命中；命中时自动降级 `WAITING_HUMAN`（`merge_pr.redline`），保留开放 PR 等待人工确认，绝不调用合并接口；
+- 仓库治理按 **`红线（redline）> 加审（elevated）> 普通（normal）`** 优先级求值（包含本地 `git diff --no-renames` 与 PR 文件 `filename`/`previous_filename` 改名路径）：
+  - 命中红线（`repo.protected_paths`、`max_auto_merge_files` 及内建关键路径如 `.github/workflows/**`、`migrations/**`）时自动降级 `WAITING_HUMAN`（`merge_pr.redline`），保留开放 PR 等待人工确认，绝不调用合并接口；
+  - 若开启仓库加审（`elevated_review = 'on'`）且改动命中 `elevated_paths`（且未命中红线），阶段执行按 workflow 创建时快照在普通 `review` 0 findings 后追加独立加审（绑定 `reviewed_commit`、`diff_digest` 与遍数）；`merge_pr` 签发 `ExecutionPermit` 前重读实时 `repo` 配置，若缺有效加审证据或加审不可用则自动降级为 `PR_READY + WAITING_HUMAN`（`merge_pr.elevated_review`）；
 - `DelegationPolicyVersion` 对 `merge_pr` 声明了精确匹配（非通配符）的 `resource_selectors`、`environments`、`reversibility` 与 `required_checks`；策略撤销或分支 `behind` 会在 `acquireExecutingPermit` / `executeMergeClaim` 阶段重新校验并阻断或同步返工。
 - PR 必需检查红灯（`PR_CHECKS_FAILED`）先由 `check-rework.ts` 在重试与授权预算内自动派发修复返工；执行进程、租约、outbox、PR 与 CI 各有独立状态，不能从其中
   一个推断另一个成功。

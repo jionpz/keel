@@ -6,7 +6,10 @@ import type {
   ManagedActionOutboxClaim,
   ManagedActionOutboxRecord,
 } from '../../contracts/managed.js'
-import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
+import type {
+  PullRequestFile,
+  PullRequestStateGateway,
+} from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
 import { syncTicketBranchWithBase } from '../../fact/git-push.js'
 import type { ManagedExecutionPermit } from '../../generated/managed.js'
@@ -37,8 +40,10 @@ import { readTaskAvailableEvidence, readTaskBudgetUsage } from './budget-evidenc
 import { listDelegationPoliciesInTx } from './decision-store.js'
 import {
   downgradeMergeClaimOnRedline,
-  evaluateTaskRedlineForHead,
+  evaluateTaskGovernanceForHead,
   findQualifyingReviewStage,
+  type QualifyingReviewGate,
+  verifyElevatedReviewGate,
 } from './merge-controller.js'
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 
@@ -103,6 +108,7 @@ async function revalidate(
   claim: ManagedActionOutboxClaim,
   now: string,
   permit?: ManagedExecutionPermit,
+  stateGw?: PullRequestStateGateway,
 ): Promise<
   Result<{ readonly baselineCommit: string; readonly head: string; readonly worktreePath: string }>
 > {
@@ -143,7 +149,7 @@ async function revalidate(
   if (diff.value !== claim.intent.diff_digest)
     return err(makeError('CONFLICT', 'baseline..HEAD diff 摘要与 intent 不一致'))
   if (claim.intent.action === 'merge_pr') {
-    const mergeValid = await validateMergeIntentEvidence(claim, task, repo, diff.value)
+    const mergeValid = await validateMergeIntentEvidence(claim, task, repo, diff.value, stateGw)
     if (!mergeValid.ok) return mergeValid
   }
   if (permit !== undefined && !(await executionPermitAvailable(permit.id, now)))
@@ -160,6 +166,7 @@ async function validateMergeIntentEvidence(
   task: Awaited<ReturnType<typeof getManagedActionTask>> & object,
   repo: NonNullable<Awaited<ReturnType<typeof getRepoBinding>>>,
   diffValue: string,
+  stateGw?: PullRequestStateGateway,
 ): Promise<Result<null>> {
   if (
     claim.intent.pr_number === undefined ||
@@ -169,7 +176,7 @@ async function validateMergeIntentEvidence(
   ) {
     return err(makeError('SCHEMA_VIOLATION', 'merge_pr 意图缺少 PR 编号、合并方式或门禁摘要'))
   }
-  const dbCheck = await asRole('keel_control', async (c): Promise<Result<null>> => {
+  const dbCheck = await asRole('keel_control', async (c): Promise<Result<QualifyingReviewGate>> => {
     const review = await findQualifyingReviewStage(
       c,
       task.id,
@@ -193,16 +200,51 @@ async function validateMergeIntentEvidence(
         makeError('STALE_EVIDENCE', 'merge_pr 缺少与当前提交和 PR 匹配的 READY check 证据'),
       )
     }
-    return ok(null)
+    return ok(review.value)
   })
   if (!dbCheck.ok) return dbCheck
 
-  const redline = await evaluateTaskRedlineForHead(task, repo, claim.intent.head_sha)
-  if (!redline.ok) return redline
-  if (redline.value.triggered) {
+  let prFiles: readonly PullRequestFile[] | undefined
+  if (stateGw?.listPullRequestFiles !== undefined) {
+    const listed = await stateGw.listPullRequestFiles({
+      repoId: claim.intent.repo_id,
+      remoteUrl: claim.intent.remote_url,
+      number: claim.intent.pr_number,
+    })
+    if (!listed.ok) return listed
+    prFiles = listed.value
+  }
+  const governance = await evaluateTaskGovernanceForHead(task, repo, claim.intent.head_sha, prFiles)
+  if (!governance.ok) return governance
+  if (governance.value.tier === 'redline') {
     return err(
-      makeError('PERMISSION_DENIED', `REDLINE_DOWNGRADE: ${redline.value.reasons.join('; ')}`),
+      makeError(
+        'PERMISSION_DENIED',
+        `REDLINE_DOWNGRADE: ${governance.value.redline.reasons.join('; ')}`,
+      ),
     )
+  }
+  if (governance.value.tier === 'elevated') {
+    const elevatedCheck = verifyElevatedReviewGate(
+      dbCheck.value.elevatedReviewGate,
+      claim.intent.head_sha,
+      diffValue,
+      repo,
+      task.handoff,
+    )
+    if (!elevatedCheck.ok) {
+      const preview = governance.value.matchedFiles.slice(0, 5).join(', ')
+      const suffix =
+        governance.value.matchedFiles.length > 5
+          ? ` 等 ${governance.value.matchedFiles.length} 个文件`
+          : ''
+      return err(
+        makeError(
+          'PERMISSION_DENIED',
+          `ELEVATED_DOWNGRADE: 命中加审路径（${preview}${suffix}）；${elevatedCheck.error.detail}`,
+        ),
+      )
+    }
   }
   return ok(null)
 }
@@ -317,6 +359,7 @@ async function handleMergeBranchBehind(
 async function acquireExecutingPermit(
   claim: ManagedActionOutboxClaim,
   now: string,
+  stateGw?: PullRequestStateGateway,
 ): Promise<
   | {
       readonly ok: true
@@ -325,19 +368,44 @@ async function acquireExecutingPermit(
     }
   | { readonly ok: false; readonly response: Result<ManagedActionGatewayResult> }
 > {
-  const valid = await revalidate(claim, now)
+  const valid = await revalidate(claim, now, undefined, stateGw)
   if (!valid.ok) {
-    if (claim.intent.action === 'merge_pr' && valid.error.detail.startsWith('REDLINE_DOWNGRADE:')) {
+    const isRedline = valid.error.detail.startsWith('REDLINE_DOWNGRADE:')
+    const isElevated = valid.error.detail.startsWith('ELEVATED_DOWNGRADE:')
+    if (claim.intent.action === 'merge_pr' && (isRedline || isElevated)) {
       const task = await getManagedActionTask(claim.intent.task_id)
       const repo = await getRepoBinding(claim.intent.repo_id)
       if (task !== null && repo !== null && claim.intent.pr_number !== undefined) {
-        const redline = await evaluateTaskRedlineForHead(task, repo, claim.intent.head_sha)
+        const prFilesResult =
+          stateGw?.listPullRequestFiles === undefined
+            ? undefined
+            : await stateGw.listPullRequestFiles({
+                repoId: claim.intent.repo_id,
+                remoteUrl: claim.intent.remote_url,
+                number: claim.intent.pr_number,
+              })
+        const governance = await evaluateTaskGovernanceForHead(
+          task,
+          repo,
+          claim.intent.head_sha,
+          prFilesResult?.ok ? prFilesResult.value : undefined,
+        )
         const prUrl = await resolveCheckTargetPrUrl(
           claim.intent.task_id,
           claim.intent.head_sha,
           claim.intent.pr_number,
           claim.outbox.remote_url,
         )
+        const matchedFiles =
+          governance.ok && governance.value.tier === 'redline'
+            ? governance.value.redline.matchedFiles
+            : governance.ok && governance.value.tier === 'elevated'
+              ? governance.value.matchedFiles
+              : []
+        const reasons =
+          governance.ok && governance.value.tier === 'redline'
+            ? governance.value.redline.reasons
+            : [valid.error.detail.replace(/^(?:REDLINE|ELEVATED)_DOWNGRADE:\s*/, '')]
         const decision = await downgradeMergeClaimOnRedline(
           claim,
           {
@@ -347,10 +415,10 @@ async function acquireExecutingPermit(
             headBranch: claim.intent.head_branch,
             baseBranch: claim.intent.base_branch,
             remoteUrl: claim.intent.remote_url,
-            reasons:
-              redline.ok && redline.value.triggered ? redline.value.reasons : [valid.error.detail],
-            matchedFiles: redline.ok && redline.value.triggered ? redline.value.matchedFiles : [],
-            fileCount: redline.ok ? redline.value.fileCount : 0,
+            reasons,
+            matchedFiles,
+            fileCount: governance.ok ? governance.value.fileCount : 0,
+            actionCategory: isElevated ? 'merge_pr.elevated_review' : 'merge_pr.redline',
           },
           now,
         )
@@ -429,7 +497,8 @@ async function executeMergeClaim(
     return ok(result(claim, blocked.value.status, { error: reason }))
   }
 
-  const acquired = await acquireExecutingPermit(claim, now)
+  const stateGw = stateGatewayFor(deps)
+  const acquired = await acquireExecutingPermit(claim, now, stateGw)
   if (!acquired.ok) return acquired.response
   const { permit, worktreePath } = acquired
 
@@ -442,7 +511,6 @@ async function executeMergeClaim(
   }
 
   let prUrl: string | undefined
-  const stateGw = stateGatewayFor(deps)
   if (stateGw !== undefined) {
     const pr = await stateGw.getPullRequest({
       repoId: claim.intent.repo_id,

@@ -37,6 +37,13 @@ export interface PullRequestState {
   readonly mergeableState?: string | null
 }
 
+export interface PullRequestFile {
+  readonly filename: string
+  /** 改名/移动前的旧路径；未改名时为 null。 */
+  readonly previousFilename: string | null
+}
+
 export interface PullRequestStateGateway {
   getPullRequest(input: PullRequestStateInput): Promise<Result<PullRequestState>>
+  listPullRequestFiles?(input: PullRequestStateInput): Promise<Result<readonly PullRequestFile[]>>
 }
