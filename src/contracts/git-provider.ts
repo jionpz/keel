@@ -5,6 +5,7 @@
  * v0.1 的 GitHub 实现放在 src/fact/github-provider.ts；本文件不包含实现。
  */
 
+import type { MergeMethod } from '../shared/redline-policy.js'
 import type { Result } from './errors.js'
 
 export interface PullRequestInput {
@@ -29,6 +30,40 @@ export interface PullRequestInfo {
   readonly created: boolean
 }
 
+export interface PullRequestMergeInput {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly prNumber: number
+  readonly expectedHeadSha: string
+  readonly mergeMethod: MergeMethod
+  readonly commitTitle?: string
+  readonly commitMessage?: string
+}
+
+export interface PullRequestMergeResult {
+  readonly merged: boolean
+  readonly sha: string
+  readonly message: string
+}
+
+export interface PullRequestUpdateBranchInput {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly prNumber: number
+  readonly expectedHeadSha: string
+}
+
+export interface PullRequestUpdateBranchResult {
+  readonly updated: boolean
+  readonly message: string
+}
+
+export interface DeleteBranchInput {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly branch: string
+}
+
 /**
  * 创建 PR 的网关。
  *
@@ -36,4 +71,13 @@ export interface PullRequestInfo {
  */
 export interface PullRequestGateway {
   createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>>
+}
+
+/** 受控 PR 合并与分支同步/清理网关。 */
+export interface PullRequestMergeGateway {
+  mergePullRequest(input: PullRequestMergeInput): Promise<Result<PullRequestMergeResult>>
+  updatePullRequestBranch?(
+    input: PullRequestUpdateBranchInput,
+  ): Promise<Result<PullRequestUpdateBranchResult>>
+  deleteBranch?(input: DeleteBranchInput): Promise<Result<boolean>>
 }

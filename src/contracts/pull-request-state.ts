@@ -33,6 +33,8 @@ export interface PullRequestState {
   readonly headSha: string | null
   readonly headBranch?: string
   readonly baseBranch?: string
+  /** GitHub 返回的 mergeable_state（例如 clean / behind / dirty / blocked） */
+  readonly mergeableState?: string | null
 }
 
 export interface PullRequestStateGateway {

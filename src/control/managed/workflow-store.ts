@@ -152,11 +152,16 @@ export async function claimManagedWorkflow(
              OR (candidate.status IN ('WAITING_HUMAN','WAITING_GATEWAY','PAUSED') AND EXISTS (
                SELECT 1 FROM managed_workflow_node n
                JOIN managed_ticket_task t ON t.id=n.ticket_task_id
-               WHERE n.workflow_id=candidate.id
-                 AND n.graph_version=candidate.current_graph_version
-                 AND n.status NOT IN ('ARCHIVED','CANCELLED')
-                 AND n.status IS DISTINCT FROM ($2::jsonb ->> t.status)
-                 AND (
+                 WHERE n.workflow_id=candidate.id
+                   AND n.graph_version=candidate.current_graph_version
+                   AND n.status NOT IN ('ARCHIVED','CANCELLED')
+                   AND n.status IS DISTINCT FROM (
+                     CASE
+                       WHEN t.status = 'PR_READY' AND t.completion_target = 'merged' THEN 'WAITING_GATEWAY'
+                       ELSE ($2::jsonb ->> t.status)
+                     END
+                   )
+                   AND (
                    (candidate.status<>'PAUSED' AND (n.status<>'FAILED' OR t.status='READY'))
                    OR (n.status='FAILED' AND n.last_error LIKE 'CHECK_FAILED:%'
                        AND t.status IN ('CHECKING','PR_READY') AND EXISTS (
@@ -359,7 +364,10 @@ export function nodeStatusForTicket(task: ManagedTicketTask): {
   readonly outputCommit: string | null
   readonly lastError: string | null
 } {
-  const status = TICKET_NODE_STATUS[task.status]
+  const status =
+    task.status === 'PR_READY' && task.completion_target === 'merged'
+      ? 'WAITING_GATEWAY'
+      : TICKET_NODE_STATUS[task.status]
   const head =
     typeof task.handoff === 'object' && task.handoff !== null && 'head_sha' in task.handoff
       ? task.handoff.head_sha

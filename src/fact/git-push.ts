@@ -204,3 +204,159 @@ export class GitCliPushGateway implements GitPushGateway {
     return ok({ headSha: input.headSha, created })
   }
 }
+
+export interface MergeBranchSyncInput {
+  readonly worktreePath: string
+  readonly remoteUrl: string
+  readonly baseBranch: string
+  readonly headBranch: string
+  readonly token?: string | null
+}
+
+export type MergeBranchSyncResult =
+  | { readonly status: 'up_to_date'; readonly baseSha: string; readonly headSha: string }
+  | { readonly status: 'synced'; readonly baseSha: string; readonly headSha: string }
+  | {
+      readonly status: 'conflict'
+      readonly baseSha: string
+      readonly conflictFiles: readonly string[]
+    }
+
+function validBaseBranch(branch: string): boolean {
+  return (
+    branch.length > 0 &&
+    branch.length <= 300 &&
+    !/[\s~^:?*[\]\\]/.test(branch) &&
+    !branch.startsWith('-') &&
+    !branch.startsWith('/') &&
+    !branch.endsWith('/') &&
+    !branch.endsWith('.') &&
+    !branch.endsWith('.lock') &&
+    !branch.includes('..') &&
+    !branch.includes('//') &&
+    !branch.includes('@{')
+  )
+}
+
+/**
+ * 将本地 worktree 分支与远端目标基线同步（用于合并前 branch behind 自愈）。
+ * 仅在本地 worktree 执行 fetch + merge，不直接推送远端，保持 Control-Gateway 隔离。
+ */
+export async function syncTicketBranchWithBase(
+  input: MergeBranchSyncInput,
+): Promise<Result<MergeBranchSyncResult>> {
+  if (!validBranch(input.headBranch))
+    return err(makeError('SCHEMA_VIOLATION', `不允许的 head 分支：${input.headBranch}`))
+  if (!validBaseBranch(input.baseBranch))
+    return err(makeError('SCHEMA_VIOLATION', `不允许的 base 分支：${input.baseBranch}`))
+
+  let token: string | undefined
+  if (input.token !== undefined) {
+    token = input.token ?? undefined
+  } else {
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    token = parsed.ok ? await resolveGitHubToken(parsed.value.host) : undefined
+  }
+
+  const safeArgs = [
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-C',
+    input.worktreePath,
+  ]
+  const env = {
+    ...gitEnv(input.remoteUrl, token),
+    GIT_AUTHOR_NAME: 'Keel Managed Gateway',
+    GIT_AUTHOR_EMAIL: 'keel-managed@invalid',
+    GIT_COMMITTER_NAME: 'Keel Managed Gateway',
+    GIT_COMMITTER_EMAIL: 'keel-managed@invalid',
+  }
+
+  try {
+    await run(
+      'git',
+      [...safeArgs, 'fetch', '--no-tags', input.remoteUrl, `refs/heads/${input.baseBranch}`],
+      { encoding: 'utf8', env, maxBuffer: 8 * 1024 * 1024, timeout: 60_000 },
+    )
+  } catch (error) {
+    return failure(error, token, 'git fetch base 分支失败')
+  }
+
+  let baseSha: string
+  let currentHead: string
+  try {
+    baseSha = (
+      await run('git', [...safeArgs, 'rev-parse', '--verify', 'FETCH_HEAD^{commit}'], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 15_000,
+      })
+    ).stdout.trim()
+    currentHead = (
+      await run('git', [...safeArgs, 'rev-parse', '--verify', 'HEAD^{commit}'], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 15_000,
+      })
+    ).stdout.trim()
+  } catch (error) {
+    return failure(error, token, '解析同步提交 SHA 失败')
+  }
+  if (!/^[a-f0-9]{40}$/.test(baseSha) || !/^[a-f0-9]{40}$/.test(currentHead)) {
+    return err(makeError('PROTOCOL_ERROR', '同步基线或本地 HEAD 不是完整 40 位 SHA'))
+  }
+
+  try {
+    await run('git', [...safeArgs, 'merge-base', '--is-ancestor', baseSha, currentHead], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 15_000,
+    })
+    return ok({ status: 'up_to_date', baseSha, headSha: currentHead })
+  } catch {
+    // baseSha 还不是 HEAD 的祖先，继续尝试非破坏式合并
+  }
+
+  try {
+    await run('git', [...safeArgs, 'merge', '--no-edit', '--no-ff', 'FETCH_HEAD'], {
+      encoding: 'utf8',
+      env,
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: 30_000,
+    })
+    const mergedHead = (
+      await run('git', [...safeArgs, 'rev-parse', '--verify', 'HEAD^{commit}'], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 15_000,
+      })
+    ).stdout.trim()
+    if (!/^[a-f0-9]{40}$/.test(mergedHead)) {
+      return err(makeError('PROTOCOL_ERROR', '合并后 HEAD 不是完整 40 位 SHA'))
+    }
+    return ok({ status: 'synced', baseSha, headSha: mergedHead })
+  } catch (error) {
+    let conflictFiles: string[] = []
+    try {
+      const diff = await run('git', [...safeArgs, 'diff', '--name-only', '--diff-filter=U', '-z'], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 15_000,
+      })
+      conflictFiles = [...new Set(diff.stdout.split('\0'))].filter((entry) => entry !== '').sort()
+    } catch {
+      conflictFiles = []
+    }
+    await run('git', [...safeArgs, 'merge', '--abort'], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 15_000,
+    }).catch(() => undefined)
+    if (conflictFiles.length > 0) {
+      return ok({ status: 'conflict', baseSha, conflictFiles })
+    }
+    return failure(error, token, 'git merge base 分支失败')
+  }
+}

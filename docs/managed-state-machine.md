@@ -108,21 +108,22 @@ workflow 取消保留 `ARCHIVED` 节点及 claim；`FAILED` 节点和 `DONE` / `
 ## Archive 是完成门
 
 archive 要求 ticket 达到其固定目标：`branch_ready` 必须为 `DONE`，
-`pr_ready` 必须为 `PR_READY`。不能把等待 push/PR 当作 branch 交付完成。
+`pr_ready` 必须为 `PR_READY`，`merged` 必须为 `MERGED`。不能把等待 push/PR/merge 当作交付完成。
 
 归档事务锁定 ticket 和节点，然后核对：
 
 - 工作树干净，当前 HEAD 精确等于 handoff 的 40 位 SHA。
 - 当前 baseline..HEAD diff 等于 handoff。
-- 每个阶段的最新尝试为 `SUCCEEDED` / `REUSED`，输出 commit、包与门禁摘要匹配。
+- 每个阶段的最新尝试为 `SUCCEEDED` / `REUSED`，输出 commit、包与门禁摘要匹配（无冲突 `merge_sync` 时 `execute` 阶段允许绑定同步前祖先提交及对应 diff）。
 - 对应 workflow 证据仍为 `VALID`，绑定当前图、stage、head、diff 与证据摘要。
-- `pr_ready` 的 check gate 为 `READY`。归档核对绑定 PR 的当前仓库、编号、URL、
-  分支与 head，并重算持久观察的证据摘要。PR 可以仍开放，也可以已合并。
+- `pr_ready` / `merged` 的 check gate 为 `READY`。归档选择最新 `READY` 的绑定 PR 核对当前仓库、编号、URL、
+  分支与 head，并重算持久观察的证据摘要。`pr_ready` 允许 PR 开放或已合并；
+  `merged` 要求远端 PR 已显式合并且 `handoff.merge_gate` 与已结算的 `merge_pr` outbox 记录精确匹配同一 `merge_sha`。
   PR 已关闭且未合并时归档失败。
 
 失败时节点记为 `FAILED` 并保留具体原因；没有其他可推进节点时 workflow 为
 `PAUSED`。后续轮次不反复尝试失败的 archive；修复后通过 `workflow-retry` 显式重试。
-archive 留存证据，不自动关闭远端 Issue。legacy Issue 回写属于另一条受控路径。
+`merged` 归档成功后将 ticket 推进至 `DONE` 并入队 `merged` issue 回写（当仓库配置 `comment_and_close` 时附带 `close_reason='completed'`）；`pr_ready` 则继续由 PR `Closes #n` 关单。
 已合并的绑定 PR 缺本地证据时，归档报告 `PR_MERGED_EVIDENCE_MISSING` 并保留未完成节点。
 
 ## 决策与记忆

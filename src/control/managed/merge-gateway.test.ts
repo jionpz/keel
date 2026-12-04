@@ -1,0 +1,790 @@
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import type {
+  DeleteBranchInput,
+  PullRequestGateway,
+  PullRequestInfo,
+  PullRequestInput,
+  PullRequestMergeGateway,
+  PullRequestMergeInput,
+  PullRequestMergeResult,
+} from '../../contracts/git-provider.js'
+import type {
+  PullRequestState,
+  PullRequestStateGateway,
+  PullRequestStateInput,
+} from '../../contracts/pull-request-state.js'
+import type {
+  RequiredCheckGateway,
+  RequiredCheckObservationInput,
+  RequiredCheckSnapshot,
+} from '../../contracts/required-checks.js'
+import { CLAUDE_TOOL_INVENTORY_2_1_314 } from '../../execution/adapters/claude-code.js'
+import { asOwner, asRole, closePool } from '../../fact/db.js'
+import { GitCliPushGateway } from '../../fact/git-push.js'
+import type { DelegationPolicyVersion, JstackRoutePackage } from '../../generated/managed.js'
+import { sha256Text } from '../../shared/canonical-json.js'
+import { reconcileAction, runActionGatewayOnce } from './action-gateway.js'
+import { runCheckGatewayOnce } from './check-gateway.js'
+import { recordDelegationPolicy, revokeDelegationPolicy } from './decision-store.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from './route-test-utils.js'
+import { pauseManagedTicket } from './ticket-control.js'
+import { getManagedTicket, type ManagedTicketWorker } from './ticket-runtime.js'
+import { diffDigest } from './ticket-workspace.js'
+import {
+  createManagedWorkflow,
+  type ManagedWorkflowWorker,
+  tickManagedWorkflow,
+} from './workflow-runtime.js'
+
+vi.setConfig({ testTimeout: 30_000 })
+
+const run = promisify(execFile)
+const LATER = '2026-11-11T00:02:00.000Z'
+const MERGE_SHA = '9'.repeat(40)
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const result = await run('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    },
+  })
+  return result.stdout.trim()
+}
+
+function zeroTouchPolicy(projectId: string, remoteUrl: string): DelegationPolicyVersion {
+  return {
+    schema_version: '1.0',
+    id: randomUUID(),
+    policy_id: 'zero-touch-delivery',
+    version: 1,
+    project_id: projectId,
+    approved_by_owner: 'owner-test',
+    approved_at: '2026-11-01T00:00:00.000Z',
+    valid_from: '2026-11-01T00:00:00.000Z',
+    rules: [
+      {
+        id: 'push-and-pr',
+        decision_kinds: ['approval'],
+        actions: ['push_and_pr'],
+        resource_selectors: ['*'],
+        environments: ['production'],
+        reversibility: 'reversible',
+        impact_limits: {
+          environments: ['production'],
+          reversibilities: ['reversible'],
+          max_affected_resources: 8,
+        },
+        budget_limits: {},
+        required_evidence: [],
+        required_checks: ['ci/test'],
+        mode: 'delegated',
+      },
+      {
+        id: 'merge-pr',
+        decision_kinds: ['approval'],
+        actions: ['merge_pr'],
+        resource_selectors: [remoteUrl, 'base:main'],
+        environments: ['production'],
+        reversibility: 'partially_reversible',
+        impact_limits: {
+          environments: ['production'],
+          reversibilities: ['partially_reversible'],
+          max_affected_resources: 4,
+        },
+        budget_limits: { max_attempts: 3 },
+        required_evidence: ['diff', 'verify', 'review', 'checks'],
+        required_checks: ['ci/test'],
+        mode: 'delegated',
+      },
+    ],
+    created_at: '2026-11-01T00:00:00.000Z',
+  } as unknown as DelegationPolicyVersion
+}
+
+class FakeGitHubFullGateway
+  implements
+    PullRequestGateway,
+    PullRequestStateGateway,
+    PullRequestMergeGateway,
+    RequiredCheckGateway
+{
+  readonly createCalls: PullRequestInput[] = []
+  readonly mergeCalls: PullRequestMergeInput[] = []
+  readonly deletedBranches: string[] = []
+  headSha = ''
+  headBranch = ''
+  prNumber = 42
+  prUrl = 'https://github.com/acme/widget/pull/42'
+  merged = false
+  closed = false
+  mergeSha: string | null = null
+  mergeableState: string | null = 'clean'
+  nextMergeError: ReturnType<typeof makeError> | null = null
+
+  async createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>> {
+    this.createCalls.push(input)
+    this.headBranch = input.headBranch
+    return ok({
+      number: this.prNumber,
+      url: this.prUrl,
+      created: this.createCalls.length === 1,
+    })
+  }
+
+  async observeRequiredChecks(
+    input: RequiredCheckObservationInput,
+  ): Promise<Result<RequiredCheckSnapshot>> {
+    this.headSha = input.expectedHeadSha ?? this.headSha
+    return ok({
+      repoId: input.repoId,
+      repo: 'acme/widget',
+      remoteUrl: input.remoteUrl,
+      prNumber: input.prNumber,
+      prUrl: this.prUrl,
+      prState: 'open',
+      headBranch: this.headBranch,
+      baseBranch: 'main',
+      headSha: this.headSha,
+      observedAt: input.observedAt,
+      checks: [
+        {
+          name: 'ci/test',
+          source: 'check_run',
+          conclusion: 'success',
+          externalId: `cr-${this.headSha.slice(0, 8)}`,
+          detailsUrl: 'https://github.com/acme/widget/runs/1',
+        },
+      ],
+    })
+  }
+
+  async getPullRequest(_input: PullRequestStateInput): Promise<Result<PullRequestState>> {
+    return ok({
+      number: this.prNumber,
+      url: this.prUrl,
+      state: this.merged || this.closed ? 'closed' : 'open',
+      merged: this.merged,
+      mergedAt: this.merged ? LATER : null,
+      mergeSha: this.mergeSha,
+      closedAt: this.merged || this.closed ? LATER : null,
+      headSha: this.headSha,
+      headBranch: this.headBranch,
+      baseBranch: 'main',
+      mergeableState: this.mergeableState,
+    })
+  }
+
+  async mergePullRequest(input: PullRequestMergeInput): Promise<Result<PullRequestMergeResult>> {
+    this.mergeCalls.push(input)
+    if (this.nextMergeError !== null) {
+      const error = this.nextMergeError
+      this.nextMergeError = null
+      return err(error)
+    }
+    this.merged = true
+    this.mergeSha = MERGE_SHA
+    return ok({
+      merged: true,
+      sha: MERGE_SHA,
+      message: 'Pull Request successfully merged',
+    })
+  }
+
+  async deleteBranch(input: DeleteBranchInput): Promise<Result<boolean>> {
+    this.deletedBranches.push(input.branch)
+    return ok(true)
+  }
+}
+
+beforeEach(async () => {
+  await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
+})
+
+afterAll(closePool)
+
+interface SetupOptions {
+  readonly files: Readonly<Record<string, string>>
+  readonly protectedPaths?: readonly string[] | null
+  readonly maxAutoMergeFiles?: number
+  readonly heterogeneousReview?: boolean
+}
+
+async function setupZeroTouchWorkflow(options: SetupOptions) {
+  const base = await mkdtemp(join(tmpdir(), 'keel-t4-merge-'))
+  const remote = join(base, 'remote.git')
+  const root = join(base, 'repo')
+  const worktreeRoot = join(base, 'worktrees')
+  await mkdir(worktreeRoot, { recursive: true })
+  await run('git', ['init', '--bare', remote])
+  await run('git', ['init', '-b', 'main', root])
+  await git(root, 'config', 'user.name', 'Keel Test')
+  await git(root, 'config', 'user.email', 'keel@example.test')
+  await mkdir(join(root, '.github'), { recursive: true })
+  await mkdir(join(root, 'src'), { recursive: true })
+  await writeFile(join(root, 'README.md'), '# base\n')
+  await writeFile(join(root, '.github', '.keep'), '')
+  await writeFile(join(root, 'src', 'index.ts'), 'export const base = true\n')
+  await git(root, 'add', '-A')
+  await git(root, 'commit', '-m', 'initial')
+  await git(root, 'remote', 'add', 'origin', remote)
+  await git(root, 'push', '-u', 'origin', 'main')
+
+  const repoId = randomUUID()
+  const remoteUrl = `file://${remote}`
+  await asOwner((c) =>
+    c.query(
+      `INSERT INTO repo(
+         id,provider,remote_url,default_branch,local_path,issue_writeback,
+         merge_method,delete_branch_on_merge,protected_paths,max_auto_merge_files
+       ) VALUES($1,'github',$2,'main',$3,'comment_and_close','squash',true,$4,$5)`,
+      [
+        repoId,
+        remoteUrl,
+        root,
+        options.protectedPaths == null ? null : JSON.stringify(options.protectedPaths),
+        options.maxAutoMergeFiles ?? 30,
+      ],
+    ),
+  )
+  const policy = zeroTouchPolicy(repoId, remoteUrl)
+  const recorded = await recordDelegationPolicy(policy)
+  if (!recorded.ok) throw new Error(recorded.error.detail)
+
+  const routePkg = fixtureRoutePackage({
+    completionTarget: 'merged',
+    capabilityMode: 'needs-only',
+  }) as unknown as JstackRoutePackage & {
+    readonly scopePaths?: string[]
+  }
+  const packagePath = join(base, 'route-package.json')
+  await writeFile(packagePath, JSON.stringify(routePkg))
+
+  const created = await createManagedWorkflow(repoId, packagePath, '完成零干预合并闭环', {
+    scopePaths: ['.github', 'src'],
+    worktreeRoot,
+    externalIssue: 'acme/widget#234',
+  })
+  if (!created.ok) throw new Error(created.error.detail)
+
+  let capturedReviewHistory: unknown = null
+  const piStageWorker = {
+    harness: 'pi',
+    toolInventory: [
+      'read',
+      'grep',
+      'find',
+      'ls',
+      'edit',
+      'write',
+      'bash',
+      'Agent',
+      'web_search',
+      'fetch_content',
+    ],
+    run: async (input: Parameters<ManagedTicketWorker['run']>[0]) => {
+      const stage = input.stage
+      if (stage === 'execute') {
+        for (const [relPath, content] of Object.entries(options.files)) {
+          const full = join(input.workspace_path, relPath)
+          await mkdir(dirname(full), { recursive: true })
+          await writeFile(full, content)
+        }
+        await git(input.workspace_path, 'add', '-A')
+        await git(input.workspace_path, 'commit', '-m', 'feat: implement ticket change')
+        const sha = await git(input.workspace_path, 'rev-parse', 'HEAD')
+        return {
+          ok: true as const,
+          value: {
+            usage: {
+              tokens_in: 100,
+              tokens_out: 50,
+              cost_usd: 0.01,
+              cost_basis: 'billed' as const,
+            },
+            output: {
+              schema_version: '1.0' as const,
+              stage: 'execute' as const,
+              status: 'completed' as const,
+              summary: 'AUTHOR_SELF_REPORT_MUST_NOT_LEAK_TO_REVIEW',
+              commit: sha,
+            },
+          },
+        }
+      }
+      if (stage === 'verify') {
+        const output = 'all local checks passed'
+        return {
+          ok: true as const,
+          value: {
+            usage: {
+              tokens_in: 80,
+              tokens_out: 30,
+              cost_usd: 0.01,
+              cost_basis: 'billed' as const,
+            },
+            output: {
+              schema_version: '1.0' as const,
+              stage: 'verify' as const,
+              status: 'completed' as const,
+              summary: 'verified cleanly',
+              worktree_head: input.input_commit,
+              checks: [
+                {
+                  command: 'pnpm test',
+                  exit_code: 0,
+                  passed: true,
+                  output_digest: sha256Text(output),
+                  output_excerpt: output,
+                },
+              ],
+            },
+          },
+        }
+      }
+      if (stage === 'review') {
+        const snapshot = input.context.sections.find(
+          (s) => s.source_kind === 'artifact' && s.id.startsWith('facts'),
+        )?.content
+        const parsedSnapshot = snapshot ? JSON.parse(snapshot) : {}
+        capturedReviewHistory = parsedSnapshot.history
+        const digest = await diffDigest(
+          input.workspace_path,
+          input.baseline_commit,
+          input.input_commit,
+        )
+        if (!digest.ok) throw new Error(digest.error.detail)
+        return {
+          ok: true as const,
+          value: {
+            usage: {
+              tokens_in: 90,
+              tokens_out: 40,
+              cost_usd: 0.01,
+              cost_basis: 'billed' as const,
+            },
+            output: {
+              schema_version: '1.0' as const,
+              stage: 'review' as const,
+              status: 'completed' as const,
+              summary: 'independent review passed with 0 open findings',
+              review: {
+                reviewed_commit: input.input_commit,
+                diff_digest: digest.value,
+                findings: [],
+              },
+            },
+          },
+        }
+      }
+      const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+      return {
+        ok: true as const,
+        value: {
+          usage: {
+            tokens_in: 40,
+            tokens_out: 20,
+            cost_usd: 0.005,
+            cost_basis: 'billed' as const,
+          },
+          output: {
+            schema_version: '1.0' as const,
+            stage: 'land' as const,
+            status: 'completed' as const,
+            summary: 'ready for push_and_pr',
+            land: {
+              commit: input.input_commit,
+              branch,
+              action_intent: {
+                kind: 'push_and_pr' as const,
+                remote: 'origin',
+                pr_title: 'T4 Zero-Touch Merge Fixture',
+                pr_body: 'T4 Zero-Touch Merge Fixture body',
+              },
+            },
+          },
+        },
+      }
+    },
+  }
+
+  const claudeReviewWorker = {
+    ...piStageWorker,
+    harness: 'claude-code',
+    toolInventory: [...CLAUDE_TOOL_INVENTORY_2_1_314],
+  }
+
+  const gateway = new FakeGitHubFullGateway()
+  const worker: ManagedWorkflowWorker = {
+    ...piStageWorker,
+    ...(options.heterogeneousReview === false
+      ? {}
+      : {
+          selectStage: (stage) => (stage === 'review' ? claudeReviewWorker : piStageWorker),
+        }),
+    pullRequests: gateway,
+    plan: async () => ({
+      ok: true as const,
+      value: {
+        usage: {
+          tokens_in: 50,
+          tokens_out: 25,
+          cost_usd: 0.005,
+          cost_basis: 'billed' as const,
+        },
+        output: {
+          ...fixtureRoutePlan('XS', 1),
+          tickets: [
+            {
+              key: 'ticket-1',
+              ticket_id: 'JT-T4-1',
+              title: 'Zero-Touch Merge Fixture',
+              size: 'XS',
+              depends_on: [],
+              scope_paths: ['.github', 'src'],
+              acceptance: ['checks and review pass cleanly'],
+            },
+          ],
+        },
+      },
+    }),
+  }
+
+  // 推进 workflow 完成 plan -> execute -> verify -> review -> land -> WAITING_GATEWAY(push_and_pr)
+  const workflowId = created.value
+  for (let i = 0; i < 8; i++) {
+    const step = await tickManagedWorkflow(worker, workflowId)
+    if (!step.ok) throw new Error(`tick ${i} failed: ${step.error.detail}`)
+    if (step.value?.status === 'PAUSED' || step.value?.status === 'FAILED') {
+      throw new Error(`tick ${i} halted: ${step.value.status} ${step.value.error ?? ''}`)
+    }
+    if (step.value?.status === 'WAITING_GATEWAY') break
+  }
+
+  const taskRow = await asRole('keel_control', async (c) => {
+    const r = await c.query<{ id: string }>(
+      `SELECT ticket_task_id AS id FROM managed_workflow_node WHERE workflow_id=$1 LIMIT 1`,
+      [workflowId],
+    )
+    return r.rows[0]
+  })
+  if (taskRow === undefined) throw new Error('missing ticket task')
+
+  const pushDeps = {
+    push: new GitCliPushGateway(null),
+    pullRequests: gateway,
+    pullRequestStates: gateway,
+    pullRequestMerge: gateway,
+    now: () => LATER,
+  }
+  const pushed = await runActionGatewayOnce(pushDeps)
+  if (!pushed.ok || pushed.value?.status !== 'SUCCEEDED') {
+    throw new Error(`push_and_pr failed: ${pushed.ok ? pushed.value?.error : pushed.error.detail}`)
+  }
+  gateway.headSha = gateway.createCalls[0]
+    ? await git(
+        (await getManagedTicket(taskRow.id)).ok
+          ? ((await getManagedTicket(taskRow.id)) as { ok: true; value: { worktree_path: string } })
+              .value.worktree_path
+          : root,
+        'rev-parse',
+        'HEAD',
+      )
+    : ''
+
+  const checked = await runCheckGatewayOnce({
+    checks: gateway,
+    now: () => LATER,
+  })
+  if (!checked.ok || checked.value?.status !== 'READY') {
+    throw new Error(
+      `check gateway failed: ${checked.ok ? checked.value?.error : checked.error.detail}`,
+    )
+  }
+
+  return {
+    base,
+    root,
+    remote,
+    remoteUrl,
+    repoId,
+    policyId: policy.id,
+    workflowId,
+    taskId: taskRow.id,
+    gateway,
+    worker,
+    actionDeps: pushDeps,
+    getCapturedReviewHistory: () => capturedReviewHistory,
+  }
+}
+
+describe('T4 独立评审门禁、红线降级与受控 merge_pr 网关', () => {
+  it('未命中红线且异构独立 review 通过后，自动 merge_pr 删分支并归档写回 completed', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/feature.ts': 'export const zeroTouch = true\n' },
+      heterogeneousReview: true,
+    })
+
+    // 1. 验证 review 只读上下文隔离（不含 execute 自报 summary/error）
+    const reviewHistory = ctx.getCapturedReviewHistory() as Array<Record<string, unknown>>
+    expect(Array.isArray(reviewHistory)).toBe(true)
+    const executeEntry = reviewHistory.find((item) => item.stage === 'execute')
+    expect(executeEntry).toBeDefined()
+    expect('summary' in (executeEntry ?? {})).toBe(false)
+    expect('error' in (executeEntry ?? {})).toBe(false)
+
+    // 2. 验证 check-gateway 完成后已自动评估红线并入队 merge_pr（task=MERGING）
+    const mergingTask = await getManagedTicket(ctx.taskId)
+    expect(mergingTask.ok).toBe(true)
+    if (!mergingTask.ok) return
+    expect(mergingTask.value.status).toBe('MERGING')
+
+    const reviewStage = await asRole(
+      'keel_control',
+      async (c) =>
+        (
+          await c.query<{ evidence: { review_gate?: Record<string, unknown> } }>(
+            `SELECT evidence FROM managed_ticket_stage WHERE task_id=$1 AND stage='review' AND status='SUCCEEDED' LIMIT 1`,
+            [ctx.taskId],
+          )
+        ).rows[0],
+    )
+    expect(reviewStage?.evidence.review_gate).toMatchObject({
+      reviewer_harness: 'claude-code',
+      author_harness: 'pi',
+      heterogeneous: true,
+      open_findings: 0,
+    })
+
+    // 3. 运行 action-gateway 执行 merge_pr（签发 permit -> mergePullRequest -> deleteBranch -> MERGED）
+    const merged = await runActionGatewayOnce(ctx.actionDeps)
+    expect(merged.ok).toBe(true)
+    if (!merged.ok) return
+    expect(merged.value?.status).toBe('SUCCEEDED')
+    expect(ctx.gateway.mergeCalls).toHaveLength(1)
+    expect(ctx.gateway.mergeCalls[0]).toMatchObject({
+      prNumber: 42,
+      mergeMethod: 'squash',
+      expectedHeadSha: ctx.gateway.headSha,
+    })
+    expect(ctx.gateway.deletedBranches).toEqual([ctx.gateway.headBranch])
+
+    const afterMerge = await getManagedTicket(ctx.taskId)
+    expect(afterMerge.ok).toBe(true)
+    if (!afterMerge.ok) return
+    expect(afterMerge.value.status).toBe('MERGED')
+    expect((afterMerge.value.handoff as Record<string, unknown>).merge_gate).toMatchObject({
+      pr_number: 42,
+      merge_sha: MERGE_SHA,
+      merge_method: 'squash',
+      branch_deleted: true,
+    })
+
+    // 4. 驱动 workflow 归档：校验远端已合并 + merge_pr outbox -> DONE + ARCHIVED + issue writeback
+    const archived = await tickManagedWorkflow(ctx.worker, ctx.workflowId)
+    expect(archived.ok).toBe(true)
+    if (!archived.ok) return
+    expect(archived.value?.status).toBe('DONE')
+
+    const finalTask = await getManagedTicket(ctx.taskId)
+    expect(finalTask.ok).toBe(true)
+    if (!finalTask.ok) return
+    expect(finalTask.value.status).toBe('DONE')
+
+    const delivery = await asRole(
+      'keel_control',
+      async (c) =>
+        (
+          await c.query<{ event_name: string; close_reason: string | null; body: string }>(
+            `SELECT event_name, close_reason, body
+           FROM issue_delivery
+           WHERE managed_workflow_id=$1 AND event_name='merged'
+           LIMIT 1`,
+            [ctx.workflowId],
+          )
+        ).rows[0],
+    )
+    expect(delivery).toBeDefined()
+    expect(delivery?.close_reason).toBe('completed')
+    expect(delivery?.body).toContain(MERGE_SHA.slice(0, 7))
+  })
+
+  it('命中默认 protected_paths 时降级为 PR_READY + WAITING_HUMAN，绝不入队 merge_pr', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { '.github/workflows/ci.yml': 'name: ci\n' },
+      protectedPaths: null,
+    })
+
+    const task = await getManagedTicket(ctx.taskId)
+    expect(task.ok).toBe(true)
+    if (!task.ok) return
+    expect(task.value.status).toBe('WAITING_HUMAN')
+    expect(task.value.last_error).toContain('REDLINE_DOWNGRADE')
+    expect((task.value.handoff as Record<string, unknown>).redline_downgrade).toMatchObject({
+      triggered: true,
+      downgraded_to: 'PR_READY',
+      matched_files: ['.github/workflows/ci.yml'],
+    })
+
+    const mergeIntents = await asRole(
+      'keel_control',
+      async (c) =>
+        (
+          await c.query<{ count: string }>(
+            `SELECT count(*) AS count FROM managed_action_intent
+           WHERE task_id=$1 AND action='merge_pr'`,
+            [ctx.taskId],
+          )
+        ).rows[0],
+    )
+    expect(Number(mergeIntents?.count)).toBe(0)
+    expect(ctx.gateway.mergeCalls).toHaveLength(0)
+  })
+
+  it('改动文件数超过 max_auto_merge_files 上限时降级为 WAITING_HUMAN', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: {
+        'src/a.ts': 'export const a = 1\n',
+        'src/b.ts': 'export const b = 2\n',
+        'src/c.ts': 'export const c = 3\n',
+      },
+      protectedPaths: [],
+      maxAutoMergeFiles: 2,
+    })
+
+    const task = await getManagedTicket(ctx.taskId)
+    expect(task.ok).toBe(true)
+    if (!task.ok) return
+    expect(task.value.status).toBe('WAITING_HUMAN')
+    expect(task.value.last_error).toContain('REDLINE_DOWNGRADE')
+    expect((task.value.handoff as Record<string, unknown>).redline_downgrade).toMatchObject({
+      triggered: true,
+      file_count: 3,
+    })
+  })
+
+  it('409 SHA 冲突时结算为 FAILED + PAUSED，不会错误置为 MERGED', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/conflict.ts': 'export const c = 1\n' },
+    })
+    ctx.gateway.nextMergeError = makeError('CONFLICT', 'Head branch was modified')
+
+    const res = await runActionGatewayOnce(ctx.actionDeps)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.value?.status).toBe('FAILED')
+
+    const task = await getManagedTicket(ctx.taskId)
+    expect(task.ok).toBe(true)
+    if (!task.ok) return
+    expect(task.value.status).toBe('PAUSED')
+    expect(task.value.last_error).toContain('ACTION_FAILED')
+  })
+
+  it('mergeableState=behind 时在隔离 worktree 同步基线并退回 verify 重跑', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/feature.ts': 'export const behind = false\n' },
+    })
+    // 推进远端 bare repo 的 main 分支，使工作区分支真实落后
+    const other = await mkdtemp(join(tmpdir(), 'keel-t4-upstream-'))
+    await run('git', ['clone', ctx.remote, other])
+    await git(other, 'config', 'user.name', 'Upstream Author')
+    await git(other, 'config', 'user.email', 'upstream@example.test')
+    await writeFile(join(other, 'UPSTREAM.md'), '# upstream\n')
+    await git(other, 'add', '-A')
+    await git(other, 'commit', '-m', 'upstream advance')
+    const upstreamSha = await git(other, 'rev-parse', 'HEAD')
+    await git(other, 'push', 'origin', 'main')
+
+    ctx.gateway.mergeableState = 'behind'
+    const res = await runActionGatewayOnce(ctx.actionDeps)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.value?.status).toBe('FAILED')
+    expect(ctx.gateway.mergeCalls).toHaveLength(0)
+
+    const task = await getManagedTicket(ctx.taskId)
+    expect(task.ok).toBe(true)
+    if (!task.ok) return
+    expect(task.value.status).toBe('READY')
+    expect(task.value.current_stage).toBe('verify')
+    const currentHead = await git(task.value.worktree_path, 'rev-parse', 'HEAD')
+    expect(currentHead).not.toBe(ctx.gateway.headSha)
+    expect((task.value.handoff as Record<string, unknown>).merge_sync).toMatchObject({
+      count: 1,
+      base_sha: upstreamSha,
+      synced_head_sha: currentHead,
+      conflict: false,
+    })
+  })
+
+  it('撤销授权策略或人工暂停任务后，gateway 拦停且不调用远端合并', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/auth.ts': 'export const ok = true\n' },
+    })
+
+    const revoked = await revokeDelegationPolicy(
+      ctx.policyId,
+      'owner-test',
+      'security freeze',
+      LATER,
+    )
+    expect(revoked.ok).toBe(true)
+
+    const blocked = await runActionGatewayOnce(ctx.actionDeps)
+    expect(blocked.ok).toBe(true)
+    if (!blocked.ok) return
+    expect(blocked.value?.status).toBe('BLOCKED')
+    expect(ctx.gateway.mergeCalls).toHaveLength(0)
+
+    // 另一独立任务：验证 MERGING 状态允许人工 pauseManagedTicket
+    const ctx2 = await setupZeroTouchWorkflow({
+      files: { 'src/pause.ts': 'export const p = 1\n' },
+    })
+    const paused = await pauseManagedTicket(ctx2.taskId, 'manual pause before merge', LATER)
+    expect(paused.ok).toBe(true)
+    if (!paused.ok) return
+    expect(paused.value.status).toBe('PAUSED')
+    expect(paused.value.blockedOutboxIds).toHaveLength(1)
+  })
+
+  it('网络超时 UNCERTAIN 后经 reconcileAction 回查确认远端已合并，不再重复调用 merge', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/uncertain.ts': 'export const u = true\n' },
+    })
+    ctx.gateway.nextMergeError = makeError('HARNESS_UNAVAILABLE', 'GitHub API timeout')
+
+    const first = await runActionGatewayOnce(ctx.actionDeps)
+    expect(first.ok).toBe(true)
+    if (!first.ok) return
+    expect(first.value?.status).toBe('UNCERTAIN')
+    if (first.value === null) return
+    expect(ctx.gateway.mergeCalls).toHaveLength(1)
+
+    // 模拟远端实际上已经成功合并
+    ctx.gateway.merged = true
+    ctx.gateway.mergeSha = MERGE_SHA
+
+    const reconciled = await reconcileAction(first.value.outboxId, ctx.actionDeps)
+    expect(reconciled.ok).toBe(true)
+    if (!reconciled.ok) return
+    expect(reconciled.value.status).toBe('SUCCEEDED')
+    expect(ctx.gateway.mergeCalls).toHaveLength(1)
+    expect(ctx.gateway.deletedBranches).toEqual([ctx.gateway.headBranch])
+
+    const task = await getManagedTicket(ctx.taskId)
+    expect(task.ok).toBe(true)
+    if (!task.ok) return
+    expect(task.value.status).toBe('MERGED')
+  })
+})

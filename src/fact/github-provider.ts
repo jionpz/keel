@@ -24,9 +24,15 @@ import {
 } from '../contracts/ci-gateway.js'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import type {
+  DeleteBranchInput,
   PullRequestGateway,
   PullRequestInfo,
   PullRequestInput,
+  PullRequestMergeGateway,
+  PullRequestMergeInput,
+  PullRequestMergeResult,
+  PullRequestUpdateBranchInput,
+  PullRequestUpdateBranchResult,
 } from '../contracts/git-provider.js'
 import type { IssueComment, IssueCommentPage, IssueGateway } from '../contracts/issue-gateway.js'
 import type {
@@ -190,6 +196,7 @@ interface RawPullRequest {
   readonly merged?: boolean
   readonly merged_at?: string | null
   readonly merge_commit_sha?: string | null
+  readonly mergeable_state?: string | null
   readonly closed_at?: string | null
   readonly head?: { readonly ref?: string; readonly sha?: string }
   readonly base?: { readonly ref?: string }
@@ -328,6 +335,7 @@ function verdict(conclusion: string): 'pending' | 'passed' | 'failed' {
 export class GitHubProvider
   implements
     PullRequestGateway,
+    PullRequestMergeGateway,
     PullRequestStateGateway,
     CiGateway,
     RequiredCheckGateway,
@@ -565,6 +573,172 @@ export class GitHubProvider
   }
 
   /**
+   * 受控 PR 合并 —— 精确绑定 expectedHeadSha 与 mergeMethod，拒绝盲合。
+   */
+  async mergePullRequest(input: PullRequestMergeInput): Promise<Result<PullRequestMergeResult>> {
+    if (!Number.isSafeInteger(input.prNumber) || input.prNumber <= 0) {
+      return err(makeError('SCHEMA_VIOLATION', `PR 编号无效：${input.prNumber}`))
+    }
+    if (!validHeadSha(input.expectedHeadSha)) {
+      return err(makeError('SCHEMA_VIOLATION', '合并 PR 需要完整的 40 位 head SHA'))
+    }
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo } = parsed.value
+    const slug = `${owner}/${repo}`
+
+    const response = await this.request(host, `/repos/${slug}/pulls/${input.prNumber}/merge`, {
+      method: 'PUT',
+      body: {
+        sha: input.expectedHeadSha,
+        merge_method: input.mergeMethod,
+        ...(input.commitTitle === undefined ? {} : { commit_title: input.commitTitle }),
+        ...(input.commitMessage === undefined ? {} : { commit_message: input.commitMessage }),
+      },
+    })
+    if (!response.ok) return response
+    const body = response.value.json as {
+      merged?: unknown
+      sha?: unknown
+      message?: unknown
+    } | null
+    const rawMessage = typeof body?.message === 'string' ? body.message : ''
+    const secrets = gitAuthSecrets(await this.tokenFor(host))
+    const message = sanitizeCiDiagnosticText(rawMessage, secrets, 500)
+    if (response.value.status === 405 || response.value.status === 409) {
+      return err(
+        makeError(
+          'CONFLICT',
+          message === ''
+            ? `合并 PR #${input.prNumber} 冲突（HTTP ${response.value.status}）`
+            : message,
+        ),
+      )
+    }
+    if (response.value.status === 422) {
+      return err(
+        makeError(
+          'SCHEMA_VIOLATION',
+          message === '' ? `合并 PR #${input.prNumber} 参数被拒绝` : message,
+        ),
+      )
+    }
+    if (response.value.status !== 200) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          `合并 PR #${input.prNumber} 返回非预期状态 HTTP ${response.value.status}`,
+        ),
+      )
+    }
+    const sha = typeof body?.sha === 'string' ? body.sha : undefined
+    if (body?.merged !== true || !validHeadSha(sha)) {
+      return err(
+        makeError(
+          'PROTOCOL_ERROR',
+          `GitHub 合并 PR #${input.prNumber} 响应缺少 merged=true 或 merge SHA`,
+        ),
+      )
+    }
+    return ok({
+      merged: true,
+      sha,
+      message: message === '' ? 'Pull Request successfully merged' : message,
+    })
+  }
+
+  /**
+   * 仅通过 GitHub update-branch API 将 PR 分支按 expectedHeadSha 与基线同步。
+   */
+  async updatePullRequestBranch(
+    input: PullRequestUpdateBranchInput,
+  ): Promise<Result<PullRequestUpdateBranchResult>> {
+    if (!Number.isSafeInteger(input.prNumber) || input.prNumber <= 0) {
+      return err(makeError('SCHEMA_VIOLATION', `PR 编号无效：${input.prNumber}`))
+    }
+    if (!validHeadSha(input.expectedHeadSha)) {
+      return err(makeError('SCHEMA_VIOLATION', '同步 PR 分支需要完整的 40 位 head SHA'))
+    }
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo } = parsed.value
+    const slug = `${owner}/${repo}`
+
+    const response = await this.request(
+      host,
+      `/repos/${slug}/pulls/${input.prNumber}/update-branch`,
+      {
+        method: 'PUT',
+        body: { expected_head_sha: input.expectedHeadSha },
+      },
+    )
+    if (!response.ok) return response
+    const body = response.value.json as { message?: unknown } | null
+    const secrets = gitAuthSecrets(await this.tokenFor(host))
+    const message = sanitizeCiDiagnosticText(
+      typeof body?.message === 'string' ? body.message : '',
+      secrets,
+      500,
+    )
+    if (response.value.status === 409 || response.value.status === 422) {
+      return err(
+        makeError(
+          'CONFLICT',
+          message === ''
+            ? `同步 PR #${input.prNumber} 分支失败（HTTP ${response.value.status}）`
+            : message,
+        ),
+      )
+    }
+    if (response.value.status !== 202 && response.value.status !== 200) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          `同步 PR #${input.prNumber} 分支返回非预期状态 HTTP ${response.value.status}`,
+        ),
+      )
+    }
+    return ok({
+      updated: true,
+      message: message === '' ? 'Updating pull request branch.' : message,
+    })
+  }
+
+  /**
+   * 合并后删除源分支；硬护栏仅允许删除 ai/* 命名空间，且对已删除分支幂等。
+   */
+  async deleteBranch(input: DeleteBranchInput): Promise<Result<boolean>> {
+    const branch = input.branch.trim()
+    if (!branch.startsWith('ai/') || branch.includes('..')) {
+      return err(makeError('PERMISSION_DENIED', `只允许删除 ai/* 分支，拒绝：${input.branch}`))
+    }
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo } = parsed.value
+    const slug = `${owner}/${repo}`
+    const encodedRef = encodeURIComponent(branch).replaceAll('%2F', '/')
+
+    const response = await this.request(host, `/repos/${slug}/git/refs/heads/${encodedRef}`, {
+      method: 'DELETE',
+    })
+    if (!response.ok) {
+      return response.error.kind === 'NOT_FOUND' ? ok(false) : response
+    }
+    if (response.value.status === 204 || response.value.status === 200) {
+      return ok(true)
+    }
+    if (response.value.status === 422) {
+      return ok(false)
+    }
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `删除远端分支 ${branch} 返回非预期状态 HTTP ${response.value.status}`,
+      ),
+    )
+  }
+
+  /**
    * 读取 PR 当前状态 —— 只读外部事实，不推断合并结果。
    *
    * GitHub 的 `merged` 是布尔事实；`merged_at` / `merge_commit_sha`
@@ -620,6 +794,9 @@ export class GitHubProvider
       headSha: pr.head?.sha ?? null,
       ...(typeof pr.head?.ref === 'string' ? { headBranch: pr.head.ref } : {}),
       ...(typeof pr.base?.ref === 'string' ? { baseBranch: pr.base.ref } : {}),
+      ...(typeof pr.mergeable_state === 'string' || pr.mergeable_state === null
+        ? { mergeableState: pr.mergeable_state }
+        : {}),
     })
   }
 

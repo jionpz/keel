@@ -2019,3 +2019,161 @@ describe('API root 按 host 推导', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 })
+
+describe('mergePullRequest / updatePullRequestBranch / deleteBranch / mergeableState', () => {
+  const SHA = 'a'.repeat(40)
+  const MERGE_SHA = 'c'.repeat(40)
+  const PR_PATH = '/repos/acme/widget/pulls/7'
+
+  it('getPullRequest 带出 mergeable_state', async () => {
+    routes.set(routeKey('GET', PR_PATH), () => ({
+      status: 200,
+      json: {
+        number: 7,
+        html_url: 'https://github.com/acme/widget/pull/7',
+        state: 'open',
+        merged: false,
+        mergeable_state: 'behind',
+        head: { ref: 'ai/t4', sha: SHA },
+        base: { ref: 'main' },
+      },
+    }))
+
+    const r = await provider().getPullRequest({ repoId: 'r1', remoteUrl: REMOTE, number: 7 })
+    expect(r.ok).toBe(true)
+    if (!r.ok) return
+    expect(r.value.mergeableState).toBe('behind')
+    expect(r.value.headBranch).toBe('ai/t4')
+    expect(r.value.baseBranch).toBe('main')
+  })
+
+  it('mergePullRequest 200 成功、409/405 冲突与 500 瞬时错误映射', async () => {
+    routes.set(routeKey('PUT', `${PR_PATH}/merge`), (_req, body) => {
+      expect(body).toEqual({ sha: SHA, merge_method: 'squash' })
+      return {
+        status: 200,
+        json: { merged: true, sha: MERGE_SHA, message: 'Pull Request successfully merged' },
+      }
+    })
+    const okRes = await provider().mergePullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 7,
+      expectedHeadSha: SHA,
+      mergeMethod: 'squash',
+    })
+    expect(okRes).toEqual({
+      ok: true,
+      value: { merged: true, sha: MERGE_SHA, message: 'Pull Request successfully merged' },
+    })
+
+    routes.set(routeKey('PUT', `${PR_PATH}/merge`), () => ({
+      status: 409,
+      json: { message: 'Head branch was modified. Review and try the merge again.' },
+    }))
+    const conflict = await provider().mergePullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 7,
+      expectedHeadSha: SHA,
+      mergeMethod: 'squash',
+    })
+    expect(conflict.ok).toBe(false)
+    if (conflict.ok) return
+    expect(conflict.error.kind).toBe('CONFLICT')
+
+    routes.set(routeKey('PUT', `${PR_PATH}/merge`), () => ({
+      status: 405,
+      json: { message: 'Pull Request is not mergeable because branch is behind' },
+    }))
+    const behind = await provider().mergePullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 7,
+      expectedHeadSha: SHA,
+      mergeMethod: 'rebase',
+    })
+    expect(behind.ok).toBe(false)
+    if (behind.ok) return
+    expect(behind.error.kind).toBe('CONFLICT')
+
+    routes.set(routeKey('PUT', `${PR_PATH}/merge`), () => ({
+      status: 500,
+      json: { message: 'Internal error' },
+    }))
+    const unavailable = await provider().mergePullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 7,
+      expectedHeadSha: SHA,
+      mergeMethod: 'merge',
+    })
+    expect(unavailable.ok).toBe(false)
+    if (unavailable.ok) return
+    expect(unavailable.error.kind).toBe('HARNESS_UNAVAILABLE')
+  })
+
+  it('updatePullRequestBranch 202 成功与 422 冲突映射', async () => {
+    routes.set(routeKey('PUT', `${PR_PATH}/update-branch`), (_req, body) => {
+      expect(body).toEqual({ expected_head_sha: SHA })
+      return { status: 202, json: { message: 'Updating pull request branch.' } }
+    })
+    const okRes = await provider().updatePullRequestBranch({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 7,
+      expectedHeadSha: SHA,
+    })
+    expect(okRes).toEqual({
+      ok: true,
+      value: { updated: true, message: 'Updating pull request branch.' },
+    })
+
+    routes.set(routeKey('PUT', `${PR_PATH}/update-branch`), () => ({
+      status: 422,
+      json: { message: 'merge conflict between base and head' },
+    }))
+    const conflict = await provider().updatePullRequestBranch({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 7,
+      expectedHeadSha: SHA,
+    })
+    expect(conflict.ok).toBe(false)
+    if (conflict.ok) return
+    expect(conflict.error.kind).toBe('CONFLICT')
+  })
+
+  it('deleteBranch 只允许 ai/* 分支且对 404 幂等', async () => {
+    const forbidden = await provider().deleteBranch({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      branch: 'main',
+    })
+    expect(forbidden.ok).toBe(false)
+    if (forbidden.ok) return
+    expect(forbidden.error.kind).toBe('PERMISSION_DENIED')
+
+    routes.set(routeKey('DELETE', '/repos/acme/widget/git/refs/heads/ai/ticket-7'), () => ({
+      status: 204,
+      json: null,
+    }))
+    const deleted = await provider().deleteBranch({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      branch: 'ai/ticket-7',
+    })
+    expect(deleted).toEqual({ ok: true, value: true })
+
+    routes.set(routeKey('DELETE', '/repos/acme/widget/git/refs/heads/ai/ticket-7'), () => ({
+      status: 404,
+      json: { message: 'Reference does not exist' },
+    }))
+    const alreadyGone = await provider().deleteBranch({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      branch: 'ai/ticket-7',
+    })
+    expect(alreadyGone).toEqual({ ok: true, value: false })
+  })
+})

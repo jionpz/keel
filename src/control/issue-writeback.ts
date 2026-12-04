@@ -26,6 +26,7 @@ export type ManagedWorkflowWritebackEvent =
   | 'waiting_human'
   | 'pr_opened'
   | 'checks_passed'
+  | 'merged'
   | 'paused'
   | 'failed'
   | 'cancelled'
@@ -65,6 +66,15 @@ export type ManagedWorkflowWritebackInput =
         readonly url: string
         readonly headSha: string
       }
+    }
+  | {
+      readonly workflowId: string
+      readonly event: 'merged'
+      readonly state?: ManagedWorkflowStatus
+      readonly now: string
+      readonly pullRequest: { readonly number: number; readonly url: string }
+      readonly mergeSha: string
+      readonly branchDeleted?: boolean
     }
   | {
       readonly workflowId: string
@@ -408,6 +418,15 @@ function managedWritebackDetails(
         dedupeKey: `managed-issue:${workflowId}:checks_passed:pr-${input.pullRequest.number}:${input.pullRequest.headSha}:${externalRef}`,
         message: `Keel 已确认 PR #${input.pullRequest.number}（${input.pullRequest.url}，提交 \`${input.pullRequest.headSha.slice(0, 7)}\`）必需检查通过，等待合并。`,
       }
+    case 'merged': {
+      const branchNote =
+        input.branchDeleted === true ? '；源分支已删除' : input.branchDeleted === false ? '' : ''
+      return {
+        state: input.state ?? 'DONE',
+        dedupeKey: `managed-issue:${workflowId}:merged:pr-${input.pullRequest.number}:${input.mergeSha}:${externalRef}`,
+        message: `Keel 已自动合并 PR #${input.pullRequest.number}（${input.pullRequest.url}，合并提交 \`${input.mergeSha.slice(0, 7)}\`）${branchNote}。`,
+      }
+    }
     case 'paused': {
       const reason = input.reason?.trim()
       const suffix = reason ? `：${reason}` : '。'
@@ -443,7 +462,8 @@ function managedWritebackDetails(
  * 为 managed workflow 入队源 GitHub issue 状态回写（事务内纯 SQL 写入，不调外网）。
  *
  * `repo.issue_writeback = 'off'` 或无有效 `external_issue` 时直接跳过；
- * 即使仓库配置为 `comment_and_close`，`close_reason` 也固定为 `NULL`，由 PR `Closes #n` 负责关单。
+ * 仅在仓库配置为 `comment_and_close` 且事件为 `merged` 时写入 `close_reason = 'completed'` 自动关单，
+ * 其他进度通知事件保持 `close_reason = NULL`。
  */
 export async function enqueueManagedWorkflowWriteback(
   client: PoolClient,
@@ -476,11 +496,13 @@ export async function enqueueManagedWorkflowWriteback(
   const body =
     `${message}\n\n<!-- keel:delivery=${dedupeKey} -->\n` +
     `<!-- keel:v1 event=${input.event} workflow=${input.workflowId} state=${state} -->`
+  const closeReason =
+    row.issue_writeback === 'comment_and_close' && input.event === 'merged' ? 'completed' : null
 
   await client.query(
     `INSERT INTO issue_delivery
      (task_id, managed_workflow_id, repo_id, remote_url, issue_number, target_kind, event_name, dedupe_key, body, close_reason, created_at)
-     VALUES (NULL, $1, $2, $3, $4, 'issue', $5, $6, $7, NULL, $8)
+     VALUES (NULL, $1, $2, $3, $4, 'issue', $5, $6, $7, $8, $9)
      ON CONFLICT (dedupe_key) DO NOTHING`,
     [
       input.workflowId,
@@ -490,6 +512,7 @@ export async function enqueueManagedWorkflowWriteback(
       input.event,
       dedupeKey,
       body,
+      closeReason,
       input.now,
     ],
   )
