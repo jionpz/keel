@@ -334,6 +334,7 @@ export function CommandPalette({
                 needsHuman,
                 decisionStatus: primary.decision_status ?? null,
                 controlMode: primary.control_mode ?? null,
+                completionTarget: primary.completion_target ?? null,
               })
               return (
                 <button

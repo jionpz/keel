@@ -127,7 +127,7 @@ export async function statusMain(
     if (originUrl !== null) {
       const matched = await queryQueue(originUrl)
       if (matched !== null) {
-        if (asJson) console.log(JSON.stringify(matched, null, 2))
+        if (asJson) console.log(JSON.stringify({ repos: [matched] }, null, 2))
         else printRepoQueueStatus(matched)
         return
       }
@@ -151,7 +151,7 @@ export async function statusMain(
         process.exitCode = 1
         return
       }
-      if (asJson) console.log(JSON.stringify(queue, null, 2))
+      if (asJson) console.log(JSON.stringify({ repos: [queue] }, null, 2))
       else printRepoQueueStatus(queue)
       return
     }

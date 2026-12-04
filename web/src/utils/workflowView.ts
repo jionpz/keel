@@ -50,6 +50,81 @@ export function completionTargetLabel(target: string | null | undefined): string
   return raw.replaceAll('_', ' ')
 }
 
+export interface NodeRetryEligibility {
+  readonly canRetry: boolean
+  readonly blockReason: string | null
+}
+
+/** 与后端 retryManagedWorkflow 保持同一口径的节点可重试判定。 */
+export function evaluateWorkflowNodeRetry(
+  node: WorkflowNodeSummary,
+  workflowStatus: string | null | undefined,
+  workflowCompletionTarget: string | null | undefined,
+): NodeRetryEligibility {
+  if (node.status !== 'FAILED') {
+    return { canRetry: false, blockReason: null }
+  }
+  if (workflowStatus !== 'PAUSED') {
+    return { canRetry: false, blockReason: '仅暂停中的工作流支持重试节点' }
+  }
+  if (!node.ticket_task_id) {
+    return { canRetry: false, blockReason: '尚未物化 Ticket，需整体重试或等待规划' }
+  }
+  const ticketStatus = node.ticket_status ?? ''
+  const target = node.ticket_completion_target ?? workflowCompletionTarget ?? 'branch_ready'
+  const archiveOnly =
+    (target === 'branch_ready' && ticketStatus === 'DONE') ||
+    (target === 'pr_ready' && ticketStatus === 'PR_READY') ||
+    (target === 'merged' && ticketStatus === 'MERGED')
+  if (archiveOnly) {
+    return { canRetry: true, blockReason: null }
+  }
+  if (node.has_bound_pr === true) {
+    return { canRetry: false, blockReason: '已绑定 PR，请前往三栏工作台核对远端状态' }
+  }
+  if (ticketStatus !== 'READY' && ticketStatus !== 'PAUSED') {
+    return {
+      canRetry: false,
+      blockReason: `Ticket 当前为「${humanStatusLabel(ticketStatus || 'FAILED')}」，不可就地重试`,
+    }
+  }
+  if (
+    typeof node.ticket_attempts === 'number' &&
+    typeof node.ticket_max_attempts === 'number' &&
+    node.ticket_attempts >= node.ticket_max_attempts
+  ) {
+    return { canRetry: false, blockReason: '尝试预算已耗尽' }
+  }
+  return { canRetry: true, blockReason: null }
+}
+
+export function evaluateWorkflowRetry(
+  workflow: WorkflowRecord | null | undefined,
+  nodes: readonly WorkflowNodeSummary[],
+): NodeRetryEligibility {
+  if (workflow?.status !== 'PAUSED') {
+    return { canRetry: false, blockReason: null }
+  }
+  if ((workflow.current_graph_version ?? 0) === 0) {
+    return { canRetry: true, blockReason: null }
+  }
+  const failedNodes = nodes.filter((n) => n.status === 'FAILED')
+  if (failedNodes.length === 0) {
+    return { canRetry: false, blockReason: '暂无失败节点可重试' }
+  }
+  const evaluations = failedNodes.map((n) =>
+    evaluateWorkflowNodeRetry(n, workflow.status, workflow.completion_target),
+  )
+  if (evaluations.some((ev) => ev.canRetry)) {
+    return { canRetry: true, blockReason: null }
+  }
+  return {
+    canRetry: false,
+    blockReason:
+      evaluations.find((ev) => ev.blockReason)?.blockReason ?? '失败节点当前不可自动重试',
+  }
+}
+
 export function dependencyLabels(
   deps: readonly string[] | undefined,
   nodes: readonly WorkflowNodeSummary[],

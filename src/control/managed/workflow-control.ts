@@ -137,9 +137,11 @@ export async function cancelManagedWorkflow(
       const cancelledTaskIds: string[] = []
       const blockedOutboxIds: string[] = []
       for (const task of tasks.rows) {
-        const boundary = await blockPendingActionsInTx(c, task.id, reason.trim(), now)
+        const boundary = await blockPendingActionsInTx(c, task.id, reason.trim(), now, {
+          skipStatuses: ['DONE', 'FAILED', 'CANCELLED', 'MERGED'],
+        })
         blockedOutboxIds.push(...boundary.blockedOutboxIds)
-        if (['DONE', 'FAILED', 'CANCELLED'].includes(task.status)) continue
+        if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(task.status)) continue
         await c.query(
           `UPDATE managed_ticket_task SET status='CANCELLED',
              control_generation=control_generation+1,lease_token=NULL,lease_until=NULL,

@@ -70,6 +70,18 @@ describe('unlockRepo', () => {
     expect(unlockRepo('r1', { root, force: true }).status).toBe('absent')
   })
 
+  it('expectedPid 不匹配时 --force 拒绝删除锁目录，匹配时正常清理', () => {
+    const lock = hold('r-pid')
+    const mismatch = unlockRepo('r-pid', { root, force: true, expectedPid: 999 })
+    expect(mismatch).toMatchObject({ status: 'failed' })
+    if (mismatch.status === 'failed') expect(mismatch.reason).toContain('pid=123')
+    expect(existsSync(lock)).toBe(true)
+
+    const matched = unlockRepo('r-pid', { root, force: true, expectedPid: 123 })
+    expect(matched.status).toBe('unlocked')
+    expect(existsSync(lock)).toBe(false)
+  })
+
   it.each(['../evil', 'a/b', 'a\\b', '..', '', 'a b', '.'])(
     '非法 repoId %j → invalid，不触碰文件系统',
     (repoId) => {
@@ -110,7 +122,7 @@ describe('unlockMain', () => {
       })
       expect(process.exitCode).toBe(1)
       expect(errors.join('\n')).toContain('已退出')
-      expect(errors.join('\n')).toContain('--force 安全清理残留锁')
+      expect(errors.join('\n')).toContain('--force --pid 4242')
 
       errors.length = 0
       unlockMain(['r-local'], {

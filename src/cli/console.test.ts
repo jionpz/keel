@@ -23,6 +23,7 @@ import {
 } from './console.js'
 import { type AuthOptions, SESSION_COOKIE } from './console-auth.js'
 import { CONSOLE_TOKEN_PLACEHOLDER } from './console-page.js'
+import { resolveGitHubPrGateways } from './pr-gateways.js'
 
 const TASK_ID = '1d891a16-be91-4763-8333-38edd182a824'
 const DECISION_ID = '2e991a16-be91-4763-8333-38edd182a824'
@@ -701,5 +702,145 @@ describe('keel console 读写 API', () => {
         `workflowRetry ${TASK_ID} n-1`,
       ])
     })
+
+    // 鉴权与四道写校验矩阵覆盖 reconcile-pr / reobserve-checks / workflows/:id/retry
+    const writeEndpoints = [
+      `/api/tickets/${TASK_ID}/reconcile-pr`,
+      `/api/tickets/${TASK_ID}/reobserve-checks`,
+      `/api/workflows/${TASK_ID}/retry`,
+    ]
+    await withServer(
+      { query: fakeQuery({}), act },
+      async (_base, api) => {
+        for (const path of writeEndpoints) {
+          expect(
+            (
+              await api(path, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', 'x-keel-console': TOKEN },
+                body: '{}',
+              })
+            ).status,
+          ).toBe(401)
+        }
+      },
+      { anonymous: true },
+    )
+    await withServer({ query: fakeQuery({}), act }, async (_base, api) => {
+      for (const path of writeEndpoints) {
+        expect(
+          (
+            await api(path, {
+              method: 'POST',
+              headers: {
+                host: 'evil.example.com',
+                'content-type': 'application/json',
+                'x-keel-console': TOKEN,
+              },
+              body: '{}',
+            })
+          ).status,
+        ).toBe(403)
+        expect(
+          (
+            await api(path, {
+              method: 'POST',
+              headers: {
+                origin: 'https://evil.example.com',
+                'content-type': 'application/json',
+                'x-keel-console': TOKEN,
+              },
+              body: '{}',
+            })
+          ).status,
+        ).toBe(403)
+        expect(
+          (
+            await api(path, {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json-patch+json',
+                'x-keel-console': TOKEN,
+              },
+              body: '{}',
+            })
+          ).status,
+        ).toBe(415)
+        expect(
+          (
+            await api(path, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: '{}',
+            })
+          ).status,
+        ).toBe(403)
+      }
+    })
+  })
+
+  it('reobserve-checks 校验目标 ID / head_sha 参数格式并转发匹配参数', async () => {
+    const received: unknown[] = []
+    const act: ConsoleActions = {
+      ...fakeActions().act,
+      async reobserveChecks(ticketTaskId, targetInput) {
+        received.push({ ticketTaskId, targetInput })
+        if (targetInput?.targetId && targetInput.targetId !== DECISION_ID) {
+          return { status: 409, body: { ok: false, kind: 'CONFLICT', error: '目标已过期' } }
+        }
+        return { status: 200, body: { ok: true, status: 'CHECKING' } }
+      },
+    }
+    await withServer({ query: fakeQuery({}), act }, async (_base, api) => {
+      const post = (body: unknown) =>
+        api(`/api/tickets/${TASK_ID}/reobserve-checks`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-keel-console': TOKEN },
+          body: JSON.stringify(body),
+        })
+      expect((await post({ target_id: 'bad-id' })).status).toBe(400)
+      expect((await post({ head_sha: 'short' })).status).toBe(400)
+      const stale = await post({
+        target_id: '99999999-9999-4999-8999-999999999999',
+        head_sha: 'a'.repeat(40),
+      })
+      expect(stale.status).toBe(409)
+      const okRes = await post({ target_id: DECISION_ID, head_sha: 'b'.repeat(40) })
+      expect(okRes.status).toBe(200)
+      expect(received).toContainEqual({
+        ticketTaskId: TASK_ID,
+        targetInput: { targetId: DECISION_ID, headSha: 'b'.repeat(40) },
+      })
+    })
+  })
+
+  it('resolveGitHubPrGateways 依次回退 KEEL_GITHUB_TOKEN > GITHUB_TOKEN > gh auth token，无凭据返回空对象', async () => {
+    const fromEnvKeel = await resolveGitHubPrGateways('https://github.com/jionpz/keel.git', {
+      env: { KEEL_GITHUB_TOKEN: 'tok-keel', GITHUB_TOKEN: 'tok-gh' },
+    })
+    expect(fromEnvKeel.pullRequestStates).toBeDefined()
+    expect(fromEnvKeel.mergeGateway).toBeDefined()
+
+    const fromEnvGh = await resolveGitHubPrGateways('https://github.com/jionpz/keel.git', {
+      env: { GITHUB_TOKEN: 'tok-gh' },
+    })
+    expect(fromEnvGh.pullRequestStates).toBeDefined()
+
+    const hosts: string[] = []
+    const fromCli = await resolveGitHubPrGateways('https://github.enterprise.local/acme/repo.git', {
+      env: {},
+      resolveToken: async (host) => {
+        hosts.push(host)
+        return 'tok-cli'
+      },
+    })
+    expect(hosts).toEqual(['github.enterprise.local'])
+    expect(fromCli.pullRequestStates).toBeDefined()
+
+    const empty = await resolveGitHubPrGateways('https://github.com/jionpz/keel.git', {
+      env: {},
+      resolveToken: async () => '   ',
+    })
+    expect(empty).toEqual({})
   })
 })

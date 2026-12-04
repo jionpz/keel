@@ -194,14 +194,28 @@ export function groupTimelineByStage(
         }
       }
 
-      const last = terminalOf(stageEntries)
+      const sortedAttempts = [...attempts].sort((a, b) => a - b)
+      const latestAttemptNum = sortedAttempts.at(-1) ?? null
+      let entriesForTone = stageEntries
+      if (latestAttemptNum !== null) {
+        let curAttempt: number | null = null
+        const latestSlice: TimelineEntry[] = []
+        for (const entry of stageEntries) {
+          const explicit = numeric(entry.payload?.attempt)
+          if (explicit !== null) curAttempt = explicit
+          const attempt = explicit ?? curAttempt
+          if (attempt === latestAttemptNum) latestSlice.push(entry)
+        }
+        if (latestSlice.length > 0) entriesForTone = latestSlice
+      }
+
+      const last = terminalOf(entriesForTone)
       const latest = stageEntries[stageEntries.length - 1] ?? null
-      const tone = stageTone(last, stageEntries, stepStatusByStage.get(stage))
+      const tone = stageTone(last, entriesForTone, stepStatusByStage.get(stage))
       const findingsCount = stageEntries.reduce(
         (count, entry) => count + (entry.findings?.length ?? 0),
         0,
       )
-      const sortedAttempts = [...attempts].sort((a, b) => a - b)
       let receipt: StageReceipt | null = null
       for (const entry of stageEntries) {
         if (entry.stageReceipt) receipt = entry.stageReceipt

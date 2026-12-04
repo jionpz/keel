@@ -22,13 +22,18 @@ function timestamp(value: string): number | null {
 
 /**
  * 控制面覆盖先锁 outbox，再锁 task，和 gateway 的 outbox -> permit/task 顺序一致。
- * 尚未开始的动作变 BLOCKED；已经 EXECUTING 的只记录外部边界，不谎报撤销。
+ * 持锁后先按需要复核 task.status，再决定是否阻塞动作；尚未开始的动作变 BLOCKED；
+ * 已经 EXECUTING 的只记录外部边界，不谎报撤销。
  */
 export async function blockPendingActionsInTx(
   c: PoolClient,
   taskId: string,
   reason: string,
   now: string,
+  opts?: {
+    readonly rejectStatuses?: readonly string[]
+    readonly skipStatuses?: readonly string[]
+  },
 ): Promise<ManagedActionControlBoundary> {
   const rows = await c.query<{
     id: string
@@ -43,8 +48,18 @@ export async function blockPendingActionsInTx(
      FOR UPDATE OF o`,
     [taskId],
   )
-  const task = await c.query('SELECT id FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [taskId])
-  if (task.rowCount !== 1) throw makeError('NOT_FOUND', '找不到 managed ticket task')
+  const task = await c.query<{ id: string; status: string }>(
+    'SELECT id,status FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+    [taskId],
+  )
+  const lockedTask = task.rows[0]
+  if (lockedTask === undefined) throw makeError('NOT_FOUND', '找不到 managed ticket task')
+  if (opts?.rejectStatuses?.includes(lockedTask.status)) {
+    throw makeError('CONFLICT', `ticket task 当前是 ${lockedTask.status}，不能人工控制`)
+  }
+  if (opts?.skipStatuses?.includes(lockedTask.status)) {
+    return { blockedOutboxIds: [], executingOutboxIds: [] }
+  }
   const blockedOutboxIds: string[] = []
   const executingOutboxIds: string[] = []
   for (const row of rows.rows) {
@@ -108,7 +123,17 @@ async function controlTicket(
     if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(preflight.status))
       return err(makeError('CONFLICT', `ticket task 当前是 ${preflight.status}，不能人工控制`))
 
-    const boundary = await blockPendingActionsInTx(c, taskId, reason, now)
+    let boundary: ManagedActionControlBoundary
+    try {
+      boundary = await blockPendingActionsInTx(c, taskId, reason, now, {
+        rejectStatuses: ['DONE', 'FAILED', 'CANCELLED', 'MERGED'],
+      })
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'kind' in error && 'detail' in error) {
+        return err(error as ReturnType<typeof makeError>)
+      }
+      throw error
+    }
     const locked = await c.query<{ control_generation: string | number }>(
       'SELECT control_generation FROM managed_ticket_task WHERE id=$1',
       [taskId],

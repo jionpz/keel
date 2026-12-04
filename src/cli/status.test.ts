@@ -109,10 +109,53 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
       await statusMain(['--json'], {
         detectOriginUrl: () => null,
       })
-      const parsed = JSON.parse(lines.join('\n')) as {
-        repo: { id: string; remote_url: string }
+      const allSingle = JSON.parse(lines.join('\n')) as {
+        repos: { repo: { id: string; remote_url: string } }[]
       }
-      expect(parsed.repo.id).toBe(repoId)
+      expect(allSingle.repos).toHaveLength(1)
+      expect(allSingle.repos[0]?.repo.id).toBe(repoId)
+
+      lines.length = 0
+      await statusMain(['--json'], {
+        detectOriginUrl: () => 'https://github.com/acme/cwd-detected.git',
+      })
+      const cwdMatched = JSON.parse(lines.join('\n')) as {
+        repos: { repo: { id: string; remote_url: string } }[]
+      }
+      expect(cwdMatched.repos).toHaveLength(1)
+      expect(cwdMatched.repos[0]?.repo.id).toBe(repoId)
+
+      // 注册第二个仓库 + 验证 --json 无 --repo 始终统一返回 { repos: [...] } 形态
+      const repoId2 = randomUUID()
+      await asOwner(async (c) => {
+        await c.query(
+          `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label)
+           VALUES ($1, 'github', 'https://github.com/acme/second-repo.git', 'main', 'managed', 'keel')`,
+          [repoId2],
+        )
+      })
+      lines.length = 0
+      await statusMain(['--json'], {
+        detectOriginUrl: () => null,
+      })
+      const multi = JSON.parse(lines.join('\n')) as {
+        repos: { repo: { id: string } }[]
+      }
+      expect(multi.repos.map((entry) => entry.repo.id).sort()).toEqual([repoId, repoId2].sort())
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('0 仓库时省略 --repo --json 也返回空 { repos: [] }', async () => {
+    const lines: string[] = []
+    const spy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(' '))
+    })
+    try {
+      await statusMain(['--json'], { detectOriginUrl: () => null })
+      const empty = JSON.parse(lines.join('\n')) as { repos: unknown[] }
+      expect(empty).toEqual({ repos: [] })
     } finally {
       spy.mockRestore()
     }

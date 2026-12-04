@@ -611,8 +611,8 @@ export function describeTimelineEvent(
     const commit = commitFact('提交', payload.commit ?? handoff?.commit)
     if (commit) facts.push(commit)
     facts.push({ label: '交付目标', value: completionTargetLabel(payload.completionTarget) })
-    if (intentKind) {
-      facts.push({ label: 'PR 动作', value: `${actionKindLabel(intentKind)}（已提交受控网关）` })
+    if (intentKind && payload.completionTarget !== 'branch_ready') {
+      facts.push({ label: 'PR 动作', value: `${actionKindLabel(intentKind)}（已入队受控网关）` })
     }
     return {
       ...base,

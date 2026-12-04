@@ -20,6 +20,7 @@ import { TopBar } from './components/TopBar.js'
 import { WorkflowView } from './components/WorkflowView.js'
 import type {
   ConsoleMeta,
+  RepoQueueIntakeItem,
   RepoQueueStatusResponse,
   RepoRecord,
   StatsResponse,
@@ -66,6 +67,76 @@ type LoadedWorkspaceDetail =
 interface LoadedWorkflowGraphDetail {
   readonly workflowId: string
   readonly data: WorkflowDetailResponse
+}
+
+function normalizeQueueIntakeList(raw: unknown): RepoQueueIntakeItem[] {
+  if (!Array.isArray(raw)) return []
+  const items: RepoQueueIntakeItem[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue
+    const rec = entry as Record<string, unknown>
+    const issueNum =
+      typeof rec.issue_number === 'number' ? rec.issue_number : Number(rec.issue_number)
+    if (!Number.isFinite(issueNum)) continue
+    const status =
+      rec.status === 'queued_capacity' ||
+      rec.status === 'blocked_dependency' ||
+      rec.status === 'filtered_out'
+        ? rec.status
+        : 'filtered_out'
+    items.push({
+      issue_number: issueNum,
+      issue_title: typeof rec.issue_title === 'string' ? rec.issue_title : '',
+      status,
+      reason: typeof rec.reason === 'string' ? rec.reason : '',
+      blocker_numbers: Array.isArray(rec.blocker_numbers)
+        ? rec.blocker_numbers.filter(
+            (n): n is number => typeof n === 'number' && Number.isFinite(n),
+          )
+        : [],
+      active_count:
+        typeof rec.active_count === 'number' && Number.isFinite(rec.active_count)
+          ? rec.active_count
+          : null,
+      concurrency_limit:
+        typeof rec.concurrency_limit === 'number' && Number.isFinite(rec.concurrency_limit)
+          ? rec.concurrency_limit
+          : null,
+      comment_id:
+        typeof rec.comment_id === 'number' && Number.isFinite(rec.comment_id)
+          ? rec.comment_id
+          : null,
+      first_seen_at: typeof rec.first_seen_at === 'string' ? rec.first_seen_at : '',
+      updated_at: typeof rec.updated_at === 'string' ? rec.updated_at : '',
+    })
+  }
+  return items
+}
+
+function normalizeQueueStatusResponse(raw: unknown): RepoQueueStatusResponse | null {
+  if (!raw || typeof raw !== 'object') return null
+  const rec = raw as Record<string, unknown>
+  if (!Array.isArray(rec.queued_capacity)) return null
+  const queued = normalizeQueueIntakeList(rec.queued_capacity)
+  const blocked = normalizeQueueIntakeList(rec.blocked_dependency)
+  const filtered = normalizeQueueIntakeList(rec.filtered_out)
+  const rawCounts =
+    rec.counts && typeof rec.counts === 'object' ? (rec.counts as Record<string, unknown>) : {}
+  const numOr = (val: unknown, fallback: number) =>
+    typeof val === 'number' && Number.isFinite(val) ? val : fallback
+  return {
+    ...(typeof rec.ok === 'boolean' ? { ok: rec.ok } : {}),
+    counts: {
+      running: numOr(rawCounts.running, 0),
+      waiting_human: numOr(rawCounts.waiting_human, 0),
+      queued_capacity: numOr(rawCounts.queued_capacity, queued.length),
+      blocked_dependency: numOr(rawCounts.blocked_dependency, blocked.length),
+      filtered_out: numOr(rawCounts.filtered_out, filtered.length),
+    },
+    queued_capacity: queued,
+    blocked_dependency: blocked,
+    filtered_out: filtered,
+  }
 }
 
 const DEFAULT_PANE_WIDTHS: PaneWidths = { left: 264, right: 364 }
@@ -226,7 +297,8 @@ export function App() {
   const graphSeqByIdRef = useRef<Map<string, number>>(new Map())
   const activeItemKeyRef = useRef<string | null>(null)
   const activeRepoIdRef = useRef<string | null>(null)
-  const inFlightQueueRepoRef = useRef<string | null>(null)
+  const inFlightQueueReposRef = useRef<Set<string>>(new Set())
+  const queueSeqByRepoRef = useRef<Map<string, number>>(new Map())
   const selectedWorkflowIdRef = useRef<string | null>(selectedWorkflowId)
   selectedWorkflowIdRef.current = selectedWorkflowId
   const lastItemByRepoRef = useRef<Map<string, string>>(new Map())
@@ -598,21 +670,24 @@ export function App() {
       setQueueStatus(null)
       return
     }
-    if (silent && inFlightQueueRepoRef.current === repoId) return
-    inFlightQueueRepoRef.current = repoId
+    if (silent && inFlightQueueReposRef.current.has(repoId)) return
+    const nextSeq = (queueSeqByRepoRef.current.get(repoId) ?? 0) + 1
+    queueSeqByRepoRef.current.set(repoId, nextSeq)
+    inFlightQueueReposRef.current.add(repoId)
     try {
-      const data = await fetchJSON<RepoQueueStatusResponse>(
-        `/api/repos/${encodeURIComponent(repoId)}/queue-status`,
-      )
-      if (activeRepoIdRef.current !== repoId) return
-      if (data && typeof data === 'object' && Array.isArray(data.queued_capacity)) {
+      const raw = await fetchJSON<unknown>(`/api/repos/${encodeURIComponent(repoId)}/queue-status`)
+      if (activeRepoIdRef.current !== repoId || queueSeqByRepoRef.current.get(repoId) !== nextSeq) {
+        return
+      }
+      const data = normalizeQueueStatusResponse(raw)
+      if (data) {
         setQueueStatus({ repoId, data })
       }
     } catch {
       // 队列可见性属于补充信息；接口不可用时静默降级，不打断工作台主流程
     } finally {
-      if (inFlightQueueRepoRef.current === repoId) {
-        inFlightQueueRepoRef.current = null
+      if (queueSeqByRepoRef.current.get(repoId) === nextSeq) {
+        inFlightQueueReposRef.current.delete(repoId)
       }
     }
   }, [])
@@ -989,9 +1064,9 @@ export function App() {
             error={workflowsError || activeWorkflowGraphError}
             onSelectWorkflow={(id) => setSelectedWorkflowId(id)}
             onOpenTicket={(tid) => handleJumpToTaskId(tid)}
-            onActionSuccess={() => {
+            onActionSuccess={(wfId) => {
               void loadRecords(false)
-              void loadWorkflowGraphDetail(selectedWorkflowId, false)
+              void loadWorkflowGraphDetail(wfId, false)
             }}
           />
         )}

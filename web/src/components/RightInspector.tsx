@@ -64,6 +64,14 @@ function tailSegment(pathText: string): string {
   return `…/${parts.slice(-2).join('/')}`
 }
 
+function resolveDefaultGateOption(currentGate: WorkspaceDetailModel['inspector']['gate']): string {
+  if (!currentGate || currentGate.options.length === 0) return ''
+  if (currentGate.kind === 'managed_pr_decision' && !currentGate.suggestedOptionId) {
+    return ''
+  }
+  return currentGate.suggestedOptionId ?? currentGate.options[0]?.id ?? ''
+}
+
 export function RightInspector({
   itemId,
   model,
@@ -72,8 +80,8 @@ export function RightInspector({
 }: RightInspectorProps) {
   const { inspector } = model
   const [tab, setTab] = useState<'summary' | 'dialogue' | 'diff'>('summary')
-  const [selectedOption, setSelectedOption] = useState<string>(
-    () => inspector.gate?.suggestedOptionId ?? inspector.gate?.options[0]?.id ?? '',
+  const [selectedOption, setSelectedOption] = useState<string>(() =>
+    resolveDefaultGateOption(inspector.gate),
   )
   const [note, setNote] = useState('')
   const [pendingAction, setPendingAction] = useState<PendingAction>(null)
@@ -83,6 +91,7 @@ export function RightInspector({
     area?: 'top' | 'gate'
   } | null>(null)
   const [showOverride, setShowOverride] = useState(false)
+  const [pauseConfirmOpen, setPauseConfirmOpen] = useState(false)
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false)
   const noteInputRef = useRef<TextAreaRef | null>(null)
   const { copiedKey, failedKey, copy } = useCopyFeedback()
@@ -95,8 +104,14 @@ export function RightInspector({
   // 当同一工作项下 gate 选项变化时，同步有效选中项但不清空用户正在输入的备注
   useEffect(() => {
     if (!gate || gate.options.length === 0) return
+    if (gate.kind === 'managed_pr_decision' && !gate.suggestedOptionId) {
+      if (selectedOption && !gate.options.some((opt) => opt.id === selectedOption)) {
+        setSelectedOption('')
+      }
+      return
+    }
     if (!gate.options.some((opt) => opt.id === selectedOption)) {
-      setSelectedOption(gate.suggestedOptionId ?? gate.options[0]?.id ?? '')
+      setSelectedOption(resolveDefaultGateOption(gate))
     }
   }, [gate, selectedOption])
 
@@ -124,19 +139,31 @@ export function RightInspector({
           ok?: boolean
           error?: string
           reason?: string | null
-          pullRequest?: { number?: number; state?: string; disposition?: string }
+          pullRequest?: {
+            number?: number
+            state?: string
+            disposition?: 'OPEN' | 'MERGED' | 'CLOSED_UNMERGED'
+          }
+          missingCheckEvidence?: boolean
         }>(`/api/tickets/${encodeURIComponent(action.targetId)}/reconcile-pr`, {})
         const prNum = res.pullRequest?.number ? `PR #${res.pullRequest.number}` : '关联 PR'
+        const disp = res.pullRequest?.disposition
         const summary =
-          res.reason === 'PR_CLOSED_UNMERGED'
-            ? `${prNum} 已关闭且未合并，可触发重驱动或取消工作项。`
-            : res.reason === 'PR_MERGED_EVIDENCE_MISSING'
-              ? `${prNum} 在远端已合并，但缺少已接纳的检查证据。`
-              : `${prNum} 远端状态正常（${res.pullRequest?.state ?? 'open'}），已同步对账结果。`
+          disp === 'CLOSED_UNMERGED' || res.reason === 'PR_CLOSED_UNMERGED'
+            ? `${prNum} 已关闭且未合并，可取消工作项或触发返工重推。`
+            : disp === 'MERGED' &&
+                (res.missingCheckEvidence || res.reason === 'PR_MERGED_EVIDENCE_MISSING')
+              ? `${prNum} 在远端已合并，但缺少已接纳的检查证据，请核查后收口。`
+              : disp === 'MERGED'
+                ? `${prNum} 在远端已合并，已同步收口状态。`
+                : `${prNum} 在远端仍处于开启状态（open），已同步最新状态。`
         setActionMsg({ kind: 'success', text: summary })
       } else if (action.kind === 'reobserve_checks') {
-        await postAction(`/api/tickets/${encodeURIComponent(action.targetId)}/reobserve-checks`, {})
-        setActionMsg({ kind: 'success', text: '已重新发起 CI 检查，正在同步最新状态…' })
+        await postAction(`/api/tickets/${encodeURIComponent(action.targetId)}/reobserve-checks`, {
+          ...(action.checkTargetId ? { target_id: action.checkTargetId } : {}),
+          ...(action.headSha ? { head_sha: action.headSha } : {}),
+        })
+        setActionMsg({ kind: 'success', text: '已开始重新读取当前提交的检查结果，正在同步…' })
       } else if (action.kind === 'retry_workflow') {
         await postAction(`/api/workflows/${encodeURIComponent(action.targetId)}/retry`, {})
         setActionMsg({ kind: 'success', text: '已重新调度工作流，正在同步最新状态…' })
@@ -303,19 +330,48 @@ export function RightInspector({
       >
         <h2 className="keel-right-title">{inspector.headerTitle}</h2>
         <Space size={6}>
-          {inspector.canPause && (
-            <Tooltip title="暂停执行">
-              <Button
-                size="small"
-                icon={<PauseCircleOutlined />}
-                loading={pendingAction === 'pause'}
-                onClick={() => void handleControl('pause')}
-                disabled={busy}
+          {inspector.canPause &&
+            (model.prs.length > 0 ? (
+              <Popconfirm
+                open={pauseConfirmOpen}
+                onOpenChange={setPauseConfirmOpen}
+                title="确认暂停已绑定 PR 的任务？"
+                description="该任务已关联 PR，暂停后无法直接「恢复」，只能通过远端 PR 对账重新接续。"
+                okText="确认暂停"
+                cancelText="先不暂停"
+                placement="bottomRight"
+                onConfirm={() => {
+                  setPauseConfirmOpen(false)
+                  void handleControl('pause')
+                }}
               >
-                暂停
-              </Button>
-            </Tooltip>
-          )}
+                <Tooltip
+                  title="暂停执行（已绑定 PR 需二次确认）"
+                  {...(pauseConfirmOpen ? { open: false } : {})}
+                >
+                  <Button
+                    size="small"
+                    icon={<PauseCircleOutlined />}
+                    loading={pendingAction === 'pause'}
+                    disabled={busy}
+                  >
+                    暂停
+                  </Button>
+                </Tooltip>
+              </Popconfirm>
+            ) : (
+              <Tooltip title="暂停执行">
+                <Button
+                  size="small"
+                  icon={<PauseCircleOutlined />}
+                  loading={pendingAction === 'pause'}
+                  onClick={() => void handleControl('pause')}
+                  disabled={busy}
+                >
+                  暂停
+                </Button>
+              </Tooltip>
+            ))}
           {inspector.canResume && (
             <Tooltip title="恢复执行">
               <Button

@@ -22,6 +22,8 @@ import { parseWorkflowRequest, workflowDisplayTitle } from '../utils/workflowReq
 import {
   completionTargetLabel,
   dependencyLabels,
+  evaluateWorkflowNodeRetry,
+  evaluateWorkflowRetry,
   nodeStageReceipt,
   summarizeEvidenceByNode,
   workflowIssueRef,
@@ -40,7 +42,7 @@ interface WorkflowViewProps {
   readonly error: string
   readonly onSelectWorkflow: (id: string) => void
   readonly onOpenTicket: (ticketTaskId: string) => void
-  readonly onActionSuccess?: () => void
+  readonly onActionSuccess?: (workflowId: string) => void
 }
 
 function nodeRef(node: {
@@ -91,8 +93,12 @@ export function WorkflowView({
   onOpenTicket,
   onActionSuccess,
 }: WorkflowViewProps) {
-  const [retryingKey, setRetryingKey] = useState<string | null>(null)
+  const [retryingState, setRetryingState] = useState<{
+    workflowId: string
+    key: string
+  } | null>(null)
   const [retryFeedback, setRetryFeedback] = useState<{
+    workflowId: string
     kind: 'success' | 'error'
     text: string
   } | null>(null)
@@ -102,31 +108,34 @@ export function WorkflowView({
   const evidence = detail?.evidence ?? []
   const evidenceSummary = summarizeEvidenceByNode(evidence, nodes)
 
-  const canRetryWorkflow =
-    wf !== undefined &&
-    wf.status === 'PAUSED' &&
-    ((wf.current_graph_version ?? 0) === 0 || nodes.some((n) => n.status === 'FAILED'))
+  const workflowRetry = evaluateWorkflowRetry(wf, nodes)
+  const activeRetryingKey = wf && retryingState?.workflowId === wf.id ? retryingState.key : null
+  const activeRetryFeedback = wf && retryFeedback?.workflowId === wf.id ? retryFeedback : null
 
   const handleRetry = async (workflowId: string, nodeKey?: string) => {
     const key = nodeKey ? `node:${nodeKey}` : 'workflow'
-    setRetryingKey(key)
-    setRetryFeedback(null)
+    setRetryingState({ workflowId, key })
+    setRetryFeedback((prev) => (prev?.workflowId === workflowId ? null : prev))
     try {
       await postAction(`/api/workflows/${encodeURIComponent(workflowId)}/retry`, {
         ...(nodeKey ? { node_key: nodeKey } : {}),
       })
       setRetryFeedback({
+        workflowId,
         kind: 'success',
         text: nodeKey ? `节点 ${nodeKey} 已加入重试队列` : '工作流已重新调度',
       })
-      onActionSuccess?.()
+      onActionSuccess?.(workflowId)
     } catch (err) {
       setRetryFeedback({
+        workflowId,
         kind: 'error',
         text: err instanceof Error ? err.message : '重试失败',
       })
     } finally {
-      setRetryingKey(null)
+      setRetryingState((prev) =>
+        prev?.workflowId === workflowId && prev.key === key ? null : prev,
+      )
     }
   }
 
@@ -171,13 +180,13 @@ export function WorkflowView({
         </div>
 
         {error && <Alert type="error" showIcon title={error} />}
-        {retryFeedback && (
+        {activeRetryFeedback && (
           <Alert
-            type={retryFeedback.kind}
+            type={activeRetryFeedback.kind}
             showIcon
             closable
             onClose={() => setRetryFeedback(null)}
-            title={retryFeedback.text}
+            title={activeRetryFeedback.text}
           />
         )}
 
@@ -208,18 +217,22 @@ export function WorkflowView({
               }
               extra={
                 <Space size={8}>
-                  {canRetryWorkflow && (
+                  {workflowRetry.canRetry ? (
                     <Button
                       size="small"
                       type="primary"
                       icon={<ReloadOutlined />}
-                      loading={retryingKey === 'workflow'}
-                      disabled={retryingKey !== null}
+                      loading={activeRetryingKey === 'workflow'}
+                      disabled={activeRetryingKey !== null}
                       onClick={() => void handleRetry(wf.id)}
                     >
                       重试工作流
                     </Button>
-                  )}
+                  ) : wf.status === 'PAUSED' && workflowRetry.blockReason ? (
+                    <span style={{ color: 'var(--keel-ink-3)', fontSize: 12 }}>
+                      {workflowRetry.blockReason}
+                    </span>
+                  ) : null}
                   <Tag color={antdTagColor(statusToneOf(wf.status))}>
                     {humanStatusLabel(wf.status, meta)}
                   </Tag>
@@ -339,41 +352,56 @@ export function WorkflowView({
                   {
                     title: '操作',
                     key: 'action',
-                    render: (_v, r) => (
-                      <Space size={4}>
-                        {r.status === 'FAILED' && wf.status === 'PAUSED' && r.node_key ? (
-                          <Button
-                            size="small"
-                            type="primary"
-                            ghost
-                            loading={retryingKey === `node:${r.node_key}`}
-                            disabled={retryingKey !== null}
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              if (r.node_key) void handleRetry(wf.id, r.node_key)
-                            }}
-                          >
-                            重试节点
-                          </Button>
-                        ) : null}
-                        {r.ticket_task_id ? (
-                          <Button
-                            type="link"
-                            size="small"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              onOpenTicket(r.ticket_task_id ?? '')
-                            }}
-                          >
-                            打开三栏工作台
-                          </Button>
-                        ) : (
-                          <span style={{ color: 'var(--keel-ink-3)' }}>
-                            尚未物化 · 等待调度器创建 Ticket
-                          </span>
-                        )}
-                      </Space>
-                    ),
+                    render: (_v, r) => {
+                      const nodeRetry = evaluateWorkflowNodeRetry(
+                        r,
+                        wf.status,
+                        wf.completion_target,
+                      )
+                      return (
+                        <Space size={4}>
+                          {nodeRetry.canRetry && r.node_key ? (
+                            <Button
+                              size="small"
+                              type="primary"
+                              ghost
+                              loading={activeRetryingKey === `node:${r.node_key}`}
+                              disabled={activeRetryingKey !== null}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                if (r.node_key) void handleRetry(wf.id, r.node_key)
+                              }}
+                            >
+                              重试节点
+                            </Button>
+                          ) : r.status === 'FAILED' &&
+                            wf.status === 'PAUSED' &&
+                            nodeRetry.blockReason ? (
+                            <Tooltip title={nodeRetry.blockReason}>
+                              <span style={{ color: 'var(--keel-ink-3)', fontSize: 12 }}>
+                                不可自动重试
+                              </span>
+                            </Tooltip>
+                          ) : null}
+                          {r.ticket_task_id ? (
+                            <Button
+                              type="link"
+                              size="small"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onOpenTicket(r.ticket_task_id ?? '')
+                              }}
+                            >
+                              打开三栏工作台
+                            </Button>
+                          ) : (
+                            <span style={{ color: 'var(--keel-ink-3)' }}>
+                              尚未物化 · 等待调度器创建 Ticket
+                            </span>
+                          )}
+                        </Space>
+                      )
+                    },
                   },
                 ]}
               />

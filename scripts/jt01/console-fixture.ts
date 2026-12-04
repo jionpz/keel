@@ -289,7 +289,8 @@ async function seed(
 
     await c.query(
       `INSERT INTO managed_package (digest, body, created_at)
-       VALUES ($1, $2::jsonb, $3)`,
+       VALUES ($1, $2::jsonb, $3)
+       ON CONFLICT (digest) DO NOTHING`,
       [pkgDigest, JSON.stringify({ name: 'ux-fixture-pkg', version: '1.0.0' }), at(0)],
     )
 
@@ -564,10 +565,17 @@ async function seed(
           request_id: decisionReqId,
           request_revision: 1,
           input_digest: decisionInputDigest,
-          recommended_option_id: 'compat_dual',
-          confidence: 0.92,
+          recommendation: 'answer',
+          answer_option_id: 'compat_dual',
           rationale:
             '仓库近期客户端兼容策略优先选择平滑双写方案，后续再通过观测流量安全下线旧字段。',
+          claimed_evidence_grade: 'E2',
+          basis_refs: [],
+          observed_fact_refs: ['ticket:T-102', 'scope:src/api'],
+          assumptions: ['存量移动端版本仍在调用旧错误字段'],
+          alternatives: ['strict_rfc: 仅保留标准结构并推动客户端强制升级'],
+          unresolved_conflicts: [],
+          missing_authority: [],
         }),
         at(82),
       ],

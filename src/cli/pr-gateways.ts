@@ -1,15 +1,16 @@
 import { ok } from '../contracts/errors.js'
 import type { PullRequestMergeGateway } from '../contracts/git-provider.js'
 import type { PullRequestStateGateway } from '../contracts/pull-request-state.js'
+import { resolveGitHubToken, type TokenResolver } from '../fact/github-auth.js'
 import { GitHubProvider } from '../fact/github-provider.js'
+import { parseRemoteUrl } from '../fact/github-remote.js'
 
-/** 按环境变量构造真 GitHub PR 网关，同时对本地 file:// 仓库安全退避。 */
-export function githubPrGatewaysFromEnv(env: NodeJS.ProcessEnv = process.env): {
+export interface ResolvedPrGateways {
   readonly mergeGateway?: PullRequestMergeGateway
   readonly pullRequestStates?: PullRequestStateGateway
-} {
-  if ((env.GITHUB_TOKEN ?? '').trim() === '') return {}
-  const provider = new GitHubProvider()
+}
+
+function buildGitHubPrGateways(provider: GitHubProvider): ResolvedPrGateways {
   return {
     mergeGateway: {
       mergePullRequest: (input) => provider.mergePullRequest(input),
@@ -33,4 +34,32 @@ export function githubPrGatewaysFromEnv(env: NodeJS.ProcessEnv = process.env): {
           : provider.getPullRequest(input),
     },
   }
+}
+
+/** 按环境变量构造真 GitHub PR 网关（保留同步签名以兼容既有调用）。 */
+export function githubPrGatewaysFromEnv(env: NodeJS.ProcessEnv = process.env): ResolvedPrGateways {
+  const token = (env.KEEL_GITHUB_TOKEN ?? '').trim() || (env.GITHUB_TOKEN ?? '').trim()
+  if (token === '') return {}
+  return buildGitHubPrGateways(new GitHubProvider({ token }))
+}
+
+/** 按目标仓库 host 复用项目统一 GitHub 凭据解析链（KEEL_GITHUB_TOKEN > GITHUB_TOKEN > gh auth token）。 */
+export async function resolveGitHubPrGateways(
+  remoteUrl?: string | null,
+  opts: {
+    readonly env?: NodeJS.ProcessEnv
+    readonly resolveToken?: TokenResolver
+  } = {},
+): Promise<ResolvedPrGateways> {
+  const cleanUrl = (remoteUrl ?? '').trim()
+  if (cleanUrl.startsWith('file://')) {
+    return buildGitHubPrGateways(new GitHubProvider({ token: null }))
+  }
+  const parsed = cleanUrl !== '' ? parseRemoteUrl(cleanUrl) : undefined
+  const host = parsed?.ok ? parsed.value.host : 'github.com'
+  const token = opts.resolveToken
+    ? await opts.resolveToken(host)
+    : await resolveGitHubToken(host, opts.env === undefined ? {} : { env: opts.env })
+  if (token === undefined || token.trim() === '') return {}
+  return buildGitHubPrGateways(new GitHubProvider({ token: token.trim() }))
 }

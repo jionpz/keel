@@ -30,7 +30,7 @@
 写路径（全部要求会话登录 + `writeRejection` 四道校验）：
 
 - Managed Ticket：
-  - `POST /api/tickets/:id/decision`：转调 `answerManagedTicketDecision` / `overrideManagedTicketDecision`（遇到 `check.reobserve` 类别自动转调 `answerCheckReobservation`）；
+  - `POST /api/tickets/:id/decision`：转调 `answerManagedTicketDecision` / `overrideManagedTicketDecision`（遇到 `check_reobservation` 类别自动转调 `answerCheckReobservation`）；
   - `POST /api/tickets/:id/pr-decision`：转调 `resolveManagedPrDecision`（批准合并 / 退回返工 / 否决关闭 PR）；
   - `POST /api/tickets/:id/control`：转调 `pauseManagedTicket` / `resumeManagedTicket` / `cancelManagedTicket`；
   - `POST /api/tickets/:id/reconcile-pr`：转调只读远端 PR 状态对账（适用于已绑定 PR 且处于 `PAUSED` 的工作项）；
@@ -38,7 +38,7 @@
 - Managed Workflow：
   - `POST /api/workflows/:id/retry`：转调 `retryManagedWorkflow` 恢复暂停或含失败节点的工作流。
 
-四道写校验（`writeRejection`）：`Host` 回环、`Origin` 同源、`Content-Type: application/json`、`X-Keel-Console` 等于进程启动随机令牌。
+四道写校验（`writeRejection`）：`Host` 回环、`Origin` 若存在则必须同源回环（不带 `Origin` 的本机非浏览器 CLI 请求放行）、媒体类型严格为 `Content-Type: application/json`、`X-Keel-Console` 等于进程启动随机令牌。
 
 ## 三栏工作台与多视图结构
 

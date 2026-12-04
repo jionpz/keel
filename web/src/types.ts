@@ -58,6 +58,9 @@ export interface WorkflowNodeSummary {
   readonly ticket_task_id?: string | null
   readonly ticket_status?: string | null
   readonly ticket_completion_target?: string | null
+  readonly ticket_attempts?: number | null
+  readonly ticket_max_attempts?: number | null
+  readonly has_bound_pr?: boolean | null
   readonly current_stage?: string | null
   readonly ticket_error?: string | null
   readonly decision_status?: string | null

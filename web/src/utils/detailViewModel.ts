@@ -27,7 +27,7 @@ import {
 import type { TimelineCheck, TimelineFact, TimelineTechnicalField } from './timelineFacts.js'
 import { enrichTimelineDetails, mergeAttemptStarts } from './timelineFacts.js'
 import { parseWorkflowRequest, workflowDisplayTitle } from './workflowRequest.js'
-import { completionTargetLabel } from './workflowView.js'
+import { completionTargetLabel, evaluateWorkflowRetry } from './workflowView.js'
 
 export interface StepperNode {
   readonly key: string
@@ -289,6 +289,8 @@ export interface NextStepInlineAction {
   readonly kind: 'reconcile_pr' | 'reobserve_checks' | 'retry_workflow'
   readonly label: string
   readonly targetId: string
+  readonly checkTargetId?: string
+  readonly headSha?: string
 }
 
 export interface NextStepModel {
@@ -498,9 +500,22 @@ function latestCheckTarget(targets: readonly CheckTargetRecord[]): CheckTargetRe
   return best
 }
 
-function canReobserveCheckTarget(target: CheckTargetRecord | null): boolean {
+function canReobserveCheckTarget(
+  target: CheckTargetRecord | null,
+  decisions: readonly DecisionRequestRecord[] = [],
+): boolean {
   if (target?.status !== 'FAILED') return false
   if (target.reobserve_deadline_at) return false
+  // 若该次失败已经生成并结算过 check_reobservation 决策（例如选了「停止并保留失败状态」），不再显示必报 409 的按钮
+  const settledForTarget = decisions.some(
+    (d) =>
+      d.action_category === 'check_reobservation' &&
+      ['RESOLVED', 'SUPERSEDED', 'CANCELLED'].includes(d.status) &&
+      (Array.isArray(d.impact?.affected_resources)
+        ? d.impact.affected_resources.some((r) => r === `check-target:${target.id}`)
+        : true),
+  )
+  if (settledForTarget) return false
   if (target.failure_kind) {
     return target.failure_kind === 'CHECK_RED' || target.failure_kind === 'CHECK_TIMEOUT'
   }
@@ -1077,7 +1092,7 @@ export function buildTicketViewModel(
       linkLabel: prUrl ? '打开 PR' : null,
     }
   } else if (ticket.status === 'PR_CHECKS_FAILED') {
-    const canReobserve = canReobserveCheckTarget(latestCt)
+    const canReobserve = canReobserveCheckTarget(latestCt, decisions)
     nextStep = {
       kind: 'failed',
       title: 'CI 检查未通过',
@@ -1086,12 +1101,14 @@ export function buildTicketViewModel(
         '请查看 PR 失败检查详情后处理。',
       href: prUrl,
       linkLabel: prUrl ? '查看 PR' : null,
-      ...(canReobserve
+      ...(canReobserve && latestCt
         ? {
             inlineAction: {
               kind: 'reobserve_checks',
               label: '重新检查 CI',
               targetId: ticket.id,
+              checkTargetId: latestCt.id,
+              headSha: latestCt.head_sha,
             },
           }
         : {}),
@@ -1228,6 +1245,9 @@ export function buildTicketViewModel(
       }
     }
     if (activeDecision.action_category?.startsWith('merge_pr.') && prHeadSha !== null) {
+      const requireExplicitChoice =
+        activeDecision.action_category === 'merge_pr.redline' ||
+        activeDecision.action_category === 'merge_pr.elevated_review'
       gate = {
         kind: 'managed_pr_decision',
         requestId: activeDecision.id,
@@ -1235,7 +1255,7 @@ export function buildTicketViewModel(
         headSha: prHeadSha,
         prNumber,
         question: activeDecision.question,
-        suggestedOptionId: 'approve',
+        suggestedOptionId: requireExplicitChoice ? null : 'approve',
         options: [
           {
             id: 'approve',
@@ -1259,6 +1279,20 @@ export function buildTicketViewModel(
           `pnpm keel managed ticket-pr-decide ${ticket.id} --decision rework --head-sha ${prHeadSha} --feedback "<修改意见>"`,
         ],
       }
+    } else if (activeDecision.action_category === 'check_reobservation') {
+      const targetIdForCli = latestCt?.id ?? '<target-id>'
+      gate = {
+        kind: 'managed_decision',
+        requestId: activeDecision.id,
+        revision: activeDecision.revision,
+        question: activeDecision.question,
+        suggestedOptionId: activeDecision.suggested_option_id ?? null,
+        options: activeDecision.options ?? [],
+        tianwenNote,
+        cliCommands: [
+          `pnpm keel managed action-check-reobserve --target ${targetIdForCli} --request ${activeDecision.id} --revision ${activeDecision.revision} --option option-1`,
+        ],
+      }
     } else {
       gate = {
         kind: 'managed_decision',
@@ -1278,7 +1312,7 @@ export function buildTicketViewModel(
     ['OPEN', 'PROCESSING', 'RESOLVED'].includes(activeDecision.status) &&
     !isTerminal &&
     ticket.status !== 'MERGING' &&
-    activeDecision.action_category !== 'check.reobserve' &&
+    activeDecision.action_category !== 'check_reobservation' &&
     !activeDecision.action_category?.startsWith('merge_pr.')
   ) {
     gate = {
@@ -1428,23 +1462,25 @@ export function buildWorkflowFallbackViewModel(
     },
   ]
 
-  const timeline: TimelineEntry[] = nodes.map((n, idx) => ({
-    id: `wf-n-${n.id ?? idx}`,
-    timeIso: n.activity_at ?? n.updated_at ?? wf.updated_at ?? wf.created_at ?? '',
-    actorName: n.ticket_id ?? n.node_key ?? '节点',
-    actorKind: 'system',
-    tagLabel: '节点',
-    summary: `${n.ticket_title ?? n.node_key ?? ''}（${humanStatusLabel(n.ticket_status ?? n.status ?? 'PENDING', meta)}）`,
-    isToolEvent: false,
-    rawType: String(n.ticket_status ?? n.status ?? 'PENDING'),
-  }))
+  const timeline: TimelineEntry[] = nodes.map((n, idx) => {
+    const nodeTarget = n.ticket_completion_target ?? wf.completion_target ?? null
+    return {
+      id: `wf-n-${n.id ?? idx}`,
+      timeIso: n.activity_at ?? n.updated_at ?? wf.updated_at ?? wf.created_at ?? '',
+      actorName: n.ticket_id ?? n.node_key ?? '节点',
+      actorKind: 'system',
+      tagLabel: '节点',
+      summary: `${n.ticket_title ?? n.node_key ?? ''}（${humanStatusLabel(n.ticket_status ?? n.status ?? 'PENDING', meta, { completionTarget: nodeTarget })}）`,
+      isToolEvent: false,
+      rawType: String(n.ticket_status ?? n.status ?? 'PENDING'),
+    }
+  })
 
   const wfTone: StatusTone = statusToneOf(wf.status, {
     needsHuman: Number(wf.waiting_human ?? 0) > 0,
   })
-  const canRetryWorkflow =
-    wf.status === 'PAUSED' &&
-    ((wf.current_graph_version ?? 0) === 0 || nodes.some((n) => n.status === 'FAILED'))
+  const retryEligibility = evaluateWorkflowRetry(wf, nodes)
+  const canRetryWorkflow = retryEligibility.canRetry
 
   return {
     kind: 'workflow',

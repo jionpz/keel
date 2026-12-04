@@ -61,7 +61,7 @@ import {
   renderConsoleIndexHtml,
   resolveConsoleWebDir,
 } from './console-page.js'
-import { githubPrGatewaysFromEnv } from './pr-gateways.js'
+import { githubPrGatewaysFromEnv, resolveGitHubPrGateways } from './pr-gateways.js'
 
 const DEFAULT_PORT = 4321
 const DEFAULT_HOST = '127.0.0.1'
@@ -72,6 +72,8 @@ const URL_BASE = 'http://127.0.0.1'
 const WORKFLOW_NODE_SELECT = `
   SELECT n.*, t.status AS ticket_status, t.current_stage,
          t.completion_target AS ticket_completion_target,
+         t.attempts AS ticket_attempts, t.max_attempts AS ticket_max_attempts,
+         EXISTS (SELECT 1 FROM managed_check_target ct WHERE ct.task_id = t.id) AS has_bound_pr,
          t.last_error AS ticket_error, d.status AS decision_status,
          d.question AS decision_question,
          COALESCE(s.run_count, 0)::int AS run_count,
@@ -203,7 +205,7 @@ const STATS_DAYS_SQL = `
     WHERE started_at >= d.day AND started_at < d.day + interval '1 day'
   ) r ON true
   LEFT JOIN LATERAL (
-    SELECT count(*) FILTER (WHERE status = 'DONE') AS done,
+    SELECT count(*) FILTER (WHERE status IN ('DONE', 'MERGED')) AS done,
            count(*) FILTER (WHERE status IN ('FAILED', 'CANCELLED')) AS failed
     FROM managed_ticket_task
     WHERE updated_at >= d.day AND updated_at < d.day + interval '1 day'
@@ -218,7 +220,7 @@ const STATS_DAYS_SQL = `
 
 const STATS_TOTALS_SQL = `
   SELECT (SELECT count(*) FROM managed_ticket_task)::int AS tasks,
-         (SELECT count(*) FROM managed_ticket_task WHERE status = 'DONE')::int AS tasks_done,
+         (SELECT count(*) FROM managed_ticket_task WHERE status IN ('DONE', 'MERGED'))::int AS tasks_done,
          (SELECT count(*) FROM managed_ticket_stage)::int AS runs,
          (SELECT COALESCE(
             SUM(CASE WHEN usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$'
@@ -265,7 +267,10 @@ export interface ConsoleActions {
     },
   ): Promise<ActionReply>
   reconcilePr?(ticketTaskId: string): Promise<ActionReply>
-  reobserveChecks?(ticketTaskId: string): Promise<ActionReply>
+  reobserveChecks?(
+    ticketTaskId: string,
+    target?: { readonly targetId?: string; readonly headSha?: string },
+  ): Promise<ActionReply>
   workflowRetry?(workflowId: string, nodeKey?: string): Promise<ActionReply>
 }
 
@@ -302,27 +307,91 @@ const ACTION_STATUS: Record<string, number> = {
 const CHECK_TARGET_RESOURCE_RE =
   /^check-target:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
 
-async function resolveTicketCheckTargetId(
+interface ResolvedCheckTargetContext {
+  readonly id: string
+  readonly headSha: string
+  readonly status: string
+  readonly reobserveDeadlineAt: string | null
+  readonly remoteUrl: string
+}
+
+async function resolveTicketRemoteUrl(ticketTaskId: string): Promise<string | undefined> {
+  const res = await asRole('keel_control', (c) =>
+    c.query<{ remote_url: string }>(
+      `SELECT r.remote_url
+       FROM managed_ticket_task t
+       JOIN repo r ON r.id = t.repo_id
+       WHERE t.id = $1`,
+      [ticketTaskId],
+    ),
+  )
+  return res.rows[0]?.remote_url
+}
+
+async function resolveTicketCheckTargetContext(
   ticketTaskId: string,
   impact?: unknown,
-): Promise<string | undefined> {
+): Promise<ResolvedCheckTargetContext | undefined> {
   if (typeof impact === 'object' && impact !== null && !Array.isArray(impact)) {
     const resources = (impact as { affected_resources?: unknown }).affected_resources
     if (Array.isArray(resources)) {
       for (const entry of resources) {
         if (typeof entry !== 'string') continue
         const match = CHECK_TARGET_RESOURCE_RE.exec(entry.trim())
-        if (match?.[1]) return match[1]
+        if (match?.[1]) {
+          const bound = await asRole('keel_control', (c) =>
+            c.query<{
+              id: string
+              head_sha: string
+              status: string
+              reobserve_deadline_at: string | null
+              remote_url: string
+            }>(
+              `SELECT id, head_sha, status, reobserve_deadline_at::text, remote_url
+               FROM managed_check_target
+               WHERE id=$1 AND task_id=$2`,
+              [match[1], ticketTaskId],
+            ),
+          )
+          const row = bound.rows[0]
+          if (row !== undefined) {
+            return {
+              id: row.id,
+              headSha: row.head_sha,
+              status: row.status,
+              reobserveDeadlineAt: row.reobserve_deadline_at,
+              remoteUrl: row.remote_url,
+            }
+          }
+        }
       }
     }
   }
   const latest = await asRole('keel_control', (c) =>
-    c.query<{ id: string }>(
-      'SELECT id FROM managed_check_target WHERE task_id=$1 ORDER BY updated_at DESC LIMIT 1',
+    c.query<{
+      id: string
+      head_sha: string
+      status: string
+      reobserve_deadline_at: string | null
+      remote_url: string
+    }>(
+      `SELECT id, head_sha, status, reobserve_deadline_at::text, remote_url
+       FROM managed_check_target
+       WHERE task_id=$1
+       ORDER BY updated_at DESC
+       LIMIT 1`,
       [ticketTaskId],
     ),
   )
-  return latest.rows[0]?.id
+  const row = latest.rows[0]
+  if (row === undefined) return undefined
+  return {
+    id: row.id,
+    headSha: row.head_sha,
+    status: row.status,
+    reobserveDeadlineAt: row.reobserve_deadline_at,
+    remoteUrl: row.remote_url,
+  }
 }
 
 const defaultActions: ConsoleActions = {
@@ -359,21 +428,22 @@ const defaultActions: ConsoleActions = {
           body: { ok: false, kind: 'SCHEMA_VIOLATION', error: 'check 恢复选项不合法' },
         }
       }
-      const targetId = await resolveTicketCheckTargetId(ticketTaskId, row.impact)
-      if (targetId === undefined) {
+      const targetCtx = await resolveTicketCheckTargetContext(ticketTaskId, row.impact)
+      if (targetCtx === undefined) {
         return {
           status: 404,
           body: { ok: false, kind: 'NOT_FOUND', error: '找不到关联的 PR 检查目标' },
         }
       }
-      const gateways = githubPrGatewaysFromEnv()
+      const gateways = await resolveGitHubPrGateways(targetCtx.remoteUrl)
       if (optionId === 'option-1' && gateways.pullRequestStates === undefined) {
         return {
           status: 400,
           body: {
             ok: false,
             kind: 'CAPABILITY_UNSUPPORTED',
-            error: '未配置 GITHUB_TOKEN，无法重新观测远端 PR 检查状态',
+            error:
+              '未检测到 GitHub 凭据（KEEL_GITHUB_TOKEN / GITHUB_TOKEN / gh auth login），无法重新观测远端 PR 检查状态',
           },
         }
       }
@@ -383,9 +453,8 @@ const defaultActions: ConsoleActions = {
         },
       }
       const reobserved = await answerCheckReobservation(
-        { targetId, requestId, revision, optionId },
+        { targetId: targetCtx.id, requestId, revision, optionId },
         prGateway,
-        () => now,
       )
       if (!reobserved.ok) {
         return {
@@ -426,7 +495,8 @@ const defaultActions: ConsoleActions = {
   async prDecision(ticketTaskId, input) {
     const reviewRework = parseReviewReworkConfig(process.env)
     const maxRounds = reviewRework.ok ? reviewRework.value.maxRounds : undefined
-    const gateways = githubPrGatewaysFromEnv()
+    const remoteUrl = await resolveTicketRemoteUrl(ticketTaskId)
+    const gateways = await resolveGitHubPrGateways(remoteUrl)
     const res = await resolveManagedPrDecision({
       taskId: ticketTaskId,
       decision: input.decision,
@@ -446,25 +516,26 @@ const defaultActions: ConsoleActions = {
     return { status: 200, body: { ok: true, ...res.value } }
   },
   async reconcilePr(ticketTaskId) {
-    const targetId = await resolveTicketCheckTargetId(ticketTaskId)
-    if (targetId === undefined) {
+    const targetCtx = await resolveTicketCheckTargetContext(ticketTaskId)
+    if (targetCtx === undefined) {
       return {
         status: 404,
         body: { ok: false, kind: 'NOT_FOUND', error: '该 ticket 尚未绑定 PR 检查目标' },
       }
     }
-    const gateways = githubPrGatewaysFromEnv()
+    const gateways = await resolveGitHubPrGateways(targetCtx.remoteUrl)
     if (gateways.pullRequestStates === undefined) {
       return {
         status: 400,
         body: {
           ok: false,
           kind: 'CAPABILITY_UNSUPPORTED',
-          error: '未配置 GITHUB_TOKEN，无法核对远端 PR 状态',
+          error:
+            '未检测到 GitHub 凭据（KEEL_GITHUB_TOKEN / GITHUB_TOKEN / gh auth login），无法核对远端 PR 状态',
         },
       }
     }
-    const res = await reconcileManagedPullRequest(targetId, gateways.pullRequestStates)
+    const res = await reconcileManagedPullRequest(targetCtx.id, gateways.pullRequestStates)
     if (!res.ok) {
       return {
         status: ACTION_STATUS[res.error.kind] ?? 400,
@@ -473,27 +544,58 @@ const defaultActions: ConsoleActions = {
     }
     return { status: 200, body: { ok: true, ...res.value } }
   },
-  async reobserveChecks(ticketTaskId) {
-    const targetId = await resolveTicketCheckTargetId(ticketTaskId)
-    if (targetId === undefined) {
+  async reobserveChecks(ticketTaskId, targetInput) {
+    const targetCtx = await resolveTicketCheckTargetContext(ticketTaskId)
+    if (targetCtx === undefined) {
       return {
         status: 404,
         body: { ok: false, kind: 'NOT_FOUND', error: '该 ticket 尚未绑定 PR 检查目标' },
       }
     }
-    const gateways = githubPrGatewaysFromEnv()
+    if (targetInput?.targetId !== undefined && targetInput.targetId !== targetCtx.id) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          kind: 'CONFLICT',
+          error: '页面展示的检查目标已过期（PR 已更新），请刷新后再决定是否复检',
+        },
+      }
+    }
+    if (targetInput?.headSha !== undefined && targetInput.headSha !== targetCtx.headSha) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          kind: 'CONFLICT',
+          error: 'PR 提交头已变化，请刷新查看最新提交的检查结果',
+        },
+      }
+    }
+    if (targetCtx.status !== 'FAILED' || targetCtx.reobserveDeadlineAt !== null) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          kind: 'CONFLICT',
+          error: '当前检查目标不处于可复检的失败态，或一次性复检窗口已使用',
+        },
+      }
+    }
+    const gateways = await resolveGitHubPrGateways(targetCtx.remoteUrl)
     if (gateways.pullRequestStates === undefined) {
       return {
         status: 400,
         body: {
           ok: false,
           kind: 'CAPABILITY_UNSUPPORTED',
-          error: '未配置 GITHUB_TOKEN，无法重新检查 CI 状态',
+          error:
+            '未检测到 GitHub 凭据（KEEL_GITHUB_TOKEN / GITHUB_TOKEN / gh auth login），无法重新读取检查状态',
         },
       }
     }
     const now = new Date().toISOString()
-    const requested = await requestCheckReobservation(targetId, now)
+    const requested = await requestCheckReobservation(targetCtx.id, now)
     if (!requested.ok) {
       return {
         status: ACTION_STATUS[requested.error.kind] ?? 400,
@@ -502,13 +604,12 @@ const defaultActions: ConsoleActions = {
     }
     const answered = await answerCheckReobservation(
       {
-        targetId,
+        targetId: targetCtx.id,
         requestId: requested.value.id,
         revision: requested.value.revision,
         optionId: 'option-1',
       },
       gateways.pullRequestStates,
-      () => now,
     )
     if (!answered.ok) {
       return {
@@ -614,7 +715,9 @@ function isLoopbackHost(host: string): boolean {
 function sameOrigin(origin: string, host: string | undefined): boolean {
   if (host === undefined || host === '') return false
   try {
-    return new URL(origin).host === host
+    const parsed = new URL(origin)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    return parsed.host === host
   } catch {
     return false
   }
@@ -647,7 +750,8 @@ function writeRejection(
     return { status: 403, error: 'Origin 与 Host 不同源' }
   }
   const ctype = headerValue(req, 'content-type') ?? ''
-  if (!ctype.toLowerCase().startsWith('application/json')) {
+  const mediaType = ctype.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+  if (mediaType !== 'application/json') {
     return { status: 415, error: '写请求必须是 application/json' }
   }
   if (headerValue(req, 'x-keel-console') !== token) {
@@ -1164,9 +1268,26 @@ async function handleTicketAction(
     }
 
     if (verb === 'reobserve-checks') {
+      if (
+        payload.target_id !== undefined &&
+        (typeof payload.target_id !== 'string' || !UUID_RE.test(payload.target_id))
+      ) {
+        sendJson(res, 400, { ok: false, error: 'target_id 必须是合法的 UUID' })
+        return
+      }
+      if (
+        payload.head_sha !== undefined &&
+        (typeof payload.head_sha !== 'string' || !HEAD_SHA_RE.test(payload.head_sha))
+      ) {
+        sendJson(res, 400, { ok: false, error: 'head_sha 必须是 40 位小写十六进制 Git SHA' })
+        return
+      }
       const fn = act.reobserveChecks ?? defaultActions.reobserveChecks
       if (fn === undefined) throw new Error('reobserveChecks 未配置')
-      const reply = await fn(id)
+      const reply = await fn(id, {
+        ...(typeof payload.target_id === 'string' ? { targetId: payload.target_id } : {}),
+        ...(typeof payload.head_sha === 'string' ? { headSha: payload.head_sha } : {}),
+      })
       sendJson(res, reply.status, reply.body)
       return
     }

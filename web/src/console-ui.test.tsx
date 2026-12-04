@@ -6,6 +6,7 @@ import { CenterTimeline } from './components/CenterTimeline.js'
 import { CommandPalette } from './components/CommandPalette.js'
 import { OverviewView } from './components/OverviewView.js'
 import { ProjectSidebar } from './components/ProjectSidebar.js'
+import { RightInspector } from './components/RightInspector.js'
 import { TopBar } from './components/TopBar.js'
 import { WorkflowView } from './components/WorkflowView.js'
 import type {
@@ -32,6 +33,7 @@ import {
 } from './utils/overviewStats.js'
 import { antdTagColor, humanStatusLabel, statusToneOf } from './utils/statusText.js'
 import { describeTimelineEvent, mergeAttemptStarts } from './utils/timelineFacts.js'
+import { groupTimelineByStage } from './utils/timelineGroups.js'
 import { parseWorkflowRequest, workflowDisplayTitle } from './utils/workflowRequest.js'
 import {
   completionTargetLabel,
@@ -3564,6 +3566,12 @@ describe('UX 简化与状态一致性补充用例', () => {
       expect(screen.getByText('否决并关闭 PR')).toBeTruthy()
     })
 
+    // 红线 PR 门禁不得默认预选「批准合并」，未手选前提交按钮保持禁用
+    expect(
+      (screen.getByRole('button', { name: /^(?:send\s+)?提交决定$/ }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true)
+
     // 切换到 rework，未填修改意见时禁用退回返工，填写后提交到 /pr-decision
     fireEvent.click(screen.getByText('带修改意见退回返工'))
     expect(
@@ -4053,22 +4061,53 @@ describe('UX 原则回归：系统吸收复杂度与零打断交互', () => {
           ended_at: '2026-12-01T10:05:00Z',
         }),
       ],
+      events: [
+        {
+          seq: 1,
+          task_id: 't-collapse',
+          type: 'ManagedTicketStageCompleted',
+          payload: { stage: 'execute', attempt: 1, stageId: 's-exec' },
+          occurred_at: '2026-12-01T10:05:00Z',
+        },
+      ],
     }
     const vm1 = buildTicketViewModel(baseDetail, null)
     const { rerender, container } = render(<CenterTimeline model={vm1} />)
 
-    // 点击顶部「开发」步进按钮展开第一阶段，再点一次收回
-    const execBtn = container.querySelector('.keel-step-btn') as HTMLButtonElement
+    // 开发卡默认因最新事件展开（'true'），点击「开发」步进按钮收回（'false'），再点展开（'true'），再点收回（'false'）
+    const execBtn = container.querySelector('.keel-step-btn[title*="开发"]') as HTMLButtonElement
     expect(execBtn).toBeTruthy()
-    fireEvent.click(execBtn)
+    expect(
+      container
+        .querySelector('#stage-card-execute button.keel-stage-head')
+        ?.getAttribute('aria-expanded'),
+    ).toBe('true')
     expect(container.textContent).toContain('第一阶段开发完成')
     fireEvent.click(execBtn)
+    expect(
+      container
+        .querySelector('#stage-card-execute button.keel-stage-head')
+        ?.getAttribute('aria-expanded'),
+    ).toBe('false')
+    fireEvent.click(execBtn)
+    expect(
+      container
+        .querySelector('#stage-card-execute button.keel-stage-head')
+        ?.getAttribute('aria-expanded'),
+    ).toBe('true')
+    fireEvent.click(execBtn)
+    expect(
+      container
+        .querySelector('#stage-card-execute button.keel-stage-head')
+        ?.getAttribute('aria-expanded'),
+    ).toBe('false')
 
     // 模拟 5s 轮询推送新事件与最新阶段进展，不能把用户刚收起的卡强行再弹开
     const vm2 = buildTicketViewModel(
       {
         ...baseDetail,
         events: [
+          ...baseDetail.events,
           {
             seq: 9,
             task_id: 't-collapse',
@@ -4082,7 +4121,8 @@ describe('UX 原则回归：系统吸收复杂度与零打断交互', () => {
     )
     rerender(<CenterTimeline model={vm2} />)
     const cardBtn = container.querySelector('#stage-card-execute button.keel-stage-head')
-    expect(cardBtn?.getAttribute('aria-expanded')).not.toBe('true')
+    expect(cardBtn).not.toBeNull()
+    expect(cardBtn?.getAttribute('aria-expanded')).toBe('false')
   })
 
   it('PAUSED 绑 PR、PR_CHECKS_FAILED 与 Workflow 失败分别提供一键对账 / 复检 / 重试且不生成错误 CLI', async () => {
@@ -4449,5 +4489,463 @@ describe('UX 原则回归：系统吸收复杂度与零打断交互', () => {
     const executeCard = container.querySelector('#stage-card-execute')
     expect(executeCard?.textContent).toContain('最终通过')
     expect(executeCard?.textContent).not.toContain('执行中')
+  })
+
+  it('阶段卡按最新 attempt 切片判断终态：attempt 1 失败后 attempt 2 重跑不再卡在未通过', () => {
+    const failedThenRunning = groupTimelineByStage([
+      {
+        id: 'e1',
+        timeIso: '2026-12-01T10:00:00Z',
+        actorName: '执行',
+        actorKind: 'system',
+        tagLabel: '阶段',
+        summary: '尝试 #1 失败',
+        isToolEvent: false,
+        rawType: 'ManagedTicketStageFailed',
+        payload: { stage: 'execute', attempt: 1, stageId: 's1' },
+      },
+      {
+        id: 'e2',
+        timeIso: '2026-12-01T10:05:00Z',
+        actorName: '执行',
+        actorKind: 'system',
+        tagLabel: '阶段',
+        summary: '开始尝试 #2',
+        isToolEvent: false,
+        rawType: 'ManagedTicketStageStarted',
+        payload: { stage: 'execute', attempt: 2, stageId: 's2' },
+      },
+    ])
+    expect(failedThenRunning[0]?.tone).toBe('running')
+    expect(failedThenRunning[0]?.statusLabel).toBe('执行中')
+
+    const passedThenRework = groupTimelineByStage([
+      {
+        id: 'e3',
+        timeIso: '2026-12-01T10:00:00Z',
+        actorName: '执行',
+        actorKind: 'system',
+        tagLabel: '阶段',
+        summary: '尝试 #1 通过',
+        isToolEvent: false,
+        rawType: 'ManagedTicketStageCompleted',
+        payload: { stage: 'execute', attempt: 1, stageId: 's1', verdict: 'pass' },
+      },
+      {
+        id: 'e4',
+        timeIso: '2026-12-01T10:05:00Z',
+        actorName: '执行',
+        actorKind: 'system',
+        tagLabel: '阶段',
+        summary: '尝试 #2 打回返工',
+        isToolEvent: false,
+        rawType: 'ManagedTicketReworkRequested',
+        payload: { stage: 'execute', attempt: 2, stageId: 's2', feedback: '补充测试' },
+      },
+    ])
+    expect(passedThenRework[0]?.tone).toBe('rework')
+    expect(passedThenRework[0]?.statusLabel).toBe('待返工')
+  })
+
+  it('check_reobservation 已结算目标不再弹出复检按钮，且 CLI 生成 action-check-reobserve', () => {
+    const base = makeDoneTicket(true)
+    const targetId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const headSha = '1234567890abcdef1234567890abcdef12345678'
+    const resolvedVm = buildTicketViewModel(
+      {
+        ...base,
+        ticket: {
+          ...base.ticket,
+          id: 't-reobs',
+          status: 'PR_CHECKS_FAILED',
+          current_stage: 'land',
+        },
+        checkTargets: [
+          {
+            id: targetId,
+            pr_number: 256,
+            pr_url: 'https://github.com/jionpz/keel/pull/256',
+            base_branch: 'main',
+            head_branch: 'ai/t-reobs',
+            head_sha: headSha,
+            required_checks: ['ci'],
+            status: 'FAILED',
+            failure_kind: 'CHECK_RED',
+            reobserve_deadline_at: null,
+            attempts: 1,
+            last_observed_at: '2026-12-01T10:00:00Z',
+            last_error: 'ci failed',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+        ],
+        decisions: [
+          {
+            id: 'dec-reobs',
+            revision: 1,
+            decision_key: `check.reobserve:${targetId}:1`,
+            kind: 'approval',
+            question: '是否复检？',
+            options: [{ id: 'option-1', label: '复检' }],
+            action_category: 'check_reobservation',
+            status: 'RESOLVED',
+            created_at: '2026-12-01T10:01:00Z',
+            updated_at: '2026-12-01T10:02:00Z',
+          },
+        ],
+      },
+      null,
+    )
+    expect(resolvedVm.inspector.nextStep.inlineAction).toBeUndefined()
+
+    const waitingVm = buildTicketViewModel(
+      {
+        ...base,
+        ticket: {
+          ...base.ticket,
+          id: 't-reobs-wait',
+          status: 'PR_CHECKS_FAILED',
+          current_stage: 'land',
+        },
+        checkTargets: [
+          {
+            id: targetId,
+            pr_number: 256,
+            pr_url: 'https://github.com/jionpz/keel/pull/256',
+            base_branch: 'main',
+            head_branch: 'ai/t-reobs',
+            head_sha: headSha,
+            required_checks: ['ci'],
+            status: 'FAILED',
+            failure_kind: 'CHECK_RED',
+            reobserve_deadline_at: null,
+            attempts: 1,
+            last_observed_at: '2026-12-01T10:00:00Z',
+            last_error: 'ci failed',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+        ],
+        decisions: [
+          {
+            id: 'dec-reobs-w',
+            revision: 2,
+            decision_key: `check.reobserve:${targetId}:1`,
+            kind: 'approval',
+            question: '是否复检？',
+            options: [{ id: 'option-1', label: '复检' }],
+            action_category: 'check_reobservation',
+            status: 'WAITING_HUMAN',
+            created_at: '2026-12-01T10:01:00Z',
+            updated_at: '2026-12-01T10:01:00Z',
+          },
+        ],
+      },
+      null,
+    )
+    expect(waitingVm.inspector.gate?.cliCommands[0]).toBe(
+      `pnpm keel managed action-check-reobserve --target ${targetId} --request dec-reobs-w --revision 2 --option option-1`,
+    )
+  })
+
+  it('WorkflowView 按 workflowId 隔离重试反馈并在不可自动重试节点展示阻塞原因', async () => {
+    const wfA: WorkflowRecord = {
+      id: 'wf-a',
+      external_issue: 'jionpz/keel#1',
+      status: 'PAUSED',
+      current_graph_version: 1,
+      last_error: '节点失败',
+    }
+    const wfB: WorkflowRecord = {
+      id: 'wf-b',
+      external_issue: 'jionpz/keel#2',
+      status: 'PAUSED',
+      current_graph_version: 1,
+      last_error: '已绑 PR 节点不可原地重试',
+    }
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(JSON.stringify({ ok: true, status: 'READY' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    )
+    const { rerender } = render(
+      <WorkflowView
+        workflows={[wfA, wfB]}
+        selectedWorkflowId={wfA.id}
+        detail={{
+          projection: 'jstack-managed-v1',
+          workflow: wfA,
+          graph: { version: 1, status: 'COMMITTED' },
+          nodes: [
+            {
+              id: 'na',
+              node_key: 'n1',
+              ticket_task_id: 'ta',
+              ticket_id: 'TA',
+              ticket_status: 'PAUSED',
+              status: 'FAILED',
+            },
+          ],
+          evidence: [],
+        }}
+        meta={null}
+        error=""
+        onSelectWorkflow={() => {}}
+        onOpenTicket={() => {}}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /重试工作流/ }))
+    await waitFor(() => {
+      expect(screen.getByText('工作流已重新调度')).toBeTruthy()
+    })
+
+    // 切换到另一条含「已绑 PR 失败节点」的工作流：不能串入上一条的成功提示，且显示阻塞原因
+    rerender(
+      <WorkflowView
+        workflows={[wfA, wfB]}
+        selectedWorkflowId={wfB.id}
+        detail={{
+          projection: 'jstack-managed-v1',
+          workflow: wfB,
+          graph: { version: 1, status: 'COMMITTED' },
+          nodes: [
+            {
+              id: 'nb',
+              node_key: 'n2',
+              ticket_task_id: 'tb',
+              ticket_id: 'TB',
+              ticket_status: 'PAUSED',
+              has_bound_pr: true,
+              status: 'FAILED',
+            },
+          ],
+          evidence: [],
+        }}
+        meta={null}
+        error=""
+        onSelectWorkflow={() => {}}
+        onOpenTicket={() => {}}
+      />,
+    )
+    expect(screen.queryByText('工作流已重新调度')).toBeNull()
+    expect(screen.queryByRole('button', { name: /重试工作流/ })).toBeNull()
+    expect(screen.getByText('已绑定 PR，请前往三栏工作台核对远端状态')).toBeTruthy()
+    expect(screen.getByText('不可自动重试')).toBeTruthy()
+  })
+
+  it('ProjectSidebar 分离已过滤项、防空数组并在「待处理」筛选下选中子项', () => {
+    const onSelectItem = vi.fn()
+    const makeItem = (
+      id: string,
+      status: string,
+      externalIssue: string,
+      updatedAt: string,
+    ): WorkItem => ({
+      id,
+      item_type: 'ticket',
+      title: `任务 ${id}`,
+      shortRef: `#${externalIssue.split('#')[1] ?? id}`,
+      status,
+      repo: 'https://github.com/jionpz/keel.git',
+      external_issue: externalIssue,
+      updated_at: updatedAt,
+      raw: {
+        id: `node-${id}`,
+        node_key: id,
+        ticket_task_id: id,
+        ticket_id: id,
+        ticket_title: `任务 ${id}`,
+        external_issue: externalIssue,
+        status,
+        ticket_status: status,
+      },
+    })
+    // 6 个 Issue 组触发筛选条；第一组最新是 DONE、旧子项是 WAITING_HUMAN
+    const items: WorkItem[] = [
+      makeItem('done-newer', 'DONE', 'jionpz/keel#100', '2026-12-02T10:00:00Z'),
+      makeItem('need-older', 'WAITING_HUMAN', 'jionpz/keel#100', '2026-12-01T10:00:00Z'),
+      makeItem('i2', 'DONE', 'jionpz/keel#101', '2026-12-01T09:00:00Z'),
+      makeItem('i3', 'DONE', 'jionpz/keel#102', '2026-12-01T08:00:00Z'),
+      makeItem('i4', 'DONE', 'jionpz/keel#103', '2026-12-01T07:00:00Z'),
+      makeItem('i5', 'DONE', 'jionpz/keel#104', '2026-12-01T06:00:00Z'),
+      makeItem('i6', 'DONE', 'jionpz/keel#105', '2026-12-01T05:00:00Z'),
+    ]
+    const project = {
+      repo: 'https://github.com/jionpz/keel.git',
+      repoId: 'r1',
+      shortName: 'keel',
+      provider: 'github',
+      defaultBranch: 'main',
+      items,
+      counts: { all: 7, stage: 0, gate: 1, done: 6, bad: 0 },
+      needsYou: 1,
+      runs: 0,
+      nodes: 7,
+      unknownRuns: 0,
+      totalCostUsd: 0,
+      lastUpdated: '2026-12-02T10:00:00Z',
+    }
+    const queueStatus = {
+      counts: {
+        running: 0,
+        waiting_human: 1,
+        queued_capacity: 1,
+        blocked_dependency: 0,
+        filtered_out: 1,
+      },
+      queued_capacity: [
+        {
+          issue_number: 301,
+          issue_title: '排队项',
+          status: 'queued_capacity',
+          reason: '达到并发上限',
+          blocker_numbers: undefined as unknown as number[],
+          active_count: undefined as unknown as number | null,
+          concurrency_limit: undefined as unknown as number | null,
+          comment_id: null,
+          first_seen_at: '2026-12-02T00:00:00Z',
+          updated_at: '2026-12-02T00:00:00Z',
+        },
+      ],
+      blocked_dependency: [],
+      filtered_out: [
+        {
+          issue_number: 302,
+          issue_title: '已忽略项',
+          status: 'filtered_out',
+          reason: '缺少触发标签',
+          blocker_numbers: [],
+          active_count: null,
+          concurrency_limit: null,
+          comment_id: null,
+          first_seen_at: '2026-12-02T00:00:00Z',
+          updated_at: '2026-12-02T00:00:00Z',
+        },
+      ],
+    } as RepoQueueStatusResponse
+
+    render(
+      <ProjectSidebar
+        project={project}
+        items={items}
+        activeItemId="done-newer"
+        meta={null}
+        relations={[]}
+        prs={[]}
+        queueStatus={queueStatus}
+        onSelectItem={onSelectItem}
+        onJumpToTaskId={() => {}}
+      />,
+    )
+    expect(screen.getByText('待接单队列')).toBeTruthy()
+    expect(screen.getAllByText('1 项')).toHaveLength(2)
+    expect(screen.getByText('已过滤不接单')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: /^待处理$/ }))
+    fireEvent.click(screen.getByTitle(/#100 任务 done-newer/))
+    expect(onSelectItem).toHaveBeenCalledWith(expect.objectContaining({ id: 'need-older' }))
+  })
+
+  it('CommandPalette 对 completion_target=merged 的 PR_READY 使用与侧栏一致的 running/待自动合并 语义', () => {
+    const mergedReady: WorkItem = {
+      id: 'w-merged-ready',
+      item_type: 'ticket',
+      title: '等待自动合并的 PR',
+      shortRef: '#270',
+      status: 'PR_READY',
+      completion_target: 'merged',
+      repo: 'https://github.com/jionpz/keel.git',
+      updated_at: '2026-12-02T10:00:00Z',
+      raw: {
+        id: 'n-mr',
+        node_key: 'n-mr',
+        ticket_task_id: 'w-merged-ready',
+        ticket_id: 'T-270',
+        ticket_title: '等待自动合并的 PR',
+        status: 'PR_READY',
+        ticket_status: 'PR_READY',
+      },
+    }
+    const project = {
+      repo: 'https://github.com/jionpz/keel.git',
+      repoId: 'r1',
+      shortName: 'keel',
+      provider: 'github',
+      defaultBranch: 'main',
+      items: [mergedReady],
+      counts: { all: 1, stage: 1, gate: 0, done: 0, bad: 0 },
+      needsYou: 0,
+      runs: 0,
+      nodes: 1,
+      unknownRuns: 0,
+      totalCostUsd: 0,
+      lastUpdated: '2026-12-02T10:00:00Z',
+    }
+    render(
+      <CommandPalette
+        open
+        items={[mergedReady]}
+        projects={[project]}
+        workflows={[]}
+        meta={null}
+        isDark={false}
+        onClose={() => {}}
+        onSelectItem={() => {}}
+        onSelectProject={() => {}}
+        onSelectWorkflow={() => {}}
+        onChangeViewMode={() => {}}
+        onToggleTheme={() => {}}
+        onManualRefresh={() => {}}
+      />,
+    )
+    const option = document.querySelector('button.keel-palette-row')
+    expect(option?.querySelector('.ant-tag-green')).not.toBeNull()
+    expect(option?.querySelector('.ant-tag-success')).toBeNull()
+    expect(option?.textContent).toContain('待自动合并')
+  })
+
+  it('RightInspector 对已绑定 PR 的任务点击「暂停」弹出二次确认且确认前不发请求', async () => {
+    const posts: string[] = []
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST') posts.push(String(input))
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+    const metaTag = document.createElement('meta')
+    metaTag.name = 'keel-console-token'
+    metaTag.content = 'ui-test-token'
+    document.head.appendChild(metaTag)
+
+    const base = makeDoneTicket(true)
+    const vm = buildTicketViewModel(
+      {
+        ...base,
+        ticket: { ...base.ticket, id: 't-pr-pause', status: 'RUNNING', current_stage: 'land' },
+        node: null,
+      },
+      null,
+    )
+    render(
+      <RightInspector
+        itemId="t-pr-pause"
+        model={vm}
+        onActionSuccess={() => {}}
+        onFocusTimelineEvent={() => {}}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /暂停/ }))
+    await waitFor(() => {
+      expect(screen.getByText('确认暂停已绑定 PR 的任务？')).toBeTruthy()
+    })
+    expect(posts).toHaveLength(0)
+
+    fireEvent.click(screen.getByRole('button', { name: /确认暂停/ }))
+    await waitFor(() => {
+      expect(posts).toContain('/api/tickets/t-pr-pause/control')
+    })
+    metaTag.remove()
   })
 })

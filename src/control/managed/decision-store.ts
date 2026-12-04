@@ -1573,15 +1573,24 @@ export async function overrideManagedTicketDecision(
       ])
     ).rows[0]
     if (preview === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
-    if (['DONE', 'FAILED', 'CANCELLED'].includes(preview.status))
+    if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(preview.status))
       return err(makeError('CONFLICT', `ticket task 当前是 ${preview.status}，不可覆盖`))
 
-    const boundary = await blockPendingActionsInTx(
-      c,
-      request.managed_ticket_task_id,
-      `人工覆盖 ${request.id}@${request.revision}：${reason.trim()}`,
-      now,
-    )
+    let boundary: Awaited<ReturnType<typeof blockPendingActionsInTx>>
+    try {
+      boundary = await blockPendingActionsInTx(
+        c,
+        request.managed_ticket_task_id,
+        `人工覆盖 ${request.id}@${request.revision}：${reason.trim()}`,
+        now,
+        { rejectStatuses: ['DONE', 'FAILED', 'CANCELLED', 'MERGED'] },
+      )
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'kind' in error && 'detail' in error) {
+        return err(error as ReturnType<typeof makeError>)
+      }
+      throw error
+    }
     const task = (
       await c.query<{
         status: string
@@ -1593,7 +1602,7 @@ export async function overrideManagedTicketDecision(
       )
     ).rows[0]
     if (task === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
-    if (['DONE', 'FAILED', 'CANCELLED'].includes(task.status))
+    if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(task.status))
       return err(makeError('CONFLICT', `ticket task 当前是 ${task.status}，不可覆盖`))
     await c.query(
       `UPDATE managed_ticket_stage
