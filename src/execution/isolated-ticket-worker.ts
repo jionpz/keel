@@ -95,8 +95,13 @@ export function createIsolatedTicketWorker(
             })
           : routeFor(input.stage, roleForTicketRole(input.tool_plan.role))
       if (!route.ok) return { ok: false, error: route.error, usage: ZERO_USAGE }
-      return await withIsolatedAdapter(options, route.value, input.workspace_path, (adapter) =>
-        workerFor(adapter).run(input),
+      return await withIsolatedAdapter(
+        options,
+        route.value,
+        input.workspace_path,
+        (adapter) => workerFor(adapter).run(input),
+        false,
+        input.commit_author,
       )
     } catch (error) {
       return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
@@ -191,11 +196,13 @@ async function withIsolatedAdapter<T>(
   workspace: string,
   action: (adapter: HarnessAdapter) => Promise<T>,
   readOnlyWorkspace = false,
+  commitAuthor?: { readonly name: string; readonly email: string },
 ): Promise<T> {
   const prepared = await prepareManagedExecutorEnv({
     harness: options.harness,
     workspace,
     readOnlyWorkspace,
+    ...(commitAuthor === undefined ? {} : { commitAuthor }),
     ...(route.model === undefined ? {} : { model: route.model }),
   })
   if (!prepared.ok) throw prepared.error

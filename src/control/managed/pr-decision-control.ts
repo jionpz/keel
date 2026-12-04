@@ -206,9 +206,10 @@ function optionIndexForDecision(decision: ManagedPrDecisionKind): number {
 
 function approvedTierFromActionCategory(
   actionCategory: string | undefined,
-): 'redline' | 'elevated' | 'normal' {
+): 'redline' | 'elevated' | 'commit_policy' | 'normal' {
   if (actionCategory === 'merge_pr.redline') return 'redline'
   if (actionCategory === 'merge_pr.elevated_review') return 'elevated'
+  if (actionCategory === 'merge_pr.commit_policy') return 'commit_policy'
   return 'normal'
 }
 

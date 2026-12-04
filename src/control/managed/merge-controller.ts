@@ -360,7 +360,10 @@ interface RedlineDowngradeContext {
   readonly reasons: readonly string[]
   readonly matchedFiles: readonly string[]
   readonly fileCount: number
-  readonly actionCategory?: 'merge_pr.redline' | 'merge_pr.elevated_review'
+  readonly actionCategory?:
+    | 'merge_pr.redline'
+    | 'merge_pr.elevated_review'
+    | 'merge_pr.commit_policy'
 }
 
 export async function downgradeTaskOnRedlineInTx(
@@ -371,7 +374,13 @@ export async function downgradeTaskOnRedlineInTx(
 ): Promise<Result<string>> {
   const category = details.actionCategory ?? 'merge_pr.redline'
   const isElevated = category === 'merge_pr.elevated_review'
-  const decisionKey = `${isElevated ? 'merge-elevated' : 'merge-redline'}.${sha256CanonicalJson({
+  const isCommitPolicy = category === 'merge_pr.commit_policy'
+  const decisionKeyPrefix = isElevated
+    ? 'merge-elevated'
+    : isCommitPolicy
+      ? 'merge-commit-policy'
+      : 'merge-redline'
+  const decisionKey = `${decisionKeyPrefix}.${sha256CanonicalJson({
     taskId: task.id,
     headSha: details.headSha,
     prNumber: details.prNumber,
@@ -384,11 +393,13 @@ export async function downgradeTaskOnRedlineInTx(
         ? ''
         : `；命中加审文件：${details.matchedFiles.slice(0, 10).join(', ')}`) +
       `。任务已安全降级为 PR_READY + WAITING_HUMAN，请人工决定如何处理。`
-    : `PR #${details.prNumber}（${details.headSha.slice(0, 8)}）已通过检查与评审，但触发自动合并红线：${summary}` +
-      (details.matchedFiles.length === 0
-        ? ''
-        : `；命中受保护文件：${details.matchedFiles.slice(0, 10).join(', ')}`) +
-      `。任务已安全降级为 PR_READY + WAITING_HUMAN，请人工决定如何处理。`
+    : isCommitPolicy
+      ? `PR #${details.prNumber}（${details.headSha.slice(0, 8)}）已通过检查与评审，但合并提交模板或规范校验未通过：${summary}。任务已安全降级为 PR_READY + WAITING_HUMAN，请人工决定如何处理。`
+      : `PR #${details.prNumber}（${details.headSha.slice(0, 8)}）已通过检查与评审，但触发自动合并红线：${summary}` +
+        (details.matchedFiles.length === 0
+          ? ''
+          : `；命中受保护文件：${details.matchedFiles.slice(0, 10).join(', ')}`) +
+        `。任务已安全降级为 PR_READY + WAITING_HUMAN，请人工决定如何处理。`
 
   const decision = await openDecisionRequestForTicket(
     {
@@ -417,7 +428,7 @@ export async function downgradeTaskOnRedlineInTx(
       workflow_digest: task.package_digest,
       initial_status: 'WAITING_HUMAN',
       writeback_governance: {
-        tier: isElevated ? 'elevated_review' : 'redline',
+        tier: isElevated ? 'elevated_review' : isCommitPolicy ? 'commit_policy' : 'redline',
         prNumber: details.prNumber,
         prUrl: details.prUrl,
         headSha: details.headSha,
@@ -430,7 +441,7 @@ export async function downgradeTaskOnRedlineInTx(
   )
   if (!decision.ok) return decision
 
-  const reasonText = `${isElevated ? 'ELEVATED_DOWNGRADE' : 'REDLINE_DOWNGRADE'}: ${summary}`
+  const reasonText = `${isElevated ? 'ELEVATED_DOWNGRADE' : isCommitPolicy ? 'COMMIT_POLICY_DOWNGRADE' : 'REDLINE_DOWNGRADE'}: ${summary}`
   const handoffPatch = isElevated
     ? {
         completion_target: 'merged',
@@ -447,21 +458,37 @@ export async function downgradeTaskOnRedlineInTx(
           evaluated_at: now,
         },
       }
-    : {
-        completion_target: 'merged',
-        redline_downgrade: {
-          triggered: true,
-          downgraded_to: 'PR_READY',
-          reasons: [...details.reasons],
-          matched_files: [...details.matchedFiles],
-          file_count: details.fileCount,
-          pr_number: details.prNumber,
-          pr_url: details.prUrl,
-          head_sha: details.headSha,
-          decision_request_id: decision.value.id,
-          evaluated_at: now,
-        },
-      }
+    : isCommitPolicy
+      ? {
+          completion_target: 'merged',
+          commit_policy_downgrade: {
+            triggered: true,
+            downgraded_to: 'PR_READY',
+            reasons: [...details.reasons],
+            matched_files: [...details.matchedFiles],
+            file_count: details.fileCount,
+            pr_number: details.prNumber,
+            pr_url: details.prUrl,
+            head_sha: details.headSha,
+            decision_request_id: decision.value.id,
+            evaluated_at: now,
+          },
+        }
+      : {
+          completion_target: 'merged',
+          redline_downgrade: {
+            triggered: true,
+            downgraded_to: 'PR_READY',
+            reasons: [...details.reasons],
+            matched_files: [...details.matchedFiles],
+            file_count: details.fileCount,
+            pr_number: details.prNumber,
+            pr_url: details.prUrl,
+            head_sha: details.headSha,
+            decision_request_id: decision.value.id,
+            evaluated_at: now,
+          },
+        }
   await c.query(
     `UPDATE managed_ticket_task
      SET status='WAITING_HUMAN',

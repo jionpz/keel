@@ -32,7 +32,7 @@ export type ManagedWorkflowWritebackEvent =
   | 'cancelled'
 
 export interface ManagedPrGovernanceWritebackContext {
-  readonly tier: 'redline' | 'elevated_review' | 'pr_review_limit'
+  readonly tier: 'redline' | 'elevated_review' | 'pr_review_limit' | 'commit_policy'
   readonly prNumber: number
   readonly prUrl: string
   readonly headSha: string
@@ -418,7 +418,9 @@ function managedWritebackDetails(
             ? '红线阻断（`redline`）'
             : gov.tier === 'elevated_review'
               ? '加审门禁（`elevated_review`）'
-              : '外部审核返工上限（`pr_review_limit`）'
+              : gov.tier === 'commit_policy'
+                ? '提交规范模板校验失败（`commit_policy`）'
+                : '外部审核返工上限（`pr_review_limit`）'
         govLines.push(
           `- **触发层级**：${tierLabel}`,
           `- **关联 PR**：#${gov.prNumber}（${gov.prUrl}）· 提交 \`${gov.headSha}\``,

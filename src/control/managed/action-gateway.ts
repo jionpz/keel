@@ -13,6 +13,10 @@ import type {
 import { asRole } from '../../fact/db.js'
 import { syncTicketBranchWithBase } from '../../fact/git-push.js'
 import type { ManagedExecutionPermit } from '../../generated/managed.js'
+import {
+  type RenderedMergeCommitMessage,
+  renderMergeCommitMessage,
+} from '../../shared/commit-policy.js'
 import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
 import {
   blockAction,
@@ -45,7 +49,7 @@ import {
   type QualifyingReviewGate,
   verifyElevatedReviewGate,
 } from './merge-controller.js'
-import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
+import { commitMessage, diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 
 export interface ManagedActionGatewayDeps {
   readonly push: GitPushGateway
@@ -161,15 +165,17 @@ async function revalidate(
   })
 }
 
+type ApprovedPrTier = 'redline' | 'elevated' | 'commit_policy' | 'normal' | null
+
 interface VerifiedMergeEvidence extends QualifyingReviewGate {
-  readonly approvedTier: 'redline' | 'elevated' | 'normal' | null
+  readonly approvedTier: ApprovedPrTier
 }
 
 function readApprovedPrTier(
   handoff: unknown,
   headSha: string,
   resolutionId: string,
-): 'redline' | 'elevated' | 'normal' | null {
+): ApprovedPrTier {
   if (typeof handoff !== 'object' || handoff === null || Array.isArray(handoff)) return null
   const approval = (handoff as Record<string, unknown>).pr_decision_approval
   if (typeof approval !== 'object' || approval === null || Array.isArray(approval)) return null
@@ -177,9 +183,86 @@ function readApprovedPrTier(
   if (record.resolution_id !== resolutionId || record.head_sha !== headSha) return null
   return record.approved_tier === 'redline' ||
     record.approved_tier === 'elevated' ||
+    record.approved_tier === 'commit_policy' ||
     record.approved_tier === 'normal'
     ? record.approved_tier
     : null
+}
+
+function parseIssueNumberFromRef(externalIssue: string | null | undefined): number | null {
+  if (typeof externalIssue !== 'string') return null
+  const match = /#([1-9]\d*)$/.exec(externalIssue.trim())
+  if (match === null) return null
+  const parsed = Number(match[1])
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+async function resolveMergeCommitForIntent(
+  claim: ManagedActionOutboxClaim,
+  task: Awaited<ReturnType<typeof getManagedActionTask>> & object,
+  repo: NonNullable<Awaited<ReturnType<typeof getRepoBinding>>>,
+): Promise<Result<RenderedMergeCommitMessage>> {
+  const dbFacts = await asRole('keel_control', async (c) => {
+    const nodeRow = (
+      await c.query<{
+        id: string
+        workflow_id: string
+        node_external_issue: string | null
+        workflow_external_issue: string | null
+      }>(
+        `SELECT n.id, n.workflow_id,
+                n.external_issue AS node_external_issue,
+                w.external_issue AS workflow_external_issue
+         FROM managed_workflow_node n
+         JOIN managed_workflow w ON w.id = n.workflow_id
+         WHERE n.ticket_task_id=$1
+         ORDER BY n.graph_version DESC LIMIT 1`,
+        [task.id],
+      )
+    ).rows[0]
+    const claimRow =
+      nodeRow === undefined
+        ? undefined
+        : (
+            await c.query<{ issue_ref: string }>(
+              `SELECT issue_ref
+               FROM managed_issue_claim
+               WHERE (owner_kind='managed_node' AND owner_id=$1)
+                  OR (owner_kind='managed_workflow' AND owner_id=$2)
+               ORDER BY claimed_at DESC
+               LIMIT 1`,
+              [nodeRow.id, nodeRow.workflow_id],
+            )
+          ).rows[0]
+    const pushPrRow = (
+      await c.query<{ pr_title: string }>(
+        `SELECT pr_title FROM managed_action_intent
+         WHERE task_id=$1 AND action='push_and_pr' AND head_sha=$2
+         ORDER BY created_at DESC LIMIT 1`,
+        [task.id, claim.intent.head_sha],
+      )
+    ).rows[0]
+    return {
+      issueNumber:
+        parseIssueNumberFromRef(claimRow?.issue_ref) ??
+        parseIssueNumberFromRef(nodeRow?.node_external_issue) ??
+        parseIssueNumberFromRef(nodeRow?.workflow_external_issue) ??
+        null,
+      prTitle: pushPrRow?.pr_title ?? claim.intent.pr_title,
+    }
+  })
+  const fullCommitMsg = await commitMessage(task.worktree_path, claim.intent.head_sha)
+  const latestCommitSubject = fullCommitMsg?.split('\n')[0]
+  return renderMergeCommitMessage(repo.commit_policy, {
+    issueNumber: dbFacts.issueNumber,
+    issueTitle: task.ticket_title,
+    prNumber: claim.intent.pr_number ?? 0,
+    prTitle: dbFacts.prTitle,
+    ...(latestCommitSubject === undefined ? {} : { latestCommitSubject }),
+    defaultScope: repo.default_scope_paths?.[0] ?? null,
+    taskId: task.id,
+    headSha: claim.intent.head_sha,
+  })
 }
 
 async function validateMergeIntentEvidence(
@@ -223,7 +306,7 @@ async function validateMergeIntentEvidence(
           makeError('STALE_EVIDENCE', 'merge_pr 缺少与当前提交和 PR 匹配的 READY check 证据'),
         )
       }
-      let approvedTier: 'redline' | 'elevated' | 'normal' | null = null
+      let approvedTier: ApprovedPrTier = null
       if (claim.intent.decision !== undefined) {
         const decRow = await c.query<{ action_category: string }>(
           `SELECT r.action_category
@@ -272,39 +355,44 @@ async function validateMergeIntentEvidence(
   const governance = await evaluateTaskGovernanceForHead(task, repo, claim.intent.head_sha, prFiles)
   if (!governance.ok) return governance
   if (governance.value.tier === 'redline') {
-    if (dbCheck.value.approvedTier === 'redline') {
-      return ok(null)
-    }
-    return err(
-      makeError(
-        'PERMISSION_DENIED',
-        `REDLINE_DOWNGRADE: ${governance.value.redline.reasons.join('; ')}`,
-      ),
-    )
-  }
-  if (governance.value.tier === 'elevated') {
-    if (dbCheck.value.approvedTier === 'elevated' || dbCheck.value.approvedTier === 'redline') {
-      return ok(null)
-    }
-    const elevatedCheck = verifyElevatedReviewGate(
-      dbCheck.value.elevatedReviewGate,
-      claim.intent.head_sha,
-      diffValue,
-      repo,
-      task.handoff,
-      dbCheck.value.externalElevatedReviews,
-    )
-    if (!elevatedCheck.ok) {
-      const preview = governance.value.matchedFiles.slice(0, 5).join(', ')
-      const suffix =
-        governance.value.matchedFiles.length > 5
-          ? ` 等 ${governance.value.matchedFiles.length} 个文件`
-          : ''
+    if (dbCheck.value.approvedTier !== 'redline') {
       return err(
         makeError(
           'PERMISSION_DENIED',
-          `ELEVATED_DOWNGRADE: 命中加审路径（${preview}${suffix}）；${elevatedCheck.error.detail}`,
+          `REDLINE_DOWNGRADE: ${governance.value.redline.reasons.join('; ')}`,
         ),
+      )
+    }
+  } else if (governance.value.tier === 'elevated') {
+    if (dbCheck.value.approvedTier !== 'elevated' && dbCheck.value.approvedTier !== 'redline') {
+      const elevatedCheck = verifyElevatedReviewGate(
+        dbCheck.value.elevatedReviewGate,
+        claim.intent.head_sha,
+        diffValue,
+        repo,
+        task.handoff,
+        dbCheck.value.externalElevatedReviews,
+      )
+      if (!elevatedCheck.ok) {
+        const preview = governance.value.matchedFiles.slice(0, 5).join(', ')
+        const suffix =
+          governance.value.matchedFiles.length > 5
+            ? ` 等 ${governance.value.matchedFiles.length} 个文件`
+            : ''
+        return err(
+          makeError(
+            'PERMISSION_DENIED',
+            `ELEVATED_DOWNGRADE: 命中加审路径（${preview}${suffix}）；${elevatedCheck.error.detail}`,
+          ),
+        )
+      }
+    }
+  }
+  if (dbCheck.value.approvedTier !== 'commit_policy') {
+    const renderedCommit = await resolveMergeCommitForIntent(claim, task, repo)
+    if (!renderedCommit.ok) {
+      return err(
+        makeError('PERMISSION_DENIED', `COMMIT_POLICY_DOWNGRADE: ${renderedCommit.error.detail}`),
       )
     }
   }
@@ -434,7 +522,8 @@ async function acquireExecutingPermit(
   if (!valid.ok) {
     const isRedline = valid.error.detail.startsWith('REDLINE_DOWNGRADE:')
     const isElevated = valid.error.detail.startsWith('ELEVATED_DOWNGRADE:')
-    if (claim.intent.action === 'merge_pr' && (isRedline || isElevated)) {
+    const isCommitPolicy = valid.error.detail.startsWith('COMMIT_POLICY_DOWNGRADE:')
+    if (claim.intent.action === 'merge_pr' && (isRedline || isElevated || isCommitPolicy)) {
       const task = await getManagedActionTask(claim.intent.task_id)
       const repo = await getRepoBinding(claim.intent.repo_id)
       if (task !== null && repo !== null && claim.intent.pr_number !== undefined) {
@@ -458,16 +547,17 @@ async function acquireExecutingPermit(
           claim.intent.pr_number,
           claim.outbox.remote_url,
         )
-        const matchedFiles =
-          governance.ok && governance.value.tier === 'redline'
+        const matchedFiles = isCommitPolicy
+          ? []
+          : governance.ok && governance.value.tier === 'redline'
             ? governance.value.redline.matchedFiles
             : governance.ok && governance.value.tier === 'elevated'
               ? governance.value.matchedFiles
               : []
         const reasons =
-          governance.ok && governance.value.tier === 'redline'
+          !isCommitPolicy && governance.ok && governance.value.tier === 'redline'
             ? governance.value.redline.reasons
-            : [valid.error.detail.replace(/^(?:REDLINE|ELEVATED)_DOWNGRADE:\s*/, '')]
+            : [valid.error.detail.replace(/^(?:REDLINE|ELEVATED|COMMIT_POLICY)_DOWNGRADE:\s*/, '')]
         const decision = await downgradeMergeClaimOnRedline(
           claim,
           {
@@ -480,7 +570,11 @@ async function acquireExecutingPermit(
             reasons,
             matchedFiles,
             fileCount: governance.ok ? governance.value.fileCount : 0,
-            actionCategory: isElevated ? 'merge_pr.elevated_review' : 'merge_pr.redline',
+            actionCategory: isElevated
+              ? 'merge_pr.elevated_review'
+              : isCommitPolicy
+                ? 'merge_pr.commit_policy'
+                : 'merge_pr.redline',
           },
           now,
         )
@@ -632,12 +726,48 @@ async function executeMergeClaim(
     }
   }
 
+  const taskForMerge = await getManagedActionTask(claim.intent.task_id)
+  const repoForMerge = await getRepoBinding(claim.intent.repo_id)
+  const approvedTierForMerge =
+    taskForMerge !== null && claim.intent.decision?.resolution_id !== undefined
+      ? readApprovedPrTier(
+          taskForMerge.handoff,
+          claim.intent.head_sha,
+          claim.intent.decision.resolution_id,
+        )
+      : null
+  let renderedMergeCommit: RenderedMergeCommitMessage = {}
+  if (taskForMerge !== null && repoForMerge !== null) {
+    const commitRendered = await resolveMergeCommitForIntent(claim, taskForMerge, repoForMerge)
+    if (!commitRendered.ok) {
+      if (approvedTierForMerge !== 'commit_policy') {
+        const settled = await settleActionFailure(
+          claim,
+          permit,
+          'FAILED',
+          `COMMIT_POLICY_DOWNGRADE: ${commitRendered.error.detail}`,
+          now,
+        )
+        if (!settled.ok) return settled
+        return ok(result(claim, settled.value.status, { error: commitRendered.error.detail }))
+      }
+    } else {
+      renderedMergeCommit = commitRendered.value
+    }
+  }
+
   const merged = await mergeGw.mergePullRequest({
     repoId: claim.intent.repo_id,
     remoteUrl: claim.intent.remote_url,
     prNumber,
     expectedHeadSha: claim.intent.head_sha,
     mergeMethod,
+    ...(renderedMergeCommit.commitTitle === undefined
+      ? {}
+      : { commitTitle: renderedMergeCommit.commitTitle }),
+    ...(renderedMergeCommit.commitMessage === undefined
+      ? {}
+      : { commitMessage: renderedMergeCommit.commitMessage }),
   })
   if (!merged.ok) {
     if (merged.error.kind === 'CONFLICT' && isBehindConflictMessage(merged.error.detail)) {

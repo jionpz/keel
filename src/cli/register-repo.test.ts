@@ -139,7 +139,7 @@ describe('仓库提交配置注册', () => {
       async (c) =>
         (
           await c.query(
-            'SELECT commit_author, commit_message_template, commit_message_check, commit_types, commit_scopes FROM repo WHERE remote_url=$1',
+            'SELECT commit_author, commit_message_template, commit_message_check, commit_types, commit_scopes, merge_commit_title_template, merge_commit_body_template FROM repo WHERE remote_url=$1',
             [url],
           )
         ).rows[0],
@@ -154,6 +154,8 @@ describe('仓库提交配置注册', () => {
       commit_message_check: null,
       commit_types: null,
       commit_scopes: null,
+      merge_commit_title_template: null,
+      merge_commit_body_template: null,
     })
     const configured = await run([
       url,
@@ -167,6 +169,10 @@ describe('仓库提交配置注册', () => {
       'feat,fix',
       '--commit-scopes',
       'control,fact',
+      '--merge-commit-title-template',
+      '{type}({scope}): {summary} (#{issue_number})',
+      '--merge-commit-body-template',
+      'Closes #{issue_number} via PR #{pr_number}',
     ])
     expect(configured.exitCode, configured.stderr).toBeUndefined()
     const before = await policy(url)
@@ -176,6 +182,8 @@ describe('仓库提交配置注册', () => {
       commit_message_check: '^fix',
       commit_types: ['feat', 'fix'],
       commit_scopes: ['control', 'fact'],
+      merge_commit_title_template: '{type}({scope}): {summary} (#{issue_number})',
+      merge_commit_body_template: 'Closes #{issue_number} via PR #{pr_number}',
     })
     await run([url])
     await run([url, '--issue-label', 'ready'])
@@ -198,6 +206,8 @@ describe('仓库提交配置注册', () => {
     ['--commit-scopes', ''],
     ['--commit-message-check', '['],
     ['--commit-message-template', '{type}({scope}): {summary}'],
+    ['--merge-commit-title-template', '{unknown_var}'],
+    ['--merge-commit-body-template', 'unclosed {issue_number'],
   ])('非法参数零写入且不破坏已有配置：%j', async (...flags) => {
     const url = remote('invalid-policy')
     expect((await run([url, ...flags])).exitCode).toBe(1)
