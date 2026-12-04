@@ -38,6 +38,10 @@ import {
   rollbackProjectMemorySummary,
 } from '../control/managed/memory-store.js'
 import {
+  type ManagedPrDecisionKind,
+  resolveManagedPrDecision,
+} from '../control/managed/pr-decision-control.js'
+import {
   createManagedInvestigation,
   listManagedQuestions,
   tickManaged,
@@ -86,7 +90,9 @@ import { GitHubProvider } from '../fact/github-provider.js'
 import type { DelegationPolicyVersion } from '../generated/managed.js'
 import { createStopToken, interruptibleSleep } from '../ingress/poller.js'
 import { MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
+import { parseReviewReworkConfig } from '../shared/review-config.js'
 import { loadManagedHarnessRouting, type ManagedHarnessRouting } from './managed-harness-routing.js'
+import { githubPrGatewaysFromEnv } from './pr-gateways.js'
 import {
   createHarnessAdapter,
   type HarnessId,
@@ -232,6 +238,7 @@ ticket-tick [--task TASK_UUID] [--harness omp|claude|pi] [--model ID]
 ticket-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi] [--model ID]
 ticket-answer REQUEST_UUID --revision N --option OPTION_ID
 ticket-override REQUEST_UUID --revision N --option OPTION_ID --reason TEXT
+ticket-pr-decide TASK_UUID --decision approve|reject|rework --head-sha SHA [--feedback TEXT] [--reason TEXT]
 ticket-pause TASK_UUID --reason TEXT
 ticket-cancel TASK_UUID --reason TEXT
 ticket-resume TASK_UUID
@@ -432,6 +439,36 @@ execute→verify→review→land；阶段执行器不 push，
         if (rest.length !== 1) throw new Error('用法：managed ticket-resume <task UUID>')
         const taskId = uuid(rest[0] ?? '', 'task ID')
         const result = await resumeManagedTicket(taskId, new Date().toISOString())
+        if (!result.ok) throw new Error(result.error.detail)
+        printJson(result.value)
+        return
+      }
+      case 'ticket-pr-decide': {
+        if (rest[0]?.startsWith('--'))
+          throw new Error(
+            '用法：managed ticket-pr-decide <task UUID> --decision approve|reject|rework --head-sha SHA [--feedback TEXT] [--reason TEXT]',
+          )
+        const taskId = uuid(rest[0] ?? '', 'task ID')
+        const flags = parseFlags(rest.slice(1), ['decision', 'head-sha', 'feedback', 'reason'])
+        const rawDecision = required(flags, 'decision')
+        if (rawDecision !== 'approve' && rawDecision !== 'reject' && rawDecision !== 'rework') {
+          throw new Error('--decision 必须是 approve | reject | rework')
+        }
+        const headSha = required(flags, 'head-sha')
+        const feedback = optional(flags, 'feedback')
+        const reason = optional(flags, 'reason')
+        const reviewRework = parseReviewReworkConfig(process.env)
+        if (!reviewRework.ok) throw new Error(reviewRework.error.detail)
+        const result = await resolveManagedPrDecision({
+          taskId,
+          decision: rawDecision as ManagedPrDecisionKind,
+          headSha,
+          ...(feedback === undefined ? {} : { feedback }),
+          ...(reason === undefined ? {} : { reason }),
+          maxPrReworkRounds: reviewRework.value.maxRounds,
+          ...githubPrGatewaysFromEnv(),
+          now: new Date().toISOString(),
+        })
         if (!result.ok) throw new Error(result.error.detail)
         printJson(result.value)
         return
@@ -778,7 +815,7 @@ execute→verify→review→land；阶段执行器不 push，
       }
       default:
         throw new Error(
-          '用法：managed investigate|status|questions|answer|worker|ticket-create|ticket-status|ticket-stages|ticket-tick|ticket-worker|ticket-answer|workflow-create|workflow-plan|workflow-status|workflow-list|workflow-retry|workflow-tick|workflow-worker|action-list|action-gateway|action-reconcile|action-retry|action-check-gateway|action-checks|action-check-reconcile|action-check-reobserve|memory-status|memory-summary|memory-publish|memory-reject|memory-rollback|memory-retrieve|memory-promote',
+          '用法：managed investigate|status|questions|answer|worker|ticket-create|ticket-status|ticket-stages|ticket-tick|ticket-worker|ticket-answer|ticket-override|ticket-pr-decide|workflow-create|workflow-plan|workflow-status|workflow-list|workflow-retry|workflow-tick|workflow-worker|action-list|action-gateway|action-reconcile|action-retry|action-check-gateway|action-checks|action-check-reconcile|action-check-reobserve|memory-status|memory-summary|memory-publish|memory-reject|memory-rollback|memory-retrieve|memory-promote',
         )
     }
   } catch (error) {

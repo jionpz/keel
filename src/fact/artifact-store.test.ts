@@ -407,6 +407,7 @@ describe('schema 与代码的一致性', () => {
         'managed_workflow_evidence',
         'managed_workflow_graph',
         'managed_workflow_node',
+        'managed_pr_review_revision',
         'pr_review_revision',
         'repo',
         'run',
@@ -455,6 +456,26 @@ describe('schema 与代码的一致性', () => {
       c.query<{ privilege_type: string }>(
         `SELECT privilege_type FROM information_schema.role_table_grants
          WHERE grantee='keel_execution' AND table_name='pr_review_revision'`,
+      ),
+    )
+    expect(execPrivs.rows).toEqual([])
+  })
+
+  it('keel_control 对 managed_pr_review_revision 有 SELECT/INSERT/UPDATE，keel_execution 无权限（#245）', async () => {
+    const controlPrivs = await asOwner((c) =>
+      c.query<{ privilege_type: string }>(
+        `SELECT privilege_type FROM information_schema.role_table_grants
+         WHERE grantee='keel_control' AND table_name='managed_pr_review_revision'`,
+      ),
+    )
+    expect(controlPrivs.rows.map((x) => x.privilege_type).sort()).toEqual(
+      ['INSERT', 'SELECT', 'UPDATE'].sort(),
+    )
+
+    const execPrivs = await asOwner((c) =>
+      c.query<{ privilege_type: string }>(
+        `SELECT privilege_type FROM information_schema.role_table_grants
+         WHERE grantee='keel_execution' AND table_name='managed_pr_review_revision'`,
       ),
     )
     expect(execPrivs.rows).toEqual([])

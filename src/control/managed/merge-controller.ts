@@ -326,7 +326,11 @@ export async function downgradeTaskOnRedlineInTx(
       decision_key: decisionKey,
       kind: 'approval',
       question: question.slice(0, 16000),
-      options: ['人工完成合并后继续归档', '暂停或取消自动合并'],
+      options: [
+        '批准合并当前 PR（走受控 merge_pr）',
+        '带修改意见退回 execute 返工',
+        '否决并关闭 PR / 取消任务',
+      ],
       action_category: category,
       impact: {
         environment: 'production',

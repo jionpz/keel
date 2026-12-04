@@ -143,7 +143,10 @@ export async function enqueueActionIntent(
   const intentId = randomUUID()
   const outboxId = randomUUID()
   const action = input.action ?? 'push_and_pr'
-  const idempotencyKey = `ticket:${input.task_id}:${action}:${input.head_sha}`
+  const idempotencyKey =
+    input.decision === undefined
+      ? `ticket:${input.task_id}:${action}:${input.head_sha}`
+      : `ticket:${input.task_id}:${action}:${input.head_sha}:decision:${input.decision.resolution_id}`
   await c.query(
     `INSERT INTO managed_action_intent(
       id,task_id,project_id,repo_id,action,remote_url,base_branch,head_branch,
@@ -240,28 +243,44 @@ export interface EnqueueMergeActionInput extends Omit<EnqueueActionInput, 'actio
   readonly delete_branch: boolean
   readonly review_evidence_digest: string
   readonly check_evidence_digest: string
+  readonly allowedFromStatuses?: readonly ('PR_READY' | 'WAITING_HUMAN')[]
+  readonly clearPendingDecision?: boolean
+  readonly incrementControlGeneration?: boolean
+  readonly extraHandoff?: Readonly<Record<string, unknown>>
 }
 
 /**
- * 在同一控制事务中入队 merge_pr 动作意图与 outbox，并把任务从 PR_READY 推进到 MERGING。
+ * 在同一控制事务中入队 merge_pr 动作意图与 outbox，并把任务从 PR_READY（或经人批准的 WAITING_HUMAN）推进到 MERGING。
  */
 export async function enqueueMergeActionIntent(
   c: PoolClient,
   input: EnqueueMergeActionInput,
 ): Promise<EnqueuedAction> {
   const enqueued = await enqueueActionIntent(c, { ...input, action: 'merge_pr' })
+  const allowedStatuses = input.allowedFromStatuses ?? ['PR_READY']
+  const extraHandoff = input.extraHandoff ?? {}
+  const setClauses = [
+    `status='MERGING'`,
+    `handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb`,
+    ...(input.clearPendingDecision === true
+      ? ['pending_decision_id=NULL', 'pending_decision_revision=NULL']
+      : []),
+    ...(input.incrementControlGeneration === true
+      ? ['control_generation=control_generation+1']
+      : []),
+    'lease_token=NULL',
+    'lease_until=NULL',
+    'last_error=NULL',
+    'updated_at=$3',
+  ]
   const updated = await c.query(
     `UPDATE managed_ticket_task
-     SET status='MERGING',
-         handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
-         lease_token=NULL,
-         lease_until=NULL,
-         last_error=NULL,
-         updated_at=$3
-     WHERE id=$1 AND status='PR_READY'`,
+     SET ${setClauses.join(', ')}
+     WHERE id=$1 AND status = ANY($4::text[])`,
     [
       input.task_id,
       JSON.stringify({
+        ...extraHandoff,
         completion_target: 'merged',
         merge_intent: {
           action_intent_id: enqueued.intentId,
@@ -277,10 +296,14 @@ export async function enqueueMergeActionIntent(
         },
       }),
       input.created_at,
+      allowedStatuses,
     ],
   )
   if (updated.rowCount !== 1) {
-    throw makeError('CONFLICT', 'ticket task 已不在 PR_READY 状态，拒绝入队 merge_pr')
+    throw makeError(
+      'CONFLICT',
+      `ticket task 已不在 ${allowedStatuses.join('/')} 状态，拒绝入队 merge_pr`,
+    )
   }
   await ticketEvent(c, input.task_id, 'ManagedMergeQueued', {
     actionIntentId: enqueued.intentId,
@@ -715,6 +738,12 @@ export async function settleActionSuccess(
     } else {
       return err(makeError('CONFLICT', `ticket task 当前是 ${task.status}，不能写入成功结算`))
     }
+    await c.query(
+      `UPDATE managed_pr_review_revision
+       SET outcome='pushed', pushed_sha=$3, updated_at=$4
+       WHERE task_id=$1 AND pr_number=$2 AND outcome='revising'`,
+      [claim.intent.task_id, pullRequest.number, claim.intent.head_sha, now],
+    )
     await ticketEvent(c, claim.intent.task_id, 'ManagedActionSucceeded', {
       outboxId: claim.outbox.id,
       permitId: permit.id,

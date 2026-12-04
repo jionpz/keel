@@ -289,6 +289,7 @@ export interface TicketDetailResponse {
     readonly attempts: number
     readonly max_attempts: number
     readonly rework_count: number
+    readonly pr_rework_count?: number
     readonly pending_decision_id: string | null
     readonly pending_decision_revision: number | null
     readonly last_error: string | null

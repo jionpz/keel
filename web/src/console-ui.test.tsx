@@ -3530,4 +3530,202 @@ describe('UX 简化与状态一致性补充用例', () => {
       expect(window.location.hash).toContain('item=target')
     })
   })
+
+  it('T2 (#245): PR 降级 WAITING_HUMAN 渲染放行/返工/否决控件并按选项校验与提交 /pr-decision', async () => {
+    const ticketUuid = '55555555-5555-4555-8555-555555555555'
+    const workflowUuid = '66666666-6666-4666-8666-666666666666'
+    const decisionUuid = '77777777-7777-4777-8777-777777777777'
+    const headSha = 'a'.repeat(40)
+    const metaTag = document.createElement('meta')
+    metaTag.name = 'keel-console-token'
+    metaTag.content = 't2-pr-decision-token'
+    document.head.appendChild(metaTag)
+
+    window.location.hash = ''
+    const posts: { url: string; body: string }[] = []
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const okJson = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      if (method === 'POST') {
+        posts.push({ url, body: String(init?.body ?? '') })
+        return okJson({ ok: true, taskId: ticketUuid, status: 'READY' })
+      }
+      if (url === '/api/meta') {
+        return okJson({
+          statuses: { stage: [], gate: [], terminal: [] },
+          statusLabels: {},
+          eventLabels: {},
+          managedStatusLabels: { WAITING_HUMAN: '等人工' },
+          managedStageLabels: { land: '交付合并' },
+          managedEventLabels: {},
+          mainPath: [],
+          transitions: [],
+        })
+      }
+      if (url === '/api/tasks') {
+        return okJson({
+          tasks: [],
+          repos: [
+            {
+              id: 'r1',
+              provider: 'github',
+              repo: 'https://github.com/jionpz/keel.git',
+              default_branch: 'main',
+            },
+          ],
+        })
+      }
+      if (url === '/api/workflows') {
+        return okJson({
+          workflows: [
+            {
+              id: workflowUuid,
+              repo_id: 'r1',
+              repo: 'https://github.com/jionpz/keel.git',
+              repo_provider: 'github',
+              status: 'RUNNING',
+              current_graph_version: 1,
+              request: 'PR 决策演示',
+              scope_paths: ['src'],
+              external_issue: 'jionpz/keel#245',
+              completion_target: 'merged',
+              created_at: '2026-12-01T00:00:00Z',
+              updated_at: '2026-12-01T00:10:00Z',
+              activity_at: '2026-12-01T00:10:00Z',
+              node_count: 1,
+              archived_count: 0,
+              waiting_human: 1,
+              failed_count: 0,
+              run_count: 1,
+              tickets: [
+                {
+                  id: 'n1',
+                  node_key: 't1',
+                  ticket_id: 't1',
+                  ticket_title: '受控 PR 裁决',
+                  status: 'WAITING_HUMAN',
+                  ticket_task_id: ticketUuid,
+                  ticket_status: 'WAITING_HUMAN',
+                  decision_status: 'WAITING_HUMAN',
+                  current_stage: 'land',
+                  attempts: 1,
+                  run_count: 1,
+                  updated_at: '2026-12-01T00:10:00Z',
+                  activity_at: '2026-12-01T00:10:00Z',
+                },
+              ],
+            },
+          ],
+        })
+      }
+      if (url === `/api/tickets/${ticketUuid}`) {
+        return okJson({
+          projection: 'jstack-managed-v1',
+          ticket: {
+            id: ticketUuid,
+            repo_id: 'r1',
+            package_digest: 'b'.repeat(64),
+            ticket_id: 't1',
+            ticket_title: '受控 PR 裁决',
+            baseline_commit: '0'.repeat(40),
+            worktree_path: '/tmp/wt',
+            current_stage: 'land',
+            status: 'WAITING_HUMAN',
+            completion_target: 'merged',
+            attempts: 1,
+            max_attempts: 4,
+            rework_count: 0,
+            pr_rework_count: 0,
+            pending_decision_id: decisionUuid,
+            pending_decision_revision: 1,
+            last_error: 'REDLINE_DOWNGRADE: 命中 protected_paths',
+            handoff: {
+              redline_downgrade: {
+                triggered: true,
+                pr_number: 42,
+                pr_url: 'https://github.com/jionpz/keel/pull/42',
+                head_sha: headSha,
+              },
+            },
+            created_at: '2026-12-01T00:00:00Z',
+            updated_at: '2026-12-01T00:10:00Z',
+            repo: 'https://github.com/jionpz/keel.git',
+            repo_provider: 'github',
+            default_branch: 'main',
+          },
+          node: {
+            id: 'n1',
+            workflow_id: workflowUuid,
+            node_key: 't1',
+            title: '受控 PR 裁决',
+            status: 'WAITING_HUMAN',
+            ticket_task_id: ticketUuid,
+            workflow_external_issue: 'jionpz/keel#245',
+          },
+          siblings: [],
+          stages: [],
+          events: [],
+          decisions: [
+            {
+              id: decisionUuid,
+              revision: 1,
+              decision_key: 'merge-redline.1',
+              kind: 'approval',
+              question: 'PR #42 触发自动合并红线，请人工决定如何处理。',
+              options: [
+                { id: 'option-1', label: '批准合并当前 PR（走受控 merge_pr）' },
+                { id: 'option-2', label: '带修改意见退回 execute 返工' },
+                { id: 'option-3', label: '否决并关闭 PR / 取消任务' },
+              ],
+              action_category: 'merge_pr.redline',
+              status: 'WAITING_HUMAN',
+              created_at: '2026-12-01T00:10:00Z',
+              updated_at: '2026-12-01T00:10:00Z',
+            },
+          ],
+          proposals: [],
+          resolutions: [],
+          actions: [],
+          checkTargets: [],
+          evidence: [],
+        })
+      }
+      return okJson({})
+    })
+
+    render(<App />)
+
+    await waitFor(() => {
+      expect(screen.getByText('批准合并当前 PR')).toBeTruthy()
+      expect(screen.getByText('带修改意见退回返工')).toBeTruthy()
+      expect(screen.getByText('否决并关闭 PR')).toBeTruthy()
+    })
+
+    // 切换到 rework，未填修改意见时禁用发送，填写后提交到 /pr-decision
+    fireEvent.click(screen.getByText('带修改意见退回返工'))
+    expect((screen.getByRole('button', { name: /发送/ }) as HTMLButtonElement).disabled).toBe(true)
+
+    fireEvent.change(screen.getByPlaceholderText(/输入修改意见/), {
+      target: { value: '补充单元测试覆盖' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+
+    await waitFor(() => {
+      expect(posts).toHaveLength(1)
+      expect(posts[0]?.url).toBe(`/api/tickets/${ticketUuid}/pr-decision`)
+      expect(JSON.parse(posts[0]?.body ?? '{}')).toEqual({
+        decision: 'rework',
+        head_sha: headSha,
+        feedback: '补充单元测试覆盖',
+      })
+    })
+
+    metaTag.remove()
+  })
 })

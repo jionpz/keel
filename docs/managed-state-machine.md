@@ -155,8 +155,11 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
   - 命中红线（`repo.protected_paths`、`max_auto_merge_files` 及内建关键路径如 `.github/workflows/**`、`migrations/**`）时自动降级 `WAITING_HUMAN`（`merge_pr.redline`），保留开放 PR 等待人工确认，绝不调用合并接口；
   - 若开启仓库加审（`elevated_review = 'on'`）且改动命中 `elevated_paths`（且未命中红线），阶段执行按 workflow 创建时快照在普通 `review` 0 findings 后追加独立加审（绑定 `reviewed_commit`、`diff_digest` 与遍数）；`merge_pr` 签发 `ExecutionPermit` 前重读实时 `repo` 配置，若缺有效加审证据或加审不可用则自动降级为 `PR_READY + WAITING_HUMAN`（`merge_pr.elevated_review`）；
 - `DelegationPolicyVersion` 对 `merge_pr` 声明了精确匹配（非通配符）的 `resource_selectors`、`environments`、`reversibility` 与 `required_checks`；策略撤销或分支 `behind` 会在 `acquireExecutingPermit` / `executeMergeClaim` 阶段重新校验并阻断或同步返工。
-- PR 必需检查红灯（`PR_CHECKS_FAILED`）先由 `check-rework.ts` 在重试与授权预算内自动派发修复返工；执行进程、租约、outbox、PR 与 CI 各有独立状态，不能从其中
-  一个推断另一个成功。
+- PR 必需检查红灯（`PR_CHECKS_FAILED`）先由 `check-rework.ts` 在重试与授权预算内自动派发修复返工；执行进程、租约、outbox、PR 与 CI 各有独立状态，不能从其中一个推断另一个成功。
+- 停留在 `WAITING_HUMAN`（如 `merge_pr.redline` / `merge_pr.elevated_review` / `merge_pr.review_rework_limit`）或 `PR_READY` 的 PR 任务，由 `pr-decision-control.ts` 严格校验 `head_sha` 后提供三类受控处置：
+  - `approve`：记录 `human_confirmed` 决议并入队绑定当前 `head_sha` 与 `decision` 的 `merge_pr` 意图进入 `MERGING`（已批准对应层级的门禁不再重复降级）；
+  - `reject`：记录决议、关闭远端 PR 并取消任务与工作流节点（`CANCELLED`），递增 `control_generation` 并回写取消原因；
+  - `rework`（及受信外部 `review:v1 verdict=changes` 轮询 `pr-review-poller.ts`）：在 `pr_rework_count` 未超限时记录 `managed_pr_review_revision`、失效 `verify`/`review`/`land` 证据，带意见回到 `execute` 生成新提交重走完整门禁与 PR 更新，超限则停在 `WAITING_HUMAN` 并回写。
 
 `PR_CHECKS_FAILED` 的检查红灯与观测超时可以请求人工 `DecisionRequest`。若绑定的 PR
 仍开放，且原授权、控制代次、分支、提交和 diff 全部通过复核，可由操作员答复精确

@@ -186,6 +186,7 @@ pnpm keel managed ticket-pause <task-uuid> --reason '...'
 pnpm keel managed ticket-cancel <task-uuid> --reason '...'
 pnpm keel managed ticket-resume <task-uuid>
 pnpm keel managed ticket-override <request-uuid> --revision N --option OPTION --reason '...'
+pnpm keel managed ticket-pr-decide <task-uuid> --decision approve|reject|rework --head-sha <40-hex> [--feedback '...'] [--reason '...']
 pnpm keel managed policy-list --project <repo-uuid>
 pnpm keel managed policy-publish <policy.json> --owner <owner> --confirm
 pnpm keel managed policy-revoke <policy-uuid> --owner <owner> --reason '...' --confirm

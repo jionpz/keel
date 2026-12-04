@@ -120,6 +120,12 @@ export type ManagedTicketWritebackInput =
         readonly headSha: string
       }
     }
+  | {
+      readonly ticketTaskId: string
+      readonly event: 'cancelled'
+      readonly now: string
+      readonly reason?: string | null
+    }
 
 const EXTERNAL_ISSUE_REF = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)#([1-9]\d*)$/
 
