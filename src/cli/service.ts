@@ -1,8 +1,10 @@
 /** JT-06 统一服务入口与无副作用健康检查。 */
 
+import type { GitPushGateway } from '../contracts/git-push.js'
+import type { ManagedInference } from '../contracts/managed.js'
 import { WorkflowDriver } from '../control/driver/driver.js'
 import { LivenessStore } from '../control/liveness/store.js'
-import type { ManagedTicketWorker } from '../control/managed/ticket-runtime.js'
+import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import { RuleBasedPolicyEngine } from '../control/policy/engine.js'
 import { DEFAULT_RULESET } from '../control/policy/ruleset.js'
 import {
@@ -39,13 +41,12 @@ import { parseArgs } from './argv.js'
 import { resolveHumanReviewTtlMs } from './human-review-ttl.js'
 import { createManagedTicketWorker } from './managed.js'
 import { loadManagedHarnessRouting } from './managed-harness-routing.js'
-import { buildPollerRuntime } from './poller.js'
+import { buildPollerRuntime, type PollerMainDeps } from './poller.js'
 import {
   type CiMode,
   type HarnessId,
   parseCiMode,
   parseWallClock,
-  resolveHarness,
   resolveOptionalModel,
 } from './run-task.js'
 
@@ -95,21 +96,25 @@ export interface ServiceMainDeps {
   readonly signals?: ServiceSignalSource
   readonly now?: () => string
   readonly components?: readonly ServiceComponent[]
-  readonly worker?: ManagedTicketWorker
+  readonly worker?: ManagedWorkflowWorker
+  readonly infer?: ManagedInference
+  readonly push?: GitPushGateway
+  readonly provider?: GitHubProvider
+  readonly pollerDeps?: PollerMainDeps
   readonly closePool?: () => Promise<void>
 }
 
 export const SERVICE_HELP = `用法: keel serve [选项]
 
-统一常驻服务：决策/天问、ticket 与 workflow 执行、项目摘要草稿、timer/巡检、
-受控 action outbox 和 required checks。SIGTERM/SIGINT 停止新认领，等待当前动作
-到达安全边界后退出。
+统一常驻服务：GitHub issue 双引擎接入、决策/天问、ticket 与 workflow 执行、
+项目摘要草稿、timer/巡检、受控 action outbox、issue 回写投递和 required checks。
+SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出。
 
 选项:
-  --harness omp|claude|pi   显式指定时统一覆盖 managed 阶段的 Harness
+  --harness omp|claude|pi   显式指定时统一覆盖 managed 阶段与 ingress 预检的 Harness
   --model <id>              也可设 KEEL_MODEL；未指定时不传模型
   --no-ingress              不运行 GitHub issue 接入 poller（默认运行）
-  --ci passed|failed|real   ingress 使用的 CI 模式，缺省 real
+  --ci passed|failed|real   ingress legacy 任务使用的 CI 模式，缺省 real
   --concurrency <n>         ingress 在途驱动上限，缺省 3
   --ingress-interval <ms>   ingress 扫描间隔，缺省 60000
   --managed-interval <ms>   managed 空闲轮询间隔，缺省 1000
@@ -118,18 +123,25 @@ export const SERVICE_HELP = `用法: keel serve [选项]
   --maintenance-interval <ms> timer/巡检间隔，缺省 5000
   --memory-interval <ms>    摘要草稿扫描间隔，缺省 30000
   --heartbeat-ms <ms>       角色心跳最长间隔，缺省 10000
-  --wall-clock <秒>         --ingress 的 legacy stage 墙钟覆盖
+  --wall-clock <秒>         --ingress 的 legacy-v01 stage 墙钟覆盖
   --help, -h
 
 说明:
-  ingress 仍驱动 legacy-v01 issue 任务；--no-ingress 时只管理已持久化的 managed 工作。
+  ingress 按仓库 ingress_engine（legacy | managed）分派 open issue：managed 仓库自动基于
+  remote_mirror 基线创建 workflow 并由本服务持续推进至 PR_READY，含关闭对账与 PR 未合并重驱动；
+  --no-ingress 时仅推进已持久化工作。
+  outbox 同步投递 issue_delivery 中的 GitHub 评论回写（同时覆盖 legacy 与 managed）。
+  KEEL_JSTACK_ROUTE_PACKAGE 为 managed 仓库提供全局 pr_ready route 包路径回退。
   KEEL_MANAGED_HARNESS_ROUTING_FILE 提供 managed 阶段路由；缺省读取 KEEL_HARNESS。
   KEEL_MODEL_PROFILES_FILE / KEEL_MODEL_PROFILE 提供部署方模型路由；项目不预设模型。
   摘要组件只生成 DRAFT，发布/回滚仍需 owner 显式命令。
   同一数据库只允许一个 serve；启用 ingress 时还会与独立 poller 互斥。`
 
 function buildDefaultComponents(options: {
-  readonly worker: ManagedTicketWorker
+  readonly worker: ManagedWorkflowWorker
+  readonly infer?: ManagedInference
+  readonly push?: GitPushGateway
+  readonly provider?: GitHubProvider
   readonly harness: HarnessId
   readonly model?: string
   readonly modelRouting: ModelRoutingSettings
@@ -148,17 +160,23 @@ function buildDefaultComponents(options: {
     readonly deps: Awaited<ReturnType<typeof buildPollerRuntime>>['deps']
   }
 }): readonly ServiceComponent[] {
-  const provider = new GitHubProvider()
+  const provider = options.provider ?? new GitHubProvider()
+  const workflowWorker: ManagedWorkflowWorker =
+    options.worker.pullRequests === undefined
+      ? { ...options.worker, pullRequests: provider }
+      : options.worker
   const ttl = resolveHumanReviewTtlMs(process.env.KEEL_HUMAN_REVIEW_TTL_H)
   if (!ttl.ok) throw new Error(ttl.error.detail)
   const components: ServiceComponent[] = [
     {
       ...createManagedComponent({
-        worker: options.worker,
-        infer: createIsolatedManagedInference(options.harness, {
-          ...(options.model === undefined ? {} : { model: options.model }),
-          routing: options.modelRouting,
-        }),
+        worker: workflowWorker,
+        infer:
+          options.infer ??
+          createIsolatedManagedInference(options.harness, {
+            ...(options.model === undefined ? {} : { model: options.model }),
+            routing: options.modelRouting,
+          }),
       }),
       intervalMs: options.intervals.managed,
     },
@@ -185,10 +203,11 @@ function buildDefaultComponents(options: {
     {
       ...createOutboxComponent({
         deps: {
-          push: new GitCliPushGateway(),
+          push: options.push ?? new GitCliPushGateway(),
           pullRequests: provider,
           checkTimeoutMs: DEFAULT_CHECK_TIMEOUT_MS,
         },
+        issues: provider,
         intervalMs: options.intervals.outbox,
       }),
     },
@@ -273,15 +292,14 @@ export async function serveMain(
     const withIngress = flags['no-ingress'] !== true
     const cliHarness = optionalString(flags, 'harness')
     const harnessRouting = loadManagedHarnessRouting(cliHarness, process.env)
-    const ingressHarness = withIngress ? resolveHarness(cliHarness, process.env.KEEL_HARNESS) : null
-    if (ingressHarness !== null && !ingressHarness.ok) throw new Error(ingressHarness.error.detail)
+    const ingressHarness = withIngress ? harnessRouting.defaultHarness : null
     const model = resolveOptionalModel(optionalString(flags, 'model'), process.env.KEEL_MODEL)
     if (!model.ok) throw new Error(model.error.detail)
     const routing = loadModelRoutingSettings(process.env)
     if (!routing.ok) throw new Error(routing.error.detail)
     if (ingressHarness !== null) {
       const preflight = preflightModelRouting({
-        harness: ingressHarness.value,
+        harness: ingressHarness,
         routing: routing.value,
         ...(model.value === undefined ? {} : { override: model.value }),
       })
@@ -310,12 +328,20 @@ export async function serveMain(
 
     let ingressDeps: Awaited<ReturnType<typeof buildPollerRuntime>>['deps'] | undefined
     if (ingressHarness !== null) {
+      const pollerDeps =
+        deps.provider === undefined && deps.pollerDeps === undefined
+          ? undefined
+          : {
+              ...deps.pollerDeps,
+              ...(deps.provider === undefined ? {} : { provider: deps.provider }),
+            }
       const built = await buildPollerRuntime({
         ci,
-        harness: ingressHarness.value,
+        harness: ingressHarness,
         ...(model.value === undefined ? {} : { model: model.value }),
         modelRouting: routing.value,
         ...(wallClock.value === undefined ? {} : { wallClockS: wallClock.value }),
+        ...(pollerDeps === undefined ? {} : { deps: pollerDeps }),
         now,
       })
       if (built.missingHosts.length > 0) {
@@ -340,6 +366,9 @@ export async function serveMain(
       liveness = new LivenessStore()
       components = buildDefaultComponents({
         worker,
+        ...(deps.infer === undefined ? {} : { infer: deps.infer }),
+        ...(deps.push === undefined ? {} : { push: deps.push }),
+        ...(deps.provider === undefined ? {} : { provider: deps.provider }),
         harness: harnessRouting.defaultHarness,
         ...(model.value === undefined ? {} : { model: model.value }),
         modelRouting: routing.value,
