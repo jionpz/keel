@@ -30,6 +30,21 @@ export interface AuthenticatedDecisionCaller {
   readonly source: string
 }
 
+export interface VerifiedObservedFact {
+  readonly ref: string
+  readonly commit_sha: string
+  readonly path?: string
+  readonly digest: string
+  readonly project_id: string
+  readonly fresh: boolean
+}
+
+export interface DecisionBudgetUsage {
+  readonly attempts?: number
+  readonly tokens?: number | null
+  readonly cost_usd?: number | null
+}
+
 export interface DecisionAcceptanceInput {
   readonly request: DecisionRequest
   readonly proposal: TianwenProposal
@@ -39,10 +54,15 @@ export interface DecisionAcceptanceInput {
   readonly decisions: readonly ProjectDecision[]
   readonly policy?: DelegationPolicyVersion | null
   readonly policies?: readonly DelegationPolicyVersion[]
+  readonly observed_facts?: readonly VerifiedObservedFact[]
+  readonly budget_usage?: DecisionBudgetUsage
+  readonly available_evidence?: readonly string[]
   readonly control: DecisionAcceptanceControl
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const GIT_SHA = /^[a-f0-9]{40}$/
+const SHA256 = /^[a-f0-9]{64}$/
 const POLICY_STRICTNESS = { delegated: 0, owner_required: 1, deny: 2 } as const
 
 function timestamp(value: string): number | null {
@@ -88,16 +108,19 @@ function resourcesMatch(selectors: readonly string[], resources: readonly string
   )
 }
 
-function decisionScopeMatchesRequest(decision: ProjectDecision, request: DecisionRequest): boolean {
+function decisionScopeCovers(decision: ProjectDecision, request: DecisionRequest): boolean {
   return (
     decision.project_id === request.project_id &&
-    decision.decision_key === request.decision_key &&
     fieldMatches(decision.scope.decision_kinds, request.kind) &&
     fieldMatches(decision.scope.actions, request.action_category) &&
     fieldMatches(decision.scope.environments, request.impact.environment) &&
     fieldMatches(decision.scope.reversibilities, request.impact.reversibility) &&
     resourcesMatch(decision.scope.resource_selectors, request.impact.affected_resources)
   )
+}
+
+function decisionScopeMatchesRequest(decision: ProjectDecision, request: DecisionRequest): boolean {
+  return decision.decision_key === request.decision_key && decisionScopeCovers(decision, request)
 }
 
 function selectedDecisionAnswer(
@@ -185,18 +208,103 @@ function exactApprovalRule(rule: DelegationPolicyVersion['rules'][number]): bool
   )
 }
 
-function policyRequiresUnsupportedEvidence(
+function delegatedRuleGateError(
   rule: DelegationPolicyVersion['rules'][number],
-): boolean {
-  return rule.required_evidence.length > 0 || rule.required_checks.length > 0
+  input: DecisionAcceptanceInput,
+  effectiveEvidence: ReadonlySet<string>,
+): string | null {
+  if (rule.mode !== 'delegated') return null
+  for (const required of rule.required_evidence) {
+    if (!effectiveEvidence.has(required)) {
+      return `当前委托策略要求的必要证据缺失：${required}`
+    }
+  }
+  if (
+    rule.required_checks.length > 0 &&
+    !effectiveEvidence.has('checks') &&
+    !effectiveEvidence.has('required_checks') &&
+    rule.required_checks.some((check) => !effectiveEvidence.has(check))
+  ) {
+    return '当前委托策略要求的必需检查尚未通过'
+  }
+  if (rule.budget_limits.max_attempts !== undefined) {
+    const attempts = input.budget_usage?.attempts
+    if (typeof attempts !== 'number' || !Number.isFinite(attempts) || attempts < 0)
+      return '当前委托策略配置了 max_attempts，但缺少可信尝试计数'
+    if (attempts > rule.budget_limits.max_attempts)
+      return `任务尝试次数 ${attempts} 超过委托上限 ${rule.budget_limits.max_attempts}`
+  }
+  if (rule.budget_limits.max_tokens !== undefined) {
+    const tokens = input.budget_usage?.tokens
+    if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens < 0)
+      return '当前委托策略配置了 max_tokens，但缺少可信 token 用量统计'
+    if (tokens > rule.budget_limits.max_tokens)
+      return `任务 token 用量 ${tokens} 超过委托上限 ${rule.budget_limits.max_tokens}`
+  }
+  if (rule.budget_limits.max_cost_usd !== undefined) {
+    const cost = input.budget_usage?.cost_usd
+    if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0)
+      return '当前委托策略配置了 max_cost_usd，但缺少可信成本统计'
+    if (cost > rule.budget_limits.max_cost_usd)
+      return `任务成本 $${cost} 超过委托上限 $${rule.budget_limits.max_cost_usd}`
+  }
+  return null
 }
 
-function policyRequiresUnsupportedBudget(rule: DelegationPolicyVersion['rules'][number]): boolean {
-  return (
-    rule.budget_limits.max_attempts !== undefined ||
-    rule.budget_limits.max_cost_usd !== undefined ||
-    rule.budget_limits.max_tokens !== undefined
-  )
+type ObservedFactCheck =
+  | { readonly ok: true; readonly facts: readonly VerifiedObservedFact[] }
+  | { readonly ok: false; readonly resolution: DecisionResolution }
+
+function verifyObservedFacts(input: DecisionAcceptanceInput): ObservedFactCheck {
+  if (input.proposal.observed_fact_refs.length === 0) return { ok: true, facts: [] }
+  const trusted = input.observed_facts ?? []
+  const verified: VerifiedObservedFact[] = []
+  for (const ref of input.proposal.observed_fact_refs) {
+    const fact = trusted.find((entry) => entry.ref === ref)
+    if (fact === undefined) {
+      return {
+        ok: false,
+        resolution: ownerRequiredResolution(input, `无法核验 observed_fact_ref：${ref}`),
+      }
+    }
+    if (fact.project_id !== input.request.project_id) {
+      return {
+        ok: false,
+        resolution: deniedResolution(input, `observed_fact_ref 不属于当前项目：${ref}`),
+      }
+    }
+    if (!GIT_SHA.test(fact.commit_sha) || !SHA256.test(fact.digest)) {
+      return {
+        ok: false,
+        resolution: ownerRequiredResolution(
+          input,
+          `observed_fact_ref 缺少有效 commit_sha 或 digest：${ref}`,
+        ),
+      }
+    }
+    if (!fact.fresh) {
+      return {
+        ok: false,
+        resolution: ownerRequiredResolution(input, `observed_fact_ref 已过期：${ref}`),
+      }
+    }
+    const digestMatch = /@([a-f0-9]{64})$/.exec(ref)
+    if (digestMatch !== null && digestMatch[1] !== fact.digest) {
+      return {
+        ok: false,
+        resolution: ownerRequiredResolution(input, `observed_fact_ref 摘要不匹配：${ref}`),
+      }
+    }
+    const gitMatch = /^git:([a-f0-9]{40}):/.exec(ref)
+    if (gitMatch !== null && gitMatch[1] !== fact.commit_sha) {
+      return {
+        ok: false,
+        resolution: ownerRequiredResolution(input, `observed_fact_ref commit_sha 不匹配：${ref}`),
+      }
+    }
+    verified.push(fact)
+  }
+  return { ok: true, facts: verified }
 }
 
 function candidatePolicies(input: DecisionAcceptanceInput): readonly DelegationPolicyVersion[] {
@@ -341,7 +449,8 @@ function ownerRequiredResolution(
 }
 
 interface VerifiedReferences {
-  readonly decisions: readonly ProjectDecision[]
+  readonly literalDecisions: readonly ProjectDecision[]
+  readonly supportingDecisions: readonly ProjectDecision[]
   readonly policy: DelegationPolicyVersion | null
   readonly policyReferenced: boolean
 }
@@ -350,14 +459,19 @@ type ReferenceCheck =
   | { readonly ok: true; readonly value: VerifiedReferences }
   | { readonly ok: false; readonly resolution: DecisionResolution }
 
-function verifyReferences(input: DecisionAcceptanceInput, answerOptionId: string): ReferenceCheck {
+function verifyReferences(
+  input: DecisionAcceptanceInput,
+  answerOptionId: string,
+  hasVerifiedFacts: boolean,
+): ReferenceCheck {
   const now = timestamp(input.now)
   if (now === null)
     return {
       ok: false,
       resolution: deniedResolution(input, '接纳时间不是合法时间'),
     }
-  const decisions: ProjectDecision[] = []
+  const literalDecisions: ProjectDecision[] = []
+  const supportingDecisions: ProjectDecision[] = []
   let policy: DelegationPolicyVersion | null = null
   let policyReferenced = false
 
@@ -396,7 +510,11 @@ function verifyReferences(input: DecisionAcceptanceInput, answerOptionId: string
             `项目决定 ${ref.id}@${ref.version} 已失效、撤销或被替代`,
           ),
         }
-      if (!decisionMatchesRequest(decision, input.request, answerOptionId))
+      if (decisionMatchesRequest(decision, input.request, answerOptionId)) {
+        literalDecisions.push(decision)
+      } else if (hasVerifiedFacts && decisionScopeCovers(decision, input.request)) {
+        supportingDecisions.push(decision)
+      } else {
         return {
           ok: false,
           resolution: ownerRequiredResolution(
@@ -404,7 +522,7 @@ function verifyReferences(input: DecisionAcceptanceInput, answerOptionId: string
             `项目决定 ${ref.id}@${ref.version} 的作用域或选项不匹配`,
           ),
         }
-      decisions.push(decision)
+      }
     } else {
       policyReferenced = true
       const candidates = candidatePolicies(input)
@@ -450,7 +568,7 @@ function verifyReferences(input: DecisionAcceptanceInput, answerOptionId: string
     }
   }
 
-  return { ok: true, value: { decisions, policy, policyReferenced } }
+  return { ok: true, value: { literalDecisions, supportingDecisions, policy, policyReferenced } }
 }
 
 export function acceptDecision(input: DecisionAcceptanceInput): Result<DecisionResolution> {
@@ -520,8 +638,9 @@ function evaluateDecision(
     return ownerRequired(input, `本切片不接受 ${input.proposal.recommendation} 型提案`)
   if (input.proposal.unresolved_conflicts.length > 0 || input.proposal.missing_authority.length > 0)
     return ownerRequired(input, '提案仍有未解决冲突或缺失授权')
-  if (input.proposal.observed_fact_refs.length > 0)
-    return ownerRequired(input, '本切片尚未实现 observed fact 引用核验')
+  const observed = verifyObservedFacts(input)
+  if (!observed.ok) return finish(observed.resolution)
+  const verifiedFacts = observed.facts
   const answerOptionId = input.proposal.answer_option_id
   if (answerOptionId === undefined) return ownerRequired(input, '提案没有指向请求选项')
   const answerOption = input.request.options.find((option) => option.id === answerOptionId)
@@ -529,15 +648,24 @@ function evaluateDecision(
   if (hasConflictingDecisions(input, now))
     return ownerRequired(input, '同一 decision_key 存在多个仍有效但答案冲突的项目决定')
 
-  const refs = verifyReferences(input, answerOptionId)
+  const refs = verifyReferences(input, answerOptionId, verifiedFacts.length > 0)
   if (!refs.ok) return finish(refs.resolution)
-  const decisionRefs = refs.value.decisions.map((decision) =>
+  const literalDecisionRefs = refs.value.literalDecisions.map((decision) =>
     authorityRef('project_decision', decision.id, decision.version),
   )
+  const supportingDecisionRefs = refs.value.supportingDecisions.map((decision) =>
+    authorityRef('project_decision', decision.id, decision.version),
+  )
+  const allDecisionRefs = [...literalDecisionRefs, ...supportingDecisionRefs]
   const policyRefs =
     refs.value.policy === null
       ? []
       : [authorityRef('delegation_policy', refs.value.policy.id, refs.value.policy.version)]
+  const effectiveEvidence = new Set([
+    ...(input.available_evidence ?? []),
+    ...(verifiedFacts.length > 0 ? ['observed_facts'] : []),
+    ...(allDecisionRefs.length > 0 ? ['project_decision'] : []),
+  ])
 
   const activePolicies = candidatePolicies(input)
     .filter((candidate) => usablePolicy(candidate, input.request.project_id, now) !== null)
@@ -557,73 +685,156 @@ function evaluateDecision(
     )
   )
     return ownerRequired(input, '当前委托策略要求本次人工决定', gatePolicyRefs)
-  if (
-    gateMatches.some((entry) =>
-      entry.rules.some(
-        (rule) =>
-          rule.mode === 'delegated' &&
-          (policyRequiresUnsupportedEvidence(rule) || policyRequiresUnsupportedBudget(rule)),
-      ),
-    )
-  )
-    return ownerRequired(input, '当前委托策略要求的证据、检查或预算限制尚未实现', gatePolicyRefs)
+  for (const entry of gateMatches) {
+    for (const rule of entry.rules) {
+      const gateError = delegatedRuleGateError(rule, input, effectiveEvidence)
+      if (gateError !== null) return ownerRequired(input, gateError, gatePolicyRefs)
+    }
+  }
 
-  if (decisionRefs.length > 0) {
+  const factConditions = verifiedFacts.map((fact) => `observed_fact:${fact.ref}@${fact.commit_sha}`)
+  const rollbackPlan = input.proposal.rollback_plan?.trim() ?? ''
+  const validationPlan = input.proposal.validation_plan?.trim() ?? ''
+  const planConditions = [
+    ...(rollbackPlan === '' ? [] : [`rollback_plan:${rollbackPlan.slice(0, 200)}`]),
+    ...(validationPlan === '' ? [] : [`validation_plan:${validationPlan.slice(0, 200)}`]),
+    ...input.proposal.assumptions.slice(0, 8).map((item) => `assumption:${item.slice(0, 200)}`),
+  ]
+
+  if (literalDecisionRefs.length > 0) {
     return finish(
       makeResolution(
         input,
         'delegated',
         'E3',
         '仍有效且作用域匹配的项目明确决定覆盖本问题',
-        decisionRefs,
+        literalDecisionRefs,
         {
           answer_option_id: answerOption.id,
           answer: answerOption.text,
-          validity_conditions: decisionRefs.map(
-            (ref) => `project_decision:${ref.id}@${ref.version} remains active`,
-          ),
+          validity_conditions: [
+            ...literalDecisionRefs.map(
+              (ref) => `project_decision:${ref.id}@${ref.version} remains active`,
+            ),
+            ...factConditions,
+          ],
         },
       ),
     )
   }
 
-  if (!refs.value.policyReferenced || refs.value.policy === null)
-    return ownerRequired(input, '没有可验证的 E3 决定或 E1 委托策略依据')
   const approvalRequest = input.request.kind === 'approval'
-  if (!approvalRequest && input.request.impact.reversibility !== 'reversible')
-    return ownerRequired(input, 'E1 只允许可逆默认，当前影响不可逆')
-  const matching = refs.value.policy.rules.filter((rule) => policyRuleMatches(rule, input.request))
-  if (matching.length === 0) return ownerRequired(input, '委托策略没有覆盖当前问题范围')
-  const mode = strictestMode(matching)
-  if (mode === 'deny') return denied(input, '当前委托策略明确拒绝该问题')
-  if (mode === 'owner_required') return ownerRequired(input, '当前委托策略要求本次人工决定')
-  const delegated = matching.filter((rule) => rule.mode === 'delegated')
-  if (approvalRequest && delegated.some((rule) => !exactApprovalRule(rule)))
-    return ownerRequired(input, '审批类委托必须使用精确的动作、环境与资源范围，不能使用通配符')
-  const defaults = new Set(
-    delegated
-      .map((rule) => rule.default_option_id)
-      .filter((optionId): optionId is string => optionId !== undefined),
-  )
-  if (defaults.size !== 1 || !defaults.has(answerOption.id))
-    return ownerRequired(input, '提案没有采用委托规则声明的可逆默认')
+  if (refs.value.policyReferenced && refs.value.policy !== null) {
+    if (!approvalRequest && input.request.impact.reversibility !== 'reversible')
+      return ownerRequired(input, 'E1/E2 自动委托只允许可逆影响，当前影响不可逆')
+    const matching = refs.value.policy.rules.filter((rule) =>
+      policyRuleMatches(rule, input.request),
+    )
+    if (matching.length === 0) return ownerRequired(input, '委托策略没有覆盖当前问题范围')
+    const mode = strictestMode(matching)
+    if (mode === 'deny') return denied(input, '当前委托策略明确拒绝该问题')
+    if (mode === 'owner_required') return ownerRequired(input, '当前委托策略要求本次人工决定')
+    const delegated = matching.filter((rule) => rule.mode === 'delegated')
+    if (approvalRequest && delegated.some((rule) => !exactApprovalRule(rule)))
+      return ownerRequired(input, '审批类委托必须使用精确的动作、环境与资源范围，不能使用通配符')
+    const defaults = new Set(
+      delegated
+        .map((rule) => rule.default_option_id)
+        .filter((optionId): optionId is string => optionId !== undefined),
+    )
+    const grade = verifiedFacts.length > 0 ? 'E2' : 'E1'
+    if (defaults.size > 0) {
+      if (defaults.size !== 1 || !defaults.has(answerOption.id))
+        return ownerRequired(input, '提案没有采用委托规则声明的可逆默认')
+      return finish(
+        makeResolution(
+          input,
+          'delegated',
+          grade,
+          grade === 'E2'
+            ? `提案结合实时事实与委托策略 ${refs.value.policy.policy_id}@${refs.value.policy.version} 通过 ${grade} 接纳`
+            : `提案采用委托策略 ${refs.value.policy.policy_id}@${refs.value.policy.version} 的可逆默认`,
+          [...policyRefs, ...supportingDecisionRefs],
+          {
+            answer_option_id: answerOption.id,
+            answer: answerOption.text,
+            policy: refs.value.policy,
+            validity_conditions: [
+              `delegation_policy:${refs.value.policy.id}@${refs.value.policy.version} remains active`,
+              'request impact remains reversible',
+              ...supportingDecisionRefs.map(
+                (ref) => `project_decision:${ref.id}@${ref.version} remains active`,
+              ),
+              ...factConditions,
+            ],
+          },
+        ),
+      )
+    }
 
-  return finish(
-    makeResolution(
-      input,
-      'delegated',
-      'E1',
-      `提案采用委托策略 ${refs.value.policy.policy_id}@${refs.value.policy.version} 的可逆默认`,
-      policyRefs,
-      {
-        answer_option_id: answerOption.id,
-        answer: answerOption.text,
-        policy: refs.value.policy,
-        validity_conditions: [
-          `delegation_policy:${refs.value.policy.id}@${refs.value.policy.version} remains active`,
-          'request impact remains reversible',
-        ],
-      },
-    ),
-  )
+    if (approvalRequest) return ownerRequired(input, '审批类委托缺少默认选项，须由人工确认')
+    if (rollbackPlan === '' || (validationPlan === '' && input.proposal.assumptions.length === 0)) {
+      return ownerRequired(
+        input,
+        '无默认选项的可逆委托提案必须提供可验证假设或验证计划以及回退方式',
+        policyRefs,
+      )
+    }
+    return finish(
+      makeResolution(
+        input,
+        'delegated',
+        grade,
+        `提案基于可验证假设与回退方式并通过委托策略 ${refs.value.policy.policy_id}@${refs.value.policy.version}（${grade}）放行`,
+        [...policyRefs, ...supportingDecisionRefs],
+        {
+          answer_option_id: answerOption.id,
+          answer: answerOption.text,
+          policy: refs.value.policy,
+          validity_conditions: [
+            `delegation_policy:${refs.value.policy.id}@${refs.value.policy.version} remains active`,
+            'request impact remains reversible',
+            ...supportingDecisionRefs.map(
+              (ref) => `project_decision:${ref.id}@${ref.version} remains active`,
+            ),
+            ...factConditions,
+            ...planConditions,
+          ],
+        },
+      ),
+    )
+  }
+
+  if (
+    !approvalRequest &&
+    input.request.impact.reversibility === 'reversible' &&
+    verifiedFacts.length > 0 &&
+    supportingDecisionRefs.length > 0 &&
+    rollbackPlan !== '' &&
+    (validationPlan !== '' || input.proposal.assumptions.length > 0)
+  ) {
+    return finish(
+      makeResolution(
+        input,
+        'delegated',
+        'E2',
+        '提案绑定精确观测事实与作用域匹配的项目决定，且具备可验证假设与回退方式（E2）',
+        supportingDecisionRefs,
+        {
+          answer_option_id: answerOption.id,
+          answer: answerOption.text,
+          validity_conditions: [
+            ...supportingDecisionRefs.map(
+              (ref) => `project_decision:${ref.id}@${ref.version} remains active`,
+            ),
+            'request impact remains reversible',
+            ...factConditions,
+            ...planConditions,
+          ],
+        },
+      ),
+    )
+  }
+
+  return ownerRequired(input, '没有可验证的 E3/E2 决定或 E1 委托策略依据')
 }

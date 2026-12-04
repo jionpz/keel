@@ -11,6 +11,13 @@ export interface ActionAuthorizationRequest {
   readonly project_required_checks?: readonly string[]
   /** 当前 outbox 已认领的尝试次数；用于校验 max_attempts 预算。 */
   readonly attempts?: number
+  /** 由控制平面汇总的任务实际用量；用于校验 max_tokens / max_cost_usd。 */
+  readonly usage?: {
+    readonly tokens?: number | null
+    readonly cost_usd?: number | null
+  }
+  /** 由控制平面核验通过的持久化证据标识，如 diff / verify / review / checks。 */
+  readonly available_evidence?: readonly string[]
   readonly now: string
 }
 
@@ -92,12 +99,46 @@ function ruleMatches(
   )
 }
 
-function ruleNeedsUnsupportedEnforcement(rule: DelegationPolicyVersion['rules'][number]): boolean {
-  return (
-    rule.required_evidence.length > 0 ||
-    rule.budget_limits.max_cost_usd !== undefined ||
-    rule.budget_limits.max_tokens !== undefined
-  )
+function missingRequiredEvidence(
+  matching: readonly { readonly rule: DelegationPolicyVersion['rules'][number] }[],
+  availableEvidence: readonly string[] | undefined,
+): string | null {
+  const available = new Set(availableEvidence ?? [])
+  const missing = [
+    ...new Set(
+      matching.flatMap(({ rule }) => rule.required_evidence.filter((item) => !available.has(item))),
+    ),
+  ].sort()
+  return missing.length === 0 ? null : `缺少委托规则要求的必要证据：${missing.join(', ')}`
+}
+
+function budgetViolation(
+  matching: readonly { readonly rule: DelegationPolicyVersion['rules'][number] }[],
+  request: ActionAuthorizationRequest,
+): string | null {
+  for (const { rule } of matching) {
+    if (
+      rule.budget_limits.max_attempts !== undefined &&
+      (request.attempts === undefined || request.attempts > rule.budget_limits.max_attempts)
+    ) {
+      return '动作尝试次数超过委托预算'
+    }
+    if (rule.budget_limits.max_tokens !== undefined) {
+      const tokens = request.usage?.tokens
+      if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens < 0)
+        return '委托规则配置了 max_tokens 预算，但缺少可信的 token 用量统计'
+      if (tokens > rule.budget_limits.max_tokens)
+        return `任务 token 用量 ${tokens} 超过委托预算上限 ${rule.budget_limits.max_tokens}`
+    }
+    if (rule.budget_limits.max_cost_usd !== undefined) {
+      const cost = request.usage?.cost_usd
+      if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0)
+        return '委托规则配置了 max_cost_usd 预算，但缺少可信的成本用量统计'
+      if (cost > rule.budget_limits.max_cost_usd)
+        return `任务成本 $${cost} 超过委托预算上限 $${rule.budget_limits.max_cost_usd}`
+    }
+  }
+  return null
 }
 
 function hasWildcardSelector(values: readonly string[]): boolean {
@@ -123,6 +164,12 @@ function budgetFor(
     ...(rule.budget_limits.max_attempts === undefined
       ? {}
       : { max_attempts: rule.budget_limits.max_attempts }),
+    ...(rule.budget_limits.max_tokens === undefined
+      ? {}
+      : { max_tokens: rule.budget_limits.max_tokens }),
+    ...(rule.budget_limits.max_cost_usd === undefined
+      ? {}
+      : { max_cost_usd: rule.budget_limits.max_cost_usd }),
   }
 }
 
@@ -141,26 +188,16 @@ export function authorizeAction(
   if (matching.length === 0)
     return { ok: false, reason: '没有覆盖该动作的有效委托规则', restrictive: false }
 
-  if (matching.some(({ rule }) => ruleNeedsUnsupportedEnforcement(rule)))
-    return {
-      ok: false,
-      reason: '匹配的委托规则要求本切片尚未执行的证据或预算门禁',
-      restrictive: true,
-    }
   if (matching.some(({ rule }) => !highImpactRuleIsExact(rule, request)))
     return {
       ok: false,
       reason: '高影响授权必须精确声明动作、环境与资源，不能使用通配符',
       restrictive: true,
     }
-  if (
-    matching.some(
-      ({ rule }) =>
-        rule.budget_limits.max_attempts !== undefined &&
-        (request.attempts === undefined || request.attempts > rule.budget_limits.max_attempts),
-    )
-  )
-    return { ok: false, reason: '动作尝试次数超过委托预算', restrictive: true }
+  const missingEvidence = missingRequiredEvidence(matching, request.available_evidence)
+  if (missingEvidence !== null) return { ok: false, reason: missingEvidence, restrictive: true }
+  const budgetError = budgetViolation(matching, request)
+  if (budgetError !== null) return { ok: false, reason: budgetError, restrictive: true }
 
   const strictest = matching.reduce<'delegated' | 'owner_required' | 'deny'>(
     (current, { rule }) =>

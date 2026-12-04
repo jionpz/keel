@@ -103,12 +103,22 @@ describe('managed action authorization', () => {
     })
   })
 
-  it('required_checks 随许可返回，required_evidence 仍拒绝自动许可', () => {
+  it('required_checks 随许可返回，required_evidence 按真实证据核验放行或拒绝', () => {
     expect(authorizeAction(request(), [policy({}, { required_checks: ['ci'] })])).toMatchObject({
       ok: true,
       required_checks: ['ci'],
     })
     expect(authorizeAction(request(), [policy({}, { required_evidence: ['diff'] })]).ok).toBe(false)
+    expect(
+      authorizeAction(request({ available_evidence: ['diff', 'verify'] }), [
+        policy({}, { required_evidence: ['diff', 'verify'] }),
+      ]),
+    ).toMatchObject({ ok: true })
+    expect(
+      authorizeAction(request({ available_evidence: ['diff'] }), [
+        policy({}, { required_evidence: ['diff', 'review'] }),
+      ]),
+    ).toMatchObject({ ok: false, restrictive: true })
   })
 
   it('多个匹配 delegated 规则的 required_checks 取并集', () => {
@@ -242,13 +252,36 @@ describe('managed action authorization', () => {
     })
   })
 
-  it('尚未实现的 token/cost 预算仍然拒绝自动许可', () => {
+  it('token/cost 预算按控制平面真实用量放行、缺失阻断或超限拒绝', () => {
     expect(
       authorizeAction(request(), [policy({}, { budget_limits: { max_tokens: 100 } })]).ok,
     ).toBe(false)
     expect(
       authorizeAction(request(), [policy({}, { budget_limits: { max_cost_usd: 1 } })]).ok,
     ).toBe(false)
+    expect(
+      authorizeAction(request({ usage: { tokens: null, cost_usd: 0.25 } }), [
+        policy({}, { budget_limits: { max_tokens: 100 } }),
+      ]),
+    ).toMatchObject({ ok: false, restrictive: true })
+    expect(
+      authorizeAction(request({ usage: { tokens: 80, cost_usd: 0.4 } }), [
+        policy({}, { budget_limits: { max_tokens: 100, max_cost_usd: 0.5 } }),
+      ]),
+    ).toMatchObject({
+      ok: true,
+      budget: { max_tokens: 100, max_cost_usd: 0.5 },
+    })
+    expect(
+      authorizeAction(request({ usage: { tokens: 120, cost_usd: 0.4 } }), [
+        policy({}, { budget_limits: { max_tokens: 100 } }),
+      ]),
+    ).toMatchObject({ ok: false, restrictive: true })
+    expect(
+      authorizeAction(request({ usage: { tokens: 80, cost_usd: 0.6 } }), [
+        policy({}, { budget_limits: { max_cost_usd: 0.5 } }),
+      ]),
+    ).toMatchObject({ ok: false, restrictive: true })
   })
 
   it('merge_pr 在精确 delegated 规则下可授权，通配符或更严规则均拒绝', () => {

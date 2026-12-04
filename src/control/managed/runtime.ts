@@ -271,11 +271,17 @@ async function settleTianwen(
       rationale: parsed.value.rationale,
       claimed_evidence_grade: 'E0',
       basis_refs: parsed.value.basis_refs,
-      observed_fact_refs: [],
+      observed_fact_refs: parsed.value.observed_fact_refs ?? [],
       assumptions: parsed.value.assumptions,
       alternatives: parsed.value.alternatives,
       unresolved_conflicts: parsed.value.unresolved_conflicts,
       missing_authority: parsed.value.missing_authority,
+      ...(parsed.value.validation_plan === undefined
+        ? {}
+        : { validation_plan: parsed.value.validation_plan }),
+      ...(parsed.value.rollback_plan === undefined
+        ? {}
+        : { rollback_plan: parsed.value.rollback_plan }),
     }
     const submitted = await submitTianwenProposalInTx(
       c,

@@ -662,4 +662,192 @@ describe('确定性决策接纳器', () => {
     )
     expect(result.ok && result.value.disposition).toBe('owner_required')
   })
+
+  it('E2 核验精确绑定的 observed_fact_refs 并放行，伪造或过期引用被拒绝/升级', () => {
+    const commitSha = 'a'.repeat(40)
+    const digest = 'b'.repeat(64)
+    const ref = `stage:verify:11111111-1111-4111-8111-111111111111@${digest}`
+    const req = request()
+    const p = proposal(req, {
+      basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
+      observed_fact_refs: [ref],
+      validation_plan: 'pnpm run check',
+      rollback_plan: 'git revert HEAD',
+    })
+    const accepted = acceptDecision(
+      input({
+        request: req,
+        proposal: p,
+        policy: policy(),
+        observed_facts: [
+          {
+            ref,
+            commit_sha: commitSha,
+            path: 'stage/verify',
+            digest,
+            project_id: PROJECT_A,
+            fresh: true,
+          },
+        ],
+      }),
+    )
+    expect(accepted.ok && accepted.value.disposition).toBe('delegated')
+    if (accepted.ok) {
+      expect(accepted.value.evidence_grade).toBe('E2')
+      expect(accepted.value.validity_conditions).toContain(`observed_fact:${ref}@${commitSha}`)
+    }
+
+    // 未在可信事实集出现的伪造引用 -> owner_required
+    const forged = acceptDecision(
+      input({
+        request: req,
+        proposal: p,
+        policy: policy(),
+        observed_facts: [],
+      }),
+    )
+    expect(forged.ok && forged.value.disposition).toBe('owner_required')
+
+    // 过期事实 -> owner_required
+    const stale = acceptDecision(
+      input({
+        request: req,
+        proposal: p,
+        policy: policy(),
+        observed_facts: [
+          {
+            ref,
+            commit_sha: commitSha,
+            digest,
+            project_id: PROJECT_A,
+            fresh: false,
+          },
+        ],
+      }),
+    )
+    expect(stale.ok && stale.value.disposition).toBe('owner_required')
+
+    // 跨项目事实 -> denied
+    const crossProject = acceptDecision(
+      input({
+        request: req,
+        proposal: p,
+        policy: policy(),
+        observed_facts: [
+          {
+            ref,
+            commit_sha: commitSha,
+            digest,
+            project_id: PROJECT_B,
+            fresh: true,
+          },
+        ],
+      }),
+    )
+    expect(crossProject.ok && crossProject.value.disposition).toBe('denied')
+  })
+
+  it('无写死 default_option_id 的可逆工程决策在具备假设/验证与回退方式时放行，缺少回退时阻断', () => {
+    const req = request()
+    const ruleWithoutDefault = {
+      ...policy().rules[0],
+    }
+    delete (ruleWithoutDefault as { default_option_id?: string }).default_option_id
+    const flexiblePolicy = policy({ rules: [ruleWithoutDefault] })
+    const ref = `git:${'c'.repeat(40)}:diff@${'d'.repeat(64)}`
+    const validProposal = proposal(req, {
+      answer_option_id: 'en',
+      basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
+      observed_fact_refs: [ref],
+      assumptions: ['文档面向国际合作者'],
+      validation_plan: '检查翻译后结构一致性',
+      rollback_plan: '回退本次提交并改用中文模板',
+    })
+    const okResult = acceptDecision(
+      input({
+        request: req,
+        proposal: validProposal,
+        policy: flexiblePolicy,
+        observed_facts: [
+          {
+            ref,
+            commit_sha: 'c'.repeat(40),
+            digest: 'd'.repeat(64),
+            project_id: PROJECT_A,
+            fresh: true,
+          },
+        ],
+      }),
+    )
+    expect(okResult.ok && okResult.value.disposition).toBe('delegated')
+    if (okResult.ok) {
+      expect(okResult.value.evidence_grade).toBe('E2')
+      expect(okResult.value.answer_option_id).toBe('en')
+    }
+
+    const noRollback = proposal(req, {
+      answer_option_id: 'en',
+      basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
+      assumptions: ['仅做假设，无回退计划'],
+    })
+    const blocked = acceptDecision(
+      input({
+        request: req,
+        proposal: noRollback,
+        policy: flexiblePolicy,
+      }),
+    )
+    expect(blocked.ok && blocked.value.disposition).toBe('owner_required')
+  })
+
+  it('decision-acceptor 校验真实 max_cost_usd / max_tokens 与 required_evidence', () => {
+    const req = request()
+    const budgeted = policy({
+      rules: [
+        {
+          ...policy().rules[0],
+          budget_limits: { max_tokens: 500, max_cost_usd: 0.5 },
+          required_evidence: ['verify'],
+        },
+      ],
+    })
+    const p = proposal(req, {
+      basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
+    })
+    expect(
+      acceptDecision(
+        input({
+          request: req,
+          proposal: p,
+          policy: budgeted,
+          budget_usage: { tokens: 200, cost_usd: 0.2 },
+          available_evidence: ['verify'],
+        }),
+      ),
+    ).toMatchObject({ ok: true, value: { disposition: 'delegated' } })
+
+    expect(
+      acceptDecision(
+        input({
+          request: req,
+          proposal: p,
+          policy: budgeted,
+          budget_usage: { tokens: 900, cost_usd: 0.2 },
+          available_evidence: ['verify'],
+        }),
+      ),
+    ).toMatchObject({ ok: true, value: { disposition: 'owner_required' } })
+
+    expect(
+      acceptDecision(
+        input({
+          request: req,
+          proposal: p,
+          policy: budgeted,
+          budget_usage: { tokens: 200, cost_usd: 0.2 },
+          available_evidence: [],
+        }),
+      ),
+    ).toMatchObject({ ok: true, value: { disposition: 'owner_required' } })
+  })
 })

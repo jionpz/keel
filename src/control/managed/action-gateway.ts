@@ -28,6 +28,7 @@ import {
   settleActionFailure,
   settleActionSuccess,
 } from './action-store.js'
+import { readTaskAvailableEvidence, readTaskBudgetUsage } from './budget-evidence.js'
 import { listDelegationPoliciesInTx } from './decision-store.js'
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 
@@ -118,6 +119,12 @@ async function authorize(
 ): Promise<Result<Extract<ActionAuthorization, { ok: true }>>> {
   return asRole('keel_control', async (c) => {
     const policies = await listDelegationPoliciesInTx(c, claim.intent.project_id)
+    const usage = await readTaskBudgetUsage(c, claim.intent.task_id)
+    const availableEvidence = await readTaskAvailableEvidence(c, {
+      taskId: claim.intent.task_id,
+      headSha: claim.intent.head_sha,
+      diffDigest: claim.intent.diff_digest,
+    })
     const decision = authorizeAction(
       {
         project_id: claim.intent.project_id,
@@ -129,6 +136,8 @@ async function authorize(
           ? {}
           : { project_required_checks: claim.intent.project_required_checks }),
         attempts: claim.outbox.attempts,
+        usage: { tokens: usage.tokens, cost_usd: usage.cost_usd },
+        available_evidence: availableEvidence,
         now,
       },
       policies,
