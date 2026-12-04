@@ -4,6 +4,7 @@ export interface IssueComment {
   readonly id: number
   readonly body: string
   readonly author: string
+  readonly authorAssociation?: string
   readonly createdAt: string
 }
 

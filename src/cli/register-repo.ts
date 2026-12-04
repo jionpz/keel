@@ -22,6 +22,7 @@ import { open, realpath } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
+import { parseTrustedSpecAuthorsFlag } from '../control/trusted-comments.js'
 import { asOwner, asOwnerTx } from '../fact/db.js'
 import { validateAttachedDir } from '../fact/project-root.js'
 import { normalizeRemoteUrl } from '../fact/remote-url.js'
@@ -233,6 +234,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                            加审使用的模型 profile 名。开启加审时必填。重复执行不传保留原值。
   --elevated-review-passes <1..5>
                            同一提交上的独立加审遍数（默认 1）。重复执行不传保留原值。
+  --trusted-spec-authors LOGIN[,LOGIN]|none
+                           允许在 Issue 评论区补充/变更需求的受信任 GitHub 用户名名单（none 清空，默认信任 OWNER/MEMBER/COLLABORATOR）。重复执行不传保留原值。
   --verification-contract FILE  管理员审核的项目验证 JSON。省略时保留原值。`)
     return
   }
@@ -400,6 +403,16 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     }
     elevatedReviewPasses = validated.value
   }
+  let trustedSpecAuthors: readonly string[] | undefined
+  if (flags['trusted-spec-authors'] !== undefined) {
+    const validated = parseTrustedSpecAuthorsFlag(flags['trusted-spec-authors'])
+    if (!validated.ok) {
+      console.error(`register-repo: ${validated.error.detail}`)
+      process.exitCode = 1
+      return
+    }
+    trustedSpecAuthors = validated.value
+  }
   const commitFlags: Record<string, unknown> = {}
   for (const column of COMMIT_POLICY_COLUMNS) {
     const flag = column.replace(/_/g, '-')
@@ -473,13 +486,14 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           elevated_paths: readonly string[] | null
           elevated_review_profile: string | null
           elevated_review_passes: number
+          trusted_spec_authors: readonly string[]
         } & Record<string, unknown>
       >(
         `SELECT id, local_path, issue_label, issue_dependency_check,
            ingress_engine, route_package_path, default_scope_paths,
            merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
            elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
-           ${COMMIT_POLICY_COLUMNS.join(', ')} FROM repo
+           trusted_spec_authors, ${COMMIT_POLICY_COLUMNS.join(', ')} FROM repo
          WHERE regexp_replace(regexp_replace(remote_url, '/+$', ''), '\\.git$', '', 'i') = $1
          FOR UPDATE`,
         [normalized],
@@ -513,16 +527,17 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       if (row === undefined) {
         const id = randomUUID()
         const finalEngine = ingressEngine ?? 'legacy'
+        const trustedAuthorsJson = JSON.stringify(trustedSpecAuthors ?? [])
         const insertCommitPlaceholders = COMMIT_POLICY_COLUMNS.map(
-          (_, index) => `$${20 + index}`,
+          (_, index) => `$${21 + index}`,
         ).join(', ')
         await c.query(
           `INSERT INTO repo (id, provider, remote_url, default_branch, local_path, issue_label, issue_writeback,
              issue_dependency_check, ingress_engine, route_package_path, default_scope_paths, verification_contract,
              merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
-             elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
+             elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes, trusted_spec_authors,
              ${COMMIT_POLICY_COLUMNS.join(', ')})
-           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17::jsonb, $18, $19, ${insertCommitPlaceholders})`,
+           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17::jsonb, $18, $19, $20::jsonb, ${insertCommitPlaceholders})`,
           [
             id,
             remoteUrl,
@@ -543,6 +558,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
             elevatedPathsJson,
             elevatedPolicy.value.profile,
             elevatedPolicy.value.passes,
+            trustedAuthorsJson,
             ...commitValues,
           ],
         )
@@ -582,6 +598,9 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         elevatedReviewProfile !== undefined && row.elevated_review_profile !== elevatedReviewProfile
       const nextElevatedPasses =
         elevatedReviewPasses !== undefined && row.elevated_review_passes !== elevatedReviewPasses
+      const nextTrustedSpecAuthors =
+        trustedSpecAuthors !== undefined &&
+        JSON.stringify(row.trusted_spec_authors ?? []) !== JSON.stringify(trustedSpecAuthors)
       const nextCommitPolicy = Object.keys(commitFlags).length > 0
       const finalEngine = ingressEngine ?? row.ingress_engine
       const finalLocalPath = canonicalPath ?? row.local_path
@@ -600,6 +619,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         !nextElevatedPaths &&
         !nextElevatedProfile &&
         !nextElevatedPasses &&
+        !nextTrustedSpecAuthors &&
         issueWriteback === undefined &&
         !nextCommitPolicy &&
         verificationJson === undefined
@@ -683,6 +703,12 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           row.id,
         ])
       }
+      if (nextTrustedSpecAuthors) {
+        await c.query('UPDATE repo SET trusted_spec_authors=$1::jsonb WHERE id=$2', [
+          JSON.stringify(trustedSpecAuthors),
+          row.id,
+        ])
+      }
       if (issueWriteback !== undefined) {
         await c.query('UPDATE repo SET issue_writeback=$1 WHERE id=$2', [issueWriteback, row.id])
       }
@@ -716,6 +742,11 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     if (routePackagePath !== undefined) console.log(`routePackagePath: ${routePackagePath}`)
     if (defaultScopePaths !== undefined) {
       console.log(`defaultScopePaths: ${defaultScopePaths.join(',')}`)
+    }
+    if (trustedSpecAuthors !== undefined) {
+      console.log(
+        `trustedSpecAuthors: ${trustedSpecAuthors.length === 0 ? 'none' : trustedSpecAuthors.join(',')}`,
+      )
     }
     if (outcome.ingressEngine === 'managed' && outcome.localPath === null) {
       console.warn(

@@ -17,6 +17,7 @@ import {
 } from '../control/intake-visibility.js'
 import { collectIssueClarifications } from '../control/issue-clarification.js'
 import { drainIssueWriteback } from '../control/issue-writeback.js'
+import { syncManagedSpecSupplements } from '../control/managed/spec-supplement-sync.js'
 import { type ModelRoutingSettings, preflightModelRouting } from '../execution/model-routing.js'
 import { asRole, closePool } from '../fact/db.js'
 import { resolveGitHubToken, type TokenResolver } from '../fact/github-auth.js'
@@ -452,6 +453,7 @@ export async function buildPollerRuntime(
     maintain: async () => {
       await drainIssueWriteback(provider, now())
       await collectIssueClarifications(provider, now())
+      await syncManagedSpecSupplements(provider, now())
     },
     listRepos,
     listIssues:
@@ -468,7 +470,12 @@ export async function buildPollerRuntime(
       if (input.managed !== undefined) {
         const res = await (
           deps.runManagedIssue ??
-          ((item) => runManagedIssue(item, { getIssue: (u, n) => provider.getIssue(u, n), now }))
+          ((item) =>
+            runManagedIssue(item, {
+              getIssue: (u, n) => provider.getIssue(u, n),
+              listIssueComments: (u, n) => provider.listIssueComments(u, n),
+              now,
+            }))
         )(input)
         if (deps.runManagedIssue === undefined && res.ok && res.value.created) {
           await drainIssueWriteback(provider, now())

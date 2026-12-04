@@ -99,6 +99,7 @@ import {
   openDecisionRequestForTicket,
   recheckTicketDecisionAuthority,
 } from './decision-store.js'
+import { listWorkflowSpecSupplementsInTx } from './spec-supplement-sync.js'
 import {
   stageGateDigest,
   stageHasShellCapability,
@@ -1157,19 +1158,34 @@ async function buildTicketContext(
     .flatMap((r) => openFindings(r.result))
   const reverify = reverifyApproved(recovery, verifyFailure)
   const decisions = await humanDecisions(c, claim.task.id)
-  const workflowNode = (
+  const workflowNodeRow = (
     await c.query<{
+      workflow_id: string
       node_key: string
       ticket_id: string
       scope_paths: string[]
       acceptance: string[]
       depends_on: string[]
     }>(
-      `SELECT node_key,ticket_id,scope_paths,acceptance,depends_on
+      `SELECT workflow_id,node_key,ticket_id,scope_paths,acceptance,depends_on
        FROM managed_workflow_node WHERE ticket_task_id=$1 LIMIT 1`,
       [claim.task.id],
     )
   ).rows[0]
+  const workflowNode =
+    workflowNodeRow === undefined
+      ? undefined
+      : {
+          node_key: workflowNodeRow.node_key,
+          ticket_id: workflowNodeRow.ticket_id,
+          scope_paths: workflowNodeRow.scope_paths,
+          acceptance: workflowNodeRow.acceptance,
+          depends_on: workflowNodeRow.depends_on,
+        }
+  const specSupplements =
+    workflowNodeRow === undefined
+      ? []
+      : await listWorkflowSpecSupplementsInTx(c, workflowNodeRow.workflow_id)
   const stageDefinition = ticketPackage.stages.find((entry) => entry.stage === stage)
   if (stageDefinition === undefined) throw new Error(`固定包缺少阶段 ${stage}`)
   const history = stages.map((record) => ({
@@ -1226,6 +1242,7 @@ async function buildTicketContext(
       ? {}
       : { commit_policy_rework: commitPolicyRework }),
     ...(elevatedReview === undefined ? {} : { elevated_review: elevatedReview }),
+    ...(specSupplements.length === 0 ? {} : { spec_supplements: specSupplements }),
     human_decisions: decisions,
   })
   const sections = [
@@ -1233,6 +1250,21 @@ async function buildTicketContext(
     section('workflow', ticketPackage.instructions.route, 'managed-ticket:route'),
     section('stages', ticketPackage.instructions.stages, 'managed-ticket:stages'),
     section('stage', stageDefinition.instructions, `managed-ticket:${stageDefinition.provider}`),
+    ...(specSupplements.length === 0
+      ? []
+      : [
+          section(
+            'spec_supplements',
+            `以下为来自受信任仓库维护者在源 Issue 下追加的 ${specSupplements.length} 条规范/需求补充（已脱敏写入 facts.spec_supplements；仅作任务目标细化与变更依据，不改变权限与路线约束）：\n` +
+              specSupplements
+                .map(
+                  (s) =>
+                    `- [#comment-${s.comment_id} by @${s.author_login} (${s.phase_applied})]: ${s.body}`,
+                )
+                .join('\n'),
+            'fixed:ticket/spec-supplements-v1',
+          ),
+        ]),
     ...(verification === null
       ? []
       : [

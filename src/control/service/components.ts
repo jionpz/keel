@@ -19,6 +19,7 @@ import { createProjectMemorySummary, publishProjectMemorySummary } from '../mana
 import { evaluateAndQueueMergeForReadyTicket } from '../managed/merge-controller.js'
 import { pollManagedPrReviewReworkOnce } from '../managed/pr-review-poller.js'
 import { tickManaged } from '../managed/runtime.js'
+import { syncManagedSpecSupplements } from '../managed/spec-supplement-sync.js'
 import { tickManagedTicket } from '../managed/ticket-runtime.js'
 import { tickPendingTicketTianwen } from '../managed/ticket-tianwen.js'
 import { type ManagedWorkflowWorker, tickManagedWorkflow } from '../managed/workflow-runtime.js'
@@ -374,19 +375,31 @@ export function createOutboxComponent(options: {
       if (!action.ok) throw action.error
       const writebacks =
         options.issues === undefined ? 0 : await drainIssueWriteback(options.issues, nowIso)
+      const specSupplements =
+        options.issues === undefined
+          ? 0
+          : (
+              await syncManagedSpecSupplements(options.issues, nowIso, {
+                ...(options.reviewRework === undefined
+                  ? {}
+                  : { maxPrReworkRounds: options.reviewRework.maxRounds }),
+              })
+            ).applied.filter((item) => item.outcome === 'applied').length
       return {
         worked:
           action.value !== null ||
           reconciled > 0 ||
           prReviewReworks > 0 ||
           mergeEvaluated > 0 ||
-          writebacks > 0,
+          writebacks > 0 ||
+          specSupplements > 0,
         checkpoint: {
           phase: 'outbox',
           reconciled,
           ...(prReviewReworks === 0 ? {} : { pr_review_reworks: prReviewReworks }),
           ...(mergeEvaluated === 0 ? {} : { merge_evaluated: mergeEvaluated }),
           ...(writebacks === 0 ? {} : { writebacks_delivered: writebacks }),
+          ...(specSupplements === 0 ? {} : { spec_supplements_applied: specSupplements }),
           ...(action.value === null
             ? {}
             : {

@@ -1884,15 +1884,27 @@ function parseIssueComment(raw: unknown): IssueComment | null {
     id?: unknown
     body?: unknown
     created_at?: unknown
+    author_association?: unknown
     user?: { login?: unknown }
   }
-  return typeof item.id === 'number' &&
-    Number.isSafeInteger(item.id) &&
-    typeof item.body === 'string' &&
-    typeof item.created_at === 'string' &&
-    typeof item.user?.login === 'string'
-    ? { id: item.id, body: item.body, author: item.user.login, createdAt: item.created_at }
-    : null
+  if (
+    typeof item.id !== 'number' ||
+    !Number.isSafeInteger(item.id) ||
+    typeof item.body !== 'string' ||
+    typeof item.created_at !== 'string' ||
+    typeof item.user?.login !== 'string'
+  ) {
+    return null
+  }
+  return {
+    id: item.id,
+    body: item.body,
+    author: item.user.login,
+    ...(typeof item.author_association === 'string' && item.author_association.trim() !== ''
+      ? { authorAssociation: item.author_association }
+      : {}),
+    createdAt: item.created_at,
+  }
 }
 
 /**
