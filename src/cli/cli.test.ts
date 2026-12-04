@@ -5,9 +5,10 @@
  */
 
 import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { parseArgs } from './argv.js'
-import { VERSION } from './run.js'
+import { pollerMain } from './poller.js'
+import { HELP, VERSION } from './run.js'
 import {
   CI_MODES,
   createHarnessAdapter,
@@ -16,6 +17,7 @@ import {
   resolveHarness,
   resolveOptionalModel,
 } from './run-task.js'
+import { SERVICE_HELP } from './service.js'
 
 describe('parseArgs(零依赖 argv 解析)', () => {
   it('位置参数 + 标志值', () => {
@@ -130,7 +132,13 @@ describe('--ci 取值清单不得漂移', () => {
   it('每处帮助文本里的 --ci 清单都与 CI_MODES 一致', () => {
     const expected = CI_MODES.join('|')
     expect(CI_MODES.length).toBeGreaterThan(1)
-    for (const file of ['./run.ts', './run-task.ts', './run-issue.ts', './poller.ts']) {
+    for (const file of [
+      './run.ts',
+      './run-task.ts',
+      './run-issue.ts',
+      './poller.ts',
+      './service.ts',
+    ]) {
       const lists = ciFlagLists(readFileSync(new URL(file, import.meta.url), 'utf8'))
       expect(lists.length, `${file} 未列出 --ci 取值`).toBeGreaterThan(0)
       for (const list of lists) {
@@ -175,7 +183,13 @@ describe('--harness 取值清单不得漂移', () => {
   it('每处帮助文本里的 --harness 清单都与 HARNESS_IDS 一致', () => {
     const expected = HARNESS_IDS.join('|')
     expect(HARNESS_IDS.length).toBeGreaterThan(1)
-    for (const file of ['./run.ts', './run-task.ts', './run-issue.ts', './poller.ts']) {
+    for (const file of [
+      './run.ts',
+      './run-task.ts',
+      './run-issue.ts',
+      './poller.ts',
+      './service.ts',
+    ]) {
       const lists = harnessFlagLists(readFileSync(new URL(file, import.meta.url), 'utf8'))
       expect(lists.length, `${file} 未列出 --harness 取值`).toBeGreaterThan(0)
       for (const list of lists) {
@@ -277,5 +291,31 @@ describe('CLI 版本与 package.json 对齐', () => {
       readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
     ) as { version: string }
     expect(VERSION).toBe(pkg.version)
+  })
+})
+
+describe('双引擎接入帮助文案与全局入口', () => {
+  it('HELP 与 SERVICE_HELP 反映 ingress_engine 双引擎支持与 KEEL_JSTACK_ROUTE_PACKAGE', () => {
+    expect(HELP).toContain('ingress_engine')
+    expect(HELP).toContain('--ingress-engine legacy|managed')
+    expect(HELP).toContain('--route-package <file>')
+    expect(SERVICE_HELP).toContain('ingress_engine（legacy | managed）')
+    expect(SERVICE_HELP).toContain('KEEL_JSTACK_ROUTE_PACKAGE')
+  })
+
+  it('poller --help 说明双引擎分派、关闭对账、重驱动与 KEEL_JSTACK_ROUTE_PACKAGE', async () => {
+    const lines: string[] = []
+    const spy = vi.spyOn(console, 'log').mockImplementation((msg: unknown) => {
+      lines.push(String(msg))
+    })
+    try {
+      await pollerMain(['--help'])
+    } finally {
+      spy.mockRestore()
+    }
+    const output = lines.join('\n')
+    expect(output).toContain('ingress_engine（legacy | managed）')
+    expect(output).toContain('KEEL_JSTACK_ROUTE_PACKAGE')
+    expect(output).toContain('PR_READY')
   })
 })
