@@ -31,10 +31,11 @@ jobs:
           POSTGRES_DB: keel_test
         ports: ['5432:5432']
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
           --health-cmd pg_isready
-          --health-interval 10s
+          --health-interval 2s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 15
 
     env:
       KEEL_DATABASE_URL: postgres://keel:keel@localhost:5432/keel_test
@@ -68,10 +69,20 @@ jobs:
           echo "$pg16" >> "$GITHUB_PATH"
           "$pg16/pg_dump" --version
           "$pg16/pg_restore" --version
+          # CI 的 Postgres 跑在临时 tmpfs 容器里，关闭同步提交等待以消除虚拟磁盘抖动。
+          if [[ -x "$pg16/psql" ]]; then
+            "$pg16/psql" -v ON_ERROR_STOP=1 "$KEEL_DATABASE_URL" \
+              -c "ALTER SYSTEM SET synchronous_commit = off" \
+              -c "SELECT pg_reload_conf()"
+          fi
 
       # One canonical local/CI command. Includes C1-C4, actual DB tests,
       # TypeScript emit and the compiled CLI smoke check.
-      - run: pnpm run check
+      - name: Run pnpm run check
+        shell: bash
+        run: |
+          mkdir -p /dev/shm/keel-ci-tmp
+          TMPDIR=/dev/shm/keel-ci-tmp pnpm run check
 
       # Real-model acceptance deliberately remains a separate release gate:
       # no external model/GitHub credentials or nondeterministic runs in PR CI.

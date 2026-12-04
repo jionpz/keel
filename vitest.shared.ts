@@ -1,4 +1,17 @@
 import { configDefaults } from 'vitest/config'
+import { DEFAULT_TEST_DATABASE_URL } from './vitest.db.js'
+
+export {
+  baseDatabaseUrl,
+  DEFAULT_MAX_TEST_WORKERS,
+  DEFAULT_TEST_DATABASE_URL,
+  parseDatabaseName,
+  quotePgIdentifier,
+  resolveTestWorkerCount,
+  withDatabaseName,
+  workerDatabaseName,
+  workerDatabaseUrl,
+} from './vitest.db.js'
 
 /**
  * 两套配置共享的部分。
@@ -14,17 +27,12 @@ import { configDefaults } from 'vitest/config'
 export const SHARED_TEST_CONFIG = {
   globalSetup: ['./vitest.globalSetup.ts'],
 
-  // 数据库测试必须串行。
-  //
-  // 多个测试文件共享同一个 Postgres，各自在 beforeEach 里 TRUNCATE ——
-  // 并行执行时会互相清掉对方刚铺好的数据，表现为「单独跑全过、合起来跑就挂」。
-  //
-  // 替代方案是给每个文件分配独立 schema，但在当前规模下不值得那个复杂度。
-  // 若日后测试变慢到成为问题，再考虑 per-file schema。
+  // 默认保持串行（例如验收测试与单 worker 调试）；
+  // 默认回归套件在 vitest.config.ts 中为每个 fork worker 克隆独立 Postgres 库后开启并行。
   fileParallelism: false,
 
   env: {
-    KEEL_DATABASE_URL: process.env.KEEL_DATABASE_URL ?? 'postgres://localhost/keel_test',
+    KEEL_DATABASE_URL: process.env.KEEL_DATABASE_URL ?? DEFAULT_TEST_DATABASE_URL,
   },
 } as const
 

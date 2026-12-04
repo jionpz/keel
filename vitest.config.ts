@@ -1,5 +1,9 @@
 import { defineConfig } from 'vitest/config'
+import { baseDatabaseUrl, resolveTestWorkerCount } from './vitest.db.js'
 import { ACCEPTANCE_GLOB, BASE_EXCLUDE, SHARED_TEST_CONFIG } from './vitest.shared.js'
+
+const workerCount = resolveTestWorkerCount()
+const parallel = workerCount > 1
 
 export default defineConfig({
   // web/src 下的 .tsx 用 React 17+ 的自动 JSX 运行时；根 tsconfig 不声明 jsx，
@@ -8,6 +12,21 @@ export default defineConfig({
 
   test: {
     ...SHARED_TEST_CONFIG,
+
+    pool: 'forks',
+    // 每个 fork worker 绑定各自克隆出的 Postgres 测试库（`<base>_w<poolId>`），
+    // 避免 beforeEach 的 TRUNCATE 互相清库，同时让 DB 与纯单测并发执行。
+    fileParallelism: parallel,
+    poolOptions: {
+      forks: {
+        maxForks: workerCount,
+      },
+    },
+    setupFiles: parallel ? ['./vitest.workerSetup.ts'] : [],
+    env: {
+      ...SHARED_TEST_CONFIG.env,
+      ...(parallel ? { KEEL_TEST_BASE_DATABASE_URL: baseDatabaseUrl() } : {}),
+    },
 
     include: ['src/**/*.test.ts', 'web/src/**/*.test.ts', 'web/src/**/*.test.tsx'],
 
