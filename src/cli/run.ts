@@ -72,7 +72,7 @@ export const HELP = `keel — AI Engineering Runtime CLI
 legacy-v01（旧 Task/Run 独立驱动，不创建 managed 工作流）:
   timer-worker [--interval <ms>]   到期收割 timer(默认单次;--interval 常驻)
   run-task <taskId> [--max-steps N] [--ci passed|failed|real] [--model <id>] [--harness omp|claude|pi] [--wall-clock <秒>]   驱动单 task 到终态
-  status <taskId> [--events N]     查 task / run / 事件摘要
+  status <taskId> [--events N] | --repo <id|url> [--json]   查 task / run / 事件摘要或按仓库只读查询队列/阻塞/过滤可见性
   decide <taskId> <approve|reject|rework> [--note <text>]   人工裁决 S-HUMAN_REVIEW 的任务
   answer <taskId> --text <text>    回答 S-NEED_CLARIFICATION 的澄清
   pause <taskId>                 暂停新轮次派发，当前轮次继续收尾

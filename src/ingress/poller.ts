@@ -44,10 +44,38 @@ export interface RepoRow {
   readonly default_branch: string
   readonly issue_label: string
   readonly issue_dependency_check?: 'on' | 'off'
+  readonly issue_writeback?: 'off' | 'comment' | 'comment_and_close'
   readonly ingress_engine?: 'legacy' | 'managed'
   readonly local_path?: string | null
   readonly route_package_path?: string | null
   readonly default_scope_paths?: readonly string[] | null
+}
+
+export interface IntakeVisibilityIssueContext {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly externalRef: string
+  readonly issueNumber: number
+  readonly issueTitle: string
+  readonly issueWriteback?: 'off' | 'comment' | 'comment_and_close'
+}
+
+export interface PollerIntakeVisibilityHooks {
+  readonly onBlockedDependency?: (
+    ctx: IntakeVisibilityIssueContext,
+    openBlockers: number,
+  ) => Promise<void>
+  readonly onQueuedCapacity?: (
+    ctx: IntakeVisibilityIssueContext,
+    activeCount: number,
+    concurrencyLimit: number,
+  ) => Promise<void>
+  readonly onFilteredOut?: (ctx: IntakeVisibilityIssueContext, reason: string) => Promise<void>
+  readonly onAcceptedOrExisting?: (ctx: IntakeVisibilityIssueContext) => Promise<void>
+  readonly onRepoOpenIssuesScanned?: (
+    repoId: string,
+    openIssueNumbers: readonly number[],
+  ) => Promise<void>
 }
 
 /** managed 仓库预检通过后传给轮询核心的只读配置 */
@@ -121,6 +149,8 @@ export interface PollerDeps {
    * issue 已被关闭时发 `Cancelled`（T-040），不让任务停在原状态等 TTL。
    */
   readonly reconcile: ReconcileDeps
+  /** 可选接入可见性回调：poller 核心不直接写库/评论，由 CLI 注入控制平面实现 */
+  readonly intakeVisibility?: PollerIntakeVisibilityHooks
   readonly now: () => string
   /** 单行结构化日志出口；实现方负责 JSON.stringify */
   readonly log: (line: Record<string, unknown>) => void
@@ -211,6 +241,9 @@ export interface DriveRequest {
   /** 调度优先级；省略按 'work' 处理，保持既有构造方兼容 */
   readonly priority?: DrivePriority
 }
+
+/** 将扫描阶段采集到的 issue 上下文弱绑定到 DriveRequest，不改变 DriveRequest 结构以保持契约与测试断言兼容。 */
+const driveVisibilityContext = new WeakMap<DriveRequest, IntakeVisibilityIssueContext>()
 
 export interface ScanRoundResult {
   readonly stats: ScanStats
@@ -347,13 +380,23 @@ export async function scanOnce(
       truncated: listed.value.truncated,
     })
 
+    const repoOpenIssueNumbers: number[] = []
     for (const issue of listed.value.issues) {
       if (shouldStop()) {
         stopped = true
         break
       }
+      repoOpenIssueNumbers.push(issue.number)
 
       const externalRef = `${slug}#${issue.number}`
+      const visibilityCtx: IntakeVisibilityIssueContext = {
+        repoId: repo.id,
+        remoteUrl: repo.remote_url,
+        externalRef,
+        issueNumber: issue.number,
+        issueTitle: issue.title,
+        ...(repo.issue_writeback === undefined ? {} : { issueWriteback: repo.issue_writeback }),
+      }
 
       // 本轮内重复出现（重复 repo 行 / 分页重叠）：只认领一次
       if (claimed.has(externalRef)) continue
@@ -374,6 +417,9 @@ export async function scanOnce(
           }
           if (managedRedrive === undefined) {
             stats.skipped += 1
+            await safeVisibility(deps, safeDetail, externalRef, () =>
+              deps.intakeVisibility?.onAcceptedOrExisting?.(visibilityCtx),
+            )
             continue
           }
         }
@@ -387,6 +433,9 @@ export async function scanOnce(
           }
           if (redrive === undefined) {
             stats.skipped += 1
+            await safeVisibility(deps, safeDetail, externalRef, () =>
+              deps.intakeVisibility?.onAcceptedOrExisting?.(visibilityCtx),
+            )
             continue
           }
         }
@@ -409,6 +458,9 @@ export async function scanOnce(
           ref: externalRef,
           openBlockers,
         })
+        await safeVisibility(deps, safeDetail, externalRef, () =>
+          deps.intakeVisibility?.onBlockedDependency?.(visibilityCtx, openBlockers),
+        )
         continue
       }
 
@@ -438,11 +490,18 @@ export async function scanOnce(
               }),
         },
       }
+      driveVisibilityContext.set(driveReq, visibilityCtx)
       if (priority === 'wait') {
         waitDrives.push(driveReq)
       } else {
         workDrives.push(driveReq)
       }
+    }
+
+    if (!stopped) {
+      await safeVisibility(deps, safeDetail, slug, () =>
+        deps.intakeVisibility?.onRepoOpenIssuesScanned?.(repo.id, repoOpenIssueNumbers),
+      )
     }
 
     if (stopped) break
@@ -523,6 +582,7 @@ export async function pollOnce(
     }
 
     const driven = await deps.runIssue(req.input)
+    const visCtx = driveVisibilityContext.get(req)
     if (!driven.ok) {
       stats.errors += 1
       deps.log({
@@ -532,22 +592,38 @@ export async function pollOnce(
         kind: driven.error.kind,
         detail: safeDetail(driven.error.detail),
       })
+      if (visCtx !== undefined && driven.error.kind === 'PERMISSION_DENIED') {
+        await safeVisibility(deps, safeDetail, req.externalRef, () =>
+          deps.intakeVisibility?.onFilteredOut?.(visCtx, driven.error.detail),
+        )
+      }
       continue
     }
 
     if (driven.value.openBlockers !== undefined && driven.value.openBlockers > 0) {
       stats.blocked += 1
+      const openBlockers = driven.value.openBlockers
       deps.log({
         ts: deps.now(),
         event: 'issue_blocked',
         ref: req.externalRef,
-        openBlockers: driven.value.openBlockers,
+        openBlockers,
       })
+      if (visCtx !== undefined) {
+        await safeVisibility(deps, safeDetail, req.externalRef, () =>
+          deps.intakeVisibility?.onBlockedDependency?.(visCtx, openBlockers),
+        )
+      }
       continue
     }
 
     stats.driven += 1
     if (driven.value.created) stats.ingested += 1
+    if (visCtx !== undefined) {
+      await safeVisibility(deps, safeDetail, req.externalRef, () =>
+        deps.intakeVisibility?.onAcceptedOrExisting?.(visCtx),
+      )
+    }
   }
 
   deps.log({ ts: deps.now(), event: 'poll', ...stats, stopped })
@@ -611,6 +687,7 @@ export function createDriveScheduler(
     const run = async (): Promise<void> => {
       try {
         const driven = await deps.runIssue(req.input)
+        const visCtx = driveVisibilityContext.get(req)
         if (!driven.ok) {
           // 可预期失败：只影响这一个 issue，不停止调度
           deps.log({
@@ -620,15 +697,26 @@ export function createDriveScheduler(
             kind: driven.error.kind,
             detail: safeDetail(driven.error.detail),
           })
+          if (visCtx !== undefined && driven.error.kind === 'PERMISSION_DENIED') {
+            await safeVisibility(deps, safeDetail, req.externalRef, () =>
+              deps.intakeVisibility?.onFilteredOut?.(visCtx, driven.error.detail),
+            )
+          }
           return
         }
         if (driven.value.openBlockers !== undefined && driven.value.openBlockers > 0) {
+          const openBlockers = driven.value.openBlockers
           deps.log({
             ts: deps.now(),
             event: 'issue_blocked',
             ref: req.externalRef,
-            openBlockers: driven.value.openBlockers,
+            openBlockers,
           })
+          if (visCtx !== undefined) {
+            await safeVisibility(deps, safeDetail, req.externalRef, () =>
+              deps.intakeVisibility?.onBlockedDependency?.(visCtx, openBlockers),
+            )
+          }
           return
         }
         deps.log({
@@ -637,6 +725,11 @@ export function createDriveScheduler(
           ref: req.externalRef,
           created: driven.value.created,
         })
+        if (visCtx !== undefined) {
+          await safeVisibility(deps, safeDetail, req.externalRef, () =>
+            deps.intakeVisibility?.onAcceptedOrExisting?.(visCtx),
+          )
+        }
       } catch (e) {
         // 编程错误 / 基础设施故障：只保留第一个，并请求停止调度
         if (!hasFatal) {
@@ -805,10 +898,13 @@ export async function runPollerForever(
             shouldStop: () => stop.requested,
           })
 
+      const safeDetail = createSafeDetail()
+      const concurrency = opts.concurrency ?? DEFAULT_DRIVE_CONCURRENCY
       let scheduled = 0
       let deferred = 0
       let skipped = scan.stats.skipped
       const orderedDrives = orderDrivesForRound(scan.drives, lastScheduledRound)
+      const deferredVisibilities: { ctx: IntakeVisibilityIssueContext; activeCount: number }[] = []
       for (const req of orderedDrives) {
         if (stop.requested) break
         switch (scheduler.schedule(req)) {
@@ -816,13 +912,24 @@ export async function runPollerForever(
             scheduled += 1
             lastScheduledRound.set(req.externalRef, round)
             break
-          case 'at_capacity':
+          case 'at_capacity': {
             deferred += 1
+            const visCtx = driveVisibilityContext.get(req)
+            if (visCtx !== undefined) {
+              deferredVisibilities.push({ ctx: visCtx, activeCount: scheduler.inFlight })
+            }
             break
+          }
           default:
             // in_flight（跨轮去重）/ stopped：本轮没有产生新驱动
             skipped += 1
         }
+      }
+      for (const item of deferredVisibilities) {
+        if (stop.requested) break
+        await safeVisibility(deps, safeDetail, item.ctx.externalRef, () =>
+          deps.intakeVisibility?.onQueuedCapacity?.(item.ctx, item.activeCount, concurrency),
+        )
       }
 
       // 及时剪枝已离开本轮 drives 的 ref，防止 7×24 常驻下内存单调增长
@@ -907,6 +1014,30 @@ export function createSafeDetail(): (detail: string) => string {
  * 本进程环境里的 token；`repo.remote_url` 是用户注册时给的，可能自带
  * `https://user:token@host/...` 这种写法，不能指望它被环境 token 匹配到。
  */
+/** 剥掉 URL 里的 userinfo（`scheme://user:pass@host` → `scheme://***@host`）。
+ *
+ * 日志纪律要求 token 不出现在结构化日志里（PRD R8）。`redactSecrets` 只认识
+ * 本进程环境里的 token；`repo.remote_url` 是用户注册时给的，可能自带
+ * `https://user:token@host/...` 这种写法，不能指望它被环境 token 匹配到。
+ */
 function stripUserinfo(text: string): string {
   return text.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s@]*@/gi, '$1***@')
+}
+
+async function safeVisibility(
+  deps: PollerDeps,
+  safeDetail: (detail: string) => string,
+  ref: string,
+  action: () => Promise<void> | undefined,
+): Promise<void> {
+  try {
+    await action()
+  } catch (error) {
+    deps.log({
+      ts: deps.now(),
+      event: 'visibility_error',
+      ref,
+      detail: safeDetail(error instanceof Error ? error.message : String(error)),
+    })
+  }
 }

@@ -413,6 +413,7 @@ describe('schema 与代码的一致性', () => {
         'managed_pr_review_revision',
         'pr_review_revision',
         'repo',
+        'repo_issue_intake_status',
         'run',
         'run_liveness',
         'task',

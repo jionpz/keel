@@ -14,6 +14,15 @@ export interface IssueCommentPage {
 
 export interface IssueGateway {
   createIssueComment(remoteUrl: string, number: number, body: string): Promise<Result<IssueComment>>
+  updateIssueComment?(
+    remoteUrl: string,
+    commentId: number,
+    body: string,
+  ): Promise<Result<IssueComment>>
+  listOpenBlockingIssueNumbers?(
+    remoteUrl: string,
+    number: number,
+  ): Promise<Result<readonly number[]>>
   closeIssue(
     remoteUrl: string,
     number: number,

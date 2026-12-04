@@ -18,6 +18,7 @@ import type {
 } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { queryRepoQueueStatus } from '../intake-visibility.js'
 import { getRepoBinding } from './action-store.js'
 import {
   type AutomationScope,
@@ -316,6 +317,7 @@ async function handleAutomationApiRequestInner(
   const path = url.pathname
 
   const pendingMatch = /^\/api\/v1\/automation\/repos\/([^/]+)\/pending-decisions$/.exec(path)
+  const queueStatusMatch = /^\/api\/v1\/automation\/repos\/([^/]+)\/queue-status$/.exec(path)
   const resolveMatch = /^\/api\/v1\/automation\/repos\/([^/]+)\/decisions\/([^/]+)\/resolve$/.exec(
     path,
   )
@@ -324,13 +326,14 @@ async function handleAutomationApiRequestInner(
 
   const preflight = preflightChannel(req, options.boundHost)
   if (preflight !== null) {
-    const repoCandidate = pendingMatch?.[1] ?? resolveMatch?.[1] ?? evidenceMatch?.[1] ?? null
+    const repoCandidate =
+      pendingMatch?.[1] ?? queueStatusMatch?.[1] ?? resolveMatch?.[1] ?? evidenceMatch?.[1] ?? null
     await rejectAndAudit(res, preflight.status, preflight.error, {
       repoId: repoCandidate,
       endpoint: path,
       method,
       scopeRequired:
-        pendingMatch !== null
+        pendingMatch !== null || queueStatusMatch !== null
           ? 'read_pending'
           : evidenceMatch !== null
             ? 'submit_evidence'
@@ -391,6 +394,71 @@ async function handleAutomationApiRequestInner(
       now,
     })
     sendJson(res, 200, { ok: true, repo_id: repoId, items })
+    return
+  }
+
+  // ── 1b. GET /api/v1/automation/repos/:repoId/queue-status ──────────────
+  if (queueStatusMatch !== null) {
+    const repoId = queueStatusMatch[1] ?? ''
+    if (method !== 'GET') {
+      await rejectAndAudit(res, 405, '只接受 GET 请求', {
+        repoId,
+        endpoint: path,
+        method,
+        scopeRequired: 'read_pending',
+        now,
+      })
+      return
+    }
+    if (!UUID.test(repoId)) {
+      await rejectAndAudit(res, 400, 'repoId 必须是合法 UUID', {
+        endpoint: path,
+        method,
+        scopeRequired: 'read_pending',
+        now,
+      })
+      return
+    }
+    const auth = await authenticateAutomationToken(
+      headerValue(req, 'authorization'),
+      repoId,
+      'read_pending',
+      now,
+    )
+    if (!auth.ok) {
+      await rejectAndAudit(res, auth.statusCode, auth.detail, {
+        tokenId: auth.tokenId,
+        repoId,
+        endpoint: path,
+        method,
+        scopeRequired: 'read_pending',
+        now,
+      })
+      return
+    }
+    const status = await queryRepoQueueStatus(repoId)
+    if (status === null) {
+      await rejectAndAudit(res, 404, `找不到 repo ${repoId}`, {
+        tokenId: auth.token.id,
+        repoId,
+        endpoint: path,
+        method,
+        scopeRequired: 'read_pending',
+        now,
+      })
+      return
+    }
+    await appendAutomationAudit({
+      tokenId: auth.token.id,
+      repoId,
+      endpoint: path,
+      method,
+      scopeRequired: 'read_pending',
+      outcome: 'accepted',
+      statusCode: 200,
+      now,
+    })
+    sendJson(res, 200, { ok: true, repo_id: repoId, ...status })
     return
   }
 

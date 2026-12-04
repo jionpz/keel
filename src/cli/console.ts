@@ -21,6 +21,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { queryRepoQueueStatusWithQuery } from '../control/intake-visibility.js'
 import { handleAutomationApiRequest } from '../control/managed/automation-api.js'
 import {
   answerManagedTicketDecision,
@@ -825,6 +826,30 @@ export function createConsoleHandler(
           [],
         )
         sendJson(res, 200, { projection: 'jstack-managed-v1', workflows: rows })
+      } catch (e) {
+        sendJson(res, 503, {
+          error: '数据库不可用',
+          detail: message(e),
+          connection: connectionString(),
+        })
+      }
+      return
+    }
+
+    const repoQueueMatch = /^\/api\/repos\/([^/]+)\/queue-status$/.exec(path)
+    if (repoQueueMatch !== null) {
+      const id = decodeURIComponent(repoQueueMatch[1] ?? '')
+      if (!UUID_RE.test(id)) {
+        sendJson(res, 404, { error: 'repo not found', detail: `不是合法的 repo id：${id}` })
+        return
+      }
+      try {
+        const status = await queryRepoQueueStatusWithQuery(deps.query, id)
+        if (status === null) {
+          sendJson(res, 404, { error: 'repo not found', detail: `找不到 repo ${id}` })
+          return
+        }
+        sendJson(res, 200, { ok: true, ...status })
       } catch (e) {
         sendJson(res, 503, {
           error: '数据库不可用',
