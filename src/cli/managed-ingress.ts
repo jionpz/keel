@@ -16,7 +16,11 @@ import {
   releaseDoneWorkflowIssueClaims,
 } from '../control/managed/workflow-control.js'
 import { createManagedWorkflow } from '../control/managed/workflow-runtime.js'
-import { loadKnownBotCommentIds, normalizeTrustedSpecAuthors } from '../control/trusted-comments.js'
+import {
+  loadKnownBotCommentIds,
+  normalizeTrustedSpecAuthors,
+  sanitizeIssueBodyForSpec,
+} from '../control/trusted-comments.js'
 import { asRole } from '../fact/db.js'
 import type { IssueInfo } from '../fact/github-provider.js'
 import { resolveKeelHome } from '../fact/project-root.js'
@@ -28,6 +32,7 @@ import type {
   RepoRow,
 } from '../ingress/poller.js'
 import type { CancelOutcome, IngestedTask, IssueState } from '../ingress/reconcile.js'
+import { sha256Text } from '../shared/canonical-json.js'
 
 const MAX_ROUTE_PACKAGE_BYTES = 2 * 1024 * 1024
 const MAX_REQUEST_CHARS = 16000
@@ -381,11 +386,13 @@ export async function runManagedIssue(
   const rawRequest = `GitHub issue ${m.externalRef}：${issue.value.title}\n\n${bodyBlock}\n\n来源：${input.issueUrl}`
   const request = Array.from(rawRequest).slice(0, MAX_REQUEST_CHARS).join('')
 
+  const intakeIssueBodyDigest = sha256Text(sanitizeIssueBodyForSpec(issue.value.body))
   const created = await createManagedWorkflow(input.repoId, m.routePackagePath, request, {
     baselineSource: 'remote_mirror',
     scopePaths: m.scopePaths,
     worktreeRoot: join(resolveKeelHome(), 'workflows', input.repoId),
     externalIssue: m.externalRef,
+    intakeIssueBodyDigest,
   })
   if (!created.ok) {
     if (created.error.kind === 'CONFLICT') return ok({ created: false })

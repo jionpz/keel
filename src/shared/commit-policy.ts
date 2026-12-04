@@ -253,8 +253,12 @@ export const COMMIT_POLICY_COLUMNS = [
   'commit_types',
   'commit_scopes',
   'merge_commit_title_template',
+  'merge_commit_title_max_length',
   'merge_commit_body_template',
 ] as const
+
+export const DEFAULT_MERGE_COMMIT_TITLE_MAX_LENGTH = 100
+const SHRINKABLE_TITLE_VARIABLES = ['summary', 'issue_title', 'pr_title'] as const
 export function commitPolicyFromRow(row: Record<string, unknown>): Result<RepoCommitPolicy> {
   return validateCommitPolicy(
     Object.fromEntries(
@@ -381,6 +385,7 @@ export interface RenderedMergeCommitMessage {
 function resolveCommitTemplateFields(
   policy: RepoCommitPolicy,
   ctx: MergeCommitRenderContext,
+  summaryMaxChars: number,
 ): CommitMessageFields {
   const candidates = [ctx.latestCommitSubject ?? '', ctx.prTitle]
   for (const candidate of candidates) {
@@ -401,7 +406,8 @@ function resolveCommitTemplateFields(
       return {
         type: resolvedType,
         scope: resolvedScope,
-        summary: sanitizeSingleLineText(conventional.summary, 72) || 'deliver ticket changes',
+        summary:
+          sanitizeSingleLineText(conventional.summary, summaryMaxChars) || 'deliver ticket changes',
       }
     }
   }
@@ -412,7 +418,9 @@ function resolveCommitTemplateFields(
       policy.commit_scopes === undefined || policy.commit_scopes.includes(fallbackScope)
         ? fallbackScope
         : (policy.commit_scopes[0] ?? fallbackScope),
-    summary: sanitizeSingleLineText(ctx.issueTitle || ctx.prTitle, 72) || `pr-${ctx.prNumber}`,
+    summary:
+      sanitizeSingleLineText(ctx.issueTitle || ctx.prTitle, summaryMaxChars) ||
+      `pr-${ctx.prNumber}`,
   }
 }
 
@@ -423,6 +431,63 @@ function substituteMergeTemplate(
   return template.replace(
     /\{(issue_number|issue_title|pr_number|pr_title|type|scope|summary|task_id|head_sha)\}/g,
     (_match, key: string) => variables[key] ?? '',
+  )
+}
+
+function renderTitleWithBudget(
+  titleTemplate: string,
+  variables: Readonly<Record<string, string>>,
+  maxLength: number,
+): Result<string> {
+  const initial = sanitizeSingleLineText(
+    substituteMergeTemplate(titleTemplate, variables),
+    Number.MAX_SAFE_INTEGER,
+  )
+  if ([...initial].length <= maxLength) return ok(initial)
+
+  for (const key of SHRINKABLE_TITLE_VARIABLES) {
+    if (!titleTemplate.includes(`{${key}}`)) continue
+    const rawValue = variables[key] ?? ''
+    if (rawValue === '') continue
+    const occurrences = titleTemplate.split(`{${key}}`).length - 1
+    // 用单字符占位符精确测量固定结构与空格折叠后的长度，避免收缩描述后误砍尾部 (#issue_number)。
+    const sample = sanitizeSingleLineText(
+      substituteMergeTemplate(titleTemplate, { ...variables, [key]: 'x' }),
+      Number.MAX_SAFE_INTEGER,
+    )
+    const fixedLength = [...sample].length - occurrences
+    const budget = Math.floor((maxLength - fixedLength) / occurrences)
+    if (budget < 1) {
+      return err(
+        commitMessageRejection(
+          `合并提交标题长度 ${[...initial].length} 超过上限 ${maxLength}，且固定模板结构超出预算`,
+        ),
+      )
+    }
+    const shrunkValue = [...rawValue].slice(0, budget).join('').trim()
+    if (shrunkValue === '') {
+      return err(
+        commitMessageRejection(
+          `合并提交标题长度 ${[...initial].length} 超过上限 ${maxLength}，收缩后描述为空`,
+        ),
+      )
+    }
+    const rendered = sanitizeSingleLineText(
+      substituteMergeTemplate(titleTemplate, { ...variables, [key]: shrunkValue }),
+      Number.MAX_SAFE_INTEGER,
+    )
+    if ([...rendered].length <= maxLength) return ok(rendered)
+    return err(
+      commitMessageRejection(
+        `合并提交标题长度 ${[...rendered].length} 超过上限 ${maxLength}，无法在不破坏模板结构的前提下收缩`,
+      ),
+    )
+  }
+
+  return err(
+    commitMessageRejection(
+      `合并提交标题长度 ${[...initial].length} 超过上限 ${maxLength}，且模板不含可收缩描述占位符`,
+    ),
   )
 }
 
@@ -439,11 +504,13 @@ export function renderMergeCommitMessage(
     policy.commit_message_template !== undefined ||
     (policy.commit_message_check !== undefined && policy.commit_message_check !== 'hook') ||
     policy.commit_types !== undefined ||
-    policy.commit_scopes !== undefined
+    policy.commit_scopes !== undefined ||
+    policy.merge_commit_title_max_length !== undefined
   if (!hasTemplateOrCheck) return ok({})
 
   const titleTemplate = policy.merge_commit_title_template
   const bodyTemplate = policy.merge_commit_body_template
+  const maxLength = policy.merge_commit_title_max_length ?? DEFAULT_MERGE_COMMIT_TITLE_MAX_LENGTH
   const usesIssueNumber =
     titleTemplate?.includes('{issue_number}') === true ||
     bodyTemplate?.includes('{issue_number}') === true
@@ -453,12 +520,13 @@ export function renderMergeCommitMessage(
     )
   }
 
-  const fields = resolveCommitTemplateFields(policy, ctx)
+  const summaryMaxChars = policy.commit_message_template !== undefined ? 72 : maxLength
+  const fields = resolveCommitTemplateFields(policy, ctx, summaryMaxChars)
   const variables: Readonly<Record<string, string>> = {
     issue_number: ctx.issueNumber === null ? '' : String(ctx.issueNumber),
-    issue_title: sanitizeSingleLineText(ctx.issueTitle, 140),
+    issue_title: sanitizeSingleLineText(ctx.issueTitle, Number.MAX_SAFE_INTEGER),
     pr_number: String(ctx.prNumber),
-    pr_title: sanitizeSingleLineText(ctx.prTitle, 140),
+    pr_title: sanitizeSingleLineText(ctx.prTitle, Number.MAX_SAFE_INTEGER),
     type: fields.type,
     scope: fields.scope,
     summary: fields.summary,
@@ -468,22 +536,51 @@ export function renderMergeCommitMessage(
 
   let commitTitle: string | undefined
   if (titleTemplate !== undefined) {
-    commitTitle = sanitizeSingleLineText(substituteMergeTemplate(titleTemplate, variables), 200)
+    const budgeted = renderTitleWithBudget(titleTemplate, variables, maxLength)
+    if (!budgeted.ok) return budgeted
+    commitTitle = budgeted.value
   } else if (policy.commit_message_template !== undefined) {
-    const header = renderCommitHeader(policy, fields)
+    let headerFields = fields
+    let header = renderCommitHeader(policy, headerFields)
     if (!header.ok) return header
+    if ([...header.value].length > maxLength) {
+      const sample = renderCommitHeader(policy, { ...headerFields, summary: 'x' })
+      if (!sample.ok) return sample
+      const fixedLength = [...sample.value].length - 1
+      const budget = maxLength - fixedLength
+      const shrunkSummary =
+        budget >= 1 ? [...headerFields.summary].slice(0, budget).join('').trim() : ''
+      if (shrunkSummary === '') {
+        return err(
+          commitMessageRejection(
+            `合并提交标题长度 ${[...header.value].length} 超过上限 ${maxLength}，且无法在不破坏模板结构的前提下收缩`,
+          ),
+        )
+      }
+      headerFields = { ...headerFields, summary: shrunkSummary }
+      header = renderCommitHeader(policy, headerFields)
+      if (!header.ok) return header
+    }
     commitTitle = header.value
   } else if (
     (policy.commit_message_check !== undefined && policy.commit_message_check !== 'hook') ||
     policy.commit_types !== undefined ||
-    policy.commit_scopes !== undefined
+    policy.commit_scopes !== undefined ||
+    policy.merge_commit_title_max_length !== undefined
   ) {
-    commitTitle = sanitizeSingleLineText(ctx.prTitle, 200)
+    commitTitle = sanitizeSingleLineText(ctx.prTitle, Number.MAX_SAFE_INTEGER)
   }
 
   if (commitTitle !== undefined) {
     if (commitTitle === '' || /[\r\n\0]/.test(commitTitle)) {
       return err(commitMessageRejection('渲染后的合并提交标题不能为空或包含换行符'))
+    }
+    if ([...commitTitle].length > maxLength) {
+      return err(
+        commitMessageRejection(
+          `合并提交标题 "${commitTitle}" 长度为 ${[...commitTitle].length}，超过仓库上限 ${maxLength}`,
+        ),
+      )
     }
     if (titleTemplate !== undefined) {
       if (

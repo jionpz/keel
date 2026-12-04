@@ -224,8 +224,9 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
           baseline_source: string
           completion_target: string
           request: string
+          intake_issue_body_digest: string | null
         }>(
-          'SELECT external_issue, baseline_source, completion_target, request FROM managed_workflow WHERE repo_id=$1',
+          'SELECT external_issue, baseline_source, completion_target, request, intake_issue_body_digest FROM managed_workflow WHERE repo_id=$1',
           [f.repoId],
         ),
       )
@@ -235,6 +236,7 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
         baseline_source: 'remote_mirror',
         completion_target: 'pr_ready',
       })
+      expect(rows.rows[0]?.intake_issue_body_digest).toMatch(/^[a-f0-9]{64}$/)
       expect(rows.rows[0]?.request).toContain('自动接入测试标题')
       expect(await findManagedIssueWorkflowStatus(f.repoId, 'acme/demo#7')).toBe('ROUTING')
 

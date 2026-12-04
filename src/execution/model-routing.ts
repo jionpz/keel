@@ -381,6 +381,60 @@ export function resolveElevatedReviewRoute(input: {
   return ok(withOptionalRoute(model, thinking))
 }
 
+export interface RepoElevatedReviewProfileCheckInput {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly profile: string | null
+}
+
+export interface ElevatedReviewProfileIssue {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly profile: string | null
+  readonly harness: string
+  readonly detail: string
+}
+
+/**
+ * 校验开启了 elevated_review 的仓库所使用的加审模型配置是否在当前部署环境中可用。
+ * 单一事实来源：复用 `resolveElevatedReviewRoute`。
+ */
+export function checkElevatedReviewProfiles(input: {
+  readonly repos: readonly RepoElevatedReviewProfileCheckInput[]
+  readonly reviewHarness: string
+  readonly routing: ModelRoutingSettings
+}): readonly ElevatedReviewProfileIssue[] {
+  const issues: ElevatedReviewProfileIssue[] = []
+  for (const repo of input.repos) {
+    const profile = repo.profile?.trim() ?? ''
+    if (profile === '') {
+      issues.push({
+        repoId: repo.repoId,
+        remoteUrl: repo.remoteUrl,
+        profile: repo.profile,
+        harness: input.reviewHarness,
+        detail: '已开启 elevated_review 但缺少 elevated_review_profile 配置',
+      })
+      continue
+    }
+    const resolved = resolveElevatedReviewRoute({
+      harness: input.reviewHarness,
+      profile,
+      routing: input.routing,
+    })
+    if (!resolved.ok) {
+      issues.push({
+        repoId: repo.repoId,
+        remoteUrl: repo.remoteUrl,
+        profile,
+        harness: input.reviewHarness,
+        detail: resolved.error.detail,
+      })
+    }
+  }
+  return issues
+}
+
 /**
  * 部署配置为某个 managed 工作流阶段声明的墙钟上限（秒）。
  *

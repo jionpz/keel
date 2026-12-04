@@ -95,7 +95,8 @@ describe('managed 调度', () => {
 describe('outbox 回写投递', () => {
   it('注入 issues 网关时每轮 tick 排出待投递 issue_delivery 并记录 writebacks_delivered', async () => {
     const issues = {
-      listIssueComments: vi.fn(),
+      listIssueComments: vi.fn(async () => ok({ comments: [], truncated: false })),
+      getIssue: vi.fn(async () => err(makeError('NOT_FOUND', 'fixture'))),
       issueActor: vi.fn(),
       createIssueComment: vi.fn(),
       closeIssue: vi.fn(),

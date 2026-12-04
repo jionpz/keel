@@ -43,7 +43,7 @@
    - `repo_issue_intake_status` 持久化阻塞/推迟摘要，通过 `PATCH` 就地更新单一 `kind=intake_status` 评论（摘要不变零写入），并提供按仓库只读队列接口。
 6. **补充口径与去作者名排己（R4）**：
    - 全仓库统一以 `<!-- keel:` 标记和 `issue_delivery` 已投递 `comment_id` 判定自身评论，彻底移除按作者名排除。
-   - `managed` 接单和在途同步正文与受信作者 / `<!-- spec:v1 -->` 评论。
+   - `managed` 接单和在途同步受信任作者（仓库配置的 `trusted_spec_authors`，或默认 `OWNER`/`MEMBER`/`COLLABORATOR`）发布的 Issue 评论以及接单后受信任作者对 Issue 主正文的修订（按接单清洗摘要比对，不额外要求 `<!-- spec:v1 -->` 标记）。
 7. **`legacy-v01` 维护期（R7 方案 A）**：
    - `legacy-v01` 冻结新功能，新增 `keel migrate-repo` 支持 `--in-flight drain|cancel` 与 `--dry-run`，保留全部仓库策略并安全排水在途 legacy 任务。
 

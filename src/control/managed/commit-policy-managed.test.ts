@@ -756,4 +756,278 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
     expect(afterApprove.ok && afterApprove.value?.status).toBe('SUCCEEDED')
     expect(gateway.mergeCalls).toHaveLength(1)
   })
+
+  it('merge_pr 按 merge_commit_title_max_length 收缩描述保留 (#issue)，无法收缩时阻断合并', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'keel-t4-maxlen-'))
+    const remote = join(base, 'remote.git')
+    const root = join(base, 'repo')
+    const worktreeRoot = join(base, 'worktrees')
+    await mkdir(worktreeRoot, { recursive: true })
+    await run('git', ['init', '--bare', remote])
+    await run('git', ['--git-dir', remote, 'symbolic-ref', 'HEAD', 'refs/heads/main'])
+    await run('git', ['init', '-b', 'main', root])
+    await git(root, 'config', 'user.name', 'Keel Test')
+    await git(root, 'config', 'user.email', 'keel@example.test')
+    await mkdir(join(root, 'src'), { recursive: true })
+    await writeFile(join(root, 'src', 'index.ts'), 'export const base = true\n')
+    await git(root, 'add', '-A')
+    await git(root, 'commit', '-m', 'initial')
+    await git(root, 'remote', 'add', 'origin', remote)
+    await git(root, 'push', '-u', 'origin', 'main')
+
+    const repoId = randomUUID()
+    const remoteUrl = `file://${remote}`
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO repo(
+           id,provider,remote_url,default_branch,local_path,issue_writeback,
+           merge_method,delete_branch_on_merge,protected_paths,max_auto_merge_files,
+           commit_types,commit_scopes,merge_commit_title_template,merge_commit_title_max_length
+         ) VALUES($1,'github',$2,'main',$3,'comment_and_close','squash',true,NULL,30,$4,$5,$6,$7)`,
+        [
+          repoId,
+          remoteUrl,
+          root,
+          ['feat'],
+          ['control'],
+          '{type}({scope}): {summary} (#{issue_number})',
+          50,
+        ],
+      ),
+    )
+    await recordDelegationPolicy(zeroTouchPolicy(repoId, remoteUrl))
+    const routePkg = fixtureRoutePackage({
+      completionTarget: 'merged',
+      capabilityMode: 'needs-only',
+    }) as unknown as JstackRoutePackage
+    const packagePath = join(base, 'route-package.json')
+    await writeFile(packagePath, JSON.stringify(routePkg))
+
+    const created = await createManagedWorkflow(repoId, packagePath, '限长收缩测试', {
+      scopePaths: ['src'],
+      worktreeRoot,
+      externalIssue: 'acme/widget#247',
+    })
+    if (!created.ok) throw new Error(created.error.detail)
+
+    const gateway = new FakePrGateway()
+    const stageWorker = {
+      harness: 'pi',
+      toolInventory: ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'],
+      run: async (input: Parameters<ManagedTicketWorker['run']>[0]) => {
+        if (input.stage === 'execute') {
+          await writeFile(join(input.workspace_path, 'src', 'file.ts'), 'export const x = 1\n')
+          await git(input.workspace_path, 'add', '-A')
+          await git(
+            input.workspace_path,
+            'commit',
+            '-m',
+            `feat(control): ${'very-long-summary-segment-'.repeat(3)}end`,
+          )
+          const sha = await git(input.workspace_path, 'rev-parse', 'HEAD')
+          return {
+            ok: true as const,
+            value: {
+              usage: {
+                tokens_in: 10,
+                tokens_out: 10,
+                cost_usd: 0.01,
+                cost_basis: 'billed' as const,
+              },
+              output: {
+                schema_version: '1.0' as const,
+                stage: 'execute' as const,
+                status: 'completed' as const,
+                summary: 'ok',
+                commit: sha,
+              },
+            },
+          }
+        }
+        if (input.stage === 'verify') {
+          return {
+            ok: true as const,
+            value: {
+              usage: {
+                tokens_in: 10,
+                tokens_out: 10,
+                cost_usd: 0.01,
+                cost_basis: 'billed' as const,
+              },
+              output: {
+                schema_version: '1.0' as const,
+                stage: 'verify' as const,
+                status: 'completed' as const,
+                summary: 'ok',
+                worktree_head: input.input_commit,
+                checks: [
+                  {
+                    command: 'pnpm test',
+                    exit_code: 0,
+                    passed: true,
+                    output_digest: sha256Text('ok'),
+                    output_excerpt: 'ok',
+                  },
+                ],
+              },
+            },
+          }
+        }
+        if (input.stage === 'review') {
+          const digest = await diffDigest(
+            input.workspace_path,
+            input.baseline_commit,
+            input.input_commit,
+          )
+          if (!digest.ok) throw new Error(digest.error.detail)
+          return {
+            ok: true as const,
+            value: {
+              usage: {
+                tokens_in: 10,
+                tokens_out: 10,
+                cost_usd: 0.01,
+                cost_basis: 'billed' as const,
+              },
+              output: {
+                schema_version: '1.0' as const,
+                stage: 'review' as const,
+                status: 'completed' as const,
+                summary: 'clean',
+                review: {
+                  reviewed_commit: input.input_commit,
+                  diff_digest: digest.value,
+                  findings: [],
+                },
+              },
+            },
+          }
+        }
+        const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+        return {
+          ok: true as const,
+          value: {
+            usage: { tokens_in: 10, tokens_out: 10, cost_usd: 0.01, cost_basis: 'billed' as const },
+            output: {
+              schema_version: '1.0' as const,
+              stage: 'land' as const,
+              status: 'completed' as const,
+              summary: 'pr',
+              land: {
+                branch,
+                commit: input.input_commit,
+                action_intent: {
+                  kind: 'push_and_pr' as const,
+                  remote: 'origin',
+                  pr_title: 'feat(control): concise pr title',
+                  pr_body: 'body',
+                },
+              },
+            },
+          },
+        }
+      },
+    }
+    const worker: ManagedWorkflowWorker = {
+      ...stageWorker,
+      selectStage: (s) =>
+        s === 'review'
+          ? {
+              ...stageWorker,
+              harness: 'claude-code',
+              toolInventory: [...CLAUDE_TOOL_INVENTORY_2_1_314],
+            }
+          : stageWorker,
+      pullRequests: gateway,
+      plan: async () => ({
+        ok: true as const,
+        value: {
+          usage: { tokens_in: 10, tokens_out: 10, cost_usd: 0.01, cost_basis: 'billed' as const },
+          output: {
+            ...fixtureRoutePlan('XS', 1),
+            tickets: [
+              {
+                key: 'ticket-1',
+                ticket_id: 'JT-T4-3',
+                title: '限长收缩测试',
+                size: 'XS',
+                depends_on: [],
+                scope_paths: ['src'],
+                acceptance: ['ok'],
+              },
+            ],
+          },
+        },
+      }),
+    }
+    let tickMs = Date.parse(NOW)
+    const nextIso = () => new Date(++tickMs).toISOString()
+    const actionDeps = {
+      push: new GitCliPushGateway(null),
+      pullRequests: gateway,
+      pullRequestMerge: gateway,
+      pullRequestStates: gateway,
+      now: nextIso,
+    }
+    const checkDeps = { checks: gateway, pullRequestStates: gateway, now: nextIso }
+
+    for (let i = 0; i < 6; i++) {
+      const t = await tickManagedWorkflow(worker, created.value)
+      if (!t.ok) throw new Error(t.error.detail)
+      if (t.value?.status === 'WAITING_GATEWAY') break
+    }
+    await runActionGatewayOnce(actionDeps)
+    await runCheckGatewayOnce(checkDeps)
+
+    const taskId =
+      (
+        await asRole('keel_control', (c) =>
+          c.query<{ id: string }>(
+            `SELECT ticket_task_id AS id FROM managed_workflow_node WHERE workflow_id=$1`,
+            [created.value],
+          ),
+        )
+      ).rows[0]?.id ?? ''
+    gateway.headSha =
+      (
+        await asRole('keel_control', (c) =>
+          c.query<{ head_sha: string }>(
+            `SELECT head_sha FROM managed_check_target WHERE task_id=$1`,
+            [taskId],
+          ),
+        )
+      ).rows[0]?.head_sha ?? ''
+
+    // 先把模板改为不可收缩骨架（固定长度 > 20）确认阻断合并，再改回可收缩模板确认合并保留 (#247)。
+    await asOwner((c) =>
+      c.query(
+        `UPDATE repo SET merge_commit_title_template=$2, merge_commit_title_max_length=20 WHERE id=$1`,
+        [repoId, 'release/{type}({scope}): #{issue_number}'],
+      ),
+    )
+    const blocked = await runActionGatewayOnce(actionDeps)
+    expect(blocked.ok && blocked.value?.status).toBe('BLOCKED')
+    expect(gateway.mergeCalls).toHaveLength(0)
+
+    await asOwner((c) =>
+      c.query(
+        `UPDATE repo SET merge_commit_title_template=$2, merge_commit_title_max_length=50 WHERE id=$1`,
+        [repoId, '{type}({scope}): {summary} (#{issue_number})'],
+      ),
+    )
+    const approved = await resolveManagedPrDecision({
+      taskId,
+      decision: 'approve',
+      headSha: gateway.headSha,
+      reason: '恢复可收缩模板并放行合并',
+      now: nextIso(),
+    })
+    expect(approved.ok).toBe(true)
+    const merged = await runActionGatewayOnce(actionDeps)
+    expect(merged.ok && merged.value?.status).toBe('SUCCEEDED')
+    expect(gateway.mergeCalls).toHaveLength(1)
+    const mergedTitle = gateway.mergeCalls[0]?.commitTitle ?? ''
+    expect([...mergedTitle].length).toBeLessThanOrEqual(50)
+    expect(mergedTitle.endsWith(' (#247)')).toBe(true)
+  })
 })

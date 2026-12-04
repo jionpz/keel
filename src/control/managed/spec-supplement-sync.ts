@@ -1,6 +1,6 @@
 /**
- * R4（#249）：在 Issue 创建工作流之后，持续把受信任维护者评论作为增量规范/需求补充
- * 写入只增不改表 `managed_spec_supplement`，并按阶段安全注入执行上下文或触发 PR 返工。
+ * R4（#249 / #260）：在 Issue 创建工作流之后，持续把受信任维护者评论与 Issue 主正文修订
+ * 作为增量规范/需求补充写入只增不改表 `managed_spec_supplement`，并按阶段安全注入执行上下文或触发 PR 返工。
  */
 
 import { randomUUID } from 'node:crypto'
@@ -16,6 +16,7 @@ import {
   isTrustedSpecAuthor,
   loadKnownBotCommentIds,
   normalizeTrustedSpecAuthors,
+  sanitizeIssueBodyForSpec,
   sanitizeSupplementBody,
 } from '../trusted-comments.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
@@ -24,10 +25,13 @@ import { ticketEvent } from './ticket-store.js'
 import { invalidateNodeEvidence } from './workflow-store.js'
 
 export type SpecSupplementPhase = 'intake' | 'pre_pr' | 'post_pr_rework'
+export type SpecSupplementSourceKind = 'comment' | 'issue_body_edit'
 
 export interface ManagedSpecSupplementRecord {
   readonly id: string
-  readonly comment_id: number
+  readonly source_kind: SpecSupplementSourceKind
+  readonly comment_id: number | null
+  readonly revision: number | null
   readonly author_login: string
   readonly author_association: string | null
   readonly body: string
@@ -40,7 +44,9 @@ export interface ManagedSpecSupplementRecord {
 export interface SpecSupplementApplicationItem {
   readonly workflowId: string
   readonly issueNumber: number
-  readonly commentId: number
+  readonly sourceKind: SpecSupplementSourceKind
+  readonly commentId: number | null
+  readonly revision?: number | null
   readonly author: string
   readonly phase: 'pre_pr' | 'post_pr_rework'
   readonly outcome: 'applied' | 'skipped' | 'rework_limit'
@@ -50,6 +56,26 @@ export interface SpecSupplementSyncResult {
   readonly checkedWorkflows: number
   readonly applied: readonly SpecSupplementApplicationItem[]
 }
+
+type SupplementCandidate =
+  | {
+      readonly sourceKind: 'comment'
+      readonly commentId: number
+      readonly author: string
+      readonly authorAssociation?: string
+      readonly createdAt: string
+      readonly sanitizedBody: string
+      readonly bodyDigest: string
+    }
+  | {
+      readonly sourceKind: 'issue_body_edit'
+      readonly commentId: null
+      readonly author: string
+      readonly authorAssociation?: string
+      readonly createdAt: string
+      readonly sanitizedBody: string
+      readonly bodyDigest: string
+    }
 
 const POST_PR_STATUSES = new Set([
   'CHECKING',
@@ -109,6 +135,23 @@ function readPrFromHandoff(
   return null
 }
 
+async function readLatestBodyEditInTx(
+  client: PoolClient,
+  workflowId: string,
+): Promise<{ readonly body_digest: string; readonly revision: number } | null> {
+  const row = (
+    await client.query<{ body_digest: string; revision: number }>(
+      `SELECT body_digest, revision
+       FROM managed_spec_supplement
+       WHERE workflow_id = $1 AND source_kind = 'issue_body_edit'
+       ORDER BY revision DESC
+       LIMIT 1`,
+      [workflowId],
+    )
+  ).rows[0]
+  return row === undefined ? null : { body_digest: row.body_digest, revision: Number(row.revision) }
+}
+
 /** 接入建单阶段同步写入首批受信任 Issue 评论，供后续执行阶段与审计查询。 */
 export async function recordIntakeSpecSupplements(input: {
   readonly repoId: string
@@ -130,11 +173,11 @@ export async function recordIntakeSpecSupplements(input: {
       if (item.sanitizedBody === '') continue
       const res = await client.query(
         `INSERT INTO managed_spec_supplement (
-           id, repo_id, workflow_id, issue_number, comment_id,
+           id, repo_id, workflow_id, issue_number, source_kind, comment_id, revision,
            author_login, author_association, body, body_digest, comment_created_at,
            phase_applied, applied_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz, 'intake', $11::timestamptz)
+         VALUES ($1, $2, $3, $4, 'comment', $5, NULL, $6, $7, $8, $9, $10::timestamptz, 'intake', $11::timestamptz)
          ON CONFLICT (workflow_id, comment_id) DO NOTHING`,
         [
           randomUUID(),
@@ -163,7 +206,9 @@ export async function listWorkflowSpecSupplementsInTx(
 ): Promise<readonly ManagedSpecSupplementRecord[]> {
   const rows = await client.query<{
     id: string
-    comment_id: string
+    source_kind: SpecSupplementSourceKind
+    comment_id: string | null
+    revision: number | null
     author_login: string
     author_association: string | null
     body: string
@@ -172,16 +217,18 @@ export async function listWorkflowSpecSupplementsInTx(
     phase_applied: SpecSupplementPhase
     applied_at: Date | string
   }>(
-    `SELECT id, comment_id::text AS comment_id, author_login, author_association,
+    `SELECT id, source_kind, comment_id::text AS comment_id, revision, author_login, author_association,
             body, body_digest, comment_created_at, phase_applied, applied_at
      FROM managed_spec_supplement
      WHERE workflow_id = $1
-     ORDER BY comment_created_at ASC, comment_id ASC`,
+     ORDER BY comment_created_at ASC, applied_at ASC, comment_id ASC NULLS LAST, revision ASC NULLS LAST, id ASC`,
     [workflowId],
   )
   return rows.rows.map((row) => ({
     id: row.id,
-    comment_id: Number(row.comment_id),
+    source_kind: row.source_kind,
+    comment_id: row.comment_id === null ? null : Number(row.comment_id),
+    revision: row.revision === null ? null : Number(row.revision),
     author_login: row.author_login,
     author_association: row.author_association,
     body: row.body,
@@ -193,6 +240,28 @@ export async function listWorkflowSpecSupplementsInTx(
     phase_applied: row.phase_applied,
     applied_at: row.applied_at instanceof Date ? row.applied_at.toISOString() : row.applied_at,
   }))
+}
+
+/**
+ * 筛选注入给模型上下文的规范补充列表：
+ *   - 保留全部受信任 `comment` 增量补充；
+ *   - 对只增不改的 `issue_body_edit` 历史只保留最新修订版，避免反复编辑正文撑爆上下文。
+ */
+export function selectActiveSpecSupplementsForContext(
+  records: readonly ManagedSpecSupplementRecord[],
+): readonly ManagedSpecSupplementRecord[] {
+  let latestBodyEdit: ManagedSpecSupplementRecord | null = null
+  for (const record of records) {
+    if (record.source_kind !== 'issue_body_edit') continue
+    if (latestBodyEdit === null || (record.revision ?? 0) >= (latestBodyEdit.revision ?? 0)) {
+      latestBodyEdit = record
+    }
+  }
+  return records.filter(
+    (record) =>
+      record.source_kind !== 'issue_body_edit' ||
+      (latestBodyEdit !== null && record.id === latestBodyEdit.id),
+  )
 }
 
 /** 从入单候选评论中过滤并清洗来自受信任作者、非机器生成的评论。 */
@@ -233,13 +302,13 @@ export function selectTrustedIntakeSupplements(
 }
 
 /**
- * 轮询活动中的 `managed_workflow` 关联 Issue 评论，吸收新的受信任维护者规范补充：
+ * 轮询活动中的 `managed_workflow` 关联 Issue 评论与正文变更，吸收新的受信任维护者规范补充：
  *   - PR 尚未产出时：写入 `managed_spec_supplement`（`pre_pr`），同步节点/ticket 上下文，若 ticket 正处于 `verify/review/land` 就绪态则回拨 `execute`；
  *   - 已有开放 PR 阶段（`CHECKING`/`PR_OPENED`/`PR_READY`/`WAITING_HUMAN`/`WAITING_GATEWAY`/`MERGING`）：取消当前 PR 审批/合并待办，令 verify/review/land 证据失效并触发受控返工重新推送；
  *   - 已终态（`DONE`/`FAILED`/`CANCELLED`）的 ticket 或工作流绝不改写。
  */
 export async function syncManagedSpecSupplements(
-  gateway: Pick<IssueGateway, 'listIssueComments'>,
+  gateway: Pick<IssueGateway, 'listIssueComments' | 'getIssue'>,
   now: string,
   options: { readonly workflowId?: string; readonly maxPrReworkRounds?: number } = {},
 ): Promise<SpecSupplementSyncResult> {
@@ -250,9 +319,11 @@ export async function syncManagedSpecSupplements(
       repo_id: string
       remote_url: string
       external_issue: string
+      intake_issue_body_digest: string | null
       trusted_spec_authors: unknown
     }>(
-      `SELECT w.id AS workflow_id, w.repo_id, r.remote_url, w.external_issue, r.trusted_spec_authors
+      `SELECT w.id AS workflow_id, w.repo_id, r.remote_url, w.external_issue,
+              w.intake_issue_body_digest, r.trusted_spec_authors
        FROM managed_workflow w
        JOIN repo r ON r.id = w.repo_id
        WHERE r.provider = 'github'
@@ -271,73 +342,165 @@ export async function syncManagedSpecSupplements(
     if (issueNumber === null) continue
 
     const trustedAuthors = normalizeTrustedSpecAuthors(wf.trusted_spec_authors)
-    const { knownBotIds, existingCommentIds } = await asRole('keel_control', async (client) => {
-      const botIds = await loadKnownBotCommentIds(client, wf.remote_url, issueNumber)
-      const recorded = await client.query<{ comment_id: string }>(
-        'SELECT comment_id::text AS comment_id FROM managed_spec_supplement WHERE workflow_id = $1',
-        [wf.workflow_id],
-      )
-      const recordedSet = new Set<number>()
-      for (const r of recorded.rows) {
-        const parsed = Number(r.comment_id)
-        if (Number.isSafeInteger(parsed) && parsed > 0) recordedSet.add(parsed)
-      }
-      return { knownBotIds: botIds, existingCommentIds: recordedSet }
-    })
+    const { knownBotIds, existingCommentIds, latestBodyEdit } = await asRole(
+      'keel_control',
+      async (client) => {
+        const botIds = await loadKnownBotCommentIds(client, wf.remote_url, issueNumber)
+        const recorded = await client.query<{ comment_id: string }>(
+          `SELECT comment_id::text AS comment_id
+           FROM managed_spec_supplement
+           WHERE workflow_id = $1 AND source_kind = 'comment' AND comment_id IS NOT NULL`,
+          [wf.workflow_id],
+        )
+        const recordedSet = new Set<number>()
+        for (const r of recorded.rows) {
+          const parsed = Number(r.comment_id)
+          if (Number.isSafeInteger(parsed) && parsed > 0) recordedSet.add(parsed)
+        }
+        const bodyEdit = await readLatestBodyEditInTx(client, wf.workflow_id)
+        return {
+          knownBotIds: botIds,
+          existingCommentIds: recordedSet,
+          latestBodyEdit: bodyEdit,
+        }
+      },
+    )
 
     const listed = await gateway.listIssueComments(wf.remote_url, issueNumber)
-    if (!listed.ok || listed.value.truncated) continue
+    if (listed.ok && !listed.value.truncated) {
+      const freshComments = listed.value.comments
+        .filter((comment) => !existingCommentIds.has(comment.id))
+        .filter((comment) => !isKeelMachineComment(comment, knownBotIds))
+        .filter((comment) => isTrustedSpecAuthor(comment, trustedAuthors))
 
-    const freshComments = listed.value.comments
-      .filter((comment) => !existingCommentIds.has(comment.id))
-      .filter((comment) => !isKeelMachineComment(comment, knownBotIds))
-      .filter((comment) => isTrustedSpecAuthor(comment, trustedAuthors))
+      for (const comment of freshComments) {
+        const sanitized = sanitizeSupplementBody(comment.body)
+        if (sanitized === '') continue
 
-    for (const comment of freshComments) {
-      const sanitized = sanitizeSupplementBody(comment.body)
-      if (sanitized === '') continue
+        const item = await applySingleSpecSupplement({
+          workflowId: wf.workflow_id,
+          repoId: wf.repo_id,
+          issueNumber,
+          candidate: {
+            sourceKind: 'comment',
+            commentId: comment.id,
+            author: comment.author,
+            ...(comment.authorAssociation === undefined
+              ? {}
+              : { authorAssociation: comment.authorAssociation }),
+            createdAt: comment.createdAt,
+            sanitizedBody: sanitized,
+            bodyDigest: sha256Text(sanitized),
+          },
+          maxRounds,
+          now,
+        })
+        if (item !== null) applied.push(item)
+      }
+    }
 
-      const item = await applySingleSpecSupplement({
-        workflowId: wf.workflow_id,
-        repoId: wf.repo_id,
-        issueNumber,
-        comment,
-        sanitizedBody: sanitized,
-        maxRounds,
-        now,
-      })
-      if (item !== null) applied.push(item)
+    if (gateway.getIssue !== undefined && wf.intake_issue_body_digest !== null) {
+      const issueRes = await gateway.getIssue(wf.remote_url, issueNumber)
+      if (issueRes.ok && issueRes.value.state === 'open') {
+        const issueSnap = issueRes.value
+        if (
+          issueSnap.author !== undefined &&
+          isTrustedSpecAuthor(
+            {
+              author: issueSnap.author,
+              ...(issueSnap.authorAssociation === undefined
+                ? {}
+                : { authorAssociation: issueSnap.authorAssociation }),
+            },
+            trustedAuthors,
+          )
+        ) {
+          const sanitizedBody = sanitizeIssueBodyForSpec(issueSnap.body)
+          const bodyDigest = sha256Text(sanitizedBody)
+          const prevDigest = latestBodyEdit?.body_digest ?? wf.intake_issue_body_digest
+          if (sanitizedBody !== '' && bodyDigest !== prevDigest) {
+            const item = await applySingleSpecSupplement({
+              workflowId: wf.workflow_id,
+              repoId: wf.repo_id,
+              issueNumber,
+              candidate: {
+                sourceKind: 'issue_body_edit',
+                commentId: null,
+                author: issueSnap.author,
+                ...(issueSnap.authorAssociation === undefined
+                  ? {}
+                  : { authorAssociation: issueSnap.authorAssociation }),
+                createdAt: issueSnap.updatedAt ?? now,
+                sanitizedBody,
+                bodyDigest,
+              },
+              maxRounds,
+              now,
+            })
+            if (item !== null) applied.push(item)
+          }
+        }
+      }
     }
   }
 
   return { checkedWorkflows: workflows.length, applied }
 }
 
+async function isDuplicateOrStaleInTx(
+  client: PoolClient,
+  workflowId: string,
+  intakeBodyDigest: string | null,
+  candidate: SupplementCandidate,
+): Promise<{ readonly skip: true } | { readonly skip: false; readonly revision: number | null }> {
+  if (candidate.sourceKind === 'comment') {
+    const dup = await client.query(
+      `SELECT 1 FROM managed_spec_supplement
+       WHERE workflow_id = $1 AND source_kind = 'comment' AND comment_id = $2
+       LIMIT 1`,
+      [workflowId, candidate.commentId],
+    )
+    return dup.rowCount === 0 ? { skip: false, revision: null } : { skip: true }
+  }
+  const latest = await readLatestBodyEditInTx(client, workflowId)
+  const prevDigest = latest?.body_digest ?? intakeBodyDigest
+  if (prevDigest === null || prevDigest === candidate.bodyDigest) {
+    return { skip: true }
+  }
+  return { skip: false, revision: (latest?.revision ?? 0) + 1 }
+}
+
 async function applySingleSpecSupplement(input: {
   readonly workflowId: string
   readonly repoId: string
   readonly issueNumber: number
-  readonly comment: IssueComment
-  readonly sanitizedBody: string
+  readonly candidate: SupplementCandidate
   readonly maxRounds: number
   readonly now: string
 }): Promise<SpecSupplementApplicationItem | null> {
   // 先只读探测候选阶段，保证后续写事务严格按照 outbox -> ticket_task -> managed_workflow 的全局锁序加锁，避免与 pr-review-poller / decision 死锁。
   const snapshot = await asRole('keel_control', async (client) => {
     const wfRow = (
-      await client.query<{ id: string; status: string; current_graph_version: number }>(
-        'SELECT id, status, current_graph_version FROM managed_workflow WHERE id = $1',
+      await client.query<{
+        id: string
+        status: string
+        current_graph_version: number
+        intake_issue_body_digest: string | null
+      }>(
+        'SELECT id, status, current_graph_version, intake_issue_body_digest FROM managed_workflow WHERE id = $1',
         [input.workflowId],
       )
     ).rows[0]
     if (wfRow === undefined || ['DONE', 'FAILED', 'CANCELLED'].includes(wfRow.status)) {
       return null
     }
-    const dup = await client.query(
-      'SELECT 1 FROM managed_spec_supplement WHERE workflow_id = $1 AND comment_id = $2 LIMIT 1',
-      [input.workflowId, input.comment.id],
+    const check = await isDuplicateOrStaleInTx(
+      client,
+      input.workflowId,
+      wfRow.intake_issue_body_digest,
+      input.candidate,
     )
-    if (dup.rowCount !== 0) return null
+    if (check.skip) return null
 
     const tickets = (
       await client.query<
@@ -390,11 +553,15 @@ async function applySingleSpecSupplement(input: {
 
   return asRole('keel_control', async (client) => {
     if (postPrCandidate !== undefined) {
+      const sourceTag =
+        input.candidate.sourceKind === 'comment'
+          ? `comment=${input.candidate.commentId}`
+          : 'issue_body_edit'
       // 严格按 outbox -> ticket_task -> managed_workflow 加锁
       const boundary = await blockPendingActionsInTx(
         client,
         postPrCandidate.id,
-        `Issue #${input.issueNumber} 收到受信任维护者规范补充（comment=${input.comment.id}）`,
+        `Issue #${input.issueNumber} 收到受信任维护者规范补充（${sourceTag}）`,
         input.now,
       )
       const lockedTask = (
@@ -408,8 +575,13 @@ async function applySingleSpecSupplement(input: {
       }
 
       const wfRow = (
-        await client.query<{ id: string; status: string; current_graph_version: number }>(
-          'SELECT id, status, current_graph_version FROM managed_workflow WHERE id = $1 FOR UPDATE',
+        await client.query<{
+          id: string
+          status: string
+          current_graph_version: number
+          intake_issue_body_digest: string | null
+        }>(
+          'SELECT id, status, current_graph_version, intake_issue_body_digest FROM managed_workflow WHERE id = $1 FOR UPDATE',
           [input.workflowId],
         )
       ).rows[0]
@@ -417,11 +589,14 @@ async function applySingleSpecSupplement(input: {
         return null
       }
 
-      const dup = await client.query(
-        'SELECT 1 FROM managed_spec_supplement WHERE workflow_id = $1 AND comment_id = $2 LIMIT 1',
-        [input.workflowId, input.comment.id],
+      const check = await isDuplicateOrStaleInTx(
+        client,
+        input.workflowId,
+        wfRow.intake_issue_body_digest,
+        input.candidate,
       )
-      if (dup.rowCount !== 0) return null
+      if (check.skip) return null
+      const actualRevision = check.revision
 
       const handoffPr = readPrFromHandoff(lockedTask.handoff)
       const prNumber = postPrCandidate.latest_pr_number ?? handoffPr?.prNumber ?? 0
@@ -431,40 +606,60 @@ async function applySingleSpecSupplement(input: {
 
       await client.query(
         `INSERT INTO managed_spec_supplement (
-           id, repo_id, workflow_id, issue_number, comment_id,
+           id, repo_id, workflow_id, issue_number, source_kind, comment_id, revision,
            author_login, author_association, body, body_digest, comment_created_at,
            phase_applied, applied_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz, 'post_pr_rework', $11::timestamptz)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::timestamptz, 'post_pr_rework', $13::timestamptz)`,
         [
           randomUUID(),
           input.repoId,
           input.workflowId,
           input.issueNumber,
-          input.comment.id,
-          input.comment.author,
-          input.comment.authorAssociation ?? null,
-          input.sanitizedBody,
-          sha256Text(input.sanitizedBody),
-          input.comment.createdAt,
+          input.candidate.sourceKind,
+          input.candidate.commentId,
+          actualRevision,
+          input.candidate.author,
+          input.candidate.authorAssociation ?? null,
+          input.candidate.sanitizedBody,
+          input.candidate.bodyDigest,
+          input.candidate.createdAt,
           input.now,
         ],
       )
 
+      const sourceDescription =
+        input.candidate.sourceKind === 'comment'
+          ? '规范补充'
+          : `Issue 正文修订（v${actualRevision}）`
       const currentRound = Number(lockedTask.pr_rework_count ?? 0)
       if (currentRound >= input.maxRounds || lockedTask.attempts >= lockedTask.max_attempts) {
         const limitMessage =
           currentRound >= input.maxRounds
-            ? `PR_REWORK_LIMIT: 已达 PR 返工上限（${currentRound}/${input.maxRounds}），规范补充已存档等待人工处理`
-            : `ATTEMPT_LIMIT: ticket 尝试预算不足（${lockedTask.attempts}/${lockedTask.max_attempts}），规范补充已存档`
+            ? `PR_REWORK_LIMIT: 已达 PR 返工上限（${currentRound}/${input.maxRounds}），${sourceDescription}已存档等待人工处理`
+            : `ATTEMPT_LIMIT: ticket 尝试预算不足（${lockedTask.attempts}/${lockedTask.max_attempts}），${sourceDescription}已存档`
         const nextGeneration = Number(lockedTask.control_generation) + 1
+        const requestSuffix =
+          input.candidate.sourceKind === 'comment'
+            ? String(input.candidate.commentId)
+            : `body-v${actualRevision}`
         if (lockedTask.pending_decision_id === null) {
-          const decisionKey = `merge-spec-supplement-limit.${sha256CanonicalJson({
-            taskId: lockedTask.id,
-            prNumber,
-            headSha,
-            commentId: input.comment.id,
-          })}`
+          const keyInput =
+            input.candidate.sourceKind === 'comment'
+              ? {
+                  taskId: lockedTask.id,
+                  prNumber,
+                  headSha,
+                  commentId: input.candidate.commentId,
+                }
+              : {
+                  taskId: lockedTask.id,
+                  prNumber,
+                  headSha,
+                  sourceKind: 'issue_body_edit',
+                  revision: actualRevision,
+                }
+          const decisionKey = `merge-spec-supplement-limit.${sha256CanonicalJson(keyInput)}`
           const opened = await openDecisionRequestForTicket(
             {
               task_id: lockedTask.id,
@@ -473,7 +668,7 @@ async function applySingleSpecSupplement(input: {
               attempt: lockedTask.attempts,
               decision_key: decisionKey,
               kind: 'recovery',
-              question: `Issue #${input.issueNumber} 收到维护者 @${input.comment.author} 的规范补充，但${limitMessage}。请人工决定是否放行、返工或否决取消。`,
+              question: `Issue #${input.issueNumber} 收到维护者 @${input.candidate.author} 的${sourceDescription}，但${limitMessage}。请人工决定是否放行、返工或否决取消。`,
               options: [
                 '批准合并当前 PR（走受控 merge_pr）',
                 '带修改意见退回 execute 返工',
@@ -540,16 +735,18 @@ async function applySingleSpecSupplement(input: {
             ticketTaskId: lockedTask.id,
             event: 'waiting_human',
             now: input.now,
-            requestId: `${lockedTask.pending_decision_id}:spec-supplement-limit-${input.comment.id}`,
+            requestId: `${lockedTask.pending_decision_id}:spec-supplement-limit-${requestSuffix}`,
             revision: lockedTask.pending_decision_revision ?? 1,
-            question: `Issue #${input.issueNumber} 收到维护者 @${input.comment.author} 的规范补充，但${limitMessage}。`,
+            question: `Issue #${input.issueNumber} 收到维护者 @${input.candidate.author} 的${sourceDescription}，但${limitMessage}。`,
             options: ['手动处理当前 PR 后再决定合并或重开', '否决并关闭 PR / 取消任务'],
             rationale: limitMessage,
           })
         }
         await ticketEvent(client, lockedTask.id, 'ManagedSpecSupplementRecorded', {
-          commentId: input.comment.id,
-          author: input.comment.author,
+          sourceKind: input.candidate.sourceKind,
+          commentId: input.candidate.commentId,
+          ...(actualRevision === null ? {} : { revision: actualRevision }),
+          author: input.candidate.author,
           phase: 'post_pr_rework',
           outcome: 'rework_limit',
           reason: limitMessage,
@@ -558,8 +755,10 @@ async function applySingleSpecSupplement(input: {
         return {
           workflowId: input.workflowId,
           issueNumber: input.issueNumber,
-          commentId: input.comment.id,
-          author: input.comment.author,
+          sourceKind: input.candidate.sourceKind,
+          commentId: input.candidate.commentId,
+          ...(actualRevision === null ? {} : { revision: actualRevision }),
+          author: input.candidate.author,
           phase: 'post_pr_rework',
           outcome: 'rework_limit',
         }
@@ -583,7 +782,7 @@ async function applySingleSpecSupplement(input: {
         client,
         input.workflowId,
         postPrCandidate.node_id,
-        `受信任维护者 @${input.comment.author} 在 Issue #${input.issueNumber} 补充规范`,
+        `受信任维护者 @${input.candidate.author} 在 Issue #${input.issueNumber} 提交${sourceDescription}`,
         ['verify', 'review', 'land'],
       )
       await client.query(
@@ -606,9 +805,12 @@ async function applySingleSpecSupplement(input: {
         round: nextRound,
         limit: input.maxRounds,
         source: 'spec_supplement',
-        comment_id: input.comment.id,
-        reviewer: input.comment.author,
-        feedback: input.sanitizedBody,
+        source_kind: input.candidate.sourceKind,
+        ...(input.candidate.sourceKind === 'comment'
+          ? { comment_id: input.candidate.commentId }
+          : { body_revision: actualRevision }),
+        reviewer: input.candidate.author,
+        feedback: input.candidate.sanitizedBody,
         requested_at: input.now,
       }
       await client.query(
@@ -634,8 +836,10 @@ async function applySingleSpecSupplement(input: {
         ],
       )
       await ticketEvent(client, lockedTask.id, 'ManagedSpecSupplementRecorded', {
-        commentId: input.comment.id,
-        author: input.comment.author,
+        sourceKind: input.candidate.sourceKind,
+        commentId: input.candidate.commentId,
+        ...(actualRevision === null ? {} : { revision: actualRevision }),
+        author: input.candidate.author,
         phase: 'post_pr_rework',
         prNumber,
         headSha,
@@ -651,8 +855,10 @@ async function applySingleSpecSupplement(input: {
       return {
         workflowId: input.workflowId,
         issueNumber: input.issueNumber,
-        commentId: input.comment.id,
-        author: input.comment.author,
+        sourceKind: input.candidate.sourceKind,
+        commentId: input.candidate.commentId,
+        ...(actualRevision === null ? {} : { revision: actualRevision }),
+        author: input.candidate.author,
         phase: 'post_pr_rework',
         outcome: 'applied',
       }
@@ -677,60 +883,75 @@ async function applySingleSpecSupplement(input: {
     }
 
     const wfRow = (
-      await client.query<{ id: string; status: string }>(
-        'SELECT id, status FROM managed_workflow WHERE id = $1 FOR UPDATE',
+      await client.query<{
+        id: string
+        status: string
+        intake_issue_body_digest: string | null
+      }>(
+        'SELECT id, status, intake_issue_body_digest FROM managed_workflow WHERE id = $1 FOR UPDATE',
         [input.workflowId],
       )
     ).rows[0]
     if (wfRow === undefined || ['DONE', 'FAILED', 'CANCELLED'].includes(wfRow.status)) {
       return null
     }
-    const dup = await client.query(
-      'SELECT 1 FROM managed_spec_supplement WHERE workflow_id = $1 AND comment_id = $2 LIMIT 1',
-      [input.workflowId, input.comment.id],
+    const check = await isDuplicateOrStaleInTx(
+      client,
+      input.workflowId,
+      wfRow.intake_issue_body_digest,
+      input.candidate,
     )
-    if (dup.rowCount !== 0) return null
+    if (check.skip) return null
+    const actualRevision = check.revision
 
     await client.query(
       `INSERT INTO managed_spec_supplement (
-         id, repo_id, workflow_id, issue_number, comment_id,
+         id, repo_id, workflow_id, issue_number, source_kind, comment_id, revision,
          author_login, author_association, body, body_digest, comment_created_at,
          phase_applied, applied_at
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz, 'pre_pr', $11::timestamptz)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::timestamptz, 'pre_pr', $13::timestamptz)`,
       [
         randomUUID(),
         input.repoId,
         input.workflowId,
         input.issueNumber,
-        input.comment.id,
-        input.comment.author,
-        input.comment.authorAssociation ?? null,
-        input.sanitizedBody,
-        sha256Text(input.sanitizedBody),
-        input.comment.createdAt,
+        input.candidate.sourceKind,
+        input.candidate.commentId,
+        actualRevision,
+        input.candidate.author,
+        input.candidate.authorAssociation ?? null,
+        input.candidate.sanitizedBody,
+        input.candidate.bodyDigest,
+        input.candidate.createdAt,
         input.now,
       ],
     )
 
+    const sourceReason =
+      input.candidate.sourceKind === 'comment'
+        ? `受信任维护者 @${input.candidate.author} 在 Issue #${input.issueNumber} 补充规范`
+        : `受信任维护者 @${input.candidate.author} 修订了 Issue #${input.issueNumber} 正文（v${actualRevision}）`
+
     for (const { task: locked, nodeId } of lockedPreTickets) {
       const supplementMeta = {
         spec_supplement_latest: {
-          comment_id: input.comment.id,
-          author: input.comment.author,
-          digest: sha256Text(input.sanitizedBody),
+          source_kind: input.candidate.sourceKind,
+          ...(input.candidate.sourceKind === 'comment'
+            ? { comment_id: input.candidate.commentId }
+            : { revision: actualRevision }),
+          author: input.candidate.author,
+          digest: input.candidate.bodyDigest,
           received_at: input.now,
         },
       }
       if (locked.status === 'READY' && locked.current_stage !== 'execute') {
         const nextGen = Number(locked.control_generation) + 1
-        await invalidateNodeEvidence(
-          client,
-          input.workflowId,
-          nodeId,
-          `受信任维护者 @${input.comment.author} 在 Issue #${input.issueNumber} 补充规范`,
-          ['verify', 'review', 'land'],
-        )
+        await invalidateNodeEvidence(client, input.workflowId, nodeId, sourceReason, [
+          'verify',
+          'review',
+          'land',
+        ])
         await client.query(
           `UPDATE managed_ticket_task
            SET current_stage = 'execute',
@@ -751,18 +972,22 @@ async function applySingleSpecSupplement(input: {
         )
       }
       await ticketEvent(client, locked.id, 'ManagedSpecSupplementRecorded', {
-        commentId: input.comment.id,
-        author: input.comment.author,
+        sourceKind: input.candidate.sourceKind,
+        commentId: input.candidate.commentId,
+        ...(actualRevision === null ? {} : { revision: actualRevision }),
+        author: input.candidate.author,
         phase: 'pre_pr',
-        bodyDigest: sha256Text(input.sanitizedBody),
+        bodyDigest: input.candidate.bodyDigest,
       })
     }
 
     return {
       workflowId: input.workflowId,
       issueNumber: input.issueNumber,
-      commentId: input.comment.id,
-      author: input.comment.author,
+      sourceKind: input.candidate.sourceKind,
+      commentId: input.candidate.commentId,
+      ...(actualRevision === null ? {} : { revision: actualRevision }),
+      author: input.candidate.author,
       phase: 'pre_pr',
       outcome: 'applied',
     }

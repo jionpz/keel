@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { ok } from '../contracts/errors.js'
 import { evaluateTrial } from '../control/trial.js'
@@ -29,6 +32,7 @@ function deps(over: Partial<DoctorDeps> = {}): DoctorDeps {
       detail: null,
     }),
     githubToken: async () => 'token-is-not-in-report',
+    elevatedReviewRepos: async () => [],
     trial: async () =>
       ok(
         evaluateTrial({
@@ -317,5 +321,64 @@ describe('JT-07 doctor', () => {
     expect(report.trial).toBeNull()
     expect(report.database.detail).toBe('postgres://*** connection refused')
     expect(report.blockers.join('\n')).toContain('createdb keel_dev && keel-migrate')
+  })
+
+  it('开启 elevated_review 的仓库加审 profile 缺失时在 doctor 中阻断，配置有效时通过', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keel-doctor-elevated-'))
+    try {
+      const profilesFile = join(dir, 'profiles.json')
+      writeFileSync(
+        profilesFile,
+        JSON.stringify({
+          profiles: {
+            'strong-reviewer': {
+              omp: {
+                roles: { Reviewer: { model: 'openai/gpt-5.4' } },
+              },
+            },
+          },
+        }),
+        'utf8',
+      )
+
+      const blocked = await collectDoctorReport(
+        'omp',
+        deps({
+          platform: 'darwin',
+          arch: 'arm64',
+          env: { KEEL_MODEL: MODEL, KEEL_MODEL_PROFILES_FILE: profilesFile },
+          elevatedReviewRepos: async () => [
+            {
+              repoId: 'repo-1',
+              remoteUrl: 'https://github.com/acme/auth.git',
+              profile: 'missing-profile',
+            },
+          ],
+        }),
+      )
+      expect(blocked.ok).toBe(false)
+      expect(blocked.blockers.join('\n')).toContain('https://github.com/acme/auth.git')
+      expect(blocked.blockers.join('\n')).toContain('missing-profile')
+
+      const ready = await collectDoctorReport(
+        'omp',
+        deps({
+          platform: 'darwin',
+          arch: 'arm64',
+          env: { KEEL_MODEL: MODEL, KEEL_MODEL_PROFILES_FILE: profilesFile },
+          elevatedReviewRepos: async () => [
+            {
+              repoId: 'repo-1',
+              remoteUrl: 'https://github.com/acme/auth.git',
+              profile: 'strong-reviewer',
+            },
+          ],
+        }),
+      )
+      expect(ready.ok).toBe(true)
+      expect(ready.blockers).toEqual([])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
