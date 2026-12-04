@@ -983,7 +983,9 @@ async function insertHumanResolution(
   answer: string,
   now: string,
   rationale = '本机操作员以精确选项答复并覆盖自动决定',
+  authenticatedId = 'local-operator',
 ): Promise<DecisionResolution> {
+  const safeActorId = authenticatedId.trim() || 'local-operator'
   const resolution: DecisionResolution = {
     schema_version: '1.0',
     id: randomUUID(),
@@ -996,7 +998,7 @@ async function insertHumanResolution(
     rationale,
     evidence_grade: 'E3',
     basis_refs: [],
-    actor: { type: 'human', authenticated_id: 'local-operator' },
+    actor: { type: 'human', authenticated_id: safeActorId },
     authority_refs: [],
     validity_conditions: ['human answer recorded through the local operator entrypoint'],
     ...(request.observed_memory_epoch === undefined
@@ -1008,7 +1010,7 @@ async function insertHumanResolution(
       input_digest: request.input_digest,
       answer_option_id: option.id,
       answer,
-      actor: 'human:local-operator',
+      actor: `human:${safeActorId}`,
       now,
     }),
     resolved_at: now,
@@ -1053,6 +1055,46 @@ async function insertHumanResolution(
   )
   if (updated.rowCount !== 1) throw makeError('CONFLICT', 'decision request 已不是可答复状态')
   return resolution
+}
+
+export async function resolveDecisionRequestByHumanInTx(
+  c: PoolClient,
+  input: {
+    readonly requestId: string
+    readonly revision: number
+    readonly optionIndex?: number
+    readonly optionId?: string
+    readonly rationale: string
+    readonly actorId?: string
+    readonly now: string
+  },
+): Promise<DecisionResolution> {
+  const locked = await c.query(
+    'SELECT id FROM managed_decision_request WHERE id=$1 AND revision=$2 FOR UPDATE',
+    [input.requestId, input.revision],
+  )
+  if (locked.rowCount !== 1) throw makeError('NOT_FOUND', '找不到 decision request')
+  const request = await requestBody(c, input.requestId, input.revision)
+  if (request === null) throw makeError('NOT_FOUND', '找不到 decision request')
+  if (!['OPEN', 'PROCESSING', 'WAITING_HUMAN'].includes(request.status)) {
+    throw makeError('CONFLICT', `decision request 当前是 ${request.status}，不可写入人工裁决`)
+  }
+  const option =
+    input.optionId !== undefined
+      ? request.options.find((entry) => entry.id === input.optionId)
+      : request.options[input.optionIndex ?? 0]
+  if (option === undefined) throw makeError('SCHEMA_VIOLATION', '裁决选项不在请求选项内')
+  const existing = await resolutionDisposition(c, request.id, request.revision)
+  const target = existing === null ? request : await supersedeRequest(c, request, input.now)
+  return insertHumanResolution(
+    c,
+    target,
+    option,
+    option.text,
+    input.now,
+    input.rationale,
+    input.actorId,
+  )
 }
 
 export async function resolveCheckReobservationDecision(
@@ -1418,6 +1460,8 @@ export async function answerManagedTicketDecision(
         return err(makeError('CONFLICT', '该请求不属于 managed ticket task'))
       if (request.action_category === CHECK_REOBSERVATION_CATEGORY)
         return err(makeError('CONFLICT', 'check 恢复需通过 action-check-reobserve 答复'))
+      if (request.action_category.startsWith('merge_pr.'))
+        return err(makeError('CONFLICT', 'PR 阶段决策需通过 ticket-pr-decide 或 /pr-decision 处理'))
       if (request.status !== 'WAITING_HUMAN')
         return err(makeError('CONFLICT', `decision request 当前是 ${request.status}，不可人工答复`))
       const option = request.options.find((entry) => entry.id === optionId)

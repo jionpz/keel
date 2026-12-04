@@ -73,6 +73,12 @@ export interface PullRequestGateway {
   createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>>
 }
 
+export interface PullRequestCloseInput {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly prNumber: number
+}
+
 /** 受控 PR 合并与分支同步/清理网关。 */
 export interface PullRequestMergeGateway {
   mergePullRequest(input: PullRequestMergeInput): Promise<Result<PullRequestMergeResult>>
@@ -80,4 +86,5 @@ export interface PullRequestMergeGateway {
     input: PullRequestUpdateBranchInput,
   ): Promise<Result<PullRequestUpdateBranchResult>>
   deleteBranch?(input: DeleteBranchInput): Promise<Result<boolean>>
+  closePullRequest?(input: PullRequestCloseInput): Promise<Result<boolean>>
 }

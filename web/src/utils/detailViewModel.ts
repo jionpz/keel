@@ -275,9 +275,16 @@ export interface AssociatedPrItem {
 }
 
 export interface ActiveDecisionGate {
-  readonly kind: 'managed_decision' | 'legacy_review' | 'legacy_clarify' | 'managed_override'
+  readonly kind:
+    | 'managed_decision'
+    | 'managed_pr_decision'
+    | 'legacy_review'
+    | 'legacy_clarify'
+    | 'managed_override'
   readonly requestId?: string
   readonly revision?: number
+  readonly headSha?: string | null
+  readonly prNumber?: number | null
   readonly question?: string
   readonly suggestedOptionId?: string | null
   readonly options: readonly DecisionOption[]
@@ -1006,17 +1013,80 @@ export function buildTicketViewModel(
     const prop = propByReqRev.get(`${activeDecision.id}:${activeDecision.revision}`)
     const tianwenNote =
       prop && typeof prop.payload?.rationale === 'string' ? prop.payload.rationale : null
-    gate = {
-      kind: 'managed_decision',
-      requestId: activeDecision.id,
-      revision: activeDecision.revision,
-      question: activeDecision.question,
-      suggestedOptionId: activeDecision.suggested_option_id ?? null,
-      options: activeDecision.options ?? [],
-      tianwenNote,
-      cliCommands: [
-        `pnpm keel managed ticket-decide --request-id ${activeDecision.id} --revision ${activeDecision.revision} --option-id <option_id>`,
-      ],
+    const handoffObj = ticket.handoff && typeof ticket.handoff === 'object' ? ticket.handoff : null
+    let prHeadSha: string | null = null
+    let prNumber: number | null = null
+    if (handoffObj) {
+      for (const key of [
+        'redline_downgrade',
+        'elevated_review_downgrade',
+        'pr_review_limit_downgrade',
+      ]) {
+        const entry = handoffObj[key]
+        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+          const rec = entry as Record<string, unknown>
+          if (typeof rec.head_sha === 'string' && /^[a-f0-9]{40}$/.test(rec.head_sha)) {
+            prHeadSha = rec.head_sha
+          }
+          if (typeof rec.pr_number === 'number') {
+            prNumber = rec.pr_number
+          }
+          if (prHeadSha !== null) break
+        }
+      }
+    }
+    if (prHeadSha === null && checkTargets.length > 0) {
+      const latestCt = checkTargets[checkTargets.length - 1]
+      if (latestCt && /^[a-f0-9]{40}$/.test(latestCt.head_sha)) {
+        prHeadSha = latestCt.head_sha
+        prNumber = prNumber ?? latestCt.pr_number
+      }
+    }
+    if (activeDecision.action_category?.startsWith('merge_pr.') && prHeadSha !== null) {
+      gate = {
+        kind: 'managed_pr_decision',
+        requestId: activeDecision.id,
+        revision: activeDecision.revision,
+        headSha: prHeadSha,
+        prNumber,
+        question: activeDecision.question,
+        suggestedOptionId: 'approve',
+        options: [
+          {
+            id: 'approve',
+            label: '批准合并当前 PR',
+            consequence: `走受控 merge_pr 网关合并当前提交 ${prHeadSha.slice(0, 8)}。`,
+          },
+          {
+            id: 'rework',
+            label: '带修改意见退回返工',
+            consequence: '退回 execute 阶段按意见修改并重跑验证与独立评审（意见必填）。',
+          },
+          {
+            id: 'reject',
+            label: '否决并关闭 PR',
+            consequence: '关闭远端 PR 并将任务置为终态 CANCELLED，不可恢复（理由必填）。',
+          },
+        ],
+        tianwenNote,
+        cliCommands: [
+          `pnpm keel managed ticket-pr-decide ${ticket.id} --decision approve --head-sha ${prHeadSha}`,
+          `pnpm keel managed ticket-pr-decide ${ticket.id} --decision rework --head-sha ${prHeadSha} --feedback "<修改意见>"`,
+        ],
+      }
+    } else {
+      gate = {
+        kind: 'managed_decision',
+        requestId: activeDecision.id,
+        revision: activeDecision.revision,
+        question: activeDecision.question,
+        suggestedOptionId: activeDecision.suggested_option_id ?? null,
+        options: activeDecision.options ?? [],
+        tianwenNote,
+        cliCommands: [
+          `pnpm keel managed ticket-decide --request-id ${activeDecision.id} --revision ${activeDecision.revision} --option-id <option_id>`,
+        ],
+      }
     }
   } else if (
     activeDecision &&

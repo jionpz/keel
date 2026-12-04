@@ -2198,4 +2198,31 @@ describe('mergePullRequest / updatePullRequestBranch / deleteBranch / mergeableS
       ],
     })
   })
+
+  it('closePullRequest 幂等关闭远端 PR 并处理 422 冲突', async () => {
+    routes.set(routeKey('PATCH', PR_PATH), () => ({
+      status: 200,
+      json: { number: 7, state: 'closed' },
+    }))
+    const closed = await provider().closePullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 7,
+    })
+    expect(closed).toEqual({ ok: true, value: true })
+
+    routes.set(routeKey('PATCH', PR_PATH), () => ({
+      status: 422,
+      json: { message: 'Validation Failed' },
+    }))
+    const failed = await provider().closePullRequest({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      prNumber: 7,
+    })
+    expect(failed.ok).toBe(false)
+    if (!failed.ok) {
+      expect(failed.error.kind).toBe('CONFLICT')
+    }
+  })
 })

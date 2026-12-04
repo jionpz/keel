@@ -161,6 +161,27 @@ async function revalidate(
   })
 }
 
+interface VerifiedMergeEvidence extends QualifyingReviewGate {
+  readonly approvedTier: 'redline' | 'elevated' | 'normal' | null
+}
+
+function readApprovedPrTier(
+  handoff: unknown,
+  headSha: string,
+  resolutionId: string,
+): 'redline' | 'elevated' | 'normal' | null {
+  if (typeof handoff !== 'object' || handoff === null || Array.isArray(handoff)) return null
+  const approval = (handoff as Record<string, unknown>).pr_decision_approval
+  if (typeof approval !== 'object' || approval === null || Array.isArray(approval)) return null
+  const record = approval as Record<string, unknown>
+  if (record.resolution_id !== resolutionId || record.head_sha !== headSha) return null
+  return record.approved_tier === 'redline' ||
+    record.approved_tier === 'elevated' ||
+    record.approved_tier === 'normal'
+    ? record.approved_tier
+    : null
+}
+
 async function validateMergeIntentEvidence(
   claim: ManagedActionOutboxClaim,
   task: Awaited<ReturnType<typeof getManagedActionTask>> & object,
@@ -176,32 +197,66 @@ async function validateMergeIntentEvidence(
   ) {
     return err(makeError('SCHEMA_VIOLATION', 'merge_pr 意图缺少 PR 编号、合并方式或门禁摘要'))
   }
-  const dbCheck = await asRole('keel_control', async (c): Promise<Result<QualifyingReviewGate>> => {
-    const review = await findQualifyingReviewStage(
-      c,
-      task.id,
-      claim.intent.head_sha,
-      diffValue,
-      claim.intent.review_evidence_digest,
-    )
-    if (!review.ok) return review
-    const check = await c.query<{ pr_number: number }>(
-      `SELECT pr_number FROM managed_check_target
+  const dbCheck = await asRole(
+    'keel_control',
+    async (c): Promise<Result<VerifiedMergeEvidence>> => {
+      const review = await findQualifyingReviewStage(
+        c,
+        task.id,
+        claim.intent.head_sha,
+        diffValue,
+        claim.intent.review_evidence_digest,
+      )
+      if (!review.ok) return review
+      const check = await c.query<{ pr_number: number }>(
+        `SELECT pr_number FROM managed_check_target
        WHERE task_id=$1
          AND head_sha=$2
          AND status='READY'
          AND evidence_digest=$3
        ORDER BY created_at DESC
        LIMIT 1`,
-      [task.id, claim.intent.head_sha, claim.intent.check_evidence_digest],
-    )
-    if (check.rows[0] === undefined || check.rows[0].pr_number !== claim.intent.pr_number) {
-      return err(
-        makeError('STALE_EVIDENCE', 'merge_pr 缺少与当前提交和 PR 匹配的 READY check 证据'),
+        [task.id, claim.intent.head_sha, claim.intent.check_evidence_digest],
       )
-    }
-    return ok(review.value)
-  })
+      if (check.rows[0] === undefined || check.rows[0].pr_number !== claim.intent.pr_number) {
+        return err(
+          makeError('STALE_EVIDENCE', 'merge_pr 缺少与当前提交和 PR 匹配的 READY check 证据'),
+        )
+      }
+      let approvedTier: 'redline' | 'elevated' | 'normal' | null = null
+      if (claim.intent.decision !== undefined) {
+        const decRow = await c.query<{ action_category: string }>(
+          `SELECT r.action_category
+         FROM managed_decision_request r
+         JOIN managed_decision_resolution res
+           ON res.request_id=r.id AND res.request_revision=r.revision
+         WHERE r.id=$1
+           AND r.revision=$2
+           AND res.id=$3
+           AND r.managed_ticket_task_id=$4
+           AND r.status='RESOLVED'
+           AND res.disposition='human_confirmed'
+           AND res.context_digest=$5
+         LIMIT 1`,
+          [
+            claim.intent.decision.request_id,
+            claim.intent.decision.request_revision,
+            claim.intent.decision.resolution_id,
+            task.id,
+            claim.intent.decision.digest,
+          ],
+        )
+        if (decRow.rowCount === 1) {
+          approvedTier = readApprovedPrTier(
+            task.handoff,
+            claim.intent.head_sha,
+            claim.intent.decision.resolution_id,
+          )
+        }
+      }
+      return ok({ ...review.value, approvedTier })
+    },
+  )
   if (!dbCheck.ok) return dbCheck
 
   let prFiles: readonly PullRequestFile[] | undefined
@@ -217,6 +272,9 @@ async function validateMergeIntentEvidence(
   const governance = await evaluateTaskGovernanceForHead(task, repo, claim.intent.head_sha, prFiles)
   if (!governance.ok) return governance
   if (governance.value.tier === 'redline') {
+    if (dbCheck.value.approvedTier === 'redline') {
+      return ok(null)
+    }
     return err(
       makeError(
         'PERMISSION_DENIED',
@@ -225,6 +283,9 @@ async function validateMergeIntentEvidence(
     )
   }
   if (governance.value.tier === 'elevated') {
+    if (dbCheck.value.approvedTier === 'elevated' || dbCheck.value.approvedTier === 'redline') {
+      return ok(null)
+    }
     const elevatedCheck = verifyElevatedReviewGate(
       dbCheck.value.elevatedReviewGate,
       claim.intent.head_sha,

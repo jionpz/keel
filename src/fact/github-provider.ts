@@ -25,6 +25,7 @@ import {
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import type {
   DeleteBranchInput,
+  PullRequestCloseInput,
   PullRequestGateway,
   PullRequestInfo,
   PullRequestInput,
@@ -735,6 +736,51 @@ export class GitHubProvider
       makeError(
         'WORKSPACE_ERROR',
         `删除远端分支 ${branch} 返回非预期状态 HTTP ${response.value.status}`,
+      ),
+    )
+  }
+
+  /**
+   * 人工否决 PR 后幂等关闭远端 Pull Request（不触发强制合并或删分支）。
+   */
+  async closePullRequest(input: PullRequestCloseInput): Promise<Result<boolean>> {
+    if (!Number.isSafeInteger(input.prNumber) || input.prNumber <= 0) {
+      return err(makeError('SCHEMA_VIOLATION', `PR 编号无效：${input.prNumber}`))
+    }
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo } = parsed.value
+    const slug = `${owner}/${repo}`
+
+    const response = await this.request(host, `/repos/${slug}/pulls/${input.prNumber}`, {
+      method: 'PATCH',
+      body: { state: 'closed' },
+    })
+    if (!response.ok) return response
+    if (response.value.status === 200) {
+      return ok(true)
+    }
+    const body = response.value.json as { message?: unknown } | null
+    const secrets = gitAuthSecrets(await this.tokenFor(host))
+    const message = sanitizeCiDiagnosticText(
+      typeof body?.message === 'string' ? body.message : '',
+      secrets,
+      500,
+    )
+    if (response.value.status === 409 || response.value.status === 422) {
+      return err(
+        makeError(
+          'CONFLICT',
+          message === ''
+            ? `关闭 PR #${input.prNumber} 失败（HTTP ${response.value.status}）`
+            : message,
+        ),
+      )
+    }
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `关闭 PR #${input.prNumber} 返回非预期状态 HTTP ${response.value.status}`,
       ),
     )
   }

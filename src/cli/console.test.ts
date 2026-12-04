@@ -117,6 +117,15 @@ function fakeActions() {
       calls.push(`ticketControl ${ticketTaskId} ${action} ${reason ?? ''}`)
       return { status: 200, body: { ok: true, taskId: ticketTaskId, status: 'PAUSED' } }
     },
+    async prDecision(ticketTaskId, input) {
+      calls.push(
+        `prDecision ${ticketTaskId} ${input.decision} ${input.headSha} ${input.feedback ?? input.reason ?? ''}`,
+      )
+      return {
+        status: 200,
+        body: { ok: true, taskId: ticketTaskId, decision: input.decision, headSha: input.headSha },
+      }
+    },
   }
   return { act, calls }
 }
@@ -136,7 +145,7 @@ function action(
 
 function ticketAction(
   api: ApiFetch,
-  verb: 'decision' | 'control',
+  verb: 'decision' | 'control' | 'pr-decision',
   body: unknown,
   headers: Record<string, string> = {},
 ): Promise<Response> {
@@ -547,6 +556,66 @@ describe('keel console 读写 API', () => {
       expect(calls).toEqual([
         `ticketDecision ${TASK_ID} ${DECISION_ID}@1 approve answer `,
         `ticketControl ${TASK_ID} pause 排查中`,
+      ])
+    })
+  })
+
+  it('POST /api/tickets/:id/pr-decision 校验 head_sha、decision、reason/feedback 与 CSRF 并转调动作', async () => {
+    const { act, calls } = fakeActions()
+    const headSha = 'a'.repeat(40)
+    await withServer({ query: fakeQuery({}), act }, async (_base, api) => {
+      expect(
+        (
+          await ticketAction(
+            api,
+            'pr-decision',
+            { decision: 'approve', head_sha: headSha },
+            { 'x-keel-console': '' },
+          )
+        ).status,
+      ).toBe(403)
+      expect(
+        (
+          await ticketAction(api, 'pr-decision', {
+            decision: 'approve',
+            head_sha: 'not-a-sha',
+          })
+        ).status,
+      ).toBe(400)
+      expect(
+        (
+          await ticketAction(api, 'pr-decision', {
+            decision: 'rework',
+            head_sha: headSha,
+          })
+        ).status,
+      ).toBe(400)
+      expect(
+        (
+          await ticketAction(api, 'pr-decision', {
+            decision: 'reject',
+            head_sha: headSha,
+          })
+        ).status,
+      ).toBe(400)
+
+      const okApprove = await ticketAction(api, 'pr-decision', {
+        decision: 'approve',
+        head_sha: headSha,
+        reason: '人工复核通过',
+      })
+      expect(okApprove.status).toBe(200)
+
+      const okRework = await ticketAction(api, 'pr-decision', {
+        decision: 'rework',
+        head_sha: headSha,
+        feedback: '补测边界条件',
+      })
+      expect(okRework.status).toBe(200)
+
+      expect(calls).toEqual([
+        `prDecision ${TASK_ID} approve ${headSha} 人工复核通过`,
+        `prDecision ${TASK_ID} rework ${headSha} 补测边界条件`,
       ])
     })
   })

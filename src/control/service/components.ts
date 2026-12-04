@@ -5,6 +5,7 @@ import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { ManagedInference } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
+import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/review-config.js'
 import type { WorkerDeps } from '../../timer/worker.js'
 import { drainAllDueTimers } from '../../timer/worker.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
@@ -16,6 +17,7 @@ import {
 import { type ManagedCheckGatewayDeps, runCheckGatewayOnce } from '../managed/check-gateway.js'
 import { createProjectMemorySummary, publishProjectMemorySummary } from '../managed/memory-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from '../managed/merge-controller.js'
+import { pollManagedPrReviewReworkOnce } from '../managed/pr-review-poller.js'
 import { tickManaged } from '../managed/runtime.js'
 import { tickManagedTicket } from '../managed/ticket-runtime.js'
 import { tickPendingTicketTianwen } from '../managed/ticket-tianwen.js'
@@ -320,6 +322,7 @@ export function createMaintenanceComponent(options: {
 export function createOutboxComponent(options: {
   readonly deps: ManagedActionGatewayDeps
   readonly issues?: IssueGateway
+  readonly reviewRework?: ReviewReworkConfig
   readonly intervalMs?: number
   readonly reconcileIntervalMs?: number
 }): ServiceComponent {
@@ -346,6 +349,21 @@ export function createOutboxComponent(options: {
         (typeof candidateStateGw?.getPullRequest === 'function'
           ? (candidateStateGw as PullRequestStateGateway)
           : undefined)
+      let prReviewReworks = 0
+      if (
+        options.issues !== undefined &&
+        options.reviewRework !== undefined &&
+        isReviewReworkEnabled(options.reviewRework)
+      ) {
+        const prReview = await pollManagedPrReviewReworkOnce({
+          issues: options.issues,
+          ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
+          reviewRework: options.reviewRework,
+          now: () => nowIso,
+        })
+        if (!prReview.ok) throw prReview.error
+        prReviewReworks = prReview.value.length
+      }
       const queuedMerges = await evaluateAndQueueMergeForReadyTicket({
         now: () => nowIso,
         ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
@@ -357,10 +375,16 @@ export function createOutboxComponent(options: {
       const writebacks =
         options.issues === undefined ? 0 : await drainIssueWriteback(options.issues, nowIso)
       return {
-        worked: action.value !== null || reconciled > 0 || mergeEvaluated > 0 || writebacks > 0,
+        worked:
+          action.value !== null ||
+          reconciled > 0 ||
+          prReviewReworks > 0 ||
+          mergeEvaluated > 0 ||
+          writebacks > 0,
         checkpoint: {
           phase: 'outbox',
           reconciled,
+          ...(prReviewReworks === 0 ? {} : { pr_review_reworks: prReviewReworks }),
           ...(mergeEvaluated === 0 ? {} : { merge_evaluated: mergeEvaluated }),
           ...(writebacks === 0 ? {} : { writebacks_delivered: writebacks }),
           ...(action.value === null

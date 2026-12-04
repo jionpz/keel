@@ -50,6 +50,16 @@ function getGateReasonError(
   if (gate.kind === 'legacy_review' && selectedOption !== 'approve') {
     return { required: true, error: trimmed ? null : '返工或驳回必须填写理由' }
   }
+  if (gate.kind === 'managed_pr_decision' && selectedOption !== 'approve') {
+    return {
+      required: true,
+      error: trimmed
+        ? null
+        : selectedOption === 'rework'
+          ? '退回返工必须填写修改意见'
+          : '否决并关闭 PR 必须填写理由',
+    }
+  }
   return { required: false, error: null }
 }
 
@@ -131,7 +141,20 @@ export function RightInspector({
     try {
       const reasonCheck = getGateReasonError(gate, selectedOption, note)
       if (reasonCheck.error) throw new Error(reasonCheck.error)
-      if (gate.kind === 'managed_decision' || gate.kind === 'managed_override') {
+      if (gate.kind === 'managed_pr_decision') {
+        if (!selectedOption || !gate.headSha) {
+          throw new Error('缺少 PR 决策选项或当前 head_sha')
+        }
+        await postAction(`/api/tickets/${encodeURIComponent(itemId)}/pr-decision`, {
+          decision: selectedOption,
+          head_sha: gate.headSha,
+          ...(selectedOption === 'rework'
+            ? { feedback: note.trim() }
+            : note.trim()
+              ? { reason: note.trim() }
+              : {}),
+        })
+      } else if (gate.kind === 'managed_decision' || gate.kind === 'managed_override') {
         if (!gate.requestId || !gate.revision || !selectedOption) {
           throw new Error('请选择一个决策选项')
         }
@@ -184,9 +207,12 @@ export function RightInspector({
     missingRequiredReason ||
     (gate.kind === 'legacy_review' && !selectedOption) ||
     (gate.kind === 'managed_override' && !selectedOption) ||
-    (gate.kind === 'managed_decision' && !selectedOption)
+    (gate.kind === 'managed_decision' && !selectedOption) ||
+    (gate.kind === 'managed_pr_decision' && (!selectedOption || !gate.headSha))
 
-  const isDestructiveGate = gate?.kind === 'legacy_review' && selectedOption === 'reject'
+  const isDestructiveGate =
+    (gate?.kind === 'legacy_review' || gate?.kind === 'managed_pr_decision') &&
+    selectedOption === 'reject'
 
   const hasOverviewFacts =
     Boolean(inspector.workBranch) ||
@@ -599,16 +625,26 @@ export function RightInspector({
                   placeholder={
                     gate.kind === 'legacy_clarify'
                       ? `输入补充澄清说明（${submitShortcut} 发送）…`
-                      : reasonRequired
-                        ? `填写理由（必填，${submitShortcut} 发送）…`
-                        : `填写补充说明（可选，${submitShortcut} 发送）…`
+                      : gate.kind === 'managed_pr_decision' && selectedOption === 'rework'
+                        ? `输入修改意见（必填，${submitShortcut} 发送）…`
+                        : reasonRequired
+                          ? `填写理由（必填，${submitShortcut} 发送）…`
+                          : `填写补充说明（可选，${submitShortcut} 发送）…`
                   }
                 />
                 {isDestructiveGate ? (
                   <Popconfirm
-                    title={`确认驳回「${model.title}」？`}
-                    description="驳回后任务将进入终态 S-REJECTED，无法恢复。"
-                    okText="确认驳回"
+                    title={
+                      gate.kind === 'managed_pr_decision'
+                        ? `确认否决并关闭 PR「${model.title}」？`
+                        : `确认驳回「${model.title}」？`
+                    }
+                    description={
+                      gate.kind === 'managed_pr_decision'
+                        ? '否决后将关闭对应 PR 并将任务置为终态 CANCELLED，无法恢复。'
+                        : '驳回后任务将进入终态 S-REJECTED，无法恢复。'
+                    }
+                    okText={gate.kind === 'managed_pr_decision' ? '确认否决' : '确认驳回'}
                     cancelText="取消"
                     okButtonProps={{ danger: true, loading: pendingAction === 'submit' }}
                     placement="topRight"

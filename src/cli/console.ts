@@ -26,6 +26,10 @@ import {
   overrideManagedTicketDecision,
 } from '../control/managed/decision-store.js'
 import {
+  type ManagedPrDecisionKind,
+  resolveManagedPrDecision,
+} from '../control/managed/pr-decision-control.js'
+import {
   cancelManagedTicket,
   pauseManagedTicket,
   resumeManagedTicket,
@@ -41,6 +45,7 @@ import {
   STAGE_STATUSES,
   TERMINAL_STATUSES,
 } from '../shared/ids.js'
+import { parseReviewReworkConfig } from '../shared/review-config.js'
 import { type AuthOptions, ConsoleAuth, resolveConsoleAuth } from './console-auth.js'
 import { CONSOLE_LOGIN_HTML } from './console-login-page.js'
 import {
@@ -50,6 +55,7 @@ import {
   resolveConsoleWebDir,
 } from './console-page.js'
 import { answerTask, DECISIONS, type Decision, decideTask } from './decide.js'
+import { githubPrGatewaysFromEnv } from './pr-gateways.js'
 
 const DEFAULT_PORT = 4321
 const DEFAULT_HOST = '127.0.0.1'
@@ -192,6 +198,9 @@ const MANAGED_EVENT_LABELS: Record<string, string> = {
   ManagedTicketProgress: '执行进展',
   ManagedTicketStageCompleted: '阶段完成',
   ManagedTicketReworkRequested: '评审要求返工',
+  ManagedPrReworkRequested: 'PR 阶段退回返工',
+  ManagedPrDecisionResolved: 'PR 阶段人工裁决已落盘',
+  ManagedPrReviewReworkLimitReached: '外部 review:v1 返工达上限',
   ManagedTicketCompleted: 'Ticket 完成',
   ManagedTicketPaused: '人工暂停',
   ManagedTicketResumed: '人工恢复',
@@ -304,6 +313,15 @@ export interface ConsoleActions {
     action: 'pause' | 'resume' | 'cancel',
     reason: string | undefined,
   ): Promise<ActionReply>
+  prDecision?(
+    ticketTaskId: string,
+    input: {
+      readonly decision: ManagedPrDecisionKind
+      readonly headSha: string
+      readonly feedback?: string
+      readonly reason?: string
+    },
+  ): Promise<ActionReply>
 }
 
 export interface ConsoleDeps {
@@ -411,6 +429,28 @@ const defaultActions: ConsoleActions = {
         : action === 'cancel'
           ? await cancelManagedTicket(ticketTaskId, reason ?? '控制台人工取消', now)
           : await resumeManagedTicket(ticketTaskId, now)
+    if (!res.ok) {
+      return {
+        status: ACTION_STATUS[res.error.kind] ?? 400,
+        body: { ok: false, kind: res.error.kind, error: res.error.detail },
+      }
+    }
+    return { status: 200, body: { ok: true, ...res.value } }
+  },
+  async prDecision(ticketTaskId, input) {
+    const reviewRework = parseReviewReworkConfig(process.env)
+    const maxRounds = reviewRework.ok ? reviewRework.value.maxRounds : undefined
+    const gateways = githubPrGatewaysFromEnv()
+    const res = await resolveManagedPrDecision({
+      taskId: ticketTaskId,
+      decision: input.decision,
+      headSha: input.headSha,
+      ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
+      ...(input.reason === undefined ? {} : { reason: input.reason }),
+      ...(maxRounds === undefined ? {} : { maxPrReworkRounds: maxRounds }),
+      ...gateways,
+      now: new Date().toISOString(),
+    })
     if (!res.ok) {
       return {
         status: ACTION_STATUS[res.error.kind] ?? 400,
@@ -669,7 +709,7 @@ export function createConsoleHandler(
       return
     }
 
-    const ticketAction = /^\/api\/tickets\/([^/]+)\/(decision|control)$/.exec(path)
+    const ticketAction = /^\/api\/tickets\/([^/]+)\/(decision|control|pr-decision)$/.exec(path)
     if (ticketAction !== null) {
       await handleTicketAction(
         act,
@@ -687,7 +727,7 @@ export function createConsoleHandler(
     if (method !== 'GET' && method !== 'HEAD') {
       sendJson(res, 405, {
         error:
-          '只接受 GET；写操作仅有 /api/tasks/:id/decide|answer|control 与 /api/tickets/:id/decision|control',
+          '只接受 GET；写操作仅有 /api/tasks/:id/decide|answer|control 与 /api/tickets/:id/decision|control|pr-decision',
       })
       return
     }
@@ -1119,6 +1159,8 @@ async function handleAction(
 }
 
 const TICKET_CONTROL_ACTIONS = ['pause', 'resume', 'cancel'] as const
+const PR_DECISION_KINDS = ['approve', 'reject', 'rework'] as const
+const HEAD_SHA_RE = /^[a-f0-9]{40}$/
 
 async function handleTicketAction(
   act: ConsoleActions,
@@ -1195,6 +1237,59 @@ async function handleTicketAction(
       return
     }
 
+    if (verb === 'pr-decision') {
+      const decision = payload.decision
+      if (
+        typeof decision !== 'string' ||
+        !(PR_DECISION_KINDS as readonly string[]).includes(decision)
+      ) {
+        sendJson(res, 400, {
+          ok: false,
+          error: `decision 必须是 ${PR_DECISION_KINDS.join(' / ')}`,
+        })
+        return
+      }
+      const headSha = payload.head_sha
+      if (typeof headSha !== 'string' || !HEAD_SHA_RE.test(headSha)) {
+        sendJson(res, 400, { ok: false, error: 'head_sha 必须是 40 位小写十六进制 Git SHA' })
+        return
+      }
+      if (
+        payload.feedback !== undefined &&
+        (typeof payload.feedback !== 'string' || payload.feedback.length > 8000)
+      ) {
+        sendJson(res, 400, { ok: false, error: 'feedback 必须是最多 8000 字的字符串' })
+        return
+      }
+      if (
+        payload.reason !== undefined &&
+        (typeof payload.reason !== 'string' || payload.reason.length > 8000)
+      ) {
+        sendJson(res, 400, { ok: false, error: 'reason 必须是最多 8000 字的字符串' })
+        return
+      }
+      const feedback = optionalText(payload.feedback, 2000)
+      const reason = optionalText(payload.reason, 2000)
+      if (decision === 'rework' && (feedback === undefined || feedback === '')) {
+        sendJson(res, 400, { ok: false, error: '退回返工必须填写 feedback' })
+        return
+      }
+      if (decision === 'reject' && (reason === undefined || reason === '')) {
+        sendJson(res, 400, { ok: false, error: '否决 PR 必须填写 reason' })
+        return
+      }
+      const fn = act.prDecision ?? defaultActions.prDecision
+      if (fn === undefined) throw new Error('prDecision 未配置')
+      const reply = await fn(id, {
+        decision: decision as ManagedPrDecisionKind,
+        headSha,
+        ...(feedback === undefined || feedback === '' ? {} : { feedback }),
+        ...(reason === undefined || reason === '' ? {} : { reason }),
+      })
+      sendJson(res, reply.status, reply.body)
+      return
+    }
+
     const requestId = payload.request_id
     const revision = payload.revision
     const optionId = payload.option_id
@@ -1248,6 +1343,7 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
     `SELECT t.id, t.repo_id, t.package_digest, t.ticket_id, t.ticket_title,
             t.baseline_commit, t.worktree_path, t.current_stage, t.status,
             t.completion_target, t.attempts, t.max_attempts, t.rework_count,
+            t.pr_rework_count,
             t.pending_decision_id, t.pending_decision_revision,
             t.last_error, t.handoff, t.created_at, t.updated_at,
             r.remote_url AS repo, r.provider AS repo_provider, r.default_branch

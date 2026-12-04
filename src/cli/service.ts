@@ -37,6 +37,7 @@ import { GitHubProvider } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
 import { acquireResidentLock, lockErrorMessage } from '../fact/resident-lock.js'
 import { type PollerSignalSource, runPollerForever } from '../ingress/poller.js'
+import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
 import { parseArgs } from './argv.js'
 import { resolveHumanReviewTtlMs } from './human-review-ttl.js'
 import { createManagedTicketWorker } from './managed.js'
@@ -100,6 +101,7 @@ export interface ServiceMainDeps {
   readonly infer?: ManagedInference
   readonly push?: GitPushGateway
   readonly provider?: GitHubProvider
+  readonly reviewRework?: ReviewReworkConfig
   readonly pollerDeps?: PollerMainDeps
   readonly closePool?: () => Promise<void>
 }
@@ -142,6 +144,7 @@ function buildDefaultComponents(options: {
   readonly infer?: ManagedInference
   readonly push?: GitPushGateway
   readonly provider?: GitHubProvider
+  readonly reviewRework?: ReviewReworkConfig
   readonly harness: HarnessId
   readonly model?: string
   readonly modelRouting: ModelRoutingSettings
@@ -208,6 +211,7 @@ function buildDefaultComponents(options: {
           checkTimeoutMs: DEFAULT_CHECK_TIMEOUT_MS,
         },
         issues: provider,
+        ...(options.reviewRework === undefined ? {} : { reviewRework: options.reviewRework }),
         intervalMs: options.intervals.outbox,
       }),
     },
@@ -364,11 +368,17 @@ export async function serveMain(
     let components = deps.components
     if (components === undefined) {
       liveness = new LivenessStore()
+      const reviewRework =
+        deps.reviewRework === undefined
+          ? parseReviewReworkConfig(process.env)
+          : { ok: true as const, value: deps.reviewRework }
+      if (!reviewRework.ok) throw new Error(reviewRework.error.detail)
       components = buildDefaultComponents({
         worker,
         ...(deps.infer === undefined ? {} : { infer: deps.infer }),
         ...(deps.push === undefined ? {} : { push: deps.push }),
         ...(deps.provider === undefined ? {} : { provider: deps.provider }),
+        reviewRework: reviewRework.value,
         harness: harnessRouting.defaultHarness,
         ...(model.value === undefined ? {} : { model: model.value }),
         modelRouting: routing.value,
