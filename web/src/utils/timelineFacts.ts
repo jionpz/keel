@@ -145,8 +145,8 @@ function roleLabel(role: string): string {
 
 function completionTargetLabel(target: unknown): string {
   if (target === 'merged') return '自动合并'
-  if (target === 'pr_ready') return 'PR 就绪（等待创建）'
-  if (target === 'branch_ready') return '只交付分支'
+  if (target === 'pr_ready') return 'PR 检查通过'
+  if (target === 'branch_ready') return '交付本地分支'
   return typeof target === 'string' && target ? target : '未设置'
 }
 
@@ -407,6 +407,7 @@ function techFieldsFor(
 
 function actionKindLabel(kind: string): string {
   if (kind === 'push_and_pr') return '推送并创建 PR'
+  if (kind === 'merge_pr') return '合并 PR'
   if (kind === 'push') return 'push'
   if (kind === 'commit') return '提交'
   return kind
@@ -610,8 +611,8 @@ export function describeTimelineEvent(
     const commit = commitFact('提交', payload.commit ?? handoff?.commit)
     if (commit) facts.push(commit)
     facts.push({ label: '交付目标', value: completionTargetLabel(payload.completionTarget) })
-    if (intentKind) {
-      facts.push({ label: 'PR 动作', value: `${actionKindLabel(intentKind)}（已生成，未执行）` })
+    if (intentKind && payload.completionTarget !== 'branch_ready') {
+      facts.push({ label: 'PR 动作', value: `${actionKindLabel(intentKind)}（已入队受控网关）` })
     }
     return {
       ...base,

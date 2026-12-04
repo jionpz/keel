@@ -36,6 +36,7 @@ interface TopBarProps {
   readonly isDark: boolean
   readonly onToggleTheme: () => void
   readonly onLogout: () => void
+  readonly onJumpNextNeedsHuman?: () => void
 }
 
 const VIEW_TABS: readonly { key: ViewMode; label: string }[] = [
@@ -62,6 +63,7 @@ export function TopBar({
   isDark,
   onToggleTheme,
   onLogout,
+  onJumpNextNeedsHuman,
 }: TopBarProps) {
   const isMac = isMacPlatform()
   const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K'
@@ -257,6 +259,19 @@ export function TopBar({
       </button>
 
       <div className="keel-topbar-right">
+        {totalNeedsYou > 0 && onJumpNextNeedsHuman && (
+          <Tooltip title="点击直接跳转到下一项待你处理的工作项">
+            <button
+              type="button"
+              className="keel-needs-jump-btn keel-pressable-compact"
+              onClick={onJumpNextNeedsHuman}
+              data-testid="jump-needs-human"
+            >
+              <span className="keel-needs-jump-dot" aria-hidden="true" />
+              <span>待你处理 · {totalNeedsYou}</span>
+            </button>
+          </Tooltip>
+        )}
         <div className="keel-sync-pill" data-status={syncStatus}>
           <Tooltip title={`${syncText}（点击立即刷新）`}>
             <button

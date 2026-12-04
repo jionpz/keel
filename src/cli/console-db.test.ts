@@ -213,7 +213,14 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
           [decisionId],
         )
         await client.query(`UPDATE managed_ticket_task SET status='PAUSED' WHERE id=$1`, [ticketId])
+        await client.query(`UPDATE managed_ticket_task SET status='MERGED' WHERE id=$1`, [
+          waitingTicketId,
+        ])
       })
+      const afterStats = (await (await api('/api/stats')).json()) as {
+        totals: { tasks: number; tasks_done: number }
+      }
+      expect(afterStats.totals).toMatchObject({ tasks: 2, tasks_done: 1 })
       const after = (await (await api('/api/workflows')).json()) as typeof body
       expect(after.workflows[0]).toMatchObject({ waiting_human: 1, run_count: 3 })
       const afterWorkflow = after.workflows[0]

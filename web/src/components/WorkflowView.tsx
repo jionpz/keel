@@ -1,4 +1,4 @@
-import { BranchesOutlined, ExportOutlined } from '@ant-design/icons'
+import { BranchesOutlined, ExportOutlined, ReloadOutlined } from '@ant-design/icons'
 import {
   Alert,
   Button,
@@ -12,6 +12,8 @@ import {
   Tag,
   Tooltip,
 } from 'antd'
+import { useState } from 'react'
+import { postAction } from '../api.js'
 import type { ConsoleMeta, WorkflowDetailResponse, WorkflowRecord } from '../types.js'
 import { extractIssueRefNumber, fmtTime, shortId, shortSha } from '../utils/format.js'
 import type { StageReceipt } from '../utils/stageReceipt.js'
@@ -20,6 +22,8 @@ import { parseWorkflowRequest, workflowDisplayTitle } from '../utils/workflowReq
 import {
   completionTargetLabel,
   dependencyLabels,
+  evaluateWorkflowNodeRetry,
+  evaluateWorkflowRetry,
   nodeStageReceipt,
   summarizeEvidenceByNode,
   workflowIssueRef,
@@ -38,6 +42,7 @@ interface WorkflowViewProps {
   readonly error: string
   readonly onSelectWorkflow: (id: string) => void
   readonly onOpenTicket: (ticketTaskId: string) => void
+  readonly onActionSuccess?: (workflowId: string) => void
 }
 
 function nodeRef(node: {
@@ -86,12 +91,53 @@ export function WorkflowView({
   error,
   onSelectWorkflow,
   onOpenTicket,
+  onActionSuccess,
 }: WorkflowViewProps) {
+  const [retryingState, setRetryingState] = useState<{
+    workflowId: string
+    key: string
+  } | null>(null)
+  const [retryFeedback, setRetryFeedback] = useState<{
+    workflowId: string
+    kind: 'success' | 'error'
+    text: string
+  } | null>(null)
   const wf = detail?.workflow
   const parsedWf = wf ? parseWorkflowRequest(wf.request, '未命名工作流') : null
   const nodes = detail?.nodes ?? []
   const evidence = detail?.evidence ?? []
   const evidenceSummary = summarizeEvidenceByNode(evidence, nodes)
+
+  const workflowRetry = evaluateWorkflowRetry(wf, nodes)
+  const activeRetryingKey = wf && retryingState?.workflowId === wf.id ? retryingState.key : null
+  const activeRetryFeedback = wf && retryFeedback?.workflowId === wf.id ? retryFeedback : null
+
+  const handleRetry = async (workflowId: string, nodeKey?: string) => {
+    const key = nodeKey ? `node:${nodeKey}` : 'workflow'
+    setRetryingState({ workflowId, key })
+    setRetryFeedback((prev) => (prev?.workflowId === workflowId ? null : prev))
+    try {
+      await postAction(`/api/workflows/${encodeURIComponent(workflowId)}/retry`, {
+        ...(nodeKey ? { node_key: nodeKey } : {}),
+      })
+      setRetryFeedback({
+        workflowId,
+        kind: 'success',
+        text: nodeKey ? `节点 ${nodeKey} 已加入重试队列` : '工作流已重新调度',
+      })
+      onActionSuccess?.(workflowId)
+    } catch (err) {
+      setRetryFeedback({
+        workflowId,
+        kind: 'error',
+        text: err instanceof Error ? err.message : '重试失败',
+      })
+    } finally {
+      setRetryingState((prev) =>
+        prev?.workflowId === workflowId && prev.key === key ? null : prev,
+      )
+    }
+  }
 
   return (
     <div className="keel-page-scroll keel-view-enter">
@@ -111,7 +157,7 @@ export function WorkflowView({
               托管工作流图谱
             </h1>
             <div style={{ color: 'var(--keel-ink-3)', fontSize: 12.5, marginTop: 4 }}>
-              只读运维视图 · 节点、阶段与证据
+              依赖图、阶段收据与归档证据
             </div>
           </div>
 
@@ -134,6 +180,15 @@ export function WorkflowView({
         </div>
 
         {error && <Alert type="error" showIcon title={error} />}
+        {activeRetryFeedback && (
+          <Alert
+            type={activeRetryFeedback.kind}
+            showIcon
+            closable
+            onClose={() => setRetryFeedback(null)}
+            title={activeRetryFeedback.text}
+          />
+        )}
 
         {!wf ? (
           selectedWorkflowId && !error ? (
@@ -161,9 +216,27 @@ export function WorkflowView({
                 </Tooltip>
               }
               extra={
-                <Tag color={antdTagColor(statusToneOf(wf.status))}>
-                  {humanStatusLabel(wf.status, meta)}
-                </Tag>
+                <Space size={8}>
+                  {workflowRetry.canRetry ? (
+                    <Button
+                      size="small"
+                      type="primary"
+                      icon={<ReloadOutlined />}
+                      loading={activeRetryingKey === 'workflow'}
+                      disabled={activeRetryingKey !== null}
+                      onClick={() => void handleRetry(wf.id)}
+                    >
+                      重试工作流
+                    </Button>
+                  ) : wf.status === 'PAUSED' && workflowRetry.blockReason ? (
+                    <span style={{ color: 'var(--keel-ink-3)', fontSize: 12 }}>
+                      {workflowRetry.blockReason}
+                    </span>
+                  ) : null}
+                  <Tag color={antdTagColor(statusToneOf(wf.status))}>
+                    {humanStatusLabel(wf.status, meta)}
+                  </Tag>
+                </Space>
               }
             >
               <Space wrap size={16} style={{ fontSize: 13 }}>
@@ -239,13 +312,20 @@ export function WorkflowView({
                   {
                     title: '状态',
                     key: 'status',
-                    width: 96,
+                    width: 108,
                     render: (_v, r) => {
                       const st = r.ticket_status ?? r.status ?? 'PENDING'
+                      const completionTarget =
+                        r.ticket_completion_target ?? wf.completion_target ?? null
                       const tone = statusToneOf(st, {
                         needsHuman: r.decision_status === 'WAITING_HUMAN',
+                        completionTarget,
                       })
-                      return <Tag color={antdTagColor(tone)}>{humanStatusLabel(st, meta)}</Tag>
+                      return (
+                        <Tag color={antdTagColor(tone)}>
+                          {humanStatusLabel(st, meta, { completionTarget })}
+                        </Tag>
+                      )
                     },
                   },
                   {
@@ -272,23 +352,56 @@ export function WorkflowView({
                   {
                     title: '操作',
                     key: 'action',
-                    render: (_v, r) =>
-                      r.ticket_task_id ? (
-                        <Button
-                          type="link"
-                          size="small"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onOpenTicket(r.ticket_task_id ?? '')
-                          }}
-                        >
-                          打开三栏工作台
-                        </Button>
-                      ) : (
-                        <span style={{ color: 'var(--keel-ink-3)' }}>
-                          尚未物化 · 等待调度器创建 Ticket
-                        </span>
-                      ),
+                    render: (_v, r) => {
+                      const nodeRetry = evaluateWorkflowNodeRetry(
+                        r,
+                        wf.status,
+                        wf.completion_target,
+                      )
+                      return (
+                        <Space size={4}>
+                          {nodeRetry.canRetry && r.node_key ? (
+                            <Button
+                              size="small"
+                              type="primary"
+                              ghost
+                              loading={activeRetryingKey === `node:${r.node_key}`}
+                              disabled={activeRetryingKey !== null}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                if (r.node_key) void handleRetry(wf.id, r.node_key)
+                              }}
+                            >
+                              重试节点
+                            </Button>
+                          ) : r.status === 'FAILED' &&
+                            wf.status === 'PAUSED' &&
+                            nodeRetry.blockReason ? (
+                            <Tooltip title={nodeRetry.blockReason}>
+                              <span style={{ color: 'var(--keel-ink-3)', fontSize: 12 }}>
+                                不可自动重试
+                              </span>
+                            </Tooltip>
+                          ) : null}
+                          {r.ticket_task_id ? (
+                            <Button
+                              type="link"
+                              size="small"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onOpenTicket(r.ticket_task_id ?? '')
+                              }}
+                            >
+                              打开三栏工作台
+                            </Button>
+                          ) : (
+                            <span style={{ color: 'var(--keel-ink-3)' }}>
+                              尚未物化 · 等待调度器创建 Ticket
+                            </span>
+                          )}
+                        </Space>
+                      )
+                    },
                   },
                 ]}
               />

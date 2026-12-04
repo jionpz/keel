@@ -11,11 +11,12 @@
  */
 
 import { existsSync, rmSync } from 'node:fs'
+import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { type OwnerInfo, readOwner } from '../fact/file-lock.js'
 import { resolveKeelHome } from '../fact/project-root.js'
 
-export const UNLOCK_USAGE = '用法: keel unlock <repoId> [--force]'
+export const UNLOCK_USAGE = '用法: keel unlock <repoId> [--force] [--pid <pid>]'
 
 export type UnlockResult =
   | { readonly status: 'absent'; readonly lock: string }
@@ -29,6 +30,8 @@ export interface UnlockOptions {
   readonly root?: string
   /** 只有显式 true 才删除锁目录 */
   readonly force?: boolean
+  /** 仅当锁当前持有者的 pid 与该值一致时才删除，避免误删期间新进程拿到的锁 */
+  readonly expectedPid?: number
 }
 
 /**
@@ -55,6 +58,13 @@ export function unlockRepo(repoId: string, opts: UnlockOptions = {}): UnlockResu
 
   const holder = readOwner(lock)
   if (opts.force !== true) return { status: 'held', lock, holder }
+  if (opts.expectedPid !== undefined && holder?.pid !== opts.expectedPid) {
+    return {
+      status: 'failed',
+      lock,
+      reason: `锁持有者已变更为 pid=${holder?.pid ?? '?'}（期望 pid=${opts.expectedPid}），已停止删除，请重新确认。`,
+    }
+  }
 
   try {
     rmSync(lock, { recursive: true, force: true })
@@ -75,8 +85,63 @@ function describeHolder(owner: OwnerInfo | undefined): string {
   ].join(' ')
 }
 
-export function unlockMain(argv: readonly string[]): void {
-  const unknown = argv.filter((a) => a.startsWith('-') && a !== '--force')
+export interface UnlockMainDeps {
+  readonly root?: string
+  readonly hostname?: () => string
+  readonly isPidAlive?: (pid: number) => boolean | undefined
+}
+
+function defaultIsPidAlive(pid: number): boolean | undefined {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    const code = typeof e === 'object' && e !== null && 'code' in e ? String(e.code) : ''
+    if (code === 'ESRCH') return false
+    if (code === 'EPERM') return true
+    return undefined
+  }
+}
+
+function parseExpectedPid(argv: readonly string[]): {
+  readonly expectedPid?: number
+  readonly error?: string
+  readonly consumedIndices: ReadonlySet<number>
+} {
+  const consumed = new Set<number>()
+  let expectedPid: number | undefined
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] ?? ''
+    if (arg === '--pid' || arg.startsWith('--pid=')) {
+      const raw = arg === '--pid' ? argv[i + 1] : arg.slice('--pid='.length)
+      if (arg === '--pid') consumed.add(i + 1)
+      if (raw === undefined || !/^[1-9]\d*$/.test(raw)) {
+        return { error: '--pid 必须是正整数', consumedIndices: consumed }
+      }
+      expectedPid = Number(raw)
+    }
+  }
+  return expectedPid === undefined
+    ? { consumedIndices: consumed }
+    : { expectedPid, consumedIndices: consumed }
+}
+
+export function unlockMain(argv: readonly string[], deps: UnlockMainDeps = {}): void {
+  const pidFlag = parseExpectedPid(argv)
+  if (pidFlag.error !== undefined) {
+    console.error(pidFlag.error)
+    console.error(UNLOCK_USAGE)
+    process.exitCode = 2
+    return
+  }
+  const unknown = argv.filter(
+    (a, i) =>
+      !pidFlag.consumedIndices.has(i) &&
+      a.startsWith('-') &&
+      a !== '--force' &&
+      a !== '--pid' &&
+      !a.startsWith('--pid='),
+  )
   if (unknown.length > 0) {
     console.error(`未知选项: ${unknown.join(' ')}`)
     console.error(UNLOCK_USAGE)
@@ -84,14 +149,18 @@ export function unlockMain(argv: readonly string[]): void {
     return
   }
 
-  const repoId = argv.find((a) => !a.startsWith('-'))
+  const repoId = argv.find((a, i) => !pidFlag.consumedIndices.has(i) && !a.startsWith('-'))
   if (repoId === undefined) {
     console.error(UNLOCK_USAGE)
     process.exitCode = 2
     return
   }
 
-  const result = unlockRepo(repoId, { force: argv.includes('--force') })
+  const result = unlockRepo(repoId, {
+    ...(deps.root === undefined ? {} : { root: deps.root }),
+    force: argv.includes('--force'),
+    ...(pidFlag.expectedPid === undefined ? {} : { expectedPid: pidFlag.expectedPid }),
+  })
   switch (result.status) {
     case 'invalid':
       console.error(result.reason)
@@ -100,12 +169,29 @@ export function unlockMain(argv: readonly string[]): void {
     case 'absent':
       console.log(`无锁：${result.lock}`)
       return
-    case 'held':
+    case 'held': {
       console.error(`锁被持有：${result.lock}`)
       console.error(`持有者：${describeHolder(result.holder)}`)
-      console.error('确认该进程已不在运行后，再用 --force 删除；未确认时不要破锁。')
+      const pid = result.holder?.pid
+      const holderHost = result.holder?.host
+      const localHost = (deps.hostname ?? hostname)()
+      if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0 && holderHost === localHost) {
+        const alive = (deps.isPidAlive ?? defaultIsPidAlive)(pid)
+        if (alive === false) {
+          console.error(
+            `原持有进程（pid=${pid}）已退出；确认无新进程接管后，可执行 keel unlock ${repoId} --force --pid ${pid} 清理。`,
+          )
+        } else if (alive === true) {
+          console.error(`⚠ 本机进程（pid=${pid}）仍在运行中，请勿加 --force 强行破锁！`)
+        } else {
+          console.error('确认该进程已不在运行后，再用 --force 删除；未确认时不要破锁。')
+        }
+      } else {
+        console.error('确认该进程已不在运行后，再用 --force 删除；未确认时不要破锁。')
+      }
       process.exitCode = 1
       return
+    }
     case 'unlocked':
       console.log(`已删除锁：${result.lock}`)
       if (result.holder !== undefined) console.log(`原持有者：${describeHolder(result.holder)}`)

@@ -16,8 +16,8 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { lockPathFor, unlockRepo } from './unlock.js'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { lockPathFor, unlockMain, unlockRepo } from './unlock.js'
 
 let root: string
 
@@ -70,6 +70,18 @@ describe('unlockRepo', () => {
     expect(unlockRepo('r1', { root, force: true }).status).toBe('absent')
   })
 
+  it('expectedPid 不匹配时 --force 拒绝删除锁目录，匹配时正常清理', () => {
+    const lock = hold('r-pid')
+    const mismatch = unlockRepo('r-pid', { root, force: true, expectedPid: 999 })
+    expect(mismatch).toMatchObject({ status: 'failed' })
+    if (mismatch.status === 'failed') expect(mismatch.reason).toContain('pid=123')
+    expect(existsSync(lock)).toBe(true)
+
+    const matched = unlockRepo('r-pid', { root, force: true, expectedPid: 123 })
+    expect(matched.status).toBe('unlocked')
+    expect(existsSync(lock)).toBe(false)
+  })
+
   it.each(['../evil', 'a/b', 'a\\b', '..', '', 'a b', '.'])(
     '非法 repoId %j → invalid，不触碰文件系统',
     (repoId) => {
@@ -81,4 +93,48 @@ describe('unlockRepo', () => {
       expect(existsSync(join(root, 'evil.lock'))).toBe(false)
     },
   )
+})
+
+describe('unlockMain', () => {
+  it('区分本机已退出进程与仍在运行进程，给出明确安全提示', () => {
+    const lock = lockPathFor(root, 'r-local')
+    mkdirSync(lock, { recursive: true })
+    writeFileSync(
+      join(lock, 'owner.json'),
+      JSON.stringify({
+        pid: 4242,
+        host: 'dev-mac',
+        op: 'daemon',
+        started_at: '2026-12-01T00:00:00Z',
+      }),
+    )
+
+    const errors: string[] = []
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '))
+    })
+    const prev = process.exitCode
+    try {
+      unlockMain(['r-local'], {
+        root,
+        hostname: () => 'dev-mac',
+        isPidAlive: () => false,
+      })
+      expect(process.exitCode).toBe(1)
+      expect(errors.join('\n')).toContain('已退出')
+      expect(errors.join('\n')).toContain('--force --pid 4242')
+
+      errors.length = 0
+      unlockMain(['r-local'], {
+        root,
+        hostname: () => 'dev-mac',
+        isPidAlive: () => true,
+      })
+      expect(errors.join('\n')).toContain('仍在运行中')
+      expect(errors.join('\n')).toContain('请勿加 --force')
+    } finally {
+      process.exitCode = prev
+      spy.mockRestore()
+    }
+  })
 })

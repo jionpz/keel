@@ -9,11 +9,22 @@ import {
 } from '@ant-design/icons'
 import { Empty, Tag } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
-import type { ConsoleMeta, ProjectGroup, WorkItem } from '../types.js'
+import type {
+  ConsoleMeta,
+  ProjectGroup,
+  RepoQueueIntakeItem,
+  RepoQueueStatusResponse,
+  WorkItem,
+} from '../types.js'
 import type { AssociatedPrItem, RelationPill } from '../utils/detailViewModel.js'
 import { repoBrowserUrl, shortId, shortRepoTitle } from '../utils/format.js'
 import { statusToneOf } from '../utils/statusText.js'
-import { groupWorkItems, recordNeedsHuman, statusDisplayLabel } from '../utils/workItems.js'
+import {
+  groupWorkItems,
+  recordKind,
+  recordNeedsHuman,
+  statusDisplayLabel,
+} from '../utils/workItems.js'
 import { SmoothCollapse } from './SmoothCollapse.js'
 
 interface ProjectSidebarProps {
@@ -23,14 +34,16 @@ interface ProjectSidebarProps {
   readonly meta: ConsoleMeta | null
   readonly relations: readonly RelationPill[]
   readonly prs: readonly AssociatedPrItem[]
+  readonly queueStatus?: RepoQueueStatusResponse | null
   readonly onSelectItem: (item: WorkItem) => void
   readonly onJumpToTaskId: (taskId: string) => void
 }
 
+type SidebarFilter = 'all' | 'needs' | 'active'
+
 function itemTypeLabel(item: WorkItem): string {
   if (item.item_type === 'ticket') return 'Ticket'
-  if (item.item_type === 'workflow') return '工作流'
-  return '旧版任务'
+  return '工作流'
 }
 
 export function ProjectSidebar({
@@ -40,6 +53,7 @@ export function ProjectSidebar({
   meta,
   relations,
   prs,
+  queueStatus = null,
   onSelectItem,
   onJumpToTaskId,
 }: ProjectSidebarProps) {
@@ -47,6 +61,45 @@ export function ProjectSidebar({
   const browserUrl = project ? repoBrowserUrl(project.repo, project.provider) : null
   const groups = useMemo(() => groupWorkItems(items), [items])
   const [expandedKeys, setExpandedKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const [filter, setFilter] = useState<SidebarFilter>('all')
+
+  const filteredGroups = useMemo(() => {
+    if (filter === 'all') return groups
+    if (filter === 'needs') {
+      return groups.filter((g) => g.children.some(recordNeedsHuman))
+    }
+    return groups.filter((g) => g.children.some((it) => recordKind(it, meta) === 'stage'))
+  }, [groups, filter, meta])
+
+  const intakeSections = useMemo<{
+    pending: readonly RepoQueueIntakeItem[]
+    filtered: readonly RepoQueueIntakeItem[]
+  }>(() => {
+    if (!queueStatus) return { pending: [], filtered: [] }
+    const queued = Array.isArray(queueStatus.queued_capacity) ? queueStatus.queued_capacity : []
+    const blocked = Array.isArray(queueStatus.blocked_dependency)
+      ? queueStatus.blocked_dependency
+      : []
+    const filtered = Array.isArray(queueStatus.filtered_out) ? queueStatus.filtered_out : []
+    return {
+      pending: [...queued, ...blocked],
+      filtered,
+    }
+  }, [queueStatus])
+
+  const showFilters = groups.length > 5
+  const effectiveFilter: SidebarFilter = showFilters ? filter : 'all'
+  const visibleGroups = showFilters ? filteredGroups : groups
+
+  const pickDisplayItem = (group: (typeof groups)[number]): WorkItem => {
+    if (effectiveFilter === 'needs') {
+      return group.children.find(recordNeedsHuman) ?? group.primary
+    }
+    if (effectiveFilter === 'active') {
+      return group.children.find((it) => recordKind(it, meta) === 'stage') ?? group.primary
+    }
+    return group.primary
+  }
 
   useEffect(() => {
     const activeGroup = groups.find((g) => g.children.some((c) => c.id === activeItemId))
@@ -87,28 +140,67 @@ export function ProjectSidebar({
         <div className="keel-side-label">
           <span>Issue</span>
           <span className="tabular">
-            {groups.length} 个 Issue · {items.length} 个工作项
+            {groups.length === items.length
+              ? `${groups.length} 个 Issue`
+              : `${groups.length} 个 Issue · ${items.length} 个工作项`}
           </span>
         </div>
 
+        {showFilters && (
+          <fieldset
+            className="keel-side-filters"
+            aria-label="筛选工作项"
+            style={{ border: 0, padding: 0, marginInline: 0 }}
+          >
+            {(
+              [
+                { key: 'all', label: '全部' },
+                { key: 'needs', label: '待处理' },
+                { key: 'active', label: '进行中' },
+              ] as const
+            ).map((opt) => {
+              const active = effectiveFilter === opt.key
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  aria-pressed={active}
+                  className={`keel-side-filter-btn keel-pressable-compact${active ? ' active' : ''}`}
+                  onClick={() => setFilter(active && opt.key !== 'all' ? 'all' : opt.key)}
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
+          </fieldset>
+        )}
+
         {groups.length === 0 ? (
           <Empty
-            description="该项目暂无任务"
+            description="该项目暂无任务；在 GitHub Issue 打上接单标签即可进入调度"
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            style={{ margin: '12px 0' }}
+          />
+        ) : visibleGroups.length === 0 ? (
+          <Empty
+            description="当前筛选条件下暂无匹配项"
             image={Empty.PRESENTED_IMAGE_SIMPLE}
             style={{ margin: '12px 0' }}
           />
         ) : (
           <div className="keel-issue-list">
-            {groups.map((group) => {
+            {visibleGroups.map((group) => {
               const expanded = expandedKeys.has(group.key)
               const groupActive = group.children.some((item) => item.id === activeItemId)
-              const primaryStatus = statusDisplayLabel(group.primary, meta)
-              const primaryTone = statusToneOf(group.primary.status, {
-                needsHuman: recordNeedsHuman(group.primary),
-                decisionStatus: group.primary.decision_status ?? null,
-                controlMode: group.primary.control_mode ?? null,
+              const displayItem = pickDisplayItem(group)
+              const primaryStatus = statusDisplayLabel(displayItem, meta)
+              const primaryTone = statusToneOf(displayItem.status, {
+                needsHuman: recordNeedsHuman(displayItem),
+                decisionStatus: displayItem.decision_status ?? null,
+                controlMode: displayItem.control_mode ?? null,
+                completionTarget: displayItem.completion_target ?? null,
               })
-              const historyItems = group.children.filter((item) => item.id !== group.primary.id)
+              const historyItems = group.children.filter((item) => item.id !== displayItem.id)
               return (
                 <div className="keel-issue-group" key={group.key}>
                   <div className={`keel-issue-row${groupActive ? ' active' : ''}`}>
@@ -117,7 +209,7 @@ export function ProjectSidebar({
                       className={`keel-issue-item keel-issue-primary keel-pressable${
                         groupActive ? ' active' : ''
                       }`}
-                      onClick={() => onSelectItem(group.primary)}
+                      onClick={() => onSelectItem(displayItem)}
                       title={`${group.shortRef} ${group.title}（${primaryStatus}）`}
                     >
                       <span className={`keel-status-dot ${primaryTone}`} aria-hidden="true" />
@@ -150,6 +242,7 @@ export function ProjectSidebar({
                             needsHuman: recordNeedsHuman(item),
                             decisionStatus: item.decision_status ?? null,
                             controlMode: item.control_mode ?? null,
+                            completionTarget: item.completion_target ?? null,
                           })
                           return (
                             <button
@@ -180,6 +273,60 @@ export function ProjectSidebar({
           </div>
         )}
       </section>
+
+      {intakeSections.pending.length > 0 && (
+        <section className="keel-side-section">
+          <div className="keel-side-label">
+            <span>待接单队列</span>
+            <span className="tabular">{intakeSections.pending.length} 项</span>
+          </div>
+          <div className="keel-intake-list">
+            {intakeSections.pending.map((item) => {
+              const blockers = item.blocker_numbers ?? []
+              const explain =
+                item.status === 'queued_capacity'
+                  ? typeof item.active_count === 'number' &&
+                    typeof item.concurrency_limit === 'number'
+                    ? `并发已满 ${item.active_count}/${item.concurrency_limit}，空出槽位后自动接单`
+                    : item.reason
+                  : blockers.length > 0
+                    ? `等待前置 ${blockers.map((n) => `#${n}`).join('、')} 关闭后自动接单`
+                    : item.reason
+              return (
+                <div key={`${item.status}:${item.issue_number}`} className="keel-intake-card">
+                  <div className="keel-intake-title">
+                    <strong className="keel-issue-ref">#{item.issue_number}</strong>
+                    <span>{item.issue_title}</span>
+                  </div>
+                  <div className="keel-intake-reason">{explain}</div>
+                </div>
+              )
+            })}
+          </div>
+        </section>
+      )}
+
+      {intakeSections.filtered.length > 0 && (
+        <section className="keel-side-section">
+          <details>
+            <summary className="keel-side-label" style={{ cursor: 'pointer' }}>
+              <span>已过滤不接单</span>
+              <span className="tabular">{intakeSections.filtered.length} 项</span>
+            </summary>
+            <div className="keel-intake-list" style={{ marginTop: 6 }}>
+              {intakeSections.filtered.map((item) => (
+                <div key={`filtered:${item.issue_number}`} className="keel-intake-card">
+                  <div className="keel-intake-title">
+                    <strong className="keel-issue-ref">#{item.issue_number}</strong>
+                    <span>{item.issue_title}</span>
+                  </div>
+                  <div className="keel-intake-reason">{item.reason}</div>
+                </div>
+              ))}
+            </div>
+          </details>
+        </section>
+      )}
 
       {relations.length > 0 && (
         <section className="keel-side-section">

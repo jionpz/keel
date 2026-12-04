@@ -1525,6 +1525,240 @@ describe('managed workflow runtime', () => {
     expect(resumed.at(-1)?.status).toBe('DONE')
   })
 
+  it('rejects retryManagedWorkflow when paused workflow has an active unexpired lease', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1))
+    await tickUntil(seeded.workflowId, happyWorker(), (result) => result.action === 'materialized')
+    const node = await nodeRow(seeded.workflowId, 'ticket-1')
+    await asOwner(async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='PAUSED' WHERE id=$1`, [
+        node.ticket_task_id,
+      ])
+      await c.query(`UPDATE managed_workflow_node SET status='FAILED' WHERE id=$1`, [node.id])
+      await c.query(
+        `UPDATE managed_workflow
+         SET status='PAUSED', lease_token=$2, lease_until=now() + interval '10 minutes'
+         WHERE id=$1`,
+        [seeded.workflowId, randomUUID()],
+      )
+    })
+
+    const blocked = await retryManagedWorkflow(seeded.workflowId, 'ticket-1')
+    expect(blocked).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+  })
+
+  it('partial workflow retry resets only retryable FAILED nodes and blocks when all FAILED nodes are unretryable', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('M', 2))
+    await tickUntil(seeded.workflowId, happyWorker(), (result) => result.action === 'materialized')
+    await tickUntil(seeded.workflowId, happyWorker(), (result) => result.action === 'ticketed')
+    // 让 ticket-1 完成 archive 使 ticket-2 也 materialized
+    const wt1 = join(seeded.worktreeRoot, `${seeded.workflowId.slice(0, 8)}-ticket-1`)
+    expect(wt1).toBeTruthy()
+    await tickUntil(seeded.workflowId, happyWorker(), (r) => r.action === 'materialized').catch(
+      () => undefined,
+    )
+
+    // 直接构造两个同版本 FAILED 节点验证局部重试与全不可重试分支
+    const nodes = await asRole('keel_control', (c) =>
+      c.query<{ id: string; node_key: string; ticket_task_id: string | null }>(
+        `SELECT id, node_key, ticket_task_id FROM managed_workflow_node WHERE workflow_id=$1 ORDER BY node_key ASC`,
+        [seeded.workflowId],
+      ),
+    )
+    const first = nodes.rows[0]
+    const second = nodes.rows[1]
+    if (!first?.ticket_task_id || !second) throw new Error('缺少测试节点')
+
+    const secondTaskId = randomUUID()
+    const pkgRow = await asRole('keel_control', (c) =>
+      c.query<{ package_digest: string; baseline_commit: string; repo_id: string }>(
+        `SELECT package_digest, baseline_commit, repo_id FROM managed_ticket_task WHERE id=$1`,
+        [first.ticket_task_id],
+      ),
+    )
+    const meta = pkgRow.rows[0]
+    if (!meta) throw new Error('缺少 meta')
+
+    await asOwner(async (c) => {
+      // first 保持 PAUSED（可重试），second 设为 ticket FAILED（不可就地重试）
+      await c.query(`UPDATE managed_ticket_task SET status='PAUSED' WHERE id=$1`, [
+        first.ticket_task_id,
+      ])
+      await c.query(
+        `INSERT INTO managed_ticket_task(
+           id, repo_id, package_digest, ticket_id, ticket_title, baseline_commit,
+           worktree_path, current_stage, status, completion_target, attempts, max_attempts
+         ) VALUES($1,$2,$3,'ticket-2-t','t2',$4,'/tmp/t2','execute','FAILED','branch_ready',1,10)`,
+        [secondTaskId, meta.repo_id, meta.package_digest, meta.baseline_commit],
+      )
+      await c.query(
+        `UPDATE managed_workflow_node SET status='FAILED', ticket_task_id=$2 WHERE id=$1`,
+        [second.id, secondTaskId],
+      )
+      await c.query(`UPDATE managed_workflow_node SET status='FAILED' WHERE id=$1`, [first.id])
+      await c.query(`UPDATE managed_workflow SET status='PAUSED' WHERE id=$1`, [seeded.workflowId])
+    })
+
+    // 整体重试：仅重置可重试的 ticket-1，跳过 FAILED ticket 的 ticket-2
+    const partial = await retryManagedWorkflow(seeded.workflowId)
+    expect(partial).toMatchObject({
+      ok: true,
+      value: { status: 'READY', retriedNodes: ['ticket-1'] },
+    })
+
+    // 再把 ticket-1 也改为不可重试的 FAILED，验证整体重试返回 CONFLICT
+    await asOwner(async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='FAILED' WHERE id=$1`, [
+        first.ticket_task_id,
+      ])
+      await c.query(`UPDATE managed_workflow_node SET status='FAILED' WHERE id=$1`, [first.id])
+      await c.query(`UPDATE managed_workflow SET status='PAUSED' WHERE id=$1`, [seeded.workflowId])
+    })
+    const rejected = await retryManagedWorkflow(seeded.workflowId)
+    expect(rejected).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+  })
+
+  it('answerCheckReobservation computes reobserve_deadline_at against real clock when no fixed clock is injected', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), { completionTarget: 'pr_ready' })
+    const at = new Date().toISOString()
+    const policy: DelegationPolicyVersion = {
+      schema_version: '1.0',
+      id: randomUUID(),
+      policy_id: 'fixture-delivery-clock',
+      version: 1,
+      project_id: seeded.repoId,
+      approved_by_owner: 'owner',
+      approved_at: at,
+      valid_from: at,
+      created_at: at,
+      rules: [
+        {
+          id: 'push-pr',
+          decision_kinds: ['approval'],
+          actions: ['push_and_pr'],
+          resource_selectors: ['*'],
+          environments: ['production'],
+          reversibility: 'reversible',
+          impact_limits: {
+            environments: ['production'],
+            reversibilities: ['reversible'],
+            max_affected_resources: 8,
+          },
+          budget_limits: {},
+          required_evidence: [],
+          required_checks: ['test'],
+          mode: 'delegated',
+        },
+      ],
+    }
+    expect(await recordDelegationPolicy(policy)).toMatchObject({ ok: true })
+    const stageWorker = workerWith(async (input) => {
+      const result = await happyWorker().run(input)
+      if (!result.ok) throw new Error(result.error.detail)
+      const output = { ...result.value.output } as Record<string, unknown>
+      delete output.requested_action
+      return output
+    })
+    await tickUntil(seeded.workflowId, stageWorker, (result) => result.status === 'WAITING_GATEWAY')
+    const node = await nodeRow(seeded.workflowId, 'ticket-1')
+    const worktree = join(seeded.worktreeRoot, `${seeded.workflowId.slice(0, 8)}-ticket-1`)
+    const headSha = await head(worktree)
+    const headBranch = await git(worktree, 'branch', '--show-current')
+    const prUrl = 'https://example.test/pull/99'
+    const action = await runActionGatewayOnce({
+      push: new GitCliPushGateway(),
+      pullRequests: {
+        async createPullRequest() {
+          return ok({ number: 99, url: prUrl, created: true })
+        },
+      },
+    })
+    expect(action).toMatchObject({ ok: true, value: { status: 'SUCCEEDED' } })
+    const [view] = await listCheckEvidence({ taskId: node.ticket_task_id })
+    if (view === undefined) throw new Error('fixture 缺少绑定 PR')
+
+    await runCheckGatewayOnce({
+      checks: {
+        async observeRequiredChecks(input) {
+          return ok({
+            ...input,
+            repo: 'acme/workflow',
+            prUrl,
+            prState: 'open',
+            headBranch,
+            baseBranch: 'main',
+            headSha,
+            checks: [
+              {
+                name: 'test',
+                source: 'check_run',
+                conclusion: 'failure',
+                externalId: 'failure',
+                detailsUrl: null,
+              },
+            ],
+          })
+        },
+      },
+    })
+
+    // 未注入固定时钟时，reobserve_deadline_at 应严格按真实当前时钟延后原窗口时长 (deadline_at - created_at)
+    const targetRow = (
+      await asRole('keel_control', (c) =>
+        c.query<{ created_at: Date; deadline_at: Date }>(
+          'SELECT created_at, deadline_at FROM managed_check_target WHERE id=$1',
+          [view.target.id],
+        ),
+      )
+    ).rows[0]
+    if (!targetRow) throw new Error('缺少 check target 行')
+    const windowMs = targetRow.deadline_at.getTime() - targetRow.created_at.getTime()
+    expect(windowMs).toBeGreaterThan(0)
+    const beforeMs = Date.now()
+    const requested = await requestCheckReobservation(
+      view.target.id,
+      new Date(beforeMs).toISOString(),
+    )
+    if (!requested.ok) throw new Error(requested.error.detail)
+    const answered = await answerCheckReobservation(
+      {
+        targetId: view.target.id,
+        requestId: requested.value.id,
+        revision: requested.value.revision,
+        optionId: 'option-1',
+      },
+      {
+        async getPullRequest(input) {
+          return ok({
+            number: input.number,
+            url: prUrl,
+            state: 'open',
+            merged: false,
+            mergedAt: null,
+            mergeSha: null,
+            closedAt: null,
+            headBranch,
+            baseBranch: 'main',
+            headSha,
+          })
+        },
+      },
+    )
+    if (!answered.ok) throw new Error(answered.error.detail)
+    expect(answered).toMatchObject({
+      ok: true,
+      value: { status: 'CHECKING', targetId: view.target.id },
+    })
+    const row = await asRole('keel_control', (c) =>
+      c.query<{ reobserve_deadline_at: Date }>(
+        'SELECT reobserve_deadline_at FROM managed_check_target WHERE id=$1',
+        [view.target.id],
+      ),
+    )
+    const reobserveMs = row.rows[0]?.reobserve_deadline_at.getTime() ?? 0
+    expect(reobserveMs).toBeGreaterThanOrEqual(beforeMs + windowMs - 5_000)
+    expect(reobserveMs).toBeLessThanOrEqual(Date.now() + windowMs + 5_000)
+  })
+
   it('reuses valid verify evidence for the same node binding and input', async () => {
     const plan = fixtureRoutePlan('S', 1)
     const seeded = await seedWorkflow(plan, { completionTarget: 'branch_ready' })

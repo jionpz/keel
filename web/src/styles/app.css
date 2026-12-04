@@ -17,6 +17,7 @@
   --keel-amber: #b45309;
   --keel-amber-wash: #fef3c7;
   --keel-amber-border: #fde68a;
+  --keel-amber-ink: #92400e;
   --keel-red: #b91c1c;
   --keel-red-wash: #fee2e2;
   --keel-red-border: #fecaca;
@@ -43,6 +44,7 @@
   --keel-amber: #fbbf24;
   --keel-amber-wash: rgba(251, 191, 36, 0.14);
   --keel-amber-border: rgba(251, 191, 36, 0.32);
+  --keel-amber-ink: #fcd34d;
   --keel-red: #f87171;
   --keel-red-wash: rgba(248, 113, 113, 0.14);
   --keel-red-border: rgba(248, 113, 113, 0.32);
@@ -323,6 +325,35 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: 0 0 auto;
+}
+
+.keel-needs-jump-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--keel-amber-border);
+  background: var(--keel-amber-wash);
+  color: var(--keel-amber-ink);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.keel-needs-jump-btn:hover {
+  filter: brightness(0.96);
+}
+
+.keel-needs-jump-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--keel-amber);
   flex: 0 0 auto;
 }
 
@@ -2560,6 +2591,75 @@ body {
     max-width: 112px;
     padding: 4px 5px;
   }
+}
+
+.keel-side-filters {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.keel-side-filter-btn {
+  border: 1px solid var(--keel-border);
+  background: transparent;
+  color: var(--keel-ink-3);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.keel-side-filter-btn:hover {
+  color: var(--keel-ink);
+  background: var(--keel-surface-subtle);
+}
+
+.keel-side-filter-btn.active {
+  border-color: var(--keel-emerald-border);
+  background: var(--keel-emerald-wash);
+  color: var(--keel-emerald-ink);
+  font-weight: 600;
+}
+
+.keel-intake-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.keel-intake-card {
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px dashed var(--keel-border);
+  background: var(--keel-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.keel-intake-title {
+  font-size: 12.5px;
+  color: var(--keel-ink);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.keel-intake-reason {
+  font-size: 11.5px;
+  color: var(--keel-ink-3);
+  line-height: 1.45;
+}
+
+.keel-control-sep {
+  display: inline-block;
+  width: 1px;
+  height: 14px;
+  margin: 0 4px;
+  background: var(--keel-border);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -388,9 +388,9 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
   {
     id: 'MT-016',
     from: 'PR_CHECKS_FAILED',
-    trigger: 'AutoReworkOrReobserve',
+    trigger: 'AutoRework',
     to: 'READY',
-    guardText: '返工预算内回 execute 修复，或人工批准重新观测',
+    guardText: '返工预算内回 execute 修复',
   },
   {
     id: 'MT-017',
@@ -489,6 +489,20 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     trigger: 'CancelTicket',
     to: 'CANCELLED',
     guardText: '人工 reject 关 PR 或工作流取消',
+  },
+  {
+    id: 'MT-031',
+    from: 'PR_CHECKS_FAILED',
+    trigger: 'ManualReobserve',
+    to: 'CHECKING',
+    guardText: '人工批准重新观测同一提交 required checks',
+  },
+  {
+    id: 'MT-032',
+    from: 'MERGED',
+    trigger: 'ArchiveMerged',
+    to: 'DONE',
+    guardText: 'completion_target=merged 节点归档收口',
   },
 ] as const
 

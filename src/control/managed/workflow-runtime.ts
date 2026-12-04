@@ -1495,7 +1495,23 @@ export async function retryManagedWorkflow(
       if (workflow === undefined) return err(makeError('NOT_FOUND', '找不到 managed workflow'))
       if (['DONE', 'FAILED', 'CANCELLED'].includes(workflow.status))
         return err(makeError('CONFLICT', `workflow 已终止：${workflow.status}`))
+      const nowMs = Date.now()
+      const hasActiveLease =
+        workflow.lease_token !== null &&
+        workflow.lease_until !== null &&
+        Date.parse(workflow.lease_until) > nowMs
+      if (workflow.status === 'RUNNING' || hasActiveLease) {
+        return err(makeError('CONFLICT', 'workflow 当前正由 worker 持有有效租约，请勿覆盖活动执行'))
+      }
       if (workflow.current_graph_version === 0) {
+        if (workflow.status !== 'PAUSED') {
+          return err(
+            makeError(
+              'CONFLICT',
+              `workflow 当前是 ${workflow.status}，只有 PAUSED 才能重置回 ROUTING`,
+            ),
+          )
+        }
         await c.query(
           `UPDATE managed_workflow SET status='ROUTING',last_error=NULL,
              lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
@@ -1506,6 +1522,9 @@ export async function retryManagedWorkflow(
           status: 'ROUTING',
         })
         return ok({ workflowId: workflow.id, status: 'ROUTING', retriedNodes: [] })
+      }
+      if (nodeKey === undefined && workflow.status !== 'PAUSED') {
+        return err(makeError('CONFLICT', `workflow 当前是 ${workflow.status}，无需整体重试`))
       }
       const nodes = await listWorkflowNodesInTx(c, workflow.id, workflow.current_graph_version)
       const candidates =
@@ -1520,45 +1539,52 @@ export async function retryManagedWorkflow(
           ),
         )
       const prepared: Array<{ node: ManagedWorkflowNode; ticket: ManagedTicketTask }> = []
+      let firstBlockedReason: string | null = null
       for (const node of candidates) {
-        if (node.status !== 'FAILED')
-          return err(makeError('CONFLICT', `节点 ${node.node_key} 当前是 ${node.status}`))
-        if (node.ticket_task_id === null)
-          return err(makeError('CONFLICT', `节点 ${node.node_key} 没有 ticket task`))
-        const ticketRow = await c.query<ManagedTicketTask>(
-          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
-          [node.ticket_task_id],
-        )
-        const ticket = ticketRow.rows[0]
-        if (ticket === undefined)
-          return err(makeError('NOT_FOUND', `找不到节点 ${node.node_key} 的 ticket task`))
-        const archiveOnly =
-          (workflow.completion_target === 'branch_ready' && ticket.status === 'DONE') ||
-          (workflow.completion_target === 'pr_ready' && ticket.status === 'PR_READY') ||
-          (workflow.completion_target === 'merged' && ticket.status === 'MERGED')
-        if (!archiveOnly && (await ticketHasBoundCheckTarget(ticket.id, c)))
-          return err(
-            makeError(
-              'CONFLICT',
-              `ticket ${ticket.ticket_id} 已绑定 PR，请使用检查对账或原因对应的恢复入口`,
-            ),
+        let blockReason: string | null = null
+        let foundTicket: ManagedTicketTask | undefined
+        if (node.status !== 'FAILED') {
+          blockReason = `节点 ${node.node_key} 当前是 ${node.status}`
+        } else if (node.ticket_task_id === null) {
+          blockReason = `节点 ${node.node_key} 尚未物化 ticket task`
+        } else {
+          const ticketRow = await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+            [node.ticket_task_id],
           )
-        if (!archiveOnly && !['READY', 'PAUSED', 'FAILED'].includes(ticket.status))
-          return err(
-            makeError(
-              'CONFLICT',
-              `ticket ${ticket.ticket_id} 当前是 ${ticket.status}，未达到完成目标且不在 READY/PAUSED/FAILED`,
-            ),
-          )
-        if (!archiveOnly && ticket.attempts >= ticket.max_attempts)
-          return err(
-            makeError('CONFLICT', `ticket ${ticket.ticket_id} 尝试预算已耗尽，需人工调整预算`),
-          )
-        prepared.push({ node, ticket })
+          foundTicket = ticketRow.rows[0]
+          if (foundTicket === undefined) {
+            return err(makeError('NOT_FOUND', `找不到节点 ${node.node_key} 的 ticket task`))
+          }
+          const archiveOnly =
+            (workflow.completion_target === 'branch_ready' && foundTicket.status === 'DONE') ||
+            (workflow.completion_target === 'pr_ready' && foundTicket.status === 'PR_READY') ||
+            (workflow.completion_target === 'merged' && foundTicket.status === 'MERGED')
+          if (!archiveOnly && (await ticketHasBoundCheckTarget(foundTicket.id, c))) {
+            blockReason = `ticket ${foundTicket.ticket_id} 已绑定 PR，请使用检查对账或原因对应的恢复入口`
+          } else if (!archiveOnly && !['READY', 'PAUSED'].includes(foundTicket.status)) {
+            blockReason = `ticket ${foundTicket.ticket_id} 当前是 ${foundTicket.status}，无法就地重试`
+          } else if (!archiveOnly && foundTicket.attempts >= foundTicket.max_attempts) {
+            blockReason = `ticket ${foundTicket.ticket_id} 尝试预算已耗尽，需人工调整预算`
+          }
+        }
+        if (blockReason !== null) {
+          if (nodeKey !== undefined) {
+            return err(makeError('CONFLICT', blockReason))
+          }
+          firstBlockedReason ??= blockReason
+          continue
+        }
+        if (foundTicket !== undefined) {
+          prepared.push({ node, ticket: foundTicket })
+        }
+      }
+      if (prepared.length === 0) {
+        return err(makeError('CONFLICT', firstBlockedReason ?? '没有可重试的 FAILED 节点'))
       }
       const retried: string[] = []
       for (const { node, ticket } of prepared) {
-        if (ticket.status === 'PAUSED' || ticket.status === 'FAILED')
+        if (ticket.status === 'PAUSED')
           await c.query(
             `UPDATE managed_ticket_task SET status='READY',last_error=NULL,
                lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
@@ -1580,7 +1606,10 @@ export async function retryManagedWorkflow(
       }
       await c.query(
         `UPDATE managed_workflow SET status='READY',last_error=NULL,
-           lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
+           lease_token=CASE WHEN status='PAUSED' THEN NULL ELSE lease_token END,
+           lease_until=CASE WHEN status='PAUSED' THEN NULL ELSE lease_until END,
+           updated_at=now()
+         WHERE id=$1`,
         [workflow.id],
       )
       await workflowEvent(c, workflow.id, 'ManagedWorkflowRetryRequested', {

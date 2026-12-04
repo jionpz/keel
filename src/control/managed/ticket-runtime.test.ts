@@ -19,12 +19,14 @@ import {
   MANAGED_STAGE_TIMEOUT_MS,
   managedExecutionLeaseSeconds,
 } from '../../shared/managed-limits.js'
+import { enqueueActionIntent } from './action-store.js'
 import {
   answerManagedTicketDecision,
+  overrideManagedTicketDecision,
   recordDelegationPolicy,
   recordProjectDecision,
 } from './decision-store.js'
-import { pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
+import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import {
   createManagedTicketTask,
   getManagedTicket,
@@ -358,7 +360,7 @@ describe('managed ticket runtime', () => {
   })
 
   it('人工暂停撤回正在运行的 worker，迟到结果不改变暂停态和证据', async () => {
-    const { taskId } = await seed()
+    const { taskId, repoId } = await seed()
     let started: (() => void) | undefined
     const ready = new Promise<void>((resolve) => {
       started = resolve
@@ -393,6 +395,113 @@ describe('managed ticket runtime', () => {
         error: 'HUMAN_OVERRODE_ACTIVE_STAGE',
       },
     ])
+
+    // 已远端合并（MERGED）的 ticket 不再允许人工 pause / cancel / override，且控制代次与待执行 permit 保持原样
+    const [decisionId, policyRowId, permitId] = [randomUUID(), randomUUID(), randomUUID()]
+    const now = new Date().toISOString()
+    const intent = await asRole('keel_control', (c) =>
+      enqueueActionIntent(c, {
+        task_id: taskId,
+        project_id: repoId,
+        repo_id: repoId,
+        remote_url: 'https://github.com/jionpz/keel.git',
+        base_branch: 'main',
+        head_branch: 'ai/ticket-test',
+        head_sha: 'a'.repeat(40),
+        diff_digest: 'b'.repeat(64),
+        environment: 'local',
+        reversibility: 'reversible',
+        affected_resources: ['README.md'],
+        pr_title: 'merged guard fixture',
+        pr_body: 'merged guard fixture',
+        created_at: now,
+      }),
+    )
+    await asOwner(async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='MERGED' WHERE id=$1`, [taskId])
+      await c.query(
+        `INSERT INTO managed_delegation_policy(
+           id,policy_id,version,project_id,approved_by_owner,approved_at,valid_from,rules,created_at
+         ) VALUES($1,'default',1,$2,'owner',$3,$3,'[{"id":"r1"}]'::jsonb,$3)`,
+        [policyRowId, repoId, now],
+      )
+      await c.query(
+        `INSERT INTO managed_decision_request(
+           id,revision,idempotency_key,project_id,repo_id,managed_ticket_task_id,
+           decision_key,kind,question,options,impact,action_category,status,input_digest,created_at,updated_at
+         ) VALUES($1,1,$2,$3,$3,$4,'k','approval','q','[{"id":"opt-1","label":"yes"},{"id":"opt-2","label":"no"}]'::jsonb,'{}'::jsonb,'ticket_stage','RESOLVED',$5,$6,$6)`,
+        [decisionId, `dec:${decisionId}`, repoId, taskId, 'd'.repeat(64), now],
+      )
+      await c.query(
+        `INSERT INTO managed_execution_permit(
+           id,action_intent_id,project_id,repo_id,action,authorization_kind,authorization_id,
+           authorization_version,authorization_rule_id,authorization_digest,expected_sha,
+           diff_digest,target_digest,environment,idempotency_key,issued_at,expires_at,status,created_at
+         ) VALUES($1,$2,$3,$3,'push_and_pr','delegation_policy',$4,1,'r1',$5,$6,$7,$8,'local',$9,$10,'2099-01-01T00:00:00Z','VALID',$10)`,
+        [
+          permitId,
+          intent.intentId,
+          repoId,
+          policyRowId,
+          'e'.repeat(64),
+          'a'.repeat(40),
+          'b'.repeat(64),
+          'f'.repeat(64),
+          `perm:${permitId}`,
+          now,
+        ],
+      )
+    })
+    expect(await pauseManagedTicket(taskId, 'too late', now)).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+    expect(await cancelManagedTicket(taskId, 'too late', now)).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+    expect(
+      await overrideManagedTicketDecision(decisionId, 1, 'opt-1', 'too late', now),
+    ).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+    const guarded = await asRole('keel_control', async (c) => ({
+      task: (
+        await c.query<{ status: string; control_generation: string }>(
+          'SELECT status,control_generation::text FROM managed_ticket_task WHERE id=$1',
+          [taskId],
+        )
+      ).rows[0],
+      outbox: (
+        await c.query<{ status: string }>(
+          'SELECT status FROM managed_action_outbox WHERE action_intent_id=$1',
+          [intent.intentId],
+        )
+      ).rows[0],
+      permit: (
+        await c.query<{ status: string }>(
+          'SELECT status FROM managed_execution_permit WHERE id=$1',
+          [permitId],
+        )
+      ).rows[0],
+    }))
+    expect(guarded).toEqual({
+      task: { status: 'MERGED', control_generation: '1' },
+      outbox: { status: 'PENDING' },
+      permit: { status: 'VALID' },
+    })
+    // DB 触发器兜底拒绝 MERGED 回退，但允许 MERGED -> DONE 归档收敛
+    await expect(
+      asRole('keel_control', (c) =>
+        c.query(`UPDATE managed_ticket_task SET status='PAUSED' WHERE id=$1`, [taskId]),
+      ),
+    ).rejects.toThrow(/merged/i)
+    await expect(
+      asRole('keel_control', (c) =>
+        c.query(`UPDATE managed_ticket_task SET status='DONE' WHERE id=$1`, [taskId]),
+      ),
+    ).resolves.toBeDefined()
   })
   it('旧请求已解决到 revision 2 后，新请求仍精确绑定并领取自身 revision 1', async () => {
     const { taskId } = await seed()

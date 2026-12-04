@@ -20,6 +20,8 @@ import { TopBar } from './components/TopBar.js'
 import { WorkflowView } from './components/WorkflowView.js'
 import type {
   ConsoleMeta,
+  RepoQueueIntakeItem,
+  RepoQueueStatusResponse,
   RepoRecord,
   StatsResponse,
   TicketDetailResponse,
@@ -65,6 +67,76 @@ type LoadedWorkspaceDetail =
 interface LoadedWorkflowGraphDetail {
   readonly workflowId: string
   readonly data: WorkflowDetailResponse
+}
+
+function normalizeQueueIntakeList(raw: unknown): RepoQueueIntakeItem[] {
+  if (!Array.isArray(raw)) return []
+  const items: RepoQueueIntakeItem[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue
+    const rec = entry as Record<string, unknown>
+    const issueNum =
+      typeof rec.issue_number === 'number' ? rec.issue_number : Number(rec.issue_number)
+    if (!Number.isFinite(issueNum)) continue
+    const status =
+      rec.status === 'queued_capacity' ||
+      rec.status === 'blocked_dependency' ||
+      rec.status === 'filtered_out'
+        ? rec.status
+        : 'filtered_out'
+    items.push({
+      issue_number: issueNum,
+      issue_title: typeof rec.issue_title === 'string' ? rec.issue_title : '',
+      status,
+      reason: typeof rec.reason === 'string' ? rec.reason : '',
+      blocker_numbers: Array.isArray(rec.blocker_numbers)
+        ? rec.blocker_numbers.filter(
+            (n): n is number => typeof n === 'number' && Number.isFinite(n),
+          )
+        : [],
+      active_count:
+        typeof rec.active_count === 'number' && Number.isFinite(rec.active_count)
+          ? rec.active_count
+          : null,
+      concurrency_limit:
+        typeof rec.concurrency_limit === 'number' && Number.isFinite(rec.concurrency_limit)
+          ? rec.concurrency_limit
+          : null,
+      comment_id:
+        typeof rec.comment_id === 'number' && Number.isFinite(rec.comment_id)
+          ? rec.comment_id
+          : null,
+      first_seen_at: typeof rec.first_seen_at === 'string' ? rec.first_seen_at : '',
+      updated_at: typeof rec.updated_at === 'string' ? rec.updated_at : '',
+    })
+  }
+  return items
+}
+
+function normalizeQueueStatusResponse(raw: unknown): RepoQueueStatusResponse | null {
+  if (!raw || typeof raw !== 'object') return null
+  const rec = raw as Record<string, unknown>
+  if (!Array.isArray(rec.queued_capacity)) return null
+  const queued = normalizeQueueIntakeList(rec.queued_capacity)
+  const blocked = normalizeQueueIntakeList(rec.blocked_dependency)
+  const filtered = normalizeQueueIntakeList(rec.filtered_out)
+  const rawCounts =
+    rec.counts && typeof rec.counts === 'object' ? (rec.counts as Record<string, unknown>) : {}
+  const numOr = (val: unknown, fallback: number) =>
+    typeof val === 'number' && Number.isFinite(val) ? val : fallback
+  return {
+    ...(typeof rec.ok === 'boolean' ? { ok: rec.ok } : {}),
+    counts: {
+      running: numOr(rawCounts.running, 0),
+      waiting_human: numOr(rawCounts.waiting_human, 0),
+      queued_capacity: numOr(rawCounts.queued_capacity, queued.length),
+      blocked_dependency: numOr(rawCounts.blocked_dependency, blocked.length),
+      filtered_out: numOr(rawCounts.filtered_out, filtered.length),
+    },
+    queued_capacity: queued,
+    blocked_dependency: blocked,
+    filtered_out: filtered,
+  }
 }
 
 const DEFAULT_PANE_WIDTHS: PaneWidths = { left: 264, right: 364 }
@@ -194,6 +266,10 @@ export function App() {
   } | null>(null)
   const [focusRequest, setFocusRequest] = useState<TimelineFocusRequest | null>(null)
   const [recordsComplete, setRecordsComplete] = useState(false)
+  const [queueStatus, setQueueStatus] = useState<{
+    repoId: string
+    data: RepoQueueStatusResponse
+  } | null>(null)
 
   const [paneWidths, setPaneWidths] = useState<PaneWidths>(readStoredPaneWidths)
   const [paneBounds, setPaneBounds] = useState(() => getPaneWidthBounds())
@@ -220,6 +296,9 @@ export function App() {
   const inFlightGraphIdsRef = useRef<Set<string>>(new Set())
   const graphSeqByIdRef = useRef<Map<string, number>>(new Map())
   const activeItemKeyRef = useRef<string | null>(null)
+  const activeRepoIdRef = useRef<string | null>(null)
+  const inFlightQueueReposRef = useRef<Set<string>>(new Set())
+  const queueSeqByRepoRef = useRef<Map<string, number>>(new Map())
   const selectedWorkflowIdRef = useRef<string | null>(selectedWorkflowId)
   selectedWorkflowIdRef.current = selectedWorkflowId
   const lastItemByRepoRef = useRef<Map<string, string>>(new Map())
@@ -583,6 +662,36 @@ export function App() {
     }
   }, [])
 
+  const activeRepoId = activeProject?.repoId ?? null
+  activeRepoIdRef.current = activeRepoId
+
+  const loadRepoQueueStatus = useCallback(async (repoId: string | null, silent = false) => {
+    if (!repoId) {
+      setQueueStatus(null)
+      return
+    }
+    if (silent && inFlightQueueReposRef.current.has(repoId)) return
+    const nextSeq = (queueSeqByRepoRef.current.get(repoId) ?? 0) + 1
+    queueSeqByRepoRef.current.set(repoId, nextSeq)
+    inFlightQueueReposRef.current.add(repoId)
+    try {
+      const raw = await fetchJSON<unknown>(`/api/repos/${encodeURIComponent(repoId)}/queue-status`)
+      if (activeRepoIdRef.current !== repoId || queueSeqByRepoRef.current.get(repoId) !== nextSeq) {
+        return
+      }
+      const data = normalizeQueueStatusResponse(raw)
+      if (data) {
+        setQueueStatus({ repoId, data })
+      }
+    } catch {
+      // 队列可见性属于补充信息；接口不可用时静默降级，不打断工作台主流程
+    } finally {
+      if (queueSeqByRepoRef.current.get(repoId) === nextSeq) {
+        inFlightQueueReposRef.current.delete(repoId)
+      }
+    }
+  }, [])
+
   // 初始加载 meta 与工作项
   useEffect(() => {
     void fetchJSON<ConsoleMeta>('/api/meta')
@@ -598,6 +707,11 @@ export function App() {
     const target = activeItemKey ? (activeItemByKeyRef.current.get(activeItemKey) ?? null) : null
     void loadActiveDetail(target, false)
   }, [viewMode, activeItemKey, loadActiveDetail])
+
+  useEffect(() => {
+    if (viewMode !== 'workspace') return
+    void loadRepoQueueStatus(activeRepoId, false)
+  }, [viewMode, activeRepoId, loadRepoQueueStatus])
 
   useEffect(() => {
     if (viewMode !== 'overview') return
@@ -621,8 +735,9 @@ export function App() {
     const timer = window.setInterval(() => {
       if (document.hidden) return
       void loadRecords(true)
-      if (viewMode === 'workspace' && activeItemRef.current) {
-        void loadActiveDetail(activeItemRef.current, true)
+      if (viewMode === 'workspace') {
+        if (activeItemRef.current) void loadActiveDetail(activeItemRef.current, true)
+        if (activeRepoIdRef.current) void loadRepoQueueStatus(activeRepoIdRef.current, true)
       } else if (viewMode === 'overview') {
         void loadStats()
       } else if (viewMode === 'workflow' && selectedWorkflowId) {
@@ -636,6 +751,7 @@ export function App() {
     selectedWorkflowId,
     loadRecords,
     loadActiveDetail,
+    loadRepoQueueStatus,
     loadStats,
     loadWorkflowGraphDetail,
   ])
@@ -702,16 +818,28 @@ export function App() {
     [items, handleSelectItem],
   )
 
+  const handleJumpNextNeedsHuman = useCallback(() => {
+    const waitingItems = items.filter(recordNeedsHuman)
+    if (waitingItems.length === 0) return
+    const currId = activeItemRef.current?.id
+    const idx = currId ? waitingItems.findIndex((item) => item.id === currId) : -1
+    const next = waitingItems[(idx + 1) % waitingItems.length]
+    if (next) handleSelectItem(next)
+  }, [items, handleSelectItem])
+
   const handleManualRefresh = useCallback(() => {
     void loadRecords(false)
-    if (viewMode === 'workspace') void loadActiveDetail(activeItemRef.current, false)
-    else if (viewMode === 'overview') void loadStats()
+    if (viewMode === 'workspace') {
+      void loadActiveDetail(activeItemRef.current, false)
+      void loadRepoQueueStatus(activeRepoIdRef.current, false)
+    } else if (viewMode === 'overview') void loadStats()
     else if (viewMode === 'workflow') void loadWorkflowGraphDetail(selectedWorkflowId, false)
   }, [
     viewMode,
     selectedWorkflowId,
     loadRecords,
     loadActiveDetail,
+    loadRepoQueueStatus,
     loadStats,
     loadWorkflowGraphDetail,
   ])
@@ -905,6 +1033,7 @@ export function App() {
           isDark={isDark}
           onToggleTheme={handleToggleTheme}
           onLogout={() => void handleLogout()}
+          onJumpNextNeedsHuman={handleJumpNextNeedsHuman}
         />
 
         {showTopProgress && <div className="keel-top-progress" aria-hidden="true" />}
@@ -935,6 +1064,10 @@ export function App() {
             error={workflowsError || activeWorkflowGraphError}
             onSelectWorkflow={(id) => setSelectedWorkflowId(id)}
             onOpenTicket={(tid) => handleJumpToTaskId(tid)}
+            onActionSuccess={(wfId) => {
+              void loadRecords(false)
+              void loadWorkflowGraphDetail(wfId, false)
+            }}
           />
         )}
 
@@ -952,6 +1085,11 @@ export function App() {
               meta={meta}
               relations={detailModel?.relations ?? []}
               prs={detailModel?.prs ?? []}
+              queueStatus={
+                queueStatus && activeRepoId && queueStatus.repoId === activeRepoId
+                  ? queueStatus.data
+                  : null
+              }
               onSelectItem={handleSelectItem}
               onJumpToTaskId={handleJumpToTaskId}
             />
@@ -1047,7 +1185,7 @@ export function App() {
                 />
 
                 <RightInspector
-                  key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}:${detailModel.inspector.gate?.kind ?? ''}`}
+                  key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}`}
                   itemId={matchedLoadedDetail.targetId}
                   model={detailModel}
                   onFocusTimelineEvent={handleFocusTimelineEvent}

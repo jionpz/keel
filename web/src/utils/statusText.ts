@@ -2,19 +2,19 @@ import type { ConsoleMeta } from '../types.js'
 
 const MANAGED_STATUS_LABELS: Readonly<Record<string, string>> = {
   ROUTING: '规划中',
-  PENDING: '等待依赖',
-  READY: '排队等待',
+  PENDING: '等待前置',
+  READY: '排队就绪',
   RUNNING: '进行中',
   WAITING_HUMAN: '待你处理',
-  WAITING_GATEWAY: '等待网关',
+  WAITING_GATEWAY: '推送交付中',
   PAUSED: '已暂停',
-  PR_OPENED: '进行中',
-  CHECKING: '进行中',
+  PR_OPENED: 'PR 已创建',
+  CHECKING: 'CI 检查中',
   PR_READY: '已完成',
-  PR_CHECKS_FAILED: '已失败',
-  MERGING: '合并中',
-  MERGED: '已完成',
-  ARCHIVED: '已归档',
+  PR_CHECKS_FAILED: 'CI 未通过',
+  MERGING: '正在合并',
+  MERGED: '已合并',
+  ARCHIVED: '已完成',
   DONE: '已完成',
   FAILED: '已失败',
   CANCELLED: '已取消',
@@ -25,9 +25,16 @@ const MANAGED_STATUS_LABELS: Readonly<Record<string, string>> = {
  * 主界面只展示统一的人话状态；原始状态码只允许出现在「技术详情」。
  * 已知状态优先本地词表，未知状态才回退 meta 文案，最后给中性占位，避免泄漏内部代码。
  */
-export function humanStatusLabel(status: string, meta?: ConsoleMeta | null): string {
+export function humanStatusLabel(
+  status: string,
+  meta?: ConsoleMeta | null,
+  opts?: { readonly completionTarget?: string | null | undefined },
+): string {
   const key = status.trim()
   if (!key) return '状态未知'
+  if (key === 'PR_READY' && opts?.completionTarget === 'merged') {
+    return '待自动合并'
+  }
   return MANAGED_STATUS_LABELS[key] ?? meta?.managedStatusLabels?.[key] ?? '状态未知'
 }
 
@@ -40,11 +47,15 @@ export function statusToneOf(
     readonly needsHuman?: boolean
     readonly decisionStatus?: string | null
     readonly controlMode?: string | null
+    readonly completionTarget?: string | null | undefined
   },
 ): StatusTone {
   const key = status.trim()
   if (key === 'FAILED' || key === 'PR_CHECKS_FAILED' || key === 'CANCELLED') {
     return 'failed'
+  }
+  if (key === 'PR_READY' && opts?.completionTarget === 'merged') {
+    return 'running'
   }
   if (
     key === 'DONE' ||
@@ -64,10 +75,17 @@ export function statusToneOf(
   if (key === 'WAITING_HUMAN') {
     return 'waiting'
   }
-  if (key === 'PENDING' || key === 'READY' || key === 'WAITING_GATEWAY') {
+  if (key === 'PENDING' || key === 'READY') {
     return 'neutral'
   }
-  if (key === 'RUNNING' || key === 'CHECKING' || key === 'PR_OPENED' || key === 'ROUTING') {
+  if (
+    key === 'RUNNING' ||
+    key === 'CHECKING' ||
+    key === 'PR_OPENED' ||
+    key === 'ROUTING' ||
+    key === 'WAITING_GATEWAY' ||
+    key === 'MERGING'
+  ) {
     return 'running'
   }
   return 'neutral'
