@@ -393,6 +393,15 @@ describe('managed ticket runtime', () => {
         error: 'HUMAN_OVERRODE_ACTIVE_STAGE',
       },
     ])
+
+    // 已远端合并（MERGED）的 ticket 不再允许人工 pause
+    await asOwner((c) =>
+      c.query(`UPDATE managed_ticket_task SET status='MERGED' WHERE id=$1`, [taskId]),
+    )
+    expect(await pauseManagedTicket(taskId, 'too late', new Date().toISOString())).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
   })
   it('旧请求已解决到 revision 2 后，新请求仍精确绑定并领取自身 revision 1', async () => {
     const { taskId } = await seed()

@@ -11,6 +11,7 @@
  */
 
 import { existsSync, rmSync } from 'node:fs'
+import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { type OwnerInfo, readOwner } from '../fact/file-lock.js'
 import { resolveKeelHome } from '../fact/project-root.js'
@@ -75,7 +76,25 @@ function describeHolder(owner: OwnerInfo | undefined): string {
   ].join(' ')
 }
 
-export function unlockMain(argv: readonly string[]): void {
+export interface UnlockMainDeps {
+  readonly root?: string
+  readonly hostname?: () => string
+  readonly isPidAlive?: (pid: number) => boolean | undefined
+}
+
+function defaultIsPidAlive(pid: number): boolean | undefined {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    const code = typeof e === 'object' && e !== null && 'code' in e ? String(e.code) : ''
+    if (code === 'ESRCH') return false
+    if (code === 'EPERM') return true
+    return undefined
+  }
+}
+
+export function unlockMain(argv: readonly string[], deps: UnlockMainDeps = {}): void {
   const unknown = argv.filter((a) => a.startsWith('-') && a !== '--force')
   if (unknown.length > 0) {
     console.error(`未知选项: ${unknown.join(' ')}`)
@@ -91,7 +110,10 @@ export function unlockMain(argv: readonly string[]): void {
     return
   }
 
-  const result = unlockRepo(repoId, { force: argv.includes('--force') })
+  const result = unlockRepo(repoId, {
+    ...(deps.root === undefined ? {} : { root: deps.root }),
+    force: argv.includes('--force'),
+  })
   switch (result.status) {
     case 'invalid':
       console.error(result.reason)
@@ -100,12 +122,29 @@ export function unlockMain(argv: readonly string[]): void {
     case 'absent':
       console.log(`无锁：${result.lock}`)
       return
-    case 'held':
+    case 'held': {
       console.error(`锁被持有：${result.lock}`)
       console.error(`持有者：${describeHolder(result.holder)}`)
-      console.error('确认该进程已不在运行后，再用 --force 删除；未确认时不要破锁。')
+      const pid = result.holder?.pid
+      const holderHost = result.holder?.host
+      const localHost = (deps.hostname ?? hostname)()
+      if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0 && holderHost === localHost) {
+        const alive = (deps.isPidAlive ?? defaultIsPidAlive)(pid)
+        if (alive === false) {
+          console.error(
+            `本机原持有进程（pid=${pid}）已退出，可执行 keel unlock ${repoId} --force 安全清理残留锁。`,
+          )
+        } else if (alive === true) {
+          console.error(`⚠ 本机进程（pid=${pid}）仍在运行中，请勿加 --force 强行破锁！`)
+        } else {
+          console.error('确认该进程已不在运行后，再用 --force 删除；未确认时不要破锁。')
+        }
+      } else {
+        console.error('确认该进程已不在运行后，再用 --force 删除；未确认时不要破锁。')
+      }
       process.exitCode = 1
       return
+    }
     case 'unlocked':
       console.log(`已删除锁：${result.lock}`)
       if (result.holder !== undefined) console.log(`原持有者：${describeHolder(result.holder)}`)

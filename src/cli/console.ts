@@ -22,8 +22,14 @@ import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { queryRepoQueueStatusWithQuery } from '../control/intake-visibility.js'
 import { handleAutomationApiRequest } from '../control/managed/automation-api.js'
+import { reconcileManagedPullRequest } from '../control/managed/check-reconcile.js'
+import {
+  answerCheckReobservation,
+  requestCheckReobservation,
+} from '../control/managed/check-recovery.js'
 import {
   answerManagedTicketDecision,
+  CHECK_REOBSERVATION_CATEGORY,
   overrideManagedTicketDecision,
 } from '../control/managed/decision-store.js'
 import {
@@ -44,6 +50,7 @@ import {
   pauseManagedTicket,
   resumeManagedTicket,
 } from '../control/managed/ticket-control.js'
+import { retryManagedWorkflow } from '../control/managed/workflow-runtime.js'
 import { asRole, closePool, connectionString } from '../fact/db.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
 import { type AuthOptions, ConsoleAuth, resolveConsoleAuth } from './console-auth.js'
@@ -64,6 +71,7 @@ const URL_BASE = 'http://127.0.0.1'
 /** 列表与详情共用节点读模型；ticket 与决策进展不必等待 workflow 再次同步。 */
 const WORKFLOW_NODE_SELECT = `
   SELECT n.*, t.status AS ticket_status, t.current_stage,
+         t.completion_target AS ticket_completion_target,
          t.last_error AS ticket_error, d.status AS decision_status,
          d.question AS decision_question,
          COALESCE(s.run_count, 0)::int AS run_count,
@@ -102,31 +110,31 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  * 定义，这里不新增语义，只给每个机器码配一个可读标签。UI 通过 `/api/meta` 消费。
  */
 const MANAGED_STATUS_LABELS: Record<string, string> = {
-  ROUTING: '路由规划中',
-  PENDING: '等待依赖',
-  READY: '就绪排队',
+  ROUTING: '规划中',
+  PENDING: '等待前置',
+  READY: '排队就绪',
   RUNNING: '执行中',
-  WAITING_HUMAN: '等待人工',
-  WAITING_GATEWAY: '等待网关',
+  WAITING_HUMAN: '待你处理',
+  WAITING_GATEWAY: '推送交付中',
   PAUSED: '已暂停',
   PR_OPENED: 'PR 已创建',
   CHECKING: 'CI 检查中',
-  PR_READY: '检查通过',
-  PR_CHECKS_FAILED: 'CI 检查失败',
+  PR_READY: '检查已通过',
+  PR_CHECKS_FAILED: 'CI 未通过',
   MERGING: '正在合并',
   MERGED: '已合并',
-  ARCHIVED: '已归档',
+  ARCHIVED: '已完成',
   DONE: '已完成',
   FAILED: '已失败',
   CANCELLED: '已取消',
 }
 
 const MANAGED_STAGE_LABELS: Record<string, string> = {
-  execute: '开发执行',
-  verify: '质量验证',
-  review: '代码评审',
-  land: '交付合并',
-  archive: '归档收口',
+  execute: '开发',
+  verify: '验证',
+  review: '评审',
+  land: '交付',
+  archive: '归档',
 }
 
 const MANAGED_EVENT_LABELS: Record<string, string> = {
@@ -256,6 +264,9 @@ export interface ConsoleActions {
       readonly reason?: string
     },
   ): Promise<ActionReply>
+  reconcilePr?(ticketTaskId: string): Promise<ActionReply>
+  reobserveChecks?(ticketTaskId: string): Promise<ActionReply>
+  workflowRetry?(workflowId: string, nodeKey?: string): Promise<ActionReply>
 }
 
 export interface ConsoleDeps {
@@ -288,11 +299,42 @@ const ACTION_STATUS: Record<string, number> = {
   CAPABILITY_UNSUPPORTED: 400,
 }
 
+const CHECK_TARGET_RESOURCE_RE =
+  /^check-target:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
+
+async function resolveTicketCheckTargetId(
+  ticketTaskId: string,
+  impact?: unknown,
+): Promise<string | undefined> {
+  if (typeof impact === 'object' && impact !== null && !Array.isArray(impact)) {
+    const resources = (impact as { affected_resources?: unknown }).affected_resources
+    if (Array.isArray(resources)) {
+      for (const entry of resources) {
+        if (typeof entry !== 'string') continue
+        const match = CHECK_TARGET_RESOURCE_RE.exec(entry.trim())
+        if (match?.[1]) return match[1]
+      }
+    }
+  }
+  const latest = await asRole('keel_control', (c) =>
+    c.query<{ id: string }>(
+      'SELECT id FROM managed_check_target WHERE task_id=$1 ORDER BY updated_at DESC LIMIT 1',
+      [ticketTaskId],
+    ),
+  )
+  return latest.rows[0]?.id
+}
+
 const defaultActions: ConsoleActions = {
   async ticketDecision(ticketTaskId, requestId, revision, optionId, mode, reason) {
     const ownerCheck = await asRole('keel_control', async (c) =>
-      c.query<{ managed_ticket_task_id: string | null }>(
-        'SELECT managed_ticket_task_id FROM managed_decision_request WHERE id=$1 AND revision=$2',
+      c.query<{
+        managed_ticket_task_id: string | null
+        action_category: string
+        impact: unknown
+      }>(
+        `SELECT managed_ticket_task_id, action_category, impact
+         FROM managed_decision_request WHERE id=$1 AND revision=$2`,
         [requestId, revision],
       ),
     )
@@ -310,6 +352,49 @@ const defaultActions: ConsoleActions = {
       }
     }
     const now = new Date().toISOString()
+    if (mode === 'answer' && row.action_category === CHECK_REOBSERVATION_CATEGORY) {
+      if (optionId !== 'option-1' && optionId !== 'option-2') {
+        return {
+          status: 400,
+          body: { ok: false, kind: 'SCHEMA_VIOLATION', error: 'check 恢复选项不合法' },
+        }
+      }
+      const targetId = await resolveTicketCheckTargetId(ticketTaskId, row.impact)
+      if (targetId === undefined) {
+        return {
+          status: 404,
+          body: { ok: false, kind: 'NOT_FOUND', error: '找不到关联的 PR 检查目标' },
+        }
+      }
+      const gateways = githubPrGatewaysFromEnv()
+      if (optionId === 'option-1' && gateways.pullRequestStates === undefined) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            kind: 'CAPABILITY_UNSUPPORTED',
+            error: '未配置 GITHUB_TOKEN，无法重新观测远端 PR 检查状态',
+          },
+        }
+      }
+      const prGateway = gateways.pullRequestStates ?? {
+        getPullRequest: () => {
+          throw new Error('PR state gateway unavailable')
+        },
+      }
+      const reobserved = await answerCheckReobservation(
+        { targetId, requestId, revision, optionId },
+        prGateway,
+        () => now,
+      )
+      if (!reobserved.ok) {
+        return {
+          status: ACTION_STATUS[reobserved.error.kind] ?? 400,
+          body: { ok: false, kind: reobserved.error.kind, error: reobserved.error.detail },
+        }
+      }
+      return { status: 200, body: { ok: true, ...reobserved.value } }
+    }
     const res =
       mode === 'override'
         ? await overrideManagedTicketDecision(requestId, revision, optionId, reason ?? '', now)
@@ -352,6 +437,89 @@ const defaultActions: ConsoleActions = {
       ...gateways,
       now: new Date().toISOString(),
     })
+    if (!res.ok) {
+      return {
+        status: ACTION_STATUS[res.error.kind] ?? 400,
+        body: { ok: false, kind: res.error.kind, error: res.error.detail },
+      }
+    }
+    return { status: 200, body: { ok: true, ...res.value } }
+  },
+  async reconcilePr(ticketTaskId) {
+    const targetId = await resolveTicketCheckTargetId(ticketTaskId)
+    if (targetId === undefined) {
+      return {
+        status: 404,
+        body: { ok: false, kind: 'NOT_FOUND', error: '该 ticket 尚未绑定 PR 检查目标' },
+      }
+    }
+    const gateways = githubPrGatewaysFromEnv()
+    if (gateways.pullRequestStates === undefined) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          kind: 'CAPABILITY_UNSUPPORTED',
+          error: '未配置 GITHUB_TOKEN，无法核对远端 PR 状态',
+        },
+      }
+    }
+    const res = await reconcileManagedPullRequest(targetId, gateways.pullRequestStates)
+    if (!res.ok) {
+      return {
+        status: ACTION_STATUS[res.error.kind] ?? 400,
+        body: { ok: false, kind: res.error.kind, error: res.error.detail },
+      }
+    }
+    return { status: 200, body: { ok: true, ...res.value } }
+  },
+  async reobserveChecks(ticketTaskId) {
+    const targetId = await resolveTicketCheckTargetId(ticketTaskId)
+    if (targetId === undefined) {
+      return {
+        status: 404,
+        body: { ok: false, kind: 'NOT_FOUND', error: '该 ticket 尚未绑定 PR 检查目标' },
+      }
+    }
+    const gateways = githubPrGatewaysFromEnv()
+    if (gateways.pullRequestStates === undefined) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          kind: 'CAPABILITY_UNSUPPORTED',
+          error: '未配置 GITHUB_TOKEN，无法重新检查 CI 状态',
+        },
+      }
+    }
+    const now = new Date().toISOString()
+    const requested = await requestCheckReobservation(targetId, now)
+    if (!requested.ok) {
+      return {
+        status: ACTION_STATUS[requested.error.kind] ?? 400,
+        body: { ok: false, kind: requested.error.kind, error: requested.error.detail },
+      }
+    }
+    const answered = await answerCheckReobservation(
+      {
+        targetId,
+        requestId: requested.value.id,
+        revision: requested.value.revision,
+        optionId: 'option-1',
+      },
+      gateways.pullRequestStates,
+      () => now,
+    )
+    if (!answered.ok) {
+      return {
+        status: ACTION_STATUS[answered.error.kind] ?? 400,
+        body: { ok: false, kind: answered.error.kind, error: answered.error.detail },
+      }
+    }
+    return { status: 200, body: { ok: true, ...answered.value } }
+  },
+  async workflowRetry(workflowId, nodeKey) {
+    const res = await retryManagedWorkflow(workflowId, nodeKey)
     if (!res.ok) {
       return {
         status: ACTION_STATUS[res.error.kind] ?? 400,
@@ -608,7 +776,10 @@ export function createConsoleHandler(
       return
     }
 
-    const ticketAction = /^\/api\/tickets\/([^/]+)\/(decision|control|pr-decision)$/.exec(path)
+    const ticketAction =
+      /^\/api\/tickets\/([^/]+)\/(decision|control|pr-decision|reconcile-pr|reobserve-checks)$/.exec(
+        path,
+      )
     if (ticketAction !== null) {
       await handleTicketAction(
         act,
@@ -623,9 +794,24 @@ export function createConsoleHandler(
       return
     }
 
+    const workflowRetryMatch = /^\/api\/workflows\/([^/]+)\/retry$/.exec(path)
+    if (workflowRetryMatch !== null) {
+      await handleWorkflowRetryAction(
+        act,
+        token,
+        boundHost,
+        req,
+        res,
+        method,
+        workflowRetryMatch[1] ?? '',
+      )
+      return
+    }
+
     if (method !== 'GET' && method !== 'HEAD') {
       sendJson(res, 405, {
-        error: '只接受 GET；写操作仅有 /api/tickets/:id/decision|control|pr-decision',
+        error:
+          '只接受 GET；写操作仅有 /api/tickets/:id/decision|control|pr-decision|reconcile-pr|reobserve-checks 与 /api/workflows/:id/retry',
       })
       return
     }
@@ -969,6 +1155,22 @@ async function handleTicketAction(
   }
 
   try {
+    if (verb === 'reconcile-pr') {
+      const fn = act.reconcilePr ?? defaultActions.reconcilePr
+      if (fn === undefined) throw new Error('reconcilePr 未配置')
+      const reply = await fn(id)
+      sendJson(res, reply.status, reply.body)
+      return
+    }
+
+    if (verb === 'reobserve-checks') {
+      const fn = act.reobserveChecks ?? defaultActions.reobserveChecks
+      if (fn === undefined) throw new Error('reobserveChecks 未配置')
+      const reply = await fn(id)
+      sendJson(res, reply.status, reply.body)
+      return
+    }
+
     if (verb === 'control') {
       const action = payload.action
       if (
@@ -1101,6 +1303,66 @@ async function handleTicketAction(
   }
 }
 
+async function handleWorkflowRetryAction(
+  act: ConsoleActions,
+  token: string,
+  boundHost: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  rawId: string,
+): Promise<void> {
+  if (method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: '该端点只接受 POST' })
+    return
+  }
+
+  const id = decodeURIComponent(rawId)
+  if (!UUID_RE.test(id)) {
+    sendJson(res, 404, {
+      ok: false,
+      error: 'workflow not found',
+      detail: `不是合法的 workflow id：${id}`,
+    })
+    return
+  }
+
+  const rejected = writeRejection(req, token, boundHost)
+  if (rejected !== undefined) {
+    sendJson(res, rejected.status, { ok: false, error: rejected.error })
+    return
+  }
+
+  let payload: Record<string, unknown> | undefined
+  try {
+    payload = parseBody(await readBody(req))
+  } catch (e) {
+    if (!res.headersSent) sendJson(res, 413, { ok: false, error: message(e) })
+    return
+  }
+  if (payload === undefined) {
+    sendJson(res, 400, { ok: false, error: '请求体必须是 JSON 对象' })
+    return
+  }
+  if (
+    payload.node_key !== undefined &&
+    (typeof payload.node_key !== 'string' || payload.node_key.trim() === '')
+  ) {
+    sendJson(res, 400, { ok: false, error: 'node_key 必须是非空字符串' })
+    return
+  }
+  const nodeKey = optionalText(payload.node_key, 200)
+
+  try {
+    const fn = act.workflowRetry ?? defaultActions.workflowRetry
+    if (fn === undefined) throw new Error('workflowRetry 未配置')
+    const reply = await fn(id, nodeKey === '' ? undefined : nodeKey)
+    sendJson(res, reply.status, reply.body)
+  } catch (e) {
+    sendJson(res, 500, { ok: false, error: message(e) })
+  }
+}
+
 async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | undefined> {
   const tickets = await query(
     `SELECT t.id, t.repo_id, t.package_digest, t.ticket_id, t.ticket_title,
@@ -1186,8 +1448,8 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
       ),
       query(
         `SELECT id, pr_number, pr_url, base_branch, head_branch, head_sha,
-                required_checks, status, attempts, last_observed_at,
-                last_error, updated_at
+                required_checks, status, failure_kind, reobserve_deadline_at,
+                attempts, last_observed_at, last_error, updated_at
          FROM managed_check_target
          WHERE task_id = $1
          ORDER BY updated_at DESC`,
@@ -1308,8 +1570,8 @@ Web 控制台，默认 http://${DEFAULT_HOST}:${DEFAULT_PORT}
   KEEL_DATABASE_URL           数据库连接串（与 CLI 共用）
 
 读：全部事实只走 SELECT。
-写：POST /api/tickets/:id/decision|control|pr-decision，
-    与 CLI 共用决策与托管控制事务。
+写：POST /api/tickets/:id/decision|control|pr-decision|reconcile-pr|reobserve-checks，
+    POST /api/workflows/:id/retry，与 CLI 共用决策与托管控制事务。
 鉴权：除 /login、POST /api/login、POST /api/logout、/healthz 外都需要登录。`)
     return
   }

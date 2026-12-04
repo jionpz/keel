@@ -20,6 +20,7 @@ import { TopBar } from './components/TopBar.js'
 import { WorkflowView } from './components/WorkflowView.js'
 import type {
   ConsoleMeta,
+  RepoQueueStatusResponse,
   RepoRecord,
   StatsResponse,
   TicketDetailResponse,
@@ -194,6 +195,10 @@ export function App() {
   } | null>(null)
   const [focusRequest, setFocusRequest] = useState<TimelineFocusRequest | null>(null)
   const [recordsComplete, setRecordsComplete] = useState(false)
+  const [queueStatus, setQueueStatus] = useState<{
+    repoId: string
+    data: RepoQueueStatusResponse
+  } | null>(null)
 
   const [paneWidths, setPaneWidths] = useState<PaneWidths>(readStoredPaneWidths)
   const [paneBounds, setPaneBounds] = useState(() => getPaneWidthBounds())
@@ -220,6 +225,8 @@ export function App() {
   const inFlightGraphIdsRef = useRef<Set<string>>(new Set())
   const graphSeqByIdRef = useRef<Map<string, number>>(new Map())
   const activeItemKeyRef = useRef<string | null>(null)
+  const activeRepoIdRef = useRef<string | null>(null)
+  const inFlightQueueRepoRef = useRef<string | null>(null)
   const selectedWorkflowIdRef = useRef<string | null>(selectedWorkflowId)
   selectedWorkflowIdRef.current = selectedWorkflowId
   const lastItemByRepoRef = useRef<Map<string, string>>(new Map())
@@ -583,6 +590,33 @@ export function App() {
     }
   }, [])
 
+  const activeRepoId = activeProject?.repoId ?? null
+  activeRepoIdRef.current = activeRepoId
+
+  const loadRepoQueueStatus = useCallback(async (repoId: string | null, silent = false) => {
+    if (!repoId) {
+      setQueueStatus(null)
+      return
+    }
+    if (silent && inFlightQueueRepoRef.current === repoId) return
+    inFlightQueueRepoRef.current = repoId
+    try {
+      const data = await fetchJSON<RepoQueueStatusResponse>(
+        `/api/repos/${encodeURIComponent(repoId)}/queue-status`,
+      )
+      if (activeRepoIdRef.current !== repoId) return
+      if (data && typeof data === 'object' && Array.isArray(data.queued_capacity)) {
+        setQueueStatus({ repoId, data })
+      }
+    } catch {
+      // 队列可见性属于补充信息；接口不可用时静默降级，不打断工作台主流程
+    } finally {
+      if (inFlightQueueRepoRef.current === repoId) {
+        inFlightQueueRepoRef.current = null
+      }
+    }
+  }, [])
+
   // 初始加载 meta 与工作项
   useEffect(() => {
     void fetchJSON<ConsoleMeta>('/api/meta')
@@ -598,6 +632,11 @@ export function App() {
     const target = activeItemKey ? (activeItemByKeyRef.current.get(activeItemKey) ?? null) : null
     void loadActiveDetail(target, false)
   }, [viewMode, activeItemKey, loadActiveDetail])
+
+  useEffect(() => {
+    if (viewMode !== 'workspace') return
+    void loadRepoQueueStatus(activeRepoId, false)
+  }, [viewMode, activeRepoId, loadRepoQueueStatus])
 
   useEffect(() => {
     if (viewMode !== 'overview') return
@@ -621,8 +660,9 @@ export function App() {
     const timer = window.setInterval(() => {
       if (document.hidden) return
       void loadRecords(true)
-      if (viewMode === 'workspace' && activeItemRef.current) {
-        void loadActiveDetail(activeItemRef.current, true)
+      if (viewMode === 'workspace') {
+        if (activeItemRef.current) void loadActiveDetail(activeItemRef.current, true)
+        if (activeRepoIdRef.current) void loadRepoQueueStatus(activeRepoIdRef.current, true)
       } else if (viewMode === 'overview') {
         void loadStats()
       } else if (viewMode === 'workflow' && selectedWorkflowId) {
@@ -636,6 +676,7 @@ export function App() {
     selectedWorkflowId,
     loadRecords,
     loadActiveDetail,
+    loadRepoQueueStatus,
     loadStats,
     loadWorkflowGraphDetail,
   ])
@@ -702,16 +743,28 @@ export function App() {
     [items, handleSelectItem],
   )
 
+  const handleJumpNextNeedsHuman = useCallback(() => {
+    const waitingItems = items.filter(recordNeedsHuman)
+    if (waitingItems.length === 0) return
+    const currId = activeItemRef.current?.id
+    const idx = currId ? waitingItems.findIndex((item) => item.id === currId) : -1
+    const next = waitingItems[(idx + 1) % waitingItems.length]
+    if (next) handleSelectItem(next)
+  }, [items, handleSelectItem])
+
   const handleManualRefresh = useCallback(() => {
     void loadRecords(false)
-    if (viewMode === 'workspace') void loadActiveDetail(activeItemRef.current, false)
-    else if (viewMode === 'overview') void loadStats()
+    if (viewMode === 'workspace') {
+      void loadActiveDetail(activeItemRef.current, false)
+      void loadRepoQueueStatus(activeRepoIdRef.current, false)
+    } else if (viewMode === 'overview') void loadStats()
     else if (viewMode === 'workflow') void loadWorkflowGraphDetail(selectedWorkflowId, false)
   }, [
     viewMode,
     selectedWorkflowId,
     loadRecords,
     loadActiveDetail,
+    loadRepoQueueStatus,
     loadStats,
     loadWorkflowGraphDetail,
   ])
@@ -905,6 +958,7 @@ export function App() {
           isDark={isDark}
           onToggleTheme={handleToggleTheme}
           onLogout={() => void handleLogout()}
+          onJumpNextNeedsHuman={handleJumpNextNeedsHuman}
         />
 
         {showTopProgress && <div className="keel-top-progress" aria-hidden="true" />}
@@ -935,6 +989,10 @@ export function App() {
             error={workflowsError || activeWorkflowGraphError}
             onSelectWorkflow={(id) => setSelectedWorkflowId(id)}
             onOpenTicket={(tid) => handleJumpToTaskId(tid)}
+            onActionSuccess={() => {
+              void loadRecords(false)
+              void loadWorkflowGraphDetail(selectedWorkflowId, false)
+            }}
           />
         )}
 
@@ -952,6 +1010,11 @@ export function App() {
               meta={meta}
               relations={detailModel?.relations ?? []}
               prs={detailModel?.prs ?? []}
+              queueStatus={
+                queueStatus && activeRepoId && queueStatus.repoId === activeRepoId
+                  ? queueStatus.data
+                  : null
+              }
               onSelectItem={handleSelectItem}
               onJumpToTaskId={handleJumpToTaskId}
             />
@@ -1047,7 +1110,7 @@ export function App() {
                 />
 
                 <RightInspector
-                  key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}:${detailModel.inspector.gate?.kind ?? ''}`}
+                  key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}`}
                   itemId={matchedLoadedDetail.targetId}
                   model={detailModel}
                   onFocusTimelineEvent={handleFocusTimelineEvent}

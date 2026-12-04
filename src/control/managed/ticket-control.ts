@@ -105,7 +105,7 @@ async function controlTicket(
     )
     const preflight = task.rows[0]
     if (preflight === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
-    if (['DONE', 'FAILED', 'CANCELLED'].includes(preflight.status))
+    if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(preflight.status))
       return err(makeError('CONFLICT', `ticket task 当前是 ${preflight.status}，不能人工控制`))
 
     const boundary = await blockPendingActionsInTx(c, taskId, reason, now)

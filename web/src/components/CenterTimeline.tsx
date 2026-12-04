@@ -175,24 +175,35 @@ export function CenterTimeline({
   const pulseTimerRef = useRef<number | null>(null)
   const scrollRafRef = useRef<number | null>(null)
   const lastHandledFocusSeqRef = useRef<number>(0)
+  const initializedScopeRef = useRef<string | null>(null)
   const modeRef = useRef<TimelineMode>(mode)
   modeRef.current = mode
+
+  const itemScope = `${model.kind}:${model.title}:${model.subtitle}`
 
   const hasProgressRuns = useMemo(
     () => model.timeline.some((entry) => Boolean(entry.run)),
     [model.timeline],
   )
+  const hasToolEvents = useMemo(
+    () => model.timeline.some((entry) => entry.isToolEvent),
+    [model.timeline],
+  )
+  const effectiveMode: TimelineMode = mode === 'tools' && !hasToolEvents ? 'stages' : mode
 
   const entries = useMemo(() => {
-    if (mode === 'tools') return model.timeline.filter((entry) => entry.isToolEvent)
-    if (mode === 'events') {
+    if (effectiveMode === 'tools') return model.timeline.filter((entry) => entry.isToolEvent)
+    if (effectiveMode === 'events') {
       return showProgress ? model.timeline : model.timeline.filter((entry) => !entry.run)
     }
     return model.timeline.filter((entry) => !entry.run && !entry.isToolEvent)
-  }, [model.timeline, mode, showProgress])
+  }, [model.timeline, effectiveMode, showProgress])
 
   const dayGroups = useMemo(() => groupTimelineByDay(entries), [entries])
-  const stageGroups = useMemo(() => groupTimelineByStage(entries), [entries])
+  const stageGroups = useMemo(
+    () => groupTimelineByStage(entries, model.steps),
+    [entries, model.steps],
+  )
   const availableStageKeys = useMemo(
     () => new Set(stageGroups.map((group) => group.stage)),
     [stageGroups],
@@ -205,18 +216,27 @@ export function CenterTimeline({
     }
   }, [])
 
-  // “查看最近事件”仍要能滚到节点；阶段卡片折叠时，先把最新事件所在阶段展开。
+  // 仅在切换工作项时按当前活跃/失败阶段初始化展开态；5 秒静默轮询绝不覆写用户已收起的卡片。
   useEffect(() => {
-    const latest = model.inspector.latestEventId
-    if (!latest) return
-    const entry = model.timeline.find((item) => item.id === latest)
-    if (!entry) return
-    const group = groupTimelineByStage([entry])[0]
-    if (!group) return
-    setExpandedStages((previous) =>
-      previous.has(group.id) ? previous : new Set([...previous, group.id]),
-    )
-  }, [model.inspector.latestEventId, model.timeline])
+    if (initializedScopeRef.current === itemScope) return
+    initializedScopeRef.current = itemScope
+    const baseEntries = model.timeline.filter((entry) => !entry.run && !entry.isToolEvent)
+    const groups = groupTimelineByStage(baseEntries, model.steps)
+    const defaults = new Set<string>()
+    for (const group of groups) {
+      if (group.tone === 'running' || group.tone === 'failed' || group.tone === 'rework') {
+        defaults.add(group.id)
+      }
+    }
+    if (defaults.size === 0 && model.inspector.latestEventId) {
+      const latestEntry = model.timeline.find((item) => item.id === model.inspector.latestEventId)
+      const latestGroup = latestEntry
+        ? groupTimelineByStage([latestEntry], model.steps)[0]
+        : undefined
+      if (latestGroup) defaults.add(latestGroup.id)
+    }
+    setExpandedStages(defaults)
+  }, [itemScope, model.timeline, model.steps, model.inspector.latestEventId])
 
   // 响应外部跳转到指定事件（每条 focusRequest.seq 只消费一次，不打断用户后续切回或轮询）
   useEffect(() => {
@@ -273,6 +293,15 @@ export function CenterTimeline({
 
   const handleStepClick = (stepKey: string) => {
     const stageId = `stage-${stepKey}`
+    const alreadyExpanded = effectiveMode === 'stages' && expandedStages.has(stageId)
+    if (alreadyExpanded) {
+      setExpandedStages((prev) => {
+        const next = new Set(prev)
+        next.delete(stageId)
+        return next
+      })
+      return
+    }
     setMode('stages')
     setExpandedStages((prev) => (prev.has(stageId) ? prev : new Set([...prev, stageId])))
     setHighlightedStageKey(stepKey)
@@ -287,7 +316,11 @@ export function CenterTimeline({
   }
 
   const emptyDescription =
-    mode === 'tools' ? '暂无工具事件记录' : mode === 'stages' ? '暂无阶段记录' : '暂无动态事件'
+    effectiveMode === 'tools'
+      ? '暂无工具事件记录'
+      : effectiveMode === 'stages'
+        ? '暂无阶段记录'
+        : '暂无动态事件'
 
   return (
     <main className="keel-col-center">
@@ -407,34 +440,39 @@ export function CenterTimeline({
       )}
 
       <div className="keel-timeline-head">
-        <h3>团队动态</h3>
-        <div className="keel-timeline-controls">
-          <Segmented
-            size="small"
-            value={mode}
-            onChange={(value) => setMode(value as TimelineMode)}
-            options={[
-              { label: '阶段概览', value: 'stages' },
-              { label: '全部事件', value: 'events' },
-              { label: '仅工具事件', value: 'tools' },
-            ]}
-          />
-          {mode === 'events' && hasProgressRuns ? (
+        <h3>{model.kind === 'workflow' ? '节点动态' : '团队动态'}</h3>
+        {model.kind !== 'workflow' && (
+          <div className="keel-timeline-controls">
             <Segmented
               size="small"
-              value={showProgress ? 'detail' : 'key'}
-              onChange={(value) => setShowProgress(value === 'detail')}
+              value={effectiveMode}
+              onChange={(value) => setMode(value as TimelineMode)}
               options={[
-                { label: '关键事件', value: 'key' },
-                { label: '显示进展明细', value: 'detail' },
+                { label: '阶段概览', value: 'stages' },
+                { label: '全部事件', value: 'events' },
+                ...(hasToolEvents ? [{ label: '仅工具事件', value: 'tools' }] : []),
               ]}
             />
-          ) : null}
-        </div>
+            {effectiveMode === 'events' && hasProgressRuns ? (
+              <Segmented
+                size="small"
+                value={showProgress ? 'detail' : 'key'}
+                onChange={(value) => setShowProgress(value === 'detail')}
+                options={[
+                  { label: '关键事件', value: 'key' },
+                  { label: '显示进展明细', value: 'detail' },
+                ]}
+              />
+            ) : null}
+          </div>
+        )}
       </div>
 
-      <div key={mode} className="keel-panel-enter">
-        {mode === 'stages' ? (
+      <div
+        key={model.kind === 'workflow' ? 'workflow-feed' : effectiveMode}
+        className="keel-panel-enter"
+      >
+        {model.kind !== 'workflow' && effectiveMode === 'stages' ? (
           stageGroups.length === 0 ? (
             <Empty description={emptyDescription} image={Empty.PRESENTED_IMAGE_SIMPLE} />
           ) : (

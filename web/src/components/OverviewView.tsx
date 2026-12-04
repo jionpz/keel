@@ -90,7 +90,7 @@ export function OverviewView({
                 title={
                   <span>
                     {periodCardTitle('runs', period)}{' '}
-                    <Tooltip title="仅统计旧版任务的 Run 次数，与 Managed Ticket 的阶段执行分开。">
+                    <Tooltip title="统计所选周期内各阶段（开发、验证、评审、交付）的累计执行轮次。">
                       <QuestionCircleOutlined style={{ color: 'var(--keel-ink-3)' }} />
                     </Tooltip>
                   </span>
@@ -225,6 +225,7 @@ export function OverviewView({
                           needsHuman: recordNeedsHuman(r),
                           decisionStatus: r.decision_status ?? null,
                           controlMode: r.control_mode ?? null,
+                          completionTarget: r.completion_target ?? null,
                         })
                         return <Tag color={antdTagColor(tone)}>{statusDisplayLabel(r, meta)}</Tag>
                       },

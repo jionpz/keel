@@ -376,8 +376,8 @@ describe('keel console 读写 API', () => {
       expect(body.statuses.workflow).toContain('RUNNING')
       expect(body.statuses.ticket).toContain('CHECKING')
       expect(body.statuses.stages).toEqual(['execute', 'verify', 'review', 'land'])
-      expect(body.managedStatusLabels.WAITING_HUMAN).toBe('等待人工')
-      expect(body.managedStageLabels.verify).toBe('质量验证')
+      expect(body.managedStatusLabels.WAITING_HUMAN).toBe('待你处理')
+      expect(body.managedStageLabels.verify).toBe('验证')
       expect(body.managedEventLabels.ManagedTicketProgress).toBe('执行进展')
       expect(body.workflowTransitions.some((t) => t.id === 'MW-001')).toBe(true)
       expect(body.ticketTransitions.some((t) => t.id === 'MT-001')).toBe(true)
@@ -649,6 +649,57 @@ describe('keel console 读写 API', () => {
       const body = (await res.json()) as { ok: boolean; error: string; connection: string }
       expect(body.error).toContain('connection refused')
       expect(body.connection).toContain('postgres')
+    })
+  })
+
+  it('reconcile-pr、reobserve-checks 与 workflows/:id/retry 校验 CSRF、方法与 UUID 并转发执行', async () => {
+    const calls: string[] = []
+    const act: ConsoleActions = {
+      ...fakeActions().act,
+      async reconcilePr(ticketTaskId) {
+        calls.push(`reconcilePr ${ticketTaskId}`)
+        return { status: 200, body: { ok: true, disposition: 'OPEN' } }
+      },
+      async reobserveChecks(ticketTaskId) {
+        calls.push(`reobserveChecks ${ticketTaskId}`)
+        return { status: 200, body: { ok: true, status: 'CHECKING' } }
+      },
+      async workflowRetry(workflowId, nodeKey) {
+        calls.push(`workflowRetry ${workflowId} ${nodeKey ?? ''}`)
+        return { status: 200, body: { ok: true, workflowId, status: 'READY' } }
+      },
+    }
+
+    await withServer({ query: fakeQuery({}), act }, async (_base, api) => {
+      const post = (path: string, body: unknown = {}, headers: Record<string, string> = {}) =>
+        api(path, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-keel-console': TOKEN, ...headers },
+          body: JSON.stringify(body),
+        })
+
+      // CSRF 缺失应被 403 拒绝
+      expect(
+        (await post(`/api/tickets/${TASK_ID}/reconcile-pr`, {}, { 'x-keel-console': '' })).status,
+      ).toBe(403)
+      expect(
+        (await post(`/api/workflows/${TASK_ID}/retry`, {}, { 'x-keel-console': '' })).status,
+      ).toBe(403)
+
+      // 非法 UUID 与非法方法
+      expect((await post('/api/tickets/not-uuid/reconcile-pr')).status).toBe(404)
+      expect((await api(`/api/workflows/${TASK_ID}/retry`, { method: 'GET' })).status).toBe(405)
+
+      // 合法请求正常转发
+      expect((await post(`/api/tickets/${TASK_ID}/reconcile-pr`, {})).status).toBe(200)
+      expect((await post(`/api/tickets/${TASK_ID}/reobserve-checks`, {})).status).toBe(200)
+      expect((await post(`/api/workflows/${TASK_ID}/retry`, { node_key: 'n-1' })).status).toBe(200)
+
+      expect(calls).toEqual([
+        `reconcilePr ${TASK_ID}`,
+        `reobserveChecks ${TASK_ID}`,
+        `workflowRetry ${TASK_ID} n-1`,
+      ])
     })
   })
 })

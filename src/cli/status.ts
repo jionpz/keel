@@ -2,18 +2,47 @@
  * keel status —— 按仓库只读查询当前执行中、等人工与接入排队/阻塞/过滤可见性。
  */
 
+import { execFileSync } from 'node:child_process'
 import {
   type IntakeVisibilityItem,
   queryRepoQueueStatus,
   type RepoQueueStatus,
 } from '../control/intake-visibility.js'
+import { asRole } from '../fact/db.js'
 import { parseArgs } from './argv.js'
 
 const HELP = `用法:
-  keel status --repo <repoId|remoteUrl> [--json]
+  keel status [--repo <repoId|remoteUrl>] [--json]
 
-按仓库只读查询当前执行中、等人工与接入队列/阻塞/过滤明细。
+只读查询仓库当前执行中、等人工与接入队列/阻塞/过滤明细。
+省略 --repo 时，优先匹配当前目录 Git 仓库；若未命中，则自动展示唯一或全部已注册仓库。
 单条 managed 工作流 / ticket 状态请使用 \`keel managed workflow-status <id>\` 或 \`keel managed ticket-status <id>\`。`
+
+export interface StatusMainDeps {
+  readonly queryQueue?: (repoIdOrUrl: string) => Promise<RepoQueueStatus | null>
+  readonly listRepos?: () => Promise<readonly { readonly id: string }[]>
+  readonly detectOriginUrl?: () => string | null
+}
+
+function defaultDetectOriginUrl(): string | null {
+  try {
+    const out = execFileSync('git', ['remote', 'get-url', 'origin'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    return out === '' ? null : out
+  } catch {
+    return null
+  }
+}
+
+async function defaultListRepos(): Promise<readonly { readonly id: string }[]> {
+  return asRole('keel_control', async (client) => {
+    const res = await client.query<{ id: string }>('SELECT id FROM repo ORDER BY created_at, id')
+    return res.rows
+  })
+}
 
 function formatIntakeLine(item: IntakeVisibilityItem): string {
   if (item.status === 'queued_capacity') {
@@ -70,7 +99,10 @@ function printRepoQueueStatus(queue: RepoQueueStatus): void {
   }
 }
 
-export async function statusMain(argv: readonly string[]): Promise<void> {
+export async function statusMain(
+  argv: readonly string[],
+  deps: StatusMainDeps = {},
+): Promise<void> {
   const { positionals, flags } = parseArgs(argv)
   if (flags.help === true) {
     console.log(HELP)
@@ -85,8 +117,58 @@ export async function statusMain(argv: readonly string[]): Promise<void> {
     return
   }
 
+  const queryQueue = deps.queryQueue ?? queryRepoQueueStatus
+  const listRepos = deps.listRepos ?? defaultListRepos
+  const detectOriginUrl = deps.detectOriginUrl ?? defaultDetectOriginUrl
+  const asJson = flags.json === true
+
   if (flags.repo === undefined) {
-    console.log(HELP)
+    const originUrl = detectOriginUrl()
+    if (originUrl !== null) {
+      const matched = await queryQueue(originUrl)
+      if (matched !== null) {
+        if (asJson) console.log(JSON.stringify(matched, null, 2))
+        else printRepoQueueStatus(matched)
+        return
+      }
+    }
+
+    const repos = await listRepos()
+    if (repos.length === 0) {
+      if (asJson) {
+        console.log(JSON.stringify({ repos: [] }, null, 2))
+      } else {
+        console.log('尚未注册仓库；请先运行 keel register-repo <remoteUrl> --local-path <目录>')
+      }
+      return
+    }
+
+    if (repos.length === 1) {
+      const only = repos[0]
+      const queue = only ? await queryQueue(only.id) : null
+      if (queue === null) {
+        console.error('status: 已注册仓库队列查询失败')
+        process.exitCode = 1
+        return
+      }
+      if (asJson) console.log(JSON.stringify(queue, null, 2))
+      else printRepoQueueStatus(queue)
+      return
+    }
+
+    const queues: RepoQueueStatus[] = []
+    for (const repo of repos) {
+      const q = await queryQueue(repo.id)
+      if (q !== null) queues.push(q)
+    }
+    if (asJson) {
+      console.log(JSON.stringify({ repos: queues }, null, 2))
+      return
+    }
+    queues.forEach((queue, idx) => {
+      if (idx > 0) console.log('')
+      printRepoQueueStatus(queue)
+    })
     return
   }
 
@@ -97,13 +179,13 @@ export async function statusMain(argv: readonly string[]): Promise<void> {
   }
 
   const repoKey = flags.repo.trim()
-  const queue = await queryRepoQueueStatus(repoKey)
+  const queue = await queryQueue(repoKey)
   if (queue === null) {
     console.error(`status: 找不到仓库 ${repoKey}`)
     process.exitCode = 1
     return
   }
-  if (flags.json === true) {
+  if (asJson) {
     console.log(JSON.stringify(queue, null, 2))
   } else {
     printRepoQueueStatus(queue)

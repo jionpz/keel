@@ -12,7 +12,17 @@ import { extractIssueRefNumber, shortId, shortRepo } from './format.js'
 import { humanStatusLabel } from './statusText.js'
 import { workflowDisplayTitle } from './workflowRequest.js'
 
-const MANAGED_TERMINAL_STATUSES = new Set(['DONE', 'ARCHIVED', 'FAILED', 'CANCELLED'])
+export function isWorkItemCompleted(item: WorkItem): boolean {
+  if (item.node_status === 'ARCHIVED') return true
+  if (item.status === 'DONE' || item.status === 'ARCHIVED' || item.status === 'MERGED') {
+    return true
+  }
+  return item.status === 'PR_READY' && item.completion_target !== 'merged'
+}
+
+export function isTerminalWorkItem(item: WorkItem): boolean {
+  return isWorkItemCompleted(item) || item.status === 'FAILED' || item.status === 'CANCELLED'
+}
 
 export function laterTimestamp(
   current: string | null | undefined,
@@ -51,6 +61,7 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
         repo_id: wf.repo_id ?? null,
         repo_provider: wf.repo_provider ?? null,
         workflow_id: wf.id,
+        completion_target: wf.completion_target ?? null,
         external_issue: wf.external_issue ?? null,
         run_count: wf.run_count ?? null,
         updated_at: wf.activity_at ?? wf.updated_at ?? wf.created_at ?? null,
@@ -76,6 +87,8 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
         workflow_id: wf.id,
         ticket_task_id: node.ticket_task_id ?? null,
         node_key: node.node_key ?? null,
+        node_status: node.status ?? null,
+        completion_target: node.ticket_completion_target ?? wf.completion_target ?? null,
         ticket_id: node.ticket_id ?? null,
         external_issue: node.external_issue ?? null,
         current_stage: node.current_stage ?? node.latest_stage ?? null,
@@ -171,24 +184,33 @@ export function recordNeedsHuman(item: WorkItem): boolean {
     if (item.decision_status === 'PROCESSING' || item.decision_status === 'OPEN') return false
     return item.status === 'WAITING_HUMAN'
   }
-  const wf = item.raw as WorkflowRecord
-  return Number(wf.waiting_human ?? 0) > 0
+  const wf = (item.raw ?? item) as WorkflowRecord | undefined
+  return Number(wf?.waiting_human ?? 0) > 0
 }
 
 export function recordKind(item: WorkItem, _meta?: ConsoleMeta | null): WorkItemKind {
   if (item.item_type === 'ticket') {
     if (item.decision_status === 'PROCESSING') return 'stage'
+    if (isWorkItemCompleted(item)) return 'done'
     const st = item.status
-    if (st === 'DONE' || st === 'ARCHIVED' || st === 'PR_READY') return 'done'
     if (st === 'FAILED' || st === 'CANCELLED' || st === 'PR_CHECKS_FAILED') return 'bad'
-    if (st === 'RUNNING' || st === 'CHECKING') return 'stage'
+    if (
+      st === 'RUNNING' ||
+      st === 'CHECKING' ||
+      st === 'PR_OPENED' ||
+      st === 'MERGING' ||
+      st === 'WAITING_GATEWAY' ||
+      st === 'PR_READY'
+    ) {
+      return 'stage'
+    }
     return 'gate'
   }
 
+  if (isWorkItemCompleted(item)) return 'done'
   const st = item.status
-  if (st === 'DONE' || st === 'PR_READY') return 'done'
   if (st === 'FAILED' || st === 'CANCELLED') return 'bad'
-  if (st === 'RUNNING') return 'stage'
+  if (st === 'RUNNING' || st === 'ROUTING') return 'stage'
   return 'gate'
 }
 
@@ -201,15 +223,11 @@ export function projectGroupOf(item: WorkItem, meta?: ConsoleMeta | null): Proje
 }
 
 export function statusDisplayLabel(item: WorkItem, meta?: ConsoleMeta | null): string {
-  return humanStatusLabel(item.status, meta)
+  return humanStatusLabel(item.status, meta, { completionTarget: item.completion_target })
 }
 
 export function managedFallbackLabel(status: string): string {
   return humanStatusLabel(status)
-}
-
-export function isTerminalWorkItem(item: WorkItem): boolean {
-  return MANAGED_TERMINAL_STATUSES.has(item.status)
 }
 
 export function groupByRepo(

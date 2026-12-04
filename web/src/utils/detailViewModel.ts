@@ -1,4 +1,5 @@
 import type {
+  CheckTargetRecord,
   ConsoleMeta,
   DecisionOption,
   DecisionRequestRecord,
@@ -11,6 +12,7 @@ import {
   evaluateLiveness,
   extractIssueRefNumber,
   fmtClock,
+  fmtCost,
   fmtDurationMs,
   shortId,
   shortSha,
@@ -25,6 +27,7 @@ import {
 import type { TimelineCheck, TimelineFact, TimelineTechnicalField } from './timelineFacts.js'
 import { enrichTimelineDetails, mergeAttemptStarts } from './timelineFacts.js'
 import { parseWorkflowRequest, workflowDisplayTitle } from './workflowRequest.js'
+import { completionTargetLabel } from './workflowView.js'
 
 export interface StepperNode {
   readonly key: string
@@ -282,6 +285,12 @@ export interface ActiveDecisionGate {
   readonly cliCommands: readonly string[]
 }
 
+export interface NextStepInlineAction {
+  readonly kind: 'reconcile_pr' | 'reobserve_checks' | 'retry_workflow'
+  readonly label: string
+  readonly targetId: string
+}
+
 export interface NextStepModel {
   readonly kind:
     | 'done_no_pr'
@@ -298,6 +307,7 @@ export interface NextStepModel {
   readonly detail: string | null
   readonly href: string | null
   readonly linkLabel: string | null
+  readonly inlineAction?: NextStepInlineAction | null
 }
 
 export interface InspectorModel {
@@ -423,20 +433,111 @@ function summarizeStageResult(result: Record<string, unknown> | null): string | 
   return null
 }
 
+const DISPOSITION_LABELS: Readonly<Record<string, string>> = {
+  human_confirmed: '人工确认',
+  delegated: '天问代决',
+  owner_required: '升级人工',
+  denied: '已拒绝',
+}
+
+const DECISION_KIND_LABELS: Readonly<Record<string, string>> = {
+  blocker: '阻塞裁决',
+  preference: '偏好确认',
+  must_stop: '安全门禁',
+  recovery: '恢复确认',
+}
+
+function summarizeStagesCost(stages: readonly TicketStageRecord[]): string | null {
+  let totalCost = 0
+  let hasCost = false
+  let totalTokens = 0
+  let hasTokens = false
+  for (const st of stages) {
+    const usage = st.usage
+    if (!usage) continue
+    const rawCost = Number(usage.cost_usd)
+    if (Number.isFinite(rawCost) && rawCost > 0) {
+      totalCost += rawCost
+      hasCost = true
+    }
+    const tokensIn = Number(usage.tokens_in)
+    const tokensOut = Number(usage.tokens_out)
+    const sum =
+      (Number.isFinite(tokensIn) && tokensIn > 0 ? tokensIn : 0) +
+      (Number.isFinite(tokensOut) && tokensOut > 0 ? tokensOut : 0)
+    if (sum > 0) {
+      totalTokens += sum
+      hasTokens = true
+    }
+  }
+  const parts: string[] = []
+  if (hasCost) parts.push(fmtCost(totalCost))
+  if (hasTokens) {
+    parts.push(
+      totalTokens >= 10000
+        ? `${(totalTokens / 10000).toFixed(1)} 万 tokens`
+        : `${totalTokens.toLocaleString('zh-CN')} tokens`,
+    )
+  }
+  return parts.length > 0 ? parts.join(' · ') : null
+}
+
+function latestCheckTarget(targets: readonly CheckTargetRecord[]): CheckTargetRecord | null {
+  let best: CheckTargetRecord | null = null
+  for (const candidate of targets) {
+    if (!best) {
+      best = candidate
+      continue
+    }
+    const bestMs = Date.parse(best.updated_at)
+    const candMs = Date.parse(candidate.updated_at)
+    if (Number.isFinite(candMs) && (!Number.isFinite(bestMs) || candMs > bestMs)) {
+      best = candidate
+    }
+  }
+  return best
+}
+
+function canReobserveCheckTarget(target: CheckTargetRecord | null): boolean {
+  if (target?.status !== 'FAILED') return false
+  if (target.reobserve_deadline_at) return false
+  if (target.failure_kind) {
+    return target.failure_kind === 'CHECK_RED' || target.failure_kind === 'CHECK_TIMEOUT'
+  }
+  return (
+    target.last_error?.startsWith('CHECK_TIMEOUT:') === true ||
+    target.last_error?.startsWith('required check 未成功：') === true
+  )
+}
+
 function managedStepStatus(
   stepIdx: number,
   currentIdx: number,
   ticketStatus: string,
-  latestStageStatus?: string | null,
+  opts: {
+    readonly isCompleted: boolean
+    readonly latestStageStatus?: string | null
+    readonly effectiveTarget: string
+  },
 ): StepperNode['status'] {
-  if (ticketStatus === 'DONE' || ticketStatus === 'PR_READY') return 'done'
+  if (opts.isCompleted) return 'done'
+  const isPostLandWaiting =
+    ticketStatus === 'PR_OPENED' ||
+    ticketStatus === 'CHECKING' ||
+    ticketStatus === 'MERGING' ||
+    ticketStatus === 'WAITING_GATEWAY' ||
+    (ticketStatus === 'PR_READY' && opts.effectiveTarget === 'merged')
+  if (isPostLandWaiting) {
+    if (stepIdx < 3) return 'done'
+    if (stepIdx === 3) return 'active'
+  }
   if (stepIdx < currentIdx) return 'done'
   if (stepIdx > currentIdx) return 'pending'
   if (
     ticketStatus === 'FAILED' ||
     ticketStatus === 'CANCELLED' ||
     ticketStatus === 'PR_CHECKS_FAILED' ||
-    latestStageStatus === 'FAILED'
+    opts.latestStageStatus === 'FAILED'
   ) {
     return 'failed'
   }
@@ -466,6 +567,15 @@ export function buildTicketViewModel(
   const cleanTicketTitle = workflowDisplayTitle(ticket.ticket_title, ticket.ticket_title)
   const title = `${ref} ${cleanTicketTitle}`.trim()
 
+  const effectiveTarget =
+    ticket.completion_target ?? node?.workflow_completion_target ?? 'branch_ready'
+  const isCompleted =
+    node?.status === 'ARCHIVED' ||
+    ticket.status === 'DONE' ||
+    ticket.status === 'MERGED' ||
+    (ticket.status === 'PR_READY' && effectiveTarget !== 'merged')
+  const isTerminal = isCompleted || ticket.status === 'FAILED' || ticket.status === 'CANCELLED'
+
   const stageOrder = ['execute', 'verify', 'review', 'land'] as const
   const curStageIdx = stageOrder.indexOf(ticket.current_stage)
   const latestStage = stages[stages.length - 1] ?? null
@@ -478,12 +588,11 @@ export function buildTicketViewModel(
   const steps: StepperNode[] = [
     { key: 'plan', label: '计划', status: 'done' },
     ...stageOrder.map((st, idx) => {
-      const status = managedStepStatus(
-        idx,
-        curStageIdx >= 0 ? curStageIdx : 0,
-        ticket.status,
-        latestStage?.stage === st ? latestStage.status : null,
-      )
+      const status = managedStepStatus(idx, curStageIdx >= 0 ? curStageIdx : 0, ticket.status, {
+        isCompleted,
+        latestStageStatus: latestStage?.stage === st ? latestStage.status : null,
+        effectiveTarget,
+      })
       return {
         key: st,
         label: stageDisplayName(st),
@@ -824,22 +933,21 @@ export function buildTicketViewModel(
       : lastProgressEv?.occurred_at) ?? null
 
   const liveness = evaluateLiveness(lastProgressIso, null, nowMs)
-  const statusLabel = humanStatusLabel(ticket.status, meta)
-  const isTerminal = [
-    'DONE',
-    'PR_READY',
-    'ARCHIVED',
-    'FAILED',
-    'CANCELLED',
-    'PR_CHECKS_FAILED',
-  ].includes(ticket.status)
+  const statusLabel = humanStatusLabel(ticket.status, meta, {
+    completionTarget: effectiveTarget,
+  })
   const phaseLabel = isTerminal ? `结束于 ${currentStageName}` : `当前阶段：${currentStageName}`
   const attemptLabel = `第 ${ticket.attempts} 次尝试（上限 ${ticket.max_attempts}）`
-  const reworkLabel = `返工 ${ticket.rework_count} 次`
+  const prReworkCount = ticket.pr_rework_count ?? 0
+  const reworkParts: string[] = []
+  if (ticket.rework_count > 0) reworkParts.push(`返工 ${ticket.rework_count} 次`)
+  if (prReworkCount > 0) reworkParts.push(`PR 返工 ${prReworkCount} 次`)
+  const reworkLabel = reworkParts.length > 0 ? reworkParts.join(' · ') : null
 
   const bannerTone: StatusTone = statusToneOf(ticket.status, {
     needsHuman: ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'WAITING_HUMAN',
     decisionStatus: activeDecision?.status ?? null,
+    completionTarget: effectiveTarget,
   })
   const bannerTitle =
     ticket.status === 'RUNNING' && liveness.tone === 'stuck'
@@ -847,6 +955,8 @@ export function buildTicketViewModel(
       : statusLabel
 
   const latestToolEv = [...groupedTimeline].reverse().find((t) => t.isToolEvent)
+  const latestBusinessEv =
+    [...groupedTimeline].reverse().find((t) => !t.run) ?? [...groupedTimeline].reverse()[0] ?? null
   const candidateCommit =
     latestStage?.output_commit ??
     node?.output_commit ??
@@ -857,13 +967,16 @@ export function buildTicketViewModel(
   const prAction = actions.find((action) => action.pr_url)
   const prUrl = firstPr?.url ?? prAction?.pr_url ?? null
   const prStatusDetail = firstPr?.statusText ?? (prUrl ? 'PR 已创建，等待检查结果' : null)
+  const hasBoundPr = checkTargets.length > 0
+  const latestCt = latestCheckTarget(checkTargets)
 
   let nextStep: NextStepModel
-  if (ticket.status === 'DONE' || ticket.status === 'PR_READY') {
+  if (isCompleted) {
+    const mergedDone = ticket.status === 'MERGED' || effectiveTarget === 'merged'
     nextStep = prUrl
       ? {
           kind: 'done_with_pr',
-          title: '已完成，PR 已创建',
+          title: mergedDone ? '已完成，PR 已合并' : '已完成，PR 已创建',
           detail: prStatusDetail,
           href: prUrl,
           linkLabel: '打开 PR',
@@ -884,13 +997,26 @@ export function buildTicketViewModel(
       linkLabel: null,
     }
   } else if (ticket.status === 'PAUSED') {
-    nextStep = {
-      kind: 'paused',
-      title: '已暂停，等待恢复',
-      detail: '可点上方「恢复」交回 Agent 继续执行。',
-      href: null,
-      linkLabel: null,
-    }
+    nextStep = hasBoundPr
+      ? {
+          kind: 'paused',
+          title: '已暂停（已绑定 PR）',
+          detail: '该任务已关联 PR，需先核对远端 PR 状态后再继续后续动作。',
+          href: prUrl,
+          linkLabel: prUrl ? '打开 PR' : null,
+          inlineAction: {
+            kind: 'reconcile_pr',
+            label: '核对远端 PR 状态',
+            targetId: ticket.id,
+          },
+        }
+      : {
+          kind: 'paused',
+          title: '已暂停，等待恢复',
+          detail: '可点上方「恢复」交回 Agent 继续执行。',
+          href: null,
+          linkLabel: null,
+        }
   } else if (ticket.status === 'RUNNING') {
     nextStep = {
       kind: 'running',
@@ -902,11 +1028,75 @@ export function buildTicketViewModel(
       href: null,
       linkLabel: null,
     }
-  } else if (
-    ticket.status === 'FAILED' ||
-    ticket.status === 'CANCELLED' ||
-    ticket.status === 'PR_CHECKS_FAILED'
-  ) {
+  } else if (ticket.status === 'READY') {
+    nextStep = {
+      kind: 'running',
+      title: `排队等待执行 ${currentStageName}`,
+      detail: '已就绪，等待工作流调度器认领推进。',
+      href: null,
+      linkLabel: null,
+    }
+  } else if (ticket.status === 'WAITING_GATEWAY') {
+    nextStep = {
+      kind: 'running',
+      title: '正在推送并创建 PR',
+      detail: '外部动作已进入受控网关队列，完成后将自动开始 CI 观测。',
+      href: null,
+      linkLabel: null,
+    }
+  } else if (ticket.status === 'PR_OPENED') {
+    nextStep = {
+      kind: 'running',
+      title: 'PR 已创建，等待 CI 启动',
+      detail: '检查网关即将开始轮询必需检查项。',
+      href: prUrl,
+      linkLabel: prUrl ? '打开 PR' : null,
+    }
+  } else if (ticket.status === 'CHECKING') {
+    nextStep = {
+      kind: 'running',
+      title: 'CI 检查中',
+      detail: '正在等待 GitHub required checks 全部通过。',
+      href: prUrl,
+      linkLabel: prUrl ? '打开 PR' : null,
+    }
+  } else if (ticket.status === 'PR_READY' && effectiveTarget === 'merged') {
+    nextStep = {
+      kind: 'running',
+      title: 'CI 已通过，等待自动合并',
+      detail: '全部必需检查已通过，即将由受控网关自动合并。',
+      href: prUrl,
+      linkLabel: prUrl ? '打开 PR' : null,
+    }
+  } else if (ticket.status === 'MERGING') {
+    nextStep = {
+      kind: 'running',
+      title: '正在自动合并 PR',
+      detail: '合并请求已提交受控网关，正在等待远端合并结果。',
+      href: prUrl,
+      linkLabel: prUrl ? '打开 PR' : null,
+    }
+  } else if (ticket.status === 'PR_CHECKS_FAILED') {
+    const canReobserve = canReobserveCheckTarget(latestCt)
+    nextStep = {
+      kind: 'failed',
+      title: 'CI 检查未通过',
+      detail:
+        (ticket.last_error ? humanizeStatusPrefix(ticket.last_error) : null) ??
+        '请查看 PR 失败检查详情后处理。',
+      href: prUrl,
+      linkLabel: prUrl ? '查看 PR' : null,
+      ...(canReobserve
+        ? {
+            inlineAction: {
+              kind: 'reobserve_checks',
+              label: '重新检查 CI',
+              targetId: ticket.id,
+            },
+          }
+        : {}),
+    }
+  } else if (ticket.status === 'FAILED' || ticket.status === 'CANCELLED') {
     nextStep = {
       kind: ticket.status === 'CANCELLED' ? 'cancelled' : 'failed',
       title: ticket.status === 'CANCELLED' ? '已取消，无后续自动动作' : '执行已失败',
@@ -925,8 +1115,8 @@ export function buildTicketViewModel(
   } else {
     nextStep = {
       kind: 'none',
-      title: '暂无下一步',
-      detail: null,
+      title: '当前状态保持观测',
+      detail: `当前处于 ${statusLabel}，暂无需人工操作。`,
       href: null,
       linkLabel: null,
     }
@@ -943,10 +1133,12 @@ export function buildTicketViewModel(
 
   const summaryText =
     summarizeStageResult(latestStage?.result ?? null) ??
-    (activeDecision ? `决策请求（${activeDecision.kind}）：${activeDecision.question}` : null) ??
+    (activeDecision
+      ? `${DECISION_KIND_LABELS[activeDecision.kind] ?? '决策请求'}：${activeDecision.question}`
+      : null) ??
     (lastProgressEv && typeof lastProgressEv.payload?.message === 'string'
       ? lastProgressEv.payload.message
-      : `已执行 ${stages.length} 个阶段尝试，返工 ${ticket.rework_count} 次。`)
+      : `已执行 ${stages.length} 个阶段尝试${ticket.rework_count > 0 ? `，返工 ${ticket.rework_count} 次` : ''}。`)
 
   // 构建对话流：DecisionRequest 问题 -> 天问 Proposal -> DecisionResolution 人工/委托答复
   const dialogueMessages: DialogueMessage[] = []
@@ -996,7 +1188,7 @@ export function buildTicketViewModel(
         text: res.answer
           ? `${res.answer}${res.rationale ? ` — ${res.rationale}` : ''}`
           : res.rationale,
-        badge: res.disposition,
+        badge: DISPOSITION_LABELS[res.disposition] ?? res.disposition,
       })
     }
   }
@@ -1077,14 +1269,17 @@ export function buildTicketViewModel(
         options: activeDecision.options ?? [],
         tianwenNote,
         cliCommands: [
-          `pnpm keel managed ticket-decide --request-id ${activeDecision.id} --revision ${activeDecision.revision} --option-id <option_id>`,
+          `pnpm keel managed ticket-answer ${activeDecision.id} --revision ${activeDecision.revision} --option <option_id>`,
         ],
       }
     }
   } else if (
     activeDecision &&
     ['OPEN', 'PROCESSING', 'RESOLVED'].includes(activeDecision.status) &&
-    !['DONE', 'FAILED', 'CANCELLED'].includes(ticket.status)
+    !isTerminal &&
+    ticket.status !== 'MERGING' &&
+    activeDecision.action_category !== 'check.reobserve' &&
+    !activeDecision.action_category?.startsWith('merge_pr.')
   ) {
     gate = {
       kind: 'managed_override',
@@ -1094,7 +1289,7 @@ export function buildTicketViewModel(
       suggestedOptionId: activeDecision.suggested_option_id ?? null,
       options: activeDecision.options ?? [],
       cliCommands: [
-        `pnpm keel managed ticket-override --request-id ${activeDecision.id} --revision ${activeDecision.revision} --option-id <option_id> --reason "<原因>"`,
+        `pnpm keel managed ticket-override ${activeDecision.id} --revision ${activeDecision.revision} --option <option_id> --reason "<原因>"`,
       ],
     }
   }
@@ -1118,16 +1313,24 @@ export function buildTicketViewModel(
 
   const diffPatches: { label: string; patch: string }[] = []
   for (const st of stages) {
+    const resultDiff = st.result?.diff_collected as Record<string, unknown> | undefined
+    const evidenceDiff = st.evidence?.diff_collected as Record<string, unknown> | undefined
     const patch =
       typeof st.evidence?.patch === 'string'
         ? st.evidence.patch
         : typeof st.result?.patch === 'string'
           ? st.result.patch
-          : null
+          : typeof evidenceDiff?.patch === 'string'
+            ? evidenceDiff.patch
+            : typeof resultDiff?.patch === 'string'
+              ? resultDiff.patch
+              : null
     if (patch) {
       diffPatches.push({ label: `${stageDisplayName(st.stage)} #${st.attempt}`, patch })
     }
   }
+
+  const costSummary = summarizeStagesCost(stages)
 
   return {
     kind: 'ticket',
@@ -1157,23 +1360,33 @@ export function buildTicketViewModel(
       summaryText,
       candidateCommit: shortSha(candidateCommit),
       latestToolEvent: latestToolEv?.summary ?? null,
-      latestEventId: latestToolEv?.id ?? null,
+      latestEventId: latestToolEv?.id ?? latestBusinessEv?.id ?? null,
       workBranch: ticket.worktree_path,
-      costSummary: null,
-      dialogueTitle: `与${currentStageName}代理对话`,
+      costSummary,
+      dialogueTitle:
+        gate?.kind === 'managed_pr_decision'
+          ? 'PR 合并裁决'
+          : gate?.kind === 'managed_decision'
+            ? '人工裁决'
+            : '决策与协作记录',
       dialogueHint:
-        gate?.kind === 'managed_decision'
-          ? '当前正在等待人工裁决，选择选项后即可发送并推进阶段。'
-          : gate?.kind === 'managed_override'
-            ? '可使用人工覆盖（Override）替换当前已登记决策并留存审计理由。'
-            : '当前无待答复的人工决策请求；运行期间暂不支持向后台子进程直接发送流式消息，可先暂停后介入。',
+        gate?.kind === 'managed_pr_decision'
+          ? '当前 PR 需要人工裁决；批准后将走受控网关合并。'
+          : gate?.kind === 'managed_decision'
+            ? '当前正在等待人工裁决，选择选项后即可提交并推进阶段。'
+            : gate?.kind === 'managed_override'
+              ? '可使用人工覆盖（Override）替换当前已登记决策并留存审计理由。'
+              : isTerminal
+                ? '当前工作项已结束，仅展示历史决策与协作记录。'
+                : '当前无待答复的人工决策请求；运行期间不支持向后台子进程发送流式消息，可先暂停后介入。',
       dialogueMessages,
       gate,
-      canPause: !isTerminal && ticket.status !== 'PAUSED',
-      canResume: ticket.status === 'PAUSED',
+      canPause: !isTerminal && ticket.status !== 'PAUSED' && ticket.status !== 'PR_CHECKS_FAILED',
+      canResume: ticket.status === 'PAUSED' && !hasBoundPr,
       canCancel: !isTerminal,
       logsPayload: { ticket, stages, events, decisions, checkTargets, evidence: data.evidence },
-      cliStatusCmd: `pnpm keel managed ticket-status --task-id ${ticket.id}`,
+      cliStatusCmd: `pnpm keel managed ticket-status ${ticket.id}`,
+      cliTimelineCmd: `pnpm keel managed ticket-stages ${ticket.id}`,
     },
   }
 }
@@ -1229,6 +1442,9 @@ export function buildWorkflowFallbackViewModel(
   const wfTone: StatusTone = statusToneOf(wf.status, {
     needsHuman: Number(wf.waiting_human ?? 0) > 0,
   })
+  const canRetryWorkflow =
+    wf.status === 'PAUSED' &&
+    ((wf.current_graph_version ?? 0) === 0 || nodes.some((n) => n.status === 'FAILED'))
 
   return {
     kind: 'workflow',
@@ -1255,7 +1471,7 @@ export function buildWorkflowFallbackViewModel(
       bannerTitle: statusLabel,
       currentActionText:
         (wf.last_error ? humanizeStatusPrefix(wf.last_error) : null) ??
-        `目标 ${wf.completion_target ?? 'branch_ready'}，共 ${nodes.length} 个图节点`,
+        `目标 ${completionTargetLabel(wf.completion_target)}，共 ${nodes.length} 个图节点`,
       nextStep: isDone
         ? {
             kind: 'done',
@@ -1272,21 +1488,36 @@ export function buildWorkflowFallbackViewModel(
               href: null,
               linkLabel: null,
             }
-          : wf.status === 'RUNNING'
+          : canRetryWorkflow
             ? {
-                kind: 'running',
-                title: '工作流运行中',
-                detail: '可在上方查看工作流图谱与 Ticket 进展。',
+                kind: 'paused',
+                title: '工作流已暂停',
+                detail: wf.last_error
+                  ? humanizeStatusPrefix(wf.last_error)
+                  : '存在失败或待重试节点，可一键重试恢复调度。',
                 href: null,
                 linkLabel: null,
+                inlineAction: {
+                  kind: 'retry_workflow',
+                  label: '重试工作流',
+                  targetId: wf.id,
+                },
               }
-            : {
-                kind: 'waiting_human',
-                title: '等待下一步调度',
-                detail: null,
-                href: null,
-                linkLabel: null,
-              },
+            : wf.status === 'RUNNING'
+              ? {
+                  kind: 'running',
+                  title: '工作流运行中',
+                  detail: '可在上方查看工作流图谱与 Ticket 进展。',
+                  href: null,
+                  linkLabel: null,
+                }
+              : {
+                  kind: 'waiting_human',
+                  title: '等待下一步调度',
+                  detail: null,
+                  href: null,
+                  linkLabel: null,
+                },
       summaryText:
         nodes.length > 0
           ? `已规划 ${nodes.length} 个执行节点。`
@@ -1304,7 +1535,7 @@ export function buildWorkflowFallbackViewModel(
       canResume: false,
       canCancel: false,
       logsPayload: data,
-      cliStatusCmd: `pnpm keel workflows`,
+      cliStatusCmd: `pnpm keel managed workflow-status ${wf.id}`,
     },
   }
 }

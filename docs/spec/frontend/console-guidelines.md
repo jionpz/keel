@@ -2,7 +2,7 @@
 
 > 来源：前端重构（`web/` + `src/cli/console*.ts`）。
 > 定位依然是 Fact Plane 与 Control Plane 的**消费者**：所有事实读取均走 `asRole('keel_control')` 的只读 `SELECT`，
-> 所有写操作转调既有的决策 / 澄清 / 控制事务，不在前端复制状态机逻辑。
+> 所有写操作转调既有的决策 / 澄清 / 对账 / 重试 / 控制事务，不在前端复制状态机逻辑。
 
 ## 形态：React + TypeScript + Ant Design + Vite SPA
 
@@ -21,33 +21,33 @@
 
 读路径（全部 `asRole('keel_control')` + `SELECT`）：
 
-- `GET /api/meta`：下发状态标签（legacy + managed）、事件标签、主路径与转移表元数据；
-- `GET /api/tasks`：返回 legacy `tasks` 与完整注册表 `repos`；
-- `GET /api/tasks/:id`：返回 legacy 任务详情（`task / runs / events / artifacts / feedbacks / timers`）；
-- `GET /api/workflows`：返回 managed 工作流汇总与 `WORKFLOW_NODE_SELECT` 展开的 `tickets`；
+- `GET /api/meta`：下发状态标签、事件标签、主路径与转移表元数据；
+- `GET /api/workflows`：返回 managed 工作流汇总、仓库注册表 `repos` 与 `WORKFLOW_NODE_SELECT` 展开的 `tickets`；
 - `GET /api/workflows/:id`：返回单个工作流的图、节点与证据；
 - `GET /api/tickets/:id`：返回单个 managed ticket 的完整详情（`ticket / node / siblings / stages / events / decisions / proposals / resolutions / actions / checkTargets / evidence`）；
-- `GET /api/stats`：近 14 天与累计历史统计（legacy 口径）。
+- `GET /api/repos/:id/queue-status`：只读查询尚未建单的 GitHub Issue 入口排队/阻塞状态（`repo_issue_intake_status`）。
 
 写路径（全部要求会话登录 + `writeRejection` 四道校验）：
 
 - Managed Ticket：
-  - `POST /api/tickets/:id/decision`：转调 `answerManagedTicketDecision` / `overrideManagedTicketDecision`；
+  - `POST /api/tickets/:id/decision`：转调 `answerManagedTicketDecision` / `overrideManagedTicketDecision`（遇到 `check.reobserve` 类别自动转调 `answerCheckReobservation`）；
+  - `POST /api/tickets/:id/pr-decision`：转调 `resolveManagedPrDecision`（批准合并 / 退回返工 / 否决关闭 PR）；
   - `POST /api/tickets/:id/control`：转调 `pauseManagedTicket` / `resumeManagedTicket` / `cancelManagedTicket`；
-- Legacy Task：
-  - `POST /api/tasks/:id/decide`、`POST /api/tasks/:id/answer`：转调 `src/cli/decide.ts`；
-  - `POST /api/tasks/:id/control`：转调 `src/control/task-control.ts`。
+  - `POST /api/tickets/:id/reconcile-pr`：转调只读远端 PR 状态对账（适用于已绑定 PR 且处于 `PAUSED` 的工作项）；
+  - `POST /api/tickets/:id/reobserve-checks`：转调检查目标重新观测（适用于 `PR_CHECKS_FAILED` 且尚未消耗复检额度的工作项）；
+- Managed Workflow：
+  - `POST /api/workflows/:id/retry`：转调 `retryManagedWorkflow` 恢复暂停或含失败节点的工作流。
 
 四道写校验（`writeRejection`）：`Host` 回环、`Origin` 同源、`Content-Type: application/json`、`X-Keel-Console` 等于进程启动随机令牌。
 
 ## 三栏工作台与多视图结构
 
-- **顶部导航栏（`TopBar`）**：`Keel` 标识 + 面包屑导航（视图切换：`项目工作台 / 总览 / 工作流图谱`，以及项目切换与当前 Issue 切换）+ 全局搜索入口（`⌘K` / `Ctrl+K` 调起 `CommandPalette` 搜索任务、项目、分支或提交）+ 同步状态 / 5s 自动轮询开关 / 主题切换 / 退出登录。
+- **顶部导航栏（`TopBar`）**：`Keel` 标识 + 面包屑导航（视图切换：`项目工作台 / 总览 / 工作流图谱`，以及项目切换与当前 Issue 切换）+ **待你处理快捷跳转**（存在 `needsYou > 0` 时显示琥珀色胶囊 `待你处理 · N`，点击直接跳入下一待裁决项并支持循环切换）+ 全局搜索入口（`⌘K` / `Ctrl+K` 调起 `CommandPalette` 搜索任务、项目、分支或提交）+ 同步状态 / 5s 自动轮询开关 / 主题切换 / 退出登录。
 - **三栏主工作台（默认视图 `workspace`）**：
-  - **左栏（`ProjectSidebar`）**：项目短名与 GitHub/GitLab 仓库外链、`Issue` 列表（按 ADR-0013 单一 `workItems()` 投影，选中态翡翠绿浅底高亮）、`关系`（依赖与关联节点跳转）、`关联 PR`（真实 `managed_check_target` / `managed_action_outbox` 或 legacy PR 事件状态）。
-  - **中栏（`CenterTimeline`）**：工作项标题与状态标签、阶段进度条（`计划 → 开发 → 验证 → 评审 → 交付`；只显示阶段名与状态，不重复阶段结论；宽屏横向排列，三栏中栏放不下时切成纵向清单）、经 `workflowRequest.ts` 拆解后的 `Issue 内容` / `目标与验收`（以 GFM Markdown 渲染，禁用原始 HTML 并拦截非安全链接，同时在副标题区提供原 Issue 外链）、`团队动态` 垂直时间线（支持 `全部 / 仅工具事件` 切换及事件载荷展开）。阶段卡用统一阶段收据展示：`执行者说明`（claim，只写意图）在前，commit/检查/open finding 等 Control 事实随后，下一步由门禁推导；技术 `summary` 留在展开区。
-  - **右栏（`RightInspector`）**：`<阶段> · 当前步骤`、实时活跃度横幅（严格按 `last_progress_at` 区分活跃 / 沉默 / 可能卡死 / 暂无信号，不拿心跳冒充执行进展）、`实时摘要 / 完整对话 / 产物与 Diff` 切换、候选提交 SHA（点击复制）与最新工具事件、`与<角色>对话` 交互区（待人工节点时直接提交决策/答复，运行中诚实展示只读提示与暂停入口）、以及可折叠 `完整日志与 CLI 命令`。右栏只回答当前/下一步与介入点，不再重复阶段卡里的 claim；技术原文 `summary` 仍保留在“执行摘要（原文）”。
-- **总览与工作流视图（`OverviewView` / `WorkflowView`）**：通过顶栏面包屑切换，保持统一翡翠绿视觉语言。工作流节点表显示“最近阶段收据”（claim + Control 事实），证据表只保留阶段、有效/失效数、最近提交等证据字段，不再重复摘要列；证据行展开仍可查看原始 result 字段。
+  - **左栏（`ProjectSidebar`）**：项目短名与仓库外链、工作项筛选胶囊（项目较多时出现 `全部 / 待处理 / 进行中`）、`Issue` 列表（按 ADR-0013 单一 `workItems()` 投影，选中态翡翠绿浅底高亮，按 `completion_target` 准确区分 `待自动合并` 与已完成态）、条件显示 `待接单队列`（解释并发排队与前置阻塞原因）、`关系`（依赖与关联节点跳转）、`关联 PR`。
+  - **中栏（`CenterTimeline`）**：工作项标题与状态标签、阶段进度条（`计划 → 开发 → 验证 → 评审 → 交付`；点击展开对应阶段卡，再按同一节点即可收回；5s 后台轮询不再强制打断用户手动收起的状态）、经 `workflowRequest.ts` 拆解后的 `Issue 内容` / `目标与验收`（以 GFM Markdown 渲染，禁用原始 HTML 并拦截非安全链接，同时在副标题区提供原 Issue 外链）、`团队动态` 垂直时间线（仅在存在工具事件时显示 `全部 / 仅工具事件` 切换）。阶段卡用统一阶段收据展示：`执行者说明`（claim，只写意图）在前，commit/检查/open finding 等 Control 事实随后，下一步由门禁推导。
+  - **右栏（`RightInspector`）**：`<阶段> · 当前步骤` 与语义化「下一步」直达卡片（按状态提供 `同步 PR 状态` / `重新检查 CI` / `重试工作流` 一键执行，而非让用户去翻 CLI）、实时活跃度横幅、候选提交 SHA（点击复制且按钮态即时反馈）与实际阶段费用汇总、`与系统对话 / 人工裁决` 交互区（随选项意图动态呈现 `批准合并` / `退回返工` / `否决并关闭 PR` / `提交决定`，选中需理由项自动聚焦输入框，切选项或后台轮询不清空已输入备注；危险操作「取消」前保留视觉隔离与二次确认）、以及可折叠 `完整日志与 CLI 命令`（所有命令与真实 `pnpm keel managed ...` 语法完全一致）。
+- **总览与工作流视图（`OverviewView` / `WorkflowView`）**：通过顶栏面包屑切换，保持统一翡翠绿视觉语言。总览页活跃列表严格排除已合并/已归档项；工作流图谱对可重试的 `PAUSED` / `FAILED` 节点直接提供一键「重试工作流 / 重试节点」。
 
 ## 鉴权与会话
 

@@ -57,6 +57,7 @@ export interface WorkflowNodeSummary {
   readonly status?: string
   readonly ticket_task_id?: string | null
   readonly ticket_status?: string | null
+  readonly ticket_completion_target?: string | null
   readonly current_stage?: string | null
   readonly ticket_error?: string | null
   readonly decision_status?: string | null
@@ -77,6 +78,7 @@ export interface WorkflowNodeSummary {
   readonly workflow_status?: string | null
   readonly workflow_request?: string | null
   readonly workflow_external_issue?: string | null
+  readonly workflow_completion_target?: string | null
 }
 
 export interface WorkflowRecord {
@@ -116,6 +118,8 @@ export interface WorkItem {
   readonly workflow_id?: string | null
   readonly ticket_task_id?: string | null
   readonly node_key?: string | null
+  readonly node_status?: string | null
+  readonly completion_target?: string | null
   readonly ticket_id?: string | null
   readonly external_issue?: string | null
   readonly current_stage?: string | null
@@ -250,10 +254,39 @@ export interface CheckTargetRecord {
   readonly head_sha: string
   readonly required_checks: readonly unknown[]
   readonly status: 'PENDING' | 'CHECKING' | 'READY' | 'FAILED'
+  readonly failure_kind?: string | null
+  readonly reobserve_deadline_at?: string | null
   readonly attempts: number
   readonly last_observed_at: string | null
   readonly last_error: string | null
   readonly updated_at: string
+}
+
+export interface RepoQueueIntakeItem {
+  readonly issue_number: number
+  readonly issue_title: string
+  readonly status: 'queued_capacity' | 'blocked_dependency' | 'filtered_out'
+  readonly reason: string
+  readonly blocker_numbers: readonly number[]
+  readonly active_count: number | null
+  readonly concurrency_limit: number | null
+  readonly comment_id: number | null
+  readonly first_seen_at: string
+  readonly updated_at: string
+}
+
+export interface RepoQueueStatusResponse {
+  readonly ok?: boolean
+  readonly counts: {
+    readonly running: number
+    readonly waiting_human: number
+    readonly queued_capacity: number
+    readonly blocked_dependency: number
+    readonly filtered_out: number
+  }
+  readonly queued_capacity: readonly RepoQueueIntakeItem[]
+  readonly blocked_dependency: readonly RepoQueueIntakeItem[]
+  readonly filtered_out: readonly RepoQueueIntakeItem[]
 }
 
 export interface TicketDetailResponse {

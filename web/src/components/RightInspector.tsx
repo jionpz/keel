@@ -17,9 +17,10 @@ import {
   UserOutlined,
 } from '@ant-design/icons'
 import { Alert, Button, Collapse, Input, Popconfirm, Segmented, Space, Tag, Tooltip } from 'antd'
-import { useEffect, useState } from 'react'
+import type { TextAreaRef } from 'antd/es/input/TextArea'
+import { useEffect, useRef, useState } from 'react'
 import { postAction } from '../api.js'
-import type { WorkspaceDetailModel } from '../utils/detailViewModel.js'
+import type { NextStepInlineAction, WorkspaceDetailModel } from '../utils/detailViewModel.js'
 import { fmtClock, parseUnifiedDiff } from '../utils/format.js'
 import { isMacPlatform, useCopyFeedback } from '../utils/uiHelpers.js'
 import { Disclosure } from './Disclosure.js'
@@ -32,7 +33,7 @@ interface RightInspectorProps {
   readonly onFocusTimelineEvent?: (eventId: string) => void
 }
 
-type PendingAction = 'pause' | 'resume' | 'cancel' | 'submit' | null
+type PendingAction = 'pause' | 'resume' | 'cancel' | 'submit' | 'inline' | null
 
 function getGateReasonError(
   gate: NonNullable<WorkspaceDetailModel['inspector']['gate']> | null,
@@ -76,15 +77,34 @@ export function RightInspector({
   )
   const [note, setNote] = useState('')
   const [pendingAction, setPendingAction] = useState<PendingAction>(null)
-  const [actionMsg, setActionMsg] = useState<{ kind: 'success' | 'error'; text: string } | null>(
-    null,
-  )
+  const [actionMsg, setActionMsg] = useState<{
+    kind: 'success' | 'error'
+    text: string
+    area?: 'top' | 'gate'
+  } | null>(null)
   const [showOverride, setShowOverride] = useState(false)
+  const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false)
+  const noteInputRef = useRef<TextAreaRef | null>(null)
   const { copiedKey, failedKey, copy } = useCopyFeedback()
   const isMac = isMacPlatform()
   const submitShortcut = isMac ? '⌘↵' : 'Ctrl+Enter'
 
   const busy = pendingAction !== null
+  const gate = inspector.gate
+
+  // 当同一工作项下 gate 选项变化时，同步有效选中项但不清空用户正在输入的备注
+  useEffect(() => {
+    if (!gate || gate.options.length === 0) return
+    if (!gate.options.some((opt) => opt.id === selectedOption)) {
+      setSelectedOption(gate.suggestedOptionId ?? gate.options[0]?.id ?? '')
+    }
+  }, [gate, selectedOption])
+
+  const focusNoteInput = () => {
+    window.requestAnimationFrame(() => {
+      noteInputRef.current?.focus?.()
+    })
+  }
 
   // 成功提示 3.2 秒后温和自动收回，失败提示保持供排查
   useEffect(() => {
@@ -94,6 +114,43 @@ export function RightInspector({
     }, 3200)
     return () => window.clearTimeout(timer)
   }, [actionMsg])
+
+  const handleInlineAction = async (action: NextStepInlineAction) => {
+    setPendingAction('inline')
+    setActionMsg(null)
+    try {
+      if (action.kind === 'reconcile_pr') {
+        const res = await postAction<{
+          ok?: boolean
+          error?: string
+          reason?: string | null
+          pullRequest?: { number?: number; state?: string; disposition?: string }
+        }>(`/api/tickets/${encodeURIComponent(action.targetId)}/reconcile-pr`, {})
+        const prNum = res.pullRequest?.number ? `PR #${res.pullRequest.number}` : '关联 PR'
+        const summary =
+          res.reason === 'PR_CLOSED_UNMERGED'
+            ? `${prNum} 已关闭且未合并，可触发重驱动或取消工作项。`
+            : res.reason === 'PR_MERGED_EVIDENCE_MISSING'
+              ? `${prNum} 在远端已合并，但缺少已接纳的检查证据。`
+              : `${prNum} 远端状态正常（${res.pullRequest?.state ?? 'open'}），已同步对账结果。`
+        setActionMsg({ kind: 'success', text: summary })
+      } else if (action.kind === 'reobserve_checks') {
+        await postAction(`/api/tickets/${encodeURIComponent(action.targetId)}/reobserve-checks`, {})
+        setActionMsg({ kind: 'success', text: '已重新发起 CI 检查，正在同步最新状态…' })
+      } else if (action.kind === 'retry_workflow') {
+        await postAction(`/api/workflows/${encodeURIComponent(action.targetId)}/retry`, {})
+        setActionMsg({ kind: 'success', text: '已重新调度工作流，正在同步最新状态…' })
+      }
+      onActionSuccess()
+    } catch (err) {
+      setActionMsg({
+        kind: 'error',
+        text: err instanceof Error ? err.message : '操作失败',
+      })
+    } finally {
+      setPendingAction(null)
+    }
+  }
 
   const handleControl = async (action: 'pause' | 'resume' | 'cancel' | 'takeover') => {
     setPendingAction(action === 'takeover' ? 'resume' : action)
@@ -155,19 +212,19 @@ export function RightInspector({
       }
       setNote('')
       setShowOverride(false)
-      setActionMsg({ kind: 'success', text: '已提交，正在同步最新状态…' })
+      setActionMsg({ kind: 'success', text: '已提交，正在同步最新状态…', area: 'gate' })
       onActionSuccess()
     } catch (err) {
       setActionMsg({
         kind: 'error',
         text: err instanceof Error ? err.message : '提交失败',
+        area: 'gate',
       })
     } finally {
       setPendingAction(null)
     }
   }
 
-  const gate = inspector.gate
   const isActionableGate = gate !== null && (gate.kind !== 'managed_override' || showOverride)
 
   // 统一衍生 reasonCheck，使输入框占位文案、禁用状态和提交校验 100% 一致
@@ -208,7 +265,23 @@ export function RightInspector({
         ? 'summary'
         : tab
 
-  const hasNextStepActions = Boolean(inspector.nextStep.href) || Boolean(inspector.latestEventId)
+  const hasNextStepActions =
+    Boolean(inspector.nextStep.inlineAction) ||
+    Boolean(inspector.nextStep.href) ||
+    Boolean(inspector.latestEventId)
+
+  const gateSubmitLabel =
+    gate?.kind === 'managed_override'
+      ? '确认覆盖'
+      : gate?.kind === 'managed_pr_decision'
+        ? selectedOption === 'approve'
+          ? '批准合并'
+          : selectedOption === 'rework'
+            ? '退回返工'
+            : selectedOption === 'reject'
+              ? '否决并关闭 PR'
+              : '提交决定'
+        : '提交决定'
 
   const sendButton = (
     <Button
@@ -219,7 +292,7 @@ export function RightInspector({
       loading={pendingAction === 'submit'}
       onClick={isDestructiveGate ? undefined : () => void handleSubmitGate()}
     >
-      发送
+      {gateSubmitLabel}
     </Button>
   )
 
@@ -258,27 +331,36 @@ export function RightInspector({
             </Tooltip>
           )}
           {inspector.canCancel && (
-            <Popconfirm
-              title={`确认取消「${model.title}」？`}
-              description="取消后将进入终态，无法恢复执行。"
-              okText="确认取消"
-              cancelText="先不取消"
-              okButtonProps={{ danger: true, loading: pendingAction === 'cancel' }}
-              placement="bottomRight"
-              onConfirm={() => handleControl('cancel')}
-            >
-              <Tooltip title="取消该 Ticket">
-                <Button
-                  size="small"
-                  danger
-                  icon={<StopOutlined />}
-                  loading={pendingAction === 'cancel'}
-                  disabled={busy}
-                  aria-label="取消该 Ticket"
-                  style={{ marginLeft: 4 }}
-                />
-              </Tooltip>
-            </Popconfirm>
+            <>
+              {(inspector.canPause || inspector.canResume) && (
+                <span className="keel-control-sep" aria-hidden="true" />
+              )}
+              <Popconfirm
+                open={cancelConfirmOpen}
+                onOpenChange={setCancelConfirmOpen}
+                title={`确认取消「${model.title}」？`}
+                description="取消后将进入终态，无法恢复执行。"
+                okText="确认取消"
+                cancelText="先不取消"
+                okButtonProps={{ danger: true, loading: pendingAction === 'cancel' }}
+                placement="bottomRight"
+                onConfirm={() => {
+                  setCancelConfirmOpen(false)
+                  void handleControl('cancel')
+                }}
+              >
+                <Tooltip title="取消该 Ticket" {...(cancelConfirmOpen ? { open: false } : {})}>
+                  <Button
+                    size="small"
+                    danger
+                    icon={<StopOutlined />}
+                    loading={pendingAction === 'cancel'}
+                    disabled={busy}
+                    aria-label="取消该 Ticket"
+                  />
+                </Tooltip>
+              </Popconfirm>
+            </>
           )}
         </Space>
       </div>
@@ -297,9 +379,9 @@ export function RightInspector({
         <span>{inspector.bannerTitle}</span>
       </div>
 
-      {/* 控制或提交反馈常驻此处，确保即使无对话或处于 Diff 标签也清晰可见 */}
-      <SmoothCollapse open={actionMsg !== null}>
-        {actionMsg ? (
+      {/* 控制与下一步反馈展示在顶部按钮附近；决策提交反馈原地展示在交互区 */}
+      <SmoothCollapse open={actionMsg !== null && actionMsg.area !== 'gate'}>
+        {actionMsg && actionMsg.area !== 'gate' ? (
           <Alert
             type={actionMsg.kind}
             title={actionMsg.text}
@@ -318,10 +400,25 @@ export function RightInspector({
         )}
         {hasNextStepActions && (
           <div className="keel-next-step-actions">
-            {inspector.nextStep.href && (
+            {inspector.nextStep.inlineAction && (
               <Button
                 size="small"
                 type="primary"
+                loading={pendingAction === 'inline'}
+                disabled={busy}
+                onClick={() => {
+                  if (inspector.nextStep.inlineAction) {
+                    void handleInlineAction(inspector.nextStep.inlineAction)
+                  }
+                }}
+              >
+                {inspector.nextStep.inlineAction.label}
+              </Button>
+            )}
+            {inspector.nextStep.href && (
+              <Button
+                size="small"
+                type={inspector.nextStep.inlineAction ? 'default' : 'primary'}
                 href={inspector.nextStep.href}
                 target="_blank"
                 rel="noreferrer"
@@ -492,7 +589,13 @@ export function RightInspector({
                 size="small"
                 type="link"
                 style={{ marginLeft: 'auto', padding: 0 }}
-                onClick={() => setShowOverride((v) => !v)}
+                onClick={() => {
+                  setShowOverride((v) => {
+                    const next = !v
+                    if (next) focusNoteInput()
+                    return next
+                  })
+                }}
               >
                 {showOverride ? '收起覆盖' : '人工覆盖'}
               </Button>
@@ -546,7 +649,15 @@ export function RightInspector({
                     className={`keel-decision-option keel-pressable${isSel ? ' selected' : ''}`}
                     style={{ textAlign: 'left' }}
                     aria-pressed={isSel}
-                    onClick={() => setSelectedOption(opt.id)}
+                    onClick={() => {
+                      setSelectedOption(opt.id)
+                      if (
+                        gate.kind === 'managed_override' ||
+                        (gate.kind === 'managed_pr_decision' && opt.id !== 'approve')
+                      ) {
+                        focusNoteInput()
+                      }
+                    }}
                   >
                     <div className="keel-decision-option-head">
                       <span className={`keel-option-radio${isSel ? ' selected' : ''}`} />
@@ -570,6 +681,7 @@ export function RightInspector({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
                 <Input.TextArea
+                  ref={noteInputRef}
                   autoSize={{ minRows: 1, maxRows: 3 }}
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
@@ -612,6 +724,19 @@ export function RightInspector({
               )}
             </div>
           )}
+
+          <SmoothCollapse open={actionMsg?.area === 'gate'}>
+            {actionMsg?.area === 'gate' ? (
+              <Alert
+                type={actionMsg.kind}
+                title={actionMsg.text}
+                showIcon
+                closable={actionMsg.kind === 'error'}
+                onClose={() => setActionMsg(null)}
+                style={{ fontSize: 12 }}
+              />
+            ) : null}
+          </SmoothCollapse>
         </div>
       )}
 
@@ -661,6 +786,20 @@ export function RightInspector({
                           : '复制 timeline 命令'}
                     </Button>
                   )}
+                </div>
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--keel-ink-2)',
+                    background: 'var(--keel-surface-subtle)',
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    wordBreak: 'break-all',
+                  }}
+                >
+                  <div>{inspector.cliStatusCmd}</div>
+                  {inspector.cliTimelineCmd && <div>{inspector.cliTimelineCmd}</div>}
                 </div>
                 <pre
                   className="mono"

@@ -78,8 +78,16 @@ function terminalOf(entries: readonly TimelineEntry[]): TimelineEntry | null {
 function stageTone(
   last: TimelineEntry | null,
   entries: readonly TimelineEntry[],
+  stepStatus?: string,
 ): TimelineStageTone {
   if (!last) {
+    if (stepStatus === 'done') return 'success'
+    if (stepStatus === 'failed') return 'failed'
+    if (stepStatus === 'active' || stepStatus === 'waiting') {
+      return entries.some((entry) => entry.rawType === 'ManagedTicketStageStarted')
+        ? 'running'
+        : 'info'
+    }
     return entries.some((entry) => entry.rawType === 'ManagedTicketStageStarted')
       ? 'running'
       : 'info'
@@ -140,7 +148,14 @@ function attemptSummary(
   return parts.join(' · ')
 }
 
-export function groupTimelineByStage(entries: readonly TimelineEntry[]): TimelineStageGroup[] {
+export function groupTimelineByStage(
+  entries: readonly TimelineEntry[],
+  steps?: readonly { readonly key: string; readonly status: string }[],
+): TimelineStageGroup[] {
+  const stepStatusByStage = new Map<string, string>()
+  if (steps) {
+    for (const step of steps) stepStatusByStage.set(step.key, step.status)
+  }
   const byStage = new Map<string, TimelineEntry[]>()
   for (const entry of entries) {
     const stage = stageOf(entry)
@@ -181,7 +196,7 @@ export function groupTimelineByStage(entries: readonly TimelineEntry[]): Timelin
 
       const last = terminalOf(stageEntries)
       const latest = stageEntries[stageEntries.length - 1] ?? null
-      const tone = stageTone(last, stageEntries)
+      const tone = stageTone(last, stageEntries, stepStatusByStage.get(stage))
       const findingsCount = stageEntries.reduce(
         (count, entry) => count + (entry.findings?.length ?? 0),
         0,

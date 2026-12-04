@@ -84,4 +84,37 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
       spy.mockRestore()
     }
   })
+
+  it('省略 --repo 时优先匹配 cwd Git origin，未命中时自动汇总所有已注册仓库', async () => {
+    const repoId = randomUUID()
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label)
+         VALUES ($1, 'github', 'https://github.com/acme/cwd-detected.git', 'main', 'managed', 'keel')`,
+        [repoId],
+      )
+    })
+
+    const lines: string[] = []
+    const spy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(' '))
+    })
+    try {
+      await statusMain([], {
+        detectOriginUrl: () => 'https://github.com/acme/cwd-detected.git',
+      })
+      expect(lines.join('\n')).toContain('https://github.com/acme/cwd-detected.git')
+
+      lines.length = 0
+      await statusMain(['--json'], {
+        detectOriginUrl: () => null,
+      })
+      const parsed = JSON.parse(lines.join('\n')) as {
+        repo: { id: string; remote_url: string }
+      }
+      expect(parsed.repo.id).toBe(repoId)
+    } finally {
+      spy.mockRestore()
+    }
+  })
 })
