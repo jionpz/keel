@@ -34,7 +34,7 @@ const MAX_REQUEST_CHARS = 16000
  *   1. `local_path` 已绑定且本地目录可用；
  *   2. 存在可用 route 包路径（`repo.route_package_path` 优先，其次 `KEEL_JSTACK_ROUTE_PACKAGE`）；
  *   3. route 包文件 ≤ 2 MiB、为合法 JSON 且通过 `validateRoutePackage`；
- *   4. `completion_target === 'pr_ready'`。
+ *   4. `completion_target` 为 `'pr_ready'` 或 `'merged'`。
  */
 export async function managedIngressPreflight(
   repo: RepoRow,
@@ -82,9 +82,13 @@ export async function managedIngressPreflight(
   const validated = validateRoutePackage(raw)
   if (!validated.ok) return validated
 
-  if (validated.value.package.completion_target !== 'pr_ready') {
+  const target = validated.value.package.completion_target
+  if (target !== 'pr_ready' && target !== 'merged') {
     return err(
-      makeError('SCHEMA_VIOLATION', 'managed ingress 需要 completion_target=pr_ready 的 route 包'),
+      makeError(
+        'SCHEMA_VIOLATION',
+        'managed ingress 需要 completion_target=pr_ready 或 merged 的 route 包',
+      ),
     )
   }
 

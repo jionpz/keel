@@ -327,14 +327,14 @@ const HELP = `用法: keel poller [--interval <ms>] [--concurrency <n>] [--ci pa
   KEEL_MODEL_PROFILES_FILE 部署方 profile JSON;KEEL_MODEL_PROFILE 选择其中一个 profile
   KEEL_MODEL_ALLOWLIST 逗号分隔的允许模型;配置中出现的模型必须命中,
                       否则启动即失败(不会等每轮 ingest 写库后才在 run 上失败)
-  KEEL_JSTACK_ROUTE_PACKAGE managed 仓库未设置 repo.route_package_path 时的全局 pr_ready route 包路径回退
+  KEEL_JSTACK_ROUTE_PACKAGE managed 仓库未设置 repo.route_package_path 时的全局 pr_ready / merged route 包路径回退
   KEEL_REVIEW_TRUSTED_REVIEWERS 外部 PR 审核可信作者名单（逗号分隔；默认空，为空时关闭外部审核返工）
   KEEL_REVIEW_HMAC_SECRET 外部 PR 审核标记的 HMAC-SHA256 共享密钥（默认空；配置后要求标记带合法 sig）
   KEEL_REVIEW_MAX_ROUNDS 每个 PR 外部审核返工轮数上限（默认 2）
 
 label 从 repo.issue_label 读取,不提供 --label:每个仓库可以不同。
 依赖检查开关从 repo.issue_dependency_check 读取,不提供 --issue-dependency-check。
-仓库 ingress_engine=managed 时基于 remote_mirror 创建 managed workflow（需 local_path 与 pr_ready route 包，并由 keel serve 持续推进至 PR_READY）。
+仓库 ingress_engine=managed 时基于 remote_mirror 创建 managed workflow（需 local_path 与 pr_ready 或 merged route 包，并由 keel serve 持续推进至 PR_READY 或自动合并）。
 timer-worker 负责 legacy 到期收割,poller 不处理 wall-clock timer。`
 
 /** `--ci` 缺省 real；只写标志（解析成 true）不静默落到 real —— 那会悄悄打真实 GitHub */

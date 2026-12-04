@@ -56,7 +56,7 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
 
   async function seedFixture(
     options: {
-      readonly completionTarget?: 'pr_ready' | 'branch_ready'
+      readonly completionTarget?: 'pr_ready' | 'branch_ready' | 'merged'
       readonly attachLocalPath?: boolean
       readonly routePackagePath?: string | null
       readonly defaultScopePaths?: readonly string[] | null
@@ -166,6 +166,12 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       const res = await managedIngressPreflight(f.row, {})
       expect(res.ok).toBe(false)
       if (!res.ok) expect(res.error.kind).toBe('SCHEMA_VIOLATION')
+    })
+
+    it('允许 completion_target=merged 的 route 包', async () => {
+      const f = await seedFixture({ completionTarget: 'merged' })
+      const res = await managedIngressPreflight(f.row, {})
+      expect(res).toEqual(ok({ routePackagePath: f.routePkg, scopePaths: ['*'] }))
     })
 
     it('default_scope_paths 为空默认全仓通配，配置后按配置传递', async () => {
