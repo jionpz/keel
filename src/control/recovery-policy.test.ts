@@ -26,13 +26,40 @@ describe('selectRecovery', () => {
     })
   })
 
-  it('同一绑定只重验一次，其他 SHA 独立计算', () => {
+  it('同一绑定只重验一次，失败且仍有代码返工额度时自动进入 rework，其他 SHA 独立计算', () => {
     const history: RecoveryInput['history'] = [
       { action: 'reverify', stage: input.stage, binding: input.binding, fingerprint: 'earlier' },
     ]
     expect(selectRecovery({ ...input, history })).toMatchObject({
+      action: 'rework',
+      reason: 'reverify_failed_auto_rework',
+      budget: 'code',
+    })
+    expect(
+      selectRecovery({ ...input, history, remaining: { ...input.remaining, code: 0 } }),
+    ).toMatchObject({
+      action: 'decide',
+      reason: 'budget_exhausted',
+      budget: null,
+    })
+    expect(
+      selectRecovery({
+        ...input,
+        history: [
+          ...history,
+          { action: 'rework', stage: input.stage, binding: input.binding, fingerprint: 'earlier' },
+        ],
+      }),
+    ).toMatchObject({
       action: 'decide',
       reason: 'no_progress',
+      budget: null,
+    })
+    expect(
+      selectRecovery({ ...input, history, failure: { ...input.failure, kind: 'environment' } }),
+    ).toMatchObject({
+      action: 'decide',
+      reason: 'environment_failure',
     })
     expect(
       selectRecovery({ ...input, binding: { ...input.binding, commit: 'different' }, history }),

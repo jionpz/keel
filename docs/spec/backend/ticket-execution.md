@@ -189,16 +189,17 @@ HEAD 和分支与输入相同，自报的 `worktree_head` 也须一致。失败�
   匹配同一提交、包、分支和 diff。符合条件时，任务保持在 `verify` 并实跑一次完整检查，
   保留原 execute 证据。重验必须包含原失败检查的命令和结果，缺少时暂停为
   `VERIFICATION_EVIDENCE_MISSING`。重验通过只说明这次检查已恢复。
-- 重验仍失败且有代码返工额度时，任务等待 `ticket.verify.targeted-rework`。该
-  `DecisionRequest` 绑定失败阶段、固定包、工作区和证据摘要。人工根据独立证据选择
-  批准定向返工或停止。Keel 重新核对决议版本、控制代次、工作区和证据，在持有原租约
-  的事务中登记 `ManagedTicketReworkRequested` 并转到 `execute`。
-- 需要基线对照时，人工须在独立隔离的工作区核对检查定义、依赖和执行环境的可比性。
-  当前阶段契约只保存检查命令与结果，缺少受信任的执行环境标识。Keel 不自动执行失败
-  记录中的命令或推断基线结论。缺少独立证据时，失败原因保持未明，任务等待人工。
-- 定向返工只获得一次派发。只有既有恢复门禁验证通过并带有实际改动的恢复点可以继续
-  这次派发。确认原提交或空提交会停在 `STAGE_GATE_FAILED`。接纳真实修复时计一轮代码
-  返工，随后在新提交上运行 verify。`rework_count` 与 review 共用三轮上限。
+- 重验仍失败且仍有代码返工额度与尝试预算时，Keel 免人工审批自动将该 verify 阶段标为
+  `REWORK`（保留结构化失败与恢复证据），在持有原租约的事务中登记
+  `ManagedTicketReworkRequested`（`reason='reverify_failed_auto_rework'`）并将
+  ticket 直接转回 `execute`（不生成 `ticket.verify.targeted-rework` 人工决策请求）。
+  若代码返工额度耗尽则暂停为 `REWORK_LIMIT`；历史已存在的 `MUST_STOP` 定向返工决定
+  仍保留原有复核恢复路径。
+- 需要基线对照或确认为非代码环境因素时，execute 仍可输出 `status=blocked` 与
+  `decision.kind=recovery` 申请环境恢复决定；缺少独立证据时，任务按约定暂停等待人工。
+- verify 自动返工与定向返工均绑定同一恢复门禁，只允许带有实际代码改动的提交继续；
+  确认原提交或空提交会停在 `STAGE_GATE_FAILED`。接纳真实修复时计一轮代码返工，
+  随后在新提交上运行 verify。`rework_count` 与 review 共用三轮上限。
 - 暂时的 verify 执行基础设施故障只重试一次原阶段。权限和协议错误直接暂停。重验、
   基础设施重试和定向返工从不可变阶段记录和事件读取额度。重启、`resume`、过期租约
   和重复审批保留已用额度。
