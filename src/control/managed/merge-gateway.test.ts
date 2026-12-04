@@ -227,6 +227,7 @@ async function setupZeroTouchWorkflow(options: SetupOptions) {
   const worktreeRoot = join(base, 'worktrees')
   await mkdir(worktreeRoot, { recursive: true })
   await run('git', ['init', '--bare', remote])
+  await run('git', ['--git-dir', remote, 'symbolic-ref', 'HEAD', 'refs/heads/main'])
   await run('git', ['init', '-b', 'main', root])
   await git(root, 'config', 'user.name', 'Keel Test')
   await git(root, 'config', 'user.email', 'keel@example.test')
@@ -697,14 +698,14 @@ describe('T4 独立评审门禁、红线降级与受控 merge_pr 网关', () => 
     })
     // 推进远端 bare repo 的 main 分支，使工作区分支真实落后
     const other = await mkdtemp(join(tmpdir(), 'keel-t4-upstream-'))
-    await run('git', ['clone', ctx.remote, other])
+    await run('git', ['clone', '--branch', 'main', ctx.remote, other])
     await git(other, 'config', 'user.name', 'Upstream Author')
     await git(other, 'config', 'user.email', 'upstream@example.test')
     await writeFile(join(other, 'UPSTREAM.md'), '# upstream\n')
     await git(other, 'add', '-A')
     await git(other, 'commit', '-m', 'upstream advance')
     const upstreamSha = await git(other, 'rev-parse', 'HEAD')
-    await git(other, 'push', 'origin', 'main')
+    await git(other, 'push', 'origin', 'HEAD:main')
 
     ctx.gateway.mergeableState = 'behind'
     const res = await runActionGatewayOnce(ctx.actionDeps)
