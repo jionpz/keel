@@ -71,6 +71,8 @@ const savedGithubToken = process.env.GITHUB_TOKEN
  */
 function runPollerMain(argv: readonly string[], deps: PollerMainDeps = {}): Promise<void> {
   return pollerMain(argv, {
+    maintain: async () => undefined,
+    listPrOpenTasks: async () => [],
     listIngestedTasks: async () => [],
     issueState: async () => ok<IssueState>({ state: 'open', closedAt: null }),
     cancelTask: async () =>

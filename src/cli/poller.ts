@@ -311,6 +311,8 @@ export interface PollerMainDeps {
   readonly provider?: GitHubProvider
   /** 可选覆盖接入可见性回调（省略时默认落库并通过 provider 原地同步评论） */
   readonly intakeVisibility?: PollerIntakeVisibilityHooks
+  /** 测试注入：覆盖每轮维护 hook（drainIssueWriteback / clarifications / spec supplements） */
+  readonly maintain?: () => Promise<void>
 }
 
 const HELP = `用法: keel poller [--interval <ms>] [--concurrency <n>] [--ci passed|failed|real]
@@ -450,11 +452,13 @@ export async function buildPollerRuntime(
   const now = options.now ?? deps.now ?? (() => new Date().toISOString())
   const log = options.log ?? deps.log ?? ((line) => console.log(JSON.stringify(line)))
   const pollerDeps: PollerDeps = {
-    maintain: async () => {
-      await drainIssueWriteback(provider, now())
-      await collectIssueClarifications(provider, now())
-      await syncManagedSpecSupplements(provider, now())
-    },
+    maintain:
+      deps.maintain ??
+      (async () => {
+        await drainIssueWriteback(provider, now())
+        await collectIssueClarifications(provider, now())
+        await syncManagedSpecSupplements(provider, now())
+      }),
     listRepos,
     listIssues:
       deps.listIssues ?? ((repo) => provider.listOpenIssues(repo.remote_url, repo.issue_label)),

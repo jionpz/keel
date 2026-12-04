@@ -144,6 +144,7 @@ Workflow → Agent Role → HarnessAdapter → Harness ─┬─▶ Model（Harn
 
 当前 legacy 的 `S-DONE` 以真实 PR merge 为准（ADR-0012），CI 通过只在
 `S-PR_OPEN` 自环。历史验收发生时的完成条件不替代现行条件。
+**维护冻结边界（ADR-0019 / #250）**：`legacy-v01` 引擎自 2026-12 起正式冻结在维护模式，仅保留故障修复与在途任务自然收尾；R1–R7 全部新能力（高风险分级加审、受限自动化控制通道、PR 后决策控制、受信任 Issue 规范补充、排队/阻塞可见性与合并模板/提交策略）仅在 `managed` 引擎演进，存量仓库通过 `keel migrate-repo` 迁入 `managed`。
 managed 的 `DONE` 是其固定 completion target 下全部节点归档，不能等同旧 `S-DONE`。
 
 ---
