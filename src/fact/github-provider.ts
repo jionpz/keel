@@ -40,7 +40,7 @@ import type {
   RequiredCheckObservationInput,
   RequiredCheckSnapshot,
 } from '../contracts/required-checks.js'
-import type { CiFailureEvidence } from '../shared/ci.js'
+import { type CiFailureEvidence, sanitizeCiDiagnosticText } from '../shared/ci.js'
 import {
   gitAuthSecrets,
   redactSecrets,
@@ -206,7 +206,11 @@ interface RawCheckRun {
   readonly completed_at?: string
   readonly check_suite?: { readonly id?: number }
   readonly app?: { readonly id?: number; readonly slug?: string }
-  readonly output?: { readonly title?: string | null }
+  readonly output?: {
+    readonly title?: string | null
+    readonly summary?: string | null
+    readonly text?: string | null
+  }
 }
 
 interface RawActionsRun {
@@ -250,6 +254,7 @@ interface RawCommitStatus {
   readonly context: string
   readonly state: string
   readonly target_url?: string
+  readonly description?: string | null
 }
 
 interface CommitCheckSnapshot {
@@ -1139,6 +1144,106 @@ export class GitHubProvider
     })
   }
 
+  private async checkRunAnnotations(
+    host: string,
+    slug: string,
+    checkId: number,
+    secrets: readonly string[],
+  ): Promise<readonly string[]> {
+    const response = await this.request(
+      host,
+      `/repos/${slug}/check-runs/${checkId}/annotations?per_page=20`,
+    )
+    if (!response.ok || response.value.status !== 200 || !Array.isArray(response.value.json)) {
+      return []
+    }
+    const entries: string[] = []
+    for (const item of response.value.json.slice(0, 20)) {
+      if (typeof item !== 'object' || item === null) continue
+      const row = item as {
+        readonly path?: unknown
+        readonly start_line?: unknown
+        readonly annotation_level?: unknown
+        readonly title?: unknown
+        readonly message?: unknown
+      }
+      if (typeof row.message !== 'string' || row.message.trim() === '') continue
+      const location =
+        typeof row.path === 'string' && row.path.trim() !== ''
+          ? typeof row.start_line === 'number' && Number.isSafeInteger(row.start_line)
+            ? `${row.path}:${row.start_line}`
+            : row.path
+          : ''
+      const level =
+        typeof row.annotation_level === 'string' && row.annotation_level.trim() !== ''
+          ? `[${row.annotation_level}] `
+          : ''
+      const title =
+        typeof row.title === 'string' && row.title.trim() !== '' ? `${row.title.trim()}: ` : ''
+      const formatted = sanitizeCiDiagnosticText(
+        `${location === '' ? '' : `${location} `}${level}${title}${row.message}`,
+        secrets,
+        300,
+      )
+      if (formatted !== '') entries.push(formatted)
+    }
+    return entries
+  }
+
+  private async failedCheckDetails(
+    host: string,
+    slug: string,
+    check: RawCheckRun,
+    conclusion: string,
+    workflows: ReadonlyMap<number, RawActionsRun>,
+  ): Promise<
+    Pick<RequiredCheckFact, 'failureTitle' | 'failureSummary' | 'failureExcerpt' | 'failedSteps'>
+  > {
+    if (['success', 'skipped', 'neutral', 'pending'].includes(conclusion)) return {}
+    const secrets = gitAuthSecrets(this.tokenCache.get(host) ?? this.explicitToken?.value)
+    const failureTitle =
+      typeof check.output?.title === 'string'
+        ? sanitizeCiDiagnosticText(check.output.title, secrets, 300)
+        : ''
+    const failureSummary =
+      typeof check.output?.summary === 'string'
+        ? sanitizeCiDiagnosticText(check.output.summary, secrets, 600)
+        : ''
+    const outputText =
+      typeof check.output?.text === 'string'
+        ? sanitizeCiDiagnosticText(check.output.text, secrets, 1400)
+        : ''
+    const annotations = await this.checkRunAnnotations(host, slug, check.id, secrets)
+    let failedSteps: readonly string[] = []
+    const suiteId = check.check_suite?.id
+    const workflow =
+      check.app?.slug === 'github-actions' && suiteId !== undefined
+        ? workflows.get(suiteId)
+        : undefined
+    if (workflow !== undefined) {
+      const jobs = await this.failedActionsJobs(host, slug, workflow, (value) =>
+        sanitizeCiDiagnosticText(value, secrets, 160),
+      )
+      const matchingJobs = jobs.filter((job) => job.name === check.name)
+      const selectedJobs = matchingJobs.length > 0 ? matchingJobs : jobs
+      failedSteps = selectedJobs.flatMap((job) =>
+        job.failedSteps.length > 0
+          ? job.failedSteps.map((step) => `${job.name}: ${step}`)
+          : [job.name],
+      )
+    }
+    const combined = [failureSummary, ...annotations, outputText]
+      .filter((part) => part !== '')
+      .join('\n')
+    const failureExcerpt = combined === '' ? '' : sanitizeCiDiagnosticText(combined, secrets, 2000)
+    return {
+      ...(failureTitle === '' ? {} : { failureTitle }),
+      ...(failureSummary === '' ? {} : { failureSummary }),
+      ...(failureExcerpt === '' ? {} : { failureExcerpt }),
+      ...(failedSteps.length === 0 ? {} : { failedSteps: failedSteps.slice(0, 10) }),
+    }
+  }
+
   async observeRequiredChecks(
     input: RequiredCheckObservationInput,
   ): Promise<Result<RequiredCheckSnapshot>> {
@@ -1165,22 +1270,40 @@ export class GitHubProvider
         required,
       )
       if (!snapshot.ok) return snapshot
+      const secrets = gitAuthSecrets(this.tokenCache.get(host) ?? this.explicitToken?.value)
       for (const check of snapshot.value.checks) {
+        const conclusion = checkConclusion(check)
+        const details = await this.failedCheckDetails(
+          host,
+          slug,
+          check,
+          conclusion,
+          snapshot.value.workflows,
+        )
         facts.push({
           name: check.name,
           source: 'check_run',
-          conclusion: checkConclusion(check),
+          conclusion,
           externalId: String(check.id),
           detailsUrl: check.details_url ?? null,
+          ...details,
         })
       }
       for (const status of snapshot.value.statuses) {
+        const failed = status.state === 'failure' || status.state === 'error'
+        const description =
+          failed && typeof status.description === 'string'
+            ? sanitizeCiDiagnosticText(status.description, secrets, 300)
+            : ''
         facts.push({
           name: status.context,
           source: 'commit_status',
           conclusion: status.state,
           externalId: String(status.id),
           detailsUrl: status.target_url ?? null,
+          ...(description === ''
+            ? {}
+            : { failureSummary: description, failureExcerpt: description }),
         })
       }
     }

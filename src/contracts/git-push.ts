@@ -5,6 +5,8 @@ export interface GitPushInput {
   readonly remoteUrl: string
   readonly headBranch: string
   readonly headSha: string
+  /** 同一分支自动返工重推时允许 fast-forward 的远端旧 HEAD SHA。 */
+  readonly expectedParentSha?: string
 }
 
 export interface GitPushResult {

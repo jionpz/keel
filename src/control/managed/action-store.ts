@@ -289,6 +289,28 @@ export async function getRepoBinding(
   return client === undefined ? asRole('keel_control', run) : run(client)
 }
 
+export async function getLastSucceededPushHeadSha(
+  taskId: string,
+  headBranch: string,
+  excludeIntentId: string,
+  client?: PoolClient,
+): Promise<string | null> {
+  const run = async (c: PoolClient): Promise<string | null> => {
+    const row = await c.query<{ head_sha: string }>(
+      `SELECT i.head_sha
+       FROM managed_action_outbox o
+       JOIN managed_action_intent i ON i.id=o.action_intent_id
+       WHERE i.task_id=$1 AND i.action='push_and_pr' AND i.head_branch=$2 AND i.id<>$3
+         AND o.status='SUCCEEDED'
+       ORDER BY o.updated_at DESC, o.created_at DESC
+       LIMIT 1`,
+      [taskId, headBranch, excludeIntentId],
+    )
+    return row.rows[0]?.head_sha ?? null
+  }
+  return client === undefined ? asRole('keel_control', run) : run(client)
+}
+
 export async function claimActionOutbox(now: string): Promise<ManagedActionOutboxClaim | null> {
   return asRole('keel_control', async (c) => {
     const candidates = await c.query<Record<string, unknown>>(

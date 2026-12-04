@@ -1,0 +1,555 @@
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ok, type Result } from '../../contracts/errors.js'
+import type {
+  PullRequestGateway,
+  PullRequestInfo,
+  PullRequestInput,
+} from '../../contracts/git-provider.js'
+import type {
+  RequiredCheckFact,
+  RequiredCheckGateway,
+  RequiredCheckObservationInput,
+  RequiredCheckSnapshot,
+} from '../../contracts/required-checks.js'
+import type { Context } from '../../contracts/types.js'
+import { asOwner, asRole, closePool } from '../../fact/db.js'
+import { GitCliPushGateway } from '../../fact/git-push.js'
+import type { DelegationPolicyVersion } from '../../generated/managed.js'
+import { sha256Text } from '../../shared/canonical-json.js'
+import { runActionGatewayOnce } from './action-gateway.js'
+import { runCheckGatewayOnce } from './check-gateway.js'
+import { recoverFailedPrChecks } from './check-rework.js'
+import { listCheckEvidence } from './check-store.js'
+import { recordDelegationPolicy } from './decision-store.js'
+import {
+  createManagedTicketTask,
+  getManagedTicket,
+  type ManagedTicketWorker,
+  tickManagedTicket,
+} from './ticket-runtime.js'
+import { fixtureTicketPackage } from './ticket-test-utils.js'
+import { diffDigest } from './ticket-workspace.js'
+
+vi.setConfig({ testTimeout: 30_000 })
+
+const run = promisify(execFile)
+const NOW = '2026-11-11T00:00:00.000Z'
+const LATER = '2026-11-11T00:01:00.000Z'
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const result = await run('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    },
+  })
+  return result.stdout.trim()
+}
+
+function policyFor(projectId: string): DelegationPolicyVersion {
+  return {
+    schema_version: '1.0',
+    id: randomUUID(),
+    policy_id: 'ci-rework-delivery',
+    version: 1,
+    project_id: projectId,
+    approved_by_owner: 'owner-test',
+    approved_at: '2026-11-01T00:00:00.000Z',
+    valid_from: '2026-11-01T00:00:00.000Z',
+    rules: [
+      {
+        id: 'push-and-pr',
+        decision_kinds: ['approval'],
+        actions: ['push_and_pr'],
+        resource_selectors: ['*'],
+        environments: ['production'],
+        reversibility: 'reversible',
+        impact_limits: {
+          environments: ['production'],
+          reversibilities: ['reversible'],
+          max_affected_resources: 8,
+        },
+        budget_limits: {},
+        required_evidence: [],
+        required_checks: ['ci/test'],
+        mode: 'delegated',
+      },
+    ],
+    created_at: '2026-11-01T00:00:00.000Z',
+  } as unknown as DelegationPolicyVersion
+}
+
+class TrackingPullRequestGateway implements PullRequestGateway {
+  readonly calls: PullRequestInput[] = []
+  private prNumber: number | null = null
+
+  async createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>> {
+    this.calls.push(input)
+    if (this.prNumber === null) {
+      this.prNumber = 17
+      return ok({ number: 17, url: 'https://github.com/acme/widget/pull/17', created: true })
+    }
+    return ok({
+      number: this.prNumber,
+      url: 'https://github.com/acme/widget/pull/17',
+      created: false,
+    })
+  }
+}
+
+class DynamicChecksGateway implements RequiredCheckGateway {
+  readonly bySha = new Map<string, readonly RequiredCheckFact[]>()
+
+  async observeRequiredChecks(
+    input: RequiredCheckObservationInput,
+  ): Promise<Result<RequiredCheckSnapshot>> {
+    const sha = input.expectedHeadSha ?? ''
+    const checks = this.bySha.get(sha) ?? []
+    return ok({
+      repoId: input.repoId,
+      repo: 'acme/widget',
+      remoteUrl: input.remoteUrl,
+      prNumber: input.prNumber,
+      prUrl: 'https://github.com/acme/widget/pull/17',
+      prState: 'open',
+      headBranch: 'ai/ci-rework',
+      baseBranch: 'main',
+      headSha: sha,
+      observedAt: input.observedAt,
+      checks,
+    })
+  }
+}
+
+beforeEach(async () => {
+  await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
+})
+
+afterAll(closePool)
+
+async function setupRepoAndTask() {
+  const base = await mkdtemp(join(tmpdir(), 'keel-ci-rework-'))
+  const remote = join(base, 'remote.git')
+  const root = join(base, 'repo')
+  await run('git', ['init', '--bare', remote])
+  await run('git', ['init', '-b', 'main', root])
+  await git(root, 'config', 'user.name', 'Keel Test')
+  await git(root, 'config', 'user.email', 'keel@example.test')
+  await writeFile(join(root, 'app.ts'), 'export const value = 0\n')
+  await git(root, 'add', '-A')
+  await git(root, 'commit', '-m', 'initial')
+  await git(root, 'checkout', '-b', 'ai/ci-rework')
+  const baseline = await git(root, 'rev-parse', 'HEAD')
+
+  const repoId = randomUUID()
+  const remoteUrl = `file://${remote}`
+  await asOwner((c) =>
+    c.query(
+      `INSERT INTO repo(id,provider,remote_url,default_branch,local_path)
+       VALUES($1,'local',$2,'main',$3)`,
+      [repoId, remoteUrl, root],
+    ),
+  )
+  const recorded = await recordDelegationPolicy(policyFor(repoId))
+  if (!recorded.ok) throw new Error(recorded.error.detail)
+
+  const packagePath = join(base, 'ticket-package.json')
+  await writeFile(
+    packagePath,
+    JSON.stringify({
+      ...fixtureTicketPackage({
+        ticketId: 'T3-CI-REWORK',
+        routeSize: 'XS',
+        completionTarget: 'pr_ready',
+      }),
+    }),
+  )
+  const created = await createManagedTicketTask(repoId, packagePath, root)
+  if (!created.ok) throw new Error(created.error.detail)
+  return {
+    base,
+    remote,
+    remoteUrl,
+    root,
+    baseline,
+    repoId,
+    taskId: created.value,
+  }
+}
+
+const workerTools = [
+  'read',
+  'grep',
+  'find',
+  'ls',
+  'edit',
+  'write',
+  'bash',
+  'Agent',
+  'web_search',
+  'fetch_content',
+]
+
+function makeWorker(options: {
+  readonly root: string
+  readonly baseline: string
+  readonly ciReworkLimit?: number
+  readonly onExecuteContext?: (ctx: Context) => void
+  readonly fixVersion?: { value: number }
+}): ManagedTicketWorker {
+  const fixVersion = options.fixVersion ?? { value: 1 }
+  return {
+    harness: 'pi',
+    toolInventory: workerTools,
+    ...(options.ciReworkLimit === undefined ? {} : { ciReworkLimit: options.ciReworkLimit }),
+    async run({ stage, context }) {
+      const usage = {
+        tokens_in: 10,
+        tokens_out: 10,
+        cost_usd: 0.01,
+        cost_basis: 'estimated' as const,
+      }
+      if (stage === 'execute') {
+        options.onExecuteContext?.(context)
+        const round = fixVersion.value++
+        await writeFile(join(options.root, 'app.ts'), `export const value = ${round}\n`)
+        await git(options.root, 'add', '-A')
+        await git(options.root, 'commit', '-m', `fix round ${round}`)
+        const commit = await git(options.root, 'rev-parse', 'HEAD')
+        return {
+          ok: true,
+          value: {
+            usage,
+            output: {
+              schema_version: '1.0',
+              stage: 'execute',
+              status: 'completed',
+              summary: `commit round ${round}`,
+              commit,
+            },
+          },
+        }
+      }
+      const head = await git(options.root, 'rev-parse', 'HEAD')
+      if (stage === 'verify') {
+        return {
+          ok: true,
+          value: {
+            usage,
+            output: {
+              schema_version: '1.0',
+              stage: 'verify',
+              status: 'completed',
+              summary: 'local checks ok',
+              worktree_head: head,
+              checks: [
+                {
+                  command: 'pnpm test',
+                  exit_code: 0,
+                  passed: true,
+                  output_digest: sha256Text('ok'),
+                  output_excerpt: 'ok',
+                },
+              ],
+            },
+          },
+        }
+      }
+      if (stage === 'review') {
+        const diff = await diffDigest(options.root, options.baseline, head)
+        if (!diff.ok) throw new Error(diff.error.detail)
+        return {
+          ok: true,
+          value: {
+            usage,
+            output: {
+              schema_version: '1.0',
+              stage: 'review',
+              status: 'completed',
+              summary: 'lgtm',
+              review: {
+                reviewed_commit: head,
+                diff_digest: diff.value,
+                findings: [],
+              },
+            },
+          },
+        }
+      }
+      return {
+        ok: true,
+        value: {
+          usage,
+          output: {
+            schema_version: '1.0',
+            stage: 'land',
+            status: 'completed',
+            summary: 'ready to push',
+            land: {
+              branch: 'ai/ci-rework',
+              commit: head,
+              action_intent: {
+                kind: 'push_and_pr',
+                remote: 'origin',
+                pr_title: 'T3 CI rework fixture',
+                pr_body: 'T3 CI rework body',
+              },
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+async function driveTicketToGateway(
+  taskId: string,
+  worker: ReturnType<typeof makeWorker>,
+): Promise<string> {
+  for (let i = 0; i < 6; i++) {
+    const tick = await tickManagedTicket(worker, taskId)
+    expect(tick.ok).toBe(true)
+    if (!tick.ok || tick.value === null) break
+    if (tick.value.status === 'WAITING_GATEWAY') break
+  }
+  const task = await getManagedTicket(taskId)
+  expect(task.ok).toBe(true)
+  if (!task.ok) throw new Error('missing task')
+  if (task.value.status !== 'WAITING_GATEWAY') {
+    throw new Error(`unexpected task status ${task.value.status}: ${task.value.last_error ?? ''}`)
+  }
+  return await git(task.value.worktree_path, 'rev-parse', 'HEAD')
+}
+
+describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
+  it('PR_CHECKS_FAILED 自动提取脱敏摘要回流修复，复用同一 PR fast-forward 重推直到 PR_READY', async () => {
+    const seeded = await setupRepoAndTask()
+    const pullRequests = new TrackingPullRequestGateway()
+    const checks = new DynamicChecksGateway()
+    const push = new GitCliPushGateway(null)
+    const executeContexts: Context[] = []
+    const worker = makeWorker({
+      root: seeded.root,
+      baseline: seeded.baseline,
+      onExecuteContext: (ctx) => executeContexts.push(ctx),
+    })
+
+    // 第一轮：完成四阶段并推送 SHA1 创建 PR #17
+    const sha1 = await driveTicketToGateway(seeded.taskId, worker)
+    checks.bySha.set(sha1, [
+      {
+        name: 'ci/test',
+        source: 'check_run',
+        conclusion: 'failure',
+        externalId: 'run-101',
+        detailsUrl: 'https://github.com/acme/widget/runs/101',
+        failureTitle: 'Unit test failed',
+        failureSummary: 'Assertion failed with ghp_secretToken1234567890abcdef',
+        failureExcerpt: 'src/app.ts:1 expected 1 got 0',
+        failedSteps: ['ci/test: Run unit tests'],
+      },
+    ])
+    const action1 = await runActionGatewayOnce({ push, pullRequests, now: () => NOW })
+    expect(action1.ok && action1.value?.status).toBe('SUCCEEDED')
+    expect(await git(seeded.remote, 'rev-parse', 'refs/heads/ai/ci-rework')).toBe(sha1)
+
+    // 远端 required check 红灯 → PR_CHECKS_FAILED，保存脱敏后的 failed_checks
+    const check1 = await runCheckGatewayOnce({ checks, now: () => LATER })
+    expect(check1.ok && check1.value?.status).toBe('FAILED')
+    const failedTask = await getManagedTicket(seeded.taskId)
+    expect(failedTask.ok && failedTask.value.status).toBe('PR_CHECKS_FAILED')
+    if (failedTask.ok) {
+      expect(JSON.stringify(failedTask.value.handoff)).not.toContain(
+        'ghp_secretToken1234567890abcdef',
+      )
+    }
+
+    // 不创建人工决策，tickManagedTicket 自动回流 execute
+    const reworkTick = await tickManagedTicket(worker, seeded.taskId)
+    expect(reworkTick).toEqual({
+      ok: true,
+      value: { taskId: seeded.taskId, status: 'READY', stage: 'land' },
+    })
+    const decisionRows = await asRole('keel_control', (c) =>
+      c.query('SELECT id FROM managed_decision_request WHERE managed_ticket_task_id=$1', [
+        seeded.taskId,
+      ]),
+    )
+    expect(decisionRows.rowCount).toBe(0)
+
+    // 第二轮 execute 注入 ci_failure 上下文与 ci_rework 指令
+    const sha2 = await driveTicketToGateway(seeded.taskId, worker)
+    expect(sha2).not.toBe(sha1)
+    expect(executeContexts.length).toBe(2)
+    const secondExecute = executeContexts[1]
+    expect(secondExecute?.sections.some((section) => section.id === 'ci_rework')).toBe(true)
+    const facts = JSON.parse(
+      secondExecute?.sections.find((section) => section.id === 'facts')?.content ?? '{}',
+    ) as {
+      ci_failure?: {
+        pr_number: number
+        round: number
+        failed_checks: Array<{ summary?: string; failedSteps?: string[] }>
+      }
+    }
+    expect(facts.ci_failure).toMatchObject({
+      pr_number: 17,
+      round: 1,
+    })
+    expect(facts.ci_failure?.failed_checks[0]?.summary).not.toContain('ghp_secretToken')
+    expect(facts.ci_failure?.failed_checks[0]?.failedSteps).toEqual(['ci/test: Run unit tests'])
+
+    // 第二轮 action gateway fast-forward 推送 SHA2 并复用 PR #17
+    checks.bySha.set(sha2, [
+      {
+        name: 'ci/test',
+        source: 'check_run',
+        conclusion: 'success',
+        externalId: 'run-202',
+        detailsUrl: 'https://github.com/acme/widget/runs/202',
+      },
+    ])
+    const action2 = await runActionGatewayOnce({ push, pullRequests, now: () => LATER })
+    expect(action2.ok && action2.value?.status).toBe('SUCCEEDED')
+    expect(pullRequests.calls).toHaveLength(2)
+    expect(await git(seeded.remote, 'rev-parse', 'refs/heads/ai/ci-rework')).toBe(sha2)
+
+    // 新 target 观测 SHA2 全绿 → PR_READY
+    const check2 = await runCheckGatewayOnce({ checks, now: () => LATER })
+    expect(check2.ok && check2.value?.status).toBe('READY')
+    const readyTask = await getManagedTicket(seeded.taskId)
+    expect(readyTask.ok && readyTask.value.status).toBe('PR_READY')
+    const evidence = await listCheckEvidence({ taskId: seeded.taskId })
+    expect(evidence).toHaveLength(2)
+  })
+
+  it('达到 CI 返工上限后停止自动重推，保留诊断现场并升级 WAITING_HUMAN', async () => {
+    const seeded = await setupRepoAndTask()
+    const pullRequests = new TrackingPullRequestGateway()
+    const checks = new DynamicChecksGateway()
+    const push = new GitCliPushGateway(null)
+    const worker = makeWorker({
+      root: seeded.root,
+      baseline: seeded.baseline,
+      ciReworkLimit: 1,
+    })
+
+    // 第 1 次失败 → 自动返工
+    const sha1 = await driveTicketToGateway(seeded.taskId, worker)
+    checks.bySha.set(sha1, [
+      {
+        name: 'ci/test',
+        source: 'check_run',
+        conclusion: 'failure',
+        externalId: 'run-1',
+        detailsUrl: null,
+        failureSummary: 'first failure',
+      },
+    ])
+    expect((await runActionGatewayOnce({ push, pullRequests, now: () => NOW })).ok).toBe(true)
+    expect((await runCheckGatewayOnce({ checks, now: () => LATER })).ok).toBe(true)
+    expect(await tickManagedTicket(worker, seeded.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'land' },
+    })
+
+    // 第 2 次继续失败 → 达到上限 1，升级人工
+    const sha2 = await driveTicketToGateway(seeded.taskId, worker)
+    checks.bySha.set(sha2, [
+      {
+        name: 'ci/test',
+        source: 'check_run',
+        conclusion: 'failure',
+        externalId: 'run-2',
+        detailsUrl: null,
+        failureSummary: 'persistent failure',
+      },
+    ])
+    expect((await runActionGatewayOnce({ push, pullRequests, now: () => LATER })).ok).toBe(true)
+    expect((await runCheckGatewayOnce({ checks, now: () => LATER })).ok).toBe(true)
+
+    const escalated = await tickManagedTicket(worker, seeded.taskId)
+    expect(escalated).toEqual({
+      ok: true,
+      value: { taskId: seeded.taskId, status: 'WAITING_HUMAN', stage: 'land' },
+    })
+    const task = await getManagedTicket(seeded.taskId)
+    expect(task.ok).toBe(true)
+    if (task.ok) {
+      expect(task.value.status).toBe('WAITING_HUMAN')
+      expect(task.value.last_error).toContain('CI_REWORK_LIMIT')
+      expect(task.value.pending_decision_id).not.toBeNull()
+      expect(JSON.stringify(task.value.handoff)).toContain('persistent failure')
+    }
+    // 再次 tick 不会继续推送或重复生成决策
+    expect(await tickManagedTicket(worker, seeded.taskId)).toEqual({ ok: true, value: null })
+    expect(pullRequests.calls).toHaveLength(2)
+  })
+
+  it('CHECK_TIMEOUT 不触发自动 CI 返工，GitCliPushGateway 拒绝非 fast-forward 分叉覆盖', async () => {
+    const seeded = await setupRepoAndTask()
+    const pullRequests = new TrackingPullRequestGateway()
+    const checks = new DynamicChecksGateway()
+    const push = new GitCliPushGateway(null)
+    const worker = makeWorker({
+      root: seeded.root,
+      baseline: seeded.baseline,
+    })
+
+    const sha1 = await driveTicketToGateway(seeded.taskId, worker)
+    expect(
+      await runActionGatewayOnce({
+        push,
+        pullRequests,
+        now: () => NOW,
+        checkTimeoutMs: 1_000,
+      }),
+    ).toMatchObject({ ok: true, value: { status: 'SUCCEEDED' } })
+
+    // 超时导致 PR_CHECKS_FAILED (failure_kind = 'CHECK_TIMEOUT')
+    const timedOut = await runCheckGatewayOnce({
+      checks,
+      now: () => '2026-11-11T00:05:00.000Z',
+    })
+    expect(timedOut.ok && timedOut.value?.status).toBe('FAILED')
+    expect(await recoverFailedPrChecks({ taskId: seeded.taskId })).toEqual({
+      ok: true,
+      value: null,
+    })
+
+    // 远端 HEAD 不等于 expectedParentSha 时拒绝推送
+    await writeFile(join(seeded.root, 'app.ts'), 'export const value = 99\n')
+    await git(seeded.root, 'add', '-A')
+    await git(seeded.root, 'commit', '-m', 'second commit')
+    const sha2 = await git(seeded.root, 'rev-parse', 'HEAD')
+    const rejected = await push.push({
+      worktreePath: seeded.root,
+      remoteUrl: seeded.remoteUrl,
+      headBranch: 'ai/ci-rework',
+      headSha: sha2,
+      expectedParentSha: '0'.repeat(40),
+    })
+    expect(rejected.ok).toBe(false)
+    if (!rejected.ok) expect(rejected.error.kind).toBe('CONFLICT')
+
+    // 若 expectedParentSha 匹配远端 sha1 但目标 sha 并不是 sha1 的后代（如回退到 baseline），同样拒绝
+    const nonAncestor = await push.push({
+      worktreePath: seeded.root,
+      remoteUrl: seeded.remoteUrl,
+      headBranch: 'ai/ci-rework',
+      headSha: seeded.baseline,
+      expectedParentSha: sha1,
+    })
+    expect(nonAncestor.ok).toBe(false)
+    if (!nonAncestor.ok) expect(nonAncestor.error.kind).toBe('CONFLICT')
+  })
+})

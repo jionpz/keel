@@ -2,6 +2,9 @@
 export const MANAGED_STAGE_TIMEOUT_MS = 15 * 60_000
 export const MANAGED_STAGE_CLEANUP_MS = 5_000
 
+/** 远端 PR required checks 失败后允许免审批自动回流修复重推的默认上限。 */
+export const MANAGED_TICKET_CI_REWORK_LIMIT = 2
+
 /**
  * 执行租约秒数 = 单次运行的最长墙钟 + 清理等待 + 60 秒余量。
  *
