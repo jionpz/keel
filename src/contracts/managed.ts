@@ -228,6 +228,7 @@ export interface ManagedWorkflow {
   readonly baseline_source?: 'local' | 'remote_mirror'
   readonly worktree_root: string
   readonly request: string
+  readonly intake_issue_body_digest?: string | null
   readonly scope_paths: readonly string[]
   readonly external_issue: string | null
   readonly completion_target: ManagedCompletionTarget

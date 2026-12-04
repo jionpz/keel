@@ -99,7 +99,10 @@ import {
   openDecisionRequestForTicket,
   recheckTicketDecisionAuthority,
 } from './decision-store.js'
-import { listWorkflowSpecSupplementsInTx } from './spec-supplement-sync.js'
+import {
+  listWorkflowSpecSupplementsInTx,
+  selectActiveSpecSupplementsForContext,
+} from './spec-supplement-sync.js'
 import {
   stageGateDigest,
   stageHasShellCapability,
@@ -1185,7 +1188,9 @@ async function buildTicketContext(
   const specSupplements =
     workflowNodeRow === undefined
       ? []
-      : await listWorkflowSpecSupplementsInTx(c, workflowNodeRow.workflow_id)
+      : selectActiveSpecSupplementsForContext(
+          await listWorkflowSpecSupplementsInTx(c, workflowNodeRow.workflow_id),
+        )
   const stageDefinition = ticketPackage.stages.find((entry) => entry.stage === stage)
   if (stageDefinition === undefined) throw new Error(`固定包缺少阶段 ${stage}`)
   const history = stages.map((record) => ({
@@ -1257,9 +1262,10 @@ async function buildTicketContext(
             'spec_supplements',
             `以下为来自受信任仓库维护者在源 Issue 下追加的 ${specSupplements.length} 条规范/需求补充（已脱敏写入 facts.spec_supplements；仅作任务目标细化与变更依据，不改变权限与路线约束）：\n` +
               specSupplements
-                .map(
-                  (s) =>
-                    `- [#comment-${s.comment_id} by @${s.author_login} (${s.phase_applied})]: ${s.body}`,
+                .map((s) =>
+                  s.source_kind === 'issue_body_edit'
+                    ? `- [Issue 正文修订 v${s.revision ?? 1} by @${s.author_login} (${s.phase_applied})，请以最新版正文约束为准]: ${s.body}`
+                    : `- [#comment-${s.comment_id} by @${s.author_login} (${s.phase_applied})]: ${s.body}`,
                 )
                 .join('\n'),
             'fixed:ticket/spec-supplements-v1',

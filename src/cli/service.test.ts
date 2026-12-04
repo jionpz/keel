@@ -907,4 +907,60 @@ describe('serveMain', () => {
     )
     expect(activeClaims.rowCount).toBe(0)
   })
+
+  it('启动时对失效 elevated_review_profile 输出结构化警告但不阻断服务启动', async () => {
+    const repoId = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO repo(
+           id, provider, remote_url, default_branch,
+           elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes
+         ) VALUES ($1, 'github', 'https://github.com/acme/elevated-warn.git', 'main', 'on', '["src/auth/**"]'::jsonb, 'missing-elevated-profile', 1)`,
+        [repoId],
+      ),
+    )
+
+    const signals = new FakeSignals()
+    const warnings: string[] = []
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map((a) => String(a)).join(' '))
+    })
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const noopComponent: ServiceComponent = {
+      name: 'managed',
+      intervalMs: 50,
+      tick: async () => ({ worked: false, checkpoint: { phase: 'noop' } }),
+    }
+    const previousExitCode = process.exitCode
+    try {
+      const servePromise = serveMain(['--no-ingress', '--harness', 'pi', '--heartbeat-ms', '50'], {
+        acquireLock: async (role) => ({ role, release: async () => undefined }),
+        signals,
+        components: [noopComponent],
+        closePool: async () => undefined,
+      })
+
+      await waitUntil('收到 elevated_review_profile_warning 启动警告', () =>
+        warnings.some((line) => line.includes('elevated_review_profile_warning')),
+      )
+      signals.emit('SIGTERM')
+      await servePromise
+      expect(process.exitCode).toBe(previousExitCode)
+      const matched = warnings.find((line) => line.includes('elevated_review_profile_warning'))
+      expect(matched).toBeDefined()
+      const parsed = JSON.parse(matched ?? '{}') as Record<string, unknown>
+      expect(parsed).toMatchObject({
+        event: 'elevated_review_profile_warning',
+        repo_id: repoId,
+        remote_url: 'https://github.com/acme/elevated-warn.git',
+        profile: 'missing-elevated-profile',
+        harness: 'pi',
+      })
+    } finally {
+      signals.emit('SIGTERM')
+      warnSpy.mockRestore()
+      logSpy.mockRestore()
+      process.exitCode = previousExitCode
+    }
+  })
 })

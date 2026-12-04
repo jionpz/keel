@@ -23,10 +23,19 @@ import {
   DEFAULT_SANDBOX_EXEC,
   type OsSandboxBackend,
 } from '../execution/isolation/os-sandbox.js'
+import {
+  checkElevatedReviewProfiles,
+  loadModelRoutingSettings,
+  type RepoElevatedReviewProfileCheckInput,
+} from '../execution/model-routing.js'
 import { asRole } from '../fact/db.js'
 import { resolveGitHubToken } from '../fact/github-auth.js'
 import type { CapabilityId, HarnessTier } from '../shared/ids.js'
 import { parseArgs } from './argv.js'
+import {
+  loadEnabledElevatedReviewRepos,
+  resolveReviewHarnessForEnv,
+} from './elevated-review-preflight.js'
 import { type HarnessId, resolveHarness } from './harness-options.js'
 
 type CommandOutcome = {
@@ -106,6 +115,7 @@ export interface DoctorDeps {
   readonly env?: NodeJS.ProcessEnv
   readonly now?: () => string
   readonly piModels?: () => unknown
+  readonly elevatedReviewRepos?: () => Promise<readonly RepoElevatedReviewProfileCheckInput[]>
 }
 
 interface HarnessSpec {
@@ -439,7 +449,8 @@ export async function collectDoctorReport(
   const run = deps.run ?? defaultRun
   const now = deps.now ?? (() => new Date().toISOString())
   const observedAt = now()
-  const requestedModel = (deps.env ?? process.env).KEEL_MODEL?.trim()
+  const env = deps.env ?? process.env
+  const requestedModel = env.KEEL_MODEL?.trim()
   const model = requestedModel === '' ? undefined : requestedModel
   const harnesses = SPECS.map((spec) => probeHarness(spec, deps, model))
   const selected = harnesses.find((harness) => harness.id === selectedHarness)
@@ -492,6 +503,24 @@ export async function collectDoctorReport(
     const result = await (deps.trial ?? readTrialStatus)(observedAt)
     if (result.ok) trial = trialSummary(result.value, warnings)
     else warnings.push(`试运行状态不可读取：${result.error.detail}`)
+  }
+
+  const routing = loadModelRoutingSettings(env)
+  if (!routing.ok) {
+    blockers.push(`模型路由配置无效：${routing.error.detail}`)
+  } else if (database.status === 'ready') {
+    const elevatedRepos = await (deps.elevatedReviewRepos ?? loadEnabledElevatedReviewRepos)()
+    const reviewHarness = resolveReviewHarnessForEnv(selectedHarness, env)
+    const profileIssues = checkElevatedReviewProfiles({
+      repos: elevatedRepos,
+      reviewHarness,
+      routing: routing.value,
+    })
+    for (const issue of profileIssues) {
+      blockers.push(
+        `仓库 ${issue.remoteUrl} 开启了 elevated_review，但加审模型配置 ${issue.profile ?? '(未配置)'} 不可用（harness=${issue.harness}）：${issue.detail}`,
+      )
+    }
   }
   return {
     format: 'keel-doctor/v1',

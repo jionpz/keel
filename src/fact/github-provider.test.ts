@@ -1473,6 +1473,32 @@ describe('getIssue', () => {
     })
   })
 
+  it('存在 user.login / author_association / updated_at 时一并提取', async () => {
+    routes.set(routeKey('GET', '/repos/acme/widget/issues/25'), () => ({
+      status: 200,
+      json: {
+        number: 25,
+        title: 'Maintainer edit',
+        body: 'updated body',
+        state: 'open',
+        user: { login: 'maintainer1' },
+        author_association: 'OWNER',
+        updated_at: '2026-12-04T10:00:00Z',
+        labels: [],
+      },
+    }))
+
+    const r = await provider().getIssue(REMOTE, 25)
+    expect(r.ok).toBe(true)
+    if (!r.ok) return
+    expect(r.value).toMatchObject({
+      number: 25,
+      author: 'maintainer1',
+      authorAssociation: 'OWNER',
+      updatedAt: '2026-12-04T10:00:00Z',
+    })
+  })
+
   it.each([
     {
       name: 'blocked_by > 0',

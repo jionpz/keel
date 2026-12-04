@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  checkElevatedReviewProfiles,
   configuredStageTimeoutS,
   loadModelProfilesFile,
   loadModelRoutingSettings,
@@ -679,5 +680,63 @@ describe('preflightModelRouting · 启动前检查全部配置', () => {
       routing: loaded.value,
     })
     expect(missingProfile.ok).toBe(false)
+  })
+
+  it('checkElevatedReviewProfiles 统一校验所有开启加审仓库的 profile 可用性', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keel-elevated-check-'))
+    tempDirs.push(dir)
+    const file = join(dir, 'profiles.json')
+    writeFileSync(
+      file,
+      JSON.stringify({
+        profiles: {
+          'valid-pi': {
+            pi: {
+              roles: { Reviewer: { model: 'anthropic/claude-opus-4-6', thinking: 'high' } },
+            },
+          },
+          'omp-only': {
+            omp: {
+              roles: { Reviewer: { model: 'openai/gpt-5.4' } },
+            },
+          },
+          'denied-model': {
+            pi: {
+              roles: { Reviewer: { model: 'openai/gpt-5.4' } },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    const loaded = loadModelRoutingSettings({
+      KEEL_MODEL_PROFILES_FILE: file,
+      KEEL_MODEL_ALLOWLIST: 'anthropic/claude-opus-4-6',
+    })
+    expect(loaded.ok).toBe(true)
+    if (!loaded.ok) return
+
+    const issues = checkElevatedReviewProfiles({
+      reviewHarness: 'pi',
+      routing: loaded.value,
+      repos: [
+        { repoId: 'r1', remoteUrl: 'https://github.com/a/valid.git', profile: 'valid-pi' },
+        { repoId: 'r2', remoteUrl: 'https://github.com/a/empty.git', profile: null },
+        { repoId: 'r3', remoteUrl: 'https://github.com/a/missing.git', profile: 'typo-profile' },
+        { repoId: 'r4', remoteUrl: 'https://github.com/a/wrong-harness.git', profile: 'omp-only' },
+        { repoId: 'r5', remoteUrl: 'https://github.com/a/denied.git', profile: 'denied-model' },
+      ],
+    })
+    expect(issues.map((item) => [item.repoId, item.profile, item.harness])).toEqual([
+      ['r2', null, 'pi'],
+      ['r3', 'typo-profile', 'pi'],
+      ['r4', 'omp-only', 'pi'],
+      ['r5', 'denied-model', 'pi'],
+    ])
+    expect(issues[0]?.detail).toContain('缺少')
+    expect(issues[1]?.detail).toContain('未在 KEEL_MODEL_PROFILES_FILE 中定义')
+    expect(issues[2]?.detail).toContain('缺少 harness=pi')
+    expect(issues[3]?.detail).toContain('KEEL_MODEL_ALLOWLIST')
   })
 })

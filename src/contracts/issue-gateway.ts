@@ -13,7 +13,18 @@ export interface IssueCommentPage {
   readonly truncated: boolean
 }
 
+export interface IssueBodySnapshot {
+  readonly number: number
+  readonly title: string
+  readonly body: string
+  readonly state: 'open' | 'closed'
+  readonly author?: string
+  readonly authorAssociation?: string
+  readonly updatedAt?: string
+}
+
 export interface IssueGateway {
+  getIssue?(remoteUrl: string, number: number): Promise<Result<IssueBodySnapshot>>
   createIssueComment(remoteUrl: string, number: number, body: string): Promise<Result<IssueComment>>
   updateIssueComment?(
     remoteUrl: string,

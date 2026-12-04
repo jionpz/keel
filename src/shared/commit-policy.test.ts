@@ -183,6 +183,99 @@ describe('仓库提交规范', () => {
     expect(regexMismatch.ok).toBe(false)
   })
 
+  it('renderMergeCommitMessage 默认限制标题 <= 100 字符并在超长时只收缩描述而不砍掉尾部 (#issue)', () => {
+    const templatePolicy: RepoCommitPolicy = {
+      commit_types: ['feat', 'fix'],
+      commit_scopes: ['control-plane', 'api'],
+      merge_commit_title_template: '{type}({scope}): {summary} (#{issue_number})',
+    }
+    const longSummary = 'a'.repeat(95)
+    const shrunk = renderMergeCommitMessage(templatePolicy, {
+      issueNumber: 260,
+      issueTitle: '短标题',
+      prNumber: 12,
+      prTitle: `feat(control-plane): ${longSummary}`,
+      latestCommitSubject: `feat(control-plane): ${longSummary}`,
+      taskId: 'task-len-1',
+      headSha: 'a'.repeat(40),
+    })
+    expect(shrunk.ok).toBe(true)
+    if (!shrunk.ok) throw new Error(shrunk.error.detail)
+    const title = shrunk.value.commitTitle ?? ''
+    expect([...title].length).toBeLessThanOrEqual(100)
+    expect(title.endsWith(' (#260)')).toBe(true)
+    expect(title.startsWith('feat(control-plane): ')).toBe(true)
+
+    // 自定义上限 72 与 120 均生效
+    const cap72 = renderMergeCommitMessage(
+      { ...templatePolicy, merge_commit_title_max_length: 72 },
+      {
+        issueNumber: 260,
+        issueTitle: '短标题',
+        prNumber: 12,
+        prTitle: `feat(control-plane): ${'x'.repeat(70)}`,
+        latestCommitSubject: `feat(control-plane): ${'x'.repeat(70)}`,
+        taskId: 'task-len-2',
+        headSha: 'a'.repeat(40),
+      },
+    )
+    expect(cap72.ok).toBe(true)
+    if (!cap72.ok) throw new Error(cap72.error.detail)
+    expect([...(cap72.value.commitTitle ?? '')].length).toBeLessThanOrEqual(72)
+    expect(cap72.value.commitTitle?.endsWith(' (#260)')).toBe(true)
+
+    // 固定模板骨架超限时直接拒绝，不破坏结构
+    const unshrinkable = renderMergeCommitMessage(
+      {
+        commit_types: ['feat'],
+        commit_scopes: ['very-long-scope-name-exceeds'],
+        merge_commit_title_template: '{type}({scope}): #{issue_number}',
+        merge_commit_title_max_length: 25,
+      },
+      {
+        issueNumber: 123456,
+        issueTitle: 'anything',
+        prNumber: 1,
+        prTitle: 'feat(very-long-scope-name-exceeds): ok',
+        taskId: 'task-len-3',
+        headSha: 'a'.repeat(40),
+      },
+    )
+    expect(unshrinkable).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'SCHEMA_VIOLATION',
+        detail: expect.stringContaining('commit_message_rejected'),
+      },
+    })
+
+    // 仅配置 merge_commit_title_max_length（无模板）时，超长 PR 标题直接拒绝而不是静默截断
+    const rawTooLong = renderMergeCommitMessage(
+      { merge_commit_title_max_length: 40 },
+      {
+        issueNumber: 260,
+        issueTitle: 'short',
+        prNumber: 1,
+        prTitle: 'x'.repeat(45),
+        taskId: 'task-len-4',
+        headSha: 'a'.repeat(40),
+      },
+    )
+    expect(rawTooLong).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'SCHEMA_VIOLATION',
+        detail: expect.stringContaining('commit_message_rejected'),
+      },
+    })
+
+    // validateCommitPolicy 校验 merge_commit_title_max_length 范围 20..200 与整数类型
+    expect(validateCommitPolicy({ merge_commit_title_max_length: 19 }).ok).toBe(false)
+    expect(validateCommitPolicy({ merge_commit_title_max_length: 201 }).ok).toBe(false)
+    expect(validateCommitPolicy({ merge_commit_title_max_length: 100.5 }).ok).toBe(false)
+    expect(validateCommitPolicy({ merge_commit_title_max_length: 100 }).ok).toBe(true)
+  })
+
   it('validateManagedCommitList 严格核验分支新增提交的 commit_author 与 header 规范', () => {
     const branchPolicy: RepoCommitPolicy = {
       commit_author: 'Keel Bot <bot@keel.test>',

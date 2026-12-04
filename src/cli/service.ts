@@ -22,6 +22,7 @@ import {
 } from '../control/service/runtime.js'
 import { createIsolatedManagedInference } from '../execution/isolated-ticket-worker.js'
 import {
+  checkElevatedReviewProfiles,
   loadModelRoutingSettings,
   type ModelRoutingSettings,
   preflightModelRouting,
@@ -34,6 +35,7 @@ import { acquireResidentLock, lockErrorMessage } from '../fact/resident-lock.js'
 import { type PollerSignalSource, runPollerForever } from '../ingress/poller.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
 import { parseArgs } from './argv.js'
+import { loadEnabledElevatedReviewRepos } from './elevated-review-preflight.js'
 import { type HarnessId, resolveOptionalModel } from './harness-options.js'
 import { createManagedTicketWorker } from './managed.js'
 import { loadManagedHarnessRouting } from './managed-harness-routing.js'
@@ -271,6 +273,28 @@ export async function serveMain(
     if (withIngress) locks.push(await acquireLockOrThrow('poller', acquire))
 
     await assertServiceSchema()
+    const elevatedRepos = await loadEnabledElevatedReviewRepos()
+    if (elevatedRepos.length > 0) {
+      const reviewHarness = harnessRouting.stages.review ?? harnessRouting.defaultHarness
+      const elevatedIssues = checkElevatedReviewProfiles({
+        repos: elevatedRepos,
+        reviewHarness,
+        routing: routing.value,
+      })
+      for (const issue of elevatedIssues) {
+        console.warn(
+          JSON.stringify({
+            event: 'elevated_review_profile_warning',
+            repo_id: issue.repoId,
+            remote_url: issue.remoteUrl,
+            profile: issue.profile,
+            harness: issue.harness,
+            detail: issue.detail,
+            impact: '命中加审路径时将降级为 WAITING_HUMAN，不影响其他仓库运行',
+          }),
+        )
+      }
+    }
     const worker =
       deps.worker ??
       (await createManagedTicketWorker({

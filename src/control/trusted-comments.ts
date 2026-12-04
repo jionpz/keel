@@ -126,3 +126,10 @@ export function isTrustedSpecAuthor(
 export function sanitizeSupplementBody(body: string, maxChars = 4000): string {
   return sanitizeReviewCommentBody(body).slice(0, maxChars).trim()
 }
+
+export const MAX_ISSUE_BODY_SUPPLEMENT_CHARS = 8000
+
+/** 接单基线与在途正文变更共用同一套清洗与截断规则，保证摘要对比一致。 */
+export function sanitizeIssueBodyForSpec(body: string): string {
+  return sanitizeSupplementBody(body, MAX_ISSUE_BODY_SUPPLEMENT_CHARS)
+}

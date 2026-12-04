@@ -23,6 +23,7 @@ import { resolve } from 'node:path'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
 import { parseTrustedSpecAuthorsFlag } from '../control/trusted-comments.js'
+import { loadModelRoutingSettings, resolveElevatedReviewRoute } from '../execution/model-routing.js'
 import { asOwner, asOwnerTx } from '../fact/db.js'
 import { validateAttachedDir } from '../fact/project-root.js'
 import { normalizeRemoteUrl } from '../fact/remote-url.js'
@@ -52,6 +53,7 @@ import {
 } from '../shared/redline-policy.js'
 import { normalizedScopePaths } from '../shared/scope-paths.js'
 import { parseArgs } from './argv.js'
+import { resolveReviewHarnessForEnv } from './elevated-review-preflight.js'
 
 const PG_UNIQUE_VIOLATION = '23505'
 
@@ -193,6 +195,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                           [--commit-types feat,fix] [--commit-scopes control,fact]
                           [--commit-message-check '<header 正则>|hook']
                           [--merge-commit-title-template '{type}({scope}): {summary} (#{issue_number})']
+                          [--merge-commit-title-max-length <20..200>]
                           [--merge-commit-body-template 'Closes #{issue_number}\n\nPR #{pr_number}']
                           [--verification-contract FILE]
 
@@ -236,6 +239,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                            同一提交上的独立加审遍数（默认 1）。重复执行不传保留原值。
   --trusted-spec-authors LOGIN[,LOGIN]|none
                            允许在 Issue 评论区补充/变更需求的受信任 GitHub 用户名名单（none 清空，默认信任 OWNER/MEMBER/COLLABORATOR）。重复执行不传保留原值。
+  --merge-commit-title-max-length <20..200>
+                           合并提交标题字符数上限（默认 100，支持 20–200）。重复执行不传保留原值。
   --verification-contract FILE  管理员审核的项目验证 JSON。省略时保留原值。`)
     return
   }
@@ -420,6 +425,21 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     const raw =
       typeof flags[flag] === 'number' ? argv[argv.lastIndexOf(`--${flag}`) + 1] : flags[flag]
     if (raw === undefined) continue
+    if (column === 'merge_commit_title_max_length') {
+      if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) {
+        console.error(`register-repo: --${flag} 必须是 20–200 的整数`)
+        process.exitCode = 1
+        return
+      }
+      const parsedMax = Number(raw.trim())
+      if (!Number.isInteger(parsedMax) || parsedMax < 20 || parsedMax > 200) {
+        console.error(`register-repo: --${flag} 必须是 20–200 的整数`)
+        process.exitCode = 1
+        return
+      }
+      commitFlags[column] = parsedMax
+      continue
+    }
     if (typeof raw !== 'string' || raw.trim() === '') {
       console.error(`register-repo: --${flag} 需要非空字符串`)
       process.exitCode = 1
@@ -566,6 +586,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           id,
           ingressEngine: finalEngine,
           localPath: canonicalPath ?? null,
+          elevatedMode: elevatedPolicy.value.mode,
+          elevatedProfile: elevatedPolicy.value.profile,
         }
       }
 
@@ -728,6 +750,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         id: row.id,
         ingressEngine: finalEngine,
         localPath: finalLocalPath,
+        elevatedMode: elevatedPolicy.value.mode,
+        elevatedProfile: elevatedPolicy.value.profile,
       }
     })
 
@@ -752,6 +776,30 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       console.warn(
         'register-repo: 警告：--ingress-engine managed 依赖已绑定的 --local-path，未绑定时 poller 将跳过该仓库并记录 repo_error',
       )
+    }
+    if (
+      outcome.elevatedMode === 'on' &&
+      outcome.elevatedProfile !== null &&
+      process.env.KEEL_MODEL_PROFILES_FILE?.trim()
+    ) {
+      const routing = loadModelRoutingSettings(process.env)
+      if (!routing.ok) {
+        console.warn(
+          `register-repo: 警告：加审模型配置校验失败（${routing.error.detail}），运行时命中加审路径将降级为 WAITING_HUMAN`,
+        )
+      } else {
+        const reviewHarness = resolveReviewHarnessForEnv('omp', process.env)
+        const resolved = resolveElevatedReviewRoute({
+          harness: reviewHarness,
+          profile: outcome.elevatedProfile,
+          routing: routing.value,
+        })
+        if (!resolved.ok) {
+          console.warn(
+            `register-repo: 警告：elevated_review_profile=${outcome.elevatedProfile} 在当前 KEEL_MODEL_PROFILES_FILE（harness=${reviewHarness}）下不可用：${resolved.error.detail}；运行时命中加审路径将降级为 WAITING_HUMAN`,
+          )
+        }
+      }
     }
   } catch (e) {
     if (pgCode(e) === PG_UNIQUE_VIOLATION && canonicalPath !== undefined) {

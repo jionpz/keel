@@ -139,7 +139,7 @@ describe('仓库提交配置注册', () => {
       async (c) =>
         (
           await c.query(
-            'SELECT commit_author, commit_message_template, commit_message_check, commit_types, commit_scopes, merge_commit_title_template, merge_commit_body_template FROM repo WHERE remote_url=$1',
+            'SELECT commit_author, commit_message_template, commit_message_check, commit_types, commit_scopes, merge_commit_title_template, merge_commit_title_max_length, merge_commit_body_template FROM repo WHERE remote_url=$1',
             [url],
           )
         ).rows[0],
@@ -155,6 +155,7 @@ describe('仓库提交配置注册', () => {
       commit_types: null,
       commit_scopes: null,
       merge_commit_title_template: null,
+      merge_commit_title_max_length: null,
       merge_commit_body_template: null,
     })
     const configured = await run([
@@ -171,6 +172,8 @@ describe('仓库提交配置注册', () => {
       'control,fact',
       '--merge-commit-title-template',
       '{type}({scope}): {summary} (#{issue_number})',
+      '--merge-commit-title-max-length',
+      '88',
       '--merge-commit-body-template',
       'Closes #{issue_number} via PR #{pr_number}',
     ])
@@ -183,6 +186,7 @@ describe('仓库提交配置注册', () => {
       commit_types: ['feat', 'fix'],
       commit_scopes: ['control', 'fact'],
       merge_commit_title_template: '{type}({scope}): {summary} (#{issue_number})',
+      merge_commit_title_max_length: 88,
       merge_commit_body_template: 'Closes #{issue_number} via PR #{pr_number}',
     })
     await run([url])
@@ -207,6 +211,10 @@ describe('仓库提交配置注册', () => {
     ['--commit-message-check', '['],
     ['--commit-message-template', '{type}({scope}): {summary}'],
     ['--merge-commit-title-template', '{unknown_var}'],
+    ['--merge-commit-title-max-length', '19'],
+    ['--merge-commit-title-max-length', '201'],
+    ['--merge-commit-title-max-length', 'abc'],
+    ['--merge-commit-title-max-length'],
     ['--merge-commit-body-template', 'unclosed {issue_number'],
   ])('非法参数零写入且不破坏已有配置：%j', async (...flags) => {
     const url = remote('invalid-policy')
@@ -783,5 +791,40 @@ describe('Zero-Touch Merge 红线仓库配置', () => {
       expect(r.exitCode, args.join(' ')).toBe(1)
     }
     expect(await elevatedRow(invalidUrl)).toBeUndefined()
+  })
+
+  it('KEEL_MODEL_PROFILES_FILE 缺少所配 elevated_review_profile 时输出非阻塞警告并仍落库成功', async () => {
+    const profilesFile = join(sandbox, 'profiles.json')
+    writeFileSync(
+      profilesFile,
+      JSON.stringify({
+        profiles: {
+          'existing-profile': {
+            omp: { roles: { Reviewer: { model: 'openai/gpt-5.4' } } },
+          },
+        },
+      }),
+      'utf8',
+    )
+    const prevProfilesFile = process.env.KEEL_MODEL_PROFILES_FILE
+    process.env.KEEL_MODEL_PROFILES_FILE = profilesFile
+    try {
+      const url = remote('elevated-warn')
+      const res = await run([
+        url,
+        '--elevated-review',
+        'on',
+        '--elevated-paths',
+        'src/auth/**',
+        '--elevated-review-profile',
+        'missing-profile',
+      ])
+      expect(res.exitCode, res.stderr).toBeUndefined()
+      expect(res.warn).toContain('missing-profile')
+      expect(res.warn).toContain('WAITING_HUMAN')
+    } finally {
+      if (prevProfilesFile === undefined) delete process.env.KEEL_MODEL_PROFILES_FILE
+      else process.env.KEEL_MODEL_PROFILES_FILE = prevProfilesFile
+    }
   })
 })

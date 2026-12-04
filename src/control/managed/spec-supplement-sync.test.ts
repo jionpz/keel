@@ -12,9 +12,12 @@ import type { IssueComment, IssueCommentPage } from '../../contracts/issue-gatew
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { IssueInfo } from '../../fact/github-provider.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
-import { parseTrustedSpecAuthorsFlag } from '../trusted-comments.js'
+import { parseTrustedSpecAuthorsFlag, sanitizeIssueBodyForSpec } from '../trusted-comments.js'
 import { fixtureRoutePackage } from './route-test-utils.js'
-import { syncManagedSpecSupplements } from './spec-supplement-sync.js'
+import {
+  selectActiveSpecSupplementsForContext,
+  syncManagedSpecSupplements,
+} from './spec-supplement-sync.js'
 import {
   createManagedTicketTask,
   type ManagedTicketWorker,
@@ -494,6 +497,7 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
         {
           workflowId: wfRow?.id,
           issueNumber: 88,
+          sourceKind: 'comment',
           commentId: 207,
           author: 'maintainer1',
           phase: 'post_pr_rework',
@@ -529,6 +533,372 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
         }
       })
       expect(execPerm).toBe('42501')
+    } finally {
+      if (savedKeelHome === undefined) delete process.env.KEEL_HOME
+      else process.env.KEEL_HOME = savedKeelHome
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+
+  it('R4 正文修订跟进：未改零操作、pre-PR 回拨、多轮只注最新、post-PR 返工与非受信作者拦截', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'keel-r4-body-edit-'))
+    const savedKeelHome = process.env.KEEL_HOME
+    process.env.KEEL_HOME = join(base, 'keel-home')
+    try {
+      const repoId = randomUUID()
+      const bareRemote = join(base, 'remote.git')
+      const remoteUrl = `file://${bareRemote}`
+      const localRepo = join(base, 'repo')
+      const wtPath = join(base, 'wt-body')
+      const routePkgPath = join(base, 'route.json')
+      await run('git', ['init', '--bare', bareRemote])
+      await run('git', ['--git-dir', bareRemote, 'symbolic-ref', 'HEAD', 'refs/heads/main'])
+      await run('git', ['init', '-b', 'main', localRepo])
+      await git(localRepo, 'config', 'user.name', 'Keel Test')
+      await git(localRepo, 'config', 'user.email', 'keel@example.test')
+      await writeFile(join(localRepo, 'README.md'), '# app\n')
+      await git(localRepo, 'add', '-A')
+      await git(localRepo, 'commit', '-m', 'init')
+      const baseCommit = await git(localRepo, 'rev-parse', 'HEAD')
+      await git(localRepo, 'remote', 'add', 'origin', bareRemote)
+      await git(localRepo, 'push', '-u', 'origin', 'main')
+
+      await writeFile(
+        routePkgPath,
+        JSON.stringify(fixtureRoutePackage({ completionTarget: 'pr_ready' })),
+      )
+      await asOwner((c) =>
+        c.query(
+          `INSERT INTO repo(id, provider, remote_url, default_branch, local_path, route_package_path, trusted_spec_authors)
+           VALUES ($1, 'github', $2, 'main', $3, $4, '["maintainer1"]'::jsonb)`,
+          [repoId, remoteUrl, localRepo, routePkgPath],
+        ),
+      )
+
+      const issueComments: IssueComment[] = [
+        {
+          id: 301,
+          body: '初始评论补充',
+          author: 'maintainer1',
+          authorAssociation: 'MEMBER',
+          createdAt: '2026-12-03T12:00:05.000Z',
+        },
+      ]
+      let currentIssueState: IssueInfo = {
+        number: 99,
+        title: '正文跟进测试',
+        body: '初始正文 v0<!-- hidden -->',
+        labels: ['keel'],
+        state: 'open',
+        closedAt: null,
+        isPullRequest: false,
+        openBlockers: 0,
+        author: 'maintainer1',
+        authorAssociation: 'OWNER',
+        updatedAt: '2026-12-03T12:00:00.000Z',
+      }
+
+      const intake = await runManagedIssue(
+        {
+          issueUrl: `https://github.com/acme/body-sync-${repoId.slice(0, 8)}/issues/99`,
+          repoId,
+          label: 'keel',
+          managed: {
+            externalRef: `acme/body-sync-${repoId.slice(0, 8)}#99`,
+            issueNumber: 99,
+            remoteUrl,
+            routePackagePath: routePkgPath,
+            scopePaths: ['*'],
+          },
+        },
+        {
+          getIssue: async () => ok(currentIssueState),
+          listIssueComments: async () => ok({ comments: issueComments, truncated: false }),
+          now: () => NOW,
+        },
+      )
+      expect(intake).toEqual(ok({ created: true }))
+
+      const wfRow = (
+        await asOwner((c) =>
+          c.query<{ id: string; intake_issue_body_digest: string | null }>(
+            'SELECT id, intake_issue_body_digest FROM managed_workflow WHERE repo_id = $1 LIMIT 1',
+            [repoId],
+          ),
+        )
+      ).rows[0]
+      expect(wfRow?.intake_issue_body_digest).toBe(
+        sha256Text(sanitizeIssueBodyForSpec('初始正文 v0<!-- hidden -->')),
+      )
+
+      await run('git', ['clone', '--no-hardlinks', '--branch', 'main', bareRemote, wtPath])
+      await git(wtPath, 'config', 'user.name', 'Keel Test')
+      await git(wtPath, 'config', 'user.email', 'keel@example.test')
+      await git(wtPath, 'checkout', '-b', 'ai/r4-body')
+      const ticketPkgPath = join(base, 'ticket-package.json')
+      await writeFile(
+        ticketPkgPath,
+        JSON.stringify(fixtureTicketPackage({ completionTarget: 'pr_ready' })),
+      )
+      const createdTicket = await createManagedTicketTask(repoId, ticketPkgPath, wtPath)
+      if (!createdTicket.ok) throw new Error(createdTicket.error.detail)
+      const ticketTaskId = createdTicket.value
+
+      const nodeId = randomUUID()
+      const plan = { schema_version: '1.0', size: 'S', rationale: 'test', tickets: [] }
+      await asOwner(async (c) => {
+        await c.query(
+          `INSERT INTO managed_workflow_graph(workflow_id, version, plan_digest, plan, status)
+           VALUES ($1, 1, $2, $3::jsonb, 'COMMITTED')`,
+          [wfRow?.id, sha256CanonicalJson(plan), JSON.stringify(plan)],
+        )
+        await c.query(
+          `UPDATE managed_workflow SET current_graph_version = 1, status = 'RUNNING' WHERE id = $1`,
+          [wfRow?.id],
+        )
+        await c.query(
+          `UPDATE managed_ticket_task SET current_stage = 'review', status = 'READY' WHERE id = $1`,
+          [ticketTaskId],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_node(
+             id, workflow_id, graph_version, node_key, ticket_id, external_issue, ticket_title,
+             ticket_size, depends_on, scope_paths, acceptance, status, ticket_task_id
+           )
+           VALUES ($1, $2, 1, 'n1', 'T-99', $3, '正文修订测试', 'S', '[]'::jsonb, '["*"]'::jsonb, '["done"]'::jsonb, 'RUNNING', $4)`,
+          [nodeId, wfRow?.id, `acme/body-sync-${repoId.slice(0, 8)}#99`, ticketTaskId],
+        )
+      })
+
+      const gateway = {
+        listIssueComments: async (): Promise<Result<IssueCommentPage>> =>
+          ok({ comments: issueComments, truncated: false }),
+        getIssue: async () => ok(currentIssueState),
+      }
+
+      // 1) 正文未变化 → 零写入、不回拨
+      const noopSync = await syncManagedSpecSupplements(gateway, '2026-12-03T12:01:00.000Z')
+      expect(noopSync.applied).toEqual([])
+
+      // 2) 非受信作者修改正文 → fail-closed 忽略
+      currentIssueState = {
+        ...currentIssueState,
+        body: '越权正文篡改',
+        author: 'outsider',
+        authorAssociation: 'NONE',
+        updatedAt: '2026-12-03T12:02:00.000Z',
+      }
+      const untrustedSync = await syncManagedSpecSupplements(gateway, '2026-12-03T12:02:30.000Z')
+      expect(untrustedSync.applied).toEqual([])
+
+      // 3) 受信任维护者连续编辑（v1 -> v2 -> 回退为 v0 内容即 v3）：均只增不改落库，pre-PR 从 review 回拨 execute
+      currentIssueState = {
+        ...currentIssueState,
+        body: '修订后正文 v1：新增字段校验',
+        author: 'maintainer1',
+        authorAssociation: 'MEMBER',
+        updatedAt: '2026-12-03T12:03:00.000Z',
+      }
+      const edit1 = await syncManagedSpecSupplements(gateway, '2026-12-03T12:03:10.000Z')
+      expect(edit1.applied).toEqual([
+        {
+          workflowId: wfRow?.id,
+          issueNumber: 99,
+          sourceKind: 'issue_body_edit',
+          commentId: null,
+          revision: 1,
+          author: 'maintainer1',
+          phase: 'pre_pr',
+          outcome: 'applied',
+        },
+      ])
+      const rolledBack = await asOwner((c) =>
+        c.query<{ current_stage: string; status: string }>(
+          'SELECT current_stage, status FROM managed_ticket_task WHERE id = $1',
+          [ticketTaskId],
+        ),
+      )
+      expect(rolledBack.rows[0]).toEqual({ current_stage: 'execute', status: 'READY' })
+
+      currentIssueState = {
+        ...currentIssueState,
+        body: '修订后正文 v2：改为严格校验',
+        updatedAt: '2026-12-03T12:04:00.000Z',
+      }
+      const edit2 = await syncManagedSpecSupplements(gateway, '2026-12-03T12:04:10.000Z')
+      expect(edit2.applied[0]).toMatchObject({
+        sourceKind: 'issue_body_edit',
+        commentId: null,
+        revision: 2,
+        phase: 'pre_pr',
+        outcome: 'applied',
+      })
+
+      currentIssueState = {
+        ...currentIssueState,
+        body: '初始正文 v0',
+        updatedAt: '2026-12-03T12:05:00.000Z',
+      }
+      const edit3 = await syncManagedSpecSupplements(gateway, '2026-12-03T12:05:10.000Z')
+      expect(edit3.applied[0]).toMatchObject({
+        sourceKind: 'issue_body_edit',
+        commentId: null,
+        revision: 3,
+        phase: 'pre_pr',
+        outcome: 'applied',
+      })
+
+      // 验证数据库保留全部 3 个修订历史，但上下文过滤函数只注入最新修订 v3 + 评论 301
+      const allRecords = await asOwner((c) =>
+        c.query<{
+          id: string
+          source_kind: 'comment' | 'issue_body_edit'
+          comment_id: string | null
+          revision: number | null
+          body: string
+        }>(
+          `SELECT id, source_kind, comment_id::text, revision, body
+           FROM managed_spec_supplement WHERE workflow_id = $1
+           ORDER BY applied_at ASC, revision ASC NULLS FIRST`,
+          [wfRow?.id],
+        ),
+      )
+      expect(allRecords.rows.map((r) => [r.source_kind, r.revision, r.comment_id])).toEqual([
+        ['comment', null, '301'],
+        ['issue_body_edit', 1, null],
+        ['issue_body_edit', 2, null],
+        ['issue_body_edit', 3, null],
+      ])
+
+      const activeFiltered = selectActiveSpecSupplementsForContext(
+        allRecords.rows.map((r) => ({
+          id: r.id,
+          source_kind: r.source_kind,
+          comment_id: r.comment_id === null ? null : Number(r.comment_id),
+          revision: r.revision,
+          author_login: 'maintainer1',
+          author_association: 'MEMBER',
+          body: r.body,
+          body_digest: sha256Text(r.body),
+          comment_created_at: NOW,
+          phase_applied: 'pre_pr' as const,
+          applied_at: NOW,
+        })),
+      )
+      expect(activeFiltered.map((r) => [r.source_kind, r.revision, r.comment_id])).toEqual([
+        ['comment', null, 301],
+        ['issue_body_edit', 3, null],
+      ])
+
+      let seenPrompt = ''
+      let seenSnapshot = ''
+      const worker: ManagedTicketWorker = {
+        harness: 'pi',
+        toolInventory: ['read', 'edit', 'write', 'bash', 'Agent', 'web_search', 'fetch_content'],
+        async run(stageInput) {
+          seenPrompt =
+            stageInput.context.sections.find((s) => s.id === 'spec_supplements')?.content ?? ''
+          seenSnapshot = stageInput.context.sections.find((s) => s.id === 'facts')?.content ?? ''
+          return {
+            ok: true as const,
+            value: {
+              output: {
+                schema_version: '1.0' as const,
+                stage: stageInput.stage,
+                status: 'completed' as const,
+                summary: 'done',
+                worktree_head: baseCommit,
+                diff_digest: sha256Text('empty'),
+              },
+              usage: { tokens_in: 1, tokens_out: 1, cost_usd: 0, cost_basis: 'estimated' as const },
+            },
+          }
+        },
+      }
+      expect((await tickManagedTicket(worker, ticketTaskId)).ok).toBe(true)
+      expect(seenPrompt).toContain('Issue 正文修订 v3')
+      expect(seenPrompt).not.toContain('修订后正文 v1')
+      expect(seenPrompt).not.toContain('修订后正文 v2')
+      const parsedSnap = JSON.parse(seenSnapshot) as {
+        spec_supplements?: {
+          source_kind: string
+          revision: number | null
+          comment_id: number | null
+        }[]
+      }
+      expect(
+        parsedSnap.spec_supplements?.map((s) => [s.source_kind, s.revision, s.comment_id]),
+      ).toEqual([
+        ['comment', null, 301],
+        ['issue_body_edit', 3, null],
+      ])
+
+      // 4) post-PR 阶段受信任正文修订 → 触发 post_pr_rework；达上限后停在 WAITING_HUMAN
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task
+           SET status = 'PR_READY', current_stage = 'land',
+               handoff = COALESCE(handoff, '{}'::jsonb) || $2::jsonb
+           WHERE id = $1`,
+          [
+            ticketTaskId,
+            JSON.stringify({
+              pull_request: { number: 21, url: `${remoteUrl}/pull/21`, head_sha: baseCommit },
+            }),
+          ],
+        ),
+      )
+      currentIssueState = {
+        ...currentIssueState,
+        body: 'post-PR 正文修订 v4',
+        updatedAt: '2026-12-03T12:06:00.000Z',
+      }
+      const postEdit = await syncManagedSpecSupplements(gateway, '2026-12-03T12:06:10.000Z', {
+        maxPrReworkRounds: 1,
+      })
+      expect(postEdit.applied[0]).toMatchObject({
+        sourceKind: 'issue_body_edit',
+        commentId: null,
+        revision: 4,
+        phase: 'post_pr_rework',
+        outcome: 'applied',
+      })
+
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task SET status = 'PR_READY', current_stage = 'land' WHERE id = $1`,
+          [ticketTaskId],
+        ),
+      )
+      currentIssueState = {
+        ...currentIssueState,
+        body: 'post-PR 正文修订 v5（超返工上限）',
+        updatedAt: '2026-12-03T12:07:00.000Z',
+      }
+      const postLimit = await syncManagedSpecSupplements(gateway, '2026-12-03T12:07:10.000Z', {
+        maxPrReworkRounds: 1,
+      })
+      expect(postLimit.applied[0]).toMatchObject({
+        sourceKind: 'issue_body_edit',
+        commentId: null,
+        revision: 5,
+        phase: 'post_pr_rework',
+        outcome: 'rework_limit',
+      })
+
+      // 5) 历史工作流（intake_issue_body_digest = NULL）安全跳过，不触发误返工
+      await asOwner((c) =>
+        c.query('UPDATE managed_workflow SET intake_issue_body_digest = NULL WHERE id = $1', [
+          wfRow?.id,
+        ]),
+      )
+      currentIssueState = {
+        ...currentIssueState,
+        body: '历史单子新正文',
+        updatedAt: '2026-12-03T12:08:00.000Z',
+      }
+      const legacyNullDigest = await syncManagedSpecSupplements(gateway, '2026-12-03T12:08:10.000Z')
+      expect(legacyNullDigest.applied).toEqual([])
     } finally {
       if (savedKeelHome === undefined) delete process.env.KEEL_HOME
       else process.env.KEEL_HOME = savedKeelHome

@@ -121,6 +121,9 @@ export interface IssueInfo {
   readonly isPullRequest: boolean
   /** GitHub 原生未关闭前置依赖数；旧版 GHES 缺失该字段时为 null */
   readonly openBlockers: number | null
+  readonly author?: string
+  readonly authorAssociation?: string
+  readonly updatedAt?: string
 }
 
 /**
@@ -1851,6 +1854,9 @@ export class GitHubProvider
       body?: string | null
       state?: string
       closed_at?: string | null
+      updated_at?: string | null
+      author_association?: string | null
+      user?: { login?: string | null } | null
       labels?: { name: string }[]
       pull_request?: unknown
       issue_dependencies_summary?: unknown
@@ -1865,6 +1871,19 @@ export class GitHubProvider
     const openBlockers = parseOpenBlockers(raw.issue_dependencies_summary)
     if (!openBlockers.ok) return openBlockers
 
+    const author =
+      typeof raw.user?.login === 'string' && raw.user.login.trim() !== ''
+        ? raw.user.login
+        : undefined
+    const authorAssociation =
+      typeof raw.author_association === 'string' && raw.author_association.trim() !== ''
+        ? raw.author_association
+        : undefined
+    const updatedAt =
+      typeof raw.updated_at === 'string' && raw.updated_at.trim() !== ''
+        ? raw.updated_at
+        : undefined
+
     return ok({
       number: raw.number,
       title: raw.title,
@@ -1874,6 +1893,9 @@ export class GitHubProvider
       closedAt: typeof raw.closed_at === 'string' ? raw.closed_at : null,
       isPullRequest: raw.pull_request !== undefined,
       openBlockers: openBlockers.value,
+      ...(author === undefined ? {} : { author }),
+      ...(authorAssociation === undefined ? {} : { authorAssociation }),
+      ...(updatedAt === undefined ? {} : { updatedAt }),
     })
   }
 }
