@@ -604,3 +604,101 @@ describe('managed ingress 仓库配置', () => {
     expect(await repoCount()).toBe(0)
   })
 })
+
+describe('Zero-Touch Merge 红线仓库配置', () => {
+  async function redlineRow(url: string) {
+    return asOwner(
+      async (c) =>
+        (
+          await c.query<{
+            merge_method: string
+            delete_branch_on_merge: boolean
+            protected_paths: readonly string[] | null
+            max_auto_merge_files: number
+          }>(
+            `SELECT merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files
+             FROM repo WHERE remote_url=$1`,
+            [url],
+          )
+        ).rows[0],
+    )
+  }
+
+  it('新建默认 squash/true/null/30；支持自定义、none 显式清空与重复注册保留原值', async () => {
+    const plain = remote('redline-plain')
+    expect((await run([plain])).exitCode).toBeUndefined()
+    expect(await redlineRow(plain)).toEqual({
+      merge_method: 'squash',
+      delete_branch_on_merge: true,
+      protected_paths: null,
+      max_auto_merge_files: 30,
+    })
+
+    const url = remote('redline-custom')
+    expect(
+      (
+        await run([
+          url,
+          '--merge-method',
+          'rebase',
+          '--delete-branch-on-merge',
+          'false',
+          '--protected-paths',
+          'src/auth/**,migrations/**',
+          '--max-auto-merge-files',
+          '50',
+        ])
+      ).exitCode,
+    ).toBeUndefined()
+    expect(await redlineRow(url)).toEqual({
+      merge_method: 'rebase',
+      delete_branch_on_merge: false,
+      protected_paths: ['src/auth/**', 'migrations/**'],
+      max_auto_merge_files: 50,
+    })
+
+    // 重复注册只改 label 时保留全部红线策略字段
+    expect((await run([url, '--issue-label', 'auto'])).exitCode).toBeUndefined()
+    expect(await redlineRow(url)).toEqual({
+      merge_method: 'rebase',
+      delete_branch_on_merge: false,
+      protected_paths: ['src/auth/**', 'migrations/**'],
+      max_auto_merge_files: 50,
+    })
+
+    // none 显式清空受保护路径，0 关闭文件数上限
+    expect(
+      (await run([url, '--protected-paths', 'none', '--max-auto-merge-files', '0'])).exitCode,
+    ).toBeUndefined()
+    expect(await redlineRow(url)).toEqual({
+      merge_method: 'rebase',
+      delete_branch_on_merge: false,
+      protected_paths: [],
+      max_auto_merge_files: 0,
+    })
+  })
+
+  it('拒绝非法合并方式、布尔值、受保护路径或超界文件上限且不写库', async () => {
+    const url = remote('redline-invalid')
+    for (const args of [
+      [url, '--merge-method', 'fast-forward'],
+      [url, '--merge-method'],
+      [url, '--delete-branch-on-merge', 'yes'],
+      [url, '--delete-branch-on-merge'],
+      [url, '--protected-paths', '/abs/path'],
+      [url, '--protected-paths', '../secret/**'],
+      [url, '--protected-paths', 'migrations/'],
+      [url, '--protected-paths', '   '],
+      [url, '--protected-paths'],
+      [url, '--max-auto-merge-files', '-1'],
+      [url, '--max-auto-merge-files', '1001'],
+      [url, '--max-auto-merge-files', '1.5'],
+      [url, '--max-auto-merge-files', 'abc'],
+      [url, '--max-auto-merge-files'],
+    ]) {
+      const r = await run(args)
+      expect(r.exitCode, args.join(' ')).toBe(1)
+    }
+    expect(await repoCount()).toBe(0)
+  })
+})

@@ -250,4 +250,72 @@ describe('managed action authorization', () => {
       authorizeAction(request(), [policy({}, { budget_limits: { max_cost_usd: 1 } })]).ok,
     ).toBe(false)
   })
+
+  it('merge_pr 在精确 delegated 规则下可授权，通配符或更严规则均拒绝', () => {
+    const exactMergeRule = policy(
+      {},
+      {
+        id: 'merge-pr-exact',
+        actions: ['merge_pr'],
+        resource_selectors: ['https://github.com/acme/widget.git', 'branch:ai/test'],
+        environments: ['production'],
+        reversibility: 'partially_reversible',
+        impact_limits: {
+          environments: ['production'],
+          reversibilities: ['partially_reversible'],
+          max_affected_resources: 4,
+        },
+      },
+    )
+    const mergeReq = request({
+      action: 'merge_pr',
+      reversibility: 'partially_reversible',
+    })
+    expect(authorizeAction(mergeReq, [exactMergeRule])).toMatchObject({
+      ok: true,
+      policy_id: POLICY,
+      rule_id: 'merge-pr-exact',
+    })
+
+    const wildcardMergeRule = policy(
+      {},
+      {
+        id: 'merge-pr-wildcard',
+        actions: ['merge_pr'],
+        resource_selectors: ['https://github.com/acme/*', 'branch:ai/test'],
+        environments: ['production'],
+        reversibility: 'partially_reversible',
+        impact_limits: {
+          environments: ['production'],
+          reversibilities: ['partially_reversible'],
+          max_affected_resources: 4,
+        },
+      },
+    )
+    expect(authorizeAction(mergeReq, [wildcardMergeRule])).toMatchObject({
+      ok: false,
+      restrictive: true,
+    })
+
+    const ownerOnlyMergeRule = policy(
+      { id: '88888888-8888-4888-8888-888888888888', version: 2 },
+      {
+        id: 'merge-pr-owner',
+        actions: ['merge_pr'],
+        resource_selectors: ['https://github.com/acme/widget.git', 'branch:ai/test'],
+        environments: ['production'],
+        reversibility: 'partially_reversible',
+        impact_limits: {
+          environments: ['production'],
+          reversibilities: ['partially_reversible'],
+          max_affected_resources: 4,
+        },
+        mode: 'owner_required',
+      },
+    )
+    expect(authorizeAction(mergeReq, [exactMergeRule, ownerOnlyMergeRule])).toMatchObject({
+      ok: false,
+      restrictive: true,
+    })
+  })
 })

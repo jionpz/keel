@@ -32,6 +32,15 @@ import {
   validateCommitPolicy,
 } from '../shared/commit-policy.js'
 import { parseRepoVerification } from '../shared/project-verification.js'
+import {
+  DEFAULT_DELETE_BRANCH_ON_MERGE,
+  DEFAULT_MAX_AUTO_MERGE_FILES,
+  DEFAULT_MERGE_METHOD,
+  type MergeMethod,
+  validateMaxAutoMergeFiles,
+  validateMergeMethod,
+  validateProtectedPaths,
+} from '../shared/redline-policy.js'
 import { normalizedScopePaths } from '../shared/scope-paths.js'
 import { parseArgs } from './argv.js'
 
@@ -111,6 +120,18 @@ function parseDefaultScope(raw: unknown): Result<readonly string[]> {
   return normalizedScopePaths(items)
 }
 
+function parseProtectedPathsFlag(raw: unknown): Result<readonly string[]> {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    return err(
+      makeError('SCHEMA_VIOLATION', '--protected-paths 需要逗号分隔的相对路径 glob 或 none'),
+    )
+  }
+  const trimmed = raw.trim()
+  if (trimmed === 'none') return ok([])
+  const items = trimmed.split(',').map((item) => item.trim())
+  return validateProtectedPaths(items)
+}
+
 function resolveDefaultBranch(raw: string | number | boolean | undefined): Result<string> {
   if (raw === undefined) return ok('main')
   if (typeof raw !== 'string' && typeof raw !== 'number') {
@@ -138,6 +159,10 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                           [--issue-dependency-check on|off]
                           [--ingress-engine legacy|managed] [--route-package FILE]
                           [--default-scope PATH[,PATH]|*]
+                          [--merge-method squash|merge|rebase]
+                          [--delete-branch-on-merge true|false]
+                          [--protected-paths GLOB[,GLOB]|none]
+                          [--max-auto-merge-files <0..1000>]
                           [--commit-author 'Name <email>']
                           [--commit-message-template '{type}({scope}): {summary}']
                           [--commit-types feat,fix] [--commit-scopes control,fact]
@@ -165,6 +190,14 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
   --default-scope PATH[,PATH]|*
                            managed ingress 的默认 scope_paths（逗号分隔相对路径或 *）；
                            未设置时默认全仓。重复执行时不传该参数会保留原值。
+  --merge-method squash|merge|rebase
+                           Zero-Touch Merge 的合并方式（默认 squash）。重复执行不传保留原值。
+  --delete-branch-on-merge true|false
+                           合并后是否删除远端 ai/* 分支（默认 true）。重复执行不传保留原值。
+  --protected-paths GLOB[,GLOB]|none
+                           自动合并红线路径（默认系统基线，none 表示显式清空路径红线）。重复执行不传保留原值。
+  --max-auto-merge-files <0..1000>
+                           自动合并文件数上限（默认 30，0 表示不限）。重复执行不传保留原值。
   --verification-contract FILE  管理员审核的项目验证 JSON。省略时保留原值。`)
     return
   }
@@ -248,6 +281,46 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
   }
   const defaultScopeJson =
     defaultScopePaths === undefined ? undefined : JSON.stringify(defaultScopePaths)
+  let mergeMethod: MergeMethod | undefined
+  if (flags['merge-method'] !== undefined) {
+    const validated = validateMergeMethod(flags['merge-method'])
+    if (!validated.ok) {
+      console.error(`register-repo: ${validated.error.detail}`)
+      process.exitCode = 1
+      return
+    }
+    mergeMethod = validated.value
+  }
+  let deleteBranchOnMerge: boolean | undefined
+  if (flags['delete-branch-on-merge'] !== undefined) {
+    const rawDelete = flags['delete-branch-on-merge']
+    if (rawDelete !== 'true' && rawDelete !== 'false') {
+      console.error('register-repo: --delete-branch-on-merge 只接受 true / false')
+      process.exitCode = 1
+      return
+    }
+    deleteBranchOnMerge = rawDelete === 'true'
+  }
+  let protectedPathsJson: string | undefined
+  if (flags['protected-paths'] !== undefined) {
+    const validated = parseProtectedPathsFlag(flags['protected-paths'])
+    if (!validated.ok) {
+      console.error(`register-repo: ${validated.error.detail}`)
+      process.exitCode = 1
+      return
+    }
+    protectedPathsJson = JSON.stringify(validated.value)
+  }
+  let maxAutoMergeFiles: number | undefined
+  if (flags['max-auto-merge-files'] !== undefined) {
+    const validated = validateMaxAutoMergeFiles(flags['max-auto-merge-files'])
+    if (!validated.ok) {
+      console.error(`register-repo: ${validated.error.detail}`)
+      process.exitCode = 1
+      return
+    }
+    maxAutoMergeFiles = validated.value
+  }
   const commitFlags: Record<string, unknown> = {}
   for (const column of COMMIT_POLICY_COLUMNS) {
     const flag = column.replace(/_/g, '-')
@@ -313,10 +386,15 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           ingress_engine: 'legacy' | 'managed'
           route_package_path: string | null
           default_scope_paths: readonly string[] | null
+          merge_method: MergeMethod
+          delete_branch_on_merge: boolean
+          protected_paths: readonly string[] | null
+          max_auto_merge_files: number
         } & Record<string, unknown>
       >(
         `SELECT id, local_path, issue_label, issue_dependency_check,
            ingress_engine, route_package_path, default_scope_paths,
+           merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
            ${COMMIT_POLICY_COLUMNS.join(', ')} FROM repo
          WHERE regexp_replace(regexp_replace(remote_url, '/+$', ''), '\\.git$', '', 'i') = $1
          FOR UPDATE`,
@@ -340,8 +418,9 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         await c.query(
           `INSERT INTO repo (id, provider, remote_url, default_branch, local_path, issue_label, issue_writeback,
              issue_dependency_check, ingress_engine, route_package_path, default_scope_paths, verification_contract,
+             merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
              ${COMMIT_POLICY_COLUMNS.join(', ')})
-           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14, $15, $16)`,
+           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17, $18, $19, $20)`,
           [
             id,
             remoteUrl,
@@ -354,6 +433,10 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
             routePackagePath ?? null,
             defaultScopeJson ?? null,
             verificationJson ?? null,
+            mergeMethod ?? DEFAULT_MERGE_METHOD,
+            deleteBranchOnMerge ?? DEFAULT_DELETE_BRANCH_ON_MERGE,
+            protectedPathsJson ?? null,
+            maxAutoMergeFiles ?? DEFAULT_MAX_AUTO_MERGE_FILES,
             ...commitValues,
           ],
         )
@@ -376,6 +459,14 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       const nextDefaultScope =
         defaultScopeJson !== undefined &&
         JSON.stringify(row.default_scope_paths) !== defaultScopeJson
+      const nextMergeMethod = mergeMethod !== undefined && row.merge_method !== mergeMethod
+      const nextDeleteBranch =
+        deleteBranchOnMerge !== undefined && row.delete_branch_on_merge !== deleteBranchOnMerge
+      const nextProtectedPaths =
+        protectedPathsJson !== undefined &&
+        JSON.stringify(row.protected_paths) !== protectedPathsJson
+      const nextMaxAutoMergeFiles =
+        maxAutoMergeFiles !== undefined && row.max_auto_merge_files !== maxAutoMergeFiles
       const nextCommitPolicy = Object.keys(commitFlags).length > 0
       const finalEngine = ingressEngine ?? row.ingress_engine
       const finalLocalPath = canonicalPath ?? row.local_path
@@ -386,6 +477,10 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         !nextEngine &&
         !nextRoutePackage &&
         !nextDefaultScope &&
+        !nextMergeMethod &&
+        !nextDeleteBranch &&
+        !nextProtectedPaths &&
+        !nextMaxAutoMergeFiles &&
         issueWriteback === undefined &&
         !nextCommitPolicy &&
         verificationJson === undefined
@@ -421,6 +516,27 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       if (nextDefaultScope) {
         await c.query('UPDATE repo SET default_scope_paths=$1::jsonb WHERE id=$2', [
           defaultScopeJson,
+          row.id,
+        ])
+      }
+      if (nextMergeMethod) {
+        await c.query('UPDATE repo SET merge_method=$1 WHERE id=$2', [mergeMethod, row.id])
+      }
+      if (nextDeleteBranch) {
+        await c.query('UPDATE repo SET delete_branch_on_merge=$1 WHERE id=$2', [
+          deleteBranchOnMerge,
+          row.id,
+        ])
+      }
+      if (nextProtectedPaths) {
+        await c.query('UPDATE repo SET protected_paths=$1::jsonb WHERE id=$2', [
+          protectedPathsJson,
+          row.id,
+        ])
+      }
+      if (nextMaxAutoMergeFiles) {
+        await c.query('UPDATE repo SET max_auto_merge_files=$1 WHERE id=$2', [
+          maxAutoMergeFiles,
           row.id,
         ])
       }

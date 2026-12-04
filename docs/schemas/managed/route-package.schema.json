@@ -21,7 +21,7 @@
     "workflow_id": {"const": "jstack"},
     "mode": {"const": "route"},
     "source_commit": {"type": "string", "minLength": 1, "maxLength": 100},
-    "completion_target": {"enum": ["branch_ready", "pr_ready"]},
+    "completion_target": {"enum": ["branch_ready", "pr_ready", "merged"]},
     "route_rules": {
       "type": "array",
       "minItems": 5,

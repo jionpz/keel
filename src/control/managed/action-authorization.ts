@@ -1,9 +1,10 @@
+import type { ManagedActionKind } from '../../contracts/managed.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { actionAuthorizationDigest } from './action-protocol.js'
 
 export interface ActionAuthorizationRequest {
   readonly project_id: string
-  readonly action: 'push_and_pr'
+  readonly action: ManagedActionKind
   readonly environment: 'local' | 'test' | 'staging' | 'production'
   readonly reversibility: 'reversible' | 'partially_reversible' | 'irreversible'
   readonly affected_resources: readonly string[]

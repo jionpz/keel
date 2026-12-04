@@ -144,6 +144,7 @@ function roleLabel(role: string): string {
 }
 
 function completionTargetLabel(target: unknown): string {
+  if (target === 'merged') return '自动合并'
   if (target === 'pr_ready') return 'PR 就绪（等待创建）'
   if (target === 'branch_ready') return '只交付分支'
   return typeof target === 'string' && target ? target : '未设置'

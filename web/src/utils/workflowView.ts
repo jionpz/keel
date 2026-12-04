@@ -45,6 +45,7 @@ export function completionTargetLabel(target: string | null | undefined): string
   const raw = target ?? 'branch_ready'
   if (raw === 'branch_ready') return '分支就绪'
   if (raw === 'pr_ready') return 'PR 就绪'
+  if (raw === 'merged') return '自动合并'
   return raw.replaceAll('_', ' ')
 }
 
