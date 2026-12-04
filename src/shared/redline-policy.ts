@@ -14,6 +14,13 @@ export const DEFAULT_PROTECTED_PATHS: readonly string[] = [
 export const DEFAULT_MAX_AUTO_MERGE_FILES = 30
 export const MAX_PROTECTED_PATH_PATTERNS = 64
 export const MAX_AUTO_MERGE_FILES_LIMIT = 1000
+export type ElevatedReviewMode = 'off' | 'on'
+export const ELEVATED_REVIEW_MODES: readonly ElevatedReviewMode[] = ['off', 'on']
+export const DEFAULT_ELEVATED_REVIEW_MODE: ElevatedReviewMode = 'off'
+export const DEFAULT_ELEVATED_REVIEW_PASSES = 1
+export const MIN_ELEVATED_REVIEW_PASSES = 1
+export const MAX_ELEVATED_REVIEW_PASSES = 5
+export const PROFILE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
 export interface RepoRedlinePolicy {
   readonly mergeMethod: MergeMethod
@@ -24,12 +31,37 @@ export interface RepoRedlinePolicy {
   readonly maxAutoMergeFiles: number
 }
 
+export interface RepoElevatedReviewPolicy {
+  readonly mode: ElevatedReviewMode
+  readonly paths: readonly string[] | null
+  readonly profile: string | null
+  readonly passes: number
+}
+
 export type RedlineEvaluation =
   | { readonly triggered: false; readonly fileCount: number }
   | {
       readonly triggered: true
       readonly reasons: readonly string[]
       readonly matchedFiles: readonly string[]
+      readonly fileCount: number
+    }
+
+export type MergeGovernanceEvaluation =
+  | {
+      readonly tier: 'redline'
+      readonly redline: Extract<RedlineEvaluation, { readonly triggered: true }>
+      readonly fileCount: number
+    }
+  | {
+      readonly tier: 'elevated'
+      readonly matchedFiles: readonly string[]
+      readonly profile: string
+      readonly passes: number
+      readonly fileCount: number
+    }
+  | {
+      readonly tier: 'normal'
       readonly fileCount: number
     }
 
@@ -104,6 +136,113 @@ export function validateMaxAutoMergeFiles(raw: unknown): Result<number> {
     )
   }
   return ok(raw)
+}
+
+export function validateElevatedReviewMode(raw: unknown): Result<ElevatedReviewMode> {
+  if (raw === 'off' || raw === 'on') {
+    return ok(raw)
+  }
+  return err(makeError('SCHEMA_VIOLATION', '--elevated-review 只接受 off / on'))
+}
+
+export function validateElevatedPaths(raw: readonly string[]): Result<readonly string[]> {
+  if (raw.length > MAX_PROTECTED_PATH_PATTERNS) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `elevated_paths 最多允许 ${MAX_PROTECTED_PATH_PATTERNS} 条规则`,
+      ),
+    )
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    const trimmed = item.trim()
+    if (!isValidRelativePattern(trimmed)) {
+      return err(makeError('SCHEMA_VIOLATION', `非法加审路径规则：${item}`))
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
+  }
+  return ok(out)
+}
+
+export function validateElevatedReviewProfile(raw: unknown): Result<string> {
+  if (typeof raw !== 'string') {
+    return err(makeError('SCHEMA_VIOLATION', 'elevated_review_profile 必须是非空字符串'))
+  }
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed.length > 128 || !PROFILE_NAME_PATTERN.test(trimmed)) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `elevated_review_profile=${raw} 非法：只接受 1..128 个字母、数字、点、下划线和短横线，且必须以字母或数字开头`,
+      ),
+    )
+  }
+  return ok(trimmed)
+}
+
+export function validateElevatedReviewPasses(raw: unknown): Result<number> {
+  if (
+    typeof raw !== 'number' ||
+    !Number.isInteger(raw) ||
+    raw < MIN_ELEVATED_REVIEW_PASSES ||
+    raw > MAX_ELEVATED_REVIEW_PASSES
+  ) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `elevated_review_passes 必须是 ${MIN_ELEVATED_REVIEW_PASSES}..${MAX_ELEVATED_REVIEW_PASSES} 的整数`,
+      ),
+    )
+  }
+  return ok(raw)
+}
+
+export function validateElevatedReviewPolicy(
+  policy: RepoElevatedReviewPolicy,
+): Result<RepoElevatedReviewPolicy> {
+  const mode = validateElevatedReviewMode(policy.mode)
+  if (!mode.ok) return mode
+  const passes = validateElevatedReviewPasses(policy.passes)
+  if (!passes.ok) return passes
+
+  let paths: readonly string[] | null = null
+  if (policy.paths !== null) {
+    const checkedPaths = validateElevatedPaths(policy.paths)
+    if (!checkedPaths.ok) return checkedPaths
+    paths = checkedPaths.value
+  }
+
+  let profile: string | null = null
+  if (policy.profile !== null) {
+    const checkedProfile = validateElevatedReviewProfile(policy.profile)
+    if (!checkedProfile.ok) return checkedProfile
+    profile = checkedProfile.value
+  }
+
+  if (mode.value === 'on') {
+    if (paths === null || paths.length === 0) {
+      return err(
+        makeError('SCHEMA_VIOLATION', '开启 elevated_review=on 必须配置至少一条 elevated_paths'),
+      )
+    }
+    if (profile === null) {
+      return err(
+        makeError('SCHEMA_VIOLATION', '开启 elevated_review=on 必须配置 elevated_review_profile'),
+      )
+    }
+  }
+
+  return ok({
+    mode: mode.value,
+    paths,
+    profile,
+    passes: passes.value,
+  })
 }
 
 /** 单个路径段内的通配匹配（支持 * 与 ?），线性二维表避免正则回溯。 */
@@ -207,5 +346,57 @@ export function evaluateRedline(input: {
     reasons,
     matchedFiles,
     fileCount,
+  }
+}
+
+/**
+ * 确定性三级治理判定（ADR-0019）：优先级 红线 > 加审 > 普通。
+ * 加审关闭或未配置有效路径/profile 时按普通改动处理。
+ */
+export function evaluateMergeGovernance(input: {
+  readonly changedFiles: readonly string[]
+  readonly redline: {
+    readonly protectedPaths: readonly string[] | null | undefined
+    readonly maxAutoMergeFiles: number
+  }
+  readonly elevated: RepoElevatedReviewPolicy
+}): MergeGovernanceEvaluation {
+  const redline = evaluateRedline({
+    changedFiles: input.changedFiles,
+    protectedPaths: input.redline.protectedPaths,
+    maxAutoMergeFiles: input.redline.maxAutoMergeFiles,
+  })
+  if (redline.triggered) {
+    return {
+      tier: 'redline',
+      redline,
+      fileCount: redline.fileCount,
+    }
+  }
+
+  if (
+    input.elevated.mode === 'on' &&
+    input.elevated.paths !== null &&
+    input.elevated.paths.length > 0 &&
+    input.elevated.profile !== null
+  ) {
+    const uniqueFiles = [...new Set(input.changedFiles)]
+    const matchedFiles = uniqueFiles.filter((file) =>
+      input.elevated.paths?.some((pattern) => matchesProtectedPath(file, pattern)),
+    )
+    if (matchedFiles.length > 0) {
+      return {
+        tier: 'elevated',
+        matchedFiles,
+        profile: input.elevated.profile,
+        passes: input.elevated.passes,
+        fileCount: uniqueFiles.length,
+      }
+    }
+  }
+
+  return {
+    tier: 'normal',
+    fileCount: redline.fileCount,
   }
 }

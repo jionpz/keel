@@ -3,6 +3,7 @@
 import type { KeelError, Result } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { ManagedInference } from '../../contracts/managed.js'
+import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
 import type { WorkerDeps } from '../../timer/worker.js'
 import { drainAllDueTimers } from '../../timer/worker.js'
@@ -337,7 +338,18 @@ export function createOutboxComponent(options: {
         reconciled = result.value.length
         lastReconcileAt = now
       }
-      const queuedMerges = await evaluateAndQueueMergeForReadyTicket({ now: () => nowIso })
+      const candidateStateGw = options.deps.pullRequests as unknown as
+        | Partial<PullRequestStateGateway>
+        | undefined
+      const pullRequestStates =
+        options.deps.pullRequestStates ??
+        (typeof candidateStateGw?.getPullRequest === 'function'
+          ? (candidateStateGw as PullRequestStateGateway)
+          : undefined)
+      const queuedMerges = await evaluateAndQueueMergeForReadyTicket({
+        now: () => nowIso,
+        ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
+      })
       if (!queuedMerges.ok) throw queuedMerges.error
       const mergeEvaluated = queuedMerges.value.filter((item) => item.outcome !== 'SKIPPED').length
       const action = await runActionGatewayOnce(options.deps)

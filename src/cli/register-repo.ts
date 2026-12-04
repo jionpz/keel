@@ -34,9 +34,17 @@ import {
 import { parseRepoVerification } from '../shared/project-verification.js'
 import {
   DEFAULT_DELETE_BRANCH_ON_MERGE,
+  DEFAULT_ELEVATED_REVIEW_MODE,
+  DEFAULT_ELEVATED_REVIEW_PASSES,
   DEFAULT_MAX_AUTO_MERGE_FILES,
   DEFAULT_MERGE_METHOD,
+  type ElevatedReviewMode,
   type MergeMethod,
+  validateElevatedPaths,
+  validateElevatedReviewMode,
+  validateElevatedReviewPasses,
+  validateElevatedReviewPolicy,
+  validateElevatedReviewProfile,
   validateMaxAutoMergeFiles,
   validateMergeMethod,
   validateProtectedPaths,
@@ -132,6 +140,18 @@ function parseProtectedPathsFlag(raw: unknown): Result<readonly string[]> {
   return validateProtectedPaths(items)
 }
 
+function parseElevatedPathsFlag(raw: unknown): Result<readonly string[]> {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    return err(
+      makeError('SCHEMA_VIOLATION', '--elevated-paths 需要逗号分隔的相对路径 glob 或 none'),
+    )
+  }
+  const trimmed = raw.trim()
+  if (trimmed === 'none') return ok([])
+  const items = trimmed.split(',').map((item) => item.trim())
+  return validateElevatedPaths(items)
+}
+
 function resolveDefaultBranch(raw: string | number | boolean | undefined): Result<string> {
   if (raw === undefined) return ok('main')
   if (typeof raw !== 'string' && typeof raw !== 'number') {
@@ -163,6 +183,10 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                           [--delete-branch-on-merge true|false]
                           [--protected-paths GLOB[,GLOB]|none]
                           [--max-auto-merge-files <0..1000>]
+                          [--elevated-review off|on]
+                          [--elevated-paths GLOB[,GLOB]|none]
+                          [--elevated-review-profile <name>]
+                          [--elevated-review-passes <1..5>]
                           [--commit-author 'Name <email>']
                           [--commit-message-template '{type}({scope}): {summary}']
                           [--commit-types feat,fix] [--commit-scopes control,fact]
@@ -198,6 +222,14 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                            自动合并红线路径（默认系统基线，none 表示显式清空路径红线）。重复执行不传保留原值。
   --max-auto-merge-files <0..1000>
                            自动合并文件数上限（默认 30，0 表示不限）。重复执行不传保留原值。
+  --elevated-review off|on
+                           仓库级「加审」档开关（默认 off）。重复执行不传保留原值。
+  --elevated-paths GLOB[,GLOB]|none
+                           加审触发路径（none 表示清空）。开启加审时须非空。重复执行不传保留原值。
+  --elevated-review-profile <name>
+                           加审使用的模型 profile 名。开启加审时必填。重复执行不传保留原值。
+  --elevated-review-passes <1..5>
+                           同一提交上的独立加审遍数（默认 1）。重复执行不传保留原值。
   --verification-contract FILE  管理员审核的项目验证 JSON。省略时保留原值。`)
     return
   }
@@ -321,6 +353,50 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     }
     maxAutoMergeFiles = validated.value
   }
+  let elevatedReview: ElevatedReviewMode | undefined
+  if (flags['elevated-review'] !== undefined) {
+    const validated = validateElevatedReviewMode(flags['elevated-review'])
+    if (!validated.ok) {
+      console.error(`register-repo: ${validated.error.detail}`)
+      process.exitCode = 1
+      return
+    }
+    elevatedReview = validated.value
+  }
+  let elevatedPaths: readonly string[] | undefined
+  if (flags['elevated-paths'] !== undefined) {
+    const validated = parseElevatedPathsFlag(flags['elevated-paths'])
+    if (!validated.ok) {
+      console.error(`register-repo: ${validated.error.detail}`)
+      process.exitCode = 1
+      return
+    }
+    elevatedPaths = validated.value
+  }
+  let elevatedReviewProfile: string | undefined
+  if (flags['elevated-review-profile'] !== undefined) {
+    const rawProfile =
+      typeof flags['elevated-review-profile'] === 'number'
+        ? argv[argv.lastIndexOf('--elevated-review-profile') + 1]
+        : flags['elevated-review-profile']
+    const validated = validateElevatedReviewProfile(rawProfile)
+    if (!validated.ok) {
+      console.error(`register-repo: ${validated.error.detail}`)
+      process.exitCode = 1
+      return
+    }
+    elevatedReviewProfile = validated.value
+  }
+  let elevatedReviewPasses: number | undefined
+  if (flags['elevated-review-passes'] !== undefined) {
+    const validated = validateElevatedReviewPasses(flags['elevated-review-passes'])
+    if (!validated.ok) {
+      console.error(`register-repo: ${validated.error.detail}`)
+      process.exitCode = 1
+      return
+    }
+    elevatedReviewPasses = validated.value
+  }
   const commitFlags: Record<string, unknown> = {}
   for (const column of COMMIT_POLICY_COLUMNS) {
     const flag = column.replace(/_/g, '-')
@@ -390,17 +466,36 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           delete_branch_on_merge: boolean
           protected_paths: readonly string[] | null
           max_auto_merge_files: number
+          elevated_review: ElevatedReviewMode
+          elevated_paths: readonly string[] | null
+          elevated_review_profile: string | null
+          elevated_review_passes: number
         } & Record<string, unknown>
       >(
         `SELECT id, local_path, issue_label, issue_dependency_check,
            ingress_engine, route_package_path, default_scope_paths,
            merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
+           elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
            ${COMMIT_POLICY_COLUMNS.join(', ')} FROM repo
          WHERE regexp_replace(regexp_replace(remote_url, '/+$', ''), '\\.git$', '', 'i') = $1
          FOR UPDATE`,
         [normalized],
       )
       const row = existing.rows[0]
+      const elevatedPolicy = validateElevatedReviewPolicy({
+        mode: elevatedReview ?? row?.elevated_review ?? DEFAULT_ELEVATED_REVIEW_MODE,
+        paths: elevatedPaths ?? row?.elevated_paths ?? null,
+        profile: elevatedReviewProfile ?? row?.elevated_review_profile ?? null,
+        passes:
+          elevatedReviewPasses ?? row?.elevated_review_passes ?? DEFAULT_ELEVATED_REVIEW_PASSES,
+      })
+      if (!elevatedPolicy.ok) {
+        console.error(`register-repo: ${elevatedPolicy.error.detail}`)
+        process.exitCode = 1
+        return null
+      }
+      const elevatedPathsJson =
+        elevatedPolicy.value.paths === null ? null : JSON.stringify(elevatedPolicy.value.paths)
       const storedPolicy = commitPolicyFromRow(row ?? {})
       const commitPolicy = storedPolicy.ok
         ? validateCommitPolicy({ ...storedPolicy.value, ...commitFlags })
@@ -419,8 +514,9 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           `INSERT INTO repo (id, provider, remote_url, default_branch, local_path, issue_label, issue_writeback,
              issue_dependency_check, ingress_engine, route_package_path, default_scope_paths, verification_contract,
              merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
+             elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
              ${COMMIT_POLICY_COLUMNS.join(', ')})
-           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17, $18, $19, $20)`,
+           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17::jsonb, $18, $19, $20, $21, $22, $23, $24)`,
           [
             id,
             remoteUrl,
@@ -437,6 +533,10 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
             deleteBranchOnMerge ?? DEFAULT_DELETE_BRANCH_ON_MERGE,
             protectedPathsJson ?? null,
             maxAutoMergeFiles ?? DEFAULT_MAX_AUTO_MERGE_FILES,
+            elevatedPolicy.value.mode,
+            elevatedPathsJson,
+            elevatedPolicy.value.profile,
+            elevatedPolicy.value.passes,
             ...commitValues,
           ],
         )
@@ -467,6 +567,15 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         JSON.stringify(row.protected_paths) !== protectedPathsJson
       const nextMaxAutoMergeFiles =
         maxAutoMergeFiles !== undefined && row.max_auto_merge_files !== maxAutoMergeFiles
+      const nextElevatedReview =
+        elevatedReview !== undefined && row.elevated_review !== elevatedReview
+      const nextElevatedPaths =
+        elevatedPaths !== undefined &&
+        JSON.stringify(row.elevated_paths) !== JSON.stringify(elevatedPaths)
+      const nextElevatedProfile =
+        elevatedReviewProfile !== undefined && row.elevated_review_profile !== elevatedReviewProfile
+      const nextElevatedPasses =
+        elevatedReviewPasses !== undefined && row.elevated_review_passes !== elevatedReviewPasses
       const nextCommitPolicy = Object.keys(commitFlags).length > 0
       const finalEngine = ingressEngine ?? row.ingress_engine
       const finalLocalPath = canonicalPath ?? row.local_path
@@ -481,6 +590,10 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         !nextDeleteBranch &&
         !nextProtectedPaths &&
         !nextMaxAutoMergeFiles &&
+        !nextElevatedReview &&
+        !nextElevatedPaths &&
+        !nextElevatedProfile &&
+        !nextElevatedPasses &&
         issueWriteback === undefined &&
         !nextCommitPolicy &&
         verificationJson === undefined
@@ -537,6 +650,30 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       if (nextMaxAutoMergeFiles) {
         await c.query('UPDATE repo SET max_auto_merge_files=$1 WHERE id=$2', [
           maxAutoMergeFiles,
+          row.id,
+        ])
+      }
+      if (nextElevatedReview) {
+        await c.query('UPDATE repo SET elevated_review=$1 WHERE id=$2', [
+          elevatedPolicy.value.mode,
+          row.id,
+        ])
+      }
+      if (nextElevatedPaths) {
+        await c.query('UPDATE repo SET elevated_paths=$1::jsonb WHERE id=$2', [
+          elevatedPathsJson,
+          row.id,
+        ])
+      }
+      if (nextElevatedProfile) {
+        await c.query('UPDATE repo SET elevated_review_profile=$1 WHERE id=$2', [
+          elevatedPolicy.value.profile,
+          row.id,
+        ])
+      }
+      if (nextElevatedPasses) {
+        await c.query('UPDATE repo SET elevated_review_passes=$1 WHERE id=$2', [
+          elevatedPolicy.value.passes,
           row.id,
         ])
       }

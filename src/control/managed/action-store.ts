@@ -10,7 +10,7 @@ import type {
 } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type { ManagedActionIntent, ManagedExecutionPermit } from '../../generated/managed.js'
-import type { MergeMethod } from '../../shared/redline-policy.js'
+import type { ElevatedReviewMode, MergeMethod } from '../../shared/redline-policy.js'
 import type { ActionAuthorization } from './action-authorization.js'
 import { actionTargetDigest } from './action-protocol.js'
 import { insertCheckTarget } from './check-store.js'
@@ -340,6 +340,10 @@ export interface RepoActionBinding {
   readonly delete_branch_on_merge: boolean
   readonly protected_paths: readonly string[] | null
   readonly max_auto_merge_files: number
+  readonly elevated_review: ElevatedReviewMode
+  readonly elevated_paths: readonly string[] | null
+  readonly elevated_review_profile: string | null
+  readonly elevated_review_passes: number
 }
 
 export async function getRepoBinding(
@@ -349,7 +353,8 @@ export async function getRepoBinding(
   const run = async (c: PoolClient): Promise<RepoActionBinding | null> => {
     const row = await c.query<RepoActionBinding>(
       `SELECT remote_url, default_branch, merge_method, delete_branch_on_merge,
-              protected_paths, max_auto_merge_files
+              protected_paths, max_auto_merge_files,
+              elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes
        FROM repo WHERE id=$1`,
       [repoId],
     )

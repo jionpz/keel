@@ -2176,4 +2176,26 @@ describe('mergePullRequest / updatePullRequestBranch / deleteBranch / mergeableS
     })
     expect(alreadyGone).toEqual({ ok: true, value: false })
   })
+
+  it('listPullRequestFiles 返回改动文件及改名前 previousFilename 并支持分页', async () => {
+    routes.set(routeKey('GET', `${PR_PATH}/files?per_page=100&page=1`), () => ({
+      status: 200,
+      json: [
+        { filename: 'src/public/helper.ts', previous_filename: 'src/auth/secret.ts' },
+        { filename: 'src/normal.ts' },
+      ],
+    }))
+    const files = await provider().listPullRequestFiles({
+      repoId: 'r1',
+      remoteUrl: REMOTE,
+      number: 7,
+    })
+    expect(files).toEqual({
+      ok: true,
+      value: [
+        { filename: 'src/public/helper.ts', previousFilename: 'src/auth/secret.ts' },
+        { filename: 'src/normal.ts', previousFilename: null },
+      ],
+    })
+  })
 })

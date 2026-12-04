@@ -328,6 +328,11 @@ async function startFakeGitHub(
       return
     }
 
+    if (method === 'GET' && pathname === `/repos/acme/widget/pulls/${state.prNumber ?? 71}/files`) {
+      jsonResponse(res, 200, [])
+      return
+    }
+
     if (method === 'PUT' && pathname === `/repos/acme/widget/pulls/${state.prNumber ?? 71}/merge`) {
       const body = await readJsonBody(req)
       state.mergeCalls += 1

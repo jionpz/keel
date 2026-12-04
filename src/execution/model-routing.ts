@@ -42,6 +42,7 @@
 import { readFileSync } from 'node:fs'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import { ROLES, type RoleId, STAGES, type Stage } from '../shared/ids.js'
+import { PROFILE_NAME_PATTERN } from '../shared/redline-policy.js'
 
 /** 模型路由支持的三类 harness；配置键与 adapter 的 harness_id 一致。 */
 export const MODEL_HARNESSES = ['omp', 'claude', 'pi'] as const
@@ -118,9 +119,6 @@ export interface ResolvedModelRoute {
   readonly model?: string
   readonly thinking?: string
 }
-
-/** profile 名规则由 `KEEL_MODEL_PROFILE` 与配置文件共用，避免写出选不中的键。 */
-const PROFILE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
 /**
  * `KEEL_MODEL_PROFILE` → profile 名。未设置 = 不做 profile 路由。
@@ -248,6 +246,12 @@ export function loadModelRoutingSettings(
   if (!allowlist.ok) return allowlist
 
   if (profile.value === undefined) {
+    const file = env.KEEL_MODEL_PROFILES_FILE?.trim()
+    if (file !== undefined && file !== '') {
+      const config = loadModelProfilesFile(file)
+      if (!config.ok) return config
+      return ok({ profiles: config.value, allowlist: allowlist.value })
+    }
     return ok({ allowlist: allowlist.value })
   }
 
@@ -328,6 +332,52 @@ export function resolveModelRoute(input: ResolveModelRouteInput): Result<Resolve
   const allowlisted = checkAllowlist(model, input.routing.allowlist, input.stage, input.role)
   if (!allowlisted.ok) return allowlisted
 
+  return ok(withOptionalRoute(model, thinking))
+}
+
+/**
+ * 按仓库显式指定的加审模型配置名（`elevated_review_profile`）解析独立加审路由。
+ * 找不到 `profiles`、目标 profile 或对应 harness 表时 fail-closed 返回错误，不静默回退默认模型。
+ */
+export function resolveElevatedReviewRoute(input: {
+  readonly harness: string
+  readonly profile: string
+  readonly routing: ModelRoutingSettings
+}): Result<ResolvedModelRoute> {
+  const harness = asModelHarness(input.harness)
+  if (!harness.ok) return harness
+
+  if (!PROFILE_NAME_PATTERN.test(input.profile)) {
+    return err(
+      makeError('CAPABILITY_UNSUPPORTED', `elevated_review_profile=${input.profile} 格式非法`),
+    )
+  }
+  const definition = input.routing.profiles?.profiles[input.profile]
+  if (definition === undefined) {
+    return err(
+      makeError(
+        'CAPABILITY_UNSUPPORTED',
+        `加审模型配置 ${input.profile} 未在 KEEL_MODEL_PROFILES_FILE 中定义`,
+      ),
+    )
+  }
+  const table = definition[harness.value]
+  if (table === undefined) {
+    return err(
+      makeError(
+        'CAPABILITY_UNSUPPORTED',
+        `加审模型配置 ${input.profile} 缺少 harness=${harness.value} 的路由表`,
+      ),
+    )
+  }
+  const stageEntry = table.stages?.review
+  const roleEntry = table.roles?.Reviewer
+  const model = roleEntry?.model ?? stageEntry?.model
+  const thinking = roleEntry?.thinking ?? stageEntry?.thinking
+  const capability = checkThinking(harness.value, thinking, 'review', 'Reviewer')
+  if (!capability.ok) return capability
+  const allowlisted = checkAllowlist(model, input.routing.allowlist, 'review', 'Reviewer')
+  if (!allowlisted.ok) return allowlisted
   return ok(withOptionalRoute(model, thinking))
 }
 

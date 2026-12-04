@@ -169,7 +169,8 @@ verify 的 `checks` 每项都是硬门禁，只包含当前阶段必需的验收
 
 review 的 diff 摘要由 Control 运行 `git diff --binary baseline..HEAD` 计算；模型自报的
 旧 SHA、旧 diff 或旧 verify 证据都会被拒绝。review 提出 open finding 时任务回到
-`execute`，保留 findings 作为下一轮上下文。
+`execute`，保留 findings 作为下一轮上下文。当仓库在工作流创建快照中开启了
+`elevated_review = 'on'` 且最新改动（含改名前后路径）命中 `elevated_paths`、同时未命中更高优先级红线时，Keel 在普通 `review` 0 findings 之后按 `elevated_review_passes`（1..5）使用 `elevated_review_profile` 独立上下文执行加审并将 `elevated_review_gate` 写入 `evidence`；加审发现问题则带 findings 回 `execute` 返工，加审模型不可用或失败时记录 `handoff.elevated_review_unavailable` 并放行至 `land` 开 PR 跑 CI，由 `merge_pr` 门禁降级为 `PR_READY + WAITING_HUMAN`。
 
 verify 检查未通过时仍输出 `completed` 并保留失败项与退出码。Keel 要求工作区干净，
 HEAD 和分支与输入相同，自报的 `worktree_head` 也须一致。失败记录携带 result 与 evidence

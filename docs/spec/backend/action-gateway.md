@@ -138,13 +138,14 @@ push 或 PR 结果不确定时：
 6. 全部成功后 target `READY`、task `PR_READY`，handoff 写入 evidence digest；若 required check 明确失败（`CHECK_RED`），`check-gateway` 写入脱敏后的 `check_gate.failed_checks` 摘要（含 title/summary/excerpt/failedSteps），供后续 CI 自动返工或人工排查。
 7. 当 `task.completion_target = 'merged'` 时，`check-gateway` 在 `finalizeCheckReady` 后即时调用 `evaluateAndQueueMergeForReadyTicket`（同时 `outbox` 组件每轮也会兜底扫描 `PR_READY` 待评估任务）：
    - 核验最新 `READY` `managed_check_target`、干净工作树、`head_sha`/`diff_digest`，以及最新 `SUCCEEDED`/`REUSED` 独立 `review` 阶段（无开放 finding、精确匹配 `reviewed_commit` 与 `diff_digest`）；
-   - 调用 `evaluateRedline` 比对仓库 `protected_paths` 与 `max_auto_merge_files`（若任务经历过无冲突 `merge_sync`，仅按 `merge_sync.base_sha..head` 计算本次变更文件）：
+   - 按 **`红线（redline）> 加审（elevated）> 普通（normal）`** 优先级调用 `evaluateMergeGovernance` 比对本地 `baseline..HEAD`（含 `merge_sync` 基线裁剪）与远端 PR `/files`（含 `filename` 与 `previous_filename` 改名路径）：
      - 命中红线或缺少合格 `review` 证据时，打开 `action_category = 'merge_pr.redline'` 的 `DecisionRequest`（`WAITING_HUMAN`），在 `handoff.redline_downgrade` 记录详情，将任务安全降级停在 `PR_READY + WAITING_HUMAN`，绝不入队 `merge_pr`；
-     - 未命中红线且门禁齐全时，在同一控制事务中写入 `action = 'merge_pr'` 的意图（`environment = 'production'`、`reversibility = 'partially_reversible'`、精确 `review_evidence_digest` / `check_evidence_digest`、`merge_method`、`delete_branch`）并将任务推进到 `MERGING`。
+     - 仓库 `elevated_review = 'on'` 且改动命中 `elevated_paths` 时，进一步核验 `evidence.elevated_review_gate` 与实时 `elevated_review_profile`、`elevated_review_passes`；缺失、陈旧或加审不可用时打开 `action_category = 'merge_pr.elevated_review'` 的 `DecisionRequest`（`WAITING_HUMAN`），在 `handoff.elevated_review_downgrade` 记录详情，安全停在 `PR_READY + WAITING_HUMAN`；
+     - 未命中红线且全部门禁（含加审）齐全时，在同一控制事务中写入 `action = 'merge_pr'` 的意图（`environment = 'production'`、`reversibility = 'partially_reversible'`、精确 `review_evidence_digest` / `check_evidence_digest`、`merge_method`、`delete_branch`）并将任务推进到 `MERGING`。
 
 ### 6.1 受控 `merge_pr` 网关、分支同步与回查
 
-`action-gateway` 认领 `merge_pr` 后，先再次核验任务状态（`MERGING` / `WAITING_GATEWAY`）、工作树、持久 `review`/`check` 证据及实时红线策略（红线收紧则直接阻塞 outbox 并降级为 `PR_READY + WAITING_HUMAN`），再按 `authorizeAction` 签发 `ExecutionPermit`（`managed_execution_permit_available()` 允许 `merge_pr` 在 `MERGING` 状态通行），之后：
+`action-gateway` 认领 `merge_pr` 后，先再次核验任务状态（`MERGING` / `WAITING_GATEWAY`）、工作树、持久 `review`/`check` 证据及实时仓库红线与加审配置（包括远端 PR `previous_filename`；若中途开启加审、收紧路径、提高遍数或红线收紧则直接阻塞 outbox 并降级为 `PR_READY + WAITING_HUMAN`），再按 `authorizeAction` 签发 `ExecutionPermit`（`managed_execution_permit_available()` 允许 `merge_pr` 在 `MERGING` 状态通行），之后：
 
 1. 先经 `PullRequestStateGateway.getPullRequest` 只读核验远端 PR：若已合并且含 40 位 `mergeSha` 则幂等结算 `MERGED`（必要时最佳努力清理源分支）；若已关闭未合并或 `headSha` 漂移则结算 `FAILED`；
 2. 若 `mergeableState === 'behind'` 或 `PUT .../merge` 返回 `out-of-date`/`behind` 冲突，调用 `syncTicketBranchWithBase` 在隔离本地 worktree 安全执行 `fetch + merge --no-edit --no-ff FETCH_HEAD`（绝不从网关直接向远端强推）：

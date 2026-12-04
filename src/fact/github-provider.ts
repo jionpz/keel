@@ -36,6 +36,7 @@ import type {
 } from '../contracts/git-provider.js'
 import type { IssueComment, IssueCommentPage, IssueGateway } from '../contracts/issue-gateway.js'
 import type {
+  PullRequestFile,
   PullRequestState,
   PullRequestStateGateway,
   PullRequestStateInput,
@@ -798,6 +799,62 @@ export class GitHubProvider
         ? { mergeableState: pr.mergeable_state }
         : {}),
     })
+  }
+
+  /**
+   * 列出 PR 改动文件，显式保留改名前旧路径（previous_filename），供红线/加审档复核。
+   */
+  async listPullRequestFiles(
+    input: PullRequestStateInput,
+  ): Promise<Result<readonly PullRequestFile[]>> {
+    if (!Number.isSafeInteger(input.number) || input.number <= 0) {
+      return err(makeError('SCHEMA_VIOLATION', `PR 编号无效：${input.number}`))
+    }
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo } = parsed.value
+    const slug = `${owner}/${repo}`
+    const files: PullRequestFile[] = []
+    const maxPages = 30
+    for (let page = 1; page <= maxPages; page++) {
+      const query = new URLSearchParams({ per_page: String(LIST_PAGE_SIZE), page: String(page) })
+      const response = await this.request(
+        host,
+        `/repos/${slug}/pulls/${input.number}/files?${query}`,
+      )
+      if (!response.ok) return response
+      if (response.value.status !== 200 || !Array.isArray(response.value.json)) {
+        return err(
+          makeError(
+            'WORKSPACE_ERROR',
+            `读取 PR #${input.number} 文件列表返回非预期响应 HTTP ${response.value.status}`,
+          ),
+        )
+      }
+      for (const raw of response.value.json) {
+        if (raw === null || typeof raw !== 'object') {
+          return err(makeError('PROTOCOL_ERROR', `PR #${input.number} 文件列表项无效`))
+        }
+        const item = raw as { filename?: unknown; previous_filename?: unknown }
+        if (typeof item.filename !== 'string' || item.filename === '') {
+          return err(makeError('PROTOCOL_ERROR', `PR #${input.number} 文件项缺少 filename`))
+        }
+        files.push({
+          filename: item.filename,
+          previousFilename:
+            typeof item.previous_filename === 'string' && item.previous_filename !== ''
+              ? item.previous_filename
+              : null,
+        })
+      }
+      if (response.value.json.length < LIST_PAGE_SIZE && !response.value.hasNextPage) {
+        return ok(files)
+      }
+      if (page === maxPages) {
+        return err(makeError('CONFLICT', `PR #${input.number} 文件列表超过分页上限`))
+      }
+    }
+    return ok(files)
   }
 
   async waitForCi(input: CiWaitInput): Promise<Result<'passed' | 'failed'>> {

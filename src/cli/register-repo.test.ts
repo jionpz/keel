@@ -701,4 +701,76 @@ describe('Zero-Touch Merge 红线仓库配置', () => {
     }
     expect(await repoCount()).toBe(0)
   })
+
+  it('支持 --elevated-review / --elevated-paths / --elevated-review-profile / --elevated-review-passes 并保留原值及拒绝非法组合', async () => {
+    const url = remote('elevated-ok')
+    const elevatedRow = async (remoteUrl: string) => {
+      const r = await asOwner((c) =>
+        c.query<{
+          elevated_review: string
+          elevated_paths: readonly string[] | null
+          elevated_review_profile: string | null
+          elevated_review_passes: number
+        }>(
+          `SELECT elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes
+           FROM repo WHERE remote_url=$1`,
+          [remoteUrl],
+        ),
+      )
+      return r.rows[0]
+    }
+
+    expect(
+      (
+        await run([
+          url,
+          '--elevated-review',
+          'on',
+          '--elevated-paths',
+          'src/auth/**,migrations/**',
+          '--elevated-review-profile',
+          'strong-reviewer',
+          '--elevated-review-passes',
+          '2',
+        ])
+      ).exitCode,
+    ).toBeUndefined()
+    expect(await elevatedRow(url)).toEqual({
+      elevated_review: 'on',
+      elevated_paths: ['src/auth/**', 'migrations/**'],
+      elevated_review_profile: 'strong-reviewer',
+      elevated_review_passes: 2,
+    })
+
+    // 重复注册只改 label 时保留加审配置
+    expect((await run([url, '--issue-label', 'auto'])).exitCode).toBeUndefined()
+    expect(await elevatedRow(url)).toEqual({
+      elevated_review: 'on',
+      elevated_paths: ['src/auth/**', 'migrations/**'],
+      elevated_review_profile: 'strong-reviewer',
+      elevated_review_passes: 2,
+    })
+
+    // 非法组合（开启 on 但没有 paths 或 profile，或 passes 超范围）被拒绝且不落库
+    const invalidUrl = remote('elevated-invalid')
+    for (const args of [
+      [invalidUrl, '--elevated-review', 'on'],
+      [invalidUrl, '--elevated-review', 'on', '--elevated-paths', 'src/auth/**'],
+      [
+        invalidUrl,
+        '--elevated-review',
+        'on',
+        '--elevated-paths',
+        'none',
+        '--elevated-review-profile',
+        'strong-reviewer',
+      ],
+      [invalidUrl, '--elevated-review-passes', '6'],
+      [invalidUrl, '--elevated-review-profile', '-bad'],
+    ]) {
+      const r = await run(args)
+      expect(r.exitCode, args.join(' ')).toBe(1)
+    }
+    expect(await elevatedRow(invalidUrl)).toBeUndefined()
+  })
 })

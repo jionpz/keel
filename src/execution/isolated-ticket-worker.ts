@@ -26,6 +26,7 @@ import {
   type ModelRoutingSettings,
   type ModelStage,
   type ResolvedModelRoute,
+  resolveElevatedReviewRoute,
   resolveModelRoute,
   TIMEOUT_STAGES,
 } from './model-routing.js'
@@ -85,7 +86,14 @@ export function createIsolatedTicketWorker(
   const workerFor = (adapter: HarnessAdapter) => ticketWorkerFromAdapter(adapter, stageTimeoutMs)
   const run: ManagedTicketStageRunner = async (input) => {
     try {
-      const route = routeFor(input.stage, roleForTicketRole(input.tool_plan.role))
+      const route =
+        input.model_profile_override !== undefined
+          ? resolveElevatedReviewRoute({
+              harness: options.harness,
+              profile: input.model_profile_override,
+              routing: options.routing,
+            })
+          : routeFor(input.stage, roleForTicketRole(input.tool_plan.role))
       if (!route.ok) return { ok: false, error: route.error, usage: ZERO_USAGE }
       return await withIsolatedAdapter(options, route.value, input.workspace_path, (adapter) =>
         workerFor(adapter).run(input),
