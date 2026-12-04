@@ -20,6 +20,8 @@
 
 `--no-ingress` 只适用于明确只处理已持久化 managed 工作的运维场景（不再扫描新增 GitHub issue）。启用 ingress 时，启动预检会从已注册仓库的 remote 推导 GitHub host；缺凭据直接写 `ingress=BLOCKED/AUTH_FAILED` 并以非零码退出。独立 `poller` 与 `serve` 启用 ingress 时通过会话锁互斥。
 
+针对尚未建单的 open issue，`ingress` 在发现 `blocked_dependency`（未关闭前置依 `#N`）、`queued_capacity`（并发槽位已满）或 `filtered_out`（规则过滤）时持久化 `repo_issue_intake_status`，并通过 `<!-- keel:v1 kind=intake_status ... -->` 摘要对比原地 `PATCH` 更新单条 GitHub 评论（状态与参数未变化时零写请求；接单后更新为已接单并清理队列行）。运维人员与自动化系统可通过 `keel status --repo <repoId|remoteUrl> [--json]`、Console `GET /api/repos/:repoId/queue-status` 及自动化通道 `GET /api/v1/automation/repos/:repoId/queue-status`（`read_pending` 作用域）只读查询运行中、等人工与待接入队列详情。
+
 ## 2. 进程与锁
 
 `serve` 使用 PostgreSQL 会话级 advisory lock：

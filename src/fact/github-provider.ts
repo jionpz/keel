@@ -1750,6 +1750,71 @@ export class GitHubProvider
       : err(makeError('PROTOCOL_ERROR', `创建评论响应无效（HTTP ${response.value.status}）`))
   }
 
+  /** 原地更新既有 Issue/PR 评论，避免每轮轮询重复刷屏。 */
+  async updateIssueComment(
+    remoteUrl: string,
+    commentId: number,
+    body: string,
+  ): Promise<Result<IssueComment>> {
+    const parsed = parseRemoteUrl(remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo } = parsed.value
+    const response = await this.request(
+      host,
+      `/repos/${owner}/${repo}/issues/comments/${commentId}`,
+      {
+        method: 'PATCH',
+        body: { body },
+      },
+    )
+    if (!response.ok) return response
+    const comment = parseIssueComment(response.value.json)
+    return response.value.status === 200 && comment !== null
+      ? ok(comment)
+      : err(makeError('PROTOCOL_ERROR', `更新评论响应无效（HTTP ${response.value.status}）`))
+  }
+
+  /** 查询仍未关闭的前置依赖 issue 编号列表；若服务端未启用依赖端点则退回空数组。 */
+  async listOpenBlockingIssueNumbers(
+    remoteUrl: string,
+    number: number,
+  ): Promise<Result<readonly number[]>> {
+    const parsed = parseRemoteUrl(remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo } = parsed.value
+    const response = await this.request(
+      host,
+      `/repos/${owner}/${repo}/issues/${number}/dependencies/blocked_by?per_page=100`,
+    )
+    if (!response.ok) return response
+    if (
+      response.value.status === 404 ||
+      response.value.status === 410 ||
+      response.value.status === 501
+    ) {
+      return ok([])
+    }
+    if (response.value.status !== 200 || !Array.isArray(response.value.json)) {
+      return err(
+        makeError('PROTOCOL_ERROR', `查询前置依赖列表响应无效（HTTP ${response.value.status}）`),
+      )
+    }
+    const nums = new Set<number>()
+    for (const raw of response.value.json) {
+      if (typeof raw !== 'object' || raw === null) continue
+      const item = raw as { number?: unknown; state?: unknown }
+      if (
+        typeof item.number === 'number' &&
+        Number.isInteger(item.number) &&
+        item.number > 0 &&
+        item.state !== 'closed'
+      ) {
+        nums.add(item.number)
+      }
+    }
+    return ok([...nums].sort((a, b) => a - b))
+  }
+
   async closeIssue(
     remoteUrl: string,
     number: number,

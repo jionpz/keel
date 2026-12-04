@@ -10,6 +10,11 @@
 
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import { DEFAULT_MAX_RUNNING_RUNS } from '../control/concurrency/limits.js'
+import {
+  clearIssueIntakeStatus,
+  pruneClosedOrUnlabeledIntakeStatuses,
+  syncIssueIntakeVisibility,
+} from '../control/intake-visibility.js'
 import { collectIssueClarifications } from '../control/issue-clarification.js'
 import { drainIssueWriteback } from '../control/issue-writeback.js'
 import { type ModelRoutingSettings, preflightModelRouting } from '../execution/model-routing.js'
@@ -25,6 +30,7 @@ import {
   type ManagedIngressConfig,
   type ManagedRedriveCandidate,
   type PollerDeps,
+  type PollerIntakeVisibilityHooks,
   type PollerSignalSource,
   type PollIssueInput,
   type PollIssueOutcome,
@@ -111,7 +117,7 @@ function describeArg(raw: unknown): string {
 export async function loadGithubRepos(): Promise<readonly RepoRow[]> {
   return asRole('keel_control', async (c) => {
     const r = await c.query<RepoRow>(
-      `SELECT id, remote_url, default_branch, issue_label, issue_dependency_check,
+      `SELECT id, remote_url, default_branch, issue_label, issue_dependency_check, issue_writeback,
               ingress_engine, local_path, route_package_path, default_scope_paths
        FROM repo
        WHERE provider = 'github'
@@ -302,6 +308,8 @@ export interface PollerMainDeps {
   ) => Promise<Result<CancelOutcome>>
   /** 注入统一 GitHubProvider（serve / 端到端测试复用同一假实现） */
   readonly provider?: GitHubProvider
+  /** 可选覆盖接入可见性回调（省略时默认落库并通过 provider 原地同步评论） */
+  readonly intakeVisibility?: PollerIntakeVisibilityHooks
 }
 
 const HELP = `用法: keel poller [--interval <ms>] [--concurrency <n>] [--ci passed|failed|real]
@@ -522,10 +530,112 @@ export async function buildPollerRuntime(
       now,
       log,
     },
+    intakeVisibility:
+      deps.intakeVisibility ?? createDefaultIntakeVisibilityHooks(provider, now, log),
   }
   return {
     deps: pollerDeps,
     missingHosts: await missingTokenHosts(listRepos, deps.tokenResolver),
+  }
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function createDefaultIntakeVisibilityHooks(
+  provider: GitHubProvider,
+  now: () => string,
+  log: (line: Record<string, unknown>) => void,
+): PollerIntakeVisibilityHooks {
+  return {
+    onBlockedDependency: async (ctx, openBlockers) => {
+      if (!UUID_RE.test(ctx.repoId)) return
+      let blockerNumbers: readonly number[] = []
+      if (ctx.issueWriteback !== 'off') {
+        const listed = await provider.listOpenBlockingIssueNumbers(ctx.remoteUrl, ctx.issueNumber)
+        if (listed.ok) blockerNumbers = listed.value
+      }
+      const outcome = await syncIssueIntakeVisibility({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        issueNumber: ctx.issueNumber,
+        issueTitle: ctx.issueTitle,
+        status: 'blocked_dependency',
+        reason: `存在 ${openBlockers} 个未关闭的前置依赖`,
+        blockerNumbers,
+        ...(ctx.issueWriteback === undefined ? {} : { issueWriteback: ctx.issueWriteback }),
+        gateway: provider,
+        now: now(),
+      })
+      if (outcome.action === 'comment_error') {
+        log({
+          ts: now(),
+          event: 'intake_visibility_comment_error',
+          ref: ctx.externalRef,
+          status: 'blocked_dependency',
+          detail: outcome.errorDetail,
+        })
+      }
+    },
+    onQueuedCapacity: async (ctx, activeCount, concurrencyLimit) => {
+      if (!UUID_RE.test(ctx.repoId)) return
+      const outcome = await syncIssueIntakeVisibility({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        issueNumber: ctx.issueNumber,
+        issueTitle: ctx.issueTitle,
+        status: 'queued_capacity',
+        reason: '并发槽位已满，等待空闲名额',
+        activeCount,
+        concurrencyLimit,
+        ...(ctx.issueWriteback === undefined ? {} : { issueWriteback: ctx.issueWriteback }),
+        gateway: provider,
+        now: now(),
+      })
+      if (outcome.action === 'comment_error') {
+        log({
+          ts: now(),
+          event: 'intake_visibility_comment_error',
+          ref: ctx.externalRef,
+          status: 'queued_capacity',
+          detail: outcome.errorDetail,
+        })
+      }
+    },
+    onFilteredOut: async (ctx, reason) => {
+      if (!UUID_RE.test(ctx.repoId)) return
+      const outcome = await syncIssueIntakeVisibility({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        issueNumber: ctx.issueNumber,
+        issueTitle: ctx.issueTitle,
+        status: 'filtered_out',
+        reason,
+        ...(ctx.issueWriteback === undefined ? {} : { issueWriteback: ctx.issueWriteback }),
+        gateway: provider,
+        now: now(),
+      })
+      if (outcome.action === 'comment_error') {
+        log({
+          ts: now(),
+          event: 'intake_visibility_comment_error',
+          ref: ctx.externalRef,
+          status: 'filtered_out',
+          detail: outcome.errorDetail,
+        })
+      }
+    },
+    onAcceptedOrExisting: async (ctx) => {
+      if (!UUID_RE.test(ctx.repoId)) return
+      await clearIssueIntakeStatus(ctx.repoId, ctx.remoteUrl, ctx.issueNumber, {
+        resolution: 'accepted',
+        ...(ctx.issueWriteback === undefined ? {} : { issueWriteback: ctx.issueWriteback }),
+        gateway: provider,
+      })
+    },
+    onRepoOpenIssuesScanned: async (repoId, openIssueNumbers) => {
+      if (!UUID_RE.test(repoId)) return
+      await pruneClosedOrUnlabeledIntakeStatuses(repoId, openIssueNumbers)
+    },
   }
 }
 
