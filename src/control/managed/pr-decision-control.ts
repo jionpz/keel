@@ -30,6 +30,7 @@ export interface ResolveManagedPrDecisionInput {
   readonly taskId: string
   readonly decision: ManagedPrDecisionKind
   readonly headSha: string
+  readonly expectedRequestId?: string
   readonly feedback?: string
   readonly reason?: string
   readonly actorId?: string
@@ -303,300 +304,319 @@ export async function resolveManagedPrDecision(
     }
   }
 
-  let prClosed = false
-  if (input.decision === 'reject' && input.mergeGateway?.closePullRequest !== undefined) {
-    const closed = await input.mergeGateway.closePullRequest({
-      repoId: preflightTask.repo_id,
-      remoteUrl: repo.remote_url,
-      prNumber: preflightBound.value.prNumber,
-    })
-    if (!closed.ok) return closed
-    prClosed = closed.value
-  }
-
   const sanitizedFeedback =
     input.decision === 'rework' ? sanitizeReviewCommentBody(rawFeedback).slice(0, 2000).trim() : ''
   if (input.decision === 'rework' && sanitizedFeedback === '') {
     return err(makeError('SCHEMA_VIOLATION', '退回返工的 feedback 去除标记与注释后不能为空'))
   }
 
+  let prClosed = false
   try {
-    return await asRole('keel_control', async (c): Promise<Result<ManagedPrDecisionResult>> => {
-      const boundary = await blockPendingActionsInTx(
-        c,
-        input.taskId,
-        `PR 裁决 (${input.decision}) by ${actorId}`,
-        input.now,
-      )
-      const taskRow = (
-        await c.query<ManagedTicketTask & { readonly pr_rework_count: number }>(
-          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
-          [input.taskId],
-        )
-      ).rows[0]
-      if (taskRow === undefined) return err(makeError('NOT_FOUND', '找不到 ticket task'))
-      if (taskRow.status !== 'WAITING_HUMAN' && taskRow.status !== 'PR_READY') {
-        return err(
-          makeError('CONFLICT', `ticket task 当前已变为 ${taskRow.status}，不允许执行 PR 裁决`),
-        )
-      }
-      if (taskRow.status === 'WAITING_HUMAN' && taskRow.pending_decision_id === null) {
-        return err(makeError('CONFLICT', 'WAITING_HUMAN 任务缺少待决 decision request'))
-      }
+    const settled = await asRole(
+      'keel_control',
+      async (c): Promise<Result<ManagedPrDecisionResult>> => {
+        const taskRow = (
+          await c.query<ManagedTicketTask & { readonly pr_rework_count: number }>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+            [input.taskId],
+          )
+        ).rows[0]
+        if (taskRow === undefined) return err(makeError('NOT_FOUND', '找不到 ticket task'))
+        if (taskRow.status !== 'WAITING_HUMAN' && taskRow.status !== 'PR_READY') {
+          return err(
+            makeError('CONFLICT', `ticket task 当前已变为 ${taskRow.status}，不允许执行 PR 裁决`),
+          )
+        }
+        if (taskRow.status === 'WAITING_HUMAN' && taskRow.pending_decision_id === null) {
+          return err(makeError('CONFLICT', 'WAITING_HUMAN 任务缺少待决 decision request'))
+        }
+        if (
+          input.expectedRequestId !== undefined &&
+          taskRow.pending_decision_id !== input.expectedRequestId
+        ) {
+          return err(
+            makeError(
+              'CONFLICT',
+              `待决请求 ${input.expectedRequestId} 已失效或不再是当前任务的活动决策`,
+            ),
+          )
+        }
 
-      const bound = await resolveBoundPrForTask(c, taskRow, input.headSha)
-      if (!bound.ok) return bound
+        const bound = await resolveBoundPrForTask(c, taskRow, input.headSha)
+        if (!bound.ok) return bound
 
-      const requestCategoryRow =
-        taskRow.pending_decision_id === null
-          ? null
-          : ((
-              await c.query<{ action_category: string }>(
-                `SELECT action_category FROM managed_decision_request
+        const requestCategoryRow =
+          taskRow.pending_decision_id === null
+            ? null
+            : ((
+                await c.query<{ action_category: string }>(
+                  `SELECT action_category FROM managed_decision_request
                  WHERE id=$1 AND revision=$2`,
-                [taskRow.pending_decision_id, taskRow.pending_decision_revision ?? 1],
-              )
-            ).rows[0] ?? null)
+                  [taskRow.pending_decision_id, taskRow.pending_decision_revision ?? 1],
+                )
+              ).rows[0] ?? null)
 
-      if (input.decision === 'rework') {
-        const currentReworkCount = Number(taskRow.pr_rework_count ?? 0)
-        if (currentReworkCount >= maxRounds || taskRow.attempts >= taskRow.max_attempts) {
-          const limitMessage =
-            currentReworkCount >= maxRounds
-              ? `PR_REWORK_LIMIT: 已达 PR 返工上限（${currentReworkCount}/${maxRounds}）`
-              : `ATTEMPT_LIMIT: ticket 尝试预算不足（${taskRow.attempts}/${taskRow.max_attempts}），无法继续 PR 返工`
-          await c.query(
-            `UPDATE managed_ticket_task
+        if (input.decision === 'rework') {
+          const currentReworkCount = Number(taskRow.pr_rework_count ?? 0)
+          if (currentReworkCount >= maxRounds || taskRow.attempts >= taskRow.max_attempts) {
+            const limitMessage =
+              currentReworkCount >= maxRounds
+                ? `PR_REWORK_LIMIT: 已达 PR 返工上限（${currentReworkCount}/${maxRounds}）`
+                : `ATTEMPT_LIMIT: ticket 尝试预算不足（${taskRow.attempts}/${taskRow.max_attempts}），无法继续 PR 返工`
+            await c.query(
+              `UPDATE managed_ticket_task
              SET last_error=$2, updated_at=$3
              WHERE id=$1`,
-            [taskRow.id, limitMessage, input.now],
-          )
-          await enqueueManagedTicketWriteback(c, {
-            ticketTaskId: taskRow.id,
-            event: 'waiting_human',
-            now: input.now,
-            requestId: `${taskRow.pending_decision_id ?? taskRow.id}:pr-rework-limit-${currentReworkCount}`,
-            revision: taskRow.pending_decision_revision ?? 1,
-            question: `PR #${bound.value.prNumber}（${input.headSha.slice(0, 8)}）收到退回返工请求，但${limitMessage}，继续停在 WAITING_HUMAN 等待人工处理。`,
-            options: ['批准合并当前 PR（走受控 merge_pr）', '否决并关闭 PR / 取消任务'],
-            rationale: limitMessage,
-          })
-          return err(makeError('CONFLICT', limitMessage))
+              [taskRow.id, limitMessage, input.now],
+            )
+            await enqueueManagedTicketWriteback(c, {
+              ticketTaskId: taskRow.id,
+              event: 'waiting_human',
+              now: input.now,
+              requestId: `${taskRow.pending_decision_id ?? taskRow.id}:pr-rework-limit-${currentReworkCount}`,
+              revision: taskRow.pending_decision_revision ?? 1,
+              question: `PR #${bound.value.prNumber}（${input.headSha.slice(0, 8)}）收到退回返工请求，但${limitMessage}，继续停在 WAITING_HUMAN 等待人工处理。`,
+              options: ['批准合并当前 PR（走受控 merge_pr）', '否决并关闭 PR / 取消任务'],
+              rationale: limitMessage,
+            })
+            return err(makeError('CONFLICT', limitMessage))
+          }
         }
-      }
 
-      let targetRequestId = taskRow.pending_decision_id
-      let targetRequestRevision = taskRow.pending_decision_revision ?? 1
-      if (targetRequestId === null) {
-        const opened = await openDecisionRequestForTicket(
-          {
-            task_id: taskRow.id,
-            repo_id: taskRow.repo_id,
-            stage: 'land',
-            attempt: taskRow.attempts,
-            decision_key: `merge-manual.${sha256CanonicalJson({
-              taskId: taskRow.id,
-              headSha: input.headSha,
-              prNumber: bound.value.prNumber,
-              controlGeneration: taskRow.control_generation,
-            })}`,
-            kind: 'approval',
-            question: `PR #${bound.value.prNumber}（${input.headSha.slice(0, 8)}）收到人工/受控裁决：${input.decision}`,
-            options: [
-              '批准合并当前 PR（走受控 merge_pr）',
-              '带修改意见退回 execute 返工',
-              '否决并关闭 PR / 取消任务',
-            ],
-            action_category: 'merge_pr.manual_approval',
-            impact: {
+        // 针对 approve 先完成全部证据、diff、review 与授权校验，再写入决议或阻塞既有动作，防止部分提交。
+        let approvedReviewEvidenceDigest: string | null = null
+        if (input.decision === 'approve') {
+          if (bound.value.checkEvidenceDigest === null) {
+            return err(
+              makeError(
+                'STALE_EVIDENCE',
+                `PR #${bound.value.prNumber} 在提交 ${input.headSha} 缺少 READY check 证据，拒绝放行 merge_pr`,
+              ),
+            )
+          }
+          const diffValue = verifiedDiffDigest
+          if (diffValue === null || bound.value.diffDigest !== diffValue) {
+            return err(
+              makeError(
+                'STALE_EVIDENCE',
+                '工作树 diff_digest 与 READY check target 不一致，拒绝放行',
+              ),
+            )
+          }
+          const review = await findQualifyingReviewStage(c, taskRow.id, input.headSha, diffValue)
+          if (!review.ok) return review
+          approvedReviewEvidenceDigest = review.value.evidenceDigest
+
+          const policies = await listDelegationPoliciesInTx(c, taskRow.repo_id)
+          const usage = await readTaskBudgetUsage(c, taskRow.id)
+          const availableEvidence = await readTaskAvailableEvidence(c, {
+            taskId: taskRow.id,
+            headSha: input.headSha,
+            diffDigest: diffValue,
+          })
+          const auth = authorizeAction(
+            {
+              project_id: taskRow.repo_id,
+              action: 'merge_pr',
               environment: 'production',
               reversibility: 'partially_reversible',
-              affected_resources: [
-                repo.remote_url,
-                `branch:${bound.value.headBranch}`,
-                `base:${repo.default_branch}`,
-              ],
+              affected_resources: [repo.remote_url, `base:${repo.default_branch}`],
+              attempts: 0,
+              usage: { tokens: usage.tokens, cost_usd: usage.cost_usd },
+              available_evidence: availableEvidence,
+              now: input.now,
             },
-            workflow_digest: taskRow.package_digest,
-            initial_status: 'PROCESSING',
-          },
-          input.now,
+            policies,
+          )
+          if (!auth.ok) {
+            return err(makeError('PERMISSION_DENIED', auth.reason))
+          }
+        }
+
+        const boundary = await blockPendingActionsInTx(
           c,
+          input.taskId,
+          `PR 裁决 (${input.decision}) by ${actorId}`,
+          input.now,
         )
-        if (!opened.ok) return opened
-        targetRequestId = opened.value.id
-        targetRequestRevision = opened.value.revision
-      }
 
-      const rationale =
-        input.decision === 'approve'
-          ? reasonText || '人工确认批准放行受控合并'
-          : input.decision === 'reject'
-            ? reasonText || rawFeedback
-            : sanitizedFeedback
-      const resolution = await resolveDecisionRequestByHumanInTx(c, {
-        requestId: targetRequestId,
-        revision: targetRequestRevision,
-        optionIndex: optionIndexForDecision(input.decision),
-        rationale,
-        actorId,
-        now: input.now,
-      })
-      const resolvedDecision = {
-        request_id: resolution.request_id,
-        request_revision: resolution.request_revision,
-        resolution_id: resolution.id,
-        digest: resolution.context_digest,
-      }
-
-      const workflowNode = await resolveLatestWorkflowNode(c, taskRow.id)
-      const nextControlGeneration = Number(taskRow.control_generation) + 1
-
-      if (input.decision === 'approve') {
-        if (bound.value.checkEvidenceDigest === null) {
-          return err(
-            makeError(
-              'STALE_EVIDENCE',
-              `PR #${bound.value.prNumber} 在提交 ${input.headSha} 缺少 READY check 证据，拒绝放行 merge_pr`,
-            ),
+        let targetRequestId = taskRow.pending_decision_id
+        let targetRequestRevision = taskRow.pending_decision_revision ?? 1
+        if (targetRequestId === null) {
+          const opened = await openDecisionRequestForTicket(
+            {
+              task_id: taskRow.id,
+              repo_id: taskRow.repo_id,
+              stage: 'land',
+              attempt: taskRow.attempts,
+              decision_key: `merge-manual.${sha256CanonicalJson({
+                taskId: taskRow.id,
+                headSha: input.headSha,
+                prNumber: bound.value.prNumber,
+                controlGeneration: taskRow.control_generation,
+              })}`,
+              kind: 'approval',
+              question: `PR #${bound.value.prNumber}（${input.headSha.slice(0, 8)}）收到人工/受控裁决：${input.decision}`,
+              options: [
+                '批准合并当前 PR（走受控 merge_pr）',
+                '带修改意见退回 execute 返工',
+                '否决并关闭 PR / 取消任务',
+              ],
+              action_category: 'merge_pr.manual_approval',
+              impact: {
+                environment: 'production',
+                reversibility: 'partially_reversible',
+                affected_resources: [
+                  repo.remote_url,
+                  `branch:${bound.value.headBranch}`,
+                  `base:${repo.default_branch}`,
+                ],
+              },
+              workflow_digest: taskRow.package_digest,
+              initial_status: 'PROCESSING',
+            },
+            input.now,
+            c,
           )
+          if (!opened.ok) return opened
+          targetRequestId = opened.value.id
+          targetRequestRevision = opened.value.revision
         }
-        const diffValue = verifiedDiffDigest
-        if (diffValue === null || bound.value.diffDigest !== diffValue) {
-          return err(
-            makeError(
-              'STALE_EVIDENCE',
-              '工作树 diff_digest 与 READY check target 不一致，拒绝放行',
-            ),
-          )
-        }
-        const review = await findQualifyingReviewStage(c, taskRow.id, input.headSha, diffValue)
-        if (!review.ok) return review
 
-        const policies = await listDelegationPoliciesInTx(c, taskRow.repo_id)
-        const usage = await readTaskBudgetUsage(c, taskRow.id)
-        const availableEvidence = await readTaskAvailableEvidence(c, {
-          taskId: taskRow.id,
-          headSha: input.headSha,
-          diffDigest: diffValue,
+        const rationale =
+          input.decision === 'approve'
+            ? reasonText || '人工确认批准放行受控合并'
+            : input.decision === 'reject'
+              ? reasonText || rawFeedback
+              : sanitizedFeedback
+        const resolution = await resolveDecisionRequestByHumanInTx(c, {
+          requestId: targetRequestId,
+          revision: targetRequestRevision,
+          optionIndex: optionIndexForDecision(input.decision),
+          rationale,
+          actorId,
+          now: input.now,
         })
-        const auth = authorizeAction(
-          {
+        const resolvedDecision = {
+          request_id: resolution.request_id,
+          request_revision: resolution.request_revision,
+          resolution_id: resolution.id,
+          digest: resolution.context_digest,
+        }
+
+        const workflowNode = await resolveLatestWorkflowNode(c, taskRow.id)
+        const nextControlGeneration = Number(taskRow.control_generation) + 1
+
+        if (input.decision === 'approve') {
+          const diffValue = verifiedDiffDigest
+          const checkEvidenceDigest = bound.value.checkEvidenceDigest
+          if (
+            diffValue === null ||
+            checkEvidenceDigest === null ||
+            approvedReviewEvidenceDigest === null
+          ) {
+            return err(makeError('STALE_EVIDENCE', 'merge_pr 门禁证据不完整，拒绝放行'))
+          }
+
+          const approvedTier = approvedTierFromActionCategory(requestCategoryRow?.action_category)
+          const enqueued = await enqueueMergeActionIntent(c, {
+            task_id: taskRow.id,
             project_id: taskRow.repo_id,
-            action: 'merge_pr',
+            repo_id: taskRow.repo_id,
+            remote_url: repo.remote_url,
+            base_branch: repo.default_branch,
+            head_branch: bound.value.headBranch,
+            head_sha: input.headSha,
+            diff_digest: diffValue,
             environment: 'production',
             reversibility: 'partially_reversible',
             affected_resources: [repo.remote_url, `base:${repo.default_branch}`],
-            attempts: 0,
-            usage: { tokens: usage.tokens, cost_usd: usage.cost_usd },
-            available_evidence: availableEvidence,
-            now: input.now,
-          },
-          policies,
-        )
-        if (!auth.ok) {
-          return err(makeError('PERMISSION_DENIED', auth.reason))
-        }
-
-        const approvedTier = approvedTierFromActionCategory(requestCategoryRow?.action_category)
-        const enqueued = await enqueueMergeActionIntent(c, {
-          task_id: taskRow.id,
-          project_id: taskRow.repo_id,
-          repo_id: taskRow.repo_id,
-          remote_url: repo.remote_url,
-          base_branch: repo.default_branch,
-          head_branch: bound.value.headBranch,
-          head_sha: input.headSha,
-          diff_digest: diffValue,
-          environment: 'production',
-          reversibility: 'partially_reversible',
-          affected_resources: [repo.remote_url, `base:${repo.default_branch}`],
-          pr_title: `Merge PR #${bound.value.prNumber}: ${taskRow.ticket_title}`,
-          pr_body: `Human-approved Merge PR #${bound.value.prNumber} (${bound.value.prUrl}) for ticket ${taskRow.ticket_id} at ${input.headSha}`,
-          pr_number: bound.value.prNumber,
-          merge_method: repo.merge_method,
-          delete_branch: repo.delete_branch_on_merge,
-          review_evidence_digest: review.value.evidenceDigest,
-          check_evidence_digest: bound.value.checkEvidenceDigest,
-          ...(resolvedDecision === undefined ? {} : { decision: resolvedDecision }),
-          allowedFromStatuses: ['WAITING_HUMAN', 'PR_READY'],
-          clearPendingDecision: true,
-          incrementControlGeneration: true,
-          extraHandoff: {
-            ...(resolvedDecision === undefined
-              ? {}
-              : {
-                  last_decision: {
-                    ...resolvedDecision,
-                    control_generation: nextControlGeneration,
-                  },
+            pr_title: `Merge PR #${bound.value.prNumber}: ${taskRow.ticket_title}`,
+            pr_body: `Human-approved Merge PR #${bound.value.prNumber} (${bound.value.prUrl}) for ticket ${taskRow.ticket_id} at ${input.headSha}`,
+            pr_number: bound.value.prNumber,
+            merge_method: repo.merge_method,
+            delete_branch: repo.delete_branch_on_merge,
+            review_evidence_digest: approvedReviewEvidenceDigest,
+            check_evidence_digest: checkEvidenceDigest,
+            ...(resolvedDecision === undefined ? {} : { decision: resolvedDecision }),
+            allowedFromStatuses: ['WAITING_HUMAN', 'PR_READY'],
+            clearPendingDecision: true,
+            incrementControlGeneration: true,
+            extraHandoff: {
+              ...(resolvedDecision === undefined
+                ? {}
+                : {
+                    last_decision: {
+                      ...resolvedDecision,
+                      control_generation: nextControlGeneration,
+                    },
+                  }),
+              pr_decision_approval: {
+                ...(resolvedDecision ?? {
+                  request_id: null,
+                  request_revision: null,
+                  resolution_id: null,
+                  digest: null,
                 }),
-            pr_decision_approval: {
-              ...(resolvedDecision ?? {
-                request_id: null,
-                request_revision: null,
-                resolution_id: null,
-                digest: null,
-              }),
-              head_sha: input.headSha,
-              pr_number: bound.value.prNumber,
-              approved_tier: approvedTier,
-              approved_at: input.now,
-              actor_id: actorId,
-              ...(reasonText === '' ? {} : { reason: reasonText }),
+                head_sha: input.headSha,
+                pr_number: bound.value.prNumber,
+                approved_tier: approvedTier,
+                approved_at: input.now,
+                actor_id: actorId,
+                ...(reasonText === '' ? {} : { reason: reasonText }),
+              },
             },
-          },
-          created_at: input.now,
-        })
+            created_at: input.now,
+          })
 
-        if (workflowNode !== null) {
-          await c.query(
-            `UPDATE managed_workflow_node
+          if (workflowNode !== null) {
+            await c.query(
+              `UPDATE managed_workflow_node
              SET status='WAITING_GATEWAY', last_error=NULL, updated_at=$2
              WHERE id=$1 AND status IN ('WAITING_HUMAN','PR_READY','READY','FAILED')`,
-            [workflowNode.id, input.now],
-          )
-          await c.query(
-            `UPDATE managed_workflow
+              [workflowNode.id, input.now],
+            )
+            await c.query(
+              `UPDATE managed_workflow
              SET status='WAITING_GATEWAY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
              WHERE id=$1 AND status NOT IN ('DONE','FAILED','CANCELLED')`,
-            [workflowNode.workflow_id, input.now],
-          )
+              [workflowNode.workflow_id, input.now],
+            )
+          }
+          await ticketEvent(c, taskRow.id, 'ManagedPrDecisionResolved', {
+            decision: 'approve',
+            prNumber: bound.value.prNumber,
+            headSha: input.headSha,
+            actorId,
+            approvedTier,
+            resolutionId: resolvedDecision?.resolution_id ?? null,
+            actionIntentId: enqueued.intentId,
+            outboxId: enqueued.outboxId,
+            controlGeneration: nextControlGeneration,
+            ...boundary,
+          })
+
+          return ok({
+            taskId: taskRow.id,
+            decision: 'approve',
+            status: 'MERGING',
+            prNumber: bound.value.prNumber,
+            headSha: input.headSha,
+            prClosed: false,
+            ...(resolvedDecision === undefined
+              ? {}
+              : { resolutionId: resolvedDecision.resolution_id }),
+            actionIntentId: enqueued.intentId,
+            outboxId: enqueued.outboxId,
+            controlGeneration: nextControlGeneration,
+            prReworkCount: Number(taskRow.pr_rework_count ?? 0),
+          })
         }
-        await ticketEvent(c, taskRow.id, 'ManagedPrDecisionResolved', {
-          decision: 'approve',
-          prNumber: bound.value.prNumber,
-          headSha: input.headSha,
-          actorId,
-          approvedTier,
-          resolutionId: resolvedDecision?.resolution_id ?? null,
-          actionIntentId: enqueued.intentId,
-          outboxId: enqueued.outboxId,
-          controlGeneration: nextControlGeneration,
-          ...boundary,
-        })
 
-        return ok({
-          taskId: taskRow.id,
-          decision: 'approve',
-          status: 'MERGING',
-          prNumber: bound.value.prNumber,
-          headSha: input.headSha,
-          prClosed: false,
-          ...(resolvedDecision === undefined
-            ? {}
-            : { resolutionId: resolvedDecision.resolution_id }),
-          actionIntentId: enqueued.intentId,
-          outboxId: enqueued.outboxId,
-          controlGeneration: nextControlGeneration,
-          prReworkCount: Number(taskRow.pr_rework_count ?? 0),
-        })
-      }
-
-      if (input.decision === 'reject') {
-        const rejectReason = reasonText || rawFeedback
-        await c.query(
-          `UPDATE managed_ticket_task
+        if (input.decision === 'reject') {
+          const rejectReason = reasonText || rawFeedback
+          await c.query(
+            `UPDATE managed_ticket_task
            SET status='CANCELLED',
                control_generation=$2,
                pending_decision_id=NULL,
@@ -607,130 +627,130 @@ export async function resolveManagedPrDecision(
                handoff=COALESCE(handoff,'{}'::jsonb) || $4::jsonb,
                updated_at=$5
            WHERE id=$1`,
-          [
-            taskRow.id,
-            nextControlGeneration,
-            `PR_REJECTED: ${rejectReason}`,
-            JSON.stringify({
-              pr_decision_rejection: {
-                pr_number: bound.value.prNumber,
-                head_sha: input.headSha,
-                pr_closed: prClosed,
-                reason: rejectReason,
-                actor_id: actorId,
-                rejected_at: input.now,
-                ...(resolvedDecision === undefined
-                  ? {}
-                  : { resolution_id: resolvedDecision.resolution_id }),
-              },
-            }),
-            input.now,
-          ],
-        )
-        await c.query(
-          `UPDATE managed_decision_request
+            [
+              taskRow.id,
+              nextControlGeneration,
+              `PR_REJECTED: ${rejectReason}`,
+              JSON.stringify({
+                pr_decision_rejection: {
+                  pr_number: bound.value.prNumber,
+                  head_sha: input.headSha,
+                  pr_closed: prClosed,
+                  reason: rejectReason,
+                  actor_id: actorId,
+                  rejected_at: input.now,
+                  ...(resolvedDecision === undefined
+                    ? {}
+                    : { resolution_id: resolvedDecision.resolution_id }),
+                },
+              }),
+              input.now,
+            ],
+          )
+          await c.query(
+            `UPDATE managed_decision_request
            SET status='CANCELLED', updated_at=$2
            WHERE managed_ticket_task_id=$1
              AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
-          [taskRow.id, input.now],
-        )
-        if (workflowNode !== null) {
-          await c.query(
-            `UPDATE managed_workflow_node
+            [taskRow.id, input.now],
+          )
+          if (workflowNode !== null) {
+            await c.query(
+              `UPDATE managed_workflow_node
              SET status='CANCELLED', last_error=$2, updated_at=$3
              WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
-            [workflowNode.id, `PR_REJECTED: ${rejectReason}`, input.now],
-          )
+              [workflowNode.id, `PR_REJECTED: ${rejectReason}`, input.now],
+            )
+          }
+          await enqueueManagedTicketWriteback(c, {
+            ticketTaskId: taskRow.id,
+            event: 'cancelled',
+            reason: `PR #${bound.value.prNumber}（${input.headSha.slice(0, 8)}）已人工否决并取消：${rejectReason}`,
+            now: input.now,
+          })
+          await ticketEvent(c, taskRow.id, 'ManagedTicketCancelled', {
+            reason: `PR_REJECTED: ${rejectReason}`,
+            controlGeneration: nextControlGeneration,
+            prNumber: bound.value.prNumber,
+            headSha: input.headSha,
+            prClosed,
+            ...boundary,
+          })
+          await ticketEvent(c, taskRow.id, 'ManagedPrDecisionResolved', {
+            decision: 'reject',
+            prNumber: bound.value.prNumber,
+            headSha: input.headSha,
+            prClosed,
+            actorId,
+            reason: rejectReason,
+            resolutionId: resolvedDecision?.resolution_id ?? null,
+            controlGeneration: nextControlGeneration,
+            ...boundary,
+          })
+          return ok({
+            taskId: taskRow.id,
+            decision: 'reject',
+            status: 'CANCELLED',
+            prNumber: bound.value.prNumber,
+            headSha: input.headSha,
+            prClosed,
+            ...(resolvedDecision === undefined
+              ? {}
+              : { resolutionId: resolvedDecision.resolution_id }),
+            controlGeneration: nextControlGeneration,
+            prReworkCount: Number(taskRow.pr_rework_count ?? 0),
+          })
         }
-        await enqueueManagedTicketWriteback(c, {
-          ticketTaskId: taskRow.id,
-          event: 'cancelled',
-          reason: `PR #${bound.value.prNumber}（${input.headSha.slice(0, 8)}）已人工否决并取消：${rejectReason}`,
-          now: input.now,
-        })
-        await ticketEvent(c, taskRow.id, 'ManagedTicketCancelled', {
-          reason: `PR_REJECTED: ${rejectReason}`,
-          controlGeneration: nextControlGeneration,
-          prNumber: bound.value.prNumber,
-          headSha: input.headSha,
-          prClosed,
-          ...boundary,
-        })
-        await ticketEvent(c, taskRow.id, 'ManagedPrDecisionResolved', {
-          decision: 'reject',
-          prNumber: bound.value.prNumber,
-          headSha: input.headSha,
-          prClosed,
-          actorId,
-          reason: rejectReason,
-          resolutionId: resolvedDecision?.resolution_id ?? null,
-          controlGeneration: nextControlGeneration,
-          ...boundary,
-        })
-        return ok({
-          taskId: taskRow.id,
-          decision: 'reject',
-          status: 'CANCELLED',
-          prNumber: bound.value.prNumber,
-          headSha: input.headSha,
-          prClosed,
-          ...(resolvedDecision === undefined
-            ? {}
-            : { resolutionId: resolvedDecision.resolution_id }),
-          controlGeneration: nextControlGeneration,
-          prReworkCount: Number(taskRow.pr_rework_count ?? 0),
-        })
-      }
 
-      // decision === 'rework'
-      const nextReworkCount = Number(taskRow.pr_rework_count ?? 0) + 1
-      await c.query(
-        `UPDATE managed_check_target
+        // decision === 'rework'
+        const nextReworkCount = Number(taskRow.pr_rework_count ?? 0) + 1
+        await c.query(
+          `UPDATE managed_check_target
          SET status='FAILED', last_error='SUPERSEDED_BY_PR_REWORK', updated_at=$2
          WHERE task_id=$1 AND status IN ('PENDING','CHECKING')`,
-        [taskRow.id, input.now],
-      )
-      await c.query(
-        `UPDATE managed_decision_request
+          [taskRow.id, input.now],
+        )
+        await c.query(
+          `UPDATE managed_decision_request
          SET status='CANCELLED', updated_at=$2
          WHERE managed_ticket_task_id=$1
            AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
-        [taskRow.id, input.now],
-      )
-      if (workflowNode !== null) {
-        await invalidateNodeEvidence(
-          c,
-          workflowNode.workflow_id,
-          workflowNode.id,
-          'human PR rework requested',
-          ['verify', 'review', 'land'],
+          [taskRow.id, input.now],
         )
-        await c.query(
-          `UPDATE managed_workflow_node
+        if (workflowNode !== null) {
+          await invalidateNodeEvidence(
+            c,
+            workflowNode.workflow_id,
+            workflowNode.id,
+            'human PR rework requested',
+            ['verify', 'review', 'land'],
+          )
+          await c.query(
+            `UPDATE managed_workflow_node
            SET status='READY', last_error=NULL, updated_at=$2
            WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
-          [workflowNode.id, input.now],
-        )
-        await c.query(
-          `UPDATE managed_workflow
+            [workflowNode.id, input.now],
+          )
+          await c.query(
+            `UPDATE managed_workflow
            SET status='READY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
            WHERE id=$1 AND status NOT IN ('DONE','FAILED','CANCELLED')`,
-          [workflowNode.workflow_id, input.now],
-        )
-      }
-      const prReworkHandoff = {
-        pr_number: bound.value.prNumber,
-        pr_url: bound.value.prUrl,
-        head_sha: input.headSha,
-        round: nextReworkCount,
-        limit: maxRounds,
-        source: 'human_decision',
-        reviewer: actorId,
-        feedback: sanitizedFeedback,
-        requested_at: input.now,
-      }
-      await c.query(
-        `UPDATE managed_ticket_task
+            [workflowNode.workflow_id, input.now],
+          )
+        }
+        const prReworkHandoff = {
+          pr_number: bound.value.prNumber,
+          pr_url: bound.value.prUrl,
+          head_sha: input.headSha,
+          round: nextReworkCount,
+          limit: maxRounds,
+          source: 'human_decision',
+          reviewer: actorId,
+          feedback: sanitizedFeedback,
+          requested_at: input.now,
+        }
+        await c.query(
+          `UPDATE managed_ticket_task
          SET status='READY',
              current_stage='execute',
              control_generation=$2,
@@ -743,54 +763,80 @@ export async function resolveManagedPrDecision(
              handoff=COALESCE(handoff,'{}'::jsonb) || $4::jsonb,
              updated_at=$5
          WHERE id=$1`,
-        [
-          taskRow.id,
-          nextControlGeneration,
-          nextReworkCount,
-          JSON.stringify({
-            ...(resolvedDecision === undefined
-              ? {}
-              : {
-                  last_decision: {
-                    ...resolvedDecision,
-                    control_generation: nextControlGeneration,
-                  },
-                }),
-            pr_rework: prReworkHandoff,
-          }),
-          input.now,
-        ],
-      )
-      await ticketEvent(c, taskRow.id, 'ManagedPrReworkRequested', {
-        ...prReworkHandoff,
-        controlGeneration: nextControlGeneration,
-        ...boundary,
-      })
-      await ticketEvent(c, taskRow.id, 'ManagedPrDecisionResolved', {
-        decision: 'rework',
-        prNumber: bound.value.prNumber,
-        headSha: input.headSha,
-        actorId,
-        feedback: sanitizedFeedback,
-        round: nextReworkCount,
-        limit: maxRounds,
-        resolutionId: resolvedDecision?.resolution_id ?? null,
-        controlGeneration: nextControlGeneration,
-        ...boundary,
-      })
+          [
+            taskRow.id,
+            nextControlGeneration,
+            nextReworkCount,
+            JSON.stringify({
+              ...(resolvedDecision === undefined
+                ? {}
+                : {
+                    last_decision: {
+                      ...resolvedDecision,
+                      control_generation: nextControlGeneration,
+                    },
+                  }),
+              pr_rework: prReworkHandoff,
+            }),
+            input.now,
+          ],
+        )
+        await ticketEvent(c, taskRow.id, 'ManagedPrReworkRequested', {
+          ...prReworkHandoff,
+          controlGeneration: nextControlGeneration,
+          ...boundary,
+        })
+        await ticketEvent(c, taskRow.id, 'ManagedPrDecisionResolved', {
+          decision: 'rework',
+          prNumber: bound.value.prNumber,
+          headSha: input.headSha,
+          actorId,
+          feedback: sanitizedFeedback,
+          round: nextReworkCount,
+          limit: maxRounds,
+          resolutionId: resolvedDecision?.resolution_id ?? null,
+          controlGeneration: nextControlGeneration,
+          ...boundary,
+        })
 
-      return ok({
-        taskId: taskRow.id,
-        decision: 'rework',
-        status: 'READY',
-        prNumber: bound.value.prNumber,
-        headSha: input.headSha,
-        prClosed: false,
-        ...(resolvedDecision === undefined ? {} : { resolutionId: resolvedDecision.resolution_id }),
-        controlGeneration: nextControlGeneration,
-        prReworkCount: nextReworkCount,
+        return ok({
+          taskId: taskRow.id,
+          decision: 'rework',
+          status: 'READY',
+          prNumber: bound.value.prNumber,
+          headSha: input.headSha,
+          prClosed: false,
+          ...(resolvedDecision === undefined
+            ? {}
+            : { resolutionId: resolvedDecision.resolution_id }),
+          controlGeneration: nextControlGeneration,
+          prReworkCount: nextReworkCount,
+        })
+      },
+    )
+    if (!settled.ok) return settled
+
+    // 仅在数据库事务已通过锁与 expectedRequestId CAS 提交 CANCELLED 之后再关闭远端 PR，避免竞态误关。
+    if (settled.value.decision === 'reject' && input.mergeGateway?.closePullRequest !== undefined) {
+      const closed = await input.mergeGateway.closePullRequest({
+        repoId: preflightTask.repo_id,
+        remoteUrl: repo.remote_url,
+        prNumber: settled.value.prNumber,
       })
-    })
+      if (!closed.ok) return closed
+      prClosed = closed.value
+      if (prClosed) {
+        await asRole('keel_control', async (c) => {
+          await ticketEvent(c, settled.value.taskId, 'ManagedPrClosedOnReject', {
+            prNumber: settled.value.prNumber,
+            headSha: input.headSha,
+            actorId,
+          })
+        })
+        return ok({ ...settled.value, prClosed: true })
+      }
+    }
+    return settled
   } catch (error) {
     return err(errorFrom(error, 'CONFLICT', '执行 PR 阶段决策失败'))
   }

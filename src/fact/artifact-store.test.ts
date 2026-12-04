@@ -380,12 +380,15 @@ describe('schema 与代码的一致性', () => {
         'managed_check_observation',
         'managed_check_target',
         'managed_attempt',
+        'managed_automation_audit',
+        'managed_automation_token',
         'managed_decision_change',
         'managed_decision_request',
         'managed_decision_resolution',
         'managed_delegation_policy',
         'managed_event',
         'managed_execution_permit',
+        'managed_external_review_evidence',
         'managed_issue_claim',
         'managed_package',
         'managed_project_decision',
@@ -501,5 +504,31 @@ describe('schema 与代码的一致性', () => {
     )
     const privs = r.rows.map((x) => x.privilege_type).sort()
     expect(privs).toEqual(['INSERT', 'SELECT', 'UPDATE'].sort())
+  })
+
+  it('keel_control 对自动化令牌、外部评审与审计表按最小权限授予且 keel_execution 无权限（#246）', async () => {
+    const checkTable = async (tableName: string, expectedControl: string[]) => {
+      const controlPrivs = await asOwner((c) =>
+        c.query<{ privilege_type: string }>(
+          `SELECT privilege_type FROM information_schema.role_table_grants
+           WHERE grantee='keel_control' AND table_name=$1`,
+          [tableName],
+        ),
+      )
+      expect(controlPrivs.rows.map((x) => x.privilege_type).sort()).toEqual(expectedControl.sort())
+
+      const execPrivs = await asOwner((c) =>
+        c.query<{ privilege_type: string }>(
+          `SELECT privilege_type FROM information_schema.role_table_grants
+           WHERE grantee='keel_execution' AND table_name=$1`,
+          [tableName],
+        ),
+      )
+      expect(execPrivs.rows).toEqual([])
+    }
+
+    await checkTable('managed_automation_token', ['INSERT', 'SELECT', 'UPDATE'])
+    await checkTable('managed_external_review_evidence', ['INSERT', 'SELECT'])
+    await checkTable('managed_automation_audit', ['INSERT', 'SELECT'])
   })
 })

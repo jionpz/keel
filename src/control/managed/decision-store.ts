@@ -11,7 +11,10 @@ import type {
   TianwenProposal,
 } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
-import { enqueueManagedTicketWriteback } from '../issue-writeback.js'
+import {
+  enqueueManagedTicketWriteback,
+  type ManagedPrGovernanceWritebackContext,
+} from '../issue-writeback.js'
 import {
   readTaskAvailableEvidence,
   readTaskBudgetUsage,
@@ -1331,6 +1334,7 @@ export interface ManagedTicketDecisionInput {
   readonly constraints?: readonly string[]
   readonly missing_information?: readonly string[]
   readonly initial_status?: 'PROCESSING' | 'WAITING_HUMAN'
+  readonly writeback_governance?: ManagedPrGovernanceWritebackContext
 }
 
 export async function openDecisionRequestForTicket(
@@ -1426,6 +1430,9 @@ export async function openDecisionRequestForTicket(
         revision: persisted.revision,
         question: persisted.question,
         options: persisted.options.map((o) => o.text),
+        ...(input.writeback_governance === undefined
+          ? {}
+          : { governanceContext: input.writeback_governance }),
       })
     }
     return ok(persisted)
