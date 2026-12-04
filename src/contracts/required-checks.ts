@@ -2,12 +2,27 @@ import type { Result } from './errors.js'
 
 export type RequiredCheckSource = 'check_run' | 'commit_status'
 
+export interface RequiredCheckFailureSummary {
+  readonly name: string
+  readonly source: RequiredCheckSource | 'none'
+  readonly conclusion: string
+  readonly detailsUrl: string | null
+  readonly title?: string
+  readonly summary?: string
+  readonly excerpt?: string
+  readonly failedSteps?: readonly string[]
+}
+
 export interface RequiredCheckFact {
   readonly name: string
   readonly source: RequiredCheckSource
   readonly conclusion: string
   readonly externalId: string | null
   readonly detailsUrl: string | null
+  readonly failureTitle?: string
+  readonly failureSummary?: string
+  readonly failureExcerpt?: string
+  readonly failedSteps?: readonly string[]
 }
 
 export interface RequiredCheckObservationInput {

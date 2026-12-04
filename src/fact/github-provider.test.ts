@@ -1283,6 +1283,113 @@ describe('observeRequiredChecks', () => {
     expect(await gh.observeRequiredChecks(input)).toMatchObject(conflict)
     expect(await gh.observeCi(CI_INPUT)).toMatchObject(conflict)
   })
+
+  it('提取失败 check-run 与 commit-status 诊断摘要，并脱敏所有凭据与敏感信息', async () => {
+    const leakedToken = 'ghp_1234567890abcdefghij1234567890'
+    const leakedPat = 'github_pat_1234567890abcdefghijklmno'
+    const explicitBasic = Buffer.from('oauth2:test-token').toString('base64')
+    const failedRun = {
+      ...actionsCheck(12, 'failure'),
+      details_url: 'https://example.test/check/12',
+      output: {
+        title: `Lint & Typecheck failed for Bearer secret-bearer-value-99`,
+        summary: `Token leaked: test-token / ${leakedToken} / API_KEY=super_secret_key_value`,
+        text: `curl https://alice:mypassword@example.test/api basic=${explicitBasic}\nError at src/app.ts:42`,
+      },
+    }
+    ciRoutes({
+      checks: [failedRun],
+      statuses: [
+        {
+          id: 21,
+          context: 'ci/legacy',
+          state: 'failure',
+          target_url: 'https://example.test/status/21',
+          description: `deploy failed with ${leakedPat}`,
+        },
+      ],
+    })
+    routes.set(routeKey('GET', ACTIONS_LIST_PATH), () => ({
+      status: 200,
+      json: {
+        total_count: 1,
+        workflow_runs: [actionsRun(1, 'failure')],
+      },
+    }))
+    routes.set(routeKey('GET', ACTIONS_JOBS_PATH), () => ({
+      status: 200,
+      json: { total_count: 1, jobs: [actionsJob(failedRun, 1)] },
+    }))
+    routes.set(routeKey('GET', `${ACTIONS_RUN_PATH}/attempts/1/jobs?`), () => ({
+      status: 200,
+      json: {
+        total_count: 1,
+        jobs: [
+          {
+            name: 'verify',
+            conclusion: 'failure',
+            steps: [
+              { name: 'Checkout', conclusion: 'success' },
+              { name: 'Run pnpm run check', conclusion: 'failure' },
+            ],
+          },
+        ],
+      },
+    }))
+    routes.set(routeKey('GET', ACTIONS_RUN_PATH), () => ({
+      status: 200,
+      json: actionsRun(1, 'failure'),
+    }))
+    routes.set(routeKey('GET', '/repos/acme/widget/check-runs/12/annotations?'), () => ({
+      status: 200,
+      json: [
+        {
+          path: 'src/app.ts',
+          start_line: 42,
+          annotation_level: 'failure',
+          title: 'Type mismatch',
+          message: `Expected string; PASSWORD=verysecretpass`,
+        },
+      ],
+    }))
+
+    const result = await provider().observeRequiredChecks({
+      ...input,
+      requiredChecks: ['verify', 'ci/legacy'],
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const serialized = JSON.stringify(result.value)
+    expect(serialized).not.toContain('test-token')
+    expect(serialized).not.toContain(explicitBasic)
+    expect(serialized).not.toContain(leakedToken)
+    expect(serialized).not.toContain(leakedPat)
+    expect(serialized).not.toContain('secret-bearer-value-99')
+    expect(serialized).not.toContain('super_secret_key_value')
+    expect(serialized).not.toContain('mypassword')
+    expect(serialized).not.toContain('verysecretpass')
+
+    const verifyFact = result.value.checks.find((entry) => entry.name === 'verify')
+    expect(verifyFact).toMatchObject({
+      name: 'verify',
+      source: 'check_run',
+      conclusion: 'failure',
+      failureTitle: 'Lint & Typecheck failed for Bearer ***',
+      failedSteps: ['verify: Run pnpm run check'],
+    })
+    expect(verifyFact?.failureSummary).toContain('Token leaked: *** / *** / API_KEY=***')
+    expect(verifyFact?.failureExcerpt).toContain('src/app.ts:42 [failure] Type mismatch')
+    expect(verifyFact?.failureExcerpt).toContain('https://alice:***@example.test/api')
+
+    const statusFact = result.value.checks.find((entry) => entry.name === 'ci/legacy')
+    expect(statusFact).toMatchObject({
+      name: 'ci/legacy',
+      source: 'commit_status',
+      conclusion: 'failure',
+      failureSummary: 'deploy failed with ***',
+      failureExcerpt: 'deploy failed with ***',
+    })
+  })
 })
 
 // ──────────────────── #1-11 · ownerRepo 解析(验收 cleanup 复用)────────────────────

@@ -1,0 +1,426 @@
+import type { PoolClient } from 'pg'
+import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
+import type { ManagedTicketTask } from '../../contracts/managed.js'
+import type { RequiredCheckFailureSummary } from '../../contracts/required-checks.js'
+import { asRole } from '../../fact/db.js'
+import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
+import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
+import { MANAGED_TICKET_CI_REWORK_LIMIT } from '../../shared/managed-limits.js'
+import { validateCheckWorktree } from './check-gateway.js'
+import {
+  checkAuthorizationAvailable,
+  listCheckEvidenceInTx,
+  lockCheckTargetForRecovery,
+  type ManagedCheckTargetRecord,
+} from './check-store.js'
+import { openDecisionRequestForTicket } from './decision-store.js'
+import { ticketEvent } from './ticket-store.js'
+import { invalidateNodeEvidence } from './workflow-store.js'
+
+export interface CiReworkHandoff {
+  readonly target_id: string
+  readonly pr_number: number
+  readonly pr_url: string
+  readonly head_sha: string
+  readonly round: number
+  readonly limit: number
+  readonly failed_checks: readonly RequiredCheckFailureSummary[]
+}
+
+export interface RecoverFailedPrChecksResult {
+  readonly taskId: string
+  readonly status: 'READY' | 'WAITING_HUMAN'
+  readonly stage: 'land'
+}
+
+export interface RecoverFailedPrChecksOptions {
+  readonly taskId?: string
+  readonly ciReworkLimit?: number
+  readonly now?: () => string
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function sanitizeFailureSummary(
+  raw: RequiredCheckFailureSummary,
+  secrets: readonly string[],
+): RequiredCheckFailureSummary {
+  const title = raw.title === undefined ? '' : sanitizeCiDiagnosticText(raw.title, secrets, 300)
+  const summary =
+    raw.summary === undefined ? '' : sanitizeCiDiagnosticText(raw.summary, secrets, 600)
+  const excerpt =
+    raw.excerpt === undefined ? '' : sanitizeCiDiagnosticText(raw.excerpt, secrets, 2000)
+  const failedSteps =
+    raw.failedSteps === undefined
+      ? []
+      : raw.failedSteps
+          .map((step) => sanitizeCiDiagnosticText(step, secrets, 160))
+          .filter((step) => step !== '')
+  return {
+    name: sanitizeCiDiagnosticText(raw.name, secrets, 200),
+    source: raw.source,
+    conclusion: sanitizeCiDiagnosticText(raw.conclusion, secrets, 64),
+    detailsUrl: raw.detailsUrl,
+    ...(title === '' ? {} : { title }),
+    ...(summary === '' ? {} : { summary }),
+    ...(excerpt === '' ? {} : { excerpt }),
+    ...(failedSteps.length === 0 ? {} : { failedSteps: failedSteps.slice(0, 10) }),
+  }
+}
+
+async function failedChecksForTarget(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  target: ManagedCheckTargetRecord,
+): Promise<readonly RequiredCheckFailureSummary[]> {
+  const secrets = gitAuthSecrets(readTokenFromEnv())
+  const checkGate = asRecord(asRecord(task.handoff)?.check_gate)
+  const rawFailed = checkGate?.failed_checks
+  if (Array.isArray(rawFailed) && rawFailed.length > 0) {
+    const parsed: RequiredCheckFailureSummary[] = []
+    for (const entry of rawFailed.slice(0, 16)) {
+      const item = asRecord(entry)
+      if (item === null || typeof item.name !== 'string' || typeof item.conclusion !== 'string')
+        continue
+      const source =
+        item.source === 'check_run' || item.source === 'commit_status' || item.source === 'none'
+          ? item.source
+          : 'check_run'
+      parsed.push(
+        sanitizeFailureSummary(
+          {
+            name: item.name,
+            source,
+            conclusion: item.conclusion,
+            detailsUrl: typeof item.detailsUrl === 'string' ? item.detailsUrl : null,
+            ...(typeof item.title === 'string' ? { title: item.title } : {}),
+            ...(typeof item.summary === 'string' ? { summary: item.summary } : {}),
+            ...(typeof item.excerpt === 'string' ? { excerpt: item.excerpt } : {}),
+            ...(Array.isArray(item.failedSteps)
+              ? {
+                  failedSteps: item.failedSteps.filter(
+                    (step): step is string => typeof step === 'string',
+                  ),
+                }
+              : {}),
+          },
+          secrets,
+        ),
+      )
+    }
+    if (parsed.length > 0) return parsed
+  }
+
+  const [evidence] = await listCheckEvidenceInTx(c, { taskId: task.id, targetId: target.id })
+  if (evidence === undefined) return []
+  const latestAttempt = evidence.observations.reduce((max, item) => Math.max(max, item.attempt), 0)
+  return evidence.observations
+    .filter(
+      (item) =>
+        item.attempt === latestAttempt &&
+        !['success', 'skipped', 'neutral', 'pending'].includes(item.conclusion),
+    )
+    .slice(0, 16)
+    .map((item) =>
+      sanitizeFailureSummary(
+        {
+          name: item.check_name,
+          source: item.source,
+          conclusion: item.conclusion,
+          detailsUrl: item.details_url,
+          ...(target.last_error === null ? {} : { summary: target.last_error }),
+        },
+        secrets,
+      ),
+    )
+}
+
+function summarizeFailedChecksText(checks: readonly RequiredCheckFailureSummary[]): string {
+  if (checks.length === 0) return 'required checks 失败'
+  return checks
+    .slice(0, 5)
+    .map((check) => {
+      const detail = check.summary ?? check.title ?? check.excerpt ?? ''
+      const suffix = detail === '' ? '' : `（${detail.slice(0, 120)}）`
+      return `${check.name}=${check.conclusion}${suffix}`
+    })
+    .join('; ')
+}
+
+function escalationDecisionKey(task: ManagedTicketTask, target: ManagedCheckTargetRecord): string {
+  return `ci-rework.${sha256CanonicalJson({
+    target: target.id,
+    attempt: target.attempts,
+    package: task.package_digest,
+    generation: task.control_generation,
+  })}`
+}
+
+async function selectRecoverableTarget(
+  c: PoolClient,
+  taskId: string | undefined,
+): Promise<{
+  readonly task: ManagedTicketTask
+  readonly targetId: string
+  readonly ciReworkCount: number
+} | null> {
+  const row = (
+    await c.query<{
+      task_id: string
+      target_id: string
+      ci_rework_count: string | number
+    }>(
+      `SELECT t.id AS task_id, ct.id AS target_id,
+              (SELECT count(*) FROM managed_ticket_event e
+               WHERE e.task_id=t.id AND e.type='ManagedCiReworkRequested') AS ci_rework_count
+       FROM managed_ticket_task t
+       JOIN LATERAL (
+         SELECT * FROM managed_check_target ct2
+         WHERE ct2.task_id=t.id
+         ORDER BY ct2.created_at DESC
+         LIMIT 1
+       ) ct ON true
+       WHERE ($1::uuid IS NULL OR t.id=$1)
+         AND t.status='PR_CHECKS_FAILED'
+         AND t.completion_target IN ('pr_ready', 'merged')
+         AND t.pending_decision_id IS NULL
+         AND t.lease_token IS NULL
+         AND ct.status='FAILED'
+         AND ct.failure_kind='CHECK_RED'
+         AND ct.lease_token IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM managed_ticket_event e
+           WHERE e.task_id=t.id
+             AND e.type IN ('ManagedCiReworkRequested', 'ManagedCiReworkEscalated')
+             AND e.payload->>'targetId' = ct.id::text
+         )
+       ORDER BY t.updated_at, t.id
+       LIMIT 1`,
+      [taskId ?? null],
+    )
+  ).rows[0]
+  if (row === undefined) return null
+  const taskRow = (
+    await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1', [row.task_id])
+  ).rows[0]
+  if (taskRow === undefined) return null
+  return {
+    task: taskRow,
+    targetId: row.target_id,
+    ciReworkCount: Number(row.ci_rework_count),
+  }
+}
+
+/**
+ * 在真实 CI（CHECK_RED）失败且仍有 CI 返工额度时，将失败摘要写入上下文并将 ticket
+ * 免审批退回 `execute`，重新修复、验证、评审并在 `land` 队列生成新一轮 `push_and_pr` 意图；
+ * 超过上限后保留诊断现场并开启人工恢复决策请求。
+ */
+export async function recoverFailedPrChecks(
+  options: RecoverFailedPrChecksOptions = {},
+): Promise<Result<RecoverFailedPrChecksResult | null>> {
+  const limit = options.ciReworkLimit ?? MANAGED_TICKET_CI_REWORK_LIMIT
+  if (!Number.isSafeInteger(limit) || limit < 0)
+    return err(makeError('SCHEMA_VIOLATION', 'ciReworkLimit 必须是非负整数'))
+  try {
+    const candidate = await asRole('keel_control', (c) =>
+      selectRecoverableTarget(c, options.taskId),
+    )
+    if (candidate === null) return ok(null)
+
+    const nowFn = options.now ?? (() => new Date().toISOString())
+    const previewTarget = await asRole('keel_control', (c) =>
+      lockCheckTargetForRecovery(c, candidate.targetId),
+    )
+    if (previewTarget === null) return ok(null)
+
+    const willRework =
+      candidate.ciReworkCount < limit && candidate.task.attempts < candidate.task.max_attempts
+    if (willRework) {
+      const worktree = await validateCheckWorktree(candidate.task, previewTarget)
+      if (!worktree.ok) return worktree
+    }
+
+    return await asRole('keel_control', async (c) => {
+      const target = await lockCheckTargetForRecovery(c, candidate.targetId)
+      if (
+        target === null ||
+        target.status !== 'FAILED' ||
+        target.failure_kind !== 'CHECK_RED' ||
+        target.lease_token !== null
+      )
+        return ok(null)
+      const task = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE NOWAIT',
+          [target.task_id],
+        )
+      ).rows[0]
+      if (
+        task === undefined ||
+        task.status !== 'PR_CHECKS_FAILED' ||
+        task.pending_decision_id !== null ||
+        task.lease_token !== null ||
+        task.control_generation !== candidate.task.control_generation
+      )
+        return ok(null)
+      const alreadyHandled = await c.query(
+        `SELECT 1 FROM managed_ticket_event
+         WHERE task_id=$1
+           AND type IN ('ManagedCiReworkRequested', 'ManagedCiReworkEscalated')
+           AND payload->>'targetId'=$2
+         LIMIT 1`,
+        [task.id, target.id],
+      )
+      if (alreadyHandled.rowCount !== 0) return ok(null)
+
+      const countRow = (
+        await c.query<{ count: string | number }>(
+          `SELECT count(*) AS count FROM managed_ticket_event
+           WHERE task_id=$1 AND type='ManagedCiReworkRequested'`,
+          [task.id],
+        )
+      ).rows[0]
+      const ciReworkCount = Number(countRow?.count ?? 0)
+      const checkedAt = nowFn()
+      const failedChecks = await failedChecksForTarget(c, task, target)
+
+      if (ciReworkCount < limit && task.attempts < task.max_attempts) {
+        if (!(await checkAuthorizationAvailable(c, target, task.control_generation, checkedAt)))
+          return err(makeError('PERMISSION_DENIED', '原 PR 绑定、授权或控制代次已失效'))
+
+        const ciRework: CiReworkHandoff = {
+          target_id: target.id,
+          pr_number: target.pr_number,
+          pr_url: target.pr_url,
+          head_sha: target.head_sha,
+          round: ciReworkCount + 1,
+          limit,
+          failed_checks: failedChecks,
+        }
+        const workflowNode = (
+          await c.query<{ id: string; workflow_id: string; status: string }>(
+            `SELECT id, workflow_id, status
+             FROM managed_workflow_node
+             WHERE ticket_task_id=$1
+             ORDER BY graph_version DESC
+             LIMIT 1`,
+            [task.id],
+          )
+        ).rows[0]
+        if (workflowNode !== undefined) {
+          await invalidateNodeEvidence(
+            c,
+            workflowNode.workflow_id,
+            workflowNode.id,
+            'auto CI rework requested after PR_CHECKS_FAILED',
+            ['verify', 'review', 'land'],
+          )
+          if (workflowNode.status === 'FAILED') {
+            await c.query(
+              `UPDATE managed_workflow_node
+               SET status='READY',last_error=NULL,updated_at=$2
+               WHERE id=$1`,
+              [workflowNode.id, checkedAt],
+            )
+            await c.query(
+              `UPDATE managed_workflow
+               SET status='READY',last_error=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2
+               WHERE id=$1 AND status='PAUSED' AND last_error LIKE 'CHECK_FAILED:%'`,
+              [workflowNode.workflow_id, checkedAt],
+            )
+          }
+        }
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='READY',
+               current_stage='execute',
+               handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
+               lease_token=NULL,
+               lease_until=NULL,
+               last_error=NULL,
+               updated_at=$3
+           WHERE id=$1`,
+          [task.id, JSON.stringify({ ci_rework: ciRework }), checkedAt],
+        )
+        await ticketEvent(c, task.id, 'ManagedCiReworkRequested', {
+          targetId: target.id,
+          prNumber: target.pr_number,
+          prUrl: target.pr_url,
+          headSha: target.head_sha,
+          round: ciReworkCount + 1,
+          limit,
+          failedChecks,
+        })
+        return ok({ taskId: task.id, status: 'READY', stage: 'land' })
+      }
+
+      const reasonPrefix =
+        ciReworkCount >= limit
+          ? `CI_REWORK_LIMIT: 已达 CI 自动返工上限（${ciReworkCount}/${limit}）`
+          : `ATTEMPT_LIMIT: ticket 尝试预算不足，无法继续 CI 自动返工`
+      const summaryText = summarizeFailedChecksText(failedChecks)
+      const opened = await openDecisionRequestForTicket(
+        {
+          task_id: task.id,
+          repo_id: task.repo_id,
+          stage: 'land',
+          attempt: target.attempts,
+          decision_key: escalationDecisionKey(task, target),
+          kind: 'recovery',
+          question:
+            `PR #${target.pr_number}（${target.head_sha}）required checks 失败，${reasonPrefix}。` +
+            `失败摘要：${summaryText}`.slice(0, 15000),
+          options: ['人工修复或调整后继续后续流程', '停止并保留 CI 失败现场'],
+          action_category: 'ticket.ci.rework-limit',
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: [`check-target:${target.id}`],
+          },
+          workflow_digest: task.package_digest,
+        },
+        checkedAt,
+        c,
+      )
+      if (!opened.ok) return opened
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='WAITING_HUMAN',
+             pending_decision_id=$2,
+             pending_decision_revision=$3,
+             last_error=$4,
+             lease_token=NULL,
+             lease_until=NULL,
+             updated_at=$5
+         WHERE id=$1`,
+        [
+          task.id,
+          opened.value.id,
+          opened.value.revision,
+          `${reasonPrefix}：${summaryText}`.slice(0, 2000),
+          checkedAt,
+        ],
+      )
+      await ticketEvent(c, task.id, 'ManagedCiReworkEscalated', {
+        targetId: target.id,
+        prNumber: target.pr_number,
+        prUrl: target.pr_url,
+        headSha: target.head_sha,
+        round: ciReworkCount,
+        limit,
+        requestId: opened.value.id,
+        revision: opened.value.revision,
+        reason: reasonPrefix,
+      })
+      return ok({ taskId: task.id, status: 'WAITING_HUMAN', stage: 'land' })
+    })
+  } catch (cause) {
+    return err(errorFrom(cause, 'CONFLICT', '无法处理 PR_CHECKS_FAILED 自动返工'))
+  }
+}

@@ -16,6 +16,7 @@ import {
   expireExecutingActions,
   getActionIntent,
   getActionOutbox,
+  getLastSucceededPushHeadSha,
   getManagedActionTask,
   getRepoBinding,
   issuePermit,
@@ -196,11 +197,17 @@ async function executeClaim(
     return ok(result(claim, settled.value.status, { error: afterPermit.error.detail }))
   }
 
+  const previousHeadSha = await getLastSucceededPushHeadSha(
+    claim.intent.task_id,
+    claim.intent.head_branch,
+    claim.intent.id,
+  )
   const push = await deps.push.push({
     worktreePath: afterPermit.value.worktreePath,
     remoteUrl: claim.intent.remote_url,
     headBranch: claim.intent.head_branch,
     headSha: claim.intent.head_sha,
+    ...(previousHeadSha === null ? {} : { expectedParentSha: previousHeadSha }),
   })
   if (!push.ok) {
     const status = definiteFailure(push.error.kind) ? 'FAILED' : 'UNCERTAIN'
@@ -277,6 +284,20 @@ async function reconcileClaim(
     const retried = await markReconciledRetry(
       claim,
       '远端分支不存在；已确认没有外部副作用，安全重排',
+      now,
+    )
+    if (!retried.ok) return retried
+    return ok(result(claim, retried.value.status))
+  }
+  const previousHeadSha = await getLastSucceededPushHeadSha(
+    claim.intent.task_id,
+    claim.intent.head_branch,
+    claim.intent.id,
+  )
+  if (previousHeadSha !== null && inspect.value.headSha === previousHeadSha) {
+    const retried = await markReconciledRetry(
+      claim,
+      '远端分支仍指向前序提交；新提交尚未推送，安全重排',
       now,
     )
     if (!retried.ok) return retried

@@ -203,6 +203,11 @@ HEAD 和分支与输入相同，自报的 `worktree_head` 也须一致。失败�
 - 暂时的 verify 执行基础设施故障只重试一次原阶段。权限和协议错误直接暂停。重验、
   基础设施重试和定向返工从不可变阶段记录和事件读取额度。重启、`resume`、过期租约
   和重复审批保留已用额度。
+- 远端 PR required checks 明确失败（`PR_CHECKS_FAILED` 且 `failure_kind='CHECK_RED'`）时，
+  在 `MANAGED_TICKET_CI_REWORK_LIMIT`（默认 2 轮）与尝试预算内，Keel 提取脱敏后的 CI
+  失败摘要并自动回流 `execute → verify → review → land`，基于新 `head_sha` 排队新一轮
+  `push_and_pr` 复用原 `ai/*` PR 进行 fast-forward 推送与新 `head_sha` check 观测；
+  达到上限后停留在 `WAITING_HUMAN`（`CI_REWORK_LIMIT`）保留诊断现场等待人工处理。
 - `facts.verify_failure` 将失败事实交给同提交重验或定向返工。上下文最多带 8 条，
   每条命令保留开头 500 字符，摘录保留末尾 4000 字符，按转义后长度计数并先脱敏。
   阶段记录保留原始失败证据。

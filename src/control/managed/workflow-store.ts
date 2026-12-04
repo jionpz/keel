@@ -164,6 +164,12 @@ export async function claimManagedWorkflow(
                        AND ct.reobserve_deadline_at IS NOT NULL
                        AND ct.status IN ('CHECKING','READY')
                    ))
+                   OR (n.status='FAILED' AND n.last_error LIKE 'CHECK_FAILED:%'
+                       AND t.status IN ('READY','WAITING_HUMAN','WAITING_GATEWAY','PR_OPENED','CHECKING','PR_READY')
+                       AND EXISTS (
+                     SELECT 1 FROM managed_ticket_event e WHERE e.task_id=t.id
+                       AND e.type IN ('ManagedCiReworkRequested', 'ManagedCiReworkEscalated')
+                   ))
                  )
              ))
            )

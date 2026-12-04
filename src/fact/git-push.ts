@@ -152,13 +152,36 @@ export class GitCliPushGateway implements GitPushGateway {
     if (!before.ok) return before
     if (before.value.state === 'present' && before.value.headSha === input.headSha)
       return ok({ headSha: input.headSha, created: false })
-    if (before.value.state === 'present')
-      return err(
-        makeError(
-          'CONFLICT',
-          `远端分支 ${input.headBranch} 已存在且指向 ${before.value.headSha ?? '未知 SHA'}，拒绝覆盖`,
-        ),
-      )
+    const created = before.value.state === 'absent'
+    if (before.value.state === 'present') {
+      const expectedParent = input.expectedParentSha
+      if (
+        expectedParent === undefined ||
+        !/^[a-f0-9]{40}$/.test(expectedParent) ||
+        before.value.headSha !== expectedParent
+      ) {
+        return err(
+          makeError(
+            'CONFLICT',
+            `远端分支 ${input.headBranch} 已存在且指向 ${before.value.headSha ?? '未知 SHA'}，拒绝覆盖`,
+          ),
+        )
+      }
+      try {
+        await run(
+          'git',
+          ['-C', input.worktreePath, 'merge-base', '--is-ancestor', expectedParent, input.headSha],
+          { encoding: 'utf8', env: baseEnv(), timeout: 15_000 },
+        )
+      } catch {
+        return err(
+          makeError(
+            'CONFLICT',
+            `本地提交 ${input.headSha} 不是远端提交 ${expectedParent} 的 fast-forward 后代，拒绝覆盖`,
+          ),
+        )
+      }
+    }
     try {
       await transport(
         input,
@@ -178,6 +201,6 @@ export class GitCliPushGateway implements GitPushGateway {
           `push 后远端分支 ${input.headBranch} 未指向 ${input.headSha}，结果不确定`,
         ),
       )
-    return ok({ headSha: input.headSha, created: true })
+    return ok({ headSha: input.headSha, created })
   }
 }

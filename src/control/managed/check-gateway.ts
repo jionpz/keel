@@ -2,11 +2,14 @@ import { isTransientCiObservation } from '../../contracts/ci-gateway.js'
 import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedCheckGatewayResult, ManagedTicketTask } from '../../contracts/managed.js'
 import type {
+  RequiredCheckFailureSummary,
   RequiredCheckGateway,
   RequiredCheckSnapshot,
 } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
+import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import { getManagedActionTask, getRepoBinding } from './action-store.js'
 import {
   checkAuthorizationAvailable,
@@ -237,6 +240,48 @@ function snapshotMismatch(
   return null
 }
 
+function failedCheckSummaries(
+  snapshot: RequiredCheckSnapshot,
+  requiredChecks: readonly string[],
+): readonly RequiredCheckFailureSummary[] {
+  const required = new Set(requiredChecks)
+  const secrets = gitAuthSecrets(readTokenFromEnv())
+  const summaries: RequiredCheckFailureSummary[] = []
+  for (const fact of snapshot.checks) {
+    if (!required.has(fact.name)) continue
+    if (['success', 'skipped', 'neutral', 'pending'].includes(fact.conclusion)) continue
+    const title =
+      fact.failureTitle === undefined
+        ? ''
+        : sanitizeCiDiagnosticText(fact.failureTitle, secrets, 300)
+    const summary =
+      fact.failureSummary === undefined
+        ? ''
+        : sanitizeCiDiagnosticText(fact.failureSummary, secrets, 600)
+    const excerpt =
+      fact.failureExcerpt === undefined
+        ? ''
+        : sanitizeCiDiagnosticText(fact.failureExcerpt, secrets, 2000)
+    const failedSteps =
+      fact.failedSteps === undefined
+        ? []
+        : fact.failedSteps
+            .map((step) => sanitizeCiDiagnosticText(step, secrets, 160))
+            .filter((step) => step !== '')
+    summaries.push({
+      name: fact.name,
+      source: fact.source,
+      conclusion: fact.conclusion,
+      detailsUrl: fact.detailsUrl,
+      ...(title === '' ? {} : { title }),
+      ...(summary === '' ? {} : { summary }),
+      ...(excerpt === '' ? {} : { excerpt }),
+      ...(failedSteps.length === 0 ? {} : { failedSteps: failedSteps.slice(0, 10) }),
+    })
+  }
+  return summaries.slice(0, 16)
+}
+
 function checkHandoff(
   claim: ManagedCheckClaim,
   snapshot: RequiredCheckSnapshot,
@@ -244,6 +289,7 @@ function checkHandoff(
   outcome: 'READY' | 'FAILED' | 'PENDING',
   evidenceDigest: string,
   error: string | null,
+  failedChecks: readonly RequiredCheckFailureSummary[] = [],
 ): unknown {
   return {
     completion_target: 'pr_ready',
@@ -270,6 +316,7 @@ function checkHandoff(
         external_id: draft.externalId,
         observed_at: draft.observedAt,
       })),
+      ...(failedChecks.length === 0 ? {} : { failed_checks: failedChecks }),
       error,
     },
   }
@@ -409,7 +456,16 @@ export async function runCheckGatewayOnce(
   const digest = evidenceDigest(claim.target, snapshot.value, drafts)
   if (evaluation.status === 'FAILED') {
     const detail = evaluation.detail ?? 'required check 失败'
-    const handoff = checkHandoff(claim, snapshot.value, drafts, 'FAILED', digest, detail)
+    const failedChecks = failedCheckSummaries(snapshot.value, claim.target.required_checks)
+    const handoff = checkHandoff(
+      claim,
+      snapshot.value,
+      drafts,
+      'FAILED',
+      digest,
+      detail,
+      failedChecks,
+    )
     const failed = await finalizeCheckFailed(claim, drafts, detail, handoff, checkedAt, 'CHECK_RED')
     if (!failed.ok) return failed
     return ok(result(claim, 'FAILED', { error: detail }))

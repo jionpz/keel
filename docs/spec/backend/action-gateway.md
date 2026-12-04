@@ -19,7 +19,8 @@ check gateway 只做 GitHub 读操作，不接收模型或阶段结果里的“c
 
 ## 2. 绑定与状态
 
-`managed_action_intent` 不可变，一个 ticket 只允许一个 `push_and_pr` 动作。它固定：
+`managed_action_intent` 不可变；单 ticket 可按 `(task_id, action, head_sha)` 记录多轮
+`push_and_pr`（CI 失败自动返工后对新提交重推）及后续 `merge_pr` 意图。每条 intent 固定：
 
 - `project_id` / `repo_id` / `task_id`；
 - `remote_url`、`base_branch`、`head_branch`（只允许 `ai/*`）；
@@ -94,8 +95,8 @@ gateway 读取项目内当前有效的 `managed_delegation_policy`，只接受�
 
 然后依次执行：
 
-1. `git ls-remote` 确认远端 `ai/*` 分支不存在或已指向同一 SHA；
-2. `git push <sha>:refs/heads/<branch>`，绝不 force；
+1. `git ls-remote` 确认远端 `ai/*` 分支不存在、已指向同一 SHA，或（CI 返工重推）仍指向同一 ticket 前序成功 `push_and_pr` 的提交且本地满足 `merge-base --is-ancestor`（fast-forward）；
+2. `git push <sha>:refs/heads/<branch>`，绝不 `--force`；
 3. `GitHubProvider.createPullRequest`，按 head 分支幂等复用已有 PR；
 4. 成功后 outbox `SUCCEEDED`、permit `CONSUMED`、task `PR_OPENED`，handoff 记录 PR；
    若人工已在执行期间暂停/取消，task 保持原控制状态，只记录
@@ -137,7 +138,7 @@ push 或 PR 结果不确定时：
    `skipped`、`cancelled`、`timed_out`、`failure` 均不能完成；
 5. 缺失或仍在运行的 check 保持 `CHECKING` 并持久化观察。快照冲突或服务暂不可用时
    只记录诊断并退避重读。到截止时间仍未全绿则以观测超时结束。
-6. 全部成功后 target `READY`、task `PR_READY`，handoff 写入 evidence digest。
+6. 全部成功后 target `READY`、task `PR_READY`，handoff 写入 evidence digest；若 required check 明确失败（`CHECK_RED`），`check-gateway` 写入脱敏后的 `check_gate.failed_checks` 摘要（含 title/summary/excerpt/failedSteps），供后续 CI 自动返工或人工排查。
 
 每次观察写入 `managed_check_observation`，保存 repo、PR 号、实际 PR head SHA、
 head/base branch、PR 状态、check 名称、事实源、结论、外部 id 与观察时间。
