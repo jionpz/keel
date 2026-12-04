@@ -1,10 +1,12 @@
 /** JT-06 内置服务角色：决策、执行、摘要、巡检、outbox 与 checks。 */
 
 import type { KeelError, Result } from '../../contracts/errors.js'
+import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { ManagedInference } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type { WorkerDeps } from '../../timer/worker.js'
 import { drainAllDueTimers } from '../../timer/worker.js'
+import { drainIssueWriteback } from '../issue-writeback.js'
 import {
   type ManagedActionGatewayDeps,
   reconcileUncertainActions,
@@ -13,14 +15,13 @@ import {
 import { type ManagedCheckGatewayDeps, runCheckGatewayOnce } from '../managed/check-gateway.js'
 import { createProjectMemorySummary } from '../managed/memory-store.js'
 import { tickManaged } from '../managed/runtime.js'
-import type { ManagedTicketWorker } from '../managed/ticket-runtime.js'
 import { tickManagedTicket } from '../managed/ticket-runtime.js'
 import { tickPendingTicketTianwen } from '../managed/ticket-tianwen.js'
-import { tickManagedWorkflow } from '../managed/workflow-runtime.js'
+import { type ManagedWorkflowWorker, tickManagedWorkflow } from '../managed/workflow-runtime.js'
 import type { ServiceComponent, ServiceComponentContext, ServiceTickResult } from './runtime.js'
 
 export interface ManagedComponentOptions {
-  readonly worker: ManagedTicketWorker
+  readonly worker: ManagedWorkflowWorker
   readonly infer: ManagedInference
   readonly taskId?: string
   readonly ticketTaskId?: string
@@ -272,6 +273,7 @@ export function createMaintenanceComponent(options: {
 
 export function createOutboxComponent(options: {
   readonly deps: ManagedActionGatewayDeps
+  readonly issues?: IssueGateway
   readonly intervalMs?: number
   readonly reconcileIntervalMs?: number
 }): ServiceComponent {
@@ -281,7 +283,8 @@ export function createOutboxComponent(options: {
     name: 'outbox',
     intervalMs: options.intervalMs ?? 2_000,
     async tick(context): Promise<ServiceTickResult> {
-      const now = Date.parse(context.now())
+      const nowIso = context.now()
+      const now = Date.parse(nowIso)
       let reconciled = 0
       if (now - lastReconcileAt >= reconcileIntervalMs) {
         const result = await reconcileUncertainActions(options.deps)
@@ -291,11 +294,14 @@ export function createOutboxComponent(options: {
       }
       const action = await runActionGatewayOnce(options.deps)
       if (!action.ok) throw action.error
+      const writebacks =
+        options.issues === undefined ? 0 : await drainIssueWriteback(options.issues, nowIso)
       return {
-        worked: action.value !== null || reconciled > 0,
+        worked: action.value !== null || reconciled > 0 || writebacks > 0,
         checkpoint: {
           phase: 'outbox',
           reconciled,
+          ...(writebacks === 0 ? {} : { writebacks_delivered: writebacks }),
           ...(action.value === null
             ? {}
             : {
