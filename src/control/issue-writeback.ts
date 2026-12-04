@@ -1,11 +1,13 @@
 import type { PoolClient } from 'pg'
 import { err, makeError, type Result } from '../contracts/errors.js'
 import type { IssueGateway } from '../contracts/issue-gateway.js'
+import type { ManagedWorkflowStatus } from '../contracts/managed.js'
 import { materialize } from '../fact/blob.js'
 import { asRole } from '../fact/db.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import { PR_BINDING_FILTER } from '../fact/task-pull-request.js'
 import { ensureTraceId } from '../fact/trace.js'
+import { sha256Text } from '../shared/canonical-json.js'
 
 export type IssueWritebackEvent =
   | 'accepted'
@@ -18,6 +20,98 @@ export type IssueWritebackEvent =
   | 'merged'
   | 'revision_pushed'
   | 'revision_limit'
+
+export type ManagedWorkflowWritebackEvent =
+  | 'accepted'
+  | 'waiting_human'
+  | 'pr_opened'
+  | 'checks_passed'
+  | 'paused'
+  | 'failed'
+  | 'cancelled'
+
+export type ManagedWorkflowWritebackInput =
+  | {
+      readonly workflowId: string
+      readonly event: 'accepted'
+      readonly state?: ManagedWorkflowStatus
+      readonly now: string
+    }
+  | {
+      readonly workflowId: string
+      readonly event: 'waiting_human'
+      readonly state?: ManagedWorkflowStatus
+      readonly now: string
+      readonly requestId: string
+      readonly revision: number
+      readonly question: string
+      readonly options: readonly string[]
+      readonly rationale?: string
+    }
+  | {
+      readonly workflowId: string
+      readonly event: 'pr_opened'
+      readonly state?: ManagedWorkflowStatus
+      readonly now: string
+      readonly pullRequest: { readonly number: number; readonly url: string }
+    }
+  | {
+      readonly workflowId: string
+      readonly event: 'checks_passed'
+      readonly state?: ManagedWorkflowStatus
+      readonly now: string
+      readonly pullRequest: {
+        readonly number: number
+        readonly url: string
+        readonly headSha: string
+      }
+    }
+  | {
+      readonly workflowId: string
+      readonly event: 'paused'
+      readonly state?: ManagedWorkflowStatus
+      readonly now: string
+      readonly attempt: number
+      readonly action: string
+      readonly reason?: string | null
+    }
+  | {
+      readonly workflowId: string
+      readonly event: 'failed' | 'cancelled'
+      readonly state?: ManagedWorkflowStatus
+      readonly now: string
+      readonly reason?: string | null
+    }
+
+export type ManagedTicketWritebackInput =
+  | {
+      readonly ticketTaskId: string
+      readonly event: 'waiting_human'
+      readonly now: string
+      readonly requestId: string
+      readonly revision: number
+      readonly question: string
+      readonly options: readonly string[]
+      readonly rationale?: string
+    }
+  | {
+      readonly ticketTaskId: string
+      readonly event: 'pr_opened'
+      readonly now: string
+      readonly pullRequest: { readonly number: number; readonly url: string }
+    }
+  | {
+      readonly ticketTaskId: string
+      readonly event: 'checks_passed'
+      readonly now: string
+      readonly pullRequest: {
+        readonly number: number
+        readonly url: string
+        readonly headSha: string
+      }
+    }
+
+const EXTERNAL_ISSUE_REF = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)#([1-9]\d*)$/
 
 interface WritebackInput {
   readonly taskId: string
@@ -256,6 +350,174 @@ export async function loadKeelPrCommentIds(
   )
 }
 
+function resolveManagedTarget(
+  repoRemoteUrl: string,
+  externalIssue: string,
+): { readonly remoteUrl: string; readonly issueNumber: number } | null {
+  const reference = EXTERNAL_ISSUE_REF.exec(externalIssue)
+  if (reference === null) return null
+  const issueNumber = Number(reference[3])
+  const parsed = parseRemoteUrl(repoRemoteUrl)
+  if (parsed.ok) {
+    const remoteUrl = `https://${parsed.value.host}/${reference[1]}/${reference[2]}.git`
+    if (!parseRemoteUrl(remoteUrl).ok) return null
+    return { remoteUrl, issueNumber }
+  }
+  if (repoRemoteUrl.startsWith('file://')) {
+    return { remoteUrl: repoRemoteUrl, issueNumber }
+  }
+  return null
+}
+
+function managedWritebackDetails(
+  workflowId: string,
+  externalRef: string,
+  input: ManagedWorkflowWritebackInput,
+): { readonly state: ManagedWorkflowStatus; readonly dedupeKey: string; readonly message: string } {
+  switch (input.event) {
+    case 'accepted':
+      return {
+        state: input.state ?? 'ROUTING',
+        dedupeKey: `managed-issue:${workflowId}:accepted:bound:${externalRef}`,
+        message: `Keel 已接手此问题，Workflow \`${workflowId}\`。`,
+      }
+    case 'waiting_human': {
+      const rationale = input.rationale?.trim()
+      const message = [
+        `Keel 工作流 \`${workflowId}\` 需要人工决策：`,
+        input.question,
+        ...input.options.map((opt, index) => `${index + 1}. ${opt}`),
+        ...(rationale ? [`说明：${rationale}`] : []),
+        `请前往控制台处理决策请求 \`${input.requestId}\`。`,
+      ].join('\n\n')
+      return {
+        state: input.state ?? 'WAITING_HUMAN',
+        dedupeKey: `managed-issue:${workflowId}:waiting_human:${input.requestId}:r${input.revision}:${externalRef}`,
+        message,
+      }
+    }
+    case 'pr_opened':
+      return {
+        state: input.state ?? 'WAITING_GATEWAY',
+        dedupeKey: `managed-issue:${workflowId}:pr_opened:pr-${input.pullRequest.number}:${externalRef}`,
+        message: `Keel 已创建 PR #${input.pullRequest.number}：${input.pullRequest.url}`,
+      }
+    case 'checks_passed':
+      return {
+        state: input.state ?? 'PR_READY',
+        dedupeKey: `managed-issue:${workflowId}:checks_passed:pr-${input.pullRequest.number}:${input.pullRequest.headSha}:${externalRef}`,
+        message: `Keel 已确认 PR #${input.pullRequest.number}（${input.pullRequest.url}，提交 \`${input.pullRequest.headSha.slice(0, 7)}\`）必需检查通过，等待合并。`,
+      }
+    case 'paused': {
+      const reason = input.reason?.trim()
+      const suffix = reason ? `：${reason}` : '。'
+      const reasonHash = sha256Text(`${input.action}:${input.reason ?? ''}`).slice(0, 16)
+      return {
+        state: input.state ?? 'PAUSED',
+        dedupeKey: `managed-issue:${workflowId}:paused:a${input.attempt}:${reasonHash}:${externalRef}`,
+        message: `Keel 工作流 \`${workflowId}\` 已暂停${suffix}`,
+      }
+    }
+    case 'failed': {
+      const reason = input.reason?.trim()
+      const suffix = reason ? `：${reason}` : '。'
+      return {
+        state: input.state ?? 'FAILED',
+        dedupeKey: `managed-issue:${workflowId}:failed:terminal:${externalRef}`,
+        message: `Keel 工作流 \`${workflowId}\` 执行失败${suffix}`,
+      }
+    }
+    case 'cancelled': {
+      const reason = input.reason?.trim()
+      const suffix = reason ? `：${reason}` : '。'
+      return {
+        state: input.state ?? 'CANCELLED',
+        dedupeKey: `managed-issue:${workflowId}:cancelled:terminal:${externalRef}`,
+        message: `Keel 已取消工作流 \`${workflowId}\`${suffix}`,
+      }
+    }
+  }
+}
+
+/**
+ * 为 managed workflow 入队源 GitHub issue 状态回写（事务内纯 SQL 写入，不调外网）。
+ *
+ * `repo.issue_writeback = 'off'` 或无有效 `external_issue` 时直接跳过；
+ * 即使仓库配置为 `comment_and_close`，`close_reason` 也固定为 `NULL`，由 PR `Closes #n` 负责关单。
+ */
+export async function enqueueManagedWorkflowWriteback(
+  client: PoolClient,
+  input: ManagedWorkflowWritebackInput,
+): Promise<void> {
+  const row = (
+    await client.query<{
+      repo_id: string
+      remote_url: string
+      issue_writeback: string
+      external_issue: string | null
+    }>(
+      `SELECT r.id AS repo_id, r.remote_url, r.issue_writeback, w.external_issue
+       FROM managed_workflow w
+       JOIN repo r ON r.id = w.repo_id
+       WHERE w.id = $1 AND w.external_issue IS NOT NULL AND r.issue_writeback <> 'off'`,
+      [input.workflowId],
+    )
+  ).rows[0]
+  if (row === undefined || row.external_issue === null) return
+
+  const target = resolveManagedTarget(row.remote_url, row.external_issue)
+  if (target === null) return
+
+  const { state, dedupeKey, message } = managedWritebackDetails(
+    input.workflowId,
+    row.external_issue,
+    input,
+  )
+  const body =
+    `${message}\n\n<!-- keel:delivery=${dedupeKey} -->\n` +
+    `<!-- keel:v1 event=${input.event} workflow=${input.workflowId} state=${state} -->`
+
+  await client.query(
+    `INSERT INTO issue_delivery
+     (task_id, managed_workflow_id, repo_id, remote_url, issue_number, target_kind, event_name, dedupe_key, body, close_reason, created_at)
+     VALUES (NULL, $1, $2, $3, $4, 'issue', $5, $6, $7, NULL, $8)
+     ON CONFLICT (dedupe_key) DO NOTHING`,
+    [
+      input.workflowId,
+      row.repo_id,
+      target.remoteUrl,
+      target.issueNumber,
+      input.event,
+      dedupeKey,
+      body,
+      input.now,
+    ],
+  )
+}
+
+/** 由 managed ticket 节点事件反查所属 workflow 并将回写意图入队（独立 CLI ticket 无所属 workflow 时静默跳过）。 */
+export async function enqueueManagedTicketWriteback(
+  client: PoolClient,
+  input: ManagedTicketWritebackInput,
+): Promise<void> {
+  const row = (
+    await client.query<{ id: string }>(
+      `SELECT w.id
+       FROM managed_workflow_node n
+       JOIN managed_workflow w ON w.id = n.workflow_id
+       WHERE n.ticket_task_id = $1
+       ORDER BY n.graph_version DESC
+       LIMIT 1`,
+      [input.ticketTaskId],
+    )
+  ).rows[0]
+  if (row === undefined) return
+  await enqueueManagedWorkflowWriteback(client, {
+    ...input,
+    workflowId: row.id,
+  })
+}
+
 export async function drainIssueWriteback(
   gateway: IssueGateway,
   now: string,
@@ -263,20 +525,24 @@ export async function drainIssueWriteback(
     readonly limit?: number
     readonly maxAttempts?: number
     readonly taskId?: string
+    readonly workflowId?: string
   } = {},
 ): Promise<number> {
   let delivered = 0
   const limit = options.limit ?? 20
   const maxAttempts = options.maxAttempts ?? 5
   const taskId = options.taskId ?? null
+  const workflowId = options.workflowId ?? null
   for (let index = 0; index < limit; index++) {
     const worked = await asRole('keel_control', async (client) => {
       const pending = await client.query<{
         id: string
-        task_id: string
+        task_id: string | null
+        managed_workflow_id: string | null
         remote_url: string
         issue_number: number
         target_kind: 'issue' | 'pr'
+        event_name: string
         dedupe_key: string
         body: string
         close_reason: 'completed' | 'not_planned' | null
@@ -287,8 +553,9 @@ export async function drainIssueWriteback(
          WHERE d.delivered_at IS NULL AND d.attempts<$1
            AND (d.target_kind='pr' OR r.issue_writeback<>'off')
            AND ($2::uuid IS NULL OR d.task_id=$2)
+           AND ($3::uuid IS NULL OR d.managed_workflow_id=$3)
          ORDER BY d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED`,
-        [maxAttempts, taskId],
+        [maxAttempts, taskId, workflowId],
       )
       const row = pending.rows[0]
       if (row === undefined) return false
@@ -336,27 +603,40 @@ export async function drainIssueWriteback(
          delivered_at=CASE WHEN $3 THEN $4::timestamptz ELSE NULL END WHERE id=$1`,
         [row.id, commentId, result.ok, now],
       )
-      const traceId = await ensureTraceId(client, row.task_id, now)
-      await client.query(
-        `INSERT INTO event (task_id,type,payload,trace_id,occurred_at) VALUES ($1,$2,$3::jsonb,$4,$5)`,
-        [
-          row.task_id,
-          result.ok ? 'SideEffectApplied' : 'SideEffectFailed',
-          JSON.stringify({
-            kind: 'IssueWriteback',
-            dedupe_key: row.dedupe_key,
-            comment_id: commentId,
-            ...(result.ok
-              ? {}
-              : {
-                  error_kind: result.error.kind,
-                  http_status: /HTTP (\d{3})/.exec(result.error.detail)?.[1] ?? null,
-                }),
-          }),
-          traceId,
-          now,
-        ],
-      )
+      const payload = {
+        kind: 'IssueWriteback',
+        event_name: row.event_name,
+        dedupe_key: row.dedupe_key,
+        comment_id: commentId,
+        ...(result.ok
+          ? {}
+          : {
+              error_kind: result.error.kind,
+              http_status: /HTTP (\d{3})/.exec(result.error.detail)?.[1] ?? null,
+            }),
+      }
+      if (row.task_id !== null) {
+        const traceId = await ensureTraceId(client, row.task_id, now)
+        await client.query(
+          `INSERT INTO event (task_id,type,payload,trace_id,occurred_at) VALUES ($1,$2,$3::jsonb,$4,$5)`,
+          [
+            row.task_id,
+            result.ok ? 'SideEffectApplied' : 'SideEffectFailed',
+            JSON.stringify(payload),
+            traceId,
+            now,
+          ],
+        )
+      } else if (row.managed_workflow_id !== null) {
+        await client.query(
+          `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES ($1,$2,$3::jsonb)`,
+          [
+            row.managed_workflow_id,
+            result.ok ? 'ManagedWorkflowWritebackApplied' : 'ManagedWorkflowWritebackFailed',
+            JSON.stringify(payload),
+          ],
+        )
+      }
       if (result.ok) delivered++
       return result.ok
     })

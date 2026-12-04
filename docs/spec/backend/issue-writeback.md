@@ -2,10 +2,10 @@
 
 ## 授权与入口
 
-本协议覆盖 legacy Task。管理员通过
+本协议同时覆盖 legacy Task 与 managed Workflow。管理员通过
 `pnpm keel register-repo <remote> --issue-writeback off|comment|comment_and_close`
 设置仓库开关；默认 `off`，重复注册不传此参数时保留已有值。
-`off` 不入回写队列，也不调用评论或关闭 API。执行中的 managed 工作流不消费此开关。
+`off` 不入回写队列，也不调用评论或关闭 API。managed Workflow 的回写详情见下文。
 
 `IssueGateway` 只描述创建评论、关闭 Issue、分页读取评论与当前凭据身份。
 `GitHubProvider` 负责实现，复用既有 host、GHES API root、token 解析与错误映射，
@@ -108,3 +108,34 @@ PR 评论回写复用 `issue_delivery`（`target_kind='pr'`，不触发 `closeIs
 - `revision_pushed`（`T-048`）：返工合并目标分支、验证通过并普通 push 后回写 PR，末行带 `event=revision_pushed task=<taskId> state=S-PR_OPEN round=<n>`。
 - `revision_limit`（`T-047`）：达到 `KEEL_REVIEW_MAX_ROUNDS` 上限转 `S-HUMAN_REVIEW` 后回写 PR，末行带 `event=revision_limit task=<taskId> state=S-HUMAN_REVIEW round=<n>`。
 - `human_review`（`T-031` 从 `S-REVISING` 触发）：返工中验证失败重试耗尽转 `S-HUMAN_REVIEW` 时回写 PR 并附失败原因。
+
+---
+
+## managed 工作流回写（T4 / #217）
+
+`migrations/1000000000031_managed-issue-writeback.sql` 复用 `issue_delivery` 表，将 `task_id` 放宽为可空，新增 `managed_workflow_id` 外键列及严格异或检查约束 `issue_delivery_owner_check`（`((task_id IS NOT NULL) <> (managed_workflow_id IS NOT NULL))`）；表级 GRANT（`keel_control` 只可 `SELECT` / `INSERT` / `UPDATE`）保持不变。
+
+### 触发节点与标记格式
+
+仅当 `managed_workflow.external_issue` 匹配 `owner/repo#n` 且 `repo.issue_writeback <> 'off'` 时在状态变更同一数据库事务内纯 SQL 入队（`enqueueManagedWorkflowWriteback` / `enqueueManagedTicketWriteback`）：
+
+- `accepted`（`ROUTING`）：`createManagedWorkflow` 绑定入库后入队，附带 Workflow ID。
+- `waiting_human`（`WAITING_HUMAN`）：`openDecisionRequestForTicket`、`acceptProposalInTx` 与 `escalateDecisionRequestInTx` 真正落入 `WAITING_HUMAN` 时入队，包含 `question`、编号列出的 `options`、可选 `rationale` 与 `requestId`。处于 `PROCESSING` 等待天问自动代决时不提前入队打扰。
+- `pr_opened`（`WAITING_GATEWAY`）：`insertCheckTarget` 创建并绑定 PR 后入队，包含 PR 编号与链接。
+- `checks_passed`（`PR_READY`）：`finalizeCheckReady` 确认 required checks 全部通过后入队，包含 PR 编号、链接与 7 位提交短 SHA。
+- `paused`（`PAUSED`）：`tickManagedWorkflow` 暂停时入队（含 `attempt` 与原因摘要去重键，避免同原因重复刷屏）。
+- `failed`（`FAILED`）：`tickManagedWorkflow` 失败或 `claimManagedWorkflow` 耗尽 `max_attempts` 时入队。
+- `cancelled`（`CANCELLED`）：`cancelManagedWorkflow` 取消工作流时入队。
+
+评论末尾两行固定为：
+
+```text
+<!-- keel:delivery=<dedupe_key> -->
+<!-- keel:v1 event=<event> workflow=<workflowId> state=<ManagedWorkflowStatus> -->
+```
+
+与 legacy 的 `task=<taskId> state=S-...` 明确区分；即使仓库设置为 `comment_and_close`，`close_reason` 也固定为 `NULL`，由 PR 合并时的 `Closes #n` 负责关闭远端 issue。
+
+### 投递解耦与审计事件
+
+`drainIssueWriteback`（支持可选 `workflowId` 过滤）在独立事务中执行外网评论与远端 `<!-- keel:delivery=... -->` 防重恢复；发送失败不回滚任何工作流状态转移。成功与失败分别在 `managed_workflow_event` 记录 `ManagedWorkflowWritebackApplied` 与 `ManagedWorkflowWritebackFailed`（保留 `error_kind` 与 `http_status`）。

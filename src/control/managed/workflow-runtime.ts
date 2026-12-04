@@ -28,6 +28,7 @@ import { canonicalJson, sha256CanonicalJson, sha256Text } from '../../shared/can
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { parseRepoVerification } from '../../shared/project-verification.js'
 import { normalizedScopePaths } from '../../shared/scope-paths.js'
+import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { readRepoVerification } from '../project-verification.js'
 import {
   type BoundPullRequest,
@@ -359,6 +360,12 @@ export async function createManagedWorkflow(
         scopePaths: scopes.value,
         externalIssue: externalIssue ?? null,
         completionTarget: validated.value.package.completion_target,
+      })
+      await enqueueManagedWorkflowWriteback(c, {
+        workflowId: id,
+        event: 'accepted',
+        state: 'ROUTING',
+        now: new Date().toISOString(),
       })
     })
   } catch (error) {
@@ -1108,6 +1115,25 @@ export async function tickManagedWorkflow(
         action,
         error,
       })
+      if (status === 'PAUSED') {
+        await enqueueManagedWorkflowWriteback(c, {
+          workflowId: claim.workflow.id,
+          event: 'paused',
+          state: status,
+          now: new Date().toISOString(),
+          attempt: claim.attempt,
+          action,
+          reason: error,
+        })
+      } else if (status === 'FAILED') {
+        await enqueueManagedWorkflowWriteback(c, {
+          workflowId: claim.workflow.id,
+          event: 'failed',
+          state: status,
+          now: new Date().toISOString(),
+          reason: error,
+        })
+      }
     })
     if (!saved.ok) return saved
     return ok({

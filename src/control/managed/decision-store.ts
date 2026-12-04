@@ -11,6 +11,7 @@ import type {
   TianwenProposal,
 } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { enqueueManagedTicketWriteback } from '../issue-writeback.js'
 import {
   acceptDecision,
   type DecisionAcceptanceControl,
@@ -818,6 +819,18 @@ export async function resolveTianwenProposalInTx(
     [requestId, revision, nextStatus, now],
   )
   if (updated.rowCount !== 1) throw new Error('decision request CAS update failed')
+  if (nextStatus === 'WAITING_HUMAN' && request.managed_ticket_task_id !== undefined) {
+    await enqueueManagedTicketWriteback(c, {
+      ticketTaskId: request.managed_ticket_task_id,
+      event: 'waiting_human',
+      now,
+      requestId: request.id,
+      revision: request.revision,
+      question: request.question,
+      options: request.options.map((o) => o.text),
+      rationale: resolution.rationale,
+    })
+  }
   return ok(resolution)
 }
 
@@ -1333,6 +1346,17 @@ export async function openDecisionRequestForTicket(
     )
     const persisted = await requestBody(c, request.id, request.revision)
     if (persisted === null) throw makeError('NOT_FOUND', '新建 ticket decision request 无法回读')
+    if (persisted.status === 'WAITING_HUMAN') {
+      await enqueueManagedTicketWriteback(c, {
+        ticketTaskId: input.task_id,
+        event: 'waiting_human',
+        now,
+        requestId: persisted.id,
+        revision: persisted.revision,
+        question: persisted.question,
+        options: persisted.options.map((o) => o.text),
+      })
+    }
     return ok(persisted)
   }
   return client === undefined ? asRole('keel_control', run) : run(client)
@@ -1648,6 +1672,18 @@ export async function escalateDecisionRequestInTx(
     [requestId, revision, now],
   )
   if (updated.rowCount !== 1) throw makeError('CONFLICT', 'decision request 已结束')
+  if (request.managed_ticket_task_id !== undefined) {
+    await enqueueManagedTicketWriteback(c, {
+      ticketTaskId: request.managed_ticket_task_id,
+      event: 'waiting_human',
+      now,
+      requestId: request.id,
+      revision: request.revision,
+      question: request.question,
+      options: request.options.map((o) => o.text),
+      rationale: reason,
+    })
+  }
   return ok(resolution)
 }
 

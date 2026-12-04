@@ -21,6 +21,7 @@ import type {
 import { asRole } from '../../fact/db.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { lockIssueOwnership } from '../issue-ownership.js'
+import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 
 export interface ManagedWorkflowClaim {
   readonly workflow: ManagedWorkflow
@@ -186,6 +187,13 @@ export async function claimManagedWorkflow(
         [workflow.id, now],
       )
       await workflowEvent(c, workflow.id, 'ManagedWorkflowBudgetExhausted', {})
+      await enqueueManagedWorkflowWriteback(c, {
+        workflowId: workflow.id,
+        event: 'failed',
+        state: 'FAILED',
+        now,
+        reason: 'managed workflow attempt budget exhausted',
+      })
       return null
     }
     const token = randomUUID()
