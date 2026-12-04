@@ -15,6 +15,18 @@
     "commit_scopes": {
       "type": "array", "minItems": 1, "uniqueItems": true,
       "items": { "type": "string", "maxLength": 64, "pattern": "^[a-z][a-z0-9/-]*$" }
+    },
+    "merge_commit_title_template": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^[^\\u0000\\r\\n]+$"
+    },
+    "merge_commit_body_template": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "pattern": "^[^\\u0000]+$"
     }
   },
   "dependentRequired": { "commit_message_template": ["commit_types", "commit_scopes"] }
