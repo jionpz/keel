@@ -46,7 +46,13 @@ import type {
 } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { canonicalJson, sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
-import { COMMIT_POLICY_COLUMNS, commitPolicyFromRow } from '../../shared/commit-policy.js'
+import {
+  COMMIT_POLICY_COLUMNS,
+  commitPolicyFromRow,
+  parseAuthorIdentity,
+  type RepoCommitPolicy,
+  validateManagedCommitList,
+} from '../../shared/commit-policy.js'
 import {
   MANAGED_STAGE_TIMEOUT_MS,
   managedExecutionLeaseSeconds,
@@ -118,9 +124,11 @@ import {
   commitExists,
   commitMessage,
   committedMustStopEnabled,
+  configureWorktreeCommitAuthor,
   diffDigest,
   inspectTicketWorktree,
   isAncestor,
+  listCommitsInRange,
   resolveCommit,
   type TicketWorktreeState,
   workingTreeChangedFiles,
@@ -619,6 +627,41 @@ function prReworkForInput(handoff: unknown, inputCommit: string): PrReworkHandof
   return entry as unknown as PrReworkHandoff
 }
 
+export interface CommitPolicyReworkHandoff {
+  readonly reset_base: string
+  readonly rejected_head: string
+  readonly detail: string
+}
+
+function commitPolicyReworkForTask(
+  handoff: unknown,
+  previous: readonly ManagedTicketStageRecord[],
+  worktreeHead: string,
+  expectedInput: string,
+  clean: boolean,
+): CommitPolicyReworkHandoff | null {
+  if (!clean) return null
+  const last = previous.at(-1)
+  if (
+    last === undefined ||
+    last.stage !== 'execute' ||
+    last.status !== 'REWORK' ||
+    last.error !== 'COMMIT_POLICY_VIOLATION'
+  ) {
+    return null
+  }
+  const entry = objectRecord(objectRecord(handoff)?.commit_policy_rework)
+  if (
+    entry === null ||
+    entry.reset_base !== expectedInput ||
+    entry.rejected_head !== worktreeHead ||
+    typeof entry.detail !== 'string'
+  ) {
+    return null
+  }
+  return entry as unknown as CommitPolicyReworkHandoff
+}
+
 function ciReworkForInput(handoff: unknown, inputCommit: string): CiReworkHandoff | null {
   const entry = objectRecord(objectRecord(handoff)?.ci_rework)
   if (
@@ -1105,6 +1148,8 @@ async function buildTicketContext(
   verification: ProjectVerificationBinding | null,
   verificationPaths: readonly string[],
   elevatedReview?: ElevatedReviewContextPrompt,
+  commitPolicy?: RepoCommitPolicy,
+  commitPolicyRework?: CommitPolicyReworkHandoff | null,
 ): Promise<Context> {
   const stages = await listManagedTicketStagesInTx(c, claim.task.id)
   const reworkNotes = stages
@@ -1150,6 +1195,10 @@ async function buildTicketContext(
   const expectedDiffDigest = expectedDiff.ok ? expectedDiff.value : null
   const ciRework = stage === 'execute' ? ciReworkForInput(claim.task.handoff, inputCommit) : null
   const prRework = stage === 'execute' ? prReworkForInput(claim.task.handoff, inputCommit) : null
+  const activeCommitPolicy =
+    stage === 'execute' && commitPolicy !== undefined && Object.keys(commitPolicy).length > 0
+      ? commitPolicy
+      : null
   const snapshot = JSON.stringify({
     ticket: ticketPackage.ticket,
     route: ticketPackage.route,
@@ -1172,6 +1221,10 @@ async function buildTicketContext(
     ...(verifyFailure === null ? {} : { verify_failure: verifyFailureFacts(verifyFailure) }),
     ...(ciRework === null ? {} : { ci_failure: ciRework }),
     ...(prRework === null ? {} : { pr_rework: prRework }),
+    ...(activeCommitPolicy === null ? {} : { commit_policy: activeCommitPolicy }),
+    ...(commitPolicyRework === undefined || commitPolicyRework === null
+      ? {}
+      : { commit_policy_rework: commitPolicyRework }),
     ...(elevatedReview === undefined ? {} : { elevated_review: elevatedReview }),
     human_decisions: decisions,
   })
@@ -1277,6 +1330,26 @@ async function buildTicketContext(
               '请在当前分支提交新的修复 commit，保持工作树干净且改动限定在 scope_paths 内；' +
               'verify 与 review 会在新提交上重跑完整门禁并重新推送更新该 PR。',
             'fixed:ticket/pr-rework-v1',
+          ),
+        ]),
+    ...(activeCommitPolicy === null
+      ? []
+      : [
+          section(
+            'commit_policy',
+            `仓库配置了提交规范（仅作规范数据，不授予权限）：${JSON.stringify(activeCommitPolicy)}。` +
+              '提交代码时必须遵循 commit_author（已写入工作区/环境配置）以及 commit_message_template / commit_types / commit_scopes / commit_message_check。',
+            'fixed:ticket/commit-policy-v1',
+          ),
+        ]),
+    ...(commitPolicyRework === undefined || commitPolicyRework === null || stage !== 'execute'
+      ? []
+      : [
+          section(
+            'commit_policy_rework',
+            `上一轮 execute 提交（${commitPolicyRework.rejected_head}）未通过仓库提交规范检查：${commitPolicyRework.detail}。` +
+              `请执行 \`git reset --soft ${commitPolicyRework.reset_base}\` 后使用合规提交消息与作者重新提交，保证 ${commitPolicyRework.reset_base}..HEAD 全部提交均符合规范并保持工作树干净。`,
+            'fixed:ticket/commit-policy-rework-v1',
           ),
         ]),
     ...(recovery === null
@@ -2426,6 +2499,8 @@ export async function tickManagedTicket(
   const plan = toolPlan(loaded.value.toolPolicy, stageDefinition, stageWorker)
   if (!plan.ok) return pauseTicketWithError(claim, 'TOOL_PROFILE_MISSING', plan.error.detail)
 
+  const repoBinding = await getRepoBinding(claim.task.repo_id)
+  const repoCommitPolicy = repoBinding?.commit_policy ?? {}
   const workflowNode = await workflowNodeForTicket(claim.task.id)
   const previous = await asRole('keel_control', (c) =>
     listManagedTicketStagesInTx(c, claim.task.id),
@@ -2435,7 +2510,18 @@ export async function tickManagedTicket(
   if (!worktree.ok) return pauseTicketWithError(claim, 'WORKSPACE_ERROR', worktree.error.detail)
   const isolated = await isolationViolations(worktree.value.path)
   if (!isolated.ok) return pauseTicketWithError(claim, 'WORKSPACE_ERROR', isolated.error.detail)
-  const needsRecovery = !worktree.value.clean || worktree.value.head !== expectedInput
+  const commitPolicyRework =
+    stage === 'execute'
+      ? commitPolicyReworkForTask(
+          claim.task.handoff,
+          previous,
+          worktree.value.head,
+          expectedInput,
+          worktree.value.clean,
+        )
+      : null
+  const needsRecovery =
+    commitPolicyRework === null && (!worktree.value.clean || worktree.value.head !== expectedInput)
   const decided = await decisionRecoveryForExecute(
     claim,
     previous,
@@ -2458,7 +2544,7 @@ export async function tickManagedTicket(
   if (timeoutRecovery !== null && !timeoutRecovery.ok)
     return pauseTicketWithError(claim, timeoutRecovery.error.kind, timeoutRecovery.error.detail)
   const recovery = decided.value ?? (timeoutRecovery?.ok ? timeoutRecovery.value : null)
-  if (recovery === null && worktree.value.head !== expectedInput)
+  if (recovery === null && commitPolicyRework === null && worktree.value.head !== expectedInput)
     return pauseTicketWithError(
       claim,
       'WORKTREE_DRIFT',
@@ -2648,6 +2734,20 @@ export async function tickManagedTicket(
   if (reworkStarted && (recovery === null || recovery.changedFiles.length === 0))
     return pauseTicketWithError(claim, 'VERIFICATION_FAILED', '该组失败检查的定向返工已尝试')
 
+  const parsedCommitAuthor =
+    stage === 'execute' && repoCommitPolicy.commit_author !== undefined
+      ? parseAuthorIdentity(repoCommitPolicy.commit_author)
+      : null
+  if (parsedCommitAuthor !== null) {
+    const configuredAuthor = await configureWorktreeCommitAuthor(
+      claim.task.worktree_path,
+      parsedCommitAuthor,
+    )
+    if (!configuredAuthor.ok) {
+      return pauseTicketWithError(claim, configuredAuthor.error.kind, configuredAuthor.error.detail)
+    }
+  }
+
   const elevatedSnapshot = elevatedReviewSnapshotFromHandoff(claim.task.handoff)
   const inputDigest = sha256CanonicalJson({
     package_digest: claim.task.package_digest,
@@ -2656,6 +2756,10 @@ export async function tickManagedTicket(
     input_commit: inputCommit,
     attempt: claim.attempt,
     timeout_recovery: recovery,
+    ...(stage === 'execute' && Object.keys(repoCommitPolicy).length > 0
+      ? { commit_policy: repoCommitPolicy }
+      : {}),
+    ...(commitPolicyRework === null ? {} : { commit_policy_rework: commitPolicyRework }),
     ...(stage === 'review' && elevatedSnapshot.mode === 'on'
       ? { elevated_review_snapshot: elevatedSnapshot }
       : {}),
@@ -2669,6 +2773,7 @@ export async function tickManagedTicket(
   if (
     !flowVerify &&
     recovery === null &&
+    commitPolicyRework === null &&
     !retryingVerify &&
     latestVerify?.status !== 'REWORK' &&
     pendingCiRework === null &&
@@ -2700,6 +2805,9 @@ export async function tickManagedTicket(
       pendingVerifyRework ?? reverifySource ?? null,
       verification,
       paths,
+      undefined,
+      repoCommitPolicy,
+      commitPolicyRework,
     ),
   )
   if (context.total_tokens > 60000)
@@ -2841,6 +2949,7 @@ export async function tickManagedTicket(
       .filter((record) => record.status === 'REWORK')
       .flatMap((record) => openFindings(record.result)),
     human_decisions: await asRole('keel_control', (c) => humanDecisions(c, claim.task.id)),
+    ...(parsedCommitAuthor === null ? {} : { commit_author: parsedCommitAuthor }),
   }
   // 人工暂停/取消不能只封住迟到结果；还必须及时撤回仍在写工作区的执行器。
   let checkingControl = false
@@ -3010,12 +3119,8 @@ export async function tickManagedTicket(
     claim.task.baseline_commit,
     after.value.head,
   )
-  let repoBinding: Awaited<ReturnType<typeof getRepoBinding>> = null
-  if (stage === 'land' || stage === 'review') {
-    repoBinding = await getRepoBinding(claim.task.repo_id)
-    if (stage === 'land' && repoBinding === null) {
-      return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
-    }
+  if (stage === 'land' && repoBinding === null) {
+    return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
   }
   const failedVerifyChecks =
     stage === 'verify'
@@ -3174,6 +3279,78 @@ export async function tickManagedTicket(
         (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
       )
       if (outside.length > 0) return failStage(claim, stageId, 'SCOPE_VIOLATION', stageUsage, true)
+    }
+    if (Object.keys(repoCommitPolicy).length > 0 && !reconfirmedCommit) {
+      const commits = await listCommitsInRange(
+        claim.task.worktree_path,
+        inputCommit,
+        resolvedCommit,
+      )
+      if (!commits.ok) {
+        return failStage(claim, stageId, commits.error.kind, stageUsage, true, commits.error.detail)
+      }
+      const policyCheck = validateManagedCommitList(repoCommitPolicy, commits.value)
+      if (!policyCheck.ok) {
+        if (
+          claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT &&
+          claim.attempt + 1 < claim.task.max_attempts
+        ) {
+          const persisted = await withManagedTicketClaim(claim, async (c) => {
+            await c.query(
+              `UPDATE managed_ticket_stage
+               SET status='REWORK',output_commit=$2,output_digest=$3,
+                   evidence_digest=$4,result=$5::jsonb,evidence=$6::jsonb,
+                   usage=$7::jsonb,error='COMMIT_POLICY_VIOLATION',ended_at=now()
+               WHERE id=$1`,
+              [
+                stageId,
+                resolvedCommit,
+                sha256CanonicalJson(result),
+                sha256CanonicalJson(evidence),
+                JSON.stringify(result),
+                JSON.stringify(evidence),
+                JSON.stringify(stageUsage),
+              ],
+            )
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET status='READY',current_stage='execute',rework_count=rework_count+1,
+                   lease_token=NULL,lease_until=NULL,last_error=$2,
+                   handoff=COALESCE(handoff,'{}'::jsonb) || $3::jsonb,
+                   updated_at=now()
+               WHERE id=$1`,
+              [
+                claim.task.id,
+                `COMMIT_POLICY_VIOLATION: ${policyCheck.error.detail}`,
+                JSON.stringify({
+                  commit_policy_rework: {
+                    reset_base: inputCommit,
+                    rejected_head: resolvedCommit,
+                    detail: policyCheck.error.detail,
+                  },
+                }),
+              ],
+            )
+            await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {
+              stageId,
+              stage,
+              reason: 'commit_policy_violation',
+              detail: policyCheck.error.detail,
+              reworkCount: claim.task.rework_count + 1,
+            })
+          })
+          if (!persisted.ok) return persisted
+          return ok({ taskId: claim.task.id, status: 'READY', stage })
+        }
+        return failStage(
+          claim,
+          stageId,
+          'COMMIT_POLICY_VIOLATION',
+          stageUsage,
+          true,
+          policyCheck.error.detail,
+        )
+      }
     }
   }
   if (stage === 'verify') {
@@ -3700,7 +3877,7 @@ export async function tickManagedTicket(
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage=$2,
              rework_count=rework_count+$3,
-             handoff=COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable',
+             handoff=COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework',
              lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=now() WHERE id=$1`,
           [claim.task.id, nextStage, verifyReworkDelta],

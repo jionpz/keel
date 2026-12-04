@@ -151,7 +151,7 @@ push 或 PR 结果不确定时：
 2. 若 `mergeableState === 'behind'` 或 `PUT .../merge` 返回 `out-of-date`/`behind` 冲突，调用 `syncTicketBranchWithBase` 在隔离本地 worktree 安全执行 `fetch + merge --no-edit --no-ff FETCH_HEAD`（绝不从网关直接向远端强推）：
    - 无冲突同步出新提交：标记旧 `merge_pr` 为 `FAILED`，退回 `READY / verify` 并记录 `handoff.merge_sync` 重跑 `verify → review → land → push_and_pr → checks`（上限 2 次，超限转 `PAUSED`）；
    - 存在合并冲突：`git merge --abort` 保留现场，退回 `READY / execute` 并附带 `handoff.merge_sync_conflict` 交由执行器解决冲突；
-3. 调用 `PullRequestMergeGateway.mergePullRequest`（精确绑定 `expectedHeadSha` 与 `mergeMethod`）；成功且 `delete_branch = true` 时最佳努力调用 `deleteBranch`（硬护栏仅允许 `ai/*` 分支），写入 `handoff.merge_gate` 并将任务置为 `MERGED`（若人工已在执行中暂停/取消，则保持控制态并写 `ManagedActionSucceededWhileControlled`）；
+3. 调用 `PullRequestMergeGateway.mergePullRequest`（精确绑定 `expectedHeadSha`、`mergeMethod`，以及根据仓库 `merge_commit_title_template` / `merge_commit_body_template` / `commit_message_check` 渲染并校验后的 `commitTitle` / `commitMessage`；若合并前模板渲染或校验失败，网关绝不发起合并，而是阻塞 outbox 并按 `merge_pr.commit_policy` 降级为 `PR_READY + WAITING_HUMAN` 并回写失败原因）；成功且 `delete_branch = true` 时最佳努力调用 `deleteBranch`（硬护栏仅允许 `ai/*` 分支），写入 `handoff.merge_gate` 并将任务置为 `MERGED`（若人工已在执行中暂停/取消，则保持控制态并写 `ManagedActionSucceededWhileControlled`）；
 4. 超时或 5xx 等 `HARNESS_UNAVAILABLE` 使 outbox 进入 `UNCERTAIN`、`task` 进入 `PAUSED`；`reconcileMergeClaim` 通过 `getPullRequest` 确认远端已合并则直接幂等结算 `MERGED`（不重复发起 merge），确认仍未合并则安全重排 `PENDING` + `MERGING`。
 
 每次观察写入 `managed_check_observation`，保存 repo、PR 号、实际 PR head SHA、

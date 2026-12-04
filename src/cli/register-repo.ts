@@ -190,7 +190,10 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                           [--commit-author 'Name <email>']
                           [--commit-message-template '{type}({scope}): {summary}']
                           [--commit-types feat,fix] [--commit-scopes control,fact]
-                          [--commit-message-check '<header 正则>|hook'] [--verification-contract FILE]
+                          [--commit-message-check '<header 正则>|hook']
+                          [--merge-commit-title-template '{type}({scope}): {summary} (#{issue_number})']
+                          [--merge-commit-body-template 'Closes #{issue_number}\n\nPR #{pr_number}']
+                          [--verification-contract FILE]
 
 按 remote_url 幂等注册 repo。remoteUrl 示例:
   https://github.com/owner/repo.git
@@ -510,13 +513,16 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       if (row === undefined) {
         const id = randomUUID()
         const finalEngine = ingressEngine ?? 'legacy'
+        const insertCommitPlaceholders = COMMIT_POLICY_COLUMNS.map(
+          (_, index) => `$${20 + index}`,
+        ).join(', ')
         await c.query(
           `INSERT INTO repo (id, provider, remote_url, default_branch, local_path, issue_label, issue_writeback,
              issue_dependency_check, ingress_engine, route_package_path, default_scope_paths, verification_contract,
              merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
              elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
              ${COMMIT_POLICY_COLUMNS.join(', ')})
-           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17::jsonb, $18, $19, $20, $21, $22, $23, $24)`,
+           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17::jsonb, $18, $19, ${insertCommitPlaceholders})`,
           [
             id,
             remoteUrl,
@@ -688,7 +694,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       }
       if (nextCommitPolicy) {
         await c.query(
-          `UPDATE repo SET ${COMMIT_POLICY_COLUMNS.map((column, i) => `${column}=$${i + 1}`).join(', ')} WHERE id=$6`,
+          `UPDATE repo SET ${COMMIT_POLICY_COLUMNS.map((column, i) => `${column}=$${i + 1}`).join(', ')} WHERE id=$${COMMIT_POLICY_COLUMNS.length + 1}`,
           [...commitValues, row.id],
         )
       }

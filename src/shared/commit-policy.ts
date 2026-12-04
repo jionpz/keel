@@ -9,6 +9,51 @@ export const COMMIT_MESSAGE_REJECTED = 'commit_message_rejected'
 const ajv = new Ajv2020({ allErrors: true })
 const validate = ajv.compile<RepoCommitPolicy>(MANAGED_SCHEMAS.repo_commit_policy)
 
+export const MERGE_COMMIT_TEMPLATE_VARIABLES = [
+  'issue_number',
+  'issue_title',
+  'pr_number',
+  'pr_title',
+  'type',
+  'scope',
+  'summary',
+  'task_id',
+  'head_sha',
+] as const
+
+const ALLOWED_MERGE_PLACEHOLDERS = new Set<string>(MERGE_COMMIT_TEMPLATE_VARIABLES)
+
+function validateMergeTemplatePlaceholders(template: string, fieldName: string): Result<null> {
+  const placeholders = template.match(/\{[^{}]*\}/g) ?? []
+  for (const token of placeholders) {
+    const key = token.slice(1, -1)
+    if (!ALLOWED_MERGE_PLACEHOLDERS.has(key)) {
+      return err(
+        makeError(
+          'SCHEMA_VIOLATION',
+          `${fieldName} 包含不支持的占位符 ${token}；允许变量：${MERGE_COMMIT_TEMPLATE_VARIABLES.map((v) => `{${v}}`).join(', ')}`,
+        ),
+      )
+    }
+  }
+  const stripped = template.replace(/\{[^{}]*\}/g, '')
+  if (/[{}]/.test(stripped)) {
+    return err(makeError('SCHEMA_VIOLATION', `${fieldName} 包含未闭合的大括号`))
+  }
+  return ok(null)
+}
+
+export function parseAuthorIdentity(
+  commitAuthor: string,
+): { readonly name: string; readonly email: string } | null {
+  const match = commitAuthor.match(/^(.*) <([^<>]+)>$/)
+  if (match === null) return null
+  const name = match[1]?.trim() ?? ''
+  const email = match[2]?.trim() ?? ''
+  if (name === '' || email === '') return null
+  return { name, email }
+}
+
 export function validateCommitPolicy(value: unknown): Result<RepoCommitPolicy> {
   if (!validate(value)) return err(makeError('SCHEMA_VIOLATION', ajv.errorsText(validate.errors)))
   if (value.commit_author !== undefined) {
@@ -34,6 +79,20 @@ export function validateCommitPolicy(value: unknown): Result<RepoCommitPolicy> {
         makeError('SCHEMA_VIOLATION', '模板必须且只能各包含一次 {type}、{scope}、{summary}'),
       )
     }
+  }
+  if (value.merge_commit_title_template !== undefined) {
+    const checked = validateMergeTemplatePlaceholders(
+      value.merge_commit_title_template,
+      'merge_commit_title_template',
+    )
+    if (!checked.ok) return checked
+  }
+  if (value.merge_commit_body_template !== undefined) {
+    const checked = validateMergeTemplatePlaceholders(
+      value.merge_commit_body_template,
+      'merge_commit_body_template',
+    )
+    if (!checked.ok) return checked
   }
   if (value.commit_message_check !== undefined && value.commit_message_check !== 'hook') {
     try {
@@ -193,6 +252,8 @@ export const COMMIT_POLICY_COLUMNS = [
   'commit_message_check',
   'commit_types',
   'commit_scopes',
+  'merge_commit_title_template',
+  'merge_commit_body_template',
 ] as const
 export function commitPolicyFromRow(row: Record<string, unknown>): Result<RepoCommitPolicy> {
   return validateCommitPolicy(
@@ -202,4 +263,297 @@ export function commitPolicyFromRow(row: Record<string, unknown>): Result<RepoCo
       ),
     ),
   )
+}
+
+export interface ManagedBranchCommitRecord {
+  readonly sha: string
+  readonly authorName: string
+  readonly authorEmail: string
+  readonly subject: string
+  readonly body: string
+}
+
+const CONVENTIONAL_HEADER_RE =
+  /^(?<type>[a-z][a-z0-9-]*)(?:\((?<scope>[a-z0-9/_-]+)\))?:\s+(?<summary>.+)$/
+
+function sanitizeSingleLineText(raw: string, maxChars: number): string {
+  const single = raw
+    .replace(/[\r\n\0]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const chars = [...single]
+  return chars.length <= maxChars ? single : chars.slice(0, maxChars).join('').trim()
+}
+
+/**
+ * 校验 managed execute 阶段新增提交是否符合仓库配置的 commit_author 与提交消息约束。
+ */
+export function validateManagedCommitList(
+  policy: RepoCommitPolicy,
+  commits: readonly ManagedBranchCommitRecord[],
+): Result<null> {
+  if (commits.length === 0) return ok(null)
+  const expectedAuthor =
+    policy.commit_author === undefined ? null : parseAuthorIdentity(policy.commit_author)
+  const checkRegex =
+    policy.commit_message_check !== undefined && policy.commit_message_check !== 'hook'
+      ? new RegExp(policy.commit_message_check, 'u')
+      : null
+
+  for (const commit of commits) {
+    const shortSha = commit.sha.slice(0, 8)
+    if (expectedAuthor !== null) {
+      if (
+        commit.authorName !== expectedAuthor.name ||
+        commit.authorEmail !== expectedAuthor.email
+      ) {
+        return err(
+          commitMessageRejection(
+            `提交 ${shortSha} 的作者 "${commit.authorName} <${commit.authorEmail}>" 与仓库要求 "${policy.commit_author}" 不一致`,
+          ),
+        )
+      }
+    }
+    if (policy.commit_message_template !== undefined) {
+      if (parseCommitHeader(policy, commit.subject) === null) {
+        return err(
+          commitMessageRejection(
+            `提交 ${shortSha} 标题 "${commit.subject}" 不符合模板 "${policy.commit_message_template}" 或 type/scope 闭合枚举`,
+          ),
+        )
+      }
+    } else if (policy.commit_types !== undefined || policy.commit_scopes !== undefined) {
+      const matched = CONVENTIONAL_HEADER_RE.exec(commit.subject)?.groups
+      const type = matched?.type
+      const scope = matched?.scope
+      if (type === undefined) {
+        return err(
+          commitMessageRejection(
+            `提交 ${shortSha} 标题 "${commit.subject}" 未采用 type(scope): summary 格式`,
+          ),
+        )
+      }
+      if (policy.commit_types !== undefined && !policy.commit_types.includes(type)) {
+        return err(
+          commitMessageRejection(
+            `提交 ${shortSha} 的 type "${type}" 不在允许列表 [${policy.commit_types.join(', ')}] 中`,
+          ),
+        )
+      }
+      if (
+        policy.commit_scopes !== undefined &&
+        (scope === undefined || !policy.commit_scopes.includes(scope))
+      ) {
+        return err(
+          commitMessageRejection(
+            `提交 ${shortSha} 的 scope "${scope ?? '(none)'}" 不在允许列表 [${policy.commit_scopes.join(', ')}] 中`,
+          ),
+        )
+      }
+    }
+    if (checkRegex !== null && !checkRegex.test(commit.subject)) {
+      return err(
+        commitMessageRejection(
+          `提交 ${shortSha} 标题 "${commit.subject}" 未通过 commit_message_check 正则 (${policy.commit_message_check})`,
+        ),
+      )
+    }
+  }
+  return ok(null)
+}
+
+export interface MergeCommitRenderContext {
+  readonly issueNumber: number | null
+  readonly issueTitle: string
+  readonly prNumber: number
+  readonly prTitle: string
+  readonly latestCommitSubject?: string
+  readonly defaultScope?: string | null
+  readonly taskId: string
+  readonly headSha: string
+}
+
+export interface RenderedMergeCommitMessage {
+  readonly commitTitle?: string
+  readonly commitMessage?: string
+}
+
+function resolveCommitTemplateFields(
+  policy: RepoCommitPolicy,
+  ctx: MergeCommitRenderContext,
+): CommitMessageFields {
+  const candidates = [ctx.latestCommitSubject ?? '', ctx.prTitle]
+  for (const candidate of candidates) {
+    const parsedByTemplate = parseCommitHeader(policy, candidate)
+    if (parsedByTemplate !== null) return parsedByTemplate
+    const conventional = CONVENTIONAL_HEADER_RE.exec(candidate.trim())?.groups
+    if (conventional?.type !== undefined && conventional?.summary !== undefined) {
+      const resolvedType =
+        policy.commit_types === undefined || policy.commit_types.includes(conventional.type)
+          ? conventional.type
+          : (policy.commit_types[0] ?? conventional.type)
+      const candidateScope =
+        conventional.scope ?? ctx.defaultScope ?? policy.commit_scopes?.[0] ?? 'core'
+      const resolvedScope =
+        policy.commit_scopes === undefined || policy.commit_scopes.includes(candidateScope)
+          ? candidateScope
+          : (policy.commit_scopes[0] ?? candidateScope)
+      return {
+        type: resolvedType,
+        scope: resolvedScope,
+        summary: sanitizeSingleLineText(conventional.summary, 72) || 'deliver ticket changes',
+      }
+    }
+  }
+  const fallbackScope = ctx.defaultScope?.trim() || policy.commit_scopes?.[0] || 'core'
+  return {
+    type: policy.commit_types?.[0] ?? 'feat',
+    scope:
+      policy.commit_scopes === undefined || policy.commit_scopes.includes(fallbackScope)
+        ? fallbackScope
+        : (policy.commit_scopes[0] ?? fallbackScope),
+    summary: sanitizeSingleLineText(ctx.issueTitle || ctx.prTitle, 72) || `pr-${ctx.prNumber}`,
+  }
+}
+
+function substituteMergeTemplate(
+  template: string,
+  variables: Readonly<Record<string, string>>,
+): string {
+  return template.replace(
+    /\{(issue_number|issue_title|pr_number|pr_title|type|scope|summary|task_id|head_sha)\}/g,
+    (_match, key: string) => variables[key] ?? '',
+  )
+}
+
+/**
+ * 依据仓库 merge_commit_title_template / merge_commit_body_template 与提交规范渲染并校验合并提交信息。
+ */
+export function renderMergeCommitMessage(
+  policy: RepoCommitPolicy,
+  ctx: MergeCommitRenderContext,
+): Result<RenderedMergeCommitMessage> {
+  const hasTemplateOrCheck =
+    policy.merge_commit_title_template !== undefined ||
+    policy.merge_commit_body_template !== undefined ||
+    policy.commit_message_template !== undefined ||
+    (policy.commit_message_check !== undefined && policy.commit_message_check !== 'hook') ||
+    policy.commit_types !== undefined ||
+    policy.commit_scopes !== undefined
+  if (!hasTemplateOrCheck) return ok({})
+
+  const titleTemplate = policy.merge_commit_title_template
+  const bodyTemplate = policy.merge_commit_body_template
+  const usesIssueNumber =
+    titleTemplate?.includes('{issue_number}') === true ||
+    bodyTemplate?.includes('{issue_number}') === true
+  if (usesIssueNumber && (ctx.issueNumber === null || !Number.isInteger(ctx.issueNumber))) {
+    return err(
+      commitMessageRejection('合并提交模板要求 {issue_number}，但当前任务未绑定外部 Issue 编号'),
+    )
+  }
+
+  const fields = resolveCommitTemplateFields(policy, ctx)
+  const variables: Readonly<Record<string, string>> = {
+    issue_number: ctx.issueNumber === null ? '' : String(ctx.issueNumber),
+    issue_title: sanitizeSingleLineText(ctx.issueTitle, 140),
+    pr_number: String(ctx.prNumber),
+    pr_title: sanitizeSingleLineText(ctx.prTitle, 140),
+    type: fields.type,
+    scope: fields.scope,
+    summary: fields.summary,
+    task_id: ctx.taskId,
+    head_sha: ctx.headSha,
+  }
+
+  let commitTitle: string | undefined
+  if (titleTemplate !== undefined) {
+    commitTitle = sanitizeSingleLineText(substituteMergeTemplate(titleTemplate, variables), 200)
+  } else if (policy.commit_message_template !== undefined) {
+    const header = renderCommitHeader(policy, fields)
+    if (!header.ok) return header
+    commitTitle = header.value
+  } else if (
+    (policy.commit_message_check !== undefined && policy.commit_message_check !== 'hook') ||
+    policy.commit_types !== undefined ||
+    policy.commit_scopes !== undefined
+  ) {
+    commitTitle = sanitizeSingleLineText(ctx.prTitle, 200)
+  }
+
+  if (commitTitle !== undefined) {
+    if (commitTitle === '' || /[\r\n\0]/.test(commitTitle)) {
+      return err(commitMessageRejection('渲染后的合并提交标题不能为空或包含换行符'))
+    }
+    if (titleTemplate !== undefined) {
+      if (
+        titleTemplate.includes('{type}') &&
+        policy.commit_types !== undefined &&
+        !policy.commit_types.includes(fields.type)
+      ) {
+        return err(commitMessageRejection(`合并提交 type "${fields.type}" 不在仓库允许列表中`))
+      }
+      if (
+        titleTemplate.includes('{scope}') &&
+        policy.commit_scopes !== undefined &&
+        !policy.commit_scopes.includes(fields.scope)
+      ) {
+        return err(commitMessageRejection(`合并提交 scope "${fields.scope}" 不在仓库允许列表中`))
+      }
+    }
+    if (
+      policy.commit_message_template !== undefined &&
+      parseCommitHeader(policy, commitTitle) === null
+    ) {
+      return err(
+        commitMessageRejection(
+          `合并提交标题 "${commitTitle}" 不符合模板 "${policy.commit_message_template}" 或闭合枚举`,
+        ),
+      )
+    } else if (
+      titleTemplate === undefined &&
+      policy.commit_message_template === undefined &&
+      (policy.commit_types !== undefined || policy.commit_scopes !== undefined)
+    ) {
+      const checkedHeader = validateManagedCommitList(
+        {
+          ...(policy.commit_types === undefined ? {} : { commit_types: policy.commit_types }),
+          ...(policy.commit_scopes === undefined ? {} : { commit_scopes: policy.commit_scopes }),
+        },
+        [
+          {
+            sha: ctx.headSha,
+            authorName: 'merge',
+            authorEmail: 'merge@local',
+            subject: commitTitle,
+            body: '',
+          },
+        ],
+      )
+      if (!checkedHeader.ok) return checkedHeader
+    }
+    if (policy.commit_message_check !== undefined && policy.commit_message_check !== 'hook') {
+      const checkRegex = new RegExp(policy.commit_message_check, 'u')
+      if (!checkRegex.test(commitTitle)) {
+        return err(
+          commitMessageRejection(
+            `合并提交标题 "${commitTitle}" 未通过仓库 commit_message_check 校验 (${policy.commit_message_check})`,
+          ),
+        )
+      }
+    }
+  }
+
+  let commitMessage: string | undefined
+  if (bodyTemplate !== undefined) {
+    commitMessage = substituteMergeTemplate(bodyTemplate, variables).replace(/\0/g, '').trim()
+    if (commitMessage === '') {
+      return err(commitMessageRejection('渲染后的合并提交正文不能为空'))
+    }
+  }
+
+  return ok({
+    ...(commitTitle === undefined ? {} : { commitTitle }),
+    ...(commitMessage === undefined ? {} : { commitMessage }),
+  })
 }

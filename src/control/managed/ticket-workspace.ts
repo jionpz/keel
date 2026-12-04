@@ -3,6 +3,7 @@ import { lstat, realpath } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
+import type { ManagedBranchCommitRecord } from '../../shared/commit-policy.js'
 import { assertPrivateGitDirectory } from '../../shared/private-git.js'
 import { withTrustedGitDirectory } from '../../shared/trusted-git.js'
 
@@ -194,6 +195,55 @@ export async function commitMessage(path: string, commit: string): Promise<strin
     return await git(path, ['show', '-s', '--format=%B', commit])
   } catch {
     return null
+  }
+}
+
+export async function configureWorktreeCommitAuthor(
+  path: string,
+  author: { readonly name: string; readonly email: string },
+): Promise<Result<null>> {
+  try {
+    await git(path, ['config', 'user.name', author.name])
+    await git(path, ['config', 'user.email', author.email])
+    return ok(null)
+  } catch {
+    return err(makeError('WORKSPACE_ERROR', '无法在 ticket worktree 设置 commit_author'))
+  }
+}
+
+export async function listCommitsInRange(
+  path: string,
+  base: string,
+  head: string,
+): Promise<Result<readonly ManagedBranchCommitRecord[]>> {
+  if (!(await commitExists(path, base)) || !(await commitExists(path, head))) {
+    return err(makeError('WORKSPACE_ERROR', '读取提交范围的基线或目标 commit 不存在'))
+  }
+  if (base === head) return ok([])
+  try {
+    const raw = await git(
+      path,
+      ['log', '--no-merges', '--format=%H%x01%an%x01%ae%x01%s%x01%b%x02', `${base}..${head}`],
+      true,
+    )
+    const records: ManagedBranchCommitRecord[] = []
+    for (const chunk of raw.split('\x02')) {
+      const trimmed = chunk.replace(/^\n+/, '')
+      if (trimmed === '') continue
+      const [sha = '', authorName = '', authorEmail = '', subject = '', body = ''] =
+        trimmed.split('\x01')
+      if (!/^[a-f0-9]{40}$/.test(sha)) continue
+      records.push({
+        sha,
+        authorName,
+        authorEmail,
+        subject,
+        body: body.trimEnd(),
+      })
+    }
+    return ok(records)
+  } catch {
+    return err(makeError('WORKSPACE_ERROR', '无法读取 ticket 提交历史'))
   }
 }
 

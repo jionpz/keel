@@ -10,6 +10,11 @@ import type {
 } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type { ManagedActionIntent, ManagedExecutionPermit } from '../../generated/managed.js'
+import {
+  COMMIT_POLICY_COLUMNS,
+  commitPolicyFromRow,
+  type RepoCommitPolicy,
+} from '../../shared/commit-policy.js'
 import type { ElevatedReviewMode, MergeMethod } from '../../shared/redline-policy.js'
 import type { ActionAuthorization } from './action-authorization.js'
 import { actionTargetDigest } from './action-protocol.js'
@@ -418,6 +423,7 @@ export async function getManagedActionTask(
 export interface RepoActionBinding {
   readonly remote_url: string
   readonly default_branch: string
+  readonly default_scope_paths: readonly string[] | null
   readonly merge_method: MergeMethod
   readonly delete_branch_on_merge: boolean
   readonly protected_paths: readonly string[] | null
@@ -426,6 +432,7 @@ export interface RepoActionBinding {
   readonly elevated_paths: readonly string[] | null
   readonly elevated_review_profile: string | null
   readonly elevated_review_passes: number
+  readonly commit_policy: RepoCommitPolicy
 }
 
 export async function getRepoBinding(
@@ -433,14 +440,32 @@ export async function getRepoBinding(
   client?: PoolClient,
 ): Promise<RepoActionBinding | null> {
   const run = async (c: PoolClient): Promise<RepoActionBinding | null> => {
-    const row = await c.query<RepoActionBinding>(
-      `SELECT remote_url, default_branch, merge_method, delete_branch_on_merge,
-              protected_paths, max_auto_merge_files,
-              elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes
-       FROM repo WHERE id=$1`,
-      [repoId],
-    )
-    return row.rows[0] ?? null
+    const row = (
+      await c.query<Omit<RepoActionBinding, 'commit_policy'> & Record<string, unknown>>(
+        `SELECT remote_url, default_branch, default_scope_paths, merge_method, delete_branch_on_merge,
+                protected_paths, max_auto_merge_files,
+                elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
+                ${COMMIT_POLICY_COLUMNS.join(', ')}
+         FROM repo WHERE id=$1`,
+        [repoId],
+      )
+    ).rows[0]
+    if (row === undefined) return null
+    const parsedPolicy = commitPolicyFromRow(row)
+    return {
+      remote_url: row.remote_url,
+      default_branch: row.default_branch,
+      default_scope_paths: row.default_scope_paths ?? null,
+      merge_method: row.merge_method,
+      delete_branch_on_merge: row.delete_branch_on_merge,
+      protected_paths: row.protected_paths ?? null,
+      max_auto_merge_files: row.max_auto_merge_files,
+      elevated_review: row.elevated_review,
+      elevated_paths: row.elevated_paths ?? null,
+      elevated_review_profile: row.elevated_review_profile ?? null,
+      elevated_review_passes: row.elevated_review_passes,
+      commit_policy: parsedPolicy.ok ? parsedPolicy.value : {},
+    }
   }
   return client === undefined ? asRole('keel_control', run) : run(client)
 }

@@ -180,6 +180,8 @@ export interface ManagedTicketStageInput {
   readonly human_decisions: readonly unknown[]
   /** 加审档显式指定的模型 profile 名（如 elevated_review_profile）；未传时沿用默认路由。 */
   readonly model_profile_override?: string
+  /** 仓库配置的固定提交作者身份（注入隔离工作区 git config，不进入敏感凭据 env）。 */
+  readonly commit_author?: { readonly name: string; readonly email: string }
 }
 
 export type ManagedTicketStageRunner = (input: ManagedTicketStageInput) => Promise<

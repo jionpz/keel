@@ -41,6 +41,8 @@ export interface PrepareManagedEnvOptions {
   readonly claudeSettings?: unknown
   /** 测试注入；默认读宿主 ~/.omp/agent/models.yml。 */
   readonly ompModels?: string
+  /** 仓库级固定提交作者身份（写入隔离 $HOME/.gitconfig）。 */
+  readonly commitAuthor?: { readonly name: string; readonly email: string }
 }
 
 const SAFE_PLACEHOLDER_KEYS = new Set([
@@ -90,7 +92,7 @@ export async function prepareManagedExecutorEnv(
     await mkdir(home, { recursive: true, mode: 0o700 })
     await mkdir(tmpdir, { recursive: true, mode: 0o700 })
     const env = buildExecutorEnv(options.sourceEnv ?? process.env, { home, tmpdir })
-    await writeGitConfig(home)
+    await writeGitConfig(home, options.commitAuthor)
 
     let piExtensions: readonly string[] = []
     switch (options.harness) {
@@ -159,13 +161,18 @@ export async function prepareManagedExecutorEnv(
   }
 }
 
-async function writeGitConfig(home: string): Promise<void> {
+async function writeGitConfig(
+  home: string,
+  commitAuthor?: { readonly name: string; readonly email: string },
+): Promise<void> {
+  const safeName = (commitAuthor?.name ?? 'Keel Managed Executor').replace(/[\r\n\0]/g, '').trim()
+  const safeEmail = (commitAuthor?.email ?? 'keel-managed@invalid').replace(/[\r\n\0]/g, '').trim()
   await writeFile(
     join(home, '.gitconfig'),
     [
       '[user]',
-      '\tname = Keel Managed Executor',
-      '\temail = keel-managed@invalid',
+      `\tname = ${safeName || 'Keel Managed Executor'}`,
+      `\temail = ${safeEmail || 'keel-managed@invalid'}`,
       '[credential]',
       '\thelper =',
       '[core]',

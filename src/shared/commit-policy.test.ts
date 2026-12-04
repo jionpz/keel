@@ -3,7 +3,9 @@ import {
   commitPolicyFromRow,
   type RepoCommitPolicy,
   renderCommitMessage,
+  renderMergeCommitMessage,
   validateCommitPolicy,
+  validateManagedCommitList,
   validateStoredCommitMessage,
 } from './commit-policy.js'
 
@@ -128,5 +130,98 @@ describe('仓库提交规范', () => {
         }).ok,
       ).toBe(true)
     }
+  })
+
+  it('renderMergeCommitMessage 支持占位符替换并在不通过 commit_message_check 或缺少 issue 编号时拒绝', () => {
+    const mergePolicy: RepoCommitPolicy = {
+      commit_types: ['feat', 'fix'],
+      commit_scopes: ['control', 'api'],
+      commit_message_check: '^(feat|fix)\\((control|api)\\): .+ \\(#247\\)$',
+      merge_commit_title_template: '{type}({scope}): {summary} (#{issue_number})',
+      merge_commit_body_template: 'Closes #{issue_number}\n\nPR: #{pr_number} · Task: {task_id}',
+    }
+    const okRendered = renderMergeCommitMessage(mergePolicy, {
+      issueNumber: 247,
+      issueTitle: '合并提交模板闭环',
+      prNumber: 91,
+      prTitle: 'feat(api): add merge commit template validation',
+      latestCommitSubject: 'feat(api): add merge commit template validation',
+      taskId: 'task-abc',
+      headSha: 'a'.repeat(40),
+    })
+    expect(okRendered).toEqual({
+      ok: true,
+      value: {
+        commitTitle: 'feat(api): add merge commit template validation (#247)',
+        commitMessage: 'Closes #247\n\nPR: #91 · Task: task-abc',
+      },
+    })
+
+    // 缺少外部 issue 编号时拒绝
+    const missingIssue = renderMergeCommitMessage(mergePolicy, {
+      issueNumber: null,
+      issueTitle: '无 issue 编号',
+      prNumber: 91,
+      prTitle: 'feat(api): something',
+      taskId: 'task-abc',
+      headSha: 'a'.repeat(40),
+    })
+    expect(missingIssue.ok).toBe(false)
+
+    // 不通过 commit_message_check 正则时拒绝
+    const regexMismatch = renderMergeCommitMessage(
+      { ...mergePolicy, commit_message_check: '^\\[TICKET-\\d+\\] ' },
+      {
+        issueNumber: 247,
+        issueTitle: '标题未带 TICKET 前缀',
+        prNumber: 91,
+        prTitle: 'feat(api): something',
+        taskId: 'task-abc',
+        headSha: 'a'.repeat(40),
+      },
+    )
+    expect(regexMismatch.ok).toBe(false)
+  })
+
+  it('validateManagedCommitList 严格核验分支新增提交的 commit_author 与 header 规范', () => {
+    const branchPolicy: RepoCommitPolicy = {
+      commit_author: 'Keel Bot <bot@keel.test>',
+      commit_message_template: '{type}({scope}): {summary}',
+      commit_types: ['feat', 'fix'],
+      commit_scopes: ['control'],
+      commit_message_check: '^(feat|fix)\\(control\\): ',
+    }
+    const valid = validateManagedCommitList(branchPolicy, [
+      {
+        sha: '1'.repeat(40),
+        authorName: 'Keel Bot',
+        authorEmail: 'bot@keel.test',
+        subject: 'feat(control): implement rule',
+        body: '',
+      },
+    ])
+    expect(valid).toEqual({ ok: true, value: null })
+
+    const badAuthor = validateManagedCommitList(branchPolicy, [
+      {
+        sha: '2'.repeat(40),
+        authorName: 'Other User',
+        authorEmail: 'other@keel.test',
+        subject: 'feat(control): implement rule',
+        body: '',
+      },
+    ])
+    expect(badAuthor.ok).toBe(false)
+
+    const badScope = validateManagedCommitList(branchPolicy, [
+      {
+        sha: '3'.repeat(40),
+        authorName: 'Keel Bot',
+        authorEmail: 'bot@keel.test',
+        subject: 'feat(unknown): implement rule',
+        body: '',
+      },
+    ])
+    expect(badScope.ok).toBe(false)
   })
 })
