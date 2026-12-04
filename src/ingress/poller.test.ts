@@ -1275,6 +1275,7 @@ describe('managed 引擎分派', () => {
     expect(round.drives).toEqual([
       {
         externalRef: 'acme/managed#12',
+        priority: 'work',
         input: {
           issueUrl: 'https://github.com/acme/managed/issues/12',
           repoId: 'repo-m',
@@ -1446,5 +1447,192 @@ describe('managed 引擎分派', () => {
     const round = await pollOnce(h.deps)
     expect(round.stats.skipped).toBe(1)
     expect(round.stats.driven).toBe(0)
+  })
+})
+
+describe('优先级分桶与桶内防饿死调度', () => {
+  it('scanOnce 将外部等待态排在活跃推进之后、保持桶内稳定且不丢 openRefs 与去重', async () => {
+    const statuses: Record<
+      string,
+      | 'S-PR_OPEN'
+      | 'S-HUMAN_REVIEW'
+      | 'S-NEED_CLARIFICATION'
+      | 'S-NEW'
+      | 'S-RFC_READY'
+      | 'S-DEVELOPING'
+      | 'S-ABANDONED'
+      | undefined
+    > = {
+      'acme/alpha#1': 'S-PR_OPEN',
+      'acme/alpha#2': 'S-HUMAN_REVIEW',
+      'acme/alpha#3': 'S-NEED_CLARIFICATION',
+      'acme/alpha#4': undefined,
+      'acme/alpha#5': 'S-NEW',
+      'acme/alpha#6': 'S-RFC_READY',
+      'acme/alpha#7': 'S-DEVELOPING',
+      'acme/alpha#8': 'S-ABANDONED',
+    }
+    const redrive: RedriveCandidate = {
+      previousTaskId: 'prev-8',
+      externalRef: 'acme/alpha#8',
+      prUrl: 'https://github.com/acme/alpha/pull/80',
+      prNumber: 80,
+      closedAt: '2026-11-12T02:00:00Z',
+    }
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async () => issueList([1, 2, 3, 4, 5, 6, 7, 8].map((n) => listed(n))),
+      taskStatus: async (ref) => statuses[ref],
+      redriveCandidate: async (ref) => (ref === 'acme/alpha#8' ? redrive : undefined),
+      listPrOpenTasks: async () => [
+        {
+          taskId: 'task-1',
+          externalRef: 'acme/alpha#1',
+          repoId: 'repo-a',
+          remoteUrl: REPO_A.remote_url,
+        },
+        {
+          taskId: 'task-9',
+          externalRef: 'acme/alpha#9',
+          repoId: 'repo-a',
+          remoteUrl: REPO_A.remote_url,
+        },
+      ],
+    })
+
+    const scan = await scanOnce(h.deps)
+
+    expect(scan.drives.map((d) => [d.externalRef, d.priority])).toEqual([
+      ['acme/alpha#4', 'work'],
+      ['acme/alpha#5', 'work'],
+      ['acme/alpha#6', 'work'],
+      ['acme/alpha#7', 'work'],
+      ['acme/alpha#8', 'work'],
+      ['acme/alpha#1', 'wait'],
+      ['acme/alpha#2', 'wait'],
+      ['acme/alpha#3', 'wait'],
+      ['acme/alpha#9', 'wait'],
+    ])
+    // open issue #1 已入 waitDrives，listPrOpenTasks 不重复入队
+    expect(scan.drives.filter((d) => d.externalRef === 'acme/alpha#1')).toHaveLength(1)
+    expect(scan.stats.prOpen).toBe(2)
+    // openRefs 仍包含所有扫描到的 open issue，避免触发多余对账请求
+    for (const n of [1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+      expect(scan.openRefs.has(`acme/alpha#${n}`)).toBe(true)
+    }
+  })
+
+  it('runPollerForever：3 张 S-PR_OPEN 排在新 issue 前面且 concurrency=3 时，新 issue 首轮即被调度', async () => {
+    const signals = fakeSignals()
+    const slow = deferred<Result<PollIssueOutcome>>()
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async () => issueList([listed(1), listed(2), listed(3), listed(4)]),
+      taskStatus: async (ref) => (ref === 'acme/alpha#4' ? undefined : 'S-PR_OPEN'),
+      runIssue: (input) => {
+        h.runCalls.push(input)
+        return slow.promise
+      },
+    })
+
+    const running = runPollerForever(h.deps, {
+      intervalMs: 1,
+      signals: signals.source,
+      concurrency: 3,
+      sleep: async () => {
+        signals.fire('SIGTERM')
+      },
+    })
+
+    await vi.waitFor(() => expect(h.logs.some((l) => l.event === 'poll')).toBe(true))
+    expect(h.runCalls.map((c) => c.issueUrl)).toEqual([
+      'https://github.com/acme/alpha/issues/4',
+      'https://github.com/acme/alpha/issues/1',
+      'https://github.com/acme/alpha/issues/2',
+    ])
+    expect(h.logs.find((l) => l.event === 'poll')).toMatchObject({
+      scheduled: 3,
+      deferred: 1,
+      inFlight: 3,
+    })
+
+    slow.resolve(ok<PollIssueOutcome>({ created: false }))
+    await running
+  })
+
+  it('runPollerForever：4 张 S-PR_OPEN、concurrency=2 连续两轮轮转调度，全部被观察且不饿死', async () => {
+    const signals = fakeSignals()
+    const perRound: string[][] = []
+    let currentRound: string[] = []
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async () => issueList([listed(1), listed(2), listed(3), listed(4)]),
+      taskStatus: async () => 'S-PR_OPEN',
+      runIssue: async (input) => {
+        h.runCalls.push(input)
+        currentRound.push(input.issueUrl.split('/').at(-1) ?? '')
+        return ok<PollIssueOutcome>({ created: false })
+      },
+    })
+
+    let sleeps = 0
+    await runPollerForever(h.deps, {
+      intervalMs: 1,
+      signals: signals.source,
+      concurrency: 2,
+      sleep: async () => {
+        perRound.push(currentRound)
+        currentRound = []
+        sleeps += 1
+        if (sleeps === 2) signals.fire('SIGTERM')
+      },
+    })
+
+    expect(perRound).toEqual([
+      ['1', '2'],
+      ['3', '4'],
+    ])
+  })
+
+  it('runPollerForever：跨轮出现新 work 单时，即便有未调度过的 wait 单，新 work 单仍严格优先', async () => {
+    const signals = fakeSignals()
+    let scanRound = 0
+    const roundCalls: string[][] = []
+    let currentCalls: string[] = []
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async () => {
+        scanRound += 1
+        // 第 1 轮：3 张 S-PR_OPEN (#1,#2,#3)，#3 被 deferred
+        // 第 2 轮：新来 1 张待开发单 (#4) 与已有 S-PR_OPEN (#1,#2,#3)
+        return scanRound === 1
+          ? issueList([listed(1), listed(2), listed(3)])
+          : issueList([listed(1), listed(2), listed(3), listed(4)])
+      },
+      taskStatus: async (ref) => (ref === 'acme/alpha#4' ? undefined : 'S-PR_OPEN'),
+      runIssue: async (input) => {
+        currentCalls.push(input.issueUrl.split('/').at(-1) ?? '')
+        return ok<PollIssueOutcome>({ created: false })
+      },
+    })
+
+    let sleeps = 0
+    await runPollerForever(h.deps, {
+      intervalMs: 1,
+      signals: signals.source,
+      concurrency: 2,
+      sleep: async () => {
+        roundCalls.push(currentCalls)
+        currentCalls = []
+        sleeps += 1
+        if (sleeps === 2) signals.fire('SIGTERM')
+      },
+    })
+
+    // 第 1 轮调度 #1, #2（#3 未调度）；第 2 轮新到的 work 单 #4 必须排在从未调度的 #3 之前
+    expect(roundCalls).toEqual([
+      ['1', '2'],
+      ['4', '3'],
+    ])
   })
 })

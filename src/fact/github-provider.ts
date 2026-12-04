@@ -1253,10 +1253,13 @@ export class GitHubProvider
     let truncated = false
 
     for (let page = 1; page <= maxPages; page++) {
-      // URLSearchParams 负责编码 label 里的空格 / 中文 / 斜杠 —— 手拼 query 会在这里出错
+      // URLSearchParams 负责编码 label 里的空格 / 中文 / 斜杠 —— 手拼 query 会在这里出错；
+      // 按创建时间升序扫描（老单优先），避免新开 issue 把早期治理单长期压在尾部或挤出分页上限
       const query = new URLSearchParams({
         state: 'open',
         labels: trimmedLabel,
+        sort: 'created',
+        direction: 'asc',
         per_page: String(LIST_PAGE_SIZE),
         page: String(page),
       })

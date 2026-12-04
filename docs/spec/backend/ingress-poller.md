@@ -55,6 +55,9 @@ export interface PollerDeps {
   now(); log(line: Record<string, unknown>)
 }
 export function createStopToken(): StopToken          // requested / listenerCount / subscribe / request
+export type DrivePriority = 'work' | 'wait'
+export function drivePriorityForStatus(status: TaskStatus | undefined): DrivePriority
+export function orderDrivesForRound(drives: readonly DriveRequest[], lastScheduledRound: ReadonlyMap<string, number>): DriveRequest[]
 export function scanOnce(deps, opts?): Promise<{ stats: ScanStats; drives: DriveRequest[]; openRefs: ReadonlySet<string>; stopped }>
 export function createDriveScheduler(deps, opts: {
   concurrency: number; shouldStop?; onFatal?
@@ -105,8 +108,8 @@ export function cancelClosedIssue(task, issue, now): Promise<Result<CancelOutcom
 
 **`listOpenIssues`**
 
-- `GET /repos/<slug>/issues?state=open&labels=<label>&per_page=100&page=<n>`，
-  一并过滤 `pull_request !== undefined`。
+- `GET /repos/<slug>/issues?state=open&labels=<label>&sort=created&direction=asc&per_page=100&page=<n>`，
+  按创建时间升序扫描（老单优先，避免新开 issue 把早期单长期压在队尾或挤出分页上限），一并过滤 `pull_request !== undefined`。
 - 不足 100 条即停；最多 `maxPages`（默认 10）页；触顶且末页仍满 → `truncated: true`。
 - 跨页按 `number` 去重；label 用 `URLSearchParams` 编码，不手拼 query。
 - **空 label 直接拒绝**：GitHub 在 `labels=` 为空时会列出全部 open issue，等于跨过闸门。
@@ -115,6 +118,8 @@ export function cancelClosedIssue(task, issue, now): Promise<Result<CancelOutcom
 
 - `runPollerForever` 每轮只 `scanOnce` + 调度，**不 await 驱动完成**；下一轮按
   `--interval` 照常开始。一个顶满墙钟的 `develop` 不再让同轮其余 issue 与后续轮次等待。
+- `scanOnce` 返回的 `drives` 按双桶优先级排序：活跃推进（`work`：无 task、`S-NEW`、`S-RFC_READY`、各阶段态、重驱动与 managed 新建）严格优先于外部等待关口态（`wait`：`S-PR_OPEN`、`S-HUMAN_REVIEW`、`S-NEED_CLARIFICATION`），防止只读观察在同步分发循环里抢占并发槽位、饿死待开发单。
+- `runPollerForever` 在同优先级桶内按进程内易失的 `lastScheduledRound` 轮转（从未调度或最久未调度的 `externalRef` 优先，仅在真正 `scheduled` 时更新，每轮剪枝已离开 `drives` 的 ref；进程重启归零，不构成第二份待办状态），避免等待态数量 ≥ 并发上限时固定头部相互饿死。
 - 并发上限 `--concurrency`（缺省 `DEFAULT_DRIVE_CONCURRENCY = 3`，等于 N4
   `DEFAULT_MAX_RUNNING_RUNS`）。`inFlight.size >= concurrency` 时返回
   `at_capacity`，本轮记为 `deferred`，**不排队**：下一轮重新扫描时再试。
@@ -263,6 +268,7 @@ export function cancelClosedIssue(task, issue, now): Promise<Result<CancelOutcom
   SIGTERM 后不再调度新 issue、在途驱动结束后才退出；失败隔离；fatal 在收尾后抛出
   （含 `throw undefined`：仍以抛出结束，不打 `poller stopped`）
 - `StopToken.listenerCount` 不随轮次增长（50 轮后为 0）；信号叫醒后清空
+- 优先级分桶与桶内防饿死调度：`scanOnce` 将 `S-PR_OPEN` / `S-HUMAN_REVIEW` / `S-NEED_CLARIFICATION` 排在活跃推进之后；`runPollerForever` 在等待态占满前置列表时优先调度新/活跃单，同桶 `wait` 单跨轮轮转观察且新 `work` 单始终优于从未调度的 `wait` 单
 
 `src/cli/poller.test.ts`：
 
@@ -287,7 +293,7 @@ export function cancelClosedIssue(task, issue, now): Promise<Result<CancelOutcom
 
 `src/fact/github-provider.test.ts`：
 
-- PR 过滤、两页拼接、触顶 `truncated`、label 编码（空格 / 斜杠 / 中文）
+- PR 过滤、两页拼接、触顶 `truncated`、label 编码（空格 / 斜杠 / 中文）、`sort=created&direction=asc` 老单优先
 - 空 label 不发请求
 - `getIssue` 原样带出 `closed_at`（缺失为 `null`）
 

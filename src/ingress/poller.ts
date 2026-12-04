@@ -166,10 +166,50 @@ export interface PollRoundResult {
   readonly stopped: boolean
 }
 
+/**
+ * 驱动优先级：活跃工作推进（新建 / 阶段态 / S-NEW / S-RFC_READY / 重驱动）优先于
+ * 外部等待关口态（S-PR_OPEN / S-HUMAN_REVIEW / S-NEED_CLARIFICATION），避免只读观察
+ * 在同步分发循环里抢占并发槽位、饿死待开发单。
+ */
+export type DrivePriority = 'work' | 'wait'
+
+const WAIT_STATUSES: ReadonlySet<TaskStatus> = new Set<TaskStatus>([
+  'S-PR_OPEN',
+  'S-HUMAN_REVIEW',
+  'S-NEED_CLARIFICATION',
+])
+
+export function drivePriorityForStatus(status: TaskStatus | undefined): DrivePriority {
+  return status !== undefined && WAIT_STATUSES.has(status) ? 'wait' : 'work'
+}
+
+/**
+ * 按优先级与最近调度轮次排序本轮待驱动列表（稳定排序）：
+ *   1. 'work' 严格优先于 'wait'；
+ *   2. 同优先级内，从未调度或最久未调度的 ref 优先，防止 >= concurrency 个等待态
+ *      （如多张 S-PR_OPEN）或反复快失败的单永久饿死同桶后续任务；
+ *   3. 其余保持扫描原顺序（老单优先）。
+ */
+export function orderDrivesForRound(
+  drives: readonly DriveRequest[],
+  lastScheduledRound: ReadonlyMap<string, number>,
+): DriveRequest[] {
+  return [...drives].sort((a, b) => {
+    const pa = (a.priority ?? 'work') === 'work' ? 0 : 1
+    const pb = (b.priority ?? 'work') === 'work' ? 0 : 1
+    if (pa !== pb) return pa - pb
+    const ra = lastScheduledRound.get(a.externalRef) ?? 0
+    const rb = lastScheduledRound.get(b.externalRef) ?? 0
+    return ra - rb
+  })
+}
+
 /** 一次待驱动：`externalRef` 是调度器的去重键 */
 export interface DriveRequest {
   readonly externalRef: string
   readonly input: PollIssueInput
+  /** 调度优先级；省略按 'work' 处理，保持既有构造方兼容 */
+  readonly priority?: DrivePriority
 }
 
 export interface ScanRoundResult {
@@ -213,7 +253,8 @@ export async function scanOnce(
     errors: 0,
     truncated: false,
   }
-  const drives: DriveRequest[] = []
+  const workDrives: DriveRequest[] = []
+  const waitDrives: DriveRequest[] = []
   let stopped = false
 
   if (!shouldStop()) await deps.maintain?.()
@@ -318,6 +359,7 @@ export async function scanOnce(
       if (claimed.has(externalRef)) continue
       claimed.add(externalRef)
 
+      let status: TaskStatus | undefined
       let redrive: RedriveCandidate | undefined
       let managedRedrive: ManagedRedriveCandidate | undefined
       let isNewTask: boolean
@@ -338,7 +380,7 @@ export async function scanOnce(
         isNewTask = true
       } else {
         // 终态 task 跳过；没有 task 或非终态都要驱动（PRD R5）。
-        const status = await deps.taskStatus(externalRef)
+        status = await deps.taskStatus(externalRef)
         if (status !== undefined && isTerminal(status)) {
           if (status === 'S-ABANDONED' && deps.redriveCandidate !== undefined) {
             redrive = await deps.redriveCandidate(externalRef)
@@ -370,8 +412,13 @@ export async function scanOnce(
         continue
       }
 
-      drives.push({
+      const priority: DrivePriority =
+        managedConfig !== undefined || redrive !== undefined
+          ? 'work'
+          : drivePriorityForStatus(status)
+      const driveReq: DriveRequest = {
         externalRef,
+        priority,
         input: {
           issueUrl: issueUrlFor(parsed.value, issue.number),
           repoId: repo.id,
@@ -390,7 +437,12 @@ export async function scanOnce(
                 },
               }),
         },
-      })
+      }
+      if (priority === 'wait') {
+        waitDrives.push(driveReq)
+      } else {
+        workDrives.push(driveReq)
+      }
     }
 
     if (stopped) break
@@ -422,8 +474,9 @@ export async function scanOnce(
         continue
       }
 
-      drives.push({
+      waitDrives.push({
         externalRef: task.externalRef,
+        priority: 'wait',
         input: {
           issueUrl: issueUrlFor(parsed.value, issueNumber),
           repoId: task.repoId,
@@ -434,7 +487,7 @@ export async function scanOnce(
     }
   }
 
-  return { stats, drives, openRefs: claimed, stopped }
+  return { stats, drives: [...workDrives, ...waitDrives], openRefs: claimed, stopped }
 }
 
 /**
@@ -734,10 +787,16 @@ export async function runPollerForever(
     onFatal: onSignal,
   })
 
+  // 进程内易失的调度公平性提示（重启归零，不保存任何待办状态，仍遵守不引入第二份待办状态的边界）：
+  // 记录每个 ref 最近一次真正拿到槽位并启动驱动的轮次，用于同优先级桶内轮转。
+  let round = 0
+  const lastScheduledRound = new Map<string, number>()
+
   signals.on('SIGTERM', onSignal)
   signals.on('SIGINT', onSignal)
   try {
     while (!stop.requested) {
+      round += 1
       const scan = await scanOnce(deps, { shouldStop: () => stop.requested })
       // 对账先于调度：已关闭 issue 的任务不该在本轮再被当作在办工作
       const reconcile: ReconcileStats = stop.requested
@@ -749,11 +808,13 @@ export async function runPollerForever(
       let scheduled = 0
       let deferred = 0
       let skipped = scan.stats.skipped
-      for (const req of scan.drives) {
+      const orderedDrives = orderDrivesForRound(scan.drives, lastScheduledRound)
+      for (const req of orderedDrives) {
         if (stop.requested) break
         switch (scheduler.schedule(req)) {
           case 'scheduled':
             scheduled += 1
+            lastScheduledRound.set(req.externalRef, round)
             break
           case 'at_capacity':
             deferred += 1
@@ -762,6 +823,12 @@ export async function runPollerForever(
             // in_flight（跨轮去重）/ stopped：本轮没有产生新驱动
             skipped += 1
         }
+      }
+
+      // 及时剪枝已离开本轮 drives 的 ref，防止 7×24 常驻下内存单调增长
+      const activeRefs = new Set(scan.drives.map((req) => req.externalRef))
+      for (const ref of lastScheduledRound.keys()) {
+        if (!activeRefs.has(ref)) lastScheduledRound.delete(ref)
       }
 
       deps.log({
