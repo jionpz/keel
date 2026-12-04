@@ -2,7 +2,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { App } from './App.js'
+import { CenterTimeline } from './components/CenterTimeline.js'
 import { CommandPalette } from './components/CommandPalette.js'
+import { WorkflowView } from './components/WorkflowView.js'
 import type {
   TicketDetailResponse,
   TicketStageRecord,
@@ -26,6 +28,7 @@ import {
 } from './utils/overviewStats.js'
 import { antdTagColor, humanStatusLabel, statusToneOf } from './utils/statusText.js'
 import { describeTimelineEvent, mergeAttemptStarts } from './utils/timelineFacts.js'
+import { parseWorkflowRequest, workflowDisplayTitle } from './utils/workflowRequest.js'
 import {
   completionTargetLabel,
   dependencyLabels,
@@ -3574,5 +3577,376 @@ describe('UX 简化与状态一致性补充用例', () => {
     })
 
     metaTag.remove()
+  })
+})
+
+describe('workflowRequest 标题拆解与 GFM Markdown 渲染', () => {
+  const sampleGithubRequest = [
+    'GitHub issue jionpz/keel#264：修复控制台 Issue 标题与 Markdown 渲染',
+    '',
+    '## 背景',
+    '',
+    '当前列表与详情页存在 **两处问题**：',
+    '',
+    '- 标题过长且重复正文',
+    '- [x] 已定位 `managed-ingress` 拼接格式',
+    '',
+    '> 引用说明：保持事实平面只读',
+    '',
+    '```ts',
+    'const ok = true',
+    '```',
+    '',
+    '| 列A | 列B |',
+    '| --- | --- |',
+    '| v1 | v2 |',
+    '',
+    '![架构图](https://example.com/diagram.png)',
+    '',
+    '[危险链接](javascript:alert(1)) [安全文档](https://example.com/docs)',
+    '',
+    '## 受信任维护者补充说明',
+    '- @jionpz (#comment-99): 请补充回归测试',
+    '',
+    '来源：https://github.com/jionpz/keel/issues/264',
+  ].join('\n')
+
+  it('parseWorkflowRequest 正确拆分 GitHub issue、多行 Markdown 与单行文本', () => {
+    const parsedGh = parseWorkflowRequest(sampleGithubRequest)
+    expect(parsedGh.title).toBe('修复控制台 Issue 标题与 Markdown 渲染')
+    expect(parsedGh.sourceUrl).toBe('https://github.com/jionpz/keel/issues/264')
+    expect(parsedGh.body).toContain('## 背景')
+    expect(parsedGh.body).toContain('## 受信任维护者补充说明')
+    expect(parsedGh.body).not.toContain('GitHub issue jionpz/keel#264')
+    expect(parsedGh.body).not.toContain('来源：https://github.com/jionpz/keel/issues/264')
+
+    const emptyBodyGh = parseWorkflowRequest(
+      'GitHub issue jionpz/keel#265：仅标题需求\n\n来源：https://github.com/jionpz/keel/issues/265',
+    )
+    expect(emptyBodyGh).toEqual({
+      title: '仅标题需求',
+      body: null,
+      sourceUrl: 'https://github.com/jionpz/keel/issues/265',
+    })
+
+    const multiLineMd = parseWorkflowRequest('# 支持多仓配置\n\n第一段说明\n- 要点 A')
+    expect(multiLineMd).toEqual({
+      title: '支持多仓配置',
+      body: '第一段说明\n- 要点 A',
+      sourceUrl: null,
+    })
+
+    const shortSingle = parseWorkflowRequest('修复登录跳转错误')
+    expect(shortSingle).toEqual({
+      title: '修复登录跳转错误',
+      body: null,
+      sourceUrl: null,
+    })
+
+    const longSingle = parseWorkflowRequest(
+      '在控制台工作台支持按仓库与工单编号快速过滤任务。同时保留当前筛选条件，并在页面刷新、切换项目或重新登录后自动恢复默认视图状态。',
+    )
+    expect(longSingle.title).toBe('在控制台工作台支持按仓库与工单编号快速过滤任务。')
+    expect(longSingle.title.length).toBeLessThanOrEqual(72)
+    expect(longSingle.body).toContain('自动恢复默认视图状态')
+
+    const veryLongNoPunct =
+      '实现一个支持多仓库自动调度并保留阶段上下文和审批历史记录以及分支基线校验与增量更新能力的托管工作流后台服务模块并支持高可用集群多实例部署与故障自动切换恢复'
+    const parsedLongNoPunct = parseWorkflowRequest(veryLongNoPunct)
+    expect(Array.from(parsedLongNoPunct.title).length).toBe(61)
+    expect(parsedLongNoPunct.title.endsWith('…')).toBe(true)
+    expect(parsedLongNoPunct.body).toBe(veryLongNoPunct)
+  })
+
+  it('workItems、workflowShortTitle 与 workflowOptionLabel 去除 GitHub 前缀与正文', () => {
+    const wf: WorkflowRecord = {
+      id: 'wf-264',
+      repo: 'https://github.com/jionpz/keel.git',
+      external_issue: 'jionpz/keel#264',
+      status: 'ROUTING',
+      request: sampleGithubRequest,
+      updated_at: '2026-12-04T10:00:00Z',
+    }
+    const items = workItems([wf])
+    expect(items[0]?.title).toBe('修复控制台 Issue 标题与 Markdown 渲染')
+    expect(items[0]?.shortRef).toBe('#264')
+    expect(workflowDisplayTitle(sampleGithubRequest)).toBe('修复控制台 Issue 标题与 Markdown 渲染')
+    expect(workflowShortTitle(sampleGithubRequest, 12)).toBe('修复控制台 Issue…')
+    const optionLabel = workflowOptionLabel(wf)
+    expect(optionLabel).toContain('#264')
+    expect(optionLabel).toContain('修复控制台 Issue')
+    expect(optionLabel).not.toContain('GitHub issue jionpz/keel')
+    expect(optionLabel).not.toContain('## 背景')
+  })
+
+  it('buildWorkflowFallbackViewModel 与 buildTicketViewModel 正确分离标题、正文与来源链接', () => {
+    const wfVm = buildWorkflowFallbackViewModel({
+      projection: 'jstack-managed-v1',
+      workflow: {
+        id: 'wf-264',
+        external_issue: 'jionpz/keel#264',
+        status: 'ROUTING',
+        request: sampleGithubRequest,
+        baseline_commit: '78a65b8a7f7a',
+      },
+      graph: null,
+      nodes: [],
+      evidence: [],
+    })
+    expect(wfVm.title).toBe('#264 修复控制台 Issue 标题与 Markdown 渲染')
+    expect(wfVm.sourceUrl).toBe('https://github.com/jionpz/keel/issues/264')
+    expect(wfVm.objectiveMarkdown).toContain('## 背景')
+    expect(wfVm.objectiveMarkdown).not.toContain('GitHub issue jionpz/keel#264')
+    expect(wfVm.inspector.summaryText).not.toContain('## 背景')
+
+    const ticketWithAcceptance = buildTicketViewModel({
+      projection: 'jstack-managed-v1',
+      ticket: {
+        id: 't-264',
+        repo_id: 'r1',
+        package_digest: 'a'.repeat(64),
+        ticket_id: 'keel-264',
+        ticket_title: '修复标题与 Markdown 渲染',
+        baseline_commit: '78a65b8',
+        worktree_path: '/tmp/wt-264',
+        current_stage: 'execute',
+        status: 'RUNNING',
+        completion_target: 'pr_ready',
+        attempts: 1,
+        max_attempts: 5,
+        rework_count: 0,
+        pending_decision_id: null,
+        pending_decision_revision: null,
+        last_error: null,
+        handoff: null,
+        created_at: '2026-12-04T10:00:00Z',
+        updated_at: '2026-12-04T10:05:00Z',
+        repo: 'https://github.com/jionpz/keel.git',
+        repo_provider: 'github',
+      },
+      node: {
+        node_key: 'fix-md',
+        external_issue: 'jionpz/keel#264',
+        acceptance: ['标题仅显示一行', '正文按 GFM 渲染'],
+        workflow_request: sampleGithubRequest,
+      },
+      siblings: [],
+      stages: [],
+      events: [],
+      decisions: [],
+      proposals: [],
+      resolutions: [],
+      actions: [],
+      checkTargets: [],
+      evidence: [],
+    })
+    expect(ticketWithAcceptance.title).toBe('#264 修复标题与 Markdown 渲染')
+    expect(ticketWithAcceptance.objectiveMarkdown).toBe('- 标题仅显示一行\n- 正文按 GFM 渲染')
+    expect(ticketWithAcceptance.issueBodyMarkdown).toContain('## 背景')
+    expect(ticketWithAcceptance.sourceUrl).toBe('https://github.com/jionpz/keel/issues/264')
+
+    const ticketWithoutAcceptance = buildTicketViewModel({
+      projection: 'jstack-managed-v1',
+      ticket: {
+        id: 't-264b',
+        repo_id: 'r1',
+        package_digest: 'a'.repeat(64),
+        ticket_id: 'keel-264',
+        ticket_title: '修复标题与 Markdown 渲染',
+        baseline_commit: '78a65b8',
+        worktree_path: '/tmp/wt-264',
+        current_stage: 'execute',
+        status: 'RUNNING',
+        completion_target: 'pr_ready',
+        attempts: 1,
+        max_attempts: 5,
+        rework_count: 0,
+        pending_decision_id: null,
+        pending_decision_revision: null,
+        last_error: null,
+        handoff: null,
+        created_at: '2026-12-04T10:00:00Z',
+        updated_at: '2026-12-04T10:05:00Z',
+        repo: 'https://github.com/jionpz/keel.git',
+        repo_provider: 'github',
+      },
+      node: {
+        node_key: 'fix-md',
+        external_issue: 'jionpz/keel#264',
+        workflow_request: sampleGithubRequest,
+      },
+      siblings: [],
+      stages: [],
+      events: [],
+      decisions: [],
+      proposals: [],
+      resolutions: [],
+      actions: [],
+      checkTargets: [],
+      evidence: [],
+    })
+    expect(ticketWithoutAcceptance.objectiveMarkdown).toContain('## 背景')
+    expect(ticketWithoutAcceptance.issueBodyMarkdown).toBeNull()
+  })
+
+  it('CenterTimeline 标题精简且按标准 GFM Markdown 渲染正文并拦截不安全链接/外链图片', () => {
+    const model = buildWorkflowFallbackViewModel({
+      projection: 'jstack-managed-v1',
+      workflow: {
+        id: 'wf-render-264',
+        external_issue: 'jionpz/keel#264',
+        status: 'ROUTING',
+        request: sampleGithubRequest,
+        baseline_commit: '78a65b8a7f7a',
+      },
+      graph: null,
+      nodes: [],
+      evidence: [],
+    })
+
+    const { container } = render(<CenterTimeline model={model} />)
+    const heading = container.querySelector('h1.keel-center-title')
+    expect(heading?.textContent).toBe('#264 修复控制台 Issue 标题与 Markdown 渲染')
+
+    const sourceLink = container.querySelector('a.keel-issue-source-link')
+    expect(sourceLink?.getAttribute('href')).toBe('https://github.com/jionpz/keel/issues/264')
+    expect(sourceLink?.getAttribute('target')).toBe('_blank')
+
+    const mdRoot = container.querySelector('.keel-objective-card .keel-markdown')
+    expect(mdRoot).toBeTruthy()
+    expect(mdRoot?.querySelector('h2')?.textContent).toBe('背景')
+    expect(mdRoot?.querySelector('strong')?.textContent).toBe('两处问题')
+    expect(mdRoot?.querySelectorAll('ul > li').length).toBeGreaterThanOrEqual(2)
+    expect(mdRoot?.querySelector('input[type="checkbox"]')).toBeTruthy()
+    expect(mdRoot?.querySelector('blockquote')?.textContent).toContain('引用说明')
+    expect(mdRoot?.querySelector('pre > code')?.textContent).toContain('const ok = true')
+    expect(mdRoot?.querySelector('table th')?.textContent).toBe('列A')
+
+    const safeDocLink = Array.from(mdRoot?.querySelectorAll('a') ?? []).find(
+      (a) => a.textContent === '安全文档',
+    )
+    expect(safeDocLink?.getAttribute('href')).toBe('https://example.com/docs')
+    expect(safeDocLink?.getAttribute('target')).toBe('_blank')
+    expect(safeDocLink?.getAttribute('rel')).toBe('noopener noreferrer')
+
+    // javascript: 协议不得渲染为 <a>
+    expect(mdRoot?.querySelector('a[href^="javascript:"]')).toBeNull()
+    expect(mdRoot?.textContent).toContain('危险链接')
+
+    // 外链图片转为安全外链，不渲染被 CSP 拦截的 <img>
+    expect(mdRoot?.querySelector('img')).toBeNull()
+    const imgLink = mdRoot?.querySelector('a.keel-md-img-link')
+    expect(imgLink?.getAttribute('href')).toBe('https://example.com/diagram.png')
+    expect(imgLink?.textContent).toBe('[图片：架构图]')
+
+    // 收起 / 展开按钮可切换 aria-expanded
+    const toggleBtn = container.querySelector('button.keel-objective-toggle')
+    expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true')
+    if (!toggleBtn) throw new Error('缺少收起/展开按钮')
+    fireEvent.click(toggleBtn)
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(toggleBtn)
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('MarkdownContent 仅放行安全位图 data URI 图片，拦截 data:image/svg+xml', () => {
+    const req = [
+      'GitHub issue jionpz/keel#266：验证 data URI 图片安全边界',
+      '',
+      '![安全位图](data:image/png;base64,iVBORw0KGgo=)',
+      '![危险矢量图](data:image/svg+xml;base64,PHN2Zy8+)',
+    ].join('\n')
+    const model = buildWorkflowFallbackViewModel({
+      projection: 'jstack-managed-v1',
+      workflow: {
+        id: 'wf-data-img',
+        external_issue: 'jionpz/keel#266',
+        status: 'ROUTING',
+        request: req,
+      },
+      graph: null,
+      nodes: [],
+      evidence: [],
+    })
+    const { container } = render(<CenterTimeline model={model} />)
+    const imgs = container.querySelectorAll('.keel-markdown img')
+    expect(imgs).toHaveLength(1)
+    expect(imgs[0]?.getAttribute('src')).toBe('data:image/png;base64,iVBORw0KGgo=')
+    expect(container.textContent).toContain('[图片：危险矢量图]')
+  })
+
+  it('WorkflowView 展示精简工作流标题、查看原 Issue 外链及可折叠 Markdown 正文', () => {
+    const wf: WorkflowRecord = {
+      id: 'wf-view-264',
+      external_issue: 'jionpz/keel#264',
+      status: 'ROUTING',
+      request: sampleGithubRequest,
+      baseline_commit: '78a65b8a7f7a',
+      completion_target: 'pr_ready',
+      updated_at: '2026-12-04T10:00:00Z',
+    }
+    const { container } = render(
+      <WorkflowView
+        workflows={[wf]}
+        selectedWorkflowId={wf.id}
+        detail={{
+          projection: 'jstack-managed-v1',
+          workflow: wf,
+          graph: { version: 1, status: 'COMMITTED' },
+          nodes: [],
+          evidence: [],
+        }}
+        meta={null}
+        error=""
+        onSelectWorkflow={() => {}}
+        onOpenTicket={() => {}}
+      />,
+    )
+    expect(container.textContent).toContain('工作流 #264')
+    expect(container.textContent).toContain('修复控制台 Issue 标题与 Markdown 渲染')
+    const sourceLink = container.querySelector('a.keel-issue-source-link')
+    expect(sourceLink?.getAttribute('href')).toBe('https://github.com/jionpz/keel/issues/264')
+
+    const disclosureBtn = screen.getByRole('button', { name: /查看 Issue \/ 需求内容/ })
+    expect(disclosureBtn).toBeTruthy()
+    fireEvent.click(disclosureBtn)
+    expect(container.querySelector('.keel-markdown h2')?.textContent).toBe('背景')
+  })
+
+  it('CommandPalette 可按正文关键字检索工作流，但结果行仅展示精简标题', () => {
+    const wf: WorkflowRecord = {
+      id: 'wf-cmd-264',
+      repo: 'https://github.com/jionpz/keel.git',
+      external_issue: 'jionpz/keel#264',
+      status: 'ROUTING',
+      request: sampleGithubRequest,
+      updated_at: '2026-12-04T10:00:00Z',
+    }
+    render(
+      <CommandPalette
+        open
+        onClose={() => {}}
+        items={[]}
+        projects={[]}
+        workflows={[wf]}
+        meta={null}
+        isDark={false}
+        onSelectItem={() => {}}
+        onSelectProject={() => {}}
+        onSelectWorkflow={() => {}}
+        onChangeViewMode={() => {}}
+        onToggleTheme={() => {}}
+        onManualRefresh={() => {}}
+      />,
+    )
+
+    const input = screen.getByRole('combobox')
+    fireEvent.change(input, { target: { value: '两处问题' } })
+
+    const option = screen.getByRole('option')
+    expect(option.textContent).toContain('#264')
+    expect(option.textContent).toContain('修复控制台 Issue 标题与 Markdown 渲染')
+    expect(option.textContent).not.toContain('GitHub issue jionpz/keel')
+    expect(option.textContent).not.toContain('## 背景')
   })
 })

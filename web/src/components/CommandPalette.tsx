@@ -12,6 +12,7 @@ import { type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from 
 import type { ConsoleMeta, ProjectGroup, ViewMode, WorkflowRecord, WorkItem } from '../types.js'
 import { extractIssueRefNumber, shortId, shortRepo } from '../utils/format.js'
 import { antdTagColor, humanStatusLabel, statusToneOf } from '../utils/statusText.js'
+import { workflowDisplayTitle } from '../utils/workflowRequest.js'
 import { groupWorkItems, recordNeedsHuman, statusDisplayLabel } from '../utils/workItems.js'
 
 interface CommandPaletteProps {
@@ -419,6 +420,8 @@ export function CommandPalette({
               const entry = commandById.get(cmdId)
               const isSelected = activeCommand?.id === cmdId
               const wfTone = statusToneOf(w.status)
+              const wfRef = extractIssueRefNumber(w.external_issue)
+              const wfTitle = workflowDisplayTitle(w.request, shortId(w.id))
               return (
                 <button
                   key={w.id}
@@ -437,7 +440,8 @@ export function CommandPalette({
                 >
                   <span className="keel-issue-text">
                     <BranchesOutlined style={{ marginRight: 6 }} />
-                    {w.request || shortId(w.id)}
+                    {wfRef ? <strong style={{ marginRight: 6 }}>{wfRef}</strong> : null}
+                    {wfTitle}
                   </span>
                   <Tag color={antdTagColor(wfTone)} style={{ margin: 0 }}>
                     {humanStatusLabel(w.status, meta)}

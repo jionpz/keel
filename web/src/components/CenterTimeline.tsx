@@ -3,6 +3,7 @@ import {
   CloseCircleFilled,
   CompassOutlined,
   DownOutlined,
+  ExportOutlined,
   PauseCircleOutlined,
 } from '@ant-design/icons'
 import { Empty, Segmented, Tag } from 'antd'
@@ -17,6 +18,8 @@ import {
   type TimelineStageTone,
 } from '../utils/timelineGroups.js'
 import { usePrefersReducedMotion } from '../utils/uiHelpers.js'
+import { Disclosure } from './Disclosure.js'
+import { MarkdownContent } from './MarkdownContent.js'
 import { SmoothCollapse } from './SmoothCollapse.js'
 import { ActorIcon, TimelineEventCard } from './TimelineEventCard.js'
 
@@ -160,6 +163,12 @@ export function CenterTimeline({
   const [mode, setMode] = useState<TimelineMode>('stages')
   const [showProgress, setShowProgress] = useState(false)
   const [expandedStages, setExpandedStages] = useState<ReadonlySet<string>>(new Set())
+  const [objectiveOpen, setObjectiveOpen] = useState(true)
+  const [prevObjective, setPrevObjective] = useState(model.objectiveMarkdown)
+  if (prevObjective !== model.objectiveMarkdown) {
+    setPrevObjective(model.objectiveMarkdown)
+    setObjectiveOpen(true)
+  }
   const [highlightedEventId, setHighlightedEventId] = useState<string | null>(null)
   const [highlightedStageKey, setHighlightedStageKey] = useState<string | null>(null)
   const reducedMotion = usePrefersReducedMotion()
@@ -285,7 +294,22 @@ export function CenterTimeline({
       <div className="keel-center-header">
         <div>
           <h1 className="keel-center-title">{model.title}</h1>
-          <div className="keel-center-subtitle">{model.subtitle}</div>
+          <div className="keel-center-subtitle">
+            <span>{model.subtitle}</span>
+            {model.sourceUrl ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <a
+                  href={model.sourceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="keel-issue-source-link"
+                >
+                  查看原 Issue <ExportOutlined />
+                </a>
+              </>
+            ) : null}
+          </div>
           <div className="keel-center-statusline">
             {[model.phaseLabel, model.attemptLabel, model.reworkLabel, model.modeLabel]
               .filter((text): text is string => Boolean(text))
@@ -349,10 +373,38 @@ export function CenterTimeline({
         })}
       </section>
 
-      <div className="keel-objective-line">
-        <CompassOutlined style={{ color: 'var(--keel-ink-3)', flex: '0 0 auto' }} />
-        <span>{model.objectiveText}</span>
-      </div>
+      {model.objectiveMarkdown ? (
+        <section
+          className="keel-objective-card"
+          aria-label={model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}
+        >
+          <div className="keel-objective-card-head">
+            <CompassOutlined style={{ color: 'var(--keel-ink-3)', flex: '0 0 auto' }} />
+            <span>{model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}</span>
+            <button
+              type="button"
+              className="keel-objective-toggle"
+              aria-expanded={objectiveOpen}
+              onClick={() => setObjectiveOpen((prev) => !prev)}
+            >
+              {objectiveOpen ? '收起' : '展开'}
+            </button>
+          </div>
+          <SmoothCollapse open={objectiveOpen}>
+            <MarkdownContent content={model.objectiveMarkdown} />
+            {model.issueBodyMarkdown ? (
+              <Disclosure className="keel-issue-body-disclosure" summary="查看原 Issue 内容">
+                <MarkdownContent content={model.issueBodyMarkdown} />
+              </Disclosure>
+            ) : null}
+          </SmoothCollapse>
+        </section>
+      ) : (
+        <div className="keel-objective-line">
+          <CompassOutlined style={{ color: 'var(--keel-ink-3)', flex: '0 0 auto' }} />
+          <span>{model.objectiveText}</span>
+        </div>
+      )}
 
       <div className="keel-timeline-head">
         <h3>团队动态</h3>

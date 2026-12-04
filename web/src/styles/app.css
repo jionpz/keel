@@ -853,8 +853,25 @@ body {
 
 .keel-center-subtitle {
   margin-top: 3px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   color: var(--keel-ink-3);
+}
+
+.keel-issue-source-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--keel-emerald);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.keel-issue-source-link:hover {
+  text-decoration: underline;
 }
 
 .keel-center-statusline {
@@ -1057,6 +1074,228 @@ body {
   padding-bottom: 18px;
   border-bottom: 1px solid var(--keel-border-soft);
   margin-bottom: 18px;
+}
+
+.keel-objective-card {
+  margin-bottom: 18px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--keel-border-soft);
+  background: var(--keel-surface-subtle);
+}
+
+.keel-objective-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--keel-ink-3);
+}
+
+.keel-objective-toggle {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--keel-ink-3);
+  cursor: pointer;
+}
+
+.keel-objective-toggle:hover {
+  background: var(--keel-surface);
+  color: var(--keel-ink);
+}
+
+.keel-issue-body-disclosure {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--keel-border);
+}
+
+.keel-markdown {
+  color: var(--keel-ink);
+  font-size: 13.5px;
+  line-height: 1.65;
+  word-break: break-word;
+}
+
+.keel-markdown > :first-child {
+  margin-top: 0;
+}
+
+.keel-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.keel-markdown h1,
+.keel-markdown h2,
+.keel-markdown h3,
+.keel-markdown h4,
+.keel-markdown h5,
+.keel-markdown h6 {
+  margin: 14px 0 6px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--keel-ink);
+}
+
+.keel-markdown h1 {
+  font-size: 16px;
+}
+
+.keel-markdown h2 {
+  font-size: 15px;
+}
+
+.keel-markdown h3 {
+  font-size: 14px;
+}
+
+.keel-markdown h4 {
+  font-size: 13.5px;
+}
+
+.keel-markdown h5,
+.keel-markdown h6 {
+  font-size: 12.5px;
+  color: var(--keel-ink-2);
+}
+
+.keel-markdown p {
+  margin: 0 0 8px;
+}
+
+.keel-markdown ul,
+.keel-markdown ol {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+
+.keel-markdown li {
+  margin: 3px 0;
+}
+
+.keel-markdown li > p {
+  margin-bottom: 4px;
+}
+
+.keel-markdown .contains-task-list {
+  list-style: none;
+  padding-left: 20px;
+}
+
+.keel-markdown .task-list-item {
+  list-style: none;
+}
+
+.keel-markdown del {
+  color: var(--keel-ink-3);
+}
+
+.keel-md-checkbox {
+  margin: 0 6px 0 -16px;
+  vertical-align: middle;
+  accent-color: var(--keel-emerald);
+}
+
+.keel-markdown blockquote {
+  margin: 8px 0;
+  padding: 4px 12px;
+  border-left: 3px solid var(--keel-emerald);
+  color: var(--keel-ink-2);
+  background: var(--keel-surface);
+  border-radius: 0 6px 6px 0;
+}
+
+.keel-markdown code {
+  font-family: var(--keel-mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--keel-surface);
+  border: 1px solid var(--keel-border-soft);
+}
+
+.keel-markdown pre {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--keel-surface);
+  border: 1px solid var(--keel-border);
+  overflow-x: auto;
+  line-height: 1.5;
+}
+
+.keel-markdown pre code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 12px;
+}
+
+.keel-md-table-wrap {
+  margin: 8px 0;
+  overflow-x: auto;
+  border: 1px solid var(--keel-border);
+  border-radius: 8px;
+  background: var(--keel-surface);
+}
+
+.keel-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.keel-markdown th,
+.keel-markdown td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--keel-border-soft);
+  text-align: left;
+}
+
+.keel-markdown tr:last-child td {
+  border-bottom: 0;
+}
+
+.keel-markdown th {
+  font-weight: 600;
+  background: var(--keel-surface-subtle);
+}
+
+.keel-markdown hr {
+  border: 0;
+  border-top: 1px solid var(--keel-border);
+  margin: 10px 0;
+}
+
+.keel-markdown a {
+  color: var(--keel-emerald);
+  text-decoration: none;
+}
+
+.keel-markdown a:hover {
+  text-decoration: underline;
+}
+
+.keel-md-img-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--keel-border);
+  background: var(--keel-surface);
+  font-size: 12px;
+}
+
+.keel-markdown img {
+  max-width: 100%;
+  border-radius: 6px;
 }
 
 /* ─── Center Team Timeline ─── */

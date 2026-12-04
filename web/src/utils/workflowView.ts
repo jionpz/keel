@@ -2,6 +2,7 @@ import type { WorkflowNodeSummary, WorkflowRecord } from '../types.js'
 import { extractIssueRefNumber, fmtListTime, shortId } from './format.js'
 import { receiptFromEvidence, type StageReceipt } from './stageReceipt.js'
 import { humanStatusLabel } from './statusText.js'
+import { workflowDisplayTitle } from './workflowRequest.js'
 
 const STAGE_LABELS: Readonly<Record<string, string>> = {
   plan: '计划',
@@ -28,7 +29,7 @@ export function workflowIssueRef(workflow: WorkflowRecord): string {
 }
 
 export function workflowShortTitle(request: string | null | undefined, max = 18): string {
-  const text = (request ?? '未命名工作流').replace(/\s+/g, ' ').trim()
+  const text = workflowDisplayTitle(request, '未命名工作流').replace(/\s+/g, ' ').trim()
   return text.length > max ? `${text.slice(0, max - 1)}…` : text
 }
 
