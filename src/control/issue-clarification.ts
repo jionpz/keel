@@ -5,6 +5,12 @@ import { parseRemoteUrl } from '../fact/github-remote.js'
 import { WorkflowDriver } from './driver/driver.js'
 import { RuleBasedPolicyEngine } from './policy/engine.js'
 import { DEFAULT_RULESET } from './policy/ruleset.js'
+import {
+  isKeelMachineComment,
+  isTrustedSpecAuthor,
+  loadKnownBotCommentIds,
+  normalizeTrustedSpecAuthors,
+} from './trusted-comments.js'
 
 export async function collectIssueClarifications(
   gateway: IssueGateway,
@@ -19,9 +25,10 @@ export async function collectIssueClarifications(
       comment_id: string
       created_at: string
       delivery_id: string
+      trusted_spec_authors: unknown
     }>(
       `SELECT DISTINCT ON (t.id,d.remote_url,d.issue_number) t.id AS task_id,t.current_run_id,d.remote_url,
-         d.issue_number,d.comment_id,d.created_at,d.id AS delivery_id
+         d.issue_number,d.comment_id,d.created_at,d.id AS delivery_id,r.trusted_spec_authors
        FROM task t JOIN issue_delivery d ON d.task_id=t.id JOIN repo r ON r.id=t.repo_id
        WHERE t.status='S-NEED_CLARIFICATION' AND t.control_mode='auto'
          AND r.issue_writeback<>'off' AND d.event_name='clarification_requested'
@@ -37,18 +44,26 @@ export async function collectIssueClarifications(
   for (const task of waiting.rows) {
     const actor = await gateway.issueActor(task.remote_url)
     if (!actor.ok) continue
+    const trustedAuthors = normalizeTrustedSpecAuthors(task.trusted_spec_authors)
+    const knownBotCommentIds = await asRole('keel_control', (client) =>
+      loadKnownBotCommentIds(client, task.remote_url, task.issue_number),
+    )
     const listed = await gateway.listIssueComments(
       task.remote_url,
       task.issue_number,
       new Date(task.created_at).toISOString(),
     )
     if (!listed.ok || listed.value.truncated) continue
+    // R4（#249）：先通过 <!-- keel: 与已投递评论 ID 过滤机器自身回写；
+    // 若作者与 issueActor 同账号，只有受信任维护者（OWNER/MEMBER/COLLABORATOR 或显式名单）才放行，
+    // 既支持共享 PAT 单账号回复，也保留对无权限专用机器人自评的屏蔽。
     const comments = listed.value.comments.filter(
       (comment) =>
         comment.id > Number(task.comment_id) &&
-        comment.author.toLowerCase() !== actor.value.toLowerCase() &&
-        !comment.body.includes('<!-- keel:') &&
-        comment.body.trim().length > 0,
+        !isKeelMachineComment(comment, knownBotCommentIds) &&
+        comment.body.trim().length > 0 &&
+        (comment.author.toLowerCase() !== actor.value.toLowerCase() ||
+          isTrustedSpecAuthor(comment, trustedAuthors)),
     )
     if (comments.length === 0) continue
     const parsed = parseRemoteUrl(task.remote_url)

@@ -1,17 +1,23 @@
 import { readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
+import type { IssueCommentPage } from '../contracts/issue-gateway.js'
 import type { ManagedWorkflowStatus } from '../contracts/managed.js'
 import type { PullRequestStateGateway } from '../contracts/pull-request-state.js'
 import { observeBoundPullRequest } from '../control/managed/check-reconcile.js'
 import { listCheckEvidence, type ManagedCheckTargetRecord } from '../control/managed/check-store.js'
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
 import {
+  recordIntakeSpecSupplements,
+  selectTrustedIntakeSupplements,
+} from '../control/managed/spec-supplement-sync.js'
+import {
   cancelManagedWorkflow,
   releaseDoneWorkflowIssueClaims,
 } from '../control/managed/workflow-control.js'
 import { createManagedWorkflow } from '../control/managed/workflow-runtime.js'
 import { findLegacyIssueConflict } from '../control/managed/workflow-store.js'
+import { loadKnownBotCommentIds, normalizeTrustedSpecAuthors } from '../control/trusted-comments.js'
 import { asRole } from '../fact/db.js'
 import type { IssueInfo } from '../fact/github-provider.js'
 import { resolveKeelHome } from '../fact/project-root.js'
@@ -288,6 +294,7 @@ export async function runManagedIssue(
   input: PollIssueInput,
   deps: {
     getIssue(remoteUrl: string, n: number): Promise<Result<IssueInfo>>
+    listIssueComments?(remoteUrl: string, n: number): Promise<Result<IssueCommentPage>>
     readonly now?: () => string
   },
 ): Promise<Result<PollIssueOutcome>> {
@@ -300,10 +307,10 @@ export async function runManagedIssue(
   if (!issue.ok) return issue
   if (issue.value.state === 'closed') return ok({ created: false })
 
+  const now = (deps.now ?? (() => new Date().toISOString()))()
   let redriveNote: string | undefined
   if (m.redrive !== undefined) {
     const redrive = m.redrive
-    const now = (deps.now ?? (() => new Date().toISOString()))()
     const releaseReason = `PR #${redrive.prNumber} 未合并关闭，重驱动新 workflow`
     if (redrive.previousStatus === 'PAUSED') {
       const gvRow = await asRole('keel_control', (c) =>
@@ -341,8 +348,41 @@ export async function runManagedIssue(
     redriveNote = `前序 workflow ${redrive.previousWorkflowId} 的 PR #${redrive.prNumber}（${redrive.prUrl}）已关闭且未合并，本次为重驱动。`
   }
 
-  const bodyBlock =
-    redriveNote === undefined ? issue.value.body : `${redriveNote}\n\n${issue.value.body}`
+  let intakeSupplements: ReturnType<typeof selectTrustedIntakeSupplements> = []
+  if (deps.listIssueComments !== undefined) {
+    const listed = await deps.listIssueComments(m.remoteUrl, m.issueNumber)
+    if (listed.ok && listed.value.comments.length > 0) {
+      const { trustedAuthors, knownBotIds } = await asRole('keel_control', async (c) => {
+        const repoRow = (
+          await c.query<{ trusted_spec_authors: unknown }>(
+            'SELECT trusted_spec_authors FROM repo WHERE id = $1 LIMIT 1',
+            [input.repoId],
+          )
+        ).rows[0]
+        const botIds = await loadKnownBotCommentIds(c, m.remoteUrl, m.issueNumber)
+        return {
+          trustedAuthors: normalizeTrustedSpecAuthors(repoRow?.trusted_spec_authors),
+          knownBotIds: botIds,
+        }
+      })
+      intakeSupplements = selectTrustedIntakeSupplements(
+        listed.value.comments,
+        trustedAuthors,
+        knownBotIds,
+      )
+    }
+  }
+
+  const supplementBlock =
+    intakeSupplements.length === 0
+      ? undefined
+      : `## 受信任维护者补充说明\n${intakeSupplements
+          .map((item) => `- @${item.author} (#comment-${item.commentId}): ${item.sanitizedBody}`)
+          .join('\n')}`
+  const bodyParts = [redriveNote, issue.value.body, supplementBlock].filter(
+    (part): part is string => part !== undefined && part !== '',
+  )
+  const bodyBlock = bodyParts.join('\n\n')
   const rawRequest = `GitHub issue ${m.externalRef}：${issue.value.title}\n\n${bodyBlock}\n\n来源：${input.issueUrl}`
   const request = Array.from(rawRequest).slice(0, MAX_REQUEST_CHARS).join('')
 
@@ -356,5 +396,12 @@ export async function runManagedIssue(
     if (created.error.kind === 'CONFLICT') return ok({ created: false })
     return created
   }
+  await recordIntakeSpecSupplements({
+    repoId: input.repoId,
+    workflowId: created.value,
+    issueNumber: m.issueNumber,
+    supplements: intakeSupplements,
+    now,
+  })
   return ok({ created: true })
 }

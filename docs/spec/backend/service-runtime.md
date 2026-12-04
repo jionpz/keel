@@ -22,6 +22,8 @@
 
 针对尚未建单的 open issue，`ingress` 在发现 `blocked_dependency`（未关闭前置依 `#N`）、`queued_capacity`（并发槽位已满）或 `filtered_out`（规则过滤）时持久化 `repo_issue_intake_status`，并通过 `<!-- keel:v1 kind=intake_status ... -->` 摘要对比原地 `PATCH` 更新单条 GitHub 评论（状态与参数未变化时零写请求；接单后更新为已接单并清理队列行）。运维人员与自动化系统可通过 `keel status --repo <repoId|remoteUrl> [--json]`、Console `GET /api/repos/:repoId/queue-status` 及自动化通道 `GET /api/v1/automation/repos/:repoId/queue-status`（`read_pending` 作用域）只读查询运行中、等人工与待接入队列详情。
 
+对于已接入的 `managed_workflow`，维护通道持续扫描源 Issue 评论并经受信任作者边界（`repo.trusted_spec_authors` 或默认 `OWNER/MEMBER/COLLABORATOR`）写入只增不改的 `managed_spec_supplement` 表：建单期注入 `request`（`intake`）、PR 前注入规划/执行上下文并在阶段就绪态回拨 `execute`（`pre_pr`）、PR 开放后取消旧决策/校验并触发受控返工重新推送（`post_pr_rework`）；同时澄清收集 `collectIssueClarifications` 改用 `<!-- keel:` 与持久化评论 ID 过滤机器自身评论，兼容同 GitHub 账号/PAT 下的维护者本人回复。
+
 ## 2. 进程与锁
 
 `serve` 使用 PostgreSQL 会话级 advisory lock：

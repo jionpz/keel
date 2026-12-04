@@ -398,6 +398,7 @@ describe('schema 与代码的一致性', () => {
         'managed_project_memory_summary',
         'managed_question',
         'managed_question_correction',
+        'managed_spec_supplement',
         'managed_task',
         'managed_tianwen_proposal',
         'managed_ticket_event',

@@ -169,6 +169,7 @@ required 列表是策略事实。缺失必需检查会在超时后失败，共�
 - 请求只认 `Authorization: Bearer keel_at_...`，彻底忽略控制台会话 Cookie，且拒绝携带浏览器 `Origin` 头的请求；支持的作用域包括 `read_pending`、`decide:approve`、`decide:reject`、`decide:rework`、`submit_evidence`。
 - `GET /api/v1/automation/repos/:repoId/pending-decisions`（`read_pending`）：只读返回该仓库当前处于 `WAITING_HUMAN` 的 PR 决策项（含 PR 链接、`head_sha`、降级理由与命中路径）。
 - `GET /api/v1/automation/repos/:repoId/queue-status`（`read_pending`）：只读返回该仓库当前运行中、等人工及尚未建单的排队（`queued_capacity`）、前置阻塞（`blocked_dependency`）与过滤（`filtered_out`）摘要与明细。
+- Issue 增量规范补充（R4 / #249）：通过 `keel register-repo --trusted-spec-authors <login,login|none>` 配置显式可信列表（留空默认信任 GitHub `OWNER`/`MEMBER`/`COLLABORATOR`）；不可信评论或带 `<!-- keel:` 机器标记的自回写不进入 `managed_spec_supplement`，也不触发返工。
 - `POST /api/v1/automation/repos/:repoId/decisions/:requestId/resolve`（`decide:approve|reject|rework`）：绑定 `head_sha` 与可选 `evidence_id` 后调用 `resolveManagedPrDecision` 执行受控裁决。
 - `POST /api/v1/automation/repos/:repoId/tickets/:taskId/review-evidence`（`submit_evidence`）：校验 `head_sha` / `diff_digest` / `pr_number` 后写入只增不改的 `managed_external_review_evidence`；`verdict = changes` 触发受控返工，`verdict = pass` 可在满足 `repo.elevated_review_passes` 时解除 `merge_pr.elevated_review` 降级等待并重新评估 `merge_pr`，但**绝不能**绕过 `merge_pr.redline`。
 - 所有接受与拒绝访问（包括 `401` / `403` / `409`）均追加写入只增不改 `managed_automation_audit` 表。
