@@ -183,6 +183,18 @@
 - **T4（`#234` / PR `#242`）**：`action-gateway.ts` 受控 `merge_pr`（`squash` / `merge` / `rebase` + 删除远端分支、`branch behind` 自愈重同步、`UNCERTAIN` 幂等对账与状态隔离迁移 `1000000000033`）。
 - **T6（`#235`）**：`keel serve` / `managed-ingress` `completion_target=merged` 接线、4 场景 `serveMain` 端到端集成测试，以及 `jionpz/keel-demo-app` 真实 GitHub 验收闭环。
 
+## 7. Zero-Touch Merge 之后的能力完备与 `legacy-v01` 维护冻结（#240 / R1–R7，2026-12）
+
+在 `#229` 之上交付 `#240` 全部七项工程闭环需求（T1–T7 / `#244`–`#250`）：
+
+- **T1（`#244` / R1）**：仓库级高风险「加审（`elevated_review`）」档与敏感路径门禁（migration `1000000000034`）。
+- **T2（`#245` / R3）**：PR 阶段 `approve`/`reject`/`rework` 人工及受控决策收口、`review:v1` 协议与 `pr_rework_count` 控制（migration `1000000000035`）。
+- **T3（`#246` / R2）**：只读/受限自动化令牌 `keel_at_...`、`/api/v1/automation/*`、`managed_external_review_evidence` 与富化 `waiting_human` 回写（migration `1000000000036`）。
+- **T4（`#247` / R6）**：托管提交策略与可选 Squash/Merge 提交模板变量渲染（migration `1000000000037`）。
+- **T5（`#248` / R5）**：`repo_issue_intake_status`、原地评论更新与三端只读队列视图（`keel status --repo`、Console、Automation API，migration `1000000000038`）。
+- **T6（`#249` / R4）**：受信任维护者 Issue 规范补充通道（`managed_spec_supplement`）与同 GitHub 账号共享 PAT 澄清收集修复（migration `1000000000039`）。
+- **T7（`#250` / R7）**：冻结 `legacy-v01` 在维护模式（仅 bugfix 与在途 drain），新增 `keel migrate-repo` 命令、R1–R7 联合集成测试及实库平滑切换路径。
+
 ---
 
 **返回**：[`README.md`](./README.md)

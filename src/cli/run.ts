@@ -23,6 +23,7 @@ import { answerMain, decideMain } from './decide.js'
 import { doctorMain } from './doctor.js'
 import { ingestIssueMain } from './ingest-issue.js'
 import { managedMain } from './managed.js'
+import { migrateRepoMain } from './migrate-repo.js'
 import { pollerMain } from './poller.js'
 import { registerRepoMain } from './register-repo.js'
 import { runIssueMain } from './run-issue.js'
@@ -67,6 +68,7 @@ export const HELP = `keel — AI Engineering Runtime CLI
   restore-verify --backup <目录> [--keep-database]   隔离恢复并校验备份
   console                          观测与人工控制面板(默认 http://127.0.0.1:4321)
   register-repo <remoteUrl> [--default-branch <name>] [--local-path <dir>] [--issue-label <name>] [--ingress-engine legacy|managed] [--route-package <file>]   注册 repo；可配置本地目录、扫描 label 与接入引擎
+  migrate-repo <repoId|remoteUrl> [--route-package <file>] [--local-path <dir>] [--in-flight drain|cancel] [--dry-run] [--confirm]   将已有仓库从 legacy 平滑迁移至 managed
   poller [--interval <ms>] [--concurrency <n>] [--ci passed|failed|real] [--model <id>] [--harness omp|claude|pi] [--wall-clock <秒>]   常驻扫描各仓库 label 下的 open issue（按 ingress_engine 分派 legacy/managed）
 
 legacy-v01（旧 Task/Run 独立驱动，不创建 managed 工作流）:
@@ -150,6 +152,9 @@ export async function dispatch(argv: readonly string[]): Promise<void> {
       return
     case 'register-repo':
       await registerRepoMain(rest)
+      return
+    case 'migrate-repo':
+      await migrateRepoMain(rest)
       return
     case 'ingest-issue':
       await ingestIssueMain(rest)

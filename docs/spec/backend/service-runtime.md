@@ -24,6 +24,8 @@
 
 对于已接入的 `managed_workflow`，维护通道持续扫描源 Issue 评论并经受信任作者边界（`repo.trusted_spec_authors` 或默认 `OWNER/MEMBER/COLLABORATOR`）写入只增不改的 `managed_spec_supplement` 表：建单期注入 `request`（`intake`）、PR 前注入规划/执行上下文并在阶段就绪态回拨 `execute`（`pre_pr`）、PR 开放后取消旧决策/校验并触发受控返工重新推送（`post_pr_rework`）；同时澄清收集 `collectIssueClarifications` 改用 `<!-- keel:` 与持久化评论 ID 过滤机器自身评论，兼容同 GitHub 账号/PAT 下的维护者本人回复。
 
+**`legacy-v01` 维护冻结与仓库迁徙（R7 / #250）**：`legacy-v01` 引擎已冻结在维护模式（仅保留 bugfix 与在途 drain/reconcile/timer 收尾；R1–R6 全部新能力仅针对 `managed` 引擎）。存量仓库通过 `keel migrate-repo <repoId|remoteUrl> --route-package <file> [--local-path <dir>] [--in-flight drain|cancel] [--dry-run] [--confirm]` 升级至 `managed`：`--dry-run` 仅预览并检查在途任务与 route 包；`--in-flight drain`（默认）放行已有在途旧任务自然收尾而新 Issue 全走 `managed`；`--in-flight cancel` 安全取消尚未绑定 PR 的旧任务（已绑定 PR 的任务保留观察直到远端收口）。
+
 ## 2. 进程与锁
 
 `serve` 使用 PostgreSQL 会话级 advisory lock：
