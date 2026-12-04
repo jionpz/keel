@@ -936,6 +936,8 @@ describe('serveMain', () => {
       const servePromise = serveMain(['--no-ingress', '--harness', 'pi', '--heartbeat-ms', '50'], {
         acquireLock: async (role) => ({ role, release: async () => undefined }),
         signals,
+        worker: dummyWorker,
+        infer: unusedInfer,
         components: [noopComponent],
         closePool: async () => undefined,
       })
