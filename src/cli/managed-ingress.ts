@@ -351,7 +351,7 @@ export async function runManagedIssue(
   let intakeSupplements: ReturnType<typeof selectTrustedIntakeSupplements> = []
   if (deps.listIssueComments !== undefined) {
     const listed = await deps.listIssueComments(m.remoteUrl, m.issueNumber)
-    if (listed.ok && listed.value.comments.length > 0) {
+    if (listed.ok && !listed.value.truncated && listed.value.comments.length > 0) {
       const { trustedAuthors, knownBotIds } = await asRole('keel_control', async (c) => {
         const repoRow = (
           await c.query<{ trusted_spec_authors: unknown }>(

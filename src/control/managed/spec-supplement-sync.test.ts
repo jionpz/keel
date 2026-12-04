@@ -574,6 +574,42 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
         (await syncManagedSpecSupplements(gateway, '2026-12-03T12:12:00.000Z')).applied,
       ).toEqual([])
 
+      // 超过 maxRounds 的 post_pr_rework：ticket 从 PR_READY 迁入 WAITING_HUMAN 并创建人工决策请求，防止继续自动合并
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task SET status = 'PR_READY', current_stage = 'land' WHERE id = $1`,
+          [ticketTaskId],
+        ),
+      )
+      issueComments.push({
+        id: 207,
+        body: '补充需求 D（超出返工上限）：追加第 2 次修改',
+        author: 'maintainer1',
+        authorAssociation: 'MEMBER',
+        createdAt: '2026-12-03T12:13:00.000Z',
+      })
+      const limitSync = await syncManagedSpecSupplements(gateway, '2026-12-03T12:14:00.000Z', {
+        maxPrReworkRounds: 1,
+      })
+      expect(limitSync.applied).toEqual([
+        {
+          workflowId: wfRow?.id,
+          issueNumber: 88,
+          commentId: 207,
+          author: 'maintainer1',
+          phase: 'post_pr_rework',
+          outcome: 'rework_limit',
+        },
+      ])
+      const limitedState = await asOwner((c) =>
+        c.query<{ status: string; pending_decision_id: string | null }>(
+          'SELECT status, pending_decision_id FROM managed_ticket_task WHERE id = $1',
+          [ticketTaskId],
+        ),
+      )
+      expect(limitedState.rows[0]?.status).toBe('WAITING_HUMAN')
+      expect(limitedState.rows[0]?.pending_decision_id).not.toBeNull()
+
       // 只增不改触发器 & keel_execution 零权限验证
       const updateErr = await asOwner(async (c) => {
         try {

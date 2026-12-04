@@ -8,7 +8,7 @@ import type { PoolClient } from 'pg'
 import type { IssueComment, IssueGateway } from '../../contracts/issue-gateway.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
-import { sha256Text } from '../../shared/canonical-json.js'
+import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { DEFAULT_REVIEW_MAX_ROUNDS } from '../../shared/ids.js'
 import { enqueueManagedTicketWriteback } from '../issue-writeback.js'
 import {
@@ -18,6 +18,7 @@ import {
   normalizeTrustedSpecAuthors,
   sanitizeSupplementBody,
 } from '../trusted-comments.js'
+import { openDecisionRequestForTicket } from './decision-store.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
 import { ticketEvent } from './ticket-store.js'
 import { invalidateNodeEvidence } from './workflow-store.js'
@@ -321,17 +322,17 @@ async function applySingleSpecSupplement(input: {
   readonly maxRounds: number
   readonly now: string
 }): Promise<SpecSupplementApplicationItem | null> {
-  return asRole('keel_control', async (client) => {
+  // 先只读探测候选阶段，保证后续写事务严格按照 outbox -> ticket_task -> managed_workflow 的全局锁序加锁，避免与 pr-review-poller / decision 死锁。
+  const snapshot = await asRole('keel_control', async (client) => {
     const wfRow = (
       await client.query<{ id: string; status: string; current_graph_version: number }>(
-        'SELECT id, status, current_graph_version FROM managed_workflow WHERE id = $1 FOR UPDATE',
+        'SELECT id, status, current_graph_version FROM managed_workflow WHERE id = $1',
         [input.workflowId],
       )
     ).rows[0]
     if (wfRow === undefined || ['DONE', 'FAILED', 'CANCELLED'].includes(wfRow.status)) {
       return null
     }
-
     const dup = await client.query(
       'SELECT 1 FROM managed_spec_supplement WHERE workflow_id = $1 AND comment_id = $2 LIMIT 1',
       [input.workflowId, input.comment.id],
@@ -366,24 +367,30 @@ async function applySingleSpecSupplement(input: {
          ) ct ON true
          WHERE n.workflow_id = $1
            AND n.graph_version = $2
-         ORDER BY n.updated_at DESC, n.node_key ASC`,
+         ORDER BY t.id ASC`,
         [input.workflowId, wfRow.current_graph_version],
       )
     ).rows
+    return { wfRow, tickets }
+  })
 
-    const postPrCandidate = tickets.find(
-      (t) =>
-        !TERMINAL_TICKET_STATUSES.has(t.status) &&
-        POST_PR_STATUSES.has(t.status) &&
-        (t.status === 'CHECKING' ||
-          t.status === 'PR_OPENED' ||
-          t.status === 'PR_READY' ||
-          t.status === 'MERGING' ||
-          t.has_check_target ||
-          readPrFromHandoff(t.handoff) !== null),
-    )
+  if (snapshot === null) return null
 
+  const postPrCandidate = snapshot.tickets.find(
+    (t) =>
+      !TERMINAL_TICKET_STATUSES.has(t.status) &&
+      POST_PR_STATUSES.has(t.status) &&
+      (t.status === 'CHECKING' ||
+        t.status === 'PR_OPENED' ||
+        t.status === 'PR_READY' ||
+        t.status === 'MERGING' ||
+        t.has_check_target ||
+        readPrFromHandoff(t.handoff) !== null),
+  )
+
+  return asRole('keel_control', async (client) => {
     if (postPrCandidate !== undefined) {
+      // 严格按 outbox -> ticket_task -> managed_workflow 加锁
       const boundary = await blockPendingActionsInTx(
         client,
         postPrCandidate.id,
@@ -399,6 +406,22 @@ async function applySingleSpecSupplement(input: {
       if (lockedTask === undefined || TERMINAL_TICKET_STATUSES.has(lockedTask.status)) {
         return null
       }
+
+      const wfRow = (
+        await client.query<{ id: string; status: string; current_graph_version: number }>(
+          'SELECT id, status, current_graph_version FROM managed_workflow WHERE id = $1 FOR UPDATE',
+          [input.workflowId],
+        )
+      ).rows[0]
+      if (wfRow === undefined || ['DONE', 'FAILED', 'CANCELLED'].includes(wfRow.status)) {
+        return null
+      }
+
+      const dup = await client.query(
+        'SELECT 1 FROM managed_spec_supplement WHERE workflow_id = $1 AND comment_id = $2 LIMIT 1',
+        [input.workflowId, input.comment.id],
+      )
+      if (dup.rowCount !== 0) return null
 
       const handoffPr = readPrFromHandoff(lockedTask.handoff)
       const prNumber = postPrCandidate.latest_pr_number ?? handoffPr?.prNumber ?? 0
@@ -434,10 +457,96 @@ async function applySingleSpecSupplement(input: {
           currentRound >= input.maxRounds
             ? `PR_REWORK_LIMIT: 已达 PR 返工上限（${currentRound}/${input.maxRounds}），规范补充已存档等待人工处理`
             : `ATTEMPT_LIMIT: ticket 尝试预算不足（${lockedTask.attempts}/${lockedTask.max_attempts}），规范补充已存档`
-        await client.query(
-          `UPDATE managed_ticket_task SET last_error = $2, updated_at = $3 WHERE id = $1`,
-          [lockedTask.id, limitMessage, input.now],
-        )
+        const nextGeneration = Number(lockedTask.control_generation) + 1
+        if (lockedTask.pending_decision_id === null) {
+          const decisionKey = `merge-spec-supplement-limit.${sha256CanonicalJson({
+            taskId: lockedTask.id,
+            prNumber,
+            headSha,
+            commentId: input.comment.id,
+          })}`
+          const opened = await openDecisionRequestForTicket(
+            {
+              task_id: lockedTask.id,
+              repo_id: lockedTask.repo_id,
+              stage: 'land',
+              attempt: lockedTask.attempts,
+              decision_key: decisionKey,
+              kind: 'recovery',
+              question: `Issue #${input.issueNumber} 收到维护者 @${input.comment.author} 的规范补充，但${limitMessage}。请人工决定是否放行、返工或否决取消。`,
+              options: [
+                '批准合并当前 PR（走受控 merge_pr）',
+                '带修改意见退回 execute 返工',
+                '否决并关闭 PR / 取消任务',
+              ],
+              action_category: 'merge_pr.spec_supplement_limit',
+              impact: {
+                environment: 'production',
+                reversibility: 'partially_reversible',
+                affected_resources: [`issue:#${input.issueNumber}`, `pr:#${prNumber}`],
+              },
+              workflow_digest: lockedTask.package_digest,
+              initial_status: 'WAITING_HUMAN',
+              ...(prNumber > 0
+                ? {
+                    writeback_governance: {
+                      tier: 'pr_review_limit' as const,
+                      prNumber,
+                      prUrl,
+                      headSha,
+                      reasons: [limitMessage],
+                    },
+                  }
+                : {}),
+            },
+            input.now,
+            client,
+          )
+          if (!opened.ok) throw opened.error
+          await client.query(
+            `UPDATE managed_ticket_task
+             SET status = 'WAITING_HUMAN',
+                 control_generation = $2,
+                 pending_decision_id = $3,
+                 pending_decision_revision = $4,
+                 last_error = $5,
+                 lease_token = NULL,
+                 lease_until = NULL,
+                 updated_at = $6
+             WHERE id = $1`,
+            [
+              lockedTask.id,
+              nextGeneration,
+              opened.value.id,
+              opened.value.revision,
+              limitMessage,
+              input.now,
+            ],
+          )
+          await client.query(
+            `UPDATE managed_workflow_node
+             SET status = 'WAITING_HUMAN', last_error = $2, updated_at = $3
+             WHERE id = $1 AND status NOT IN ('ARCHIVED', 'CANCELLED')`,
+            [postPrCandidate.node_id, limitMessage, input.now],
+          )
+        } else {
+          await client.query(
+            `UPDATE managed_ticket_task
+             SET status = 'WAITING_HUMAN', last_error = $2, updated_at = $3
+             WHERE id = $1`,
+            [lockedTask.id, limitMessage, input.now],
+          )
+          await enqueueManagedTicketWriteback(client, {
+            ticketTaskId: lockedTask.id,
+            event: 'waiting_human',
+            now: input.now,
+            requestId: `${lockedTask.pending_decision_id}:spec-supplement-limit-${input.comment.id}`,
+            revision: lockedTask.pending_decision_revision ?? 1,
+            question: `Issue #${input.issueNumber} 收到维护者 @${input.comment.author} 的规范补充，但${limitMessage}。`,
+            options: ['手动处理当前 PR 后再决定合并或重开', '否决并关闭 PR / 取消任务'],
+            rationale: limitMessage,
+          })
+        }
         await ticketEvent(client, lockedTask.id, 'ManagedSpecSupplementRecorded', {
           commentId: input.comment.id,
           author: input.comment.author,
@@ -445,16 +554,6 @@ async function applySingleSpecSupplement(input: {
           outcome: 'rework_limit',
           reason: limitMessage,
           ...boundary,
-        })
-        await enqueueManagedTicketWriteback(client, {
-          ticketTaskId: lockedTask.id,
-          event: 'waiting_human',
-          now: input.now,
-          requestId: `${lockedTask.id}:spec-supplement-limit-${input.comment.id}`,
-          revision: 1,
-          question: `Issue #${input.issueNumber} 收到维护者 @${input.comment.author} 的规范补充，但${limitMessage}。`,
-          options: ['手动处理当前 PR 后再决定合并或重开', '否决并关闭 PR / 取消任务'],
-          rationale: limitMessage,
         })
         return {
           workflowId: input.workflowId,
@@ -559,7 +658,39 @@ async function applySingleSpecSupplement(input: {
       }
     }
 
-    // pre-PR 阶段：写入只增不改补充表；对活动非终态 ticket 注入提示/如在等待校验则退回 execute
+    // pre-PR 阶段：先按稳定 ID 升序锁定活动非终态 ticket_task，再锁定 managed_workflow（与全局锁序一致）
+    const lockedPreTickets: Array<{
+      readonly task: ManagedTicketTask
+      readonly nodeId: string
+    }> = []
+    for (const t of snapshot.tickets) {
+      if (TERMINAL_TICKET_STATUSES.has(t.status)) continue
+      const locked = (
+        await client.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id = $1 FOR UPDATE',
+          [t.id],
+        )
+      ).rows[0]
+      if (locked !== undefined && !TERMINAL_TICKET_STATUSES.has(locked.status)) {
+        lockedPreTickets.push({ task: locked, nodeId: t.node_id })
+      }
+    }
+
+    const wfRow = (
+      await client.query<{ id: string; status: string }>(
+        'SELECT id, status FROM managed_workflow WHERE id = $1 FOR UPDATE',
+        [input.workflowId],
+      )
+    ).rows[0]
+    if (wfRow === undefined || ['DONE', 'FAILED', 'CANCELLED'].includes(wfRow.status)) {
+      return null
+    }
+    const dup = await client.query(
+      'SELECT 1 FROM managed_spec_supplement WHERE workflow_id = $1 AND comment_id = $2 LIMIT 1',
+      [input.workflowId, input.comment.id],
+    )
+    if (dup.rowCount !== 0) return null
+
     await client.query(
       `INSERT INTO managed_spec_supplement (
          id, repo_id, workflow_id, issue_number, comment_id,
@@ -582,16 +713,7 @@ async function applySingleSpecSupplement(input: {
       ],
     )
 
-    for (const t of tickets) {
-      if (TERMINAL_TICKET_STATUSES.has(t.status)) continue
-      const locked = (
-        await client.query<ManagedTicketTask>(
-          'SELECT * FROM managed_ticket_task WHERE id = $1 FOR UPDATE',
-          [t.id],
-        )
-      ).rows[0]
-      if (locked === undefined || TERMINAL_TICKET_STATUSES.has(locked.status)) continue
-
+    for (const { task: locked, nodeId } of lockedPreTickets) {
       const supplementMeta = {
         spec_supplement_latest: {
           comment_id: input.comment.id,
@@ -605,7 +727,7 @@ async function applySingleSpecSupplement(input: {
         await invalidateNodeEvidence(
           client,
           input.workflowId,
-          t.node_id,
+          nodeId,
           `受信任维护者 @${input.comment.author} 在 Issue #${input.issueNumber} 补充规范`,
           ['verify', 'review', 'land'],
         )
