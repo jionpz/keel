@@ -32,7 +32,7 @@ function readPackageVersion(): string {
   } catch {
     // 兜底默认版本号，避免运行环境缺少清单时崩溃
   }
-  return '0.5.2'
+  return '0.6.0'
 }
 
 export const VERSION = readPackageVersion()

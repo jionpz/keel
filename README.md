@@ -27,7 +27,7 @@
 | [`docs/plans/jstack-tianwen/`](./docs/plans/jstack-tianwen/) | 当前 jstack + 天问路线（JT-01～JT-07）；进度见 [#85](https://github.com/jionpz/keel/issues/85) |
 | [`docs/archive/`](./docs/archive/) | 历史与已退役 `legacy-v01` 文档归档（**请勿据其实现**） |
 
-**产品状态**：`legacy-v01` 运行时已移除（[ADR-0020](./docs/adr/0020-remove-legacy-v01-and-linux-sandbox.md)），当前单一产品路径为 jstack `managed` + 天问。managed 调查、规划读取与写执行沙箱已同时支持 macOS（`sandbox-exec`）与 Linux（`bubblewrap`）；两个平台上 `keel doctor --scope full` 均可就绪。进度与命令见 [`implementation.md`](./docs/plans/jstack-tianwen/implementation.md)。当前不部署生产服务。
+**产品状态**：`legacy-v01` 运行时与 OS 沙箱均已退役（[ADR-0020](./docs/adr/0020-remove-legacy-v01-and-linux-sandbox.md)、[ADR-0021](./docs/adr/0021-host-harness-execution-and-codex.md)），当前单一产品路径为 jstack `managed` + 天问。managed 调查读取基于 Git 对象快照，写执行采用宿主直连模式，完整支持 `omp`、`pi`、`claude`、`codex` 四类 Harness，保留用户环境中的 skills、MCP、hooks 与 extensions（同时保持独立私有 Git 克隆与控制面环境变量脱敏），macOS 与 Linux 上 `keel doctor --scope full` 均可就绪。进度与命令见 [`implementation.md`](./docs/plans/jstack-tianwen/implementation.md)。当前不部署生产服务。
 
 ## 中心不变量
 
@@ -240,7 +240,7 @@ pnpm run check     # CI 跑的就是这一条 —— 与本地完全一致
 
 `check` 聚合了 lint / typecheck / 架构边界 / 类型同步 / 转移表比对 / 纯度 / 确定性测试 / **构建与 CLI 烟测**。
 
-CI 在 PR 上另外执行隔离负例和 `pnpm run check:package`：从源码编译，在临时目录**只安装生产依赖**后实际启动 CLI。仅已整合到 `main` 且三道门都通过的提交会生成带 SHA-256 的**候选制品**，但**不会自动发布或部署**。完整约束见 [CI / 候选交付契约](./docs/spec/backend/ci-cd.md)。
+CI 在 PR 上同时执行 `check` 与 `pnpm run check:package` 两道门：从源码编译，在临时目录**只安装生产依赖**后实际启动 CLI。仅已整合到 `main` 且两道门都通过的提交会生成带 SHA-256 的**候选制品**；打 `v*` 标签并推送至 `main` 时通过 Release 工作流构建并发布 GitHub Release。完整约束见 [CI / 候选交付契约](./docs/spec/backend/ci-cd.md)。
 
 ### AI 工作流
 
@@ -322,5 +322,4 @@ legacy `run.requested_model` 记录每次 run 实际请求的模型,与 spawn �
 启动时校验协议与 `content_digest`,再按适配器的真实 `tool_inventory` 解析原生工具名;
 缺必需工具会在 spawn 前拒绝。只读 profile 默认不允许 Bash 回退搜索,确需回退时显式设置
 `KEEL_TOOL_SHELL_FALLBACK=1`,启动日志会列出降级项。
-Pi 适配器只从用户作用域发现并显式加载已安装的 `@tintinweb/pi-subagents`,
-不读取目标仓库的扩展配置;子代理按自己的工具清单运行,父子权限边界尚未验收。
+各 Harness（OMP / Pi / Claude Code / Codex）均在宿主直连模式下保留用户在 `~/.omp`、`~/.pi/agent`、`~/.claude` 与 `~/.codex` 中配置的 skills、MCP、hooks、rules 与 extensions（[ADR-0021](./docs/adr/0021-host-harness-execution-and-codex.md)），仅在子进程环境剔除 Keel 控制面/数据库/GitHub 秘钥及嵌套会话变量；可通过 `keel doctor` 或控制台总览查看本机四类 Harness 的可用状态与配置完善提示。
