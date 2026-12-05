@@ -64,7 +64,7 @@ import {
   type ManagedTicketWorker,
   tickManagedTicket,
 } from './ticket-runtime.js'
-import { ticketEvent } from './ticket-store.js'
+import { getManagedTicketTask, ticketEvent } from './ticket-store.js'
 import {
   commitExists,
   committedRepoConfigDigest,
@@ -964,9 +964,37 @@ async function archiveNode(
   let remoteTargetId: string | null = null
   try {
     if (workflow.completion_target === 'pr_ready' || workflow.completion_target === 'merged') {
+      // PR 返工后同一 ticket 会保留多条 READY check target，必须优先选择与当前 handoff
+      // 交付证据（check_gate.target_id 或 head_sha）匹配的最新一条，否则归档会绑定到返工前的旧提交。
+      // 找不到匹配项时回退到排序后的首个 READY target（listCheckEvidence 按 created_at DESC, id DESC 返回）。
+      const ticket = await getManagedTicketTask(node.ticket_task_id)
+      const handoff =
+        ticket !== null &&
+        typeof ticket.handoff === 'object' &&
+        ticket.handoff !== null &&
+        !Array.isArray(ticket.handoff)
+          ? (ticket.handoff as Record<string, unknown>)
+          : null
+      const checkGate =
+        handoff !== null &&
+        typeof handoff.check_gate === 'object' &&
+        handoff.check_gate !== null &&
+        !Array.isArray(handoff.check_gate)
+          ? (handoff.check_gate as Record<string, unknown>)
+          : null
+      const deliveryTargetId = typeof checkGate?.target_id === 'string' ? checkGate.target_id : null
+      const deliveryHead = typeof handoff?.head_sha === 'string' ? handoff.head_sha : null
       const targets = await listCheckEvidence({ taskId: node.ticket_task_id })
       const readyTargets = targets.filter((entry) => entry.target.status === 'READY')
-      const bound = readyTargets.at(-1) ?? (targets.length === 1 ? targets[0] : undefined)
+      const bound =
+        (deliveryTargetId === null
+          ? undefined
+          : readyTargets.find((entry) => entry.target.id === deliveryTargetId)) ??
+        (deliveryHead === null
+          ? undefined
+          : readyTargets.find((entry) => entry.target.head_sha === deliveryHead)) ??
+        readyTargets[0] ??
+        (targets.length === 1 ? targets[0] : undefined)
       if (bound === undefined) return err(makeError('STALE_EVIDENCE', 'archive 缺少可用的绑定 PR'))
       if (pullRequests === undefined)
         return err(makeError('STAGE_GATE_FAILED', 'archive 缺少可用的 PR 只读对账网关'))

@@ -578,7 +578,7 @@ export async function listCheckEvidenceInTx(
     `SELECT * FROM managed_check_target
        WHERE ($1::uuid IS NULL OR task_id=$1)
          AND ($2::uuid IS NULL OR id=$2)
-       ORDER BY created_at DESC`,
+       ORDER BY created_at DESC, id DESC`,
     [options.taskId ?? null, options.targetId ?? null],
   )
   const out: ManagedCheckEvidenceView[] = []

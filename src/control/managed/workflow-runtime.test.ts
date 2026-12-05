@@ -24,6 +24,7 @@ import { runCheckGatewayOnce } from './check-gateway.js'
 import { answerCheckReobservation, requestCheckReobservation } from './check-recovery.js'
 import { listCheckEvidence } from './check-store.js'
 import { answerManagedTicketDecision, recordDelegationPolicy } from './decision-store.js'
+import { resolveManagedPrDecision } from './pr-decision-control.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from './route-test-utils.js'
 import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import { type ManagedTicketWorker, tickManagedTicket } from './ticket-runtime.js'
@@ -120,11 +121,16 @@ function workerWith(
   }
 }
 
-function happyWorker(): ManagedTicketWorker {
+function happyWorker(reworkRound = 0): ManagedTicketWorker {
   return workerWith(async (input) => {
     if (input.stage === 'execute') {
       const safe = input.package.ticket.id.replace(/[^A-Za-z0-9._-]/g, '-')
-      const commit = await commitFile(input.workspace_path, `src/${safe}.txt`, `${safe}\n`)
+      const suffix = reworkRound === 0 ? '' : `-rework-${reworkRound}`
+      const commit = await commitFile(
+        input.workspace_path,
+        `src/${safe}${suffix}.txt`,
+        `${safe}${suffix}\n`,
+      )
       return success('execute', { commit, worktree_head: commit })
     }
     const current = await head(input.workspace_path)
@@ -180,10 +186,44 @@ interface SeededWorkflow {
   readonly worktreeRoot: string
 }
 
+function fixtureDeliveryPolicy(repoId: string): DelegationPolicyVersion {
+  const at = new Date().toISOString()
+  return {
+    schema_version: '1.0',
+    id: randomUUID(),
+    policy_id: 'fixture-delivery',
+    version: 1,
+    project_id: repoId,
+    approved_by_owner: 'owner',
+    approved_at: at,
+    valid_from: at,
+    created_at: at,
+    rules: [
+      {
+        id: 'push-pr',
+        decision_kinds: ['approval'],
+        actions: ['push_and_pr'],
+        resource_selectors: ['*'],
+        environments: ['production'],
+        reversibility: 'reversible',
+        impact_limits: {
+          environments: ['production'],
+          reversibilities: ['reversible'],
+          max_affected_resources: 8,
+        },
+        budget_limits: {},
+        required_evidence: [],
+        required_checks: ['test'],
+        mode: 'delegated',
+      },
+    ],
+  }
+}
+
 async function seedWorkflow(
   plan: JstackRoutePlan,
   options: {
-    readonly completionTarget?: 'branch_ready' | 'pr_ready'
+    readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
     readonly externalIssue?: string
     readonly importPlan?: boolean
   } = {},
@@ -727,38 +767,9 @@ describe('managed workflow runtime', () => {
     'reobserved',
   ] as const)('checks the current bound PR and local archive evidence for %s', async (scenario) => {
     const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), { completionTarget: 'pr_ready' })
-    const at = new Date().toISOString()
-    const policy: DelegationPolicyVersion = {
-      schema_version: '1.0',
-      id: randomUUID(),
-      policy_id: 'fixture-delivery',
-      version: 1,
-      project_id: seeded.repoId,
-      approved_by_owner: 'owner',
-      approved_at: at,
-      valid_from: at,
-      created_at: at,
-      rules: [
-        {
-          id: 'push-pr',
-          decision_kinds: ['approval'],
-          actions: ['push_and_pr'],
-          resource_selectors: ['*'],
-          environments: ['production'],
-          reversibility: 'reversible',
-          impact_limits: {
-            environments: ['production'],
-            reversibilities: ['reversible'],
-            max_affected_resources: 8,
-          },
-          budget_limits: {},
-          required_evidence: [],
-          required_checks: ['test'],
-          mode: 'delegated',
-        },
-      ],
-    }
-    expect(await recordDelegationPolicy(policy)).toMatchObject({ ok: true })
+    expect(await recordDelegationPolicy(fixtureDeliveryPolicy(seeded.repoId))).toMatchObject({
+      ok: true,
+    })
     const stageWorker = workerWith(async (input) => {
       const result = await happyWorker().run(input)
       if (!result.ok) throw new Error(result.error.detail)
@@ -886,6 +897,214 @@ describe('managed workflow runtime', () => {
       expect(projection.value.workflow.last_error).toContain('PR_MERGED_EVIDENCE_MISSING')
     expect(await tickManagedWorkflow(worker, seeded.workflowId)).toEqual({ ok: true, value: null })
   })
+
+  it.each(['pr_ready', 'merged'] as const)(
+    'archive 在 PR 返工后使用与当前交付证据匹配的 SHA_2 READY check target（%s）',
+    async (scenario) => {
+      const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), { completionTarget: scenario })
+      // 让 merged 场景的 check-gateway 自动合并评估稳定降级为 PR_READY + WAITING_HUMAN，
+      // 以便用受控 rework 决策模拟 PR 返工，而不是让自动 merge_pr 抢先进入 MERGING。
+      await asOwner((c) =>
+        c.query(`UPDATE repo SET protected_paths=$2::jsonb WHERE id=$1`, [
+          seeded.repoId,
+          JSON.stringify(['src/**']),
+        ]),
+      )
+      expect(await recordDelegationPolicy(fixtureDeliveryPolicy(seeded.repoId))).toMatchObject({
+        ok: true,
+      })
+      const roundWorker = (round: number) =>
+        workerWith(async (input) => {
+          const result = await happyWorker(round).run(input)
+          if (!result.ok) throw new Error(result.error.detail)
+          const output = { ...result.value.output } as Record<string, unknown>
+          delete output.requested_action
+          return output
+        })
+      const stageWorker = roundWorker(0)
+      const reworkStageWorker = roundWorker(1)
+      await tickUntil(
+        seeded.workflowId,
+        stageWorker,
+        (result) => result.status === 'WAITING_GATEWAY',
+      )
+      const node = await nodeRow(seeded.workflowId, 'ticket-1')
+      const worktree = join(seeded.worktreeRoot, `${seeded.workflowId.slice(0, 8)}-ticket-1`)
+      const sha1 = await head(worktree)
+      const headBranch = await git(worktree, 'branch', '--show-current')
+      const prUrl = 'https://example.test/pull/7'
+      const mergeSha = '9'.repeat(40)
+      const pushDeps = {
+        push: new GitCliPushGateway(),
+        pullRequests: {
+          async createPullRequest() {
+            return ok({ number: 7, url: prUrl, created: true })
+          },
+        },
+      }
+      expect(await runActionGatewayOnce(pushDeps)).toMatchObject({
+        ok: true,
+        value: { status: 'SUCCEEDED' },
+      })
+      let prHead = sha1
+      let prState: 'open' | 'closed' = 'open'
+      let prMerged = false
+      const observeChecks = () =>
+        runCheckGatewayOnce({
+          checks: {
+            async observeRequiredChecks(input) {
+              return ok({
+                ...input,
+                repo: 'acme/workflow',
+                prUrl,
+                prState: 'open',
+                headBranch,
+                baseBranch: 'main',
+                headSha: prHead,
+                checks: [
+                  {
+                    name: 'test',
+                    source: 'check_run',
+                    conclusion: 'success',
+                    externalId: 'success',
+                    detailsUrl: null,
+                  },
+                ],
+              })
+            },
+          },
+        })
+      expect(await observeChecks()).toMatchObject({ ok: true, value: { status: 'READY' } })
+      const firstRound = await listCheckEvidence({ taskId: node.ticket_task_id })
+      expect(firstRound).toHaveLength(1)
+      expect(firstRound[0]?.target).toMatchObject({ status: 'READY', head_sha: sha1 })
+
+      // 模拟 PR 返工：把 ticket 退回 execute，产生 SHA_2 并重新跑完 land 与 required checks。
+      // merged 场景下 check-gateway 会先自动评估合并门禁并降级为 PR_READY + WAITING_HUMAN；
+      // resolveManagedPrDecision 对 PR_READY 与 WAITING_HUMAN 都按同一受控返工路径写回 handoff。
+      const rework = await resolveManagedPrDecision({
+        taskId: node.ticket_task_id,
+        decision: 'rework',
+        headSha: sha1,
+        feedback: '返工修复',
+        now: new Date().toISOString(),
+      })
+      expect(rework).toMatchObject({ ok: true, value: { status: 'READY' } })
+      for (let index = 0; index < 4; index += 1) {
+        const ticked = await tickManagedTicket(reworkStageWorker, node.ticket_task_id)
+        if (!ticked.ok) throw new Error(ticked.error.detail)
+      }
+      const sha2 = await head(worktree)
+      expect(sha2).not.toBe(sha1)
+      prHead = sha2
+      expect(await runActionGatewayOnce(pushDeps)).toMatchObject({
+        ok: true,
+        value: { status: 'SUCCEEDED' },
+      })
+      expect(await observeChecks()).toMatchObject({ ok: true, value: { status: 'READY' } })
+      const reworked = await listCheckEvidence({ taskId: node.ticket_task_id })
+      const ready = reworked.filter((entry) => entry.target.status === 'READY')
+      expect(ready).toHaveLength(2)
+      expect(ready.find((entry) => entry.target.head_sha === sha1)).toBeDefined()
+      const sha2Target = ready.find((entry) => entry.target.head_sha === sha2)
+      if (sha2Target === undefined) throw new Error('缺少 SHA_2 的 READY check target')
+
+      if (scenario === 'merged') {
+        await asRole('keel_control', async (c) => {
+          const enqueued = await enqueueActionIntent(c, {
+            task_id: node.ticket_task_id,
+            project_id: seeded.repoId,
+            repo_id: seeded.repoId,
+            action: 'merge_pr',
+            remote_url: `file://${seeded.repo}`,
+            base_branch: 'main',
+            head_branch: headBranch,
+            head_sha: sha2,
+            diff_digest: sha2Target.target.diff_digest,
+            environment: 'production',
+            reversibility: 'partially_reversible',
+            affected_resources: [`file://${seeded.repo}`, 'base:main'],
+            pr_title: 'merge fixture',
+            pr_body: 'merge fixture',
+            pr_number: 7,
+            merge_method: 'squash',
+            delete_branch: false,
+            created_at: new Date().toISOString(),
+          })
+          // outbox 状态机只允许 PENDING→LEASED→EXECUTING→SUCCEEDED，逐级推进以写入合并结果。
+          await c.query(`UPDATE managed_action_outbox SET status='LEASED' WHERE id=$1`, [
+            enqueued.outboxId,
+          ])
+          await c.query(`UPDATE managed_action_outbox SET status='EXECUTING' WHERE id=$1`, [
+            enqueued.outboxId,
+          ])
+          await c.query(
+            `UPDATE managed_action_outbox SET status='SUCCEEDED',result=$2::jsonb WHERE id=$1`,
+            [enqueued.outboxId, JSON.stringify({ merge: { merge_sha: mergeSha } })],
+          )
+          const merged = await c.query(
+            `UPDATE managed_ticket_task
+             SET status='MERGED',handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,updated_at=now()
+             WHERE id=$1 AND status IN ('PR_READY','WAITING_HUMAN')`,
+            [
+              node.ticket_task_id,
+              JSON.stringify({
+                merge_gate: {
+                  pr_number: 7,
+                  pr_url: prUrl,
+                  head_sha: sha2,
+                  merge_sha: mergeSha,
+                  merge_method: 'squash',
+                  branch_deleted: false,
+                  merged_at: new Date().toISOString(),
+                },
+              }),
+            ],
+          )
+          if (merged.rowCount !== 1) throw new Error('无法把 ticket 置为 MERGED')
+        })
+        prState = 'closed'
+        prMerged = true
+      }
+
+      const pullRequests: NonNullable<ManagedWorkflowWorker['pullRequests']> = {
+        async getPullRequest() {
+          return ok({
+            number: 7,
+            url: prUrl,
+            state: prState,
+            merged: prMerged,
+            mergedAt: null,
+            mergeSha: prMerged ? mergeSha : null,
+            closedAt: null,
+            headBranch,
+            baseBranch: 'main',
+            headSha: prHead,
+          })
+        },
+      }
+      const result = await tickManagedWorkflow({ ...stageWorker, pullRequests }, seeded.workflowId)
+      expect(result).toMatchObject({ ok: true, value: { status: 'DONE' } })
+      const projection = await getManagedWorkflowProjection(seeded.workflowId)
+      if (!projection.ok) throw new Error(projection.error.detail)
+      expect(projection.value.workflow.status).toBe('DONE')
+      expect(projection.value.nodes[0]?.status).toBe('ARCHIVED')
+      const archive = projection.value.evidence.find((entry) => entry.stage === 'archive')
+      expect(archive?.input_commit).toBe(sha2)
+      expect(archive?.evidence).toMatchObject({
+        head_sha: sha2,
+        pr: { target_id: sha2Target.target.id, head_sha: sha2 },
+      })
+      if (scenario === 'merged') {
+        expect(archive?.evidence).toMatchObject({
+          merge_gate: { head_sha: sha2, merge_sha: mergeSha },
+          remote_pr: { disposition: 'MERGED', mergeSha },
+        })
+      }
+      const settled = await listCheckEvidence({ taskId: node.ticket_task_id })
+      expect(settled.filter((entry) => entry.target.status === 'READY')).toHaveLength(2)
+    },
+  )
 
   it('does not materialize a dependent ticket before its predecessor passes archive', async () => {
     const seeded = await seedWorkflow(fixtureRoutePlan('M', 2), {
