@@ -120,7 +120,7 @@ describe('--harness 取值清单不得漂移', () => {
   it('每处帮助文本里的 --harness 清单都与 HARNESS_IDS 一致', () => {
     const expected = HARNESS_IDS.join('|')
     expect(HARNESS_IDS.length).toBeGreaterThan(1)
-    for (const file of ['./run.ts', './poller.ts', './service.ts']) {
+    for (const file of ['./run.ts', './poller.ts', './service.ts', './managed.ts']) {
       const lists = harnessFlagLists(readFileSync(new URL(file, import.meta.url), 'utf8'))
       expect(lists.length, `${file} 未列出 --harness 取值`).toBeGreaterThan(0)
       for (const list of lists) {

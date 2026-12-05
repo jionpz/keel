@@ -7,25 +7,17 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Result } from '../contracts/errors.js'
 import type { TrialEvaluation } from '../control/trial.js'
 import { readTrialStatus } from '../control/trial-store.js'
 import { CLAUDE_CAPABILITIES } from '../execution/adapters/claude-code.js'
+import { CODEX_CAPABILITIES } from '../execution/adapters/codex.js'
 import { OMP_CAPABILITIES } from '../execution/adapters/omp.js'
 import { PI_CAPABILITIES } from '../execution/adapters/pi.js'
 import { tierOf } from '../execution/adapters/tier.js'
-import {
-  ompModelIdWithoutEffort,
-  selectManagedPiModel,
-} from '../execution/isolation/managed-env.js'
-import {
-  DEFAULT_BWRAP,
-  DEFAULT_SANDBOX_EXEC,
-  type OsSandboxBackend,
-} from '../execution/isolation/os-sandbox.js'
 import {
   checkElevatedReviewProfiles,
   loadModelRoutingSettings,
@@ -39,7 +31,7 @@ import {
   loadEnabledElevatedReviewRepos,
   resolveReviewHarnessForEnv,
 } from './elevated-review-preflight.js'
-import { type HarnessId, resolveHarness } from './harness-options.js'
+import { HARNESS_IDS, type HarnessId, resolveHarness } from './harness-options.js'
 
 type CommandOutcome = {
   readonly ok: boolean
@@ -50,6 +42,16 @@ type CommandOutcome = {
 type CredentialStatus = 'ready' | 'missing' | 'unknown'
 type Verification = 'native-live' | 'compat-live' | 'deterministic-only'
 export type DoctorScope = 'full' | 'ticket'
+
+export interface HarnessConfigSummary {
+  readonly config_present: boolean
+  readonly config_path: string | null
+  readonly skills_count: number
+  readonly mcp_count: number
+  readonly hooks_configured: boolean
+  readonly extensions_count: number
+  readonly hints: readonly string[]
+}
 
 export interface HarnessReadiness {
   readonly id: HarnessId
@@ -62,6 +64,7 @@ export interface HarnessReadiness {
     readonly status: CredentialStatus
     readonly method: string
   }
+  readonly config: HarnessConfigSummary
   readonly verification: Verification
   readonly evidence: string
   readonly limits: readonly string[]
@@ -100,7 +103,7 @@ export interface DoctorReport {
   }
   readonly managed_write: {
     readonly supported: boolean
-    readonly backend: OsSandboxBackend | null
+    readonly backend: 'host' | null
     readonly detail: string
   }
   readonly harnesses: readonly HarnessReadiness[]
@@ -116,6 +119,7 @@ export interface DoctorDeps {
   readonly arch?: string
   readonly nodeVersion?: string
   readonly env?: NodeJS.ProcessEnv
+  readonly homeDir?: string
   readonly now?: () => string
   readonly piModels?: () => unknown
   readonly elevatedReviewRepos?: () => Promise<readonly RepoElevatedReviewProfileCheckInput[]>
@@ -136,8 +140,7 @@ const SPECS: readonly HarnessSpec[] = [
     bin: 'omp',
     capabilities: OMP_CAPABILITIES,
     verification: 'native-live',
-    evidence:
-      'JT-01 Linux 原生 OMP 真实模型烟测、SIGKILL 恢复与工具负例；见 #86 与 implementation.md。',
+    evidence: 'JT-01 原生 OMP 真实模型烟测、SIGKILL 恢复与工具负例；宿主直连保留用户 ~/.omp 配置。',
     limits: [
       'managed 受控读取基于 Git 对象快照；调查绑定源必须是本地 Git 仓库。',
       '模型凭据只能由适配器能力与本地配置间接判断，doctor 不读取 token。',
@@ -148,7 +151,8 @@ const SPECS: readonly HarnessSpec[] = [
     bin: 'pi',
     capabilities: PI_CAPABILITIES,
     verification: 'compat-live',
-    evidence: 'JT-01 Pi 兼容 runner 真实烟测已通过；原生 Pi managed 写执行仍需在目标环境单独验收。',
+    evidence:
+      'JT-01 Pi 兼容 runner 真实烟测已通过；宿主直连保留用户 ~/.pi/agent 扩展、skills 与 MCP。',
     limits: [
       '不声明 CAP-RESUME 与 CAP-STRUCTURED_OUTPUT。',
       'headless 没有逐次审批通道；manual 模式明确拒绝。',
@@ -163,7 +167,19 @@ const SPECS: readonly HarnessSpec[] = [
       'Claude Code adapter 的契约、事件解析与 spawn 门禁有确定性测试；原生 managed 真实 E2E 尚未完成。',
     limits: [
       '未声明 CAP-STRUCTURED_OUTPUT；输出走 post_validate。',
-      '--bare 不读 OAuth/系统钥匙串，需要环境凭据或 Claude 自身配置登录态。',
+      '宿主直连保留 ~/.claude settings、MCP、hooks 与登录态；仅剔除父会话嵌套变量。',
+    ],
+  },
+  {
+    id: 'codex',
+    bin: 'codex',
+    capabilities: CODEX_CAPABILITIES,
+    verification: 'deterministic-only',
+    evidence:
+      'CodexAdapter 契约、事件解析（codex exec --json / resume --json）与 spawn 门禁已通过确定性测试；原生 managed 真实 E2E 尚未完成。',
+    limits: [
+      '未声明 CAP-COST 与 CAP-STRUCTURED_OUTPUT；用量仅统计 token，输出走 post_validate。',
+      'headless 没有逐次审批通道；manual 模式明确拒绝。',
     ],
   },
 ]
@@ -172,6 +188,7 @@ const HARNESS_LABEL: Readonly<Record<HarnessId, string>> = {
   omp: 'OMP',
   pi: 'Pi',
   claude: 'Claude Code',
+  codex: 'Codex',
 }
 
 function defaultRun(bin: string, args: readonly string[]): CommandOutcome {
@@ -214,6 +231,42 @@ function credentialFromEnv(env: NodeJS.ProcessEnv): CredentialStatus {
     : 'unknown'
 }
 
+/** 去除 OMP 模型串末尾的思考强度后缀（如 `:high` / `:max`）。 */
+function ompModelIdWithoutEffort(model: string): string {
+  return model.replace(/:(minimal|low|medium|high|xhigh|max)$/i, '')
+}
+
+/** 在宿主 Pi `models.json` 中定位匹配模型的 provider（支持本地与外网 provider）。 */
+function selectHostPiModel(raw: unknown, model: string): { readonly name: string } {
+  const providers =
+    typeof raw === 'object' &&
+    raw !== null &&
+    !Array.isArray(raw) &&
+    typeof (raw as { providers?: unknown }).providers === 'object' &&
+    (raw as { providers?: unknown }).providers !== null
+      ? ((raw as { providers: Record<string, unknown> }).providers ?? {})
+      : null
+  if (providers === null) throw new Error('Pi models.json 缺少 providers 对象')
+  for (const [name, cfg] of Object.entries(providers)) {
+    if (
+      typeof cfg !== 'object' ||
+      cfg === null ||
+      !Array.isArray((cfg as { models?: unknown }).models)
+    ) {
+      continue
+    }
+    const models = (cfg as { models: unknown[] }).models
+    for (const entry of models) {
+      if (typeof entry !== 'object' || entry === null) continue
+      const id = (entry as { id?: unknown }).id
+      if (typeof id === 'string' && (id === model || `${name}/${id}` === model)) {
+        return { name }
+      }
+    }
+  }
+  throw new Error(`Pi models.json 中未注册模型 ${model}`)
+}
+
 function claudeCredentials(
   deps: DoctorDeps,
   run: (bin: string, args: readonly string[]) => CommandOutcome,
@@ -233,22 +286,46 @@ function claudeCredentials(
   }
 }
 
+function codexCredentials(
+  deps: DoctorDeps,
+  run: (bin: string, args: readonly string[]) => CommandOutcome,
+): HarnessReadiness['credentials'] {
+  const env = deps.env ?? process.env
+  if (
+    [env.OPENAI_API_KEY, env.CODEX_API_KEY].some(
+      (value) => value !== undefined && value.trim() !== '',
+    )
+  ) {
+    return { status: 'ready', method: 'OPENAI_API_KEY / CODEX_API_KEY' }
+  }
+  const result = run('codex', ['login', 'status'])
+  const text = `${result.output}\n${result.stderr ?? ''}`.trim()
+  if (result.ok && /logged in/i.test(text)) {
+    return { status: 'ready', method: 'codex login status' }
+  }
+  if (/not logged in|logged out/i.test(text) || (!result.ok && result.errorCode === undefined)) {
+    return { status: 'missing', method: 'codex login status' }
+  }
+  return { status: 'unknown', method: 'codex login status 不可判定' }
+}
+
 function piCredentials(
   run: (bin: string, args: readonly string[]) => CommandOutcome,
   model: string | undefined,
   deps: DoctorDeps,
+  home: string,
 ): HarnessReadiness['credentials'] {
   if (model === undefined) {
-    return { status: 'unknown', method: '未指定 KEEL_MODEL；doctor 不读取宿主默认模型' }
+    return { status: 'unknown', method: '未指定 KEEL_MODEL；将沿用用户 ~/.pi/agent 默认模型配置' }
   }
   let provider: string
   try {
     const models =
       deps.piModels?.() ??
-      JSON.parse(readFileSync(join(homedir(), '.pi', 'agent', 'models.json'), 'utf8'))
-    provider = selectManagedPiModel(models, model).name
+      JSON.parse(readFileSync(join(home, '.pi', 'agent', 'models.json'), 'utf8'))
+    provider = selectHostPiModel(models, model).name
   } catch {
-    return { status: 'missing', method: 'Pi managed 模型配置不可用；未探测凭据' }
+    return { status: 'missing', method: 'Pi 模型配置不可用或未注册该模型；未探测凭据' }
   }
   const result = run('pi', [
     'auth',
@@ -276,7 +353,7 @@ function ompCredentials(
   model: string | undefined,
 ): HarnessReadiness['credentials'] {
   if (model === undefined) {
-    return { status: 'unknown', method: '未指定 KEEL_MODEL；未检查具体模型' }
+    return { status: 'unknown', method: '未指定 KEEL_MODEL；将沿用用户 ~/.omp/agent 默认模型配置' }
   }
   const result = run('omp', ['models', '--json'])
   if (!result.ok) return { status: 'unknown', method: 'OMP 模型目录不可读取' }
@@ -297,10 +374,188 @@ function ompCredentials(
   }
 }
 
+function countDirEntries(dir: string): number {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).filter((entry) => !entry.name.startsWith('.'))
+      .length
+  } catch {
+    return 0
+  }
+}
+
+function readJsonRecord(filePath: string): Record<string, unknown> | null {
+  try {
+    if (!existsSync(filePath)) return null
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+}
+
+function objectKeysCount(value: unknown): number {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? Object.keys(value).length
+    : 0
+}
+
+function inspectCodexToml(filePath: string): {
+  readonly mcpCount: number
+  readonly deprecatedKeys: boolean
+} {
+  try {
+    const content = readFileSync(filePath, 'utf8')
+    const mcpServers = new Set<string>()
+    let section = ''
+    let deprecatedKeys = false
+    for (const raw of content.split(/\r?\n/)) {
+      const line = raw.replace(/#.*$/, '').trim()
+      if (line === '') continue
+      const header = line.match(/^\[([^\]]+)\]$/)
+      if (header !== null) {
+        section = header[1]?.trim() ?? ''
+        const mcpMatch = section.match(/^mcp_servers\.([^\s.]+)/)
+        if (mcpMatch?.[1] !== undefined) mcpServers.add(mcpMatch[1])
+        continue
+      }
+      if (section === '' && /^approval_mode\s*=/.test(line)) {
+        deprecatedKeys = true
+      } else if (section === 'features' && /^web_search_request\s*=/.test(line)) {
+        deprecatedKeys = true
+      }
+    }
+    return { mcpCount: mcpServers.size, deprecatedKeys }
+  } catch {
+    return { mcpCount: 0, deprecatedKeys: false }
+  }
+}
+
+function inspectHarnessConfig(
+  id: HarnessId,
+  home: string,
+  available: boolean,
+  credentials: HarnessReadiness['credentials'],
+): HarnessConfigSummary {
+  const hints: string[] = []
+  const sharedSkills = countDirEntries(join(home, '.agents', 'skills'))
+
+  if (id === 'omp') {
+    const candidates = [
+      join(home, '.omp', 'agent', 'config.yml'),
+      join(home, '.omp', 'agent', 'config.yaml'),
+      join(home, '.omp', 'agent', 'settings.json'),
+    ]
+    const configPath = candidates.find((p) => existsSync(p)) ?? null
+    const settings = readJsonRecord(join(home, '.omp', 'agent', 'settings.json'))
+    const mcpDoc = readJsonRecord(join(home, '.omp', 'agent', 'mcp.json'))
+    const skillsCount = countDirEntries(join(home, '.omp', 'agent', 'skills')) + sharedSkills
+    const extensionsCount =
+      countDirEntries(join(home, '.omp', 'agent', 'extensions')) +
+      countDirEntries(join(home, '.omp', 'extensions'))
+    const mcpCount = objectKeysCount(mcpDoc?.mcpServers) + objectKeysCount(settings?.mcpServers)
+    const hooksConfigured =
+      existsSync(join(home, '.omp', 'agent', 'hooks.json')) || objectKeysCount(settings?.hooks) > 0
+    if (!available) hints.push('请安装 omp CLI 并确认其位于 PATH 中。')
+    if (configPath === null)
+      hints.push('未检测到 ~/.omp/agent 配置文件，可先在宿主初始化 OMP 配置与模型。')
+    if (credentials.status === 'missing') hints.push('请检查 OMP 模型目录与 provider 凭据配置。')
+    return {
+      config_present: configPath !== null,
+      config_path: configPath,
+      skills_count: skillsCount,
+      mcp_count: mcpCount,
+      hooks_configured: hooksConfigured,
+      extensions_count: extensionsCount,
+      hints,
+    }
+  }
+
+  if (id === 'pi') {
+    const candidates = [
+      join(home, '.pi', 'agent', 'settings.json'),
+      join(home, '.pi', 'agent', 'models.json'),
+    ]
+    const configPath = candidates.find((p) => existsSync(p)) ?? null
+    const settings = readJsonRecord(join(home, '.pi', 'agent', 'settings.json'))
+    const mcpDoc = readJsonRecord(join(home, '.pi', 'agent', 'mcp.json'))
+    const skillsCount = countDirEntries(join(home, '.pi', 'agent', 'skills')) + sharedSkills
+    const extensionsCount = countDirEntries(join(home, '.pi', 'agent', 'extensions'))
+    const mcpCount = objectKeysCount(mcpDoc?.mcpServers) + objectKeysCount(settings?.mcpServers)
+    const hooksConfigured = objectKeysCount(settings?.hooks) > 0
+    if (!available) hints.push('请安装 Pi coding agent（pi）并确认其位于 PATH 中。')
+    if (configPath === null)
+      hints.push('未检测到 ~/.pi/agent/settings.json 或 models.json，建议先完善宿主配置。')
+    if (credentials.status === 'missing')
+      hints.push('请运行 `pi auth login` 或检查 ~/.pi/agent/models.json。')
+    return {
+      config_present: configPath !== null,
+      config_path: configPath,
+      skills_count: skillsCount,
+      mcp_count: mcpCount,
+      hooks_configured: hooksConfigured,
+      extensions_count: extensionsCount,
+      hints,
+    }
+  }
+
+  if (id === 'claude') {
+    const settingsPath = join(home, '.claude', 'settings.json')
+    const configPresent = existsSync(settingsPath)
+    const settings = readJsonRecord(settingsPath)
+    const claudeJson = readJsonRecord(join(home, '.claude.json'))
+    const skillsCount = countDirEntries(join(home, '.claude', 'skills')) + sharedSkills
+    const extensionsCount = countDirEntries(join(home, '.claude', 'plugins'))
+    const mcpCount = objectKeysCount(settings?.mcpServers) + objectKeysCount(claudeJson?.mcpServers)
+    const hooksConfigured = objectKeysCount(settings?.hooks) > 0
+    if (!available) hints.push('请安装 Claude Code CLI（claude）并确认其位于 PATH 中。')
+    if (!configPresent)
+      hints.push('未检测到 ~/.claude/settings.json，当前将按 Claude 默认配置运行。')
+    if (credentials.status === 'missing')
+      hints.push('请运行 `claude auth login` 或设置 ANTHROPIC_API_KEY。')
+    return {
+      config_present: configPresent,
+      config_path: configPresent ? settingsPath : null,
+      skills_count: skillsCount,
+      mcp_count: mcpCount,
+      hooks_configured: hooksConfigured,
+      extensions_count: extensionsCount,
+      hints,
+    }
+  }
+
+  const codexConfigPath = join(home, '.codex', 'config.toml')
+  const codexPresent = existsSync(codexConfigPath)
+  const parsedToml = codexPresent
+    ? inspectCodexToml(codexConfigPath)
+    : { mcpCount: 0, deprecatedKeys: false }
+  const skillsCount = countDirEntries(join(home, '.codex', 'skills')) + sharedSkills
+  const hooksConfigured = existsSync(join(home, '.codex', 'hooks.json'))
+  if (!available) hints.push('请安装 Codex CLI（codex）并确认其位于 PATH 中。')
+  if (!codexPresent) hints.push('未检测到 ~/.codex/config.toml，可先在宿主初始化 Codex 配置。')
+  if (parsedToml.deprecatedKeys) {
+    hints.push(
+      '~/.codex/config.toml 含旧版配置键（如 approval_mode 或 features.web_search_request），建议清理以避免启动告警。',
+    )
+  }
+  if (credentials.status === 'missing') hints.push('请运行 `codex login` 或设置 OPENAI_API_KEY。')
+  return {
+    config_present: codexPresent,
+    config_path: codexPresent ? codexConfigPath : null,
+    skills_count: skillsCount,
+    mcp_count: parsedToml.mcpCount,
+    hooks_configured: hooksConfigured,
+    extensions_count: 0,
+    hints,
+  }
+}
+
 function probeHarness(
   spec: HarnessSpec,
   deps: DoctorDeps,
   model: string | undefined,
+  home: string,
 ): HarnessReadiness {
   const run = deps.run ?? defaultRun
   const versionResult = run(spec.bin, ['--version'])
@@ -310,9 +565,11 @@ function probeHarness(
     ? { status: 'unknown' as const, method: '二进制不可用，未探测凭据' }
     : spec.id === 'claude'
       ? claudeCredentials(deps, run)
-      : spec.id === 'pi'
-        ? piCredentials(run, model, deps)
-        : ompCredentials(run, model)
+      : spec.id === 'codex'
+        ? codexCredentials(deps, run)
+        : spec.id === 'pi'
+          ? piCredentials(run, model, deps, home)
+          : ompCredentials(run, model)
   return {
     id: spec.id,
     binary: spec.bin,
@@ -321,6 +578,7 @@ function probeHarness(
     tier: tierOf(spec.capabilities),
     capabilities: spec.capabilities,
     credentials,
+    config: inspectHarnessConfig(spec.id, home, available, credentials),
     verification: spec.verification,
     evidence: spec.evidence,
     limits: spec.limits,
@@ -332,77 +590,28 @@ function safeDetail(error: unknown): string {
   return text.replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgres://***').slice(0, 1000)
 }
 
-const BWRAP_PROBE_ARGS = [
-  '--unshare-user',
-  '--unshare-pid',
-  '--unshare-net',
-  '--die-with-parent',
-  '--ro-bind',
-  '/',
-  '/',
-  'true',
-] as const
-
 function managedWriteReadiness(
   platform: NodeJS.Platform,
-  run: (bin: string, args: readonly string[]) => CommandOutcome,
+  gitAvailable: boolean,
 ): DoctorReport['managed_write'] {
-  if (platform === 'darwin') {
-    const probe = run(DEFAULT_SANDBOX_EXEC, ['-p', '(version 1)(allow default)', '/usr/bin/true'])
-    if (!probe.ok) {
-      return {
-        supported: false,
-        backend: null,
-        detail: `无法启动 ${DEFAULT_SANDBOX_EXEC}；managed 写执行拒绝无沙箱运行`,
-      }
-    }
+  if (platform !== 'darwin' && platform !== 'linux') {
     return {
-      supported: true,
-      backend: 'macos-sandbox-exec',
-      detail: 'macOS sandbox-exec 可启动；实际文件、网络与凭据边界仍需真实负例验证',
+      supported: false,
+      backend: null,
+      detail: `managed 写执行当前仅支持 macOS 与 Linux 宿主环境；当前 ${platform} 不支持`,
     }
   }
-
-  if (platform === 'linux') {
-    let probe = run('bwrap', BWRAP_PROBE_ARGS)
-    if (!probe.ok && probe.errorCode === 'ENOENT') {
-      const fallback = run(DEFAULT_BWRAP, BWRAP_PROBE_ARGS)
-      if (fallback.ok || fallback.errorCode !== 'ENOENT') probe = fallback
-    }
-    if (!probe.ok) {
-      const text = `${probe.stderr ?? ''}\n${probe.output}`.trim()
-      if (probe.errorCode === 'ENOENT') {
-        return {
-          supported: false,
-          backend: null,
-          detail:
-            '找不到 bubblewrap（bwrap）；请安装（如 apt install bubblewrap），managed 写执行拒绝无沙箱运行',
-        }
-      }
-      if (/uid map|userns|namespace|permission denied|eperm|operation not permitted/i.test(text)) {
-        return {
-          supported: false,
-          backend: null,
-          detail: `bubblewrap 无法创建非特权 user namespace（可能受 AppArmor/sysctl kernel.apparmor_restrict_unprivileged_userns 限制）：${text || 'EPERM'}`,
-        }
-      }
-      return {
-        supported: false,
-        backend: null,
-        detail: `无法启动 bubblewrap（bwrap）${text ? `：${text}` : ''}；managed 写执行拒绝无沙箱运行`,
-      }
-    }
+  if (!gitAvailable) {
     return {
-      supported: true,
-      backend: 'linux-bwrap',
-      detail: 'Linux bubblewrap（bwrap）可启动；实际文件、网络与凭据边界仍需真实负例验证',
+      supported: false,
+      backend: null,
+      detail: '缺少 git，无法创建独立私有工作树进行宿主直连写执行',
     }
   }
-
   return {
-    supported: false,
-    backend: null,
-    detail: `managed 写执行仅支持 macOS sandbox-exec 与 Linux bubblewrap；当前 ${platform} 不支持`,
+    supported: true,
+    backend: 'host',
+    detail: '宿主直连写执行就绪（独立私有 Git 克隆 + 控制面环境脱敏 + 进程组清理）',
   }
 }
 
@@ -456,9 +665,10 @@ export async function collectDoctorReport(
   const now = deps.now ?? (() => new Date().toISOString())
   const observedAt = now()
   const env = deps.env ?? process.env
+  const home = deps.homeDir ?? homedir()
   const requestedModel = env.KEEL_MODEL?.trim()
   const model = requestedModel === '' ? undefined : requestedModel
-  const harnesses = SPECS.map((spec) => probeHarness(spec, deps, model))
+  const harnesses = SPECS.map((spec) => probeHarness(spec, deps, model, home))
   const selected = harnesses.find((harness) => harness.id === selectedHarness)
   if (selected === undefined) throw new Error(`未知 harness：${selectedHarness}`)
   const databaseRaw = await (deps.database ?? defaultDatabase)()
@@ -472,7 +682,7 @@ export async function collectDoctorReport(
   const managedRead = git
     ? { supported: true, detail: 'Git 对象快照受控读取可用' }
     : { supported: false, detail: '缺少 git，无法进行受控快照读取' }
-  const managedWrite = managedWriteReadiness(platform, run)
+  const managedWrite = managedWriteReadiness(platform, git)
   const blockers: string[] = []
   const warnings: string[] = []
 
@@ -487,19 +697,19 @@ export async function collectDoctorReport(
       `选定 Harness（${HARNESS_LABEL[selected.id]}）模型或凭据不可用：${selected.credentials.method}`,
     )
   if (selected.verification === 'deterministic-only')
-    blockers.push(`选定 Harness（${HARNESS_LABEL[selected.id]}）尚未完成原生 live 验收`)
+    warnings.push(
+      `选定 Harness（${HARNESS_LABEL[selected.id]}）当前只有确定性契约测试证据，尚未完成原生 live 验收。`,
+    )
   if (scope === 'full' && !managedRead.supported)
     blockers.push(`managed_read：${managedRead.detail}`)
   if (!managedWrite.supported) blockers.push(`managed_write：${managedWrite.detail}`)
   if (platform !== 'darwin' && platform !== 'linux')
     warnings.push(
-      '写沙箱目前仅支持 macOS sandbox-exec 与 Linux bubblewrap；当前平台无法执行 managed 写阶段。',
+      'managed 写执行目前仅支持 macOS 与 Linux 宿主环境；当前平台无法执行 managed 写阶段。',
     )
   if (githubToken === undefined) blockers.push('GitHub 凭据不可用，ingress 与 PR 网关会阻断')
   if (selected.credentials.status === 'unknown')
     warnings.push(`选定 Harness 凭据未验证：${selected.credentials.method}`)
-  if (selected.id === 'claude')
-    warnings.push('Claude Code 只有确定性契约证据，不应在支持矩阵标为生产已验证。')
   if (selected.id === 'pi') warnings.push('Pi 兼容烟测不等同原生 Pi managed 写执行验收。')
   if (run('pg_dump', ['--version']).ok === false) blockers.push('缺少 pg_dump，无法执行一致性备份')
   if (!git) blockers.push('缺少 git，无法执行工作树与 PR 流程')
@@ -560,29 +770,36 @@ function printHuman(report: DoctorReport): void {
     `keel doctor: ${report.ok ? 'READY' : 'BLOCKED'} harness=${report.selected_harness} ` +
       `scope=${report.scope} platform=${report.environment.platform}/${report.environment.arch} ` +
       `database=${report.database.status} managed_read=${report.managed_read.supported} ` +
-      `managed_write=${report.managed_write.supported}`,
+      `managed_write=${report.managed_write.supported}(${report.managed_write.backend ?? 'none'})`,
   )
   for (const harness of report.harnesses) {
     console.log(
       `- ${harness.id}: ${harness.available ? (harness.version ?? 'available') : 'missing'} ` +
         `tier=${harness.tier} credentials=${harness.credentials.status} ` +
-        `verification=${harness.verification}`,
+        `verification=${harness.verification} ` +
+        `config=${harness.config.config_present ? 'present' : 'absent'} ` +
+        `skills=${harness.config.skills_count} mcp=${harness.config.mcp_count} ` +
+        `hooks=${harness.config.hooks_configured ? 'yes' : 'no'} ext=${harness.config.extensions_count}`,
     )
+    for (const hint of harness.config.hints) {
+      console.log(`  hint (${harness.id}): ${hint}`)
+    }
   }
   for (const blocker of report.blockers) console.log(`blocker: ${blocker}`)
   for (const warning of report.warnings) console.log(`warning: ${warning}`)
 }
 
 export async function doctorMain(argv: readonly string[], deps: DoctorDeps = {}): Promise<void> {
+  const harnessList = HARNESS_IDS.join('|')
   try {
     const { positionals, flags } = parseArgs(argv)
     if (positionals.length > 0) throw new Error(`不接受位置参数：${positionals.join(' ')}`)
     if (flags.help === true) {
-      console.log(`用法: keel doctor [--harness omp|claude|pi] [--scope full|ticket] [--json]
+      console.log(`用法: keel doctor [--harness ${harnessList}] [--scope full|ticket] [--json]
 
-只读探测数据库 schema、Harness 二进制/凭据、GitHub 凭据、备份工具、
-managed 平台能力与试运行门槛。--scope full（默认）同时要求调查读取与
-ticket 写执行；--scope ticket 只要求写执行。不会调用模型、访问 GitHub 或认领队列。`)
+只读探测数据库 schema、四类宿主 Harness 二进制/凭据与用户配置（skills/MCP/hooks/extensions）、
+GitHub 凭据、备份工具、managed 宿主执行能力与试运行门槛。--scope full（默认）同时要求调查读取与
+ticket 写执行；--scope ticket 只要求写执行。不会调用模型、访问 GitHub、认领队列或输出任何秘钥。`)
       return
     }
     for (const key of Object.keys(flags)) {
@@ -590,7 +807,7 @@ ticket 写执行；--scope ticket 只要求写执行。不会调用模型、访�
     }
     const harnessRaw = flags.harness
     if (harnessRaw !== undefined && typeof harnessRaw !== 'string')
-      throw new Error('--harness 需要 omp|claude|pi')
+      throw new Error(`--harness 需要 ${harnessList}`)
     const selected = resolveHarness(harnessRaw, (deps.env ?? process.env).KEEL_HARNESS)
     if (!selected.ok) throw new Error(selected.error.detail)
     const scopeRaw = flags.scope

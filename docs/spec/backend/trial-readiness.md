@@ -49,41 +49,42 @@
 ## 4. CLI
 
 ```bash
-keel doctor [--harness omp|claude|pi] [--scope full|ticket] [--json]
+keel doctor [--harness omp|claude|pi|codex] [--scope full|ticket] [--json]
 keel trial-start --projects UUID_A,UUID_B --confirm [--note TEXT]
 keel trial-status [--json] [--require-eligible]
 keel trial-stop --reason TEXT --confirm
 ```
 
-`doctor` 只读：探测二进制/版本/capability/tier、凭据可判定性、数据库 schema、
-GitHub 凭据、`git`/`pg_dump`、Git 对象快照 managed 读取能力与试运行状态。
-它不调用模型、不访问 GitHub、不认领队列，也不读取或输出 token。
+`doctor` 只读：探测四类宿主 Harness 二进制/版本/capability/tier、凭据可判定性、宿主用户配置摘要
+（`config_present`/`config_path`/`skills_count`/`mcp_count`/`hooks_configured`/`extensions_count`/`hints`）、
+数据库 schema、GitHub 凭据、`git`/`pg_dump`、Git 对象快照 managed 读取能力与试运行状态。
+它不调用模型、不访问 GitHub、不认领队列，也不读取或输出任何 token。
 
-`--scope full` 是默认范围，同时检查调查读取与 managed 执行沙箱；
+`--scope full` 是默认范围，同时检查调查读取与宿主直连执行前提；
 `--scope ticket` 只检查 ticket/workflow 写执行所需能力，作为向后兼容选项。
-报告始终分别列出 `managed_read` 与 `managed_write`：
+报告始终分别列出 `managed_read` 与 `managed_write`（`backend: 'host' | null`）：
 ticket 范围通过不表示调查读取受支持，也不改变任何动作授权或 Harness 验收等级。
 
-当前安全读取已改为 Git 对象快照（[ADR-0016](../../adr/0016-managed-read-git-snapshot.md)），
-Linux 与 macOS 均可用（要求绑定源为 Git 仓库）；写执行沙箱仍只支持 macOS
-`sandbox-exec`。因此 macOS 在默认 `--scope full` 下即可就绪；Linux 缺少写执行后端时
-仍必须阻断，不能仅因受控读取可用而报告完整就绪。沙箱引擎探测只证明它能启动；
-文件、网络与凭据边界仍由实际执行 profile 及真实负例验证。
+按 [ADR-0021](../../adr/0021-host-harness-execution-and-codex.md)，Keel 已退役 OS 沙箱，
+Linux 与 macOS 均以宿主直连执行（`backend: 'host'`，配合独立私有 Git 克隆、`sanitizeHostExecutorEnv`
+与进程组 `SIGTERM -> SIGKILL` 清理）就绪；安全读取继续使用 Git 对象快照
+（[ADR-0016](../../adr/0016-managed-read-git-snapshot.md)）。
 
 支持矩阵口径：
 
 | Harness | tier | 验证等级 | 说明 |
 |---|---|---|---|
-| OMP | L2 | `native-live` | Linux 原生真实模型、SIGKILL 恢复、工具负例与 ticket E2E |
-| Pi | L0 | `compat-live` | 兼容 runner 历史烟测；本轮 macOS managed ticket 已有真实 PR/CI 证据，完整原生验收未完成 |
-| Claude Code | L2 | `deterministic-only` | adapter 契约/事件解析/spawn 门禁；原生 managed E2E 未验 |
+| OMP | L2 | `native-live` | 原生真实模型、SIGKILL 恢复、工具负例与 ticket E2E；保留宿主 `~/.omp` |
+| Pi | L0 | `compat-live` | 兼容 runner 历史烟测与 macOS ticket 实测；保留宿主 `~/.pi/agent` |
+| Claude Code | L2 | `deterministic-only` | adapter 契约/事件解析/spawn 门禁；保留宿主 `~/.claude` |
+| Codex | L1 | `deterministic-only` | adapter 契约/事件解析/spawn 门禁；保留宿主 `~/.codex` |
 
 `doctor.ok` 只描述所选范围的环境前提，不代表生产准入，也不替代 `trial-start`
 对项目数的检查、真实 Harness 验收或独立评测。`doctor.ok=false` 时列出硬阻断；
-凭据只能间接判定时不得写成“已验证”。当前实现中
-OMP 不直接读 token：模型目录命中时凭据状态为 `unknown`，不命中时为 `missing`
-（表示模型/凭据前提不满足）；Pi 用 `pi auth check --no-refresh`，Claude 用环境变量
-或 `claude auth status --json`。
+`deterministic-only` 验证等级只进入 `warnings` 而不阻塞 `doctor.ok`。
+凭据只能间接判定时不得写成“已验证”：OMP 目录命中时为 `unknown`、不命中时为 `missing`；
+Pi 用 `pi auth check --no-refresh`；Claude 用环境变量或 `claude auth status --json`；
+Codex 用 `OPENAI_API_KEY`/`CODEX_API_KEY` 或 `codex login status`。
 
 2026-11-11 启动的受限窗口已通过 Pi → 本机 Magpie →
 `opencode-go/deepseek-v4.1-flash`、`thinking=max` 实际完成 App、API 两个 ticket 的
