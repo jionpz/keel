@@ -14,7 +14,7 @@ describe('selectRecovery', () => {
     ['observation', 'observe', 'observation'],
     ['infrastructure', 'retry_stage', 'infrastructure'],
     ['environment', 'reverify', 'verification'],
-    ['unknown', 'reverify', 'verification'],
+    ['unknown', 'rework', 'code'],
     ['guard', 'rework', 'code'],
     ['permission', 'stop', null],
     ['protocol', 'stop', null],
@@ -26,18 +26,16 @@ describe('selectRecovery', () => {
     })
   })
 
-  it('同一绑定只重验一次，失败且仍有代码返工额度时自动进入 rework，其他 SHA 独立计算', () => {
+  it('unknown 失败有返工额度时直接进入 rework，environment 只重验一次，各绑定独立计算', () => {
     const history: RecoveryInput['history'] = [
       { action: 'reverify', stage: input.stage, binding: input.binding, fingerprint: 'earlier' },
     ]
-    expect(selectRecovery({ ...input, history })).toMatchObject({
+    expect(selectRecovery({ ...input })).toMatchObject({
       action: 'rework',
       reason: 'reverify_failed_auto_rework',
       budget: 'code',
     })
-    expect(
-      selectRecovery({ ...input, history, remaining: { ...input.remaining, code: 0 } }),
-    ).toMatchObject({
+    expect(selectRecovery({ ...input, remaining: { ...input.remaining, code: 0 } })).toMatchObject({
       action: 'decide',
       reason: 'budget_exhausted',
       budget: null,
@@ -62,11 +60,16 @@ describe('selectRecovery', () => {
       reason: 'environment_failure',
     })
     expect(
-      selectRecovery({ ...input, binding: { ...input.binding, commit: 'different' }, history }),
+      selectRecovery({
+        ...input,
+        binding: { ...input.binding, commit: 'different' },
+        failure: { ...input.failure, kind: 'environment' },
+        history,
+      }),
     ).toMatchObject({ action: 'reverify' })
   })
 
-  it('授权必须匹配当前证据且没有用完额度', () => {
+  it('授权匹配时可直接 rework，未匹配或额度耗尽按对应策略处理', () => {
     const authorization = {
       action: 'rework',
       stage: input.stage,
@@ -74,13 +77,16 @@ describe('selectRecovery', () => {
       fingerprint: input.failure.fingerprint,
       evidenceRef: input.failure.evidenceRef,
     } as const
-    expect(selectRecovery({ ...input, authorization })).toMatchObject({ action: 'rework' })
+    expect(selectRecovery({ ...input, authorization })).toMatchObject({
+      action: 'rework',
+      reason: 'authorized_rework',
+    })
     expect(
       selectRecovery({
         ...input,
         authorization: { ...authorization, evidenceRef: 'different' },
       }),
-    ).toMatchObject({ action: 'reverify' })
+    ).toMatchObject({ action: 'rework', reason: 'reverify_failed_auto_rework' })
     expect(
       selectRecovery({ ...input, authorization, remaining: { ...input.remaining, code: 0 } }),
     ).toMatchObject({ action: 'decide', reason: 'budget_exhausted' })

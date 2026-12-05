@@ -148,13 +148,12 @@ export function selectRecovery(input: RecoveryInput): RecoverySelection {
     authorization.evidenceRef === evidenceRef
   )
     return choose('rework', 'authorized_rework')
-  const selection = choose('reverify', 'verify_same_commit')
-  if (selection.action === 'decide') {
-    if (failure.kind === 'environment') return decide('environment_failure')
-    if (failure.kind === 'unknown' && selection.reason === 'no_progress') {
-      return choose('rework', 'reverify_failed_auto_rework')
-    }
-    return selection
+  const selection =
+    failure.kind === 'environment'
+      ? choose('reverify', 'verify_same_commit')
+      : choose('rework', 'reverify_failed_auto_rework')
+  if (selection.action === 'decide' && failure.kind === 'environment') {
+    return decide('environment_failure')
   }
   return selection
 }

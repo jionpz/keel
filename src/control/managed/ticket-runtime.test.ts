@@ -13,7 +13,7 @@ import { ZERO_USAGE } from '../../contracts/types.js'
 import { ticketWorkerFromAdapter } from '../../execution/ticket-stage-runner.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { ManagedTicketStageResult, RepoVerificationContract } from '../../generated/managed.js'
-import { sha256Text } from '../../shared/canonical-json.js'
+import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import {
   MANAGED_STAGE_CLEANUP_MS,
   MANAGED_STAGE_TIMEOUT_MS,
@@ -27,6 +27,7 @@ import {
   recordProjectDecision,
 } from './decision-store.js'
 import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
+import { stageGateDigest, validateTicketPackage } from './ticket-protocol.js'
 import {
   createManagedTicketTask,
   getManagedTicket,
@@ -296,14 +297,90 @@ async function bindWorkflowIssue(
   })
 }
 
-async function advanceAutoVerifyRework(taskId: string, worker: ManagedTicketWorker) {
-  expect(await tickManagedTicket(worker, taskId)).toMatchObject({
-    ok: true,
-    value: { status: 'READY', stage: 'verify' },
-  })
-  expect(await getManagedTicket(taskId)).toMatchObject({
-    ok: true,
-    value: { status: 'READY', current_stage: 'execute' },
+async function seedPendingReverify(root: string, taskId: string) {
+  const worktreePath = await realpath(root)
+  const branch = await git(root, 'rev-parse', '--abbrev-ref', 'HEAD')
+  const commit = await head(root)
+  await asRole('keel_control', async (c) => {
+    const task = (
+      await c.query<{ package_digest: string; baseline_commit: string; attempts: number }>(
+        'SELECT package_digest, baseline_commit, attempts FROM managed_ticket_task WHERE id=$1',
+        [taskId],
+      )
+    ).rows[0]
+    if (task === undefined) throw new Error('missing task for reverify fixture')
+    const pkgRow = (
+      await c.query<{ body: unknown }>('SELECT body FROM managed_package WHERE digest=$1', [
+        task.package_digest,
+      ])
+    ).rows[0]
+    const parsedPkg = validateTicketPackage(pkgRow?.body)
+    if (!parsedPkg.ok) throw new Error(parsedPkg.error.detail)
+    const verifyDef = parsedPkg.value.package.stages.find((s) => s.stage === 'verify')
+    if (verifyDef === undefined) throw new Error('missing verify stage definition')
+    const gate = stageGateDigest(verifyDef)
+    const stageId = randomUUID()
+    const attempt = Number(task.attempts) + 1
+    const res: ManagedTicketStageResult = { ...verifyFailure(), worktree_head: commit }
+    const binding = {
+      commit,
+      packageDigest: task.package_digest,
+      workspace: sha256CanonicalJson({
+        path: worktreePath,
+        branch,
+        baseline: task.baseline_commit,
+        gate,
+      }),
+    }
+    const evidence = {
+      git: {
+        baseline_commit: task.baseline_commit,
+        input_commit: commit,
+        output_commit: commit,
+        branch,
+        clean: true,
+        diff_digest: null,
+      },
+      checks: res.checks ?? [],
+      recovery: {
+        binding,
+        failure: { kind: 'environment', fingerprint: 'env-flake', evidenceRef: stageId },
+        selection: {
+          action: 'reverify',
+          reason: 'verify_same_commit',
+          evidenceRef: stageId,
+          budget: 'verification',
+        },
+      },
+    }
+    await c.query(
+      `INSERT INTO managed_ticket_stage(
+         id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,
+         input_digest,output_commit,output_digest,evidence_digest,result,evidence,usage,
+         gate_digest,error,ended_at
+       ) VALUES($1,$2,'verify',$3,'FAILED',$4,$5,$6,$7,$6,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13,'VERIFICATION_FAILED',now())`,
+      [
+        stageId,
+        taskId,
+        attempt,
+        task.package_digest,
+        task.baseline_commit,
+        commit,
+        sha256CanonicalJson({ seeded: true }),
+        sha256CanonicalJson(res),
+        sha256CanonicalJson(evidence),
+        JSON.stringify(res),
+        JSON.stringify(evidence),
+        JSON.stringify(ZERO_USAGE),
+        gate,
+      ],
+    )
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET attempts=$2, status='READY', current_stage='verify', last_error='VERIFICATION_FAILED'
+       WHERE id=$1`,
+      [taskId, attempt],
+    )
   })
 }
 
@@ -1167,6 +1244,16 @@ describe('managed ticket runtime', () => {
             },
           }
         }
+        if (input.stage === 'execute' && verifyRuns > 0) {
+          const commit = await commitFile(root, 'feature.txt', 'implemented after verify rework\n')
+          return {
+            ok: true,
+            value: {
+              output: success('execute', { commit, worktree_head: commit }),
+              usage: ZERO_USAGE,
+            },
+          }
+        }
         return happy.run(input)
       },
     }
@@ -1175,14 +1262,18 @@ describe('managed ticket runtime', () => {
       ok: true,
       value: { stage: 'execute' },
     })
-    const execute = (await listManagedTicketStages(taskId)).find(
-      (record) => record.stage === 'execute',
-    )
-    if (execute === undefined) throw new Error('missing execute stage')
     expect(await tickManagedTicket(worker, taskId)).toMatchObject({
       ok: true,
       value: { stage: 'verify', status: 'READY' },
     })
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { stage: 'execute', status: 'READY' },
+    })
+    const execute = (await listManagedTicketStages(taskId)).findLast(
+      (record) => record.stage === 'execute',
+    )
+    if (execute === undefined) throw new Error('missing execute stage')
     expect(await tickManagedTicket(worker, taskId)).toMatchObject({
       ok: true,
       value: { stage: 'verify', status: 'READY' },
@@ -1281,15 +1372,15 @@ describe('managed ticket runtime', () => {
   })
 
   it.each([
-    { routeSize: 'XS', workflowSize: undefined, mustStop: false, expected: 1 },
-    { routeSize: 'S', workflowSize: undefined, mustStop: false, expected: 1 },
-    { routeSize: 'M', workflowSize: undefined, mustStop: false, expected: 1 },
-    { routeSize: 'L', workflowSize: undefined, mustStop: false, expected: 2 },
-    { routeSize: 'XS', workflowSize: undefined, mustStop: true, expected: 2 },
-    { routeSize: 'S', workflowSize: 'XL', mustStop: false, expected: 2 },
+    { routeSize: 'XS', workflowSize: undefined, mustStop: false },
+    { routeSize: 'S', workflowSize: undefined, mustStop: false },
+    { routeSize: 'M', workflowSize: undefined, mustStop: false },
+    { routeSize: 'L', workflowSize: undefined, mustStop: false },
+    { routeSize: 'XS', workflowSize: undefined, mustStop: true },
+    { routeSize: 'S', workflowSize: 'XL', mustStop: false },
   ] as const)(
-    'flow:verify 为 $routeSize 路线派发 $expected 份报告（上层=$workflowSize，must-stop=$mustStop）',
-    async ({ routeSize, workflowSize, mustStop, expected }) => {
+    'flow:verify 对所有 $routeSize 路线统一派发单份报告（上层=$workflowSize，must-stop=$mustStop）',
+    async ({ routeSize, workflowSize, mustStop }) => {
       const { root, repoId, taskId } = await seed({
         files: { '.jstack/config.json': JSON.stringify({ must_stop_enabled: mustStop }) },
         ticketPackage: fixtureTicketPackage({ routeSize, independentVerify: true }),
@@ -1345,49 +1436,32 @@ describe('managed ticket runtime', () => {
         value: { current_stage: 'review' },
       })
       const specs = adapter.startRun.mock.calls.map(([spec]) => spec)
-      expect(specs).toHaveLength(expected)
+      expect(specs).toHaveLength(1)
+      const spec = specs[0]
       const workspace = await realpath(root)
-      for (const spec of specs) {
-        expect(spec.run).toMatchObject({ stage: 'qa', role: 'QA', task_id: taskId })
-        expect(spec.workspace.path).toBe(workspace)
-        expect(spec.permissions.mode).toBe('deny_unlisted')
-        const facts = JSON.parse(
-          spec.context.sections.find(({ id }) => id === 'facts')?.content ?? '{}',
-        )
-        expect(facts).toMatchObject({
-          ticket: { id: 'JT-TEST', title: 'fixture ticket' },
-          input_commit: candidate,
-          stage_definition: { provider: 'flow:verify' },
-        })
-      }
-      expect(new Set(specs.map((spec) => spec.idempotency_key)).size).toBe(expected)
-      expect(new Set(specs.map((spec) => spec.context.context_id)).size).toBe(expected)
-      if (expected === 2) {
-        expect(specs[0]?.context.sections).toEqual(specs[1]?.context.sections)
-        expect((await listManagedTicketStages(taskId)).at(-1)?.evidence).toMatchObject({
-          independent_verification: {
-            required: 2,
-            reports: specs.map((spec) => ({
-              context_id: spec.context.context_id,
-              attempt_id: spec.run.run_id,
-              candidate_commit: candidate,
-              result: { status: 'completed', worktree_head: candidate },
-            })),
-          },
-        })
-      }
+      expect(spec?.run).toMatchObject({ stage: 'qa', role: 'QA', task_id: taskId })
+      expect(spec?.workspace.path).toBe(workspace)
+      expect(spec?.permissions.mode).toBe('deny_unlisted')
+      const facts = JSON.parse(
+        spec?.context.sections.find(({ id }) => id === 'facts')?.content ?? '{}',
+      )
+      expect(facts).toMatchObject({
+        ticket: { id: 'JT-TEST', title: 'fixture ticket' },
+        input_commit: candidate,
+        stage_definition: { provider: 'flow:verify' },
+      })
     },
   )
 
   it.each(['missing', 'failed', 'wrong candidate'] as const)(
-    'flow:verify 的第二份报告异常时保持验证门禁（%s）',
+    'flow:verify 报告异常时保持验证门禁（%s）',
     async (fault) => {
       const { root, taskId } = await seed({
         ticketPackage: fixtureTicketPackage({ routeSize: 'L', independentVerify: true }),
       })
       const happy = happyWorker(root)
       await tickManagedTicket(happy, taskId)
-      const dispatch = vi.fn(happy.run).mockImplementationOnce(happy.run)
+      const dispatch = vi.fn(happy.run)
       dispatch.mockImplementationOnce(async (input) => {
         if (fault === 'missing')
           return { ok: true as const, value: { output: success('verify'), usage: ZERO_USAGE } }
@@ -1411,13 +1485,13 @@ describe('managed ticket runtime', () => {
         return { ok: true as const, value }
       })
       await tickManagedTicket({ ...happy, run: dispatch }, taskId)
-      expect(dispatch).toHaveBeenCalledTimes(2)
+      expect(dispatch).toHaveBeenCalledTimes(1)
       expect(await getManagedTicket(taskId)).toMatchObject({
         ok: true,
-        value: { current_stage: 'verify' },
+        value: { current_stage: fault === 'failed' ? 'execute' : 'verify' },
       })
       const stage = (await listManagedTicketStages(taskId)).at(-1)
-      expect(stage?.status).toBe('FAILED')
+      expect(stage?.status).toBe(fault === 'failed' ? 'REWORK' : 'FAILED')
       expect(stage?.error).toBe(
         fault === 'missing'
           ? 'VERIFICATION_EVIDENCE_MISSING'
@@ -1425,22 +1499,10 @@ describe('managed ticket runtime', () => {
             ? 'STALE_EVIDENCE'
             : 'VERIFICATION_FAILED',
       )
-      const first = dispatch.mock.calls[0]?.[0]
-      expect(stage?.evidence).toMatchObject({
-        independent_verification: {
-          required: 2,
-          reports: expect.arrayContaining([
-            expect.objectContaining({
-              context_id: first?.context.context_id,
-              candidate_commit: first?.input_commit,
-            }),
-          ]),
-        },
-      })
     },
   )
 
-  it('flow:verify 在 review 返工改变候选后重新执行两份验证与项目检查', async () => {
+  it('flow:verify 配置确定性项目检查时跳过冗余 LLM verify，review 返工后按新候选重跑检查', async () => {
     const { root, taskId } = await seed({
       contract: {
         version: '1',
@@ -1498,14 +1560,7 @@ describe('managed ticket runtime', () => {
     expect(secondCandidate).not.toBe(firstCandidate)
     await tickManagedTicket(checking, taskId)
     expect(projectCheckHeads).toEqual([firstCandidate, secondCandidate])
-    const inputs = dispatch.mock.calls.map(([input]) => input)
-    expect(inputs.map((input) => input.input_commit)).toEqual([
-      firstCandidate,
-      firstCandidate,
-      secondCandidate,
-      secondCandidate,
-    ])
-    expect(new Set(inputs.map((input) => input.context.context_id)).size).toBe(4)
+    expect(dispatch).not.toHaveBeenCalled()
     expect(await getManagedTicket(taskId)).toMatchObject({
       ok: true,
       value: { current_stage: 'review' },
@@ -1527,7 +1582,7 @@ describe('managed ticket runtime', () => {
     expect(failed?.result).toMatchObject({ stage: 'verify', status: 'completed' })
   })
 
-  it('check 先在同一提交重验，重验仍失败则免审批自动回流 execute 返工', async () => {
+  it('check 失败直接免审批回流 execute 返工，无需重复重验', async () => {
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -1559,12 +1614,12 @@ describe('managed ticket runtime', () => {
     expect(tick).toMatchObject({ ok: true, value: { status: 'READY', stage: 'verify' } })
     expect(await getManagedTicket(taskId)).toMatchObject({
       ok: true,
-      value: { status: 'READY', current_stage: 'verify', rework_count: 0 },
+      value: { status: 'READY', current_stage: 'execute', rework_count: 0 },
     })
 
     const failed = (await listManagedTicketStages(taskId)).find((stage) => stage.stage === 'verify')
     expect(failed).toMatchObject({
-      status: 'FAILED',
+      status: 'REWORK',
       error: 'VERIFICATION_FAILED',
       input_commit: failedCommit,
       output_commit: failedCommit,
@@ -1582,12 +1637,13 @@ describe('managed ticket runtime', () => {
       },
       evidence: {
         checks: [{ passed: true }, { output_excerpt: excerpt }],
-        recovery: { selection: { action: 'reverify', budget: 'verification' } },
+        recovery: {
+          selection: { action: 'rework', reason: 'reverify_failed_auto_rework', budget: 'code' },
+        },
       },
     })
     expect(failed?.output_digest).toMatch(/^[a-f0-9]{64}$/)
     expect(failed?.evidence_digest).toMatch(/^[a-f0-9]{64}$/)
-    await advanceAutoVerifyRework(taskId, failing)
     const decisionRows = await asRole('keel_control', (c) =>
       c.query('SELECT id FROM managed_decision_request WHERE managed_ticket_task_id=$1', [taskId]),
     )
@@ -1680,7 +1736,6 @@ describe('managed ticket runtime', () => {
       (await listManagedTicketStages(taskId)).map((stage) => [stage.stage, stage.status]),
     ).toEqual([
       ['execute', 'SUCCEEDED'],
-      ['verify', 'FAILED'],
       ['verify', 'REWORK'],
       ['execute', 'SUCCEEDED'],
       ['verify', 'SUCCEEDED'],
@@ -1882,7 +1937,7 @@ describe('managed ticket runtime', () => {
         (row) => row.stage === 'verify',
       )
       expect(firstFailure).toMatchObject({
-        status: 'FAILED',
+        status: 'REWORK',
         evidence: {
           project_verification: {
             output_trust: 'untrusted',
@@ -1907,14 +1962,12 @@ describe('managed ticket runtime', () => {
           return worker.run(input)
         },
       }
-      await advanceAutoVerifyRework(taskId, fixingWorker)
       expect(await tickManagedTicket(fixingWorker, taskId)).toMatchObject({
         ok: true,
         value: { status: 'READY', stage: 'execute' },
       })
       const stages = await listManagedTicketStages(taskId)
       expect(stages.filter((row) => row.stage === 'verify')).toMatchObject([
-        { status: 'FAILED', input_commit: failedCommit },
         { status: 'REWORK', input_commit: failedCommit },
       ])
       expect(JSON.stringify(stages)).not.toContain(token)
@@ -2011,12 +2064,12 @@ describe('managed ticket runtime', () => {
     expect(tick).toMatchObject({ ok: true, value: { status: 'READY', stage: 'verify' } })
     expect(await getManagedTicket(taskId)).toMatchObject({
       ok: true,
-      value: { status: 'READY', current_stage: 'verify', rework_count: 0 },
+      value: { status: 'READY', current_stage: 'execute', rework_count: 0 },
     })
 
     const failed = (await listManagedTicketStages(taskId)).find((stage) => stage.stage === 'verify')
     expect(failed).toMatchObject({
-      status: 'FAILED',
+      status: 'REWORK',
       error: 'VERIFICATION_FAILED',
       input_commit: failedCommit,
       output_commit: failedCommit,
@@ -2034,12 +2087,13 @@ describe('managed ticket runtime', () => {
       },
       evidence: {
         checks: [{ passed: true }, { output_excerpt: excerpt }],
-        recovery: { selection: { action: 'reverify', budget: 'verification' } },
+        recovery: {
+          selection: { action: 'rework', reason: 'reverify_failed_auto_rework', budget: 'code' },
+        },
       },
     })
     expect(failed?.output_digest).toMatch(/^[a-f0-9]{64}$/)
     expect(failed?.evidence_digest).toMatch(/^[a-f0-9]{64}$/)
-    await advanceAutoVerifyRework(taskId, failing)
     const failureForRework = (await listManagedTicketStages(taskId)).at(-1)
     const requested = await asRole('keel_control', (c) =>
       c.query<{ payload: unknown }>(
@@ -2128,7 +2182,6 @@ describe('managed ticket runtime', () => {
       (await listManagedTicketStages(taskId)).map((stage) => [stage.stage, stage.status]),
     ).toEqual([
       ['execute', 'SUCCEEDED'],
-      ['verify', 'FAILED'],
       ['verify', 'REWORK'],
       ['execute', 'SUCCEEDED'],
       ['verify', 'SUCCEEDED'],
@@ -2143,11 +2196,7 @@ describe('managed ticket runtime', () => {
     await tickManagedTicket(happy, taskId)
     const commit = await head(root)
     const original = (await listManagedTicketStages(taskId))[0]
-    const failing = workerWith(async () => verifyFailure())
-    expect(await tickManagedTicket(failing, taskId)).toMatchObject({
-      ok: true,
-      value: { status: 'READY', stage: 'verify' },
-    })
+    await seedPendingReverify(root, taskId)
     await closePool()
     const recovered = workerWith(async () =>
       success('verify', {
@@ -2191,10 +2240,7 @@ describe('managed ticket runtime', () => {
       const { root, taskId } = await seed()
       const happy = happyWorker(root)
       await tickManagedTicket(happy, taskId)
-      await tickManagedTicket(
-        workerWith(async () => verifyFailure()),
-        taskId,
-      )
+      await seedPendingReverify(root, taskId)
       if (infrastructureRetry) {
         expect(
           await tickManagedTicket(
@@ -2231,10 +2277,7 @@ describe('managed ticket runtime', () => {
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
-    await tickManagedTicket(
-      workerWith(async () => verifyFailure()),
-      taskId,
-    )
+    await seedPendingReverify(root, taskId)
     let signalStarted!: () => void
     let release!: () => void
     const started = new Promise<void>((resolve) => {
@@ -2320,7 +2363,7 @@ describe('managed ticket runtime', () => {
     },
   )
 
-  it('verify 的基础设施重试与同 SHA 检查重验各有一次额度', async () => {
+  it('verify 基础设施重试与 check 失败直接返工互不混淆', async () => {
     const { root, taskId } = await seed()
     const happy = happyWorker(root)
     await tickManagedTicket(happy, taskId)
@@ -2345,19 +2388,14 @@ describe('managed ticket runtime', () => {
       ok: true,
       value: { status: 'READY', stage: 'verify' },
     })
-    expect(await tickManagedTicket(unavailable, taskId)).toMatchObject({
-      ok: true,
-      value: { status: 'PAUSED', stage: 'verify' },
-    })
     expect(await getManagedTicket(taskId)).toMatchObject({
       ok: true,
-      value: { rework_count: 0, last_error: expect.stringMatching(/^HARNESS_UNAVAILABLE: /) },
+      value: { current_stage: 'execute', rework_count: 0 },
     })
     const stages = await listManagedTicketStages(taskId)
     expect(stages.slice(1).map((stage) => stage.evidence)).toMatchObject([
       { recovery: { selection: { action: 'retry_stage', budget: 'infrastructure' } } },
-      { recovery: { selection: { action: 'reverify', budget: 'verification' } } },
-      { recovery: { selection: { action: 'decide', reason: 'budget_exhausted' } } },
+      { recovery: { selection: { action: 'rework', reason: 'reverify_failed_auto_rework' } } },
     ])
   })
 
@@ -2437,17 +2475,12 @@ describe('managed ticket runtime', () => {
         ok: true,
         value: { status: 'READY', stage: 'verify' },
       })
-      await advanceAutoVerifyRework(taskId, worker)
       expect(await getManagedTicket(taskId)).toMatchObject({
         ok: true,
         value: { current_stage: 'execute', rework_count: index },
       })
     }
     await tickManagedTicket(worker, taskId)
-    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
-      ok: true,
-      value: { status: 'READY', stage: 'verify' },
-    })
     expect(await tickManagedTicket(worker, taskId)).toMatchObject({
       ok: true,
       value: { status: 'PAUSED', stage: 'verify' },
@@ -2484,6 +2517,73 @@ describe('managed ticket runtime', () => {
     )
   })
 
+  it('verify 因 REWORK_LIMIT 暂停后经 ticket-resume --reverify 清除旧检查锁定并完成重验', async () => {
+    const { root, taskId } = await seed()
+    const happy = happyWorker(root)
+    await tickManagedTicket(happy, taskId)
+    await asRole('keel_control', (c) =>
+      c.query(`UPDATE managed_ticket_task SET rework_count=3 WHERE id=$1`, [taskId]),
+    )
+    const wrongStage = await resumeManagedTicket(taskId, new Date().toISOString(), {
+      mode: 'reverify',
+    })
+    expect(wrongStage).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+
+    const adHocFailed = workerWith(async () =>
+      success('verify', {
+        checks: [
+          {
+            command: 'node /tmp/ad-hoc-probe.mjs',
+            exit_code: 1,
+            passed: false,
+            output_digest: '0'.repeat(64),
+            output_excerpt: 'ad-hoc probe failed',
+          },
+        ],
+      }),
+    )
+    expect(await tickManagedTicket(adHocFailed, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', stage: 'verify' },
+    })
+    expect(await getManagedTicket(taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', current_stage: 'verify', rework_count: 3 },
+    })
+
+    const resumed = await resumeManagedTicket(taskId, new Date().toISOString(), {
+      mode: 'reverify',
+    })
+    expect(resumed).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify' },
+    })
+    expect(await getManagedTicket(taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', current_stage: 'verify', rework_count: 2, last_error: null },
+    })
+
+    let verifyRetrySectionPresent = true
+    const cleanVerify: ManagedTicketWorker = {
+      ...happy,
+      run: async (input) => {
+        if (input.stage === 'verify') {
+          verifyRetrySectionPresent = input.context.sections.some((s) => s.id === 'verify_retry')
+        }
+        return happy.run(input)
+      },
+    }
+    expect(await tickManagedTicket(cleanVerify, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify' },
+    })
+    expect(verifyRetrySectionPresent).toBe(false)
+    expect(await getManagedTicket(taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', current_stage: 'review', last_error: null },
+    })
+  })
+
   it.each([false, true])(
     'verify 后无改动不能进入下一轮验证，创建空提交=%s',
     async (emptyCommit) => {
@@ -2503,7 +2603,6 @@ describe('managed ticket runtime', () => {
         }),
       )
       await tickManagedTicket(failing, taskId)
-      await advanceAutoVerifyRework(taskId, failing)
       const empty = workerWith(async () => {
         if (emptyCommit) await git(root, 'commit', '--allow-empty', '-m', 'empty rework')
         const commit = await head(root)
@@ -2593,7 +2692,6 @@ describe('managed ticket runtime', () => {
       ok: true,
       value: { status: 'READY', stage: 'verify' },
     })
-    await advanceAutoVerifyRework(taskId, failing)
     let context: Parameters<ManagedTicketStageRunner>[0]['context'] | undefined
     const fixing = workerWith(async (input) => {
       context = input.context
@@ -2644,7 +2742,6 @@ describe('managed ticket runtime', () => {
       }),
     )
     await tickManagedTicket(failing, taskId)
-    await advanceAutoVerifyRework(taskId, failing)
     // execute 交出新提交即回应了这次失败；之后 verify 通过，review 再要求返工。
     const fixing = workerWith(async () => {
       const commit = await commitFile(root, 'feature.txt', 'fixed\n')
