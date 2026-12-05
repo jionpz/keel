@@ -35,7 +35,7 @@ import {
 } from './ticket-runtime.js'
 import { claimManagedTicketTask, listManagedTicketStages } from './ticket-store.js'
 import { fixtureTicketPackage } from './ticket-test-utils.js'
-import { tickPendingTicketTianwen } from './ticket-tianwen.js'
+import { runTicketTianwen, tickPendingTicketTianwen } from './ticket-tianwen.js'
 import { diffDigest } from './ticket-workspace.js'
 
 // 这些用例会真实启动 PostgreSQL、Git 子进程并执行多阶段编排；5 秒默认预算在隔离环境中会截断正常执行。
@@ -818,6 +818,272 @@ describe('managed ticket runtime', () => {
     const stages = await listManagedTicketStages(taskId)
     expect(stages[0]?.status).toBe('MUST_STOP')
     expect(stages[0]?.result).toMatchObject({ decision: { decision_key: 'ticket.e2e.style' } })
+  })
+
+  it('issue #297: 同一请求版本并发派发只调用一次天问，失联可重领，迟到旧执行者不能覆盖并仍保留人工升级', async () => {
+    const setupBlockedTicket = async (withProjectDecision: boolean) => {
+      const { repoId, taskId } = await seed()
+      const decisionId = randomUUID()
+      if (withProjectDecision) {
+        const recorded = await recordProjectDecision({
+          schema_version: '1.0',
+          id: decisionId,
+          project_id: repoId,
+          decision_key: 'ticket.e2e.style',
+          version: 1,
+          statement: 'E2E 文档使用中文',
+          selected_option_id: 'option-1',
+          options: [
+            { id: 'option-1', text: '使用中文' },
+            { id: 'option-2', text: '使用英文' },
+          ],
+          scope: {
+            decision_kinds: ['preference'],
+            actions: ['ticket_stage'],
+            resource_selectors: ['*'],
+            environments: ['local'],
+            reversibilities: ['reversible'],
+          },
+          source_type: 'owner_confirmed',
+          source_ref: 'e2e-fixture',
+          created_by: 'owner:test',
+          valid_from: new Date(Date.now() - 60_000).toISOString(),
+          created_at: new Date().toISOString(),
+        })
+        if (!recorded.ok) throw new Error(recorded.error.detail)
+      }
+      const blockedWorker = workerWith(async () => ({
+        schema_version: '1.0',
+        stage: 'execute',
+        status: 'blocked',
+        summary: '需要确认文档语言',
+        decision: {
+          decision_key: 'ticket.e2e.style',
+          kind: 'preference',
+          question: 'E2E 文档使用哪种语言？',
+          options: ['使用中文', '使用英文'],
+          action_category: 'ticket_stage',
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['fixture'],
+          },
+        },
+      }))
+      // 不提供 decide 时，ticket 进入 WAITING_HUMAN/PROCESSING 之前先测纯建单? 注意无 decide 会立即 escalate
+      // 因此传入永不结束的 decide? 不，使用先记录一个待处理的 WAITING_HUMAN/PROCESSING 场景：
+      // 传入一个可通过 Promise 控制的 decide 即可精确构造并发。
+      return { repoId, taskId, decisionId, blockedWorker }
+    }
+
+    // 1. 并发派发（inline + coordinator）：只产生 1 次模型调用与 1 条 Started 事件
+    {
+      const { taskId, decisionId, blockedWorker } = await setupBlockedTicket(true)
+      let decideCalls = 0
+      let markStarted!: () => void
+      const started = new Promise<void>((resolve) => {
+        markStarted = resolve
+      })
+      let releaseFirst!: () => void
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve
+      })
+      const validOutput = {
+        recommendation: 'answer' as const,
+        answer_option_id: 'option-1',
+        rationale: '项目决定要求使用中文',
+        basis_refs: [{ kind: 'project_decision' as const, id: decisionId, version: 1 }],
+        assumptions: [],
+        alternatives: [],
+        unresolved_conflicts: [],
+        missing_authority: [],
+      }
+
+      const inlinePromise = tickManagedTicket(
+        {
+          ...blockedWorker,
+          decide: async () => {
+            decideCalls += 1
+            markStarted()
+            await firstGate
+            return { ok: true, value: { output: validOutput, usage: ZERO_USAGE } }
+          },
+        },
+        taskId,
+      )
+      await started
+
+      const taskWhileRunning = await getManagedTicket(taskId)
+      if (!taskWhileRunning.ok) throw new Error(taskWhileRunning.error.detail)
+      const reqId = taskWhileRunning.value.pending_decision_id
+      const reqRev = taskWhileRunning.value.pending_decision_revision
+      expect(reqId).not.toBeNull()
+      expect(reqRev).not.toBeNull()
+      if (reqId === null || reqRev === null) throw new Error('缺少 pending decision')
+
+      // 协调器同时轮询或直接调用 runTicketTianwen，都不得触发第二次模型调用
+      const coordPoll = await tickPendingTicketTianwen(async () => {
+        decideCalls += 1
+        return { ok: false, error: makeError('HARNESS_UNAVAILABLE', 'boom'), usage: ZERO_USAGE }
+      }, taskId)
+      expect(coordPoll).toEqual({ ok: true, value: null })
+
+      const directDup = await runTicketTianwen(
+        async () => {
+          decideCalls += 1
+          return { ok: false, error: makeError('HARNESS_UNAVAILABLE', 'boom'), usage: ZERO_USAGE }
+        },
+        reqId,
+        reqRev,
+      )
+      expect(directDup.ok).toBe(false)
+      if (!directDup.ok) expect(directDup.error.kind).toBe('CONFLICT')
+
+      releaseFirst()
+      const inlineDone = await inlinePromise
+      expect(inlineDone.ok).toBe(true)
+      if (inlineDone.ok) expect(inlineDone.value?.status).toBe('READY')
+      expect(decideCalls).toBe(1)
+
+      const startedEvents = await asRole('keel_control', (c) =>
+        c.query<{ count: number }>(
+          `SELECT count(*)::int AS count FROM managed_ticket_event
+           WHERE task_id=$1 AND type='ManagedTicketTianwenStarted'`,
+          [taskId],
+        ),
+      )
+      expect(startedEvents.rows[0]?.count).toBe(1)
+    }
+
+    // 2 & 3. 旧执行者租约过期失联后，新执行者可重新认领并完成；迟到的旧执行者返回临时失败收到 CONFLICT 且不能覆盖
+    {
+      const { taskId, decisionId, blockedWorker } = await setupBlockedTicket(true)
+      let markFirstStarted!: () => void
+      const firstStarted = new Promise<void>((resolve) => {
+        markFirstStarted = resolve
+      })
+      let releaseFirst!: () => void
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve
+      })
+
+      const firstInline = tickManagedTicket(
+        {
+          ...blockedWorker,
+          decide: async () => {
+            markFirstStarted()
+            await firstGate
+            return {
+              ok: false,
+              error: makeError('HARNESS_UNAVAILABLE', 'stale worker late failure'),
+              usage: ZERO_USAGE,
+            }
+          },
+        },
+        taskId,
+      )
+      await firstStarted
+
+      const snapshot = await getManagedTicket(taskId)
+      if (!snapshot.ok) throw new Error(snapshot.error.detail)
+      const reqId = snapshot.value.pending_decision_id
+      const reqRev = snapshot.value.pending_decision_revision
+      if (reqId === null || reqRev === null) throw new Error('缺少 pending decision')
+
+      // 模拟旧执行者失联：租约过期
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task SET lease_until = clock_timestamp() - interval '10 seconds' WHERE id=$1`,
+          [taskId],
+        ),
+      )
+
+      // 新执行者认领并延迟答复，同时让旧执行者先返回临时失败
+      let markSecondStarted!: () => void
+      const secondStarted = new Promise<void>((resolve) => {
+        markSecondStarted = resolve
+      })
+      let releaseSecond!: () => void
+      const secondGate = new Promise<void>((resolve) => {
+        releaseSecond = resolve
+      })
+      const reclaim = tickPendingTicketTianwen(async () => {
+        markSecondStarted()
+        await secondGate
+        return {
+          ok: true,
+          value: {
+            output: {
+              recommendation: 'answer',
+              answer_option_id: 'option-1',
+              rationale: '重新认领后按项目决定回答',
+              basis_refs: [{ kind: 'project_decision', id: decisionId, version: 1 }],
+              assumptions: [],
+              alternatives: [],
+              unresolved_conflicts: [],
+              missing_authority: [],
+            },
+            usage: ZERO_USAGE,
+          },
+        }
+      }, taskId)
+      await secondStarted
+
+      releaseFirst()
+      const staleResult = await firstInline
+      expect(staleResult.ok).toBe(false)
+      if (!staleResult.ok) expect(staleResult.error.kind).toBe('CONFLICT')
+
+      const reqStillProcessing = await asRole('keel_control', (c) =>
+        c.query<{ status: string }>(
+          'SELECT status FROM managed_decision_request WHERE id=$1 AND revision=$2',
+          [reqId, reqRev],
+        ),
+      )
+      expect(reqStillProcessing.rows[0]?.status).toBe('PROCESSING')
+
+      releaseSecond()
+      const reclaimedDone = await reclaim
+      expect(reclaimedDone.ok).toBe(true)
+      if (reclaimedDone.ok) expect(reclaimedDone.value?.status).toBe('READY')
+
+      const afterTicket = await getManagedTicket(taskId)
+      if (!afterTicket.ok) throw new Error(afterTicket.error.detail)
+      expect(afterTicket.value.status).toBe('READY')
+      expect(afterTicket.value.lease_token).toBeNull()
+    }
+
+    // 4. 真正缺少授权的问题仍升级 WAITING_HUMAN 且释放租约
+    {
+      const { taskId, blockedWorker } = await setupBlockedTicket(false)
+      const escalated = await tickManagedTicket(
+        {
+          ...blockedWorker,
+          decide: async () => ({
+            ok: true,
+            value: {
+              output: {
+                recommendation: 'defer',
+                rationale: '缺少项目授权，需人工确认',
+                basis_refs: [],
+                assumptions: [],
+                alternatives: [],
+                unresolved_conflicts: [],
+                missing_authority: ['需要维护者选择文档语言'],
+              },
+              usage: ZERO_USAGE,
+            },
+          }),
+        },
+        taskId,
+      )
+      expect(escalated.ok).toBe(true)
+      if (escalated.ok) expect(escalated.value?.status).toBe('WAITING_HUMAN')
+      const ticketAfter = await getManagedTicket(taskId)
+      if (!ticketAfter.ok) throw new Error(ticketAfter.error.detail)
+      expect(ticketAfter.value.status).toBe('WAITING_HUMAN')
+      expect(ticketAfter.value.lease_token).toBeNull()
+    }
   })
 
   it('按固定包执行 execute→verify→review→land，并持久化证据链', async () => {

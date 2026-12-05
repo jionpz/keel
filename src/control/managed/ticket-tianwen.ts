@@ -14,6 +14,7 @@ import type {
   TianwenProposal,
 } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
+import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { readTaskObservedFacts } from './budget-evidence.js'
 import {
   decisionContinues,
@@ -26,7 +27,7 @@ import {
 import { type ProjectMemoryRetrieval, retrieveProjectMemoryInTx } from './memory-store.js'
 import { validateTianwenDecision } from './protocol.js'
 import { validateTicketPackage } from './ticket-protocol.js'
-import { getManagedTicketTask, listManagedTicketStages, ticketEvent } from './ticket-store.js'
+import { listManagedTicketStages, ticketEvent } from './ticket-store.js'
 
 export interface TicketTianwenResult {
   readonly taskId: string
@@ -218,6 +219,44 @@ function proposalFrom(request: DecisionRequest, decision: TianwenDecision): Tian
   }
 }
 
+async function lockClaimedTianwenTask(
+  c: PoolClient,
+  taskId: string,
+  requestId: string,
+  revision: number,
+  attemptId: string,
+): Promise<Result<true>> {
+  const locked = await c.query(
+    `SELECT id FROM managed_ticket_task
+     WHERE id=$1
+       AND status='WAITING_HUMAN'
+       AND pending_decision_id=$2
+       AND pending_decision_revision=$3
+       AND lease_token=$4
+       AND lease_until > clock_timestamp()
+     FOR UPDATE`,
+    [taskId, requestId, revision, attemptId],
+  )
+  if (locked.rowCount !== 1) {
+    return err(makeError('CONFLICT', '天问执行租约已失效或决策已变化'))
+  }
+  return ok(true)
+}
+
+async function clearClaimedTianwenLease(
+  c: PoolClient,
+  taskId: string,
+  attemptId: string,
+  now: string,
+): Promise<void> {
+  await c.query(
+    `UPDATE managed_ticket_task
+     SET lease_token=NULL,lease_until=NULL,updated_at=$3
+     WHERE id=$1 AND status='WAITING_HUMAN' AND lease_token=$2`,
+    [taskId, attemptId, now],
+  )
+}
+
 async function finalizeUnavailable(
   c: PoolClient,
   task: ManagedTicketTask,
@@ -225,7 +264,18 @@ async function finalizeUnavailable(
   reason: string,
   usage: Usage,
   now: string,
+  attemptId?: string,
 ): Promise<Result<TicketTianwenResult>> {
+  if (attemptId !== undefined) {
+    const claimed = await lockClaimedTianwenTask(
+      c,
+      task.id,
+      request.id,
+      request.revision,
+      attemptId,
+    )
+    if (!claimed.ok) return claimed
+  }
   const escalated = await escalateDecisionRequestInTx(
     c,
     request.id,
@@ -234,6 +284,9 @@ async function finalizeUnavailable(
     now,
   )
   if (!escalated.ok) return escalated
+  if (attemptId !== undefined) {
+    await clearClaimedTianwenLease(c, task.id, attemptId, now)
+  }
   await ticketEvent(c, task.id, 'ManagedTicketTianwenUnavailable', {
     requestId: request.id,
     requestRevision: request.revision,
@@ -250,7 +303,26 @@ async function finalizeUnavailable(
   })
 }
 
-async function loadTianwenInput(requestId: string, revision: number) {
+export interface RunTicketTianwenOptions {
+  readonly leaseSeconds?: number
+}
+
+type ClaimedTianwenInput =
+  | { readonly kind: 'immediate'; readonly result: Result<TicketTianwenResult> }
+  | {
+      readonly kind: 'claimed'
+      readonly attemptId: string
+      readonly task: ManagedTicketTask
+      readonly request: DecisionRequest
+      readonly context: Context
+    }
+
+async function claimTianwenInput(
+  requestId: string,
+  revision: number,
+  leaseSeconds: number,
+  now: string,
+): Promise<ClaimedTianwenInput> {
   return asRole('keel_control', async (c) => {
     const request = await getDecisionRequest(requestId, revision, c)
     if (request === null) throw makeError('NOT_FOUND', '找不到 ticket decision request')
@@ -258,17 +330,88 @@ async function loadTianwenInput(requestId: string, revision: number) {
       throw makeError('CONFLICT', '该请求不属于 managed ticket task')
     if (request.status !== 'PROCESSING')
       throw makeError('CONFLICT', `decision request 当前是 ${request.status}，不接受天问提案`)
-    const task = await getManagedTicketTask(request.managed_ticket_task_id)
-    if (task === null) throw makeError('NOT_FOUND', '找不到 managed ticket task')
+    const taskRow = (
+      await c.query<ManagedTicketTask & { readonly lease_active: boolean }>(
+        `SELECT *,
+           (lease_token IS NOT NULL AND lease_until > clock_timestamp()) AS lease_active
+         FROM managed_ticket_task WHERE id=$1 FOR UPDATE`,
+        [request.managed_ticket_task_id],
+      )
+    ).rows[0]
+    if (taskRow === undefined) throw makeError('NOT_FOUND', '找不到 managed ticket task')
+    const { lease_active: leaseActive, ...task } = taskRow
     if (
       task.status !== 'WAITING_HUMAN' ||
       task.pending_decision_id !== request.id ||
       task.pending_decision_revision !== request.revision
     )
       throw makeError('CONFLICT', 'ticket task 不在等待该决策')
+    if (leaseActive) {
+      throw makeError('CONFLICT', '天问决策已由其他执行者认领')
+    }
     const ticketPackage = await loadTicketPackage(c, task)
     const built = await buildTianwenContext(c, task, ticketPackage, request)
-    return { task, request, context: built.context, memory: built.memory }
+    if (built.context.total_tokens > 60000) {
+      throw makeError('CONTEXT_BUDGET_EXCEEDED', 'ticket 天问上下文超预算')
+    }
+    if (built.memory.escalation_reason !== null) {
+      const escalated = await finalizeUnavailable(
+        c,
+        task,
+        request,
+        `项目记忆无法完整重建：${built.memory.escalation_reason}`,
+        ZERO_USAGE,
+        now,
+      )
+      if (escalated.ok) {
+        await ticketEvent(c, task.id, 'ManagedTicketTianwenMemoryEscalated', {
+          requestId,
+          requestRevision: revision,
+          memoryEpoch: built.memory.memory_epoch,
+          summaryId: built.memory.summary_id,
+          summaryVersion: built.memory.summary_version,
+          escalationReason: built.memory.escalation_reason,
+          referencedDecisionIds: built.memory.referenced_decision_ids,
+        })
+      }
+      return { kind: 'immediate', result: escalated }
+    }
+    if (task.lease_token !== null) {
+      await ticketEvent(c, task.id, 'ManagedTicketTianwenLeaseExpired', {
+        requestId,
+        requestRevision: revision,
+        previousAttemptId: task.lease_token,
+      })
+    }
+    const attemptId = randomUUID()
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET lease_token=$2,lease_until=clock_timestamp() + $3 * interval '1 second',updated_at=$4
+       WHERE id=$1`,
+      [task.id, attemptId, leaseSeconds, now],
+    )
+    await ticketEvent(c, task.id, 'ManagedTicketTianwenStarted', {
+      requestId,
+      requestRevision: revision,
+      attemptId,
+    })
+    return { kind: 'claimed', attemptId, task, request, context: built.context }
+  })
+}
+
+async function renewTianwenLease(
+  taskId: string,
+  attemptId: string,
+  leaseSeconds: number,
+): Promise<boolean> {
+  return asRole('keel_control', async (c) => {
+    const res = await c.query(
+      `UPDATE managed_ticket_task
+       SET lease_until=clock_timestamp() + $3 * interval '1 second'
+       WHERE id=$1 AND status='WAITING_HUMAN' AND lease_token=$2 AND lease_until > clock_timestamp()`,
+      [taskId, attemptId, leaseSeconds],
+    )
+    return res.rowCount === 1
   })
 }
 
@@ -276,57 +419,33 @@ export async function runTicketTianwen(
   decide: ManagedTicketDecisionRunner,
   requestId: string,
   revision: number,
+  options: RunTicketTianwenOptions = {},
 ): Promise<Result<TicketTianwenResult>> {
   const now = new Date().toISOString()
-  let loaded: Awaited<ReturnType<typeof loadTianwenInput>>
+  const leaseSeconds = options.leaseSeconds ?? managedExecutionLeaseSeconds()
+  let claimed: ClaimedTianwenInput
   try {
-    loaded = await loadTianwenInput(requestId, revision)
+    claimed = await claimTianwenInput(requestId, revision, leaseSeconds, now)
   } catch (error) {
     return err(isKeelError(error) ? error : makeError('CONFLICT', errorMessage(error)))
   }
-  if (loaded.context.total_tokens > 60000)
-    return err(makeError('CONTEXT_BUDGET_EXCEEDED', 'ticket 天问上下文超预算'))
-  if (loaded.memory.escalation_reason !== null) {
-    return asRole('keel_control', async (c) => {
-      const escalated = await finalizeUnavailable(
-        c,
-        loaded.task,
-        loaded.request,
-        `项目记忆无法完整重建：${loaded.memory.escalation_reason}`,
-        ZERO_USAGE,
-        now,
-      )
-      if (escalated.ok) {
-        await ticketEvent(c, loaded.task.id, 'ManagedTicketTianwenMemoryEscalated', {
-          requestId,
-          requestRevision: revision,
-          memoryEpoch: loaded.memory.memory_epoch,
-          summaryId: loaded.memory.summary_id,
-          summaryVersion: loaded.memory.summary_version,
-          escalationReason: loaded.memory.escalation_reason,
-          referencedDecisionIds: loaded.memory.referenced_decision_ids,
-        })
-      }
-      return escalated
-    })
-  }
+  if (claimed.kind === 'immediate') return claimed.result
 
-  const attemptId = randomUUID()
-  await asRole('keel_control', (c) =>
-    ticketEvent(c, loaded.task.id, 'ManagedTicketTianwenStarted', {
-      requestId,
-      requestRevision: revision,
-      attemptId,
-    }),
-  )
+  const { attemptId, task, request, context } = claimed
+  const renewIntervalMs = Math.max(1_000, Math.floor((leaseSeconds * 1_000) / 3))
+  const renewTimer = setInterval(() => {
+    void renewTianwenLease(task.id, attemptId, leaseSeconds).catch(() => undefined)
+  }, renewIntervalMs)
+  renewTimer.unref?.()
+
   let outcome: Awaited<ReturnType<ManagedTicketDecisionRunner>>
   try {
     outcome = await decide({
       attempt_id: attemptId,
-      task_id: loaded.task.id,
-      repo_id: loaded.task.repo_id,
-      workspace_path: loaded.task.worktree_path,
-      context: loaded.context,
+      task_id: task.id,
+      repo_id: task.repo_id,
+      workspace_path: task.worktree_path,
+      context,
     })
   } catch (error) {
     outcome = {
@@ -334,16 +453,20 @@ export async function runTicketTianwen(
       error: makeError('HARNESS_UNAVAILABLE', errorMessage(error)),
       usage: ZERO_USAGE,
     }
+  } finally {
+    clearInterval(renewTimer)
   }
+  const settleNow = new Date().toISOString()
   if (!outcome.ok) {
     return asRole('keel_control', (c) =>
       finalizeUnavailable(
         c,
-        loaded.task,
-        loaded.request,
+        task,
+        request,
         `${outcome.error.kind}: ${outcome.error.detail}`,
         outcome.usage,
-        now,
+        settleNow,
+        attemptId,
       ),
     )
   }
@@ -352,65 +475,63 @@ export async function runTicketTianwen(
     return asRole('keel_control', (c) =>
       finalizeUnavailable(
         c,
-        loaded.task,
-        loaded.request,
+        task,
+        request,
         checked.error.detail,
         outcome.value.usage,
-        now,
+        settleNow,
+        attemptId,
       ),
     )
   }
   return asRole('keel_control', async (c) => {
-    const locked = await c.query(
-      `SELECT id FROM managed_ticket_task WHERE id=$1 AND status='WAITING_HUMAN'
-        AND pending_decision_id=$2 AND pending_decision_revision=$3 FOR UPDATE`,
-      [loaded.task.id, requestId, revision],
-    )
-    if (locked.rowCount !== 1) return err(makeError('CONFLICT', 'ticket task 已不再等待该决策'))
-    const request = await getDecisionRequest(requestId, revision, c)
-    if (request === null || request.status !== 'PROCESSING')
+    const claimedLock = await lockClaimedTianwenTask(c, task.id, requestId, revision, attemptId)
+    if (!claimedLock.ok) return claimedLock
+    const currentRequest = await getDecisionRequest(requestId, revision, c)
+    if (currentRequest === null || currentRequest.status !== 'PROCESSING')
       return err(makeError('CONFLICT', 'decision request 已发生变化'))
-    const proposal = proposalFrom(request, checked.value)
+    const proposal = proposalFrom(currentRequest, checked.value)
     const submitted = await submitTianwenProposalInTx(
       c,
-      request.id,
-      request.revision,
+      currentRequest.id,
+      currentRequest.revision,
       proposal,
-      now,
+      settleNow,
     )
     if (!submitted.ok)
       return finalizeUnavailable(
         c,
-        loaded.task,
-        request,
+        task,
+        currentRequest,
         submitted.error.detail,
         outcome.value.usage,
-        now,
+        settleNow,
+        attemptId,
       )
     const resolved = await resolveTianwenProposalInTx(
       c,
-      request.id,
-      request.revision,
+      currentRequest.id,
+      currentRequest.revision,
       submitted.value,
       randomUUID(),
-      now,
+      settleNow,
     )
     if (!resolved.ok)
       return finalizeUnavailable(
         c,
-        loaded.task,
-        request,
+        task,
+        currentRequest,
         resolved.error.detail,
         outcome.value.usage,
-        now,
+        settleNow,
+        attemptId,
       )
     const resolution = resolved.value
     if (resolution.disposition === 'delegated' || resolution.disposition === 'human_confirmed') {
-      const answerOption = request.options.find(
+      const answerOption = currentRequest.options.find(
         (option) => option.id === resolution.answer_option_id,
       )
-      const mustStop =
-        loaded.task.last_error === 'MUST_STOP' || loaded.task.last_error === 'UNAUTHORIZED_ACTION'
+      const mustStop = task.last_error === 'MUST_STOP' || task.last_error === 'UNAUTHORIZED_ACTION'
       const shouldContinue =
         answerOption !== undefined && decisionContinues(answerOption.text, mustStop)
       const taskStatus = shouldContinue ? 'READY' : 'CANCELLED'
@@ -420,9 +541,9 @@ export async function runTicketTianwen(
            lease_token=NULL,lease_until=NULL,last_error=$4,updated_at=$3,
            handoff=COALESCE(handoff,'{}'::jsonb) || $5::jsonb WHERE id=$1`,
         [
-          loaded.task.id,
+          task.id,
           taskStatus,
-          now,
+          settleNow,
           shouldContinue ? null : 'STOPPED_BY_DECISION',
           JSON.stringify({
             last_decision: {
@@ -430,39 +551,40 @@ export async function runTicketTianwen(
               request_revision: resolution.request_revision,
               resolution_id: resolution.id,
               digest: resolution.context_digest,
-              control_generation: Number(loaded.task.control_generation) + 1,
+              control_generation: Number(task.control_generation) + 1,
             },
           }),
         ],
       )
-      await ticketEvent(c, loaded.task.id, 'ManagedTicketDecisionDelegated', {
-        requestId: request.id,
-        requestRevision: request.revision,
+      await ticketEvent(c, task.id, 'ManagedTicketDecisionDelegated', {
+        requestId: currentRequest.id,
+        requestRevision: currentRequest.revision,
         proposal,
         resolution,
         taskStatus,
         usage: outcome.value.usage,
       })
       return ok({
-        taskId: loaded.task.id,
-        requestId: request.id,
-        revision: request.revision,
+        taskId: task.id,
+        requestId: currentRequest.id,
+        revision: currentRequest.revision,
         status: taskStatus,
         disposition: resolution.disposition,
         rationale: resolution.rationale,
       })
     }
-    await ticketEvent(c, loaded.task.id, 'ManagedTicketDecisionEscalated', {
-      requestId: request.id,
-      requestRevision: request.revision,
+    await clearClaimedTianwenLease(c, task.id, attemptId, settleNow)
+    await ticketEvent(c, task.id, 'ManagedTicketDecisionEscalated', {
+      requestId: currentRequest.id,
+      requestRevision: currentRequest.revision,
       proposal,
       resolution,
       usage: outcome.value.usage,
     })
     return ok({
-      taskId: loaded.task.id,
-      requestId: request.id,
-      revision: request.revision,
+      taskId: task.id,
+      requestId: currentRequest.id,
+      revision: currentRequest.revision,
       status: 'WAITING_HUMAN',
       disposition: resolution.disposition,
       rationale: resolution.rationale,
@@ -473,6 +595,7 @@ export async function runTicketTianwen(
 export async function tickPendingTicketTianwen(
   decide: ManagedTicketDecisionRunner,
   taskId?: string,
+  options: RunTicketTianwenOptions = {},
 ): Promise<Result<TicketTianwenResult | null>> {
   const pending = await asRole('keel_control', async (c) => {
     const row = await c.query<{ id: string; revision: number }>(
@@ -481,12 +604,21 @@ export async function tickPendingTicketTianwen(
        JOIN managed_ticket_task t ON t.id=r.managed_ticket_task_id
        WHERE r.status='PROCESSING' AND t.status='WAITING_HUMAN'
           AND r.id=t.pending_decision_id AND r.revision=t.pending_decision_revision
-         AND ($1::uuid IS NULL OR t.id=$1)
+          AND (t.lease_token IS NULL OR t.lease_until <= clock_timestamp())
+          AND ($1::uuid IS NULL OR t.id=$1)
        ORDER BY r.created_at LIMIT 1`,
       [taskId ?? null],
     )
     return row.rows[0] ?? null
   })
   if (pending === null) return ok(null)
-  return runTicketTianwen(decide, pending.id, pending.revision)
+  const result = await runTicketTianwen(decide, pending.id, pending.revision, options)
+  if (
+    !result.ok &&
+    result.error.kind === 'CONFLICT' &&
+    result.error.detail.includes('已由其他执行者认领')
+  ) {
+    return ok(null)
+  }
+  return result
 }
