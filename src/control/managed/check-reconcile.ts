@@ -15,9 +15,15 @@ export type BoundPullRequest = PullRequestState & {
   readonly disposition: 'OPEN' | 'MERGED' | 'CLOSED_UNMERGED'
 }
 
+export interface ObserveBoundPullRequestOptions {
+  /** `pr_ready` 归档允许 PR 在外部更新分支（例如 Update branch）并已合并时放行。 */
+  readonly allowMergedHeadMismatch?: boolean
+}
+
 export async function observeBoundPullRequest(
   target: ManagedCheckTargetRecord,
   gateway: PullRequestStateGateway,
+  options: ObserveBoundPullRequestOptions = {},
 ): Promise<Result<BoundPullRequest>> {
   const repo = await getRepoBinding(target.repo_id)
   if (repo?.remote_url !== target.remote_url || repo.default_branch !== target.base_branch)
@@ -29,12 +35,16 @@ export async function observeBoundPullRequest(
   })
   if (!observed.ok) return observed
   const pr = observed.value
+  if (pr.merged && pr.state !== 'closed')
+    return err(makeError('PROTOCOL_ERROR', '已合并 PR 的状态必须为 closed'))
+  const allowHeadMismatch =
+    options.allowMergedHeadMismatch === true && pr.merged && pr.state === 'closed'
   if (
     pr.number !== target.pr_number ||
     pr.url !== target.pr_url ||
     pr.headBranch !== target.head_branch ||
     pr.baseBranch !== target.base_branch ||
-    pr.headSha !== target.head_sha
+    (!allowHeadMismatch && pr.headSha !== target.head_sha)
   )
     return err(
       makeError(
@@ -42,8 +52,6 @@ export async function observeBoundPullRequest(
         `绑定 PR #${target.pr_number} 的编号、URL、分支或 head 已变化或无法核实`,
       ),
     )
-  if (pr.merged && pr.state !== 'closed')
-    return err(makeError('PROTOCOL_ERROR', '已合并 PR 的状态必须为 closed'))
   return ok({
     ...pr,
     disposition: pr.merged ? 'MERGED' : pr.state === 'closed' ? 'CLOSED_UNMERGED' : 'OPEN',
