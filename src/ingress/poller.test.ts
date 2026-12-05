@@ -136,6 +136,37 @@ afterEach(() => {
 })
 
 describe('pollOnce · managed 仓库扫描与驱动判定', () => {
+  it('截断仓库不触发缺席清理，完整仓库仍独立触发；后续完整扫描才确认缺席', async () => {
+    const scanned: { repoId: string; issueNumbers: readonly number[] }[] = []
+    let firstScan = true
+    const h = harness({
+      listIssues: async (repo) =>
+        firstScan
+          ? repo.id === REPO_A.id
+            ? issueList([listed(11)], true)
+            : issueList([listed(21)])
+          : issueList([listed(11)]),
+      intakeVisibility: {
+        onRepoOpenIssuesScanned: async (repoId, issueNumbers) => {
+          scanned.push({ repoId, issueNumbers })
+        },
+      },
+    })
+
+    await scanOnce(h.deps)
+
+    expect(scanned).toEqual([{ repoId: REPO_B.id, issueNumbers: [21] }])
+
+    scanned.length = 0
+    firstScan = false
+    await scanOnce(h.deps)
+
+    expect(scanned).toEqual([
+      { repoId: REPO_A.id, issueNumbers: [11] },
+      { repoId: REPO_B.id, issueNumbers: [11] },
+    ])
+  })
+
   it('每个仓库用自己的 issue_label 扫描并传入 managed 参数', async () => {
     const seen: { repo: string; label: string }[] = []
     const h = harness({
