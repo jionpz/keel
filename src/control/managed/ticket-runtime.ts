@@ -1437,6 +1437,17 @@ async function buildTicketContext(
           ),
         ]
       : []),
+    ...(stage !== 'land'
+      ? [
+          section(
+            'handoff_contract',
+            '本阶段不是 land 阶段：当本阶段正常完成（status="completed"）时，禁止填写 requested_action；' +
+              '推送分支与创建 PR 由后续 land 阶段通过 land.action_intent 表达。' +
+              '仅在确实因未授权外部动作而阻塞（status="blocked" 或 "must_stop"）时才填写 requested_action。',
+            'fixed:ticket/non-land-no-requested-action-v1',
+          ),
+        ]
+      : []),
     ...(ticketPackage.instructions.must_stop === undefined
       ? []
       : [section('must_stop', ticketPackage.instructions.must_stop, 'managed-ticket:must-stop')]),
@@ -2257,8 +2268,17 @@ function isMustStopAction(
 }
 
 function isPushAndPullRequestAction(action: string): boolean {
+  if (/(--force|\s-f\b|\bsudo\b|\brm\s+.*-[a-z]*r|\breset\s+--hard\b)/i.test(action)) {
+    return false
+  }
   const normalized = action.toLowerCase()
-  return /\bpush\b/.test(normalized) && /(pull request|\bpr\b)/.test(normalized)
+  const english =
+    /(?:^|[^a-z])push(?:[^a-z]|$)/.test(normalized) &&
+    /(pull request|(?:^|[^a-z])pr(?:[^a-z]|$))/.test(normalized)
+  const chinese =
+    /(?:推送|提交代码|提交分支|创建\s*pr|发起\s*pr)/i.test(action) &&
+    /(?:pr|pull request|拉取请求)/i.test(action)
+  return english || chinese
 }
 
 function lastDecisionFromHandoff(handoff: unknown): ManagedActionIntent['decision'] | undefined {
@@ -3457,6 +3477,23 @@ export async function tickManagedTicket(
       ? (result.checks ?? []).filter((check) => !check.passed || check.exit_code !== 0)
       : []
   const verificationFailed = failedVerifyChecks.length > 0
+  const requestedAction = result.requested_action?.action ?? null
+  const requestedIsMustStop =
+    requestedAction !== null &&
+    isMustStopAction(requestedAction, ticketPackage.must_stop?.actions ?? [])
+  const branchReadyHandoff =
+    result.status === 'completed' &&
+    stage === 'land' &&
+    ticketPackage.completion_target === 'branch_ready' &&
+    result.land !== undefined &&
+    requestedAction !== null &&
+    isPushAndPullRequestAction(requestedAction)
+  const nonLandPrematureHandoff =
+    result.status === 'completed' &&
+    stage !== 'land' &&
+    requestedAction !== null &&
+    !requestedIsMustStop &&
+    isPushAndPullRequestAction(requestedAction)
   const evidence = {
     git: {
       baseline_commit: claim.task.baseline_commit,
@@ -3469,6 +3506,7 @@ export async function tickManagedTicket(
     checks: result.checks ?? [],
     review: result.review ?? null,
     land: result.land ?? null,
+    ...(nonLandPrematureHandoff ? { ignored_premature_handoff_action: requestedAction } : {}),
     ...independentEvidence,
     ...(projectResults === null
       ? stage === 'verify'
@@ -3485,18 +3523,10 @@ export async function tickManagedTicket(
           },
         }),
   }
-  const requestedAction = result.requested_action?.action ?? null
-  const branchReadyHandoff =
-    result.status === 'completed' &&
-    stage === 'land' &&
-    ticketPackage.completion_target === 'branch_ready' &&
-    result.land !== undefined &&
-    requestedAction !== null &&
-    isPushAndPullRequestAction(requestedAction)
   if (
     result.status === 'must_stop' ||
     result.status === 'blocked' ||
-    (requestedAction !== null && !branchReadyHandoff)
+    (requestedAction !== null && !branchReadyHandoff && !nonLandPrematureHandoff)
   ) {
     const paused = await pauseForDecision(
       claim,

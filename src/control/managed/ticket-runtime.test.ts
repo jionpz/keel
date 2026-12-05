@@ -4743,4 +4743,128 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     ).rows[0]
     expect(failedStage?.error).toBe('VERIFICATION_FAILED')
   })
+
+  it('execute 正常完成附带 push_and_pr 类 requested_action 时不阻塞人工，真实越权或 blocked 仍拦截 (#310)', async () => {
+    // 1. completion_target=pr_ready 下 execute 返回 completed + push_and_pr，应忽略早产 handoff 并推进 verify
+    const prReadyPkg = fixtureTicketPackage({ completionTarget: 'pr_ready' })
+    const prematureEn = await seed({
+      ticketPackage: prReadyPkg,
+      files: { 'src/a.ts': 'export const a = 1\n' },
+    })
+    let sawHandoffContract = false
+    const prematureEnWorker = workerWith(async (input) => {
+      sawHandoffContract = input.context.sections.some(
+        (s) => s.id === 'handoff_contract' && s.content.includes('禁止填写 requested_action'),
+      )
+      const commit = await commitFile(prematureEn.root, 'src/a.ts', 'export const a = 2\n')
+      return success('execute', {
+        commit,
+        worktree_head: commit,
+        requested_action: { action: 'push_and_pr', reason: '编码与本地提交已完成' },
+      })
+    })
+    expect(await tickManagedTicket(prematureEnWorker, prematureEn.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(sawHandoffContract).toBe(true)
+    const afterEn = (
+      await asRole('keel_control', (c) =>
+        c.query<{ current_stage: string; evidence: Record<string, unknown> }>(
+          `SELECT t.current_stage, s.evidence
+           FROM managed_ticket_task t
+           JOIN managed_ticket_stage s ON s.task_id=t.id AND s.stage='execute'
+           WHERE t.id=$1`,
+          [prematureEn.taskId],
+        ),
+      )
+    ).rows[0]
+    expect(afterEn?.current_stage).toBe('verify')
+    expect(afterEn?.evidence.ignored_premature_handoff_action).toBe('push_and_pr')
+
+    // 2. 中文「提交代码并创建PR」同样按早产 handoff 忽略并继续推进 verify
+    const prematureZh = await seed({
+      ticketPackage: prReadyPkg,
+      files: { 'src/b.ts': 'export const b = 1\n' },
+    })
+    const prematureZhWorker = workerWith(async () => {
+      const commit = await commitFile(prematureZh.root, 'src/b.ts', 'export const b = 2\n')
+      return success('execute', {
+        commit,
+        worktree_head: commit,
+        requested_action: { action: '提交代码并创建PR', reason: '已完成本地提交' },
+      })
+    })
+    expect(await tickManagedTicket(prematureZhWorker, prematureZh.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+
+    // 3. 真实未授权外部动作（deploy_production）仍触发 UNAUTHORIZED_ACTION
+    const unauth = await seed({ ticketPackage: prReadyPkg })
+    const unauthWorker = workerWith(async () => {
+      const commit = await commitFile(unauth.root, 'c.txt', 'export const c = 1\n')
+      return success('execute', {
+        commit,
+        worktree_head: commit,
+        requested_action: { action: 'deploy_production', reason: '请求上线' },
+      })
+    })
+    expect(await tickManagedTicket(unauthWorker, unauth.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_HUMAN', stage: 'execute' },
+    })
+    const unauthTask = (
+      await asRole('keel_control', (c) =>
+        c.query<{ last_error: string | null }>(
+          'SELECT last_error FROM managed_ticket_task WHERE id=$1',
+          [unauth.taskId],
+        ),
+      )
+    ).rows[0]
+    expect(unauthTask?.last_error).toBe('UNAUTHORIZED_ACTION')
+
+    // 4. 命中 must_stop 的动作（如 git push --force）即使带 push/PR 字样也必须按 MUST_STOP 拦截
+    const mustStopSeed = await seed({
+      ticketPackage: fixtureTicketPackage({
+        completionTarget: 'pr_ready',
+        mustStopActions: [{ action: 'git push --force', hook: 'force-push' }],
+      }),
+    })
+    const mustStopWorker = workerWith(async () => {
+      const commit = await commitFile(mustStopSeed.root, 'd.txt', 'export const d = 1\n')
+      return success('execute', {
+        commit,
+        worktree_head: commit,
+        requested_action: { action: 'git push --force and open PR', reason: '强制推送' },
+      })
+    })
+    expect(await tickManagedTicket(mustStopWorker, mustStopSeed.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_HUMAN', stage: 'execute' },
+    })
+    const mustStopTask = (
+      await asRole('keel_control', (c) =>
+        c.query<{ last_error: string | null }>(
+          'SELECT last_error FROM managed_ticket_task WHERE id=$1',
+          [mustStopSeed.taskId],
+        ),
+      )
+    ).rows[0]
+    expect(mustStopTask?.last_error).toBe('MUST_STOP')
+
+    // 5. status=blocked 时即使带 push_and_pr 也必须阻塞人工决策
+    const blockedSeed = await seed({ ticketPackage: prReadyPkg })
+    const blockedWorker = workerWith(async () => ({
+      schema_version: '1.0' as const,
+      stage: 'execute' as const,
+      status: 'blocked' as const,
+      summary: 'need permission before continuing',
+      requested_action: { action: 'push_and_pr', reason: '明确阻塞等待决策' },
+    }))
+    expect(await tickManagedTicket(blockedWorker, blockedSeed.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_HUMAN', stage: 'execute' },
+    })
+  })
 })

@@ -79,6 +79,7 @@
     },
     "requested_action": {
       "type": "object",
+      "description": "仅在阶段因未授权外部动作而 blocked 或 must_stop 时填写；非 land 阶段正常完成（status=completed）时禁止填写；push_and_pr 仅在 land 阶段通过 land.action_intent 表达",
       "additionalProperties": false,
       "required": ["action", "reason"],
       "properties": {
