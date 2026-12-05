@@ -1018,6 +1018,44 @@ describe('managed workflow runtime', () => {
     })
   })
 
+  it.each(['自动规划', '手动导入'])('%s保存规范化的目录 scope 和计划摘要', async (source) => {
+    const canonicalPlan = fixtureRoutePlan('S', 1)
+    const planWithTrailingSlash = structuredClone(canonicalPlan)
+    planWithTrailingSlash.tickets[0].scope_paths = ['src/']
+    const seeded = await seedWorkflow(canonicalPlan, { importPlan: false })
+
+    if (source === '自动规划') {
+      const worker: ManagedWorkflowWorker = {
+        ...happyWorker(),
+        plan: async () => ({
+          ok: true,
+          value: { output: planWithTrailingSlash, usage: ZERO_USAGE },
+        }),
+      }
+      expect(await tickManagedWorkflow(worker, seeded.workflowId)).toMatchObject({
+        ok: true,
+        value: { status: 'READY', action: 'planned' },
+      })
+    } else {
+      expect(
+        await commitManagedWorkflowPlan(seeded.workflowId, planWithTrailingSlash),
+      ).toMatchObject({
+        ok: true,
+        value: { version: 1 },
+      })
+    }
+
+    const graph = await asRole('keel_control', (c) =>
+      c.query('SELECT plan, plan_digest FROM managed_workflow_graph WHERE workflow_id=$1', [
+        seeded.workflowId,
+      ]),
+    )
+    expect(graph.rows).toEqual([
+      { plan: canonicalPlan, plan_digest: sha256CanonicalJson(canonicalPlan) },
+    ])
+    expect(await nodeRow(seeded.workflowId, 'ticket-1')).toMatchObject({ scope_paths: ['src'] })
+  })
+
   it('给固定包补充 ticket 身份规则，重试只携带最近一次规划拒绝原因', async () => {
     const validPlan = fixtureRoutePlan('M', 2)
     const externalIssue = 'fixture/repo#215'
