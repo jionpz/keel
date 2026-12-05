@@ -88,11 +88,30 @@ describe('阶段收据投影', () => {
       }),
     )
     expect(receipt.tone).toBe('warning')
-    expect(receipt.facts).toContainEqual({ label: '评审', value: '2 条 open finding' })
+    expect(receipt.facts).toContainEqual({ label: '评审', value: '2 条待处理意见' })
     expect(receipt.next).toBe('回到开发')
   })
 
-  it('land 收据显示分支与提交，下一步等待工作流归档', () => {
+  it('review 通过且无 open finding 时显示无未决问题', () => {
+    const receipt = receiptFromStage(
+      stage({
+        stage: 'review',
+        status: 'SUCCEEDED',
+        result: {
+          claim: '代码评审通过',
+          review: {
+            reviewed_commit: '384bddb',
+            diff_digest: 'a'.repeat(64),
+            findings: [],
+          },
+        },
+      }),
+    )
+    expect(receipt.facts).toContainEqual({ label: '评审', value: '无未决问题' })
+    expect(receipt.facts).toContainEqual({ label: '评审提交', value: '384bddb', mono: true })
+  })
+
+  it('land 收据显示分支与提交，下一步等待最终归档', () => {
     const receipt = receiptFromStage(
       stage({
         stage: 'land',
@@ -108,7 +127,7 @@ describe('阶段收据投影', () => {
     )
     expect(receipt.facts).toContainEqual({ label: '分支', value: 'ai/keel-194', mono: true })
     expect(receipt.facts).toContainEqual({ label: '提交', value: '84a18b2', mono: true })
-    expect(receipt.next).toBe('等待工作流归档')
+    expect(receipt.next).toBe('等待最终归档')
   })
 
   it('失败收据不依赖 claim，error_kind 生成人话且 status 优先', () => {

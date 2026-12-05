@@ -44,7 +44,7 @@ const NEXT_BY_STAGE: Readonly<Record<string, string>> = {
   execute: '进入验证',
   verify: '进入评审',
   review: '进入交付',
-  land: '等待工作流归档',
+  land: '等待最终归档',
 }
 
 function recordOf(value: unknown): Record<string, unknown> | null {
@@ -97,9 +97,11 @@ function reviewFacts(result: Record<string, unknown> | null): StageReceiptFact[]
   const review = recordOf(result?.review)
   if (!review) return []
   const open = openFindingsCount(result)
-  const facts: StageReceiptFact[] = [{ label: '评审', value: `${open} 条 open finding` }]
+  const facts: StageReceiptFact[] = [
+    { label: '评审', value: open === 0 ? '无未决问题' : `${open} 条待处理意见` },
+  ]
   const commit = textOf(review.reviewed_commit)
-  if (commit) facts.push({ label: '审至', value: shortSha(commit), mono: true })
+  if (commit) facts.push({ label: '评审提交', value: shortSha(commit), mono: true })
   return facts
 }
 

@@ -401,10 +401,10 @@ function managedEventSummary(
   }
   const stageName = stageDisplayName(stage ?? 'execute')
   const map: Record<string, string> = {
-    ManagedTicketBound: '已绑定执行上下文',
+    ManagedTicketBound: '执行环境已就绪',
     ManagedTicketStageStarted: `${stageName}阶段开始`,
     ManagedTicketStageFailed: `${stageName}阶段失败`,
-    ManagedTicketCompleted: 'Ticket 已完成',
+    ManagedTicketCompleted: '任务已完成',
     ManagedTicketTimeoutRecovery: '超时后恢复执行',
     ManagedTicketPaused: '已暂停执行',
     ManagedTicketResumed: '已恢复执行',
@@ -413,11 +413,11 @@ function managedEventSummary(
     ManagedTicketDecisionAnswered: '人工决策已答复',
     ManagedTicketDecisionOverridden: '人工覆盖已登记',
     ManagedTicketDecisionDelegated: '决策已委托天问',
-    SideEffectApplied: '外部动作已应用',
+    SideEffectApplied: '远端操作已完成',
   }
-  if (type.startsWith('ManagedChecks')) return '自动检查工具事件'
-  if (type.startsWith('ManagedAction')) return '外部动作工具事件'
-  return map[type] ?? '控制平面状态更新'
+  if (type.startsWith('ManagedChecks')) return 'CI 检查进展'
+  if (type.startsWith('ManagedAction')) return '远端操作进展'
+  return map[type] ?? '状态已更新'
 }
 
 function summarizeStageResult(result: Record<string, unknown> | null): string | null {
@@ -1047,7 +1047,7 @@ export function buildTicketViewModel(
     nextStep = {
       kind: 'running',
       title: `排队等待执行 ${currentStageName}`,
-      detail: '已就绪，等待工作流调度器认领推进。',
+      detail: '已就绪，等待系统自动接手执行。',
       href: null,
       linkLabel: null,
     }
@@ -1055,7 +1055,7 @@ export function buildTicketViewModel(
     nextStep = {
       kind: 'running',
       title: '正在推送并创建 PR',
-      detail: '外部动作已进入受控网关队列，完成后将自动开始 CI 观测。',
+      detail: '正在后台推送代码并创建 PR，完成后将自动检测 CI 状态。',
       href: null,
       linkLabel: null,
     }
@@ -1063,7 +1063,7 @@ export function buildTicketViewModel(
     nextStep = {
       kind: 'running',
       title: 'PR 已创建，等待 CI 启动',
-      detail: '检查网关即将开始轮询必需检查项。',
+      detail: '即将自动检测 PR 必需的 CI 检查项。',
       href: prUrl,
       linkLabel: prUrl ? '打开 PR' : null,
     }
@@ -1071,7 +1071,7 @@ export function buildTicketViewModel(
     nextStep = {
       kind: 'running',
       title: 'CI 检查中',
-      detail: '正在等待 GitHub required checks 全部通过。',
+      detail: '正在等待 GitHub 必需的 CI 检查全部通过。',
       href: prUrl,
       linkLabel: prUrl ? '打开 PR' : null,
     }
@@ -1079,7 +1079,7 @@ export function buildTicketViewModel(
     nextStep = {
       kind: 'running',
       title: 'CI 已通过，等待自动合并',
-      detail: '全部必需检查已通过，即将由受控网关自动合并。',
+      detail: '全部必需 CI 检查已通过，即将自动合并 PR。',
       href: prUrl,
       linkLabel: prUrl ? '打开 PR' : null,
     }
@@ -1087,7 +1087,7 @@ export function buildTicketViewModel(
     nextStep = {
       kind: 'running',
       title: '正在自动合并 PR',
-      detail: '合并请求已提交受控网关，正在等待远端合并结果。',
+      detail: '已发起自动合并，正在等待远端完成。',
       href: prUrl,
       linkLabel: prUrl ? '打开 PR' : null,
     }
@@ -1260,17 +1260,17 @@ export function buildTicketViewModel(
           {
             id: 'approve',
             label: '批准合并当前 PR',
-            consequence: `走受控 merge_pr 网关合并当前提交 ${prHeadSha.slice(0, 8)}。`,
+            consequence: `自动合并当前提交 ${prHeadSha.slice(0, 8)} 对应的 PR。`,
           },
           {
             id: 'rework',
             label: '带修改意见退回返工',
-            consequence: '退回 execute 阶段按意见修改并重跑验证与独立评审（意见必填）。',
+            consequence: '退回开发阶段按意见修改，并重新运行验证与代码评审（意见必填）。',
           },
           {
             id: 'reject',
             label: '否决并关闭 PR',
-            consequence: '关闭远端 PR 并将任务置为终态 CANCELLED，不可恢复（理由必填）。',
+            consequence: '关闭远端 PR 并取消此任务，取消后不可恢复（理由必填）。',
           },
         ],
         tianwenNote,
@@ -1405,14 +1405,14 @@ export function buildTicketViewModel(
             : '决策与协作记录',
       dialogueHint:
         gate?.kind === 'managed_pr_decision'
-          ? '当前 PR 需要人工裁决；批准后将走受控网关合并。'
+          ? '当前 PR 需要你确认；批准后系统将自动合并。'
           : gate?.kind === 'managed_decision'
             ? '当前正在等待人工裁决，选择选项后即可提交并推进阶段。'
             : gate?.kind === 'managed_override'
-              ? '可使用人工覆盖（Override）替换当前已登记决策并留存审计理由。'
+              ? '可手动修改已提交的决定，并记录修改理由。'
               : isTerminal
                 ? '当前工作项已结束，仅展示历史决策与协作记录。'
-                : '当前无待答复的人工决策请求；运行期间不支持向后台子进程发送流式消息，可先暂停后介入。',
+                : '当前无需人工介入；任务自动执行期间不支持直接发消息，如需调整可先暂停。',
       dialogueMessages,
       gate,
       canPause: !isTerminal && ticket.status !== 'PAUSED' && ticket.status !== 'PR_CHECKS_FAILED',
@@ -1439,26 +1439,38 @@ export function buildWorkflowFallbackViewModel(
   const isBad = wf.status === 'FAILED' || wf.status === 'CANCELLED'
   const statusLabel = humanStatusLabel(wf.status, meta)
 
+  const graphVersion = Number(data.graph?.version ?? wf.current_graph_version ?? 0)
+  const hasGraphVersion = graphVersion > 0
+  const isGraphCommitted = data.graph ? data.graph.status === 'COMMITTED' : hasGraphVersion
+  const isWaiting =
+    wf.status === 'PAUSED' || wf.status === 'WAITING_HUMAN' || Number(wf.waiting_human ?? 0) > 0
+  const activeOrError: StepperNode['status'] = isBad ? 'failed' : isWaiting ? 'waiting' : 'active'
+
   const steps: StepperNode[] = [
     {
-      key: 'route',
-      label: '路线规划',
-      status: wf.current_graph_version ? 'done' : isBad ? 'failed' : 'active',
+      key: 'plan',
+      label: '计划',
+      status: isDone || isGraphCommitted ? 'done' : activeOrError,
     },
     {
-      key: 'graph',
-      label: `图 v${wf.current_graph_version ?? 0}`,
-      status: data.graph?.status === 'COMMITTED' ? 'done' : isBad ? 'failed' : 'active',
+      key: 'execute',
+      label: '开发',
+      status: isDone ? 'done' : isGraphCommitted ? activeOrError : 'pending',
     },
     {
-      key: 'tickets',
-      label: `节点执行 (${nodes.length})`,
-      status: isDone ? 'done' : isBad ? 'failed' : 'active',
+      key: 'verify',
+      label: '验证',
+      status: isDone ? 'done' : 'pending',
     },
     {
-      key: 'archive',
-      label: '归档交付',
-      status: isDone ? 'done' : isBad ? 'failed' : 'pending',
+      key: 'review',
+      label: '评审',
+      status: isDone ? 'done' : 'pending',
+    },
+    {
+      key: 'land',
+      label: '交付',
+      status: isDone ? 'done' : 'pending',
     },
   ]
 
@@ -1467,9 +1479,9 @@ export function buildWorkflowFallbackViewModel(
     return {
       id: `wf-n-${n.id ?? idx}`,
       timeIso: n.activity_at ?? n.updated_at ?? wf.updated_at ?? wf.created_at ?? '',
-      actorName: n.ticket_id ?? n.node_key ?? '节点',
+      actorName: n.ticket_id ?? n.node_key ?? '子任务',
       actorKind: 'system',
-      tagLabel: '节点',
+      tagLabel: '子任务',
       summary: `${n.ticket_title ?? n.node_key ?? ''}（${humanStatusLabel(n.ticket_status ?? n.status ?? 'PENDING', meta, { completionTarget: nodeTarget })}）`,
       isToolEvent: false,
       rawType: String(n.ticket_status ?? n.status ?? 'PENDING'),
@@ -1481,19 +1493,121 @@ export function buildWorkflowFallbackViewModel(
   })
   const retryEligibility = evaluateWorkflowRetry(wf, nodes)
   const canRetryWorkflow = retryEligibility.canRetry
+  const errorDetail = wf.last_error ? humanizeStatusPrefix(wf.last_error) : null
+
+  const nextStep: NextStepModel = isDone
+    ? {
+        kind: 'done',
+        title: '流程已完成',
+        detail: null,
+        href: null,
+        linkLabel: null,
+      }
+    : isBad
+      ? {
+          kind: wf.status === 'CANCELLED' ? 'cancelled' : 'failed',
+          title:
+            wf.status === 'CANCELLED'
+              ? '已取消，无后续自动动作'
+              : !isGraphCommitted
+                ? '计划制定失败'
+                : '执行已失败',
+          detail: errorDetail,
+          href: null,
+          linkLabel: null,
+        }
+      : canRetryWorkflow
+        ? {
+            kind: 'paused',
+            title: '已暂停，可一键重试',
+            detail:
+              errorDetail ??
+              (!isGraphCommitted
+                ? '计划尚未完成，可点击下方按钮重新尝试制定计划。'
+                : '存在失败或待重试子任务，可一键重试恢复执行。'),
+            href: null,
+            linkLabel: null,
+            inlineAction: {
+              kind: 'retry_workflow',
+              label: '重试工作流',
+              targetId: wf.id,
+            },
+          }
+        : wf.status === 'ROUTING'
+          ? {
+              kind: 'running',
+              title: '正在分析需求并制定计划',
+              detail: '计划完成后将自动拆分任务并进入开发阶段。',
+              href: null,
+              linkLabel: null,
+            }
+          : wf.status === 'READY'
+            ? {
+                kind: 'running',
+                title: isGraphCommitted ? '计划已就绪，等待进入开发' : '排队等待制定计划',
+                detail: isGraphCommitted
+                  ? '正在准备开发任务，就绪后将自动开始执行。'
+                  : '已进入队列，等待系统自动分析需求并制定计划。',
+                href: null,
+                linkLabel: null,
+              }
+            : wf.status === 'RUNNING'
+              ? {
+                  kind: 'running',
+                  title: isGraphCommitted ? '正在推进开发任务' : '正在制定计划',
+                  detail: isGraphCommitted
+                    ? '可在顶部切换「工作流」查看子任务依赖与整体进展。'
+                    : '计划完成后将自动拆分任务并进入开发阶段。',
+                  href: null,
+                  linkLabel: null,
+                }
+              : wf.status === 'WAITING_HUMAN' || Number(wf.waiting_human ?? 0) > 0
+                ? {
+                    kind: 'waiting_human',
+                    title: '等待你确认后继续',
+                    detail: '请前往顶部「工作流」或对应子任务查看待处理事项。',
+                    href: null,
+                    linkLabel: null,
+                  }
+                : wf.status === 'PAUSED'
+                  ? {
+                      kind: 'paused',
+                      title: '已暂停',
+                      detail:
+                        retryEligibility.blockReason ??
+                        errorDetail ??
+                        '当前已暂停，暂不可自动重试。',
+                      href: null,
+                      linkLabel: null,
+                    }
+                  : {
+                      kind: 'none',
+                      title: '当前状态保持观测',
+                      detail: `当前处于 ${statusLabel}，暂无需人工操作。`,
+                      href: null,
+                      linkLabel: null,
+                    }
 
   return {
     kind: 'workflow',
     title,
-    subtitle: wf.baseline_commit ? `基线 ${shortSha(wf.baseline_commit)}` : '托管工作流',
+    subtitle: wf.baseline_commit ? `基线 ${shortSha(wf.baseline_commit)}` : '计划阶段',
     statusLabel,
     statusTone: wfTone,
-    phaseLabel: isDone ? '流程已完成' : isBad ? '流程已终止' : '当前阶段：工作流调度',
+    phaseLabel: isDone
+      ? '流程已完成'
+      : isBad
+        ? !isGraphCommitted
+          ? '结束于 计划'
+          : '结束于 开发'
+        : !isGraphCommitted
+          ? '当前阶段：计划'
+          : '当前阶段：开发',
     attemptLabel: wf.run_count ? `共 ${wf.run_count} 轮执行` : null,
     reworkLabel: null,
-    modeLabel: null,
+    modeLabel: hasGraphVersion ? `计划 v${graphVersion}` : null,
     steps,
-    objectiveText: parsed.body ?? '等待图规划与 Ticket 物化',
+    objectiveText: parsed.body ?? '正在拆解任务并生成执行计划',
     objectiveMarkdown: parsed.body,
     issueBodyMarkdown: null,
     sourceUrl: parsed.sourceUrl,
@@ -1502,69 +1616,26 @@ export function buildWorkflowFallbackViewModel(
     prs: [],
     diffPatches: [],
     inspector: {
-      headerTitle: isBad ? '进展与下一步' : '工作流 · 调度状态',
+      headerTitle: nextStep.kind === 'waiting_human' ? '等待你的决定' : '进展与下一步',
       bannerTone: wfTone,
       bannerTitle: statusLabel,
       currentActionText:
-        (wf.last_error ? humanizeStatusPrefix(wf.last_error) : null) ??
-        `目标 ${completionTargetLabel(wf.completion_target)}，共 ${nodes.length} 个图节点`,
-      nextStep: isDone
-        ? {
-            kind: 'done',
-            title: '流程已完成',
-            detail: null,
-            href: null,
-            linkLabel: null,
-          }
-        : isBad
-          ? {
-              kind: 'failed',
-              title: '流程已终止',
-              detail: wf.last_error ? humanizeStatusPrefix(wf.last_error) : null,
-              href: null,
-              linkLabel: null,
-            }
-          : canRetryWorkflow
-            ? {
-                kind: 'paused',
-                title: '工作流已暂停',
-                detail: wf.last_error
-                  ? humanizeStatusPrefix(wf.last_error)
-                  : '存在失败或待重试节点，可一键重试恢复调度。',
-                href: null,
-                linkLabel: null,
-                inlineAction: {
-                  kind: 'retry_workflow',
-                  label: '重试工作流',
-                  targetId: wf.id,
-                },
-              }
-            : wf.status === 'RUNNING'
-              ? {
-                  kind: 'running',
-                  title: '工作流运行中',
-                  detail: '可在上方查看工作流图谱与 Ticket 进展。',
-                  href: null,
-                  linkLabel: null,
-                }
-              : {
-                  kind: 'waiting_human',
-                  title: '等待下一步调度',
-                  detail: null,
-                  href: null,
-                  linkLabel: null,
-                },
+        errorDetail ??
+        (nodes.length > 0
+          ? `交付目标：${completionTargetLabel(wf.completion_target)}，共 ${nodes.length} 个子任务`
+          : `交付目标：${completionTargetLabel(wf.completion_target)}，尚未拆分出子任务`),
+      nextStep,
       summaryText:
         nodes.length > 0
-          ? `已规划 ${nodes.length} 个执行节点。`
-          : '尚未物化 Ticket 执行节点，等待路线规划与图提交。',
+          ? `已拆分为 ${nodes.length} 个子任务。`
+          : '尚未拆分出可执行子任务，正在等待需求拆解与计划生成。',
       candidateCommit: shortSha(wf.baseline_commit),
       latestToolEvent: null,
       latestEventId: null,
       workBranch: null,
       costSummary: null,
-      dialogueTitle: '工作流只读摘要',
-      dialogueHint: '可在顶部切换「工作流图谱」查看完整依赖图与证据。',
+      dialogueTitle: '编排概览',
+      dialogueHint: '可在顶部切换「工作流」查看完整子任务依赖与执行记录。',
       dialogueMessages: [],
       gate: null,
       canPause: false,

@@ -153,10 +153,10 @@ export function RightInspector({
             ? `${prNum} 已关闭且未合并，可取消工作项或触发返工重推。`
             : disp === 'MERGED' &&
                 (res.missingCheckEvidence || res.reason === 'PR_MERGED_EVIDENCE_MISSING')
-              ? `${prNum} 在远端已合并，但缺少已接纳的检查证据，请核查后收口。`
+              ? `${prNum} 在远端已合并，但缺少完整的 CI 检查记录，请人工核查。`
               : disp === 'MERGED'
-                ? `${prNum} 在远端已合并，已同步收口状态。`
-                : `${prNum} 在远端仍处于开启状态（open），已同步最新状态。`
+                ? `${prNum} 在远端已合并，状态已同步更新。`
+                : `${prNum} 在远端仍为开启状态，已同步最新信息。`
         setActionMsg({ kind: 'success', text: summary })
       } else if (action.kind === 'reobserve_checks') {
         await postAction(`/api/tickets/${encodeURIComponent(action.targetId)}/reobserve-checks`, {
@@ -336,7 +336,7 @@ export function RightInspector({
                 open={pauseConfirmOpen}
                 onOpenChange={setPauseConfirmOpen}
                 title="确认暂停已绑定 PR 的任务？"
-                description="该任务已关联 PR，暂停后无法直接「恢复」，只能通过远端 PR 对账重新接续。"
+                description="该任务已关联 PR，暂停后无法直接点击「恢复」，需先同步远端 PR 状态后再继续。"
                 okText="确认暂停"
                 cancelText="先不暂停"
                 placement="bottomRight"
@@ -395,7 +395,7 @@ export function RightInspector({
                 open={cancelConfirmOpen}
                 onOpenChange={setCancelConfirmOpen}
                 title={`确认取消「${model.title}」？`}
-                description="取消后将进入终态，无法恢复执行。"
+                description="取消后任务将彻底终止，无法恢复执行。"
                 okText="确认取消"
                 cancelText="先不取消"
                 okButtonProps={{ danger: true, loading: pendingAction === 'cancel' }}
@@ -760,7 +760,7 @@ export function RightInspector({
                 {isDestructiveGate ? (
                   <Popconfirm
                     title={`确认否决并关闭 PR「${model.title}」？`}
-                    description="否决后将关闭对应 PR 并将任务置为终态 CANCELLED，无法恢复。"
+                    description="否决后将关闭对应 PR 并彻底取消任务，无法恢复。"
                     okText="确认否决"
                     cancelText="取消"
                     okButtonProps={{ danger: true, loading: pendingAction === 'submit' }}

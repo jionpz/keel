@@ -119,6 +119,7 @@ describe('阶段分组', () => {
     const groups = groupTimelineByStage(entries).filter((group) => group.stage !== 'verify')
     expect(groups.map((group) => group.label)).toEqual(['执行环境', '开发', '评审', '交付'])
     expect(groups[0]?.highlights).toEqual(['基线 278d92e', '交付目标 只交付分支'])
+    expect(groups[0]?.attemptSummary).toBe('1 条记录')
     expect(groups[1]?.attempts).toEqual([1, 2])
     expect(groups[1]?.attemptSummary).toBe('2 次尝试 · 1 次失败')
     expect(groups[1]?.tone).toBe('success')
@@ -176,13 +177,13 @@ describe('阶段分组', () => {
           status: 'REWORK',
           tone: 'warning',
           claim: '评审要求补充边界说明',
-          facts: [{ label: '评审', value: '2 条 open finding' }],
+          facts: [{ label: '评审', value: '2 条待处理意见' }],
           next: '回到开发',
         }),
       }),
     ])
     expect(groups[0]?.receipt?.claim).toBe('评审要求补充边界说明')
-    expect(groups[0]?.receipt?.facts).toEqual([{ label: '评审', value: '2 条 open finding' }])
+    expect(groups[0]?.receipt?.facts).toEqual([{ label: '评审', value: '2 条待处理意见' }])
     expect(groups[0]?.receipt?.next).toBe('回到开发')
   })
 })

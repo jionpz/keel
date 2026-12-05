@@ -141,7 +141,7 @@ function attemptSummary(
   reworkAttempts: readonly number[],
   entryCount: number,
 ): string {
-  if (attempts.length === 0) return `${entryCount} 个节点`
+  if (attempts.length === 0) return `${entryCount} 条记录`
   const parts = [`${attempts.length} 次尝试`]
   if (failedAttempts.length > 0) parts.push(`${failedAttempts.length} 次失败`)
   if (reworkAttempts.length > 0) parts.push(`${reworkAttempts.length} 次打回`)

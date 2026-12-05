@@ -42,7 +42,7 @@ interface ProjectSidebarProps {
 type SidebarFilter = 'all' | 'needs' | 'active'
 
 function itemTypeLabel(item: WorkItem): string {
-  if (item.item_type === 'ticket') return 'Ticket'
+  if (item.item_type === 'ticket') return '子任务'
   return '工作流'
 }
 

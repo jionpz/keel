@@ -81,7 +81,7 @@ export function TopBar({
       {
         key: 'workspace',
         icon: <CheckCircleOutlined />,
-        label: 'Issue 工作台（三栏）',
+        label: 'Issue 工作台',
         onClick: () => onChangeViewMode('workspace'),
       },
       {
@@ -93,7 +93,7 @@ export function TopBar({
       {
         key: 'workflow',
         icon: <BranchesOutlined />,
-        label: '托管工作流图谱',
+        label: '工作流编排',
         onClick: () => onChangeViewMode('workflow'),
       },
     ],

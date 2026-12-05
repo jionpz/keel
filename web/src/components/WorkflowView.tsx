@@ -54,7 +54,7 @@ function nodeRef(node: {
     extractIssueRefNumber(node.external_issue ?? null) ??
     node.ticket_id ??
     shortId(node.node_key ?? '') ??
-    '未命名节点'
+    '未命名子任务'
   )
 }
 
@@ -107,6 +107,7 @@ export function WorkflowView({
   const nodes = detail?.nodes ?? []
   const evidence = detail?.evidence ?? []
   const evidenceSummary = summarizeEvidenceByNode(evidence, nodes)
+  const graphVersion = wf ? Number(detail?.graph?.version ?? wf.current_graph_version ?? 0) : 0
 
   const workflowRetry = evaluateWorkflowRetry(wf, nodes)
   const activeRetryingKey = wf && retryingState?.workflowId === wf.id ? retryingState.key : null
@@ -123,7 +124,7 @@ export function WorkflowView({
       setRetryFeedback({
         workflowId,
         kind: 'success',
-        text: nodeKey ? `节点 ${nodeKey} 已加入重试队列` : '工作流已重新调度',
+        text: nodeKey ? `子任务 ${nodeKey} 已加入重试队列` : '工作流已重新调度',
       })
       onActionSuccess?.(workflowId)
     } catch (err) {
@@ -154,17 +155,17 @@ export function WorkflowView({
           <div>
             <h1 className="keel-center-title" style={{ margin: 0 }}>
               <BranchesOutlined style={{ marginRight: 8, color: 'var(--keel-emerald)' }} />
-              托管工作流图谱
+              工作流编排
             </h1>
             <div style={{ color: 'var(--keel-ink-3)', fontSize: 12.5, marginTop: 4 }}>
-              依赖图、阶段收据与归档证据
+              子任务依赖、阶段进展与验收记录
             </div>
           </div>
 
           <Select
             style={{ width: 'min(520px, 100%)' }}
             value={selectedWorkflowId ?? undefined}
-            placeholder="选择托管工作流"
+            placeholder="选择工作流"
             onChange={(val) => {
               if (val) onSelectWorkflow(val)
             }}
@@ -197,7 +198,7 @@ export function WorkflowView({
             </Card>
           ) : (
             <Card>
-              <Empty description="请选择或创建一个托管工作流" />
+              <Empty description="请选择或创建一个工作流" />
             </Card>
           )
         ) : (
@@ -241,9 +242,9 @@ export function WorkflowView({
             >
               <Space wrap size={16} style={{ fontSize: 13 }}>
                 <span>
-                  图版本：
+                  计划版本：
                   <strong className="mono">
-                    v{detail?.graph?.version ?? wf.current_graph_version ?? 0}
+                    {graphVersion > 0 ? `v${graphVersion}` : '尚未生成'}
                   </strong>
                 </span>
                 <span>
@@ -276,7 +277,7 @@ export function WorkflowView({
               ) : null}
             </Card>
 
-            <Card size="small" title={`依赖图节点 (${nodes.length})`}>
+            <Card size="small" title={`拆分子任务 (${nodes.length})`}>
               <Table
                 size="small"
                 pagination={false}
@@ -295,12 +296,12 @@ export function WorkflowView({
                 }
                 columns={[
                   {
-                    title: '节点',
+                    title: '子任务',
                     key: 'node',
                     render: (_v, r) => <span style={{ fontWeight: 600 }}>{nodeRef(r)}</span>,
                   },
                   {
-                    title: 'Ticket',
+                    title: '任务标题',
                     key: 'ticket',
                     render: (_v, r) => (
                       <div>
@@ -335,13 +336,13 @@ export function WorkflowView({
                     render: (v: string | null) => workflowStageLabel(v),
                   },
                   {
-                    title: '最近阶段收据',
+                    title: '最新进展',
                     key: 'receipt',
                     width: 260,
                     render: (_v, r) => <ReceiptCell receipt={nodeStageReceipt(r, evidence)} />,
                   },
                   {
-                    title: '依赖',
+                    title: '前置依赖',
                     dataIndex: 'depends_on',
                     width: 90,
                     render: (deps: readonly string[] | undefined) => {
@@ -372,7 +373,7 @@ export function WorkflowView({
                                 if (r.node_key) void handleRetry(wf.id, r.node_key)
                               }}
                             >
-                              重试节点
+                              重试子任务
                             </Button>
                           ) : r.status === 'FAILED' &&
                             wf.status === 'PAUSED' &&
@@ -392,11 +393,11 @@ export function WorkflowView({
                                 onOpenTicket(r.ticket_task_id ?? '')
                               }}
                             >
-                              打开三栏工作台
+                              查看详情
                             </Button>
                           ) : (
                             <span style={{ color: 'var(--keel-ink-3)' }}>
-                              尚未物化 · 等待调度器创建 Ticket
+                              待启动 · 等待自动创建子任务
                             </span>
                           )}
                         </Space>
@@ -409,10 +410,10 @@ export function WorkflowView({
 
             <Card
               size="small"
-              title={`阶段证据 (${evidenceSummary.length} 个节点阶段 / ${evidence.length} 条)`}
+              title={`阶段验收记录 (${evidenceSummary.length} 个阶段 / ${evidence.length} 条)`}
             >
               {evidenceSummary.length === 0 ? (
-                <Empty description="暂无阶段证据" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+                <Empty description="暂无阶段验收记录" image={Empty.PRESENTED_IMAGE_SIMPLE} />
               ) : (
                 <Table
                   size="small"
@@ -491,7 +492,7 @@ export function WorkflowView({
                   }}
                   columns={[
                     {
-                      title: '节点',
+                      title: '子任务',
                       dataIndex: 'nodeLabel',
                       width: 120,
                       render: (v: string | null) => v ?? '—',
@@ -501,8 +502,8 @@ export function WorkflowView({
                       dataIndex: 'label',
                       render: (v: string) => <strong>{v}</strong>,
                     },
-                    { title: '有效数', dataIndex: 'valid', width: 90 },
-                    { title: '已失效数', dataIndex: 'invalidated', width: 100 },
+                    { title: '有效记录', dataIndex: 'valid', width: 90 },
+                    { title: '已失效', dataIndex: 'invalidated', width: 100 },
                     {
                       title: '最近提交',
                       dataIndex: 'latestCommit',

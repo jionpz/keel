@@ -316,11 +316,13 @@ export function CenterTimeline({
   }
 
   const emptyDescription =
-    effectiveMode === 'tools'
-      ? '暂无工具事件记录'
-      : effectiveMode === 'stages'
-        ? '暂无阶段记录'
-        : '暂无动态事件'
+    model.kind === 'workflow' && entries.length === 0
+      ? '尚未拆分出子任务，计划完成后将在此展示执行进展'
+      : effectiveMode === 'tools'
+        ? '暂无工具事件记录'
+        : effectiveMode === 'stages'
+          ? '暂无阶段记录'
+          : '暂无动态事件'
 
   return (
     <main className="keel-col-center">
@@ -440,7 +442,7 @@ export function CenterTimeline({
       )}
 
       <div className="keel-timeline-head">
-        <h3>{model.kind === 'workflow' ? '节点动态' : '团队动态'}</h3>
+        <h3>{model.kind === 'workflow' ? '子任务动态' : '团队动态'}</h3>
         {model.kind !== 'workflow' && (
           <div className="keel-timeline-controls">
             <Segmented
