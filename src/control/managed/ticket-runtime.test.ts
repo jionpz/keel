@@ -2361,6 +2361,55 @@ describe('managed ticket runtime', () => {
     ])
   })
 
+  it('verify 基础设施暂停（HARNESS_UNAVAILABLE 耗尽额度）经 ticket-resume 后允许同提交重跑 verify，若仍失败则单次暂停', async () => {
+    const { root, taskId } = await seed()
+    const happy = happyWorker(root)
+    await tickManagedTicket(happy, taskId)
+    let verifyMode: 'unavailable' | 'pass' = 'unavailable'
+    const worker: ManagedTicketWorker = {
+      ...happy,
+      run: async (input) => {
+        if (input.stage === 'verify' && verifyMode === 'unavailable') {
+          return {
+            ok: false,
+            error: makeError('HARNESS_UNAVAILABLE', 'rate limited'),
+            usage: ZERO_USAGE,
+          }
+        }
+        return happy.run(input)
+      },
+    }
+
+    // 第 1 次基础设施失败自动 retry_stage；第 2 次同一提交即停为 PAUSED（stop）
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify' },
+    })
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', stage: 'verify' },
+    })
+
+    // 显式 ticket-resume 后允许在同一提交重跑；若上游仍不可用则单次即重新 PAUSED（不死循环）
+    expect((await resumeManagedTicket(taskId, new Date().toISOString())).ok).toBe(true)
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', stage: 'verify' },
+    })
+
+    // 模型切换恢复后再次 ticket-resume，能在同一提交完成 verify 并进入 review
+    verifyMode = 'pass'
+    expect((await resumeManagedTicket(taskId, new Date().toISOString())).ok).toBe(true)
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify' },
+    })
+    expect(await getManagedTicket(taskId)).toMatchObject({
+      ok: true,
+      value: { current_stage: 'review', last_error: null },
+    })
+  })
+
   it('verify 反复失败用完返工预算后暂停，并写明原因', async () => {
     const { root, taskId } = await seed()
     let round = 0
