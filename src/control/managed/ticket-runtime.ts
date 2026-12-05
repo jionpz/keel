@@ -29,8 +29,8 @@ import type {
 } from '../../contracts/project-verification.js'
 import type { Context, ContextSection, Usage } from '../../contracts/types.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
-import { inspectWorkspaceIsolation } from '../../execution/isolation/container-spec.js'
 import {
+  BUILTIN_HARNESS_TOOL_MAPPINGS,
   resolveNeedsToolPolicy,
   resolveToolPolicy,
   type ToolPolicyDocument,
@@ -57,6 +57,7 @@ import {
   MANAGED_STAGE_TIMEOUT_MS,
   managedExecutionLeaseSeconds,
 } from '../../shared/managed-limits.js'
+import { inspectWorkspaceIsolation } from '../../shared/private-git.js'
 import {
   applicableProjectChecks,
   coversLocalProjectChecks,
@@ -857,7 +858,10 @@ function toolPlan(
         allowGrantedSearchFallback: true,
         policy,
       })
-    } else if (policy.harnesses[worker.harness] === undefined && worker.harness !== 'omp') {
+    } else if (
+      policy.harnesses[worker.harness] === undefined &&
+      BUILTIN_HARNESS_TOOL_MAPPINGS[worker.harness] === undefined
+    ) {
       if (stageDefinition.needs === undefined) {
         return err(
           makeError('CAPABILITY_UNSUPPORTED', `tool policy 缺少 harness：${worker.harness}`),

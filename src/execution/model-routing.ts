@@ -44,8 +44,8 @@ import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import { ROLES, type RoleId, STAGES, type Stage } from '../shared/ids.js'
 import { PROFILE_NAME_PATTERN } from '../shared/redline-policy.js'
 
-/** 模型路由支持的三类 harness；配置键与 adapter 的 harness_id 一致。 */
-export const MODEL_HARNESSES = ['omp', 'claude', 'pi'] as const
+/** 模型路由支持的四类 harness；配置键与 adapter 的 harness_id 一致。 */
+export const MODEL_HARNESSES = ['omp', 'claude', 'pi', 'codex'] as const
 export type ModelHarness = (typeof MODEL_HARNESSES)[number]
 
 /**
@@ -673,7 +673,7 @@ function checkThinking(
   stage: ModelStage | undefined,
   role?: ModelRole,
 ): Result<void> {
-  if (thinking === undefined || harness === 'pi') return ok(undefined)
+  if (thinking === undefined || harness === 'pi' || harness === 'codex') return ok(undefined)
   return err(
     makeError(
       'CAPABILITY_UNSUPPORTED',

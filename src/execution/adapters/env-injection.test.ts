@@ -4,6 +4,7 @@ import { Readable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import type { RunSpec } from '../../contracts/harness-adapter.js'
 import { ClaudeCodeAdapter } from './claude-code.js'
+import { CodexAdapter } from './codex.js'
 import { OmpAdapter } from './omp.js'
 import { PiAdapter } from './pi.js'
 
@@ -23,6 +24,13 @@ const OMP_STREAM =
 
 const CLAUDE_STREAM =
   '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}\n'
+
+const CODEX_STREAM = [
+  '{"type":"thread.started","thread_id":"thr_env"}',
+  '{"type":"turn.started"}',
+  '{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"ok"}}',
+  '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}',
+].join('\n')
 
 function spec(): RunSpec {
   return {
@@ -78,38 +86,59 @@ const ENV: NodeJS.ProcessEnv = {
   LANG: 'C.UTF-8',
   HOME: '/tmp/keel-exec-test/home',
   TMPDIR: '/tmp/keel-exec-test/tmp',
+  KEEL_GITHUB_TOKEN: 'ghp_must_be_scrubbed',
+}
+
+const EXPECTED_ENV: NodeJS.ProcessEnv = {
+  PATH: '/usr/bin:/bin',
+  LANG: 'C.UTF-8',
+  HOME: '/tmp/keel-exec-test/home',
+  TMPDIR: '/tmp/keel-exec-test/tmp',
+  GIT_TERMINAL_PROMPT: '0',
 }
 
 describe('adapter 显式 env 注入', () => {
-  it('Pi spawn 使用 opts.env，而不是宿主 process.env', async () => {
+  it('Pi spawn 脱敏 opts.env（剔除控制面秘密、保留宿主配置）', async () => {
     const { spawnFn, calls } = recordingSpawn(PI_STREAM)
     const adapter = new PiAdapter({ spawnFn, env: ENV, autoSubagents: false })
     const started = await adapter.startRun(spec())
     expect(started.ok).toBe(true)
     if (!started.ok) return
     await adapter.awaitResult(started.value)
-    expect(calls[0]?.env).toEqual(ENV)
+    expect(calls[0]?.env).toEqual(EXPECTED_ENV)
     expect(calls[0]?.env?.KEEL_GITHUB_TOKEN).toBeUndefined()
   })
 
-  it('OMP spawn 使用 opts.env，而不是宿主 process.env', async () => {
+  it('OMP spawn 脱敏 opts.env（剔除控制面秘密、保留宿主配置）', async () => {
     const { spawnFn, calls } = recordingSpawn(OMP_STREAM)
     const adapter = new OmpAdapter({ spawnFn, env: ENV, model: 'magpie/auto/deepseek-v4.1-flash' })
     const started = await adapter.startRun(spec())
     expect(started.ok).toBe(true)
     if (!started.ok) return
     await adapter.awaitResult(started.value)
-    expect(calls[0]?.env).toEqual(ENV)
+    expect(calls[0]?.env).toEqual(EXPECTED_ENV)
+    expect(calls[0]?.env?.KEEL_GITHUB_TOKEN).toBeUndefined()
   })
 
-  it('Claude spawn 使用 opts.env，而不是宿主 process.env', async () => {
+  it('Claude spawn 脱敏 opts.env（剔除控制面秘密、保留宿主配置）', async () => {
     const { spawnFn, calls } = recordingSpawn(CLAUDE_STREAM)
     const adapter = new ClaudeCodeAdapter({ spawnFn, env: ENV })
     const started = await adapter.startRun(spec())
     expect(started.ok).toBe(true)
     if (!started.ok) return
     await adapter.awaitResult(started.value)
-    expect(calls[0]?.env).toEqual(ENV)
+    expect(calls[0]?.env).toEqual(EXPECTED_ENV)
+    expect(calls[0]?.env?.KEEL_GITHUB_TOKEN).toBeUndefined()
+  })
+
+  it('Codex spawn 脱敏 opts.env（剔除控制面秘密、保留宿主配置）', async () => {
+    const { spawnFn, calls } = recordingSpawn(CODEX_STREAM)
+    const adapter = new CodexAdapter({ spawnFn, env: ENV })
+    const started = await adapter.startRun(spec())
+    expect(started.ok).toBe(true)
+    if (!started.ok) return
+    await adapter.awaitResult(started.value)
+    expect(calls[0]?.env).toEqual(EXPECTED_ENV)
     expect(calls[0]?.env?.KEEL_GITHUB_TOKEN).toBeUndefined()
   })
 })

@@ -1,6 +1,6 @@
 # ADR-0014 · managed 使用私有 Git 副本与沙箱成员回收
 
-**Status**: Accepted — owner 已确认独立 Git 副本方案；实际 workflow 的恢复另行决定。
+**Status**: Accepted — owner 已确认独立 Git 副本方案；§4–5 中的 OS 沙箱与 `same-sandbox` 监督器条款已由 [ADR-0021](./0021-host-harness-execution-and-codex.md) 取代，私有 Git 副本本身保留。
 **Date**: 2026-11-17
 **Related**: ADR-0011；GitHub #144。
 

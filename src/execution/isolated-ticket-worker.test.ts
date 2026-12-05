@@ -1,20 +1,20 @@
 import type { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { HarnessDescriptor } from '../contracts/harness-adapter.js'
 import { fixtureStageInput } from '../control/managed/ticket-test-utils.js'
 import { OmpAdapter } from './adapters/omp.js'
-import { createIsolatedTicketWorker, stageTimeoutsFor } from './isolated-ticket-worker.js'
+import { sanitizeHostExecutorEnv } from './host-env.js'
+import {
+  adapterFor,
+  createIsolatedTicketWorker,
+  stageTimeoutsFor,
+} from './isolated-ticket-worker.js'
 import { type ModelRouteTable, type ModelRoutingSettings, TIMEOUT_STAGES } from './model-routing.js'
 import { ticketWorkerFromAdapter } from './ticket-stage-runner.js'
 
-const cleanups: (() => Promise<void>)[] = []
-
-afterEach(async () => {
-  while (cleanups.length > 0) await cleanups.pop()?.()
+afterEach(() => {
   vi.unstubAllEnvs()
 })
 
@@ -41,64 +41,48 @@ function maxRunMs(settings: ModelRoutingSettings): number | undefined {
     .maxRunMs
 }
 
-describe('managed 写执行 worker 的隔离准备错误', () => {
-  it('保留结构化错误 kind/detail，且不泄漏宿主网关密钥', async () => {
-    const hostHome = await mkdtemp('/tmp/keel-isolated-ticket-worker-test-')
-    cleanups.push(() => rm(hostHome, { recursive: true, force: true }))
-    const secret = 'sentinel-private-gateway-key'
-    await mkdir(join(hostHome, '.claude'), { recursive: true })
-    await writeFile(
-      join(hostHome, '.claude', 'settings.json'),
-      JSON.stringify({
-        env: {
-          ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
-          ANTHROPIC_API_KEY: secret,
-        },
-      }),
+describe('managed 宿主执行环境构造', () => {
+  it('保留宿主 HOME 与用户模型凭据，同时剥离控制面凭据与父会话变量', async () => {
+    const calls: (NodeJS.ProcessEnv | undefined)[] = []
+    const spawnFn = ((
+      _bin: string,
+      _args: readonly string[],
+      opts?: { env?: NodeJS.ProcessEnv },
+    ) => {
+      calls.push(opts?.env)
+      const child = new EventEmitter() as EventEmitter & { stdout: Readable; stderr: Readable }
+      child.stdout = Readable.from([
+        '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"{}"}]}]}\n',
+      ])
+      child.stderr = Readable.from([])
+      child.stdout.on('end', () => child.emit('close', 0))
+      return child
+    }) as unknown as typeof spawn
+
+    expect(adapterFor('omp', {}, { HOME: '/home/alice' })).toBeInstanceOf(OmpAdapter)
+
+    const envFromHelper = sanitizeHostExecutorEnv(
+      {
+        HOME: '/home/alice',
+        ANTHROPIC_API_KEY: 'sk-user-key',
+        OPENAI_API_KEY: 'sk-openai-user',
+        KEEL_DATABASE_URL: 'postgres://secret',
+        KEEL_GITHUB_TOKEN: 'gho_secret',
+        CLAUDECODE: '1',
+      },
+      { commitAuthor: { name: 'Keel Bot', email: 'bot@example.com' } },
     )
-    vi.stubEnv('HOME', hostHome)
-
-    const worker = createIsolatedTicketWorker({
-      harness: 'claude',
-      routing: { allowlist: [] },
-      descriptor: { ...DESCRIPTOR, harness_id: 'claude' },
-    })
-    const result = await worker.run(fixtureStageInput('execute'))
-
-    expect(result).toMatchObject({
-      ok: false,
-      error: {
-        kind: 'CAPABILITY_UNSUPPORTED',
-        detail:
-          'Claude 网关凭据 ANTHROPIC_API_KEY 的 apiKey 不是本机网关占位值；managed 写执行拒绝把真实密钥写进隔离 HOME',
-      },
-    })
-    expect(JSON.stringify(result)).not.toContain(secret)
-  })
-
-  it('宿主配置 JSON 无法解析时只报告文件，隐藏解析器引用的原文', async () => {
-    const hostHome = await mkdtemp('/tmp/keel-isolated-ticket-worker-test-')
-    cleanups.push(() => rm(hostHome, { recursive: true, force: true }))
-    const secret = 'S-test-secret'
-    await mkdir(join(hostHome, '.claude'), { recursive: true })
-    await writeFile(join(hostHome, '.claude', 'settings.json'), secret)
-    vi.stubEnv('HOME', hostHome)
-
-    const worker = createIsolatedTicketWorker({
-      harness: 'claude',
-      routing: { allowlist: [] },
-      descriptor: { ...DESCRIPTOR, harness_id: 'claude' },
-    })
-    const result = await worker.run(fixtureStageInput('execute'))
-
-    expect(result).toMatchObject({
-      ok: false,
-      error: {
-        kind: 'CAPABILITY_UNSUPPORTED',
-        detail: expect.stringContaining('settings.json 不是有效的 JSON'),
-      },
-    })
-    expect(JSON.stringify(result)).not.toContain(secret)
+    const wired = new OmpAdapter({ spawnFn, env: envFromHelper })
+    const res = await ticketWorkerFromAdapter(wired).run(fixtureStageInput('execute'))
+    expect(res.ok).toBe(true)
+    expect(calls[0]?.HOME).toBe('/home/alice')
+    expect(calls[0]?.ANTHROPIC_API_KEY).toBe('sk-user-key')
+    expect(calls[0]?.OPENAI_API_KEY).toBe('sk-openai-user')
+    expect(calls[0]?.KEEL_DATABASE_URL).toBeUndefined()
+    expect(calls[0]?.KEEL_GITHUB_TOKEN).toBeUndefined()
+    expect(calls[0]?.CLAUDECODE).toBeUndefined()
+    expect(calls[0]?.GIT_AUTHOR_NAME).toBe('Keel Bot')
+    expect(calls[0]?.GIT_AUTHOR_EMAIL).toBe('bot@example.com')
   })
 })
 

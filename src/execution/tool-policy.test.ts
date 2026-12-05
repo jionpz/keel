@@ -263,6 +263,16 @@ describe('tool policy 解析与解析器', () => {
       expect(omp.value.native_tools).toEqual(['read', 'grep', 'glob', 'bash'])
     }
 
+    const codex = resolveNeedsToolPolicy(['read', 'edit', 'shell', 'network'], {
+      stage: 'execute',
+      harness: 'codex',
+      inventory: ['exec_command', 'apply_patch', 'spawn_agent', 'web_search', 'view_image'],
+    })
+    expect(codex.ok).toBe(true)
+    if (codex.ok) {
+      expect(codex.value.native_tools).toEqual(['exec_command', 'apply_patch', 'web_search'])
+    }
+
     const unknown = resolveNeedsToolPolicy(['read'], {
       stage: 'verify',
       harness: 'unknown-harness',

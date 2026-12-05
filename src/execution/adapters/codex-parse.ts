@@ -1,0 +1,217 @@
+/**
+ * Codex `codex exec --json` 事件流解析 —— 纯函数 + 有状态增量解析器。
+ *
+ * 事实来源：本机实测 `codex-cli 0.173.0` (`codex exec --json` / `codex exec resume --json`)。
+ *
+ * 已知实测事件：
+ * - `thread.started`: `{ type: 'thread.started', thread_id }`
+ * - `turn.started`: `{ type: 'turn.started' }`
+ * - `item.started` / `item.updated` / `item.completed`:
+ *   - `item.type === 'agent_message'`: `{ text }`
+ *   - `item.type === 'error'`: `{ message }` —— 配置迁移或元数据提示常在 `turn.started` 前以 item error 出现，不视为运行失败
+ * - `turn.completed`: `{ usage: { input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens } }`
+ * - `turn.failed` / 顶层 `error`: 真正的运行失败
+ */
+
+import type { ProgressEvent as RunProgressEvent } from '../../contracts/harness-adapter.js'
+import type { Usage } from '../../contracts/types.js'
+
+export type CodexProgressKind =
+  | 'thread.started'
+  | 'turn.started'
+  | 'item.started'
+  | 'item.updated'
+  | 'item.completed'
+  | 'turn.completed'
+  | 'turn.failed'
+  | 'error'
+
+const PROGRESS_KINDS: ReadonlySet<string> = new Set<CodexProgressKind>([
+  'thread.started',
+  'turn.started',
+  'item.started',
+  'item.updated',
+  'item.completed',
+  'turn.completed',
+  'turn.failed',
+  'error',
+])
+
+export interface CodexProgressEvent extends RunProgressEvent {
+  readonly kind: CodexProgressKind
+}
+
+export interface ParsedCodexRun {
+  /** `thread.started` 的 `thread_id` —— resume 句柄 */
+  readonly sessionRef: string | null
+  /** 最后一个 `agent_message` 的纯文本输出；未产生则 null */
+  readonly text: string | null
+  readonly usage: Usage
+  /** 无法解析为 JSON 的行 —— 通常为 CLI 启动错误 */
+  readonly nonJsonLines: readonly string[]
+  /** `item.type === 'error'` 的非致命告警（如废弃配置键提示） */
+  readonly itemWarnings: readonly string[]
+  readonly sawTurnCompleted: boolean
+  /** 见到 `turn.failed` 或顶层 `type === 'error'` */
+  readonly isError: boolean
+  readonly errorMessage: string | null
+}
+
+interface CodexUsage {
+  input_tokens?: unknown
+  output_tokens?: unknown
+}
+
+interface CodexItem {
+  type?: unknown
+  text?: unknown
+  message?: unknown
+}
+
+interface CodexEvent {
+  type?: unknown
+  thread_id?: unknown
+  item?: CodexItem
+  usage?: CodexUsage
+  message?: unknown
+  error?: { message?: unknown }
+}
+
+/**
+ * 增量解析 Codex `--json` NDJSON 事件流。
+ *
+ * 与 `parseCodexStream` 共用同一解析逻辑：Adapter 边收 stdout 边发 ProgressEvent，
+ * 进程结束后 `end()` 返回与整段解析完全一致的结果。
+ */
+export class CodexStreamParser {
+  private buffer = ''
+  private sessionRef: string | null = null
+  private text: string | null = null
+  private tokensIn: number | null = null
+  private tokensOut: number | null = null
+  private readonly nonJsonLines: string[] = []
+  private readonly itemWarnings: string[] = []
+  private sawTurnCompleted = false
+  private isError = false
+  private errorMessage: string | null = null
+
+  constructor(private readonly nowMs: () => number = () => performance.now()) {}
+
+  push(chunk: string): CodexProgressEvent[] {
+    this.buffer += chunk
+    const events: CodexProgressEvent[] = []
+    let newlineAt = this.buffer.indexOf('\n')
+    while (newlineAt !== -1) {
+      const line = this.buffer.slice(0, newlineAt)
+      this.buffer = this.buffer.slice(newlineAt + 1)
+      const kind = this.consume(line)
+      if (kind !== null) {
+        events.push({
+          kind,
+          at: this.nowMs(),
+          ...(this.sessionRef === null ? {} : { sessionRef: this.sessionRef }),
+        })
+      }
+      newlineAt = this.buffer.indexOf('\n')
+    }
+    return events
+  }
+
+  end(): ParsedCodexRun {
+    if (this.buffer !== '') {
+      this.consume(this.buffer)
+      this.buffer = ''
+    }
+    return {
+      sessionRef: this.sessionRef,
+      text: this.text,
+      usage: {
+        tokens_in: this.tokensIn,
+        tokens_out: this.tokensOut,
+        cost_usd: null,
+        cost_basis: 'unavailable',
+      },
+      nonJsonLines: this.nonJsonLines,
+      itemWarnings: this.itemWarnings,
+      sawTurnCompleted: this.sawTurnCompleted,
+      isError: this.isError,
+      errorMessage: this.errorMessage,
+    }
+  }
+
+  private consume(raw: string): CodexProgressKind | null {
+    const line = raw.trim()
+    if (line === '') return null
+    if (!line.startsWith('{')) {
+      this.nonJsonLines.push(line)
+      return null
+    }
+
+    let event: CodexEvent
+    try {
+      event = JSON.parse(line) as CodexEvent
+    } catch {
+      this.nonJsonLines.push(line)
+      return null
+    }
+
+    if (typeof event.type !== 'string') return null
+    const type = event.type
+
+    if (type === 'thread.started') {
+      if (
+        typeof event.thread_id === 'string' &&
+        event.thread_id !== '' &&
+        this.sessionRef === null
+      ) {
+        this.sessionRef = event.thread_id
+      }
+      return 'thread.started'
+    }
+
+    if (type === 'item.completed' && typeof event.item === 'object' && event.item !== null) {
+      if (event.item.type === 'agent_message' && typeof event.item.text === 'string') {
+        this.text = event.item.text
+      } else if (event.item.type === 'error' && typeof event.item.message === 'string') {
+        this.itemWarnings.push(event.item.message)
+      }
+      return 'item.completed'
+    }
+
+    if (type === 'turn.completed') {
+      this.sawTurnCompleted = true
+      if (typeof event.usage === 'object' && event.usage !== null) {
+        if (typeof event.usage.input_tokens === 'number') {
+          this.tokensIn = (this.tokensIn ?? 0) + event.usage.input_tokens
+        }
+        if (typeof event.usage.output_tokens === 'number') {
+          this.tokensOut = (this.tokensOut ?? 0) + event.usage.output_tokens
+        }
+      }
+      return 'turn.completed'
+    }
+
+    if (type === 'turn.failed' || type === 'error') {
+      this.isError = true
+      const detail =
+        typeof event.error?.message === 'string'
+          ? event.error.message
+          : typeof event.message === 'string'
+            ? event.message
+            : null
+      if (detail !== null && detail !== '') {
+        this.errorMessage = detail
+      }
+      return type
+    }
+
+    return PROGRESS_KINDS.has(type) ? (type as CodexProgressKind) : null
+  }
+}
+
+/** 解析完整的 `codex exec --json` NDJSON 输出。 */
+export function parseCodexStream(stdout: string): ParsedCodexRun {
+  const parser = new CodexStreamParser(() => 0)
+  parser.push(stdout)
+  return parser.end()
+}

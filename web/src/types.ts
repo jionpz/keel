@@ -363,3 +363,46 @@ export interface StatsResponse {
   }
   readonly generated_at: string
 }
+
+export interface DoctorHarnessConfig {
+  readonly config_present: boolean
+  readonly config_path: string | null
+  readonly skills_count: number
+  readonly mcp_count: number
+  readonly hooks_configured: boolean
+  readonly extensions_count: number
+  readonly hints: readonly string[]
+}
+
+export interface DoctorHarnessReadiness {
+  readonly id: string
+  readonly binary: string
+  readonly available: boolean
+  readonly version: string | null
+  readonly tier: 'L0' | 'L1' | 'L2'
+  readonly capabilities: readonly string[]
+  readonly credentials: {
+    readonly status: 'ready' | 'missing' | 'unknown'
+    readonly method: string
+  }
+  readonly config: DoctorHarnessConfig
+  readonly verification: 'native-live' | 'compat-live' | 'deterministic-only'
+  readonly evidence: string
+  readonly limits: readonly string[]
+}
+
+export interface DoctorReportResponse {
+  readonly format: 'keel-doctor/v1'
+  readonly observed_at: string
+  readonly scope: 'full' | 'ticket'
+  readonly selected_harness: string
+  readonly ok: boolean
+  readonly blockers: readonly string[]
+  readonly warnings: readonly string[]
+  readonly managed_write: {
+    readonly supported: boolean
+    readonly backend: 'host' | null
+    readonly detail: string
+  }
+  readonly harnesses: readonly DoctorHarnessReadiness[]
+}

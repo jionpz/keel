@@ -24,10 +24,7 @@ blob 与 TMPDIR，再执行同一条 `pnpm run check`。需要 PATH 中有 Postg
 `initdb`、`pg_ctl`、`createdb`、`pg_dump`、`pg_restore`。不继承数据库或模型凭据，
 不访问 `keel_dev` / `keel_test`；成功清理，失败停止数据库并保留现场。
 
-HTTP 夹具统一使用 `src/test-support/http-server.ts` 的 Unix socket；禁止为跑测试
-放宽 managed 沙箱的 TCP 权限。需要在宿主上证明沙箱边界的
-`*.isolation.test.ts` 放在 `check:isolation`，由独立 CI isolation job 执行；
-它们不能嵌套在待证明的沙箱中冒充宿主验收。
+HTTP 夹具统一使用 `src/test-support/http-server.ts` 的 Unix socket。OS 沙箱与 `check:isolation` 已按 [ADR-0021](../../adr/0021-host-harness-execution-and-codex.md) 退役，所有常规单测均由 `pnpm run check` 统一执行。
 
 ---
 

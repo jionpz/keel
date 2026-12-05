@@ -134,17 +134,17 @@ describe('buildPiArgv', () => {
     expect(argv).not.toContain('--cwd')
   })
 
-  it('资源发现一律关闭（扩展 / skills / 模板 / 上下文文件 / MCP），且不交互询问信任', () => {
+  it('保留用户配置发现（不传 --no-extensions/--no-skills/--no-mcp），仅传 --no-approve 避免交互阻塞', () => {
     const argv = buildPiArgv(spec())
+    expect(argv).toContain('--no-approve')
     for (const flag of [
       '--no-extensions',
       '--no-skills',
       '--no-prompt-templates',
       '--no-context-files',
       '--no-mcp',
-      '--no-approve',
     ]) {
-      expect(argv, `缺 ${flag}`).toContain(flag)
+      expect(argv, `不应屏蔽 ${flag}`).not.toContain(flag)
     }
   })
 
@@ -184,7 +184,7 @@ describe('buildPiArgv', () => {
     ).toThrow(/deploy/)
   })
 
-  it('受信扩展工具名通过；未受信的同名仍失败', () => {
+  it('受信扩展工具名通过；未受信的同名仍失败；显式 extensions 可选', () => {
     const s = spec({ permissions: { allowed_tools: ['read', 'Agent'], mode: 'auto' } })
     expect(() => buildPiArgv(s)).toThrow(/Agent/)
     const argv = buildPiArgv(s, {
@@ -193,11 +193,8 @@ describe('buildPiArgv', () => {
     })
     const i = argv.indexOf('--tools')
     expect(argv[i + 1]).toBe('read,Agent')
-  })
-
-  it('trustedTools 非空但 extensions 为空直接失败', () => {
-    const s = spec({ permissions: { allowed_tools: ['read', 'Agent'], mode: 'auto' } })
-    expect(() => buildPiArgv(s, { trustedTools: ['Agent'] })).toThrow(/extensions/)
+    const withoutExplicitExt = buildPiArgv(s, { trustedTools: ['Agent'] })
+    expect(withoutExplicitExt[withoutExplicitExt.indexOf('--tools') + 1]).toBe('read,Agent')
   })
 
   it('缺省不传 --model / --provider / --thinking（用用户现有配置）', () => {
@@ -432,15 +429,12 @@ describe('契约拒绝 —— 不得降级执行', () => {
     expect(calls).toHaveLength(0)
   })
 
-  it('trustedTools 非空但 extensions 为空在 spawn 之前失败', async () => {
-    const { spawnFn, calls } = recordingSpawn()
+  it('trustedTools 无需强制显式 extensions（Pi 自动加载用户扩展）', async () => {
+    const { spawnFn } = recordingSpawn()
     const a = new PiAdapter({ spawnFn, trustedTools: ['Agent'] })
     const r = await a.startRun(spec({ permissions: { allowed_tools: ['Agent'], mode: 'auto' } }))
-    expect(r.ok).toBe(false)
-    if (r.ok) return
-    expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
-    expect(r.error.detail).toMatch(/extensions/)
-    expect(calls).toHaveLength(0)
+    expect(r.ok).toBe(true)
+    if (r.ok) await a.awaitResult(r.value)
   })
 
   it('只设 provider 不设 model 被拒绝（--provider 依赖 --model）', async () => {

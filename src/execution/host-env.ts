@@ -1,0 +1,84 @@
+export interface HostExecutorEnvOptions {
+  readonly commitAuthor?: { readonly name: string; readonly email: string }
+}
+
+const CONTROL_PLANE_ENV_KEYS = new Set([
+  'KEEL_DATABASE_URL',
+  'DATABASE_URL',
+  'PGPASSWORD',
+  'PGUSER',
+  'PGHOST',
+  'PGPORT',
+  'PGDATABASE',
+  'PGSSLMODE',
+  'PGPASSFILE',
+  'PGSERVICE',
+  'KEEL_CONSOLE_PASSWORD',
+  'KEEL_AUTOMATION_TOKEN',
+  'KEEL_GITHUB_TOKEN',
+  'GITHUB_TOKEN',
+  'GH_TOKEN',
+  'GITHUB_ENTERPRISE_TOKEN',
+  'GH_ENTERPRISE_TOKEN',
+])
+
+const NESTED_HARNESS_ENV_KEYS = new Set([
+  'CLAUDECODE',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDE_CODE_HOST_SESSION_ID',
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDE_CODE_EXECPATH',
+  'CLAUDE_CODE_CHILD_SESSION',
+  'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
+  'CLAUDE_CODE_MODEL_CATALOG',
+  'CLAUDE_CODE_MESSAGING_SOCKET',
+  'CLAUDE_CODE_MESSAGING_TOKEN',
+  'CLAUDE_CODE_HOST_AUTH_ENV_VAR',
+  'CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH',
+  'JSTACK_SESSION_ID',
+  'PI_SESSION_ID',
+  'CODEX_SESSION_ID',
+  'CODEX_THREAD_ID',
+  'CURSOR_CONVERSATION_ID',
+  'WORKLOOP_SESSION_ID',
+])
+
+const CONTROL_PLANE_SECRET_PATTERN =
+  /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|API_KEY|PRIVATE_KEY|COOKIE)(?:_|$)|^KEEL_DATABASE_URL$|^DATABASE_URL$|^PGPASSWORD$/i
+
+/** 用于控制面脱敏：识别可能包含敏感凭据的环境变量名。 */
+export function isControlPlaneSecretKey(key: string): boolean {
+  return CONTROL_PLANE_SECRET_PATTERN.test(key)
+}
+
+/**
+ * 为宿主直连执行构造子进程环境：
+ * 保留用户 HOME、PATH、代理及模型凭据（ANTHROPIC_* / OPENAI_* 等），
+ * 只剥离 Keel 控制面/数据库/GitHub 网关凭据与父 Harness 嵌套会话变量。
+ */
+export function sanitizeHostExecutorEnv(
+  source: NodeJS.ProcessEnv = process.env,
+  options: HostExecutorEnvOptions = {},
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue
+    if (CONTROL_PLANE_ENV_KEYS.has(key)) continue
+    if (NESTED_HARNESS_ENV_KEYS.has(key)) continue
+    env[key] = value
+  }
+  env.GIT_TERMINAL_PROMPT = '0'
+  if (options.commitAuthor !== undefined) {
+    const name = sanitizeGitValue(options.commitAuthor.name) || 'Keel Managed Executor'
+    const email = sanitizeGitValue(options.commitAuthor.email) || 'keel-managed@invalid'
+    env.GIT_AUTHOR_NAME = name
+    env.GIT_AUTHOR_EMAIL = email
+    env.GIT_COMMITTER_NAME = name
+    env.GIT_COMMITTER_EMAIL = email
+  }
+  return env
+}
+
+function sanitizeGitValue(value: string): string {
+  return value.replaceAll(/[\r\n\0]/g, '').trim()
+}

@@ -1,7 +1,13 @@
 import { ArrowRightOutlined, QuestionCircleOutlined, WarningOutlined } from '@ant-design/icons'
 import { Alert, Card, Col, Empty, Row, Segmented, Statistic, Table, Tag, Tooltip } from 'antd'
 import { useMemo, useState } from 'react'
-import type { ConsoleMeta, ProjectGroup, StatsResponse, WorkItem } from '../types.js'
+import type {
+  ConsoleMeta,
+  DoctorReportResponse,
+  ProjectGroup,
+  StatsResponse,
+  WorkItem,
+} from '../types.js'
 import { fmtCost, fmtListTime } from '../utils/format.js'
 import {
   OVERVIEW_PERIOD_OPTIONS,
@@ -13,6 +19,7 @@ import {
 } from '../utils/overviewStats.js'
 import { antdTagColor, statusToneOf } from '../utils/statusText.js'
 import { isTerminalWorkItem, recordNeedsHuman, statusDisplayLabel } from '../utils/workItems.js'
+import { HarnessStatusPanel } from './HarnessStatusPanel.js'
 
 interface OverviewViewProps {
   readonly stats: StatsResponse | null
@@ -20,6 +27,9 @@ interface OverviewViewProps {
   readonly items: readonly WorkItem[]
   readonly projects: readonly ProjectGroup[]
   readonly meta: ConsoleMeta | null
+  readonly doctor?: DoctorReportResponse | null
+  readonly doctorLoading?: boolean
+  readonly onRefreshDoctor?: () => void
   readonly onSelectItem: (item: WorkItem) => void
   readonly onSelectProject: (repo: string) => void
 }
@@ -30,6 +40,9 @@ export function OverviewView({
   items,
   projects,
   meta,
+  doctor = null,
+  doctorLoading = false,
+  onRefreshDoctor,
   onSelectItem,
   onSelectProject,
 }: OverviewViewProps) {
@@ -144,6 +157,14 @@ export function OverviewView({
             </Card>
           </Col>
         </Row>
+
+        {doctor !== null && Array.isArray(doctor.harnesses) && (
+          <HarnessStatusPanel
+            doctor={doctor}
+            loading={doctorLoading}
+            {...(onRefreshDoctor === undefined ? {} : { onRefresh: onRefreshDoctor })}
+          />
+        )}
 
         {periodStats.days.length > 0 && (
           <Card size="small" title={periodTrendTitle(period)}>

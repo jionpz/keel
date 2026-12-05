@@ -1,7 +1,21 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { buildExecutorEnv } from '../src/execution/isolation/executor-env.js'
+
+const KEEP_KEYS = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TZ', 'TERM', 'NO_COLOR']
+
+function buildIsolatedCheckEnv(home: string, tmpdir: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    HOME: home,
+    KEEL_HOME: join(home, '.keel'),
+    TMPDIR: tmpdir,
+  }
+  for (const key of KEEP_KEYS) {
+    const value = process.env[key]
+    if (value !== undefined && value.trim() !== '') env[key] = value
+  }
+  return env
+}
 
 /** 每次检查自带 PostgreSQL、存储和临时目录；不连接宿主开发库或测试库。 */
 async function main(): Promise<void> {
@@ -12,7 +26,7 @@ async function main(): Promise<void> {
   const socket = join(root, 'pg')
   const data = join(root, 'data')
   await Promise.all([home, tmpdir, socket].map((path) => mkdir(path, { mode: 0o700 })))
-  const env = buildExecutorEnv(process.env, { home, tmpdir })
+  const env = buildIsolatedCheckEnv(home, tmpdir)
   env.KEEL_DATABASE_URL = `postgres://keel@localhost/keel_verify?host=${encodeURIComponent(socket)}`
   env.DATABASE_URL = env.KEEL_DATABASE_URL
   env.KEEL_BLOB_DIR = join(home, '.keel', 'blob')

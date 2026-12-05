@@ -1,6 +1,6 @@
 # ADR-0020 · 清理 legacy-v01 工作线并接入 Linux bubblewrap 执行沙箱
 
-- **Status**：Accepted（2026-12-04，Owner 明确授权清理 Legacy 工作流并支持 MacBook + Linux 双平台运行）
+- **Status**：Accepted（2026-12-04；§1 移除 `legacy-v01` 保留，§2 Linux `bubblewrap` 沙箱条款已由 [ADR-0021](./0021-host-harness-execution-and-codex.md) 取代）
 - **关联**：[ADR-0011](./0011-jstack-tianwen-runtime.md)、[ADR-0014](./0014-managed-private-git.md)、[ADR-0016](./0016-managed-read-git-snapshot.md)、[managed 状态机](../managed-state-machine.md)、[执行器隔离规范](../spec/backend/executor-isolation.md)
 
 ## Context

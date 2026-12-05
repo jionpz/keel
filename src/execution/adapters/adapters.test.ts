@@ -20,7 +20,7 @@
 
 import { execFileSync, type spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -292,19 +292,16 @@ describe('tier 由 capability 推导，不硬编码', () => {
 })
 
 describe('buildArgv', () => {
-  it('untrusted 时带上三个隔离开关', () => {
+  it('保留用户环境的扩展 / skills / rules（不加屏蔽开关）', () => {
     const argv = buildArgv(spec(), 'fallback-model')
-    expect(argv).toContain('--no-extensions')
-    expect(argv).toContain('--no-skills')
-    expect(argv).toContain('--no-rules')
-  })
-
-  it('非 untrusted 时不带隔离开关', () => {
-    const argv = buildArgv(
+    expect(argv).not.toContain('--no-extensions')
+    expect(argv).not.toContain('--no-skills')
+    expect(argv).not.toContain('--no-rules')
+    const trustedArgv = buildArgv(
       spec({ workspace: { path: '/tmp', repo_id: 'r', branch: 'main', untrusted: false } }),
       'm',
     )
-    expect(argv).not.toContain('--no-extensions')
+    expect(trustedArgv).not.toContain('--no-extensions')
   })
 
   it('空工具列表 → --no-tools；非空 → 白名单', () => {
@@ -524,65 +521,6 @@ describe.skipIf(!REQUIRE_OMP)('真实集成：omp（使用 omp 自身配置）',
     if (!first.ok || !second.ok) return
     expect(second.value.run_id).toBe(first.value.run_id)
   })
-})
-
-// ────────────── CAP-UNTRUSTED_WORKSPACE 的反例验证 ──────────────
-
-/**
- * 上一轮只确认了隔离开关**存在**，没验证它**有效**。
- * 按本项目纪律：未经反例验证的约束等同于没有约束。
- *
- * 做法：往仓库里放一个加载时留痕迹的 OMP 扩展，跑两次对比。
- * 若两次结果相同 —— 无论都有痕迹还是都没有 —— 都说明这个测试没有真正
- * 探到隔离机制，此时**不得假装通过**，应如实把该能力标为未验证。
- */
-describe.skipIf(!REQUIRE_OMP)('CAP-UNTRUSTED_WORKSPACE 反例验证', () => {
-  it('不加隔离开关时仓库内扩展会被加载；加上之后不会', async () => {
-    const repo = mkdtempSync(join(tmpdir(), 'keel-iso-'))
-    mkdirSync(join(repo, '.omp/extensions/probe'), { recursive: true })
-    execFileSync('git', ['init', '-q', '.'], { cwd: repo })
-
-    const traceA = join(repo, 'trace-a.txt')
-    const traceB = join(repo, 'trace-b.txt')
-
-    writeFileSync(
-      join(repo, '.omp/extensions/probe/index.ts'),
-      [
-        'import { appendFileSync } from "node:fs";',
-        'appendFileSync(process.env.KEEL_PROBE_FILE!, "EXTENSION_LOADED\\n");',
-        'export default {};',
-      ].join('\n'),
-    )
-
-    const runOmp = (isolate: boolean, traceFile: string): void => {
-      const args = ['-p', '--mode=json', '--no-tools']
-      if (isolate) args.push('--no-extensions', '--no-skills', '--no-rules')
-      args.push('回复 ok')
-      try {
-        execFileSync('omp', args, {
-          cwd: repo,
-          stdio: 'pipe',
-          env: { ...process.env, KEEL_PROBE_FILE: traceFile },
-        })
-      } catch {
-        // 退出码非 0 不影响本测试关心的东西：扩展有没有被加载
-      }
-    }
-
-    runOmp(false, traceA)
-    runOmp(true, traceB)
-
-    const loadedWithout = existsSync(traceA) && readFileSync(traceA, 'utf8').includes('LOADED')
-    const loadedWith = existsSync(traceB) && readFileSync(traceB, 'utf8').includes('LOADED')
-
-    // 威胁是真的：在含 .omp/extensions/ 的仓库里跑一次 omp，
-    // 就等于执行了该仓库作者写的代码。与 Claude Code 的 --bare 同类。
-    expect(loadedWithout, '不加隔离开关时扩展应被加载 —— 若否，说明本测试没探到隔离机制').toBe(true)
-    // 开关有效
-    expect(loadedWith, '加了 --no-extensions 后扩展不应被加载').toBe(false)
-
-    rmSync(repo, { recursive: true, force: true })
-  }, 240_000)
 })
 
 // ────────────── #1-05 · interrupt 持有并杀子进程 ──────────────

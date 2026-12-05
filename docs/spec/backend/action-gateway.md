@@ -179,7 +179,7 @@ required 列表是策略事实。缺失必需检查会在超时后失败，共�
 - GitHub API token 只存在于 gateway 进程；复用 `resolveGitHubToken` 的来源优先级。
 - git HTTP 认证只为单次子进程注入 `GIT_CONFIG_*`，token 不进 URL、不进 argv、
   不进事件 payload 或错误文本；错误输出经 `redactSecrets` 脱敏。
-- Harness 的凭据负例与容器边界继续由 JT-02A 的 `check:agents` / `check:isolation` 证明。
+- Harness 子进程环境经 `sanitizeHostExecutorEnv` 剥离数据库/控制面/GitHub 凭据与父会话变量（见 [ADR-0021](../../adr/0021-host-harness-execution-and-codex.md)）。
 
 ## 8. CLI
 

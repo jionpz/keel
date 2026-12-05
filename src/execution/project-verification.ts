@@ -1,14 +1,13 @@
 import { spawn } from 'node:child_process'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import type {
   ProjectCheckResult,
   ProjectVerificationRunner,
 } from '../contracts/project-verification.js'
-import { buildExecutorEnv } from './isolation/executor-env.js'
-import { type ManagedOsSandbox, prepareManagedOsSandbox } from './isolation/os-sandbox.js'
-import { supervisedSandboxCommand } from './isolation/process-supervisor.js'
+import { sanitizeHostExecutorEnv } from './host-env.js'
+
+const KILL_GRACE_MS = 2000
 
 export const runProjectChecks: ProjectVerificationRunner = async (input) => {
   const results: ProjectCheckResult[] = []
@@ -16,31 +15,15 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
   const signal = input.signal === undefined ? timeout : AbortSignal.any([input.signal, timeout])
   for (const check of input.checks) {
     if (signal.aborted) return err(makeError('RUN_TIMEOUT', '项目验证命令未全部执行'))
-    const root = await mkdtemp('/tmp/keel-project-check-env-')
-    const home = join(root, 'home')
-    const tmpdir = join(root, 'tmp')
-    let cleanupSafe = true
-    let preparedSandbox: ManagedOsSandbox | undefined
+    const tmpdir = await mkdtemp('/tmp/keel-project-check-tmp-')
     try {
-      await Promise.all([mkdir(home, { mode: 0o700 }), mkdir(tmpdir, { mode: 0o700 })])
-      const sandbox = await prepareManagedOsSandbox({
-        workspace: input.workspace,
-        root,
-        home,
-        tmpdir,
-        readOnlyWorkspace: true,
-        restrictFileAccess: true,
-        networkPorts: [],
-      })
-      if (!sandbox.ok) return sandbox
-      preparedSandbox = sandbox.value
       const [program, ...args] = check.argv
-      const command = supervisedSandboxCommand(sandbox.value, program, args)
       const result = await new Promise<Result<ProjectCheckResult>>((resolve) => {
-        const child = spawn(command.command, command.args, {
+        const child = spawn(program, args, {
           cwd: input.workspace,
-          env: buildExecutorEnv(process.env, { home, tmpdir }),
-          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...sanitizeHostExecutorEnv(process.env), TMPDIR: tmpdir },
+          detached: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
         })
         const streams = [child.stdout, child.stderr].map((stream) => {
           let output: string | null = ''
@@ -49,15 +32,33 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
           })
           return () => output?.replaceAll('\0', '') ?? '（输出超过摘录上限）'
         })
-        const abort = () => child.stdin.end()
-        child.stdin.on('error', () => undefined)
-        child.once('close', (code, termination) => {
-          signal.removeEventListener('abort', abort)
-          if (code === 125 || termination !== null) cleanupSafe = false
+        let killTimer: ReturnType<typeof setTimeout> | undefined
+        const killGroup = () => {
+          if (child.pid === undefined) return
+          try {
+            process.kill(-child.pid, 'SIGTERM')
+          } catch {
+            return
+          }
+          killTimer = setTimeout(() => {
+            if (child.pid === undefined) return
+            try {
+              process.kill(-child.pid, 'SIGKILL')
+            } catch {
+              // 进程组已退出
+            }
+          }, KILL_GRACE_MS)
+        }
+        const cleanup = () => {
+          signal.removeEventListener('abort', killGroup)
+          if (killTimer !== undefined) clearTimeout(killTimer)
+        }
+        child.once('close', (code) => {
+          cleanup()
           if (signal.aborted) {
             resolve(err(makeError('RUN_TIMEOUT', `项目验证未完成：${check.id}`)))
-          } else if (!cleanupSafe || code === null) {
-            resolve(err(makeError('CAPABILITY_UNSUPPORTED', `项目验证的隔离回收失败：${check.id}`)))
+          } else if (code === null) {
+            resolve(err(makeError('CAPABILITY_UNSUPPORTED', `项目验证异常终止：${check.id}`)))
           } else {
             resolve(
               ok({
@@ -74,17 +75,16 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
           }
         })
         child.once('error', () => {
-          signal.removeEventListener('abort', abort)
-          resolve(err(makeError('CAPABILITY_UNSUPPORTED', `无法启动项目验证沙箱：${check.id}`)))
+          cleanup()
+          resolve(err(makeError('CAPABILITY_UNSUPPORTED', `无法启动项目验证命令：${check.id}`)))
         })
-        signal.addEventListener('abort', abort, { once: true })
-        if (signal.aborted) abort()
+        signal.addEventListener('abort', killGroup, { once: true })
+        if (signal.aborted) killGroup()
       })
       if (!result.ok) return result
       results.push(result.value)
     } finally {
-      await preparedSandbox?.dispose?.().catch(() => undefined)
-      if (cleanupSafe) await rm(root, { recursive: true, force: true })
+      await rm(tmpdir, { recursive: true, force: true })
     }
   }
   return ok(results)

@@ -134,7 +134,7 @@ export interface PollerMainDeps {
 }
 
 const HELP = `用法: keel poller [--interval <ms>] [--concurrency <n>]
-                   [--model <id>] [--harness omp|claude|pi]
+                   [--model <id>] [--harness omp|claude|pi|codex]
 
 常驻扫描所有已注册 github repo 中带各自 issue_label 的 open issue，
 基于 remote_mirror 创建 managed workflow（需 local_path 与 pr_ready 或 merged route 包），
@@ -145,7 +145,7 @@ const HELP = `用法: keel poller [--interval <ms>] [--concurrency <n>]
   --interval <ms>      两轮之间的等待毫秒数(默认 ${DEFAULT_INTERVAL_MS});只接受正整数
   --concurrency <n>    同时在途的驱动数(默认 ${DEFAULT_MAX_RUNNING_RUNS});只接受 1-${DEFAULT_MAX_RUNNING_RUNS} 的整数
   --model <id>         也可设 KEEL_MODEL;未指定时不传 --model,由 harness 自己的配置决定
-  --harness omp|claude|pi
+  --harness omp|claude|pi|codex
                        缺省 omp,也可设 KEEL_HARNESS;非法值拒绝
 
 环境变量:

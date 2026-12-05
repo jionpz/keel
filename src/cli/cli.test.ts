@@ -120,7 +120,7 @@ describe('--harness 取值清单不得漂移', () => {
   it('每处帮助文本里的 --harness 清单都与 HARNESS_IDS 一致', () => {
     const expected = HARNESS_IDS.join('|')
     expect(HARNESS_IDS.length).toBeGreaterThan(1)
-    for (const file of ['./run.ts', './poller.ts', './service.ts']) {
+    for (const file of ['./run.ts', './poller.ts', './service.ts', './managed.ts']) {
       const lists = harnessFlagLists(readFileSync(new URL(file, import.meta.url), 'utf8'))
       expect(lists.length, `${file} 未列出 --harness 取值`).toBeGreaterThan(0)
       for (const list of lists) {
@@ -169,12 +169,17 @@ describe('resolveHarness · CLI > env > 缺省 omp，非法拒绝', () => {
     expect(r.error.detail).toMatch(/KEEL_HARNESS/)
   })
 
-  it('非法 id 拒绝，不回退 omp', () => {
+  it('CLI 支持 codex', () => {
     const r = resolveHarness('codex', undefined)
+    expect(r.ok && r.value).toBe('codex')
+  })
+
+  it('非法 id 拒绝，不回退 omp', () => {
+    const r = resolveHarness('unknown-harness', undefined)
     expect(r.ok).toBe(false)
     if (r.ok) return
     expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
-    expect(r.error.detail).toMatch(/codex/)
+    expect(r.error.detail).toMatch(/unknown-harness/)
   })
 
   it('parseArgs 的 --harness 无值(布尔 true)拒绝', () => {

@@ -20,6 +20,7 @@ import { TopBar } from './components/TopBar.js'
 import { WorkflowView } from './components/WorkflowView.js'
 import type {
   ConsoleMeta,
+  DoctorReportResponse,
   RepoQueueIntakeItem,
   RepoQueueStatusResponse,
   RepoRecord,
@@ -239,6 +240,8 @@ export function App() {
   const reducedMotion = usePrefersReducedMotion()
 
   const [meta, setMeta] = useState<ConsoleMeta | null>(null)
+  const [doctor, setDoctor] = useState<DoctorReportResponse | null>(null)
+  const [doctorLoading, setDoctorLoading] = useState(false)
   const [repos, setRepos] = useState<readonly RepoRecord[]>([])
   const [workflows, setWorkflows] = useState<readonly WorkflowRecord[]>([])
   const [stats, setStats] = useState<StatsResponse | null>(null)
@@ -552,6 +555,22 @@ export function App() {
     }
   }, [])
 
+  const loadDoctor = useCallback(async (refresh = false) => {
+    if (refresh) setDoctorLoading(true)
+    try {
+      const report = await fetchJSON<DoctorReportResponse>(
+        refresh ? '/api/doctor?refresh=1' : '/api/doctor',
+      )
+      if (report && report.format === 'keel-doctor/v1' && Array.isArray(report.harnesses)) {
+        setDoctor(report)
+      }
+    } catch {
+      // 宿主机 doctor 探测失败不阻断控制台主视图渲染
+    } finally {
+      if (refresh) setDoctorLoading(false)
+    }
+  }, [])
+
   const loadActiveDetail = useCallback(async (item: WorkItem | null, silent = false) => {
     if (!item) {
       setLoadedDetail(null)
@@ -692,13 +711,14 @@ export function App() {
     }
   }, [])
 
-  // 初始加载 meta 与工作项
+  // 初始加载 meta、工作项与宿主 Harness 状态
   useEffect(() => {
     void fetchJSON<ConsoleMeta>('/api/meta')
       .then((m) => setMeta(m))
       .catch(() => undefined)
+    void loadDoctor(false)
     void loadRecords(false)
-  }, [loadRecords])
+  }, [loadRecords, loadDoctor])
 
   // 选中项或视图切换时按需加载详情：各视图依赖隔离，避免无关 workflow 轮询重排打断工作台慢详情加载
   const firstWorkflowId = workflows[0]?.id ?? null
@@ -829,6 +849,7 @@ export function App() {
 
   const handleManualRefresh = useCallback(() => {
     void loadRecords(false)
+    void loadDoctor(false)
     if (viewMode === 'workspace') {
       void loadActiveDetail(activeItemRef.current, false)
       void loadRepoQueueStatus(activeRepoIdRef.current, false)
@@ -838,6 +859,7 @@ export function App() {
     viewMode,
     selectedWorkflowId,
     loadRecords,
+    loadDoctor,
     loadActiveDetail,
     loadRepoQueueStatus,
     loadStats,
@@ -1034,6 +1056,9 @@ export function App() {
           onToggleTheme={handleToggleTheme}
           onLogout={() => void handleLogout()}
           onJumpNextNeedsHuman={handleJumpNextNeedsHuman}
+          doctor={doctor}
+          doctorLoading={doctorLoading}
+          onRefreshDoctor={() => void loadDoctor(true)}
         />
 
         {showTopProgress && <div className="keel-top-progress" aria-hidden="true" />}
@@ -1047,6 +1072,9 @@ export function App() {
             items={items}
             projects={projects}
             meta={meta}
+            doctor={doctor}
+            doctorLoading={doctorLoading}
+            onRefreshDoctor={() => void loadDoctor(true)}
             onSelectItem={handleSelectItem}
             onSelectProject={(repo) => {
               handleSelectProject(repo)

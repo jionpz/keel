@@ -1,18 +1,23 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it } from 'vitest'
 import { ok } from '../contracts/errors.js'
 import { evaluateTrial } from '../control/trial.js'
-import { DEFAULT_SANDBOX_EXEC } from '../execution/isolation/os-sandbox.js'
 import { collectDoctorReport, type DoctorDeps } from './doctor.js'
 
 const NOW = '2026-11-11T00:00:00.000Z'
 const MODEL = 'deployment/doctor-model'
+const EMPTY_HOME = mkdtempSync(join(tmpdir(), 'keel-doctor-home-'))
+
+afterAll(() => {
+  rmSync(EMPTY_HOME, { recursive: true, force: true })
+})
 
 function deps(over: Partial<DoctorDeps> = {}): DoctorDeps {
   return {
     now: () => NOW,
+    homeDir: EMPTY_HOME,
     env: { KEEL_MODEL: MODEL },
     piModels: () => ({
       providers: {
@@ -56,6 +61,9 @@ function deps(over: Partial<DoctorDeps> = {}): DoctorDeps {
       if (bin === 'claude' && args[0] === 'auth') {
         return { ok: true, output: '{"loggedIn":true}' }
       }
+      if (bin === 'codex' && args[0] === 'login') {
+        return { ok: true, output: 'Logged in using ChatGPT\n' }
+      }
       if (bin === 'pi' && args[0] === 'auth') {
         return { ok: true, output: '{"status":"ready"}' }
       }
@@ -74,19 +82,24 @@ function deps(over: Partial<DoctorDeps> = {}): DoctorDeps {
 }
 
 describe('JT-07 doctor', () => {
-  it('Pi 按注册模型选择本机 provider，模型 ID 中的斜杠不被误拆', async () => {
+  it('Pi 支持本机与外网 provider；未注册模型仍阻断', async () => {
     const base = deps({ platform: 'darwin' })
     const authCalls: string[][] = []
     const report = await collectDoctorReport(
       'pi',
       {
         ...base,
+        piModels: () => ({
+          providers: {
+            external: { baseUrl: 'https://example.invalid', models: [{ id: MODEL }] },
+          },
+        }),
         run: (bin, args) => {
           if (bin === 'pi' && args[0] === 'auth') {
             authCalls.push([...args])
             return {
-              ok: args[3] === 'magpie',
-              output: JSON.stringify({ status: args[3] === 'magpie' ? 'ready' : 'not_ready' }),
+              ok: args[3] === 'external',
+              output: JSON.stringify({ status: args[3] === 'external' ? 'ready' : 'not_ready' }),
             }
           }
           return base.run?.(bin, args) ?? { ok: false, output: '' }
@@ -96,42 +109,29 @@ describe('JT-07 doctor', () => {
     )
     expect(report.ok).toBe(true)
     expect(authCalls).toEqual([
-      ['auth', 'check', '--provider', 'magpie', '--model', MODEL, '--json', '--no-refresh'],
+      ['auth', 'check', '--provider', 'external', '--model', MODEL, '--json', '--no-refresh'],
     ])
     expect(report.harnesses.find((entry) => entry.id === 'pi')?.credentials.status).toBe('ready')
+
+    const unregistered = await collectDoctorReport(
+      'pi',
+      deps({ platform: 'darwin', piModels: () => ({ providers: {} }) }),
+      'ticket',
+    )
+    expect(unregistered.ok).toBe(false)
+    expect(unregistered.blockers.join('\n')).toContain('Pi 模型配置不可用')
   })
 
-  it('Pi 未注册模型或只有外网 provider 时阻断，不探测猜测出的凭据', async () => {
-    for (const models of [
-      { providers: {} },
-      { providers: { external: { baseUrl: 'https://example.invalid', models: [{ id: MODEL }] } } },
-    ]) {
-      const report = await collectDoctorReport(
-        'pi',
-        deps({ platform: 'darwin', piModels: () => models }),
-        'ticket',
-      )
-      expect(report.ok).toBe(false)
-      expect(report.blockers.join('\n')).toContain('Pi managed 模型配置不可用')
-    }
-  })
-
-  it('Linux 缺少 bwrap 时阻断并给出安装指引，同时保留读取与凭据状态', async () => {
-    const base = deps({ platform: 'linux' })
-    const report = await collectDoctorReport('omp', {
-      ...base,
-      run: (bin, args) => {
-        if (bin === 'bwrap' || bin === '/usr/bin/bwrap') {
-          return { ok: false, output: '', errorCode: 'ENOENT' }
-        }
-        return base.run?.(bin, args) ?? { ok: false, output: '' }
-      },
-    })
-    expect(report.ok).toBe(false)
+  it('Linux 宿主直连全范围就绪（backend=host）且不泄漏 GitHub token', async () => {
+    const report = await collectDoctorReport('omp', deps({ platform: 'linux', arch: 'x64' }))
+    expect(report.ok).toBe(true)
     expect(report.scope).toBe('full')
     expect(report.managed_read.supported).toBe(true)
-    expect(report.managed_write.supported).toBe(false)
-    expect(report.blockers.join('\n')).toContain('bubblewrap')
+    expect(report.managed_write).toMatchObject({
+      supported: true,
+      backend: 'host',
+    })
+    expect(report.blockers).toEqual([])
     expect(report.github.credential).toBe('available')
     const omp = report.harnesses.find((harness) => harness.id === 'omp')
     expect(omp?.verification).toBe('native-live')
@@ -149,71 +149,32 @@ describe('JT-07 doctor', () => {
     })
   })
 
-  it('Linux userns/AppArmor 受限时准确诊断阻断原因', async () => {
-    const base = deps({ platform: 'linux' })
-    const report = await collectDoctorReport('omp', {
-      ...base,
-      run: (bin, args) => {
-        if (bin === 'bwrap') {
-          return {
-            ok: false,
-            output: '',
-            stderr: 'bwrap: setting up uid map: Permission denied',
-          }
-        }
-        return base.run?.(bin, args) ?? { ok: false, output: '' }
-      },
-    })
-    expect(report.ok).toBe(false)
-    expect(report.managed_write.supported).toBe(false)
-    expect(report.blockers.join('\n')).toContain('user namespace')
-  })
-
-  it('Linux bwrap 可用时 full 范围就绪，后端为 linux-bwrap', async () => {
-    const report = await collectDoctorReport('omp', deps({ platform: 'linux', arch: 'x64' }))
-    expect(report.ok).toBe(true)
-    expect(report.managed_read.supported).toBe(true)
-    expect(report.managed_write).toMatchObject({
-      supported: true,
-      backend: 'linux-bwrap',
-    })
-    expect(report.blockers).toEqual([])
-  })
-
   it('不支持的平台（如 win32）在 full 范围阻断并告警', async () => {
     const report = await collectDoctorReport('omp', deps({ platform: 'win32' }))
     expect(report.ok).toBe(false)
     expect(report.managed_write.supported).toBe(false)
-    expect(report.warnings.join('\n')).toContain('macOS sandbox-exec 与 Linux bubblewrap')
+    expect(report.warnings.join('\n')).toContain('macOS 与 Linux 宿主环境')
   })
 
-  it('macOS full 范围同时就绪 managed_read 与 managed_write，无平台互斥警告', async () => {
-    const report = await collectDoctorReport('omp', deps({ platform: 'darwin', arch: 'arm64' }))
-    expect(report.ok).toBe(true)
-    expect(report.scope).toBe('full')
-    expect(report.managed_read.supported).toBe(true)
-    expect(report.managed_write.supported).toBe(true)
-    expect(report.blockers).toEqual([])
-    expect(report.warnings.join('\n')).not.toContain('当前没有完整范围就绪的平台')
+  it('macOS full 范围与 ticket 范围均报告 backend=host 就绪', async () => {
+    for (const scope of ['full', 'ticket'] as const) {
+      const report = await collectDoctorReport(
+        'omp',
+        deps({ platform: 'darwin', arch: 'arm64' }),
+        scope,
+      )
+      expect(report.ok).toBe(true)
+      expect(report.scope).toBe(scope)
+      expect(report.managed_read.supported).toBe(true)
+      expect(report.managed_write).toMatchObject({
+        supported: true,
+        backend: 'host',
+      })
+      expect(report.blockers).toEqual([])
+    }
   })
 
-  it('macOS ticket 范围也报告 Git 快照读取与写沙箱均可用', async () => {
-    const report = await collectDoctorReport(
-      'omp',
-      deps({ platform: 'darwin', arch: 'arm64' }),
-      'ticket',
-    )
-    expect(report.ok).toBe(true)
-    expect(report.scope).toBe('ticket')
-    expect(report.managed_read.supported).toBe(true)
-    expect(report.managed_write).toMatchObject({
-      supported: true,
-      backend: 'macos-sandbox-exec',
-    })
-    expect(report.blockers).toEqual([])
-  })
-
-  it('git 不可用时 managed_read 标记为不支持且在 full 范围阻断', async () => {
+  it('git 不可用时 managed_read 与 managed_write 同时标记为不支持并阻断', async () => {
     const base = deps({ platform: 'darwin', arch: 'arm64' })
     const report = await collectDoctorReport('omp', {
       ...base,
@@ -224,34 +185,70 @@ describe('JT-07 doctor', () => {
     })
     expect(report.ok).toBe(false)
     expect(report.managed_read.supported).toBe(false)
+    expect(report.managed_write.supported).toBe(false)
     expect(report.blockers.join('\n')).toContain('managed_read')
+    expect(report.blockers.join('\n')).toContain('managed_write')
   })
 
-  it('sandbox-exec 无法启动时 macOS ticket 范围也阻断', async () => {
-    const base = deps({ platform: 'darwin', arch: 'arm64' })
-    const report = await collectDoctorReport(
-      'omp',
-      {
+  it('Claude 与 Codex 只有 deterministic-only 时给出 warning 而不是阻塞 doctor', async () => {
+    for (const harnessId of ['claude', 'codex'] as const) {
+      const report = await collectDoctorReport(harnessId, deps({ platform: 'darwin' }))
+      expect(report.ok).toBe(true)
+      expect(report.blockers).toEqual([])
+      expect(report.warnings.join('\n')).toContain('确定性契约测试证据')
+      const entry = report.harnesses.find((h) => h.id === harnessId)
+      expect(entry?.verification).toBe('deterministic-only')
+      expect(entry?.credentials.status).toBe('ready')
+    }
+  })
+
+  it('Codex 探测 OPENAI_API_KEY、codex login status 与 ~/.codex 配置告警（不泄漏秘钥）', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'keel-codex-home-'))
+    try {
+      mkdirSync(join(home, '.codex', 'skills', 'my-skill'), { recursive: true })
+      mkdirSync(join(home, '.agents', 'skills', 'shared-skill'), { recursive: true })
+      writeFileSync(
+        join(home, '.codex', 'config.toml'),
+        `approval_mode = "auto-edit"\n[features]\nweb_search_request = true\n[mcp_servers.docs]\ncommand = "npx"\n[mcp_servers.docs.env]\nAPI_KEY = "sk-should-never-appear"\n`,
+        'utf8',
+      )
+      writeFileSync(join(home, '.codex', 'hooks.json'), '{}', 'utf8')
+
+      const base = deps({ homeDir: home, env: { KEEL_MODEL: MODEL } })
+      const missingAuth = await collectDoctorReport('codex', {
         ...base,
         run: (bin, args) => {
-          if (bin === DEFAULT_SANDBOX_EXEC) return { ok: false, output: '' }
+          if (bin === 'codex' && args[0] === 'login') {
+            return { ok: false, output: 'Not logged in\n' }
+          }
           return base.run?.(bin, args) ?? { ok: false, output: '' }
         },
-      },
-      'ticket',
-    )
-    expect(report.ok).toBe(false)
-    expect(report.managed_write.supported).toBe(false)
-    expect(report.blockers.join('\n')).toContain('sandbox-exec')
-  })
+      })
+      expect(missingAuth.ok).toBe(false)
+      expect(missingAuth.blockers.join('\n')).toContain('Codex')
+      const codex = missingAuth.harnesses.find((h) => h.id === 'codex')
+      expect(codex?.credentials.status).toBe('missing')
+      expect(codex?.config.config_present).toBe(true)
+      expect(codex?.config.skills_count).toBe(2)
+      expect(codex?.config.mcp_count).toBe(1)
+      expect(codex?.config.hooks_configured).toBe(true)
+      expect(codex?.config.hints.join('\n')).toContain('旧版配置键')
+      expect(codex?.config.hints.join('\n')).toContain('codex login')
+      expect(JSON.stringify(missingAuth)).not.toContain('sk-should-never-appear')
 
-  it('Claude 没有原生 live 证据时保持 blocked', async () => {
-    const report = await collectDoctorReport('claude', deps())
-    expect(report.ok).toBe(false)
-    expect(report.blockers.join('\n')).toContain('原生 live 验收')
-    const claude = report.harnesses.find((harness) => harness.id === 'claude')
-    expect(claude?.verification).toBe('deterministic-only')
-    expect(claude?.credentials.status).toBe('ready')
+      const envAuth = await collectDoctorReport('codex', {
+        ...base,
+        env: { KEEL_MODEL: MODEL, OPENAI_API_KEY: 'sk-env-secret' },
+      })
+      expect(envAuth.ok).toBe(true)
+      expect(envAuth.harnesses.find((h) => h.id === 'codex')?.credentials).toEqual({
+        status: 'ready',
+        method: 'OPENAI_API_KEY / CODEX_API_KEY',
+      })
+      expect(JSON.stringify(envAuth)).not.toContain('sk-env-secret')
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 
   it('已停止的试运行明确提示重新开始，不误报为样本不足', async () => {

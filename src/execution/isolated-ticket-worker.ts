@@ -1,4 +1,3 @@
-import { type SpawnOptions, spawn } from 'node:child_process'
 import { errorFrom, makeError } from '../contracts/errors.js'
 import type { HarnessAdapter, HarnessDescriptor } from '../contracts/harness-adapter.js'
 import type {
@@ -11,17 +10,14 @@ import { ZERO_USAGE } from '../contracts/types.js'
 import type { ManagedTicketWorker } from '../control/managed/ticket-runtime.js'
 import { MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
 import { ClaudeCodeAdapter } from './adapters/claude-code.js'
+import { CodexAdapter } from './adapters/codex.js'
 import { OmpAdapter } from './adapters/omp.js'
-import { PI_SUBAGENT_TOOLS, PiAdapter } from './adapters/pi.js'
-import {
-  type ManagedExecutorEnv,
-  type ManagedHarness,
-  prepareManagedExecutorEnv,
-} from './isolation/managed-env.js'
-import { supervisedSandboxCommand } from './isolation/process-supervisor.js'
+import { PiAdapter } from './adapters/pi.js'
+import { sanitizeHostExecutorEnv } from './host-env.js'
 import { managedInference } from './managed-inference.js'
 import {
   configuredStageTimeoutS,
+  type ModelHarness,
   type ModelRole,
   type ModelRoutingSettings,
   type ModelStage,
@@ -35,6 +31,8 @@ import {
   type StageTimeoutMs,
   ticketWorkerFromAdapter,
 } from './ticket-stage-runner.js'
+
+export type ManagedHarness = ModelHarness
 
 export interface IsolatedTicketWorkerOptions {
   readonly harness: ManagedHarness
@@ -60,11 +58,9 @@ export function stageTimeoutsFor(
 }
 
 /**
- * managed 写执行 worker：每个 stage attempt 和每次天问调用都新建独立
- * HOME/TMPDIR，并让 adapter 用显式 allowlist env 启动子进程。
- *
- * 这里刻意不复用长生命周期 adapter：复用会把某个 attempt 的 HOME/会话状态
- * 带进下一次 attempt，隔离边界就不再是“每次执行”。
+ * managed 执行 worker：每个 stage attempt、路线规划和每次天问调用
+ * 按当前路由创建独立 Adapter，直接复用宿主用户 Harness 配置，
+ * 同时通过 `sanitizeHostExecutorEnv` 剥离控制面凭据与父会话变量。
  */
 export function createIsolatedTicketWorker(
   options: IsolatedTicketWorkerOptions,
@@ -95,14 +91,11 @@ export function createIsolatedTicketWorker(
             })
           : routeFor(input.stage, roleForTicketRole(input.tool_plan.role))
       if (!route.ok) return { ok: false, error: route.error, usage: ZERO_USAGE }
-      return await withIsolatedAdapter(
-        options,
-        route.value,
-        input.workspace_path,
-        (adapter) => workerFor(adapter).run(input),
-        false,
-        input.commit_author,
+      const env = sanitizeHostExecutorEnv(
+        process.env,
+        input.commit_author === undefined ? {} : { commitAuthor: input.commit_author },
       )
+      return await workerFor(adapterFor(options.harness, route.value, env)).run(input)
     } catch (error) {
       return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
     }
@@ -111,13 +104,8 @@ export function createIsolatedTicketWorker(
     try {
       const route = routeFor('tianwen', 'Tianwen')
       if (!route.ok) return { ok: false, error: route.error, usage: ZERO_USAGE }
-      return await withIsolatedAdapter(
-        options,
-        route.value,
-        input.workspace_path,
-        (adapter) => workerFor(adapter).decide(input),
-        true,
-      )
+      const env = sanitizeHostExecutorEnv(process.env)
+      return await workerFor(adapterFor(options.harness, route.value, env)).decide(input)
     } catch (error) {
       return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
     }
@@ -126,13 +114,8 @@ export function createIsolatedTicketWorker(
     try {
       const route = routeFor('plan', 'Architect')
       if (!route.ok) return { ok: false, error: route.error, usage: ZERO_USAGE }
-      return await withIsolatedAdapter(
-        options,
-        route.value,
-        input.workspace_path,
-        (adapter) => workerFor(adapter).plan(input),
-        true,
-      )
+      const env = sanitizeHostExecutorEnv(process.env)
+      return await workerFor(adapterFor(options.harness, route.value, env)).plan(input)
     } catch (error) {
       return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
     }
@@ -150,7 +133,7 @@ export function createIsolatedTicketWorker(
   }
 }
 
-/** managed 只读调查也走同一隔离边界：每次推理一个独立 HOME/TMPDIR。 */
+/** managed 只读调查也走同一环境清理逻辑：剥离控制面凭据并保留用户配置。 */
 export interface ManagedInferenceSelection {
   readonly model?: string
   readonly routing: ModelRoutingSettings
@@ -170,13 +153,8 @@ export function createIsolatedManagedInference(
         routing: selection.routing,
       })
       if (!route.ok) return { ok: false, error: route.error, usage: ZERO_USAGE }
-      return await withIsolatedAdapter(
-        { harness },
-        route.value,
-        input.workspace_path,
-        (adapter) => managedInference(adapter)(input),
-        true,
-      )
+      const env = sanitizeHostExecutorEnv(process.env)
+      return await managedInference(adapterFor(harness, route.value, env))(input)
     } catch (error) {
       return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
     }
@@ -187,104 +165,42 @@ function managedEnvError(error: unknown) {
   const mapped = errorFrom(
     error,
     'CAPABILITY_UNSUPPORTED',
-    'managed 隔离执行环境准备失败，未提供错误详情',
+    'managed 执行环境准备失败，未提供错误详情',
   )
   if (mapped === error) return mapped
-  return makeError(mapped.kind, `无法建立 managed 隔离执行环境：${mapped.detail}`)
-}
-
-async function withIsolatedAdapter<T>(
-  options: { readonly harness: ManagedHarness },
-  route: ResolvedModelRoute,
-  workspace: string,
-  action: (adapter: HarnessAdapter) => Promise<T>,
-  readOnlyWorkspace = false,
-  commitAuthor?: { readonly name: string; readonly email: string },
-): Promise<T> {
-  const prepared = await prepareManagedExecutorEnv({
-    harness: options.harness,
-    workspace,
-    readOnlyWorkspace,
-    ...(commitAuthor === undefined ? {} : { commitAuthor }),
-    ...(route.model === undefined ? {} : { model: route.model }),
-  })
-  if (!prepared.ok) throw prepared.error
-  let cleanupFailed = false
-  try {
-    const result = await action(
-      adapterFor(options.harness, route, prepared.value, () => {
-        cleanupFailed = true
-      }),
-    )
-    if (cleanupFailed)
-      throw new Error(`managed supervisor 未确认回收，执行现场保留在 ${prepared.value.root}`)
-    return result
-  } finally {
-    if (!cleanupFailed) await prepared.value.dispose()
-  }
+  return makeError(mapped.kind, `无法建立 managed 执行环境：${mapped.detail}`)
 }
 
 export function adapterFor(
   harness: ManagedHarness,
   route: ResolvedModelRoute,
-  env: ManagedExecutorEnv,
-  onSupervisorFailure?: () => void,
+  env: NodeJS.ProcessEnv,
 ): HarnessAdapter {
-  const spawnFn = sandboxedSpawn(env, onSupervisorFailure)
-  const spawnOption = spawnFn === undefined ? {} : { spawnFn }
-  if (route.thinking !== undefined && harness !== 'pi') {
+  if (route.thinking !== undefined && harness !== 'pi' && harness !== 'codex') {
     throw new Error(`${harness} 不支持 thinking 覆盖`)
   }
   switch (harness) {
     case 'pi':
-      return env.piExtensions.length === 0
-        ? new PiAdapter({
-            ...(route.model === undefined ? {} : { model: route.model }),
-            ...(route.thinking === undefined ? {} : { thinking: route.thinking }),
-            env: env.env,
-            autoSubagents: false,
-            ...spawnOption,
-          })
-        : new PiAdapter({
-            ...(route.model === undefined ? {} : { model: route.model }),
-            ...(route.thinking === undefined ? {} : { thinking: route.thinking }),
-            env: env.env,
-            extensions: env.piExtensions,
-            trustedTools: PI_SUBAGENT_TOOLS,
-            ...spawnOption,
-          })
+      return new PiAdapter({
+        ...(route.model === undefined ? {} : { model: route.model }),
+        ...(route.thinking === undefined ? {} : { thinking: route.thinking }),
+        env,
+      })
     case 'claude':
       return new ClaudeCodeAdapter({
         ...(route.model === undefined ? {} : { model: route.model }),
-        env: env.env,
-        ...spawnOption,
+        env,
+      })
+    case 'codex':
+      return new CodexAdapter({
+        ...(route.model === undefined ? {} : { model: route.model }),
+        ...(route.thinking === undefined ? {} : { thinking: route.thinking }),
+        env,
       })
     case 'omp':
       return new OmpAdapter({
         ...(route.model === undefined ? {} : { model: route.model }),
-        env: env.env,
-        ...spawnOption,
+        env,
       })
   }
-}
-
-function sandboxedSpawn(
-  env: ManagedExecutorEnv,
-  onSupervisorFailure?: () => void,
-): typeof spawn | undefined {
-  const sandbox = env.sandbox
-  if (sandbox === undefined) return undefined
-  return ((bin: string, args: string[], options: SpawnOptions) => {
-    const command = supervisedSandboxCommand(sandbox, bin, args)
-    // 宿主持有 stdin 写端；正常结束、暂停、超时和宿主退出共用 supervisor 回收。
-    const child = spawn(command.command, [...command.args], {
-      ...options,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
-    child.once('exit', (code, signal) => {
-      if (code === 125 || signal !== null) onSupervisorFailure?.()
-    })
-    child.once('error', () => onSupervisorFailure?.())
-    return child
-  }) as typeof spawn
 }
