@@ -70,7 +70,32 @@ describe('managed 写执行 worker 的隔离准备错误', () => {
       error: {
         kind: 'CAPABILITY_UNSUPPORTED',
         detail:
-          'Claude 网关凭据 的 apiKey 不是本机网关占位值；managed 写执行拒绝把真实密钥写进隔离 HOME',
+          'Claude 网关凭据 ANTHROPIC_API_KEY 的 apiKey 不是本机网关占位值；managed 写执行拒绝把真实密钥写进隔离 HOME',
+      },
+    })
+    expect(JSON.stringify(result)).not.toContain(secret)
+  })
+
+  it('宿主配置 JSON 无法解析时只报告文件，隐藏解析器引用的原文', async () => {
+    const hostHome = await mkdtemp('/tmp/keel-isolated-ticket-worker-test-')
+    cleanups.push(() => rm(hostHome, { recursive: true, force: true }))
+    const secret = 'S-test-secret'
+    await mkdir(join(hostHome, '.claude'), { recursive: true })
+    await writeFile(join(hostHome, '.claude', 'settings.json'), secret)
+    vi.stubEnv('HOME', hostHome)
+
+    const worker = createIsolatedTicketWorker({
+      harness: 'claude',
+      routing: { allowlist: [] },
+      descriptor: { ...DESCRIPTOR, harness_id: 'claude' },
+    })
+    const result = await worker.run(fixtureStageInput('execute'))
+
+    expect(result).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'CAPABILITY_UNSUPPORTED',
+        detail: expect.stringContaining('settings.json 不是有效的 JSON'),
       },
     })
     expect(JSON.stringify(result)).not.toContain(secret)

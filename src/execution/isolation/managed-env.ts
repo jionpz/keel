@@ -313,7 +313,8 @@ async function prepareClaudeConfig(
   }
   const authToken = stringField(hostEnv, 'ANTHROPIC_AUTH_TOKEN')
   const apiKey = stringField(hostEnv, 'ANTHROPIC_API_KEY')
-  assertSafeApiKey(authToken ?? apiKey, 'Claude 网关凭据')
+  assertSafeApiKey(authToken, 'Claude 网关凭据 ANTHROPIC_AUTH_TOKEN')
+  assertSafeApiKey(apiKey, 'Claude 网关凭据 ANTHROPIC_API_KEY')
 
   const allowedPrefixes = [
     'ANTHROPIC_DEFAULT_',
@@ -488,7 +489,12 @@ function isLoopbackUrl(raw: string | undefined): boolean {
 }
 
 async function readJson(path: string): Promise<unknown> {
-  return JSON.parse(await readFile(path, 'utf8')) as unknown
+  const text = await readFile(path, 'utf8')
+  try {
+    return JSON.parse(text) as unknown
+  } catch {
+    throw new Error(`宿主配置 ${path} 不是有效的 JSON`)
+  }
 }
 
 async function writeJson(path: string, value: unknown): Promise<void> {
