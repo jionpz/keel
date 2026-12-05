@@ -4613,4 +4613,134 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
       },
     })
   })
+
+  it('区分验证工具缺失与代码断言失败，补齐工具后允许在原提交上重验通过 (#306)', async () => {
+    // 1. 样本一（缺工具）：check:isolated 因缺 PostgreSQL 工具退出 127
+    const missingEnv = await seed({ files: { 'docs/guide.md': '# doc\n' } })
+    let docCommit = ''
+    let verifyMode: 'missing_tools' | 'pass' = 'missing_tools'
+
+    const worker = workerWith(async (input) => {
+      if (input.stage === 'execute') {
+        docCommit = await commitFile(missingEnv.root, 'docs/guide.md', '# doc v2\n')
+        return success('execute', { commit: docCommit, worktree_head: docCommit })
+      }
+      if (input.stage === 'verify') {
+        if (verifyMode === 'missing_tools') {
+          return success('verify', {
+            summary: 'isolated check preflight failed',
+            worktree_head: docCommit,
+            checks: [
+              {
+                command: 'pnpm run check:isolated',
+                exit_code: 127,
+                passed: false,
+                output_digest: '0'.repeat(64),
+                output_excerpt:
+                  'VERIFY_ENV_MISSING_TOOLS: 隔离验证尚未开始，PATH 中缺少必需的 PostgreSQL 工具: initdb, pg_ctl, createdb, pg_dump, pg_restore',
+              },
+            ],
+          })
+        }
+        return success('verify', {
+          summary: 'verify passed after tool restore',
+          worktree_head: docCommit,
+          checks: [
+            {
+              command: 'pnpm run check:isolated',
+              exit_code: 0,
+              passed: true,
+              output_digest: '1'.repeat(64),
+              output_excerpt: 'ok',
+            },
+          ],
+        })
+      }
+      throw new Error(`unexpected stage ${input.stage}`)
+    })
+
+    expect(await tickManagedTicket(worker, missingEnv.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    const pausedRes = await tickManagedTicket(worker, missingEnv.taskId)
+    expect(pausedRes).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', stage: 'verify' },
+    })
+    const pausedTask = (
+      await asRole('keel_control', (c) =>
+        c.query<{ current_stage: string; last_error: string | null }>(
+          'SELECT current_stage, last_error FROM managed_ticket_task WHERE id=$1',
+          [missingEnv.taskId],
+        ),
+      )
+    ).rows[0]
+    expect(pausedTask?.current_stage).toBe('verify')
+    expect(pausedTask?.last_error).toContain('VERIFY_ENV_MISSING_TOOLS')
+    expect(pausedTask?.last_error).toContain(`ticket-resume ${missingEnv.taskId}`)
+    expect(pausedTask?.last_error).toContain(docCommit)
+    expect(pausedTask?.last_error).not.toContain('VERIFICATION_FAILED')
+
+    // 2. 样本二（工具补齐、原提交不变）：ticket-resume 后在同一提交重验并进入 review
+    verifyMode = 'pass'
+    expect(await resumeManagedTicket(missingEnv.taskId, new Date().toISOString())).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify' },
+    })
+    expect(await tickManagedTicket(worker, missingEnv.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify' },
+    })
+    const afterReverify = (
+      await asRole('keel_control', (c) =>
+        c.query<{ current_stage: string }>(
+          'SELECT current_stage FROM managed_ticket_task WHERE id=$1',
+          [missingEnv.taskId],
+        ),
+      )
+    ).rows[0]
+    expect(afterReverify?.current_stage).toBe('review')
+    expect(await head(missingEnv.root)).toBe(docCommit)
+
+    // 3. 样本三（工具齐全但真实断言失败）：仍按 VERIFICATION_FAILED 与原恢复语义处理
+    const realFailure = await seed({ files: { 'src/app.ts': 'export const x = 1\n' } })
+    let failCommit = ''
+    const realFailWorker = workerWith(async (input) => {
+      if (input.stage === 'execute') {
+        failCommit = await commitFile(realFailure.root, 'src/app.ts', 'export const x = 2\n')
+        return success('execute', { commit: failCommit, worktree_head: failCommit })
+      }
+      return success('verify', {
+        summary: 'assertion failed',
+        worktree_head: failCommit,
+        checks: [
+          {
+            command: 'pnpm run check:isolated',
+            exit_code: 1,
+            passed: false,
+            output_digest: '2'.repeat(64),
+            output_excerpt: 'FAIL src/app.test.ts > expected 2 to be 1',
+          },
+        ],
+      })
+    })
+    expect(await tickManagedTicket(realFailWorker, realFailure.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(await tickManagedTicket(realFailWorker, realFailure.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify' },
+    })
+    const failedStage = (
+      await asRole('keel_control', (c) =>
+        c.query<{ error: string | null }>(
+          `SELECT error FROM managed_ticket_stage WHERE task_id=$1 AND stage='verify' ORDER BY attempt DESC LIMIT 1`,
+          [realFailure.taskId],
+        ),
+      )
+    ).rows[0]
+    expect(failedStage?.error).toBe('VERIFICATION_FAILED')
+  })
 })
