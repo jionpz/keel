@@ -417,4 +417,66 @@ describe('createDriveScheduler / runPollerForever / interruptibleSleep', () => {
     expect(h.runCalls).toHaveLength(1)
     expect(logText(h.logs)).toContain('"state":"stopped"')
   })
+
+  it('活跃基线锁超时记录 issue_waiting_baseline_lock 与可见性回调，释放后下一轮接单清理；遗留死锁仍报 issue_error (#305)', async () => {
+    const events: string[] = []
+    let lockHeld = true
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async () => issueList([listed(10)]),
+      runIssue: async (input) => {
+        h.runCalls.push(input)
+        if (lockHeld) {
+          return err(
+            makeError(
+              'WORKSPACE_ERROR',
+              '[lock_timeout] 等待仓库基线锁超时: holder="pid=24680 host=h op=managed-baseline alive=yes" hint="pnpm keel unlock repo-a"',
+            ),
+          )
+        }
+        return ok({ created: true })
+      },
+      intakeVisibility: {
+        onWaitingBaselineLock: async (ctx) => {
+          events.push(`wait:${ctx.externalRef}`)
+        },
+        onAcceptedOrExisting: async (ctx) => {
+          events.push(`accepted:${ctx.externalRef}`)
+        },
+      },
+    })
+
+    const round1 = await pollOnce(h.deps)
+    expect(round1.stats.errors).toBe(0)
+    expect(events).toEqual(['wait:acme/alpha#10'])
+    expect(h.logs.some((l) => l.event === 'issue_waiting_baseline_lock')).toBe(true)
+    expect(h.logs.some((l) => l.event === 'issue_error')).toBe(false)
+
+    // 并发调度路径也遵循相同行为
+    const sched = createDriveScheduler(h.deps, { concurrency: 1 })
+    expect(sched.schedule(drive(10))).toBe('scheduled')
+    await sched.drain()
+    expect(h.logs.filter((l) => l.event === 'issue_waiting_baseline_lock')).toHaveLength(2)
+    expect(h.logs.some((l) => l.event === 'issue_error')).toBe(false)
+
+    // 锁释放后下一轮自动接单并清理可见性状态
+    lockHeld = false
+    const round2 = await pollOnce(h.deps)
+    expect(round2.stats.ingested).toBe(1)
+    expect(events).toContain('accepted:acme/alpha#10')
+
+    // 持有者已退出的遗留锁仍记为 issue_error 供排查
+    const deadErr = makeError(
+      'WORKSPACE_ERROR',
+      '[lock_timeout] 等待锁超时: holder="pid=99999 host=h op=managed-baseline alive=no" hint="pnpm keel unlock repo-a --force --pid 99999"',
+    )
+    const deadHarness = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async () => issueList([listed(11)]),
+      runIssue: async () => err(deadErr),
+    })
+    const deadRound = await pollOnce(deadHarness.deps)
+    expect(deadRound.stats.errors).toBe(1)
+    expect(deadHarness.logs.some((l) => l.event === 'issue_error')).toBe(true)
+  })
 })

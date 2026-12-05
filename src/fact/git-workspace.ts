@@ -54,7 +54,7 @@ import {
   type RepoCommitPolicy,
   validateStoredCommitMessage,
 } from '../shared/commit-policy.js'
-import { withFileLock } from './file-lock.js'
+import { type FileLockOptions, withFileLock } from './file-lock.js'
 import {
   authEnvFor,
   gitAuthSecrets,
@@ -128,6 +128,11 @@ export interface GitWorkspaceOptions {
    * 只对 http(s) remote 起作用；ssh / file 不解析、不注入。
    */
   readonly tokenResolver?: TokenResolver
+  /** 测试注入的文件锁参数（超时/轮询/存活判定） */
+  readonly lockOptions?: Pick<
+    FileLockOptions,
+    'timeoutMs' | 'pollMs' | 'staleMs' | 'localHostname' | 'isPidAlive'
+  >
 }
 
 export interface WorktreeInfo {
@@ -185,6 +190,10 @@ export class GitWorkspace {
   private readonly root: string
   private readonly exec: GitExec
   private readonly tokenResolver: TokenResolver
+  private readonly lockOptions: Pick<
+    FileLockOptions,
+    'timeoutMs' | 'pollMs' | 'staleMs' | 'localHostname' | 'isPidAlive'
+  >
   /**
    * 按 host 缓存的 token —— 供 `authEnvFor` 注入，同时进入 `secrets()`
    * 的脱敏集合。gh 来源的 token 不在环境里，不缓存就脱敏不到。
@@ -195,6 +204,7 @@ export class GitWorkspace {
     this.root = opts.root ?? resolveKeelHome()
     this.exec = opts.exec ?? defaultExec
     this.tokenResolver = opts.tokenResolver ?? resolveGitHubToken
+    this.lockOptions = opts.lockOptions ?? {}
   }
 
   private bareRepoPath(repoId: string): string {
@@ -1393,7 +1403,16 @@ export class GitWorkspace {
       return err(workspaceError('lock_failed', { lock: locks, op, detail: this.redact(e) }))
     }
     return withFileLock(join(locks, `repo-${repoId}.lock`), op, fn, {
-      hint: `pnpm keel unlock ${repoId} --force`,
+      ...this.lockOptions,
+      hintResolver: (status) => {
+        if (status.liveness === 'alive') {
+          return `持有者进程仍在运行，将在基线操作完成后自动释放并重试；如需只读核对请运行 pnpm keel unlock ${repoId}`
+        }
+        if (status.liveness === 'dead') {
+          return `本机持有者进程已退出（疑似遗留锁）；先运行 pnpm keel unlock ${repoId} 确认，再按需清理 pnpm keel unlock ${repoId} --force --pid ${status.owner?.pid}`
+        }
+        return `先运行 pnpm keel unlock ${repoId} 只读查看持有者；仅在确认原持有者已退出后执行 pnpm keel unlock ${repoId} --force`
+      },
     })
   }
 }

@@ -115,6 +115,69 @@ describe('withFileLock', () => {
     expect(r.ok).toBe(true)
   })
 
+  it('hintResolver 区分同机存活、同机已退出与未知/远端持有者 (#305)', async () => {
+    mkdirSync(lock)
+    writeFileSync(
+      join(lock, 'owner.json'),
+      JSON.stringify({
+        pid: 4321,
+        host: 'local-host',
+        started_at: new Date().toISOString(),
+        op: 'fetch',
+      }),
+    )
+
+    const seenLiveness: string[] = []
+    const aliveRes = await withFileLock(lock, 'prepare', async () => ok(undefined), {
+      timeoutMs: 25,
+      pollMs: 5,
+      localHostname: () => 'local-host',
+      isPidAlive: (pid) => pid === 4321,
+      hintResolver: (status) => {
+        seenLiveness.push(status.liveness)
+        return status.liveness === 'alive' ? 'readonly-check' : 'cleanup-force'
+      },
+    })
+    expect(aliveRes.ok).toBe(false)
+    if (!aliveRes.ok) {
+      expect(aliveRes.error.detail).toContain('alive=yes')
+      expect(aliveRes.error.detail).toContain('hint="readonly-check"')
+    }
+
+    const deadRes = await withFileLock(lock, 'prepare', async () => ok(undefined), {
+      timeoutMs: 25,
+      pollMs: 5,
+      localHostname: () => 'local-host',
+      isPidAlive: () => false,
+      hintResolver: (status) => {
+        seenLiveness.push(status.liveness)
+        return status.liveness === 'dead' ? 'exited-cleanup' : 'other'
+      },
+    })
+    expect(deadRes.ok).toBe(false)
+    if (!deadRes.ok) {
+      expect(deadRes.error.detail).toContain('alive=no')
+      expect(deadRes.error.detail).toContain('hint="exited-cleanup"')
+    }
+
+    const remoteRes = await withFileLock(lock, 'prepare', async () => ok(undefined), {
+      timeoutMs: 25,
+      pollMs: 5,
+      localHostname: () => 'other-host',
+      isPidAlive: () => true,
+      hintResolver: (status) => {
+        seenLiveness.push(status.liveness)
+        return `state=${status.liveness}`
+      },
+    })
+    expect(remoteRes.ok).toBe(false)
+    if (!remoteRes.ok) {
+      expect(remoteRes.error.detail).not.toContain('alive=')
+      expect(remoteRes.error.detail).toContain('hint="state=unknown"')
+    }
+    expect(seenLiveness).toEqual(['alive', 'dead', 'unknown'])
+  })
+
   it('锁目录无法创建（父路径是文件）→ lock_failed，而不是死等', async () => {
     const file = join(root, 'not-a-dir')
     writeFileSync(file, 'x')

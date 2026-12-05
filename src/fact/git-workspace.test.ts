@@ -1822,4 +1822,92 @@ describe('managed baseline mirror', () => {
       rmSync(seedClone, { recursive: true, force: true })
     }
   })
+
+  it('活跃持锁超时只引导只读查看而不提示 --force；原持有者已退出则可诊断；释放后自动继续 (#305)', async () => {
+    const bareOrigin = mkdtempSync(join(tmpdir(), 'keel-lock-vis-origin-'))
+    const seedClone = mkdtempSync(join(tmpdir(), 'keel-lock-vis-seed-'))
+    const repoId = 'repo-lock-vis'
+    try {
+      execFileSync('git', ['init', '--bare', '-b', 'main', bareOrigin])
+      execFileSync('git', ['clone', '-q', bareOrigin, seedClone])
+      execFileSync('git', ['config', 'user.name', 'Keel Test'], { cwd: seedClone })
+      execFileSync('git', ['config', 'user.email', 'keel@example.test'], { cwd: seedClone })
+      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: seedClone })
+      writeFileSync(join(seedClone, 'a.txt'), 'init\n')
+      execFileSync('git', ['add', '.'], { cwd: seedClone })
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: seedClone })
+      execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: seedClone })
+
+      const locksDir = join(root, 'locks')
+      const lockDir = join(locksDir, `repo-${repoId}.lock`)
+      mkdirSync(lockDir, { recursive: true })
+      writeFileSync(
+        join(lockDir, 'owner.json'),
+        JSON.stringify({
+          pid: 24680,
+          host: 'lock-host',
+          started_at: new Date().toISOString(),
+          op: 'managed-baseline',
+        }),
+      )
+
+      const activeWorkspace = new GitWorkspace({
+        root,
+        lockOptions: {
+          timeoutMs: 30,
+          pollMs: 5,
+          localHostname: () => 'lock-host',
+          isPidAlive: (pid) => pid === 24680,
+        },
+      })
+      const waitingRes = await activeWorkspace.prepareManagedBaseline(
+        repoId,
+        `file://${bareOrigin}`,
+        'main',
+        randomUUID(),
+      )
+      expect(waitingRes.ok).toBe(false)
+      if (!waitingRes.ok) {
+        expect(waitingRes.error.detail).toContain('[lock_timeout]')
+        expect(waitingRes.error.detail).toContain('alive=yes')
+        expect(waitingRes.error.detail).toContain(`pnpm keel unlock ${repoId}`)
+        expect(waitingRes.error.detail).not.toContain('--force')
+      }
+
+      const deadWorkspace = new GitWorkspace({
+        root,
+        lockOptions: {
+          timeoutMs: 30,
+          pollMs: 5,
+          localHostname: () => 'lock-host',
+          isPidAlive: () => false,
+        },
+      })
+      const orphanRes = await deadWorkspace.prepareManagedBaseline(
+        repoId,
+        `file://${bareOrigin}`,
+        'main',
+        randomUUID(),
+      )
+      expect(orphanRes.ok).toBe(false)
+      if (!orphanRes.ok) {
+        expect(orphanRes.error.detail).toContain('[lock_timeout]')
+        expect(orphanRes.error.detail).toContain('alive=no')
+        expect(orphanRes.error.detail).toContain(`pnpm keel unlock ${repoId} --force --pid 24680`)
+      }
+
+      // 活跃持有者释放锁后，第二单自动继续完成基线准备
+      rmSync(lockDir, { recursive: true, force: true })
+      const resumedRes = await activeWorkspace.prepareManagedBaseline(
+        repoId,
+        `file://${bareOrigin}`,
+        'main',
+        randomUUID(),
+      )
+      expect(resumedRes.ok).toBe(true)
+    } finally {
+      rmSync(bareOrigin, { recursive: true, force: true })
+      rmSync(seedClone, { recursive: true, force: true })
+    }
+  })
 })
