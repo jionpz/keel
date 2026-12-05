@@ -292,7 +292,13 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     const parsed = parseClaudeStream(proc.stdout)
 
     if (proc.code !== 0) {
-      const detail = parsed.nonJsonLines.join(' ') || proc.stderr || `exit ${proc.code}`
+      const stdoutDetail =
+        (parsed.isError && parsed.text !== null ? parsed.text : null) ??
+        (parsed.nonJsonLines.join(' ').trim() || null) ??
+        parsed.text
+      const stderrDetail = proc.stderr.trim() || null
+      const parts = [stdoutDetail, stderrDetail].filter((part): part is string => part !== null)
+      const detail = parts.length > 0 ? parts.join(' | ') : `exit ${proc.code}`
       return err(makeError('HARNESS_UNAVAILABLE', `claude 退出码 ${proc.code}：${detail}`))
     }
     if (parsed.isError) {
