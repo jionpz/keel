@@ -47,6 +47,7 @@ ticket id、标题、阶段模板与 provider 均来自 route 包；节点额外
 - XS/S ticket 规模不一致，或 ticket 大于整体路线；
 - 重复 key、ticket id、external issue；
 - 自依赖、依赖不存在、循环依赖、没有根节点；
+- 存在分叉汇合且无法在线性历史中找到单一覆盖基线的多依赖节点（当前仅沿线性基线推进，不隐式合并分支）；
 - scope path 非相对规范路径，或越出 workflow `scope_paths`；
 - route 包/来源/阶段模板摘要被篡改；
 - ticket 引用的 provider profile 不在固定 tool policy 中；
