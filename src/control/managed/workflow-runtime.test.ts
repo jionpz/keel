@@ -3292,4 +3292,88 @@ describe('managed ingress remote mirror baseline', () => {
     )
     expect(archived).toMatchObject({ ok: true, value: { status: 'DONE' } })
   })
+
+  it('pr_ready 交付的 PR 在归档前被外部同步分支并合并（headSha 变化但已 MERGED）仍可正常归档为 DONE，merged 模式保持严格校验', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'pr_ready',
+      externalIssue: 'acme/widget#404',
+    })
+    expect((await recordDelegationPolicy(fixtureDeliveryPolicy(seeded.repoId))).ok).toBe(true)
+    const stageWorker = workerWith(async (input) => {
+      const result = await happyWorker().run(input)
+      if (!result.ok) throw new Error(result.error.detail)
+      const output = { ...result.value.output } as Record<string, unknown>
+      delete output.requested_action
+      return output
+    })
+    await tickUntil(seeded.workflowId, stageWorker, (res) => res.status === 'WAITING_GATEWAY', 10)
+    const pushed = await runActionGatewayOnce({
+      push: new GitCliPushGateway(),
+      pullRequests: {
+        async createPullRequest() {
+          return ok({ number: 331, url: 'https://example.test/pull/331', created: true })
+        },
+      },
+    })
+    expect(pushed).toMatchObject({ ok: true, value: { status: 'SUCCEEDED' } })
+
+    const worktree = join(seeded.worktreeRoot, `${seeded.workflowId.slice(0, 8)}-ticket-1`)
+    const headSha = await head(worktree)
+    const headBranch = await git(worktree, 'branch', '--show-current')
+    await runCheckGatewayOnce({
+      checks: {
+        async observeRequiredChecks(input) {
+          return ok({
+            ...input,
+            repo: 'acme/workflow',
+            prUrl: 'https://example.test/pull/331',
+            prState: 'open',
+            headBranch,
+            baseBranch: 'main',
+            headSha,
+            checks: [
+              {
+                name: 'test',
+                source: 'check_run',
+                conclusion: 'success',
+                externalId: 'ok',
+                detailsUrl: null,
+              },
+            ],
+          })
+        },
+      },
+    })
+
+    // 模拟维护者在 GitHub 点击 Update branch + Squash and merge：headSha 已改变，但 PR 已 closed+merged
+    const updatedBranchHeadSha = '1'.repeat(40)
+    const mergeSha = '2'.repeat(40)
+    const archived = await tickManagedWorkflow(
+      {
+        ...stageWorker,
+        pullRequests: {
+          async getPullRequest() {
+            return ok({
+              number: 331,
+              url: 'https://example.test/pull/331',
+              state: 'closed',
+              merged: true,
+              mergedAt: new Date().toISOString(),
+              mergeSha,
+              closedAt: new Date().toISOString(),
+              headBranch,
+              baseBranch: 'main',
+              headSha: updatedBranchHeadSha,
+            })
+          },
+        },
+      },
+      seeded.workflowId,
+    )
+    expect(archived).toMatchObject({ ok: true, value: { status: 'DONE' } })
+    const proj = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!proj.ok) throw new Error(proj.error.detail)
+    expect(proj.value.workflow.status).toBe('DONE')
+    expect(proj.value.nodes[0]?.status).toBe('ARCHIVED')
+  })
 })

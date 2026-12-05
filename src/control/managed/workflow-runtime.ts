@@ -998,7 +998,9 @@ async function archiveNode(
       if (bound === undefined) return err(makeError('STALE_EVIDENCE', 'archive 缺少可用的绑定 PR'))
       if (pullRequests === undefined)
         return err(makeError('STAGE_GATE_FAILED', 'archive 缺少可用的 PR 只读对账网关'))
-      const observed = await observeBoundPullRequest(bound.target, pullRequests)
+      const observed = await observeBoundPullRequest(bound.target, pullRequests, {
+        allowMergedHeadMismatch: workflow.completion_target === 'pr_ready',
+      })
       if (!observed.ok) return observed
       if (observed.value.disposition === 'CLOSED_UNMERGED')
         return err(

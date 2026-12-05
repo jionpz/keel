@@ -353,7 +353,9 @@ export async function findManagedRedriveCandidate(
   if (first === undefined) return undefined
 
   for (const target of targets) {
-    const observed = await observeBoundPullRequest(target, deps.gateway)
+    const observed = await observeBoundPullRequest(target, deps.gateway, {
+      allowMergedHeadMismatch: true,
+    })
     if (!observed.ok || observed.value.disposition !== 'CLOSED_UNMERGED') {
       return undefined
     }
