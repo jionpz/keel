@@ -2600,6 +2600,30 @@ function isVerifyEnvMissingToolsFailure(checks: readonly FailedCheck[]): boolean
   )
 }
 
+/** 仅当人工在对应 verify 基础设施失败事件之后执行了 ticket-resume，才允许同一提交再次进入 verify。 */
+async function hasManualResumeAfterVerifyFailure(
+  taskId: string,
+  stageId: string,
+): Promise<boolean> {
+  return asRole('keel_control', async (c) => {
+    const res = await c.query<{ ok: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+         FROM managed_ticket_event failed
+         JOIN managed_ticket_event resumed
+           ON resumed.task_id = failed.task_id
+          AND resumed.type = 'ManagedTicketResumed'
+          AND resumed.seq > failed.seq
+         WHERE failed.task_id = $1
+           AND failed.type = 'ManagedTicketStageFailed'
+           AND failed.payload->>'stageId' = $2
+       ) AS ok`,
+      [taskId, stageId],
+    )
+    return res.rows[0]?.ok === true
+  })
+}
+
 function verifyCheckFailure(recordId: string, checks: readonly FailedCheck[]): RecoveryFailure {
   return {
     kind: isVerifyEnvMissingToolsFailure(checks) ? 'environment' : 'unknown',
@@ -3062,6 +3086,14 @@ export async function tickManagedTicket(
       : undefined
   const latestRecovery = objectRecord(objectRecord(latestVerify?.evidence)?.recovery)
   const latestAction = objectRecord(latestRecovery?.selection)?.action
+  const latestFailureKind = objectRecord(latestRecovery?.failure)?.kind
+  const isResumableInfraFailure =
+    latestVerify?.status === 'FAILED' &&
+    (latestFailureKind === 'infrastructure' || latestVerify.error === 'owner lease expired')
+  const resumedInfraVerify =
+    isResumableInfraFailure && latestVerify !== undefined
+      ? await hasManualResumeAfterVerifyFailure(claim.task.id, latestVerify.id)
+      : false
   const retryingVerify = latestAction === 'reverify' || latestAction === 'retry_stage'
   if (retryingVerify && objectRecord(latestRecovery?.binding)?.workspace !== binding.workspace)
     return pauseTicketWithError(claim, 'STALE_EVIDENCE', 'verify 恢复绑定的工作区或分支已变化')
@@ -3106,6 +3138,7 @@ export async function tickManagedTicket(
     latestVerify !== undefined &&
     latestVerify.error !== 'VERIFY_ENV_MISSING_TOOLS' &&
     !retryingVerify &&
+    !resumedInfraVerify &&
     (latestAction === 'stop' || (latestVerify.status !== 'REWORK' && verifyHistory.length > 0))
   )
     return pauseTicketWithError(
@@ -3168,6 +3201,7 @@ export async function tickManagedTicket(
     recovery === null &&
     commitPolicyRework === null &&
     !retryingVerify &&
+    !resumedInfraVerify &&
     latestVerify?.status !== 'REWORK' &&
     latestVerify?.error !== 'VERIFY_ENV_MISSING_TOOLS' &&
     pendingCiRework === null &&
