@@ -66,6 +66,7 @@ export interface PollerIntakeVisibilityHooks {
 export interface ManagedIngressConfig {
   readonly routePackagePath: string
   readonly scopePaths: readonly string[]
+  readonly worktreeRoot?: string
 }
 
 /** 绑定 PR 未合并关闭时可触发新 workflow 的重驱动候选 */
@@ -86,6 +87,7 @@ export interface PollIssueInput {
     readonly remoteUrl: string
     readonly routePackagePath: string
     readonly scopePaths: readonly string[]
+    readonly worktreeRoot?: string
     readonly redrive?: ManagedRedriveCandidate
   }
 }
@@ -339,6 +341,9 @@ export async function scanOnce(
             remoteUrl: repo.remote_url,
             routePackagePath: managedConfig.routePackagePath,
             scopePaths: managedConfig.scopePaths,
+            ...(managedConfig.worktreeRoot === undefined
+              ? {}
+              : { worktreeRoot: managedConfig.worktreeRoot }),
             ...(managedRedrive === undefined ? {} : { redrive: managedRedrive }),
           },
         },

@@ -1,5 +1,6 @@
 import { readFile, realpath } from 'node:fs/promises'
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import type { IssueCommentPage } from '../contracts/issue-gateway.js'
 import type { ManagedWorkflowStatus } from '../contracts/managed.js'
@@ -37,6 +38,81 @@ import { sha256Text } from '../shared/canonical-json.js'
 const MAX_ROUTE_PACKAGE_BYTES = 2 * 1024 * 1024
 const MAX_REQUEST_CHARS = 16000
 
+/** 将可能尚未创建的路径按最深已存在祖先做 realpath 归一化，避免符号链接影响包含判断。 */
+async function resolvePathForContainment(targetPath: string): Promise<string> {
+  const normalized = resolve(targetPath)
+  const suffix: string[] = []
+  let probe = normalized
+  for (;;) {
+    try {
+      const real = await realpath(probe)
+      return suffix.length === 0 ? real : join(real, ...suffix)
+    } catch {
+      const parent = dirname(probe)
+      if (parent === probe) return normalized
+      suffix.unshift(basename(probe))
+      probe = parent
+    }
+  }
+}
+
+async function isPathInsideRepo(candidatePath: string, repoRealPath: string): Promise<boolean> {
+  const resolvedCandidate = await resolvePathForContainment(candidatePath)
+  const rel = relative(repoRealPath, resolvedCandidate)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+/**
+ * 解析并校验 managed workflow 默认 `worktree_root`。
+ *
+ * 保持「managed 工作区必须位于绑定仓库工作树之外」的隔离约束：
+ * - 若显式设置了 `KEEL_HOME` 且推导路径位于绑定仓库内，则立即返回 `WORKSPACE_ERROR`；
+ * - 若未设置 `KEEL_HOME`（例如在已注册仓库根目录直接启动 serve/poller），
+ *   当默认 `<repo>/.keel` 落入仓库工作树内时，自动回退到仓库外状态目录
+ *   （`$XDG_STATE_HOME/keel/workflows/<repoId>` 或 `~/.local/state/keel/workflows/<repoId>`）。
+ */
+export async function resolveManagedWorktreeRoot(
+  repoId: string,
+  repoRealPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
+): Promise<Result<string>> {
+  const explicitHome = env.KEEL_HOME?.trim()
+  if (explicitHome !== undefined && explicitHome !== '') {
+    const candidate = join(resolveKeelHome(env, cwd), 'workflows', repoId)
+    if (await isPathInsideRepo(candidate, repoRealPath)) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          `KEEL_HOME (${explicitHome}) 推导的 managed worktree_root (${candidate}) 位于绑定仓库工作树内；请将 KEEL_HOME 设为仓库外的绝对路径（例如 ~/.local/state/keel）后重启服务`,
+        ),
+      )
+    }
+    return ok(candidate)
+  }
+
+  const defaultCandidate = join(resolveKeelHome(env, cwd), 'workflows', repoId)
+  if (!(await isPathInsideRepo(defaultCandidate, repoRealPath))) {
+    return ok(defaultCandidate)
+  }
+
+  const xdgState = env.XDG_STATE_HOME?.trim()
+  const fallbackHome =
+    xdgState !== undefined && xdgState !== '' && isAbsolute(xdgState)
+      ? join(xdgState, 'keel')
+      : join(homedir(), '.local', 'state', 'keel')
+  const fallbackCandidate = join(fallbackHome, 'workflows', repoId)
+  if (await isPathInsideRepo(fallbackCandidate, repoRealPath)) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `默认与回退 managed worktree_root (${fallbackCandidate}) 均位于绑定仓库工作树内；请显式设置指向仓库外绝对路径的 KEEL_HOME 后重启服务`,
+      ),
+    )
+  }
+  return ok(fallbackCandidate)
+}
+
 /**
  * managed 引擎仓库的接入前预检。
  *
@@ -44,11 +120,13 @@ const MAX_REQUEST_CHARS = 16000
  *   1. `local_path` 已绑定且本地目录可用；
  *   2. 存在可用 route 包路径（`repo.route_package_path` 优先，其次 `KEEL_JSTACK_ROUTE_PACKAGE`）；
  *   3. route 包文件 ≤ 2 MiB、为合法 JSON 且通过 `validateRoutePackage`；
- *   4. `completion_target` 为 `'pr_ready'` 或 `'merged'`。
+ *   4. `completion_target` 为 `'pr_ready'` 或 `'merged'`；
+ *   5. `worktree_root` 位于绑定仓库工作树之外（在仓内直接启动且未设 `KEEL_HOME` 时自动回退到外部状态目录）。
  */
 export async function managedIngressPreflight(
   repo: RepoRow,
   env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
 ): Promise<Result<ManagedIngressConfig>> {
   if (
     repo.local_path === undefined ||
@@ -59,8 +137,9 @@ export async function managedIngressPreflight(
       makeError('WORKSPACE_ERROR', 'managed ingress 需要 register-repo --local-path 绑定本地仓库'),
     )
   }
+  let repoRealPath: string
   try {
-    await realpath(repo.local_path)
+    repoRealPath = await realpath(repo.local_path)
   } catch {
     return err(makeError('WORKSPACE_ERROR', 'repo.local_path 不可用'))
   }
@@ -102,9 +181,13 @@ export async function managedIngressPreflight(
     )
   }
 
+  const worktreeRoot = await resolveManagedWorktreeRoot(repo.id, repoRealPath, env, cwd)
+  if (!worktreeRoot.ok) return worktreeRoot
+
   return ok({
     routePackagePath,
     scopePaths: repo.default_scope_paths ?? ['*'],
+    worktreeRoot: worktreeRoot.value,
   })
 }
 
@@ -390,7 +473,7 @@ export async function runManagedIssue(
   const created = await createManagedWorkflow(input.repoId, m.routePackagePath, request, {
     baselineSource: 'remote_mirror',
     scopePaths: m.scopePaths,
-    worktreeRoot: join(resolveKeelHome(), 'workflows', input.repoId),
+    worktreeRoot: m.worktreeRoot ?? join(resolveKeelHome(), 'workflows', input.repoId),
     externalIssue: m.externalRef,
     intakeIssueBodyDigest,
   })
