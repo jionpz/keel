@@ -55,7 +55,7 @@ export function parseIntervalMs(raw: unknown): Result<number> {
   if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) return ok(raw)
   return err(
     makeError(
-      'CAPABILITY_UNSUPPORTED',
+      'CONFIG_INVALID',
       `--interval 只接受正整数毫秒（例如 60000），收到:${describeArg(raw)}。` +
         '非法值不会静默回退到 60000 —— 那会让人以为轮询间隔已经改过。',
     ),

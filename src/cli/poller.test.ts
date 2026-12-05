@@ -106,7 +106,7 @@ describe('parseIntervalMs', () => {
       const r = parseIntervalMs(raw)
       expect(r.ok).toBe(false)
       if (r.ok) return
-      expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+      expect(r.error.kind).toBe('CONFIG_INVALID')
       expect(r.error.retryable).toBe(false)
     }
   })

@@ -1313,6 +1313,9 @@ export async function tickManagedWorkflow(
     managedExecutionLeaseSeconds(worker.maxRunMs),
   )
   if (claim === null) return ok(null)
+  const formatWorkflowError = (error: { readonly kind: string; readonly detail: string }): string =>
+    `${error.kind}: ${error.detail}`
+
   const finish = async (
     status: ManagedWorkflowStatus,
     action: ManagedWorkflowTickResult['action'],
@@ -1360,7 +1363,7 @@ export async function tickManagedWorkflow(
     readRoutePackage(c, claim.workflow.package_digest),
   )
   if (!loaded.ok) {
-    return finish('PAUSED', 'protocol_error', loaded.error.detail)
+    return finish('PAUSED', 'protocol_error', formatWorkflowError(loaded.error))
   }
   const routePackage = loaded.value.package
   if (claim.workflow.current_graph_version === 0) {
@@ -1372,14 +1375,14 @@ export async function tickManagedWorkflow(
       )
     }
     const source = await workflowSource(claim.workflow)
-    if (!source.ok) return finish('PAUSED', 'workspace_error', source.error.detail)
+    if (!source.ok) return finish('PAUSED', 'workspace_error', formatWorkflowError(source.error))
     const isMirror = (claim.workflow.baseline_source ?? 'local') === 'remote_mirror'
     const id8 = claim.workflow.id.slice(0, 8)
     const planPath = isMirror
       ? join(claim.workflow.worktree_root, `.plan-${id8}`)
       : source.value.path
     if (isMirror && dirname(planPath) !== claim.workflow.worktree_root) {
-      return finish('PAUSED', 'workspace_error', '规划临时工作区路径非法')
+      return finish('PAUSED', 'workspace_error', 'WORKSPACE_ERROR: 规划临时工作区路径非法')
     }
     try {
       if (isMirror) {
@@ -1396,13 +1399,13 @@ export async function tickManagedWorkflow(
           return finish(
             'PAUSED',
             'workspace_error',
-            errorFrom(error, 'WORKSPACE_ERROR', '无法创建规划临时工作区').detail,
+            formatWorkflowError(errorFrom(error, 'WORKSPACE_ERROR', '无法创建规划临时工作区')),
           )
         }
       }
       const context = await buildPlanContext(claim.workflow, routePackage, planPath)
       if (context.total_tokens > 60000)
-        return finish('PAUSED', 'context_budget', 'context budget exceeded')
+        return finish('PAUSED', 'context_budget', 'CONTEXT_BUDGET_EXCEEDED: context budget exceeded')
       const planned = await worker.plan({
         attempt_id: claim.token,
         workflow_id: claim.workflow.id,
@@ -1414,7 +1417,7 @@ export async function tickManagedWorkflow(
         package: routePackage,
       })
       if (!planned.ok) {
-        return finish('PAUSED', 'plan_failed', `${planned.error.kind}: ${planned.error.detail}`)
+        return finish('PAUSED', 'plan_failed', formatWorkflowError(planned.error))
       }
       const validated = validateRoutePlan(
         planned.value.output,
@@ -1422,7 +1425,7 @@ export async function tickManagedWorkflow(
         claim.workflow.scope_paths,
       )
       if (!validated.ok) {
-        return finish('PAUSED', 'plan_rejected', validated.error.detail)
+        return finish('PAUSED', 'plan_rejected', formatWorkflowError(validated.error))
       }
       const committed = await commitPlanWithClaim(
         claim,
@@ -1447,11 +1450,11 @@ export async function tickManagedWorkflow(
   )) {
     const synced = await syncNodeFromTicket(claim, node.id)
     if (!synced.ok && synced.error.kind === 'CONFLICT') return synced
-    if (!synced.ok) return finish('PAUSED', 'protocol_error', synced.error.detail)
+    if (!synced.ok) return finish('PAUSED', 'protocol_error', formatWorkflowError(synced.error))
   }
   const materialized = await materializeOneNode(claim, routePackage)
   if (!materialized.ok) {
-    return finish('PAUSED', 'materialize_failed', materialized.error.detail)
+    return finish('PAUSED', 'materialize_failed', formatWorkflowError(materialized.error))
   }
   if (materialized.value !== null) {
     return finish('READY', 'materialized', null, {
@@ -1471,7 +1474,7 @@ export async function tickManagedWorkflow(
     )
     if (!guarded.ok) return guarded
     const ticked = guarded.value
-    if (!ticked.ok) return finish('PAUSED', 'ticketed', ticked.error.detail)
+    if (!ticked.ok) return finish('PAUSED', 'ticketed', formatWorkflowError(ticked.error))
     const summary = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
     if (!summary.ok) return summary
     return finish(summary.value.status, 'ticketed', summary.value.lastError, {

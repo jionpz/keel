@@ -132,7 +132,7 @@ export function parseProfile(raw: string | undefined): Result<string | undefined
   if (trimmed === '') {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         'KEEL_MODEL_PROFILE 为空。省略它表示不做 profile 路由；空白值不会静默当作省略。',
       ),
     )
@@ -140,7 +140,7 @@ export function parseProfile(raw: string | undefined): Result<string | undefined
   if (!PROFILE_NAME_PATTERN.test(trimmed)) {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `KEEL_MODEL_PROFILE=${trimmed} 非法：只接受字母、数字、点、下划线和短横线，` +
           '且必须以字母或数字开头。',
       ),
@@ -161,7 +161,7 @@ export function parseAllowlist(raw: string | undefined): Result<readonly string[
   if (emptyAt >= 0) {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `KEEL_MODEL_ALLOWLIST 必须是逗号分隔的非空模型 id，第 ${emptyAt + 1} 项为空。` +
           '空项不会静默忽略。',
       ),
@@ -181,7 +181,7 @@ export function loadModelProfilesFile(path: string): Result<ModelProfilesConfig>
   } catch (error) {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `无法读取 KEEL_MODEL_PROFILES_FILE=${path}：` +
           `${error instanceof Error ? error.message : String(error)}`,
       ),
@@ -194,7 +194,7 @@ export function loadModelProfilesFile(path: string): Result<ModelProfilesConfig>
   } catch (error) {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `KEEL_MODEL_PROFILES_FILE=${path} 不是合法 JSON：` +
           `${error instanceof Error ? error.message : String(error)}`,
       ),
@@ -259,7 +259,7 @@ export function loadModelRoutingSettings(
   if (file === undefined || file === '') {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `KEEL_MODEL_PROFILE=${profile.value} 需要 KEEL_MODEL_PROFILES_FILE 指向部署方的 profile JSON。`,
       ),
     )
@@ -271,7 +271,7 @@ export function loadModelRoutingSettings(
     const available = Object.keys(config.value.profiles).sort().join(', ')
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `KEEL_MODEL_PROFILE=${profile.value} 在 ${file} 中不存在；` +
           `可用 profile：${available === '' ? '（空）' : available}。`,
       ),
@@ -349,14 +349,14 @@ export function resolveElevatedReviewRoute(input: {
 
   if (!PROFILE_NAME_PATTERN.test(input.profile)) {
     return err(
-      makeError('CAPABILITY_UNSUPPORTED', `elevated_review_profile=${input.profile} 格式非法`),
+      makeError('CONFIG_INVALID', `elevated_review_profile=${input.profile} 格式非法`),
     )
   }
   const definition = input.routing.profiles?.profiles[input.profile]
   if (definition === undefined) {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `加审模型配置 ${input.profile} 未在 KEEL_MODEL_PROFILES_FILE 中定义`,
       ),
     )
@@ -365,7 +365,7 @@ export function resolveElevatedReviewRoute(input: {
   if (table === undefined) {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `加审模型配置 ${input.profile} 缺少 harness=${harness.value} 的路由表`,
       ),
     )
@@ -645,7 +645,7 @@ function profileTable(
   if (table === undefined) {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `profile=${profile} 没有配置 harness=${harness}` +
           `${stage === undefined ? '' : `（stage=${stage}）`}。` +
           '选中 profile 时必须为该 harness 显式提供 stages/roles，不能静默当作未配置。',
@@ -694,7 +694,7 @@ function checkAllowlist(
   }
   return err(
     makeError(
-      'CAPABILITY_UNSUPPORTED',
+      'CONFIG_INVALID',
       `模型 ${model}${routeLabel(stage, role)} 不在 KEEL_MODEL_ALLOWLIST 内：` +
         `${allowlist.join(', ')}。不允许静默回退到清单内其它模型。`,
     ),
@@ -722,7 +722,7 @@ function normalizeOverride(raw: string | undefined): Result<string | undefined> 
   if (trimmed === '') {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         '模型覆盖为空。空白值不会静默回退到 profile 或 harness 缺省，拒绝。',
       ),
     )
@@ -794,7 +794,7 @@ function isModelRole(raw: string): raw is ModelRole {
 }
 
 function invalid<T>(detail: string): Result<T> {
-  return err(makeError('CAPABILITY_UNSUPPORTED', detail))
+  return err(makeError('CONFIG_INVALID', detail))
 }
 
 export type { RoleId, Stage }

@@ -2056,18 +2056,29 @@ function lastDecisionFromHandoff(handoff: unknown): ManagedActionIntent['decisio
   }
 }
 
+function sanitizeErrorDetail(raw: string, limit = 1500): string {
+  const redacted = raw
+    .replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgres://***')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}/gi, '$1***')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,})\b/g, '***')
+    .trim()
+  if (redacted.length <= limit) return redacted
+  return `${redacted.slice(0, limit - 20)}…[truncated]`
+}
+
 async function pauseTicketWithError(
   claim: ManagedTicketClaim,
   code: string,
   detail: string,
 ): Promise<Result<ManagedTicketTickResult>> {
+  const safeDetail = sanitizeErrorDetail(detail)
   const persisted = await withManagedTicketClaim(claim, async (c) => {
     await c.query(
       `UPDATE managed_ticket_task SET status='PAUSED',last_error=$2,
          lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
-      [claim.task.id, `${code}: ${detail}`],
+      [claim.task.id, `${code}: ${safeDetail}`],
     )
-    await ticketEvent(c, claim.task.id, 'ManagedTicketPaused', { code, detail })
+    await ticketEvent(c, claim.task.id, 'ManagedTicketPaused', { code, detail: safeDetail })
   })
   if (!persisted.ok) return persisted
   return ok({ taskId: claim.task.id, status: 'PAUSED', stage: claim.task.current_stage })
@@ -2088,7 +2099,9 @@ async function failStage(
   },
 ): Promise<Result<ManagedTicketTickResult>> {
   const status = pause ? 'PAUSED' : 'READY'
-  const lastError = detail === undefined ? errorKind : `${errorKind}: ${detail}`
+  const cleanDetail = detail === undefined ? undefined : sanitizeErrorDetail(detail)
+  const safeDetail = cleanDetail === undefined || cleanDetail === '' ? undefined : cleanDetail
+  const lastError = safeDetail === undefined ? errorKind : `${errorKind}: ${safeDetail}`
   const persisted = await withManagedTicketClaim(claim, async (c) => {
     await c.query(
       `UPDATE managed_ticket_stage SET status='FAILED',error=$2,usage=$3::jsonb,ended_at=now(),
@@ -2116,7 +2129,7 @@ async function failStage(
       stageId,
       stage: claim.task.current_stage,
       error: errorKind,
-      ...(detail === undefined ? {} : { detail }),
+      ...(safeDetail === undefined ? {} : { detail: safeDetail }),
       ...(recoveryEvidence === undefined
         ? {}
         : { recovery: recoveryEvidence.evidence.recovery.selection }),
@@ -2469,7 +2482,7 @@ async function failVerifyRunner(
     error.kind,
     usage,
     selection.action !== 'retry_stage',
-    undefined,
+    error.detail,
     {
       evidence: { ...evidence, recovery: { binding, failure, selection } },
     },
@@ -3093,7 +3106,7 @@ export async function tickManagedTicket(
     } else {
       outcome = await stageWorker.run(stageInput)
     }
-  } catch {
+  } catch (error) {
     if (stage === 'verify')
       return failVerifyRunner(
         claim,
@@ -3104,7 +3117,14 @@ export async function tickManagedTicket(
         verifyHistory,
         independentEvidence,
       )
-    return failStage(claim, stageId, 'HARNESS_UNAVAILABLE', ZERO_USAGE, false)
+    return failStage(
+      claim,
+      stageId,
+      'HARNESS_UNAVAILABLE',
+      ZERO_USAGE,
+      false,
+      error instanceof Error ? error.message : String(error),
+    )
   } finally {
     clearInterval(controlTimer)
     progressClosed = true
@@ -3123,14 +3143,14 @@ export async function tickManagedTicket(
     const pause = !['HARNESS_UNAVAILABLE', 'PROTOCOL_ERROR', 'RUN_TIMEOUT'].includes(
       outcome.error.kind,
     )
-    return failStage(claim, stageId, outcome.error.kind, outcome.usage, pause)
+    return failStage(claim, stageId, outcome.error.kind, outcome.usage, pause, outcome.error.detail)
   }
   let stageUsage = outcome.value.usage
   const parsed = validateTicketStageResult(outcome.value.output)
   if (!parsed.ok)
     return stage === 'verify'
       ? failVerifyRunner(claim, stageId, parsed.error, stageUsage, binding, verifyHistory)
-      : failStage(claim, stageId, 'SCHEMA_VIOLATION', stageUsage, true)
+      : failStage(claim, stageId, 'SCHEMA_VIOLATION', stageUsage, true, parsed.error.detail)
   const result: typeof parsed.value = {
     ...parsed.value,
     ...(parsed.value.checks === undefined
@@ -3152,17 +3172,25 @@ export async function tickManagedTicket(
           binding,
           verifyHistory,
         )
-      : failStage(claim, stageId, 'PROTOCOL_ERROR', stageUsage, true)
+      : failStage(
+          claim,
+          stageId,
+          'PROTOCOL_ERROR',
+          stageUsage,
+          true,
+          `阶段输出声明 stage=${result.stage}，与当前阶段 ${stage} 不一致`,
+        )
 
   const after = await inspectTicketWorktree(claim.task.worktree_path)
-  if (!after.ok) return failStage(claim, stageId, after.error.kind, stageUsage, true)
+  if (!after.ok)
+    return failStage(claim, stageId, after.error.kind, stageUsage, true, after.error.detail)
   const changedDiff = await diffDigest(
     claim.task.worktree_path,
     claim.task.baseline_commit,
     after.value.head,
   )
   if (stage === 'land' && repoBinding === null) {
-    return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
+    return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true, '缺少仓库绑定配置，无法完成 land')
   }
   const failedVerifyChecks =
     stage === 'verify'
@@ -3230,15 +3258,26 @@ export async function tickManagedTicket(
     )
   })
   if (!captured.ok) return captured
-  if (!after.value.clean) return failStage(claim, stageId, 'WORKTREE_DIRTY', stageUsage, true)
-  if (!changedDiff.ok) return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
+  if (!after.value.clean)
+    return failStage(claim, stageId, 'WORKTREE_DIRTY', stageUsage, true, '阶段结束后 worktree 仍有未提交改动')
+  if (!changedDiff.ok)
+    return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true, changedDiff.error.detail)
 
   // execute 经恢复决定确认原提交、交回 verify 重跑：这个提交已有一条 execute 证据。
   let reconfirmedCommit = false
   let verifyReworkDelta = 0
   if (stage === 'execute') {
     if (result.status !== 'completed' || result.commit === undefined)
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        result.status !== 'completed'
+          ? `execute 结束状态为 ${result.status}，未达到 completed`
+          : 'execute 输出缺少 commit 字段',
+      )
     const resolvedCommit = await resolveCommit(claim.task.worktree_path, result.commit)
     const confirmedRecovery =
       recovery?.worktreeState === 'committed' &&
@@ -3250,8 +3289,17 @@ export async function tickManagedTicket(
       resolvedCommit !== after.value.head ||
       (resolvedCommit === inputCommit && !confirmedRecovery && !reverify) ||
       !(await isAncestor(claim.task.worktree_path, inputCommit, resolvedCommit))
-    )
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+    ) {
+      const reason =
+        resolvedCommit === null
+          ? `execute 输出 commit ${result.commit} 在工作区中无法解析`
+          : resolvedCommit !== after.value.head
+            ? `execute 输出 commit ${resolvedCommit} 与工作区 HEAD ${after.value.head} 不一致`
+            : resolvedCommit === inputCommit
+              ? `execute 未产生新提交，HEAD 仍停留在输入提交 ${inputCommit}`
+              : `execute 输出 commit ${resolvedCommit} 不是输入提交 ${inputCommit} 的后代`
+      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true, reason)
+    }
     reconfirmedCommit = resolvedCommit === inputCommit && reverify
     if (verifyFailure !== null) {
       const deferred = objectRecord(verifyFailure.evidence)?.code_rework_deferred === true
@@ -3261,7 +3309,8 @@ export async function tickManagedTicket(
           verifyFailure.input_commit,
           resolvedCommit,
         )
-        if (!repair.ok) return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
+        if (!repair.ok)
+        return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true, repair.error.detail)
         if (repair.value.length === 0)
           return failStage(
             claim,
@@ -3282,7 +3331,8 @@ export async function tickManagedTicket(
         pendingCiRework.head_sha,
         resolvedCommit,
       )
-      if (!ciRepair.ok) return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
+      if (!ciRepair.ok)
+        return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true, ciRepair.error.detail)
       if (ciRepair.value.length === 0)
         return failStage(
           claim,
@@ -3299,7 +3349,8 @@ export async function tickManagedTicket(
         pendingPrRework.head_sha,
         resolvedCommit,
       )
-      if (!prRepair.ok) return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
+      if (!prRepair.ok)
+        return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true, prRepair.error.detail)
       if (prRepair.value.length === 0)
         return failStage(
           claim,
@@ -3316,11 +3367,23 @@ export async function tickManagedTicket(
         claim.task.baseline_commit,
         after.value.head,
       )
-      if (!changed.ok) return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
+      if (!changed.ok)
+        return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true, changed.error.detail)
       const outside = changed.value.filter(
         (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
       )
-      if (outside.length > 0) return failStage(claim, stageId, 'SCOPE_VIOLATION', stageUsage, true)
+      if (outside.length > 0) {
+        const preview = outside.slice(0, 10).join(', ')
+        const suffix = outside.length > 10 ? ` 等共 ${outside.length} 个文件` : ''
+        return failStage(
+          claim,
+          stageId,
+          'SCOPE_VIOLATION',
+          stageUsage,
+          true,
+          `改动超出 scope_paths（${workflowNode.scope_paths.join(', ')}）：${preview}${suffix}`,
+        )
+      }
     }
     if (Object.keys(repoCommitPolicy).length > 0 && !reconfirmedCommit) {
       const commits = await listCommitsInRange(
@@ -3400,7 +3463,16 @@ export async function tickManagedTicket(
       result.status !== 'completed' ||
       ((projectResults === null || verifyWithWorker) && (result.checks?.length ?? 0) === 0)
     )
-      return failStage(claim, stageId, 'VERIFICATION_EVIDENCE_MISSING', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'VERIFICATION_EVIDENCE_MISSING',
+        stageUsage,
+        true,
+        result.status !== 'completed'
+          ? `verify 结束状态为 ${result.status}，未达到 completed`
+          : 'verify 输出缺少有效的 checks 证据',
+      )
     const verifiedHead =
       result.worktree_head === undefined
         ? null
@@ -3411,7 +3483,18 @@ export async function tickManagedTicket(
       ? result.worktree_head === undefined || verifiedHead === after.value.head
       : verifiedHead === after.value.head
     if (!bound || after.value.head !== inputCommit || after.value.branch !== worktree.value.branch)
-      return failStage(claim, stageId, 'STALE_EVIDENCE', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STALE_EVIDENCE',
+        stageUsage,
+        true,
+        !bound
+          ? `verify 自报 worktree_head（${result.worktree_head ?? '缺失'}）与工作区 HEAD（${after.value.head}）不一致`
+          : after.value.head !== inputCommit
+            ? `verify 期间工作区 HEAD（${after.value.head}）偏离输入提交（${inputCommit}）`
+            : `verify 期间分支（${after.value.branch}）偏离绑定分支（${worktree.value.branch}）`,
+      )
     if (reverifySource !== undefined) {
       const originalFailures = failedChecks(reverifySource.result)
       const commands = new Set([
@@ -3436,7 +3519,14 @@ export async function tickManagedTicket(
     }
     if (verificationFailed) {
       if (!hasExecuteEvidence(previous, claim, binding, after.value.branch, changedDiff.value))
-        return failStage(claim, stageId, 'VERIFICATION_EVIDENCE_MISSING', stageUsage, true)
+        return failStage(
+          claim,
+          stageId,
+          'VERIFICATION_EVIDENCE_MISSING',
+          stageUsage,
+          true,
+          'verify 失败返工前缺少与当前提交绑定的有效 execute 证据',
+        )
       const failure = verifyCheckFailure(stageId, failedVerifyChecks)
       const selection = selectRecovery({
         stage,
@@ -3498,7 +3588,14 @@ export async function tickManagedTicket(
       )
     }
     if (verifyTwice && new Set(independentReports.map((report) => report.context_id)).size !== 2)
-      return failStage(claim, stageId, 'VERIFICATION_EVIDENCE_MISSING', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'VERIFICATION_EVIDENCE_MISSING',
+        stageUsage,
+        true,
+        '双次独立 verify 未产出两份不同 context_id 的报告',
+      )
   }
   let finalResult = result
   let elevatedGate: Record<string, unknown> | null = null
@@ -3510,24 +3607,66 @@ export async function tickManagedTicket(
   } | null = null
   if (stage === 'review') {
     if (result.review === undefined)
-      return failStage(claim, stageId, 'REVIEW_EVIDENCE_MISSING', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'REVIEW_EVIDENCE_MISSING',
+        stageUsage,
+        true,
+        'review 输出缺少 review 结构化字段',
+      )
     const reviewedCommit = await resolveCommit(
       claim.task.worktree_path,
       result.review.reviewed_commit,
     )
     if (reviewedCommit !== after.value.head)
-      return failStage(claim, stageId, 'STALE_EVIDENCE', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STALE_EVIDENCE',
+        stageUsage,
+        true,
+        `review 审阅提交（${result.review.reviewed_commit}）与工作区 HEAD（${after.value.head}）不一致`,
+      )
     if (result.review.diff_digest !== changedDiff.value)
-      return failStage(claim, stageId, 'STALE_EVIDENCE', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STALE_EVIDENCE',
+        stageUsage,
+        true,
+        'review 的 diff_digest 与当前提交不一致',
+      )
     const open = result.review.findings.filter((finding) => finding.disposition === 'open')
     if (result.status === 'rework') {
       if (open.length === 0)
-        return failStage(claim, stageId, 'REVIEW_EVIDENCE_MISSING', stageUsage, true)
+        return failStage(
+          claim,
+          stageId,
+          'REVIEW_EVIDENCE_MISSING',
+          stageUsage,
+          true,
+          'review 返回 rework 但缺少 open finding',
+        )
     } else if (result.status === 'completed') {
       if (open.length > 0)
-        return failStage(claim, stageId, 'REVIEW_FINDINGS_OPEN', stageUsage, true)
+        return failStage(
+          claim,
+          stageId,
+          'REVIEW_FINDINGS_OPEN',
+          stageUsage,
+          true,
+          `review 返回 completed 但仍有 ${open.length} 条 open finding`,
+        )
       if (after.value.head !== inputCommit)
-        return failStage(claim, stageId, 'STALE_EVIDENCE', stageUsage, true)
+        return failStage(
+          claim,
+          stageId,
+          'STALE_EVIDENCE',
+          stageUsage,
+          true,
+          `review 期间工作区 HEAD（${after.value.head}）偏离输入提交（${inputCommit}）`,
+        )
 
       const changedForGovernance = await changedFiles(
         claim.task.worktree_path,
@@ -3690,29 +3829,89 @@ export async function tickManagedTicket(
         }
       }
     } else {
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        `review 结束状态为 ${result.status}，未达到 completed 或 rework`,
+      )
     }
   }
   if (stage === 'land') {
     if (finalResult.status !== 'completed' || finalResult.land === undefined)
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        finalResult.status !== 'completed'
+          ? `land 结束状态为 ${finalResult.status}，未达到 completed`
+          : 'land 输出缺少 land 结构化字段',
+      )
     const landedCommit = await resolveCommit(claim.task.worktree_path, finalResult.land.commit)
     if (landedCommit !== after.value.head || after.value.head !== inputCommit)
-      return failStage(claim, stageId, 'STALE_EVIDENCE', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STALE_EVIDENCE',
+        stageUsage,
+        true,
+        `land 提交（${finalResult.land.commit}）与工作区 HEAD（${after.value.head}）或输入提交（${inputCommit}）不一致`,
+      )
     if (finalResult.land.branch !== after.value.branch)
-      return failStage(claim, stageId, 'STALE_EVIDENCE', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STALE_EVIDENCE',
+        stageUsage,
+        true,
+        `land 分支（${finalResult.land.branch}）与当前工作区分支（${after.value.branch}）不一致`,
+      )
     if (!finalResult.land.branch.startsWith('ai/'))
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        `land 分支 ${finalResult.land.branch} 必须以 ai/ 开头`,
+      )
     if (repoBinding === null || finalResult.land.branch === repoBinding.default_branch)
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        repoBinding === null
+          ? '缺少仓库绑定配置，无法校验 land 分支'
+          : `land 分支不能是仓库默认分支 ${repoBinding.default_branch}`,
+      )
     if (finalResult.land.action_intent.remote !== 'origin')
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        `land action_intent.remote 必须为 origin，实际为 ${finalResult.land.action_intent.remote}`,
+      )
   }
 
   const nextStage = ticketStageAt(ticketStageIndex(stage) + 1)
   const rework = finalResult.status === 'rework'
   if ((rework || verifyReworkDelta > 0) && claim.task.rework_count >= MANAGED_TICKET_REWORK_LIMIT)
-    return failStage(claim, stageId, 'REWORK_LIMIT', stageUsage, true)
+    return failStage(
+      claim,
+      stageId,
+      'REWORK_LIMIT',
+      stageUsage,
+      true,
+      `返工次数已达上限（${claim.task.rework_count}/${MANAGED_TICKET_REWORK_LIMIT}）`,
+    )
   const reviewOutput = finalResult.review
   const finalEvidence: Record<string, unknown> =
     stage === 'review' && finalResult.status === 'completed' && reviewOutput !== undefined
@@ -3941,8 +4140,15 @@ export async function tickManagedTicket(
     if (!persisted.ok) return persisted
     const status = persisted.value
     return ok({ taskId: claim.task.id, status, stage })
-  } catch {
-    return failStage(claim, stageId, 'PERSISTENCE_ERROR', stageUsage, true)
+  } catch (error) {
+    return failStage(
+      claim,
+      stageId,
+      'PERSISTENCE_ERROR',
+      stageUsage,
+      true,
+      error instanceof Error ? error.message : String(error),
+    )
   }
 }
 

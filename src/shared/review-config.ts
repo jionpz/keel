@@ -46,7 +46,7 @@ export function parseReviewReworkConfig(
       if (login === '' || !GITHUB_LOGIN.test(login)) {
         return err(
           makeError(
-            'CAPABILITY_UNSUPPORTED',
+            'CONFIG_INVALID',
             `${REVIEW_TRUSTED_REVIEWERS_ENV} 包含无效的 GitHub 用户名「${part.trim()}」`,
           ),
         )
@@ -62,7 +62,7 @@ export function parseReviewReworkConfig(
   if (rawSecret !== undefined && rawSecret.length > 0 && rawSecret.trim() === '') {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `${REVIEW_HMAC_SECRET_ENV} 不能只包含空白字符；留空或不设置表示不启用签名校验`,
       ),
     )
@@ -76,7 +76,7 @@ export function parseReviewReworkConfig(
     if (!/^\d+$/.test(trimmed)) {
       return err(
         makeError(
-          'CAPABILITY_UNSUPPORTED',
+          'CONFIG_INVALID',
           `${REVIEW_MAX_ROUNDS_ENV}=${rawMax} 非法：只接受非负整数（默认 ${DEFAULT_REVIEW_MAX_ROUNDS}）`,
         ),
       )
@@ -84,7 +84,7 @@ export function parseReviewReworkConfig(
     maxRounds = Number(trimmed)
     if (!Number.isSafeInteger(maxRounds)) {
       return err(
-        makeError('CAPABILITY_UNSUPPORTED', `${REVIEW_MAX_ROUNDS_ENV}=${rawMax} 超出安全整数范围`),
+        makeError('CONFIG_INVALID', `${REVIEW_MAX_ROUNDS_ENV}=${rawMax} 超出安全整数范围`),
       )
     }
   }

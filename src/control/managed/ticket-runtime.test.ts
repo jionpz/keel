@@ -2081,7 +2081,7 @@ describe('managed ticket runtime', () => {
     })
     expect(await getManagedTicket(taskId)).toMatchObject({
       ok: true,
-      value: { rework_count: 0, last_error: 'HARNESS_UNAVAILABLE' },
+      value: { rework_count: 0, last_error: expect.stringMatching(/^HARNESS_UNAVAILABLE: /) },
     })
     const stages = await listManagedTicketStages(taskId)
     expect(stages.slice(1).map((stage) => stage.evidence)).toMatchObject([
@@ -2201,7 +2201,7 @@ describe('managed ticket runtime', () => {
           rework_count: 0,
           last_error: emptyCommit
             ? 'STAGE_GATE_FAILED: verify 返工提交没有改动'
-            : 'STAGE_GATE_FAILED',
+            : expect.stringMatching(/^STAGE_GATE_FAILED: /),
         },
       })
       const repeated = vi.fn(async () => success('execute'))
@@ -2240,7 +2240,11 @@ describe('managed ticket runtime', () => {
     })
     expect(await getManagedTicket(taskId)).toMatchObject({
       ok: true,
-      value: { current_stage: 'verify', rework_count: 0, last_error: 'STALE_EVIDENCE' },
+      value: {
+        current_stage: 'verify',
+        rework_count: 0,
+        last_error: expect.stringMatching(/^STALE_EVIDENCE: /),
+      },
     })
     expect((await listManagedTicketStages(taskId)).at(-1)).toMatchObject({
       stage: 'verify',
@@ -2655,7 +2659,11 @@ describe('managed ticket runtime', () => {
     })
     expect(await getManagedTicket(taskId)).toMatchObject({
       ok: true,
-      value: { status: 'PAUSED', current_stage: 'review', last_error: 'REWORK_LIMIT' },
+      value: {
+        status: 'PAUSED',
+        current_stage: 'review',
+        last_error: expect.stringMatching(/^REWORK_LIMIT: /),
+      },
     })
     expect((await listManagedTicketStages(taskId)).at(-1)).toMatchObject({
       stage: 'review',
@@ -4007,5 +4015,49 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     expect(
       (review?.evidence as Record<string, unknown> | undefined)?.elevated_review_gate,
     ).toBeUndefined()
+  })
+
+  it('阶段失败时将完整 detail 持久化到 last_error 与 ManagedTicketStageFailed 事件并脱敏凭据', async () => {
+    const { taskId } = await seed()
+    const worker: ManagedTicketWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async () => ({
+        ok: false as const,
+        error: makeError(
+          'CONFIG_INVALID',
+          'KEEL_MODEL_PROFILES_FILE=/tmp/p.json 缺少 claude 路由表 postgres://user:secret@db/keel Bearer sk-abc123456789012',
+        ),
+        usage: ZERO_USAGE,
+      }),
+    }
+    const tick = await tickManagedTicket(worker, taskId)
+    expect(tick).toMatchObject({ ok: true, value: { status: 'PAUSED', stage: 'execute' } })
+
+    const task = await getManagedTicket(taskId)
+    expect(task.ok).toBe(true)
+    if (!task.ok) return
+    expect(task.value.last_error).toContain('CONFIG_INVALID:')
+    expect(task.value.last_error).toContain('KEEL_MODEL_PROFILES_FILE=/tmp/p.json')
+    expect(task.value.last_error).toContain('postgres://***')
+    expect(task.value.last_error).not.toContain('secret')
+    expect(task.value.last_error).not.toContain('sk-abc123456789012')
+
+    const failedEvents = await asRole('keel_control', (c) =>
+      c.query<{ payload: Record<string, unknown> }>(
+        `SELECT payload FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedTicketStageFailed'`,
+        [taskId],
+      ),
+    )
+    expect(failedEvents.rows).toHaveLength(1)
+    expect(failedEvents.rows[0]?.payload).toMatchObject({
+      error: 'CONFIG_INVALID',
+      status: 'PAUSED',
+      stage: 'execute',
+    })
+    expect(String(failedEvents.rows[0]?.payload.detail)).toContain(
+      'KEEL_MODEL_PROFILES_FILE=/tmp/p.json',
+    )
+    expect(String(failedEvents.rows[0]?.payload.detail)).not.toContain('secret')
   })
 })

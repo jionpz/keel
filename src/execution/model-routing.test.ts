@@ -81,12 +81,12 @@ describe('parseProfile · KEEL_MODEL_PROFILE', () => {
     expect(parseProfile('Team_A.v2')).toEqual({ ok: true, value: 'Team_A.v2' })
   })
 
-  it('非法 / 空白 → CAPABILITY_UNSUPPORTED，点名变量', () => {
+  it('非法 / 空白 → CONFIG_INVALID，点名变量', () => {
     for (const raw of ['', '   ', 'team/a', '-team', '企业']) {
       const r = parseProfile(raw)
       expect(r.ok, `${JSON.stringify(raw)} 应被拒绝`).toBe(false)
       if (r.ok) continue
-      expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+      expect(r.error.kind).toBe('CONFIG_INVALID')
       expect(r.error.retryable).toBe(false)
       expect(r.error.detail).toContain('KEEL_MODEL_PROFILE')
     }
@@ -108,7 +108,7 @@ describe('parseAllowlist · KEEL_MODEL_ALLOWLIST', () => {
       const r = parseAllowlist(raw)
       expect(r.ok, `${JSON.stringify(raw)} 应被拒绝`).toBe(false)
       if (r.ok) continue
-      expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+      expect(r.error.kind).toBe('CONFIG_INVALID')
       expect(r.error.detail).toContain('KEEL_MODEL_ALLOWLIST')
     }
   })
@@ -172,7 +172,7 @@ describe('parseModelProfilesDocument · 部署方配置结构', () => {
       const r = parseModelProfilesDocument(raw)
       expect(r.ok, JSON.stringify(raw)).toBe(false)
       if (r.ok) continue
-      expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+      expect(r.error.kind).toBe('CONFIG_INVALID')
     }
   })
 
@@ -211,7 +211,7 @@ describe('parseModelProfilesDocument · 部署方配置结构', () => {
       const r = parseModelProfilesDocument({ profiles: { p: { omp: table } } })
       expect(r.ok, JSON.stringify(table)).toBe(false)
       if (r.ok) continue
-      expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+      expect(r.error.kind).toBe('CONFIG_INVALID')
       expect(r.error.detail).toContain('timeout_s')
       expect(r.error.detail).toContain(TIMEOUT_STAGES.join(' | '))
     }
@@ -247,7 +247,7 @@ describe('loadModelRoutingSettings · 环境变量', () => {
     const r = loadModelRoutingSettings({ KEEL_MODEL_PROFILE: 'team-a' })
     expect(r.ok).toBe(false)
     if (r.ok) return
-    expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+    expect(r.error.kind).toBe('CONFIG_INVALID')
     expect(r.error.detail).toContain('KEEL_MODEL_PROFILES_FILE')
   })
 
@@ -296,7 +296,7 @@ describe('loadModelRoutingSettings · 环境变量', () => {
     }
   })
 
-  it('坏 JSON → CAPABILITY_UNSUPPORTED，消息点名文件', () => {
+  it('坏 JSON → CONFIG_INVALID，消息点名文件', () => {
     const dir = mkdtempSync(join(tmpdir(), 'keel-model-profiles-'))
     tempDirs.push(dir)
     const file = join(dir, 'bad.json')
@@ -305,6 +305,7 @@ describe('loadModelRoutingSettings · 环境变量', () => {
     const r = loadModelProfilesFile(file)
     expect(r.ok).toBe(false)
     if (r.ok) return
+    expect(r.error.kind).toBe('CONFIG_INVALID')
     expect(r.error.detail).toContain(file)
   })
 })
@@ -402,7 +403,7 @@ describe('resolveModelRoute · override > role > stage > 不传', () => {
     })
     expect(r.ok).toBe(false)
     if (r.ok) return
-    expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+    expect(r.error.kind).toBe('CONFIG_INVALID')
     expect(r.error.detail).toContain('harness=claude')
   })
 
@@ -504,7 +505,7 @@ describe('resolveModelRoute · override > role > stage > 不传', () => {
     })
     expect(r.ok).toBe(false)
     if (r.ok) return
-    expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+    expect(r.error.kind).toBe('CONFIG_INVALID')
   })
 })
 

@@ -160,7 +160,7 @@ function resolveDefaultBranch(raw: string | number | boolean | undefined): Resul
   if (typeof raw !== 'string' && typeof raw !== 'number') {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         '--default-branch 需要一个非空分支名（只写标志等同于空白，不会静默回退 main）。',
       ),
     )
@@ -168,7 +168,7 @@ function resolveDefaultBranch(raw: string | number | boolean | undefined): Resul
   const trimmed = String(raw).trim()
   if (trimmed === '') {
     return err(
-      makeError('CAPABILITY_UNSUPPORTED', '--default-branch 不能为空白（不会静默回退 main）。'),
+      makeError('CONFIG_INVALID', '--default-branch 不能为空白（不会静默回退 main）。'),
     )
   }
   return ok(trimmed)

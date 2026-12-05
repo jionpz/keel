@@ -1048,7 +1048,10 @@ describe('managed workflow runtime', () => {
       },
     }
 
-    for (const reason of ['ticket_id 重复：215', `external_issue 重复：${externalIssue}`]) {
+    for (const reason of [
+      'SCHEMA_VIOLATION: ticket_id 重复：215',
+      `SCHEMA_VIOLATION: external_issue 重复：${externalIssue}`,
+    ]) {
       expect(await tickManagedWorkflow(worker, seeded.workflowId)).toMatchObject({
         ok: true,
         value: { status: 'PAUSED', action: 'plan_rejected', error: reason },
@@ -1093,7 +1096,7 @@ describe('managed workflow runtime', () => {
       },
     }
     for (const [action, error] of [
-      ['plan_rejected', 'route S 需要 1..1 个 ticket，实际 2'],
+      ['plan_rejected', 'SCHEMA_VIOLATION: route S 需要 1..1 个 ticket，实际 2'],
       ['plan_failed', 'CAPABILITY_UNSUPPORTED: offline'],
     ]) {
       expect(await tickManagedWorkflow(worker, seeded.workflowId)).toMatchObject({
@@ -2054,7 +2057,8 @@ describe('managed workflow runtime', () => {
         node.ticket_task_id,
       ]),
     )
-    expect(ticket.rows[0]?.last_error).toBe('SCOPE_VIOLATION')
+    expect(ticket.rows[0]?.last_error).toContain('SCOPE_VIOLATION:')
+    expect(ticket.rows[0]?.last_error).toContain('README.md')
   })
 })
 
@@ -2331,5 +2335,51 @@ describe('managed ingress remote mirror baseline', () => {
         c.query("UPDATE managed_workflow SET baseline_source='local' WHERE id=$1", [created.value]),
       ),
     ).rejects.toThrow('managed workflow baseline source is immutable')
+  })
+
+  it('ticket 阶段失败携带 CONFIG_INVALID detail 透传到 ManagedWorkflowStatusChanged 与 issue_delivery 回写', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'pr_ready',
+      externalIssue: 'acme/repo#286',
+    })
+    // 启用 repo writeback，验证回写携带完整 detail
+    await asOwner(async (c) => {
+      await c.query(`UPDATE repo SET issue_writeback='comment', remote_url='https://github.com/acme/repo.git' WHERE id=$1`, [
+        seeded.repoId,
+      ])
+    })
+
+    const worker: ManagedWorkflowWorker = {
+      ...happyWorker(),
+      run: async () => ({
+        ok: false as const,
+        error: makeError('CONFIG_INVALID', 'KEEL_MODEL_PROFILES_FILE 缺少 claude 路由表'),
+        usage: ZERO_USAGE,
+      }),
+    }
+    const materialize = await tickManagedWorkflow(worker, seeded.workflowId)
+    expect(materialize).toMatchObject({ ok: true, value: { status: 'READY', action: 'materialized' } })
+
+    const failedTick = await tickManagedWorkflow(worker, seeded.workflowId)
+    expect(failedTick).toMatchObject({
+      ok: true,
+      value: {
+        status: 'PAUSED',
+        action: 'ticketed',
+      },
+    })
+    if (!failedTick.ok || failedTick.value === null) return
+    expect(failedTick.value.error).toContain('CONFIG_INVALID')
+    expect(failedTick.value.error).toContain('KEEL_MODEL_PROFILES_FILE 缺少 claude 路由表')
+
+    const deliveries = await asRole('keel_control', (c) =>
+      c.query<{ body: string; event_name: string }>(
+        `SELECT body, event_name FROM issue_delivery WHERE managed_workflow_id=$1 ORDER BY id DESC LIMIT 1`,
+        [seeded.workflowId],
+      ),
+    )
+    expect(deliveries.rows[0]?.event_name).toBe('paused')
+    expect(deliveries.rows[0]?.body).toContain('CONFIG_INVALID')
+    expect(deliveries.rows[0]?.body).toContain('KEEL_MODEL_PROFILES_FILE 缺少 claude 路由表')
   })
 })
