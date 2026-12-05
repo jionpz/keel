@@ -8,6 +8,10 @@ export function isRelativeScopePath(value: string): boolean {
   return value.split('/').every((part) => part !== '' && part !== '.' && part !== '..')
 }
 
+export function stripScopePathTrailingSlashes(value: string): string {
+  return value.replace(/\/+$/, '')
+}
+
 /** 校验并去重 1..50 项 scope 路径，去除尾部斜杠。 */
 export function normalizedScopePaths(paths: readonly string[]): Result<readonly string[]> {
   if (paths.length === 0 || paths.length > 50)
@@ -15,7 +19,7 @@ export function normalizedScopePaths(paths: readonly string[]): Result<readonly 
   const seen = new Set<string>()
   const out: string[] = []
   for (const raw of paths) {
-    const normalized = raw.replace(/\/+$/, '')
+    const normalized = stripScopePathTrailingSlashes(raw)
     if (!isRelativeScopePath(normalized))
       return err(makeError('SCHEMA_VIOLATION', `非法 scope path：${raw}`))
     if (!seen.has(normalized)) {

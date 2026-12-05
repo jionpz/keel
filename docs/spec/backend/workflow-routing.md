@@ -52,6 +52,10 @@ ticket id、标题、阶段模板与 provider 均来自 route 包；节点额外
 - ticket 引用的 provider profile 不在固定 tool policy 中；
 - issue 已被 `legacy-v01` 或另一个 managed 所有者占用。
 
+自动规划与手动提交共用校验逻辑。Keel 在检查路径格式和 workflow 范围前去掉
+ticket 目录 scope 的尾部斜杠，并合并同一路径的重复写法。全仓通配符仍须写为 `*`。
+计划正文、摘要和节点 scope 均使用规范化后的路径。
+
 通过校验的计划写入 `managed_workflow_graph`，计划正文与摘要不可变；
 图版本递增。只有节点尚未物化、尚未执行时才能显式 `replan`，旧版本标记
 `SUPERSEDED`，已绑定任务不跟随新图。
