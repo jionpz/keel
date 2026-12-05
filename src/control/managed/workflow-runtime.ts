@@ -1587,6 +1587,23 @@ export async function getManagedWorkflowProjection(
   })
 }
 
+function isMaterializablePendingNode(
+  nodes: readonly ManagedWorkflowNode[],
+  node: ManagedWorkflowNode,
+): boolean {
+  return node.status === 'PENDING' && node.ticket_task_id === null && depsDone(nodes, node)
+}
+
+function isRecoverableMaterializePause(workflow: ManagedWorkflow): boolean {
+  return (
+    workflow.status === 'PAUSED' &&
+    workflow.last_error !== null &&
+    workflow.last_error.trim() !== '' &&
+    !workflow.last_error.startsWith('PAUSED_BY_USER') &&
+    !workflow.last_error.startsWith('MANUALLY_PAUSED')
+  )
+}
+
 export async function retryManagedWorkflow(
   workflowId: string,
   nodeKey?: string,
@@ -1637,11 +1654,25 @@ export async function retryManagedWorkflow(
         return err(makeError('CONFLICT', `workflow 当前是 ${workflow.status}，无需整体重试`))
       }
       const nodes = await listWorkflowNodesInTx(c, workflow.id, workflow.current_graph_version)
-      const candidates =
+      const failedCandidates =
         nodeKey === undefined
           ? nodes.filter((node) => node.status === 'FAILED')
           : nodes.filter((node) => node.node_key === nodeKey)
-      if (candidates.length === 0)
+      const pendingToMaterialize: ManagedWorkflowNode[] = []
+      const candidates =
+        nodeKey === undefined &&
+        failedCandidates.length === 0 &&
+        isRecoverableMaterializePause(workflow)
+          ? []
+          : failedCandidates
+      if (nodeKey === undefined && failedCandidates.length === 0) {
+        if (isRecoverableMaterializePause(workflow)) {
+          pendingToMaterialize.push(
+            ...nodes.filter((node) => isMaterializablePendingNode(nodes, node)),
+          )
+        }
+      }
+      if (candidates.length === 0 && pendingToMaterialize.length === 0)
         return err(
           makeError(
             'CONFLICT',
@@ -1658,7 +1689,16 @@ export async function retryManagedWorkflow(
         let blockReason: string | null = null
         let foundTicket: ManagedTicketTask | undefined
         let archiveOnly = false
-        if (node.status !== 'FAILED') {
+        if (node.status === 'PENDING' && node.ticket_task_id === null) {
+          if (!isRecoverableMaterializePause(workflow)) {
+            blockReason = 'workflow 未因建票失败暂停，无法重试未物化节点'
+          } else if (!depsDone(nodes, node)) {
+            blockReason = `节点 ${node.node_key} 的前置依赖尚未全部归档`
+          } else {
+            pendingToMaterialize.push(node)
+            continue
+          }
+        } else if (node.status !== 'FAILED') {
           blockReason = `节点 ${node.node_key} 当前是 ${node.status}`
         } else if (node.ticket_task_id === null) {
           blockReason = `节点 ${node.node_key} 尚未物化 ticket task`
@@ -1694,11 +1734,20 @@ export async function retryManagedWorkflow(
           prepared.push({ node, ticket: foundTicket, archiveOnly })
         }
       }
-      if (prepared.length === 0) {
+      if (prepared.length === 0 && pendingToMaterialize.length === 0) {
         return err(makeError('CONFLICT', firstBlockedReason ?? '没有可重试的 FAILED 节点'))
       }
       const retried: string[] = []
       const retryNowIso = new Date().toISOString()
+      for (const node of pendingToMaterialize) {
+        await workflowEvent(c, workflow.id, 'ManagedWorkflowNodeRetryRequested', {
+          nodeId: node.id,
+          nodeKey: node.node_key,
+          ticketTaskId: null,
+          reason: 'retry_materialize',
+        })
+        retried.push(node.node_key)
+      }
       for (const { node, ticket, archiveOnly } of prepared) {
         if (!archiveOnly && ticket.status === 'PAUSED') {
           const assessment = await assessTicketResumeWorktree(c, ticket)
