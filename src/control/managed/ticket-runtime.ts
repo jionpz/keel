@@ -72,6 +72,7 @@ import {
   evaluateMergeGovernance,
   type RepoElevatedReviewPolicy,
 } from '../../shared/redline-policy.js'
+import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import {
   commitFieldsFromHeader,
   PULL_REQUEST_BODY_MAX_LENGTH,
@@ -142,6 +143,7 @@ import {
   findReusableWorkflowEvidence,
   insertWorkflowEvidence,
   invalidateNodeEvidence,
+  workflowEvent,
 } from './workflow-store.js'
 
 export interface ManagedTicketStageWorker {
@@ -1185,7 +1187,9 @@ async function buildTicketContext(
       : {
           node_key: workflowNodeRow.node_key,
           ticket_id: workflowNodeRow.ticket_id,
-          scope_paths: workflowNodeRow.scope_paths,
+          scope_paths: [
+            ...(await effectiveNodeScopePathsInTx(c, claim.task.id, workflowNodeRow.scope_paths)),
+          ],
           acceptance: workflowNodeRow.acceptance,
           depends_on: workflowNodeRow.depends_on,
         }
@@ -1486,6 +1490,7 @@ export interface WorkflowNodeReference {
   readonly route_size: JstackTicketPackage['route']['size']
   readonly ticket_id: string
   readonly scope_paths: readonly string[]
+  readonly workflow_scope_paths: readonly string[]
   readonly acceptance: readonly string[]
   readonly external_issue: string | null
 }
@@ -1508,6 +1513,32 @@ interface ExecuteRecovery extends DecisionRecoveryBinding {
 
 const STAGE_PREFLIGHT_CLEAN_DETAIL = 'ticket worktree 在阶段开始前必须干净'
 
+async function effectiveNodeScopePathsInTx(
+  c: PoolClient,
+  taskId: string,
+  baseScopePaths: readonly string[],
+): Promise<readonly string[]> {
+  const expanded = await c.query<{ payload: Record<string, unknown> | null }>(
+    `SELECT payload FROM managed_ticket_event
+     WHERE task_id=$1 AND type='ManagedTicketScopeExpanded'
+     ORDER BY seq ASC`,
+    [taskId],
+  )
+  const merged = [...baseScopePaths]
+  const seen = new Set(baseScopePaths)
+  for (const row of expanded.rows) {
+    const added = row.payload?.addedPaths
+    if (!Array.isArray(added)) continue
+    for (const entry of added) {
+      if (typeof entry === 'string' && entry.length > 0 && !seen.has(entry)) {
+        seen.add(entry)
+        merged.push(entry)
+      }
+    }
+  }
+  return merged
+}
+
 async function workflowNodeForTicketInTx(
   c: PoolClient,
   taskId: string,
@@ -1515,6 +1546,7 @@ async function workflowNodeForTicketInTx(
   const row = await c.query<WorkflowNodeReference>(
     `SELECT n.id,n.workflow_id,n.graph_version,n.ticket_id,n.scope_paths,n.acceptance,
        g.plan->>'route_size' AS route_size,
+       w.scope_paths AS workflow_scope_paths,
        COALESCE(w.external_issue,n.external_issue) AS external_issue
      FROM managed_workflow_node n
      JOIN managed_workflow w ON w.id=n.workflow_id
@@ -1522,7 +1554,12 @@ async function workflowNodeForTicketInTx(
      WHERE n.ticket_task_id=$1 LIMIT 1`,
     [taskId],
   )
-  return row.rows[0] ?? null
+  const found = row.rows[0]
+  if (found === undefined) return null
+  return {
+    ...found,
+    scope_paths: await effectiveNodeScopePathsInTx(c, taskId, found.scope_paths),
+  }
 }
 
 async function workflowNodeForTicket(taskId: string): Promise<WorkflowNodeReference | null> {
@@ -1539,6 +1576,132 @@ function workflowNodeBinding(node: WorkflowNodeReference): string {
 
 function scopeAllows(scope: string, path: string): boolean {
   return scope === '*' || path === scope || path.startsWith(`${scope}/`)
+}
+
+const SUPPORTING_DIR_RE = /(?:^|\/)(?:test|tests|__tests__|__mocks__|spec|specs|docs|doc)\//
+const SUPPORTING_FILE_RE = /\.(?:test|spec)\.[^/]+$|\.md$/
+const SUPPORTING_CONFIG_RE =
+  /(?:^|\/)(?:package\.json|tsconfig(?:\.[^/]+)?\.json|vitest\.config\.[^/]+|vite\.config\.[^/]+|biome\.jsonc?|eslint\.config\.[^/]+|\.eslintrc[^/]*)$/
+
+function isSupportingOnlyPath(path: string): boolean {
+  return (
+    SUPPORTING_DIR_RE.test(path) || SUPPORTING_FILE_RE.test(path) || SUPPORTING_CONFIG_RE.test(path)
+  )
+}
+
+function suggestScopeExpansions(outside: readonly string[]): readonly string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const path of outside) {
+    const slash = path.indexOf('/')
+    const candidate = slash === -1 ? path : path.slice(0, path.lastIndexOf('/'))
+    if (candidate !== '' && !seen.has(candidate)) {
+      seen.add(candidate)
+      out.push(candidate)
+      if (out.length >= 5) break
+    }
+  }
+  return out
+}
+
+function formatScopeViolationDetail(input: {
+  readonly context: string
+  readonly taskId: string
+  readonly allowedScopes: readonly string[]
+  readonly workflowScopes: readonly string[]
+  readonly outside: readonly string[]
+  readonly suggestAdoptCommit?: boolean
+}): string {
+  const preview = input.outside.slice(0, 10).join(', ')
+  const suffix = input.outside.length > 10 ? ` 等共 ${input.outside.length} 个文件` : ''
+  const allowedList = input.allowedScopes.join(', ')
+  const allWithinWorkflow = input.outside.every((path) =>
+    input.workflowScopes.some((wfScope) => scopeAllows(wfScope, path)),
+  )
+  if (!allWithinWorkflow) {
+    return (
+      `SCOPE_VIOLATION: ${input.context}超出允许白名单=[${allowedList}]` +
+      ` 及 workflow 外层 scope_paths=[${input.workflowScopes.join(', ')}]；` +
+      `越界文件=[${preview}${suffix}]。不能通过 ticket 扩圈放行，` +
+      `请使用 \`keel managed ticket-resume ${input.taskId} --reset-worktree\` 备份现场并重置`
+    )
+  }
+  const supportingOnly = input.outside.every((path) => isSupportingOnlyPath(path))
+  const classification = supportingOnly
+    ? '仅含测试/文档/配置支撑面（可人工确认扩圈，无需作废本轮现场）'
+    : '含代码支撑面（确认属于正当工作面后可扩圈恢复）'
+  const suggested = suggestScopeExpansions(input.outside).join(',')
+  const expandCmd =
+    `keel managed ticket-resume ${input.taskId} --expand-scope ${suggested}` +
+    (input.suggestAdoptCommit === true ? ' --adopt-commit' : '')
+  return (
+    `SCOPE_VIOLATION: ${input.context}超出允许白名单=[${allowedList}]；` +
+    `越界文件=[${preview}${suffix}]；级别=${classification}；` +
+    `可执行 \`${expandCmd}\` 放行后继续，或执行 \`keel managed ticket-resume ${input.taskId} --reset-worktree\` 备份重置`
+  )
+}
+
+export async function expandManagedTicketScopeInTx(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  rawPaths: readonly string[],
+  controlGeneration: number,
+): Promise<
+  Result<{
+    readonly previousScopePaths: readonly string[]
+    readonly addedPaths: readonly string[]
+    readonly nextScopePaths: readonly string[]
+  }>
+> {
+  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  if (workflowNode === null) {
+    return err(makeError('CONFLICT', '只有绑定到 workflow 节点的 ticket 支持 --expand-scope'))
+  }
+  const normalized = normalizedScopePaths(rawPaths)
+  if (!normalized.ok) return normalized
+  if (normalized.value.includes('*')) {
+    return err(
+      makeError('SCHEMA_VIOLATION', '--expand-scope 不允许通配符 *，请指定具体目录或文件前缀'),
+    )
+  }
+  const outsideWorkflow = normalized.value.filter(
+    (path) => !workflowNode.workflow_scope_paths.some((wfScope) => scopeAllows(wfScope, path)),
+  )
+  if (outsideWorkflow.length > 0) {
+    return err(
+      makeError(
+        'STAGE_GATE_FAILED',
+        `SCOPE_VIOLATION: 扩圈路径 [${outsideWorkflow.join(', ')}] 超出 workflow 外层 scope_paths（${workflowNode.workflow_scope_paths.join(', ')}）`,
+      ),
+    )
+  }
+  const addedPaths = normalized.value.filter(
+    (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
+  )
+  const nextScopePaths = [...workflowNode.scope_paths, ...addedPaths]
+  if (addedPaths.length > 0) {
+    await ticketEvent(c, task.id, 'ManagedTicketScopeExpanded', {
+      nodeId: workflowNode.id,
+      workflowId: workflowNode.workflow_id,
+      addedPaths,
+      previousScopePaths: workflowNode.scope_paths,
+      nextScopePaths,
+      controlGeneration,
+    })
+    await workflowEvent(c, workflowNode.workflow_id, 'ManagedWorkflowNodeScopeExpanded', {
+      nodeId: workflowNode.id,
+      ticketTaskId: task.id,
+      addedPaths,
+      previousScopePaths: workflowNode.scope_paths,
+      nextScopePaths,
+      controlGeneration,
+    })
+  }
+  return ok({
+    previousScopePaths: workflowNode.scope_paths,
+    addedPaths,
+    nextScopePaths,
+  })
 }
 
 function eventPayload(value: unknown): Record<string, unknown> {
@@ -1665,7 +1828,9 @@ async function interruptedExecuteRecovery(
         makeError('WORKSPACE_ERROR', `${errorLabel} 后出现无关的决策覆盖，不能确认恢复授权`),
       )
     }
-    if (event.type === 'ManagedTicketPaused') continue
+    if (event.type === 'ManagedTicketPaused' || event.type === 'ManagedTicketScopeExpanded') {
+      continue
+    }
     return err(
       makeError('WORKSPACE_ERROR', `${errorLabel} 后出现 ${event.type}，不能确认是紧接的中断恢复`),
     )
@@ -1693,7 +1858,14 @@ async function interruptedExecuteRecovery(
     return err(
       makeError(
         'WORKSPACE_ERROR',
-        `SCOPE_VIOLATION: ${errorLabel} 后保留的 WIP 超出 scope_paths：${outside.slice(0, 10).join(', ')}`,
+        formatScopeViolationDetail({
+          context: `${errorLabel} 后保留的 WIP`,
+          taskId: task.id,
+          allowedScopes: workflowNode.scope_paths,
+          workflowScopes: workflowNode.workflow_scope_paths,
+          outside,
+          suggestAdoptCommit: false,
+        }),
       ),
     )
   return ok({
@@ -3446,15 +3618,20 @@ export async function tickManagedTicket(
         (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
       )
       if (outside.length > 0) {
-        const preview = outside.slice(0, 10).join(', ')
-        const suffix = outside.length > 10 ? ` 等共 ${outside.length} 个文件` : ''
         return failStage(
           claim,
           stageId,
           'SCOPE_VIOLATION',
           stageUsage,
           true,
-          `改动超出 scope_paths（${workflowNode.scope_paths.join(', ')}）：${preview}${suffix}`,
+          formatScopeViolationDetail({
+            context: 'execute 阶段改动',
+            taskId: claim.task.id,
+            allowedScopes: workflowNode.scope_paths,
+            workflowScopes: workflowNode.workflow_scope_paths,
+            outside,
+            suggestAdoptCommit: true,
+          }),
         )
       }
     }
@@ -4408,7 +4585,14 @@ export async function adoptManagedTicketCommitInTx(
       return err(
         makeError(
           'STAGE_GATE_FAILED',
-          `SCOPE_VIOLATION: 成品 commit 超出 scope_paths（${workflowNode.scope_paths.join(', ')}）：${outside.slice(0, 10).join(', ')}`,
+          formatScopeViolationDetail({
+            context: '成品 commit',
+            taskId: task.id,
+            allowedScopes: workflowNode.scope_paths,
+            workflowScopes: workflowNode.workflow_scope_paths,
+            outside,
+            suggestAdoptCommit: true,
+          }),
         ),
       )
     }

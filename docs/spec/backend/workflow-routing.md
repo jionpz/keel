@@ -56,7 +56,7 @@ ticket id、标题、阶段模板与 provider 均来自 route 包；节点额外
 图版本递增。只有节点尚未物化、尚未执行时才能显式 `replan`，旧版本标记
 `SUPERSEDED`，已绑定任务不跟随新图。
 
-规划上下文会补充 Keel 的 ticket 身份规则。拆分同一个来源 issue 时，每个节点使用稳定且唯一的 `ticket_id`，例如 `215-1`、`215-2`。来源 issue 归工作流持有，节点的 `external_issue` 可引用已明确指定的独立子 issue，每个引用最多出现一次。`workflow-retry` 重新规划时，如果上一次结果是 `plan_rejected`，上下文会携带该次校验诊断，最多 2000 字符。
+规划上下文会补充 Keel 的 ticket 身份规则与 `plan_scope_guidance` 口径：拆分同一个来源 issue 时，每个节点使用稳定且唯一的 `ticket_id`，例如 `215-1`、`215-2`。来源 issue 归工作流持有，节点的 `external_issue` 可引用已明确指定的独立子 issue，每个引用最多出现一次。同时引导 planner 在 `facts.scope_paths` 边界内把实现任务必然触碰的伴生测试目录/文件、共享 patterns/components/mocks、规格文档与模块配置文件一并纳入 `scope_paths`（跨多目录时优先写目录前缀），避免执行超时或提交阶段误报越界。`workflow-retry` 重新规划时，如果上一次结果是 `plan_rejected`，上下文会携带该次校验诊断，最多 2000 字符。
 
 ## 3. 节点与调度
 
@@ -82,6 +82,8 @@ PENDING → READY → RUNNING → WAITING_HUMAN / WAITING_GATEWAY
 3. 单步模式（`workflow-tick` / `workflow-worker`）仍在无未物化节点时推进一个 `READY` 节点的一个阶段；完整状态与优先级见 [managed 状态机](../../managed-state-machine.md)。
 
 当工作流以 `remote_mirror` 从 bare mirror 克隆规划临时工作区或物化节点独立副本时，控制面经 `GitWorkspace.withManagedMirrorLock` 在同仓 per-repo 文件锁内执行克隆，避免与 `prepareManagedBaseline` 对同一 bare mirror 的 `git fetch` / `update-ref` 并发竞态。
+
+`claimManagedWorkflow` 区分执行尝试与纯协调/同步认领：规划后对 `READY` 工作流的图调度以及来自 `WAITING_HUMAN` / `WAITING_GATEWAY` / `PAUSED` 的状态同步认领不消耗 `managed_workflow.attempts` 预算，且无协调工作或仅剩运行中 ticket 时直接跳过，避免多 worker 场景下空转烧穿预算。当 `attempts >= max_attempts` 时：若仍有 ticket 处于 `RUNNING` / `MERGING` / `CHECKING` / `PR_OPENED` / `WAITING_GATEWAY`，仅释放过期租约并记录 `ManagedWorkflowBudgetDeferred` 等待在途票落地；若已有未归档节点到达 `PR_READY` / `MERGED` / `DONE`，允许完成同步与归档；仅当无在途或已成功待归档节点时才触发 `ManagedWorkflowBudgetExhausted`（存在已 `ARCHIVED` 节点时暂停为 `PAUSED`，否则终止为 `FAILED`），并在 `last_error` 与事件中附带 `ATTEMPT_LIMIT` 与最近认领时间线诊断。通过 `workflow-retry` 重试因预算触顶而 `PAUSED` 的工作流时，会保留历史 `attempts` 并自动按 `attempts + 5` 扩容 `max_attempts`。
 
 独立节点只等待自己的依赖闭包。一个节点进入 `WAITING_HUMAN` 不会阻塞无依赖关系的
 根节点；依赖它的节点仍保持 `PENDING`。

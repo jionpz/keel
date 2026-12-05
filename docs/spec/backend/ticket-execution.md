@@ -334,6 +334,7 @@ permit 和旧决定都因代次或权限校验失败而无法继续，同时按 
 - 若工作区领先 `expectedInput` 留下干净成品提交但缺少合法恢复点，默认模式拒绝恢复并明确指引 `--adopt-commit` 或 `--reset-worktree`；
 - 存在未提交 WIP、祖先漂移或越界/策略失败残留时，默认模式拒绝并指引使用 `--reset-worktree`（不丢弃现场：先通过临时 index 将含 untracked 在内的 WIP 拍快照提交到可恢复引用 `refs/keel/backups/<task8>-<slug>`，记入 `ManagedTicketWorktreeCleaned`，再 `reset --hard` + `clean -fd` 回到绑定输入后置为 `READY`）；
 - `ticket-resume <task-uuid> --adopt-commit` 只对停在 `execute` 阶段的 ticket 生效，严格复核工作区隔离、干净状态、后代关系、`scope_paths` 与 `commit_policy` 后，写入合法的 `execute` 阶段与 `workflow` 证据并直接推进至 `READY / verify`（`execute` 提交列表基线也会回溯到恢复前原输入 `previousInputCommit`，避免遗漏早期提交的策略检查）。
+- `SCOPE_VIOLATION` 诊断与受审计扩圈（`--expand-scope`）：无论是 `RUN_TIMEOUT` / `owner lease expired` 后的 WIP 检查、`execute` 完成门禁还是 `--adopt-commit`，`SCOPE_VIOLATION` 都会同步给出完整的节点 `允许白名单`、越界文件清单、分级判断（`仅含测试/文档/配置支撑面` vs `含代码支撑面` vs `超出 workflow 外层 scope_paths`）与可直接复制的恢复命令。若越界文件路径全都在父 `workflow.scope_paths` 内且不包含通配符 `*`，运维可用 `ticket-resume <task-uuid> --expand-scope <path[,path...]> [--adopt-commit]` 发起事务级扩圈：不篡改不可变的 `managed_workflow_node.scope_paths` 列，而是写入 `ManagedTicketScopeExpanded` 与 `ManagedWorkflowNodeScopeExpanded` 审计事件（若后续校验失败则通过 `SAVEPOINT` 原子回滚，零副作用），在保留现场的同时放行续跑或直接推进至 `verify`。
 当通过 `workflow-retry` 重试已暂停的 `FAILED` 节点且命中 `adoptable_commit` 或 `drifted` 现场时，控制面会自动执行同样的快照备份至 `refs/keel/backups/...` 并重置 worktree 回到绑定输入。已经 `EXECUTING` 的动作即使随后成功结算，任务仍保持 `PAUSED`/`CANCELLED`，只在 handoff 记录
 `external_action_completed` 与 PR 事实，等待人工决定回查或补偿。`ticket-override`
 用于在任务继续前改写决定：先阻断未执行动作，再创建 `revision + 1` 的
@@ -351,7 +352,7 @@ pnpm keel managed ticket-answer <request-uuid> --revision 1 --option option-2
 pnpm keel managed ticket-override <request-uuid> --revision 1 --option option-2 --reason '...'
 pnpm keel managed ticket-pause <task-uuid> --reason '...'
 pnpm keel managed ticket-cancel <task-uuid> --reason '...'
-pnpm keel managed ticket-resume <task-uuid> [--adopt-commit | --reset-worktree]
+pnpm keel managed ticket-resume <task-uuid> [--adopt-commit | --reset-worktree] [--expand-scope <path[,path...]>]
 pnpm keel managed ticket-tianwen <request-uuid> --revision 1 --harness pi --model <id>
 pnpm keel managed policy-list --project <repo-uuid>
 pnpm keel managed policy-publish <policy.json> --owner <owner> --confirm

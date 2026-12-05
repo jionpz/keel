@@ -166,8 +166,21 @@ export async function claimManagedWorkflow(
            AND (
              candidate.status = 'ROUTING'
              OR (candidate.status = 'READY' AND (
-               NOT $3::boolean
-               OR candidate.current_graph_version = 0
+               candidate.current_graph_version = 0
+               OR (
+                 NOT $3::boolean
+                 AND (
+                   $1::uuid IS NOT NULL
+                   OR EXISTS (
+                     SELECT 1 FROM managed_workflow_node n
+                     JOIN managed_ticket_task t ON t.id=n.ticket_task_id
+                     WHERE n.workflow_id=candidate.id
+                       AND n.graph_version=candidate.current_graph_version
+                       AND n.status='READY'
+                       AND t.status='READY'
+                   )
+                 )
+               )
                OR EXISTS (
                  SELECT 1 FROM managed_workflow_node n
                  WHERE n.workflow_id=candidate.id
@@ -249,29 +262,164 @@ export async function claimManagedWorkflow(
     const workflow = candidates.rows[0]
     if (workflow === undefined) return null
     const resumed = ['WAITING_HUMAN', 'WAITING_GATEWAY', 'PAUSED'].includes(workflow.status)
+    // 规划后的 READY 编排协调/节点同步与恢复认领不计入工作流执行尝试预算，防止多 worker 高频空转烧穿预算。
+    const isCoordinationClaim =
+      resumed || (workflow.status === 'READY' && workflow.current_graph_version > 0)
     if (workflow.status === 'RUNNING') {
       await workflowEvent(c, workflow.id, 'ManagedWorkflowLeaseExpired', {
         token: workflow.lease_token,
       })
     }
-    if (!resumed && workflow.attempts >= workflow.max_attempts) {
-      await c.query(
-        `UPDATE managed_workflow SET status='FAILED',last_error='managed workflow attempt budget exhausted',
-           lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE id=$1`,
-        [workflow.id, now],
+    let allowSucceededBypass = false
+    if (!isCoordinationClaim && workflow.attempts >= workflow.max_attempts) {
+      const nodeTickets =
+        workflow.current_graph_version > 0
+          ? (
+              await c.query<{
+                node_key: string
+                node_status: string
+                ticket_id: string | null
+                ticket_status: string | null
+              }>(
+                `SELECT n.node_key, n.status AS node_status, t.id::text AS ticket_id, t.status AS ticket_status
+                 FROM managed_workflow_node n
+                 LEFT JOIN managed_ticket_task t ON t.id = n.ticket_task_id
+                 WHERE n.workflow_id = $1 AND n.graph_version = $2`,
+                [workflow.id, workflow.current_graph_version],
+              )
+            ).rows
+          : []
+      const inFlight = nodeTickets.filter(
+        (entry) =>
+          !['ARCHIVED', 'CANCELLED'].includes(entry.node_status) &&
+          entry.ticket_status !== null &&
+          ['RUNNING', 'MERGING', 'CHECKING', 'PR_OPENED', 'WAITING_GATEWAY'].includes(
+            entry.ticket_status,
+          ),
       )
-      await workflowEvent(c, workflow.id, 'ManagedWorkflowBudgetExhausted', {})
-      await enqueueManagedWorkflowWriteback(c, {
-        workflowId: workflow.id,
-        event: 'failed',
-        state: 'FAILED',
-        now,
-        reason: 'managed workflow attempt budget exhausted',
-      })
-      return null
+      if (inFlight.length > 0) {
+        const deferStatus: ManagedWorkflowStatus = inFlight.some(
+          (entry) => entry.ticket_status === 'RUNNING',
+        )
+          ? 'READY'
+          : 'WAITING_GATEWAY'
+        if (workflow.status === 'RUNNING') {
+          await c.query(
+            `UPDATE managed_workflow
+             SET status=$3,lease_token=NULL,lease_until=NULL,updated_at=$2
+             WHERE id=$1`,
+            [workflow.id, now, deferStatus],
+          )
+        }
+        await workflowEvent(c, workflow.id, 'ManagedWorkflowBudgetDeferred', {
+          attempts: workflow.attempts,
+          maxAttempts: workflow.max_attempts,
+          activeTickets: inFlight.map((entry) => ({
+            nodeKey: entry.node_key,
+            ticketId: entry.ticket_id,
+            status: entry.ticket_status,
+          })),
+        })
+        return null
+      }
+      const succeeded = nodeTickets.filter(
+        (entry) =>
+          !['ARCHIVED', 'CANCELLED'].includes(entry.node_status) &&
+          (entry.node_status === 'PR_READY' ||
+            (entry.ticket_status !== null &&
+              ['PR_READY', 'MERGED', 'DONE'].includes(entry.ticket_status))),
+      )
+      if (succeeded.length > 0) {
+        allowSucceededBypass = true
+      } else {
+        const recentRows = (
+          await c.query<{
+            type: string
+            payload: Record<string, unknown> | null
+            occurred_at: string | Date
+          }>(
+            `SELECT type, payload, occurred_at
+             FROM managed_workflow_event
+             WHERE workflow_id=$1
+               AND type IN ('ManagedWorkflowAttemptStarted','ManagedWorkflowStatusChanged','ManagedWorkflowLeaseExpired','ManagedWorkflowResumed')
+             ORDER BY seq DESC
+             LIMIT 10`,
+            [workflow.id],
+          )
+        ).rows
+        const recentClaims = recentRows.map((entry) => {
+          const payload = entry.payload ?? {}
+          const ts =
+            entry.occurred_at instanceof Date
+              ? entry.occurred_at.toISOString()
+              : String(entry.occurred_at)
+          const from = typeof payload.from === 'string' ? payload.from : undefined
+          const to = typeof payload.to === 'string' ? payload.to : undefined
+          const action = typeof payload.action === 'string' ? payload.action : undefined
+          const error = typeof payload.error === 'string' ? payload.error : undefined
+          return {
+            at: ts,
+            type: entry.type,
+            ...(from === undefined ? {} : { from }),
+            ...(to === undefined ? {} : { to }),
+            ...(action === undefined ? {} : { action }),
+            ...(error === undefined ? {} : { error: error.slice(0, 120) }),
+          }
+        })
+        const recentSummary = recentClaims
+          .slice(0, 5)
+          .map((item) => {
+            const transition =
+              item.from !== undefined && item.to !== undefined
+                ? `${item.from}->${item.to}`
+                : item.type
+            const actionPart = item.action === undefined ? '' : `(${item.action})`
+            const errPart = item.error === undefined ? '' : `[${item.error}]`
+            return `${item.at} ${transition}${actionPart}${errPart}`
+          })
+          .join('; ')
+        const hasArchivedProgress = nodeTickets.some((entry) => entry.node_status === 'ARCHIVED')
+        const exhaustedStatus: ManagedWorkflowStatus = hasArchivedProgress ? 'PAUSED' : 'FAILED'
+        const reason =
+          `ATTEMPT_LIMIT: managed workflow attempt budget exhausted (${workflow.attempts}/${workflow.max_attempts})` +
+          (recentSummary === '' ? '' : `; recent: ${recentSummary}`)
+        await c.query(
+          `UPDATE managed_workflow SET status=$3,last_error=$4,
+             lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE id=$1`,
+          [workflow.id, now, exhaustedStatus, reason],
+        )
+        await workflowEvent(c, workflow.id, 'ManagedWorkflowBudgetExhausted', {
+          attempts: workflow.attempts,
+          maxAttempts: workflow.max_attempts,
+          outcome: exhaustedStatus,
+          recentClaims,
+        })
+        await enqueueManagedWorkflowWriteback(
+          c,
+          exhaustedStatus === 'PAUSED'
+            ? {
+                workflowId: workflow.id,
+                event: 'paused',
+                state: 'PAUSED',
+                action: 'budget_exhausted',
+                attempt: workflow.attempts,
+                now,
+                reason,
+              }
+            : {
+                workflowId: workflow.id,
+                event: 'failed',
+                state: 'FAILED',
+                now,
+                reason,
+              },
+        )
+        return null
+      }
     }
     const token = randomUUID()
-    const attempt = resumed ? workflow.attempts : workflow.attempts + 1
+    const attempt =
+      isCoordinationClaim || allowSucceededBypass ? workflow.attempts : workflow.attempts + 1
     await c.query(
       `UPDATE managed_workflow SET status='RUNNING',lease_token=$2,
          lease_until=clock_timestamp() + $5 * interval '1 second',
@@ -282,7 +430,12 @@ export async function claimManagedWorkflow(
       c,
       workflow.id,
       resumed ? 'ManagedWorkflowResumed' : 'ManagedWorkflowAttemptStarted',
-      { attempt, token, from: workflow.status },
+      {
+        attempt,
+        token,
+        from: workflow.status,
+        ...(isCoordinationClaim || allowSucceededBypass ? { coordinationOnly: true } : {}),
+      },
     )
     return {
       workflow: { ...workflow, status: 'RUNNING', lease_token: token, attempts: attempt },

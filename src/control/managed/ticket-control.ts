@@ -3,7 +3,11 @@ import type { ManagedTicketStageName, ManagedTicketTask } from '../../contracts/
 import { asRole } from '../../fact/db.js'
 import { blockPendingActionsInTx, type ManagedActionControlBoundary } from './action-control.js'
 import { ticketHasBoundCheckTarget } from './check-store.js'
-import { adoptManagedTicketCommitInTx, assessTicketResumeWorktree } from './ticket-runtime.js'
+import {
+  adoptManagedTicketCommitInTx,
+  assessTicketResumeWorktree,
+  expandManagedTicketScopeInTx,
+} from './ticket-runtime.js'
 import { ticketEvent } from './ticket-store.js'
 import { snapshotAndResetWorktree } from './ticket-workspace.js'
 
@@ -16,12 +20,14 @@ export interface ManagedTicketControlResult extends ManagedActionControlBoundary
   readonly stage?: ManagedTicketStageName
   readonly adoptedCommit?: string
   readonly worktreeBackupRef?: string
+  readonly expandedScopePaths?: readonly string[]
 }
 
 export type ResumeManagedTicketMode = 'default' | 'adopt-commit' | 'reset-worktree'
 
 export interface ResumeManagedTicketOptions {
   readonly mode?: ResumeManagedTicketMode
+  readonly expandScope?: readonly string[]
 }
 
 function timestamp(value: string): number | null {
@@ -146,10 +152,29 @@ export async function resumeManagedTicket(
       )
 
     const generation = Number(row.control_generation) + 1
+    let expandedScopePaths: readonly string[] | undefined
+    let hasExpandSavepoint = false
+    const failWithRollback = async <T>(result: Result<T>): Promise<Result<T>> => {
+      if (hasExpandSavepoint) {
+        await c.query('ROLLBACK TO SAVEPOINT keel_before_expand_scope')
+      }
+      return result
+    }
+
+    if (options.expandScope !== undefined) {
+      if (options.expandScope.length === 0) {
+        return err(makeError('SCHEMA_VIOLATION', '--expand-scope 至少需要指定一个相对路径'))
+      }
+      await c.query('SAVEPOINT keel_before_expand_scope')
+      hasExpandSavepoint = true
+      const expanded = await expandManagedTicketScopeInTx(c, row, options.expandScope, generation)
+      if (!expanded.ok) return failWithRollback(expanded)
+      expandedScopePaths = expanded.value.nextScopePaths
+    }
 
     if (mode === 'adopt-commit') {
       const adopted = await adoptManagedTicketCommitInTx(c, row, now)
-      if (!adopted.ok) return adopted
+      if (!adopted.ok) return failWithRollback(adopted)
       await c.query(
         `UPDATE managed_ticket_task
          SET status='READY',current_stage='verify',attempts=GREATEST(attempts,$4),
@@ -163,12 +188,14 @@ export async function resumeManagedTicket(
         mode,
         adoptedCommit: adopted.value.commit,
         nextStage: 'verify',
+        ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
       })
       return ok({
         taskId,
         status: 'READY',
         stage: 'verify',
         adoptedCommit: adopted.value.commit,
+        ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
         controlGeneration: generation,
         blockedOutboxIds: [],
         executingOutboxIds: [],
@@ -178,7 +205,7 @@ export async function resumeManagedTicket(
     const assessment = await assessTicketResumeWorktree(c, row)
     if (mode === 'reset-worktree') {
       if (assessment.kind === 'missing_worktree') {
-        return err(makeError('WORKSPACE_ERROR', assessment.detail))
+        return failWithRollback(err(makeError('WORKSPACE_ERROR', assessment.detail)))
       }
       let worktreeBackupRef: string | undefined
       if (assessment.kind !== 'clean') {
@@ -188,7 +215,7 @@ export async function resumeManagedTicket(
           taskId,
           now,
         )
-        if (!cleaned.ok) return cleaned
+        if (!cleaned.ok) return failWithRollback(cleaned)
         worktreeBackupRef = cleaned.value.backupRef
         await ticketEvent(c, taskId, 'ManagedTicketWorktreeCleaned', {
           ...cleaned.value,
@@ -206,12 +233,14 @@ export async function resumeManagedTicket(
         controlGeneration: generation,
         mode,
         ...(worktreeBackupRef === undefined ? {} : { worktreeBackupRef }),
+        ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
       })
       return ok({
         taskId,
         status: 'READY',
         stage: row.current_stage,
         ...(worktreeBackupRef === undefined ? {} : { worktreeBackupRef }),
+        ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
         controlGeneration: generation,
         blockedOutboxIds: [],
         executingOutboxIds: [],
@@ -219,22 +248,26 @@ export async function resumeManagedTicket(
     }
 
     if (assessment.kind === 'adoptable_commit') {
-      return err(
-        makeError(
-          'CONFLICT',
-          `检测到 execute 阶段已提交成品 ${assessment.head} 领先于绑定输入 ${assessment.expectedInput}；` +
-            `请使用 \`keel managed ticket-resume ${taskId} --adopt-commit\` 校验并直接进入 verify，` +
-            `或使用 \`keel managed ticket-resume ${taskId} --reset-worktree\` 备份至 refs/keel/backups/ 后重置`,
+      return failWithRollback(
+        err(
+          makeError(
+            'CONFLICT',
+            `检测到 execute 阶段已提交成品 ${assessment.head} 领先于绑定输入 ${assessment.expectedInput}；` +
+              `请使用 \`keel managed ticket-resume ${taskId} --adopt-commit\` 校验并直接进入 verify，` +
+              `或使用 \`keel managed ticket-resume ${taskId} --reset-worktree\` 备份至 refs/keel/backups/ 后重置`,
+          ),
         ),
       )
     }
     if (assessment.kind === 'drifted') {
-      return err(
-        makeError(
-          'CONFLICT',
-          `worktree 存在${assessment.clean ? '' : '未提交改动或'}漂移` +
-            `（HEAD=${assessment.head}，绑定输入=${assessment.expectedInput}）；` +
-            `直接恢复会被认领校验再次暂停，请使用 \`keel managed ticket-resume ${taskId} --reset-worktree\` 自动备份现场并重置后恢复`,
+      return failWithRollback(
+        err(
+          makeError(
+            'CONFLICT',
+            `worktree 存在${assessment.clean ? '' : '未提交改动或'}漂移` +
+              `（HEAD=${assessment.head}，绑定输入=${assessment.expectedInput}）；` +
+              `直接恢复会被认领校验再次暂停，请使用 \`keel managed ticket-resume ${taskId} --reset-worktree\` 自动备份现场并重置后恢复`,
+          ),
         ),
       )
     }
@@ -249,11 +282,13 @@ export async function resumeManagedTicket(
     await ticketEvent(c, taskId, 'ManagedTicketResumed', {
       controlGeneration: generation,
       mode,
+      ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
     })
     return ok({
       taskId,
       status: 'READY',
       stage: row.current_stage,
+      ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
       controlGeneration: generation,
       blockedOutboxIds: [],
       executingOutboxIds: [],

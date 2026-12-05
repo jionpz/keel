@@ -242,6 +242,7 @@ async function bindWorkflowIssue(
   externalIssue: string,
   scopePaths: readonly string[] = ['*'],
   workflowSize?: 'L' | 'XL',
+  workflowScopePaths: readonly string[] = scopePaths,
 ): Promise<void> {
   const workflowId = randomUUID()
   const nodeId = randomUUID()
@@ -276,7 +277,7 @@ async function bindWorkflowIssue(
         task.baseline_commit,
         task.worktree_path,
         externalIssue,
-        JSON.stringify(scopePaths),
+        JSON.stringify(workflowScopePaths),
       ],
     )
     await c.query(
@@ -4182,5 +4183,168 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     if (backupRef !== undefined) {
       expect(await git(second.root, 'ls-tree', '-r', '--name-only', backupRef)).toContain('wip.txt')
     }
+  })
+
+  it('RUN_TIMEOUT 后 WIP 触发支撑面 SCOPE_VIOLATION 返回完整白名单与分级建议，--expand-scope 仅经审计事件扩圈并恢复推进 (#288)', async () => {
+    // 1. RUN_TIMEOUT 留下未提交测试文件（在 workflow scope 内、node scope 外）→ 明确列出允许白名单、级别与 --expand-scope 建议
+    const first = await seed({ files: { 'src/main.ts': 'export const ok = true\n' } })
+    await bindWorkflowIssue(first.repoId, first.taskId, 'jionpz/keel#288', ['src'], undefined, [
+      'src',
+      'packages/db/test',
+      'docs',
+    ])
+    const timeoutWorker: ManagedTicketWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async () => {
+        await mkdir(join(first.root, 'packages/db/test'), { recursive: true })
+        await writeFile(join(first.root, 'packages/db/test/usage.test.ts'), 'export const t = 1\n')
+        return {
+          ok: false,
+          error: makeError('RUN_TIMEOUT', 'fixture timeout with companion test WIP'),
+          usage: ZERO_USAGE,
+        }
+      },
+    }
+    expect(await tickManagedTicket(timeoutWorker, first.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+
+    let blockedRun = false
+    const pausedTick = await tickManagedTicket(
+      workerWith(async () => {
+        blockedRun = true
+        return success('execute')
+      }),
+      first.taskId,
+    )
+    expect(blockedRun).toBe(false)
+    expect(pausedTick).toMatchObject({ ok: true, value: { status: 'PAUSED', stage: 'execute' } })
+
+    const pausedState = await getManagedTicket(first.taskId)
+    if (!pausedState.ok) throw new Error(pausedState.error.detail)
+    expect(pausedState.value.last_error).toContain('SCOPE_VIOLATION:')
+    expect(pausedState.value.last_error).toContain('允许白名单=[src]')
+    expect(pausedState.value.last_error).toContain('packages/db/test/usage.test.ts')
+    expect(pausedState.value.last_error).toContain('仅含测试/文档/配置支撑面')
+    expect(pausedState.value.last_error).toContain('--expand-scope packages/db/test')
+
+    // 1a. 拒绝通配符 * 与越出 workflow 外层 scope 的扩圈（且零副作用）
+    const wildcardDenied = await resumeManagedTicket(first.taskId, new Date().toISOString(), {
+      expandScope: ['*'],
+    })
+    expect(wildcardDenied.ok).toBe(false)
+    const outsideWfDenied = await resumeManagedTicket(first.taskId, new Date().toISOString(), {
+      expandScope: ['infra'],
+    })
+    expect(outsideWfDenied.ok).toBe(false)
+
+    // 1b. 使用合法 --expand-scope 扩圈后恢复，原 node.scope_paths 保持不可变，事件记录扩展并成功跑完
+    const resumed = await resumeManagedTicket(first.taskId, new Date().toISOString(), {
+      expandScope: ['packages/db/test'],
+    })
+    expect(resumed).toMatchObject({
+      ok: true,
+      value: { status: 'READY', expandedScopePaths: ['src', 'packages/db/test'] },
+    })
+    const nodeRow = await asRole('keel_control', (c) =>
+      c.query<{ scope_paths: string[] }>(
+        'SELECT scope_paths FROM managed_workflow_node WHERE ticket_task_id=$1',
+        [first.taskId],
+      ),
+    )
+    expect(nodeRow.rows[0]?.scope_paths).toEqual(['src'])
+
+    const scopeEvents = await asRole('keel_control', (c) =>
+      c.query<{ payload: Record<string, unknown> }>(
+        `SELECT payload FROM managed_ticket_event
+         WHERE task_id=$1 AND type='ManagedTicketScopeExpanded'`,
+        [first.taskId],
+      ),
+    )
+    expect(scopeEvents.rows).toHaveLength(1)
+    expect(scopeEvents.rows[0]?.payload).toMatchObject({
+      addedPaths: ['packages/db/test'],
+      previousScopePaths: ['src'],
+      nextScopePaths: ['src', 'packages/db/test'],
+    })
+
+    // 续跑可保留并提交原测试 WIP，顺利推进 execute → verify → review → land
+    let sawExpandedInContext = false
+    const recoverExecuteWorker = workerWith(async (input) => {
+      if (input.stage !== 'execute') throw new Error('expected execute stage')
+      const facts = JSON.parse(
+        input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+      ) as { workflow_node?: { scope_paths?: string[] } }
+      sawExpandedInContext = facts.workflow_node?.scope_paths?.includes('packages/db/test') === true
+      await git(first.root, 'add', 'packages/db/test/usage.test.ts')
+      await git(first.root, 'commit', '-m', 'complete test with expanded scope')
+      const commit = await head(first.root)
+      return success('execute', { commit, worktree_head: commit })
+    })
+    expect(await tickManagedTicket(recoverExecuteWorker, first.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(sawExpandedInContext).toBe(true)
+    const runner = happyWorker(first.root)
+    expect(await tickManagedTicket(runner, first.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify' },
+    })
+    expect(await tickManagedTicket(runner, first.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'review' },
+    })
+    expect(await tickManagedTicket(runner, first.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_GATEWAY', stage: 'land' },
+    })
+
+    // 2. 验证 --expand-scope + --adopt-commit 原子回滚与直接挽救已完成越界提交
+    const second = await seed({ files: { 'src/app.ts': 'export const v = 1\n' } })
+    await bindWorkflowIssue(
+      second.repoId,
+      second.taskId,
+      'jionpz/keel#288-adopt',
+      ['src'],
+      undefined,
+      ['src', 'docs'],
+    )
+    await mkdir(join(second.root, 'docs'), { recursive: true })
+    const docCommit = await commitFile(second.root, 'docs/spec.md', '# updated spec\n')
+    await pauseManagedTicket(second.taskId, 'scope pause before adopt', new Date().toISOString())
+
+    // 先验证原子性：若扩圈到 docs 成功但 --adopt-commit 因仍差一个 outside.txt 失败，不留下任何扩圈事件
+    await commitFile(second.root, 'outside.txt', 'extra file\n')
+    const failedAtomicAdopt = await resumeManagedTicket(second.taskId, new Date().toISOString(), {
+      mode: 'adopt-commit',
+      expandScope: ['docs'],
+    })
+    expect(failedAtomicAdopt.ok).toBe(false)
+    const rolledBackEvents = await asRole('keel_control', (c) =>
+      c.query(
+        `SELECT seq FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedTicketScopeExpanded'`,
+        [second.taskId],
+      ),
+    )
+    expect(rolledBackEvents.rowCount).toBe(0)
+
+    // 重置回 docCommit 后再次用 --expand-scope docs --adopt-commit 直接推进 verify
+    await git(second.root, 'reset', '--hard', docCommit)
+    const rescued = await resumeManagedTicket(second.taskId, new Date().toISOString(), {
+      mode: 'adopt-commit',
+      expandScope: ['docs'],
+    })
+    expect(rescued).toMatchObject({
+      ok: true,
+      value: {
+        status: 'READY',
+        stage: 'verify',
+        adoptedCommit: docCommit,
+        expandedScopePaths: ['src', 'docs'],
+      },
+    })
   })
 })

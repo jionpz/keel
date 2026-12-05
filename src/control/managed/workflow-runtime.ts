@@ -461,6 +461,17 @@ async function buildPlanContext(
       ].join('\n'),
       'fixed:managed/route-plan-ticket-identity-v1',
     ),
+    section(
+      'plan_scope_guidance',
+      [
+        '每个 ticket 的 `scope_paths` 必须落入 `facts.scope_paths` 内，同时必须完整覆盖实现该任务必然触碰的全部正当支撑面，避免执行超时或提交时因过窄误报越界：',
+        '1. 受改动模块的伴生测试目录与测试文件（如 `packages/<pkg>/test`、`__tests__`、同级或独立测试路径）；',
+        '2. 需求明显依赖更新的共享 patterns、components、types、mocks 与工具模块目录；',
+        '3. 需随功能同步修订的规格文档（`docs/`）与包/工具链配置文件（如 `package.json`、`tsconfig*.json`、`vitest.config.*`）；',
+        '4. 当同一任务跨越多个源码与测试目录时，优先填写对应的功能或模块目录前缀，不要只列举个别主文件。',
+      ].join('\n'),
+      'fixed:managed/route-plan-scope-guidance-v1',
+    ),
     ...(routePackage.instructions.must_stop === undefined
       ? []
       : [section('must_stop', routePackage.instructions.must_stop, 'managed-route:must-stop')]),
@@ -1607,14 +1618,18 @@ export async function retryManagedWorkflow(
             ),
           )
         }
+        const extendedMaxAttempts =
+          workflow.attempts >= workflow.max_attempts ? workflow.attempts + 5 : null
         await c.query(
           `UPDATE managed_workflow SET status='ROUTING',last_error=NULL,
+             max_attempts=COALESCE($2, max_attempts),
              lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
-          [workflow.id],
+          [workflow.id, extendedMaxAttempts],
         )
         await workflowEvent(c, workflow.id, 'ManagedWorkflowRetryRequested', {
           nodeKey: null,
           status: 'ROUTING',
+          ...(extendedMaxAttempts === null ? {} : { budgetExtendedTo: extendedMaxAttempts }),
         })
         return ok({ workflowId: workflow.id, status: 'ROUTING', retriedNodes: [] })
       }
@@ -1721,18 +1736,22 @@ export async function retryManagedWorkflow(
         })
         retried.push(node.node_key)
       }
+      const extendedMaxAttempts =
+        workflow.attempts >= workflow.max_attempts ? workflow.attempts + 5 : null
       await c.query(
         `UPDATE managed_workflow SET status='READY',last_error=NULL,
+           max_attempts=COALESCE($2, max_attempts),
            lease_token=CASE WHEN status='PAUSED' THEN NULL ELSE lease_token END,
            lease_until=CASE WHEN status='PAUSED' THEN NULL ELSE lease_until END,
            updated_at=now()
          WHERE id=$1`,
-        [workflow.id],
+        [workflow.id, extendedMaxAttempts],
       )
       await workflowEvent(c, workflow.id, 'ManagedWorkflowRetryRequested', {
         nodeKey: nodeKey ?? null,
         status: 'READY',
         retriedNodes: retried,
+        ...(extendedMaxAttempts === null ? {} : { budgetExtendedTo: extendedMaxAttempts }),
       })
       return ok({ workflowId: workflow.id, status: 'READY', retriedNodes: retried })
     })
