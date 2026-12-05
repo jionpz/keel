@@ -24,7 +24,7 @@ export interface ManagedTicketControlResult extends ManagedActionControlBoundary
   readonly expandedScopePaths?: readonly string[]
 }
 
-export type ResumeManagedTicketMode = 'default' | 'adopt-commit' | 'reset-worktree'
+export type ResumeManagedTicketMode = 'default' | 'adopt-commit' | 'reset-worktree' | 'reverify'
 
 export interface ResumeManagedTicketOptions {
   readonly mode?: ResumeManagedTicketMode
@@ -176,6 +176,12 @@ export async function resumeManagedTicket(
       expandedScopePaths = expanded.value.nextScopePaths
     }
 
+    if (mode === 'reverify' && row.current_stage !== 'verify') {
+      return failWithRollback(
+        err(makeError('CONFLICT', '--reverify 仅适用于处于 verify 阶段的暂停任务')),
+      )
+    }
+
     if (mode === 'adopt-commit') {
       const adopted = await adoptManagedTicketCommitInTx(c, row, now)
       if (!adopted.ok) return failWithRollback(adopted)
@@ -278,11 +284,21 @@ export async function resumeManagedTicket(
       )
     }
 
+    if (assessment.kind === 'missing_worktree' && mode === 'reverify') {
+      return failWithRollback(err(makeError('WORKSPACE_ERROR', assessment.detail)))
+    }
+
     await c.query(
-      `UPDATE managed_ticket_task
-       SET status='READY',control_generation=$2,lease_token=NULL,lease_until=NULL,
-           last_error=NULL,updated_at=$1
-       WHERE id=$3`,
+      mode === 'reverify'
+        ? `UPDATE managed_ticket_task
+           SET status='READY',rework_count=LEAST(rework_count, 2),
+               control_generation=$2,lease_token=NULL,lease_until=NULL,
+               last_error=NULL,updated_at=$1
+           WHERE id=$3`
+        : `UPDATE managed_ticket_task
+           SET status='READY',control_generation=$2,lease_token=NULL,lease_until=NULL,
+               last_error=NULL,updated_at=$1
+           WHERE id=$3`,
       [now, generation, taskId],
     )
     await ticketEvent(c, taskId, 'ManagedTicketResumed', {

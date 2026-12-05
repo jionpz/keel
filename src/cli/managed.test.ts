@@ -375,6 +375,10 @@ describe('managed CLI · workflow 接线', () => {
         '不能同时使用',
       )
       await expectRejected(
+        ['ticket-resume', randomUUID(), '--reverify', '--adopt-commit'],
+        '不能同时使用',
+      )
+      await expectRejected(
         ['ticket-resume', randomUUID(), '--expand-scope', '   ,  '],
         '至少需要指定一个相对路径',
       )
