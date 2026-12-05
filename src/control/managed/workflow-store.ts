@@ -729,3 +729,137 @@ export async function releaseIssueClaims(
     [ownerKind, ownerId],
   )
 }
+
+/**
+ * 恢复 ticket 或重试其阻塞动作前，先按 `managed_workflow -> ticket/outbox` 锁序锁定所属当前图版本工作流，
+ * 避免与工作流编排器互锁死锁，并拒绝覆盖正在持有有效租约的工作流执行。
+ */
+export async function lockWorkflowForTaskResumeInTx(
+  c: PoolClient,
+  taskId: string,
+): Promise<Result<void>> {
+  const boundWorkflow = (
+    await c.query<{ workflow_id: string }>(
+      `SELECT w.id AS workflow_id
+       FROM managed_workflow_node n
+       JOIN managed_workflow w
+         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE n.ticket_task_id = $1
+       LIMIT 1`,
+      [taskId],
+    )
+  ).rows[0]
+  if (boundWorkflow === undefined) return ok(undefined)
+
+  const wfRow = (
+    await c.query<ManagedWorkflow>('SELECT * FROM managed_workflow WHERE id=$1 FOR UPDATE', [
+      boundWorkflow.workflow_id,
+    ])
+  ).rows[0]
+  if (wfRow === undefined) return ok(undefined)
+
+  const nowMs = Date.now()
+  const hasActiveLease =
+    wfRow.lease_token !== null &&
+    wfRow.lease_until !== null &&
+    Date.parse(wfRow.lease_until) > nowMs
+  if (wfRow.status === 'RUNNING' || hasActiveLease) {
+    return err(
+      makeError('CONFLICT', '所属 workflow 当前正由 worker 持有有效租约，请勿覆盖活动执行'),
+    )
+  }
+  return ok(undefined)
+}
+
+/**
+ * 在 ticket 或其阻塞外部动作恢复推进后，同步解除当前图版本 `FAILED` 节点，
+ * 并在确认同图无其他阻断节点且非人工主动暂停时将 `PAUSED` 父工作流唤醒为 `READY`。
+ */
+export async function syncWorkflowOnTaskResumeInTx(
+  c: PoolClient,
+  taskId: string,
+  now: string,
+): Promise<void> {
+  const bound = (
+    await c.query<{
+      node_id: string
+      node_key: string
+      node_status: string
+      workflow_id: string
+      graph_version: number
+      workflow_status: string
+      workflow_last_error: string | null
+      workflow_attempts: number
+      workflow_max_attempts: number
+    }>(
+      `SELECT n.id AS node_id, n.node_key, n.status AS node_status,
+              w.id AS workflow_id, w.current_graph_version AS graph_version,
+              w.status AS workflow_status, w.last_error AS workflow_last_error,
+              w.attempts AS workflow_attempts, w.max_attempts AS workflow_max_attempts
+       FROM managed_workflow_node n
+       JOIN managed_workflow w
+         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE n.ticket_task_id = $1
+       LIMIT 1`,
+      [taskId],
+    )
+  ).rows[0]
+  if (bound === undefined) return
+
+  // 数据库触发器要求 FAILED 节点必须先回到 READY，再由协调器推进至 WAITING_GATEWAY 等下游状态。
+  if (bound.node_status === 'FAILED') {
+    await c.query(
+      `UPDATE managed_workflow_node
+       SET status='READY', last_error=NULL, updated_at=$2
+       WHERE id=$1`,
+      [bound.node_id, now],
+    )
+  }
+
+  const wfErr = bound.workflow_last_error ?? ''
+  if (
+    bound.workflow_status !== 'PAUSED' ||
+    wfErr.startsWith('PAUSED_BY_USER') ||
+    wfErr.startsWith('MANUALLY_PAUSED')
+  ) {
+    return
+  }
+
+  const siblings = (
+    await c.query<{
+      status: string
+      ticket_task_id: string | null
+      last_error: string | null
+    }>(
+      `SELECT status, ticket_task_id, last_error
+       FROM managed_workflow_node
+       WHERE workflow_id=$1 AND graph_version=$2`,
+      [bound.workflow_id, bound.graph_version],
+    )
+  ).rows
+  const stillBlocked = siblings.some(
+    (entry) =>
+      entry.status === 'FAILED' ||
+      (entry.status === 'PENDING' && entry.ticket_task_id === null && entry.last_error !== null),
+  )
+  if (stillBlocked) return
+
+  const extendedMaxAttempts =
+    bound.workflow_attempts >= bound.workflow_max_attempts ? bound.workflow_attempts + 5 : null
+  await c.query(
+    `UPDATE managed_workflow
+     SET status='READY', last_error=NULL,
+         max_attempts=COALESCE($2, max_attempts),
+         lease_token=NULL, lease_until=NULL, updated_at=$3
+     WHERE id=$1`,
+    [bound.workflow_id, extendedMaxAttempts, now],
+  )
+  await workflowEvent(c, bound.workflow_id, 'ManagedWorkflowNodeResumedByTask', {
+    nodeId: bound.node_id,
+    nodeKey: bound.node_key,
+    ticketTaskId: taskId,
+    status: 'READY',
+    nodeStatus: 'READY',
+    ...(extendedMaxAttempts === null ? {} : { budgetExtendedTo: extendedMaxAttempts }),
+  })
+}
