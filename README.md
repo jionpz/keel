@@ -193,7 +193,7 @@ KEEL_GITHUB_TOKEN="$(gh auth token)" keel poller --interval 60000 --concurrency 
   终态 task → 跳过。去重复用 `feedback(source, external_ref)` 唯一键。
 - **扫描节奏与单任务时长解耦**：一轮只扫描并调度，不再等每个 issue 驱动到停点；
   `--interval` 决定的是扫描间隔，不是「最慢 run 的时长」。
-- **有界并发**：`--concurrency <n>`（缺省 3，等于全局 `RUNNING` 上限）限制同时在途的驱动数。
+- **有界并发**：`--concurrency <n>`（缺省 3，支持 `1-64`；`serve` 中也可使用 `--ingress-concurrency <n>`）限制同时在途的接入驱动数。
   本轮排不下的 issue 记为 `deferred`，不排队、不丢弃，下一轮重新扫描时再试。
   同一 `external_ref` 在驱动未结束时（含跨轮）不会被再次驱动。
 - 单个 issue / 仓库失败只记一行错误（`issue_error` / `repo_error`），下一轮重试，
@@ -213,8 +213,11 @@ timer/巡检、outbox 和 required checks 放在同一进程中；每个角色�
 独立退避重启，任一角色异常不会拖垮其他角色。
 
 ```bash
-# 默认运行 ingress；需要明确只处理已持久化 managed 工作时才用 --no-ingress
-keel serve --harness pi --model your-model-id
+# 默认运行 ingress、1 条编排协调协程与 1 条内置 ticket worker（可通过 --workers 0-64 或 KEEL_TICKET_WORKERS 调整；--ingress-concurrency 1-64 调整接入并发）
+# 需要明确只处理已持久化 managed 工作时才用 --no-ingress
+keel serve --harness pi --model your-model-id --workers 1
+
+# 如需以 --workers 0 运行并由 systemd 挂载多实例独立 ticket worker，可参考 deploy/systemd/keel-serve.service 与 deploy/systemd/keel-ticket-worker@.service
 
 # 只读观察
 keel service-status

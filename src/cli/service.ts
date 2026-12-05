@@ -5,7 +5,7 @@ import type { ManagedInference } from '../contracts/managed.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import {
   createChecksComponent,
-  createManagedComponent,
+  createManagedPoolComponent,
   createMemoryComponent,
   createOutboxComponent,
 } from '../control/service/components.js'
@@ -39,12 +39,68 @@ import { loadEnabledElevatedReviewRepos } from './elevated-review-preflight.js'
 import { type HarnessId, resolveOptionalModel } from './harness-options.js'
 import { createManagedTicketWorker } from './managed.js'
 import { loadManagedHarnessRouting } from './managed-harness-routing.js'
-import { buildPollerRuntime, type PollerMainDeps } from './poller.js'
+import { buildPollerRuntime, MAX_INGRESS_CONCURRENCY, type PollerMainDeps } from './poller.js'
 
 type FlagValue = string | number | boolean
 
 const DEFAULT_HEARTBEAT_MS = 10_000
 const DEFAULT_CHECK_TIMEOUT_MS = 30 * 60_000
+const DEFAULT_TICKET_WORKERS = 1
+const MAX_TICKET_WORKERS = 64
+const KEEL_TICKET_WORKERS_ENV = 'KEEL_TICKET_WORKERS'
+
+function integerInRange(raw: unknown, label: string, min: number, max: number): number {
+  const normalized = typeof raw === 'number' ? String(raw) : raw
+  if (typeof normalized !== 'string' || !/^-?\d+$/.test(normalized.trim())) {
+    throw new Error(`${label} 必须是 ${min}-${max} 的整数`)
+  }
+  const parsed = Number(normalized.trim())
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`${label} 必须是 ${min}-${max} 的整数`)
+  }
+  return parsed
+}
+
+function resolveTicketWorkers(flags: Readonly<Record<string, FlagValue>>): number {
+  if (flags.workers !== undefined) {
+    return integerInRange(flags.workers, '--workers', 0, MAX_TICKET_WORKERS)
+  }
+  const fromEnv = process.env[KEEL_TICKET_WORKERS_ENV]
+  if (fromEnv !== undefined) {
+    return integerInRange(fromEnv, KEEL_TICKET_WORKERS_ENV, 0, MAX_TICKET_WORKERS)
+  }
+  return DEFAULT_TICKET_WORKERS
+}
+
+function resolveIngressConcurrency(flags: Readonly<Record<string, FlagValue>>): number {
+  const hasIngress = flags['ingress-concurrency'] !== undefined
+  const hasLegacy = flags.concurrency !== undefined
+  if (hasIngress && hasLegacy) {
+    const ingressVal = integerInRange(
+      flags['ingress-concurrency'],
+      '--ingress-concurrency',
+      1,
+      MAX_INGRESS_CONCURRENCY,
+    )
+    const legacyVal = integerInRange(flags.concurrency, '--concurrency', 1, MAX_INGRESS_CONCURRENCY)
+    if (ingressVal !== legacyVal) {
+      throw new Error('--ingress-concurrency 与 --concurrency 不能指定冲突的并发数')
+    }
+    return ingressVal
+  }
+  if (hasIngress) {
+    return integerInRange(
+      flags['ingress-concurrency'],
+      '--ingress-concurrency',
+      1,
+      MAX_INGRESS_CONCURRENCY,
+    )
+  }
+  if (hasLegacy) {
+    return integerInRange(flags.concurrency, '--concurrency', 1, MAX_INGRESS_CONCURRENCY)
+  }
+  return 3
+}
 
 function optionalString(
   flags: Readonly<Record<string, FlagValue>>,
@@ -99,7 +155,8 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
   --harness omp|claude|pi|codex   显式指定时统一覆盖 managed 阶段与 ingress 预检的 Harness
   --model <id>              也可设 KEEL_MODEL；未指定时不传模型
   --no-ingress              不运行 GitHub issue 接入 poller（默认运行）
-  --concurrency <n>         ingress 在途驱动上限，缺省 3
+  --workers <n>             并发 ticket worker 协程数（也可设 KEEL_TICKET_WORKERS），缺省 1，范围 0-64（0=仅运行编排协调）
+  --ingress-concurrency <n> ingress 在途驱动上限，缺省 3，范围 1-64（--concurrency 为兼容别名）
   --ingress-interval <ms>   ingress 扫描间隔，缺省 60000
   --managed-interval <ms>   managed 空闲轮询间隔，缺省 1000
   --outbox-interval <ms>    outbox 空闲轮询间隔，缺省 2000
@@ -129,6 +186,7 @@ function buildDefaultComponents(options: {
   readonly model?: string
   readonly modelRouting: ModelRoutingSettings
   readonly now: () => string
+  readonly ticketWorkers: number
   readonly intervals: {
     readonly managed: number
     readonly outbox: number
@@ -148,7 +206,7 @@ function buildDefaultComponents(options: {
       : options.worker
   const components: ServiceComponent[] = [
     {
-      ...createManagedComponent({
+      ...createManagedPoolComponent({
         worker: workflowWorker,
         infer:
           options.infer ??
@@ -156,8 +214,9 @@ function buildDefaultComponents(options: {
             ...(options.model === undefined ? {} : { model: options.model }),
             routing: options.modelRouting,
           }),
+        ticketWorkers: options.ticketWorkers,
+        intervalMs: options.intervals.managed,
       }),
-      intervalMs: options.intervals.managed,
     },
     {
       ...createMemoryComponent(),
@@ -234,6 +293,8 @@ export async function serveMain(
       'model',
       'ingress',
       'no-ingress',
+      'workers',
+      'ingress-concurrency',
       'concurrency',
       'ingress-interval',
       'managed-interval',
@@ -264,8 +325,8 @@ export async function serveMain(
       })
       if (!preflight.ok) throw new Error(preflight.error.detail)
     }
-    const concurrency = positiveInteger(flags, 'concurrency', 3)
-    if (concurrency > 3) throw new Error('--concurrency 不能超过全局 RUNNING 上限 3')
+    const ticketWorkers = resolveTicketWorkers(flags)
+    const concurrency = resolveIngressConcurrency(flags)
     const ingressInterval = positiveInteger(flags, 'ingress-interval', 60_000)
 
     const acquire = deps.acquireLock ?? acquireResidentLock
@@ -353,6 +414,7 @@ export async function serveMain(
         ...(model.value === undefined ? {} : { model: model.value }),
         modelRouting: routing.value,
         now,
+        ticketWorkers,
         intervals: {
           managed: positiveInteger(flags, 'managed-interval', 1_000),
           outbox: positiveInteger(flags, 'outbox-interval', 2_000),

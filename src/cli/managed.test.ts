@@ -369,6 +369,16 @@ describe('managed CLI · workflow 接线', () => {
       const list = JSON.parse(String(log.mock.calls.at(-1)?.[0] ?? '[]')) as unknown[]
       expect(list).toHaveLength(1)
       log.mockRestore()
+
+      await expectRejected(
+        ['ticket-resume', randomUUID(), '--adopt-commit', '--reset-worktree'],
+        '不能同时使用',
+      )
+      await expectRejected(
+        ['ticket-resume', randomUUID(), '--expand-scope', '   ,  '],
+        '至少需要指定一个相对路径',
+      )
+      await expectRejected(['ticket-resume', randomUUID(), '--expand-scope'], '缺少值')
     } finally {
       await rm(base, { recursive: true, force: true })
     }

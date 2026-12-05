@@ -23,6 +23,7 @@ export const ERROR_KINDS = [
   'BUDGET_EXCEEDED',
   'PERMISSION_DENIED',
   'CAPABILITY_UNSUPPORTED',
+  'CONFIG_INVALID',
   'CONFLICT',
   'CONTEXT_BUDGET_EXCEEDED',
   'STAGE_GATE_FAILED',
@@ -62,6 +63,8 @@ export const RETRYABLE: Readonly<Record<ErrorKind, boolean>> = {
   PERMISSION_DENIED: false,
   /** 调了 Adapter 未声明的能力 —— 这是编程错误，不是运行时故障 */
   CAPABILITY_UNSUPPORTED: false,
+  /** 部署配置、环境变量、CLI 参数或 profiles JSON 非法 —— 重试不会改变结果，需修正配置 */
+  CONFIG_INVALID: false,
   /** Artifact 并发写入冲突 —— 重读最新版后可重试 */
   CONFLICT: true,
   /** Context required section 摘要后仍超预算 —— 见 context-builder.md §4.3，直接升人工 */

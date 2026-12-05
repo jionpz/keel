@@ -59,10 +59,12 @@ import {
 } from './spec-supplement-sync.js'
 import { stageGateDigest } from './ticket-protocol.js'
 import {
+  assessTicketResumeWorktree,
   createManagedTicketTaskFromPackage,
   type ManagedTicketWorker,
   tickManagedTicket,
 } from './ticket-runtime.js'
+import { ticketEvent } from './ticket-store.js'
 import {
   commitExists,
   committedRepoConfigDigest,
@@ -72,6 +74,7 @@ import {
   inspectTicketWorktree,
   isAncestor,
   resolveCommit,
+  snapshotAndResetWorktree,
 } from './ticket-workspace.js'
 import {
   attachNodeTicket,
@@ -458,6 +461,17 @@ async function buildPlanContext(
       ].join('\n'),
       'fixed:managed/route-plan-ticket-identity-v1',
     ),
+    section(
+      'plan_scope_guidance',
+      [
+        '每个 ticket 的 `scope_paths` 必须落入 `facts.scope_paths` 内，同时必须完整覆盖实现该任务必然触碰的全部正当支撑面，避免执行超时或提交时因过窄误报越界：',
+        '1. 受改动模块的伴生测试目录与测试文件（如 `packages/<pkg>/test`、`__tests__`、同级或独立测试路径）；',
+        '2. 需求明显依赖更新的共享 patterns、components、types、mocks 与工具模块目录；',
+        '3. 需随功能同步修订的规格文档（`docs/`）与包/工具链配置文件（如 `package.json`、`tsconfig*.json`、`vitest.config.*`）；',
+        '4. 当同一任务跨越多个源码与测试目录时，优先填写对应的功能或模块目录前缀，不要只列举个别主文件。',
+      ].join('\n'),
+      'fixed:managed/route-plan-scope-guidance-v1',
+    ),
     ...(routePackage.instructions.must_stop === undefined
       ? []
       : [section('must_stop', routePackage.instructions.must_stop, 'managed-route:must-stop')]),
@@ -718,6 +732,31 @@ function nodeBranch(workflow: ManagedWorkflow, node: ManagedWorkflowNode): strin
   return `ai/wf-${workflow.id.slice(0, 8)}-${suffix}`
 }
 
+async function cloneFromManagedSource(
+  workflow: ManagedWorkflow,
+  sourcePath: string,
+  targetPath: string,
+  branch: string,
+  baseCommit: string,
+  sourceBranch: string | undefined,
+  fallbackDetail: string,
+): Promise<Result<void>> {
+  const runClone = async (): Promise<Result<void>> => {
+    try {
+      await createTicketRepository(sourcePath, targetPath, branch, baseCommit, sourceBranch)
+      return ok(undefined)
+    } catch (error) {
+      return err(errorFrom(error, 'WORKSPACE_ERROR', fallbackDetail))
+    }
+  }
+  if (sourceBranch === undefined) return runClone()
+  return new GitWorkspace().withManagedMirrorLock(
+    workflow.repo_id,
+    'managed-mirror-clone',
+    runClone,
+  )
+}
+
 async function ensureWorktree(
   repoPath: string,
   workflow: ManagedWorkflow,
@@ -742,11 +781,16 @@ async function ensureWorktree(
     // 不存在：继续创建。
   }
   await mkdir(dirname(path), { recursive: true })
-  try {
-    await createTicketRepository(repoPath, path, branch, baseCommit, sourceBranch)
-  } catch (error) {
-    return err(errorFrom(error, 'WORKSPACE_ERROR', '无法创建 ticket worktree'))
-  }
+  const cloned = await cloneFromManagedSource(
+    workflow,
+    repoPath,
+    path,
+    branch,
+    baseCommit,
+    sourceBranch,
+    '无法创建 ticket worktree',
+  )
+  if (!cloned.ok) return cloned
   const inspect = await inspectTicketWorktree(path)
   if (!inspect.ok) return inspect
   if (inspect.value.head !== baseCommit)
@@ -1306,13 +1350,19 @@ async function recomputeWorkflowStatus(
 export async function tickManagedWorkflow(
   worker: ManagedWorkflowWorker,
   workflowId?: string,
+  options: { readonly inlineTicket?: boolean } = {},
 ): Promise<Result<ManagedWorkflowTickResult | null>> {
+  const inlineTicket = options.inlineTicket ?? true
   const claim = await claimManagedWorkflow(
     new Date().toISOString(),
     workflowId,
     managedExecutionLeaseSeconds(worker.maxRunMs),
+    { skipInlineTicket: !inlineTicket },
   )
   if (claim === null) return ok(null)
+  const formatWorkflowError = (error: { readonly kind: string; readonly detail: string }): string =>
+    `${error.kind}: ${error.detail}`
+
   const finish = async (
     status: ManagedWorkflowStatus,
     action: ManagedWorkflowTickResult['action'],
@@ -1360,7 +1410,7 @@ export async function tickManagedWorkflow(
     readRoutePackage(c, claim.workflow.package_digest),
   )
   if (!loaded.ok) {
-    return finish('PAUSED', 'protocol_error', loaded.error.detail)
+    return finish('PAUSED', 'protocol_error', formatWorkflowError(loaded.error))
   }
   const routePackage = loaded.value.package
   if (claim.workflow.current_graph_version === 0) {
@@ -1372,37 +1422,38 @@ export async function tickManagedWorkflow(
       )
     }
     const source = await workflowSource(claim.workflow)
-    if (!source.ok) return finish('PAUSED', 'workspace_error', source.error.detail)
+    if (!source.ok) return finish('PAUSED', 'workspace_error', formatWorkflowError(source.error))
     const isMirror = (claim.workflow.baseline_source ?? 'local') === 'remote_mirror'
     const id8 = claim.workflow.id.slice(0, 8)
     const planPath = isMirror
       ? join(claim.workflow.worktree_root, `.plan-${id8}`)
       : source.value.path
     if (isMirror && dirname(planPath) !== claim.workflow.worktree_root) {
-      return finish('PAUSED', 'workspace_error', '规划临时工作区路径非法')
+      return finish('PAUSED', 'workspace_error', 'WORKSPACE_ERROR: 规划临时工作区路径非法')
     }
     try {
       if (isMirror) {
         await rm(planPath, { recursive: true, force: true })
-        try {
-          await createTicketRepository(
-            source.value.path,
-            planPath,
-            `keel-plan-${id8}`,
-            claim.workflow.baseline_commit,
-            source.value.sourceBranch,
-          )
-        } catch (error) {
-          return finish(
-            'PAUSED',
-            'workspace_error',
-            errorFrom(error, 'WORKSPACE_ERROR', '无法创建规划临时工作区').detail,
-          )
+        const cloned = await cloneFromManagedSource(
+          claim.workflow,
+          source.value.path,
+          planPath,
+          `keel-plan-${id8}`,
+          claim.workflow.baseline_commit,
+          source.value.sourceBranch,
+          '无法创建规划临时工作区',
+        )
+        if (!cloned.ok) {
+          return finish('PAUSED', 'workspace_error', formatWorkflowError(cloned.error))
         }
       }
       const context = await buildPlanContext(claim.workflow, routePackage, planPath)
       if (context.total_tokens > 60000)
-        return finish('PAUSED', 'context_budget', 'context budget exceeded')
+        return finish(
+          'PAUSED',
+          'context_budget',
+          'CONTEXT_BUDGET_EXCEEDED: context budget exceeded',
+        )
       const planned = await worker.plan({
         attempt_id: claim.token,
         workflow_id: claim.workflow.id,
@@ -1414,7 +1465,7 @@ export async function tickManagedWorkflow(
         package: routePackage,
       })
       if (!planned.ok) {
-        return finish('PAUSED', 'plan_failed', `${planned.error.kind}: ${planned.error.detail}`)
+        return finish('PAUSED', 'plan_failed', formatWorkflowError(planned.error))
       }
       const validated = validateRoutePlan(
         planned.value.output,
@@ -1422,7 +1473,7 @@ export async function tickManagedWorkflow(
         claim.workflow.scope_paths,
       )
       if (!validated.ok) {
-        return finish('PAUSED', 'plan_rejected', validated.error.detail)
+        return finish('PAUSED', 'plan_rejected', formatWorkflowError(validated.error))
       }
       const committed = await commitPlanWithClaim(
         claim,
@@ -1447,11 +1498,39 @@ export async function tickManagedWorkflow(
   )) {
     const synced = await syncNodeFromTicket(claim, node.id)
     if (!synced.ok && synced.error.kind === 'CONFLICT') return synced
-    if (!synced.ok) return finish('PAUSED', 'protocol_error', synced.error.detail)
+    if (!synced.ok) return finish('PAUSED', 'protocol_error', formatWorkflowError(synced.error))
+  }
+  if (!inlineTicket) {
+    const syncedNodes = await listWorkflowNodes(
+      claim.workflow.id,
+      claim.workflow.current_graph_version,
+    )
+    if (syncedNodes.some((node) => node.status === 'PR_READY')) {
+      const archived = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
+      if (!archived.ok) return archived
+    }
+    const materializedKeys: string[] = []
+    while (true) {
+      const materialized = await materializeOneNode(claim, routePackage)
+      if (!materialized.ok) {
+        return finish('PAUSED', 'materialize_failed', formatWorkflowError(materialized.error))
+      }
+      if (materialized.value === null) break
+      materializedKeys.push(materialized.value.nodeKey)
+    }
+    const summary = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
+    if (!summary.ok) return summary
+    const firstKey = materializedKeys[0]
+    return finish(
+      summary.value.status,
+      materializedKeys.length > 0 ? 'materialized' : 'waiting',
+      summary.value.lastError,
+      firstKey === undefined ? {} : { nodeKey: firstKey },
+    )
   }
   const materialized = await materializeOneNode(claim, routePackage)
   if (!materialized.ok) {
-    return finish('PAUSED', 'materialize_failed', materialized.error.detail)
+    return finish('PAUSED', 'materialize_failed', formatWorkflowError(materialized.error))
   }
   if (materialized.value !== null) {
     return finish('READY', 'materialized', null, {
@@ -1471,7 +1550,7 @@ export async function tickManagedWorkflow(
     )
     if (!guarded.ok) return guarded
     const ticked = guarded.value
-    if (!ticked.ok) return finish('PAUSED', 'ticketed', ticked.error.detail)
+    if (!ticked.ok) return finish('PAUSED', 'ticketed', formatWorkflowError(ticked.error))
     const summary = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
     if (!summary.ok) return summary
     return finish(summary.value.status, 'ticketed', summary.value.lastError, {
@@ -1539,14 +1618,18 @@ export async function retryManagedWorkflow(
             ),
           )
         }
+        const extendedMaxAttempts =
+          workflow.attempts >= workflow.max_attempts ? workflow.attempts + 5 : null
         await c.query(
           `UPDATE managed_workflow SET status='ROUTING',last_error=NULL,
+             max_attempts=COALESCE($2, max_attempts),
              lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
-          [workflow.id],
+          [workflow.id, extendedMaxAttempts],
         )
         await workflowEvent(c, workflow.id, 'ManagedWorkflowRetryRequested', {
           nodeKey: null,
           status: 'ROUTING',
+          ...(extendedMaxAttempts === null ? {} : { budgetExtendedTo: extendedMaxAttempts }),
         })
         return ok({ workflowId: workflow.id, status: 'ROUTING', retriedNodes: [] })
       }
@@ -1565,11 +1648,16 @@ export async function retryManagedWorkflow(
             nodeKey === undefined ? '没有可重试的 FAILED 节点' : `节点 ${nodeKey} 不可重试`,
           ),
         )
-      const prepared: Array<{ node: ManagedWorkflowNode; ticket: ManagedTicketTask }> = []
+      const prepared: Array<{
+        node: ManagedWorkflowNode
+        ticket: ManagedTicketTask
+        archiveOnly: boolean
+      }> = []
       let firstBlockedReason: string | null = null
       for (const node of candidates) {
         let blockReason: string | null = null
         let foundTicket: ManagedTicketTask | undefined
+        let archiveOnly = false
         if (node.status !== 'FAILED') {
           blockReason = `节点 ${node.node_key} 当前是 ${node.status}`
         } else if (node.ticket_task_id === null) {
@@ -1583,7 +1671,7 @@ export async function retryManagedWorkflow(
           if (foundTicket === undefined) {
             return err(makeError('NOT_FOUND', `找不到节点 ${node.node_key} 的 ticket task`))
           }
-          const archiveOnly =
+          archiveOnly =
             (workflow.completion_target === 'branch_ready' && foundTicket.status === 'DONE') ||
             (workflow.completion_target === 'pr_ready' && foundTicket.status === 'PR_READY') ||
             (workflow.completion_target === 'merged' && foundTicket.status === 'MERGED')
@@ -1603,14 +1691,31 @@ export async function retryManagedWorkflow(
           continue
         }
         if (foundTicket !== undefined) {
-          prepared.push({ node, ticket: foundTicket })
+          prepared.push({ node, ticket: foundTicket, archiveOnly })
         }
       }
       if (prepared.length === 0) {
         return err(makeError('CONFLICT', firstBlockedReason ?? '没有可重试的 FAILED 节点'))
       }
       const retried: string[] = []
-      for (const { node, ticket } of prepared) {
+      const retryNowIso = new Date().toISOString()
+      for (const { node, ticket, archiveOnly } of prepared) {
+        if (!archiveOnly && ticket.status === 'PAUSED') {
+          const assessment = await assessTicketResumeWorktree(c, ticket)
+          if (assessment.kind === 'adoptable_commit' || assessment.kind === 'drifted') {
+            const cleaned = await snapshotAndResetWorktree(
+              ticket.worktree_path,
+              assessment.expectedInput,
+              ticket.id,
+              retryNowIso,
+            )
+            if (!cleaned.ok) return cleaned
+            await ticketEvent(c, ticket.id, 'ManagedTicketWorktreeCleaned', {
+              ...cleaned.value,
+              reason: 'workflow_retry_reset',
+            })
+          }
+        }
         if (ticket.status === 'PAUSED')
           await c.query(
             `UPDATE managed_ticket_task SET status='READY',last_error=NULL,
@@ -1631,18 +1736,22 @@ export async function retryManagedWorkflow(
         })
         retried.push(node.node_key)
       }
+      const extendedMaxAttempts =
+        workflow.attempts >= workflow.max_attempts ? workflow.attempts + 5 : null
       await c.query(
         `UPDATE managed_workflow SET status='READY',last_error=NULL,
+           max_attempts=COALESCE($2, max_attempts),
            lease_token=CASE WHEN status='PAUSED' THEN NULL ELSE lease_token END,
            lease_until=CASE WHEN status='PAUSED' THEN NULL ELSE lease_until END,
            updated_at=now()
          WHERE id=$1`,
-        [workflow.id],
+        [workflow.id, extendedMaxAttempts],
       )
       await workflowEvent(c, workflow.id, 'ManagedWorkflowRetryRequested', {
         nodeKey: nodeKey ?? null,
         status: 'READY',
         retriedNodes: retried,
+        ...(extendedMaxAttempts === null ? {} : { budgetExtendedTo: extendedMaxAttempts }),
       })
       return ok({ workflowId: workflow.id, status: 'READY', retriedNodes: retried })
     })

@@ -260,6 +260,15 @@ export class GitWorkspace {
     })
   }
 
+  /** 在 per-repo 文件锁内执行从 bare mirror 克隆等操作，避免与 fetch / update-ref 并发竞态。 */
+  async withManagedMirrorLock<T>(
+    repoId: string,
+    op: string,
+    fn: () => Promise<Result<T>>,
+  ): Promise<Result<T>> {
+    return this.withRepoLock(repoId, op, fn)
+  }
+
   /** 尽力删除 bare mirror 中指定 workflow 的基线引用（例如绑定事务失败时回滚）。 */
   async releaseManagedBaseline(repoId: string, workflowId: string): Promise<void> {
     const pinBranch = managedBaselineBranch(workflowId)

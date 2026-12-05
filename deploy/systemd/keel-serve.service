@@ -1,0 +1,31 @@
+# Keel 统一后台服务 systemd 模板（单库仅允许运行一个 serve 实例）
+#
+# 安装示例：
+#   sudo cp deploy/systemd/keel-serve.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now keel-serve
+#
+# 水平扩展说明：
+#   - 默认 KEEL_TICKET_WORKERS=1：由 serve 内置 1 条协调协程 + N 条 ticket 执行协程工作，互不队头阻塞。
+#   - 需要由外部多实例 worker 分担 ticket 执行时，可在 /etc/keel/keel.env 设置 KEEL_TICKET_WORKERS=0，
+#     让 serve 只做 ingress/编排协调/outbox/checks，再配合 keel-ticket-worker@.service 启动多实例执行器。
+
+[Unit]
+Description=Keel Managed Service
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=keel
+Group=keel
+WorkingDirectory=/opt/keel
+Environment=KEEL_TICKET_WORKERS=1
+EnvironmentFile=-/etc/keel/keel.env
+ExecStart=/usr/bin/env keel serve
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=300
+
+[Install]
+WantedBy=multi-user.target

@@ -19,8 +19,8 @@ import {
   sanitizeIssueBodyForSpec,
   sanitizeSupplementBody,
 } from '../trusted-comments.js'
+import { blockPendingActionsInTx } from './action-control.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
-import { blockPendingActionsInTx } from './ticket-control.js'
 import { ticketEvent } from './ticket-store.js'
 import { invalidateNodeEvidence } from './workflow-store.js'
 

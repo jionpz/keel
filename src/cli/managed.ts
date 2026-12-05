@@ -249,7 +249,7 @@ ticket-override REQUEST_UUID --revision N --option OPTION_ID --reason TEXT
 ticket-pr-decide TASK_UUID --decision approve|reject|rework --head-sha SHA [--feedback TEXT] [--reason TEXT]
 ticket-pause TASK_UUID --reason TEXT
 ticket-cancel TASK_UUID --reason TEXT
-ticket-resume TASK_UUID
+ticket-resume TASK_UUID [--adopt-commit | --reset-worktree] [--expand-scope PATH[,PATH...]]
 ticket-tianwen REQUEST_UUID [--revision N] [--harness omp|claude|pi|codex] [--model ID]
 policy-list --project UUID
 policy-publish FILE --owner OWNER --confirm
@@ -444,9 +444,37 @@ execute→verify→review→land；阶段执行器不 push，
         return
       }
       case 'ticket-resume': {
-        if (rest.length !== 1) throw new Error('用法：managed ticket-resume <task UUID>')
+        if (rest.length === 0 || rest[0]?.startsWith('--'))
+          throw new Error(
+            '用法：managed ticket-resume <task UUID> [--adopt-commit | --reset-worktree] [--expand-scope PATH[,PATH...]]',
+          )
         const taskId = uuid(rest[0] ?? '', 'task ID')
-        const result = await resumeManagedTicket(taskId, new Date().toISOString())
+        const flags = parseFlags(
+          rest.slice(1),
+          ['adopt-commit', 'reset-worktree', 'expand-scope'],
+          ['adopt-commit', 'reset-worktree'],
+        )
+        const adoptCommit = flags.has('adopt-commit')
+        const resetWorktree = flags.has('reset-worktree')
+        if (adoptCommit && resetWorktree) {
+          throw new Error('--adopt-commit 与 --reset-worktree 不能同时使用')
+        }
+        const expandRaw = optional(flags, 'expand-scope')
+        const expandScope =
+          expandRaw === undefined
+            ? undefined
+            : expandRaw
+                .split(',')
+                .map((entry) => entry.trim())
+                .filter((entry) => entry.length > 0)
+        if (expandScope !== undefined && expandScope.length === 0) {
+          throw new Error('--expand-scope 至少需要指定一个相对路径')
+        }
+        const mode = adoptCommit ? 'adopt-commit' : resetWorktree ? 'reset-worktree' : 'default'
+        const result = await resumeManagedTicket(taskId, new Date().toISOString(), {
+          mode,
+          ...(expandScope === undefined ? {} : { expandScope }),
+        })
         if (!result.ok) throw new Error(result.error.detail)
         printJson(result.value)
         return

@@ -156,7 +156,7 @@ describe('resolveHarness · CLI > env > 缺省 omp，非法拒绝', () => {
       const r = resolveHarness(cli, 'omp')
       expect(r.ok).toBe(false)
       if (r.ok) return
-      expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+      expect(r.error.kind).toBe('CONFIG_INVALID')
       expect(r.error.retryable).toBe(false)
     }
   })
@@ -165,7 +165,7 @@ describe('resolveHarness · CLI > env > 缺省 omp，非法拒绝', () => {
     const r = resolveHarness(undefined, '   ')
     expect(r.ok).toBe(false)
     if (r.ok) return
-    expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+    expect(r.error.kind).toBe('CONFIG_INVALID')
     expect(r.error.detail).toMatch(/KEEL_HARNESS/)
   })
 
@@ -178,7 +178,7 @@ describe('resolveHarness · CLI > env > 缺省 omp，非法拒绝', () => {
     const r = resolveHarness('unknown-harness', undefined)
     expect(r.ok).toBe(false)
     if (r.ok) return
-    expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+    expect(r.error.kind).toBe('CONFIG_INVALID')
     expect(r.error.detail).toMatch(/unknown-harness/)
   })
 
@@ -188,7 +188,7 @@ describe('resolveHarness · CLI > env > 缺省 omp，非法拒绝', () => {
     const r = resolveHarness(p.flags.harness, undefined)
     expect(r.ok).toBe(false)
     if (r.ok) return
-    expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+    expect(r.error.kind).toBe('CONFIG_INVALID')
   })
 })
 

@@ -72,6 +72,7 @@ import {
   evaluateMergeGovernance,
   type RepoElevatedReviewPolicy,
 } from '../../shared/redline-policy.js'
+import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import {
   commitFieldsFromHeader,
   PULL_REQUEST_BODY_MAX_LENGTH,
@@ -142,6 +143,7 @@ import {
   findReusableWorkflowEvidence,
   insertWorkflowEvidence,
   invalidateNodeEvidence,
+  workflowEvent,
 } from './workflow-store.js'
 
 export interface ManagedTicketStageWorker {
@@ -1185,7 +1187,9 @@ async function buildTicketContext(
       : {
           node_key: workflowNodeRow.node_key,
           ticket_id: workflowNodeRow.ticket_id,
-          scope_paths: workflowNodeRow.scope_paths,
+          scope_paths: [
+            ...(await effectiveNodeScopePathsInTx(c, claim.task.id, workflowNodeRow.scope_paths)),
+          ],
           acceptance: workflowNodeRow.acceptance,
           depends_on: workflowNodeRow.depends_on,
         }
@@ -1400,7 +1404,7 @@ async function buildTicketContext(
           section(
             recovery.decisionRequestId === undefined ? 'timeout_recovery' : 'decision_recovery',
             (recovery.decisionRequestId === undefined
-              ? '上一轮 execute 因 RUN_TIMEOUT 中断，当前工作区保留了该 ticket 的恢复点'
+              ? '上一轮 execute 意外中断（RUN_TIMEOUT 或进程租约过期），当前工作区保留了该 ticket 的恢复点'
               : '上一轮 execute 等待的恢复决定已接纳，当前工作区与已记录的恢复点一致') +
               `（${recovery.worktreeState}）。` +
               '先检查当前工作区并基于已接纳的边界继续，不要 reset、checkout 或丢弃；' +
@@ -1456,7 +1460,7 @@ async function buildTicketContext(
   }
 }
 
-async function listManagedTicketStagesInTx(
+export async function listManagedTicketStagesInTx(
   c: PoolClient,
   taskId: string,
 ): Promise<readonly ManagedTicketStageRecord[]> {
@@ -1468,7 +1472,7 @@ async function listManagedTicketStagesInTx(
   ).rows
 }
 
-function expectedInputCommit(
+export function expectedInputCommit(
   task: ManagedTicketTask,
   stages: readonly ManagedTicketStageRecord[],
 ): string {
@@ -1479,13 +1483,14 @@ function expectedInputCommit(
   return last?.output_commit ?? task.baseline_commit
 }
 
-interface WorkflowNodeReference {
+export interface WorkflowNodeReference {
   readonly id: string
   readonly workflow_id: string
   readonly graph_version: number
   readonly route_size: JstackTicketPackage['route']['size']
   readonly ticket_id: string
   readonly scope_paths: readonly string[]
+  readonly workflow_scope_paths: readonly string[]
   readonly acceptance: readonly string[]
   readonly external_issue: string | null
 }
@@ -1508,20 +1513,57 @@ interface ExecuteRecovery extends DecisionRecoveryBinding {
 
 const STAGE_PREFLIGHT_CLEAN_DETAIL = 'ticket worktree 在阶段开始前必须干净'
 
-async function workflowNodeForTicket(taskId: string): Promise<WorkflowNodeReference | null> {
-  const row = await asRole('keel_control', (c) =>
-    c.query<WorkflowNodeReference>(
-      `SELECT n.id,n.workflow_id,n.graph_version,n.ticket_id,n.scope_paths,n.acceptance,
-         g.plan->>'route_size' AS route_size,
-         COALESCE(w.external_issue,n.external_issue) AS external_issue
-       FROM managed_workflow_node n
-       JOIN managed_workflow w ON w.id=n.workflow_id
-       JOIN managed_workflow_graph g ON g.workflow_id=n.workflow_id AND g.version=n.graph_version
-       WHERE n.ticket_task_id=$1 LIMIT 1`,
-      [taskId],
-    ),
+async function effectiveNodeScopePathsInTx(
+  c: PoolClient,
+  taskId: string,
+  baseScopePaths: readonly string[],
+): Promise<readonly string[]> {
+  const expanded = await c.query<{ payload: Record<string, unknown> | null }>(
+    `SELECT payload FROM managed_ticket_event
+     WHERE task_id=$1 AND type='ManagedTicketScopeExpanded'
+     ORDER BY seq ASC`,
+    [taskId],
   )
-  return row.rows[0] ?? null
+  const merged = [...baseScopePaths]
+  const seen = new Set(baseScopePaths)
+  for (const row of expanded.rows) {
+    const added = row.payload?.addedPaths
+    if (!Array.isArray(added)) continue
+    for (const entry of added) {
+      if (typeof entry === 'string' && entry.length > 0 && !seen.has(entry)) {
+        seen.add(entry)
+        merged.push(entry)
+      }
+    }
+  }
+  return merged
+}
+
+async function workflowNodeForTicketInTx(
+  c: PoolClient,
+  taskId: string,
+): Promise<WorkflowNodeReference | null> {
+  const row = await c.query<WorkflowNodeReference>(
+    `SELECT n.id,n.workflow_id,n.graph_version,n.ticket_id,n.scope_paths,n.acceptance,
+       g.plan->>'route_size' AS route_size,
+       w.scope_paths AS workflow_scope_paths,
+       COALESCE(w.external_issue,n.external_issue) AS external_issue
+     FROM managed_workflow_node n
+     JOIN managed_workflow w ON w.id=n.workflow_id
+     JOIN managed_workflow_graph g ON g.workflow_id=n.workflow_id AND g.version=n.graph_version
+     WHERE n.ticket_task_id=$1 LIMIT 1`,
+    [taskId],
+  )
+  const found = row.rows[0]
+  if (found === undefined) return null
+  return {
+    ...found,
+    scope_paths: await effectiveNodeScopePathsInTx(c, taskId, found.scope_paths),
+  }
+}
+
+async function workflowNodeForTicket(taskId: string): Promise<WorkflowNodeReference | null> {
+  return asRole('keel_control', (c) => workflowNodeForTicketInTx(c, taskId))
 }
 
 function workflowNodeBinding(node: WorkflowNodeReference): string {
@@ -1536,69 +1578,235 @@ function scopeAllows(scope: string, path: string): boolean {
   return scope === '*' || path === scope || path.startsWith(`${scope}/`)
 }
 
+const SUPPORTING_DIR_RE = /(?:^|\/)(?:test|tests|__tests__|__mocks__|spec|specs|docs|doc)\//
+const SUPPORTING_FILE_RE = /\.(?:test|spec)\.[^/]+$|\.md$/
+const SUPPORTING_CONFIG_RE =
+  /(?:^|\/)(?:package\.json|tsconfig(?:\.[^/]+)?\.json|vitest\.config\.[^/]+|vite\.config\.[^/]+|biome\.jsonc?|eslint\.config\.[^/]+|\.eslintrc[^/]*)$/
+
+function isSupportingOnlyPath(path: string): boolean {
+  return (
+    SUPPORTING_DIR_RE.test(path) || SUPPORTING_FILE_RE.test(path) || SUPPORTING_CONFIG_RE.test(path)
+  )
+}
+
+function suggestScopeExpansions(outside: readonly string[]): readonly string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const path of outside) {
+    const slash = path.indexOf('/')
+    const candidate = slash === -1 ? path : path.slice(0, path.lastIndexOf('/'))
+    if (candidate !== '' && !seen.has(candidate)) {
+      seen.add(candidate)
+      out.push(candidate)
+      if (out.length >= 5) break
+    }
+  }
+  return out
+}
+
+function formatScopeViolationDetail(input: {
+  readonly context: string
+  readonly taskId: string
+  readonly allowedScopes: readonly string[]
+  readonly workflowScopes: readonly string[]
+  readonly outside: readonly string[]
+  readonly suggestAdoptCommit?: boolean
+}): string {
+  const preview = input.outside.slice(0, 10).join(', ')
+  const suffix = input.outside.length > 10 ? ` 等共 ${input.outside.length} 个文件` : ''
+  const allowedList = input.allowedScopes.join(', ')
+  const allWithinWorkflow = input.outside.every((path) =>
+    input.workflowScopes.some((wfScope) => scopeAllows(wfScope, path)),
+  )
+  if (!allWithinWorkflow) {
+    return (
+      `SCOPE_VIOLATION: ${input.context}超出允许白名单=[${allowedList}]` +
+      ` 及 workflow 外层 scope_paths=[${input.workflowScopes.join(', ')}]；` +
+      `越界文件=[${preview}${suffix}]。不能通过 ticket 扩圈放行，` +
+      `请使用 \`keel managed ticket-resume ${input.taskId} --reset-worktree\` 备份现场并重置`
+    )
+  }
+  const supportingOnly = input.outside.every((path) => isSupportingOnlyPath(path))
+  const classification = supportingOnly
+    ? '仅含测试/文档/配置支撑面（可人工确认扩圈，无需作废本轮现场）'
+    : '含代码支撑面（确认属于正当工作面后可扩圈恢复）'
+  const suggested = suggestScopeExpansions(input.outside).join(',')
+  const expandCmd =
+    `keel managed ticket-resume ${input.taskId} --expand-scope ${suggested}` +
+    (input.suggestAdoptCommit === true ? ' --adopt-commit' : '')
+  return (
+    `SCOPE_VIOLATION: ${input.context}超出允许白名单=[${allowedList}]；` +
+    `越界文件=[${preview}${suffix}]；级别=${classification}；` +
+    `可执行 \`${expandCmd}\` 放行后继续，或执行 \`keel managed ticket-resume ${input.taskId} --reset-worktree\` 备份重置`
+  )
+}
+
+export async function expandManagedTicketScopeInTx(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  rawPaths: readonly string[],
+  controlGeneration: number,
+): Promise<
+  Result<{
+    readonly previousScopePaths: readonly string[]
+    readonly addedPaths: readonly string[]
+    readonly nextScopePaths: readonly string[]
+  }>
+> {
+  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  if (workflowNode === null) {
+    return err(makeError('CONFLICT', '只有绑定到 workflow 节点的 ticket 支持 --expand-scope'))
+  }
+  const normalized = normalizedScopePaths(rawPaths)
+  if (!normalized.ok) return normalized
+  if (normalized.value.includes('*')) {
+    return err(
+      makeError('SCHEMA_VIOLATION', '--expand-scope 不允许通配符 *，请指定具体目录或文件前缀'),
+    )
+  }
+  const outsideWorkflow = normalized.value.filter(
+    (path) => !workflowNode.workflow_scope_paths.some((wfScope) => scopeAllows(wfScope, path)),
+  )
+  if (outsideWorkflow.length > 0) {
+    return err(
+      makeError(
+        'STAGE_GATE_FAILED',
+        `SCOPE_VIOLATION: 扩圈路径 [${outsideWorkflow.join(', ')}] 超出 workflow 外层 scope_paths（${workflowNode.workflow_scope_paths.join(', ')}）`,
+      ),
+    )
+  }
+  const addedPaths = normalized.value.filter(
+    (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
+  )
+  const nextScopePaths = [...workflowNode.scope_paths, ...addedPaths]
+  if (addedPaths.length > 0) {
+    await ticketEvent(c, task.id, 'ManagedTicketScopeExpanded', {
+      nodeId: workflowNode.id,
+      workflowId: workflowNode.workflow_id,
+      addedPaths,
+      previousScopePaths: workflowNode.scope_paths,
+      nextScopePaths,
+      controlGeneration,
+    })
+    await workflowEvent(c, workflowNode.workflow_id, 'ManagedWorkflowNodeScopeExpanded', {
+      nodeId: workflowNode.id,
+      ticketTaskId: task.id,
+      addedPaths,
+      previousScopePaths: workflowNode.scope_paths,
+      nextScopePaths,
+      controlGeneration,
+    })
+  }
+  return ok({
+    previousScopePaths: workflowNode.scope_paths,
+    addedPaths,
+    nextScopePaths,
+  })
+}
+
 function eventPayload(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
 }
 
-async function timeoutRecoveryForExecute(
-  claim: ManagedTicketClaim,
+const INTERRUPTED_EXECUTE_ERRORS = new Set(['RUN_TIMEOUT', 'owner lease expired'])
+
+async function interruptedExecuteRecovery(
+  task: ManagedTicketTask,
+  maxAllowedAttempt: number,
   stage: ManagedTicketStageName,
   previous: readonly ManagedTicketStageRecord[],
   workflowNode: WorkflowNodeReference | null,
   expectedInput: string,
   worktree: TicketWorktreeState,
   decisionBinding?: DecisionRecoveryBinding,
+  dbClient?: PoolClient,
 ): Promise<Result<ExecuteRecovery | null>> {
   if (stage !== 'execute') return ok(null)
   const executeHistory = previous
     .filter((record) => record.stage === 'execute')
     .slice()
     .sort((left, right) => left.attempt - right.attempt)
-  const timedOut = executeHistory[executeHistory.length - 1]
-  if (timedOut === undefined || timedOut.status !== 'FAILED' || timedOut.error !== 'RUN_TIMEOUT')
+  const interrupted = executeHistory[executeHistory.length - 1]
+  if (
+    interrupted === undefined ||
+    interrupted.status !== 'FAILED' ||
+    interrupted.error === null ||
+    !INTERRUPTED_EXECUTE_ERRORS.has(interrupted.error)
+  )
     return ok(null)
+  const errorLabel = interrupted.error
   if (workflowNode === null || workflowNode.scope_paths.length === 0)
     return err(
       makeError(
         'WORKSPACE_ERROR',
-        'SCOPE_VIOLATION: RUN_TIMEOUT 后保留的 WIP 需要 ticket 声明 scope_paths，无法证明边界时拒绝续跑',
+        `SCOPE_VIOLATION: ${errorLabel} 后保留的 WIP 需要 ticket 声明 scope_paths，无法证明边界时拒绝续跑`,
       ),
     )
 
-  const failedEvent = await asRole('keel_control', (c) =>
-    c.query<{ seq: string }>(
-      `SELECT seq::text AS seq FROM managed_ticket_event
-       WHERE task_id=$1 AND type='ManagedTicketStageFailed'
-         AND payload->>'stageId'=$2
-       ORDER BY seq DESC LIMIT 1`,
-      [claim.task.id, timedOut.id],
-    ),
-  )
-  const failedSeq = failedEvent.rows[0]?.seq
-  if (failedSeq === undefined)
-    return err(makeError('WORKSPACE_ERROR', '无法证明脏工作区来自紧接的 RUN_TIMEOUT，拒绝续跑'))
+  const queryDb = <T>(fn: (c: PoolClient) => Promise<T>) =>
+    dbClient === undefined ? asRole('keel_control', fn) : fn(dbClient)
 
-  const laterEvents = await asRole('keel_control', (c) =>
+  let anchorSeq: string | undefined
+  if (errorLabel === 'RUN_TIMEOUT') {
+    const failedEvent = await queryDb((c) =>
+      c.query<{ seq: string }>(
+        `SELECT seq::text AS seq FROM managed_ticket_event
+         WHERE task_id=$1 AND type='ManagedTicketStageFailed'
+           AND payload->>'stageId'=$2
+         ORDER BY seq DESC LIMIT 1`,
+        [task.id, interrupted.id],
+      ),
+    )
+    anchorSeq = failedEvent.rows[0]?.seq
+  } else {
+    const attemptEvent = await queryDb((c) =>
+      c.query<{ seq: string }>(
+        `SELECT seq::text AS seq FROM managed_ticket_event
+         WHERE task_id=$1 AND type='ManagedTicketAttemptStarted'
+           AND (payload->>'attempt')::int=$2
+         ORDER BY seq DESC LIMIT 1`,
+        [task.id, interrupted.attempt],
+      ),
+    )
+    const attemptSeq = attemptEvent.rows[0]?.seq
+    if (attemptSeq !== undefined) {
+      const expiredEvent = await queryDb((c) =>
+        c.query<{ seq: string }>(
+          `SELECT seq::text AS seq FROM managed_ticket_event
+           WHERE task_id=$1 AND type='ManagedTicketLeaseExpired'
+             AND seq > $2::bigint
+           ORDER BY seq ASC LIMIT 1`,
+          [task.id, attemptSeq],
+        ),
+      )
+      anchorSeq = expiredEvent.rows[0]?.seq
+    }
+  }
+  if (anchorSeq === undefined)
+    return err(makeError('WORKSPACE_ERROR', `无法证明脏工作区来自紧接的 ${errorLabel}，拒绝续跑`))
+
+  const laterEvents = await queryDb((c) =>
     c.query<{ type: string; payload: unknown }>(
       `SELECT type,payload FROM managed_ticket_event
        WHERE task_id=$1 AND seq > $2::bigint ORDER BY seq`,
-      [claim.task.id, failedSeq],
+      [task.id, anchorSeq],
     ),
   )
   for (const event of laterEvents.rows) {
     if (event.type === 'ManagedTicketResumed') continue
+    if (errorLabel === 'owner lease expired' && event.type === 'ManagedTicketLeaseExpired') continue
     const payload = eventPayload(event.payload)
     if (event.type === 'ManagedTicketAttemptStarted') {
       if (
         payload.stage === 'execute' &&
         Number.isSafeInteger(payload.attempt) &&
-        Number(payload.attempt) > timedOut.attempt &&
-        Number(payload.attempt) <= claim.attempt
+        Number(payload.attempt) > interrupted.attempt &&
+        Number(payload.attempt) <= maxAllowedAttempt
       )
         continue
-      return err(makeError('WORKSPACE_ERROR', 'RUN_TIMEOUT 后出现不连续的执行尝试，拒绝续跑'))
+      return err(makeError('WORKSPACE_ERROR', `${errorLabel} 后出现不连续的执行尝试，拒绝续跑`))
     }
     if (event.type === 'ManagedTicketDecisionOverridden') {
       if (
@@ -1611,16 +1819,20 @@ async function timeoutRecoveryForExecute(
         payload.newRevision === decisionBinding.decisionRequestRevision &&
         payload.resolutionId === decisionBinding.decisionResolutionId &&
         payload.contextDigest === decisionBinding.decisionContextDigest &&
-        payload.controlGeneration === Number(claim.task.control_generation) &&
+        payload.controlGeneration === Number(task.control_generation) &&
         payload.optionId === 'option-2' &&
         payload.disposition === 'human_confirmed'
       )
         continue
-      return err(makeError('WORKSPACE_ERROR', 'RUN_TIMEOUT 后出现无关的决策覆盖，不能确认恢复授权'))
+      return err(
+        makeError('WORKSPACE_ERROR', `${errorLabel} 后出现无关的决策覆盖，不能确认恢复授权`),
+      )
     }
-    if (event.type === 'ManagedTicketPaused') continue
+    if (event.type === 'ManagedTicketPaused' || event.type === 'ManagedTicketScopeExpanded') {
+      continue
+    }
     return err(
-      makeError('WORKSPACE_ERROR', `RUN_TIMEOUT 后出现 ${event.type}，不能确认是紧接的超时恢复`),
+      makeError('WORKSPACE_ERROR', `${errorLabel} 后出现 ${event.type}，不能确认是紧接的中断恢复`),
     )
   }
 
@@ -1638,7 +1850,7 @@ async function timeoutRecoveryForExecute(
   const changed = await workingTreeChangedFiles(worktree.path, expectedInput)
   if (!changed.ok) return changed
   if (changed.value.length === 0)
-    return err(makeError('WORKSPACE_ERROR', 'RUN_TIMEOUT 后没有识别到 ticket 改动'))
+    return err(makeError('WORKSPACE_ERROR', `${errorLabel} 后没有识别到 ticket 改动`))
   const outside = changed.value.filter(
     (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
   )
@@ -1646,11 +1858,18 @@ async function timeoutRecoveryForExecute(
     return err(
       makeError(
         'WORKSPACE_ERROR',
-        `SCOPE_VIOLATION: RUN_TIMEOUT 后保留的 WIP 超出 scope_paths：${outside.slice(0, 10).join(', ')}`,
+        formatScopeViolationDetail({
+          context: `${errorLabel} 后保留的 WIP`,
+          taskId: task.id,
+          allowedScopes: workflowNode.scope_paths,
+          workflowScopes: workflowNode.workflow_scope_paths,
+          outside,
+          suggestAdoptCommit: false,
+        }),
       ),
     )
   return ok({
-    previousAttempt: timedOut.attempt,
+    previousAttempt: interrupted.attempt,
     previousInputCommit: expectedInput,
     inputCommit: worktree.head,
     worktreeState:
@@ -1668,25 +1887,26 @@ async function timeoutRecoveryForExecute(
 }
 
 async function decisionRecoveryForExecute(
-  claim: ManagedTicketClaim,
+  task: ManagedTicketTask,
   previous: readonly ManagedTicketStageRecord[],
   node: WorkflowNodeReference | null,
   expectedInput: string,
   worktree: TicketWorktreeState,
+  dbClient?: PoolClient,
 ): Promise<Result<ExecuteRecovery | null>> {
   let blockedIndex = previous.length - 1
   while (
     previous[blockedIndex]?.stage === 'execute' &&
     previous[blockedIndex]?.status === 'FAILED' &&
-    ['HARNESS_UNAVAILABLE', 'PROTOCOL_ERROR', 'RUN_TIMEOUT'].includes(
+    ['HARNESS_UNAVAILABLE', 'PROTOCOL_ERROR', 'RUN_TIMEOUT', 'owner lease expired'].includes(
       previous[blockedIndex]?.error ?? '',
     )
   )
     blockedIndex--
   const blocked = previous[blockedIndex]
-  const decision = lastDecisionFromHandoff(claim.task.handoff)
+  const decision = lastDecisionFromHandoff(task.handoff)
   if (
-    claim.task.current_stage !== 'execute' ||
+    task.current_stage !== 'execute' ||
     blocked?.stage !== 'execute' ||
     blocked.status !== 'MUST_STOP' ||
     !['DECISION_REQUIRED', 'UNAUTHORIZED_ACTION'].includes(blocked.error ?? '') ||
@@ -1697,13 +1917,15 @@ async function decisionRecoveryForExecute(
   if (result.status !== 'blocked' || eventPayload(result.decision).kind !== 'recovery')
     return ok(null)
   const recordedGit = eventPayload(eventPayload(blocked.evidence).git)
+  const queryDb = <T>(fn: (c: PoolClient) => Promise<T>) =>
+    dbClient === undefined ? asRole('keel_control', fn) : fn(dbClient)
   if (
-    eventPayload(eventPayload(claim.task.handoff).last_decision).control_generation !==
-      Number(claim.task.control_generation) ||
-    !(await recheckTicketDecisionAuthority(claim.task.id, decision, new Date().toISOString()))
+    eventPayload(eventPayload(task.handoff).last_decision).control_generation !==
+      Number(task.control_generation) ||
+    !(await recheckTicketDecisionAuthority(task.id, decision, new Date().toISOString(), dbClient))
   )
     return err(makeError('PERMISSION_DENIED', '恢复决定的控制代次或授权依据已失效'))
-  const accepted = await asRole('keel_control', (c) =>
+  const accepted = await queryDb((c) =>
     c.query<{ seq: string }>(
       `SELECT e.seq::text AS seq FROM managed_ticket_event e
        JOIN managed_decision_request r ON r.id::text=e.payload->>'requestId'
@@ -1718,11 +1940,11 @@ async function decisionRecoveryForExecute(
          AND ($8::text <> 'UNAUTHORIZED_ACTION'
            OR (res.disposition='human_confirmed' AND res.answer_option_id='option-2'))`,
       [
-        claim.task.id,
+        task.id,
         blocked.id,
         decision.request_id,
         decision.request_revision,
-        claim.task.package_digest,
+        task.package_digest,
         decision.resolution_id,
         decision.digest,
         blocked.error,
@@ -1736,17 +1958,17 @@ async function decisionRecoveryForExecute(
     const latestFailure = previous.at(-1)
     if (latestFailure === undefined)
       return err(makeError('WORKSPACE_ERROR', '后续失败后缺少可绑定的最新执行尝试'))
-    const failureEvent = await asRole('keel_control', (c) =>
+    const failureEvent = await queryDb((c) =>
       c.query<{ seq: string }>(
         `SELECT seq::text AS seq FROM managed_ticket_event
          WHERE task_id=$1 AND type='ManagedTicketStageFailed'
            AND payload->>'stageId'=$2
          ORDER BY seq DESC LIMIT 1`,
-        [claim.task.id, latestFailure.id],
+        [task.id, latestFailure.id],
       ),
     )
     const failureSeq = failureEvent.rows[0]?.seq
-    const approval = await asRole('keel_control', (c) =>
+    const approval = await queryDb((c) =>
       c.query<{ seq: string }>(
         `SELECT e.seq::text AS seq FROM managed_ticket_event e
          JOIN managed_decision_request r ON r.id::text=e.payload->>'requestId'
@@ -1764,14 +1986,14 @@ async function decisionRecoveryForExecute(
            AND e.payload->>'controlGeneration'=$8
          ORDER BY e.seq`,
         [
-          claim.task.id,
+          task.id,
           decision.request_id,
           decision.request_revision,
-          claim.task.package_digest,
+          task.package_digest,
           decision.resolution_id,
           decision.digest,
           String(decision.request_revision - 1),
-          String(claim.task.control_generation),
+          String(task.control_generation),
         ],
       ),
     )
@@ -1796,11 +2018,11 @@ async function decisionRecoveryForExecute(
   const checkpointHead = recordedGit.output_commit
   if (typeof checkpointHead !== 'string')
     return err(makeError('WORKSPACE_ERROR', '恢复决定缺少已记录的 HEAD'))
-  const diff = await diffDigest(worktree.path, claim.task.baseline_commit, checkpointHead)
+  const diff = await diffDigest(worktree.path, task.baseline_commit, checkpointHead)
   if (
     recordedGit.clean !== true ||
     recordedGit.input_commit !== blocked.input_commit ||
-    recordedGit.baseline_commit !== claim.task.baseline_commit ||
+    recordedGit.baseline_commit !== task.baseline_commit ||
     recordedGit.branch !== worktree.branch ||
     blocked.evidence_digest !== sha256CanonicalJson(blocked.evidence) ||
     blocked.output_digest !== sha256CanonicalJson(blocked.result) ||
@@ -1809,17 +2031,22 @@ async function decisionRecoveryForExecute(
     !(await isAncestor(worktree.path, expectedInput, checkpointHead))
   )
     return err(makeError('WORKSPACE_ERROR', '恢复决定的原始 HEAD/diff 证据不一致'))
-  if (previous.at(-1)?.error === 'RUN_TIMEOUT') {
+  if (
+    previous.at(-1)?.error === 'RUN_TIMEOUT' ||
+    previous.at(-1)?.error === 'owner lease expired'
+  ) {
     if (!(await isAncestor(worktree.path, checkpointHead, worktree.head)))
       return err(makeError('WORKSPACE_ERROR', '超时恢复不能丢弃已批准的恢复提交'))
-    const timeout = await timeoutRecoveryForExecute(
-      claim,
+    const timeout = await interruptedExecuteRecovery(
+      task,
+      task.attempts,
       'execute',
       previous,
       node,
       expectedInput,
       worktree,
       decisionBinding,
+      dbClient,
     )
     if (!timeout.ok) return timeout
     if (timeout.value === null)
@@ -2056,18 +2283,32 @@ function lastDecisionFromHandoff(handoff: unknown): ManagedActionIntent['decisio
   }
 }
 
+function sanitizeErrorDetail(raw: string, limit = 1500): string {
+  const redacted = raw
+    .replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgres://***')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}/gi, '$1***')
+    .replace(
+      /\b(gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,})\b/g,
+      '***',
+    )
+    .trim()
+  if (redacted.length <= limit) return redacted
+  return `${redacted.slice(0, limit - 20)}…[truncated]`
+}
+
 async function pauseTicketWithError(
   claim: ManagedTicketClaim,
   code: string,
   detail: string,
 ): Promise<Result<ManagedTicketTickResult>> {
+  const safeDetail = sanitizeErrorDetail(detail)
   const persisted = await withManagedTicketClaim(claim, async (c) => {
     await c.query(
       `UPDATE managed_ticket_task SET status='PAUSED',last_error=$2,
          lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
-      [claim.task.id, `${code}: ${detail}`],
+      [claim.task.id, `${code}: ${safeDetail}`],
     )
-    await ticketEvent(c, claim.task.id, 'ManagedTicketPaused', { code, detail })
+    await ticketEvent(c, claim.task.id, 'ManagedTicketPaused', { code, detail: safeDetail })
   })
   if (!persisted.ok) return persisted
   return ok({ taskId: claim.task.id, status: 'PAUSED', stage: claim.task.current_stage })
@@ -2088,7 +2329,9 @@ async function failStage(
   },
 ): Promise<Result<ManagedTicketTickResult>> {
   const status = pause ? 'PAUSED' : 'READY'
-  const lastError = detail === undefined ? errorKind : `${errorKind}: ${detail}`
+  const cleanDetail = detail === undefined ? undefined : sanitizeErrorDetail(detail)
+  const safeDetail = cleanDetail === undefined || cleanDetail === '' ? undefined : cleanDetail
+  const lastError = safeDetail === undefined ? errorKind : `${errorKind}: ${safeDetail}`
   const persisted = await withManagedTicketClaim(claim, async (c) => {
     await c.query(
       `UPDATE managed_ticket_stage SET status='FAILED',error=$2,usage=$3::jsonb,ended_at=now(),
@@ -2116,7 +2359,7 @@ async function failStage(
       stageId,
       stage: claim.task.current_stage,
       error: errorKind,
-      ...(detail === undefined ? {} : { detail }),
+      ...(safeDetail === undefined ? {} : { detail: safeDetail }),
       ...(recoveryEvidence === undefined
         ? {}
         : { recovery: recoveryEvidence.evidence.recovery.selection }),
@@ -2469,7 +2712,7 @@ async function failVerifyRunner(
     error.kind,
     usage,
     selection.action !== 'retry_stage',
-    undefined,
+    error.detail,
     {
       evidence: { ...evidence, recovery: { binding, failure, selection } },
     },
@@ -2565,7 +2808,7 @@ export async function tickManagedTicket(
   const needsRecovery =
     commitPolicyRework === null && (!worktree.value.clean || worktree.value.head !== expectedInput)
   const decided = await decisionRecoveryForExecute(
-    claim,
+    claim.task,
     previous,
     workflowNode,
     expectedInput,
@@ -2574,8 +2817,9 @@ export async function tickManagedTicket(
   if (!decided.ok) return pauseTicketWithError(claim, decided.error.kind, decided.error.detail)
   const timeoutRecovery =
     needsRecovery && decided.value === null
-      ? await timeoutRecoveryForExecute(
-          claim,
+      ? await interruptedExecuteRecovery(
+          claim.task,
+          claim.attempt,
           stage,
           previous,
           workflowNode,
@@ -3093,7 +3337,7 @@ export async function tickManagedTicket(
     } else {
       outcome = await stageWorker.run(stageInput)
     }
-  } catch {
+  } catch (error) {
     if (stage === 'verify')
       return failVerifyRunner(
         claim,
@@ -3104,7 +3348,14 @@ export async function tickManagedTicket(
         verifyHistory,
         independentEvidence,
       )
-    return failStage(claim, stageId, 'HARNESS_UNAVAILABLE', ZERO_USAGE, false)
+    return failStage(
+      claim,
+      stageId,
+      'HARNESS_UNAVAILABLE',
+      ZERO_USAGE,
+      false,
+      error instanceof Error ? error.message : String(error),
+    )
   } finally {
     clearInterval(controlTimer)
     progressClosed = true
@@ -3123,14 +3374,14 @@ export async function tickManagedTicket(
     const pause = !['HARNESS_UNAVAILABLE', 'PROTOCOL_ERROR', 'RUN_TIMEOUT'].includes(
       outcome.error.kind,
     )
-    return failStage(claim, stageId, outcome.error.kind, outcome.usage, pause)
+    return failStage(claim, stageId, outcome.error.kind, outcome.usage, pause, outcome.error.detail)
   }
   let stageUsage = outcome.value.usage
   const parsed = validateTicketStageResult(outcome.value.output)
   if (!parsed.ok)
     return stage === 'verify'
       ? failVerifyRunner(claim, stageId, parsed.error, stageUsage, binding, verifyHistory)
-      : failStage(claim, stageId, 'SCHEMA_VIOLATION', stageUsage, true)
+      : failStage(claim, stageId, 'SCHEMA_VIOLATION', stageUsage, true, parsed.error.detail)
   const result: typeof parsed.value = {
     ...parsed.value,
     ...(parsed.value.checks === undefined
@@ -3152,17 +3403,32 @@ export async function tickManagedTicket(
           binding,
           verifyHistory,
         )
-      : failStage(claim, stageId, 'PROTOCOL_ERROR', stageUsage, true)
+      : failStage(
+          claim,
+          stageId,
+          'PROTOCOL_ERROR',
+          stageUsage,
+          true,
+          `阶段输出声明 stage=${result.stage}，与当前阶段 ${stage} 不一致`,
+        )
 
   const after = await inspectTicketWorktree(claim.task.worktree_path)
-  if (!after.ok) return failStage(claim, stageId, after.error.kind, stageUsage, true)
+  if (!after.ok)
+    return failStage(claim, stageId, after.error.kind, stageUsage, true, after.error.detail)
   const changedDiff = await diffDigest(
     claim.task.worktree_path,
     claim.task.baseline_commit,
     after.value.head,
   )
   if (stage === 'land' && repoBinding === null) {
-    return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
+    return failStage(
+      claim,
+      stageId,
+      'WORKSPACE_ERROR',
+      stageUsage,
+      true,
+      '缺少仓库绑定配置，无法完成 land',
+    )
   }
   const failedVerifyChecks =
     stage === 'verify'
@@ -3230,15 +3496,33 @@ export async function tickManagedTicket(
     )
   })
   if (!captured.ok) return captured
-  if (!after.value.clean) return failStage(claim, stageId, 'WORKTREE_DIRTY', stageUsage, true)
-  if (!changedDiff.ok) return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
+  if (!after.value.clean)
+    return failStage(
+      claim,
+      stageId,
+      'WORKTREE_DIRTY',
+      stageUsage,
+      true,
+      '阶段结束后 worktree 仍有未提交改动',
+    )
+  if (!changedDiff.ok)
+    return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true, changedDiff.error.detail)
 
   // execute 经恢复决定确认原提交、交回 verify 重跑：这个提交已有一条 execute 证据。
   let reconfirmedCommit = false
   let verifyReworkDelta = 0
   if (stage === 'execute') {
     if (result.status !== 'completed' || result.commit === undefined)
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        result.status !== 'completed'
+          ? `execute 结束状态为 ${result.status}，未达到 completed`
+          : 'execute 输出缺少 commit 字段',
+      )
     const resolvedCommit = await resolveCommit(claim.task.worktree_path, result.commit)
     const confirmedRecovery =
       recovery?.worktreeState === 'committed' &&
@@ -3250,8 +3534,17 @@ export async function tickManagedTicket(
       resolvedCommit !== after.value.head ||
       (resolvedCommit === inputCommit && !confirmedRecovery && !reverify) ||
       !(await isAncestor(claim.task.worktree_path, inputCommit, resolvedCommit))
-    )
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+    ) {
+      const reason =
+        resolvedCommit === null
+          ? `execute 输出 commit ${result.commit} 在工作区中无法解析`
+          : resolvedCommit !== after.value.head
+            ? `execute 输出 commit ${resolvedCommit} 与工作区 HEAD ${after.value.head} 不一致`
+            : resolvedCommit === inputCommit
+              ? `execute 未产生新提交，HEAD 仍停留在输入提交 ${inputCommit}`
+              : `execute 输出 commit ${resolvedCommit} 不是输入提交 ${inputCommit} 的后代`
+      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true, reason)
+    }
     reconfirmedCommit = resolvedCommit === inputCommit && reverify
     if (verifyFailure !== null) {
       const deferred = objectRecord(verifyFailure.evidence)?.code_rework_deferred === true
@@ -3261,7 +3554,8 @@ export async function tickManagedTicket(
           verifyFailure.input_commit,
           resolvedCommit,
         )
-        if (!repair.ok) return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
+        if (!repair.ok)
+          return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true, repair.error.detail)
         if (repair.value.length === 0)
           return failStage(
             claim,
@@ -3282,7 +3576,8 @@ export async function tickManagedTicket(
         pendingCiRework.head_sha,
         resolvedCommit,
       )
-      if (!ciRepair.ok) return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
+      if (!ciRepair.ok)
+        return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true, ciRepair.error.detail)
       if (ciRepair.value.length === 0)
         return failStage(
           claim,
@@ -3299,7 +3594,8 @@ export async function tickManagedTicket(
         pendingPrRework.head_sha,
         resolvedCommit,
       )
-      if (!prRepair.ok) return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
+      if (!prRepair.ok)
+        return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true, prRepair.error.detail)
       if (prRepair.value.length === 0)
         return failStage(
           claim,
@@ -3316,16 +3612,33 @@ export async function tickManagedTicket(
         claim.task.baseline_commit,
         after.value.head,
       )
-      if (!changed.ok) return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true)
+      if (!changed.ok)
+        return failStage(claim, stageId, 'WORKSPACE_ERROR', stageUsage, true, changed.error.detail)
       const outside = changed.value.filter(
         (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
       )
-      if (outside.length > 0) return failStage(claim, stageId, 'SCOPE_VIOLATION', stageUsage, true)
+      if (outside.length > 0) {
+        return failStage(
+          claim,
+          stageId,
+          'SCOPE_VIOLATION',
+          stageUsage,
+          true,
+          formatScopeViolationDetail({
+            context: 'execute 阶段改动',
+            taskId: claim.task.id,
+            allowedScopes: workflowNode.scope_paths,
+            workflowScopes: workflowNode.workflow_scope_paths,
+            outside,
+            suggestAdoptCommit: true,
+          }),
+        )
+      }
     }
     if (Object.keys(repoCommitPolicy).length > 0 && !reconfirmedCommit) {
       const commits = await listCommitsInRange(
         claim.task.worktree_path,
-        inputCommit,
+        recovery?.previousInputCommit ?? inputCommit,
         resolvedCommit,
       )
       if (!commits.ok) {
@@ -3400,7 +3713,16 @@ export async function tickManagedTicket(
       result.status !== 'completed' ||
       ((projectResults === null || verifyWithWorker) && (result.checks?.length ?? 0) === 0)
     )
-      return failStage(claim, stageId, 'VERIFICATION_EVIDENCE_MISSING', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'VERIFICATION_EVIDENCE_MISSING',
+        stageUsage,
+        true,
+        result.status !== 'completed'
+          ? `verify 结束状态为 ${result.status}，未达到 completed`
+          : 'verify 输出缺少有效的 checks 证据',
+      )
     const verifiedHead =
       result.worktree_head === undefined
         ? null
@@ -3411,7 +3733,18 @@ export async function tickManagedTicket(
       ? result.worktree_head === undefined || verifiedHead === after.value.head
       : verifiedHead === after.value.head
     if (!bound || after.value.head !== inputCommit || after.value.branch !== worktree.value.branch)
-      return failStage(claim, stageId, 'STALE_EVIDENCE', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STALE_EVIDENCE',
+        stageUsage,
+        true,
+        !bound
+          ? `verify 自报 worktree_head（${result.worktree_head ?? '缺失'}）与工作区 HEAD（${after.value.head}）不一致`
+          : after.value.head !== inputCommit
+            ? `verify 期间工作区 HEAD（${after.value.head}）偏离输入提交（${inputCommit}）`
+            : `verify 期间分支（${after.value.branch}）偏离绑定分支（${worktree.value.branch}）`,
+      )
     if (reverifySource !== undefined) {
       const originalFailures = failedChecks(reverifySource.result)
       const commands = new Set([
@@ -3436,7 +3769,14 @@ export async function tickManagedTicket(
     }
     if (verificationFailed) {
       if (!hasExecuteEvidence(previous, claim, binding, after.value.branch, changedDiff.value))
-        return failStage(claim, stageId, 'VERIFICATION_EVIDENCE_MISSING', stageUsage, true)
+        return failStage(
+          claim,
+          stageId,
+          'VERIFICATION_EVIDENCE_MISSING',
+          stageUsage,
+          true,
+          'verify 失败返工前缺少与当前提交绑定的有效 execute 证据',
+        )
       const failure = verifyCheckFailure(stageId, failedVerifyChecks)
       const selection = selectRecovery({
         stage,
@@ -3498,7 +3838,14 @@ export async function tickManagedTicket(
       )
     }
     if (verifyTwice && new Set(independentReports.map((report) => report.context_id)).size !== 2)
-      return failStage(claim, stageId, 'VERIFICATION_EVIDENCE_MISSING', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'VERIFICATION_EVIDENCE_MISSING',
+        stageUsage,
+        true,
+        '双次独立 verify 未产出两份不同 context_id 的报告',
+      )
   }
   let finalResult = result
   let elevatedGate: Record<string, unknown> | null = null
@@ -3510,24 +3857,66 @@ export async function tickManagedTicket(
   } | null = null
   if (stage === 'review') {
     if (result.review === undefined)
-      return failStage(claim, stageId, 'REVIEW_EVIDENCE_MISSING', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'REVIEW_EVIDENCE_MISSING',
+        stageUsage,
+        true,
+        'review 输出缺少 review 结构化字段',
+      )
     const reviewedCommit = await resolveCommit(
       claim.task.worktree_path,
       result.review.reviewed_commit,
     )
     if (reviewedCommit !== after.value.head)
-      return failStage(claim, stageId, 'STALE_EVIDENCE', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STALE_EVIDENCE',
+        stageUsage,
+        true,
+        `review 审阅提交（${result.review.reviewed_commit}）与工作区 HEAD（${after.value.head}）不一致`,
+      )
     if (result.review.diff_digest !== changedDiff.value)
-      return failStage(claim, stageId, 'STALE_EVIDENCE', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STALE_EVIDENCE',
+        stageUsage,
+        true,
+        'review 的 diff_digest 与当前提交不一致',
+      )
     const open = result.review.findings.filter((finding) => finding.disposition === 'open')
     if (result.status === 'rework') {
       if (open.length === 0)
-        return failStage(claim, stageId, 'REVIEW_EVIDENCE_MISSING', stageUsage, true)
+        return failStage(
+          claim,
+          stageId,
+          'REVIEW_EVIDENCE_MISSING',
+          stageUsage,
+          true,
+          'review 返回 rework 但缺少 open finding',
+        )
     } else if (result.status === 'completed') {
       if (open.length > 0)
-        return failStage(claim, stageId, 'REVIEW_FINDINGS_OPEN', stageUsage, true)
+        return failStage(
+          claim,
+          stageId,
+          'REVIEW_FINDINGS_OPEN',
+          stageUsage,
+          true,
+          `review 返回 completed 但仍有 ${open.length} 条 open finding`,
+        )
       if (after.value.head !== inputCommit)
-        return failStage(claim, stageId, 'STALE_EVIDENCE', stageUsage, true)
+        return failStage(
+          claim,
+          stageId,
+          'STALE_EVIDENCE',
+          stageUsage,
+          true,
+          `review 期间工作区 HEAD（${after.value.head}）偏离输入提交（${inputCommit}）`,
+        )
 
       const changedForGovernance = await changedFiles(
         claim.task.worktree_path,
@@ -3690,29 +4079,89 @@ export async function tickManagedTicket(
         }
       }
     } else {
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        `review 结束状态为 ${result.status}，未达到 completed 或 rework`,
+      )
     }
   }
   if (stage === 'land') {
     if (finalResult.status !== 'completed' || finalResult.land === undefined)
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        finalResult.status !== 'completed'
+          ? `land 结束状态为 ${finalResult.status}，未达到 completed`
+          : 'land 输出缺少 land 结构化字段',
+      )
     const landedCommit = await resolveCommit(claim.task.worktree_path, finalResult.land.commit)
     if (landedCommit !== after.value.head || after.value.head !== inputCommit)
-      return failStage(claim, stageId, 'STALE_EVIDENCE', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STALE_EVIDENCE',
+        stageUsage,
+        true,
+        `land 提交（${finalResult.land.commit}）与工作区 HEAD（${after.value.head}）或输入提交（${inputCommit}）不一致`,
+      )
     if (finalResult.land.branch !== after.value.branch)
-      return failStage(claim, stageId, 'STALE_EVIDENCE', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STALE_EVIDENCE',
+        stageUsage,
+        true,
+        `land 分支（${finalResult.land.branch}）与当前工作区分支（${after.value.branch}）不一致`,
+      )
     if (!finalResult.land.branch.startsWith('ai/'))
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        `land 分支 ${finalResult.land.branch} 必须以 ai/ 开头`,
+      )
     if (repoBinding === null || finalResult.land.branch === repoBinding.default_branch)
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        repoBinding === null
+          ? '缺少仓库绑定配置，无法校验 land 分支'
+          : `land 分支不能是仓库默认分支 ${repoBinding.default_branch}`,
+      )
     if (finalResult.land.action_intent.remote !== 'origin')
-      return failStage(claim, stageId, 'STAGE_GATE_FAILED', stageUsage, true)
+      return failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        `land action_intent.remote 必须为 origin，实际为 ${finalResult.land.action_intent.remote}`,
+      )
   }
 
   const nextStage = ticketStageAt(ticketStageIndex(stage) + 1)
   const rework = finalResult.status === 'rework'
   if ((rework || verifyReworkDelta > 0) && claim.task.rework_count >= MANAGED_TICKET_REWORK_LIMIT)
-    return failStage(claim, stageId, 'REWORK_LIMIT', stageUsage, true)
+    return failStage(
+      claim,
+      stageId,
+      'REWORK_LIMIT',
+      stageUsage,
+      true,
+      `返工次数已达上限（${claim.task.rework_count}/${MANAGED_TICKET_REWORK_LIMIT}）`,
+    )
   const reviewOutput = finalResult.review
   const finalEvidence: Record<string, unknown> =
     stage === 'review' && finalResult.status === 'completed' && reviewOutput !== undefined
@@ -3941,14 +4390,321 @@ export async function tickManagedTicket(
     if (!persisted.ok) return persisted
     const status = persisted.value
     return ok({ taskId: claim.task.id, status, stage })
-  } catch {
-    return failStage(claim, stageId, 'PERSISTENCE_ERROR', stageUsage, true)
+  } catch (error) {
+    return failStage(
+      claim,
+      stageId,
+      'PERSISTENCE_ERROR',
+      stageUsage,
+      true,
+      error instanceof Error ? error.message : String(error),
+    )
   }
 }
 
 export async function getManagedTicket(id: string): Promise<Result<ManagedTicketTask>> {
   const task = await getManagedTicketTask(id)
   return task === null ? err(makeError('NOT_FOUND', '找不到 managed ticket task')) : ok(task)
+}
+
+export type TicketResumeWorktreeAssessment =
+  | { readonly kind: 'clean'; readonly expectedInput: string }
+  | {
+      readonly kind: 'recoverable'
+      readonly expectedInput: string
+      readonly reason: 'decision_recovery' | 'commit_policy_rework' | 'interrupted_execute'
+    }
+  | {
+      readonly kind: 'adoptable_commit'
+      readonly expectedInput: string
+      readonly head: string
+    }
+  | {
+      readonly kind: 'drifted'
+      readonly expectedInput: string
+      readonly head: string
+      readonly clean: boolean
+    }
+  | {
+      readonly kind: 'missing_worktree'
+      readonly expectedInput: string
+      readonly detail: string
+    }
+
+/**
+ * 评估 PAUSED ticket 在恢复前的 worktree 状态：区分干净工作区、可自动续跑恢复点、
+ * 可通过 `--adopt-commit` 采纳的完整成品提交，以及需要 `--reset-worktree` 备份清理的漂移。
+ */
+export async function assessTicketResumeWorktree(
+  c: PoolClient,
+  task: ManagedTicketTask,
+): Promise<TicketResumeWorktreeAssessment> {
+  const previous = await listManagedTicketStagesInTx(c, task.id)
+  const expectedInput = expectedInputCommit(task, previous)
+  const worktree = await inspectTicketWorktree(task.worktree_path)
+  if (!worktree.ok) {
+    return { kind: 'missing_worktree', expectedInput, detail: worktree.error.detail }
+  }
+  if (worktree.value.clean && worktree.value.head === expectedInput) {
+    return { kind: 'clean', expectedInput }
+  }
+
+  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  if (
+    task.current_stage === 'execute' &&
+    commitPolicyReworkForTask(
+      task.handoff,
+      previous,
+      worktree.value.head,
+      expectedInput,
+      worktree.value.clean,
+    ) !== null
+  ) {
+    return { kind: 'recoverable', expectedInput, reason: 'commit_policy_rework' }
+  }
+
+  if (task.current_stage === 'execute') {
+    const decided = await decisionRecoveryForExecute(
+      task,
+      previous,
+      workflowNode,
+      expectedInput,
+      worktree.value,
+      c,
+    )
+    if (
+      (decided.ok && decided.value !== null) ||
+      (!decided.ok && decided.error.kind === 'PERMISSION_DENIED')
+    ) {
+      return { kind: 'recoverable', expectedInput, reason: 'decision_recovery' }
+    }
+    const interrupted = await interruptedExecuteRecovery(
+      task,
+      task.attempts,
+      task.current_stage,
+      previous,
+      workflowNode,
+      expectedInput,
+      worktree.value,
+      undefined,
+      c,
+    )
+    if (interrupted.ok && interrupted.value !== null) {
+      return { kind: 'recoverable', expectedInput, reason: 'interrupted_execute' }
+    }
+  }
+
+  if (
+    task.current_stage === 'execute' &&
+    worktree.value.clean &&
+    worktree.value.head !== expectedInput &&
+    (await isAncestor(worktree.value.path, expectedInput, worktree.value.head))
+  ) {
+    const changed = await changedFiles(worktree.value.path, expectedInput, worktree.value.head)
+    if (changed.ok && changed.value.length > 0) {
+      return { kind: 'adoptable_commit', expectedInput, head: worktree.value.head }
+    }
+  }
+
+  return {
+    kind: 'drifted',
+    expectedInput,
+    head: worktree.value.head,
+    clean: worktree.value.clean,
+  }
+}
+
+/**
+ * 校验工作区里领先于 `expectedInput` 的已提交成品并写入合法的 `execute` 阶段与
+ * workflow 证据，把 PAUSED 在 `execute` 的 ticket 直接推进到 `READY / verify`。
+ */
+export async function adoptManagedTicketCommitInTx(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  now: string,
+): Promise<Result<{ readonly commit: string; readonly attempt: number }>> {
+  if (task.current_stage !== 'execute') {
+    return err(
+      makeError(
+        'CONFLICT',
+        `只有停在 execute 阶段的 ticket 支持 --adopt-commit，当前阶段为 ${task.current_stage}`,
+      ),
+    )
+  }
+  const loaded = await loadTicketPackage(c, task.package_digest)
+  if (!loaded.ok) return loaded
+  const stageDefinition = loaded.value.package.stages.find((entry) => entry.stage === 'execute')
+  if (stageDefinition === undefined) {
+    return err(makeError('PROTOCOL_ERROR', '固定包缺少 execute 阶段定义'))
+  }
+
+  const previous = await listManagedTicketStagesInTx(c, task.id)
+  const expectedInput = expectedInputCommit(task, previous)
+  const worktree = await inspectTicketWorktree(task.worktree_path)
+  if (!worktree.ok) return err(makeError('WORKSPACE_ERROR', worktree.error.detail))
+  const isolated = await isolationViolations(worktree.value.path)
+  if (!isolated.ok) return isolated
+  if (!worktree.value.clean) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        'WORKTREE_DIRTY: worktree 仍有未提交改动，无法按成品 commit 采纳；请先提交或使用 --reset-worktree 备份重置',
+      ),
+    )
+  }
+  const head = worktree.value.head
+  if (head === expectedInput) {
+    return err(
+      makeError('STAGE_GATE_FAILED', `worktree HEAD ${head} 与绑定输入一致，没有可采纳的新 commit`),
+    )
+  }
+  if (!(await isAncestor(worktree.value.path, expectedInput, head))) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `WORKTREE_DRIFT: worktree HEAD ${head} 不是绑定输入 ${expectedInput} 的后代，拒绝采纳`,
+      ),
+    )
+  }
+  const delta = await changedFiles(worktree.value.path, expectedInput, head)
+  if (!delta.ok) return delta
+  if (delta.value.length === 0) {
+    return err(makeError('STAGE_GATE_FAILED', '成品 commit 相对绑定输入没有文件改动，拒绝采纳'))
+  }
+  const changedDiff = await diffDigest(worktree.value.path, task.baseline_commit, head)
+  if (!changedDiff.ok) return changedDiff
+
+  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  if (workflowNode !== null) {
+    const allChanged = await changedFiles(worktree.value.path, task.baseline_commit, head)
+    if (!allChanged.ok) return allChanged
+    const outside = allChanged.value.filter(
+      (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
+    )
+    if (outside.length > 0) {
+      return err(
+        makeError(
+          'STAGE_GATE_FAILED',
+          formatScopeViolationDetail({
+            context: '成品 commit',
+            taskId: task.id,
+            allowedScopes: workflowNode.scope_paths,
+            workflowScopes: workflowNode.workflow_scope_paths,
+            outside,
+            suggestAdoptCommit: true,
+          }),
+        ),
+      )
+    }
+  }
+
+  const repoBinding = await getRepoBinding(task.repo_id)
+  const repoCommitPolicy = repoBinding?.commit_policy ?? {}
+  if (Object.keys(repoCommitPolicy).length > 0) {
+    const commits = await listCommitsInRange(worktree.value.path, expectedInput, head)
+    if (!commits.ok) return commits
+    const policyCheck = validateManagedCommitList(repoCommitPolicy, commits.value)
+    if (!policyCheck.ok) {
+      return err(
+        makeError('STAGE_GATE_FAILED', `COMMIT_POLICY_VIOLATION: ${policyCheck.error.detail}`),
+      )
+    }
+  }
+
+  const projectBinding = parseProjectVerificationBinding(task.project_verification)
+  if (!projectBinding.ok) return projectBinding
+  const verificationDigest =
+    projectBinding.value === null ? undefined : projectVerificationDigest(projectBinding.value)
+
+  const stageId = randomUUID()
+  const attempt = Math.max(task.attempts, ...previous.map((record) => record.attempt), 0) + 1
+  const gateDigest = stageGateDigest(stageDefinition)
+  const inputDigest = sha256CanonicalJson({
+    adopted_commit: head,
+    expected_input: expectedInput,
+    package_digest: task.package_digest,
+  })
+  const result: ManagedTicketStageResult = {
+    schema_version: '1.0',
+    stage: 'execute',
+    status: 'completed',
+    summary: `控制面校验并采纳已提交成品 ${head}，进入 verify`,
+    commit: head,
+    worktree_head: head,
+  }
+  const evidence = {
+    git: {
+      baseline_commit: task.baseline_commit,
+      input_commit: expectedInput,
+      output_commit: head,
+      branch: worktree.value.branch,
+      clean: true,
+      diff_digest: changedDiff.value,
+    },
+    checks: [],
+    review: null,
+    land: null,
+    adopted_commit: {
+      source: 'ticket_resume',
+      adopted_at: now,
+      previous_input_commit: expectedInput,
+    },
+  }
+  const outputDigest = sha256CanonicalJson(result)
+  const evidenceDigest = sha256CanonicalJson(evidence)
+
+  await c.query(
+    `INSERT INTO managed_ticket_stage(
+       id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,output_commit,
+       input_digest,output_digest,evidence_digest,result,evidence,usage,gate_digest,ended_at
+     ) VALUES($1,$2,'execute',$3,'SUCCEEDED',$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14,$15)`,
+    [
+      stageId,
+      task.id,
+      attempt,
+      task.package_digest,
+      task.baseline_commit,
+      expectedInput,
+      head,
+      inputDigest,
+      outputDigest,
+      evidenceDigest,
+      JSON.stringify(result),
+      JSON.stringify(evidence),
+      JSON.stringify(ZERO_USAGE),
+      gateDigest,
+      now,
+    ],
+  )
+  if (workflowNode !== null) {
+    await invalidateNodeEvidence(
+      c,
+      workflowNode.workflow_id,
+      workflowNode.id,
+      'execute commit adopted by ticket-resume',
+      ['execute'],
+    )
+  }
+  await recordWorkflowStageEvidence(
+    c,
+    workflowNode,
+    'execute',
+    stageDefinition,
+    head,
+    changedDiff.value,
+    '',
+    result,
+    evidence,
+    verificationDigest === undefined ? undefined : task.package_digest,
+  )
+  await ticketEvent(c, task.id, 'ManagedTicketCommitAdopted', {
+    stageId,
+    attempt,
+    expectedInputCommit: expectedInput,
+    adoptedCommit: head,
+    diffDigest: changedDiff.value,
+  })
+  return ok({ commit: head, attempt })
 }
 
 export { claimManagedTicketTask, listManagedTicketStages, TICKET_STAGE_ORDER }

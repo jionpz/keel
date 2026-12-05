@@ -8,8 +8,8 @@
 
 | 角色 | 职责 |
 |---|---|
-| `ingress` | 扫描已注册 GitHub repo 的 open issue，创建 `remote_mirror` 基线的 `managed_workflow`，并执行关闭对账与 PR 未合并重驱动；`--no-ingress` 关闭 |
-| `managed` | 天问决策、调查、ticket 与 workflow 四类工作轮转推进 |
+| `ingress` | 扫描已注册 GitHub repo 的 open issue，创建 `remote_mirror` 基线的 `managed_workflow`，并执行关闭对账与 PR 未合并重驱动；`--no-ingress` 关闭，`--ingress-concurrency <n>`（兼容别名 `--concurrency`，默认 3，范围 1–64）控制接入在途驱动并发 |
+| `managed` | 解耦式执行池（`createManagedPoolComponent`）：1 条编排协调协程（`decision` / `investigation` / `workflow`，`inlineTicket=false` 不内联跑 ticket）与 N 条并发 `ticket` 执行协程（`--workers <n>` / `KEEL_TICKET_WORKERS`，默认 1，范围 0–64） |
 | `memory` | 只生成项目摘要 DRAFT，不自动发布 |
 | `outbox` | 回查 `UNCERTAIN` 动作、运行受控 action gateway（`push_and_pr` / `merge_pr`），并投递 `managed` 事件的 `issue_delivery` 回写评论 |
 | `checks` | required checks 轮询 |
@@ -49,9 +49,11 @@
 - `service` 自身另有周期心跳，避免它的长时间运行被误判为 `STALE`；
 - 健康写入失败只记日志，不改变已开始的业务 tick。
 
-managed 的四类队列共享轮转游标；有决策待办不意味着可以饿死 ticket/workflow。
-可预期的单队列错误保留在 `failed_phases`，该组件仍尝试其他队列，并以
-`DEGRADED` 上报，直到失败队列自身恢复。未预期异常仍走组件退避。
+`serve` 使用 `createManagedPoolComponent` 将编排协调（`decision` / `investigation` / `workflow`）与 `ticket` 阶段执行解耦：
+- 协调协程以 `inlineTicket=false` 调度工作流：仅执行图规划、同步节点、归档 `PR_READY`、物化所有已解除阻塞的节点并重算工作流状态，不等待已物化 `READY` ticket 执行，避免单张慢票对其他 `READY` / `ROUTING` 工作流造成队头阻塞；
+- N 条 `ticket` 协程并发通过 `SKIP LOCKED` 认领并推进 `READY` ticket；设置 `--workers 0` 或 `KEEL_TICKET_WORKERS=0` 时仅运行协调协程，由外部 `keel managed ticket-worker`（模板见 `deploy/systemd/keel-serve.service` 与 `deploy/systemd/keel-ticket-worker@.service`）横向分担执行。
+单次 `createManagedComponent`（四队列顺序轮转 `tick`）仍保留给单轮确定性测试与单次调度调用。
+可预期的单队列错误保留在 `failed_phases`，其余协程继续推进队列，未预期异常按组件退避恢复。
 
 `keel service-status` / `keel service-health` 只读 `worker_health` 与队列表；
 查询本身不认领、不调用模型、不访问 GitHub。必需组件为 `service/managed/memory/outbox/checks`，`ingress` 是可选组件。

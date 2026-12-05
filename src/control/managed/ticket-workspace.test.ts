@@ -12,7 +12,7 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, test } from 'vitest'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { assertPrivateGitDirectory } from '../../shared/private-git.js'
 import {
@@ -21,6 +21,7 @@ import {
   createTicketRepository,
   diffDigest,
   inspectTicketWorktree,
+  snapshotAndResetWorktree,
   workingTreeChangedFiles,
 } from './ticket-workspace.js'
 
@@ -206,4 +207,68 @@ it('committedRepoConfigDigest 正确区分缺失、正常 JSON 与符号链接',
   git(repo, 'commit', '-m', 'symlink jstack config')
   const symlinkHead = git(repo, 'rev-parse', 'HEAD')
   expect(await committedRepoConfigDigest(repo, symlinkHead)).toBe(sha256Text('outside-repo-config'))
+})
+
+test('snapshotAndResetWorktree 对 HEAD 漂移保留备份 ref 并 reset 回绑定输入', async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'keel-wt-reset-clean-')))
+  roots.push(base)
+  const repo = join(base, 'repo')
+  await mkdir(repo, { recursive: true })
+  git(repo, 'init', '-b', 'main')
+  git(repo, 'config', 'user.name', 'Test')
+  git(repo, 'config', 'user.email', 'test@example.com')
+  await writeFile(join(repo, 'README.md'), 'init\n')
+  git(repo, 'add', 'README.md')
+  git(repo, 'commit', '-m', 'init')
+  const expectedInput = git(repo, 'rev-parse', 'HEAD')
+  await writeFile(join(repo, 'drift.txt'), 'committed drift\n')
+  git(repo, 'add', 'drift.txt')
+  git(repo, 'commit', '-m', 'drift commit')
+  const driftHead = git(repo, 'rev-parse', 'HEAD')
+
+  const res = await snapshotAndResetWorktree(
+    repo,
+    expectedInput,
+    '11111111-2222-3333-4444-555555555555',
+    '2026-12-05T07:00:00Z',
+  )
+  expect(res.ok).toBe(true)
+  if (!res.ok) return
+  expect(res.value.fromHead).toBe(driftHead)
+  expect(res.value.toHead).toBe(expectedInput)
+  expect(res.value.hadDirtyWip).toBe(false)
+  expect(res.value.backupCommit).toBe(driftHead)
+  expect(git(repo, 'rev-parse', 'HEAD')).toBe(expectedInput)
+  expect(git(repo, 'rev-parse', res.value.backupRef)).toBe(driftHead)
+})
+
+test('snapshotAndResetWorktree 对含 untracked 的脏 WIP 创建快照 commit 后安全清理', async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'keel-wt-reset-dirty-')))
+  roots.push(base)
+  const repo = join(base, 'repo')
+  await mkdir(repo, { recursive: true })
+  git(repo, 'init', '-b', 'main')
+  git(repo, 'config', 'user.name', 'Test')
+  git(repo, 'config', 'user.email', 'test@example.com')
+  await writeFile(join(repo, 'README.md'), 'init\n')
+  git(repo, 'add', 'README.md')
+  git(repo, 'commit', '-m', 'init')
+  const expectedInput = git(repo, 'rev-parse', 'HEAD')
+  await writeFile(join(repo, 'README.md'), 'modified tracked\n')
+  await writeFile(join(repo, 'wip-untracked.ts'), 'export const wip = 1\n')
+
+  const res = await snapshotAndResetWorktree(
+    repo,
+    expectedInput,
+    'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    '2026-12-05T07:05:00Z',
+  )
+  expect(res.ok).toBe(true)
+  if (!res.ok) return
+  expect(res.value.hadDirtyWip).toBe(true)
+  expect(git(repo, 'rev-parse', 'HEAD')).toBe(expectedInput)
+  expect(git(repo, 'status', '--short')).toBe('')
+  const tree = git(repo, 'ls-tree', '-r', '--name-only', res.value.backupRef)
+  expect(tree).toContain('wip-untracked.ts')
+  expect(git(repo, 'show', `${res.value.backupRef}:README.md`)).toBe('modified tracked')
 })

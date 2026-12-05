@@ -23,7 +23,7 @@ export type HarnessId = ModelHarness
 
 /**
  * 解析模型 id，**不**套缺省。CLI `--model` > env `KEEL_MODEL`；都没有 → `undefined`。
- * 空白 / 只写标志 → `CAPABILITY_UNSUPPORTED`。
+ * 空白 / 只写标志 → `CONFIG_INVALID`。
  */
 export function resolveOptionalModel(
   cli: string | number | boolean | undefined,
@@ -42,7 +42,7 @@ export function resolveOptionalModel(
 
 /**
  * `--harness` > `KEEL_HARNESS` > 缺省 `omp`。
- * 非法 / 空白 / 只写标志 → `CAPABILITY_UNSUPPORTED`，不静默回退 omp。
+ * 非法 / 空白 / 只写标志 → `CONFIG_INVALID`，不静默回退 omp。
  */
 export function resolveHarness(
   cli: string | number | boolean | undefined,
@@ -60,7 +60,7 @@ function parseHarnessToken(
   if (typeof raw === 'boolean') {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `${source} 需要 ${HARNESS_IDS.join(' | ')}。只写标志没有值等同空白，` +
           '空白 harness 会静默回退缺省 omp，拒绝。',
       ),
@@ -69,17 +69,14 @@ function parseHarnessToken(
   const trimmed = String(raw).trim()
   if (trimmed === '') {
     return err(
-      makeError(
-        'CAPABILITY_UNSUPPORTED',
-        `${source} 为空。空白 harness 会静默回退缺省 omp，拒绝。`,
-      ),
+      makeError('CONFIG_INVALID', `${source} 为空。空白 harness 会静默回退缺省 omp，拒绝。`),
     )
   }
   const found = HARNESS_IDS.find((id) => trimmed === id)
   if (found === undefined) {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `${source} 只接受 ${HARNESS_IDS.join(' | ')},收到:${trimmed}。` +
           '拼错的取值不能静默退化成 omp。',
       ),
@@ -111,14 +108,14 @@ function parseModelToken(
   if (typeof raw === 'boolean') {
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
+        'CONFIG_INVALID',
         `${source} 需要一个非空模型 id。只写标志没有值等同空白，空白值不等于未指定，拒绝。`,
       ),
     )
   }
   const trimmed = String(raw).trim()
   if (trimmed === '') {
-    return err(makeError('CAPABILITY_UNSUPPORTED', `${source} 为空。空白值不等于未指定，拒绝。`))
+    return err(makeError('CONFIG_INVALID', `${source} 为空。空白值不等于未指定，拒绝。`))
   }
   return ok(trimmed)
 }
@@ -165,7 +162,7 @@ export function parseWallClock(raw: unknown): Result<number | undefined> {
   if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) return ok(raw)
   return err(
     makeError(
-      'CAPABILITY_UNSUPPORTED',
+      'CONFIG_INVALID',
       `--wall-clock 只接受正整数秒（例如 600），收到:${stringifyArg(raw)}。`,
     ),
   )

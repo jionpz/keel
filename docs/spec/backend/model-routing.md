@@ -197,7 +197,7 @@ stage / role 条目，而不只检查当前可能要跑的那一条：
 
 ## 配置错误必须启动即失败
 
-以下情况都返回 `CAPABILITY_UNSUPPORTED`，且发生在任何 DB 写入或 ingest 之前：
+以下情况都返回 `CONFIG_INVALID`（替代历史上与 Adapter 能力冲突混用的 `CAPABILITY_UNSUPPORTED`），且发生在任何 DB 写入或 ingest 之前：
 
 - `KEEL_MODEL_PROFILE` 为空或含非法字符；
 - profile 文件里的 profile 名无法被 `KEEL_MODEL_PROFILE` 选中；

@@ -14,7 +14,7 @@ import type {
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { asOwner, asOwnerTx, asRole, closePool, getPool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
-import { managedBaselineBranch } from '../../fact/git-workspace.js'
+import { GitWorkspace, managedBaselineBranch } from '../../fact/git-workspace.js'
 import type { DelegationPolicyVersion, JstackRoutePlan } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { MANAGED_STAGE_CLEANUP_MS } from '../../shared/managed-limits.js'
@@ -25,7 +25,7 @@ import { answerCheckReobservation, requestCheckReobservation } from './check-rec
 import { listCheckEvidence } from './check-store.js'
 import { answerManagedTicketDecision, recordDelegationPolicy } from './decision-store.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from './route-test-utils.js'
-import { cancelManagedTicket, pauseManagedTicket } from './ticket-control.js'
+import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import { type ManagedTicketWorker, tickManagedTicket } from './ticket-runtime.js'
 import { claimManagedTicketTask, withManagedTicketClaim } from './ticket-store.js'
 import { waitForTicketLockWaiter } from './ticket-test-utils.js'
@@ -1048,7 +1048,10 @@ describe('managed workflow runtime', () => {
       },
     }
 
-    for (const reason of ['ticket_id 重复：215', `external_issue 重复：${externalIssue}`]) {
+    for (const reason of [
+      'SCHEMA_VIOLATION: ticket_id 重复：215',
+      `SCHEMA_VIOLATION: external_issue 重复：${externalIssue}`,
+    ]) {
       expect(await tickManagedWorkflow(worker, seeded.workflowId)).toMatchObject({
         ok: true,
         value: { status: 'PAUSED', action: 'plan_rejected', error: reason },
@@ -1093,7 +1096,7 @@ describe('managed workflow runtime', () => {
       },
     }
     for (const [action, error] of [
-      ['plan_rejected', 'route S 需要 1..1 个 ticket，实际 2'],
+      ['plan_rejected', 'SCHEMA_VIOLATION: route S 需要 1..1 个 ticket，实际 2'],
       ['plan_failed', 'CAPABILITY_UNSUPPORTED: offline'],
     ]) {
       expect(await tickManagedWorkflow(worker, seeded.workflowId)).toMatchObject({
@@ -2054,7 +2057,8 @@ describe('managed workflow runtime', () => {
         node.ticket_task_id,
       ]),
     )
-    expect(ticket.rows[0]?.last_error).toBe('SCOPE_VIOLATION')
+    expect(ticket.rows[0]?.last_error).toContain('SCOPE_VIOLATION:')
+    expect(ticket.rows[0]?.last_error).toContain('README.md')
   })
 })
 
@@ -2331,5 +2335,348 @@ describe('managed ingress remote mirror baseline', () => {
         c.query("UPDATE managed_workflow SET baseline_source='local' WHERE id=$1", [created.value]),
       ),
     ).rejects.toThrow('managed workflow baseline source is immutable')
+  })
+
+  it('ticket 阶段失败携带 CONFIG_INVALID detail 透传到 ManagedWorkflowStatusChanged 与 issue_delivery 回写', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'pr_ready',
+      externalIssue: 'acme/repo#286',
+    })
+    // 启用 repo writeback，验证回写携带完整 detail
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE repo SET issue_writeback='comment', remote_url='https://github.com/acme/repo.git' WHERE id=$1`,
+        [seeded.repoId],
+      )
+    })
+
+    const worker: ManagedWorkflowWorker = {
+      ...happyWorker(),
+      run: async () => ({
+        ok: false as const,
+        error: makeError('CONFIG_INVALID', 'KEEL_MODEL_PROFILES_FILE 缺少 claude 路由表'),
+        usage: ZERO_USAGE,
+      }),
+    }
+    const materialize = await tickManagedWorkflow(worker, seeded.workflowId)
+    expect(materialize).toMatchObject({
+      ok: true,
+      value: { status: 'READY', action: 'materialized' },
+    })
+
+    const failedTick = await tickManagedWorkflow(worker, seeded.workflowId)
+    expect(failedTick).toMatchObject({
+      ok: true,
+      value: {
+        status: 'PAUSED',
+        action: 'ticketed',
+      },
+    })
+    if (!failedTick.ok || failedTick.value === null) return
+    expect(failedTick.value.error).toContain('CONFIG_INVALID')
+    expect(failedTick.value.error).toContain('KEEL_MODEL_PROFILES_FILE 缺少 claude 路由表')
+
+    const deliveries = await asRole('keel_control', (c) =>
+      c.query<{ body: string; event_name: string }>(
+        `SELECT body, event_name FROM issue_delivery WHERE managed_workflow_id=$1 ORDER BY id DESC LIMIT 1`,
+        [seeded.workflowId],
+      ),
+    )
+    expect(deliveries.rows[0]?.event_name).toBe('paused')
+    expect(deliveries.rows[0]?.body).toContain('CONFIG_INVALID')
+    expect(deliveries.rows[0]?.body).toContain('KEEL_MODEL_PROFILES_FILE 缺少 claude 路由表')
+  })
+
+  it('ticket-resume --adopt-commit 推进到 verify 后可完整走完并归档，workflow-retry 自动备份并重置漂移 worktree', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+    })
+    await tickManagedWorkflow(happyWorker(), seeded.workflowId)
+    const node = await nodeRow(seeded.workflowId, 'ticket-1')
+    const task = await asRole('keel_control', (c) =>
+      c.query<{ worktree_path: string; baseline_commit: string }>(
+        'SELECT worktree_path, baseline_commit FROM managed_ticket_task WHERE id=$1',
+        [node.ticket_task_id],
+      ),
+    )
+    const wt = task.rows[0]?.worktree_path
+    if (wt === undefined) throw new Error('missing ticket task row')
+
+    // 在 worktree 提交合规成品后暂停，再用 --adopt-commit 接续完成至 archive DONE
+    const finished = await commitFile(wt, 'src/adopted.ts', 'export const adopted = true\n')
+    await pauseManagedTicket(
+      node.ticket_task_id,
+      'simulate pause after commit',
+      new Date().toISOString(),
+    )
+    const adopted = await resumeManagedTicket(node.ticket_task_id, new Date().toISOString(), {
+      mode: 'adopt-commit',
+    })
+    expect(adopted).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify', adoptedCommit: finished },
+    })
+
+    const ticks = await tickUntil(
+      seeded.workflowId,
+      happyWorker(),
+      (res) => res.status === 'DONE',
+      15,
+    )
+    expect(ticks.at(-1)?.status).toBe('DONE')
+
+    // 再测 workflow-retry 对非自动恢复的越界/漂移失败节点自动备份 + reset
+    const driftWf = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+    })
+    const outOfScopeWorker = workerWith(async (input) => {
+      if (input.stage === 'execute') {
+        const commit = await commitFile(input.workspace_path, 'outside.txt', 'drift\n')
+        return success('execute', { commit, worktree_head: commit })
+      }
+      return success(input.stage)
+    })
+    await tickUntil(driftWf.workflowId, outOfScopeWorker, (res) => res.status === 'PAUSED', 10)
+    const driftNode = await nodeRow(driftWf.workflowId, 'ticket-1')
+    const driftTask = await asRole('keel_control', (c) =>
+      c.query<{ worktree_path: string; baseline_commit: string }>(
+        'SELECT worktree_path, baseline_commit FROM managed_ticket_task WHERE id=$1',
+        [driftNode.ticket_task_id],
+      ),
+    )
+    const driftRow = driftTask.rows[0]
+    if (driftRow === undefined) throw new Error('missing drift task row')
+    expect(await head(driftRow.worktree_path)).not.toBe(driftRow.baseline_commit)
+
+    const retried = await retryManagedWorkflow(driftWf.workflowId)
+    expect(retried).toMatchObject({
+      ok: true,
+      value: { status: 'READY', retriedNodes: ['ticket-1'] },
+    })
+    expect(await head(driftRow.worktree_path)).toBe(driftRow.baseline_commit)
+
+    const cleanedEvents = await asRole('keel_control', (c) =>
+      c.query<{ payload: Record<string, unknown> }>(
+        `SELECT payload FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedTicketWorktreeCleaned'`,
+        [driftNode.ticket_task_id],
+      ),
+    )
+    expect(cleanedEvents.rows).toHaveLength(1)
+    expect(cleanedEvents.rows[0]?.payload).toMatchObject({
+      reason: 'workflow_retry_reset',
+    })
+    expect(String(cleanedEvents.rows[0]?.payload.backupRef)).toMatch(/^refs\/keel\/backups\//)
+  })
+
+  it('inlineTicket=false 时跳过已物化但仍在运行 ticket 的 workflow 并在完成后重新接管归档，withManagedMirrorLock 串行化同仓操作', async () => {
+    const wfA = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#2841',
+    })
+    const wfB = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#2842',
+    })
+
+    // 1. 第一轮 inlineTicket=false 物化 wfA（但不内联跑 execute）
+    const first = await tickManagedWorkflow(happyWorker(), undefined, { inlineTicket: false })
+    expect(first).toMatchObject({
+      ok: true,
+      value: { workflowId: wfA.workflowId, status: 'READY', action: 'materialized' },
+    })
+    const nodeA = await nodeRow(wfA.workflowId, 'ticket-1')
+    expect(nodeA.status).toBe('READY')
+
+    // 2. wfA 节点已在 READY 等 ticket worker 执行；inlineTicket=false 跳过 wfA 直接物化 wfB
+    const second = await tickManagedWorkflow(happyWorker(), undefined, { inlineTicket: false })
+    expect(second).toMatchObject({
+      ok: true,
+      value: { workflowId: wfB.workflowId, status: 'READY', action: 'materialized' },
+    })
+
+    // 3. 当 wfA 和 wfB 都在 READY/RUNNING 且没有其他未物化工作流时，inlineTicket=false 返回 null（不空转抢锁）
+    const idle = await tickManagedWorkflow(happyWorker(), undefined, { inlineTicket: false })
+    expect(idle).toEqual(ok(null))
+
+    // 4. ticket worker 跑完 wfA 的 execute→verify→review→land 到达 PR_READY 后，coordinator 重新认领 wfA 并归档 DONE
+    const worker = happyWorker()
+    for (let i = 0; i < 4; i++) {
+      await tickManagedTicket(worker, nodeA.ticket_task_id)
+    }
+    const archived = await tickManagedWorkflow(worker, undefined, { inlineTicket: false })
+    expect(archived).toMatchObject({
+      ok: true,
+      value: { workflowId: wfA.workflowId, status: 'DONE' },
+    })
+
+    // 5. 同仓 bare mirror 锁互斥串行执行
+    const lockRoot = await realpath(await mkdtemp(join(tmpdir(), 'keel-mirror-lock-')))
+    try {
+      const ws = new GitWorkspace({ root: lockRoot })
+      const timeline: string[] = []
+      let releaseFirst!: () => void
+      const firstEntered = new Promise<void>((resolve) => {
+        void ws.withManagedMirrorLock(wfA.repoId, 'clone-1', async () => {
+          timeline.push('enter-1')
+          resolve()
+          await new Promise<void>((done) => {
+            releaseFirst = done
+          })
+          timeline.push('exit-1')
+          return ok(1)
+        })
+      })
+      await firstEntered
+      const secondDone = ws.withManagedMirrorLock(wfA.repoId, 'clone-2', async () => {
+        timeline.push('enter-2')
+        timeline.push('exit-2')
+        return ok(2)
+      })
+      await new Promise((r) => setTimeout(r, 30))
+      expect(timeline).toEqual(['enter-1'])
+      releaseFirst()
+      await secondDone
+      expect(timeline).toEqual(['enter-1', 'exit-1', 'enter-2', 'exit-2'])
+    } finally {
+      await rm(lockRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('状态同步与协调认领不消耗 workflow attempts，预算满时保护在途/已成功票，真耗尽带诊断并支持 retry 扩容 (#287)', async () => {
+    // 1. READY 图协调（inlineTicket=false）与 WAITING/PAUSED 同步不增加 workflow.attempts
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#2871',
+    })
+    const before = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!before.ok) throw new Error(before.error.detail)
+    const initialAttempts = before.value.workflow.attempts
+
+    const mat = await tickManagedWorkflow(happyWorker(), undefined, { inlineTicket: false })
+    expect(mat).toMatchObject({
+      ok: true,
+      value: { workflowId: seeded.workflowId, action: 'materialized', status: 'READY' },
+    })
+    const afterMat = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!afterMat.ok) throw new Error(afterMat.error.detail)
+    expect(afterMat.value.workflow.attempts).toBe(initialAttempts)
+
+    // 2. 即使 workflow attempts 已被规划耗时占满到 max_attempts：
+    //    2a) 若有 ticket 正在 RUNNING，claimManagedWorkflow 延后而不是判 FAILED
+    const node = await nodeRow(seeded.workflowId, 'ticket-1')
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_workflow
+         SET status='RUNNING',lease_token=gen_random_uuid(),
+             lease_until=now() - interval '10 seconds',
+             attempts=10,max_attempts=10
+         WHERE id=$1`,
+        [seeded.workflowId],
+      )
+      await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [
+        node.ticket_task_id,
+      ])
+    })
+    const deferredClaim = await claimManagedWorkflow(new Date().toISOString(), seeded.workflowId)
+    expect(deferredClaim).toBeNull()
+    const deferredProj = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!deferredProj.ok) throw new Error(deferredProj.error.detail)
+    expect(deferredProj.value.workflow.status).toBe('READY')
+    expect(
+      deferredProj.value.workflow.status !== 'FAILED',
+      '在途 ticket 未落地时不能把工作流判死',
+    ).toBe(true)
+
+    //    2b) 若 ticket 已经完成至 DONE/PR_READY，即使工作流 attempts=max_attempts 仍放行同步并归档 DONE
+    await tickManagedTicket(happyWorker(), node.ticket_task_id)
+    for (let i = 0; i < 4; i++) {
+      await asOwner((c) =>
+        c.query(`UPDATE managed_ticket_task SET status='READY' WHERE id=$1 AND status='RUNNING'`, [
+          node.ticket_task_id,
+        ]),
+      )
+      await tickManagedTicket(happyWorker(), node.ticket_task_id)
+    }
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_workflow
+         SET status='RUNNING',lease_token=gen_random_uuid(),
+             lease_until=now() - interval '10 seconds',
+             attempts=10,max_attempts=10
+         WHERE id=$1`,
+        [seeded.workflowId],
+      ),
+    )
+    const archived = await tickManagedWorkflow(happyWorker(), seeded.workflowId)
+    expect(archived).toMatchObject({
+      ok: true,
+      value: { workflowId: seeded.workflowId, status: 'DONE' },
+    })
+
+    // 3. 真正在无图且无在途票时耗尽预算 → 判 FAILED 且 last_error + event 含最近认领诊断
+    const routingExhausted = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      importPlan: false,
+      externalIssue: 'acme/widget#2872',
+    })
+    await asOwner((c) =>
+      c.query(`UPDATE managed_workflow SET attempts=5,max_attempts=5 WHERE id=$1`, [
+        routingExhausted.workflowId,
+      ]),
+    )
+    const exhaustedClaim = await claimManagedWorkflow(
+      new Date().toISOString(),
+      routingExhausted.workflowId,
+    )
+    expect(exhaustedClaim).toBeNull()
+    const failedProj = await getManagedWorkflowProjection(routingExhausted.workflowId)
+    if (!failedProj.ok) throw new Error(failedProj.error.detail)
+    expect(failedProj.value.workflow.status).toBe('FAILED')
+    expect(failedProj.value.workflow.last_error).toContain('ATTEMPT_LIMIT:')
+    expect(failedProj.value.workflow.last_error).toContain('5/5')
+
+    // 4. PAUSED 规划重试在 attempts >= max_attempts 时自动扩容 max_attempts 而不丢历史计数
+    const pausedRetry = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      importPlan: false,
+      externalIssue: 'acme/widget#2873',
+    })
+    await asOwner((c) =>
+      c.query(`UPDATE managed_workflow SET status='PAUSED',attempts=8,max_attempts=8 WHERE id=$1`, [
+        pausedRetry.workflowId,
+      ]),
+    )
+    const retried = await retryManagedWorkflow(pausedRetry.workflowId)
+    expect(retried).toMatchObject({ ok: true, value: { status: 'ROUTING' } })
+    const afterRetry = await getManagedWorkflowProjection(pausedRetry.workflowId)
+    if (!afterRetry.ok) throw new Error(afterRetry.error.detail)
+    expect(afterRetry.value.workflow.attempts).toBe(8)
+    expect(afterRetry.value.workflow.max_attempts).toBe(13)
+  })
+
+  it('buildPlanContext 包含覆盖伴生测试/共享模块/文档配置的 plan_scope_guidance (#288)', async () => {
+    let seenSections: readonly { id: string; content: string }[] = []
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      importPlan: false,
+      externalIssue: 'acme/widget#2881',
+    })
+    const worker: ManagedWorkflowWorker = {
+      ...happyWorker(),
+      plan: async (input) => {
+        seenSections = input.context.sections.map((s) => ({ id: s.id, content: s.content }))
+        return {
+          ok: true,
+          value: {
+            output: fixtureRoutePlan('S', 1),
+            usage: ZERO_USAGE,
+          },
+          usage: ZERO_USAGE,
+        }
+      },
+    }
+    const planned = await tickManagedWorkflow(worker, seeded.workflowId)
+    expect(planned).toMatchObject({ ok: true, value: { status: 'READY', action: 'planned' } })
+    const guidance = seenSections.find((s) => s.id === 'plan_scope_guidance')
+    expect(guidance?.content).toContain('伴生测试目录')
+    expect(guidance?.content).toContain('patterns')
+    expect(guidance?.content).toContain('package.json')
   })
 })

@@ -55,29 +55,31 @@ export function parseIntervalMs(raw: unknown): Result<number> {
   if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) return ok(raw)
   return err(
     makeError(
-      'CAPABILITY_UNSUPPORTED',
+      'CONFIG_INVALID',
       `--interval 只接受正整数毫秒（例如 60000），收到:${describeArg(raw)}。` +
         '非法值不会静默回退到 60000 —— 那会让人以为轮询间隔已经改过。',
     ),
   )
 }
 
-/** `--concurrency <n>`：缺省取全局 RUNNING 上限。 */
+export const MAX_INGRESS_CONCURRENCY = 64
+
+/** `--concurrency <n>`：缺省取 3，允许范围 1-64。 */
 export function parseConcurrency(raw: unknown): Result<number> {
   if (raw === undefined) return ok(DEFAULT_MAX_RUNNING_RUNS)
-  if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) {
-    if (raw <= DEFAULT_MAX_RUNNING_RUNS) return ok(raw)
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1) {
+    if (raw <= MAX_INGRESS_CONCURRENCY) return ok(raw)
     return err(
       makeError(
-        'CAPABILITY_UNSUPPORTED',
-        `--concurrency 不能超过全局 RUNNING 上限 ${DEFAULT_MAX_RUNNING_RUNS}，收到:${describeArg(raw)}。`,
+        'CONFIG_INVALID',
+        `--concurrency 不能超过 ${MAX_INGRESS_CONCURRENCY}，收到:${describeArg(raw)}。`,
       ),
     )
   }
   return err(
     makeError(
-      'CAPABILITY_UNSUPPORTED',
-      `--concurrency 只接受 1-${DEFAULT_MAX_RUNNING_RUNS} 的整数，收到:${describeArg(raw)}。`,
+      'CONFIG_INVALID',
+      `--concurrency 只接受 1-${MAX_INGRESS_CONCURRENCY} 的整数，收到:${describeArg(raw)}。`,
     ),
   )
 }
@@ -143,7 +145,7 @@ const HELP = `用法: keel poller [--interval <ms>] [--concurrency <n>]
 
 选项:
   --interval <ms>      两轮之间的等待毫秒数(默认 ${DEFAULT_INTERVAL_MS});只接受正整数
-  --concurrency <n>    同时在途的驱动数(默认 ${DEFAULT_MAX_RUNNING_RUNS});只接受 1-${DEFAULT_MAX_RUNNING_RUNS} 的整数
+  --concurrency <n>    同时在途的驱动数(默认 ${DEFAULT_MAX_RUNNING_RUNS});只接受 1-${MAX_INGRESS_CONCURRENCY} 的整数
   --model <id>         也可设 KEEL_MODEL;未指定时不传 --model,由 harness 自己的配置决定
   --harness omp|claude|pi|codex
                        缺省 omp,也可设 KEEL_HARNESS;非法值拒绝

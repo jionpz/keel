@@ -15,7 +15,13 @@ import {
   type RepoRow,
 } from '../ingress/poller.js'
 import type { CancelOutcome, IngestedTask, IssueState } from '../ingress/reconcile.js'
-import { type PollerMainDeps, parseConcurrency, parseIntervalMs, pollerMain } from './poller.js'
+import {
+  MAX_INGRESS_CONCURRENCY,
+  type PollerMainDeps,
+  parseConcurrency,
+  parseIntervalMs,
+  pollerMain,
+} from './poller.js'
 
 const REPO: RepoRow = {
   id: 'repo-a',
@@ -106,7 +112,7 @@ describe('parseIntervalMs', () => {
       const r = parseIntervalMs(raw)
       expect(r.ok).toBe(false)
       if (r.ok) return
-      expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+      expect(r.error.kind).toBe('CONFIG_INVALID')
       expect(r.error.retryable).toBe(false)
     }
   })
@@ -291,12 +297,17 @@ describe('pollerMain · managed 依赖接线', () => {
 })
 
 describe('parseConcurrency & --concurrency', () => {
-  it('接入层缺省值与全局 RUNNING 上限不漂移', () => {
+  it('接入层缺省值保持向后兼容并支持 1-64 与 CONFIG_INVALID 拒绝', () => {
     expect(DEFAULT_DRIVE_CONCURRENCY).toBe(DEFAULT_MAX_RUNNING_RUNS)
     expect(parseConcurrency(undefined)).toEqual(ok(DEFAULT_MAX_RUNNING_RUNS))
     expect(parseConcurrency(2)).toEqual(ok(2))
-    expect(parseConcurrency(0).ok).toBe(false)
-    expect(parseConcurrency(DEFAULT_MAX_RUNNING_RUNS + 1).ok).toBe(false)
+    expect(parseConcurrency(6)).toEqual(ok(6))
+    const zero = parseConcurrency(0)
+    expect(zero.ok).toBe(false)
+    if (!zero.ok) expect(zero.error.kind).toBe('CONFIG_INVALID')
+    const tooLarge = parseConcurrency(MAX_INGRESS_CONCURRENCY + 1)
+    expect(tooLarge.ok).toBe(false)
+    if (!tooLarge.ok) expect(tooLarge.error.kind).toBe('CONFIG_INVALID')
   })
 
   it('--concurrency 2 透传：4 个 issue 时最多 2 个在途', async () => {

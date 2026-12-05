@@ -965,4 +965,126 @@ describe('serveMain', () => {
       process.exitCode = previousExitCode
     }
   })
+
+  it('--workers 与 --ingress-concurrency / --concurrency 参数解析、默认值、环境变量覆盖与边界校验', async () => {
+    expect(SERVICE_HELP).toContain('--workers <n>')
+    expect(SERVICE_HELP).toContain('--ingress-concurrency <n>')
+
+    const runInvalid = async (argv: readonly string[], env?: Record<string, string>) => {
+      if (env !== undefined) {
+        for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v)
+      }
+      const errors: string[] = []
+      const errSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+        errors.push(args.map((a) => String(a)).join(' '))
+      })
+      const prior = process.exitCode
+      process.exitCode = undefined
+      try {
+        await serveMain(argv, {
+          acquireLock: async (role) => ({ role, release: async () => undefined }),
+          signals: new FakeSignals(),
+          worker: dummyWorker,
+          infer: unusedInfer,
+          closePool: async () => undefined,
+        })
+        expect(process.exitCode).toBe(1)
+        return errors.join('\n')
+      } finally {
+        errSpy.mockRestore()
+        process.exitCode = prior
+        vi.unstubAllEnvs()
+      }
+    }
+
+    expect(await runInvalid(['--no-ingress', '--harness', 'pi', '--workers', '-1'])).toContain(
+      '--workers 必须是 0-64 的整数',
+    )
+    expect(await runInvalid(['--no-ingress', '--harness', 'pi', '--workers', '65'])).toContain(
+      '--workers 必须是 0-64 的整数',
+    )
+    expect(
+      await runInvalid(['--no-ingress', '--harness', 'pi'], { KEEL_TICKET_WORKERS: '99' }),
+    ).toContain('KEEL_TICKET_WORKERS 必须是 0-64 的整数')
+    expect(
+      await runInvalid(['--no-ingress', '--harness', 'pi', '--ingress-concurrency', '65']),
+    ).toContain('--ingress-concurrency 必须是 1-64 的整数')
+    expect(
+      await runInvalid([
+        '--no-ingress',
+        '--harness',
+        'pi',
+        '--ingress-concurrency',
+        '4',
+        '--concurrency',
+        '5',
+      ]),
+    ).toContain('不能指定冲突的并发数')
+
+    const runCleanStartStop = async (
+      argv: readonly string[],
+      expectedWorkers: number,
+      env?: Record<string, string>,
+    ) => {
+      if (env !== undefined) {
+        for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v)
+      }
+      const signals = new FakeSignals()
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      const errors: string[] = []
+      const errSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+        errors.push(args.map((a) => String(a)).join(' '))
+      })
+      const prior = process.exitCode
+      process.exitCode = undefined
+      try {
+        const promise = serveMain(argv, {
+          acquireLock: async (role) => ({ role, release: async () => undefined }),
+          signals,
+          worker: dummyWorker,
+          infer: unusedInfer,
+          closePool: async () => undefined,
+        })
+        await waitUntil(
+          'managed 组件写入 worker_health',
+          async () => {
+            const res = await asRole('keel_control', (c) =>
+              c.query<{ status: string; checkpoint: Record<string, unknown> }>(
+                "SELECT status, checkpoint FROM worker_health WHERE name='managed'",
+              ),
+            )
+            return (
+              res.rows[0]?.status === 'RUNNING' &&
+              res.rows[0]?.checkpoint?.workers === expectedWorkers
+            )
+          },
+          5_000,
+          async () => errors.join('\n'),
+        )
+        signals.emit('SIGTERM')
+        await promise
+        expect(process.exitCode).toBeUndefined()
+      } finally {
+        signals.emit('SIGTERM')
+        errSpy.mockRestore()
+        logSpy.mockRestore()
+        process.exitCode = prior
+        vi.unstubAllEnvs()
+      }
+    }
+
+    await runCleanStartStop(
+      ['--no-ingress', '--harness', 'pi', '--workers', '0', '--managed-interval', '25'],
+      0,
+    )
+    await runCleanStartStop(
+      ['--harness', 'pi', '--ingress-concurrency', '6', '--managed-interval', '25'],
+      2,
+      { KEEL_TICKET_WORKERS: '2' },
+    )
+    await runCleanStartStop(
+      ['--harness', 'pi', '--concurrency', '6', '--managed-interval', '25'],
+      1,
+    )
+  })
 })

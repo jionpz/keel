@@ -1,5 +1,8 @@
 import { execFile } from 'node:child_process'
-import { lstat, realpath } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
@@ -419,4 +422,123 @@ export async function workingTreeChangedFiles(
   } catch {
     return err(makeError('WORKSPACE_ERROR', '无法读取 ticket working-tree changed files'))
   }
+}
+
+export interface SnapshotAndResetResult {
+  readonly fromHead: string
+  readonly toHead: string
+  readonly backupRef: string
+  readonly backupCommit: string
+  readonly hadDirtyWip: boolean
+}
+
+function backupRefSlug(nowIso: string): string {
+  const compact = nowIso.replace(/[^0-9A-Za-z]/g, '').slice(0, 15) || 'backup'
+  const suffix = randomUUID().slice(0, 8)
+  return `${compact}-${suffix}`
+}
+
+/**
+ * 在重置 worktree 到 `expectedInput` 前，先把当前 HEAD 与未提交 WIP（含 untracked）
+ * 原子备份到本地 `refs/keel/backups/...`，确保任意清理操作可追溯且可逆。
+ */
+export async function snapshotAndResetWorktree(
+  path: string,
+  expectedInput: string,
+  taskId: string,
+  nowIso: string,
+): Promise<Result<SnapshotAndResetResult>> {
+  if (!(await commitExists(path, expectedInput))) {
+    return err(makeError('WORKSPACE_ERROR', `目标基线 commit ${expectedInput} 不存在，拒绝 reset`))
+  }
+  const before = await inspectTicketWorktree(path)
+  if (!before.ok) return before
+
+  const fromHead = before.value.head
+  const hadDirtyWip = !before.value.clean
+  const backupRef = `refs/keel/backups/${taskId.slice(0, 8)}-${backupRefSlug(nowIso)}`
+  let backupCommit = fromHead
+
+  if (hadDirtyWip) {
+    const tempDir = await mkdtemp(join(tmpdir(), 'keel-backup-idx-'))
+    const tempIndex = join(tempDir, 'index')
+    try {
+      const env = { ...safeGitEnv(), GIT_INDEX_FILE: tempIndex }
+      await run('git', [...SAFE_GIT_ARGS, '-C', path, 'read-tree', fromHead], {
+        encoding: 'utf8',
+        env,
+        timeout: 15000,
+      })
+      await run('git', [...SAFE_GIT_ARGS, '-C', path, 'add', '-A'], {
+        encoding: 'utf8',
+        env,
+        timeout: 15000,
+      })
+      const tree = (
+        await run('git', [...SAFE_GIT_ARGS, '-C', path, 'write-tree'], {
+          encoding: 'utf8',
+          env,
+          timeout: 15000,
+        })
+      ).stdout.trim()
+      backupCommit = (
+        await run(
+          'git',
+          [
+            ...SAFE_GIT_ARGS,
+            '-C',
+            path,
+            'commit-tree',
+            tree,
+            '-p',
+            fromHead,
+            '-m',
+            `keel backup snapshot before reset (${taskId.slice(0, 8)})`,
+          ],
+          { encoding: 'utf8', env, timeout: 15000 },
+        )
+      ).stdout.trim()
+    } catch (error) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          `无法备份脏工作区现场：${error instanceof Error ? error.message : String(error)}`,
+        ),
+      )
+    } finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
+
+  try {
+    await git(path, ['update-ref', backupRef, backupCommit])
+    await git(path, ['reset', '--hard', expectedInput])
+    await git(path, ['clean', '-fd'])
+  } catch (error) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `工作区重置失败（现场已保存至 ${backupRef}）：${error instanceof Error ? error.message : String(error)}`,
+      ),
+    )
+  }
+
+  const after = await inspectTicketWorktree(path)
+  if (!after.ok) return after
+  if (!after.value.clean || after.value.head !== expectedInput) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `工作区重置后核验未通过：clean=${String(after.value.clean)}, head=${after.value.head}, expected=${expectedInput}`,
+      ),
+    )
+  }
+
+  return ok({
+    fromHead,
+    toHead: expectedInput,
+    backupRef,
+    backupCommit,
+    hadDirtyWip,
+  })
 }
