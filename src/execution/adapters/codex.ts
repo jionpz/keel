@@ -334,7 +334,11 @@ export class CodexAdapter implements HarnessAdapter {
  */
 export function buildCodexArgv(
   spec: RunSpec,
-  opts: { readonly fallbackModel?: string; readonly fallbackThinking?: string } = {},
+  opts: {
+    readonly fallbackModel?: string
+    readonly fallbackThinking?: string
+    readonly sessionRef?: string
+  } = {},
 ): Result<string[]> {
   if (spec.permissions.mode === 'manual') {
     return err(
@@ -360,7 +364,7 @@ export function buildCodexArgv(
   const prompt = `任务上下文如下：\n\n${renderPrompt(spec)}`
   const readOnly = spec.permissions.allowed_tools.length === 0
 
-  if (spec.resume_from !== undefined && spec.resume_from !== '') {
+  if (opts.sessionRef !== undefined && opts.sessionRef !== '') {
     const argv = ['exec', 'resume', '--json', '--skip-git-repo-check']
     if (!readOnly) {
       argv.push('--dangerously-bypass-approvals-and-sandbox')
@@ -371,7 +375,7 @@ export function buildCodexArgv(
     if (requestedThinking !== undefined) {
       argv.push('-c', `model_reasoning_effort="${requestedThinking}"`)
     }
-    argv.push(spec.resume_from, prompt)
+    argv.push(opts.sessionRef, prompt)
     return ok(argv)
   }
 

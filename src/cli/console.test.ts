@@ -17,12 +17,14 @@ import { listenTestServer } from '../test-support/http-server.js'
 import {
   type ConsoleActions,
   type ConsoleDeps,
+  createConsoleDoctorProbe,
   createConsoleHandler,
   type QueryFn,
   type Row,
 } from './console.js'
 import { type AuthOptions, SESSION_COOKIE } from './console-auth.js'
 import { CONSOLE_TOKEN_PLACEHOLDER } from './console-page.js'
+import type { DoctorDeps, DoctorReport } from './doctor.js'
 import { resolveGitHubPrGateways } from './pr-gateways.js'
 
 const TASK_ID = '1d891a16-be91-4763-8333-38edd182a824'
@@ -71,6 +73,7 @@ async function withServer(
     ...(input.boundHost !== undefined ? { boundHost: input.boundHost } : {}),
     ...(input.secureCookie !== undefined ? { secureCookie: input.secureCookie } : {}),
     ...(input.webDir !== undefined ? { webDir: input.webDir } : {}),
+    ...(input.doctor !== undefined ? { doctor: input.doctor } : {}),
   }
   const handler = createConsoleHandler(resolved)
   const server = createServer((req, res) => {
@@ -842,5 +845,81 @@ describe('keel console 读写 API', () => {
       resolveToken: async () => '   ',
     })
     expect(empty).toEqual({})
+  })
+
+  it('GET /api/doctor 受鉴权保护，返回四类 Harness 状态并支持 15s 缓存与 ?refresh=1 强制刷新', async () => {
+    const emptyHome = mkdtempSync(join(tmpdir(), 'keel-console-doctor-home-'))
+    try {
+      let nowMs = 1_000
+      let runCalls = 0
+      const doctorDeps: DoctorDeps = {
+        homeDir: emptyHome,
+        env: { OPENAI_API_KEY: 'sk-should-not-leak' },
+        platform: 'darwin',
+        arch: 'arm64',
+        nodeVersion: 'v24.14.1',
+        database: async () => ({
+          status: 'ready',
+          worker_health_ready: true,
+          trial_schema_ready: true,
+          detail: null,
+        }),
+        githubToken: async () => 'ghp_secret_should_not_leak',
+        elevatedReviewRepos: async () => [],
+        trial: async () => ({
+          ok: false,
+          error: {
+            kind: 'NOT_FOUND',
+            detail: 'no trial',
+            retryable: false,
+          },
+        }),
+        run: (bin, args) => {
+          if (bin === 'omp' && args[0] === '--version') runCalls++
+          if (args[0] === '--version') return { ok: true, output: `${bin} 1.0.0\n` }
+          if (bin === 'claude' && args[0] === 'auth')
+            return { ok: true, output: '{"loggedIn":true}' }
+          if (bin === 'codex' && args[0] === 'login') {
+            return { ok: true, output: 'Logged in using ChatGPT' }
+          }
+          return { ok: true, output: '' }
+        },
+      }
+      const probe = createConsoleDoctorProbe(doctorDeps, 15_000, () => nowMs)
+
+      await withServer(
+        { query: async () => [], doctor: probe },
+        async (base, _api, fetch) => {
+          const anon = await fetch(`${base}/api/doctor`)
+          expect(anon.status).toBe(401)
+        },
+        { anonymous: true },
+      )
+
+      await withServer({ query: async () => [], doctor: probe }, async (_base, api) => {
+        const res1 = await api('/api/doctor')
+        expect(res1.status).toBe(200)
+        const body1 = (await res1.json()) as DoctorReport
+        expect(body1.format).toBe('keel-doctor/v1')
+        expect(body1.managed_write.backend).toBe('host')
+        expect(body1.harnesses.map((h) => h.id)).toEqual(['omp', 'pi', 'claude', 'codex'])
+        expect(JSON.stringify(body1)).not.toContain('sk-should-not-leak')
+        expect(JSON.stringify(body1)).not.toContain('ghp_secret_should_not_leak')
+        const callsAfterFirst = runCalls
+
+        // 15s TTL 内命中缓存，不重复执行探测
+        nowMs += 5_000
+        const res2 = await api('/api/doctor')
+        expect(res2.status).toBe(200)
+        expect(runCalls).toBe(callsAfterFirst)
+
+        // ?refresh=1 强制跳过缓存
+        const res3 = await api('/api/doctor?refresh=1')
+        expect(res3.status).toBe(200)
+        expect(runCalls).toBeGreaterThan(callsAfterFirst)
+      })
+    } finally {
+      rmSync(emptyHome, { recursive: true, force: true })
+    }
   })
 })

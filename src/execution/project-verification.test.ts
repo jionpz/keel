@@ -32,6 +32,7 @@ describe('runProjectChecks', () => {
       checks: [
         {
           id: 'pass-env',
+          kind: 'local',
           argv: [
             process.execPath,
             '-e',
@@ -40,10 +41,12 @@ describe('runProjectChecks', () => {
         },
         {
           id: 'fail-code',
+          kind: 'local',
           argv: [process.execPath, '-e', 'console.error("bad"); process.exit(3)'],
         },
         {
           id: 'long-out',
+          kind: 'local',
           argv: [process.execPath, '-e', 'process.stdout.write("x".repeat(9000))'],
         },
       ],
@@ -73,6 +76,7 @@ describe('runProjectChecks', () => {
       checks: [
         {
           id: 'slow',
+          kind: 'local',
           argv: [process.execPath, '-e', 'setTimeout(() => {}, 10000)'],
         },
       ],

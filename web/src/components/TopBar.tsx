@@ -13,10 +13,11 @@ import {
   SunOutlined,
 } from '@ant-design/icons'
 import type { MenuProps } from 'antd'
-import { Badge, Button, Dropdown, Space, Tooltip } from 'antd'
-import type { ProjectGroup, ViewMode, WorkItem } from '../types.js'
+import { Badge, Button, Dropdown, Popover, Space, Tag, Tooltip } from 'antd'
+import type { DoctorReportResponse, ProjectGroup, ViewMode, WorkItem } from '../types.js'
 import { shortRepoTitle } from '../utils/format.js'
 import { isMacPlatform } from '../utils/uiHelpers.js'
+import { harnessDisplayName } from './HarnessStatusPanel.js'
 
 interface TopBarProps {
   readonly viewMode: ViewMode
@@ -37,6 +38,9 @@ interface TopBarProps {
   readonly onToggleTheme: () => void
   readonly onLogout: () => void
   readonly onJumpNextNeedsHuman?: () => void
+  readonly doctor?: DoctorReportResponse | null
+  readonly doctorLoading?: boolean
+  readonly onRefreshDoctor?: () => void
 }
 
 const VIEW_TABS: readonly { key: ViewMode; label: string }[] = [
@@ -64,6 +68,9 @@ export function TopBar({
   onToggleTheme,
   onLogout,
   onJumpNextNeedsHuman,
+  doctor = null,
+  doctorLoading = false,
+  onRefreshDoctor,
 }: TopBarProps) {
   const isMac = isMacPlatform()
   const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K'
@@ -271,6 +278,81 @@ export function TopBar({
               <span>待你处理 · {totalNeedsYou}</span>
             </button>
           </Tooltip>
+        )}
+        {doctor !== null && Array.isArray(doctor.harnesses) && (
+          <Popover
+            trigger="click"
+            placement="bottomRight"
+            title={
+              <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                <span>宿主 Harness 状态</span>
+                {onRefreshDoctor ? (
+                  <Button
+                    type="link"
+                    size="small"
+                    icon={<ReloadOutlined spin={doctorLoading} />}
+                    onClick={onRefreshDoctor}
+                    style={{ padding: 0 }}
+                  >
+                    刷新
+                  </Button>
+                ) : null}
+              </Space>
+            }
+            content={
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 260 }}>
+                {doctor.harnesses.map((h) => (
+                  <div
+                    key={h.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      fontSize: 12,
+                    }}
+                  >
+                    <Space size={4}>
+                      <span>{harnessDisplayName(h.id)}</span>
+                      {h.id === doctor.selected_harness && <Tag color="green">默认</Tag>}
+                    </Space>
+                    <Space size={4}>
+                      <Tag color={h.available ? 'success' : 'default'}>
+                        {h.available ? (h.version ?? '可用') : '缺失'}
+                      </Tag>
+                      <Tag
+                        color={
+                          h.credentials.status === 'ready'
+                            ? 'success'
+                            : h.credentials.status === 'missing'
+                              ? 'error'
+                              : 'warning'
+                        }
+                      >
+                        {h.credentials.status === 'ready'
+                          ? '凭据就绪'
+                          : h.credentials.status === 'missing'
+                            ? '凭据缺失'
+                            : '未验证'}
+                      </Tag>
+                    </Space>
+                  </div>
+                ))}
+              </div>
+            }
+          >
+            <button
+              type="button"
+              className="keel-crumb-btn keel-pressable-compact"
+              data-testid="topbar-harness-pill"
+              title="查看检测到的宿主 Harness 与凭据状态"
+            >
+              <span>
+                Harness {doctor.harnesses.filter((h) => h.available).length}/
+                {doctor.harnesses.length}
+              </span>
+            </button>
+          </Popover>
         )}
         <div className="keel-sync-pill" data-status={syncStatus}>
           <Tooltip title={`${syncText}（点击立即刷新）`}>

@@ -10,6 +10,7 @@ import { RightInspector } from './components/RightInspector.js'
 import { TopBar } from './components/TopBar.js'
 import { WorkflowView } from './components/WorkflowView.js'
 import type {
+  DoctorReportResponse,
   RepoQueueStatusResponse,
   TicketDetailResponse,
   TicketStageRecord,
@@ -4947,5 +4948,194 @@ describe('UX 原则回归：系统吸收复杂度与零打断交互', () => {
       expect(posts).toContain('/api/tickets/t-pr-pause/control')
     })
     metaTag.remove()
+  })
+
+  it('HarnessStatusPanel 与 OverviewView / TopBar 展示四类 Harness 检测状态并支持刷新', async () => {
+    const sampleDoctor: DoctorReportResponse = {
+      format: 'keel-doctor/v1',
+      observed_at: '2026-12-05T00:00:00Z',
+      scope: 'full',
+      selected_harness: 'codex',
+      ok: true,
+      blockers: [],
+      warnings: [],
+      managed_write: { supported: true, backend: 'host', detail: '宿主直连写执行就绪' },
+      harnesses: [
+        {
+          id: 'omp',
+          binary: 'omp',
+          available: true,
+          version: 'omp 17.4.2',
+          tier: 'L2',
+          capabilities: ['CAP-HEADLESS'],
+          credentials: { status: 'unknown', method: '目录命中' },
+          config: {
+            config_present: true,
+            config_path: '/Users/alice/.omp/agent/config.yml',
+            skills_count: 3,
+            mcp_count: 1,
+            hooks_configured: false,
+            extensions_count: 2,
+            hints: [],
+          },
+          verification: 'native-live',
+          evidence: 'ok',
+          limits: [],
+        },
+        {
+          id: 'pi',
+          binary: 'pi',
+          available: false,
+          version: null,
+          tier: 'L0',
+          capabilities: ['CAP-HEADLESS'],
+          credentials: { status: 'unknown', method: '缺失' },
+          config: {
+            config_present: false,
+            config_path: null,
+            skills_count: 0,
+            mcp_count: 0,
+            hooks_configured: false,
+            extensions_count: 0,
+            hints: ['请安装 Pi coding agent（pi）并确认其位于 PATH 中。'],
+          },
+          verification: 'compat-live',
+          evidence: 'ok',
+          limits: [],
+        },
+        {
+          id: 'claude',
+          binary: 'claude',
+          available: true,
+          version: 'claude 2.1.3',
+          tier: 'L2',
+          capabilities: ['CAP-HEADLESS'],
+          credentials: { status: 'ready', method: 'claude auth status' },
+          config: {
+            config_present: true,
+            config_path: '/Users/alice/.claude/settings.json',
+            skills_count: 5,
+            mcp_count: 2,
+            hooks_configured: true,
+            extensions_count: 1,
+            hints: [],
+          },
+          verification: 'deterministic-only',
+          evidence: 'ok',
+          limits: [],
+        },
+        {
+          id: 'codex',
+          binary: 'codex',
+          available: true,
+          version: 'codex-cli 0.173.0',
+          tier: 'L1',
+          capabilities: ['CAP-HEADLESS'],
+          credentials: { status: 'ready', method: 'codex login status' },
+          config: {
+            config_present: true,
+            config_path: '/Users/alice/.codex/config.toml',
+            skills_count: 4,
+            mcp_count: 1,
+            hooks_configured: false,
+            extensions_count: 0,
+            hints: ['~/.codex/config.toml 含旧版配置键'],
+          },
+          verification: 'deterministic-only',
+          evidence: 'ok',
+          limits: [],
+        },
+      ],
+    }
+
+    const onRefresh = vi.fn()
+    render(
+      <>
+        <TopBar
+          viewMode="overview"
+          onChangeViewMode={() => {}}
+          projects={[]}
+          activeProject={null}
+          onSelectProject={() => {}}
+          activeItem={null}
+          projectItems={[]}
+          onSelectItem={() => {}}
+          onOpenSearch={() => {}}
+          syncStatus="ok"
+          syncText="已同步"
+          autoRefresh={false}
+          onToggleAutoRefresh={() => {}}
+          onManualRefresh={() => {}}
+          isDark={false}
+          onToggleTheme={() => {}}
+          onLogout={() => {}}
+          doctor={sampleDoctor}
+          onRefreshDoctor={onRefresh}
+        />
+        <OverviewView
+          stats={null}
+          statsError={false}
+          items={[]}
+          projects={[]}
+          meta={null}
+          doctor={sampleDoctor}
+          onRefreshDoctor={onRefresh}
+          onSelectItem={() => {}}
+          onSelectProject={() => {}}
+        />
+      </>,
+    )
+
+    expect(screen.getByTestId('topbar-harness-pill').textContent).toContain('Harness 3/4')
+    expect(screen.getByTestId('harness-card-codex').textContent).toContain('当前默认')
+    expect(screen.getByTestId('harness-card-codex').textContent).toContain(
+      '~/.codex/config.toml 含旧版配置键',
+    )
+    expect(screen.getByTestId('harness-card-pi').textContent).toContain('未检测到')
+    fireEvent.click(screen.getByTestId('refresh-doctor-btn'))
+    expect(onRefresh).toHaveBeenCalledTimes(1)
+
+    cleanup()
+    const fetchedUrls: string[] = []
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input)
+      fetchedUrls.push(url)
+      if (url.startsWith('/api/doctor')) {
+        return new Response(JSON.stringify(sampleDoctor), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url === '/api/meta') {
+        return new Response(JSON.stringify({ stages: [], events: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url === '/api/stats') {
+        return new Response(
+          JSON.stringify({
+            days: [],
+            totals: { tasks: 0, tasks_done: 0, runs: 0, cost_usd: '0' },
+            generated_at: '2026-12-05T00:00:00Z',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({ projection: 'jstack-managed-v1', workflows: [], repos: [] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    })
+    window.location.hash = '#mode=overview'
+    render(<App />)
+    await waitFor(() => {
+      expect(screen.getByTestId('harness-card-omp')).toBeTruthy()
+    })
+    expect(fetchedUrls).toContain('/api/doctor')
+    fireEvent.click(screen.getByTestId('refresh-doctor-btn'))
+    await waitFor(() => {
+      expect(fetchedUrls).toContain('/api/doctor?refresh=1')
+    })
   })
 })

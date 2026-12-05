@@ -156,7 +156,7 @@ Bash 的自动执行必须靠同清单 `--allowedTools` 兑现，不能假定 mo
 `CodexAdapter` 走原生 headless 事件流：
 
 - 新会话：`codex exec --json --skip-git-repo-check -C <workspace> [权限参数] [-m <model>] [-c model_reasoning_effort="<thinking>"] <prompt>`。
-- 恢复会话（`spec.resume_from`）：`codex exec resume --json --skip-git-repo-check [权限参数] [-m <model>] [-c model_reasoning_effort="<thinking>"] <session_ref> <prompt>`（`resume` 子命令不接受 `-C` 或 `-s`）。
+- 恢复会话（`opts.sessionRef`）：`codex exec resume --json --skip-git-repo-check [权限参数] [-m <model>] [-c model_reasoning_effort="<thinking>"] <session_ref> <prompt>`（`resume` 子命令不接受 `-C` 或 `-s`）。
 - 权限映射：`allowed_tools` 为空时新会话使用 `-s read-only`；工具阶段使用 `--dangerously-bypass-approvals-and-sandbox`；`manual` 模式明确拒绝（`CAPABILITY_UNSUPPORTED`）。
 - 进程 spawn 必须显式传 `stdio: ['ignore', 'pipe', 'pipe']`，否则 `codex exec` 会阻塞等待 stdin；`prompt` 统一加 `'任务上下文如下：\n\n'` 前缀，避免 `-` 开头被误解析为选项。
 - 能力集：`CAP-HEADLESS`、`CAP-UNTRUSTED_WORKSPACE`、`CAP-RESUME`、`CAP-STREAM`、`CAP-PERMISSION`、`CAP-INTERRUPT`、`CAP-MODEL_OVERRIDE`（`L1`，无 `CAP-COST` 与 `CAP-STRUCTURED_OUTPUT`）；事件流 `item.type === 'error'` 在 `turn.started` 前仅作配置告警收集，不误判为失败。

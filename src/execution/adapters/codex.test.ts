@@ -13,15 +13,29 @@ function spec(over: Partial<RunSpec> = {}): RunSpec {
       task_id: 'task-1',
       role: 'Developer',
       stage: 'develop',
-      round: 1,
+      attempt: 1,
     },
-    workspace: { path: '/tmp/ws', untrusted: false },
+    workspace: { path: '/tmp/ws', repo_id: 'repo-1', branch: 'main', untrusted: true },
     context: {
-      sections: [{ kind: 'instructions', content: '--help 样式文本', source: 'test', bytes: 18 }],
+      context_id: 'c1',
+      recipe_id: 'ticket',
+      recipe_version: '1',
+      sections: [
+        {
+          id: 's1',
+          source_ref: 'fixed:test',
+          source_kind: 'fixed',
+          priority: 'required',
+          content: '--help 样式文本',
+          tokens: 10,
+        },
+      ],
+      total_tokens: 10,
+      dropped: [],
     },
-    output_contract: { mode: 'post_validate' },
+    output_contract: { schema_ref: 'ticket', mode: 'post_validate' },
     permissions: { allowed_tools: ['exec_command', 'apply_patch'], mode: 'auto' },
-    limits: { wall_clock_s: 60 },
+    limits: { wall_clock_s: 60, budget_usd: null, max_turns: 1 },
     ...over,
   }
 }
@@ -92,8 +106,8 @@ describe('buildCodexArgv', () => {
     expect(res.value).not.toContain('--dangerously-bypass-approvals-and-sandbox')
   })
 
-  it('resume_from 使用 codex exec resume，不传递 -C 或 -s', () => {
-    const res = buildCodexArgv(spec({ resume_from: 'thr_prev', model: 'o3' }))
+  it('sessionRef 存在时使用 codex exec resume，不传递 -C 或 -s', () => {
+    const res = buildCodexArgv(spec({ model: 'o3' }), { sessionRef: 'thr_prev' })
     expect(res.ok).toBe(true)
     if (!res.ok) return
     expect(res.value).toEqual([

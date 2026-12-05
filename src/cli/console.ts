@@ -61,6 +61,8 @@ import {
   renderConsoleIndexHtml,
   resolveConsoleWebDir,
 } from './console-page.js'
+import { collectDoctorReport, type DoctorDeps, type DoctorReport } from './doctor.js'
+import { resolveHarness } from './harness-options.js'
 import { githubPrGatewaysFromEnv, resolveGitHubPrGateways } from './pr-gateways.js'
 
 const DEFAULT_PORT = 4321
@@ -291,6 +293,8 @@ export interface ConsoleDeps {
   readonly secureCookie?: boolean
   /** Vite 构建产物目录；省略时自动解析 `dist/console-web`。 */
   readonly webDir?: string
+  /** Harness 与环境诊断探针；省略时带 15s 内存缓存调用 `collectDoctorReport`。 */
+  readonly doctor?: (refresh?: boolean) => Promise<DoctorReport>
 }
 
 /** 以 keel_control 角色执行只读查询 —— 与 CLI 共用同一套连接与角色解析。 */
@@ -796,6 +800,44 @@ function optionalText(value: unknown, max: number): string | undefined {
   return value.trim().slice(0, max)
 }
 
+const DOCTOR_CACHE_TTL_MS = 15_000
+
+/**
+ * 构造带 TTL 缓存（默认 15s）的 `GET /api/doctor` 探针，并复用同一进行中探测以避免并发风暴；
+ * `refresh === true` 时强制跳过缓存并重新探测。
+ */
+export function createConsoleDoctorProbe(
+  deps: DoctorDeps = {},
+  ttlMs = DOCTOR_CACHE_TTL_MS,
+  nowMs: () => number = Date.now,
+): (refresh?: boolean) => Promise<DoctorReport> {
+  const env = deps.env ?? process.env
+  const resolved = resolveHarness(undefined, env.KEEL_HARNESS)
+  const selected = resolved.ok ? resolved.value : 'omp'
+  let cached: { readonly report: DoctorReport; readonly at: number } | null = null
+  let inFlight: Promise<DoctorReport> | null = null
+
+  return async (refresh = false): Promise<DoctorReport> => {
+    const now = nowMs()
+    if (!refresh && cached !== null && now - cached.at < ttlMs) {
+      return cached.report
+    }
+    if (!refresh && inFlight !== null) {
+      return inFlight
+    }
+    const run = collectDoctorReport(selected, deps, 'full').then((report) => {
+      cached = { report, at: nowMs() }
+      return report
+    })
+    inFlight = run
+    try {
+      return await run
+    } finally {
+      if (inFlight === run) inFlight = null
+    }
+  }
+}
+
 /**
  * 路由 + 处理。抽成纯函数便于测试：注入假的 query，不依赖真实数据库。
  */
@@ -809,6 +851,7 @@ export function createConsoleHandler(
   const auth = new ConsoleAuth(deps.auth)
   const boundHost = deps.boundHost ?? DEFAULT_HOST
   const secureCookie = deps.secureCookie ?? false
+  const probeDoctor = deps.doctor ?? createConsoleDoctorProbe()
 
   return async (req, res) => {
     const method = req.method ?? 'GET'
@@ -942,6 +985,21 @@ export function createConsoleHandler(
 
     if (path === '/api/meta') {
       sendJson(res, 200, metaPayload())
+      return
+    }
+
+    if (path === '/api/doctor') {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: '该端点只接受 GET' })
+        return
+      }
+      const refresh = url.searchParams.get('refresh') === '1'
+      try {
+        const report = await probeDoctor(refresh)
+        sendJson(res, 200, report)
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: 'doctor_failed', detail: message(e) })
+      }
       return
     }
 
@@ -1649,6 +1707,7 @@ export interface StartConsoleOptions {
   readonly query?: QueryFn
   readonly auth?: AuthOptions
   readonly secureCookie?: boolean
+  readonly doctor?: (refresh?: boolean) => Promise<DoctorReport>
 }
 
 /** 启动控制台。返回 listen 完成后的 Server，便于测试与优雅关闭。 */
@@ -1660,6 +1719,7 @@ export function startConsole(opts: StartConsoleOptions = {}): Promise<Server> {
     auth: opts.auth ?? { password: resolved.password },
     boundHost: host,
     secureCookie: opts.secureCookie ?? secureCookieFromEnv(process.env),
+    ...(opts.doctor === undefined ? {} : { doctor: opts.doctor }),
   }
   const handler = createConsoleHandler(deps)
   const server = createServer((req, res) => {
