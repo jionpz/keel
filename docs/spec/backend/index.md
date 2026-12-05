@@ -14,7 +14,7 @@
 | [Quality Guidelines](./quality-guidelines.md) | 质量门槛、测试分层、mock 纪律、验收凭据、禁用模式、review 清单 |
 | [Session Context](./session-context.md) | 上下文下行桥：`withPrompt` 只能追加、Adapter 渲染全部 section、`ContextBuilt` 不得说假话 |
 | [Harness Adapter](./harness-adapter.md) | 子进程环境隔离（宿主运行时变量）、同 Run 多轮 state 定位、argv 以当前 CLI 版本为准 |
-| [Executor Isolation](./executor-isolation.md) | 执行器环境 allowlist、容器规格门禁、真实 Docker 负例探针与证据边界 |
+| [Executor Isolation](./executor-isolation.md) | 宿主直连执行边界：控制面凭据与嵌套变量剥离、私有 Git 工作区校验与进程组回收（OS 沙箱已按 ADR-0021 退役） |
 | [Model Routing](./model-routing.md) | 项目不预设模型、部署方 profile 按 harness/stage/role 配置、managed 阶段墙钟上限 `timeout_s`、managed 与 legacy 共用解析、`requested_model` 与 spawn 同源、allowlist 启动期预检先于 ingest |
 | [Workspace Diff](./workspace-diff.md) | `collectChanges` 接入编排：采集时机、HEAD 基线、未跟踪文件、事件载体与 fail-closed |
 | [Transition Effects](./transition-effects.md) | `firstRun`/`nextRun` 的可用站点与白名单双向断言、撞键可归因（`existing_status`）、不改键算法的理由、Task 级 timer 三件套的武装/取消对称与 `claimDueTimers` 的 `JOIN task` 防线 |

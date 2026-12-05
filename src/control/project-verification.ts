@@ -6,7 +6,7 @@ import type {
   ProjectVerificationRunner,
 } from '../contracts/project-verification.js'
 import type { ContextSection } from '../contracts/types.js'
-import { isForbiddenExecutorEnvKey } from '../execution/isolation/executor-env.js'
+import { isControlPlaneSecretKey } from '../execution/host-env.js'
 import { runProjectChecks } from '../execution/project-verification.js'
 import { asRole } from '../fact/db.js'
 import { gitAuthSecrets, redactSecrets } from '../fact/github-auth.js'
@@ -73,7 +73,7 @@ export async function verifyProjectCommit(
   const secrets = new Set<string>()
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined || value.trim() === '') continue
-    if (isForbiddenExecutorEnvKey(key) || key === 'KEEL_DATABASE_URL' || key === 'DATABASE_URL')
+    if (isControlPlaneSecretKey(key) || key === 'KEEL_DATABASE_URL' || key === 'DATABASE_URL')
       secrets.add(value.trim())
     if (['KEEL_GITHUB_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'GH_ENTERPRISE_TOKEN'].includes(key)) {
       for (const secret of gitAuthSecrets(value.trim())) secrets.add(secret)

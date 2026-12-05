@@ -29,7 +29,7 @@ import type {
 } from '../../contracts/project-verification.js'
 import type { Context, ContextSection, Usage } from '../../contracts/types.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
-import { inspectWorkspaceIsolation } from '../../execution/isolation/container-spec.js'
+import { inspectWorkspaceIsolation } from '../../shared/private-git.js'
 import {
   resolveNeedsToolPolicy,
   resolveToolPolicy,

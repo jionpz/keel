@@ -259,7 +259,7 @@ execute。分工不改变门禁：execute 仍按提交、工作树与 scope 判�
   核对 QA 证明，并在真实 PR 观察中核对当前 head 和远端检查。无契约仓库继续按
   既有阶段证据运行。已配置仓库的旧 legacy 任务如缺少绑定，需要回到 `develop`。
 
-注册命令和只读沙箱下的混合栈示例见[项目验证接入](../guides/project-verification.md)。
+注册命令与混合栈示例见[项目验证接入](../guides/project-verification.md)。
 
 ## 5. 工具与隔离
 
@@ -275,11 +275,10 @@ Keel 用当前 harness 的 `tool_inventory` 解析原生工具，只把解析结
 搜索工具时，仅使用固定包声明且由该阶段另一项必需能力已授予的回退工具，并记录降级。
 profile、harness 映射或仍无法满足的必需能力缺失时，任务进入 `PAUSED`。
 
-工作区标识为 `untrusted=true`，遵守 Adapter 的 `CAP-UNTRUSTED_WORKSPACE` 契约；
-JT-02A 的环境 allowlist、macOS 操作系统沙箱、容器规格门禁和 agent 级凭据负例仍是
-启动边界。managed 写执行在 macOS 上必须经过 `sandbox-exec` 文件系统/网络/
-keychain 沙箱；没有等价沙箱的平台在启动期拒绝，不回退到宿主权限。GitHub 写凭据
-不进入执行器。
+工作区复用节点私有 Git 克隆与 `inspectWorkspaceIsolation` 路径边界（`src/shared/private-git.ts`）；
+依据 [ADR-0021](../../adr/0021-host-harness-execution-and-codex.md)，OS 沙箱已退役，执行器在
+宿主用户环境下运行，并通过 `sanitizeHostExecutorEnv` 剥离数据库/控制面/GitHub 凭据与
+父会话嵌套变量。GitHub 写凭据不进入执行器。
 
 ## 6. must-stop、未授权动作与天问决策
 
