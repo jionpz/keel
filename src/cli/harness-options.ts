@@ -69,10 +69,7 @@ function parseHarnessToken(
   const trimmed = String(raw).trim()
   if (trimmed === '') {
     return err(
-      makeError(
-        'CONFIG_INVALID',
-        `${source} 为空。空白 harness 会静默回退缺省 omp，拒绝。`,
-      ),
+      makeError('CONFIG_INVALID', `${source} 为空。空白 harness 会静默回退缺省 omp，拒绝。`),
     )
   }
   const found = HARNESS_IDS.find((id) => trimmed === id)

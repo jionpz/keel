@@ -6,7 +6,11 @@ import { ZERO_USAGE } from '../../contracts/types.js'
 import { createStopToken } from '../../ingress/poller.js'
 import type { ManagedActionGatewayDeps } from '../managed/action-gateway.js'
 import type { ManagedWorkflowWorker } from '../managed/workflow-runtime.js'
-import { createManagedComponent, createOutboxComponent } from './components.js'
+import {
+  createManagedComponent,
+  createManagedPoolComponent,
+  createOutboxComponent,
+} from './components.js'
 
 const ticks = vi.hoisted(() => ({
   decision: vi.fn<() => Promise<Result<unknown>>>(),
@@ -116,5 +120,108 @@ describe('outbox 回写投递', () => {
         writebacks_delivered: 2,
       },
     })
+  })
+})
+
+describe('managed 解耦执行池', () => {
+  it('慢 ticket 执行期间 coordinator 仍非阻塞调度其他 workflow（inlineTicket=false）', async () => {
+    const stop = createStopToken()
+    let releaseTicket!: () => void
+    const ticketStarted = new Promise<void>((resolve) => {
+      ticks.ticket.mockImplementationOnce(async () => {
+        resolve()
+        await new Promise<void>((done) => {
+          releaseTicket = done
+        })
+        return ok({ taskId: 't-slow', stage: 'execute', status: 'READY' })
+      })
+    })
+    let workflowInlineOption: unknown
+    const workflowScheduled = new Promise<void>((resolve) => {
+      ticks.workflow.mockImplementationOnce((async (
+        _worker: unknown,
+        _wfId: unknown,
+        options?: { readonly inlineTicket?: boolean },
+      ) => {
+        workflowInlineOption = options
+        resolve()
+        return ok({ workflowId: 'w-fast', status: 'READY', action: 'materialized' })
+      }) as () => Promise<Result<unknown>>)
+    })
+
+    const pool = createManagedPoolComponent({ worker, infer, ticketWorkers: 1, intervalMs: 10 })
+    const runPromise = pool.run?.({
+      stop,
+      now: () => '2026-12-04T10:00:00.000Z',
+      instanceId: 'pool-fixture',
+      heartbeat: async () => undefined,
+    })
+
+    await ticketStarted
+    await workflowScheduled
+    expect(workflowInlineOption).toEqual({ inlineTicket: false })
+
+    stop.request()
+    releaseTicket()
+    await runPromise
+  })
+
+  it('ticketWorkers=2 时并发执行 2 个 ticket', async () => {
+    const stop = createStopToken()
+    let active = 0
+    let maxActive = 0
+    let releaseAll!: () => void
+    const barrier = new Promise<void>((resolve) => {
+      releaseAll = resolve
+    })
+    const twoRunning = new Promise<void>((resolve) => {
+      ticks.ticket.mockImplementation(async () => {
+        if (active >= 2 || stop.requested) return ok(null)
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        if (active === 2) resolve()
+        await barrier
+        active -= 1
+        return ok({ taskId: 't', stage: 'execute', status: 'READY' })
+      })
+    })
+
+    const pool = createManagedPoolComponent({ worker, infer, ticketWorkers: 2, intervalMs: 10 })
+    const runPromise = pool.run?.({
+      stop,
+      now: () => '2026-12-04T10:00:00.000Z',
+      instanceId: 'pool-concurrency',
+      heartbeat: async () => undefined,
+    })
+
+    await twoRunning
+    expect(maxActive).toBe(2)
+
+    stop.request()
+    releaseAll()
+    await runPromise
+  })
+
+  it('ticketWorkers=0 时仅运行 coordinator，不启动 ticket worker 槽位', async () => {
+    const stop = createStopToken()
+    const workflowRan = new Promise<void>((resolve) => {
+      ticks.workflow.mockImplementationOnce(async () => {
+        resolve()
+        return ok({ workflowId: 'w-coord', status: 'READY', action: 'planned' })
+      })
+    })
+
+    const pool = createManagedPoolComponent({ worker, infer, ticketWorkers: 0, intervalMs: 10 })
+    const runPromise = pool.run?.({
+      stop,
+      now: () => '2026-12-04T10:00:00.000Z',
+      instanceId: 'pool-zero-workers',
+      heartbeat: async () => undefined,
+    })
+
+    await workflowRan
+    stop.request()
+    await runPromise
+    expect(ticks.ticket).not.toHaveBeenCalled()
   })
 })

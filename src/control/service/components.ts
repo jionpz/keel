@@ -5,6 +5,7 @@ import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { ManagedInference } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
+import { interruptibleSleep } from '../../ingress/poller.js'
 import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/review-config.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import {
@@ -31,84 +32,98 @@ export interface ManagedComponentOptions {
   readonly workflowId?: string
 }
 
-/** 四类工作轮转；单条业务冲突保留为降级信号，不阻断其他队列。 */
-export function createManagedComponent(options: ManagedComponentOptions): ServiceComponent {
-  const phases = ['decision', 'investigation', 'ticket', 'workflow'] as const
-  type Phase = (typeof phases)[number]
-  let next = 0
-  const failures = new Map<Phase, KeelError>()
-  const attempt = async (phase: Phase): Promise<Result<ServiceTickResult | null>> => {
-    switch (phase) {
-      case 'decision': {
-        if (options.worker.decide === undefined) return { ok: true, value: null }
-        const result = await tickPendingTicketTianwen(options.worker.decide, options.ticketTaskId)
-        if (!result.ok) return result
-        if (result.value === null) return { ok: true, value: null }
-        return {
-          ok: true,
-          value: {
-            worked: true,
-            checkpoint: {
-              phase,
-              task_id: result.value.taskId,
-              request_id: result.value.requestId,
-              status: result.value.status,
-            },
+export interface ManagedPoolComponentOptions extends ManagedComponentOptions {
+  /** 并发 ticket 执行协程数（0 表示仅跑编排协调与收口，由外部 worker 接管 ticket）。 */
+  readonly ticketWorkers: number
+  readonly intervalMs?: number
+}
+
+type ManagedPhase = 'decision' | 'investigation' | 'ticket' | 'workflow'
+
+async function attemptManagedPhase(
+  phase: ManagedPhase,
+  options: ManagedComponentOptions,
+  inlineTicket: boolean,
+): Promise<Result<ServiceTickResult | null>> {
+  switch (phase) {
+    case 'decision': {
+      if (options.worker.decide === undefined) return { ok: true, value: null }
+      const result = await tickPendingTicketTianwen(options.worker.decide, options.ticketTaskId)
+      if (!result.ok) return result
+      if (result.value === null) return { ok: true, value: null }
+      return {
+        ok: true,
+        value: {
+          worked: true,
+          checkpoint: {
+            phase,
+            task_id: result.value.taskId,
+            request_id: result.value.requestId,
+            status: result.value.status,
           },
-        }
+        },
       }
-      case 'investigation': {
-        const result = await tickManaged(options.infer, options.taskId)
-        if (!result.ok) return result
-        if (result.value === null) return { ok: true, value: null }
-        return {
-          ok: true,
-          value: {
-            worked: true,
-            checkpoint: {
-              phase,
-              task_id: result.value.taskId,
-              status: result.value.status,
-            },
+    }
+    case 'investigation': {
+      const result = await tickManaged(options.infer, options.taskId)
+      if (!result.ok) return result
+      if (result.value === null) return { ok: true, value: null }
+      return {
+        ok: true,
+        value: {
+          worked: true,
+          checkpoint: {
+            phase,
+            task_id: result.value.taskId,
+            status: result.value.status,
           },
-        }
+        },
       }
-      case 'ticket': {
-        const result = await tickManagedTicket(options.worker, options.ticketTaskId)
-        if (!result.ok) return result
-        if (result.value === null) return { ok: true, value: null }
-        return {
-          ok: true,
-          value: {
-            worked: true,
-            checkpoint: {
-              phase,
-              task_id: result.value.taskId,
-              stage: result.value.stage,
-              status: result.value.status,
-            },
+    }
+    case 'ticket': {
+      const result = await tickManagedTicket(options.worker, options.ticketTaskId)
+      if (!result.ok) return result
+      if (result.value === null) return { ok: true, value: null }
+      return {
+        ok: true,
+        value: {
+          worked: true,
+          checkpoint: {
+            phase,
+            task_id: result.value.taskId,
+            stage: result.value.stage,
+            status: result.value.status,
           },
-        }
+        },
       }
-      case 'workflow': {
-        const result = await tickManagedWorkflow(options.worker, options.workflowId)
-        if (!result.ok) return result
-        if (result.value === null) return { ok: true, value: null }
-        return {
-          ok: true,
-          value: {
-            worked: true,
-            checkpoint: {
-              phase,
-              workflow_id: result.value.workflowId,
-              status: result.value.status,
-              action: result.value.action,
-            },
+    }
+    case 'workflow': {
+      const result = await tickManagedWorkflow(options.worker, options.workflowId, {
+        inlineTicket,
+      })
+      if (!result.ok) return result
+      if (result.value === null) return { ok: true, value: null }
+      return {
+        ok: true,
+        value: {
+          worked: true,
+          checkpoint: {
+            phase,
+            workflow_id: result.value.workflowId,
+            status: result.value.status,
+            action: result.value.action,
           },
-        }
+        },
       }
     }
   }
+}
+
+/** 四类工作轮转；单条业务冲突保留为降级信号，不阻断其他队列。 */
+export function createManagedComponent(options: ManagedComponentOptions): ServiceComponent {
+  const phases: readonly ManagedPhase[] = ['decision', 'investigation', 'ticket', 'workflow']
+  let next = 0
+  const failures = new Map<ManagedPhase, KeelError>()
   return {
     name: 'managed',
     intervalMs: 1_000,
@@ -121,7 +136,7 @@ export function createManagedComponent(options: ManagedComponentOptions): Servic
         const phase = phases[index]
         if (phase === undefined) continue
         next = (index + 1) % phases.length
-        const result = await attempt(phase)
+        const result = await attemptManagedPhase(phase, options, true)
         if (!result.ok) {
           failures.set(phase, result.error)
           continue
@@ -142,6 +157,76 @@ export function createManagedComponent(options: ManagedComponentOptions): Servic
             : errors.map(([phase, error]) => `${phase}: ${error.detail}`).join('; '),
         checkpoint: { ...worked.checkpoint, failed_phases: errors.map(([phase]) => phase) },
       }
+    },
+  }
+}
+
+/**
+ * 解耦式 managed 执行池：
+ * - 1 个编排协调协程循环跑 decision / investigation / workflow（inlineTicket=false，不阻塞排队图）
+ * - N 个并发 ticket worker 协程各自独立调用 tickManagedTicket，互不队头阻塞
+ */
+export function createManagedPoolComponent(options: ManagedPoolComponentOptions): ServiceComponent {
+  const intervalMs = options.intervalMs ?? 1_000
+  const ticketWorkers = Math.max(0, options.ticketWorkers)
+  const coordinatorPhases: readonly ManagedPhase[] = ['decision', 'investigation', 'workflow']
+
+  const runCoordinator = async (context: ServiceComponentContext): Promise<void> => {
+    let next = 0
+    while (!context.stop.requested) {
+      const start = next
+      let didWork = false
+      for (let offset = 0; offset < coordinatorPhases.length; offset++) {
+        if (context.stop.requested) break
+        const index = (start + offset) % coordinatorPhases.length
+        const phase = coordinatorPhases[index]
+        if (phase === undefined) continue
+        next = (index + 1) % coordinatorPhases.length
+        try {
+          const result = await attemptManagedPhase(phase, options, false)
+          if (result.ok && result.value !== null) {
+            didWork = true
+            await context.heartbeat({ ...result.value.checkpoint, workers: ticketWorkers })
+            break
+          }
+        } catch {
+          // 单轮异常降级跳过，等待下一轮退避重试而不影响 ticket worker 池
+        }
+      }
+      if (!didWork && !context.stop.requested) {
+        await interruptibleSleep(intervalMs, context.stop)
+      }
+    }
+  }
+
+  const runTicketSlot = async (context: ServiceComponentContext, slot: number): Promise<void> => {
+    while (!context.stop.requested) {
+      let didWork = false
+      try {
+        const result = await attemptManagedPhase('ticket', options, false)
+        if (result.ok && result.value !== null) {
+          didWork = true
+          await context.heartbeat({ ...result.value.checkpoint, slot, workers: ticketWorkers })
+        }
+      } catch {
+        // 单槽异常只影响当前轮次，等待间隔后继续认领下一个 READY ticket
+      }
+      if (!didWork && !context.stop.requested) {
+        await interruptibleSleep(intervalMs, context.stop)
+      }
+    }
+  }
+
+  return {
+    name: 'managed',
+    intervalMs,
+    async run(context): Promise<void> {
+      await context.heartbeat({ phase: 'pool', workers: ticketWorkers })
+      const loops: Promise<void>[] = [runCoordinator(context)]
+      for (let slot = 0; slot < ticketWorkers; slot++) {
+        loops.push(runTicketSlot(context, slot))
+      }
+      await Promise.all(loops)
     },
   }
 }

@@ -14,7 +14,7 @@ import type {
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { asOwner, asOwnerTx, asRole, closePool, getPool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
-import { managedBaselineBranch } from '../../fact/git-workspace.js'
+import { GitWorkspace, managedBaselineBranch } from '../../fact/git-workspace.js'
 import type { DelegationPolicyVersion, JstackRoutePlan } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { MANAGED_STAGE_CLEANUP_MS } from '../../shared/managed-limits.js'
@@ -2466,5 +2466,79 @@ describe('managed ingress remote mirror baseline', () => {
       reason: 'workflow_retry_reset',
     })
     expect(String(cleanedEvents.rows[0]?.payload.backupRef)).toMatch(/^refs\/keel\/backups\//)
+  })
+
+  it('inlineTicket=false 时跳过已物化但仍在运行 ticket 的 workflow 并在完成后重新接管归档，withManagedMirrorLock 串行化同仓操作', async () => {
+    const wfA = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#2841',
+    })
+    const wfB = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#2842',
+    })
+
+    // 1. 第一轮 inlineTicket=false 物化 wfA（但不内联跑 execute）
+    const first = await tickManagedWorkflow(happyWorker(), undefined, { inlineTicket: false })
+    expect(first).toMatchObject({
+      ok: true,
+      value: { workflowId: wfA.workflowId, status: 'READY', action: 'materialized' },
+    })
+    const nodeA = await nodeRow(wfA.workflowId, 'ticket-1')
+    expect(nodeA.status).toBe('READY')
+
+    // 2. wfA 节点已在 READY 等 ticket worker 执行；inlineTicket=false 跳过 wfA 直接物化 wfB
+    const second = await tickManagedWorkflow(happyWorker(), undefined, { inlineTicket: false })
+    expect(second).toMatchObject({
+      ok: true,
+      value: { workflowId: wfB.workflowId, status: 'READY', action: 'materialized' },
+    })
+
+    // 3. 当 wfA 和 wfB 都在 READY/RUNNING 且没有其他未物化工作流时，inlineTicket=false 返回 null（不空转抢锁）
+    const idle = await tickManagedWorkflow(happyWorker(), undefined, { inlineTicket: false })
+    expect(idle).toEqual(ok(null))
+
+    // 4. ticket worker 跑完 wfA 的 execute→verify→review→land 到达 PR_READY 后，coordinator 重新认领 wfA 并归档 DONE
+    const worker = happyWorker()
+    for (let i = 0; i < 4; i++) {
+      await tickManagedTicket(worker, nodeA.ticket_task_id)
+    }
+    const archived = await tickManagedWorkflow(worker, undefined, { inlineTicket: false })
+    expect(archived).toMatchObject({
+      ok: true,
+      value: { workflowId: wfA.workflowId, status: 'DONE' },
+    })
+
+    // 5. 同仓 bare mirror 锁互斥串行执行
+    const lockRoot = await realpath(await mkdtemp(join(tmpdir(), 'keel-mirror-lock-')))
+    try {
+      const ws = new GitWorkspace({ root: lockRoot })
+      const timeline: string[] = []
+      let releaseFirst!: () => void
+      const firstEntered = new Promise<void>((resolve) => {
+        void ws.withManagedMirrorLock(wfA.repoId, 'clone-1', async () => {
+          timeline.push('enter-1')
+          resolve()
+          await new Promise<void>((done) => {
+            releaseFirst = done
+          })
+          timeline.push('exit-1')
+          return ok(1)
+        })
+      })
+      await firstEntered
+      const secondDone = ws.withManagedMirrorLock(wfA.repoId, 'clone-2', async () => {
+        timeline.push('enter-2')
+        timeline.push('exit-2')
+        return ok(2)
+      })
+      await new Promise((r) => setTimeout(r, 30))
+      expect(timeline).toEqual(['enter-1'])
+      releaseFirst()
+      await secondDone
+      expect(timeline).toEqual(['enter-1', 'exit-1', 'enter-2', 'exit-2'])
+    } finally {
+      await rm(lockRoot, { recursive: true, force: true })
+    }
   })
 })

@@ -23,7 +23,7 @@
 keel poller [--interval <ms>] [--concurrency <n>] [--ci passed|failed|real]
             [--model <id>] [--harness omp|claude] [--wall-clock <秒>]
 # 没有 --label：label 的唯一事实源是 repo.issue_label
-# --concurrency 缺省 = 全局 DEFAULT_MAX_RUNNING_RUNS(3)，超过上限启动期拒绝
+# --concurrency 缺省 = 3（DEFAULT_MAX_RUNNING_RUNS），允许范围 1-64；serve 中亦可用 --ingress-concurrency <n>
 ```
 
 ```ts
@@ -120,8 +120,7 @@ export function cancelClosedIssue(task, issue, now): Promise<Result<CancelOutcom
   `--interval` 照常开始。一个顶满墙钟的 `develop` 不再让同轮其余 issue 与后续轮次等待。
 - `scanOnce` 返回的 `drives` 按双桶优先级排序：活跃推进（`work`：无 task、`S-NEW`、`S-RFC_READY`、各阶段态、重驱动与 managed 新建）严格优先于外部等待关口态（`wait`：`S-PR_OPEN`、`S-HUMAN_REVIEW`、`S-NEED_CLARIFICATION`），防止只读观察在同步分发循环里抢占并发槽位、饿死待开发单。
 - `runPollerForever` 在同优先级桶内按进程内易失的 `lastScheduledRound` 轮转（从未调度或最久未调度的 `externalRef` 优先，仅在真正 `scheduled` 时更新，每轮剪枝已离开 `drives` 的 ref；进程重启归零，不构成第二份待办状态），避免等待态数量 ≥ 并发上限时固定头部相互饿死。
-- 并发上限 `--concurrency`（缺省 `DEFAULT_DRIVE_CONCURRENCY = 3`，等于 N4
-  `DEFAULT_MAX_RUNNING_RUNS`）。`inFlight.size >= concurrency` 时返回
+- 并发上限 `--concurrency`（`serve` 中推荐使用 `--ingress-concurrency`，`--concurrency` 为兼容别名；缺省 `DEFAULT_DRIVE_CONCURRENCY = 3`，支持 `1-64`）。`inFlight.size >= concurrency` 时返回
   `at_capacity`，本轮记为 `deferred`，**不排队**：下一轮重新扫描时再试。
 - `createDriveScheduler` 只做进程内节流，不读数据库；真正的并发事实仍是
   claim 的 N3 乐观锁 + N4 上限 + `run_one_running_per_task` 唯一索引。
@@ -216,9 +215,9 @@ export function cancelClosedIssue(task, issue, now): Promise<Result<CancelOutcom
 
 | 条件 | 结果 |
 |---|---|
-| `--interval` 非正整数 / 只写标志 | 拒绝，不静默回退 60000 |
-| `--concurrency` 0 / 负数 / 小数 / 非数字 / 只写标志 | 拒绝，不静默回退全局上限；启动期退出码 1 |
-| `--concurrency` 超过 `DEFAULT_MAX_RUNNING_RUNS` | 拒绝，文案点名全局上限与调整方式 |
+| `--interval` 非正整数 / 只写标志 | 返回 `CONFIG_INVALID` 拒绝，不静默回退 60000 |
+| `--concurrency` 0 / 负数 / 小数 / 非数字 / 只写标志 | 返回 `CONFIG_INVALID` 拒绝，不静默回退缺省值；启动期退出码 1 |
+| `--concurrency` 超过 64 | 返回 `CONFIG_INVALID` 拒绝，说明允许范围 1-64 |
 | `--ci` 只写标志 | 拒绝，不静默回退 `real` |
 | 传 `--label` | 拒绝，并指向 `repo.issue_label` |
 | 传 `--issue-dependency-check` | 拒绝，并指向 `repo.issue_dependency_check` |

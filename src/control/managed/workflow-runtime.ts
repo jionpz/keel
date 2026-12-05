@@ -721,6 +721,31 @@ function nodeBranch(workflow: ManagedWorkflow, node: ManagedWorkflowNode): strin
   return `ai/wf-${workflow.id.slice(0, 8)}-${suffix}`
 }
 
+async function cloneFromManagedSource(
+  workflow: ManagedWorkflow,
+  sourcePath: string,
+  targetPath: string,
+  branch: string,
+  baseCommit: string,
+  sourceBranch: string | undefined,
+  fallbackDetail: string,
+): Promise<Result<void>> {
+  const runClone = async (): Promise<Result<void>> => {
+    try {
+      await createTicketRepository(sourcePath, targetPath, branch, baseCommit, sourceBranch)
+      return ok(undefined)
+    } catch (error) {
+      return err(errorFrom(error, 'WORKSPACE_ERROR', fallbackDetail))
+    }
+  }
+  if (sourceBranch === undefined) return runClone()
+  return new GitWorkspace().withManagedMirrorLock(
+    workflow.repo_id,
+    'managed-mirror-clone',
+    runClone,
+  )
+}
+
 async function ensureWorktree(
   repoPath: string,
   workflow: ManagedWorkflow,
@@ -745,11 +770,16 @@ async function ensureWorktree(
     // 不存在：继续创建。
   }
   await mkdir(dirname(path), { recursive: true })
-  try {
-    await createTicketRepository(repoPath, path, branch, baseCommit, sourceBranch)
-  } catch (error) {
-    return err(errorFrom(error, 'WORKSPACE_ERROR', '无法创建 ticket worktree'))
-  }
+  const cloned = await cloneFromManagedSource(
+    workflow,
+    repoPath,
+    path,
+    branch,
+    baseCommit,
+    sourceBranch,
+    '无法创建 ticket worktree',
+  )
+  if (!cloned.ok) return cloned
   const inspect = await inspectTicketWorktree(path)
   if (!inspect.ok) return inspect
   if (inspect.value.head !== baseCommit)
@@ -1309,11 +1339,14 @@ async function recomputeWorkflowStatus(
 export async function tickManagedWorkflow(
   worker: ManagedWorkflowWorker,
   workflowId?: string,
+  options: { readonly inlineTicket?: boolean } = {},
 ): Promise<Result<ManagedWorkflowTickResult | null>> {
+  const inlineTicket = options.inlineTicket ?? true
   const claim = await claimManagedWorkflow(
     new Date().toISOString(),
     workflowId,
     managedExecutionLeaseSeconds(worker.maxRunMs),
+    { skipInlineTicket: !inlineTicket },
   )
   if (claim === null) return ok(null)
   const formatWorkflowError = (error: { readonly kind: string; readonly detail: string }): string =>
@@ -1390,20 +1423,17 @@ export async function tickManagedWorkflow(
     try {
       if (isMirror) {
         await rm(planPath, { recursive: true, force: true })
-        try {
-          await createTicketRepository(
-            source.value.path,
-            planPath,
-            `keel-plan-${id8}`,
-            claim.workflow.baseline_commit,
-            source.value.sourceBranch,
-          )
-        } catch (error) {
-          return finish(
-            'PAUSED',
-            'workspace_error',
-            formatWorkflowError(errorFrom(error, 'WORKSPACE_ERROR', '无法创建规划临时工作区')),
-          )
+        const cloned = await cloneFromManagedSource(
+          claim.workflow,
+          source.value.path,
+          planPath,
+          `keel-plan-${id8}`,
+          claim.workflow.baseline_commit,
+          source.value.sourceBranch,
+          '无法创建规划临时工作区',
+        )
+        if (!cloned.ok) {
+          return finish('PAUSED', 'workspace_error', formatWorkflowError(cloned.error))
         }
       }
       const context = await buildPlanContext(claim.workflow, routePackage, planPath)
@@ -1458,6 +1488,34 @@ export async function tickManagedWorkflow(
     const synced = await syncNodeFromTicket(claim, node.id)
     if (!synced.ok && synced.error.kind === 'CONFLICT') return synced
     if (!synced.ok) return finish('PAUSED', 'protocol_error', formatWorkflowError(synced.error))
+  }
+  if (!inlineTicket) {
+    const syncedNodes = await listWorkflowNodes(
+      claim.workflow.id,
+      claim.workflow.current_graph_version,
+    )
+    if (syncedNodes.some((node) => node.status === 'PR_READY')) {
+      const archived = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
+      if (!archived.ok) return archived
+    }
+    const materializedKeys: string[] = []
+    while (true) {
+      const materialized = await materializeOneNode(claim, routePackage)
+      if (!materialized.ok) {
+        return finish('PAUSED', 'materialize_failed', formatWorkflowError(materialized.error))
+      }
+      if (materialized.value === null) break
+      materializedKeys.push(materialized.value.nodeKey)
+    }
+    const summary = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
+    if (!summary.ok) return summary
+    const firstKey = materializedKeys[0]
+    return finish(
+      summary.value.status,
+      materializedKeys.length > 0 ? 'materialized' : 'waiting',
+      summary.value.lastError,
+      firstKey === undefined ? {} : { nodeKey: firstKey },
+    )
   }
   const materialized = await materializeOneNode(claim, routePackage)
   if (!materialized.ok) {

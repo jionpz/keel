@@ -75,14 +75,13 @@ PENDING → READY → RUNNING → WAITING_HUMAN / WAITING_GATEWAY
         ↘ FAILED / CANCELLED
 ```
 
-`tickManagedWorkflow` 每次只做一个确定性动作：
+`tickManagedWorkflow` 默认兼容单步推进模式（`inlineTicket=true`），而在 `keel serve` 的解耦执行池中由编排协调协程以 `inlineTicket=false` 调用：
 
 1. 无图时调用 jstack planner，校验并提交图；
-2. 图已存在时物化一个依赖已满足的 `PENDING` 节点；
-3. 否则推进一个 `READY` 节点的一个阶段；
-4. 同步节点状态、尝试 archive、重算工作流状态。完整状态与优先级见
-   [managed 状态机](../../managed-state-machine.md)；同步在选取节点前也执行一次，
-   避免使用旧 `WAITING_HUMAN` / `PR_READY` 调度。
+2. 图已存在时先同步全部节点状态、对 `PR_READY` 节点执行 `archive`，再物化全部依赖已满足的 `PENDING` 节点并重算工作流状态，不内联等待 `READY` ticket 执行（`claimManagedWorkflow(..., { skipInlineTicket: true })` 会跳过仅剩已物化 `READY`/`RUNNING` ticket 的工作流）；
+3. 单步模式（`workflow-tick` / `workflow-worker`）仍在无未物化节点时推进一个 `READY` 节点的一个阶段；完整状态与优先级见 [managed 状态机](../../managed-state-machine.md)。
+
+当工作流以 `remote_mirror` 从 bare mirror 克隆规划临时工作区或物化节点独立副本时，控制面经 `GitWorkspace.withManagedMirrorLock` 在同仓 per-repo 文件锁内执行克隆，避免与 `prepareManagedBaseline` 对同一 bare mirror 的 `git fetch` / `update-ref` 并发竞态。
 
 独立节点只等待自己的依赖闭包。一个节点进入 `WAITING_HUMAN` 不会阻塞无依赖关系的
 根节点；依赖它的节点仍保持 `PENDING`。

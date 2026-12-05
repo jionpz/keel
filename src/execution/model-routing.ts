@@ -348,9 +348,7 @@ export function resolveElevatedReviewRoute(input: {
   if (!harness.ok) return harness
 
   if (!PROFILE_NAME_PATTERN.test(input.profile)) {
-    return err(
-      makeError('CONFIG_INVALID', `elevated_review_profile=${input.profile} 格式非法`),
-    )
+    return err(makeError('CONFIG_INVALID', `elevated_review_profile=${input.profile} 格式非法`))
   }
   const definition = input.routing.profiles?.profiles[input.profile]
   if (definition === undefined) {

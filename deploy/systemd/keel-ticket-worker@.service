@@ -1,0 +1,30 @@
+# Keel 独立 ticket 执行器 systemd 模板（支持按实例编号横向扩展）
+#
+# 适用场景：
+#   当 keel-serve 设置 KEEL_TICKET_WORKERS=0（或 --workers 0）时，serve 仅保留编排协调、
+#   ingress、outbox 与 checks；各实例通过 PostgreSQL SKIP LOCKED 安全竞争并执行 READY ticket。
+#
+# 安装示例（启动 2 个独立执行器实例）：
+#   sudo cp deploy/systemd/keel-ticket-worker@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now keel-ticket-worker@1 keel-ticket-worker@2
+
+[Unit]
+Description=Keel Managed Ticket Worker (%i)
+After=network-online.target postgresql.service keel-serve.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=keel
+Group=keel
+WorkingDirectory=/opt/keel
+EnvironmentFile=-/etc/keel/keel.env
+ExecStart=/usr/bin/env keel managed ticket-worker
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=300
+
+[Install]
+WantedBy=multi-user.target

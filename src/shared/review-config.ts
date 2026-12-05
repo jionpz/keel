@@ -83,9 +83,7 @@ export function parseReviewReworkConfig(
     }
     maxRounds = Number(trimmed)
     if (!Number.isSafeInteger(maxRounds)) {
-      return err(
-        makeError('CONFIG_INVALID', `${REVIEW_MAX_ROUNDS_ENV}=${rawMax} 超出安全整数范围`),
-      )
+      return err(makeError('CONFIG_INVALID', `${REVIEW_MAX_ROUNDS_ENV}=${rawMax} 超出安全整数范围`))
     }
   }
 

@@ -167,9 +167,7 @@ function resolveDefaultBranch(raw: string | number | boolean | undefined): Resul
   }
   const trimmed = String(raw).trim()
   if (trimmed === '') {
-    return err(
-      makeError('CONFIG_INVALID', '--default-branch 不能为空白（不会静默回退 main）。'),
-    )
+    return err(makeError('CONFIG_INVALID', '--default-branch 不能为空白（不会静默回退 main）。'))
   }
   return ok(trimmed)
 }

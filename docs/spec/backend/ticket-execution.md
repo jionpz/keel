@@ -91,10 +91,8 @@ ticket 与 workflow 的租约由 worker 的最长单次运行派生：
 `execute` 是真实现场中唯一允许留下合法 WIP 的阶段。只有同时满足以下条件，Keel
 才允许下一轮使用这份脏工作区继续：
 
-- 最近一条 `execute` stage 记录是 `FAILED` / `RUN_TIMEOUT`；
-- 从该失败到本次认领之间没有进入另一阶段，只有 attempt 记录与 pause/resume 控制
-  事件；前置检查可能已经消耗 attempt 但没有创建 stage 行。pause/resume 不改写
-  Git，WIP 是否可续跑完全由下一条对 HEAD 和路径的独立校验决定；
+- 最近一条 `execute` stage 记录是 `FAILED` / `RUN_TIMEOUT` 或 `FAILED` / `owner lease expired`（worker 崩溃或被杀死导致 lease 过期回收后，同样保留在节点 scope 内的已提交/WIP 工作现场）；
+- 从该失败（锚定在 `ManagedTicketAttemptStarted` 与随后的 `ManagedTicketLeaseExpired` / 阶段失败）到本次认领之间没有进入另一阶段，只有 `ManagedTicketLeaseExpired`、pause/resume、attempt 记录与同决议授权的 `ManagedTicketDecisionOverridden` 事件；pause/resume 不改写 Git，WIP 是否可续跑完全由下一条对 HEAD 和路径的独立校验决定；
 - ticket 已绑定 workflow node，HEAD 等于 baseline/input commit，或是该 commit 的后代；
   worktree 仍通过路径与隔离检查；
 - 从合法输入到当前工作树的全部已提交 / tracked / untracked 改动都在节点
@@ -331,8 +329,12 @@ revision 标为 `SUPERSEDED`，再写入 `human_confirmed` 决议。选项按文
   可能已经开始，必须先回查/补偿；不能谎报已撤销。
 
 `managed ticket-resume` 只接受 `PAUSED`，恢复时再次递增控制代次；旧 worker、旧
-permit 和旧决定都因代次或权限校验失败而无法继续。已经 `EXECUTING` 的动作即使随后
-成功结算，任务仍保持 `PAUSED`/`CANCELLED`，只在 handoff 记录
+permit 和旧决定都因代次或权限校验失败而无法继续，同时按 worktree 现场分类护栏防止恢复后直接 `WORKTREE_DRIFT` 死循环：
+- 若工作区干净且等于 `expectedInput`（或处于可自动继续的 timeout/lease-expired/commit-policy/decision 恢复点），默认模式正常放行至 `READY`；
+- 若工作区领先 `expectedInput` 留下干净成品提交但缺少合法恢复点，默认模式拒绝恢复并明确指引 `--adopt-commit` 或 `--reset-worktree`；
+- 存在未提交 WIP、祖先漂移或越界/策略失败残留时，默认模式拒绝并指引使用 `--reset-worktree`（不丢弃现场：先通过临时 index 将含 untracked 在内的 WIP 拍快照提交到可恢复引用 `refs/keel/backups/<task8>-<slug>`，记入 `ManagedTicketWorktreeCleaned`，再 `reset --hard` + `clean -fd` 回到绑定输入后置为 `READY`）；
+- `ticket-resume <task-uuid> --adopt-commit` 只对停在 `execute` 阶段的 ticket 生效，严格复核工作区隔离、干净状态、后代关系、`scope_paths` 与 `commit_policy` 后，写入合法的 `execute` 阶段与 `workflow` 证据并直接推进至 `READY / verify`（`execute` 提交列表基线也会回溯到恢复前原输入 `previousInputCommit`，避免遗漏早期提交的策略检查）。
+当通过 `workflow-retry` 重试已暂停的 `FAILED` 节点且命中 `adoptable_commit` 或 `drifted` 现场时，控制面会自动执行同样的快照备份至 `refs/keel/backups/...` 并重置 worktree 回到绑定输入。已经 `EXECUTING` 的动作即使随后成功结算，任务仍保持 `PAUSED`/`CANCELLED`，只在 handoff 记录
 `external_action_completed` 与 PR 事实，等待人工决定回查或补偿。`ticket-override`
 用于在任务继续前改写决定：先阻断未执行动作，再创建 `revision + 1` 的
 `human_confirmed` 决议。
@@ -349,7 +351,7 @@ pnpm keel managed ticket-answer <request-uuid> --revision 1 --option option-2
 pnpm keel managed ticket-override <request-uuid> --revision 1 --option option-2 --reason '...'
 pnpm keel managed ticket-pause <task-uuid> --reason '...'
 pnpm keel managed ticket-cancel <task-uuid> --reason '...'
-pnpm keel managed ticket-resume <task-uuid>
+pnpm keel managed ticket-resume <task-uuid> [--adopt-commit | --reset-worktree]
 pnpm keel managed ticket-tianwen <request-uuid> --revision 1 --harness pi --model <id>
 pnpm keel managed policy-list --project <repo-uuid>
 pnpm keel managed policy-publish <policy.json> --owner <owner> --confirm

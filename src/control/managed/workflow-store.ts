@@ -153,7 +153,9 @@ export async function claimManagedWorkflow(
   now: string,
   workflowId?: string,
   leaseSeconds: number = managedExecutionLeaseSeconds(),
+  options: { readonly skipInlineTicket?: boolean } = {},
 ): Promise<ManagedWorkflowClaim | null> {
+  const skipInlineTicket = Boolean(options.skipInlineTicket) && workflowId === undefined
   return asRole('keel_control', async (c) => {
     const candidates = await c.query<ManagedWorkflow>(
       `SELECT w.* FROM managed_workflow w
@@ -162,7 +164,51 @@ export async function claimManagedWorkflow(
          FROM managed_workflow candidate
          WHERE ($1::uuid IS NULL OR candidate.id=$1)
            AND (
-             candidate.status IN ('ROUTING','READY')
+             candidate.status = 'ROUTING'
+             OR (candidate.status = 'READY' AND (
+               NOT $3::boolean
+               OR candidate.current_graph_version = 0
+               OR EXISTS (
+                 SELECT 1 FROM managed_workflow_node n
+                 WHERE n.workflow_id=candidate.id
+                   AND n.graph_version=candidate.current_graph_version
+                   AND n.status='PENDING'
+                   AND n.ticket_task_id IS NULL
+                   AND NOT EXISTS (
+                     SELECT 1 FROM jsonb_array_elements_text(n.depends_on) dep
+                     LEFT JOIN managed_workflow_node dn
+                       ON dn.workflow_id=candidate.id
+                      AND dn.graph_version=candidate.current_graph_version
+                      AND dn.node_key=dep
+                     WHERE dn.id IS NULL OR dn.status <> 'ARCHIVED'
+                   )
+               )
+               OR EXISTS (
+                 SELECT 1 FROM managed_workflow_node n
+                 WHERE n.workflow_id=candidate.id
+                   AND n.graph_version=candidate.current_graph_version
+                   AND n.status='PR_READY'
+               )
+               OR EXISTS (
+                 SELECT 1 FROM managed_workflow_node n
+                 JOIN managed_ticket_task t ON t.id=n.ticket_task_id
+                 WHERE n.workflow_id=candidate.id
+                   AND n.graph_version=candidate.current_graph_version
+                   AND n.status NOT IN ('ARCHIVED','CANCELLED')
+                   AND n.status IS DISTINCT FROM (
+                     CASE
+                       WHEN t.status = 'PR_READY' AND t.completion_target = 'merged' THEN 'WAITING_GATEWAY'
+                       ELSE ($2::jsonb ->> t.status)
+                     END
+                   )
+               )
+               OR NOT EXISTS (
+                 SELECT 1 FROM managed_workflow_node n
+                 WHERE n.workflow_id=candidate.id
+                   AND n.graph_version=candidate.current_graph_version
+                   AND n.status IN ('READY', 'RUNNING')
+               )
+             ))
              OR (candidate.status='RUNNING' AND candidate.lease_until <= clock_timestamp())
              OR (candidate.status IN ('WAITING_HUMAN','WAITING_GATEWAY','PAUSED') AND EXISTS (
                SELECT 1 FROM managed_workflow_node n
@@ -198,7 +244,7 @@ export async function claimManagedWorkflow(
        ORDER BY w.updated_at,w.id
        FOR UPDATE OF w SKIP LOCKED
        LIMIT 1`,
-      [workflowId ?? null, JSON.stringify(TICKET_NODE_STATUS)],
+      [workflowId ?? null, JSON.stringify(TICKET_NODE_STATUS), skipInlineTicket],
     )
     const workflow = candidates.rows[0]
     if (workflow === undefined) return null
