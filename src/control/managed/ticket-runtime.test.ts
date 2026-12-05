@@ -567,10 +567,12 @@ describe('managed ticket runtime', () => {
     const proceed = new Promise<void>((resolve) => {
       release = resolve
     })
+    let tianwenRole = ''
     const secondTick = tickManagedTicket(
       {
         ...blocked,
-        decide: async () => {
+        decide: async (input) => {
+          tianwenRole = input.context.sections.find((s) => s.id === 'role')?.content ?? ''
           signalStarted()
           await proceed
           return unavailable()
@@ -579,6 +581,7 @@ describe('managed ticket runtime', () => {
       taskId,
     )
     await started
+    expect(tianwenRole).toContain('rationale 首段必须用 1–2 句简明中文人话直接告诉人工操作者')
     try {
       const pending = await getManagedTicket(taskId)
       if (!pending.ok) throw new Error(pending.error.detail)
