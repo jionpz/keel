@@ -127,15 +127,19 @@ async function runStructured<T>(
         ok: false,
         error: makeError(
           result.value.status === 'TIMEOUT' ? 'RUN_TIMEOUT' : 'PROTOCOL_ERROR',
-          `${label} ${result.value.status}`,
+          `${label} harness ${result.value.status}`,
         ),
         usage: result.value.usage,
       }
-    const parsed = extractJson(result.value.text ?? '')
+    const rawText = result.value.text ?? ''
+    const parsed = extractJson(rawText)
     if (!parsed.ok)
       return {
         ok: false,
-        error: makeError('PROTOCOL_ERROR', parsed.reason),
+        error: makeError(
+          'PROTOCOL_ERROR',
+          `post_validate JSON 提取失败：${rawText.trim() === '' ? '输出为空' : parsed.reason}`,
+        ),
         usage: result.value.usage,
       }
     return { ok: true, value: { output: parsed.value as T, usage: result.value.usage } }

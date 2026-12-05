@@ -4867,4 +4867,120 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
       value: { status: 'WAITING_HUMAN', stage: 'execute' },
     })
   })
+
+  it('PROTOCOL_ERROR 与 SCHEMA_VIOLATION 重试时向下轮上下文注入脱敏失败原因 (#311)', async () => {
+    // 1. PROTOCOL_ERROR（post_validate JSON 提取失败）：自动回退 READY 后下一轮收到 protocol_retry 与 facts.protocol_failure_retry
+    const protoSeed = await seed({ files: { 'src/feature.ts': 'export const f = 1\n' } })
+    let protoAttempt = 0
+    let seenRetryPrompt: string | undefined
+    let seenFacts: Record<string, unknown> | undefined
+
+    const protoWorker: ManagedTicketWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async (input) => {
+        protoAttempt += 1
+        if (protoAttempt === 1) {
+          return {
+            ok: false,
+            error: makeError(
+              'PROTOCOL_ERROR',
+              'post_validate JSON 提取失败：输出不含 JSON 对象 token=ghp_1234567890abcdef',
+            ),
+            usage: ZERO_USAGE,
+          }
+        }
+        seenRetryPrompt = input.context.sections.find((s) => s.id === 'protocol_retry')?.content
+        seenFacts = JSON.parse(
+          input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+        ) as Record<string, unknown>
+        const commit = await commitFile(protoSeed.root, 'src/feature.ts', 'export const f = 2\n')
+        return {
+          ok: true,
+          value: {
+            output: success('execute', { commit, worktree_head: commit }),
+            usage: ZERO_USAGE,
+          },
+        }
+      },
+    }
+
+    expect(await tickManagedTicket(protoWorker, protoSeed.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(await tickManagedTicket(protoWorker, protoSeed.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(seenRetryPrompt).toBeDefined()
+    expect(seenRetryPrompt).toContain('PROTOCOL_ERROR')
+    expect(seenRetryPrompt).toContain('post_validate JSON 提取失败')
+    expect(seenRetryPrompt).toContain('严格只输出单个符合下方 JSON Schema 的合法 JSON 对象')
+    expect(seenRetryPrompt).not.toContain('ghp_1234567890abcdef')
+    expect(seenRetryPrompt).toContain('***')
+    expect(seenFacts?.protocol_failure_retry).toMatchObject({
+      error: 'PROTOCOL_ERROR',
+      category: 'post_validate_json',
+    })
+
+    // 2. SCHEMA_VIOLATION：暂停后经 ticket-resume 重试，下一轮同样注入脱敏后的 schema 校验失败原因
+    const schemaSeed = await seed({ files: { 'src/schema.ts': 'export const s = 1\n' } })
+    let schemaAttempt = 0
+    let seenSchemaPrompt: string | undefined
+    let seenSchemaFacts: Record<string, unknown> | undefined
+
+    const schemaWorker: ManagedTicketWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async (input) => {
+        schemaAttempt += 1
+        if (schemaAttempt === 1) {
+          // 缺少 schema 必需字段，触发 validateTicketStageResult -> SCHEMA_VIOLATION
+          return {
+            ok: true,
+            value: {
+              output: {
+                schema_version: '1.0',
+                stage: 'execute',
+              } as unknown as ManagedTicketStageResult,
+              usage: ZERO_USAGE,
+            },
+          }
+        }
+        seenSchemaPrompt = input.context.sections.find((s) => s.id === 'protocol_retry')?.content
+        seenSchemaFacts = JSON.parse(
+          input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+        ) as Record<string, unknown>
+        const commit = await commitFile(schemaSeed.root, 'src/schema.ts', 'export const s = 2\n')
+        return {
+          ok: true,
+          value: {
+            output: success('execute', { commit, worktree_head: commit }),
+            usage: ZERO_USAGE,
+          },
+        }
+      },
+    }
+
+    expect(await tickManagedTicket(schemaWorker, schemaSeed.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', stage: 'execute' },
+    })
+    expect(await resumeManagedTicket(schemaSeed.taskId, new Date().toISOString())).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(await tickManagedTicket(schemaWorker, schemaSeed.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(seenSchemaPrompt).toBeDefined()
+    expect(seenSchemaPrompt).toContain('SCHEMA_VIOLATION')
+    expect(seenSchemaPrompt).toContain('JSON Schema 校验失败')
+    expect(seenSchemaFacts?.protocol_failure_retry).toMatchObject({
+      error: 'SCHEMA_VIOLATION',
+      category: 'schema_violation',
+    })
+  })
 })

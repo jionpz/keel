@@ -40,6 +40,33 @@ describe('managed ticket Harness 生命周期', () => {
     }
   })
 
+  it('区分 post_validate JSON 提取失败与底层 harness 异常终止 (#311)', async () => {
+    const markdownAdapter = recordingAdapter({
+      ...timedOut,
+      status: 'SUCCEEDED',
+      text: '已完成代码改动并提交，请查看 PR。',
+    })
+    const jsonErr = await ticketWorkerFromAdapter(markdownAdapter).run(stageInput('execute'))
+    expect(jsonErr.ok).toBe(false)
+    if (!jsonErr.ok) {
+      expect(jsonErr.error.kind).toBe('PROTOCOL_ERROR')
+      expect(jsonErr.error.detail).toContain('post_validate JSON 提取失败')
+    }
+
+    const crashAdapter = recordingAdapter({
+      ...timedOut,
+      status: 'FAILED',
+      text: null,
+    })
+    const crashErr = await ticketWorkerFromAdapter(crashAdapter).run(stageInput('execute'))
+    expect(crashErr.ok).toBe(false)
+    if (!crashErr.ok) {
+      expect(crashErr.error.kind).toBe('PROTOCOL_ERROR')
+      expect(crashErr.error.detail).toContain('harness FAILED')
+      expect(crashErr.error.detail).not.toContain('post_validate')
+    }
+  })
+
   it('阶段执行传递进展钩子，同时保留工具白名单', async () => {
     const adapter = recordingAdapter({ ...timedOut, status: 'SUCCEEDED', text: '{}' })
     const onProgress = vi.fn()
