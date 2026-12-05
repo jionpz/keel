@@ -166,6 +166,31 @@ describe('prepareManagedExecutorEnv', () => {
     expect(prepared.error.detail).toMatch(/本机网关/)
   })
 
+  it('Claude：同时设置两种凭据时检查每个将被复制的值', async () => {
+    const rootBase = await tempRoot()
+    const secret = 'sentinel-private-gateway-key'
+    const prepared = await prepareManagedExecutorEnv({
+      harness: 'claude',
+      rootBase,
+      claudeSettings: {
+        env: {
+          ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+          ANTHROPIC_AUTH_TOKEN: 'local',
+          ANTHROPIC_API_KEY: secret,
+        },
+      },
+    })
+    if (prepared.ok) cleanups.push(() => prepared.value.dispose())
+    expect(prepared).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'CAPABILITY_UNSUPPORTED',
+        detail: expect.stringContaining('不是本机网关占位值'),
+      },
+    })
+    expect(JSON.stringify(prepared)).not.toContain(secret)
+  })
+
   it('OMP：只复制选中的本机网关 provider，拒绝 keychain 命令', async () => {
     const rootBase = await tempRoot()
     const ompModels = [
