@@ -1799,8 +1799,8 @@ describe('managed workflow runtime', () => {
       tickManagedWorkflow(happyWorker(), seeded.workflowId),
       tickManagedWorkflow(happyWorker(), seeded.workflowId),
     ])
-    expect(t1.ok).toBe(true)
-    expect(t2.ok).toBe(true)
+    expect(t1).toMatchObject({ ok: true })
+    expect(t2).toMatchObject({ ok: true })
 
     const ticketRows = await asRole('keel_control', (c) =>
       c.query<{ id: string }>(

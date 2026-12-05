@@ -148,6 +148,104 @@ export async function listWorkflowEvidence(
   return result.rows
 }
 
+/**
+ * 生成 `claimManagedWorkflow` 的认领资格 SQL 条件。
+ * 供内层 `fair` 子查询与外层 `w` 同时使用，确保并发下 PostgreSQL `EvalPlanQual`
+ * 在拿到 `FOR UPDATE OF w` 后会按最新已提交行重算资格，避免抢走刚变为 `RUNNING` 的工作流。
+ */
+function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
+  return `($1::uuid IS NULL OR ${alias}.id=$1)
+    AND (
+      ${alias}.status = 'ROUTING'
+      OR (${alias}.status = 'READY' AND (
+        ${alias}.current_graph_version = 0
+        OR (
+          NOT $3::boolean
+          AND (
+            $1::uuid IS NOT NULL
+            OR EXISTS (
+              SELECT 1 FROM managed_workflow_node n
+              JOIN managed_ticket_task t ON t.id=n.ticket_task_id
+              WHERE n.workflow_id=${alias}.id
+                AND n.graph_version=${alias}.current_graph_version
+                AND n.status='READY'
+                AND t.status='READY'
+            )
+          )
+        )
+        OR EXISTS (
+          SELECT 1 FROM managed_workflow_node n
+          WHERE n.workflow_id=${alias}.id
+            AND n.graph_version=${alias}.current_graph_version
+            AND n.status='PENDING'
+            AND n.ticket_task_id IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements_text(n.depends_on) dep
+              LEFT JOIN managed_workflow_node dn
+                ON dn.workflow_id=${alias}.id
+               AND dn.graph_version=${alias}.current_graph_version
+               AND dn.node_key=dep
+              WHERE dn.id IS NULL OR dn.status <> 'ARCHIVED'
+            )
+        )
+        OR EXISTS (
+          SELECT 1 FROM managed_workflow_node n
+          WHERE n.workflow_id=${alias}.id
+            AND n.graph_version=${alias}.current_graph_version
+            AND n.status='PR_READY'
+        )
+        OR EXISTS (
+          SELECT 1 FROM managed_workflow_node n
+          JOIN managed_ticket_task t ON t.id=n.ticket_task_id
+          WHERE n.workflow_id=${alias}.id
+            AND n.graph_version=${alias}.current_graph_version
+            AND n.status NOT IN ('ARCHIVED','CANCELLED')
+            AND n.status IS DISTINCT FROM (
+              CASE
+                WHEN t.status = 'PR_READY' AND t.completion_target = 'merged' THEN 'WAITING_GATEWAY'
+                ELSE ($2::jsonb ->> t.status)
+              END
+            )
+        )
+        OR NOT EXISTS (
+          SELECT 1 FROM managed_workflow_node n
+          WHERE n.workflow_id=${alias}.id
+            AND n.graph_version=${alias}.current_graph_version
+            AND n.status IN ('READY', 'RUNNING')
+        )
+      ))
+      OR (${alias}.status='RUNNING' AND ${alias}.lease_until <= clock_timestamp())
+      OR (${alias}.status IN ('WAITING_HUMAN','WAITING_GATEWAY','PAUSED') AND EXISTS (
+        SELECT 1 FROM managed_workflow_node n
+        JOIN managed_ticket_task t ON t.id=n.ticket_task_id
+          WHERE n.workflow_id=${alias}.id
+            AND n.graph_version=${alias}.current_graph_version
+            AND n.status NOT IN ('ARCHIVED','CANCELLED')
+            AND n.status IS DISTINCT FROM (
+              CASE
+                WHEN t.status = 'PR_READY' AND t.completion_target = 'merged' THEN 'WAITING_GATEWAY'
+                ELSE ($2::jsonb ->> t.status)
+              END
+            )
+            AND (
+            (${alias}.status<>'PAUSED' AND (n.status<>'FAILED' OR t.status='READY'))
+            OR (n.status='FAILED' AND n.last_error LIKE 'CHECK_FAILED:%'
+                AND t.status IN ('CHECKING','PR_READY') AND EXISTS (
+              SELECT 1 FROM managed_check_target ct WHERE ct.task_id=t.id
+                AND ct.reobserve_deadline_at IS NOT NULL
+                AND ct.status IN ('CHECKING','READY')
+            ))
+            OR (n.status='FAILED' AND n.last_error LIKE 'CHECK_FAILED:%'
+                AND t.status IN ('READY','WAITING_HUMAN','WAITING_GATEWAY','PR_OPENED','CHECKING','PR_READY')
+                AND EXISTS (
+              SELECT 1 FROM managed_ticket_event e WHERE e.task_id=t.id
+                AND e.type IN ('ManagedCiReworkRequested', 'ManagedCiReworkEscalated')
+            ))
+          )
+      ))
+    )`
+}
+
 /** `leaseSeconds` 必须覆盖认领方内联执行的路线规划或 ticket 阶段。 */
 export async function claimManagedWorkflow(
   now: string,
@@ -162,98 +260,10 @@ export async function claimManagedWorkflow(
        JOIN (
          SELECT DISTINCT ON (candidate.repo_id) candidate.id
          FROM managed_workflow candidate
-         WHERE ($1::uuid IS NULL OR candidate.id=$1)
-           AND (
-             candidate.status = 'ROUTING'
-             OR (candidate.status = 'READY' AND (
-               candidate.current_graph_version = 0
-               OR (
-                 NOT $3::boolean
-                 AND (
-                   $1::uuid IS NOT NULL
-                   OR EXISTS (
-                     SELECT 1 FROM managed_workflow_node n
-                     JOIN managed_ticket_task t ON t.id=n.ticket_task_id
-                     WHERE n.workflow_id=candidate.id
-                       AND n.graph_version=candidate.current_graph_version
-                       AND n.status='READY'
-                       AND t.status='READY'
-                   )
-                 )
-               )
-               OR EXISTS (
-                 SELECT 1 FROM managed_workflow_node n
-                 WHERE n.workflow_id=candidate.id
-                   AND n.graph_version=candidate.current_graph_version
-                   AND n.status='PENDING'
-                   AND n.ticket_task_id IS NULL
-                   AND NOT EXISTS (
-                     SELECT 1 FROM jsonb_array_elements_text(n.depends_on) dep
-                     LEFT JOIN managed_workflow_node dn
-                       ON dn.workflow_id=candidate.id
-                      AND dn.graph_version=candidate.current_graph_version
-                      AND dn.node_key=dep
-                     WHERE dn.id IS NULL OR dn.status <> 'ARCHIVED'
-                   )
-               )
-               OR EXISTS (
-                 SELECT 1 FROM managed_workflow_node n
-                 WHERE n.workflow_id=candidate.id
-                   AND n.graph_version=candidate.current_graph_version
-                   AND n.status='PR_READY'
-               )
-               OR EXISTS (
-                 SELECT 1 FROM managed_workflow_node n
-                 JOIN managed_ticket_task t ON t.id=n.ticket_task_id
-                 WHERE n.workflow_id=candidate.id
-                   AND n.graph_version=candidate.current_graph_version
-                   AND n.status NOT IN ('ARCHIVED','CANCELLED')
-                   AND n.status IS DISTINCT FROM (
-                     CASE
-                       WHEN t.status = 'PR_READY' AND t.completion_target = 'merged' THEN 'WAITING_GATEWAY'
-                       ELSE ($2::jsonb ->> t.status)
-                     END
-                   )
-               )
-               OR NOT EXISTS (
-                 SELECT 1 FROM managed_workflow_node n
-                 WHERE n.workflow_id=candidate.id
-                   AND n.graph_version=candidate.current_graph_version
-                   AND n.status IN ('READY', 'RUNNING')
-               )
-             ))
-             OR (candidate.status='RUNNING' AND candidate.lease_until <= clock_timestamp())
-             OR (candidate.status IN ('WAITING_HUMAN','WAITING_GATEWAY','PAUSED') AND EXISTS (
-               SELECT 1 FROM managed_workflow_node n
-               JOIN managed_ticket_task t ON t.id=n.ticket_task_id
-                 WHERE n.workflow_id=candidate.id
-                   AND n.graph_version=candidate.current_graph_version
-                   AND n.status NOT IN ('ARCHIVED','CANCELLED')
-                   AND n.status IS DISTINCT FROM (
-                     CASE
-                       WHEN t.status = 'PR_READY' AND t.completion_target = 'merged' THEN 'WAITING_GATEWAY'
-                       ELSE ($2::jsonb ->> t.status)
-                     END
-                   )
-                   AND (
-                   (candidate.status<>'PAUSED' AND (n.status<>'FAILED' OR t.status='READY'))
-                   OR (n.status='FAILED' AND n.last_error LIKE 'CHECK_FAILED:%'
-                       AND t.status IN ('CHECKING','PR_READY') AND EXISTS (
-                     SELECT 1 FROM managed_check_target ct WHERE ct.task_id=t.id
-                       AND ct.reobserve_deadline_at IS NOT NULL
-                       AND ct.status IN ('CHECKING','READY')
-                   ))
-                   OR (n.status='FAILED' AND n.last_error LIKE 'CHECK_FAILED:%'
-                       AND t.status IN ('READY','WAITING_HUMAN','WAITING_GATEWAY','PR_OPENED','CHECKING','PR_READY')
-                       AND EXISTS (
-                     SELECT 1 FROM managed_ticket_event e WHERE e.task_id=t.id
-                       AND e.type IN ('ManagedCiReworkRequested', 'ManagedCiReworkEscalated')
-                   ))
-                 )
-             ))
-           )
+         WHERE ${workflowClaimEligibilitySql('candidate')}
          ORDER BY candidate.repo_id,candidate.updated_at,candidate.id
        ) fair ON fair.id=w.id
+       WHERE ${workflowClaimEligibilitySql('w')}
        ORDER BY w.updated_at,w.id
        FOR UPDATE OF w SKIP LOCKED
        LIMIT 1`,
