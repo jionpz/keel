@@ -59,6 +59,7 @@ export async function claimManagedTicketTask(
            AND (status='READY' OR (status='RUNNING' AND lease_until <= clock_timestamp()))
          ORDER BY repo_id,updated_at,id
        ) fair ON fair.id=t.id
+       WHERE (t.status='READY' OR (t.status='RUNNING' AND t.lease_until <= clock_timestamp()))
        ORDER BY t.updated_at,t.id
        FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
       [taskId ?? null],

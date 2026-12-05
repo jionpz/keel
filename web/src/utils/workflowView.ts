@@ -110,6 +110,23 @@ export function evaluateWorkflowRetry(
   }
   const failedNodes = nodes.filter((n) => n.status === 'FAILED')
   if (failedNodes.length === 0) {
+    const errText = workflow.last_error?.trim() ?? ''
+    const recoverablePause =
+      errText !== '' &&
+      !errText.startsWith('PAUSED_BY_USER') &&
+      !errText.startsWith('MANUALLY_PAUSED')
+    if (recoverablePause) {
+      const byKey = new Map(nodes.map((n) => [n.node_key, n]))
+      const hasPendingMaterializable = nodes.some(
+        (n) =>
+          n.status === 'PENDING' &&
+          !n.ticket_task_id &&
+          (n.depends_on ?? []).every((dep) => byKey.get(dep)?.status === 'ARCHIVED'),
+      )
+      if (hasPendingMaterializable) {
+        return { canRetry: true, blockReason: null }
+      }
+    }
     return { canRetry: false, blockReason: '暂无失败子任务可重试' }
   }
   const evaluations = failedNodes.map((n) =>

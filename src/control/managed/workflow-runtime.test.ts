@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, realpath, rm, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -1748,6 +1748,103 @@ describe('managed workflow runtime', () => {
     })
     const rejected = await retryManagedWorkflow(seeded.workflowId)
     expect(rejected).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+  })
+
+  it('issue #298: 建票前短暂工作区故障暂停后可整体与按节点重试，并发推进仅建一张 ticket 且保留显式暂停护栏', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+    })
+    const afterPlan = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!afterPlan.ok) throw new Error(afterPlan.error.detail)
+    expect(afterPlan.value.workflow.current_graph_version).toBe(1)
+    expect(afterPlan.value.nodes[0]?.status).toBe('PENDING')
+    expect(afterPlan.value.nodes[0]?.ticket_task_id).toBeNull()
+
+    // 建票前临时移走绑定本地仓库目录，触发 materialize_failed → PAUSED
+    const movedRepo = `${seeded.repo}.moved`
+    await rename(seeded.repo, movedRepo)
+    try {
+      const pausedTick = await tickManagedWorkflow(happyWorker(), seeded.workflowId)
+      expect(pausedTick.ok).toBe(true)
+      if (pausedTick.ok) expect(pausedTick.value?.status).toBe('PAUSED')
+
+      const pausedProj = await getManagedWorkflowProjection(seeded.workflowId)
+      if (!pausedProj.ok) throw new Error(pausedProj.error.detail)
+      expect(pausedProj.value.workflow.status).toBe('PAUSED')
+      expect(pausedProj.value.workflow.last_error).toBeTruthy()
+      expect(pausedProj.value.nodes[0]?.status).toBe('PENDING')
+      expect(pausedProj.value.nodes[0]?.ticket_task_id).toBeNull()
+    } finally {
+      await rename(movedRepo, seeded.repo)
+    }
+
+    // 还原目录后：普通 tick 不接管 PAUSED，但整体 retryManagedWorkflow 可恢复
+    expect(await tickManagedWorkflow(happyWorker(), seeded.workflowId)).toEqual({
+      ok: true,
+      value: null,
+    })
+
+    const retriedAll = await retryManagedWorkflow(seeded.workflowId)
+    expect(retriedAll).toMatchObject({
+      ok: true,
+      value: { workflowId: seeded.workflowId, status: 'READY', retriedNodes: ['ticket-1'] },
+    })
+
+    // 重复调用整体重试应返回 CONFLICT
+    const dupRetry = await retryManagedWorkflow(seeded.workflowId)
+    expect(dupRetry).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+
+    // 两个 worker 并发推进，仅产生一张 ticket，且能正常跑完 DONE
+    const [t1, t2] = await Promise.all([
+      tickManagedWorkflow(happyWorker(), seeded.workflowId),
+      tickManagedWorkflow(happyWorker(), seeded.workflowId),
+    ])
+    expect(t1).toMatchObject({ ok: true })
+    expect(t2).toMatchObject({ ok: true })
+
+    const ticketRows = await asRole('keel_control', (c) =>
+      c.query<{ id: string }>(
+        `SELECT t.id FROM managed_ticket_task t
+         JOIN managed_workflow_node n ON n.ticket_task_id=t.id
+         WHERE n.workflow_id=$1`,
+        [seeded.workflowId],
+      ),
+    )
+    expect(ticketRows.rows).toHaveLength(1)
+
+    const doneTicks = await tickUntil(
+      seeded.workflowId,
+      happyWorker(),
+      (r) => r.status === 'DONE',
+      20,
+    )
+    expect(doneTicks.at(-1)?.status).toBe('DONE')
+
+    // 额外验证按 nodeKey 重试与显式人工暂停护栏
+    const seeded2 = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+    })
+    const moved2 = `${seeded2.repo}.moved`
+    await rename(seeded2.repo, moved2)
+    try {
+      await tickManagedWorkflow(happyWorker(), seeded2.workflowId)
+    } finally {
+      await rename(moved2, seeded2.repo)
+    }
+    const retriedNode = await retryManagedWorkflow(seeded2.workflowId, 'ticket-1')
+    expect(retriedNode).toMatchObject({
+      ok: true,
+      value: { workflowId: seeded2.workflowId, status: 'READY', retriedNodes: ['ticket-1'] },
+    })
+
+    // last_error 为空（显式人工暂停）的 PAUSED workflow 不允许重试未物化节点
+    await asOwner((c) =>
+      c.query(`UPDATE managed_workflow SET status='PAUSED', last_error=NULL WHERE id=$1`, [
+        seeded2.workflowId,
+      ]),
+    )
+    const manualPausedRetry = await retryManagedWorkflow(seeded2.workflowId)
+    expect(manualPausedRetry).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
   })
 
   it('answerCheckReobservation computes reobserve_deadline_at against real clock when no fixed clock is injected', async () => {
