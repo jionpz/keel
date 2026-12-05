@@ -104,3 +104,14 @@ L2 = L1 + CAP-STREAM + CAP-COST       中途可观测、可熔断
   则 `rematerialize` 降级路径从"退路"升级为"主路径"，
   `ContextBuilder` 的预算设计需要相应加强
 - 调研恢复后应重新评估本 ADR
+
+## 2026-12-05 修订：宿主直连执行与 Codex CLI（L1）接入（ADR-0021）
+
+Keel 退役 OS 沙箱后，官方支持清单扩展为四类宿主直连 Harness（配置与凭据保留在用户环境，`sanitizeHostExecutorEnv` 仅剥离控制面秘密与嵌套会话变量）：
+
+| Harness | 级别 | 能力摘要 |
+|---|---|---|
+| `omp` | `L2` | `CAP-HEADLESS`, `CAP-RESUME`, `CAP-STREAM`, `CAP-COST`, `CAP-PERMISSION`, `CAP-MODEL_OVERRIDE`, `CAP-UNTRUSTED_WORKSPACE` |
+| `claude` | `L2` | `CAP-HEADLESS`, `CAP-RESUME`, `CAP-STREAM`, `CAP-COST`, `CAP-PERMISSION`, `CAP-INTERRUPT`, `CAP-MODEL_OVERRIDE` |
+| `pi` | `L0` | `CAP-HEADLESS`, `CAP-PERMISSION`, `CAP-MODEL_OVERRIDE`（支持 `thinking`） |
+| `codex` | `L1` | `CAP-HEADLESS`, `CAP-UNTRUSTED_WORKSPACE`, `CAP-RESUME`, `CAP-STREAM`, `CAP-PERMISSION`, `CAP-INTERRUPT`, `CAP-MODEL_OVERRIDE`（支持 `-c model_reasoning_effort`） |

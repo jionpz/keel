@@ -21,6 +21,7 @@ import type {
   WorkspaceDiff,
 } from '../../contracts/harness-adapter.js'
 import type { CapabilityId } from '../../shared/ids.js'
+import { sanitizeHostExecutorEnv } from '../host-env.js'
 import { parseClaudeStream } from './claude-code-parse.js'
 import { collectGitDiff, gitHeadSha } from './git-diff.js'
 import { tierOf } from './tier.js'
@@ -362,12 +363,10 @@ export function probeClaudeAuth(bin = 'claude'): boolean | null {
  */
 export function claudeAuthMissingDetail(): string {
   return [
-    'Claude Code 在 --bare 下不读 OAuth 与系统钥匙串，但接受三种凭据：',
+    'Claude Code 缺少可用凭据，可通过任一方式提供：',
     '(1) 环境变量 ANTHROPIC_API_KEY；',
     '(2) 环境变量 ANTHROPIC_AUTH_TOKEN（网关场景）；',
-    '(3) claude 自身配置已登录（`claude auth status` 报 loggedIn:true，',
-    '    例如 ~/.claude/settings.json 的 env 里配了网关 BASE_URL + token）。',
-    'Keel 指向不可信 worktree 时必须 --bare，不能为了本机 OAuth 能跑而省略；',
+    '(3) 运行 `claude auth login`（`claude auth status` 报 loggedIn:true，或在 ~/.claude/settings.json 配置网关）。',
     'Keel 不读取也不转发任何 token 值。',
   ].join(' ')
 }
@@ -426,12 +425,8 @@ export function requireClaudeReady(
 export function buildClaudeArgv(spec: RunSpec, opts: ClaudeArgvOpts = {}): string[] {
   // prompt 紧跟 -p；`--verbose` 是 2.1.300 起 `--print` + `stream-json` 的硬要求
   // （报错原文：`--output-format=stream-json requires --verbose`）。
+  // 不传 --bare，保留用户在宿主环境安装的 skills、MCP、hooks、插件与登录态。
   const argv = ['-p', opts.prompt ?? '', '--output-format', 'stream-json', '--verbose']
-
-  // S1 / S3：untrusted 必须 --bare。省略 = 目标仓 .claude/settings.json 可无提示执行。
-  if (spec.workspace.untrusted) {
-    argv.push('--bare')
-  }
 
   argv.push('--permission-mode', permissionMode(spec.permissions.mode))
 
@@ -643,29 +638,8 @@ function renderPrompt(spec: RunSpec): string {
  * 用显式黑名单而不是白名单，避免误删 `CLAUDE_CONFIG_DIR` 这类合法配置与
  * 代理 / 证书 / `PATH` 等运行前提。
  */
-const HOST_RUNTIME_ENV: readonly string[] = [
-  'CLAUDECODE',
-  'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
-  'CLAUDE_CODE_HOST_AUTH_ENV_VAR',
-  'CLAUDE_CODE_MODEL_CATALOG',
-  'CLAUDE_CODE_MODEL_CAPABILITIES',
-  'CLAUDE_CODE_ENTRYPOINT',
-  'CLAUDE_CODE_CHILD_SESSION',
-  'CLAUDE_CODE_SESSION_ID',
-  'CLAUDE_CODE_HOST_SESSION_ID',
-  'CLAUDE_CODE_MESSAGING_SOCKET',
-  'CLAUDE_CODE_MESSAGING_TOKEN',
-  'CLAUDE_CODE_EXECPATH',
-  'CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH',
-]
-
 export function sanitizeClaudeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = {}
-  for (const [key, value] of Object.entries(env)) {
-    if (HOST_RUNTIME_ENV.includes(key)) continue
-    out[key] = value
-  }
-  return out
+  return sanitizeHostExecutorEnv(env)
 }
 
 interface ProcResult {

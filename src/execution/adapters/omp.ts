@@ -19,6 +19,7 @@ import type {
   WorkspaceDiff,
 } from '../../contracts/harness-adapter.js'
 import type { CapabilityId } from '../../shared/ids.js'
+import { sanitizeHostExecutorEnv } from '../host-env.js'
 import { collectGitDiff, gitHeadSha } from './git-diff.js'
 import { OmpStreamParser, type ProgressEvent } from './omp-parse.js'
 import { tierOf } from './tier.js'
@@ -346,12 +347,6 @@ export function buildArgv(spec: RunSpec, fallbackModel?: string): string[] {
 
   argv.push('--cwd', spec.workspace.path)
 
-  // CAP-UNTRUSTED_WORKSPACE 的落点：等价于 Claude Code 的 --bare。
-  // 不加这些，目标仓库里的扩展 / skills / rules 会被加载并执行。
-  if (spec.workspace.untrusted) {
-    argv.push('--no-extensions', '--no-skills', '--no-rules')
-  }
-
   if (spec.permissions.allowed_tools.length === 0) {
     argv.push('--no-tools')
   } else {
@@ -425,7 +420,7 @@ function run(
       // R7(issue #23):独立进程组 —— interrupt 可用 kill(-pid) 整组终止,
       // 防 omp 派生的子进程逃逸
       detached: true,
-      ...(env === undefined ? {} : { env }),
+      env: sanitizeHostExecutorEnv(env ?? process.env),
     })
     onSpawn?.(p)
     let stdout = ''

@@ -169,12 +169,17 @@ describe('resolveHarness · CLI > env > 缺省 omp，非法拒绝', () => {
     expect(r.error.detail).toMatch(/KEEL_HARNESS/)
   })
 
-  it('非法 id 拒绝，不回退 omp', () => {
+  it('CLI 支持 codex', () => {
     const r = resolveHarness('codex', undefined)
+    expect(r.ok && r.value).toBe('codex')
+  })
+
+  it('非法 id 拒绝，不回退 omp', () => {
+    const r = resolveHarness('unknown-harness', undefined)
     expect(r.ok).toBe(false)
     if (r.ok) return
     expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
-    expect(r.error.detail).toMatch(/codex/)
+    expect(r.error.detail).toMatch(/unknown-harness/)
   })
 
   it('parseArgs 的 --harness 无值(布尔 true)拒绝', () => {

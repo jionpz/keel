@@ -83,14 +83,16 @@ describe('inspectWorkspaceIsolation', () => {
 
   it('拒绝不存在的路径或非 git 目录', async () => {
     const missing = join(sandbox, 'does-not-exist')
-    expect((await inspectWorkspaceIsolation(missing, policy)).some((v) => v.code === 'workspace-realpath')).toBe(
-      true,
-    )
+    expect(
+      (await inspectWorkspaceIsolation(missing, policy)).some(
+        (v) => v.code === 'workspace-realpath',
+      ),
+    ).toBe(true)
 
     const nonGit = join(sandbox, 'plain-dir')
     mkdirSync(nonGit)
-    expect((await inspectWorkspaceIsolation(nonGit, policy)).some((v) => v.code === 'git-toplevel')).toBe(
-      true,
-    )
+    expect(
+      (await inspectWorkspaceIsolation(nonGit, policy)).some((v) => v.code === 'git-toplevel'),
+    ).toBe(true)
   })
 })

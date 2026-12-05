@@ -143,7 +143,7 @@ describe('parseModelProfilesDocument · 部署方配置结构', () => {
 
   it('拒绝未知 harness / stage / role', () => {
     const unknownHarness = parseModelProfilesDocument({
-      profiles: { p: { codex: { stages: { develop: { model: 'm' } } } } },
+      profiles: { p: { 'unknown-harness': { stages: { develop: { model: 'm' } } } } },
     })
     expect(unknownHarness.ok).toBe(false)
 
@@ -408,7 +408,7 @@ describe('resolveModelRoute · override > role > stage > 不传', () => {
 
   it('未知 harness → 拒绝', () => {
     const r = resolveModelRoute({
-      harness: 'codex',
+      harness: 'unknown-harness',
       stage: 'develop',
       role: 'Developer',
       routing: routing(),
@@ -446,6 +446,21 @@ describe('resolveModelRoute · override > role > stage > 不传', () => {
       },
     })
     expect(claude.ok).toBe(false)
+
+    const codexThinking: ModelProfileDefinition = {
+      codex: { stages: { develop: { model: 'gpt-5.4', thinking: 'high' } } },
+    }
+    const codex = resolveModelRoute({
+      harness: 'codex',
+      stage: 'develop',
+      role: 'Developer',
+      routing: {
+        profile: 'team-a',
+        profiles: { profiles: { 'team-a': codexThinking } },
+        allowlist: [],
+      },
+    })
+    expect(codex.ok && codex.value).toEqual({ model: 'gpt-5.4', thinking: 'high' })
   })
 
   it('allowlist 约束 stage / role / override；未配置模型时不做无意义拒绝', () => {

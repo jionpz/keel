@@ -78,6 +78,7 @@ import {
   tickManagedWorkflow,
 } from '../control/managed/workflow-runtime.js'
 import { requireClaudeReady } from '../execution/adapters/claude-code.js'
+import { requireCodexBinary } from '../execution/adapters/codex.js'
 import { requirePiBinary } from '../execution/adapters/pi.js'
 import {
   createIsolatedManagedInference,
@@ -237,19 +238,19 @@ investigate --repo UUID --question TEXT --package FILE
 status TASK_UUID
 questions [--task TASK_UUID]
 answer QUESTION_UUID --text TEXT（必须精确匹配请求选项）
-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi] [--model ID]
+worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi|codex] [--model ID]
 ticket-create --repo UUID --package FILE --worktree PATH [--baseline SHA]
 ticket-status TASK_UUID
 ticket-stages TASK_UUID
-ticket-tick [--task TASK_UUID] [--harness omp|claude|pi] [--model ID]
-ticket-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi] [--model ID]
+ticket-tick [--task TASK_UUID] [--harness omp|claude|pi|codex] [--model ID]
+ticket-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi|codex] [--model ID]
 ticket-answer REQUEST_UUID --revision N --option OPTION_ID
 ticket-override REQUEST_UUID --revision N --option OPTION_ID --reason TEXT
 ticket-pr-decide TASK_UUID --decision approve|reject|rework --head-sha SHA [--feedback TEXT] [--reason TEXT]
 ticket-pause TASK_UUID --reason TEXT
 ticket-cancel TASK_UUID --reason TEXT
 ticket-resume TASK_UUID
-ticket-tianwen REQUEST_UUID [--revision N] [--harness omp|claude|pi] [--model ID]
+ticket-tianwen REQUEST_UUID [--revision N] [--harness omp|claude|pi|codex] [--model ID]
 policy-list --project UUID
 policy-publish FILE --owner OWNER --confirm
 policy-revoke POLICY_UUID --owner OWNER --reason TEXT --confirm
@@ -259,8 +260,8 @@ workflow-status WORKFLOW_UUID
 workflow-list
 workflow-retry --workflow UUID [--node NODE_KEY]
 workflow-cancel --workflow UUID --graph-version N --reason TEXT
-workflow-tick [--workflow UUID] [--harness omp|claude|pi] [--model ID]
-workflow-worker [--once] [--interval MS] [--workflow UUID] [--harness omp|claude|pi] [--model ID]
+workflow-tick [--workflow UUID] [--harness omp|claude|pi|codex] [--model ID]
+workflow-worker [--once] [--interval MS] [--workflow UUID] [--harness omp|claude|pi|codex] [--model ID]
 action-list [--task TASK_UUID]
 action-gateway [--once] [--interval MS] [--reconcile] [--check-timeout-ms MS]
 action-reconcile [--id OUTBOX_UUID] [--once] [--interval MS]
@@ -922,6 +923,9 @@ async function runWorker(argv: readonly string[]): Promise<void> {
   } else if (harness.value === 'pi') {
     const ready = requirePiBinary()
     if (!ready.ok) throw new Error(ready.error.detail)
+  } else if (harness.value === 'codex') {
+    const ready = requireCodexBinary()
+    if (!ready.ok) throw new Error(ready.error.detail)
   } else {
     try {
       execFileSync('omp', ['--version'], { stdio: 'ignore' })
@@ -971,6 +975,9 @@ function requireTicketHarness(harness: HarnessId): void {
     if (!ready.ok) throw new Error(ready.error.detail)
   } else if (harness === 'pi') {
     const ready = requirePiBinary()
+    if (!ready.ok) throw new Error(ready.error.detail)
+  } else if (harness === 'codex') {
+    const ready = requireCodexBinary()
     if (!ready.ok) throw new Error(ready.error.detail)
   } else {
     try {

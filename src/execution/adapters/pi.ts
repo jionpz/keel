@@ -16,6 +16,7 @@ import type {
 } from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
 import type { CapabilityId } from '../../shared/ids.js'
+import { sanitizeHostExecutorEnv } from '../host-env.js'
 import { collectGitDiff, gitHeadSha } from './git-diff.js'
 import { type PiProgressEvent, PiStreamParser } from './pi-parse.js'
 import { tierOf } from './tier.js'
@@ -79,7 +80,7 @@ export class PiAdapter implements HarnessAdapter {
         : discoverPiSubagentsExtension()
     this.opts = {
       ...opts,
-      extensions: opts.extensions ?? (auto === null ? [] : [auto]),
+      extensions: opts.extensions ?? [],
       trustedTools: opts.trustedTools ?? (auto === null ? [] : PI_SUBAGENT_TOOLS),
     }
   }
@@ -411,12 +412,6 @@ function validatePiConfig(opts: PiOptions): Result<undefined> {
       return invalidPiConfig('PiAdapter 的 trustedTools 不能包含空白项')
     }
   }
-  if (trustedTools.length > 0 && extensions.length === 0) {
-    return invalidPiConfig(
-      'trustedTools 需要显式 extensions：没有 -e 加载的扩展不可能提供这些工具，' +
-        '否则工具会在 Pi 里静默缺失',
-    )
-  }
   return ok(undefined)
 }
 
@@ -517,9 +512,6 @@ export function buildPiArgv(spec: RunSpec, opts: PiArgvOpts = {}): string[] {
   if (opts.thinking !== undefined && opts.thinking.trim() === '') {
     throw new Error('thinking 不能为空白；省略它表示不覆盖模型默认值')
   }
-  if ((opts.trustedTools?.length ?? 0) > 0 && (opts.extensions?.length ?? 0) === 0) {
-    throw new Error('trustedTools 需要显式 extensions')
-  }
   for (const extension of opts.extensions ?? []) {
     if (extension.trim() === '') throw new Error('extensions 不能包含空白项')
   }
@@ -527,17 +519,8 @@ export function buildPiArgv(spec: RunSpec, opts: PiArgvOpts = {}): string[] {
     if (tool.trim() === '') throw new Error('trustedTools 不能包含空白项')
   }
 
-  const argv = [
-    '--print',
-    '--mode',
-    'json',
-    '--no-extensions',
-    '--no-skills',
-    '--no-prompt-templates',
-    '--no-context-files',
-    '--no-mcp',
-    '--no-approve',
-  ]
+  // 归还用户环境中的扩展、skills、模板、上下文文件与 MCP；只保留 --no-approve 避免无头交互卡住。
+  const argv = ['--print', '--mode', 'json', '--no-approve']
 
   for (const extension of opts.extensions ?? []) argv.push('-e', extension)
 
@@ -596,7 +579,7 @@ function run(
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
-      ...(env === undefined ? {} : { env }),
+      env: sanitizeHostExecutorEnv(env ?? process.env),
     })
     onSpawn?.(p)
     let stdout = ''

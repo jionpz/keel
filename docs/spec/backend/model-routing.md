@@ -18,7 +18,7 @@
 ```
 
 - `stage_harnesses` 可指定 `plan`、`execute`、`verify`、`review`、`land`，
-  Harness 取值为 `omp`、`claude`、`pi`。
+  Harness 取值为 `omp`、`claude`、`pi`、`codex`。
 - 优先级为显式 `--harness` → 对应阶段 → `default_harness` → `KEEL_HARNESS` → `omp`。
   `--harness` 会跳过阶段路由文件，所有阶段统一用该 Harness。
 - `serve` 和 managed 的 `ticket-*`、`workflow-*` 执行入口使用此配置。ticket 天问及
@@ -30,7 +30,7 @@
   Harness 的模型配置和超时执行。租约按实际路由中最长的阶段上限计算，并覆盖天问的固定上限。
   远程交付仍由动作网关负责。
 - ticket 阶段可选的 Harness 取决于固定 jstack 包及实际工具能力。仓库随附的
-  工具策略包含 Pi 与 Claude Code 的映射。ticket 阶段路由到 OMP 需要固定包提供 OMP 映射。
+  工具策略包含 Pi、Claude Code 与 Codex 的映射，也内置了 OMP 工具映射兜底。
 
 实现入口为 `src/cli/managed-harness-routing.ts` 和 `src/cli/managed.ts`。
 
@@ -175,8 +175,10 @@ if (!route.ok) return failRunAndAdvance(...)   // 不 spawn
 - `ClaudeCodeAdapter`：`spec.model` 优先于构造参数模型；没有时不传 `--model`。
 - `PiAdapter`：`spec.model` 与 `spec.thinking` 分别覆盖构造参数；没有时不传
   `--model` / `--thinking`。
+- `CodexAdapter`：`spec.model` 与 `spec.thinking` 分别映射为 `-m` 与
+  `-c model_reasoning_effort="<thinking>"`；没有时不传。
 
-thinking 只由支持它的 harness 消费。当前只有 Pi 接受 thinking 覆盖；
+thinking 只由支持它的 harness 消费。当前 `pi` 与 `codex` 接受 thinking 覆盖；
 `omp` / `claude` 配置了 thinking 会在启动期被拒绝，不会静默丢弃。
 
 ## allowlist 是启动期契约
@@ -205,7 +207,7 @@ stage / role 条目，而不只检查当前可能要跑的那一条：
 - 空表、空条目、空白 model / thinking；
 - `timeout_s` 写在不生效的位置、不是整数，或超出 60 到 14400；
 - 当前 harness 在 profile 中缺表；
-- 非 Pi harness 配了 thinking；
+- 不支持 thinking 的 harness（如 `omp` / `claude`）配了 thinking；
 - 最终模型不在 `KEEL_MODEL_ALLOWLIST`；
 - 空白 `--model` / `KEEL_MODEL`。
 
@@ -218,7 +220,7 @@ profile 路由；配置了文件却忘了选择 profile，等于没有配置。
 - 未配置路由：`RunSpec` 不带 model / thinking，`requested_model` 为 `NULL`；
 - stage 配置、跨 stage 不同模型、role 覆盖 stage、override 覆盖 role / stage；
 - managed stage（`managed_investigate` / `tianwen` / ticket / planner）可配置；
-- thinking 只在 Pi 生效，omp / claude 配 thinking 启动期拒绝；
+- thinking 只在 Pi 与 Codex 生效，omp / claude 配 thinking 启动期拒绝；
 - `timeout_s`：五个工作流阶段接受、其余位置拒绝、范围校验；配置值同时出现在
   `wall_clock_s`、OMP 的 `--max-time`、中断计时器与租约上，缺省仍是 900 秒 / 965 秒；
 - profile 缺 harness、未知阶段 / 角色 / 字段、空值均拒绝；

@@ -15,6 +15,15 @@ export {
 } from './claude-code.js'
 export { type ParsedClaudeRun, parseClaudeStream } from './claude-code-parse.js'
 export {
+  buildCodexArgv,
+  CODEX_CAPABILITIES,
+  CODEX_TOOL_INVENTORY,
+  CodexAdapter,
+  type CodexOptions,
+  requireCodexBinary,
+} from './codex.js'
+export { CodexStreamParser, type ParsedCodexRun, parseCodexStream } from './codex-parse.js'
+export {
   buildArgv,
   OMP_CAPABILITIES,
   OmpAdapter,

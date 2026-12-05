@@ -239,7 +239,10 @@ describe('managed worker · 按阶段选择 Harness', () => {
       await expect(createManagedTicketWorker()).rejects.toThrow(/harness=claude/)
       await writeFile(harnessConfig, JSON.stringify({ stage_harnesses: { qa: 'omp' } }))
       await expect(createManagedTicketWorker()).rejects.toThrow(/未知阶段 stage_harnesses.qa/)
-      await writeFile(harnessConfig, JSON.stringify({ stage_harnesses: { review: 'codex' } }))
+      await writeFile(
+        harnessConfig,
+        JSON.stringify({ stage_harnesses: { review: 'unknown-harness' } }),
+      )
       await expect(createManagedTicketWorker()).rejects.toThrow(/stage_harnesses.review/)
     } finally {
       await rm(dir, { recursive: true, force: true })

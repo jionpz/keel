@@ -7,6 +7,7 @@
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import type { HarnessAdapter } from '../contracts/harness-adapter.js'
 import { ClaudeCodeAdapter } from '../execution/adapters/claude-code.js'
+import { CodexAdapter } from '../execution/adapters/codex.js'
 import { OmpAdapter } from '../execution/adapters/omp.js'
 import { PiAdapter } from '../execution/adapters/pi.js'
 import {
@@ -60,7 +61,7 @@ function parseHarnessToken(
     return err(
       makeError(
         'CAPABILITY_UNSUPPORTED',
-        `${source} 需要 omp、claude 或 pi。只写标志没有值等同空白，` +
+        `${source} 需要 ${HARNESS_IDS.join(' | ')}。只写标志没有值等同空白，` +
           '空白 harness 会静默回退缺省 omp，拒绝。',
       ),
     )
@@ -96,6 +97,8 @@ export function createHarnessAdapter(
       return new ClaudeCodeAdapter(model === undefined ? {} : { model })
     case 'pi':
       return new PiAdapter(model === undefined ? {} : { model })
+    case 'codex':
+      return new CodexAdapter(model === undefined ? {} : { model })
     case 'omp':
       return new OmpAdapter(model === undefined ? {} : { model })
   }

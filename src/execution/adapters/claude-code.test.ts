@@ -195,16 +195,13 @@ describe('Claude capability / tier', () => {
 })
 
 describe('buildClaudeArgv', () => {
-  it('untrusted 必须带 --bare', () => {
+  it('不传 --bare，保留用户环境的 skills / MCP / hooks 与登录态', () => {
     const argv = buildClaudeArgv(spec())
-    expect(argv).toContain('--bare')
-  })
-
-  it('trusted 不带 --bare（与 untrusted 可区分）', () => {
-    const argv = buildClaudeArgv(
+    expect(argv).not.toContain('--bare')
+    const trustedArgv = buildClaudeArgv(
       spec({ workspace: { path: '/tmp', repo_id: 'r', branch: 'main', untrusted: false } }),
     )
-    expect(argv).not.toContain('--bare')
+    expect(trustedArgv).not.toContain('--bare')
   })
 
   it('固定 -p <prompt> --output-format stream-json --verbose', () => {
@@ -549,7 +546,7 @@ describe('renderPrompt —— context 的每个 section 都要真的进提示词
       if (!started.ok) return
       await a.awaitResult(started.value)
       expect(calls[0]?.cwd).toBe('/ws/task-1')
-      expect(calls[0]?.args).toContain('--bare')
+      expect(calls[0]?.args).not.toContain('--bare')
       expect(calls[0]?.args[0]).toBe('-p')
       expect(calls[0]?.args[1]).toBe('回复 ok')
       expect(calls[0]?.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST).toBeUndefined()
@@ -863,7 +860,7 @@ describe('requireClaudeAuth · 认证门禁', () => {
     if (r.ok) return
     expect(r.error.kind).toBe('AUTH_FAILED')
     expect(r.error.retryable).toBe(false)
-    expect(r.error.detail).toMatch(/--bare/)
+    expect(r.error.detail).toMatch(/claude auth login/)
     expect(r.error.detail).toMatch(/ANTHROPIC_API_KEY/)
     expect(r.error.detail).toMatch(/ANTHROPIC_AUTH_TOKEN/)
     expect(r.error.detail).toBe(claudeAuthMissingDetail())

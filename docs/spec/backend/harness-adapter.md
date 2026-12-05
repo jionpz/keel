@@ -140,41 +140,26 @@ SendMessage,Skill,TaskStop,ToolSearch,WebFetch,WebSearch,Workflow,Write
 `auto` 映射 `acceptEdits` 只解决 Edit 的自动接受（`dontAsk` 会拒绝 Edit）；
 Bash 的自动执行必须靠同清单 `--allowedTools` 兑现，不能假定 mode 已经授权。
 
-### 3.3 `--bare` 的语义边界
+### 3.3 宿主直连配置保留（Claude Code / OMP / Pi / Codex）
 
-`--bare` 让子 claude 跳过自动发现与同步：hooks、LSP、插件同步，并且不读 OAuth 与
-系统钥匙串。按仓库已有实测记录，它**不影响** `~/.claude/settings.json` 的 `env`
-（网关配置仍生效）。它**不是** OS 级或网络级隔离：
-不限制工具能访问的路径，也不阻断网络。`CAP-UNTRUSTED_WORKSPACE` 的实际边界是
-worktree 隔离 + `--tools` 精确清单 + 权限模式；不要把 `--bare` 说成沙箱。
+按 `ADR-0021`，Keel 退役 OS 沙箱与 `--bare` / `--no-*` 剥离参数，不再截断用户在宿主的 skill、MCP、hook、rule、extension 与登录凭据：
 
-### 3.4 Pi 1.5.1
+- **Claude Code**：不再传 `--bare`，保留用户 `~/.claude/settings.json`、`mcpServers`、hooks 与 OAuth/API key；仍通过 `sanitizeHostExecutorEnv` 剥离父会话 `CLAUDE_CODE_*` 嵌套变量与 Keel 控制面秘密。
+- **OMP**：保留用户 `~/.omp/` 下的扩展、skills 与 rules，仍保留 `--mode=json` 与工具白名单。
+- **Pi 1.5.1**：`pi --print --mode json` 不再传 `--no-extensions`、`--no-skills`、`--no-prompt-templates`、`--no-context-files`、`--no-mcp`，仅保留 `--no-approve` 与用户扩展生态。
+  - 若显式传入 `extensions` 与 `trustedTools`，`trustedTools` 才纳入 `describe().tool_inventory`；没有显式 `extensions` 时也可按策略使用用户已有扩展工具名，不强制要求由 Keel 自动注入 `-e`。
+  - Pi 没有 `CAP-RESUME`，也不宣称原生结构化输出；能力级别为 `L0`。
+  - 完成判定要求 `agent_settled` 且 `aborted=false`、末条 assistant `stopReason=stop`、没有未配对工具调用、没有未结束自动重试；只有 `agent_end` 不算完成。
 
-Pi 走原生 `pi --print --mode json`，不继承 OMP 参数。`untrusted` 工作区关闭扩展、
-skills、prompt 模板、context 文件与 MCP 自动发现，并加 `--no-approve`；
-需要的能力只能经构造参数显式 `extensions` 加载。
+### 3.5 Codex CLI（`codex-cli 0.173.0`）
 
-| 传入值 | argv 实际值 | 说明 |
-|---|---|---|
-| `read` / `grep` / `find` / `ls` / `edit` / `write` / `bash` | 同名 | Pi 内置工具；`grep`/`find`/`ls` 默认关闭，`--tools` 会显式启用 |
-| 扩展工具（如 `Agent`） | 同名 | 必须同时出现在 `trustedTools` 与显式 `extensions`，否则 `startRun` 前拒绝 |
+`CodexAdapter` 走原生 headless 事件流：
 
-- `PiAdapter` 缺省只从用户作用域发现固定的 `@tintinweb/pi-subagents`
-  （`$PI_AGENT_DIR/npm/node_modules/...`，默认 `~/.pi/agent`）。找到后会用显式 `-e`
-  加载 `src/index.ts`（缺失时退回 `dist/index.js`），并把 `Agent`、
-  `get_subagent_result`、`steer_subagent` 记入真实 inventory；不会读取目标仓库的
-  `.pi/settings.json` 或其它仓库内扩展。构造参数 `autoSubagents: false` 可关闭这条默认。
-- `extensions` 与 `trustedTools` 必须由同一个受信来源一起给出；只给 `trustedTools`
-  不给 `extensions` 会直接失败，不会因为父级有 `Agent` 就假定扩展已经加载。
-- Pi 没有 `CAP-RESUME`，也不宣称原生结构化输出；能力级别为 L0。
-- 完成判定要求 `agent_settled` 且 `aborted=false`、末条 assistant `stopReason=stop`、
-  没有未配对工具调用、没有未结束自动重试；只有 `agent_end` 不算完成。
-- 真实工具链已用隔离临时目录验证 `Read → Write → Edit → Bash`，证据在
-  `.keel/coordination/2026-11-10/full-delivery/adapter-pi-*-evidence.json`。
-- `--tools` 只是模型可见工具 allowlist，不是 OS 隔离；`bash` 仍按当前用户权限访问
-  文件系统与网络，不可信仓库仍需要外层 worktree / 沙箱。
-- `pi-subagents` 的 `Agent` 工具不等于权限隔离：子代理按自己的 `tools:` 运行，
-  父级 allowlist 不自动继承。当前不把 managed 子代理边界当作已验收。
+- 新会话：`codex exec --json --skip-git-repo-check -C <workspace> [权限参数] [-m <model>] [-c model_reasoning_effort="<thinking>"] <prompt>`。
+- 恢复会话（`spec.resume_from`）：`codex exec resume --json --skip-git-repo-check [权限参数] [-m <model>] [-c model_reasoning_effort="<thinking>"] <session_ref> <prompt>`（`resume` 子命令不接受 `-C` 或 `-s`）。
+- 权限映射：`allowed_tools` 为空时新会话使用 `-s read-only`；工具阶段使用 `--dangerously-bypass-approvals-and-sandbox`；`manual` 模式明确拒绝（`CAPABILITY_UNSUPPORTED`）。
+- 进程 spawn 必须显式传 `stdio: ['ignore', 'pipe', 'pipe']`，否则 `codex exec` 会阻塞等待 stdin；`prompt` 统一加 `'任务上下文如下：\n\n'` 前缀，避免 `-` 开头被误解析为选项。
+- 能力集：`CAP-HEADLESS`、`CAP-UNTRUSTED_WORKSPACE`、`CAP-RESUME`、`CAP-STREAM`、`CAP-PERMISSION`、`CAP-INTERRUPT`、`CAP-MODEL_OVERRIDE`（`L1`，无 `CAP-COST` 与 `CAP-STRUCTURED_OUTPUT`）；事件流 `item.type === 'error'` 在 `turn.started` 前仅作配置告警收集，不误判为失败。
 
 ## 契约 4：中断 / 失败也要上报**已见到**的 usage
 

@@ -139,6 +139,18 @@ export const BUILTIN_HARNESS_TOOL_MAPPINGS: Readonly<
     web_search: { native: ['WebSearch'] },
     web_fetch: { native: ['WebFetch'] },
   },
+  codex: {
+    read: { native: ['exec_command', 'view_image'] },
+    grep: { native: ['exec_command'] },
+    find: { native: ['exec_command'] },
+    ls: { native: ['exec_command'] },
+    edit: { native: ['apply_patch'] },
+    write: { native: ['apply_patch', 'exec_command'] },
+    bash: { native: ['exec_command'] },
+    delegate: { native: ['spawn_agent'] },
+    web_search: { native: ['web_search'] },
+    web_fetch: { native: ['exec_command'] },
+  },
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

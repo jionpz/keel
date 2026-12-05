@@ -10,6 +10,7 @@ import { ZERO_USAGE } from '../contracts/types.js'
 import type { ManagedTicketWorker } from '../control/managed/ticket-runtime.js'
 import { MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
 import { ClaudeCodeAdapter } from './adapters/claude-code.js'
+import { CodexAdapter } from './adapters/codex.js'
 import { OmpAdapter } from './adapters/omp.js'
 import { PiAdapter } from './adapters/pi.js'
 import { sanitizeHostExecutorEnv } from './host-env.js'
@@ -175,7 +176,7 @@ export function adapterFor(
   route: ResolvedModelRoute,
   env: NodeJS.ProcessEnv,
 ): HarnessAdapter {
-  if (route.thinking !== undefined && harness !== 'pi') {
+  if (route.thinking !== undefined && harness !== 'pi' && harness !== 'codex') {
     throw new Error(`${harness} 不支持 thinking 覆盖`)
   }
   switch (harness) {
@@ -188,6 +189,12 @@ export function adapterFor(
     case 'claude':
       return new ClaudeCodeAdapter({
         ...(route.model === undefined ? {} : { model: route.model }),
+        env,
+      })
+    case 'codex':
+      return new CodexAdapter({
+        ...(route.model === undefined ? {} : { model: route.model }),
+        ...(route.thinking === undefined ? {} : { thinking: route.thinking }),
         env,
       })
     case 'omp':

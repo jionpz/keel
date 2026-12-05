@@ -6,7 +6,11 @@ import type { HarnessDescriptor } from '../contracts/harness-adapter.js'
 import { fixtureStageInput } from '../control/managed/ticket-test-utils.js'
 import { OmpAdapter } from './adapters/omp.js'
 import { sanitizeHostExecutorEnv } from './host-env.js'
-import { adapterFor, createIsolatedTicketWorker, stageTimeoutsFor } from './isolated-ticket-worker.js'
+import {
+  adapterFor,
+  createIsolatedTicketWorker,
+  stageTimeoutsFor,
+} from './isolated-ticket-worker.js'
 import { type ModelRouteTable, type ModelRoutingSettings, TIMEOUT_STAGES } from './model-routing.js'
 import { ticketWorkerFromAdapter } from './ticket-stage-runner.js'
 
@@ -40,7 +44,11 @@ function maxRunMs(settings: ModelRoutingSettings): number | undefined {
 describe('managed 宿主执行环境构造', () => {
   it('保留宿主 HOME 与用户模型凭据，同时剥离控制面凭据与父会话变量', async () => {
     const calls: (NodeJS.ProcessEnv | undefined)[] = []
-    const spawnFn = ((_bin: string, _args: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+    const spawnFn = ((
+      _bin: string,
+      _args: readonly string[],
+      opts?: { env?: NodeJS.ProcessEnv },
+    ) => {
       calls.push(opts?.env)
       const child = new EventEmitter() as EventEmitter & { stdout: Readable; stderr: Readable }
       child.stdout = Readable.from([

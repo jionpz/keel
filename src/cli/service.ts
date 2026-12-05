@@ -96,7 +96,7 @@ export const SERVICE_HELP = `用法: keel serve [选项]
 SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出。
 
 选项:
-  --harness omp|claude|pi   显式指定时统一覆盖 managed 阶段与 ingress 预检的 Harness
+  --harness omp|claude|pi|codex   显式指定时统一覆盖 managed 阶段与 ingress 预检的 Harness
   --model <id>              也可设 KEEL_MODEL；未指定时不传模型
   --no-ingress              不运行 GitHub issue 接入 poller（默认运行）
   --concurrency <n>         ingress 在途驱动上限，缺省 3
