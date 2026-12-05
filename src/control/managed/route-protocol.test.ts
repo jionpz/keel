@@ -178,6 +178,79 @@ describe('managed route protocol', () => {
     if (!result.ok) expect(result.error.detail).toMatch(/循环|根节点/)
   })
 
+  it('rejects converging nodes whose dependencies have no single linear baseline and accepts linear chains', () => {
+    const routePackage = fixtureRoutePackage()
+
+    // 反例 1：两个独立根 a、b 汇入 c
+    const twoRoots = validateRoutePlan(
+      plan('L', [ticket('a'), ticket('b'), ticket('c', { depends_on: ['a', 'b'] })]),
+      routePackage,
+      SCOPE,
+    )
+    expect(twoRoots.ok).toBe(false)
+    if (!twoRoots.ok) {
+      expect(twoRoots.error.kind).toBe('SCHEMA_VIOLATION')
+      expect(twoRoots.error.detail).toContain('c')
+      expect(twoRoots.error.detail).toContain('a')
+      expect(twoRoots.error.detail).toContain('b')
+    }
+
+    // 反例 2：菱形分叉汇合 r -> a, b -> c
+    const diamond = validateRoutePlan(
+      plan('L', [
+        ticket('r'),
+        ticket('a', { depends_on: ['r'] }),
+        ticket('b', { depends_on: ['r'] }),
+        ticket('c', { depends_on: ['a', 'b'] }),
+      ]),
+      routePackage,
+      SCOPE,
+    )
+    expect(diamond.ok).toBe(false)
+
+    // 合法 1：独立多根/独立叶节点（无汇合）
+    expect(validateRoutePlan(plan('L', [ticket('a'), ticket('b')]), routePackage, SCOPE).ok).toBe(
+      true,
+    )
+    expect(
+      validateRoutePlan(
+        plan('L', [
+          ticket('r'),
+          ticket('a', { depends_on: ['r'] }),
+          ticket('b', { depends_on: ['r'] }),
+        ]),
+        routePackage,
+        SCOPE,
+      ).ok,
+    ).toBe(true)
+
+    // 合法 2：串行链 a -> b -> c
+    expect(
+      validateRoutePlan(
+        plan('L', [
+          ticket('a'),
+          ticket('b', { depends_on: ['a'] }),
+          ticket('c', { depends_on: ['b'] }),
+        ]),
+        routePackage,
+        SCOPE,
+      ).ok,
+    ).toBe(true)
+
+    // 合法 3：传递依赖（b 已覆盖 a，c 存在唯一极大覆盖基线 b）
+    expect(
+      validateRoutePlan(
+        plan('L', [
+          ticket('a'),
+          ticket('b', { depends_on: ['a'] }),
+          ticket('c', { depends_on: ['a', 'b'] }),
+        ]),
+        routePackage,
+        SCOPE,
+      ).ok,
+    ).toBe(true)
+  })
+
   it('rejects forged route or source digests', () => {
     const routePackage = fixtureRoutePackage()
     const forgedRoute = { ...routePackage, archive_gate: 'tampered' }
