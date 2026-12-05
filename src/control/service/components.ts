@@ -22,7 +22,13 @@ import { syncManagedSpecSupplements } from '../managed/spec-supplement-sync.js'
 import { tickManagedTicket } from '../managed/ticket-runtime.js'
 import { tickPendingTicketTianwen } from '../managed/ticket-tianwen.js'
 import { type ManagedWorkflowWorker, tickManagedWorkflow } from '../managed/workflow-runtime.js'
-import type { ServiceComponent, ServiceComponentContext, ServiceTickResult } from './runtime.js'
+import type { ServiceCheckpoint } from './health.js'
+import {
+  type ServiceComponent,
+  type ServiceComponentContext,
+  type ServiceTickResult,
+  serviceReasonCode,
+} from './runtime.js'
 
 export interface ManagedComponentOptions {
   readonly worker: ManagedWorkflowWorker
@@ -170,6 +176,57 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
   const intervalMs = options.intervalMs ?? 1_000
   const ticketWorkers = Math.max(0, options.ticketWorkers)
   const coordinatorPhases: readonly ManagedPhase[] = ['decision', 'investigation', 'workflow']
+  const failures = new Map<string, { readonly reasonCode: string; readonly detail: string }>()
+
+  const syncPoolHealth = async (
+    context: ServiceComponentContext,
+    checkpoint: ServiceCheckpoint,
+    worked: boolean,
+  ): Promise<void> => {
+    if (failures.size > 0) {
+      const entries = [...failures.entries()]
+      const reasonCode = entries[0]?.[1].reasonCode ?? 'COMPONENT_ERROR'
+      const detail = entries.map(([src, errItem]) => `${src}: ${errItem.detail}`).join('; ')
+      const degradedCheckpoint: ServiceCheckpoint = {
+        ...checkpoint,
+        failed_sources: entries.map(([src]) => src),
+      }
+      if (context.reportHealth !== undefined) {
+        await context.reportHealth({
+          status: 'DEGRADED',
+          reasonCode,
+          detail,
+          checkpoint: degradedCheckpoint,
+          worked,
+        })
+      } else {
+        await context.heartbeat(degradedCheckpoint)
+      }
+      return
+    }
+    if (context.reportHealth !== undefined) {
+      await context.reportHealth({
+        status: 'RUNNING',
+        reasonCode: null,
+        detail: null,
+        checkpoint,
+        worked,
+      })
+    } else {
+      await context.heartbeat(checkpoint)
+    }
+  }
+
+  const recordSourceFailure = async (
+    context: ServiceComponentContext,
+    key: string,
+    reasonCode: string,
+    detail: string,
+    checkpoint: ServiceCheckpoint,
+  ): Promise<void> => {
+    failures.set(key, { reasonCode, detail })
+    await syncPoolHealth(context, checkpoint, false)
+  }
 
   const runCoordinator = async (context: ServiceComponentContext): Promise<void> => {
     let next = 0
@@ -184,13 +241,35 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
         next = (index + 1) % coordinatorPhases.length
         try {
           const result = await attemptManagedPhase(phase, options, false)
-          if (result.ok && result.value !== null) {
+          if (!result.ok) {
+            await recordSourceFailure(context, phase, result.error.kind, result.error.detail, {
+              phase,
+              workers: ticketWorkers,
+            })
+            continue
+          }
+          const recovered = failures.delete(phase)
+          if (result.value !== null) {
             didWork = true
-            await context.heartbeat({ ...result.value.checkpoint, workers: ticketWorkers })
+            await syncPoolHealth(
+              context,
+              { ...result.value.checkpoint, workers: ticketWorkers },
+              true,
+            )
             break
           }
-        } catch {
-          // 单轮异常降级跳过，等待下一轮退避重试而不影响 ticket worker 池
+          if (recovered) {
+            await syncPoolHealth(context, { phase, workers: ticketWorkers }, false)
+          }
+        } catch (error) {
+          // 单轮异常降级跳过并上报原因，等待下一轮退避重试而不影响 ticket worker 池
+          await recordSourceFailure(
+            context,
+            phase,
+            serviceReasonCode(error),
+            error instanceof Error ? error.message : String(error),
+            { phase, workers: ticketWorkers },
+          )
         }
       }
       if (!didWork && !context.stop.requested) {
@@ -200,16 +279,39 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
   }
 
   const runTicketSlot = async (context: ServiceComponentContext, slot: number): Promise<void> => {
+    const key = `ticket:${slot}`
     while (!context.stop.requested) {
       let didWork = false
       try {
         const result = await attemptManagedPhase('ticket', options, false)
-        if (result.ok && result.value !== null) {
-          didWork = true
-          await context.heartbeat({ ...result.value.checkpoint, slot, workers: ticketWorkers })
+        if (!result.ok) {
+          await recordSourceFailure(context, key, result.error.kind, result.error.detail, {
+            phase: 'ticket',
+            slot,
+            workers: ticketWorkers,
+          })
+        } else {
+          const recovered = failures.delete(key)
+          if (result.value !== null) {
+            didWork = true
+            await syncPoolHealth(
+              context,
+              { ...result.value.checkpoint, slot, workers: ticketWorkers },
+              true,
+            )
+          } else if (recovered) {
+            await syncPoolHealth(context, { phase: 'ticket', slot, workers: ticketWorkers }, false)
+          }
         }
-      } catch {
+      } catch (error) {
         // 单槽异常只影响当前轮次，等待间隔后继续认领下一个 READY ticket
+        await recordSourceFailure(
+          context,
+          key,
+          serviceReasonCode(error),
+          error instanceof Error ? error.message : String(error),
+          { phase: 'ticket', slot, workers: ticketWorkers },
+        )
       }
       if (!didWork && !context.stop.requested) {
         await interruptibleSleep(intervalMs, context.stop)

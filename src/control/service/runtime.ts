@@ -29,6 +29,13 @@ export interface ServiceComponentContext {
   readonly now: () => string
   readonly instanceId: string
   heartbeat(checkpoint?: ServiceCheckpoint): Promise<void>
+  reportHealth?(update: {
+    readonly status: 'RUNNING' | 'DEGRADED'
+    readonly reasonCode?: string | null
+    readonly detail?: string | null
+    readonly checkpoint?: ServiceCheckpoint
+    readonly worked?: boolean
+  }): Promise<void>
 }
 
 export interface ServiceComponent {
@@ -73,6 +80,9 @@ interface ComponentState {
   failures: number
   lastHeartbeatAt: number
   lastSuccessAt: string | null
+  status: ServiceHealthStatus
+  reasonCode: string | null
+  detail: string | null
   checkpoint: ServiceCheckpoint
 }
 
@@ -220,6 +230,9 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       failures: 0,
       lastHeartbeatAt: 0,
       lastSuccessAt: null,
+      status: 'RUNNING',
+      reasonCode: null,
+      detail: null,
       checkpoint: { mode: component.run === undefined ? 'tick' : 'long_running' },
     })
     await write(component.name, 'STARTING', {
@@ -267,9 +280,55 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     )
       return
     if (Number.isFinite(current)) state.lastHeartbeatAt = current
-    await write(name, 'RUNNING', {
+    await write(name, state.status, {
+      reasonCode: state.reasonCode,
+      detail: state.detail,
       checkpoint: state.checkpoint,
       lastSuccessAt: state.lastSuccessAt,
+    })
+  }
+
+  const reportHealth = async (
+    name: ServiceComponentName,
+    update: {
+      readonly status: 'RUNNING' | 'DEGRADED'
+      readonly reasonCode?: string | null
+      readonly detail?: string | null
+      readonly checkpoint?: ServiceCheckpoint
+      readonly worked?: boolean
+    },
+  ): Promise<void> => {
+    const state = states.get(name)
+    if (state === undefined) return
+    if (update.checkpoint !== undefined) state.checkpoint = update.checkpoint
+    if (update.worked === true) state.lastSuccessAt = now()
+    const nextStatus = update.status
+    const nextReason = nextStatus === 'DEGRADED' ? (update.reasonCode ?? 'COMPONENT_ERROR') : null
+    const nextDetail =
+      nextStatus === 'DEGRADED' && update.detail ? errorDetail(update.detail) : null
+    const changed =
+      state.status !== nextStatus || state.reasonCode !== nextReason || state.detail !== nextDetail
+    state.status = nextStatus
+    state.reasonCode = nextReason
+    state.detail = nextDetail
+    if (!changed) {
+      await heartbeat(name, state.checkpoint)
+      return
+    }
+    const current = Date.parse(now())
+    if (Number.isFinite(current)) state.lastHeartbeatAt = current
+    await write(name, nextStatus, {
+      reasonCode: nextReason,
+      detail: nextDetail,
+      checkpoint: state.checkpoint,
+      lastSuccessAt: state.lastSuccessAt,
+    })
+    onLog({
+      ts: now(),
+      event: nextStatus === 'DEGRADED' ? 'component_degraded' : 'component_recovered',
+      component: name,
+      reason_code: nextReason,
+      detail: nextDetail,
     })
   }
 
@@ -298,6 +357,9 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     const reason = serviceReasonCode(error)
     const detail = errorDetail(error)
     const delay = backoffMs(state.failures, backoffBaseMs, backoffMaxMs)
+    state.status = 'DEGRADED'
+    state.reasonCode = reason
+    state.detail = detail
     state.checkpoint = {
       mode: component.run === undefined ? 'tick' : 'long_running',
       failures: state.failures,
@@ -332,6 +394,7 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       now,
       instanceId,
       heartbeat: (checkpoint) => heartbeat(component.name, checkpoint),
+      reportHealth: (update) => reportHealth(component.name, update),
     }
     while (!stop.requested) {
       try {
@@ -343,18 +406,25 @@ export async function runService(options: RunServiceOptions): Promise<void> {
         if (result.checkpoint !== undefined) state.checkpoint = result.checkpoint
         if (result.reasonCode != null) {
           if (result.worked) state.lastSuccessAt = now()
+          const nextDetail =
+            result.detail === undefined || result.detail === null
+              ? null
+              : errorDetail(result.detail)
+          state.status = 'DEGRADED'
+          state.reasonCode = result.reasonCode
+          state.detail = nextDetail
           await write(component.name, 'DEGRADED', {
             reasonCode: result.reasonCode,
-            detail:
-              result.detail === undefined || result.detail === null
-                ? null
-                : errorDetail(result.detail),
+            detail: nextDetail,
             checkpoint: state.checkpoint,
             lastSuccessAt: state.lastSuccessAt,
           })
           if (!stop.requested) await interruptibleSleep(component.intervalMs, stop)
           continue
         }
+        state.status = 'RUNNING'
+        state.reasonCode = null
+        state.detail = null
         if (result.worked) {
           state.failures = 0
           state.lastSuccessAt = now()
@@ -390,6 +460,7 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       now,
       instanceId,
       heartbeat: (checkpoint) => heartbeat(component.name, checkpoint),
+      reportHealth: (update) => reportHealth(component.name, update),
     }
     while (!stop.requested) {
       try {

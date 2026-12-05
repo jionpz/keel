@@ -11,6 +11,8 @@ import {
   createManagedPoolComponent,
   createOutboxComponent,
 } from './components.js'
+import type { ServiceHealthRecord } from './health.js'
+import { runService, type ServiceSignalSource } from './runtime.js'
 
 const ticks = vi.hoisted(() => ({
   decision: vi.fn<() => Promise<Result<unknown>>>(),
@@ -223,5 +225,111 @@ describe('managed 解耦执行池', () => {
     stop.request()
     await runPromise
     expect(ticks.ticket).not.toHaveBeenCalled()
+  })
+
+  it('issue #299: 持续 Result 失败与异常上报 DEGRADED 与原因、去重不刷屏、恢复后清除', async () => {
+    const idleStop = createStopToken()
+    const idleHealth: ServiceHealthRecord[] = []
+    const noopSignals: ServiceSignalSource = { on() {}, off() {} }
+    let idleChecks = 0
+    ticks.workflow.mockImplementation(async () => {
+      idleChecks += 1
+      if (idleChecks >= 3) idleStop.request()
+      return ok(null)
+    })
+    await runService({
+      components: [createManagedPoolComponent({ worker, infer, ticketWorkers: 1, intervalMs: 2 })],
+      externalStop: idleStop,
+      signals: noopSignals,
+      heartbeatMs: 50,
+      onLog() {},
+      recordHealth: async (r) => {
+        if (r.component === 'managed') idleHealth.push(r)
+      },
+    })
+    expect(idleHealth.map((r) => r.status)).toEqual(['STARTING', 'RUNNING', 'STOPPED'])
+    expect(idleHealth.every((r) => r.reasonCode === null)).toBe(true)
+
+    const stop = createStopToken()
+    const records: ServiceHealthRecord[] = []
+    const logs: Record<string, unknown>[] = []
+    let ticketCalls = 0
+    let workflowCalls = 0
+    let decisionOkCalls = 0
+    let failMode = true
+    let ticketRecovered = false
+    let workflowRecovered = false
+
+    ticks.decision.mockImplementation(async () => {
+      decisionOkCalls += 1
+      if (decisionOkCalls === 1) {
+        return ok({ taskId: 'd-1', requestId: 'r-1', status: 'READY' })
+      }
+      return ok(null)
+    })
+    ticks.ticket.mockImplementation(async () => {
+      ticketCalls += 1
+      if (failMode) return err(makeError('CONFLICT', 'ticket lease conflict'))
+      if (!ticketRecovered) {
+        ticketRecovered = true
+        if (workflowRecovered) stop.request()
+        return ok({ taskId: 't-ok', stage: 'execute', status: 'READY' })
+      }
+      if (workflowRecovered) stop.request()
+      return ok(null)
+    })
+    ticks.workflow.mockImplementation(async () => {
+      workflowCalls += 1
+      if (failMode) throw new Error('workflow coordinator boom')
+      workflowRecovered = true
+      if (ticketRecovered) stop.request()
+      return ok(null)
+    })
+
+    const phaseTimer = setTimeout(() => {
+      failMode = false
+    }, 60)
+
+    try {
+      await runService({
+        components: [
+          createManagedPoolComponent({ worker, infer, ticketWorkers: 1, intervalMs: 2 }),
+        ],
+        externalStop: stop,
+        signals: noopSignals,
+        heartbeatMs: 5_000,
+        onLog: (line) => {
+          logs.push(line)
+        },
+        recordHealth: async (r) => {
+          if (r.component === 'managed') records.push(r)
+        },
+      })
+    } finally {
+      clearTimeout(phaseTimer)
+    }
+
+    expect(decisionOkCalls).toBeGreaterThanOrEqual(2)
+    expect(ticketCalls).toBeGreaterThan(5)
+    expect(workflowCalls).toBeGreaterThan(5)
+
+    const degraded = records.filter((r) => r.status === 'DEGRADED')
+    expect(degraded.length).toBeGreaterThanOrEqual(1)
+    expect(degraded.length).toBeLessThan(Math.min(ticketCalls, workflowCalls))
+    expect(
+      degraded.some((r) => r.reasonCode === 'CONFLICT' && (r.detail ?? '').includes('ticket:0')),
+    ).toBe(true)
+    expect(degraded.some((r) => (r.detail ?? '').includes('workflow coordinator boom'))).toBe(true)
+
+    const degradedLogs = logs.filter((l) => l.event === 'component_degraded')
+    expect(degradedLogs.length).toBeGreaterThanOrEqual(1)
+    expect(degradedLogs.length).toBeLessThanOrEqual(3)
+
+    const lastRunningBeforeStop = [...records]
+      .reverse()
+      .find((r) => r.status === 'RUNNING' && r.lastSuccessAt !== null)
+    expect(lastRunningBeforeStop).toBeDefined()
+    expect(lastRunningBeforeStop?.reasonCode).toBeNull()
+    expect(lastRunningBeforeStop?.detail).toBeNull()
   })
 })
