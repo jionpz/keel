@@ -8,7 +8,7 @@ import type {
 } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
-import { isRelativeScopePath } from '../../shared/scope-paths.js'
+import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
 import {
   TICKET_STAGE_ORDER,
   ticketPackageDigest,
@@ -138,7 +138,7 @@ export function validateRoutePlan(
   if (!routePlanValidator(value)) {
     return err(makeError('SCHEMA_VIOLATION', ajv.errorsText(routePlanValidator.errors)))
   }
-  const plan = value
+  const plan = structuredClone(value)
   const rule = routePackage.route_rules.find((entry) => entry.size === plan.route_size)
   if (rule === undefined)
     return err(makeError('SCHEMA_VIOLATION', `route 包没有规模 ${plan.route_size}`))
@@ -181,20 +181,27 @@ export function validateRoutePlan(
     } else if (SIZE_ORDER.indexOf(ticket.size) > SIZE_ORDER.indexOf(plan.route_size)) {
       return err(makeError('SCHEMA_VIOLATION', `ticket ${ticket.key} 大于整体路线规模`))
     }
-    for (const path of ticket.scope_paths) {
-      if (!isRelativeScopePath(path))
-        return err(makeError('SCHEMA_VIOLATION', `ticket ${ticket.key} 含非法 scope path：${path}`))
+    const scopePaths = new Set<string>()
+    for (const rawPath of ticket.scope_paths) {
+      const path = stripScopePathTrailingSlashes(rawPath)
+      if (!isRelativeScopePath(path) || (path === '*' && rawPath !== '*')) {
+        return err(
+          makeError('SCHEMA_VIOLATION', `ticket ${ticket.key} 含非法 scope path：${rawPath}`),
+        )
+      }
       if (!allowedScopePaths.some((scope) => scopeContains(scope, path))) {
         return err(
           makeError(
             'SCHEMA_VIOLATION',
-            `ticket ${ticket.key} 的 scope 越出 workflow 范围：${path}`,
+            `ticket ${ticket.key} 的 scope 越出 workflow 范围：${rawPath}`,
           ),
         )
       }
+      scopePaths.add(path)
     }
     if ((ticket.depends_on as readonly string[]).includes(ticket.key))
       return err(makeError('SCHEMA_VIOLATION', `ticket ${ticket.key} 不能依赖自身`))
+    ticket.scope_paths.splice(0, ticket.scope_paths.length, ...scopePaths)
   }
   for (const ticket of plan.tickets) {
     for (const dependency of ticket.depends_on) {

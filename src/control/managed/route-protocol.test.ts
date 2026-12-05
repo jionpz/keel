@@ -4,6 +4,7 @@ import {
   buildTicketPackageForNode,
   type RouteSize,
   routePackageDigest,
+  routePlanDigest,
   validateRoutePackage,
   validateRoutePlan,
 } from './route-protocol.js'
@@ -115,6 +116,32 @@ describe('managed route protocol', () => {
     expect(duplicateIssue.ok).toBe(false)
   })
 
+  it.each([['*'], ['src/control']])('normalizes directory scopes under %s', (scope) => {
+    const routePackage = fixtureRoutePackage()
+    const rawPlan = plan('S', [
+      ticket('a', { scope_paths: ['src/control/', 'src/control//', 'src/control'] }),
+    ])
+    const expected = plan('S', [ticket('a')])
+
+    expect(validateRoutePlan(rawPlan, routePackage, [scope])).toEqual({
+      ok: true,
+      value: { plan: expected, digest: routePlanDigest(expected) },
+    })
+    expect(rawPlan.tickets[0]?.scope_paths).toEqual([
+      'src/control/',
+      'src/control//',
+      'src/control',
+    ])
+  })
+
+  it('accepts an explicit wildcard scope under a workflow wildcard', () => {
+    const input = plan('S', [ticket('a', { scope_paths: ['*'] })])
+    expect(validateRoutePlan(input, fixtureRoutePackage(), ['*'])).toMatchObject({
+      ok: true,
+      value: { plan: input },
+    })
+  })
+
   it('rejects scope escapes and relative path tricks', () => {
     const routePackage = fixtureRoutePackage()
     for (const scope of ['../outside', '/etc/passwd', 'src/../outside', 'docs']) {
@@ -125,6 +152,19 @@ describe('managed route protocol', () => {
       )
       expect(result.ok, scope).toBe(false)
     }
+  })
+
+  it.each([
+    ['/', '*'],
+    ['src//control/', '*'],
+    ['*/', '*'],
+    ['docs/', 'src'],
+  ])('rejects scope %s under %s after checking trailing slashes', (path, scope) => {
+    const input = plan('S', [ticket('a', { scope_paths: [path] })])
+    expect(validateRoutePlan(input, fixtureRoutePackage(), [scope])).toMatchObject({
+      ok: false,
+      error: { kind: 'SCHEMA_VIOLATION', detail: expect.stringContaining(path) },
+    })
   })
 
   it('rejects a graph without a root node', () => {
