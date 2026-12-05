@@ -320,11 +320,15 @@ export function WorkflowView({
                         r.ticket_completion_target ?? wf.completion_target ?? null
                       const tone = statusToneOf(st, {
                         needsHuman: r.decision_status === 'WAITING_HUMAN',
+                        decisionStatus: r.decision_status ?? null,
                         completionTarget,
                       })
                       return (
                         <Tag color={antdTagColor(tone)}>
-                          {humanStatusLabel(st, meta, { completionTarget })}
+                          {humanStatusLabel(st, meta, {
+                            completionTarget,
+                            decisionStatus: r.decision_status ?? null,
+                          })}
                         </Tag>
                       )
                     },

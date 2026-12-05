@@ -17,7 +17,7 @@ import {
   shortId,
   shortSha,
 } from './format.js'
-import { receiptFromStage, type StageReceipt } from './stageReceipt.js'
+import { receiptFromStage, type StageReceipt, stageRecoveryAction } from './stageReceipt.js'
 import {
   humanizeStatusPrefix,
   humanStatusLabel,
@@ -532,6 +532,8 @@ function managedStepStatus(
   opts: {
     readonly isCompleted: boolean
     readonly latestStageStatus?: string | null
+    readonly tianwenProcessing?: boolean
+    readonly reverificationScheduled?: boolean
     readonly effectiveTarget: string
   },
 ): StepperNode['status'] {
@@ -548,6 +550,8 @@ function managedStepStatus(
   }
   if (stepIdx < currentIdx) return 'done'
   if (stepIdx > currentIdx) return 'pending'
+  if (opts.reverificationScheduled) return 'active'
+  if (opts.tianwenProcessing) return 'active'
   if (
     ticketStatus === 'FAILED' ||
     ticketStatus === 'CANCELLED' ||
@@ -591,9 +595,29 @@ export function buildTicketViewModel(
     (ticket.status === 'PR_READY' && effectiveTarget !== 'merged')
   const isTerminal = isCompleted || ticket.status === 'FAILED' || ticket.status === 'CANCELLED'
 
+  const activeDecision: DecisionRequestRecord | null =
+    ticket.pending_decision_id !== null
+      ? (decisions.find(
+          (d) =>
+            d.id === ticket.pending_decision_id && d.revision === ticket.pending_decision_revision,
+        ) ?? null)
+      : (decisions.find(
+          (d) => d.status === 'WAITING_HUMAN' || d.status === 'PROCESSING' || d.status === 'OPEN',
+        ) ??
+        decisions[decisions.length - 1] ??
+        null)
   const stageOrder = ['execute', 'verify', 'review', 'land'] as const
   const curStageIdx = stageOrder.indexOf(ticket.current_stage)
   const latestStage = stages[stages.length - 1] ?? null
+  const tianwenProcessing =
+    ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'PROCESSING'
+  const reverificationScheduled =
+    ticket.status === 'READY' &&
+    ticket.current_stage === 'verify' &&
+    latestStage?.stage === 'verify' &&
+    latestStage.status === 'FAILED' &&
+    stageRecoveryAction(latestStage) === 'reverify'
+
   const latestByStage = new Map<string, TicketStageRecord>()
   for (const record of stages) {
     const current = latestByStage.get(record.stage)
@@ -606,6 +630,8 @@ export function buildTicketViewModel(
       const status = managedStepStatus(idx, curStageIdx >= 0 ? curStageIdx : 0, ticket.status, {
         isCompleted,
         latestStageStatus: latestStage?.stage === st ? latestStage.status : null,
+        tianwenProcessing,
+        reverificationScheduled: reverificationScheduled && st === 'verify',
         effectiveTarget,
       })
       return {
@@ -931,16 +957,6 @@ export function buildTicketViewModel(
 
   // 右侧：当前步骤与对话
   const currentStageName = stageDisplayName(ticket.current_stage)
-  const activeDecision: DecisionRequestRecord | null =
-    decisions.find(
-      (d) => d.id === ticket.pending_decision_id && d.revision === ticket.pending_decision_revision,
-    ) ??
-    decisions.find(
-      (d) => d.status === 'WAITING_HUMAN' || d.status === 'PROCESSING' || d.status === 'OPEN',
-    ) ??
-    decisions[decisions.length - 1] ??
-    null
-
   const lastProgressEv = [...events].reverse().find((e) => e.type === 'ManagedTicketProgress')
   const lastProgressIso =
     (typeof lastProgressEv?.payload?.observedAt === 'string'
@@ -950,8 +966,11 @@ export function buildTicketViewModel(
   const liveness = evaluateLiveness(lastProgressIso, null, nowMs)
   const statusLabel = humanStatusLabel(ticket.status, meta, {
     completionTarget: effectiveTarget,
+    decisionStatus: activeDecision?.status ?? null,
   })
-  const phaseLabel = isTerminal ? `结束于 ${currentStageName}` : `当前阶段：${currentStageName}`
+  const phaseLabel = isTerminal
+    ? `结束于 ${currentStageName}`
+    : `当前阶段：${currentStageName}${tianwenProcessing ? ' · 天问处理中' : ''}`
   const attemptLabel = `第 ${ticket.attempts} 次尝试（上限 ${ticket.max_attempts}）`
   const prReworkCount = ticket.pr_rework_count ?? 0
   const reworkParts: string[] = []
@@ -964,8 +983,9 @@ export function buildTicketViewModel(
     decisionStatus: activeDecision?.status ?? null,
     completionTarget: effectiveTarget,
   })
-  const bannerTitle =
-    ticket.status === 'RUNNING' && liveness.tone === 'stuck'
+  const bannerTitle = tianwenProcessing
+    ? '天问正在处理当前决定'
+    : ticket.status === 'RUNNING' && liveness.tone === 'stuck'
       ? `进行中 · ${liveness.label}`
       : statusLabel
 
@@ -1003,6 +1023,14 @@ export function buildTicketViewModel(
           href: null,
           linkLabel: null,
         }
+  } else if (tianwenProcessing) {
+    nextStep = {
+      kind: 'running',
+      title: '天问正在处理当前决定',
+      detail: '系统正在分析已绑定版本的请求；如需主动接管，可使用人工覆盖。',
+      href: null,
+      linkLabel: null,
+    }
   } else if (ticket.status === 'WAITING_HUMAN' || activeDecision?.status === 'WAITING_HUMAN') {
     nextStep = {
       kind: 'waiting_human',
@@ -1044,13 +1072,21 @@ export function buildTicketViewModel(
       linkLabel: null,
     }
   } else if (ticket.status === 'READY') {
-    nextStep = {
-      kind: 'running',
-      title: `排队等待执行 ${currentStageName}`,
-      detail: '已就绪，等待系统自动接手执行。',
-      href: null,
-      linkLabel: null,
-    }
+    nextStep = reverificationScheduled
+      ? {
+          kind: 'running',
+          title: '排队等待自动重验',
+          detail: '首次验证未通过，已保留失败证据，系统将在同一提交上自动重验。',
+          href: null,
+          linkLabel: null,
+        }
+      : {
+          kind: 'running',
+          title: `排队等待执行 ${currentStageName}`,
+          detail: '已就绪，等待系统自动接手执行。',
+          href: null,
+          linkLabel: null,
+        }
   } else if (ticket.status === 'WAITING_GATEWAY') {
     nextStep = {
       kind: 'running',
@@ -1139,14 +1175,17 @@ export function buildTicketViewModel(
     }
   }
 
-  const currentActionText =
-    activeDecision?.status === 'WAITING_HUMAN'
-      ? activeDecision.question
-      : latestStage?.status === 'RUNNING'
-        ? `正在执行 ${currentStageName} 第 ${latestStage.attempt} 次尝试`
-        : ticket.last_error
-          ? humanizeStatusPrefix(ticket.last_error)
-          : `当前处于 ${currentStageName} 阶段（${statusLabel}）`
+  const currentActionText = tianwenProcessing
+    ? '天问正在处理当前决定'
+    : reverificationScheduled
+      ? '首次验证未通过，系统已安排在同一提交自动重验'
+      : activeDecision?.status === 'WAITING_HUMAN'
+        ? activeDecision.question
+        : latestStage?.status === 'RUNNING'
+          ? `正在执行 ${currentStageName} 第 ${latestStage.attempt} 次尝试`
+          : ticket.last_error
+            ? humanizeStatusPrefix(ticket.last_error)
+            : `当前处于 ${currentStageName} 阶段（${statusLabel}）`
 
   const summaryText =
     summarizeStageResult(latestStage?.result ?? null) ??
@@ -1409,7 +1448,9 @@ export function buildTicketViewModel(
           : gate?.kind === 'managed_decision'
             ? '当前正在等待人工裁决，选择选项后即可提交并推进阶段。'
             : gate?.kind === 'managed_override'
-              ? '可手动修改已提交的决定，并记录修改理由。'
+              ? tianwenProcessing
+                ? '天问正在分析当前请求；如需主动接管，可点击「人工覆盖」并说明理由。'
+                : '可手动修改已提交的决定，并记录修改理由。'
               : isTerminal
                 ? '当前工作项已结束，仅展示历史决策与协作记录。'
                 : '当前无需人工介入；任务自动执行期间不支持直接发消息，如需调整可先暂停。',

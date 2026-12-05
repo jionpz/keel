@@ -5289,4 +5289,190 @@ describe('UX 原则回归：系统吸收复杂度与零打断交互', () => {
       expect(fetchedUrls).toContain('/api/doctor?refresh=1')
     })
   })
+
+  it('issue #301: 区分天问 PROCESSING、真实 WAITING_HUMAN 与自动重验提示', () => {
+    const doneBase = makeDoneTicket(false)
+    if (!doneBase.node) throw new Error('缺少测试 node')
+    const baseDetail: TicketDetailResponse = {
+      ...doneBase,
+      ticket: {
+        ...doneBase.ticket,
+        id: 't-301',
+        ticket_id: 'T-301',
+        ticket_title: '区分自动处理与等待人工',
+        status: 'WAITING_HUMAN',
+        current_stage: 'verify',
+        pending_decision_id: 'dec-301',
+        pending_decision_revision: 1,
+        attempts: 2,
+      },
+      node: {
+        ...doneBase.node,
+        id: 'n-301',
+        external_issue: 'https://github.com/jionpz/keel/issues/301',
+        status: 'WAITING_HUMAN',
+      },
+      stages: [
+        stageRecord({
+          stage: 'execute',
+          status: 'SUCCEEDED',
+          output_commit: 'aaaaaaa',
+        }),
+        stageRecord({
+          stage: 'verify',
+          status: 'RUNNING',
+          attempt: 1,
+          ended_at: null,
+        }),
+      ],
+      events: [],
+      decisions: [
+        {
+          id: 'dec-301',
+          revision: 1,
+          decision_key: 'recovery:verify:1',
+          kind: 'recovery_decision',
+          action_category: 'recovery',
+          question: '如何处理当前故障？',
+          options: [
+            { id: 'opt-retry', label: '重试', consequence: '重跑当前阶段' },
+            { id: 'opt-stop', label: '暂停', consequence: '等待人工处理' },
+          ],
+          suggested_option_id: 'opt-retry',
+          status: 'PROCESSING',
+          created_at: '2026-12-05T10:00:00Z',
+          updated_at: '2026-12-05T10:00:05Z',
+        },
+      ],
+    }
+    const baseDecision = baseDetail.decisions[0]
+    if (!baseDecision) throw new Error('缺少测试 decision')
+
+    const processingVm = buildTicketViewModel(baseDetail, null, Date.parse('2026-12-05T10:00:10Z'))
+    expect(processingVm.statusLabel).toBe('天问处理中')
+    expect(processingVm.statusTone).toBe('running')
+    expect(processingVm.phaseLabel).toContain('天问处理中')
+    expect(processingVm.steps.find((s) => s.key === 'verify')?.status).toBe('active')
+    expect(processingVm.inspector.headerTitle).toBe('进展与下一步')
+    expect(processingVm.inspector.bannerTitle).toBe('天问正在处理当前决定')
+    expect(processingVm.inspector.nextStep.kind).toBe('running')
+    expect(processingVm.inspector.nextStep.title).toBe('天问正在处理当前决定')
+    expect(processingVm.inspector.gate?.kind).toBe('managed_override')
+
+    const waitingVm = buildTicketViewModel(
+      {
+        ...baseDetail,
+        decisions: [
+          {
+            ...baseDecision,
+            status: 'WAITING_HUMAN',
+          },
+        ],
+      },
+      null,
+      Date.parse('2026-12-05T10:00:20Z'),
+    )
+    expect(waitingVm.statusLabel).toBe('待你处理')
+    expect(waitingVm.statusTone).toBe('waiting')
+    expect(waitingVm.steps.find((s) => s.key === 'verify')?.status).toBe('waiting')
+    expect(waitingVm.inspector.headerTitle).toBe('等待你的决定')
+    expect(waitingVm.inspector.bannerTitle).toBe('待你处理')
+    expect(waitingVm.inspector.nextStep.kind).toBe('waiting_human')
+    expect(waitingVm.inspector.nextStep.title).toBe('等待你确认后继续')
+    expect(waitingVm.inspector.gate?.kind).toBe('managed_decision')
+
+    const sidebarProcessing = workItems([
+      {
+        id: 'wf-301',
+        repo: 'https://github.com/jionpz/keel.git',
+        status: 'WAITING_HUMAN',
+        tickets: [
+          {
+            ticket_task_id: 't-301',
+            ticket_id: 'T-301',
+            ticket_status: 'WAITING_HUMAN',
+            decision_status: 'PROCESSING',
+          },
+        ],
+      },
+    ])
+    const sidebarFirst = sidebarProcessing[0]
+    if (!sidebarFirst) throw new Error('缺少侧边栏工作项')
+    expect(statusDisplayLabel(sidebarFirst, null)).toBe('天问处理中')
+
+    const reverifyDetail: TicketDetailResponse = {
+      ...doneBase,
+      ticket: {
+        ...doneBase.ticket,
+        id: 't-301-reverify',
+        ticket_id: 'T-301R',
+        ticket_title: '自动重验样本',
+        status: 'READY',
+        current_stage: 'verify',
+        pending_decision_id: null,
+        pending_decision_revision: null,
+        attempts: 1,
+        last_error: 'VERIFY_FAILED: pnpm test 失败',
+      },
+      node: {
+        ...doneBase.node,
+        id: 'n-301-reverify',
+        external_issue: 'https://github.com/jionpz/keel/issues/301',
+        status: 'READY',
+      },
+      stages: [
+        stageRecord({
+          id: 'st-exec-1',
+          stage: 'execute',
+          status: 'SUCCEEDED',
+          output_commit: 'bbbbbbb',
+        }),
+        stageRecord({
+          id: 'st-verify-1',
+          stage: 'verify',
+          status: 'FAILED',
+          attempt: 1,
+          error: 'CHECKS_FAILED',
+          result: {
+            claim: '执行验证命令',
+            checks: [
+              { command: 'pnpm run lint', exit_code: 0, passed: true },
+              { command: 'pnpm run check:isolated', exit_code: 1, passed: false },
+            ],
+          },
+          evidence: {
+            recovery: { selection: { action: 'reverify', budget: 'verification' } },
+          },
+        }),
+      ],
+      events: [
+        {
+          seq: 1,
+          task_id: 't-301-reverify',
+          type: 'ManagedTicketStageFailed',
+          payload: { stage: 'verify', attempt: 1, stageId: 'st-verify-1', error: 'CHECKS_FAILED' },
+          occurred_at: '2026-12-05T10:05:00Z',
+        },
+      ],
+      decisions: [],
+    }
+
+    const reverifyVm = buildTicketViewModel(
+      reverifyDetail,
+      null,
+      Date.parse('2026-12-05T10:05:05Z'),
+    )
+    expect(reverifyVm.steps.find((s) => s.key === 'verify')?.status).toBe('active')
+    expect(reverifyVm.inspector.nextStep.kind).toBe('running')
+    expect(reverifyVm.inspector.nextStep.title).toBe('排队等待自动重验')
+    expect(reverifyVm.inspector.nextStep.detail).toContain('同一提交上自动重验')
+    expect(reverifyVm.inspector.currentActionText).toContain('自动重验')
+    const verifyEntry = reverifyVm.timeline.find((entry) => entry.stageReceipt?.stage === 'verify')
+    expect(verifyEntry?.stageReceipt?.tone).toBe('danger')
+    expect(verifyEntry?.stageReceipt?.facts).toContainEqual({
+      label: '检查',
+      value: '1/2 通过 · 1 失败',
+    })
+    expect(verifyEntry?.stageReceipt?.next).toBe('等待系统自动重验')
+  })
 })

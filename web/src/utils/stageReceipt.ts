@@ -146,10 +146,25 @@ function errorFact(record: TicketStageRecord): StageReceiptFact[] {
   ]
 }
 
-function nextFor(stage: string, status: TicketStageRecord['status']): string | null {
+/** 读取阶段证据中由控制面记录的恢复动作（例如 reverify / retry_stage / rework）。 */
+export function stageRecoveryAction(record: TicketStageRecord | null | undefined): string | null {
+  return textOf(recordOf(recordOf(recordOf(record?.evidence)?.recovery)?.selection)?.action)
+}
+
+function nextFor(
+  stage: string,
+  status: TicketStageRecord['status'],
+  recoveryAction: string | null,
+): string | null {
   if (status === 'RUNNING') return null
   if (status === 'REWORK') return '回到开发'
-  if (status === 'FAILED' || status === 'MUST_STOP') return '等待人工处理'
+  if (status === 'FAILED') {
+    if (recoveryAction === 'reverify') return '等待系统自动重验'
+    if (recoveryAction === 'retry_stage') return '等待系统自动重试'
+    if (recoveryAction === 'rework') return '回到开发'
+    return '等待人工处理'
+  }
+  if (status === 'MUST_STOP') return '等待人工处理'
   return NEXT_BY_STAGE[stage] ?? null
 }
 
@@ -180,7 +195,7 @@ export function receiptFromStage(record: TicketStageRecord): StageReceipt {
     title: `${stageLabel} · ${statusLabel}（第 ${record.attempt} 次尝试）`,
     claim: record.status === 'RUNNING' ? null : claimFromResult(result),
     facts,
-    next: nextFor(record.stage, record.status),
+    next: nextFor(record.stage, record.status, stageRecoveryAction(record)),
     tone: toneFor(record.status),
   }
 }

@@ -146,6 +146,30 @@ describe('阶段收据投影', () => {
     expect(receipt.next).toBe('等待人工处理')
   })
 
+  it('verify 失败且已安排 reverify 时保留失败证据并提示等待系统自动重验', () => {
+    const receipt = receiptFromStage(
+      stage({
+        stage: 'verify',
+        status: 'FAILED',
+        error: 'CHECKS_FAILED',
+        result: {
+          claim: '运行仓库检查',
+          checks: [
+            { command: 'pnpm lint', exit_code: 0, passed: true },
+            { command: 'pnpm test', exit_code: 1, passed: false },
+          ],
+        },
+        evidence: {
+          recovery: { selection: { action: 'reverify', budget: 'verification' } },
+        },
+      }),
+    )
+    expect(receipt.tone).toBe('danger')
+    expect(receipt.facts).toContainEqual({ label: '检查', value: '1/2 通过 · 1 失败' })
+    expect(receipt.facts).toContainEqual({ label: '错误', value: 'CHECKS_FAILED' })
+    expect(receipt.next).toBe('等待系统自动重验')
+  })
+
   it('旧 headline 只读回退为 claim；运行中不生成结论', () => {
     expect(claimFromResult({ headline: '旧版阶段结论' })).toBe('旧版阶段结论')
     expect(claimFromResult({ claim: '新版执行意图' })).toBe('新版执行意图')

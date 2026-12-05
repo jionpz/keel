@@ -223,7 +223,10 @@ export function projectGroupOf(item: WorkItem, meta?: ConsoleMeta | null): Proje
 }
 
 export function statusDisplayLabel(item: WorkItem, meta?: ConsoleMeta | null): string {
-  return humanStatusLabel(item.status, meta, { completionTarget: item.completion_target })
+  return humanStatusLabel(item.status, meta, {
+    completionTarget: item.completion_target,
+    decisionStatus: item.decision_status ?? null,
+  })
 }
 
 export function managedFallbackLabel(status: string): string {
