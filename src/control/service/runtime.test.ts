@@ -252,4 +252,44 @@ describe('runService', () => {
     expect(health.records[0]?.status).toBe('STARTING')
     expect(health.records.at(-1)?.status).toBe('STOPPED')
   })
+
+  it('轮询间隔大于心跳周期时，空闲休眠期间仍持续发送 RUNNING 心跳', async () => {
+    const stop = createStopToken()
+    const health = recordingHealth()
+    let ticks = 0
+
+    const slowPoller: ServiceComponent = {
+      name: 'memory',
+      intervalMs: 45,
+      tick: async () => {
+        ticks += 1
+        return { worked: false, checkpoint: { phase: 'summary' } }
+      },
+    }
+
+    const stopper = setTimeout(() => {
+      stop.request()
+    }, 35)
+
+    try {
+      await runService({
+        components: [slowPoller],
+        signals: new FakeSignals(),
+        externalStop: stop,
+        recordHealth: health.record,
+        heartbeatMs: 5,
+        backoffBaseMs: 5,
+        backoffMaxMs: 5,
+      })
+    } finally {
+      clearTimeout(stopper)
+    }
+
+    const memoryRunning = health.records.filter(
+      (record) => record.component === 'memory' && record.status === 'RUNNING',
+    )
+    expect(ticks).toBe(1)
+    expect(memoryRunning.length).toBeGreaterThanOrEqual(3)
+    expect(memoryRunning.every((record) => record.checkpoint?.phase === 'summary')).toBe(true)
+  })
 })
