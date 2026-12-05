@@ -1,8 +1,39 @@
 import { type ChildProcess, spawn } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { constants } from 'node:fs'
+import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { delimiter, join } from 'node:path'
 
 const KEEP_KEYS = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TZ', 'TERM', 'NO_COLOR']
+const REQUIRED_PG_TOOLS = ['initdb', 'pg_ctl', 'createdb', 'pg_dump', 'pg_restore'] as const
+
+async function isExecutable(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 一次检查必需外部工具是否都在 PATH 中可执行，避免验证尚未开始就因单个 ENOENT 报错。 */
+async function findMissingTools(
+  tools: readonly string[],
+  pathEnv: string | undefined,
+): Promise<readonly string[]> {
+  const dirs = (pathEnv ?? '').split(delimiter).filter((dir) => dir.trim() !== '')
+  const missing: string[] = []
+  for (const tool of tools) {
+    let found = false
+    for (const dir of dirs) {
+      if (await isExecutable(join(dir, tool))) {
+        found = true
+        break
+      }
+    }
+    if (!found) missing.push(tool)
+  }
+  return missing
+}
 
 function buildIsolatedCheckEnv(home: string, tmpdir: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
@@ -19,6 +50,18 @@ function buildIsolatedCheckEnv(home: string, tmpdir: string): NodeJS.ProcessEnv 
 
 /** 每次检查自带 PostgreSQL、存储和临时目录；不连接宿主开发库或测试库。 */
 async function main(): Promise<void> {
+  const missingTools = await findMissingTools(REQUIRED_PG_TOOLS, process.env.PATH)
+  if (missingTools.length > 0) {
+    console.error(
+      `VERIFY_ENV_MISSING_TOOLS: 隔离验证尚未开始，PATH 中缺少必需的 PostgreSQL 工具: ${missingTools.join(', ')}`,
+    )
+    console.error(
+      '补齐上述工具并加入 PATH 后，可在同一提交上直接重新运行 `pnpm run check:isolated`（无需修改代码）。',
+    )
+    process.exitCode = 127
+    return
+  }
+
   const base = process.env.TMPDIR?.startsWith('/tmp/') ? process.env.TMPDIR : '/tmp'
   const root = await mkdtemp(join(base, 'kv-'))
   const home = join(root, 'home')

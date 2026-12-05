@@ -2501,9 +2501,22 @@ function verifyRecoveryRemaining(claim: ManagedTicketClaim) {
   }
 }
 
+function isMissingVerifyToolsOutput(outputExcerpt: string): boolean {
+  return (
+    outputExcerpt.includes('VERIFY_ENV_MISSING_TOOLS') ||
+    /\bspawn\s+(?:initdb|pg_ctl|createdb|pg_dump|pg_restore)\s+ENOENT\b/i.test(outputExcerpt)
+  )
+}
+
+function isVerifyEnvMissingToolsFailure(checks: readonly FailedCheck[]): boolean {
+  return (
+    checks.length > 0 && checks.every((check) => isMissingVerifyToolsOutput(check.output_excerpt))
+  )
+}
+
 function verifyCheckFailure(recordId: string, checks: readonly FailedCheck[]): RecoveryFailure {
   return {
-    kind: 'unknown',
+    kind: isVerifyEnvMissingToolsFailure(checks) ? 'environment' : 'unknown',
     evidenceRef: recordId,
     fingerprint: sha256CanonicalJson(
       checks
@@ -3005,6 +3018,7 @@ export async function tickManagedTicket(
   }
   if (
     latestVerify !== undefined &&
+    latestVerify.error !== 'VERIFY_ENV_MISSING_TOOLS' &&
     !retryingVerify &&
     (latestAction === 'stop' || (latestVerify.status !== 'REWORK' && verifyHistory.length > 0))
   )
@@ -3069,6 +3083,7 @@ export async function tickManagedTicket(
     commitPolicyRework === null &&
     !retryingVerify &&
     latestVerify?.status !== 'REWORK' &&
+    latestVerify?.error !== 'VERIFY_ENV_MISSING_TOOLS' &&
     pendingCiRework === null &&
     !(stage === 'review' && elevatedSnapshot.mode === 'on')
   ) {
@@ -3775,6 +3790,34 @@ export async function tickManagedTicket(
         )
     }
     if (verificationFailed) {
+      if (isVerifyEnvMissingToolsFailure(failedVerifyChecks)) {
+        const failure = verifyCheckFailure(stageId, failedVerifyChecks)
+        const verifyRecovery = {
+          binding,
+          failure,
+          selection: {
+            action: 'decide',
+            reason: 'environment_failure',
+            evidenceRef: stageId,
+            budget: null,
+          } as const,
+        }
+        const recoveryEvidence = {
+          ...evidence,
+          code_rework_deferred: true,
+          recovery: verifyRecovery,
+        }
+        return failStage(
+          claim,
+          stageId,
+          'VERIFY_ENV_MISSING_TOOLS',
+          stageUsage,
+          true,
+          `验证尚未开始，运行机缺少项目验证工具（${verifyFailureSummary(failedVerifyChecks)}）；` +
+            `补齐工具后请运行 keel managed ticket-resume ${claim.task.id} 在同一提交 ${inputCommit} 上重新验证（无需修改代码）`,
+          { evidence: recoveryEvidence, output: { commit: inputCommit, result } },
+        )
+      }
       if (!hasExecuteEvidence(previous, claim, binding, after.value.branch, changedDiff.value))
         return failStage(
           claim,
