@@ -3,7 +3,17 @@ import { constants } from 'node:fs'
 import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { delimiter, join } from 'node:path'
 
-const KEEP_KEYS = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TZ', 'TERM', 'NO_COLOR']
+const KEEP_KEYS = [
+  'PATH',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'LC_MESSAGES',
+  'TZ',
+  'TERM',
+  'NO_COLOR',
+  'KEEL_TEST_WORKERS',
+]
 const REQUIRED_PG_TOOLS = ['initdb', 'pg_ctl', 'createdb', 'pg_dump', 'pg_restore'] as const
 
 async function isExecutable(filePath: string): Promise<boolean> {
@@ -101,7 +111,7 @@ async function main(): Promise<void> {
       '-l',
       join(root, 'postgres.log'),
       '-o',
-      `-k '${socket.replaceAll("'", "'\\''")}' -h '' -c fsync=off`,
+      `-k '${socket.replaceAll("'", "'\\''")}' -h '' -c fsync=off -c synchronous_commit=off -c full_page_writes=off`,
       '-w',
       'start',
     ])
