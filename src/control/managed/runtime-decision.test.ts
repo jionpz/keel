@@ -162,7 +162,12 @@ describe('managed decision runtime', () => {
     expect(current.rows).toHaveLength(1)
     expect(current.rows[0]?.status).toBe('OPEN')
 
-    await tickManaged(fixed(proposal()), taskId)
+    let tianwenRole = ''
+    await tickManaged(async (input) => {
+      tianwenRole = input.context.sections.find((s) => s.id === 'role')?.content ?? ''
+      return { ok: true as const, value: { value: proposal(), usage: ZERO_USAGE } }
+    }, taskId)
+    expect(tianwenRole).toContain('rationale 首段必须用 1–2 句简明中文人话直接告诉人工操作者')
     expect((await getManagedTask(taskId))?.status).toBe('WAITING_HUMAN')
     const question = (await listManagedQuestions(taskId))[0]
     if (question === undefined) throw new Error('missing question')

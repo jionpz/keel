@@ -21,6 +21,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -844,7 +845,7 @@ describe('仓库提交身份与消息校验', () => {
     hook(path, 'grep -q "^fix:" "$1"')
     const policy = { commit_message_check: 'hook' }
     expect((await g.commitAll(taskId, 'fix: add external cache', policy)).ok).toBe(true)
-    rmSync(join(path, 'cache'))
+    unlinkSync(join(path, 'cache'))
     mkdirSync(join(path, 'cache'))
     writeFileSync(join(path, 'cache', 'README'), 'tracked\n')
     expect((await g.commitAll(taskId, 'fix: replace external cache', policy)).ok).toBe(true)
