@@ -964,6 +964,36 @@ describe('同 run_id 多轮（R-007 回灌）—— 不得串到上一轮', () =
       killSpy.mockRestore()
     }
   })
+
+  it('非零退出且 stdout 含 stream-json is_error 文本时，连同 stderr 警告一并保留真实上游报错', async () => {
+    const rateLimitLine = `${JSON.stringify({
+      type: 'result',
+      subtype: 'error_during_execution',
+      is_error: true,
+      result: 'API Error: Request rejected (429) · rate_limit_error',
+    })}\n`
+    const spawnFn = ((_bin: string, _args: readonly string[]) => {
+      const p = new EventEmitter() as EventEmitter & {
+        stdout: Readable
+        stderr: Readable
+      }
+      p.stdout = Readable.from([rateLimitLine])
+      p.stderr = Readable.from(['[claude-code:unrecognized_model] {"model":"custom"}\n'])
+      p.stdout.on('end', () => setImmediate(() => p.emit('close', 1)))
+      return p
+    }) as unknown as typeof spawn
+
+    const a = new ClaudeCodeAdapter({ spawnFn })
+    const started = await a.startRun(spec({ idempotency_key: 't1/pm/rate-limit' }))
+    expect(started.ok).toBe(true)
+    if (!started.ok) return
+    const result = await a.awaitResult(started.value)
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.error.kind).toBe('HARNESS_UNAVAILABLE')
+    expect(result.error.detail).toContain('API Error: Request rejected (429)')
+    expect(result.error.detail).toContain('[claude-code:unrecognized_model]')
+  })
 })
 
 describe('sanitizeClaudeEnv · 宿主运行时变量不进子进程', () => {
