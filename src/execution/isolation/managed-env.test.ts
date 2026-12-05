@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { findExecutorEnvViolations } from './executor-env.js'
@@ -215,6 +215,78 @@ describe('prepareManagedExecutorEnv', () => {
     expect(rejected.ok).toBe(false)
     if (rejected.ok) return
     expect(rejected.error.detail).toMatch(/本机网关|keychain/)
+  })
+
+  it.each([
+    ['gateway/org/demo:max', 'org/demo', true],
+    ['gateway/org/demo:xhigh', 'org/demo', false],
+    ['gateway/org/demo:dated:medium', 'org/demo:dated', true],
+    ['gateway/org/demo:dated', 'org/demo:dated', true],
+    ['gateway/org/demo:max', 'org/demo:max', true],
+  ])('OMP：保留模型引用 %s，精确匹配模型 %s（显式指定=%s）', async (model, id, explicit) => {
+    const rootBase = await tempRoot()
+    const hostHome = join(rootBase, 'host')
+    const hostAgent = join(hostHome, '.omp', 'agent')
+    await mkdir(hostAgent, { recursive: true })
+    await writeFile(join(hostAgent, 'config.yml'), `modelRoles:\n  default: ${model}\n`)
+    const prepared = await prepareManagedExecutorEnv({
+      harness: 'omp',
+      ...(explicit ? { model } : {}),
+      hostHome,
+      rootBase,
+      ompModels: `providers:
+  gateway:
+    apiKey: local
+    baseUrl: http://127.0.0.1:3425/v1
+    models:
+      - id: '${id}'
+`,
+    })
+    if (!prepared.ok) throw new Error(prepared.error.detail)
+    cleanups.push(() => prepared.value.dispose())
+    const config = await readFile(join(prepared.value.home, '.omp', 'agent', 'config.yml'), 'utf8')
+    expect(config).toContain(`default: ${model}`)
+  })
+
+  it('OMP：拒绝模型目录中仅匹配到 ID 前缀的引用', async () => {
+    const rootBase = await tempRoot()
+    const prepared = await prepareManagedExecutorEnv({
+      harness: 'omp',
+      model: 'gateway/org/demo',
+      hostHome: join(rootBase, 'host'),
+      rootBase,
+      ompModels: `providers:
+  gateway:
+    apiKey: local
+    baseUrl: http://127.0.0.1:3425/v1
+    models:
+      - id: org/demo-preview
+`,
+    })
+    if (prepared.ok) cleanups.push(() => prepared.value.dispose())
+    expect(prepared).toMatchObject({
+      ok: false,
+      error: { detail: expect.stringContaining('找不到模型') },
+    })
+  })
+
+  it('保留操作系统沙箱拒绝的具体原因', async () => {
+    const rootBase = await tempRoot()
+    const prepared = await prepareManagedExecutorEnv({
+      harness: 'pi',
+      model: 'demo/model',
+      piModels: PI_MODELS,
+      hostHome: rootBase,
+      rootBase,
+      workspace: join(rootBase, 'missing-workspace'),
+    })
+    expect(prepared).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'CAPABILITY_UNSUPPORTED',
+        detail: expect.stringMatching(/managed 操作系统沙箱.*missing-workspace/),
+      },
+    })
   })
 
   it('拒绝 /tmp 之外的执行根目录', async () => {

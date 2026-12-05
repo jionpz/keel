@@ -79,6 +79,7 @@ import {
   claimManagedWorkflow,
   getManagedWorkflow,
   insertWorkflowEvidence,
+  latestWorkflowPlanRejectionInTx,
   listWorkflowEvidence,
   listWorkflowNodes,
   listWorkflowNodesInTx,
@@ -418,9 +419,12 @@ async function buildPlanContext(
 ): Promise<Context> {
   const indexed = await indexCommittedFiles(repoPath, workflow.baseline_commit)
   const files = indexed.ok ? indexed.value.slice(0, 2000) : []
-  const specSupplements = selectActiveSpecSupplementsForContext(
-    await asRole('keel_control', (c) => listWorkflowSpecSupplementsInTx(c, workflow.id)),
-  )
+  const { specSupplements, previousRejection } = await asRole('keel_control', async (c) => ({
+    specSupplements: selectActiveSpecSupplementsForContext(
+      await listWorkflowSpecSupplementsInTx(c, workflow.id),
+    ),
+    previousRejection: await latestWorkflowPlanRejectionInTx(c, workflow.id),
+  }))
   const snapshot = JSON.stringify({
     request: workflow.request,
     repo_path: repoPath,
@@ -429,6 +433,7 @@ async function buildPlanContext(
     package_digest: workflow.package_digest,
     route_rules: routePackage.route_rules,
     completion_target: workflow.completion_target,
+    external_issue: workflow.external_issue,
     ...(specSupplements.length === 0 ? {} : { spec_supplements: specSupplements }),
     file_index: files,
     file_index_truncated: indexed.ok ? indexed.value.length > files.length : true,
@@ -443,6 +448,16 @@ async function buildPlanContext(
     section('workflow', routePackage.instructions.route, 'managed-route:route'),
     section('stages', routePackage.instructions.stages, 'managed-route:stages'),
     section('plan', routePackage.instructions.plan, 'managed-route:plan'),
+    section(
+      'plan_ticket_identity',
+      [
+        'Keel 计划校验要求每个 `ticket_id` 在图内唯一且稳定。按以下规则应用上文的 tracker issue 指引。',
+        '拆分同一来源 issue 时，可用来源编号加稳定的本地后缀生成各 ticket 的 ID，例如 `215-1`、`215-2`。',
+        '仅当某个 ticket 对应已明确指定的独立子 issue 时才填写 `external_issue`，每个子 issue 在图内最多使用一次。',
+        '工作流已持有 `facts.external_issue` 指向的来源 issue。其拆分 ticket 的 `external_issue` 留空（省略字段），除非有单独的子 issue。',
+      ].join('\n'),
+      'fixed:managed/route-plan-ticket-identity-v1',
+    ),
     ...(routePackage.instructions.must_stop === undefined
       ? []
       : [section('must_stop', routePackage.instructions.must_stop, 'managed-route:must-stop')]),
@@ -466,6 +481,18 @@ async function buildPlanContext(
       ...section('facts', snapshot, `managed-workflow:${workflow.id}/plan`),
       source_kind: 'artifact' as const,
     },
+    ...(previousRejection === null
+      ? []
+      : [
+          {
+            ...section(
+              'plan_rejection',
+              `上一次 plan 校验拒绝。请按下面的诊断数据修正后重新提交整张图：\n${JSON.stringify(previousRejection)}`,
+              `managed-workflow:${workflow.id}/plan-rejection`,
+            ),
+            source_kind: 'artifact' as const,
+          },
+        ]),
     section(
       'output',
       `只输出一个符合此 JSON Schema 的 JSON 对象：\n${JSON.stringify(MANAGED_SCHEMAS.route_plan)}`,
@@ -1387,7 +1414,7 @@ export async function tickManagedWorkflow(
         package: routePackage,
       })
       if (!planned.ok) {
-        return finish('PAUSED', 'plan_failed', planned.error.detail)
+        return finish('PAUSED', 'plan_failed', `${planned.error.kind}: ${planned.error.detail}`)
       }
       const validated = validateRoutePlan(
         planned.value.output,

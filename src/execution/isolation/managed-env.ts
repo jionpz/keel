@@ -1,7 +1,7 @@
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import { buildExecutorEnv } from './executor-env.js'
 import { type ManagedOsSandbox, prepareManagedOsSandbox } from './os-sandbox.js'
 
@@ -153,12 +153,7 @@ export async function prepareManagedExecutorEnv(
     })
   } catch (error) {
     await rm(root, { recursive: true, force: true }).catch(() => undefined)
-    return err(
-      makeError(
-        'CAPABILITY_UNSUPPORTED',
-        error instanceof Error ? error.message : '无法构造 managed 执行环境',
-      ),
-    )
+    return err(errorFrom(error, 'CAPABILITY_UNSUPPORTED', '无法构造 managed 执行环境'))
   }
 }
 
@@ -375,15 +370,18 @@ async function prepareOmpConfig(
     throw new Error('OMP managed 执行需要显式模型，或宿主 config.yml 的 modelRoles.default')
   }
 
-  const parts = defaultModel.split('/')
-  const providerHint = parts.length > 1 ? parts[0] : undefined
-  const modelPart = parts.length > 1 ? parts.slice(1).join('/') : defaultModel
   const blocks = parseOmpProviders(modelsText)
-  const candidates = [...blocks.entries()].filter(([, block]) => block.includes(`id: ${modelPart}`))
+  const slash = defaultModel.indexOf('/')
+  const providerHint = slash > 0 ? defaultModel.slice(0, slash) : undefined
+  const hasProvider = providerHint !== undefined && blocks.has(providerHint)
+  const modelPart = hasProvider ? defaultModel.slice(slash + 1) : defaultModel
+  const candidates = [...blocks].filter(
+    ([name, block]) => (!hasProvider || name === providerHint) && hasOmpModel(block, modelPart),
+  )
   if (candidates.length === 0) throw new Error(`OMP models.yml 中找不到模型 ${defaultModel}`)
-  const candidate =
-    candidates.find(([name]) => name === providerHint) ??
-    candidates.find(([, block]) => isLoopbackUrl(blockBaseUrl(block)))
+  const candidate = hasProvider
+    ? candidates[0]
+    : candidates.find(([, block]) => isLoopbackUrl(blockBaseUrl(block)))
   if (candidate === undefined) {
     throw new Error(`模型 ${defaultModel} 没有配置本机网关 baseUrl；managed 写执行拒绝外网模型凭据`)
   }
@@ -394,6 +392,7 @@ async function prepareOmpConfig(
   }
   assertSafeApiKey(blockApiKey(block), `OMP provider ${providerName}`)
 
+  // 配置和 --model 均保留原引用，由 OMP 自己解释 thinking 后缀。
   const agentDir = join(home, '.omp', 'agent')
   await mkdir(agentDir, { recursive: true, mode: 0o700 })
   await writeFile(
@@ -408,6 +407,21 @@ async function prepareOmpConfig(
     ['setupVersion: 2', 'modelRoles:', `  default: ${defaultModel}`, ''].join('\n'),
     { mode: 0o600 },
   )
+}
+
+export function ompModelIdWithoutEffort(selector: string): string {
+  return selector.replace(/:(?:off|minimal|low|medium|high|xhigh|max|auto)$/, '')
+}
+
+function hasOmpModel(block: string, selector: string): boolean {
+  const modelId = ompModelIdWithoutEffort(selector)
+  for (const match of block.matchAll(
+    /^ +(?:-[ \t]+)?id:[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s#]+))[ \t]*(?:#[^\r\n]*)?\r?$/gm,
+  )) {
+    const id = match[1] ?? match[2] ?? match[3]
+    if (id === selector || id === modelId) return true
+  }
+  return false
 }
 
 function parseOmpProviders(text: string): Map<string, string> {

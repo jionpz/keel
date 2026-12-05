@@ -17,7 +17,10 @@ import { CLAUDE_CAPABILITIES } from '../execution/adapters/claude-code.js'
 import { OMP_CAPABILITIES } from '../execution/adapters/omp.js'
 import { PI_CAPABILITIES } from '../execution/adapters/pi.js'
 import { tierOf } from '../execution/adapters/tier.js'
-import { selectManagedPiModel } from '../execution/isolation/managed-env.js'
+import {
+  ompModelIdWithoutEffort,
+  selectManagedPiModel,
+} from '../execution/isolation/managed-env.js'
 import {
   DEFAULT_BWRAP,
   DEFAULT_SANDBOX_EXEC,
@@ -279,7 +282,10 @@ function ompCredentials(
   if (!result.ok) return { status: 'unknown', method: 'OMP 模型目录不可读取' }
   try {
     const parsed = JSON.parse(result.output) as { models?: readonly { selector?: unknown }[] }
-    const found = parsed.models?.some((entry) => entry.selector === model) === true
+    const modelId = ompModelIdWithoutEffort(model)
+    const found = parsed.models?.some(
+      (entry) => entry.selector === model || entry.selector === modelId,
+    )
     return {
       status: found ? 'unknown' : 'missing',
       method: found

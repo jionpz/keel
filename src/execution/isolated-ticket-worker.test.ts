@@ -1,13 +1,22 @@
 import type { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { HarnessDescriptor } from '../contracts/harness-adapter.js'
 import { fixtureStageInput } from '../control/managed/ticket-test-utils.js'
 import { OmpAdapter } from './adapters/omp.js'
 import { createIsolatedTicketWorker, stageTimeoutsFor } from './isolated-ticket-worker.js'
 import { type ModelRouteTable, type ModelRoutingSettings, TIMEOUT_STAGES } from './model-routing.js'
 import { ticketWorkerFromAdapter } from './ticket-stage-runner.js'
+
+const cleanups: (() => Promise<void>)[] = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()?.()
+  vi.unstubAllEnvs()
+})
 
 const DESCRIPTOR: HarnessDescriptor = {
   harness_id: 'omp',
@@ -31,6 +40,42 @@ function maxRunMs(settings: ModelRoutingSettings): number | undefined {
   return createIsolatedTicketWorker({ harness: 'omp', routing: settings, descriptor: DESCRIPTOR })
     .maxRunMs
 }
+
+describe('managed 写执行 worker 的隔离准备错误', () => {
+  it('保留结构化错误 kind/detail，且不泄漏宿主网关密钥', async () => {
+    const hostHome = await mkdtemp('/tmp/keel-isolated-ticket-worker-test-')
+    cleanups.push(() => rm(hostHome, { recursive: true, force: true }))
+    const secret = 'sentinel-private-gateway-key'
+    await mkdir(join(hostHome, '.claude'), { recursive: true })
+    await writeFile(
+      join(hostHome, '.claude', 'settings.json'),
+      JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+          ANTHROPIC_API_KEY: secret,
+        },
+      }),
+    )
+    vi.stubEnv('HOME', hostHome)
+
+    const worker = createIsolatedTicketWorker({
+      harness: 'claude',
+      routing: { allowlist: [] },
+      descriptor: { ...DESCRIPTOR, harness_id: 'claude' },
+    })
+    const result = await worker.run(fixtureStageInput('execute'))
+
+    expect(result).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'CAPABILITY_UNSUPPORTED',
+        detail:
+          'Claude 网关凭据 的 apiKey 不是本机网关占位值；managed 写执行拒绝把真实密钥写进隔离 HOME',
+      },
+    })
+    expect(JSON.stringify(result)).not.toContain(secret)
+  })
+})
 
 describe('managed 写执行 worker 的阶段上限', () => {
   it('写了 timeout_s 的阶段用配置值，其余阶段保持 900 秒', () => {
