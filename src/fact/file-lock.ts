@@ -18,6 +18,13 @@ import { join } from 'node:path'
 import { err, type Result } from '../contracts/errors.js'
 import { workspaceError } from './workspace-error.js'
 
+export interface LockHolderStatus {
+  readonly owner: OwnerInfo | undefined
+  readonly localHost: string
+  readonly liveness: 'alive' | 'dead' | 'unknown'
+  readonly suspectedStale: boolean
+}
+
 export interface FileLockOptions {
   /** 等锁上限，默认 30s */
   readonly timeoutMs?: number
@@ -30,8 +37,12 @@ export interface FileLockOptions {
    * 只作为文案，不改变锁的行为 —— 自动破锁会引入双重持锁窗口。
    */
   readonly hint?: string
+  /** 根据持锁进程存活状态动态生成恢复提示，优先于静态 `hint` */
+  readonly hintResolver?: (status: LockHolderStatus) => string | undefined
   readonly sleep?: (ms: number) => Promise<void>
   readonly now?: () => number
+  readonly localHostname?: () => string
+  readonly isPidAlive?: (pid: number) => boolean
 }
 
 const DEFAULTS = {
@@ -39,6 +50,16 @@ const DEFAULTS = {
   pollMs: 50,
   staleMs: 10 * 60_000,
 } as const
+
+/** 判断本机进程是否仍存活（与 `keel unlock` 口径一致）。 */
+export function defaultIsPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return (e as { code?: unknown }).code === 'EPERM'
+  }
+}
 
 /**
  * 在 `lockDir` 上持有排他锁执行 `fn`。
@@ -56,6 +77,8 @@ export async function withFileLock<T>(
   const staleMs = opts.staleMs ?? DEFAULTS.staleMs
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
   const now = opts.now ?? Date.now
+  const localHost = (opts.localHostname ?? hostname)()
+  const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive
 
   const startedAt = now()
   for (;;) {
@@ -68,13 +91,15 @@ export async function withFileLock<T>(
       }
       const waited = now() - startedAt
       if (waited >= timeoutMs) {
+        const holderStatus = inspectHolder(lockDir, staleMs, now, localHost, isPidAlive)
+        const hint = opts.hintResolver !== undefined ? opts.hintResolver(holderStatus) : opts.hint
         return err(
           workspaceError('lock_timeout', {
             lock: lockDir,
             op,
             waited_ms: waited,
-            holder: describeHolder(lockDir, staleMs, now),
-            hint: opts.hint,
+            holder: describeHolder(holderStatus),
+            hint,
           }),
         )
       }
@@ -117,13 +142,40 @@ function readOwner(lockDir: string): OwnerInfo | undefined {
   }
 }
 
-/** 只描述，不判断、不清理 —— 清理会引入双重持锁窗口 */
-function describeHolder(lockDir: string, staleMs: number, now: () => number): string {
+/** 只诊断状态、不自动清理 —— 自动破锁会引入双重持锁窗口 */
+function inspectHolder(
+  lockDir: string,
+  staleMs: number,
+  now: () => number,
+  localHost: string,
+  isPidAlive: (pid: number) => boolean,
+): LockHolderStatus {
   const owner = readOwner(lockDir)
-  if (owner === undefined) return 'unknown'
+  if (owner === undefined) {
+    return { owner: undefined, localHost, liveness: 'unknown', suspectedStale: false }
+  }
   const age = owner.started_at === undefined ? undefined : now() - Date.parse(owner.started_at)
-  const stale = age !== undefined && age > staleMs ? ', suspected stale' : ''
-  return `pid=${owner.pid ?? '?'} host=${owner.host ?? '?'} op=${owner.op ?? '?'}${stale}`
+  const suspectedStale = age !== undefined && age > staleMs
+  const canCheckLocalPid =
+    owner.pid !== undefined &&
+    Number.isInteger(owner.pid) &&
+    owner.pid > 0 &&
+    owner.host === localHost
+  const liveness: LockHolderStatus['liveness'] = !canCheckLocalPid
+    ? 'unknown'
+    : isPidAlive(owner.pid)
+      ? 'alive'
+      : 'dead'
+  return { owner, localHost, liveness, suspectedStale }
+}
+
+/** 只描述，不判断、不清理 —— 清理会引入双重持锁窗口 */
+function describeHolder(status: LockHolderStatus): string {
+  const { owner, liveness, suspectedStale } = status
+  if (owner === undefined) return 'unknown'
+  const aliveTag = liveness === 'alive' ? ' alive=yes' : liveness === 'dead' ? ' alive=no' : ''
+  const stale = suspectedStale ? ', suspected stale' : ''
+  return `pid=${owner.pid ?? '?'} host=${owner.host ?? '?'} op=${owner.op ?? '?'}${aliveTag}${stale}`
 }
 
 function isExists(e: unknown): boolean {

@@ -388,6 +388,21 @@ function createDefaultIntakeVisibilityHooks(
         gateway: provider,
       })
     },
+    onWaitingBaselineLock: async (ctx) => {
+      if (!UUID_RE.test(ctx.repoId)) return
+      await syncIssueIntakeVisibility({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        issueNumber: ctx.issueNumber,
+        issueTitle: ctx.issueTitle,
+        status: 'queued_capacity',
+        reason: '等待同仓基线准备完成，下一轮自动重试',
+        activeCount: null,
+        concurrencyLimit: null,
+        issueWriteback: 'off',
+        now: now(),
+      })
+    },
     onRepoOpenIssuesScanned: async (repoId, openIssueNumbers) => {
       if (!UUID_RE.test(repoId)) return
       await pruneClosedOrUnlabeledIntakeStatuses(repoId, openIssueNumbers)

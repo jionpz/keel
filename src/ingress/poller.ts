@@ -7,7 +7,7 @@
  *   - 全部依赖可注入，可脱离数据库与 GitHub 单测。
  */
 
-import type { Result } from '../contracts/errors.js'
+import type { KeelError, Result } from '../contracts/errors.js'
 import { gitAuthSecrets, readTokenFromEnv, redactSecrets } from '../fact/github-auth.js'
 import { type IssueList, issueUrlFor } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
@@ -56,6 +56,10 @@ export interface PollerIntakeVisibilityHooks {
   ) => Promise<void>
   readonly onFilteredOut?: (ctx: IntakeVisibilityIssueContext, reason: string) => Promise<void>
   readonly onAcceptedOrExisting?: (ctx: IntakeVisibilityIssueContext) => Promise<void>
+  readonly onWaitingBaselineLock?: (
+    ctx: IntakeVisibilityIssueContext,
+    detail: string,
+  ) => Promise<void>
   readonly onRepoOpenIssuesScanned?: (
     repoId: string,
     openIssueNumbers: readonly number[],
@@ -364,6 +368,52 @@ export async function scanOnce(
   return { stats, drives, openRefs: claimed, stopped }
 }
 
+function isActiveBaselineLockWait(error: KeelError): boolean {
+  return (
+    error.kind === 'WORKSPACE_ERROR' &&
+    error.detail.includes('lock_timeout') &&
+    error.detail.includes('alive=yes')
+  )
+}
+
+async function handleDriveFailure(
+  deps: PollerDeps,
+  safeDetail: (detail: string) => string,
+  req: DriveRequest,
+  visCtx: IntakeVisibilityIssueContext | undefined,
+  error: KeelError,
+): Promise<{ readonly waitingBaselineLock: boolean }> {
+  const detail = safeDetail(error.detail)
+  if (isActiveBaselineLockWait(error)) {
+    deps.log({
+      ts: deps.now(),
+      event: 'issue_waiting_baseline_lock',
+      ref: req.externalRef,
+      kind: error.kind,
+      detail,
+    })
+    if (visCtx !== undefined) {
+      await safeVisibility(deps, safeDetail, req.externalRef, () =>
+        deps.intakeVisibility?.onWaitingBaselineLock?.(visCtx, detail),
+      )
+    }
+    return { waitingBaselineLock: true }
+  }
+  deps.log({
+    ts: deps.now(),
+    event: 'issue_error',
+    ref: req.externalRef,
+    kind: error.kind,
+    detail,
+  })
+  if (visCtx !== undefined && error.kind === 'PERMISSION_DENIED') {
+    await safeVisibility(deps, safeDetail, req.externalRef, () =>
+      deps.intakeVisibility?.onFilteredOut?.(visCtx, error.detail),
+    )
+  }
+  return { waitingBaselineLock: false }
+}
+
 export async function pollOnce(
   deps: PollerDeps,
   opts: PollOnceOptions = {},
@@ -392,19 +442,8 @@ export async function pollOnce(
     const driven = await deps.runIssue(req.input)
     const visCtx = driveVisibilityContext.get(req)
     if (!driven.ok) {
-      stats.errors += 1
-      deps.log({
-        ts: deps.now(),
-        event: 'issue_error',
-        ref: req.externalRef,
-        kind: driven.error.kind,
-        detail: safeDetail(driven.error.detail),
-      })
-      if (visCtx !== undefined && driven.error.kind === 'PERMISSION_DENIED') {
-        await safeVisibility(deps, safeDetail, req.externalRef, () =>
-          deps.intakeVisibility?.onFilteredOut?.(visCtx, driven.error.detail),
-        )
-      }
+      const outcome = await handleDriveFailure(deps, safeDetail, req, visCtx, driven.error)
+      if (!outcome.waitingBaselineLock) stats.errors += 1
       continue
     }
 
@@ -476,18 +515,7 @@ export function createDriveScheduler(
         const driven = await deps.runIssue(req.input)
         const visCtx = driveVisibilityContext.get(req)
         if (!driven.ok) {
-          deps.log({
-            ts: deps.now(),
-            event: 'issue_error',
-            ref: req.externalRef,
-            kind: driven.error.kind,
-            detail: safeDetail(driven.error.detail),
-          })
-          if (visCtx !== undefined && driven.error.kind === 'PERMISSION_DENIED') {
-            await safeVisibility(deps, safeDetail, req.externalRef, () =>
-              deps.intakeVisibility?.onFilteredOut?.(visCtx, driven.error.detail),
-            )
-          }
+          await handleDriveFailure(deps, safeDetail, req, visCtx, driven.error)
           return
         }
         if (driven.value.openBlockers !== undefined && driven.value.openBlockers > 0) {
