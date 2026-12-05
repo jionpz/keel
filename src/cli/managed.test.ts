@@ -369,6 +369,11 @@ describe('managed CLI · workflow 接线', () => {
       const list = JSON.parse(String(log.mock.calls.at(-1)?.[0] ?? '[]')) as unknown[]
       expect(list).toHaveLength(1)
       log.mockRestore()
+
+      await expectRejected(
+        ['ticket-resume', randomUUID(), '--adopt-commit', '--reset-worktree'],
+        '不能同时使用',
+      )
     } finally {
       await rm(base, { recursive: true, force: true })
     }

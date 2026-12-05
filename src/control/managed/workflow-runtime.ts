@@ -59,10 +59,12 @@ import {
 } from './spec-supplement-sync.js'
 import { stageGateDigest } from './ticket-protocol.js'
 import {
+  assessTicketResumeWorktree,
   createManagedTicketTaskFromPackage,
   type ManagedTicketWorker,
   tickManagedTicket,
 } from './ticket-runtime.js'
+import { ticketEvent } from './ticket-store.js'
 import {
   commitExists,
   committedRepoConfigDigest,
@@ -72,6 +74,7 @@ import {
   inspectTicketWorktree,
   isAncestor,
   resolveCommit,
+  snapshotAndResetWorktree,
 } from './ticket-workspace.js'
 import {
   attachNodeTicket,
@@ -1405,7 +1408,11 @@ export async function tickManagedWorkflow(
       }
       const context = await buildPlanContext(claim.workflow, routePackage, planPath)
       if (context.total_tokens > 60000)
-        return finish('PAUSED', 'context_budget', 'CONTEXT_BUDGET_EXCEEDED: context budget exceeded')
+        return finish(
+          'PAUSED',
+          'context_budget',
+          'CONTEXT_BUDGET_EXCEEDED: context budget exceeded',
+        )
       const planned = await worker.plan({
         attempt_id: claim.token,
         workflow_id: claim.workflow.id,
@@ -1568,11 +1575,16 @@ export async function retryManagedWorkflow(
             nodeKey === undefined ? '没有可重试的 FAILED 节点' : `节点 ${nodeKey} 不可重试`,
           ),
         )
-      const prepared: Array<{ node: ManagedWorkflowNode; ticket: ManagedTicketTask }> = []
+      const prepared: Array<{
+        node: ManagedWorkflowNode
+        ticket: ManagedTicketTask
+        archiveOnly: boolean
+      }> = []
       let firstBlockedReason: string | null = null
       for (const node of candidates) {
         let blockReason: string | null = null
         let foundTicket: ManagedTicketTask | undefined
+        let archiveOnly = false
         if (node.status !== 'FAILED') {
           blockReason = `节点 ${node.node_key} 当前是 ${node.status}`
         } else if (node.ticket_task_id === null) {
@@ -1586,7 +1598,7 @@ export async function retryManagedWorkflow(
           if (foundTicket === undefined) {
             return err(makeError('NOT_FOUND', `找不到节点 ${node.node_key} 的 ticket task`))
           }
-          const archiveOnly =
+          archiveOnly =
             (workflow.completion_target === 'branch_ready' && foundTicket.status === 'DONE') ||
             (workflow.completion_target === 'pr_ready' && foundTicket.status === 'PR_READY') ||
             (workflow.completion_target === 'merged' && foundTicket.status === 'MERGED')
@@ -1606,14 +1618,31 @@ export async function retryManagedWorkflow(
           continue
         }
         if (foundTicket !== undefined) {
-          prepared.push({ node, ticket: foundTicket })
+          prepared.push({ node, ticket: foundTicket, archiveOnly })
         }
       }
       if (prepared.length === 0) {
         return err(makeError('CONFLICT', firstBlockedReason ?? '没有可重试的 FAILED 节点'))
       }
       const retried: string[] = []
-      for (const { node, ticket } of prepared) {
+      const retryNowIso = new Date().toISOString()
+      for (const { node, ticket, archiveOnly } of prepared) {
+        if (!archiveOnly && ticket.status === 'PAUSED') {
+          const assessment = await assessTicketResumeWorktree(c, ticket)
+          if (assessment.kind === 'adoptable_commit' || assessment.kind === 'drifted') {
+            const cleaned = await snapshotAndResetWorktree(
+              ticket.worktree_path,
+              assessment.expectedInput,
+              ticket.id,
+              retryNowIso,
+            )
+            if (!cleaned.ok) return cleaned
+            await ticketEvent(c, ticket.id, 'ManagedTicketWorktreeCleaned', {
+              ...cleaned.value,
+              reason: 'workflow_retry_reset',
+            })
+          }
+        }
         if (ticket.status === 'PAUSED')
           await c.query(
             `UPDATE managed_ticket_task SET status='READY',last_error=NULL,

@@ -15,6 +15,7 @@ import {
   enqueueManagedTicketWriteback,
   type ManagedPrGovernanceWritebackContext,
 } from '../issue-writeback.js'
+import { blockPendingActionsInTx } from './action-control.js'
 import {
   readTaskAvailableEvidence,
   readTaskBudgetUsage,
@@ -35,7 +36,6 @@ import {
   validateProjectDecision,
   validateTianwenProposal,
 } from './decision-protocol.js'
-import { blockPendingActionsInTx } from './ticket-control.js'
 import { ticketEvent } from './ticket-store.js'
 
 const TIANWEN_ACTOR_ID = 'tianwen-service'

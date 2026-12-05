@@ -25,7 +25,7 @@ import { answerCheckReobservation, requestCheckReobservation } from './check-rec
 import { listCheckEvidence } from './check-store.js'
 import { answerManagedTicketDecision, recordDelegationPolicy } from './decision-store.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from './route-test-utils.js'
-import { cancelManagedTicket, pauseManagedTicket } from './ticket-control.js'
+import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import { type ManagedTicketWorker, tickManagedTicket } from './ticket-runtime.js'
 import { claimManagedTicketTask, withManagedTicketClaim } from './ticket-store.js'
 import { waitForTicketLockWaiter } from './ticket-test-utils.js'
@@ -2344,9 +2344,10 @@ describe('managed ingress remote mirror baseline', () => {
     })
     // 启用 repo writeback，验证回写携带完整 detail
     await asOwner(async (c) => {
-      await c.query(`UPDATE repo SET issue_writeback='comment', remote_url='https://github.com/acme/repo.git' WHERE id=$1`, [
-        seeded.repoId,
-      ])
+      await c.query(
+        `UPDATE repo SET issue_writeback='comment', remote_url='https://github.com/acme/repo.git' WHERE id=$1`,
+        [seeded.repoId],
+      )
     })
 
     const worker: ManagedWorkflowWorker = {
@@ -2358,7 +2359,10 @@ describe('managed ingress remote mirror baseline', () => {
       }),
     }
     const materialize = await tickManagedWorkflow(worker, seeded.workflowId)
-    expect(materialize).toMatchObject({ ok: true, value: { status: 'READY', action: 'materialized' } })
+    expect(materialize).toMatchObject({
+      ok: true,
+      value: { status: 'READY', action: 'materialized' },
+    })
 
     const failedTick = await tickManagedWorkflow(worker, seeded.workflowId)
     expect(failedTick).toMatchObject({
@@ -2381,5 +2385,86 @@ describe('managed ingress remote mirror baseline', () => {
     expect(deliveries.rows[0]?.event_name).toBe('paused')
     expect(deliveries.rows[0]?.body).toContain('CONFIG_INVALID')
     expect(deliveries.rows[0]?.body).toContain('KEEL_MODEL_PROFILES_FILE 缺少 claude 路由表')
+  })
+
+  it('ticket-resume --adopt-commit 推进到 verify 后可完整走完并归档，workflow-retry 自动备份并重置漂移 worktree', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+    })
+    await tickManagedWorkflow(happyWorker(), seeded.workflowId)
+    const node = await nodeRow(seeded.workflowId, 'ticket-1')
+    const task = await asRole('keel_control', (c) =>
+      c.query<{ worktree_path: string; baseline_commit: string }>(
+        'SELECT worktree_path, baseline_commit FROM managed_ticket_task WHERE id=$1',
+        [node.ticket_task_id],
+      ),
+    )
+    const wt = task.rows[0]?.worktree_path
+    if (wt === undefined) throw new Error('missing ticket task row')
+
+    // 在 worktree 提交合规成品后暂停，再用 --adopt-commit 接续完成至 archive DONE
+    const finished = await commitFile(wt, 'src/adopted.ts', 'export const adopted = true\n')
+    await pauseManagedTicket(
+      node.ticket_task_id,
+      'simulate pause after commit',
+      new Date().toISOString(),
+    )
+    const adopted = await resumeManagedTicket(node.ticket_task_id, new Date().toISOString(), {
+      mode: 'adopt-commit',
+    })
+    expect(adopted).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify', adoptedCommit: finished },
+    })
+
+    const ticks = await tickUntil(
+      seeded.workflowId,
+      happyWorker(),
+      (res) => res.status === 'DONE',
+      15,
+    )
+    expect(ticks.at(-1)?.status).toBe('DONE')
+
+    // 再测 workflow-retry 对非自动恢复的越界/漂移失败节点自动备份 + reset
+    const driftWf = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+    })
+    const outOfScopeWorker = workerWith(async (input) => {
+      if (input.stage === 'execute') {
+        const commit = await commitFile(input.workspace_path, 'outside.txt', 'drift\n')
+        return success('execute', { commit, worktree_head: commit })
+      }
+      return success(input.stage)
+    })
+    await tickUntil(driftWf.workflowId, outOfScopeWorker, (res) => res.status === 'PAUSED', 10)
+    const driftNode = await nodeRow(driftWf.workflowId, 'ticket-1')
+    const driftTask = await asRole('keel_control', (c) =>
+      c.query<{ worktree_path: string; baseline_commit: string }>(
+        'SELECT worktree_path, baseline_commit FROM managed_ticket_task WHERE id=$1',
+        [driftNode.ticket_task_id],
+      ),
+    )
+    const driftRow = driftTask.rows[0]
+    if (driftRow === undefined) throw new Error('missing drift task row')
+    expect(await head(driftRow.worktree_path)).not.toBe(driftRow.baseline_commit)
+
+    const retried = await retryManagedWorkflow(driftWf.workflowId)
+    expect(retried).toMatchObject({
+      ok: true,
+      value: { status: 'READY', retriedNodes: ['ticket-1'] },
+    })
+    expect(await head(driftRow.worktree_path)).toBe(driftRow.baseline_commit)
+
+    const cleanedEvents = await asRole('keel_control', (c) =>
+      c.query<{ payload: Record<string, unknown> }>(
+        `SELECT payload FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedTicketWorktreeCleaned'`,
+        [driftNode.ticket_task_id],
+      ),
+    )
+    expect(cleanedEvents.rows).toHaveLength(1)
+    expect(cleanedEvents.rows[0]?.payload).toMatchObject({
+      reason: 'workflow_retry_reset',
+    })
+    expect(String(cleanedEvents.rows[0]?.payload.backupRef)).toMatch(/^refs\/keel\/backups\//)
   })
 })

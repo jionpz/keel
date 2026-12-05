@@ -4060,4 +4060,127 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     )
     expect(String(failedEvents.rows[0]?.payload.detail)).not.toContain('secret')
   })
+
+  it('execute 租约过期（owner lease expired）后保留的 scope 内成品 commit 可自动续跑而非 WORKTREE_DRIFT', async () => {
+    const { taskId, repoId, root } = await seed({ files: { 'src/app.ts': 'export const v = 1\n' } })
+    await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#279', ['src'])
+
+    // 模拟 attempt 1 已运行且 agent 提交了成品 commit，但在结算前进程被 SIGKILL 导致租约过期
+    const committed = await commitFile(root, 'src/app.ts', 'export const v = 2\n')
+    const claim = await claimManagedTicketTask(new Date().toISOString(), taskId, 60)
+    expect(claim).not.toBeNull()
+    if (claim === null) return
+    const stageId = randomUUID()
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO managed_ticket_stage(
+           id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,input_digest,gate_digest
+         ) VALUES($1,$2,'execute',1,'RUNNING',$3,$4,$4,$5,$6)`,
+        [
+          stageId,
+          taskId,
+          claim.task.package_digest,
+          claim.task.baseline_commit,
+          'a'.repeat(64),
+          'b'.repeat(64),
+        ],
+      )
+      await c.query(
+        `UPDATE managed_ticket_task SET lease_until = now() - interval '10 seconds' WHERE id=$1`,
+        [taskId],
+      )
+    })
+
+    let receivedRecovery = false
+    const recoverWorker = workerWith(async (input) => {
+      receivedRecovery = input.context.sections.some((entry) => entry.id === 'timeout_recovery')
+      return success('execute', { commit: committed, worktree_head: committed })
+    })
+    const res = await tickManagedTicket(recoverWorker, taskId)
+    expect(res).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+    expect(receivedRecovery).toBe(true)
+
+    const task = await getManagedTicket(taskId)
+    expect(task.ok && task.value.current_stage).toBe('verify')
+  })
+
+  it('ticket-resume 默认拒绝漂移并给出指引，--adopt-commit 校验成品直接推进 verify，--reset-worktree 备份重置', async () => {
+    const { taskId, repoId, root } = await seed({ files: { 'src/app.ts': 'export const v = 1\n' } })
+    await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#279', ['src'])
+
+    // 1. 人为制造 PAUSED + execute 成品 commit（模拟非 RUN_TIMEOUT/非 lease-expired 下的成品遗留）
+    const finishedCommit = await commitFile(root, 'src/feature.ts', 'export const ok = true\n')
+    await pauseManagedTicket(taskId, 'sim pause after commit', new Date().toISOString())
+
+    // 默认无参 resume 必须拒绝，不制造死循环
+    const defaultResume = await resumeManagedTicket(taskId, new Date().toISOString())
+    expect(defaultResume.ok).toBe(false)
+    if (!defaultResume.ok) {
+      expect(defaultResume.error.kind).toBe('CONFLICT')
+      expect(defaultResume.error.detail).toContain('--adopt-commit')
+      expect(defaultResume.error.detail).toContain('--reset-worktree')
+    }
+
+    // 2. --adopt-commit 校验通过并写入 execute stage + workflow 证据，直接进 verify
+    const adopted = await resumeManagedTicket(taskId, new Date().toISOString(), {
+      mode: 'adopt-commit',
+    })
+    expect(adopted).toMatchObject({
+      ok: true,
+      value: {
+        status: 'READY',
+        stage: 'verify',
+        adoptedCommit: finishedCommit,
+      },
+    })
+    const afterAdopt = await getManagedTicket(taskId)
+    expect(afterAdopt.ok && afterAdopt.value.current_stage).toBe('verify')
+    const stages = await listManagedTicketStages(taskId)
+    expect(stages.at(-1)).toMatchObject({
+      stage: 'execute',
+      status: 'SUCCEEDED',
+      output_commit: finishedCommit,
+    })
+
+    // 继续走完 verify → review → land
+    const runner = happyWorker(root)
+    expect(await tickManagedTicket(runner, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify' },
+    })
+    expect(await tickManagedTicket(runner, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'review' },
+    })
+    expect(await tickManagedTicket(runner, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_GATEWAY', stage: 'land' },
+    })
+
+    // 3. 另建一个含越界脏 WIP 的 task，验证 --adopt-commit 拒绝且 --reset-worktree 备份重置
+    const second = await seed({ files: { 'src/app.ts': 'export const v = 1\n' } })
+    const secondBaseline = await head(second.root)
+    await bindWorkflowIssue(second.repoId, second.taskId, 'jionpz/keel#284', ['src'])
+    await commitFile(second.root, 'outside.txt', 'out of scope\n')
+    await writeFile(join(second.root, 'wip.txt'), 'dirty wip\n')
+    await pauseManagedTicket(second.taskId, 'dirty wip pause', new Date().toISOString())
+
+    const badAdopt = await resumeManagedTicket(second.taskId, new Date().toISOString(), {
+      mode: 'adopt-commit',
+    })
+    expect(badAdopt.ok).toBe(false)
+
+    const reset = await resumeManagedTicket(second.taskId, new Date().toISOString(), {
+      mode: 'reset-worktree',
+    })
+    expect(reset.ok).toBe(true)
+    if (!reset.ok) return
+    const backupRef = reset.value.worktreeBackupRef
+    expect(backupRef).toMatch(/^refs\/keel\/backups\//)
+    expect(await head(second.root)).toBe(secondBaseline)
+    expect(await git(second.root, 'status', '--porcelain')).toBe('')
+    if (backupRef !== undefined) {
+      expect(await git(second.root, 'ls-tree', '-r', '--name-only', backupRef)).toContain('wip.txt')
+    }
+  })
 })

@@ -1,103 +1,32 @@
-import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import type { ManagedTicketStageName, ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
+import { blockPendingActionsInTx, type ManagedActionControlBoundary } from './action-control.js'
 import { ticketHasBoundCheckTarget } from './check-store.js'
+import { adoptManagedTicketCommitInTx, assessTicketResumeWorktree } from './ticket-runtime.js'
 import { ticketEvent } from './ticket-store.js'
+import { snapshotAndResetWorktree } from './ticket-workspace.js'
 
-export interface ManagedActionControlBoundary {
-  readonly blockedOutboxIds: readonly string[]
-  readonly executingOutboxIds: readonly string[]
-}
+export { blockPendingActionsInTx, type ManagedActionControlBoundary }
 
 export interface ManagedTicketControlResult extends ManagedActionControlBoundary {
   readonly taskId: string
   readonly status: 'PAUSED' | 'READY' | 'CANCELLED'
   readonly controlGeneration: number
+  readonly stage?: ManagedTicketStageName
+  readonly adoptedCommit?: string
+  readonly worktreeBackupRef?: string
+}
+
+export type ResumeManagedTicketMode = 'default' | 'adopt-commit' | 'reset-worktree'
+
+export interface ResumeManagedTicketOptions {
+  readonly mode?: ResumeManagedTicketMode
 }
 
 function timestamp(value: string): number | null {
   const parsed = Date.parse(value)
   return Number.isFinite(parsed) ? parsed : null
-}
-
-/**
- * 控制面覆盖先锁 outbox，再锁 task，和 gateway 的 outbox -> permit/task 顺序一致。
- * 持锁后先按需要复核 task.status，再决定是否阻塞动作；尚未开始的动作变 BLOCKED；
- * 已经 EXECUTING 的只记录外部边界，不谎报撤销。
- */
-export async function blockPendingActionsInTx(
-  c: PoolClient,
-  taskId: string,
-  reason: string,
-  now: string,
-  opts?: {
-    readonly rejectStatuses?: readonly string[]
-    readonly skipStatuses?: readonly string[]
-  },
-): Promise<ManagedActionControlBoundary> {
-  const rows = await c.query<{
-    id: string
-    status: string
-    permit_id: string | null
-  }>(
-    `SELECT o.id,o.status,o.permit_id
-     FROM managed_action_outbox o
-     JOIN managed_action_intent i ON i.id=o.action_intent_id
-     WHERE i.task_id=$1 AND o.status IN ('PENDING','LEASED','EXECUTING')
-     ORDER BY o.id
-     FOR UPDATE OF o`,
-    [taskId],
-  )
-  const task = await c.query<{ id: string; status: string }>(
-    'SELECT id,status FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
-    [taskId],
-  )
-  const lockedTask = task.rows[0]
-  if (lockedTask === undefined) throw makeError('NOT_FOUND', '找不到 managed ticket task')
-  if (opts?.rejectStatuses?.includes(lockedTask.status)) {
-    throw makeError('CONFLICT', `ticket task 当前是 ${lockedTask.status}，不能人工控制`)
-  }
-  if (opts?.skipStatuses?.includes(lockedTask.status)) {
-    return { blockedOutboxIds: [], executingOutboxIds: [] }
-  }
-  const blockedOutboxIds: string[] = []
-  const executingOutboxIds: string[] = []
-  for (const row of rows.rows) {
-    if (row.status === 'PENDING' || row.status === 'LEASED') {
-      const updated = await c.query(
-        `UPDATE managed_action_outbox
-         SET status='BLOCKED',last_error=$2,lease_token=NULL,lease_until=NULL,updated_at=$1
-         WHERE id=$3 AND status IN ('PENDING','LEASED')`,
-        [now, `CONTROL_OVERRIDE: ${reason}`, row.id],
-      )
-      if (updated.rowCount === 1) blockedOutboxIds.push(row.id)
-    } else {
-      executingOutboxIds.push(row.id)
-    }
-  }
-  await c.query(
-    `UPDATE managed_execution_permit p
-     SET status='REVOKED'
-     FROM managed_action_intent i
-     WHERE p.action_intent_id=i.id
-       AND i.task_id=$1
-       AND p.status='VALID'`,
-    [taskId],
-  )
-  if (blockedOutboxIds.length > 0) {
-    await ticketEvent(c, taskId, 'ManagedActionBlockedByControl', {
-      reason,
-      outboxIds: blockedOutboxIds,
-    })
-  }
-  if (executingOutboxIds.length > 0) {
-    await ticketEvent(c, taskId, 'ManagedActionControlBoundary', {
-      reason,
-      outboxIds: executingOutboxIds,
-      boundary: 'external action already started; check remote state before retry or compensation',
-    })
-  }
-  return { blockedOutboxIds, executingOutboxIds }
 }
 
 async function controlTicket(
@@ -195,13 +124,15 @@ export async function cancelManagedTicket(
 export async function resumeManagedTicket(
   taskId: string,
   now: string,
+  options: ResumeManagedTicketOptions = {},
 ): Promise<Result<ManagedTicketControlResult>> {
   if (timestamp(now) === null) return err(makeError('SCHEMA_VIOLATION', '恢复时间不是合法时间'))
+  const mode = options.mode ?? 'default'
   return asRole('keel_control', async (c) => {
-    const task = await c.query<{
-      status: string
-      control_generation: string | number
-    }>(`SELECT status,control_generation FROM managed_ticket_task WHERE id=$1 FOR UPDATE`, [taskId])
+    const task = await c.query<ManagedTicketTask>(
+      `SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE`,
+      [taskId],
+    )
     const row = task.rows[0]
     if (row === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
     if (row.status !== 'PAUSED')
@@ -213,7 +144,101 @@ export async function resumeManagedTicket(
           `ticket 已绑定 PR，请用 action-checks --task ${taskId} 查找 target，再用 action-check-reconcile 只读对账`,
         ),
       )
+
     const generation = Number(row.control_generation) + 1
+
+    if (mode === 'adopt-commit') {
+      const adopted = await adoptManagedTicketCommitInTx(c, row, now)
+      if (!adopted.ok) return adopted
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='READY',current_stage='verify',attempts=GREATEST(attempts,$4),
+             control_generation=$2,lease_token=NULL,lease_until=NULL,
+             last_error=NULL,updated_at=$1
+         WHERE id=$3`,
+        [now, generation, taskId, adopted.value.attempt],
+      )
+      await ticketEvent(c, taskId, 'ManagedTicketResumed', {
+        controlGeneration: generation,
+        mode,
+        adoptedCommit: adopted.value.commit,
+        nextStage: 'verify',
+      })
+      return ok({
+        taskId,
+        status: 'READY',
+        stage: 'verify',
+        adoptedCommit: adopted.value.commit,
+        controlGeneration: generation,
+        blockedOutboxIds: [],
+        executingOutboxIds: [],
+      })
+    }
+
+    const assessment = await assessTicketResumeWorktree(c, row)
+    if (mode === 'reset-worktree') {
+      if (assessment.kind === 'missing_worktree') {
+        return err(makeError('WORKSPACE_ERROR', assessment.detail))
+      }
+      let worktreeBackupRef: string | undefined
+      if (assessment.kind !== 'clean') {
+        const cleaned = await snapshotAndResetWorktree(
+          row.worktree_path,
+          assessment.expectedInput,
+          taskId,
+          now,
+        )
+        if (!cleaned.ok) return cleaned
+        worktreeBackupRef = cleaned.value.backupRef
+        await ticketEvent(c, taskId, 'ManagedTicketWorktreeCleaned', {
+          ...cleaned.value,
+          reason: 'ticket_resume_reset',
+        })
+      }
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='READY',control_generation=$2,lease_token=NULL,lease_until=NULL,
+             last_error=NULL,updated_at=$1
+         WHERE id=$3`,
+        [now, generation, taskId],
+      )
+      await ticketEvent(c, taskId, 'ManagedTicketResumed', {
+        controlGeneration: generation,
+        mode,
+        ...(worktreeBackupRef === undefined ? {} : { worktreeBackupRef }),
+      })
+      return ok({
+        taskId,
+        status: 'READY',
+        stage: row.current_stage,
+        ...(worktreeBackupRef === undefined ? {} : { worktreeBackupRef }),
+        controlGeneration: generation,
+        blockedOutboxIds: [],
+        executingOutboxIds: [],
+      })
+    }
+
+    if (assessment.kind === 'adoptable_commit') {
+      return err(
+        makeError(
+          'CONFLICT',
+          `检测到 execute 阶段已提交成品 ${assessment.head} 领先于绑定输入 ${assessment.expectedInput}；` +
+            `请使用 \`keel managed ticket-resume ${taskId} --adopt-commit\` 校验并直接进入 verify，` +
+            `或使用 \`keel managed ticket-resume ${taskId} --reset-worktree\` 备份至 refs/keel/backups/ 后重置`,
+        ),
+      )
+    }
+    if (assessment.kind === 'drifted') {
+      return err(
+        makeError(
+          'CONFLICT',
+          `worktree 存在${assessment.clean ? '' : '未提交改动或'}漂移` +
+            `（HEAD=${assessment.head}，绑定输入=${assessment.expectedInput}）；` +
+            `直接恢复会被认领校验再次暂停，请使用 \`keel managed ticket-resume ${taskId} --reset-worktree\` 自动备份现场并重置后恢复`,
+        ),
+      )
+    }
+
     await c.query(
       `UPDATE managed_ticket_task
        SET status='READY',control_generation=$2,lease_token=NULL,lease_until=NULL,
@@ -223,10 +248,12 @@ export async function resumeManagedTicket(
     )
     await ticketEvent(c, taskId, 'ManagedTicketResumed', {
       controlGeneration: generation,
+      mode,
     })
     return ok({
       taskId,
       status: 'READY',
+      stage: row.current_stage,
       controlGeneration: generation,
       blockedOutboxIds: [],
       executingOutboxIds: [],
