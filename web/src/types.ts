@@ -282,7 +282,11 @@ export interface RepoQueueStatusResponse {
   readonly ok?: boolean
   readonly counts: {
     readonly running: number
+    readonly ready?: number
+    readonly paused?: number
+    readonly waiting_external?: number
     readonly waiting_human: number
+    readonly active_workflows?: number
     readonly queued_capacity: number
     readonly blocked_dependency: number
     readonly filtered_out: number

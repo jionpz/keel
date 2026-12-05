@@ -81,12 +81,19 @@ export interface RepoQueueStatus {
   readonly repo: QueueStatusRepoSummary
   readonly counts: {
     readonly running: number
+    readonly ready: number
+    readonly paused: number
+    readonly waiting_external: number
     readonly waiting_human: number
+    readonly active_workflows: number
     readonly queued_capacity: number
     readonly blocked_dependency: number
     readonly filtered_out: number
   }
   readonly running: readonly ActiveQueueItem[]
+  readonly ready: readonly ActiveQueueItem[]
+  readonly paused: readonly ActiveQueueItem[]
+  readonly waiting_external: readonly ActiveQueueItem[]
   readonly waiting_human: readonly ActiveQueueItem[]
   readonly queued_capacity: readonly IntakeVisibilityItem[]
   readonly blocked_dependency: readonly IntakeVisibilityItem[]
@@ -580,6 +587,9 @@ export async function queryRepoQueueStatusWithQuery(
   )
 
   const running: ActiveQueueItem[] = []
+  const ready: ActiveQueueItem[] = []
+  const paused: ActiveQueueItem[] = []
+  const waitingExternal: ActiveQueueItem[] = []
   const waitingHuman: ActiveQueueItem[] = []
 
   for (const row of managedRows) {
@@ -595,8 +605,14 @@ export async function queryRepoQueueStatusWithQuery(
     }
     if (isWaitingHuman) {
       waitingHuman.push(item)
-    } else {
+    } else if (status === 'RUNNING' || status === 'ROUTING') {
       running.push(item)
+    } else if (status === 'READY') {
+      ready.push(item)
+    } else if (status === 'PAUSED') {
+      paused.push(item)
+    } else {
+      waitingExternal.push(item)
     }
   }
 
@@ -623,16 +639,26 @@ export async function queryRepoQueueStatusWithQuery(
     else if (status === 'filtered_out') filteredOut.push(item)
   }
 
+  const activeWorkflows =
+    running.length + ready.length + paused.length + waitingExternal.length + waitingHuman.length
+
   return {
     repo,
     counts: {
       running: running.length,
+      ready: ready.length,
+      paused: paused.length,
+      waiting_external: waitingExternal.length,
       waiting_human: waitingHuman.length,
+      active_workflows: activeWorkflows,
       queued_capacity: queuedCapacity.length,
       blocked_dependency: blockedDependency.length,
       filtered_out: filteredOut.length,
     },
     running,
+    ready,
+    paused,
+    waiting_external: waitingExternal,
     waiting_human: waitingHuman,
     queued_capacity: queuedCapacity,
     blocked_dependency: blockedDependency,

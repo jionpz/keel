@@ -62,29 +62,31 @@ function formatIntakeLine(item: IntakeVisibilityItem): string {
   return `  #${item.issue_number} ${item.issue_title} [${item.reason}]`
 }
 
+function printActiveItems(
+  heading: string,
+  items: readonly RepoQueueStatus['running'][number][],
+): void {
+  if (items.length === 0) return
+  console.log(`${heading}:`)
+  for (const item of items) {
+    console.log(
+      `  [${item.engine}] ${item.id} ${item.status} ${item.external_ref ?? '(no-ref)'} ${item.title}`,
+    )
+  }
+}
+
 function printRepoQueueStatus(queue: RepoQueueStatus): void {
   console.log(
     `repo ${queue.repo.id}: ${queue.repo.remote_url} [${queue.repo.ingress_engine}] label=${queue.repo.issue_label} dep_check=${queue.repo.issue_dependency_check}`,
   )
   console.log(
-    `  counts: running=${queue.counts.running} waiting_human=${queue.counts.waiting_human} queued_capacity=${queue.counts.queued_capacity} blocked_dependency=${queue.counts.blocked_dependency} filtered_out=${queue.counts.filtered_out}`,
+    `  counts: running=${queue.counts.running} ready=${queue.counts.ready} paused=${queue.counts.paused} waiting_external=${queue.counts.waiting_external} waiting_human=${queue.counts.waiting_human} queued_capacity=${queue.counts.queued_capacity} blocked_dependency=${queue.counts.blocked_dependency} filtered_out=${queue.counts.filtered_out}`,
   )
-  if (queue.running.length > 0) {
-    console.log('running:')
-    for (const item of queue.running) {
-      console.log(
-        `  [${item.engine}] ${item.id} ${item.status} ${item.external_ref ?? '(no-ref)'} ${item.title}`,
-      )
-    }
-  }
-  if (queue.waiting_human.length > 0) {
-    console.log('waiting_human:')
-    for (const item of queue.waiting_human) {
-      console.log(
-        `  [${item.engine}] ${item.id} ${item.status} ${item.external_ref ?? '(no-ref)'} ${item.title}`,
-      )
-    }
-  }
+  printActiveItems('running', queue.running)
+  printActiveItems('ready', queue.ready)
+  printActiveItems('paused', queue.paused)
+  printActiveItems('waiting_external', queue.waiting_external)
+  printActiveItems('waiting_human', queue.waiting_human)
   if (queue.queued_capacity.length > 0) {
     console.log('queued_capacity:')
     for (const item of queue.queued_capacity) console.log(formatIntakeLine(item))

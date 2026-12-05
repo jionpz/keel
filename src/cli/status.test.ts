@@ -51,19 +51,32 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
     try {
       await statusMain(['--repo', repoId])
       expect(lines.join('\n')).toContain(
-        'counts: running=1 waiting_human=0 queued_capacity=0 blocked_dependency=1',
+        'counts: running=0 ready=1 paused=0 waiting_external=0 waiting_human=0 queued_capacity=0 blocked_dependency=1',
       )
+      expect(lines.join('\n')).toContain('ready:')
       expect(lines.join('\n')).toContain('#11 blocked issue [等待前置关闭 blockers=#9]')
 
       lines.length = 0
       await statusMain(['--repo', 'https://github.com/acme/status-demo.git', '--json'])
       const parsed = JSON.parse(lines.join('\n')) as {
         repo: { id: string; ingress_engine: string }
-        counts: { running: number; blocked_dependency: number }
+        counts: {
+          running: number
+          ready: number
+          paused: number
+          waiting_external: number
+          blocked_dependency: number
+        }
       }
       expect(parsed.repo.id).toBe(repoId)
       expect(parsed.repo.ingress_engine).toBe('managed')
-      expect(parsed.counts).toMatchObject({ running: 1, blocked_dependency: 1 })
+      expect(parsed.counts).toMatchObject({
+        running: 0,
+        ready: 1,
+        paused: 0,
+        waiting_external: 0,
+        blocked_dependency: 1,
+      })
     } finally {
       spy.mockRestore()
     }
@@ -156,6 +169,101 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
       await statusMain(['--json'], { detectOriginUrl: () => null })
       const empty = JSON.parse(lines.join('\n')) as { repos: unknown[] }
       expect(empty).toEqual({ repos: [] })
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('区分 PAUSED、READY、WAITING_GATEWAY、RUNNING 与 WAITING_HUMAN，不重复计入 running', async () => {
+    const repoId = randomUUID()
+    const pkgDigest = 'd'.repeat(64)
+    const now = '2026-12-04T00:00:00Z'
+
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label)
+         VALUES ($1, 'github', 'https://github.com/acme/status-mix.git', 'main', 'managed', 'keel')`,
+        [repoId],
+      )
+      await c.query(
+        `INSERT INTO managed_package (digest, body)
+         VALUES ($1, '{}'::jsonb)`,
+        [pkgDigest],
+      )
+      const insertWf = (status: string, issueNum: number) =>
+        c.query(
+          `INSERT INTO managed_workflow
+             (id, repo_id, package_digest, repo_config_digest, baseline_commit, worktree_root,
+              request, scope_paths, external_issue, completion_target, status, current_graph_version,
+              created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, '/tmp/wf', $6, '["*"]'::jsonb, $7,
+                   'pr_ready', $8, 0, $9, $9)`,
+          [
+            randomUUID(),
+            repoId,
+            pkgDigest,
+            'e'.repeat(64),
+            'f'.repeat(40),
+            `wf ${status}`,
+            `acme/status-mix#${issueNum}`,
+            status,
+            now,
+          ],
+        )
+      await insertWf('PAUSED', 1)
+    })
+
+    const lines: string[] = []
+    const spy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(' '))
+    })
+    try {
+      await statusMain(['--repo', repoId])
+      expect(lines.join('\n')).toContain(
+        'counts: running=0 ready=0 paused=1 waiting_external=0 waiting_human=0',
+      )
+      expect(lines.join('\n')).toContain('paused:')
+
+      await asOwner(async (c) => {
+        const insertWf = (status: string, issueNum: number) =>
+          c.query(
+            `INSERT INTO managed_workflow
+               (id, repo_id, package_digest, repo_config_digest, baseline_commit, worktree_root,
+                request, scope_paths, external_issue, completion_target, status, current_graph_version,
+                created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, '/tmp/wf', $6, '["*"]'::jsonb, $7,
+                     'pr_ready', $8, 0, $9, $9)`,
+            [
+              randomUUID(),
+              repoId,
+              pkgDigest,
+              'e'.repeat(64),
+              'f'.repeat(40),
+              `wf ${status}`,
+              `acme/status-mix#${issueNum}`,
+              status,
+              now,
+            ],
+          )
+        await insertWf('WAITING_GATEWAY', 2)
+        await insertWf('READY', 3)
+        await insertWf('RUNNING', 4)
+        await insertWf('WAITING_HUMAN', 5)
+      })
+
+      lines.length = 0
+      await statusMain(['--repo', repoId, '--json'])
+      const parsed = JSON.parse(lines.join('\n')) as {
+        counts: Record<string, number>
+      }
+      expect(parsed.counts).toMatchObject({
+        running: 1,
+        ready: 1,
+        paused: 1,
+        waiting_external: 1,
+        waiting_human: 1,
+        active_workflows: 5,
+      })
     } finally {
       spy.mockRestore()
     }
