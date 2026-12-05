@@ -17,6 +17,7 @@ import {
   intakeStatusMarker,
   pruneClosedOrUnlabeledIntakeStatuses,
   queryRepoQueueStatus,
+  queryRepoQueueStatusWithQuery,
   syncIssueIntakeVisibility,
 } from './intake-visibility.js'
 import { handleAutomationApiRequest } from './managed/automation-api.js'
@@ -623,5 +624,70 @@ describe('R5（#248）· Issue 排队/阻塞可见性与原地同步', () => {
     } finally {
       await autoNet.close()
     }
+  })
+
+  it('queryRepoQueueStatusWithQuery 按状态区分 running/ready/paused/waiting_external/waiting_human 且仅计一次', async () => {
+    const repoRow = {
+      id: '11111111-1111-4111-8111-111111111111',
+      provider: 'github',
+      remote_url: 'https://github.com/acme/queue-test.git',
+      default_branch: 'main',
+      ingress_engine: 'managed',
+      issue_label: 'keel',
+      issue_dependency_check: 'on',
+    }
+    const baseRow = (
+      id: string,
+      status: string,
+      hasWaitingHuman: boolean,
+    ): Record<string, unknown> => ({
+      id,
+      status,
+      external_issue: `acme/queue-test#${id}`,
+      request: `request ${id}`,
+      updated_at: NOW,
+      has_waiting_human: hasWaitingHuman,
+    })
+
+    const onlyPaused = await queryRepoQueueStatusWithQuery(async (sql) => {
+      if (sql.includes('FROM repo ')) return [repoRow]
+      if (sql.includes('FROM managed_workflow ')) return [baseRow('wf-p', 'PAUSED', false)]
+      return []
+    }, repoRow.id)
+    expect(onlyPaused?.counts).toMatchObject({
+      running: 0,
+      ready: 0,
+      paused: 1,
+      waiting_external: 0,
+      waiting_human: 0,
+      active_workflows: 1,
+    })
+
+    const mixed = await queryRepoQueueStatusWithQuery(async (sql) => {
+      if (sql.includes('FROM repo ')) return [repoRow]
+      if (sql.includes('FROM managed_workflow ')) {
+        return [
+          baseRow('wf-paused', 'PAUSED', false),
+          baseRow('wf-gw', 'WAITING_GATEWAY', false),
+          baseRow('wf-ready', 'READY', false),
+          baseRow('wf-run', 'RUNNING', false),
+          baseRow('wf-escalated', 'RUNNING', true),
+        ]
+      }
+      return []
+    }, repoRow.id)
+    expect(mixed?.counts).toMatchObject({
+      running: 1,
+      ready: 1,
+      paused: 1,
+      waiting_external: 1,
+      waiting_human: 1,
+      active_workflows: 5,
+    })
+    expect(mixed?.waiting_human.map((item) => item.id)).toEqual(['wf-escalated'])
+    expect(mixed?.running.map((item) => item.id)).toEqual(['wf-run'])
+    expect(mixed?.ready.map((item) => item.id)).toEqual(['wf-ready'])
+    expect(mixed?.paused.map((item) => item.id)).toEqual(['wf-paused'])
+    expect(mixed?.waiting_external.map((item) => item.id)).toEqual(['wf-gw'])
   })
 })

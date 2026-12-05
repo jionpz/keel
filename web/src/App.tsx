@@ -125,11 +125,21 @@ function normalizeQueueStatusResponse(raw: unknown): RepoQueueStatusResponse | n
     rec.counts && typeof rec.counts === 'object' ? (rec.counts as Record<string, unknown>) : {}
   const numOr = (val: unknown, fallback: number) =>
     typeof val === 'number' && Number.isFinite(val) ? val : fallback
+  const optNum = (val: unknown) =>
+    typeof val === 'number' && Number.isFinite(val) ? val : undefined
+  const readyCount = optNum(rawCounts.ready)
+  const pausedCount = optNum(rawCounts.paused)
+  const waitingExternalCount = optNum(rawCounts.waiting_external)
+  const activeWorkflowsCount = optNum(rawCounts.active_workflows)
   return {
     ...(typeof rec.ok === 'boolean' ? { ok: rec.ok } : {}),
     counts: {
       running: numOr(rawCounts.running, 0),
+      ...(readyCount !== undefined ? { ready: readyCount } : {}),
+      ...(pausedCount !== undefined ? { paused: pausedCount } : {}),
+      ...(waitingExternalCount !== undefined ? { waiting_external: waitingExternalCount } : {}),
       waiting_human: numOr(rawCounts.waiting_human, 0),
+      ...(activeWorkflowsCount !== undefined ? { active_workflows: activeWorkflowsCount } : {}),
       queued_capacity: numOr(rawCounts.queued_capacity, queued.length),
       blocked_dependency: numOr(rawCounts.blocked_dependency, blocked.length),
       filtered_out: numOr(rawCounts.filtered_out, filtered.length),
