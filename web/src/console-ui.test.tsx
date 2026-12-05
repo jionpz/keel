@@ -590,7 +590,7 @@ describe('Ticket 视图模型映射', () => {
     )
     expect(receipts.filter((receipt) => receipt.stage === 'review').at(-1)?.facts).toContainEqual({
       label: '评审',
-      value: '2 条 open finding',
+      value: '2 条待处理意见',
     })
     const failedLand = receipts.find((receipt) => receipt.stage === 'land')
     expect(failedLand?.claim).toBe(`${'长'.repeat(157)}…`)
@@ -694,7 +694,129 @@ describe('状态三段式与终态语义', () => {
     expect(vm.inspector.currentActionText).toBe('已取消：旧图保留')
     expect(vm.inspector.currentActionText).not.toContain('CANCELLED:')
     expect(vm.steps.some((step) => step.status === 'active')).toBe(false)
-    expect(vm.steps.find((step) => step.key === 'tickets')?.status).toBe('failed')
+    expect(vm.modeLabel).toBe('计划 v1')
+    expect(vm.steps.map((s) => `${s.label}:${s.status}`)).toEqual([
+      '计划:done',
+      '开发:failed',
+      '验证:pending',
+      '评审:pending',
+      '交付:pending',
+    ])
+  })
+
+  it('workflow 在工作台内统一使用 5 步进度条且准确区分 ROUTING / READY / PAUSED / FAILED', () => {
+    const routingVm = buildWorkflowFallbackViewModel({
+      projection: 'jstack-managed-v1',
+      workflow: {
+        id: 'wf-routing',
+        repo: 'https://github.com/jionpz/keel.git',
+        status: 'ROUTING',
+        request: '拆解需求',
+        current_graph_version: 0,
+      },
+      graph: null,
+      nodes: [],
+      evidence: [],
+    })
+    expect(routingVm.steps.map((s) => `${s.label}:${s.status}`)).toEqual([
+      '计划:active',
+      '开发:pending',
+      '验证:pending',
+      '评审:pending',
+      '交付:pending',
+    ])
+    expect(routingVm.modeLabel).toBeNull()
+    expect(routingVm.phaseLabel).toBe('当前阶段：计划')
+    expect(routingVm.inspector.headerTitle).toBe('进展与下一步')
+    expect(routingVm.inspector.nextStep.kind).toBe('running')
+    expect(routingVm.inspector.nextStep.title).toBe('正在分析需求并制定计划')
+    expect(routingVm.inspector.summaryText).not.toContain('物化')
+
+    const readyVm = buildWorkflowFallbackViewModel({
+      projection: 'jstack-managed-v1',
+      workflow: {
+        id: 'wf-ready',
+        repo: 'https://github.com/jionpz/keel.git',
+        status: 'READY',
+        request: '排队规划',
+        current_graph_version: 0,
+      },
+      graph: null,
+      nodes: [],
+      evidence: [],
+    })
+    expect(readyVm.inspector.nextStep.kind).toBe('running')
+    expect(readyVm.inspector.nextStep.title).toBe('排队等待制定计划')
+
+    const pausedVm = buildWorkflowFallbackViewModel({
+      projection: 'jstack-managed-v1',
+      workflow: {
+        id: 'wf-paused-no-graph',
+        repo: 'https://github.com/jionpz/keel.git',
+        status: 'PAUSED',
+        request: '等待确认',
+        current_graph_version: 0,
+      },
+      graph: null,
+      nodes: [],
+      evidence: [],
+    })
+    expect(pausedVm.steps.map((s) => `${s.label}:${s.status}`)).toEqual([
+      '计划:waiting',
+      '开发:pending',
+      '验证:pending',
+      '评审:pending',
+      '交付:pending',
+    ])
+
+    const runningVm = buildWorkflowFallbackViewModel({
+      projection: 'jstack-managed-v1',
+      workflow: {
+        id: 'wf-running-v1',
+        repo: 'https://github.com/jionpz/keel.git',
+        status: 'RUNNING',
+        request: '执行子任务',
+        current_graph_version: 1,
+      },
+      graph: { version: 1, status: 'COMMITTED' },
+      nodes: [
+        { id: 'n1', node_key: 'a', status: 'DONE' },
+        { id: 'n2', node_key: 'b', status: 'RUNNING' },
+      ],
+      evidence: [],
+    })
+    expect(runningVm.modeLabel).toBe('计划 v1')
+    expect(runningVm.steps.map((s) => `${s.label}:${s.status}`)).toEqual([
+      '计划:done',
+      '开发:active',
+      '验证:pending',
+      '评审:pending',
+      '交付:pending',
+    ])
+
+    const failedNoGraphVm = buildWorkflowFallbackViewModel({
+      projection: 'jstack-managed-v1',
+      workflow: {
+        id: 'wf-failed-no-graph',
+        repo: 'https://github.com/jionpz/keel.git',
+        status: 'FAILED',
+        request: '计划失败',
+        current_graph_version: 0,
+        last_error: 'FAILED: 规划校验失败',
+      },
+      graph: null,
+      nodes: [],
+      evidence: [],
+    })
+    expect(failedNoGraphVm.steps.map((s) => `${s.label}:${s.status}`)).toEqual([
+      '计划:failed',
+      '开发:pending',
+      '验证:pending',
+      '评审:pending',
+      '交付:pending',
+    ])
+    expect(failedNoGraphVm.inspector.nextStep.kind).toBe('failed')
+    expect(failedNoGraphVm.inspector.nextStep.title).toBe('计划制定失败')
   })
 })
 
@@ -886,7 +1008,7 @@ describe('右栏状态与下一步', () => {
     })
     expect(screen.getAllByText(claim)).toHaveLength(1)
     expect(screen.getByText('执行者说明')).toBeTruthy()
-    expect(screen.getByText('下一步 · 等待工作流归档')).toBeTruthy()
+    expect(screen.getByText('下一步 · 等待最终归档')).toBeTruthy()
     expect(screen.queryByText('当前阶段摘要')).toBeNull()
     cleanup()
   })
@@ -1310,18 +1432,18 @@ describe('工作流图谱可读性', () => {
 
     render(<App />)
     await waitFor(() => {
-      expect(screen.getByText('托管工作流图谱')).toBeTruthy()
+      expect(screen.getByText('工作流编排')).toBeTruthy()
     })
-    expect(screen.getByText(/依赖图、阶段收据与归档证据/)).toBeTruthy()
+    expect(screen.getByText(/子任务依赖、阶段进展与验收记录/)).toBeTruthy()
     expect(screen.queryByText(/只读 DAG 与阶段证据/)).toBeNull()
     expect(screen.getAllByText(/#135 · /).length).toBeGreaterThan(0)
-    expect(screen.getAllByRole('columnheader', { name: '节点' }).length).toBeGreaterThan(0)
+    expect(screen.getAllByRole('columnheader', { name: '子任务' }).length).toBeGreaterThan(0)
     expect(screen.getByRole('columnheader', { name: '当前阶段' })).toBeTruthy()
-    expect(screen.getByRole('columnheader', { name: '依赖' })).toBeTruthy()
-    expect(screen.getByText('阶段证据 (2 个节点阶段 / 3 条)')).toBeTruthy()
-    expect(screen.getByRole('columnheader', { name: '最近阶段收据' })).toBeTruthy()
+    expect(screen.getByRole('columnheader', { name: '前置依赖' })).toBeTruthy()
+    expect(screen.getByText('阶段验收记录 (2 个阶段 / 3 条)')).toBeTruthy()
+    expect(screen.getByRole('columnheader', { name: '最新进展' })).toBeTruthy()
     expect(screen.queryByRole('columnheader', { name: '阶段摘要' })).toBeNull()
-    expect(screen.getByText('尚未物化 · 等待调度器创建 Ticket')).toBeTruthy()
+    expect(screen.getByText('待启动 · 等待自动创建子任务')).toBeTruthy()
 
     fireEvent.click(screen.getByText('技术详情'))
     expect(screen.getByText(/projection=jstack-managed-v1/)).toBeTruthy()
@@ -2013,17 +2135,17 @@ describe('UX 简化与状态一致性补充用例', () => {
     })
     fireEvent.click(screen.getByTestId('global-search-trigger'))
     const input = await screen.findByRole('combobox')
-    // 搜索 "工作" 会匹配多个快捷操作（切换到 Issue 工作台 / 打开托管工作流图谱）
+    // 搜索 "工作" 会匹配多个快捷操作（切换到 Issue 工作台 / 打开工作流编排）
     fireEvent.change(input, { target: { value: '工作' } })
     // 组合输入期间的 Enter 不应执行命令
     fireEvent.keyDown(input, { key: 'Enter', isComposing: true, keyCode: 229 })
     expect(screen.getByRole('listbox')).toBeTruthy()
 
-    // ArrowDown 移到「打开托管工作流图谱」，再 Enter 执行
+    // ArrowDown 移到「打开工作流编排」，再 Enter 执行
     fireEvent.keyDown(input, { key: 'ArrowDown' })
     fireEvent.keyDown(input, { key: 'Enter' })
     await waitFor(() => {
-      expect(screen.getByText('托管工作流图谱')).toBeTruthy()
+      expect(screen.getByText('工作流编排')).toBeTruthy()
     })
     cleanup()
   })
@@ -2430,7 +2552,7 @@ describe('UX 简化与状态一致性补充用例', () => {
 
     fireEvent.click(screen.getByText('工作流'))
     await waitFor(() => {
-      expect(screen.getByText('托管工作流图谱')).toBeTruthy()
+      expect(screen.getByText('工作流编排')).toBeTruthy()
     })
 
     fireEvent.click(screen.getByText('工作台'))
@@ -4731,8 +4853,37 @@ describe('UX 原则回归：系统吸收复杂度与零打断交互', () => {
     )
     expect(screen.queryByText('工作流已重新调度')).toBeNull()
     expect(screen.queryByRole('button', { name: /重试工作流/ })).toBeNull()
-    expect(screen.getByText('已绑定 PR，请前往三栏工作台核对远端状态')).toBeTruthy()
+    expect(screen.getByText('已关联 PR，请前往工作台同步远端状态')).toBeTruthy()
     expect(screen.getByText('不可自动重试')).toBeTruthy()
+  })
+
+  it('WorkflowView 在计划版本为 0 时显示「尚未生成」，不展示 v0', () => {
+    const wfNoGraph: WorkflowRecord = {
+      id: 'wf-no-graph',
+      repo: 'https://github.com/jionpz/keel.git',
+      status: 'ROUTING',
+      request: '等待生成执行计划',
+      current_graph_version: 0,
+    }
+    render(
+      <WorkflowView
+        workflows={[wfNoGraph]}
+        selectedWorkflowId={wfNoGraph.id}
+        detail={{
+          projection: 'jstack-managed-v1',
+          workflow: wfNoGraph,
+          graph: null,
+          nodes: [],
+          evidence: [],
+        }}
+        meta={null}
+        error=""
+        onSelectWorkflow={() => {}}
+        onOpenTicket={() => {}}
+      />,
+    )
+    expect(screen.getByText('尚未生成')).toBeTruthy()
+    expect(screen.queryByText(/^v0$/)).toBeNull()
   })
 
   it('ProjectSidebar 分离已过滤项、防空数组并在「待处理」筛选下选中子项', () => {

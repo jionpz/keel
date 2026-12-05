@@ -65,10 +65,10 @@ export function evaluateWorkflowNodeRetry(
     return { canRetry: false, blockReason: null }
   }
   if (workflowStatus !== 'PAUSED') {
-    return { canRetry: false, blockReason: '仅暂停中的工作流支持重试节点' }
+    return { canRetry: false, blockReason: '仅暂停中的工作流支持重试子任务' }
   }
   if (!node.ticket_task_id) {
-    return { canRetry: false, blockReason: '尚未物化 Ticket，需整体重试或等待规划' }
+    return { canRetry: false, blockReason: '子任务尚未启动，请重试整个工作流或等待规划完成' }
   }
   const ticketStatus = node.ticket_status ?? ''
   const target = node.ticket_completion_target ?? workflowCompletionTarget ?? 'branch_ready'
@@ -80,12 +80,12 @@ export function evaluateWorkflowNodeRetry(
     return { canRetry: true, blockReason: null }
   }
   if (node.has_bound_pr === true) {
-    return { canRetry: false, blockReason: '已绑定 PR，请前往三栏工作台核对远端状态' }
+    return { canRetry: false, blockReason: '已关联 PR，请前往工作台同步远端状态' }
   }
   if (ticketStatus !== 'READY' && ticketStatus !== 'PAUSED') {
     return {
       canRetry: false,
-      blockReason: `Ticket 当前为「${humanStatusLabel(ticketStatus || 'FAILED')}」，不可就地重试`,
+      blockReason: `子任务当前为「${humanStatusLabel(ticketStatus || 'FAILED')}」，暂不可直接重试`,
     }
   }
   if (
@@ -93,7 +93,7 @@ export function evaluateWorkflowNodeRetry(
     typeof node.ticket_max_attempts === 'number' &&
     node.ticket_attempts >= node.ticket_max_attempts
   ) {
-    return { canRetry: false, blockReason: '尝试预算已耗尽' }
+    return { canRetry: false, blockReason: '已达重试上限' }
   }
   return { canRetry: true, blockReason: null }
 }
@@ -110,7 +110,7 @@ export function evaluateWorkflowRetry(
   }
   const failedNodes = nodes.filter((n) => n.status === 'FAILED')
   if (failedNodes.length === 0) {
-    return { canRetry: false, blockReason: '暂无失败节点可重试' }
+    return { canRetry: false, blockReason: '暂无失败子任务可重试' }
   }
   const evaluations = failedNodes.map((n) =>
     evaluateWorkflowNodeRetry(n, workflow.status, workflow.completion_target),
@@ -121,7 +121,7 @@ export function evaluateWorkflowRetry(
   return {
     canRetry: false,
     blockReason:
-      evaluations.find((ev) => ev.blockReason)?.blockReason ?? '失败节点当前不可自动重试',
+      evaluations.find((ev) => ev.blockReason)?.blockReason ?? '失败子任务当前不可自动重试',
   }
 }
 
@@ -189,7 +189,7 @@ function nodeRefLabel(node: WorkflowNodeSummary): string {
     extractIssueRefNumber(node.external_issue ?? null) ??
     node.ticket_id ??
     (node.node_key ? shortId(node.node_key) : null) ??
-    '未命名节点'
+    '未命名子任务'
   )
 }
 
@@ -285,7 +285,7 @@ export function summarizeEvidenceByNode(
   for (const [index, record] of evidence.entries()) {
     const nodeId = stringField(record, 'node_id')
     const node = nodeId ? nodeById.get(nodeId) : undefined
-    const nodeLabel = node ? nodeRefLabel(node) : nodeId ? shortId(nodeId) : '未绑定节点'
+    const nodeLabel = node ? nodeRefLabel(node) : nodeId ? shortId(nodeId) : '未关联子任务'
     const stage = stringField(record, 'stage') ?? 'unknown'
     const key = `${nodeId ?? 'none'}:${stage}`
     const bucket = buckets.get(key) ?? { nodeId, nodeLabel, items: [] }

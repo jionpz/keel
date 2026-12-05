@@ -140,8 +140,8 @@ export function CommandPalette({
       },
       {
         id: 'act-workflow',
-        label: '打开托管工作流图谱',
-        keywords: '工作流 图谱 workflow dag',
+        label: '打开工作流编排',
+        keywords: '工作流 编排 图谱 workflow dag',
         icon: <BranchesOutlined style={{ marginRight: 6 }} />,
         run: () => onChangeViewMode('workflow'),
       },
@@ -322,7 +322,7 @@ export function CommandPalette({
         {matchedGroups.length > 0 && (
           <div>
             <div className="keel-side-label" style={{ marginBottom: 4 }}>
-              Issue 组
+              任务与 Issue
             </div>
             {matchedGroups.map((group) => {
               const needsHuman = group.children.some(recordNeedsHuman)
@@ -360,7 +360,7 @@ export function CommandPalette({
                     </span>
                     {group.children.length > 1 ? (
                       <span style={{ color: 'var(--keel-ink-3)', marginLeft: 8, fontSize: 12 }}>
-                        {group.children.length} 个对象
+                        {group.children.length} 个关联项
                       </span>
                     ) : null}
                   </span>
@@ -414,7 +414,7 @@ export function CommandPalette({
         {matchedWorkflows.length > 0 && (
           <div>
             <div className="keel-side-label" style={{ marginBottom: 4 }}>
-              工作流图谱
+              工作流
             </div>
             {matchedWorkflows.map((w) => {
               const cmdId = `wf:${w.id}`
