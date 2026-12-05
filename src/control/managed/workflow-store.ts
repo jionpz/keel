@@ -58,6 +58,21 @@ export async function workflowEvent(
   )
 }
 
+export async function latestWorkflowPlanRejectionInTx(
+  c: PoolClient,
+  workflowId: string,
+): Promise<string | null> {
+  const result = await c.query<{ action: string | null; error: string | null }>(
+    `SELECT payload->>'action' AS action, left(payload->>'error', 2000) AS error
+     FROM managed_workflow_event
+     WHERE workflow_id=$1 AND type='ManagedWorkflowStatusChanged'
+     ORDER BY seq DESC LIMIT 1`,
+    [workflowId],
+  )
+  const latest = result.rows[0]
+  return latest?.action === 'plan_rejected' ? latest.error : null
+}
+
 export async function getManagedWorkflow(id: string): Promise<ManagedWorkflow | null> {
   const result = await asRole('keel_control', (c) =>
     c.query<ManagedWorkflow>('SELECT * FROM managed_workflow WHERE id=$1', [id]),

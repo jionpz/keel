@@ -53,7 +53,8 @@ allowlist，`findExecutorEnvViolations` 仍会拒绝。
 - Pi 只写最小 `~/.pi/agent/models.json`（本机网关 provider + 单个模型），并复制
   Pi 子代理扩展及其 npm 依赖到隔离 HOME；
 - Claude 只写最小 `~/.claude/settings.json`（本机网关 URL 与占位 token）；
-- OMP 只写选中的本机网关 provider 块与 `config.yml`，拒绝 keychain 命令；
+- OMP 只写选中的本机网关 provider 块与 `config.yml`，拒绝 keychain 命令。Keel
+  用模型 ID 匹配目录，并保留原始 `provider/id:effort` 引用，供 OMP 应用推理强度；
 - 外部 `baseUrl`、真实 API key、keychain `!command` 都在启动前拒绝。
 
 Pi / Claude Code / OMP 的 adapter 现在都接受显式 `env`，并把该对象直接传给

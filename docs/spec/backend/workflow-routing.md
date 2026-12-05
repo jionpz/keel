@@ -56,6 +56,8 @@ ticket id、标题、阶段模板与 provider 均来自 route 包；节点额外
 图版本递增。只有节点尚未物化、尚未执行时才能显式 `replan`，旧版本标记
 `SUPERSEDED`，已绑定任务不跟随新图。
 
+规划上下文会补充 Keel 的 ticket 身份规则。拆分同一个来源 issue 时，每个节点使用稳定且唯一的 `ticket_id`，例如 `215-1`、`215-2`。来源 issue 归工作流持有，节点的 `external_issue` 可引用已明确指定的独立子 issue，每个引用最多出现一次。`workflow-retry` 重新规划时，如果上一次结果是 `plan_rejected`，上下文会携带该次校验诊断，最多 2000 字符。
+
 ## 3. 节点与调度
 
 工作流状态：

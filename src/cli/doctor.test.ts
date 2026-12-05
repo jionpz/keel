@@ -140,6 +140,15 @@ describe('JT-07 doctor', () => {
     expect(JSON.stringify(report)).not.toContain('token-is-not-in-report')
   })
 
+  it('OMP 的目录探测识别带推理强度的模型引用', async () => {
+    const model = `${MODEL}:max`
+    const report = await collectDoctorReport('omp', deps({ env: { KEEL_MODEL: model } }))
+    expect(report.harnesses.find((harness) => harness.id === 'omp')?.credentials).toEqual({
+      status: 'unknown',
+      method: `OMP 模型目录含 ${model}；凭据未读取`,
+    })
+  })
+
   it('Linux userns/AppArmor 受限时准确诊断阻断原因', async () => {
     const base = deps({ platform: 'linux' })
     const report = await collectDoctorReport('omp', {

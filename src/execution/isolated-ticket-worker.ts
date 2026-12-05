@@ -1,5 +1,5 @@
 import { type SpawnOptions, spawn } from 'node:child_process'
-import { makeError } from '../contracts/errors.js'
+import { errorFrom, makeError } from '../contracts/errors.js'
 import type { HarnessAdapter, HarnessDescriptor } from '../contracts/harness-adapter.js'
 import type {
   ManagedInference,
@@ -184,10 +184,13 @@ export function createIsolatedManagedInference(
 }
 
 function managedEnvError(error: unknown) {
-  return makeError(
+  const mapped = errorFrom(
+    error,
     'CAPABILITY_UNSUPPORTED',
-    `无法建立 managed 隔离执行环境：${error instanceof Error ? error.message : String(error)}`,
+    'managed 隔离执行环境准备失败，未提供错误详情',
   )
+  if (mapped === error) return mapped
+  return makeError(mapped.kind, `无法建立 managed 隔离执行环境：${mapped.detail}`)
 }
 
 async function withIsolatedAdapter<T>(

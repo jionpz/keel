@@ -1018,6 +1018,98 @@ describe('managed workflow runtime', () => {
     })
   })
 
+  it('给固定包补充 ticket 身份规则，重试只携带最近一次规划拒绝原因', async () => {
+    const validPlan = fixtureRoutePlan('M', 2)
+    const externalIssue = 'fixture/repo#215'
+    const seeded = await seedWorkflow(validPlan, { externalIssue, importPlan: false })
+    const [firstTicket, secondTicket] = validPlan.tickets
+    if (secondTicket === undefined) throw new Error('测试需要两个 ticket')
+    const withDuplicateId: JstackRoutePlan = {
+      ...validPlan,
+      tickets: [
+        { ...firstTicket, ticket_id: '215' },
+        { ...secondTicket, ticket_id: '215' },
+      ],
+    }
+    const withDuplicateIssue: JstackRoutePlan = {
+      ...validPlan,
+      tickets: [
+        { ...firstTicket, external_issue: externalIssue },
+        { ...secondTicket, external_issue: externalIssue },
+      ],
+    }
+    const prompts: string[] = []
+    const worker: ManagedWorkflowWorker = {
+      ...happyWorker(),
+      plan: async ({ context }) => {
+        prompts.push(context.sections.map((entry) => entry.content).join('\n'))
+        const output = [withDuplicateId, withDuplicateIssue][prompts.length - 1] ?? validPlan
+        return { ok: true, value: { output, usage: ZERO_USAGE } }
+      },
+    }
+
+    for (const reason of ['ticket_id 重复：215', `external_issue 重复：${externalIssue}`]) {
+      expect(await tickManagedWorkflow(worker, seeded.workflowId)).toMatchObject({
+        ok: true,
+        value: { status: 'PAUSED', action: 'plan_rejected', error: reason },
+      })
+      expect(await retryManagedWorkflow(seeded.workflowId)).toMatchObject({
+        ok: true,
+        value: { status: 'ROUTING' },
+      })
+    }
+    expect(await tickManagedWorkflow(worker, seeded.workflowId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', action: 'planned' },
+    })
+    const [first, second, third] = prompts
+    expect(first).toContain('# plan\n')
+    expect(first).toContain('ticket_id` 在图内唯一')
+    expect(first).toContain('`external_issue` 留空（省略字段）')
+    expect(first).toContain(`"external_issue":"${externalIssue}"`)
+    expect(first).not.toContain('上一次 plan 校验拒绝')
+    expect(second).toContain('ticket_id 重复：215')
+    expect(third).toContain(`external_issue 重复：${externalIssue}`)
+    expect(third).not.toContain('ticket_id 重复：215')
+  })
+
+  it('环境失败后的规划重试不再携带更早的校验拒绝', async () => {
+    const validPlan = fixtureRoutePlan('S', 1)
+    const seeded = await seedWorkflow(validPlan, { importPlan: false })
+    const prompts: string[] = []
+    const worker: ManagedWorkflowWorker = {
+      ...happyWorker(),
+      plan: async ({ context }) => {
+        prompts.push(context.sections.map((entry) => entry.content).join('\n'))
+        if (prompts.length === 1)
+          return { ok: true, value: { output: fixtureRoutePlan('S', 2), usage: ZERO_USAGE } }
+        if (prompts.length === 2)
+          return {
+            ok: false,
+            error: makeError('CAPABILITY_UNSUPPORTED', 'offline'),
+            usage: ZERO_USAGE,
+          }
+        return { ok: true, value: { output: validPlan, usage: ZERO_USAGE } }
+      },
+    }
+    for (const [action, error] of [
+      ['plan_rejected', 'route S 需要 1..1 个 ticket，实际 2'],
+      ['plan_failed', 'CAPABILITY_UNSUPPORTED: offline'],
+    ]) {
+      expect(await tickManagedWorkflow(worker, seeded.workflowId)).toMatchObject({
+        ok: true,
+        value: { status: 'PAUSED', action, error },
+      })
+      expect((await retryManagedWorkflow(seeded.workflowId)).ok).toBe(true)
+    }
+    expect(await tickManagedWorkflow(worker, seeded.workflowId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', action: 'planned' },
+    })
+    expect(prompts[1]).toContain('route S 需要 1..1 个 ticket，实际 2')
+    expect(prompts[2]).not.toContain('上一次 plan 校验拒绝')
+  })
+
   it('renews a live workflow claim while an inline operation exceeds its initial lease', async () => {
     const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
       completionTarget: 'branch_ready',
@@ -2126,6 +2218,62 @@ describe('managed ingress remote mirror baseline', () => {
     if (!projection.ok) return
     expect(projection.value.workflow.status).toBe('PAUSED')
     expect(projection.value.workflow.last_error).toContain('stop after inspect')
+  })
+
+  it('同仓工作流并行重试时分别检出各自固定的基线', async () => {
+    const f = await seedRemoteMirrorFixture()
+    const plan = fixtureRoutePlan('S', 1)
+    const workflowIds = []
+    for (const issue of ['fixture/repo#381', 'fixture/repo#382']) {
+      const created = await createManagedWorkflow(f.repoId, f.routePackagePath, issue, {
+        baselineSource: 'remote_mirror',
+        scopePaths: ['src'],
+        worktreeRoot: f.worktreeRoot,
+        externalIssue: issue,
+      })
+      if (!created.ok) throw new Error(created.error.detail)
+      workflowIds.push(created.value)
+    }
+    const rejected: ManagedWorkflowWorker = {
+      ...happyWorker(),
+      plan: async () => ({
+        ok: true,
+        value: { output: fixtureRoutePlan('S', 2), usage: ZERO_USAGE },
+      }),
+    }
+    for (const workflowId of workflowIds) {
+      expect(await tickManagedWorkflow(rejected, workflowId)).toMatchObject({
+        ok: true,
+        value: { action: 'plan_rejected' },
+      })
+      expect((await retryManagedWorkflow(workflowId)).ok).toBe(true)
+    }
+
+    const checkouts = new Map<string, string>()
+    const retrying: ManagedWorkflowWorker = {
+      ...happyWorker(),
+      plan: async ({ workspace_path, workflow_id }) => {
+        const [checkedOut, upstreamRefs] = await Promise.all([
+          head(workspace_path),
+          git(workspace_path, 'for-each-ref', '--format=%(refname:short)', 'refs/remotes/origin'),
+        ])
+        expect(checkedOut).toBe(f.c2)
+        expect(upstreamRefs).toBe(`origin/${managedBaselineBranch(workflow_id)}`)
+        checkouts.set(workflow_id, workspace_path)
+        return { ok: true, value: { output: plan, usage: ZERO_USAGE } }
+      },
+    }
+    const results = await Promise.all(
+      workflowIds.map((workflowId) => tickManagedWorkflow(retrying, workflowId)),
+    )
+    expect(results).toEqual(
+      workflowIds.map((workflowId) => ({
+        ok: true,
+        value: { workflowId, status: 'READY', action: 'planned' },
+      })),
+    )
+    expect(new Set(checkouts.values()).size).toBe(2)
+    for (const path of checkouts.values()) expect(existsSync(path)).toBe(false)
   })
 
   it('remote_mirror 拒绝传 baselineCommit 且缺少 local_path 时拒绝创建', async () => {
