@@ -2740,8 +2740,15 @@ async function resumeAfterDecision(
     if (!escalated.ok) return escalated
     return paused
   }
-  const decided = await runTicketTianwen(worker.decide, request.id, request.revision)
-  if (!decided.ok) return decided
+  const decided = await runTicketTianwen(worker.decide, request.id, request.revision, {
+    leaseSeconds: managedExecutionLeaseSeconds(worker.maxRunMs),
+  })
+  if (!decided.ok) {
+    if (decided.error.kind === 'CONFLICT' && decided.error.detail.includes('已由其他执行者认领')) {
+      return paused
+    }
+    return decided
+  }
   return ok({ taskId, status: decided.value.status, stage: paused.value.stage })
 }
 
