@@ -28,10 +28,16 @@ const MANAGED_STATUS_LABELS: Readonly<Record<string, string>> = {
 export function humanStatusLabel(
   status: string,
   meta?: ConsoleMeta | null,
-  opts?: { readonly completionTarget?: string | null | undefined },
+  opts?: {
+    readonly completionTarget?: string | null | undefined
+    readonly decisionStatus?: string | null | undefined
+  },
 ): string {
   const key = status.trim()
   if (!key) return '状态未知'
+  if (key === 'WAITING_HUMAN' && opts?.decisionStatus === 'PROCESSING') {
+    return '天问处理中'
+  }
   if (key === 'PR_READY' && opts?.completionTarget === 'merged') {
     return '待自动合并'
   }
