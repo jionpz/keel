@@ -1,16 +1,21 @@
-import { availableParallelism } from 'node:os'
+import { availableParallelism, totalmem } from 'node:os'
 
 export const DEFAULT_MAX_TEST_WORKERS = 4
 const MAX_ALLOWED_TEST_WORKERS = 16
+const BYTES_PER_TEST_WORKER = 1024 ** 3
 export const DEFAULT_TEST_DATABASE_URL = 'postgres://localhost/keel_test'
 
 /**
  * 解析测试并发 worker 数。
  *
- * 默认最多取 4 个 worker（兼顾本地多核与 GitHub Runner 内存/连接预算）；
+ * 默认最多取 4 个 worker，并按主机物理内存每 GiB 最多 1 个 worker 收敛，
+ * 避免 2 GB 左右小内存容器/WSL 并发跑满导致 PG 与 Vitest 争抢超时；
  * 设置 `KEEL_TEST_WORKERS=1` 可退回单线程串行执行。对非法值 fail-closed，避免静默忽略。
  */
-export function resolveTestWorkerCount(env: NodeJS.ProcessEnv = process.env): number {
+export function resolveTestWorkerCount(
+  env: NodeJS.ProcessEnv = process.env,
+  totalMemoryBytes: number = totalmem(),
+): number {
   const raw = env.KEEL_TEST_WORKERS?.trim()
   if (raw !== undefined && raw !== '') {
     if (!/^[1-9]\d*$/.test(raw)) {
@@ -18,7 +23,9 @@ export function resolveTestWorkerCount(env: NodeJS.ProcessEnv = process.env): nu
     }
     return Math.min(Number.parseInt(raw, 10), MAX_ALLOWED_TEST_WORKERS)
   }
-  return Math.min(DEFAULT_MAX_TEST_WORKERS, Math.max(1, availableParallelism()))
+  const cpuCap = Math.max(1, availableParallelism())
+  const memCap = Math.max(1, Math.floor(totalMemoryBytes / BYTES_PER_TEST_WORKER))
+  return Math.min(DEFAULT_MAX_TEST_WORKERS, cpuCap, memCap)
 }
 
 export function baseDatabaseUrl(env: NodeJS.ProcessEnv = process.env): string {

@@ -338,7 +338,7 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     checkpoint: ServiceCheckpoint,
   ): Promise<T> => {
     const timer = setInterval(() => {
-      void heartbeat(name, checkpoint)
+      void heartbeat(name, checkpoint, true)
     }, heartbeatMs)
     timer.unref?.()
     try {
@@ -346,6 +346,20 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     } finally {
       clearInterval(timer)
     }
+  }
+
+  /** 长间隔休眠或退避等待期间保持周期心跳，避免轮询间隔接近 stale 阈值时误报失联。 */
+  const sleepWithHeartbeat = async (
+    name: ServiceComponentName,
+    ms: number,
+    checkpoint: ServiceCheckpoint,
+  ): Promise<void> => {
+    if (stop.requested) return
+    if (ms <= heartbeatMs) {
+      await interruptibleSleep(ms, stop)
+      return
+    }
+    await withPeriodicHeartbeat(name, () => interruptibleSleep(ms, stop), checkpoint)
   }
 
   const recordFailure = async (
@@ -419,7 +433,7 @@ export async function runService(options: RunServiceOptions): Promise<void> {
             checkpoint: state.checkpoint,
             lastSuccessAt: state.lastSuccessAt,
           })
-          if (!stop.requested) await interruptibleSleep(component.intervalMs, stop)
+          await sleepWithHeartbeat(component.name, component.intervalMs, state.checkpoint)
           continue
         }
         state.status = 'RUNNING'
@@ -439,11 +453,15 @@ export async function runService(options: RunServiceOptions): Promise<void> {
         }
         state.failures = 0
         await heartbeat(component.name, state.checkpoint)
-        if (!stop.requested) await interruptibleSleep(component.intervalMs, stop)
+        await sleepWithHeartbeat(component.name, component.intervalMs, state.checkpoint)
       } catch (error) {
         if (stop.requested) break
         await recordFailure(component, state, error)
-        await interruptibleSleep(backoffMs(state.failures, backoffBaseMs, backoffMaxMs), stop)
+        await sleepWithHeartbeat(
+          component.name,
+          backoffMs(state.failures, backoffBaseMs, backoffMaxMs),
+          state.checkpoint,
+        )
       }
     }
   }
