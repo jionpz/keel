@@ -20,7 +20,11 @@ import type { ActionAuthorization } from './action-authorization.js'
 import { actionTargetDigest } from './action-protocol.js'
 import { insertCheckTarget } from './check-store.js'
 import { ticketEvent } from './ticket-store.js'
-import { invalidateNodeEvidence } from './workflow-store.js'
+import {
+  invalidateNodeEvidence,
+  lockWorkflowForTaskResumeInTx,
+  syncWorkflowOnTaskResumeInTx,
+} from './workflow-store.js'
 
 const INTENT_JSON = `jsonb_strip_nulls(to_jsonb(i)) AS body
   FROM (
@@ -1437,6 +1441,19 @@ export async function retryAction(
   now: string,
 ): Promise<Result<ManagedActionOutboxRecord>> {
   return asRole('keel_control', async (c) => {
+    const preflight = (
+      await c.query<{ task_id: string }>(
+        `SELECT i.task_id
+         FROM managed_action_outbox o
+         JOIN managed_action_intent i ON i.id = o.action_intent_id
+         WHERE o.id = $1`,
+        [outboxId],
+      )
+    ).rows[0]
+    if (preflight !== undefined) {
+      const workflowLock = await lockWorkflowForTaskResumeInTx(c, preflight.task_id)
+      if (!workflowLock.ok) return workflowLock
+    }
     const row = await c.query<Record<string, unknown>>(
       'SELECT * FROM managed_action_outbox WHERE id=$1 FOR UPDATE',
       [outboxId],
@@ -1467,6 +1484,7 @@ export async function retryAction(
       [now, intent.task_id, resumeStatus],
     )
     await ticketEvent(c, intent.task_id, 'ManagedActionRetryRequested', { outboxId })
+    await syncWorkflowOnTaskResumeInTx(c, intent.task_id, now)
     return ok(outboxRow(updated.rows[0] as Record<string, unknown>))
   })
 }

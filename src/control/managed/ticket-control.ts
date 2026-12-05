@@ -10,6 +10,7 @@ import {
 } from './ticket-runtime.js'
 import { ticketEvent } from './ticket-store.js'
 import { snapshotAndResetWorktree } from './ticket-workspace.js'
+import { lockWorkflowForTaskResumeInTx, syncWorkflowOnTaskResumeInTx } from './workflow-store.js'
 
 export { blockPendingActionsInTx, type ManagedActionControlBoundary }
 
@@ -135,6 +136,9 @@ export async function resumeManagedTicket(
   if (timestamp(now) === null) return err(makeError('SCHEMA_VIOLATION', '恢复时间不是合法时间'))
   const mode = options.mode ?? 'default'
   return asRole('keel_control', async (c) => {
+    const workflowLock = await lockWorkflowForTaskResumeInTx(c, taskId)
+    if (!workflowLock.ok) return workflowLock
+
     const task = await c.query<ManagedTicketTask>(
       `SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE`,
       [taskId],
@@ -190,6 +194,7 @@ export async function resumeManagedTicket(
         nextStage: 'verify',
         ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
       })
+      await syncWorkflowOnTaskResumeInTx(c, taskId, now)
       return ok({
         taskId,
         status: 'READY',
@@ -235,6 +240,7 @@ export async function resumeManagedTicket(
         ...(worktreeBackupRef === undefined ? {} : { worktreeBackupRef }),
         ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
       })
+      await syncWorkflowOnTaskResumeInTx(c, taskId, now)
       return ok({
         taskId,
         status: 'READY',
@@ -284,6 +290,7 @@ export async function resumeManagedTicket(
       mode,
       ...(expandedScopePaths === undefined ? {} : { expandedScopePaths }),
     })
+    await syncWorkflowOnTaskResumeInTx(c, taskId, now)
     return ok({
       taskId,
       status: 'READY',

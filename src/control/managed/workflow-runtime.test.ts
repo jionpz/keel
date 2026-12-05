@@ -3033,4 +3033,263 @@ describe('managed ingress remote mirror baseline', () => {
     expect(guidance?.content).toContain('patterns')
     expect(guidance?.content).toContain('package.json')
   })
+
+  it('resumeManagedTicket 联动解除节点 FAILED 与 PAUSED 工作流，多节点仍有其他 FAILED 时保持 PAUSED', async () => {
+    // 1. 单节点 SCOPE_VIOLATION 进入 PAUSED 后，仅调用 resumeManagedTicket 即可恢复并走完 DONE
+    const scopedPlan = {
+      schema_version: '1.0',
+      route_size: 'S',
+      summary: 'narrow scope',
+      tickets: [
+        {
+          key: 'ticket-1',
+          ticket_id: 'JT-TEST-1',
+          title: 'ticket 1',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src/app'],
+          acceptance: ['tests pass'],
+        },
+      ],
+    } as unknown as JstackRoutePlan
+    const single = await seedWorkflow(scopedPlan, {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#401',
+    })
+    const oosWorker = workerWith(async (input) => {
+      if (input.stage === 'execute') {
+        const commit = await commitFile(
+          input.workspace_path,
+          'src/shared/extra.ts',
+          'export const expanded = true\n',
+        )
+        return success('execute', { commit, worktree_head: commit })
+      }
+      return success(input.stage)
+    })
+    await tickUntil(single.workflowId, oosWorker, (res) => res.status === 'PAUSED', 10)
+    const pausedProj = await getManagedWorkflowProjection(single.workflowId)
+    if (!pausedProj.ok) throw new Error(pausedProj.error.detail)
+    expect(pausedProj.value.workflow.status).toBe('PAUSED')
+    const singleNode = pausedProj.value.nodes[0]
+    if (singleNode?.ticket_task_id === null || singleNode === undefined)
+      throw new Error('missing single node task')
+    expect(singleNode.status).toBe('FAILED')
+
+    const resumed = await resumeManagedTicket(singleNode.ticket_task_id, new Date().toISOString(), {
+      mode: 'adopt-commit',
+      expandScope: ['src/shared'],
+    })
+    expect(resumed).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify', expandedScopePaths: ['src/app', 'src/shared'] },
+    })
+    const afterResume = await getManagedWorkflowProjection(single.workflowId)
+    if (!afterResume.ok) throw new Error(afterResume.error.detail)
+    expect(afterResume.value.workflow.status).toBe('READY')
+    expect(afterResume.value.workflow.last_error).toBeNull()
+    expect(afterResume.value.nodes[0]?.status).toBe('READY')
+    expect(afterResume.value.nodes[0]?.last_error).toBeNull()
+
+    const finished = await tickUntil(
+      single.workflowId,
+      happyWorker(),
+      (r) => r.status === 'DONE',
+      10,
+    )
+    expect(finished.at(-1)?.status).toBe('DONE')
+
+    // 2. 双并发节点同时 FAILED 时，只恢复其中一单，父工作流仍保持 PAUSED 直到另一单也恢复
+    const parallelPlan = {
+      schema_version: '1.0',
+      route_size: 'M',
+      summary: 'parallel pause',
+      tickets: [
+        {
+          key: 'ticket-a',
+          ticket_id: 'JT-TEST-A',
+          title: 'ticket a',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src/a'],
+          acceptance: ['tests pass'],
+        },
+        {
+          key: 'ticket-b',
+          ticket_id: 'JT-TEST-B',
+          title: 'ticket b',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src/b'],
+          acceptance: ['tests pass'],
+        },
+      ],
+    } as unknown as JstackRoutePlan
+    const dual = await seedWorkflow(parallelPlan, {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#402',
+    })
+    await tickUntil(dual.workflowId, happyWorker(), () => false, 2).catch(() => undefined)
+    const dualProj = await getManagedWorkflowProjection(dual.workflowId)
+    if (!dualProj.ok) throw new Error(dualProj.error.detail)
+    const [nodeA, nodeB] = dualProj.value.nodes
+    if (nodeA?.ticket_task_id == null || nodeB?.ticket_task_id == null)
+      throw new Error('missing parallel tasks')
+
+    await pauseManagedTicket(nodeA.ticket_task_id, 'pause A', new Date().toISOString())
+    await pauseManagedTicket(nodeB.ticket_task_id, 'pause B', new Date().toISOString())
+    const dualPaused = await tickManagedWorkflow(happyWorker(), dual.workflowId)
+    expect(dualPaused).toMatchObject({ ok: true, value: { status: 'PAUSED' } })
+
+    expect((await resumeManagedTicket(nodeA.ticket_task_id, new Date().toISOString())).ok).toBe(
+      true,
+    )
+    const afterFirst = await getManagedWorkflowProjection(dual.workflowId)
+    if (!afterFirst.ok) throw new Error(afterFirst.error.detail)
+    expect(afterFirst.value.nodes.find((n) => n.node_key === 'ticket-a')?.status).toBe('READY')
+    expect(afterFirst.value.nodes.find((n) => n.node_key === 'ticket-b')?.status).toBe('FAILED')
+    expect(afterFirst.value.workflow.status).toBe('PAUSED')
+
+    expect((await resumeManagedTicket(nodeB.ticket_task_id, new Date().toISOString())).ok).toBe(
+      true,
+    )
+    const afterSecond = await getManagedWorkflowProjection(dual.workflowId)
+    if (!afterSecond.ok) throw new Error(afterSecond.error.detail)
+    expect(afterSecond.value.nodes.every((n) => n.status === 'READY')).toBe(true)
+    expect(afterSecond.value.workflow.status).toBe('READY')
+  })
+
+  it('retryAction 解除 ACTION_BLOCKED 后同步唤醒 FAILED 节点与 PAUSED 工作流并完成归档', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'pr_ready',
+      externalIssue: 'acme/widget#403',
+    })
+    const stageWorker = workerWith(async (input) => {
+      const result = await happyWorker().run(input)
+      if (!result.ok) throw new Error(result.error.detail)
+      const output = { ...result.value.output } as Record<string, unknown>
+      delete output.requested_action
+      return output
+    })
+    await tickUntil(seeded.workflowId, stageWorker, (res) => res.status === 'WAITING_GATEWAY', 10)
+    const blockedAction = await runActionGatewayOnce({
+      push: new GitCliPushGateway(),
+      pullRequests: {
+        async createPullRequest() {
+          return ok({ number: 12, url: 'https://example.test/pull/12', created: true })
+        },
+      },
+    })
+    expect(blockedAction).toMatchObject({ ok: true, value: { status: 'BLOCKED' } })
+    await tickManagedWorkflow(happyWorker(), seeded.workflowId)
+    const pausedProj = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!pausedProj.ok) throw new Error(pausedProj.error.detail)
+    expect(pausedProj.value.workflow.status).toBe('PAUSED')
+    const node = pausedProj.value.nodes[0]
+    if (node?.ticket_task_id == null) throw new Error('missing node task')
+    expect(node.status).toBe('FAILED')
+
+    const at = new Date().toISOString()
+    const policy: DelegationPolicyVersion = {
+      schema_version: '1.0',
+      id: randomUUID(),
+      policy_id: 'cycle4-push-pr',
+      version: 1,
+      project_id: seeded.repoId,
+      approved_by_owner: 'owner',
+      approved_at: at,
+      valid_from: at,
+      created_at: at,
+      rules: [
+        {
+          id: 'push-pr',
+          decision_kinds: ['approval'],
+          actions: ['push_and_pr'],
+          resource_selectors: ['*'],
+          environments: ['production'],
+          reversibility: 'reversible',
+          impact_limits: {
+            environments: ['production'],
+            reversibilities: ['reversible'],
+            max_affected_resources: 8,
+          },
+          budget_limits: {},
+          required_evidence: [],
+          required_checks: ['test'],
+          mode: 'delegated',
+        },
+      ],
+    }
+    expect((await recordDelegationPolicy(policy)).ok).toBe(true)
+    if (!blockedAction.ok || blockedAction.value === null) throw new Error('missing outbox')
+    expect((await retryAction(blockedAction.value.outboxId, new Date().toISOString())).ok).toBe(
+      true,
+    )
+
+    const resumedProj = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!resumedProj.ok) throw new Error(resumedProj.error.detail)
+    expect(resumedProj.value.workflow.status).toBe('READY')
+    expect(resumedProj.value.nodes[0]?.status).toBe('READY')
+
+    const pushed = await runActionGatewayOnce({
+      push: new GitCliPushGateway(),
+      pullRequests: {
+        async createPullRequest() {
+          return ok({ number: 12, url: 'https://example.test/pull/12', created: true })
+        },
+      },
+    })
+    expect(pushed).toMatchObject({ ok: true, value: { status: 'SUCCEEDED' } })
+
+    const worktree = join(seeded.worktreeRoot, `${seeded.workflowId.slice(0, 8)}-ticket-1`)
+    const headSha = await head(worktree)
+    const headBranch = await git(worktree, 'branch', '--show-current')
+    await runCheckGatewayOnce({
+      checks: {
+        async observeRequiredChecks(input) {
+          return ok({
+            ...input,
+            repo: 'acme/workflow',
+            prUrl: 'https://example.test/pull/12',
+            prState: 'open',
+            headBranch,
+            baseBranch: 'main',
+            headSha,
+            checks: [
+              {
+                name: 'test',
+                source: 'check_run',
+                conclusion: 'success',
+                externalId: 'ok',
+                detailsUrl: null,
+              },
+            ],
+          })
+        },
+      },
+    })
+    const archived = await tickManagedWorkflow(
+      {
+        ...happyWorker(),
+        pullRequests: {
+          async getPullRequest() {
+            return ok({
+              number: 12,
+              url: 'https://example.test/pull/12',
+              state: 'open',
+              merged: false,
+              mergedAt: null,
+              mergeSha: null,
+              closedAt: null,
+              headBranch,
+              baseBranch: 'main',
+              headSha,
+            })
+          },
+        },
+      },
+      seeded.workflowId,
+    )
+    expect(archived).toMatchObject({ ok: true, value: { status: 'DONE' } })
+  })
 })
