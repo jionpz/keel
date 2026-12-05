@@ -150,7 +150,13 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       const res = await managedIngressPreflight(f.row, {
         KEEL_JSTACK_ROUTE_PACKAGE: `  ${f.envPkg}  `,
       })
-      expect(res).toEqual(ok({ routePackagePath: f.envPkg, scopePaths: ['*'] }))
+      expect(res).toEqual(
+        ok({
+          routePackagePath: f.envPkg,
+          scopePaths: ['*'],
+          worktreeRoot: expect.any(String),
+        }),
+      )
     })
 
     it('repo.route_package_path 与环境变量同时存在时以 repo 配置优先', async () => {
@@ -158,7 +164,13 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       const res = await managedIngressPreflight(f.row, {
         KEEL_JSTACK_ROUTE_PACKAGE: f.envPkg,
       })
-      expect(res).toEqual(ok({ routePackagePath: f.routePkg, scopePaths: ['*'] }))
+      expect(res).toEqual(
+        ok({
+          routePackagePath: f.routePkg,
+          scopePaths: ['*'],
+          worktreeRoot: expect.any(String),
+        }),
+      )
     })
 
     it('拒绝 completion_target=branch_ready 的 route 包', async () => {
@@ -171,19 +183,118 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
     it('允许 completion_target=merged 的 route 包', async () => {
       const f = await seedFixture({ completionTarget: 'merged' })
       const res = await managedIngressPreflight(f.row, {})
-      expect(res).toEqual(ok({ routePackagePath: f.routePkg, scopePaths: ['*'] }))
+      expect(res).toEqual(
+        ok({
+          routePackagePath: f.routePkg,
+          scopePaths: ['*'],
+          worktreeRoot: expect.any(String),
+        }),
+      )
     })
 
     it('default_scope_paths 为空默认全仓通配，配置后按配置传递', async () => {
       const fDefault = await seedFixture({ defaultScopePaths: null })
       expect(await managedIngressPreflight(fDefault.row, {})).toEqual(
-        ok({ routePackagePath: fDefault.routePkg, scopePaths: ['*'] }),
+        ok({
+          routePackagePath: fDefault.routePkg,
+          scopePaths: ['*'],
+          worktreeRoot: expect.any(String),
+        }),
       )
 
       const fCustom = await seedFixture({ defaultScopePaths: ['src'] })
       expect(await managedIngressPreflight(fCustom.row, {})).toEqual(
-        ok({ routePackagePath: fCustom.routePkg, scopePaths: ['src'] }),
+        ok({
+          routePackagePath: fCustom.routePkg,
+          scopePaths: ['src'],
+          worktreeRoot: expect.any(String),
+        }),
       )
+    })
+
+    it('未设 KEEL_HOME 且从绑定仓库工作树内启动时自动回退外部 worktreeRoot (#304)', async () => {
+      const f = await seedFixture()
+      const xdgState = join(f.base, 'xdg-state')
+      const subDir = join(f.localRepo, 'src')
+      const resDefault = await managedIngressPreflight(f.row, {}, f.localRepo)
+      expect(resDefault.ok).toBe(true)
+      if (resDefault.ok) {
+        expect(resDefault.value.worktreeRoot).not.toContain(f.localRepo)
+      }
+
+      const res = await managedIngressPreflight(f.row, { XDG_STATE_HOME: xdgState }, subDir)
+      expect(res).toEqual(
+        ok({
+          routePackagePath: f.routePkg,
+          scopePaths: ['*'],
+          worktreeRoot: join(xdgState, 'keel', 'workflows', f.repoId),
+        }),
+      )
+      if (!res.ok) return
+
+      const issue: IssueInfo = {
+        number: 304,
+        title: 'repo root serve',
+        body: 'verify fallback worktreeRoot outside repo',
+        labels: ['keel'],
+        state: 'open',
+        isPullRequest: false,
+        closedAt: null,
+        openBlockers: null,
+      }
+      const created = await runManagedIssue(
+        {
+          issueUrl: 'https://github.com/acme/demo/issues/304',
+          repoId: f.repoId,
+          label: 'keel',
+          managed: {
+            externalRef: 'acme/demo#304',
+            issueNumber: 304,
+            remoteUrl: f.row.remote_url,
+            routePackagePath: res.value.routePackagePath,
+            scopePaths: res.value.scopePaths,
+            ...(res.value.worktreeRoot === undefined
+              ? {}
+              : { worktreeRoot: res.value.worktreeRoot }),
+          },
+        },
+        { getIssue: async () => ok(issue) },
+      )
+      expect(created).toEqual(ok({ created: true }))
+
+      const wfRow = (
+        await asRole('keel_control', (c) =>
+          c.query<{ worktree_root: string }>(
+            'SELECT worktree_root FROM managed_workflow WHERE repo_id=$1',
+            [f.repoId],
+          ),
+        )
+      ).rows[0]
+      expect(wfRow?.worktree_root).toBe(join(xdgState, 'keel', 'workflows', f.repoId))
+    })
+
+    it('显式设置仓库外 KEEL_HOME 时沿用该目录下 workflows/<repoId> (#304)', async () => {
+      const f = await seedFixture()
+      const res = await managedIngressPreflight(f.row, { KEEL_HOME: f.keelHome }, f.localRepo)
+      expect(res).toEqual(
+        ok({
+          routePackagePath: f.routePkg,
+          scopePaths: ['*'],
+          worktreeRoot: join(f.keelHome, 'workflows', f.repoId),
+        }),
+      )
+    })
+
+    it('显式设置重叠在绑定仓库内的 KEEL_HOME 时在预检阶段拒绝并给出指引 (#304)', async () => {
+      const f = await seedFixture()
+      const insideKeelHome = join(f.localRepo, '.keel-nested')
+      const res = await managedIngressPreflight(f.row, { KEEL_HOME: insideKeelHome }, f.localRepo)
+      expect(res.ok).toBe(false)
+      if (!res.ok) {
+        expect(res.error.kind).toBe('WORKSPACE_ERROR')
+        expect(res.error.detail).toContain('KEEL_HOME')
+        expect(res.error.detail).toContain('工作树内')
+      }
     })
   })
 

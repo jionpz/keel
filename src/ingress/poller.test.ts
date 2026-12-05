@@ -346,6 +346,37 @@ describe('createDriveScheduler / runPollerForever / interruptibleSleep', () => {
     expect(h.runCalls).toHaveLength(0)
   })
 
+  it('preflight 返回 WORKSPACE_ERROR 时记录仓库级阻塞且不扫描或派发 issue (#304)', async () => {
+    let listIssuesCalls = 0
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async () => {
+        listIssuesCalls += 1
+        return issueList([listed(1), listed(2)])
+      },
+      managed: {
+        preflight: async () =>
+          err(
+            makeError(
+              'WORKSPACE_ERROR',
+              'KEEL_HOME 推导的 managed worktree_root 位于绑定仓库工作树内；请将 KEEL_HOME 设为仓库外路径后重启服务',
+            ),
+          ),
+        workflowStatus: async () => undefined,
+      },
+    })
+    const scan1 = await scanOnce(h.deps)
+    const scan2 = await scanOnce(h.deps)
+    expect(listIssuesCalls).toBe(0)
+    expect(scan1.drives).toHaveLength(0)
+    expect(scan2.drives).toHaveLength(0)
+    expect(scan1.stats.errors).toBe(1)
+    expect(scan2.stats.errors).toBe(1)
+    expect(h.logs.filter((l) => l.event === 'repo_error')).toHaveLength(2)
+    expect(logText(h.logs)).toContain('WORKSPACE_ERROR')
+    expect(logText(h.logs)).toContain('KEEL_HOME')
+  })
+
   it('interruptibleSleep 退订后不随轮次累积监听', async () => {
     const stop = createStopToken()
     for (let i = 0; i < 5; i++) {
