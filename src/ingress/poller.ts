@@ -347,7 +347,7 @@ export async function scanOnce(
       drives.push(driveReq)
     }
 
-    if (!stopped) {
+    if (!stopped && !listed.value.truncated) {
       await safeVisibility(deps, safeDetail, slug, () =>
         deps.intakeVisibility?.onRepoOpenIssuesScanned?.(repo.id, repoOpenIssueNumbers),
       )
