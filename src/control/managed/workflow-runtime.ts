@@ -46,6 +46,7 @@ import {
   listCheckEvidenceInTx,
   ticketHasBoundCheckTarget,
 } from './check-store.js'
+import { computeInfraBackoffSeconds } from './infra-backoff.js'
 import {
   buildTicketPackageForNode,
   routePackageDigest,
@@ -128,9 +129,6 @@ interface RepoLocation {
   readonly remote_url: string
   readonly default_branch: string
 }
-
-/** workflow 规划阶段连续基础设施失败（HARNESS_UNAVAILABLE）退避阶梯（秒）。 */
-const WORKFLOW_PLAN_BACKOFF_SECONDS = [30, 120, 300] as const
 
 async function priorConsecutivePlanBackoffs(workflowId: string): Promise<number> {
   return asRole('keel_control', async (c) => {
@@ -1548,9 +1546,10 @@ export async function tickManagedWorkflow(
         const formatted = formatWorkflowError(planned.error)
         if (planned.error.kind === 'HARNESS_UNAVAILABLE') {
           const consecutive = (await priorConsecutivePlanBackoffs(claim.workflow.id)) + 1
-          const backoffS = WORKFLOW_PLAN_BACKOFF_SECONDS[consecutive - 1]
+          const nowMs = Date.now()
+          const backoffS = computeInfraBackoffSeconds(consecutive, planned.error.detail, nowMs)
           if (backoffS !== undefined) {
-            const retryAfter = new Date(Date.now() + backoffS * 1000).toISOString()
+            const retryAfter = new Date(nowMs + backoffS * 1000).toISOString()
             return finish(
               'ROUTING',
               'plan_backoff',

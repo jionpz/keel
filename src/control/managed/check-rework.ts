@@ -321,20 +321,20 @@ export async function recoverFailedPrChecks(
             'auto CI rework requested after PR_CHECKS_FAILED',
             ['verify', 'review', 'land'],
           )
-          if (workflowNode.status === 'FAILED') {
+          if (workflowNode.status === 'FAILED' || workflowNode.status === 'PR_READY') {
             await c.query(
               `UPDATE managed_workflow_node
                SET status='READY',last_error=NULL,updated_at=$2
                WHERE id=$1`,
               [workflowNode.id, checkedAt],
             )
-            await c.query(
-              `UPDATE managed_workflow
-               SET status='READY',last_error=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2
-               WHERE id=$1 AND status='PAUSED' AND last_error LIKE 'CHECK_FAILED:%'`,
-              [workflowNode.workflow_id, checkedAt],
-            )
           }
+          await c.query(
+            `UPDATE managed_workflow
+             SET status='READY',last_error=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2
+             WHERE id=$1 AND status='PAUSED' AND last_error LIKE 'CHECK_FAILED:%'`,
+            [workflowNode.workflow_id, checkedAt],
+          )
         }
         await c.query(
           `UPDATE managed_ticket_task

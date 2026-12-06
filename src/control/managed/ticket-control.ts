@@ -291,8 +291,10 @@ export async function resumeManagedTicket(
       return failWithRollback(err(makeError('WORKSPACE_ERROR', assessment.detail)))
     }
 
+    const grantReworkHeadroom =
+      mode === 'reverify' || (row.last_error ?? '').startsWith('REWORK_LIMIT')
     await c.query(
-      mode === 'reverify'
+      grantReworkHeadroom
         ? `UPDATE managed_ticket_task
            SET status='READY',rework_count=LEAST(rework_count, 2),
                handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',

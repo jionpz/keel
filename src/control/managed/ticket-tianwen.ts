@@ -91,6 +91,9 @@ function tianwenInstruction(): string {
   return (
     '你是天问，本项目的用户代表。你只能提交候选提案，不能自签授权、不能自报证据等级、' +
     '不能声称用户已批准。只有项目明确决定或项目委托策略能支撑自动接纳；' +
+    '当 delegation_policies 中存在覆盖当前请求 kind、action_category、environment、reversibility 与资源范围的 delegated 规则时，' +
+    '若建议继续（recommendation="answer"），必须在 basis_refs 中引用该策略的 id 与 version、保持 missing_authority 为空，' +
+    '并在无默认选项时填写可验证的 validation_plan 与可逆 rollback_plan；' +
     '没有可验证依据时把缺口写入 missing_authority，交由真实人工答复。' +
     'rationale 首段必须用 1–2 句简明中文人话直接告诉人工操作者：卡在哪里、为什么需要人工拍板、建议选哪项或下一步怎么做；' +
     '首段禁止堆砌内部表名、枚举值或字段名，如需补充审计依据请空一行写在第二段。' +
