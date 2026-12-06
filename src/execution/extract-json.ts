@@ -17,9 +17,16 @@ export type ExtractStrategy = 'json-fence' | 'any-fence' | 'balanced-scan'
 
 /** 按优先级尝试三种策略 */
 export function extractJson(text: string): ExtractResult {
-  for (const [strategy, candidate] of candidates(text)) {
-    const parsed = tryParse(candidate)
-    if (parsed !== undefined) return { ok: true, value: parsed, strategy }
+  let anyFence: ExtractResult | undefined
+  for (const result of parsedFences(text)) {
+    if (result.strategy === 'json-fence') return result
+    anyFence ??= result
+  }
+  if (anyFence !== undefined) return anyFence
+
+  for (const object of balancedObjects(text)) {
+    const value = tryParse(object)
+    if (value !== undefined) return { ok: true, value, strategy: 'balanced-scan' }
   }
   return {
     ok: false,
@@ -27,27 +34,30 @@ export function extractJson(text: string): ExtractResult {
   }
 }
 
-function* candidates(text: string): Generator<[ExtractStrategy, string]> {
-  const fenceOpenings = [
-    ['json-fence', /```json\s*\n/gi],
-    ['any-fence', /```[a-z]*\s*\n/gi],
-  ] as const
+function* parsedFences(text: string): Generator<Extract<ExtractResult, { ok: true }>> {
+  const opening = /```([a-z]*)\s*\n/gi
+  const closingLine = /^[ \t]*```[ \t]*$/gm
   // 完整的字符串可以含反引号。禁止跨行匹配字符串，避免未闭合的引号吞掉闭合围栏。
   const fenceTokens = /"(?:[^"\\\r\n]|\\[^\r\n])*"|\\["\\]|```/g
-  for (const [strategy, opening] of fenceOpenings) {
-    while (opening.exec(text) !== null) {
-      const start = opening.lastIndex
-      fenceTokens.lastIndex = start
-      let token = fenceTokens.exec(text)
-      while (token !== null && token[0] !== '```') token = fenceTokens.exec(text)
-      if (token === null) break
+  for (let match = opening.exec(text); match !== null; match = opening.exec(text)) {
+    const start = opening.lastIndex
+    fenceTokens.lastIndex = start
+    let token = fenceTokens.exec(text)
+    while (token !== null && token[0] !== '```') token = fenceTokens.exec(text)
+    if (token === null) break
 
-      opening.lastIndex = fenceTokens.lastIndex
-      yield [strategy, text.slice(start, token.index)]
+    opening.lastIndex = fenceTokens.lastIndex
+    const value = tryParse(text.slice(start, token.index))
+    if (value === undefined) {
+      // 行内闭合符前须有合法 JSON，否则跳到独占一行的闭合符，避免把代码里的反引号当成边界。
+      closingLine.lastIndex = start
+      if (closingLine.exec(text) !== null) opening.lastIndex = closingLine.lastIndex
+      continue
     }
-  }
 
-  for (const object of balancedObjects(text)) yield ['balanced-scan', object]
+    const strategy = match[1]?.toLowerCase() === 'json' ? 'json-fence' : 'any-fence'
+    yield { ok: true, value, strategy }
+  }
 }
 
 /** 按出现顺序产出完整的顶层对象，忽略字符串内的括号与转义字符。 */

@@ -56,6 +56,14 @@ describe('extractJson', () => {
     expect(extractJson(text)).toEqual({ ok: true, value: null, strategy: 'any-fence' })
   })
 
+  it.each(['// 示例 ``` 仍在注释内', '// 示例以 ``` 结尾'])(
+    '跳过含行内反引号的 ts 围栏（%s）后取首个有效无标签围栏',
+    (comment) => {
+      const text = [`\`\`\`ts\n${comment}\n\`\`\``, '```\nnull\n```', '```\ntrue\n```'].join('\n')
+      expect(extractJson(text)).toEqual({ ok: true, value: null, strategy: 'any-fence' })
+    },
+  )
+
   it('跳过裸示例后取第一个有效的顶层对象', () => {
     const text = '示例 {not_json}，结果 {"a":3}，随后 {"a":4}'
     expect(extractJson(text)).toEqual({ ok: true, value: { a: 3 }, strategy: 'balanced-scan' })
