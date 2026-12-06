@@ -3,6 +3,7 @@ import { err, errorFrom, makeError, ok, type Result } from '../../contracts/erro
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { RequiredCheckFailureSummary } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
+import { type MergeBranchSyncResult, syncTicketBranchWithBase } from '../../fact/git-push.js'
 import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
@@ -38,6 +39,7 @@ export interface RecoverFailedPrChecksOptions {
   readonly taskId?: string
   readonly ciReworkLimit?: number
   readonly now?: () => string
+  readonly syncBranch?: typeof syncTicketBranchWithBase
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -191,7 +193,7 @@ async function selectRecoverableTarget(
          AND t.pending_decision_id IS NULL
          AND t.lease_token IS NULL
          AND ct.status='FAILED'
-         AND ct.failure_kind='CHECK_RED'
+         AND ct.failure_kind IN ('CHECK_RED', 'PR_CONFLICT')
          AND ct.lease_token IS NULL
          AND NOT EXISTS (
            SELECT 1 FROM managed_ticket_event e
@@ -217,8 +219,9 @@ async function selectRecoverableTarget(
 }
 
 /**
- * 在真实 CI（CHECK_RED）失败且仍有 CI 返工额度时，将失败摘要写入上下文并将 ticket
- * 免审批退回 `execute`，重新修复、验证、评审并在 `land` 队列生成新一轮 `push_and_pr` 意图；
+ * 在真实 CI（CHECK_RED）或 PR 合并冲突（PR_CONFLICT）失败且仍有 CI 返工额度时，
+ * - PR_CONFLICT 先尝试在隔离 worktree 无冲突合并目标基线（成功则直接回到 verify，冲突则携带冲突文件回到 execute 解决）；
+ * - CHECK_RED 将失败摘要写入上下文并免审批退回 `execute`，重新修复、验证、评审并在 `land` 队列生成新一轮 `push_and_pr` 意图；
  * 超过上限后保留诊断现场并开启人工恢复决策请求。
  */
 export async function recoverFailedPrChecks(
@@ -246,12 +249,30 @@ export async function recoverFailedPrChecks(
       if (!worktree.ok) return worktree
     }
 
+    let syncedOutcome: MergeBranchSyncResult | null = null
+    if (willRework && previewTarget.failure_kind === 'PR_CONFLICT') {
+      const authorized = await asRole('keel_control', (c) =>
+        checkAuthorizationAvailable(c, previewTarget, candidate.task.control_generation, nowFn()),
+      )
+      if (!authorized)
+        return err(makeError('PERMISSION_DENIED', '原 PR 绑定、授权或控制代次已失效'))
+      const syncFn = options.syncBranch ?? syncTicketBranchWithBase
+      const synced = await syncFn({
+        worktreePath: candidate.task.worktree_path,
+        remoteUrl: previewTarget.remote_url,
+        baseBranch: previewTarget.base_branch,
+        headBranch: previewTarget.head_branch,
+      })
+      if (!synced.ok) return synced
+      syncedOutcome = synced.value
+    }
+
     return await asRole('keel_control', async (c) => {
       const target = await lockCheckTargetForRecovery(c, candidate.targetId)
       if (
         target === null ||
         target.status !== 'FAILED' ||
-        target.failure_kind !== 'CHECK_RED' ||
+        (target.failure_kind !== 'CHECK_RED' && target.failure_kind !== 'PR_CONFLICT') ||
         target.lease_token !== null
       )
         return ok(null)
@@ -294,15 +315,6 @@ export async function recoverFailedPrChecks(
         if (!(await checkAuthorizationAvailable(c, target, task.control_generation, checkedAt)))
           return err(makeError('PERMISSION_DENIED', '原 PR 绑定、授权或控制代次已失效'))
 
-        const ciRework: CiReworkHandoff = {
-          target_id: target.id,
-          pr_number: target.pr_number,
-          pr_url: target.pr_url,
-          head_sha: target.head_sha,
-          round: ciReworkCount + 1,
-          limit,
-          failed_checks: failedChecks,
-        }
         const workflowNode = (
           await c.query<{ id: string; workflow_id: string; status: string }>(
             `SELECT id, workflow_id, status
@@ -313,6 +325,175 @@ export async function recoverFailedPrChecks(
             [task.id],
           )
         ).rows[0]
+
+        if (
+          target.failure_kind === 'PR_CONFLICT' &&
+          syncedOutcome !== null &&
+          syncedOutcome.status !== 'up_to_date'
+        ) {
+          const prevSync = asRecord(asRecord(task.handoff)?.merge_sync)
+          const nextSyncCount = (typeof prevSync?.count === 'number' ? prevSync.count : 0) + 1
+          if (syncedOutcome.status === 'synced') {
+            if (workflowNode !== undefined) {
+              await invalidateNodeEvidence(
+                c,
+                workflowNode.workflow_id,
+                workflowNode.id,
+                'PR_CONFLICT auto synced with base',
+                ['verify', 'review', 'land'],
+              )
+              if (workflowNode.status === 'FAILED' || workflowNode.status === 'PR_READY') {
+                await c.query(
+                  `UPDATE managed_workflow_node
+                   SET status='READY',last_error=NULL,updated_at=$2
+                   WHERE id=$1`,
+                  [workflowNode.id, checkedAt],
+                )
+              }
+              await c.query(
+                `UPDATE managed_workflow
+                 SET status='READY',last_error=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2
+                 WHERE id=$1 AND status='PAUSED' AND last_error LIKE 'CHECK_FAILED:%'`,
+                [workflowNode.workflow_id, checkedAt],
+              )
+            }
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET status='READY',
+                   current_stage='verify',
+                   handoff=(COALESCE(handoff,'{}'::jsonb) - 'merge_sync_conflict') || $2::jsonb,
+                   lease_token=NULL,
+                   lease_until=NULL,
+                   last_error=NULL,
+                   updated_at=$3
+               WHERE id=$1`,
+              [
+                task.id,
+                JSON.stringify({
+                  merge_sync: {
+                    count: nextSyncCount,
+                    base_sha: syncedOutcome.baseSha,
+                    synced_head_sha: syncedOutcome.headSha,
+                    previous_head_sha: target.head_sha,
+                    conflict: false,
+                    synced_at: checkedAt,
+                  },
+                }),
+                checkedAt,
+              ],
+            )
+            await ticketEvent(c, task.id, 'ManagedMergeBranchSynced', {
+              outboxId: null,
+              targetId: target.id,
+              syncCount: nextSyncCount,
+              baseSha: syncedOutcome.baseSha,
+              previousHeadSha: target.head_sha,
+              syncedHeadSha: syncedOutcome.headSha,
+            })
+            await ticketEvent(c, task.id, 'ManagedCiReworkRequested', {
+              targetId: target.id,
+              prNumber: target.pr_number,
+              prUrl: target.pr_url,
+              headSha: target.head_sha,
+              round: ciReworkCount + 1,
+              limit,
+              reason: 'pr_conflict_synced',
+              baseSha: syncedOutcome.baseSha,
+              syncedHeadSha: syncedOutcome.headSha,
+              failedChecks,
+            })
+            return ok({ taskId: task.id, status: 'READY', stage: 'land' })
+          }
+
+          if (workflowNode !== undefined) {
+            await invalidateNodeEvidence(
+              c,
+              workflowNode.workflow_id,
+              workflowNode.id,
+              'PR_CONFLICT requires execute conflict resolution',
+              ['execute', 'verify', 'review', 'land'],
+            )
+            if (workflowNode.status === 'FAILED' || workflowNode.status === 'PR_READY') {
+              await c.query(
+                `UPDATE managed_workflow_node
+                 SET status='READY',last_error=NULL,updated_at=$2
+                 WHERE id=$1`,
+                [workflowNode.id, checkedAt],
+              )
+            }
+            await c.query(
+              `UPDATE managed_workflow
+               SET status='READY',last_error=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2
+               WHERE id=$1 AND status='PAUSED' AND last_error LIKE 'CHECK_FAILED:%'`,
+              [workflowNode.workflow_id, checkedAt],
+            )
+          }
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='READY',
+                 current_stage='execute',
+                 handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
+                 lease_token=NULL,
+                 lease_until=NULL,
+                 last_error=NULL,
+                 updated_at=$3
+             WHERE id=$1`,
+            [
+              task.id,
+              JSON.stringify({
+                merge_sync: {
+                  count: nextSyncCount,
+                  base_sha: syncedOutcome.baseSha,
+                  previous_head_sha: target.head_sha,
+                  conflict: true,
+                  synced_at: checkedAt,
+                },
+                merge_sync_conflict: {
+                  count: nextSyncCount,
+                  base_branch: target.base_branch,
+                  base_sha: syncedOutcome.baseSha,
+                  head_sha: target.head_sha,
+                  pr_number: target.pr_number,
+                  pr_url: target.pr_url,
+                  conflict_files: [...syncedOutcome.conflictFiles],
+                  detected_at: checkedAt,
+                },
+              }),
+              checkedAt,
+            ],
+          )
+          await ticketEvent(c, task.id, 'ManagedMergeBranchSyncConflict', {
+            outboxId: null,
+            targetId: target.id,
+            syncCount: nextSyncCount,
+            baseSha: syncedOutcome.baseSha,
+            headSha: target.head_sha,
+            conflictFiles: [...syncedOutcome.conflictFiles],
+          })
+          await ticketEvent(c, task.id, 'ManagedCiReworkRequested', {
+            targetId: target.id,
+            prNumber: target.pr_number,
+            prUrl: target.pr_url,
+            headSha: target.head_sha,
+            round: ciReworkCount + 1,
+            limit,
+            reason: 'pr_conflict_rework',
+            baseSha: syncedOutcome.baseSha,
+            conflictFiles: [...syncedOutcome.conflictFiles],
+            failedChecks,
+          })
+          return ok({ taskId: task.id, status: 'READY', stage: 'land' })
+        }
+
+        const ciRework: CiReworkHandoff = {
+          target_id: target.id,
+          pr_number: target.pr_number,
+          pr_url: target.pr_url,
+          head_sha: target.head_sha,
+          round: ciReworkCount + 1,
+          limit,
+          failed_checks: failedChecks,
+        }
         if (workflowNode !== undefined) {
           await invalidateNodeEvidence(
             c,
@@ -364,7 +545,10 @@ export async function recoverFailedPrChecks(
         ciReworkCount >= limit
           ? `CI_REWORK_LIMIT: 已达 CI 自动返工上限（${ciReworkCount}/${limit}）`
           : `ATTEMPT_LIMIT: ticket 尝试预算不足，无法继续 CI 自动返工`
-      const summaryText = summarizeFailedChecksText(failedChecks)
+      const summaryText =
+        failedChecks.length === 0 && target.failure_kind === 'PR_CONFLICT'
+          ? (target.last_error ?? 'PR 与基线存在合并冲突')
+          : summarizeFailedChecksText(failedChecks)
       const opened = await openDecisionRequestForTicket(
         {
           task_id: task.id,
@@ -374,7 +558,7 @@ export async function recoverFailedPrChecks(
           decision_key: escalationDecisionKey(task, target),
           kind: 'recovery',
           question:
-            `PR #${target.pr_number}（${target.head_sha}）required checks 失败，${reasonPrefix}。` +
+            `PR #${target.pr_number}（${target.head_sha}）${target.failure_kind === 'PR_CONFLICT' ? '存在合并冲突' : 'required checks 失败'}，${reasonPrefix}。` +
             `失败摘要：${summaryText}`.slice(0, 15000),
           options: ['人工修复或调整后继续后续流程', '停止并保留 CI 失败现场'],
           action_category: 'ticket.ci.rework-limit',

@@ -80,6 +80,10 @@ export async function expandManagedTicketScopeInTx(
   task: ManagedTicketTask,
   rawPaths: readonly string[],
   controlGeneration: number,
+  meta?: {
+    readonly autoExpanded?: boolean
+    readonly reason?: string
+  },
 ): Promise<
   Result<{
     readonly previousScopePaths: readonly string[]
@@ -114,6 +118,10 @@ export async function expandManagedTicketScopeInTx(
   )
   const nextScopePaths = [...workflowNode.scope_paths, ...addedPaths]
   if (addedPaths.length > 0) {
+    const auditMeta = {
+      ...(meta?.autoExpanded === true ? { autoExpanded: true } : {}),
+      ...(meta?.reason ? { reason: meta.reason } : {}),
+    }
     await ticketEvent(c, task.id, 'ManagedTicketScopeExpanded', {
       nodeId: workflowNode.id,
       workflowId: workflowNode.workflow_id,
@@ -121,6 +129,7 @@ export async function expandManagedTicketScopeInTx(
       previousScopePaths: workflowNode.scope_paths,
       nextScopePaths,
       controlGeneration,
+      ...auditMeta,
     })
     await workflowEvent(c, workflowNode.workflow_id, 'ManagedWorkflowNodeScopeExpanded', {
       nodeId: workflowNode.id,
@@ -129,6 +138,7 @@ export async function expandManagedTicketScopeInTx(
       previousScopePaths: workflowNode.scope_paths,
       nextScopePaths,
       controlGeneration,
+      ...auditMeta,
     })
   }
   return ok({

@@ -245,6 +245,7 @@ async function bindWorkflowIssue(
   scopePaths: readonly string[] = ['*'],
   workflowSize?: 'L' | 'XL',
   workflowScopePaths: readonly string[] = scopePaths,
+  acceptance: readonly string[] = ['fixture'],
 ): Promise<void> {
   const workflowId = randomUUID()
   const nodeId = randomUUID()
@@ -292,8 +293,16 @@ async function bindWorkflowIssue(
         id,workflow_id,graph_version,node_key,ticket_id,external_issue,ticket_title,
         ticket_size,depends_on,scope_paths,acceptance,status,ticket_task_id
       ) VALUES($1,$2,1,'ticket',$3,NULL,$4,'S','[]'::jsonb,$6::jsonb,
-        '["fixture"]'::jsonb,'RUNNING',$5)`,
-      [nodeId, workflowId, task.ticket_id, task.ticket_title, taskId, JSON.stringify(scopePaths)],
+        $7::jsonb,'RUNNING',$5)`,
+      [
+        nodeId,
+        workflowId,
+        task.ticket_id,
+        task.ticket_title,
+        taskId,
+        JSON.stringify(scopePaths),
+        JSON.stringify(acceptance),
+      ],
     )
   })
 }
@@ -5769,5 +5778,384 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     if (!rejected.ok) expect(rejected.error.kind).toBe('STAGE_GATE_FAILED')
     const afterRejectedTask = await getManagedTicket(legacy.taskId)
     expect(afterRejectedTask.ok && afterRejectedTask.value.status).toBe('WAITING_HUMAN')
+  })
+
+  it('execute 最低自检标准与 acceptance_checklist、远端-only verify 提示及 adopt-commit 失效下游证据 (#350, #352)', async () => {
+    // 1. 远端-only verification_contract：verify 0 本地 + 1 远端正常通过，review 收到 verify_coverage_notice，execute/review 收到 acceptance_checklist
+    const remoteOnlyContract: RepoVerificationContract = {
+      version: '1',
+      checks: [{ id: 'ci-remote', kind: 'remote', name: 'ci/test' }],
+    }
+    const { repoId, root, taskId } = await seed({
+      files: { 'src/app.ts': 'export const a = 1\n' },
+      contract: remoteOnlyContract,
+      ticketPackage: fixtureTicketPackage({ completionTarget: 'pr_ready' }),
+    })
+    await bindWorkflowIssue(
+      repoId,
+      taskId,
+      'jionpz/keel#352',
+      ['src'],
+      undefined,
+      ['src'],
+      ['查询必须包含 unknown 状态', '新增响应金样本须被前端 mapper 消费'],
+    )
+
+    const seenSections = new Map<string, Map<string, string>>()
+    let headCommit = ''
+    const worker = workerWith(async (input) => {
+      seenSections.set(input.stage, new Map(input.context.sections.map((s) => [s.id, s.content])))
+      if (input.stage === 'execute') {
+        headCommit = await commitFile(root, 'src/app.ts', 'export const a = 2\n')
+        return success('execute', { commit: headCommit, worktree_head: headCommit })
+      }
+      if (input.stage === 'review') {
+        const diff = await diffDigest(
+          root,
+          await git(root, 'rev-parse', `${headCommit}^`),
+          headCommit,
+        )
+        if (!diff.ok) throw new Error(diff.error.detail)
+        return success('review', {
+          review: { reviewed_commit: headCommit, diff_digest: diff.value, findings: [] },
+        })
+      }
+      return success('land', {
+        land: {
+          branch: await git(root, 'rev-parse', '--abbrev-ref', 'HEAD'),
+          commit: headCommit,
+          action_intent: { kind: 'push_and_pr', remote: 'origin', pr_title: 't', pr_body: 'b' },
+        },
+      })
+    })
+
+    for (let i = 0; i < 4; i++) {
+      const tick = await tickManagedTicket(worker, taskId)
+      expect(tick.ok).toBe(true)
+    }
+
+    const executeRole = seenSections.get('execute')?.get('role') ?? ''
+    expect(executeRole).toContain('受改动模块所在测试目录及直接依赖模块的既有测试')
+    expect(executeRole).toContain('契约或消费一致性测试')
+    expect(executeRole).toContain('逐条核对全部 acceptance 验收条目')
+
+    const executeAcceptance = seenSections.get('execute')?.get('acceptance_checklist') ?? ''
+    expect(executeAcceptance).toContain('1. 查询必须包含 unknown 状态')
+    expect(executeAcceptance).toContain('2. 新增响应金样本须被前端 mapper 消费')
+    expect(executeAcceptance).toContain('scope_paths [src]')
+
+    const reviewAcceptance = seenSections.get('review')?.get('acceptance_checklist') ?? ''
+    expect(reviewAcceptance).toContain('1. 查询必须包含 unknown 状态')
+    const coverageNotice = seenSections.get('review')?.get('verify_coverage_notice') ?? ''
+    expect(coverageNotice).toContain('ci/test')
+    expect(coverageNotice).toContain('本地必要检查为 0 条')
+
+    // 2. adopt-commit 恢复时，下游 verify/review/land 旧证据一并失效
+    const adoptSeed = await seed({ files: { 'src/x.ts': 'export const x = 1\n' } })
+    await bindWorkflowIssue(adoptSeed.repoId, adoptSeed.taskId, 'jionpz/keel#350', ['src'])
+    const commit1 = await commitFile(adoptSeed.root, 'src/x.ts', 'export const x = 2\n')
+    const nodeInfo = (
+      await asRole('keel_control', (c) =>
+        c.query<{ id: string; workflow_id: string }>(
+          'SELECT id, workflow_id FROM managed_workflow_node WHERE ticket_task_id=$1',
+          [adoptSeed.taskId],
+        ),
+      )
+    ).rows[0]
+    if (!nodeInfo) throw new Error('missing node')
+
+    await asRole('keel_control', async (c) => {
+      for (const st of ['execute', 'verify', 'review', 'land'] as const) {
+        await c.query(
+          `INSERT INTO managed_workflow_evidence(
+             id,workflow_id,graph_version,node_id,source_node_id,stage,input_commit,diff_digest,
+             stage_digest,branch,target_digest,result_digest,evidence_digest,result,evidence
+           ) VALUES($1,$2,1,$3,$3,$4,$5,$6,$7,'ai/ticket-test',$8,$9,$10,'{}'::jsonb,'{}'::jsonb)`,
+          [
+            randomUUID(),
+            nodeInfo.workflow_id,
+            nodeInfo.id,
+            st,
+            commit1,
+            'a'.repeat(64),
+            'b'.repeat(64),
+            sha256CanonicalJson({ st, commit1 }),
+            'c'.repeat(64),
+            'd'.repeat(64),
+          ],
+        )
+      }
+      await c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', current_stage='execute' WHERE id=$1`,
+        [adoptSeed.taskId],
+      )
+    })
+
+    const adopted = await resumeManagedTicket(adoptSeed.taskId, new Date().toISOString(), {
+      mode: 'adopt-commit',
+    })
+    expect(adopted.ok).toBe(true)
+
+    const evidenceStatuses = await asRole('keel_control', (c) =>
+      c.query<{ stage: string; status: string }>(
+        `SELECT stage, status FROM managed_workflow_evidence WHERE node_id=$1 ORDER BY stage, status`,
+        [nodeInfo.id],
+      ),
+    )
+    expect(evidenceStatuses.rows).toEqual([
+      { stage: 'execute', status: 'INVALIDATED' },
+      { stage: 'execute', status: 'VALID' },
+      { stage: 'land', status: 'INVALIDATED' },
+      { stage: 'review', status: 'INVALIDATED' },
+      { stage: 'verify', status: 'INVALIDATED' },
+    ])
+  })
+
+  it('支撑面越界与 review finding 指向路径免人工自动扩圈，红线与外层范围外仍严格拦截 (#353)', async () => {
+    // 场景 A：execute 改动落在 workflow.scope_paths 内且仅为测试/文档支撑面 → 自动扩圈推进 verify
+    const supportSeed = await seed({ files: { 'src/app.ts': 'export const s = 1\n' } })
+    await bindWorkflowIssue(
+      supportSeed.repoId,
+      supportSeed.taskId,
+      'jionpz/keel#353-a',
+      ['src'],
+      undefined,
+      ['*'],
+    )
+    let supportHead = ''
+    const supportWorker = workerWith(async (input) => {
+      if (input.stage === 'execute') {
+        await commitFile(supportSeed.root, 'src/app.ts', 'export const s = 2\n')
+        await mkdir(join(supportSeed.root, 'web/tests'), { recursive: true })
+        await commitFile(supportSeed.root, 'web/tests/mapper.test.ts', 'export const t = 1\n')
+        await mkdir(join(supportSeed.root, 'docs'), { recursive: true })
+        supportHead = await commitFile(supportSeed.root, 'docs/spec.md', '# updated\n')
+        return success('execute', { commit: supportHead, worktree_head: supportHead })
+      }
+      throw new Error(`unexpected stage ${input.stage}`)
+    })
+    const execRes = await tickManagedTicket(supportWorker, supportSeed.taskId)
+    expect(execRes).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+    const afterSupport = await getManagedTicket(supportSeed.taskId)
+    expect(afterSupport.ok && afterSupport.value.current_stage).toBe('verify')
+
+    const expandEvents = await asRole('keel_control', (c) =>
+      c.query<{ payload: Record<string, unknown> }>(
+        `SELECT payload FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedTicketScopeExpanded'`,
+        [supportSeed.taskId],
+      ),
+    )
+    expect(expandEvents.rows).toHaveLength(1)
+    expect(expandEvents.rows[0]?.payload).toMatchObject({
+      addedPaths: ['docs/spec.md', 'web/tests/mapper.test.ts'],
+      autoExpanded: true,
+      reason: 'supporting_only_auto_expand',
+    })
+
+    // 场景 B：命中默认红线路径（.github/workflows/**）→ 禁止自动扩圈，保留 SCOPE_VIOLATION
+    const redlineSeed = await seed({ files: { 'src/app.ts': 'export const r = 1\n' } })
+    await bindWorkflowIssue(
+      redlineSeed.repoId,
+      redlineSeed.taskId,
+      'jionpz/keel#353-b',
+      ['src'],
+      undefined,
+      ['*'],
+    )
+    const redlineWorker = workerWith(async (input) => {
+      if (input.stage === 'execute') {
+        await mkdir(join(redlineSeed.root, '.github/workflows'), { recursive: true })
+        const c = await commitFile(redlineSeed.root, '.github/workflows/ci.yml', 'name: ci\n')
+        return success('execute', { commit: c, worktree_head: c })
+      }
+      throw new Error('should not proceed past execute')
+    })
+    const redlineRes = await tickManagedTicket(redlineWorker, redlineSeed.taskId)
+    expect(redlineRes).toMatchObject({ ok: true, value: { status: 'PAUSED', stage: 'execute' } })
+    const redlineTask = await getManagedTicket(redlineSeed.taskId)
+    expect(redlineTask.ok && redlineTask.value.last_error).toContain('SCOPE_VIOLATION:')
+
+    // 场景 C：review finding 要求补充 scope_paths 外前端代码 → 自动写入 scopeDelta，下轮 execute 修改并推进 verify
+    const deltaSeed = await seed({
+      files: {
+        'backend/api.ts': 'export const api = 1\n',
+        'frontend/src/mapper.ts': 'export const map = () => 1\n',
+      },
+      ticketPackage: fixtureTicketPackage({ completionTarget: 'pr_ready' }),
+    })
+    await bindWorkflowIssue(
+      deltaSeed.repoId,
+      deltaSeed.taskId,
+      'jionpz/keel#353-c',
+      ['backend'],
+      undefined,
+      ['backend', 'frontend'],
+    )
+    let deltaPhase: 'round1' | 'round2' = 'round1'
+    let deltaCommit = ''
+    let sawExpandedOnRound2 = false
+    const deltaWorker = workerWith(async (input) => {
+      if (input.stage === 'execute') {
+        if (deltaPhase === 'round1') {
+          deltaCommit = await commitFile(deltaSeed.root, 'backend/api.ts', 'export const api = 2\n')
+        } else {
+          const facts = JSON.parse(
+            input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+          ) as { workflow_node?: { scope_paths?: string[] } }
+          sawExpandedOnRound2 =
+            facts.workflow_node?.scope_paths?.includes('frontend/src/mapper.ts') === true
+          deltaCommit = await commitFile(
+            deltaSeed.root,
+            'frontend/src/mapper.ts',
+            'export const map = () => 2\n',
+          )
+        }
+        return success('execute', { commit: deltaCommit, worktree_head: deltaCommit })
+      }
+      if (input.stage === 'verify') {
+        return success('verify', {
+          worktree_head: deltaCommit,
+          checks: [
+            {
+              command: 'git status --porcelain',
+              exit_code: 0,
+              passed: true,
+              output_digest: '0'.repeat(64),
+              output_excerpt: 'clean',
+            },
+          ],
+        })
+      }
+      if (input.stage === 'review') {
+        const diff = await diffDigest(deltaSeed.root, input.baseline_commit, deltaCommit)
+        if (!diff.ok) throw new Error(diff.error.detail)
+        if (deltaPhase === 'round1') {
+          deltaPhase = 'round2'
+          return success('review', {
+            status: 'rework',
+            review: {
+              reviewed_commit: deltaCommit,
+              diff_digest: diff.value,
+              findings: [
+                {
+                  id: 'f-mapper',
+                  severity: 'high',
+                  summary: '需要同步更新前端消费方 frontend/src/mapper.ts',
+                  disposition: 'open',
+                  reason: '新增接口字段必须在 `frontend/src/mapper.ts` 中映射',
+                },
+              ],
+            },
+          })
+        }
+        return success('review', {
+          review: {
+            reviewed_commit: deltaCommit,
+            diff_digest: diff.value,
+            findings: [],
+          },
+        })
+      }
+      return success('land', {
+        land: {
+          branch: 'ai/ticket-test',
+          commit: deltaCommit,
+          action_intent: {
+            kind: 'push_and_pr',
+            remote: 'origin',
+            pr_title: 'fixture ticket',
+            pr_body: 'fixture body',
+          },
+        },
+      })
+    })
+    for (let i = 0; i < 7; i++) {
+      const tick = await tickManagedTicket(deltaWorker, deltaSeed.taskId)
+      expect(tick.ok).toBe(true)
+    }
+    expect(sawExpandedOnRound2).toBe(true)
+    const deltaFinal = await getManagedTicket(deltaSeed.taskId)
+    expect(deltaFinal.ok && deltaFinal.value.status).toBe('WAITING_GATEWAY')
+
+    // 场景 D：review finding 指向 workflow_scope_paths 外路径时，不自动越过外层边界，且报错标注范围矛盾
+    const conflictSeed = await seed({
+      files: {
+        'backend/api.ts': 'export const api = 1\n',
+        'frontend/src/mapper.ts': 'export const map = () => 1\n',
+      },
+    })
+    await bindWorkflowIssue(
+      conflictSeed.repoId,
+      conflictSeed.taskId,
+      'jionpz/keel#353-d',
+      ['backend'],
+      undefined,
+      ['backend'],
+    )
+    let conflictCommit = ''
+    let conflictRound: 'r1' | 'r2' = 'r1'
+    const conflictWorker = workerWith(async (input) => {
+      if (input.stage === 'execute') {
+        if (conflictRound === 'r1') {
+          conflictCommit = await commitFile(
+            conflictSeed.root,
+            'backend/api.ts',
+            'export const api = 2\n',
+          )
+        } else {
+          conflictCommit = await commitFile(
+            conflictSeed.root,
+            'frontend/src/mapper.ts',
+            'export const map = () => 2\n',
+          )
+        }
+        return success('execute', { commit: conflictCommit, worktree_head: conflictCommit })
+      }
+      if (input.stage === 'verify') {
+        return success('verify', {
+          worktree_head: conflictCommit,
+          checks: [
+            {
+              command: 'git status --porcelain',
+              exit_code: 0,
+              passed: true,
+              output_digest: '0'.repeat(64),
+              output_excerpt: 'clean',
+            },
+          ],
+        })
+      }
+      if (input.stage === 'review') {
+        const diff = await diffDigest(conflictSeed.root, input.baseline_commit, conflictCommit)
+        if (!diff.ok) throw new Error(diff.error.detail)
+        conflictRound = 'r2'
+        return success('review', {
+          status: 'rework',
+          review: {
+            reviewed_commit: conflictCommit,
+            diff_digest: diff.value,
+            findings: [
+              {
+                id: 'f-outside-wf',
+                severity: 'high',
+                summary: '需要同步更新 frontend/src/mapper.ts',
+                disposition: 'open',
+                reason: '前端消费尚未更新',
+              },
+            ],
+          },
+        })
+      }
+      throw new Error('unexpected land')
+    })
+    for (let i = 0; i < 4; i++) {
+      await tickManagedTicket(conflictWorker, conflictSeed.taskId)
+    }
+    const conflictTask = await getManagedTicket(conflictSeed.taskId)
+    expect(conflictTask.ok && conflictTask.value.status).toBe('PAUSED')
+    expect(conflictTask.ok && conflictTask.value.last_error).toContain('SCOPE_VIOLATION:')
+    expect(conflictTask.ok && conflictTask.value.last_error).toContain(
+      '来自本票历史 review finding 要求，存在范围矛盾',
+    )
   })
 })

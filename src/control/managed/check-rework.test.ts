@@ -108,6 +108,7 @@ class TrackingPullRequestGateway implements PullRequestGateway {
 
 class DynamicChecksGateway implements RequiredCheckGateway {
   readonly bySha = new Map<string, readonly RequiredCheckFact[]>()
+  readonly patchBySha = new Map<string, Partial<RequiredCheckSnapshot>>()
 
   async observeRequiredChecks(
     input: RequiredCheckObservationInput,
@@ -126,6 +127,7 @@ class DynamicChecksGateway implements RequiredCheckGateway {
       headSha: sha,
       observedAt: input.observedAt,
       checks,
+      ...this.patchBySha.get(sha),
     })
   }
 }
@@ -631,5 +633,230 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
       return { wfStatus: wf?.status, nodeStatus: node?.status }
     })
     expect(state).toEqual({ wfStatus: 'WAITING_HUMAN', nodeStatus: 'WAITING_HUMAN' })
+  })
+
+  it('PR_CONFLICT 无冲突时免人工本地同步基线并直接从 verify 重走，不报 WORKTREE_DRIFT (#351)', async () => {
+    const seeded = await setupRepoAndTask()
+    const pullRequests = new TrackingPullRequestGateway()
+    const checks = new DynamicChecksGateway()
+    const push = new GitCliPushGateway(null)
+    const worker = makeWorker({ root: seeded.root, baseline: seeded.baseline })
+
+    const sha1 = await driveTicketToGateway(seeded.taskId, worker)
+    expect((await runActionGatewayOnce({ push, pullRequests, now: () => NOW })).ok).toBe(true)
+
+    // 推进远端 main（不与 app.ts 冲突），并标记 PR_CONFLICT
+    await git(seeded.root, 'push', seeded.remote, 'main:main')
+    const upstream = await mkdtemp(join(tmpdir(), 'keel-pr-conflict-clean-'))
+    await run('git', ['clone', '--branch', 'main', seeded.remote, upstream])
+    await git(upstream, 'config', 'user.name', 'Upstream')
+    await git(upstream, 'config', 'user.email', 'upstream@example.test')
+    await writeFile(join(upstream, 'UPSTREAM.md'), '# upstream\n')
+    await git(upstream, 'add', '-A')
+    await git(upstream, 'commit', '-m', 'upstream doc')
+    await git(upstream, 'push', 'origin', 'HEAD:main')
+
+    checks.bySha.set(sha1, [])
+    checks.patchBySha.set(sha1, { prMergeable: false, prMergeableState: 'dirty' })
+    const failed = await runCheckGatewayOnce({ checks, now: () => LATER })
+    expect(failed.ok && failed.value?.status).toBe('FAILED')
+    expect(failed.ok && failed.value?.error).toContain('PR_CONFLICT:')
+
+    // 第一轮 tick 自动调用 recoverFailedPrChecks 同步基线并置回 READY/verify
+    const recoveredTick = await tickManagedTicket(worker, seeded.taskId)
+    expect(recoveredTick).toEqual({
+      ok: true,
+      value: { taskId: seeded.taskId, status: 'READY', stage: 'land' },
+    })
+    const syncedTask = await getManagedTicket(seeded.taskId)
+    expect(syncedTask.ok && syncedTask.value.status).toBe('READY')
+    expect(syncedTask.ok && syncedTask.value.current_stage).toBe('verify')
+    const syncedHead = await git(seeded.root, 'rev-parse', 'HEAD')
+    expect(syncedHead).not.toBe(sha1)
+
+    // 后续 verify -> review -> land 顺利推进，不报 WORKTREE_DRIFT
+    const nextSha = await driveTicketToGateway(seeded.taskId, worker)
+    expect(nextSha).toBe(syncedHead)
+    expect((await runActionGatewayOnce({ push, pullRequests, now: () => LATER })).ok).toBe(true)
+
+    checks.bySha.set(nextSha, [
+      {
+        name: 'ci/test',
+        source: 'check_run',
+        conclusion: 'success',
+        externalId: 'run-clean-sync',
+        detailsUrl: null,
+      },
+    ])
+    checks.patchBySha.set(nextSha, { prMergeable: true, prMergeableState: 'clean' })
+    const ready = await runCheckGatewayOnce({ checks, now: () => LATER })
+    expect(ready.ok && ready.value?.status).toBe('READY')
+    const finalTask = await getManagedTicket(seeded.taskId)
+    expect(finalTask.ok && finalTask.value.status).toBe('PR_READY')
+  })
+
+  it('PR_CONFLICT 存在真实文件冲突时退回 execute 离线合并基线，且上游越界文件不触发 SCOPE_VIOLATION (#351)', async () => {
+    const seeded = await setupRepoAndTask()
+    const pullRequests = new TrackingPullRequestGateway()
+    const checks = new DynamicChecksGateway()
+    const push = new GitCliPushGateway(null)
+    const executeContexts: Context[] = []
+    let mode: 'initial' | 'resolve_conflict' = 'initial'
+    const worker: ManagedTicketWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      async run({ stage, context }) {
+        if (stage === 'execute') {
+          executeContexts.push(context)
+          if (mode === 'initial') {
+            await writeFile(join(seeded.root, 'app.ts'), 'export const value = 1\n')
+            await git(seeded.root, 'add', '-A')
+            await git(seeded.root, 'commit', '-m', 'ticket change')
+          } else {
+            const facts = JSON.parse(
+              context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+            ) as { merge_sync_conflict?: { base_sha?: string; conflict_files?: string[] } }
+            const baseSha = facts.merge_sync_conflict?.base_sha
+            if (!baseSha) throw new Error('missing merge_sync_conflict.base_sha')
+            await run('git', ['-C', seeded.root, 'merge', '--no-edit', baseSha], {
+              encoding: 'utf8',
+            }).catch(() => undefined)
+            await writeFile(join(seeded.root, 'app.ts'), 'export const value = 42\n')
+            await git(seeded.root, 'add', 'app.ts')
+            await git(seeded.root, 'commit', '--no-edit')
+          }
+          const commit = await git(seeded.root, 'rev-parse', 'HEAD')
+          return {
+            ok: true,
+            value: {
+              usage: { tokens_in: 10, tokens_out: 10, cost_usd: 0.01, cost_basis: 'estimated' },
+              output: {
+                schema_version: '1.0',
+                stage: 'execute',
+                status: 'completed',
+                summary: 'committed',
+                commit,
+              },
+            },
+          }
+        }
+        return makeWorker({ root: seeded.root, baseline: seeded.baseline }).run({
+          stage,
+          context,
+        } as never)
+      },
+    }
+
+    // 绑定 scope_paths=['app.ts'] 的 workflow 节点，验证上游改动 UPSTREAM_ONLY.md 不会误判 SCOPE_VIOLATION
+    const taskRes = await getManagedTicket(seeded.taskId)
+    if (!taskRes.ok) throw new Error('missing task')
+    const workflowId = randomUUID()
+    const nodeId = randomUUID()
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO managed_workflow(
+           id,repo_id,package_digest,repo_config_digest,baseline_commit,worktree_root,
+           request,scope_paths,completion_target,status,current_graph_version
+         ) VALUES($1,$2,$3,$4,$5,'/tmp/wf-conflict','conflict test','["app.ts"]'::jsonb,'pr_ready','RUNNING',1)`,
+        [workflowId, seeded.repoId, taskRes.value.package_digest, 'a'.repeat(64), seeded.baseline],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_graph(workflow_id,version,plan_digest,plan)
+         VALUES($1,1,$2,'{}'::jsonb)`,
+        [workflowId, 'b'.repeat(64)],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_node(
+           id,workflow_id,graph_version,node_key,ticket_id,ticket_title,
+           ticket_size,depends_on,scope_paths,acceptance,status,ticket_task_id
+         ) VALUES($1,$2,1,'n1','T-CONFLICT','conflict node','S','[]'::jsonb,
+                  '["app.ts"]'::jsonb,'["pass"]'::jsonb,'RUNNING',$3)`,
+        [nodeId, workflowId, seeded.taskId],
+      )
+    })
+
+    const sha1 = await driveTicketToGateway(seeded.taskId, worker)
+    expect((await runActionGatewayOnce({ push, pullRequests, now: () => NOW })).ok).toBe(true)
+
+    // 推进远端 main：同时修改 app.ts（冲突）与 UPSTREAM_ONLY.md（scope 外文件）
+    await git(seeded.root, 'push', seeded.remote, 'main:main')
+    const upstream = await mkdtemp(join(tmpdir(), 'keel-pr-conflict-dirty-'))
+    await run('git', ['clone', '--branch', 'main', seeded.remote, upstream])
+    await git(upstream, 'config', 'user.name', 'Upstream')
+    await git(upstream, 'config', 'user.email', 'upstream@example.test')
+    await writeFile(join(upstream, 'app.ts'), 'export const value = 999\n')
+    await writeFile(join(upstream, 'UPSTREAM_ONLY.md'), '# upstream only\n')
+    await git(upstream, 'add', '-A')
+    await git(upstream, 'commit', '-m', 'upstream conflict change')
+    const upstreamSha = await git(upstream, 'rev-parse', 'HEAD')
+    await git(upstream, 'push', 'origin', 'HEAD:main')
+
+    checks.bySha.set(sha1, [])
+    checks.patchBySha.set(sha1, { prMergeable: false, prMergeableState: 'dirty' })
+    expect((await runCheckGatewayOnce({ checks, now: () => LATER })).ok).toBe(true)
+
+    // 自动冲突检测回退到 READY/execute
+    mode = 'resolve_conflict'
+    expect(await tickManagedTicket(worker, seeded.taskId)).toEqual({
+      ok: true,
+      value: { taskId: seeded.taskId, status: 'READY', stage: 'land' },
+    })
+    const conflictTask = await getManagedTicket(seeded.taskId)
+    expect(conflictTask.ok && conflictTask.value.status).toBe('READY')
+    expect(conflictTask.ok && conflictTask.value.current_stage).toBe('execute')
+
+    // 运行 execute -> verify -> review -> land 直到 WAITING_GATEWAY，不触发 SCOPE_VIOLATION
+    const sha2 = await driveTicketToGateway(seeded.taskId, worker)
+    expect(sha2).not.toBe(sha1)
+    const conflictSection = executeContexts
+      .at(-1)
+      ?.sections.find((s) => s.id === 'merge_sync_conflict')
+    expect(conflictSection?.content).toContain(upstreamSha)
+    expect(conflictSection?.content).toContain('app.ts')
+    expect(conflictSection?.content).toContain('refs/keel/sync-base')
+
+    expect((await runActionGatewayOnce({ push, pullRequests, now: () => LATER })).ok).toBe(true)
+    checks.bySha.set(sha2, [
+      {
+        name: 'ci/test',
+        source: 'check_run',
+        conclusion: 'success',
+        externalId: 'run-resolved',
+        detailsUrl: null,
+      },
+    ])
+    checks.patchBySha.set(sha2, { prMergeable: true, prMergeableState: 'clean' })
+    const ready = await runCheckGatewayOnce({ checks, now: () => LATER })
+    expect(ready.ok && ready.value?.status).toBe('READY')
+  })
+
+  it('CHECK_NOT_TRIGGERED 不触发自动 CI 代码返工 (#351)', async () => {
+    const seeded = await setupRepoAndTask()
+    const pullRequests = new TrackingPullRequestGateway()
+    const checks = new DynamicChecksGateway()
+    const push = new GitCliPushGateway(null)
+    const worker = makeWorker({ root: seeded.root, baseline: seeded.baseline })
+
+    const sha1 = await driveTicketToGateway(seeded.taskId, worker)
+    expect((await runActionGatewayOnce({ push, pullRequests, now: () => NOW })).ok).toBe(true)
+
+    checks.bySha.set(sha1, [])
+    checks.patchBySha.set(sha1, { prMergeable: true, prMergeableState: 'clean' })
+    await runCheckGatewayOnce({
+      checks,
+      untriggeredTimeoutMs: 5 * 60_000,
+      now: () => '2026-11-11T00:00:10.000Z',
+    })
+    const notTriggered = await runCheckGatewayOnce({
+      checks,
+      untriggeredTimeoutMs: 5 * 60_000,
+      now: () => '2026-11-11T00:05:10.000Z',
+    })
+    expect(notTriggered.ok && notTriggered.value?.status).toBe('FAILED')
+    expect(notTriggered.ok && notTriggered.value?.error).toContain('CHECK_NOT_TRIGGERED:')
+    expect(await recoverFailedPrChecks({ taskId: seeded.taskId })).toEqual({
+      ok: true,
+      value: null,
+    })
   })
 })

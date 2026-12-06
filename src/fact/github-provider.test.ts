@@ -1390,6 +1390,38 @@ describe('observeRequiredChecks', () => {
       failureExcerpt: 'deploy failed with ***',
     })
   })
+
+  it('observeRequiredChecks 带出 prMergeable 与 prMergeableState，且 unknown 收敛为 dirty 不误报 CONFLICT (#351)', async () => {
+    let calls = 0
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls/7'), () => {
+      calls++
+      if (calls === 1) {
+        return {
+          status: 200,
+          json: {
+            ...pullRequest(CI_SHA),
+            mergeable: null,
+            mergeable_state: 'unknown',
+          },
+        }
+      }
+      return {
+        status: 200,
+        json: {
+          ...pullRequest(CI_SHA),
+          mergeable: false,
+          mergeable_state: 'dirty',
+        },
+      }
+    })
+    ciRoutes({ checks: [], statuses: [] })
+    const result = await provider().observeRequiredChecks(input)
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.value.prMergeable).toBe(false)
+    expect(result.value.prMergeableState).toBe('dirty')
+    expect(result.value.checks).toEqual([])
+  })
 })
 
 // ──────────────────── #1-11 · ownerRepo 解析(验收 cleanup 复用)────────────────────

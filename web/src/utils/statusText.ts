@@ -12,6 +12,8 @@ const MANAGED_STATUS_LABELS: Readonly<Record<string, string>> = {
   CHECKING: 'CI 检查中',
   PR_READY: '已完成',
   PR_CHECKS_FAILED: 'CI 未通过',
+  PR_CONFLICT: 'PR 合并冲突',
+  CHECK_NOT_TRIGGERED: 'CI 未触发',
   MERGING: '正在合并',
   MERGED: '已合并',
   ARCHIVED: '已完成',

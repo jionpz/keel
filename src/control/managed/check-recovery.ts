@@ -33,9 +33,14 @@ function decisionKey(task: ManagedTicketTask, target: ManagedCheckTargetRecord):
 
 function failureCanBeObserved(target: ManagedCheckTargetRecord): boolean {
   if (target.failure_kind !== null)
-    return target.failure_kind === 'CHECK_RED' || target.failure_kind === 'CHECK_TIMEOUT'
+    return (
+      target.failure_kind === 'CHECK_RED' ||
+      target.failure_kind === 'CHECK_TIMEOUT' ||
+      target.failure_kind === 'CHECK_NOT_TRIGGERED'
+    )
   return (
     target.last_error?.startsWith('CHECK_TIMEOUT:') === true ||
+    target.last_error?.startsWith('CHECK_NOT_TRIGGERED:') === true ||
     target.last_error?.startsWith('required check 未成功：') === true
   )
 }

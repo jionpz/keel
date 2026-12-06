@@ -261,8 +261,9 @@ export function verifyElevatedReviewGate(
 }
 
 /**
- * 解析评估红线与文件数时的有效基线：若任务经历过无冲突 base 同步，
- * 只计算同步后的 base_sha..head 自身变更，避免上游提交污染红线判定。
+ * 解析评估红线与文件数时的有效基线：若任务经历过 base 同步（无冲突自动合并或 execute
+ * 解决冲突后合并），只要 sync.base_sha 已成为当前提交祖先，就只计算 base_sha..head 自身变更，
+ * 避免上游提交污染红线或 scope 判定。
  */
 export async function effectiveRedlineBaseline(
   worktreePath: string,
@@ -274,7 +275,6 @@ export async function effectiveRedlineBaseline(
   const syncBase = typeof sync?.base_sha === 'string' ? sync.base_sha : null
   if (
     syncBase !== null &&
-    sync?.conflict !== true &&
     GIT_SHA.test(syncBase) &&
     (await isAncestor(worktreePath, syncBase, headSha))
   ) {
