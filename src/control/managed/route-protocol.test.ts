@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { JstackRoutePlan } from '../../generated/managed.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import {
   buildTicketPackageForNode,
   type RouteSize,
@@ -8,7 +9,6 @@ import {
   validateRoutePackage,
   validateRoutePlan,
 } from './route-protocol.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from './route-test-utils.js'
 import { validateTicketPackage } from './ticket-protocol.js'
 
 const SCOPE = ['src'] as const

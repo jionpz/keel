@@ -20,7 +20,6 @@ import {
   createProjectMemorySummary,
   getProjectMemoryState,
 } from '../control/managed/memory-store.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../control/managed/route-test-utils.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import type { ServiceSignalSource } from '../control/service/runtime.js'
@@ -30,6 +29,7 @@ import { GitHubProvider } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../generated/managed.js'
 import { sha256Text } from '../shared/canonical-json.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../test-support/route-test-utils.js'
 import { serveMain } from './service.js'
 
 vi.setConfig({ testTimeout: 30_000 })

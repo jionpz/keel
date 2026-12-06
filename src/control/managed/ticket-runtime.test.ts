@@ -19,6 +19,7 @@ import {
   MANAGED_STAGE_TIMEOUT_MS,
   managedExecutionLeaseSeconds,
 } from '../../shared/managed-limits.js'
+import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { enqueueActionIntent } from './action-store.js'
 import {
   answerManagedTicketDecision,
@@ -36,7 +37,6 @@ import {
   tickManagedTicket,
 } from './ticket-runtime.js'
 import { claimManagedTicketTask, listManagedTicketStages } from './ticket-store.js'
-import { fixtureTicketPackage } from './ticket-test-utils.js'
 import { runTicketTianwen, tickPendingTicketTianwen } from './ticket-tianwen.js'
 import { diffDigest } from './ticket-workspace.js'
 

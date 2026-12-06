@@ -27,6 +27,10 @@ import type {
 } from '../../contracts/required-checks.js'
 import { asOwner, asOwnerTx, asRole, closePool } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
+import {
+  fixtureTicketPackage,
+  waitForTicketLockWaiter,
+} from '../../test-support/ticket-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { enqueueActionIntent } from './action-store.js'
 import { evaluateRequiredChecks, runCheckGatewayOnce } from './check-gateway.js'
@@ -46,7 +50,6 @@ import {
 } from './decision-store.js'
 import { pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import { createManagedTicketTask, getManagedTicket } from './ticket-runtime.js'
-import { fixtureTicketPackage, waitForTicketLockWaiter } from './ticket-test-utils.js'
 import { diffDigest } from './ticket-workspace.js'
 
 // 这些用例会真实启动 PostgreSQL、Git 子进程并执行多阶段编排；5 秒默认预算在隔离环境中会截断正常执行。

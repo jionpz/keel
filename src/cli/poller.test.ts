@@ -4,7 +4,6 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ok } from '../contracts/errors.js'
-import { DEFAULT_MAX_RUNNING_RUNS } from '../control/concurrency/limits.js'
 import type { IssueList, ListedIssue } from '../fact/github-provider.js'
 import type { ResidentLock } from '../fact/resident-lock.js'
 import {
@@ -16,6 +15,7 @@ import {
 } from '../ingress/poller.js'
 import type { CancelOutcome, IngestedTask, IssueState } from '../ingress/reconcile.js'
 import {
+  DEFAULT_MAX_RUNNING_RUNS,
   MAX_INGRESS_CONCURRENCY,
   type PollerMainDeps,
   parseConcurrency,

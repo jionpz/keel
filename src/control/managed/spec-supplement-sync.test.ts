@@ -12,8 +12,9 @@ import type { IssueComment, IssueCommentPage } from '../../contracts/issue-gatew
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { IssueInfo } from '../../fact/github-provider.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
+import { fixtureRoutePackage } from '../../test-support/route-test-utils.js'
+import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { parseTrustedSpecAuthorsFlag, sanitizeIssueBodyForSpec } from '../trusted-comments.js'
-import { fixtureRoutePackage } from './route-test-utils.js'
 import {
   selectActiveSpecSupplementsForContext,
   syncManagedSpecSupplements,
@@ -23,7 +24,6 @@ import {
   type ManagedTicketWorker,
   tickManagedTicket,
 } from './ticket-runtime.js'
-import { fixtureTicketPackage } from './ticket-test-utils.js'
 
 vi.setConfig({ testTimeout: 30_000 })
 

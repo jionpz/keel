@@ -39,20 +39,20 @@ import { handleAutomationApiRequest } from '../control/managed/automation-api.js
 import { createAutomationToken } from '../control/managed/automation-token-store.js'
 import { runCheckGatewayOnce } from '../control/managed/check-gateway.js'
 import { recordDelegationPolicy } from '../control/managed/decision-store.js'
-import { fixtureRoutePackage } from '../control/managed/route-test-utils.js'
 import { syncManagedSpecSupplements } from '../control/managed/spec-supplement-sync.js'
 import {
   createManagedTicketTask,
   type ManagedTicketWorker,
   tickManagedTicket,
 } from '../control/managed/ticket-runtime.js'
-import { fixtureTicketPackage } from '../control/managed/ticket-test-utils.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
 import { asOwner, closePool } from '../fact/db.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
 import type { DelegationPolicyVersion } from '../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../shared/canonical-json.js'
 import { listenTestServer } from '../test-support/http-server.js'
+import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
+import { fixtureTicketPackage } from '../test-support/ticket-test-utils.js'
 import { registerRepoMain } from './register-repo.js'
 
 vi.setConfig({ testTimeout: 60_000 })

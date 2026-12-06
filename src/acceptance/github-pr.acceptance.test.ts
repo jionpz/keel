@@ -24,7 +24,6 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { GitWorkspace } from '../fact/git-workspace.js'
 import { readTokenFromEnv } from '../fact/github-auth.js'
 import { GitHubProvider, ownerRepo } from '../fact/github-provider.js'
 
@@ -73,33 +72,31 @@ describe('真实 GitHub PR / CI(需要凭据与远程仓库)', () => {
   it('push → 创建 PR → 幂等复用 → CI 回读', { timeout: 300_000 }, async () => {
     if (remote === undefined) throw new Error('缺少 KEEL_TEST_REMOTE_REPO')
     const provider = new GitHubProvider({ token: requireToken() })
-    const git = new GitWorkspace({ root })
     const repoId = randomUUID()
     const taskId = randomUUID()
-
-    // ── A. 本地裸仓库从真实远程克隆 ──
-    const prepared = await git.prepareProject({ mode: 'managed', repoId }, remote, 'main')
-    expect(prepared.ok, prepared.ok ? '' : `克隆失败:${prepared.error.detail}`).toBe(true)
-    if (!prepared.ok) return
-    const project = prepared.value
-
-    // ── B. worktree + 提交 + push ──
-    const wt = await git.ensureWorktree(project, taskId)
-    expect(wt.ok).toBe(true)
-    if (!wt.ok) return
-    writeFileSync(join(wt.value.path, '.keel-acc.txt'), `keel acceptance ${taskId}\n`)
-    const commit = await git.commitAll(taskId, `keel: acceptance ${taskId.slice(0, 8)}`)
-    expect(commit.ok && commit.value !== null, '应有真实提交').toBe(true)
-
-    const push = await git.push(project, taskId, remote)
-    expect(push.ok, push.ok ? '' : `push 失败:${push.error.detail}`).toBe(true)
-    if (!push.ok) return
-
-    const headSha = await git.headSha(project, taskId)
-    expect(headSha.ok).toBe(true)
-    if (!headSha.ok) return
-
     const headBranch = `ai/task-${taskId.slice(0, 8)}`
+    const wtPath = join(root, 'worktree')
+
+    // ── A. 克隆主分支并创建独立分支提交与 push ──
+    execFileSync('git', ['clone', '--single-branch', '--branch', 'main', remote, wtPath], {
+      stdio: 'pipe',
+    })
+    execFileSync('git', ['-C', wtPath, 'checkout', '-b', headBranch], { stdio: 'pipe' })
+    execFileSync('git', ['-C', wtPath, 'config', 'user.name', 'Keel'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', wtPath, 'config', 'user.email', 'keel@localhost'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', wtPath, 'config', 'commit.gpgsign', 'false'], { stdio: 'pipe' })
+    writeFileSync(join(wtPath, '.keel-acc.txt'), `keel acceptance ${taskId}\n`)
+    execFileSync('git', ['-C', wtPath, 'add', '.'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', wtPath, 'commit', '-m', `keel: acceptance ${taskId.slice(0, 8)}`], {
+      stdio: 'pipe',
+    })
+    execFileSync('git', ['-C', wtPath, 'push', remote, `HEAD:refs/heads/${headBranch}`], {
+      stdio: 'pipe',
+    })
+    const headShaValue = execFileSync('git', ['-C', wtPath, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+    }).trim()
+
     let prNumber: number | undefined
     try {
       // ── C. 真实创建 PR ──
@@ -109,7 +106,7 @@ describe('真实 GitHub PR / CI(需要凭据与远程仓库)', () => {
         baseBranch: 'main',
         headBranch,
         title: `[keel-acc] ${taskId.slice(0, 8)}`,
-        body: `Keel 真实 GitHub 验收测试。\n\ntask: \`${taskId}\`\nhead: ${headSha.value}`,
+        body: `Keel 真实 GitHub 验收测试。\n\ntask: \`${taskId}\`\nhead: ${headShaValue}`,
       })
       expect(created.ok, created.ok ? '' : `建 PR 失败:${created.error.detail}`).toBe(true)
       if (!created.ok) return
@@ -136,7 +133,7 @@ describe('真实 GitHub PR / CI(需要凭据与远程仓库)', () => {
         token: requireToken(),
         pollIntervalMs: 5_000,
         pollTimeoutMs: 300_000,
-      }).waitForCi({ repoId, remoteUrl: remote, headSha: headSha.value, prNumber })
+      }).waitForCi({ repoId, remoteUrl: remote, headSha: headShaValue, prNumber })
       expect(ci.ok, ci.ok ? '' : `CI 查询失败:${ci.error.detail}`).toBe(true)
       if (!ci.ok) return
       expect(ci.value).toBe('passed')

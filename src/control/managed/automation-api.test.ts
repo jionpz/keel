@@ -33,6 +33,7 @@ import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import {
   createAutomationToken,
@@ -41,7 +42,6 @@ import {
 } from './automation-token-store.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { recordDelegationPolicy } from './decision-store.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from './route-test-utils.js'
 import { getManagedTicket, type ManagedTicketWorker } from './ticket-runtime.js'
 import { diffDigest } from './ticket-workspace.js'
 import {

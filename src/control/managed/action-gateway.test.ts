@@ -18,6 +18,7 @@ import type { ManagedActionGatewayResult } from '../../contracts/managed.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, ManagedExecutionPermit } from '../../generated/managed.js'
+import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
 import {
   type ManagedActionGatewayDeps,
@@ -44,7 +45,6 @@ import {
 } from './decision-store.js'
 import { pauseManagedTicket } from './ticket-control.js'
 import { createManagedTicketTask, getManagedTicket } from './ticket-runtime.js'
-import { fixtureTicketPackage } from './ticket-test-utils.js'
 import { diffDigest } from './ticket-workspace.js'
 
 const run = promisify(execFile)

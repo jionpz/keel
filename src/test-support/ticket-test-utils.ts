@@ -1,11 +1,11 @@
 import { readFileSync } from 'node:fs'
 import type { PoolClient } from 'pg'
 import { expect } from 'vitest'
-import type { ManagedTicketStageInput, ManagedTicketStageName } from '../../contracts/managed.js'
-import type { StageNeed, ToolPolicyDocument } from '../../execution/tool-policy.js'
-import type { JstackTicketPackage } from '../../generated/managed.js'
-import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
-import { ticketPackageDigest } from './ticket-protocol.js'
+import type { ManagedTicketStageInput, ManagedTicketStageName } from '../contracts/managed.js'
+import { ticketPackageDigest } from '../control/managed/ticket-protocol.js'
+import type { StageNeed, ToolPolicyDocument } from '../execution/tool-policy.js'
+import type { JstackTicketPackage } from '../generated/managed.js'
+import { sha256CanonicalJson, sha256Text } from '../shared/canonical-json.js'
 
 export type PackageCapabilityMode = 'legacy' | 'transitional' | 'needs-only'
 
@@ -65,7 +65,7 @@ export const TICKET_PROVIDERS = [
 
 export function fixtureToolPolicy(): ToolPolicyDocument {
   const raw = JSON.parse(
-    readFileSync(new URL('../../../config/jstack-tools.json', import.meta.url), 'utf8'),
+    readFileSync(new URL('../../config/jstack-tools.json', import.meta.url), 'utf8'),
   ) as RawToolPolicy
   const policy = {
     protocol_version: '1.0' as const,

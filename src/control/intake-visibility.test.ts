@@ -12,6 +12,7 @@ import { GitHubProvider, type IssueList } from '../fact/github-provider.js'
 import { createStopToken, type RepoRow, runPollerForever, scanOnce } from '../ingress/poller.js'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
 import { listenTestServer } from '../test-support/http-server.js'
+import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import {
   clearIssueIntakeStatus,
   intakeStatusMarker,
@@ -22,7 +23,6 @@ import {
 } from './intake-visibility.js'
 import { handleAutomationApiRequest } from './managed/automation-api.js'
 import { createAutomationToken } from './managed/automation-token-store.js'
-import { fixtureRoutePackage } from './managed/route-test-utils.js'
 
 vi.setConfig({ testTimeout: 30_000 })
 

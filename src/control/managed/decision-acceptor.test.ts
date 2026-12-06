@@ -552,12 +552,14 @@ describe('确定性决策接纳器', () => {
     const p = proposal(req, {
       basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
     })
+    const baseRule = policy().rules[0]
+    if (baseRule === undefined) throw new Error('expected base rule')
     const otherPolicy = policy({
       id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
       policy_id: 'other.defaults',
       rules: [
         {
-          ...policy().rules[0],
+          ...baseRule,
           id: 'other-rule',
           impact_limits: {
             environments: ['local'],
@@ -580,7 +582,7 @@ describe('确定性决策接纳器', () => {
     const denyPolicy = policy({
       id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
       policy_id: 'deny.defaults',
-      rules: [{ ...policy().rules[0], id: 'deny-all', mode: 'deny' }],
+      rules: [{ ...baseRule, id: 'deny-all', mode: 'deny' }],
     })
     const denied = acceptDecision(
       input({
@@ -597,6 +599,8 @@ describe('确定性决策接纳器', () => {
     const p = proposal(req, {
       basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
     })
+    const baseRule = policy().rules[0]
+    if (baseRule === undefined) throw new Error('expected base rule')
     const result = acceptDecision(
       input({
         request: req,
@@ -604,7 +608,7 @@ describe('确定性决策接纳器', () => {
         policy: policy({
           rules: [
             {
-              ...policy().rules[0],
+              ...baseRule,
               decision_kinds: ['approval'],
               resource_selectors: ['docs/report.md'],
             },
@@ -624,6 +628,8 @@ describe('确定性决策接纳器', () => {
     const p = proposal(req, {
       basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
     })
+    const baseRule = policy().rules[0]
+    if (baseRule === undefined) throw new Error('expected base rule')
     const result = acceptDecision(
       input({
         request: req,
@@ -631,7 +637,7 @@ describe('确定性决策接纳器', () => {
         policy: policy({
           rules: [
             {
-              ...policy().rules[0],
+              ...baseRule,
               decision_kinds: ['approval'],
               resource_selectors: ['*'],
             },
@@ -647,6 +653,8 @@ describe('确定性决策接纳器', () => {
     const p = proposal(req, {
       basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
     })
+    const baseRule = policy().rules[0]
+    if (baseRule === undefined) throw new Error('expected base rule')
     const result = acceptDecision(
       input({
         request: req,
@@ -654,7 +662,7 @@ describe('确定性决策接纳器', () => {
         policy: policy({
           rules: [
             {
-              ...policy().rules[0],
+              ...baseRule,
               decision_kinds: ['approval'],
             },
           ],
@@ -750,8 +758,10 @@ describe('确定性决策接纳器', () => {
 
   it('无写死 default_option_id 的可逆工程决策在具备假设/验证与回退方式时放行，缺少回退时阻断', () => {
     const req = request()
+    const baseRule = policy().rules[0]
+    if (baseRule === undefined) throw new Error('expected base rule')
     const ruleWithoutDefault = {
-      ...policy().rules[0],
+      ...baseRule,
     }
     delete (ruleWithoutDefault as { default_option_id?: string }).default_option_id
     const flexiblePolicy = policy({ rules: [ruleWithoutDefault] })
@@ -803,10 +813,12 @@ describe('确定性决策接纳器', () => {
 
   it('decision-acceptor 校验真实 max_cost_usd / max_tokens 与 required_evidence', () => {
     const req = request()
+    const baseRule = policy().rules[0]
+    if (baseRule === undefined) throw new Error('expected base rule')
     const budgeted = policy({
       rules: [
         {
-          ...policy().rules[0],
+          ...baseRule,
           budget_limits: { max_tokens: 500, max_cost_usd: 0.5 },
           required_evidence: ['verify'],
         },

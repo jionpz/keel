@@ -9,7 +9,6 @@ import { makeError, ok } from '../contracts/errors.js'
 import type { ManagedInference } from '../contracts/managed.js'
 import { ZERO_USAGE } from '../contracts/types.js'
 import { recordDelegationPolicy } from '../control/managed/decision-store.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../control/managed/route-test-utils.js'
 import type { ManagedTicketWorker } from '../control/managed/ticket-runtime.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
 import {
@@ -21,6 +20,7 @@ import { asOwner, asRole, closePool } from '../fact/db.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
 import type { DelegationPolicyVersion } from '../generated/managed.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../test-support/route-test-utils.js'
 import { SERVICE_HELP, serveMain } from './service.js'
 
 vi.setConfig({ testTimeout: 30_000 })

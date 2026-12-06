@@ -18,6 +18,8 @@ import { GitWorkspace, managedBaselineBranch } from '../../fact/git-workspace.js
 import type { DelegationPolicyVersion, JstackRoutePlan } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { MANAGED_STAGE_CLEANUP_MS } from '../../shared/managed-limits.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import { waitForTicketLockWaiter } from '../../test-support/ticket-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { claimActionOutbox, enqueueActionIntent, issuePermit, retryAction } from './action-store.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
@@ -25,11 +27,9 @@ import { answerCheckReobservation, requestCheckReobservation } from './check-rec
 import { listCheckEvidence } from './check-store.js'
 import { answerManagedTicketDecision, recordDelegationPolicy } from './decision-store.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from './route-test-utils.js'
 import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import { type ManagedTicketWorker, tickManagedTicket } from './ticket-runtime.js'
 import { claimManagedTicketTask, withManagedTicketClaim } from './ticket-store.js'
-import { waitForTicketLockWaiter } from './ticket-test-utils.js'
 import { diffDigest } from './ticket-workspace.js'
 import { cancelManagedWorkflow, releaseDoneWorkflowIssueClaims } from './workflow-control.js'
 import {
@@ -1240,7 +1240,9 @@ describe('managed workflow runtime', () => {
   it.each(['自动规划', '手动导入'])('%s保存规范化的目录 scope 和计划摘要', async (source) => {
     const canonicalPlan = fixtureRoutePlan('S', 1)
     const planWithTrailingSlash = structuredClone(canonicalPlan)
-    planWithTrailingSlash.tickets[0].scope_paths = ['src/']
+    const firstTicket = planWithTrailingSlash.tickets[0]
+    if (firstTicket === undefined) throw new Error('expected ticket in fixtureRoutePlan')
+    firstTicket.scope_paths = ['src/']
     const seeded = await seedWorkflow(canonicalPlan, { importPlan: false })
 
     if (source === '自动规划') {
@@ -1280,7 +1282,8 @@ describe('managed workflow runtime', () => {
     const externalIssue = 'fixture/repo#215'
     const seeded = await seedWorkflow(validPlan, { externalIssue, importPlan: false })
     const [firstTicket, secondTicket] = validPlan.tickets
-    if (secondTicket === undefined) throw new Error('测试需要两个 ticket')
+    if (firstTicket === undefined || secondTicket === undefined)
+      throw new Error('测试需要两个 ticket')
     const withDuplicateId: JstackRoutePlan = {
       ...validPlan,
       tickets: [

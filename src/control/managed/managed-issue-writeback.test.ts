@@ -11,6 +11,7 @@ import { ZERO_USAGE } from '../../contracts/types.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { drainIssueWriteback, enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
@@ -21,7 +22,6 @@ import {
   resolveTianwenProposalInTx,
   submitTianwenProposal,
 } from './decision-store.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from './route-test-utils.js'
 import type { ManagedTicketWorker } from './ticket-runtime.js'
 import { diffDigest } from './ticket-workspace.js'
 import { cancelManagedWorkflow } from './workflow-control.js'

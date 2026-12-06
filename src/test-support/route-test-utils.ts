@@ -1,8 +1,8 @@
-import type { ManagedTicketStageName } from '../../contracts/managed.js'
-import type { StageNeed } from '../../execution/tool-policy.js'
-import type { JstackRoutePackage, JstackRoutePlan } from '../../generated/managed.js'
-import { sha256Text } from '../../shared/canonical-json.js'
-import { type RouteSize, routePackageDigest } from './route-protocol.js'
+import type { ManagedTicketStageName } from '../contracts/managed.js'
+import { type RouteSize, routePackageDigest } from '../control/managed/route-protocol.js'
+import type { StageNeed } from '../execution/tool-policy.js'
+import type { JstackRoutePackage, JstackRoutePlan } from '../generated/managed.js'
+import { sha256Text } from '../shared/canonical-json.js'
 import {
   DEFAULT_STAGE_NEEDS,
   fixtureToolPolicy,

@@ -3,7 +3,6 @@
  */
 
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
-import { DEFAULT_MAX_RUNNING_RUNS } from '../control/concurrency/limits.js'
 import {
   clearIssueIntakeStatus,
   pruneClosedOrUnlabeledIntakeStatuses,
@@ -62,6 +61,7 @@ export function parseIntervalMs(raw: unknown): Result<number> {
   )
 }
 
+export const DEFAULT_MAX_RUNNING_RUNS = 3
 export const MAX_INGRESS_CONCURRENCY = 64
 
 /** `--concurrency <n>`：缺省取 3，允许范围 1-64。 */

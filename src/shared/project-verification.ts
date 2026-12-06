@@ -41,8 +41,10 @@ export function parseRepoVerification(value: unknown): Result<RepoVerificationCo
       return err(makeError('SCHEMA_VIOLATION', `项目验证路径无效：${check.id}`))
     if (
       check.kind === 'local' &&
-      (check.argv.length > 32 ||
+      (check.argv.length === 0 ||
+        check.argv.length > 32 ||
         JSON.stringify(check.argv).length > 4000 ||
+        check.argv[0] === undefined ||
         !/^[A-Za-z0-9_./-]+$/.test(check.argv[0]))
     )
       return err(makeError('SCHEMA_VIOLATION', `项目验证缺少有效的可执行文件：${check.id}`))

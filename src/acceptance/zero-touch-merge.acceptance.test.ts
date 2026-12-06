@@ -28,7 +28,6 @@ import { serveMain } from '../cli/service.js'
 import { makeError } from '../contracts/errors.js'
 import { ZERO_USAGE } from '../contracts/types.js'
 import { recordDelegationPolicy } from '../control/managed/decision-store.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../control/managed/route-test-utils.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import type { ServiceSignalSource } from '../control/service/runtime.js'
@@ -40,6 +39,7 @@ import { GitHubProvider, ownerRepo } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../generated/managed.js'
 import { sha256Text } from '../shared/canonical-json.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../test-support/route-test-utils.js'
 
 function gh(args: readonly string[]): string {
   const t = readTokenFromEnv()

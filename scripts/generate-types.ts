@@ -51,6 +51,7 @@ async function main(): Promise<void> {
         bannerComment: '',
         additionalProperties: false,
         format: false, // 不格式化 —— 确定性优先于美观，反正是生成物
+        ignoreMinAndMaxItems: true,
       }),
     )
     managedSchemas.push(`${JSON.stringify(kindOf(file))}: ${JSON.stringify(schema)}`)

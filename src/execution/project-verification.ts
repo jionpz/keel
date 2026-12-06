@@ -43,6 +43,9 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
     const tmpdir = await mkdtemp('/tmp/keel-project-check-tmp-')
     try {
       const [program, ...args] = check.argv
+      if (program === undefined) {
+        return err(makeError('SCHEMA_VIOLATION', `项目验证缺少可执行文件：${check.id}`))
+      }
       const result = await new Promise<Result<ProjectCheckResult>>((resolve) => {
         const child = spawn(program, args, {
           cwd: input.workspace,
