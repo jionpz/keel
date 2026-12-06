@@ -1,0 +1,1051 @@
+import { existsSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import type { PoolClient } from 'pg'
+import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
+import type {
+  ManagedTicketDecisionRunner,
+  ManagedTicketStageName,
+  ManagedTicketStageRecord,
+  ManagedTicketStageRunner,
+  ManagedTicketTask,
+  ManagedWorkflowPlanRunner,
+} from '../../contracts/managed.js'
+import type { ProjectVerificationRunner } from '../../contracts/project-verification.js'
+import type { Usage } from '../../contracts/types.js'
+import { asRole } from '../../fact/db.js'
+import { gitAuthSecrets, readTokenFromEnv, redactSecrets } from '../../fact/github-auth.js'
+import type {
+  JstackTicketPackage,
+  ManagedActionIntent,
+  ManagedTicketStageResult,
+} from '../../generated/managed.js'
+import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
+import { inspectWorkspaceIsolation } from '../../shared/private-git.js'
+import { matchesProtectedPath } from '../../shared/redline-policy.js'
+import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
+import type { RecoveryBinding, RecoveryFailure, RecoverySelection } from '../recovery-policy.js'
+import {
+  escalateDecisionRequest,
+  getDecisionRequest,
+  openDecisionRequestForTicket,
+} from './decision-store.js'
+import { computeInfraBackoffSeconds } from './infra-backoff.js'
+import {
+  stageGateDigest,
+  ticketPackageDigest,
+  ticketStageAt,
+  ticketStageIndex,
+  type ValidatedTicketPackage,
+  validateTicketPackage,
+} from './ticket-protocol.js'
+import {
+  isScopeExpansionDecisionMeta,
+  prepareScopeExpansionDecisionInTx,
+  scopeAllows,
+  type WorkflowNodeReference,
+} from './ticket-scope.js'
+import {
+  assertManagedTicketStatusTransition,
+  getManagedTicketTask,
+  type ManagedTicketClaim,
+  objectRecord,
+  ticketEvent,
+  withManagedTicketClaim,
+} from './ticket-store.js'
+import { runTicketTianwen } from './ticket-tianwen.js'
+import { diffDigest } from './ticket-workspace.js'
+import {
+  findReusableWorkflowEvidence,
+  insertWorkflowEvidence,
+  invalidateNodeEvidence,
+} from './workflow-store.js'
+
+export interface ManagedTicketStageWorker {
+  readonly harness: string
+  readonly toolInventory: readonly string[]
+  readonly run: ManagedTicketStageRunner
+  readonly verifyProject?: ProjectVerificationRunner
+  readonly verifyTimeoutMs?: number
+}
+
+export interface ManagedTicketWorker extends ManagedTicketStageWorker {
+  readonly selectStage?: (stage: ManagedTicketStageName) => ManagedTicketStageWorker
+  /**
+   * 该 worker 单次运行（阶段、路线规划或天问）的最长墙钟，毫秒。
+   * ticket 与 workflow 的租约由它派生；缺省为 managed 的缺省阶段上限。
+   */
+  readonly maxRunMs?: number
+  readonly decide?: ManagedTicketDecisionRunner
+  readonly plan?: ManagedWorkflowPlanRunner
+  readonly ciReworkLimit?: number
+}
+
+export interface ManagedTicketTickResult {
+  readonly taskId: string
+  readonly status: ManagedTicketTask['status']
+  readonly stage: ManagedTicketStageName
+}
+
+export interface VerifyRecoveryEvidence {
+  readonly binding: RecoveryBinding
+  readonly failure: RecoveryFailure
+  readonly selection: RecoverySelection
+}
+
+export interface InfraBackoffState {
+  readonly consecutive: number
+  readonly reason: string
+  readonly retry_after: string
+}
+
+export interface FailedCheck {
+  readonly command: string
+  readonly exit_code: number
+  readonly output_digest: string
+  readonly output_excerpt: string
+}
+
+export const VERIFY_REWORK_ACTION = 'ticket_verify_rework'
+export const VERIFY_REWORK_DECISION = {
+  decision_key: 'ticket.verify.targeted-rework',
+  kind: 'recovery',
+  action_category: VERIFY_REWORK_ACTION,
+  options: ['停止并等待人工处理（推荐）', '批准针对这组失败检查返工一次'],
+} as const
+
+/**
+ * 带给下一轮 execute 的失败检查条数，以及每条命令与摘录的长度上限；完整内容留在 verify 的阶段记录里。
+ * 长度按写进事实 JSON 之后算：换行、引号和控制字符转义后会变长，按原始字符数封顶
+ * 挡不住上下文超预算，而超预算会让 ticket 每次恢复都停在同一处。
+ */
+const VERIFY_FAILURE_MAX_CHECKS = 8
+const VERIFY_FAILURE_EXCERPT_CHARS = 4000
+const VERIFY_FAILURE_COMMAND_CHARS = 500
+export const STAGE_PREFLIGHT_CLEAN_DETAIL = 'ticket worktree 在阶段开始前必须干净'
+
+export function combineVerificationUsage(first: Usage, second: Usage): Usage {
+  const sum = (left: number | null, right: number | null) =>
+    left === null || right === null ? null : left + right
+  const cost = sum(first.cost_usd, second.cost_usd)
+  return {
+    tokens_in: sum(first.tokens_in, second.tokens_in),
+    tokens_out: sum(first.tokens_out, second.tokens_out),
+    cost_usd: cost,
+    cost_basis:
+      cost === null
+        ? 'unavailable'
+        : first.cost_basis === 'billed' && second.cost_basis === 'billed'
+          ? 'billed'
+          : 'estimated',
+  }
+}
+
+export async function isolationViolations(path: string): Promise<Result<true>> {
+  const home = homedir()
+  const violations = await inspectWorkspaceIsolation(path, {
+    hostHome: home,
+    hostGhConfig: join(home, '.config/gh'),
+    hostSshDir: join(home, '.ssh'),
+    dockerSocket: '/var/run/docker.sock',
+  })
+  return violations.length === 0
+    ? ok(true)
+    : err(
+        makeError(
+          'WORKSPACE_ERROR',
+          violations.map((violation) => `${violation.code}: ${violation.detail}`).join('; '),
+        ),
+      )
+}
+
+export function openFindingEntries(
+  result: unknown,
+): readonly { readonly summary?: string; readonly reason?: string }[] {
+  const findings = objectRecord(objectRecord(result)?.review)?.findings
+  if (!Array.isArray(findings)) return []
+  return findings.flatMap((entry) => {
+    const finding = objectRecord(entry)
+    if (finding === null || finding.disposition === 'dismissed' || finding.disposition === 'fixed')
+      return []
+    return [
+      {
+        ...(typeof finding.summary === 'string' ? { summary: finding.summary } : {}),
+        ...(typeof finding.reason === 'string' ? { reason: finding.reason } : {}),
+      },
+    ]
+  })
+}
+
+export function openFindings(result: unknown): readonly string[] {
+  return openFindingEntries(result).flatMap((finding) =>
+    typeof finding.summary === 'string' ? [finding.summary] : [],
+  )
+}
+
+export function stageSummary(record: ManagedTicketStageRecord): string | null {
+  if (record.result === null || typeof record.result !== 'object') return null
+  const summary = (record.result as { summary?: unknown }).summary
+  return typeof summary === 'string' ? summary : null
+}
+
+function serializedLength(text: string): number {
+  return JSON.stringify(text).length - 2
+}
+
+function clipSerialized(text: string, limit: number, keep: 'head' | 'tail'): string {
+  let clipped = keep === 'head' ? text.slice(0, limit) : text.slice(-limit)
+  for (;;) {
+    const excess = serializedLength(clipped) - limit
+    if (excess <= 0) return clipped
+    const drop = Math.ceil(excess / 6)
+    clipped = keep === 'head' ? clipped.slice(0, -drop) : clipped.slice(drop)
+  }
+}
+
+export function failedChecks(result: unknown): readonly FailedCheck[] {
+  const checks = objectRecord(result)?.checks
+  if (!Array.isArray(checks)) return []
+  return checks.flatMap((entry) => {
+    const check = objectRecord(entry)
+    if (
+      check === null ||
+      (check.passed === true && check.exit_code === 0) ||
+      typeof check.command !== 'string' ||
+      typeof check.exit_code !== 'number' ||
+      typeof check.output_digest !== 'string' ||
+      typeof check.output_excerpt !== 'string'
+    )
+      return []
+    return [
+      {
+        command: check.command,
+        exit_code: check.exit_code,
+        output_digest: check.output_digest,
+        output_excerpt: check.output_excerpt,
+      },
+    ]
+  })
+}
+
+export function safeVerifyText(text: string): string {
+  return redactSecrets(text, gitAuthSecrets(readTokenFromEnv()))
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s@]*@/gi, '$1***@')
+    .replace(/\b(?:gh[pousr]_[a-z0-9]+|github_pat_[a-z0-9_]+)\b/gi, '***')
+    .replace(/\b(authorization:?\s+(?:bearer|basic)\s+)[^\s"'`]+/gi, '$1***')
+    .replace(
+      /\b([a-z0-9_]*(?:password|token|api_key|secret)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"'`]+)/gi,
+      '$1***',
+    )
+}
+
+/** 测试与构建输出的结论通常在末尾，超长摘录保留尾部。 */
+export function verifyFailureFacts(record: ManagedTicketStageRecord): Record<string, unknown> {
+  const failed = failedChecks(record.result)
+  return {
+    stage_id: record.id,
+    attempt: record.attempt,
+    commit: record.input_commit,
+    failed_checks: failed.slice(0, VERIFY_FAILURE_MAX_CHECKS).map((check) => {
+      const safeCommand = safeVerifyText(check.command)
+      const safeExcerpt = safeVerifyText(check.output_excerpt)
+      const command = clipSerialized(safeCommand, VERIFY_FAILURE_COMMAND_CHARS, 'head')
+      const excerpt = clipSerialized(safeExcerpt, VERIFY_FAILURE_EXCERPT_CHARS, 'tail')
+      return {
+        command: command.length < safeCommand.length ? `${command}…` : command,
+        exit_code: check.exit_code,
+        output_digest: check.output_digest,
+        output_excerpt: excerpt,
+        output_trust: 'untrusted',
+        excerpt_truncated: excerpt.length < safeExcerpt.length,
+      }
+    }),
+    omitted_failed_checks: Math.max(0, failed.length - VERIFY_FAILURE_MAX_CHECKS),
+  }
+}
+
+export function verifyFailureSummary(failed: readonly FailedCheck[]): string {
+  const shown = failed
+    .slice(0, 3)
+    .map((check) => `\`${safeVerifyText(check.command).slice(0, 200)}\` exit ${check.exit_code}`)
+  return shown.join('；') + (failed.length > shown.length ? `；等共 ${failed.length} 条` : '')
+}
+
+export function isMissingVerifyToolsOutput(outputExcerpt: string): boolean {
+  return (
+    outputExcerpt.includes('VERIFY_ENV_MISSING_TOOLS') ||
+    /\bspawn\s+(?:initdb|pg_ctl|createdb|pg_dump|pg_restore)\s+ENOENT\b/i.test(outputExcerpt)
+  )
+}
+
+export function isVerifyEnvMissingToolsFailure(checks: readonly FailedCheck[]): boolean {
+  return (
+    checks.length > 0 && checks.every((check) => isMissingVerifyToolsOutput(check.output_excerpt))
+  )
+}
+
+export async function loadTicketPackage(
+  c: PoolClient,
+  digest: string,
+): Promise<Result<ValidatedTicketPackage>> {
+  const row = (
+    await c.query<{ body: unknown }>('SELECT body FROM managed_package WHERE digest=$1', [digest])
+  ).rows[0]
+  if (row === undefined) return err(makeError('NOT_FOUND', '固定 ticket 工作流包不存在'))
+  const parsed = validateTicketPackage(row.body)
+  if (!parsed.ok) return err(makeError('PROTOCOL_ERROR', parsed.error.detail))
+  if (ticketPackageDigest(parsed.value.package) !== digest)
+    return err(makeError('PROTOCOL_ERROR', 'ticket 工作流包摘要与绑定不符'))
+  return parsed
+}
+
+export async function readPackageJsonFile(path: string): Promise<Result<ValidatedTicketPackage>> {
+  let raw: unknown
+  try {
+    const bytes = await readFile(path)
+    if (bytes.length > 2 * 1024 * 1024)
+      return err(makeError('CONTEXT_BUDGET_EXCEEDED', 'ticket 工作流包超过 2MiB'))
+    raw = JSON.parse(bytes.toString('utf8'))
+  } catch {
+    return err(makeError('SCHEMA_VIOLATION', 'ticket 工作流包不存在或不是合法 JSON'))
+  }
+  return validateTicketPackage(raw)
+}
+
+export function workflowNodeBinding(node: WorkflowNodeReference): string {
+  return sha256CanonicalJson({
+    ticket_id: node.ticket_id,
+    scope_paths: node.scope_paths,
+    acceptance: node.acceptance,
+  })
+}
+
+const SUPPORTING_DIR_RE =
+  /(?:^|\/)(?:test|tests|__tests__|__mocks__|__fixtures__|fixtures|spec|specs|docs|doc)\//
+const SUPPORTING_FILE_RE =
+  /(?:\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:py|go|rs)$|Test\.(?:java|kt)$|\.md$)/
+const SUPPORTING_CONFIG_RE =
+  /(?:^|\/)(?:package\.json|tsconfig(?:\.[^/]+)?\.json|vitest\.config\.[^/]+|vite\.config\.[^/]+|biome\.jsonc?|eslint\.config\.[^/]+|\.eslintrc[^/]*)$/
+
+export function isSupportingOnlyPath(path: string): boolean {
+  return (
+    SUPPORTING_DIR_RE.test(path) || SUPPORTING_FILE_RE.test(path) || SUPPORTING_CONFIG_RE.test(path)
+  )
+}
+
+function extractRelativePathsFromText(text: string): readonly string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of text.split(/[\s,，、;；]+/)) {
+    let token = raw.replace(/^[`"'([{<「【（]+/, '').replace(/[`"')\]}>.,;:!?」】）]+$/, '')
+    token = token.replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/, '')
+    token = token.replace(/^\.\//, '')
+    token = stripScopePathTrailingSlashes(token)
+    if (
+      token === '' ||
+      !token.includes('/') ||
+      token.includes('://') ||
+      token.includes('..') ||
+      token.includes('*') ||
+      token.includes('\\')
+    ) {
+      continue
+    }
+    if (!isRelativeScopePath(token)) continue
+    if (!seen.has(token)) {
+      seen.add(token)
+      out.push(token)
+    }
+  }
+  return out
+}
+
+export function extractReviewFindingPaths(
+  findings: readonly { readonly summary?: string; readonly reason?: string }[],
+  worktreePath: string,
+): readonly string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const finding of findings) {
+    const combined = `${finding.summary ?? ''} ${finding.reason ?? ''}`
+    for (const candidate of extractRelativePathsFromText(combined)) {
+      if (seen.has(candidate)) continue
+      const topDir = candidate.split('/')[0] ?? ''
+      const existsInRepo =
+        existsSync(join(worktreePath, candidate)) ||
+        existsSync(join(worktreePath, dirname(candidate))) ||
+        (isSupportingOnlyPath(candidate) && topDir !== '' && existsSync(join(worktreePath, topDir)))
+      if (!existsInRepo) continue
+      seen.add(candidate)
+      out.push(candidate)
+    }
+  }
+  return out
+}
+
+export function extractPriorReviewFindingPaths(
+  previous: readonly ManagedTicketStageRecord[],
+  worktreePath: string,
+): readonly string[] {
+  const findings = previous
+    .filter((record) => record.stage === 'review' && record.status === 'REWORK')
+    .flatMap((record) => openFindingEntries(record.result))
+  return extractReviewFindingPaths(findings, worktreePath)
+}
+
+export function filterAutoExpandablePaths(
+  candidates: readonly string[],
+  workflowNode: WorkflowNodeReference,
+  protectedPatterns: readonly string[],
+): readonly string[] {
+  return candidates.filter(
+    (candidate) =>
+      !workflowNode.scope_paths.some((scope) => scopeAllows(scope, candidate)) &&
+      workflowNode.workflow_scope_paths.some((wfScope) => scopeAllows(wfScope, candidate)) &&
+      !protectedPatterns.some((pattern) => matchesProtectedPath(candidate, pattern)),
+  )
+}
+
+function suggestScopeExpansions(outside: readonly string[]): readonly string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const path of outside) {
+    const slash = path.indexOf('/')
+    const candidate = slash === -1 ? path : path.slice(0, path.lastIndexOf('/'))
+    if (candidate !== '' && !seen.has(candidate)) {
+      seen.add(candidate)
+      out.push(candidate)
+      if (out.length >= 5) break
+    }
+  }
+  return out
+}
+
+export function formatScopeViolationDetail(input: {
+  readonly context: string
+  readonly taskId: string
+  readonly allowedScopes: readonly string[]
+  readonly workflowScopes: readonly string[]
+  readonly outside: readonly string[]
+  readonly suggestAdoptCommit?: boolean
+  readonly reviewFindingPaths?: readonly string[]
+}): string {
+  const preview = input.outside.slice(0, 10).join(', ')
+  const suffix = input.outside.length > 10 ? ` 等共 ${input.outside.length} 个文件` : ''
+  const allowedList = input.allowedScopes.join(', ')
+  const fromReview =
+    (input.reviewFindingPaths ?? []).length > 0
+      ? input.outside.filter((path) =>
+          input.reviewFindingPaths?.some((ref) => scopeAllows(ref, path)),
+        )
+      : []
+  const reviewConflictHint =
+    fromReview.length > 0
+      ? `（其中 [${fromReview.join(', ')}] 来自本票历史 review finding 要求，存在范围矛盾）`
+      : ''
+  const allWithinWorkflow = input.outside.every((path) =>
+    input.workflowScopes.some((wfScope) => scopeAllows(wfScope, path)),
+  )
+  if (!allWithinWorkflow) {
+    return (
+      `SCOPE_VIOLATION: ${input.context}超出允许白名单=[${allowedList}]` +
+      ` 及 workflow 外层 scope_paths=[${input.workflowScopes.join(', ')}]；` +
+      `越界文件=[${preview}${suffix}]${reviewConflictHint}。不能通过 ticket 扩圈放行，` +
+      `请使用 \`keel managed ticket-resume ${input.taskId} --reset-worktree\` 备份现场并重置`
+    )
+  }
+  const supportingOnly = input.outside.every((path) => isSupportingOnlyPath(path))
+  const classification = supportingOnly
+    ? '仅含测试/文档/配置支撑面（可人工确认扩圈，无需作废本轮现场）'
+    : '含代码支撑面（确认属于正当工作面后可扩圈恢复）'
+  const suggested = suggestScopeExpansions(input.outside).join(',')
+  const expandCmd =
+    `keel managed ticket-resume ${input.taskId} --expand-scope ${suggested}` +
+    (input.suggestAdoptCommit === true ? ' --adopt-commit' : '')
+  return (
+    `SCOPE_VIOLATION: ${input.context}超出允许白名单=[${allowedList}]；` +
+    `越界文件=[${preview}${suffix}]${reviewConflictHint}；级别=${classification}；` +
+    `可执行 \`${expandCmd}\` 放行后继续，或执行 \`keel managed ticket-resume ${input.taskId} --reset-worktree\` 备份重置`
+  )
+}
+
+export function workflowEvidenceTarget(input: {
+  readonly stage: ManagedTicketStageName | 'archive'
+  readonly nodeBinding: string
+  readonly stageDigest: string
+  readonly inputCommit: string
+  readonly diffDigest: string
+  readonly branch: string
+  readonly packageDigest?: string
+}): string {
+  return sha256CanonicalJson({
+    stage: input.stage,
+    node_binding: input.nodeBinding,
+    stage_digest: input.stageDigest,
+    input_commit: input.inputCommit,
+    diff_digest: input.diffDigest,
+    branch: input.branch,
+    ...(input.packageDigest === undefined ? {} : { package_digest: input.packageDigest }),
+  })
+}
+
+export async function tryReuseStage(
+  claim: ManagedTicketClaim,
+  node: WorkflowNodeReference | null,
+  stageId: string,
+  stage: ManagedTicketStageName,
+  stageDefinition: JstackTicketPackage['stages'][number],
+  inputCommit: string,
+  inputDigest: string,
+  packageDigest: string | undefined,
+): Promise<Result<boolean>> {
+  if (node === null || (stage !== 'verify' && stage !== 'review')) return ok(false)
+  const diff = await diffDigest(claim.task.worktree_path, claim.task.baseline_commit, inputCommit)
+  if (!diff.ok) return diff
+  const target = workflowEvidenceTarget({
+    stage,
+    nodeBinding: workflowNodeBinding(node),
+    stageDigest: stageGateDigest(stageDefinition),
+    inputCommit,
+    diffDigest: diff.value,
+    branch: '',
+    ...(packageDigest === undefined ? {} : { packageDigest }),
+  })
+  const evidence = await asRole('keel_control', (c) =>
+    findReusableWorkflowEvidence(c, node.workflow_id, stage, target),
+  )
+  if (evidence === null) return ok(false)
+  const nextStage = ticketStageAt(ticketStageIndex(stage) + 1)
+  if (nextStage === null) return err(makeError('PROTOCOL_ERROR', '复用阶段没有后继阶段'))
+  try {
+    const reused = await withManagedTicketClaim(claim, async (c) => {
+      await c.query(
+        `INSERT INTO managed_ticket_stage(
+          id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,
+          input_digest,gate_digest,reused_from_evidence_id
+        ) VALUES($1,$2,$3,$4,'RUNNING',$5,$6,$7,$8,$9,$10)`,
+        [
+          stageId,
+          claim.task.id,
+          stage,
+          claim.attempt,
+          claim.task.package_digest,
+          claim.task.baseline_commit,
+          inputCommit,
+          inputDigest,
+          stageGateDigest(stageDefinition),
+          evidence.id,
+        ],
+      )
+      await c.query(
+        `UPDATE managed_ticket_stage SET status='REUSED',output_commit=$2,output_digest=$3,
+           evidence_digest=$4,result=$5::jsonb,evidence=$6::jsonb,usage='{}'::jsonb,
+           ended_at=now()
+         WHERE id=$1`,
+        [
+          stageId,
+          inputCommit,
+          evidence.result_digest,
+          evidence.evidence_digest,
+          JSON.stringify(evidence.result),
+          JSON.stringify(evidence.evidence),
+        ],
+      )
+      assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
+      await c.query(
+        `UPDATE managed_ticket_task SET status='READY',current_stage=$2,lease_token=NULL,
+           lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
+        [claim.task.id, nextStage],
+      )
+      await ticketEvent(c, claim.task.id, 'ManagedTicketEvidenceReused', {
+        stageId,
+        stage,
+        nextStage,
+        inputCommit,
+        targetDigest: target,
+        evidenceId: evidence.id,
+        sourceNodeId: evidence.node_id,
+      })
+    })
+    return reused.ok ? ok(true) : reused
+  } catch (error) {
+    return err(errorFrom(error, 'CONFLICT', '证据复用失败'))
+  }
+}
+
+export async function recordWorkflowStageEvidence(
+  c: PoolClient,
+  node: WorkflowNodeReference | null,
+  stage: ManagedTicketStageName,
+  stageDefinition: JstackTicketPackage['stages'][number],
+  inputCommit: string,
+  diffDigestValue: string,
+  branch: string,
+  result: unknown,
+  evidence: unknown,
+  packageDigest: string | undefined,
+): Promise<void> {
+  if (node === null) return
+  const stageDigest = stageGateDigest(stageDefinition)
+  await insertWorkflowEvidence(c, {
+    workflow_id: node.workflow_id,
+    graph_version: node.graph_version,
+    node_id: node.id,
+    stage,
+    input_commit: inputCommit,
+    diff_digest: diffDigestValue,
+    stage_digest: stageDigest,
+    branch,
+    target_digest: workflowEvidenceTarget({
+      stage,
+      nodeBinding: workflowNodeBinding(node),
+      stageDigest,
+      inputCommit,
+      diffDigest: diffDigestValue,
+      branch,
+      ...(packageDigest === undefined ? {} : { packageDigest }),
+    }),
+    result_digest: sha256CanonicalJson(result),
+    evidence_digest: sha256CanonicalJson(evidence),
+    result,
+    evidence,
+  })
+}
+
+export function isMustStopAction(
+  action: string,
+  actions: NonNullable<JstackTicketPackage['must_stop']>['actions'],
+): boolean {
+  const normalized = action.toLowerCase()
+  for (const entry of actions) {
+    const hook = entry.hook.replaceAll('`', '').trim().toLowerCase()
+    if (hook === 'sudo' && /\bsudo\b/.test(normalized)) return true
+    if (hook === 'rm-rf' && /\brm\s+.*(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)/i.test(action)) return true
+    if (hook === 'force-push' && /\bgit\s+push\b.*(--force|-f\b|\+\S+)/i.test(action)) return true
+    if (normalized.includes(entry.action.toLowerCase())) return true
+  }
+  return false
+}
+
+export function isPushAndPullRequestAction(action: string): boolean {
+  if (/(--force|\s-f\b|\bsudo\b|\brm\s+.*-[a-z]*r|\breset\s+--hard\b)/i.test(action)) {
+    return false
+  }
+  const normalized = action.toLowerCase()
+  const english =
+    /(?:^|[^a-z])push(?:[^a-z]|$)/.test(normalized) &&
+    /(pull request|(?:^|[^a-z])pr(?:[^a-z]|$))/.test(normalized)
+  const chinese =
+    /(?:推送|提交代码|提交分支|创建\s*pr|发起\s*pr)/i.test(action) &&
+    /(?:pr|pull request|拉取请求)/i.test(action)
+  return english || chinese
+}
+
+export function lastDecisionFromHandoff(
+  handoff: unknown,
+): ManagedActionIntent['decision'] | undefined {
+  if (typeof handoff !== 'object' || handoff === null || !('last_decision' in handoff))
+    return undefined
+  const value = (handoff as { last_decision?: unknown }).last_decision
+  if (typeof value !== 'object' || value === null) return undefined
+  const candidate = value as Record<string, unknown>
+  if (
+    typeof candidate.request_id !== 'string' ||
+    !Number.isSafeInteger(candidate.request_revision) ||
+    typeof candidate.resolution_id !== 'string' ||
+    typeof candidate.digest !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(candidate.digest)
+  )
+    return undefined
+  return {
+    request_id: candidate.request_id,
+    request_revision: Number(candidate.request_revision),
+    resolution_id: candidate.resolution_id,
+    digest: candidate.digest,
+  }
+}
+
+export function sanitizeErrorDetail(raw: string, limit = 1500): string {
+  const redacted = raw
+    .replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgres://***')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}/gi, '$1***')
+    .replace(
+      /\b(gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,})\b/g,
+      '***',
+    )
+    .trim()
+  if (redacted.length <= limit) return redacted
+  return `${redacted.slice(0, limit - 20)}…[truncated]`
+}
+
+export async function pauseTicketWithError(
+  claim: ManagedTicketClaim,
+  code: string,
+  detail: string,
+): Promise<Result<ManagedTicketTickResult>> {
+  const safeDetail = sanitizeErrorDetail(detail)
+  const persisted = await withManagedTicketClaim(claim, async (c) => {
+    assertManagedTicketStatusTransition(claim.task.status, 'PAUSED', 'PauseTicket')
+    await c.query(
+      `UPDATE managed_ticket_task SET status='PAUSED',last_error=$2,
+         lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
+      [claim.task.id, `${code}: ${safeDetail}`],
+    )
+    await ticketEvent(c, claim.task.id, 'ManagedTicketPaused', { code, detail: safeDetail })
+  })
+  if (!persisted.ok) return persisted
+  return ok({ taskId: claim.task.id, status: 'PAUSED', stage: claim.task.current_stage })
+}
+
+async function stageIdsFailedAfterLastResume(taskId: string): Promise<Set<string> | null> {
+  return asRole('keel_control', async (c) => {
+    const res = await c.query<{ type: string; stage_id: string | null }>(
+      `SELECT type, payload->>'stageId' AS stage_id
+       FROM managed_ticket_event
+       WHERE task_id=$1
+         AND type IN ('ManagedTicketResumed', 'ManagedTicketStageFailed')
+       ORDER BY seq DESC`,
+      [taskId],
+    )
+    if (!res.rows.some((row) => row.type === 'ManagedTicketResumed')) return null
+    const ids = new Set<string>()
+    for (const row of res.rows) {
+      if (row.type === 'ManagedTicketResumed') break
+      if (row.stage_id !== null) ids.add(row.stage_id)
+    }
+    return ids
+  })
+}
+
+async function priorConsecutiveHarnessUnavailable(
+  taskId: string,
+  stage: ManagedTicketStageName,
+  inputCommit: string,
+  previous: readonly ManagedTicketStageRecord[],
+): Promise<number> {
+  const afterResumeIds = await stageIdsFailedAfterLastResume(taskId)
+  const matching = previous.filter(
+    (record) => record.stage === stage && record.input_commit === inputCommit,
+  )
+  let count = 0
+  for (let i = matching.length - 1; i >= 0; i -= 1) {
+    const record = matching[i]
+    if (record === undefined) continue
+    if (record.status !== 'FAILED' || record.error !== 'HARNESS_UNAVAILABLE') break
+    if (afterResumeIds !== null && !afterResumeIds.has(record.id)) break
+    count += 1
+  }
+  return count
+}
+
+export async function failNonVerifyHarnessUnavailable(
+  claim: ManagedTicketClaim,
+  stage: ManagedTicketStageName,
+  stageId: string,
+  inputCommit: string,
+  previous: readonly ManagedTicketStageRecord[],
+  usage: Usage,
+  detail?: string,
+): Promise<Result<ManagedTicketTickResult>> {
+  const prior = await priorConsecutiveHarnessUnavailable(
+    claim.task.id,
+    stage,
+    inputCommit,
+    previous,
+  )
+  const consecutive = prior + 1
+  const exhaustedAttempts = claim.attempt >= claim.task.max_attempts
+  const nowMs = Date.now()
+  const backoffSeconds = computeInfraBackoffSeconds(consecutive, detail, nowMs)
+  const pause = exhaustedAttempts || backoffSeconds === undefined
+  const infraBackoff: InfraBackoffState | undefined = pause
+    ? undefined
+    : {
+        consecutive,
+        reason: 'HARNESS_UNAVAILABLE',
+        retry_after: new Date(nowMs + backoffSeconds * 1000).toISOString(),
+      }
+  return failStage(
+    claim,
+    stageId,
+    'HARNESS_UNAVAILABLE',
+    usage,
+    pause,
+    detail,
+    undefined,
+    infraBackoff,
+  )
+}
+
+export async function failStage(
+  claim: ManagedTicketClaim,
+  stageId: string,
+  errorKind: string,
+  usage: Usage,
+  pause: boolean,
+  detail?: string,
+  recoveryEvidence?: {
+    readonly evidence: Readonly<Record<string, unknown>> & {
+      readonly recovery: VerifyRecoveryEvidence
+    }
+    readonly output?: { readonly commit: string; readonly result: ManagedTicketStageResult }
+  },
+  infraBackoff?: InfraBackoffState,
+): Promise<Result<ManagedTicketTickResult>> {
+  const status = pause ? 'PAUSED' : 'READY'
+  const cleanDetail = detail === undefined ? undefined : sanitizeErrorDetail(detail)
+  const safeDetail = cleanDetail === undefined || cleanDetail === '' ? undefined : cleanDetail
+  const lastError = safeDetail === undefined ? errorKind : `${errorKind}: ${safeDetail}`
+  const protocolEvidence =
+    recoveryEvidence === undefined &&
+    safeDetail !== undefined &&
+    (errorKind === 'PROTOCOL_ERROR' || errorKind === 'SCHEMA_VIOLATION')
+      ? {
+          protocol_failure: {
+            error: errorKind,
+            category:
+              errorKind === 'SCHEMA_VIOLATION'
+                ? 'schema_violation'
+                : safeDetail.includes('post_validate')
+                  ? 'post_validate_json'
+                  : 'harness_protocol',
+            detail: safeDetail,
+          },
+        }
+      : undefined
+  const storedEvidence = recoveryEvidence?.evidence ?? protocolEvidence
+  const persisted = await withManagedTicketClaim(claim, async (c) => {
+    await c.query(
+      `UPDATE managed_ticket_stage SET status='FAILED',error=$2,usage=$3::jsonb,ended_at=now(),
+         evidence=COALESCE($4::jsonb,evidence),evidence_digest=COALESCE($5,evidence_digest),
+         output_commit=COALESCE($6,output_commit),output_digest=COALESCE($7,output_digest)
+       WHERE id=$1`,
+      [
+        stageId,
+        errorKind,
+        JSON.stringify(usage),
+        storedEvidence === undefined ? null : JSON.stringify(storedEvidence),
+        storedEvidence === undefined ? null : sha256CanonicalJson(storedEvidence),
+        recoveryEvidence?.output?.commit ?? null,
+        recoveryEvidence?.output === undefined
+          ? null
+          : sha256CanonicalJson(recoveryEvidence.output.result),
+      ],
+    )
+    assertManagedTicketStatusTransition(
+      claim.task.status,
+      status,
+      pause ? 'PauseTicket' : 'AdvanceStage',
+    )
+    await c.query(
+      !pause && infraBackoff !== undefined
+        ? `UPDATE managed_ticket_task SET status=$3,last_error=$2,
+             handoff=COALESCE(handoff,'{}'::jsonb) || jsonb_build_object('infra_backoff', $4::jsonb),
+             lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`
+        : `UPDATE managed_ticket_task SET status=$3,last_error=$2,
+             handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
+             lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
+      !pause && infraBackoff !== undefined
+        ? [claim.task.id, lastError, status, JSON.stringify(infraBackoff)]
+        : [claim.task.id, lastError, status],
+    )
+    await ticketEvent(c, claim.task.id, 'ManagedTicketStageFailed', {
+      stageId,
+      stage: claim.task.current_stage,
+      error: errorKind,
+      ...(safeDetail === undefined ? {} : { detail: safeDetail }),
+      ...(recoveryEvidence === undefined
+        ? {}
+        : { recovery: recoveryEvidence.evidence.recovery.selection }),
+      ...(!pause && infraBackoff !== undefined ? { infraBackoff } : {}),
+      status,
+      usage,
+    })
+  })
+  if (!persisted.ok) return persisted
+  return ok({ taskId: claim.task.id, status, stage: claim.task.current_stage })
+}
+
+export async function pauseForDecision(
+  claim: ManagedTicketClaim,
+  ticketPackage: JstackTicketPackage,
+  stageId: string,
+  result: ManagedTicketStageResult,
+  evidence: unknown,
+  usage: Usage,
+  status: 'must_stop' | 'blocked',
+  requestedAction: string | null,
+  verifyRecovery?: VerifyRecoveryEvidence,
+): Promise<Result<ManagedTicketTickResult>> {
+  const requestedIsMustStop =
+    requestedAction !== null &&
+    isMustStopAction(requestedAction, ticketPackage.must_stop?.actions ?? [])
+  const mustStop = status === 'must_stop' || requestedIsMustStop
+  const decision = verifyRecovery === undefined ? result.decision : undefined
+  const question =
+    (verifyRecovery === undefined
+      ? decision?.question
+      : `提交 ${verifyRecovery.binding.commit} 的同提交重验仍未通过。` +
+        `阶段 ${stageId}，失败指纹 ${verifyRecovery.failure.fingerprint}。` +
+        `检查：${verifyFailureSummary(failedChecks(result))}。` +
+        '请根据独立证据判定是否授权针对该组检查返工。' +
+        '需要基线对照时，请先在隔离且条件可比的环境中核实。原因不明或属于环境故障时请停止。') ??
+    (requestedAction === null
+      ? `阶段 ${result.stage} 阻塞：${result.summary}`
+      : `阶段 ${result.stage} 请求执行未授权动作：${requestedAction}`)
+  const options =
+    verifyRecovery !== undefined
+      ? VERIFY_REWORK_DECISION.options
+      : mustStop || requestedAction !== null || decision === undefined
+        ? ['停止并等待人工处理（推荐）', '批准本次继续（仅一次）']
+        : [...decision.options.slice(0, 11), '停止并等待人工处理']
+  const code = mustStop
+    ? 'MUST_STOP'
+    : requestedAction !== null
+      ? 'UNAUTHORIZED_ACTION'
+      : 'DECISION_REQUIRED'
+  try {
+    const paused = await withManagedTicketClaim(claim, async (c) => {
+      const preparedScope =
+        verifyRecovery === undefined &&
+        isScopeExpansionDecisionMeta({
+          actionCategory: decision?.action_category,
+          decisionKey: decision?.decision_key,
+          requestedAction,
+          options: decision?.options,
+        })
+          ? await prepareScopeExpansionDecisionInTx(c, claim.task, {
+              question,
+              options,
+              affectedResources: decision?.impact.affected_resources ?? [],
+            })
+          : null
+      const effectiveQuestion = preparedScope?.question ?? question
+      const effectiveOptions = preparedScope?.options ?? options
+      const effectiveConstraints =
+        verifyRecovery === undefined
+          ? (preparedScope?.constraints ?? [])
+          : [
+              `stage:${stageId}`,
+              `binding:${sha256CanonicalJson(verifyRecovery.binding)}`,
+              `evidence:${sha256CanonicalJson(evidence)}`,
+            ]
+      const request = await openDecisionRequestForTicket(
+        {
+          task_id: claim.task.id,
+          repo_id: claim.task.repo_id,
+          stage: claim.task.current_stage,
+          attempt: claim.attempt,
+          decision_key:
+            verifyRecovery === undefined
+              ? (decision?.decision_key ?? `ticket.${result.stage}.${code.toLowerCase()}`)
+              : VERIFY_REWORK_DECISION.decision_key,
+          kind:
+            verifyRecovery === undefined
+              ? (decision?.kind ?? 'approval')
+              : VERIFY_REWORK_DECISION.kind,
+          question: effectiveQuestion,
+          options: effectiveOptions,
+          action_category:
+            verifyRecovery === undefined
+              ? (decision?.action_category ?? requestedAction ?? 'ticket_stage')
+              : VERIFY_REWORK_ACTION,
+          impact: decision?.impact ?? {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: [claim.task.worktree_path],
+          },
+          workflow_digest: claim.task.package_digest,
+          constraints: effectiveConstraints,
+          missing_information: [],
+          initial_status: verifyRecovery === undefined ? 'PROCESSING' : 'WAITING_HUMAN',
+        },
+        new Date().toISOString(),
+        c,
+      )
+      if (!request.ok) throw request.error
+      await c.query(
+        `UPDATE managed_ticket_stage SET status='MUST_STOP',result=$2::jsonb,evidence=$3::jsonb,
+           output_digest=$4,evidence_digest=$5,usage=$6::jsonb,error=$7,ended_at=now(),output_commit=$8
+         WHERE id=$1`,
+        [
+          stageId,
+          JSON.stringify(result),
+          JSON.stringify(evidence),
+          sha256CanonicalJson(result),
+          sha256CanonicalJson(evidence),
+          JSON.stringify(usage),
+          code,
+          verifyRecovery?.binding.commit ?? null,
+        ],
+      )
+      assertManagedTicketStatusTransition(claim.task.status, 'WAITING_HUMAN', 'NeedDecision')
+      await c.query(
+        `UPDATE managed_ticket_task SET status='WAITING_HUMAN',pending_decision_id=$2,
+           pending_decision_revision=$3,last_error=$4,lease_token=NULL,lease_until=NULL,updated_at=now()
+         WHERE id=$1`,
+        [claim.task.id, request.value.id, request.value.revision, code],
+      )
+      await ticketEvent(c, claim.task.id, 'ManagedTicketDecisionRequested', {
+        stageId,
+        stage: claim.task.current_stage,
+        requestId: request.value.id,
+        requestRevision: request.value.revision,
+        code,
+        requestedAction,
+        question: effectiveQuestion,
+        options: effectiveOptions,
+        ...(verifyRecovery === undefined ? {} : { recovery: verifyRecovery.selection }),
+      })
+    })
+    if (!paused.ok) return paused
+  } catch (error) {
+    return err(errorFrom(error, 'CONFLICT', '无法创建 ticket DecisionRequest'))
+  }
+  return ok({ taskId: claim.task.id, status: 'WAITING_HUMAN', stage: claim.task.current_stage })
+}
+
+export async function resumeAfterDecision(
+  worker: ManagedTicketWorker,
+  paused: Result<ManagedTicketTickResult>,
+  taskId: string,
+): Promise<Result<ManagedTicketTickResult>> {
+  if (!paused.ok || paused.value.status !== 'WAITING_HUMAN') return paused
+  const task = await getManagedTicketTask(taskId)
+  if (task === null || task.pending_decision_id === null || task.pending_decision_revision === null)
+    return paused
+  const request = await getDecisionRequest(task.pending_decision_id, task.pending_decision_revision)
+  if (request === null || request.status !== 'PROCESSING') return paused
+  if (worker.decide === undefined) {
+    const escalated = await escalateDecisionRequest(
+      request.id,
+      request.revision,
+      'worker 未提供天问 runner',
+      new Date().toISOString(),
+    )
+    if (!escalated.ok) return escalated
+    return paused
+  }
+  const decided = await runTicketTianwen(worker.decide, request.id, request.revision, {
+    leaseSeconds: managedExecutionLeaseSeconds(worker.maxRunMs),
+  })
+  if (!decided.ok) {
+    if (decided.error.kind === 'CONFLICT' && decided.error.detail.includes('已由其他执行者认领')) {
+      return paused
+    }
+    return decided
+  }
+  return ok({ taskId, status: decided.value.status, stage: paused.value.stage })
+}
+
+export async function invalidateStageNodeEvidenceInTx(
+  c: PoolClient,
+  node: WorkflowNodeReference | null,
+  reason: string,
+  stages: readonly ManagedTicketStageName[],
+): Promise<void> {
+  if (node === null) return
+  await invalidateNodeEvidence(c, node.workflow_id, node.id, reason, stages)
+}

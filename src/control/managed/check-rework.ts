@@ -16,18 +16,11 @@ import {
   type ManagedCheckTargetRecord,
 } from './check-store.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
+import { buildReworkHandoffPatch, type CiReworkHandoff } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
 
-export interface CiReworkHandoff {
-  readonly target_id: string
-  readonly pr_number: number
-  readonly pr_url: string
-  readonly head_sha: string
-  readonly round: number
-  readonly limit: number
-  readonly failed_checks: readonly RequiredCheckFailureSummary[]
-}
+export type { CiReworkHandoff }
 
 export interface RecoverFailedPrChecksResult {
   readonly taskId: string
@@ -456,25 +449,43 @@ export async function recoverFailedPrChecks(
              WHERE id=$1`,
             [
               task.id,
-              JSON.stringify({
-                merge_sync: {
-                  count: nextSyncCount,
-                  base_sha: syncedOutcome.baseSha,
-                  previous_head_sha: target.head_sha,
-                  conflict: true,
-                  synced_at: checkedAt,
-                },
-                merge_sync_conflict: {
-                  count: nextSyncCount,
-                  base_branch: target.base_branch,
-                  base_sha: syncedOutcome.baseSha,
-                  head_sha: target.head_sha,
-                  pr_number: target.pr_number,
-                  pr_url: target.pr_url,
-                  conflict_files: [...syncedOutcome.conflictFiles],
-                  detected_at: checkedAt,
-                },
-              }),
+              JSON.stringify(
+                buildReworkHandoffPatch(
+                  {
+                    kind: 'merge_sync_conflict',
+                    base_sha: syncedOutcome.baseSha,
+                    head_sha: target.head_sha,
+                    round: nextSyncCount,
+                    limit,
+                    feedback_facts: {
+                      base_branch: target.base_branch,
+                      pr_number: target.pr_number,
+                      pr_url: target.pr_url,
+                      conflict_files: [...syncedOutcome.conflictFiles],
+                    },
+                    requested_at: checkedAt,
+                  },
+                  {
+                    merge_sync: {
+                      count: nextSyncCount,
+                      base_sha: syncedOutcome.baseSha,
+                      previous_head_sha: target.head_sha,
+                      conflict: true,
+                      synced_at: checkedAt,
+                    },
+                    merge_sync_conflict: {
+                      count: nextSyncCount,
+                      base_branch: target.base_branch,
+                      base_sha: syncedOutcome.baseSha,
+                      head_sha: target.head_sha,
+                      pr_number: target.pr_number,
+                      pr_url: target.pr_url,
+                      conflict_files: [...syncedOutcome.conflictFiles],
+                      detected_at: checkedAt,
+                    },
+                  },
+                ),
+              ),
               checkedAt,
             ],
           )
@@ -551,7 +562,29 @@ export async function recoverFailedPrChecks(
                last_error=NULL,
                updated_at=$3
            WHERE id=$1`,
-          [task.id, JSON.stringify({ ci_rework: ciRework }), checkedAt],
+          [
+            task.id,
+            JSON.stringify(
+              buildReworkHandoffPatch(
+                {
+                  kind: 'ci_checks',
+                  base_sha: task.baseline_commit,
+                  head_sha: target.head_sha,
+                  round: ciReworkCount + 1,
+                  limit,
+                  feedback_facts: {
+                    target_id: target.id,
+                    pr_number: target.pr_number,
+                    pr_url: target.pr_url,
+                    failed_checks: failedChecks,
+                  },
+                  requested_at: checkedAt,
+                },
+                { ci_rework: ciRework },
+              ),
+            ),
+            checkedAt,
+          ],
         )
         await ticketEvent(c, task.id, 'ManagedCiReworkRequested', {
           targetId: target.id,

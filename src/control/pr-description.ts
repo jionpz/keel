@@ -5,17 +5,109 @@
  * - 没有仓库提交模板时，标题沿用来源 issue / ticket 标题；
  * - 有模板时按同一模板渲染 header，并做 header 正则校验；
  * - 正文按章节呈现问题、根因、改动、验证和风险，缺哪类事实就整节省略；
- * - `Keel Task`、`Closes`、`keel:v1` 等兼容标记仍由 `pr-body.ts` 收口。
+ * - `Keel Task`、`Closes`、`keel:v1` 等兼容标记一并由本模块收口。
  *
  * 这里只消费已经落库的事实（artifact / 阶段记录），不在开 PR 时重新向模型要事实。
  */
 
+import type { ManagedTicketStageName, ManagedTicketStageRecord } from '../contracts/managed.js'
+import { parseIssueUrl } from '../fact/github-provider.js'
+import { parseRemoteUrl } from '../fact/github-remote.js'
 import {
   type CommitMessageFields,
   parseCommitHeader,
   type RepoCommitPolicy,
 } from '../shared/commit-policy.js'
-import { prBodyWithIssueReferences } from './pr-body.js'
+
+const ABSOLUTE_REF = /^([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)\/([A-Za-z0-9._-]+)#([1-9]\d*)$/
+const RELATIVE_REF = /^#([1-9]\d*)$/
+
+interface IssueReference {
+  readonly key: string
+  readonly line: string
+}
+
+function repoSlug(remoteUrl: string | null | undefined): { host: string; slug: string } | null {
+  if (remoteUrl === null || remoteUrl === undefined) return null
+  const parsed = parseRemoteUrl(remoteUrl)
+  return parsed.ok
+    ? { host: parsed.value.host, slug: `${parsed.value.owner}/${parsed.value.repo}`.toLowerCase() }
+    : null
+}
+
+function issueReference(
+  externalRef: string,
+  sameRepo: { host: string; slug: string } | null,
+): IssueReference | null {
+  const ref = externalRef.trim()
+  if (/^https?:\/\//i.test(ref)) {
+    const issue = parseIssueUrl(ref)
+    if (!issue.ok) return null
+    const source = repoSlug(issue.value.remoteUrl)
+    if (source === null) return null
+    const number = issue.value.number
+    if (!Number.isSafeInteger(number) || number < 1) return null
+    const sameHost = source.host === sameRepo?.host
+    return {
+      key: `${source.host}/${source.slug}#${number}`,
+      line:
+        sameHost && source.slug === sameRepo?.slug
+          ? `Closes #${number}`
+          : `Refs ${sameHost ? `${source.slug}#${number}` : `https://${source.host}/${source.slug}/issues/${number}`}`,
+    }
+  }
+  const relative = RELATIVE_REF.exec(ref)
+  if (relative !== null) {
+    if (sameRepo === null) return null
+    const number = relative[1] as string
+    if (!Number.isSafeInteger(Number(number))) return null
+    return { key: `${sameRepo.host}/${sameRepo.slug}#${number}`, line: `Closes #${number}` }
+  }
+
+  const absolute = ABSOLUTE_REF.exec(ref)
+  if (absolute === null) return null
+  const owner = absolute[1] as string
+  const repo = absolute[2] as string
+  const number = absolute[3] as string
+  if (!Number.isSafeInteger(Number(number))) return null
+  const slug = `${owner}/${repo}`
+  const key = `${sameRepo?.host ?? ''}/${slug.toLowerCase()}#${number}`
+  return {
+    key,
+    line: sameRepo?.slug === slug.toLowerCase() ? `Closes #${number}` : `Refs ${slug}#${number}`,
+  }
+}
+
+/** 把来源 issue 转成 PR 正文行；非法引用忽略，重复 external_ref 只保留一条。 */
+export function issueReferenceLines(
+  externalRefs: readonly string[],
+  remoteUrl: string | null | undefined,
+): readonly string[] {
+  const sameRepo = repoSlug(remoteUrl)
+  const seen = new Set<string>()
+  const lines: string[] = []
+  for (const externalRef of externalRefs) {
+    const parsed = issueReference(externalRef, sameRepo)
+    if (parsed === null || seen.has(parsed.key)) continue
+    seen.add(parsed.key)
+    lines.push(parsed.line)
+  }
+  return lines
+}
+
+/**
+ * 在有来源 issue 时追加引用段与机器可读标记；没有引用时原样返回。
+ */
+export function prBodyWithIssueReferences(input: {
+  readonly body: string
+  readonly taskId: string
+  readonly remoteUrl: string | null | undefined
+  readonly externalRefs: readonly string[]
+}): string {
+  const lines = issueReferenceLines(input.externalRefs, input.remoteUrl)
+  if (lines.length === 0) return input.body
+  return `${input.body.trimEnd()}\n\n${lines.join('\n')}\n<!-- keel:v1 task=${input.taskId} -->`
+}
 
 /**
  * 正文主体上限：legacy 与 managed 共用。超出时先截断主体，兼容引用与机器标记
@@ -311,5 +403,106 @@ export function pullRequestBody(input: {
     taskId: input.taskId,
     remoteUrl: input.remoteUrl,
     externalRefs: input.externalRefs,
+  })
+}
+
+function managedStageSummary(stageRecord: ManagedTicketStageRecord): string | null {
+  const result = record(stageRecord.result)
+  const summary = result?.summary
+  return typeof summary === 'string' ? summary : null
+}
+
+/** 从 managed ticket 已落库阶段记录生成 PR 正文章节。 */
+export function managedPullRequestSections(input: {
+  readonly ticketId: string
+  readonly ticketTitle: string
+  readonly baselineCommit: string
+  readonly headCommit: string
+  readonly diffDigest: string
+  readonly stages: readonly ManagedTicketStageRecord[]
+}): readonly PullRequestSection[] {
+  const latest = (stage: ManagedTicketStageName): ManagedTicketStageRecord | undefined =>
+    input.stages
+      .filter(
+        (stageRecord) =>
+          stageRecord.stage === stage &&
+          (stageRecord.status === 'SUCCEEDED' || stageRecord.status === 'REUSED'),
+      )
+      .at(-1)
+  const sections: PullRequestSection[] = [
+    {
+      heading: '问题',
+      content: input.ticketTitle,
+      source: `managed-ticket:${input.ticketId}`,
+    },
+  ]
+
+  const execute = latest('execute')
+  if (execute !== undefined) {
+    const summary = managedStageSummary(execute)
+    sections.push({
+      heading: '改动',
+      content: [
+        ...(summary === null ? [] : [`实施：${summary}`]),
+        `提交：${input.headCommit.slice(0, 7)}`,
+      ].join('\n'),
+      source: `managed-ticket-stage:${execute.id}`,
+    })
+  }
+
+  const verify = latest('verify')
+  if (verify !== undefined) {
+    const summary = managedStageSummary(verify)
+    const result = record(verify.result)
+    const rawChecks = result?.checks
+    const checks = Array.isArray(rawChecks)
+      ? rawChecks.flatMap((entry) => {
+          const check = record(entry)
+          if (check === null || typeof check.command !== 'string') return []
+          return [
+            `\`${check.command}\` → exit ${String(check.exit_code)}（${check.passed === true ? '通过' : '未通过'}）`,
+          ]
+        })
+      : []
+    sections.push({
+      heading: '验证',
+      content: [
+        ...(summary === null ? [] : [`结论：${summary}`]),
+        ...(checks.length === 0 ? [] : checks.map((check) => `- ${check}`)),
+      ].join('\n'),
+      source: `managed-ticket-stage:${verify.id}`,
+    })
+  }
+
+  sections.push({
+    heading: '交付证据',
+    content: [
+      `基线：${input.baselineCommit}`,
+      `Head：${input.headCommit}`,
+      `Diff：${input.diffDigest}`,
+    ].join('\n'),
+    source: `managed-ticket:${input.ticketId}/evidence`,
+  })
+  return sections
+}
+
+/** 一次完成 managed ticket PR 正文渲染与兼容引用追加。 */
+export function ticketPrBody(input: {
+  readonly taskId: string
+  readonly ticketId: string
+  readonly ticketTitle: string
+  readonly baselineCommit: string
+  readonly headCommit: string
+  readonly diffDigest: string
+  readonly stages: readonly ManagedTicketStageRecord[]
+  readonly remoteUrl: string
+  readonly externalIssue: string | null
+}): string {
+  return pullRequestBody({
+    taskId: input.taskId,
+    sections: managedPullRequestSections(input),
+    remoteUrl: input.remoteUrl,
+    externalRefs: input.externalIssue === null ? [] : [input.externalIssue],
+    maxBodyLength: PULL_REQUEST_BODY_MAX_LENGTH,
   })
 }

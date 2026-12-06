@@ -67,6 +67,16 @@ export async function getManagedTicketTask(id: string): Promise<ManagedTicketTas
   return result.rows[0] ?? null
 }
 
+export function objectRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+export function eventPayload(value: unknown): Record<string, unknown> {
+  return objectRecord(value) ?? {}
+}
+
 export async function listManagedTicketStages(
   taskId: string,
 ): Promise<readonly ManagedTicketStageRecord[]> {
@@ -77,6 +87,43 @@ export async function listManagedTicketStages(
     ),
   )
   return result.rows
+}
+
+export async function listManagedTicketStagesInTx(
+  c: PoolClient,
+  taskId: string,
+): Promise<readonly ManagedTicketStageRecord[]> {
+  return (
+    await c.query<ManagedTicketStageRecord>(
+      'SELECT * FROM managed_ticket_stage WHERE task_id=$1 ORDER BY attempt, stage',
+      [taskId],
+    )
+  ).rows
+}
+
+export function expectedInputCommit(
+  task: ManagedTicketTask,
+  stages: readonly ManagedTicketStageRecord[],
+): string {
+  const succeeded = stages.filter(
+    (record) => record.status === 'SUCCEEDED' || record.status === 'REUSED',
+  )
+  const last = succeeded[succeeded.length - 1]
+  const lastOutput = last?.output_commit ?? task.baseline_commit
+  const mergeSync = objectRecord(objectRecord(task.handoff)?.merge_sync)
+  const syncedHead =
+    typeof mergeSync?.synced_head_sha === 'string' &&
+    /^[a-f0-9]{40}$/.test(mergeSync.synced_head_sha)
+      ? mergeSync.synced_head_sha
+      : null
+  if (
+    mergeSync?.conflict !== true &&
+    syncedHead !== null &&
+    mergeSync?.previous_head_sha === lastOutput
+  ) {
+    return syncedHead
+  }
+  return lastOutput
 }
 
 /** `leaseSeconds` 必须覆盖认领方单次阶段运行的墙钟上限与清理等待。 */

@@ -18,6 +18,7 @@ import {
 } from './decision-store.js'
 import { findQualifyingReviewStage } from './merge-controller.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
+import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
@@ -790,17 +791,30 @@ export async function resolveManagedPrDecision(
             taskRow.id,
             nextControlGeneration,
             nextReworkCount,
-            JSON.stringify({
-              ...(resolvedDecision === undefined
-                ? {}
-                : {
-                    last_decision: {
-                      ...resolvedDecision,
-                      control_generation: nextControlGeneration,
-                    },
-                  }),
-              pr_rework: prReworkHandoff,
-            }),
+            JSON.stringify(
+              buildReworkHandoffPatch(
+                {
+                  kind: 'pr_review',
+                  base_sha: taskRow.baseline_commit,
+                  head_sha: input.headSha,
+                  round: nextReworkCount,
+                  limit: maxRounds,
+                  feedback_facts: prReworkHandoff,
+                  requested_at: input.now,
+                },
+                {
+                  ...(resolvedDecision === undefined
+                    ? {}
+                    : {
+                        last_decision: {
+                          ...resolvedDecision,
+                          control_generation: nextControlGeneration,
+                        },
+                      }),
+                  pr_rework: prReworkHandoff,
+                },
+              ),
+            ),
             input.now,
           ],
         )

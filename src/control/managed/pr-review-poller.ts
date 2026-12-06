@@ -10,6 +10,7 @@ import { enqueueManagedTicketWriteback, loadKeelPrCommentIds } from '../issue-wr
 import { selectLatestValidReviewComment } from '../review-marker.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
+import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
 
@@ -316,7 +317,20 @@ export async function pollManagedPrReviewReworkOnce(
                 task.id,
                 nextGeneration,
                 nextRound,
-                JSON.stringify({ pr_rework: prReworkHandoff }),
+                JSON.stringify(
+                  buildReworkHandoffPatch(
+                    {
+                      kind: 'pr_review',
+                      base_sha: task.baseline_commit,
+                      head_sha: selected.sha,
+                      round: nextRound,
+                      limit: deps.reviewRework.maxRounds,
+                      feedback_facts: prReworkHandoff,
+                      requested_at: now,
+                    },
+                    { pr_rework: prReworkHandoff },
+                  ),
+                ),
                 now,
               ],
             )

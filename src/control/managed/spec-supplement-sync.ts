@@ -21,6 +21,7 @@ import {
 } from '../trusted-comments.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
+import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
 
@@ -840,7 +841,20 @@ async function applySingleSpecSupplement(input: {
           lockedTask.id,
           nextGeneration,
           nextRound,
-          JSON.stringify({ pr_rework: prReworkHandoff }),
+          JSON.stringify(
+            buildReworkHandoffPatch(
+              {
+                kind: 'pr_review',
+                base_sha: lockedTask.baseline_commit,
+                head_sha: headSha,
+                round: nextRound,
+                limit: input.maxRounds,
+                feedback_facts: prReworkHandoff,
+                requested_at: input.now,
+              },
+              { pr_rework: prReworkHandoff },
+            ),
+          ),
           input.now,
         ],
       )

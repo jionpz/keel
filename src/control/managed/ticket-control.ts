@@ -7,11 +7,8 @@ import type {
 import { asRole } from '../../fact/db.js'
 import { blockPendingActionsInTx, type ManagedActionControlBoundary } from './action-control.js'
 import { ticketHasBoundCheckTarget } from './check-store.js'
-import {
-  adoptManagedTicketCommitInTx,
-  assessTicketResumeWorktree,
-  expandManagedTicketScopeInTx,
-} from './ticket-runtime.js'
+import { adoptManagedTicketCommitInTx, assessTicketResumeWorktree } from './ticket-resume.js'
+import { expandManagedTicketScopeInTx } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   ticketEvent,
