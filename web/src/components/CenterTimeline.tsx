@@ -21,6 +21,7 @@ import { usePrefersReducedMotion } from '../utils/uiHelpers.js'
 import { Disclosure } from './Disclosure.js'
 import { MarkdownContent } from './MarkdownContent.js'
 import { SmoothCollapse } from './SmoothCollapse.js'
+import { TeamChatBox } from './TeamChatBox.js'
 import { ActorIcon, TimelineEventCard } from './TimelineEventCard.js'
 
 export interface TimelineFocusRequest {
@@ -29,9 +30,12 @@ export interface TimelineFocusRequest {
 }
 
 interface CenterTimelineProps {
+  readonly itemId?: string | null
   readonly model: WorkspaceDetailModel
   readonly focusRequest?: TimelineFocusRequest | null
   readonly onFocusConsumed?: (seq: number) => void
+  readonly onJumpToTaskId?: (taskId: string) => void
+  readonly onActionSuccess?: () => void
 }
 
 type TimelineMode = 'stages' | 'events' | 'tools'
@@ -70,6 +74,28 @@ function stageRangeLabel(firstIso: string, lastIso: string): string {
     return `${fmtClock(firstIso)} – ${fmtClock(lastIso)}`
   }
   return `${stageDayLabel(firstIso)} ${fmtClock(firstIso)} – ${stageDayLabel(lastIso)} ${fmtClock(lastIso)}`
+}
+
+function isLongObjectiveContent(
+  markdown: string | null | undefined,
+  extraBody: string | null | undefined,
+): boolean {
+  if (extraBody && extraBody.trim().length > 0) return true
+  if (!markdown) return false
+  const trimmed = markdown.trim()
+  if (!trimmed) return false
+  const nonEmptyLines = trimmed.split('\n').filter((line) => line.trim().length > 0)
+  if (nonEmptyLines.length > 3) return true
+  if (/```/.test(trimmed) || /\n\|/.test(trimmed)) return true
+  return Array.from(trimmed).length > 140
+}
+
+function isLongObjectiveText(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  const nonEmptyLines = trimmed.split('\n').filter((line) => line.trim().length > 0)
+  if (nonEmptyLines.length > 3) return true
+  return Array.from(trimmed).length > 140
 }
 
 function ToneTag({ tone, label }: { readonly tone: TimelineStageTone; readonly label: string }) {
@@ -156,18 +182,23 @@ function TimelineStageCard({
 }
 
 export function CenterTimeline({
+  itemId = null,
   model,
   focusRequest = null,
   onFocusConsumed,
+  onJumpToTaskId,
+  onActionSuccess,
 }: CenterTimelineProps) {
+  const [view, setView] = useState<'chat' | 'logs'>('chat')
   const [mode, setMode] = useState<TimelineMode>('stages')
   const [showProgress, setShowProgress] = useState(false)
   const [expandedStages, setExpandedStages] = useState<ReadonlySet<string>>(new Set())
-  const [objectiveOpen, setObjectiveOpen] = useState(true)
-  const [prevObjective, setPrevObjective] = useState(model.objectiveMarkdown)
-  if (prevObjective !== model.objectiveMarkdown) {
-    setPrevObjective(model.objectiveMarkdown)
-    setObjectiveOpen(true)
+  const itemScope = `${model.kind}:${model.title}:${model.subtitle}`
+  const [objectiveExpanded, setObjectiveExpanded] = useState(false)
+  const [prevScope, setPrevScope] = useState(itemScope)
+  if (prevScope !== itemScope) {
+    setPrevScope(itemScope)
+    setObjectiveExpanded(false)
   }
   const [highlightedEventId, setHighlightedEventId] = useState<string | null>(null)
   const [highlightedStageKey, setHighlightedStageKey] = useState<string | null>(null)
@@ -178,8 +209,6 @@ export function CenterTimeline({
   const initializedScopeRef = useRef<string | null>(null)
   const modeRef = useRef<TimelineMode>(mode)
   modeRef.current = mode
-
-  const itemScope = `${model.kind}:${model.title}:${model.subtitle}`
 
   const hasProgressRuns = useMemo(
     () => model.timeline.some((entry) => Boolean(entry.run)),
@@ -245,6 +274,7 @@ export function CenterTimeline({
     const target = model.timeline.find((item) => item.id === focusRequest.eventId)
     if (!target) return
     lastHandledFocusSeqRef.current = focusRequest.seq
+    setView('logs')
 
     if (target.run || target.isToolEvent) {
       setMode('events')
@@ -293,7 +323,8 @@ export function CenterTimeline({
 
   const handleStepClick = (stepKey: string) => {
     const stageId = `stage-${stepKey}`
-    const alreadyExpanded = effectiveMode === 'stages' && expandedStages.has(stageId)
+    const alreadyExpanded =
+      view === 'logs' && effectiveMode === 'stages' && expandedStages.has(stageId)
     if (alreadyExpanded) {
       setExpandedStages((prev) => {
         const next = new Set(prev)
@@ -302,6 +333,7 @@ export function CenterTimeline({
       })
       return
     }
+    setView('logs')
     setMode('stages')
     setExpandedStages((prev) => (prev.has(stageId) ? prev : new Set([...prev, stageId])))
     setHighlightedStageKey(stepKey)
@@ -409,6 +441,41 @@ export function CenterTimeline({
       </section>
 
       {model.objectiveMarkdown ? (
+        (() => {
+          const isLong = isLongObjectiveContent(model.objectiveMarkdown, model.issueBodyMarkdown)
+          const clamped = isLong && !objectiveExpanded
+          return (
+            <section
+              className="keel-objective-card"
+              aria-label={model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}
+            >
+              <div className="keel-objective-card-head">
+                <CompassOutlined style={{ color: 'var(--keel-ink-3)', flex: '0 0 auto' }} />
+                <span>{model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}</span>
+                {isLong ? (
+                  <button
+                    type="button"
+                    className="keel-objective-toggle"
+                    aria-expanded={objectiveExpanded}
+                    onClick={() => setObjectiveExpanded((prev) => !prev)}
+                  >
+                    {objectiveExpanded ? '收起' : '展开看全部'}
+                  </button>
+                ) : null}
+              </div>
+              <div className={`keel-objective-body${clamped ? ' clamped' : ''}`}>
+                <MarkdownContent content={model.objectiveMarkdown} />
+                {clamped ? <div className="keel-objective-fade" aria-hidden="true" /> : null}
+              </div>
+              {(!isLong || objectiveExpanded) && model.issueBodyMarkdown ? (
+                <Disclosure className="keel-issue-body-disclosure" summary="查看原 Issue 内容">
+                  <MarkdownContent content={model.issueBodyMarkdown} />
+                </Disclosure>
+              ) : null}
+            </section>
+          )
+        })()
+      ) : isLongObjectiveText(model.objectiveText) ? (
         <section
           className="keel-objective-card"
           aria-label={model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}
@@ -419,20 +486,16 @@ export function CenterTimeline({
             <button
               type="button"
               className="keel-objective-toggle"
-              aria-expanded={objectiveOpen}
-              onClick={() => setObjectiveOpen((prev) => !prev)}
+              aria-expanded={objectiveExpanded}
+              onClick={() => setObjectiveExpanded((prev) => !prev)}
             >
-              {objectiveOpen ? '收起' : '展开'}
+              {objectiveExpanded ? '收起' : '展开看全部'}
             </button>
           </div>
-          <SmoothCollapse open={objectiveOpen}>
-            <MarkdownContent content={model.objectiveMarkdown} />
-            {model.issueBodyMarkdown ? (
-              <Disclosure className="keel-issue-body-disclosure" summary="查看原 Issue 内容">
-                <MarkdownContent content={model.issueBodyMarkdown} />
-              </Disclosure>
-            ) : null}
-          </SmoothCollapse>
+          <div className={`keel-objective-body${!objectiveExpanded ? ' clamped' : ''}`}>
+            <div className="keel-objective-plain">{model.objectiveText}</div>
+            {!objectiveExpanded ? <div className="keel-objective-fade" aria-hidden="true" /> : null}
+          </div>
         </section>
       ) : (
         <div className="keel-objective-line">
@@ -442,39 +505,65 @@ export function CenterTimeline({
       )}
 
       <div className="keel-timeline-head">
-        <h3>{model.kind === 'workflow' ? '子任务动态' : '团队动态'}</h3>
-        {model.kind !== 'workflow' && (
-          <div className="keel-timeline-controls">
-            <Segmented
-              size="small"
-              value={effectiveMode}
-              onChange={(value) => setMode(value as TimelineMode)}
-              options={[
-                { label: '阶段概览', value: 'stages' },
-                { label: '全部事件', value: 'events' },
-                ...(hasToolEvents ? [{ label: '仅工具事件', value: 'tools' }] : []),
-              ]}
-            />
-            {effectiveMode === 'events' && hasProgressRuns ? (
+        <h3>团队动态</h3>
+        <div className="keel-timeline-controls">
+          <Segmented
+            size="small"
+            value={view}
+            onChange={(value) => setView(value as 'chat' | 'logs')}
+            options={[
+              { label: '群聊', value: 'chat' },
+              { label: '排查日志', value: 'logs' },
+            ]}
+          />
+          {view === 'logs' && model.kind !== 'workflow' && (
+            <>
               <Segmented
                 size="small"
-                value={showProgress ? 'detail' : 'key'}
-                onChange={(value) => setShowProgress(value === 'detail')}
+                value={effectiveMode}
+                onChange={(value) => setMode(value as TimelineMode)}
                 options={[
-                  { label: '关键事件', value: 'key' },
-                  { label: '显示进展明细', value: 'detail' },
+                  { label: '阶段概览', value: 'stages' },
+                  { label: '全部事件', value: 'events' },
+                  ...(hasToolEvents ? [{ label: '仅工具事件', value: 'tools' }] : []),
                 ]}
               />
-            ) : null}
-          </div>
-        )}
+              {effectiveMode === 'events' && hasProgressRuns ? (
+                <Segmented
+                  size="small"
+                  value={showProgress ? 'detail' : 'key'}
+                  onChange={(value) => setShowProgress(value === 'detail')}
+                  options={[
+                    { label: '关键事件', value: 'key' },
+                    { label: '显示进展明细', value: 'detail' },
+                  ]}
+                />
+              ) : null}
+            </>
+          )}
+        </div>
       </div>
 
       <div
-        key={model.kind === 'workflow' ? 'workflow-feed' : effectiveMode}
+        key={
+          view === 'chat'
+            ? `chat-${model.kind}`
+            : model.kind === 'workflow'
+              ? 'workflow-feed'
+              : effectiveMode
+        }
         className="keel-panel-enter"
       >
-        {model.kind !== 'workflow' && effectiveMode === 'stages' ? (
+        {view === 'chat' ? (
+          <TeamChatBox
+            itemId={itemId}
+            itemTitle={model.title}
+            messages={model.chatMessages}
+            gate={model.inspector.gate}
+            onJumpToTaskId={onJumpToTaskId}
+            onActionSuccess={onActionSuccess}
+          />
+        ) : model.kind !== 'workflow' && effectiveMode === 'stages' ? (
           stageGroups.length === 0 ? (
             <Empty description={emptyDescription} image={Empty.PRESENTED_IMAGE_SIMPLE} />
           ) : (

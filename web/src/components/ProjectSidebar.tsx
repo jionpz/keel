@@ -4,23 +4,32 @@ import {
   ExportOutlined,
   GithubOutlined,
   GitlabOutlined,
+  HistoryOutlined,
   LinkOutlined,
   NodeIndexOutlined,
 } from '@ant-design/icons'
 import { Empty, Tag } from 'antd'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
   ConsoleMeta,
   ProjectGroup,
   RepoQueueIntakeItem,
   RepoQueueStatusResponse,
+  WorkflowRecord,
   WorkItem,
 } from '../types.js'
 import type { AssociatedPrItem, RelationPill } from '../utils/detailViewModel.js'
 import { repoBrowserUrl, shortId, shortRepoTitle } from '../utils/format.js'
 import { statusToneOf } from '../utils/statusText.js'
 import {
+  fmtCompactRelative,
+  type RecentStatusUpdateItem,
+  STATUS_TRANSITION_WINDOW_MS,
+} from '../utils/statusTransitions.js'
+import {
   groupWorkItems,
+  isTerminalWorkItem,
+  parseSubTicketRef,
   recordKind,
   recordNeedsHuman,
   statusDisplayLabel,
@@ -30,6 +39,8 @@ import { SmoothCollapse } from './SmoothCollapse.js'
 interface ProjectSidebarProps {
   readonly project: ProjectGroup | null
   readonly items: readonly WorkItem[]
+  readonly workflows?: readonly WorkflowRecord[]
+  readonly recentUpdates?: readonly RecentStatusUpdateItem[]
   readonly activeItemId: string | null
   readonly meta: ConsoleMeta | null
   readonly relations: readonly RelationPill[]
@@ -39,16 +50,30 @@ interface ProjectSidebarProps {
   readonly onJumpToTaskId: (taskId: string) => void
 }
 
-type SidebarFilter = 'all' | 'needs' | 'active'
+type SidebarFilter = 'all' | 'recent' | 'needs' | 'active'
 
 function itemTypeLabel(item: WorkItem): string {
   if (item.item_type === 'ticket') return '子任务'
   return '工作流'
 }
 
+function subTicketBadge(item: WorkItem): string {
+  const parsed = parseSubTicketRef(item.ticket_id ?? item.shortRef)
+  if (parsed) return parsed.displayRef
+  return item.ticket_id ?? item.node_key ?? item.shortRef
+}
+
+function stripLeadingRef(title: string, ref: string): string {
+  const escaped = ref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const stripped = title.replace(new RegExp(`^#?${escaped}(?:\\s*[:：·—-]\\s*|\\s+)`), '').trim()
+  return stripped || title
+}
+
 export function ProjectSidebar({
   project,
   items,
+  workflows = [],
+  recentUpdates = [],
   activeItemId,
   meta,
   relations,
@@ -59,17 +84,57 @@ export function ProjectSidebar({
 }: ProjectSidebarProps) {
   const projTitle = project ? shortRepoTitle(project.repo) : '工作台'
   const browserUrl = project ? repoBrowserUrl(project.repo, project.provider) : null
-  const groups = useMemo(() => groupWorkItems(items), [items])
-  const [expandedKeys, setExpandedKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const groups = useMemo(() => groupWorkItems(items, workflows), [items, workflows])
+  const [userExpandedKeys, setUserExpandedKeys] = useState<ReadonlyMap<string, boolean>>(
+    () => new Map(),
+  )
+  const [recentOpen, setRecentOpen] = useState(true)
   const [filter, setFilter] = useState<SidebarFilter>('all')
+  const prevActiveIdRef = useRef<string | null>(activeItemId)
+
+  const hasLiveTransitions = useMemo(
+    () => recentUpdates.some((u) => u.isTransition),
+    [recentUpdates],
+  )
+  const liveTransitionItemIds = useMemo(
+    () => new Set(recentUpdates.filter((u) => u.isTransition).map((u) => u.itemId)),
+    [recentUpdates],
+  )
+  const showRecentSection = recentUpdates.length > 0 && (hasLiveTransitions || groups.length > 5)
+
+  const showFilters = groups.length > 5 || hasLiveTransitions
+  const effectiveFilter: SidebarFilter = showFilters ? filter : 'all'
 
   const filteredGroups = useMemo(() => {
-    if (filter === 'all') return groups
-    if (filter === 'needs') {
+    if (effectiveFilter === 'all') return groups
+    if (effectiveFilter === 'needs') {
       return groups.filter((g) => g.children.some(recordNeedsHuman))
     }
-    return groups.filter((g) => g.children.some((it) => recordKind(it, meta) === 'stage'))
-  }, [groups, filter, meta])
+    if (effectiveFilter === 'active') {
+      return groups.filter((g) => g.children.some((it) => recordKind(it, meta) === 'stage'))
+    }
+    // recent：优先按 24h 内无心跳状态更新 + 会话内状态跃迁筛选，并按最近状态变更降序排列
+    const nowMs = Date.now()
+    const cutoff = nowMs - STATUS_TRANSITION_WINDOW_MS
+    const recentMatched = groups.filter((g) => {
+      if (g.children.some((c) => liveTransitionItemIds.has(c.id))) return true
+      const ts = g.statusUpdatedAt ?? g.updatedAt
+      if (!ts) return false
+      const ms = Date.parse(ts)
+      return Number.isFinite(ms) && ms >= cutoff
+    })
+    const pool = recentMatched.length > 0 ? recentMatched : [...groups]
+    return [...pool].sort((a, b) => {
+      const aTrans = a.children.some((c) => liveTransitionItemIds.has(c.id)) ? 1 : 0
+      const bTrans = b.children.some((c) => liveTransitionItemIds.has(c.id)) ? 1 : 0
+      if (bTrans !== aTrans) return bTrans - aTrans
+      const aMs = Date.parse(a.statusUpdatedAt ?? a.updatedAt ?? '') || 0
+      const bMs = Date.parse(b.statusUpdatedAt ?? b.updatedAt ?? '') || 0
+      return bMs - aMs
+    })
+  }, [groups, effectiveFilter, meta, liveTransitionItemIds])
+
+  const visibleGroups = showFilters ? filteredGroups : groups
 
   const intakeSections = useMemo<{
     pending: readonly RepoQueueIntakeItem[]
@@ -87,10 +152,6 @@ export function ProjectSidebar({
     }
   }, [queueStatus])
 
-  const showFilters = groups.length > 5
-  const effectiveFilter: SidebarFilter = showFilters ? filter : 'all'
-  const visibleGroups = showFilters ? filteredGroups : groups
-
   const pickDisplayItem = (group: (typeof groups)[number]): WorkItem => {
     if (effectiveFilter === 'needs') {
       return group.children.find(recordNeedsHuman) ?? group.primary
@@ -101,24 +162,67 @@ export function ProjectSidebar({
     return group.primary
   }
 
+  // 当 activeItemId 主动切换到某分组内的子节点时自动展开该组（不覆盖用户对其他组的折叠记忆）
   useEffect(() => {
-    const activeGroup = groups.find((g) => g.children.some((c) => c.id === activeItemId))
-    if (!activeGroup || activeGroup.primary.id === activeItemId) return
-    setExpandedKeys((prev) => {
-      if (prev.has(activeGroup.key)) return prev
-      const next = new Set(prev)
-      next.add(activeGroup.key)
+    if (prevActiveIdRef.current === activeItemId) return
+    prevActiveIdRef.current = activeItemId
+    if (!activeItemId) return
+    const activeGroup = groups.find(
+      (g) =>
+        g.children.some((c) => c.id === activeItemId) &&
+        (g.isTree || g.primary.id !== activeItemId),
+    )
+    if (!activeGroup) return
+    setUserExpandedKeys((prev) => {
+      if (prev.get(activeGroup.key) === true) return prev
+      const next = new Map(prev)
+      next.set(activeGroup.key, true)
       return next
     })
   }, [activeItemId, groups])
 
-  const toggleGroup = (key: string) => {
-    setExpandedKeys((prev) => {
-      const next = new Set(prev)
-      if (next.has(key)) next.delete(key)
-      else next.add(key)
+  const isGroupExpanded = (group: (typeof groups)[number]): boolean => {
+    const userChoice = userExpandedKeys.get(group.key)
+    if (userChoice !== undefined) return userChoice
+    if (!group.isTree) {
+      return group.children.some((c) => c.id === activeItemId && c.id !== group.primary.id)
+    }
+    const hasActiveSub = group.subTickets.some((it) => !isTerminalWorkItem(it))
+    const containsSelected =
+      group.parentItem?.id === activeItemId ||
+      group.subTickets.some((c) => c.id === activeItemId) ||
+      group.historyItems.some((c) => c.id === activeItemId)
+    return hasActiveSub || containsSelected
+  }
+
+  const toggleGroup = (group: (typeof groups)[number]) => {
+    const currentlyExpanded = isGroupExpanded(group)
+    setUserExpandedKeys((prev) => {
+      const next = new Map(prev)
+      next.set(group.key, !currentlyExpanded)
       return next
     })
+  }
+
+  const handleClickRecentUpdate = (upd: RecentStatusUpdateItem) => {
+    if (!upd.item) return
+    const target = upd.item
+    const parentGroup = groups.find((g) => g.children.some((c) => c.id === target.id))
+    if (parentGroup && (parentGroup.isTree || parentGroup.primary.id !== target.id)) {
+      setUserExpandedKeys((prev) => {
+        if (prev.get(parentGroup.key) === true) return prev
+        const next = new Map(prev)
+        next.set(parentGroup.key, true)
+        return next
+      })
+    }
+    const visibleInCurrentFilter = visibleGroups.some((g) =>
+      g.children.some((c) => c.id === target.id),
+    )
+    if (!visibleInCurrentFilter) {
+      setFilter('all')
+    }
+    onSelectItem(target)
   }
 
   return (
@@ -135,6 +239,74 @@ export function ProjectSidebar({
           </a>
         ) : null}
       </div>
+
+      {showRecentSection && (
+        <section className="keel-side-section keel-recent-section" aria-label="最近状态变更">
+          <button
+            type="button"
+            className="keel-side-label keel-recent-head-btn keel-pressable-compact"
+            aria-expanded={recentOpen}
+            onClick={() => setRecentOpen((prev) => !prev)}
+          >
+            <span className="keel-recent-head-title">
+              <HistoryOutlined />
+              <span>最近状态变更</span>
+            </span>
+            <span className="keel-recent-head-right">
+              <span className="keel-recent-count tabular">{recentUpdates.length} 条</span>
+              <DownOutlined className={`keel-issue-chevron${recentOpen ? ' expanded' : ''}`} />
+            </span>
+          </button>
+          <SmoothCollapse open={recentOpen}>
+            <div className="keel-recent-list">
+              {recentUpdates.map((upd) => {
+                const tone = statusToneOf(upd.status, {
+                  needsHuman: upd.needsHuman,
+                  decisionStatus: upd.item?.decision_status ?? null,
+                  controlMode: upd.item?.control_mode ?? null,
+                  completionTarget: upd.item?.completion_target ?? null,
+                })
+                const active = upd.itemId === activeItemId
+                const rel = fmtCompactRelative(upd.changedAt)
+                return (
+                  <button
+                    key={upd.id}
+                    type="button"
+                    className={`keel-recent-item keel-pressable${active ? ' active' : ''}`}
+                    onClick={() => handleClickRecentUpdate(upd)}
+                    title={`${upd.shortRef} ${upd.title}（${upd.fromLabel ? `${upd.fromLabel} → ${upd.toLabel}` : upd.toLabel}）`}
+                  >
+                    <div className="keel-recent-item-top">
+                      <span className={`keel-status-dot ${tone}`} aria-hidden="true" />
+                      <span className="keel-issue-text">
+                        <strong className="keel-issue-ref">{upd.shortRef}</strong>
+                        {stripLeadingRef(upd.title, upd.shortRef)}
+                      </span>
+                      {rel ? <span className="keel-recent-time tabular">{rel}</span> : null}
+                    </div>
+                    <div className="keel-recent-item-delta">
+                      {upd.fromLabel ? (
+                        <>
+                          <span className="keel-recent-from">{upd.fromLabel}</span>
+                          <span aria-hidden="true"> → </span>
+                          <span className={`keel-recent-to ${tone}`}>{upd.toLabel}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className={`keel-recent-to ${tone}`}>{upd.toLabel}</span>
+                          {upd.eventHint ? (
+                            <span className="keel-recent-hint"> · {upd.eventHint}</span>
+                          ) : null}
+                        </>
+                      )}
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          </SmoothCollapse>
+        </section>
+      )}
 
       <section className="keel-side-section">
         <div className="keel-side-label">
@@ -155,6 +327,7 @@ export function ProjectSidebar({
             {(
               [
                 { key: 'all', label: '全部' },
+                { key: 'recent', label: '最近变更' },
                 { key: 'needs', label: '待处理' },
                 { key: 'active', label: '进行中' },
               ] as const
@@ -190,7 +363,132 @@ export function ProjectSidebar({
         ) : (
           <div className="keel-issue-list">
             {visibleGroups.map((group) => {
-              const expanded = expandedKeys.has(group.key)
+              const expanded = isGroupExpanded(group)
+              if (group.isTree) {
+                const parentTarget = group.parentItem ?? pickDisplayItem(group)
+                const parentActive = group.parentItem
+                  ? activeItemId === group.parentItem.id
+                  : group.subTickets.some((it) => it.id === activeItemId)
+                const anySubNeedsHuman = group.subTickets.some(recordNeedsHuman)
+                const parentStatusText = anySubNeedsHuman
+                  ? '待你处理'
+                  : statusDisplayLabel(parentTarget, meta)
+                const parentTone = statusToneOf(parentTarget.status, {
+                  needsHuman: anySubNeedsHuman || recordNeedsHuman(parentTarget),
+                  decisionStatus: parentTarget.decision_status ?? null,
+                  controlMode: parentTarget.control_mode ?? null,
+                  completionTarget: parentTarget.completion_target ?? null,
+                })
+                const progressText = `${group.completedSubCount}/${group.totalSubCount}`
+
+                return (
+                  <div className="keel-issue-group keel-issue-tree" key={group.key}>
+                    <div className={`keel-issue-row${parentActive ? ' active' : ''}`}>
+                      <button
+                        type="button"
+                        className={`keel-issue-item keel-issue-primary keel-pressable${
+                          parentActive ? ' active' : ''
+                        }`}
+                        onClick={() => onSelectItem(parentTarget)}
+                        title={`${group.shortRef} ${group.title}（${progressText} · ${parentStatusText}）`}
+                      >
+                        <span className={`keel-status-dot ${parentTone}`} aria-hidden="true" />
+                        <span className="keel-issue-text">
+                          <strong className="keel-issue-ref">{group.shortRef}</strong> {group.title}
+                        </span>
+                        <span className="keel-tree-meta">
+                          <span className="keel-tree-progress tabular">{progressText}</span>
+                          {anySubNeedsHuman ? (
+                            <span className="keel-issue-status waiting">待你处理</span>
+                          ) : null}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="keel-issue-toggle keel-pressable-compact"
+                        aria-expanded={expanded}
+                        aria-label={`${expanded ? '收起' : '展开'} ${group.shortRef} 的 ${group.subTickets.length} 个子任务`}
+                        onClick={() => toggleGroup(group)}
+                      >
+                        <DownOutlined
+                          className={`keel-issue-chevron${expanded ? ' expanded' : ''}`}
+                        />
+                      </button>
+                    </div>
+
+                    <SmoothCollapse open={expanded}>
+                      <div className="keel-tree-children">
+                        {group.subTickets.map((item) => {
+                          const active = item.id === activeItemId
+                          const childStatus = statusDisplayLabel(item, meta)
+                          const childTone = statusToneOf(item.status, {
+                            needsHuman: recordNeedsHuman(item),
+                            decisionStatus: item.decision_status ?? null,
+                            controlMode: item.control_mode ?? null,
+                            completionTarget: item.completion_target ?? null,
+                          })
+                          const subRef = subTicketBadge(item)
+                          const cleanTitle = stripLeadingRef(item.title, subRef)
+                          return (
+                            <button
+                              type="button"
+                              key={item.id}
+                              className={`keel-tree-node keel-pressable${active ? ' active' : ''}`}
+                              onClick={() => onSelectItem(item)}
+                              title={`${item.shortRef} ${item.title}（${childStatus}）`}
+                            >
+                              <span className={`keel-status-dot ${childTone}`} aria-hidden="true" />
+                              <span className="keel-tree-subref">{subRef}</span>
+                              <span className="keel-issue-text">{cleanTitle}</span>
+                              <span className={`keel-issue-status ${childTone}`}>
+                                {childStatus}
+                              </span>
+                            </button>
+                          )
+                        })}
+                        {group.historyItems.length > 0 ? (
+                          <details className="keel-tree-history">
+                            <summary>历史运行（{group.historyItems.length}）</summary>
+                            <div className="keel-tree-history-list">
+                              {group.historyItems.map((item) => {
+                                const active = item.id === activeItemId
+                                const histTone = statusToneOf(item.status, {
+                                  needsHuman: recordNeedsHuman(item),
+                                  decisionStatus: item.decision_status ?? null,
+                                  controlMode: item.control_mode ?? null,
+                                  completionTarget: item.completion_target ?? null,
+                                })
+                                return (
+                                  <button
+                                    type="button"
+                                    key={item.id}
+                                    className={`keel-issue-child keel-pressable${active ? ' active' : ''}`}
+                                    onClick={() => onSelectItem(item)}
+                                    title={`${item.shortRef} ${item.title}（${statusDisplayLabel(item, meta)}）`}
+                                  >
+                                    <span
+                                      className={`keel-status-dot ${histTone}`}
+                                      aria-hidden="true"
+                                    />
+                                    <span className={`keel-type-badge ${item.item_type}`}>
+                                      {itemTypeLabel(item)}
+                                    </span>
+                                    <span className="keel-issue-text">{item.title}</span>
+                                    <span className="keel-issue-status">
+                                      {statusDisplayLabel(item, meta)}
+                                    </span>
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          </details>
+                        ) : null}
+                      </div>
+                    </SmoothCollapse>
+                  </div>
+                )
+              }
+
               const groupActive = group.children.some((item) => item.id === activeItemId)
               const displayItem = pickDisplayItem(group)
               const primaryStatus = statusDisplayLabel(displayItem, meta)
@@ -224,7 +522,7 @@ export function ProjectSidebar({
                         className="keel-issue-toggle keel-pressable-compact"
                         aria-expanded={expanded}
                         aria-label={`${expanded ? '收起' : '展开'} ${group.shortRef} 的 ${historyItems.length} 个历史工作项`}
-                        onClick={() => toggleGroup(group.key)}
+                        onClick={() => toggleGroup(group)}
                       >
                         <DownOutlined
                           className={`keel-issue-chevron${expanded ? ' expanded' : ''}`}

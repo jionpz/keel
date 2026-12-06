@@ -181,14 +181,23 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
         waiting_human: 0,
       })
       const tickets = workflow?.tickets as Record<string, unknown>[]
-      expect(tickets.find((ticket) => ticket.ticket_task_id === ticketId)).toMatchObject({
+      const runningTicket = tickets.find((ticket) => ticket.ticket_task_id === ticketId)
+      expect(runningTicket).toMatchObject({
         ticket_status: 'RUNNING',
         current_stage: 'verify',
         run_count: 3,
         stage_status: 'RUNNING',
         last_progress_at: '2026-11-13T02:10:00Z',
+        last_status_event: null,
         ticket_error: '等待核验',
       })
+      // ManagedTicketProgress 更新 activity_at，但不得污染 status_updated_at。
+      expect(Date.parse(String(runningTicket?.activity_at))).toBe(
+        Date.parse('2026-11-13T02:10:00Z'),
+      )
+      expect(Date.parse(String(runningTicket?.status_updated_at))).toBe(
+        Date.parse('2026-11-13T02:00:00Z'),
+      )
       expect(tickets.find((ticket) => ticket.ticket_task_id === waitingTicketId)).toMatchObject({
         decision_status: 'PROCESSING',
         decision_question: '是否继续执行',
@@ -213,6 +222,11 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
           [decisionId],
         )
         await client.query(`UPDATE managed_ticket_task SET status='PAUSED' WHERE id=$1`, [ticketId])
+        await client.query(
+          `INSERT INTO managed_ticket_event (task_id,type,payload,occurred_at)
+           VALUES ($1,'ManagedTicketPaused','{}'::jsonb,'2026-11-13T03:30:00Z')`,
+          [ticketId],
+        )
         await client.query(`UPDATE managed_ticket_task SET status='MERGED' WHERE id=$1`, [
           waitingTicketId,
         ])
@@ -229,6 +243,8 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
         (ticket) => ticket.ticket_task_id === ticketId,
       )
       expect(paused?.last_progress_at).toBeNull()
+      expect(paused?.last_status_event).toBe('ManagedTicketPaused')
+      expect(Date.parse(String(paused?.status_updated_at))).toBe(Date.parse('2026-11-13T03:30:00Z'))
       expect(Date.parse(String(after.workflows[0]?.activity_at))).toBe(
         Date.parse('2026-11-13T04:00:00Z'),
       )

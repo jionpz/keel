@@ -1142,6 +1142,33 @@ body {
   color: var(--keel-ink);
 }
 
+.keel-objective-body {
+  position: relative;
+}
+
+.keel-objective-body.clamped {
+  max-height: calc(1.65em * 3 + 2px);
+  overflow: hidden;
+}
+
+.keel-objective-fade {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 24px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--keel-surface-subtle));
+}
+
+.keel-objective-plain {
+  color: var(--keel-ink);
+  font-size: 13.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .keel-issue-body-disclosure {
   margin-top: 10px;
   padding-top: 8px;
@@ -2596,8 +2623,228 @@ body {
 .keel-side-filters {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
   margin-bottom: 6px;
+}
+
+/* ─── Recent Status Transitions & Parent-Child Tree ─── */
+.keel-recent-section {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--keel-border-soft);
+}
+
+.keel-recent-head-btn {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.keel-recent-head-btn:hover {
+  background: var(--keel-surface-subtle);
+  color: var(--keel-ink);
+}
+
+.keel-recent-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.keel-recent-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.keel-recent-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--keel-ink-3);
+}
+
+.keel-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.keel-recent-item {
+  width: 100%;
+  border: 1px solid var(--keel-border-soft);
+  background: var(--keel-surface-subtle);
+  border-radius: 8px;
+  padding: 6px 8px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--keel-ink-2);
+}
+
+.keel-recent-item:hover {
+  border-color: var(--keel-border);
+  background: var(--keel-surface);
+  color: var(--keel-ink);
+}
+
+.keel-recent-item.active {
+  border-color: var(--keel-emerald-border);
+  background: var(--keel-emerald-wash);
+  color: var(--keel-emerald-ink);
+}
+
+.keel-recent-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.keel-recent-time {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--keel-ink-3);
+}
+
+.keel-recent-item-delta {
+  padding-left: 13px;
+  font-size: 11px;
+  color: var(--keel-ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.keel-recent-from {
+  color: var(--keel-ink-3);
+}
+
+.keel-recent-to {
+  font-weight: 600;
+  color: var(--keel-ink-2);
+}
+
+.keel-recent-to.waiting {
+  color: var(--keel-amber);
+}
+
+.keel-recent-to.failed {
+  color: var(--keel-red);
+}
+
+.keel-recent-to.done,
+.keel-recent-to.running {
+  color: var(--keel-emerald-ink);
+}
+
+.keel-tree-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+
+.keel-tree-progress {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--keel-surface-subtle);
+  border: 1px solid var(--keel-border-soft);
+  color: var(--keel-ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.keel-issue-item.active .keel-tree-progress {
+  background: var(--keel-surface);
+  border-color: var(--keel-emerald-border);
+  color: var(--keel-emerald-ink);
+}
+
+.keel-tree-children {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 6px 13px;
+  padding-left: 10px;
+  border-left: 1px solid var(--keel-border);
+}
+
+.keel-tree-node {
+  position: relative;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--keel-ink-2);
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.keel-tree-node::before {
+  content: "";
+  position: absolute;
+  left: -10px;
+  top: 50%;
+  width: 8px;
+  height: 1px;
+  background: var(--keel-border);
+}
+
+.keel-tree-node:hover {
+  background: var(--keel-surface-subtle);
+  color: var(--keel-ink);
+}
+
+.keel-tree-node.active {
+  background: var(--keel-emerald-wash);
+  color: var(--keel-emerald-ink);
+  font-weight: 600;
+}
+
+.keel-tree-subref {
+  flex: 0 0 auto;
+  font-family: var(--keel-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--keel-ink-3);
+}
+
+.keel-tree-node.active .keel-tree-subref,
+.keel-tree-node.active .keel-issue-status {
+  color: var(--keel-emerald-ink);
+}
+
+.keel-tree-history {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--keel-ink-3);
+}
+
+.keel-tree-history summary {
+  cursor: pointer;
+  padding: 2px 6px;
+}
+
+.keel-tree-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
 }
 
 .keel-side-filter-btn {
@@ -2660,6 +2907,266 @@ body {
   height: 14px;
   margin: 0 4px;
   background: var(--keel-border);
+}
+
+/* ─── Agent Group Chat Box ─── */
+.keel-groupchat {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--keel-border);
+  border-radius: 12px;
+  background: var(--keel-surface);
+}
+
+.keel-groupchat-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.keel-groupchat-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.keel-groupchat-row.me {
+  justify-content: flex-end;
+}
+
+.keel-chat-avatar {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  background: var(--keel-surface-subtle);
+  color: var(--keel-ink-2);
+  border: 1px solid var(--keel-border-soft);
+}
+
+.keel-chat-avatar.plan {
+  color: #6366f1;
+  background: rgba(99, 102, 241, 0.1);
+}
+
+.keel-chat-avatar.dev,
+.keel-chat-avatar.verify,
+.keel-chat-avatar.review,
+.keel-chat-avatar.land {
+  color: var(--keel-emerald);
+  background: var(--keel-emerald-wash);
+  border-color: var(--keel-emerald-border);
+}
+
+.keel-chat-avatar.tianwen {
+  color: #0284c7;
+  background: rgba(2, 132, 199, 0.12);
+}
+
+.keel-chat-avatar.human {
+  color: var(--keel-emerald-ink);
+  background: var(--keel-emerald-wash);
+  border-color: var(--keel-emerald-border);
+}
+
+.keel-groupchat-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  max-width: min(86%, 640px);
+}
+
+.keel-groupchat-row.me .keel-groupchat-body {
+  align-items: flex-end;
+}
+
+.keel-groupchat-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.keel-groupchat-sender {
+  font-weight: 600;
+  color: var(--keel-ink);
+}
+
+.keel-groupchat-tag {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--keel-surface-subtle);
+  color: var(--keel-ink-3);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.keel-groupchat-time {
+  font-size: 11px;
+  color: var(--keel-ink-3);
+}
+
+.keel-groupchat-bubble {
+  padding: 9px 12px;
+  border-radius: 4px 12px 12px 12px;
+  background: var(--keel-surface-subtle);
+  border: 1px solid var(--keel-border-soft);
+  color: var(--keel-ink);
+  font-size: 13px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.keel-groupchat-row.me .keel-groupchat-bubble {
+  border-radius: 12px 4px 12px 12px;
+  background: var(--keel-emerald-wash);
+  border-color: var(--keel-emerald-border);
+}
+
+.keel-groupchat-row.tone-warning .keel-groupchat-bubble {
+  border-color: var(--keel-amber-border);
+}
+
+.keel-groupchat-row.tone-danger .keel-groupchat-bubble {
+  border-color: var(--keel-red-border);
+}
+
+.keel-groupchat-text {
+  white-space: pre-wrap;
+}
+
+.keel-groupchat-extra {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--keel-border);
+}
+
+.keel-groupchat-findings {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--keel-ink-2);
+}
+
+.keel-groupchat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.keel-groupchat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--keel-emerald-border);
+  background: var(--keel-surface);
+  color: var(--keel-emerald-ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.keel-groupchat-pill:hover {
+  background: var(--keel-emerald-wash);
+}
+
+.keel-groupchat-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--keel-amber-border);
+  background: var(--keel-amber-wash);
+}
+
+.keel-groupchat-composer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.keel-groupchat-composer-q {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--keel-ink);
+}
+
+.keel-groupchat-composer-badge {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--keel-amber);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.55;
+}
+
+.keel-groupchat-composer-hint {
+  font-size: 12px;
+  color: var(--keel-ink-2);
+  white-space: pre-wrap;
+}
+
+.keel-groupchat-composer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.keel-groupchat-composer-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.keel-groupchat-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--keel-border);
+  background: var(--keel-surface);
+  color: var(--keel-ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.keel-groupchat-opt.selected {
+  border-color: var(--keel-emerald);
+  background: var(--keel-emerald-wash);
+  color: var(--keel-emerald-ink);
+  font-weight: 600;
+}
+
+.keel-groupchat-composer-input {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.keel-groupchat-composer-err {
+  font-size: 11.5px;
+  color: var(--keel-red);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -45,26 +45,67 @@ function ticketShortRef(node: WorkflowNodeSummary, fallbackId: string): string {
   return shortId(fallbackId)
 }
 
+export interface ParsedSubTicketRef {
+  readonly parentRef: string
+  readonly index: number
+  readonly displayRef: string
+}
+
+/**
+ * 解析拆分子任务编号（如 `2859-1`、`#2859-2`、`JT-2859-1`）。
+ * 严格排除单连字符仓库前缀编号（如 `keel-173`、`T-203`），避免把单票误判为子树。
+ */
+export function parseSubTicketRef(ref: string | null | undefined): ParsedSubTicketRef | null {
+  if (!ref) return null
+  const trimmed = ref.trim()
+  const numMatch = /^#?(\d+)-(\d+)$/.exec(trimmed)
+  if (numMatch?.[1] && numMatch[2]) {
+    return {
+      parentRef: `#${numMatch[1]}`,
+      index: Number(numMatch[2]),
+      displayRef: `${numMatch[1]}-${numMatch[2]}`,
+    }
+  }
+  const prefixMatch = /^([A-Za-z]+-\d+)-(\d+)$/.exec(trimmed)
+  if (prefixMatch?.[1] && prefixMatch[2]) {
+    return {
+      parentRef: prefixMatch[1],
+      index: Number(prefixMatch[2]),
+      displayRef: `${prefixMatch[1]}-${prefixMatch[2]}`,
+    }
+  }
+  return null
+}
+
 export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
   const out: WorkItem[] = []
 
   for (const wf of workflows) {
+    const wfTitle = wf.request
+      ? workflowDisplayTitle(wf.request, `工作流 ${shortId(wf.id)}`)
+      : `工作流 ${shortId(wf.id)}`
     const tickets = wf.tickets ?? []
     if (tickets.length === 0) {
+      const wfUpdated = wf.updated_at ?? wf.created_at ?? null
       out.push({
         id: wf.id,
         item_type: 'workflow',
-        title: workflowDisplayTitle(wf.request, `工作流 ${shortId(wf.id)}`),
+        title: wfTitle,
         shortRef: extractIssueRefNumber(wf.external_issue) ?? `WF-${shortId(wf.id)}`,
         status: wf.status,
         repo: wf.repo || '未关联仓库',
         repo_id: wf.repo_id ?? null,
         repo_provider: wf.repo_provider ?? null,
         workflow_id: wf.id,
+        workflow_external_issue: wf.external_issue ?? null,
+        workflow_title: wfTitle,
+        workflow_status: wf.status,
         completion_target: wf.completion_target ?? null,
         external_issue: wf.external_issue ?? null,
         run_count: wf.run_count ?? null,
-        updated_at: wf.activity_at ?? wf.updated_at ?? wf.created_at ?? null,
+        updated_at: wf.activity_at ?? wfUpdated,
+        status_updated_at: wfUpdated,
+        last_status_event: null,
         raw: wf,
       })
       continue
@@ -73,6 +114,12 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
     for (const node of tickets) {
       const effectiveStatus = node.ticket_status ?? node.status ?? wf.status
       const id = node.ticket_task_id ?? `${wf.id}:${node.ticket_id ?? node.node_key ?? 'node'}`
+      const wfExtIssue = wf.external_issue ?? node.workflow_external_issue ?? null
+      const nodeWfTitle = wf.request
+        ? wfTitle
+        : node.workflow_request
+          ? workflowDisplayTitle(node.workflow_request, `工作流 ${shortId(wf.id)}`)
+          : null
       out.push({
         id,
         item_type: 'ticket',
@@ -85,9 +132,13 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
         repo_id: wf.repo_id ?? null,
         repo_provider: wf.repo_provider ?? null,
         workflow_id: wf.id,
+        workflow_external_issue: wfExtIssue,
+        workflow_title: nodeWfTitle,
+        workflow_status: wf.status ?? node.workflow_status ?? null,
         ticket_task_id: node.ticket_task_id ?? null,
         node_key: node.node_key ?? null,
         node_status: node.status ?? null,
+        ...(node.depends_on ? { depends_on: node.depends_on } : {}),
         completion_target: node.ticket_completion_target ?? wf.completion_target ?? null,
         ticket_id: node.ticket_id ?? null,
         external_issue: node.external_issue ?? null,
@@ -100,6 +151,11 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
           laterTimestamp(node.activity_at ?? node.updated_at, wf.updated_at) ??
           wf.created_at ??
           null,
+        status_updated_at:
+          laterTimestamp(node.status_updated_at ?? node.updated_at, wf.updated_at) ??
+          wf.created_at ??
+          null,
+        last_status_event: node.last_status_event ?? null,
         last_progress_at: node.last_progress_at ?? null,
         raw: node,
       })
@@ -127,24 +183,146 @@ export interface WorkItemGroup {
   readonly title: string
   readonly primary: WorkItem
   readonly children: readonly WorkItem[]
+  readonly subTickets: readonly WorkItem[]
+  readonly historyItems: readonly WorkItem[]
+  readonly isTree: boolean
+  readonly completedSubCount: number
+  readonly totalSubCount: number
+  readonly parentItem: WorkItem | null
   readonly updatedAt: string | null
+  readonly statusUpdatedAt: string | null
+}
+
+function sortSubTicketsStructurally(tickets: readonly WorkItem[]): WorkItem[] {
+  if (tickets.length <= 1) return [...tickets]
+
+  // 拓扑层级：基于同组 node_key 的 depends_on 计算深度，依赖在前
+  const byNodeKey = new Map<string, WorkItem>()
+  for (const t of tickets) {
+    if (t.node_key) byNodeKey.set(t.node_key, t)
+  }
+  const depthMemo = new Map<string, number>()
+  const visiting = new Set<string>()
+  const depthOf = (item: WorkItem): number => {
+    const key = item.node_key
+    if (!key) return 0
+    const cached = depthMemo.get(key)
+    if (cached !== undefined) return cached
+    if (visiting.has(key)) return 0
+    visiting.add(key)
+    let maxParentDepth = -1
+    for (const dep of item.depends_on ?? []) {
+      const parent = byNodeKey.get(dep)
+      if (parent) {
+        maxParentDepth = Math.max(maxParentDepth, depthOf(parent))
+      }
+    }
+    visiting.delete(key)
+    const depth = maxParentDepth + 1
+    depthMemo.set(key, depth)
+    return depth
+  }
+
+  return [...tickets].sort((a, b) => {
+    const pa = parseSubTicketRef(a.ticket_id ?? a.shortRef)
+    const pb = parseSubTicketRef(b.ticket_id ?? b.shortRef)
+    if (pa && pb && pa.parentRef === pb.parentRef && pa.index !== pb.index) {
+      return pa.index - pb.index
+    }
+    const da = depthOf(a)
+    const db = depthOf(b)
+    if (da !== db) return da - db
+    const refA = a.ticket_id ?? a.node_key ?? a.shortRef
+    const refB = b.ticket_id ?? b.node_key ?? b.shortRef
+    const cmp = refA.localeCompare(refB, undefined, { numeric: true, sensitivity: 'base' })
+    if (cmp !== 0) return cmp
+    return a.id.localeCompare(b.id)
+  })
+}
+
+function deriveParentStatus(
+  wf: WorkflowRecord | undefined,
+  subTickets: readonly WorkItem[],
+  primary: WorkItem,
+): string {
+  if (subTickets.some(recordNeedsHuman)) return 'WAITING_HUMAN'
+  if (subTickets.length > 0 && subTickets.every(isWorkItemCompleted)) return 'DONE'
+  if (subTickets.some((it) => it.status === 'FAILED' || it.status === 'PR_CHECKS_FAILED')) {
+    return 'FAILED'
+  }
+  if (subTickets.some((it) => recordKind(it) === 'stage')) return 'RUNNING'
+  return wf?.status ?? primary.workflow_status ?? primary.status
 }
 
 /**
- * 展示层按 issue 归组：不合并事实，只把同一 repo + issue 短引用的工作项放在一起。
- * 主对象优先 ticket，其次 task，最后 workflow；组内顺序决定默认打开的对象。
+ * 展示层按 issue 归组：不合并事实，只把同一 repo + 父 issue（或同一多票工作流）的工作项放在一起。
+ * 拆分子任务（如 2859-1 / -2 / -3）收拢为父子结构树，单票+历史工作流保持平铺组语义。
  */
-export function groupWorkItems(items: readonly WorkItem[]): WorkItemGroup[] {
-  const map = new Map<string, WorkItem[]>()
+export function groupWorkItems(
+  items: readonly WorkItem[],
+  workflows: readonly WorkflowRecord[] = [],
+): WorkItemGroup[] {
+  const workflowById = new Map<string, WorkflowRecord>()
+  for (const wf of workflows) {
+    workflowById.set(wf.id, wf)
+  }
+
+  // 统计同仓库内父子编号前缀与多票 workflow，支持无 workflow_external_issue 的场景归树
+  const subParentCounts = new Map<string, number>()
+  const explicitIssueKeys = new Set<string>()
+  const workflowTicketCounts = new Map<string, number>()
   for (const item of items) {
-    const key = `${item.repo}|${item.shortRef}`
-    const bucket = map.get(key)
-    if (bucket) bucket.push(item)
-    else map.set(key, [item])
+    const ext =
+      extractIssueRefNumber(item.workflow_external_issue) ??
+      extractIssueRefNumber(item.external_issue)
+    if (ext) explicitIssueKeys.add(`${item.repo}|${ext}`)
+    const parsedSub = parseSubTicketRef(item.ticket_id ?? item.shortRef)
+    if (parsedSub) {
+      const k = `${item.repo}|${parsedSub.parentRef}`
+      subParentCounts.set(k, (subParentCounts.get(k) ?? 0) + 1)
+    }
+    if (item.item_type === 'ticket' && item.workflow_id) {
+      const k = `${item.repo}|wf:${item.workflow_id}`
+      workflowTicketCounts.set(k, (workflowTicketCounts.get(k) ?? 0) + 1)
+    }
+  }
+
+  const groupMeta = new Map<string, { shortRef: string; items: WorkItem[] }>()
+
+  const resolveGroupRef = (item: WorkItem): { key: string; shortRef: string } => {
+    const wfIssue = extractIssueRefNumber(item.workflow_external_issue)
+    if (wfIssue) {
+      return { key: `${item.repo}|${wfIssue}`, shortRef: wfIssue }
+    }
+    const itemIssue = extractIssueRefNumber(item.external_issue)
+    if (itemIssue) {
+      return { key: `${item.repo}|${itemIssue}`, shortRef: itemIssue }
+    }
+    const parsedSub = parseSubTicketRef(item.ticket_id ?? item.shortRef)
+    if (parsedSub) {
+      const parentKey = `${item.repo}|${parsedSub.parentRef}`
+      if ((subParentCounts.get(parentKey) ?? 0) > 1 || explicitIssueKeys.has(parentKey)) {
+        return { key: parentKey, shortRef: parsedSub.parentRef }
+      }
+    }
+    if (item.item_type === 'ticket' && item.workflow_id) {
+      const wfKey = `${item.repo}|wf:${item.workflow_id}`
+      if ((workflowTicketCounts.get(wfKey) ?? 0) > 1) {
+        return { key: wfKey, shortRef: `WF-${shortId(item.workflow_id)}` }
+      }
+    }
+    return { key: `${item.repo}|${item.shortRef}`, shortRef: item.shortRef }
+  }
+
+  for (const item of items) {
+    const resolved = resolveGroupRef(item)
+    const bucket = groupMeta.get(resolved.key)
+    if (bucket) bucket.items.push(item)
+    else groupMeta.set(resolved.key, { shortRef: resolved.shortRef, items: [item] })
   }
 
   const groups: WorkItemGroup[] = []
-  for (const [key, bucket] of map) {
+  for (const [key, { shortRef, items: bucket }] of groupMeta) {
     const children = [...bucket].sort((a, b) => {
       const rank = WORK_ITEM_TYPE_RANK[a.item_type] - WORK_ITEM_TYPE_RANK[b.item_type]
       if (rank !== 0) return rank
@@ -154,18 +332,117 @@ export function groupWorkItems(items: readonly WorkItem[]): WorkItemGroup[] {
     })
     const primary = children[0]
     if (!primary) continue
+
+    const rawTickets = children.filter((item) => item.item_type === 'ticket')
+    const rawWorkflows = children.filter((item) => item.item_type !== 'ticket')
+
+    // 若同组存在多个 workflow 的 ticket 且其中既有非终态/较新 workflow 又有已取消/失败旧 workflow，将旧作废 workflow 的 ticket 归入历史
+    const wfIdsInTickets = [
+      ...new Set(rawTickets.map((t) => t.workflow_id).filter(Boolean)),
+    ] as string[]
+    let activeTickets = rawTickets
+    let supersededTickets: WorkItem[] = []
+    if (wfIdsInTickets.length > 1) {
+      const latestByWf = new Map<string, string | null>()
+      for (const t of rawTickets) {
+        if (!t.workflow_id) continue
+        latestByWf.set(t.workflow_id, laterTimestamp(latestByWf.get(t.workflow_id), t.updated_at))
+      }
+      const sortedWfIds = [...wfIdsInTickets].sort((a, b) => {
+        const aMs = latestByWf.get(a) ? Date.parse(latestByWf.get(a) ?? '') : 0
+        const bMs = latestByWf.get(b) ? Date.parse(latestByWf.get(b) ?? '') : 0
+        return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0)
+      })
+      const newestWfId = sortedWfIds[0]
+      const keepWfIds = new Set<string>()
+      if (newestWfId) keepWfIds.add(newestWfId)
+      for (const wfId of sortedWfIds) {
+        const wfSt = workflowById.get(wfId)?.status
+        if (wfSt !== 'CANCELLED' && wfSt !== 'FAILED') {
+          keepWfIds.add(wfId)
+        }
+      }
+      activeTickets = rawTickets.filter((t) => !t.workflow_id || keepWfIds.has(t.workflow_id))
+      supersededTickets = rawTickets.filter((t) => t.workflow_id && !keepWfIds.has(t.workflow_id))
+    }
+
+    const subTickets = sortSubTicketsStructurally(activeTickets)
+    const historyItems = [...supersededTickets, ...rawWorkflows]
+
+    const ticketWfIds = new Set(subTickets.map((t) => t.workflow_id).filter(Boolean))
+    const sharedWfId =
+      ticketWfIds.size === 1
+        ? ([...ticketWfIds][0] ?? null)
+        : (subTickets.find((t) => t.workflow_id)?.workflow_id ?? null)
+
+    const hasExplicitSubTickets =
+      subTickets.length >= 2 &&
+      (ticketWfIds.size >= 1 ||
+        subTickets.some((t) => parseSubTicketRef(t.ticket_id ?? t.shortRef) !== null))
+    const isSingleSplitSub =
+      subTickets.length === 1 &&
+      parseSubTicketRef(subTickets[0]?.ticket_id ?? subTickets[0]?.shortRef) !== null &&
+      Boolean(subTickets[0]?.workflow_external_issue || subTickets[0]?.workflow_id)
+    const isTree = hasExplicitSubTickets || isSingleSplitSub
+
     let updatedAt: string | null = null
+    let statusUpdatedAt: string | null = null
     for (const child of children) {
       updatedAt = laterTimestamp(updatedAt, child.updated_at)
+      statusUpdatedAt = laterTimestamp(statusUpdatedAt, child.status_updated_at ?? child.updated_at)
     }
+
+    const matchedWf = sharedWfId ? workflowById.get(sharedWfId) : undefined
+    const parentTitle =
+      (isTree
+        ? ((matchedWf?.request
+            ? workflowDisplayTitle(matchedWf.request, primary.title)
+            : primary.workflow_title) ?? primary.title)
+        : primary.title) || primary.title
+
+    const parentItem: WorkItem | null =
+      isTree && sharedWfId
+        ? {
+            id: sharedWfId,
+            item_type: 'workflow',
+            title: parentTitle,
+            shortRef,
+            status: deriveParentStatus(matchedWf, subTickets, primary),
+            repo: primary.repo,
+            repo_id: primary.repo_id ?? null,
+            repo_provider: primary.repo_provider ?? null,
+            workflow_id: sharedWfId,
+            workflow_external_issue:
+              primary.workflow_external_issue ?? matchedWf?.external_issue ?? null,
+            workflow_title: parentTitle,
+            workflow_status: matchedWf?.status ?? primary.workflow_status ?? primary.status,
+            completion_target: matchedWf?.completion_target ?? primary.completion_target ?? null,
+            external_issue: matchedWf?.external_issue ?? primary.workflow_external_issue ?? null,
+            run_count: matchedWf?.run_count ?? null,
+            updated_at: updatedAt,
+            status_updated_at: statusUpdatedAt,
+            last_status_event: null,
+            raw: matchedWf ?? (primary.raw as WorkflowNodeSummary),
+          }
+        : null
+
+    const completedSubCount = subTickets.filter(isWorkItemCompleted).length
+
     groups.push({
       key,
       repo: primary.repo,
-      shortRef: primary.shortRef,
-      title: primary.title,
+      shortRef,
+      title: parentTitle,
       primary,
       children,
+      subTickets,
+      historyItems,
+      isTree,
+      completedSubCount,
+      totalSubCount: subTickets.length,
+      parentItem,
       updatedAt,
+      statusUpdatedAt,
     })
   }
 
