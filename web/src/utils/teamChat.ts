@@ -1,6 +1,8 @@
 import type {
   ConsoleMeta,
+  DecisionRequestRecord,
   TicketDetailResponse,
+  TicketEventRecord,
   TicketStageRecord,
   WorkflowDetailResponse,
 } from '../types.js'
@@ -128,6 +130,41 @@ function extractTianwenText(payload: Record<string, unknown> | undefined): {
     }
   }
   return { summary: rationale, detail: null }
+}
+
+function resolveDecisionStage(
+  dec: DecisionRequestRecord,
+  events: readonly TicketEventRecord[],
+  stages: readonly TicketStageRecord[],
+  fallbackStage: string | null | undefined,
+): string | null | undefined {
+  for (const ev of events) {
+    if (ev.type !== 'ManagedTicketDecisionRequested') continue
+    const p = ev.payload ?? {}
+    if (textOf(p.requestId) === dec.id || textOf(p.decisionKey) === dec.decision_key) {
+      const evStage = textOf(p.stage)
+      if (evStage) return evStage
+    }
+  }
+  const decMs = Date.parse(dec.created_at)
+  if (Number.isFinite(decMs) && stages.length > 0) {
+    let matched: TicketStageRecord | null = null
+    let matchedMs = -Infinity
+    for (const st of stages) {
+      const startMs = Date.parse(st.started_at)
+      const endMs = st.ended_at ? Date.parse(st.ended_at) : Infinity
+      const inStageWindow =
+        Number.isFinite(startMs) &&
+        startMs <= decMs + 2000 &&
+        (!Number.isFinite(endMs) || decMs <= endMs + 2000)
+      if (inStageWindow && startMs >= matchedMs) {
+        matched = st
+        matchedMs = startMs
+      }
+    }
+    if (matched) return matched.stage
+  }
+  return fallbackStage
 }
 
 function buildStageMessage(
@@ -440,10 +477,11 @@ export function buildTicketChatMessages(
 
   const currentAgent = stageAgentOf(ticket.current_stage)
   for (const dec of decisions) {
+    const decAgent = stageAgentOf(resolveDecisionStage(dec, events, stages, ticket.current_stage))
     messages.push({
       id: `chat-dec-${dec.id}-${dec.revision}`,
-      senderKind: currentAgent.kind,
-      senderName: currentAgent.name,
+      senderKind: decAgent.kind,
+      senderName: decAgent.name,
       stageTag: '请求裁决',
       timeIso: dec.created_at,
       text: dec.question,

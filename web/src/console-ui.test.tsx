@@ -7,6 +7,7 @@ import { CommandPalette } from './components/CommandPalette.js'
 import { OverviewView } from './components/OverviewView.js'
 import { ProjectSidebar } from './components/ProjectSidebar.js'
 import { RightInspector } from './components/RightInspector.js'
+import { TeamChatBox } from './components/TeamChatBox.js'
 import { TopBar } from './components/TopBar.js'
 import { WorkflowView } from './components/WorkflowView.js'
 import type {
@@ -6207,5 +6208,92 @@ describe('结构树归组、最近状态变更、目标 3 行折叠与 Agent 群
     })
 
     metaTag.remove()
+  })
+
+  it('历史裁决按发起阶段归属对应代理，不随当前阶段漂移，且群聊拒绝非 http(s) 外链', () => {
+    const ticketId = '55555555-5555-4555-8555-555555555555'
+    const decId = '66666666-6666-4666-8666-666666666666'
+    const base = makeDoneTicket(false)
+    const detail: TicketDetailResponse = {
+      ...base,
+      ticket: {
+        ...base.ticket,
+        id: ticketId,
+        ticket_id: '2859-3',
+        current_stage: 'land',
+        status: 'PR_OPENED',
+      },
+      stages: [
+        stageRecord({
+          id: 's-exec',
+          task_id: ticketId,
+          stage: 'execute',
+          attempt: 1,
+          status: 'SUCCEEDED',
+          result: { claim: '完成开发实现' },
+          started_at: '2026-12-06T09:00:00Z',
+          ended_at: '2026-12-06T09:10:00Z',
+        }),
+      ],
+      events: [
+        {
+          seq: 1,
+          task_id: ticketId,
+          type: 'ManagedTicketDecisionRequested',
+          payload: { requestId: decId, stage: 'execute' },
+          occurred_at: '2026-12-06T09:05:00Z',
+        },
+        {
+          seq: 2,
+          task_id: ticketId,
+          type: 'ManagedActionSucceeded',
+          payload: {},
+          occurred_at: '2026-12-06T09:20:00Z',
+        },
+      ],
+      checkTargets: [
+        {
+          pr_url: 'javascript:alert(1)',
+          pr_number: 99,
+        } as unknown as NonNullable<TicketDetailResponse['checkTargets']>[number],
+      ],
+      decisions: [
+        {
+          id: decId,
+          revision: 1,
+          decision_key: 'exec-scope',
+          kind: 'scope',
+          question: '是否扩大修改范围？',
+          options: [{ id: 'yes', label: '同意' }],
+          action_category: 'local',
+          status: 'RESOLVED',
+          created_at: '2026-12-06T09:05:00Z',
+          updated_at: '2026-12-06T09:06:00Z',
+        },
+      ],
+      resolutions: [
+        {
+          id: 'res-1',
+          request_id: decId,
+          request_revision: 1,
+          disposition: 'human_confirmed',
+          answer_option_id: 'yes',
+          answer: '同意',
+          rationale: '',
+          evidence_grade: 'human',
+          actor: { type: 'human' },
+          resolved_at: '2026-12-06T09:06:00Z',
+        },
+      ],
+    }
+
+    const msgs = buildTicketChatMessages(detail, null)
+    const decMsg = msgs.find((m) => m.text === '是否扩大修改范围？')
+    expect(decMsg?.senderName).toBe('开发代理')
+
+    const { container } = render(
+      <TeamChatBox itemId={ticketId} itemTitle="2859-3" messages={msgs} />,
+    )
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull()
   })
 })

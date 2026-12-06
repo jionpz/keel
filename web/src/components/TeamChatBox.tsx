@@ -34,6 +34,26 @@ interface TeamChatBoxProps {
   readonly onActionSuccess?: (() => void) | undefined
 }
 
+function isSafeHttpUrl(url: string | null | undefined): url is string {
+  return typeof url === 'string' && /^https?:\/\//i.test(url.trim())
+}
+
+function withUniqueKeys<T>(
+  items: readonly T[],
+  baseKeyOf: (item: T) => string,
+): Array<{ readonly item: T; readonly key: string }> {
+  const counts = new Map<string, number>()
+  return items.map((item) => {
+    const base = baseKeyOf(item)
+    const count = (counts.get(base) ?? 0) + 1
+    counts.set(base, count)
+    return {
+      item,
+      key: count === 1 ? base : `${base}#${count}`,
+    }
+  })
+}
+
 function ChatAvatarIcon({ kind }: { readonly kind: TeamChatSenderKind }) {
   switch (kind) {
     case 'plan':
@@ -151,8 +171,19 @@ export function TeamChatBox({
       <div className="keel-groupchat-stream">
         {messages.map((msg) => {
           const checks = msg.checks ?? []
-          const failedChecks = checks.filter((c) => !c.passed)
-          const passedChecks = checks.filter((c) => c.passed)
+          const failedChecks = withUniqueKeys(
+            checks.filter((c) => !c.passed),
+            (check) => `${check.command}-${check.detail ?? ''}`,
+          )
+          const passedChecks = withUniqueKeys(
+            checks.filter((c) => c.passed),
+            (check) => `${check.command}-${check.detail ?? ''}`,
+          )
+          const findingItems = withUniqueKeys(
+            msg.findings ?? [],
+            (finding) => `${finding.length}-${finding.slice(0, 48)}`,
+          )
+          const safeHref = isSafeHttpUrl(msg.linkHref) ? msg.linkHref.trim() : null
           return (
             <div
               key={msg.id}
@@ -179,11 +210,8 @@ export function TeamChatBox({
                     <div className="keel-groupchat-extra">
                       {failedChecks.length > 0 ? (
                         <div className="keel-check-failed-list">
-                          {failedChecks.map((check) => (
-                            <div
-                              key={`${check.command}-${check.detail ?? ''}`}
-                              className="keel-check-row failed"
-                            >
+                          {failedChecks.map(({ item: check, key }) => (
+                            <div key={key} className="keel-check-row failed">
                               <CloseCircleFilled
                                 style={{ color: 'var(--keel-red)', fontSize: 12, marginTop: 2 }}
                               />
@@ -197,11 +225,8 @@ export function TeamChatBox({
                           className="keel-check-passed"
                           summary={`查看 ${passedChecks.length} 项通过检查`}
                         >
-                          {passedChecks.map((check) => (
-                            <div
-                              key={`${check.command}-${check.detail ?? ''}`}
-                              className="keel-check-row"
-                            >
+                          {passedChecks.map(({ item: check, key }) => (
+                            <div key={key} className="keel-check-row">
                               <CheckCircleFilled
                                 style={{ color: 'var(--keel-emerald)', fontSize: 12, marginTop: 2 }}
                               />
@@ -213,14 +238,14 @@ export function TeamChatBox({
                     </div>
                   ) : null}
 
-                  {msg.findings && msg.findings.length > 0 ? (
+                  {findingItems.length > 0 ? (
                     <Disclosure
                       className="keel-groupchat-extra keel-check-passed"
-                      summary={`查看 ${msg.findings.length} 条评审意见`}
+                      summary={`查看 ${findingItems.length} 条评审意见`}
                     >
                       <ul className="keel-groupchat-findings">
-                        {msg.findings.map((finding) => (
-                          <li key={`${finding.length}-${finding.slice(0, 48)}`}>{finding}</li>
+                        {findingItems.map(({ item: finding, key }) => (
+                          <li key={key}>{finding}</li>
                         ))}
                       </ul>
                     </Disclosure>
@@ -235,11 +260,11 @@ export function TeamChatBox({
                     </Disclosure>
                   ) : null}
 
-                  {(msg.linkHref || (msg.jumpTaskId && onJumpToTaskId)) && (
+                  {(safeHref || (msg.jumpTaskId && onJumpToTaskId)) && (
                     <div className="keel-groupchat-actions">
-                      {msg.linkHref ? (
+                      {safeHref ? (
                         <a
-                          href={msg.linkHref}
+                          href={safeHref}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="keel-groupchat-pill"

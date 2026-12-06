@@ -207,6 +207,15 @@ export function ProjectSidebar({
   const handleClickRecentUpdate = (upd: RecentStatusUpdateItem) => {
     if (!upd.item) return
     const target = upd.item
+    const parentGroup = groups.find((g) => g.children.some((c) => c.id === target.id))
+    if (parentGroup && (parentGroup.isTree || parentGroup.primary.id !== target.id)) {
+      setUserExpandedKeys((prev) => {
+        if (prev.get(parentGroup.key) === true) return prev
+        const next = new Map(prev)
+        next.set(parentGroup.key, true)
+        return next
+      })
+    }
     const visibleInCurrentFilter = visibleGroups.some((g) =>
       g.children.some((c) => c.id === target.id),
     )
