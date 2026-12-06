@@ -64,6 +64,31 @@ describe('extractJson', () => {
     },
   )
 
+  it.each(['{"a":}```', '{"a":}', '{"a":}\n``` 尾注'])(
+    '损坏围栏（%j）不吞掉后续有效 json 围栏的开头',
+    (body) => {
+      const text = [`\`\`\`json\n${body}`, '```json\nnull```', '```json\ntrue\n```'].join('\n')
+      expect(extractJson(text)).toEqual({ ok: true, value: null, strategy: 'json-fence' })
+    },
+  )
+
+  it.each(['{', '{"未闭合', '}'])(
+    '闭合围栏中的残缺对象（%j）不影响围栏外的第一个顶层对象',
+    (body) => {
+      const text = [
+        '前文 {not_json}',
+        `\`\`\`json\n${body}\n\`\`\``,
+        '结果 {"a":3}，随后 {"a":4}',
+      ].join('\n')
+      expect(extractJson(text)).toEqual({ ok: true, value: { a: 3 }, strategy: 'balanced-scan' })
+    },
+  )
+
+  it('裸对象扫描忽略损坏围栏里完整的对象片段', () => {
+    const text = '```json\n[{"a":0},]\n```\n结果 {"a":1}'
+    expect(extractJson(text)).toEqual({ ok: true, value: { a: 1 }, strategy: 'balanced-scan' })
+  })
+
   it('跳过裸示例后取第一个有效的顶层对象', () => {
     const text = '示例 {not_json}，结果 {"a":3}，随后 {"a":4}'
     expect(extractJson(text)).toEqual({ ok: true, value: { a: 3 }, strategy: 'balanced-scan' })
