@@ -1,3 +1,0 @@
-{"file": ".trellis/spec/backend/orchestrator-loop.md", "reason": "确认 poller 不参与状态机决策"}
-{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "检查命令与不引入 flaky"}
-{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "去重查询与角色权限"}

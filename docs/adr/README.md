@@ -37,5 +37,4 @@
 | `Superseded by NNNN` | 被后续决策取代，**保留不删** |
 
 ⚠️ 标记表示该 ADR 依赖的外部事实**尚未查证完成**（本次会话推理网关持续 429）。
-待查证清单见各 ADR 的 Consequences 与
-`docs/archive/tasks/2026-08/08-22-keel-architecture-framework/research/`。
+待查证清单见各 ADR 的 Consequences 与 Git 标签 `archive/legacy-v01-final` 中的研究记录。
