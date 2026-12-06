@@ -28,13 +28,22 @@ export function extractJson(text: string): ExtractResult {
 }
 
 function* candidates(text: string): Generator<[ExtractStrategy, string]> {
-  const fencePatterns = [
-    ['json-fence', /```json\s*\n([\s\S]*?)```/gi],
-    ['any-fence', /```[a-z]*\s*\n([\s\S]*?)```/gi],
+  const fenceOpenings = [
+    ['json-fence', /```json\s*\n/gi],
+    ['any-fence', /```[a-z]*\s*\n/gi],
   ] as const
-  for (const [strategy, pattern] of fencePatterns) {
-    for (const [, body] of text.matchAll(pattern)) {
-      if (body !== undefined) yield [strategy, body]
+  // 完整的字符串可以含反引号。禁止跨行匹配字符串，避免未闭合的引号吞掉闭合围栏。
+  const fenceTokens = /"(?:[^"\\\r\n]|\\[^\r\n])*"|\\["\\]|```/g
+  for (const [strategy, opening] of fenceOpenings) {
+    while (opening.exec(text) !== null) {
+      const start = opening.lastIndex
+      fenceTokens.lastIndex = start
+      let token = fenceTokens.exec(text)
+      while (token !== null && token[0] !== '```') token = fenceTokens.exec(text)
+      if (token === null) break
+
+      opening.lastIndex = fenceTokens.lastIndex
+      yield [strategy, text.slice(start, token.index)]
     }
   }
 

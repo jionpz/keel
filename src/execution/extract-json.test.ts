@@ -37,6 +37,20 @@ describe('extractJson', () => {
     expect(extractJson(text)).toEqual({ ok: true, value: { a: 1 }, strategy: 'json-fence' })
   })
 
+  it.each([
+    ['json', 'json-fence'],
+    ['', 'any-fence'],
+  ])('标签为 %j 的围栏保留首个有效值中的行内反引号', (tag, strategy) => {
+    const opening = `\`\`\`${tag}\n`
+    const value = '引号"后跟三个反引号```，再跟反斜杠\\'
+    const text = [
+      `${opening}"未闭合\n\`\`\``,
+      `${opening}${JSON.stringify(value)}\`\`\``,
+      `${opening}"后续值"\n\`\`\``,
+    ].join('\n')
+    expect(extractJson(text)).toEqual({ ok: true, value, strategy })
+  })
+
   it('跳过非 JSON 的 ts 围栏，取后续无标签围栏中的 null', () => {
     const text = ['前言 {"a":0}', '```ts\nconst a = 1\n```', '```\nnull\n```'].join('\n')
     expect(extractJson(text)).toEqual({ ok: true, value: null, strategy: 'any-fence' })
