@@ -755,4 +755,135 @@ describe('preflightModelRouting · 启动前检查全部配置', () => {
     expect(issues[2]?.detail).toContain('缺少 harness=pi')
     expect(issues[3]?.detail).toContain('KEEL_MODEL_ALLOWLIST')
   })
+
+  it('支持 fallback_models 解析、allowlist 校验，且显式 override 时不混用主路由 fallback', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keel-fallback-models-'))
+    tempDirs.push(dir)
+    const file = join(dir, 'profiles.json')
+    writeFileSync(
+      file,
+      JSON.stringify({
+        profiles: {
+          wsl: {
+            claude: {
+              stages: {
+                plan: {
+                  model: 'mac-main/codex/gpt-6.2-astra',
+                  fallback_models: [
+                    'mac-main/codex/gpt-6.2-sol',
+                    'mac-main/auto/deepseek-v4.1-flash',
+                  ],
+                },
+                execute: {
+                  model: 'mac-main/codex/gpt-6.2-astra',
+                  fallback_models: ['mac-main/auto/deepseek-v4.1-flash'],
+                },
+              },
+            },
+          },
+          'elevated-fb': {
+            claude: {
+              stages: {
+                review: {
+                  model: 'primary-rev',
+                  fallback_models: ['fallback-rev'],
+                },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    const loaded = loadModelRoutingSettings({
+      KEEL_MODEL_PROFILE: 'wsl',
+      KEEL_MODEL_PROFILES_FILE: file,
+    })
+    expect(loaded.ok).toBe(true)
+    if (!loaded.ok) return
+
+    const planRoute = resolveModelRoute({
+      harness: 'claude',
+      stage: 'plan',
+      role: 'Architect',
+      routing: loaded.value,
+    })
+    expect(planRoute).toEqual({
+      ok: true,
+      value: {
+        model: 'mac-main/codex/gpt-6.2-astra',
+        fallback_models: ['mac-main/codex/gpt-6.2-sol', 'mac-main/auto/deepseek-v4.1-flash'],
+      },
+    })
+
+    const overrideRoute = resolveModelRoute({
+      harness: 'claude',
+      stage: 'plan',
+      role: 'Architect',
+      override: 'explicit-override',
+      routing: loaded.value,
+    })
+    expect(overrideRoute).toEqual({ ok: true, value: { model: 'explicit-override' } })
+
+    const elevatedRoute = resolveElevatedReviewRoute({
+      harness: 'claude',
+      profile: 'elevated-fb',
+      routing: loaded.value,
+    })
+    expect(elevatedRoute).toEqual({
+      ok: true,
+      value: { model: 'primary-rev', fallback_models: ['fallback-rev'] },
+    })
+
+    const denied = preflightModelRouting({
+      harness: 'claude',
+      routing: {
+        ...loaded.value,
+        allowlist: ['mac-main/codex/gpt-6.2-astra', 'mac-main/auto/deepseek-v4.1-flash'],
+      },
+    })
+    expect(denied.ok).toBe(false)
+    if (!denied.ok) expect(denied.error.detail).toContain('mac-main/codex/gpt-6.2-sol')
+
+    // 校验重复模型与缺主模型直接拒绝
+    const badFile = join(dir, 'bad.json')
+    writeFileSync(
+      badFile,
+      JSON.stringify({
+        profiles: {
+          wsl: {
+            claude: {
+              stages: {
+                plan: { model: 'm1', fallback_models: ['m1'] },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+    expect(
+      loadModelRoutingSettings({ KEEL_MODEL_PROFILE: 'wsl', KEEL_MODEL_PROFILES_FILE: badFile }).ok,
+    ).toBe(false)
+
+    writeFileSync(
+      badFile,
+      JSON.stringify({
+        profiles: {
+          wsl: {
+            claude: {
+              stages: {
+                plan: { fallback_models: ['m2'] },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+    expect(
+      loadModelRoutingSettings({ KEEL_MODEL_PROFILE: 'wsl', KEEL_MODEL_PROFILES_FILE: badFile }).ok,
+    ).toBe(false)
+  })
 })

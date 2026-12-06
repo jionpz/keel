@@ -88,6 +88,7 @@ export const STAGE_TIMEOUT_MAX_S = 14_400
 export interface ModelRouteEntry {
   readonly model?: string
   readonly thinking?: string
+  readonly fallback_models?: readonly string[]
 }
 
 /** stage 条目在 model / thinking 之外可以带墙钟上限；role 条目不能。 */
@@ -118,6 +119,7 @@ export interface ModelRoutingSettings {
 export interface ResolvedModelRoute {
   readonly model?: string
   readonly thinking?: string
+  readonly fallback_models?: readonly string[]
 }
 
 /**
@@ -326,13 +328,21 @@ export function resolveModelRoute(input: ResolveModelRouteInput): Result<Resolve
   const roleEntry = table.value.roles?.[input.role]
   const model = override.value ?? roleEntry?.model ?? stageEntry?.model
   const thinking = roleEntry?.thinking ?? stageEntry?.thinking
+  const modelSource = roleEntry?.model !== undefined ? roleEntry : stageEntry
+  const fallbackModels = override.value === undefined ? modelSource?.fallback_models : undefined
 
   const capability = checkThinking(harness.value, thinking, input.stage, input.role)
   if (!capability.ok) return capability
-  const allowlisted = checkAllowlist(model, input.routing.allowlist, input.stage, input.role)
+  const allowlisted = checkRouteAllowlist(
+    model,
+    fallbackModels,
+    input.routing.allowlist,
+    input.stage,
+    input.role,
+  )
   if (!allowlisted.ok) return allowlisted
 
-  return ok(withOptionalRoute(model, thinking))
+  return ok(withOptionalRoute(model, thinking, fallbackModels))
 }
 
 /**
@@ -372,11 +382,19 @@ export function resolveElevatedReviewRoute(input: {
   const roleEntry = table.roles?.Reviewer
   const model = roleEntry?.model ?? stageEntry?.model
   const thinking = roleEntry?.thinking ?? stageEntry?.thinking
+  const modelSource = roleEntry?.model !== undefined ? roleEntry : stageEntry
+  const fallbackModels = modelSource?.fallback_models
   const capability = checkThinking(harness.value, thinking, 'review', 'Reviewer')
   if (!capability.ok) return capability
-  const allowlisted = checkAllowlist(model, input.routing.allowlist, 'review', 'Reviewer')
+  const allowlisted = checkRouteAllowlist(
+    model,
+    fallbackModels,
+    input.routing.allowlist,
+    'review',
+    'Reviewer',
+  )
   if (!allowlisted.ok) return allowlisted
-  return ok(withOptionalRoute(model, thinking))
+  return ok(withOptionalRoute(model, thinking, fallbackModels))
 }
 
 export interface RepoElevatedReviewProfileCheckInput {
@@ -600,7 +618,9 @@ function parseRouteEntry(
         `${TIMEOUT_STAGES.join(' | ')} 条目。写在这里不会生效，所以拒绝而不是静默忽略。`,
     )
   }
-  const fields = acceptsTimeout ? ['model', 'thinking', 'timeout_s'] : ['model', 'thinking']
+  const fields = acceptsTimeout
+    ? ['model', 'thinking', 'fallback_models', 'timeout_s']
+    : ['model', 'thinking', 'fallback_models']
   const unknownKey = rejectUnknownKeys(entry, fields, where)
   if (!unknownKey.ok) return unknownKey
 
@@ -608,16 +628,24 @@ function parseRouteEntry(
   if (!model.ok) return model
   const thinking = optionalNonEmptyString(entry.thinking, `${where}.thinking`)
   if (!thinking.ok) return thinking
+  const fallbackModels = optionalFallbackModels(entry.fallback_models, model.value, where)
+  if (!fallbackModels.ok) return fallbackModels
   const timeout = optionalTimeoutSeconds(entry.timeout_s, `${where}.timeout_s`)
   if (!timeout.ok) return timeout
 
-  if (model.value === undefined && thinking.value === undefined && timeout.value === undefined) {
+  if (
+    model.value === undefined &&
+    thinking.value === undefined &&
+    fallbackModels.value === undefined &&
+    timeout.value === undefined
+  ) {
     const need = acceptsTimeout ? 'model、thinking 或 timeout_s' : 'model 或 thinking'
     return invalid(`${where} 至少需要 ${need}，空条目不能表达任何意图`)
   }
   return ok({
     ...(model.value === undefined ? {} : { model: model.value }),
     ...(thinking.value === undefined ? {} : { thinking: thinking.value }),
+    ...(fallbackModels.value === undefined ? {} : { fallback_models: fallbackModels.value }),
     ...(timeout.value === undefined ? {} : { timeout_s: timeout.value }),
   })
 }
@@ -662,7 +690,23 @@ function checkRouteEntry(
 ): Result<void> {
   const capability = checkThinking(harness, entry.thinking, stage, role)
   if (!capability.ok) return capability
-  return checkAllowlist(entry.model, allowlist, stage, role)
+  return checkRouteAllowlist(entry.model, entry.fallback_models, allowlist, stage, role)
+}
+
+function checkRouteAllowlist(
+  model: string | undefined,
+  fallbackModels: readonly string[] | undefined,
+  allowlist: readonly string[],
+  stage: ModelStage | undefined,
+  role?: ModelRole,
+): Result<void> {
+  const primary = checkAllowlist(model, allowlist, stage, role)
+  if (!primary.ok) return primary
+  for (const fallback of fallbackModels ?? []) {
+    const allowed = checkAllowlist(fallback, allowlist, stage, role)
+    if (!allowed.ok) return allowed
+  }
+  return ok(undefined)
 }
 
 function checkThinking(
@@ -707,11 +751,45 @@ function routeLabel(stage: ModelStage | undefined, role: ModelRole | undefined):
 function withOptionalRoute(
   model: string | undefined,
   thinking: string | undefined,
+  fallbackModels?: readonly string[],
 ): ResolvedModelRoute {
   return {
     ...(model === undefined ? {} : { model }),
     ...(thinking === undefined ? {} : { thinking }),
+    ...(fallbackModels === undefined || fallbackModels.length === 0
+      ? {}
+      : { fallback_models: fallbackModels }),
   }
+}
+
+function optionalFallbackModels(
+  raw: unknown,
+  primaryModel: string | undefined,
+  where: string,
+): Result<readonly string[] | undefined> {
+  if (raw === undefined) return ok(undefined)
+  if (!Array.isArray(raw)) return invalid(`${where}.fallback_models 必须是字符串数组`)
+  const parsed: string[] = []
+  const seen = new Set<string>()
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = optionalNonEmptyString(raw[i], `${where}.fallback_models[${i}]`)
+    if (!item.ok) return item
+    const model = item.value
+    if (model === undefined) return invalid(`${where}.fallback_models[${i}] 不能为空`)
+    if (primaryModel !== undefined && model === primaryModel) {
+      return invalid(`${where}.fallback_models 不能重复主模型 ${model}`)
+    }
+    if (seen.has(model)) {
+      return invalid(`${where}.fallback_models 不能包含重复模型 ${model}`)
+    }
+    seen.add(model)
+    parsed.push(model)
+  }
+  if (parsed.length === 0) return ok(undefined)
+  if (primaryModel === undefined) {
+    return invalid(`${where}.fallback_models 需要同时配置主 ${where}.model`)
+  }
+  return ok(parsed)
 }
 
 function normalizeOverride(raw: string | undefined): Result<string | undefined> {

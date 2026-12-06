@@ -293,9 +293,15 @@ export async function cancelManagedIssueWorkflow(
 }
 
 /**
+ * 标记因重驱动而被安全取消的工作流；当重驱动建单因网络/崩溃中断时，下轮 poller
+ * 可据此从被中断的 CANCELLED 状态续传完成建单，而不影响普通人工取消。
+ */
+export const MANAGED_REDRIVE_CANCEL_MARKER = '未合并关闭，重驱动新 workflow'
+
+/**
  * 判断同一 issue 的最新 workflow 是否满足「绑定 PR 未合并即被关闭」的重驱动条件。
  *
- * 仅针对 `PAUSED` 与 `DONE`，要求图中所有已绑定 PR 均实测为 `CLOSED_UNMERGED`（且至少 1 个）；
+ * 针对 `PAUSED`、`DONE` 或重驱动中断遗留的 `CANCELLED`，要求图中所有已绑定 PR 均实测为 `CLOSED_UNMERGED`（且至少 1 个）；
  * 任一 PR 仍 `OPEN`、`MERGED` 或观测失败，均不重驱动。
  */
 export async function findManagedRedriveCandidate(
@@ -314,8 +320,9 @@ export async function findManagedRedriveCandidate(
       id: string
       status: ManagedWorkflowStatus
       current_graph_version: number
+      last_error: string | null
     }>(
-      `SELECT id, status, current_graph_version
+      `SELECT id, status, current_graph_version, last_error
        FROM managed_workflow
        WHERE repo_id=$1 AND external_issue=$2
        ORDER BY created_at DESC, id DESC
@@ -324,7 +331,17 @@ export async function findManagedRedriveCandidate(
     )
     return r.rows[0]
   })
-  if (wf === undefined || (wf.status !== 'PAUSED' && wf.status !== 'DONE')) {
+  const isInterruptedRedrive =
+    wf?.status === 'CANCELLED' && (wf.last_error ?? '').includes(MANAGED_REDRIVE_CANCEL_MARKER)
+  const previousStatus: ManagedRedriveCandidate['previousStatus'] | undefined =
+    wf === undefined
+      ? undefined
+      : wf.status === 'PAUSED' || wf.status === 'DONE'
+        ? wf.status
+        : isInterruptedRedrive
+          ? 'CANCELLED'
+          : undefined
+  if (wf === undefined || previousStatus === undefined) {
     return undefined
   }
 
@@ -363,7 +380,7 @@ export async function findManagedRedriveCandidate(
 
   return {
     previousWorkflowId: wf.id,
-    previousStatus: wf.status,
+    previousStatus,
     prNumber: first.pr_number,
     prUrl: first.pr_url,
   }
@@ -393,46 +410,6 @@ export async function runManagedIssue(
   if (issue.value.state === 'closed') return ok({ created: false })
 
   const now = (deps.now ?? (() => new Date().toISOString()))()
-  let redriveNote: string | undefined
-  if (m.redrive !== undefined) {
-    const redrive = m.redrive
-    const releaseReason = `PR #${redrive.prNumber} 未合并关闭，重驱动新 workflow`
-    if (redrive.previousStatus === 'PAUSED') {
-      const gvRow = await asRole('keel_control', (c) =>
-        c.query<{ current_graph_version: number }>(
-          'SELECT current_graph_version FROM managed_workflow WHERE id=$1',
-          [redrive.previousWorkflowId],
-        ),
-      )
-      const gv = gvRow.rows[0]?.current_graph_version
-      if (gv === undefined) {
-        return err(makeError('NOT_FOUND', '找不到待重驱动的前序 managed workflow'))
-      }
-      const cancelled = await cancelManagedWorkflow(
-        redrive.previousWorkflowId,
-        gv,
-        releaseReason,
-        now,
-        { allowSucceededActions: true },
-      )
-      if (!cancelled.ok) {
-        if (cancelled.error.kind === 'CONFLICT') return ok({ created: false })
-        return cancelled
-      }
-    } else {
-      const released = await releaseDoneWorkflowIssueClaims(
-        redrive.previousWorkflowId,
-        releaseReason,
-        now,
-      )
-      if (!released.ok) {
-        if (released.error.kind === 'CONFLICT') return ok({ created: false })
-        return released
-      }
-    }
-    redriveNote = `前序 workflow ${redrive.previousWorkflowId} 的 PR #${redrive.prNumber}（${redrive.prUrl}）已关闭且未合并，本次为重驱动。`
-  }
-
   let intakeSupplements: ReturnType<typeof selectTrustedIntakeSupplements> = []
   if (deps.listIssueComments !== undefined) {
     const listed = await deps.listIssueComments(m.remoteUrl, m.issueNumber)
@@ -456,6 +433,46 @@ export async function runManagedIssue(
         knownBotIds,
       )
     }
+  }
+
+  let redriveNote: string | undefined
+  if (m.redrive !== undefined) {
+    const redrive = m.redrive
+    const releaseReason = `PR #${redrive.prNumber} ${MANAGED_REDRIVE_CANCEL_MARKER}`
+    if (redrive.previousStatus === 'PAUSED') {
+      const gvRow = await asRole('keel_control', (c) =>
+        c.query<{ current_graph_version: number }>(
+          'SELECT current_graph_version FROM managed_workflow WHERE id=$1',
+          [redrive.previousWorkflowId],
+        ),
+      )
+      const gv = gvRow.rows[0]?.current_graph_version
+      if (gv === undefined) {
+        return err(makeError('NOT_FOUND', '找不到待重驱动的前序 managed workflow'))
+      }
+      const cancelled = await cancelManagedWorkflow(
+        redrive.previousWorkflowId,
+        gv,
+        releaseReason,
+        now,
+        { allowSucceededActions: true },
+      )
+      if (!cancelled.ok) {
+        if (cancelled.error.kind === 'CONFLICT') return ok({ created: false })
+        return cancelled
+      }
+    } else if (redrive.previousStatus === 'DONE') {
+      const released = await releaseDoneWorkflowIssueClaims(
+        redrive.previousWorkflowId,
+        releaseReason,
+        now,
+      )
+      if (!released.ok) {
+        if (released.error.kind === 'CONFLICT') return ok({ created: false })
+        return released
+      }
+    }
+    redriveNote = `前序 workflow ${redrive.previousWorkflowId} 的 PR #${redrive.prNumber}（${redrive.prUrl}）已关闭且未合并，本次为重驱动。`
   }
 
   const supplementBlock =
