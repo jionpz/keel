@@ -2,8 +2,11 @@ import type { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { HarnessDescriptor } from '../contracts/harness-adapter.js'
+import { err, makeError, ok } from '../contracts/errors.js'
+import type { HarnessDescriptor, RunHandle } from '../contracts/harness-adapter.js'
+import { ZERO_USAGE } from '../contracts/types.js'
 import { fixtureStageInput } from '../control/managed/ticket-test-utils.js'
+import { ClaudeCodeAdapter } from './adapters/claude-code.js'
 import { OmpAdapter } from './adapters/omp.js'
 import { sanitizeHostExecutorEnv } from './host-env.js'
 import {
@@ -150,5 +153,95 @@ describe('managed 写执行 worker 的阶段上限', () => {
       '--max-time=1800',
       '--max-time=900',
     ])
+  })
+})
+
+describe('isolated worker 多模型自动切换（fallback_models）', () => {
+  const CLAUDE_DESCRIPTOR: HarnessDescriptor = {
+    harness_id: 'claude',
+    version: 'fixture',
+    tier: 'L2',
+    capabilities: [],
+    tool_inventory: ['read'],
+    cost_basis: 'estimated',
+    limits: { max_input_bytes: null, max_wall_clock_s: null },
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('主模型返回 HARNESS_UNAVAILABLE 时顺序切到 fallback_models 并成功返回；PROTOCOL_ERROR 不触发切换', async () => {
+    const triedModels: (string | undefined)[] = []
+    let failMode: 'unavailable' | 'protocol' = 'unavailable'
+    vi.spyOn(ClaudeCodeAdapter.prototype, 'startRun').mockImplementation(async function (
+      this: ClaudeCodeAdapter,
+    ) {
+      const model = (this as unknown as { model?: string }).model
+      triedModels.push(model)
+      if (model === 'primary-m') {
+        return err(
+          makeError(
+            failMode === 'protocol' ? 'PROTOCOL_ERROR' : 'HARNESS_UNAVAILABLE',
+            failMode === 'protocol' ? 'bad output' : '429 rate limit',
+          ),
+        )
+      }
+      if (model === 'fallback-1') {
+        return err(makeError('HARNESS_UNAVAILABLE', '503 channel busy'))
+      }
+      const handle: RunHandle = { run_id: `run-${model ?? 'default'}`, harness_id: 'claude' }
+      return ok(handle)
+    })
+    vi.spyOn(ClaudeCodeAdapter.prototype, 'awaitResult').mockImplementation(async () =>
+      ok({
+        status: 'SUCCEEDED',
+        text: `{"schema_version":"1.0","stage":"execute","status":"completed","summary":"ok","worktree_head":"${'a'.repeat(40)}"}`,
+        proposals: [],
+        session_ref: null,
+        usage: ZERO_USAGE,
+      }),
+    )
+    vi.spyOn(ClaudeCodeAdapter.prototype, 'dispose').mockResolvedValue(
+      ok({
+        session_ref_retained: false,
+        workspace_cleaned: true,
+      }),
+    )
+
+    const settings: ModelRoutingSettings = {
+      profile: 'wsl',
+      profiles: {
+        profiles: {
+          wsl: {
+            claude: {
+              stages: {
+                execute: {
+                  model: 'primary-m',
+                  fallback_models: ['fallback-1', 'fallback-2'],
+                },
+              },
+            },
+          },
+        },
+      },
+      allowlist: [],
+    }
+    const worker = createIsolatedTicketWorker({
+      harness: 'claude',
+      routing: settings,
+      descriptor: CLAUDE_DESCRIPTOR,
+    })
+
+    const okRes = await worker.run(fixtureStageInput('execute'))
+    expect(okRes.ok).toBe(true)
+    expect(triedModels).toEqual(['primary-m', 'fallback-1', 'fallback-2'])
+
+    triedModels.length = 0
+    failMode = 'protocol'
+    const protoRes = await worker.run(fixtureStageInput('execute'))
+    expect(protoRes.ok).toBe(false)
+    if (!protoRes.ok) expect(protoRes.error.kind).toBe('PROTOCOL_ERROR')
+    expect(triedModels).toEqual(['primary-m'])
   })
 })

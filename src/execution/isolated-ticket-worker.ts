@@ -1,4 +1,4 @@
-import { errorFrom, makeError } from '../contracts/errors.js'
+import { errorFrom, makeError, type ResultWithUsage } from '../contracts/errors.js'
 import type { HarnessAdapter, HarnessDescriptor } from '../contracts/harness-adapter.js'
 import type {
   ManagedInference,
@@ -6,7 +6,7 @@ import type {
   ManagedTicketStageRunner,
   ManagedWorkflowPlanRunner,
 } from '../contracts/managed.js'
-import { ZERO_USAGE } from '../contracts/types.js'
+import { type Usage, ZERO_USAGE } from '../contracts/types.js'
 import type { ManagedTicketWorker } from '../control/managed/ticket-runtime.js'
 import { MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
 import { ClaudeCodeAdapter } from './adapters/claude-code.js'
@@ -95,7 +95,9 @@ export function createIsolatedTicketWorker(
         process.env,
         input.commit_author === undefined ? {} : { commitAuthor: input.commit_author },
       )
-      return await workerFor(adapterFor(options.harness, route.value, env)).run(input)
+      return await runWithModelFallbacks(options.harness, route.value, env, (adapter) =>
+        workerFor(adapter).run(input),
+      )
     } catch (error) {
       return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
     }
@@ -105,7 +107,9 @@ export function createIsolatedTicketWorker(
       const route = routeFor('tianwen', 'Tianwen')
       if (!route.ok) return { ok: false, error: route.error, usage: ZERO_USAGE }
       const env = sanitizeHostExecutorEnv(process.env)
-      return await workerFor(adapterFor(options.harness, route.value, env)).decide(input)
+      return await runWithModelFallbacks(options.harness, route.value, env, (adapter) =>
+        workerFor(adapter).decide(input),
+      )
     } catch (error) {
       return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
     }
@@ -115,7 +119,9 @@ export function createIsolatedTicketWorker(
       const route = routeFor('plan', 'Architect')
       if (!route.ok) return { ok: false, error: route.error, usage: ZERO_USAGE }
       const env = sanitizeHostExecutorEnv(process.env)
-      return await workerFor(adapterFor(options.harness, route.value, env)).plan(input)
+      return await runWithModelFallbacks(options.harness, route.value, env, (adapter) =>
+        workerFor(adapter).plan(input),
+      )
     } catch (error) {
       return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
     }
@@ -154,10 +160,47 @@ export function createIsolatedManagedInference(
       })
       if (!route.ok) return { ok: false, error: route.error, usage: ZERO_USAGE }
       const env = sanitizeHostExecutorEnv(process.env)
-      return await managedInference(adapterFor(harness, route.value, env))(input)
+      return await runWithModelFallbacks(harness, route.value, env, (adapter) =>
+        managedInference(adapter)(input),
+      )
     } catch (error) {
       return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
     }
+  }
+}
+
+/**
+ * 按主模型与 `fallback_models` 顺序执行；仅当返回 `HARNESS_UNAVAILABLE`（配额/限流/频道异常）
+ * 时切换到下一个候选模型，协议错误或业务失败立即原样返回，避免掩盖真实代码问题。
+ */
+async function runWithModelFallbacks<T>(
+  harness: ManagedHarness,
+  route: ResolvedModelRoute,
+  env: NodeJS.ProcessEnv,
+  invoke: (adapter: HarnessAdapter) => Promise<ResultWithUsage<T>>,
+): Promise<ResultWithUsage<T>> {
+  const candidates: readonly ResolvedModelRoute[] = [
+    route,
+    ...(route.fallback_models ?? []).map((model) => ({
+      model,
+      ...(route.thinking === undefined ? {} : { thinking: route.thinking }),
+    })),
+  ]
+  const details: string[] = []
+  let lastUsage: Usage = ZERO_USAGE
+  let lastFailure: ResultWithUsage<T> | undefined
+  for (const candidate of candidates) {
+    const res = await invoke(adapterFor(harness, candidate, env))
+    if (res.ok || res.error.kind !== 'HARNESS_UNAVAILABLE') return res
+    lastUsage = res.usage
+    lastFailure = res
+    details.push(`${candidate.model ?? harness}: ${res.error.detail}`)
+  }
+  if (candidates.length === 1 && lastFailure !== undefined) return lastFailure
+  return {
+    ok: false,
+    error: makeError('HARNESS_UNAVAILABLE', details.join(' | fallback ')),
+    usage: lastUsage,
   }
 }
 
