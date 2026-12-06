@@ -70,6 +70,54 @@ describe('JT-06 fair scheduling', () => {
     expect(claimed).toEqual([a, b, a, b])
   })
 
+  it('同项目内优先推进更深阶段（land > review > verify > execute），同时保留跨项目公平轮转', async () => {
+    const digest = sha256CanonicalJson({})
+    const a = await seedProject('depth-a')
+    const b = await seedProject('depth-b')
+    const rows = [
+      { repo: a, stage: 'execute', updated: '2026-11-10T00:00:01Z' },
+      { repo: a, stage: 'verify', updated: '2026-11-10T00:00:03Z' },
+      { repo: a, stage: 'review', updated: '2026-11-10T00:00:04Z' },
+      { repo: a, stage: 'land', updated: '2026-11-10T00:00:05Z' },
+      { repo: b, stage: 'execute', updated: '2026-11-10T00:00:02Z' },
+    ]
+
+    await asOwner(async (c) => {
+      await c.query('INSERT INTO managed_package(digest,body) VALUES($1,$2::jsonb)', [digest, '{}'])
+      for (const [index, row] of rows.entries()) {
+        await c.query(
+          `INSERT INTO managed_ticket_task(
+            id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
+            worktree_path,current_stage,status,updated_at
+          ) VALUES($1,$2,$3,$4,$4,$5,$6,$7,'READY',$8)`,
+          [
+            randomUUID(),
+            row.repo,
+            digest,
+            `depth-ticket-${index + 1}`,
+            'b'.repeat(40),
+            `/tmp/depth-ticket-${index + 1}`,
+            row.stage,
+            row.updated,
+          ],
+        )
+      }
+    })
+
+    const claimedStagesA: string[] = []
+    const claimedRepos: string[] = []
+    for (let index = 0; index < rows.length; index++) {
+      const claim = await claimManagedTicketTask(NOW)
+      expect(claim).not.toBeNull()
+      if (claim !== null) {
+        claimedRepos.push(claim.task.repo_id)
+        if (claim.task.repo_id === a) claimedStagesA.push(claim.task.current_stage)
+      }
+    }
+    expect(claimedRepos.slice(0, 2).sort()).toEqual([a, b].sort())
+    expect(claimedStagesA).toEqual(['land', 'review', 'verify', 'execute'])
+  })
+
   it('workflow claim 按项目轮转 READY/ROUTING 工作', async () => {
     const digest = sha256CanonicalJson({})
     const a = await seedProject('workflow-a')

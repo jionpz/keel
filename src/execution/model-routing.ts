@@ -43,6 +43,7 @@ import { readFileSync } from 'node:fs'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import { ROLES, type RoleId, STAGES, type Stage } from '../shared/ids.js'
 import { PROFILE_NAME_PATTERN } from '../shared/redline-policy.js'
+import { CLAUDE_EFFORT_LEVELS } from './adapters/claude-code.js'
 
 /** 模型路由支持的四类 harness；配置键与 adapter 的 harness_id 一致。 */
 export const MODEL_HARNESSES = ['omp', 'claude', 'pi', 'codex'] as const
@@ -85,10 +86,17 @@ export type TimeoutStage = (typeof TIMEOUT_STAGES)[number]
 export const STAGE_TIMEOUT_MIN_S = 60
 export const STAGE_TIMEOUT_MAX_S = 14_400
 
+export interface FallbackModelRoute {
+  readonly model: string
+  readonly thinking?: string
+}
+
+export type FallbackModelSpec = string | FallbackModelRoute
+
 export interface ModelRouteEntry {
   readonly model?: string
   readonly thinking?: string
-  readonly fallback_models?: readonly string[]
+  readonly fallback_models?: readonly FallbackModelSpec[]
 }
 
 /** stage 条目在 model / thinking 之外可以带墙钟上限；role 条目不能。 */
@@ -119,7 +127,7 @@ export interface ModelRoutingSettings {
 export interface ResolvedModelRoute {
   readonly model?: string
   readonly thinking?: string
-  readonly fallback_models?: readonly string[]
+  readonly fallback_models?: readonly FallbackModelSpec[]
 }
 
 /**
@@ -301,7 +309,7 @@ export interface ResolveModelRouteInput {
  * - `override` 最高优先级，且压过 role / stage；
  * - role 覆盖 stage；两者都缺 = 不传模型，由 harness 自己的配置决定；
  * - `thinking` 独立按 role > stage 解析，不因 model 缺项而丢失；
- * - 非 Pi harness 配了 thinking 直接拒绝，不静默忽略。
+ * - 不支持 thinking 的 harness（如 `omp`）或不支持的强度值直接拒绝，不静默忽略。
  */
 export function resolveModelRoute(input: ResolveModelRouteInput): Result<ResolvedModelRoute> {
   const harness = asModelHarness(input.harness)
@@ -331,7 +339,13 @@ export function resolveModelRoute(input: ResolveModelRouteInput): Result<Resolve
   const modelSource = roleEntry?.model !== undefined ? roleEntry : stageEntry
   const fallbackModels = override.value === undefined ? modelSource?.fallback_models : undefined
 
-  const capability = checkThinking(harness.value, thinking, input.stage, input.role)
+  const capability = checkRouteThinking(
+    harness.value,
+    thinking,
+    fallbackModels,
+    input.stage,
+    input.role,
+  )
   if (!capability.ok) return capability
   const allowlisted = checkRouteAllowlist(
     model,
@@ -384,7 +398,13 @@ export function resolveElevatedReviewRoute(input: {
   const thinking = roleEntry?.thinking ?? stageEntry?.thinking
   const modelSource = roleEntry?.model !== undefined ? roleEntry : stageEntry
   const fallbackModels = modelSource?.fallback_models
-  const capability = checkThinking(harness.value, thinking, 'review', 'Reviewer')
+  const capability = checkRouteThinking(
+    harness.value,
+    thinking,
+    fallbackModels,
+    'review',
+    'Reviewer',
+  )
   if (!capability.ok) return capability
   const allowlisted = checkRouteAllowlist(
     model,
@@ -681,6 +701,14 @@ function profileTable(
   return ok(table)
 }
 
+function fallbackModelId(spec: FallbackModelSpec): string {
+  return typeof spec === 'string' ? spec : spec.model
+}
+
+function fallbackThinking(spec: FallbackModelSpec): string | undefined {
+  return typeof spec === 'string' ? undefined : spec.thinking
+}
+
 function checkRouteEntry(
   harness: ModelHarness,
   stage: ModelStage | undefined,
@@ -688,14 +716,30 @@ function checkRouteEntry(
   allowlist: readonly string[],
   role?: ModelRole,
 ): Result<void> {
-  const capability = checkThinking(harness, entry.thinking, stage, role)
+  const capability = checkRouteThinking(harness, entry.thinking, entry.fallback_models, stage, role)
   if (!capability.ok) return capability
   return checkRouteAllowlist(entry.model, entry.fallback_models, allowlist, stage, role)
 }
 
+function checkRouteThinking(
+  harness: ModelHarness,
+  thinking: string | undefined,
+  fallbackModels: readonly FallbackModelSpec[] | undefined,
+  stage: ModelStage | undefined,
+  role?: ModelRole,
+): Result<void> {
+  const primary = checkThinking(harness, thinking, stage, role)
+  if (!primary.ok) return primary
+  for (const fallback of fallbackModels ?? []) {
+    const fb = checkThinking(harness, fallbackThinking(fallback), stage, role)
+    if (!fb.ok) return fb
+  }
+  return ok(undefined)
+}
+
 function checkRouteAllowlist(
   model: string | undefined,
-  fallbackModels: readonly string[] | undefined,
+  fallbackModels: readonly FallbackModelSpec[] | undefined,
   allowlist: readonly string[],
   stage: ModelStage | undefined,
   role?: ModelRole,
@@ -703,7 +747,7 @@ function checkRouteAllowlist(
   const primary = checkAllowlist(model, allowlist, stage, role)
   if (!primary.ok) return primary
   for (const fallback of fallbackModels ?? []) {
-    const allowed = checkAllowlist(fallback, allowlist, stage, role)
+    const allowed = checkAllowlist(fallbackModelId(fallback), allowlist, stage, role)
     if (!allowed.ok) return allowed
   }
   return ok(undefined)
@@ -716,6 +760,15 @@ function checkThinking(
   role?: ModelRole,
 ): Result<void> {
   if (thinking === undefined || harness === 'pi' || harness === 'codex') return ok(undefined)
+  if (harness === 'claude') {
+    if ((CLAUDE_EFFORT_LEVELS as readonly string[]).includes(thinking)) return ok(undefined)
+    return err(
+      makeError(
+        'CAPABILITY_UNSUPPORTED',
+        `claude 不支持 thinking=${thinking}${routeLabel(stage, role)}（支持：${CLAUDE_EFFORT_LEVELS.join(' | ')}）`,
+      ),
+    )
+  }
   return err(
     makeError(
       'CAPABILITY_UNSUPPORTED',
@@ -751,7 +804,7 @@ function routeLabel(stage: ModelStage | undefined, role: ModelRole | undefined):
 function withOptionalRoute(
   model: string | undefined,
   thinking: string | undefined,
-  fallbackModels?: readonly string[],
+  fallbackModels?: readonly FallbackModelSpec[],
 ): ResolvedModelRoute {
   return {
     ...(model === undefined ? {} : { model }),
@@ -766,16 +819,38 @@ function optionalFallbackModels(
   raw: unknown,
   primaryModel: string | undefined,
   where: string,
-): Result<readonly string[] | undefined> {
+): Result<readonly FallbackModelSpec[] | undefined> {
   if (raw === undefined) return ok(undefined)
-  if (!Array.isArray(raw)) return invalid(`${where}.fallback_models 必须是字符串数组`)
-  const parsed: string[] = []
+  if (!Array.isArray(raw)) return invalid(`${where}.fallback_models 必须是数组`)
+  const parsed: FallbackModelSpec[] = []
   const seen = new Set<string>()
   for (let i = 0; i < raw.length; i += 1) {
-    const item = optionalNonEmptyString(raw[i], `${where}.fallback_models[${i}]`)
-    if (!item.ok) return item
-    const model = item.value
-    if (model === undefined) return invalid(`${where}.fallback_models[${i}] 不能为空`)
+    const rawItem = raw[i]
+    const itemWhere = `${where}.fallback_models[${i}]`
+    let model: string
+    let thinking: string | undefined
+    if (typeof rawItem === 'string') {
+      const checked = optionalNonEmptyString(rawItem, itemWhere)
+      if (!checked.ok) return checked
+      if (checked.value === undefined) return invalid(`${itemWhere} 不能为空`)
+      model = checked.value
+    } else {
+      const rec = asRecord(rawItem)
+      if (rec === undefined) {
+        return invalid(`${itemWhere} 必须是非空字符串或 { model, thinking? } 对象`)
+      }
+      const unknownKey = rejectUnknownKeys(rec, ['model', 'thinking'], itemWhere)
+      if (!unknownKey.ok) return unknownKey
+      const modelRes = optionalNonEmptyString(rec.model, `${itemWhere}.model`)
+      if (!modelRes.ok) return modelRes
+      if (modelRes.value === undefined) {
+        return invalid(`${itemWhere}.model 必须是非空字符串`)
+      }
+      const thinkingRes = optionalNonEmptyString(rec.thinking, `${itemWhere}.thinking`)
+      if (!thinkingRes.ok) return thinkingRes
+      model = modelRes.value
+      thinking = thinkingRes.value
+    }
     if (primaryModel !== undefined && model === primaryModel) {
       return invalid(`${where}.fallback_models 不能重复主模型 ${model}`)
     }
@@ -783,7 +858,7 @@ function optionalFallbackModels(
       return invalid(`${where}.fallback_models 不能包含重复模型 ${model}`)
     }
     seen.add(model)
-    parsed.push(model)
+    parsed.push(thinking === undefined ? model : { model, thinking })
   }
   if (parsed.length === 0) return ok(undefined)
   if (primaryModel === undefined) {

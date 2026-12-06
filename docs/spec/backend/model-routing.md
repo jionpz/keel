@@ -82,10 +82,11 @@ provider / 模型目录不同，把某套目录写进源码会让换环境时必
 - 第一层 `profiles` 是 profile 名 → harness 表。
 - profile 名与 `KEEL_MODEL_PROFILE` 使用同一规则：字母或数字开头，只含字母、
   数字、点、下划线和短横线；配置文件里选不中的键直接拒绝。
-- harness 只接受 `omp` / `claude` / `pi`，与 adapter 的 `harness_id` 对齐。
+- harness 只接受 `omp` / `claude` / `pi` / `codex`，与 adapter 的 `harness_id` 对齐。
 - 每个 harness 表只接受 `stages` / `roles`，两者至少有一个。
-- stage / role 条目只接受 `model` / `thinking`，且至少有一个非空字符串；managed 工作流
-  阶段的 stage 条目另外接受 `timeout_s`，见下文“阶段墙钟上限”。
+- stage / role 条目接受 `model` / `thinking` / `fallback_models`；其中 `fallback_models` 可写为字符串或
+  `{ "model": "<fallback-model-id>", "thinking"?: "<level>" }`（未指定时继承主条目的 `thinking`）。
+  managed 工作流阶段的 stage 条目另外接受 `timeout_s`，见下文“阶段墙钟上限”。
 - 配置按 harness 分开：同一 profile 不把 omp 的模型串给 pi 或 claude。
 - 选中 profile 后，当前 harness 必须有对应表；缺表直接失败，不静默当作未配置。
 
@@ -172,14 +173,16 @@ if (!route.ok) return failRunAndAdvance(...)   // 不 spawn
 ## harness 消费方式
 
 - `OmpAdapter`：`spec.model` 优先于 adapter 级 fallback；两者都没有时不传 `--model`。
-- `ClaudeCodeAdapter`：`spec.model` 优先于构造参数模型；没有时不传 `--model`。
+- `ClaudeCodeAdapter`：`spec.model` 与 `spec.thinking` 分别映射为 `--model` 与
+  `--effort`（支持 `low | medium | high | xhigh | max`）；没有时不传。managed 写执行固定传
+  `--strict-mcp-config` 隔离宿主插件进程，并将 `CLAUDE_CODE_MAX_RETRIES` 缺省设为 `1`。
 - `PiAdapter`：`spec.model` 与 `spec.thinking` 分别覆盖构造参数；没有时不传
   `--model` / `--thinking`。
 - `CodexAdapter`：`spec.model` 与 `spec.thinking` 分别映射为 `-m` 与
   `-c model_reasoning_effort="<thinking>"`；没有时不传。
 
-thinking 只由支持它的 harness 消费。当前 `pi` 与 `codex` 接受 thinking 覆盖；
-`omp` / `claude` 配置了 thinking 会在启动期被拒绝，不会静默丢弃。
+thinking 只由支持它的 harness 消费。当前 `pi`、`codex` 与 `claude` 接受 thinking 覆盖；
+`omp` 配置了 thinking（含 `fallback_models[].thinking`）或 `claude` 配了非法强度值会在启动期被拒绝，不会静默丢弃。
 
 ## allowlist 是启动期契约
 
@@ -207,8 +210,8 @@ stage / role 条目，而不只检查当前可能要跑的那一条：
 - 空表、空条目、空白 model / thinking；
 - `timeout_s` 写在不生效的位置、不是整数，或超出 60 到 14400；
 - 当前 harness 在 profile 中缺表；
-- 不支持 thinking 的 harness（如 `omp` / `claude`）配了 thinking；
-- 最终模型不在 `KEEL_MODEL_ALLOWLIST`；
+- 不支持 thinking 的 harness（如 `omp`）配了 thinking，或 `claude` 配了非合法 `--effort` 强度；
+- 最终模型（含 `fallback_models`）不在 `KEEL_MODEL_ALLOWLIST`；
 - 空白 `--model` / `KEEL_MODEL`。
 
 配置校验是严格的：拼错字段或 stage 不会被忽略。
@@ -220,7 +223,7 @@ profile 路由；配置了文件却忘了选择 profile，等于没有配置。
 - 未配置路由：`RunSpec` 不带 model / thinking，`requested_model` 为 `NULL`；
 - stage 配置、跨 stage 不同模型、role 覆盖 stage、override 覆盖 role / stage；
 - managed stage（`managed_investigate` / `tianwen` / ticket / planner）可配置；
-- thinking 只在 Pi 与 Codex 生效，omp / claude 配 thinking 启动期拒绝；
+- thinking 只在 Pi、Codex 与 Claude 生效（`omp` 配 thinking 与 `claude` 非法 effort 启动期拒绝）；
 - `timeout_s`：五个工作流阶段接受、其余位置拒绝、范围校验；配置值同时出现在
   `wall_clock_s`、OMP 的 `--max-time`、中断计时器与租约上，缺省仍是 900 秒 / 965 秒；
 - profile 缺 harness、未知阶段 / 角色 / 字段、空值均拒绝；

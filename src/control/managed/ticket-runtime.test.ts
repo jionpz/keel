@@ -5245,4 +5245,37 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
       (advancedTask.value.handoff as { infra_backoff?: unknown } | undefined)?.infra_backoff,
     ).toBeUndefined()
   })
+
+  it('阶段长时运行期间自动周期性续约 lease_until，避免多模型切换或长推理触发租约误过期', async () => {
+    const { taskId, root } = await seed()
+    const base = happyWorker(root)
+    let remainingAfterRenew = 0
+    const worker: ManagedTicketWorker = {
+      ...base,
+      run: async (input) => {
+        await asRole('keel_control', (c) =>
+          c.query(
+            `UPDATE managed_ticket_task SET lease_until=clock_timestamp() + interval '90 milliseconds'
+             WHERE id=$1`,
+            [taskId],
+          ),
+        )
+        await new Promise((resolve) => setTimeout(resolve, 140))
+        expect(input.signal?.aborted).toBe(false)
+        const row = await asRole('keel_control', (c) =>
+          c.query<{ seconds: number }>(
+            `SELECT EXTRACT(EPOCH FROM (lease_until - clock_timestamp()))::float8 AS seconds
+             FROM managed_ticket_task WHERE id=$1`,
+            [taskId],
+          ),
+        )
+        remainingAfterRenew = row.rows[0]?.seconds ?? 0
+        return base.run(input)
+      },
+    }
+
+    const res = await tickManagedTicket(worker, taskId, { heartbeatIntervalMs: 25 })
+    expect(res).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+    expect(remainingAfterRenew).toBeGreaterThan(600)
+  })
 })

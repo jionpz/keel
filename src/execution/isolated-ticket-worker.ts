@@ -181,10 +181,14 @@ async function runWithModelFallbacks<T>(
 ): Promise<ResultWithUsage<T>> {
   const candidates: readonly ResolvedModelRoute[] = [
     route,
-    ...(route.fallback_models ?? []).map((model) => ({
-      model,
-      ...(route.thinking === undefined ? {} : { thinking: route.thinking }),
-    })),
+    ...(route.fallback_models ?? []).map((fb) => {
+      const fbModel = typeof fb === 'string' ? fb : fb.model
+      const fbThinking = typeof fb === 'string' ? route.thinking : (fb.thinking ?? route.thinking)
+      return {
+        model: fbModel,
+        ...(fbThinking === undefined ? {} : { thinking: fbThinking }),
+      }
+    }),
   ]
   const details: string[] = []
   let lastUsage: Usage = ZERO_USAGE
@@ -219,7 +223,12 @@ export function adapterFor(
   route: ResolvedModelRoute,
   env: NodeJS.ProcessEnv,
 ): HarnessAdapter {
-  if (route.thinking !== undefined && harness !== 'pi' && harness !== 'codex') {
+  if (
+    route.thinking !== undefined &&
+    harness !== 'pi' &&
+    harness !== 'codex' &&
+    harness !== 'claude'
+  ) {
     throw new Error(`${harness} 不支持 thinking 覆盖`)
   }
   switch (harness) {
@@ -232,7 +241,12 @@ export function adapterFor(
     case 'claude':
       return new ClaudeCodeAdapter({
         ...(route.model === undefined ? {} : { model: route.model }),
-        env,
+        ...(route.thinking === undefined ? {} : { thinking: route.thinking }),
+        strictMcpConfig: true,
+        env: {
+          CLAUDE_CODE_MAX_RETRIES: '1',
+          ...env,
+        },
       })
     case 'codex':
       return new CodexAdapter({
