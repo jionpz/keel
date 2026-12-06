@@ -9,6 +9,31 @@ import { sanitizeHostExecutorEnv } from './host-env.js'
 
 const KILL_GRACE_MS = 2000
 
+/**
+ * output_excerpt 上限是 16000 字符；stdout、stderr 各保留固定上限的尾部窗口，
+ * 加上截断前缀与流间分隔符后仍低于该上限（2 * (7900 + 19) + 1 = 15839）。
+ * 尾部窗口而非整段丢弃，是为了让超长输出里的最终失败行仍然可见。
+ */
+export const OUTPUT_TAIL_LIMIT = 7900
+export const OUTPUT_TRUNCATION_PREFIX = '（输出过长，已截断前部，以下为末尾）\n'
+
+/** 只保留末尾 limit 个字符，且不从一个 UTF-16 代理对的中间切开。 */
+function tailOf(value: string, limit: number): string {
+  if (value.length <= limit) return value
+  let start = value.length - limit
+  const first = value.charCodeAt(start)
+  if (first >= 0xdc00 && first <= 0xdfff) start += 1
+  return value.slice(start)
+}
+
+/**
+ * 把新分块并入尾部窗口。只拼接「上一次的尾部 + 本次分块」，中间串不超过 2 * limit，
+ * 因此缓存大小与累计输出量无关。
+ */
+function appendTail(previous: string, chunk: string, limit: number): string {
+  return tailOf(chunk.length >= limit ? chunk : previous + chunk, limit)
+}
+
 export const runProjectChecks: ProjectVerificationRunner = async (input) => {
   const results: ProjectCheckResult[] = []
   const timeout = AbortSignal.timeout(input.timeoutMs)
@@ -26,11 +51,16 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
           stdio: ['ignore', 'pipe', 'pipe'],
         })
         const streams = [child.stdout, child.stderr].map((stream) => {
-          let output: string | null = ''
+          let tail = ''
+          let truncated = false
           stream.setEncoding('utf8').on('data', (text: string) => {
-            if (output !== null) output = output.length + text.length > 7999 ? null : output + text
+            if (!truncated && tail.length + text.length > OUTPUT_TAIL_LIMIT) truncated = true
+            tail = appendTail(tail, text, OUTPUT_TAIL_LIMIT)
           })
-          return () => output?.replaceAll('\0', '') ?? '（输出超过摘录上限）'
+          return () => {
+            const excerpt = tail.replaceAll('\0', '')
+            return truncated ? `${OUTPUT_TRUNCATION_PREFIX}${excerpt}` : excerpt
+          }
         })
         let killTimer: ReturnType<typeof setTimeout> | undefined
         const killGroup = () => {
