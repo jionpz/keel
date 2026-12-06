@@ -493,6 +493,7 @@ async function buildPlanContext(
         '3. 需随功能同步修订的规格文档（`docs/`）与包/工具链配置文件（如 `package.json`、`tsconfig*.json`、`vitest.config.*`）；',
         '4. 当同一任务跨越多个源码与测试目录时，优先填写对应的功能或模块目录前缀，不要只列举个别主文件；',
         '5. 若 `facts.scope_paths` 为 `["*"]` 且规划为单个 ticket，按 issue 涉及的全部层级写全顶层目录前缀（例如前后端同时变动时同时包含 `web` 与 `src`），避免因局部遗漏触发假性越界。',
+        '6. 仓库规则或守卫（如跨端契约/样例消费一致性测试、规格同步文档目录）要求随改动联动更新的目录，即使跨前后端或跨子包也必须一并纳入对应 ticket 的 `scope_paths`，避免 plan 与 review 互相矛盾。',
       ].join('\n'),
       'fixed:managed/route-plan-scope-guidance-v1',
     ),

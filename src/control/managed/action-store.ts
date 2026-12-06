@@ -1415,6 +1415,7 @@ export async function resetTaskForMergeBranchSync(
             },
             merge_sync_conflict: {
               count: nextCount,
+              base_branch: claim.intent.base_branch,
               base_sha: sync.baseSha,
               head_sha: claim.intent.head_sha,
               conflict_files: [...sync.conflictFiles],

@@ -201,6 +201,7 @@ interface RawPullRequest {
   readonly merged?: boolean
   readonly merged_at?: string | null
   readonly merge_commit_sha?: string | null
+  readonly mergeable?: boolean | null
   readonly mergeable_state?: string | null
   readonly closed_at?: string | null
   readonly head?: { readonly ref?: string; readonly sha?: string }
@@ -281,6 +282,8 @@ interface PullRequestObservation {
   readonly url: string
   readonly state: 'open' | 'closed'
   readonly merged?: boolean
+  readonly mergeable?: boolean | null
+  readonly mergeableState?: string | null
   readonly headBranch: string
   readonly baseBranch: string
   readonly headSha: string
@@ -1137,6 +1140,12 @@ export class GitHubProvider
       url,
       state,
       ...(typeof raw.merged === 'boolean' ? { merged: raw.merged } : {}),
+      ...(typeof raw.mergeable === 'boolean' || raw.mergeable === null
+        ? { mergeable: raw.mergeable }
+        : {}),
+      ...(typeof raw.mergeable_state === 'string' || raw.mergeable_state === null
+        ? { mergeableState: raw.mergeable_state }
+        : {}),
       headBranch: raw.head.ref,
       baseBranch: raw.base.ref,
       headSha: raw.head.sha,
@@ -1602,6 +1611,13 @@ export class GitHubProvider
     )
       return err(makeError('CONFLICT', 'PR 在观测期间发生变化；本次 check 证据作废'))
 
+    const prMergeable =
+      after.value.mergeable !== undefined ? after.value.mergeable : before.value.mergeable
+    const prMergeableState =
+      after.value.mergeableState !== undefined
+        ? after.value.mergeableState
+        : before.value.mergeableState
+
     return ok({
       repoId: input.repoId,
       repo: slug,
@@ -1610,6 +1626,8 @@ export class GitHubProvider
       prUrl: before.value.url,
       prState: before.value.state,
       ...(before.value.merged === undefined ? {} : { prMerged: before.value.merged }),
+      ...(prMergeable === undefined ? {} : { prMergeable }),
+      ...(prMergeableState === undefined ? {} : { prMergeableState }),
       headBranch: before.value.headBranch,
       baseBranch: before.value.baseBranch,
       headSha: before.value.headSha,

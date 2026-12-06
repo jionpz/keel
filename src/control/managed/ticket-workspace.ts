@@ -226,7 +226,13 @@ export async function listCommitsInRange(
   try {
     const raw = await git(
       path,
-      ['log', '--no-merges', '--format=%H%x01%an%x01%ae%x01%s%x01%b%x02', `${base}..${head}`],
+      [
+        'log',
+        '--first-parent',
+        '--no-merges',
+        '--format=%H%x01%an%x01%ae%x01%s%x01%b%x02',
+        `${base}..${head}`,
+      ],
       true,
     )
     const records: ManagedBranchCommitRecord[] = []

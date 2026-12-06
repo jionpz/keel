@@ -4880,6 +4880,79 @@ describe('UX 原则回归：系统吸收复杂度与零打断交互', () => {
     expect(waitingVm.inspector.gate?.cliCommands[0]).toBe(
       `pnpm keel managed action-check-reobserve --target ${targetId} --request dec-reobs-w --revision 2 --option option-1`,
     )
+
+    // PR_CONFLICT 不可原地重观测且前缀人话化；CHECK_NOT_TRIGGERED 可原地重观测且前缀人话化
+    const conflictVm = buildTicketViewModel(
+      {
+        ...base,
+        ticket: {
+          ...base.ticket,
+          id: 't-conflict',
+          status: 'PR_CHECKS_FAILED',
+          current_stage: 'land',
+          last_error: 'PR_CONFLICT: PR #256 与基线冲突',
+        },
+        checkTargets: [
+          {
+            id: targetId,
+            pr_number: 256,
+            pr_url: 'https://github.com/jionpz/keel/pull/256',
+            base_branch: 'main',
+            head_branch: 'ai/t-conflict',
+            head_sha: headSha,
+            required_checks: ['ci'],
+            status: 'FAILED',
+            failure_kind: 'PR_CONFLICT',
+            reobserve_deadline_at: null,
+            attempts: 1,
+            last_observed_at: '2026-12-01T10:00:00Z',
+            created_at: '2026-12-01T09:50:00Z',
+            last_error: 'PR_CONFLICT: PR #256 与基线冲突',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+        ],
+        decisions: [],
+      },
+      null,
+    )
+    expect(conflictVm.inspector.nextStep.inlineAction).toBeUndefined()
+    expect(conflictVm.inspector.nextStep.detail).toContain('PR 合并冲突：')
+
+    const untriggeredVm = buildTicketViewModel(
+      {
+        ...base,
+        ticket: {
+          ...base.ticket,
+          id: 't-untrig',
+          status: 'PR_CHECKS_FAILED',
+          current_stage: 'land',
+          last_error: 'CHECK_NOT_TRIGGERED: 5 分钟内未产生任何 required check',
+        },
+        checkTargets: [
+          {
+            id: targetId,
+            pr_number: 256,
+            pr_url: 'https://github.com/jionpz/keel/pull/256',
+            base_branch: 'main',
+            head_branch: 'ai/t-untrig',
+            head_sha: headSha,
+            required_checks: ['ci'],
+            status: 'FAILED',
+            failure_kind: 'CHECK_NOT_TRIGGERED',
+            reobserve_deadline_at: null,
+            attempts: 2,
+            last_observed_at: '2026-12-01T10:00:00Z',
+            created_at: '2026-12-01T09:50:00Z',
+            last_error: 'CHECK_NOT_TRIGGERED: 5 分钟内未产生任何 required check',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+        ],
+        decisions: [],
+      },
+      null,
+    )
+    expect(untriggeredVm.inspector.nextStep.inlineAction?.kind).toBe('reobserve_checks')
+    expect(untriggeredVm.inspector.nextStep.detail).toContain('CI 未触发：')
   })
 
   it('WorkflowView 按 workflowId 隔离重试反馈并在不可自动重试节点展示阻塞原因', async () => {

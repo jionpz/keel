@@ -29,7 +29,7 @@ import { asOwner, asOwnerTx, asRole, closePool } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { enqueueActionIntent } from './action-store.js'
-import { runCheckGatewayOnce } from './check-gateway.js'
+import { evaluateRequiredChecks, runCheckGatewayOnce } from './check-gateway.js'
 import { reconcileManagedPullRequest } from './check-reconcile.js'
 import { answerCheckReobservation, requestCheckReobservation } from './check-recovery.js'
 import {
@@ -695,4 +695,127 @@ describe('managed check recovery', () => {
       )
     },
   )
+
+  it('evaluateRequiredChecks 区分 missing 与 pending (#351)', () => {
+    expect(
+      evaluateRequiredChecks(
+        ['ci/build', 'ci/test'],
+        [
+          { checkName: 'ci/build', conclusion: 'missing' },
+          { checkName: 'ci/test', conclusion: 'missing' },
+        ],
+      ),
+    ).toEqual({
+      status: 'PENDING',
+      detail: 'required check 尚未上报：ci/build,ci/test',
+      allMissing: true,
+    })
+
+    expect(
+      evaluateRequiredChecks(
+        ['ci/build', 'ci/test'],
+        [
+          { checkName: 'ci/build', conclusion: 'missing' },
+          { checkName: 'ci/test', conclusion: 'pending' },
+        ],
+      ),
+    ).toEqual({
+      status: 'PENDING',
+      detail: 'required check 尚未上报：ci/build',
+      allMissing: false,
+    })
+
+    expect(
+      evaluateRequiredChecks(
+        ['ci/build', 'ci/test'],
+        [
+          { checkName: 'ci/build', conclusion: 'success' },
+          { checkName: 'ci/test', conclusion: 'pending' },
+        ],
+      ),
+    ).toEqual({
+      status: 'PENDING',
+      detail: 'required check 仍在运行：ci/test',
+      allMissing: false,
+    })
+  })
+
+  it('PR 合并冲突（dirty / mergeable=false）秒级失败为 PR_CONFLICT，不误判 unknown，不允许原地重观测 (#351)', async () => {
+    const seeded = await seedAction({ checkTimeoutMs: 30 * 60_000 })
+    seeded.checks.facts = []
+    seeded.checks.patch = {
+      headSha: seeded.head,
+      prMergeable: null,
+      prMergeableState: 'unknown',
+    }
+
+    // unknown 期间不得误判为 PR_CONFLICT
+    const first = requireCheckResult(
+      await runCheckGatewayOnce({ checks: seeded.checks, now: () => '2026-11-11T00:00:10.000Z' }),
+    )
+    expect(first.status).toBe('CHECKING')
+
+    // 下一轮确认 dirty：秒级失败为 PR_CONFLICT
+    seeded.checks.patch = {
+      headSha: seeded.head,
+      prMergeable: false,
+      prMergeableState: 'dirty',
+    }
+    const conflicted = requireCheckResult(
+      await runCheckGatewayOnce({ checks: seeded.checks, now: () => '2026-11-11T00:00:20.000Z' }),
+    )
+    expect(conflicted.status).toBe('FAILED')
+    expect(conflicted.error).toContain('PR_CONFLICT:')
+    expect(conflicted.error).toContain(seeded.head.slice(0, 7))
+
+    const evidence = await listCheckEvidence({ targetId: seeded.targetId })
+    expect(evidence[0]?.target.failure_kind).toBe('PR_CONFLICT')
+
+    const task = await getManagedTicket(seeded.taskId)
+    expect(task.ok && task.value.status).toBe('PR_CHECKS_FAILED')
+    expect(task.ok && task.value.last_error).toContain('PR_CONFLICT:')
+
+    // PR_CONFLICT 不能通过原地重观测解决，requestCheckReobservation 应拒绝
+    const reobserve = await requestCheckReobservation(seeded.targetId, '2026-11-11T00:00:30.000Z')
+    expect(reobserve.ok).toBe(false)
+  })
+
+  it('全部 check 持续 missing 超过 untriggeredTimeoutMs 时提前判定 CHECK_NOT_TRIGGERED 并支持重观测 (#351)', async () => {
+    const seeded = await seedAction({ checkTimeoutMs: 30 * 60_000 })
+    seeded.checks.facts = []
+    seeded.checks.patch = {
+      headSha: seeded.head,
+      prMergeable: true,
+      prMergeableState: 'clean',
+    }
+
+    // 首次（attempts=1）仍在等待
+    const first = requireCheckResult(
+      await runCheckGatewayOnce({
+        checks: seeded.checks,
+        untriggeredTimeoutMs: 5 * 60_000,
+        now: () => '2026-11-11T00:00:10.000Z',
+      }),
+    )
+    expect(first.status).toBe('CHECKING')
+
+    // 超过 5 分钟（attempts=2）：无需等满 30 分钟，直接判定 CHECK_NOT_TRIGGERED
+    const failed = requireCheckResult(
+      await runCheckGatewayOnce({
+        checks: seeded.checks,
+        untriggeredTimeoutMs: 5 * 60_000,
+        now: () => '2026-11-11T00:05:10.000Z',
+      }),
+    )
+    expect(failed.status).toBe('FAILED')
+    expect(failed.error).toContain('CHECK_NOT_TRIGGERED:')
+    expect(failed.error).toContain('mergeable_state=clean')
+
+    const evidence = await listCheckEvidence({ targetId: seeded.targetId })
+    expect(evidence[0]?.target.failure_kind).toBe('CHECK_NOT_TRIGGERED')
+
+    // CHECK_NOT_TRIGGERED 允许人工/重观测恢复
+    const reobserve = await requestCheckReobservation(seeded.targetId, '2026-11-11T00:05:20.000Z')
+    expect(reobserve.ok).toBe(true)
+  })
 })

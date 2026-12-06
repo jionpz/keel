@@ -30,12 +30,16 @@ export interface ManagedCheckGatewayDeps {
   readonly pullRequestStates?: PullRequestStateGateway
   readonly now?: () => string
   readonly pollIntervalMs?: number
+  readonly untriggeredTimeoutMs?: number
 }
 
 export interface RequiredCheckEvaluation {
   readonly status: 'READY' | 'PENDING' | 'FAILED'
   readonly detail: string | null
+  readonly allMissing?: boolean
 }
+
+const DEFAULT_UNTRIGGERED_CHECK_TIMEOUT_MS = 5 * 60_000
 
 function clock(deps: ManagedCheckGatewayDeps): string {
   return deps.now?.() ?? new Date().toISOString()
@@ -48,11 +52,22 @@ function pollInterval(deps: ManagedCheckGatewayDeps): number {
   return value
 }
 
+function untriggeredTimeout(deps: ManagedCheckGatewayDeps): number {
+  const value = deps.untriggeredTimeoutMs ?? DEFAULT_UNTRIGGERED_CHECK_TIMEOUT_MS
+  if (!Number.isSafeInteger(value) || value <= 0)
+    throw makeError('SCHEMA_VIOLATION', 'untriggeredTimeoutMs 必须是正整数')
+  return value
+}
+
+function isPullRequestConflicting(snapshot: RequiredCheckSnapshot): boolean {
+  return snapshot.prMergeableState?.toLowerCase() === 'dirty' || snapshot.prMergeable === false
+}
+
 export function evaluateRequiredChecks(
   requiredChecks: readonly string[],
   observations: readonly Pick<ManagedCheckObservationDraft, 'checkName' | 'conclusion'>[],
 ): RequiredCheckEvaluation {
-  if (requiredChecks.length === 0) return { status: 'READY', detail: null }
+  if (requiredChecks.length === 0) return { status: 'READY', detail: null, allMissing: false }
   const failures: string[] = []
   const pending: string[] = []
   const missing: string[] = []
@@ -70,22 +85,31 @@ export function evaluateRequiredChecks(
       )
     ) {
       failures.push(`${name}=${nonSuccess.map((observation) => observation.conclusion).join(',')}`)
-    } else if (
-      nonSuccess.some(
-        (observation) =>
-          observation.conclusion === 'pending' || observation.conclusion === 'missing',
-      )
-    ) {
+    } else if (nonSuccess.some((observation) => observation.conclusion === 'pending')) {
       pending.push(name)
+    } else if (nonSuccess.some((observation) => observation.conclusion === 'missing')) {
+      missing.push(name)
     }
   }
   if (failures.length > 0)
-    return { status: 'FAILED', detail: `required check 未成功：${failures.join('; ')}` }
+    return {
+      status: 'FAILED',
+      detail: `required check 未成功：${failures.join('; ')}`,
+      allMissing: false,
+    }
   if (missing.length > 0)
-    return { status: 'PENDING', detail: `required check 尚未上报：${missing.join(',')}` }
+    return {
+      status: 'PENDING',
+      detail: `required check 尚未上报：${missing.join(',')}`,
+      allMissing: missing.length === requiredChecks.length && pending.length === 0,
+    }
   if (pending.length > 0)
-    return { status: 'PENDING', detail: `required check 仍在运行：${pending.join(',')}` }
-  return { status: 'READY', detail: null }
+    return {
+      status: 'PENDING',
+      detail: `required check 仍在运行：${pending.join(',')}`,
+      allMissing: false,
+    }
+  return { status: 'READY', detail: null, allMissing: false }
 }
 
 async function revalidateBinding(
@@ -306,6 +330,10 @@ function checkHandoff(
       pr_number: snapshot.prNumber,
       pr_url: snapshot.prUrl,
       pr_state: snapshot.prState,
+      ...(snapshot.prMergeable === undefined ? {} : { pr_mergeable: snapshot.prMergeable }),
+      ...(snapshot.prMergeableState === undefined
+        ? {}
+        : { pr_mergeable_state: snapshot.prMergeableState }),
       head_branch: snapshot.headBranch,
       base_branch: snapshot.baseBranch,
       head_sha: snapshot.headSha,
@@ -457,6 +485,20 @@ export async function runCheckGatewayOnce(
 
   const evaluation = evaluateRequiredChecks(claim.target.required_checks, drafts)
   const digest = evidenceDigest(claim.target, snapshot.value, drafts)
+  if (isPullRequestConflicting(snapshot.value)) {
+    const detail = `PR_CONFLICT: PR #${claim.target.pr_number}（${claim.target.pr_url}，head=${claim.target.head_sha.slice(0, 7)}）与基线 ${claim.target.base_branch} 存在合并冲突（mergeable_state=${snapshot.value.prMergeableState ?? 'dirty'}），CI 不会触发`
+    const handoff = checkHandoff(claim, snapshot.value, drafts, 'FAILED', digest, detail)
+    const failed = await finalizeCheckFailed(
+      claim,
+      drafts,
+      detail,
+      handoff,
+      checkedAt,
+      'PR_CONFLICT',
+    )
+    if (!failed.ok) return failed
+    return ok(result(claim, 'FAILED', { error: detail }))
+  }
   if (evaluation.status === 'FAILED') {
     const detail = evaluation.detail ?? 'required check 失败'
     const failedChecks = failedCheckSummaries(snapshot.value, claim.target.required_checks)
@@ -474,6 +516,33 @@ export async function runCheckGatewayOnce(
     return ok(result(claim, 'FAILED', { error: detail }))
   }
   if (evaluation.status === 'PENDING') {
+    const totalWindowMs = Date.parse(claim.target.deadline_at) - Date.parse(claim.target.created_at)
+    const windowStartMs =
+      claim.target.reobserve_deadline_at === null
+        ? Date.parse(claim.target.created_at)
+        : Date.parse(claim.target.reobserve_deadline_at) - totalWindowMs
+    const untriggeredLimit = untriggeredTimeout(deps)
+    if (
+      evaluation.allMissing === true &&
+      snapshot.value.prMergeableState?.toLowerCase() !== 'unknown' &&
+      claim.target.attempts >= 2 &&
+      untriggeredLimit < totalWindowMs &&
+      Date.parse(checkedAt) - windowStartMs >= untriggeredLimit
+    ) {
+      const minutes = Math.round(untriggeredLimit / 60_000) || 1
+      const detail = `CHECK_NOT_TRIGGERED: PR #${claim.target.pr_number}（${claim.target.pr_url}，head=${claim.target.head_sha.slice(0, 7)}，mergeable_state=${snapshot.value.prMergeableState ?? 'unknown'}）在 ${minutes} 分钟内未产生任何 required check 运行记录（${claim.target.required_checks.join(',')}）`
+      const handoff = checkHandoff(claim, snapshot.value, drafts, 'FAILED', digest, detail)
+      const failed = await finalizeCheckFailed(
+        claim,
+        drafts,
+        detail,
+        handoff,
+        checkedAt,
+        'CHECK_NOT_TRIGGERED',
+      )
+      if (!failed.ok) return failed
+      return ok(result(claim, 'FAILED', { error: detail }))
+    }
     const next = new Date(
       Math.min(Date.parse(checkedAt) + pollInterval(deps), deadline),
     ).toISOString()
