@@ -26,6 +26,7 @@ import {
   recordDelegationPolicy,
   recordProjectDecision,
 } from './decision-store.js'
+import { computeInfraBackoffSeconds, parseQuotaResetDelaySeconds } from './infra-backoff.js'
 import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import { stageGateDigest, validateTicketPackage } from './ticket-protocol.js'
 import {
@@ -5277,5 +5278,204 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     const res = await tickManagedTicket(worker, taskId, { heartbeatIntervalMs: 25 })
     expect(res).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
     expect(remainingAfterRenew).toBeGreaterThan(600)
+  })
+
+  it('verify 首次失败后 execute 附带全绿定向复现检查报告环境抖动时免 WAITING_HUMAN 自动放行重验；二次同提交失败不循环', async () => {
+    const { taskId, root } = await seed()
+    const happy = happyWorker(root)
+    expect(await tickManagedTicket(happy, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    const committed = await head(root)
+
+    // Tick 2: verify 首次偶发失败（exit_code=1），自动打回 execute REWORK
+    const flakyVerifyWorker: ManagedTicketWorker = {
+      ...happy,
+      run: async (input) => {
+        if (input.stage === 'verify') {
+          return {
+            ok: true,
+            value: {
+              usage: ZERO_USAGE,
+              output: success('verify', {
+                worktree_head: committed,
+                checks: [
+                  {
+                    command: 'pnpm run check:isolated',
+                    exit_code: 1,
+                    passed: false,
+                    output_digest: '0'.repeat(64),
+                    output_excerpt: 'unrelated transient failure',
+                  },
+                ],
+              }),
+            },
+          }
+        }
+        return happy.run(input)
+      },
+    }
+    expect(await tickManagedTicket(flakyVerifyWorker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify' },
+    })
+
+    // Tick 3: execute 返回 blocked(kind=recovery, environment=test, reversible) 且附带通过的复现检查 → 免 WAITING_HUMAN 直接回 verify
+    const proveFlakeExecuteWorker: ManagedTicketWorker = {
+      ...happy,
+      run: async (input) => {
+        if (input.stage === 'execute') {
+          return {
+            ok: true,
+            value: {
+              usage: ZERO_USAGE,
+              output: success('execute', {
+                status: 'blocked',
+                checks: [
+                  {
+                    command: 'pnpm vitest run unrelated.test.ts',
+                    exit_code: 0,
+                    passed: true,
+                    output_digest: '1'.repeat(64),
+                    output_excerpt: '70 passed',
+                  },
+                ],
+                decision: {
+                  decision_key: 'verify-flake-test',
+                  kind: 'recovery',
+                  question: '无关测试在同提交单独重跑已全绿通过，是否免改代码直接重新完整 verify？',
+                  options: ['同一提交重新 verify', '停止并等待人工处理'],
+                  action_category: 'recovery',
+                  impact: {
+                    environment: 'test',
+                    reversibility: 'reversible',
+                    affected_resources: ['isolated verification run'],
+                  },
+                },
+              }),
+            },
+          }
+        }
+        return happy.run(input)
+      },
+    }
+    const reconfirmed = await tickManagedTicket(proveFlakeExecuteWorker, taskId)
+    expect(reconfirmed).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+
+    const afterReconfirm = await getManagedTicket(taskId)
+    expect(afterReconfirm.ok).toBe(true)
+    if (!afterReconfirm.ok) return
+    expect(afterReconfirm.value.current_stage).toBe('verify')
+    expect(afterReconfirm.value.pending_decision_id).toBeNull()
+
+    // Tick 4: 同一提交第二次 verify 仍失败 → 收敛暂停，不无限循环自动放行
+    expect(await tickManagedTicket(flakyVerifyWorker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', stage: 'verify' },
+    })
+  })
+
+  it('RUN_TIMEOUT / owner lease expired 后中途穿插 HARNESS_UNAVAILABLE 时仍保留原工作区 WIP 恢复点', async () => {
+    const { repoId, root, taskId } = await seed()
+    await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#901', ['feature.txt'])
+
+    const timeoutWorker: ManagedTicketWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async () => {
+        await writeFile(join(root, 'feature.txt'), 'wip after timeout\n')
+        return { ok: false, error: makeError('RUN_TIMEOUT', 'timed out'), usage: ZERO_USAGE }
+      },
+    }
+    expect(await tickManagedTicket(timeoutWorker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+
+    // 中途遇到一次 429 HARNESS_UNAVAILABLE（未动工作区），再恢复推进不得误判 WORKSPACE_ERROR
+    const infraWorker: ManagedTicketWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async () => ({
+        ok: false,
+        error: makeError('HARNESS_UNAVAILABLE', 'rate limited'),
+        usage: ZERO_USAGE,
+      }),
+    }
+    expect(await tickManagedTicket(infraWorker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET handoff = COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' WHERE id=$1`,
+        [taskId],
+      ),
+    )
+
+    let sawTimeoutRecovery = false
+    const finishWorker = workerWith(async (input) => {
+      sawTimeoutRecovery = input.context.sections.some(
+        (section) => section.id === 'timeout_recovery',
+      )
+      const commit = await commitFile(root, 'feature.txt', 'wip finished\n')
+      return success('execute', { commit, worktree_head: commit })
+    })
+    expect(await tickManagedTicket(finishWorker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(sawTimeoutRecovery).toBe(true)
+    const done = await getManagedTicket(taskId)
+    expect(done.ok && done.value.current_stage).toBe('verify')
+  })
+
+  it('HARNESS_UNAVAILABLE 详情包含重置时间时退避 wait 跨越解锁时刻且 REWORK_LIMIT 恢复退还 1 轮返工额度', async () => {
+    const nowMs = Date.parse('2026-12-06T03:20:00.000Z') // 11:20:00 UTC+8
+    const parsedDelay = parseQuotaResetDelaySeconds(
+      'API Error: not asked again before 11:29 UTC+8 | reset at 2026-12-06 19:49:06 UTC+8',
+      nowMs,
+    )
+    expect(parsedDelay).toBe(545) // 9 minutes (540s) + 5s buffer
+    // 第 4 次连续 429 若有明确解锁时刻，仍等待解锁而非提前 PAUSED；无解锁时刻则按阶梯 PAUSED
+    expect(computeInfraBackoffSeconds(4, 'not asked again before 11:29 UTC+8', nowMs)).toBe(545)
+    expect(computeInfraBackoffSeconds(4, 'generic rate limit', nowMs)).toBeUndefined()
+
+    const { taskId } = await seed()
+    const resetAtIso = new Date(Date.now() + 600_000).toISOString()
+    const failWithResetWorker: ManagedTicketWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async () => ({
+        ok: false,
+        error: makeError('HARNESS_UNAVAILABLE', `reset at ${resetAtIso}`),
+        usage: ZERO_USAGE,
+      }),
+    }
+    expect(await tickManagedTicket(failWithResetWorker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    const backedOffTask = await getManagedTicket(taskId)
+    expect(backedOffTask.ok).toBe(true)
+    if (backedOffTask.ok) {
+      const retryAfter = (
+        backedOffTask.value.handoff as { infra_backoff?: { retry_after?: string } }
+      )?.infra_backoff?.retry_after
+      expect(Date.parse(retryAfter ?? '')).toBeGreaterThan(Date.now() + 500_000)
+    }
+
+    // 模拟已达 REWORK_LIMIT 并暂停 → ticket-resume 后自动退还 1 轮返工额度
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED',rework_count=3,last_error='REWORK_LIMIT: 返工次数已达上限（3/3）',lease_token=NULL,lease_until=NULL WHERE id=$1`,
+        [taskId],
+      ),
+    )
+    const resumed = await resumeManagedTicket(taskId, new Date().toISOString())
+    expect(resumed).toMatchObject({ ok: true, value: { status: 'READY' } })
+    const task = await getManagedTicket(taskId)
+    expect(task.ok && task.value.rework_count).toBe(2)
   })
 })
