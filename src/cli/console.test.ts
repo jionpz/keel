@@ -179,18 +179,40 @@ function fakeQuery(rows: {
 }
 
 describe('keel console 鉴权与 SPA 静态托管', () => {
-  it('未登录访问页面和静态资源 302 到 /login', async () => {
-    await withServer(
-      fakeQuery({}),
-      async (base, _api, fetch) => {
-        for (const p of ['/', '/assets/index.js']) {
-          const res = await fetch(`${base}${p}`, { redirect: 'manual' })
-          expect(res.status).toBe(302)
-          expect(res.headers.get('location')).toBe('/login')
-        }
-      },
-      { anonymous: true },
-    )
+  it('未登录访问根路径 302 到 /login；静态资源 /assets/* 放行以渲染 SPA 登录页', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keel-web-anon-'))
+    try {
+      mkdirSync(join(dir, 'assets'), { recursive: true })
+      writeFileSync(
+        join(dir, 'index.html'),
+        `<!doctype html><html><head><meta name="keel-console-token" content="${CONSOLE_TOKEN_PLACEHOLDER}" /></head><body><div id="root"></div></body></html>`,
+      )
+      writeFileSync(join(dir, 'assets', 'app.js'), 'console.log("login-spa");')
+      writeFileSync(join(dir, 'secret.txt'), 'secret')
+
+      await withServer(
+        { query: fakeQuery({}), webDir: dir, token: TOKEN },
+        async (base, _api, fetch) => {
+          const home = await fetch(`${base}/`, { redirect: 'manual' })
+          expect(home.status).toBe(302)
+          expect(home.headers.get('location')).toBe('/login')
+
+          const asset = await fetch(`${base}/assets/app.js`)
+          expect(asset.status).toBe(200)
+          expect(await asset.text()).toBe('console.log("login-spa");')
+
+          const missing = await fetch(`${base}/assets/missing.js`)
+          expect(missing.status).toBe(404)
+
+          const traversal = await fetch(`${base}/assets/../secret.txt`, { redirect: 'manual' })
+          expect(traversal.status).toBe(302)
+          expect(traversal.headers.get('location')).toBe('/login')
+        },
+        { anonymous: true },
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('未登录访问 API 401，不泄漏事实', async () => {
@@ -215,22 +237,30 @@ describe('keel console 鉴权与 SPA 静态托管', () => {
     )
   })
 
-  it('登录页可访问，注入本机令牌且使用翡翠绿主题色', async () => {
-    await withServer(
-      fakeQuery({}),
-      async (base, _api, fetch) => {
-        const res = await fetch(`${base}/login`)
-        expect(res.status).toBe(200)
-        expect(res.headers.get('content-type')).toContain('text/html')
-        const html = await res.text()
-        expect(html).toContain('login-form')
-        expect(html).toContain('访问口令')
-        expect(html).toContain('#0d8a65')
-        expect(html).toContain(`name="keel-console-token" content="${TOKEN}"`)
-        expect(html).not.toContain(CONSOLE_TOKEN_PLACEHOLDER)
-      },
-      { anonymous: true },
-    )
+  it('登录页由 SPA /login 承载，注入本机令牌并放行静态资源', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keel-login-spa-'))
+    try {
+      mkdirSync(join(dir, 'assets'), { recursive: true })
+      writeFileSync(
+        join(dir, 'index.html'),
+        `<!doctype html><html><head><meta name="keel-console-token" content="${CONSOLE_TOKEN_PLACEHOLDER}" /></head><body><div id="root"></div></body></html>`,
+      )
+      await withServer(
+        { query: fakeQuery({}), webDir: dir, token: TOKEN },
+        async (base, _api, fetch) => {
+          const res = await fetch(`${base}/login`)
+          expect(res.status).toBe(200)
+          expect(res.headers.get('content-type')).toContain('text/html')
+          const html = await res.text()
+          expect(html).toContain('<div id="root"></div>')
+          expect(html).toContain(`name="keel-console-token" content="${TOKEN}"`)
+          expect(html).not.toContain(CONSOLE_TOKEN_PLACEHOLDER)
+        },
+        { anonymous: true },
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('已登录访问 /login 直接回控制台', async () => {
@@ -466,6 +496,7 @@ describe('keel console 读写 API', () => {
         events: Row[]
         decisions: Row[]
         checkTargets: Row[]
+        view_model: { title?: string; steps?: unknown[] }
       }
       expect(body.projection).toBe('jstack-managed-v1')
       expect(body.ticket.ticket_title).toBe('验证恢复')
@@ -475,6 +506,7 @@ describe('keel console 读写 API', () => {
       expect(body.events).toHaveLength(1)
       expect(body.decisions).toHaveLength(1)
       expect(body.checkTargets[0]?.pr_number).toBe(173)
+      expect(body.view_model.steps).toHaveLength(5)
 
       expect((await api('/api/tickets/not-a-uuid')).status).toBe(404)
     })
@@ -623,11 +655,16 @@ describe('keel console 读写 API', () => {
         projection: string
         workflows: unknown[]
         repos: unknown[]
+        work_items: unknown[]
       }
       expect(workflowsBody.projection).toBe('jstack-managed-v1')
       expect(workflowsBody.workflows).toHaveLength(1)
       expect(workflowsBody.repos).toHaveLength(1)
-      expect((await api(`/api/workflows/${TASK_ID}`)).status).toBe(200)
+      expect(workflowsBody.work_items).toHaveLength(1)
+      const wfDetailRes = await api(`/api/workflows/${TASK_ID}`)
+      expect(wfDetailRes.status).toBe(200)
+      const wfDetail = (await wfDetailRes.json()) as { view_model?: { steps?: unknown[] } }
+      expect(wfDetail.view_model?.steps).toHaveLength(5)
       expect((await api('/api/stats')).status).toBe(200)
       expect((await api('/api/tasks')).status).toBe(404)
       expect((await api(`/api/tasks/${TASK_ID}`)).status).toBe(404)

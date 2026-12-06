@@ -5,7 +5,7 @@ Keel 控制台是 React + TypeScript + Ant Design + Vite SPA，源码位于 `web
 ## 唯一现行控制台规范
 
 - [Console Guidelines](./console-guidelines.md)：页面、数据投影、认证、人工操作、可观察性与真实测试门槛。
-- 事实源：`src/cli/console.ts`、`src/cli/console-page.ts`、`src/cli/console-login-page.ts`、`web/src/` 和 `web/src/console-ui.test.tsx`。
+- 事实源：`src/cli/console.ts`、`src/cli/console-page.ts`、`src/cli/console-projection.ts`、`src/cli/console-projection-timeline.ts`、`src/cli/console-projection-types.ts`、`web/src/`、`src/cli/console-projection.test.ts` 和 `web/src/console-ui.test.tsx`。
 - 为什么采用单一 WorkItem 投影： [ADR-0013](../../adr/0013-console-work-item-projection.md)。
 - 为什么采用 React SPA： [ADR-0015](../../adr/0015-console-react-spa.md)。
 

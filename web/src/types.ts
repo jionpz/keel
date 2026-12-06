@@ -1,5 +1,7 @@
 export type ViewMode = 'workspace' | 'overview' | 'workflow'
 
+import type { WorkspaceDetailModel } from './utils/detailViewModel.js'
+
 export type WorkItemType = 'ticket' | 'workflow'
 
 export type WorkItemKind = 'stage' | 'gate' | 'done' | 'bad'
@@ -345,6 +347,7 @@ export interface TicketDetailResponse {
   readonly actions: readonly TicketActionRecord[]
   readonly checkTargets: readonly CheckTargetRecord[]
   readonly evidence: readonly Record<string, unknown>[]
+  readonly view_model?: WorkspaceDetailModel
 }
 
 export interface WorkflowDetailResponse {
@@ -358,6 +361,7 @@ export interface WorkflowDetailResponse {
   } | null
   readonly nodes: readonly WorkflowNodeSummary[]
   readonly evidence: readonly Record<string, unknown>[]
+  readonly view_model?: WorkspaceDetailModel
 }
 
 export interface StatsResponse {
