@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { makeError, ok } from '../contracts/errors.js'
+import { ok } from '../contracts/errors.js'
 import type { GitPushGateway } from '../contracts/git-push.js'
 import type { ManagedTicketDecisionRunner } from '../contracts/managed.js'
 import { ZERO_USAGE } from '../contracts/types.js'
@@ -892,11 +892,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
       acquireLock: makeFakeLockAcquire(),
       signals,
       worker,
-      infer: async () => ({
-        ok: false as const,
-        error: makeError('NOT_FOUND', 'unused in ticket e2e'),
-        usage: ZERO_USAGE,
-      }),
       push: pushGateway,
       provider,
     })
@@ -999,11 +994,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
       acquireLock: makeFakeLockAcquire(),
       signals,
       worker,
-      infer: async () => ({
-        ok: false as const,
-        error: makeError('NOT_FOUND', 'unused'),
-        usage: ZERO_USAGE,
-      }),
       push: pushGateway,
       provider,
     })
@@ -1171,11 +1161,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
       acquireLock: makeFakeLockAcquire(),
       signals,
       worker,
-      infer: async () => ({
-        ok: false as const,
-        error: makeError('NOT_FOUND', 'unused'),
-        usage: ZERO_USAGE,
-      }),
       push: pushGateway,
       provider,
     })
@@ -1257,11 +1242,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
       acquireLock: makeFakeLockAcquire(),
       signals: signalsPhase1,
       worker,
-      infer: async () => ({
-        ok: false as const,
-        error: makeError('NOT_FOUND', 'unused'),
-        usage: ZERO_USAGE,
-      }),
       push: pushGateway,
       provider,
     })
@@ -1316,11 +1296,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
       acquireLock: makeFakeLockAcquire(),
       signals: signalsPhase2,
       worker,
-      infer: async () => ({
-        ok: false as const,
-        error: makeError('NOT_FOUND', 'unused'),
-        usage: ZERO_USAGE,
-      }),
       push: pushGateway,
       provider,
     })

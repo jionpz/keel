@@ -6,8 +6,11 @@ import type {
   TianwenProposal,
 } from '../../generated/managed.js'
 import { acceptDecision, type DecisionAcceptanceInput } from './decision-acceptor.js'
-import { decisionRequestDigest, validateTianwenProposal } from './decision-protocol.js'
-import { validateTianwenDecision } from './protocol.js'
+import {
+  decisionRequestDigest,
+  validateTianwenDecision,
+  validateTianwenProposal,
+} from './decision-protocol.js'
 
 const NOW = '2026-11-11T00:00:00.000Z'
 const PAST = '2026-11-01T00:00:00.000Z'
@@ -29,11 +32,9 @@ function request(over: Partial<DecisionRequest> = {}): DecisionRequest {
     schema_version: '1.0',
     id: REQUEST_ID,
     revision: 1,
-    idempotency_key: 'managed-question:test',
+    idempotency_key: 'managed-decision:test',
     project_id: PROJECT_A,
     repo_id: PROJECT_A,
-    managed_task_id: '66666666-6666-4666-8666-666666666666',
-    managed_question_id: '77777777-7777-4777-8777-777777777777',
     decision_key: 'report.language',
     kind: 'preference',
     question: '报告使用哪种语言？',

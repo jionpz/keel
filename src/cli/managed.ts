@@ -1,4 +1,4 @@
-/** managed 调查、ticket、workflow、决策与动作网关的 CLI 接线。 */
+/** managed ticket、workflow、决策与动作网关的 CLI 接线。 */
 
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
@@ -40,12 +40,6 @@ import {
 } from '../control/managed/pr-decision-control.js'
 import { promoteHumanAnswerToProjectRule } from '../control/managed/project-decision-query.js'
 import {
-  createManagedInvestigation,
-  listManagedQuestions,
-  tickManaged,
-} from '../control/managed/runtime.js'
-import { answerManagedQuestion, getManagedTask } from '../control/managed/store.js'
-import {
   cancelManagedTicket,
   pauseManagedTicket,
   resumeManagedTicket,
@@ -72,7 +66,6 @@ import { requireClaudeReady } from '../execution/adapters/claude-code.js'
 import { requireCodexBinary } from '../execution/adapters/codex.js'
 import { requirePiBinary } from '../execution/adapters/pi.js'
 import {
-  createIsolatedManagedInference,
   createIsolatedTicketWorker,
   stageTimeoutsFor,
 } from '../execution/isolated-ticket-worker.js'
@@ -91,12 +84,7 @@ import type { DelegationPolicyVersion } from '../generated/managed.js'
 import { createStopToken, interruptibleSleep } from '../ingress/poller.js'
 import { MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
-import {
-  createHarnessAdapter,
-  type HarnessId,
-  resolveHarness,
-  resolveOptionalModel,
-} from './harness-options.js'
+import { createHarnessAdapter, type HarnessId, resolveOptionalModel } from './harness-options.js'
 import { loadManagedHarnessRouting, type ManagedHarnessRouting } from './managed-harness-routing.js'
 import {
   findManagedIssueWorkflowStatus,
@@ -193,12 +181,7 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
   try {
     const [command, ...rest] = argv
     if (command === '--help' || command === '-h' || command === undefined) {
-      console.log(`JT-02 jstack managed 只读调查
-investigate --repo UUID --question TEXT --package FILE
-status TASK_UUID
-questions [--task TASK_UUID]
-answer QUESTION_UUID --text TEXT（必须精确匹配请求选项）
-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi|codex] [--model ID]
+      console.log(`keel managed — jstack managed 控制面与执行工单 CLI
 ticket-create --repo UUID --package FILE --worktree PATH [--baseline SHA]
 ticket-status TASK_UUID
 ticket-stages TASK_UUID
@@ -232,7 +215,6 @@ action-checks [--task TASK_UUID] [--id TARGET_UUID]
 action-check-reconcile TARGET_UUID
 action-check-reobserve TARGET_UUID [--request UUID --revision N --option OPTION]
 rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--statement TEXT] [--valid-from TIME] [--valid-until TIME] [--supersedes UUID]
-调查模式的天问只在 E3 明确决定或 E1 可逆默认范围内自动答复。
 policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有调用路径。
 KEEL_MANAGED_HARNESS_ROUTING_FILE 可指定阶段 Harness；--harness 显式覆盖。
 workflow 模式由 jstack 规划 XS/S/M/L/XL 依赖图，每个节点仍按固定包完成
@@ -241,44 +223,6 @@ execute→verify→review→land；阶段执行器不 push，
       return
     }
     switch (command) {
-      case 'investigate': {
-        const flags = parseFlags(rest, ['repo', 'question', 'package'])
-        const repoId = uuid(required(flags, 'repo'), '--repo')
-        const question = required(flags, 'question')
-        const packagePath = required(flags, 'package')
-        const result = await createManagedInvestigation(repoId, question, packagePath)
-        if (!result.ok) throw new Error(result.error.detail)
-        console.log(result.value)
-        return
-      }
-      case 'status': {
-        if (rest.length !== 1) throw new Error('用法：managed status <task UUID>')
-        const task = await getManagedTask(uuid(rest[0] ?? '', 'task ID'))
-        if (task === null) throw new Error('找不到 managed task')
-        printJson(task)
-        return
-      }
-      case 'questions': {
-        const flags = parseFlags(rest, ['task'])
-        const taskId = optional(flags, 'task')
-        printJson(
-          await listManagedQuestions(taskId === undefined ? undefined : uuid(taskId, '--task')),
-        )
-        return
-      }
-      case 'answer': {
-        if (rest[0]?.startsWith('--'))
-          throw new Error('用法：managed answer <question UUID> --text <text>')
-        const questionId = uuid(rest[0] ?? '', 'question ID')
-        const flags = parseFlags(rest.slice(1), ['text'])
-        const result = await answerManagedQuestion(questionId, required(flags, 'text'))
-        if (!result.ok) throw new Error(result.error.detail)
-        console.log(result.value)
-        return
-      }
-      case 'worker':
-        await runWorker(rest)
-        return
       case 'ticket-create': {
         const flags = parseFlags(rest, ['repo', 'package', 'worktree', 'baseline'])
         const repoId = uuid(required(flags, 'repo'), '--repo')
@@ -815,80 +759,11 @@ execute→verify→review→land；阶段执行器不 push，
       }
       default:
         throw new Error(
-          '用法：managed investigate|status|questions|answer|worker|ticket-create|ticket-status|ticket-stages|ticket-tick|ticket-worker|ticket-answer|ticket-override|ticket-pr-decide|token-create|token-list|token-revoke|workflow-create|workflow-plan|workflow-status|workflow-list|workflow-retry|workflow-tick|workflow-worker|issue-redrive|action-list|action-gateway|action-reconcile|action-retry|action-check-gateway|action-checks|action-check-reconcile|action-check-reobserve|memory-status|memory-summary|memory-publish|memory-reject|memory-rollback|memory-retrieve|memory-promote',
+          '用法：managed ticket-create|ticket-status|ticket-stages|ticket-tick|ticket-worker|ticket-answer|ticket-override|ticket-pr-decide|ticket-pause|ticket-cancel|ticket-resume|ticket-tianwen|policy-list|policy-publish|policy-revoke|token-create|token-list|token-revoke|workflow-create|workflow-plan|workflow-status|workflow-list|workflow-retry|workflow-cancel|workflow-tick|workflow-worker|issue-redrive|action-list|action-gateway|action-reconcile|action-retry|action-check-gateway|action-checks|action-check-reconcile|action-check-reobserve|rule-promote',
         )
     }
   } catch (error) {
     reportFailure(error)
-  }
-}
-
-async function runWorker(argv: readonly string[]): Promise<void> {
-  const flags = parseFlags(argv, ['once', 'interval', 'task', 'harness', 'model'], ['once'])
-  const once = flags.has('once')
-  const intervalRaw = optional(flags, 'interval')
-  const intervalMs = intervalRaw === undefined ? 1000 : positiveInteger(intervalRaw, '--interval')
-  const taskRaw = optional(flags, 'task')
-  const taskId = taskRaw === undefined ? undefined : uuid(taskRaw, '--task')
-  const harnessRaw = optional(flags, 'harness')
-  const modelRaw = optional(flags, 'model')
-
-  const harness = resolveHarness(harnessRaw, process.env.KEEL_HARNESS)
-  if (!harness.ok) throw new Error(harness.error.detail)
-  const model = resolveOptionalModel(modelRaw, process.env.KEEL_MODEL)
-  if (!model.ok) throw new Error(model.error.detail)
-  const routing = loadModelRoutingSettings(process.env)
-  if (!routing.ok) throw new Error(routing.error.detail)
-  const preflight = preflightModelRouting({
-    harness: harness.value,
-    routing: routing.value,
-    ...(model.value === undefined ? {} : { override: model.value }),
-  })
-  if (!preflight.ok) throw new Error(preflight.error.detail)
-
-  // 启动预检在 tick/认领之前完成；探测输出丢弃，凭据不读取或打印。
-  if (harness.value === 'claude') {
-    const ready = requireClaudeReady()
-    if (!ready.ok) throw new Error(ready.error.detail)
-  } else if (harness.value === 'pi') {
-    const ready = requirePiBinary()
-    if (!ready.ok) throw new Error(ready.error.detail)
-  } else if (harness.value === 'codex') {
-    const ready = requireCodexBinary()
-    if (!ready.ok) throw new Error(ready.error.detail)
-  } else {
-    try {
-      execFileSync('omp', ['--version'], { stdio: 'ignore' })
-    } catch {
-      throw new Error('找不到可用的 omp CLI；worker 未认领任务')
-    }
-  }
-
-  const infer = createIsolatedManagedInference(harness.value, {
-    ...(model.value === undefined ? {} : { model: model.value }),
-    routing: routing.value,
-  })
-  if (once) {
-    const result = await tickManaged(infer, taskId)
-    if (!result.ok) throw new Error(result.error.detail)
-    printJson(result.value)
-    return
-  }
-
-  const stop = createStopToken()
-  const onSignal = (): void => stop.request()
-  process.on('SIGINT', onSignal)
-  process.on('SIGTERM', onSignal)
-  try {
-    while (!stop.requested) {
-      const result = await tickManaged(infer, taskId)
-      if (!result.ok) throw new Error(result.error.detail)
-      if (result.value !== null) printJson(result.value)
-      else await interruptibleSleep(intervalMs, stop)
-    }
-  } finally {
-    process.off('SIGINT', onSignal)
-    process.off('SIGTERM', onSignal)
   }
 }
 

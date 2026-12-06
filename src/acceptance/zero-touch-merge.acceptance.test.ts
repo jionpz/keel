@@ -25,7 +25,6 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { serveMain } from '../cli/service.js'
-import { makeError } from '../contracts/errors.js'
 import { ZERO_USAGE } from '../contracts/types.js'
 import { recordDelegationPolicy } from '../control/managed/decision-store.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
@@ -592,11 +591,6 @@ describe('Zero-Touch Merge + 红线降级真实 GitHub 验收', () => {
           acquireLock: makeFakeLockAcquire(),
           signals,
           worker,
-          infer: async () => ({
-            ok: false as const,
-            error: makeError('NOT_FOUND', 'unused in scripted acceptance worker'),
-            usage: ZERO_USAGE,
-          }),
           push: new GitCliPushGateway(),
           provider,
         },
@@ -825,11 +819,6 @@ describe('Zero-Touch Merge + 红线降级真实 GitHub 验收', () => {
           acquireLock: makeFakeLockAcquire(),
           signals,
           worker,
-          infer: async () => ({
-            ok: false as const,
-            error: makeError('NOT_FOUND', 'unused in scripted acceptance worker'),
-            usage: ZERO_USAGE,
-          }),
           push: new GitCliPushGateway(),
           provider,
         },

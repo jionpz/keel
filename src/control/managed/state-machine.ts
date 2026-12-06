@@ -10,7 +10,6 @@
 
 import type {
   ManagedActionOutboxStatus,
-  ManagedStatus,
   ManagedTicketStageName,
   ManagedTicketStatus,
   ManagedWorkflowNodeStatus,
@@ -109,16 +108,6 @@ export const MANAGED_ACTION_OUTBOX_STATUSES = [
 export const MANAGED_PERMIT_STATUSES = ['VALID', 'CONSUMED', 'REVOKED', 'EXPIRED'] as const
 
 export const MANAGED_CHECK_TARGET_STATUSES = ['PENDING', 'CHECKING', 'READY', 'FAILED'] as const
-
-export const MANAGED_INVESTIGATION_STATUSES = [
-  'READY',
-  'RUNNING',
-  'WAITING_TIANWEN',
-  'WAITING_HUMAN',
-  'DONE',
-  'FAILED',
-  'CANCELLED',
-] as const satisfies readonly ManagedStatus[]
 
 export interface ManagedWorkflowTransitionRule {
   readonly id: `MW-${string}`

@@ -1,7 +1,6 @@
 import { errorFrom, makeError, type ResultWithUsage } from '../contracts/errors.js'
 import type { HarnessAdapter, HarnessDescriptor } from '../contracts/harness-adapter.js'
 import type {
-  ManagedInference,
   ManagedTicketDecisionRunner,
   ManagedTicketStageRunner,
   ManagedWorkflowPlanRunner,
@@ -14,7 +13,6 @@ import { CodexAdapter } from './adapters/codex.js'
 import { OmpAdapter } from './adapters/omp.js'
 import { PiAdapter } from './adapters/pi.js'
 import { sanitizeHostExecutorEnv } from './host-env.js'
-import { managedInference } from './managed-inference.js'
 import {
   configuredStageTimeoutS,
   type ModelHarness,
@@ -136,36 +134,6 @@ export function createIsolatedTicketWorker(
     run,
     decide,
     plan,
-  }
-}
-
-/** managed 只读调查也走同一环境清理逻辑：剥离控制面凭据并保留用户配置。 */
-export interface ManagedInferenceSelection {
-  readonly model?: string
-  readonly routing: ModelRoutingSettings
-}
-
-export function createIsolatedManagedInference(
-  harness: ManagedHarness,
-  selection: ManagedInferenceSelection,
-): ManagedInference {
-  return async (input) => {
-    try {
-      const route = resolveModelRoute({
-        harness,
-        stage: input.phase === 'tianwen' ? 'tianwen' : 'managed_investigate',
-        role: input.phase === 'tianwen' ? 'Tianwen' : 'Investigator',
-        ...(selection.model === undefined ? {} : { override: selection.model }),
-        routing: selection.routing,
-      })
-      if (!route.ok) return { ok: false, error: route.error, usage: ZERO_USAGE }
-      const env = sanitizeHostExecutorEnv(process.env)
-      return await runWithModelFallbacks(harness, route.value, env, (adapter) =>
-        managedInference(adapter)(input),
-      )
-    } catch (error) {
-      return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
-    }
   }
 }
 

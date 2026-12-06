@@ -5,8 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { makeError, ok } from '../contracts/errors.js'
-import type { ManagedInference } from '../contracts/managed.js'
+import { ok } from '../contracts/errors.js'
 import { ZERO_USAGE } from '../contracts/types.js'
 import { recordDelegationPolicy } from '../control/managed/decision-store.js'
 import type { ManagedTicketWorker } from '../control/managed/ticket-runtime.js'
@@ -315,11 +314,6 @@ const dummyWorker = {
   run: async () => ({ ok: false, error: { kind: 'HARNESS_UNAVAILABLE', detail: 'fixture' } }),
 } as unknown as ManagedTicketWorker
 
-const unusedInfer = (async () => ({
-  ...makeError('HARNESS_UNAVAILABLE', 'unused in fixture'),
-  usage: ZERO_USAGE,
-})) as unknown as ManagedInference
-
 describe('serveMain', () => {
   const tempRoots: string[] = []
 
@@ -626,7 +620,6 @@ describe('serveMain', () => {
           acquireLock,
           signals,
           worker: workflowWorker,
-          infer: unusedInfer,
           provider: fakeGh.provider,
           pollerDeps: {
             tokenResolver: async () => 'ghs_test_token',
@@ -863,7 +856,6 @@ describe('serveMain', () => {
           acquireLock: async (role) => ({ role, release: async () => undefined }),
           signals,
           worker: dummyWorker,
-          infer: unusedInfer,
           provider: fakeGh.provider,
           pollerDeps: {
             tokenResolver: async () => 'ghs_test_token',
@@ -933,7 +925,6 @@ describe('serveMain', () => {
         acquireLock: async (role) => ({ role, release: async () => undefined }),
         signals,
         worker: dummyWorker,
-        infer: unusedInfer,
         components: [noopComponent],
         closePool: async () => undefined,
       })
@@ -981,7 +972,6 @@ describe('serveMain', () => {
           acquireLock: async (role) => ({ role, release: async () => undefined }),
           signals: new FakeSignals(),
           worker: dummyWorker,
-          infer: unusedInfer,
           closePool: async () => undefined,
         })
         expect(process.exitCode).toBe(1)
@@ -1038,7 +1028,6 @@ describe('serveMain', () => {
           acquireLock: async (role) => ({ role, release: async () => undefined }),
           signals,
           worker: dummyWorker,
-          infer: unusedInfer,
           closePool: async () => undefined,
         })
         await waitUntil(

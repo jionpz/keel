@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
-import type { ManagedInference } from '../../contracts/managed.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { createStopToken } from '../../ingress/poller.js'
 import type { ManagedActionGatewayDeps } from '../managed/action-gateway.js'
@@ -16,7 +15,6 @@ import { runService, type ServiceSignalSource } from './runtime.js'
 
 const ticks = vi.hoisted(() => ({
   decision: vi.fn<() => Promise<Result<unknown>>>(),
-  investigation: vi.fn<() => Promise<Result<unknown>>>(),
   ticket: vi.fn<() => Promise<Result<unknown>>>(),
   workflow: vi.fn<() => Promise<Result<unknown>>>(),
   reconcileActions: vi.fn<() => Promise<Result<readonly unknown[]>>>(),
@@ -24,7 +22,6 @@ const ticks = vi.hoisted(() => ({
   drainWriteback: vi.fn<() => Promise<number>>(),
 }))
 vi.mock('../managed/ticket-tianwen.js', () => ({ tickPendingTicketTianwen: ticks.decision }))
-vi.mock('../managed/runtime.js', () => ({ tickManaged: ticks.investigation }))
 vi.mock('../managed/ticket-runtime.js', () => ({ tickManagedTicket: ticks.ticket }))
 vi.mock('../managed/workflow-runtime.js', () => ({ tickManagedWorkflow: ticks.workflow }))
 vi.mock('../managed/action-gateway.js', () => ({
@@ -45,7 +42,6 @@ const worker = {
   run: unavailable,
   decide: unavailable,
 } as ManagedWorkflowWorker
-const infer = unavailable as ManagedInference
 const context = {
   stop: createStopToken(),
   now: () => '2026-12-04T10:00:00.000Z',
@@ -56,7 +52,6 @@ const context = {
 beforeEach(() => {
   for (const tick of Object.values(ticks)) tick.mockReset()
   ticks.decision.mockResolvedValue(ok(null))
-  ticks.investigation.mockResolvedValue(ok(null))
   ticks.ticket.mockResolvedValue(ok(null))
   ticks.workflow.mockResolvedValue(ok(null))
   ticks.reconcileActions.mockResolvedValue(ok([]))
@@ -69,7 +64,7 @@ describe('managed 调度', () => {
     ticks.decision.mockResolvedValue(err(makeError('CONFLICT', 'wrong decision identity')))
     ticks.ticket.mockResolvedValue(ok({ taskId: 't', stage: 'execute', status: 'READY' }))
     ticks.workflow.mockResolvedValue(ok({ workflowId: 'w', status: 'READY', action: 'sync' }))
-    const component = createManagedComponent({ worker, infer })
+    const component = createManagedComponent({ worker })
     const first = await component.tick?.(context)
     expect(first).toMatchObject({
       worked: true,
@@ -86,15 +81,14 @@ describe('managed 调度', () => {
     expect(await component.tick?.(context)).toMatchObject({ reasonCode: null })
   })
 
-  it('持续有决策工作也会轮到调查、ticket 和 workflow', async () => {
+  it('持续有决策工作也会轮到 ticket 和 workflow', async () => {
     ticks.decision.mockResolvedValue(ok({ taskId: 'd', requestId: 'r', status: 'READY' }))
-    ticks.investigation.mockResolvedValue(ok({ taskId: 'i', status: 'READY' }))
     ticks.ticket.mockResolvedValue(ok({ taskId: 't', stage: 'execute', status: 'READY' }))
     ticks.workflow.mockResolvedValue(ok({ workflowId: 'w', status: 'READY', action: 'sync' }))
-    const component = createManagedComponent({ worker, infer })
+    const component = createManagedComponent({ worker })
     const phases = []
-    for (let i = 0; i < 5; i++) phases.push((await component.tick?.(context))?.checkpoint?.phase)
-    expect(phases).toEqual(['decision', 'investigation', 'ticket', 'workflow', 'decision'])
+    for (let i = 0; i < 4; i++) phases.push((await component.tick?.(context))?.checkpoint?.phase)
+    expect(phases).toEqual(['decision', 'ticket', 'workflow', 'decision'])
   })
 })
 
@@ -151,7 +145,7 @@ describe('managed 解耦执行池', () => {
       }) as () => Promise<Result<unknown>>)
     })
 
-    const pool = createManagedPoolComponent({ worker, infer, ticketWorkers: 1, intervalMs: 10 })
+    const pool = createManagedPoolComponent({ worker, ticketWorkers: 1, intervalMs: 10 })
     const runPromise = pool.run?.({
       stop,
       now: () => '2026-12-04T10:00:00.000Z',
@@ -188,7 +182,7 @@ describe('managed 解耦执行池', () => {
       })
     })
 
-    const pool = createManagedPoolComponent({ worker, infer, ticketWorkers: 2, intervalMs: 10 })
+    const pool = createManagedPoolComponent({ worker, ticketWorkers: 2, intervalMs: 10 })
     const runPromise = pool.run?.({
       stop,
       now: () => '2026-12-04T10:00:00.000Z',
@@ -213,7 +207,7 @@ describe('managed 解耦执行池', () => {
       })
     })
 
-    const pool = createManagedPoolComponent({ worker, infer, ticketWorkers: 0, intervalMs: 10 })
+    const pool = createManagedPoolComponent({ worker, ticketWorkers: 0, intervalMs: 10 })
     const runPromise = pool.run?.({
       stop,
       now: () => '2026-12-04T10:00:00.000Z',
@@ -238,7 +232,7 @@ describe('managed 解耦执行池', () => {
       return ok(null)
     })
     await runService({
-      components: [createManagedPoolComponent({ worker, infer, ticketWorkers: 1, intervalMs: 2 })],
+      components: [createManagedPoolComponent({ worker, ticketWorkers: 1, intervalMs: 2 })],
       externalStop: idleStop,
       signals: noopSignals,
       heartbeatMs: 50,
@@ -292,9 +286,7 @@ describe('managed 解耦执行池', () => {
 
     try {
       await runService({
-        components: [
-          createManagedPoolComponent({ worker, infer, ticketWorkers: 1, intervalMs: 2 }),
-        ],
+        components: [createManagedPoolComponent({ worker, ticketWorkers: 1, intervalMs: 2 })],
         externalStop: stop,
         signals: noopSignals,
         heartbeatMs: 5_000,

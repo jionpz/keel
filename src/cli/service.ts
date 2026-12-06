@@ -1,7 +1,6 @@
 /** JT-06 统一服务入口与无副作用健康检查。 */
 
 import type { GitPushGateway } from '../contracts/git-push.js'
-import type { ManagedInference } from '../contracts/managed.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import {
   createChecksComponent,
@@ -19,7 +18,6 @@ import {
   type ServiceSignalSource,
   serviceReasonCode,
 } from '../control/service/runtime.js'
-import { createIsolatedManagedInference } from '../execution/isolated-ticket-worker.js'
 import {
   checkElevatedReviewProfiles,
   loadModelRoutingSettings,
@@ -136,7 +134,6 @@ export interface ServiceMainDeps {
   readonly now?: () => string
   readonly components?: readonly ServiceComponent[]
   readonly worker?: ManagedWorkflowWorker
-  readonly infer?: ManagedInference
   readonly push?: GitPushGateway
   readonly provider?: GitHubProvider
   readonly reviewRework?: ReviewReworkConfig
@@ -175,7 +172,6 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
 
 function buildDefaultComponents(options: {
   readonly worker: ManagedWorkflowWorker
-  readonly infer?: ManagedInference
   readonly push?: GitPushGateway
   readonly provider?: GitHubProvider
   readonly reviewRework?: ReviewReworkConfig
@@ -204,12 +200,6 @@ function buildDefaultComponents(options: {
     {
       ...createManagedPoolComponent({
         worker: workflowWorker,
-        infer:
-          options.infer ??
-          createIsolatedManagedInference(options.harness, {
-            ...(options.model === undefined ? {} : { model: options.model }),
-            routing: options.modelRouting,
-          }),
         ticketWorkers: options.ticketWorkers,
         intervalMs: options.intervals.managed,
       }),
@@ -397,7 +387,6 @@ export async function serveMain(
       if (!reviewRework.ok) throw new Error(reviewRework.error.detail)
       components = buildDefaultComponents({
         worker,
-        ...(deps.infer === undefined ? {} : { infer: deps.infer }),
         ...(deps.push === undefined ? {} : { push: deps.push }),
         ...(deps.provider === undefined ? {} : { provider: deps.provider }),
         reviewRework: reviewRework.value,
@@ -486,7 +475,7 @@ export async function serviceHealthMain(argv: readonly string[]): Promise<void> 
       console.log(
         `keel service: ${status.state} components=${status.components.length}/${status.components.length + status.missing_components.length} ` +
           `tickets=${status.pending.tickets} workflows=${status.pending.workflows} ` +
-          `questions=${status.pending.questions} outbox=${status.pending.outbox}`,
+          `decisions=${status.pending.decisions} outbox=${status.pending.outbox}`,
       )
     }
     if (!status.ok) process.exitCode = 1

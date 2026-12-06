@@ -1,4 +1,4 @@
-/** JT-01 managed CLI：参数拒绝与 worker 认领前置检查。 */
+/** managed CLI：参数拒绝与 worker / workflow 接线验证。 */
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -6,25 +6,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getManagedTask } from '../control/managed/store.js'
 import { asOwner, closePool } from '../fact/db.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../test-support/route-test-utils.js'
 import { createManagedTicketWorker, managedMain } from './managed.js'
 
 const run = promisify(execFile)
-
-const WORKFLOW = {
-  protocol_version: '1.0',
-  workflow_id: 'jstack',
-  mode: 'investigation',
-  source_commit: 'fixture',
-  stages: ['execute'],
-  instructions: {
-    route: '| Question | investigation | execute only |',
-    stages: '| execute |',
-    execute: '只读调查并引用事实。',
-  },
-}
 
 const ENV_KEYS = [
   'PATH',
@@ -79,71 +65,43 @@ async function expectRejected(argv: readonly string[], message?: string): Promis
   error.mockRestore()
 }
 
-async function seedReadyTask(): Promise<{ taskId: string; root: string; packagePath: string }> {
-  const base = await mkdtemp(join(tmpdir(), 'keel-managed-cli-'))
-  const root = join(base, 'repo')
-  await mkdir(root, { recursive: true })
-  await git(root, 'init', '-b', 'main')
-  await git(root, 'config', 'user.name', 'Keel Test')
-  await git(root, 'config', 'user.email', 'keel@example.test')
-  await git(root, 'config', 'commit.gpgsign', 'false')
-  await writeFile(join(root, 'README.md'), '项目事实：源码只读。', 'utf8')
-  await git(root, 'add', 'README.md')
-  await git(root, 'commit', '-m', 'init')
-  const packagePath = join(base, 'workflow.json')
-  await writeFile(packagePath, JSON.stringify(WORKFLOW), 'utf8')
-  const repoId = randomUUID()
-  await asOwner((c) =>
-    c.query(
-      `INSERT INTO repo(id,provider,remote_url,default_branch,local_path)
-       VALUES($1,'local',$2,'main',$3)`,
-      [repoId, `file://${root}`, root],
-    ),
-  )
-  const output = vi.spyOn(console, 'log').mockImplementation(() => undefined)
-  await managedMain([
-    'investigate',
-    '--repo',
-    repoId,
-    '--question',
-    '说明项目约束',
-    '--package',
-    packagePath,
-  ])
-  expect(process.exitCode).not.toBe(1)
-  const taskId = String(output.mock.calls[0]?.[0] ?? '')
-  output.mockRestore()
-  expect(taskId).toMatch(/^[0-9a-f-]{36}$/i)
-  return { taskId, root: base, packagePath }
-}
-
 describe('managed CLI · 参数拒绝', () => {
   it('拒绝未知子命令、未知/重复选项、空值、非法 UUID 和非法 interval', async () => {
     await expectRejected(['unknown'], '用法')
     await expectRejected(
-      ['investigate', '--repo', randomUUID(), '--question', 'q', '--package', 'x', '--extra', 'v'],
+      [
+        'ticket-create',
+        '--repo',
+        randomUUID(),
+        '--package',
+        'x',
+        '--worktree',
+        'w',
+        '--extra',
+        'v',
+      ],
       '未知选项',
     )
     await expectRejected(
       [
-        'investigate',
+        'ticket-create',
         '--repo',
         randomUUID(),
         '--repo',
         randomUUID(),
-        '--question',
-        'q',
         '--package',
         'x',
+        '--worktree',
+        'w',
       ],
       '重复',
     )
     await expectRejected(
-      ['investigate', '--repo', randomUUID(), '--question', '   ', '--package', 'x'],
+      ['ticket-create', '--repo', randomUUID(), '--package', '   ', '--worktree', 'w'],
       '不能为空',
     )
-    await expectRejected(['status', 'not-a-uuid'], 'UUID')
-    await expectRejected(['worker', '--interval', '0'], '正整数')
+    await expectRejected(['ticket-status', 'not-a-uuid'], 'UUID')
+    await expectRejected(['ticket-worker', '--interval', '0'], '正整数')
     await expectRejected(['rule-promote', '--key', 'report.language'], '用法')
   })
 })
@@ -380,55 +338,6 @@ describe('managed CLI · workflow 接线', () => {
       await expectRejected(['ticket-resume', randomUUID(), '--expand-scope'], '缺少值')
     } finally {
       await rm(base, { recursive: true, force: true })
-    }
-  })
-})
-
-describe('managed worker · harness 预检早于认领', () => {
-  it('坏 harness 或缺少 omp 时 READY 任务保持未认领', async () => {
-    await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
-    const { taskId, root } = await seedReadyTask()
-    try {
-      await expectRejected(['worker', '--once', '--task', taskId, '--harness', 'bad'], 'harness')
-      let task = await getManagedTask(taskId)
-      expect(task?.status).toBe('READY')
-      expect(task?.attempts).toBe(0)
-
-      const emptyPath = await mkdtemp(join(tmpdir(), 'keel-no-harness-'))
-      process.env.PATH = emptyPath
-      delete process.env.KEEL_MODEL
-      await expectRejected(['worker', '--once', '--task', taskId, '--harness', 'omp'], 'omp CLI')
-      task = await getManagedTask(taskId)
-      expect(task?.status).toBe('READY')
-      expect(task?.attempts).toBe(0)
-      await rm(emptyPath, { recursive: true, force: true })
-    } finally {
-      await rm(root, { recursive: true, force: true })
-    }
-  })
-})
-
-describe('managed CLI · Git 仓库门禁', () => {
-  it('investigate 明确拒绝非 Git 目录', async () => {
-    await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
-    const root = await mkdtemp(join(tmpdir(), 'keel-managed-cli-'))
-    try {
-      const packagePath = join(root, 'workflow.json')
-      await writeFile(packagePath, JSON.stringify(WORKFLOW), 'utf8')
-      const repoId = randomUUID()
-      await asOwner((c) =>
-        c.query(
-          `INSERT INTO repo(id,provider,remote_url,default_branch,local_path)
-           VALUES($1,'local',$2,'main',$3)`,
-          [repoId, `file://${root}`, root],
-        ),
-      )
-      await expectRejected(
-        ['investigate', '--repo', repoId, '--question', '说明项目约束', '--package', packagePath],
-        'git',
-      )
-    } finally {
-      await rm(root, { recursive: true, force: true })
     }
   })
 })

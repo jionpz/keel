@@ -44,7 +44,7 @@ export const HELP = `keel — AI Engineering Runtime CLI
   service-status [--stale-ms <ms>]             只读角色、队列与恢复状态
   service-health [--json]                      无副作用健康检查（非健康时退出 1）
   doctor [--harness omp|claude|pi|codex] [--scope full|ticket] [--json]    Harness/平台/数据库就绪矩阵
-  managed <investigate|status|questions|answer|worker|ticket-*|policy-*|workflow-*|action-*|rule-promote|token-*>   调查、ticket、授权生命周期、路线图、受控 PR、required checks、规则提升与自动化令牌
+  managed <ticket-*|policy-*|workflow-*|action-*|rule-promote|token-*>   ticket、授权生命周期、路线图、受控 PR、required checks、规则提升与自动化令牌
   console                          观测与人工控制面板(默认 http://127.0.0.1:4321)
   register-repo <remoteUrl> [--default-branch <name>] [--local-path <dir>] [--issue-label <name>] [--route-package <file>]   注册 managed 仓库；可配置本地目录、扫描 label 与策略
   poller [--interval <ms>] [--concurrency <n>] [--model <id>] [--harness omp|claude|pi|codex]   常驻扫描 managed 仓库 label 下的 open issue

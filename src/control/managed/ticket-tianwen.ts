@@ -16,6 +16,7 @@ import type {
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { readTaskObservedFacts } from './budget-evidence.js'
+import { validateTianwenDecision } from './decision-protocol.js'
 import {
   decisionContinues,
   escalateDecisionRequestInTx,
@@ -28,7 +29,6 @@ import {
   type ProjectDecisionRetrieval,
   retrieveActiveProjectDecisionsInTx,
 } from './project-decision-query.js'
-import { validateTianwenDecision } from './protocol.js'
 import { validateTicketPackage } from './ticket-protocol.js'
 import { listManagedTicketStages, ticketEvent } from './ticket-store.js'
 

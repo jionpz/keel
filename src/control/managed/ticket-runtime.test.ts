@@ -5719,8 +5719,6 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     const legacyDigest = sha256CanonicalJson({
       project_id: legacy.repoId,
       repo_id: legacy.repoId,
-      managed_task_id: null,
-      managed_question_id: null,
       task_id: null,
       node_id: null,
       attempt_id: null,

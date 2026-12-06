@@ -41,8 +41,6 @@ async function recordRequired(
 
 async function seedQueues(): Promise<void> {
   const repoId = randomUUID()
-  const taskId = randomUUID()
-  const questionId = randomUUID()
   const ticketId = randomUUID()
   const workflowId = randomUUID()
   const intentId = randomUUID()
@@ -58,21 +56,6 @@ async function seedQueues(): Promise<void> {
     await c.query('INSERT INTO managed_package(digest,body) VALUES($1,$2::jsonb)', [
       packageDigest,
       '{}',
-    ])
-    await c.query(
-      `INSERT INTO managed_task(
-        id,repo_id,package_digest,workspace_path,question,file_index,status,phase
-      ) VALUES($1,$2,$3,'/tmp/health','health?','[]'::jsonb,'WAITING_HUMAN','investigate')`,
-      [taskId, repoId, packageDigest],
-    )
-    await c.query(
-      `INSERT INTO managed_question(id,task_id,question,options,status)
-       VALUES($1,$2,'health?','["yes","no"]'::jsonb,'WAITING_HUMAN')`,
-      [questionId, taskId],
-    )
-    await c.query(`UPDATE managed_task SET pending_question_id=$2 WHERE id=$1`, [
-      taskId,
-      questionId,
     ])
     await c.query(
       `INSERT INTO managed_ticket_task(
@@ -106,12 +89,12 @@ async function seedQueues(): Promise<void> {
     )
     await c.query(
       `INSERT INTO managed_decision_request(
-        id,revision,idempotency_key,project_id,repo_id,managed_task_id,managed_question_id,
+        id,revision,idempotency_key,project_id,repo_id,managed_ticket_task_id,
         decision_key,kind,question,options,impact,action_category,input_digest,status
-      ) VALUES($1,1,$2,$3,$3,$4,$5,'health.decision','clarification','health?',
+      ) VALUES($1,1,$2,$3,$3,$4,'health.decision','clarification','health?',
                '[{"id":"yes","text":"yes"},{"id":"no","text":"no"}]'::jsonb,
-               '{}'::jsonb,'read_only',$6,'OPEN')`,
-      [randomUUID(), `decision-${questionId}`, repoId, taskId, questionId, HASH],
+               '{}'::jsonb,'read_only',$5,'OPEN')`,
+      [randomUUID(), `decision-${ticketId}`, repoId, ticketId, HASH],
     )
   })
 }
@@ -136,7 +119,6 @@ describe('service health', () => {
     expect(status.components).toHaveLength(REQUIRED_SERVICE_COMPONENTS.length)
     expect(after.rows[0]?.count).toBe(before.rows[0]?.count)
     expect(status.pending).toEqual({
-      questions: 0,
       decisions: 0,
       tickets: 0,
       workflows: 0,
@@ -188,12 +170,11 @@ describe('service health', () => {
     expect(status.components.some((component) => component.name === 'ingress')).toBe(true)
   })
 
-  it('统计待答问题、ticket、workflow、decision 与 outbox 积压', async () => {
+  it('统计待决 decision、ticket、workflow 与 outbox 积压', async () => {
     await recordRequired()
     await seedQueues()
 
     const status = await readServiceStatus({ now: NOW, staleAfterMs: 30_000 })
-    expect(status.pending.questions).toBe(1)
     expect(status.pending.decisions).toBe(1)
     expect(status.pending.tickets).toBe(1)
     expect(status.pending.workflows).toBe(1)

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
-import type { ManagedQuestion, ManagedTask, ManagedTicketTask } from '../../contracts/managed.js'
+import type { ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type {
   DecisionRequest,
@@ -78,7 +78,7 @@ export function decisionContinues(text: string, mustStop: boolean): boolean {
 const REQUEST_JSON = `jsonb_strip_nulls(to_jsonb(r)) AS body
   FROM (
     SELECT id, revision, '1.0'::text AS schema_version, idempotency_key,
-      project_id, repo_id, managed_task_id, managed_question_id, task_id,
+      project_id, repo_id, task_id,
       managed_ticket_task_id,
       node_id, attempt_id, decision_key, kind, question, options,
       suggested_option_id, constraints, missing_information, impact,
@@ -105,34 +105,6 @@ const POLICY_JSON = `jsonb_strip_nulls(to_jsonb(p)) AS body, p.policy_id AS poli
       revocation_reason, created_at
     FROM managed_delegation_policy
   ) p`
-
-export interface ManagedDecisionRequestInput {
-  readonly decision_key: string
-  readonly kind: DecisionRequest['kind']
-  readonly action_category: string
-  readonly impact: {
-    readonly environment: DecisionRequest['impact']['environment']
-    readonly reversibility: DecisionRequest['impact']['reversibility']
-    readonly affected_resources: readonly string[]
-  }
-  readonly suggested_option_id?: string
-  readonly constraints?: readonly string[]
-  readonly missing_information?: readonly string[]
-  readonly workflow_digest?: string
-  readonly observed_memory_epoch?: number
-  readonly attempt_id?: string
-  readonly expires_at?: string
-}
-
-interface ManagedQuestionRow {
-  readonly task_id: string
-  readonly repo_id: string
-  readonly question: string
-  readonly options: unknown
-  readonly question_status: string
-  readonly task_status: string
-  readonly pending_question_id: string | null
-}
 
 function timestamp(value: string): number | null {
   const parsed = Date.parse(value)
@@ -221,134 +193,6 @@ function optionList(options: readonly string[]): DecisionRequest['options'] {
     id: `option-${index + 1}`,
     text,
   })) as unknown as DecisionRequest['options']
-}
-
-export async function openDecisionRequestFromManagedQuestion(
-  questionId: string,
-  input: ManagedDecisionRequestInput,
-  now: string,
-  client?: PoolClient,
-): Promise<Result<DecisionRequest>> {
-  if (timestamp(now) === null) return err(makeError('SCHEMA_VIOLATION', 'created_at 不是合法时间'))
-  const run = async (c: PoolClient): Promise<Result<DecisionRequest>> => {
-    const existing = await c.query<{ body: unknown }>(
-      `SELECT ${REQUEST_JSON} WHERE r.managed_question_id=$1
-       ORDER BY r.revision DESC LIMIT 1`,
-      [questionId],
-    )
-    if (existing.rows[0] !== undefined) return ok(existing.rows[0].body as DecisionRequest)
-
-    const row = (
-      await c.query<ManagedQuestionRow>(
-        `SELECT q.task_id, t.repo_id, q.question, q.options,
-           q.status AS question_status, t.status AS task_status,
-           t.pending_question_id
-         FROM managed_question q
-         JOIN managed_task t ON t.id=q.task_id
-         WHERE q.id=$1`,
-        [questionId],
-      )
-    ).rows[0]
-    if (row === undefined) return err(makeError('NOT_FOUND', '找不到 managed question'))
-    if (
-      row.question_status !== 'OPEN' ||
-      row.task_status !== 'WAITING_TIANWEN' ||
-      row.pending_question_id !== questionId
-    )
-      return err(makeError('CONFLICT', '该问题不是当前开放的天问请求'))
-    if (!Array.isArray(row.options) || row.options.length < 2)
-      return err(makeError('SCHEMA_VIOLATION', 'managed question 选项不足两个'))
-    if (!row.options.every((option): option is string => typeof option === 'string'))
-      return err(makeError('SCHEMA_VIOLATION', 'managed question 选项必须是字符串'))
-    const options = optionList(row.options)
-    if (
-      input.suggested_option_id !== undefined &&
-      !options.some((option) => option.id === input.suggested_option_id)
-    )
-      return err(makeError('SCHEMA_VIOLATION', '建议选项不在 managed question 选项内'))
-
-    const request: DecisionRequest = {
-      schema_version: '1.0',
-      id: randomUUID(),
-      revision: 1,
-      idempotency_key: `managed-question:${questionId}`,
-      project_id: row.repo_id,
-      repo_id: row.repo_id,
-      managed_task_id: row.task_id,
-      managed_question_id: questionId,
-      node_id: questionId,
-      ...(input.attempt_id === undefined ? {} : { attempt_id: input.attempt_id }),
-      decision_key: input.decision_key,
-      kind: input.kind,
-      question: row.question,
-      options,
-      constraints: [...(input.constraints ?? [])],
-      missing_information: [...(input.missing_information ?? [])],
-      impact: input.impact as unknown as DecisionRequest['impact'],
-      action_category: input.action_category,
-      input_digest: '',
-      status: 'OPEN',
-      created_at: now,
-      ...(input.suggested_option_id === undefined
-        ? {}
-        : { suggested_option_id: input.suggested_option_id }),
-      ...(input.workflow_digest === undefined ? {} : { workflow_digest: input.workflow_digest }),
-      ...(input.observed_memory_epoch === undefined
-        ? {}
-        : { observed_memory_epoch: input.observed_memory_epoch }),
-      ...(input.expires_at === undefined ? {} : { expires_at: input.expires_at }),
-    }
-    request.input_digest = decisionRequestDigest(request)
-    const checked = validateDecisionRequest(request)
-    if (!checked.ok) return checked
-    await c.query(
-      `INSERT INTO managed_decision_request(
-        id, revision, idempotency_key, project_id, repo_id, managed_task_id,
-        managed_question_id, node_id, attempt_id, decision_key, kind, question, options,
-        suggested_option_id, constraints, missing_information, impact,
-        action_category, workflow_digest, observed_memory_epoch, input_digest,
-        status, expires_at, created_at, updated_at
-      ) VALUES(
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15::jsonb,
-        $16::jsonb,$17::jsonb,$18,$19,$20,$21,$22,$23,$24,$24
-      ) ON CONFLICT DO NOTHING`,
-      [
-        request.id,
-        request.revision,
-        request.idempotency_key,
-        request.project_id,
-        request.repo_id,
-        request.managed_task_id,
-        request.managed_question_id,
-        request.node_id,
-        request.attempt_id ?? null,
-        request.decision_key,
-        request.kind,
-        request.question,
-        JSON.stringify(request.options),
-        request.suggested_option_id ?? null,
-        JSON.stringify(request.constraints),
-        JSON.stringify(request.missing_information),
-        JSON.stringify(request.impact),
-        request.action_category,
-        request.workflow_digest ?? null,
-        request.observed_memory_epoch ?? null,
-        request.input_digest,
-        request.status,
-        request.expires_at ?? null,
-        request.created_at,
-      ],
-    )
-    const persisted = await c.query<{ body: unknown }>(
-      `SELECT ${REQUEST_JSON} WHERE r.managed_question_id=$1
-       ORDER BY r.revision DESC LIMIT 1`,
-      [questionId],
-    )
-    const body = persisted.rows[0]?.body
-    if (body === undefined) throw new Error('decision request insert disappeared')
-    return ok(body as DecisionRequest)
-  }
-  return client === undefined ? asRole('keel_control', run) : run(client)
 }
 
 function validateNewProjectDecision(decision: ProjectDecision): Result<ProjectDecision> {
@@ -713,20 +557,7 @@ async function controlForRequest(
       budget_available: task.attempts < task.max_attempts,
     }
   }
-  if (request.managed_task_id === undefined)
-    return { state: 'paused', task_active: false, budget_available: false }
-  const task = (
-    await c.query<{ status: string; attempts: number; max_attempts: number }>(
-      'SELECT status, attempts, max_attempts FROM managed_task WHERE id=$1 FOR SHARE',
-      [request.managed_task_id],
-    )
-  ).rows[0]
-  if (task === undefined) throw new Error('decision request 引用的 managed task 不存在')
-  return {
-    state: task.status === 'CANCELLED' ? 'cancelled' : 'active',
-    task_active: !['DONE', 'FAILED', 'CANCELLED'].includes(task.status),
-    budget_available: task.attempts < task.max_attempts,
-  }
+  return { state: 'paused', task_active: false, budget_available: false }
 }
 
 async function proposalBody(
@@ -954,19 +785,6 @@ export async function recheckTicketDecisionAuthority(
   return client === undefined ? asRole('keel_control', run) : run(client)
 }
 
-async function currentRequestForQuestion(
-  c: PoolClient,
-  questionId: string,
-): Promise<DecisionRequest | null> {
-  const row = await c.query<{ body: unknown }>(
-    `SELECT ${REQUEST_JSON}
-     WHERE r.managed_question_id=$1
-     ORDER BY r.revision DESC LIMIT 1`,
-    [questionId],
-  )
-  return (row.rows[0]?.body as DecisionRequest | undefined) ?? null
-}
-
 async function resolutionDisposition(
   c: PoolClient,
   requestId: string,
@@ -1140,7 +958,7 @@ async function supersedeRequest(
   const next: DecisionRequest = {
     ...current,
     revision,
-    idempotency_key: `managed-question:${current.managed_question_id ?? current.id}:r${revision}`,
+    idempotency_key: `managed-decision:${current.id}:r${revision}`,
     status: 'OPEN',
     created_at: now,
   }
@@ -1151,15 +969,15 @@ async function supersedeRequest(
   )
   await c.query(
     `INSERT INTO managed_decision_request(
-      id, revision, idempotency_key, project_id, repo_id, managed_task_id,
-      managed_question_id, managed_ticket_task_id, node_id, attempt_id,
+      id, revision, idempotency_key, project_id, repo_id,
+      managed_ticket_task_id, node_id, attempt_id,
       decision_key, kind, question, options,
       suggested_option_id, constraints, missing_information, impact,
       action_category, workflow_digest, observed_memory_epoch, input_digest,
       status, expires_at, created_at, updated_at
     ) VALUES(
-      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16::jsonb,
-      $17::jsonb,$18::jsonb,$19,$20,$21,$22,$23,$24,$25,$25
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb,
+      $15::jsonb,$16::jsonb,$17,$18,$19,$20,$21,$22,$23,$23
     )`,
     [
       next.id,
@@ -1167,8 +985,6 @@ async function supersedeRequest(
       next.idempotency_key,
       next.project_id,
       next.repo_id,
-      next.managed_task_id ?? null,
-      next.managed_question_id ?? null,
       next.managed_ticket_task_id ?? null,
       next.node_id ?? null,
       next.attempt_id ?? null,
@@ -1190,130 +1006,6 @@ async function supersedeRequest(
     ],
   )
   return next
-}
-
-async function insertManagedEvent(
-  c: PoolClient,
-  taskId: string,
-  type: string,
-  payload: unknown,
-): Promise<void> {
-  await c.query('INSERT INTO managed_event(task_id,type,payload) VALUES($1,$2,$3::jsonb)', [
-    taskId,
-    type,
-    JSON.stringify(payload),
-  ])
-}
-
-export async function answerManagedQuestionWithDecision(
-  id: string,
-  text: string,
-): Promise<Result<string>> {
-  const answer = text.trim()
-  if (!answer || answer.length > 16000)
-    return err(makeError('SCHEMA_VIOLATION', '答复必须为 1..16000 字符'))
-  const now = new Date().toISOString()
-  try {
-    return await asRole('keel_control', async (c) => {
-      const lookup = await c.query<{ task_id: string }>(
-        'SELECT task_id FROM managed_question WHERE id=$1',
-        [id],
-      )
-      const taskId = lookup.rows[0]?.task_id
-      if (taskId === undefined) return err(makeError('NOT_FOUND', '找不到 managed question'))
-      const task = (
-        await c.query<ManagedTask>('SELECT * FROM managed_task WHERE id=$1 FOR UPDATE', [taskId])
-      ).rows[0]
-      const question = (
-        await c.query<ManagedQuestion>('SELECT * FROM managed_question WHERE id=$1 FOR UPDATE', [
-          id,
-        ])
-      ).rows[0]
-      if (task === undefined || question === undefined)
-        return err(makeError('NOT_FOUND', '找不到 managed task 或 question'))
-      if (question.status === 'RESOLVED' && question.answer === answer) return ok(taskId)
-
-      const current = await currentRequestForQuestion(c, id)
-      if (current === null) {
-        return err(makeError('CONFLICT', '问题缺少 DecisionRequest，不能绕过决策台账答复'))
-      }
-
-      const option = current.options.find((candidate) => candidate.text === answer)
-      if (option === undefined)
-        return err(makeError('SCHEMA_VIOLATION', '人工答复必须精确匹配请求选项'))
-      const existing = await resolutionDisposition(c, current.id, current.revision)
-      if (question.status === 'RESOLVED') {
-        if (task.status !== 'READY')
-          return err(makeError('CONFLICT', '任务已继续执行，需先暂停或取消后才能纠正决定'))
-        if (existing !== 'delegated')
-          return err(makeError('CONFLICT', '该问题没有可纠正的自动决定'))
-      } else if (question.status === 'WAITING_HUMAN') {
-        if (task.status !== 'WAITING_HUMAN' || task.pending_question_id !== id)
-          return err(makeError('CONFLICT', '当前任务已不等待该问题'))
-      } else {
-        return err(makeError('CONFLICT', '问题尚未经天问处理，或已有不同答复'))
-      }
-
-      const target = existing === null ? current : await supersedeRequest(c, current, now)
-      await insertHumanResolution(c, target, option, answer, now)
-      if (question.status === 'RESOLVED') {
-        await c.query(
-          `INSERT INTO managed_question_correction(
-          id,question_id,request_id,request_revision,answer,actor,created_at
-        ) VALUES($1,$2,$3,$4,$5,'local-operator',$6)`,
-          [randomUUID(), id, target.id, target.revision, answer, now],
-        )
-      } else {
-        await c.query(
-          `UPDATE managed_question SET status='RESOLVED',answer=$2,answered_by='local-operator',answered_at=now() WHERE id=$1`,
-          [id, answer],
-        )
-      }
-      await c.query(
-        `UPDATE managed_task SET status='READY',phase='investigate',pending_question_id=NULL,
-         lease_token=NULL,lease_until=NULL,
-         answers=COALESCE((
-           SELECT jsonb_agg(entry) FROM jsonb_array_elements(answers) entry
-           WHERE entry->>'question' <> $2
-         ),'[]'::jsonb) || $3::jsonb,
-         updated_at=now()
-       WHERE id=$1`,
-        [
-          taskId,
-          question.question,
-          JSON.stringify([
-            {
-              question: question.question,
-              answer,
-              actor: 'human',
-              decisionRequestId: target.id,
-              decisionRevision: target.revision,
-            },
-          ]),
-        ],
-      )
-      await insertManagedEvent(c, taskId, 'ManagedHumanAnswered', {
-        questionId: id,
-        answer,
-        actor: 'local-operator',
-        requestId: target.id,
-        requestRevision: target.revision,
-        replacedDelegatedDecision: existing === 'delegated',
-        correction: question.status === 'RESOLVED',
-      })
-      await insertManagedEvent(c, taskId, 'ManagedTaskReady', {
-        source: 'human-answer',
-        questionId: id,
-        requestId: target.id,
-        requestRevision: target.revision,
-      })
-      return ok(taskId)
-    })
-  } catch (error) {
-    const known = keelError(error)
-    if (known !== null) return err(known)
-    throw error
-  }
 }
 
 export interface ManagedTicketDecisionInput {
@@ -1833,17 +1525,4 @@ export async function escalateDecisionRequestInTx(
     })
   }
   return ok(resolution)
-}
-
-export async function loadDecisionRequestForQuestion(
-  questionId: string,
-): Promise<DecisionRequest | null> {
-  return asRole('keel_control', (c) => currentRequestForQuestion(c, questionId))
-}
-
-export async function loadDecisionRequestForQuestionInTx(
-  c: PoolClient,
-  questionId: string,
-): Promise<DecisionRequest | null> {
-  return currentRequestForQuestion(c, questionId)
 }

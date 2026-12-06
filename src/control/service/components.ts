@@ -2,7 +2,6 @@
 
 import type { KeelError, Result } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
-import type { ManagedInference } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { interruptibleSleep } from '../../ingress/poller.js'
 import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/review-config.js'
@@ -15,7 +14,6 @@ import {
 import { type ManagedCheckGatewayDeps, runCheckGatewayOnce } from '../managed/check-gateway.js'
 import { evaluateAndQueueMergeForReadyTicket } from '../managed/merge-controller.js'
 import { pollManagedPrReviewReworkOnce } from '../managed/pr-review-poller.js'
-import { tickManaged } from '../managed/runtime.js'
 import { syncManagedSpecSupplements } from '../managed/spec-supplement-sync.js'
 import { tickManagedTicket } from '../managed/ticket-runtime.js'
 import { tickPendingTicketTianwen } from '../managed/ticket-tianwen.js'
@@ -30,8 +28,6 @@ import {
 
 export interface ManagedComponentOptions {
   readonly worker: ManagedWorkflowWorker
-  readonly infer: ManagedInference
-  readonly taskId?: string
   readonly ticketTaskId?: string
   readonly workflowId?: string
 }
@@ -42,7 +38,7 @@ export interface ManagedPoolComponentOptions extends ManagedComponentOptions {
   readonly intervalMs?: number
 }
 
-type ManagedPhase = 'decision' | 'investigation' | 'ticket' | 'workflow'
+type ManagedPhase = 'decision' | 'ticket' | 'workflow'
 
 async function attemptManagedPhase(
   phase: ManagedPhase,
@@ -63,22 +59,6 @@ async function attemptManagedPhase(
             phase,
             task_id: result.value.taskId,
             request_id: result.value.requestId,
-            status: result.value.status,
-          },
-        },
-      }
-    }
-    case 'investigation': {
-      const result = await tickManaged(options.infer, options.taskId)
-      if (!result.ok) return result
-      if (result.value === null) return { ok: true, value: null }
-      return {
-        ok: true,
-        value: {
-          worked: true,
-          checkpoint: {
-            phase,
-            task_id: result.value.taskId,
             status: result.value.status,
           },
         },
@@ -123,9 +103,9 @@ async function attemptManagedPhase(
   }
 }
 
-/** 四类工作轮转；单条业务冲突保留为降级信号，不阻断其他队列。 */
+/** 三类工作轮转；单条业务冲突保留为降级信号，不阻断其他队列。 */
 export function createManagedComponent(options: ManagedComponentOptions): ServiceComponent {
-  const phases: readonly ManagedPhase[] = ['decision', 'investigation', 'ticket', 'workflow']
+  const phases: readonly ManagedPhase[] = ['decision', 'ticket', 'workflow']
   let next = 0
   const failures = new Map<ManagedPhase, KeelError>()
   return {
@@ -167,13 +147,13 @@ export function createManagedComponent(options: ManagedComponentOptions): Servic
 
 /**
  * 解耦式 managed 执行池：
- * - 1 个编排协调协程循环跑 decision / investigation / workflow（inlineTicket=false，不阻塞排队图）
+ * - 1 个编排协调协程循环跑 decision / workflow（inlineTicket=false，不阻塞排队图）
  * - N 个并发 ticket worker 协程各自独立调用 tickManagedTicket，互不队头阻塞
  */
 export function createManagedPoolComponent(options: ManagedPoolComponentOptions): ServiceComponent {
   const intervalMs = options.intervalMs ?? 1_000
   const ticketWorkers = Math.max(0, options.ticketWorkers)
-  const coordinatorPhases: readonly ManagedPhase[] = ['decision', 'investigation', 'workflow']
+  const coordinatorPhases: readonly ManagedPhase[] = ['decision', 'workflow']
   const failures = new Map<string, { readonly reasonCode: string; readonly detail: string }>()
 
   const syncPoolHealth = async (

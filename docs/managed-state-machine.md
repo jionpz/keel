@@ -129,8 +129,7 @@ archive 要求 ticket 达到其固定目标：`branch_ready` 必须为 `DONE`，
 |---|---|
 | `managed_decision_request` | `OPEN` → `PROCESSING` → `WAITING_HUMAN` / `RESOLVED`；可取消为 `CANCELLED`，旧 revision 被新 revision 取代为 `SUPERSEDED`；见 `decision-store.ts` |
 | `managed_decision_resolution` | revision 下唯一决议，保留真实人工与委托来源；天问 proposal 经 `decision-acceptor.ts` 接纳，不伪装成 HumanApproved |
-| `managed_project_decision` / `managed_delegation_policy` | 通过版本、适用范围、撤销和替代字段判定有效性，不能只看最新版本号；见 `decision-acceptance.md` |
-| `managed_project_memory_summary` | `DRAFT`、`ACTIVE`、`SUPERSEDED`、`ROLLED_BACK`、`REJECTED`；由有效项目决定重建，epoch/水位改变使旧视图失效；见 `memory-store.ts` |
+| `managed_project_decision` / `managed_delegation_policy` | 通过版本、适用范围、撤销和替代字段判定有效性，不能只看最新版本号；直接规则查询见 `project-decision-query.ts`与 `decision-acceptance.md` |
 
 `WAITING_HUMAN` 是持久等待，不是进程存活承诺；答复必须携带 request id 和 revision。
 “批准继续”不等于生产动作许可，动作网关仍重新检验有效授权和当前证据。
@@ -164,21 +163,11 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 执行预算和返工预算保留。观测结算须持相同 token 与尚未过期的租约。
 等待答复期间可只读对账。已合并、关闭未合并和 head 漂移会分别报告。
 
-## 调查影子路径与保留边界
+## 保留边界
 
-JT-01 调查仍有独立的 `managed_task` 与 `managed_question`：
-
-- task 为 `READY`、`RUNNING`、`WAITING_TIANWEN`、`WAITING_HUMAN`、`DONE`、
-  `FAILED`、`CANCELLED`，phase 为 `investigate` / `tianwen`；调查读取锚定
-  `managed_task.baseline_commit` 的 Git 快照。
-- question 为 `OPEN`、`WAITING_HUMAN`、`RESOLVED`，由 `runtime.ts` / `store.ts`
-  推进；调查 `DONE` 只表示报告完成，不代表 ticket 代码已交付。
-- 调查决策只走 DecisionRequest 台账；缺台账的旧天问结算明确失败
-  `DECISION_REQUEST_MISSING`，人工答复拒绝。历史建议和问题保留查询，不再运行旧建议协议。
+- JT-01 独立只读调查平行引擎及四表记忆摘要/试运行账本已按 [ADR-0022](./adr/0022-retire-ceremony-subsystems.md) 退役；所有研发与调查任务统一由 `managed_workflow` + `managed_ticket_task` 承载。
 - `managed_issue_claim` 的 `ACTIVE` / `RELEASED` 表示 issue 所有权，不是执行完成态。
-- service 角色健康、trial 窗口与备份恢复各有生命周期，分别见
-  [service-runtime](./spec/backend/service-runtime.md) 和
-  [trial-readiness](./spec/backend/trial-readiness.md)。
+- service 角色健康与重启恢复边界见 [service-runtime](./spec/backend/service-runtime.md)。
 
 `managed workflow-*` / `ticket-*`、`keel run`、`keel poller` 与 `keel serve` 是当前仅存的 managed 运行入口（`legacy-v01` 独立引擎与 `migrate-repo` 已移除，历史库表只作归档保留）。
 

@@ -9,7 +9,7 @@ import type {
 } from '../../generated/managed.js'
 import { decisionRequestDigest } from './decision-protocol.js'
 import {
-  openDecisionRequestFromManagedQuestion,
+  openDecisionRequestForTicket,
   publishDelegationPolicy,
   readDecisionResolution,
   recordDelegationPolicy,
@@ -24,10 +24,9 @@ const NOW = '2026-11-11T00:00:00.000Z'
 const PAST = '2026-11-01T00:00:00.000Z'
 const EXPIRED = '2026-11-05T00:00:00.000Z'
 
-interface SeededQuestion {
+interface SeededTicketTask {
   readonly repoId: string
   readonly taskId: string
-  readonly questionId: string
 }
 
 beforeEach(async () => {
@@ -36,14 +35,9 @@ beforeEach(async () => {
 
 afterAll(closePool)
 
-async function seedQuestion(
-  question: string,
-  options: readonly string[],
-  existingRepoId?: string,
-): Promise<SeededQuestion> {
+async function seedQuestion(existingRepoId?: string): Promise<SeededTicketTask> {
   const repoId = existingRepoId ?? randomUUID()
   const taskId = randomUUID()
-  const questionId = randomUUID()
   await asOwner(async (c) => {
     if (existingRepoId === undefined) {
       await c.query(
@@ -56,34 +50,35 @@ async function seedQuestion(
       ['a'.repeat(64)],
     )
     await c.query(
-      `INSERT INTO managed_task(
-        id,repo_id,package_digest,workspace_path,question,file_index,status,phase
-      ) VALUES($1,$2,$3,'/tmp', $4, '["README.md"]'::jsonb,'WAITING_TIANWEN','tianwen')`,
-      [taskId, repoId, 'a'.repeat(64), question],
+      `INSERT INTO managed_ticket_task(
+        id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
+        worktree_path,current_stage,status
+      ) VALUES($1,$2,$3,'ticket-decision-test','decision test',$4,'/tmp/decision-test',
+               'execute','READY')`,
+      [taskId, repoId, 'a'.repeat(64), 'a'.repeat(40)],
     )
-    await c.query(
-      `INSERT INTO managed_question(id,task_id,question,options)
-       VALUES($1,$2,$3,$4::jsonb)`,
-      [questionId, taskId, question, JSON.stringify(options)],
-    )
-    await c.query(`UPDATE managed_task SET pending_question_id=$2 WHERE id=$1`, [
-      taskId,
-      questionId,
-    ])
   })
-  return { repoId, taskId, questionId }
+  return { repoId, taskId }
 }
 
-function requestInput() {
+function ticketDecisionInput(seed: SeededTicketTask, question: string, options: readonly string[]) {
   return {
+    task_id: seed.taskId,
+    repo_id: seed.repoId,
+    stage: 'execute',
+    attempt: 1,
     decision_key: 'report.language',
     kind: 'preference' as const,
+    question,
+    options,
     action_category: 'write_file',
     impact: {
       environment: 'local' as const,
       reversibility: 'reversible' as const,
       affected_resources: ['docs/report.md'],
     },
+    workflow_digest: 'a'.repeat(64),
+    initial_status: 'PROCESSING' as const,
   }
 }
 
@@ -178,8 +173,15 @@ function proposal(
   }
 }
 
-async function openRequest(seed: SeededQuestion): Promise<DecisionRequest> {
-  const opened = await openDecisionRequestFromManagedQuestion(seed.questionId, requestInput(), NOW)
+async function openRequest(
+  seed: SeededTicketTask,
+  question = '报告使用哪种语言？',
+  options: readonly string[] = ['中文', '英文'],
+): Promise<DecisionRequest> {
+  const opened = await openDecisionRequestForTicket(
+    ticketDecisionInput(seed, question, options),
+    NOW,
+  )
   if (!opened.ok) throw new Error(opened.error.detail)
   return opened.value
 }
@@ -194,37 +196,33 @@ async function submitAndResolve(
 }
 
 describe('决策台账 store', () => {
-  it('从既有 managed question 建请求并幂等复用', async () => {
-    const seed = await seedQuestion('报告使用哪种语言？', ['中文', '英文'])
-    const first = await openDecisionRequestFromManagedQuestion(seed.questionId, requestInput(), NOW)
+  it('从既有 ticket task 建请求并幂等复用', async () => {
+    const seed = await seedQuestion()
+    const input = ticketDecisionInput(seed, '报告使用哪种语言？', ['中文', '英文'])
+    const first = await openDecisionRequestForTicket(input, NOW)
     expect(first.ok).toBe(true)
     if (!first.ok) return
     expect(first.value.project_id).toBe(seed.repoId)
     expect(first.value.repo_id).toBe(seed.repoId)
-    expect(first.value.managed_task_id).toBe(seed.taskId)
-    expect(first.value.managed_question_id).toBe(seed.questionId)
+    expect(first.value.managed_ticket_task_id).toBe(seed.taskId)
     expect(first.value.question).toBe('报告使用哪种语言？')
     expect(first.value.options).toEqual([
       { id: 'option-1', text: '中文' },
       { id: 'option-2', text: '英文' },
     ])
     expect(first.value.input_digest).toBe(decisionRequestDigest(first.value))
-    const second = await openDecisionRequestFromManagedQuestion(
-      seed.questionId,
-      requestInput(),
-      NOW,
-    )
+    const second = await openDecisionRequestForTicket(input, NOW)
     expect(second.ok && second.value.id).toBe(first.value.id)
     const count = await asRole('keel_control', async (c) =>
-      c.query('SELECT id FROM managed_decision_request WHERE managed_question_id=$1', [
-        seed.questionId,
+      c.query('SELECT id FROM managed_decision_request WHERE managed_ticket_task_id=$1', [
+        seed.taskId,
       ]),
     )
     expect(count.rowCount).toBe(1)
   })
 
   it('E3 明确决定落成 delegated 决议并写入唯一终态', async () => {
-    const seed = await seedQuestion('报告使用哪种语言？', ['中文', '英文'])
+    const seed = await seedQuestion()
     const req = await openRequest(seed)
     const explicit = decision(seed.repoId)
     expect((await recordProjectDecision(explicit)).ok).toBe(true)
@@ -263,7 +261,7 @@ describe('决策台账 store', () => {
   })
 
   it('E1 可逆默认只依据当前项目委托策略', async () => {
-    const seed = await seedQuestion('报告使用哪种语言？', ['中文', '英文'])
+    const seed = await seedQuestion()
     const req = await openRequest(seed)
     const configured = policy(seed.repoId)
     expect((await recordDelegationPolicy(configured)).ok).toBe(true)
@@ -279,7 +277,7 @@ describe('决策台账 store', () => {
   })
 
   it('owner CLI 发布/撤销策略时覆盖文件自报身份并写审计 epoch', async () => {
-    const seed = await seedQuestion('报告使用哪种语言？', ['中文', '英文'])
+    const seed = await seedQuestion()
     const body = policy(seed.repoId, {
       approved_by_owner: 'model-forged-owner',
       approved_at: PAST,
@@ -332,7 +330,7 @@ describe('决策台账 store', () => {
   })
 
   it('未显式替代的旧策略仍参与最严规则，不能被新版本忽略', async () => {
-    const seed = await seedQuestion('报告使用哪种语言？', ['中文', '英文'])
+    const seed = await seedQuestion()
     const req = await openRequest(seed)
     const relaxed = policy(seed.repoId)
     expect((await recordDelegationPolicy(relaxed)).ok).toBe(true)
@@ -354,9 +352,9 @@ describe('决策台账 store', () => {
   })
 
   it('跨项目决定不会进入当前项目候选，自动代答失败为 owner_required', async () => {
-    const a = await seedQuestion('项目 A 报告语言？', ['中文', '英文'])
-    const b = await seedQuestion('项目 B 报告语言？', ['中文', '英文'])
-    const req = await openRequest(a)
+    const a = await seedQuestion()
+    const b = await seedQuestion()
+    const req = await openRequest(a, '项目 A 报告语言？', ['中文', '英文'])
     const foreign = decision(b.repoId)
     expect((await recordProjectDecision(foreign)).ok).toBe(true)
     const resolved = await submitAndResolve(
@@ -369,7 +367,7 @@ describe('决策台账 store', () => {
   })
 
   it('项目决定过期或被撤销后不再代答', async () => {
-    const seed = await seedQuestion('报告使用哪种语言？', ['中文', '英文'])
+    const seed = await seedQuestion()
     const req = await openRequest(seed)
     const expired = decision(seed.repoId, { valid_until: EXPIRED })
     expect((await recordProjectDecision(expired)).ok).toBe(true)
@@ -391,7 +389,7 @@ describe('决策台账 store', () => {
     expect(revokedRow.rows[0]?.revoked_at).not.toBeNull()
     expect(revokedRow.rows[0]?.revocation_reason).toBe('偏好变化')
 
-    const secondSeed = await seedQuestion('报告使用哪种语言？', ['中文', '英文'])
+    const secondSeed = await seedQuestion()
     const revokedRequest = await openRequest(secondSeed)
     const revokedResult = await submitAndResolve(
       revokedRequest,
@@ -401,7 +399,7 @@ describe('决策台账 store', () => {
   })
 
   it('新版本可原子替代旧项目决定', async () => {
-    const seed = await seedQuestion('报告使用哪种语言？', ['中文', '英文'])
+    const seed = await seedQuestion()
     const first = decision(seed.repoId)
     expect((await recordProjectDecision(first)).ok).toBe(true)
     const second = decision(seed.repoId, {
@@ -423,7 +421,7 @@ describe('决策台账 store', () => {
   })
 
   it('撤销与接纳作用域锁串行化，不会在加锁后穿透', async () => {
-    const seed = await seedQuestion('报告使用哪种语言？', ['中文', '英文'])
+    const seed = await seedQuestion()
     const target = decision(seed.repoId)
     expect((await recordProjectDecision(target)).ok).toBe(true)
 
@@ -448,7 +446,7 @@ describe('决策台账 store', () => {
   })
 
   it('提案 revision 或 digest 失配时只记录拒绝，不写提案', async () => {
-    const seed = await seedQuestion('报告使用哪种语言？', ['中文', '英文'])
+    const seed = await seedQuestion()
     const req = await openRequest(seed)
     const explicit = decision(seed.repoId)
     expect((await recordProjectDecision(explicit)).ok).toBe(true)
@@ -479,7 +477,7 @@ describe('决策台账 store', () => {
   })
 
   it('同一 request revision 并发接纳只有一个赢家', async () => {
-    const seed = await seedQuestion('报告使用哪种语言？', ['中文', '英文'])
+    const seed = await seedQuestion()
     const req = await openRequest(seed)
     const explicit = decision(seed.repoId)
     expect((await recordProjectDecision(explicit)).ok).toBe(true)
@@ -505,7 +503,7 @@ describe('决策台账 store', () => {
   })
 
   it('Execution 对新台账无任何读写；Control 不能改台账核心列', async () => {
-    const seed = await seedQuestion('报告使用哪种语言？', ['中文', '英文'])
+    const seed = await seedQuestion()
     const explicit = decision(seed.repoId)
     expect((await recordProjectDecision(explicit)).ok).toBe(true)
     for (const table of [
@@ -541,18 +539,25 @@ describe('决策台账 store', () => {
         ),
       ),
     ).rejects.toThrow(/permission denied/i)
-    const seed2 = await seedQuestion('是否需要人工决定？', ['是', '否'])
-    const request = await openDecisionRequestFromManagedQuestion(
-      seed2.questionId,
+    const seed2 = await seedQuestion()
+    const request = await openDecisionRequestForTicket(
       {
+        task_id: seed2.taskId,
+        repo_id: seed2.repoId,
+        stage: 'execute',
+        attempt: 1,
         decision_key: 'manual.choice',
         kind: 'clarification',
+        question: '是否需要人工决定？',
+        options: ['是', '否'],
         action_category: 'read_file',
         impact: {
           environment: 'local',
           reversibility: 'reversible',
           affected_resources: ['README.md'],
         },
+        workflow_digest: 'a'.repeat(64),
+        initial_status: 'PROCESSING',
       },
       NOW,
     )
