@@ -121,6 +121,7 @@ import {
   getManagedTicketTask,
   listManagedTicketStages,
   type ManagedTicketClaim,
+  renewManagedTicketLease,
   ticketEvent,
   withManagedTicketClaim,
 } from './ticket-store.js'
@@ -2882,9 +2883,15 @@ async function resumeAfterDecision(
   return ok({ taskId, status: decided.value.status, stage: paused.value.stage })
 }
 
+export interface TickManagedTicketOptions {
+  /** 仅用于缩时单元测试覆盖心跳刷新间隔；生产按租约 1/3（封顶 30 秒）自动续约。 */
+  readonly heartbeatIntervalMs?: number
+}
+
 export async function tickManagedTicket(
   worker: ManagedTicketWorker,
   taskId?: string,
+  options: TickManagedTicketOptions = {},
 ): Promise<Result<ManagedTicketTickResult | null>> {
   const recovered = await recoverFailedPrChecks({
     ...(taskId === undefined ? {} : { taskId }),
@@ -2892,12 +2899,34 @@ export async function tickManagedTicket(
   })
   if (!recovered.ok || recovered.value !== null) return recovered
 
-  const claim = await claimManagedTicketTask(
-    new Date().toISOString(),
-    taskId,
-    managedExecutionLeaseSeconds(worker.maxRunMs),
-  )
+  const leaseSeconds = managedExecutionLeaseSeconds(worker.maxRunMs)
+  const claim = await claimManagedTicketTask(new Date().toISOString(), taskId, leaseSeconds)
   if (claim === null) return ok(null)
+  const renewIntervalMs =
+    options.heartbeatIntervalMs ??
+    Math.min(30_000, Math.max(1_000, Math.floor((leaseSeconds * 1_000) / 3)))
+  let renewingLease = false
+  const renewTimer = setInterval(() => {
+    if (renewingLease) return
+    renewingLease = true
+    void renewManagedTicketLease(claim.task.id, claim.token, leaseSeconds)
+      .catch(() => undefined)
+      .finally(() => {
+        renewingLease = false
+      })
+  }, renewIntervalMs)
+  renewTimer.unref?.()
+  try {
+    return await runClaimedManagedTicket(worker, claim)
+  } finally {
+    clearInterval(renewTimer)
+  }
+}
+
+async function runClaimedManagedTicket(
+  worker: ManagedTicketWorker,
+  claim: ManagedTicketClaim,
+): Promise<Result<ManagedTicketTickResult | null>> {
   const loaded = await asRole('keel_control', (c) =>
     loadTicketPackage(c, claim.task.package_digest),
   )

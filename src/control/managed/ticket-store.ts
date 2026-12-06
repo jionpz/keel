@@ -67,7 +67,16 @@ export async function claimManagedTicketTask(
              )
              OR (status='RUNNING' AND lease_until <= clock_timestamp())
            )
-         ORDER BY repo_id,updated_at,id
+         ORDER BY
+           repo_id,
+           CASE current_stage
+             WHEN 'land' THEN 0
+             WHEN 'review' THEN 1
+             WHEN 'verify' THEN 2
+             ELSE 3
+           END,
+           updated_at,
+           id
        ) fair ON fair.id=t.id
        WHERE (
          (
@@ -138,5 +147,25 @@ export async function withManagedTicketClaim<T>(
     if (locked.rowCount !== 1)
       return err(makeError('CONFLICT', 'managed ticket lease 已过期或被其他 worker 替代'))
     return ok(await fn(c))
+  })
+}
+
+/**
+ * 仅在当前 worker 仍持有 RUNNING 认领且租约未过期时顺延 `lease_until`，
+ * 不复活已过期或已被其他 worker 接管的认领。
+ */
+export async function renewManagedTicketLease(
+  taskId: string,
+  token: string,
+  leaseSeconds: number,
+): Promise<boolean> {
+  return asRole('keel_control', async (c) => {
+    const renewed = await c.query(
+      `UPDATE managed_ticket_task
+       SET lease_until=clock_timestamp() + $3 * interval '1 second'
+       WHERE id=$1 AND status='RUNNING' AND lease_token=$2 AND lease_until > clock_timestamp()`,
+      [taskId, token, leaseSeconds],
+    )
+    return renewed.rowCount === 1
   })
 }

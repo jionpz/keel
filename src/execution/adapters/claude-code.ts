@@ -41,6 +41,9 @@ export const CLAUDE_CAPABILITIES: readonly CapabilityId[] = [
   'CAP-MODEL_OVERRIDE',
 ]
 
+export const CLAUDE_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export type ClaudeEffortLevel = (typeof CLAUDE_EFFORT_LEVELS)[number]
+
 export interface ClaudeCodeOptions {
   /** 可执行文件，默认 'claude' */
   readonly bin?: string
@@ -49,6 +52,10 @@ export interface ClaudeCodeOptions {
    * 缺省**不传** —— 由 claude 自己的配置决定，不能借用其它 harness 的模型。
    */
   readonly model?: string
+  /** 仅当调用方显式指定时传入 argv `--effort`。 */
+  readonly thinking?: string
+  /** 仅加载显式 --mcp-config，隔离宿主用户全局插件 MCP 子进程（managed 默认开启）。 */
+  readonly strictMcpConfig?: boolean
   readonly spawnFn?: typeof spawn
   /**
    * 显式子进程环境。省略时沿用本机普通 CLI 的兼容行为（process.env 经
@@ -62,6 +69,8 @@ export interface ClaudeCodeOptions {
 
 export interface ClaudeArgvOpts {
   readonly model?: string
+  readonly effort?: string
+  readonly strictMcpConfig?: boolean
   /** 有上一轮 session_ref 时加 `--resume`。RunSpec 无此字段，由调用方传入。 */
   readonly sessionRef?: string
   readonly tools?: readonly string[]
@@ -77,6 +86,7 @@ export interface ClaudeArgvOpts {
 interface RunState {
   readonly handle: RunHandle
   readonly spec: RunSpec
+  readonly effort: ClaudeEffortLevel | undefined
   /** startRun 时的 HEAD —— collectChanges 的基线。null = 非 git 工作区 */
   readonly baseSha: string | null
   promise: Promise<Result<RunResult>>
@@ -85,9 +95,32 @@ interface RunState {
   proc: ChildProcess | null
 }
 
+function resolveClaudeEffort(raw: string | undefined): Result<ClaudeEffortLevel | undefined> {
+  if (raw === undefined) return ok(undefined)
+  const trimmed = raw.trim()
+  if (trimmed === '') {
+    return err(
+      makeError(
+        'CAPABILITY_UNSUPPORTED',
+        'Claude Code thinking 不能为空白；省略它表示不覆盖默认推理强度',
+      ),
+    )
+  }
+  if (!(CLAUDE_EFFORT_LEVELS as readonly string[]).includes(trimmed)) {
+    return err(
+      makeError(
+        'CAPABILITY_UNSUPPORTED',
+        `Claude Code 不支持 thinking=${trimmed}（支持：${CLAUDE_EFFORT_LEVELS.join(' | ')}）`,
+      ),
+    )
+  }
+  return ok(trimmed as ClaudeEffortLevel)
+}
+
 export class ClaudeCodeAdapter implements HarnessAdapter {
   private readonly bin: string
   private readonly model: string | undefined
+  private readonly thinking: string | undefined
   private readonly runs = new Map<string, RunState>()
   /** handle 对象身份 → state：多轮同 run_id 时区分「哪一轮」 */
   private readonly byHandle = new WeakMap<RunHandle, RunState>()
@@ -95,6 +128,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   constructor(private readonly opts: ClaudeCodeOptions = {}) {
     this.bin = opts.bin ?? 'claude'
     this.model = opts.model
+    this.thinking = opts.thinking
   }
 
   describe(): HarnessDescriptor {
@@ -113,14 +147,8 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     if (spec.model !== undefined && spec.model.trim() === '') {
       return err(makeError('CAPABILITY_UNSUPPORTED', 'RunSpec.model 不能为空白；空白不等于未指定'))
     }
-    if (spec.thinking !== undefined) {
-      return err(
-        makeError(
-          'CAPABILITY_UNSUPPORTED',
-          'Claude Code adapter 当前没有 thinking 参数；不能用项目默认值替代，也不能静默丢弃。',
-        ),
-      )
-    }
+    const effort = resolveClaudeEffort(spec.thinking ?? this.thinking)
+    if (!effort.ok) return effort
     if (spec.workspace.untrusted && !CLAUDE_CAPABILITIES.includes('CAP-UNTRUSTED_WORKSPACE')) {
       return err(
         makeError('CAPABILITY_UNSUPPORTED', 'workspace.untrusted 要求 CAP-UNTRUSTED_WORKSPACE'),
@@ -155,6 +183,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     const state: RunState = {
       handle,
       spec,
+      effort: effort.value,
       baseSha: head.ok ? head.value : null,
       aborted: false,
       timeout: false,
@@ -252,6 +281,8 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     const requestedModel = spec.model !== undefined ? spec.model.trim() : this.model?.trim()
     const argvOpts: ClaudeArgvOpts = {
       ...(requestedModel === undefined || requestedModel === '' ? {} : { model: requestedModel }),
+      ...(state.effort === undefined ? {} : { effort: state.effort }),
+      ...(this.opts.strictMcpConfig === true ? { strictMcpConfig: true } : {}),
       prompt,
       tools,
     }
@@ -460,6 +491,18 @@ export function buildClaudeArgv(spec: RunSpec, opts: ClaudeArgvOpts = {}): strin
 
   if (opts.model !== undefined && opts.model !== '') {
     argv.push('--model', opts.model)
+  }
+
+  if (opts.effort !== undefined) {
+    const effort = opts.effort.trim()
+    if (effort === '') {
+      throw new Error('effort 不能为空白；省略它表示不覆盖默认推理强度')
+    }
+    argv.push('--effort', effort)
+  }
+
+  if (opts.strictMcpConfig === true) {
+    argv.push('--strict-mcp-config')
   }
 
   if (spec.limits.budget_usd !== null) {

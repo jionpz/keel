@@ -244,4 +244,87 @@ describe('isolated worker 多模型自动切换（fallback_models）', () => {
     if (!protoRes.ok) expect(protoRes.error.kind).toBe('PROTOCOL_ERROR')
     expect(triedModels).toEqual(['primary-m'])
   })
+
+  it('claude adapterFor 携带 per-fallback thinking、strictMcpConfig 与默认 CLAUDE_CODE_MAX_RETRIES=1', async () => {
+    const tried: Array<{
+      model: string | undefined
+      thinking: string | undefined
+      strictMcpConfig: boolean | undefined
+      maxRetries: string | undefined
+    }> = []
+    vi.spyOn(ClaudeCodeAdapter.prototype, 'startRun').mockImplementation(async function (
+      this: ClaudeCodeAdapter,
+    ) {
+      const opts = (
+        this as unknown as {
+          opts: { thinking?: string; strictMcpConfig?: boolean; env?: NodeJS.ProcessEnv }
+          model?: string
+        }
+      ).opts
+      const model = (this as unknown as { model?: string }).model
+      tried.push({
+        model,
+        thinking: opts.thinking,
+        strictMcpConfig: opts.strictMcpConfig,
+        maxRetries: opts.env?.CLAUDE_CODE_MAX_RETRIES,
+      })
+      if (model === 'gpt-sol') {
+        return err(makeError('HARNESS_UNAVAILABLE', '429 rate limit'))
+      }
+      return ok({ run_id: `run-${model ?? 'default'}`, harness_id: 'claude' })
+    })
+    vi.spyOn(ClaudeCodeAdapter.prototype, 'awaitResult').mockImplementation(async () =>
+      ok({
+        status: 'SUCCEEDED',
+        text: `{"schema_version":"1.0","stage":"execute","status":"completed","summary":"ok","worktree_head":"${'b'.repeat(40)}"}`,
+        proposals: [],
+        session_ref: null,
+        usage: ZERO_USAGE,
+      }),
+    )
+    vi.spyOn(ClaudeCodeAdapter.prototype, 'dispose').mockResolvedValue(
+      ok({ session_ref_retained: false, workspace_cleaned: true }),
+    )
+
+    const settings: ModelRoutingSettings = {
+      profile: 'wsl',
+      profiles: {
+        profiles: {
+          wsl: {
+            claude: {
+              stages: {
+                execute: {
+                  model: 'gpt-sol',
+                  thinking: 'high',
+                  fallback_models: [{ model: 'ds-flash', thinking: 'max' }],
+                },
+              },
+            },
+          },
+        },
+      },
+      allowlist: [],
+    }
+    const worker = createIsolatedTicketWorker({
+      harness: 'claude',
+      routing: settings,
+      descriptor: CLAUDE_DESCRIPTOR,
+    })
+
+    const res = await worker.run(fixtureStageInput('execute'))
+    expect(res.ok).toBe(true)
+    expect(tried).toEqual([
+      { model: 'gpt-sol', thinking: 'high', strictMcpConfig: true, maxRetries: '1' },
+      { model: 'ds-flash', thinking: 'max', strictMcpConfig: true, maxRetries: '1' },
+    ])
+
+    const explicitRetryAdapter = adapterFor(
+      'claude',
+      { model: 'gpt-sol', thinking: 'high' },
+      { CLAUDE_CODE_MAX_RETRIES: '3' },
+    )
+    const explicitOpts = (explicitRetryAdapter as unknown as { opts: { env?: NodeJS.ProcessEnv } })
+      .opts
+    expect(explicitOpts.env?.CLAUDE_CODE_MAX_RETRIES).toBe('3')
+  })
 })

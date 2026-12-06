@@ -417,7 +417,7 @@ describe('resolveModelRoute · override > role > stage > 不传', () => {
     expect(r.ok).toBe(false)
   })
 
-  it('omp / claude 配了 thinking → 拒绝，不静默丢弃', () => {
+  it('omp 配了 thinking 或 claude 非法 thinking 均在启动期拒绝；pi / codex / claude 合法 thinking 放行', () => {
     const ompThinking: ModelProfileDefinition = {
       omp: { stages: { develop: { model: 'm', thinking: 'high' } } },
     }
@@ -446,7 +446,22 @@ describe('resolveModelRoute · override > role > stage > 不传', () => {
         allowlist: [],
       },
     })
-    expect(claude.ok).toBe(false)
+    expect(claude.ok && claude.value).toEqual({ model: 'm', thinking: 'high' })
+
+    const claudeBadThinking: ModelProfileDefinition = {
+      claude: { stages: { develop: { model: 'm', thinking: 'turbo' } } },
+    }
+    const claudeBad = resolveModelRoute({
+      harness: 'claude',
+      stage: 'develop',
+      role: 'Developer',
+      routing: {
+        profile: 'team-a',
+        profiles: { profiles: { 'team-a': claudeBadThinking } },
+        allowlist: [],
+      },
+    })
+    expect(claudeBad.ok).toBe(false)
 
     const codexThinking: ModelProfileDefinition = {
       codex: { stages: { develop: { model: 'gpt-5.4', thinking: 'high' } } },
@@ -875,6 +890,97 @@ describe('preflightModelRouting · 启动前检查全部配置', () => {
             claude: {
               stages: {
                 plan: { fallback_models: ['m2'] },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+    expect(
+      loadModelRoutingSettings({ KEEL_MODEL_PROFILE: 'wsl', KEEL_MODEL_PROFILES_FILE: badFile }).ok,
+    ).toBe(false)
+  })
+
+  it('fallback_models 支持 { model, thinking? } 对象，并在预检校验 allowlist 与 thinking 能力', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keel-fallback-thinking-'))
+    tempDirs.push(dir)
+    const file = join(dir, 'profiles.json')
+    writeFileSync(
+      file,
+      JSON.stringify({
+        profiles: {
+          wsl: {
+            claude: {
+              stages: {
+                execute: {
+                  model: 'primary-sol',
+                  thinking: 'high',
+                  fallback_models: [{ model: 'fb-flash', thinking: 'max' }, 'fb-inherit'],
+                },
+              },
+            },
+            omp: {
+              stages: {
+                execute: {
+                  model: 'omp-primary',
+                  fallback_models: [{ model: 'omp-fb', thinking: 'max' }],
+                },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    const loaded = loadModelRoutingSettings({
+      KEEL_MODEL_PROFILE: 'wsl',
+      KEEL_MODEL_PROFILES_FILE: file,
+    })
+    expect(loaded.ok).toBe(true)
+    if (!loaded.ok) return
+
+    expect(
+      resolveModelRoute({
+        harness: 'claude',
+        stage: 'execute',
+        role: 'Developer',
+        routing: loaded.value,
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        model: 'primary-sol',
+        thinking: 'high',
+        fallback_models: [{ model: 'fb-flash', thinking: 'max' }, 'fb-inherit'],
+      },
+    })
+
+    // allowlist 拦截对象 fallback
+    const allowlistFail = preflightModelRouting({
+      harness: 'claude',
+      routing: { ...loaded.value, allowlist: ['primary-sol', 'fb-inherit'] },
+    })
+    expect(allowlistFail.ok).toBe(false)
+    if (!allowlistFail.ok) expect(allowlistFail.error.detail).toContain('fb-flash')
+
+    // 不支持 thinking 的 harness 在 fallback 配了 thinking 也拒绝
+    expect(preflightModelRouting({ harness: 'omp', routing: loaded.value }).ok).toBe(false)
+
+    // 未知字段 / 非法 claude effort 均拒绝
+    const badFile = join(dir, 'bad-obj.json')
+    writeFileSync(
+      badFile,
+      JSON.stringify({
+        profiles: {
+          wsl: {
+            claude: {
+              stages: {
+                execute: {
+                  model: 'p',
+                  fallback_models: [{ model: 'fb', thinking: 'high', extra: 1 }],
+                },
               },
             },
           },
