@@ -1,0 +1,1053 @@
+import { randomUUID } from 'node:crypto'
+import type { PoolClient } from 'pg'
+import { type ErrorKind, err, makeError, ok, type Result } from '../../contracts/errors.js'
+import type {
+  ManagedTicketStageInput,
+  ManagedTicketStageName,
+  ManagedTicketStageRecord,
+  ManagedTicketStageRunner,
+  ManagedTicketTask,
+} from '../../contracts/managed.js'
+import type { ProjectCheck, ProjectCheckResult } from '../../contracts/project-verification.js'
+import { type Usage, ZERO_USAGE } from '../../contracts/types.js'
+import type { ToolPolicyDocument } from '../../execution/tool-policy.js'
+import { asRole } from '../../fact/db.js'
+import type { JstackTicketPackage, ManagedTicketStageResult } from '../../generated/managed.js'
+import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
+import {
+  COMMIT_POLICY_COLUMNS,
+  commitPolicyFromRow,
+  validateManagedCommitList,
+} from '../../shared/commit-policy.js'
+import { MANAGED_STAGE_TIMEOUT_MS } from '../../shared/managed-limits.js'
+import {
+  coversLocalProjectChecks,
+  parseProjectVerificationBinding,
+  projectVerificationDigest,
+} from '../../shared/project-verification.js'
+import { commitFieldsFromHeader, pullRequestTitle, ticketPrBody } from '../pr-description.js'
+import { verifyProjectCommit } from '../project-verification.js'
+import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recovery-policy.js'
+import { selectRecovery } from '../recovery-policy.js'
+import { enqueueActionIntent, getRepoBinding, type RepoActionBinding } from './action-store.js'
+import {
+  failedChecks,
+  failNonVerifyHarnessUnavailable,
+  failStage,
+  formatScopeViolationDetail,
+  isolationViolations,
+  isVerifyEnvMissingToolsFailure,
+  lastDecisionFromHandoff,
+  loadTicketPackage,
+  type ManagedTicketStageWorker,
+  type ManagedTicketTickResult,
+  type ManagedTicketWorker,
+  pauseForDecision,
+  recordWorkflowStageEvidence,
+  type VerifyRecoveryEvidence,
+  verifyFailureSummary,
+} from './ticket-gates.js'
+import { stageGateDigest, stageHasShellCapability } from './ticket-protocol.js'
+import {
+  commitPolicyReworkForTask,
+  decisionRecoveryForExecute,
+  hasExecuteEvidence,
+  interruptedExecuteRecovery,
+  MANAGED_TICKET_REWORK_LIMIT,
+  verifyCheckFailure,
+  verifyRecoveryRemaining,
+} from './ticket-rework.js'
+import {
+  scopeAllows,
+  type WorkflowNodeReference,
+  workflowNodeForTicketInTx,
+} from './ticket-scope.js'
+import {
+  assertManagedTicketStatusTransition,
+  expectedInputCommit,
+  listManagedTicketStagesInTx,
+  type ManagedTicketClaim,
+  ticketEvent,
+  withManagedTicketClaim,
+} from './ticket-store.js'
+import {
+  changedFiles,
+  commitMessage,
+  diffDigest,
+  inspectTicketWorktree,
+  isAncestor,
+  listCommitsInRange,
+  resolveCommit,
+  type TicketWorktreeState,
+} from './ticket-workspace.js'
+import { invalidateNodeEvidence } from './workflow-store.js'
+
+export type TicketResumeWorktreeAssessment =
+  | { readonly kind: 'clean'; readonly expectedInput: string }
+  | {
+      readonly kind: 'recoverable'
+      readonly expectedInput: string
+      readonly reason: 'decision_recovery' | 'commit_policy_rework' | 'interrupted_execute'
+    }
+  | {
+      readonly kind: 'adoptable_commit'
+      readonly expectedInput: string
+      readonly head: string
+    }
+  | {
+      readonly kind: 'drifted'
+      readonly expectedInput: string
+      readonly head: string
+      readonly clean: boolean
+    }
+  | {
+      readonly kind: 'missing_worktree'
+      readonly expectedInput: string
+      readonly detail: string
+    }
+
+/** 重复 verify 失败满足自动返工条件时，将 ticket 重置回 execute 并作废后续节点证据。 */
+export async function dispatchAutoVerifyRework(
+  claim: ManagedTicketClaim,
+  stageId: string,
+  inputCommit: string,
+  result: ManagedTicketStageResult,
+  recoveryEvidence: Record<string, unknown>,
+  usage: Usage,
+  verifyRecovery: VerifyRecoveryEvidence,
+  workflowNode: WorkflowNodeReference | null,
+): Promise<Result<ManagedTicketTickResult>> {
+  const persisted = await withManagedTicketClaim(claim, async (c) => {
+    await c.query(
+      `UPDATE managed_ticket_stage
+       SET status='REWORK',output_commit=$2,output_digest=$3,
+           evidence_digest=$4,result=$5::jsonb,evidence=$6::jsonb,
+           usage=$7::jsonb,error='VERIFICATION_FAILED',ended_at=now()
+       WHERE id=$1`,
+      [
+        stageId,
+        inputCommit,
+        sha256CanonicalJson(result),
+        sha256CanonicalJson(recoveryEvidence),
+        JSON.stringify(result),
+        JSON.stringify(recoveryEvidence),
+        JSON.stringify(usage),
+      ],
+    )
+    if (workflowNode !== null) {
+      await invalidateNodeEvidence(
+        c,
+        workflowNode.workflow_id,
+        workflowNode.id,
+        'auto rework requested after repeated verify failure',
+        ['verify', 'review', 'land'],
+      )
+    }
+    assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET status='READY',current_stage='execute',
+           lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now()
+       WHERE id=$1`,
+      [claim.task.id],
+    )
+    await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {
+      stage: 'verify',
+      stageId,
+      reason: verifyRecovery.selection.reason,
+      binding: verifyRecovery.binding,
+      fingerprint: verifyRecovery.failure.fingerprint,
+      reworkCount: claim.task.rework_count,
+    })
+  })
+  if (!persisted.ok) return persisted
+  return ok({ taskId: claim.task.id, status: 'READY', stage: 'verify' })
+}
+
+/** verify runner 执行失败时按恢复策略决策是否重试阶段并记录失败证据。 */
+export async function failVerifyRunner(
+  claim: ManagedTicketClaim,
+  stageId: string,
+  error: { readonly kind: ErrorKind; readonly detail: string },
+  usage: Usage,
+  binding: RecoveryBinding,
+  history: readonly RecoveryAttempt[],
+  evidence: Record<string, unknown> = {},
+): Promise<Result<ManagedTicketTickResult>> {
+  const failure: RecoveryFailure = {
+    kind: ['HARNESS_UNAVAILABLE', 'RUN_TIMEOUT', 'RUN_STALLED', 'CONFLICT'].includes(error.kind)
+      ? 'infrastructure'
+      : 'terminal',
+    error: error.kind,
+    fingerprint: error.kind,
+    evidenceRef: stageId,
+  }
+  const selection = selectRecovery({
+    stage: 'verify',
+    binding,
+    failure,
+    history,
+    remaining: {
+      ...verifyRecoveryRemaining(claim),
+      infrastructure: history.some((attempt) => attempt.action === 'retry_stage')
+        ? 0
+        : verifyRecoveryRemaining(claim).infrastructure,
+    },
+  })
+  return failStage(
+    claim,
+    stageId,
+    error.kind,
+    usage,
+    selection.action !== 'retry_stage',
+    error.detail,
+    {
+      evidence: { ...evidence, recovery: { binding, failure, selection } },
+    },
+  )
+}
+
+/**
+ * 评估 PAUSED ticket 在恢复前的 worktree 状态：区分干净工作区、可自动续跑恢复点、
+ * 可通过 `--adopt-commit` 采纳的完整成品提交，以及需要 `--reset-worktree` 备份清理的漂移。
+ */
+export async function assessTicketResumeWorktree(
+  c: PoolClient,
+  task: ManagedTicketTask,
+): Promise<TicketResumeWorktreeAssessment> {
+  const previous = await listManagedTicketStagesInTx(c, task.id)
+  const expectedInput = expectedInputCommit(task, previous)
+  const worktree = await inspectTicketWorktree(task.worktree_path)
+  if (!worktree.ok) {
+    return { kind: 'missing_worktree', expectedInput, detail: worktree.error.detail }
+  }
+  if (worktree.value.clean && worktree.value.head === expectedInput) {
+    return { kind: 'clean', expectedInput }
+  }
+
+  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  if (
+    task.current_stage === 'execute' &&
+    commitPolicyReworkForTask(
+      task.handoff,
+      previous,
+      worktree.value.head,
+      expectedInput,
+      worktree.value.clean,
+    ) !== null
+  ) {
+    return { kind: 'recoverable', expectedInput, reason: 'commit_policy_rework' }
+  }
+
+  if (task.current_stage === 'execute') {
+    const decided = await decisionRecoveryForExecute(
+      task,
+      previous,
+      workflowNode,
+      expectedInput,
+      worktree.value,
+      c,
+    )
+    if (
+      (decided.ok && decided.value !== null) ||
+      (!decided.ok && decided.error.kind === 'PERMISSION_DENIED')
+    ) {
+      return { kind: 'recoverable', expectedInput, reason: 'decision_recovery' }
+    }
+    const interrupted = await interruptedExecuteRecovery(
+      task,
+      task.attempts,
+      task.current_stage,
+      previous,
+      workflowNode,
+      expectedInput,
+      worktree.value,
+      undefined,
+      c,
+    )
+    if (interrupted.ok && interrupted.value !== null) {
+      return { kind: 'recoverable', expectedInput, reason: 'interrupted_execute' }
+    }
+  }
+
+  if (
+    task.current_stage === 'execute' &&
+    worktree.value.clean &&
+    worktree.value.head !== expectedInput &&
+    (await isAncestor(worktree.value.path, expectedInput, worktree.value.head))
+  ) {
+    const changed = await changedFiles(worktree.value.path, expectedInput, worktree.value.head)
+    if (changed.ok && changed.value.length > 0) {
+      return { kind: 'adoptable_commit', expectedInput, head: worktree.value.head }
+    }
+  }
+
+  return {
+    kind: 'drifted',
+    expectedInput,
+    head: worktree.value.head,
+    clean: worktree.value.clean,
+  }
+}
+
+/**
+ * 校验工作区里领先于 `expectedInput` 的已提交成品并写入合法的 `execute` 阶段与
+ * workflow 证据，把 PAUSED 在 `execute` 的 ticket 直接推进到 `READY / verify`。
+ */
+export async function adoptManagedTicketCommitInTx(
+  c: PoolClient,
+  task: ManagedTicketTask,
+  now: string,
+): Promise<Result<{ readonly commit: string; readonly attempt: number }>> {
+  if (task.current_stage !== 'execute') {
+    return err(
+      makeError(
+        'CONFLICT',
+        `只有停在 execute 阶段的 ticket 支持 --adopt-commit，当前阶段为 ${task.current_stage}`,
+      ),
+    )
+  }
+  const loaded = await loadTicketPackage(c, task.package_digest)
+  if (!loaded.ok) return loaded
+  const stageDefinition = loaded.value.package.stages.find((entry) => entry.stage === 'execute')
+  if (stageDefinition === undefined) {
+    return err(makeError('PROTOCOL_ERROR', '固定包缺少 execute 阶段定义'))
+  }
+
+  const previous = await listManagedTicketStagesInTx(c, task.id)
+  const expectedInput = expectedInputCommit(task, previous)
+  const worktree = await inspectTicketWorktree(task.worktree_path)
+  if (!worktree.ok) return err(makeError('WORKSPACE_ERROR', worktree.error.detail))
+  const isolated = await isolationViolations(worktree.value.path)
+  if (!isolated.ok) return isolated
+  if (!worktree.value.clean) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        'WORKTREE_DIRTY: worktree 仍有未提交改动，无法按成品 commit 采纳；请先提交或使用 --reset-worktree 备份重置',
+      ),
+    )
+  }
+  const head = worktree.value.head
+  if (head === expectedInput) {
+    return err(
+      makeError('STAGE_GATE_FAILED', `worktree HEAD ${head} 与绑定输入一致，没有可采纳的新 commit`),
+    )
+  }
+  if (!(await isAncestor(worktree.value.path, expectedInput, head))) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `WORKTREE_DRIFT: worktree HEAD ${head} 不是绑定输入 ${expectedInput} 的后代，拒绝采纳`,
+      ),
+    )
+  }
+  const delta = await changedFiles(worktree.value.path, expectedInput, head)
+  if (!delta.ok) return delta
+  if (delta.value.length === 0) {
+    return err(makeError('STAGE_GATE_FAILED', '成品 commit 相对绑定输入没有文件改动，拒绝采纳'))
+  }
+  const changedDiff = await diffDigest(worktree.value.path, task.baseline_commit, head)
+  if (!changedDiff.ok) return changedDiff
+
+  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  if (workflowNode !== null) {
+    const allChanged = await changedFiles(worktree.value.path, task.baseline_commit, head)
+    if (!allChanged.ok) return allChanged
+    const outside = allChanged.value.filter(
+      (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
+    )
+    if (outside.length > 0) {
+      return err(
+        makeError(
+          'STAGE_GATE_FAILED',
+          formatScopeViolationDetail({
+            context: '成品 commit',
+            taskId: task.id,
+            allowedScopes: workflowNode.scope_paths,
+            workflowScopes: workflowNode.workflow_scope_paths,
+            outside,
+            suggestAdoptCommit: true,
+          }),
+        ),
+      )
+    }
+  }
+
+  const repoBinding = await getRepoBinding(task.repo_id)
+  const repoCommitPolicy = repoBinding?.commit_policy ?? {}
+  if (Object.keys(repoCommitPolicy).length > 0) {
+    const commits = await listCommitsInRange(worktree.value.path, expectedInput, head)
+    if (!commits.ok) return commits
+    const policyCheck = validateManagedCommitList(repoCommitPolicy, commits.value)
+    if (!policyCheck.ok) {
+      return err(
+        makeError('STAGE_GATE_FAILED', `COMMIT_POLICY_VIOLATION: ${policyCheck.error.detail}`),
+      )
+    }
+  }
+
+  const projectBinding = parseProjectVerificationBinding(task.project_verification)
+  if (!projectBinding.ok) return projectBinding
+  const verificationDigest =
+    projectBinding.value === null ? undefined : projectVerificationDigest(projectBinding.value)
+
+  const stageId = randomUUID()
+  const attempt = Math.max(task.attempts, ...previous.map((record) => record.attempt), 0) + 1
+  const gateDigest = stageGateDigest(stageDefinition)
+  const inputDigest = sha256CanonicalJson({
+    adopted_commit: head,
+    expected_input: expectedInput,
+    package_digest: task.package_digest,
+  })
+  const result: ManagedTicketStageResult = {
+    schema_version: '1.0',
+    stage: 'execute',
+    status: 'completed',
+    summary: `控制面校验并采纳已提交成品 ${head}，进入 verify`,
+    commit: head,
+    worktree_head: head,
+  }
+  const evidence = {
+    git: {
+      baseline_commit: task.baseline_commit,
+      input_commit: expectedInput,
+      output_commit: head,
+      branch: worktree.value.branch,
+      clean: true,
+      diff_digest: changedDiff.value,
+    },
+    checks: [],
+    review: null,
+    land: null,
+    adopted_commit: {
+      source: 'ticket_resume',
+      adopted_at: now,
+      previous_input_commit: expectedInput,
+    },
+  }
+  const outputDigest = sha256CanonicalJson(result)
+  const evidenceDigest = sha256CanonicalJson(evidence)
+
+  await c.query(
+    `INSERT INTO managed_ticket_stage(
+       id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,output_commit,
+       input_digest,output_digest,evidence_digest,result,evidence,usage,gate_digest,ended_at
+     ) VALUES($1,$2,'execute',$3,'SUCCEEDED',$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14,$15)`,
+    [
+      stageId,
+      task.id,
+      attempt,
+      task.package_digest,
+      task.baseline_commit,
+      expectedInput,
+      head,
+      inputDigest,
+      outputDigest,
+      evidenceDigest,
+      JSON.stringify(result),
+      JSON.stringify(evidence),
+      JSON.stringify(ZERO_USAGE),
+      gateDigest,
+      now,
+    ],
+  )
+  if (workflowNode !== null) {
+    await invalidateNodeEvidence(
+      c,
+      workflowNode.workflow_id,
+      workflowNode.id,
+      'execute commit adopted by ticket-resume',
+      ['execute', 'verify', 'review', 'land'],
+    )
+  }
+  await recordWorkflowStageEvidence(
+    c,
+    workflowNode,
+    'execute',
+    stageDefinition,
+    head,
+    changedDiff.value,
+    '',
+    result,
+    evidence,
+    verificationDigest === undefined ? undefined : task.package_digest,
+  )
+  await ticketEvent(c, task.id, 'ManagedTicketCommitAdopted', {
+    stageId,
+    attempt,
+    expectedInputCommit: expectedInput,
+    adoptedCommit: head,
+    diffDigest: changedDiff.value,
+  })
+  return ok({ commit: head, attempt })
+}
+
+export interface ManagedStageExecutionOutcome {
+  readonly tickResult?: ManagedTicketTickResult
+  readonly outcome?: Awaited<ReturnType<ManagedTicketStageRunner>>
+  readonly projectResults: readonly ProjectCheckResult[] | null
+}
+
+/** 挂载进度与人工控制轮询，执行隔离 `verify` 检查或调用阶段 worker。 */
+export async function runManagedStageExecution(input: {
+  readonly worker: ManagedTicketWorker
+  readonly stageWorker: ManagedTicketStageWorker
+  readonly claim: ManagedTicketClaim
+  readonly stage: ManagedTicketStageName
+  readonly stageId: string
+  readonly stageDefinition: JstackTicketPackage['stages'][number]
+  readonly toolPolicy: ToolPolicyDocument | null
+  readonly checks: readonly ProjectCheck[]
+  readonly remoteChecks: readonly string[]
+  readonly configuredVerification: boolean
+  readonly inputCommit: string
+  readonly binding: RecoveryBinding
+  readonly verifyHistory: readonly RecoveryAttempt[]
+  readonly previous: readonly ManagedTicketStageRecord[]
+  readonly abort: AbortController
+  readonly setProgressClosed: (closed: boolean) => void
+  readonly stageInput: ManagedTicketStageInput
+}): Promise<Result<ManagedStageExecutionOutcome>> {
+  const {
+    worker,
+    stageWorker,
+    claim,
+    stage,
+    stageId,
+    stageDefinition,
+    toolPolicy,
+    checks,
+    remoteChecks,
+    configuredVerification,
+    inputCommit,
+    binding,
+    verifyHistory,
+    previous,
+    abort,
+    setProgressClosed,
+    stageInput,
+  } = input
+  // 人工暂停/取消不能只封住迟到结果；还必须及时撤回仍在写工作区的执行器。
+  let checkingControl = false
+  const controlTimer = setInterval(() => {
+    if (checkingControl || abort.signal.aborted) return
+    checkingControl = true
+    void asRole('keel_control', (c) =>
+      c.query(
+        `SELECT 1 FROM managed_ticket_task
+         WHERE id=$1 AND status='RUNNING' AND lease_token=$2
+           AND control_generation=$3 AND lease_until > now()`,
+        [claim.task.id, claim.token, claim.task.control_generation],
+      ),
+    )
+      .then((res) => {
+        if (res.rowCount !== 1) abort.abort()
+      })
+      .catch(() => abort.abort())
+      .finally(() => {
+        checkingControl = false
+      })
+  }, 500)
+  let outcome: Awaited<ReturnType<ManagedTicketStageRunner>>
+  let projectResults: readonly ProjectCheckResult[] | null = null
+  const verifyTimeoutMs = stageWorker.verifyTimeoutMs ?? worker.maxRunMs ?? MANAGED_STAGE_TIMEOUT_MS
+  try {
+    let projectOutcome: ManagedTicketStageResult | null = null
+    if (stage === 'verify' && configuredVerification) {
+      const localChecks = checks.filter((check) => check.kind === 'local')
+      if (localChecks.length > 0 && !stageHasShellCapability(stageDefinition, toolPolicy)) {
+        const failed = await failStage(
+          claim,
+          stageId,
+          'PERMISSION_DENIED',
+          ZERO_USAGE,
+          true,
+          'verify 工具策略没有授予命令执行能力',
+        )
+        return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
+      }
+      const verified = await verifyProjectCommit(
+        {
+          workspace: claim.task.worktree_path,
+          commit: inputCommit,
+          checks: localChecks,
+          signal: abort.signal,
+          timeoutMs: verifyTimeoutMs,
+        },
+        stageWorker.verifyProject,
+      )
+      if (!verified.ok) {
+        const failed = await failVerifyRunner(
+          claim,
+          stageId,
+          verified.error,
+          ZERO_USAGE,
+          binding,
+          verifyHistory,
+        )
+        return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
+      }
+      if (!coversLocalProjectChecks(checks, verified.value)) {
+        const failed = await failStage(
+          claim,
+          stageId,
+          'VERIFICATION_EVIDENCE_MISSING',
+          ZERO_USAGE,
+          true,
+          '隔离执行器结果未覆盖已绑定的全部本地检查',
+        )
+        return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
+      }
+      projectResults = verified.value
+      projectOutcome = {
+        schema_version: '1.0',
+        stage: 'verify',
+        status: 'completed',
+        summary: `隔离执行器已运行 ${localChecks.length} 条本地必要检查，${remoteChecks.length} 条远端检查由 PR 网关核验。`,
+        worktree_head: inputCommit,
+        checks: projectResults.map((check) => ({
+          command: JSON.stringify(check.argv),
+          exit_code: check.exit_code,
+          passed: check.exit_code === 0,
+          output_digest: sha256Text(check.output_excerpt),
+          output_excerpt: check.output_excerpt,
+        })),
+      }
+    }
+    outcome =
+      projectOutcome !== null
+        ? { ok: true, value: { usage: ZERO_USAGE, output: projectOutcome } }
+        : await stageWorker.run(stageInput)
+  } catch (error) {
+    if (stage === 'verify') {
+      const failed = await failVerifyRunner(
+        claim,
+        stageId,
+        makeError('HARNESS_UNAVAILABLE', 'verify worker 启动失败'),
+        ZERO_USAGE,
+        binding,
+        verifyHistory,
+      )
+      return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
+    }
+    const failed = await failNonVerifyHarnessUnavailable(
+      claim,
+      stage,
+      stageId,
+      inputCommit,
+      previous,
+      ZERO_USAGE,
+      error instanceof Error ? error.message : String(error),
+    )
+    return failed.ok ? ok({ tickResult: failed.value, projectResults: null }) : failed
+  } finally {
+    clearInterval(controlTimer)
+    setProgressClosed(true)
+  }
+  return ok({ outcome, projectResults })
+}
+
+/** 校验并处理 `verify` 阶段输出：头部/分支绑定、失败恢复策略与自动/定向返工分流。 */
+export async function validateVerifyStageResult(input: {
+  readonly claim: ManagedTicketClaim
+  readonly ticketPackage: JstackTicketPackage
+  readonly stageId: string
+  readonly stageUsage: Usage
+  readonly result: ManagedTicketStageResult
+  readonly evidence: Record<string, unknown>
+  readonly after: TicketWorktreeState
+  readonly worktree: TicketWorktreeState
+  readonly inputCommit: string
+  readonly projectResults: readonly ProjectCheckResult[] | null
+  readonly reverifySource: ManagedTicketStageRecord | undefined
+  readonly verificationFailed: boolean
+  readonly failedVerifyChecks: readonly NonNullable<ManagedTicketStageResult['checks']>[number][]
+  readonly previous: readonly ManagedTicketStageRecord[]
+  readonly binding: RecoveryBinding
+  readonly verifyHistory: readonly ReturnType<
+    typeof import('./ticket-rework.js').verifyRecoveryHistory
+  >[number][]
+  readonly workflowNode: WorkflowNodeReference | null
+  readonly changedDiffDigest: string
+}): Promise<Result<ManagedTicketTickResult | null>> {
+  const {
+    claim,
+    ticketPackage,
+    stageId,
+    stageUsage,
+    result,
+    evidence,
+    after,
+    worktree,
+    inputCommit,
+    projectResults,
+    reverifySource,
+    verificationFailed,
+    failedVerifyChecks,
+    previous,
+    binding,
+    verifyHistory,
+    workflowNode,
+    changedDiffDigest,
+  } = input
+
+  if (
+    result.status !== 'completed' ||
+    (projectResults === null && (result.checks?.length ?? 0) === 0)
+  ) {
+    return failStage(
+      claim,
+      stageId,
+      'VERIFICATION_EVIDENCE_MISSING',
+      stageUsage,
+      true,
+      result.status !== 'completed'
+        ? `verify 结束状态为 ${result.status}，未达到 completed`
+        : 'verify 输出缺少有效的 checks 证据',
+    )
+  }
+
+  const verifiedHead =
+    result.worktree_head === undefined
+      ? null
+      : await resolveCommit(claim.task.worktree_path, result.worktree_head)
+  const bound = verificationFailed
+    ? result.worktree_head === undefined || verifiedHead === after.head
+    : verifiedHead === after.head
+  if (!bound || after.head !== inputCommit || after.branch !== worktree.branch) {
+    return failStage(
+      claim,
+      stageId,
+      'STALE_EVIDENCE',
+      stageUsage,
+      true,
+      !bound
+        ? `verify 自报 worktree_head（${result.worktree_head ?? '缺失'}）与工作区 HEAD（${after.head}）不一致`
+        : after.head !== inputCommit
+          ? `verify 期间工作区 HEAD（${after.head}）偏离输入提交（${inputCommit}）`
+          : `verify 期间分支（${after.branch}）偏离绑定分支（${worktree.branch}）`,
+    )
+  }
+
+  if (reverifySource !== undefined) {
+    const originalFailures = failedChecks(reverifySource.result)
+    const commands = new Set([
+      ...(result.checks ?? []).map(({ command }) => command),
+      ...(projectResults ?? []).map(({ argv }) => JSON.stringify(argv)),
+    ])
+    if (
+      originalFailures.length === 0 ||
+      originalFailures.some(({ command }) => !commands.has(command))
+    ) {
+      return failStage(
+        claim,
+        stageId,
+        'VERIFICATION_EVIDENCE_MISSING',
+        stageUsage,
+        true,
+        '同提交重验缺少原失败命令的结果',
+      )
+    }
+  }
+
+  if (!verificationFailed) return ok(null)
+
+  if (isVerifyEnvMissingToolsFailure(failedVerifyChecks)) {
+    const failure = verifyCheckFailure(stageId, failedVerifyChecks)
+    const verifyRecovery = {
+      binding,
+      failure,
+      selection: {
+        action: 'decide',
+        reason: 'environment_failure',
+        evidenceRef: stageId,
+        budget: null,
+      } as const,
+    }
+    const recoveryEvidence = {
+      ...evidence,
+      code_rework_deferred: true,
+      recovery: verifyRecovery,
+    }
+    return failStage(
+      claim,
+      stageId,
+      'VERIFY_ENV_MISSING_TOOLS',
+      stageUsage,
+      true,
+      `验证尚未开始，运行机缺少项目验证工具（${verifyFailureSummary(failedVerifyChecks)}）；` +
+        `补齐工具后请运行 keel managed ticket-resume ${claim.task.id} 在同一提交 ${inputCommit} 上重新验证（无需修改代码）`,
+      { evidence: recoveryEvidence, output: { commit: inputCommit, result } },
+    )
+  }
+
+  if (!hasExecuteEvidence(previous, claim, binding, after.branch, changedDiffDigest)) {
+    return failStage(
+      claim,
+      stageId,
+      'VERIFICATION_EVIDENCE_MISSING',
+      stageUsage,
+      true,
+      'verify 失败返工前缺少与当前提交绑定的有效 execute 证据',
+    )
+  }
+
+  const failure = verifyCheckFailure(stageId, failedVerifyChecks)
+  const selection = selectRecovery({
+    stage: 'verify',
+    binding,
+    failure,
+    history: verifyHistory,
+    remaining: verifyRecoveryRemaining(claim),
+  })
+  const verifyRecovery = { binding, failure, selection }
+  const recoveryEvidence = {
+    ...evidence,
+    code_rework_deferred: true,
+    recovery: verifyRecovery,
+  }
+  const reworkAlreadyDispatched = verifyHistory.some((attempt) => attempt.action === 'rework')
+  if (
+    selection.action === 'rework' &&
+    !reworkAlreadyDispatched &&
+    claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT &&
+    claim.attempt + 1 < claim.task.max_attempts
+  ) {
+    return dispatchAutoVerifyRework(
+      claim,
+      stageId,
+      inputCommit,
+      result,
+      recoveryEvidence,
+      stageUsage,
+      verifyRecovery,
+      workflowNode,
+    )
+  }
+  if (
+    selection.action === 'decide' &&
+    !reworkAlreadyDispatched &&
+    claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT &&
+    claim.attempt + 1 < claim.task.max_attempts
+  ) {
+    return pauseForDecision(
+      claim,
+      ticketPackage,
+      stageId,
+      result,
+      recoveryEvidence,
+      stageUsage,
+      'blocked',
+      null,
+      verifyRecovery,
+    )
+  }
+  return failStage(
+    claim,
+    stageId,
+    selection.action !== 'reverify' && claim.task.rework_count >= MANAGED_TICKET_REWORK_LIMIT
+      ? 'REWORK_LIMIT'
+      : 'VERIFICATION_FAILED',
+    stageUsage,
+    selection.action !== 'reverify',
+    verifyFailureSummary(failedVerifyChecks),
+    { evidence: recoveryEvidence, output: { commit: inputCommit, result } },
+  )
+}
+
+/** 校验 `land` 阶段的提交、分支与远端配置。 */
+export async function validateLandStageResult(input: {
+  readonly claim: ManagedTicketClaim
+  readonly stageId: string
+  readonly stageUsage: Usage
+  readonly finalResult: ManagedTicketStageResult
+  readonly after: TicketWorktreeState
+  readonly inputCommit: string
+  readonly repoBinding: RepoActionBinding | null
+}): Promise<Result<ManagedTicketTickResult | null>> {
+  const { claim, stageId, stageUsage, finalResult, after, inputCommit, repoBinding } = input
+  if (finalResult.status !== 'completed' || finalResult.land === undefined) {
+    return failStage(
+      claim,
+      stageId,
+      'STAGE_GATE_FAILED',
+      stageUsage,
+      true,
+      finalResult.status !== 'completed'
+        ? `land 结束状态为 ${finalResult.status}，未达到 completed`
+        : 'land 输出缺少 land 结构化字段',
+    )
+  }
+  const landedCommit = await resolveCommit(claim.task.worktree_path, finalResult.land.commit)
+  if (landedCommit !== after.head || after.head !== inputCommit) {
+    return failStage(
+      claim,
+      stageId,
+      'STALE_EVIDENCE',
+      stageUsage,
+      true,
+      `land 提交（${finalResult.land.commit}）与工作区 HEAD（${after.head}）或输入提交（${inputCommit}）不一致`,
+    )
+  }
+  if (finalResult.land.branch !== after.branch) {
+    return failStage(
+      claim,
+      stageId,
+      'STALE_EVIDENCE',
+      stageUsage,
+      true,
+      `land 分支（${finalResult.land.branch}）与当前工作区分支（${after.branch}）不一致`,
+    )
+  }
+  if (!finalResult.land.branch.startsWith('ai/')) {
+    return failStage(
+      claim,
+      stageId,
+      'STAGE_GATE_FAILED',
+      stageUsage,
+      true,
+      `land 分支 ${finalResult.land.branch} 必须以 ai/ 开头`,
+    )
+  }
+  if (repoBinding === null || finalResult.land.branch === repoBinding.default_branch) {
+    return failStage(
+      claim,
+      stageId,
+      'STAGE_GATE_FAILED',
+      stageUsage,
+      true,
+      repoBinding === null
+        ? '缺少仓库绑定配置，无法校验 land 分支'
+        : `land 分支不能是仓库默认分支 ${repoBinding.default_branch}`,
+    )
+  }
+  if (finalResult.land.action_intent.remote !== 'origin') {
+    return failStage(
+      claim,
+      stageId,
+      'STAGE_GATE_FAILED',
+      stageUsage,
+      true,
+      `land action_intent.remote 必须为 origin，实际为 ${finalResult.land.action_intent.remote}`,
+    )
+  }
+  return ok(null)
+}
+
+/** 持久化 `land` 阶段的完成状态（`branch_ready` 直接 `DONE`，`pr_ready` 入队推送与建 PR 意图）。 */
+export async function persistLandCompletionInTx(
+  c: PoolClient,
+  input: {
+    readonly claim: ManagedTicketClaim
+    readonly stageId: string
+    readonly finalResult: ManagedTicketStageResult
+    readonly ticketPackage: JstackTicketPackage
+    readonly repoBinding: RepoActionBinding
+    readonly workflowNode: WorkflowNodeReference | null
+    readonly head: string
+    readonly changedDiffDigest: string
+    readonly remoteChecks: readonly string[]
+  },
+): Promise<'DONE' | 'WAITING_GATEWAY'> {
+  const {
+    claim,
+    stageId,
+    finalResult,
+    ticketPackage,
+    repoBinding,
+    workflowNode,
+    head,
+    changedDiffDigest,
+    remoteChecks,
+  } = input
+  if (finalResult.land === undefined) {
+    throw makeError('STAGE_GATE_FAILED', 'land 输出缺少 land 结构化字段')
+  }
+  if (ticketPackage.completion_target === 'branch_ready') {
+    assertManagedTicketStatusTransition(claim.task.status, 'DONE', 'CompleteBranch')
+    await c.query(
+      `UPDATE managed_ticket_task SET status='DONE',handoff=$2::jsonb,
+         lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
+      [
+        claim.task.id,
+        JSON.stringify({
+          action: 'branch_ready',
+          remote_url: repoBinding.remote_url,
+          base_branch: repoBinding.default_branch,
+          head_branch: finalResult.land.branch,
+          head_sha: head,
+          baseline_commit: claim.task.baseline_commit,
+          diff_digest: changedDiffDigest,
+          completion_target: 'branch_ready',
+        }),
+      ],
+    )
+  } else {
+    const decision = lastDecisionFromHandoff(claim.task.handoff)
+    const stageRecords = (
+      await c.query<ManagedTicketStageRecord>(
+        'SELECT * FROM managed_ticket_stage WHERE task_id=$1 ORDER BY started_at, stage, attempt',
+        [claim.task.id],
+      )
+    ).rows
+    const policyRow =
+      (
+        await c.query<Record<string, unknown>>(
+          `SELECT ${COMMIT_POLICY_COLUMNS.join(',')} FROM repo WHERE id=$1`,
+          [claim.task.repo_id],
+        )
+      ).rows[0] ?? {}
+    const parsedPolicy = commitPolicyFromRow(policyRow)
+    const policy = parsedPolicy.ok ? parsedPolicy.value : undefined
+    const commitFields = commitFieldsFromHeader(
+      policy,
+      await commitMessage(claim.task.worktree_path, head),
+    )
+    const prTitle = pullRequestTitle({
+      issueTitle: claim.task.ticket_title,
+      ...(policy === undefined ? {} : { policy }),
+      ...(commitFields === undefined ? {} : { commitMessage: commitFields }),
+    })
+    await enqueueActionIntent(c, {
+      task_id: claim.task.id,
+      project_id: claim.task.repo_id,
+      repo_id: claim.task.repo_id,
+      remote_url: repoBinding.remote_url,
+      base_branch: repoBinding.default_branch,
+      head_branch: finalResult.land.branch,
+      head_sha: head,
+      diff_digest: changedDiffDigest,
+      ...(remoteChecks.length === 0 ? {} : { project_required_checks: remoteChecks }),
+      environment: 'production',
+      reversibility: 'reversible',
+      affected_resources: [
+        repoBinding.remote_url,
+        `branch:${finalResult.land.branch}`,
+        `base:${repoBinding.default_branch}`,
+      ],
+      pr_title: prTitle,
+      pr_body: ticketPrBody({
+        taskId: claim.task.id,
+        ticketId: claim.task.ticket_id,
+        ticketTitle: claim.task.ticket_title,
+        baselineCommit: claim.task.baseline_commit,
+        headCommit: head,
+        diffDigest: changedDiffDigest,
+        stages: stageRecords,
+        remoteUrl: repoBinding.remote_url,
+        externalIssue: workflowNode?.external_issue ?? null,
+      }),
+      ...(decision === undefined ? {} : { decision }),
+      created_at: new Date().toISOString(),
+    })
+  }
+  await ticketEvent(c, claim.task.id, 'ManagedTicketCompleted', {
+    stageId,
+    stage: 'land',
+    commit: head,
+    handoff: finalResult.land,
+    completionTarget: ticketPackage.completion_target,
+  })
+  return ticketPackage.completion_target === 'branch_ready' ? 'DONE' : 'WAITING_GATEWAY'
+}

@@ -27,6 +27,7 @@
 | [0019](./0019-post-zero-touch-governance-and-visibility.md) | Post-Zero-Touch 治理分级、受控介入通道与可见性增强 | **Accepted** — 2026-12-04，Spec #240，T1 #244 |
 | [0020](./0020-remove-legacy-v01-and-linux-sandbox.md) | 清理 legacy-v01 工作线并接入 Linux bubblewrap 执行沙箱 | **Accepted**（沙箱条款已由 [0021](./0021-host-harness-execution-and-codex.md) 取代） |
 | [0021](./0021-host-harness-execution-and-codex.md) | 退役执行器沙箱、归还用户 Harness 配置并接入 Codex | **Accepted** — 2026-12-05，Owner 明确授权 |
+| [0022](./0022-retire-ceremony-subsystems.md) | 退役 JT-01 独立调查、JT-05 记忆摘要、JT-07 试运行账本与自动化令牌通道 | **Accepted** — 2026-12-06，架构收敛 `slim-50` |
 
 ## Status 语义
 
@@ -37,5 +38,4 @@
 | `Superseded by NNNN` | 被后续决策取代，**保留不删** |
 
 ⚠️ 标记表示该 ADR 依赖的外部事实**尚未查证完成**（本次会话推理网关持续 429）。
-待查证清单见各 ADR 的 Consequences 与
-`docs/archive/tasks/2026-08/08-22-keel-architecture-framework/research/`。
+待查证清单见各 ADR 的 Consequences 与 Git 标签 `archive/legacy-v01-final` 中的研究记录。

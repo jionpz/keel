@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { makeError, ok } from '../contracts/errors.js'
+import { ok } from '../contracts/errors.js'
 import type { GitPushGateway } from '../contracts/git-push.js'
 import type { ManagedTicketDecisionRunner } from '../contracts/managed.js'
 import { ZERO_USAGE } from '../contracts/types.js'
@@ -16,11 +16,6 @@ import {
   recordProjectDecision,
   revokeDelegationPolicy,
 } from '../control/managed/decision-store.js'
-import {
-  createProjectMemorySummary,
-  getProjectMemoryState,
-} from '../control/managed/memory-store.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../control/managed/route-test-utils.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import type { ServiceSignalSource } from '../control/service/runtime.js'
@@ -30,6 +25,7 @@ import { GitHubProvider } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../generated/managed.js'
 import { sha256Text } from '../shared/canonical-json.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../test-support/route-test-utils.js'
 import { serveMain } from './service.js'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -833,8 +829,6 @@ const SERVICE_FAST_ARGS = [
   '25',
   '--checks-interval',
   '25',
-  '--memory-interval',
-  '25',
 ] as const
 
 const tempDirs: string[] = []
@@ -843,7 +837,7 @@ const closeFns: Array<() => Promise<void>> = []
 beforeEach(async () => {
   process.exitCode = 0
   await asOwner((c) =>
-    c.query('TRUNCATE repo, managed_package, feedback, worker_health RESTART IDENTITY CASCADE'),
+    c.query('TRUNCATE repo, managed_package, worker_health RESTART IDENTITY CASCADE'),
   )
 })
 
@@ -898,11 +892,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
       acquireLock: makeFakeLockAcquire(),
       signals,
       worker,
-      infer: async () => ({
-        ok: false as const,
-        error: makeError('NOT_FOUND', 'unused in ticket e2e'),
-        usage: ZERO_USAGE,
-      }),
       push: pushGateway,
       provider,
     })
@@ -1005,11 +994,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
       acquireLock: makeFakeLockAcquire(),
       signals,
       worker,
-      infer: async () => ({
-        ok: false as const,
-        error: makeError('NOT_FOUND', 'unused'),
-        usage: ZERO_USAGE,
-      }),
       push: pushGateway,
       provider,
     })
@@ -1052,7 +1036,7 @@ describe('serveMain 零干预交付端到端集成测试', () => {
     })
   })
 
-  it('天问 E2 自主接纳与记忆自动发布：memory 将陈旧 DRAFT 升为 ACTIVE 后，天问基于委托策略自主放行并闭环合并', async () => {
+  it('天问 E2 自主接纳与直接规则检索：天问读取有效项目决定并基于委托策略自主放行闭环合并', async () => {
     const base = await mkdtemp(join(tmpdir(), 'keel-zt-3-'))
     tempDirs.push(base)
 
@@ -1099,16 +1083,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
       created_at: PAST,
     })
     if (!decisionRes.ok) throw new Error(decisionRes.error.detail)
-
-    // 先创建一个未发布的 DRAFT 摘要（active_summary_id 仍为空），交由 serveMain 中的 memory 组件自动发布
-    const initialDraft = await createProjectMemorySummary({
-      project_id: repoId,
-      generated_by: 'test-seed-draft',
-      now: PAST,
-    })
-    if (!initialDraft.ok) throw new Error(initialDraft.error.detail)
-    const stateBefore = await getProjectMemoryState(repoId)
-    expect(stateBefore.ok && stateBefore.value.active_summary_id === null).toBe(true)
 
     const docDelegationPolicy = zeroTouchMergePolicy(repoId, [
       {
@@ -1169,11 +1143,7 @@ describe('serveMain 零干预交付端到端集成测试', () => {
 
     const worker = createScriptedWorker({
       failFirstReview: true,
-      blockExecuteForDecisionOnce: async (round) => {
-        if (round < 1) return false
-        const memState = await getProjectMemoryState(repoId)
-        return memState.ok && memState.value.active_summary_id !== null
-      },
+      blockExecuteForDecisionOnce: async (round) => round >= 1,
       editFiles: async (workspace, round) => {
         if (round === 1) {
           await writeFile(join(workspace, 'src', 'index.ts'), 'export const version = 2\n')
@@ -1191,11 +1161,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
       acquireLock: makeFakeLockAcquire(),
       signals,
       worker,
-      infer: async () => ({
-        ok: false as const,
-        error: makeError('NOT_FOUND', 'unused'),
-        usage: ZERO_USAGE,
-      }),
       push: pushGateway,
       provider,
     })
@@ -1226,13 +1191,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
 
     await stopService()
     expect(process.exitCode).toBe(0)
-
-    const memAfter = await getProjectMemoryState(repoId)
-    expect(memAfter.ok).toBe(true)
-    if (memAfter.ok) {
-      expect(memAfter.value.active_summary_id).not.toBeNull()
-      expect(memAfter.value.active_summary_version).toBeGreaterThanOrEqual(1)
-    }
 
     const resolution = await asRole('keel_control', (c) =>
       c.query<{ disposition: string; evidence_grade: string }>(
@@ -1284,11 +1242,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
       acquireLock: makeFakeLockAcquire(),
       signals: signalsPhase1,
       worker,
-      infer: async () => ({
-        ok: false as const,
-        error: makeError('NOT_FOUND', 'unused'),
-        usage: ZERO_USAGE,
-      }),
       push: pushGateway,
       provider,
     })
@@ -1343,11 +1296,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
       acquireLock: makeFakeLockAcquire(),
       signals: signalsPhase2,
       worker,
-      infer: async () => ({
-        ok: false as const,
-        error: makeError('NOT_FOUND', 'unused'),
-        usage: ZERO_USAGE,
-      }),
       push: pushGateway,
       provider,
     })

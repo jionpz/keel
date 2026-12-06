@@ -6,6 +6,7 @@ import type {
   DecisionResolution,
   DelegationPolicyVersion,
   ProjectDecision,
+  TianwenDecision,
   TianwenProposal,
 } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
@@ -15,6 +16,7 @@ const ajv = new Ajv2020({ allErrors: true })
 const validators = {
   request: ajv.compile<DecisionRequest>(MANAGED_SCHEMAS.decision_request),
   proposal: ajv.compile<TianwenProposal>(MANAGED_SCHEMAS.tianwen_proposal),
+  tianwenDecision: ajv.compile<TianwenDecision>(MANAGED_SCHEMAS.tianwen_decision),
   resolution: ajv.compile<DecisionResolution>(MANAGED_SCHEMAS.decision_resolution),
   decision: ajv.compile<ProjectDecision>(MANAGED_SCHEMAS.project_decision),
   policy: ajv.compile<DelegationPolicyVersion>(MANAGED_SCHEMAS.delegation_policy),
@@ -34,6 +36,10 @@ export function validateTianwenProposal(value: unknown): Result<TianwenProposal>
   return validated(validators.proposal, value)
 }
 
+export function validateTianwenDecision(value: unknown): Result<TianwenDecision> {
+  return validated(validators.tianwenDecision, value)
+}
+
 export function validateDecisionResolution(value: unknown): Result<DecisionResolution> {
   return validated(validators.resolution, value)
 }
@@ -50,8 +56,6 @@ export function decisionRequestDigest(request: DecisionRequest): string {
   return sha256CanonicalJson({
     project_id: request.project_id,
     repo_id: request.repo_id,
-    managed_task_id: request.managed_task_id ?? null,
-    managed_question_id: request.managed_question_id ?? null,
     task_id: request.task_id ?? null,
     node_id: request.node_id ?? null,
     attempt_id: request.attempt_id ?? null,

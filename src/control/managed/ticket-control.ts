@@ -1,14 +1,19 @@
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
-import type { ManagedTicketStageName, ManagedTicketTask } from '../../contracts/managed.js'
+import type {
+  ManagedTicketStageName,
+  ManagedTicketStatus,
+  ManagedTicketTask,
+} from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import { blockPendingActionsInTx, type ManagedActionControlBoundary } from './action-control.js'
 import { ticketHasBoundCheckTarget } from './check-store.js'
+import { adoptManagedTicketCommitInTx, assessTicketResumeWorktree } from './ticket-resume.js'
+import { expandManagedTicketScopeInTx } from './ticket-scope.js'
 import {
-  adoptManagedTicketCommitInTx,
-  assessTicketResumeWorktree,
-  expandManagedTicketScopeInTx,
-} from './ticket-runtime.js'
-import { ticketEvent } from './ticket-store.js'
+  assertManagedTicketStatusTransition,
+  ticketEvent,
+  validateManagedTicketStatusTransition,
+} from './ticket-store.js'
 import { snapshotAndResetWorktree } from './ticket-workspace.js'
 import { lockWorkflowForTaskResumeInTx, syncWorkflowOnTaskResumeInTx } from './workflow-store.js'
 
@@ -58,6 +63,13 @@ async function controlTicket(
     if (preflight === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
     if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(preflight.status))
       return err(makeError('CONFLICT', `ticket task 当前是 ${preflight.status}，不能人工控制`))
+    const transitionCheck = validateManagedTicketStatusTransition(
+      preflight.status as ManagedTicketStatus,
+      target,
+      target === 'PAUSED' ? undefined : 'CancelTicket',
+      { allowSameNonTerminal: target === 'PAUSED' },
+    )
+    if (!transitionCheck.ok) return transitionCheck
 
     let boundary: ManagedActionControlBoundary
     try {
@@ -148,6 +160,7 @@ export async function resumeManagedTicket(
     if (row === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
     if (row.status !== 'PAUSED')
       return err(makeError('CONFLICT', `ticket task 当前是 ${row.status}，不是 PAUSED`))
+    assertManagedTicketStatusTransition(row.status, 'READY', 'ResumeTicket')
     if (await ticketHasBoundCheckTarget(taskId, c))
       return err(
         makeError(

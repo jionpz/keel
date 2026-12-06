@@ -1,4 +1,4 @@
-/** JT-01 managed CLI：参数拒绝与 worker 认领前置检查。 */
+/** managed CLI：参数拒绝与 worker / workflow 接线验证。 */
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -6,25 +6,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../control/managed/route-test-utils.js'
-import { getManagedTask } from '../control/managed/store.js'
+import {
+  commitManagedWorkflowPlan,
+  createManagedWorkflow,
+} from '../control/managed/workflow-runtime.js'
 import { asOwner, closePool } from '../fact/db.js'
-import { createManagedTicketWorker, managedMain } from './managed.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../test-support/route-test-utils.js'
+import { managedMain } from './managed.js'
+import { createManagedTicketWorker } from './managed-worker.js'
 
 const run = promisify(execFile)
-
-const WORKFLOW = {
-  protocol_version: '1.0',
-  workflow_id: 'jstack',
-  mode: 'investigation',
-  source_commit: 'fixture',
-  stages: ['execute'],
-  instructions: {
-    route: '| Question | investigation | execute only |',
-    stages: '| execute |',
-    execute: '只读调查并引用事实。',
-  },
-}
 
 const ENV_KEYS = [
   'PATH',
@@ -79,77 +70,24 @@ async function expectRejected(argv: readonly string[], message?: string): Promis
   error.mockRestore()
 }
 
-async function seedReadyTask(): Promise<{ taskId: string; root: string; packagePath: string }> {
-  const base = await mkdtemp(join(tmpdir(), 'keel-managed-cli-'))
-  const root = join(base, 'repo')
-  await mkdir(root, { recursive: true })
-  await git(root, 'init', '-b', 'main')
-  await git(root, 'config', 'user.name', 'Keel Test')
-  await git(root, 'config', 'user.email', 'keel@example.test')
-  await git(root, 'config', 'commit.gpgsign', 'false')
-  await writeFile(join(root, 'README.md'), '项目事实：源码只读。', 'utf8')
-  await git(root, 'add', 'README.md')
-  await git(root, 'commit', '-m', 'init')
-  const packagePath = join(base, 'workflow.json')
-  await writeFile(packagePath, JSON.stringify(WORKFLOW), 'utf8')
-  const repoId = randomUUID()
-  await asOwner((c) =>
-    c.query(
-      `INSERT INTO repo(id,provider,remote_url,default_branch,local_path)
-       VALUES($1,'local',$2,'main',$3)`,
-      [repoId, `file://${root}`, root],
-    ),
-  )
-  const output = vi.spyOn(console, 'log').mockImplementation(() => undefined)
-  await managedMain([
-    'investigate',
-    '--repo',
-    repoId,
-    '--question',
-    '说明项目约束',
-    '--package',
-    packagePath,
-  ])
-  expect(process.exitCode).not.toBe(1)
-  const taskId = String(output.mock.calls[0]?.[0] ?? '')
-  output.mockRestore()
-  expect(taskId).toMatch(/^[0-9a-f-]{36}$/i)
-  return { taskId, root: base, packagePath }
-}
-
 describe('managed CLI · 参数拒绝', () => {
   it('拒绝未知子命令、未知/重复选项、空值、非法 UUID 和非法 interval', async () => {
     await expectRejected(['unknown'], '用法')
     await expectRejected(
-      ['investigate', '--repo', randomUUID(), '--question', 'q', '--package', 'x', '--extra', 'v'],
+      ['ticket-answer', randomUUID(), '--revision', '1', '--option', 'option-1', '--extra', 'v'],
       '未知选项',
     )
     await expectRejected(
-      [
-        'investigate',
-        '--repo',
-        randomUUID(),
-        '--repo',
-        randomUUID(),
-        '--question',
-        'q',
-        '--package',
-        'x',
-      ],
+      ['ticket-answer', randomUUID(), '--revision', '1', '--revision', '2', '--option', 'option-1'],
       '重复',
     )
     await expectRejected(
-      ['investigate', '--repo', randomUUID(), '--question', '   ', '--package', 'x'],
+      ['ticket-answer', randomUUID(), '--revision', '1', '--option', '   '],
       '不能为空',
     )
-    await expectRejected(['status', 'not-a-uuid'], 'UUID')
-    await expectRejected(['worker', '--interval', '0'], '正整数')
-    await expectRejected(['memory-status', 'not-a-uuid'], 'UUID')
-    await expectRejected(['memory-summary', '--generated-by', 'local-operator'], '用法')
-    await expectRejected(
-      ['memory-retrieve', randomUUID(), '--query', '报告', '--budget-entries', '0'],
-      '正整数',
-    )
+    await expectRejected(['ticket-status', 'not-a-uuid'], 'UUID')
+    await expectRejected(['action-reconcile', '--interval', '0'], '正整数')
+    await expectRejected(['rule-promote', '--key', 'report.language'], '用法')
   })
 })
 
@@ -250,8 +188,8 @@ describe('managed worker · 按阶段选择 Harness', () => {
   })
 })
 
-describe('managed CLI · ticket-stages 输出', () => {
-  it('阶段 result 连同 claim 原样输出，不改变既有 JSON 形状', async () => {
+describe('managed CLI · ticket-status 输出', () => {
+  it('正确返回受管工单状态摘要与节点信息', async () => {
     await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
     const repoId = randomUUID()
     const taskId = randomUUID()
@@ -269,35 +207,21 @@ describe('managed CLI · ticket-stages 输出', () => {
          ) VALUES($1,$2,$3,'#193','控制台阶段摘要','abc1234','/tmp/keel-cli-ticket','execute')`,
         [taskId, repoId, digest],
       )
-      await c.query(
-        `INSERT INTO managed_ticket_stage(
-           id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,
-           input_digest,result
-         ) VALUES($1,$2,'execute',1,'SUCCEEDED',$3,'abc1234','abc1234',$4,$5::jsonb)`,
-        [
-          randomUUID(),
-          taskId,
-          digest,
-          'b'.repeat(64),
-          JSON.stringify({ claim: '按节点展示阶段收据', summary: '技术证据保持原样' }),
-        ],
-      )
     })
 
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     try {
-      await managedMain(['ticket-stages', taskId])
+      await managedMain(['ticket-status', taskId])
       expect(process.exitCode).not.toBe(1)
-      const rows = JSON.parse(String(log.mock.calls.at(-1)?.[0] ?? '[]')) as Array<
-        Record<string, unknown>
+      const status = JSON.parse(String(log.mock.calls.at(-1)?.[0] ?? '{}')) as Record<
+        string,
+        unknown
       >
-      expect(rows).toHaveLength(1)
-      expect(rows[0]).toMatchObject({
-        task_id: taskId,
-        stage: 'execute',
-        attempt: 1,
-        status: 'SUCCEEDED',
-        result: { claim: '按节点展示阶段收据', summary: '技术证据保持原样' },
+      expect(status).toMatchObject({
+        id: taskId,
+        ticket_id: '#193',
+        ticket_title: '控制台阶段摘要',
+        current_stage: 'execute',
       })
     } finally {
       log.mockRestore()
@@ -306,7 +230,7 @@ describe('managed CLI · ticket-stages 输出', () => {
 })
 
 describe('managed CLI · workflow 接线', () => {
-  it('创建、导入计划、查询和列出 route workflow', async () => {
+  it('查询、列出 route workflow 与拒绝冲突恢复参数', async () => {
     await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
     const base = await mkdtemp(join(tmpdir(), 'keel-workflow-cli-'))
     const repo = join(base, 'repo')
@@ -327,33 +251,21 @@ describe('managed CLI · workflow 接线', () => {
         ),
       )
       const routePath = join(base, 'route.json')
-      const planPath = join(base, 'plan.json')
       await writeFile(
         routePath,
         JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' })),
       )
-      await writeFile(planPath, JSON.stringify(fixtureRoutePlan('S', 1)))
+      const created = await createManagedWorkflow(repoId, routePath, '实现 fixture', {
+        scopePaths: ['src'],
+        worktreeRoot: join(base, 'worktrees'),
+      })
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+      const workflowId = created.value
+      const planned = await commitManagedWorkflowPlan(workflowId, fixtureRoutePlan('S', 1), false)
+      expect(planned.ok).toBe(true)
 
       const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
-      await managedMain([
-        'workflow-create',
-        '--repo',
-        repoId,
-        '--package',
-        routePath,
-        '--worktree-root',
-        join(base, 'worktrees'),
-        '--scope',
-        'src',
-        '--request',
-        '实现 fixture',
-      ])
-      expect(process.exitCode).not.toBe(1)
-      const workflowId = String(log.mock.calls.at(-1)?.[0] ?? '')
-      expect(workflowId).toMatch(/^[0-9a-f-]{36}$/i)
-
-      await managedMain(['workflow-plan', '--workflow', workflowId, '--plan', planPath])
-      expect(process.exitCode).not.toBe(1)
       await managedMain(['workflow-status', workflowId])
       const status = JSON.parse(String(log.mock.calls.at(-1)?.[0] ?? '{}')) as {
         projection: string
@@ -385,55 +297,6 @@ describe('managed CLI · workflow 接线', () => {
       await expectRejected(['ticket-resume', randomUUID(), '--expand-scope'], '缺少值')
     } finally {
       await rm(base, { recursive: true, force: true })
-    }
-  })
-})
-
-describe('managed worker · harness 预检早于认领', () => {
-  it('坏 harness 或缺少 omp 时 READY 任务保持未认领', async () => {
-    await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
-    const { taskId, root } = await seedReadyTask()
-    try {
-      await expectRejected(['worker', '--once', '--task', taskId, '--harness', 'bad'], 'harness')
-      let task = await getManagedTask(taskId)
-      expect(task?.status).toBe('READY')
-      expect(task?.attempts).toBe(0)
-
-      const emptyPath = await mkdtemp(join(tmpdir(), 'keel-no-harness-'))
-      process.env.PATH = emptyPath
-      delete process.env.KEEL_MODEL
-      await expectRejected(['worker', '--once', '--task', taskId, '--harness', 'omp'], 'omp CLI')
-      task = await getManagedTask(taskId)
-      expect(task?.status).toBe('READY')
-      expect(task?.attempts).toBe(0)
-      await rm(emptyPath, { recursive: true, force: true })
-    } finally {
-      await rm(root, { recursive: true, force: true })
-    }
-  })
-})
-
-describe('managed CLI · Git 仓库门禁', () => {
-  it('investigate 明确拒绝非 Git 目录', async () => {
-    await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
-    const root = await mkdtemp(join(tmpdir(), 'keel-managed-cli-'))
-    try {
-      const packagePath = join(root, 'workflow.json')
-      await writeFile(packagePath, JSON.stringify(WORKFLOW), 'utf8')
-      const repoId = randomUUID()
-      await asOwner((c) =>
-        c.query(
-          `INSERT INTO repo(id,provider,remote_url,default_branch,local_path)
-           VALUES($1,'local',$2,'main',$3)`,
-          [repoId, `file://${root}`, root],
-        ),
-      )
-      await expectRejected(
-        ['investigate', '--repo', repoId, '--question', '说明项目约束', '--package', packagePath],
-        'git',
-      )
-    } finally {
-      await rm(root, { recursive: true, force: true })
     }
   })
 })

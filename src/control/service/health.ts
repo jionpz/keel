@@ -13,7 +13,6 @@ export const SERVICE_COMPONENT_NAMES = [
   'service',
   'ingress',
   'managed',
-  'memory',
   'outbox',
   'checks',
 ] as const
@@ -23,7 +22,6 @@ export type ServiceComponentName = (typeof SERVICE_COMPONENT_NAMES)[number]
 export const REQUIRED_SERVICE_COMPONENTS = [
   'service',
   'managed',
-  'memory',
   'outbox',
   'checks',
 ] as const satisfies readonly ServiceComponentName[]
@@ -78,7 +76,6 @@ export interface ServiceComponentSnapshot extends ServiceHealthRow {
 export type StatusCounts = Readonly<Record<string, number>>
 
 export interface ServiceQueueSnapshot {
-  readonly managed_tasks: StatusCounts
   readonly tickets: StatusCounts
   readonly workflows: StatusCounts
   readonly workflow_nodes: StatusCounts
@@ -106,7 +103,6 @@ export interface ServiceStatusSnapshot {
   readonly missing_components: readonly ServiceComponentName[]
   readonly queues: ServiceQueueSnapshot
   readonly pending: {
-    readonly questions: number
     readonly decisions: number
     readonly tickets: number
     readonly workflows: number
@@ -116,7 +112,6 @@ export interface ServiceStatusSnapshot {
     readonly tickets: number
     readonly workflows: number
     readonly outbox: number
-    readonly managed_tasks: number
   }
   readonly recovery: ServiceRecoverySnapshot
 }
@@ -289,7 +284,6 @@ export async function readServiceStatus(
     const expected = expectedComponents(healthRows.rows)
 
     const queues: ServiceQueueSnapshot = {
-      managed_tasks: await statusCounts(c, 'managed_task'),
       tickets: await statusCounts(c, 'managed_ticket_task'),
       workflows: await statusCounts(c, 'managed_workflow'),
       workflow_nodes: await statusCounts(c, 'managed_workflow_node'),
@@ -299,10 +293,6 @@ export async function readServiceStatus(
     }
 
     const pending = {
-      questions: await scalar(
-        c,
-        `SELECT count(*)::int AS count FROM managed_question WHERE status <> 'RESOLVED'`,
-      ),
       decisions: sumStatuses(queues.decisions, ['OPEN', 'PROCESSING', 'WAITING_HUMAN']),
       tickets: sumStatuses(queues.tickets, [
         'READY',
@@ -342,7 +332,6 @@ export async function readServiceStatus(
       tickets: activeFailedTickets,
       workflows: queues.workflows.FAILED ?? 0,
       outbox: queues.outbox.FAILED ?? 0,
-      managedTasks: queues.managed_tasks.FAILED ?? 0,
     }
 
     const recovery: ServiceRecoverySnapshot = {
@@ -367,7 +356,7 @@ export async function readServiceStatus(
       !unhealthy &&
       (recovery.uncertain_actions > 0 ||
         recovery.blocked_actions > 0 ||
-        deadLetter.tickets + deadLetter.workflows + deadLetter.outbox + deadLetter.managedTasks > 0)
+        deadLetter.tickets + deadLetter.workflows + deadLetter.outbox > 0)
     const state = unhealthy ? 'unhealthy' : degraded ? 'degraded' : 'healthy'
 
     return {
@@ -384,7 +373,6 @@ export async function readServiceStatus(
         tickets: deadLetter.tickets,
         workflows: deadLetter.workflows,
         outbox: deadLetter.outbox,
-        managed_tasks: deadLetter.managedTasks,
       },
       recovery,
     }

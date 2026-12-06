@@ -11,19 +11,15 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { fixtureRoutePackage } from '../control/managed/route-test-utils.js'
 import { asOwner, closePool } from '../fact/db.js'
+import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import { registerRepoMain } from './register-repo.js'
 
 let sandbox: string
 
 beforeEach(async () => {
   sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'keel-register-')))
-  await asOwner((c) =>
-    c.query(
-      'TRUNCATE artifact, event, task_feedback, run, task, feedback, repo RESTART IDENTITY CASCADE',
-    ),
-  )
+  await asOwner((c) => c.query('TRUNCATE repo RESTART IDENTITY CASCADE'))
   process.exitCode = undefined
 })
 

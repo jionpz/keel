@@ -129,8 +129,7 @@ archive 要求 ticket 达到其固定目标：`branch_ready` 必须为 `DONE`，
 |---|---|
 | `managed_decision_request` | `OPEN` → `PROCESSING` → `WAITING_HUMAN` / `RESOLVED`；可取消为 `CANCELLED`，旧 revision 被新 revision 取代为 `SUPERSEDED`；见 `decision-store.ts` |
 | `managed_decision_resolution` | revision 下唯一决议，保留真实人工与委托来源；天问 proposal 经 `decision-acceptor.ts` 接纳，不伪装成 HumanApproved |
-| `managed_project_decision` / `managed_delegation_policy` | 通过版本、适用范围、撤销和替代字段判定有效性，不能只看最新版本号；见 `decision-acceptance.md` |
-| `managed_project_memory_summary` | `DRAFT`、`ACTIVE`、`SUPERSEDED`、`ROLLED_BACK`、`REJECTED`；由有效项目决定重建，epoch/水位改变使旧视图失效；见 `memory-store.ts` |
+| `managed_project_decision` / `managed_delegation_policy` | 通过版本、适用范围、撤销和替代字段判定有效性，不能只看最新版本号；直接规则查询见 `project-decision-query.ts`与 `decision-acceptance.md` |
 
 `WAITING_HUMAN` 是持久等待，不是进程存活承诺；答复必须携带 request id 和 revision。
 “批准继续”不等于生产动作许可，动作网关仍重新检验有效授权和当前证据。
@@ -153,10 +152,10 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
   - 若开启仓库加审（`elevated_review = 'on'`）且改动命中 `elevated_paths`（且未命中红线），阶段执行按 workflow 创建时快照在普通 `review` 0 findings 后追加独立加审（绑定 `reviewed_commit`、`diff_digest` 与遍数）；`merge_pr` 签发 `ExecutionPermit` 前重读实时 `repo` 配置，若缺有效加审证据或加审不可用则自动降级为 `PR_READY + WAITING_HUMAN`（`merge_pr.elevated_review`）；
 - `DelegationPolicyVersion` 对 `merge_pr` 声明了精确匹配（非通配符）的 `resource_selectors`、`environments`、`reversibility` 与 `required_checks`；策略撤销或分支 `behind` 会在 `acquireExecutingPermit` / `executeMergeClaim` 阶段重新校验并阻断或同步返工。
 - PR 必需检查红灯（`PR_CHECKS_FAILED`）先由 `check-rework.ts` 在重试与授权预算内自动派发修复返工；执行进程、租约、outbox、PR 与 CI 各有独立状态，不能从其中一个推断另一个成功。
-- 停留在 `WAITING_HUMAN`（如 `merge_pr.redline` / `merge_pr.elevated_review` / `merge_pr.review_rework_limit`）或 `PR_READY` 的 PR 任务，除了触发包含降级原因、命中路径、PR 链接与 `head_sha` 的丰富 GitHub `waiting_human` 回写外，也可由控制台或受限自动化机器通道（`/api/v1/automation/*`，绑定按仓库隔离的 `keel_at_...` 令牌及全量只增审计）经 `pr-decision-control.ts` 严格校验 `head_sha` 后提供三类受控处置：
+- 停留在 `WAITING_HUMAN`（如 `merge_pr.redline` / `merge_pr.elevated_review` / `merge_pr.review_rework_limit`）或 `PR_READY` 的 PR 任务，除了触发包含降级原因、命中路径、PR 链接与 `head_sha` 的丰富 GitHub `waiting_human` 回写外，也可由控制台会话 API 或本机 CLI 经 `pr-decision-control.ts` 严格校验 `head_sha` 后提供三类受控处置：
   - `approve`：记录 `human_confirmed` 决议并入队绑定当前 `head_sha` 与 `decision` 的 `merge_pr` 意图进入 `MERGING`（已批准对应层级的门禁不再重复降级）；
   - `reject`：记录决议、关闭远端 PR 并取消任务与工作流节点（`CANCELLED`），递增 `control_generation` 并回写取消原因；
-  - `rework`（及受信外部 `review:v1 verdict=changes` 轮询 `pr-review-poller.ts`，以及 `submit_evidence` 外部评审通道）：在 `pr_rework_count` 未超限时记录 `managed_pr_review_revision`、失效 `verify`/`review`/`land` 证据，带意见回到 `execute` 生成新提交重走完整门禁与 PR 更新，超限则停在 `WAITING_HUMAN` 并回写；此外 `submit_evidence` 提交 `verdict = pass` 的零开放发现外部加审证据可补足 `merge_pr.elevated_review` 遍数要求并解除该层等待，但绝不允许绕过 `merge_pr.redline`。
+  - `rework`（及受信外部 `review:v1 verdict=changes` 轮询 `pr-review-poller.ts`）：在 `pr_rework_count` 未超限时记录 `managed_pr_review_revision`、失效 `verify`/`review`/`land` 证据，带意见回到 `execute` 生成新提交重走完整门禁与 PR 更新，超限则停在 `WAITING_HUMAN` 并回写。
 
 `PR_CHECKS_FAILED` 的检查红灯与观测超时可以请求人工 `DecisionRequest`。若绑定的 PR
 仍开放，且原授权、控制代次、分支、提交和 diff 全部通过复核，可由操作员答复精确
@@ -164,29 +163,19 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 执行预算和返工预算保留。观测结算须持相同 token 与尚未过期的租约。
 等待答复期间可只读对账。已合并、关闭未合并和 head 漂移会分别报告。
 
-## 调查影子路径与保留边界
+## 保留边界
 
-JT-01 调查仍有独立的 `managed_task` 与 `managed_question`：
-
-- task 为 `READY`、`RUNNING`、`WAITING_TIANWEN`、`WAITING_HUMAN`、`DONE`、
-  `FAILED`、`CANCELLED`，phase 为 `investigate` / `tianwen`；调查读取锚定
-  `managed_task.baseline_commit` 的 Git 快照。
-- question 为 `OPEN`、`WAITING_HUMAN`、`RESOLVED`，由 `runtime.ts` / `store.ts`
-  推进；调查 `DONE` 只表示报告完成，不代表 ticket 代码已交付。
-- 调查决策只走 DecisionRequest 台账；缺台账的旧天问结算明确失败
-  `DECISION_REQUEST_MISSING`，人工答复拒绝。历史建议和问题保留查询，不再运行旧建议协议。
+- JT-01 独立只读调查平行引擎及四表记忆摘要/试运行账本已按 [ADR-0022](./adr/0022-retire-ceremony-subsystems.md) 退役；所有研发与调查任务统一由 `managed_workflow` + `managed_ticket_task` 承载。
 - `managed_issue_claim` 的 `ACTIVE` / `RELEASED` 表示 issue 所有权，不是执行完成态。
-- service 角色健康、trial 窗口与备份恢复各有生命周期，分别见
-  [service-runtime](./spec/backend/service-runtime.md) 和
-  [trial-readiness](./spec/backend/trial-readiness.md)。
+- service 角色健康与重启恢复边界见 [service-runtime](./spec/backend/service-runtime.md)。
 
-`managed workflow-*` / `ticket-*`、`keel run`、`keel poller` 与 `keel serve` 是当前仅存的 managed 运行入口（`legacy-v01` 独立引擎与 `migrate-repo` 已移除，历史库表只作归档保留）。
+`keel serve` 是当前唯一的常驻运行入口，`managed <workflow-*|ticket-*|policy-*|action-*|rule-promote>` 为控制与排障 CLI（`legacy-v01` 独立引擎与 `migrate-repo` 已移除，历史库表只作归档保留）。
 
 ## 规范状态转移表（C4 双向校验）
 
 下列两张转移表与 [`src/control/managed/state-machine.ts`](../src/control/managed/state-machine.ts) 逐行双向同步，由 `pnpm run check:transitions` 强制门禁校验（C4）。
 
-### Workflow 状态转移表（MW-001 ~ MW-020）
+### Workflow 状态转移表（MW-001 ~ MW-034）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -210,8 +199,22 @@ JT-01 调查仍有独立的 `managed_task` 与 `managed_question`：
 | `MW-018` | `WAITING_HUMAN` | `WorkflowCancel` | `CANCELLED` | 静止边界校验通过且 graph_version 匹配 |
 | `MW-019` | `WAITING_GATEWAY` | `WorkflowCancel` | `CANCELLED` | 静止边界校验通过且 graph_version 匹配 |
 | `MW-020` | `PAUSED` | `WorkflowCancel` | `CANCELLED` | 静止边界校验通过且 graph_version 匹配 |
+| `MW-021` | `WAITING_HUMAN` | `ClaimWorkflow` | `RUNNING` | 节点状态更新后由协调认领触发同步 |
+| `MW-022` | `WAITING_GATEWAY` | `ClaimWorkflow` | `RUNNING` | 网关结果落盘后由协调认领触发同步 |
+| `MW-023` | `PAUSED` | `ClaimWorkflow` | `RUNNING` | 子任务恢复或检查重跑后触发同步认领 |
+| `MW-024` | `ROUTING` | `WorkflowFailed` | `FAILED` | 规划尝试预算耗尽且无已归档进度 |
+| `MW-025` | `ROUTING` | `AggregatePaused` | `PAUSED` | 规划尝试预算耗尽且保留已归档进度 |
+| `MW-026` | `READY` | `WorkflowFailed` | `FAILED` | 认领前确认 attempts 耗尽且无已归档进度 |
+| `MW-027` | `READY` | `AggregatePaused` | `PAUSED` | 认领前确认 attempts 耗尽且保留已归档进度 |
+| `MW-028` | `READY` | `AggregateWaitingHuman` | `WAITING_HUMAN` | CI 返工超限等子事件升级人工确认 |
+| `MW-029` | `PAUSED` | `AggregateWaitingHuman` | `WAITING_HUMAN` | CI 返工超限等子事件升级人工确认 |
+| `MW-030` | `WAITING_GATEWAY` | `AggregateWaitingHuman` | `WAITING_HUMAN` | CI 返工超限等子事件升级人工确认 |
+| `MW-031` | `WAITING_HUMAN` | `AggregateWaitingGateway` | `WAITING_GATEWAY` | PR 人工批准入队 merge_pr 网关执行 |
+| `MW-032` | `READY` | `AggregateWaitingGateway` | `WAITING_GATEWAY` | PR 批准入队 merge_pr 网关执行 |
+| `MW-033` | `PAUSED` | `AggregateWaitingGateway` | `WAITING_GATEWAY` | PR 批准入队 merge_pr 网关执行 |
+| `MW-034` | `RUNNING` | `RoutingBackoff` | `ROUTING` | ROUTING 规划暂时不可用按退避回退重排 |
 
-### Ticket 状态转移表（MT-001 ~ MT-032）
+### Ticket 状态转移表（MT-001 ~ MT-053）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -247,9 +250,30 @@ JT-01 调查仍有独立的 `managed_task` 与 `managed_question`：
 | `MT-030` | `PR_READY` | `CancelTicket` | `CANCELLED` | 人工 reject 关 PR 或工作流取消 |
 | `MT-031` | `PR_CHECKS_FAILED` | `ManualReobserve` | `CHECKING` | 人工批准重新观测同一提交 required checks |
 | `MT-032` | `MERGED` | `ArchiveMerged` | `DONE` | completion_target=merged 节点归档收口 |
+| `MT-033` | `READY` | `FailTicket` | `FAILED` | 认领前确认 attempts 耗尽且无重试预算 |
+| `MT-034` | `READY` | `PauseTicket` | `PAUSED` | 人工暂停尚未认领的任务 |
+| `MT-035` | `WAITING_HUMAN` | `PauseTicket` | `PAUSED` | 人工暂停等待人工决策的任务 |
+| `MT-036` | `PR_OPENED` | `PauseTicket` | `PAUSED` | 人工暂停已开 PR 待检任务 |
+| `MT-037` | `CHECKING` | `PauseTicket` | `PAUSED` | 人工暂停 checks 观测中的任务 |
+| `MT-038` | `PR_READY` | `PauseTicket` | `PAUSED` | 人工暂停已就绪待合并的任务 |
+| `MT-039` | `PR_CHECKS_FAILED` | `PauseTicket` | `PAUSED` | 人工暂停 checks 失败待恢复的任务 |
+| `MT-040` | `RUNNING` | `CancelTicket` | `CANCELLED` | 停止无活跃阶段与外部动作的执行中任务 |
+| `MT-041` | `WAITING_GATEWAY` | `CancelTicket` | `CANCELLED` | 所属工作流或人工取消静止边界网关任务 |
+| `MT-042` | `CHECKING` | `CancelTicket` | `CANCELLED` | 所属工作流或人工取消 checks 观测中任务 |
+| `MT-043` | `PR_CHECKS_FAILED` | `CancelTicket` | `CANCELLED` | 所属工作流或人工取消 checks 失败任务 |
+| `MT-044` | `MERGING` | `CancelTicket` | `CANCELLED` | 所属工作流或人工取消静止边界合并中任务 |
+| `MT-045` | `PAUSED` | `ReconcileRetryGateway` | `WAITING_GATEWAY` | UNCERTAIN push_and_pr 对账后重新入队执行 |
+| `MT-046` | `PAUSED` | `ReconcileRetryMerge` | `MERGING` | UNCERTAIN merge_pr 对账后重新入队执行 |
+| `MT-047` | `WAITING_GATEWAY` | `MergePrSucceeded` | `MERGED` | 外部合并动作在网关态直接结算成功 |
+| `MT-048` | `CHECKING` | `PrReviewRework` | `READY` | checks 观测期间收到 review 意见或补充回拨 execute |
+| `MT-049` | `CHECKING` | `NeedHuman` | `WAITING_HUMAN` | checks 观测期间返工超限升级人工裁决 |
+| `MT-050` | `PR_OPENED` | `PrReviewRework` | `READY` | PR 已开期间收到维护者补充回拨 execute |
+| `MT-051` | `PR_OPENED` | `NeedHuman` | `WAITING_HUMAN` | PR 已开期间维护者补充超限升级人工裁决 |
+| `MT-052` | `WAITING_GATEWAY` | `DecisionOverride` | `READY` | 人工覆盖非终态决策恢复任务执行 |
+| `MT-053` | `MERGING` | `DecisionOverride` | `READY` | 人工覆盖合并态决策恢复任务执行 |
 
 ## 验证范围
 
-`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-020`）和 Ticket（`MT-001`..`MT-032`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
+`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-034`）和 Ticket（`MT-001`..`MT-053`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
 
 2026-12 清理基准：详见 [ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md) 与 [实施进度](./plans/jstack-tianwen/implementation.md)。

@@ -4,7 +4,7 @@
  * 这些规则不是代码风格偏好，它们是 docs/ 中架构约束的可执行形式：
  * 违反 = CI 红，而不是 code review 时靠人看出来。
  *
- * 背景（docs/03-domain-model.md §3 不变量 I5 的注）：
+ * 背景（历史架构文档已固化至 archive/legacy-v01-final）：
  *   「只写在文档里的边界，迟早会被一次『临时先这样』绕过。」
  *
  * 要放宽任何一条规则，走 ADR —— 不要在这里临时注释掉。
@@ -20,8 +20,7 @@ module.exports = {
       severity: 'error',
       comment:
         '中心不变量：Execution Plane 绝不直接触碰 Fact Plane。' +
-        '它的产出必须走 Proposal 通道，由 Control Plane 校验后代为落盘。' +
-        '见 docs/03-domain-model.md §4、docs/05-contracts/session-manager.md §1。',
+        '它的产出必须走 Proposal 通道，由 Control Plane 校验后代为落盘。',
       from: { path: '^src/execution' },
       to: { path: '^src/fact' },
     },
@@ -73,9 +72,9 @@ module.exports = {
     {
       name: 'production-must-not-import-tests',
       severity: 'error',
-      comment: '生产代码不得 import 测试文件。',
-      from: { pathNot: '\\.test\\.ts$' },
-      to: { path: '\\.test\\.ts$' },
+      comment: '生产代码不得 import 测试文件或测试辅助目录。',
+      from: { pathNot: '\\.test\\.ts$|^src/test-support/' },
+      to: { path: '\\.test\\.ts$|^src/test-support/' },
     },
 
     {

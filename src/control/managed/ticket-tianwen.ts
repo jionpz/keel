@@ -16,6 +16,7 @@ import type {
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { readTaskObservedFacts } from './budget-evidence.js'
+import { validateTianwenDecision } from './decision-protocol.js'
 import {
   decisionContinues,
   escalateDecisionRequestInTx,
@@ -24,10 +25,16 @@ import {
   resolveTianwenProposalInTx,
   submitTianwenProposalInTx,
 } from './decision-store.js'
-import { type ProjectMemoryRetrieval, retrieveProjectMemoryInTx } from './memory-store.js'
-import { validateTianwenDecision } from './protocol.js'
+import {
+  type ProjectDecisionRetrieval,
+  retrieveActiveProjectDecisionsInTx,
+} from './project-decision-query.js'
 import { validateTicketPackage } from './ticket-protocol.js'
-import { listManagedTicketStages, ticketEvent } from './ticket-store.js'
+import {
+  assertManagedTicketStatusTransition,
+  listManagedTicketStages,
+  ticketEvent,
+} from './ticket-store.js'
 
 export interface TicketTianwenResult {
   readonly taskId: string
@@ -108,13 +115,12 @@ async function buildTianwenContext(
   task: ManagedTicketTask,
   ticketPackage: JstackTicketPackage,
   request: DecisionRequest,
-): Promise<{ readonly context: Context; readonly memory: ProjectMemoryRetrieval }> {
+): Promise<{ readonly context: Context; readonly memory: ProjectDecisionRetrieval }> {
   const stages = await listManagedTicketStages(task.id)
   const policies = await listDelegationPoliciesInTx(c, task.repo_id)
   const observedFacts = await readTaskObservedFacts(c, task.id, task.repo_id)
-  const memory = await retrieveProjectMemoryInTx(c, {
+  const memory = await retrieveActiveProjectDecisionsInTx(c, {
     project_id: task.repo_id,
-    request_id: request.id,
     query: [
       request.question,
       request.decision_key,
@@ -377,11 +383,8 @@ async function claimTianwenInput(
         await ticketEvent(c, task.id, 'ManagedTicketTianwenMemoryEscalated', {
           requestId,
           requestRevision: revision,
-          memoryEpoch: built.memory.memory_epoch,
-          summaryId: built.memory.summary_id,
-          summaryVersion: built.memory.summary_version,
           escalationReason: built.memory.escalation_reason,
-          referencedDecisionIds: built.memory.referenced_decision_ids,
+          referencedDecisionIds: built.memory.decision_ids,
         })
       }
       return { kind: 'immediate', result: escalated }
@@ -545,6 +548,11 @@ export async function runTicketTianwen(
       const shouldContinue =
         answerOption !== undefined && decisionContinues(answerOption.text, mustStop)
       const taskStatus = shouldContinue ? 'READY' : 'CANCELLED'
+      assertManagedTicketStatusTransition(
+        task.status,
+        taskStatus,
+        shouldContinue ? 'DecisionAccepted' : 'CancelTicket',
+      )
       await c.query(
         `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,
            pending_decision_revision=NULL,control_generation=control_generation+1,

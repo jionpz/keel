@@ -4,11 +4,11 @@ How the engineering skills should consume keel's domain documentation.
 
 ## Before exploring, read these
 
-- **`docs/02-glossary.md`** — the canonical glossary. `GLOSSARY.md` at the repo root is only a pointer to it.
+- **`docs/02-glossary.md`** — the canonical glossary.
 - **`docs/adr/`** — read ADRs that touch the area you're about to work in.
-- For architecture context, **`docs/01-overview.md`** and **`docs/03-domain-model.md`**.
+- For architecture context, **`docs/01-overview.md`** and **`docs/managed-state-machine.md`**.
 
-If a file doesn't exist, **proceed silently**. Don't flag its absence. The `/domain-modeling` skill creates docs lazily when terms or decisions are actually resolved; in this repo the glossary already exists, so edit `docs/02-glossary.md` rather than the root pointer.
+If a file doesn't exist, **proceed silently**. Don't flag its absence. The `/domain-modeling` skill creates docs lazily when terms or decisions are actually resolved; in this repo the glossary already exists, so edit `docs/02-glossary.md`.
 
 ## File structure
 
@@ -16,9 +16,10 @@ Single-context repo:
 
 ```
 /
-├── GLOSSARY.md → docs/02-glossary.md (pointer)
 ├── docs/
+│   ├── 01-overview.md
 │   ├── 02-glossary.md
+│   ├── managed-state-machine.md
 │   ├── adr/
 │   └── ...
 └── src/

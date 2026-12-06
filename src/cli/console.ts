@@ -21,7 +21,6 @@
 import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { queryRepoQueueStatusWithQuery } from '../control/intake-visibility.js'
-import { handleAutomationApiRequest } from '../control/managed/automation-api.js'
 import { reconcileManagedPullRequest } from '../control/managed/check-reconcile.js'
 import {
   answerCheckReobservation,
@@ -54,16 +53,21 @@ import { retryManagedWorkflow } from '../control/managed/workflow-runtime.js'
 import { asRole, closePool, connectionString } from '../fact/db.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
 import { type AuthOptions, ConsoleAuth, resolveConsoleAuth } from './console-auth.js'
-import { CONSOLE_LOGIN_HTML } from './console-login-page.js'
+import { readConsoleAsset, renderConsoleIndexHtml, resolveConsoleWebDir } from './console-page.js'
 import {
-  CONSOLE_TOKEN_PLACEHOLDER,
-  readConsoleAsset,
-  renderConsoleIndexHtml,
-  resolveConsoleWebDir,
-} from './console-page.js'
+  projectTicketViewModel,
+  projectWorkflowFallbackViewModel,
+  projectWorkItems,
+} from './console-projection.js'
+import type {
+  TicketDetailInput,
+  WorkflowDetailInput,
+  WorkflowNodeSummary,
+  WorkflowRecord,
+} from './console-projection-types.js'
 import { collectDoctorReport, type DoctorDeps, type DoctorReport } from './doctor.js'
 import { resolveHarness } from './harness-options.js'
-import { githubPrGatewaysFromEnv, resolveGitHubPrGateways } from './pr-gateways.js'
+import { resolveGitHubPrGateways } from './pr-gateways.js'
 
 const DEFAULT_PORT = 4321
 const DEFAULT_HOST = '127.0.0.1'
@@ -666,7 +670,7 @@ function metaPayload() {
  * 页面与 API 统一的安全响应头。
  *
  * CSP 只放行本页真正需要的东西：同源构建产物（/assets/*）、Ant Design 运行时 CSS-in-JS
- * 注入样式（style-src 'unsafe-inline'）、登录页内联脚本、同源 fetch、内联 SVG；其余一律拒绝。
+ * 注入样式（style-src 'unsafe-inline'）、首屏防闪烁内联脚本、同源 fetch、内联 SVG；其余一律拒绝。
  */
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'x-content-type-options': 'nosniff',
@@ -856,7 +860,6 @@ export function createConsoleHandler(
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   const token = deps.token ?? randomBytes(16).toString('hex')
   const webDir = resolveConsoleWebDir(deps.webDir)
-  const loginPage = CONSOLE_LOGIN_HTML.replace(CONSOLE_TOKEN_PLACEHOLDER, token)
   const act = deps.act ?? defaultActions
   const auth = new ConsoleAuth(deps.auth)
   const boundHost = deps.boundHost ?? DEFAULT_HOST
@@ -868,20 +871,11 @@ export function createConsoleHandler(
     const url = new URL(req.url ?? '/', URL_BASE)
     const path = url.pathname
 
-    // ── 外部自动化受限令牌通道（与控制台 Cookie / 浏览器 4 道 CSRF 彻底隔离） ─
-    if (path.startsWith('/api/v1/automation/')) {
-      await handleAutomationApiRequest(req, res, {
-        boundHost,
-        ...githubPrGatewaysFromEnv(),
-      })
-      return
-    }
-
     const cookie = headerValue(req, 'cookie')
     const authenticated = auth.isValid(cookie)
 
     // ── 公开路径 ────────────────────────────────────────────────────────
-    // 登录页、登录提交、退出、探活。其余一切先过会话闸门。
+    // 登录页（由 SPA /login 路由承载）、SPA 静态资源、登录提交、退出、探活。其余一切先过会话闸门。
     if (path === '/login') {
       if (method !== 'GET' && method !== 'HEAD') {
         sendJson(res, 405, { ok: false, error: '该端点只接受 GET' })
@@ -891,7 +885,26 @@ export function createConsoleHandler(
         redirect(res, '/')
         return
       }
-      sendText(res, 200, loginPage, 'text/html; charset=utf-8')
+      sendText(res, 200, renderConsoleIndexHtml(webDir, token), 'text/html; charset=utf-8')
+      return
+    }
+
+    if (path.startsWith('/assets/')) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { error: '该端点只接受 GET' })
+        return
+      }
+      const asset = readConsoleAsset(webDir, path)
+      if (asset === undefined) {
+        sendJson(res, 404, { error: 'asset not found', detail: `找不到静态资源：${path}` })
+        return
+      }
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'content-type': asset.contentType,
+        'cache-control': 'public, max-age=31536000, immutable',
+      })
+      res.end(method === 'HEAD' ? undefined : asset.content)
       return
     }
 
@@ -975,21 +988,6 @@ export function createConsoleHandler(
 
     if (path === '/' || path === '/index.html') {
       sendText(res, 200, renderConsoleIndexHtml(webDir, token), 'text/html; charset=utf-8')
-      return
-    }
-
-    if (path.startsWith('/assets/')) {
-      const asset = readConsoleAsset(webDir, path)
-      if (asset === undefined) {
-        sendJson(res, 404, { error: 'asset not found', detail: `找不到静态资源：${path}` })
-        return
-      }
-      res.writeHead(200, {
-        ...SECURITY_HEADERS,
-        'content-type': asset.contentType,
-        'cache-control': 'public, max-age=31536000, immutable',
-      })
-      res.end(method === 'HEAD' ? undefined : asset.content)
       return
     }
 
@@ -1078,7 +1076,12 @@ export function createConsoleHandler(
             [],
           ),
         ])
-        sendJson(res, 200, { projection: 'jstack-managed-v1', workflows: rows, repos })
+        sendJson(res, 200, {
+          projection: 'jstack-managed-v1',
+          workflows: rows,
+          repos,
+          work_items: projectWorkItems(rows as unknown as readonly WorkflowRecord[]),
+        })
       } catch (e) {
         sendJson(res, 503, {
           error: '数据库不可用',
@@ -1145,12 +1148,19 @@ export function createConsoleHandler(
           sendJson(res, 404, { error: 'workflow not found', detail: `找不到 workflow ${id}` })
           return
         }
+        const detail: WorkflowDetailInput = {
+          workflow: workflow[0] as unknown as WorkflowRecord,
+          graph: (graph[0] ?? null) as WorkflowDetailInput['graph'],
+          nodes: nodes.map((row) => row.node) as unknown as readonly WorkflowNodeSummary[],
+          evidence: evidence as readonly Record<string, unknown>[],
+        }
         sendJson(res, 200, {
           projection: 'jstack-managed-v1',
-          workflow: workflow[0],
-          graph: graph[0] ?? null,
-          nodes: nodes.map((row) => row.node),
-          evidence,
+          workflow: detail.workflow,
+          graph: detail.graph,
+          nodes: detail.nodes,
+          evidence: detail.evidence,
+          view_model: projectWorkflowFallbackViewModel(detail, metaPayload()),
         })
       } catch (e) {
         sendJson(res, 503, {
@@ -1175,9 +1185,11 @@ export function createConsoleHandler(
           sendJson(res, 404, { error: 'ticket not found', detail: `找不到 ticket ${id}` })
           return
         }
+        const detailObj = detail as unknown as TicketDetailInput
         sendJson(res, 200, {
           projection: 'jstack-managed-v1',
           ...(detail as Record<string, unknown>),
+          view_model: projectTicketViewModel(detailObj, metaPayload()),
         })
       } catch (e) {
         sendJson(res, 503, {

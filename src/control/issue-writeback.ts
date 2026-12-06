@@ -322,8 +322,8 @@ export async function enqueueManagedWorkflowWriteback(
 
   await client.query(
     `INSERT INTO issue_delivery
-     (task_id, managed_workflow_id, repo_id, remote_url, issue_number, target_kind, event_name, dedupe_key, body, close_reason, created_at)
-     VALUES (NULL, $1, $2, $3, $4, 'issue', $5, $6, $7, $8, $9)
+     (managed_workflow_id, repo_id, remote_url, issue_number, target_kind, event_name, dedupe_key, body, close_reason, created_at)
+     VALUES ($1, $2, $3, $4, 'issue', $5, $6, $7, $8, $9)
      ON CONFLICT (dedupe_key) DO NOTHING`,
     [
       input.workflowId,

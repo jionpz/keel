@@ -18,6 +18,7 @@ import type { ManagedActionGatewayResult } from '../../contracts/managed.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, ManagedExecutionPermit } from '../../generated/managed.js'
+import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
 import {
   type ManagedActionGatewayDeps,
@@ -44,7 +45,6 @@ import {
 } from './decision-store.js'
 import { pauseManagedTicket } from './ticket-control.js'
 import { createManagedTicketTask, getManagedTicket } from './ticket-runtime.js'
-import { fixtureTicketPackage } from './ticket-test-utils.js'
 import { diffDigest } from './ticket-workspace.js'
 
 const run = promisify(execFile)
@@ -207,8 +207,9 @@ async function seedAction(
       digest: answer.value.resolution.context_digest,
     }
   }
-  const enqueued = await asRole('keel_control', (c) =>
-    enqueueActionIntent(c, {
+  const enqueued = await asRole('keel_control', async (c) => {
+    await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [created.value])
+    return enqueueActionIntent(c, {
       task_id: created.value,
       project_id: repoId,
       repo_id: repoId,
@@ -224,8 +225,8 @@ async function seedAction(
       pr_body: 'fixture body',
       ...(decision === undefined ? {} : { decision }),
       created_at: NOW,
-    }),
-  )
+    })
+  })
   if (options.stale) {
     const next = join(root, 'next.txt')
     await writeFile(next, 'next\n')
@@ -545,8 +546,9 @@ describe('managed action gateway', () => {
     const seeded = await seedAction()
     const secondSha = 'b'.repeat(40)
     const digest = 'c'.repeat(64)
-    const secondPush = await asRole('keel_control', (c) =>
-      enqueueActionIntent(c, {
+    const secondPush = await asRole('keel_control', async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [seeded.taskId])
+      return enqueueActionIntent(c, {
         task_id: seeded.taskId,
         project_id: seeded.repoId,
         repo_id: seeded.repoId,
@@ -562,8 +564,8 @@ describe('managed action gateway', () => {
         pr_title: 'JT-02D second push',
         pr_body: 'second push body',
         created_at: LATER,
-      }),
-    )
+      })
+    })
     const secondOutbox = await getActionOutbox(secondPush.outboxId)
     expect(secondOutbox).not.toBeNull()
     const secondIntent =
@@ -614,8 +616,11 @@ describe('managed action gateway', () => {
     expect(validateActionIntent(mergeIntent).ok).toBe(true)
 
     await expect(
-      asRole('keel_control', (c) =>
-        enqueueActionIntent(c, {
+      asRole('keel_control', async (c) => {
+        await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [
+          seeded.taskId,
+        ])
+        return enqueueActionIntent(c, {
           task_id: seeded.taskId,
           project_id: seeded.repoId,
           repo_id: seeded.repoId,
@@ -631,8 +636,8 @@ describe('managed action gateway', () => {
           pr_title: 'duplicate',
           pr_body: 'duplicate',
           created_at: LATER,
-        }),
-      ),
+        })
+      }),
     ).rejects.toThrow()
   })
 })

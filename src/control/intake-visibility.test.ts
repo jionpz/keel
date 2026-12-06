@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createConsoleHandler } from '../cli/console.js'
 import { SESSION_COOKIE } from '../cli/console-auth.js'
-import { buildPollerRuntime } from '../cli/poller.js'
+import { buildPollerRuntime } from '../cli/managed-ingress.js'
 import { statusMain } from '../cli/status.js'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import type { IssueComment, IssueCommentPage, IssueGateway } from '../contracts/issue-gateway.js'
@@ -12,6 +12,7 @@ import { GitHubProvider, type IssueList } from '../fact/github-provider.js'
 import { createStopToken, type RepoRow, runPollerForever, scanOnce } from '../ingress/poller.js'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
 import { listenTestServer } from '../test-support/http-server.js'
+import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import {
   clearIssueIntakeStatus,
   intakeStatusMarker,
@@ -20,9 +21,6 @@ import {
   queryRepoQueueStatusWithQuery,
   syncIssueIntakeVisibility,
 } from './intake-visibility.js'
-import { handleAutomationApiRequest } from './managed/automation-api.js'
-import { createAutomationToken } from './managed/automation-token-store.js'
-import { fixtureRoutePackage } from './managed/route-test-utils.js'
 
 vi.setConfig({ testTimeout: 30_000 })
 
@@ -564,65 +562,6 @@ describe('R5（#248）· Issue 排队/阻塞可见性与原地同步', () => {
       expect(body.counts.blocked_dependency).toBe(1)
     } finally {
       await consoleNet.close()
-    }
-
-    // 3. Automation GET /api/v1/automation/repos/:repoId/queue-status
-    const readTok = await createAutomationToken({
-      repoId,
-      name: 'reader',
-      scopes: ['read_pending'],
-      createdBy: 'owner-test',
-      now: NOW,
-    })
-    const writeOnlyTok = await createAutomationToken({
-      repoId,
-      name: 'writer',
-      scopes: ['submit_evidence'],
-      createdBy: 'owner-test',
-      now: NOW,
-    })
-    expect(readTok.ok && writeOnlyTok.ok).toBe(true)
-    if (!readTok.ok || !writeOnlyTok.ok) return
-
-    const autoSrv = createServer((req, res) => {
-      handleAutomationApiRequest(req, res, { boundHost: '127.0.0.1', now: () => NOW }).catch(() =>
-        res.end(),
-      )
-    })
-    const autoNet = await listenTestServer(autoSrv)
-    try {
-      const forbidden = await autoNet.fetch(
-        `${autoNet.baseUrl}/api/v1/automation/repos/${repoId}/queue-status`,
-        { headers: { authorization: `Bearer ${writeOnlyTok.value.rawToken}` } },
-      )
-      expect(forbidden.status).toBe(403)
-
-      const allowed = await autoNet.fetch(
-        `${autoNet.baseUrl}/api/v1/automation/repos/${repoId}/queue-status`,
-        { headers: { authorization: `Bearer ${readTok.value.rawToken}` } },
-      )
-      expect(allowed.status).toBe(200)
-      const data = (await allowed.json()) as {
-        ok: boolean
-        counts: { queued_capacity: number; blocked_dependency: number }
-      }
-      expect(data.ok).toBe(true)
-      expect(data.counts.queued_capacity).toBe(1)
-      expect(data.counts.blocked_dependency).toBe(1)
-
-      const audit = await asOwner((c) =>
-        c.query<{ outcome: string; status_code: number }>(
-          `SELECT outcome, status_code FROM managed_automation_audit
-           WHERE repo_id=$1 AND endpoint LIKE '%/queue-status' ORDER BY id ASC`,
-          [repoId],
-        ),
-      )
-      expect(audit.rows).toEqual([
-        { outcome: 'rejected', status_code: 403 },
-        { outcome: 'accepted', status_code: 200 },
-      ])
-    } finally {
-      await autoNet.close()
     }
   })
 

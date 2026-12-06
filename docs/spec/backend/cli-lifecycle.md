@@ -1,7 +1,7 @@
 # CLI 进程生命周期（关池与常驻退出）
 
 > 来源：`11-03-git-transport-auth` / `08-29-ingress-poller` 复核时实测到的两个缺陷。
-> 代码：`src/cli/run.ts`（分发 + 关池）、`src/timer/worker.ts`（`runForever`）。
+> 代码：`src/cli/run.ts`（分发 + 关池）、`src/ingress/poller.ts`（`runPollerForever`）。
 > 一句话：**CLI 进程必须能自己退出；常驻进程必须真的响应信号。**
 
 ---
@@ -10,7 +10,7 @@
 
 ### 1. Scope / Trigger
 
-- 触发：任何新增 CLI 子命令；任何新增常驻循环（poller / timer-worker / 未来调度器）。
+- 触发：任何新增 CLI 子命令；任何新增常驻循环（poller / serve 调度器）。
 - 影响面：进程能否退出、SIGTERM 后是否还在干活。
 - 风险：两者失败时**都不会报错** —— 命令看着成功却挂着；常驻进程看着活着却在满速空转。
 
@@ -27,18 +27,6 @@ export function runCli(argv: readonly string[], deps?: RunCliDeps): Promise<void
 
 // src/cli/index.ts —— 只剩入口
 runCli(process.argv.slice(2)).catch((e) => { console.error(...); process.exitCode = 1 })
-
-// src/timer/worker.ts
-export interface TimerSignalSource {
-  on(signal: 'SIGTERM' | 'SIGINT', handler: () => void): void
-  off(signal: 'SIGTERM' | 'SIGINT', handler: () => void): void
-}
-export interface RunForeverOptions {
-  intervalMs?: number
-  signals?: TimerSignalSource
-  drain?: (deps: WorkerDeps) => Promise<ReapStats>   // 测试注入
-}
-export function runForever(deps: WorkerDeps, opts?: RunForeverOptions): Promise<void>
 ```
 
 ### 3. Contracts
@@ -91,13 +79,6 @@ export function runForever(deps: WorkerDeps, opts?: RunForeverOptions): Promise<
 - `dispatch` 抛错时 `closeDb` 仍被调用，且原始异常继续抛出（`rejects.toBe(boom)`）
 - `closeDb` 自身抛错时 `runCli` 仍 resolve
 
-`src/timer/worker.test.ts`（注入 `signals` + `drain`，不碰数据库）
-
-- 等待中收到 SIGTERM：立即 resolve，`drains === 1`
-- drain 中收到 SIGTERM：本轮后退出，`drains === 1`
-- 无信号时按 interval 继续下一轮（证明退出由信号驱动，不是只跑一轮）
-- 退出后信号监听数归零（`listenerCount() === 0`）
-
 `src/cli/cli.test.ts`：命令分发与 HELP 清单的漂移断言读 `run.ts`（HELP 已从 `index.ts` 迁出）。
 
 ### 7. Wrong vs Correct
@@ -139,11 +120,11 @@ while (!stopRequested) {
 ## Scenario: 常驻进程单实例（PostgreSQL advisory lock）
 
 > 来源：`11-05-poller-single-instance`（issue #73 第 2 项）。
-> 代码：`src/fact/resident-lock.ts`、`src/cli/poller.ts`、`src/cli/timer-worker.ts`。
+> 代码：`src/fact/resident-lock.ts`、`src/cli/poller.ts`、`src/cli/service.ts`。
 
 ### 1. Scope / Trigger
 
-- 触发：新增任何常驻角色（当前 `poller` / `timer-worker`），或调整其启动 / 退出顺序。
+- 触发：新增任何常驻角色，或调整其启动 / 退出顺序。
 - 影响面：同一数据库上的重复扫描、重复收割、`RunStalled` 重复投递。
 - 风险：用 pidfile / 机器级锁会在 `kill -9`、掉电、容器重建后留下僵尸锁；
   用连接池持锁会随事务归还而失效。

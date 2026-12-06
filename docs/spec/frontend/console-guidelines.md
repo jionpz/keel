@@ -8,9 +8,9 @@
 
 - 前端源码位于 `web/`（`web/index.html`、`web/src/`），通过 Vite 构建到 `dist/console-web/`。
 - UI 组件库使用 `antd`（Ant Design）与 `@ant-design/icons`，通过 `ConfigProvider` 统一中文 locale 与翡翠绿（`#0d8a65`）主色调。
-- 服务端 `src/cli/console.ts` 与 `src/cli/console-page.ts` 托管静态产物：
-  - `GET /` / `GET /index.html` 读取 `dist/console-web/index.html` 并注入进程随机令牌 `__KEEL_CONSOLE_TOKEN__`；
-  - `GET /assets/*` 提供 Vite 构建出的 JS/CSS，严格校验路径穿越并附带 `SECURITY_HEADERS`；
+- 服务端 `src/cli/console.ts`、`src/cli/console-page.ts` 与 `src/cli/console-projection*.ts` 托管静态产物并投影只读视图模型：
+  - `GET /`、`GET /index.html` 与 `GET /login`（未登录）均返回 `dist/console-web/index.html` 并注入进程随机令牌 `__KEEL_CONSOLE_TOKEN__`；
+  - `GET /assets/*` 在会话闸门之前放行，使未登录 `/login` 路由可直接加载同源 SPA 脚本与样式，同时严格校验路径穿越并附带 `SECURITY_HEADERS`；
   - CSP 策略严格限制为同源资源（`default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'`），**不引用任何外部 CDN**。
 - 构建与开发命令：
   - `pnpm run build:web`：仅构建前端 SPA 到 `dist/console-web/`；
@@ -23,9 +23,9 @@
 
 - `GET /api/meta`：下发状态标签、事件标签、主路径与转移表元数据；
 - `GET /api/doctor`：只读探测并缓存（15s TTL，`?refresh=1` 强制重扫）宿主机四类 Harness（`omp` / `pi` / `claude` / `codex`）二进制、凭据与用户配置摘要（skills / MCP / hooks / extensions 与提示，不含任何秘钥）；
-- `GET /api/workflows`：返回 managed 工作流汇总、仓库注册表 `repos` 与 `WORKFLOW_NODE_SELECT` 展开的 `tickets`；
-- `GET /api/workflows/:id`：返回单个工作流的图、节点与证据；
-- `GET /api/tickets/:id`：返回单个 managed ticket 的完整详情（`ticket / node / siblings / stages / events / decisions / proposals / resolutions / actions / checkTargets / evidence`）；
+- `GET /api/workflows`：返回 managed 工作流汇总、仓库注册表 `repos`、`WORKFLOW_NODE_SELECT` 展开的 `tickets` 与服务端预投影的 `work_items`；
+- `GET /api/workflows/:id`：返回单个工作流的图、节点、证据与预投影的 `view_model`；
+- `GET /api/tickets/:id`：返回单个 managed ticket 的完整详情与服务端预投影的 `view_model`（`ticket / node / siblings / stages / events / decisions / proposals / resolutions / actions / checkTargets / evidence / view_model`）；
 - `GET /api/repos/:id/queue-status`：只读查询尚未建单的 GitHub Issue 入口排队/阻塞状态（`repo_issue_intake_status`）。
 
 写路径（全部要求会话登录 + `writeRejection` 四道校验）：
@@ -52,11 +52,11 @@
 
 ## 鉴权与会话
 
-- 保持 `console-auth.ts` 与 `console-login-page.ts` 的口令保护与限流机制，无「关掉鉴权」开关。
-- 登录页配色与主控制台一致（净白纸面 + `#0d8a65` 翡翠绿主按钮）。
+- 保持 `console-auth.ts` 的口令保护与限流机制，无「关掉鉴权」开关；登录界面由 SPA `<LoginView />`（`web/src/components/LoginView.tsx`）统一承载。
+- 登录页配色与主控制台共享 `<ConfigProvider>` 亮/暗主题 Token（净白/深石青纸面 + `#0d8a65` 翡翠绿主按钮）。
 - 所有客户端请求经 `web/src/api.ts`，遇 `401` 跳转 `/login`。
 
-## 唯一工作项投影（ADR-0013）
+## 唯一工作项与详情投影（ADR-0013）
 
-- 底层事实表与 API 保持分离，客户端统一通过 `web/src/utils/workItems.ts` 的 `workItems()` 与 `groupByRepo()` 投影消费。
+- 底层事实表与 API 保持分离，服务端通过 `src/cli/console-projection*.ts` 直接输出标准化的 `work_items` 与 `view_model`，前端优先消费服务端投影并保留轻量树形分组与展示辅助。
 - 有 ticket 的 workflow 只展开真实 ticket，零 ticket workflow 保留为 `item_type='workflow'` 规划项，空注册仓库保留为空 `items=[]`。

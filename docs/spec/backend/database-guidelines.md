@@ -10,11 +10,11 @@
 `migrations/*.sql` 是 schema 的唯一事实来源，**包括 GRANT**。
 
 不用 ORM 也不用查询构建器。核心理由：**没有 ORM 能建模授权**，
-而本项目 schema 最重要的特性恰恰是授权（`docs/03-domain-model.md` §4）。
+而本项目 schema 最重要的特性恰恰是授权。
 
 TS 侧手写行类型，一致性由**漂移检查**保证 ——
 从 `pg_constraint` / `pg_tables` 读实际定义与 TS 常量比对，不一致则测试失败。
-见 `src/fact/artifact-store.test.ts` 的「schema 与代码的一致性」。
+见 `src/fact/invariants.test.ts` 与相关存储集成测试。
 
 ---
 

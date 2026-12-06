@@ -1,12 +1,10 @@
 /** JT-06 统一服务入口与无副作用健康检查。 */
 
 import type { GitPushGateway } from '../contracts/git-push.js'
-import type { ManagedInference } from '../contracts/managed.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import {
   createChecksComponent,
   createManagedPoolComponent,
-  createMemoryComponent,
   createOutboxComponent,
 } from '../control/service/components.js'
 import {
@@ -20,7 +18,6 @@ import {
   type ServiceSignalSource,
   serviceReasonCode,
 } from '../control/service/runtime.js'
-import { createIsolatedManagedInference } from '../execution/isolated-ticket-worker.js'
 import {
   checkElevatedReviewProfiles,
   loadModelRoutingSettings,
@@ -37,9 +34,13 @@ import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/revi
 import { parseArgs } from './argv.js'
 import { loadEnabledElevatedReviewRepos } from './elevated-review-preflight.js'
 import { type HarnessId, resolveOptionalModel } from './harness-options.js'
-import { createManagedTicketWorker } from './managed.js'
 import { loadManagedHarnessRouting } from './managed-harness-routing.js'
-import { buildPollerRuntime, MAX_INGRESS_CONCURRENCY, type PollerMainDeps } from './poller.js'
+import {
+  buildPollerRuntime,
+  MAX_INGRESS_CONCURRENCY,
+  type PollerMainDeps,
+} from './managed-ingress.js'
+import { createManagedTicketWorker } from './managed-worker.js'
 
 type FlagValue = string | number | boolean
 
@@ -137,7 +138,6 @@ export interface ServiceMainDeps {
   readonly now?: () => string
   readonly components?: readonly ServiceComponent[]
   readonly worker?: ManagedWorkflowWorker
-  readonly infer?: ManagedInference
   readonly push?: GitPushGateway
   readonly provider?: GitHubProvider
   readonly reviewRework?: ReviewReworkConfig
@@ -148,7 +148,7 @@ export interface ServiceMainDeps {
 export const SERVICE_HELP = `用法: keel serve [选项]
 
 统一常驻服务：managed GitHub issue 接入、决策/天问、ticket 与 workflow 执行、
-项目摘要草稿、受控 action outbox、issue 回写投递和 required checks。
+受控 action outbox、issue 回写投递和 required checks。
 SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出。
 
 选项:
@@ -161,7 +161,6 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
   --managed-interval <ms>   managed 空闲轮询间隔，缺省 1000
   --outbox-interval <ms>    outbox 空闲轮询间隔，缺省 2000
   --checks-interval <ms>    required checks 轮询间隔，缺省 10000
-  --memory-interval <ms>    摘要草稿扫描间隔，缺省 30000
   --heartbeat-ms <ms>       角色心跳最长间隔，缺省 10000
   --help, -h
 
@@ -173,12 +172,10 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
   KEEL_JSTACK_ROUTE_PACKAGE 为 managed 仓库提供全局 pr_ready/merged route 包路径回退。
   KEEL_MANAGED_HARNESS_ROUTING_FILE 提供 managed 阶段路由；缺省读取 KEEL_HARNESS。
   KEEL_MODEL_PROFILES_FILE / KEEL_MODEL_PROFILE 提供部署方模型路由；项目不预设模型。
-  摘要组件生成 DRAFT 后默认通过确定性校验自动发布为 ACTIVE；owner 仍可显式回滚。
   同一数据库只允许一个 serve；启用 ingress 时还会与独立 poller 互斥。`
 
 function buildDefaultComponents(options: {
   readonly worker: ManagedWorkflowWorker
-  readonly infer?: ManagedInference
   readonly push?: GitPushGateway
   readonly provider?: GitHubProvider
   readonly reviewRework?: ReviewReworkConfig
@@ -191,7 +188,6 @@ function buildDefaultComponents(options: {
     readonly managed: number
     readonly outbox: number
     readonly checks: number
-    readonly memory: number
   }
   readonly ingress?: {
     readonly intervalMs: number
@@ -208,19 +204,9 @@ function buildDefaultComponents(options: {
     {
       ...createManagedPoolComponent({
         worker: workflowWorker,
-        infer:
-          options.infer ??
-          createIsolatedManagedInference(options.harness, {
-            ...(options.model === undefined ? {} : { model: options.model }),
-            routing: options.modelRouting,
-          }),
         ticketWorkers: options.ticketWorkers,
         intervalMs: options.intervals.managed,
       }),
-    },
-    {
-      ...createMemoryComponent(),
-      intervalMs: options.intervals.memory,
     },
     {
       ...createOutboxComponent({
@@ -300,7 +286,6 @@ export async function serveMain(
       'managed-interval',
       'outbox-interval',
       'checks-interval',
-      'memory-interval',
       'heartbeat-ms',
     ])
     for (const key of Object.keys(flags)) {
@@ -406,7 +391,6 @@ export async function serveMain(
       if (!reviewRework.ok) throw new Error(reviewRework.error.detail)
       components = buildDefaultComponents({
         worker,
-        ...(deps.infer === undefined ? {} : { infer: deps.infer }),
         ...(deps.push === undefined ? {} : { push: deps.push }),
         ...(deps.provider === undefined ? {} : { provider: deps.provider }),
         reviewRework: reviewRework.value,
@@ -419,7 +403,6 @@ export async function serveMain(
           managed: positiveInteger(flags, 'managed-interval', 1_000),
           outbox: positiveInteger(flags, 'outbox-interval', 2_000),
           checks: positiveInteger(flags, 'checks-interval', 10_000),
-          memory: positiveInteger(flags, 'memory-interval', 30_000),
         },
         ...(ingressDeps === undefined
           ? {}
@@ -496,7 +479,7 @@ export async function serviceHealthMain(argv: readonly string[]): Promise<void> 
       console.log(
         `keel service: ${status.state} components=${status.components.length}/${status.components.length + status.missing_components.length} ` +
           `tickets=${status.pending.tickets} workflows=${status.pending.workflows} ` +
-          `questions=${status.pending.questions} outbox=${status.pending.outbox}`,
+          `decisions=${status.pending.decisions} outbox=${status.pending.outbox}`,
       )
     }
     if (!status.ok) process.exitCode = 1

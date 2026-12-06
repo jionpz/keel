@@ -77,6 +77,13 @@ export interface IntakeVisibilityItem {
   readonly updated_at: string
 }
 
+export interface GovernanceSamplesSummary {
+  readonly completed_workflows: number
+  readonly delegated_decisions: number
+  readonly human_confirmed_decisions: number
+  readonly uncertain_or_failed_actions: number
+}
+
 export interface RepoQueueStatus {
   readonly repo: QueueStatusRepoSummary
   readonly counts: {
@@ -98,6 +105,7 @@ export interface RepoQueueStatus {
   readonly queued_capacity: readonly IntakeVisibilityItem[]
   readonly blocked_dependency: readonly IntakeVisibilityItem[]
   readonly filtered_out: readonly IntakeVisibilityItem[]
+  readonly governance_samples: GovernanceSamplesSummary
 }
 
 export type QueueQueryFn = (
@@ -585,6 +593,24 @@ export async function queryRepoQueueStatusWithQuery(
      ORDER BY issue_number ASC`,
     [repo.id],
   )
+  const sampleRows = await queryFn(
+    `SELECT
+       (SELECT count(*)::int FROM public.managed_workflow
+        WHERE repo_id = $1 AND status = 'DONE') AS completed_workflows,
+       (SELECT count(*)::int FROM public.managed_decision_resolution dr
+        JOIN public.managed_decision_request dq
+          ON dq.id = dr.request_id AND dq.revision = dr.request_revision
+        WHERE dq.repo_id = $1 AND dr.disposition = 'delegated') AS delegated_decisions,
+       (SELECT count(*)::int FROM public.managed_decision_resolution dr
+        JOIN public.managed_decision_request dq
+          ON dq.id = dr.request_id AND dq.revision = dr.request_revision
+        WHERE dq.repo_id = $1 AND dr.disposition = 'human_confirmed') AS human_confirmed_decisions,
+       (SELECT count(*)::int FROM public.managed_action_outbox ao
+        JOIN public.managed_action_intent ai ON ai.id = ao.action_intent_id
+        WHERE ai.repo_id = $1 AND ao.status IN ('UNCERTAIN', 'FAILED')) AS uncertain_or_failed_actions`,
+    [repo.id],
+  )
+  const sampleRow = sampleRows[0]
 
   const running: ActiveQueueItem[] = []
   const ready: ActiveQueueItem[] = []
@@ -663,6 +689,12 @@ export async function queryRepoQueueStatusWithQuery(
     queued_capacity: queuedCapacity,
     blocked_dependency: blockedDependency,
     filtered_out: filteredOut,
+    governance_samples: {
+      completed_workflows: asNullableNumber(sampleRow?.completed_workflows) ?? 0,
+      delegated_decisions: asNullableNumber(sampleRow?.delegated_decisions) ?? 0,
+      human_confirmed_decisions: asNullableNumber(sampleRow?.human_confirmed_decisions) ?? 0,
+      uncertain_or_failed_actions: asNullableNumber(sampleRow?.uncertain_or_failed_actions) ?? 0,
+    },
   }
 }
 

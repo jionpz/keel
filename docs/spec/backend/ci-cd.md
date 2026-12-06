@@ -67,7 +67,7 @@ pnpm install --prod --frozen-lockfile
 node dist/cli/index.js --help
 ```
 
-**自动 CD 暂不启用**：发布 / 部署要额外核对真实 `doctor` 支持矩阵、JT-07 的 [试运行门槛](./trial-readiness.md)、真实模型/CI/GitHub 行为、数据库备份与恢复演练、`UNCERTAIN` 动作回查，以及明确 owner 授权；**候选包存在不改变生产准入状态**。正式部署目标、环境与回滚方案确定后，再增加需 approval 的部署 job，而不是假设 `main` 绿色就能直接发布。
+**自动 CD 暂不启用**：发布 / 部署要额外核对真实 `doctor` 支持矩阵、`keel status --json` 治理样本、真实模型/CI/GitHub 行为、数据库备份与恢复演练、`UNCERTAIN` 动作回查，以及明确 owner 授权；**候选包存在不改变生产准入状态**。正式部署目标、环境与回滚方案确定后，再增加需 approval 的部署 job，而不是假设 `main` 绿色就能直接发布。
 
 ## Tag 触发的 Release 与一键安装
 

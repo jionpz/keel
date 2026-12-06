@@ -4,8 +4,12 @@ import { asRole } from '../../fact/db.js'
 import { lockIssueOwnership } from '../issue-ownership.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
-import { ticketEvent } from './ticket-store.js'
-import { listWorkflowNodesInTx, workflowEvent } from './workflow-store.js'
+import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
+import {
+  assertManagedWorkflowStatusTransition,
+  listWorkflowNodesInTx,
+  workflowEvent,
+} from './workflow-store.js'
 
 export interface ManagedWorkflowCancellation {
   readonly workflowId: string
@@ -142,6 +146,7 @@ export async function cancelManagedWorkflow(
         })
         blockedOutboxIds.push(...boundary.blockedOutboxIds)
         if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(task.status)) continue
+        assertManagedTicketStatusTransition(task.status, 'CANCELLED', 'CancelTicket')
         await c.query(
           `UPDATE managed_ticket_task SET status='CANCELLED',
              control_generation=control_generation+1,lease_token=NULL,lease_until=NULL,
@@ -175,6 +180,7 @@ export async function cancelManagedWorkflow(
          WHERE id=ANY($1::uuid[]) AND status='ACTIVE' RETURNING id`,
         [claims.rows.map((claim) => claim.id), now],
       )
+      assertManagedWorkflowStatusTransition(workflow.status, 'CANCELLED', 'WorkflowCancel')
       await c.query(
         `UPDATE managed_workflow SET status='CANCELLED',last_error=$2,
            lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE id=$1`,

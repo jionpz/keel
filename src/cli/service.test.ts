@@ -5,11 +5,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { makeError, ok } from '../contracts/errors.js'
-import type { ManagedInference } from '../contracts/managed.js'
+import { ok } from '../contracts/errors.js'
 import { ZERO_USAGE } from '../contracts/types.js'
 import { recordDelegationPolicy } from '../control/managed/decision-store.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../control/managed/route-test-utils.js'
 import type { ManagedTicketWorker } from '../control/managed/ticket-runtime.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
 import {
@@ -21,6 +19,7 @@ import { asOwner, asRole, closePool } from '../fact/db.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
 import type { DelegationPolicyVersion } from '../generated/managed.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../test-support/route-test-utils.js'
 import { SERVICE_HELP, serveMain } from './service.js'
 
 vi.setConfig({ testTimeout: 30_000 })
@@ -315,17 +314,12 @@ const dummyWorker = {
   run: async () => ({ ok: false, error: { kind: 'HARNESS_UNAVAILABLE', detail: 'fixture' } }),
 } as unknown as ManagedTicketWorker
 
-const unusedInfer = (async () => ({
-  ...makeError('HARNESS_UNAVAILABLE', 'unused in fixture'),
-  usage: ZERO_USAGE,
-})) as unknown as ManagedInference
-
 describe('serveMain', () => {
   const tempRoots: string[] = []
 
   beforeEach(async () => {
     await asOwner((c) =>
-      c.query('TRUNCATE repo, managed_package, feedback, worker_health RESTART IDENTITY CASCADE'),
+      c.query('TRUNCATE repo, managed_package, worker_health RESTART IDENTITY CASCADE'),
     )
   })
 
@@ -619,8 +613,6 @@ describe('serveMain', () => {
           '15',
           '--checks-interval',
           '15',
-          '--memory-interval',
-          '100',
           '--heartbeat-ms',
           '100',
         ],
@@ -628,7 +620,6 @@ describe('serveMain', () => {
           acquireLock,
           signals,
           worker: workflowWorker,
-          infer: unusedInfer,
           provider: fakeGh.provider,
           pollerDeps: {
             tokenResolver: async () => 'ghs_test_token',
@@ -772,11 +763,11 @@ describe('serveMain', () => {
       await asRole('keel_control', (c) =>
         c.query<{ name: string; status: string }>(
           'SELECT name, status FROM worker_health WHERE name = ANY($1::text[])',
-          [['service', 'ingress', 'managed', 'memory', 'outbox', 'checks']],
+          [['service', 'ingress', 'managed', 'outbox', 'checks']],
         ),
       )
     ).rows
-    expect(healthRows.length).toBe(6)
+    expect(healthRows.length).toBe(5)
     expect(healthRows.every((row) => row.status === 'STOPPED')).toBe(true)
   })
 
@@ -858,8 +849,6 @@ describe('serveMain', () => {
           '15',
           '--checks-interval',
           '100',
-          '--memory-interval',
-          '100',
           '--heartbeat-ms',
           '100',
         ],
@@ -867,7 +856,6 @@ describe('serveMain', () => {
           acquireLock: async (role) => ({ role, release: async () => undefined }),
           signals,
           worker: dummyWorker,
-          infer: unusedInfer,
           provider: fakeGh.provider,
           pollerDeps: {
             tokenResolver: async () => 'ghs_test_token',
@@ -937,7 +925,6 @@ describe('serveMain', () => {
         acquireLock: async (role) => ({ role, release: async () => undefined }),
         signals,
         worker: dummyWorker,
-        infer: unusedInfer,
         components: [noopComponent],
         closePool: async () => undefined,
       })
@@ -985,7 +972,6 @@ describe('serveMain', () => {
           acquireLock: async (role) => ({ role, release: async () => undefined }),
           signals: new FakeSignals(),
           worker: dummyWorker,
-          infer: unusedInfer,
           closePool: async () => undefined,
         })
         expect(process.exitCode).toBe(1)
@@ -1042,7 +1028,6 @@ describe('serveMain', () => {
           acquireLock: async (role) => ({ role, release: async () => undefined }),
           signals,
           worker: dummyWorker,
-          infer: unusedInfer,
           closePool: async () => undefined,
         })
         await waitUntil(

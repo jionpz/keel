@@ -18,7 +18,6 @@ import {
 } from '../control/managed/check-recovery.js'
 import { listCheckEvidence } from '../control/managed/check-store.js'
 import { recordDelegationPolicy } from '../control/managed/decision-store.js'
-import { fixtureRoutePackage, fixtureRoutePlan } from '../control/managed/route-test-utils.js'
 import { listManagedTicketStages } from '../control/managed/ticket-store.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
 import {
@@ -33,6 +32,7 @@ import { GitCliPushGateway } from '../fact/git-push.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import type { ManagedTicketStageResult, RepoVerificationContract } from '../generated/managed.js'
 import { listenTestServer } from '../test-support/http-server.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../test-support/route-test-utils.js'
 
 const repoUrl = 'https://github.example.test/acme/replay'
 const apiRepo = '/api/v3/repos/acme/replay'
@@ -397,6 +397,7 @@ it.each([false, true])(
       return ok(
         checks.slice(0, omitBackend ? 1 : checks.length).map(({ id, argv }) => {
           const [program, ...args] = argv
+          if (program === undefined) throw new Error(`项目验证缺少可执行文件：${id}`)
           const output = execFileSync(program, args, {
             cwd: workspace,
             encoding: 'utf8',

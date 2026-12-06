@@ -6,23 +6,26 @@
  * 只在子进程环境通过 `sanitizeHostExecutorEnv` 剔除 Keel 控制面秘密与嵌套会话变量。
  */
 
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
-  DisposeReport,
-  HarnessAdapter,
   HarnessDescriptor,
-  InterruptReason,
   RunHandle,
   RunHooks,
   RunResult,
   RunSpec,
-  WorkspaceDiff,
 } from '../../contracts/harness-adapter.js'
 import type { CapabilityId } from '../../shared/ids.js'
-import { sanitizeHostExecutorEnv } from '../host-env.js'
+import {
+  BaseCliHarnessAdapter,
+  CLI_PROGRESS_THROTTLE_MS,
+  type CliAdapterOptions,
+  type CliRunState,
+  createCliProgressTracker,
+  renderContextPrompt,
+  spawnCliProcess,
+} from './base-cli-adapter.js'
 import { type CodexProgressEvent, CodexStreamParser } from './codex-parse.js'
-import { collectGitDiff, gitHeadSha } from './git-diff.js'
 import { tierOf } from './tier.js'
 
 /** 实测确认的能力集（L1：headless + resume + stream + permission + interrupt + model override） */
@@ -47,43 +50,17 @@ export const CODEX_TOOL_INVENTORY: readonly string[] = [
 ]
 
 const VALID_THINKING_RE = /^[a-z0-9_-]+$/i
-const ITEM_UPDATE_THROTTLE_MS = 250
 
-export interface CodexOptions {
-  /** 可执行文件，默认 'codex' */
-  readonly bin?: string
-  /** adapter 级 fallback 模型 */
-  readonly model?: string
+export interface CodexOptions extends CliAdapterOptions {
   /** adapter 级 fallback 推理强度（写入 -c model_reasoning_effort=...） */
   readonly thinking?: string
-  /** 覆盖 spawn，供测试注入 */
-  readonly spawnFn?: typeof spawn
-  /** 显式子进程环境（仍会过 sanitizeHostExecutorEnv） */
-  readonly env?: NodeJS.ProcessEnv
-  /** interrupt 后 SIGTERM 到 SIGKILL 的兜底毫秒；默认 2000 */
-  readonly interruptKillTimeoutMs?: number
 }
 
-interface RunState {
-  readonly handle: RunHandle
-  readonly spec: RunSpec
-  readonly baseSha: string | null
-  promise: Promise<Result<RunResult>>
-  aborted: boolean
-  timeout: boolean
-  proc: ChildProcess | null
-}
-
-export class CodexAdapter implements HarnessAdapter {
-  private readonly bin: string
-  private readonly model: string | undefined
+export class CodexAdapter extends BaseCliHarnessAdapter {
   private readonly thinking: string | undefined
-  private readonly runs = new Map<string, RunState>()
-  private readonly byHandle = new WeakMap<RunHandle, RunState>()
 
   constructor(private readonly opts: CodexOptions = {}) {
-    this.bin = opts.bin ?? 'codex'
-    this.model = opts.model
+    super(opts, 'codex')
     this.thinking = opts.thinking
   }
 
@@ -123,154 +100,43 @@ export class CodexAdapter implements HarnessAdapter {
     })
     if (!argv.ok) return argv
 
-    const existing = this.runs.get(spec.idempotency_key)
-    if (existing !== undefined) return ok(existing.handle)
-
-    const head = await gitHeadSha(spec.workspace.path)
-    const raced = this.runs.get(spec.idempotency_key)
-    if (raced !== undefined) return ok(raced.handle)
-
-    const handle: RunHandle = { run_id: spec.run.run_id, harness_id: 'codex' }
-    const state: RunState = {
-      handle,
+    return this.registerRun(
+      'codex',
       spec,
-      baseSha: head.ok ? head.value : null,
-      aborted: false,
-      timeout: false,
-      proc: null,
-      promise: Promise.resolve(ok({} as RunResult)),
-    }
-    state.promise = this.exec(spec, state, argv.value, hooks)
-    this.runs.set(spec.idempotency_key, state)
-    this.byHandle.set(handle, state)
-    return ok(handle)
-  }
-
-  async awaitResult(handle: RunHandle): Promise<Result<RunResult>> {
-    const state = this.find(handle)
-    if (state === undefined) {
-      return err(makeError('NOT_FOUND', `未知 run ${handle.run_id}`))
-    }
-    return state.promise
-  }
-
-  async collectChanges(handle: RunHandle): Promise<Result<WorkspaceDiff>> {
-    const state = this.find(handle)
-    if (state === undefined) {
-      return err(makeError('NOT_FOUND', `未知 run ${handle.run_id}`))
-    }
-    return collectGitDiff(state.spec.workspace.path, { since: state.baseSha })
-  }
-
-  async interrupt(handle: RunHandle, reason: InterruptReason): Promise<Result<void>> {
-    const state = this.find(handle)
-    if (state === undefined) {
-      return err(makeError('NOT_FOUND', `未知 run ${handle.run_id}`))
-    }
-    state.aborted = true
-    state.timeout = reason === 'timeout' || reason === 'stalled'
-    const proc = state.proc
-    if (proc === null || proc.pid === undefined) return ok(undefined)
-    const group = -proc.pid
-    try {
-      process.kill(group, 'SIGTERM')
-    } catch {
-      return ok(undefined)
-    }
-    const killTimeout = this.opts.interruptKillTimeoutMs ?? 2000
-    const timer = setTimeout(() => {
-      try {
-        process.kill(group, 'SIGKILL')
-      } catch {
-        // 进程已退出
-      }
-    }, killTimeout)
-    timer.unref()
-    return ok(undefined)
-  }
-
-  async dispose(handle: RunHandle): Promise<Result<DisposeReport>> {
-    const state = this.find(handle)
-    if (state !== undefined) {
-      for (const [k, v] of this.runs) if (v === state) this.runs.delete(k)
-    }
-    return ok({
-      session_ref_retained: true,
-      workspace_cleaned: false,
-    })
-  }
-
-  private find(handle: RunHandle): RunState | undefined {
-    const exact = this.byHandle.get(handle)
-    if (exact !== undefined) return exact
-    let latest: RunState | undefined
-    for (const v of this.runs.values()) if (v.handle.run_id === handle.run_id) latest = v
-    return latest
+      (handle, baseSha) => ({
+        handle,
+        spec,
+        baseSha,
+        aborted: false,
+        timeout: false,
+        proc: null,
+        promise: Promise.resolve(ok({} as RunResult)),
+      }),
+      (state) => this.exec(spec, state, argv.value, hooks),
+    )
   }
 
   private async exec(
     spec: RunSpec,
-    state: RunState,
+    state: CliRunState,
     argv: readonly string[],
     hooks?: RunHooks,
   ): Promise<Result<RunResult>> {
     const parser = new CodexStreamParser()
-    let lastItemUpdateAt = Number.NEGATIVE_INFINITY
-    let firstProgress = true
-    let childPid: number | undefined
-    let childStartedAt: string | null = null
+    const progress = createCliProgressTracker<CodexProgressEvent>(
+      hooks,
+      'item.updated',
+      CLI_PROGRESS_THROTTLE_MS,
+    )
 
-    const emitProgress = (event: CodexProgressEvent): void => {
-      const sink = hooks?.onProgress
-      if (sink === undefined) return
-      if (event.kind === 'item.updated') {
-        if (event.at - lastItemUpdateAt < ITEM_UPDATE_THROTTLE_MS) return
-        lastItemUpdateAt = event.at
-      }
-      const withProcess =
-        firstProgress && childPid !== undefined
-          ? {
-              ...event,
-              pid: childPid,
-              pgid: childPid,
-              ...(childStartedAt === null ? {} : { startedAt: childStartedAt }),
-            }
-          : event
-      firstProgress = false
-      try {
-        sink(withProcess)
-      } catch {
-        // liveness 遥测失败不得影响 Run 结果
-      }
-    }
-
-    const proc = await run(
+    const proc = await spawnCliProcess(
       this.bin,
       argv,
       spec.workspace.path,
       this.opts.spawnFn,
-      (p) => {
-        state.proc = p
-        childPid = p.pid
-        childStartedAt = new Date().toISOString()
-        const sink = hooks?.onProgress
-        if (sink !== undefined && childPid !== undefined) {
-          firstProgress = false
-          try {
-            sink({
-              kind: 'spawn',
-              at: performance.now(),
-              pid: childPid,
-              pgid: childPid,
-              startedAt: childStartedAt,
-            })
-          } catch {
-            // 忽略遥测回调异常
-          }
-        }
-      },
+      (p) => progress.onSpawn(p, state, true),
       (chunk) => {
-        for (const event of parser.push(chunk)) emitProgress(event)
+        for (const event of parser.push(chunk)) progress.emit(event)
       },
       this.opts.env,
     )
@@ -361,7 +227,7 @@ export function buildCodexArgv(
   }
 
   // 加固定中文前缀，防止 prompt 以 `-` 开头时被 codex 参数解析器误判为 CLI 选项
-  const prompt = `任务上下文如下：\n\n${renderPrompt(spec)}`
+  const prompt = renderContextPrompt(spec, '任务上下文如下：\n\n')
   const readOnly = spec.permissions.allowed_tools.length === 0
 
   if (opts.sessionRef !== undefined && opts.sessionRef !== '') {
@@ -393,53 +259,6 @@ export function buildCodexArgv(
   }
   argv.push(prompt)
   return ok(argv)
-}
-
-function renderPrompt(spec: RunSpec): string {
-  return spec.context.sections.map((s) => s.content).join('\n\n')
-}
-
-interface ProcResult {
-  code: number
-  stdout: string
-  stderr: string
-}
-
-/**
- * 执行 codex 子进程。
- * ⚠️ 必须显式 `stdio: ['ignore', 'pipe', 'pipe']`：若保持 stdin 打开，
- * `codex exec` 会打印 `Reading additional input from stdin...` 并永久阻塞。
- */
-function run(
-  bin: string,
-  args: readonly string[],
-  cwd: string,
-  spawnFn: typeof spawn = spawn,
-  onSpawn?: (p: ChildProcess) => void,
-  onChunk?: (chunk: string) => void,
-  env?: NodeJS.ProcessEnv,
-): Promise<ProcResult> {
-  return new Promise((resolve) => {
-    const p = spawnFn(bin, [...args], {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true,
-      env: sanitizeHostExecutorEnv(env ?? process.env),
-    })
-    onSpawn?.(p)
-    let stdout = ''
-    let stderr = ''
-    p.stdout?.on('data', (d: Buffer) => {
-      const chunk = d.toString('utf8')
-      stdout += chunk
-      onChunk?.(chunk)
-    })
-    p.stderr?.on('data', (d: Buffer) => {
-      stderr += d.toString('utf8')
-    })
-    p.on('error', (e: Error) => resolve({ code: -1, stdout, stderr: e.message }))
-    p.on('close', (code: number | null) => resolve({ code: code ?? -1, stdout, stderr }))
-  })
 }
 
 export function requireCodexBinary(bin = 'codex'): Result<void> {

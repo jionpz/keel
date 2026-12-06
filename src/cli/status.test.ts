@@ -53,6 +53,9 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
       expect(lines.join('\n')).toContain(
         'counts: running=0 ready=1 paused=0 waiting_external=0 waiting_human=0 queued_capacity=0 blocked_dependency=1',
       )
+      expect(lines.join('\n')).toContain(
+        'governance_samples: completed_workflows=0 delegated=0 human_confirmed=0 uncertain_or_failed=0',
+      )
       expect(lines.join('\n')).toContain('ready:')
       expect(lines.join('\n')).toContain('#11 blocked issue [等待前置关闭 blockers=#9]')
 
@@ -67,6 +70,12 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
           waiting_external: number
           blocked_dependency: number
         }
+        governance_samples: {
+          completed_workflows: number
+          delegated_decisions: number
+          human_confirmed_decisions: number
+          uncertain_or_failed_actions: number
+        }
       }
       expect(parsed.repo.id).toBe(repoId)
       expect(parsed.repo.ingress_engine).toBe('managed')
@@ -76,6 +85,12 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
         paused: 0,
         waiting_external: 0,
         blocked_dependency: 1,
+      })
+      expect(parsed.governance_samples).toEqual({
+        completed_workflows: 0,
+        delegated_decisions: 0,
+        human_confirmed_decisions: 0,
+        uncertain_or_failed_actions: 0,
       })
     } finally {
       spy.mockRestore()

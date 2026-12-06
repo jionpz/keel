@@ -1,0 +1,273 @@
+/**
+ * CLI Harness 适配器共享基类与子进程公共原语。
+ *
+ * 将 OmpAdapter、CodexAdapter、PiAdapter 与 ClaudeCodeAdapter 之间重复的
+ * 运行态管理、handle 索引、SIGTERM/SIGKILL 进程组中断、dispose 清理、
+ * 受控子进程启动及节流遥测转发收敛到单一抽象层。
+ */
+
+import { type ChildProcess, spawn } from 'node:child_process'
+import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import type {
+  DisposeReport,
+  HarnessAdapter,
+  HarnessDescriptor,
+  InterruptReason,
+  RunHandle,
+  RunHooks,
+  RunResult,
+  RunSpec,
+  WorkspaceDiff,
+} from '../../contracts/harness-adapter.js'
+import { sanitizeHostExecutorEnv } from '../host-env.js'
+import { collectGitDiff, gitHeadSha } from './git-diff.js'
+
+export interface CliAdapterOptions {
+  /** 可执行文件名称或路径 */
+  readonly bin?: string
+  /** adapter 级 fallback 模型 */
+  readonly model?: string
+  /** 覆盖 spawn，供测试注入 */
+  readonly spawnFn?: typeof spawn
+  /** 显式子进程环境（统一经 sanitizeHostExecutorEnv 过滤宿主控制面秘密） */
+  readonly env?: NodeJS.ProcessEnv
+  /** interrupt 后 SIGTERM 到 SIGKILL 的兜底毫秒；默认 2000 */
+  readonly interruptKillTimeoutMs?: number
+}
+
+export interface CliRunState {
+  readonly handle: RunHandle
+  readonly spec: RunSpec
+  /** startRun 时的 HEAD —— collectChanges 的基线。null = 非 git 工作区 */
+  readonly baseSha: string | null
+  promise: Promise<Result<RunResult>>
+  aborted: boolean
+  /** reason='timeout' 或 'stalled' 时置为 true —— awaitResult 区分 TIMEOUT 与 CANCELLED */
+  timeout: boolean
+  /** 已 spawn 的子进程 —— interrupt 需要它按进程组整组终止 */
+  proc: ChildProcess | null
+}
+
+export interface CliProcResult {
+  readonly code: number
+  readonly stdout: string
+  readonly stderr: string
+}
+
+export interface CliProgressTracker<TEvent extends { readonly kind: string; readonly at: number }> {
+  readonly onSpawn: (p: ChildProcess, state: CliRunState, emitSpawnEvent?: boolean) => void
+  readonly emit: (event: TEvent) => void
+}
+
+/** 通用节流毫秒窗口，避免流式 token 事件淹没控制面。 */
+export const CLI_PROGRESS_THROTTLE_MS = 250
+
+/** Context → CLI 文本提示词。 */
+export function renderContextPrompt(spec: RunSpec, prefix = ''): string {
+  const body = spec.context.sections.map((s) => s.content).join('\n\n')
+  return prefix === '' ? body : `${prefix}${body}`
+}
+
+/**
+ * 构建带进程元信息首帧注入和增量事件节流的进度发射器。
+ */
+export function createCliProgressTracker<
+  TEvent extends { readonly kind: string; readonly at: number },
+>(
+  hooks: RunHooks | undefined,
+  throttledKind: string,
+  throttleMs: number = CLI_PROGRESS_THROTTLE_MS,
+): CliProgressTracker<TEvent> {
+  let lastThrottledAt = Number.NEGATIVE_INFINITY
+  let firstProgress = true
+  let childPid: number | undefined
+  let childStartedAt: string | null = null
+
+  return {
+    onSpawn: (p, state, emitSpawnEvent = false) => {
+      state.proc = p
+      childPid = p.pid
+      childStartedAt = new Date().toISOString()
+      if (!emitSpawnEvent || hooks?.onProgress === undefined || childPid === undefined) return
+      firstProgress = false
+      try {
+        hooks.onProgress({
+          kind: 'spawn',
+          at: performance.now(),
+          pid: childPid,
+          pgid: childPid,
+          startedAt: childStartedAt,
+        } as unknown as Parameters<NonNullable<RunHooks['onProgress']>>[0])
+      } catch {
+        // liveness 遥测失败不得影响 Run 结果
+      }
+    },
+    emit: (event) => {
+      const sink = hooks?.onProgress
+      if (sink === undefined) return
+      if (event.kind === throttledKind) {
+        if (event.at - lastThrottledAt < throttleMs) return
+        lastThrottledAt = event.at
+      }
+      const withProcess =
+        firstProgress && childPid !== undefined
+          ? {
+              ...event,
+              pid: childPid,
+              pgid: childPid,
+              ...(childStartedAt === null ? {} : { startedAt: childStartedAt }),
+            }
+          : event
+      firstProgress = false
+      try {
+        sink(withProcess as unknown as Parameters<NonNullable<RunHooks['onProgress']>>[0])
+      } catch {
+        // liveness 遥测失败不得影响 Run 结果
+      }
+    },
+  }
+}
+
+/**
+ * 执行无头 CLI 子进程并完整收集 stdout/stderr：
+ * - stdin 显式 ignore，防止 CLI 等待标准输入挂起；
+ * - detached: true 独立进程组，便于 interrupt 使用 kill(-pid) 整组清理；
+ * - 完整收集 stdout 后再 resolve，避免提前断管引发 SIGPIPE 丢失会话文件。
+ */
+export function spawnCliProcess(
+  bin: string,
+  args: readonly string[],
+  cwd: string,
+  spawnFn: typeof spawn = spawn,
+  onSpawn?: (p: ChildProcess) => void,
+  onChunk?: (chunk: string) => void,
+  env?: NodeJS.ProcessEnv,
+): Promise<CliProcResult> {
+  return new Promise((resolve) => {
+    const p = spawnFn(bin, [...args], {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
+      env: sanitizeHostExecutorEnv(env ?? process.env),
+    })
+    onSpawn?.(p)
+    let stdout = ''
+    let stderr = ''
+    p.stdout?.on('data', (d: Buffer) => {
+      const chunk = d.toString('utf8')
+      stdout += chunk
+      onChunk?.(chunk)
+    })
+    p.stderr?.on('data', (d: Buffer) => {
+      stderr += d.toString('utf8')
+    })
+    p.on('error', (e: Error) => resolve({ code: -1, stdout, stderr: e.message }))
+    p.on('close', (code: number | null) => resolve({ code: code ?? -1, stdout, stderr }))
+  })
+}
+
+export abstract class BaseCliHarnessAdapter<TState extends CliRunState = CliRunState>
+  implements HarnessAdapter
+{
+  protected readonly bin: string
+  protected readonly model: string | undefined
+  protected readonly runs = new Map<string, TState>()
+  /** handle 对象身份 → state：多轮同 run_id 时区分对应轮次 */
+  protected readonly byHandle = new WeakMap<RunHandle, TState>()
+  protected readonly sessionRefRetained: boolean = true
+
+  constructor(
+    protected readonly baseOpts: CliAdapterOptions,
+    defaultBin: string,
+  ) {
+    this.bin = baseOpts.bin ?? defaultBin
+    this.model = baseOpts.model
+  }
+
+  abstract describe(): HarnessDescriptor
+
+  abstract startRun(spec: RunSpec, hooks?: RunHooks): Promise<Result<RunHandle>>
+
+  async awaitResult(handle: RunHandle): Promise<Result<RunResult>> {
+    const state = this.find(handle)
+    if (state === undefined) {
+      return err(makeError('NOT_FOUND', `未知 run ${handle.run_id}`))
+    }
+    return state.promise
+  }
+
+  async collectChanges(handle: RunHandle): Promise<Result<WorkspaceDiff>> {
+    const state = this.find(handle)
+    if (state === undefined) {
+      return err(makeError('NOT_FOUND', `未知 run ${handle.run_id}`))
+    }
+    return collectGitDiff(state.spec.workspace.path, { since: state.baseSha })
+  }
+
+  async interrupt(handle: RunHandle, reason: InterruptReason): Promise<Result<void>> {
+    const state = this.find(handle)
+    if (state === undefined) {
+      return err(makeError('NOT_FOUND', `未知 run ${handle.run_id}`))
+    }
+    state.aborted = true
+    state.timeout = reason === 'timeout' || reason === 'stalled'
+    const proc = state.proc
+    if (proc === null || proc.pid === undefined) return ok(undefined)
+    const group = -proc.pid
+    try {
+      process.kill(group, 'SIGTERM')
+    } catch {
+      return ok(undefined)
+    }
+    const killTimeout = this.baseOpts.interruptKillTimeoutMs ?? 2000
+    const timer = setTimeout(() => {
+      try {
+        process.kill(group, 'SIGKILL')
+      } catch {
+        // 进程已退出
+      }
+    }, killTimeout)
+    timer.unref()
+    return ok(undefined)
+  }
+
+  async dispose(handle: RunHandle): Promise<Result<DisposeReport>> {
+    const state = this.find(handle)
+    if (state !== undefined) {
+      for (const [k, v] of this.runs) if (v === state) this.runs.delete(k)
+    }
+    return ok({
+      session_ref_retained: this.sessionRefRetained,
+      workspace_cleaned: false,
+    })
+  }
+
+  protected find(handle: RunHandle): TState | undefined {
+    const exact = this.byHandle.get(handle)
+    if (exact !== undefined) return exact
+    let latest: TState | undefined
+    for (const v of this.runs.values()) if (v.handle.run_id === handle.run_id) latest = v
+    return latest
+  }
+
+  protected async registerRun(
+    harnessId: string,
+    spec: RunSpec,
+    createState: (handle: RunHandle, baseSha: string | null) => TState,
+    execute: (state: TState) => Promise<Result<RunResult>>,
+  ): Promise<Result<RunHandle>> {
+    const existing = this.runs.get(spec.idempotency_key)
+    if (existing !== undefined) return ok(existing.handle)
+
+    const head = await gitHeadSha(spec.workspace.path)
+    const raced = this.runs.get(spec.idempotency_key)
+    if (raced !== undefined) return ok(raced.handle)
+
+    const handle: RunHandle = { run_id: spec.run.run_id, harness_id: harnessId }
+    const state = createState(handle, head.ok ? head.value : null)
+    state.promise = execute(state)
+    this.runs.set(spec.idempotency_key, state)
+    this.byHandle.set(handle, state)
+    return ok(handle)
+  }
+}

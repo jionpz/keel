@@ -11,6 +11,7 @@ import { ZERO_USAGE } from '../../contracts/types.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { ManagedTicketStageResult } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
+import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import {
   answerManagedTicketDecision,
   overrideManagedTicketDecision,
@@ -26,7 +27,6 @@ import {
   tickManagedTicket,
 } from './ticket-runtime.js'
 import { listManagedTicketStages } from './ticket-store.js'
-import { fixtureTicketPackage } from './ticket-test-utils.js'
 
 const run = promisify(execFile)
 const tools = [

@@ -8,22 +8,24 @@
  * 本任务不接线 `--json-schema`，不声明 CAP-STRUCTURED_OUTPUT。
  */
 
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
-  DisposeReport,
-  HarnessAdapter,
   HarnessDescriptor,
-  InterruptReason,
   RunHandle,
   RunResult,
   RunSpec,
-  WorkspaceDiff,
 } from '../../contracts/harness-adapter.js'
 import type { CapabilityId } from '../../shared/ids.js'
 import { sanitizeHostExecutorEnv } from '../host-env.js'
+import {
+  BaseCliHarnessAdapter,
+  type CliAdapterOptions,
+  type CliRunState,
+  renderContextPrompt,
+  spawnCliProcess,
+} from './base-cli-adapter.js'
 import { parseClaudeStream } from './claude-code-parse.js'
-import { collectGitDiff, gitHeadSha } from './git-diff.js'
 import { tierOf } from './tier.js'
 
 /**
@@ -44,25 +46,11 @@ export const CLAUDE_CAPABILITIES: readonly CapabilityId[] = [
 export const CLAUDE_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 export type ClaudeEffortLevel = (typeof CLAUDE_EFFORT_LEVELS)[number]
 
-export interface ClaudeCodeOptions {
-  /** 可执行文件，默认 'claude' */
-  readonly bin?: string
-  /**
-   * 仅当调用方显式指定时传入 argv `--model`。
-   * 缺省**不传** —— 由 claude 自己的配置决定，不能借用其它 harness 的模型。
-   */
-  readonly model?: string
+export interface ClaudeCodeOptions extends CliAdapterOptions {
   /** 仅当调用方显式指定时传入 argv `--effort`。 */
   readonly thinking?: string
   /** 仅加载显式 --mcp-config，隔离宿主用户全局插件 MCP 子进程（managed 默认开启）。 */
   readonly strictMcpConfig?: boolean
-  readonly spawnFn?: typeof spawn
-  /**
-   * 显式子进程环境。省略时沿用本机普通 CLI 的兼容行为（process.env 经
-   * `sanitizeClaudeEnv` 去掉宿主运行时变量）；managed 写执行必须传入 allowlist 环境。
-   */
-  readonly env?: NodeJS.ProcessEnv
-  readonly interruptKillTimeoutMs?: number
   readonly toolInventory?: readonly string[]
   readonly allowShellFallback?: boolean
 }
@@ -83,16 +71,8 @@ export interface ClaudeArgvOpts {
   readonly prompt?: string
 }
 
-interface RunState {
-  readonly handle: RunHandle
-  readonly spec: RunSpec
+interface ClaudeRunState extends CliRunState {
   readonly effort: ClaudeEffortLevel | undefined
-  /** startRun 时的 HEAD —— collectChanges 的基线。null = 非 git 工作区 */
-  readonly baseSha: string | null
-  promise: Promise<Result<RunResult>>
-  aborted: boolean
-  timeout: boolean
-  proc: ChildProcess | null
 }
 
 function resolveClaudeEffort(raw: string | undefined): Result<ClaudeEffortLevel | undefined> {
@@ -117,17 +97,11 @@ function resolveClaudeEffort(raw: string | undefined): Result<ClaudeEffortLevel 
   return ok(trimmed as ClaudeEffortLevel)
 }
 
-export class ClaudeCodeAdapter implements HarnessAdapter {
-  private readonly bin: string
-  private readonly model: string | undefined
+export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
   private readonly thinking: string | undefined
-  private readonly runs = new Map<string, RunState>()
-  /** handle 对象身份 → state：多轮同 run_id 时区分「哪一轮」 */
-  private readonly byHandle = new WeakMap<RunHandle, RunState>()
 
   constructor(private readonly opts: ClaudeCodeOptions = {}) {
-    this.bin = opts.bin ?? 'claude'
-    this.model = opts.model
+    super(opts, 'claude')
     this.thinking = opts.thinking
   }
 
@@ -170,114 +144,29 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     )
     if (!tools.ok) return err(tools.error)
 
-    const existing = this.runs.get(spec.idempotency_key)
-    if (existing !== undefined) return ok(existing.handle)
-
-    // 基线必须在**起进程之前**取：起完之后工作区可能已经被改过。
-    const head = await gitHeadSha(spec.workspace.path)
-    // 取基线期间可能有同键调用抢先登记 —— 幂等语义不能因为一个 await 破掉
-    const raced = this.runs.get(spec.idempotency_key)
-    if (raced !== undefined) return ok(raced.handle)
-
-    const handle: RunHandle = { run_id: spec.run.run_id, harness_id: 'claude' }
-    const state: RunState = {
-      handle,
+    return this.registerRun(
+      'claude',
       spec,
-      effort: effort.value,
-      baseSha: head.ok ? head.value : null,
-      aborted: false,
-      timeout: false,
-      proc: null,
-      promise: Promise.resolve(ok({} as RunResult)),
-    }
-    state.promise = this.exec(spec, state, tools.value)
-    this.runs.set(spec.idempotency_key, state)
-    this.byHandle.set(handle, state)
-    return ok(handle)
-  }
-
-  async awaitResult(handle: RunHandle): Promise<Result<RunResult>> {
-    const state = this.find(handle)
-    if (state === undefined) {
-      return err(makeError('NOT_FOUND', `未知 run ${handle.run_id}`))
-    }
-    return state.promise
-  }
-
-  async collectChanges(handle: RunHandle): Promise<Result<WorkspaceDiff>> {
-    const state = this.find(handle)
-    if (state === undefined) {
-      return err(makeError('NOT_FOUND', `未知 run ${handle.run_id}`))
-    }
-    // 相对 startRun 时的 HEAD —— 模型自己 commit 过也照样看得见（见 git-diff.ts）
-    return collectGitDiff(state.spec.workspace.path, { since: state.baseSha })
-  }
-
-  async interrupt(handle: RunHandle, _reason: InterruptReason): Promise<Result<void>> {
-    const state = this.find(handle)
-    if (state === undefined) {
-      return err(makeError('NOT_FOUND', `未知 run ${handle.run_id}`))
-    }
-    state.aborted = true
-    state.timeout = _reason === 'timeout' || _reason === 'stalled'
-    const proc = state.proc
-    if (proc === null || proc.pid === undefined) return ok(undefined)
-    const group = -proc.pid
-    try {
-      process.kill(group, 'SIGTERM')
-    } catch {
-      return ok(undefined)
-    }
-    const killTimeout = this.opts.interruptKillTimeoutMs ?? 2000
-    const timer = setTimeout(() => {
-      try {
-        process.kill(group, 'SIGKILL')
-      } catch {
-        // 已退出
-      }
-    }, killTimeout)
-    timer.unref()
-    return ok(undefined)
-  }
-
-  async dispose(handle: RunHandle): Promise<Result<DisposeReport>> {
-    const state = this.find(handle)
-    if (state !== undefined) {
-      for (const [k, v] of this.runs) if (v === state) this.runs.delete(k)
-    }
-    return ok({
-      session_ref_retained: true,
-      workspace_cleaned: false,
-    })
-  }
-
-  /**
-   * 定位 handle 对应的 state。
-   *
-   * RunHandle 只有 `run_id`，而 R-007 的回灌重试发生在**同一个 Run 内**：
-   * `HarnessSessionManager.advance` 每轮都用同一 `run.run_id`、只把幂等键加上
-   * `#turn<N>`。旧的「命中 run_id 第一个就返回」会让第 2 轮起的 `awaitResult`
-   * 拿到第 1 轮那个**已结束**的 promise（实测：第 2 轮 12ms 就"完成"，真实进程
-   * 还在后台跑），`interrupt` 也会打到陈旧 state 上打空 —— 墙钟因此形同虚设。
-   *
-   * 两步：调用方把 `startRun` 返回的 handle 原样传回来时按**对象身份**命中；
-   * 传的是同形副本时（`SessionManager.interrupt` 就是这么构造的）退化为
-   * 「该 run_id 最近的那个」—— 轮次串行，最近即当前轮。
-   */
-  private find(handle: RunHandle): RunState | undefined {
-    const exact = this.byHandle.get(handle)
-    if (exact !== undefined) return exact
-    let latest: RunState | undefined
-    for (const v of this.runs.values()) if (v.handle.run_id === handle.run_id) latest = v
-    return latest
+      (handle, baseSha) => ({
+        handle,
+        spec,
+        effort: effort.value,
+        baseSha,
+        aborted: false,
+        timeout: false,
+        proc: null,
+        promise: Promise.resolve(ok({} as RunResult)),
+      }),
+      (state) => this.exec(spec, state, tools.value),
+    )
   }
 
   private async exec(
     spec: RunSpec,
-    state: RunState,
+    state: ClaudeRunState,
     tools: readonly string[],
   ): Promise<Result<RunResult>> {
-    const prompt = renderPrompt(spec)
+    const prompt = renderContextPrompt(spec)
     const requestedModel = spec.model !== undefined ? spec.model.trim() : this.model?.trim()
     const argvOpts: ClaudeArgvOpts = {
       ...(requestedModel === undefined || requestedModel === '' ? {} : { model: requestedModel }),
@@ -288,7 +177,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     }
     const argv = buildClaudeArgv(spec, argvOpts)
 
-    const proc = await run(
+    const proc = await spawnCliProcess(
       this.bin,
       argv,
       spec.workspace.path,
@@ -296,6 +185,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       (p) => {
         state.proc = p
       },
+      undefined,
       this.opts.env,
     )
 
@@ -670,64 +560,6 @@ function permissionMode(mode: RunSpec['permissions']['mode']): string {
   }
 }
 
-function renderPrompt(spec: RunSpec): string {
-  return spec.context.sections.map((s) => s.content).join('\n\n')
-}
-
-/**
- * 宿主的 Claude Code 运行时变量 —— 只在「Keel 本身跑在某个 Claude Code 会话里」
- * 时才存在。子 claude 继承它们会**冒充**自己是宿主托管的子会话：
- *
- * - `PROVIDER_MANAGED_BY_HOST` + `MODEL_CATALOG=0` → claude 认为 provider 由宿主
- *   托管，拒绝 settings 里配的模型（实测：`[claude-code:unrecognized_model]`，
- *   退出码 1，同一个 argv 在干净环境下退出码 0）；
- * - `MESSAGING_SOCKET` / `MESSAGING_TOKEN` → 子进程可以反向连回父会话的 IPC。
- *
- * 凭据（`ANTHROPIC_*`）与其余环境**原样保留**：它们才是用户真正的配置。
- * 用显式黑名单而不是白名单，避免误删 `CLAUDE_CONFIG_DIR` 这类合法配置与
- * 代理 / 证书 / `PATH` 等运行前提。
- */
 export function sanitizeClaudeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return sanitizeHostExecutorEnv(env)
-}
-
-interface ProcResult {
-  code: number
-  stdout: string
-  stderr: string
-}
-
-/**
- * 执行子进程并**完整收集 stdout**。
- * 提前关管道会 SIGPIPE，会话可能没落盘（OMP 实测课，Claude 同样适用）。
- * stdin ignore：否则 claude 可能等输入挂起。
- * env 剔除宿主运行时变量，见 `sanitizeClaudeEnv`。
- */
-function run(
-  bin: string,
-  args: readonly string[],
-  cwd: string,
-  spawnFn: typeof spawn = spawn,
-  onSpawn?: (p: ChildProcess) => void,
-  env?: NodeJS.ProcessEnv,
-): Promise<ProcResult> {
-  return new Promise((resolve) => {
-    const p = spawnFn(bin, [...args], {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true,
-      env: sanitizeClaudeEnv(env ?? process.env),
-    })
-    onSpawn?.(p)
-    let stdout = ''
-    let stderr = ''
-    p.stdout?.on('data', (d: Buffer) => {
-      stdout += d.toString('utf8')
-    })
-    p.stderr?.on('data', (d: Buffer) => {
-      stderr += d.toString('utf8')
-    })
-    p.on('error', (e: Error) => resolve({ code: -1, stdout, stderr: e.message }))
-    p.on('close', (code: number | null) => resolve({ code: code ?? -1, stdout, stderr }))
-  })
 }

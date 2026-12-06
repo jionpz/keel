@@ -6,7 +6,7 @@
  */
 
 import { readFileSync } from 'node:fs'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { parseArgs } from './argv.js'
 import {
   createHarnessAdapter,
@@ -14,7 +14,6 @@ import {
   resolveHarness,
   resolveOptionalModel,
 } from './harness-options.js'
-import { pollerMain } from './poller.js'
 import { HELP, VERSION } from './run.js'
 import { SERVICE_HELP } from './service.js'
 
@@ -87,15 +86,15 @@ describe('命令分发 · switch 分支与 HELP 清单不得漂移', () => {
       'takeover',
       'timer-worker',
       'migrate-repo',
+      'poller',
     ]) {
       expect(cmds).not.toContain(removed)
     }
   })
 
-  it('poller / register-repo / serve / managed 已接线', () => {
+  it('register-repo / serve / managed 已接线', () => {
     const cmds = dispatchedCommands()
     expect(cmds).toContain('register-repo')
-    expect(cmds).toContain('poller')
     expect(cmds).toContain('serve')
     expect(cmds).toContain('managed')
   })
@@ -106,9 +105,9 @@ describe('命令分发 · switch 分支与 HELP 清单不得漂移', () => {
     expect(register).toContain('--local-path')
     expect(register).toContain('--issue-label')
 
-    const poller = source.split('\n').find((l) => l.trimStart().startsWith('poller '))
-    expect(poller, 'HELP 里找不到 poller 行').toBeDefined()
-    expect(poller).toContain('--interval')
+    const serve = source.split('\n').find((l) => l.trimStart().startsWith('serve '))
+    expect(serve, 'HELP 里找不到 serve 行').toBeDefined()
+    expect(serve).toContain('--no-ingress')
   })
 })
 
@@ -120,7 +119,7 @@ describe('--harness 取值清单不得漂移', () => {
   it('每处帮助文本里的 --harness 清单都与 HARNESS_IDS 一致', () => {
     const expected = HARNESS_IDS.join('|')
     expect(HARNESS_IDS.length).toBeGreaterThan(1)
-    for (const file of ['./run.ts', './poller.ts', './service.ts', './managed.ts']) {
+    for (const file of ['./run.ts', './service.ts']) {
       const lists = harnessFlagLists(readFileSync(new URL(file, import.meta.url), 'utf8'))
       expect(lists.length, `${file} 未列出 --harness 取值`).toBeGreaterThan(0)
       for (const list of lists) {
@@ -226,21 +225,5 @@ describe('managed 接入帮助文案与全局入口', () => {
     expect(HELP).toContain('managed')
     expect(HELP).toContain('--route-package <file>')
     expect(SERVICE_HELP).toContain('KEEL_JSTACK_ROUTE_PACKAGE')
-  })
-
-  it('poller --help 说明 managed 接入、关闭对账、重驱动与 KEEL_JSTACK_ROUTE_PACKAGE', async () => {
-    const lines: string[] = []
-    const spy = vi.spyOn(console, 'log').mockImplementation((msg: unknown) => {
-      lines.push(String(msg))
-    })
-    try {
-      await pollerMain(['--help'])
-    } finally {
-      spy.mockRestore()
-    }
-    const output = lines.join('\n')
-    expect(output).toContain('managed')
-    expect(output).toContain('KEEL_JSTACK_ROUTE_PACKAGE')
-    expect(output).toContain('PR_READY')
   })
 })

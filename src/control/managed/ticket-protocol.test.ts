@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { sha256Text } from '../../shared/canonical-json.js'
+import { fixtureTicketPackage, fixtureToolPolicy } from '../../test-support/ticket-test-utils.js'
 import {
   stageHasShellCapability,
   ticketPackageDigest,
@@ -7,7 +8,6 @@ import {
   validateTicketStageResult,
 } from './ticket-protocol.js'
 import { roleInstruction } from './ticket-runtime.js'
-import { fixtureTicketPackage, fixtureToolPolicy } from './ticket-test-utils.js'
 
 describe('managed ticket protocol', () => {
   it('固定包摘要覆盖完整内容与来源清单', () => {

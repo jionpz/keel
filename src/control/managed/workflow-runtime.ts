@@ -4,7 +4,6 @@ import { dirname, isAbsolute, join, relative } from 'node:path'
 import type { PoolClient } from 'pg'
 import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
-  ManagedTicketStageRecord,
   ManagedTicketTask,
   ManagedWorkflow,
   ManagedWorkflowEvidence,
@@ -17,7 +16,7 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import type { Context, ContextSection } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
 import { indexCommittedFiles } from '../../fact/git-snapshot.js'
-import { GitWorkspace, managedBaselineBranch } from '../../fact/git-workspace.js'
+import { GitWorkspace } from '../../fact/git-workspace.js'
 import type {
   JstackRoutePackage,
   JstackRoutePlan,
@@ -26,7 +25,6 @@ import type {
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { canonicalJson, sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
-import { parseRepoVerification } from '../../shared/project-verification.js'
 import {
   DEFAULT_ELEVATED_REVIEW_MODE,
   DEFAULT_ELEVATED_REVIEW_PASSES,
@@ -36,16 +34,7 @@ import {
 import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { readRepoVerification } from '../project-verification.js'
-import {
-  type BoundPullRequest,
-  checkGateMatchesEvidence,
-  observeBoundPullRequest,
-} from './check-reconcile.js'
-import {
-  listCheckEvidence,
-  listCheckEvidenceInTx,
-  ticketHasBoundCheckTarget,
-} from './check-store.js'
+import { ticketHasBoundCheckTarget } from './check-store.js'
 import { computeInfraBackoffSeconds } from './infra-backoff.js'
 import {
   buildTicketPackageForNode,
@@ -58,38 +47,37 @@ import {
   listWorkflowSpecSupplementsInTx,
   selectActiveSpecSupplementsForContext,
 } from './spec-supplement-sync.js'
-import { stageGateDigest } from './ticket-protocol.js'
 import {
   assessTicketResumeWorktree,
-  createManagedTicketTaskFromPackage,
   type ManagedTicketWorker,
   tickManagedTicket,
 } from './ticket-runtime.js'
-import { getManagedTicketTask, ticketEvent } from './ticket-store.js'
+import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
-  commitExists,
   committedRepoConfigDigest,
-  createTicketRepository,
-  diffDigest,
   inspectRepositorySource,
-  inspectTicketWorktree,
-  isAncestor,
   resolveCommit,
   snapshotAndResetWorktree,
 } from './ticket-workspace.js'
 import {
-  attachNodeTicket,
+  cloneFromManagedSource,
+  depsDone,
+  materializeOneNode,
+  recomputeWorkflowStatus,
+  repoLocation,
+  syncNodeFromTicket,
+  workflowSource,
+} from './workflow-archive.js'
+import {
+  assertManagedWorkflowStatusTransition,
   claimIssue,
   claimManagedWorkflow,
   getManagedWorkflow,
-  insertWorkflowEvidence,
   latestWorkflowPlanRejectionInTx,
   listWorkflowEvidence,
   listWorkflowNodes,
   listWorkflowNodesInTx,
   type ManagedWorkflowClaim,
-  nodeStatusForTicket,
-  setNodeStatus,
   unlockWorkflow,
   withManagedWorkflowClaim,
   withManagedWorkflowHeartbeat,
@@ -123,13 +111,6 @@ export interface ManagedWorkflowWorker extends ManagedTicketWorker {
   readonly pullRequests?: PullRequestStateGateway
 }
 
-interface RepoLocation {
-  readonly id: string
-  readonly local_path: string | null
-  readonly remote_url: string
-  readonly default_branch: string
-}
-
 async function priorConsecutivePlanBackoffs(workflowId: string): Promise<number> {
   return asRole('keel_control', async (c) => {
     const res = await c.query<{ type: string; action: string | null }>(
@@ -161,58 +142,6 @@ function section(id: string, content: string, source: string): ContextSection {
     priority: 'required',
     tokens: Math.ceil(content.length / 4),
   }
-}
-
-async function repoLocation(repoId: string): Promise<
-  Result<{
-    readonly id: string
-    readonly local_path: string
-    readonly remote_url: string
-    readonly default_branch: string
-  }>
-> {
-  const result = await asRole('keel_control', (c) =>
-    c.query<RepoLocation>('SELECT id,local_path,remote_url,default_branch FROM repo WHERE id=$1', [
-      repoId,
-    ]),
-  )
-  const repo = result.rows[0]
-  if (repo === undefined) return err(makeError('NOT_FOUND', '找不到 repo'))
-  if (repo.local_path === null || !repo.local_path.startsWith('/'))
-    return err(makeError('WORKSPACE_ERROR', 'managed workflow 需要 repo.local_path'))
-  let path: string
-  try {
-    path = await realpath(repo.local_path)
-  } catch {
-    return err(makeError('WORKSPACE_ERROR', 'repo.local_path 不可用'))
-  }
-  return ok({
-    id: repo.id,
-    local_path: path,
-    remote_url: repo.remote_url,
-    default_branch: repo.default_branch,
-  })
-}
-
-/**
- * 解析 workflow 读取与克隆的对象源。
- *
- * `local_path` 在两种模式下都作为绑定门槛；`remote_mirror` 从 bare mirror 与
- * 固定基线引用读取（放在 `refs/heads/` 以兼容 `--single-branch`，并防止远端强推后被 GC 回收）。
- */
-async function workflowSource(
-  workflow: ManagedWorkflow,
-): Promise<Result<{ readonly path: string; readonly sourceBranch?: string }>> {
-  const repo = await repoLocation(workflow.repo_id)
-  if (!repo.ok) return repo
-  if ((workflow.baseline_source ?? 'local') === 'local') {
-    return ok({ path: repo.value.local_path })
-  }
-  const path = new GitWorkspace().managedMirrorPath(workflow.repo_id)
-  if (!(await commitExists(path, workflow.baseline_commit))) {
-    return err(makeError('WORKSPACE_ERROR', '镜像中缺少 workflow 基线'))
-  }
-  return ok({ path, sourceBranch: managedBaselineBranch(workflow.id) })
 }
 
 async function readRoutePackage(
@@ -631,6 +560,9 @@ async function commitPlanLocked(
       if (!claimed.ok) throw claimed.error
     }
   }
+  assertManagedWorkflowStatusTransition(current.status, 'READY', 'CommitPlan', {
+    allowSameNonTerminal: current.status === 'READY',
+  })
   await c.query(
     `UPDATE managed_workflow SET status='READY',current_graph_version=$2,
        lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now()
@@ -708,713 +640,6 @@ async function commitPlanWithClaim(
   } catch (error) {
     return err(errorFrom(error, 'CONFLICT', '图提交失败'))
   }
-}
-
-function depsDone(nodes: readonly ManagedWorkflowNode[], node: ManagedWorkflowNode): boolean {
-  const byKey = new Map(nodes.map((entry) => [entry.node_key, entry]))
-  return node.depends_on.every((key) => {
-    const dependency = byKey.get(key)
-    return dependency?.status === 'ARCHIVED'
-  })
-}
-
-async function nodeBaseCommit(
-  repoPath: string,
-  workflow: ManagedWorkflow,
-  nodes: readonly ManagedWorkflowNode[],
-  node: ManagedWorkflowNode,
-): Promise<Result<{ readonly commit: string; readonly sourcePath: string }>> {
-  if (node.depends_on.length === 0)
-    return ok({ commit: workflow.baseline_commit, sourcePath: repoPath })
-  const byKey = new Map(nodes.map((entry) => [entry.node_key, entry]))
-  const commits: { commit: string; sourcePath: string }[] = []
-  for (const key of node.depends_on) {
-    const dependency = byKey.get(key)
-    if (
-      dependency === undefined ||
-      dependency.output_commit === null ||
-      dependency.worktree_path === null
-    )
-      return err(makeError('CONFLICT', `依赖 ${key} 没有可用的输出 commit`))
-    commits.push({ commit: dependency.output_commit, sourcePath: dependency.worktree_path })
-  }
-  for (const candidate of commits) {
-    let covers = true
-    for (const other of commits) {
-      if (other.commit === candidate.commit) continue
-      if (!(await isAncestor(candidate.sourcePath, other.commit, candidate.commit))) {
-        covers = false
-        break
-      }
-    }
-    if (covers) return ok(candidate)
-  }
-  return err(makeError('CONFLICT', '多个依赖输出不在同一条历史线上，无法建立确定性的 ticket 基线'))
-}
-
-function nodeBranch(workflow: ManagedWorkflow, node: ManagedWorkflowNode): string {
-  const suffix = node.node_key.replace(/[^A-Za-z0-9._-]/g, '-')
-  return `ai/wf-${workflow.id.slice(0, 8)}-${suffix}`
-}
-
-async function cloneFromManagedSource(
-  workflow: ManagedWorkflow,
-  sourcePath: string,
-  targetPath: string,
-  branch: string,
-  baseCommit: string,
-  sourceBranch: string | undefined,
-  fallbackDetail: string,
-): Promise<Result<void>> {
-  const runClone = async (): Promise<Result<void>> => {
-    try {
-      await createTicketRepository(sourcePath, targetPath, branch, baseCommit, sourceBranch)
-      return ok(undefined)
-    } catch (error) {
-      return err(errorFrom(error, 'WORKSPACE_ERROR', fallbackDetail))
-    }
-  }
-  if (sourceBranch === undefined) return runClone()
-  return new GitWorkspace().withManagedMirrorLock(
-    workflow.repo_id,
-    'managed-mirror-clone',
-    runClone,
-  )
-}
-
-async function ensureWorktree(
-  repoPath: string,
-  workflow: ManagedWorkflow,
-  node: ManagedWorkflowNode,
-  baseCommit: string,
-  sourceBranch?: string,
-): Promise<Result<{ readonly path: string; readonly branch: string }>> {
-  const path = join(workflow.worktree_root, `${workflow.id.slice(0, 8)}-${node.node_key}`)
-  const branch = nodeBranch(workflow, node)
-  try {
-    const existing = await inspectTicketWorktree(path)
-    if (existing.ok) {
-      if (
-        !existing.value.clean ||
-        existing.value.head !== baseCommit ||
-        existing.value.branch !== branch
-      )
-        return err(makeError('CONFLICT', '既有 ticket worktree 与图基线不一致'))
-      return ok({ path: existing.value.path, branch })
-    }
-  } catch {
-    // 不存在：继续创建。
-  }
-  await mkdir(dirname(path), { recursive: true })
-  const cloned = await cloneFromManagedSource(
-    workflow,
-    repoPath,
-    path,
-    branch,
-    baseCommit,
-    sourceBranch,
-    '无法创建 ticket worktree',
-  )
-  if (!cloned.ok) return cloned
-  const inspect = await inspectTicketWorktree(path)
-  if (!inspect.ok) return inspect
-  if (inspect.value.head !== baseCommit)
-    return err(makeError('WORKSPACE_ERROR', '新建 ticket worktree 的 HEAD 与图基线不一致'))
-  return ok({ path: inspect.value.path, branch })
-}
-
-async function materializeOneNode(
-  claim: ManagedWorkflowClaim,
-  routePackage: JstackRoutePackage,
-): Promise<Result<{ readonly nodeKey: string } | null>> {
-  const source = await workflowSource(claim.workflow)
-  if (!source.ok) return source
-  try {
-    return await withManagedWorkflowClaim(claim, async (c) => {
-      const nodes = await listWorkflowNodesInTx(
-        c,
-        claim.workflow.id,
-        claim.workflow.current_graph_version,
-      )
-      const node = nodes.find(
-        (entry) =>
-          entry.status === 'PENDING' && entry.ticket_task_id === null && depsDone(nodes, entry),
-      )
-      if (node === undefined) return null
-      const base = await nodeBaseCommit(source.value.path, claim.workflow, nodes, node)
-      if (!base.ok) throw base.error
-      if (!(await commitExists(base.value.sourcePath, base.value.commit)))
-        throw makeError('CONFLICT', '图节点基线 commit 不存在')
-      const worktree = await ensureWorktree(
-        base.value.sourcePath,
-        claim.workflow,
-        node,
-        base.value.commit,
-        base.value.sourcePath === source.value.path ? source.value.sourceBranch : undefined,
-      )
-      if (!worktree.ok) throw worktree.error
-      const plan = await c.query<{ plan: JstackRoutePlan }>(
-        'SELECT plan FROM managed_workflow_graph WHERE workflow_id=$1 AND version=$2',
-        [claim.workflow.id, claim.workflow.current_graph_version],
-      )
-      const routePlan = plan.rows[0]?.plan
-      if (routePlan === undefined) throw makeError('PROTOCOL_ERROR', '找不到当前图计划')
-      const ticket = routePlan.tickets.find((entry) => entry.key === node.node_key)
-      if (ticket === undefined) throw makeError('PROTOCOL_ERROR', '图节点不在当前计划中')
-      const ticketPackage = buildTicketPackageForNode(routePackage, ticket)
-      if (!ticketPackage.ok) throw ticketPackage.error
-      const rawVerification = claim.workflow.verification_contract
-      const verification =
-        rawVerification == null ? ok(null) : parseRepoVerification(rawVerification)
-      if (!verification.ok) throw verification.error
-      const boundRow = (
-        await c.query<{ snapshot: RepoElevatedReviewPolicy | null }>(
-          `SELECT payload->'elevatedReviewSnapshot' AS snapshot
-           FROM managed_workflow_event
-           WHERE workflow_id=$1 AND type='ManagedWorkflowBound'
-           ORDER BY seq ASC LIMIT 1`,
-          [claim.workflow.id],
-        )
-      ).rows[0]
-      const elevatedReviewSnapshot =
-        boundRow?.snapshot !== null && boundRow?.snapshot !== undefined
-          ? boundRow.snapshot
-          : undefined
-      const created = await createManagedTicketTaskFromPackage(
-        claim.workflow.repo_id,
-        ticketPackage.value,
-        worktree.value.path,
-        {
-          baselineCommit: base.value.commit,
-          taskId: node.id,
-          verificationBaselineCommit: claim.workflow.baseline_commit,
-          verificationContract: verification.value,
-          ...(elevatedReviewSnapshot === undefined ? {} : { elevatedReviewSnapshot }),
-        },
-      )
-      if (!created.ok) throw created.error
-      await attachNodeTicket(c, node.id, {
-        task_id: created.value,
-        base_commit: base.value.commit,
-        worktree_path: worktree.value.path,
-      })
-      await workflowEvent(c, claim.workflow.id, 'ManagedWorkflowNodeMaterialized', {
-        nodeId: node.id,
-        nodeKey: node.node_key,
-        ticketTaskId: created.value,
-        baseCommit: base.value.commit,
-        worktreePath: worktree.value.path,
-        branch: worktree.value.branch,
-      })
-      return { nodeKey: node.node_key }
-    })
-  } catch (error) {
-    return err(errorFrom(error, 'WORKSPACE_ERROR', '节点物化失败'))
-  }
-}
-
-async function syncNodeFromTicket(
-  claim: ManagedWorkflowClaim,
-  nodeId: string,
-): Promise<Result<ManagedWorkflowNode | null>> {
-  const node = await asRole('keel_control', (c) =>
-    c.query<ManagedWorkflowNode>('SELECT * FROM managed_workflow_node WHERE id=$1', [nodeId]),
-  )
-  const current = node.rows[0]
-  if (current === undefined || current.ticket_task_id === null) return ok(null)
-  if (current.status === 'ARCHIVED' || current.status === 'CANCELLED') return ok(current)
-  return asRole('keel_control', async (c) => {
-    const ticket = (
-      await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [
-        current.ticket_task_id,
-      ])
-    ).rows[0]
-    if (ticket === undefined) return err(makeError('NOT_FOUND', '节点绑定的 ticket 不存在'))
-    const locked = (
-      await c.query<ManagedWorkflowNode>(
-        'SELECT * FROM managed_workflow_node WHERE id=$1 FOR UPDATE',
-        [nodeId],
-      )
-    ).rows[0]
-    if (locked === undefined) return err(makeError('NOT_FOUND', 'workflow 节点不存在'))
-    if (['ARCHIVED', 'CANCELLED'].includes(locked.status)) return ok(locked)
-    const lease = await c.query(
-      `SELECT id FROM managed_workflow
-       WHERE id=$1 AND status='RUNNING' AND lease_token=$2 AND lease_until>clock_timestamp()
-       FOR UPDATE SKIP LOCKED`,
-      [claim.workflow.id, claim.token],
-    )
-    if (lease.rowCount !== 1) return err(makeError('CONFLICT', '无法确认节点同步的 workflow lease'))
-    const mapped = nodeStatusForTicket(ticket)
-    if (locked.status === 'FAILED' && mapped.status !== 'READY') {
-      if (locked.last_error?.startsWith('CHECK_FAILED:') !== true) return ok(locked)
-      const hasCiReworkRecovery =
-        ['WAITING_HUMAN', 'WAITING_GATEWAY', 'PR_OPENED', 'CHECKING', 'PR_READY'].includes(
-          ticket.status,
-        ) &&
-        (
-          await c.query(
-            `SELECT seq FROM managed_ticket_event WHERE task_id=$1
-               AND type IN ('ManagedCiReworkRequested', 'ManagedCiReworkEscalated')
-             LIMIT 1`,
-            [ticket.id],
-          )
-        ).rowCount === 1
-      const hasPendingReobserve =
-        (ticket.status === 'CHECKING' || ticket.status === 'PR_READY') &&
-        (
-          await c.query(
-            `SELECT id FROM managed_check_target WHERE task_id=$1
-               AND reobserve_deadline_at IS NOT NULL AND status IN ('CHECKING','READY')`,
-            [ticket.id],
-          )
-        ).rowCount === 1
-      if (!hasCiReworkRecovery && !hasPendingReobserve) return ok(locked)
-      await setNodeStatus(c, nodeId, 'READY', { lastError: null })
-    }
-    const nextStatus = mapped.status
-    if (nextStatus === locked.status) return ok(locked)
-    await setNodeStatus(c, nodeId, nextStatus, {
-      outputCommit: mapped.outputCommit,
-      lastError: mapped.lastError,
-    })
-    await workflowEvent(c, claim.workflow.id, 'ManagedWorkflowNodeUpdated', {
-      nodeId,
-      from: locked.status,
-      to: nextStatus,
-      ticketStatus: ticket.status,
-    })
-    return ok({
-      ...locked,
-      status: nextStatus,
-      output_commit: mapped.outputCommit ?? locked.output_commit,
-    })
-  })
-}
-
-async function archiveNode(
-  claim: ManagedWorkflowClaim,
-  routePackage: JstackRoutePackage,
-  node: ManagedWorkflowNode,
-  pullRequests: PullRequestStateGateway | undefined,
-): Promise<Result<boolean>> {
-  const workflow = claim.workflow
-  if (node.ticket_task_id === null) return ok(false)
-  let remote: BoundPullRequest | null = null
-  let remoteTargetId: string | null = null
-  try {
-    if (workflow.completion_target === 'pr_ready' || workflow.completion_target === 'merged') {
-      // PR 返工后同一 ticket 会保留多条 READY check target，必须优先选择与当前 handoff
-      // 交付证据（check_gate.target_id 或 head_sha）匹配的最新一条，否则归档会绑定到返工前的旧提交。
-      // 找不到匹配项时回退到排序后的首个 READY target（listCheckEvidence 按 created_at DESC, id DESC 返回）。
-      const ticket = await getManagedTicketTask(node.ticket_task_id)
-      const handoff =
-        ticket !== null &&
-        typeof ticket.handoff === 'object' &&
-        ticket.handoff !== null &&
-        !Array.isArray(ticket.handoff)
-          ? (ticket.handoff as Record<string, unknown>)
-          : null
-      const checkGate =
-        handoff !== null &&
-        typeof handoff.check_gate === 'object' &&
-        handoff.check_gate !== null &&
-        !Array.isArray(handoff.check_gate)
-          ? (handoff.check_gate as Record<string, unknown>)
-          : null
-      const deliveryTargetId = typeof checkGate?.target_id === 'string' ? checkGate.target_id : null
-      const deliveryHead = typeof handoff?.head_sha === 'string' ? handoff.head_sha : null
-      const targets = await listCheckEvidence({ taskId: node.ticket_task_id })
-      const readyTargets = targets.filter((entry) => entry.target.status === 'READY')
-      const bound =
-        (deliveryTargetId === null
-          ? undefined
-          : readyTargets.find((entry) => entry.target.id === deliveryTargetId)) ??
-        (deliveryHead === null
-          ? undefined
-          : readyTargets.find((entry) => entry.target.head_sha === deliveryHead)) ??
-        readyTargets[0] ??
-        (targets.length === 1 ? targets[0] : undefined)
-      if (bound === undefined) return err(makeError('STALE_EVIDENCE', 'archive 缺少可用的绑定 PR'))
-      if (pullRequests === undefined)
-        return err(makeError('STAGE_GATE_FAILED', 'archive 缺少可用的 PR 只读对账网关'))
-      const observed = await observeBoundPullRequest(bound.target, pullRequests, {
-        allowMergedHeadMismatch: workflow.completion_target === 'pr_ready',
-      })
-      if (!observed.ok) return observed
-      if (observed.value.disposition === 'CLOSED_UNMERGED')
-        return err(
-          makeError(
-            'STALE_EVIDENCE',
-            `PR_CLOSED_UNMERGED: PR #${bound.target.pr_number} 已关闭且未合并`,
-          ),
-        )
-      if (
-        workflow.completion_target === 'merged' &&
-        (observed.value.disposition !== 'MERGED' ||
-          observed.value.mergeSha === null ||
-          !/^[a-f0-9]{40}$/.test(observed.value.mergeSha))
-      ) {
-        return err(
-          makeError(
-            'STALE_EVIDENCE',
-            `PR_NOT_MERGED: PR #${bound.target.pr_number} 远端尚未确认合并`,
-          ),
-        )
-      }
-      remote = observed.value
-      remoteTargetId = bound.target.id
-    }
-    const archived = await asRole('keel_control', async (c): Promise<Result<boolean>> => {
-      const lease = await c.query(
-        `SELECT id FROM managed_workflow WHERE id=$1 AND status='RUNNING'
-           AND lease_token=$2 AND lease_until>clock_timestamp() FOR UPDATE`,
-        [workflow.id, claim.token],
-      )
-      if (lease.rowCount !== 1) return err(makeError('CONFLICT', 'archive workflow lease 已失效'))
-      const ticket = (
-        await c.query<ManagedTicketTask>(
-          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
-          [node.ticket_task_id],
-        )
-      ).rows[0]
-      if (ticket === undefined) return err(makeError('NOT_FOUND', '找不到 ticket task'))
-      const currentNode = (
-        await c.query<ManagedWorkflowNode>(
-          'SELECT * FROM managed_workflow_node WHERE id=$1 FOR UPDATE',
-          [node.id],
-        )
-      ).rows[0]
-      if (currentNode?.status !== 'PR_READY') return ok(false)
-      const canArchive =
-        workflow.completion_target === 'pr_ready'
-          ? ticket.status === 'PR_READY'
-          : workflow.completion_target === 'merged'
-            ? ticket.status === 'MERGED'
-            : ticket.status === 'DONE'
-      if (!canArchive) return ok(false)
-      const stages = (
-        await c.query<ManagedTicketStageRecord>(
-          'SELECT * FROM managed_ticket_stage WHERE task_id=$1 ORDER BY attempt',
-          [ticket.id],
-        )
-      ).rows
-      const handoff =
-        ticket.handoff !== null && typeof ticket.handoff === 'object'
-          ? (ticket.handoff as Record<string, unknown>)
-          : {}
-      const head = typeof handoff.head_sha === 'string' ? handoff.head_sha : null
-      if (head === null || !/^[a-f0-9]{40}$/.test(head))
-        return err(makeError('STALE_EVIDENCE', 'archive 缺少准确 head SHA'))
-      const inspected = await inspectTicketWorktree(ticket.worktree_path)
-      if (!inspected.ok) return inspected
-      if (!inspected.value.clean || inspected.value.head !== head)
-        return err(makeError('STALE_EVIDENCE', 'archive 工作树不再匹配 handoff head'))
-      const diff = await diffDigest(ticket.worktree_path, ticket.baseline_commit, head)
-      if (!diff.ok) return diff
-      if (handoff.diff_digest !== diff.value)
-        return err(makeError('STALE_EVIDENCE', 'archive diff 与 handoff 不一致'))
-      const mergeSync =
-        handoff.merge_sync !== null &&
-        typeof handoff.merge_sync === 'object' &&
-        !Array.isArray(handoff.merge_sync)
-          ? (handoff.merge_sync as Record<string, unknown>)
-          : null
-      let syncedExecuteCommit: string | null = null
-      let syncedExecuteDiff: string | null = null
-      if (
-        mergeSync?.conflict !== true &&
-        mergeSync?.synced_head_sha === head &&
-        typeof mergeSync.previous_head_sha === 'string' &&
-        /^[a-f0-9]{40}$/.test(mergeSync.previous_head_sha) &&
-        (await isAncestor(ticket.worktree_path, mergeSync.previous_head_sha, head))
-      ) {
-        const prevDiff = await diffDigest(
-          ticket.worktree_path,
-          ticket.baseline_commit,
-          mergeSync.previous_head_sha,
-        )
-        if (prevDiff.ok) {
-          syncedExecuteCommit = mergeSync.previous_head_sha
-          syncedExecuteDiff = prevDiff.value
-        }
-      }
-      for (const definition of routePackage.stage_templates) {
-        const passed = stages.filter((record) => record.stage === definition.stage).at(-1)
-        const gateDigest = stageGateDigest(definition)
-        const acceptSyncedExecute =
-          definition.stage === 'execute' &&
-          syncedExecuteCommit !== null &&
-          syncedExecuteDiff !== null &&
-          passed?.output_commit === syncedExecuteCommit
-        const expectedCommit = acceptSyncedExecute ? syncedExecuteCommit : head
-        const expectedDiff = acceptSyncedExecute ? syncedExecuteDiff : diff.value
-        if (
-          passed === undefined ||
-          !['SUCCEEDED', 'REUSED'].includes(passed.status) ||
-          passed.evidence_digest === null ||
-          passed.baseline_commit !== ticket.baseline_commit ||
-          passed.output_commit !== expectedCommit ||
-          passed.package_digest !== ticket.package_digest ||
-          passed.gate_digest !== gateDigest
-        )
-          return err(
-            makeError('STAGE_GATE_FAILED', `archive 缺 ${definition.stage} 的当前完成证据`),
-          )
-        const valid = await c.query(
-          `SELECT id FROM managed_workflow_evidence
-           WHERE workflow_id=$1 AND graph_version=$2 AND stage=$3 AND status='VALID'
-             AND input_commit=$4 AND diff_digest=$5 AND stage_digest=$6 AND evidence_digest=$7
-             AND (node_id=$8 OR id=$9)`,
-          [
-            workflow.id,
-            node.graph_version,
-            definition.stage,
-            expectedCommit,
-            expectedDiff,
-            gateDigest,
-            passed.evidence_digest,
-            node.id,
-            passed.reused_from_evidence_id,
-          ],
-        )
-        if (valid.rowCount === 0)
-          return err(
-            makeError('STALE_EVIDENCE', `archive ${definition.stage} 的 workflow 证据已失效`),
-          )
-      }
-      const checkGate =
-        handoff.check_gate !== null && typeof handoff.check_gate === 'object'
-          ? (handoff.check_gate as Record<string, unknown>)
-          : null
-      let boundPrUrl = remote?.url ?? null
-      let boundPrNumber = remote?.number ?? null
-      if (remoteTargetId !== null) {
-        const [bound] = await listCheckEvidenceInTx(c, {
-          taskId: ticket.id,
-          targetId: remoteTargetId,
-        })
-        if (
-          bound === undefined ||
-          bound.target.repo_id !== ticket.repo_id ||
-          inspected.value.branch !== bound.target.head_branch ||
-          !checkGateMatchesEvidence(bound, checkGate, head, diff.value)
-        )
-          return err(
-            makeError('STALE_EVIDENCE', 'archive 缺少与当前 PR、分支及提交匹配的持久 check 证据'),
-          )
-        boundPrUrl = bound.target.pr_url
-        boundPrNumber = bound.target.pr_number
-        const repo = await c.query(
-          `SELECT id FROM repo WHERE id=$1 AND remote_url=$2 AND default_branch=$3`,
-          [bound.target.repo_id, bound.target.remote_url, bound.target.base_branch],
-        )
-        if (repo.rowCount !== 1)
-          return err(makeError('STALE_EVIDENCE', 'archive 的 repo remote 或默认分支已变化'))
-      }
-      const mergeGate =
-        handoff.merge_gate !== null && typeof handoff.merge_gate === 'object'
-          ? (handoff.merge_gate as Record<string, unknown>)
-          : null
-      if (workflow.completion_target === 'merged') {
-        const expectedMergeSha = remote?.mergeSha ?? null
-        if (
-          mergeGate === null ||
-          expectedMergeSha === null ||
-          mergeGate.merge_sha !== expectedMergeSha ||
-          mergeGate.head_sha !== head ||
-          (boundPrNumber !== null && mergeGate.pr_number !== boundPrNumber)
-        ) {
-          return err(
-            makeError('STALE_EVIDENCE', 'archive 缺少与当前合并提交和 PR 匹配的 merge_gate 证据'),
-          )
-        }
-        const mergeOutbox = await c.query(
-          `SELECT o.id FROM managed_action_outbox o
-           JOIN managed_action_intent i ON i.id=o.action_intent_id
-           WHERE i.task_id=$1
-             AND i.action='merge_pr'
-             AND i.head_sha=$2
-             AND o.status='SUCCEEDED'
-             AND o.result->'merge'->>'merge_sha'=$3
-           LIMIT 1`,
-          [ticket.id, head, expectedMergeSha],
-        )
-        if (mergeOutbox.rowCount !== 1) {
-          return err(
-            makeError('STALE_EVIDENCE', 'archive 缺少已成功结算的受控 merge_pr outbox 证据'),
-          )
-        }
-      }
-      const gateDigest = sha256Text(routePackage.archive_gate)
-      const target = sha256CanonicalJson({
-        node_id: node.id,
-        ticket_task_id: ticket.id,
-        head_sha: head,
-        check_evidence: checkGate?.evidence_digest ?? null,
-        ...(workflow.completion_target === 'merged' ? { merge_sha: remote?.mergeSha ?? null } : {}),
-        archive_gate: gateDigest,
-      })
-      const evidence = {
-        projection: 'jstack-managed-v1',
-        node_key: node.node_key,
-        ticket_id: node.ticket_id,
-        ticket_task_id: ticket.id,
-        head_sha: head,
-        pr: checkGate ?? null,
-        ...(mergeGate === null ? {} : { merge_gate: mergeGate }),
-        ...(remote === null ? {} : { remote_pr: remote }),
-        archive_gate: gateDigest,
-        stages: stages.map((record) => ({
-          stage: record.stage,
-          status: record.status,
-          input_commit: record.input_commit,
-          output_commit: record.output_commit,
-          evidence_digest: record.evidence_digest,
-          reused_from_evidence_id: record.reused_from_evidence_id,
-        })),
-        note: 'archive 记录关闭门证据；远端 issue 的关闭仍需受控写入口。',
-      }
-      const stillLeased = await c.query(
-        `SELECT id FROM managed_workflow WHERE id=$1 AND lease_token=$2 AND lease_until>clock_timestamp()`,
-        [workflow.id, claim.token],
-      )
-      if (stillLeased.rowCount !== 1)
-        return err(makeError('CONFLICT', 'archive workflow lease 已失效'))
-      await insertWorkflowEvidence(c, {
-        workflow_id: workflow.id,
-        graph_version: node.graph_version,
-        node_id: node.id,
-        stage: 'archive',
-        input_commit: head,
-        diff_digest: diff.value,
-        stage_digest: gateDigest,
-        branch: '',
-        target_digest: target,
-        result_digest: sha256CanonicalJson({
-          head_sha: head,
-          ticket_status: ticket.status,
-          ...(workflow.completion_target === 'merged'
-            ? { merge_sha: remote?.mergeSha ?? null }
-            : {}),
-        }),
-        evidence_digest: sha256CanonicalJson(evidence),
-        result: {
-          head_sha: head,
-          ticket_status: ticket.status,
-          ...(workflow.completion_target === 'merged'
-            ? { merge_sha: remote?.mergeSha ?? null }
-            : {}),
-        },
-        evidence,
-      })
-      if (workflow.completion_target === 'merged') {
-        const doneTicket = await c.query(
-          `UPDATE managed_ticket_task SET status='DONE',updated_at=now()
-           WHERE id=$1 AND status='MERGED'`,
-          [ticket.id],
-        )
-        if (doneTicket.rowCount !== 1) {
-          return err(makeError('CONFLICT', 'ticket task 已不在 MERGED 状态，拒绝归档'))
-        }
-      }
-      await setNodeStatus(c, node.id, 'ARCHIVED', {
-        outputCommit: head,
-        lastError: null,
-      })
-      await workflowEvent(c, workflow.id, 'ManagedWorkflowNodeArchived', {
-        nodeId: node.id,
-        nodeKey: node.node_key,
-        headSha: head,
-        ...(remote?.mergeSha ? { mergeSha: remote.mergeSha } : {}),
-        targetDigest: target,
-      })
-      if (
-        workflow.completion_target === 'merged' &&
-        remote?.mergeSha &&
-        boundPrNumber !== null &&
-        boundPrUrl !== null
-      ) {
-        await enqueueManagedWorkflowWriteback(c, {
-          workflowId: workflow.id,
-          event: 'merged',
-          state: 'DONE',
-          now: new Date().toISOString(),
-          pullRequest: { number: boundPrNumber, url: boundPrUrl },
-          mergeSha: remote.mergeSha,
-          ...(typeof mergeGate?.branch_deleted === 'boolean'
-            ? { branchDeleted: mergeGate.branch_deleted }
-            : {}),
-        })
-      }
-      return ok(true)
-    })
-    if (!archived.ok && archived.error.kind !== 'CONFLICT' && remote?.disposition === 'MERGED')
-      return err(
-        makeError(
-          'STALE_EVIDENCE',
-          `PR_MERGED_EVIDENCE_MISSING: PR #${remote.number} 已合并，${archived.error.detail}`,
-        ),
-      )
-    return archived
-  } catch (error) {
-    return err(errorFrom(error, 'CONFLICT', 'archive 失败'))
-  }
-}
-
-async function recomputeWorkflowStatus(
-  claim: ManagedWorkflowClaim,
-  routePackage: JstackRoutePackage,
-  pullRequests: PullRequestStateGateway | undefined,
-): Promise<Result<{ status: ManagedWorkflowStatus; lastError: string | null }>> {
-  const workflow = claim.workflow
-  const nodes = await listWorkflowNodes(workflow.id, workflow.current_graph_version)
-  for (const node of nodes) {
-    const synced = await syncNodeFromTicket(claim, node.id)
-    if (!synced.ok) return synced
-    if (synced.value?.status === 'PR_READY') {
-      const archived = await archiveNode(claim, routePackage, synced.value, pullRequests)
-      if (!archived.ok && archived.error.kind === 'CONFLICT') return archived
-      if (archived.ok && !archived.value) {
-        const latest = await syncNodeFromTicket(claim, node.id)
-        if (!latest.ok) return latest
-        if (latest.value?.status !== 'PR_READY') continue
-      }
-      if (!archived.ok || !archived.value) {
-        const detail = archived.ok
-          ? 'archive ticket 未达到固定 completion_target'
-          : `archive ${archived.error.kind}: ${archived.error.detail}`
-        const failed = await withManagedWorkflowClaim(claim, async (c) => {
-          await setNodeStatus(c, node.id, 'FAILED', { lastError: detail })
-          await workflowEvent(c, workflow.id, 'ManagedWorkflowArchiveFailed', {
-            nodeId: node.id,
-            reason: detail,
-          })
-        })
-        if (!failed.ok) return failed
-      }
-    }
-  }
-  const after = await listWorkflowNodes(workflow.id, workflow.current_graph_version)
-  const result = (status: ManagedWorkflowStatus, lastError: string | null = null) =>
-    ok({
-      status,
-      lastError,
-    })
-  if (after.length === 0) return result('PAUSED', 'workflow 当前图没有节点')
-  if (after.every((node) => node.status === 'ARCHIVED')) return result('DONE')
-  const hasReady =
-    after.some((node) => node.status === 'READY' || node.status === 'RUNNING') ||
-    after.some(
-      (node) => node.status === 'PENDING' && node.ticket_task_id === null && depsDone(after, node),
-    )
-  if (hasReady) return result('READY')
-  if (after.some((node) => node.status === 'WAITING_HUMAN')) return result('WAITING_HUMAN')
-  if (after.some((node) => node.status === 'WAITING_GATEWAY')) return result('WAITING_GATEWAY')
-  const failed = after.find((node) => node.status === 'FAILED')
-  if (failed !== undefined) return result('PAUSED', failed.last_error)
-  if (after.some((node) => node.status === 'CANCELLED')) return result('CANCELLED')
-  return result('PAUSED', 'workflow 有未归档节点但没有可调度节点')
 }
 
 export async function tickManagedWorkflow(
@@ -1733,6 +958,7 @@ export async function retryManagedWorkflow(
         }
         const extendedMaxAttempts =
           workflow.attempts >= workflow.max_attempts ? workflow.attempts + 5 : null
+        assertManagedWorkflowStatusTransition(workflow.status, 'ROUTING', 'WorkflowReplan')
         await c.query(
           `UPDATE managed_workflow SET status='ROUTING',last_error=NULL,
              max_attempts=COALESCE($2, max_attempts),
@@ -1861,12 +1087,14 @@ export async function retryManagedWorkflow(
             })
           }
         }
-        if (ticket.status === 'PAUSED')
+        if (ticket.status === 'PAUSED') {
+          assertManagedTicketStatusTransition(ticket.status, 'READY', 'ResumeTicket')
           await c.query(
             `UPDATE managed_ticket_task SET status='READY',last_error=NULL,
                lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
             [ticket.id],
           )
+        }
         await c.query(
           `UPDATE managed_workflow_node SET status='READY',last_error=NULL,updated_at=now()
            WHERE id=$1`,
@@ -1883,6 +1111,9 @@ export async function retryManagedWorkflow(
       }
       const extendedMaxAttempts =
         workflow.attempts >= workflow.max_attempts ? workflow.attempts + 5 : null
+      assertManagedWorkflowStatusTransition(workflow.status, 'READY', undefined, {
+        allowSameNonTerminal: true,
+      })
       await c.query(
         `UPDATE managed_workflow SET status='READY',last_error=NULL,
            max_attempts=COALESCE($2, max_attempts),

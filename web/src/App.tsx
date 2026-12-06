@@ -13,6 +13,7 @@ import {
 import { fetchJSON, postAction } from './api.js'
 import { CenterTimeline, type TimelineFocusRequest } from './components/CenterTimeline.js'
 import { CommandPalette } from './components/CommandPalette.js'
+import { LoginView } from './components/LoginView.js'
 import { OverviewView } from './components/OverviewView.js'
 import { ProjectSidebar } from './components/ProjectSidebar.js'
 import { RightInspector } from './components/RightInspector.js'
@@ -21,7 +22,6 @@ import { WorkflowView } from './components/WorkflowView.js'
 import type {
   ConsoleMeta,
   DoctorReportResponse,
-  RepoQueueIntakeItem,
   RepoQueueStatusResponse,
   RepoRecord,
   StatsResponse,
@@ -75,86 +75,6 @@ type LoadedWorkspaceDetail =
 interface LoadedWorkflowGraphDetail {
   readonly workflowId: string
   readonly data: WorkflowDetailResponse
-}
-
-function normalizeQueueIntakeList(raw: unknown): RepoQueueIntakeItem[] {
-  if (!Array.isArray(raw)) return []
-  const items: RepoQueueIntakeItem[] = []
-  for (const entry of raw) {
-    if (!entry || typeof entry !== 'object') continue
-    const rec = entry as Record<string, unknown>
-    const issueNum =
-      typeof rec.issue_number === 'number' ? rec.issue_number : Number(rec.issue_number)
-    if (!Number.isFinite(issueNum)) continue
-    const status =
-      rec.status === 'queued_capacity' ||
-      rec.status === 'blocked_dependency' ||
-      rec.status === 'filtered_out'
-        ? rec.status
-        : 'filtered_out'
-    items.push({
-      issue_number: issueNum,
-      issue_title: typeof rec.issue_title === 'string' ? rec.issue_title : '',
-      status,
-      reason: typeof rec.reason === 'string' ? rec.reason : '',
-      blocker_numbers: Array.isArray(rec.blocker_numbers)
-        ? rec.blocker_numbers.filter(
-            (n): n is number => typeof n === 'number' && Number.isFinite(n),
-          )
-        : [],
-      active_count:
-        typeof rec.active_count === 'number' && Number.isFinite(rec.active_count)
-          ? rec.active_count
-          : null,
-      concurrency_limit:
-        typeof rec.concurrency_limit === 'number' && Number.isFinite(rec.concurrency_limit)
-          ? rec.concurrency_limit
-          : null,
-      comment_id:
-        typeof rec.comment_id === 'number' && Number.isFinite(rec.comment_id)
-          ? rec.comment_id
-          : null,
-      first_seen_at: typeof rec.first_seen_at === 'string' ? rec.first_seen_at : '',
-      updated_at: typeof rec.updated_at === 'string' ? rec.updated_at : '',
-    })
-  }
-  return items
-}
-
-function normalizeQueueStatusResponse(raw: unknown): RepoQueueStatusResponse | null {
-  if (!raw || typeof raw !== 'object') return null
-  const rec = raw as Record<string, unknown>
-  if (!Array.isArray(rec.queued_capacity)) return null
-  const queued = normalizeQueueIntakeList(rec.queued_capacity)
-  const blocked = normalizeQueueIntakeList(rec.blocked_dependency)
-  const filtered = normalizeQueueIntakeList(rec.filtered_out)
-  const rawCounts =
-    rec.counts && typeof rec.counts === 'object' ? (rec.counts as Record<string, unknown>) : {}
-  const numOr = (val: unknown, fallback: number) =>
-    typeof val === 'number' && Number.isFinite(val) ? val : fallback
-  const optNum = (val: unknown) =>
-    typeof val === 'number' && Number.isFinite(val) ? val : undefined
-  const readyCount = optNum(rawCounts.ready)
-  const pausedCount = optNum(rawCounts.paused)
-  const waitingExternalCount = optNum(rawCounts.waiting_external)
-  const activeWorkflowsCount = optNum(rawCounts.active_workflows)
-  return {
-    ...(typeof rec.ok === 'boolean' ? { ok: rec.ok } : {}),
-    counts: {
-      running: numOr(rawCounts.running, 0),
-      ...(readyCount !== undefined ? { ready: readyCount } : {}),
-      ...(pausedCount !== undefined ? { paused: pausedCount } : {}),
-      ...(waitingExternalCount !== undefined ? { waiting_external: waitingExternalCount } : {}),
-      waiting_human: numOr(rawCounts.waiting_human, 0),
-      ...(activeWorkflowsCount !== undefined ? { active_workflows: activeWorkflowsCount } : {}),
-      queued_capacity: numOr(rawCounts.queued_capacity, queued.length),
-      blocked_dependency: numOr(rawCounts.blocked_dependency, blocked.length),
-      filtered_out: numOr(rawCounts.filtered_out, filtered.length),
-    },
-    queued_capacity: queued,
-    blocked_dependency: blocked,
-    filtered_out: filtered,
-  }
 }
 
 const DEFAULT_PANE_WIDTHS: PaneWidths = { left: 264, right: 364 }
@@ -249,18 +169,102 @@ function parseInitialHash(): InitialHashState {
 }
 
 export function App() {
+  const [isDark, setIsDark] = useState<boolean>(resolveInitialTheme)
+  const reducedMotion = usePrefersReducedMotion()
+
+  // 同步主题到 DOM；若用户未显式固定，随系统外观自动变化
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light')
+  }, [isDark])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const onSchemeChange = (e: MediaQueryListEvent) => {
+      try {
+        if (!localStorage.getItem('keel-theme')) {
+          setIsDark(e.matches)
+        }
+      } catch {
+        // 忽略存储异常
+      }
+    }
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onSchemeChange)
+      return () => mq.removeEventListener('change', onSchemeChange)
+    }
+    mq.addListener(onSchemeChange)
+    return () => mq.removeListener(onSchemeChange)
+  }, [])
+
+  const handleToggleTheme = useCallback(() => {
+    setIsDark((prev) => {
+      const next = !prev
+      try {
+        localStorage.setItem('keel-theme', next ? 'dark' : 'light')
+      } catch {
+        // 忽略存储异常
+      }
+      return next
+    })
+  }, [])
+
+  const isLoginRoute = typeof window !== 'undefined' && window.location.pathname === '/login'
+
+  return (
+    <ConfigProvider
+      locale={zhCN}
+      theme={{
+        algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
+        token: {
+          colorPrimary: '#0d8a65',
+          borderRadius: 8,
+          fontFamily:
+            '-apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+          ...(reducedMotion
+            ? { motion: false }
+            : {
+                motionDurationFast: '0.12s',
+                motionDurationMid: '0.18s',
+                motionDurationSlow: '0.24s',
+                motionEaseOut: 'cubic-bezier(0.22, 1, 0.36, 1)',
+                motionEaseInOut: 'cubic-bezier(0.4, 0, 0.2, 1)',
+              }),
+        },
+        components: {
+          Card: { borderRadiusLG: 10 },
+          Button: { fontWeight: 500 },
+          Tag: { borderRadiusSM: 999 },
+        },
+      }}
+    >
+      {isLoginRoute ? (
+        <LoginView isDark={isDark} onToggleTheme={handleToggleTheme} />
+      ) : (
+        <ConsoleWorkspace isDark={isDark} onToggleTheme={handleToggleTheme} />
+      )}
+    </ConfigProvider>
+  )
+}
+
+function ConsoleWorkspace({
+  isDark,
+  onToggleTheme,
+}: {
+  readonly isDark: boolean
+  readonly onToggleTheme: () => void
+}) {
   const initial = useMemo(() => parseInitialHash(), [])
   const [viewMode, setViewMode] = useState<ViewMode>(initial.mode)
-  const [isDark, setIsDark] = useState<boolean>(resolveInitialTheme)
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [searchOpen, setSearchOpen] = useState(false)
-  const reducedMotion = usePrefersReducedMotion()
 
   const [meta, setMeta] = useState<ConsoleMeta | null>(null)
   const [doctor, setDoctor] = useState<DoctorReportResponse | null>(null)
   const [doctorLoading, setDoctorLoading] = useState(false)
   const [repos, setRepos] = useState<readonly RepoRecord[]>([])
   const [workflows, setWorkflows] = useState<readonly WorkflowRecord[]>([])
+  const [serverWorkItems, setServerWorkItems] = useState<readonly WorkItem[] | null>(null)
   const [stats, setStats] = useState<StatsResponse | null>(null)
   const [statsError, setStatsError] = useState(false)
 
@@ -377,43 +381,6 @@ export function App() {
     return () => window.removeEventListener('resize', onResize)
   }, [applyCssWidths])
 
-  // 同步主题到 DOM；若用户未显式固定，随系统外观自动变化
-  useEffect(() => {
-    document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light')
-  }, [isDark])
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
-    const mq = window.matchMedia('(prefers-color-scheme: dark)')
-    const onSchemeChange = (e: MediaQueryListEvent) => {
-      try {
-        if (!localStorage.getItem('keel-theme')) {
-          setIsDark(e.matches)
-        }
-      } catch {
-        // 忽略存储异常
-      }
-    }
-    if (typeof mq.addEventListener === 'function') {
-      mq.addEventListener('change', onSchemeChange)
-      return () => mq.removeEventListener('change', onSchemeChange)
-    }
-    mq.addListener(onSchemeChange)
-    return () => mq.removeListener(onSchemeChange)
-  }, [])
-
-  const handleToggleTheme = useCallback(() => {
-    setIsDark((prev) => {
-      const next = !prev
-      try {
-        localStorage.setItem('keel-theme', next ? 'dark' : 'light')
-      } catch {
-        // 忽略存储异常
-      }
-      return next
-    })
-  }, [])
-
   // 全局 ⌘K / Ctrl+K 搜索快捷键（中文输入法组词态不抢键）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -427,7 +394,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  const items = useMemo(() => workItems(workflows), [workflows])
+  const items = useMemo(() => serverWorkItems ?? workItems(workflows), [serverWorkItems, workflows])
   const groups = useMemo(() => groupWorkItems(items, workflows), [items, workflows])
   const parentWorkflowItemsById = useMemo(() => {
     const map = new Map<string, WorkItem>()
@@ -592,12 +559,15 @@ export function App() {
     recordsInFlightRef.current = true
     if (!silent) setSyncing(true)
     try {
-      const res = await fetchJSON<{ workflows: WorkflowRecord[]; repos?: RepoRecord[] }>(
-        '/api/workflows',
-      )
+      const res = await fetchJSON<{
+        workflows: WorkflowRecord[]
+        repos?: RepoRecord[]
+        work_items?: readonly WorkItem[]
+      }>('/api/workflows')
       if (recordsSeqRef.current !== nextSeq) return
       setWorkflows(res.workflows ?? [])
       setRepos(res.repos ?? [])
+      setServerWorkItems(Array.isArray(res.work_items) ? res.work_items : null)
       setWorkflowsError('')
       const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
       setLastSyncText(`已同步 · ${nowClock}`)
@@ -765,12 +735,13 @@ export function App() {
     queueSeqByRepoRef.current.set(repoId, nextSeq)
     inFlightQueueReposRef.current.add(repoId)
     try {
-      const raw = await fetchJSON<unknown>(`/api/repos/${encodeURIComponent(repoId)}/queue-status`)
+      const data = await fetchJSON<RepoQueueStatusResponse>(
+        `/api/repos/${encodeURIComponent(repoId)}/queue-status`,
+      )
       if (activeRepoIdRef.current !== repoId || queueSeqByRepoRef.current.get(repoId) !== nextSeq) {
         return
       }
-      const data = normalizeQueueStatusResponse(raw)
-      if (data) {
+      if (Array.isArray(data?.queued_capacity)) {
         setQueueStatus({ repoId, data })
       }
     } catch {
@@ -1086,170 +1057,116 @@ export function App() {
   } as CSSProperties
 
   return (
-    <ConfigProvider
-      locale={zhCN}
-      theme={{
-        algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
-        token: {
-          colorPrimary: '#0d8a65',
-          borderRadius: 8,
-          fontFamily:
-            '-apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
-          ...(reducedMotion
-            ? { motion: false }
-            : {
-                motionDurationFast: '0.12s',
-                motionDurationMid: '0.18s',
-                motionDurationSlow: '0.24s',
-                motionEaseOut: 'cubic-bezier(0.22, 1, 0.36, 1)',
-                motionEaseInOut: 'cubic-bezier(0.4, 0, 0.2, 1)',
-              }),
-        },
-      }}
-    >
-      <div className="keel-shell">
-        <TopBar
-          viewMode={viewMode}
-          onChangeViewMode={handleChangeViewMode}
+    <div className="keel-shell">
+      <TopBar
+        viewMode={viewMode}
+        onChangeViewMode={handleChangeViewMode}
+        projects={projects}
+        activeProject={activeProject}
+        onSelectProject={handleSelectProject}
+        activeItem={activeItem}
+        projectItems={projectItems}
+        onSelectItem={handleSelectItem}
+        onOpenSearch={() => setSearchOpen(true)}
+        syncStatus={syncStatus}
+        syncText={lastSyncText}
+        autoRefresh={autoRefresh}
+        onToggleAutoRefresh={setAutoRefresh}
+        onManualRefresh={handleManualRefresh}
+        isDark={isDark}
+        onToggleTheme={onToggleTheme}
+        onLogout={() => void handleLogout()}
+        onJumpNextNeedsHuman={handleJumpNextNeedsHuman}
+        doctor={doctor}
+        doctorLoading={doctorLoading}
+        onRefreshDoctor={() => void loadDoctor(true)}
+      />
+
+      {showTopProgress && <div className="keel-top-progress" aria-hidden="true" />}
+
+      {workflowsError && <Alert type="warning" banner title={workflowsError} />}
+
+      {viewMode === 'overview' && (
+        <OverviewView
+          stats={stats}
+          statsError={statsError}
+          items={items}
           projects={projects}
-          activeProject={activeProject}
-          onSelectProject={handleSelectProject}
-          activeItem={activeItem}
-          projectItems={projectItems}
-          onSelectItem={handleSelectItem}
-          onOpenSearch={() => setSearchOpen(true)}
-          syncStatus={syncStatus}
-          syncText={lastSyncText}
-          autoRefresh={autoRefresh}
-          onToggleAutoRefresh={setAutoRefresh}
-          onManualRefresh={handleManualRefresh}
-          isDark={isDark}
-          onToggleTheme={handleToggleTheme}
-          onLogout={() => void handleLogout()}
-          onJumpNextNeedsHuman={handleJumpNextNeedsHuman}
+          meta={meta}
           doctor={doctor}
           doctorLoading={doctorLoading}
           onRefreshDoctor={() => void loadDoctor(true)}
+          onSelectItem={handleSelectItem}
+          onSelectProject={(repo) => {
+            handleSelectProject(repo)
+            setViewMode('workspace')
+          }}
         />
+      )}
 
-        {showTopProgress && <div className="keel-top-progress" aria-hidden="true" />}
+      {viewMode === 'workflow' && (
+        <WorkflowView
+          workflows={workflows}
+          selectedWorkflowId={selectedWorkflowId}
+          detail={matchedGraphDetail}
+          meta={meta}
+          error={workflowsError || activeWorkflowGraphError}
+          onSelectWorkflow={(id) => setSelectedWorkflowId(id)}
+          onOpenTicket={(tid) => handleJumpToTaskId(tid)}
+          onActionSuccess={(wfId) => {
+            void loadRecords(false)
+            void loadWorkflowGraphDetail(wfId, false)
+          }}
+        />
+      )}
 
-        {workflowsError && <Alert type="warning" banner title={workflowsError} />}
-
-        {viewMode === 'overview' && (
-          <OverviewView
-            stats={stats}
-            statsError={statsError}
-            items={items}
-            projects={projects}
-            meta={meta}
-            doctor={doctor}
-            doctorLoading={doctorLoading}
-            onRefreshDoctor={() => void loadDoctor(true)}
-            onSelectItem={handleSelectItem}
-            onSelectProject={(repo) => {
-              handleSelectProject(repo)
-              setViewMode('workspace')
-            }}
-          />
-        )}
-
-        {viewMode === 'workflow' && (
-          <WorkflowView
+      {viewMode === 'workspace' && (
+        <div
+          ref={workspaceRef}
+          className="keel-workspace keel-view-enter"
+          style={workspaceStyle}
+          data-resizing={resizingSide !== null ? 'true' : undefined}
+        >
+          <ProjectSidebar
+            project={activeProject}
+            items={projectItems}
             workflows={workflows}
-            selectedWorkflowId={selectedWorkflowId}
-            detail={matchedGraphDetail}
+            recentUpdates={recentUpdates}
+            activeItemId={activeItem?.id ?? null}
             meta={meta}
-            error={workflowsError || activeWorkflowGraphError}
-            onSelectWorkflow={(id) => setSelectedWorkflowId(id)}
-            onOpenTicket={(tid) => handleJumpToTaskId(tid)}
-            onActionSuccess={(wfId) => {
-              void loadRecords(false)
-              void loadWorkflowGraphDetail(wfId, false)
-            }}
+            relations={detailModel?.relations ?? []}
+            prs={detailModel?.prs ?? []}
+            queueStatus={
+              queueStatus && activeRepoId && queueStatus.repoId === activeRepoId
+                ? queueStatus.data
+                : null
+            }
+            onSelectItem={handleSelectItem}
+            onJumpToTaskId={handleJumpToTaskId}
           />
-        )}
 
-        {viewMode === 'workspace' && (
-          <div
-            ref={workspaceRef}
-            className="keel-workspace keel-view-enter"
-            style={workspaceStyle}
-            data-resizing={resizingSide !== null ? 'true' : undefined}
-          >
-            <ProjectSidebar
-              project={activeProject}
-              items={projectItems}
-              workflows={workflows}
-              recentUpdates={recentUpdates}
-              activeItemId={activeItem?.id ?? null}
-              meta={meta}
-              relations={detailModel?.relations ?? []}
-              prs={detailModel?.prs ?? []}
-              queueStatus={
-                queueStatus && activeRepoId && queueStatus.repoId === activeRepoId
-                  ? queueStatus.data
-                  : null
-              }
-              onSelectItem={handleSelectItem}
-              onJumpToTaskId={handleJumpToTaskId}
-            />
+          <hr
+            ref={leftSplitterRef}
+            aria-orientation="vertical"
+            tabIndex={0}
+            aria-label="调整左侧项目栏宽度（双击恢复默认）"
+            aria-valuemin={paneBounds.leftMin}
+            aria-valuemax={paneBounds.leftMax}
+            aria-valuenow={effectiveLeftWidth}
+            className={`keel-splitter keel-splitter-left${resizingSide === 'left' ? ' active' : ''}`}
+            onPointerDown={(e) => startResize('left', e)}
+            onPointerMove={moveResize}
+            onPointerUp={endResize}
+            onPointerCancel={endResize}
+            onDoubleClick={() => resetPaneWidth('left')}
+            onKeyDown={(e) => handleSplitterKey('left', e)}
+          />
 
-            <hr
-              ref={leftSplitterRef}
-              aria-orientation="vertical"
-              tabIndex={0}
-              aria-label="调整左侧项目栏宽度（双击恢复默认）"
-              aria-valuemin={paneBounds.leftMin}
-              aria-valuemax={paneBounds.leftMax}
-              aria-valuenow={effectiveLeftWidth}
-              className={`keel-splitter keel-splitter-left${resizingSide === 'left' ? ' active' : ''}`}
-              onPointerDown={(e) => startResize('left', e)}
-              onPointerMove={moveResize}
-              onPointerUp={endResize}
-              onPointerCancel={endResize}
-              onDoubleClick={() => resetPaneWidth('left')}
-              onKeyDown={(e) => handleSplitterKey('left', e)}
-            />
-
-            {unresolvedDeepLink ? (
-              syncing ? (
-                <main
-                  className="keel-col-center"
-                  aria-label="正在定位目标工作项"
-                  style={{ gridColumn: '3 / span 3' }}
-                >
-                  <div className="keel-skeleton-wrap">
-                    <Skeleton active title={{ width: '48%' }} paragraph={{ rows: 2 }} />
-                    <Skeleton.Input active block style={{ height: 38 }} />
-                    <Skeleton active title={{ width: '32%' }} paragraph={{ rows: 4 }} />
-                  </div>
-                </main>
-              ) : (
-                <main className="keel-col-center" style={{ gridColumn: '3 / span 3' }}>
-                  <Alert
-                    type="warning"
-                    showIcon
-                    title="目标工作项暂不可用"
-                    description="部分列表同步失败，已保留当前链接且不回退到其他工作项；刷新恢复后将自动打开目标。"
-                  />
-                </main>
-              )
-            ) : !activeItem ? (
+          {unresolvedDeepLink ? (
+            syncing ? (
               <main
                 className="keel-col-center"
-                style={{ display: 'grid', placeItems: 'center', gridColumn: '3 / span 3' }}
-              >
-                <Empty description="当前项目暂无可查看的任务或 Ticket" />
-              </main>
-            ) : activeDetailError && !detailModel ? (
-              <main className="keel-col-center" style={{ gridColumn: '3 / span 3' }}>
-                <Alert type="error" showIcon title="加载失败" description={activeDetailError} />
-              </main>
-            ) : !detailModel || !matchedLoadedDetail ? (
-              <main
-                className="keel-col-center"
-                aria-label="正在加载工作项事实数据"
+                aria-label="正在定位目标工作项"
                 style={{ gridColumn: '3 / span 3' }}
               >
                 <div className="keel-skeleton-wrap">
@@ -1259,75 +1176,107 @@ export function App() {
                 </div>
               </main>
             ) : (
-              <>
-                <CenterTimeline
-                  itemId={matchedLoadedDetail.targetId}
-                  model={detailModel}
-                  focusRequest={focusRequest}
-                  onFocusConsumed={handleFocusConsumed}
-                  onJumpToTaskId={handleJumpToTaskId}
-                  onActionSuccess={() => {
-                    void loadRecords(false)
-                    void loadActiveDetail(activeItem, false)
-                  }}
+              <main className="keel-col-center" style={{ gridColumn: '3 / span 3' }}>
+                <Alert
+                  type="warning"
+                  showIcon
+                  title="目标工作项暂不可用"
+                  description="部分列表同步失败，已保留当前链接且不回退到其他工作项；刷新恢复后将自动打开目标。"
                 />
+              </main>
+            )
+          ) : !activeItem ? (
+            <main
+              className="keel-col-center"
+              style={{ display: 'grid', placeItems: 'center', gridColumn: '3 / span 3' }}
+            >
+              <Empty description="当前项目暂无可查看的任务或 Ticket" />
+            </main>
+          ) : activeDetailError && !detailModel ? (
+            <main className="keel-col-center" style={{ gridColumn: '3 / span 3' }}>
+              <Alert type="error" showIcon title="加载失败" description={activeDetailError} />
+            </main>
+          ) : !detailModel || !matchedLoadedDetail ? (
+            <main
+              className="keel-col-center"
+              aria-label="正在加载工作项事实数据"
+              style={{ gridColumn: '3 / span 3' }}
+            >
+              <div className="keel-skeleton-wrap">
+                <Skeleton active title={{ width: '48%' }} paragraph={{ rows: 2 }} />
+                <Skeleton.Input active block style={{ height: 38 }} />
+                <Skeleton active title={{ width: '32%' }} paragraph={{ rows: 4 }} />
+              </div>
+            </main>
+          ) : (
+            <>
+              <CenterTimeline
+                itemId={matchedLoadedDetail.targetId}
+                model={detailModel}
+                focusRequest={focusRequest}
+                onFocusConsumed={handleFocusConsumed}
+                onJumpToTaskId={handleJumpToTaskId}
+                onActionSuccess={() => {
+                  void loadRecords(false)
+                  void loadActiveDetail(activeItem, false)
+                }}
+              />
 
-                <hr
-                  ref={rightSplitterRef}
-                  aria-orientation="vertical"
-                  tabIndex={0}
-                  aria-label="调整右侧检查器宽度（双击恢复默认）"
-                  aria-valuemin={paneBounds.rightMin}
-                  aria-valuemax={paneBounds.rightMax}
-                  aria-valuenow={effectiveRightWidth}
-                  className={`keel-splitter keel-splitter-right${
-                    resizingSide === 'right' ? ' active' : ''
-                  }`}
-                  onPointerDown={(e) => startResize('right', e)}
-                  onPointerMove={moveResize}
-                  onPointerUp={endResize}
-                  onPointerCancel={endResize}
-                  onDoubleClick={() => resetPaneWidth('right')}
-                  onKeyDown={(e) => handleSplitterKey('right', e)}
-                />
+              <hr
+                ref={rightSplitterRef}
+                aria-orientation="vertical"
+                tabIndex={0}
+                aria-label="调整右侧检查器宽度（双击恢复默认）"
+                aria-valuemin={paneBounds.rightMin}
+                aria-valuemax={paneBounds.rightMax}
+                aria-valuenow={effectiveRightWidth}
+                className={`keel-splitter keel-splitter-right${
+                  resizingSide === 'right' ? ' active' : ''
+                }`}
+                onPointerDown={(e) => startResize('right', e)}
+                onPointerMove={moveResize}
+                onPointerUp={endResize}
+                onPointerCancel={endResize}
+                onDoubleClick={() => resetPaneWidth('right')}
+                onKeyDown={(e) => handleSplitterKey('right', e)}
+              />
 
-                <RightInspector
-                  key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}`}
-                  itemId={matchedLoadedDetail.targetId}
-                  model={detailModel}
-                  onFocusTimelineEvent={handleFocusTimelineEvent}
-                  onActionSuccess={() => {
-                    void loadRecords(false)
-                    void loadActiveDetail(activeItem, false)
-                  }}
-                />
-              </>
-            )}
-          </div>
-        )}
+              <RightInspector
+                key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}`}
+                itemId={matchedLoadedDetail.targetId}
+                model={detailModel}
+                onFocusTimelineEvent={handleFocusTimelineEvent}
+                onActionSuccess={() => {
+                  void loadRecords(false)
+                  void loadActiveDetail(activeItem, false)
+                }}
+              />
+            </>
+          )}
+        </div>
+      )}
 
-        <CommandPalette
-          open={searchOpen}
-          onClose={() => setSearchOpen(false)}
-          items={items}
-          projects={projects}
-          workflows={workflows}
-          meta={meta}
-          isDark={isDark}
-          onSelectItem={handleSelectItem}
-          onSelectProject={(repo) => {
-            handleSelectProject(repo)
-            setViewMode('workspace')
-          }}
-          onSelectWorkflow={(wfId) => {
-            setSelectedWorkflowId(wfId)
-            setViewMode('workflow')
-          }}
-          onChangeViewMode={handleChangeViewMode}
-          onToggleTheme={handleToggleTheme}
-          onManualRefresh={handleManualRefresh}
-        />
-      </div>
-    </ConfigProvider>
+      <CommandPalette
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        items={items}
+        projects={projects}
+        workflows={workflows}
+        meta={meta}
+        isDark={isDark}
+        onSelectItem={handleSelectItem}
+        onSelectProject={(repo) => {
+          handleSelectProject(repo)
+          setViewMode('workspace')
+        }}
+        onSelectWorkflow={(wfId) => {
+          setSelectedWorkflowId(wfId)
+          setViewMode('workflow')
+        }}
+        onChangeViewMode={handleChangeViewMode}
+        onToggleTheme={onToggleTheme}
+        onManualRefresh={handleManualRefresh}
+      />
+    </div>
   )
 }

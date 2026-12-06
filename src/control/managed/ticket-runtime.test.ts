@@ -19,6 +19,7 @@ import {
   MANAGED_STAGE_TIMEOUT_MS,
   managedExecutionLeaseSeconds,
 } from '../../shared/managed-limits.js'
+import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { enqueueActionIntent } from './action-store.js'
 import {
   answerManagedTicketDecision,
@@ -36,7 +37,6 @@ import {
   tickManagedTicket,
 } from './ticket-runtime.js'
 import { claimManagedTicketTask, listManagedTicketStages } from './ticket-store.js'
-import { fixtureTicketPackage } from './ticket-test-utils.js'
 import { runTicketTianwen, tickPendingTicketTianwen } from './ticket-tianwen.js'
 import { diffDigest } from './ticket-workspace.js'
 
@@ -487,8 +487,9 @@ describe('managed ticket runtime', () => {
     // 已远端合并（MERGED）的 ticket 不再允许人工 pause / cancel / override，且控制代次与待执行 permit 保持原样
     const [decisionId, policyRowId, permitId] = [randomUUID(), randomUUID(), randomUUID()]
     const now = new Date().toISOString()
-    const intent = await asRole('keel_control', (c) =>
-      enqueueActionIntent(c, {
+    const intent = await asRole('keel_control', async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [taskId])
+      return enqueueActionIntent(c, {
         task_id: taskId,
         project_id: repoId,
         repo_id: repoId,
@@ -503,8 +504,8 @@ describe('managed ticket runtime', () => {
         pr_title: 'merged guard fixture',
         pr_body: 'merged guard fixture',
         created_at: now,
-      }),
-    )
+      })
+    })
     await asOwner(async (c) => {
       await c.query(`UPDATE managed_ticket_task SET status='MERGED' WHERE id=$1`, [taskId])
       await c.query(
@@ -5719,8 +5720,6 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     const legacyDigest = sha256CanonicalJson({
       project_id: legacy.repoId,
       repo_id: legacy.repoId,
-      managed_task_id: null,
-      managed_question_id: null,
       task_id: null,
       node_id: null,
       attempt_id: null,

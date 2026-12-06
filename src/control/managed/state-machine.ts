@@ -9,11 +9,8 @@
  */
 
 import type {
-  ManagedActionOutboxStatus,
-  ManagedStatus,
   ManagedTicketStageName,
   ManagedTicketStatus,
-  ManagedWorkflowNodeStatus,
   ManagedWorkflowStatus,
 } from '../../contracts/managed.js'
 
@@ -35,18 +32,6 @@ export const MANAGED_WORKFLOW_TERMINAL_STATUSES = [
   'FAILED',
   'CANCELLED',
 ] as const satisfies readonly ManagedWorkflowStatus[]
-
-export const MANAGED_WORKFLOW_NODE_STATUSES = [
-  'PENDING',
-  'READY',
-  'RUNNING',
-  'WAITING_HUMAN',
-  'WAITING_GATEWAY',
-  'PR_READY',
-  'ARCHIVED',
-  'FAILED',
-  'CANCELLED',
-] as const satisfies readonly ManagedWorkflowNodeStatus[]
 
 export const MANAGED_TICKET_STAGES = [
   'execute',
@@ -77,48 +62,6 @@ export const MANAGED_TICKET_TERMINAL_STATUSES = [
   'FAILED',
   'CANCELLED',
 ] as const satisfies readonly ManagedTicketStatus[]
-
-export const MANAGED_STAGE_RUN_STATUSES = [
-  'RUNNING',
-  'SUCCEEDED',
-  'REUSED',
-  'REWORK',
-  'FAILED',
-  'MUST_STOP',
-] as const
-
-export const MANAGED_DECISION_STATUSES = [
-  'OPEN',
-  'PROCESSING',
-  'WAITING_HUMAN',
-  'RESOLVED',
-  'CANCELLED',
-  'SUPERSEDED',
-] as const
-
-export const MANAGED_ACTION_OUTBOX_STATUSES = [
-  'PENDING',
-  'LEASED',
-  'EXECUTING',
-  'SUCCEEDED',
-  'FAILED',
-  'BLOCKED',
-  'UNCERTAIN',
-] as const satisfies readonly ManagedActionOutboxStatus[]
-
-export const MANAGED_PERMIT_STATUSES = ['VALID', 'CONSUMED', 'REVOKED', 'EXPIRED'] as const
-
-export const MANAGED_CHECK_TARGET_STATUSES = ['PENDING', 'CHECKING', 'READY', 'FAILED'] as const
-
-export const MANAGED_INVESTIGATION_STATUSES = [
-  'READY',
-  'RUNNING',
-  'WAITING_TIANWEN',
-  'WAITING_HUMAN',
-  'DONE',
-  'FAILED',
-  'CANCELLED',
-] as const satisfies readonly ManagedStatus[]
 
 export interface ManagedWorkflowTransitionRule {
   readonly id: `MW-${string}`
@@ -276,6 +219,104 @@ export const MANAGED_WORKFLOW_TRANSITIONS: readonly ManagedWorkflowTransitionRul
     trigger: 'WorkflowCancel',
     to: 'CANCELLED',
     guardText: '静止边界校验通过且 graph_version 匹配',
+  },
+  {
+    id: 'MW-021',
+    from: 'WAITING_HUMAN',
+    trigger: 'ClaimWorkflow',
+    to: 'RUNNING',
+    guardText: '节点状态更新后由协调认领触发同步',
+  },
+  {
+    id: 'MW-022',
+    from: 'WAITING_GATEWAY',
+    trigger: 'ClaimWorkflow',
+    to: 'RUNNING',
+    guardText: '网关结果落盘后由协调认领触发同步',
+  },
+  {
+    id: 'MW-023',
+    from: 'PAUSED',
+    trigger: 'ClaimWorkflow',
+    to: 'RUNNING',
+    guardText: '子任务恢复或检查重跑后触发同步认领',
+  },
+  {
+    id: 'MW-024',
+    from: 'ROUTING',
+    trigger: 'WorkflowFailed',
+    to: 'FAILED',
+    guardText: '规划尝试预算耗尽且无已归档进度',
+  },
+  {
+    id: 'MW-025',
+    from: 'ROUTING',
+    trigger: 'AggregatePaused',
+    to: 'PAUSED',
+    guardText: '规划尝试预算耗尽且保留已归档进度',
+  },
+  {
+    id: 'MW-026',
+    from: 'READY',
+    trigger: 'WorkflowFailed',
+    to: 'FAILED',
+    guardText: '认领前确认 attempts 耗尽且无已归档进度',
+  },
+  {
+    id: 'MW-027',
+    from: 'READY',
+    trigger: 'AggregatePaused',
+    to: 'PAUSED',
+    guardText: '认领前确认 attempts 耗尽且保留已归档进度',
+  },
+  {
+    id: 'MW-028',
+    from: 'READY',
+    trigger: 'AggregateWaitingHuman',
+    to: 'WAITING_HUMAN',
+    guardText: 'CI 返工超限等子事件升级人工确认',
+  },
+  {
+    id: 'MW-029',
+    from: 'PAUSED',
+    trigger: 'AggregateWaitingHuman',
+    to: 'WAITING_HUMAN',
+    guardText: 'CI 返工超限等子事件升级人工确认',
+  },
+  {
+    id: 'MW-030',
+    from: 'WAITING_GATEWAY',
+    trigger: 'AggregateWaitingHuman',
+    to: 'WAITING_HUMAN',
+    guardText: 'CI 返工超限等子事件升级人工确认',
+  },
+  {
+    id: 'MW-031',
+    from: 'WAITING_HUMAN',
+    trigger: 'AggregateWaitingGateway',
+    to: 'WAITING_GATEWAY',
+    guardText: 'PR 人工批准入队 merge_pr 网关执行',
+  },
+  {
+    id: 'MW-032',
+    from: 'READY',
+    trigger: 'AggregateWaitingGateway',
+    to: 'WAITING_GATEWAY',
+    guardText: 'PR 批准入队 merge_pr 网关执行',
+  },
+  {
+    id: 'MW-033',
+    from: 'PAUSED',
+    trigger: 'AggregateWaitingGateway',
+    to: 'WAITING_GATEWAY',
+    guardText: 'PR 批准入队 merge_pr 网关执行',
+  },
+  {
+    id: 'MW-034',
+    from: 'RUNNING',
+    trigger: 'RoutingBackoff',
+    to: 'ROUTING',
+    guardText: 'ROUTING 规划暂时不可用按退避回退重排',
   },
 ] as const
 
@@ -504,7 +545,239 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     to: 'DONE',
     guardText: 'completion_target=merged 节点归档收口',
   },
+  {
+    id: 'MT-033',
+    from: 'READY',
+    trigger: 'FailTicket',
+    to: 'FAILED',
+    guardText: '认领前确认 attempts 耗尽且无重试预算',
+  },
+  {
+    id: 'MT-034',
+    from: 'READY',
+    trigger: 'PauseTicket',
+    to: 'PAUSED',
+    guardText: '人工暂停尚未认领的任务',
+  },
+  {
+    id: 'MT-035',
+    from: 'WAITING_HUMAN',
+    trigger: 'PauseTicket',
+    to: 'PAUSED',
+    guardText: '人工暂停等待人工决策的任务',
+  },
+  {
+    id: 'MT-036',
+    from: 'PR_OPENED',
+    trigger: 'PauseTicket',
+    to: 'PAUSED',
+    guardText: '人工暂停已开 PR 待检任务',
+  },
+  {
+    id: 'MT-037',
+    from: 'CHECKING',
+    trigger: 'PauseTicket',
+    to: 'PAUSED',
+    guardText: '人工暂停 checks 观测中的任务',
+  },
+  {
+    id: 'MT-038',
+    from: 'PR_READY',
+    trigger: 'PauseTicket',
+    to: 'PAUSED',
+    guardText: '人工暂停已就绪待合并的任务',
+  },
+  {
+    id: 'MT-039',
+    from: 'PR_CHECKS_FAILED',
+    trigger: 'PauseTicket',
+    to: 'PAUSED',
+    guardText: '人工暂停 checks 失败待恢复的任务',
+  },
+  {
+    id: 'MT-040',
+    from: 'RUNNING',
+    trigger: 'CancelTicket',
+    to: 'CANCELLED',
+    guardText: '停止无活跃阶段与外部动作的执行中任务',
+  },
+  {
+    id: 'MT-041',
+    from: 'WAITING_GATEWAY',
+    trigger: 'CancelTicket',
+    to: 'CANCELLED',
+    guardText: '所属工作流或人工取消静止边界网关任务',
+  },
+  {
+    id: 'MT-042',
+    from: 'CHECKING',
+    trigger: 'CancelTicket',
+    to: 'CANCELLED',
+    guardText: '所属工作流或人工取消 checks 观测中任务',
+  },
+  {
+    id: 'MT-043',
+    from: 'PR_CHECKS_FAILED',
+    trigger: 'CancelTicket',
+    to: 'CANCELLED',
+    guardText: '所属工作流或人工取消 checks 失败任务',
+  },
+  {
+    id: 'MT-044',
+    from: 'MERGING',
+    trigger: 'CancelTicket',
+    to: 'CANCELLED',
+    guardText: '所属工作流或人工取消静止边界合并中任务',
+  },
+  {
+    id: 'MT-045',
+    from: 'PAUSED',
+    trigger: 'ReconcileRetryGateway',
+    to: 'WAITING_GATEWAY',
+    guardText: 'UNCERTAIN push_and_pr 对账后重新入队执行',
+  },
+  {
+    id: 'MT-046',
+    from: 'PAUSED',
+    trigger: 'ReconcileRetryMerge',
+    to: 'MERGING',
+    guardText: 'UNCERTAIN merge_pr 对账后重新入队执行',
+  },
+  {
+    id: 'MT-047',
+    from: 'WAITING_GATEWAY',
+    trigger: 'MergePrSucceeded',
+    to: 'MERGED',
+    guardText: '外部合并动作在网关态直接结算成功',
+  },
+  {
+    id: 'MT-048',
+    from: 'CHECKING',
+    trigger: 'PrReviewRework',
+    to: 'READY',
+    guardText: 'checks 观测期间收到 review 意见或补充回拨 execute',
+  },
+  {
+    id: 'MT-049',
+    from: 'CHECKING',
+    trigger: 'NeedHuman',
+    to: 'WAITING_HUMAN',
+    guardText: 'checks 观测期间返工超限升级人工裁决',
+  },
+  {
+    id: 'MT-050',
+    from: 'PR_OPENED',
+    trigger: 'PrReviewRework',
+    to: 'READY',
+    guardText: 'PR 已开期间收到维护者补充回拨 execute',
+  },
+  {
+    id: 'MT-051',
+    from: 'PR_OPENED',
+    trigger: 'NeedHuman',
+    to: 'WAITING_HUMAN',
+    guardText: 'PR 已开期间维护者补充超限升级人工裁决',
+  },
+  {
+    id: 'MT-052',
+    from: 'WAITING_GATEWAY',
+    trigger: 'DecisionOverride',
+    to: 'READY',
+    guardText: '人工覆盖非终态决策恢复任务执行',
+  },
+  {
+    id: 'MT-053',
+    from: 'MERGING',
+    trigger: 'DecisionOverride',
+    to: 'READY',
+    guardText: '人工覆盖合并态决策恢复任务执行',
+  },
 ] as const
+
+export type ManagedWorkflowTrigger = (typeof MANAGED_WORKFLOW_TRANSITIONS)[number]['trigger']
+
+export type ManagedTicketTrigger = (typeof MANAGED_TICKET_TRANSITIONS)[number]['trigger']
+
+export interface TransitionResolution<S extends string> {
+  readonly ok: boolean
+  readonly ruleId?: string
+  readonly trigger?: string
+  readonly from: S
+  readonly to: S
+  readonly reason?: string
+}
+
+function resolveRule<
+  S extends string,
+  Rule extends { readonly id: string; readonly from: S; readonly trigger: string; readonly to: S },
+>(
+  label: string,
+  rules: readonly Rule[],
+  from: S,
+  to: S,
+  trigger?: string,
+): TransitionResolution<S> {
+  const matched =
+    trigger === undefined
+      ? rules.find((rule) => rule.from === from && rule.to === to)
+      : rules.find((rule) => rule.from === from && rule.to === to && rule.trigger === trigger)
+  if (matched !== undefined) {
+    return {
+      ok: true,
+      ruleId: matched.id,
+      trigger: matched.trigger,
+      from,
+      to,
+    }
+  }
+  const triggerSuffix = trigger === undefined ? '' : ` (trigger=${trigger})`
+  return {
+    ok: false,
+    from,
+    to,
+    reason: `非法 ${label} 状态转移：${from} -> ${to}${triggerSuffix}`,
+  }
+}
+
+export function resolveWorkflowTransition(
+  from: ManagedWorkflowStatus,
+  to: ManagedWorkflowStatus,
+  trigger?: ManagedWorkflowTrigger,
+): TransitionResolution<ManagedWorkflowStatus> {
+  return resolveRule('workflow', MANAGED_WORKFLOW_TRANSITIONS, from, to, trigger)
+}
+
+export function resolveTicketTransition(
+  from: ManagedTicketStatus,
+  to: ManagedTicketStatus,
+  trigger?: ManagedTicketTrigger,
+): TransitionResolution<ManagedTicketStatus> {
+  return resolveRule('ticket', MANAGED_TICKET_TRANSITIONS, from, to, trigger)
+}
+
+export function assertWorkflowTransition(
+  from: ManagedWorkflowStatus,
+  to: ManagedWorkflowStatus,
+  trigger?: ManagedWorkflowTrigger,
+): string {
+  const resolution = resolveWorkflowTransition(from, to, trigger)
+  if (!resolution.ok || resolution.ruleId === undefined) {
+    throw new Error(resolution.reason ?? `非法 workflow 状态转移：${from} -> ${to}`)
+  }
+  return resolution.ruleId
+}
+
+export function assertTicketTransition(
+  from: ManagedTicketStatus,
+  to: ManagedTicketStatus,
+  trigger?: ManagedTicketTrigger,
+): string {
+  const resolution = resolveTicketTransition(from, to, trigger)
+  if (!resolution.ok || resolution.ruleId === undefined) {
+    throw new Error(resolution.reason ?? `非法 ticket 状态转移：${from} -> ${to}`)
+  }
+  return resolution.ruleId
+}
 
 export function isManagedWorkflowTerminal(status: ManagedWorkflowStatus): boolean {
   return (MANAGED_WORKFLOW_TERMINAL_STATUSES as readonly string[]).includes(status)

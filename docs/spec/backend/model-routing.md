@@ -122,11 +122,9 @@ role / stage 上的 thinking 仍然生效。两处都缺 = 不传，由 harness 
 
 所有支持模型覆盖的入口都调用同一个函数：
 
-- legacy 编排：`src/control/orchestrator/loop.ts`
 - 单 ticket worker / 天问 / planner：
   `src/execution/isolated-ticket-worker.ts`
-- managed 只读调查：`createIsolatedManagedInference`
-- `run-task` / `run-issue` / `poller` / `serve` / `managed worker` 的启动期预检
+- `poller` / `serve` / `managed` 的启动期预检（`src/cli/managed-harness-routing.ts`）
 
 ## 阶段墙钟上限
 

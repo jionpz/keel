@@ -1,9 +1,45 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
-import type { ManagedTicketStageRecord, ManagedTicketTask } from '../../contracts/managed.js'
+import type {
+  ManagedTicketStageRecord,
+  ManagedTicketStatus,
+  ManagedTicketTask,
+} from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
+import {
+  isManagedTicketTerminal,
+  type ManagedTicketTrigger,
+  resolveTicketTransition,
+} from './state-machine.js'
+
+export function validateManagedTicketStatusTransition(
+  from: ManagedTicketStatus,
+  to: ManagedTicketStatus,
+  trigger?: ManagedTicketTrigger,
+  options: { readonly allowSameNonTerminal?: boolean } = {},
+): Result<string | null> {
+  if (options.allowSameNonTerminal === true && from === to && !isManagedTicketTerminal(from)) {
+    return ok(null)
+  }
+  const resolution = resolveTicketTransition(from, to, trigger)
+  if (!resolution.ok || resolution.ruleId === undefined) {
+    return err(makeError('CONFLICT', resolution.reason ?? `非法 ticket 状态转移：${from} -> ${to}`))
+  }
+  return ok(resolution.ruleId)
+}
+
+export function assertManagedTicketStatusTransition(
+  from: ManagedTicketStatus,
+  to: ManagedTicketStatus,
+  trigger?: ManagedTicketTrigger,
+  options: { readonly allowSameNonTerminal?: boolean } = {},
+): string | null {
+  const checked = validateManagedTicketStatusTransition(from, to, trigger, options)
+  if (!checked.ok) throw checked.error
+  return checked.value
+}
 
 export interface ManagedTicketClaim {
   readonly task: ManagedTicketTask
@@ -31,6 +67,16 @@ export async function getManagedTicketTask(id: string): Promise<ManagedTicketTas
   return result.rows[0] ?? null
 }
 
+export function objectRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+export function eventPayload(value: unknown): Record<string, unknown> {
+  return objectRecord(value) ?? {}
+}
+
 export async function listManagedTicketStages(
   taskId: string,
 ): Promise<readonly ManagedTicketStageRecord[]> {
@@ -41,6 +87,43 @@ export async function listManagedTicketStages(
     ),
   )
   return result.rows
+}
+
+export async function listManagedTicketStagesInTx(
+  c: PoolClient,
+  taskId: string,
+): Promise<readonly ManagedTicketStageRecord[]> {
+  return (
+    await c.query<ManagedTicketStageRecord>(
+      'SELECT * FROM managed_ticket_stage WHERE task_id=$1 ORDER BY attempt, stage',
+      [taskId],
+    )
+  ).rows
+}
+
+export function expectedInputCommit(
+  task: ManagedTicketTask,
+  stages: readonly ManagedTicketStageRecord[],
+): string {
+  const succeeded = stages.filter(
+    (record) => record.status === 'SUCCEEDED' || record.status === 'REUSED',
+  )
+  const last = succeeded[succeeded.length - 1]
+  const lastOutput = last?.output_commit ?? task.baseline_commit
+  const mergeSync = objectRecord(objectRecord(task.handoff)?.merge_sync)
+  const syncedHead =
+    typeof mergeSync?.synced_head_sha === 'string' &&
+    /^[a-f0-9]{40}$/.test(mergeSync.synced_head_sha)
+      ? mergeSync.synced_head_sha
+      : null
+  if (
+    mergeSync?.conflict !== true &&
+    syncedHead !== null &&
+    mergeSync?.previous_head_sha === lastOutput
+  ) {
+    return syncedHead
+  }
+  return lastOutput
 }
 
 /** `leaseSeconds` 必须覆盖认领方单次阶段运行的墙钟上限与清理等待。 */
@@ -104,6 +187,7 @@ export async function claimManagedTicketTask(
       await ticketEvent(c, task.id, 'ManagedTicketLeaseExpired', { token: task.lease_token })
     }
     if (task.attempts >= task.max_attempts) {
+      assertManagedTicketStatusTransition(task.status, 'FAILED', 'FailTicket')
       await c.query(
         `UPDATE managed_ticket_task SET status='FAILED',last_error='managed ticket attempt budget exhausted',
            lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE id=$1`,
@@ -114,6 +198,9 @@ export async function claimManagedTicketTask(
     }
     const token = randomUUID()
     const attempt = task.attempts + 1
+    assertManagedTicketStatusTransition(task.status, 'RUNNING', 'ClaimStage', {
+      allowSameNonTerminal: task.status === 'RUNNING',
+    })
     await c.query(
       `UPDATE managed_ticket_task SET status='RUNNING',lease_token=$2,
          lease_until=clock_timestamp() + $4 * interval '1 second',

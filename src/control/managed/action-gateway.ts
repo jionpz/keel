@@ -19,6 +19,11 @@ import {
 } from '../../shared/commit-policy.js'
 import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
 import {
+  markReconciledMergeSuccess,
+  resetTaskForMergeBranchSync,
+  settleMergeActionSuccess,
+} from './action-merge-store.js'
+import {
   blockAction,
   claimActionOutbox,
   executionPermitAvailable,
@@ -32,13 +37,10 @@ import {
   listUncertainActions,
   markActionExecuting,
   markReconciledFailure,
-  markReconciledMergeSuccess,
   markReconciledRetry,
   markReconciledSuccess,
-  resetTaskForMergeBranchSync,
   settleActionFailure,
   settleActionSuccess,
-  settleMergeActionSuccess,
 } from './action-store.js'
 import { readTaskAvailableEvidence, readTaskBudgetUsage } from './budget-evidence.js'
 import { listDelegationPoliciesInTx } from './decision-store.js'
@@ -371,7 +373,6 @@ async function validateMergeIntentEvidence(
         diffValue,
         repo,
         task.handoff,
-        dbCheck.value.externalElevatedReviews,
       )
       if (!elevatedCheck.ok) {
         const preview = governance.value.matchedFiles.slice(0, 5).join(', ')

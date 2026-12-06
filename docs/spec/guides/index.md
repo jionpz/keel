@@ -5,7 +5,6 @@
 | 指引 | 何时使用 |
 |---|---|
 | [架构文档约定](./architecture-doc-conventions.md) | 修改架构文档，核验可寻址 ID、证据、`未验证` 与契约优先级 |
-| [跨层审查](./cross-layer-thinking-guide.md) | 修改 API / 数据模型 / 事件 / 运行时跨层数据流时，逐层确认类型、权限和状态归属 |
-| [复用审查](./code-reuse-thinking-guide.md) | 发现同一约定在多处抄写、常量/配置分叉，或新增公用工具前 |
+| [项目验证接入](./project-verification.md) | 为已注册仓库配置 `--verification-contract`（本地检查命令与远端 required checks） |
 
 **验证规则**：发现疑似重大问题先定位真实输入来源、具体实现与反例测试；不要把 AI 的审查意见直接当成已复现事实。修改一个值先搜索所有使用点。检查脚本应当对扫描到 0 个目标的情况失败，而不是报绿。

@@ -1,23 +1,26 @@
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
-  DisposeReport,
-  HarnessAdapter,
   HarnessDescriptor,
-  InterruptReason,
   RunHandle,
   RunHooks,
   RunResult,
   RunSpec,
-  WorkspaceDiff,
 } from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
 import type { CapabilityId } from '../../shared/ids.js'
-import { sanitizeHostExecutorEnv } from '../host-env.js'
-import { collectGitDiff, gitHeadSha } from './git-diff.js'
+import {
+  BaseCliHarnessAdapter,
+  CLI_PROGRESS_THROTTLE_MS,
+  type CliAdapterOptions,
+  type CliRunState,
+  createCliProgressTracker,
+  renderContextPrompt,
+  spawnCliProcess,
+} from './base-cli-adapter.js'
 import { type PiProgressEvent, PiStreamParser } from './pi-parse.js'
 import { tierOf } from './tier.js'
 
@@ -33,45 +36,25 @@ export const PI_CAPABILITIES: readonly CapabilityId[] = [
 export const PI_BUILTIN_TOOLS = ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash'] as const
 export const PI_SUBAGENT_TOOLS = ['Agent', 'get_subagent_result', 'steer_subagent'] as const
 
-export interface PiOptions {
-  readonly bin?: string
-  readonly model?: string
+export interface PiOptions extends CliAdapterOptions {
   readonly provider?: string
   readonly thinking?: string
   readonly extensions?: readonly string[]
   readonly trustedTools?: readonly string[]
   readonly autoSubagents?: boolean
-  readonly spawnFn?: typeof spawn
-  /**
-   * 显式子进程环境。省略时沿用 Node 的默认继承行为，服务于本机普通 CLI；
-   * managed 写执行必须传入 allowlist 环境。
-   */
-  readonly env?: NodeJS.ProcessEnv
-  readonly interruptKillTimeoutMs?: number
 }
 
-interface RunState {
-  readonly handle: RunHandle
-  readonly spec: RunSpec
+interface PiRunState extends CliRunState {
   readonly model: string | undefined
   readonly thinking: string | undefined
-  readonly baseSha: string | null
-  promise: Promise<Result<RunResult>>
-  aborted: boolean
-  timeout: boolean
-  proc: ChildProcess | null
 }
 
-export class PiAdapter implements HarnessAdapter {
-  private readonly bin: string
-  private readonly model: string | undefined
+export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
   private readonly opts: PiOptions
-  private readonly runs = new Map<string, RunState>()
-  private readonly byHandle = new WeakMap<RunHandle, RunState>()
+  protected override readonly sessionRefRetained = false
 
   constructor(opts: PiOptions = {}) {
-    this.bin = opts.bin ?? 'pi'
-    this.model = opts.model
+    super(opts, 'pi')
     const auto =
       opts.autoSubagents === false ||
       opts.extensions !== undefined ||
@@ -145,100 +128,31 @@ export class PiAdapter implements HarnessAdapter {
     const thinking = resolvePiThinking(spec.thinking ?? this.opts.thinking)
     if (!thinking.ok) return thinking
 
-    const existing = this.runs.get(spec.idempotency_key)
-    if (existing !== undefined) return ok(existing.handle)
-
-    const head = await gitHeadSha(spec.workspace.path)
-    const raced = this.runs.get(spec.idempotency_key)
-    if (raced !== undefined) return ok(raced.handle)
-
-    const handle: RunHandle = { run_id: spec.run.run_id, harness_id: 'pi' }
-    const state: RunState = {
-      handle,
+    return this.registerRun(
+      'pi',
       spec,
-      model: model.value,
-      thinking: thinking.value,
-      baseSha: head.ok ? head.value : null,
-      aborted: false,
-      timeout: false,
-      proc: null,
-      promise: Promise.resolve(ok({} as RunResult)),
-    }
-    state.promise = this.exec(spec, state, [...tools.value], hooks)
-    this.runs.set(spec.idempotency_key, state)
-    this.byHandle.set(handle, state)
-    return ok(handle)
-  }
-
-  async awaitResult(handle: RunHandle): Promise<Result<RunResult>> {
-    const state = this.find(handle)
-    if (state === undefined) {
-      return err(makeError('NOT_FOUND', `未知 run ${handle.run_id}`))
-    }
-    return state.promise
-  }
-
-  async collectChanges(handle: RunHandle): Promise<Result<WorkspaceDiff>> {
-    const state = this.find(handle)
-    if (state === undefined) {
-      return err(makeError('NOT_FOUND', `未知 run ${handle.run_id}`))
-    }
-    return collectGitDiff(state.spec.workspace.path, { since: state.baseSha })
-  }
-
-  async interrupt(handle: RunHandle, reason: InterruptReason): Promise<Result<void>> {
-    const state = this.find(handle)
-    if (state === undefined) {
-      return err(makeError('NOT_FOUND', `未知 run ${handle.run_id}`))
-    }
-    state.aborted = true
-    state.timeout = reason === 'timeout' || reason === 'stalled'
-    const proc = state.proc
-    if (proc === null || proc.pid === undefined) return ok(undefined)
-    const group = -proc.pid
-    try {
-      process.kill(group, 'SIGTERM')
-    } catch {
-      return ok(undefined)
-    }
-    const killTimeout = this.opts.interruptKillTimeoutMs ?? 2000
-    const timer = setTimeout(() => {
-      try {
-        process.kill(group, 'SIGKILL')
-      } catch {
-        return
-      }
-    }, killTimeout)
-    timer.unref()
-    return ok(undefined)
-  }
-
-  async dispose(handle: RunHandle): Promise<Result<DisposeReport>> {
-    const state = this.find(handle)
-    if (state !== undefined) {
-      for (const [k, v] of this.runs) if (v === state) this.runs.delete(k)
-    }
-    return ok({
-      session_ref_retained: false,
-      workspace_cleaned: false,
-    })
-  }
-
-  private find(handle: RunHandle): RunState | undefined {
-    const exact = this.byHandle.get(handle)
-    if (exact !== undefined) return exact
-    let latest: RunState | undefined
-    for (const v of this.runs.values()) if (v.handle.run_id === handle.run_id) latest = v
-    return latest
+      (handle, baseSha) => ({
+        handle,
+        spec,
+        model: model.value,
+        thinking: thinking.value,
+        baseSha,
+        aborted: false,
+        timeout: false,
+        proc: null,
+        promise: Promise.resolve(ok({} as RunResult)),
+      }),
+      (state) => this.exec(spec, state, [...tools.value], hooks),
+    )
   }
 
   private async exec(
     spec: RunSpec,
-    state: RunState,
+    state: PiRunState,
     tools: readonly string[],
     hooks?: RunHooks,
   ): Promise<Result<RunResult>> {
-    const prompt = renderPrompt(spec)
+    const prompt = renderContextPrompt(spec, PI_PROMPT_PREFIX)
     const argv = buildPiArgv(spec, {
       ...(state.model === undefined ? {} : { model: state.model }),
       ...(this.opts.provider === undefined ? {} : { provider: this.opts.provider }),
@@ -249,47 +163,20 @@ export class PiAdapter implements HarnessAdapter {
     })
 
     const parser = new PiStreamParser()
-    let lastMessageUpdateAt = Number.NEGATIVE_INFINITY
-    let firstProgress = true
-    let childPid: number | undefined
-    let childStartedAt: string | null = null
+    const progress = createCliProgressTracker<PiProgressEvent>(
+      hooks,
+      'message_update',
+      CLI_PROGRESS_THROTTLE_MS,
+    )
 
-    const emitProgress = (event: PiProgressEvent): void => {
-      const sink = hooks?.onProgress
-      if (sink === undefined) return
-      if (event.kind === 'message_update') {
-        if (event.at - lastMessageUpdateAt < MESSAGE_UPDATE_THROTTLE_MS) return
-        lastMessageUpdateAt = event.at
-      }
-      const withProcess =
-        firstProgress && childPid !== undefined
-          ? {
-              ...event,
-              pid: childPid,
-              pgid: childPid,
-              ...(childStartedAt === null ? {} : { startedAt: childStartedAt }),
-            }
-          : event
-      firstProgress = false
-      try {
-        sink(withProcess)
-      } catch {
-        return
-      }
-    }
-
-    const proc = await run(
+    const proc = await spawnCliProcess(
       this.bin,
       argv,
       spec.workspace.path,
       this.opts.spawnFn,
-      (p) => {
-        state.proc = p
-        childPid = p.pid
-        childStartedAt = new Date().toISOString()
-      },
+      (p) => progress.onSpawn(p, state),
       (chunk) => {
-        for (const event of parser.push(chunk)) emitProgress(event)
+        for (const event of parser.push(chunk)) progress.emit(event)
       },
       this.opts.env,
     )
@@ -549,52 +436,8 @@ export function buildPiArgv(spec: RunSpec, opts: PiArgvOpts = {}): string[] {
 
 const PI_PROMPT_PREFIX = '任务上下文如下：\n\n'
 
-function renderPrompt(spec: RunSpec): string {
-  return `${PI_PROMPT_PREFIX}${spec.context.sections.map((s) => s.content).join('\n\n')}`
-}
-
-const MESSAGE_UPDATE_THROTTLE_MS = 250
-
-interface ProcResult {
-  code: number
-  stdout: string
-  stderr: string
-}
-
 function hasReportedUsage(usage: Usage): boolean {
   return usage.tokens_in !== null || usage.tokens_out !== null || usage.cost_usd !== null
-}
-
-function run(
-  bin: string,
-  args: readonly string[],
-  cwd: string,
-  spawnFn: typeof spawn = spawn,
-  onSpawn?: (p: ChildProcess) => void,
-  onChunk?: (chunk: string) => void,
-  env?: NodeJS.ProcessEnv,
-): Promise<ProcResult> {
-  return new Promise((resolve) => {
-    const p = spawnFn(bin, [...args], {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: true,
-      env: sanitizeHostExecutorEnv(env ?? process.env),
-    })
-    onSpawn?.(p)
-    let stdout = ''
-    let stderr = ''
-    p.stdout?.on('data', (d: Buffer) => {
-      const chunk = d.toString('utf8')
-      stdout += chunk
-      onChunk?.(chunk)
-    })
-    p.stderr?.on('data', (d: Buffer) => {
-      stderr += d.toString('utf8')
-    })
-    p.on('error', (e: Error) => resolve({ code: -1, stdout, stderr: e.message }))
-    p.on('close', (code: number | null) => resolve({ code: code ?? -1, stdout, stderr }))
-  })
 }
 
 export function requirePiBinary(bin = 'pi'): Result<void> {

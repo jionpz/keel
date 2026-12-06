@@ -8,21 +8,21 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import { ok } from '../contracts/errors.js'
 import type { PullRequestStateGateway } from '../contracts/pull-request-state.js'
 import type { ManagedCheckTargetRecord } from '../control/managed/check-store.js'
-import { fixtureRoutePackage } from '../control/managed/route-test-utils.js'
 import { cancelManagedWorkflow } from '../control/managed/workflow-control.js'
 import { asOwner, asRole, closePool } from '../fact/db.js'
 import type { IssueInfo } from '../fact/github-provider.js'
 import type { RepoRow } from '../ingress/poller.js'
+import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import {
   cancelManagedIssueWorkflow,
   findManagedIssueWorkflowStatus,
   findManagedRedriveCandidate,
+  loadGithubRepos,
   loadIngestedManagedWorkflows,
   MANAGED_REDRIVE_CANCEL_MARKER,
   managedIngressPreflight,
   runManagedIssue,
 } from './managed-ingress.js'
-import { loadGithubRepos } from './poller.js'
 
 const run = promisify(execFile)
 

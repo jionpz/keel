@@ -27,6 +27,10 @@ import type {
 } from '../../contracts/required-checks.js'
 import { asOwner, asOwnerTx, asRole, closePool } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
+import {
+  fixtureTicketPackage,
+  waitForTicketLockWaiter,
+} from '../../test-support/ticket-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { enqueueActionIntent } from './action-store.js'
 import { evaluateRequiredChecks, runCheckGatewayOnce } from './check-gateway.js'
@@ -46,7 +50,6 @@ import {
 } from './decision-store.js'
 import { pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import { createManagedTicketTask, getManagedTicket } from './ticket-runtime.js'
-import { fixtureTicketPackage, waitForTicketLockWaiter } from './ticket-test-utils.js'
 import { diffDigest } from './ticket-workspace.js'
 
 // 这些用例会真实启动 PostgreSQL、Git 子进程并执行多阶段编排；5 秒默认预算在隔离环境中会截断正常执行。
@@ -227,8 +230,9 @@ async function seedAction(
   }
   const recorded = await recordDelegationPolicy(policy)
   if (!recorded.ok) throw new Error(recorded.error.detail)
-  await asRole('keel_control', (c) =>
-    enqueueActionIntent(c, {
+  await asRole('keel_control', async (c) => {
+    await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [created.value])
+    return enqueueActionIntent(c, {
       task_id: created.value,
       project_id: repoId,
       repo_id: repoId,
@@ -243,8 +247,8 @@ async function seedAction(
       pr_title: 'JT-02E fixture',
       pr_body: 'fixture body',
       created_at: NOW,
-    }),
-  )
+    })
+  })
   const checks = new FakeChecks()
   checks.patch = { headSha: head }
   const gateway = await runActionGatewayOnce({

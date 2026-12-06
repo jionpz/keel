@@ -22,6 +22,7 @@ import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
+import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { recoverFailedPrChecks } from './check-rework.js'
@@ -33,7 +34,6 @@ import {
   type ManagedTicketWorker,
   tickManagedTicket,
 } from './ticket-runtime.js'
-import { fixtureTicketPackage } from './ticket-test-utils.js'
 import { diffDigest } from './ticket-workspace.js'
 
 vi.setConfig({ testTimeout: 30_000 })

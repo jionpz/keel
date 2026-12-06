@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ok, type Result } from '../contracts/errors.js'
 import type { HarnessAdapter, RunResult } from '../contracts/harness-adapter.js'
-import { fixtureRoutePackage } from '../control/managed/route-test-utils.js'
-import { fixtureStageInput as stageInput } from '../control/managed/ticket-test-utils.js'
 import { MANAGED_STAGE_CLEANUP_MS, MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
+import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
+import { fixtureStageInput as stageInput } from '../test-support/ticket-test-utils.js'
 import { awaitTicketResult, ticketWorkerFromAdapter } from './ticket-stage-runner.js'
 
 const handle = { run_id: 'ticket-timeout', harness_id: 'recording' }
