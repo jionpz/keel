@@ -28,60 +28,40 @@ export function extractJson(text: string): ExtractResult {
 }
 
 function* candidates(text: string): Generator<[ExtractStrategy, string]> {
-  const jsonFence = matchFence(text, true)
-  if (jsonFence !== null) yield ['json-fence', jsonFence]
-
-  const anyFence = matchFence(text, false)
-  if (anyFence !== null) yield ['any-fence', anyFence]
-
-  const scanned = balancedObject(text)
-  if (scanned !== null) yield ['balanced-scan', scanned]
-}
-
-/** 取围栏内容。`jsonOnly` 时只认 ```json */
-function matchFence(text: string, jsonOnly: boolean): string | null {
-  const re = jsonOnly ? /```json\s*\n([\s\S]*?)```/i : /```[a-z]*\s*\n([\s\S]*?)```/i
-  const m = re.exec(text)
-  return m?.[1] ?? null
-}
-
-/**
- * 从首个 `{` 起做平衡括号扫描，返回第一个完整的对象。
- *
- * 跳过字符串字面量内的括号与转义字符 —— 否则 `{"a":"}"}` 会被截错。
- */
-function balancedObject(text: string): string | null {
-  const start = text.indexOf('{')
-  if (start === -1) return null
-
-  let depth = 0
-  let inString = false
-  let escaped = false
-
-  for (let i = start; i < text.length; i++) {
-    const ch = text[i] as string
-
-    if (escaped) {
-      escaped = false
-      continue
-    }
-    if (ch === '\\') {
-      escaped = true
-      continue
-    }
-    if (ch === '"') {
-      inString = !inString
-      continue
-    }
-    if (inString) continue
-
-    if (ch === '{') depth++
-    else if (ch === '}') {
-      depth--
-      if (depth === 0) return text.slice(start, i + 1)
+  const fencePatterns = [
+    ['json-fence', /```json\s*\n([\s\S]*?)```/gi],
+    ['any-fence', /```[a-z]*\s*\n([\s\S]*?)```/gi],
+  ] as const
+  for (const [strategy, pattern] of fencePatterns) {
+    for (const [, body] of text.matchAll(pattern)) {
+      if (body !== undefined) yield [strategy, body]
     }
   }
-  return null
+
+  for (const object of balancedObjects(text)) yield ['balanced-scan', object]
+}
+
+/** 按出现顺序产出完整的顶层对象，忽略字符串内的括号与转义字符。 */
+function* balancedObjects(text: string): Generator<string> {
+  let start = 0
+  let depth = 0
+  let inString = false
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inString) {
+      if (ch === '\\') i++
+      else if (ch === '"') inString = false
+    } else if (ch === '{') {
+      if (depth === 0) start = i
+      depth++
+    } else if (depth > 0 && ch === '"') {
+      inString = true
+    } else if (depth > 0 && ch === '}') {
+      depth--
+      if (depth === 0) yield text.slice(start, i + 1)
+    }
+  }
 }
 
 function tryParse(s: string): unknown {

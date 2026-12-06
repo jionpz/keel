@@ -27,6 +27,34 @@ describe('extractJson', () => {
     expect(r).toEqual({ ok: true, value: { a: '}{', b: 1 }, strategy: 'balanced-scan' })
   })
 
+  it('损坏的 json 围栏后取第一个有效 json 围栏，优先于更早的无标签围栏', () => {
+    const text = [
+      '```\n{"a":0}\n```',
+      '```json\n{"a":}\n```',
+      '```json\n{"a":1}\n```',
+      '```json\n{"a":2}\n```',
+    ].join('\n')
+    expect(extractJson(text)).toEqual({ ok: true, value: { a: 1 }, strategy: 'json-fence' })
+  })
+
+  it('跳过非 JSON 的 ts 围栏，取后续无标签围栏中的 null', () => {
+    const text = ['前言 {"a":0}', '```ts\nconst a = 1\n```', '```\nnull\n```'].join('\n')
+    expect(extractJson(text)).toEqual({ ok: true, value: null, strategy: 'any-fence' })
+  })
+
+  it('跳过裸示例后取第一个有效的顶层对象', () => {
+    const text = '示例 {not_json}，结果 {"a":3}，随后 {"a":4}'
+    expect(extractJson(text)).toEqual({ ok: true, value: { a: 3 }, strategy: 'balanced-scan' })
+  })
+
+  it('所有候选均无效时返回原有失败原因', () => {
+    const text = ['```json\n{"a":}\n```', '```ts\n{bad: {"a":1}}\n```', '{not_json}'].join('\n')
+    expect(extractJson(text)).toEqual({
+      ok: false,
+      reason: '未能从输出中提取 JSON（已尝试 ```json 围栏、任意围栏、平衡括号扫描）',
+    })
+  })
+
   it('完全无 JSON 时返回失败而非抛错', () => {
     const r = extractJson('我做完了，没有输出 JSON。')
     expect(r.ok).toBe(false)
