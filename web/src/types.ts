@@ -262,6 +262,7 @@ export interface CheckTargetRecord {
   readonly attempts: number
   readonly last_observed_at: string | null
   readonly last_error: string | null
+  readonly created_at: string
   readonly updated_at: string
 }
 
