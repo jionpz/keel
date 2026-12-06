@@ -83,6 +83,8 @@ const WORKFLOW_NODE_SELECT = `
          s.attempt AS stage_attempt, s.error AS stage_error,
          s.started_at AS stage_started_at, s.ended_at AS stage_ended_at,
          p.payload->>'observedAt' AS last_progress_at,
+         GREATEST(n.updated_at, t.updated_at, d.updated_at, le.occurred_at) AS status_updated_at,
+         le.type AS last_status_event,
          GREATEST(n.updated_at, t.updated_at, d.updated_at,
                   s.started_at, s.ended_at, p.occurred_at) AS activity_at
   FROM managed_workflow_node n
@@ -104,7 +106,14 @@ const WORKFLOW_NODE_SELECT = `
       AND payload->>'stageId' = s.id::text
     ORDER BY seq DESC
     LIMIT 1
-  ) p ON true`
+  ) p ON true
+  LEFT JOIN LATERAL (
+    SELECT type, occurred_at
+    FROM managed_ticket_event
+    WHERE task_id = t.id AND type <> 'ManagedTicketProgress'
+    ORDER BY seq DESC
+    LIMIT 1
+  ) le ON true`
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**

@@ -36,8 +36,15 @@ import {
   buildWorkflowFallbackViewModel,
   type WorkspaceDetailModel,
 } from './utils/detailViewModel.js'
+import {
+  buildRecentStatusUpdates,
+  loadStatusTrackerState,
+  persistStatusTrackerState,
+  reconcileRepoStatusTransitions,
+  type StatusTrackerState,
+} from './utils/statusTransitions.js'
 import { usePrefersReducedMotion } from './utils/uiHelpers.js'
-import { groupByRepo, recordNeedsHuman, workItems } from './utils/workItems.js'
+import { groupByRepo, groupWorkItems, recordNeedsHuman, workItems } from './utils/workItems.js'
 
 interface InitialHashState {
   mode: ViewMode
@@ -421,10 +428,40 @@ export function App() {
   }, [])
 
   const items = useMemo(() => workItems(workflows), [workflows])
+  const groups = useMemo(() => groupWorkItems(items, workflows), [items, workflows])
+  const parentWorkflowItemsById = useMemo(() => {
+    const map = new Map<string, WorkItem>()
+    for (const g of groups) {
+      if (g.parentItem) map.set(g.parentItem.id, g.parentItem)
+    }
+    return map
+  }, [groups])
   const projects = useMemo(
     () => groupByRepo(items, repos, workflows, meta),
     [items, repos, workflows, meta],
   )
+
+  const [statusTracker, setStatusTracker] = useState<StatusTrackerState>(() =>
+    loadStatusTrackerState(),
+  )
+
+  useEffect(() => {
+    if (!recordsComplete || projects.length === 0) return
+    setStatusTracker((prev) => {
+      let next = prev
+      let anyChanged = false
+      for (const proj of projects) {
+        if (proj.items.length === 0) continue
+        const res = reconcileRepoStatusTransitions(next, proj.repo, proj.items, meta)
+        if (res.changed) {
+          next = res.state
+          anyChanged = true
+        }
+      }
+      if (anyChanged) persistStatusTrackerState(next)
+      return anyChanged ? next : prev
+    })
+  }, [recordsComplete, projects, meta])
 
   const activeProject = useMemo(() => {
     if (projects.length === 0) return null
@@ -433,24 +470,37 @@ export function App() {
       if (found) return found
     }
     if (selectedItemId) {
-      const item = items.find((i) => i.id === selectedItemId)
+      const item =
+        items.find((i) => i.id === selectedItemId) ?? parentWorkflowItemsById.get(selectedItemId)
       if (item) {
         const byItem = projects.find((p) => p.repo === item.repo)
         if (byItem) return byItem
       }
     }
     return projects.find((p) => p.items.length > 0) ?? projects[0] ?? null
-  }, [projects, selectedRepo, selectedItemId, items])
+  }, [projects, selectedRepo, selectedItemId, items, parentWorkflowItemsById])
 
   const projectItems = useMemo(() => activeProject?.items ?? [], [activeProject])
+  const recentUpdates = useMemo(() => {
+    if (!activeProject) return []
+    return buildRecentStatusUpdates(
+      projectItems,
+      statusTracker.events[activeProject.repo] ?? [],
+      meta,
+    )
+  }, [activeProject, projectItems, statusTracker, meta])
 
   // 严格只从当前选中项目挑选工作项；空项目绝不回退到其他仓库；未完成全量加载时不把显式深链回退到其他项
   const activeItem = useMemo(() => {
     if (selectedItemId) {
       const foundInProj = projectItems.find((i) => i.id === selectedItemId)
       if (foundInProj) return foundInProj
+      const parentItem = parentWorkflowItemsById.get(selectedItemId)
+      if (parentItem && (!activeProject || parentItem.repo === activeProject.repo)) {
+        return parentItem
+      }
       if (!selectedRepo) {
-        const foundAnywhere = items.find((i) => i.id === selectedItemId)
+        const foundAnywhere = items.find((i) => i.id === selectedItemId) ?? parentItem
         if (foundAnywhere) return foundAnywhere
       }
       if (!recordsComplete) return null
@@ -459,7 +509,15 @@ export function App() {
       return projectItems.find(recordNeedsHuman) ?? projectItems[0] ?? null
     }
     return items.find(recordNeedsHuman) ?? items[0] ?? null
-  }, [selectedItemId, selectedRepo, activeProject, projectItems, items, recordsComplete])
+  }, [
+    selectedItemId,
+    selectedRepo,
+    activeProject,
+    projectItems,
+    items,
+    parentWorkflowItemsById,
+    recordsComplete,
+  ])
 
   const unresolvedDeepLink = Boolean(
     !recordsComplete && selectedItemId && activeItem?.id !== selectedItemId,
@@ -486,8 +544,11 @@ export function App() {
     for (const item of items) {
       map.set(workItemKey(item), item)
     }
+    for (const parent of parentWorkflowItemsById.values()) {
+      map.set(workItemKey(parent), parent)
+    }
     return map
-  }, [items])
+  }, [items, parentWorkflowItemsById])
   const activeItemRef = useRef<WorkItem | null>(activeItem)
   activeItemRef.current = activeItem
   const activeItemByKeyRef = useRef(activeItemByKey)
@@ -1119,6 +1180,8 @@ export function App() {
             <ProjectSidebar
               project={activeProject}
               items={projectItems}
+              workflows={workflows}
+              recentUpdates={recentUpdates}
               activeItemId={activeItem?.id ?? null}
               meta={meta}
               relations={detailModel?.relations ?? []}
@@ -1198,9 +1261,15 @@ export function App() {
             ) : (
               <>
                 <CenterTimeline
+                  itemId={matchedLoadedDetail.targetId}
                   model={detailModel}
                   focusRequest={focusRequest}
                   onFocusConsumed={handleFocusConsumed}
+                  onJumpToTaskId={handleJumpToTaskId}
+                  onActionSuccess={() => {
+                    void loadRecords(false)
+                    void loadActiveDetail(activeItem, false)
+                  }}
                 />
 
                 <hr

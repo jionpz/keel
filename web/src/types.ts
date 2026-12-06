@@ -73,6 +73,8 @@ export interface WorkflowNodeSummary {
   readonly stage_started_at?: string | null
   readonly stage_ended_at?: string | null
   readonly last_progress_at?: string | null
+  readonly status_updated_at?: string | null
+  readonly last_status_event?: string | null
   readonly activity_at?: string | null
   readonly updated_at?: string | null
   readonly base_commit?: string | null
@@ -121,9 +123,13 @@ export interface WorkItem {
   readonly repo_id?: string | null
   readonly repo_provider?: string | null
   readonly workflow_id?: string | null
+  readonly workflow_external_issue?: string | null
+  readonly workflow_title?: string | null
+  readonly workflow_status?: string | null
   readonly ticket_task_id?: string | null
   readonly node_key?: string | null
   readonly node_status?: string | null
+  readonly depends_on?: readonly string[]
   readonly completion_target?: string | null
   readonly ticket_id?: string | null
   readonly external_issue?: string | null
@@ -136,6 +142,8 @@ export interface WorkItem {
   readonly run_count?: number | null
   readonly total_cost_usd?: string | number | null
   readonly updated_at: string | null
+  readonly status_updated_at?: string | null
+  readonly last_status_event?: string | null
   readonly last_progress_at?: string | null
   readonly raw: WorkflowNodeSummary | WorkflowRecord
 }

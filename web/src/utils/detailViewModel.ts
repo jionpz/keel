@@ -24,6 +24,11 @@ import {
   type StatusTone,
   statusToneOf,
 } from './statusText.js'
+import {
+  buildTicketChatMessages,
+  buildWorkflowChatMessages,
+  type TeamChatMessage,
+} from './teamChat.js'
 import type { TimelineCheck, TimelineFact, TimelineTechnicalField } from './timelineFacts.js'
 import { enrichTimelineDetails, mergeAttemptStarts } from './timelineFacts.js'
 import { parseWorkflowRequest, workflowDisplayTitle } from './workflowRequest.js'
@@ -362,6 +367,7 @@ export interface WorkspaceDetailModel {
   readonly issueBodyMarkdown?: string | null
   readonly sourceUrl?: string | null
   readonly timeline: readonly TimelineEntry[]
+  readonly chatMessages: readonly TeamChatMessage[]
   readonly inspector: InspectorModel
   readonly relations: readonly RelationPill[]
   readonly prs: readonly AssociatedPrItem[]
@@ -1597,6 +1603,7 @@ export function buildTicketViewModel(
   }
 
   const costSummary = summarizeStagesCost(stages)
+  const chatMessages = buildTicketChatMessages(data, meta)
 
   return {
     kind: 'ticket',
@@ -1614,6 +1621,7 @@ export function buildTicketViewModel(
     issueBodyMarkdown,
     sourceUrl,
     timeline: groupedTimeline,
+    chatMessages,
     relations,
     prs,
     diffPatches,
@@ -1848,6 +1856,7 @@ export function buildWorkflowFallbackViewModel(
     issueBodyMarkdown: null,
     sourceUrl: parsed.sourceUrl,
     timeline,
+    chatMessages: buildWorkflowChatMessages(data, meta),
     relations: [],
     prs: [],
     diffPatches: [],
