@@ -304,6 +304,18 @@ describe('buildClaudeArgv', () => {
   it('argv 不含 --cwd（工作目录靠 spawn cwd）', () => {
     expect(buildClaudeArgv(spec())).not.toContain('--cwd')
   })
+
+  it('缺省不传 --effort 与 --strict-mcp-config，显式开启才进入 argv', () => {
+    const plain = buildClaudeArgv(spec())
+    expect(plain).not.toContain('--effort')
+    expect(plain).not.toContain('--strict-mcp-config')
+
+    const withEffort = buildClaudeArgv(spec(), { effort: 'high', strictMcpConfig: true })
+    expect(withEffort[withEffort.indexOf('--effort') + 1]).toBe('high')
+    expect(withEffort).toContain('--strict-mcp-config')
+
+    expect(() => buildClaudeArgv(spec(), { effort: '   ' })).toThrow(/effort/)
+  })
 })
 
 describe('工具清单 toolInventory 与授权边界（2026-11-10 claude 2.1.314 实测）', () => {
@@ -595,6 +607,30 @@ describe('契约拒绝 —— 不得降级执行', () => {
     if (r.ok) return
     expect(r.error.kind).toBe('CAPABILITY_UNSUPPORTED')
     expect(r.error.retryable).toBe(false)
+  })
+
+  it('thinking 通过 --effort 传入且 spec.thinking 覆盖 opts.thinking；非法值在 startRun 前拒绝', async () => {
+    const { spawnFn, calls } = recordingSpawn()
+    const fromOpts = new ClaudeCodeAdapter({ spawnFn, thinking: 'high', strictMcpConfig: true })
+    const r1 = await fromOpts.startRun(spec({ idempotency_key: 'effort-1' }))
+    expect(r1.ok).toBe(true)
+    if (r1.ok) await fromOpts.awaitResult(r1.value)
+    expect(calls[0]?.[calls[0].indexOf('--effort') + 1]).toBe('high')
+    expect(calls[0]).toContain('--strict-mcp-config')
+
+    const r2 = await fromOpts.startRun(spec({ idempotency_key: 'effort-2', thinking: 'max' }))
+    expect(r2.ok).toBe(true)
+    if (r2.ok) await fromOpts.awaitResult(r2.value)
+    expect(calls[1]?.[calls[1].indexOf('--effort') + 1]).toBe('max')
+
+    for (const bad of ['   ', 'turbo']) {
+      const rejected = await fromOpts.startRun(
+        spec({ idempotency_key: `effort-bad-${bad}`, thinking: bad }),
+      )
+      expect(rejected.ok).toBe(false)
+      if (!rejected.ok) expect(rejected.error.kind).toBe('CAPABILITY_UNSUPPORTED')
+    }
+    expect(calls.length).toBe(2)
   })
 
   it('相同 idempotency_key 不启动第二个进程', async () => {

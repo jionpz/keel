@@ -15,7 +15,13 @@
       },
       "claude": {
         "stages": {
-          "develop": { "model": "<model-id>" }
+          "develop": {
+            "model": "<model-id>",
+            "thinking": "high",
+            "fallback_models": [
+              { "model": "<fallback-model-id>", "thinking": "max" }
+            ]
+          }
         }
       },
       "pi": {

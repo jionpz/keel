@@ -18,6 +18,7 @@ import {
   findManagedIssueWorkflowStatus,
   findManagedRedriveCandidate,
   loadIngestedManagedWorkflows,
+  MANAGED_REDRIVE_CANCEL_MARKER,
   managedIngressPreflight,
   runManagedIssue,
 } from './managed-ingress.js'
@@ -661,6 +662,110 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
         ),
       )
       expect(oldActiveClaims.rowCount).toBe(0)
+    })
+
+    it('重驱动取消后建单中断遗留的 CANCELLED 工作流可由下轮自动续传完成，普通人工 CANCELLED 仍跳过', async () => {
+      const f = await seedFixture()
+      await runManagedIssue(issueInput(f), { getIssue: async () => ok(openIssue()) })
+      const [firstWf] = (
+        await asRole('keel_control', (c) =>
+          c.query<{ id: string }>('SELECT id FROM managed_workflow WHERE repo_id=$1', [f.repoId]),
+        )
+      ).rows
+      const firstId = firstWf?.id ?? ''
+      const fakeTarget: ManagedCheckTargetRecord = {
+        id: randomUUID(),
+        action_intent_id: randomUUID(),
+        permit_id: randomUUID(),
+        task_id: randomUUID(),
+        project_id: f.repoId,
+        repo_id: f.repoId,
+        remote_url: f.row.remote_url,
+        pr_number: 5,
+        pr_url: 'https://github.com/acme/demo/pull/5',
+        head_branch: 'ai/wf-5',
+        base_branch: 'main',
+        head_sha: 'a'.repeat(40),
+      } as never
+      const closedUnmergedGateway: PullRequestStateGateway = {
+        getPullRequest: async () =>
+          ok({
+            number: 5,
+            url: 'https://github.com/acme/demo/pull/5',
+            state: 'closed',
+            merged: false,
+            mergedAt: null,
+            mergeSha: null,
+            closedAt: '2026-12-03T13:00:00Z',
+            headSha: 'a'.repeat(40),
+            headBranch: 'ai/wf-5',
+            baseBranch: 'main',
+          }),
+      }
+
+      // 1) 普通人工 CANCELLED 不得触发重驱动
+      await cancelManagedWorkflow(firstId, 0, '人工取消不再执行', '2026-12-06T00:00:00Z')
+      const manualSkip = await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+        gateway: closedUnmergedGateway,
+        listBoundTargets: async () => [fakeTarget],
+      })
+      expect(manualSkip).toBeUndefined()
+
+      // 2) 重驱动标志导致的 CANCELLED（例如建单前 git fetch 瞬断或崩溃）必须可被续传
+      const base = issueInput(f)
+      await runManagedIssue(
+        {
+          ...base,
+          issueUrl: 'https://github.com/acme/demo/issues/8',
+          managed: {
+            ...base.managed,
+            externalRef: 'acme/demo#8',
+            issueNumber: 8,
+          },
+        },
+        { getIssue: async () => ok({ ...openIssue(), number: 8 }) },
+      )
+      const [secondWf] = (
+        await asRole('keel_control', (c) =>
+          c.query<{ id: string }>(
+            "SELECT id FROM managed_workflow WHERE repo_id=$1 AND external_issue='acme/demo#8'",
+            [f.repoId],
+          ),
+        )
+      ).rows
+      const secondId = secondWf?.id ?? ''
+      await cancelManagedWorkflow(
+        secondId,
+        0,
+        `PR #5 ${MANAGED_REDRIVE_CANCEL_MARKER}`,
+        '2026-12-06T00:00:00Z',
+      )
+      const resumedCandidate = await findManagedRedriveCandidate(f.repoId, 'acme/demo#8', {
+        gateway: closedUnmergedGateway,
+        listBoundTargets: async () => [fakeTarget],
+      })
+      expect(resumedCandidate).toMatchObject({
+        previousWorkflowId: secondId,
+        previousStatus: 'CANCELLED',
+        prNumber: 5,
+      })
+      if (resumedCandidate === undefined) return
+
+      const created = await runManagedIssue(
+        {
+          ...base,
+          issueUrl: 'https://github.com/acme/demo/issues/8',
+          managed: {
+            ...base.managed,
+            externalRef: 'acme/demo#8',
+            issueNumber: 8,
+            redrive: resumedCandidate,
+          },
+        },
+        { getIssue: async () => ok({ ...openIssue(), number: 8 }) },
+      )
+      expect(created).toEqual(ok({ created: true }))
+      expect(await findManagedIssueWorkflowStatus(f.repoId, 'acme/demo#8')).toBe('ROUTING')
     })
   })
 })

@@ -1911,4 +1911,56 @@ describe('managed baseline mirror', () => {
       rmSync(seedClone, { recursive: true, force: true })
     }
   })
+
+  it('远端 fetch / push 传出 timeoutMs 与 nonInteractive 标记且保持无 token 时 env 兼容', async () => {
+    const bareOrigin = mkdtempSync(join(tmpdir(), 'keel-git-remote-opts-'))
+    const seedClone = mkdtempSync(join(tmpdir(), 'keel-git-remote-opts-seed-'))
+    try {
+      execFileSync('git', ['init', '-q', '--bare', bareOrigin])
+      execFileSync('git', ['clone', '-q', bareOrigin, seedClone])
+      execFileSync('git', ['-C', seedClone, 'config', 'user.email', 'test@example.com'])
+      execFileSync('git', ['-C', seedClone, 'config', 'user.name', 'Test'])
+      writeFileSync(join(seedClone, 'README.md'), 'hi\n')
+      execFileSync('git', ['-C', seedClone, 'add', '.'])
+      execFileSync('git', ['-C', seedClone, 'commit', '-q', '-m', 'init'])
+      execFileSync('git', ['-C', seedClone, 'push', '-q', 'origin', 'HEAD:main'])
+
+      mkdirSync(join(root, 'repos'), { recursive: true })
+      const repoId = randomUUID()
+      const bare = join(root, 'repos', `${repoId}.git`)
+      execFileSync('git', ['clone', '-q', '--bare', `file://${bareOrigin}`, bare])
+
+      const calls: {
+        readonly args: readonly string[]
+        readonly opts?: { env?: NodeJS.ProcessEnv; timeoutMs?: number; nonInteractive?: boolean }
+      }[] = []
+      const sha = 'e'.repeat(40)
+      const g = new GitWorkspace({
+        root,
+        remoteTimeoutMs: 45_000,
+        tokenResolver: async () => undefined,
+        exec: async (_file, args, opts) => {
+          calls.push({ args: [...args], ...(opts === undefined ? {} : { opts }) })
+          if (args.includes('--is-bare-repository')) return { stdout: 'true\n', stderr: '' }
+          if (args.includes('fetch')) return { stdout: '', stderr: '' }
+          if (args.includes('rev-parse')) return { stdout: `${sha}\n`, stderr: '' }
+          throw new Error(`unexpected git call: ${args.join(' ')}`)
+        },
+      })
+
+      const res = await g.prepareProject(
+        { mode: 'managed', repoId },
+        'https://github.com/acme/widget.git',
+        'main',
+      )
+      expect(res.ok).toBe(true)
+      const fetchCall = calls.find((c) => c.args.includes('fetch'))
+      expect(fetchCall?.opts).toEqual({ timeoutMs: 45_000, nonInteractive: true })
+      const revParseCall = calls.find((c) => c.args.includes('rev-parse'))
+      expect(revParseCall?.opts).toBeUndefined()
+    } finally {
+      rmSync(bareOrigin, { recursive: true, force: true })
+      rmSync(seedClone, { recursive: true, force: true })
+    }
+  })
 })

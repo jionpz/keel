@@ -3376,4 +3376,77 @@ describe('managed ingress remote mirror baseline', () => {
     expect(proj.value.workflow.status).toBe('DONE')
     expect(proj.value.nodes[0]?.status).toBe('ARCHIVED')
   })
+
+  it('ROUTING 阶段连续 HARNESS_UNAVAILABLE 走指数退避且不烧 attempts，第 4 次转 PAUSED，workflow-retry 后重置计数', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'pr_ready',
+      externalIssue: 'acme/widget#405',
+    })
+    await cancelManagedWorkflow(seeded.workflowId, 1, 'setup', new Date().toISOString())
+    const created = await createManagedWorkflow(
+      seeded.repoId,
+      join(dirname(seeded.repo), 'route-package.json'),
+      'routing backoff test',
+      { scopePaths: ['src'], worktreeRoot: join(seeded.worktreeRoot, 'routing-backoff') },
+    )
+    if (!created.ok) throw new Error(created.error.detail)
+    const wfId = created.value
+
+    let shouldFail = true
+    const planWorker: ManagedWorkflowWorker = {
+      ...happyWorker(),
+      plan: async () => {
+        if (shouldFail) {
+          return {
+            ok: false,
+            error: makeError('HARNESS_UNAVAILABLE', 'upstream 429 quota exceeded'),
+            usage: ZERO_USAGE,
+          }
+        }
+        return { ok: true, value: { output: fixtureRoutePlan('S', 1), usage: ZERO_USAGE } }
+      },
+    }
+
+    // 第 1-3 次 HARNESS_UNAVAILABLE：保持 ROUTING 并写入退避窗，attempts 回滚不递增
+    expect(await tickManagedWorkflow(planWorker, wfId)).toMatchObject({
+      ok: true,
+      value: { workflowId: wfId, status: 'ROUTING', action: 'plan_backoff' },
+    })
+    // 无定向 worker 轮询在退避窗内跳过该 ROUTING workflow
+    expect(await claimManagedWorkflow(new Date().toISOString())).toBeNull()
+
+    expect(await tickManagedWorkflow(planWorker, wfId)).toMatchObject({
+      ok: true,
+      value: { workflowId: wfId, status: 'ROUTING', action: 'plan_backoff' },
+    })
+    expect(await tickManagedWorkflow(planWorker, wfId)).toMatchObject({
+      ok: true,
+      value: { workflowId: wfId, status: 'ROUTING', action: 'plan_backoff' },
+    })
+
+    // 第 4 次耗尽 30s/120s/300s 退避后转为 PAUSED，attempts 保持为 0（未被 429 烧光）
+    expect(await tickManagedWorkflow(planWorker, wfId)).toMatchObject({
+      ok: true,
+      value: { workflowId: wfId, status: 'PAUSED', action: 'plan_failed' },
+    })
+    const pausedProj = await getManagedWorkflowProjection(wfId)
+    expect(pausedProj.ok && pausedProj.value.workflow.attempts).toBe(0)
+
+    // workflow-retry 重置为 ROUTING 且清零连续退避计数
+    expect(await retryManagedWorkflow(wfId)).toMatchObject({
+      ok: true,
+      value: { workflowId: wfId, status: 'ROUTING' },
+    })
+    expect(await tickManagedWorkflow(planWorker, wfId)).toMatchObject({
+      ok: true,
+      value: { workflowId: wfId, status: 'ROUTING', action: 'plan_backoff' },
+    })
+
+    // 模型恢复后（含明确指定 workflowId 立即重试）完成规划进入 READY
+    shouldFail = false
+    expect(await tickManagedWorkflow(planWorker, wfId)).toMatchObject({
+      ok: true,
+      value: { workflowId: wfId, status: 'READY', action: 'planned' },
+    })
+  })
 })

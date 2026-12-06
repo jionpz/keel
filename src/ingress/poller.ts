@@ -76,7 +76,7 @@ export interface ManagedIngressConfig {
 /** 绑定 PR 未合并关闭时可触发新 workflow 的重驱动候选 */
 export interface ManagedRedriveCandidate {
   readonly previousWorkflowId: string
-  readonly previousStatus: 'PAUSED' | 'DONE'
+  readonly previousStatus: 'PAUSED' | 'DONE' | 'CANCELLED'
   readonly prNumber: number
   readonly prUrl: string
 }
@@ -299,7 +299,9 @@ export async function scanOnce(
       const existingStatus = await deps.managed.workflowStatus(repo.id, externalRef)
       if (existingStatus !== undefined) {
         if (
-          (existingStatus === 'PAUSED' || existingStatus === 'DONE') &&
+          (existingStatus === 'PAUSED' ||
+            existingStatus === 'DONE' ||
+            existingStatus === 'CANCELLED') &&
           deps.managed.redriveCandidate !== undefined
         ) {
           managedRedrive = await deps.managed.redriveCandidate(repo.id, externalRef)
