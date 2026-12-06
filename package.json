@@ -1,6 +1,6 @@
 {
   "name": "keel",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "private": true,
   "type": "module",
   "description": "AI Engineering Runtime — 让 AI、人工、多 Agent、多模型、多 Harness 在同一套软件研发流程中长期协作的运行层",
