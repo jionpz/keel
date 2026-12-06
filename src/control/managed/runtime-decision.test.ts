@@ -167,7 +167,7 @@ describe('managed decision runtime', () => {
       tianwenRole = input.context.sections.find((s) => s.id === 'role')?.content ?? ''
       return { ok: true as const, value: { value: proposal(), usage: ZERO_USAGE } }
     }, taskId)
-    expect(tianwenRole).toContain('rationale 首段必须用 1–2 句简明中文人话直接告诉人工操作者')
+    expect(tianwenRole).toContain('必须填写 operator_summary：用 1–3 句简明中文人话')
     expect((await getManagedTask(taskId))?.status).toBe('WAITING_HUMAN')
     const question = (await listManagedQuestions(taskId))[0]
     if (question === undefined) throw new Error('missing question')

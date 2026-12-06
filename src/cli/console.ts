@@ -1551,7 +1551,8 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
             t.pr_rework_count,
             t.pending_decision_id, t.pending_decision_revision,
             t.last_error, t.handoff, t.created_at, t.updated_at,
-            r.remote_url AS repo, r.provider AS repo_provider, r.default_branch
+            r.remote_url AS repo, r.provider AS repo_provider, r.default_branch,
+            r.default_scope_paths AS repo_default_scope_paths
      FROM managed_ticket_task t
      JOIN repo r ON r.id = t.repo_id
      WHERE t.id = $1`,
@@ -1564,6 +1565,7 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
     await Promise.all([
       query(
         `SELECT n.*, w.id AS workflow_id, w.status AS workflow_status, w.request AS workflow_request,
+                w.scope_paths AS workflow_scope_paths,
                 w.current_graph_version, w.completion_target AS workflow_completion_target,
                 w.external_issue AS workflow_external_issue, w.baseline_commit AS workflow_baseline_commit
          FROM managed_workflow_node n

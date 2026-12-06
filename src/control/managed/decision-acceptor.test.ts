@@ -7,6 +7,7 @@ import type {
 } from '../../generated/managed.js'
 import { acceptDecision, type DecisionAcceptanceInput } from './decision-acceptor.js'
 import { decisionRequestDigest, validateTianwenProposal } from './decision-protocol.js'
+import { validateTianwenDecision } from './protocol.js'
 
 const NOW = '2026-11-11T00:00:00.000Z'
 const PAST = '2026-11-01T00:00:00.000Z'
@@ -846,6 +847,71 @@ describe('确定性决策接纳器', () => {
           policy: budgeted,
           budget_usage: { tokens: 200, cost_usd: 0.2 },
           available_evidence: [],
+        }),
+      ),
+    ).toMatchObject({ ok: true, value: { disposition: 'owner_required' } })
+  })
+
+  it('校验 TianwenDecision / TianwenProposal 的可选 operator_summary 并拒绝自动代批 scope 扩圈', () => {
+    const req = request({
+      kind: 'design',
+      decision_key: 'ticket.execute.scope_expansion',
+      action_category: 'workflow_scope_expansion',
+      constraints: ['scope_expansion:expandable'],
+      options: [
+        { id: 'option-1', text: '批准将当前节点 scope_paths 扩展至 [src/app.ts] 并继续执行' },
+        { id: 'option-2', text: '停止并等待人工处理' },
+      ],
+    })
+    const validDecision = {
+      recommendation: 'answer',
+      answer_option_id: 'option-1',
+      operator_summary:
+        '任务需要修改 src/app.ts，但当前权限仅允许修改 docs/；请决定是否扩大修改范围。',
+      rationale: '详细审计：workflow 允许 [docs, src]，节点仅绑定 [docs]。',
+      basis_refs: [],
+      assumptions: [],
+      alternatives: [],
+      unresolved_conflicts: [],
+      missing_authority: [],
+    }
+    expect(validateTianwenDecision(validDecision).ok).toBe(true)
+    expect(validateTianwenDecision({ ...validDecision, operator_summary: '' }).ok).toBe(false)
+    expect(
+      validateTianwenDecision({ ...validDecision, operator_summary: 'x'.repeat(401) }).ok,
+    ).toBe(false)
+
+    const p = proposal(req, {
+      operator_summary: validDecision.operator_summary,
+      basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
+    })
+    expect(validateTianwenProposal(p).ok).toBe(true)
+    const { operator_summary: _omitted, ...legacyProposal } = p
+    expect(validateTianwenProposal(legacyProposal).ok).toBe(true)
+
+    const baseRule = policy().rules[0]
+    if (!baseRule) throw new Error('missing base rule')
+    const matchingPolicy = policy({
+      rules: [
+        {
+          ...baseRule,
+          id: 'allow-scope-delegate',
+          mode: 'delegated',
+          decision_kinds: ['design'],
+          actions: ['workflow_scope_expansion'],
+          environments: ['local'],
+          reversibility: 'reversible',
+          resource_selectors: ['*'],
+          default_option_id: 'option-1',
+        },
+      ],
+    })
+    expect(
+      acceptDecision(
+        input({
+          request: req,
+          proposal: p,
+          policy: matchingPolicy,
         }),
       ),
     ).toMatchObject({ ok: true, value: { disposition: 'owner_required' } })

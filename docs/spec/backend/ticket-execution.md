@@ -219,6 +219,7 @@ HEAD 和分支与输入相同，自报的 `worktree_head` 也须一致。失败�
 
 被 workflow 节点绑定的 ticket 还会在 execute 后检查 `baseline..HEAD` 的实际改动文件：
 每个路径必须落在节点 `scope_paths` 内，否则阶段失败为 `SCOPE_VIOLATION`。
+当阶段发起 `scope_paths` 扩圈类决策请求时：控制面先在外层 `workflow.scope_paths` 内核验目标相对路径；若可扩圈，生成绑定具体路径的批准选项，在 `answerManagedTicketDecision` / `overrideManagedTicketDecision` 同一事务内调用 `expandManagedTicketScopeInTx` 落盘 `ManagedTicketScopeExpanded` / `ManagedWorkflowNodeScopeExpanded` 事件后再恢复派发；若超出外层 `workflow.scope_paths` 或缺少可校验相对路径，禁止提供直接扩圈选项，转为引导调整仓库/工作流范围后重派（校验失败时原子回滚，不置回 `READY`）。
 
 检查分工由固定阶段指令给出，只取决于阶段名，与仓库无关：
 

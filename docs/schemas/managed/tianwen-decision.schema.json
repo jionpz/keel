@@ -15,6 +15,7 @@
   "properties": {
     "recommendation": {"enum": ["answer", "approve", "reject", "defer"]},
     "answer_option_id": {"type": "string", "minLength": 1, "maxLength": 100},
+    "operator_summary": {"type": "string", "minLength": 1, "maxLength": 400},
     "rationale": {"type": "string", "minLength": 1, "maxLength": 16000},
     "basis_refs": {
       "type": "array",

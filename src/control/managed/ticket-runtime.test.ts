@@ -659,7 +659,7 @@ describe('managed ticket runtime', () => {
       taskId,
     )
     await started
-    expect(tianwenRole).toContain('rationale 首段必须用 1–2 句简明中文人话直接告诉人工操作者')
+    expect(tianwenRole).toContain('必须填写 operator_summary：用 1–3 句简明中文人话')
     try {
       const pending = await getManagedTicket(taskId)
       if (!pending.ok) throw new Error(pending.error.detail)
@@ -5477,5 +5477,297 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     expect(resumed).toMatchObject({ ok: true, value: { status: 'READY' } })
     const task = await getManagedTicket(taskId)
     expect(task.ok && task.value.rework_count).toBe(2)
+  })
+
+  it('控制台扩圈决策批准后真实更新节点 scope_paths 并可完成后续阶段（#327）', async () => {
+    const { repoId, root, taskId } = await seed({
+      files: { 'docs/guide.md': '# guide\n', 'src/app.ts': 'export const v = 1\n' },
+    })
+    await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#327-ok', ['docs'], undefined, [
+      'docs',
+      'src',
+    ])
+
+    let executeCalls = 0
+    let sawExpandedInContext = false
+    const scopeWorker: ManagedTicketWorker = {
+      ...happyWorker(root),
+      run: async (input) => {
+        if (input.stage !== 'execute') return happyWorker(root).run(input)
+        executeCalls += 1
+        if (executeCalls === 1) {
+          return {
+            ok: true,
+            usage: ZERO_USAGE,
+            value: {
+              output: {
+                schema_version: '1.0',
+                stage: 'execute',
+                status: 'blocked',
+                summary: '实现需要改动 src/app.ts，但当前节点 scope_paths 仅含 docs',
+                decision: {
+                  decision_key: 'ticket.execute.scope_expansion',
+                  kind: 'design',
+                  question: '任务需要修改 src/app.ts，是否批准将节点范围扩展到 src/app.ts？',
+                  options: [
+                    '批准扩展节点 scope_paths 至 src/app.ts 并重新派发 execute',
+                    '仅修改 docs/guide.md 继续完成',
+                  ],
+                  action_category: 'workflow_scope_expansion',
+                  impact: {
+                    environment: 'local',
+                    reversibility: 'reversible',
+                    affected_resources: ['src/app.ts'],
+                  },
+                },
+              },
+              usage: ZERO_USAGE,
+            },
+          }
+        }
+        const facts = JSON.parse(
+          input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+        ) as { workflow_node?: { scope_paths?: string[] } }
+        sawExpandedInContext = facts.workflow_node?.scope_paths?.includes('src/app.ts') === true
+        const commit = await commitFile(root, 'src/app.ts', 'export const v = 2\n')
+        return {
+          ok: true,
+          value: {
+            output: success('execute', { commit, worktree_head: commit }),
+            usage: ZERO_USAGE,
+          },
+          usage: ZERO_USAGE,
+        }
+      },
+      decide: async (_req) => ({
+        ok: true,
+        usage: ZERO_USAGE,
+        value: {
+          output: {
+            recommendation: 'defer',
+            operator_summary:
+              '任务需要修改 src/app.ts，当前仅放行 docs；请确认是否扩大节点范围后继续。',
+            rationale: 'workflow 允许 [docs, src]，当前节点为 [docs]，需要人工确认扩圈。',
+            basis_refs: [],
+            assumptions: [],
+            alternatives: ['仅改 docs'],
+            unresolved_conflicts: [],
+            missing_authority: ['需管理员批准节点 scope_paths 扩圈'],
+          },
+          usage: ZERO_USAGE,
+        },
+      }),
+    }
+
+    expect(await tickManagedTicket(scopeWorker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_HUMAN', stage: 'execute' },
+    })
+    const pendingTask = await getManagedTicket(taskId)
+    expect(pendingTask.ok).toBe(true)
+    const reqId = pendingTask.ok ? pendingTask.value.pending_decision_id : null
+    const reqRev = pendingTask.ok ? pendingTask.value.pending_decision_revision : null
+    if (!reqId || !reqRev) throw new Error('missing pending decision')
+
+    // tickManagedTicket 已内置调用 scopeWorker.decide：验证天问产出 operator_summary 已持久化
+    const proposalRow = await asRole('keel_control', (c) =>
+      c.query<{ payload: { operator_summary?: string } }>(
+        'SELECT payload FROM managed_tianwen_proposal WHERE request_id=$1 AND request_revision=$2',
+        [reqId, reqRev],
+      ),
+    )
+    expect(proposalRow.rows[0]?.payload.operator_summary).toContain('任务需要修改 src/app.ts')
+
+    // 验证归一化后的选项并批准 option-1 扩圈
+    const reqRow = await asRole('keel_control', (c) =>
+      c.query<{ options: Array<{ id: string; text: string }>; constraints: string[] }>(
+        'SELECT options, constraints FROM managed_decision_request WHERE id=$1 AND revision=$2',
+        [reqId, reqRev],
+      ),
+    )
+    expect(reqRow.rows[0]?.constraints).toContain('scope_expansion:expandable')
+    expect(reqRow.rows[0]?.options[0]?.text).toContain('src/app.ts')
+
+    const answered = await answerManagedTicketDecision(
+      reqId,
+      reqRev,
+      'option-1',
+      new Date().toISOString(),
+    )
+    expect(answered).toMatchObject({
+      ok: true,
+      value: {
+        taskStatus: 'READY',
+        expandedScopePaths: ['docs', 'src/app.ts'],
+      },
+    })
+
+    // 恢复执行并一路跑通 verify → review → land
+    expect(await tickManagedTicket(scopeWorker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(sawExpandedInContext).toBe(true)
+    expect(await tickManagedTicket(scopeWorker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'verify' },
+    })
+    expect(await tickManagedTicket(scopeWorker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'review' },
+    })
+    expect(await tickManagedTicket(scopeWorker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_GATEWAY', stage: 'land' },
+    })
+  })
+
+  it('外层 workflow.scope_paths 不允许扩圈时禁止提供直接扩圈选项并拒绝无效强行扩圈（#327）', async () => {
+    const { repoId, root, taskId } = await seed({
+      files: { 'docs/guide.md': '# guide\n', 'src/app.ts': 'export const v = 1\n' },
+    })
+    await bindWorkflowIssue(repoId, taskId, 'jionpz/keel#327-blocked', ['docs'], undefined, [
+      'docs',
+    ])
+
+    const blockedScopeWorker: ManagedTicketWorker = {
+      ...happyWorker(root),
+      run: async () => ({
+        ok: true,
+        usage: ZERO_USAGE,
+        value: {
+          output: {
+            schema_version: '1.0',
+            stage: 'execute',
+            status: 'blocked',
+            summary: '需要修改 src/app.ts，但外层 workflow 仅限 docs',
+            decision: {
+              decision_key: 'ticket.execute.scope_expansion',
+              kind: 'design',
+              question: '需要修改 src/app.ts，是否批准扩圈？',
+              options: ['批准扩展 scope_paths 到 src/app.ts 并继续', '停止并等待人工处理'],
+              action_category: 'workflow_scope_expansion',
+              impact: {
+                environment: 'local',
+                reversibility: 'reversible',
+                affected_resources: ['src/app.ts'],
+              },
+            },
+          },
+          usage: ZERO_USAGE,
+        },
+      }),
+    }
+
+    expect(await tickManagedTicket(blockedScopeWorker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'WAITING_HUMAN', stage: 'execute' },
+    })
+    const pendingTask = await getManagedTicket(taskId)
+    const reqId = pendingTask.ok ? pendingTask.value.pending_decision_id : null
+    const reqRev = pendingTask.ok ? pendingTask.value.pending_decision_revision : null
+    if (!reqId || !reqRev) throw new Error('missing pending decision')
+
+    const reqRow = await asRole('keel_control', (c) =>
+      c.query<{
+        question: string
+        options: Array<{ id: string; text: string }>
+        constraints: string[]
+      }>(
+        'SELECT question, options, constraints FROM managed_decision_request WHERE id=$1 AND revision=$2',
+        [reqId, reqRev],
+      ),
+    )
+    expect(reqRow.rows[0]?.constraints).toContain('scope_expansion:blocked_by_workflow')
+    expect(reqRow.rows[0]?.question).toContain('超出外层 workflow.scope_paths')
+    expect(reqRow.rows[0]?.options.some((o) => o.text.includes('批准扩展'))).toBe(false)
+    expect(reqRow.rows[0]?.options[0]?.text).toContain('停止当前工单')
+
+    // 若人工选择「停止当前工单」，任务安全转为 CANCELLED 且不产生扩圈事件
+    const cancelled = await answerManagedTicketDecision(
+      reqId,
+      reqRev,
+      'option-1',
+      new Date().toISOString(),
+    )
+    expect(cancelled).toMatchObject({ ok: true, value: { taskStatus: 'CANCELLED' } })
+
+    // 纵深防御：若历史决策行残留了直接扩圈选项且目标路径超出外层 workflow.scope_paths，提交答复直接拒绝并回滚，不置回 READY
+    const legacy = await seed({ files: { 'docs/a.md': '# a\n' } })
+    await bindWorkflowIssue(
+      legacy.repoId,
+      legacy.taskId,
+      'jionpz/keel#327-legacy',
+      ['docs'],
+      undefined,
+      ['docs'],
+    )
+    const legacyReqId = randomUUID()
+    const legacyOpts = [
+      { id: 'option-1', text: '批准扩展节点 scope_paths 至 src/ 并重新派发 execute' },
+      { id: 'option-2', text: '停止并等待人工处理' },
+    ]
+    const legacyDigest = sha256CanonicalJson({
+      project_id: legacy.repoId,
+      repo_id: legacy.repoId,
+      managed_task_id: null,
+      managed_question_id: null,
+      task_id: null,
+      node_id: null,
+      attempt_id: null,
+      decision_key: 'ticket.execute.scope_expansion',
+      kind: 'design',
+      question: '需要扩圈到 src/app.ts',
+      options: legacyOpts,
+      suggested_option_id: null,
+      constraints: [],
+      missing_information: [],
+      impact: {
+        environment: 'local',
+        reversibility: 'reversible',
+        affected_resources: ['src/app.ts'],
+      },
+      action_category: 'workflow_scope_expansion',
+      workflow_digest: null,
+      observed_memory_epoch: null,
+      expires_at: null,
+    })
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `INSERT INTO managed_decision_request(
+          id, revision, idempotency_key, project_id, repo_id, managed_ticket_task_id,
+          decision_key, kind, question, options, constraints, missing_information,
+          impact, action_category, input_digest, status
+        ) VALUES($1,1,$2,$3,$3,$4,'ticket.execute.scope_expansion','design','需要扩圈到 src/app.ts',$5::jsonb,'[]'::jsonb,'[]'::jsonb,$6::jsonb,'workflow_scope_expansion',$7,'WAITING_HUMAN')`,
+        [
+          legacyReqId,
+          `legacy-scope:${legacy.taskId}`,
+          legacy.repoId,
+          legacy.taskId,
+          JSON.stringify(legacyOpts),
+          JSON.stringify({
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['src/app.ts'],
+          }),
+          legacyDigest,
+        ],
+      )
+      await c.query(
+        `UPDATE managed_ticket_task SET status='WAITING_HUMAN', pending_decision_id=$2, pending_decision_revision=1 WHERE id=$1`,
+        [legacy.taskId, legacyReqId],
+      )
+    })
+
+    const rejected = await answerManagedTicketDecision(
+      legacyReqId,
+      1,
+      'option-1',
+      new Date().toISOString(),
+    )
+    expect(rejected.ok).toBe(false)
+    if (!rejected.ok) expect(rejected.error.kind).toBe('STAGE_GATE_FAILED')
+    const afterRejectedTask = await getManagedTicket(legacy.taskId)
+    expect(afterRejectedTask.ok && afterRejectedTask.value.status).toBe('WAITING_HUMAN')
   })
 })

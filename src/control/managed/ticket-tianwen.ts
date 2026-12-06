@@ -95,8 +95,10 @@ function tianwenInstruction(): string {
     '若建议继续（recommendation="answer"），必须在 basis_refs 中引用该策略的 id 与 version、保持 missing_authority 为空，' +
     '并在无默认选项时填写可验证的 validation_plan 与可逆 rollback_plan；' +
     '没有可验证依据时把缺口写入 missing_authority，交由真实人工答复。' +
-    'rationale 首段必须用 1–2 句简明中文人话直接告诉人工操作者：卡在哪里、为什么需要人工拍板、建议选哪项或下一步怎么做；' +
-    '首段禁止堆砌内部表名、枚举值或字段名，如需补充审计依据请空一行写在第二段。' +
+    '必须填写 operator_summary：用 1–3 句简明中文人话（不超过 200 字）直接告诉人工操作者' +
+    '卡点原因、为何需要人工拍板以及建议选哪项或下一步怎么做；' +
+    'operator_summary 禁止堆砌内部表名、状态枚举值或协议字段名（如 workflow_scope_expansion、MUST_STOP、delegation_policies、missing_authority）。' +
+    '将完整审计依据、规则引用与事实对照写入 rationale；若 rationale 同时给操作者阅读，首段同样保持简明中文结论，详细依据空一行写在第二段。' +
     '不能操作文件或直接询问用户。只输出一个符合给定 JSON Schema 的 TianwenDecision 对象。'
   )
 }
@@ -209,6 +211,9 @@ function proposalFrom(request: DecisionRequest, decision: TianwenDecision): Tian
     ...(decision.answer_option_id === undefined
       ? {}
       : { answer_option_id: decision.answer_option_id }),
+    ...(decision.operator_summary === undefined
+      ? {}
+      : { operator_summary: decision.operator_summary }),
     rationale: decision.rationale,
     claimed_evidence_grade: 'E0',
     basis_refs: decision.basis_refs,

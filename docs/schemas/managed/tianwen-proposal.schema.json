@@ -25,6 +25,7 @@
     "input_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "recommendation": {"enum": ["answer", "approve", "reject", "defer"]},
     "answer_option_id": {"type": "string", "minLength": 1, "maxLength": 100},
+    "operator_summary": {"type": "string", "minLength": 1, "maxLength": 400},
     "rationale": {"type": "string", "minLength": 1, "maxLength": 16000},
     "claimed_evidence_grade": {"enum": ["E0", "E1", "E2", "E3"]},
     "basis_refs": {

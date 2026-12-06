@@ -636,6 +636,13 @@ function evaluateDecision(
     return denied(input, '任务控制状态或预算不允许自动接纳')
   if (input.proposal.recommendation !== 'answer')
     return ownerRequired(input, `本切片不接受 ${input.proposal.recommendation} 型提案`)
+  if (
+    input.request.constraints.some((item) => item.startsWith('scope_expansion:')) ||
+    /(?:^|[._:/-])scope[._:/-]?expan/i.test(input.request.action_category) ||
+    /(?:^|[._:/-])scope[._:/-]?expan/i.test(input.request.decision_key)
+  ) {
+    return ownerRequired(input, '受管 scope_paths 扩圈决策必须由人工显式确认')
+  }
   if (input.proposal.unresolved_conflicts.length > 0 || input.proposal.missing_authority.length > 0)
     return ownerRequired(input, '提案仍有未解决冲突或缺失授权')
   const observed = verifyObservedFacts(input)

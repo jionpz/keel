@@ -72,7 +72,6 @@ import {
   evaluateMergeGovernance,
   type RepoElevatedReviewPolicy,
 } from '../../shared/redline-policy.js'
-import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import {
   commitFieldsFromHeader,
   PULL_REQUEST_BODY_MAX_LENGTH,
@@ -118,6 +117,15 @@ import {
   validateTicketStageResult,
 } from './ticket-protocol.js'
 import {
+  effectiveNodeScopePathsInTx,
+  expandManagedTicketScopeInTx,
+  isScopeExpansionDecisionMeta,
+  prepareScopeExpansionDecisionInTx,
+  scopeAllows,
+  type WorkflowNodeReference,
+  workflowNodeForTicketInTx,
+} from './ticket-scope.js'
+import {
   claimManagedTicketTask,
   getManagedTicketTask,
   listManagedTicketStages,
@@ -144,8 +152,9 @@ import {
   findReusableWorkflowEvidence,
   insertWorkflowEvidence,
   invalidateNodeEvidence,
-  workflowEvent,
 } from './workflow-store.js'
+
+export { expandManagedTicketScopeInTx }
 
 export interface ManagedTicketStageWorker {
   readonly harness: string
@@ -1446,18 +1455,6 @@ export function expectedInputCommit(
   return last?.output_commit ?? task.baseline_commit
 }
 
-export interface WorkflowNodeReference {
-  readonly id: string
-  readonly workflow_id: string
-  readonly graph_version: number
-  readonly route_size: JstackTicketPackage['route']['size']
-  readonly ticket_id: string
-  readonly scope_paths: readonly string[]
-  readonly workflow_scope_paths: readonly string[]
-  readonly acceptance: readonly string[]
-  readonly external_issue: string | null
-}
-
 interface DecisionRecoveryBinding {
   readonly decisionRequestId?: string
   readonly decisionRequestRevision?: number
@@ -1476,55 +1473,6 @@ interface ExecuteRecovery extends DecisionRecoveryBinding {
 
 const STAGE_PREFLIGHT_CLEAN_DETAIL = 'ticket worktree 在阶段开始前必须干净'
 
-async function effectiveNodeScopePathsInTx(
-  c: PoolClient,
-  taskId: string,
-  baseScopePaths: readonly string[],
-): Promise<readonly string[]> {
-  const expanded = await c.query<{ payload: Record<string, unknown> | null }>(
-    `SELECT payload FROM managed_ticket_event
-     WHERE task_id=$1 AND type='ManagedTicketScopeExpanded'
-     ORDER BY seq ASC`,
-    [taskId],
-  )
-  const merged = [...baseScopePaths]
-  const seen = new Set(baseScopePaths)
-  for (const row of expanded.rows) {
-    const added = row.payload?.addedPaths
-    if (!Array.isArray(added)) continue
-    for (const entry of added) {
-      if (typeof entry === 'string' && entry.length > 0 && !seen.has(entry)) {
-        seen.add(entry)
-        merged.push(entry)
-      }
-    }
-  }
-  return merged
-}
-
-async function workflowNodeForTicketInTx(
-  c: PoolClient,
-  taskId: string,
-): Promise<WorkflowNodeReference | null> {
-  const row = await c.query<WorkflowNodeReference>(
-    `SELECT n.id,n.workflow_id,n.graph_version,n.ticket_id,n.scope_paths,n.acceptance,
-       g.plan->>'route_size' AS route_size,
-       w.scope_paths AS workflow_scope_paths,
-       COALESCE(w.external_issue,n.external_issue) AS external_issue
-     FROM managed_workflow_node n
-     JOIN managed_workflow w ON w.id=n.workflow_id
-     JOIN managed_workflow_graph g ON g.workflow_id=n.workflow_id AND g.version=n.graph_version
-     WHERE n.ticket_task_id=$1 LIMIT 1`,
-    [taskId],
-  )
-  const found = row.rows[0]
-  if (found === undefined) return null
-  return {
-    ...found,
-    scope_paths: await effectiveNodeScopePathsInTx(c, taskId, found.scope_paths),
-  }
-}
-
 async function workflowNodeForTicket(taskId: string): Promise<WorkflowNodeReference | null> {
   return asRole('keel_control', (c) => workflowNodeForTicketInTx(c, taskId))
 }
@@ -1535,10 +1483,6 @@ function workflowNodeBinding(node: WorkflowNodeReference): string {
     scope_paths: node.scope_paths,
     acceptance: node.acceptance,
   })
-}
-
-function scopeAllows(scope: string, path: string): boolean {
-  return scope === '*' || path === scope || path.startsWith(`${scope}/`)
 }
 
 const SUPPORTING_DIR_RE = /(?:^|\/)(?:test|tests|__tests__|__mocks__|spec|specs|docs|doc)\//
@@ -1602,69 +1546,6 @@ function formatScopeViolationDetail(input: {
     `越界文件=[${preview}${suffix}]；级别=${classification}；` +
     `可执行 \`${expandCmd}\` 放行后继续，或执行 \`keel managed ticket-resume ${input.taskId} --reset-worktree\` 备份重置`
   )
-}
-
-export async function expandManagedTicketScopeInTx(
-  c: PoolClient,
-  task: ManagedTicketTask,
-  rawPaths: readonly string[],
-  controlGeneration: number,
-): Promise<
-  Result<{
-    readonly previousScopePaths: readonly string[]
-    readonly addedPaths: readonly string[]
-    readonly nextScopePaths: readonly string[]
-  }>
-> {
-  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
-  if (workflowNode === null) {
-    return err(makeError('CONFLICT', '只有绑定到 workflow 节点的 ticket 支持 --expand-scope'))
-  }
-  const normalized = normalizedScopePaths(rawPaths)
-  if (!normalized.ok) return normalized
-  if (normalized.value.includes('*')) {
-    return err(
-      makeError('SCHEMA_VIOLATION', '--expand-scope 不允许通配符 *，请指定具体目录或文件前缀'),
-    )
-  }
-  const outsideWorkflow = normalized.value.filter(
-    (path) => !workflowNode.workflow_scope_paths.some((wfScope) => scopeAllows(wfScope, path)),
-  )
-  if (outsideWorkflow.length > 0) {
-    return err(
-      makeError(
-        'STAGE_GATE_FAILED',
-        `SCOPE_VIOLATION: 扩圈路径 [${outsideWorkflow.join(', ')}] 超出 workflow 外层 scope_paths（${workflowNode.workflow_scope_paths.join(', ')}）`,
-      ),
-    )
-  }
-  const addedPaths = normalized.value.filter(
-    (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
-  )
-  const nextScopePaths = [...workflowNode.scope_paths, ...addedPaths]
-  if (addedPaths.length > 0) {
-    await ticketEvent(c, task.id, 'ManagedTicketScopeExpanded', {
-      nodeId: workflowNode.id,
-      workflowId: workflowNode.workflow_id,
-      addedPaths,
-      previousScopePaths: workflowNode.scope_paths,
-      nextScopePaths,
-      controlGeneration,
-    })
-    await workflowEvent(c, workflowNode.workflow_id, 'ManagedWorkflowNodeScopeExpanded', {
-      nodeId: workflowNode.id,
-      ticketTaskId: task.id,
-      addedPaths,
-      previousScopePaths: workflowNode.scope_paths,
-      nextScopePaths,
-      controlGeneration,
-    })
-  }
-  return ok({
-    previousScopePaths: workflowNode.scope_paths,
-    addedPaths,
-    nextScopePaths,
-  })
 }
 
 function eventPayload(value: unknown): Record<string, unknown> {
@@ -2526,6 +2407,30 @@ async function pauseForDecision(
       : 'DECISION_REQUIRED'
   try {
     const paused = await withManagedTicketClaim(claim, async (c) => {
+      const preparedScope =
+        verifyRecovery === undefined &&
+        isScopeExpansionDecisionMeta({
+          actionCategory: decision?.action_category,
+          decisionKey: decision?.decision_key,
+          requestedAction,
+          options: decision?.options,
+        })
+          ? await prepareScopeExpansionDecisionInTx(c, claim.task, {
+              question,
+              options,
+              affectedResources: decision?.impact.affected_resources ?? [],
+            })
+          : null
+      const effectiveQuestion = preparedScope?.question ?? question
+      const effectiveOptions = preparedScope?.options ?? options
+      const effectiveConstraints =
+        verifyRecovery === undefined
+          ? (preparedScope?.constraints ?? [])
+          : [
+              `stage:${stageId}`,
+              `binding:${sha256CanonicalJson(verifyRecovery.binding)}`,
+              `evidence:${sha256CanonicalJson(evidence)}`,
+            ]
       const request = await openDecisionRequestForTicket(
         {
           task_id: claim.task.id,
@@ -2540,8 +2445,8 @@ async function pauseForDecision(
             verifyRecovery === undefined
               ? (decision?.kind ?? 'approval')
               : VERIFY_REWORK_DECISION.kind,
-          question,
-          options,
+          question: effectiveQuestion,
+          options: effectiveOptions,
           action_category:
             verifyRecovery === undefined
               ? (decision?.action_category ?? requestedAction ?? 'ticket_stage')
@@ -2552,14 +2457,7 @@ async function pauseForDecision(
             affected_resources: [claim.task.worktree_path],
           },
           workflow_digest: claim.task.package_digest,
-          constraints:
-            verifyRecovery === undefined
-              ? []
-              : [
-                  `stage:${stageId}`,
-                  `binding:${sha256CanonicalJson(verifyRecovery.binding)}`,
-                  `evidence:${sha256CanonicalJson(evidence)}`,
-                ],
+          constraints: effectiveConstraints,
           missing_information: [],
           initial_status: verifyRecovery === undefined ? 'PROCESSING' : 'WAITING_HUMAN',
         },
@@ -2595,8 +2493,8 @@ async function pauseForDecision(
         requestRevision: request.value.revision,
         code,
         requestedAction,
-        question,
-        options,
+        question: effectiveQuestion,
+        options: effectiveOptions,
         ...(verifyRecovery === undefined ? {} : { recovery: verifyRecovery.selection }),
       })
     })
