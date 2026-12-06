@@ -14,7 +14,6 @@ import { closePool } from '../fact/db.js'
 import { consoleMain } from './console.js'
 import { doctorMain } from './doctor.js'
 import { managedMain } from './managed.js'
-import { pollerMain } from './poller.js'
 import { registerRepoMain } from './register-repo.js'
 import { serveMain, serviceHealthMain, serviceStatusMain } from './service.js'
 import { statusMain } from './status.js'
@@ -44,13 +43,12 @@ export const HELP = `keel — AI Engineering Runtime CLI
   service-status [--stale-ms <ms>]             只读角色、队列与恢复状态
   service-health [--json]                      无副作用健康检查（非健康时退出 1）
   doctor [--harness omp|claude|pi|codex] [--scope full|ticket] [--json]    Harness/平台/数据库就绪矩阵
-  managed <ticket-*|policy-*|workflow-*|action-*|rule-promote|token-*>   ticket、授权生命周期、路线图、受控 PR、required checks、规则提升与自动化令牌
+  managed <ticket-*|policy-*|workflow-*|action-*|rule-promote>   ticket、授权生命周期、路线图、受控 PR、required checks 与规则提升
   console                          观测与人工控制面板(默认 http://127.0.0.1:4321)
   register-repo <remoteUrl> [--default-branch <name>] [--local-path <dir>] [--issue-label <name>] [--route-package <file>]   注册 managed 仓库；可配置本地目录、扫描 label 与策略
-  poller [--interval <ms>] [--concurrency <n>] [--model <id>] [--harness omp|claude|pi|codex]   常驻扫描 managed 仓库 label 下的 open issue
   status [--repo <id|url>] [--json]            只读查询仓库队列、等人工与阻塞/过滤可见性（省略 --repo 自动推断当前或已注册仓库）
 
-serve 与 poller 统一按 managed 工作流接单与推进；仅推进已有持久化工作可用 serve --no-ingress。
+keel serve 统一按 managed 工作流接单与推进；仅推进已有持久化工作可用 serve --no-ingress。
 
 选项:
   --help, -h   显示帮助
@@ -89,9 +87,6 @@ export async function dispatch(argv: readonly string[]): Promise<void> {
       return
     case 'register-repo':
       await registerRepoMain(rest)
-      return
-    case 'poller':
-      await pollerMain(rest)
       return
     case '--version':
     case '-v':

@@ -1,7 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -35,10 +34,9 @@ import {
   syncIssueIntakeVisibility,
 } from '../control/intake-visibility.js'
 import { runActionGatewayOnce } from '../control/managed/action-gateway.js'
-import { handleAutomationApiRequest } from '../control/managed/automation-api.js'
-import { createAutomationToken } from '../control/managed/automation-token-store.js'
 import { runCheckGatewayOnce } from '../control/managed/check-gateway.js'
 import { recordDelegationPolicy } from '../control/managed/decision-store.js'
+import { resolveManagedPrDecision } from '../control/managed/pr-decision-control.js'
 import { syncManagedSpecSupplements } from '../control/managed/spec-supplement-sync.js'
 import {
   createManagedTicketTask,
@@ -50,7 +48,6 @@ import { asOwner, closePool } from '../fact/db.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
 import type { DelegationPolicyVersion } from '../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../shared/canonical-json.js'
-import { listenTestServer } from '../test-support/http-server.js'
 import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import { fixtureTicketPackage } from '../test-support/ticket-test-utils.js'
 import { registerRepoMain } from './register-repo.js'
@@ -604,118 +601,61 @@ describe('R1–R7（#240 / #250）· Post-Zero-Touch 联合端到端验收闭环
       ).rows[0]?.status
       expect(status1).toBe('WAITING_HUMAN')
 
-      // R2 + R3：签发 scoped automation token，先走 PR 返工决策（rework）二轮提交，再提交外部 pass 审查证据自动解锁 merge_pr
-      const tok = await createAutomationToken({
-        repoId,
-        name: 'joint-bot',
-        scopes: ['read_pending', 'submit_evidence', 'decide:rework'],
-        createdBy: 'owner-test',
-        now: NOW,
+      // R2 + R3：先走受控 PR 返工决策（rework）二轮提交，再走人工批准决策解锁 merge_pr
+      const reworkRes = await resolveManagedPrDecision({
+        taskId,
+        decision: 'rework',
+        headSha: prHead1,
+        feedback: '请补充 auditVersion 导出',
+        maxPrReworkRounds: 3,
+        mergeGateway: mergeGw,
+        pullRequestStates: mergeGw,
+        now: gatewayClock,
       })
-      expect(tok.ok).toBe(true)
-      if (!tok.ok) return
+      expect(reworkRes.ok).toBe(true)
 
-      const srv = createServer((req, res) => {
-        handleAutomationApiRequest(req, res, {
-          boundHost: '127.0.0.1',
-          now: () => gatewayClock,
-          mergeGateway: mergeGw,
-          pullRequestStates: mergeGw,
-        }).catch(() => res.end())
-      })
-      const net = await listenTestServer(srv)
-      let prHead2 = prHead1
-      try {
-        const pendingRes = await net.fetch(
-          `${net.baseUrl}/api/v1/automation/repos/${repoId}/pending-decisions`,
-          { headers: { authorization: `Bearer ${tok.value.rawToken}` } },
-        )
-        expect(pendingRes.status).toBe(200)
-        const pendingJson = (await pendingRes.json()) as {
-          items: { request_id: string; action_category: string }[]
-        }
-        expect(pendingJson.items[0]?.action_category).toBe('merge_pr.elevated_review')
-        const requestId = pendingJson.items[0]?.request_id as string
-
-        const queueRes = await net.fetch(
-          `${net.baseUrl}/api/v1/automation/repos/${repoId}/queue-status`,
-          { headers: { authorization: `Bearer ${tok.value.rawToken}` } },
-        )
-        expect(queueRes.status).toBe(200)
-        const queueJson = (await queueRes.json()) as { counts: { waiting_human: number } }
-        expect(queueJson.counts.waiting_human).toBe(1)
-
-        // R3：提交 rework 返工决定并驱动第 2 轮重做
-        const reworkRes = await net.fetch(
-          `${net.baseUrl}/api/v1/automation/repos/${repoId}/decisions/${requestId}/resolve`,
-          {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              authorization: `Bearer ${tok.value.rawToken}`,
-            },
-            body: JSON.stringify({
-              decision: 'rework',
-              head_sha: prHead1,
-              feedback: '请补充 auditVersion 导出',
-            }),
-          },
-        )
-        expect(reworkRes.status).toBe(200)
-
-        round = 2
-        gatewayClock = '2026-12-04T10:05:00.000Z'
-        for (let i = 0; i < 4; i++) {
-          const ticked = await tickManagedTicket(worker, taskId)
-          expect(ticked.ok).toBe(true)
-        }
-        expect(sawReworkFeedback).toBe(true)
-
-        prHead2 = await git(worktreeDir, 'rev-parse', 'HEAD')
-        checkGw.headSha = prHead2
-        mergeGw.headSha = prHead2
-
-        expect((await runActionGatewayOnce(actionDeps)).ok).toBe(true)
-        expect(
-          (
-            await runCheckGatewayOnce({
-              checks: checkGw,
-              pullRequestStates: mergeGw,
-              now: () => gatewayClock,
-            })
-          ).ok,
-        ).toBe(true)
-        const status2 = (
-          await asOwner((c) =>
-            c.query<{ status: string }>('SELECT status FROM managed_ticket_task WHERE id=$1', [
-              taskId,
-            ]),
-          )
-        ).rows[0]?.status
-        expect(status2).toBe('WAITING_HUMAN')
-
-        const evidenceRes = await net.fetch(
-          `${net.baseUrl}/api/v1/automation/repos/${repoId}/tickets/${taskId}/review-evidence`,
-          {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              authorization: `Bearer ${tok.value.rawToken}`,
-            },
-            body: JSON.stringify({
-              head_sha: prHead2,
-              pr_number: 701,
-              reviewer_id: 'security-bot',
-              profile: 'strict-security',
-              verdict: 'pass',
-              summary: '独立加审通过',
-            }),
-          },
-        )
-        expect(evidenceRes.status).toBe(200)
-      } finally {
-        await net.close()
+      round = 2
+      gatewayClock = '2026-12-04T10:05:00.000Z'
+      for (let i = 0; i < 4; i++) {
+        const ticked = await tickManagedTicket(worker, taskId)
+        expect(ticked.ok).toBe(true)
       }
+      expect(sawReworkFeedback).toBe(true)
+
+      const prHead2 = await git(worktreeDir, 'rev-parse', 'HEAD')
+      checkGw.headSha = prHead2
+      mergeGw.headSha = prHead2
+
+      expect((await runActionGatewayOnce(actionDeps)).ok).toBe(true)
+      expect(
+        (
+          await runCheckGatewayOnce({
+            checks: checkGw,
+            pullRequestStates: mergeGw,
+            now: () => gatewayClock,
+          })
+        ).ok,
+      ).toBe(true)
+      const status2 = (
+        await asOwner((c) =>
+          c.query<{ status: string }>('SELECT status FROM managed_ticket_task WHERE id=$1', [
+            taskId,
+          ]),
+        )
+      ).rows[0]?.status
+      expect(status2).toBe('WAITING_HUMAN')
+
+      const approveRes = await resolveManagedPrDecision({
+        taskId,
+        decision: 'approve',
+        headSha: prHead2,
+        reason: '人工核验加审通过',
+        maxPrReworkRounds: 3,
+        mergeGateway: mergeGw,
+        pullRequestStates: mergeGw,
+        now: gatewayClock,
+      })
+      expect(approveRes.ok).toBe(true)
 
       // 执行入队的 merge_pr 并校验 R6 提交模板被真实渲染传入 mergePullRequest
       const merged = await runActionGatewayOnce(actionDeps)

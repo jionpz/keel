@@ -34,9 +34,13 @@ import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/revi
 import { parseArgs } from './argv.js'
 import { loadEnabledElevatedReviewRepos } from './elevated-review-preflight.js'
 import { type HarnessId, resolveOptionalModel } from './harness-options.js'
-import { createManagedTicketWorker } from './managed.js'
 import { loadManagedHarnessRouting } from './managed-harness-routing.js'
-import { buildPollerRuntime, MAX_INGRESS_CONCURRENCY, type PollerMainDeps } from './poller.js'
+import {
+  buildPollerRuntime,
+  MAX_INGRESS_CONCURRENCY,
+  type PollerMainDeps,
+} from './managed-ingress.js'
+import { createManagedTicketWorker } from './managed-worker.js'
 
 type FlagValue = string | number | boolean
 

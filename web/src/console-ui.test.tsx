@@ -4537,7 +4537,7 @@ describe('UX 原则回归：系统吸收复杂度与零打断交互', () => {
       `pnpm keel managed ticket-status ${ticketPausedId}`,
     )
     expect(failedVm.inspector.cliTimelineCmd).toBe(
-      `pnpm keel managed ticket-stages ${ticketPausedId}`,
+      `pnpm keel managed ticket-status ${ticketPausedId}`,
     )
 
     // 校验 WorkflowView 一键重试提交到 /api/workflows/:id/retry

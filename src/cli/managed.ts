@@ -1,27 +1,12 @@
-/** managed ticket、workflow、决策与动作网关的 CLI 接线。 */
+/** managed 控制面人工排障、授权与运维 CLI。 */
 
-import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { ok } from '../contracts/errors.js'
 import {
   type ManagedActionGatewayDeps,
   reconcileAction,
   reconcileUncertainActions,
-  runActionGatewayOnce,
 } from '../control/managed/action-gateway.js'
 import { listActions, retryAction } from '../control/managed/action-store.js'
-import {
-  AUTOMATION_SCOPES,
-  type AutomationScope,
-  createAutomationToken,
-  listAutomationTokens,
-  revokeAutomationToken,
-} from '../control/managed/automation-token-store.js'
-import {
-  type ManagedCheckGatewayDeps,
-  runCheckGatewayOnce,
-} from '../control/managed/check-gateway.js'
-import { reconcileManagedPullRequest } from '../control/managed/check-reconcile.js'
 import {
   answerCheckReobservation,
   requestCheckReobservation,
@@ -44,54 +29,25 @@ import {
   pauseManagedTicket,
   resumeManagedTicket,
 } from '../control/managed/ticket-control.js'
-import {
-  createManagedTicketTask,
-  getManagedTicket,
-  type ManagedTicketWorker,
-  tickManagedTicket,
-} from '../control/managed/ticket-runtime.js'
-import { listManagedTicketStages } from '../control/managed/ticket-store.js'
-import { runTicketTianwen, tickPendingTicketTianwen } from '../control/managed/ticket-tianwen.js'
+import { getManagedTicket } from '../control/managed/ticket-runtime.js'
 import { cancelManagedWorkflow } from '../control/managed/workflow-control.js'
 import {
-  commitManagedWorkflowPlan,
-  createManagedWorkflow,
   getManagedWorkflowProjection,
   listManagedWorkflowProjections,
-  type ManagedWorkflowWorker,
   retryManagedWorkflow,
-  tickManagedWorkflow,
 } from '../control/managed/workflow-runtime.js'
-import { requireClaudeReady } from '../execution/adapters/claude-code.js'
-import { requireCodexBinary } from '../execution/adapters/codex.js'
-import { requirePiBinary } from '../execution/adapters/pi.js'
-import {
-  createIsolatedTicketWorker,
-  stageTimeoutsFor,
-} from '../execution/isolated-ticket-worker.js'
-import {
-  loadModelRoutingSettings,
-  type ModelRoutingSettings,
-  preflightModelRouting,
-  TIMEOUT_STAGES,
-  type TimeoutStage,
-} from '../execution/model-routing.js'
-import { asRole } from '../fact/db.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import type { DelegationPolicyVersion } from '../generated/managed.js'
 import { createStopToken, interruptibleSleep } from '../ingress/poller.js'
-import { MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
-import { createHarnessAdapter, type HarnessId, resolveOptionalModel } from './harness-options.js'
-import { loadManagedHarnessRouting, type ManagedHarnessRouting } from './managed-harness-routing.js'
 import {
   findManagedIssueWorkflowStatus,
+  loadGithubRepos,
   managedIngressPreflight,
   runManagedIssue,
 } from './managed-ingress.js'
-import { loadGithubRepos } from './poller.js'
 import { githubPrGatewaysFromEnv } from './pr-gateways.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -181,102 +137,38 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
   try {
     const [command, ...rest] = argv
     if (command === '--help' || command === '-h' || command === undefined) {
-      console.log(`keel managed — jstack managed 控制面与执行工单 CLI
-ticket-create --repo UUID --package FILE --worktree PATH [--baseline SHA]
+      console.log(`keel managed — jstack managed 人工运维与控制面 CLI
 ticket-status TASK_UUID
-ticket-stages TASK_UUID
-ticket-tick [--task TASK_UUID] [--harness omp|claude|pi|codex] [--model ID]
-ticket-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi|codex] [--model ID]
 ticket-answer REQUEST_UUID --revision N --option OPTION_ID
 ticket-override REQUEST_UUID --revision N --option OPTION_ID --reason TEXT
 ticket-pr-decide TASK_UUID --decision approve|reject|rework --head-sha SHA [--feedback TEXT] [--reason TEXT]
 ticket-pause TASK_UUID --reason TEXT
 ticket-cancel TASK_UUID --reason TEXT
 ticket-resume TASK_UUID [--adopt-commit | --reset-worktree | --reverify] [--expand-scope PATH[,PATH...]]
-ticket-tianwen REQUEST_UUID [--revision N] [--harness omp|claude|pi|codex] [--model ID]
 policy-list --project UUID
 policy-publish FILE --owner OWNER --confirm
 policy-revoke POLICY_UUID --owner OWNER --reason TEXT --confirm
-workflow-create --repo UUID --package FILE --worktree-root PATH --scope PATH[,PATH] --request TEXT [--issue REF] [--baseline SHA]
-workflow-plan --workflow UUID --plan FILE [--replan]
 workflow-status WORKFLOW_UUID
 workflow-list
 workflow-retry --workflow UUID [--node NODE_KEY]
 workflow-cancel --workflow UUID --graph-version N --reason TEXT
-workflow-tick [--workflow UUID] [--harness omp|claude|pi|codex] [--model ID]
-workflow-worker [--once] [--interval MS] [--workflow UUID] [--harness omp|claude|pi|codex] [--model ID]
 issue-redrive --issue OWNER/REPO#NUMBER
 action-list [--task TASK_UUID]
-action-gateway [--once] [--interval MS] [--reconcile] [--check-timeout-ms MS]
 action-reconcile [--id OUTBOX_UUID] [--once] [--interval MS]
 action-retry OUTBOX_UUID
-action-check-gateway [--once] [--interval MS]
 action-checks [--task TASK_UUID] [--id TARGET_UUID]
-action-check-reconcile TARGET_UUID
 action-check-reobserve TARGET_UUID [--request UUID --revision N --option OPTION]
 rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--statement TEXT] [--valid-from TIME] [--valid-until TIME] [--supersedes UUID]
 policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有调用路径。
-KEEL_MANAGED_HARNESS_ROUTING_FILE 可指定阶段 Harness；--harness 显式覆盖。
-workflow 模式由 jstack 规划 XS/S/M/L/XL 依赖图，每个节点仍按固定包完成
-execute→verify→review→land；阶段执行器不 push，
-受控 action gateway 创建 PR，check gateway 在准确 SHA 的必需检查通过后推进 pr_ready。`)
+日常接入与自动执行统一由 keel serve 驱动。`)
       return
     }
     switch (command) {
-      case 'ticket-create': {
-        const flags = parseFlags(rest, ['repo', 'package', 'worktree', 'baseline'])
-        const repoId = uuid(required(flags, 'repo'), '--repo')
-        const packagePath = required(flags, 'package')
-        const worktreePath = required(flags, 'worktree')
-        const baseline = optional(flags, 'baseline')
-        const result = await createManagedTicketTask(repoId, packagePath, worktreePath, {
-          ...(baseline === undefined ? {} : { baselineCommit: baseline }),
-        })
-        if (!result.ok) throw new Error(result.error.detail)
-        console.log(result.value)
-        return
-      }
       case 'ticket-status': {
         if (rest.length !== 1) throw new Error('用法：managed ticket-status <task UUID>')
         const task = await getManagedTicket(uuid(rest[0] ?? '', 'task ID'))
         if (!task.ok) throw new Error(task.error.detail)
         printJson(task.value)
-        return
-      }
-      case 'ticket-stages': {
-        if (rest.length !== 1) throw new Error('用法：managed ticket-stages <task UUID>')
-        printJson(await listManagedTicketStages(uuid(rest[0] ?? '', 'task ID')))
-        return
-      }
-      case 'ticket-tick':
-        await runTicketTick(rest)
-        return
-      case 'ticket-worker':
-        await runTicketWorker(rest)
-        return
-      case 'ticket-tianwen': {
-        if (rest[0]?.startsWith('--'))
-          throw new Error('用法：managed ticket-tianwen <request UUID> [--revision N]')
-        const requestId = uuid(rest[0] ?? '', 'request ID')
-        const flags = parseFlags(rest.slice(1), ['revision', 'harness', 'model'])
-        const revisionRaw = optional(flags, 'revision')
-        const worker = await createTicketWorker(flags)
-        if (worker.decide === undefined) throw new Error('当前 harness 没有天问 runner')
-        const task = await asRole('keel_control', (c) =>
-          c.query<{ pending_decision_revision: number }>(
-            `SELECT pending_decision_revision FROM managed_ticket_task
-             WHERE pending_decision_id=$1`,
-            [requestId],
-          ),
-        )
-        const revision =
-          revisionRaw === undefined
-            ? task.rows[0]?.pending_decision_revision
-            : positiveInteger(revisionRaw, '--revision')
-        if (revision === undefined) throw new Error('找不到该请求对应的 ticket task')
-        const result = await runTicketTianwen(worker.decide, requestId, revision)
-        if (!result.ok) throw new Error(result.error.detail)
-        printJson(result.value)
         return
       }
       case 'ticket-answer': {
@@ -455,45 +347,6 @@ execute→verify→review→land；阶段执行器不 push，
         printJson({ revoked: policyId })
         return
       }
-      case 'workflow-create': {
-        const flags = parseFlags(
-          rest,
-          ['repo', 'package', 'worktree-root', 'scope', 'request', 'issue', 'baseline'],
-          [],
-        )
-        const scopePaths = required(flags, 'scope')
-          .split(',')
-          .map((entry) => entry.trim())
-          .filter((entry) => entry !== '')
-        if (scopePaths.length === 0) throw new Error('--scope 至少需要一个路径')
-        const baseline = optional(flags, 'baseline')
-        const issue = optional(flags, 'issue')
-        const result = await createManagedWorkflow(
-          uuid(required(flags, 'repo'), '--repo'),
-          required(flags, 'package'),
-          required(flags, 'request'),
-          {
-            scopePaths,
-            worktreeRoot: required(flags, 'worktree-root'),
-            ...(baseline === undefined ? {} : { baselineCommit: baseline }),
-            ...(issue === undefined ? {} : { externalIssue: issue }),
-          },
-        )
-        if (!result.ok) throw new Error(result.error.detail)
-        console.log(result.value)
-        return
-      }
-      case 'workflow-plan': {
-        const flags = parseFlags(rest, ['workflow', 'plan', 'replan'], ['replan'])
-        const result = await commitManagedWorkflowPlan(
-          uuid(required(flags, 'workflow'), '--workflow'),
-          readJsonFile(required(flags, 'plan'), 'route plan'),
-          flags.has('replan'),
-        )
-        if (!result.ok) throw new Error(result.error.detail)
-        printJson(result.value)
-        return
-      }
       case 'workflow-status': {
         if (rest.length !== 1) throw new Error('用法：managed workflow-status <workflow UUID>')
         const result = await getManagedWorkflowProjection(uuid(rest[0] ?? '', 'workflow ID'))
@@ -529,12 +382,6 @@ execute→verify→review→land；阶段执行器不 push，
         printJson(result.value)
         return
       }
-      case 'workflow-tick':
-        await runWorkflowTick(rest)
-        return
-      case 'workflow-worker':
-        await runWorkflowWorker(rest)
-        return
       case 'issue-redrive': {
         const flags = parseFlags(rest, ['issue'])
         const ref = required(flags, 'issue')
@@ -607,16 +454,6 @@ execute→verify→review→land；阶段执行器不 push，
         )
         return
       }
-      case 'action-check-reconcile': {
-        if (rest.length !== 1) throw new Error('用法：managed action-check-reconcile <target UUID>')
-        const result = await reconcileManagedPullRequest(
-          uuid(rest[0] ?? '', 'target ID'),
-          new GitHubProvider(),
-        )
-        if (!result.ok) throw new Error(result.error.detail)
-        printJson(result.value)
-        return
-      }
       case 'action-check-reobserve': {
         const targetId = uuid(rest[0] ?? '', 'target ID')
         const flags = parseFlags(rest.slice(1), ['request', 'revision', 'option'])
@@ -642,12 +479,6 @@ execute→verify→review→land；阶段执行器不 push，
         printJson(result.value)
         return
       }
-      case 'action-gateway':
-        await runActionGateway(rest)
-        return
-      case 'action-check-gateway':
-        await runActionCheckGateway(rest)
-        return
       case 'action-reconcile':
         await runActionReconcile(rest)
         return
@@ -695,268 +526,13 @@ execute→verify→review→land；阶段执行器不 push，
         printJson(result.value)
         return
       }
-      case 'token-create': {
-        const flags = parseFlags(rest, ['repo', 'name', 'scopes', 'expires-in-hours', 'actor'])
-        const repoId = uuid(required(flags, 'repo'), '--repo')
-        const name = required(flags, 'name')
-        const scopesRaw = required(flags, 'scopes')
-        const scopes = scopesRaw
-          .split(',')
-          .map((item) => item.trim())
-          .filter((item) => item !== '')
-        for (const s of scopes) {
-          if (!(AUTOMATION_SCOPES as readonly string[]).includes(s)) {
-            throw new Error(`未知作用域 ${s}；允许值：${AUTOMATION_SCOPES.join(', ')}`)
-          }
-        }
-        const nowMs = Date.now()
-        const expiresRaw = optional(flags, 'expires-in-hours')
-        const expiresAt =
-          expiresRaw === undefined
-            ? null
-            : new Date(
-                nowMs + positiveInteger(expiresRaw, '--expires-in-hours') * 3600 * 1000,
-              ).toISOString()
-        const createdBy = optional(flags, 'actor') ?? 'local-operator'
-        const result = await createAutomationToken({
-          repoId,
-          name,
-          scopes: scopes as AutomationScope[],
-          createdBy,
-          expiresAt,
-          now: new Date(nowMs).toISOString(),
-        })
-        if (!result.ok) throw new Error(result.error.detail)
-        console.error('提示：请立即保存 raw_token，后续查询不会再返回明文。')
-        printJson({
-          token: result.value.token,
-          raw_token: result.value.rawToken,
-        })
-        return
-      }
-      case 'token-list': {
-        const flags = parseFlags(rest, ['repo'])
-        const repoId = uuid(required(flags, 'repo'), '--repo')
-        const result = await listAutomationTokens(repoId)
-        if (!result.ok) throw new Error(result.error.detail)
-        printJson(result.value)
-        return
-      }
-      case 'token-revoke': {
-        if (rest[0]?.startsWith('--')) {
-          throw new Error('用法：managed token-revoke <token UUID> --reason TEXT')
-        }
-        const tokenId = uuid(rest[0] ?? '', 'token ID')
-        const flags = parseFlags(rest.slice(1), ['reason'])
-        const result = await revokeAutomationToken(
-          tokenId,
-          required(flags, 'reason'),
-          new Date().toISOString(),
-        )
-        if (!result.ok) throw new Error(result.error.detail)
-        printJson(result.value)
-        return
-      }
       default:
         throw new Error(
-          '用法：managed ticket-create|ticket-status|ticket-stages|ticket-tick|ticket-worker|ticket-answer|ticket-override|ticket-pr-decide|ticket-pause|ticket-cancel|ticket-resume|ticket-tianwen|policy-list|policy-publish|policy-revoke|token-create|token-list|token-revoke|workflow-create|workflow-plan|workflow-status|workflow-list|workflow-retry|workflow-cancel|workflow-tick|workflow-worker|issue-redrive|action-list|action-gateway|action-reconcile|action-retry|action-check-gateway|action-checks|action-check-reconcile|action-check-reobserve|rule-promote',
+          '用法：managed ticket-status|ticket-answer|ticket-override|ticket-pr-decide|ticket-pause|ticket-cancel|ticket-resume|policy-list|policy-publish|policy-revoke|workflow-status|workflow-list|workflow-retry|workflow-cancel|issue-redrive|action-list|action-reconcile|action-retry|action-checks|action-check-reobserve|rule-promote',
         )
     }
   } catch (error) {
     reportFailure(error)
-  }
-}
-
-export interface ManagedWorkerSelection {
-  readonly harness?: string
-  readonly harnessRouting?: ManagedHarnessRouting
-  readonly model?: string
-  readonly modelRouting?: ModelRoutingSettings
-}
-
-function requireTicketHarness(harness: HarnessId): void {
-  if (harness === 'claude') {
-    const ready = requireClaudeReady()
-    if (!ready.ok) throw new Error(ready.error.detail)
-  } else if (harness === 'pi') {
-    const ready = requirePiBinary()
-    if (!ready.ok) throw new Error(ready.error.detail)
-  } else if (harness === 'codex') {
-    const ready = requireCodexBinary()
-    if (!ready.ok) throw new Error(ready.error.detail)
-  } else {
-    try {
-      execFileSync('omp', ['--version'], { stdio: 'ignore' })
-    } catch {
-      throw new Error('找不到可用的 omp CLI；ticket worker 未认领任务')
-    }
-  }
-}
-
-/** 构造 managed 执行器；供 managed CLI 与统一 serve 共用同一启动预检。 */
-export async function createManagedTicketWorker(
-  selection: ManagedWorkerSelection = {},
-): Promise<ManagedWorkflowWorker> {
-  const harnessRouting =
-    selection.harnessRouting ?? loadManagedHarnessRouting(selection.harness, process.env)
-  const model = resolveOptionalModel(selection.model, process.env.KEEL_MODEL)
-  if (!model.ok) throw new Error(model.error.detail)
-  const routing =
-    selection.modelRouting === undefined
-      ? loadModelRoutingSettings(process.env)
-      : ok(selection.modelRouting)
-  if (!routing.ok) throw new Error(routing.error.detail)
-  const modelRouting = routing.value
-  const override = model.value
-  const { defaultHarness, stages } = harnessRouting
-  const harnessFor = (stage: TimeoutStage) => stages[stage] ?? defaultHarness
-  const harnesses = new Set([defaultHarness, ...TIMEOUT_STAGES.map(harnessFor)])
-  for (const harness of harnesses) {
-    const preflight = preflightModelRouting({
-      harness,
-      routing: modelRouting,
-      ...(override === undefined ? {} : { override }),
-    })
-    if (!preflight.ok) throw new Error(preflight.error.detail)
-  }
-  const workers = new Map<HarnessId, ReturnType<typeof createIsolatedTicketWorker>>()
-  for (const harness of harnesses) {
-    requireTicketHarness(harness)
-    workers.set(
-      harness,
-      createIsolatedTicketWorker({
-        harness,
-        ...(override === undefined ? {} : { model: override }),
-        routing: modelRouting,
-        descriptor: createHarnessAdapter(harness, undefined).describe(),
-      }),
-    )
-  }
-  const workerFor = (harness: HarnessId) => {
-    const worker = workers.get(harness)
-    if (worker === undefined) throw new Error(`managed worker 未初始化 harness=${harness}`)
-    return worker
-  }
-  const worker = { ...workerFor(defaultHarness), pullRequests: new GitHubProvider() }
-  if (harnesses.size === 1) return worker
-  return {
-    ...worker,
-    plan: workerFor(harnessFor('plan')).plan,
-    selectStage: (stage) => workerFor(harnessFor(stage)),
-    maxRunMs: Math.max(
-      MANAGED_STAGE_TIMEOUT_MS,
-      ...TIMEOUT_STAGES.map((stage) => stageTimeoutsFor(modelRouting, harnessFor(stage))(stage)),
-    ),
-  }
-}
-
-async function createTicketWorker(flags: Map<string, FlagValue>): Promise<ManagedWorkflowWorker> {
-  const harness = optional(flags, 'harness')
-  const model = optional(flags, 'model')
-  return createManagedTicketWorker({
-    ...(harness === undefined ? {} : { harness }),
-    ...(model === undefined ? {} : { model }),
-  })
-}
-
-async function runTicketTick(argv: readonly string[]): Promise<void> {
-  const flags = parseFlags(argv, ['task', 'harness', 'model'])
-  const taskRaw = optional(flags, 'task')
-  const taskId = taskRaw === undefined ? undefined : uuid(taskRaw, '--task')
-  const worker = await createTicketWorker(flags)
-  if (await drainPendingDecision(worker, taskId)) return
-  const result = await tickManagedTicket(worker, taskId)
-  if (!result.ok) throw new Error(result.error.detail)
-  printJson(result.value)
-}
-
-async function runWorkflowTick(argv: readonly string[]): Promise<void> {
-  const flags = parseFlags(argv, ['workflow', 'harness', 'model'])
-  const workflowRaw = optional(flags, 'workflow')
-  const workflowId = workflowRaw === undefined ? undefined : uuid(workflowRaw, '--workflow')
-  const worker = await createTicketWorker(flags)
-  if (await drainPendingDecision(worker)) return
-  const result = await tickManagedWorkflow(worker, workflowId)
-  if (!result.ok) throw new Error(result.error.detail)
-  printJson(result.value)
-}
-
-async function runWorkflowWorker(argv: readonly string[]): Promise<void> {
-  const flags = parseFlags(argv, ['once', 'interval', 'workflow', 'harness', 'model'], ['once'])
-  const once = flags.has('once')
-  const intervalRaw = optional(flags, 'interval')
-  const intervalMs = intervalRaw === undefined ? 1000 : positiveInteger(intervalRaw, '--interval')
-  const workflowRaw = optional(flags, 'workflow')
-  const workflowId = workflowRaw === undefined ? undefined : uuid(workflowRaw, '--workflow')
-  const worker = await createTicketWorker(flags)
-  if (once) {
-    if (await drainPendingDecision(worker)) return
-    const result = await tickManagedWorkflow(worker, workflowId)
-    if (!result.ok) throw new Error(result.error.detail)
-    printJson(result.value)
-    return
-  }
-
-  const stop = createStopToken()
-  const onSignal = (): void => stop.request()
-  process.on('SIGINT', onSignal)
-  process.on('SIGTERM', onSignal)
-  try {
-    while (!stop.requested) {
-      if (await drainPendingDecision(worker)) continue
-      const result = await tickManagedWorkflow(worker, workflowId)
-      if (!result.ok) throw new Error(result.error.detail)
-      if (result.value !== null) printJson(result.value)
-      else await interruptibleSleep(intervalMs, stop)
-    }
-  } finally {
-    process.off('SIGINT', onSignal)
-    process.off('SIGTERM', onSignal)
-  }
-}
-
-async function drainPendingDecision(
-  worker: ManagedTicketWorker,
-  taskId?: string,
-): Promise<boolean> {
-  if (worker.decide === undefined) return false
-  const pending = await tickPendingTicketTianwen(worker.decide, taskId)
-  if (!pending.ok) throw new Error(pending.error.detail)
-  if (pending.value === null) return false
-  printJson(pending.value)
-  return true
-}
-
-async function runTicketWorker(argv: readonly string[]): Promise<void> {
-  const flags = parseFlags(argv, ['once', 'interval', 'task', 'harness', 'model'], ['once'])
-  const once = flags.has('once')
-  const intervalRaw = optional(flags, 'interval')
-  const intervalMs = intervalRaw === undefined ? 1000 : positiveInteger(intervalRaw, '--interval')
-  const taskRaw = optional(flags, 'task')
-  const taskId = taskRaw === undefined ? undefined : uuid(taskRaw, '--task')
-  const worker = await createTicketWorker(flags)
-  if (once) {
-    if (await drainPendingDecision(worker, taskId)) return
-    const result = await tickManagedTicket(worker, taskId)
-    if (!result.ok) throw new Error(result.error.detail)
-    printJson(result.value)
-    return
-  }
-  const stop = createStopToken()
-  const onSignal = (): void => stop.request()
-  process.on('SIGINT', onSignal)
-  process.on('SIGTERM', onSignal)
-  try {
-    while (!stop.requested) {
-      if (await drainPendingDecision(worker, taskId)) continue
-      const result = await tickManagedTicket(worker, taskId)
-      if (!result.ok) throw new Error(result.error.detail)
-      if (result.value !== null) printJson(result.value)
-      else await interruptibleSleep(intervalMs, stop)
-    }
-  } finally {
-    process.off('SIGINT', onSignal)
-    process.off('SIGTERM', onSignal)
   }
 }
 
@@ -965,90 +541,6 @@ function actionGatewayDeps(checkTimeoutMs?: number): ManagedActionGatewayDeps {
     push: new GitCliPushGateway(),
     pullRequests: new GitHubProvider(),
     ...(checkTimeoutMs === undefined ? {} : { checkTimeoutMs }),
-  }
-}
-
-async function runActionGateway(argv: readonly string[]): Promise<void> {
-  const flags = parseFlags(
-    argv,
-    ['once', 'interval', 'reconcile', 'check-timeout-ms'],
-    ['once', 'reconcile'],
-  )
-  const once = flags.has('once')
-  const reconcile = flags.has('reconcile')
-  const intervalRaw = optional(flags, 'interval')
-  const intervalMs = intervalRaw === undefined ? 2000 : positiveInteger(intervalRaw, '--interval')
-  const timeoutRaw = optional(flags, 'check-timeout-ms')
-  const checkTimeoutMs =
-    timeoutRaw === undefined ? undefined : positiveInteger(timeoutRaw, '--check-timeout-ms')
-  const deps = actionGatewayDeps(checkTimeoutMs)
-
-  const step = async (): Promise<boolean> => {
-    if (reconcile) {
-      const reconciled = await reconcileUncertainActions(deps)
-      if (!reconciled.ok) throw new Error(reconciled.error.detail)
-      if (reconciled.value.length > 0) printJson(reconciled.value)
-    }
-    const result = await runActionGatewayOnce(deps)
-    if (!result.ok) throw new Error(result.error.detail)
-    if (result.value !== null) printJson(result.value)
-    return result.value !== null
-  }
-
-  if (once) {
-    await step()
-    return
-  }
-  const stop = createStopToken()
-  const onSignal = (): void => stop.request()
-  process.on('SIGINT', onSignal)
-  process.on('SIGTERM', onSignal)
-  try {
-    while (!stop.requested) {
-      const worked = await step()
-      if (!worked) await interruptibleSleep(intervalMs, stop)
-    }
-  } finally {
-    process.off('SIGINT', onSignal)
-    process.off('SIGTERM', onSignal)
-  }
-}
-
-function checkGatewayDeps(intervalMs: number): ManagedCheckGatewayDeps {
-  return {
-    checks: new GitHubProvider(),
-    pollIntervalMs: intervalMs,
-  }
-}
-
-async function runActionCheckGateway(argv: readonly string[]): Promise<void> {
-  const flags = parseFlags(argv, ['once', 'interval'], ['once'])
-  const once = flags.has('once')
-  const intervalRaw = optional(flags, 'interval')
-  const intervalMs = intervalRaw === undefined ? 10_000 : positiveInteger(intervalRaw, '--interval')
-  const deps = checkGatewayDeps(intervalMs)
-  const step = async (): Promise<boolean> => {
-    const result = await runCheckGatewayOnce(deps)
-    if (!result.ok) throw new Error(result.error.detail)
-    if (result.value !== null) printJson(result.value)
-    return result.value !== null
-  }
-  if (once) {
-    await step()
-    return
-  }
-  const stop = createStopToken()
-  const onSignal = (): void => stop.request()
-  process.on('SIGINT', onSignal)
-  process.on('SIGTERM', onSignal)
-  try {
-    while (!stop.requested) {
-      const worked = await step()
-      if (!worked) await interruptibleSleep(intervalMs, stop)
-    }
-  } finally {
-    process.off('SIGINT', onSignal)
-    process.off('SIGTERM', onSignal)
   }
 }
 

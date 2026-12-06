@@ -1669,7 +1669,7 @@ export function buildTicketViewModel(
       canCancel: !isTerminal,
       logsPayload: { ticket, stages, events, decisions, checkTargets, evidence: data.evidence },
       cliStatusCmd: `pnpm keel managed ticket-status ${ticket.id}`,
-      cliTimelineCmd: `pnpm keel managed ticket-stages ${ticket.id}`,
+      cliTimelineCmd: `pnpm keel managed ticket-status ${ticket.id}`,
     },
   }
 }

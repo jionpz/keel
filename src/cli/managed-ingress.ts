@@ -5,12 +5,19 @@ import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import type { IssueCommentPage } from '../contracts/issue-gateway.js'
 import type { ManagedWorkflowStatus } from '../contracts/managed.js'
 import type { PullRequestStateGateway } from '../contracts/pull-request-state.js'
+import {
+  clearIssueIntakeStatus,
+  pruneClosedOrUnlabeledIntakeStatuses,
+  syncIssueIntakeVisibility,
+} from '../control/intake-visibility.js'
+import { drainIssueWriteback } from '../control/issue-writeback.js'
 import { observeBoundPullRequest } from '../control/managed/check-reconcile.js'
 import { listCheckEvidence, type ManagedCheckTargetRecord } from '../control/managed/check-store.js'
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
 import {
   recordIntakeSpecSupplements,
   selectTrustedIntakeSupplements,
+  syncManagedSpecSupplements,
 } from '../control/managed/spec-supplement-sync.js'
 import {
   cancelManagedWorkflow,
@@ -22,18 +29,29 @@ import {
   normalizeTrustedSpecAuthors,
   sanitizeIssueBodyForSpec,
 } from '../control/trusted-comments.js'
+import type { ModelRoutingSettings } from '../execution/model-routing.js'
 import { asRole } from '../fact/db.js'
-import type { IssueInfo } from '../fact/github-provider.js'
+import { resolveGitHubToken, type TokenResolver } from '../fact/github-auth.js'
+import { GitHubProvider, type IssueInfo, type IssueList } from '../fact/github-provider.js'
+import { parseRemoteUrl } from '../fact/github-remote.js'
 import { resolveKeelHome } from '../fact/project-root.js'
-import type {
-  ManagedIngressConfig,
-  ManagedRedriveCandidate,
-  PollIssueInput,
-  PollIssueOutcome,
-  RepoRow,
+import type { ResidentLock } from '../fact/resident-lock.js'
+import {
+  createSafeDetail,
+  type ManagedIngressConfig,
+  type ManagedRedriveCandidate,
+  type PollerDeps,
+  type PollerIntakeVisibilityHooks,
+  type PollerSignalSource,
+  type PollIssueInput,
+  type PollIssueOutcome,
+  type RepoRow,
+  type StopToken,
 } from '../ingress/poller.js'
 import type { CancelOutcome, IngestedTask, IssueState } from '../ingress/reconcile.js'
 import { sha256Text } from '../shared/canonical-json.js'
+import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
+import type { HarnessId } from './harness-options.js'
 
 const MAX_ROUTE_PACKAGE_BYTES = 2 * 1024 * 1024
 const MAX_REQUEST_CHARS = 16000
@@ -508,4 +526,290 @@ export async function runManagedIssue(
     now,
   })
   return ok({ created: true })
+}
+
+export const DEFAULT_MAX_RUNNING_RUNS = 3
+export const MAX_INGRESS_CONCURRENCY = 64
+
+/** 所有已注册的 github repo —— serve ingress 的扫描范围。 */
+export async function loadGithubRepos(): Promise<readonly RepoRow[]> {
+  return asRole('keel_control', async (c) => {
+    const r = await c.query<RepoRow>(
+      `SELECT id, remote_url, default_branch, issue_label, issue_dependency_check, issue_writeback,
+              ingress_engine, local_path, route_package_path, default_scope_paths
+       FROM repo
+       WHERE provider = 'github'
+       ORDER BY created_at, id`,
+    )
+    return r.rows
+  })
+}
+
+export interface PollerMainDeps {
+  readonly listRepos?: () => Promise<readonly RepoRow[]>
+  readonly listIssues?: (repo: RepoRow) => Promise<Result<IssueList>>
+  readonly managedPreflight?: (repo: RepoRow) => Promise<Result<ManagedIngressConfig>>
+  readonly managedWorkflowStatus?: (
+    repoId: string,
+    externalRef: string,
+  ) => Promise<string | undefined>
+  readonly managedRedriveCandidate?: (
+    repoId: string,
+    externalRef: string,
+  ) => Promise<ManagedRedriveCandidate | undefined>
+  readonly runManagedIssue?: (input: PollIssueInput) => Promise<Result<PollIssueOutcome>>
+  readonly now?: () => string
+  readonly log?: (line: Record<string, unknown>) => void
+  readonly signals?: PollerSignalSource
+  readonly sleep?: (ms: number, stop: StopToken) => Promise<void>
+  readonly closeDb?: () => Promise<void>
+  readonly tokenResolver?: TokenResolver
+  readonly acquireLock?: () => Promise<ResidentLock | null>
+  readonly listIngestedTasks?: () => Promise<readonly IngestedTask[]>
+  readonly issueState?: (remoteUrl: string, issueNumber: number) => Promise<Result<IssueState>>
+  readonly cancelTask?: (
+    task: IngestedTask,
+    issue: IssueState,
+    now: string,
+  ) => Promise<Result<CancelOutcome>>
+  readonly provider?: GitHubProvider
+  readonly intakeVisibility?: PollerIntakeVisibilityHooks
+  readonly maintain?: () => Promise<void>
+}
+
+async function missingTokenHosts(
+  listRepos: () => Promise<readonly RepoRow[]>,
+  tokenResolver: TokenResolver | undefined,
+): Promise<readonly string[]> {
+  const resolve = tokenResolver ?? resolveGitHubToken
+
+  const hosts = new Set<string>()
+  for (const repo of await listRepos()) {
+    const parsed = parseRemoteUrl(repo.remote_url)
+    if (parsed.ok) hosts.add(parsed.value.host)
+  }
+
+  const missing: string[] = []
+  for (const host of hosts) {
+    let token: string | undefined
+    try {
+      token = await resolve(host)
+    } catch {
+      token = undefined
+    }
+    if ((token ?? '').trim() === '') missing.push(host)
+  }
+  return missing
+}
+
+export interface BuildPollerRuntimeOptions {
+  readonly harness: HarnessId
+  readonly model?: string
+  readonly modelRouting?: ModelRoutingSettings
+  readonly reviewRework?: ReviewReworkConfig
+  readonly deps?: PollerMainDeps
+  readonly now?: () => string
+  readonly log?: (line: Record<string, unknown>) => void
+}
+
+export interface BuiltPollerRuntime {
+  readonly deps: PollerDeps
+  readonly missingHosts: readonly string[]
+}
+
+/** 构造 managed ingress 的真实依赖，并做启动前凭据预检。 */
+export async function buildPollerRuntime(
+  options: BuildPollerRuntimeOptions,
+): Promise<BuiltPollerRuntime> {
+  if (options.reviewRework === undefined) {
+    const parsed = parseReviewReworkConfig(process.env)
+    if (!parsed.ok) throw new Error(parsed.error.detail)
+  }
+  const deps = options.deps ?? {}
+  const listRepos = deps.listRepos ?? loadGithubRepos
+  const provider =
+    deps.provider ??
+    new GitHubProvider(
+      deps.tokenResolver === undefined ? {} : { tokenResolver: deps.tokenResolver },
+    )
+  const now = options.now ?? deps.now ?? (() => new Date().toISOString())
+  const log = options.log ?? deps.log ?? ((line) => console.log(JSON.stringify(line)))
+  const pollerDeps: PollerDeps = {
+    maintain:
+      deps.maintain ??
+      (async () => {
+        await drainIssueWriteback(provider, now())
+        await syncManagedSpecSupplements(provider, now())
+      }),
+    listRepos,
+    listIssues:
+      deps.listIssues ?? ((repo) => provider.listOpenIssues(repo.remote_url, repo.issue_label)),
+    managed: {
+      preflight: deps.managedPreflight ?? ((repo) => managedIngressPreflight(repo)),
+      workflowStatus: deps.managedWorkflowStatus ?? findManagedIssueWorkflowStatus,
+      redriveCandidate:
+        deps.managedRedriveCandidate ??
+        ((repoId, ref) => findManagedRedriveCandidate(repoId, ref, { gateway: provider })),
+    },
+    runIssue: async (input) => {
+      const res = await (
+        deps.runManagedIssue ??
+        ((item) =>
+          runManagedIssue(item, {
+            getIssue: (u, n) => provider.getIssue(u, n),
+            listIssueComments: (u, n) => provider.listIssueComments(u, n),
+            now,
+          }))
+      )(input)
+      if (deps.runManagedIssue === undefined && res.ok && res.value.created) {
+        await drainIssueWriteback(provider, now())
+      }
+      return res
+    },
+    now,
+    log,
+    reconcile: {
+      listIngestedTasks: deps.listIngestedTasks ?? loadIngestedManagedWorkflows,
+      issueState:
+        deps.issueState ??
+        (async (remoteUrl, issueNumber) => {
+          const issue = await provider.getIssue(remoteUrl, issueNumber)
+          if (!issue.ok) return issue
+          return ok({ state: issue.value.state, closedAt: issue.value.closedAt })
+        }),
+      cancelTask:
+        deps.cancelTask ??
+        (async (task, issue, roundNow) => {
+          const res = await cancelManagedIssueWorkflow(task, issue, roundNow)
+          if (res.ok && res.value.advanced) {
+            await drainIssueWriteback(provider, roundNow)
+          }
+          return res
+        }),
+      redactDetail: createSafeDetail(),
+      now,
+      log,
+    },
+    intakeVisibility:
+      deps.intakeVisibility ?? createDefaultIntakeVisibilityHooks(provider, now, log),
+  }
+  return {
+    deps: pollerDeps,
+    missingHosts: await missingTokenHosts(listRepos, deps.tokenResolver),
+  }
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function createDefaultIntakeVisibilityHooks(
+  provider: GitHubProvider,
+  now: () => string,
+  log: (line: Record<string, unknown>) => void,
+): PollerIntakeVisibilityHooks {
+  return {
+    onBlockedDependency: async (ctx, openBlockers) => {
+      if (!UUID_RE.test(ctx.repoId)) return
+      let blockerNumbers: readonly number[] = []
+      if (ctx.issueWriteback !== 'off') {
+        const listed = await provider.listOpenBlockingIssueNumbers(ctx.remoteUrl, ctx.issueNumber)
+        if (listed.ok) blockerNumbers = listed.value
+      }
+      const outcome = await syncIssueIntakeVisibility({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        issueNumber: ctx.issueNumber,
+        issueTitle: ctx.issueTitle,
+        status: 'blocked_dependency',
+        reason: `存在 ${openBlockers} 个未关闭的前置依赖`,
+        blockerNumbers,
+        ...(ctx.issueWriteback === undefined ? {} : { issueWriteback: ctx.issueWriteback }),
+        gateway: provider,
+        now: now(),
+      })
+      if (outcome.action === 'comment_error') {
+        log({
+          ts: now(),
+          event: 'intake_visibility_comment_error',
+          ref: ctx.externalRef,
+          status: 'blocked_dependency',
+          detail: outcome.errorDetail,
+        })
+      }
+    },
+    onQueuedCapacity: async (ctx, activeCount, concurrencyLimit) => {
+      if (!UUID_RE.test(ctx.repoId)) return
+      const outcome = await syncIssueIntakeVisibility({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        issueNumber: ctx.issueNumber,
+        issueTitle: ctx.issueTitle,
+        status: 'queued_capacity',
+        reason: '并发槽位已满，等待空闲名额',
+        activeCount,
+        concurrencyLimit,
+        ...(ctx.issueWriteback === undefined ? {} : { issueWriteback: ctx.issueWriteback }),
+        gateway: provider,
+        now: now(),
+      })
+      if (outcome.action === 'comment_error') {
+        log({
+          ts: now(),
+          event: 'intake_visibility_comment_error',
+          ref: ctx.externalRef,
+          status: 'queued_capacity',
+          detail: outcome.errorDetail,
+        })
+      }
+    },
+    onFilteredOut: async (ctx, reason) => {
+      if (!UUID_RE.test(ctx.repoId)) return
+      const outcome = await syncIssueIntakeVisibility({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        issueNumber: ctx.issueNumber,
+        issueTitle: ctx.issueTitle,
+        status: 'filtered_out',
+        reason,
+        ...(ctx.issueWriteback === undefined ? {} : { issueWriteback: ctx.issueWriteback }),
+        gateway: provider,
+        now: now(),
+      })
+      if (outcome.action === 'comment_error') {
+        log({
+          ts: now(),
+          event: 'intake_visibility_comment_error',
+          ref: ctx.externalRef,
+          status: 'filtered_out',
+          detail: outcome.errorDetail,
+        })
+      }
+    },
+    onAcceptedOrExisting: async (ctx) => {
+      if (!UUID_RE.test(ctx.repoId)) return
+      await clearIssueIntakeStatus(ctx.repoId, ctx.remoteUrl, ctx.issueNumber, {
+        resolution: 'accepted',
+        ...(ctx.issueWriteback === undefined ? {} : { issueWriteback: ctx.issueWriteback }),
+        gateway: provider,
+      })
+    },
+    onWaitingBaselineLock: async (ctx) => {
+      if (!UUID_RE.test(ctx.repoId)) return
+      await syncIssueIntakeVisibility({
+        repoId: ctx.repoId,
+        remoteUrl: ctx.remoteUrl,
+        issueNumber: ctx.issueNumber,
+        issueTitle: ctx.issueTitle,
+        status: 'queued_capacity',
+        reason: '等待同仓基线准备完成，下一轮自动重试',
+        activeCount: null,
+        concurrencyLimit: null,
+        issueWriteback: 'off',
+        now: now(),
+      })
+    },
+    onRepoOpenIssuesScanned: async (repoId, openIssueNumbers) => {
+      if (!UUID_RE.test(repoId)) return
+      await pruneClosedOrUnlabeledIntakeStatuses(repoId, openIssueNumbers)
+    },
+  }
 }

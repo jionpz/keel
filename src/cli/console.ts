@@ -21,7 +21,6 @@
 import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { queryRepoQueueStatusWithQuery } from '../control/intake-visibility.js'
-import { handleAutomationApiRequest } from '../control/managed/automation-api.js'
 import { reconcileManagedPullRequest } from '../control/managed/check-reconcile.js'
 import {
   answerCheckReobservation,
@@ -63,7 +62,7 @@ import {
 } from './console-page.js'
 import { collectDoctorReport, type DoctorDeps, type DoctorReport } from './doctor.js'
 import { resolveHarness } from './harness-options.js'
-import { githubPrGatewaysFromEnv, resolveGitHubPrGateways } from './pr-gateways.js'
+import { resolveGitHubPrGateways } from './pr-gateways.js'
 
 const DEFAULT_PORT = 4321
 const DEFAULT_HOST = '127.0.0.1'
@@ -867,15 +866,6 @@ export function createConsoleHandler(
     const method = req.method ?? 'GET'
     const url = new URL(req.url ?? '/', URL_BASE)
     const path = url.pathname
-
-    // ── 外部自动化受限令牌通道（与控制台 Cookie / 浏览器 4 道 CSRF 彻底隔离） ─
-    if (path.startsWith('/api/v1/automation/')) {
-      await handleAutomationApiRequest(req, res, {
-        boundHost,
-        ...githubPrGatewaysFromEnv(),
-      })
-      return
-    }
 
     const cookie = headerValue(req, 'cookie')
     const authenticated = auth.isValid(cookie)

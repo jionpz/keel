@@ -17,12 +17,12 @@ import {
   cancelManagedIssueWorkflow,
   findManagedIssueWorkflowStatus,
   findManagedRedriveCandidate,
+  loadGithubRepos,
   loadIngestedManagedWorkflows,
   MANAGED_REDRIVE_CANCEL_MARKER,
   managedIngressPreflight,
   runManagedIssue,
 } from './managed-ingress.js'
-import { loadGithubRepos } from './poller.js'
 
 const run = promisify(execFile)
 
