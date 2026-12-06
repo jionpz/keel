@@ -323,8 +323,23 @@ export async function readServiceStatus(
       ]),
     }
 
+    // 已被 workflow-cancel 显式关闭的失败工单属于历史记录，不应继续把服务标为 degraded
+    const activeFailedTickets = await scalar(
+      c,
+      `SELECT count(*)::int AS count
+       FROM managed_ticket_task t
+       WHERE t.status = 'FAILED'
+         AND NOT EXISTS (
+           SELECT 1
+           FROM managed_workflow_node n
+           JOIN managed_workflow w ON w.id = n.workflow_id
+           WHERE n.ticket_task_id = t.id
+             AND n.graph_version = w.current_graph_version
+             AND w.status = 'CANCELLED'
+         )`,
+    )
     const deadLetter = {
-      tickets: queues.tickets.FAILED ?? 0,
+      tickets: activeFailedTickets,
       workflows: queues.workflows.FAILED ?? 0,
       outbox: queues.outbox.FAILED ?? 0,
       managedTasks: queues.managed_tasks.FAILED ?? 0,

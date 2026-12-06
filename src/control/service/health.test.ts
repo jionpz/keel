@@ -212,4 +212,77 @@ describe('service health', () => {
     )
     expect(rows.rows[0]?.count).toBe(0)
   })
+
+  it('已取消工作流下的历史 FAILED ticket 不计入活跃 dead_letter，未取消时仍标记 degraded', async () => {
+    await recordRequired()
+    const repoId = randomUUID()
+    const packageDigest = sha256CanonicalJson({})
+    const cancelledWorkflowId = randomUUID()
+    const cancelledTicketId = randomUUID()
+    const cancelledNodeId = randomUUID()
+    const activeTicketId = randomUUID()
+
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO repo(id,provider,remote_url,default_branch)
+         VALUES($1,'local',$2,'main')`,
+        [repoId, `file:///tmp/health-cancelled-${repoId}`],
+      )
+      await c.query('INSERT INTO managed_package(digest,body) VALUES($1,$2::jsonb)', [
+        packageDigest,
+        '{}',
+      ])
+      await c.query(
+        `INSERT INTO managed_workflow(
+           id,repo_id,package_digest,repo_config_digest,baseline_commit,worktree_root,
+           request,scope_paths,completion_target,status,current_graph_version
+         ) VALUES($1,$2,$3,$4,$5,'/tmp/health-cancelled-wf','cancelled wf','["README.md"]'::jsonb,
+                  'pr_ready','CANCELLED',1)`,
+        [cancelledWorkflowId, repoId, packageDigest, HASH, 'c'.repeat(40)],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_graph(workflow_id,version,plan_digest,plan)
+         VALUES($1,1,$2,'{}'::jsonb)`,
+        [cancelledWorkflowId, HASH],
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_task(
+           id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
+           worktree_path,current_stage,status
+         ) VALUES($1,$2,$3,'cancelled-failed-ticket','cancelled failed ticket',$4,
+                  '/tmp/health-cancelled-wt','execute','FAILED')`,
+        [cancelledTicketId, repoId, packageDigest, 'd'.repeat(40)],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_node(
+           id,workflow_id,graph_version,node_key,ticket_id,ticket_title,
+           ticket_size,depends_on,scope_paths,acceptance,status,ticket_task_id
+         ) VALUES($1,$2,1,'n1','cancelled-failed-ticket','cancelled failed ticket',
+                  'S','[]'::jsonb,'["README.md"]'::jsonb,'["ok"]'::jsonb,'CANCELLED',$3)`,
+        [cancelledNodeId, cancelledWorkflowId, cancelledTicketId],
+      )
+    })
+
+    const cleanStatus = await readServiceStatus({ now: NOW, staleAfterMs: 30_000 })
+    expect(cleanStatus.queues.tickets.FAILED).toBe(1)
+    expect(cleanStatus.dead_letter.tickets).toBe(0)
+    expect(cleanStatus.state).toBe('healthy')
+    expect(cleanStatus.ok).toBe(true)
+
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO managed_ticket_task(
+           id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
+           worktree_path,current_stage,status
+         ) VALUES($1,$2,$3,'active-failed-ticket','active failed ticket',$4,
+                  '/tmp/health-active-wt','execute','FAILED')`,
+        [activeTicketId, repoId, packageDigest, 'e'.repeat(40)],
+      )
+    })
+
+    const degradedStatus = await readServiceStatus({ now: NOW, staleAfterMs: 30_000 })
+    expect(degradedStatus.queues.tickets.FAILED).toBe(2)
+    expect(degradedStatus.dead_letter.tickets).toBe(1)
+    expect(degradedStatus.state).toBe('degraded')
+  })
 })
