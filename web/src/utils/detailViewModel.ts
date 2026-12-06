@@ -500,6 +500,50 @@ function latestCheckTarget(targets: readonly CheckTargetRecord[]): CheckTargetRe
   return best
 }
 
+const PR_DOWNGRADE_HANDOFF_KEYS = {
+  'merge_pr.redline': 'redline_downgrade',
+  'merge_pr.elevated_review': 'elevated_review_downgrade',
+  'merge_pr.commit_policy': 'commit_policy_downgrade',
+  'merge_pr.review_rework_limit': 'pr_review_limit_downgrade',
+}
+
+function resolvePrDecisionBinding(
+  targets: readonly CheckTargetRecord[],
+  handoff: TicketDetailResponse['ticket']['handoff'],
+  decision: DecisionRequestRecord,
+): Pick<CheckTargetRecord, 'head_sha' | 'pr_number'> | null {
+  const isFullSha = (sha: unknown): sha is string =>
+    typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha)
+
+  // 与 resolveBoundPrForTask 一致，检查目标按 READY 优先、创建时间降序绑定。
+  let bound: CheckTargetRecord | null = null
+  for (const target of targets) {
+    if (
+      !bound ||
+      (target.status === 'READY' && bound.status !== 'READY') ||
+      ((target.status === 'READY') === (bound.status === 'READY') &&
+        Date.parse(target.created_at) > Date.parse(bound.created_at))
+    ) {
+      bound = target
+    }
+  }
+  if (bound) return isFullSha(bound.head_sha) ? bound : null
+  if (!handoff) return null
+
+  let legacyBinding: Pick<CheckTargetRecord, 'head_sha' | 'pr_number'> | null = null
+  for (const [category, key] of Object.entries(PR_DOWNGRADE_HANDOFF_KEYS)) {
+    const entry = handoff[key]
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const { head_sha, pr_number, decision_request_id } = entry as Record<string, unknown>
+    if (!isFullSha(head_sha) || typeof pr_number !== 'number') continue
+    if (decision_request_id === decision.id) return { head_sha, pr_number }
+    if (decision_request_id == null && category === decision.action_category) {
+      legacyBinding = { head_sha, pr_number }
+    }
+  }
+  return legacyBinding
+}
+
 function canReobserveCheckTarget(
   target: CheckTargetRecord | null,
   decisions: readonly DecisionRequestRecord[] = [],
@@ -1254,69 +1298,43 @@ export function buildTicketViewModel(
     const prop = propByReqRev.get(`${activeDecision.id}:${activeDecision.revision}`)
     const tianwenNote =
       prop && typeof prop.payload?.rationale === 'string' ? prop.payload.rationale : null
-    const handoffObj = ticket.handoff && typeof ticket.handoff === 'object' ? ticket.handoff : null
-    let prHeadSha: string | null = null
-    let prNumber: number | null = null
-    if (handoffObj) {
-      for (const key of [
-        'redline_downgrade',
-        'elevated_review_downgrade',
-        'pr_review_limit_downgrade',
-      ]) {
-        const entry = handoffObj[key]
-        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-          const rec = entry as Record<string, unknown>
-          if (typeof rec.head_sha === 'string' && /^[a-f0-9]{40}$/.test(rec.head_sha)) {
-            prHeadSha = rec.head_sha
-          }
-          if (typeof rec.pr_number === 'number') {
-            prNumber = rec.pr_number
-          }
-          if (prHeadSha !== null) break
-        }
-      }
-    }
-    if (prHeadSha === null && checkTargets.length > 0) {
-      const latestCt = checkTargets[checkTargets.length - 1]
-      if (latestCt && /^[a-f0-9]{40}$/.test(latestCt.head_sha)) {
-        prHeadSha = latestCt.head_sha
-        prNumber = prNumber ?? latestCt.pr_number
-      }
-    }
-    if (activeDecision.action_category?.startsWith('merge_pr.') && prHeadSha !== null) {
-      const requireExplicitChoice =
-        activeDecision.action_category === 'merge_pr.redline' ||
-        activeDecision.action_category === 'merge_pr.elevated_review'
+    if (activeDecision.action_category?.startsWith('merge_pr.')) {
+      const binding = resolvePrDecisionBinding(checkTargets, ticket.handoff, activeDecision)
+      const prHeadSha = binding?.head_sha ?? null
       gate = {
         kind: 'managed_pr_decision',
         requestId: activeDecision.id,
         revision: activeDecision.revision,
         headSha: prHeadSha,
-        prNumber,
+        prNumber: binding?.pr_number ?? null,
         question: activeDecision.question,
-        suggestedOptionId: requireExplicitChoice ? null : 'approve',
-        options: [
-          {
-            id: 'approve',
-            label: '批准合并当前 PR',
-            consequence: `自动合并当前提交 ${prHeadSha.slice(0, 8)} 对应的 PR。`,
-          },
-          {
-            id: 'rework',
-            label: '带修改意见退回返工',
-            consequence: '退回开发阶段按意见修改，并重新运行验证与代码评审（意见必填）。',
-          },
-          {
-            id: 'reject',
-            label: '否决并关闭 PR',
-            consequence: '关闭远端 PR 并取消此任务，取消后不可恢复（理由必填）。',
-          },
-        ],
+        suggestedOptionId: null,
+        options: prHeadSha
+          ? [
+              {
+                id: 'approve',
+                label: '批准合并当前 PR',
+                consequence: `自动合并当前提交 ${prHeadSha.slice(0, 8)} 对应的 PR。`,
+              },
+              {
+                id: 'rework',
+                label: '带修改意见退回返工',
+                consequence: '退回开发阶段按意见修改，并重新运行验证与代码评审（意见必填）。',
+              },
+              {
+                id: 'reject',
+                label: '否决并关闭 PR',
+                consequence: '关闭远端 PR 并取消此任务，取消后不可恢复（理由必填）。',
+              },
+            ]
+          : [],
         tianwenNote,
-        cliCommands: [
-          `pnpm keel managed ticket-pr-decide ${ticket.id} --decision approve --head-sha ${prHeadSha}`,
-          `pnpm keel managed ticket-pr-decide ${ticket.id} --decision rework --head-sha ${prHeadSha} --feedback "<修改意见>"`,
-        ],
+        cliCommands: prHeadSha
+          ? [
+              `pnpm keel managed ticket-pr-decide ${ticket.id} --decision approve --head-sha ${prHeadSha}`,
+              `pnpm keel managed ticket-pr-decide ${ticket.id} --decision rework --head-sha ${prHeadSha} --feedback "<修改意见>"`,
+            ]
+          : [],
       }
     } else if (activeDecision.action_category === 'check_reobservation') {
       const targetIdForCli = latestCt?.id ?? '<target-id>'
@@ -1444,7 +1462,9 @@ export function buildTicketViewModel(
             : '决策与协作记录',
       dialogueHint:
         gate?.kind === 'managed_pr_decision'
-          ? '当前 PR 需要你确认；批准后系统将自动合并。'
+          ? gate.headSha
+            ? '当前 PR 需要你确认；批准后系统将自动合并。'
+            : '当前决策缺少对应的 PR 提交证据，暂时无法提交。'
           : gate?.kind === 'managed_decision'
             ? '当前正在等待人工裁决，选择选项后即可提交并推进阶段。'
             : gate?.kind === 'managed_override'
