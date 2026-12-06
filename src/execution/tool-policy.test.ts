@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
 import {
-  KEEL_STAGE_PROFILE,
   parseToolPolicy,
-  resolveKeelStageToolPolicy,
   resolveNeedsToolPolicy,
   resolveToolPolicy,
   stageNeedsHaveShell,
@@ -205,18 +203,6 @@ describe('tool policy 解析与解析器', () => {
       inventory: ['Read', 'Write', 'Bash', 'Agent'],
     })
     expect(agent.ok && agent.value.native_tools).toContain('Agent')
-  })
-
-  it('Keel 阶段映射到 jstack profile', () => {
-    const policy = makePolicy()
-    const r = resolveKeelStageToolPolicy(policy, 'develop', {
-      harness: 'pi',
-      inventory: ['read', 'write', 'bash', 'Agent'],
-    })
-    expect(r.ok).toBe(true)
-    if (!r.ok) return
-    expect(r.value.profile).toBe('developer')
-    expect(KEEL_STAGE_PROFILE.qa).toBe('verifier')
   })
 
   it('未知 profile 和缺失阶段引用都拒绝', () => {

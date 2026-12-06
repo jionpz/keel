@@ -18,7 +18,7 @@ import {
   openDecisionRequestForTicket,
   resolveCheckReobservationDecision,
 } from './decision-store.js'
-import { ticketEvent } from './ticket-store.js'
+import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 
 function decisionKey(task: ManagedTicketTask, target: ManagedCheckTargetRecord): string {
   return `check-reobserve.${sha256CanonicalJson({
@@ -207,6 +207,12 @@ export async function answerCheckReobservation(
         )
       }
       const status = reobserve ? 'CHECKING' : 'PR_CHECKS_FAILED'
+      assertManagedTicketStatusTransition(
+        task.status,
+        status,
+        reobserve ? 'ManualReobserve' : undefined,
+        { allowSameNonTerminal: true },
+      )
       await c.query(
         `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,
            pending_decision_revision=NULL,updated_at=$3 WHERE id=$1`,

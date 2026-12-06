@@ -65,7 +65,11 @@ import {
   type ManagedTicketWorker,
   tickManagedTicket,
 } from './ticket-runtime.js'
-import { getManagedTicketTask, ticketEvent } from './ticket-store.js'
+import {
+  assertManagedTicketStatusTransition,
+  getManagedTicketTask,
+  ticketEvent,
+} from './ticket-store.js'
 import {
   commitExists,
   committedRepoConfigDigest,
@@ -78,6 +82,7 @@ import {
   snapshotAndResetWorktree,
 } from './ticket-workspace.js'
 import {
+  assertManagedWorkflowStatusTransition,
   attachNodeTicket,
   claimIssue,
   claimManagedWorkflow,
@@ -631,6 +636,9 @@ async function commitPlanLocked(
       if (!claimed.ok) throw claimed.error
     }
   }
+  assertManagedWorkflowStatusTransition(current.status, 'READY', 'CommitPlan', {
+    allowSameNonTerminal: current.status === 'READY',
+  })
   await c.query(
     `UPDATE managed_workflow SET status='READY',current_graph_version=$2,
        lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now()
@@ -1309,6 +1317,7 @@ async function archiveNode(
         evidence,
       })
       if (workflow.completion_target === 'merged') {
+        assertManagedTicketStatusTransition(ticket.status, 'DONE', 'ArchiveMerged')
         const doneTicket = await c.query(
           `UPDATE managed_ticket_task SET status='DONE',updated_at=now()
            WHERE id=$1 AND status='MERGED'`,
@@ -1733,6 +1742,7 @@ export async function retryManagedWorkflow(
         }
         const extendedMaxAttempts =
           workflow.attempts >= workflow.max_attempts ? workflow.attempts + 5 : null
+        assertManagedWorkflowStatusTransition(workflow.status, 'ROUTING', 'WorkflowReplan')
         await c.query(
           `UPDATE managed_workflow SET status='ROUTING',last_error=NULL,
              max_attempts=COALESCE($2, max_attempts),
@@ -1861,12 +1871,14 @@ export async function retryManagedWorkflow(
             })
           }
         }
-        if (ticket.status === 'PAUSED')
+        if (ticket.status === 'PAUSED') {
+          assertManagedTicketStatusTransition(ticket.status, 'READY', 'ResumeTicket')
           await c.query(
             `UPDATE managed_ticket_task SET status='READY',last_error=NULL,
                lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
             [ticket.id],
           )
+        }
         await c.query(
           `UPDATE managed_workflow_node SET status='READY',last_error=NULL,updated_at=now()
            WHERE id=$1`,
@@ -1883,6 +1895,9 @@ export async function retryManagedWorkflow(
       }
       const extendedMaxAttempts =
         workflow.attempts >= workflow.max_attempts ? workflow.attempts + 5 : null
+      assertManagedWorkflowStatusTransition(workflow.status, 'READY', undefined, {
+        allowSameNonTerminal: true,
+      })
       await c.query(
         `UPDATE managed_workflow SET status='READY',last_error=NULL,
            max_attempts=COALESCE($2, max_attempts),

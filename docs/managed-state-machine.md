@@ -175,7 +175,7 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 
 下列两张转移表与 [`src/control/managed/state-machine.ts`](../src/control/managed/state-machine.ts) 逐行双向同步，由 `pnpm run check:transitions` 强制门禁校验（C4）。
 
-### Workflow 状态转移表（MW-001 ~ MW-020）
+### Workflow 状态转移表（MW-001 ~ MW-034）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -199,8 +199,22 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MW-018` | `WAITING_HUMAN` | `WorkflowCancel` | `CANCELLED` | 静止边界校验通过且 graph_version 匹配 |
 | `MW-019` | `WAITING_GATEWAY` | `WorkflowCancel` | `CANCELLED` | 静止边界校验通过且 graph_version 匹配 |
 | `MW-020` | `PAUSED` | `WorkflowCancel` | `CANCELLED` | 静止边界校验通过且 graph_version 匹配 |
+| `MW-021` | `WAITING_HUMAN` | `ClaimWorkflow` | `RUNNING` | 节点状态更新后由协调认领触发同步 |
+| `MW-022` | `WAITING_GATEWAY` | `ClaimWorkflow` | `RUNNING` | 网关结果落盘后由协调认领触发同步 |
+| `MW-023` | `PAUSED` | `ClaimWorkflow` | `RUNNING` | 子任务恢复或检查重跑后触发同步认领 |
+| `MW-024` | `ROUTING` | `WorkflowFailed` | `FAILED` | 规划尝试预算耗尽且无已归档进度 |
+| `MW-025` | `ROUTING` | `AggregatePaused` | `PAUSED` | 规划尝试预算耗尽且保留已归档进度 |
+| `MW-026` | `READY` | `WorkflowFailed` | `FAILED` | 认领前确认 attempts 耗尽且无已归档进度 |
+| `MW-027` | `READY` | `AggregatePaused` | `PAUSED` | 认领前确认 attempts 耗尽且保留已归档进度 |
+| `MW-028` | `READY` | `AggregateWaitingHuman` | `WAITING_HUMAN` | CI 返工超限等子事件升级人工确认 |
+| `MW-029` | `PAUSED` | `AggregateWaitingHuman` | `WAITING_HUMAN` | CI 返工超限等子事件升级人工确认 |
+| `MW-030` | `WAITING_GATEWAY` | `AggregateWaitingHuman` | `WAITING_HUMAN` | CI 返工超限等子事件升级人工确认 |
+| `MW-031` | `WAITING_HUMAN` | `AggregateWaitingGateway` | `WAITING_GATEWAY` | PR 人工批准入队 merge_pr 网关执行 |
+| `MW-032` | `READY` | `AggregateWaitingGateway` | `WAITING_GATEWAY` | PR 批准入队 merge_pr 网关执行 |
+| `MW-033` | `PAUSED` | `AggregateWaitingGateway` | `WAITING_GATEWAY` | PR 批准入队 merge_pr 网关执行 |
+| `MW-034` | `RUNNING` | `RoutingBackoff` | `ROUTING` | ROUTING 规划暂时不可用按退避回退重排 |
 
-### Ticket 状态转移表（MT-001 ~ MT-032）
+### Ticket 状态转移表（MT-001 ~ MT-053）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -236,9 +250,30 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MT-030` | `PR_READY` | `CancelTicket` | `CANCELLED` | 人工 reject 关 PR 或工作流取消 |
 | `MT-031` | `PR_CHECKS_FAILED` | `ManualReobserve` | `CHECKING` | 人工批准重新观测同一提交 required checks |
 | `MT-032` | `MERGED` | `ArchiveMerged` | `DONE` | completion_target=merged 节点归档收口 |
+| `MT-033` | `READY` | `FailTicket` | `FAILED` | 认领前确认 attempts 耗尽且无重试预算 |
+| `MT-034` | `READY` | `PauseTicket` | `PAUSED` | 人工暂停尚未认领的任务 |
+| `MT-035` | `WAITING_HUMAN` | `PauseTicket` | `PAUSED` | 人工暂停等待人工决策的任务 |
+| `MT-036` | `PR_OPENED` | `PauseTicket` | `PAUSED` | 人工暂停已开 PR 待检任务 |
+| `MT-037` | `CHECKING` | `PauseTicket` | `PAUSED` | 人工暂停 checks 观测中的任务 |
+| `MT-038` | `PR_READY` | `PauseTicket` | `PAUSED` | 人工暂停已就绪待合并的任务 |
+| `MT-039` | `PR_CHECKS_FAILED` | `PauseTicket` | `PAUSED` | 人工暂停 checks 失败待恢复的任务 |
+| `MT-040` | `RUNNING` | `CancelTicket` | `CANCELLED` | 停止无活跃阶段与外部动作的执行中任务 |
+| `MT-041` | `WAITING_GATEWAY` | `CancelTicket` | `CANCELLED` | 所属工作流或人工取消静止边界网关任务 |
+| `MT-042` | `CHECKING` | `CancelTicket` | `CANCELLED` | 所属工作流或人工取消 checks 观测中任务 |
+| `MT-043` | `PR_CHECKS_FAILED` | `CancelTicket` | `CANCELLED` | 所属工作流或人工取消 checks 失败任务 |
+| `MT-044` | `MERGING` | `CancelTicket` | `CANCELLED` | 所属工作流或人工取消静止边界合并中任务 |
+| `MT-045` | `PAUSED` | `ReconcileRetryGateway` | `WAITING_GATEWAY` | UNCERTAIN push_and_pr 对账后重新入队执行 |
+| `MT-046` | `PAUSED` | `ReconcileRetryMerge` | `MERGING` | UNCERTAIN merge_pr 对账后重新入队执行 |
+| `MT-047` | `WAITING_GATEWAY` | `MergePrSucceeded` | `MERGED` | 外部合并动作在网关态直接结算成功 |
+| `MT-048` | `CHECKING` | `PrReviewRework` | `READY` | checks 观测期间收到 review 意见或补充回拨 execute |
+| `MT-049` | `CHECKING` | `NeedHuman` | `WAITING_HUMAN` | checks 观测期间返工超限升级人工裁决 |
+| `MT-050` | `PR_OPENED` | `PrReviewRework` | `READY` | PR 已开期间收到维护者补充回拨 execute |
+| `MT-051` | `PR_OPENED` | `NeedHuman` | `WAITING_HUMAN` | PR 已开期间维护者补充超限升级人工裁决 |
+| `MT-052` | `WAITING_GATEWAY` | `DecisionOverride` | `READY` | 人工覆盖非终态决策恢复任务执行 |
+| `MT-053` | `MERGING` | `DecisionOverride` | `READY` | 人工覆盖合并态决策恢复任务执行 |
 
 ## 验证范围
 
-`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-020`）和 Ticket（`MT-001`..`MT-032`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
+`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-034`）和 Ticket（`MT-001`..`MT-053`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
 
 2026-12 清理基准：详见 [ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md) 与 [实施进度](./plans/jstack-tianwen/implementation.md)。

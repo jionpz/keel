@@ -21,8 +21,8 @@ import {
 } from '../trusted-comments.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
-import { ticketEvent } from './ticket-store.js'
-import { invalidateNodeEvidence } from './workflow-store.js'
+import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
+import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
 
 export type SpecSupplementPhase = 'intake' | 'pre_pr' | 'post_pr_rework'
 export type SpecSupplementSourceKind = 'comment' | 'issue_body_edit'
@@ -698,6 +698,9 @@ async function applySingleSpecSupplement(input: {
             client,
           )
           if (!opened.ok) throw opened.error
+          assertManagedTicketStatusTransition(lockedTask.status, 'WAITING_HUMAN', undefined, {
+            allowSameNonTerminal: true,
+          })
           await client.query(
             `UPDATE managed_ticket_task
              SET status = 'WAITING_HUMAN',
@@ -725,6 +728,9 @@ async function applySingleSpecSupplement(input: {
             [postPrCandidate.node_id, limitMessage, input.now],
           )
         } else {
+          assertManagedTicketStatusTransition(lockedTask.status, 'WAITING_HUMAN', undefined, {
+            allowSameNonTerminal: true,
+          })
           await client.query(
             `UPDATE managed_ticket_task
              SET status = 'WAITING_HUMAN', last_error = $2, updated_at = $3
@@ -791,12 +797,15 @@ async function applySingleSpecSupplement(input: {
          WHERE id = $1 AND status NOT IN ('ARCHIVED', 'CANCELLED')`,
         [postPrCandidate.node_id, input.now],
       )
-      await client.query(
-        `UPDATE managed_workflow
-         SET status = 'READY', last_error = NULL, lease_token = NULL, lease_until = NULL, updated_at = $2
-         WHERE id = $1 AND status NOT IN ('DONE', 'FAILED', 'CANCELLED')`,
-        [input.workflowId, input.now],
-      )
+      await syncManagedWorkflowStatusInTx(client, input.workflowId, 'READY', undefined, {
+        expectedFromStatuses: ['READY', 'RUNNING', 'WAITING_HUMAN', 'WAITING_GATEWAY', 'PAUSED'],
+        allowSameNonTerminal: true,
+        lastError: null,
+        clearLease: true,
+        updatedAt: input.now,
+      })
+
+      assertManagedTicketStatusTransition(lockedTask.status, 'READY')
 
       const prReworkHandoff = {
         pr_number: prNumber,

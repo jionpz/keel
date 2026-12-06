@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
+  assertTicketTransition,
+  assertWorkflowTransition,
   isAllowedManagedTicketTransition,
   isAllowedManagedWorkflowTransition,
   isManagedTicketTerminal,
@@ -8,6 +10,8 @@ import {
   MANAGED_TICKET_TRANSITIONS,
   MANAGED_WORKFLOW_STATUSES,
   MANAGED_WORKFLOW_TRANSITIONS,
+  resolveTicketTransition,
+  resolveWorkflowTransition,
 } from './state-machine.js'
 
 describe('managed 状态机纯转移表', () => {
@@ -30,5 +34,37 @@ describe('managed 状态机纯转移表', () => {
     expect(isAllowedManagedTicketTransition('PR_READY', 'MERGING')).toBe(true)
     expect(isAllowedManagedTicketTransition('MERGING', 'MERGED')).toBe(true)
     expect(isAllowedManagedTicketTransition('CANCELLED', 'READY')).toBe(false)
+  })
+
+  it('resolve/assertWorkflowTransition 与 resolve/assertTicketTransition 支持按 trigger 精确裁决', () => {
+    expect(resolveWorkflowTransition('ROUTING', 'READY', 'CommitPlan')).toEqual({
+      ok: true,
+      ruleId: 'MW-002',
+      trigger: 'CommitPlan',
+      from: 'ROUTING',
+      to: 'READY',
+    })
+    expect(resolveWorkflowTransition('ROUTING', 'READY', 'WorkflowRetry')).toMatchObject({
+      ok: false,
+      from: 'ROUTING',
+      to: 'READY',
+    })
+    expect(assertWorkflowTransition('PAUSED', 'RUNNING', 'ClaimWorkflow')).toBe('MW-023')
+    expect(() => assertWorkflowTransition('DONE', 'READY')).toThrow(/非法 workflow 状态转移/)
+
+    expect(resolveTicketTransition('PR_READY', 'MERGING', 'QueueAutoMerge')).toEqual({
+      ok: true,
+      ruleId: 'MT-018',
+      trigger: 'QueueAutoMerge',
+      from: 'PR_READY',
+      to: 'MERGING',
+    })
+    expect(resolveTicketTransition('PR_READY', 'MERGING', 'PrDecisionApprove')).toMatchObject({
+      ok: false,
+      from: 'PR_READY',
+      to: 'MERGING',
+    })
+    expect(assertTicketTransition('MERGED', 'DONE', 'ArchiveMerged')).toBe('MT-032')
+    expect(() => assertTicketTransition('CANCELLED', 'READY')).toThrow(/非法 ticket 状态转移/)
   })
 })

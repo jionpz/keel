@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
-import type { ManagedTicketTask } from '../../contracts/managed.js'
+import type { ManagedTicketStatus, ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type {
   DecisionRequest,
@@ -37,7 +37,7 @@ import {
   validateTianwenProposal,
 } from './decision-protocol.js'
 import { applyApprovedScopeExpansionInTx } from './ticket-scope.js'
-import { ticketEvent } from './ticket-store.js'
+import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 
 const TIANWEN_ACTOR_ID = 'tianwen-service'
 export const CHECK_REOBSERVATION_CATEGORY = 'check_reobservation'
@@ -447,14 +447,23 @@ export async function revokeDelegationPolicy(
           `授权 ${id} 已撤销：${reason}`,
           now,
         )
-        await c.query(
-          `UPDATE managed_ticket_task
-           SET status='PAUSED',control_generation=control_generation+1,
-               lease_token=NULL,lease_until=NULL,
-               last_error=$2,updated_at=$1
-           WHERE id=$3 AND status='WAITING_GATEWAY'`,
-          [now, `AUTHORIZATION_REVOKED: ${reason}`, row.task_id],
-        )
+        const taskRow = (
+          await c.query<{ status: ManagedTicketStatus }>(
+            'SELECT status FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+            [row.task_id],
+          )
+        ).rows[0]
+        if (taskRow?.status === 'WAITING_GATEWAY') {
+          assertManagedTicketStatusTransition(taskRow.status, 'PAUSED', 'GatewayBlockedOrFailed')
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED',control_generation=control_generation+1,
+                 lease_token=NULL,lease_until=NULL,
+                 last_error=$2,updated_at=$1
+             WHERE id=$3`,
+            [now, `AUTHORIZATION_REVOKED: ${reason}`, row.task_id],
+          )
+        }
         await ticketEvent(c, row.task_id, 'ManagedAuthorizationRevoked', {
           policyId: id,
           revokedBy,
@@ -1216,6 +1225,11 @@ export async function answerManagedTicketDecision(
         throw error
       }
 
+      assertManagedTicketStatusTransition(
+        task.status,
+        taskStatus,
+        shouldContinue ? 'DecisionAccepted' : 'CancelTicket',
+      )
       await c.query(
         `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,pending_decision_revision=NULL,
          control_generation=control_generation+1,lease_token=NULL,lease_until=NULL,
@@ -1365,6 +1379,9 @@ export async function overrideManagedTicketDecision(
       throw error
     }
 
+    assertManagedTicketStatusTransition(task.status, taskStatus, undefined, {
+      allowSameNonTerminal: true,
+    })
     await c.query(
       `UPDATE managed_ticket_task
        SET status=$2,control_generation=control_generation+1,

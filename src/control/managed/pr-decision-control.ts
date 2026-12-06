@@ -18,9 +18,9 @@ import {
 } from './decision-store.js'
 import { findQualifyingReviewStage } from './merge-controller.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
-import { ticketEvent } from './ticket-store.js'
+import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
-import { invalidateNodeEvidence } from './workflow-store.js'
+import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
 
 const GIT_SHA = /^[a-f0-9]{40}$/
 
@@ -577,11 +577,24 @@ export async function resolveManagedPrDecision(
              WHERE id=$1 AND status IN ('WAITING_HUMAN','PR_READY','READY','FAILED')`,
               [workflowNode.id, input.now],
             )
-            await c.query(
-              `UPDATE managed_workflow
-             SET status='WAITING_GATEWAY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
-             WHERE id=$1 AND status NOT IN ('DONE','FAILED','CANCELLED')`,
-              [workflowNode.workflow_id, input.now],
+            await syncManagedWorkflowStatusInTx(
+              c,
+              workflowNode.workflow_id,
+              'WAITING_GATEWAY',
+              'AggregateWaitingGateway',
+              {
+                expectedFromStatuses: [
+                  'READY',
+                  'RUNNING',
+                  'WAITING_HUMAN',
+                  'WAITING_GATEWAY',
+                  'PAUSED',
+                ],
+                allowSameNonTerminal: true,
+                lastError: null,
+                clearLease: true,
+                updatedAt: input.now,
+              },
             )
           }
           await ticketEvent(c, taskRow.id, 'ManagedPrDecisionResolved', {
@@ -616,6 +629,7 @@ export async function resolveManagedPrDecision(
 
         if (input.decision === 'reject') {
           const rejectReason = reasonText || rawFeedback
+          assertManagedTicketStatusTransition(taskRow.status, 'CANCELLED', 'CancelTicket')
           await c.query(
             `UPDATE managed_ticket_task
            SET status='CANCELLED',
@@ -732,12 +746,19 @@ export async function resolveManagedPrDecision(
            WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
             [workflowNode.id, input.now],
           )
-          await c.query(
-            `UPDATE managed_workflow
-           SET status='READY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
-           WHERE id=$1 AND status NOT IN ('DONE','FAILED','CANCELLED')`,
-            [workflowNode.workflow_id, input.now],
-          )
+          await syncManagedWorkflowStatusInTx(c, workflowNode.workflow_id, 'READY', undefined, {
+            expectedFromStatuses: [
+              'READY',
+              'RUNNING',
+              'WAITING_HUMAN',
+              'WAITING_GATEWAY',
+              'PAUSED',
+            ],
+            allowSameNonTerminal: true,
+            lastError: null,
+            clearLease: true,
+            updatedAt: input.now,
+          })
         }
         const prReworkHandoff = {
           pr_number: bound.value.prNumber,
@@ -750,6 +771,7 @@ export async function resolveManagedPrDecision(
           feedback: sanitizedFeedback,
           requested_at: input.now,
         }
+        assertManagedTicketStatusTransition(taskRow.status, 'READY')
         await c.query(
           `UPDATE managed_ticket_task
          SET status='READY',

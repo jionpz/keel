@@ -487,8 +487,9 @@ describe('managed ticket runtime', () => {
     // 已远端合并（MERGED）的 ticket 不再允许人工 pause / cancel / override，且控制代次与待执行 permit 保持原样
     const [decisionId, policyRowId, permitId] = [randomUUID(), randomUUID(), randomUUID()]
     const now = new Date().toISOString()
-    const intent = await asRole('keel_control', (c) =>
-      enqueueActionIntent(c, {
+    const intent = await asRole('keel_control', async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [taskId])
+      return enqueueActionIntent(c, {
         task_id: taskId,
         project_id: repoId,
         repo_id: repoId,
@@ -503,8 +504,8 @@ describe('managed ticket runtime', () => {
         pr_title: 'merged guard fixture',
         pr_body: 'merged guard fixture',
         created_at: now,
-      }),
-    )
+      })
+    })
     await asOwner(async (c) => {
       await c.query(`UPDATE managed_ticket_task SET status='MERGED' WHERE id=$1`, [taskId])
       await c.query(

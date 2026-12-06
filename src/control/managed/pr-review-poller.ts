@@ -10,8 +10,8 @@ import { enqueueManagedTicketWriteback, loadKeelPrCommentIds } from '../issue-wr
 import { selectLatestValidReviewComment } from '../review-marker.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
-import { ticketEvent } from './ticket-store.js'
-import { invalidateNodeEvidence } from './workflow-store.js'
+import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
+import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
 
 export interface ManagedPrReviewPollOutcome {
   readonly taskId: string
@@ -271,13 +271,21 @@ export async function pollManagedPrReviewReworkOnce(
                WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
                 [workflowNode.id, now],
               )
-              await c.query(
-                `UPDATE managed_workflow
-               SET status='READY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
-               WHERE id=$1 AND status NOT IN ('DONE','FAILED','CANCELLED')`,
-                [workflowNode.workflow_id, now],
-              )
+              await syncManagedWorkflowStatusInTx(c, workflowNode.workflow_id, 'READY', undefined, {
+                expectedFromStatuses: [
+                  'READY',
+                  'RUNNING',
+                  'WAITING_HUMAN',
+                  'WAITING_GATEWAY',
+                  'PAUSED',
+                ],
+                allowSameNonTerminal: true,
+                lastError: null,
+                clearLease: true,
+                updatedAt: now,
+              })
             }
+            assertManagedTicketStatusTransition(task.status, 'READY')
             const prReworkHandoff = {
               pr_number: candidate.pr_number,
               pr_url: candidate.pr_url,
@@ -395,6 +403,9 @@ export async function pollManagedPrReviewReworkOnce(
               c,
             )
             if (!opened.ok) throw opened.error
+            assertManagedTicketStatusTransition(task.status, 'WAITING_HUMAN', undefined, {
+              allowSameNonTerminal: true,
+            })
             await c.query(
               `UPDATE managed_ticket_task
              SET status='WAITING_HUMAN',
@@ -436,6 +447,9 @@ export async function pollManagedPrReviewReworkOnce(
               )
             }
           } else {
+            assertManagedTicketStatusTransition(task.status, 'WAITING_HUMAN', undefined, {
+              allowSameNonTerminal: true,
+            })
             await c.query(
               `UPDATE managed_ticket_task
              SET status='WAITING_HUMAN', last_error=$2, updated_at=$3

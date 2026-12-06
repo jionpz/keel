@@ -30,7 +30,11 @@ import {
   retrieveActiveProjectDecisionsInTx,
 } from './project-decision-query.js'
 import { validateTicketPackage } from './ticket-protocol.js'
-import { listManagedTicketStages, ticketEvent } from './ticket-store.js'
+import {
+  assertManagedTicketStatusTransition,
+  listManagedTicketStages,
+  ticketEvent,
+} from './ticket-store.js'
 
 export interface TicketTianwenResult {
   readonly taskId: string
@@ -544,6 +548,11 @@ export async function runTicketTianwen(
       const shouldContinue =
         answerOption !== undefined && decisionContinues(answerOption.text, mustStop)
       const taskStatus = shouldContinue ? 'READY' : 'CANCELLED'
+      assertManagedTicketStatusTransition(
+        task.status,
+        taskStatus,
+        shouldContinue ? 'DecisionAccepted' : 'CancelTicket',
+      )
       await c.query(
         `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,
            pending_decision_revision=NULL,control_generation=control_generation+1,

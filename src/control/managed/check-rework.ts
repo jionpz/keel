@@ -16,8 +16,8 @@ import {
   type ManagedCheckTargetRecord,
 } from './check-store.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
-import { ticketEvent } from './ticket-store.js'
-import { invalidateNodeEvidence } from './workflow-store.js'
+import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
+import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
 
 export interface CiReworkHandoff {
   readonly target_id: string
@@ -350,13 +350,21 @@ export async function recoverFailedPrChecks(
                   [workflowNode.id, checkedAt],
                 )
               }
-              await c.query(
-                `UPDATE managed_workflow
-                 SET status='READY',last_error=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2
-                 WHERE id=$1 AND status='PAUSED' AND last_error LIKE 'CHECK_FAILED:%'`,
-                [workflowNode.workflow_id, checkedAt],
+              await syncManagedWorkflowStatusInTx(
+                c,
+                workflowNode.workflow_id,
+                'READY',
+                'WorkflowRetry',
+                {
+                  expectedFromStatuses: ['PAUSED'],
+                  lastErrorStartsWith: 'CHECK_FAILED:',
+                  lastError: null,
+                  clearLease: true,
+                  updatedAt: checkedAt,
+                },
               )
             }
+            assertManagedTicketStatusTransition(task.status, 'READY', 'AutoRework')
             await c.query(
               `UPDATE managed_ticket_task
                SET status='READY',
@@ -421,13 +429,21 @@ export async function recoverFailedPrChecks(
                 [workflowNode.id, checkedAt],
               )
             }
-            await c.query(
-              `UPDATE managed_workflow
-               SET status='READY',last_error=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2
-               WHERE id=$1 AND status='PAUSED' AND last_error LIKE 'CHECK_FAILED:%'`,
-              [workflowNode.workflow_id, checkedAt],
+            await syncManagedWorkflowStatusInTx(
+              c,
+              workflowNode.workflow_id,
+              'READY',
+              'WorkflowRetry',
+              {
+                expectedFromStatuses: ['PAUSED'],
+                lastErrorStartsWith: 'CHECK_FAILED:',
+                lastError: null,
+                clearLease: true,
+                updatedAt: checkedAt,
+              },
             )
           }
+          assertManagedTicketStatusTransition(task.status, 'READY', 'AutoRework')
           await c.query(
             `UPDATE managed_ticket_task
              SET status='READY',
@@ -510,13 +526,21 @@ export async function recoverFailedPrChecks(
               [workflowNode.id, checkedAt],
             )
           }
-          await c.query(
-            `UPDATE managed_workflow
-             SET status='READY',last_error=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2
-             WHERE id=$1 AND status='PAUSED' AND last_error LIKE 'CHECK_FAILED:%'`,
-            [workflowNode.workflow_id, checkedAt],
+          await syncManagedWorkflowStatusInTx(
+            c,
+            workflowNode.workflow_id,
+            'READY',
+            'WorkflowRetry',
+            {
+              expectedFromStatuses: ['PAUSED'],
+              lastErrorStartsWith: 'CHECK_FAILED:',
+              lastError: null,
+              clearLease: true,
+              updatedAt: checkedAt,
+            },
           )
         }
+        assertManagedTicketStatusTransition(task.status, 'READY', 'AutoRework')
         await c.query(
           `UPDATE managed_ticket_task
            SET status='READY',
@@ -574,6 +598,7 @@ export async function recoverFailedPrChecks(
       )
       if (!opened.ok) return opened
       const escalationError = `${reasonPrefix}：${summaryText}`.slice(0, 2000)
+      assertManagedTicketStatusTransition(task.status, 'WAITING_HUMAN', 'NeedHuman')
       await c.query(
         `UPDATE managed_ticket_task
          SET status='WAITING_HUMAN',
@@ -612,11 +637,17 @@ export async function recoverFailedPrChecks(
            WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
           [workflowNode.id, escalationError, checkedAt],
         )
-        await c.query(
-          `UPDATE managed_workflow
-           SET status='WAITING_HUMAN',last_error=$2,lease_token=NULL,lease_until=NULL,updated_at=$3
-           WHERE id=$1 AND status IN ('READY','PAUSED','WAITING_GATEWAY')`,
-          [workflowNode.workflow_id, escalationError, checkedAt],
+        await syncManagedWorkflowStatusInTx(
+          c,
+          workflowNode.workflow_id,
+          'WAITING_HUMAN',
+          'AggregateWaitingHuman',
+          {
+            expectedFromStatuses: ['READY', 'PAUSED', 'WAITING_GATEWAY'],
+            lastError: escalationError,
+            clearLease: true,
+            updatedAt: checkedAt,
+          },
         )
       }
       await ticketEvent(c, task.id, 'ManagedCiReworkEscalated', {

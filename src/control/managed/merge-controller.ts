@@ -14,7 +14,7 @@ import {
 } from '../../shared/redline-policy.js'
 import { enqueueMergeActionIntent, getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
-import { ticketEvent } from './ticket-store.js'
+import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { changedFiles, diffDigest, inspectTicketWorktree, isAncestor } from './ticket-workspace.js'
 
 const SHA256 = /^[a-f0-9]{64}$/
@@ -428,6 +428,12 @@ export async function downgradeTaskOnRedlineInTx(
             evaluated_at: now,
           },
         }
+  assertManagedTicketStatusTransition(
+    task.status,
+    'WAITING_HUMAN',
+    task.status === 'MERGING' ? 'MergeNeedsHuman' : 'DowngradeToHuman',
+    { allowSameNonTerminal: true },
+  )
   await c.query(
     `UPDATE managed_ticket_task
      SET status='WAITING_HUMAN',

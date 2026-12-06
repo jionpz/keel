@@ -1,9 +1,5 @@
-import { readFile } from 'node:fs/promises'
-import { resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import { sha256CanonicalJson } from '../shared/canonical-json.js'
-import type { Stage } from '../shared/ids.js'
 
 export const STAGE_NEEDS = ['read', 'edit', 'shell', 'network'] as const
 
@@ -74,17 +70,6 @@ export interface ResolveToolPolicyOptions {
   readonly allowShellFallback?: boolean
   /** managed 阶段可用已经独立授予的工具替代缺失的原生搜索工具。 */
   readonly allowGrantedSearchFallback?: boolean
-}
-
-export const KEEL_STAGE_PROFILE: Readonly<Record<Stage, string>> = {
-  pm: 'analyst',
-  brainstorm: 'planner',
-  critic: 'reviewer',
-  rfc_draft: 'planner',
-  develop: 'developer',
-  qa: 'verifier',
-  review: 'reviewer',
-  revise: 'developer',
 }
 
 const TOP_LEVEL_KEYS = new Set([
@@ -366,53 +351,6 @@ export function parseToolPolicy(value: unknown): Result<ToolPolicyDocument> {
   })
 }
 
-export async function loadToolPolicy(path: string): Promise<Result<ToolPolicyDocument>> {
-  let text: string
-  try {
-    text = await readFile(path, 'utf8')
-  } catch {
-    return err(makeError('NOT_FOUND', `工具策略文件不存在或不可读：${path}`))
-  }
-  let raw: unknown
-  try {
-    raw = JSON.parse(text)
-  } catch {
-    return err(makeError('SCHEMA_VIOLATION', `工具策略不是合法 JSON：${path}`))
-  }
-  return parseToolPolicy(raw)
-}
-
-export function resolveToolPolicyPath(
-  env: NodeJS.ProcessEnv = process.env,
-  cwd: string = process.cwd(),
-): string {
-  const configured = env.KEEL_TOOL_POLICY
-  if (configured !== undefined && configured.trim() !== '') return resolve(cwd, configured)
-  return fileURLToPath(new URL('../../config/jstack-tools.json', import.meta.url))
-}
-
-export async function loadConfiguredToolPolicy(
-  env: NodeJS.ProcessEnv = process.env,
-  cwd: string = process.cwd(),
-): Promise<Result<ToolPolicyDocument>> {
-  const path = resolveToolPolicyPath(env, cwd)
-  const loaded = await loadToolPolicy(path)
-  if (!loaded.ok) {
-    return err(
-      makeError(
-        loaded.error.kind,
-        `${loaded.error.detail}。运行 jstack tools export 并写入该文件，或设置 KEEL_TOOL_POLICY。`,
-        loaded.error,
-      ),
-    )
-  }
-  return loaded
-}
-
-export function readToolShellFallback(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.KEEL_TOOL_SHELL_FALLBACK === '1'
-}
-
 function profileFor(
   stage: string,
   role: string | undefined,
@@ -457,7 +395,7 @@ const NEED_OPTIONAL_CAPABILITIES: Readonly<Record<StageNeed, readonly ToolCapabi
 }
 
 /** 将阶段能力声明（read/edit/shell/network）展开为必需与可选的底层工具能力集合。 */
-export function expandStageNeeds(needs: readonly StageNeed[]): {
+function expandStageNeeds(needs: readonly StageNeed[]): {
   readonly capabilities: readonly ToolCapability[]
   readonly optional_capabilities: readonly ToolCapability[]
 } {
@@ -641,13 +579,4 @@ export function resolveNeedsToolPolicy(
       ? {}
       : { allowGrantedSearchFallback: opts.allowGrantedSearchFallback }),
   })
-}
-
-export function resolveKeelStageToolPolicy(
-  policy: ToolPolicyDocument,
-  stage: Stage,
-  opts: Omit<ResolveToolPolicyOptions, 'stage'>,
-): Result<ToolResolution> {
-  const profile = KEEL_STAGE_PROFILE[stage]
-  return resolveToolPolicy(policy, { ...opts, role: profile })
 }

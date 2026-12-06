@@ -22,6 +22,87 @@ import { asRole } from '../../fact/db.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { lockIssueOwnership } from '../issue-ownership.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
+import {
+  isManagedWorkflowTerminal,
+  type ManagedWorkflowTrigger,
+  resolveWorkflowTransition,
+} from './state-machine.js'
+
+export function assertManagedWorkflowStatusTransition(
+  from: ManagedWorkflowStatus,
+  to: ManagedWorkflowStatus,
+  trigger?: ManagedWorkflowTrigger,
+  options: { readonly allowSameNonTerminal?: boolean } = {},
+): string | null {
+  if (options.allowSameNonTerminal === true && from === to && !isManagedWorkflowTerminal(from)) {
+    return null
+  }
+  const resolution = resolveWorkflowTransition(from, to, trigger)
+  if (!resolution.ok || resolution.ruleId === undefined) {
+    throw makeError('CONFLICT', resolution.reason ?? `非法 workflow 状态转移：${from} -> ${to}`)
+  }
+  return resolution.ruleId
+}
+
+export async function syncManagedWorkflowStatusInTx(
+  c: PoolClient,
+  workflowId: string,
+  targetStatus: ManagedWorkflowStatus,
+  trigger?: ManagedWorkflowTrigger,
+  options: {
+    readonly expectedFromStatuses?: readonly ManagedWorkflowStatus[]
+    readonly lastErrorStartsWith?: string
+    readonly allowSameNonTerminal?: boolean
+    readonly lastError?: string | null
+    readonly clearLease?: boolean
+    readonly maxAttempts?: number | null
+    readonly updatedAt?: string
+  } = {},
+): Promise<boolean> {
+  const current = (
+    await c.query<{ status: ManagedWorkflowStatus; last_error: string | null }>(
+      'SELECT status, last_error FROM managed_workflow WHERE id=$1 FOR UPDATE',
+      [workflowId],
+    )
+  ).rows[0]
+  if (current === undefined) return false
+  if (
+    options.expectedFromStatuses !== undefined &&
+    !options.expectedFromStatuses.includes(current.status)
+  ) {
+    return false
+  }
+  if (
+    options.lastErrorStartsWith !== undefined &&
+    !(current.last_error ?? '').startsWith(options.lastErrorStartsWith)
+  ) {
+    return false
+  }
+  assertManagedWorkflowStatusTransition(current.status, targetStatus, trigger, {
+    allowSameNonTerminal: options.allowSameNonTerminal ?? false,
+  })
+  const setClauses = ['status=$2']
+  const params: unknown[] = [workflowId, targetStatus]
+  if ('lastError' in options) {
+    params.push(options.lastError ?? null)
+    setClauses.push(`last_error=$${params.length}`)
+  }
+  if (options.clearLease === true) {
+    setClauses.push('lease_token=NULL', 'lease_until=NULL')
+  }
+  if (options.maxAttempts !== undefined && options.maxAttempts !== null) {
+    params.push(options.maxAttempts)
+    setClauses.push(`max_attempts=GREATEST(max_attempts, $${params.length})`)
+  }
+  if (options.updatedAt !== undefined) {
+    params.push(options.updatedAt)
+    setClauses.push(`updated_at=$${params.length}`)
+  } else {
+    setClauses.push('updated_at=now()')
+  }
+  await c.query(`UPDATE managed_workflow SET ${setClauses.join(', ')} WHERE id=$1`, params)
+  return true
+}
 
 export interface ManagedWorkflowClaim {
   readonly workflow: ManagedWorkflow
@@ -327,6 +408,11 @@ export async function claimManagedWorkflow(
           ? 'READY'
           : 'WAITING_GATEWAY'
         if (workflow.status === 'RUNNING') {
+          assertManagedWorkflowStatusTransition(
+            workflow.status,
+            deferStatus,
+            deferStatus === 'READY' ? 'AggregateReady' : 'AggregateWaitingGateway',
+          )
           await c.query(
             `UPDATE managed_workflow
              SET status=$3,lease_token=NULL,lease_until=NULL,updated_at=$2
@@ -406,6 +492,11 @@ export async function claimManagedWorkflow(
         const reason =
           `ATTEMPT_LIMIT: managed workflow attempt budget exhausted (${workflow.attempts}/${workflow.max_attempts})` +
           (recentSummary === '' ? '' : `; recent: ${recentSummary}`)
+        assertManagedWorkflowStatusTransition(
+          workflow.status,
+          exhaustedStatus,
+          exhaustedStatus === 'PAUSED' ? 'AggregatePaused' : 'WorkflowFailed',
+        )
         await c.query(
           `UPDATE managed_workflow SET status=$3,last_error=$4,
              lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE id=$1`,
@@ -443,6 +534,9 @@ export async function claimManagedWorkflow(
     const token = randomUUID()
     const attempt =
       isCoordinationClaim || allowSucceededBypass ? workflow.attempts : workflow.attempts + 1
+    assertManagedWorkflowStatusTransition(workflow.status, 'RUNNING', 'ClaimWorkflow', {
+      allowSameNonTerminal: workflow.status === 'RUNNING',
+    })
     await c.query(
       `UPDATE managed_workflow SET status='RUNNING',lease_token=$2,
          lease_until=clock_timestamp() + $5 * interval '1 second',
@@ -554,6 +648,17 @@ export async function unlockWorkflow(
   lastError: string | null,
   options: { readonly decrementAttempt?: boolean } = {},
 ): Promise<void> {
+  const current = (
+    await c.query<{ status: ManagedWorkflowStatus }>(
+      'SELECT status FROM managed_workflow WHERE id=$1',
+      [workflowId],
+    )
+  ).rows[0]
+  if (current !== undefined) {
+    assertManagedWorkflowStatusTransition(current.status, status, undefined, {
+      allowSameNonTerminal: true,
+    })
+  }
   await c.query(
     options.decrementAttempt === true
       ? `UPDATE managed_workflow SET status=$2,last_error=$3,
@@ -864,6 +969,7 @@ export async function syncWorkflowOnTaskResumeInTx(
 
   const extendedMaxAttempts =
     bound.workflow_attempts >= bound.workflow_max_attempts ? bound.workflow_attempts + 5 : null
+  assertManagedWorkflowStatusTransition(bound.workflow_status, 'READY', 'WorkflowRetry')
   await c.query(
     `UPDATE managed_workflow
      SET status='READY', last_error=NULL,

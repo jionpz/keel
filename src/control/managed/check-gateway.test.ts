@@ -230,8 +230,9 @@ async function seedAction(
   }
   const recorded = await recordDelegationPolicy(policy)
   if (!recorded.ok) throw new Error(recorded.error.detail)
-  await asRole('keel_control', (c) =>
-    enqueueActionIntent(c, {
+  await asRole('keel_control', async (c) => {
+    await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [created.value])
+    return enqueueActionIntent(c, {
       task_id: created.value,
       project_id: repoId,
       repo_id: repoId,
@@ -246,8 +247,8 @@ async function seedAction(
       pr_title: 'JT-02E fixture',
       pr_body: 'fixture body',
       created_at: NOW,
-    }),
-  )
+    })
+  })
   const checks = new FakeChecks()
   checks.patch = { headSha: head }
   const gateway = await runActionGatewayOnce({

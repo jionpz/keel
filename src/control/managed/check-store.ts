@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
-import type { ManagedTicketTask } from '../../contracts/managed.js'
+import type { ManagedTicketStatus, ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type { ManagedActionIntent, ManagedExecutionPermit } from '../../generated/managed.js'
 import { enqueueManagedTicketWriteback } from '../issue-writeback.js'
-import { ticketEvent } from './ticket-store.js'
+import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 
 export type ManagedCheckTargetStatus = 'PENDING' | 'CHECKING' | 'READY' | 'FAILED'
 export type ManagedCheckSource = 'check_run' | 'commit_status' | 'none'
@@ -252,7 +252,7 @@ export async function claimCheckTarget(
   return asRole('keel_control', async (c) => {
     const row = (
       await c.query<Record<string, unknown>>(
-        `SELECT t.* FROM managed_check_target t
+        `SELECT t.*, task.status AS task_status FROM managed_check_target t
          JOIN managed_ticket_task task ON task.id=t.task_id
          WHERE t.status IN ('PENDING','CHECKING')
            AND (t.next_attempt_at IS NULL OR t.next_attempt_at <= $1)
@@ -279,6 +279,12 @@ export async function claimCheckTarget(
       )
     ).rows[0]
     if (updated === undefined) throw makeError('CONFLICT', 'check target 认领失败')
+    assertManagedTicketStatusTransition(
+      row.task_status as ManagedTicketStatus,
+      'CHECKING',
+      'StartCheckPoll',
+      { allowSameNonTerminal: true },
+    )
     const task = (
       await c.query<ManagedTicketTask>(
         `UPDATE managed_ticket_task
@@ -458,6 +464,7 @@ export async function finalizeCheckReady(
           )
         ).rows[0]
         if (updated === undefined) throw makeError('CONFLICT', 'check target lease 已过期')
+        assertManagedTicketStatusTransition(claim.task.status, 'PR_READY', 'ChecksPassed')
         const task = await c.query(
           `UPDATE managed_ticket_task
            SET status='PR_READY',last_error=NULL,
@@ -525,6 +532,7 @@ export async function finalizeCheckFailed(
           )
         ).rows[0]
         if (updated === undefined) throw makeError('CONFLICT', 'check target lease 已过期')
+        assertManagedTicketStatusTransition(claim.task.status, 'PR_CHECKS_FAILED', 'ChecksFailed')
         const task = await c.query(
           `UPDATE managed_ticket_task
            SET status='PR_CHECKS_FAILED',last_error=$2,

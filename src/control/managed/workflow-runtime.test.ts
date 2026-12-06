@@ -335,8 +335,9 @@ describe('managed workflow cancellation', () => {
   }
 
   async function actionFor(taskId: string, repoId: string) {
-    return asRole('keel_control', (c) =>
-      enqueueActionIntent(c, {
+    return asRole('keel_control', async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [taskId])
+      return enqueueActionIntent(c, {
         task_id: taskId,
         project_id: repoId,
         repo_id: repoId,
@@ -351,8 +352,8 @@ describe('managed workflow cancellation', () => {
         pr_title: 'fixture',
         pr_body: 'fixture',
         created_at: now(),
-      }),
-    )
+      })
+    })
   }
 
   it('取消待答和依赖节点，保留失败证据，交接全部 claim，重复取消不释放新 owner', async () => {

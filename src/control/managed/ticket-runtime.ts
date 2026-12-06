@@ -131,6 +131,7 @@ import {
   workflowNodeForTicketInTx,
 } from './ticket-scope.js'
 import {
+  assertManagedTicketStatusTransition,
   claimManagedTicketTask,
   getManagedTicketTask,
   listManagedTicketStages,
@@ -2297,6 +2298,7 @@ async function tryReuseStage(
           JSON.stringify(evidence.evidence),
         ],
       )
+      assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
       await c.query(
         `UPDATE managed_ticket_task SET status='READY',current_stage=$2,lease_token=NULL,
            lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
@@ -2428,6 +2430,7 @@ async function pauseTicketWithError(
 ): Promise<Result<ManagedTicketTickResult>> {
   const safeDetail = sanitizeErrorDetail(detail)
   const persisted = await withManagedTicketClaim(claim, async (c) => {
+    assertManagedTicketStatusTransition(claim.task.status, 'PAUSED', 'PauseTicket')
     await c.query(
       `UPDATE managed_ticket_task SET status='PAUSED',last_error=$2,
          lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
@@ -2583,6 +2586,11 @@ async function failStage(
           : sha256CanonicalJson(recoveryEvidence.output.result),
       ],
     )
+    assertManagedTicketStatusTransition(
+      claim.task.status,
+      status,
+      pause ? 'PauseTicket' : 'AdvanceStage',
+    )
     await c.query(
       !pause && infraBackoff !== undefined
         ? `UPDATE managed_ticket_task SET status=$3,last_error=$2,
@@ -2725,6 +2733,7 @@ async function pauseForDecision(
           verifyRecovery?.binding.commit ?? null,
         ],
       )
+      assertManagedTicketStatusTransition(claim.task.status, 'WAITING_HUMAN', 'NeedDecision')
       await c.query(
         `UPDATE managed_ticket_task SET status='WAITING_HUMAN',pending_decision_id=$2,
            pending_decision_revision=$3,last_error=$4,lease_token=NULL,lease_until=NULL,updated_at=now()
@@ -2900,6 +2909,7 @@ async function dispatchApprovedVerifyRework(
         'targeted rework approved for a failed verification',
         ['verify', 'review', 'land'],
       )
+    assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
     await c.query(
       `UPDATE managed_ticket_task SET status='READY',current_stage='execute',
        lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
@@ -2957,6 +2967,7 @@ async function dispatchAutoVerifyRework(
         ['verify', 'review', 'land'],
       )
     }
+    assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
     await c.query(
       `UPDATE managed_ticket_task
        SET status='READY',current_stage='execute',
@@ -4093,6 +4104,7 @@ async function runClaimedManagedTicket(
                 JSON.stringify(stageUsage),
               ],
             )
+            assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
             await c.query(
               `UPDATE managed_ticket_task
                SET status='READY',current_stage='execute',rework_count=rework_count+1,
@@ -4691,6 +4703,7 @@ async function runClaimedManagedTicket(
             }
           }
         }
+        assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage='execute',rework_count=rework_count+$2,
              handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
@@ -4751,6 +4764,7 @@ async function runClaimedManagedTicket(
       )
       if (stage === 'land' && finalResult.land !== undefined && repoBinding !== null) {
         if (ticketPackage.completion_target === 'branch_ready') {
+          assertManagedTicketStatusTransition(claim.task.status, 'DONE', 'CompleteBranch')
           await c.query(
             `UPDATE managed_ticket_task SET status='DONE',handoff=$2::jsonb,
                lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
@@ -4837,6 +4851,7 @@ async function runClaimedManagedTicket(
         return ticketPackage.completion_target === 'branch_ready' ? 'DONE' : 'WAITING_GATEWAY'
       }
       if (elevatedUnavailable !== null) {
+        assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage=$2,
              rework_count=rework_count+$3,
@@ -4855,6 +4870,7 @@ async function runClaimedManagedTicket(
           ...elevatedUnavailable,
         })
       } else {
+        assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage=$2,
              rework_count=rework_count+$3,
