@@ -2,9 +2,19 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { runProjectChecks } from './project-verification.js'
+import type { ProjectCheckResult } from '../contracts/project-verification.js'
+import { sha256Text } from '../shared/canonical-json.js'
+import {
+  OUTPUT_TAIL_LIMIT,
+  OUTPUT_TRUNCATION_PREFIX,
+  runProjectChecks,
+} from './project-verification.js'
 
 const dirs: string[] = []
+
+/** 单流摘录的最大长度：尾部窗口加截断前缀。 */
+const MAX_STREAM_EXCERPT = OUTPUT_TAIL_LIMIT + OUTPUT_TRUNCATION_PREFIX.length
+const OUTPUT_EXCERPT_LIMIT = 16_000
 
 function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'keel-proj-verify-test-'))
@@ -20,8 +30,44 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
+async function runScripts(
+  scripts: readonly string[],
+  timeoutMs = 10_000,
+): Promise<readonly ProjectCheckResult[]> {
+  const res = await runProjectChecks({
+    workspace: tempDir(),
+    timeoutMs,
+    checks: scripts.map((script, index) => ({
+      id: `script-${index}`,
+      kind: 'local' as const,
+      argv: [process.execPath, '-e', script],
+    })),
+  })
+  expect(res.ok).toBe(true)
+  if (!res.ok) throw new Error(`${res.error.kind}: ${res.error.detail}`)
+  return res.value
+}
+
+/** 分块写入指定数量的 64 KiB 数据，最后追加一行失败信息。 */
+function chunkedScript(chunks: number): string {
+  return (
+    "const chunk = 'y'.repeat(65536); let written = 0; " +
+    `const total = ${chunks}; ` +
+    'function pump() { ' +
+    'if (written < total) { process.stdout.write(chunk); written += 1; setImmediate(pump) } ' +
+    "else { process.stdout.write('\\nFINAL: disk full at block ' + total + '\\n'); process.exitCode = 1 } } " +
+    'pump()'
+  )
+}
+
+function expectTruncatedTail(excerpt: string, ending: string): void {
+  expect(excerpt.startsWith(OUTPUT_TRUNCATION_PREFIX)).toBe(true)
+  expect(excerpt.endsWith(ending)).toBe(true)
+  expect(excerpt.length).toBe(MAX_STREAM_EXCERPT)
+}
+
 describe('runProjectChecks', () => {
-  it('保留退出码、截断超长输出，并剥离控制面凭据', async () => {
+  it('保留退出码并剥离控制面凭据', async () => {
     const workspace = tempDir()
     vi.stubEnv('KEEL_DATABASE_URL', 'postgres://secret/db')
     vi.stubEnv('KEEL_GITHUB_TOKEN', 'gho_secret')
@@ -44,17 +90,12 @@ describe('runProjectChecks', () => {
           kind: 'local',
           argv: [process.execPath, '-e', 'console.error("bad"); process.exit(3)'],
         },
-        {
-          id: 'long-out',
-          kind: 'local',
-          argv: [process.execPath, '-e', 'process.stdout.write("x".repeat(9000))'],
-        },
       ],
     })
 
     expect(res.ok).toBe(true)
     if (!res.ok) return
-    expect(res.value).toHaveLength(3)
+    expect(res.value).toHaveLength(2)
     expect(res.value[0]?.exit_code).toBe(0)
     expect(JSON.parse(res.value[0]?.output_excerpt ?? '{}')).toMatchObject({
       db: null,
@@ -65,7 +106,85 @@ describe('runProjectChecks', () => {
       exit_code: 3,
       output_excerpt: 'bad\n',
     })
-    expect(res.value[2]?.output_excerpt).toBe('（输出超过摘录上限）')
+  })
+
+  it('仅 stdout 超长时保留截断前缀与完整失败行', async () => {
+    const [result] = await runScripts([
+      "process.stdout.write('x'.repeat(9000) + '\\nFAIL: expected 200 got 500\\n'); process.exitCode = 1",
+    ])
+
+    expect(result?.exit_code).toBe(1)
+    expectTruncatedTail(result?.output_excerpt ?? '', 'FAIL: expected 200 got 500\n')
+  })
+
+  it('仅 stderr 超长时保留截断前缀与完整失败行', async () => {
+    const [result] = await runScripts([
+      "process.stderr.write('e'.repeat(9000) + '\\nFAIL: connection reset by peer\\n'); process.exitCode = 2",
+    ])
+
+    expect(result?.exit_code).toBe(2)
+    expectTruncatedTail(result?.output_excerpt ?? '', 'FAIL: connection reset by peer\n')
+  })
+
+  it('stdout 与 stderr 同时超长时两段末尾均可见且总长不超过上限', async () => {
+    const [result] = await runScripts([
+      "process.stdout.write('o'.repeat(9000) + '\\nSTDOUT FAIL: exit 1\\n'); process.stderr.write('e'.repeat(9000) + '\\nSTDERR FAIL: trace 42\\n'); process.exitCode = 3",
+    ])
+    const excerpt = result?.output_excerpt ?? ''
+
+    expect(result?.exit_code).toBe(3)
+    expect(excerpt.split(OUTPUT_TRUNCATION_PREFIX)).toHaveLength(3)
+    expect(excerpt).toContain('STDOUT FAIL: exit 1')
+    expect(excerpt).toContain('STDERR FAIL: trace 42')
+    expect(excerpt.length).toBe(MAX_STREAM_EXCERPT * 2 + 1)
+    expect(excerpt.length).toBeLessThanOrEqual(OUTPUT_EXCERPT_LIMIT)
+  })
+
+  it('分块写入超过 1 MiB 时仍只缓存有界尾部', async () => {
+    const smallChunks = 18
+    const largeChunks = 36
+    expect(smallChunks * 65536).toBeGreaterThan(1024 * 1024)
+
+    const [small, large] = await runScripts([
+      chunkedScript(smallChunks),
+      chunkedScript(largeChunks),
+    ])
+
+    expect(small?.exit_code).toBe(1)
+    expect(large?.exit_code).toBe(1)
+    expectTruncatedTail(small?.output_excerpt ?? '', `FINAL: disk full at block ${smallChunks}\n`)
+    expectTruncatedTail(large?.output_excerpt ?? '', `FINAL: disk full at block ${largeChunks}\n`)
+    // 累计输出翻倍后摘录长度不变：缓存只保留固定上限的尾部。
+    expect(small?.output_excerpt.length).toBe(large?.output_excerpt.length)
+  })
+
+  it('前序日志相同、仅末尾失败行不同时 output_digest 不同', async () => {
+    const script = (failure: string) =>
+      `process.stdout.write('x'.repeat(9000) + '\\nFAIL: ${failure}\\n'); process.exitCode = 1`
+    const [alpha, beta] = await runScripts([script('alpha'), script('beta')])
+    const alphaExcerpt = alpha?.output_excerpt ?? ''
+    const betaExcerpt = beta?.output_excerpt ?? ''
+
+    expect(alphaExcerpt).not.toBe(betaExcerpt)
+    expect(alphaExcerpt.endsWith('FAIL: alpha\n')).toBe(true)
+    expect(betaExcerpt.endsWith('FAIL: beta\n')).toBe(true)
+    // output_digest 由摘录计算（ticket-runtime 的 sha256Text），末行不同必须体现为摘要不同。
+    expect(sha256Text(alphaExcerpt)).not.toBe(sha256Text(betaExcerpt))
+  })
+
+  it('短输出、空输出与 NUL 清洗保持原有行为', async () => {
+    const [short, empty, nul] = await runScripts([
+      "process.stdout.write('ok\\n')",
+      'process.exitCode = 0',
+      "process.stdout.write('a\\0b\\n')",
+    ])
+
+    expect(short?.output_excerpt).toBe('ok\n')
+    expect(empty?.output_excerpt).toBe('（无输出）')
+    expect(nul?.output_excerpt).toBe('ab\n')
+    for (const result of [short, empty, nul]) {
+      expect(result?.output_excerpt.startsWith(OUTPUT_TRUNCATION_PREFIX)).toBe(false)
+    }
   })
 
   it('超时时终止进程组并返回 RUN_TIMEOUT', async () => {
