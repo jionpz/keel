@@ -56,10 +56,30 @@ export async function claimManagedTicketTask(
          SELECT DISTINCT ON (repo_id) id
          FROM managed_ticket_task
          WHERE ($1::uuid IS NULL OR id=$1)
-           AND (status='READY' OR (status='RUNNING' AND lease_until <= clock_timestamp()))
+           AND (
+             (
+               status='READY'
+               AND (
+                 $1::uuid IS NOT NULL
+                 OR handoff->'infra_backoff'->>'retry_after' IS NULL
+                 OR (handoff->'infra_backoff'->>'retry_after')::timestamptz <= clock_timestamp()
+               )
+             )
+             OR (status='RUNNING' AND lease_until <= clock_timestamp())
+           )
          ORDER BY repo_id,updated_at,id
        ) fair ON fair.id=t.id
-       WHERE (t.status='READY' OR (t.status='RUNNING' AND t.lease_until <= clock_timestamp()))
+       WHERE (
+         (
+           t.status='READY'
+           AND (
+             $1::uuid IS NOT NULL
+             OR t.handoff->'infra_backoff'->>'retry_after' IS NULL
+             OR (t.handoff->'infra_backoff'->>'retry_after')::timestamptz <= clock_timestamp()
+           )
+         )
+         OR (t.status='RUNNING' AND t.lease_until <= clock_timestamp())
+       )
        ORDER BY t.updated_at,t.id
        FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
       [taskId ?? null],

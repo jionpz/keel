@@ -5132,4 +5132,117 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
       category: 'schema_violation',
     })
   })
+
+  it('非 verify 阶段连续 HARNESS_UNAVAILABLE 写入指数退避并在耗尽退避轮次后转为 PAUSED，ticket-resume 后重置计数', async () => {
+    const { taskId, root } = await seed({ files: { 'src/backoff.ts': 'export const b = 1\n' } })
+    let shouldFail = true
+    const worker: ManagedTicketWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async () => {
+        if (shouldFail) {
+          return {
+            ok: false,
+            error: makeError('HARNESS_UNAVAILABLE', 'upstream 429 quota exceeded'),
+            usage: ZERO_USAGE,
+          }
+        }
+        const commit = await commitFile(root, 'src/backoff.ts', 'export const b = 2\n')
+        return {
+          ok: true,
+          value: {
+            output: success('execute', { commit, worktree_head: commit }),
+            usage: ZERO_USAGE,
+          },
+        }
+      },
+    }
+
+    // 第 1–3 次连续 HARNESS_UNAVAILABLE：保持 READY 并写入递增退避窗口
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    const firstTask = await getManagedTicket(taskId)
+    expect(firstTask.ok).toBe(true)
+    if (!firstTask.ok) return
+    const backoff1 = (
+      firstTask.value.handoff as { infra_backoff?: { consecutive?: number; retry_after?: string } }
+    )?.infra_backoff
+    expect(backoff1).toMatchObject({ consecutive: 1, reason: 'HARNESS_UNAVAILABLE' })
+    expect(Date.parse(backoff1?.retry_after ?? '')).toBeGreaterThan(Date.now())
+
+    // 无定向 claim（worker 轮询路径）必须跳过仍在退避窗内的 READY ticket
+    expect(await claimManagedTicketTask(new Date().toISOString())).toBeNull()
+
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    const secondTask = await getManagedTicket(taskId)
+    expect(secondTask.ok).toBe(true)
+    if (!secondTask.ok) return
+    const backoff2 = (
+      secondTask.value.handoff as { infra_backoff?: { consecutive?: number; retry_after?: string } }
+    )?.infra_backoff
+    expect(backoff2?.consecutive).toBe(2)
+
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    const thirdTask = await getManagedTicket(taskId)
+    expect(thirdTask.ok).toBe(true)
+    if (!thirdTask.ok) return
+    const backoff3 = (
+      thirdTask.value.handoff as { infra_backoff?: { consecutive?: number; retry_after?: string } }
+    )?.infra_backoff
+    expect(backoff3?.consecutive).toBe(3)
+    expect(Date.parse(backoff3?.retry_after ?? '')).toBeGreaterThan(
+      Date.parse(backoff2?.retry_after ?? '') + 120_000,
+    )
+
+    // 第 4 次（超出 30s/120s/300s 退避阶梯）必须暂停为 PAUSED，不再空转消耗 attempts 至 max_attempts
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', stage: 'execute' },
+    })
+    const pausedTask = await getManagedTicket(taskId)
+    expect(pausedTask.ok).toBe(true)
+    if (!pausedTask.ok) return
+    expect(pausedTask.value.attempts).toBe(4)
+    expect(
+      (pausedTask.value.handoff as { infra_backoff?: unknown } | undefined)?.infra_backoff,
+    ).toBeUndefined()
+
+    // ticket-resume 清除退避字段并在事件流重开计数
+    expect(await resumeManagedTicket(taskId, new Date().toISOString())).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    const afterResumeFail = await getManagedTicket(taskId)
+    expect(afterResumeFail.ok).toBe(true)
+    if (!afterResumeFail.ok) return
+    expect(afterResumeFail.value.handoff).toMatchObject({
+      infra_backoff: { consecutive: 1, reason: 'HARNESS_UNAVAILABLE' },
+    })
+
+    // 阶段推进成功后清除 infra_backoff
+    shouldFail = false
+    expect(await tickManagedTicket(worker, taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    const advancedTask = await getManagedTicket(taskId)
+    expect(advancedTask.ok).toBe(true)
+    if (!advancedTask.ok) return
+    expect(advancedTask.value.current_stage).toBe('verify')
+    expect(
+      (advancedTask.value.handoff as { infra_backoff?: unknown } | undefined)?.infra_backoff,
+    ).toBeUndefined()
+  })
 })

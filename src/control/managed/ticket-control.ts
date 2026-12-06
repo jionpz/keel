@@ -86,6 +86,7 @@ async function controlTicket(
     await c.query(
       `UPDATE managed_ticket_task
        SET status=$2,control_generation=$3,lease_token=NULL,lease_until=NULL,
+           handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
            pending_decision_id=NULL,pending_decision_revision=NULL,
            last_error=$4,updated_at=$1
        WHERE id=$5`,
@@ -188,6 +189,7 @@ export async function resumeManagedTicket(
       await c.query(
         `UPDATE managed_ticket_task
          SET status='READY',current_stage='verify',attempts=GREATEST(attempts,$4),
+             handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
              control_generation=$2,lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=$1
          WHERE id=$3`,
@@ -235,7 +237,8 @@ export async function resumeManagedTicket(
       }
       await c.query(
         `UPDATE managed_ticket_task
-         SET status='READY',control_generation=$2,lease_token=NULL,lease_until=NULL,
+         SET status='READY',handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
+             control_generation=$2,lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=$1
          WHERE id=$3`,
         [now, generation, taskId],
@@ -292,11 +295,13 @@ export async function resumeManagedTicket(
       mode === 'reverify'
         ? `UPDATE managed_ticket_task
            SET status='READY',rework_count=LEAST(rework_count, 2),
+               handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
                control_generation=$2,lease_token=NULL,lease_until=NULL,
                last_error=NULL,updated_at=$1
            WHERE id=$3`
         : `UPDATE managed_ticket_task
-           SET status='READY',control_generation=$2,lease_token=NULL,lease_until=NULL,
+           SET status='READY',handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
+               control_generation=$2,lease_token=NULL,lease_until=NULL,
                last_error=NULL,updated_at=$1
            WHERE id=$3`,
       [now, generation, taskId],

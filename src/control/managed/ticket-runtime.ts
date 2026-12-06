@@ -2284,6 +2284,97 @@ async function pauseTicketWithError(
   return ok({ taskId: claim.task.id, status: 'PAUSED', stage: claim.task.current_stage })
 }
 
+/** 非 verify 阶段连续基础设施失败（HARNESS_UNAVAILABLE）退避阶梯（秒）。 */
+const INFRA_BACKOFF_SECONDS = [30, 120, 300] as const
+
+interface InfraBackoffState {
+  readonly consecutive: number
+  readonly reason: string
+  readonly retry_after: string
+}
+
+async function stageIdsFailedAfterLastResume(taskId: string): Promise<Set<string> | null> {
+  return asRole('keel_control', async (c) => {
+    const res = await c.query<{ type: string; stage_id: string | null }>(
+      `SELECT type, payload->>'stageId' AS stage_id
+       FROM managed_ticket_event
+       WHERE task_id=$1
+         AND type IN ('ManagedTicketResumed', 'ManagedTicketStageFailed')
+       ORDER BY seq DESC`,
+      [taskId],
+    )
+    if (!res.rows.some((row) => row.type === 'ManagedTicketResumed')) return null
+    const ids = new Set<string>()
+    for (const row of res.rows) {
+      if (row.type === 'ManagedTicketResumed') break
+      if (row.stage_id !== null) ids.add(row.stage_id)
+    }
+    return ids
+  })
+}
+
+/**
+ * 统计当前 stage+inputCommit 在最近一次人工恢复之后的连续 HARNESS_UNAVAILABLE 次数（不含本次）。
+ */
+async function priorConsecutiveHarnessUnavailable(
+  taskId: string,
+  stage: ManagedTicketStageName,
+  inputCommit: string,
+  previous: readonly ManagedTicketStageRecord[],
+): Promise<number> {
+  const afterResumeIds = await stageIdsFailedAfterLastResume(taskId)
+  const matching = previous.filter(
+    (record) => record.stage === stage && record.input_commit === inputCommit,
+  )
+  let count = 0
+  for (let i = matching.length - 1; i >= 0; i -= 1) {
+    const record = matching[i]
+    if (record === undefined) continue
+    if (record.status !== 'FAILED' || record.error !== 'HARNESS_UNAVAILABLE') break
+    if (afterResumeIds !== null && !afterResumeIds.has(record.id)) break
+    count += 1
+  }
+  return count
+}
+
+async function failNonVerifyHarnessUnavailable(
+  claim: ManagedTicketClaim,
+  stage: ManagedTicketStageName,
+  stageId: string,
+  inputCommit: string,
+  previous: readonly ManagedTicketStageRecord[],
+  usage: Usage,
+  detail?: string,
+): Promise<Result<ManagedTicketTickResult>> {
+  const prior = await priorConsecutiveHarnessUnavailable(
+    claim.task.id,
+    stage,
+    inputCommit,
+    previous,
+  )
+  const consecutive = prior + 1
+  const exhaustedAttempts = claim.attempt >= claim.task.max_attempts
+  const backoffSeconds = INFRA_BACKOFF_SECONDS[consecutive - 1]
+  const pause = exhaustedAttempts || backoffSeconds === undefined
+  const infraBackoff: InfraBackoffState | undefined = pause
+    ? undefined
+    : {
+        consecutive,
+        reason: 'HARNESS_UNAVAILABLE',
+        retry_after: new Date(Date.now() + backoffSeconds * 1000).toISOString(),
+      }
+  return failStage(
+    claim,
+    stageId,
+    'HARNESS_UNAVAILABLE',
+    usage,
+    pause,
+    detail,
+    undefined,
+    infraBackoff,
+  )
+}
+
 async function failStage(
   claim: ManagedTicketClaim,
   stageId: string,
@@ -2297,6 +2388,7 @@ async function failStage(
     }
     readonly output?: { readonly commit: string; readonly result: ManagedTicketStageResult }
   },
+  infraBackoff?: InfraBackoffState,
 ): Promise<Result<ManagedTicketTickResult>> {
   const status = pause ? 'PAUSED' : 'READY'
   const cleanDetail = detail === undefined ? undefined : sanitizeErrorDetail(detail)
@@ -2339,9 +2431,16 @@ async function failStage(
       ],
     )
     await c.query(
-      `UPDATE managed_ticket_task SET status=$3,last_error=$2,
-         lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
-      [claim.task.id, lastError, status],
+      !pause && infraBackoff !== undefined
+        ? `UPDATE managed_ticket_task SET status=$3,last_error=$2,
+             handoff=COALESCE(handoff,'{}'::jsonb) || jsonb_build_object('infra_backoff', $4::jsonb),
+             lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`
+        : `UPDATE managed_ticket_task SET status=$3,last_error=$2,
+             handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
+             lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
+      !pause && infraBackoff !== undefined
+        ? [claim.task.id, lastError, status, JSON.stringify(infraBackoff)]
+        : [claim.task.id, lastError, status],
     )
     await ticketEvent(c, claim.task.id, 'ManagedTicketStageFailed', {
       stageId,
@@ -2351,6 +2450,7 @@ async function failStage(
       ...(recoveryEvidence === undefined
         ? {}
         : { recovery: recoveryEvidence.evidence.recovery.selection }),
+      ...(!pause && infraBackoff !== undefined ? { infraBackoff } : {}),
       status,
       usage,
     })
@@ -3361,12 +3461,13 @@ export async function tickManagedTicket(
         binding,
         verifyHistory,
       )
-    return failStage(
+    return failNonVerifyHarnessUnavailable(
       claim,
+      stage,
       stageId,
-      'HARNESS_UNAVAILABLE',
+      inputCommit,
+      previous,
       ZERO_USAGE,
-      false,
       error instanceof Error ? error.message : String(error),
     )
   } finally {
@@ -3376,9 +3477,19 @@ export async function tickManagedTicket(
   if (!outcome.ok) {
     if (stage === 'verify')
       return failVerifyRunner(claim, stageId, outcome.error, outcome.usage, binding, verifyHistory)
-    const pause = !['HARNESS_UNAVAILABLE', 'PROTOCOL_ERROR', 'RUN_TIMEOUT'].includes(
-      outcome.error.kind,
-    )
+    if (outcome.error.kind === 'HARNESS_UNAVAILABLE')
+      return failNonVerifyHarnessUnavailable(
+        claim,
+        stage,
+        stageId,
+        inputCommit,
+        previous,
+        outcome.usage,
+        outcome.error.detail,
+      )
+    const pause =
+      claim.attempt >= claim.task.max_attempts ||
+      !['PROTOCOL_ERROR', 'RUN_TIMEOUT'].includes(outcome.error.kind)
     return failStage(claim, stageId, outcome.error.kind, outcome.usage, pause, outcome.error.detail)
   }
   let stageUsage = outcome.value.usage
@@ -4256,6 +4367,7 @@ export async function tickManagedTicket(
         }
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage='execute',rework_count=rework_count+$2,
+             handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
              lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
           [claim.task.id, 1],
         )
@@ -4380,7 +4492,7 @@ export async function tickManagedTicket(
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage=$2,
              rework_count=rework_count+$3,
-             handoff=COALESCE(handoff,'{}'::jsonb) || $4::jsonb,
+             handoff=(COALESCE(handoff,'{}'::jsonb) - 'infra_backoff') || $4::jsonb,
              lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=now() WHERE id=$1`,
           [
@@ -4398,7 +4510,7 @@ export async function tickManagedTicket(
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage=$2,
              rework_count=rework_count+$3,
-             handoff=COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework',
+             handoff=COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework' - 'infra_backoff',
              lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=now() WHERE id=$1`,
           [claim.task.id, nextStage, verifyReworkDelta],
