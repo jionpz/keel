@@ -19,11 +19,7 @@ let sandbox: string
 
 beforeEach(async () => {
   sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'keel-register-')))
-  await asOwner((c) =>
-    c.query(
-      'TRUNCATE artifact, event, task_feedback, run, task, feedback, repo RESTART IDENTITY CASCADE',
-    ),
-  )
+  await asOwner((c) => c.query('TRUNCATE repo RESTART IDENTITY CASCADE'))
   process.exitCode = undefined
 })
 

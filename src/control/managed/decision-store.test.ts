@@ -296,18 +296,14 @@ describe('决策台账 store', () => {
     expect(row.rows[0]?.approved_by_owner).toBe('real-owner')
     expect(new Date(row.rows[0]?.approved_at ?? '').toISOString()).toBe(NOW)
     expect(new Date(row.rows[0]?.created_at ?? '').toISOString()).toBe(NOW)
-    const publishedEvent = await asRole('keel_control', async (c) =>
-      c.query<{ actor: string; details: unknown }>(
-        `SELECT actor,details FROM managed_project_memory_event
-         WHERE project_id=$1 AND kind='epoch_bumped'
-         ORDER BY seq DESC LIMIT 1`,
+    const publishedEpoch = await asRole('keel_control', async (c) =>
+      c.query<{ authorization_epoch: string | number }>(
+        'SELECT authorization_epoch FROM repo WHERE id=$1',
         [seed.repoId],
       ),
     )
-    expect(publishedEvent.rows[0]).toMatchObject({
-      actor: 'real-owner',
-      details: { policy_id: body.id, policy_key: body.policy_id, version: 1 },
-    })
+    expect(Number(publishedEpoch.rows[0]?.authorization_epoch)).toBeGreaterThanOrEqual(1)
+    const epochAfterPublish = Number(publishedEpoch.rows[0]?.authorization_epoch)
     const revoked = await revokeDelegationPolicy(
       body.id,
       'real-owner',
@@ -315,6 +311,13 @@ describe('决策台账 store', () => {
       '2026-11-11T00:01:00.000Z',
     )
     expect(revoked.ok).toBe(true)
+    const revokedEpoch = await asRole('keel_control', async (c) =>
+      c.query<{ authorization_epoch: string | number }>(
+        'SELECT authorization_epoch FROM repo WHERE id=$1',
+        [seed.repoId],
+      ),
+    )
+    expect(Number(revokedEpoch.rows[0]?.authorization_epoch)).toBeGreaterThan(epochAfterPublish)
     const revokedEvent = await asRole('keel_control', async (c) =>
       c.query<{ actor: string; change_type: string; reason: string }>(
         `SELECT actor,change_type,reason FROM managed_decision_change

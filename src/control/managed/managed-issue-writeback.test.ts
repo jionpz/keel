@@ -89,9 +89,7 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
   const tempRoots: string[] = []
 
   beforeEach(async () => {
-    await asOwner((c) =>
-      c.query('TRUNCATE repo, managed_package, feedback RESTART IDENTITY CASCADE'),
-    )
+    await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
   })
 
   afterEach(async () => {
@@ -669,35 +667,17 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
     expect(gw.create).toHaveBeenCalledTimes(1)
   })
 
-  it('数据库 issue_delivery_owner_check 拒绝双空与双非空归属', async () => {
+  it('数据库 managed_workflow_id NOT NULL 拒绝无归属投递写入', async () => {
     const seeded = await seedWorkflow('comment')
-    const legacyTaskId = randomUUID()
-    await asOwner((c) =>
-      c.query(
-        `INSERT INTO task(id, repo_id, title, status, base_branch, work_branch)
-         VALUES($1, $2, 'legacy task', 'S-NEW', 'main', 'ai/legacy')`,
-        [legacyTaskId, seeded.repoId],
-      ),
-    )
 
     await expect(
       asRole('keel_control', (c) =>
         c.query(
-          `INSERT INTO issue_delivery(task_id, managed_workflow_id, repo_id, remote_url, issue_number, event_name, dedupe_key, body, created_at)
-           VALUES(NULL, NULL, $1, 'https://github.com/acme/widget.git', 42, 'accepted', 'both-null', 'body', $2)`,
+          `INSERT INTO issue_delivery(managed_workflow_id, repo_id, remote_url, issue_number, event_name, dedupe_key, body, created_at)
+           VALUES(NULL, $1, 'https://github.com/acme/widget.git', 42, 'accepted', 'null-workflow', 'body', $2)`,
           [seeded.repoId, NOW],
         ),
       ),
-    ).rejects.toMatchObject({ code: '23514' })
-
-    await expect(
-      asRole('keel_control', (c) =>
-        c.query(
-          `INSERT INTO issue_delivery(task_id, managed_workflow_id, repo_id, remote_url, issue_number, event_name, dedupe_key, body, created_at)
-           VALUES($1, $2, $3, 'https://github.com/acme/widget.git', 42, 'accepted', 'both-set', 'body', $4)`,
-          [legacyTaskId, seeded.workflowId, seeded.repoId, NOW],
-        ),
-      ),
-    ).rejects.toMatchObject({ code: '23514' })
+    ).rejects.toMatchObject({ code: '23502' })
   })
 })

@@ -319,7 +319,7 @@ describe('serveMain', () => {
 
   beforeEach(async () => {
     await asOwner((c) =>
-      c.query('TRUNCATE repo, managed_package, feedback, worker_health RESTART IDENTITY CASCADE'),
+      c.query('TRUNCATE repo, managed_package, worker_health RESTART IDENTITY CASCADE'),
     )
   })
 

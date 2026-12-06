@@ -1,75 +1,70 @@
 /**
- * 不变量的反例验证。
+ * 数据库契约与角色隔离不变量验证（27 张现行 managed 核心表）。
  *
- * docs/03-domain-model.md §3 定义了 8 条不变量，并明确指出
- * I5 必须靠数据库授权强制，而不是靠约定：
- *
- *   「只写在文档里的边界，迟早会被一次『临时先这样』绕过 ——
- *     而这条一旦被绕过，"State 是事实"整个原则就塌了。」
- *
- * 本文件的每个测试都是一次**主动违规尝试**，期望被数据库拒绝。
- *
- * 沿用骨架任务的教训（docs/spec/backend/error-handling.md）：
- *   **未经反例验证的约束，等同于没有约束。**
- *   一条写错的 GRANT 和一条正确的 GRANT，日常表现完全一样。
- *
- * 规则：测试不通过时**改授权，不改测试**。
+ * Contract 迁移 `043` 收敛 23 张退役表与孤立 PL/pgSQL 函数后，
+ * 本套件以主动违规尝试与 Schema 盘点确证数据库第一/二道防线完好：
+ *   1. public schema 仅存预期 27 张核心业务表，退役表与孤立函数全部清零；
+ *   2. `keel_execution` 对全部 27 张表零写入权限，且不可读敏感控制/决策表；
+ *   3. `keel_control` 不可改写 `repo` 或删除只增审计/事件日志，并可通过受控函数锁定与递增授权 epoch；
+ *   4. `repo.local_path` 唯一性与绝对路径检查保持有效。
  */
 
 import { randomUUID } from 'node:crypto'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 import { asOwner, asRole, closePool } from './db.js'
 
-// ─────────────────────────────── 测试装置 ───────────────────────────────
+const ACTIVE_TABLES = [
+  'issue_delivery',
+  'managed_action_intent',
+  'managed_action_outbox',
+  'managed_check_observation',
+  'managed_check_target',
+  'managed_decision_change',
+  'managed_decision_request',
+  'managed_decision_resolution',
+  'managed_delegation_policy',
+  'managed_execution_permit',
+  'managed_issue_claim',
+  'managed_package',
+  'managed_pr_review_revision',
+  'managed_project_decision',
+  'managed_spec_supplement',
+  'managed_tianwen_proposal',
+  'managed_ticket_event',
+  'managed_ticket_stage',
+  'managed_ticket_task',
+  'managed_workflow',
+  'managed_workflow_event',
+  'managed_workflow_evidence',
+  'managed_workflow_graph',
+  'managed_workflow_node',
+  'repo',
+  'repo_issue_intake_status',
+  'worker_health',
+] as const
 
-interface Fixture {
-  repoId: string
-  taskId: string
-  feedbackId: string
-  eventSeq: number
-}
-
-/** 以属主身份铺一份最小数据 —— 装置本身不受授权约束 */
-async function seed(): Promise<Fixture> {
-  return asOwner(async (c) => {
-    const repoId = randomUUID()
-    const taskId = randomUUID()
-    const feedbackId = randomUUID()
-
-    await c.query(
-      `INSERT INTO repo (id, provider, remote_url, default_branch)
-       VALUES ($1, 'local', 'file:///tmp/x', 'main')`,
-      [repoId],
-    )
-    await c.query(
-      `INSERT INTO feedback (id, source, external_ref, body)
-       VALUES ($1, 'manual', $2, '导出的 Excel 希望能够按照日期筛选')`,
-      [feedbackId, `ref-${feedbackId}`],
-    )
-    await c.query(
-      `INSERT INTO task (id, status, title, repo_id, base_branch, work_branch)
-       VALUES ($1, 'S-NEW', 'Excel 日期筛选', $2, 'main', $3)`,
-      [taskId, repoId, `ai/task-${taskId.slice(0, 8)}`],
-    )
-    const ev = await c.query<{ seq: string }>(
-      `INSERT INTO event (task_id, type) VALUES ($1, 'TaskCreated') RETURNING seq`,
-      [taskId],
-    )
-    return { repoId, taskId, feedbackId, eventSeq: Number(ev.rows[0]?.seq) }
-  })
-}
+const RETIRED_FUNCTIONS = [
+  'managed_publish_memory_summary',
+  'managed_rollback_memory_summary',
+  'managed_reject_memory_summary',
+  'managed_project_memory_lock',
+  'managed_project_memory_bump',
+  'managed_project_memory_ensure_state',
+  'managed_memory_bump_decision_change',
+  'managed_memory_bump_decision_insert',
+  'managed_memory_bump_policy_insert',
+  'managed_automation_append_only_guard',
+  'keel_guard_managed_terminal',
+  'keel_reject_terminal_update',
+  'keel_commit_artifact',
+] as const
 
 beforeEach(async () => {
-  await asOwner((c) =>
-    c.query(
-      'TRUNCATE artifact, event, task_feedback, run, task, feedback, repo RESTART IDENTITY CASCADE',
-    ),
-  )
+  await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
 })
 
 afterAll(closePool)
 
-/** 断言某操作被数据库拒绝，并返回错误信息供进一步断言 */
 async function expectRejected(fn: () => Promise<unknown>): Promise<string> {
   let message: string | undefined
   try {
@@ -81,416 +76,119 @@ async function expectRejected(fn: () => Promise<unknown>): Promise<string> {
   return message ?? ''
 }
 
-// ───────────────────────── I5 · Execution 不得写 Fact ─────────────────────────
-// 这是中心不变量的落点，也是本任务最重要的一组测试
-
-describe('I5 · Execution Plane 不得触碰 Fact Plane', () => {
-  it('keel_execution 不能 INSERT artifact', async () => {
-    const f = await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_execution', (c) =>
-        c.query(
-          `INSERT INTO artifact (id, task_id, kind, key, version, schema_version, body, committed_at_seq)
-           VALUES ($1, $2, 'state', '', 1, '1.0', '{}'::jsonb, $3)`,
-          [randomUUID(), f.taskId, f.eventSeq],
-        ),
+describe('Contract 收缩后 Schema 与函数清单', () => {
+  it('public schema 仅保留预期 27 张核心表，退役表与孤立 PL/pgSQL 函数清零', async () => {
+    const tables = await asOwner((c) =>
+      c.query<{ table_name: string }>(
+        `SELECT table_name
+         FROM information_schema.tables
+         WHERE table_schema = 'public'
+           AND table_type = 'BASE TABLE'
+           AND table_name <> 'pgmigrations'
+         ORDER BY table_name`,
       ),
     )
-    expect(msg).toMatch(/permission denied/i)
-  })
+    expect(tables.rows.map((row) => row.table_name)).toEqual([...ACTIVE_TABLES])
 
-  it('keel_execution 不能 INSERT event', async () => {
-    const f = await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_execution', (c) =>
-        c.query(`INSERT INTO event (task_id, type) VALUES ($1, 'Forged')`, [f.taskId]),
+    const procs = await asOwner((c) =>
+      c.query<{ proname: string }>(
+        `SELECT p.proname
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public'
+           AND p.proname = ANY($1::text[])`,
+        [[...RETIRED_FUNCTIONS]],
       ),
     )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('keel_execution 不能 SELECT task —— 它看到的一切都应经由 Context Builder', async () => {
-    await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_execution', (c) => c.query('SELECT * FROM task')),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('keel_execution 不能 SELECT feedback（不可信输入不应被直接翻库）', async () => {
-    await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_execution', (c) => c.query('SELECT * FROM feedback')),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('keel_execution 可以 SELECT 自己的 run（矩阵中唯一的执行侧读权限）', async () => {
-    await seed()
-    const rows = await asRole('keel_execution', (c) => c.query('SELECT * FROM run'))
-    expect(rows.rowCount).toBe(0) // 有权限，只是没数据
-  })
-
-  it('keel_execution 不能 SELECT artifact（#1-12 —— 读也不行,不只写）', async () => {
-    await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_execution', (c) => c.query('SELECT * FROM artifact')),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('keel_execution 不能 SELECT event（#1-12 —— 事件流只增不改,执行侧连读都不行）', async () => {
-    await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_execution', (c) => c.query('SELECT * FROM event')),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('keel_execution 不能 EXECUTE keel_commit_artifact（#1-12 —— 写 artifact 的唯一通道也被关死）', async () => {
-    const f = await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_execution', (c) =>
-        c.query(
-          `SELECT keel_commit_artifact($1, $2, 'state', '', 1, '1.0', '{}'::jsonb, NULL, $3, NULL)`,
-          [randomUUID(), f.taskId, f.eventSeq],
-        ),
-      ),
-    )
-    expect(msg).toMatch(/permission denied/i)
+    expect(procs.rows).toEqual([])
   })
 })
 
-// ───────────────────────── I1 / I2 · 只增不改 ─────────────────────────
-
-describe('I1 · event 只增不改', () => {
-  it('keel_control 不能 UPDATE event', async () => {
-    const f = await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_control', (c) =>
-        c.query(`UPDATE event SET type = 'Tampered' WHERE task_id = $1`, [f.taskId]),
+describe('角色隔离与审计不变量（keel_execution / keel_control）', () => {
+  it('keel_execution 对全部 27 张核心表零 INSERT/UPDATE/DELETE 权限，且不可读敏感控制表', async () => {
+    const privs = await asOwner((c) =>
+      c.query<{ tbl: string; priv: string }>(
+        `SELECT t.table_name AS tbl, p.priv
+         FROM information_schema.tables t
+         CROSS JOIN (VALUES ('INSERT'), ('UPDATE'), ('DELETE')) AS p(priv)
+         WHERE t.table_schema = 'public'
+           AND t.table_type = 'BASE TABLE'
+           AND t.table_name <> 'pgmigrations'
+           AND has_table_privilege('keel_execution', format('public.%I', t.table_name), p.priv)`,
       ),
     )
-    expect(msg).toMatch(/permission denied/i)
-  })
+    expect(privs.rows).toEqual([])
 
-  it('keel_control 不能 DELETE event', async () => {
-    const f = await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_control', (c) => c.query('DELETE FROM event WHERE task_id = $1', [f.taskId])),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('keel_control 可以 INSERT event（这是它该有的权限）', async () => {
-    const f = await seed()
-    const r = await asRole('keel_control', (c) =>
-      c.query(`INSERT INTO event (task_id, type) VALUES ($1, 'TaskStatusChanged') RETURNING seq`, [
-        f.taskId,
-      ]),
-    )
-    expect(r.rowCount).toBe(1)
-  })
-})
-
-describe('I2 · artifact 只增不改', () => {
-  async function seedArtifact(): Promise<{ id: string; taskId: string }> {
-    const f = await seed()
-    const id = randomUUID()
-    await asOwner((c) =>
-      c.query(
-        `INSERT INTO artifact (id, task_id, kind, key, version, schema_version, body, committed_at_seq)
-         VALUES ($1, $2, 'state', '', 1, '1.0', '{"current_goal":"x"}'::jsonb, $3)`,
-        [id, f.taskId, f.eventSeq],
-      ),
-    )
-    return { id, taskId: f.taskId }
-  }
-
-  it('keel_control 不能 UPDATE artifact', async () => {
-    const a = await seedArtifact()
-    const msg = await expectRejected(() =>
-      asRole('keel_control', (c) =>
-        c.query(`UPDATE artifact SET body = '{}'::jsonb WHERE id = $1`, [a.id]),
-      ),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('keel_control 不能 DELETE artifact', async () => {
-    const a = await seedArtifact()
-    const msg = await expectRejected(() =>
-      asRole('keel_control', (c) => c.query('DELETE FROM artifact WHERE id = $1', [a.id])),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('同一 (task_id, kind, key, version) 不能重复', async () => {
-    const a = await seedArtifact()
-    const f2 = await asOwner((c) =>
-      c.query<{ seq: string }>(`INSERT INTO event (task_id, type) VALUES ($1, 'X') RETURNING seq`, [
-        a.taskId,
-      ]),
-    )
-    const msg = await expectRejected(() =>
-      asOwner((c) =>
-        c.query(
-          `INSERT INTO artifact (id, task_id, kind, key, version, schema_version, body, committed_at_seq)
-           VALUES ($1, $2, 'state', '', 1, '1.0', '{}'::jsonb, $3)`,
-          [randomUUID(), a.taskId, Number(f2.rows[0]?.seq)],
-        ),
-      ),
-    )
-    expect(msg).toMatch(/duplicate key|unique/i)
-  })
-})
-
-// ───────────────────────── I6 · feedback 永不修改 ─────────────────────────
-
-describe('I6 · feedback 不可变', () => {
-  it('keel_control 不能 UPDATE feedback', async () => {
-    const f = await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_control', (c) =>
-        c.query(`UPDATE feedback SET body = 'rewritten' WHERE id = $1`, [f.feedbackId]),
-      ),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('keel_control 不能 DELETE feedback', async () => {
-    const f = await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_control', (c) => c.query('DELETE FROM feedback WHERE id = $1', [f.feedbackId])),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('keel_control 不能 INSERT feedback', async () => {
-    const msg = await expectRejected(() =>
-      asRole('keel_control', (c) =>
-        c.query(
-          `INSERT INTO feedback (id, source, external_ref, body)
-           VALUES ($1, 'manual', $2, 'x')`,
-          [randomUUID(), `ref-${randomUUID()}`],
-        ),
-      ),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-})
-
-// ───────────────────────── keel_ingress 授权边界 ─────────────────────────
-
-describe('keel_ingress · 外部 Ingress 只能写 feedback', () => {
-  it('keel_ingress 可以 INSERT feedback', async () => {
-    const id = randomUUID()
-    const r = await asRole('keel_ingress', (c) =>
-      c.query(
-        `INSERT INTO feedback (id, source, external_ref, body)
-         VALUES ($1, 'github', $2, 'issue body') RETURNING id`,
-        [id, `owner/repo#${id.slice(0, 8)}`],
-      ),
-    )
-    expect(r.rowCount).toBe(1)
-  })
-
-  it('keel_ingress 不能 INSERT task', async () => {
-    const f = await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_ingress', (c) =>
-        c.query(
-          `INSERT INTO task (id, status, title, repo_id, base_branch, work_branch)
-           VALUES ($1, 'S-NEW', 'x', $2, 'main', 'ai/x')`,
-          [randomUUID(), f.repoId],
-        ),
-      ),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('keel_ingress 不能 INSERT event', async () => {
-    const f = await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_ingress', (c) =>
-        c.query(`INSERT INTO event (task_id, type) VALUES ($1, 'Forged')`, [f.taskId]),
-      ),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('keel_ingress 不能 INSERT artifact', async () => {
-    const f = await seed()
-    const msg = await expectRejected(() =>
-      asRole('keel_ingress', (c) =>
-        c.query(
-          `INSERT INTO artifact (id, task_id, kind, key, version, schema_version, body, committed_at_seq)
-           VALUES ($1, $2, 'state', '', 1, '1.0', '{}'::jsonb, $3)`,
-          [randomUUID(), f.taskId, f.eventSeq],
-        ),
-      ),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-})
-
-// ───────────────────────── I3 · 幂等键 ─────────────────────────
-
-describe('I3 · idempotency_key 唯一', () => {
-  it('相同 idempotency_key 的第二次插入被拒绝', async () => {
-    const f = await seed()
-    const key = 'task-x/develop/1'
-    await asOwner((c) =>
-      c.query(
-        `INSERT INTO run (id, task_id, stage, role, attempt, status, idempotency_key)
-         VALUES ($1, $2, 'develop', 'Developer', 1, 'PENDING', $3)`,
-        [randomUUID(), f.taskId, key],
-      ),
-    )
-    const msg = await expectRejected(() =>
-      asOwner((c) =>
-        c.query(
-          `INSERT INTO run (id, task_id, stage, role, attempt, status, idempotency_key)
-           VALUES ($1, $2, 'develop', 'Developer', 2, 'PENDING', $3)`,
-          [randomUUID(), f.taskId, key],
-        ),
-      ),
-    )
-    expect(msg).toMatch(/duplicate key|unique/i)
-  })
-
-  it('同一 (task_id, stage, attempt) 不能重复', async () => {
-    const f = await seed()
-    await asOwner((c) =>
-      c.query(
-        `INSERT INTO run (id, task_id, stage, role, attempt, status, idempotency_key)
-         VALUES ($1, $2, 'qa', 'QA', 1, 'PENDING', 'k1')`,
-        [randomUUID(), f.taskId],
-      ),
-    )
-    const msg = await expectRejected(() =>
-      asOwner((c) =>
-        c.query(
-          `INSERT INTO run (id, task_id, stage, role, attempt, status, idempotency_key)
-           VALUES ($1, $2, 'qa', 'QA', 1, 'PENDING', 'k2')`,
-          [randomUUID(), f.taskId],
-        ),
-      ),
-    )
-    expect(msg).toMatch(/duplicate key|unique/i)
-  })
-})
-
-// ───────────────────────── I8 · 终态不可变 ─────────────────────────
-
-describe('I8 · 终态 Task 不再变更', () => {
-  it('已终结的 task 无法被 UPDATE', async () => {
-    const f = await seed()
-    await asOwner((c) =>
-      c.query(`UPDATE task SET status = 'S-DONE', terminal_at = now() WHERE id = $1`, [f.taskId]),
-    )
-    const msg = await expectRejected(() =>
-      asOwner((c) => c.query(`UPDATE task SET title = 'changed' WHERE id = $1`, [f.taskId])),
-    )
-    expect(msg).toMatch(/I8 violated/)
-  })
-
-  it('未终结的 task 可以正常 UPDATE', async () => {
-    const f = await seed()
-    const r = await asRole('keel_control', (c) =>
-      c.query(`UPDATE task SET status = 'S-PM_ANALYZING' WHERE id = $1`, [f.taskId]),
-    )
-    expect(r.rowCount).toBe(1)
-  })
-})
-
-// ───────────────── superseded_by 只能经 SECURITY DEFINER 函数写 ─────────────────
-
-describe('superseded_by 的唯一写入路径', () => {
-  it('keel_control 无法直接 UPDATE superseded_by（它没有 UPDATE 权限）', async () => {
-    const f = await seed()
-    const id = randomUUID()
-    await asOwner((c) =>
-      c.query(
-        `INSERT INTO artifact (id, task_id, kind, key, version, schema_version, body, committed_at_seq)
-         VALUES ($1, $2, 'state', '', 1, '1.0', '{}'::jsonb, $3)`,
-        [id, f.taskId, f.eventSeq],
-      ),
-    )
-    const msg = await expectRejected(() =>
-      asRole('keel_control', (c) =>
-        c.query('UPDATE artifact SET superseded_by = $1 WHERE id = $1', [id]),
-      ),
-    )
-    expect(msg).toMatch(/permission denied/i)
-  })
-
-  it('经 keel_commit_artifact 可以提交新版并回填旧版', async () => {
-    const f = await seed()
-    const v1 = randomUUID()
-    await asOwner((c) =>
-      c.query(
-        `INSERT INTO artifact (id, task_id, kind, key, version, schema_version, body, committed_at_seq)
-         VALUES ($1, $2, 'state', '', 1, '1.0', '{"v":1}'::jsonb, $3)`,
-        [v1, f.taskId, f.eventSeq],
-      ),
-    )
-
-    const v2 = randomUUID()
-    await asRole('keel_control', async (c) => {
-      const ev = await c.query<{ seq: string }>(
-        `INSERT INTO event (task_id, type) VALUES ($1, 'ArtifactCommitted') RETURNING seq`,
-        [f.taskId],
+    for (const table of [
+      'managed_project_decision',
+      'managed_delegation_policy',
+      'managed_decision_request',
+      'managed_tianwen_proposal',
+      'managed_decision_resolution',
+      'managed_action_outbox',
+      'managed_execution_permit',
+      'issue_delivery',
+    ]) {
+      const msg = await expectRejected(() =>
+        asRole('keel_execution', (c) => c.query(`SELECT * FROM ${table} LIMIT 1`)),
       )
-      await c.query(
-        `SELECT keel_commit_artifact($1, $2, 'state', '', 2, '1.0', '{"v":2}'::jsonb, NULL, $3, $4)`,
-        [v2, f.taskId, Number(ev.rows[0]?.seq), v1],
-      )
-    })
-
-    const rows = await asOwner((c) =>
-      c.query<{ id: string; superseded_by: string | null; version: number }>(
-        'SELECT id, superseded_by, version FROM artifact WHERE task_id = $1 ORDER BY version',
-        [f.taskId],
-      ),
-    )
-    expect(rows.rows).toHaveLength(2)
-    expect(rows.rows[0]?.superseded_by).toBe(v2) // 旧版被回填
-    expect(rows.rows[1]?.superseded_by).toBeNull() // 新版是当前版
+      expect(msg).toMatch(/permission denied/i)
+    }
   })
 
-  it('supersedes 指向非最新版时返回 CONFLICT', async () => {
-    const f = await seed()
-    const v1 = randomUUID()
-    const v2 = randomUUID()
-    await asOwner(async (c) => {
-      await c.query(
-        `INSERT INTO artifact (id, task_id, kind, key, version, schema_version, body, committed_at_seq)
-         VALUES ($1, $2, 'state', '', 1, '1.0', '{}'::jsonb, $3)`,
-        [v1, f.taskId, f.eventSeq],
-      )
-      await c.query(
-        `INSERT INTO artifact (id, task_id, kind, key, version, schema_version, body, committed_at_seq, superseded_by)
-         VALUES ($1, $2, 'state', '', 2, '1.0', '{}'::jsonb, $3, NULL)`,
-        [v2, f.taskId, f.eventSeq],
-      )
-      await c.query('UPDATE artifact SET superseded_by = $1 WHERE id = $2', [v2, v1])
-    })
-
-    // 拿着已被取代的 v1 去提交，应被拒
-    const msg = await expectRejected(() =>
-      asRole('keel_control', async (c) => {
-        const ev = await c.query<{ seq: string }>(
-          `INSERT INTO event (task_id, type) VALUES ($1, 'X') RETURNING seq`,
-          [f.taskId],
-        )
-        await c.query(
-          `SELECT keel_commit_artifact($1, $2, 'state', '', 3, '1.0', '{}'::jsonb, NULL, $3, $4)`,
-          [randomUUID(), f.taskId, Number(ev.rows[0]?.seq), v1],
-        )
-      }),
+  it('keel_control 不能删除只增事件/变更/回写表，且新增项目决定自动递增 repo.authorization_epoch', async () => {
+    const repoId = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO repo (id, provider, remote_url, default_branch)
+         VALUES ($1, 'local', $2, 'main')`,
+        [repoId, `file:///tmp/${repoId}`],
+      ),
     )
-    expect(msg).toMatch(/CONFLICT/)
+
+    for (const appendOnlyTable of [
+      'managed_ticket_event',
+      'managed_workflow_event',
+      'managed_decision_change',
+      'managed_spec_supplement',
+      'issue_delivery',
+    ]) {
+      const msg = await expectRejected(() =>
+        asRole('keel_control', (c) => c.query(`DELETE FROM ${appendOnlyTable}`)),
+      )
+      expect(msg).toMatch(/permission denied|append-only/i)
+    }
+
+    const lockedBefore = await asRole('keel_control', (c) =>
+      c.query<{ epoch: string | number }>(
+        'SELECT managed_project_authorization_epoch_lock($1) AS epoch',
+        [repoId],
+      ),
+    )
+    expect(Number(lockedBefore.rows[0]?.epoch)).toBe(0)
+
+    const now = '2026-12-07T00:00:00Z'
+    await asRole('keel_control', (c) =>
+      c.query(
+        `INSERT INTO managed_project_decision(
+           id, project_id, decision_key, version, statement, selected_option_id,
+           options, scope, source_type, source_ref, created_by, valid_from, created_at
+         ) VALUES(
+           $1, $2, 'report.language', 1, '使用中文', 'opt-1',
+           '[{"id":"opt-1","text":"中文"},{"id":"opt-2","text":"英文"}]'::jsonb,
+           '{}'::jsonb, 'owner_confirmed', 'cli:test', 'owner', $3, $3
+         )`,
+        [randomUUID(), repoId, now],
+      ),
+    )
+
+    const lockedAfter = await asRole('keel_control', (c) =>
+      c.query<{ epoch: string | number }>(
+        'SELECT managed_project_authorization_epoch_lock($1) AS epoch',
+        [repoId],
+      ),
+    )
+    expect(Number(lockedAfter.rows[0]?.epoch)).toBe(1)
   })
 })
 

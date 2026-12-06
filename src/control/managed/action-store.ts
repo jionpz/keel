@@ -585,8 +585,8 @@ export async function issuePermit(
     if (locked.rows[0]?.available !== true)
       throw makeError('CONFLICT', '授权策略在签发许可前已失效')
     const memory = await c.query<{ epoch: string | number }>(
-      'SELECT managed_project_memory_lock($1,$2::timestamptz) AS epoch',
-      [claim.intent.project_id, now],
+      'SELECT managed_project_authorization_epoch_lock($1) AS epoch',
+      [claim.intent.project_id],
     )
     const authorizationEpoch = Number(memory.rows[0]?.epoch)
     if (!Number.isSafeInteger(authorizationEpoch) || authorizationEpoch < 0)
