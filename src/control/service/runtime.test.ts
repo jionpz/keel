@@ -259,11 +259,11 @@ describe('runService', () => {
     let ticks = 0
 
     const slowPoller: ServiceComponent = {
-      name: 'memory',
+      name: 'checks',
       intervalMs: 45,
       tick: async () => {
         ticks += 1
-        return { worked: false, checkpoint: { phase: 'summary' } }
+        return { worked: false, checkpoint: { phase: 'checks' } }
       },
     }
 
@@ -285,11 +285,11 @@ describe('runService', () => {
       clearTimeout(stopper)
     }
 
-    const memoryRunning = health.records.filter(
-      (record) => record.component === 'memory' && record.status === 'RUNNING',
+    const checksRunning = health.records.filter(
+      (record) => record.component === 'checks' && record.status === 'RUNNING',
     )
     expect(ticks).toBe(1)
-    expect(memoryRunning.length).toBeGreaterThanOrEqual(3)
-    expect(memoryRunning.every((record) => record.checkpoint?.phase === 'summary')).toBe(true)
+    expect(checksRunning.length).toBeGreaterThanOrEqual(3)
+    expect(checksRunning.every((record) => record.checkpoint?.phase === 'checks')).toBe(true)
   })
 })

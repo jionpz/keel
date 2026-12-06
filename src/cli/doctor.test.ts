@@ -2,8 +2,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { ok } from '../contracts/errors.js'
-import { evaluateTrial } from '../control/trial.js'
 import { collectDoctorReport, type DoctorDeps } from './doctor.js'
 
 const NOW = '2026-11-11T00:00:00.000Z'
@@ -33,29 +31,10 @@ function deps(over: Partial<DoctorDeps> = {}): DoctorDeps {
     database: async () => ({
       status: 'ready',
       worker_health_ready: true,
-      trial_schema_ready: true,
       detail: null,
     }),
     githubToken: async () => 'token-is-not-in-report',
     elevatedReviewRepos: async () => [],
-    trial: async () =>
-      ok(
-        evaluateTrial({
-          observed_at: NOW,
-          trial: null,
-          metrics: {
-            delegated_decisions: 0,
-            human_confirmed_decisions: 0,
-            owner_required_decisions: 0,
-            denied_decisions: 0,
-            completed_tasks: 0,
-            open_questions: 0,
-            uncertain_actions: 0,
-            dead_letter_actions: 0,
-            by_project: [],
-          },
-        }),
-      ),
     run: (bin, args) => {
       if (args[0] === '--version') return { ok: true, output: `${bin} 1.2.3\n` }
       if (bin === 'claude' && args[0] === 'auth') {
@@ -251,40 +230,6 @@ describe('JT-07 doctor', () => {
     }
   })
 
-  it('已停止的试运行明确提示重新开始，不误报为样本不足', async () => {
-    const report = await collectDoctorReport(
-      'omp',
-      deps({
-        trial: async () =>
-          ok(
-            evaluateTrial({
-              observed_at: NOW,
-              trial: {
-                id: 'trial-1',
-                started_at: '2026-11-01T00:00:00.000Z',
-                ended_at: '2026-11-08T00:00:00.000Z',
-                stop_reason: 'owner stopped',
-                note: null,
-                project_ids: ['p1', 'p2'],
-              },
-              metrics: {
-                delegated_decisions: 30,
-                human_confirmed_decisions: 0,
-                owner_required_decisions: 0,
-                denied_decisions: 0,
-                completed_tasks: 5,
-                open_questions: 0,
-                uncertain_actions: 0,
-                dead_letter_actions: 0,
-                by_project: [],
-              },
-            }),
-          ),
-      }),
-    )
-    expect(report.warnings.join('\n')).toContain('已停止')
-  })
-
   it('Pi 凭据缺失与 GitHub 凭据缺失都进入明确 blocker', async () => {
     const report = await collectDoctorReport(
       'pi',
@@ -308,23 +253,18 @@ describe('JT-07 doctor', () => {
     expect(report.blockers.join('\n')).toContain('GitHub 凭据')
   })
 
-  it('数据库未就绪时不读取试运行，也不把空数据解释成健康', async () => {
+  it('数据库未就绪时不把空数据解释成健康', async () => {
     const report = await collectDoctorReport(
       'omp',
       deps({
         database: async () => ({
           status: 'unavailable',
           worker_health_ready: false,
-          trial_schema_ready: false,
           detail: 'postgres://secret@example/db connection refused',
         }),
-        trial: async () => {
-          throw new Error('不应读取试运行')
-        },
       }),
     )
     expect(report.ok).toBe(false)
-    expect(report.trial).toBeNull()
     expect(report.database.detail).toBe('postgres://*** connection refused')
     expect(report.blockers.join('\n')).toContain('createdb keel_dev && keel-migrate')
   })

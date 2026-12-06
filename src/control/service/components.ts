@@ -4,7 +4,6 @@ import type { KeelError, Result } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { ManagedInference } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
-import { asRole } from '../../fact/db.js'
 import { interruptibleSleep } from '../../ingress/poller.js'
 import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/review-config.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
@@ -14,7 +13,6 @@ import {
   runActionGatewayOnce,
 } from '../managed/action-gateway.js'
 import { type ManagedCheckGatewayDeps, runCheckGatewayOnce } from '../managed/check-gateway.js'
-import { createProjectMemorySummary, publishProjectMemorySummary } from '../managed/memory-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from '../managed/merge-controller.js'
 import { pollManagedPrReviewReworkOnce } from '../managed/pr-review-poller.js'
 import { tickManaged } from '../managed/runtime.js'
@@ -329,137 +327,6 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
         loops.push(runTicketSlot(context, slot))
       }
       await Promise.all(loops)
-    },
-  }
-}
-
-interface StaleMemoryProject {
-  readonly project_id: string
-  readonly latest_seq: string | number
-  readonly epoch: string | number
-  readonly draft_id: string | null
-}
-
-async function listStaleMemoryProjects(
-  limit: number,
-  includeExistingDrafts: boolean,
-): Promise<readonly StaleMemoryProject[]> {
-  return asRole('keel_control', async (c) => {
-    const result = await c.query<StaleMemoryProject>(
-      `WITH project_heads AS (
-         SELECT r.id AS project_id,
-                COALESCE(s.epoch,0) AS epoch,
-                s.active_summary_id,
-                COALESCE((
-                  SELECT max(c.seq) FROM managed_decision_change c
-                  WHERE c.project_id=r.id
-                ),0) AS latest_seq
-         FROM repo r
-         LEFT JOIN managed_project_memory_state s ON s.project_id=r.id
-         WHERE EXISTS (
-           SELECT 1 FROM managed_project_decision d WHERE d.project_id=r.id
-         )
-       ), stale AS (
-         SELECT p.*, a.covered_change_seq, a.memory_epoch
-         FROM project_heads p
-         LEFT JOIN managed_project_memory_summary a ON a.id=p.active_summary_id
-         WHERE p.active_summary_id IS NULL
-            OR a.covered_change_seq < p.latest_seq
-            OR a.memory_epoch < p.epoch
-       )
-       SELECT st.project_id,
-              st.latest_seq,
-              st.epoch,
-              (
-                SELECT d.id FROM managed_project_memory_summary d
-                WHERE d.project_id=st.project_id
-                  AND d.status='DRAFT'
-                  AND d.memory_epoch=st.epoch
-                  AND d.covered_change_seq >= st.latest_seq
-                ORDER BY d.version DESC
-                LIMIT 1
-              ) AS draft_id
-       FROM stale st
-       WHERE (
-         $2::boolean = true
-         OR NOT EXISTS (
-           SELECT 1 FROM managed_project_memory_summary d
-           WHERE d.project_id=st.project_id
-             AND d.status='DRAFT'
-             AND d.memory_epoch=st.epoch
-             AND d.covered_change_seq >= st.latest_seq
-         )
-       )
-       ORDER BY st.latest_seq DESC,st.project_id
-       LIMIT $1`,
-      [limit, includeExistingDrafts],
-    )
-    return result.rows
-  })
-}
-
-/**
- * 摘要组件生成 DRAFT 后默认通过确定性校验与自回归自动发布为 ACTIVE；
- * 保留人工即时回滚（rollback）与 epoch 实时失效边界。
- * 校验或发布冲突时保留既有 ACTIVE 摘要与增量检索，不污染运行态。
- */
-export function createMemoryComponent(
-  options: {
-    readonly generatedBy?: string
-    readonly batchSize?: number
-    readonly autoPublish?: boolean
-  } = {},
-): ServiceComponent {
-  const generatedBy = options.generatedBy ?? 'keel-service'
-  const batchSize = options.batchSize ?? 2
-  const autoPublish = options.autoPublish ?? true
-  return {
-    name: 'memory',
-    intervalMs: 30_000,
-    async tick(context): Promise<ServiceTickResult> {
-      const now = context.now()
-      const stale = await listStaleMemoryProjects(batchSize, autoPublish)
-      const created: string[] = []
-      const published: string[] = []
-      let publishRejected = 0
-      for (const project of stale) {
-        let draftId = project.draft_id
-        let expectedEpoch = Number(project.epoch)
-        if (draftId === null) {
-          const summary = await createProjectMemorySummary({
-            project_id: project.project_id,
-            generated_by: generatedBy,
-            now,
-          })
-          if (!summary.ok) throw summary.error
-          draftId = summary.value.id
-          expectedEpoch = summary.value.memory_epoch
-          created.push(draftId)
-        }
-        if (autoPublish && draftId !== null) {
-          const pub = await publishProjectMemorySummary({
-            project_id: project.project_id,
-            summary_id: draftId,
-            expected_epoch: expectedEpoch,
-            actor: generatedBy,
-            now,
-          })
-          if (pub.ok) published.push(pub.value.id)
-          else publishRejected++
-        }
-      }
-      return {
-        worked: created.length > 0 || published.length > 0,
-        checkpoint: {
-          phase: 'summary',
-          stale_projects: stale.length,
-          drafts_created: created.length,
-          drafts_published: published.length,
-          publish_rejected: publishRejected,
-          ...(created.length === 0 ? {} : { draft_ids: created }),
-          ...(published.length === 0 ? {} : { published_ids: published }),
-        },
-      }
     },
   }
 }

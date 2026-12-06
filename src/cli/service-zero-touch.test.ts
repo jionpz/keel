@@ -16,10 +16,6 @@ import {
   recordProjectDecision,
   revokeDelegationPolicy,
 } from '../control/managed/decision-store.js'
-import {
-  createProjectMemorySummary,
-  getProjectMemoryState,
-} from '../control/managed/memory-store.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import type { ServiceSignalSource } from '../control/service/runtime.js'
@@ -833,8 +829,6 @@ const SERVICE_FAST_ARGS = [
   '25',
   '--checks-interval',
   '25',
-  '--memory-interval',
-  '25',
 ] as const
 
 const tempDirs: string[] = []
@@ -1052,7 +1046,7 @@ describe('serveMain 零干预交付端到端集成测试', () => {
     })
   })
 
-  it('天问 E2 自主接纳与记忆自动发布：memory 将陈旧 DRAFT 升为 ACTIVE 后，天问基于委托策略自主放行并闭环合并', async () => {
+  it('天问 E2 自主接纳与直接规则检索：天问读取有效项目决定并基于委托策略自主放行闭环合并', async () => {
     const base = await mkdtemp(join(tmpdir(), 'keel-zt-3-'))
     tempDirs.push(base)
 
@@ -1099,16 +1093,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
       created_at: PAST,
     })
     if (!decisionRes.ok) throw new Error(decisionRes.error.detail)
-
-    // 先创建一个未发布的 DRAFT 摘要（active_summary_id 仍为空），交由 serveMain 中的 memory 组件自动发布
-    const initialDraft = await createProjectMemorySummary({
-      project_id: repoId,
-      generated_by: 'test-seed-draft',
-      now: PAST,
-    })
-    if (!initialDraft.ok) throw new Error(initialDraft.error.detail)
-    const stateBefore = await getProjectMemoryState(repoId)
-    expect(stateBefore.ok && stateBefore.value.active_summary_id === null).toBe(true)
 
     const docDelegationPolicy = zeroTouchMergePolicy(repoId, [
       {
@@ -1169,11 +1153,7 @@ describe('serveMain 零干预交付端到端集成测试', () => {
 
     const worker = createScriptedWorker({
       failFirstReview: true,
-      blockExecuteForDecisionOnce: async (round) => {
-        if (round < 1) return false
-        const memState = await getProjectMemoryState(repoId)
-        return memState.ok && memState.value.active_summary_id !== null
-      },
+      blockExecuteForDecisionOnce: async (round) => round >= 1,
       editFiles: async (workspace, round) => {
         if (round === 1) {
           await writeFile(join(workspace, 'src', 'index.ts'), 'export const version = 2\n')
@@ -1226,13 +1206,6 @@ describe('serveMain 零干预交付端到端集成测试', () => {
 
     await stopService()
     expect(process.exitCode).toBe(0)
-
-    const memAfter = await getProjectMemoryState(repoId)
-    expect(memAfter.ok).toBe(true)
-    if (memAfter.ok) {
-      expect(memAfter.value.active_summary_id).not.toBeNull()
-      expect(memAfter.value.active_summary_version).toBeGreaterThanOrEqual(1)
-    }
 
     const resolution = await asRole('keel_control', (c) =>
       c.query<{ disposition: string; evidence_grade: string }>(

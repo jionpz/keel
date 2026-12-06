@@ -10,9 +10,6 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { Result } from '../contracts/errors.js'
-import type { TrialEvaluation } from '../control/trial.js'
-import { readTrialStatus } from '../control/trial-store.js'
 import { CLAUDE_CAPABILITIES } from '../execution/adapters/claude-code.js'
 import { CODEX_CAPABILITIES } from '../execution/adapters/codex.js'
 import { OMP_CAPABILITIES } from '../execution/adapters/omp.js'
@@ -73,7 +70,6 @@ export interface HarnessReadiness {
 export interface DoctorDatabase {
   readonly status: 'ready' | 'partial' | 'unavailable'
   readonly worker_health_ready: boolean
-  readonly trial_schema_ready: boolean
   readonly detail: string | null
 }
 
@@ -107,14 +103,12 @@ export interface DoctorReport {
     readonly detail: string
   }
   readonly harnesses: readonly HarnessReadiness[]
-  readonly trial: TrialEvaluation | null
 }
 
 export interface DoctorDeps {
   readonly run?: (bin: string, args: readonly string[]) => CommandOutcome
   readonly database?: () => Promise<DoctorDatabase>
   readonly githubToken?: (host: string) => Promise<string | undefined>
-  readonly trial?: (now: string) => Promise<Result<TrialEvaluation>>
   readonly platform?: NodeJS.Platform
   readonly arch?: string
   readonly nodeVersion?: string
@@ -622,38 +616,19 @@ async function defaultDatabase(): Promise<DoctorDatabase> {
         `SELECT status,reason_code,detail,checkpoint,instance_id,pid,started_at,last_success_at
          FROM worker_health LIMIT 0`,
       )
-      const trial = await c.query<{ present: boolean }>(
-        `SELECT to_regclass('public.managed_trial') IS NOT NULL AS present`,
-      )
-      const trialReady = trial.rows[0]?.present === true
       return {
-        status: trialReady ? 'ready' : 'partial',
+        status: 'ready',
         worker_health_ready: true,
-        trial_schema_ready: trialReady,
-        detail: trialReady ? null : '缺少 JT-07 试运行迁移（managed_trial）',
+        detail: null,
       } as const
     })
   } catch (error) {
     return {
       status: 'unavailable',
       worker_health_ready: false,
-      trial_schema_ready: false,
       detail: safeDetail(error),
     }
   }
-}
-
-function trialSummary(trial: TrialEvaluation | null, warnings: string[]): TrialEvaluation | null {
-  if (trial === null) return null
-  if (trial.state === 'NOT_STARTED') warnings.push('尚未开始 JT-07 真实试运行。')
-  else if (trial.state === 'STOPPED') warnings.push('JT-07 试运行已停止；需要重新开始一轮。')
-  else if (!trial.eligible_for_owner_review)
-    warnings.push(
-      `试运行尚未达到 owner 复核门槛：days=${trial.elapsed_days}/7 ` +
-        `delegated=${trial.metrics.delegated_decisions}/30 ` +
-        `completed=${trial.metrics.completed_tasks}/5。`,
-    )
-  return trial
 }
 
 export async function collectDoctorReport(
@@ -714,13 +689,6 @@ export async function collectDoctorReport(
   if (run('pg_dump', ['--version']).ok === false) blockers.push('缺少 pg_dump，无法执行一致性备份')
   if (!git) blockers.push('缺少 git，无法执行工作树与 PR 流程')
 
-  let trial: TrialEvaluation | null = null
-  if (database.status === 'ready') {
-    const result = await (deps.trial ?? readTrialStatus)(observedAt)
-    if (result.ok) trial = trialSummary(result.value, warnings)
-    else warnings.push(`试运行状态不可读取：${result.error.detail}`)
-  }
-
   const routing = loadModelRoutingSettings(env)
   if (!routing.ok) {
     blockers.push(`模型路由配置无效：${routing.error.detail}`)
@@ -761,7 +729,6 @@ export async function collectDoctorReport(
     managed_read: managedRead,
     managed_write: managedWrite,
     harnesses,
-    trial,
   }
 }
 
@@ -798,7 +765,7 @@ export async function doctorMain(argv: readonly string[], deps: DoctorDeps = {})
       console.log(`用法: keel doctor [--harness ${harnessList}] [--scope full|ticket] [--json]
 
 只读探测数据库 schema、四类宿主 Harness 二进制/凭据与用户配置（skills/MCP/hooks/extensions）、
-GitHub 凭据、备份工具、managed 宿主执行能力与试运行门槛。--scope full（默认）同时要求调查读取与
+GitHub 凭据、备份工具与 managed 宿主执行能力。--scope full（默认）同时要求调查读取与
 ticket 写执行；--scope ticket 只要求写执行。不会调用模型、访问 GitHub、认领队列或输出任何秘钥。`)
       return
     }

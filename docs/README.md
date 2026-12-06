@@ -6,7 +6,7 @@
 
 - **理解产品**：[总览](./01-overview.md) → [术语](./02-glossary.md) → [当前 managed 状态机](./managed-state-machine.md)。
 - **实施变更**：先读根目录 [AGENTS.md](../AGENTS.md)，再按模块查看 [后端规范](./spec/backend/index.md) 或 [控制台规范](./spec/frontend/index.md)，以及相应测试。
-- **排查安全 / 准备上线**：[执行隔离](./spec/backend/executor-isolation.md)、[决策接纳](./spec/backend/decision-acceptance.md)、[动作网关](./spec/backend/action-gateway.md)、[服务与恢复](./spec/backend/service-runtime.md)、[试运行准入](./spec/backend/trial-readiness.md)。
+- **排查安全 / 准备上线**：[执行隔离](./spec/backend/executor-isolation.md)、[决策接纳](./spec/backend/decision-acceptance.md)、[动作网关](./spec/backend/action-gateway.md)、[服务与恢复](./spec/backend/service-runtime.md)。
 - **检查与制品交付**：[CI / 候选交付契约](./spec/backend/ci-cd.md)：解释 PR 检查、可运行包、候选制品与人工生产准入的独立边界。
 
 ## 当前引擎与完成条件
@@ -45,4 +45,4 @@
 4. 文档与代码注释用中文；技术标识符保留英文。外部能力未经验证必须写 `未验证`。架构文档的可寻址 ID 与证据约定见 [架构文档约定](./spec/guides/architecture-doc-conventions.md)。
 5. 提交前运行 `pnpm run check`：C1 schema 同步、C2/C3 架构边界、C4 managed 转移表一致性，以及测试。仅仅文档排版变化也不得让转移表解析出 0 行并“通过”。
 
-**生产边界**：`doctor` 和 `trial-*` 工具已存在，**不等于**正式生产准入。完整范围的平台隔离支持、连续 7 天真实试运行和独立评测仍需以当前验收证据确认，不能凭本文宣布完成。
+**生产边界**：`doctor` 和 `status` 只读指标已存在，**不等于**正式生产准入。完整范围的平台隔离支持、持续真实运行验证和独立评测仍需以当前验收证据确认，不能凭本文宣布完成。

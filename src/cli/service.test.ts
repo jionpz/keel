@@ -619,8 +619,6 @@ describe('serveMain', () => {
           '15',
           '--checks-interval',
           '15',
-          '--memory-interval',
-          '100',
           '--heartbeat-ms',
           '100',
         ],
@@ -772,11 +770,11 @@ describe('serveMain', () => {
       await asRole('keel_control', (c) =>
         c.query<{ name: string; status: string }>(
           'SELECT name, status FROM worker_health WHERE name = ANY($1::text[])',
-          [['service', 'ingress', 'managed', 'memory', 'outbox', 'checks']],
+          [['service', 'ingress', 'managed', 'outbox', 'checks']],
         ),
       )
     ).rows
-    expect(healthRows.length).toBe(6)
+    expect(healthRows.length).toBe(5)
     expect(healthRows.every((row) => row.status === 'STOPPED')).toBe(true)
   })
 
@@ -857,8 +855,6 @@ describe('serveMain', () => {
           '--outbox-interval',
           '15',
           '--checks-interval',
-          '100',
-          '--memory-interval',
           '100',
           '--heartbeat-ms',
           '100',

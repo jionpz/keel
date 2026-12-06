@@ -82,6 +82,9 @@ function printRepoQueueStatus(queue: RepoQueueStatus): void {
   console.log(
     `  counts: running=${queue.counts.running} ready=${queue.counts.ready} paused=${queue.counts.paused} waiting_external=${queue.counts.waiting_external} waiting_human=${queue.counts.waiting_human} queued_capacity=${queue.counts.queued_capacity} blocked_dependency=${queue.counts.blocked_dependency} filtered_out=${queue.counts.filtered_out}`,
   )
+  console.log(
+    `  governance_samples: completed_workflows=${queue.governance_samples.completed_workflows} delegated=${queue.governance_samples.delegated_decisions} human_confirmed=${queue.governance_samples.human_confirmed_decisions} uncertain_or_failed=${queue.governance_samples.uncertain_or_failed_actions}`,
+  )
   printActiveItems('running', queue.running)
   printActiveItems('ready', queue.ready)
   printActiveItems('paused', queue.paused)

@@ -13,7 +13,6 @@ export const SERVICE_COMPONENT_NAMES = [
   'service',
   'ingress',
   'managed',
-  'memory',
   'outbox',
   'checks',
 ] as const
@@ -23,7 +22,6 @@ export type ServiceComponentName = (typeof SERVICE_COMPONENT_NAMES)[number]
 export const REQUIRED_SERVICE_COMPONENTS = [
   'service',
   'managed',
-  'memory',
   'outbox',
   'checks',
 ] as const satisfies readonly ServiceComponentName[]

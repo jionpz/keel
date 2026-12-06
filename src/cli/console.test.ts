@@ -861,19 +861,10 @@ describe('keel console 读写 API', () => {
         database: async () => ({
           status: 'ready',
           worker_health_ready: true,
-          trial_schema_ready: true,
           detail: null,
         }),
         githubToken: async () => 'ghp_secret_should_not_leak',
         elevatedReviewRepos: async () => [],
-        trial: async () => ({
-          ok: false,
-          error: {
-            kind: 'NOT_FOUND',
-            detail: 'no trial',
-            retryable: false,
-          },
-        }),
         run: (bin, args) => {
           if (bin === 'omp' && args[0] === '--version') runCalls++
           if (args[0] === '--version') return { ok: true, output: `${bin} 1.0.0\n` }
