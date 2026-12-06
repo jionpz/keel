@@ -321,20 +321,20 @@ export async function recoverFailedPrChecks(
             'auto CI rework requested after PR_CHECKS_FAILED',
             ['verify', 'review', 'land'],
           )
-          if (workflowNode.status === 'FAILED') {
+          if (workflowNode.status === 'FAILED' || workflowNode.status === 'PR_READY') {
             await c.query(
               `UPDATE managed_workflow_node
                SET status='READY',last_error=NULL,updated_at=$2
                WHERE id=$1`,
               [workflowNode.id, checkedAt],
             )
-            await c.query(
-              `UPDATE managed_workflow
-               SET status='READY',last_error=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2
-               WHERE id=$1 AND status='PAUSED' AND last_error LIKE 'CHECK_FAILED:%'`,
-              [workflowNode.workflow_id, checkedAt],
-            )
           }
+          await c.query(
+            `UPDATE managed_workflow
+             SET status='READY',last_error=NULL,lease_token=NULL,lease_until=NULL,updated_at=$2
+             WHERE id=$1 AND status='PAUSED' AND last_error LIKE 'CHECK_FAILED:%'`,
+            [workflowNode.workflow_id, checkedAt],
+          )
         }
         await c.query(
           `UPDATE managed_ticket_task
@@ -389,6 +389,7 @@ export async function recoverFailedPrChecks(
         c,
       )
       if (!opened.ok) return opened
+      const escalationError = `${reasonPrefix}：${summaryText}`.slice(0, 2000)
       await c.query(
         `UPDATE managed_ticket_task
          SET status='WAITING_HUMAN',
@@ -399,14 +400,41 @@ export async function recoverFailedPrChecks(
              lease_until=NULL,
              updated_at=$5
          WHERE id=$1`,
-        [
-          task.id,
-          opened.value.id,
-          opened.value.revision,
-          `${reasonPrefix}：${summaryText}`.slice(0, 2000),
-          checkedAt,
-        ],
+        [task.id, opened.value.id, opened.value.revision, escalationError, checkedAt],
       )
+      const workflowNode = (
+        await c.query<{ id: string; workflow_id: string; status: string }>(
+          `SELECT id, workflow_id, status
+           FROM managed_workflow_node
+           WHERE ticket_task_id=$1
+           ORDER BY graph_version DESC
+           LIMIT 1`,
+          [task.id],
+        )
+      ).rows[0]
+      if (workflowNode !== undefined && !['ARCHIVED', 'CANCELLED'].includes(workflowNode.status)) {
+        // managed_workflow_node_guard 只允许 FAILED -> READY；先过 READY 再进入 WAITING_HUMAN。
+        if (workflowNode.status === 'FAILED') {
+          await c.query(
+            `UPDATE managed_workflow_node
+             SET status='READY',last_error=NULL,updated_at=$2
+             WHERE id=$1`,
+            [workflowNode.id, checkedAt],
+          )
+        }
+        await c.query(
+          `UPDATE managed_workflow_node
+           SET status='WAITING_HUMAN',last_error=$2,updated_at=$3
+           WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
+          [workflowNode.id, escalationError, checkedAt],
+        )
+        await c.query(
+          `UPDATE managed_workflow
+           SET status='WAITING_HUMAN',last_error=$2,lease_token=NULL,lease_until=NULL,updated_at=$3
+           WHERE id=$1 AND status IN ('READY','PAUSED','WAITING_GATEWAY')`,
+          [workflowNode.workflow_id, escalationError, checkedAt],
+        )
+      }
       await ticketEvent(c, task.id, 'ManagedCiReworkEscalated', {
         targetId: target.id,
         prNumber: target.pr_number,

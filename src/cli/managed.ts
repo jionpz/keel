@@ -95,6 +95,7 @@ import {
 import { asRole } from '../fact/db.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
 import { GitHubProvider } from '../fact/github-provider.js'
+import { parseRemoteUrl } from '../fact/github-remote.js'
 import type { DelegationPolicyVersion } from '../generated/managed.js'
 import { createStopToken, interruptibleSleep } from '../ingress/poller.js'
 import { MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
@@ -106,6 +107,12 @@ import {
   resolveOptionalModel,
 } from './harness-options.js'
 import { loadManagedHarnessRouting, type ManagedHarnessRouting } from './managed-harness-routing.js'
+import {
+  findManagedIssueWorkflowStatus,
+  managedIngressPreflight,
+  runManagedIssue,
+} from './managed-ingress.js'
+import { loadGithubRepos } from './poller.js'
 import { githubPrGatewaysFromEnv } from './pr-gateways.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -262,6 +269,7 @@ workflow-retry --workflow UUID [--node NODE_KEY]
 workflow-cancel --workflow UUID --graph-version N --reason TEXT
 workflow-tick [--workflow UUID] [--harness omp|claude|pi|codex] [--model ID]
 workflow-worker [--once] [--interval MS] [--workflow UUID] [--harness omp|claude|pi|codex] [--model ID]
+issue-redrive --issue OWNER/REPO#NUMBER
 action-list [--task TASK_UUID]
 action-gateway [--once] [--interval MS] [--reconcile] [--check-timeout-ms MS]
 action-reconcile [--id OUTBOX_UUID] [--once] [--interval MS]
@@ -636,6 +644,60 @@ execute→verify→review→land；阶段执行器不 push，
       case 'workflow-worker':
         await runWorkflowWorker(rest)
         return
+      case 'issue-redrive': {
+        const flags = parseFlags(rest, ['issue'])
+        const ref = required(flags, 'issue')
+        const matched = /^([^/#]+\/[^/#]+)#([1-9][0-9]*)$/.exec(ref)
+        if (matched === null) {
+          throw new Error('--issue 必须为 OWNER/REPO#NUMBER 格式')
+        }
+        const slug = matched[1] ?? ''
+        const issueNumber = Number(matched[2])
+        const repos = await loadGithubRepos()
+        const repo = repos.find((candidate) => {
+          const parsed = parseRemoteUrl(candidate.remote_url)
+          return (
+            parsed.ok &&
+            `${parsed.value.owner}/${parsed.value.repo}`.toLowerCase() === slug.toLowerCase()
+          )
+        })
+        if (repo === undefined) {
+          throw new Error(`找不到已注册的 managed GitHub 仓库：${slug}`)
+        }
+        const existingStatus = await findManagedIssueWorkflowStatus(repo.id, ref)
+        if (existingStatus !== undefined && existingStatus !== 'CANCELLED') {
+          throw new Error(
+            `issue ${ref} 当前存在 ${existingStatus} 工作流；请先使用 workflow-retry 或 workflow-cancel`,
+          )
+        }
+        const preflight = await managedIngressPreflight(repo, process.env)
+        if (!preflight.ok) throw new Error(preflight.error.detail)
+        const provider = new GitHubProvider()
+        const driven = await runManagedIssue(
+          {
+            issueUrl: `https://github.com/${slug}/issues/${issueNumber}`,
+            repoId: repo.id,
+            label: repo.issue_label,
+            managed: {
+              externalRef: ref,
+              issueNumber,
+              remoteUrl: repo.remote_url,
+              routePackagePath: preflight.value.routePackagePath,
+              scopePaths: preflight.value.scopePaths,
+              ...(preflight.value.worktreeRoot === undefined
+                ? {}
+                : { worktreeRoot: preflight.value.worktreeRoot }),
+            },
+          },
+          {
+            getIssue: (remoteUrl, num) => provider.getIssue(remoteUrl, num),
+            listIssueComments: (remoteUrl, num) => provider.listIssueComments(remoteUrl, num),
+          },
+        )
+        if (!driven.ok) throw new Error(driven.error.detail)
+        printJson({ issue: ref, ...driven.value })
+        return
+      }
       case 'action-list': {
         const flags = parseFlags(rest, ['task'])
         const taskId = optional(flags, 'task')
@@ -920,7 +982,7 @@ execute→verify→review→land；阶段执行器不 push，
       }
       default:
         throw new Error(
-          '用法：managed investigate|status|questions|answer|worker|ticket-create|ticket-status|ticket-stages|ticket-tick|ticket-worker|ticket-answer|ticket-override|ticket-pr-decide|token-create|token-list|token-revoke|workflow-create|workflow-plan|workflow-status|workflow-list|workflow-retry|workflow-tick|workflow-worker|action-list|action-gateway|action-reconcile|action-retry|action-check-gateway|action-checks|action-check-reconcile|action-check-reobserve|memory-status|memory-summary|memory-publish|memory-reject|memory-rollback|memory-retrieve|memory-promote',
+          '用法：managed investigate|status|questions|answer|worker|ticket-create|ticket-status|ticket-stages|ticket-tick|ticket-worker|ticket-answer|ticket-override|ticket-pr-decide|token-create|token-list|token-revoke|workflow-create|workflow-plan|workflow-status|workflow-list|workflow-retry|workflow-tick|workflow-worker|issue-redrive|action-list|action-gateway|action-reconcile|action-retry|action-check-gateway|action-checks|action-check-reconcile|action-check-reobserve|memory-status|memory-summary|memory-publish|memory-reject|memory-rollback|memory-retrieve|memory-promote',
         )
     }
   } catch (error) {

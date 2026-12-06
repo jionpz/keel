@@ -552,4 +552,84 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
     expect(nonAncestor.ok).toBe(false)
     if (!nonAncestor.ok) expect(nonAncestor.error.kind).toBe('CONFLICT')
   })
+
+  it('CI 返工升级 WAITING_HUMAN 时同步将 FAILED 节点与 PAUSED 工作流切至 WAITING_HUMAN', async () => {
+    const seeded = await setupRepoAndTask()
+    const pullRequests = new TrackingPullRequestGateway()
+    const checks = new DynamicChecksGateway()
+    const push = new GitCliPushGateway(null)
+    const worker = makeWorker({
+      root: seeded.root,
+      baseline: seeded.baseline,
+      ciReworkLimit: 0,
+    })
+
+    const sha1 = await driveTicketToGateway(seeded.taskId, worker)
+    checks.bySha.set(sha1, [
+      {
+        name: 'ci/test',
+        source: 'check_run',
+        conclusion: 'failure',
+        externalId: 'run-escalate-1',
+        detailsUrl: null,
+        failureSummary: 'required check failed',
+      },
+    ])
+    expect((await runActionGatewayOnce({ push, pullRequests, now: () => NOW })).ok).toBe(true)
+    expect((await runCheckGatewayOnce({ checks, now: () => LATER })).ok).toBe(true)
+
+    // 绑定父 workflow（PAUSED）与节点（FAILED + CHECK_FAILED），验证升级事务遵守 PG 触发器迁移到 WAITING_HUMAN
+    const workflowId = randomUUID()
+    const nodeId = randomUUID()
+    const taskRes = await getManagedTicket(seeded.taskId)
+    if (!taskRes.ok) throw new Error('missing task')
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO managed_workflow(
+           id,repo_id,package_digest,repo_config_digest,baseline_commit,worktree_root,
+           request,scope_paths,completion_target,status,current_graph_version,last_error
+         ) VALUES($1,$2,$3,$4,$5,'/tmp/wf-escalate','ci escalate test','["app.ts"]'::jsonb,
+                  'pr_ready','PAUSED',1,'CHECK_FAILED: ci/test=failure')`,
+        [workflowId, seeded.repoId, taskRes.value.package_digest, 'a'.repeat(64), seeded.baseline],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_graph(workflow_id,version,plan_digest,plan)
+         VALUES($1,1,$2,'{}'::jsonb)`,
+        [workflowId, 'b'.repeat(64)],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_node(
+           id,workflow_id,graph_version,node_key,ticket_id,ticket_title,
+           ticket_size,depends_on,scope_paths,acceptance,status,ticket_task_id,last_error
+         ) VALUES($1,$2,1,'n1','T-ESCALATE','ci escalate node','S','[]'::jsonb,
+                  '["app.ts"]'::jsonb,'["pass"]'::jsonb,'FAILED',$3,'CHECK_FAILED: ci/test=failure')`,
+        [nodeId, workflowId, seeded.taskId],
+      )
+    })
+
+    const escalated = await recoverFailedPrChecks({
+      taskId: seeded.taskId,
+      ciReworkLimit: 0,
+      now: () => LATER,
+    })
+    expect(escalated).toEqual({
+      ok: true,
+      value: { taskId: seeded.taskId, status: 'WAITING_HUMAN', stage: 'land' },
+    })
+
+    const state = await asRole('keel_control', async (c) => {
+      const wf = (
+        await c.query<{ status: string }>('SELECT status FROM managed_workflow WHERE id=$1', [
+          workflowId,
+        ])
+      ).rows[0]
+      const node = (
+        await c.query<{ status: string }>('SELECT status FROM managed_workflow_node WHERE id=$1', [
+          nodeId,
+        ])
+      ).rows[0]
+      return { wfStatus: wf?.status, nodeStatus: node?.status }
+    })
+    expect(state).toEqual({ wfStatus: 'WAITING_HUMAN', nodeStatus: 'WAITING_HUMAN' })
+  })
 })

@@ -46,6 +46,7 @@ import {
   listCheckEvidenceInTx,
   ticketHasBoundCheckTarget,
 } from './check-store.js'
+import { computeInfraBackoffSeconds } from './infra-backoff.js'
 import {
   buildTicketPackageForNode,
   routePackageDigest,
@@ -127,6 +128,28 @@ interface RepoLocation {
   readonly local_path: string | null
   readonly remote_url: string
   readonly default_branch: string
+}
+
+async function priorConsecutivePlanBackoffs(workflowId: string): Promise<number> {
+  return asRole('keel_control', async (c) => {
+    const res = await c.query<{ type: string; action: string | null }>(
+      `SELECT type, payload->>'action' AS action
+       FROM managed_workflow_event
+       WHERE workflow_id=$1
+         AND type IN ('ManagedWorkflowStatusChanged', 'ManagedWorkflowRetryRequested')
+       ORDER BY seq DESC`,
+      [workflowId],
+    )
+    let count = 0
+    for (const row of res.rows) {
+      if (row.type === 'ManagedWorkflowStatusChanged' && row.action === 'plan_backoff') {
+        count += 1
+        continue
+      }
+      break
+    }
+    return count
+  })
 }
 
 function section(id: string, content: string, source: string): ContextSection {
@@ -924,13 +947,28 @@ async function syncNodeFromTicket(
     const mapped = nodeStatusForTicket(ticket)
     if (locked.status === 'FAILED' && mapped.status !== 'READY') {
       if (locked.last_error?.startsWith('CHECK_FAILED:') !== true) return ok(locked)
-      if (ticket.status !== 'CHECKING' && ticket.status !== 'PR_READY') return ok(locked)
-      const recovery = await c.query(
-        `SELECT id FROM managed_check_target WHERE task_id=$1
-           AND reobserve_deadline_at IS NOT NULL AND status IN ('CHECKING','READY')`,
-        [ticket.id],
-      )
-      if (recovery.rowCount !== 1) return ok(locked)
+      const hasCiReworkRecovery =
+        ['WAITING_HUMAN', 'WAITING_GATEWAY', 'PR_OPENED', 'CHECKING', 'PR_READY'].includes(
+          ticket.status,
+        ) &&
+        (
+          await c.query(
+            `SELECT seq FROM managed_ticket_event WHERE task_id=$1
+               AND type IN ('ManagedCiReworkRequested', 'ManagedCiReworkEscalated')
+             LIMIT 1`,
+            [ticket.id],
+          )
+        ).rowCount === 1
+      const hasPendingReobserve =
+        (ticket.status === 'CHECKING' || ticket.status === 'PR_READY') &&
+        (
+          await c.query(
+            `SELECT id FROM managed_check_target WHERE task_id=$1
+               AND reobserve_deadline_at IS NOT NULL AND status IN ('CHECKING','READY')`,
+            [ticket.id],
+          )
+        ).rowCount === 1
+      if (!hasCiReworkRecovery && !hasPendingReobserve) return ok(locked)
       await setNodeStatus(c, nodeId, 'READY', { lastError: null })
     }
     const nextStatus = mapped.status
@@ -1399,14 +1437,23 @@ export async function tickManagedWorkflow(
     action: ManagedWorkflowTickResult['action'],
     error: string | null = null,
     extra: Partial<ManagedWorkflowTickResult> = {},
+    options: {
+      readonly decrementAttempt?: boolean
+      readonly eventPayload?: Record<string, unknown>
+    } = {},
   ): Promise<Result<ManagedWorkflowTickResult>> => {
     const saved = await withManagedWorkflowClaim(claim, async (c) => {
-      await unlockWorkflow(c, claim.workflow.id, status, error)
+      await unlockWorkflow(c, claim.workflow.id, status, error, {
+        ...(options.decrementAttempt === undefined
+          ? {}
+          : { decrementAttempt: options.decrementAttempt }),
+      })
       await workflowEvent(c, claim.workflow.id, 'ManagedWorkflowStatusChanged', {
         from: claim.workflow.status,
         to: status,
         action,
         error,
+        ...(options.eventPayload ?? {}),
       })
       if (status === 'PAUSED') {
         await enqueueManagedWorkflowWriteback(c, {
@@ -1496,7 +1543,24 @@ export async function tickManagedWorkflow(
         package: routePackage,
       })
       if (!planned.ok) {
-        return finish('PAUSED', 'plan_failed', formatWorkflowError(planned.error))
+        const formatted = formatWorkflowError(planned.error)
+        if (planned.error.kind === 'HARNESS_UNAVAILABLE') {
+          const consecutive = (await priorConsecutivePlanBackoffs(claim.workflow.id)) + 1
+          const nowMs = Date.now()
+          const backoffS = computeInfraBackoffSeconds(consecutive, planned.error.detail, nowMs)
+          if (backoffS !== undefined) {
+            const retryAfter = new Date(nowMs + backoffS * 1000).toISOString()
+            return finish(
+              'ROUTING',
+              'plan_backoff',
+              formatted,
+              {},
+              { decrementAttempt: true, eventPayload: { consecutive, retryAfter } },
+            )
+          }
+          return finish('PAUSED', 'plan_failed', formatted, {}, { decrementAttempt: true })
+        }
+        return finish('PAUSED', 'plan_failed', formatted)
       }
       const validated = validateRoutePlan(
         planned.value.output,

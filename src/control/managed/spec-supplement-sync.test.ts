@@ -886,6 +886,27 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
         outcome: 'rework_limit',
       })
 
+      // 4b) MERGED 状态视为终态：跳过写入 managed_spec_supplement 且不触发返工
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task SET status = 'MERGED', current_stage = 'land' WHERE id = $1`,
+          [ticketTaskId],
+        ),
+      )
+      currentIssueState = {
+        ...currentIssueState,
+        body: 'MERGED 后补充说明（应忽略）',
+        updatedAt: '2026-12-03T12:07:30.000Z',
+      }
+      const mergedSkipped = await syncManagedSpecSupplements(gateway, '2026-12-03T12:07:40.000Z')
+      expect(mergedSkipped.applied).toEqual([])
+      const recordedOnMerged = await asRole('keel_control', (c) =>
+        c.query('SELECT id FROM managed_spec_supplement WHERE workflow_id=$1 AND revision=6', [
+          wfRow?.id,
+        ]),
+      )
+      expect(recordedOnMerged.rowCount).toBe(0)
+
       // 5) 历史工作流（intake_issue_body_digest = NULL）安全跳过，不触发误返工
       await asOwner((c) =>
         c.query('UPDATE managed_workflow SET intake_issue_body_digest = NULL WHERE id = $1', [
