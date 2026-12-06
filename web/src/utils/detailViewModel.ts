@@ -272,6 +272,13 @@ export interface AssociatedPrItem {
   readonly headSha?: string | null
 }
 
+export interface ScopeDecisionGuidance {
+  readonly tone: 'info' | 'warning'
+  readonly title: string
+  readonly detail: string
+  readonly commands: readonly string[]
+}
+
 export interface ActiveDecisionGate {
   readonly kind: 'managed_decision' | 'managed_pr_decision' | 'managed_override'
   readonly requestId?: string
@@ -282,6 +289,8 @@ export interface ActiveDecisionGate {
   readonly suggestedOptionId?: string | null
   readonly options: readonly DecisionOption[]
   readonly tianwenNote?: string | null
+  readonly tianwenDetail?: string | null
+  readonly scopeGuidance?: ScopeDecisionGuidance | null
   readonly cliCommands: readonly string[]
 }
 
@@ -542,6 +551,165 @@ function resolvePrDecisionBinding(
     }
   }
   return legacyBinding
+}
+
+const SCOPE_EXPANSION_CATEGORY_RE = /(?:^|[._:/-])scope[._:/-]?expan/i
+const SCOPE_EXPANSION_OPTION_RE =
+  /(?:扩展|扩大|放宽|追加|新增|扩圈)[^\n]{0,32}(?:scope_paths|scope|受管范围|工作流范围|节点范围|路径范围|目录范围|白名单)|扩圈|(?:expand|widen|extend)[^\n]{0,32}scope/i
+const NON_EXPAND_OPTION_PREFIX_RE =
+  /^(?:不|拒绝|停止|取消|放弃|保持当前|仅在当前|deny|refuse|stop|cancel)/i
+
+function isScopeExpansionOptionLabel(text: string): boolean {
+  const normalized = text.trim()
+  if (NON_EXPAND_OPTION_PREFIX_RE.test(normalized)) return false
+  return SCOPE_EXPANSION_OPTION_RE.test(normalized)
+}
+
+function scopeAllowsClient(scope: string, path: string): boolean {
+  return scope === '*' || path === scope || path.startsWith(`${scope}/`)
+}
+
+function extractRelativeResources(resources: unknown, worktreePath: string): readonly string[] {
+  if (!Array.isArray(resources)) return []
+  const normalizedWorktree = worktreePath.trim().replace(/\/+$/, '')
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of resources) {
+    if (typeof raw !== 'string') continue
+    let value = raw.trim()
+    if (!value) continue
+    if (normalizedWorktree) {
+      if (value === normalizedWorktree) continue
+      if (value.startsWith(`${normalizedWorktree}/`)) {
+        value = value.slice(normalizedWorktree.length + 1)
+      }
+    }
+    value = value.replace(/^\.\//, '').replace(/\/+$/, '')
+    if (!value || value === '*' || value.startsWith('/')) continue
+    if (!seen.has(value)) {
+      seen.add(value)
+      out.push(value)
+    }
+  }
+  return out
+}
+
+function extractTianwenPresentation(payload: Record<string, unknown> | null | undefined): {
+  readonly summary: string | null
+  readonly detail: string | null
+} {
+  if (!payload) return { summary: null, detail: null }
+  const operatorSummary =
+    typeof payload.operator_summary === 'string' && payload.operator_summary.trim() !== ''
+      ? payload.operator_summary.trim()
+      : null
+  const rationale =
+    typeof payload.rationale === 'string' && payload.rationale.trim() !== ''
+      ? payload.rationale.trim()
+      : null
+  if (operatorSummary !== null) {
+    return {
+      summary: operatorSummary,
+      detail: rationale && rationale !== operatorSummary ? rationale : null,
+    }
+  }
+  if (rationale !== null) {
+    const paragraphs = rationale
+      .split(/\n\s*\n/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+    if (paragraphs.length >= 2 && (paragraphs[0]?.length ?? 0) <= 400) {
+      return { summary: paragraphs[0] ?? rationale, detail: rationale }
+    }
+    return { summary: rationale, detail: null }
+  }
+  return { summary: null, detail: null }
+}
+
+function resolveScopeDecisionPresentation(
+  decision: DecisionRequestRecord,
+  ticket: TicketDetailResponse['ticket'],
+  node: TicketDetailResponse['node'],
+): {
+  readonly options: readonly DecisionOption[]
+  readonly guidance: ScopeDecisionGuidance | null
+  readonly commands: readonly string[]
+} {
+  const constraints = Array.isArray(decision.constraints)
+    ? decision.constraints.filter((item): item is string => typeof item === 'string')
+    : []
+  const optionLabels = (decision.options ?? []).map((opt) => opt.label ?? opt.text ?? opt.id)
+  const isScopeDecision =
+    constraints.some((item) => item.startsWith('scope_expansion:')) ||
+    SCOPE_EXPANSION_CATEGORY_RE.test(decision.action_category) ||
+    SCOPE_EXPANSION_CATEGORY_RE.test(decision.decision_key) ||
+    optionLabels.some(isScopeExpansionOptionLabel)
+  if (!isScopeDecision) {
+    return { options: decision.options ?? [], guidance: null, commands: [] }
+  }
+
+  const workflowScopes = node?.workflow_scope_paths ?? []
+  const candidateResources = extractRelativeResources(
+    decision.impact?.affected_resources,
+    ticket.worktree_path,
+  )
+  const inferredOutside =
+    workflowScopes.length > 0 && candidateResources.length > 0
+      ? candidateResources.filter((p) => !workflowScopes.some((ws) => scopeAllowsClient(ws, p)))
+      : []
+  const isBlockedByOuterScope =
+    constraints.includes('scope_expansion:blocked_by_workflow') ||
+    constraints.includes('scope_expansion:unresolvable_paths') ||
+    inferredOutside.length > 0
+
+  if (isBlockedByOuterScope) {
+    const safeOptions = (decision.options ?? []).filter(
+      (opt) => !isScopeExpansionOptionLabel(opt.label ?? opt.text ?? ''),
+    )
+    const desiredScopes = [
+      ...(workflowScopes.length > 0 ? workflowScopes : (node?.scope_paths ?? [])),
+      ...inferredOutside,
+    ]
+    const suggestedScopes = Array.from(new Set(desiredScopes)).filter(Boolean).join(',') || '*'
+    const commands: string[] = [
+      `pnpm keel register-repo ${ticket.repo} --default-scope ${suggestedScopes}`,
+      ...(node?.workflow_id
+        ? [
+            `pnpm keel managed workflow-cancel --workflow ${node.workflow_id} --graph-version ${node.current_graph_version ?? node.graph_version ?? 1} --reason "扩宽 scope_paths 后重派"`,
+          ]
+        : []),
+      ...(node?.workflow_external_issue
+        ? [`pnpm keel managed issue-redrive --issue ${node.workflow_external_issue}`]
+        : []),
+    ]
+    const currentWfText = workflowScopes.length > 0 ? `[${workflowScopes.join(', ')}]` : '外层约束'
+    const outsideText =
+      inferredOutside.length > 0
+        ? `请求路径 [${inferredOutside.join(', ')}] 超出外层 workflow.scope_paths (${currentWfText})`
+        : '当前扩圈请求未落入外层 workflow.scope_paths 可扩展范围'
+    return {
+      options: safeOptions,
+      guidance: {
+        tone: 'warning',
+        title: '外层工作流范围限制，无法在此直接扩圈',
+        detail: `${outsideText}，已隐藏无法兑现的直接扩圈选项。请停止当前工单，放宽仓库默认范围并取消后重派：`,
+        commands,
+      },
+      commands,
+    }
+  }
+
+  return {
+    options: decision.options ?? [],
+    guidance: {
+      tone: 'info',
+      title: '受控节点扩圈（在工作流允许范围内）',
+      detail:
+        '选择「批准将当前节点 scope_paths 扩展至 … 并继续执行」并提交后，控制面将先校验并写入扩圈记录，再自动重新派发执行。',
+      commands: [],
+    },
+    commands: [],
+  }
 }
 
 function canReobserveCheckTarget(
@@ -1263,18 +1431,18 @@ export function buildTicketViewModel(
     const prop = propByReqRev.get(`${dec.id}:${dec.revision}`)
     if (prop) {
       const pPayload = prop.payload ?? {}
-      const rationale =
-        typeof pPayload.rationale === 'string'
-          ? pPayload.rationale
-          : typeof pPayload.recommended_option_id === 'string'
-            ? `建议选择：${pPayload.recommended_option_id}`
-            : '已提交天问分析提案'
+      const presentation = extractTianwenPresentation(pPayload)
+      const tianwenText =
+        presentation.summary ??
+        (typeof pPayload.recommended_option_id === 'string'
+          ? `建议选择：${pPayload.recommended_option_id}`
+          : '已提交天问分析提案')
       dialogueMessages.push({
         id: `prop-${prop.id}`,
         sender: 'tianwen',
         senderLabel: '天问',
         timeIso: prop.created_at,
-        text: rationale,
+        text: tianwenText,
       })
     }
     const res = resByReqRev.get(`${dec.id}:${dec.revision}`)
@@ -1296,8 +1464,9 @@ export function buildTicketViewModel(
   let gate: ActiveDecisionGate | null = null
   if (activeDecision && activeDecision.status === 'WAITING_HUMAN') {
     const prop = propByReqRev.get(`${activeDecision.id}:${activeDecision.revision}`)
-    const tianwenNote =
-      prop && typeof prop.payload?.rationale === 'string' ? prop.payload.rationale : null
+    const tianwenPresentation = extractTianwenPresentation(prop?.payload)
+    const tianwenNote = tianwenPresentation.summary
+    const tianwenDetail = tianwenPresentation.detail
     if (activeDecision.action_category?.startsWith('merge_pr.')) {
       const binding = resolvePrDecisionBinding(checkTargets, ticket.handoff, activeDecision)
       const prHeadSha = binding?.head_sha ?? null
@@ -1329,6 +1498,7 @@ export function buildTicketViewModel(
             ]
           : [],
         tianwenNote,
+        tianwenDetail,
         cliCommands: prHeadSha
           ? [
               `pnpm keel managed ticket-pr-decide ${ticket.id} --decision approve --head-sha ${prHeadSha}`,
@@ -1346,21 +1516,26 @@ export function buildTicketViewModel(
         suggestedOptionId: activeDecision.suggested_option_id ?? null,
         options: activeDecision.options ?? [],
         tianwenNote,
+        tianwenDetail,
         cliCommands: [
           `pnpm keel managed action-check-reobserve --target ${targetIdForCli} --request ${activeDecision.id} --revision ${activeDecision.revision} --option option-1`,
         ],
       }
     } else {
+      const scopePresentation = resolveScopeDecisionPresentation(activeDecision, ticket, node)
       gate = {
         kind: 'managed_decision',
         requestId: activeDecision.id,
         revision: activeDecision.revision,
         question: activeDecision.question,
         suggestedOptionId: activeDecision.suggested_option_id ?? null,
-        options: activeDecision.options ?? [],
+        options: scopePresentation.options,
         tianwenNote,
+        tianwenDetail,
+        scopeGuidance: scopePresentation.guidance,
         cliCommands: [
           `pnpm keel managed ticket-answer ${activeDecision.id} --revision ${activeDecision.revision} --option <option_id>`,
+          ...scopePresentation.commands,
         ],
       }
     }

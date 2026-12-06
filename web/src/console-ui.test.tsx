@@ -5588,4 +5588,111 @@ describe('UX 原则回归：系统吸收复杂度与零打断交互', () => {
     })
     expect(verifyEntry?.stageReceipt?.next).toBe('等待系统自动重验')
   })
+
+  it('天问建议默认展示 operator_summary 并按需展开 rationale，且外层 scope 受限时给出替代操作指引（#327）', async () => {
+    const base = makeDoneTicket(false)
+    if (!base.node) throw new Error('missing node')
+    const detailWithSummary: TicketDetailResponse = {
+      ...base,
+      ticket: {
+        ...base.ticket,
+        id: 't-327-ui',
+        ticket_id: 'T-327',
+        status: 'WAITING_HUMAN',
+        current_stage: 'execute',
+        pending_decision_id: 'dec-327',
+        pending_decision_revision: 1,
+        repo_default_scope_paths: ['docs'],
+      },
+      node: {
+        ...base.node,
+        workflow_id: 'wf-327',
+        current_graph_version: 2,
+        scope_paths: ['docs'],
+        workflow_scope_paths: ['docs'],
+        workflow_external_issue: 'jionpz/keel#327',
+        status: 'WAITING_HUMAN',
+      },
+      decisions: [
+        {
+          id: 'dec-327',
+          revision: 1,
+          decision_key: 'ticket.execute.scope_expansion',
+          kind: 'design',
+          question: '任务需要修改 src/app.ts，是否扩展范围？',
+          options: [
+            { id: 'option-1', text: '批准扩展 node.scope_paths 至 src/ 并继续' },
+            { id: 'option-2', text: '停止当前工单并等待人工处理' },
+          ],
+          action_category: 'workflow_scope_expansion',
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['src/app.ts'],
+          },
+          constraints: ['scope_expansion:blocked_by_workflow'],
+          status: 'WAITING_HUMAN',
+          created_at: '2026-12-06T08:00:00Z',
+          updated_at: '2026-12-06T08:00:00Z',
+        },
+      ],
+      proposals: [
+        {
+          id: 'prop-327',
+          request_id: 'dec-327',
+          request_revision: 1,
+          payload: {
+            operator_summary:
+              '任务卡在修改范围限制：只放行了 docs，实际需要改动 src/app.ts，建议停止后放宽仓库范围重派。',
+            rationale:
+              'DETAILED_AUDIT: workflow_scope_expansion, delegation_policies=[], MUST_STOP',
+          },
+          created_at: '2026-12-06T08:01:00Z',
+        },
+      ],
+    }
+
+    const vm = buildTicketViewModel(detailWithSummary, null)
+    // 默认展示简明摘要，详细审计依据折叠，且隐藏无法兑现的直接扩圈选项
+    expect(vm.inspector.gate?.tianwenNote).toContain('任务卡在修改范围限制')
+    expect(vm.inspector.gate?.tianwenDetail).toContain('DETAILED_AUDIT:')
+    expect(vm.inspector.gate?.options.map((o) => o.text)).toEqual(['停止当前工单并等待人工处理'])
+    expect(vm.inspector.gate?.scopeGuidance?.title).toBe('外层工作流范围限制，无法在此直接扩圈')
+    expect(
+      vm.inspector.gate?.scopeGuidance?.commands.some((c) => c.includes('--default-scope')),
+    ).toBe(true)
+    expect(
+      vm.inspector.gate?.scopeGuidance?.commands.some((c) => c.includes('issue-redrive')),
+    ).toBe(true)
+
+    // 历史提案缺失 operator_summary 时平滑回退 rationale
+    const legacyDetail: TicketDetailResponse = {
+      ...detailWithSummary,
+      proposals: [
+        {
+          id: 'prop-327-legacy',
+          request_id: 'dec-327',
+          request_revision: 1,
+          payload: { rationale: '历史提案纯 rationale 回退文本' },
+          created_at: '2026-12-06T08:01:00Z',
+        },
+      ],
+    }
+    const legacyVm = buildTicketViewModel(legacyDetail, null)
+    expect(legacyVm.inspector.gate?.tianwenNote).toBe('历史提案纯 rationale 回退文本')
+    expect(legacyVm.inspector.gate?.tianwenDetail).toBeNull()
+
+    render(<RightInspector itemId="t-327-ui" model={vm} onActionSuccess={() => {}} />)
+    expect(screen.getAllByText(/任务卡在修改范围限制/).length).toBeGreaterThanOrEqual(1)
+    expect(screen.queryByText(/DETAILED_AUDIT:/)).toBeNull()
+    expect(screen.queryByRole('button', { name: /批准扩展/ })).toBeNull()
+    expect(screen.getByText('外层工作流范围限制，无法在此直接扩圈')).toBeTruthy()
+    expect(screen.getByText(/--default-scope docs,src\/app\.ts/)).toBeTruthy()
+
+    // 点击「查看详细审计依据」才展开 rationale，再次点击收起
+    fireEvent.click(screen.getByRole('button', { name: '查看详细审计依据' }))
+    expect(screen.getByText(/DETAILED_AUDIT:/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '收起详细审计依据' }))
+    expect(screen.queryByText(/DETAILED_AUDIT:/)).toBeNull()
+  })
 })

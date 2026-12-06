@@ -91,6 +91,7 @@ export function RightInspector({
     area?: 'top' | 'gate'
   } | null>(null)
   const [showOverride, setShowOverride] = useState(false)
+  const [showTianwenDetail, setShowTianwenDetail] = useState(false)
   const [pauseConfirmOpen, setPauseConfirmOpen] = useState(false)
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false)
   const noteInputRef = useRef<TextAreaRef | null>(null)
@@ -100,6 +101,13 @@ export function RightInspector({
 
   const busy = pendingAction !== null
   const gate = inspector.gate
+
+  const gateKey = `${gate?.requestId ?? ''}:${gate?.revision ?? ''}`
+  // 切换待决请求或版本时收起详细审计依据，保持默认展示简明摘要
+  useEffect(() => {
+    void gateKey
+    setShowTianwenDetail(false)
+  }, [gateKey])
 
   // 当同一工作项下 gate 选项变化时，同步有效选中项但不清空用户正在输入的备注
   useEffect(() => {
@@ -684,54 +692,113 @@ export function RightInspector({
             </div>
           )}
 
-          {isActionableGate && gate.options.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {gate.tianwenNote && (
-                <Alert
-                  type="info"
-                  showIcon
-                  title="天问建议"
-                  description={gate.tianwenNote}
-                  style={{ fontSize: 12 }}
-                />
-              )}
-              {gate.options.map((opt) => {
-                const isSel = selectedOption === opt.id
-                const isSuggested = gate.suggestedOptionId === opt.id
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    className={`keel-decision-option keel-pressable${isSel ? ' selected' : ''}`}
-                    style={{ textAlign: 'left' }}
-                    aria-pressed={isSel}
-                    onClick={() => {
-                      setSelectedOption(opt.id)
-                      if (
-                        gate.kind === 'managed_override' ||
-                        (gate.kind === 'managed_pr_decision' && opt.id !== 'approve')
-                      ) {
-                        focusNoteInput()
-                      }
-                    }}
-                  >
-                    <div className="keel-decision-option-head">
-                      <span className={`keel-option-radio${isSel ? ' selected' : ''}`} />
-                      <span style={{ fontWeight: 600, fontSize: 13 }}>
-                        {opt.label ?? opt.text ?? opt.id}
-                      </span>
-                      {isSuggested && <span className="keel-option-recommend">推荐</span>}
-                    </div>
-                    {opt.consequence && (
-                      <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)', marginTop: 3 }}>
-                        {opt.consequence}
+          {isActionableGate &&
+            (gate.options.length > 0 ||
+              Boolean(gate.tianwenNote) ||
+              Boolean(gate.scopeGuidance)) && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {gate.tianwenNote && (
+                  <Alert
+                    type="info"
+                    showIcon
+                    title="天问建议"
+                    description={
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div style={{ whiteSpace: 'pre-wrap' }}>{gate.tianwenNote}</div>
+                        {gate.tianwenDetail && (
+                          <div>
+                            <Button
+                              size="small"
+                              type="link"
+                              style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                              onClick={() => setShowTianwenDetail((prev) => !prev)}
+                            >
+                              {showTianwenDetail ? '收起详细审计依据' : '查看详细审计依据'}
+                            </Button>
+                            {showTianwenDetail && (
+                              <div
+                                style={{
+                                  marginTop: 4,
+                                  paddingTop: 6,
+                                  borderTop: '1px dashed var(--keel-border)',
+                                  fontSize: 11.5,
+                                  color: 'var(--keel-ink-2)',
+                                  whiteSpace: 'pre-wrap',
+                                }}
+                              >
+                                {gate.tianwenDetail}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </button>
-                )
-              })}
-            </div>
-          )}
+                    }
+                    style={{ fontSize: 12 }}
+                  />
+                )}
+                {gate.scopeGuidance && (
+                  <Alert
+                    type={gate.scopeGuidance.tone}
+                    showIcon
+                    title={gate.scopeGuidance.title}
+                    description={
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div>{gate.scopeGuidance.detail}</div>
+                        {gate.scopeGuidance.commands.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                            {gate.scopeGuidance.commands.map((cmd) => (
+                              <code
+                                key={cmd}
+                                className="mono"
+                                style={{ fontSize: 11, wordBreak: 'break-all' }}
+                              >
+                                {cmd}
+                              </code>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    }
+                    style={{ fontSize: 12 }}
+                  />
+                )}
+                {gate.options.map((opt) => {
+                  const isSel = selectedOption === opt.id
+                  const isSuggested = gate.suggestedOptionId === opt.id
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`keel-decision-option keel-pressable${isSel ? ' selected' : ''}`}
+                      style={{ textAlign: 'left' }}
+                      aria-pressed={isSel}
+                      onClick={() => {
+                        setSelectedOption(opt.id)
+                        if (
+                          gate.kind === 'managed_override' ||
+                          (gate.kind === 'managed_pr_decision' && opt.id !== 'approve')
+                        ) {
+                          focusNoteInput()
+                        }
+                      }}
+                    >
+                      <div className="keel-decision-option-head">
+                        <span className={`keel-option-radio${isSel ? ' selected' : ''}`} />
+                        <span style={{ fontWeight: 600, fontSize: 13 }}>
+                          {opt.label ?? opt.text ?? opt.id}
+                        </span>
+                        {isSuggested && <span className="keel-option-recommend">推荐</span>}
+                      </div>
+                      {opt.consequence && (
+                        <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)', marginTop: 3 }}>
+                          {opt.consequence}
+                        </div>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
 
           {isActionableGate && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

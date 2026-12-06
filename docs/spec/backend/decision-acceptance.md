@@ -12,8 +12,8 @@
 |---|---|---|
 | `project-decision.schema.json` | `ProjectDecision` | 项目内明确决定、来源、范围、有效期与替代/撤销关系 |
 | `decision-request.schema.json` | `DecisionRequest` | 稳定问题 ID、revision、input digest、当前状态与影响范围 |
-| `tianwen-proposal.schema.json` | `TianwenProposal` | 天问候选；`claimed_evidence_grade` 不可信 |
-| `tianwen-decision.schema.json` | `TianwenDecision` | 天问阶段的模型输出草稿；运行时补 request 身份后才是 Proposal |
+| `tianwen-proposal.schema.json` | `TianwenProposal` | 天问候选；含可选面向操作者的简明中文摘要 `operator_summary`；`claimed_evidence_grade` 不可信 |
+| `tianwen-decision.schema.json` | `TianwenDecision` | 天问阶段的模型输出草稿；要求填写 `operator_summary`（完整审计依据写 `rationale`）；运行时补 request 身份后才是 Proposal |
 | `decision-resolution.schema.json` | `DecisionResolution` | `delegated` / `human_confirmed` / `owner_required` / `denied` 及计算后的等级 |
 | `delegation-policy.schema.json` | `DelegationPolicyVersion` | owner 确认的版本化委托规则，含影响/预算/证据/检查限制 |
 
@@ -36,7 +36,8 @@
 - 同一 `decision_key` 存在多条仍有效、作用域匹配但答案不同的决定时一律 `owner_required`。
 - **E2**：支持 `observed_fact_refs` 引用校验（需与控制平面核验的 `observed_facts` 匹配、所属当前项目、`fresh === true` 且精确绑定 `commit_sha` / `digest`，伪造或过期一律拒绝或升级人工），并可结合作用域匹配的项目决定或有效可逆策略完成确定性接纳；证据等级按实时事实支撑提升为 `E2`。
 - **E1 / 可逆免写死默认**：只接受 owner 确认、仍有效且显式覆盖当前动作、环境、资源与可逆性的策略规则；不可逆影响一律不能自动放行。若策略规则未写死单个 `default_option_id`，非审批类可逆工程决策在提供可验证假设或 `validation_plan` 与明确 `rollback_plan` 时可确定性放行，否则 `owner_required`。
-- `approval` 类请求没有执行网关核对动作与环境时一律 `owner_required`；
+- `approval` 类请求及受管 `scope_paths` 扩圈请求（`action_category` / `decision_key` 属扩圈类或约束含 `scope_expansion:`）一律 `owner_required`，必须由人工显式确认；
+  审批类 `approval` 请求没有执行网关核对动作与环境时一律 `owner_required`；
   作用域要求至少一个受影响资源，空资源列表不再匹配任意策略；审批类委托必须精确
   声明动作、环境与资源，任何包含 `*` 的 selector（包括 `foo*` 前缀通配）都不能
   自动代批。

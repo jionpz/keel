@@ -80,6 +80,8 @@ export interface WorkflowNodeSummary {
   readonly last_error?: string | null
   readonly workflow_status?: string | null
   readonly workflow_request?: string | null
+  readonly workflow_scope_paths?: readonly string[]
+  readonly current_graph_version?: number
   readonly workflow_external_issue?: string | null
   readonly workflow_completion_target?: string | null
 }
@@ -323,6 +325,7 @@ export interface TicketDetailResponse {
     readonly repo: string
     readonly repo_provider: string
     readonly default_branch?: string | null
+    readonly repo_default_scope_paths?: readonly string[] | null
   }
   readonly node: WorkflowNodeSummary | null
   readonly siblings: readonly WorkflowNodeSummary[]

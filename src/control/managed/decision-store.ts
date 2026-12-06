@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, type KeelError, makeError, ok, type Result } from '../../contracts/errors.js'
-import type { ManagedQuestion, ManagedTask } from '../../contracts/managed.js'
+import type { ManagedQuestion, ManagedTask, ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type {
   DecisionRequest,
@@ -36,6 +36,7 @@ import {
   validateProjectDecision,
   validateTianwenProposal,
 } from './decision-protocol.js'
+import { applyApprovedScopeExpansionInTx } from './ticket-scope.js'
 import { ticketEvent } from './ticket-store.js'
 
 const TIANWEN_ACTOR_ID = 'tianwen-service'
@@ -1445,6 +1446,7 @@ export interface ManagedTicketDecisionAnswer {
   readonly optionId: string
   readonly taskStatus: 'READY' | 'CANCELLED'
   readonly resolution: DecisionResolution
+  readonly expandedScopePaths?: readonly string[]
 }
 
 export async function answerManagedTicketDecision(
@@ -1480,14 +1482,8 @@ export async function answerManagedTicketDecision(
         now,
       )
       const task = (
-        await c.query<{
-          status: string
-          last_error: string | null
-          pending_decision_id: string
-          pending_decision_revision: number
-          control_generation: string | number
-        }>(
-          'SELECT status,last_error,pending_decision_id,pending_decision_revision,control_generation FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
           [request.managed_ticket_task_id],
         )
       ).rows[0]
@@ -1496,12 +1492,38 @@ export async function answerManagedTicketDecision(
         throw makeError('CONFLICT', `ticket task 当前是 ${task.status}，不可答复`)
       if (task.pending_decision_id !== requestId || task.pending_decision_revision !== revision)
         throw makeError('CONFLICT', 'ticket task 不在等待该决策版本')
-      const existing = await resolutionDisposition(c, request.id, request.revision)
-      const target = existing === null ? request : await supersedeRequest(c, request, now)
-      const resolution = await insertHumanResolution(c, target, option, option.text, now)
       const mustStop = task.last_error === 'MUST_STOP' || task.last_error === 'UNAUTHORIZED_ACTION'
       const shouldContinue = decisionContinues(option.text, mustStop)
       const taskStatus = shouldContinue ? 'READY' : 'CANCELLED'
+      const nextGeneration = Number(task.control_generation) + 1
+
+      await c.query('SAVEPOINT keel_decision_answer')
+      let target: DecisionRequest
+      let resolution: DecisionResolution
+      let expandedScopePaths: readonly string[] | null = null
+      try {
+        const existing = await resolutionDisposition(c, request.id, request.revision)
+        target = existing === null ? request : await supersedeRequest(c, request, now)
+        resolution = await insertHumanResolution(c, target, option, option.text, now)
+        if (shouldContinue) {
+          const expanded = await applyApprovedScopeExpansionInTx(
+            c,
+            task,
+            target,
+            option,
+            nextGeneration,
+          )
+          if (!expanded.ok) {
+            await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
+            return expanded
+          }
+          expandedScopePaths = expanded.value
+        }
+      } catch (error) {
+        await c.query('ROLLBACK TO SAVEPOINT keel_decision_answer')
+        throw error
+      }
+
       await c.query(
         `UPDATE managed_ticket_task SET status=$2,pending_decision_id=NULL,pending_decision_revision=NULL,
          control_generation=control_generation+1,lease_token=NULL,lease_until=NULL,
@@ -1516,7 +1538,8 @@ export async function answerManagedTicketDecision(
               request_revision: resolution.request_revision,
               resolution_id: resolution.id,
               digest: resolution.context_digest,
-              control_generation: Number(task.control_generation) + 1,
+              control_generation: nextGeneration,
+              ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
             },
           }),
         ],
@@ -1527,9 +1550,16 @@ export async function answerManagedTicketDecision(
         optionId,
         disposition: resolution.disposition,
         taskStatus,
+        ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
         ...boundary,
       })
-      return ok({ requestId, optionId, taskStatus, resolution })
+      return ok({
+        requestId,
+        optionId,
+        taskStatus,
+        resolution,
+        ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
+      })
     })
   } catch (error) {
     const known = keelError(error)
@@ -1592,36 +1622,57 @@ export async function overrideManagedTicketDecision(
       throw error
     }
     const task = (
-      await c.query<{
-        status: string
-        last_error: string | null
-        control_generation: string | number
-      }>(
-        'SELECT status,last_error,control_generation FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
-        [request.managed_ticket_task_id],
-      )
+      await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [
+        request.managed_ticket_task_id,
+      ])
     ).rows[0]
     if (task === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
     if (['DONE', 'FAILED', 'CANCELLED', 'MERGED'].includes(task.status))
       return err(makeError('CONFLICT', `ticket task 当前是 ${task.status}，不可覆盖`))
-    await c.query(
-      `UPDATE managed_ticket_stage
-       SET status='FAILED',error='HUMAN_OVERRIDE',ended_at=$2
-       WHERE task_id=$1 AND status='RUNNING'`,
-      [request.managed_ticket_task_id, now],
-    )
-    const target = await supersedeRequest(c, request, now)
-    const resolution = await insertHumanResolution(
-      c,
-      target,
-      option,
-      option.text,
-      now,
-      `本机操作员人工覆盖原决定：${reason.trim()}`,
-    )
     const mustStop = task.last_error === 'MUST_STOP' || task.last_error === 'UNAUTHORIZED_ACTION'
     const shouldContinue = decisionContinues(option.text, mustStop)
     const taskStatus = shouldContinue ? 'READY' : 'CANCELLED'
+    const nextGeneration = Number(task.control_generation) + 1
+
+    await c.query('SAVEPOINT keel_decision_override')
+    let target: DecisionRequest
+    let resolution: DecisionResolution
+    let expandedScopePaths: readonly string[] | null = null
+    try {
+      await c.query(
+        `UPDATE managed_ticket_stage
+         SET status='FAILED',error='HUMAN_OVERRIDE',ended_at=$2
+         WHERE task_id=$1 AND status='RUNNING'`,
+        [request.managed_ticket_task_id, now],
+      )
+      target = await supersedeRequest(c, request, now)
+      resolution = await insertHumanResolution(
+        c,
+        target,
+        option,
+        option.text,
+        now,
+        `本机操作员人工覆盖原决定：${reason.trim()}`,
+      )
+      if (shouldContinue) {
+        const expanded = await applyApprovedScopeExpansionInTx(
+          c,
+          task,
+          target,
+          option,
+          nextGeneration,
+        )
+        if (!expanded.ok) {
+          await c.query('ROLLBACK TO SAVEPOINT keel_decision_override')
+          return expanded
+        }
+        expandedScopePaths = expanded.value
+      }
+    } catch (error) {
+      await c.query('ROLLBACK TO SAVEPOINT keel_decision_override')
+      throw error
+    }
+
     await c.query(
       `UPDATE managed_ticket_task
        SET status=$2,control_generation=control_generation+1,
@@ -1639,7 +1690,8 @@ export async function overrideManagedTicketDecision(
             request_revision: resolution.request_revision,
             resolution_id: resolution.id,
             digest: resolution.context_digest,
-            control_generation: Number(task.control_generation) + 1,
+            control_generation: nextGeneration,
+            ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
           },
         }),
       ],
@@ -1654,10 +1706,17 @@ export async function overrideManagedTicketDecision(
       taskStatus,
       resolutionId: resolution.id,
       contextDigest: resolution.context_digest,
-      controlGeneration: Number(task.control_generation) + 1,
+      controlGeneration: nextGeneration,
+      ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
       ...boundary,
     })
-    return ok({ requestId, optionId, taskStatus, resolution })
+    return ok({
+      requestId,
+      optionId,
+      taskStatus,
+      resolution,
+      ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
+    })
   })
 }
 
