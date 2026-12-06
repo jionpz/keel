@@ -174,6 +174,71 @@ describe('OmpStreamParser —— 增量解析与进展事件', () => {
   })
 })
 
+describe('OmpStreamParser —— 多轮文本与用量', () => {
+  const USAGE = { input: 10, output: 3, cost: { total: 0.125 } }
+
+  function assistant(text: string) {
+    return { role: 'assistant', content: [{ type: 'text', text }], usage: USAGE }
+  }
+
+  function event(type: string, payload: Record<string, unknown>): string {
+    return `${JSON.stringify({ type, ...payload })}\n`
+  }
+
+  it('多轮 assistant 文本以单个换行分隔，而不是直接拼接', () => {
+    const parsed = parseOmpStream(
+      event('agent_end', { messages: [assistant('A'), assistant('B')] }),
+    )
+    expect(parsed.text).toBe('A\nB')
+  })
+
+  it('分别经 agent_end / message_end / turn_end 输入时都累计两轮用量', () => {
+    const sources: Record<string, string> = {
+      agent_end: event('agent_end', { messages: [assistant('A'), assistant('B')] }),
+      message_end:
+        event('message_end', { message: assistant('A') }) +
+        event('message_end', { message: assistant('B') }),
+      turn_end:
+        event('turn_end', { message: assistant('A') }) +
+        event('turn_end', { message: assistant('B') }),
+    }
+
+    for (const [source, stdout] of Object.entries(sources)) {
+      const { usage } = parseOmpStream(stdout)
+      expect(usage.tokens_in, source).toBe(20)
+      expect(usage.tokens_out, source).toBe(6)
+      expect(usage.cost_usd, source).toBeCloseTo(0.25)
+    }
+  })
+
+  it('同一批消息先逐轮 message_end / turn_end 再由 agent_end 汇总：文本与用量只计一次', () => {
+    const stdout =
+      event('message_end', { message: assistant('A') }) +
+      event('turn_end', { message: assistant('A') }) +
+      event('message_end', { message: assistant('B') }) +
+      event('turn_end', { message: assistant('B') }) +
+      event('agent_end', { messages: [assistant('A'), assistant('B')] })
+
+    const parsed = parseOmpStream(stdout)
+    expect(parsed.text).toBe('A\nB')
+    expect(parsed.usage.tokens_in).toBe(20)
+    expect(parsed.usage.tokens_out).toBe(6)
+    expect(parsed.usage.cost_usd).toBeCloseTo(0.25)
+  })
+
+  it('单轮样例的文本、用量、非文本块、错误行与 sessionRef 保持不变', async () => {
+    const parsed = parseOmpStream(await readFile(FIXTURE, 'utf8'))
+    expect(parsed.text).toBe('4271')
+    expect(parsed.usage.tokens_in).toBe(208)
+    expect(parsed.usage.tokens_out).toBe(27)
+    expect(parsed.usage.cost_usd).toBeCloseTo(0.0001485008)
+    expect(parsed.usage.cost_basis).toBe('estimated')
+    expect(parsed.nonTextBlocks).toBe(1)
+    expect(parsed.nonJsonLines).toEqual([])
+    expect(parsed.sessionRef).toBe('01a02c8d-a91d-7000-8d73-c6bfe22ee1e6')
+  })
+})
+
 describe('OmpAdapter · onProgress 进展通道', () => {
   function streamingSpawn(chunks: readonly string[], pid = 4321): typeof spawn {
     return ((_bin: string, _args: readonly string[]) => {
