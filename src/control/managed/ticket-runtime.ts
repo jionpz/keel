@@ -101,6 +101,7 @@ import {
   openDecisionRequestForTicket,
   recheckTicketDecisionAuthority,
 } from './decision-store.js'
+import { computeInfraBackoffSeconds } from './infra-backoff.js'
 import {
   listWorkflowSpecSupplementsInTx,
   selectActiveSpecSupplementsForContext,
@@ -121,6 +122,7 @@ import {
   getManagedTicketTask,
   listManagedTicketStages,
   type ManagedTicketClaim,
+  renewManagedTicketLease,
   ticketEvent,
   withManagedTicketClaim,
 } from './ticket-store.js'
@@ -1689,7 +1691,18 @@ async function interruptedExecuteRecovery(
     .filter((record) => record.stage === 'execute')
     .slice()
     .sort((left, right) => left.attempt - right.attempt)
-  const interrupted = executeHistory[executeHistory.length - 1]
+  const skippedInfraStageIds = new Set<string>()
+  let interruptedIndex = executeHistory.length - 1
+  while (
+    interruptedIndex >= 0 &&
+    executeHistory[interruptedIndex]?.status === 'FAILED' &&
+    executeHistory[interruptedIndex]?.error === 'HARNESS_UNAVAILABLE'
+  ) {
+    const skipped = executeHistory[interruptedIndex]
+    if (skipped !== undefined) skippedInfraStageIds.add(skipped.id)
+    interruptedIndex -= 1
+  }
+  const interrupted = executeHistory[interruptedIndex]
   if (
     interrupted === undefined ||
     interrupted.status !== 'FAILED' ||
@@ -1790,6 +1803,22 @@ async function interruptedExecuteRecovery(
       )
     }
     if (event.type === 'ManagedTicketPaused' || event.type === 'ManagedTicketScopeExpanded') {
+      continue
+    }
+    if (
+      event.type === 'ManagedTicketTimeoutRecovery' &&
+      payload.stage === 'execute' &&
+      Number(payload.previousAttempt) === interrupted.attempt
+    ) {
+      continue
+    }
+    if (
+      (event.type === 'ManagedTicketStageStarted' ||
+        event.type === 'ManagedTicketProgress' ||
+        event.type === 'ManagedTicketStageFailed') &&
+      typeof payload.stageId === 'string' &&
+      skippedInfraStageIds.has(payload.stageId)
+    ) {
       continue
     }
     return err(
@@ -2284,9 +2313,6 @@ async function pauseTicketWithError(
   return ok({ taskId: claim.task.id, status: 'PAUSED', stage: claim.task.current_stage })
 }
 
-/** 非 verify 阶段连续基础设施失败（HARNESS_UNAVAILABLE）退避阶梯（秒）。 */
-const INFRA_BACKOFF_SECONDS = [30, 120, 300] as const
-
 interface InfraBackoffState {
   readonly consecutive: number
   readonly reason: string
@@ -2354,14 +2380,15 @@ async function failNonVerifyHarnessUnavailable(
   )
   const consecutive = prior + 1
   const exhaustedAttempts = claim.attempt >= claim.task.max_attempts
-  const backoffSeconds = INFRA_BACKOFF_SECONDS[consecutive - 1]
+  const nowMs = Date.now()
+  const backoffSeconds = computeInfraBackoffSeconds(consecutive, detail, nowMs)
   const pause = exhaustedAttempts || backoffSeconds === undefined
   const infraBackoff: InfraBackoffState | undefined = pause
     ? undefined
     : {
         consecutive,
         reason: 'HARNESS_UNAVAILABLE',
-        retry_after: new Date(Date.now() + backoffSeconds * 1000).toISOString(),
+        retry_after: new Date(nowMs + backoffSeconds * 1000).toISOString(),
       }
   return failStage(
     claim,
@@ -2882,9 +2909,15 @@ async function resumeAfterDecision(
   return ok({ taskId, status: decided.value.status, stage: paused.value.stage })
 }
 
+export interface TickManagedTicketOptions {
+  /** 仅用于缩时单元测试覆盖心跳刷新间隔；生产按租约 1/3（封顶 30 秒）自动续约。 */
+  readonly heartbeatIntervalMs?: number
+}
+
 export async function tickManagedTicket(
   worker: ManagedTicketWorker,
   taskId?: string,
+  options: TickManagedTicketOptions = {},
 ): Promise<Result<ManagedTicketTickResult | null>> {
   const recovered = await recoverFailedPrChecks({
     ...(taskId === undefined ? {} : { taskId }),
@@ -2892,12 +2925,34 @@ export async function tickManagedTicket(
   })
   if (!recovered.ok || recovered.value !== null) return recovered
 
-  const claim = await claimManagedTicketTask(
-    new Date().toISOString(),
-    taskId,
-    managedExecutionLeaseSeconds(worker.maxRunMs),
-  )
+  const leaseSeconds = managedExecutionLeaseSeconds(worker.maxRunMs)
+  const claim = await claimManagedTicketTask(new Date().toISOString(), taskId, leaseSeconds)
   if (claim === null) return ok(null)
+  const renewIntervalMs =
+    options.heartbeatIntervalMs ??
+    Math.min(30_000, Math.max(1_000, Math.floor((leaseSeconds * 1_000) / 3)))
+  let renewingLease = false
+  const renewTimer = setInterval(() => {
+    if (renewingLease) return
+    renewingLease = true
+    void renewManagedTicketLease(claim.task.id, claim.token, leaseSeconds)
+      .catch(() => undefined)
+      .finally(() => {
+        renewingLease = false
+      })
+  }, renewIntervalMs)
+  renewTimer.unref?.()
+  try {
+    return await runClaimedManagedTicket(worker, claim)
+  } finally {
+    clearInterval(renewTimer)
+  }
+}
+
+async function runClaimedManagedTicket(
+  worker: ManagedTicketWorker,
+  claim: ManagedTicketClaim,
+): Promise<Result<ManagedTicketTickResult | null>> {
   const loaded = await asRole('keel_control', (c) =>
     loadTicketPackage(c, claim.task.package_digest),
   )
@@ -3568,6 +3623,52 @@ export async function tickManagedTicket(
     requestedAction !== null &&
     !requestedIsMustStop &&
     isPushAndPullRequestAction(requestedAction)
+  // 若 verify 首次偶发失败，且 execute 在同一干净提交上附带全绿定向复现 checks 证明非本次改动引发，
+  // 直接免人工放行同一提交回到 verify 重验一次，避免为环境抖动弹窗卡住无人流水线。
+  const failedVerifiesOnInput =
+    stage === 'execute'
+      ? previous.filter(
+          (record) =>
+            record.stage === 'verify' &&
+            record.input_commit === inputCommit &&
+            record.status !== 'SUCCEEDED' &&
+            record.status !== 'REUSED',
+        ).length
+      : 0
+  const hasPassingReproChecks =
+    (result.checks ?? []).length > 0 &&
+    (result.checks ?? []).every((check) => check.passed && check.exit_code === 0)
+  const autoProvenFlakeReverify =
+    stage === 'execute' &&
+    !requestedIsMustStop &&
+    pendingVerifyRework !== null &&
+    pendingVerifyRework.status === 'REWORK' &&
+    pendingVerifyRework.input_commit === inputCommit &&
+    inputCommit !== claim.task.baseline_commit &&
+    after.value.clean &&
+    after.value.head === inputCommit &&
+    failedVerifiesOnInput === 1 &&
+    hasPassingReproChecks &&
+    ((result.status === 'blocked' &&
+      requestedAction === null &&
+      result.decision?.kind === 'recovery' &&
+      result.decision.impact.reversibility === 'reversible' &&
+      (result.decision.impact.environment === 'local' ||
+        result.decision.impact.environment === 'test')) ||
+      (result.status === 'completed' && result.commit !== undefined))
+  const effectiveResult: ManagedTicketStageResult =
+    autoProvenFlakeReverify && result.status === 'blocked'
+      ? {
+          schema_version: '1.0',
+          stage: 'execute',
+          status: 'completed',
+          ...(result.claim === undefined ? {} : { claim: result.claim }),
+          summary: result.summary,
+          commit: inputCommit,
+          worktree_head: inputCommit,
+          ...(result.checks === undefined ? {} : { checks: result.checks }),
+        }
+      : result
   const evidence = {
     git: {
       baseline_commit: claim.task.baseline_commit,
@@ -3577,10 +3678,11 @@ export async function tickManagedTicket(
       clean: after.value.clean,
       diff_digest: changedDiff.ok ? changedDiff.value : null,
     },
-    checks: result.checks ?? [],
-    review: result.review ?? null,
-    land: result.land ?? null,
+    checks: effectiveResult.checks ?? [],
+    review: effectiveResult.review ?? null,
+    land: effectiveResult.land ?? null,
     ...(nonLandPrematureHandoff ? { ignored_premature_handoff_action: requestedAction } : {}),
+    ...(autoProvenFlakeReverify ? { auto_flake_reverify: true } : {}),
     ...(projectResults === null
       ? stage === 'verify'
         ? { project_verification: { status: 'unconfigured' } }
@@ -3597,9 +3699,10 @@ export async function tickManagedTicket(
         }),
   }
   if (
-    result.status === 'must_stop' ||
-    result.status === 'blocked' ||
-    (requestedAction !== null && !branchReadyHandoff && !nonLandPrematureHandoff)
+    !autoProvenFlakeReverify &&
+    (result.status === 'must_stop' ||
+      result.status === 'blocked' ||
+      (requestedAction !== null && !branchReadyHandoff && !nonLandPrematureHandoff))
   ) {
     const paused = await pauseForDecision(
       claim,
@@ -3617,7 +3720,7 @@ export async function tickManagedTicket(
     await client.query(
       `UPDATE managed_ticket_stage SET result=$2::jsonb,evidence=$3::jsonb
        WHERE id=$1 AND status='RUNNING'`,
-      [stageId, JSON.stringify(result), JSON.stringify(evidence)],
+      [stageId, JSON.stringify(effectiveResult), JSON.stringify(evidence)],
     )
   })
   if (!captured.ok) return captured
@@ -3637,23 +3740,23 @@ export async function tickManagedTicket(
   let reconfirmedCommit = false
   let verifyReworkDelta = 0
   if (stage === 'execute') {
-    if (result.status !== 'completed' || result.commit === undefined)
+    if (effectiveResult.status !== 'completed' || effectiveResult.commit === undefined)
       return failStage(
         claim,
         stageId,
         'STAGE_GATE_FAILED',
         stageUsage,
         true,
-        result.status !== 'completed'
-          ? `execute 结束状态为 ${result.status}，未达到 completed`
+        effectiveResult.status !== 'completed'
+          ? `execute 结束状态为 ${effectiveResult.status}，未达到 completed`
           : 'execute 输出缺少 commit 字段',
       )
-    const resolvedCommit = await resolveCommit(claim.task.worktree_path, result.commit)
+    const resolvedCommit = await resolveCommit(claim.task.worktree_path, effectiveResult.commit)
     const confirmedRecovery =
       recovery?.worktreeState === 'committed' &&
       recovery.inputCommit !== recovery.previousInputCommit
     const verifyFailure = pendingVerifyRework
-    const reverify = reverifyApproved(recovery, verifyFailure)
+    const reverify = reverifyApproved(recovery, verifyFailure) || autoProvenFlakeReverify
     if (
       resolvedCommit === null ||
       resolvedCommit !== after.value.head ||
@@ -3662,7 +3765,7 @@ export async function tickManagedTicket(
     ) {
       const reason =
         resolvedCommit === null
-          ? `execute 输出 commit ${result.commit} 在工作区中无法解析`
+          ? `execute 输出 commit ${effectiveResult.commit} 在工作区中无法解析`
           : resolvedCommit !== after.value.head
             ? `execute 输出 commit ${resolvedCommit} 与工作区 HEAD ${after.value.head} 不一致`
             : resolvedCommit === inputCommit
@@ -3988,7 +4091,7 @@ export async function tickManagedTicket(
       )
     }
   }
-  let finalResult = result
+  let finalResult = effectiveResult
   let elevatedGate: Record<string, unknown> | null = null
   let elevatedUnavailable: {
     readonly head_sha: string

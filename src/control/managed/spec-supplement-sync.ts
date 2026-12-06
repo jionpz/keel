@@ -86,7 +86,7 @@ const POST_PR_STATUSES = new Set([
   'MERGING',
 ])
 
-const TERMINAL_TICKET_STATUSES = new Set(['DONE', 'FAILED', 'CANCELLED'])
+const TERMINAL_TICKET_STATUSES = new Set(['DONE', 'MERGED', 'FAILED', 'CANCELLED'])
 
 function parseExternalIssueNumber(externalIssue: string | null): number | null {
   if (externalIssue === null) return null
@@ -881,6 +881,7 @@ async function applySingleSpecSupplement(input: {
         lockedPreTickets.push({ task: locked, nodeId: t.node_id })
       }
     }
+    if (lockedPreTickets.length === 0) return null
 
     const wfRow = (
       await client.query<{

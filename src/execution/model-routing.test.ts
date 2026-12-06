@@ -417,7 +417,7 @@ describe('resolveModelRoute · override > role > stage > 不传', () => {
     expect(r.ok).toBe(false)
   })
 
-  it('omp / claude 配了 thinking → 拒绝，不静默丢弃', () => {
+  it('omp 配了 thinking 或 claude 非法 thinking 均在启动期拒绝；pi / codex / claude 合法 thinking 放行', () => {
     const ompThinking: ModelProfileDefinition = {
       omp: { stages: { develop: { model: 'm', thinking: 'high' } } },
     }
@@ -446,7 +446,22 @@ describe('resolveModelRoute · override > role > stage > 不传', () => {
         allowlist: [],
       },
     })
-    expect(claude.ok).toBe(false)
+    expect(claude.ok && claude.value).toEqual({ model: 'm', thinking: 'high' })
+
+    const claudeBadThinking: ModelProfileDefinition = {
+      claude: { stages: { develop: { model: 'm', thinking: 'turbo' } } },
+    }
+    const claudeBad = resolveModelRoute({
+      harness: 'claude',
+      stage: 'develop',
+      role: 'Developer',
+      routing: {
+        profile: 'team-a',
+        profiles: { profiles: { 'team-a': claudeBadThinking } },
+        allowlist: [],
+      },
+    })
+    expect(claudeBad.ok).toBe(false)
 
     const codexThinking: ModelProfileDefinition = {
       codex: { stages: { develop: { model: 'gpt-5.4', thinking: 'high' } } },
@@ -754,5 +769,227 @@ describe('preflightModelRouting · 启动前检查全部配置', () => {
     expect(issues[1]?.detail).toContain('未在 KEEL_MODEL_PROFILES_FILE 中定义')
     expect(issues[2]?.detail).toContain('缺少 harness=pi')
     expect(issues[3]?.detail).toContain('KEEL_MODEL_ALLOWLIST')
+  })
+
+  it('支持 fallback_models 解析、allowlist 校验，且显式 override 时不混用主路由 fallback', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keel-fallback-models-'))
+    tempDirs.push(dir)
+    const file = join(dir, 'profiles.json')
+    writeFileSync(
+      file,
+      JSON.stringify({
+        profiles: {
+          wsl: {
+            claude: {
+              stages: {
+                plan: {
+                  model: 'mac-main/codex/gpt-6.2-astra',
+                  fallback_models: [
+                    'mac-main/codex/gpt-6.2-sol',
+                    'mac-main/auto/deepseek-v4.1-flash',
+                  ],
+                },
+                execute: {
+                  model: 'mac-main/codex/gpt-6.2-astra',
+                  fallback_models: ['mac-main/auto/deepseek-v4.1-flash'],
+                },
+              },
+            },
+          },
+          'elevated-fb': {
+            claude: {
+              stages: {
+                review: {
+                  model: 'primary-rev',
+                  fallback_models: ['fallback-rev'],
+                },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    const loaded = loadModelRoutingSettings({
+      KEEL_MODEL_PROFILE: 'wsl',
+      KEEL_MODEL_PROFILES_FILE: file,
+    })
+    expect(loaded.ok).toBe(true)
+    if (!loaded.ok) return
+
+    const planRoute = resolveModelRoute({
+      harness: 'claude',
+      stage: 'plan',
+      role: 'Architect',
+      routing: loaded.value,
+    })
+    expect(planRoute).toEqual({
+      ok: true,
+      value: {
+        model: 'mac-main/codex/gpt-6.2-astra',
+        fallback_models: ['mac-main/codex/gpt-6.2-sol', 'mac-main/auto/deepseek-v4.1-flash'],
+      },
+    })
+
+    const overrideRoute = resolveModelRoute({
+      harness: 'claude',
+      stage: 'plan',
+      role: 'Architect',
+      override: 'explicit-override',
+      routing: loaded.value,
+    })
+    expect(overrideRoute).toEqual({ ok: true, value: { model: 'explicit-override' } })
+
+    const elevatedRoute = resolveElevatedReviewRoute({
+      harness: 'claude',
+      profile: 'elevated-fb',
+      routing: loaded.value,
+    })
+    expect(elevatedRoute).toEqual({
+      ok: true,
+      value: { model: 'primary-rev', fallback_models: ['fallback-rev'] },
+    })
+
+    const denied = preflightModelRouting({
+      harness: 'claude',
+      routing: {
+        ...loaded.value,
+        allowlist: ['mac-main/codex/gpt-6.2-astra', 'mac-main/auto/deepseek-v4.1-flash'],
+      },
+    })
+    expect(denied.ok).toBe(false)
+    if (!denied.ok) expect(denied.error.detail).toContain('mac-main/codex/gpt-6.2-sol')
+
+    // 校验重复模型与缺主模型直接拒绝
+    const badFile = join(dir, 'bad.json')
+    writeFileSync(
+      badFile,
+      JSON.stringify({
+        profiles: {
+          wsl: {
+            claude: {
+              stages: {
+                plan: { model: 'm1', fallback_models: ['m1'] },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+    expect(
+      loadModelRoutingSettings({ KEEL_MODEL_PROFILE: 'wsl', KEEL_MODEL_PROFILES_FILE: badFile }).ok,
+    ).toBe(false)
+
+    writeFileSync(
+      badFile,
+      JSON.stringify({
+        profiles: {
+          wsl: {
+            claude: {
+              stages: {
+                plan: { fallback_models: ['m2'] },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+    expect(
+      loadModelRoutingSettings({ KEEL_MODEL_PROFILE: 'wsl', KEEL_MODEL_PROFILES_FILE: badFile }).ok,
+    ).toBe(false)
+  })
+
+  it('fallback_models 支持 { model, thinking? } 对象，并在预检校验 allowlist 与 thinking 能力', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keel-fallback-thinking-'))
+    tempDirs.push(dir)
+    const file = join(dir, 'profiles.json')
+    writeFileSync(
+      file,
+      JSON.stringify({
+        profiles: {
+          wsl: {
+            claude: {
+              stages: {
+                execute: {
+                  model: 'primary-sol',
+                  thinking: 'high',
+                  fallback_models: [{ model: 'fb-flash', thinking: 'max' }, 'fb-inherit'],
+                },
+              },
+            },
+            omp: {
+              stages: {
+                execute: {
+                  model: 'omp-primary',
+                  fallback_models: [{ model: 'omp-fb', thinking: 'max' }],
+                },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    const loaded = loadModelRoutingSettings({
+      KEEL_MODEL_PROFILE: 'wsl',
+      KEEL_MODEL_PROFILES_FILE: file,
+    })
+    expect(loaded.ok).toBe(true)
+    if (!loaded.ok) return
+
+    expect(
+      resolveModelRoute({
+        harness: 'claude',
+        stage: 'execute',
+        role: 'Developer',
+        routing: loaded.value,
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        model: 'primary-sol',
+        thinking: 'high',
+        fallback_models: [{ model: 'fb-flash', thinking: 'max' }, 'fb-inherit'],
+      },
+    })
+
+    // allowlist 拦截对象 fallback
+    const allowlistFail = preflightModelRouting({
+      harness: 'claude',
+      routing: { ...loaded.value, allowlist: ['primary-sol', 'fb-inherit'] },
+    })
+    expect(allowlistFail.ok).toBe(false)
+    if (!allowlistFail.ok) expect(allowlistFail.error.detail).toContain('fb-flash')
+
+    // 不支持 thinking 的 harness 在 fallback 配了 thinking 也拒绝
+    expect(preflightModelRouting({ harness: 'omp', routing: loaded.value }).ok).toBe(false)
+
+    // 未知字段 / 非法 claude effort 均拒绝
+    const badFile = join(dir, 'bad-obj.json')
+    writeFileSync(
+      badFile,
+      JSON.stringify({
+        profiles: {
+          wsl: {
+            claude: {
+              stages: {
+                execute: {
+                  model: 'p',
+                  fallback_models: [{ model: 'fb', thinking: 'high', extra: 1 }],
+                },
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+    expect(
+      loadModelRoutingSettings({ KEEL_MODEL_PROFILE: 'wsl', KEEL_MODEL_PROFILES_FILE: badFile }).ok,
+    ).toBe(false)
   })
 })

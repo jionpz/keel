@@ -156,7 +156,20 @@ export async function listWorkflowEvidence(
 function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
   return `($1::uuid IS NULL OR ${alias}.id=$1)
     AND (
-      ${alias}.status = 'ROUTING'
+      (
+        ${alias}.status = 'ROUTING'
+        AND (
+          $1::uuid IS NOT NULL
+          OR COALESCE((
+            SELECT (e.payload->>'retryAfter')::timestamptz <= clock_timestamp()
+            FROM managed_workflow_event e
+            WHERE e.workflow_id = ${alias}.id
+              AND e.type IN ('ManagedWorkflowStatusChanged', 'ManagedWorkflowRetryRequested')
+            ORDER BY e.seq DESC
+            LIMIT 1
+          ), true)
+        )
+      )
       OR (${alias}.status = 'READY' AND (
         ${alias}.current_graph_version = 0
         OR (
@@ -539,10 +552,15 @@ export async function unlockWorkflow(
   workflowId: string,
   status: ManagedWorkflowStatus,
   lastError: string | null,
+  options: { readonly decrementAttempt?: boolean } = {},
 ): Promise<void> {
   await c.query(
-    `UPDATE managed_workflow SET status=$2,last_error=$3,
-       lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
+    options.decrementAttempt === true
+      ? `UPDATE managed_workflow SET status=$2,last_error=$3,
+           attempts=GREATEST(attempts-1, 0),
+           lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`
+      : `UPDATE managed_workflow SET status=$2,last_error=$3,
+           lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
     [workflowId, status, lastError],
   )
 }

@@ -105,15 +105,35 @@ function commitIdentityFor(commitAuthor: string | undefined): CommitIdentity {
 export type GitExec = (
   file: string,
   args: readonly string[],
-  opts?: { readonly env?: NodeJS.ProcessEnv },
+  opts?: {
+    readonly env?: NodeJS.ProcessEnv
+    readonly timeoutMs?: number
+    readonly nonInteractive?: boolean
+  },
 ) => Promise<ExecResult>
+
+const DEFAULT_REMOTE_GIT_TIMEOUT_MS = 120_000
 
 const execAsync = promisify(execFile)
 
 const defaultExec: GitExec = async (file, args, opts = {}) => {
+  const env =
+    opts.env === undefined && opts.nonInteractive !== true
+      ? undefined
+      : {
+          ...(opts.env ?? process.env),
+          ...(opts.nonInteractive === true
+            ? {
+                GIT_TERMINAL_PROMPT: '0',
+                GIT_HTTP_LOW_SPEED_LIMIT: '1024',
+                GIT_HTTP_LOW_SPEED_TIME: '30',
+              }
+            : {}),
+        }
   const { stdout, stderr } = await execAsync(file, [...args], {
     encoding: 'utf8',
-    ...(opts.env === undefined ? {} : { env: opts.env }),
+    ...(opts.timeoutMs === undefined ? {} : { timeout: opts.timeoutMs }),
+    ...(env === undefined ? {} : { env }),
   })
   return { stdout, stderr }
 }
@@ -121,6 +141,8 @@ const defaultExec: GitExec = async (file, args, opts = {}) => {
 export interface GitWorkspaceOptions {
   /** 根目录。默认从 KEEL_HOME 解析为绝对路径 */
   readonly root?: string
+  /** 远端 git 命令（clone / fetch / push）超时毫秒数，默认 120000 */
+  readonly remoteTimeoutMs?: number
   /** 测试注入的 git 执行器；缺省用 `promisify(execFile)` */
   readonly exec?: GitExec
   /**
@@ -188,6 +210,7 @@ export function managedBaselineBranch(workflowId: string): string {
 
 export class GitWorkspace {
   private readonly root: string
+  private readonly remoteTimeoutMs: number
   private readonly exec: GitExec
   private readonly tokenResolver: TokenResolver
   private readonly lockOptions: Pick<
@@ -202,6 +225,7 @@ export class GitWorkspace {
 
   constructor(opts: GitWorkspaceOptions = {}) {
     this.root = opts.root ?? resolveKeelHome()
+    this.remoteTimeoutMs = opts.remoteTimeoutMs ?? DEFAULT_REMOTE_GIT_TIMEOUT_MS
     this.exec = opts.exec ?? defaultExec
     this.tokenResolver = opts.tokenResolver ?? resolveGitHubToken
     this.lockOptions = opts.lockOptions ?? {}
@@ -1341,6 +1365,11 @@ export class GitWorkspace {
       const token = await this.tokenForRemoteHost(opts.auth)
       const auth = authEnvFor(opts.auth, token)
       if (Object.keys(auth).length > 0) env = { ...(env ?? process.env), ...auth }
+      return this.exec('git', args, {
+        ...(env === undefined ? {} : { env }),
+        timeoutMs: this.remoteTimeoutMs,
+        nonInteractive: true,
+      })
     }
     return env === undefined ? this.exec('git', args) : this.exec('git', args, { env })
   }
