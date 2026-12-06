@@ -227,4 +227,36 @@ describe('阶段收据投影', () => {
     expect(invalid.status).toBe('FAILED')
     expect(invalid.tone).toBe('danger')
   })
+
+  it('0 本地检查但存在远端检查的 verify 与 adopt-commit execute 如实渲染收据来源 (#350)', () => {
+    const adoptExecute = receiptFromStage(
+      stage({
+        stage: 'execute',
+        result: { commit: '84a18b2', summary: '控制面校验并采纳已提交成品' },
+        output_commit: '84a18b2',
+        evidence: {
+          adopted_commit: { source: 'ticket_resume', adopted_at: '2026-12-06T12:00:00Z' },
+        },
+      }),
+    )
+    expect(adoptExecute.facts).toContainEqual({ label: '来源', value: '采纳已有提交' })
+
+    const remoteOnlyVerify = receiptFromStage(
+      stage({
+        stage: 'verify',
+        result: { checks: [] },
+        evidence: {
+          project_verification: {
+            status: 'executed',
+            local: [],
+            remote: ['ci/test'],
+          },
+        },
+      }),
+    )
+    expect(remoteOnlyVerify.facts).toContainEqual({
+      label: '检查',
+      value: '0 条本地 · 待远端核验（1 条）',
+    })
+  })
 })

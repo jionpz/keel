@@ -3032,6 +3032,7 @@ describe('managed ingress remote mirror baseline', () => {
     expect(guidance?.content).toContain('伴生测试目录')
     expect(guidance?.content).toContain('patterns')
     expect(guidance?.content).toContain('package.json')
+    expect(guidance?.content).toContain('消费一致性测试')
   })
 
   it('resumeManagedTicket 联动解除节点 FAILED 与 PAUSED 工作流，多节点仍有其他 FAILED 时保持 PAUSED', async () => {

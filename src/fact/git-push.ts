@@ -307,6 +307,11 @@ export async function syncTicketBranchWithBase(
   if (!/^[a-f0-9]{40}$/.test(baseSha) || !/^[a-f0-9]{40}$/.test(currentHead)) {
     return err(makeError('PROTOCOL_ERROR', '同步基线或本地 HEAD 不是完整 40 位 SHA'))
   }
+  await run('git', [...safeArgs, 'update-ref', 'refs/keel/sync-base', baseSha], {
+    encoding: 'utf8',
+    env: baseEnv(),
+    timeout: 15_000,
+  }).catch(() => undefined)
 
   try {
     await run('git', [...safeArgs, 'merge-base', '--is-ancestor', baseSha, currentHead], {

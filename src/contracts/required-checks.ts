@@ -42,6 +42,8 @@ export interface RequiredCheckSnapshot {
   readonly prUrl: string
   readonly prState: 'open' | 'closed'
   readonly prMerged?: boolean
+  readonly prMergeable?: boolean | null
+  readonly prMergeableState?: string | null
   readonly headBranch: string
   readonly baseBranch: string
   readonly headSha: string

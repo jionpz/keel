@@ -74,12 +74,22 @@ export function openFindingsCount(result: Record<string, unknown> | null | undef
   return findings.filter((finding) => recordOf(finding)?.disposition === 'open').length
 }
 
-function checkFacts(result: Record<string, unknown> | null): StageReceiptFact[] {
-  if (!Array.isArray(result?.checks)) return []
-  const checks = result.checks
+function checkFacts(
+  result: Record<string, unknown> | null,
+  evidence: Record<string, unknown> | null,
+): StageReceiptFact[] {
+  const pv = recordOf(evidence?.project_verification)
+  const remoteChecks = Array.isArray(pv?.remote) ? pv.remote : []
+  const rawChecks = Array.isArray(result?.checks) ? result.checks : []
+  const checks = rawChecks
     .map((check) => recordOf(check))
     .filter((check): check is Record<string, unknown> => check !== null)
-  if (checks.length === 0) return []
+  if (checks.length === 0) {
+    if (pv?.status === 'executed' && remoteChecks.length > 0) {
+      return [{ label: '检查', value: `0 条本地 · 待远端核验（${remoteChecks.length} 条）` }]
+    }
+    return []
+  }
   const passed = checks.filter((check) => check.passed === true && check.exit_code === 0).length
   const failed = checks.length - passed
   return [
@@ -120,8 +130,13 @@ function executeFacts(
   result: Record<string, unknown> | null,
   record: TicketStageRecord,
 ): StageReceiptFact[] {
+  const facts: StageReceiptFact[] = []
   const commit = textOf(result?.commit) ?? record.output_commit
-  return commit ? [{ label: '提交', value: shortSha(commit), mono: true }] : []
+  if (commit) facts.push({ label: '提交', value: shortSha(commit), mono: true })
+  if (recordOf(record.evidence)?.adopted_commit !== undefined) {
+    facts.push({ label: '来源', value: '采纳已有提交' })
+  }
+  return facts
 }
 
 function durationFact(record: TicketStageRecord): StageReceiptFact[] {
@@ -179,10 +194,11 @@ export function receiptFromStage(record: TicketStageRecord): StageReceipt {
   const stageLabel = STAGE_LABELS[record.stage] ?? record.stage
   const statusLabel = STATUS_LABELS[record.status]
   const result = recordOf(record.result)
+  const evidence = recordOf(record.evidence)
   let facts: StageReceiptFact[] = []
   if (record.status !== 'RUNNING') {
     if (record.stage === 'execute') facts = executeFacts(result, record)
-    if (record.stage === 'verify') facts = checkFacts(result)
+    if (record.stage === 'verify') facts = checkFacts(result, evidence)
     if (record.stage === 'review') facts = reviewFacts(result)
     if (record.stage === 'land') facts = landFacts(result)
     facts = [...facts, ...durationFact(record), ...errorFact(record)].slice(0, 4)

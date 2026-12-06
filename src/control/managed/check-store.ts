@@ -9,7 +9,12 @@ import { ticketEvent } from './ticket-store.js'
 
 export type ManagedCheckTargetStatus = 'PENDING' | 'CHECKING' | 'READY' | 'FAILED'
 export type ManagedCheckSource = 'check_run' | 'commit_status' | 'none'
-export type ManagedCheckFailure = 'CHECK_RED' | 'CHECK_TIMEOUT' | 'BLOCKED'
+export type ManagedCheckFailure =
+  | 'CHECK_RED'
+  | 'CHECK_TIMEOUT'
+  | 'BLOCKED'
+  | 'PR_CONFLICT'
+  | 'CHECK_NOT_TRIGGERED'
 
 export interface ManagedCheckTargetRecord {
   readonly id: string
