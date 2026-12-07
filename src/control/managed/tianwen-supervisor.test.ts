@@ -63,6 +63,7 @@ import {
 } from './tianwen-supervisor.js'
 import { pauseManagedTicket } from './ticket-control.js'
 import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
+import { ticketEvent } from './ticket-store.js'
 import {
   createManagedWorkflow,
   type ManagedWorkflowWorker,
@@ -1551,5 +1552,80 @@ describe('天问主动自治监督者 (#364)', () => {
     expect(tick.ok).toBe(true)
     expect(tick.ok && tick.value).toBeNull()
     expect(called).toBe(0)
+  })
+
+  it('区分运行时自动暂停（带 payload.code）与人工显式暂停，脏 worktree 自动暂停可被天问备份重置救援', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-sup-runtime-pause-'))
+    const fixture = await initGitFixture(dir)
+    const { repoId, policy } = await setupHighAutonomyRepo(fixture)
+    const { taskId } = await createSingleNodeTask({
+      baseDir: dir,
+      repoId,
+      root: fixture.root,
+      worktreeRoot: fixture.worktreeRoot,
+      title: '运行时脏 worktree 自动暂停任务',
+    })
+
+    const initial = await getManagedTicket(taskId)
+    if (!initial.ok) throw new Error(initial.error.detail)
+    await writeFile(join(initial.value.worktree_path, 'dirty.txt'), 'uncommitted change\n')
+
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', last_error='WORKSPACE_ERROR: 工作区存在未提交改动'
+         WHERE id=$1`,
+        [taskId],
+      )
+      await ticketEvent(c, taskId, 'ManagedTicketPaused', {
+        code: 'WORKSPACE_ERROR',
+        detail: '工作区存在未提交改动',
+      })
+    })
+
+    let called = 0
+    const decide: ManagedTicketDecisionRunner = async (input) => {
+      called++
+      const parsed = JSON.parse(
+        input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+      ) as {
+        request: { options: readonly { readonly id: string; readonly text: string }[] }
+      }
+      return {
+        ok: true,
+        value: {
+          usage: ZERO_USAGE,
+          output: makeSupervisorOptionDecision({
+            requestOptions: parsed.request.options,
+            action: 'reset_worktree',
+            policyId: policy.id,
+            policyVersion: policy.version,
+            plan: {
+              fault_class: 'worktree_anomaly',
+              root_cause_code: 'worktree.dirty_drift',
+              diagnosis: '运行时检测到工作区未提交改动并自动暂停，需备份现场后重置恢复',
+              expected_effect: '保留备份引用后清空脏工作区并回到 READY',
+              rescue_budget: { max_rescue_attempts: 1 },
+              rollback_method: '可通过 refs/keel/backups/ 引用恢复现场',
+            },
+          }),
+        },
+      }
+    }
+
+    const rescued = await tickTianwenSupervisor({ decide }, { taskId })
+    expect(rescued.ok).toBe(true)
+    if (!rescued.ok) return
+    expect(rescued.value?.kind).toBe('rescued')
+    expect(rescued.value?.action).toBe('reset_worktree')
+    expect(rescued.value?.status).toBe('READY')
+    expect(called).toBe(1)
+
+    const after = await getManagedTicket(taskId)
+    expect(after.ok).toBe(true)
+    if (!after.ok) return
+    expect(after.value.status).toBe('READY')
+    const dirtyStatus = await git(after.value.worktree_path, 'status', '--porcelain')
+    expect(dirtyStatus).toBe('')
   })
 })

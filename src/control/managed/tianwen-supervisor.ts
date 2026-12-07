@@ -389,12 +389,15 @@ async function hasManualPauseAsLatestPauseEvent(c: PoolClient, taskId: string): 
        WHERE task_id=$1
          AND type IN ('ManagedTicketPaused','ManagedTicketResumed','ManagedTicketDecisionAnswered',
                       'ManagedTicketDecisionOverridden','ManagedTicketDecisionDelegated',
+                      'ManagedSupervisorActionExecuted','ManagedSupervisorDeterministicRecovery',
                       'ManagedSupervisorSystemicIssueLinked','ManagedSupervisorSystemicIssueReconciled')
        ORDER BY seq DESC LIMIT 1`,
       [taskId],
     )
   ).rows[0]
-  return row?.type === 'ManagedTicketPaused'
+  if (row?.type !== 'ManagedTicketPaused') return false
+  const payload = objectRecord(row.payload)
+  return payload === null || typeof payload.code !== 'string'
 }
 
 interface CandidateTaskRow extends ManagedTicketTask {
