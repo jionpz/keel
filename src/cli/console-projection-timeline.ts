@@ -129,6 +129,18 @@ export const EVENT_LABELS: Readonly<Record<string, string>> = {
   ManagedChecksPassed: 'CI 检查全部通过',
   ManagedChecksFailed: 'CI 检查未通过',
   ManagedChecksCompleted: '检查完成',
+  ManagedCheckAutoReobserved: 'CI 自动重新观测',
+  ManagedHeadDriftAdopted: '分支头变更已重验采纳',
+  ManagedHeadDriftRejected: '分支头变更升级人工确认',
+  ManagedSupervisorStarted: '天问主动监督诊断开始',
+  ManagedSupervisorDeterministicRecovery: '确定性自愈恢复',
+  ManagedSupervisorDiagnosed: '天问监督根因诊断',
+  ManagedSupervisorActionExecuted: '受控监督救援已执行',
+  ManagedSupervisorOutcomeTracked: '监督救援成效跟踪',
+  ManagedSupervisorProposalRejected: '监督提案被拒绝并升级',
+  ManagedSupervisorBudgetExhausted: '监督救援预算已耗尽',
+  ManagedSupervisorSystemicIssueLinked: '已关联系统性修复 Issue',
+  ManagedSupervisorSystemicIssueReconciled: '系统性修复关闭已对账恢复',
   SideEffectApplied: '远端副作用已完成',
 }
 

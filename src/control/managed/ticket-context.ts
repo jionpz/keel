@@ -632,6 +632,7 @@ export async function buildTicketContext(
     stage === 'execute' && commitPolicy !== undefined && Object.keys(commitPolicy).length > 0
       ? commitPolicy
       : null
+  const supervisorGuidance = objectRecord(objectRecord(claim.task.handoff)?.supervisor_guidance)
   const snapshot = JSON.stringify({
     ticket: ticketPackage.ticket,
     route: ticketPackage.route,
@@ -661,6 +662,7 @@ export async function buildTicketContext(
       ? {}
       : { commit_policy_rework: commitPolicyRework }),
     ...(elevatedReview === undefined ? {} : { elevated_review: elevatedReview }),
+    ...(supervisorGuidance === null ? {} : { supervisor_guidance: supervisorGuidance }),
     ...(specSupplements.length === 0 ? {} : { spec_supplements: specSupplements }),
     human_decisions: decisions,
   })
@@ -680,6 +682,18 @@ export async function buildTicketContext(
     section('workflow', ticketPackage.instructions.route, 'managed-ticket:route'),
     section('stages', ticketPackage.instructions.stages, 'managed-ticket:stages'),
     section('stage', stageDefinition.instructions, `managed-ticket:${stageDefinition.provider}`),
+    ...(supervisorGuidance === null
+      ? []
+      : [
+          section(
+            'supervisor_guidance',
+            `天问主动监督诊断指导（root_cause=${String(supervisorGuidance.root_cause_code ?? 'unknown')}）：` +
+              `${String(supervisorGuidance.diagnosis ?? '')}\n` +
+              `建议修复方式：${String(supervisorGuidance.guidance ?? '')}\n` +
+              `回退方案：${String(supervisorGuidance.rollback_method ?? '')}`,
+            'fixed:ticket/supervisor-guidance-v1',
+          ),
+        ]),
     ...(specSupplements.length === 0
       ? []
       : [

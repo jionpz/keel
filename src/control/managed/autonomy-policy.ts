@@ -123,6 +123,27 @@ export function buildHighAutonomyDelegationPolicy(
         mode: 'delegated',
       },
       {
+        id: 'autonomy-supervisory-recovery',
+        decision_kinds: ['recovery', 'budget'],
+        actions: ['supervisor_recovery'],
+        resource_selectors: ['supervisor:*', 'worktree:*', 'stage:*', 'checks:*', 'profile:*'],
+        environments: ['local', 'test', 'staging'],
+        reversibility: 'partially_reversible',
+        impact_limits: {
+          environments: ['local', 'test', 'staging'],
+          reversibilities: ['reversible', 'partially_reversible'],
+          max_affected_resources: 16,
+        },
+        budget_limits: {
+          max_attempts: maxAttempts,
+          max_tokens: maxTokens,
+          max_cost_usd: maxCostUsd,
+        },
+        required_evidence: [],
+        required_checks: [],
+        mode: 'delegated',
+      },
+      {
         id: 'autonomy-push-and-pr',
         decision_kinds: ['approval'],
         actions: ['push_and_pr'],

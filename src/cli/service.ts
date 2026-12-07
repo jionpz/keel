@@ -200,18 +200,31 @@ function buildDefaultComponents(options: {
     options.worker.pullRequests === undefined
       ? { ...options.worker, pullRequests: provider }
       : options.worker
+  const pushGateway = options.push ?? new GitCliPushGateway()
+  const allowedProfiles = Object.keys(options.modelRouting.profiles?.profiles ?? {})
   const components: ServiceComponent[] = [
     {
       ...createManagedPoolComponent({
         worker: workflowWorker,
         ticketWorkers: options.ticketWorkers,
         intervalMs: options.intervals.managed,
+        supervisorDeps: {
+          actionDeps: {
+            push: pushGateway,
+            pullRequests: provider,
+            checkTimeoutMs: DEFAULT_CHECK_TIMEOUT_MS,
+          },
+          pullRequestStates: provider,
+          issueGateway: provider,
+          allowedProfiles,
+          now: options.now,
+        },
       }),
     },
     {
       ...createOutboxComponent({
         deps: {
-          push: options.push ?? new GitCliPushGateway(),
+          push: pushGateway,
           pullRequests: provider,
           checkTimeoutMs: DEFAULT_CHECK_TIMEOUT_MS,
         },

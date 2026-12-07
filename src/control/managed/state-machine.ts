@@ -318,6 +318,13 @@ export const MANAGED_WORKFLOW_TRANSITIONS: readonly ManagedWorkflowTransitionRul
     to: 'ROUTING',
     guardText: 'ROUTING 规划暂时不可用按退避回退重排',
   },
+  {
+    id: 'MW-035',
+    from: 'PAUSED',
+    trigger: 'SupervisorWorkflowFailed',
+    to: 'FAILED',
+    guardText: '自治监督确认工作流规划或系统级故障不可恢复并安全终结',
+  },
 ] as const
 
 export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] = [
@@ -733,6 +740,34 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     trigger: 'AutoReobserve',
     to: 'CHECKING',
     guardText: '检查未触发或观测超时在授权与现场有效时自动重观测一次',
+  },
+  {
+    id: 'MT-060',
+    from: 'PAUSED',
+    trigger: 'SupervisorNeedDecision',
+    to: 'WAITING_HUMAN',
+    guardText: '自治监督识别停滞并创建去重诊断决策或升级人工',
+  },
+  {
+    id: 'MT-061',
+    from: 'PAUSED',
+    trigger: 'SupervisorFailTicket',
+    to: 'FAILED',
+    guardText: '自治监督确认不可恢复故障并安全终结任务',
+  },
+  {
+    id: 'MT-062',
+    from: 'WAITING_HUMAN',
+    trigger: 'SupervisorFailTicket',
+    to: 'FAILED',
+    guardText: '自治监督确认不可恢复故障并从待决状态安全终结任务',
+  },
+  {
+    id: 'MT-063',
+    from: 'WAITING_HUMAN',
+    trigger: 'SupervisorReobserve',
+    to: 'CHECKING',
+    guardText: '自治监督授权对绑定开放 PR 重新观测 required checks',
   },
 ] as const
 

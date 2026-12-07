@@ -233,6 +233,9 @@ function proposalFrom(request: DecisionRequest, decision: TianwenDecision): Tian
       ? {}
       : { validation_plan: decision.validation_plan }),
     ...(decision.rollback_plan === undefined ? {} : { rollback_plan: decision.rollback_plan }),
+    ...(decision.supervision_plan === undefined
+      ? {}
+      : { supervision_plan: decision.supervision_plan }),
   }
 }
 

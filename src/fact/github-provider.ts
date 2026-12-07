@@ -35,7 +35,13 @@ import type {
   PullRequestUpdateBranchInput,
   PullRequestUpdateBranchResult,
 } from '../contracts/git-provider.js'
-import type { IssueComment, IssueCommentPage, IssueGateway } from '../contracts/issue-gateway.js'
+import type {
+  CreateIssueInput,
+  IssueBodySnapshot,
+  IssueComment,
+  IssueCommentPage,
+  IssueGateway,
+} from '../contracts/issue-gateway.js'
 import type {
   PullRequestCommitInput,
   PullRequestCommitProvenance,
@@ -1852,6 +1858,114 @@ export class GitHubProvider
       if (response.value.json.length < 100) return ok({ comments, truncated: false })
     }
     return ok({ comments, truncated: true })
+  }
+
+  async createIssue(
+    remoteUrl: string,
+    input: CreateIssueInput,
+  ): Promise<Result<IssueBodySnapshot>> {
+    const parsed = parseRemoteUrl(remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo } = parsed.value
+    const response = await this.request(host, `/repos/${owner}/${repo}/issues`, {
+      method: 'POST',
+      body: {
+        title: input.title,
+        body: input.body,
+        ...(input.labels !== undefined && input.labels.length > 0 ? { labels: input.labels } : {}),
+      },
+    })
+    if (!response.ok) return response
+    const raw = response.value.json as {
+      number?: unknown
+      title?: unknown
+      body?: unknown
+      state?: unknown
+      author_association?: unknown
+      updated_at?: unknown
+      user?: { login?: unknown } | null
+    } | null
+    if (
+      response.value.status !== 201 ||
+      raw === null ||
+      typeof raw.number !== 'number' ||
+      typeof raw.title !== 'string'
+    ) {
+      return err(
+        makeError('PROTOCOL_ERROR', `创建 Issue 响应无效（HTTP ${response.value.status}）`),
+      )
+    }
+    return ok({
+      number: raw.number,
+      title: raw.title,
+      body: typeof raw.body === 'string' ? raw.body : '',
+      state: raw.state === 'closed' ? 'closed' : 'open',
+      ...(typeof raw.user?.login === 'string' ? { author: raw.user.login } : {}),
+      ...(typeof raw.author_association === 'string'
+        ? { authorAssociation: raw.author_association }
+        : {}),
+      ...(typeof raw.updated_at === 'string' ? { updatedAt: raw.updated_at } : {}),
+    })
+  }
+
+  async findOpenIssueByMarker(
+    remoteUrl: string,
+    marker: string,
+  ): Promise<Result<IssueBodySnapshot | null>> {
+    const trimmed = marker.trim()
+    if (trimmed === '') {
+      return err(makeError('SCHEMA_VIOLATION', 'findOpenIssueByMarker 需要非空 marker'))
+    }
+    const parsed = parseRemoteUrl(remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo } = parsed.value
+    for (let page = 1; page <= LIST_MAX_PAGES; page++) {
+      const query = new URLSearchParams({
+        state: 'open',
+        sort: 'created',
+        direction: 'asc',
+        per_page: String(LIST_PAGE_SIZE),
+        page: String(page),
+      })
+      const r = await this.request(host, `/repos/${owner}/${repo}/issues?${query.toString()}`)
+      if (!r.ok) return r
+      if (r.value.status !== 200 || !Array.isArray(r.value.json)) {
+        return err(
+          makeError('PROTOCOL_ERROR', `查询 open issues 响应无效（HTTP ${r.value.status}）`),
+        )
+      }
+      for (const raw of r.value.json) {
+        if (typeof raw !== 'object' || raw === null) continue
+        const item = raw as {
+          number?: unknown
+          title?: unknown
+          body?: unknown
+          state?: unknown
+          pull_request?: unknown
+          author_association?: unknown
+          updated_at?: unknown
+          user?: { login?: unknown } | null
+        }
+        if (item.pull_request !== undefined) continue
+        if (typeof item.number !== 'number' || typeof item.title !== 'string') continue
+        const bodyText = typeof item.body === 'string' ? item.body : ''
+        if (bodyText.includes(trimmed)) {
+          return ok({
+            number: item.number,
+            title: item.title,
+            body: bodyText,
+            state: item.state === 'closed' ? 'closed' : 'open',
+            ...(typeof item.user?.login === 'string' ? { author: item.user.login } : {}),
+            ...(typeof item.author_association === 'string'
+              ? { authorAssociation: item.author_association }
+              : {}),
+            ...(typeof item.updated_at === 'string' ? { updatedAt: item.updated_at } : {}),
+          })
+        }
+      }
+      if (r.value.json.length < LIST_PAGE_SIZE) break
+    }
+    return ok(null)
   }
 
   async createIssueComment(

@@ -23,8 +23,19 @@ export interface IssueBodySnapshot {
   readonly updatedAt?: string
 }
 
+export interface CreateIssueInput {
+  readonly title: string
+  readonly body: string
+  readonly labels?: readonly string[]
+}
+
 export interface IssueGateway {
   getIssue?(remoteUrl: string, number: number): Promise<Result<IssueBodySnapshot>>
+  createIssue?(remoteUrl: string, input: CreateIssueInput): Promise<Result<IssueBodySnapshot>>
+  findOpenIssueByMarker?(
+    remoteUrl: string,
+    marker: string,
+  ): Promise<Result<IssueBodySnapshot | null>>
   createIssueComment(remoteUrl: string, number: number, body: string): Promise<Result<IssueComment>>
   updateIssueComment?(
     remoteUrl: string,

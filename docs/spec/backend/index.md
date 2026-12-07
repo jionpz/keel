@@ -21,6 +21,7 @@
 | [Issue Writeback](./issue-writeback.md) | 仓库回写开关、持久投递、v1 评论标记、失败重试与排队可见性 |
 | [CLI Lifecycle](./cli-lifecycle.md) | 分发层统一关池（`finally`）、常驻循环 SIGTERM 必跳出、监听不叠加、关池失败不改退出码、常驻角色单实例 advisory lock |
 | [Decision Acceptance](./decision-acceptance.md) | 项目决定/委托版本、E3/E1 确定性接纳、request revision CAS、唯一决议与角色权限 |
+| [Tianwen Supervisor](./tianwen-supervisor.md) | 天问主动自治监督：停滞识别、确定性优先恢复、受控救援预算与跨任务系统修复单对账 |
 | [Autonomy Risk Policy](./autonomy-risk-policy.md) | Autonomy First 风险授权预设、停止点全量台账、敏感代码加强评审与单次自动重观测 |
 | [Ticket Execution](./ticket-execution.md) | jstack 单 ticket 固定包、阶段门禁、阶段墙钟与租约、execute/verify 检查分工、verify/review 证据绑定、must-stop DecisionRequest、scope 检查与 branch_ready/pr_ready 边界 |
 | [Workflow Routing](./workflow-routing.md) | jstack XS/S/M/L/XL route 包、依赖图校验、节点调度、scope、证据复用、archive 与双投影 |

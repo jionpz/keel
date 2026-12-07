@@ -58,6 +58,68 @@
       "items": {"type": "string", "minLength": 1, "maxLength": 1000}
     },
     "validation_plan": {"type": "string", "minLength": 1, "maxLength": 8000},
-    "rollback_plan": {"type": "string", "minLength": 1, "maxLength": 8000}
+    "rollback_plan": {"type": "string", "minLength": 1, "maxLength": 8000},
+    "supervision_plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fault_class",
+        "root_cause_code",
+        "diagnosis",
+        "recommended_action",
+        "expected_effect",
+        "rescue_budget",
+        "rollback_method"
+      ],
+      "properties": {
+        "fault_class": {
+          "enum": [
+            "stalled_execution",
+            "repeated_ci_failure",
+            "worktree_anomaly",
+            "model_or_harness_fault",
+            "scope_or_plan_adjustment",
+            "systemic_keel_defect",
+            "business_or_redline_stop"
+          ]
+        },
+        "root_cause_code": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._:-]{1,95}$"},
+        "diagnosis": {"type": "string", "minLength": 1, "maxLength": 4000},
+        "recommended_action": {
+          "enum": [
+            "reobserve_checks",
+            "reverify",
+            "rework",
+            "adopt_commit",
+            "reset_worktree",
+            "expand_scope",
+            "switch_diagnostic_profile",
+            "isolate_cancel",
+            "terminate_failed",
+            "escalate_human"
+          ]
+        },
+        "guidance": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "diagnostic_profile": {"type": "string", "minLength": 1, "maxLength": 128},
+        "expand_scope_paths": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {"type": "string", "minLength": 1, "maxLength": 512}
+        },
+        "expected_effect": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "rescue_budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_rescue_attempts"],
+          "properties": {
+            "max_rescue_attempts": {"type": "integer", "minimum": 1, "maximum": 3},
+            "max_extra_stage_attempts": {"type": "integer", "minimum": 0, "maximum": 2}
+          }
+        },
+        "rollback_method": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "systemic": {"type": "boolean"},
+        "compatible_fix_hint": {"type": "string", "minLength": 1, "maxLength": 500}
+      }
+    }
   }
 }
