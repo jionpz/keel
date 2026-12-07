@@ -25,6 +25,7 @@ import {
   resolveManagedPrDecision,
 } from '../control/managed/pr-decision-control.js'
 import { promoteHumanAnswerToProjectRule } from '../control/managed/project-decision-query.js'
+import { tickTianwenSupervisor } from '../control/managed/tianwen-supervisor.js'
 import {
   cancelManagedTicket,
   pauseManagedTicket,
@@ -160,6 +161,7 @@ action-retry OUTBOX_UUID
 action-checks [--task TASK_UUID] [--id TARGET_UUID]
 action-check-reobserve TARGET_UUID [--request UUID --revision N --option OPTION]
 rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--statement TEXT] [--valid-from TIME] [--valid-until TIME] [--supersedes UUID]
+supervise-once [--task TASK_UUID] [--repo REPO_UUID]
 policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有调用路径。
 日常接入与自动执行统一由 keel serve 驱动。`)
       return
@@ -569,9 +571,31 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         printJson(result.value)
         return
       }
+      case 'supervise-once': {
+        const flags = parseFlags(rest, ['task', 'repo'])
+        const taskRaw = optional(flags, 'task')
+        const repoRaw = optional(flags, 'repo')
+        const taskId = taskRaw === undefined ? undefined : uuid(taskRaw, '--task')
+        const repoId = repoRaw === undefined ? undefined : uuid(repoRaw, '--repo')
+        const provider = new GitHubProvider()
+        const result = await tickTianwenSupervisor(
+          {
+            actionDeps: actionGatewayDeps(),
+            pullRequestStates: provider,
+            issueGateway: provider,
+          },
+          {
+            ...(taskId === undefined ? {} : { taskId }),
+            ...(repoId === undefined ? {} : { repoId }),
+          },
+        )
+        if (!result.ok) throw new Error(result.error.detail)
+        printJson(result.value ?? { idle: true })
+        return
+      }
       default:
         throw new Error(
-          '用法：managed ticket-status|ticket-answer|ticket-override|ticket-pr-decide|ticket-pause|ticket-cancel|ticket-resume|policy-list|policy-publish|policy-revoke|workflow-status|workflow-list|workflow-retry|workflow-cancel|issue-redrive|action-list|action-reconcile|action-retry|action-checks|action-check-reobserve|rule-promote',
+          '用法：managed ticket-status|ticket-answer|ticket-override|ticket-pr-decide|ticket-pause|ticket-cancel|ticket-resume|policy-list|policy-publish|policy-revoke|workflow-status|workflow-list|workflow-retry|workflow-cancel|issue-redrive|action-list|action-reconcile|action-retry|action-checks|action-check-reobserve|rule-promote|supervise-once',
         )
     }
   } catch (error) {

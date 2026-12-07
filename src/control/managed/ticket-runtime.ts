@@ -624,6 +624,11 @@ async function runClaimedManagedTicket(
   let progressWrite: Promise<unknown> | null = null
   let progressClosed = false
   const abort = new AbortController()
+  const diagnosticProfileRaw = objectRecord(claim.task.handoff)?.diagnostic_profile_override
+  const diagnosticProfileOverride =
+    typeof diagnosticProfileRaw === 'string' && diagnosticProfileRaw.trim() !== ''
+      ? diagnosticProfileRaw.trim()
+      : undefined
   const stageInput: ManagedTicketStageInput = {
     signal: abort.signal,
     onProgress: (event) => {
@@ -671,6 +676,9 @@ async function runClaimedManagedTicket(
       .flatMap((record) => openFindings(record.result)),
     human_decisions: await asRole('keel_control', (c) => humanDecisions(c, claim.task.id)),
     ...(parsedCommitAuthor === null ? {} : { commit_author: parsedCommitAuthor }),
+    ...(diagnosticProfileOverride === undefined
+      ? {}
+      : { model_profile_override: diagnosticProfileOverride }),
   }
   const execution = await runManagedStageExecution({
     worker,
@@ -1166,7 +1174,7 @@ async function runClaimedManagedTicket(
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage=$2,
              rework_count=rework_count+$3,
-             handoff=COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework' - 'infra_backoff',
+             handoff=COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance' - 'diagnostic_profile_override',
              lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=now() WHERE id=$1`,
           [claim.task.id, nextStage, verifyReworkDelta],

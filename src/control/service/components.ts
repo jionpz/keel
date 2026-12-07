@@ -15,6 +15,7 @@ import { type ManagedCheckGatewayDeps, runCheckGatewayOnce } from '../managed/ch
 import { evaluateAndQueueMergeForReadyTicket } from '../managed/merge-controller.js'
 import { pollManagedPrReviewReworkOnce } from '../managed/pr-review-poller.js'
 import { syncManagedSpecSupplements } from '../managed/spec-supplement-sync.js'
+import { type TianwenSupervisorDeps, tickTianwenSupervisor } from '../managed/tianwen-supervisor.js'
 import { tickManagedTicket } from '../managed/ticket-runtime.js'
 import { tickPendingTicketTianwen } from '../managed/ticket-tianwen.js'
 import { type ManagedWorkflowWorker, tickManagedWorkflow } from '../managed/workflow-runtime.js'
@@ -30,6 +31,7 @@ export interface ManagedComponentOptions {
   readonly worker: ManagedWorkflowWorker
   readonly ticketTaskId?: string
   readonly workflowId?: string
+  readonly supervisorDeps?: TianwenSupervisorDeps
 }
 
 export interface ManagedPoolComponentOptions extends ManagedComponentOptions {
@@ -38,7 +40,7 @@ export interface ManagedPoolComponentOptions extends ManagedComponentOptions {
   readonly intervalMs?: number
 }
 
-type ManagedPhase = 'decision' | 'ticket' | 'workflow'
+type ManagedPhase = 'decision' | 'supervise' | 'ticket' | 'workflow'
 
 async function attemptManagedPhase(
   phase: ManagedPhase,
@@ -60,6 +62,30 @@ async function attemptManagedPhase(
             task_id: result.value.taskId,
             request_id: result.value.requestId,
             status: result.value.status,
+          },
+        },
+      }
+    }
+    case 'supervise': {
+      const result = await tickTianwenSupervisor(
+        {
+          ...options.supervisorDeps,
+          ...(options.worker.decide === undefined ? {} : { decide: options.worker.decide }),
+        },
+        ...(options.ticketTaskId === undefined ? [] : [{ taskId: options.ticketTaskId }]),
+      )
+      if (!result.ok) return result
+      if (result.value === null) return { ok: true, value: null }
+      return {
+        ok: true,
+        value: {
+          worked: true,
+          checkpoint: {
+            phase,
+            kind: result.value.kind,
+            status: result.value.status,
+            ...(result.value.taskId === undefined ? {} : { task_id: result.value.taskId }),
+            ...(result.value.action === undefined ? {} : { action: result.value.action }),
           },
         },
       }
@@ -103,9 +129,9 @@ async function attemptManagedPhase(
   }
 }
 
-/** 三类工作轮转；单条业务冲突保留为降级信号，不阻断其他队列。 */
+/** 四类工作轮转；单条业务冲突保留为降级信号，不阻断其他队列。 */
 export function createManagedComponent(options: ManagedComponentOptions): ServiceComponent {
-  const phases: readonly ManagedPhase[] = ['decision', 'ticket', 'workflow']
+  const phases: readonly ManagedPhase[] = ['decision', 'supervise', 'ticket', 'workflow']
   let next = 0
   const failures = new Map<ManagedPhase, KeelError>()
   return {
@@ -153,7 +179,7 @@ export function createManagedComponent(options: ManagedComponentOptions): Servic
 export function createManagedPoolComponent(options: ManagedPoolComponentOptions): ServiceComponent {
   const intervalMs = options.intervalMs ?? 1_000
   const ticketWorkers = Math.max(0, options.ticketWorkers)
-  const coordinatorPhases: readonly ManagedPhase[] = ['decision', 'workflow']
+  const coordinatorPhases: readonly ManagedPhase[] = ['decision', 'supervise', 'workflow']
   const failures = new Map<string, { readonly reasonCode: string; readonly detail: string }>()
 
   const syncPoolHealth = async (

@@ -175,7 +175,7 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 
 下列两张转移表与 [`src/control/managed/state-machine.ts`](../src/control/managed/state-machine.ts) 逐行双向同步，由 `pnpm run check:transitions` 强制门禁校验（C4）。
 
-### Workflow 状态转移表（MW-001 ~ MW-034）
+### Workflow 状态转移表（MW-001 ~ MW-035）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -213,8 +213,9 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MW-032` | `READY` | `AggregateWaitingGateway` | `WAITING_GATEWAY` | PR 批准入队 merge_pr 网关执行 |
 | `MW-033` | `PAUSED` | `AggregateWaitingGateway` | `WAITING_GATEWAY` | PR 批准入队 merge_pr 网关执行 |
 | `MW-034` | `RUNNING` | `RoutingBackoff` | `ROUTING` | ROUTING 规划暂时不可用按退避回退重排 |
+| `MW-035` | `PAUSED` | `SupervisorWorkflowFailed` | `FAILED` | 自治监督确认工作流规划或系统级故障不可恢复并安全终结 |
 
-### Ticket 状态转移表（MT-001 ~ MT-059）
+### Ticket 状态转移表（MT-001 ~ MT-063）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -277,9 +278,13 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MT-057` | `MERGING` | `BranchSyncOrDriftReverify` | `READY` | 合并前分支落后或分支头安全变更，退回重验或解冲突 |
 | `MT-058` | `PAUSED` | `HeadDriftNeedsHuman` | `WAITING_HUMAN` | 暂停态对账发现分支头变更越权或超限，升级人工 |
 | `MT-059` | `PR_CHECKS_FAILED` | `AutoReobserve` | `CHECKING` | 检查未触发或观测超时在授权与现场有效时自动重观测一次 |
+| `MT-060` | `PAUSED` | `SupervisorNeedDecision` | `WAITING_HUMAN` | 自治监督识别停滞并创建去重诊断决策或升级人工 |
+| `MT-061` | `PAUSED` | `SupervisorFailTicket` | `FAILED` | 自治监督确认不可恢复故障并安全终结任务 |
+| `MT-062` | `WAITING_HUMAN` | `SupervisorFailTicket` | `FAILED` | 自治监督确认不可恢复故障并从待决状态安全终结任务 |
+| `MT-063` | `WAITING_HUMAN` | `SupervisorReobserve` | `CHECKING` | 自治监督授权对绑定开放 PR 重新观测 required checks |
 
 ## 验证范围
 
-`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-034`）和 Ticket（`MT-001`..`MT-059`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
+`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-035`）和 Ticket（`MT-001`..`MT-063`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
 
 2026-12 清理基准：详见 [ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md) 与 [实施进度](./plans/jstack-tianwen/implementation.md)。

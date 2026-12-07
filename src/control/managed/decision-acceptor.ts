@@ -738,16 +738,12 @@ function evaluateDecision(
   }
 
   const approvalRequest = input.request.kind === 'approval'
+  const isSupervisoryRecovery =
+    input.request.kind === 'recovery' && input.request.action_category === 'supervisor_recovery'
   if (isExpandableScopeExpansion && (!refs.value.policyReferenced || refs.value.policy === null)) {
     return ownerRequired(input, '受管 scope_paths 自动扩圈必须引用有效 DelegationPolicy')
   }
   if (refs.value.policyReferenced && refs.value.policy !== null) {
-    if (
-      !approvalRequest &&
-      !isExpandableScopeExpansion &&
-      input.request.impact.reversibility !== 'reversible'
-    )
-      return ownerRequired(input, 'E1/E2 自动委托只允许可逆影响，当前影响不可逆')
     const matching = refs.value.policy.rules.filter((rule) =>
       policyRuleMatches(rule, input.request),
     )
@@ -756,6 +752,24 @@ function evaluateDecision(
     if (mode === 'deny') return denied(input, '当前委托策略明确拒绝该问题')
     if (mode === 'owner_required') return ownerRequired(input, '当前委托策略要求本次人工决定')
     const delegated = matching.filter((rule) => rule.mode === 'delegated')
+    const explicitSupervisoryRule =
+      isSupervisoryRecovery &&
+      input.request.impact.reversibility === 'partially_reversible' &&
+      delegated.length > 0 &&
+      delegated.every(
+        (rule) =>
+          !rule.actions.includes('*') &&
+          rule.actions.includes('supervisor_recovery') &&
+          REVERSIBILITY_RANK[rule.reversibility] >= REVERSIBILITY_RANK.partially_reversible,
+      )
+    if (
+      !approvalRequest &&
+      !isExpandableScopeExpansion &&
+      input.request.impact.reversibility !== 'reversible' &&
+      !explicitSupervisoryRule
+    ) {
+      return ownerRequired(input, 'E1/E2 自动委托只允许可逆影响或显式授权的监督恢复动作')
+    }
     if (approvalRequest && delegated.some((rule) => !exactApprovalRule(rule)))
       return ownerRequired(input, '审批类委托必须使用精确的动作、环境与资源范围，不能使用通配符')
     if (
