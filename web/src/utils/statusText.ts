@@ -24,22 +24,91 @@ const MANAGED_STATUS_LABELS: Readonly<Record<string, string>> = {
 }
 
 const INTERNAL_ERROR_LABELS: Readonly<Record<string, string>> = {
-  HARNESS_UNAVAILABLE: '执行代理不可用（未安装或未就绪）',
-  HARNESS_TIMEOUT: '执行代理响应超时',
-  LEASE_EXPIRED: '执行租约超时，等待自动接管',
+  HARNESS_UNAVAILABLE: 'AI 编程工具暂不可用（未安装或未就绪）',
+  HARNESS_TIMEOUT: 'AI 编程工具响应超时',
+  LEASE_EXPIRED: '任务执行中断，等待自动恢复',
   BUDGET_EXHAUSTED: '已达到最大重试上限',
-  REDLINE_DOWNGRADE: '命中保护路径红线，转人工拍板',
-  ELEVATED_DOWNGRADE: '命中高危复核降级，转人工拍板',
-  COMMIT_POLICY_DOWNGRADE: '提交策略异常，转人工拍板',
-  SPEC_SUPPLEMENT_LIMIT: '补充需求超限，转人工拍板',
+  REDLINE_DOWNGRADE: '命中安全红线，需人工拍板',
+  ELEVATED_DOWNGRADE: '命中高危文件加审要求，需人工拍板',
+  COMMIT_POLICY_DOWNGRADE: '提交规范检查未通过，需人工拍板',
+  SPEC_SUPPLEMENT_LIMIT: '补充需求超限，需人工拍板',
   PR_REVIEW_LIMIT: '外部评审返工已达上限',
   CHECK_RED: '必检 CI 用例未通过',
   CHECK_TIMEOUT: 'CI 检查等待超时',
   CHECK_NOT_TRIGGERED: '远端必检 CI 未触发',
   PR_CLOSED: '远端 PR 已关闭',
   PR_CONFLICT: '远端 PR 存在合并冲突',
-  HEAD_DRIFT: '远端 PR 分支提交头发生漂移',
-  OUTBOX_UNCERTAIN: '远端网关状态待核实',
+  HEAD_DRIFT: '远端 PR 分支有新提交，与本地不一致',
+  OUTBOX_UNCERTAIN: 'PR 远端状态待核对',
+}
+
+const WORKER_COMPONENT_LABELS: Readonly<Record<string, string>> = {
+  service: '主调度服务',
+  ingress: 'Issue 自动接单',
+  managed: '任务执行引擎',
+  outbox: 'PR / Git 同步',
+  checks: 'CI 状态巡检',
+  patrol: '后台巡检服务',
+  maintenance: '环境清理维护',
+  memory: '经验记忆同步',
+  watcher: '仓库监听服务',
+  tianwen: 'AI 顾问服务',
+  scheduler: '任务调度器',
+}
+
+/** 将后台服务组件内部名转为业务可读名称。 */
+export function workerComponentLabel(name: string): string {
+  return WORKER_COMPONENT_LABELS[name] ?? name
+}
+
+/** 将后台服务状态码转为中文可读文案（避免向用户暴露 DEGRADED / STOPPED 等裸状态码）。 */
+export function workerHealthStatusLabel(status: string, stale?: boolean): string {
+  if (stale) return '心跳超时'
+  switch (status) {
+    case 'OK':
+      return '正常'
+    case 'RUNNING':
+      return '运行中'
+    case 'STARTING':
+      return '启动中'
+    case 'STOPPING':
+      return '停止中'
+    case 'STOPPED':
+      return '已停止'
+    case 'DEGRADED':
+      return '运行异常'
+    case 'BLOCKED':
+      return '已阻塞'
+    case 'STALE':
+      return '心跳超时'
+    case 'MISSING':
+      return '未启动'
+    default:
+      return '状态未知'
+  }
+}
+
+/** 将 AI 编程工具能力等级（L0/L1/L2）转为可读标签与说明。 */
+export function harnessTierLabel(tier: string): { readonly label: string; readonly tip: string } {
+  if (tier === 'L2') {
+    return {
+      label: '完整支持',
+      tip: '能力等级 L2：支持完整自动开发、断点续跑与结构化结果校验',
+    }
+  }
+  if (tier === 'L1') {
+    return {
+      label: '基础支持',
+      tip: '能力等级 L1：支持核心自动开发与兼容运行模式',
+    }
+  }
+  if (tier === 'L0') {
+    return {
+      label: '能力受限',
+      tip: '能力等级 L0：仅支持有限基础操作',
+    }
+  }
+  return { label: tier, tip: `能力等级 ${tier}` }
 }
 
 /**
@@ -140,7 +209,7 @@ export function humanizeStatusPrefix(text: string): string {
   const exactCode = INTERNAL_ERROR_LABELS[trimmed]
   if (exactCode) return exactCode
   if (/^owner lease expired$/i.test(trimmed)) {
-    return '执行节点心跳租约已过期（将自动回收重试）'
+    return '任务执行中断，等待自动恢复'
   }
   const match = /^([A-Z][A-Z0-9_]*|S-[A-Z_]+):\s*([\s\S]+)$/.exec(trimmed)
   if (match?.[1] && match[2]) {
@@ -149,7 +218,7 @@ export function humanizeStatusPrefix(text: string): string {
     const label = humanStatusLabel(match[1])
     if (label !== '状态未知') return `${label}：${match[2]}`
   }
-  return trimmed.replace(/\bHARNESS_UNAVAILABLE\b/g, '执行代理不可用')
+  return trimmed.replace(/\bHARNESS_UNAVAILABLE\b/g, 'AI 编程工具暂不可用')
 }
 
 const REDLINE_CATEGORIES = new Set([

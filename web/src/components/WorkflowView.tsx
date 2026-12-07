@@ -4,6 +4,7 @@ import {
   Button,
   Card,
   Collapse,
+  Descriptions,
   Empty,
   Select,
   Skeleton,
@@ -11,6 +12,7 @@ import {
   Table,
   Tag,
   Tooltip,
+  Typography,
 } from 'antd'
 import { type KeyboardEvent, useMemo, useState } from 'react'
 import { postAction } from '../api.js'
@@ -41,7 +43,6 @@ import {
   workflowShortTitle,
   workflowStageLabel,
 } from '../utils/workflowView.js'
-import { Disclosure } from './Disclosure.js'
 import { MarkdownContent } from './MarkdownContent.js'
 
 interface WorkflowViewProps {
@@ -89,12 +90,12 @@ interface DagEdge {
   readonly done: boolean
 }
 
-const DAG_NODE_W = 264
-const DAG_NODE_H = 74
-const DAG_COL_GAP = 68
-const DAG_ROW_GAP = 20
-const DAG_PAD_X = 20
-const DAG_PAD_Y = 20
+const DAG_NODE_W = 236
+const DAG_NODE_H = 60
+const DAG_COL_GAP = 56
+const DAG_ROW_GAP = 14
+const DAG_PAD_X = 16
+const DAG_PAD_Y = 14
 
 function truncateText(text: string, maxChars: number): string {
   const chars = Array.from(text.trim())
@@ -185,7 +186,7 @@ function WorkflowDagGraph({
           key,
           node,
           refLabel: nodeRef(node),
-          title: truncateText(rawTitle, 22),
+          title: truncateText(rawTitle, 21),
           fullTitle: rawTitle,
           statusLabel,
           tone,
@@ -261,8 +262,8 @@ function WorkflowDagGraph({
               key={edge.id}
               d={d}
               fill="none"
-              stroke={edge.done ? 'var(--keel-emerald)' : 'var(--keel-border)'}
-              strokeWidth={1.75}
+              stroke={edge.done ? 'var(--keel-emerald)' : 'var(--keel-border-strong)'}
+              strokeWidth={1.6}
               markerEnd={edge.done ? 'url(#keel-dag-arrow-done)' : 'url(#keel-dag-arrow)'}
             />
           )
@@ -299,18 +300,18 @@ function WorkflowDagGraph({
               <rect
                 width={DAG_NODE_W}
                 height={DAG_NODE_H}
-                rx={10}
-                ry={10}
+                rx={8}
+                ry={8}
                 className="keel-dag-rect"
               />
-              <circle cx={16} cy={23} r={4.5} className="keel-dag-dot" />
-              <text x={27} y={27} className="keel-dag-ref">
+              <circle cx={14} cy={20} r={4} className="keel-dag-dot" />
+              <text x={24} y={24} className="keel-dag-ref">
                 {item.refLabel}
               </text>
-              <text x={DAG_NODE_W - 12} y={26} textAnchor="end" className="keel-dag-status">
+              <text x={DAG_NODE_W - 10} y={23} textAnchor="end" className="keel-dag-status">
                 {prNum != null ? `PR #${prNum} · ${item.statusLabel}` : item.statusLabel}
               </text>
-              <text x={16} y={52} className="keel-dag-title">
+              <text x={14} y={44} className="keel-dag-title">
                 {item.title}
               </text>
             </g>
@@ -334,14 +335,31 @@ function ReceiptCell({ receipt }: { readonly receipt: StageReceipt | null }) {
     .join(' · ')
   return (
     <Tooltip title={title}>
-      <span className="keel-node-receipt">
-        {receipt.claim ? (
-          <span className="keel-node-claim">{receipt.claim}</span>
-        ) : (
-          <span className="keel-node-claim">{receipt.title}</span>
-        )}
-        {factText ? <span className="keel-node-receipt-facts">{factText}</span> : null}
-      </span>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 1, maxWidth: 220 }}>
+        <span
+          style={{
+            fontSize: 11.5,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {receipt.claim || receipt.title}
+        </span>
+        {factText ? (
+          <span
+            style={{
+              fontSize: 10.5,
+              color: 'var(--keel-ink-3)',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {factText}
+          </span>
+        ) : null}
+      </div>
     </Tooltip>
   )
 }
@@ -406,27 +424,18 @@ export function WorkflowView({
   return (
     <main className="keel-page-scroll keel-view-enter" aria-label="工作流编排">
       <div className="keel-page-container">
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: 12,
-          }}
-        >
+        <div className="keel-page-head">
           <div>
-            <h1 className="keel-center-title" style={{ margin: 0 }}>
-              <BranchesOutlined style={{ marginRight: 8, color: 'var(--keel-emerald)' }} />
+            <h1 className="keel-page-title">
+              <BranchesOutlined style={{ marginRight: 6, color: 'var(--keel-emerald)' }} />
               工作流编排
             </h1>
-            <div style={{ color: 'var(--keel-ink-3)', fontSize: 12.5, marginTop: 4 }}>
-              子任务依赖、阶段进展与验收记录
-            </div>
+            <div className="keel-page-sub">子任务依赖、阶段进展与验收记录</div>
           </div>
 
           <Select
-            style={{ width: 'min(520px, 100%)' }}
+            size="small"
+            style={{ width: 'min(480px, 100%)' }}
             value={selectedWorkflowId ?? undefined}
             placeholder="选择工作流"
             onChange={(val) => {
@@ -456,31 +465,35 @@ export function WorkflowView({
 
         {!wf ? (
           selectedWorkflowId && !error ? (
-            <Card>
+            <Card size="small">
               <Skeleton active title={{ width: '40%' }} paragraph={{ rows: 4 }} />
             </Card>
           ) : (
-            <Card>
-              <Empty description="请选择或创建一个工作流" />
+            <Card size="small">
+              <Empty
+                description="请选择或创建一个工作流"
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                styles={{ image: { height: 34, marginBottom: 6 } }}
+              />
             </Card>
           )
         ) : (
           <div
             key={wf.id}
             className="keel-panel-enter"
-            style={{ display: 'flex', flexDirection: 'column', gap: 20 }}
+            style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
           >
             <Card
               size="small"
               title={
                 <Tooltip title={parsedWf?.title ?? ''}>
                   <span>
-                    工作流 {workflowIssueRef(wf)} · {workflowShortTitle(wf.request, 40)}
+                    工作流 {workflowIssueRef(wf)} · {workflowShortTitle(wf.request, 44)}
                   </span>
                 </Tooltip>
               }
               extra={
-                <Space size={8}>
+                <Space size={6}>
                   {workflowRetry.canRetry ? (
                     <Button
                       size="small"
@@ -493,55 +506,99 @@ export function WorkflowView({
                       重试工作流
                     </Button>
                   ) : wf.status === 'PAUSED' && workflowRetry.blockReason ? (
-                    <span style={{ color: 'var(--keel-ink-3)', fontSize: 12 }}>
+                    <span style={{ color: 'var(--keel-ink-3)', fontSize: 11.5 }}>
                       {workflowRetry.blockReason}
                     </span>
                   ) : null}
-                  <Tag color={antdTagColor(statusToneOf(wf.status))}>
+                  <Tag color={antdTagColor(statusToneOf(wf.status))} className="keel-compact-tag">
                     {humanStatusLabel(wf.status, meta)}
                   </Tag>
                 </Space>
               }
             >
-              <Space wrap size={16} style={{ fontSize: 13 }}>
-                <span>
-                  计划版本：
-                  <strong className="mono">
-                    {graphVersion > 0 ? `v${graphVersion}` : '尚未生成'}
-                  </strong>
-                </span>
-                <span>
-                  交付目标：<strong>{completionTargetLabel(wf.completion_target)}</strong>
-                </span>
-                <span>
-                  基准提交：<code className="mono">{shortSha(wf.baseline_commit)}</code>
-                </span>
-                <span>
-                  最近更新：<span>{fmtTime(wf.updated_at ?? wf.activity_at)}</span>
-                </span>
-                {parsedWf?.sourceUrl ? (
-                  <span>
-                    原 Issue：
-                    <a
-                      href={parsedWf.sourceUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="keel-issue-source-link"
-                    >
-                      查看原 Issue <ExportOutlined />
-                    </a>
-                  </span>
-                ) : null}
-              </Space>
+              <Descriptions
+                size="small"
+                column={{ xs: 1, sm: 2, md: 4 }}
+                items={[
+                  {
+                    key: 'ver',
+                    label: '计划版本',
+                    children: (
+                      <strong className="mono">
+                        {graphVersion > 0 ? `v${graphVersion}` : '尚未生成'}
+                      </strong>
+                    ),
+                  },
+                  {
+                    key: 'target',
+                    label: '交付目标',
+                    children: <strong>{completionTargetLabel(wf.completion_target)}</strong>,
+                  },
+                  {
+                    key: 'base',
+                    label: '基准提交',
+                    children: wf.baseline_commit ? (
+                      <Typography.Text
+                        code
+                        copyable={{ text: wf.baseline_commit }}
+                        className="mono"
+                        style={{ fontSize: 11 }}
+                      >
+                        {shortSha(wf.baseline_commit)}
+                      </Typography.Text>
+                    ) : (
+                      '—'
+                    ),
+                  },
+                  {
+                    key: 'updated',
+                    label: '最近更新',
+                    children: (
+                      <span className="tabular">{fmtTime(wf.updated_at ?? wf.activity_at)}</span>
+                    ),
+                  },
+                  ...(parsedWf?.sourceUrl
+                    ? [
+                        {
+                          key: 'source',
+                          label: '原 Issue',
+                          children: (
+                            <Typography.Link
+                              href={parsedWf.sourceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              style={{ fontSize: 11.5 }}
+                            >
+                              查看原 Issue <ExportOutlined style={{ fontSize: 10 }} />
+                            </Typography.Link>
+                          ),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
               {parsedWf?.body ? (
-                <Disclosure className="keel-issue-body-disclosure" summary="查看 Issue / 需求内容">
-                  <MarkdownContent content={parsedWf.body} />
-                </Disclosure>
+                <Collapse
+                  ghost
+                  size="small"
+                  style={{ marginTop: 6 }}
+                  items={[
+                    {
+                      key: 'body',
+                      label: (
+                        <span style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+                          查看 Issue / 需求内容
+                        </span>
+                      ),
+                      children: <MarkdownContent content={parsedWf.body} />,
+                    },
+                  ]}
+                />
               ) : null}
             </Card>
 
             {nodes.length > 0 && (
-              <Card size="small" title={`拓扑执行图 (${nodes.length} 节点)`}>
+              <Card size="small" title={`子任务依赖图 (${nodes.length} 个子任务)`}>
                 <WorkflowDagGraph
                   nodes={nodes}
                   workflowCompletionTarget={wf.completion_target}
@@ -551,11 +608,15 @@ export function WorkflowView({
               </Card>
             )}
 
-            <Card size="small" title={`拆分子任务 (${nodes.length})`}>
+            <Card
+              size="small"
+              title={`子任务列表 (${nodes.length})`}
+              styles={{ body: { padding: 0 } }}
+            >
               <Table
                 size="small"
                 pagination={false}
-                scroll={{ x: 920 }}
+                scroll={{ x: 880 }}
                 rowKey={(r) => r.id ?? r.node_key ?? r.ticket_id ?? Math.random().toString()}
                 dataSource={[...nodes]}
                 onRow={(record) =>
@@ -573,14 +634,20 @@ export function WorkflowView({
                     title: '子任务',
                     key: 'node',
                     width: 82,
-                    render: (_v, r) => <span style={{ fontWeight: 600 }}>{nodeRef(r)}</span>,
+                    render: (_v, r) => (
+                      <span className="mono" style={{ fontWeight: 600 }}>
+                        {nodeRef(r)}
+                      </span>
+                    ),
                   },
                   {
                     title: '任务标题',
                     key: 'ticket',
                     render: (_v, r) => (
                       <div style={{ wordBreak: 'break-word' }}>
-                        <strong style={{ marginRight: 6 }}>{r.ticket_id}</strong>
+                        <strong className="mono" style={{ marginRight: 6 }}>
+                          {r.ticket_id}
+                        </strong>
                         <span>
                           {r.ticket_title
                             ? workflowDisplayTitle(r.ticket_title, r.ticket_title)
@@ -603,7 +670,7 @@ export function WorkflowView({
                         completionTarget,
                       })
                       return (
-                        <Tag color={antdTagColor(tone)}>
+                        <Tag color={antdTagColor(tone)} className="keel-compact-tag">
                           {humanStatusLabel(st, meta, {
                             completionTarget,
                             decisionStatus: r.decision_status ?? null,
@@ -615,13 +682,21 @@ export function WorkflowView({
                   {
                     title: 'PR / CI',
                     key: 'pr',
-                    width: 108,
+                    width: 112,
                     render: (_v, r) => {
                       if (r.pr_number == null) {
                         return <span style={{ color: 'var(--keel-ink-3)' }}>—</span>
                       }
+                      const prTagColor =
+                        r.check_status === 'READY'
+                          ? 'success'
+                          : r.check_status === 'FAILED'
+                            ? 'error'
+                            : r.check_status
+                              ? 'processing'
+                              : 'blue'
                       const inner = (
-                        <span className="keel-inline-chip pr tabular">
+                        <Tag color={prTagColor} className="keel-compact-tag tabular">
                           PR #{r.pr_number}
                           {r.check_status === 'READY'
                             ? ' · 通过'
@@ -630,7 +705,7 @@ export function WorkflowView({
                               : r.check_status
                                 ? ' · 检查中'
                                 : ''}
-                        </span>
+                        </Tag>
                       )
                       return r.pr_url ? (
                         <a
@@ -650,7 +725,7 @@ export function WorkflowView({
                   {
                     title: '当前阶段',
                     dataIndex: 'current_stage',
-                    width: 84,
+                    width: 82,
                     render: (v: string | null) => workflowStageLabel(v),
                   },
                   {
@@ -662,7 +737,7 @@ export function WorkflowView({
                   {
                     title: '前置依赖',
                     dataIndex: 'depends_on',
-                    width: 84,
+                    width: 80,
                     render: (deps: readonly string[] | undefined) => {
                       const labels = dependencyLabels(deps, nodes)
                       return labels.length > 0 ? labels.join('、') : '无'
@@ -699,7 +774,7 @@ export function WorkflowView({
                             wf.status === 'PAUSED' &&
                             nodeRetry.blockReason ? (
                             <Tooltip title={nodeRetry.blockReason}>
-                              <span style={{ color: 'var(--keel-ink-3)', fontSize: 12 }}>
+                              <span style={{ color: 'var(--keel-ink-3)', fontSize: 11 }}>
                                 不可自动重试
                               </span>
                             </Tooltip>
@@ -708,6 +783,7 @@ export function WorkflowView({
                             <Button
                               type="link"
                               size="small"
+                              style={{ paddingInline: 2 }}
                               onClick={(e) => {
                                 e.stopPropagation()
                                 onOpenTicket(r.ticket_task_id ?? '')
@@ -716,9 +792,7 @@ export function WorkflowView({
                               查看详情
                             </Button>
                           ) : (
-                            <span style={{ color: 'var(--keel-ink-3)' }}>
-                              待启动 · 等待自动创建子任务
-                            </span>
+                            <span style={{ color: 'var(--keel-ink-3)', fontSize: 11 }}>待启动</span>
                           )}
                         </Space>
                       )
@@ -730,10 +804,15 @@ export function WorkflowView({
 
             <Card
               size="small"
-              title={`阶段验收记录 (${evidenceSummary.length} 个阶段 / ${evidence.length} 条)`}
+              title={`阶段执行记录 (${evidenceSummary.length} 个阶段 / ${evidence.length} 条)`}
+              styles={{ body: { padding: evidenceSummary.length > 0 ? 0 : '14px 12px' } }}
             >
               {evidenceSummary.length === 0 ? (
-                <Empty description="暂无阶段验收记录" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+                <Empty
+                  description="暂无阶段执行记录"
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  styles={{ image: { height: 32, marginBottom: 6 } }}
+                />
               ) : (
                 <Table
                   size="small"
@@ -752,9 +831,10 @@ export function WorkflowView({
                           {
                             title: '状态',
                             key: 'status',
-                            width: 100,
+                            width: 90,
                             render: (_v, item) => (
                               <Tag
+                                className="keel-compact-tag"
                                 color={
                                   item.statusLabel === '有效'
                                     ? 'green'
@@ -770,9 +850,9 @@ export function WorkflowView({
                           {
                             title: '时间',
                             key: 'time',
-                            width: 160,
+                            width: 150,
                             render: (_v, item) => (
-                              <span className="tabular" style={{ fontSize: 12 }}>
+                              <span className="tabular" style={{ fontSize: 11 }}>
                                 {fmtTime(item.timeIso)}
                               </span>
                             ),
@@ -789,15 +869,7 @@ export function WorkflowView({
                                     key: 'raw',
                                     label: '查看原始字段',
                                     children: (
-                                      <pre
-                                        className="mono"
-                                        style={{
-                                          margin: 0,
-                                          fontSize: 11,
-                                          whiteSpace: 'pre-wrap',
-                                          wordBreak: 'break-all',
-                                        }}
-                                      >
+                                      <pre className="keel-tech-raw">
                                         {JSON.stringify(item.raw, null, 2)}
                                       </pre>
                                     ),
@@ -823,11 +895,19 @@ export function WorkflowView({
                       render: (v: string) => <strong>{v}</strong>,
                     },
                     { title: '有效记录', dataIndex: 'valid', width: 90 },
-                    { title: '已失效', dataIndex: 'invalidated', width: 100 },
+                    {
+                      title: (
+                        <Tooltip title="任务返工或重新执行后，旧轮次记录会自动标为已失效">
+                          <span>已失效</span>
+                        </Tooltip>
+                      ),
+                      dataIndex: 'invalidated',
+                      width: 90,
+                    },
                     {
                       title: '最近提交',
                       dataIndex: 'latestCommit',
-                      width: 130,
+                      width: 120,
                       render: (v: string | null) =>
                         v ? <code className="mono">{shortSha(v)}</code> : '—',
                     },
@@ -842,26 +922,52 @@ export function WorkflowView({
               items={[
                 {
                   key: 'workflow-tech',
-                  label: <span style={{ fontWeight: 600, fontSize: 13 }}>技术详情</span>,
+                  label: <span style={{ fontWeight: 600, fontSize: 12 }}>技术详情</span>,
                   children: (
-                    <div
-                      className="mono"
-                      style={{
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 6,
-                        fontSize: 11.5,
-                        color: 'var(--keel-ink-3)',
-                        wordBreak: 'break-all',
-                      }}
-                    >
-                      <span>projection={detail.projection}</span>
-                      <span>workflow_id={wf.id}</span>
-                      <span>graph_status={detail.graph?.status ?? '—'}</span>
-                      <span>graph_plan_digest={detail.graph?.plan_digest ?? '—'}</span>
-                      <span>completion_target={wf.completion_target ?? 'branch_ready'}</span>
-                      <span>baseline_commit={wf.baseline_commit ?? '—'}</span>
-                    </div>
+                    <Descriptions
+                      size="small"
+                      column={{ xs: 1, sm: 2 }}
+                      items={[
+                        {
+                          key: 'projection',
+                          label: '运行引擎',
+                          children: <span className="mono">{detail.projection}</span>,
+                        },
+                        {
+                          key: 'wfid',
+                          label: '工作流 ID',
+                          children: <span className="mono">{wf.id}</span>,
+                        },
+                        {
+                          key: 'gstatus',
+                          label: '计划图状态',
+                          children: (
+                            <span>
+                              {detail.graph?.status === 'COMMITTED'
+                                ? '已确认生效'
+                                : (detail.graph?.status ?? '—')}
+                            </span>
+                          ),
+                        },
+                        {
+                          key: 'digest',
+                          label: '计划摘要指纹',
+                          children: (
+                            <span className="mono">{detail.graph?.plan_digest ?? '—'}</span>
+                          ),
+                        },
+                        {
+                          key: 'ct',
+                          label: '交付目标',
+                          children: <span>{completionTargetLabel(wf.completion_target)}</span>,
+                        },
+                        {
+                          key: 'base',
+                          label: '基准提交',
+                          children: <span className="mono">{wf.baseline_commit ?? '—'}</span>,
+                        },
+                      ]}
+                    />
                   ),
                 },
               ]}

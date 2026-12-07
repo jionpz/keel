@@ -67,6 +67,7 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
       <div className="keel-login-theme-btn">
         <Button
           type="text"
+          size="small"
           icon={isDark ? <SunOutlined /> : <MoonOutlined />}
           onClick={onToggleTheme}
           aria-label={isDark ? '切换到亮色主题' : '切换到暗色主题'}
@@ -75,16 +76,16 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
         </Button>
       </div>
       <Card className="keel-login-card" variant="outlined">
-        <Space align="center" size={10} style={{ marginBottom: 14 }}>
+        <Space align="center" size={10} style={{ marginBottom: 12 }}>
           <span className="keel-login-logo" aria-hidden="true">
             <LockOutlined />
           </span>
           <div>
-            <Typography.Title level={4} style={{ margin: 0 }}>
+            <Typography.Title level={5} style={{ margin: 0 }}>
               Keel 控制台
             </Typography.Title>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              AI Engineering Runtime · 本地安全接入
+            <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+              AI 自动研发控制台 · 本地安全登录
             </Typography.Text>
           </div>
         </Space>
@@ -99,7 +100,7 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
             label="访问口令"
             name="password"
             htmlFor="password"
-            style={{ marginBottom: 12 }}
+            style={{ marginBottom: 10 }}
           >
             <Input.Password
               id="password"
@@ -109,7 +110,7 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
             />
           </Form.Item>
 
-          <Form.Item name="remember" valuePropName="checked" style={{ marginBottom: 14 }}>
+          <Form.Item name="remember" valuePropName="checked" style={{ marginBottom: 12 }}>
             <Checkbox id="remember">保持登录（7 天）</Checkbox>
           </Form.Item>
 
@@ -119,29 +120,21 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
               showIcon
               role="alert"
               title={errorText}
-              style={{ marginBottom: 14 }}
+              style={{ marginBottom: 12 }}
             />
           ) : null}
 
-          <Button
-            type="primary"
-            htmlType="submit"
-            block
-            size="large"
-            loading={submitting}
-            id="submit-btn"
-          >
+          <Button type="primary" htmlType="submit" block loading={submitting} id="submit-btn">
             {submitting ? '正在验证…' : '进入控制台'}
           </Button>
         </Form>
 
         <Typography.Paragraph
           type="secondary"
-          style={{ marginTop: 14, marginBottom: 0, fontSize: 12 }}
+          style={{ marginTop: 12, marginBottom: 0, fontSize: 11.5 }}
         >
-          会话通过 HttpOnly + SameSite=Strict Cookie
-          与同源令牌双校验保护；口令可在启动命令日志查看或通过 <code>KEEL_CONSOLE_PASSWORD</code>{' '}
-          指定。
+          登录状态仅保存在本机浏览器；访问口令可在启动日志中查看，或通过环境变量{' '}
+          <Typography.Text code>KEEL_CONSOLE_PASSWORD</Typography.Text> 指定。
         </Typography.Paragraph>
       </Card>
     </main>

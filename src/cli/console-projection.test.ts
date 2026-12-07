@@ -268,7 +268,7 @@ describe('服务端 Ticket 视图模型投影', () => {
     expect(model.steps.find((s) => s.key === 'execute')?.status).toBe('done')
     expect(model.steps.find((s) => s.key === 'verify')?.status).toBe('done')
     expect(model.steps.find((s) => s.key === 'review')?.status).toBe('active')
-    expect(model.attemptLabel).toContain('第 11 次尝试（上限 30）')
+    expect(model.attemptLabel).toContain('尝试 11/30 次')
     expect(model.reworkLabel).toContain('2')
     expect(model.relations.some((r) => r.targetTaskId === 't-dep')).toBe(true)
     expect(model.prs[0]?.title).toContain('180')

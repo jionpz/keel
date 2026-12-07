@@ -8,7 +8,7 @@ import {
   SearchOutlined,
   SunOutlined,
 } from '@ant-design/icons'
-import { Empty, Input, Modal, Tag } from 'antd'
+import { Empty, Input, Modal, Tag, Typography } from 'antd'
 import { type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { ConsoleMeta, ProjectGroup, ViewMode, WorkflowRecord, WorkItem } from '../types.js'
 import { extractIssueRefNumber, shortId, shortRepo } from '../utils/format.js'
@@ -132,14 +132,14 @@ export function CommandPalette({
     const all = [
       {
         id: 'act-workspace',
-        label: '切换到 Issue 工作台',
+        label: '切换到任务工作台',
         keywords: '工作台 workspace 三栏 issue',
         icon: <AppstoreOutlined style={{ marginRight: 6 }} />,
         run: () => onChangeViewMode('workspace'),
       },
       {
         id: 'act-triage',
-        label: '打开红线与异常拍板中心',
+        label: '打开待拍板与异常处理',
         keywords: '拍板 红线 分诊 待处理 triage redline',
         icon: <FireOutlined style={{ marginRight: 6, color: 'var(--keel-red)' }} />,
         run: () => onChangeViewMode('triage'),
@@ -231,7 +231,6 @@ export function CommandPalette({
     return map
   }, [flatCommands])
 
-  // 按稳定命令 ID 保持高亮：首次打开或查询重排后立即锁定当前高亮命令 ID，仅在该项消失时回退第一条
   const activeIndex = useMemo(() => {
     if (flatCommands.length === 0) return -1
     if (selectedId) {
@@ -250,7 +249,6 @@ export function CommandPalette({
     }
   }, [open, activeCommand, selectedId])
 
-  // 关闭时重置查询与高亮位置
   useEffect(() => {
     if (!open) {
       setQuery('')
@@ -263,7 +261,6 @@ export function CommandPalette({
     setSelectedId(null)
   }
 
-  // 键盘移动时自动滚入可视区域
   useEffect(() => {
     if (!activeCommand || !listRef.current) return
     const el = listRef.current.querySelector<HTMLElement>(`#${CSS.escape(activeCommand.domId)}`)
@@ -295,14 +292,14 @@ export function CommandPalette({
       onCancel={onClose}
       footer={null}
       closable={false}
-      width={620}
-      styles={{ body: { padding: 14 } }}
+      width={560}
+      styles={{ body: { padding: 10 } }}
       destroyOnHidden
       className="keel-palette-modal"
     >
       <Input
         autoFocus
-        size="large"
+        size="middle"
         variant="borderless"
         role="combobox"
         aria-expanded={open}
@@ -323,19 +320,19 @@ export function CommandPalette({
         aria-label="搜索结果"
         style={{
           borderTop: '1px solid var(--keel-border)',
-          marginTop: 8,
-          paddingTop: 10,
-          maxHeight: 400,
+          marginTop: 6,
+          paddingTop: 8,
+          maxHeight: 380,
           overflowY: 'auto',
           display: 'flex',
           flexDirection: 'column',
-          gap: 12,
+          gap: 8,
         }}
       >
         {matchedGroups.length > 0 && (
           <div>
             <div className="keel-side-label" style={{ marginBottom: 4 }}>
-              任务与 Issue
+              任务与需求
             </div>
             {matchedGroups.map((group) => {
               const needsHuman = group.children.some(recordNeedsHuman)
@@ -356,7 +353,7 @@ export function CommandPalette({
                   type="button"
                   role="option"
                   aria-selected={isSelected}
-                  className={`keel-issue-item keel-palette-row keel-pressable${
+                  className={`keel-issue-item keel-palette-row${
                     isSelected ? ' palette-active' : ''
                   }`}
                   onMouseEnter={() => setSelectedId(cmdId)}
@@ -372,7 +369,7 @@ export function CommandPalette({
                     </span>
                     <span
                       className="keel-issue-meta"
-                      style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}
+                      style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}
                     >
                       <span>{shortRepo(group.repo)}</span>
                       {group.children.length > 1 ? (
@@ -380,7 +377,7 @@ export function CommandPalette({
                       ) : null}
                     </span>
                   </span>
-                  <Tag color={antdTagColor(tone)} style={{ margin: 0 }}>
+                  <Tag color={antdTagColor(tone)} className="keel-compact-tag">
                     {statusDisplayLabel(primary, meta)}
                   </Tag>
                 </button>
@@ -405,7 +402,7 @@ export function CommandPalette({
                   type="button"
                   role="option"
                   aria-selected={isSelected}
-                  className={`keel-issue-item keel-palette-row keel-pressable${
+                  className={`keel-issue-item keel-palette-row${
                     isSelected ? ' palette-active' : ''
                   }`}
                   onMouseEnter={() => setSelectedId(cmdId)}
@@ -418,7 +415,7 @@ export function CommandPalette({
                     <FolderOutlined style={{ marginRight: 6 }} />
                     {p.shortName}
                   </span>
-                  <span style={{ fontSize: 12, color: 'var(--keel-ink-3)' }}>
+                  <span className="tabular" style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
                     {p.counts.all} 项{p.needsYou > 0 ? ` · ${p.needsYou} 待处理` : ''}
                   </span>
                 </button>
@@ -446,7 +443,7 @@ export function CommandPalette({
                   type="button"
                   role="option"
                   aria-selected={isSelected}
-                  className={`keel-issue-item keel-palette-row keel-pressable${
+                  className={`keel-issue-item keel-palette-row${
                     isSelected ? ' palette-active' : ''
                   }`}
                   onMouseEnter={() => setSelectedId(cmdId)}
@@ -460,7 +457,7 @@ export function CommandPalette({
                     {wfRef ? <strong style={{ marginRight: 6 }}>{wfRef}</strong> : null}
                     {wfTitle}
                   </span>
-                  <Tag color={antdTagColor(wfTone)} style={{ margin: 0 }}>
+                  <Tag color={antdTagColor(wfTone)} className="keel-compact-tag">
                     {humanStatusLabel(w.status, meta)}
                   </Tag>
                 </button>
@@ -485,7 +482,7 @@ export function CommandPalette({
                   type="button"
                   role="option"
                   aria-selected={isSelected}
-                  className={`keel-issue-item keel-palette-row keel-pressable${
+                  className={`keel-issue-item keel-palette-row${
                     isSelected ? ' palette-active' : ''
                   }`}
                   onMouseEnter={() => setSelectedId(cmdId)}
@@ -498,7 +495,7 @@ export function CommandPalette({
                     {act.icon}
                     {act.label}
                   </span>
-                  <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>命令</span>
+                  <Tag className="keel-compact-tag">命令</Tag>
                 </button>
               )
             })}
@@ -509,14 +506,21 @@ export function CommandPalette({
           <Empty
             description="没有匹配的任务、项目或快捷操作"
             image={Empty.PRESENTED_IMAGE_SIMPLE}
+            styles={{ image: { height: 32, marginBottom: 6 } }}
           />
         )}
       </div>
 
       <div className="keel-palette-footer">
-        <span>↑↓ 选择</span>
-        <span>↵ 打开</span>
-        <span>Esc 关闭</span>
+        <span>
+          <Typography.Text keyboard>↑↓</Typography.Text> 选择
+        </span>
+        <span>
+          <Typography.Text keyboard>↵</Typography.Text> 打开
+        </span>
+        <span>
+          <Typography.Text keyboard>Esc</Typography.Text> 关闭
+        </span>
       </div>
     </Modal>
   )

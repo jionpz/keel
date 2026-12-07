@@ -84,16 +84,16 @@ interface LoadedWorkflowGraphDetail {
   readonly data: WorkflowDetailResponse
 }
 
-const DEFAULT_PANE_WIDTHS: PaneWidths = { left: 264, right: 364 }
+const DEFAULT_PANE_WIDTHS: PaneWidths = { left: 256, right: 344 }
 const LEFT_WIDTH_MIN = 210
-const LEFT_WIDTH_MAX = 380
-const RIGHT_WIDTH_MIN = 300
-const RIGHT_WIDTH_MAX = 520
+const LEFT_WIDTH_MAX = 360
+const RIGHT_WIDTH_MIN = 290
+const RIGHT_WIDTH_MAX = 480
 const NARROW_DESKTOP_BREAKPOINT = 1120
-const NARROW_LEFT_WIDTH_MIN = 210
-const NARROW_LEFT_WIDTH_MAX = 260
-const NARROW_RIGHT_WIDTH_MIN = 280
-const NARROW_RIGHT_WIDTH_MAX = 360
+const NARROW_LEFT_WIDTH_MIN = 200
+const NARROW_LEFT_WIDTH_MAX = 250
+const NARROW_RIGHT_WIDTH_MIN = 276
+const NARROW_RIGHT_WIDTH_MAX = 340
 
 function getPaneWidthBounds(viewportWidth?: number) {
   const width =
@@ -230,44 +230,92 @@ export function App() {
   return (
     <ConfigProvider
       locale={zhCN}
+      button={{ autoInsertSpace: false }}
       theme={{
-        algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
+        algorithm: isDark
+          ? [antdTheme.darkAlgorithm, antdTheme.compactAlgorithm]
+          : [antdTheme.defaultAlgorithm, antdTheme.compactAlgorithm],
         token: {
           colorPrimary: isDark ? '#10b981' : '#0d8a65',
           colorLink: isDark ? '#34d399' : '#0d8a65',
           colorLinkHover: isDark ? '#6ee7b7' : '#096c4f',
-          colorBgContainer: isDark ? '#131a22' : '#ffffff',
-          colorBgElevated: isDark ? '#1a232e' : '#ffffff',
-          colorBgLayout: isDark ? '#0c1116' : '#f4f6f9',
-          colorBorder: isDark ? '#283442' : '#e2e8f0',
-          colorBorderSecondary: isDark ? '#1f2a36' : '#edf1f5',
-          colorText: isDark ? '#f1f5f9' : '#0f172a',
-          colorTextSecondary: isDark ? '#cbd5e1' : '#334155',
-          colorTextTertiary: isDark ? '#8b9bb0' : '#64748b',
-          borderRadius: 8,
+          colorBgContainer: isDark ? '#131920' : '#ffffff',
+          colorBgElevated: isDark ? '#1a222c' : '#ffffff',
+          colorBgLayout: isDark ? '#0c1015' : '#f5f6f8',
+          colorBorder: isDark ? '#26303d' : '#e3e7ee',
+          colorBorderSecondary: isDark ? '#1e2732' : '#edf0f4',
+          colorText: isDark ? '#edf2f7' : '#111827',
+          colorTextSecondary: isDark ? '#b6c2d2' : '#475569',
+          colorTextTertiary: isDark ? '#7d8da1' : '#64748b',
+          fontSize: 12,
+          fontSizeSM: 11,
+          fontSizeLG: 13,
+          fontSizeHeading1: 16,
+          fontSizeHeading2: 14,
+          fontSizeHeading3: 13,
+          fontSizeHeading4: 12.5,
+          lineHeight: 1.45,
+          borderRadius: 6,
+          borderRadiusSM: 4,
+          borderRadiusLG: 8,
+          controlHeight: 26,
+          controlHeightSM: 22,
           fontFamily:
-            '-apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+            '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+          fontFamilyCode:
+            '"SF Mono", "JetBrains Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace',
           ...(reducedMotion
             ? { motion: false }
             : {
-                motionDurationFast: '0.12s',
-                motionDurationMid: '0.18s',
-                motionDurationSlow: '0.24s',
+                motionDurationFast: '0.1s',
+                motionDurationMid: '0.15s',
+                motionDurationSlow: '0.2s',
                 motionEaseOut: 'cubic-bezier(0.22, 1, 0.36, 1)',
                 motionEaseInOut: 'cubic-bezier(0.4, 0, 0.2, 1)',
               }),
         },
         components: {
-          Card: { borderRadiusLG: 10 },
-          Button: { fontWeight: 500 },
-          Tag: { borderRadiusSM: 999 },
+          Card: {
+            borderRadiusLG: 8,
+            headerHeightSM: 30,
+            headerFontSizeSM: 12,
+            paddingSM: 10,
+          },
+          Button: {
+            fontWeight: 500,
+            paddingInlineSM: 7,
+          },
+          Tag: {
+            borderRadiusSM: 4,
+            fontSizeSM: 11,
+          },
+          Alert: {
+            defaultPadding: '6px 10px',
+            withDescriptionPadding: '8px 10px',
+          },
+          Collapse: {
+            headerPadding: '5px 8px',
+            contentPadding: '6px 8px',
+          },
+          Descriptions: {
+            itemPaddingBottom: 4,
+            fontSizeSM: 12,
+          },
+          Statistic: {
+            titleFontSize: 11,
+            contentFontSize: 18,
+          },
           Segmented: {
-            trackBg: isDark ? '#1a232e' : '#f1f5f9',
-            itemSelectedBg: isDark ? '#24303e' : '#ffffff',
+            controlHeightSM: 24,
+            trackBg: isDark ? '#1a222c' : '#eef1f5',
+            itemSelectedBg: isDark ? '#25303e' : '#ffffff',
           },
           Table: {
-            headerBg: isDark ? '#1a232e' : '#f8fafc',
-            rowHoverBg: isDark ? '#1d2733' : '#f4f8f6',
+            headerBg: isDark ? '#171f28' : '#f7f8fa',
+            rowHoverBg: isDark ? '#1c2530' : '#f3f7f5',
+            cellPaddingBlockSM: 5,
+            cellPaddingInlineSM: 8,
+            cellFontSizeSM: 12,
           },
         },
       }}
@@ -602,7 +650,9 @@ function ConsoleWorkspace({
       setRecordsComplete(true)
     } catch (err) {
       if (recordsSeqRef.current !== nextSeq) return
-      setWorkflowsError(err instanceof Error ? err.message : '无法加载工作流')
+      setWorkflowsError(
+        err instanceof Error ? err.message : '暂时无法连接后台，请检查 Keel 服务是否运行',
+      )
       const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
       setLastSyncText(`同步异常 · ${nowClock}`)
       setRecordsComplete(false)
@@ -1288,7 +1338,7 @@ function ConsoleWorkspace({
                   type="warning"
                   showIcon
                   title="目标工作项暂不可用"
-                  description="部分列表同步失败，已保留当前链接且不回退到其他工作项；刷新恢复后将自动打开目标。"
+                  description="数据同步暂时失败，已为你保留当前页面，连接恢复后将自动打开目标。"
                 />
               </main>
             )
@@ -1297,7 +1347,7 @@ function ConsoleWorkspace({
               className="keel-col-center"
               style={{ display: 'grid', placeItems: 'center', gridColumn: '3 / span 3' }}
             >
-              <Empty description="当前项目暂无可查看的任务或 Ticket" />
+              <Empty description="当前项目暂无任务" />
             </main>
           ) : activeDetailError && !detailModel ? (
             <main className="keel-col-center" style={{ gridColumn: '3 / span 3' }}>
@@ -1334,7 +1384,7 @@ function ConsoleWorkspace({
                 ref={rightSplitterRef}
                 aria-orientation="vertical"
                 tabIndex={0}
-                aria-label="调整右侧检查器宽度（双击恢复默认）"
+                aria-label="调整右侧详情栏宽度（双击恢复默认）"
                 aria-valuemin={paneBounds.rightMin}
                 aria-valuemax={paneBounds.rightMax}
                 aria-valuenow={effectiveRightWidth}

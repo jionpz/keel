@@ -10,12 +10,29 @@ import {
   SafetyCertificateOutlined,
   SyncOutlined,
 } from '@ant-design/icons'
-import { Alert, Button, message, Space, Tag } from 'antd'
+import {
+  Alert,
+  Button,
+  Card,
+  Col,
+  Empty,
+  message,
+  Row,
+  Space,
+  Statistic,
+  Table,
+  Tag,
+  Typography,
+} from 'antd'
 import { useMemo, useState } from 'react'
 import { postAction } from '../api.js'
 import type { ConsoleMeta, DoctorReportResponse, WorkerHealthItem, WorkItem } from '../types.js'
 import { shortRepoTitle } from '../utils/format.js'
-import { humanizeStatusPrefix } from '../utils/statusText.js'
+import {
+  humanizeStatusPrefix,
+  workerComponentLabel,
+  workerHealthStatusLabel,
+} from '../utils/statusText.js'
 import { fmtCompactRelative } from '../utils/statusTransitions.js'
 import {
   recordHasUncertainGateway,
@@ -78,9 +95,9 @@ function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEn
       item,
       lane: 'human',
       priority: 20,
-      badgeLabel: '待人工裁决',
+      badgeLabel: '待人工确认',
       badgeColor: 'warning',
-      reasonText: item.decision_question || '天问已升级该决策，等待你确认下一步方案。',
+      reasonText: item.decision_question || 'AI 顾问（天问）已升级该问题，等待你确认下一步方案。',
     }
   }
 
@@ -89,9 +106,9 @@ function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEn
       item,
       lane: 'anomaly',
       priority: 25,
-      badgeLabel: '远端网关待核',
+      badgeLabel: 'PR 状态待核对',
       badgeColor: 'error',
-      reasonText: 'PR 推送或合并动作处于 UNCERTAIN 状态，需核对远端真实结果以防重复执行。',
+      reasonText: '推送或合并 PR 时未收到明确回执，请先核对远端状态，避免重复操作。',
     }
   }
 
@@ -100,10 +117,10 @@ function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEn
       item,
       lane: 'anomaly',
       priority: 30,
-      badgeLabel: '疑似卡死 (>5m)',
+      badgeLabel: '超 5 分钟无进展',
       badgeColor: 'volcano',
       reasonText: humanizeStatusPrefix(
-        item.ticket_error || `${statusDisplayLabel(item, meta)} 已超过 5 分钟无最新进展事件`,
+        item.ticket_error || `${statusDisplayLabel(item, meta)} 已超过 5 分钟无最新进展`,
       ),
     }
   }
@@ -211,45 +228,54 @@ export function TriageInboxView({
     <main
       className="keel-scroll-page keel-view-enter"
       data-testid="triage-inbox-view"
-      aria-label="红线拍板与无人值守分诊台"
+      aria-label="待拍板与异常处理"
     >
       {contextHolder}
       <div className="keel-page-inner">
-        <div className="keel-triage-header">
+        <div className="keel-page-head">
           <div>
-            <h1 className="keel-page-title">红线拍板与无人值守分诊台</h1>
+            <h1 className="keel-page-title">待拍板与异常处理</h1>
             <div className="keel-page-sub">
-              跨仓库聚合全部需人工介入事项 · 正常流转的千级任务静默自愈，仅红线、待决与阻断进入此处
+              汇总所有需要人工拍板、触发安全红线或执行异常的任务，其余任务在后台自动推进
             </div>
           </div>
-          <div className="keel-triage-shortcuts">
+          <Space size={8} style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
             <span>
-              快捷键 <kbd className="keel-kbd">N</kbd> 跳下一待决
+              <Typography.Text keyboard>N</Typography.Text> 跳下一待处理
             </span>
             <span>
-              <kbd className="keel-kbd">J</kbd>/<kbd className="keel-kbd">K</kbd> 上下切换
+              <Typography.Text keyboard>J</Typography.Text>/
+              <Typography.Text keyboard>K</Typography.Text> 上下切换
             </span>
-          </div>
+          </Space>
         </div>
 
         {hasInfraAlert && (
           <Alert
             type="error"
             showIcon
-            title="无人值守基础设施存在阻断项"
+            title="运行环境或后台服务异常"
             description={
-              <div className="keel-triage-infra-alert">
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                }}
+              >
                 <div>
                   {doctor && !doctor.ok && doctor.blockers.length > 0 ? (
-                    <div>宿主 Harness：{doctor.blockers.join('；')}</div>
+                    <div>本机 AI 工具：{doctor.blockers.join('；')}</div>
                   ) : null}
                   {unhealthyWorkers.length > 0 ? (
                     <div>
-                      守护进程异常：
+                      后台服务异常：
                       {unhealthyWorkers
                         .map(
                           (w) =>
-                            `${w.name}（${w.stale ? '心跳超时' : w.status}${w.last_error ? `：${w.last_error}` : ''}）`,
+                            `${workerComponentLabel(w.name)}（${workerHealthStatusLabel(w.status, w.stale)}${w.last_error ? `：${w.last_error}` : ''}）`,
                         )
                         .join('；')}
                     </div>
@@ -263,40 +289,40 @@ export function TriageInboxView({
           />
         )}
 
-        <div className="keel-triage-lanes" role="tablist" aria-label="分诊队列分类">
+        <Row gutter={[8, 8]} role="tablist" aria-label="待处理分类">
           {(
             [
               {
                 key: 'all',
-                label: '全部待分诊',
+                label: '全部待处理',
                 count: counts.all,
                 tone: 'neutral',
                 icon: <SafetyCertificateOutlined />,
               },
               {
                 key: 'redline',
-                label: '红线待拍板',
+                label: '安全红线待批',
                 count: counts.redline,
                 tone: 'danger',
                 icon: <FireOutlined />,
               },
               {
                 key: 'human',
-                label: '人工澄清 / 裁决',
+                label: '待人工确认',
                 count: counts.human,
                 tone: 'warning',
                 icon: <ExclamationCircleOutlined />,
               },
               {
                 key: 'anomaly',
-                label: '网关待核 / 卡死',
+                label: '同步异常 / 卡住',
                 count: counts.anomaly,
                 tone: 'danger',
                 icon: <ClockCircleOutlined />,
               },
               {
                 key: 'failed',
-                label: 'CI / 执行失败',
+                label: 'CI 或执行失败',
                 count: counts.failed,
                 tone: 'danger',
                 icon: <AlertOutlined />,
@@ -304,101 +330,186 @@ export function TriageInboxView({
             ] as const
           ).map((card) => {
             const active = lane === card.key
+            const valColor =
+              card.count === 0
+                ? 'var(--keel-ink-3)'
+                : card.tone === 'danger'
+                  ? 'var(--keel-red)'
+                  : card.tone === 'warning'
+                    ? 'var(--keel-amber)'
+                    : 'var(--keel-ink)'
             return (
-              <button
-                key={card.key}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                data-testid={`triage-lane-${card.key}`}
-                className={`keel-triage-lane-card keel-pressable${active ? ' active' : ''}${
-                  card.count > 0 ? ' has-items' : ''
-                } ${card.tone}`}
-                onClick={() => setLane(card.key)}
-              >
-                <div className="keel-triage-lane-top">
-                  <span className="keel-triage-lane-icon">{card.icon}</span>
-                  <span className="keel-triage-lane-label">{card.label}</span>
-                </div>
-                <div className="keel-triage-lane-val tabular">{card.count}</div>
-              </button>
+              <Col key={card.key} flex="1 1 170px">
+                <Card
+                  size="small"
+                  hoverable
+                  role="tab"
+                  tabIndex={0}
+                  aria-selected={active}
+                  data-testid={`triage-lane-${card.key}`}
+                  className={`keel-triage-lane-card ${card.tone}${active ? ' active' : ''}${
+                    card.count > 0 ? ' has-items' : ''
+                  }`}
+                  onClick={() => setLane(card.key)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      setLane(card.key)
+                    }
+                  }}
+                >
+                  <Statistic
+                    title={
+                      <Space size={5} style={{ fontSize: 11.5 }}>
+                        <span>{card.icon}</span>
+                        <span>{card.label}</span>
+                      </Space>
+                    }
+                    value={card.count}
+                    styles={{
+                      content: {
+                        fontSize: 18,
+                        fontWeight: 700,
+                        lineHeight: 1.2,
+                        color: valColor,
+                        fontVariantNumeric: 'tabular-nums',
+                      },
+                    }}
+                  />
+                </Card>
+              </Col>
             )
           })}
-        </div>
+        </Row>
 
-        <div className="keel-card" style={{ padding: 0, overflow: 'hidden' }}>
+        <Card
+          size="small"
+          styles={{ body: { padding: visibleEntries.length > 0 ? 0 : '20px 16px' } }}
+        >
           {visibleEntries.length === 0 ? (
-            <div className="keel-triage-empty">
-              {lane === 'all' && hasInfraAlert ? (
-                <>
+            <Empty
+              image={
+                lane === 'all' && hasInfraAlert ? (
                   <ExclamationCircleOutlined
-                    style={{ fontSize: 34, color: 'var(--keel-amber)' }}
+                    style={{ fontSize: 32, color: 'var(--keel-amber)' }}
                     aria-hidden="true"
                   />
-                  <div className="keel-triage-empty-title">当前无待拍板或异常工作项</div>
-                  <div className="keel-triage-empty-desc">
-                    工单队列已清空，但上方存在宿主或守护进程阻断项，建议先前往总览完成排查。
-                  </div>
-                </>
-              ) : (
-                <>
+                ) : (
                   <CheckCircleOutlined
-                    style={{ fontSize: 34, color: 'var(--keel-emerald)' }}
+                    style={{ fontSize: 32, color: 'var(--keel-emerald)' }}
                     aria-hidden="true"
                   />
-                  <div className="keel-triage-empty-title">
-                    {lane === 'all' ? '全量流水线无人值守正常推进中' : '该分类下暂无待处理工作项'}
+                )
+              }
+              styles={{ image: { height: 36, marginBottom: 8 } }}
+              description={
+                lane === 'all' && hasInfraAlert ? (
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--keel-ink)' }}>
+                      当前无待拍板或异常工作项
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)', marginTop: 3 }}>
+                      任务队列已清空，但上方存在运行环境或后台服务异常，建议先前往总览排查。
+                    </div>
                   </div>
-                  <div className="keel-triage-empty-desc">
-                    {lane === 'all'
-                      ? '当前零红线、零待拍板、零异常阻断，系统将持续自动推进。'
-                      : '可切换其他分诊泳道查看或返回工作台。'}
+                ) : (
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--keel-ink)' }}>
+                      {lane === 'all' ? '所有任务都在自动正常推进' : '该分类下暂无待处理任务'}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)', marginTop: 3 }}>
+                      {lane === 'all'
+                        ? '暂无需要你拍板或处理的异常，系统会自动完成剩余工作。'
+                        : '可切换其他分类查看，或返回工作台。'}
+                    </div>
                   </div>
-                </>
-              )}
-            </div>
+                )
+              }
+            />
           ) : (
-            <div className="keel-triage-list">
-              {visibleEntries.map(
-                ({ item, lane: itemLane, badgeLabel, badgeColor, reasonText }) => {
-                  const ticketTaskId = item.ticket_task_id
-                  const relTime = fmtCompactRelative(item.updated_at)
-                  return (
-                    <div
-                      key={item.id}
-                      className={`keel-triage-row lane-${itemLane}`}
-                      data-testid={`triage-row-${item.shortRef}`}
+            <Table<TriageEntry>
+              size="small"
+              pagination={{
+                pageSize: 25,
+                hideOnSinglePage: true,
+                showSizeChanger: false,
+              }}
+              scroll={{ x: 'max-content' }}
+              rowKey={(record) => record.item.id}
+              dataSource={visibleEntries}
+              onRow={(record) =>
+                ({
+                  'data-testid': `triage-row-${record.item.shortRef}`,
+                }) as React.HTMLAttributes<HTMLTableRowElement>
+              }
+              columns={[
+                {
+                  title: '分类',
+                  key: 'lane',
+                  width: 116,
+                  render: (_v, r) => (
+                    <Tag
+                      color={r.badgeColor}
+                      className="keel-compact-tag"
+                      style={{ fontWeight: 600 }}
                     >
-                      <div className="keel-triage-row-main">
-                        <div className="keel-triage-row-head">
-                          <Tag color={badgeColor} style={{ margin: 0, fontWeight: 600 }}>
-                            {badgeLabel}
-                          </Tag>
-                          <span className="keel-triage-repo">{shortRepoTitle(item.repo)}</span>
-                          <strong className="keel-issue-ref">{item.shortRef}</strong>
-                          <span className="keel-triage-title">{item.title}</span>
-                          {item.pr_number != null && (
-                            <span className="keel-inline-chip pr tabular">
-                              <BranchesOutlined /> PR #{item.pr_number}
-                            </span>
-                          )}
-                          {relTime ? (
-                            <span className="keel-triage-time tabular">{relTime}</span>
-                          ) : null}
-                        </div>
-                        <div className="keel-triage-reason">{reasonText}</div>
-                      </div>
-
-                      <Space size={8} wrap className="keel-triage-actions">
-                        {item.pr_url ? (
-                          <a
-                            href={item.pr_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="keel-btn-ghost-link"
+                      {r.badgeLabel}
+                    </Tag>
+                  ),
+                },
+                {
+                  title: '仓库 / 工作项与阻断原因',
+                  key: 'workitem',
+                  render: (_v, r) => (
+                    <div
+                      style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 260 }}
+                    >
+                      <Space size={5} wrap>
+                        <Tag className="keel-compact-tag">{shortRepoTitle(r.item.repo)}</Tag>
+                        <strong className="mono" style={{ fontSize: 12 }}>
+                          {r.item.shortRef}
+                        </strong>
+                        <span style={{ fontWeight: 500, color: 'var(--keel-ink)' }}>
+                          {r.item.title}
+                        </span>
+                        {r.item.pr_number != null && (
+                          <Tag
+                            color="blue"
+                            icon={<BranchesOutlined />}
+                            className="keel-compact-tag tabular"
                           >
+                            PR #{r.item.pr_number}
+                          </Tag>
+                        )}
+                      </Space>
+                      <div style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>{r.reasonText}</div>
+                    </div>
+                  ),
+                },
+                {
+                  title: '更新',
+                  key: 'updated',
+                  width: 72,
+                  render: (_v, r) => (
+                    <span className="tabular" style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                      {fmtCompactRelative(r.item.updated_at) || '—'}
+                    </span>
+                  ),
+                },
+                {
+                  title: '操作',
+                  key: 'actions',
+                  width: 240,
+                  align: 'right',
+                  render: (_v, r) => {
+                    const { item, lane: itemLane } = r
+                    const ticketTaskId = item.ticket_task_id
+                    return (
+                      <Space size={5} wrap style={{ justifyContent: 'flex-end' }}>
+                        {item.pr_url ? (
+                          <Button size="small" href={item.pr_url} target="_blank" rel="noreferrer">
                             查看 PR
-                          </a>
+                          </Button>
                         ) : null}
                         {ticketTaskId && recordHasUncertainGateway(item) ? (
                           <Button
@@ -429,7 +540,7 @@ export function TriageInboxView({
                               )
                             }
                           >
-                            重检 CI
+                            重新检查 CI
                           </Button>
                         ) : null}
                         <Button
@@ -443,18 +554,18 @@ export function TriageInboxView({
                           {itemLane === 'redline'
                             ? '审阅红线并拍板'
                             : itemLane === 'human'
-                              ? '立即裁决'
-                              : '进入工作台排查'}
+                              ? '立即处理'
+                              : '打开排查'}
                           <RightOutlined style={{ fontSize: 10 }} />
                         </Button>
                       </Space>
-                    </div>
-                  )
+                    )
+                  },
                 },
-              )}
-            </div>
+              ]}
+            />
           )}
-        </div>
+        </Card>
       </div>
     </main>
   )

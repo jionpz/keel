@@ -180,23 +180,23 @@ const RUN_ERROR_LABELS: Readonly<Record<string, string>> = {
   RUN_TIMEOUT: '执行超时',
   RUN_FAILED: '执行失败',
   STAGE_TIMEOUT: '阶段超时',
-  HARNESS_UNAVAILABLE: '执行器（Harness）不可用',
-  LEASE_EXPIRED: '执行租约超时（等待自动恢复）',
-  'owner lease expired': '执行租约超时（等待自动恢复）',
+  HARNESS_UNAVAILABLE: 'AI 编程工具暂不可用',
+  LEASE_EXPIRED: '任务执行中断（等待自动恢复）',
+  'owner lease expired': '任务执行中断（等待自动恢复）',
   TEST_FAILED: '验证测试未通过',
-  STAGE_GATE_FAILED: '阶段门禁未通过',
-  STALE_EVIDENCE: '评审或检查证据已过期',
-  WORKSPACE_ERROR: '工作树状态异常',
-  REDLINE_DOWNGRADE: '触发自动合并红线（待人工拍板）',
-  ELEVATED_DOWNGRADE: '触发高危路径加审门禁（待人工拍板）',
-  COMMIT_POLICY_DOWNGRADE: '合并提交规范校验未通过（待人工拍板）',
-  PR_REVIEW_REWORK_LIMIT: '外部评审返工轮次已达上限（待人工拍板）',
+  STAGE_GATE_FAILED: '阶段检查未通过',
+  STALE_EVIDENCE: '代码已更新，旧的评审或检查结果已失效',
+  WORKSPACE_ERROR: '本地代码目录状态异常',
+  REDLINE_DOWNGRADE: '命中安全红线（待人工拍板）',
+  ELEVATED_DOWNGRADE: '命中高危文件加审要求（待人工拍板）',
+  COMMIT_POLICY_DOWNGRADE: '提交规范检查未通过（待人工拍板）',
+  PR_REVIEW_REWORK_LIMIT: '外部评审返工已达上限（待人工拍板）',
   CHECK_RED: '必需 CI 检查未通过',
   CHECK_TIMEOUT: '等待远端 CI 检查超时',
   CHECK_NOT_TRIGGERED: '远端 CI 检查尚未触发',
   MERGE_CONFLICT: 'PR 存在合并冲突',
   PR_CLOSED_UNMERGED: '远端 PR 已关闭且未合并',
-  PR_MERGED_EVIDENCE_MISSING: '远端 PR 已合并（缺本地 CI 证据）',
+  PR_MERGED_EVIDENCE_MISSING: '远端 PR 已合并（缺本地 CI 记录）',
   BUDGET_EXHAUSTED: '已达最大尝试次数上限',
 }
 
@@ -411,7 +411,7 @@ export function humanizeStatusPrefix(text: string): string {
   const match = /^([A-Z][A-Z0-9_]*|S-[A-Z_]+):\s*([\s\S]+)$/.exec(trimmed)
   if (!match?.[1] || !match[2]) {
     if (/^owner lease expired\b/i.test(trimmed)) {
-      return trimmed.replace(/^owner lease expired[:\s]*/i, '执行租约超时（等待自动恢复）')
+      return trimmed.replace(/^owner lease expired[:\s]*/i, '任务执行中断（等待自动恢复）')
     }
     return text
   }
@@ -1153,7 +1153,7 @@ export function describeTimelineEvent(
     if (files.length > 0) facts.push({ label: '保留改动', value: `${files.length} 个文件` })
     if (textOf(payload.worktreeState)) {
       facts.push({
-        label: '工作树',
+        label: '本地代码区',
         value: payload.worktreeState === 'dirty' ? '有未提交改动' : String(payload.worktreeState),
       })
     }

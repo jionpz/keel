@@ -15,7 +15,18 @@ import {
   SunOutlined,
 } from '@ant-design/icons'
 import type { MenuProps } from 'antd'
-import { Badge, Button, Dropdown, Popover, Space, Tag, Tooltip } from 'antd'
+import {
+  Alert,
+  Badge,
+  Button,
+  Divider,
+  Dropdown,
+  Popover,
+  Segmented,
+  Space,
+  Tag,
+  Tooltip,
+} from 'antd'
 import type {
   DoctorReportResponse,
   ProjectGroup,
@@ -24,6 +35,7 @@ import type {
   WorkItem,
 } from '../types.js'
 import { shortRepoTitle } from '../utils/format.js'
+import { workerComponentLabel, workerHealthStatusLabel } from '../utils/statusText.js'
 import { isMacPlatform } from '../utils/uiHelpers.js'
 import { recordHasUncertainGateway, recordIsRedline } from '../utils/workItems.js'
 import { harnessDisplayName } from './HarnessStatusPanel.js'
@@ -106,19 +118,19 @@ export function TopBar({
       {
         key: 'workspace',
         icon: <CheckCircleOutlined />,
-        label: 'Issue 工作台',
+        label: '任务工作台',
         onClick: () => onChangeViewMode('workspace'),
       },
       {
         key: 'triage',
         icon: <FireOutlined />,
-        label: '红线与异常拍板中心',
+        label: '待拍板与异常处理',
         onClick: () => onChangeViewMode('triage'),
       },
       {
         key: 'overview',
         icon: <AppstoreOutlined />,
-        label: '项目总览与统计',
+        label: '运行总览',
         onClick: () => onChangeViewMode('overview'),
       },
       {
@@ -169,16 +181,16 @@ export function TopBar({
   const itemTitle = activeItem?.title ?? ''
   const itemDisplay = activeItem ? `${itemRef} · ${itemTitle}` : itemRef
 
-  const dotClass =
+  const syncBadgeStatus =
     syncStatus === 'error'
-      ? 'err'
+      ? 'error'
       : syncStatus === 'partial'
-        ? 'warn'
+        ? 'warning'
         : !autoRefresh
-          ? 'paused'
+          ? 'default'
           : syncStatus === 'loading'
-            ? 'syncing'
-            : 'ok'
+            ? 'processing'
+            : 'success'
 
   const syncLabel =
     syncStatus === 'loading'
@@ -194,62 +206,63 @@ export function TopBar({
   return (
     <header className="keel-topbar">
       <div className="keel-topbar-left">
-        <button
-          type="button"
-          className="keel-brand keel-pressable-compact"
+        <Button
+          type="text"
+          size="small"
+          className="keel-brand"
           onClick={() => onChangeViewMode('workspace')}
           title="返回 Keel 工作台"
         >
           <svg
-            width="16"
-            height="18"
+            width="14"
+            height="16"
             viewBox="0 0 14 18"
             fill="none"
             stroke="var(--keel-emerald)"
-            strokeWidth="1.8"
+            strokeWidth="1.9"
             aria-hidden="true"
           >
             <path d="M2 2V11L5.2 15.8h3.6L12 11V6" strokeLinejoin="miter" />
           </svg>
           <span>Keel</span>
-        </button>
+        </Button>
 
-        <span className="keel-divider-v" />
+        <Divider orientation="vertical" style={{ margin: '0 2px', height: 14 }} />
 
-        <nav className="keel-nav-pills" aria-label="主视图">
-          {VIEW_TABS.map((tab) => {
-            const active = viewMode === tab.key
-            return (
-              <button
-                key={tab.key}
-                type="button"
-                aria-current={active ? 'page' : undefined}
-                className={`keel-nav-pill-btn keel-pressable-compact${active ? ' active' : ''}`}
-                onClick={() => onChangeViewMode(tab.key)}
-              >
+        <Segmented
+          size="small"
+          className="keel-nav-segmented"
+          aria-label="主视图"
+          value={viewMode}
+          onChange={(val) => onChangeViewMode(val as ViewMode)}
+          options={VIEW_TABS.map((tab) => ({
+            value: tab.key,
+            label: (
+              <span className="keel-nav-tab-label">
                 <span>{tab.label}</span>
                 {tab.key === 'triage' && triageBadgeCount > 0 ? (
-                  <span
-                    className={`keel-nav-needs-badge${redlineCount > 0 ? ' danger' : ''}`}
+                  <Badge
+                    count={triageBadgeCount}
+                    size="small"
+                    color={redlineCount > 0 ? '#dc2626' : '#d97706'}
                     title={
                       redlineCount > 0
                         ? `${redlineCount} 项红线待拍板 / 共 ${triageBadgeCount} 项待分诊`
                         : `${triageBadgeCount} 项待分诊`
                     }
-                  >
-                    {triageBadgeCount}
-                  </span>
+                  />
                 ) : null}
-              </button>
-            )
-          })}
-        </nav>
+              </span>
+            ),
+          }))}
+        />
 
         <nav className="keel-breadcrumb" aria-label="导航路径">
           <Dropdown menu={viewMenu} trigger={['click']}>
-            <button
-              type="button"
-              className="keel-crumb-btn keel-crumb-view-mobile keel-pressable-compact"
+            <Button
+              type="text"
+              size="small"
+              className="keel-crumb-btn keel-crumb-view-mobile"
               data-testid="nav-view-switch"
             >
               <span>
@@ -261,76 +274,77 @@ export function TopBar({
                       ? '拍板中心'
                       : '项目'}
               </span>
-              <DownOutlined style={{ fontSize: 10 }} />
-            </button>
+              <DownOutlined style={{ fontSize: 9 }} />
+            </Button>
           </Dropdown>
 
           {viewMode === 'workspace' && (
             <>
               <span className="keel-crumb-sep keel-crumb-view-mobile">/</span>
               <Dropdown menu={projectMenu} trigger={['click']} disabled={projects.length === 0}>
-                <button
-                  type="button"
-                  className="keel-crumb-btn keel-pressable-compact"
-                  title={projectFullName}
-                >
+                <Button type="text" size="small" className="keel-crumb-btn" title={projectFullName}>
                   <span className="keel-crumb-ref">{projectDisplay}</span>
-                  <DownOutlined style={{ fontSize: 10 }} />
-                </button>
+                  <DownOutlined style={{ fontSize: 9 }} />
+                </Button>
               </Dropdown>
 
               <span className="keel-crumb-sep">/</span>
               <Dropdown menu={itemMenu} trigger={['click']} disabled={projectItems.length === 0}>
-                <button
-                  type="button"
-                  className="keel-crumb-btn active keel-crumb-item keel-pressable-compact"
+                <Button
+                  type="text"
+                  size="small"
+                  className="keel-crumb-btn keel-crumb-item"
                   title={itemDisplay}
                 >
                   <span className="keel-crumb-ref">{itemRef}</span>
-                  {itemTitle ? <span className="keel-crumb-title"> · {itemTitle}</span> : null}
-                  <DownOutlined style={{ fontSize: 10 }} />
-                </button>
+                  {itemTitle ? <span className="keel-crumb-title">· {itemTitle}</span> : null}
+                  <DownOutlined style={{ fontSize: 9, flexShrink: 0 }} />
+                </Button>
               </Dropdown>
             </>
           )}
         </nav>
       </div>
 
-      <button
-        type="button"
-        className="keel-search-trigger keel-pressable"
+      <Button
+        size="small"
+        className="keel-search-trigger"
         onClick={onOpenSearch}
         data-testid="global-search-trigger"
         aria-label={`搜索任务、项目、分支或提交 (${shortcutLabel})`}
       >
-        <SearchOutlined />
-        <span className="keel-search-text">搜索任务、项目、分支…</span>
+        <span className="keel-search-trigger-left">
+          <SearchOutlined style={{ fontSize: 12 }} />
+          <span className="keel-search-text">搜索任务、项目、分支…</span>
+        </span>
         <kbd className="keel-kbd">{shortcutLabel}</kbd>
-      </button>
+      </Button>
 
       <div className="keel-topbar-right">
         {totalNeedsYou > 0 && onJumpNextNeedsHuman && (
           <Tooltip title="点击跳转到下一项待你处理的工作项（快捷键 N）">
-            <button
-              type="button"
-              className={`keel-needs-jump-btn keel-pressable-compact${redlineCount > 0 ? ' redline' : ''}`}
+            <Button
+              size="small"
+              color={redlineCount > 0 ? 'danger' : 'orange'}
+              variant="filled"
               onClick={onJumpNextNeedsHuman}
               data-testid="jump-needs-human"
             >
-              <span className="keel-needs-jump-dot" aria-hidden="true" />
-              <span>
+              <Badge status={redlineCount > 0 ? 'error' : 'warning'} />
+              <span className="tabular">
                 {redlineCount > 0 ? `红线待批 · ${redlineCount}` : `待你处理 · ${totalNeedsYou}`}
               </span>
-            </button>
+            </Button>
           </Tooltip>
         )}
+
         {doctor !== null && Array.isArray(doctor.harnesses) && (
           <Popover
             trigger="click"
             placement="bottomRight"
             title={
               <Space style={{ width: '100%', justifyContent: 'space-between' }}>
-                <span>宿主 Harness 与守护进程</span>
+                <span>AI 编程工具与后台服务</span>
                 {onRefreshDoctor ? (
                   <Button
                     type="link"
@@ -345,13 +359,13 @@ export function TopBar({
               </Space>
             }
             content={
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 280 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 270 }}>
                 {doctor.blockers.length > 0 && (
-                  <div className="keel-popover-blocker">
-                    {doctor.blockers.map((b) => (
-                      <div key={b}>阻断：{b}</div>
-                    ))}
-                  </div>
+                  <Alert
+                    type="error"
+                    showIcon
+                    title={doctor.blockers.map((b) => `阻塞问题：${b}`).join('；')}
+                  />
                 )}
                 {doctor.harnesses.map((h) => (
                   <div
@@ -361,15 +375,20 @@ export function TopBar({
                       alignItems: 'center',
                       justifyContent: 'space-between',
                       gap: 10,
-                      fontSize: 12,
+                      fontSize: 11.5,
                     }}
                   >
                     <Space size={4}>
                       <span>{harnessDisplayName(h.id)}</span>
-                      {h.id === doctor.selected_harness && <Tag color="green">默认</Tag>}
+                      {h.id === doctor.selected_harness && (
+                        <Tag color="green" className="keel-compact-tag">
+                          默认
+                        </Tag>
+                      )}
                     </Space>
                     <Space size={4}>
                       <Tag
+                        className="keel-compact-tag"
                         color={
                           h.available
                             ? 'success'
@@ -381,6 +400,7 @@ export function TopBar({
                         {h.available ? (h.version ?? '可用') : '缺失'}
                       </Tag>
                       <Tag
+                        className="keel-compact-tag"
                         color={
                           h.credentials.status === 'ready'
                             ? 'success'
@@ -390,31 +410,39 @@ export function TopBar({
                         }
                       >
                         {h.credentials.status === 'ready'
-                          ? '凭据就绪'
+                          ? '账号就绪'
                           : h.credentials.status === 'missing'
-                            ? '凭据缺失'
-                            : '未验证'}
+                            ? '缺少密钥'
+                            : '待验证'}
                       </Tag>
                     </Space>
                   </div>
                 ))}
                 {serviceHealth.length > 0 && (
                   <div className="keel-popover-workers">
-                    <div className="keel-popover-workers-title">守护循环（worker_health）</div>
+                    <div className="keel-popover-workers-title">后台服务状态</div>
                     {serviceHealth.map((w) => {
                       const bad = w.status === 'DEGRADED' || w.status === 'STOPPED' || w.stale
                       const healthy = !bad && (w.status === 'OK' || w.status === 'RUNNING')
+                      const compLabel = workerComponentLabel(w.name)
                       return (
                         <div key={w.name} className="keel-popover-worker-row">
-                          <span className="mono">{w.name}</span>
-                          <Tag color={bad ? 'error' : healthy ? 'success' : 'default'}>
-                            {w.stale
-                              ? '心跳超时'
-                              : w.status === 'OK'
-                                ? '正常'
-                                : w.status === 'RUNNING'
-                                  ? '运行中'
-                                  : w.status}
+                          <span>
+                            <span>{compLabel}</span>
+                            {compLabel !== w.name ? (
+                              <span
+                                className="mono"
+                                style={{ marginLeft: 5, fontSize: 10, color: 'var(--keel-ink-3)' }}
+                              >
+                                {w.name}
+                              </span>
+                            ) : null}
+                          </span>
+                          <Tag
+                            className="keel-compact-tag"
+                            color={bad ? 'error' : healthy ? 'success' : 'default'}
+                          >
+                            {workerHealthStatusLabel(w.status, w.stale)}
                           </Tag>
                         </div>
                       )
@@ -424,71 +452,61 @@ export function TopBar({
               </div>
             }
           >
-            <button
-              type="button"
-              className={`keel-crumb-btn keel-harness-pill keel-pressable-compact${infraHasAlert ? ' keel-harness-pill-alert' : ''}`}
+            <Button
+              size="small"
+              color={infraHasAlert ? 'danger' : 'default'}
+              variant={infraHasAlert ? 'filled' : 'outlined'}
               data-testid="topbar-harness-pill"
               title={
                 harnessHasBlocker
-                  ? '宿主默认 Harness 存在阻断项，点击查看详情'
+                  ? '默认 AI 编程工具存在环境问题，点击查看详情'
                   : unhealthyDaemons.length > 0
-                    ? `${unhealthyDaemons.length} 个后台守护进程异常或心跳超时，点击查看详情`
-                    : '查看检测到的宿主 Harness 与守护进程状态'
+                    ? `${unhealthyDaemons.length} 个后台服务异常或心跳超时，点击查看详情`
+                    : '查看本机 AI 编程工具与后台服务状态'
               }
             >
               {infraHasAlert ? (
-                <ExclamationCircleFilled
-                  style={{ color: 'var(--keel-red)', fontSize: 12 }}
-                  aria-hidden="true"
-                />
+                <ExclamationCircleFilled style={{ fontSize: 11 }} aria-hidden="true" />
               ) : (
-                <span className="keel-status-dot done" aria-hidden="true" />
+                <Badge status="success" />
               )}
-              <span>
+              <span className="tabular">
                 {harnessHasBlocker
-                  ? `Harness 异常 · ${doctor.harnesses.filter((h) => h.available).length}/${doctor.harnesses.length}`
+                  ? `工具异常 · ${doctor.harnesses.filter((h) => h.available).length}/${doctor.harnesses.length}`
                   : unhealthyDaemons.length > 0
-                    ? `守护异常 · ${unhealthyDaemons.length}`
-                    : `Harness ${doctor.harnesses.filter((h) => h.available).length}/${doctor.harnesses.length}`}
+                    ? `后台异常 · ${unhealthyDaemons.length}`
+                    : `AI 工具 ${doctor.harnesses.filter((h) => h.available).length}/${doctor.harnesses.length}`}
               </span>
-            </button>
+            </Button>
           </Popover>
         )}
-        <div className="keel-sync-pill" data-status={syncStatus}>
+
+        <Space.Compact size="small" data-status={syncStatus}>
           <Tooltip title={`${syncText}（点击立即刷新）`}>
-            <button
-              type="button"
-              className="keel-sync-refresh keel-pressable-compact"
-              onClick={onManualRefresh}
-              aria-label="刷新"
-            >
-              <span className={`keel-sync-dot ${dotClass}`} />
+            <Button size="small" onClick={onManualRefresh} aria-label="刷新">
+              <Badge status={syncBadgeStatus} />
               <span className="keel-sync-label">{syncLabel}</span>
               <ReloadOutlined
                 spin={syncStatus === 'loading'}
                 style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}
               />
-            </button>
+            </Button>
           </Tooltip>
-          <span className="keel-sync-sep" aria-hidden="true" />
           <Tooltip title={autoRefresh ? '暂停 5 秒自动同步' : '恢复 5 秒自动同步'}>
-            <button
-              type="button"
-              className="keel-sync-toggle keel-pressable-compact"
+            <Button
+              size="small"
+              icon={autoRefresh ? <PauseOutlined /> : <CaretRightOutlined />}
               onClick={() => onToggleAutoRefresh(!autoRefresh)}
               aria-label="自动刷新"
               aria-pressed={autoRefresh}
-            >
-              {autoRefresh ? <PauseOutlined /> : <CaretRightOutlined />}
-            </button>
+            />
           </Tooltip>
-        </div>
+        </Space.Compact>
 
         <Tooltip title={isDark ? '切换浅色外观' : '切换深色外观'}>
           <Button
             type="text"
             size="small"
-            className="keel-pressable-compact"
             icon={
               <span key={isDark ? 'sun' : 'moon'} className="keel-icon-swap">
                 {isDark ? <SunOutlined /> : <MoonOutlined />}
@@ -499,13 +517,12 @@ export function TopBar({
           />
         </Tooltip>
 
-        <span className="keel-divider-v" />
+        <Divider orientation="vertical" style={{ margin: '0 1px', height: 14 }} />
 
         <Tooltip title="退出控制台登录">
           <Button
             type="text"
             size="small"
-            className="keel-pressable-compact keel-logout-btn"
             icon={<LogoutOutlined />}
             onClick={onLogout}
             data-testid="logout-btn"
