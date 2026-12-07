@@ -15,6 +15,7 @@ import type { PoolClient } from 'pg'
 import { asRole } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import type { AutonomyPreset } from '../../shared/redline-policy.js'
+import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import {
   type AuditActionIntentRow,
   type AuditCheckObservationRow,
@@ -62,7 +63,7 @@ export const MIN_PRODUCTION_COHORT_TASKS = 300
 export const TARGET_UNATTENDED_DELIVERY_RATE = 0.99
 export const MAX_HUMAN_INTERVENTIONS_PER_100 = 1
 export const AUTONOMY_EVALUATION_PROTOCOL_VERSION = 'keel-autonomy-eval-v2'
-export const DEFAULT_RUNTIME_VERSION = '0.8.0'
+export const DEFAULT_RUNTIME_VERSION = readRuntimeVersion()
 export const DEFAULT_DELIVERY_SLO_MS = 24 * 60 * 60 * 1000
 
 export type QueryRunner = (

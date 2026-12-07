@@ -7,7 +7,7 @@
 
 import { readFileSync } from 'node:fs'
 
-const FALLBACK_RUNTIME_VERSION = '0.8.0'
+const FALLBACK_RUNTIME_VERSION = '0.9.0'
 
 let cachedVersion: string | null = null
 
