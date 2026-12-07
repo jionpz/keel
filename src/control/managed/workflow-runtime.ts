@@ -718,6 +718,18 @@ export async function tickManagedWorkflow(
       ...extra,
     })
   }
+  const releaseClaimOnConflict = async <T>(res: Result<T>): Promise<Result<T>> => {
+    if (!res.ok && res.error.kind === 'CONFLICT') {
+      const fallbackStatus: ManagedWorkflowStatus =
+        claim.workflow.current_graph_version === 0 ? 'ROUTING' : 'READY'
+      await withManagedWorkflowClaim(claim, async (c) => {
+        await unlockWorkflow(c, claim.workflow.id, fallbackStatus, claim.workflow.last_error, {
+          decrementAttempt: claim.attempt > claim.workflow.attempts,
+        })
+      }).catch(() => undefined)
+    }
+    return res
+  }
   const loaded = await asRole('keel_control', (c) =>
     readRoutePackage(c, claim.workflow.package_digest),
   )
@@ -810,7 +822,7 @@ export async function tickManagedWorkflow(
         validated.value.plan,
         validated.value.digest,
       )
-      if (!committed.ok) return committed
+      if (!committed.ok) return releaseClaimOnConflict(committed)
       return ok({
         workflowId: claim.workflow.id,
         status: 'READY',
@@ -826,7 +838,7 @@ export async function tickManagedWorkflow(
     claim.workflow.current_graph_version,
   )) {
     const synced = await syncNodeFromTicket(claim, node.id)
-    if (!synced.ok && synced.error.kind === 'CONFLICT') return synced
+    if (!synced.ok && synced.error.kind === 'CONFLICT') return releaseClaimOnConflict(synced)
     if (!synced.ok) return finish('PAUSED', 'protocol_error', formatWorkflowError(synced.error))
   }
   if (!inlineTicket) {
@@ -836,7 +848,7 @@ export async function tickManagedWorkflow(
     )
     if (syncedNodes.some((node) => node.status === 'PR_READY')) {
       const archived = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
-      if (!archived.ok) return archived
+      if (!archived.ok) return releaseClaimOnConflict(archived)
     }
     const materializedKeys: string[] = []
     while (true) {
@@ -848,7 +860,7 @@ export async function tickManagedWorkflow(
       materializedKeys.push(materialized.value.nodeKey)
     }
     const summary = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
-    if (!summary.ok) return summary
+    if (!summary.ok) return releaseClaimOnConflict(summary)
     const firstKey = materializedKeys[0]
     return finish(
       summary.value.status,
@@ -877,11 +889,11 @@ export async function tickManagedWorkflow(
       managedExecutionLeaseSeconds(worker.maxRunMs),
       () => tickManagedTicket(worker, ticketId),
     )
-    if (!guarded.ok) return guarded
+    if (!guarded.ok) return releaseClaimOnConflict(guarded)
     const ticked = guarded.value
     if (!ticked.ok) return finish('PAUSED', 'ticketed', formatWorkflowError(ticked.error))
     const summary = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
-    if (!summary.ok) return summary
+    if (!summary.ok) return releaseClaimOnConflict(summary)
     return finish(summary.value.status, 'ticketed', summary.value.lastError, {
       nodeKey: ready.node_key,
       ...(ticked.value === null ? {} : { ticketStatus: ticked.value.status }),
@@ -889,7 +901,7 @@ export async function tickManagedWorkflow(
   }
 
   const summary = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
-  if (!summary.ok) return summary
+  if (!summary.ok) return releaseClaimOnConflict(summary)
   return finish(summary.value.status, 'waiting', summary.value.lastError)
 }
 
