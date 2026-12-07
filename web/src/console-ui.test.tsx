@@ -1271,4 +1271,115 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     fireEvent.click(must(dagBox.querySelectorAll('g.keel-dag-node')[1]))
     expect(onOpenDagTicket).toHaveBeenCalledWith('task-dag-2')
   })
+
+  it('TopBar 区分守护异常提示、拍板中心空态与基础设施告警一致、命令面板按工作流过滤历史标题', () => {
+    const wfCancelled = makeWorkflowRecord({
+      id: 'wf-old',
+      status: 'CANCELLED',
+      request: '历史父级批次标题',
+      external_issue: null,
+      tickets: [
+        {
+          id: 'n-old',
+          node_key: 'k1',
+          ticket_task_id: 't-old',
+          ticket_id: 'keel-135',
+          ticket_title: 'PR 标题按仓库规范生成',
+          external_issue: 'jionpz/keel#135',
+          ticket_status: 'CANCELLED',
+          updated_at: '2026-11-17T01:00:00Z',
+        },
+      ],
+    })
+    const wfDone = makeWorkflowRecord({
+      id: 'wf-new',
+      status: 'DONE',
+      request: '用户确认批次标题，继续#134→#135',
+      external_issue: null,
+      tickets: [
+        {
+          id: 'n-new',
+          node_key: 'k1',
+          ticket_task_id: 't-new',
+          ticket_id: 'keel-135',
+          ticket_title: 'PR 标题按仓库规范生成',
+          external_issue: 'jionpz/keel#135',
+          ticket_status: 'DONE',
+          updated_at: NOW_ISO,
+        },
+      ],
+    })
+    const allWorkflows = [wfDone, wfCancelled]
+    const allItems = projectWorkItems(
+      allWorkflows as unknown as readonly ServerWorkflowRecord[],
+    ) as unknown as WorkItem[]
+    const projs = groupByRepo(
+      allItems,
+      [{ id: 'r1', repo: REPO_URL, provider: 'github', default_branch: 'main' }],
+      allWorkflows,
+      null,
+    )
+
+    render(
+      <TopBar
+        viewMode="workspace"
+        onChangeViewMode={vi.fn()}
+        projects={projs}
+        activeProject={must(projs[0])}
+        onSelectProject={vi.fn()}
+        activeItem={must(allItems[0])}
+        projectItems={allItems}
+        allItems={allItems}
+        serviceHealth={[{ name: 'patrol', status: 'RUNNING', stale: true }]}
+        onSelectItem={vi.fn()}
+        onOpenSearch={vi.fn()}
+        syncStatus="ok"
+        syncText="已同步"
+        autoRefresh={true}
+        onToggleAutoRefresh={vi.fn()}
+        onManualRefresh={vi.fn()}
+        isDark={false}
+        onToggleTheme={vi.fn()}
+        onLogout={vi.fn()}
+        doctor={makeDoctorReport(true)}
+      />,
+    )
+    expect(screen.getByTestId('topbar-harness-pill').textContent).toContain('守护异常 · 1')
+    cleanup()
+
+    render(
+      <TriageInboxView
+        items={[]}
+        meta={null}
+        doctor={makeDoctorReport(true)}
+        serviceHealth={[{ name: 'patrol', status: 'RUNNING', stale: true }]}
+        onSelectItem={vi.fn()}
+        onOpenOverview={vi.fn()}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('当前无待拍板或异常工作项')).toBeTruthy()
+    expect(screen.queryByText(/零异常阻断/)).toBeNull()
+    cleanup()
+
+    render(
+      <CommandPalette
+        open={true}
+        onClose={vi.fn()}
+        items={allItems}
+        projects={projs}
+        workflows={allWorkflows}
+        meta={null}
+        isDark={false}
+        onSelectItem={vi.fn()}
+        onSelectProject={vi.fn()}
+        onSelectWorkflow={vi.fn()}
+        onChangeViewMode={vi.fn()}
+        onToggleTheme={vi.fn()}
+        onManualRefresh={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('PR 标题按仓库规范生成')).toBeTruthy()
+    expect(screen.queryByText(/用户确认批次标题/)).toBeNull()
+  })
 })

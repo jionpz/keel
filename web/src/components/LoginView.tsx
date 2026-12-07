@@ -105,7 +105,7 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
               id="password"
               autoFocus
               autoComplete="current-password"
-              placeholder="输入 KEEL_CONSOLE_PASSWORD 或终端输出口令"
+              placeholder="输入访问口令（KEEL_CONSOLE_PASSWORD）"
             />
           </Form.Item>
 

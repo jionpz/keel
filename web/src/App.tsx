@@ -233,7 +233,17 @@ export function App() {
       theme={{
         algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
         token: {
-          colorPrimary: '#0d8a65',
+          colorPrimary: isDark ? '#10b981' : '#0d8a65',
+          colorLink: isDark ? '#34d399' : '#0d8a65',
+          colorLinkHover: isDark ? '#6ee7b7' : '#096c4f',
+          colorBgContainer: isDark ? '#131a22' : '#ffffff',
+          colorBgElevated: isDark ? '#1a232e' : '#ffffff',
+          colorBgLayout: isDark ? '#0c1116' : '#f4f6f9',
+          colorBorder: isDark ? '#283442' : '#e2e8f0',
+          colorBorderSecondary: isDark ? '#1f2a36' : '#edf1f5',
+          colorText: isDark ? '#f1f5f9' : '#0f172a',
+          colorTextSecondary: isDark ? '#cbd5e1' : '#334155',
+          colorTextTertiary: isDark ? '#8b9bb0' : '#64748b',
           borderRadius: 8,
           fontFamily:
             '-apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
@@ -251,6 +261,14 @@ export function App() {
           Card: { borderRadiusLG: 10 },
           Button: { fontWeight: 500 },
           Tag: { borderRadiusSM: 999 },
+          Segmented: {
+            trackBg: isDark ? '#1a232e' : '#f1f5f9',
+            itemSelectedBg: isDark ? '#24303e' : '#ffffff',
+          },
+          Table: {
+            headerBg: isDark ? '#1a232e' : '#f8fafc',
+            rowHoverBg: isDark ? '#1d2733' : '#f4f8f6',
+          },
         },
       }}
     >

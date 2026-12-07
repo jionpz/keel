@@ -73,6 +73,7 @@ interface DagPositionedNode {
   readonly node: WorkflowNodeSummary
   readonly refLabel: string
   readonly title: string
+  readonly fullTitle: string
   readonly statusLabel: string
   readonly tone: StatusTone
   readonly x: number
@@ -88,12 +89,12 @@ interface DagEdge {
   readonly done: boolean
 }
 
-const DAG_NODE_W = 204
-const DAG_NODE_H = 64
-const DAG_COL_GAP = 64
-const DAG_ROW_GAP = 18
-const DAG_PAD_X = 18
-const DAG_PAD_Y = 18
+const DAG_NODE_W = 264
+const DAG_NODE_H = 74
+const DAG_COL_GAP = 68
+const DAG_ROW_GAP = 20
+const DAG_PAD_X = 20
+const DAG_PAD_Y = 20
 
 function truncateText(text: string, maxChars: number): string {
   const chars = Array.from(text.trim())
@@ -184,7 +185,8 @@ function WorkflowDagGraph({
           key,
           node,
           refLabel: nodeRef(node),
-          title: truncateText(rawTitle, 18),
+          title: truncateText(rawTitle, 22),
+          fullTitle: rawTitle,
           statusLabel,
           tone,
           x,
@@ -291,21 +293,24 @@ function WorkflowDagGraph({
                   }
                 : {})}
             >
+              <title>
+                {item.refLabel} · {item.fullTitle}（{item.statusLabel}）
+              </title>
               <rect
                 width={DAG_NODE_W}
                 height={DAG_NODE_H}
-                rx={9}
-                ry={9}
+                rx={10}
+                ry={10}
                 className="keel-dag-rect"
               />
-              <circle cx={14} cy={20} r={4} className="keel-dag-dot" />
-              <text x={24} y={24} className="keel-dag-ref">
+              <circle cx={16} cy={23} r={4.5} className="keel-dag-dot" />
+              <text x={27} y={27} className="keel-dag-ref">
                 {item.refLabel}
               </text>
-              <text x={DAG_NODE_W - 10} y={23} textAnchor="end" className="keel-dag-status">
+              <text x={DAG_NODE_W - 12} y={26} textAnchor="end" className="keel-dag-status">
                 {prNum != null ? `PR #${prNum} · ${item.statusLabel}` : item.statusLabel}
               </text>
-              <text x={14} y={46} className="keel-dag-title">
+              <text x={16} y={52} className="keel-dag-title">
                 {item.title}
               </text>
             </g>
@@ -399,7 +404,7 @@ export function WorkflowView({
   }
 
   return (
-    <div className="keel-page-scroll keel-view-enter">
+    <main className="keel-page-scroll keel-view-enter" aria-label="工作流编排">
       <div className="keel-page-container">
         <div
           style={{
@@ -550,7 +555,7 @@ export function WorkflowView({
               <Table
                 size="small"
                 pagination={false}
-                scroll={{ x: 'max-content' }}
+                scroll={{ x: 920 }}
                 rowKey={(r) => r.id ?? r.node_key ?? r.ticket_id ?? Math.random().toString()}
                 dataSource={[...nodes]}
                 onRow={(record) =>
@@ -567,22 +572,27 @@ export function WorkflowView({
                   {
                     title: '子任务',
                     key: 'node',
+                    width: 82,
                     render: (_v, r) => <span style={{ fontWeight: 600 }}>{nodeRef(r)}</span>,
                   },
                   {
                     title: '任务标题',
                     key: 'ticket',
                     render: (_v, r) => (
-                      <div>
-                        <strong>{r.ticket_id}</strong>{' '}
-                        {r.ticket_title ? workflowDisplayTitle(r.ticket_title, r.ticket_title) : ''}
+                      <div style={{ wordBreak: 'break-word' }}>
+                        <strong style={{ marginRight: 6 }}>{r.ticket_id}</strong>
+                        <span>
+                          {r.ticket_title
+                            ? workflowDisplayTitle(r.ticket_title, r.ticket_title)
+                            : ''}
+                        </span>
                       </div>
                     ),
                   },
                   {
                     title: '状态',
                     key: 'status',
-                    width: 108,
+                    width: 96,
                     render: (_v, r) => {
                       const st = r.ticket_status ?? r.status ?? 'PENDING'
                       const completionTarget =
@@ -605,7 +615,7 @@ export function WorkflowView({
                   {
                     title: 'PR / CI',
                     key: 'pr',
-                    width: 120,
+                    width: 108,
                     render: (_v, r) => {
                       if (r.pr_number == null) {
                         return <span style={{ color: 'var(--keel-ink-3)' }}>—</span>
@@ -640,19 +650,19 @@ export function WorkflowView({
                   {
                     title: '当前阶段',
                     dataIndex: 'current_stage',
-                    width: 100,
+                    width: 84,
                     render: (v: string | null) => workflowStageLabel(v),
                   },
                   {
                     title: '最新进展',
                     key: 'receipt',
-                    width: 260,
+                    width: 210,
                     render: (_v, r) => <ReceiptCell receipt={nodeStageReceipt(r, evidence)} />,
                   },
                   {
                     title: '前置依赖',
                     dataIndex: 'depends_on',
-                    width: 90,
+                    width: 84,
                     render: (deps: readonly string[] | undefined) => {
                       const labels = dependencyLabels(deps, nodes)
                       return labels.length > 0 ? labels.join('、') : '无'
@@ -661,6 +671,8 @@ export function WorkflowView({
                   {
                     title: '操作',
                     key: 'action',
+                    width: 100,
+                    fixed: 'right',
                     render: (_v, r) => {
                       const nodeRetry = evaluateWorkflowNodeRetry(
                         r,
@@ -857,6 +869,6 @@ export function WorkflowView({
           </div>
         )}
       </div>
-    </div>
+    </main>
   )
 }

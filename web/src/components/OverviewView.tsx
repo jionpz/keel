@@ -132,15 +132,14 @@ export function OverviewView({
     return computeClientFallbackFunnel(items)
   }, [stats?.funnel, items])
 
-  const funnelTotal = Math.max(
-    1,
+  const funnelRawTotal =
     funnel.queued +
-      funnel.running +
-      funnel.waiting_human +
-      funnel.pr_checking +
-      funnel.completed +
-      funnel.failed,
-  )
+    funnel.running +
+    funnel.waiting_human +
+    funnel.pr_checking +
+    funnel.completed +
+    funnel.failed
+  const funnelTotal = Math.max(1, funnelRawTotal)
 
   const serviceHealth = stats?.service_health ?? []
 
@@ -152,7 +151,7 @@ export function OverviewView({
   )
 
   return (
-    <div className="keel-page-scroll keel-view-enter">
+    <main className="keel-page-scroll keel-view-enter" aria-label="运行总览">
       <div className="keel-page-container">
         <div
           style={{
@@ -188,7 +187,12 @@ export function OverviewView({
         )}
 
         {/* 实时全量任务流水线漏斗 */}
-        <Card size="small" title="全量任务实时流水线漏斗" data-testid="overview-pipeline-funnel">
+        <Card
+          size="small"
+          title="全量任务实时流水线漏斗"
+          extra={<span className="keel-funnel-total tabular">共 {funnelRawTotal} 项</span>}
+          data-testid="overview-pipeline-funnel"
+        >
           <div className="keel-funnel-bar" aria-hidden="true">
             {[
               { key: 'queued', count: funnel.queued, cls: 'neutral' },
@@ -216,8 +220,14 @@ export function OverviewView({
               { label: '已交付闭环', count: funnel.completed, tone: 'done' },
               { label: '异常终止', count: funnel.failed, tone: 'failed' },
             ].map((cell) => (
-              <div key={cell.label} className={`keel-funnel-cell ${cell.tone}`}>
-                <span className="keel-funnel-label">{cell.label}</span>
+              <div
+                key={cell.label}
+                className={`keel-funnel-cell ${cell.tone}${cell.count > 0 ? ' has-value' : ''}`}
+              >
+                <span className="keel-funnel-label">
+                  <span className={`keel-funnel-dot ${cell.tone}`} aria-hidden="true" />
+                  <span>{cell.label}</span>
+                </span>
                 <strong className="keel-funnel-val tabular">{cell.count}</strong>
               </div>
             ))}
@@ -300,6 +310,7 @@ export function OverviewView({
             <div className="keel-worker-grid">
               {serviceHealth.map((w) => {
                 const bad = w.status === 'DEGRADED' || w.status === 'STOPPED' || w.stale
+                const healthy = !bad && (w.status === 'OK' || w.status === 'RUNNING')
                 const seen = fmtCompactRelative(w.last_seen_at)
                 return (
                   <div key={w.name} className={`keel-worker-card${bad ? ' bad' : ''}`}>
@@ -308,7 +319,7 @@ export function OverviewView({
                         {w.name}
                       </span>
                       <Tag
-                        color={bad ? 'error' : w.status === 'OK' ? 'success' : 'default'}
+                        color={bad ? 'error' : healthy ? 'success' : 'default'}
                         style={{ margin: 0 }}
                       >
                         {bad ? (
@@ -316,7 +327,13 @@ export function OverviewView({
                         ) : (
                           <CheckCircleFilled style={{ marginRight: 4 }} />
                         )}
-                        {w.stale ? '心跳超时' : w.status === 'OK' ? '正常' : w.status}
+                        {w.stale
+                          ? '心跳超时'
+                          : w.status === 'OK'
+                            ? '正常'
+                            : w.status === 'RUNNING'
+                              ? '运行中'
+                              : w.status}
                       </Tag>
                     </div>
                     <div className="keel-worker-sub">
@@ -354,67 +371,71 @@ export function OverviewView({
               </span>
             }
           >
-            <div
-              className="keel-trend-grid"
-              style={{
-                gridTemplateColumns: `repeat(${periodStats.days.length}, minmax(0, 1fr))`,
-              }}
-            >
-              {periodStats.days.map((d, idx) => {
-                const runs = Number(d.runs || 0)
-                const okCount = Number(d.runs_ok || 0)
-                const failCount = Number(d.runs_failed || 0)
-                const totalHeightPct =
-                  runs > 0 ? Math.max(8, Math.min(100, Math.round((runs / maxRuns) * 100))) : 2
-                const failSharePct =
-                  runs > 0 && failCount > 0
-                    ? Math.round((failCount / Math.max(1, okCount + failCount)) * 100)
-                    : 0
-                const showDenseLabel = periodStats.days.length <= 7 || idx % 2 === 0
-                return (
-                  <Tooltip
-                    key={d.date}
-                    title={`${d.date}：${runs} 轮（成功 ${okCount} / 失败 ${failCount} · 完成任务 ${d.tasks_done}）`}
-                  >
-                    <div className="keel-trend-col">
-                      <div className="keel-trend-track">
-                        {runs === 0 ? (
-                          <div className="keel-trend-bar empty" style={{ height: '2%' }} />
-                        ) : (
-                          <div
-                            className="keel-trend-stack"
-                            style={{ height: `${totalHeightPct}%` }}
-                          >
-                            {failSharePct > 0 && (
-                              <span
-                                className="keel-trend-seg failed"
-                                style={{ height: `${failSharePct}%` }}
-                              />
-                            )}
-                            {100 - failSharePct > 0 && (
-                              <span
-                                className="keel-trend-seg ok"
-                                style={{ height: `${100 - failSharePct}%` }}
-                              />
-                            )}
-                          </div>
-                        )}
+            <div className="keel-trend-wrap">
+              <div
+                className="keel-trend-grid"
+                style={{
+                  gridTemplateColumns: `repeat(${periodStats.days.length}, minmax(0, 1fr))`,
+                }}
+              >
+                {periodStats.days.map((d, idx) => {
+                  const runs = Number(d.runs || 0)
+                  const okCount = Number(d.runs_ok || 0)
+                  const failCount = Number(d.runs_failed || 0)
+                  const totalHeightPct =
+                    runs > 0 ? Math.max(8, Math.min(100, Math.round((runs / maxRuns) * 100))) : 2
+                  const failSharePct =
+                    runs > 0 && failCount > 0
+                      ? Math.round((failCount / Math.max(1, okCount + failCount)) * 100)
+                      : 0
+                  const showDenseLabel = periodStats.days.length <= 7 || idx % 2 === 0
+                  return (
+                    <Tooltip
+                      key={d.date}
+                      title={`${d.date}：${runs} 轮（成功 ${okCount} / 失败 ${failCount} · 完成任务 ${d.tasks_done}）`}
+                    >
+                      <div className="keel-trend-col">
+                        <div className="keel-trend-track">
+                          {runs === 0 ? (
+                            <div className="keel-trend-bar empty" style={{ height: '2%' }} />
+                          ) : (
+                            <div
+                              className="keel-trend-stack"
+                              style={{ height: `${totalHeightPct}%` }}
+                            >
+                              {failSharePct > 0 && (
+                                <span
+                                  className="keel-trend-seg failed"
+                                  style={{ height: `${failSharePct}%` }}
+                                />
+                              )}
+                              {100 - failSharePct > 0 && (
+                                <span
+                                  className="keel-trend-seg ok"
+                                  style={{ height: `${100 - failSharePct}%` }}
+                                />
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        <span
+                          className={`keel-trend-date tabular${showDenseLabel ? '' : ' keel-trend-date-alt'}`}
+                        >
+                          {d.date.slice(5)}
+                        </span>
                       </div>
-                      <span
-                        className={`keel-trend-date tabular${showDenseLabel ? '' : ' keel-trend-date-alt'}`}
-                      >
-                        {d.date.slice(5)}
-                      </span>
-                    </div>
-                  </Tooltip>
-                )
-              })}
-            </div>
-            {periodStats.runs === 0 && (
-              <div style={{ marginTop: 8, fontSize: 12, color: 'var(--keel-ink-3)' }}>
-                {overviewPeriodLabel(period)}暂无执行记录
+                    </Tooltip>
+                  )
+                })}
               </div>
-            )}
+              {periodStats.runs === 0 && (
+                <div className="keel-trend-empty-overlay">
+                  <span className="keel-trend-empty-pill">
+                    {overviewPeriodLabel(period)}暂无执行记录
+                  </span>
+                </div>
+              )}
+            </div>
           </Card>
         )}
 
@@ -509,17 +530,16 @@ export function OverviewView({
                   <button
                     key={p.repo}
                     type="button"
-                    className="keel-relation-pill keel-pressable"
-                    style={{ justifyContent: 'space-between', padding: '10px 12px' }}
+                    className="keel-project-card keel-pressable"
                     onClick={() => onSelectProject(p.repo)}
                   >
                     <div style={{ textAlign: 'left', minWidth: 0 }}>
                       <div style={{ fontWeight: 600, color: 'var(--keel-ink)' }}>{p.shortName}</div>
-                      <div style={{ fontSize: 12, color: 'var(--keel-ink-3)' }}>
+                      <div style={{ fontSize: 12, color: 'var(--keel-ink-3)', marginTop: 2 }}>
                         累计 {p.counts.all} 项 · {p.counts.stage} 进行中 · {p.counts.done} 已完成
                       </div>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
                       {p.needsYou > 0 && <Tag color="warning">{p.needsYou} 待处理</Tag>}
                       <ArrowRightOutlined style={{ color: 'var(--keel-ink-3)' }} />
                     </div>
@@ -530,6 +550,6 @@ export function OverviewView({
           </Col>
         </Row>
       </div>
-    </div>
+    </main>
   )
 }
