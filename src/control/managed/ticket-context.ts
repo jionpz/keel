@@ -666,6 +666,17 @@ export async function buildTicketContext(
   })
   const sections = [
     section('role', roleInstruction(stage), 'fixed:ticket/roles-v1'),
+    ...(stage === 'execute' || stage === 'verify'
+      ? [
+          section(
+            'autonomy_posture',
+            '自主调查与可逆推进原则：遇到不确定信息、测试失败或依赖细节不明时，先主动读取相关代码、测试、提交历史与失败日志，' +
+              '并在当前授权边界内尝试可逆修改或定向验证；不得跳过质量门禁或伪造证据。' +
+              '仅当遇到 must_stop 动作、工作流外 scope 扩圈或真实产品/业务歧义时才输出 status="blocked"，不要输出空泛的确认型暂停请求。',
+            'fixed:ticket/autonomy-posture-v1',
+          ),
+        ]
+      : []),
     section('workflow', ticketPackage.instructions.route, 'managed-ticket:route'),
     section('stages', ticketPackage.instructions.stages, 'managed-ticket:stages'),
     section('stage', stageDefinition.instructions, `managed-ticket:${stageDefinition.provider}`),
@@ -750,6 +761,17 @@ export async function buildTicketContext(
             `本次为独立「加审（Elevated Review）」第 ${elevatedReview.pass}/${elevatedReview.totalPasses} 遍` +
               `（profile=${elevatedReview.profile}），命中敏感路径：${elevatedReview.matchedFiles.join(', ')}。` +
               '请重点核查认证与权限边界、数据库迁移可逆性与锁风险、运行配置安全、跨仓契约兼容性及业务语义正确性；' +
+              (elevatedReview.matchedFiles.some(
+                (file) =>
+                  file.startsWith('migrations/') ||
+                  file.startsWith('.github/workflows/') ||
+                  file.startsWith('docs/schemas/'),
+              )
+                ? '针对敏感代码修改补充核对（区分修改代码与执行生产副作用）：' +
+                  '（1）migrations/** 检查 Down Migration 可逆性、表锁/大表重写风险、角色授权与表边界；' +
+                  '（2）.github/workflows/** 检查 secrets 暴露、permissions 最小权限、脚本注入与 required checks 完整性；' +
+                  '（3）docs/schemas/** 检查向后兼容性与生成类型同步（src/generated/）。'
+                : '') +
               '发现任何问题必须返回 status="rework" 并列出具体 open finding。',
             'fixed:ticket/elevated-review-v1',
           ),

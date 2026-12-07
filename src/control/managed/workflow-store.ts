@@ -338,7 +338,8 @@ function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
                   'ManagedCiReworkEscalated',
                   'ManagedHeadDriftAdopted',
                   'ManagedHeadDriftRejected',
-                  'ManagedBranchSyncReverifyRequested'
+                  'ManagedBranchSyncReverifyRequested',
+                  'ManagedCheckAutoReobserved'
                 )
             ))
           )

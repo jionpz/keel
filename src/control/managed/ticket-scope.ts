@@ -2,11 +2,13 @@ import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { DecisionRequest, JstackTicketPackage } from '../../generated/managed.js'
+import { effectiveProtectedPaths, matchesProtectedPath } from '../../shared/redline-policy.js'
 import {
   isRelativeScopePath,
   normalizedScopePaths,
   stripScopePathTrailingSlashes,
 } from '../../shared/scope-paths.js'
+import { getRepoBinding } from './action-store.js'
 import { ticketEvent } from './ticket-store.js'
 import { workflowEvent } from './workflow-store.js'
 
@@ -214,12 +216,14 @@ export interface PreparedScopeExpansionDecision {
   readonly question: string
   readonly options: readonly string[]
   readonly constraints: readonly string[]
+  readonly expandable: boolean
+  readonly scopedResources?: readonly string[]
 }
 
 /**
  * 归一化 scope_paths 扩圈类决策的选项与约束：
- * - 外层 workflow.scope_paths 允许扩圈时，生成绑定具体路径的可执行批准选项；
- * - 超出外层 workflow.scope_paths 或缺少有效相对路径时，移除无法兑现的扩圈承诺选项并写明外层约束。
+ * - 外层 workflow.scope_paths 允许扩圈且未命中有效 protected_paths 时，生成绑定具体路径的可执行批准选项；
+ * - 超出外层 workflow.scope_paths、命中保护路径或缺少有效相对路径时，移除无法兑现的扩圈承诺选项并写明外层约束。
  */
 export async function prepareScopeExpansionDecisionInTx(
   c: PoolClient,
@@ -230,7 +234,10 @@ export async function prepareScopeExpansionDecisionInTx(
     readonly affectedResources: readonly string[]
   },
 ): Promise<PreparedScopeExpansionDecision> {
-  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  const [workflowNode, repoBinding] = await Promise.all([
+    workflowNodeForTicketInTx(c, task.id),
+    getRepoBinding(task.repo_id, c),
+  ])
   const candidatePaths = extractCandidateScopePaths(input.affectedResources, task.worktree_path)
   const addedPaths =
     workflowNode === null
@@ -245,6 +252,10 @@ export async function prepareScopeExpansionDecisionInTx(
           (path) =>
             !workflowNode.workflow_scope_paths.some((wfScope) => scopeAllows(wfScope, path)),
         )
+  const protectedPatterns = effectiveProtectedPaths(repoBinding?.protected_paths)
+  const protectedPaths = addedPaths.filter((path) =>
+    protectedPatterns.some((pattern) => matchesProtectedPath(path, pattern)),
+  )
   const nonExpansionAlternatives = input.options.filter((opt) => {
     const trimmed = opt.trim()
     return (
@@ -256,7 +267,12 @@ export async function prepareScopeExpansionDecisionInTx(
     )
   })
 
-  if (workflowNode !== null && addedPaths.length > 0 && outsideWorkflow.length === 0) {
+  if (
+    workflowNode !== null &&
+    addedPaths.length > 0 &&
+    outsideWorkflow.length === 0 &&
+    protectedPaths.length === 0
+  ) {
     const fallbackContinue = `保持当前允许范围 [${workflowNode.scope_paths.join(', ')}] 继续尝试`
     const secondary =
       nonExpansionAlternatives.length > 0
@@ -276,15 +292,19 @@ export async function prepareScopeExpansionDecisionInTx(
         `node_scope_paths:${JSON.stringify(workflowNode.scope_paths)}`,
         `workflow_scope_paths:${JSON.stringify(workflowNode.workflow_scope_paths)}`,
       ],
+      expandable: true,
+      scopedResources: addedPaths.map((path) => `scope:${path}`),
     }
   }
 
   const boundaryNotice =
     outsideWorkflow.length > 0
       ? `控制面核验：目标路径 [${outsideWorkflow.join(', ')}] 超出外层 workflow.scope_paths=[${workflowNode?.workflow_scope_paths.join(', ') ?? ''}]，受工作流不可变绑定约束无法在当前工单内直接扩圈；请停止当前工单，扩宽仓库默认范围或工作流 scope_paths 后重新派单。`
-      : workflowNode === null
-        ? '控制面核验：当前工单未绑定工作流节点，无法在工单内直接扩圈。'
-        : '控制面核验：当前扩圈请求未声明可校验的新增相对路径，无法在工单内直接扩圈。'
+      : protectedPaths.length > 0
+        ? `控制面核验：目标路径 [${protectedPaths.join(', ')}] 命中仓库 protected_paths 红线，受安全隔离约束禁止自动扩圈，需由人工显式确认。`
+        : workflowNode === null
+          ? '控制面核验：当前工单未绑定工作流节点，无法在工单内直接扩圈。'
+          : '控制面核验：当前扩圈请求未声明可校验的新增相对路径，无法在工单内直接扩圈。'
   const fallbackContinue =
     workflowNode !== null
       ? `保持当前允许范围 [${workflowNode.scope_paths.join(', ')}] 继续尝试`
@@ -298,9 +318,14 @@ export async function prepareScopeExpansionDecisionInTx(
     constraints: [
       outsideWorkflow.length > 0
         ? 'scope_expansion:blocked_by_workflow'
-        : 'scope_expansion:unresolvable_paths',
+        : protectedPaths.length > 0
+          ? 'scope_expansion:hits_protected_paths'
+          : 'scope_expansion:unresolvable_paths',
       ...(outsideWorkflow.length > 0
         ? [`outside_workflow_paths:${JSON.stringify(outsideWorkflow)}`]
+        : []),
+      ...(protectedPaths.length > 0
+        ? [`protected_scope_paths:${JSON.stringify(protectedPaths)}`]
         : []),
       ...(candidatePaths.length > 0
         ? [`requested_scope_paths:${JSON.stringify(candidatePaths)}`]
@@ -308,6 +333,7 @@ export async function prepareScopeExpansionDecisionInTx(
       `node_scope_paths:${JSON.stringify(workflowNode?.scope_paths ?? [])}`,
       `workflow_scope_paths:${JSON.stringify(workflowNode?.workflow_scope_paths ?? [])}`,
     ],
+    expandable: false,
   }
 }
 

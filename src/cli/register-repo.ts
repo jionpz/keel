@@ -21,6 +21,7 @@ import { randomUUID } from 'node:crypto'
 import { open, realpath } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
+import { publishHighAutonomyPolicy } from '../control/managed/autonomy-policy.js'
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
 import { parseTrustedSpecAuthorsFlag } from '../control/trusted-comments.js'
 import { loadModelRoutingSettings, resolveElevatedReviewRoute } from '../execution/model-routing.js'
@@ -35,13 +36,17 @@ import {
 } from '../shared/commit-policy.js'
 import { parseRepoVerification } from '../shared/project-verification.js'
 import {
+  type AutonomyPreset,
+  DEFAULT_AUTONOMY_PRESET,
   DEFAULT_DELETE_BRANCH_ON_MERGE,
   DEFAULT_ELEVATED_REVIEW_MODE,
   DEFAULT_ELEVATED_REVIEW_PASSES,
   DEFAULT_MAX_AUTO_MERGE_FILES,
   DEFAULT_MERGE_METHOD,
   type ElevatedReviewMode,
+  HIGH_AUTONOMY_SENSITIVE_CODE_PATHS,
   type MergeMethod,
+  parseAutonomyPreset,
   validateElevatedPaths,
   validateElevatedReviewMode,
   validateElevatedReviewPasses,
@@ -182,6 +187,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                           [--default-scope PATH[,PATH]|*]
                           [--merge-method squash|merge|rebase]
                           [--delete-branch-on-merge true|false]
+                          [--autonomy-preset conservative|high-autonomy [--owner OWNER --confirm]]
                           [--protected-paths GLOB[,GLOB]|none]
                           [--max-auto-merge-files <0..1000>]
                           [--elevated-review off|on]
@@ -223,6 +229,8 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
                            Zero-Touch Merge 的合并方式（默认 squash）。重复执行不传保留原值。
   --delete-branch-on-merge true|false
                            合并后是否删除远端 ai/* 分支（默认 true）。重复执行不传保留原值。
+  --autonomy-preset conservative|high-autonomy
+                           仓库风险自治预设（默认 conservative）；设为 high-autonomy 需同时传 --owner 与 --confirm，并将自动清空默认静态路径红线（除非显式传 --protected-paths）、设文件上限为 0，以及为已配 profile 开启敏感代码加强评审并发布高自治 DelegationPolicy。
   --protected-paths GLOB[,GLOB]|none
                            自动合并红线路径（默认系统基线，none 表示显式清空路径红线）。重复执行不传保留原值。
   --max-auto-merge-files <0..1000>
@@ -341,6 +349,33 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       return
     }
     deleteBranchOnMerge = rawDelete === 'true'
+  }
+  let autonomyPreset: AutonomyPreset | undefined
+  let autonomyOwner: string | undefined
+  if (flags['autonomy-preset'] !== undefined) {
+    const validated = parseAutonomyPreset(flags['autonomy-preset'])
+    if (!validated.ok) {
+      console.error(`register-repo: ${validated.error.detail}`)
+      process.exitCode = 1
+      return
+    }
+    autonomyPreset = validated.value
+    if (autonomyPreset === 'high_autonomy') {
+      const rawOwner = flags.owner
+      if (typeof rawOwner !== 'string' || rawOwner.trim() === '' || rawOwner.trim().length > 200) {
+        console.error(
+          'register-repo: --autonomy-preset high-autonomy 需要显式指定非空 --owner OWNER（1..200 字符）',
+        )
+        process.exitCode = 1
+        return
+      }
+      if (flags.confirm !== true) {
+        console.error('register-repo: --autonomy-preset high-autonomy 需要显式 --confirm')
+        process.exitCode = 1
+        return
+      }
+      autonomyOwner = rawOwner.trim()
+    }
   }
   let protectedPathsJson: string | undefined
   if (flags['protected-paths'] !== undefined) {
@@ -496,6 +531,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           ingress_engine: 'legacy' | 'managed'
           route_package_path: string | null
           default_scope_paths: readonly string[] | null
+          autonomy_preset: AutonomyPreset
           merge_method: MergeMethod
           delete_branch_on_merge: boolean
           protected_paths: readonly string[] | null
@@ -508,7 +544,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         } & Record<string, unknown>
       >(
         `SELECT id, local_path, issue_label, issue_dependency_check,
-           ingress_engine, route_package_path, default_scope_paths,
+           ingress_engine, route_package_path, default_scope_paths, autonomy_preset,
            merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
            elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
            trusted_spec_authors, ${COMMIT_POLICY_COLUMNS.join(', ')} FROM repo
@@ -517,10 +553,24 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         [normalized],
       )
       const row = existing.rows[0]
+      const targetAutonomyPreset = autonomyPreset ?? row?.autonomy_preset ?? DEFAULT_AUTONOMY_PRESET
+      const resolvedElevatedProfile = elevatedReviewProfile ?? row?.elevated_review_profile ?? null
+      const autoEnableSensitiveElevated =
+        autonomyPreset === 'high_autonomy' &&
+        resolvedElevatedProfile !== null &&
+        elevatedReview !== 'off'
+      const effectiveElevatedMode =
+        elevatedReview ??
+        (autoEnableSensitiveElevated ? 'on' : row?.elevated_review) ??
+        DEFAULT_ELEVATED_REVIEW_MODE
+      const effectiveElevatedPaths =
+        elevatedPaths ??
+        row?.elevated_paths ??
+        (autoEnableSensitiveElevated ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS : null)
       const elevatedPolicy = validateElevatedReviewPolicy({
-        mode: elevatedReview ?? row?.elevated_review ?? DEFAULT_ELEVATED_REVIEW_MODE,
-        paths: elevatedPaths ?? row?.elevated_paths ?? null,
-        profile: elevatedReviewProfile ?? row?.elevated_review_profile ?? null,
+        mode: effectiveElevatedMode,
+        paths: effectiveElevatedPaths,
+        profile: resolvedElevatedProfile,
         passes:
           elevatedReviewPasses ?? row?.elevated_review_passes ?? DEFAULT_ELEVATED_REVIEW_PASSES,
       })
@@ -546,16 +596,22 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         const id = randomUUID()
         const finalEngine = ingressEngine ?? 'managed'
         const trustedAuthorsJson = JSON.stringify(trustedSpecAuthors ?? [])
+        const insertProtectedPathsJson =
+          protectedPathsJson ?? (targetAutonomyPreset === 'high_autonomy' ? '[]' : null)
+        const insertMaxAutoMergeFiles =
+          maxAutoMergeFiles ??
+          (targetAutonomyPreset === 'high_autonomy' ? 0 : DEFAULT_MAX_AUTO_MERGE_FILES)
         const insertCommitPlaceholders = COMMIT_POLICY_COLUMNS.map(
-          (_, index) => `$${21 + index}`,
+          (_, index) => `$${22 + index}`,
         ).join(', ')
         await c.query(
           `INSERT INTO repo (id, provider, remote_url, default_branch, local_path, issue_label, issue_writeback,
              issue_dependency_check, ingress_engine, route_package_path, default_scope_paths, verification_contract,
              merge_method, delete_branch_on_merge, protected_paths, max_auto_merge_files,
              elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes, trusted_spec_authors,
+             autonomy_preset,
              ${COMMIT_POLICY_COLUMNS.join(', ')})
-           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17::jsonb, $18, $19, $20::jsonb, ${insertCommitPlaceholders})`,
+           VALUES ($1, 'github', $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14::jsonb, $15, $16, $17::jsonb, $18, $19, $20::jsonb, $21, ${insertCommitPlaceholders})`,
           [
             id,
             remoteUrl,
@@ -570,13 +626,14 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
             verificationJson ?? null,
             mergeMethod ?? DEFAULT_MERGE_METHOD,
             deleteBranchOnMerge ?? DEFAULT_DELETE_BRANCH_ON_MERGE,
-            protectedPathsJson ?? null,
-            maxAutoMergeFiles ?? DEFAULT_MAX_AUTO_MERGE_FILES,
+            insertProtectedPathsJson,
+            insertMaxAutoMergeFiles,
             elevatedPolicy.value.mode,
             elevatedPathsJson,
             elevatedPolicy.value.profile,
             elevatedPolicy.value.passes,
             trustedAuthorsJson,
+            targetAutonomyPreset,
             ...commitValues,
           ],
         )
@@ -591,6 +648,21 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
 
       // 每个 flag 独立判断「不传即保留 / 传了且不同才写」：
       // 只改 label 的调用不能被 local_path 的缺省值顺带覆盖，反之亦然。
+      const effectiveUpdateProtectedPathsJson =
+        protectedPathsJson ??
+        (autonomyPreset === 'high_autonomy' && row.protected_paths === null ? '[]' : undefined)
+      const effectiveUpdateMaxAutoMergeFiles =
+        maxAutoMergeFiles ??
+        (autonomyPreset === 'high_autonomy' && row.autonomy_preset !== 'high_autonomy'
+          ? 0
+          : undefined)
+      const effectiveUpdateElevatedMode =
+        elevatedReview ?? (autoEnableSensitiveElevated ? 'on' : undefined)
+      const effectiveUpdateElevatedPaths =
+        elevatedPaths ??
+        (autoEnableSensitiveElevated && row.elevated_paths === null
+          ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS
+          : undefined)
       const nextPath = canonicalPath !== undefined && row.local_path !== canonicalPath
       const nextLabel = issueLabel !== undefined && row.issue_label !== issueLabel
       const nextDependencyCheck =
@@ -601,19 +673,23 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       const nextDefaultScope =
         defaultScopeJson !== undefined &&
         JSON.stringify(row.default_scope_paths) !== defaultScopeJson
+      const nextAutonomyPreset =
+        autonomyPreset !== undefined && row.autonomy_preset !== autonomyPreset
       const nextMergeMethod = mergeMethod !== undefined && row.merge_method !== mergeMethod
       const nextDeleteBranch =
         deleteBranchOnMerge !== undefined && row.delete_branch_on_merge !== deleteBranchOnMerge
       const nextProtectedPaths =
-        protectedPathsJson !== undefined &&
-        JSON.stringify(row.protected_paths) !== protectedPathsJson
+        effectiveUpdateProtectedPathsJson !== undefined &&
+        JSON.stringify(row.protected_paths) !== effectiveUpdateProtectedPathsJson
       const nextMaxAutoMergeFiles =
-        maxAutoMergeFiles !== undefined && row.max_auto_merge_files !== maxAutoMergeFiles
+        effectiveUpdateMaxAutoMergeFiles !== undefined &&
+        row.max_auto_merge_files !== effectiveUpdateMaxAutoMergeFiles
       const nextElevatedReview =
-        elevatedReview !== undefined && row.elevated_review !== elevatedReview
+        effectiveUpdateElevatedMode !== undefined &&
+        row.elevated_review !== effectiveUpdateElevatedMode
       const nextElevatedPaths =
-        elevatedPaths !== undefined &&
-        JSON.stringify(row.elevated_paths) !== JSON.stringify(elevatedPaths)
+        effectiveUpdateElevatedPaths !== undefined &&
+        JSON.stringify(row.elevated_paths) !== JSON.stringify(effectiveUpdateElevatedPaths)
       const nextElevatedProfile =
         elevatedReviewProfile !== undefined && row.elevated_review_profile !== elevatedReviewProfile
       const nextElevatedPasses =
@@ -631,6 +707,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         !nextEngine &&
         !nextRoutePackage &&
         !nextDefaultScope &&
+        !nextAutonomyPreset &&
         !nextMergeMethod &&
         !nextDeleteBranch &&
         !nextProtectedPaths &&
@@ -678,6 +755,9 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           row.id,
         ])
       }
+      if (nextAutonomyPreset) {
+        await c.query('UPDATE repo SET autonomy_preset=$1 WHERE id=$2', [autonomyPreset, row.id])
+      }
       if (nextMergeMethod) {
         await c.query('UPDATE repo SET merge_method=$1 WHERE id=$2', [mergeMethod, row.id])
       }
@@ -689,13 +769,13 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       }
       if (nextProtectedPaths) {
         await c.query('UPDATE repo SET protected_paths=$1::jsonb WHERE id=$2', [
-          protectedPathsJson,
+          effectiveUpdateProtectedPathsJson,
           row.id,
         ])
       }
       if (nextMaxAutoMergeFiles) {
         await c.query('UPDATE repo SET max_auto_merge_files=$1 WHERE id=$2', [
-          maxAutoMergeFiles,
+          effectiveUpdateMaxAutoMergeFiles,
           row.id,
         ])
       }
@@ -762,8 +842,22 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     }
     if (ingressEngine !== undefined) console.log(`ingressEngine: ${ingressEngine}`)
     if (routePackagePath !== undefined) console.log(`routePackagePath: ${routePackagePath}`)
+    if (autonomyPreset !== undefined) console.log(`autonomyPreset: ${autonomyPreset}`)
     if (defaultScopePaths !== undefined) {
       console.log(`defaultScopePaths: ${defaultScopePaths.join(',')}`)
+    }
+    if (autonomyPreset === 'high_autonomy' && autonomyOwner !== undefined) {
+      const published = await publishHighAutonomyPolicy({
+        projectId: outcome.id,
+        owner: autonomyOwner,
+        now: new Date().toISOString(),
+      })
+      if (!published.ok) {
+        console.error(`register-repo: ${published.error.detail}`)
+        process.exitCode = 1
+        return
+      }
+      console.log(`autonomyPolicy: ${published.value.id} (v${published.value.version})`)
     }
     if (trustedSpecAuthors !== undefined) {
       console.log(

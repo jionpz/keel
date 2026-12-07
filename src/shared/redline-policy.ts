@@ -2,6 +2,16 @@
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 
 export type MergeMethod = 'squash' | 'merge' | 'rebase'
+export type AutonomyPreset = 'conservative' | 'high_autonomy'
+
+export const AUTONOMY_PRESETS: readonly AutonomyPreset[] = ['conservative', 'high_autonomy']
+export const DEFAULT_AUTONOMY_PRESET: AutonomyPreset = 'conservative'
+/** 高自治预设下从静态阻断转为加强评审（elevated_review）的敏感代码路径。 */
+export const HIGH_AUTONOMY_SENSITIVE_CODE_PATHS: readonly string[] = [
+  '.github/workflows/**',
+  'migrations/**',
+  'docs/schemas/**',
+]
 
 export const MERGE_METHODS: readonly MergeMethod[] = ['squash', 'merge', 'rebase']
 export const DEFAULT_MERGE_METHOD: MergeMethod = 'squash'
@@ -70,6 +80,17 @@ export function effectiveProtectedPaths(
   configured: readonly string[] | null | undefined,
 ): readonly string[] {
   return configured === null || configured === undefined ? DEFAULT_PROTECTED_PATHS : configured
+}
+
+export function parseAutonomyPreset(raw: unknown): Result<AutonomyPreset> {
+  if (raw === 'conservative') return ok('conservative')
+  if (raw === 'high_autonomy' || raw === 'high-autonomy') return ok('high_autonomy')
+  return err(
+    makeError(
+      'SCHEMA_VIOLATION',
+      '--autonomy-preset 只接受 conservative 或 high-autonomy / high_autonomy',
+    ),
+  )
 }
 
 export function validateMergeMethod(raw: unknown): Result<MergeMethod> {

@@ -1026,7 +1026,7 @@ export async function dispatchApprovedVerifyRework(
          AND r.managed_ticket_task_id=$1 AND r.workflow_digest=$5 AND r.attempt_id=$6
          AND r.kind='recovery' AND r.action_category=$7 AND r.decision_key=$8
          AND res.id=$9 AND res.context_digest=$10
-         AND res.disposition='human_confirmed'
+         AND res.disposition IN ('human_confirmed', 'delegated')
          AND r.constraints @> $11::jsonb`,
       [
         claim.task.id,

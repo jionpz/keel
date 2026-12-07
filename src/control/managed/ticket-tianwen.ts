@@ -30,6 +30,7 @@ import {
   retrieveActiveProjectDecisionsInTx,
 } from './project-decision-query.js'
 import { validateTicketPackage } from './ticket-protocol.js'
+import { applyApprovedScopeExpansionInTx } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   listManagedTicketStages,
@@ -547,6 +548,21 @@ export async function runTicketTianwen(
       const mustStop = task.last_error === 'MUST_STOP' || task.last_error === 'UNAUTHORIZED_ACTION'
       const shouldContinue =
         answerOption !== undefined && decisionContinues(answerOption.text, mustStop)
+      const nextGeneration = Number(task.control_generation) + 1
+      let expandedScopePaths: readonly string[] | null = null
+      if (shouldContinue && answerOption !== undefined) {
+        const expanded = await applyApprovedScopeExpansionInTx(
+          c,
+          task,
+          currentRequest,
+          answerOption,
+          nextGeneration,
+        )
+        if (!expanded.ok) {
+          return expanded
+        }
+        expandedScopePaths = expanded.value
+      }
       const taskStatus = shouldContinue ? 'READY' : 'CANCELLED'
       assertManagedTicketStatusTransition(
         task.status,
@@ -569,7 +585,8 @@ export async function runTicketTianwen(
               request_revision: resolution.request_revision,
               resolution_id: resolution.id,
               digest: resolution.context_digest,
-              control_generation: Number(task.control_generation) + 1,
+              control_generation: nextGeneration,
+              ...(expandedScopePaths === null ? {} : { expanded_scope_paths: expandedScopePaths }),
             },
           }),
         ],
@@ -580,6 +597,7 @@ export async function runTicketTianwen(
         proposal,
         resolution,
         taskStatus,
+        ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
         usage: outcome.value.usage,
       })
       return ok({

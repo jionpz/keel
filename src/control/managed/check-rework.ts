@@ -10,6 +10,7 @@ import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import { MANAGED_TICKET_CI_REWORK_LIMIT } from '../../shared/managed-limits.js'
 import { validateCheckWorktree } from './check-gateway.js'
+import { observeBoundPullRequest } from './check-reconcile.js'
 import {
   checkAuthorizationAvailable,
   listCheckEvidenceInTx,
@@ -20,13 +21,17 @@ import { openDecisionRequestForTicket } from './decision-store.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import { buildReworkHandoffPatch, type CiReworkHandoff } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
-import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
+import {
+  invalidateNodeEvidence,
+  syncManagedWorkflowStatusInTx,
+  syncWorkflowOnTaskResumeInTx,
+} from './workflow-store.js'
 
 export type { CiReworkHandoff }
 
 export interface RecoverFailedPrChecksResult {
   readonly taskId: string
-  readonly status: 'READY' | 'WAITING_HUMAN'
+  readonly status: 'READY' | 'WAITING_HUMAN' | 'CHECKING'
   readonly stage: 'land'
 }
 
@@ -190,7 +195,7 @@ async function selectRecoverableTarget(
          AND t.pending_decision_id IS NULL
          AND t.lease_token IS NULL
          AND ct.status='FAILED'
-         AND ct.failure_kind IN ('CHECK_RED', 'PR_CONFLICT', 'PR_HEAD_DRIFT')
+         AND ct.failure_kind IN ('CHECK_RED', 'PR_CONFLICT', 'PR_HEAD_DRIFT', 'CHECK_NOT_TRIGGERED', 'CHECK_TIMEOUT')
          AND ct.lease_token IS NULL
          AND NOT EXISTS (
            SELECT 1 FROM managed_ticket_event e
@@ -268,6 +273,200 @@ export async function recoverFailedPrChecks(
         return ok({ taskId: candidate.task.id, status: 'WAITING_HUMAN', stage: 'land' })
       }
       return ok(null)
+    }
+
+    if (
+      previewTarget.failure_kind === 'CHECK_NOT_TRIGGERED' ||
+      previewTarget.failure_kind === 'CHECK_TIMEOUT'
+    ) {
+      if (previewTarget.reobserve_deadline_at === null) {
+        if (options.pullRequestStates !== undefined) {
+          const remote = await observeBoundPullRequest(previewTarget, options.pullRequestStates)
+          if (!remote.ok) return remote
+          if (remote.value.disposition !== 'OPEN') {
+            return err(
+              makeError(
+                'STALE_EVIDENCE',
+                remote.value.disposition === 'MERGED'
+                  ? 'PR_MERGED_EVIDENCE_MISSING: PR 已合并，缺少已接纳的检查证据'
+                  : 'PR_CLOSED_UNMERGED: PR 已关闭且未合并',
+              ),
+            )
+          }
+        }
+        const worktree = await validateCheckWorktree(candidate.task, previewTarget)
+        if (!worktree.ok) return worktree
+      }
+
+      return await asRole('keel_control', async (c) => {
+        const target = await lockCheckTargetForRecovery(c, candidate.targetId)
+        if (
+          target === null ||
+          target.status !== 'FAILED' ||
+          (target.failure_kind !== 'CHECK_NOT_TRIGGERED' &&
+            target.failure_kind !== 'CHECK_TIMEOUT') ||
+          target.lease_token !== null
+        ) {
+          return ok(null)
+        }
+        const task = (
+          await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE NOWAIT',
+            [target.task_id],
+          )
+        ).rows[0]
+        if (
+          task === undefined ||
+          task.status !== 'PR_CHECKS_FAILED' ||
+          task.pending_decision_id !== null ||
+          task.lease_token !== null ||
+          task.control_generation !== candidate.task.control_generation
+        ) {
+          return ok(null)
+        }
+        const alreadyEscalated = await c.query(
+          `SELECT 1 FROM managed_ticket_event
+           WHERE task_id=$1
+             AND type IN ('ManagedCiReworkEscalated', 'ManagedHeadDriftRejected')
+             AND payload->>'targetId'=$2
+           LIMIT 1`,
+          [task.id, target.id],
+        )
+        if (alreadyEscalated.rowCount !== 0) return ok(null)
+
+        const checkedAt = nowFn()
+        const authValid = await checkAuthorizationAvailable(
+          c,
+          target,
+          task.control_generation,
+          checkedAt,
+        )
+        if (target.reobserve_deadline_at === null && authValid) {
+          await c.query(
+            `UPDATE managed_check_target
+             SET status='CHECKING',
+                 failure_kind=NULL,
+                 next_attempt_at=$2,
+                 reobserve_deadline_at=$2::timestamptz + GREATEST(deadline_at - created_at, interval '60 seconds'),
+                 updated_at=$2
+             WHERE id=$1`,
+            [target.id, checkedAt],
+          )
+          assertManagedTicketStatusTransition(task.status, 'CHECKING', 'AutoReobserve')
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='CHECKING', last_error=NULL, updated_at=$2
+             WHERE id=$1`,
+            [task.id, checkedAt],
+          )
+          await syncWorkflowOnTaskResumeInTx(c, task.id, checkedAt)
+          await ticketEvent(c, task.id, 'ManagedCheckAutoReobserved', {
+            targetId: target.id,
+            prNumber: target.pr_number,
+            headSha: target.head_sha,
+            previousFailureKind: target.failure_kind,
+          })
+          return ok({ taskId: task.id, status: 'CHECKING', stage: 'land' })
+        }
+
+        const reasonPrefix = authValid
+          ? 'CHECK_REOBSERVE_EXHAUSTED: 自动重观测后 required checks 仍未就绪或超时'
+          : 'AUTHORIZATION_UNAVAILABLE: 原 PR 绑定、授权或控制代次已失效，无法自动重观测'
+        const summaryText = target.last_error ?? `${target.failure_kind}`
+        const opened = await openDecisionRequestForTicket(
+          {
+            task_id: task.id,
+            repo_id: task.repo_id,
+            stage: 'land',
+            attempt: target.attempts,
+            decision_key: escalationDecisionKey(task, target),
+            kind: 'recovery',
+            question:
+              `PR #${target.pr_number}（${target.head_sha}）${reasonPrefix}：${summaryText}`.slice(
+                0,
+                15000,
+              ),
+            options: ['人工确认后继续或重观测 checks', '停止并保留检查失败现场'],
+            action_category: 'ticket.check.reobserve-exhausted',
+            impact: {
+              environment: 'local',
+              reversibility: 'reversible',
+              affected_resources: [`check-target:${target.id}`],
+            },
+            workflow_digest: task.package_digest,
+          },
+          checkedAt,
+          c,
+        )
+        if (!opened.ok) return opened
+        const escalationError = `${reasonPrefix}：${summaryText}`.slice(0, 2000)
+        assertManagedTicketStatusTransition(task.status, 'WAITING_HUMAN', 'NeedHuman')
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='WAITING_HUMAN',
+               pending_decision_id=$2,
+               pending_decision_revision=$3,
+               last_error=$4,
+               lease_token=NULL,
+               lease_until=NULL,
+               updated_at=$5
+           WHERE id=$1`,
+          [task.id, opened.value.id, opened.value.revision, escalationError, checkedAt],
+        )
+        const workflowNode = (
+          await c.query<{ id: string; workflow_id: string; status: string }>(
+            `SELECT id, workflow_id, status
+             FROM managed_workflow_node
+             WHERE ticket_task_id=$1
+             ORDER BY graph_version DESC
+             LIMIT 1`,
+            [task.id],
+          )
+        ).rows[0]
+        if (
+          workflowNode !== undefined &&
+          !['ARCHIVED', 'CANCELLED'].includes(workflowNode.status)
+        ) {
+          if (workflowNode.status === 'FAILED') {
+            await c.query(
+              `UPDATE managed_workflow_node
+               SET status='READY',last_error=NULL,updated_at=$2
+               WHERE id=$1`,
+              [workflowNode.id, checkedAt],
+            )
+          }
+          await c.query(
+            `UPDATE managed_workflow_node
+             SET status='WAITING_HUMAN',last_error=$2,updated_at=$3
+             WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
+            [workflowNode.id, escalationError, checkedAt],
+          )
+          await syncManagedWorkflowStatusInTx(
+            c,
+            workflowNode.workflow_id,
+            'WAITING_HUMAN',
+            'AggregateWaitingHuman',
+            {
+              expectedFromStatuses: ['READY', 'PAUSED', 'WAITING_GATEWAY'],
+              lastError: escalationError,
+              clearLease: true,
+              updatedAt: checkedAt,
+            },
+          )
+        }
+        await ticketEvent(c, task.id, 'ManagedCiReworkEscalated', {
+          targetId: target.id,
+          prNumber: target.pr_number,
+          prUrl: target.pr_url,
+          headSha: target.head_sha,
+          round: candidate.ciReworkCount,
+          limit,
+          requestId: opened.value.id,
+          revision: opened.value.revision,
+          reason: reasonPrefix,
+        })
+        return ok({ taskId: task.id, status: 'WAITING_HUMAN', stage: 'land' })
+      })
     }
 
     const willRework =
