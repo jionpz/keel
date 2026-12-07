@@ -1069,7 +1069,9 @@ export async function evaluateAutonomyWithQuery(
         )
       category = hasActiveReq ? 'waiting_human' : 'stuck_no_exit'
     } else if (row.status === 'PAUSED') {
-      const isSystemicWait = String(row.last_error ?? '').startsWith('SYSTEMIC_ISSUE_WAIT:#')
+      const errText = String(row.last_error ?? '')
+      const isSystemicWait =
+        errText.startsWith('SYSTEMIC_ISSUE_WAIT:#') || errText.startsWith('SYSTEMIC_EXTERNAL_WAIT:')
       const hasWaitHumanReq = row.pending_decision_id !== null
       if (isSystemicWait || hasWaitHumanReq) {
         category = 'in_progress'

@@ -19,10 +19,10 @@ import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { ManagedTicketDecisionRunner, ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
+import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { type Context, type ContextSection, type Usage, ZERO_USAGE } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
 import type { syncTicketBranchWithBase } from '../../fact/git-push.js'
-import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
 import type {
   DecisionRequest,
   DecisionResolution,
@@ -32,7 +32,6 @@ import type {
 } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
-import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import {
   effectiveProtectedPaths,
   HIGH_AUTONOMY_SENSITIVE_CODE_PATHS,
@@ -92,7 +91,6 @@ import {
   type LivenessAnomalyKind,
   type LivenessThresholds,
   MEANINGFUL_PROGRESS_EVENT_TYPES,
-  parseSystemicWaitIssueNumber,
   type TicketLivenessProjection,
 } from './liveness-policy.js'
 import {
@@ -102,6 +100,21 @@ import {
   verifyElevatedReviewGate,
 } from './merge-controller.js'
 import { retrieveActiveProjectDecisionsInTx } from './project-decision-query.js'
+import {
+  attributeSystemicFault,
+  type ComponentVersionSnapshot,
+  computeSystemicFingerprint,
+  type SystemicFaultProbe,
+  type SystemicHealingConfig,
+  type SystemicUpgradeChannel,
+} from './systemic-healing-policy.js'
+import {
+  aggregateAndLinkSystemicFault,
+  buildActiveSystemicFaultSnapshot,
+  reconcileSystemicIncidents,
+  resolveLiveComponentVersions,
+  sanitizeSystemicText,
+} from './systemic-healing-store.js'
 import {
   classifyTianwenFailure,
   DEFAULT_TIANWEN_FAILOVER_POLICY,
@@ -143,7 +156,6 @@ import {
   lockWorkflowForTaskResumeInTx,
   syncManagedWorkflowStatusInTx,
   syncWorkflowOnTaskResumeInTx,
-  workflowEvent,
 } from './workflow-store.js'
 
 export const MAX_SUPERVISOR_RESCUES_PER_FINGERPRINT = 2
@@ -151,8 +163,6 @@ export const MAX_SUPERVISOR_RESCUES_PER_TASK = 3
 export const MAX_OPEN_SYSTEMIC_ISSUES_PER_REPO = 3
 export const SUPERVISOR_ACTION_CATEGORY = 'supervisor_recovery'
 export const SUPERVISOR_DECISION_KEY = 'supervisor.rescue'
-
-const SYSTEMIC_WAIT_PREFIX = 'SYSTEMIC_ISSUE_WAIT:#'
 
 export interface SupervisorScanCursor {
   readonly updatedAt: string
@@ -171,9 +181,16 @@ export interface TianwenSupervisorDeps {
   readonly decide?: ManagedTicketDecisionRunner
   readonly actionDeps?: ManagedActionGatewayDeps
   readonly pullRequestStates?: PullRequestStateGateway
+  readonly requiredChecks?: RequiredCheckGateway
   readonly issueGateway?: IssueGateway
   readonly allowedProfiles?: readonly string[]
   readonly runtimeVersion?: string
+  readonly componentVersions?:
+    | ComponentVersionSnapshot
+    | (() => Promise<ComponentVersionSnapshot> | ComponentVersionSnapshot)
+  readonly systemicHealing?: SystemicHealingConfig
+  readonly systemicFaultProbe?: SystemicFaultProbe
+  readonly upgradeChannel?: SystemicUpgradeChannel
   readonly syncBranch?: typeof syncTicketBranchWithBase
   readonly livenessThresholds?: Partial<LivenessThresholds>
   readonly failoverPolicy?: Partial<TianwenFailoverPolicy>
@@ -191,6 +208,10 @@ export type SupervisorOutcomeKind =
   | 'deterministic_recovery'
   | 'systemic_reconciled'
   | 'systemic_issue_linked'
+  | 'systemic_investigating'
+  | 'systemic_deployment_pending'
+  | 'systemic_recovery_blocked'
+  | 'systemic_isolated'
   | 'rescued'
   | 'cooldown'
   | 'isolated'
@@ -312,13 +333,7 @@ const SUPERVISORY_OPTIONS: readonly {
 ]
 
 function sanitizeText(raw: string, maxLen = 1000): string {
-  const secrets = gitAuthSecrets(readTokenFromEnv())
-  const redacted = sanitizeCiDiagnosticText(raw, secrets, maxLen)
-  return redacted
-    .replace(/\/Users\/[^\s"'`),;]+/g, '<local-path>')
-    .replace(/\/private\/tmp\/[^\s"'`),;]+/g, '<temp-workspace>')
-    .replace(/\/tmp\/[^\s"'`),;]+/g, '<temp-workspace>')
-    .replace(/[A-Za-z]:\\[^\s"'`),;]+/g, '<local-path>')
+  return sanitizeSystemicText(raw, maxLen).replace(/[A-Za-z]:\\[^\s"'`),;]+/g, '<local-path>')
 }
 
 function normalizedErrorCode(lastError: string | null): string {
@@ -790,6 +805,8 @@ async function selectAnomalyCandidates(
         AND ($1::uuid IS NULL OR t.id = $1)
         AND ($2::uuid IS NULL OR t.repo_id = $2)
         AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_ISSUE_WAIT:#%')
+        AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_EXTERNAL_WAIT:%')
+        AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_ISOLATED:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'SCOPE_FOLLOWUP_WORKFLOW:%')
         AND NOT (
           COALESCE(t.last_error, '') LIKE 'PAUSED:%'
@@ -1111,178 +1128,6 @@ async function selectAnomalyCandidates(
       nextCursor,
     },
   }
-}
-
-async function reconcileSystemicIssueWaits(
-  deps: TianwenSupervisorDeps,
-  options: TianwenSupervisorOptions,
-): Promise<TianwenSupervisorTickResult | null> {
-  if (deps.issueGateway?.getIssue === undefined) return null
-
-  const pageSize = Math.min(
-    MAX_SUPERVISOR_PAGE_SIZE,
-    Math.max(1, Math.trunc(options.pageSize ?? DEFAULT_SUPERVISOR_PAGE_SIZE)),
-  )
-  const key = scanBucketKey(options)
-  const cursor = options.taskId !== undefined ? null : (systemicScanCursors.get(key) ?? null)
-
-  const waitingTasks = await asRole('keel_control', async (c) => {
-    type SystemicTaskRow = ManagedTicketTask & {
-      readonly remote_url: string
-      readonly cursor_updated_at: string
-    }
-    const firstBatch = (
-      await c.query<SystemicTaskRow>(
-        `SELECT t.*, r.remote_url,
-                to_char(t.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_updated_at
-         FROM managed_ticket_task t
-         JOIN repo r ON r.id = t.repo_id
-         WHERE t.status = 'PAUSED'
-           AND t.last_error LIKE 'SYSTEMIC_ISSUE_WAIT:#%'
-           AND ($1::uuid IS NULL OR t.id = $1)
-           AND ($2::uuid IS NULL OR t.repo_id = $2)
-           AND ($3::timestamptz IS NULL OR (t.updated_at, t.id) > ($3::timestamptz, $4::uuid))
-         ORDER BY t.updated_at ASC, t.id ASC
-         LIMIT $5`,
-        [
-          options.taskId ?? null,
-          options.repoId ?? null,
-          cursor?.updatedAt ?? null,
-          cursor?.taskId ?? null,
-          pageSize,
-        ],
-      )
-    ).rows
-
-    let combined = firstBatch
-    let nextCursor: SupervisorScanCursor | null = null
-    if (cursor !== null && firstBatch.length < pageSize) {
-      const remaining = pageSize - firstBatch.length
-      const wrapBatch =
-        remaining > 0
-          ? (
-              await c.query<SystemicTaskRow>(
-                `SELECT t.*, r.remote_url,
-                        to_char(t.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_updated_at
-                 FROM managed_ticket_task t
-                 JOIN repo r ON r.id = t.repo_id
-                 WHERE t.status = 'PAUSED'
-                   AND t.last_error LIKE 'SYSTEMIC_ISSUE_WAIT:#%'
-                   AND ($1::uuid IS NULL OR t.id = $1)
-                   AND ($2::uuid IS NULL OR t.repo_id = $2)
-                   AND (t.updated_at, t.id) <= ($3::timestamptz, $4::uuid)
-                 ORDER BY t.updated_at ASC, t.id ASC
-                 LIMIT $5`,
-                [
-                  options.taskId ?? null,
-                  options.repoId ?? null,
-                  cursor.updatedAt,
-                  cursor.taskId,
-                  remaining,
-                ],
-              )
-            ).rows
-          : []
-      combined = [...firstBatch, ...wrapBatch]
-      if (wrapBatch.length > 0 && combined.length >= pageSize) {
-        const tail = wrapBatch[wrapBatch.length - 1]
-        if (tail !== undefined) {
-          nextCursor = {
-            updatedAt: tail.cursor_updated_at,
-            taskId: tail.id,
-          }
-        }
-      }
-    } else if (firstBatch.length === pageSize) {
-      const tail = firstBatch[firstBatch.length - 1]
-      if (tail !== undefined) {
-        nextCursor = {
-          updatedAt: tail.cursor_updated_at,
-          taskId: tail.id,
-        }
-      }
-    }
-
-    if (options.taskId === undefined) {
-      if (nextCursor !== null) {
-        systemicScanCursors.set(key, nextCursor)
-      } else {
-        systemicScanCursors.delete(key)
-      }
-    }
-
-    return combined
-  })
-
-  for (const row of waitingTasks) {
-    const issueNumber = parseSystemicWaitIssueNumber(row.last_error)
-    if (issueNumber === null) continue
-    const issueResult = await deps.issueGateway.getIssue(row.remote_url, issueNumber)
-    if (!issueResult.ok || issueResult.value.state !== 'closed') continue
-
-    const supervision = readSupervisionState(row.handoff)
-    const waitMeta = supervision.systemic_wait
-    const requiredVer = waitMeta?.compatible_runtime_version
-    if (
-      requiredVer !== undefined &&
-      requiredVer.trim() !== '' &&
-      deps.runtimeVersion !== undefined &&
-      deps.runtimeVersion !== requiredVer
-    ) {
-      continue
-    }
-
-    const now = (deps.now ?? (() => new Date().toISOString()))()
-    const resumed = await asRole('keel_control', async (c) => {
-      const wfLock = await lockWorkflowForTaskResumeInTx(c, row.id)
-      if (!wfLock.ok) return null
-      const locked = (
-        await c.query<ManagedTicketTask>(
-          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
-          [row.id],
-        )
-      ).rows[0]
-      if (locked === undefined || locked.status !== 'PAUSED') return null
-      if (parseSystemicWaitIssueNumber(locked.last_error) !== issueNumber) return null
-      assertManagedTicketStatusTransition(locked.status, 'READY', 'ResumeTicket')
-      const nextGen = Number(locked.control_generation) + 1
-      const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
-        clearInfraBackoff: true,
-        clearSystemicWait: true,
-      })
-      await c.query(
-        `UPDATE managed_ticket_task
-         SET status='READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
-             last_error=NULL,
-             handoff=$4::jsonb,
-             updated_at=$3
-         WHERE id=$1`,
-        [locked.id, nextGen, now, nextHandoff],
-      )
-      await ticketEvent(c, locked.id, 'ManagedSupervisorSystemicIssueReconciled', {
-        issueNumber,
-        fingerprint: waitMeta?.fingerprint ?? null,
-        rootCauseCode: waitMeta?.root_cause_code ?? null,
-        controlGeneration: nextGen,
-        runtimeVersion: deps.runtimeVersion ?? null,
-      })
-      await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
-      return locked.id
-    })
-
-    if (resumed !== null) {
-      return {
-        kind: 'systemic_reconciled',
-        taskId: resumed,
-        issueNumber,
-        action: 'reconcile_systemic_issue',
-        status: 'READY',
-        detail: `关联系统修复单 #${issueNumber} 已关闭且兼容条件满足，自动恢复任务就绪`,
-      }
-    }
-  }
-
-  return null
 }
 
 async function tryDeterministicRecovery(
@@ -3924,235 +3769,43 @@ async function tryReevaluateWaitingHuman(
   }
 }
 
-async function handleSystemicAggregationIfNeeded(
-  input: {
-    readonly repoId: string
-    readonly rootCauseCode: string
-    readonly diagnosis: string
-    readonly compatibleFixHint?: string
-    readonly latestTaskId: string
-    readonly runtimeVersion?: string
-    readonly now: string
-  },
-  issueGateway: IssueGateway | undefined,
-): Promise<number | null> {
-  if (issueGateway?.createIssue === undefined) return null
-  const binding = await getRepoBinding(input.repoId)
-  if (binding === null) return null
-
-  const fingerprint = sha256CanonicalJson({
-    repo_id: input.repoId,
-    root_cause_code: input.rootCauseCode,
-  })
-  const marker = `<!-- keel:systemic-root-cause:v1 fingerprint=${fingerprint} -->`
-
-  const candidateTasks = await asRole('keel_control', async (c) => {
-    const res = await c.query<{
-      task_id: string
-      ticket_title: string
-      current_stage: string
-      status: string
-      last_error: string | null
-      baseline_commit: string
-    }>(
-      `SELECT DISTINCT t.id AS task_id, t.ticket_title, t.current_stage, t.status, t.last_error, t.baseline_commit
-       FROM managed_ticket_task t
-       JOIN managed_ticket_event e ON e.task_id = t.id
-       WHERE t.repo_id = $1
-         AND t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
-         AND e.type = 'ManagedSupervisorDiagnosed'
-         AND e.payload->>'rootCauseCode' = $2
-         AND e.payload->>'systemic' = 'true'
-       ORDER BY t.id ASC`,
-      [input.repoId, input.rootCauseCode],
-    )
-    return res.rows
-  })
-
-  if (candidateTasks.length < 2) return null
-
-  // 预算与并发限制：每仓库同时等待的开放系统修复单不超过上限
-  const existingLocal = await asRole('keel_control', async (c) => {
-    const linked = (
-      await c.query<{ issue_number: number }>(
-        `SELECT (e.payload->>'issueNumber')::int AS issue_number
-         FROM managed_ticket_event e
-         JOIN managed_ticket_task t ON t.id = e.task_id
-         WHERE t.repo_id=$1
-           AND e.type='ManagedSupervisorSystemicIssueLinked'
-           AND e.payload->>'fingerprint'=$2
-         ORDER BY e.seq DESC LIMIT 1`,
-        [input.repoId, fingerprint],
-      )
-    ).rows[0]
-    const openCount =
-      (
-        await c.query<{ cnt: number }>(
-          `SELECT count(DISTINCT split_part(last_error, ':', 2))::int AS cnt
-         FROM managed_ticket_task
-         WHERE repo_id=$1 AND status='PAUSED' AND last_error LIKE 'SYSTEMIC_ISSUE_WAIT:#%'`,
-          [input.repoId],
-        )
-      ).rows[0]?.cnt ?? 0
-    return { issueNumber: linked?.issue_number ?? null, openCount }
-  })
-
-  let targetIssueNumber = existingLocal.issueNumber
-
-  if (targetIssueNumber !== null && issueGateway.getIssue !== undefined) {
-    const currentRemote = await issueGateway.getIssue(binding.remote_url, targetIssueNumber)
-    if (currentRemote.ok && currentRemote.value.state === 'closed') {
-      targetIssueNumber = null
-    }
-  }
-
-  if (targetIssueNumber === null && issueGateway.findOpenIssueByMarker !== undefined) {
-    const remoteExisting = await issueGateway.findOpenIssueByMarker(binding.remote_url, marker)
-    if (remoteExisting.ok && remoteExisting.value !== null) {
-      targetIssueNumber = remoteExisting.value.number
-    }
-  }
-
-  let issueTitle = `[${candidateTasks.length >= 3 ? 'P0' : 'P1'}] 系统性根因修复：${sanitizeText(input.rootCauseCode, 80)}`
-  if (targetIssueNumber === null) {
-    if (existingLocal.openCount >= MAX_OPEN_SYSTEMIC_ISSUES_PER_REPO) {
-      return null
-    }
-    const taskLines = candidateTasks
-      .slice(0, 10)
-      .map(
-        (t) =>
-          `- 任务 \`${t.task_id}\`（阶段 \`${t.current_stage}\` / 状态 \`${t.status}\`）：${sanitizeText(t.last_error ?? '无摘要', 160)}`,
-      )
-      .join('\n')
-    const body = [
-      '## 系统性故障汇总（由天问自治监督器受控聚合生成）',
-      '',
-      `- 根因标识：\`${input.rootCauseCode}\``,
-      `- 影响任务数：${candidateTasks.length}`,
-      `- 诊断摘要：${sanitizeText(input.diagnosis, 800)}`,
-      ...(input.compatibleFixHint
-        ? [`- 兼容与验证建议：${sanitizeText(input.compatibleFixHint, 300)}`]
-        : []),
-      '',
-      '### 受影响任务（已脱敏）',
-      taskLines,
-      '',
-      '### 恢复机制',
-      '修复按正常研发与 CI 门禁合入后，控制面将自动对账该 Issue 关闭状态及兼容版本，并恢复上述受影响任务继续推进（其余独立任务不受阻塞）。',
-      '',
-      marker,
-    ].join('\n')
-
-    const created = await issueGateway.createIssue(binding.remote_url, {
-      title: issueTitle,
-      body,
-      labels: ['keel-systemic-fix'],
-    })
-    if (!created.ok) return null
-    targetIssueNumber = created.value.number
-    issueTitle = created.value.title
-  }
-
-  const issueNum = targetIssueNumber
-  await asRole('keel_control', async (c) => {
-    for (const item of candidateTasks) {
-      const wfLock = await lockWorkflowForTaskResumeInTx(c, item.task_id)
-      if (!wfLock.ok) continue
-      const locked = (
-        await c.query<ManagedTicketTask>(
-          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
-          [item.task_id],
-        )
-      ).rows[0]
-      if (locked === undefined) continue
-      if (['DONE', 'MERGED', 'FAILED', 'CANCELLED'].includes(locked.status)) continue
-      if (parseSystemicWaitIssueNumber(locked.last_error) === issueNum) continue
-
-      await blockPendingActionsInTx(
-        c,
-        locked.id,
-        `挂载系统级修复单 #${issueNum}（${input.rootCauseCode}）`,
-        input.now,
-      ).catch(() => undefined)
-
-      if (locked.status !== 'PAUSED') {
-        assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
-      }
-      const nextGen = Number(locked.control_generation) + 1
-      const waitMeta: SystemicWaitMetadata = {
-        issue_number: issueNum,
-        issue_title: issueTitle,
-        fingerprint,
-        root_cause_code: input.rootCauseCode,
-        ...(input.compatibleFixHint?.startsWith('runtime:')
-          ? { compatible_runtime_version: input.compatibleFixHint.slice('runtime:'.length).trim() }
-          : input.runtimeVersion !== undefined
-            ? { compatible_runtime_version: input.runtimeVersion }
-            : {}),
-        baseline_commit: locked.baseline_commit,
-        linked_at: input.now,
-      }
-      const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
-        systemicWait: waitMeta,
-      })
-      await c.query(
-        `UPDATE managed_ticket_task
-         SET status='PAUSED',
-             pending_decision_id=NULL,
-             pending_decision_revision=NULL,
-             control_generation=$2,
-             lease_token=NULL,
-             lease_until=NULL,
-             last_error=$3,
-             handoff=$4::jsonb,
-             updated_at=$5
-         WHERE id=$1`,
-        [
-          locked.id,
-          nextGen,
-          `${SYSTEMIC_WAIT_PREFIX}${issueNum} (${input.rootCauseCode})`,
-          nextHandoff,
-          input.now,
-        ],
-      )
-      await c.query(
-        `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$2
-         WHERE managed_ticket_task_id=$1 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
-        [locked.id, input.now],
-      )
-      await ticketEvent(c, locked.id, 'ManagedSupervisorSystemicIssueLinked', {
-        issueNumber: issueNum,
-        fingerprint,
-        rootCauseCode: input.rootCauseCode,
-        affectedTaskCount: candidateTasks.length,
-        controlGeneration: nextGen,
-      })
-
-      // 确保父工作流在孤立或独立兄弟任务之间不被意外死锁
-      const node = await workflowNodeForTicketInTx(c, locked.id)
-      if (node !== null) {
-        await workflowEvent(c, node.workflow_id, 'ManagedWorkflowSystemicIssueLinked', {
-          issueNumber: issueNum,
-          rootCauseCode: input.rootCauseCode,
-          taskId: locked.id,
-        })
-      }
-    }
-  })
-
-  return issueNum
-}
-
 export async function tickTianwenSupervisor(
   deps: TianwenSupervisorDeps,
   options: TianwenSupervisorOptions = {},
 ): Promise<Result<TianwenSupervisorTickResult | null>> {
   const nowFn = deps.now ?? (() => new Date().toISOString())
 
-  // Step A: 系统级修复单已关闭的兼容对账恢复
-  const systemicReconciled = await reconcileSystemicIssueWaits(deps, options)
-  if (systemicReconciled !== null) return ok(systemicReconciled)
+  // Step A: 系统级修复台账对账（含不确定建单恢复、4 道修复证据验证与有界隔离）
+  const pageSize = Math.min(
+    MAX_SUPERVISOR_PAGE_SIZE,
+    Math.max(1, Math.trunc(options.pageSize ?? DEFAULT_SUPERVISOR_PAGE_SIZE)),
+  )
+  const systemicOutcome = await reconcileSystemicIncidents({
+    ...(options.taskId === undefined ? {} : { taskId: options.taskId }),
+    ...(options.repoId === undefined ? {} : { repoId: options.repoId }),
+    pageSize,
+    ...(deps.issueGateway === undefined ? {} : { issueGateway: deps.issueGateway }),
+    ...(deps.pullRequestStates === undefined ? {} : { pullRequestStates: deps.pullRequestStates }),
+    ...(deps.requiredChecks === undefined ? {} : { requiredChecks: deps.requiredChecks }),
+    ...(deps.componentVersions === undefined ? {} : { componentVersions: deps.componentVersions }),
+    ...(deps.runtimeVersion === undefined ? {} : { runtimeVersion: deps.runtimeVersion }),
+    ...(deps.systemicFaultProbe === undefined
+      ? {}
+      : { systemicFaultProbe: deps.systemicFaultProbe }),
+    ...(deps.upgradeChannel === undefined ? {} : { upgradeChannel: deps.upgradeChannel }),
+    ...(deps.systemicHealing === undefined ? {} : { healingConfig: deps.systemicHealing }),
+    now: nowFn(),
+  })
+  if (systemicOutcome !== null) {
+    return ok({
+      kind: systemicOutcome.kind,
+      ...(systemicOutcome.taskId === undefined ? {} : { taskId: systemicOutcome.taskId }),
+      ...(systemicOutcome.issueNumber === null ? {} : { issueNumber: systemicOutcome.issueNumber }),
+      action: systemicOutcome.action,
+      status: systemicOutcome.status,
+      detail: systemicOutcome.detail,
+    })
+  }
 
   // Step B: 扫描非正常推进/非人工暂停/无活跃 DecisionRequest 的异常任务（SQL 下推 + 公平有界可续扫）
   const { candidates, scanStats } = await asRole('keel_control', (c) =>
@@ -5043,6 +4696,12 @@ export async function tickTianwenSupervisor(
 
     const decision = validatedDecision.value
     const plan = decision.supervision_plan
+    const preSettleNow = nowFn()
+    const settlementComponentVersions = await resolveLiveComponentVersions(
+      deps.componentVersions,
+      deps.runtimeVersion,
+      preSettleNow,
+    )
 
     // Step F: Phase 3 Control Plane 校验并执行
     const settled = await asRole('keel_control', async (c) => {
@@ -5348,516 +5007,616 @@ export async function tickTianwenSupervisor(
         }
       }
 
-      switch (plan.recommended_action) {
-        case 'reobserve_checks': {
-          const target = (
-            await c.query<{ id: string; deadline_at: string; created_at: string }>(
-              `SELECT id, deadline_at, created_at FROM managed_check_target
+      const switchOutcome = await (async (): Promise<{
+        readonly kind: 'rejected' | 'rescued'
+        readonly status: string
+        readonly action: SupervisoryOptionAction | 'expand_scope_followup_workflow'
+        readonly detail: string
+        readonly workflowId?: string
+        readonly plan?: typeof plan
+      }> => {
+        switch (plan.recommended_action) {
+          case 'reobserve_checks': {
+            const target = (
+              await c.query<{ id: string; deadline_at: string; created_at: string }>(
+                `SELECT id, deadline_at, created_at FROM managed_check_target
                WHERE task_id=$1 ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`,
-              [locked.id],
-            )
-          ).rows[0]
-          if (target === undefined) {
-            return rejectActionWithAudit('当前任务没有绑定的 managed_check_target，无法重观测')
-          }
-          await c.query(
-            `UPDATE managed_check_target
+                [locked.id],
+              )
+            ).rows[0]
+            if (target === undefined) {
+              return rejectActionWithAudit('当前任务没有绑定的 managed_check_target，无法重观测')
+            }
+            await c.query(
+              `UPDATE managed_check_target
              SET status='CHECKING', next_attempt_at=$2,
                  reobserve_deadline_at=($2::timestamptz + ($3::timestamptz - $4::timestamptz)),
                  updated_at=$2
              WHERE id=$1`,
-            [target.id, settleTime, target.deadline_at, target.created_at],
-          )
-          assertManagedTicketStatusTransition(locked.status, 'CHECKING', 'SupervisorReobserve')
-          await c.query(
-            `UPDATE managed_ticket_task
+              [target.id, settleTime, target.deadline_at, target.created_at],
+            )
+            assertManagedTicketStatusTransition(locked.status, 'CHECKING', 'SupervisorReobserve')
+            await c.query(
+              `UPDATE managed_ticket_task
              SET status='CHECKING', pending_decision_id=NULL, pending_decision_revision=NULL,
                  control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=NULL,
                  handoff=$3::jsonb,
                  updated_at=$4
              WHERE id=$1`,
-            [
-              locked.id,
-              nextGen,
-              mergeSupervisionHandoffJson(locked.handoff, {
-                clearFailover: true,
-                activeRescue: activeRescueRecord,
-              }),
-              settleTime,
-            ],
-          )
-          await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
-            action: 'reobserve_checks',
-            targetId: target.id,
-            requestId: currentReq.id,
-            controlGeneration: nextGen,
-          })
-          return {
-            kind: 'rescued' as const,
-            status: 'CHECKING',
-            action: 'reobserve_checks',
-            detail: '已授权重新观测 PR required checks',
-            plan,
+              [
+                locked.id,
+                nextGen,
+                mergeSupervisionHandoffJson(locked.handoff, {
+                  clearFailover: true,
+                  activeRescue: activeRescueRecord,
+                }),
+                settleTime,
+              ],
+            )
+            await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+              action: 'reobserve_checks',
+              targetId: target.id,
+              requestId: currentReq.id,
+              controlGeneration: nextGen,
+            })
+            return {
+              kind: 'rescued' as const,
+              status: 'CHECKING',
+              action: 'reobserve_checks',
+              detail: '已授权重新观测 PR required checks',
+              plan,
+            }
           }
-        }
 
-        case 'reverify': {
-          await invalidateNodeEvidenceIfBound(c, locked.id, 'supervisor reverify', [
-            'verify',
-            'review',
-            'land',
-          ])
-          assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
-          await c.query(
-            `UPDATE managed_ticket_task
+          case 'reverify': {
+            await invalidateNodeEvidenceIfBound(c, locked.id, 'supervisor reverify', [
+              'verify',
+              'review',
+              'land',
+            ])
+            assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
+            await c.query(
+              `UPDATE managed_ticket_task
              SET status='READY', current_stage='verify', pending_decision_id=NULL, pending_decision_revision=NULL,
                  control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=NULL,
                  handoff=$3::jsonb,
                  updated_at=$4
              WHERE id=$1`,
-            [
-              locked.id,
-              nextGen,
-              mergeSupervisionHandoffJson(locked.handoff, {
-                clearInfraBackoff: true,
-                clearFailover: true,
-                activeRescue: activeRescueRecord,
-              }),
-              settleTime,
-            ],
-          )
-          await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
-          await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
-            action: 'reverify',
-            requestId: currentReq.id,
-            controlGeneration: nextGen,
-          })
-          return {
-            kind: 'rescued' as const,
-            status: 'READY',
-            action: 'reverify',
-            detail: '已授权失效旧门禁证据并回到 verify 重验',
-            plan,
+              [
+                locked.id,
+                nextGen,
+                mergeSupervisionHandoffJson(locked.handoff, {
+                  clearInfraBackoff: true,
+                  clearFailover: true,
+                  activeRescue: activeRescueRecord,
+                }),
+                settleTime,
+              ],
+            )
+            await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
+            await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+              action: 'reverify',
+              requestId: currentReq.id,
+              controlGeneration: nextGen,
+            })
+            return {
+              kind: 'rescued' as const,
+              status: 'READY',
+              action: 'reverify',
+              detail: '已授权失效旧门禁证据并回到 verify 重验',
+              plan,
+            }
           }
-        }
 
-        case 'rework': {
-          await invalidateNodeEvidenceIfBound(c, locked.id, 'supervisor rework', [
-            'verify',
-            'review',
-            'land',
-          ])
-          const guidance = {
-            fault_class: plan.fault_class,
-            root_cause_code: plan.root_cause_code,
-            diagnosis: sanitizeText(plan.diagnosis, 1500),
-            guidance: sanitizeText(plan.guidance ?? plan.expected_effect, 1500),
-            rollback_method: sanitizeText(plan.rollback_method, 500),
-            recorded_at: settleTime,
-          }
-          assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
-          await c.query(
-            `UPDATE managed_ticket_task
+          case 'rework': {
+            await invalidateNodeEvidenceIfBound(c, locked.id, 'supervisor rework', [
+              'verify',
+              'review',
+              'land',
+            ])
+            const guidance = {
+              fault_class: plan.fault_class,
+              root_cause_code: plan.root_cause_code,
+              diagnosis: sanitizeText(plan.diagnosis, 1500),
+              guidance: sanitizeText(plan.guidance ?? plan.expected_effect, 1500),
+              rollback_method: sanitizeText(plan.rollback_method, 500),
+              recorded_at: settleTime,
+            }
+            assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
+            await c.query(
+              `UPDATE managed_ticket_task
              SET status='READY', current_stage='execute', pending_decision_id=NULL, pending_decision_revision=NULL,
                  control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=NULL,
                  handoff=$3::jsonb,
                  updated_at=$4
              WHERE id=$1`,
-            [
-              locked.id,
-              nextGen,
-              mergeSupervisionHandoffJson(locked.handoff, {
-                clearInfraBackoff: true,
-                clearFailover: true,
-                supervisorGuidance: guidance,
-                activeRescue: activeRescueRecord,
-              }),
-              settleTime,
-            ],
-          )
-          await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
-          await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
-            action: 'rework',
-            requestId: currentReq.id,
-            controlGeneration: nextGen,
-            grantedExtraAttempt: grantedAttemptWithinPolicy,
-          })
-          return {
-            kind: 'rescued' as const,
-            status: 'READY',
-            action: 'rework',
-            detail: '天问诊断指导已写入 handoff，任务恢复 READY/execute 返工修复',
-            plan,
+              [
+                locked.id,
+                nextGen,
+                mergeSupervisionHandoffJson(locked.handoff, {
+                  clearInfraBackoff: true,
+                  clearFailover: true,
+                  supervisorGuidance: guidance,
+                  activeRescue: activeRescueRecord,
+                }),
+                settleTime,
+              ],
+            )
+            await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
+            await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+              action: 'rework',
+              requestId: currentReq.id,
+              controlGeneration: nextGen,
+              grantedExtraAttempt: grantedAttemptWithinPolicy,
+            })
+            return {
+              kind: 'rescued' as const,
+              status: 'READY',
+              action: 'rework',
+              detail: '天问诊断指导已写入 handoff，任务恢复 READY/execute 返工修复',
+              plan,
+            }
           }
-        }
 
-        case 'adopt_commit': {
-          const adopted = await adoptManagedTicketCommitInTx(c, locked, settleTime)
-          if (!adopted.ok) {
-            return rejectActionWithAudit(`adopt_commit 前置校验失败：${adopted.error.detail}`)
-          }
-          assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
-          await c.query(
-            `UPDATE managed_ticket_task
+          case 'adopt_commit': {
+            const adopted = await adoptManagedTicketCommitInTx(c, locked, settleTime)
+            if (!adopted.ok) {
+              return rejectActionWithAudit(`adopt_commit 前置校验失败：${adopted.error.detail}`)
+            }
+            assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
+            await c.query(
+              `UPDATE managed_ticket_task
              SET status='READY', current_stage='verify', attempts=GREATEST(attempts,$2),
                  pending_decision_id=NULL, pending_decision_revision=NULL,
                  control_generation=$3, lease_token=NULL, lease_until=NULL, last_error=NULL,
                  handoff=$4::jsonb,
                  updated_at=$5
              WHERE id=$1`,
-            [
-              locked.id,
-              adopted.value.attempt,
-              nextGen,
-              mergeSupervisionHandoffJson(locked.handoff, {
-                clearInfraBackoff: true,
-                clearFailover: true,
-                activeRescue: activeRescueRecord,
-              }),
-              settleTime,
-            ],
-          )
-          await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
-          await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
-            action: 'adopt_commit',
-            adoptedCommit: adopted.value.commit,
-            requestId: currentReq.id,
-            controlGeneration: nextGen,
-          })
-          return {
-            kind: 'rescued' as const,
-            status: 'READY',
-            action: 'adopt_commit',
-            detail: `已校验并采纳成品提交 ${adopted.value.commit}，进入 verify`,
-            plan,
-          }
-        }
-
-        case 'reset_worktree': {
-          const assessment = await assessTicketResumeWorktree(c, locked)
-          if (assessment.kind === 'missing_worktree') {
-            return rejectActionWithAudit(`reset_worktree 失败：${assessment.detail}`)
-          }
-          let backupRef: string | undefined
-          if (assessment.kind !== 'clean') {
-            const cleaned = await snapshotAndResetWorktree(
-              locked.worktree_path,
-              assessment.expectedInput,
-              locked.id,
-              settleTime,
+              [
+                locked.id,
+                adopted.value.attempt,
+                nextGen,
+                mergeSupervisionHandoffJson(locked.handoff, {
+                  clearInfraBackoff: true,
+                  clearFailover: true,
+                  activeRescue: activeRescueRecord,
+                }),
+                settleTime,
+              ],
             )
-            if (!cleaned.ok) {
-              return rejectActionWithAudit(`reset_worktree 备份重置失败：${cleaned.error.detail}`)
-            }
-            backupRef = cleaned.value.backupRef
-            await ticketEvent(c, locked.id, 'ManagedTicketWorktreeCleaned', {
-              ...cleaned.value,
-              reason: 'supervisor_reset_worktree',
+            await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
+            await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+              action: 'adopt_commit',
+              adoptedCommit: adopted.value.commit,
+              requestId: currentReq.id,
+              controlGeneration: nextGen,
             })
+            return {
+              kind: 'rescued' as const,
+              status: 'READY',
+              action: 'adopt_commit',
+              detail: `已校验并采纳成品提交 ${adopted.value.commit}，进入 verify`,
+              plan,
+            }
           }
-          await invalidateNodeEvidenceIfBound(c, locked.id, 'supervisor reset_worktree', [
-            'execute',
-            'verify',
-            'review',
-            'land',
-          ])
-          assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
-          await c.query(
-            `UPDATE managed_ticket_task
+
+          case 'reset_worktree': {
+            const assessment = await assessTicketResumeWorktree(c, locked)
+            if (assessment.kind === 'missing_worktree') {
+              return rejectActionWithAudit(`reset_worktree 失败：${assessment.detail}`)
+            }
+            let backupRef: string | undefined
+            if (assessment.kind !== 'clean') {
+              const cleaned = await snapshotAndResetWorktree(
+                locked.worktree_path,
+                assessment.expectedInput,
+                locked.id,
+                settleTime,
+              )
+              if (!cleaned.ok) {
+                return rejectActionWithAudit(`reset_worktree 备份重置失败：${cleaned.error.detail}`)
+              }
+              backupRef = cleaned.value.backupRef
+              await ticketEvent(c, locked.id, 'ManagedTicketWorktreeCleaned', {
+                ...cleaned.value,
+                reason: 'supervisor_reset_worktree',
+              })
+            }
+            await invalidateNodeEvidenceIfBound(c, locked.id, 'supervisor reset_worktree', [
+              'execute',
+              'verify',
+              'review',
+              'land',
+            ])
+            assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
+            await c.query(
+              `UPDATE managed_ticket_task
              SET status='READY', current_stage='execute',
                  pending_decision_id=NULL, pending_decision_revision=NULL,
                  control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=NULL,
                  handoff=$3::jsonb,
                  updated_at=$4
              WHERE id=$1`,
-            [
-              locked.id,
-              nextGen,
-              mergeSupervisionHandoffJson(locked.handoff, {
-                clearInfraBackoff: true,
-                clearFailover: true,
-                activeRescue: activeRescueRecord,
-              }),
-              settleTime,
-            ],
-          )
-          await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
-          await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
-            action: 'reset_worktree',
-            ...(backupRef === undefined ? {} : { backupRef }),
-            requestId: currentReq.id,
-            controlGeneration: nextGen,
-          })
-          return {
-            kind: 'rescued' as const,
-            status: 'READY',
-            action: 'reset_worktree',
-            detail:
-              backupRef === undefined
-                ? '工作区已干净并重置为 READY/execute'
-                : `已备份漂移现场至 ${backupRef} 并重置恢复为 READY/execute`,
-            plan,
-          }
-        }
-
-        case 'expand_scope': {
-          const rawPaths = plan.expand_scope_paths ?? []
-          const normalized = normalizedScopePaths(rawPaths)
-          if (!normalized.ok || normalized.value.length === 0) {
-            return rejectActionWithAudit('expand_scope 缺少合法的 expand_scope_paths')
-          }
-          const binding = await getRepoBinding(locked.repo_id, c)
-          const protectedList =
-            binding === null
-              ? []
-              : [
-                  ...effectiveProtectedPaths(binding.protected_paths),
-                  ...(binding.autonomy_preset === 'high_autonomy'
-                    ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS
-                    : []),
-                ]
-          const hitSensitive = normalized.value.filter((p) =>
-            protectedList.some((pattern) => matchesProtectedPath(p, pattern)),
-          )
-          if (hitSensitive.length > 0) {
-            return rejectActionWithAudit(
-              `expand_scope 路径命中保护/敏感路径 [${hitSensitive.join(', ')}]，禁止自动扩圈`,
-            )
-          }
-          const parallelConflicts = await findParallelActiveScopeConflictsInTx(
-            c,
-            locked.repo_id,
-            locked.id,
-            normalized.value,
-          )
-          if (parallelConflicts.length > 0) {
-            const preview = parallelConflicts
-              .slice(0, 4)
-              .map((item) => `${item.ticketId}(${item.conflictingScope})`)
-              .join(', ')
-            return rejectActionWithAudit(
-              `expand_scope 路径与活跃并行任务 [${preview}] 写入范围冲突，拒绝自动扩圈`,
-            )
-          }
-          const expanded = await expandManagedTicketScopeInTx(
-            c,
-            locked,
-            normalized.value,
-            nextGen,
-            { autoExpanded: true, reason: 'supervisor_expand_scope' },
-          )
-          if (!expanded.ok) {
-            const spawned = await spawnControlledScopeFollowupWorkflowInTx(c, {
-              task: locked,
-              rawPaths: normalized.value,
-              activePolicies: filterActiveDelegationPolicies(policies, settleTime),
-              now: settleTime,
-              rationale: plan.diagnosis,
-            })
-            if (!spawned.ok) {
-              return rejectActionWithAudit(`expand_scope 越界被拒：${spawned.error.detail}`)
-            }
-            assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
-            const followupErr = `${SCOPE_FOLLOWUP_ERROR_PREFIX}${spawned.value.childWorkflowId}`
-            await c.query(
-              `UPDATE managed_ticket_task
-               SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
-                   control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=$3,
-                   handoff=$4::jsonb,
-                   updated_at=$5
-               WHERE id=$1`,
               [
                 locked.id,
                 nextGen,
-                followupErr,
                 mergeSupervisionHandoffJson(locked.handoff, {
+                  clearInfraBackoff: true,
                   clearFailover: true,
-                  scopeFollowup: {
-                    child_workflow_id: spawned.value.childWorkflowId,
-                    parent_workflow_id: spawned.value.parentWorkflowId,
-                    requested_paths: spawned.value.requestedPaths,
-                    repo_default_scope_paths: spawned.value.repoDefaultScopePaths,
-                    created_at: settleTime,
-                  },
+                  activeRescue: activeRescueRecord,
                 }),
                 settleTime,
               ],
             )
+            await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
             await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
-              action: 'expand_scope_followup_workflow',
-              childWorkflowId: spawned.value.childWorkflowId,
-              expandedPaths: spawned.value.requestedPaths,
+              action: 'reset_worktree',
+              ...(backupRef === undefined ? {} : { backupRef }),
               requestId: currentReq.id,
               controlGeneration: nextGen,
             })
             return {
               kind: 'rescued' as const,
-              status: 'PAUSED',
-              workflowId: spawned.value.childWorkflowId,
-              action: 'expand_scope_followup_workflow',
-              detail: `扩圈超出当前工作流，已在 repo.default_scope_paths 内创建受控后续子工作流 ${spawned.value.childWorkflowId}`,
+              status: 'READY',
+              action: 'reset_worktree',
+              detail:
+                backupRef === undefined
+                  ? '工作区已干净并重置为 READY/execute'
+                  : `已备份漂移现场至 ${backupRef} 并重置恢复为 READY/execute`,
               plan,
             }
           }
-          assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
-          await c.query(
-            `UPDATE managed_ticket_task
-             SET status='READY', pending_decision_id=NULL, pending_decision_revision=NULL,
-                 control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=NULL,
-                 handoff=$3::jsonb,
-                 updated_at=$4
-             WHERE id=$1`,
-            [
-              locked.id,
-              nextGen,
-              mergeSupervisionHandoffJson(locked.handoff, {
-                clearInfraBackoff: true,
-                clearFailover: true,
-                activeRescue: activeRescueRecord,
-              }),
-              settleTime,
-            ],
-          )
-          await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
-          await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
-            action: 'expand_scope',
-            expandedPaths: expanded.value.addedPaths,
-            requestId: currentReq.id,
-            controlGeneration: nextGen,
-          })
-          return {
-            kind: 'rescued' as const,
-            status: 'READY',
-            action: 'expand_scope',
-            detail: `已在工作流总 scope 内扩展 [${expanded.value.nextScopePaths.join(', ')}] 并恢复 READY`,
-            plan,
-          }
-        }
 
-        case 'switch_diagnostic_profile': {
-          const targetProfile = plan.diagnostic_profile?.trim() ?? ''
-          if (targetProfile === '' || !allowedProfiles.includes(targetProfile)) {
-            return rejectActionWithAudit(
-              `诊断模型 profile '${targetProfile}' 不在已授权白名单 [${allowedProfiles.join(', ')}] 内`,
+          case 'expand_scope': {
+            const rawPaths = plan.expand_scope_paths ?? []
+            const normalized = normalizedScopePaths(rawPaths)
+            if (!normalized.ok || normalized.value.length === 0) {
+              return rejectActionWithAudit('expand_scope 缺少合法的 expand_scope_paths')
+            }
+            const binding = await getRepoBinding(locked.repo_id, c)
+            const protectedList =
+              binding === null
+                ? []
+                : [
+                    ...effectiveProtectedPaths(binding.protected_paths),
+                    ...(binding.autonomy_preset === 'high_autonomy'
+                      ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS
+                      : []),
+                  ]
+            const hitSensitive = normalized.value.filter((p) =>
+              protectedList.some((pattern) => matchesProtectedPath(p, pattern)),
             )
-          }
-          assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
-          await c.query(
-            `UPDATE managed_ticket_task
+            if (hitSensitive.length > 0) {
+              return rejectActionWithAudit(
+                `expand_scope 路径命中保护/敏感路径 [${hitSensitive.join(', ')}]，禁止自动扩圈`,
+              )
+            }
+            const parallelConflicts = await findParallelActiveScopeConflictsInTx(
+              c,
+              locked.repo_id,
+              locked.id,
+              normalized.value,
+            )
+            if (parallelConflicts.length > 0) {
+              const preview = parallelConflicts
+                .slice(0, 4)
+                .map((item) => `${item.ticketId}(${item.conflictingScope})`)
+                .join(', ')
+              return rejectActionWithAudit(
+                `expand_scope 路径与活跃并行任务 [${preview}] 写入范围冲突，拒绝自动扩圈`,
+              )
+            }
+            const expanded = await expandManagedTicketScopeInTx(
+              c,
+              locked,
+              normalized.value,
+              nextGen,
+              { autoExpanded: true, reason: 'supervisor_expand_scope' },
+            )
+            if (!expanded.ok) {
+              const spawned = await spawnControlledScopeFollowupWorkflowInTx(c, {
+                task: locked,
+                rawPaths: normalized.value,
+                activePolicies: filterActiveDelegationPolicies(policies, settleTime),
+                now: settleTime,
+                rationale: plan.diagnosis,
+              })
+              if (!spawned.ok) {
+                return rejectActionWithAudit(`expand_scope 越界被拒：${spawned.error.detail}`)
+              }
+              assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+              const followupErr = `${SCOPE_FOLLOWUP_ERROR_PREFIX}${spawned.value.childWorkflowId}`
+              await c.query(
+                `UPDATE managed_ticket_task
+               SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+                   control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=$3,
+                   handoff=$4::jsonb,
+                   updated_at=$5
+               WHERE id=$1`,
+                [
+                  locked.id,
+                  nextGen,
+                  followupErr,
+                  mergeSupervisionHandoffJson(locked.handoff, {
+                    clearFailover: true,
+                    scopeFollowup: {
+                      child_workflow_id: spawned.value.childWorkflowId,
+                      parent_workflow_id: spawned.value.parentWorkflowId,
+                      requested_paths: spawned.value.requestedPaths,
+                      repo_default_scope_paths: spawned.value.repoDefaultScopePaths,
+                      created_at: settleTime,
+                    },
+                  }),
+                  settleTime,
+                ],
+              )
+              await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+                action: 'expand_scope_followup_workflow',
+                childWorkflowId: spawned.value.childWorkflowId,
+                expandedPaths: spawned.value.requestedPaths,
+                requestId: currentReq.id,
+                controlGeneration: nextGen,
+              })
+              return {
+                kind: 'rescued' as const,
+                status: 'PAUSED',
+                workflowId: spawned.value.childWorkflowId,
+                action: 'expand_scope_followup_workflow',
+                detail: `扩圈超出当前工作流，已在 repo.default_scope_paths 内创建受控后续子工作流 ${spawned.value.childWorkflowId}`,
+                plan,
+              }
+            }
+            assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
+            await c.query(
+              `UPDATE managed_ticket_task
              SET status='READY', pending_decision_id=NULL, pending_decision_revision=NULL,
                  control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=NULL,
                  handoff=$3::jsonb,
                  updated_at=$4
              WHERE id=$1`,
-            [
-              locked.id,
-              nextGen,
-              mergeSupervisionHandoffJson(locked.handoff, {
-                clearInfraBackoff: true,
-                clearFailover: true,
-                diagnosticProfileOverride: targetProfile,
-                activeRescue: activeRescueRecord,
-              }),
-              settleTime,
-            ],
-          )
-          await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
-          await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
-            action: 'switch_diagnostic_profile',
-            diagnosticProfile: targetProfile,
-            requestId: currentReq.id,
-            controlGeneration: nextGen,
-          })
-          return {
-            kind: 'rescued' as const,
-            status: 'READY',
-            action: 'switch_diagnostic_profile',
-            detail: `已切换到授权诊断 profile=${targetProfile} 并恢复 READY`,
-            plan,
+              [
+                locked.id,
+                nextGen,
+                mergeSupervisionHandoffJson(locked.handoff, {
+                  clearInfraBackoff: true,
+                  clearFailover: true,
+                  activeRescue: activeRescueRecord,
+                }),
+                settleTime,
+              ],
+            )
+            await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
+            await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+              action: 'expand_scope',
+              expandedPaths: expanded.value.addedPaths,
+              requestId: currentReq.id,
+              controlGeneration: nextGen,
+            })
+            return {
+              kind: 'rescued' as const,
+              status: 'READY',
+              action: 'expand_scope',
+              detail: `已在工作流总 scope 内扩展 [${expanded.value.nextScopePaths.join(', ')}] 并恢复 READY`,
+              plan,
+            }
           }
-        }
 
-        case 'isolate_cancel':
-        case 'terminate_failed': {
-          const targetStatus = plan.recommended_action === 'isolate_cancel' ? 'CANCELLED' : 'FAILED'
-          await blockPendingActionsInTx(
-            c,
-            locked.id,
-            `天问监督${targetStatus === 'CANCELLED' ? '隔离取消' : '安全终结'}：${plan.root_cause_code}`,
-            settleTime,
-          ).catch(() => undefined)
-          assertManagedTicketStatusTransition(
-            locked.status,
-            targetStatus,
-            targetStatus === 'CANCELLED' ? 'CancelTicket' : 'SupervisorFailTicket',
-          )
-          const terminalError = sanitizeText(
-            `${targetStatus === 'CANCELLED' ? 'SUPERVISOR_ISOLATED' : 'SUPERVISOR_TERMINATED'}: ${plan.diagnosis}`,
-            1500,
-          )
-          await c.query(
-            `UPDATE managed_ticket_task
+          case 'switch_diagnostic_profile': {
+            const targetProfile = plan.diagnostic_profile?.trim() ?? ''
+            if (targetProfile === '' || !allowedProfiles.includes(targetProfile)) {
+              return rejectActionWithAudit(
+                `诊断模型 profile '${targetProfile}' 不在已授权白名单 [${allowedProfiles.join(', ')}] 内`,
+              )
+            }
+            assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
+            await c.query(
+              `UPDATE managed_ticket_task
+             SET status='READY', pending_decision_id=NULL, pending_decision_revision=NULL,
+                 control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=NULL,
+                 handoff=$3::jsonb,
+                 updated_at=$4
+             WHERE id=$1`,
+              [
+                locked.id,
+                nextGen,
+                mergeSupervisionHandoffJson(locked.handoff, {
+                  clearInfraBackoff: true,
+                  clearFailover: true,
+                  diagnosticProfileOverride: targetProfile,
+                  activeRescue: activeRescueRecord,
+                }),
+                settleTime,
+              ],
+            )
+            await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
+            await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+              action: 'switch_diagnostic_profile',
+              diagnosticProfile: targetProfile,
+              requestId: currentReq.id,
+              controlGeneration: nextGen,
+            })
+            return {
+              kind: 'rescued' as const,
+              status: 'READY',
+              action: 'switch_diagnostic_profile',
+              detail: `已切换到授权诊断 profile=${targetProfile} 并恢复 READY`,
+              plan,
+            }
+          }
+
+          case 'isolate_cancel':
+          case 'terminate_failed': {
+            const targetStatus =
+              plan.recommended_action === 'isolate_cancel' ? 'CANCELLED' : 'FAILED'
+            await blockPendingActionsInTx(
+              c,
+              locked.id,
+              `天问监督${targetStatus === 'CANCELLED' ? '隔离取消' : '安全终结'}：${plan.root_cause_code}`,
+              settleTime,
+            ).catch(() => undefined)
+            assertManagedTicketStatusTransition(
+              locked.status,
+              targetStatus,
+              targetStatus === 'CANCELLED' ? 'CancelTicket' : 'SupervisorFailTicket',
+            )
+            const terminalError = sanitizeText(
+              `${targetStatus === 'CANCELLED' ? 'SUPERVISOR_ISOLATED' : 'SUPERVISOR_TERMINATED'}: ${plan.diagnosis}`,
+              1500,
+            )
+            await c.query(
+              `UPDATE managed_ticket_task
              SET status=$2, pending_decision_id=NULL, pending_decision_revision=NULL,
                  control_generation=$3, lease_token=NULL, lease_until=NULL, last_error=$4,
                  handoff=$6::jsonb, updated_at=$5
              WHERE id=$1`,
-            [
-              locked.id,
-              targetStatus,
-              nextGen,
-              terminalError,
-              settleTime,
-              mergeSupervisionHandoffJson(locked.handoff, { clearFailover: true }),
-            ],
-          )
-          await moveWorkflowNodeAndSyncInTx(c, locked.id, targetStatus, terminalError, settleTime)
-          await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
-            action: plan.recommended_action,
-            terminalStatus: targetStatus,
-            requestId: currentReq.id,
-            controlGeneration: nextGen,
-          })
-          return {
-            kind: 'rescued' as const,
-            status: targetStatus,
-            action: plan.recommended_action,
-            detail: `已安全隔离/终结不可恢复故障任务为 ${targetStatus}`,
-            plan,
+              [
+                locked.id,
+                targetStatus,
+                nextGen,
+                terminalError,
+                settleTime,
+                mergeSupervisionHandoffJson(locked.handoff, { clearFailover: true }),
+              ],
+            )
+            await moveWorkflowNodeAndSyncInTx(c, locked.id, targetStatus, terminalError, settleTime)
+            await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+              action: plan.recommended_action,
+              terminalStatus: targetStatus,
+              requestId: currentReq.id,
+              controlGeneration: nextGen,
+            })
+            return {
+              kind: 'rescued' as const,
+              status: targetStatus,
+              action: plan.recommended_action,
+              detail: `已安全隔离/终结不可恢复故障任务为 ${targetStatus}`,
+              plan,
+            }
+          }
+          case 'escalate_human': {
+            return rejectActionWithAudit('escalate_human 不应进入执行分支')
           }
         }
-      }
-    })
+      })()
 
-    // 若本次或历次诊断标记 systemic=true，检查是否跨任务触发去重系统级修复单创建与关联
-    let linkedIssueNumber: number | null = null
-    if (plan?.systemic === true) {
-      linkedIssueNumber = await handleSystemicAggregationIfNeeded(
-        {
-          repoId: prepared.task.repo_id,
+      if (
+        switchOutcome.kind === 'rescued' &&
+        plan.systemic === true &&
+        !['isolate_cancel', 'terminate_failed'].includes(plan.recommended_action)
+      ) {
+        const seqRow = (
+          await c.query<{ max_seq: string | number }>(
+            'SELECT COALESCE(MAX(seq), 0)::bigint AS max_seq FROM managed_ticket_event WHERE task_id=$1',
+            [locked.id],
+          )
+        ).rows[0]
+        const attribution = attributeSystemicFault({
           rootCauseCode: plan.root_cause_code,
-          diagnosis: plan.diagnosis,
+          faultClass: plan.fault_class,
+          ...(plan.fault_attribution === undefined
+            ? {}
+            : { proposedAttribution: plan.fault_attribution }),
+        })
+        const sysFp = computeSystemicFingerprint({
+          attribution: attribution.attribution,
+          rootCauseCode: plan.root_cause_code,
+          originRepoId: locked.repo_id,
+        })
+        const faultSnapshot = buildActiveSystemicFaultSnapshot({
+          attribution: attribution.attribution,
+          rootCauseCode: plan.root_cause_code,
+          fingerprint: sysFp,
+          controlGeneration: nextGen,
+          diagnosedEventSeq: Number(seqRow?.max_seq ?? 0),
+          stage: locked.current_stage,
+          faultError: prepared.originalError,
+          componentFingerprint: settlementComponentVersions,
           ...(plan.compatible_fix_hint === undefined
             ? {}
             : { compatibleFixHint: plan.compatible_fix_hint }),
-          latestTaskId: prepared.task.id,
-          ...(deps.runtimeVersion === undefined ? {} : { runtimeVersion: deps.runtimeVersion }),
-          now: settleTime,
-        },
-        deps.issueGateway,
-      )
+          ...(plan.fix_probe_hint === undefined ? {} : { fixProbeHint: plan.fix_probe_hint }),
+          diagnosedAt: settleTime,
+        })
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET handoff = jsonb_set(
+             COALESCE(handoff, '{}'::jsonb),
+             '{supervision,active_systemic_fault}',
+             $2::jsonb,
+             true
+           )
+           WHERE id=$1`,
+          [locked.id, JSON.stringify(faultSnapshot)],
+        )
+      }
+
+      return switchOutcome
+    })
+
+    if (settled === undefined) {
+      return err(makeError('PROTOCOL_ERROR', '监督决策结算结果为空'))
+    }
+
+    // 若本次诊断标记 systemic=true，检查是否跨任务/跨仓触发受控聚合建单与关联
+    let systemicAggOutcome: Awaited<ReturnType<typeof aggregateAndLinkSystemicFault>> | null = null
+    if (
+      plan?.systemic === true &&
+      plan.fault_class !== 'business_or_redline_stop' &&
+      settled.kind === 'rescued' &&
+      !['isolate_cancel', 'terminate_failed'].includes(plan.recommended_action)
+    ) {
+      systemicAggOutcome = await aggregateAndLinkSystemicFault({
+        originRepoId: prepared.task.repo_id,
+        rootCauseCode: plan.root_cause_code,
+        faultClass: plan.fault_class,
+        ...(plan.fault_attribution === undefined
+          ? {}
+          : { proposedAttribution: plan.fault_attribution }),
+        diagnosis: plan.diagnosis,
+        ...(plan.compatible_fix_hint === undefined
+          ? {}
+          : { compatibleFixHint: plan.compatible_fix_hint }),
+        ...(plan.fix_probe_hint === undefined ? {} : { fixProbeHint: plan.fix_probe_hint }),
+        latestTaskId: prepared.task.id,
+        componentVersions: settlementComponentVersions,
+        ...(deps.systemicHealing === undefined ? {} : { healingConfig: deps.systemicHealing }),
+        issueGateway: deps.issueGateway,
+        now: settleTime,
+      })
     }
 
     recordServed(candidate)
-    if (linkedIssueNumber !== null) {
+    if (systemicAggOutcome !== null && systemicAggOutcome.outcome === 'investigating') {
+      return ok({
+        kind: 'systemic_investigating',
+        taskId: prepared.task.id,
+        requestId: prepared.request.id,
+        revision: prepared.request.revision,
+        ...(plan?.recommended_action === undefined ? {} : { action: plan.recommended_action }),
+        status: settled.status,
+        detail:
+          systemicAggOutcome.reason ?? '系统性故障归属尚不明确，已登记调查台账且未向任何仓库建单',
+        scanStats,
+      })
+    }
+    if (
+      systemicAggOutcome !== null &&
+      (systemicAggOutcome.outcome === 'linked' || systemicAggOutcome.outcome === 'external_wait')
+    ) {
       return ok({
         kind: 'systemic_issue_linked',
         taskId: prepared.task.id,
         requestId: prepared.request.id,
         revision: prepared.request.revision,
-        issueNumber: linkedIssueNumber,
+        ...(systemicAggOutcome.issueNumber === null
+          ? {}
+          : { issueNumber: systemicAggOutcome.issueNumber }),
         ...(plan?.recommended_action === undefined ? {} : { action: plan.recommended_action }),
         status: 'PAUSED',
-        detail: `已为同根因任务聚合并挂载去重系统修复单 #${linkedIssueNumber}，等待修复后自动对账恢复`,
+        detail:
+          systemicAggOutcome.issueNumber !== null
+            ? `已为同根因任务聚合并挂载授权修复单 #${systemicAggOutcome.issueNumber}，等待修复证据验证通过后恢复`
+            : '已为外部依赖不可用创建有界探针等待，等待依赖恢复后继续推进',
         scanStats,
       })
     }

@@ -595,9 +595,14 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
           {
             actionDeps: actionGatewayDeps(),
             pullRequestStates: provider,
+            requiredChecks: provider,
             issueGateway: provider,
             allowedProfiles: runtime.allowedProfiles,
             runtimeVersion: runtime.runtimeVersion,
+            componentVersions: runtime.componentVersions,
+            ...(runtime.systemicHealing === undefined
+              ? {}
+              : { systemicHealing: runtime.systemicHealing }),
             ...(runtime.decide === undefined ? {} : { decide: runtime.decide }),
           },
           {

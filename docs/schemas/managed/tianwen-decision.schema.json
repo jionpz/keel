@@ -118,7 +118,12 @@
         },
         "rollback_method": {"type": "string", "minLength": 1, "maxLength": 2000},
         "systemic": {"type": "boolean"},
-        "compatible_fix_hint": {"type": "string", "minLength": 1, "maxLength": 500}
+        "compatible_fix_hint": {"type": "string", "minLength": 1, "maxLength": 500},
+        "fault_attribution": {
+          "enum": ["business_project", "keel", "jstack", "jspace", "external_dependency", "unknown"]
+        },
+        "component_version": {"type": "string", "minLength": 1, "maxLength": 128},
+        "fix_probe_hint": {"type": "string", "minLength": 1, "maxLength": 500}
       }
     }
   }

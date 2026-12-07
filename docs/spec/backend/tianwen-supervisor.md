@@ -9,7 +9,7 @@
 - **Control Plane 发现并执行**：`tickTianwenSupervisor` 由 `keel serve`（`managed` 组件的 `supervise` 阶段）或运维命令 `keel managed supervise-once` 触发，基于持久事实（状态、租约、阶段历史、check target、outbox、进展指纹）识别异常。
 - **Execution Plane 只读诊断提案**：天问监督上下文经过 `sanitizeText` 脱敏（剥离凭据、签名与本机路径前缀），通过 `worker.decide` 运行，**无任何数据库写权限或 GitHub 写凭据**。
 - **Control Plane 权威核验与落库**：接纳提案前重新锁定所属工作流与任务（`lockWorkflowForTaskResumeInTx` → `FOR UPDATE SKIP LOCKED`），验证当前 `status`、`control_generation`、租约、有效 `DelegationPolicy`（含 `autonomy-supervisory-recovery`）与动作前置条件。
-- **零新表不变量**：所有监督请求、提案、决议、进展指纹、指导意见与系统修复关联均复用既有 `managed_decision_request`、`managed_tianwen_proposal`、`managed_decision_resolution`、`managed_ticket_task.handoff` 与 `managed_ticket_event` 承载。
+- **Control Plane 权威核验与持久化台账**：接纳提案前重新锁定所属工作流与任务（`lockWorkflowForTaskResumeInTx` → `FOR UPDATE SKIP LOCKED`），验证当前 `status`、`control_generation`、租约、有效 `DelegationPolicy`（含 `autonomy-supervisory-recovery`）与动作前置条件。监督请求、提案与决议复用既有 `managed_decision_request` / `managed_tianwen_proposal` / `managed_decision_resolution` / `managed_ticket_task.handoff` / `managed_ticket_event`；跨项目系统级故障的去重聚合、幂等键、不确定外部建单对账与 4 道恢复验证台账由仅允许 `keel_control` 读写的 `managed_systemic_incident`（migration `046`，`keel_execution` 零权限）承载。
 
 ---
 
@@ -111,3 +111,25 @@
    - 高自治下 `CHECK_REOBSERVE_EXHAUSTED`（授权有效时）、`HEAD_DRIFT_LIMIT` 先进入受控冷却 `PAUSED`（写入 `handoff.supervision.non_business_exit`）；`CI_REWORK_LIMIT`、`ATTEMPT_LIMIT`、冷却上限耗尽以及天问监督救援预算耗尽不再制造无意义 `WAITING_HUMAN` 或伪成功 `CANCELLED`，而是通过 `MT-061` / `MT-062` / `MT-007` / `MT-033` 安全终结为 `FAILED`（保留在 `evaluateAutonomy` 自治分母）并调用 `isolateWorkflowNodeOnNonBusinessExitInTx` 释放同工作流独立兄弟节点继续推进。
 4. **受控跨工作流技术扩圈（`spawnControlledScopeFollowupWorkflowInTx`）**：
    - 当技术必需扩圈路径超出当前 `workflow.scope_paths`，同时满足：**全部落入所有者预授权 `repo.default_scope_paths`、不命中 `protected_paths` 与敏感代码路径、未改变目标/生产风险、存在未撤销严格 `scope:` 委托策略、且通过 `findParallelActiveScopeConflictsInTx` 无活跃并行写冲突**时，在不变更已执行父工作流图（`docs/managed-state-machine.md`）的前提下插入关联 `ROUTING` 子工作流，并将当前任务置为 `PAUSED`（`SCOPE_FOLLOWUP_WORKFLOW:<childWorkflowId>`）；任一条件不满足或存在并行冲突立即 fail-closed 退回 `WAITING_HUMAN`。
+
+---
+
+## 7. 跨项目系统级自愈闭环与证据驱动恢复（#376）
+
+> 纯策略源位于 `src/control/managed/systemic-healing-policy.ts`，持久化台账与证据收集器位于 `src/control/managed/systemic-healing-store.ts`，持久化表为 `managed_systemic_incident`（仅 `keel_control` 可写，`keel_execution` 零权限）。
+
+1. **6 类可信故障归属与组件版本指纹**：
+   - `attributeSystemicFault` 交叉核验 `root_cause_code` 命名空间（`keel.*` / `jstack.*` / `jspace.*` / `business.*` / `external.*` / `unknown.*`）、`fault_class`、`fault_attribution` 与实际受影响仓库范围，将故障划分为 `business_project`、`keel`、`jstack`、`jspace`、`external_dependency`、`unknown` 6 类，并记录当前组件版本指纹（`keel`、`jstack`、`.jstack/lock.json`、`jspace`、`harness`）。
+   - **冲突与未知 Fail-Closed**：一旦信号冲突或无法归属即降级为 `unknown`，登记 `INVESTIGATING` 调查台账，**绝不向任意业务仓或框架仓写入修复单**。
+2. **所有者显式目标仓库映射与跨仓路由授权**：
+   - `resolveAuthorizedTargetRepo` 强制 `keel` / `jstack` / `jspace` 修复单只能路由至所有者显式配置（`KEEL_SYSTEMIC_TARGET_REPOS_JSON` / `KEEL_SYSTEMIC_TARGET_REPOS_FILE` / `SystemicHealingConfig.targetRepos`）且在 `repo` 表已注册并启用的目标仓库；未配置、被禁用或未注册的目标路由直接拒绝并审计 `ManagedSupervisorSystemicRouteRejected`。
+   - `business_project` 仅允许收敛于来源仓库自身；`external_dependency` 进入 `EXTERNAL_WAIT` 有界探针退避等待而不伪造代码仓修复单。
+3. **跨仓/跨任务活跃故障聚合、持久化幂等与并发保护**：
+   - 仅纳入诊断后未推进（`latest_progress_seq <= diagnosed_event_seq`）、控制代次未变、未持活跃执行租约、非健康交付状态且非显式人工暂停的任务；旧诊断快照（`active_systemic_fault`）会在 stage 推进、人工暂停/恢复和动作入队时同步清除。
+   - 聚合采用数据库 `pg_advisory_xact_lock`、唯一活跃指纹索引、epoch 级持久化 `idempotency_key`、目标仓库并发开放预算（默认 ≤ 3），以及**先按 marker 查远端再建单 + 响应丢失转 `UNCERTAIN_ISSUE` 重试对账**机制，确保并发监督、网络超限与进程重启下不重复建单。
+   - 建单正文与所有事件严格经 `sanitizeSystemicText` 剥离令牌与本机绝对路径；故障节点经 `isolateWorkflowNodeOnNonBusinessExitInTx` 隔离等待，不阻塞同仓或同工作流独立兄弟节点继续推进。
+4. **防修复任务饥饿调度**：
+   - 系统修复单携带 `keel-systemic-fix` 标签，在 `src/ingress/poller.ts` 中赋予最高 `urgent` 接入优先级，并在 `claimManagedWorkflow` / `claimManagedTicketTask` 的 `ORDER BY` 中优先于普通 backlog 认领，防止受影响业务任务占满执行位导致目标仓修复流程饥饿。
+5. **以 4 道修复证据驱动恢复（Issue 关闭仅作信号）**：
+   - `evaluateSystemicRecoveryEvidence` 要求同时满足：**① 非 `not_planned`/重复关闭且有关联修复 PR 已合入目标分支；② 修复 PR 必要 CI 检查全部核验通过；③ 对应组件实际加载了满足版本/能力要求的运行时（版本号缺失或 `unknown` 一律拒绝跳过，已合并但仍运行旧版本时进入 `FIX_MERGED_PENDING_DEPLOY` 明确记录待部署依赖，仅当显式注入预授权 `upgradeChannel` 时方可受控触发升级并记录审计与回滚索引）；④ 原故障定向探针 `systemicFaultProbe` 实测通过**。
+   - 验证失败、依赖长期不可用或超等待截止期限时，按指数退避重排并在 `maxRecoveryFailures` 次后安全收敛为 `ISOLATED`（高自治下安全终结 `FAILED` 并保留兄弟节点独立推进），杜绝无限死等与误恢复。

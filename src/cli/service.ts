@@ -42,6 +42,7 @@ import {
   type PollerMainDeps,
 } from './managed-ingress.js'
 import { createManagedTicketWorker } from './managed-worker.js'
+import { loadSystemicRuntimeSettings, type SystemicRuntimeSettings } from './supervisor-runtime.js'
 
 type FlagValue = string | number | boolean
 
@@ -185,6 +186,7 @@ function buildDefaultComponents(options: {
   readonly modelRouting: ModelRoutingSettings
   readonly now: () => string
   readonly ticketWorkers: number
+  readonly systemicSettings?: SystemicRuntimeSettings
   readonly intervals: {
     readonly managed: number
     readonly outbox: number
@@ -203,6 +205,7 @@ function buildDefaultComponents(options: {
       : options.worker
   const pushGateway = options.push ?? new GitCliPushGateway()
   const allowedProfiles = Object.keys(options.modelRouting.profiles?.profiles ?? {})
+  const systemic = options.systemicSettings ?? loadSystemicRuntimeSettings()
   const components: ServiceComponent[] = [
     {
       ...createManagedPoolComponent({
@@ -216,9 +219,14 @@ function buildDefaultComponents(options: {
             checkTimeoutMs: DEFAULT_CHECK_TIMEOUT_MS,
           },
           pullRequestStates: provider,
+          requiredChecks: provider,
           issueGateway: provider,
           allowedProfiles,
           runtimeVersion: readRuntimeVersion(),
+          componentVersions: systemic.componentVersions,
+          ...(systemic.systemicHealing === undefined
+            ? {}
+            : { systemicHealing: systemic.systemicHealing }),
           now: options.now,
         },
       }),
@@ -317,6 +325,7 @@ export async function serveMain(
     if (!model.ok) throw new Error(model.error.detail)
     const routing = loadModelRoutingSettings(process.env)
     if (!routing.ok) throw new Error(routing.error.detail)
+    const systemicSettings = loadSystemicRuntimeSettings(process.env)
     if (ingressHarness !== null) {
       const preflight = preflightModelRouting({
         harness: ingressHarness,
@@ -414,6 +423,7 @@ export async function serveMain(
         modelRouting: routing.value,
         now,
         ticketWorkers,
+        systemicSettings,
         intervals: {
           managed: positiveInteger(flags, 'managed-interval', 1_000),
           outbox: positiveInteger(flags, 'outbox-interval', 2_000),

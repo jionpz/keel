@@ -146,30 +146,43 @@ export async function claimManagedTicketTask(
     const candidates = await c.query<ManagedTicketTask>(
       `SELECT t.* FROM managed_ticket_task t
        JOIN (
-         SELECT DISTINCT ON (repo_id) id
-         FROM managed_ticket_task
-         WHERE ($1::uuid IS NULL OR id=$1)
+         SELECT DISTINCT ON (cand.repo_id) cand.id
+         FROM managed_ticket_task cand
+         WHERE ($1::uuid IS NULL OR cand.id=$1)
            AND (
              (
-               status='READY'
+               cand.status='READY'
                AND (
                  $1::uuid IS NOT NULL
-                 OR handoff->'infra_backoff'->>'retry_after' IS NULL
-                 OR (handoff->'infra_backoff'->>'retry_after')::timestamptz <= clock_timestamp()
+                 OR cand.handoff->'infra_backoff'->>'retry_after' IS NULL
+                 OR (cand.handoff->'infra_backoff'->>'retry_after')::timestamptz <= clock_timestamp()
                )
              )
-             OR (status='RUNNING' AND lease_until <= clock_timestamp())
+             OR (cand.status='RUNNING' AND cand.lease_until <= clock_timestamp())
            )
          ORDER BY
-           repo_id,
-           CASE current_stage
+           cand.repo_id,
+           CASE WHEN EXISTS (
+             SELECT 1
+             FROM managed_workflow_node n
+             JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+             JOIN managed_systemic_incident si ON si.target_repo_id = w.repo_id
+             WHERE n.ticket_task_id = cand.id
+               AND si.status IN ('OPEN', 'FIX_MERGED_PENDING_DEPLOY')
+               AND si.issue_number IS NOT NULL
+               AND (
+                 si.fix_workflow_id = w.id
+                 OR w.external_issue LIKE '%#' || si.issue_number::text
+               )
+           ) THEN 0 ELSE 1 END ASC,
+           CASE cand.current_stage
              WHEN 'land' THEN 0
              WHEN 'review' THEN 1
              WHEN 'verify' THEN 2
              ELSE 3
            END,
-           updated_at,
-           id
+           cand.updated_at,
+           cand.id
        ) fair ON fair.id=t.id
        WHERE (
          (
@@ -182,7 +195,21 @@ export async function claimManagedTicketTask(
          )
          OR (t.status='RUNNING' AND t.lease_until <= clock_timestamp())
        )
-       ORDER BY t.updated_at,t.id
+       ORDER BY
+         CASE WHEN EXISTS (
+           SELECT 1
+           FROM managed_workflow_node n
+           JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+           JOIN managed_systemic_incident si ON si.target_repo_id = w.repo_id
+           WHERE n.ticket_task_id = t.id
+             AND si.status IN ('OPEN', 'FIX_MERGED_PENDING_DEPLOY')
+             AND si.issue_number IS NOT NULL
+             AND (
+               si.fix_workflow_id = w.id
+               OR w.external_issue LIKE '%#' || si.issue_number::text
+             )
+         ) THEN 0 ELSE 1 END ASC,
+         t.updated_at,t.id
        FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
       [taskId ?? null],
     )

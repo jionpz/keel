@@ -8,6 +8,11 @@
  */
 
 import type { ManagedTicketStatus } from '../../contracts/managed.js'
+import {
+  parseSystemicExternalWaitIncidentId,
+  parseSystemicIsolatedReason,
+  SYSTEMIC_ISSUE_WAIT_PREFIX,
+} from './systemic-healing-policy.js'
 import { readTianwenFailoverState } from './tianwen-failover-policy.js'
 
 export type LivenessOwner =
@@ -126,10 +131,12 @@ export const LIFECYCLE_LIVENESS_MATRIX: readonly LifecycleLivenessRule[] = [
   {
     status: 'PAUSED',
     validWaitCondition:
-      '人工显式暂停（PAUSED:/无 code 暂停事件）或挂载有效 SYSTEMIC_ISSUE_WAIT:#<N>',
-    deadlineRule: '人工暂停无自动截止；系统依赖等待展示 linked_at + systemicWaitMaxMs',
+      '人工显式暂停（PAUSED:/无 code 暂停事件）、SYSTEMIC_ISSUE_WAIT:#<N> 或 SYSTEMIC_EXTERNAL_WAIT:<id>',
+    deadlineRule:
+      '人工暂停无自动截止；系统依赖等待展示 wait_deadline_at 或 linked_at + systemicWaitMaxMs',
     owner: 'human_operator',
-    expiredNextAction: '非人工/非系统等待的停滞 PAUSED 由确定性恢复或天问诊断推进',
+    expiredNextAction:
+      '非人工/非系统等待的停滞 PAUSED 由确定性恢复或天问诊断推进；SYSTEMIC_ISOLATED 等待根因解除',
   },
   {
     status: 'PR_OPENED',
@@ -271,7 +278,6 @@ export const MEANINGFUL_PROGRESS_EVENT_TYPES = [
 ] as const
 
 const MEANINGFUL_EVENT_SET = new Set<string>(MEANINGFUL_PROGRESS_EVENT_TYPES)
-const SYSTEMIC_WAIT_PREFIX = 'SYSTEMIC_ISSUE_WAIT:#'
 
 export function isManualPauseError(lastError: string | null | undefined): boolean {
   if (typeof lastError !== 'string' || lastError.length === 0) return false
@@ -283,7 +289,8 @@ export function isManualPauseError(lastError: string | null | undefined): boolea
 }
 
 export function parseSystemicWaitIssueNumber(lastError: string | null | undefined): number | null {
-  if (typeof lastError !== 'string' || !lastError.startsWith(SYSTEMIC_WAIT_PREFIX)) return null
+  if (typeof lastError !== 'string' || !lastError.startsWith(SYSTEMIC_ISSUE_WAIT_PREFIX))
+    return null
   const match = /^SYSTEMIC_ISSUE_WAIT:#([1-9]\d*)/.exec(lastError)
   if (match === null) return null
   const num = Number(match[1])
@@ -332,12 +339,22 @@ function extractInfraRetryAfter(handoff: unknown): string | null {
   return typeof raw === 'string' && parseMs(raw) !== null ? raw : null
 }
 
-function extractSystemicLinkedAt(handoff: unknown): string | null {
+function extractSystemicWaitInfo(handoff: unknown): {
+  readonly linkedAt: string | null
+  readonly waitDeadlineAt: string | null
+  readonly nextProbeAt: string | null
+} {
   const root = asObject(handoff)
   const sup = asObject(root?.supervision)
   const wait = asObject(sup?.systemic_wait)
-  const raw = wait?.linked_at
-  return typeof raw === 'string' && parseMs(raw) !== null ? raw : null
+  const linked = wait?.linked_at
+  const deadline = wait?.wait_deadline_at
+  const probe = wait?.next_probe_at
+  return {
+    linkedAt: typeof linked === 'string' && parseMs(linked) !== null ? linked : null,
+    waitDeadlineAt: typeof deadline === 'string' && parseMs(deadline) !== null ? deadline : null,
+    nextProbeAt: typeof probe === 'string' && parseMs(probe) !== null ? probe : null,
+  }
 }
 
 function normalizedErrorCode(lastError: string | null | undefined): string {
@@ -1054,19 +1071,43 @@ export function evaluateTicketLiveness(
       }
 
       const systemicIssue = parseSystemicWaitIssueNumber(facts.lastError)
-      if (systemicIssue !== null) {
-        const linkedMs = parseMs(extractSystemicLinkedAt(facts.handoff)) ?? updatedMs
+      const systemicExternalId = parseSystemicExternalWaitIncidentId(facts.lastError)
+      if (systemicIssue !== null || systemicExternalId !== null) {
+        const waitInfo = extractSystemicWaitInfo(facts.handoff)
+        const linkedMs = parseMs(waitInfo.linkedAt) ?? updatedMs
         return {
           status: facts.status,
           liveness_state: 'valid_wait',
           owner: 'systemic_reconciler',
-          waiting_reason: `等待系统级修复单 #${systemicIssue} 关闭与兼容验证`,
+          waiting_reason:
+            systemicIssue !== null
+              ? `等待系统级修复单 #${systemicIssue} 修复合入、CI、兼容版本与探针验证`
+              : `等待外部依赖（${systemicExternalId}）定向健康探针恢复`,
           last_meaningful_progress_at: lastMeaningful,
           last_heartbeat_at: facts.lastHeartbeatAt,
-          deadline_at: addMsIso(linkedMs, thresholds.systemicWaitMaxMs),
-          next_eligible_action: `reconcile_systemic_issue_#${systemicIssue}`,
-          next_eligible_at: null,
+          deadline_at: waitInfo.waitDeadlineAt ?? addMsIso(linkedMs, thresholds.systemicWaitMaxMs),
+          next_eligible_action:
+            systemicIssue !== null
+              ? `reconcile_systemic_issue_#${systemicIssue}`
+              : `probe_external_dependency_${systemicExternalId}`,
+          next_eligible_at: waitInfo.nextProbeAt,
           anomaly: null,
+        }
+      }
+
+      const isolatedReason = parseSystemicIsolatedReason(facts.lastError)
+      if (isolatedReason !== null) {
+        return {
+          status: facts.status,
+          liveness_state: 'anomalous',
+          owner: 'human_operator',
+          waiting_reason: `系统性自愈验证/等待达到有界上限，已安全隔离：${isolatedReason}`,
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: null,
+          next_eligible_action: 'fix_systemic_root_cause_and_reopen',
+          next_eligible_at: null,
+          anomaly: 'stalled_paused',
         }
       }
 

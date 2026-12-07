@@ -758,6 +758,14 @@ const defaultActions: ConsoleActions = {
     }
     let allowedProfiles: readonly string[] = []
     let runtimeVersion = readRuntimeVersion()
+    let systemicHealing: Awaited<
+      ReturnType<typeof resolveSupervisorRuntimeConfig>
+    >['systemicHealing']
+    let componentVersions: Awaited<
+      ReturnType<typeof resolveSupervisorRuntimeConfig>
+    >['componentVersions'] = {
+      keel: runtimeVersion,
+    }
     let decide: ManagedTicketDecisionRunner | undefined
     try {
       const runtime = await resolveSupervisorRuntimeConfig({
@@ -765,6 +773,8 @@ const defaultActions: ConsoleActions = {
       })
       allowedProfiles = runtime.allowedProfiles
       runtimeVersion = runtime.runtimeVersion
+      componentVersions = runtime.componentVersions
+      systemicHealing = runtime.systemicHealing
       decide = runtime.decide
     } catch {
       // 控制台未配置有效模型路由或 LLM 执行凭据时仍执行确定性监督恢复
@@ -780,9 +790,11 @@ const defaultActions: ConsoleActions = {
           : provider !== undefined
             ? { pullRequestStates: provider }
             : {}),
-        ...(provider === undefined ? {} : { issueGateway: provider }),
+        ...(provider === undefined ? {} : { requiredChecks: provider, issueGateway: provider }),
         allowedProfiles,
         runtimeVersion,
+        componentVersions,
+        ...(systemicHealing === undefined ? {} : { systemicHealing }),
         ...(decide === undefined ? {} : { decide }),
       },
       { taskId: ticketTaskId },

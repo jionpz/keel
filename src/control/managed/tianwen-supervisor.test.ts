@@ -22,6 +22,8 @@ import type {
   IssueComment,
   IssueCommentPage,
   IssueGateway,
+  IssueLinkedPullRequestRef,
+  IssueStateReason,
 } from '../../contracts/issue-gateway.js'
 import type { ManagedTicketDecisionRunner } from '../../contracts/managed.js'
 import type {
@@ -150,12 +152,16 @@ async function setupHighAutonomyRepo(fixture: Awaited<ReturnType<typeof initGitF
 class FakeSupervisorIssueGateway implements IssueGateway {
   readonly created: CreateIssueInput[] = []
   readonly issues = new Map<number, IssueBodySnapshot>()
+  readonly linkedPrs = new Map<number, IssueLinkedPullRequestRef[]>()
   nextNumber = 9001
 
   async getIssue(_remoteUrl: string, number: number): Promise<Result<IssueBodySnapshot>> {
     const found = this.issues.get(number)
     if (found === undefined) return makeErrorResult('NOT_FOUND', `missing issue #${number}`)
-    return ok(found)
+    return ok({
+      ...found,
+      linkedPullRequests: this.linkedPrs.get(number) ?? found.linkedPullRequests ?? [],
+    })
   }
 
   async createIssue(
@@ -169,6 +175,7 @@ class FakeSupervisorIssueGateway implements IssueGateway {
       title: input.title,
       body: input.body,
       state: 'open',
+      ...(input.labels === undefined ? {} : { labels: input.labels }),
     }
     this.issues.set(num, snapshot)
     return ok(snapshot)
@@ -186,6 +193,13 @@ class FakeSupervisorIssueGateway implements IssueGateway {
     return ok(null)
   }
 
+  async listLinkedPullRequests(
+    _remoteUrl: string,
+    number: number,
+  ): Promise<Result<readonly IssueLinkedPullRequestRef[]>> {
+    return ok(this.linkedPrs.get(number) ?? [])
+  }
+
   async createIssueComment(
     _remoteUrl: string,
     _number: number,
@@ -194,10 +208,15 @@ class FakeSupervisorIssueGateway implements IssueGateway {
     return ok({ id: 1, body: '', author: 'keel-bot', createdAt: NOW })
   }
 
-  async closeIssue(_remoteUrl: string, number: number): Promise<Result<void>> {
+  async closeIssue(
+    _remoteUrl: string,
+    number: number,
+    reason: 'completed' | 'not_planned' | 'duplicate' = 'completed',
+  ): Promise<Result<void>> {
     const existing = this.issues.get(number)
     if (existing !== undefined) {
-      this.issues.set(number, { ...existing, state: 'closed' })
+      const stateReason: IssueStateReason = reason
+      this.issues.set(number, { ...existing, state: 'closed', stateReason })
     }
     return ok(undefined)
   }
@@ -1394,11 +1413,65 @@ describe('天问主动自治监督者 (#364)', () => {
     expect(resolveTianwenProposalInTx).toBeDefined()
   })
 
-  it('多任务共同根因创建去重系统修复单、隔离影响任务让独立任务继续，修复关闭后自动对账恢复', async () => {
+  it('多任务共同根因创建去重系统修复单、隔离影响任务让独立任务继续，修复证据验证通过后自动恢复', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'keel-sup-sys-'))
     const fixture = await initGitFixture(dir)
     const { repoId, policy } = await setupHighAutonomyRepo(fixture)
+    const keelDir = await mkdtemp(join(tmpdir(), 'keel-sup-target-'))
+    const keelFixture = await initGitFixture(keelDir)
+    const { repoId: keelRepoId } = await setupHighAutonomyRepo(keelFixture)
     const issueGateway = new FakeSupervisorIssueGateway()
+    const mergeSha = 'c'.repeat(40)
+    const headSha = 'd'.repeat(40)
+    const prStates: PullRequestStateGateway = {
+      async getPullRequest(input: PullRequestStateInput): Promise<Result<PullRequestState>> {
+        return ok({
+          number: input.number,
+          url: `https://github.com/org/keel/pull/${input.number}`,
+          state: 'closed',
+          merged: true,
+          mergedAt: NOW,
+          mergeSha,
+          closedAt: NOW,
+          headSha,
+          baseBranch: 'main',
+          headBranch: 'ai/fix-9001',
+        })
+      },
+    }
+    const reqChecks: RequiredCheckGateway = {
+      async observeRequiredChecks(
+        input: RequiredCheckObservationInput,
+      ): Promise<Result<RequiredCheckSnapshot>> {
+        return ok({
+          repoId: input.repoId,
+          repo: 'org/keel',
+          remoteUrl: input.remoteUrl,
+          prNumber: input.prNumber,
+          prUrl: `https://github.com/org/keel/pull/${input.prNumber}`,
+          prState: 'closed',
+          prMerged: true,
+          headBranch: 'ai/fix-9001',
+          baseBranch: 'main',
+          headSha: input.expectedHeadSha ?? headSha,
+          observedAt: input.observedAt,
+          checks: [
+            {
+              name: 'ci/check',
+              source: 'check_run',
+              conclusion: 'success',
+              externalId: '1',
+              detailsUrl: null,
+            },
+          ],
+        })
+      },
+    }
+    const systemicHealing = {
+      targetRepos: {
+        keel: { repoId: keelRepoId, remoteUrl: keelFixture.remoteUrl, enabled: true },
+      },
+    }
 
     const t1 = await createSingleNodeTask({
       baseDir: dir,
@@ -1448,6 +1521,7 @@ describe('天问主动自治监督者 (#364)', () => {
             plan: {
               fault_class: 'systemic_keel_defect',
               root_cause_code: 'keel.verify.runner_defect',
+              fault_attribution: 'keel',
               diagnosis: '验证运行器存在系统性回归（已影响同仓多单）',
               guidance: '等待系统修复后重验',
               expected_effect: '聚合单一修复 Issue 并等待修复上线对账恢复',
@@ -1463,7 +1537,7 @@ describe('天问主动自治监督者 (#364)', () => {
 
     // 第 1 个故障单诊断完成（影响数=1，未建系统单）
     const r1 = await tickTianwenSupervisor(
-      { decide: decideSystemic, issueGateway, runtimeVersion: '0.7.4' },
+      { decide: decideSystemic, issueGateway, runtimeVersion: '0.7.4', systemicHealing },
       { taskId: t1.taskId },
     )
     expect(r1.ok).toBe(true)
@@ -1471,7 +1545,7 @@ describe('天问主动自治监督者 (#364)', () => {
 
     // 第 2 个同根因故障单触发聚合：只建 1 张去重修复单并同步挂起 t1/t2
     const r2 = await tickTianwenSupervisor(
-      { decide: decideSystemic, issueGateway, runtimeVersion: '0.7.4' },
+      { decide: decideSystemic, issueGateway, runtimeVersion: '0.7.4', systemicHealing },
       { taskId: t2.taskId },
     )
     expect(r2.ok).toBe(true)
@@ -1483,7 +1557,7 @@ describe('天问主动自治监督者 (#364)', () => {
     // 验证修复单正文不包含本机路径
     expect(issueGateway.created[0]?.body).not.toContain('/Users/')
     expect(issueGateway.created[0]?.body).not.toContain('/tmp/')
-    expect(issueGateway.created[0]?.body).toContain('<!-- keel:systemic-root-cause:v1')
+    expect(issueGateway.created[0]?.body).toContain('<!-- keel:systemic-root-cause:v2')
 
     // 独立任务不受 t1/t2 系统修复单等待影响，照常执行完成
     const indTask = await getManagedTicket(independent.taskId)
@@ -1491,27 +1565,57 @@ describe('天问主动自治监督者 (#364)', () => {
 
     // 修复单尚在 open 且版本未升级：监督器不误恢复 t1/t2
     const waitPass = await tickTianwenSupervisor(
-      { decide: decideSystemic, issueGateway, runtimeVersion: '0.7.4' },
+      {
+        decide: decideSystemic,
+        issueGateway,
+        pullRequestStates: prStates,
+        requiredChecks: reqChecks,
+        runtimeVersion: '0.7.4',
+        systemicHealing,
+      },
       { repoId },
     )
     expect(waitPass.ok).toBe(true)
     expect(waitPass.ok && waitPass.value).toBeNull()
 
-    // 修复 Issue 关闭且兼容新版本可用：自动对账恢复 t1 & t2 为 READY
-    await issueGateway.closeIssue(fixture.remoteUrl, 9001)
-    const rec1 = await tickTianwenSupervisor(
-      { decide: decideSystemic, issueGateway, runtimeVersion: '0.8.0' },
+    // 仅关闭 Issue 但无已合并 PR：绝不误恢复
+    await issueGateway.closeIssue(keelFixture.remoteUrl, 9001, 'completed')
+    const closedWithoutPr = await tickTianwenSupervisor(
+      {
+        decide: decideSystemic,
+        issueGateway,
+        pullRequestStates: prStates,
+        requiredChecks: reqChecks,
+        runtimeVersion: '0.8.0',
+        systemicHealing: { ...systemicHealing, probeBackoffBaseMs: 0 },
+      },
       { repoId },
     )
-    expect(rec1.ok).toBe(true)
-    expect(rec1.ok && rec1.value?.kind).toBe('systemic_reconciled')
+    expect(closedWithoutPr.ok).toBe(true)
+    expect(closedWithoutPr.ok && closedWithoutPr.value?.kind).toBe('systemic_recovery_blocked')
 
-    const rec2 = await tickTianwenSupervisor(
-      { decide: decideSystemic, issueGateway, runtimeVersion: '0.8.0' },
+    // 绑定已合并修复 PR + CI 全绿 + 兼容新版本 0.8.0 + 探针通过：自动恢复 t1 & t2 为 READY
+    issueGateway.linkedPrs.set(9001, [
+      { number: 301, merged: true, mergeCommitSha: mergeSha, headSha },
+    ])
+    const rec = await tickTianwenSupervisor(
+      {
+        decide: decideSystemic,
+        issueGateway,
+        pullRequestStates: prStates,
+        requiredChecks: reqChecks,
+        runtimeVersion: '0.8.0',
+        systemicFaultProbe: async (p) => ({
+          passed: true,
+          summary: 'verified runner fix',
+          checkedAt: p.now,
+        }),
+        systemicHealing,
+      },
       { repoId },
     )
-    expect(rec2.ok).toBe(true)
-    expect(rec2.ok && rec2.value?.kind).toBe('systemic_reconciled')
+    expect(rec.ok).toBe(true)
+    expect(rec.ok && rec.value?.kind).toBe('systemic_reconciled')
 
     const t1After = await getManagedTicket(t1.taskId)
     const t2After = await getManagedTicket(t2.taskId)

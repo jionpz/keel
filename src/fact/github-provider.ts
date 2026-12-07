@@ -41,6 +41,8 @@ import type {
   IssueComment,
   IssueCommentPage,
   IssueGateway,
+  IssueLinkedPullRequestRef,
+  IssueStateReason,
 } from '../contracts/issue-gateway.js'
 import type {
   PullRequestCommitInput,
@@ -124,6 +126,7 @@ export interface IssueInfo {
   readonly body: string
   readonly labels: readonly string[]
   readonly state: 'open' | 'closed'
+  readonly stateReason?: IssueStateReason
   /** GitHub 返回的关闭时间；open 时为 null。对账把它写进取消证据，不本地推断 */
   readonly closedAt: string | null
   readonly isPullRequest: boolean
@@ -1881,6 +1884,9 @@ export class GitHubProvider
       title?: unknown
       body?: unknown
       state?: unknown
+      state_reason?: unknown
+      closed_at?: unknown
+      labels?: unknown
       author_association?: unknown
       updated_at?: unknown
       user?: { login?: unknown } | null
@@ -1895,11 +1901,18 @@ export class GitHubProvider
         makeError('PROTOCOL_ERROR', `创建 Issue 响应无效（HTTP ${response.value.status}）`),
       )
     }
+    const labels = labelNames(raw.labels)
+    const stateReason = parseIssueStateReason(raw.state_reason)
     return ok({
       number: raw.number,
       title: raw.title,
       body: typeof raw.body === 'string' ? raw.body : '',
       state: raw.state === 'closed' ? 'closed' : 'open',
+      ...(stateReason === undefined ? {} : { stateReason }),
+      ...(labels.length > 0 ? { labels } : {}),
+      ...(typeof raw.closed_at === 'string' || raw.closed_at === null
+        ? { closedAt: raw.closed_at }
+        : {}),
       ...(typeof raw.user?.login === 'string' ? { author: raw.user.login } : {}),
       ...(typeof raw.author_association === 'string'
         ? { authorAssociation: raw.author_association }
@@ -1941,6 +1954,9 @@ export class GitHubProvider
           title?: unknown
           body?: unknown
           state?: unknown
+          state_reason?: unknown
+          closed_at?: unknown
+          labels?: unknown
           pull_request?: unknown
           author_association?: unknown
           updated_at?: unknown
@@ -1950,11 +1966,18 @@ export class GitHubProvider
         if (typeof item.number !== 'number' || typeof item.title !== 'string') continue
         const bodyText = typeof item.body === 'string' ? item.body : ''
         if (bodyText.includes(trimmed)) {
+          const labels = labelNames(item.labels)
+          const stateReason = parseIssueStateReason(item.state_reason)
           return ok({
             number: item.number,
             title: item.title,
             body: bodyText,
             state: item.state === 'closed' ? 'closed' : 'open',
+            ...(stateReason === undefined ? {} : { stateReason }),
+            ...(labels.length > 0 ? { labels } : {}),
+            ...(typeof item.closed_at === 'string' || item.closed_at === null
+              ? { closedAt: item.closed_at }
+              : {}),
             ...(typeof item.user?.login === 'string' ? { author: item.user.login } : {}),
             ...(typeof item.author_association === 'string'
               ? { authorAssociation: item.author_association }
@@ -2009,6 +2032,105 @@ export class GitHubProvider
     return response.value.status === 200 && comment !== null
       ? ok(comment)
       : err(makeError('PROTOCOL_ERROR', `更新评论响应无效（HTTP ${response.value.status}）`))
+  }
+
+  /** 查询与指定 Issue 通过 timeline（cross-referenced/connected/closed）关联的修复 PR 引用。 */
+  async listLinkedPullRequests(
+    remoteUrl: string,
+    number: number,
+  ): Promise<Result<readonly IssueLinkedPullRequestRef[]>> {
+    const parsed = parseRemoteUrl(remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo } = parsed.value
+    const response = await this.request(
+      host,
+      `/repos/${owner}/${repo}/issues/${number}/timeline?per_page=100`,
+    )
+    if (!response.ok) return response
+    if (
+      response.value.status === 404 ||
+      response.value.status === 410 ||
+      response.value.status === 501
+    ) {
+      return ok([])
+    }
+    if (response.value.status !== 200 || !Array.isArray(response.value.json)) {
+      return err(
+        makeError(
+          'PROTOCOL_ERROR',
+          `查询 Issue 时间线关联 PR 响应无效（HTTP ${response.value.status}）`,
+        ),
+      )
+    }
+    const byNumber = new Map<number, IssueLinkedPullRequestRef>()
+    for (const raw of response.value.json) {
+      if (typeof raw !== 'object' || raw === null) continue
+      const evt = raw as {
+        event?: unknown
+        commit_id?: unknown
+        source?: { issue?: Record<string, unknown> | null } | null
+        subject?: Record<string, unknown> | null
+        pull_request?: Record<string, unknown> | null
+      }
+      const candidate =
+        evt.source?.issue ?? evt.pull_request ?? evt.subject ?? (raw as Record<string, unknown>)
+      const prRaw = candidate.pull_request
+      const isPrCandidate =
+        evt.event === 'connected' ||
+        evt.event === 'cross-referenced' ||
+        (prRaw !== undefined && prRaw !== null && typeof prRaw === 'object')
+      if (!isPrCandidate || typeof candidate.number !== 'number' || candidate.number <= 0) {
+        if (evt.event === 'cross-referenced' && prRaw === undefined) continue
+      }
+      if (
+        typeof candidate.number !== 'number' ||
+        !Number.isSafeInteger(candidate.number) ||
+        candidate.number <= 0 ||
+        prRaw === undefined ||
+        prRaw === null ||
+        typeof prRaw !== 'object'
+      ) {
+        continue
+      }
+      const prMeta = prRaw as {
+        merged_at?: unknown
+        html_url?: unknown
+        url?: unknown
+        merge_commit_sha?: unknown
+      }
+      const merged = typeof prMeta.merged_at === 'string' && prMeta.merged_at.trim() !== ''
+      const mergeCommitSha =
+        typeof prMeta.merge_commit_sha === 'string'
+          ? prMeta.merge_commit_sha
+          : typeof evt.commit_id === 'string'
+            ? evt.commit_id
+            : null
+      const url =
+        typeof candidate.html_url === 'string'
+          ? candidate.html_url
+          : typeof prMeta.html_url === 'string'
+            ? prMeta.html_url
+            : undefined
+      const state =
+        candidate.state === 'closed' ? 'closed' : candidate.state === 'open' ? 'open' : undefined
+      const prev = byNumber.get(candidate.number)
+      byNumber.set(candidate.number, {
+        number: candidate.number,
+        ...(url !== undefined ? { url } : prev?.url !== undefined ? { url: prev.url } : {}),
+        ...(state !== undefined
+          ? { state }
+          : prev?.state !== undefined
+            ? { state: prev.state }
+            : {}),
+        ...(merged || prev?.merged === true ? { merged: true } : {}),
+        ...(mergeCommitSha !== null
+          ? { mergeCommitSha }
+          : prev?.mergeCommitSha !== undefined
+            ? { mergeCommitSha: prev.mergeCommitSha }
+            : {}),
+      })
+    }
+    return ok([...byNumber.values()])
   }
 
   /** 查询仍未关闭的前置依赖 issue 编号列表；若服务端未启用依赖端点则退回空数组。 */
@@ -2087,6 +2209,7 @@ export class GitHubProvider
       title?: string
       body?: string | null
       state?: string
+      state_reason?: unknown
       closed_at?: string | null
       updated_at?: string | null
       author_association?: string | null
@@ -2117,6 +2240,7 @@ export class GitHubProvider
       typeof raw.updated_at === 'string' && raw.updated_at.trim() !== ''
         ? raw.updated_at
         : undefined
+    const stateReason = parseIssueStateReason(raw.state_reason)
 
     return ok({
       number: raw.number,
@@ -2124,6 +2248,7 @@ export class GitHubProvider
       body: raw.body ?? '',
       labels: Array.isArray(raw.labels) ? raw.labels.map((l) => l.name) : [],
       state: raw.state === 'closed' ? 'closed' : 'open',
+      ...(stateReason === undefined ? {} : { stateReason }),
       closedAt: typeof raw.closed_at === 'string' ? raw.closed_at : null,
       isPullRequest: raw.pull_request !== undefined,
       openBlockers: openBlockers.value,
@@ -2205,6 +2330,14 @@ function parseOpenBlockers(raw: unknown): Result<number | null> {
     return err(makeError('PROTOCOL_ERROR', 'Issue 依赖摘要缺少非负整数 blocked_by'))
   }
   return ok(blockedBy)
+}
+
+function parseIssueStateReason(raw: unknown): IssueStateReason | undefined {
+  if (raw === null) return null
+  if (raw === 'completed' || raw === 'not_planned' || raw === 'reopened' || raw === 'duplicate') {
+    return raw
+  }
+  return undefined
 }
 
 function labelNames(raw: unknown): readonly string[] {

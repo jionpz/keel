@@ -362,10 +362,32 @@ export async function claimManagedWorkflow(
          SELECT DISTINCT ON (candidate.repo_id) candidate.id
          FROM managed_workflow candidate
          WHERE ${workflowClaimEligibilitySql('candidate')}
-         ORDER BY candidate.repo_id,candidate.updated_at,candidate.id
+         ORDER BY candidate.repo_id,
+           CASE WHEN EXISTS (
+             SELECT 1 FROM managed_systemic_incident si
+             WHERE si.target_repo_id = candidate.repo_id
+               AND si.status IN ('OPEN', 'FIX_MERGED_PENDING_DEPLOY')
+               AND si.issue_number IS NOT NULL
+               AND (
+                 si.fix_workflow_id = candidate.id
+                 OR candidate.external_issue LIKE '%#' || si.issue_number::text
+               )
+           ) THEN 0 ELSE 1 END ASC,
+           candidate.updated_at,candidate.id
        ) fair ON fair.id=w.id
        WHERE ${workflowClaimEligibilitySql('w')}
-       ORDER BY w.updated_at,w.id
+       ORDER BY
+         CASE WHEN EXISTS (
+           SELECT 1 FROM managed_systemic_incident si
+           WHERE si.target_repo_id = w.repo_id
+             AND si.status IN ('OPEN', 'FIX_MERGED_PENDING_DEPLOY')
+             AND si.issue_number IS NOT NULL
+             AND (
+               si.fix_workflow_id = w.id
+               OR w.external_issue LIKE '%#' || si.issue_number::text
+             )
+         ) THEN 0 ELSE 1 END ASC,
+         w.updated_at,w.id
        FOR UPDATE OF w SKIP LOCKED
        LIMIT 1`,
       [workflowId ?? null, JSON.stringify(TICKET_NODE_STATUS), skipInlineTicket],
@@ -1018,12 +1040,14 @@ export async function isolateWorkflowNodeOnNonBusinessExitInTx(
   ).rows[0]
   if (node === undefined || ['ARCHIVED', 'CANCELLED'].includes(node.status)) return
 
-  await c.query(
-    `UPDATE managed_workflow_node
-     SET status='FAILED', last_error=$2, updated_at=$3
-     WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
-    [node.id, lastError, now],
-  )
+  if (node.status !== 'FAILED') {
+    await c.query(
+      `UPDATE managed_workflow_node
+       SET status='FAILED', last_error=$2, updated_at=$3
+       WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED','FAILED')`,
+      [node.id, lastError, now],
+    )
+  }
 
   const wf = (
     await c.query<{ status: string; last_error: string | null }>(
