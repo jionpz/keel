@@ -34,6 +34,7 @@ export type LivenessAnomalyKind =
   | 'desynced_check_ready'
   | 'stalled_pr_ready'
   | 'orphaned_waiting_human'
+  | 'recheck_waiting_human'
   | 'expired_decision_wait'
   | 'expired_supervisor_decision'
   | 'expired_lease_stall'
@@ -225,6 +226,7 @@ export interface TicketLivenessFacts {
   readonly hasManualPauseEvent: boolean
   readonly worktreeAnomalyKind: 'adoptable_commit' | 'drifted' | 'missing_worktree' | null
   readonly recentFailedStageCount: number
+  readonly waitingHumanReevalEligible?: boolean
 }
 
 /** 纯心跳遥测 kind 集合：这些信号只证明进程存活，不算有效业务进展。 */
@@ -660,6 +662,20 @@ export function evaluateTicketLiveness(
           anomaly: null,
         }
       }
+      if (facts.waitingHumanReevalEligible === true) {
+        return {
+          status: facts.status,
+          liveness_state: 'anomalous',
+          owner: 'tianwen_supervisor',
+          waiting_reason: '策略或事实已更新（或到达复查周期），待重新评估既有人工等待请求',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: facts.activeDecisionExpiresAt,
+          next_eligible_action: 'reevaluate_waiting_human',
+          next_eligible_at: nowIso,
+          anomaly: 'recheck_waiting_human',
+        }
+      }
       return {
         status: facts.status,
         liveness_state: 'valid_wait',
@@ -1000,6 +1016,43 @@ export function evaluateTicketLiveness(
     }
 
     case 'PAUSED': {
+      if (
+        typeof facts.lastError === 'string' &&
+        facts.lastError.startsWith('SCOPE_FOLLOWUP_WORKFLOW:')
+      ) {
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'tianwen_supervisor',
+          waiting_reason: '已生成受控跨工作流技术扩圈子工作流，等待子流程衔接推进',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: null,
+          next_eligible_action: 'wait_for_scope_followup_workflow',
+          next_eligible_at: null,
+          anomaly: null,
+        }
+      }
+
+      const supObj = asObject(asObject(facts.handoff)?.supervision)
+      const nonBiz = asObject(supObj?.non_business_exit)
+      const nonBizRetryAt = typeof nonBiz?.next_retry_at === 'string' ? nonBiz.next_retry_at : null
+      const nonBizRetryMs = parseMs(nonBizRetryAt)
+      if (nonBiz !== null && nonBizRetryMs !== null && nonBizRetryMs > nowMs) {
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'tianwen_supervisor',
+          waiting_reason: `非业务故障冷却等待中（${String(nonBiz.code ?? 'transient')}），到期后自动对账或安全退出`,
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: nonBizRetryAt,
+          next_eligible_action: 'reconcile_non_business_cooldown',
+          next_eligible_at: nonBizRetryAt,
+          anomaly: null,
+        }
+      }
+
       const systemicIssue = parseSystemicWaitIssueNumber(facts.lastError)
       if (systemicIssue !== null) {
         const linkedMs = parseMs(extractSystemicLinkedAt(facts.handoff)) ?? updatedMs

@@ -5,7 +5,9 @@ import {
   effectiveProtectedPaths,
   evaluateMergeGovernance,
   evaluateRedline,
+  HIGH_AUTONOMY_SENSITIVE_CODE_PATHS,
   matchesProtectedPath,
+  resolveHighAutonomySensitiveGovernance,
   validateElevatedPaths,
   validateElevatedReviewMode,
   validateElevatedReviewPasses,
@@ -209,5 +211,153 @@ describe('redline-policy', () => {
         elevated: { ...elevated, mode: 'off' },
       }),
     ).toEqual({ tier: 'normal', fileCount: 1 })
+  })
+
+  it('resolveHighAutonomySensitiveGovernance 与 evaluateMergeGovernance 强制保护高自治敏感代码路径（#374）', () => {
+    // 1. conservative 模式保持原有配置不变
+    const conservative = resolveHighAutonomySensitiveGovernance({
+      targetAutonomyPreset: 'conservative',
+      prevProtectedPaths: null,
+      prevElevatedMode: null,
+      prevElevatedPaths: null,
+      prevElevatedProfile: null,
+      explicitProtectedPaths: undefined,
+      explicitElevatedMode: undefined,
+      explicitElevatedPaths: undefined,
+      explicitElevatedProfile: undefined,
+      effectivePasses: 1,
+    })
+    expect(conservative).toEqual({
+      ok: true,
+      value: {
+        protectedPaths: null,
+        elevatedPolicy: { mode: 'off', paths: null, profile: null, passes: 1 },
+        warning: null,
+      },
+    })
+
+    // 2. high_autonomy + profile 自动启用 elevated_review 并与自定义 elevated_paths 取并集
+    const withProfile = resolveHighAutonomySensitiveGovernance({
+      targetAutonomyPreset: 'high_autonomy',
+      prevProtectedPaths: null,
+      prevElevatedMode: null,
+      prevElevatedPaths: null,
+      prevElevatedProfile: null,
+      explicitProtectedPaths: undefined,
+      explicitElevatedMode: undefined,
+      explicitElevatedPaths: ['src/billing/**'],
+      explicitElevatedProfile: 'strong-reviewer',
+      effectivePasses: 2,
+    })
+    expect(withProfile.ok).toBe(true)
+    if (!withProfile.ok) return
+    expect(withProfile.value.protectedPaths).toEqual([])
+    expect(withProfile.value.elevatedPolicy.mode).toBe('on')
+    expect(withProfile.value.elevatedPolicy.profile).toBe('strong-reviewer')
+    expect(withProfile.value.elevatedPolicy.passes).toBe(2)
+    expect(withProfile.value.elevatedPolicy.paths).toEqual([
+      'src/billing/**',
+      ...HIGH_AUTONOMY_SENSITIVE_CODE_PATHS,
+    ])
+    expect(withProfile.value.warning).toBeNull()
+
+    // 3. high_autonomy 缺 profile 时强制保留 HIGH_AUTONOMY_SENSITIVE_CODE_PATHS 在 protected_paths 并输出警告
+    const withoutProfile = resolveHighAutonomySensitiveGovernance({
+      targetAutonomyPreset: 'high_autonomy',
+      prevProtectedPaths: null,
+      prevElevatedMode: null,
+      prevElevatedPaths: null,
+      prevElevatedProfile: null,
+      explicitProtectedPaths: undefined,
+      explicitElevatedMode: undefined,
+      explicitElevatedPaths: undefined,
+      explicitElevatedProfile: undefined,
+      effectivePasses: 1,
+    })
+    expect(withoutProfile.ok).toBe(true)
+    if (!withoutProfile.ok) return
+    expect(withoutProfile.value.protectedPaths).toEqual([...HIGH_AUTONOMY_SENSITIVE_CODE_PATHS])
+    expect(withoutProfile.value.elevatedPolicy.mode).toBe('off')
+    expect(withoutProfile.value.warning).toContain('--elevated-review-profile')
+
+    // 4. high_autonomy 禁止用 --elevated-review off 绕过（除非显式保留敏感 protected_paths）
+    const offBypass = resolveHighAutonomySensitiveGovernance({
+      targetAutonomyPreset: 'high_autonomy',
+      prevProtectedPaths: [],
+      prevElevatedMode: 'on',
+      prevElevatedPaths: [...HIGH_AUTONOMY_SENSITIVE_CODE_PATHS],
+      prevElevatedProfile: 'strong-reviewer',
+      explicitProtectedPaths: [],
+      explicitElevatedMode: 'off',
+      explicitElevatedPaths: undefined,
+      explicitElevatedProfile: undefined,
+      effectivePasses: 1,
+    })
+    expect(offBypass.ok).toBe(false)
+
+    // 5. 无 profile 时禁止用 --protected-paths none 清空敏感保护
+    const noneWithoutProfile = resolveHighAutonomySensitiveGovernance({
+      targetAutonomyPreset: 'high_autonomy',
+      prevProtectedPaths: null,
+      prevElevatedMode: null,
+      prevElevatedPaths: null,
+      prevElevatedProfile: null,
+      explicitProtectedPaths: [],
+      explicitElevatedMode: undefined,
+      explicitElevatedPaths: undefined,
+      explicitElevatedProfile: undefined,
+      effectivePasses: 1,
+    })
+    expect(noneWithoutProfile.ok).toBe(false)
+
+    // 6. 先无 profile 再补配 profile：从降级 protected_paths 平滑切换为 elevated_review=on
+    const upgradeProfile = resolveHighAutonomySensitiveGovernance({
+      targetAutonomyPreset: 'high_autonomy',
+      prevProtectedPaths: withoutProfile.value.protectedPaths,
+      prevElevatedMode: 'off',
+      prevElevatedPaths: null,
+      prevElevatedProfile: null,
+      explicitProtectedPaths: undefined,
+      explicitElevatedMode: undefined,
+      explicitElevatedPaths: undefined,
+      explicitElevatedProfile: 'strong-reviewer',
+      effectivePasses: 1,
+    })
+    expect(upgradeProfile.ok).toBe(true)
+    if (!upgradeProfile.ok) return
+    expect(upgradeProfile.value.protectedPaths).toEqual([])
+    expect(upgradeProfile.value.elevatedPolicy).toEqual({
+      mode: 'on',
+      paths: [...HIGH_AUTONOMY_SENSITIVE_CODE_PATHS],
+      profile: 'strong-reviewer',
+      passes: 1,
+    })
+
+    // 7. evaluateMergeGovernance 合并前防线：即使 DB protected_paths=[]，high_autonomy 缺 profile 仍 fail-closed 为 redline
+    const failClosed = evaluateMergeGovernance({
+      changedFiles: ['migrations/001.sql'],
+      autonomyPreset: 'high_autonomy',
+      redline: { protectedPaths: [], maxAutoMergeFiles: 0 },
+      elevated: { mode: 'off', paths: null, profile: null, passes: 1 },
+    })
+    expect(failClosed.tier).toBe('redline')
+    if (failClosed.tier === 'redline') {
+      expect(failClosed.redline.reasons[0]).toContain('elevated_review_profile')
+    }
+
+    // 有 profile 后转为 elevated tier（即便历史 elevated_paths 不含 migrations/** 也并集覆盖）
+    const elevatedMerge = evaluateMergeGovernance({
+      changedFiles: ['migrations/001.sql'],
+      autonomyPreset: 'high_autonomy',
+      redline: { protectedPaths: [], maxAutoMergeFiles: 0 },
+      elevated: { mode: 'on', paths: ['src/auth/**'], profile: 'strong-reviewer', passes: 1 },
+    })
+    expect(elevatedMerge).toEqual({
+      tier: 'elevated',
+      matchedFiles: ['migrations/001.sql'],
+      profile: 'strong-reviewer',
+      passes: 1,
+      fileCount: 1,
+    })
   })
 })

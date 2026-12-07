@@ -1412,7 +1412,8 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
     ).rowCount
     expect(reobservedEvent).toBe(1)
 
-    // 第 2 次继续超时 -> 消耗完单次自动重观测额度，明确升级 WAITING_HUMAN
+    // 第 2 次继续超时 -> 消耗完单次自动重观测额度：high_autonomy 授权仍有效时转受控冷却 PAUSED（非 WAITING_HUMAN），
+    // 并记录 non_business_exit；若授权撤销，则仍按红线升级 WAITING_HUMAN
     gateway.checksMode = 'timeout'
     const secondFail = await runCheckGatewayOnce({
       checks: gateway,
@@ -1427,11 +1428,57 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
     })
     expect(secondRecover).toEqual({
       ok: true,
-      value: { taskId, status: 'WAITING_HUMAN', stage: 'land' },
+      value: { taskId, status: 'PAUSED', stage: 'land' },
     })
 
     const finalTask = await getManagedTicket(taskId)
-    expect(finalTask.ok && finalTask.value.status).toBe('WAITING_HUMAN')
+    expect(finalTask.ok && finalTask.value.status).toBe('PAUSED')
+    expect(finalTask.ok && finalTask.value.pending_decision_id).toBeNull()
     expect(finalTask.ok && finalTask.value.last_error).toContain('CHECK_REOBSERVE_EXHAUSTED')
+    expect(
+      finalTask.ok &&
+        (
+          finalTask.value.handoff as {
+            supervision?: { non_business_exit?: { code?: string; attribution?: string } }
+          }
+        )?.supervision?.non_business_exit,
+    ).toMatchObject({
+      code: 'CHECK_REOBSERVE_EXHAUSTED',
+      attribution: 'transient_resource_unavailable',
+    })
+
+    // 撤销策略使 authValid=false 后若再次检查失败，必须走 WAITING_HUMAN（AUTHORIZATION_UNAVAILABLE）
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_delegation_policy
+         SET revoked_at='2026-11-11T00:11:00.000Z', revoked_by='alice', revocation_reason='test'
+         WHERE project_id=$1 AND revoked_at IS NULL AND superseded_by IS NULL`,
+        [repoId],
+      )
+      await c.query(
+        `UPDATE managed_check_target SET status='FAILED', failure_kind='CHECK_TIMEOUT', updated_at='2026-11-11T00:11:05.000Z'
+         WHERE task_id=$1`,
+        [taskId],
+      )
+      await c.query(
+        `UPDATE managed_ticket_task SET status='PR_CHECKS_FAILED', updated_at='2026-11-11T00:11:05.000Z'
+         WHERE id=$1`,
+        [taskId],
+      )
+    })
+    const invalidAuthRecover = await recoverFailedPrChecks({
+      taskId,
+      pullRequestStates: gateway,
+      now: () => '2026-11-11T00:11:10.000Z',
+    })
+    expect(invalidAuthRecover).toEqual({
+      ok: true,
+      value: { taskId, status: 'WAITING_HUMAN', stage: 'land' },
+    })
+    const authEscalated = await getManagedTicket(taskId)
+    expect(authEscalated.ok && authEscalated.value.status).toBe('WAITING_HUMAN')
+    expect(authEscalated.ok && authEscalated.value.last_error).toContain(
+      'AUTHORIZATION_UNAVAILABLE',
+    )
   })
 })

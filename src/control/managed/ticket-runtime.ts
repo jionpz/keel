@@ -265,6 +265,9 @@ async function runClaimedManagedTicket(
       if (reconciled.value.outcome === 'rejected_waiting_human') {
         return ok({ taskId: claim.task.id, status: 'WAITING_HUMAN', stage })
       }
+      if (reconciled.value.outcome === 'paused_cooldown') {
+        return ok({ taskId: claim.task.id, status: 'PAUSED', stage })
+      }
     }
     return pauseTicketWithError(
       claim,
@@ -1137,6 +1140,82 @@ async function runClaimedManagedTicket(
         finalEvidence,
         verificationDigest === undefined ? undefined : claim.task.package_digest,
       )
+      if (
+        stage === 'review' &&
+        !rework &&
+        elevatedUnavailable === null &&
+        claim.task.completion_target !== 'branch_ready'
+      ) {
+        const hasReadyCheck =
+          (
+            await c.query(
+              `SELECT 1 FROM managed_check_target
+               WHERE task_id=$1 AND head_sha=$2 AND diff_digest=$3
+                 AND status='READY' AND evidence_digest IS NOT NULL
+               LIMIT 1`,
+              [claim.task.id, after.value.head, changedDiff.value],
+            )
+          ).rowCount === 1
+        const hasPassedLand =
+          (
+            await c.query(
+              `SELECT 1 FROM managed_ticket_stage
+               WHERE task_id=$1 AND stage='land' AND status IN ('SUCCEEDED','REUSED')
+                 AND baseline_commit=$2 AND output_commit=$3
+               LIMIT 1`,
+              [claim.task.id, claim.task.baseline_commit, after.value.head],
+            )
+          ).rowCount === 1
+        const hasValidWorkflowLand =
+          effectiveWorkflowNode === null ||
+          (
+            await c.query(
+              `SELECT 1 FROM managed_workflow_evidence
+               WHERE workflow_id=$1 AND graph_version=$2 AND node_id=$3
+                 AND stage='land' AND status='VALID'
+                 AND input_commit=$4 AND diff_digest=$5
+               LIMIT 1`,
+              [
+                effectiveWorkflowNode.workflow_id,
+                effectiveWorkflowNode.graph_version,
+                effectiveWorkflowNode.id,
+                after.value.head,
+                changedDiff.value,
+              ],
+            )
+          ).rowCount === 1
+        if (hasReadyCheck && hasPassedLand && hasValidWorkflowLand) {
+          assertManagedTicketStatusTransition(
+            claim.task.status,
+            'PR_READY',
+            'CompleteElevatedReview',
+          )
+          await c.query(
+            `UPDATE managed_ticket_task SET status='PR_READY',current_stage='land',
+               rework_count=rework_count+$2,
+               handoff=COALESCE(handoff,'{}'::jsonb)
+                 - 'elevated_review_unavailable' - 'elevated_review_downgrade' - 'redline_downgrade'
+                 - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance'
+                 - 'diagnostic_profile_override',
+               lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now()
+             WHERE id=$1`,
+            [claim.task.id, verifyReworkDelta],
+          )
+          await ticketEvent(c, claim.task.id, 'ManagedTicketStageCompleted', {
+            stageId,
+            stage,
+            nextStage: 'land',
+            reusedReadyChecks: true,
+            outputCommit: after.value.head,
+            outputDigest: sha256CanonicalJson(finalResult),
+            evidenceDigest: sha256CanonicalJson(finalEvidence),
+            ...(verifyReworkDelta === 0
+              ? {}
+              : { reworkCount: claim.task.rework_count + verifyReworkDelta }),
+          })
+          return 'PR_READY'
+        }
+      }
       if (stage === 'land' && finalResult.land !== undefined && repoBinding !== null) {
         return persistLandCompletionInTx(c, {
           claim,

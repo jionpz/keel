@@ -54,7 +54,9 @@ import { applyApprovedScopeExpansionInTx } from './ticket-scope.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 
 export {
+  currentPolicies,
   decisionContinues,
+  decisionsForProject,
   isStopDecisionOption,
   listDelegationPolicies,
   listDelegationPoliciesInTx,
@@ -1174,4 +1176,166 @@ export async function escalateDecisionRequestInTx(
     })
   }
   return ok(resolution)
+}
+
+/** 查询给定 decision request 任意历史或当前版本是否已有显式人工确认（human_confirmed）。 */
+export async function hasHumanConfirmedResolutionInTx(
+  c: PoolClient,
+  requestId: string,
+): Promise<boolean> {
+  const row = (
+    await c.query<{ exists: boolean }>(
+      `SELECT EXISTS(
+         SELECT 1 FROM managed_decision_resolution
+         WHERE request_id=$1 AND disposition='human_confirmed'
+       ) AS exists`,
+      [requestId],
+    )
+  ).rows[0]
+  return row?.exists === true
+}
+
+/**
+ * 为策略/事实变化触发的既有人工请求再评估生成新 revision（SUPERSEDED -> revision + 1）。
+ * 严格守卫：绝不抢占 PROCESSING 租约，绝不覆写已有 human_confirmed 裁决。
+ */
+export async function supersedeDecisionRequestForReevalInTx(
+  c: PoolClient,
+  input: {
+    readonly requestId: string
+    readonly revision: number
+    readonly now: string
+    readonly nextStatus?: 'OPEN' | 'PROCESSING'
+    readonly overrides?: {
+      readonly kind?: DecisionRequest['kind']
+      readonly question?: string
+      readonly options?: readonly string[]
+      readonly constraints?: readonly string[]
+      readonly impact?: DecisionRequest['impact']
+      readonly action_category?: string
+    }
+  },
+): Promise<Result<DecisionRequest>> {
+  if (timestamp(input.now) === null) {
+    return err(makeError('SCHEMA_VIOLATION', 're-eval 时间不是合法时间'))
+  }
+  const locked = await c.query(
+    'SELECT id FROM managed_decision_request WHERE id=$1 AND revision=$2 FOR UPDATE',
+    [input.requestId, input.revision],
+  )
+  if (locked.rowCount !== 1) return err(makeError('NOT_FOUND', '找不到 decision request'))
+  const current = await requestBody(c, input.requestId, input.revision)
+  if (current === null) return err(makeError('NOT_FOUND', '找不到 decision request'))
+  if (current.status !== 'WAITING_HUMAN') {
+    return err(
+      makeError('CONFLICT', `decision request 当前是 ${current.status}，不可发起再评估替换`),
+    )
+  }
+  if (await hasHumanConfirmedResolutionInTx(c, current.id)) {
+    return err(makeError('CONFLICT', 'decision request 已有明确人工裁决，禁止再评估覆写'))
+  }
+
+  const nextRevision = current.revision + 1
+  const nextOptions =
+    input.overrides?.options !== undefined ? optionList(input.overrides.options) : current.options
+  const candidate: DecisionRequest = {
+    ...current,
+    revision: nextRevision,
+    idempotency_key: `managed-decision:${current.id}:r${nextRevision}`,
+    kind: input.overrides?.kind ?? current.kind,
+    question: input.overrides?.question ?? current.question,
+    options: nextOptions,
+    constraints: [...(input.overrides?.constraints ?? current.constraints)],
+    impact: input.overrides?.impact ?? current.impact,
+    action_category: input.overrides?.action_category ?? current.action_category,
+    status: input.nextStatus ?? 'PROCESSING',
+    input_digest: '',
+    created_at: input.now,
+  }
+  candidate.input_digest = decisionRequestDigest(candidate)
+  const checked = validateDecisionRequest(candidate)
+  if (!checked.ok) return checked
+
+  const updated = await c.query(
+    `UPDATE managed_decision_request SET status='SUPERSEDED', updated_at=$3
+     WHERE id=$1 AND revision=$2 AND status='WAITING_HUMAN'`,
+    [current.id, current.revision, input.now],
+  )
+  if (updated.rowCount !== 1) {
+    return err(makeError('CONFLICT', 'decision request 状态并发变化，取消再评估替换'))
+  }
+  await c.query(
+    `INSERT INTO managed_decision_request(
+      id, revision, idempotency_key, project_id, repo_id,
+      managed_ticket_task_id, node_id, attempt_id,
+      decision_key, kind, question, options,
+      suggested_option_id, constraints, missing_information, impact,
+      action_category, workflow_digest, observed_memory_epoch, input_digest,
+      status, expires_at, created_at, updated_at
+    ) VALUES(
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb,
+      $15::jsonb,$16::jsonb,$17,$18,$19,$20,$21,$22,$23,$23
+    )`,
+    [
+      candidate.id,
+      candidate.revision,
+      candidate.idempotency_key,
+      candidate.project_id,
+      candidate.repo_id,
+      candidate.managed_ticket_task_id ?? null,
+      candidate.node_id ?? null,
+      candidate.attempt_id ?? null,
+      candidate.decision_key,
+      candidate.kind,
+      candidate.question,
+      JSON.stringify(candidate.options),
+      candidate.suggested_option_id ?? null,
+      JSON.stringify(candidate.constraints),
+      JSON.stringify(candidate.missing_information),
+      JSON.stringify(candidate.impact),
+      candidate.action_category,
+      candidate.workflow_digest ?? null,
+      candidate.observed_memory_epoch ?? null,
+      candidate.input_digest,
+      candidate.status,
+      candidate.expires_at ?? null,
+      candidate.created_at,
+    ],
+  )
+  return ok(candidate)
+}
+
+/**
+ * 在再评估确认陈旧 WAITING_HUMAN 请求不再需要人工拍板时安全取消旧请求。
+ */
+export async function cancelStaleDecisionRequestForReevalInTx(
+  c: PoolClient,
+  requestId: string,
+  revision: number,
+  now: string,
+): Promise<Result<true>> {
+  if (timestamp(now) === null) {
+    return err(makeError('SCHEMA_VIOLATION', '取消时间不是合法时间'))
+  }
+  const locked = await c.query(
+    'SELECT status FROM managed_decision_request WHERE id=$1 AND revision=$2 FOR UPDATE',
+    [requestId, revision],
+  )
+  if (locked.rowCount !== 1) return err(makeError('NOT_FOUND', '找不到 decision request'))
+  const status = (locked.rows[0] as { status: string }).status
+  if (status !== 'WAITING_HUMAN') {
+    return err(makeError('CONFLICT', `decision request 当前是 ${status}，不可撤销释放`))
+  }
+  if (await hasHumanConfirmedResolutionInTx(c, requestId)) {
+    return err(makeError('CONFLICT', 'decision request 已有明确人工裁决，禁止自动取消'))
+  }
+  const updated = await c.query(
+    `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$3
+     WHERE id=$1 AND revision=$2 AND status='WAITING_HUMAN'`,
+    [requestId, revision, now],
+  )
+  if (updated.rowCount !== 1) {
+    return err(makeError('CONFLICT', 'decision request 状态已并发变更'))
+  }
+  return ok(true)
 }

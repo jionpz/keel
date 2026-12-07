@@ -862,7 +862,7 @@ describe('天问主动自治监督者 (#364)', () => {
       expect(rescue.ok && rescue.value?.kind).toBe('rescued')
     }
 
-    // 第 N+1 次同指纹无进展回到 PAUSED：必须直接预算耗尽升级 WAITING_HUMAN，不再调天问
+    // 第 N+1 次同指纹无进展回到 PAUSED：高自治非业务技术故障必须直接预算耗尽终结为 FAILED（不再调天问、不制造 WAITING_HUMAN）
     await asOwner((c) =>
       c.query(
         `UPDATE managed_ticket_task SET status='PAUSED', current_stage='execute', last_error='CI_LOOP_STALL' WHERE id=$1`,
@@ -874,8 +874,19 @@ describe('天问主动自治监督者 (#364)', () => {
     expect(exhausted.ok).toBe(true)
     if (!exhausted.ok) return
     expect(exhausted.value?.kind).toBe('budget_exhausted')
-    expect(exhausted.value?.status).toBe('WAITING_HUMAN')
+    expect(exhausted.value?.status).toBe('FAILED')
     expect(decideCalls).toBe(callsBeforeExhaustion)
+    const finalTask = await getManagedTicket(taskId)
+    expect(finalTask.ok && finalTask.value.status).toBe('FAILED')
+    expect(finalTask.ok && finalTask.value.pending_decision_id).toBeNull()
+    expect(
+      finalTask.ok &&
+        (
+          finalTask.value.handoff as {
+            supervision?: { non_business_exit?: { attribution?: string } }
+          }
+        )?.supervision?.non_business_exit?.attribution,
+    ).toBe('no_feasible_path')
     expect(workflowId).toBeTruthy()
   })
 

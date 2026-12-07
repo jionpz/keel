@@ -9,6 +9,7 @@ import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import { MANAGED_TICKET_CI_REWORK_LIMIT } from '../../shared/managed-limits.js'
+import { getRepoBinding } from './action-store.js'
 import { validateCheckWorktree } from './check-gateway.js'
 import { observeBoundPullRequest } from './check-reconcile.js'
 import {
@@ -18,11 +19,17 @@ import {
   type ManagedCheckTargetRecord,
 } from './check-store.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
+import {
+  DEFAULT_NON_BUSINESS_COOLDOWN_MS,
+  type NonBusinessExitMetadata,
+  readNonBusinessExitState,
+} from './escalation-policy.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import { buildReworkHandoffPatch, type CiReworkHandoff } from './ticket-rework.js'
-import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
+import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from './ticket-store.js'
 import {
   invalidateNodeEvidence,
+  isolateWorkflowNodeOnNonBusinessExitInTx,
   syncManagedWorkflowStatusInTx,
   syncWorkflowOnTaskResumeInTx,
 } from './workflow-store.js'
@@ -31,7 +38,7 @@ export type { CiReworkHandoff }
 
 export interface RecoverFailedPrChecksResult {
   readonly taskId: string
-  readonly status: 'READY' | 'WAITING_HUMAN' | 'CHECKING'
+  readonly status: 'READY' | 'WAITING_HUMAN' | 'CHECKING' | 'PAUSED'
   readonly stage: 'land'
 }
 
@@ -272,6 +279,9 @@ export async function recoverFailedPrChecks(
       if (reconciled.value.outcome === 'rejected_waiting_human') {
         return ok({ taskId: candidate.task.id, status: 'WAITING_HUMAN', stage: 'land' })
       }
+      if (reconciled.value.outcome === 'paused_cooldown') {
+        return ok({ taskId: candidate.task.id, status: 'PAUSED', stage: 'land' })
+      }
       return ok(null)
     }
 
@@ -369,10 +379,76 @@ export async function recoverFailedPrChecks(
           return ok({ taskId: task.id, status: 'CHECKING', stage: 'land' })
         }
 
+        const summaryText = target.last_error ?? `${target.failure_kind}`
+        const repoBinding = await getRepoBinding(task.repo_id, c)
+        if (authValid && repoBinding?.autonomy_preset === 'high_autonomy') {
+          const prevExit = readNonBusinessExitState(task.handoff)
+          const cooldownAttempts =
+            prevExit?.code === 'CHECK_REOBSERVE_EXHAUSTED' ? prevExit.cooldown_attempts + 1 : 1
+          const nextRetryAt = new Date(
+            (Date.parse(checkedAt) || Date.now()) + DEFAULT_NON_BUSINESS_COOLDOWN_MS,
+          ).toISOString()
+          const reason =
+            `CHECK_REOBSERVE_EXHAUSTED: 自动重观测后 required checks 仍未就绪或超时：${summaryText}`.slice(
+              0,
+              2000,
+            )
+          const exitMeta: NonBusinessExitMetadata = {
+            attribution: 'transient_resource_unavailable',
+            code: 'CHECK_REOBSERVE_EXHAUSTED',
+            reason,
+            retry_condition: 'ci_checks_cooldown_or_remote_state_change',
+            next_retry_at: nextRetryAt,
+            cooldown_attempts: cooldownAttempts,
+            exited_at: checkedAt,
+          }
+          const baseHandoff = objectRecord(task.handoff) ?? {}
+          const supObj = objectRecord(baseHandoff.supervision) ?? {}
+          const nextHandoff = {
+            ...baseHandoff,
+            supervision: { ...supObj, non_business_exit: exitMeta },
+          }
+          assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED',
+                 pending_decision_id=NULL,
+                 pending_decision_revision=NULL,
+                 last_error=$2,
+                 handoff=$3::jsonb,
+                 lease_token=NULL,
+                 lease_until=NULL,
+                 updated_at=$4
+             WHERE id=$1`,
+            [task.id, reason, JSON.stringify(nextHandoff), checkedAt],
+          )
+          await isolateWorkflowNodeOnNonBusinessExitInTx(c, task.id, reason, checkedAt)
+          await ticketEvent(c, task.id, 'ManagedTicketPaused', {
+            code: 'CHECK_REOBSERVE_EXHAUSTED',
+            detail: reason,
+            nonBusinessExit: exitMeta,
+          })
+          await ticketEvent(c, task.id, 'ManagedNonBusinessExit', {
+            targetId: target.id,
+            prNumber: target.pr_number,
+            prUrl: target.pr_url,
+            headSha: target.head_sha,
+            round: candidate.ciReworkCount,
+            limit,
+            code: 'CHECK_REOBSERVE_EXHAUSTED',
+            attribution: exitMeta.attribution,
+            reason,
+            retryCondition: exitMeta.retry_condition,
+            cooldownAttempts,
+            ownerOnly: false,
+            nextRetryAt,
+          })
+          return ok({ taskId: task.id, status: 'PAUSED', stage: 'land' })
+        }
+
         const reasonPrefix = authValid
           ? 'CHECK_REOBSERVE_EXHAUSTED: 自动重观测后 required checks 仍未就绪或超时'
           : 'AUTHORIZATION_UNAVAILABLE: 原 PR 绑定、授权或控制代次已失效，无法自动重观测'
-        const summaryText = target.last_error ?? `${target.failure_kind}`
         const opened = await openDecisionRequestForTicket(
           {
             task_id: task.id,
@@ -844,14 +920,73 @@ export async function recoverFailedPrChecks(
         return ok({ taskId: task.id, status: 'READY', stage: 'land' })
       }
 
-      const reasonPrefix =
-        ciReworkCount >= limit
-          ? `CI_REWORK_LIMIT: 已达 CI 自动返工上限（${ciReworkCount}/${limit}）`
-          : `ATTEMPT_LIMIT: ticket 尝试预算不足，无法继续 CI 自动返工`
       const summaryText =
         failedChecks.length === 0 && target.failure_kind === 'PR_CONFLICT'
           ? (target.last_error ?? 'PR 与基线存在合并冲突')
           : summarizeFailedChecksText(failedChecks)
+      const repoBinding = await getRepoBinding(task.repo_id, c)
+      if (repoBinding?.autonomy_preset === 'high_autonomy') {
+        const code = ciReworkCount >= limit ? 'CI_REWORK_LIMIT' : 'ATTEMPT_LIMIT'
+        const reasonPrefix =
+          ciReworkCount >= limit
+            ? `CI_REWORK_LIMIT: 已达 CI 自动返工上限（${ciReworkCount}/${limit}）`
+            : `ATTEMPT_LIMIT: ticket 尝试预算不足，无法继续 CI 自动返工`
+        const exitDetail = `${reasonPrefix}：${summaryText}`.slice(0, 2000)
+        const exitMeta: NonBusinessExitMetadata = {
+          attribution: 'no_feasible_path',
+          code,
+          reason: exitDetail,
+          retry_condition: 'supervisor_alternative_or_fix_applied',
+          next_retry_at: null,
+          cooldown_attempts: 0,
+          exited_at: checkedAt,
+        }
+        const baseHandoff = objectRecord(task.handoff) ?? {}
+        const supObj = objectRecord(baseHandoff.supervision) ?? {}
+        const nextHandoff = {
+          ...baseHandoff,
+          supervision: { ...supObj, non_business_exit: exitMeta },
+        }
+        assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED',
+               pending_decision_id=NULL,
+               pending_decision_revision=NULL,
+               control_generation=control_generation+1,
+               last_error=$2,
+               handoff=$3::jsonb,
+               lease_token=NULL,
+               lease_until=NULL,
+               updated_at=$4
+           WHERE id=$1`,
+          [task.id, exitDetail, JSON.stringify(nextHandoff), checkedAt],
+        )
+        await isolateWorkflowNodeOnNonBusinessExitInTx(c, task.id, exitDetail, checkedAt)
+        await ticketEvent(c, task.id, 'ManagedTicketPaused', {
+          code,
+          detail: exitDetail,
+          nonBusinessExit: exitMeta,
+        })
+        await ticketEvent(c, task.id, 'ManagedCiReworkEscalated', {
+          targetId: target.id,
+          prNumber: target.pr_number,
+          prUrl: target.pr_url,
+          headSha: target.head_sha,
+          round: ciReworkCount,
+          limit,
+          reason: reasonPrefix,
+          nonBusinessExit: true,
+          attribution: exitMeta.attribution,
+          ownerOnly: false,
+        })
+        return ok({ taskId: task.id, status: 'PAUSED', stage: 'land' })
+      }
+
+      const reasonPrefix =
+        ciReworkCount >= limit
+          ? `CI_REWORK_LIMIT: 已达 CI 自动返工上限（${ciReworkCount}/${limit}）`
+          : `ATTEMPT_LIMIT: ticket 尝试预算不足，无法继续 CI 自动返工`
       const opened = await openDecisionRequestForTicket(
         {
           task_id: task.id,

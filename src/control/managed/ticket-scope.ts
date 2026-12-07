@@ -1,14 +1,29 @@
+import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
-import type { DecisionRequest, JstackTicketPackage } from '../../generated/managed.js'
-import { effectiveProtectedPaths, matchesProtectedPath } from '../../shared/redline-policy.js'
+import type {
+  DecisionRequest,
+  DelegationPolicyVersion,
+  JstackTicketPackage,
+} from '../../generated/managed.js'
+import {
+  effectiveProtectedPaths,
+  HIGH_AUTONOMY_SENSITIVE_CODE_PATHS,
+  matchesProtectedPath,
+} from '../../shared/redline-policy.js'
 import {
   isRelativeScopePath,
   normalizedScopePaths,
   stripScopePathTrailingSlashes,
 } from '../../shared/scope-paths.js'
 import { getRepoBinding } from './action-store.js'
+import {
+  findParallelScopeConflicts,
+  hasDelegatedScopeExpansionAuthority,
+  type ParallelScopeConflict,
+  type ParallelTaskScope,
+} from './escalation-policy.js'
 import { ticketEvent } from './ticket-store.js'
 import { workflowEvent } from './workflow-store.js'
 
@@ -217,13 +232,69 @@ export interface PreparedScopeExpansionDecision {
   readonly options: readonly string[]
   readonly constraints: readonly string[]
   readonly expandable: boolean
+  readonly repoFollowupEligible?: boolean
   readonly scopedResources?: readonly string[]
+}
+
+/**
+ * 扫描同仓库全部活跃（非终态）任务的有效 scope_paths，识别与目标扩圈路径重叠的并行写入冲突。
+ */
+export async function findParallelActiveScopeConflictsInTx(
+  c: PoolClient,
+  repoId: string,
+  excludeTaskId: string,
+  candidatePaths: readonly string[],
+): Promise<readonly ParallelScopeConflict[]> {
+  if (candidatePaths.length === 0) return []
+  const rows = (
+    await c.query<{
+      task_id: string
+      ticket_id: string
+      base_scope_paths: readonly string[] | null
+      workflow_scope_paths: readonly string[] | null
+    }>(
+      `SELECT t.id AS task_id,
+              t.ticket_id,
+              n.scope_paths AS base_scope_paths,
+              w.scope_paths AS workflow_scope_paths
+       FROM managed_ticket_task t
+       LEFT JOIN managed_workflow_node n
+         ON n.ticket_task_id = t.id
+       LEFT JOIN managed_workflow w
+         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE t.repo_id = $1
+         AND t.id <> $2
+         AND t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')`,
+      [repoId, excludeTaskId],
+    )
+  ).rows
+  if (rows.length === 0) return []
+  const others: ParallelTaskScope[] = []
+  for (const row of rows) {
+    const base =
+      Array.isArray(row.base_scope_paths) && row.base_scope_paths.length > 0
+        ? row.base_scope_paths
+        : Array.isArray(row.workflow_scope_paths)
+          ? row.workflow_scope_paths
+          : []
+    const effective = await effectiveNodeScopePathsInTx(c, row.task_id, base)
+    if (effective.length > 0) {
+      others.push({
+        taskId: row.task_id,
+        ticketId: row.ticket_id,
+        scopePaths: effective,
+      })
+    }
+  }
+  return findParallelScopeConflicts(candidatePaths, others)
 }
 
 /**
  * 归一化 scope_paths 扩圈类决策的选项与约束：
  * - 外层 workflow.scope_paths 允许扩圈且未命中有效 protected_paths 时，生成绑定具体路径的可执行批准选项；
- * - 超出外层 workflow.scope_paths、命中保护路径或缺少有效相对路径时，移除无法兑现的扩圈承诺选项并写明外层约束。
+ * - 若超出外层 workflow.scope_paths 但全部落在所有者预授权 repo.default_scope_paths 内、未命中敏感/保护路径且无并行写冲突，
+ *   标记 `scope_expansion:repo_followup_eligible`，允许在保留已执行工作流图的前提下发起受控后续子工作流；
+ * - 其余越界、并行写冲突、命中保护路径或缺少有效相对路径时，移除无法兑现的扩圈承诺选项并写明外层约束。
  */
 export async function prepareScopeExpansionDecisionInTx(
   c: PoolClient,
@@ -273,6 +344,37 @@ export async function prepareScopeExpansionDecisionInTx(
     outsideWorkflow.length === 0 &&
     protectedPaths.length === 0
   ) {
+    const conflicts = await findParallelActiveScopeConflictsInTx(
+      c,
+      task.repo_id,
+      task.id,
+      addedPaths,
+    )
+    if (conflicts.length > 0) {
+      const conflictSummary = conflicts
+        .slice(0, 4)
+        .map((item) => `${item.ticketId}(${item.conflictingScope})`)
+        .join(', ')
+      const fallbackContinue = `保持当前允许范围 [${workflowNode.scope_paths.join(', ')}] 继续尝试`
+      const secondary =
+        nonExpansionAlternatives.length > 0
+          ? nonExpansionAlternatives.slice(0, 8)
+          : [fallbackContinue]
+      return {
+        question:
+          `${input.question}\n\n控制面核验：目标路径 [${addedPaths.join(', ')}] 与活跃并行任务 [${conflictSummary}] ` +
+          '写入范围存在重叠冲突，受并行写隔离约束禁止自动扩圈，需由人工协调后处理。',
+        options: ['停止并等待人工处理（并行写冲突）', ...secondary],
+        constraints: [
+          'scope_expansion:parallel_write_conflict',
+          `parallel_write_conflicts:${JSON.stringify(conflicts)}`,
+          `requested_scope_paths:${JSON.stringify(addedPaths)}`,
+          `node_scope_paths:${JSON.stringify(workflowNode.scope_paths)}`,
+          `workflow_scope_paths:${JSON.stringify(workflowNode.workflow_scope_paths)}`,
+        ],
+        expandable: false,
+      }
+    }
     const fallbackContinue = `保持当前允许范围 [${workflowNode.scope_paths.join(', ')}] 继续尝试`
     const secondary =
       nonExpansionAlternatives.length > 0
@@ -297,14 +399,68 @@ export async function prepareScopeExpansionDecisionInTx(
     }
   }
 
+  // 工作流外技术扩圈：仅当所有者已预授权 repo.default_scope_paths、未命中保护/敏感路径且无并行冲突时，允许创建后续子工作流
+  let parallelConflicts: readonly ParallelScopeConflict[] = []
+  if (workflowNode !== null && outsideWorkflow.length > 0 && protectedPaths.length === 0) {
+    const repoDefaultScopes = repoBinding?.default_scope_paths ?? null
+    const allWithinRepoDefault =
+      repoDefaultScopes !== null &&
+      repoDefaultScopes.length > 0 &&
+      outsideWorkflow.every((path) =>
+        repoDefaultScopes.some((repoScope) => scopeAllows(repoScope, path)),
+      )
+    const hitsSensitive = outsideWorkflow.some((path) =>
+      HIGH_AUTONOMY_SENSITIVE_CODE_PATHS.some((pat) => matchesProtectedPath(path, pat)),
+    )
+    if (allWithinRepoDefault && !hitsSensitive) {
+      parallelConflicts = await findParallelActiveScopeConflictsInTx(
+        c,
+        task.repo_id,
+        task.id,
+        outsideWorkflow,
+      )
+      if (parallelConflicts.length === 0) {
+        const fallbackContinue = `保持当前允许范围 [${workflowNode.scope_paths.join(', ')}] 继续尝试`
+        const secondary =
+          nonExpansionAlternatives.length > 0
+            ? nonExpansionAlternatives.slice(0, 8)
+            : [fallbackContinue]
+        return {
+          question:
+            `${input.question}\n\n控制面核验：路径 [${outsideWorkflow.join(', ')}] 超出当前工作流图，但已落入所有者预授权的 ` +
+            `repo.default_scope_paths=[${repoDefaultScopes.join(', ')}] 且无并行写冲突；可提出受控后续子工作流继续交付。`,
+          options: [
+            `提出受控跨工作流技术扩圈子流程（范围 [${outsideWorkflow.join(', ')}]）并暂停当前工单等待衔接`,
+            ...secondary,
+            '停止并等待人工处理',
+          ],
+          constraints: [
+            'scope_expansion:repo_followup_eligible',
+            'scope_expansion_option_id:option-1',
+            `scope_expansion_paths:${JSON.stringify(outsideWorkflow)}`,
+            `outside_workflow_paths:${JSON.stringify(outsideWorkflow)}`,
+            `repo_default_scope_paths:${JSON.stringify(repoDefaultScopes)}`,
+            `node_scope_paths:${JSON.stringify(workflowNode.scope_paths)}`,
+            `workflow_scope_paths:${JSON.stringify(workflowNode.workflow_scope_paths)}`,
+          ],
+          expandable: true,
+          repoFollowupEligible: true,
+          scopedResources: outsideWorkflow.map((path) => `scope:${path}`),
+        }
+      }
+    }
+  }
+
   const boundaryNotice =
-    outsideWorkflow.length > 0
-      ? `控制面核验：目标路径 [${outsideWorkflow.join(', ')}] 超出外层 workflow.scope_paths=[${workflowNode?.workflow_scope_paths.join(', ') ?? ''}]，受工作流不可变绑定约束无法在当前工单内直接扩圈；请停止当前工单，扩宽仓库默认范围或工作流 scope_paths 后重新派单。`
-      : protectedPaths.length > 0
-        ? `控制面核验：目标路径 [${protectedPaths.join(', ')}] 命中仓库 protected_paths 红线，受安全隔离约束禁止自动扩圈，需由人工显式确认。`
-        : workflowNode === null
-          ? '控制面核验：当前工单未绑定工作流节点，无法在工单内直接扩圈。'
-          : '控制面核验：当前扩圈请求未声明可校验的新增相对路径，无法在工单内直接扩圈。'
+    parallelConflicts.length > 0
+      ? `控制面核验：路径 [${outsideWorkflow.join(', ')}] 与活跃并行任务 [${parallelConflicts.map((item) => `${item.ticketId}(${item.conflictingScope})`).join(', ')}] 存在写范围重叠冲突，受并行写隔离约束禁止自动发起跨工作流扩圈；请人工协调冲突后再继续。`
+      : outsideWorkflow.length > 0
+        ? `控制面核验：目标路径 [${outsideWorkflow.join(', ')}] 超出外层 workflow.scope_paths=[${workflowNode?.workflow_scope_paths.join(', ') ?? ''}]，受工作流不可变绑定约束无法在当前工单内直接扩圈；请停止当前工单，扩宽仓库默认范围或工作流 scope_paths 后重新派单。`
+        : protectedPaths.length > 0
+          ? `控制面核验：目标路径 [${protectedPaths.join(', ')}] 命中仓库 protected_paths 红线，受安全隔离约束禁止自动扩圈，需由人工显式确认。`
+          : workflowNode === null
+            ? '控制面核验：当前工单未绑定工作流节点，无法在工单内直接扩圈。'
+            : '控制面核验：当前扩圈请求未声明可校验的新增相对路径，无法在工单内直接扩圈。'
   const fallbackContinue =
     workflowNode !== null
       ? `保持当前允许范围 [${workflowNode.scope_paths.join(', ')}] 继续尝试`
@@ -316,11 +472,16 @@ export async function prepareScopeExpansionDecisionInTx(
     question: `${input.question}\n\n${boundaryNotice}`,
     options: ['停止当前工单，调整仓库或工作流 scope_paths 后重新派单（推荐）', ...secondary],
     constraints: [
-      outsideWorkflow.length > 0
-        ? 'scope_expansion:blocked_by_workflow'
-        : protectedPaths.length > 0
-          ? 'scope_expansion:hits_protected_paths'
-          : 'scope_expansion:unresolvable_paths',
+      parallelConflicts.length > 0
+        ? 'scope_expansion:parallel_write_conflict'
+        : outsideWorkflow.length > 0
+          ? 'scope_expansion:blocked_by_workflow'
+          : protectedPaths.length > 0
+            ? 'scope_expansion:hits_protected_paths'
+            : 'scope_expansion:unresolvable_paths',
+      ...(parallelConflicts.length > 0
+        ? [`parallel_write_conflicts:${JSON.stringify(parallelConflicts)}`]
+        : []),
       ...(outsideWorkflow.length > 0
         ? [`outside_workflow_paths:${JSON.stringify(outsideWorkflow)}`]
         : []),
@@ -335,6 +496,196 @@ export async function prepareScopeExpansionDecisionInTx(
     ],
     expandable: false,
   }
+}
+
+export interface SpawnScopeFollowupResult {
+  readonly childWorkflowId: string
+  readonly parentWorkflowId: string
+  readonly requestedPaths: readonly string[]
+  readonly repoDefaultScopePaths: readonly string[]
+}
+
+/**
+ * 在不变更已执行工作流图的前提下，在所有者预授权 repo.default_scope_paths 内创建一个受控后续 ROUTING 子工作流。
+ */
+export async function spawnControlledScopeFollowupWorkflowInTx(
+  c: PoolClient,
+  input: {
+    readonly task: ManagedTicketTask
+    readonly rawPaths: readonly string[]
+    readonly activePolicies: readonly DelegationPolicyVersion[]
+    readonly now: string
+    readonly rationale?: string
+  },
+): Promise<Result<SpawnScopeFollowupResult>> {
+  const workflowNode = await workflowNodeForTicketInTx(c, input.task.id)
+  if (workflowNode === null) {
+    return err(makeError('CONFLICT', '仅绑定到 workflow 的任务支持生成受控扩圈子工作流'))
+  }
+  const normalized = normalizedScopePaths(input.rawPaths)
+  if (!normalized.ok || normalized.value.length === 0) {
+    return err(makeError('SCHEMA_VIOLATION', '受控跨工作流扩圈缺少合法目标路径'))
+  }
+  if (normalized.value.includes('*')) {
+    return err(makeError('SCHEMA_VIOLATION', '受控扩圈禁止通配符 *'))
+  }
+  const requestedPaths = normalized.value
+  const repoBinding = await getRepoBinding(input.task.repo_id, c)
+  if (repoBinding === null) {
+    return err(makeError('NOT_FOUND', '找不到仓库绑定配置'))
+  }
+  const repoDefaults = repoBinding.default_scope_paths
+  if (repoDefaults === null || repoDefaults.length === 0) {
+    return err(
+      makeError(
+        'PERMISSION_DENIED',
+        'REPO_DEFAULT_SCOPE_MISSING: 仓库未配置所有者预授权的 default_scope_paths，禁止跨工作流扩圈',
+      ),
+    )
+  }
+  const outsideRepo = requestedPaths.filter(
+    (path) => !repoDefaults.some((repoScope) => scopeAllows(repoScope, path)),
+  )
+  if (outsideRepo.length > 0) {
+    return err(
+      makeError(
+        'PERMISSION_DENIED',
+        `OUTSIDE_REPO_DEFAULT_SCOPE: 路径 [${outsideRepo.join(', ')}] 超出仓库预授权 default_scope_paths=[${repoDefaults.join(', ')}]`,
+      ),
+    )
+  }
+  const protectedPatterns = effectiveProtectedPaths(repoBinding.protected_paths)
+  const hitProtected = requestedPaths.filter(
+    (path) =>
+      protectedPatterns.some((pat) => matchesProtectedPath(path, pat)) ||
+      HIGH_AUTONOMY_SENSITIVE_CODE_PATHS.some((pat) => matchesProtectedPath(path, pat)),
+  )
+  if (hitProtected.length > 0) {
+    return err(
+      makeError(
+        'PERMISSION_DENIED',
+        `PROTECTED_PATH_TOUCHED: 跨工作流扩圈命中保护/敏感路径 [${hitProtected.join(', ')}]，须由人工批准`,
+      ),
+    )
+  }
+  if (
+    !hasDelegatedScopeExpansionAuthority(
+      input.task.repo_id,
+      requestedPaths,
+      input.now,
+      input.activePolicies,
+    )
+  ) {
+    return err(
+      makeError(
+        'PERMISSION_DENIED',
+        'POLICY_MISSING_OR_REVOKED: 缺少有效且未撤销的 scope: 委托策略，禁止自动生成扩圈子工作流',
+      ),
+    )
+  }
+  const conflicts = await findParallelActiveScopeConflictsInTx(
+    c,
+    input.task.repo_id,
+    input.task.id,
+    requestedPaths,
+  )
+  if (conflicts.length > 0) {
+    const preview = conflicts
+      .slice(0, 4)
+      .map((item) => `${item.ticketId}(${item.conflictingScope})`)
+      .join(', ')
+    return err(
+      makeError(
+        'CONFLICT',
+        `PARALLEL_WRITE_CONFLICT: 目标路径与活跃并行任务 [${preview}] 存在重叠，拒绝自动扩圈`,
+      ),
+    )
+  }
+
+  const parentRow = (
+    await c.query<{
+      id: string
+      package_digest: string
+      repo_config_digest: string
+      baseline_commit: string
+      baseline_source: string
+      worktree_root: string
+      request: string
+      scope_paths: readonly string[]
+      completion_target: 'branch_ready' | 'pr_ready' | 'merged'
+      verification_contract: unknown
+    }>(
+      `SELECT id, package_digest, repo_config_digest, baseline_commit, baseline_source,
+              worktree_root, request, scope_paths, completion_target, verification_contract
+       FROM managed_workflow WHERE id=$1 FOR SHARE`,
+      [workflowNode.workflow_id],
+    )
+  ).rows[0]
+  if (parentRow === undefined) {
+    return err(makeError('NOT_FOUND', '找不到父工作流'))
+  }
+
+  const childWorkflowId = randomUUID()
+  const childScopes = [...new Set([...workflowNode.scope_paths, ...requestedPaths])].slice(0, 50)
+  const childRequest =
+    `[Controlled Scope Follow-up from workflow ${parentRow.id} / task ${input.task.id} (${input.task.ticket_id})]\n` +
+    `Expanded technical scope paths (within repo.default_scope_paths): [${requestedPaths.join(', ')}]\n` +
+    (input.rationale ? `Rationale: ${input.rationale.slice(0, 800)}\n` : '') +
+    `Original request: ${parentRow.request}`.slice(0, 16000)
+
+  await c.query(
+    `INSERT INTO managed_workflow(
+       id, repo_id, package_digest, repo_config_digest, baseline_commit, baseline_source,
+       worktree_root, request, scope_paths, external_issue, completion_target, status, verification_contract
+     ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,NULL,$10,'ROUTING',$11::jsonb)`,
+    [
+      childWorkflowId,
+      input.task.repo_id,
+      parentRow.package_digest,
+      parentRow.repo_config_digest,
+      parentRow.baseline_commit,
+      parentRow.baseline_source,
+      parentRow.worktree_root,
+      childRequest,
+      JSON.stringify(childScopes),
+      parentRow.completion_target,
+      JSON.stringify(parentRow.verification_contract ?? null),
+    ],
+  )
+  await workflowEvent(c, childWorkflowId, 'ManagedWorkflowBound', {
+    repoId: input.task.repo_id,
+    packageDigest: parentRow.package_digest,
+    baselineCommit: parentRow.baseline_commit,
+    baselineSource: parentRow.baseline_source,
+    repoConfigDigest: parentRow.repo_config_digest,
+    worktreeRoot: parentRow.worktree_root,
+    scopePaths: childScopes,
+    externalIssue: null,
+    completionTarget: parentRow.completion_target,
+    parentWorkflowId: parentRow.id,
+    parentTaskId: input.task.id,
+    scopeExpansionPaths: requestedPaths,
+  })
+  await workflowEvent(c, parentRow.id, 'ManagedWorkflowChildScopeProposed', {
+    childWorkflowId,
+    parentTaskId: input.task.id,
+    nodeId: workflowNode.id,
+    requestedPaths,
+    repoDefaultScopePaths: repoDefaults,
+  })
+  await ticketEvent(c, input.task.id, 'ManagedTicketScopeFollowupSpawned', {
+    childWorkflowId,
+    parentWorkflowId: parentRow.id,
+    requestedPaths,
+    repoDefaultScopePaths: repoDefaults,
+  })
+
+  return ok({
+    childWorkflowId,
+    parentWorkflowId: parentRow.id,
+    requestedPaths,
+    repoDefaultScopePaths: repoDefaults,
+  })
 }
 
 function parseJsonStringArrayConstraint(

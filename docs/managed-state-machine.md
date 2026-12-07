@@ -215,7 +215,7 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MW-034` | `RUNNING` | `RoutingBackoff` | `ROUTING` | ROUTING 规划暂时不可用按退避回退重排 |
 | `MW-035` | `PAUSED` | `SupervisorWorkflowFailed` | `FAILED` | 自治监督确认工作流规划或系统级故障不可恢复并安全终结 |
 
-### Ticket 状态转移表（MT-001 ~ MT-063）
+### Ticket 状态转移表（MT-001 ~ MT-065）
 
 | ID | From | Trigger | To | Guard / 说明 |
 |---|---|---|---|---|
@@ -282,9 +282,11 @@ action 网关的 `push_and_pr` 成功只使 ticket 进入 `PR_OPENED`；check ga
 | `MT-061` | `PAUSED` | `SupervisorFailTicket` | `FAILED` | 自治监督确认不可恢复故障并安全终结任务 |
 | `MT-062` | `WAITING_HUMAN` | `SupervisorFailTicket` | `FAILED` | 自治监督确认不可恢复故障并从待决状态安全终结任务 |
 | `MT-063` | `WAITING_HUMAN` | `SupervisorReobserve` | `CHECKING` | 自治监督授权对绑定开放 PR 重新观测 required checks |
+| `MT-064` | `WAITING_HUMAN` | `PolicyReevalRequeueMerge` | `PR_READY` | 策略或事实变化后重新评估原降级合并请求，释放旧待决请求并回到 PR_READY 重走自动合并门禁 |
+| `MT-065` | `RUNNING` | `CompleteElevatedReview` | `PR_READY` | 补跑加审通过且当前提交已有匹配 head_sha 与 diff_digest 的 READY check 及 land 证据，直接回到 PR_READY 评估合并 |
 
 ## 验证范围
 
-`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-035`）和 Ticket（`MT-001`..`MT-063`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
+`pnpm run check` 的 C3/C4 强制校验 `src/control/managed/state-machine.ts` 的纯度以及与本页状态集合、Workflow（`MW-001`..`MW-035`）和 Ticket（`MT-001`..`MT-065`）转移表的双向一致；managed 的具体持久化和 Git/Harness 行为由真实 DB/Git 的 runtime、decision、action、check 与 memory 测试验证。
 
 2026-12 清理基准：详见 [ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md) 与 [实施进度](./plans/jstack-tianwen/implementation.md)。

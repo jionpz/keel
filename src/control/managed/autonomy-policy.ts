@@ -6,23 +6,14 @@ import { asRole } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { getRepoBinding } from './action-store.js'
 import { publishDelegationPolicy } from './decision-store.js'
+import { hasDelegatedScopeExpansionAuthority } from './escalation-policy.js'
+
+export { hasDelegatedScopeExpansionAuthority }
 
 export const HIGH_AUTONOMY_POLICY_ID = 'autonomy-first-preset'
 export const HIGH_AUTONOMY_MAX_ATTEMPTS = 5
 export const HIGH_AUTONOMY_MAX_TOKENS = 4_000_000
 export const HIGH_AUTONOMY_MAX_COST_USD = 50
-
-const REVERSIBILITY_RANK = {
-  reversible: 0,
-  partially_reversible: 1,
-  irreversible: 2,
-} as const
-
-const POLICY_STRICTNESS = {
-  delegated: 0,
-  owner_required: 1,
-  deny: 2,
-} as const
 
 export interface BuildHighAutonomyPolicyInput {
   readonly id?: string
@@ -253,77 +244,4 @@ export async function publishHighAutonomyPolicy(
   })
 
   return publishDelegationPolicy(policy, input.owner, input.now)
-}
-
-function activePolicyAt(policy: DelegationPolicyVersion, nowMs: number): boolean {
-  if (
-    policy.approved_by_owner.trim() === '' ||
-    policy.revoked_at !== undefined ||
-    policy.superseded_by !== undefined
-  ) {
-    return false
-  }
-  const from = Date.parse(policy.valid_from)
-  if (!Number.isFinite(from) || from > nowMs) return false
-  if (policy.valid_until === undefined) return true
-  const until = Date.parse(policy.valid_until)
-  return Number.isFinite(until) && nowMs < until
-}
-
-function selectorMatchesResource(selector: string, resource: string): boolean {
-  if (selector === '*') return true
-  if (!selector.includes('*')) return selector.length > 0 && selector === resource
-  if (selector.endsWith('*') && !selector.slice(0, -1).includes('*')) {
-    return resource.startsWith(selector.slice(0, -1))
-  }
-  return false
-}
-
-/** 校验候选路径列表是否已在有效且未撤销的 `DelegationPolicy` 中获明确 `scope:` 委托授权。 */
-export function hasDelegatedScopeExpansionAuthority(
-  projectId: string,
-  candidatePaths: readonly string[],
-  now: string,
-  policies: readonly DelegationPolicyVersion[],
-): boolean {
-  if (candidatePaths.length === 0) return false
-  const nowMs = Date.parse(now)
-  if (!Number.isFinite(nowMs)) return false
-  const resources = candidatePaths.map((path) => `scope:${path}`)
-
-  const matching = policies
-    .filter((policy) => policy.project_id === projectId && activePolicyAt(policy, nowMs))
-    .flatMap((policy) =>
-      policy.rules.filter((rule) => {
-        const kindMatches =
-          rule.decision_kinds.includes('*') || rule.decision_kinds.includes('design')
-        const envMatches =
-          (rule.environments.includes('*') || rule.environments.includes('local')) &&
-          rule.impact_limits.environments.includes('local')
-        const revAllowed =
-          REVERSIBILITY_RANK.partially_reversible <= REVERSIBILITY_RANK[rule.reversibility] &&
-          rule.impact_limits.reversibilities.includes('partially_reversible')
-        const withinResourceLimit = resources.length <= rule.impact_limits.max_affected_resources
-        const allResourcesMatch = resources.every((resource) =>
-          rule.resource_selectors.some((selector) => selectorMatchesResource(selector, resource)),
-        )
-        return kindMatches && envMatches && revAllowed && withinResourceLimit && allResourcesMatch
-      }),
-    )
-
-  if (matching.length === 0) return false
-  const strictest = matching.reduce<'delegated' | 'owner_required' | 'deny'>(
-    (current, rule) =>
-      POLICY_STRICTNESS[rule.mode] > POLICY_STRICTNESS[current] ? rule.mode : current,
-    'delegated',
-  )
-  if (strictest !== 'delegated') return false
-
-  return matching.some(
-    (rule) =>
-      rule.mode === 'delegated' &&
-      rule.resource_selectors.every(
-        (selector) => selector.startsWith('scope:') && selector.length > 6,
-      ),
-  )
 }
