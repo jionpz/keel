@@ -8,6 +8,7 @@
  */
 
 import type { ManagedTicketStatus } from '../../contracts/managed.js'
+import { readTianwenFailoverState } from './tianwen-failover-policy.js'
 
 export type LivenessOwner =
   | 'ticket_worker'
@@ -616,6 +617,36 @@ export function evaluateTicketLiveness(
             anomaly: 'expired_supervisor_decision',
           }
         }
+        const ticketFailover = readTianwenFailoverState(asObject(facts.handoff)?.tianwen_failover)
+        if (ticketFailover?.isolated_at !== null && ticketFailover?.isolated_at !== undefined) {
+          return {
+            status: facts.status,
+            liveness_state: 'anomalous',
+            owner: 'human_operator',
+            waiting_reason: '天问决策模型长期不可用或超预算，已隔离等待配置恢复或人工裁决',
+            last_meaningful_progress_at: lastMeaningful,
+            last_heartbeat_at: facts.lastHeartbeatAt,
+            deadline_at: null,
+            next_eligible_action: 'fix_model_or_answer_decision',
+            next_eligible_at: null,
+            anomaly: 'model_or_harness_fault',
+          }
+        }
+        const ticketRetryMs = parseMs(ticketFailover?.next_retry_at)
+        if (ticketFailover !== null && ticketRetryMs !== null && ticketRetryMs > nowMs) {
+          return {
+            status: facts.status,
+            liveness_state: 'valid_wait',
+            owner: 'tianwen_decision',
+            waiting_reason: `天问决策模型冷却等待中（${ticketFailover.last_failure_category ?? 'transient'}），到期后自动重试`,
+            last_meaningful_progress_at: lastMeaningful,
+            last_heartbeat_at: facts.lastHeartbeatAt,
+            deadline_at: ticketFailover.next_retry_at,
+            next_eligible_action: 'retry_tianwen_decision',
+            next_eligible_at: ticketFailover.next_retry_at,
+            anomaly: null,
+          }
+        }
         return {
           status: facts.status,
           liveness_state: 'valid_wait',
@@ -1020,7 +1051,40 @@ export function evaluateTicketLiveness(
         }
       }
 
-      const code = normalizedErrorCode(facts.lastError)
+      const supFailover = readTianwenFailoverState(
+        asObject(asObject(facts.handoff)?.supervision)?.failover,
+      )
+      if (supFailover?.isolated_at !== null && supFailover?.isolated_at !== undefined) {
+        return {
+          status: facts.status,
+          liveness_state: 'anomalous',
+          owner: 'human_operator',
+          waiting_reason: '天问监督模型长期不可用或超预算，已隔离等待修复配置或恢复',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: null,
+          next_eligible_action: 'fix_model_or_resume_ticket',
+          next_eligible_at: null,
+          anomaly: 'model_or_harness_fault',
+        }
+      }
+      const supRetryMs = parseMs(supFailover?.next_retry_at)
+      if (supFailover !== null && supRetryMs !== null && supRetryMs > nowMs) {
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'tianwen_supervisor',
+          waiting_reason: `天问监督模型冷却等待中（${supFailover.last_failure_category ?? 'transient'}），到期后自动重试`,
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: supFailover.next_retry_at,
+          next_eligible_action: 'retry_supervisor_diagnosis',
+          next_eligible_at: supFailover.next_retry_at,
+          anomaly: null,
+        }
+      }
+
+      const code = normalizedErrorCode(supFailover?.original_error ?? facts.lastError)
       let anomaly: LivenessAnomalyKind = 'stalled_paused'
       if (code.startsWith('WORKTREE') || facts.worktreeAnomalyKind !== null) {
         anomaly = 'worktree_anomaly'

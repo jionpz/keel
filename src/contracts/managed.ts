@@ -8,7 +8,7 @@ import type {
   ManagedTicketStageResult,
   TianwenDecision,
 } from '../generated/managed.js'
-import type { ResultWithUsage } from './errors.js'
+import type { KeelError, ResultWithUsage } from './errors.js'
 import type { RunHooks } from './harness-adapter.js'
 import type { Context, Usage } from './types.js'
 
@@ -121,20 +121,59 @@ export type ManagedTicketStageRunner = (input: ManagedTicketStageInput) => Promi
   }>
 >
 
+export interface ManagedTicketDecisionFailoverInput {
+  readonly preferred_profiles?: readonly string[]
+  readonly cooldown_routes?: readonly string[]
+  readonly validation_feedback?: string
+  readonly format_attempt?: number
+}
+
+export interface ManagedTicketDecisionRouteAttempt {
+  readonly route: string
+  readonly profile?: string
+  readonly model?: string
+  readonly ok: boolean
+  readonly error_kind?: string
+  readonly error_detail?: string
+  readonly latency_ms: number
+  readonly cost_usd: number
+}
+
+export interface ManagedTicketDecisionRouteMeta {
+  readonly selected_route: string
+  readonly selected_profile?: string
+  readonly switched_from: readonly string[]
+  readonly attempts: readonly ManagedTicketDecisionRouteAttempt[]
+}
+
 export interface ManagedTicketDecisionRunInput {
   readonly attempt_id: string
   readonly task_id: string
   readonly repo_id: string
   readonly workspace_path: string
   readonly context: Context
+  readonly failover?: ManagedTicketDecisionFailoverInput
 }
 
-export type ManagedTicketDecisionRunner = (input: ManagedTicketDecisionRunInput) => Promise<
-  ResultWithUsage<{
-    readonly output: TianwenDecision
-    readonly usage: Usage
-  }>
->
+export type ManagedTicketDecisionRunOutcome =
+  | {
+      readonly ok: true
+      readonly value: {
+        readonly output: TianwenDecision
+        readonly usage: Usage
+        readonly route_meta?: ManagedTicketDecisionRouteMeta
+      }
+    }
+  | {
+      readonly ok: false
+      readonly error: KeelError
+      readonly usage: Usage
+      readonly route_meta?: ManagedTicketDecisionRouteMeta
+    }
+
+export type ManagedTicketDecisionRunner = (
+  input: ManagedTicketDecisionRunInput,
+) => Promise<ManagedTicketDecisionRunOutcome>
 
 export type ManagedWorkflowStatus =
   | 'ROUTING'

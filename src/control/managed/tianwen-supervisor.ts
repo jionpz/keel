@@ -19,7 +19,7 @@ import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { ManagedTicketDecisionRunner, ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
-import { type Context, type ContextSection, ZERO_USAGE } from '../../contracts/types.js'
+import { type Context, type ContextSection, type Usage, ZERO_USAGE } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
 import type { syncTicketBranchWithBase } from '../../fact/git-push.js'
 import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
@@ -66,6 +66,17 @@ import {
 } from './liveness-policy.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { retrieveActiveProjectDecisionsInTx } from './project-decision-query.js'
+import {
+  classifyTianwenFailure,
+  DEFAULT_TIANWEN_FAILOVER_POLICY,
+  decideFailoverAction,
+  isTransientTianwenFailure,
+  readTianwenFailoverState,
+  selectAuthorizedFailoverProfiles,
+  type TianwenFailoverPolicy,
+  type TianwenFailoverState,
+  type TianwenFailureCategory,
+} from './tianwen-failover-policy.js'
 import { validateTicketPackage } from './ticket-protocol.js'
 import {
   adoptManagedTicketCommitInTx,
@@ -119,6 +130,7 @@ export interface TianwenSupervisorDeps {
   readonly runtimeVersion?: string
   readonly syncBranch?: typeof syncTicketBranchWithBase
   readonly livenessThresholds?: Partial<LivenessThresholds>
+  readonly failoverPolicy?: Partial<TianwenFailoverPolicy>
   readonly now?: () => string
 }
 
@@ -134,9 +146,22 @@ export type SupervisorOutcomeKind =
   | 'systemic_reconciled'
   | 'systemic_issue_linked'
   | 'rescued'
+  | 'cooldown'
+  | 'isolated'
   | 'escalated'
   | 'rejected'
   | 'budget_exhausted'
+
+export interface SupervisorFailoverSummary {
+  readonly selectedRoute?: string
+  readonly switchedFrom?: readonly string[]
+  readonly failureCategory?: TianwenFailureCategory
+  readonly nextRetryAt?: string | null
+  readonly isolatedReason?: string | null
+  readonly attemptCount: number
+  readonly costUsd: number
+  readonly latencyMs: number
+}
 
 export interface TianwenSupervisorTickResult {
   readonly kind: SupervisorOutcomeKind
@@ -149,6 +174,7 @@ export interface TianwenSupervisorTickResult {
   readonly status: string
   readonly detail: string
   readonly scanStats?: SupervisorScanStats
+  readonly failover?: SupervisorFailoverSummary
 }
 
 interface RescueHistoryEntry {
@@ -187,6 +213,7 @@ interface SupervisionHandoffState {
   readonly rescue_history?: readonly RescueHistoryEntry[]
   readonly deterministic_fingerprints?: readonly string[]
   readonly systemic_wait?: SystemicWaitMetadata
+  readonly failover?: TianwenFailoverState
 }
 
 type SupervisoryOptionAction =
@@ -279,6 +306,7 @@ function readSupervisionState(handoff: unknown): SupervisionHandoffState {
   const obj = objectRecord(handoff)
   const raw = objectRecord(obj?.supervision)
   if (raw === null) return {}
+  const failover = readTianwenFailoverState(raw.failover)
   return {
     ...(objectRecord(raw.active_rescue) !== null
       ? { active_rescue: raw.active_rescue as unknown as ActiveRescueSnapshot }
@@ -296,6 +324,7 @@ function readSupervisionState(handoff: unknown): SupervisionHandoffState {
     ...(objectRecord(raw.systemic_wait) !== null
       ? { systemic_wait: raw.systemic_wait as unknown as SystemicWaitMetadata }
       : {}),
+    ...(failover !== null ? { failover } : {}),
   }
 }
 
@@ -309,6 +338,8 @@ function mergeSupervisionHandoffJson(
     readonly rescueHistory?: readonly RescueHistoryEntry[]
     readonly deterministicFingerprints?: readonly string[]
     readonly systemicWait?: SystemicWaitMetadata
+    readonly failover?: TianwenFailoverState
+    readonly clearFailover?: boolean
     readonly supervisorGuidance?: Record<string, unknown>
     readonly diagnosticProfileOverride?: string
   },
@@ -326,12 +357,14 @@ function mergeSupervisionHandoffJson(
   const sup: Record<string, unknown> = { ...(objectRecord(base.supervision) ?? {}) }
   if (patch.clearSystemicWait === true) delete sup.systemic_wait
   if (patch.clearActiveRescue === true) delete sup.active_rescue
+  if (patch.clearFailover === true) delete sup.failover
   if (patch.activeRescue !== undefined) sup.active_rescue = patch.activeRescue
   if (patch.rescueHistory !== undefined) sup.rescue_history = patch.rescueHistory
   if (patch.deterministicFingerprints !== undefined) {
     sup.deterministic_fingerprints = patch.deterministicFingerprints
   }
   if (patch.systemicWait !== undefined) sup.systemic_wait = patch.systemicWait
+  if (patch.failover !== undefined) sup.failover = patch.failover
   base.supervision = sup
   return JSON.stringify(base)
 }
@@ -604,6 +637,15 @@ async function selectAnomalyCandidates(
           OR COALESCE(t.last_error, '') LIKE 'MANUALLY_PAUSED%'
         )
         AND NOT (t.status = 'PAUSED' AND COALESCE(lp.is_manual_pause, false))
+        AND NOT (
+          t.status = 'PAUSED'
+          AND NULLIF(t.handoff->'supervision'->'failover'->>'isolated_at', '') IS NOT NULL
+        )
+        AND NOT (
+          t.status = 'PAUSED'
+          AND NULLIF(t.handoff->'supervision'->'failover'->>'next_retry_at', '') IS NOT NULL
+          AND (t.handoff->'supervision'->'failover'->>'next_retry_at')::timestamptz > p.ref_now
+        )
     ),
     classified AS (
       SELECT *,
@@ -2238,6 +2280,121 @@ async function moveWorkflowNodeAndSyncInTx(
   }
 }
 
+async function syncWorkflowOnSupervisorIsolationInTx(
+  c: PoolClient,
+  taskId: string,
+  lastError: string,
+  now: string,
+): Promise<void> {
+  const node = (
+    await c.query<{ id: string; workflow_id: string; graph_version: number; status: string }>(
+      `SELECT n.id, n.workflow_id, n.graph_version, n.status
+       FROM managed_workflow_node n
+       JOIN managed_workflow w
+         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE n.ticket_task_id=$1
+       LIMIT 1`,
+      [taskId],
+    )
+  ).rows[0]
+  if (node === undefined || ['ARCHIVED', 'CANCELLED'].includes(node.status)) return
+
+  await c.query(
+    `UPDATE managed_workflow_node
+     SET status='FAILED', last_error=$2, updated_at=$3
+     WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
+    [node.id, lastError, now],
+  )
+
+  const wf = (
+    await c.query<{ status: string; last_error: string | null }>(
+      'SELECT status, last_error FROM managed_workflow WHERE id=$1',
+      [node.workflow_id],
+    )
+  ).rows[0]
+  if (wf === undefined) return
+
+  const siblings = (
+    await c.query<{ status: string }>(
+      `SELECT status FROM managed_workflow_node WHERE workflow_id=$1 AND graph_version=$2`,
+      [node.workflow_id, node.graph_version],
+    )
+  ).rows
+  const hasRunWork = siblings.some((s) =>
+    ['PENDING', 'READY', 'RUNNING', 'WAITING_GATEWAY', 'PR_READY'].includes(s.status),
+  )
+  if (hasRunWork) {
+    if (wf.status === 'PAUSED' && !isManualPauseError(wf.last_error)) {
+      await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'WorkflowRetry', {
+        expectedFromStatuses: ['PAUSED'],
+        lastError: null,
+        clearLease: true,
+        updatedAt: now,
+      })
+    } else if (wf.status === 'WAITING_HUMAN') {
+      await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'ResumeReady', {
+        expectedFromStatuses: ['WAITING_HUMAN'],
+        lastError: null,
+        clearLease: true,
+        updatedAt: now,
+      })
+    }
+    return
+  }
+
+  if (wf.status === 'WAITING_HUMAN') {
+    await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'ResumeReady', {
+      expectedFromStatuses: ['WAITING_HUMAN'],
+      lastError: null,
+      clearLease: true,
+      updatedAt: now,
+    })
+  }
+  await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'PAUSED', 'AggregatePaused', {
+    expectedFromStatuses: ['READY', 'RUNNING', 'ROUTING'],
+    lastError,
+    clearLease: true,
+    updatedAt: now,
+  })
+}
+
+async function renewSupervisorLease(
+  taskId: string,
+  attemptId: string,
+  leaseSeconds: number,
+): Promise<boolean> {
+  return asRole('keel_control', async (c) => {
+    const res = await c.query(
+      `UPDATE managed_ticket_task
+       SET lease_until = clock_timestamp() + $3 * interval '1 second'
+       WHERE id=$1 AND status='WAITING_HUMAN' AND lease_token=$2 AND lease_until > clock_timestamp()`,
+      [taskId, attemptId, leaseSeconds],
+    )
+    return res.rowCount === 1
+  })
+}
+
+function withValidationFeedback(context: Context, feedback: string): Context {
+  const trimmed = feedback.trim().slice(0, 1200)
+  const tokenEstimate = Math.ceil(trimmed.length / 4)
+  if (context.total_tokens + tokenEstimate > 60_000) return context
+  return {
+    ...context,
+    total_tokens: context.total_tokens + tokenEstimate,
+    sections: [
+      ...context.sections.filter((s) => s.id !== 'tianwen_validation_feedback'),
+      {
+        id: 'tianwen_validation_feedback',
+        content: trimmed,
+        source_ref: 'control:tianwen-supervisor:validation-feedback',
+        source_kind: 'fixed',
+        priority: 'required',
+        tokens: tokenEstimate,
+      },
+    ],
+  }
+}
+
 async function escalateTaskForHumanInTx(
   c: PoolClient,
   task: ManagedTicketTask,
@@ -2536,11 +2693,13 @@ export async function tickTianwenSupervisor(
   }
 
   for (const candidate of candidates) {
+    const preSupState = readSupervisionState(candidate.task.handoff)
+    const effectiveLastError = preSupState.failover?.original_error ?? candidate.task.last_error
     const faultFingerprint = sha256CanonicalJson({
       repo_id: candidate.task.repo_id,
       anomaly: candidate.anomaly,
       stage: candidate.task.current_stage,
-      error: normalizedErrorCode(candidate.task.last_error),
+      error: normalizedErrorCode(effectiveLastError),
       worktree_kind: candidate.assessment?.kind ?? null,
     })
 
@@ -2553,12 +2712,22 @@ export async function tickTianwenSupervisor(
 
     // 没有注入 decide 执行器时，跳过需要 LLM 监督诊断的候选项
     if (deps.decide === undefined) continue
+    const decideFn = deps.decide
 
     const prepTime = nowFn()
     const attemptId = randomUUID()
     const allowedProfiles = deps.allowedProfiles ?? []
+    const failoverPolicy: TianwenFailoverPolicy = {
+      ...DEFAULT_TIANWEN_FAILOVER_POLICY,
+      ...(deps.failoverPolicy ?? {}),
+    }
+    const failoverIdempotencyKey = sha256CanonicalJson({
+      task_id: candidate.task.id,
+      fault_fingerprint: faultFingerprint,
+      stage: candidate.task.current_stage,
+    })
 
-    // Step D: Phase 1 事务——追踪上次救援结果、检查预算、创建幂等 DecisionRequest 并获取短租约
+    // Step D: Phase 1 事务——追踪上次救援结果、检查预算与冷却窗口、创建幂等 DecisionRequest 并获取短租约
     const prepared = await asRole('keel_control', async (c) => {
       const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
       if (!wfLock.ok) return { kind: 'skip' as const }
@@ -2583,6 +2752,21 @@ export async function tickTianwenSupervisor(
         task.lease_token !== null &&
         task.lease_until !== null &&
         Date.parse(task.lease_until) > Date.parse(prepTime)
+      ) {
+        return { kind: 'skip' as const }
+      }
+      const supervision0 = readSupervisionState(task.handoff)
+      const prevFailover =
+        supervision0.failover?.idempotency_key === failoverIdempotencyKey
+          ? supervision0.failover
+          : null
+      if (supervision0.failover?.isolated_at) {
+        return { kind: 'skip' as const }
+      }
+      if (
+        prevFailover !== null &&
+        prevFailover.next_retry_at !== null &&
+        Date.parse(prevFailover.next_retry_at) > Date.parse(prepTime)
       ) {
         return { kind: 'skip' as const }
       }
@@ -2719,6 +2903,11 @@ export async function tickTianwenSupervisor(
         currentStatus = 'PAUSED'
       }
 
+      const originalError = prevFailover?.original_error ?? task.last_error
+      const leaseUntil = new Date(
+        (Date.parse(prepTime) || Date.now()) + failoverPolicy.leaseSeconds * 1000,
+      ).toISOString()
+
       const opened = await openDecisionRequestForTicket(
         {
           task_id: task.id,
@@ -2728,7 +2917,7 @@ export async function tickTianwenSupervisor(
           decision_key: `${SUPERVISOR_DECISION_KEY}.g${task.control_generation}`,
           kind: 'recovery',
           question: sanitizeText(
-            `任务在阶段 ${task.current_stage} 遇到异常（${candidate.anomaly}：${task.last_error ?? '无明确错误信息'}）。请结合证据、工作区评估与项目委托策略决定最安全的恢复方式。`,
+            `任务在阶段 ${task.current_stage} 遇到异常（${candidate.anomaly}：${originalError ?? '无明确错误信息'}）。请结合证据、工作区评估与项目委托策略决定最安全的恢复方式。`,
             12000,
           ),
           options: SUPERVISORY_OPTIONS.map((o) => o.text),
@@ -2761,10 +2950,10 @@ export async function tickTianwenSupervisor(
              pending_decision_revision=$3,
              control_generation=$4,
              lease_token=$5,
-             lease_until=clock_timestamp() + interval '180 seconds',
+             lease_until=$7::timestamptz,
              updated_at=$6
          WHERE id=$1`,
-        [task.id, opened.value.id, opened.value.revision, nextGen, attemptId, prepTime],
+        [task.id, opened.value.id, opened.value.revision, nextGen, attemptId, prepTime, leaseUntil],
       )
 
       const pkgRow = (
@@ -2781,7 +2970,7 @@ export async function tickTianwenSupervisor(
       const workflowNode = await workflowNodeForTicketInTx(c, task.id)
       const memory = await retrieveActiveProjectDecisionsInTx(c, {
         project_id: task.repo_id,
-        query: [task.last_error ?? candidate.anomaly, task.current_stage, task.ticket_title].join(
+        query: [originalError ?? candidate.anomaly, task.current_stage, task.ticket_title].join(
           '\n',
         ),
         decision_key: SUPERVISOR_DECISION_KEY,
@@ -2797,8 +2986,12 @@ export async function tickTianwenSupervisor(
       })
       if (!memory.ok) return { kind: 'error' as const, error: memory.error }
 
+      const taskForContext: ManagedTicketTask = {
+        ...task,
+        last_error: originalError,
+      }
       const context = buildSanitizedDiagnosisContext({
-        task,
+        task: taskForContext,
         ticketPackage: pkgParsed.value.package,
         anomaly: candidate.anomaly,
         assessment: candidate.assessment,
@@ -2835,6 +3028,8 @@ export async function tickTianwenSupervisor(
         controlGeneration: nextGen,
         currentProgress,
         context,
+        prevFailover,
+        originalError,
       }
     })
 
@@ -2853,127 +3048,394 @@ export async function tickTianwenSupervisor(
       })
     }
 
-    // Step E: Execution Plane 调用天问产出结构化诊断与修复提案（零控制面写权限）
-    let decideOutcome: Awaited<ReturnType<ManagedTicketDecisionRunner>>
-    try {
-      decideOutcome = await deps.decide({
-        attempt_id: attemptId,
-        task_id: prepared.task.id,
-        repo_id: prepared.task.repo_id,
-        workspace_path: prepared.task.worktree_path,
-        context: prepared.context,
-      })
-    } catch (error) {
-      decideOutcome = {
-        ok: false,
-        error: makeError(
-          'HARNESS_UNAVAILABLE',
-          error instanceof Error ? error.message : String(error),
-        ),
-        usage: ZERO_USAGE,
+    // Step E: Execution Plane 调用天问产出结构化诊断与修复提案（含多模型故障转移与有界格式纠错）
+    const roundStartMs = Date.now()
+    const authorizedProfiles = selectAuthorizedFailoverProfiles({
+      allowedProfiles,
+      ...(prepared.prevFailover === null
+        ? {}
+        : { cooldownByRoute: prepared.prevFailover.cooldown_until_by_route }),
+      nowIso: prepTime,
+    })
+    const cooldownRoutes = Object.entries(prepared.prevFailover?.cooldown_until_by_route ?? {})
+      .filter(([, until]) => Date.parse(until) > Date.parse(prepTime))
+      .map(([route]) => route)
+
+    const renewIntervalMs = Math.max(1_000, Math.floor((failoverPolicy.leaseSeconds * 1_000) / 3))
+    const renewTimer =
+      deps.now === undefined
+        ? setInterval(() => {
+            void renewSupervisorLease(
+              prepared.task.id,
+              attemptId,
+              failoverPolicy.leaseSeconds,
+            ).catch(() => undefined)
+          }, renewIntervalMs)
+        : null
+    renewTimer?.unref?.()
+
+    let decideOutcome: Awaited<ReturnType<ManagedTicketDecisionRunner>> = {
+      ok: false,
+      error: makeError('HARNESS_UNAVAILABLE', '未启动天问诊断'),
+      usage: ZERO_USAGE,
+    }
+    let validatedDecision: ReturnType<typeof validateTianwenDecision> | null = null
+    let roundCostUsd = 0
+    let roundAttemptCount = 0
+    let formatRetriesThisTurn = 0
+    const switchedFromSet: string[] = []
+    const failedRoutesSet: string[] = []
+    let finalSelectedRoute: string | undefined
+
+    const invokeOnce = async (
+      ctx: Context,
+      opts: {
+        readonly preferredProfiles: readonly string[]
+        readonly validationFeedback?: string
+        readonly formatAttempt?: number
+      },
+    ): Promise<Awaited<ReturnType<ManagedTicketDecisionRunner>>> => {
+      const idx = roundAttemptCount++
+      try {
+        return await decideFn({
+          attempt_id: idx === 0 ? attemptId : `${attemptId}-r${idx}`,
+          task_id: prepared.task.id,
+          repo_id: prepared.task.repo_id,
+          workspace_path: prepared.task.worktree_path,
+          context: ctx,
+          failover: {
+            ...(opts.preferredProfiles.length > 0
+              ? { preferred_profiles: opts.preferredProfiles }
+              : {}),
+            ...(cooldownRoutes.length > 0 ? { cooldown_routes: cooldownRoutes } : {}),
+            ...(opts.validationFeedback === undefined
+              ? {}
+              : { validation_feedback: opts.validationFeedback }),
+            ...(opts.formatAttempt === undefined ? {} : { format_attempt: opts.formatAttempt }),
+          },
+        })
+      } catch (error) {
+        return {
+          ok: false,
+          error: makeError(
+            'HARNESS_UNAVAILABLE',
+            error instanceof Error ? error.message : String(error),
+          ),
+          usage: ZERO_USAGE,
+        }
       }
     }
 
-    const settleTime = nowFn()
+    const recordAttemptMeta = (outcome: Awaited<ReturnType<ManagedTicketDecisionRunner>>) => {
+      const usage: Usage = outcome.ok ? outcome.value.usage : outcome.usage
+      roundCostUsd = Number((roundCostUsd + Math.max(0, usage.cost_usd ?? 0)).toFixed(6))
+      const meta = outcome.ok ? outcome.value.route_meta : outcome.route_meta
+      if (meta !== undefined) {
+        finalSelectedRoute = meta.selected_route
+        for (const s of meta.switched_from) {
+          if (!switchedFromSet.includes(s)) switchedFromSet.push(s)
+        }
+        for (const att of meta.attempts) {
+          if (!att.ok && !failedRoutesSet.includes(att.route)) failedRoutesSet.push(att.route)
+        }
+      }
+    }
 
-    if (!decideOutcome.ok) {
-      await asRole('keel_control', async (c) => {
+    try {
+      let currentContext = prepared.context
+      let profileCursor = 0
+      let remainingProfiles = authorizedProfiles
+
+      for (let guard = 0; guard < 16; guard++) {
+        decideOutcome = await invokeOnce(currentContext, {
+          preferredProfiles: remainingProfiles,
+          ...(formatRetriesThisTurn > 0
+            ? {
+                formatAttempt: formatRetriesThisTurn,
+              }
+            : {}),
+        })
+        recordAttemptMeta(decideOutcome)
+
+        if (decideOutcome.ok) {
+          validatedDecision = validateTianwenDecision(decideOutcome.value.output)
+          if (validatedDecision.ok) break
+
+          const schemaFeedback = `上轮提案未通过 Schema 校验：${validatedDecision.error.detail}。请严格修正 JSON 字段后重新输出。`
+          const projectedCost = (prepared.prevFailover?.total_cost_usd ?? 0) + roundCostUsd
+          if (
+            formatRetriesThisTurn < failoverPolicy.maxFormatRetriesPerTurn &&
+            projectedCost < failoverPolicy.maxCostUsd
+          ) {
+            formatRetriesThisTurn++
+            switchedFromSet.push(finalSelectedRoute ?? 'primary(schema_retry)')
+            currentContext = withValidationFeedback(prepared.context, schemaFeedback)
+            continue
+          }
+          break
+        }
+
+        const errCategory = classifyTianwenFailure(decideOutcome.error)
+        const hasRouteMeta = decideOutcome.route_meta !== undefined
+        const projectedCost = (prepared.prevFailover?.total_cost_usd ?? 0) + roundCostUsd
+
+        if (
+          !hasRouteMeta &&
+          isTransientTianwenFailure(errCategory) &&
+          profileCursor < authorizedProfiles.length &&
+          projectedCost < failoverPolicy.maxCostUsd
+        ) {
+          const nextProfile = authorizedProfiles[profileCursor++]
+          if (nextProfile !== undefined) {
+            switchedFromSet.push(
+              profileCursor === 1
+                ? 'primary'
+                : (authorizedProfiles[profileCursor - 2] ?? 'primary'),
+            )
+            failedRoutesSet.push(
+              profileCursor === 1
+                ? 'primary'
+                : (authorizedProfiles[profileCursor - 2] ?? 'primary'),
+            )
+            remainingProfiles = [nextProfile]
+            finalSelectedRoute = `profile:${nextProfile}`
+            continue
+          }
+        }
+
+        if (
+          !hasRouteMeta &&
+          errCategory === 'format_or_schema_invalid' &&
+          formatRetriesThisTurn < failoverPolicy.maxFormatRetriesPerTurn &&
+          projectedCost < failoverPolicy.maxCostUsd
+        ) {
+          formatRetriesThisTurn++
+          switchedFromSet.push(finalSelectedRoute ?? 'primary(protocol_retry)')
+          currentContext = withValidationFeedback(
+            prepared.context,
+            `上轮输出格式解析失败：${decideOutcome.error.detail}。请仅输出符合 tianwen-decision schema 的有效 JSON。`,
+          )
+          continue
+        }
+        break
+      }
+    } finally {
+      if (renewTimer !== null) clearInterval(renewTimer)
+    }
+
+    const settleTime = nowFn()
+    const totalLatencyMs = Math.max(0, Date.now() - roundStartMs)
+    const cumulativeAttempts = (prepared.prevFailover?.attempt_count ?? 0) + 1
+    const failoverSummaryBase = {
+      ...(finalSelectedRoute === undefined ? {} : { selectedRoute: finalSelectedRoute }),
+      ...(switchedFromSet.length === 0 ? {} : { switchedFrom: switchedFromSet }),
+      attemptCount: cumulativeAttempts,
+      costUsd: Number(((prepared.prevFailover?.total_cost_usd ?? 0) + roundCostUsd).toFixed(6)),
+      latencyMs: totalLatencyMs,
+    }
+
+    if (!decideOutcome.ok || validatedDecision === null || !validatedDecision.ok) {
+      const failureError = !decideOutcome.ok
+        ? decideOutcome.error
+        : makeError(
+            'SCHEMA_VIOLATION',
+            validatedDecision?.ok === false
+              ? validatedDecision.error.detail
+              : '未知天问结构化校验失败',
+          )
+      const failureCategory = classifyTianwenFailure(failureError)
+
+      if (failureCategory === 'semantic_or_authority_violation') {
+        await asRole('keel_control', async (c) => {
+          const locked = (
+            await c.query<ManagedTicketTask>(
+              'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+              [prepared.task.id],
+            )
+          ).rows[0]
+          if (locked === undefined || locked.lease_token !== attemptId) return
+          const resolved = await escalateDecisionRequestInTx(
+            c,
+            prepared.request.id,
+            prepared.request.revision,
+            `天问监督语义/授权冲突：${failureError.detail}`,
+            settleTime,
+          )
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET lease_token=NULL, lease_until=NULL, updated_at=$2
+             WHERE id=$1 AND lease_token=$3`,
+            [locked.id, settleTime, attemptId],
+          )
+          await moveWorkflowNodeAndSyncInTx(
+            c,
+            locked.id,
+            'WAITING_HUMAN',
+            failureError.detail,
+            settleTime,
+          )
+          await ticketEvent(c, locked.id, 'ManagedSupervisorProposalRejected', {
+            requestId: prepared.request.id,
+            revision: prepared.request.revision,
+            reason: failureError.detail,
+            escalated: resolved.ok,
+          })
+        })
+        recordServed(candidate)
+        return ok({
+          kind: 'rejected',
+          taskId: prepared.task.id,
+          requestId: prepared.request.id,
+          revision: prepared.request.revision,
+          status: 'WAITING_HUMAN',
+          detail: `提案存在语义或授权冲突，已拒绝并升级人工：${failureError.detail}`,
+          scanStats,
+          failover: { ...failoverSummaryBase, failureCategory },
+        })
+      }
+
+      const failoverDecision = decideFailoverAction({
+        previousState: prepared.prevFailover,
+        idempotencyKey: failoverIdempotencyKey,
+        category: failureCategory,
+        detail: failureError.detail,
+        roundCostUsd,
+        failedRoutes:
+          failedRoutesSet.length > 0 ? failedRoutesSet : [finalSelectedRoute ?? 'primary'],
+        originalError: prepared.originalError,
+        nowIso: settleTime,
+        policy: failoverPolicy,
+      })
+
+      const settledFailover = await asRole('keel_control', async (c) => {
+        const wfLock = await lockWorkflowForTaskResumeInTx(c, prepared.task.id)
+        if (!wfLock.ok) return null
         const locked = (
           await c.query<ManagedTicketTask>(
             'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
             [prepared.task.id],
           )
         ).rows[0]
-        if (locked === undefined || locked.lease_token !== attemptId) return
-        await escalateDecisionRequestInTx(
-          c,
-          prepared.request.id,
-          prepared.request.revision,
-          `天问监督不可用：${decideOutcome.error.detail}`,
-          settleTime,
+        if (
+          locked === undefined ||
+          locked.lease_token !== attemptId ||
+          Number(locked.control_generation) !== prepared.controlGeneration
+        ) {
+          return null
+        }
+
+        await c.query(
+          `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$3
+           WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
+          [prepared.request.id, prepared.request.revision, settleTime],
         )
+        assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+        const nextGen = Number(locked.control_generation) + 1
+        const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+          failover: failoverDecision.nextState,
+        })
+
+        if (failoverDecision.decision === 'retry_after_cooldown') {
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+                 control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 last_error=$3, handoff=$4::jsonb, updated_at=$5
+             WHERE id=$1`,
+            [locked.id, nextGen, prepared.originalError, nextHandoff, settleTime],
+          )
+          await ticketEvent(c, locked.id, 'ManagedSupervisorFailoverScheduled', {
+            requestId: prepared.request.id,
+            revision: prepared.request.revision,
+            category: failureCategory,
+            detail: sanitizeText(failureError.detail, 400),
+            attemptCount: failoverDecision.nextState.attempt_count,
+            formatRetryCount: failoverDecision.nextState.format_retry_count,
+            nextRetryAt: failoverDecision.nextRetryAt,
+            backoffMs: failoverDecision.backoffMs,
+            costUsd: failoverDecision.nextState.total_cost_usd,
+            switchedFrom: switchedFromSet,
+          })
+          return {
+            kind: 'cooldown' as const,
+            action: 'supervisor_failover_cooldown',
+            nextRetryAt: failoverDecision.nextRetryAt,
+            isolatedReason: null,
+          }
+        }
+
+        const reasonCode =
+          failoverDecision.decision === 'isolate_permanent_or_exhausted'
+            ? failoverDecision.reasonCode
+            : 'TIANWEN_FAILOVER_EXHAUSTED'
+        const isolatedError = sanitizeText(`${reasonCode}: ${failureError.detail}`, 1000)
         await c.query(
           `UPDATE managed_ticket_task
-           SET lease_token=NULL, lease_until=NULL, updated_at=$2
-           WHERE id=$1 AND lease_token=$3`,
-          [locked.id, settleTime, attemptId],
+           SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+               control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3, handoff=$4::jsonb, updated_at=$5
+           WHERE id=$1`,
+          [locked.id, nextGen, isolatedError, nextHandoff, settleTime],
         )
-        await moveWorkflowNodeAndSyncInTx(
-          c,
-          locked.id,
-          'WAITING_HUMAN',
-          decideOutcome.error.detail,
-          settleTime,
-        )
+        await syncWorkflowOnSupervisorIsolationInTx(c, locked.id, isolatedError, settleTime)
+        await ticketEvent(c, locked.id, 'ManagedSupervisorFailoverIsolated', {
+          requestId: prepared.request.id,
+          revision: prepared.request.revision,
+          category: failureCategory,
+          reasonCode,
+          detail: sanitizeText(failureError.detail, 400),
+          attemptCount: failoverDecision.nextState.attempt_count,
+          costUsd: failoverDecision.nextState.total_cost_usd,
+        })
         await ticketEvent(c, locked.id, 'ManagedTicketTianwenUnavailable', {
           requestId: prepared.request.id,
           requestRevision: prepared.request.revision,
-          reason: decideOutcome.error.detail,
-          source: 'supervisor',
+          reason: isolatedError,
+          source: 'supervisor_failover_isolated',
         })
+        return {
+          kind: 'isolated' as const,
+          action: reasonCode.toLowerCase(),
+          nextRetryAt: null,
+          isolatedReason: reasonCode,
+        }
       })
-      recordServed(candidate)
-      return ok({
-        kind: 'escalated',
-        taskId: prepared.task.id,
-        requestId: prepared.request.id,
-        revision: prepared.request.revision,
-        status: 'WAITING_HUMAN',
-        detail: `天问监督执行不可用，已安全停留在 WAITING_HUMAN：${decideOutcome.error.detail}`,
-        scanStats,
-      })
-    }
 
-    const decisionChecked = validateTianwenDecision(decideOutcome.value.output)
-    if (!decisionChecked.ok) {
-      await asRole('keel_control', async (c) => {
-        const locked = (
-          await c.query<ManagedTicketTask>(
-            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
-            [prepared.task.id],
-          )
-        ).rows[0]
-        if (locked === undefined || locked.lease_token !== attemptId) return
-        const resolved = await escalateDecisionRequestInTx(
-          c,
-          prepared.request.id,
-          prepared.request.revision,
-          `天问监督提案未通过 schema 校验：${decisionChecked.error.detail}`,
-          settleTime,
-        )
-        await c.query(
-          `UPDATE managed_ticket_task
-           SET lease_token=NULL, lease_until=NULL, updated_at=$2
-           WHERE id=$1 AND lease_token=$3`,
-          [locked.id, settleTime, attemptId],
-        )
-        await moveWorkflowNodeAndSyncInTx(
-          c,
-          locked.id,
-          'WAITING_HUMAN',
-          decisionChecked.error.detail,
-          settleTime,
-        )
-        await ticketEvent(c, locked.id, 'ManagedSupervisorProposalRejected', {
+      recordServed(candidate)
+      if (settledFailover === null) {
+        return ok({
+          kind: 'rejected',
+          taskId: prepared.task.id,
           requestId: prepared.request.id,
           revision: prepared.request.revision,
-          reason: decisionChecked.error.detail,
-          escalated: resolved.ok,
+          status: 'PAUSED',
+          detail: '监督租约或控制代次已失效，放弃写回陈旧失败状态',
+          scanStats,
+          failover: { ...failoverSummaryBase, failureCategory },
         })
-      })
-      recordServed(candidate)
+      }
       return ok({
-        kind: 'rejected',
+        kind: settledFailover.kind,
         taskId: prepared.task.id,
         requestId: prepared.request.id,
         revision: prepared.request.revision,
-        status: 'WAITING_HUMAN',
-        detail: `提案未通过结构化校验，已拒绝并升级人工：${decisionChecked.error.detail}`,
+        action: settledFailover.action,
+        status: 'PAUSED',
+        detail:
+          settledFailover.kind === 'cooldown'
+            ? `天问监督遇可恢复模型/格式故障（${failureCategory}），已安排冷却至 ${settledFailover.nextRetryAt} 后自动重排`
+            : `天问监督因 ${settledFailover.isolatedReason} 明确隔离等待修复，不阻塞其余队列`,
         scanStats,
+        failover: {
+          ...failoverSummaryBase,
+          failureCategory,
+          nextRetryAt: settledFailover.nextRetryAt,
+          isolatedReason: settledFailover.isolatedReason,
+        },
       })
     }
 
-    const decision = decisionChecked.value
+    const decision = validatedDecision.value
     const plan = decision.supervision_plan
 
     // Step F: Phase 3 Control Plane 校验并执行
@@ -3186,6 +3648,7 @@ export async function tickTianwenSupervisor(
         recommendedAction: plan.recommended_action,
         systemic: plan.systemic === true,
         faultFingerprint,
+        failover: failoverSummaryBase,
       })
 
       if (
@@ -3285,7 +3748,10 @@ export async function tickTianwenSupervisor(
             [
               locked.id,
               nextGen,
-              mergeSupervisionHandoffJson(locked.handoff, { activeRescue: activeRescueRecord }),
+              mergeSupervisionHandoffJson(locked.handoff, {
+                clearFailover: true,
+                activeRescue: activeRescueRecord,
+              }),
               settleTime,
             ],
           )
@@ -3323,6 +3789,7 @@ export async function tickTianwenSupervisor(
               nextGen,
               mergeSupervisionHandoffJson(locked.handoff, {
                 clearInfraBackoff: true,
+                clearFailover: true,
                 activeRescue: activeRescueRecord,
               }),
               settleTime,
@@ -3370,6 +3837,7 @@ export async function tickTianwenSupervisor(
               nextGen,
               mergeSupervisionHandoffJson(locked.handoff, {
                 clearInfraBackoff: true,
+                clearFailover: true,
                 supervisorGuidance: guidance,
                 activeRescue: activeRescueRecord,
               }),
@@ -3412,6 +3880,7 @@ export async function tickTianwenSupervisor(
               nextGen,
               mergeSupervisionHandoffJson(locked.handoff, {
                 clearInfraBackoff: true,
+                clearFailover: true,
                 activeRescue: activeRescueRecord,
               }),
               settleTime,
@@ -3475,6 +3944,7 @@ export async function tickTianwenSupervisor(
               nextGen,
               mergeSupervisionHandoffJson(locked.handoff, {
                 clearInfraBackoff: true,
+                clearFailover: true,
                 activeRescue: activeRescueRecord,
               }),
               settleTime,
@@ -3546,6 +4016,7 @@ export async function tickTianwenSupervisor(
               nextGen,
               mergeSupervisionHandoffJson(locked.handoff, {
                 clearInfraBackoff: true,
+                clearFailover: true,
                 activeRescue: activeRescueRecord,
               }),
               settleTime,
@@ -3587,6 +4058,7 @@ export async function tickTianwenSupervisor(
               nextGen,
               mergeSupervisionHandoffJson(locked.handoff, {
                 clearInfraBackoff: true,
+                clearFailover: true,
                 diagnosticProfileOverride: targetProfile,
                 activeRescue: activeRescueRecord,
               }),
@@ -3630,9 +4102,17 @@ export async function tickTianwenSupervisor(
           await c.query(
             `UPDATE managed_ticket_task
              SET status=$2, pending_decision_id=NULL, pending_decision_revision=NULL,
-                 control_generation=$3, lease_token=NULL, lease_until=NULL, last_error=$4, updated_at=$5
+                 control_generation=$3, lease_token=NULL, lease_until=NULL, last_error=$4,
+                 handoff=$6::jsonb, updated_at=$5
              WHERE id=$1`,
-            [locked.id, targetStatus, nextGen, terminalError, settleTime],
+            [
+              locked.id,
+              targetStatus,
+              nextGen,
+              terminalError,
+              settleTime,
+              mergeSupervisionHandoffJson(locked.handoff, { clearFailover: true }),
+            ],
           )
           await moveWorkflowNodeAndSyncInTx(c, locked.id, targetStatus, terminalError, settleTime)
           await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
@@ -3695,6 +4175,7 @@ export async function tickTianwenSupervisor(
       status: settled.status,
       detail: settled.detail,
       scanStats,
+      failover: failoverSummaryBase,
     })
   }
 

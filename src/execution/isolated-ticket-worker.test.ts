@@ -4,6 +4,7 @@ import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { err, makeError, ok } from '../contracts/errors.js'
 import type { HarnessDescriptor, RunHandle } from '../contracts/harness-adapter.js'
+import type { Context } from '../contracts/types.js'
 import { ZERO_USAGE } from '../contracts/types.js'
 import { fixtureStageInput } from '../test-support/ticket-test-utils.js'
 import { ClaudeCodeAdapter } from './adapters/claude-code.js'
@@ -326,5 +327,171 @@ describe('isolated worker 多模型自动切换（fallback_models）', () => {
     const explicitOpts = (explicitRetryAdapter as unknown as { opts: { env?: NodeJS.ProcessEnv } })
       .opts
     expect(explicitOpts.env?.CLAUDE_CODE_MAX_RETRIES).toBe('3')
+  })
+
+  it('worker.decide 主模型 429/超时时顺序切换 fallback_models 与已授权 preferred_profiles 并汇总 route_meta 与用量', async () => {
+    const triedModels: (string | undefined)[] = []
+    vi.spyOn(ClaudeCodeAdapter.prototype, 'startRun').mockImplementation(async function (
+      this: ClaudeCodeAdapter,
+    ) {
+      const model = (this as unknown as { model?: string }).model
+      triedModels.push(model)
+      if (model === 'tianwen-primary') {
+        return err(makeError('HARNESS_UNAVAILABLE', '429 rate limit exceeded'))
+      }
+      if (model === 'tianwen-fb-1') {
+        return err(makeError('RUN_TIMEOUT', 'upstream timeout'))
+      }
+      return ok({ run_id: `run-${model ?? 'default'}`, harness_id: 'claude' })
+    })
+    vi.spyOn(ClaudeCodeAdapter.prototype, 'awaitResult').mockImplementation(async () =>
+      ok({
+        status: 'SUCCEEDED',
+        text: JSON.stringify({
+          recommendation: 'answer',
+          answer_option_id: 'option-1',
+          rationale: '备用已授权诊断模型完成分析',
+          basis_refs: [],
+          assumptions: [],
+          alternatives: [],
+          unresolved_conflicts: [],
+          missing_authority: [],
+        }),
+        proposals: [],
+        session_ref: null,
+        usage: { tokens_in: 120, tokens_out: 40, cost_usd: 0.02, cost_basis: 'billed' },
+      }),
+    )
+    vi.spyOn(ClaudeCodeAdapter.prototype, 'dispose').mockResolvedValue(
+      ok({ session_ref_retained: false, workspace_cleaned: true }),
+    )
+
+    const settings: ModelRoutingSettings = {
+      profile: 'primary-p',
+      profiles: {
+        profiles: {
+          'primary-p': {
+            claude: {
+              roles: {
+                Tianwen: {
+                  model: 'tianwen-primary',
+                  fallback_models: ['tianwen-fb-1'],
+                },
+              },
+            },
+          },
+          'backup-p': {
+            claude: {
+              stages: {
+                tianwen: { model: 'tianwen-backup' },
+              },
+            },
+          },
+        },
+      },
+      allowlist: [],
+    }
+    const worker = createIsolatedTicketWorker({
+      harness: 'claude',
+      routing: settings,
+      descriptor: CLAUDE_DESCRIPTOR,
+    })
+
+    const decisionCtx: Context = {
+      context_id: 'ctx-1',
+      recipe_id: 'recipe-1',
+      recipe_version: '1.0',
+      sections: [
+        {
+          id: 'facts',
+          content: '{}',
+          source_ref: 'test',
+          source_kind: 'fixed',
+          priority: 'required',
+          tokens: 1,
+        },
+      ],
+      total_tokens: 1,
+      dropped: [],
+    }
+
+    const res = await worker.decide({
+      attempt_id: 'att-1',
+      task_id: 'task-1',
+      repo_id: 'repo-1',
+      workspace_path: '/tmp/wt',
+      context: decisionCtx,
+      failover: { preferred_profiles: ['backup-p'] },
+    })
+    expect(res.ok).toBe(true)
+    expect(triedModels).toEqual(['tianwen-primary', 'tianwen-fb-1', 'tianwen-backup'])
+    if (res.ok) {
+      expect(res.value.route_meta?.selected_profile).toBe('backup-p')
+      expect(res.value.route_meta?.switched_from).toEqual([
+        'primary-p:tianwen-primary',
+        'primary-p:fb:tianwen-fb-1',
+      ])
+      expect(res.value.route_meta?.attempts).toHaveLength(3)
+      expect(res.value.usage.cost_usd).toBe(0.02)
+    }
+
+    // 传入未在 profiles 定义的未授权 profile -> 必须 fail-closed 拒绝，零模型调用
+    triedModels.length = 0
+    const rogueRes = await worker.decide({
+      attempt_id: 'att-2',
+      task_id: 'task-1',
+      repo_id: 'repo-1',
+      workspace_path: '/tmp/wt',
+      context: decisionCtx,
+      failover: { preferred_profiles: ['rogue-unauthorized'] },
+    })
+    expect(rogueRes.ok).toBe(false)
+    if (!rogueRes.ok) expect(rogueRes.error.kind).toBe('CONFIG_INVALID')
+    expect(triedModels).toEqual([])
+  })
+
+  it('worker.decide 遇到 AUTH_FAILED 永久错误不触发静默模型切换', async () => {
+    const triedModels: (string | undefined)[] = []
+    vi.spyOn(ClaudeCodeAdapter.prototype, 'startRun').mockImplementation(async function (
+      this: ClaudeCodeAdapter,
+    ) {
+      const model = (this as unknown as { model?: string }).model
+      triedModels.push(model)
+      return err(makeError('AUTH_FAILED', 'invalid API key 401'))
+    })
+
+    const settings: ModelRoutingSettings = {
+      profile: 'p1',
+      profiles: {
+        profiles: {
+          p1: { claude: { stages: { tianwen: { model: 'm1', fallback_models: ['m2'] } } } },
+          p2: { claude: { stages: { tianwen: { model: 'm3' } } } },
+        },
+      },
+      allowlist: [],
+    }
+    const worker = createIsolatedTicketWorker({
+      harness: 'claude',
+      routing: settings,
+      descriptor: CLAUDE_DESCRIPTOR,
+    })
+    const res = await worker.decide({
+      attempt_id: 'att-auth',
+      task_id: 'task-1',
+      repo_id: 'repo-1',
+      workspace_path: '/tmp/wt',
+      context: {
+        context_id: 'ctx-auth',
+        recipe_id: 'recipe-auth',
+        recipe_version: '1.0',
+        sections: [],
+        total_tokens: 0,
+        dropped: [],
+      },
+      failover: { preferred_profiles: ['p2'] },
+    })
+    expect(res.ok).toBe(false)
+    if (!res.ok) expect(res.error.kind).toBe('AUTH_FAILED')
+    expect(triedModels).toEqual(['m1'])
   })
 })

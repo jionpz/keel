@@ -417,6 +417,64 @@ export function resolveElevatedReviewRoute(input: {
   return ok(withOptionalRoute(model, thinking, fallbackModels))
 }
 
+/**
+ * 按指定模型 profile 名解析天问（`tianwen` / `Tianwen`）诊断/故障转移路由（#375）。
+ * 找不到 `profiles`、目标 profile 或触发 allowlist/thinking 约束时 fail-closed 返回错误。
+ */
+export function resolveTianwenProfileRoute(input: {
+  readonly harness: string
+  readonly profile: string
+  readonly routing: ModelRoutingSettings
+}): Result<ResolvedModelRoute> {
+  const harness = asModelHarness(input.harness)
+  if (!harness.ok) return harness
+
+  if (!PROFILE_NAME_PATTERN.test(input.profile)) {
+    return err(makeError('CONFIG_INVALID', `tianwen profile=${input.profile} 格式非法`))
+  }
+  const definition = input.routing.profiles?.profiles[input.profile]
+  if (definition === undefined) {
+    return err(
+      makeError(
+        'CONFIG_INVALID',
+        `天问模型配置 ${input.profile} 未在 KEEL_MODEL_PROFILES_FILE 中定义`,
+      ),
+    )
+  }
+  const table = definition[harness.value]
+  if (table === undefined) {
+    return err(
+      makeError(
+        'CONFIG_INVALID',
+        `天问模型配置 ${input.profile} 缺少 harness=${harness.value} 的路由表`,
+      ),
+    )
+  }
+  const stageEntry = table.stages?.tianwen
+  const roleEntry = table.roles?.Tianwen
+  const model = roleEntry?.model ?? stageEntry?.model
+  const thinking = roleEntry?.thinking ?? stageEntry?.thinking
+  const modelSource = roleEntry?.model !== undefined ? roleEntry : stageEntry
+  const fallbackModels = modelSource?.fallback_models
+  const capability = checkRouteThinking(
+    harness.value,
+    thinking,
+    fallbackModels,
+    'tianwen',
+    'Tianwen',
+  )
+  if (!capability.ok) return capability
+  const allowlisted = checkRouteAllowlist(
+    model,
+    fallbackModels,
+    input.routing.allowlist,
+    'tianwen',
+    'Tianwen',
+  )
+  if (!allowlisted.ok) return allowlisted
+  return ok(withOptionalRoute(model, thinking, fallbackModels))
+}
+
 export interface RepoElevatedReviewProfileCheckInput {
   readonly repoId: string
   readonly remoteUrl: string

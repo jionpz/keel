@@ -76,5 +76,20 @@
 
 ## 4. 防死循环与跨任务系统根因去重
 
-- **进展追踪与有界预算**：记录救援前后的 `progress_fingerprint`（阶段、最新 `output_commit`、stage 次数、check 次数），下次进入监督时核验是否产生实际推进并写入 `ManagedSupervisorOutcomeTracked`；单故障指纹最多 **2 次**、单任务累计最多 **3 次**监督救援，超限后强制升级 `WAITING_HUMAN`（`ManagedSupervisorBudgetExhausted`）。
+- **防死循环与有界预算**：记录救援前后的 `progress_fingerprint`（阶段、最新 `output_commit`、stage 次数、check 次数），下次进入监督时核验是否产生实际推进并写入 `ManagedSupervisorOutcomeTracked`；单故障指纹最多 **2 次**、单任务累计最多 **3 次**监督救援，超限后强制升级 `WAITING_HUMAN`（`ManagedSupervisorBudgetExhausted`）。
 - **跨任务系统根因聚合**：同一仓库内有 `>= 2` 个非终态任务诊断为同一 `systemic: true` 且相同 `root_cause_code` 时，以 `<!-- keel:systemic-root-cause:v1 fingerprint=<sha256> -->` 先查本地再查远端 open issue（每仓库同时挂起的系统修复单上限为 **3** 张），经 `IssueGateway.createIssue` 创建唯一修复单并将受影响任务置为 `PAUSED`（`SYSTEMIC_ISSUE_WAIT:#<N>`）；当修复单关闭且兼容条件满足时，对账自动恢复 `READY`。
+
+---
+
+## 5. 监督器与决策器自身高可用与故障转移（#375）
+
+> 纯策略源位于 `src/control/managed/tianwen-failover-policy.ts`，Execution 路由实现位于 `src/execution/isolated-ticket-worker.ts` 与 `src/execution/model-routing.ts`，Control 调度闭环位于 `src/control/managed/tianwen-supervisor.ts` 与 `src/control/managed/ticket-tianwen.ts`。
+
+1. **故障分类与严格隔离语义**：
+   - 将监督/决策调用失败明确划分为 `rate_limit_or_quota`（429/限额）、`transient_network`、`timeout`、`model_unavailable`、`format_or_schema_invalid`、`permanent_config_or_auth`（401/403/`AUTH_FAILED`/`CONFIG_INVALID`）、`budget_or_context_exceeded` 与 `semantic_or_authority_violation` 8 类。
+   - **区分格式与语义/权限**：JSON 提取或 Schema 校验失败（`format_or_schema_invalid`）仅在单轮 `maxFormatRetriesPerTurn` / 跨轮 `maxFormatAttempts` 有界预算内附带纠错提示重生成；一旦命中语义或授权越界（`semantic_or_authority_violation` / 未授权 profile / 越界 `expand_scope` / 策略撤销 / 陈旧 `control_generation`），立即拒绝并保留审计与人工出口，绝不自动纠错绕过。
+2. **仅在已授权白名单内切换与退避冷却**：
+   - Execution Plane (`worker.decide`) 按顺序尝试主路由、`fallback_models` 与 `allowedProfiles` 白名单内解析通过 `resolveTianwenProfileRoute` 的备用 profile；对未定义或越出 allowlist 的目标一律 fail-closed 报错。
+   - 主备路由均遇瞬态或格式失败时，释放 `PROCESSING` 请求并按幂等键与指数退避（尊重 `Retry-After`、夹紧 `[baseBackoffMs, maxBackoffMs]`）写入 `handoff.supervision.failover`（普通决策写入 `handoff.tianwen_failover`），保留原始故障上下文且**不误扣代码返工次数（`attempts` / `rework_count`）与监督救援预算**。
+   - 冷却期内确定性恢复与其他仓库任务照常运行；到期后自动重排，长期永久不可用或超尝试/成本硬上限时明确隔离（写入 `isolated_at` 与原因码）停转，不阻塞独立兄弟节点。
+3. **跨入口统一接线**：`keel serve`（`src/cli/service.ts`）、`keel managed supervise-once`（`src/cli/managed.ts`）与 Console（`src/cli/console.ts`）均通过 `src/cli/supervisor-runtime.ts` 与 `src/shared/runtime-version.ts` 统一透传 `allowedProfiles`、`runtimeVersion` 与同源 `decide` 路由。

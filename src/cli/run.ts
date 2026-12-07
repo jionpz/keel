@@ -9,8 +9,8 @@
  *   2. **无论子命令成功、失败还是抛异常,退出前都关闭 `pg` 连接池**。
  */
 
-import { readFileSync } from 'node:fs'
 import { closePool } from '../fact/db.js'
+import { readRuntimeVersion } from '../shared/runtime-version.js'
 import { consoleMain } from './console.js'
 import { doctorMain } from './doctor.js'
 import { managedMain } from './managed.js'
@@ -18,20 +18,7 @@ import { registerRepoMain } from './register-repo.js'
 import { serveMain, serviceHealthMain, serviceStatusMain } from './service.js'
 import { statusMain } from './status.js'
 
-function readPackageVersion(): string {
-  try {
-    const raw = readFileSync(new URL('../../package.json', import.meta.url), 'utf8')
-    const parsed = JSON.parse(raw) as { version?: unknown }
-    if (typeof parsed.version === 'string' && parsed.version.trim().length > 0) {
-      return parsed.version.trim()
-    }
-  } catch {
-    // 兜底默认版本号，避免运行环境缺少清单时崩溃
-  }
-  return '0.8.0'
-}
-
-export const VERSION = readPackageVersion()
+export const VERSION = readRuntimeVersion()
 
 export const HELP = `keel — AI Engineering Runtime CLI
 

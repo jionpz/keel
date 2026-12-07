@@ -59,6 +59,7 @@ import { resolveGitHubToken } from '../fact/github-auth.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
+import { readRuntimeVersion } from '../shared/runtime-version.js'
 import { type AuthOptions, ConsoleAuth, resolveConsoleAuth } from './console-auth.js'
 import { readConsoleAsset, renderConsoleIndexHtml, resolveConsoleWebDir } from './console-page.js'
 import {
@@ -75,8 +76,8 @@ import type {
 } from './console-projection-types.js'
 import { collectDoctorReport, type DoctorDeps, type DoctorReport } from './doctor.js'
 import { resolveHarness } from './harness-options.js'
-import { createManagedTicketWorker } from './managed-worker.js'
 import { resolveGitHubPrGateways } from './pr-gateways.js'
+import { resolveSupervisorRuntimeConfig } from './supervisor-runtime.js'
 
 const DEFAULT_PORT = 4321
 const DEFAULT_HOST = '127.0.0.1'
@@ -221,6 +222,9 @@ const MANAGED_EVENT_LABELS: Record<string, string> = {
   ManagedSupervisorDiagnosed: '天问监督根因诊断',
   ManagedSupervisorActionExecuted: '受控监督救援已执行',
   ManagedSupervisorOutcomeTracked: '监督救援成效跟踪',
+  ManagedSupervisorFailoverScheduled: '天问模型故障冷却重排',
+  ManagedSupervisorFailoverIsolated: '天问模型不可用已隔离',
+  ManagedTicketTianwenFailoverScheduled: '天问决策故障冷却重排',
   ManagedSupervisorProposalRejected: '监督提案被拒绝并升级',
   ManagedSupervisorBudgetExhausted: '监督救援预算已耗尽',
   ManagedSupervisorSystemicIssueLinked: '已关联系统性修复 Issue',
@@ -752,15 +756,18 @@ const defaultActions: ConsoleActions = {
         provider = new GitHubProvider({ token: ghToken.trim() })
       }
     }
+    let allowedProfiles: readonly string[] = []
+    let runtimeVersion = readRuntimeVersion()
     let decide: ManagedTicketDecisionRunner | undefined
-    const resolvedHarness = resolveHarness(undefined, process.env.KEEL_HARNESS)
-    if (resolvedHarness.ok) {
-      try {
-        const worker = await createManagedTicketWorker({ harness: resolvedHarness.value })
-        decide = worker.decide
-      } catch {
-        // 控制台未配置 LLM 执行凭据时仍执行确定性监督恢复
-      }
+    try {
+      const runtime = await resolveSupervisorRuntimeConfig({
+        allowMissingHarness: true,
+      })
+      allowedProfiles = runtime.allowedProfiles
+      runtimeVersion = runtime.runtimeVersion
+      decide = runtime.decide
+    } catch {
+      // 控制台未配置有效模型路由或 LLM 执行凭据时仍执行确定性监督恢复
     }
     const res = await tickTianwenSupervisor(
       {
@@ -774,6 +781,8 @@ const defaultActions: ConsoleActions = {
             ? { pullRequestStates: provider }
             : {}),
         ...(provider === undefined ? {} : { issueGateway: provider }),
+        allowedProfiles,
+        runtimeVersion,
         ...(decide === undefined ? {} : { decide }),
       },
       { taskId: ticketTaskId },

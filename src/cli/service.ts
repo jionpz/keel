@@ -31,6 +31,7 @@ import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
 import { acquireResidentLock, lockErrorMessage } from '../fact/resident-lock.js'
 import { type PollerSignalSource, runPollerForever } from '../ingress/poller.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
+import { readRuntimeVersion } from '../shared/runtime-version.js'
 import { parseArgs } from './argv.js'
 import { loadEnabledElevatedReviewRepos } from './elevated-review-preflight.js'
 import { type HarnessId, resolveOptionalModel } from './harness-options.js'
@@ -217,6 +218,7 @@ function buildDefaultComponents(options: {
           pullRequestStates: provider,
           issueGateway: provider,
           allowedProfiles,
+          runtimeVersion: readRuntimeVersion(),
           now: options.now,
         },
       }),
