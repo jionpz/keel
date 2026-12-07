@@ -1830,7 +1830,7 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
     `SELECT t.id, t.repo_id, t.package_digest, t.ticket_id, t.ticket_title,
             t.baseline_commit, t.worktree_path, t.current_stage, t.status,
             t.completion_target, t.attempts, t.max_attempts, t.rework_count,
-            t.pr_rework_count,
+            t.pr_rework_count, t.lease_token, t.lease_until,
             t.pending_decision_id, t.pending_decision_revision,
             t.last_error, t.handoff, t.created_at, t.updated_at,
             r.remote_url AS repo, r.provider AS repo_provider, r.default_branch,
@@ -1918,7 +1918,8 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
               i.created_at AS intent_created_at,
               o.id AS outbox_id, o.status AS outbox_status, o.remote_kind, o.remote_id,
               o.remote_url AS pr_url, o.result AS outbox_result, o.last_error AS outbox_error,
-              o.updated_at AS outbox_updated_at
+              o.lease_until AS outbox_lease_until, o.next_attempt_at AS outbox_next_attempt_at,
+              o.created_at AS outbox_created_at, o.updated_at AS outbox_updated_at
        FROM managed_action_intent i
        LEFT JOIN managed_action_outbox o ON o.action_intent_id = i.id
        WHERE i.task_id = $1
@@ -1927,8 +1928,8 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
     ),
     query(
       `SELECT id, pr_number, pr_url, base_branch, head_branch, head_sha,
-              required_checks, status, failure_kind, reobserve_deadline_at,
-              attempts, last_observed_at, last_error, created_at, updated_at
+              required_checks, status, failure_kind, deadline_at, reobserve_deadline_at,
+              lease_until, attempts, last_observed_at, last_error, created_at, updated_at
        FROM managed_check_target
        WHERE task_id = $1
        ORDER BY updated_at DESC`,

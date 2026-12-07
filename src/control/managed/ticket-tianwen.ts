@@ -642,6 +642,7 @@ export async function tickPendingTicketTianwen(
        FROM managed_decision_request r
        JOIN managed_ticket_task t ON t.id=r.managed_ticket_task_id
        WHERE r.status='PROCESSING' AND t.status='WAITING_HUMAN'
+          AND r.action_category <> 'supervisor_recovery'
           AND r.id=t.pending_decision_id AND r.revision=t.pending_decision_revision
           AND (t.lease_token IS NULL OR t.lease_until <= clock_timestamp())
           AND ($1::uuid IS NULL OR t.id=$1)

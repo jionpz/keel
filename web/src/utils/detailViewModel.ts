@@ -192,12 +192,26 @@ export interface NextStepModel {
   readonly inlineAction?: NextStepInlineAction | null
 }
 
+export interface TicketLivenessView {
+  readonly status: string
+  readonly liveness_state: 'active' | 'valid_wait' | 'expired_wait' | 'anomalous' | 'terminal'
+  readonly owner: string
+  readonly waiting_reason: string
+  readonly last_meaningful_progress_at: string | null
+  readonly last_heartbeat_at: string | null
+  readonly deadline_at: string | null
+  readonly next_eligible_action: string
+  readonly next_eligible_at: string | null
+  readonly anomaly: string | null
+}
+
 export interface InspectorModel {
   readonly headerTitle: string
   readonly bannerTone: StatusTone
   readonly bannerTitle: string
   readonly currentActionText: string
   readonly nextStep: NextStepModel
+  readonly liveness?: TicketLivenessView | null
   readonly summaryText: string
   readonly candidateCommit: string | null
   readonly latestToolEvent: string | null

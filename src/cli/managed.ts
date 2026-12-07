@@ -25,6 +25,7 @@ import {
   publishDelegationPolicy,
   revokeDelegationPolicy,
 } from '../control/managed/decision-store.js'
+import { loadTicketLivenessProjection } from '../control/managed/liveness-store.js'
 import {
   type ManagedPrDecisionKind,
   resolveManagedPrDecision,
@@ -177,9 +178,11 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
     switch (command) {
       case 'ticket-status': {
         if (rest.length !== 1) throw new Error('用法：managed ticket-status <task UUID>')
-        const task = await getManagedTicket(uuid(rest[0] ?? '', 'task ID'))
+        const id = uuid(rest[0] ?? '', 'task ID')
+        const task = await getManagedTicket(id)
         if (!task.ok) throw new Error(task.error.detail)
-        printJson(task.value)
+        const liveness = await loadTicketLivenessProjection(id)
+        printJson({ ...task.value, liveness })
         return
       }
       case 'ticket-answer': {

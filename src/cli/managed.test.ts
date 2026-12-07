@@ -222,6 +222,11 @@ describe('managed CLI · ticket-status 输出', () => {
         ticket_id: '#193',
         ticket_title: '控制台阶段摘要',
         current_stage: 'execute',
+        liveness: {
+          status: 'READY',
+          owner: 'ticket_worker',
+          next_eligible_action: 'claim_stage',
+        },
       })
     } finally {
       log.mockRestore()
