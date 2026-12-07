@@ -361,7 +361,7 @@ export function CenterTimeline({
   return (
     <main className="keel-col-center">
       <div className="keel-center-header">
-        <div>
+        <div className="keel-center-header-main">
           <h1 className="keel-center-title">{model.title}</h1>
           <div className="keel-center-subtitle">
             <span>{model.subtitle}</span>
@@ -413,9 +413,11 @@ export function CenterTimeline({
               ) : (
                 <span className="keel-step-dot-pending" />
               )}
-              <span>{step.label}</span>
-              <span className={`keel-step-status ${step.status}`}>
-                {STEP_STATUS_LABELS[step.status]}
+              <span className="keel-step-copy">
+                <span className="keel-step-label">{step.label}</span>
+                <span className={`keel-step-status ${step.status}`}>
+                  {STEP_STATUS_LABELS[step.status]}
+                </span>
               </span>
             </span>
           )

@@ -65,7 +65,10 @@ export function CommandPalette({
 
   const q = query.trim().toLowerCase()
 
-  const groups = useMemo(() => (open ? groupWorkItems(items) : []), [open, items])
+  const groups = useMemo(
+    () => (open ? groupWorkItems(items, workflows) : []),
+    [open, items, workflows],
+  )
 
   const matchedGroups = useMemo(() => {
     if (!open) return []
@@ -362,17 +365,20 @@ export function CommandPalette({
                     onClose()
                   }}
                 >
-                  <span className="keel-issue-text">
-                    <strong style={{ marginRight: 6 }}>{group.shortRef}</strong>
-                    {group.title}
-                    <span style={{ color: 'var(--keel-ink-3)', marginLeft: 8, fontSize: 12 }}>
-                      {shortRepo(group.repo)}
+                  <span className="keel-issue-body">
+                    <span className="keel-issue-text">
+                      <strong className="keel-issue-ref">{group.shortRef}</strong>
+                      {group.title}
                     </span>
-                    {group.children.length > 1 ? (
-                      <span style={{ color: 'var(--keel-ink-3)', marginLeft: 8, fontSize: 12 }}>
-                        {group.children.length} 个关联项
-                      </span>
-                    ) : null}
+                    <span
+                      className="keel-issue-meta"
+                      style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}
+                    >
+                      <span>{shortRepo(group.repo)}</span>
+                      {group.children.length > 1 ? (
+                        <span>· {group.children.length} 个关联项</span>
+                      ) : null}
+                    </span>
                   </span>
                   <Tag color={antdTagColor(tone)} style={{ margin: 0 }}>
                     {statusDisplayLabel(primary, meta)}

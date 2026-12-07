@@ -10,7 +10,7 @@ import {
   SafetyCertificateOutlined,
   SyncOutlined,
 } from '@ant-design/icons'
-import { Alert, Button, Empty, message, Space, Tag } from 'antd'
+import { Alert, Button, message, Space, Tag } from 'antd'
 import { useMemo, useState } from 'react'
 import { postAction } from '../api.js'
 import type { ConsoleMeta, DoctorReportResponse, WorkerHealthItem, WorkItem } from '../types.js'
@@ -205,8 +205,14 @@ export function TriageInboxView({
     }
   }
 
+  const hasInfraAlert = Boolean((doctor && !doctor.ok) || unhealthyWorkers.length > 0)
+
   return (
-    <div className="keel-scroll-page keel-view-enter" data-testid="triage-inbox-view">
+    <main
+      className="keel-scroll-page keel-view-enter"
+      data-testid="triage-inbox-view"
+      aria-label="红线拍板与无人值守分诊台"
+    >
       {contextHolder}
       <div className="keel-page-inner">
         <div className="keel-triage-header">
@@ -226,11 +232,10 @@ export function TriageInboxView({
           </div>
         </div>
 
-        {((doctor && !doctor.ok) || unhealthyWorkers.length > 0) && (
+        {hasInfraAlert && (
           <Alert
             type="error"
             showIcon
-            style={{ marginBottom: 16 }}
             title="无人值守基础设施存在阻断项"
             description={
               <div className="keel-triage-infra-alert">
@@ -306,7 +311,9 @@ export function TriageInboxView({
                 role="tab"
                 aria-selected={active}
                 data-testid={`triage-lane-${card.key}`}
-                className={`keel-triage-lane-card keel-pressable${active ? ' active' : ''} ${card.tone}`}
+                className={`keel-triage-lane-card keel-pressable${active ? ' active' : ''}${
+                  card.count > 0 ? ' has-items' : ''
+                } ${card.tone}`}
                 onClick={() => setLane(card.key)}
               >
                 <div className="keel-triage-lane-top">
@@ -321,17 +328,34 @@ export function TriageInboxView({
 
         <div className="keel-card" style={{ padding: 0, overflow: 'hidden' }}>
           {visibleEntries.length === 0 ? (
-            <div style={{ padding: '44px 20px' }}>
-              <Empty
-                image={
-                  <CheckCircleOutlined style={{ fontSize: 38, color: 'var(--keel-emerald)' }} />
-                }
-                description={
-                  lane === 'all'
-                    ? '全量流水线无人值守正常推进中，当前零红线、零待拍板、零异常阻断'
-                    : '该分诊分类下暂无待处理工作项'
-                }
-              />
+            <div className="keel-triage-empty">
+              {lane === 'all' && hasInfraAlert ? (
+                <>
+                  <ExclamationCircleOutlined
+                    style={{ fontSize: 34, color: 'var(--keel-amber)' }}
+                    aria-hidden="true"
+                  />
+                  <div className="keel-triage-empty-title">当前无待拍板或异常工作项</div>
+                  <div className="keel-triage-empty-desc">
+                    工单队列已清空，但上方存在宿主或守护进程阻断项，建议先前往总览完成排查。
+                  </div>
+                </>
+              ) : (
+                <>
+                  <CheckCircleOutlined
+                    style={{ fontSize: 34, color: 'var(--keel-emerald)' }}
+                    aria-hidden="true"
+                  />
+                  <div className="keel-triage-empty-title">
+                    {lane === 'all' ? '全量流水线无人值守正常推进中' : '该分类下暂无待处理工作项'}
+                  </div>
+                  <div className="keel-triage-empty-desc">
+                    {lane === 'all'
+                      ? '当前零红线、零待拍板、零异常阻断，系统将持续自动推进。'
+                      : '可切换其他分诊泳道查看或返回工作台。'}
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <div className="keel-triage-list">
@@ -432,6 +456,6 @@ export function TriageInboxView({
           )}
         </div>
       </div>
-    </div>
+    </main>
   )
 }

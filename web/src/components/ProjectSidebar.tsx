@@ -58,7 +58,7 @@ interface ProjectSidebarProps {
 type SidebarFilter = 'all' | 'recent' | 'needs' | 'active' | 'pr' | 'bad'
 
 const VIRTUAL_GROUP_THRESHOLD = 60
-const VIRTUAL_ROW_ESTIMATE_PX = 38
+const VIRTUAL_ROW_ESTIMATE_PX = 52
 const VIRTUAL_VIEWPORT_FALLBACK_PX = 680
 const VIRTUAL_OVERSCAN = 10
 
@@ -661,16 +661,23 @@ export function ProjectSidebar({
                         title={`${group.shortRef} ${group.title}（${progressText} · ${parentStatusText}）`}
                       >
                         <span className={`keel-status-dot ${parentTone}`} aria-hidden="true" />
-                        <span className="keel-issue-text">
-                          <strong className="keel-issue-ref">{group.shortRef}</strong> {group.title}
-                        </span>
-                        <span className="keel-tree-meta">
-                          <span className="keel-tree-progress tabular">{progressText}</span>
-                          {anySubRedline ? (
-                            <span className="keel-inline-chip redline">红线</span>
-                          ) : anySubNeedsHuman ? (
-                            <span className="keel-issue-status waiting">待你处理</span>
-                          ) : null}
+                        <span className="keel-issue-body">
+                          <span className="keel-issue-text">
+                            <strong className="keel-issue-ref">{group.shortRef}</strong>
+                            {group.title}
+                          </span>
+                          <span className="keel-tree-meta">
+                            <span className="keel-tree-progress tabular">{progressText}</span>
+                            {anySubRedline ? (
+                              <span className="keel-inline-chip redline">红线</span>
+                            ) : anySubNeedsHuman ? (
+                              <span className="keel-issue-status waiting">待你处理</span>
+                            ) : (
+                              <span className={`keel-issue-status ${parentTone}`}>
+                                {parentStatusText}
+                              </span>
+                            )}
+                          </span>
                         </span>
                       </button>
                       <button
@@ -708,11 +715,17 @@ export function ProjectSidebar({
                               title={`${item.shortRef} ${item.title}（${childStatus}）`}
                             >
                               <span className={`keel-status-dot ${childTone}`} aria-hidden="true" />
-                              <span className="keel-tree-subref">{subRef}</span>
-                              <span className="keel-issue-text">{cleanTitle}</span>
-                              {renderItemInlineBadges(item)}
-                              <span className={`keel-issue-status ${childTone}`}>
-                                {childStatus}
+                              <span className="keel-issue-body">
+                                <span className="keel-issue-text">
+                                  <span className="keel-tree-subref">{subRef}</span>
+                                  {cleanTitle}
+                                </span>
+                                <span className="keel-issue-meta">
+                                  <span className={`keel-issue-status ${childTone}`}>
+                                    {childStatus}
+                                  </span>
+                                  {renderItemInlineBadges(item)}
+                                </span>
                               </span>
                             </button>
                           )
@@ -741,12 +754,18 @@ export function ProjectSidebar({
                                       className={`keel-status-dot ${histTone}`}
                                       aria-hidden="true"
                                     />
-                                    <span className={`keel-type-badge ${item.item_type}`}>
-                                      {itemTypeLabel(item)}
-                                    </span>
-                                    <span className="keel-issue-text">{item.title}</span>
-                                    <span className="keel-issue-status">
-                                      {statusDisplayLabel(item, meta)}
+                                    <span className="keel-issue-body">
+                                      <span className="keel-issue-text">
+                                        <span className={`keel-type-badge ${item.item_type}`}>
+                                          {itemTypeLabel(item)}
+                                        </span>
+                                        {item.title}
+                                      </span>
+                                      <span className="keel-issue-meta">
+                                        <span className={`keel-issue-status ${histTone}`}>
+                                          {statusDisplayLabel(item, meta)}
+                                        </span>
+                                      </span>
                                     </span>
                                   </button>
                                 )
@@ -782,11 +801,18 @@ export function ProjectSidebar({
                       title={`${group.shortRef} ${group.title}（${primaryStatus}）`}
                     >
                       <span className={`keel-status-dot ${primaryTone}`} aria-hidden="true" />
-                      <span className="keel-issue-text">
-                        <strong className="keel-issue-ref">{group.shortRef}</strong> {group.title}
+                      <span className="keel-issue-body">
+                        <span className="keel-issue-text">
+                          <strong className="keel-issue-ref">{group.shortRef}</strong>
+                          {group.title}
+                        </span>
+                        <span className="keel-issue-meta">
+                          <span className={`keel-issue-status ${primaryTone}`}>
+                            {primaryStatus}
+                          </span>
+                          {renderItemInlineBadges(displayItem)}
+                        </span>
                       </span>
-                      {renderItemInlineBadges(displayItem)}
-                      <span className={`keel-issue-status ${primaryTone}`}>{primaryStatus}</span>
                     </button>
                     {historyItems.length > 0 ? (
                       <button
@@ -823,13 +849,19 @@ export function ProjectSidebar({
                               title={`${item.shortRef} ${item.title}（${statusDisplayLabel(item, meta)}）`}
                             >
                               <span className={`keel-status-dot ${childTone}`} aria-hidden="true" />
-                              <span className={`keel-type-badge ${item.item_type}`}>
-                                {itemTypeLabel(item)}
-                              </span>
-                              <span className="keel-issue-text">{item.title}</span>
-                              <span className="keel-issue-child-id">{shortId(item.id)}</span>
-                              <span className="keel-issue-status">
-                                {statusDisplayLabel(item, meta)}
+                              <span className="keel-issue-body">
+                                <span className="keel-issue-text">
+                                  <span className={`keel-type-badge ${item.item_type}`}>
+                                    {itemTypeLabel(item)}
+                                  </span>
+                                  {item.title}
+                                </span>
+                                <span className="keel-issue-meta">
+                                  <span className="keel-issue-child-id">{shortId(item.id)}</span>
+                                  <span className={`keel-issue-status ${childTone}`}>
+                                    {statusDisplayLabel(item, meta)}
+                                  </span>
+                                </span>
                               </span>
                             </button>
                           )

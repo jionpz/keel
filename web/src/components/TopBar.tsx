@@ -403,11 +403,18 @@ export function TopBar({
                     <div className="keel-popover-workers-title">守护循环（worker_health）</div>
                     {serviceHealth.map((w) => {
                       const bad = w.status === 'DEGRADED' || w.status === 'STOPPED' || w.stale
+                      const healthy = !bad && (w.status === 'OK' || w.status === 'RUNNING')
                       return (
                         <div key={w.name} className="keel-popover-worker-row">
                           <span className="mono">{w.name}</span>
-                          <Tag color={bad ? 'error' : w.status === 'OK' ? 'success' : 'default'}>
-                            {w.stale ? '心跳超时' : w.status}
+                          <Tag color={bad ? 'error' : healthy ? 'success' : 'default'}>
+                            {w.stale
+                              ? '心跳超时'
+                              : w.status === 'OK'
+                                ? '正常'
+                                : w.status === 'RUNNING'
+                                  ? '运行中'
+                                  : w.status}
                           </Tag>
                         </div>
                       )
@@ -419,23 +426,30 @@ export function TopBar({
           >
             <button
               type="button"
-              className={`keel-crumb-btn keel-pressable-compact${infraHasAlert ? ' keel-harness-pill-alert' : ''}`}
+              className={`keel-crumb-btn keel-harness-pill keel-pressable-compact${infraHasAlert ? ' keel-harness-pill-alert' : ''}`}
               data-testid="topbar-harness-pill"
               title={
-                infraHasAlert
-                  ? '宿主默认 Harness 或后台守护进程存在异常，点击查看详情'
-                  : '查看检测到的宿主 Harness 与凭据状态'
+                harnessHasBlocker
+                  ? '宿主默认 Harness 存在阻断项，点击查看详情'
+                  : unhealthyDaemons.length > 0
+                    ? `${unhealthyDaemons.length} 个后台守护进程异常或心跳超时，点击查看详情`
+                    : '查看检测到的宿主 Harness 与守护进程状态'
               }
             >
-              {infraHasAlert && (
+              {infraHasAlert ? (
                 <ExclamationCircleFilled
                   style={{ color: 'var(--keel-red)', fontSize: 12 }}
                   aria-hidden="true"
                 />
+              ) : (
+                <span className="keel-status-dot done" aria-hidden="true" />
               )}
               <span>
-                Harness {doctor.harnesses.filter((h) => h.available).length}/
-                {doctor.harnesses.length}
+                {harnessHasBlocker
+                  ? `Harness 异常 · ${doctor.harnesses.filter((h) => h.available).length}/${doctor.harnesses.length}`
+                  : unhealthyDaemons.length > 0
+                    ? `守护异常 · ${unhealthyDaemons.length}`
+                    : `Harness ${doctor.harnesses.filter((h) => h.available).length}/${doctor.harnesses.length}`}
               </span>
             </button>
           </Popover>

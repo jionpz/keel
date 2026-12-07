@@ -89,26 +89,9 @@ export function HarnessStatusPanel({ doctor, loading, onRefresh }: HarnessStatus
             <Col xs={24} md={12} key={h.id}>
               <div
                 data-testid={`harness-card-${h.id}`}
-                style={{
-                  border: `1px solid ${isSelected ? 'var(--keel-emerald)' : 'var(--keel-line)'}`,
-                  borderRadius: 8,
-                  padding: '10px 12px',
-                  background: 'var(--keel-paper)',
-                  height: '100%',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                }}
+                className={`keel-harness-card${isSelected ? ' selected' : ''}`}
               >
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    flexWrap: 'wrap',
-                  }}
-                >
+                <div className="keel-harness-head">
                   <Space size={6} wrap>
                     <strong>{harnessDisplayName(h.id)}</strong>
                     <Tag>{h.tier}</Tag>
@@ -126,7 +109,7 @@ export function HarnessStatusPanel({ doctor, loading, onRefresh }: HarnessStatus
                   </Space>
                 </div>
 
-                <div style={{ fontSize: 12, color: 'var(--keel-ink-2)' }}>
+                <div className="keel-harness-meta">
                   <span>
                     配置：{h.config.config_present ? '已发现' : '未创建'} · Skills{' '}
                     {h.config.skills_count} · MCP {h.config.mcp_count} · Hooks{' '}
@@ -136,27 +119,13 @@ export function HarnessStatusPanel({ doctor, loading, onRefresh }: HarnessStatus
                 </div>
 
                 {h.config.config_path && (
-                  <div
-                    style={{
-                      fontSize: 11,
-                      color: 'var(--keel-ink-3)',
-                      wordBreak: 'break-all',
-                    }}
-                  >
-                    <code>{h.config.config_path}</code>
+                  <div className="keel-harness-path">
+                    <code className="mono">{h.config.config_path}</code>
                   </div>
                 )}
 
                 {h.config.hints.length > 0 && (
-                  <div
-                    style={{
-                      fontSize: 12,
-                      color: 'var(--keel-amber)',
-                      background: 'var(--keel-paper-2)',
-                      borderRadius: 6,
-                      padding: '6px 8px',
-                    }}
-                  >
+                  <div className="keel-harness-hints">
                     {h.config.hints.map((hint) => (
                       <div key={hint}>· {hint}</div>
                     ))}

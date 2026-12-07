@@ -74,6 +74,9 @@
 .keel-disclosure-btn:focus-visible,
 .keel-step-btn:focus-visible,
 .keel-nav-pill-btn:focus-visible,
+.keel-harness-pill:focus-visible,
+.keel-triage-lane-card:focus-visible,
+.keel-project-card:focus-visible,
 .keel-sync-refresh:focus-visible,
 .keel-sync-toggle:focus-visible,
 .keel-splitter:focus-visible {
