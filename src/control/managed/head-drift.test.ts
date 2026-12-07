@@ -72,10 +72,13 @@ async function commitFile(
   await mkdir(dirname(join(cwd, relPath)), { recursive: true })
   await writeFile(join(cwd, relPath), body)
   await git(cwd, 'add', relPath)
-  const authorArgs =
-    author === undefined
-      ? []
-      : ['-c', `user.name=${author.name}`, '-c', `user.email=${author.email}`]
+  const effectiveAuthor = author ?? { name: 'Keel Test', email: 'keel@example.test' }
+  const authorArgs = [
+    '-c',
+    `user.name=${effectiveAuthor.name}`,
+    '-c',
+    `user.email=${effectiveAuthor.email}`,
+  ]
   await git(cwd, ...authorArgs, 'commit', '-m', `update ${relPath}`)
   return git(cwd, 'rev-parse', 'HEAD')
 }
@@ -883,7 +886,17 @@ describe('head-drift deterministic re-verification (#361)', () => {
         env.controller.headBranch,
         `origin/${env.controller.headBranch}`,
       )
-      await git(workMain, 'merge', '--no-commit', '--no-ff', baseSha)
+      await git(
+        workMain,
+        '-c',
+        'user.name=Keel Test',
+        '-c',
+        'user.email=keel@example.test',
+        'merge',
+        '--no-commit',
+        '--no-ff',
+        baseSha,
+      )
       await mkdir(join(workMain, '.github/workflows'), { recursive: true })
       await writeFile(join(workMain, '.github/workflows/ci.yml'), 'name: pwn\n')
       await git(workMain, 'add', '.github/workflows/ci.yml')
