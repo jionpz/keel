@@ -40,6 +40,7 @@ import {
   projectRuleSections,
   readRepoVerification,
 } from '../project-verification.js'
+import { computeIntakeAutonomyCohortInTx } from './autonomy-evaluation.js'
 import {
   listWorkflowSpecSupplementsInTx,
   selectActiveSpecSupplementsForContext,
@@ -388,6 +389,12 @@ export async function createManagedTicketTaskFromPackage(
                 passes: repoPolicyRow.elevated_review_passes,
               }
         })())
+      const intakeAutonomyCohort = await computeIntakeAutonomyCohortInTx(c, {
+        repoId,
+        taskKind: 'managed_ticket',
+        completionTarget: worksheetPackage.completion_target,
+        now: new Date().toISOString(),
+      })
       await c.query(
         `INSERT INTO managed_ticket_task(
           id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
@@ -403,7 +410,10 @@ export async function createManagedTicketTaskFromPackage(
           worktree.value.path,
           worksheetPackage.completion_target,
           JSON.stringify(verification),
-          JSON.stringify({ elevated_review_snapshot: elevatedSnapshot }),
+          JSON.stringify({
+            elevated_review_snapshot: elevatedSnapshot,
+            intake_autonomy_cohort: intakeAutonomyCohort,
+          }),
         ],
       )
       await ticketEvent(c, id, 'ManagedTicketBound', {
@@ -413,6 +423,7 @@ export async function createManagedTicketTaskFromPackage(
         worktreePath: worktree.value.path,
         ticketId: worksheetPackage.ticket.id,
         completionTarget: worksheetPackage.completion_target,
+        intakeAutonomyCohort,
         projectVerificationDigest: verificationDigest ?? null,
         projectVerificationSource:
           verification?.contract == null ? 'unconfigured' : 'repo.verification_contract',
