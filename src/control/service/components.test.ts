@@ -15,6 +15,7 @@ import { runService, type ServiceSignalSource } from './runtime.js'
 
 const ticks = vi.hoisted(() => ({
   decision: vi.fn<() => Promise<Result<unknown>>>(),
+  supervise: vi.fn<() => Promise<Result<unknown>>>(),
   ticket: vi.fn<() => Promise<Result<unknown>>>(),
   workflow: vi.fn<() => Promise<Result<unknown>>>(),
   reconcileActions: vi.fn<() => Promise<Result<readonly unknown[]>>>(),
@@ -22,6 +23,7 @@ const ticks = vi.hoisted(() => ({
   drainWriteback: vi.fn<() => Promise<number>>(),
 }))
 vi.mock('../managed/ticket-tianwen.js', () => ({ tickPendingTicketTianwen: ticks.decision }))
+vi.mock('../managed/tianwen-supervisor.js', () => ({ tickTianwenSupervisor: ticks.supervise }))
 vi.mock('../managed/ticket-runtime.js', () => ({ tickManagedTicket: ticks.ticket }))
 vi.mock('../managed/workflow-runtime.js', () => ({ tickManagedWorkflow: ticks.workflow }))
 vi.mock('../managed/action-gateway.js', () => ({
@@ -52,6 +54,7 @@ const context = {
 beforeEach(() => {
   for (const tick of Object.values(ticks)) tick.mockReset()
   ticks.decision.mockResolvedValue(ok(null))
+  ticks.supervise.mockResolvedValue(ok(null))
   ticks.ticket.mockResolvedValue(ok(null))
   ticks.workflow.mockResolvedValue(ok(null))
   ticks.reconcileActions.mockResolvedValue(ok([]))
@@ -235,7 +238,7 @@ describe('managed 解耦执行池', () => {
       components: [createManagedPoolComponent({ worker, ticketWorkers: 1, intervalMs: 2 })],
       externalStop: idleStop,
       signals: noopSignals,
-      heartbeatMs: 50,
+      heartbeatMs: 5_000,
       onLog() {},
       recordHealth: async (r) => {
         if (r.component === 'managed') idleHealth.push(r)
