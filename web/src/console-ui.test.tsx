@@ -1488,7 +1488,9 @@ describe('三栏工作台、父子树与关键用户交互', () => {
   it('OverviewView 渲染 99% 自治就绪度驾驶舱且 TriageInboxView 支持 PAUSED 分诊与一键天问诊断救援', async () => {
     setTokenMeta('tok-autonomy-cockpit')
     const cohortMetrics = {
-      total_tasks: 20,
+      total_tasks: 22,
+      matured_tasks: 20,
+      unmatured_tasks: 2,
       delivered_unattended: 18,
       delivered_with_human: 1,
       failed: 0,
@@ -1501,7 +1503,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
         rate: 0.9,
         numerator: 18,
         denominator: 20,
-        wilson_95_ci: { lower: 0.699, upper: 0.972 },
+        wilson_95_ci: { low: 0.699, high: 0.972 },
       },
       human_interventions_total: 2,
       human_interventions_per_100_tasks: 10,
@@ -1523,6 +1525,8 @@ describe('三栏工作台、父子树与关键用户交互', () => {
         post_delivery_rework_count: 0,
         unauthorized_high_risk_actions: 0,
         quality_gate_bypasses: 0,
+        unknown_evidence_task_count: 0,
+        evidence_audit_status: 'VERIFIED' as const,
       },
     }
 
@@ -1532,10 +1536,21 @@ describe('三栏工作台、父子树与关键用户交互', () => {
           days: [],
           totals: { tasks: 20, tasks_done: 19, runs: 22, cost_usd: '0.25' },
           autonomy: {
+            protocol_version: 'keel-autonomy-eval-v2',
             verdict: 'INSUFFICIENT_SAMPLE',
             window: { start: NOW_ISO, end: NOW_ISO, duration_days: 30 },
             authorized_cohort: cohortMetrics,
             all_tasks: cohortMetrics,
+            provenance_and_coverage: {
+              actual_observed_span_days: 30,
+              data_provenance: 'synthetic',
+              production_task_count: 0,
+              synthetic_or_replay_task_count: 22,
+              history_reconstructible: true,
+              evidence_audit_status: 'VERIFIED',
+              unknown_evidence_task_count: 0,
+              statistically_proven_99_ci: false,
+            },
             thresholds: {
               min_window_days: 30,
               min_authorized_tasks: 300,

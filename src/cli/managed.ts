@@ -10,6 +10,7 @@ import { listActions, retryAction } from '../control/managed/action-store.js'
 import {
   evaluateAutonomyProductionReadiness,
   formatAutonomyReportText,
+  formatAutonomyTrialReportMarkdown,
 } from '../control/managed/autonomy-evaluation.js'
 import { publishHighAutonomyPolicy } from '../control/managed/autonomy-policy.js'
 import {
@@ -615,7 +616,20 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         return
       }
       case 'autonomy-report': {
-        const flags = parseFlags(rest, ['repo', 'since', 'until', 'window-days', 'json'], ['json'])
+        const flags = parseFlags(
+          rest,
+          [
+            'repo',
+            'since',
+            'until',
+            'window-days',
+            'runtime-version',
+            'slo-hours',
+            'json',
+            'markdown',
+          ],
+          ['json', 'markdown'],
+        )
         const repoRaw = optional(flags, 'repo')
         const repoId = repoRaw === undefined ? undefined : uuid(repoRaw, '--repo')
         const since = optional(flags, 'since')
@@ -623,14 +637,24 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         const windowDaysRaw = optional(flags, 'window-days')
         const windowDays =
           windowDaysRaw === undefined ? undefined : positiveInteger(windowDaysRaw, '--window-days')
+        const runtimeVersion = optional(flags, 'runtime-version')
+        const sloHoursRaw = optional(flags, 'slo-hours')
+        const defaultDeliverySloMs =
+          sloHoursRaw === undefined
+            ? undefined
+            : positiveInteger(sloHoursRaw, '--slo-hours') * 3_600_000
         const report = await evaluateAutonomyProductionReadiness({
           ...(repoId === undefined ? {} : { repoId }),
           ...(since === undefined ? {} : { since }),
           ...(until === undefined ? {} : { until }),
           ...(windowDays === undefined ? {} : { windowDays }),
+          ...(runtimeVersion === undefined ? {} : { runtimeVersion }),
+          ...(defaultDeliverySloMs === undefined ? {} : { defaultDeliverySloMs }),
         })
         if (flags.has('json')) {
           printJson(report)
+        } else if (flags.has('markdown')) {
+          console.log(formatAutonomyTrialReportMarkdown(report))
         } else {
           console.log(formatAutonomyReportText(report))
         }

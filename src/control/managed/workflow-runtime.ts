@@ -343,6 +343,7 @@ export async function createManagedWorkflow(
         repoId,
         taskKind: 'managed_workflow',
         completionTarget: validated.value.package.completion_target,
+        packageDigest: digest,
         now: new Date().toISOString(),
       })
       await workflowEvent(c, id, 'ManagedWorkflowBound', {

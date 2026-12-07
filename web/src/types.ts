@@ -458,7 +458,9 @@ export interface WorkerHealthItem {
 }
 
 export interface StatsAutonomyCohort {
-  readonly total_tasks: number
+  readonly total_tasks?: number
+  readonly matured_tasks: number
+  readonly unmatured_tasks?: number
   readonly delivered_unattended: number
   readonly delivered_with_human: number
   readonly failed: number
@@ -472,8 +474,10 @@ export interface StatsAutonomyCohort {
     readonly numerator: number
     readonly denominator: number
     readonly wilson_95_ci: {
-      readonly lower: number
-      readonly upper: number
+      readonly low?: number
+      readonly high?: number
+      readonly lower?: number
+      readonly upper?: number
     }
   }
   readonly human_interventions_total: number
@@ -512,6 +516,8 @@ export interface StatsAutonomyCohort {
     readonly post_delivery_rework_count: number
     readonly unauthorized_high_risk_actions: number
     readonly quality_gate_bypasses: number
+    readonly unknown_evidence_task_count?: number
+    readonly evidence_audit_status?: 'VERIFIED' | 'VIOLATION' | 'UNKNOWN'
     readonly ci_poll_count?: number
     readonly ci_reobserve_count?: number
     readonly ci_rework_count?: number
@@ -538,7 +544,38 @@ export interface StatsAutonomyActionableItem {
   readonly reason: string
 }
 
+export interface StatsAutonomyParentDelivery {
+  readonly workflows: {
+    readonly total: number
+    readonly matured: number
+    readonly unmatured: number
+    readonly delivered_unattended: number
+    readonly failed_or_incomplete: number
+    readonly unattended_delivery_rate: number
+  }
+  readonly external_issues: {
+    readonly total: number
+    readonly matured: number
+    readonly unmatured: number
+    readonly delivered_unattended: number
+    readonly failed_or_incomplete: number
+    readonly unattended_delivery_rate: number
+  }
+}
+
+export interface StatsAutonomyProvenanceCoverage {
+  readonly actual_observed_span_days: number
+  readonly data_provenance: 'production' | 'synthetic' | 'replay' | 'mixed'
+  readonly production_task_count: number
+  readonly synthetic_or_replay_task_count: number
+  readonly history_reconstructible: boolean
+  readonly evidence_audit_status: 'VERIFIED' | 'VIOLATION' | 'UNKNOWN'
+  readonly unknown_evidence_task_count: number
+  readonly statistically_proven_99_ci: boolean
+}
+
 export interface StatsAutonomySummary {
+  readonly protocol_version?: string
   readonly verdict: 'PASSED' | 'BELOW_TARGET' | 'INSUFFICIENT_SAMPLE'
   readonly window: {
     readonly start: string
@@ -547,6 +584,8 @@ export interface StatsAutonomySummary {
   }
   readonly authorized_cohort: StatsAutonomyCohort
   readonly all_tasks: StatsAutonomyCohort
+  readonly parent_delivery?: StatsAutonomyParentDelivery
+  readonly provenance_and_coverage?: StatsAutonomyProvenanceCoverage
   readonly thresholds?: {
     readonly min_window_days: number
     readonly min_authorized_tasks: number

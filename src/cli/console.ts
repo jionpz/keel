@@ -1195,6 +1195,17 @@ export function createConsoleHandler(
         }
         const sinceParam = url.searchParams.get('since')?.trim() || undefined
         const untilParam = url.searchParams.get('until')?.trim() || undefined
+        const runtimeVersionParam = url.searchParams.get('runtimeVersion')?.trim() || undefined
+        const sloHoursRaw = url.searchParams.get('sloHours')?.trim()
+        let defaultDeliverySloMs: number | undefined
+        if (sloHoursRaw !== undefined && sloHoursRaw !== '') {
+          const parsedSlo = Number(sloHoursRaw)
+          if (!Number.isSafeInteger(parsedSlo) || parsedSlo <= 0 || parsedSlo > 720) {
+            sendJson(res, 400, { error: 'sloHours 必须是 1..720 的整数' })
+            return
+          }
+          defaultDeliverySloMs = parsedSlo * 3_600_000
+        }
         const windowDaysRaw = url.searchParams.get('windowDays')?.trim()
         let windowDays: number | undefined
         if (windowDaysRaw !== undefined && windowDaysRaw !== '') {
@@ -1210,6 +1221,8 @@ export function createConsoleHandler(
           ...(sinceParam === undefined ? {} : { since: sinceParam }),
           ...(untilParam === undefined ? {} : { until: untilParam }),
           ...(windowDays === undefined ? {} : { windowDays }),
+          ...(runtimeVersionParam === undefined ? {} : { runtimeVersion: runtimeVersionParam }),
+          ...(defaultDeliverySloMs === undefined ? {} : { defaultDeliverySloMs }),
         })
         sendJson(res, 200, report)
       } catch (e) {
@@ -1249,10 +1262,13 @@ export function createConsoleHandler(
             ? {}
             : {
                 autonomy: {
+                  protocol_version: autonomyReport.protocol_version,
                   verdict: autonomyReport.verdict,
                   window: autonomyReport.window,
                   authorized_cohort: autonomyReport.cohorts.authorized_cohort,
                   all_tasks: autonomyReport.cohorts.all_tasks,
+                  parent_delivery: autonomyReport.parent_delivery,
+                  provenance_and_coverage: autonomyReport.provenance_and_coverage,
                   thresholds: autonomyReport.thresholds,
                   sample_gap: autonomyReport.sample_gap,
                   blockers: autonomyReport.blockers,

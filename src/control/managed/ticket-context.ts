@@ -393,6 +393,7 @@ export async function createManagedTicketTaskFromPackage(
         repoId,
         taskKind: 'managed_ticket',
         completionTarget: worksheetPackage.completion_target,
+        packageDigest: digest,
         now: new Date().toISOString(),
       })
       await c.query(

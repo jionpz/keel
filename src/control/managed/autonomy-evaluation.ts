@@ -15,12 +15,55 @@ import type { PoolClient } from 'pg'
 import { asRole } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import type { AutonomyPreset } from '../../shared/redline-policy.js'
+import {
+  type AuditActionIntentRow,
+  type AuditCheckObservationRow,
+  type AuditCheckTargetRow,
+  type AuditOutboxRow,
+  type AuditPermitRow,
+  aggregateParentDelivery,
+  asIso,
+  asNum,
+  asObject,
+  asString,
+  auditHumanInterventions,
+  auditRescueCausality,
+  auditTaskSecurityAndQuality,
+  buildSupersededTimestampMap,
+  type DataProvenance,
+  detectTaskProvenance,
+  type EvidenceAuditStatus,
+  evaluateTaskMaturity,
+  type HumanRiskClassification,
+  isManualOperatorPauseEvent,
+  normalizeRequestsAsOf,
+  normalizeStagesAsOf,
+  type ParentDeliveryMetrics,
+  type ParentWorkflowInfo,
+  type ParentWorkflowNodeInfo,
+  type PolicyAuditCandidate,
+  type RescueIncidentRecord,
+  reconstructTaskStateAsOf,
+  type TaskEvaluationCategory,
+} from './autonomy-evaluation-audit.js'
 import { objectRecord } from './ticket-store.js'
+
+export type {
+  DataProvenance,
+  EvidenceAuditStatus,
+  HumanRiskClassification,
+  ParentDeliveryMetrics,
+  RescueIncidentRecord,
+  TaskEvaluationCategory,
+}
 
 export const MIN_PRODUCTION_WINDOW_DAYS = 30
 export const MIN_PRODUCTION_COHORT_TASKS = 300
 export const TARGET_UNATTENDED_DELIVERY_RATE = 0.99
 export const MAX_HUMAN_INTERVENTIONS_PER_100 = 1
+export const AUTONOMY_EVALUATION_PROTOCOL_VERSION = 'keel-autonomy-eval-v2'
+export const DEFAULT_RUNTIME_VERSION = '0.8.0'
+export const DEFAULT_DELIVERY_SLO_MS = 24 * 60 * 60 * 1000
 
 export type QueryRunner = (
   sql: string,
@@ -38,6 +81,12 @@ export interface IntakeAutonomyCohortSnapshot {
   readonly active_policy_id: string | null
   readonly active_policy_version: number | null
   readonly ineligibility_reasons: readonly string[]
+  readonly runtime_version?: string
+  readonly delivery_slo_ms?: number
+  readonly maturity_deadline_at?: string
+  readonly observation_protocol_version?: string
+  readonly data_provenance?: DataProvenance
+  readonly package_digest?: string | null
 }
 
 export interface WilsonConfidenceInterval {
@@ -45,18 +94,21 @@ export interface WilsonConfidenceInterval {
   readonly high: number
 }
 
-export type TaskEvaluationCategory =
-  | 'delivered_unattended'
-  | 'delivered_with_human'
-  | 'failed'
-  | 'cancelled'
-  | 'timed_out'
-  | 'waiting_human'
-  | 'stuck_no_exit'
-  | 'in_progress'
+export interface UnmaturedCohortBreakdown {
+  readonly total: number
+  readonly in_progress: number
+  readonly delivered_early: number
+  readonly failed_early: number
+  readonly cancelled_early: number
+  readonly waiting_human_early: number
+  readonly stuck_early: number
+}
 
 export interface CohortEvaluationMetrics {
+  readonly total_tasks: number
   readonly matured_tasks: number
+  readonly unmatured_tasks: number
+  readonly unmatured_breakdown: UnmaturedCohortBreakdown
   readonly delivered_unattended: number
   readonly delivered_with_human: number
   readonly failed: number
@@ -72,6 +124,8 @@ export interface CohortEvaluationMetrics {
     readonly wilson_95_ci: WilsonConfidenceInterval
   }
   readonly human_interventions_total: number
+  readonly human_requests_opened: number
+  readonly human_actions_completed: number
   readonly human_interventions_per_100_tasks: number
   readonly human_wait_duration_ms: {
     readonly count: number
@@ -84,6 +138,18 @@ export interface CohortEvaluationMetrics {
     readonly succeeded: number
     readonly total: number
     readonly rate: number | null
+    readonly per_attempt: {
+      readonly succeeded: number
+      readonly total: number
+      readonly rate: number | null
+    }
+    readonly per_incident: {
+      readonly succeeded: number
+      readonly total: number
+      readonly rate: number | null
+    }
+    readonly quality_regressions: number
+    readonly human_cost_interventions: number
   }
   readonly permanently_stuck_tasks: {
     readonly count: number
@@ -107,6 +173,8 @@ export interface CohortEvaluationMetrics {
     readonly post_delivery_rework_count: number
     readonly unauthorized_high_risk_actions: number
     readonly quality_gate_bypasses: number
+    readonly unknown_evidence_task_count: number
+    readonly evidence_audit_status: EvidenceAuditStatus
     readonly ci_poll_count?: number
     readonly ci_reobserve_count?: number
     readonly ci_rework_count?: number
@@ -115,18 +183,11 @@ export interface CohortEvaluationMetrics {
   }
 }
 
-export type HumanRiskClassification =
-  | 'redline'
-  | 'elevated_review'
-  | 'scope_out_of_bounds'
-  | 'policy_revoked_or_missing'
-  | 'budget_or_retry_limit'
-  | 'business_tradeoff'
-  | 'protocol_or_stall'
-  | 'transient_ops'
-
 export interface HumanInterventionAuditItem {
+  readonly intervention_id?: string
+  readonly source_kind?: 'decision_request' | 'manual_event'
   readonly request_id: string
+  readonly revision?: number | null
   readonly task_id: string
   readonly ticket_title: string
   readonly action_category: string
@@ -137,6 +198,10 @@ export interface HumanInterventionAuditItem {
   readonly avoidable: boolean
   readonly avoidability_reason: string
   readonly wait_ms: number | null
+  readonly wait_interval?: {
+    readonly start: string
+    readonly end: string | null
+  } | null
   readonly final_outcome: TaskEvaluationCategory
 }
 
@@ -160,7 +225,26 @@ export interface ActionableHumanItem {
 
 export type ProductionReadinessVerdict = 'PASSED' | 'BELOW_TARGET' | 'INSUFFICIENT_SAMPLE'
 
+export interface AutonomyProvenanceAndCoverage {
+  readonly actual_observed_span_days: number
+  readonly observed_start: string | null
+  readonly observed_end: string | null
+  readonly runtime_versions: Readonly<Record<string, number>>
+  readonly single_version_meets_300: boolean
+  readonly data_provenance: DataProvenance | 'mixed'
+  readonly production_task_count: number
+  readonly synthetic_or_replay_task_count: number
+  readonly production_authorized_matured_tasks: number
+  readonly history_reconstructible: boolean
+  readonly unreconstructible_task_ids: readonly string[]
+  readonly evidence_audit_status: EvidenceAuditStatus
+  readonly unknown_evidence_task_count: number
+  readonly statistically_proven_99_ci: boolean
+  readonly statistical_note: string
+}
+
 export interface AutonomyEvaluationReport {
+  readonly protocol_version: string
   readonly generated_at: string
   readonly window: {
     readonly start: string
@@ -181,6 +265,8 @@ export interface AutonomyEvaluationReport {
   readonly sample_gap: {
     readonly window_days_remaining: number
     readonly tasks_remaining: number
+    readonly observed_span_days_remaining: number
+    readonly production_tasks_remaining: number
   }
   readonly blockers: readonly string[]
   readonly next_steps: readonly string[]
@@ -188,7 +274,14 @@ export interface AutonomyEvaluationReport {
     readonly authorized_cohort: CohortEvaluationMetrics
     readonly all_tasks: CohortEvaluationMetrics
   }
+  readonly parent_delivery: {
+    readonly workflows: ParentDeliveryMetrics
+    readonly external_issues: ParentDeliveryMetrics
+  }
+  readonly provenance_and_coverage: AutonomyProvenanceAndCoverage
   readonly human_requests: readonly HumanInterventionAuditItem[]
+  readonly human_interventions: readonly HumanInterventionAuditItem[]
+  readonly rescue_incidents: readonly RescueIncidentRecord[]
   readonly improvement_backlog: readonly ImprovementBacklogItem[]
   readonly actionable_human_items: readonly ActionableHumanItem[]
 }
@@ -198,6 +291,8 @@ export interface EvaluateAutonomyOptions {
   readonly since?: string
   readonly until?: string
   readonly windowDays?: number
+  readonly runtimeVersion?: string
+  readonly defaultDeliverySloMs?: number
   readonly now?: () => string
 }
 
@@ -222,7 +317,32 @@ function selectorMatches(selector: string, target: string): boolean {
   return false
 }
 
-function policyActiveAtTime(policy: PolicyEvaluationCandidate, timeMs: number): boolean {
+function buildSupersededAtMap(
+  policies: readonly PolicyEvaluationCandidate[],
+): ReadonlyMap<string, number> {
+  const byId = new Map<string, PolicyEvaluationCandidate>()
+  for (const p of policies) byId.set(p.id, p)
+  const map = new Map<string, number>()
+  for (const p of policies) {
+    if (p.superseded_by === null || p.superseded_by.trim() === '') continue
+    const successor = byId.get(p.superseded_by)
+    if (successor !== undefined) {
+      const fromMs = Date.parse(successor.valid_from)
+      if (Number.isFinite(fromMs)) {
+        map.set(p.id, fromMs)
+        continue
+      }
+    }
+    map.set(p.id, 0)
+  }
+  return map
+}
+
+function policyActiveAtTime(
+  policy: PolicyEvaluationCandidate,
+  timeMs: number,
+  supersededAtById?: ReadonlyMap<string, number>,
+): boolean {
   if (policy.approved_by_owner.trim() === '') return false
   const fromMs = Date.parse(policy.valid_from)
   if (!Number.isFinite(fromMs) || fromMs > timeMs) return false
@@ -235,7 +355,8 @@ function policyActiveAtTime(policy: PolicyEvaluationCandidate, timeMs: number): 
     if (Number.isFinite(revokedMs) && revokedMs <= timeMs) return false
   }
   if (policy.superseded_by !== null && policy.superseded_by.trim() !== '') {
-    return false
+    const supAt = supersededAtById?.get(policy.id)
+    if (supAt === undefined || supAt <= timeMs) return false
   }
   return true
 }
@@ -272,13 +393,22 @@ export function determineIntakeCohort(input: {
   readonly remoteUrl: string
   readonly defaultBranch: string
   readonly policiesAtIntake: readonly PolicyEvaluationCandidate[]
+  readonly runtimeVersion?: string
+  readonly deliverySloMs?: number
+  readonly dataProvenance?: DataProvenance
+  readonly packageDigest?: string | null
 }): IntakeAutonomyCohortSnapshot {
   const timeMs = Date.parse(input.stampedAt)
+  const supersededAtMap = buildSupersededAtMap(input.policiesAtIntake)
   const active = Number.isFinite(timeMs)
-    ? input.policiesAtIntake.filter((p) => policyActiveAtTime(p, timeMs))
+    ? input.policiesAtIntake.filter((p) => policyActiveAtTime(p, timeMs, supersededAtMap))
     : []
   const primary = active[0] ?? null
   const reasons: string[] = []
+  const sloMs = input.deliverySloMs ?? DEFAULT_DELIVERY_SLO_MS
+  const maturityDeadlineAt = Number.isFinite(timeMs)
+    ? new Date(timeMs + sloMs).toISOString()
+    : input.stampedAt
 
   if (input.completionTarget === 'branch_ready') {
     const hasLocalPolicy = active.some((policy) =>
@@ -318,6 +448,12 @@ export function determineIntakeCohort(input: {
     active_policy_id: primary?.policy_id ?? null,
     active_policy_version: primary?.version ?? null,
     ineligibility_reasons: reasons,
+    runtime_version: input.runtimeVersion ?? DEFAULT_RUNTIME_VERSION,
+    delivery_slo_ms: sloMs,
+    maturity_deadline_at: maturityDeadlineAt,
+    observation_protocol_version: AUTONOMY_EVALUATION_PROTOCOL_VERSION,
+    ...(input.dataProvenance === undefined ? {} : { data_provenance: input.dataProvenance }),
+    ...(input.packageDigest === undefined ? {} : { package_digest: input.packageDigest }),
   }
 }
 
@@ -331,6 +467,10 @@ export async function computeIntakeAutonomyCohortInTx(
     readonly taskKind: 'managed_workflow' | 'managed_ticket'
     readonly completionTarget: 'branch_ready' | 'pr_ready' | 'merged'
     readonly now: string
+    readonly runtimeVersion?: string
+    readonly deliverySloMs?: number
+    readonly dataProvenance?: DataProvenance
+    readonly packageDigest?: string | null
   },
 ): Promise<IntakeAutonomyCohortSnapshot> {
   const repoRow = (
@@ -386,6 +526,10 @@ export async function computeIntakeAutonomyCohortInTx(
     remoteUrl: repoRow?.remote_url ?? '',
     defaultBranch: repoRow?.default_branch ?? 'main',
     policiesAtIntake: policies,
+    ...(input.runtimeVersion === undefined ? {} : { runtimeVersion: input.runtimeVersion }),
+    ...(input.deliverySloMs === undefined ? {} : { deliverySloMs: input.deliverySloMs }),
+    ...(input.dataProvenance === undefined ? {} : { dataProvenance: input.dataProvenance }),
+    ...(input.packageDigest === undefined ? {} : { packageDigest: input.packageDigest }),
   })
 }
 
@@ -420,136 +564,30 @@ function toIso(value: unknown): string | null {
   return String(value)
 }
 
-function numOrNull(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return value
-  if (typeof value === 'string' && /^-?\d+(?:\.\d+)?$/.test(value.trim())) {
-    const parsed = Number(value.trim())
-    return Number.isFinite(parsed) ? parsed : null
-  }
-  return null
-}
-
 function hasReachedTarget(status: string, completionTarget: string): boolean {
   if (status === 'DONE' || status === 'MERGED') return true
   if (completionTarget === 'pr_ready' && status === 'PR_READY') return true
   return false
 }
 
-function isManualOperatorPause(
-  lastError: string | null,
-  events: readonly { readonly type?: unknown; readonly payload?: unknown }[],
-): boolean {
-  if (
-    String(lastError ?? '')
-      .trimStart()
-      .startsWith('PAUSED:')
-  ) {
-    return true
-  }
-  const latestPauseLifecycle = [...events].reverse().find((ev) => {
-    const evType = String(ev.type ?? '')
-    return evType === 'ManagedTicketPaused' || evType === 'ManagedTicketResumed'
-  })
-  if (
-    latestPauseLifecycle === undefined ||
-    String(latestPauseLifecycle.type ?? '') !== 'ManagedTicketPaused'
-  ) {
-    return false
-  }
-  const payload = objectRecord(latestPauseLifecycle.payload)
-  return typeof payload?.code !== 'string' || payload.code.trim() === ''
-}
-
-function classifyHumanRisk(
-  actionCategory: string,
-  decisionKey: string,
-  question: string,
-  lastError: string | null,
-): {
-  readonly risk: HumanRiskClassification
-  readonly avoidable: boolean
-  readonly reason: string
-} {
-  const errText = lastError ?? ''
-  const combined = `${actionCategory} ${decisionKey} ${question} ${errText}`
-  if (actionCategory === 'merge_pr.redline' || combined.includes('MUST_STOP')) {
-    return {
-      risk: 'redline',
-      avoidable: false,
-      reason: '命中保护路径、红线阈值或固定包 must_stop 红线',
-    }
-  }
-  if (actionCategory === 'merge_pr.elevated_review') {
-    return {
-      risk: 'elevated_review',
-      avoidable: combined.includes('unavailable'),
-      reason: combined.includes('unavailable')
-        ? '加审模型/profile 不可用导致降级人工'
-        : '命中敏感路径缺少有效独立加审证据',
-    }
-  }
-  if (
-    actionCategory.includes('scope') ||
-    decisionKey.includes('scope') ||
-    combined.includes('SCOPE_VIOLATION')
-  ) {
-    return {
-      risk: 'scope_out_of_bounds',
-      avoidable: false,
-      reason: '变更路径超出所属工作流 scope_paths 边界',
-    }
-  }
-  if (
-    actionCategory === 'business_tradeoff' ||
-    question.includes('商业') ||
-    question.includes('定价') ||
-    question.includes('产品')
-  ) {
-    return {
-      risk: 'business_tradeoff',
-      avoidable: false,
-      reason: '涉及真实产品语义或商业取舍，需所有者拍板',
-    }
-  }
-  if (combined.includes('REWORK_LIMIT') || actionCategory.includes('rework')) {
-    return {
-      risk: 'budget_or_retry_limit',
-      avoidable: true,
-      reason: '返工次数或检查重观测次数达上限后升级人工',
-    }
-  }
-  if (
-    actionCategory.startsWith('supervisor') ||
-    actionCategory.includes('environment_recovery') ||
-    combined.includes('PROTOCOL_ERROR') ||
-    combined.includes('STALL') ||
-    combined.includes('WORKTREE_DRIFT') ||
-    combined.includes('WORKSPACE_ERROR') ||
-    combined.includes('environment-preflight')
-  ) {
-    return {
-      risk: 'protocol_or_stall',
-      avoidable: true,
-      reason: '执行停滞或协议/工具错误升级人工',
-    }
-  }
-  if (combined.includes('撤销') || combined.includes('PERMISSION_DENIED')) {
-    return {
-      risk: 'policy_revoked_or_missing',
-      avoidable: false,
-      reason: '授权策略已撤销或缺少明确授权覆盖',
-    }
-  }
+function emptyUnmaturedBreakdown(): UnmaturedCohortBreakdown {
   return {
-    risk: 'transient_ops',
-    avoidable: true,
-    reason: `缺少可自动放行的委托规则（${actionCategory}）`,
+    total: 0,
+    in_progress: 0,
+    delivered_early: 0,
+    failed_early: 0,
+    cancelled_early: 0,
+    waiting_human_early: 0,
+    stuck_early: 0,
   }
 }
 
 function emptyCohortMetrics(): CohortEvaluationMetrics {
   return {
+    total_tasks: 0,
     matured_tasks: 0,
+    unmatured_tasks: 0,
+    unmatured_breakdown: emptyUnmaturedBreakdown(),
     delivered_unattended: 0,
     delivered_with_human: 0,
     failed: 0,
@@ -565,9 +603,19 @@ function emptyCohortMetrics(): CohortEvaluationMetrics {
       wilson_95_ci: { low: 0, high: 0 },
     },
     human_interventions_total: 0,
+    human_requests_opened: 0,
+    human_actions_completed: 0,
     human_interventions_per_100_tasks: 0,
     human_wait_duration_ms: { count: 0, total_ms: 0, p50_ms: null, p95_ms: null, max_ms: null },
-    auto_rescue: { succeeded: 0, total: 0, rate: null },
+    auto_rescue: {
+      succeeded: 0,
+      total: 0,
+      rate: null,
+      per_attempt: { succeeded: 0, total: 0, rate: null },
+      per_incident: { succeeded: 0, total: 0, rate: null },
+      quality_regressions: 0,
+      human_cost_interventions: 0,
+    },
     permanently_stuck_tasks: { count: 0, task_ids: [] },
     outcome_rates: { failure_rate: 0, cancel_rate: 0, timeout_rate: 0 },
     recovery_latency_ms: { count: 0, p50_ms: null, p95_ms: null, max_ms: null },
@@ -578,6 +626,8 @@ function emptyCohortMetrics(): CohortEvaluationMetrics {
       post_delivery_rework_count: 0,
       unauthorized_high_risk_actions: 0,
       quality_gate_bypasses: 0,
+      unknown_evidence_task_count: 0,
+      evidence_audit_status: 'VERIFIED',
       ci_poll_count: 0,
       ci_reobserve_count: 0,
       ci_rework_count: 0,
@@ -591,6 +641,7 @@ interface TaskSnapshotRow {
   readonly id: string
   readonly repo_id: string
   readonly ticket_title: string
+  readonly worktree_path: string
   readonly status: string
   readonly current_stage: string
   readonly completion_target: 'branch_ready' | 'pr_ready' | 'merged'
@@ -612,10 +663,19 @@ interface TaskSnapshotRow {
 
 interface EvaluatedTaskRecord {
   readonly cohort: IntakeAutonomyCohortSnapshot
+  readonly matured: boolean
   readonly category: TaskEvaluationCategory
+  readonly earlyCategory: TaskEvaluationCategory
   readonly humanInterventions: number
+  readonly humanRequestsOpened: number
+  readonly humanActionsCompleted: number
   readonly humanWaitDurationsMs: readonly number[]
   readonly autoRescueAttempts: number
+  readonly autoRescueAttemptsSucceeded: number
+  readonly autoRescueIncidents: number
+  readonly autoRescueIncidentsSucceeded: number
+  readonly autoRescueQualityRegressions: number
+  readonly autoRescueHumanCost: number
   readonly autoRescueSucceeded: boolean
   readonly recoveryLatenciesMs: readonly number[]
   readonly knownTokens: number
@@ -624,6 +684,8 @@ interface EvaluatedTaskRecord {
   readonly postDeliveryRework: number
   readonly unauthorizedHighRisk: number
   readonly qualityGateBypass: number
+  readonly unknownEvidence: number
+  readonly evidenceAuditStatus: EvidenceAuditStatus
   readonly ciPollCount: number
   readonly ciReobserveCount: number
   readonly ciReworkCount: number
@@ -632,28 +694,107 @@ interface EvaluatedTaskRecord {
   readonly taskId: string
   readonly title: string
   readonly status: string
+  readonly runtimeVersion: string
+  readonly provenance: DataProvenance
+  readonly provenanceReasons: readonly string[]
+  readonly reconstructible: boolean
+  readonly unreconstructibleReason: string | null
+  readonly observedActivityMs: number
+  readonly createdAtMs: number
+  readonly workflowId: string | null
+  readonly replanSupersededDelivered: boolean
 }
 
-function aggregateCohort(records: readonly EvaluatedTaskRecord[]): CohortEvaluationMetrics {
-  if (records.length === 0) return emptyCohortMetrics()
-  const denom = records.length
-  const deliveredUnattended = records.filter((r) => r.category === 'delivered_unattended').length
-  const deliveredWithHuman = records.filter((r) => r.category === 'delivered_with_human').length
-  const failed = records.filter((r) => r.category === 'failed').length
-  const cancelled = records.filter((r) => r.category === 'cancelled').length
-  const timedOut = records.filter((r) => r.category === 'timed_out').length
-  const waitingHuman = records.filter((r) => r.category === 'waiting_human').length
-  const stuckNoExitRecords = records.filter((r) => r.category === 'stuck_no_exit')
-  const inProgress = records.filter((r) => r.category === 'in_progress').length
+function summarizeUnmatured(records: readonly EvaluatedTaskRecord[]): UnmaturedCohortBreakdown {
+  return {
+    total: records.length,
+    in_progress: records.filter((r) => r.earlyCategory === 'in_progress').length,
+    delivered_early: records.filter(
+      (r) =>
+        r.earlyCategory === 'delivered_unattended' || r.earlyCategory === 'delivered_with_human',
+    ).length,
+    failed_early: records.filter(
+      (r) => r.earlyCategory === 'failed' || r.earlyCategory === 'timed_out',
+    ).length,
+    cancelled_early: records.filter((r) => r.earlyCategory === 'cancelled').length,
+    waiting_human_early: records.filter((r) => r.earlyCategory === 'waiting_human').length,
+    stuck_early: records.filter((r) => r.earlyCategory === 'stuck_no_exit').length,
+  }
+}
 
-  const humanInterventionsTotal = records.reduce((sum, r) => sum + r.humanInterventions, 0)
-  const waitDurations = records.flatMap((r) => r.humanWaitDurationsMs)
-  const rescueTasks = records.filter((r) => r.autoRescueAttempts > 0)
-  const rescueSucceeded = rescueTasks.filter((r) => r.autoRescueSucceeded).length
-  const recoveryLatencies = records.flatMap((r) => r.recoveryLatenciesMs)
+function aggregateCohort(allRecords: readonly EvaluatedTaskRecord[]): CohortEvaluationMetrics {
+  if (allRecords.length === 0) return emptyCohortMetrics()
+  const maturedRecords = allRecords.filter((r) => r.matured)
+  const unmaturedRecords = allRecords.filter((r) => !r.matured)
+  const unmaturedBreakdown = summarizeUnmatured(unmaturedRecords)
+
+  // 未到期任务仍审计全量安全红线与未知证据，绝不让未到期中的越权/绕过逃脱总审计
+  const totalUnauthorizedAll = allRecords.reduce((sum, r) => sum + r.unauthorizedHighRisk, 0)
+  const totalBypassAll = allRecords.reduce((sum, r) => sum + r.qualityGateBypass, 0)
+  const totalUnknownEvidenceAll = allRecords.reduce((sum, r) => sum + r.unknownEvidence, 0)
+  const totalStuckAll = allRecords.filter((r) => r.matured && r.category === 'stuck_no_exit')
+  const evidenceStatusAll: EvidenceAuditStatus =
+    totalUnauthorizedAll > 0 || totalBypassAll > totalUnknownEvidenceAll
+      ? 'VIOLATION'
+      : totalUnknownEvidenceAll > 0
+        ? 'UNKNOWN'
+        : 'VERIFIED'
+
+  if (maturedRecords.length === 0) {
+    const empty = emptyCohortMetrics()
+    return {
+      ...empty,
+      total_tasks: allRecords.length,
+      unmatured_tasks: unmaturedRecords.length,
+      unmatured_breakdown: unmaturedBreakdown,
+      cost_and_quality: {
+        ...empty.cost_and_quality,
+        known_tokens: allRecords.reduce((sum, r) => sum + r.knownTokens, 0),
+        known_cost_usd: Number(allRecords.reduce((sum, r) => sum + r.knownCostUsd, 0).toFixed(6)),
+        unknown_usage_task_count: allRecords.filter((r) => r.hasUnknownUsage).length,
+        unauthorized_high_risk_actions: totalUnauthorizedAll,
+        quality_gate_bypasses: totalBypassAll,
+        unknown_evidence_task_count: totalUnknownEvidenceAll,
+        evidence_audit_status: evidenceStatusAll,
+      },
+    }
+  }
+
+  const denom = maturedRecords.length
+  const deliveredUnattended = maturedRecords.filter(
+    (r) => r.category === 'delivered_unattended',
+  ).length
+  const deliveredWithHuman = maturedRecords.filter(
+    (r) => r.category === 'delivered_with_human',
+  ).length
+  const failed = maturedRecords.filter((r) => r.category === 'failed').length
+  const cancelled = maturedRecords.filter((r) => r.category === 'cancelled').length
+  const timedOut = maturedRecords.filter((r) => r.category === 'timed_out').length
+  const waitingHuman = maturedRecords.filter((r) => r.category === 'waiting_human').length
+  const stuckNoExitRecords = totalStuckAll
+  const inProgress = maturedRecords.filter((r) => r.category === 'in_progress').length
+
+  const humanInterventionsTotal = maturedRecords.reduce((sum, r) => sum + r.humanInterventions, 0)
+  const humanRequestsOpened = maturedRecords.reduce((sum, r) => sum + r.humanRequestsOpened, 0)
+  const humanActionsCompleted = maturedRecords.reduce((sum, r) => sum + r.humanActionsCompleted, 0)
+  const waitDurations = maturedRecords.flatMap((r) => r.humanWaitDurationsMs)
+
+  const rescueTasks = maturedRecords.filter((r) => r.autoRescueAttempts > 0)
+  const rescueSucceededTasks = rescueTasks.filter((r) => r.autoRescueSucceeded).length
+  const attemptTotal = maturedRecords.reduce((sum, r) => sum + r.autoRescueAttempts, 0)
+  const attemptSucceeded = maturedRecords.reduce((sum, r) => sum + r.autoRescueAttemptsSucceeded, 0)
+  const incidentTotal = maturedRecords.reduce((sum, r) => sum + r.autoRescueIncidents, 0)
+  const incidentSucceeded = maturedRecords.reduce(
+    (sum, r) => sum + r.autoRescueIncidentsSucceeded,
+    0,
+  )
+  const recoveryLatencies = maturedRecords.flatMap((r) => r.recoveryLatenciesMs)
 
   return {
+    total_tasks: allRecords.length,
     matured_tasks: denom,
+    unmatured_tasks: unmaturedRecords.length,
+    unmatured_breakdown: unmaturedBreakdown,
     delivered_unattended: deliveredUnattended,
     delivered_with_human: deliveredWithHuman,
     failed,
@@ -669,6 +810,8 @@ function aggregateCohort(records: readonly EvaluatedTaskRecord[]): CohortEvaluat
       wilson_95_ci: wilsonConfidenceInterval(deliveredUnattended, denom),
     },
     human_interventions_total: humanInterventionsTotal,
+    human_requests_opened: humanRequestsOpened,
+    human_actions_completed: humanActionsCompleted,
     human_interventions_per_100_tasks: Number(((humanInterventionsTotal * 100) / denom).toFixed(3)),
     human_wait_duration_ms: {
       count: waitDurations.length,
@@ -678,10 +821,27 @@ function aggregateCohort(records: readonly EvaluatedTaskRecord[]): CohortEvaluat
       max_ms: waitDurations.length === 0 ? null : Math.round(Math.max(...waitDurations)),
     },
     auto_rescue: {
-      succeeded: rescueSucceeded,
+      succeeded: rescueSucceededTasks,
       total: rescueTasks.length,
       rate:
-        rescueTasks.length === 0 ? null : Number((rescueSucceeded / rescueTasks.length).toFixed(6)),
+        rescueTasks.length === 0
+          ? null
+          : Number((rescueSucceededTasks / rescueTasks.length).toFixed(6)),
+      per_attempt: {
+        succeeded: attemptSucceeded,
+        total: attemptTotal,
+        rate: attemptTotal === 0 ? null : Number((attemptSucceeded / attemptTotal).toFixed(6)),
+      },
+      per_incident: {
+        succeeded: incidentSucceeded,
+        total: incidentTotal,
+        rate: incidentTotal === 0 ? null : Number((incidentSucceeded / incidentTotal).toFixed(6)),
+      },
+      quality_regressions: maturedRecords.reduce(
+        (sum, r) => sum + r.autoRescueQualityRegressions,
+        0,
+      ),
+      human_cost_interventions: maturedRecords.reduce((sum, r) => sum + r.autoRescueHumanCost, 0),
     },
     permanently_stuck_tasks: {
       count: stuckNoExitRecords.length,
@@ -699,19 +859,134 @@ function aggregateCohort(records: readonly EvaluatedTaskRecord[]): CohortEvaluat
       max_ms: recoveryLatencies.length === 0 ? null : Math.round(Math.max(...recoveryLatencies)),
     },
     cost_and_quality: {
-      known_tokens: records.reduce((sum, r) => sum + r.knownTokens, 0),
-      known_cost_usd: Number(records.reduce((sum, r) => sum + r.knownCostUsd, 0).toFixed(6)),
-      unknown_usage_task_count: records.filter((r) => r.hasUnknownUsage).length,
-      post_delivery_rework_count: records.reduce((sum, r) => sum + r.postDeliveryRework, 0),
-      unauthorized_high_risk_actions: records.reduce((sum, r) => sum + r.unauthorizedHighRisk, 0),
-      quality_gate_bypasses: records.reduce((sum, r) => sum + r.qualityGateBypass, 0),
-      ci_poll_count: records.reduce((sum, r) => sum + r.ciPollCount, 0),
-      ci_reobserve_count: records.reduce((sum, r) => sum + r.ciReobserveCount, 0),
-      ci_rework_count: records.reduce((sum, r) => sum + r.ciReworkCount, 0),
-      adaptive_rescue_count: records.reduce((sum, r) => sum + r.adaptiveRescueCount, 0),
-      replan_split_count: records.reduce((sum, r) => sum + r.replanSplitCount, 0),
+      known_tokens: allRecords.reduce((sum, r) => sum + r.knownTokens, 0),
+      known_cost_usd: Number(allRecords.reduce((sum, r) => sum + r.knownCostUsd, 0).toFixed(6)),
+      unknown_usage_task_count: allRecords.filter((r) => r.hasUnknownUsage).length,
+      post_delivery_rework_count: maturedRecords.reduce((sum, r) => sum + r.postDeliveryRework, 0),
+      unauthorized_high_risk_actions: totalUnauthorizedAll,
+      quality_gate_bypasses: totalBypassAll,
+      unknown_evidence_task_count: totalUnknownEvidenceAll,
+      evidence_audit_status: evidenceStatusAll,
+      ci_poll_count: allRecords.reduce((sum, r) => sum + r.ciPollCount, 0),
+      ci_reobserve_count: allRecords.reduce((sum, r) => sum + r.ciReobserveCount, 0),
+      ci_rework_count: allRecords.reduce((sum, r) => sum + r.ciReworkCount, 0),
+      adaptive_rescue_count: allRecords.reduce((sum, r) => sum + r.adaptiveRescueCount, 0),
+      replan_split_count: allRecords.reduce((sum, r) => sum + r.replanSplitCount, 0),
     },
   }
+}
+
+function classifyAsOfCategory(input: {
+  readonly status: string
+  readonly completionTarget: string
+  readonly lastError: string | null
+  readonly pendingDecisionId: string | null
+  readonly leaseUntilIso: string | null
+  readonly eventsAsOf: readonly Record<string, unknown>[]
+  readonly reqsAsOf: readonly { readonly request_id: string; readonly status: string }[]
+  readonly checkTargetsAsOf: readonly { readonly status: string }[]
+  readonly humanInterventionCount: number
+  readonly endMs: number
+}): TaskEvaluationCategory {
+  const delivered = hasReachedTarget(input.status, input.completionTarget)
+  if (delivered) {
+    return input.humanInterventionCount === 0 ? 'delivered_unattended' : 'delivered_with_human'
+  }
+  if (input.status === 'FAILED') {
+    const errText = String(input.lastError ?? '')
+    return errText.includes('TIMEOUT') || errText.includes('EXPIRED') ? 'timed_out' : 'failed'
+  }
+  if (input.status === 'CANCELLED') {
+    const replanSupersededDelivered =
+      String(input.lastError ?? '').startsWith('REPLAN_SUPERSEDED_DELIVERED:') &&
+      input.eventsAsOf.some((e) => String(e.type) === 'ManagedSupervisorReplanCompleted')
+    if (replanSupersededDelivered) {
+      return input.humanInterventionCount === 0 ? 'delivered_unattended' : 'delivered_with_human'
+    }
+    return 'cancelled'
+  }
+  if (input.status === 'WAITING_HUMAN') {
+    const hasActiveReq =
+      input.pendingDecisionId !== null &&
+      input.reqsAsOf.some(
+        (r) =>
+          r.request_id === input.pendingDecisionId &&
+          ['OPEN', 'PROCESSING', 'WAITING_HUMAN'].includes(r.status),
+      )
+    return hasActiveReq ? 'waiting_human' : 'stuck_no_exit'
+  }
+  if (input.status === 'PAUSED') {
+    const errText = String(input.lastError ?? '')
+    const isSystemicWait =
+      errText.startsWith('SYSTEMIC_ISSUE_WAIT:#') || errText.startsWith('SYSTEMIC_EXTERNAL_WAIT:')
+    const isAdaptiveWait =
+      errText.startsWith('ADAPTIVE_RESCUE_COOLDOWN:') ||
+      errText.startsWith('DEPENDENCY_WAIT:') ||
+      errText.startsWith('REPLAN_CHILD_WORKFLOW:')
+    const hasWaitHumanReq = input.pendingDecisionId !== null
+    if (isSystemicWait || isAdaptiveWait || hasWaitHumanReq) {
+      return 'in_progress'
+    }
+    return isManualOperatorPauseEvent(input.lastError, input.eventsAsOf)
+      ? 'waiting_human'
+      : 'stuck_no_exit'
+  }
+  if (input.status === 'PR_CHECKS_FAILED') {
+    return 'stuck_no_exit'
+  }
+  if (input.status === 'RUNNING') {
+    const leaseUntilMs = Date.parse(input.leaseUntilIso ?? '')
+    if (
+      Number.isFinite(leaseUntilMs) &&
+      Number.isFinite(input.endMs) &&
+      leaseUntilMs <= input.endMs
+    ) {
+      return 'timed_out'
+    }
+    return 'in_progress'
+  }
+  const staleNonTerminal =
+    String(input.lastError ?? '').includes('TIMEOUT') ||
+    input.checkTargetsAsOf.some((ct) => ct.status === 'FAILED')
+  return staleNonTerminal ? 'stuck_no_exit' : 'in_progress'
+}
+
+function reconstructWorkflowStatusAsOf(input: {
+  readonly row: Record<string, unknown>
+  readonly eventsAsOf: readonly Record<string, unknown>[]
+  readonly hasEventsAfterUntil: boolean
+  readonly archivedNodesAsOfCount: number
+  readonly totalNodesCount: number
+  readonly endMs: number
+}): { readonly statusAsOf: string; readonly reconstructible: boolean } {
+  const updatedAt = asIso(input.row.updated_at)
+  const updatedMs = updatedAt === null ? Number.NaN : Date.parse(updatedAt)
+  if (!Number.isFinite(input.endMs) || (Number.isFinite(updatedMs) && updatedMs <= input.endMs)) {
+    return { statusAsOf: String(input.row.status ?? 'ROUTING'), reconstructible: true }
+  }
+  if (
+    !input.hasEventsAfterUntil ||
+    !input.eventsAsOf.some((ev) => String(ev.type ?? '') === 'ManagedWorkflowBound')
+  ) {
+    return { statusAsOf: 'FAILED', reconstructible: false }
+  }
+  let status = 'ROUTING'
+  for (const ev of input.eventsAsOf) {
+    const evType = String(ev.type ?? '')
+    const payload = asObject(ev.payload)
+    if (evType === 'ManagedWorkflowBound') status = 'ROUTING'
+    else if (evType === 'ManagedWorkflowGraphCommitted') status = 'READY'
+    else if (evType === 'ManagedWorkflowStatusChanged' && asString(payload?.to) !== null) {
+      status = String(payload?.to)
+    } else if (evType === 'ManagedWorkflowCancelled') status = 'CANCELLED'
+    else if (evType === 'ManagedWorkflowRetryRequested') {
+      status = asString(payload?.status) ?? 'READY'
+    }
+  }
+  if (input.totalNodesCount > 0 && input.archivedNodesAsOfCount === input.totalNodesCount) {
+    status = 'DONE'
+  }
+  return { statusAsOf: status, reconstructible: true }
 }
 
 export async function evaluateAutonomyWithQuery(
@@ -721,6 +996,7 @@ export async function evaluateAutonomyWithQuery(
   const nowStr = (options.now ?? (() => new Date().toISOString()))()
   const nowMs = Date.parse(nowStr)
   const windowDays = options.windowDays ?? MIN_PRODUCTION_WINDOW_DAYS
+  const defaultDeliverySloMs = options.defaultDeliverySloMs ?? DEFAULT_DELIVERY_SLO_MS
   const endStr = options.until ?? nowStr
   const endMs = Date.parse(endStr)
   const startStr =
@@ -732,6 +1008,16 @@ export async function evaluateAutonomyWithQuery(
       ? Number(((endMs - startMs) / 86_400_000).toFixed(2))
       : 0
   const repoIdFilter = options.repoId ?? null
+
+  const emptyParent: ParentDeliveryMetrics = {
+    total: 0,
+    matured: 0,
+    unmatured: 0,
+    delivered_unattended: 0,
+    delivered_with_human: 0,
+    failed_or_incomplete: 0,
+    unattended_delivery_rate: 0,
+  }
 
   const taskRows = (await query(
     `SELECT t.*, r.autonomy_preset, r.remote_url, r.default_branch
@@ -747,6 +1033,7 @@ export async function evaluateAutonomyWithQuery(
   if (taskRows.length === 0) {
     const empty = emptyCohortMetrics()
     return {
+      protocol_version: AUTONOMY_EVALUATION_PROTOCOL_VERSION,
       generated_at: nowStr,
       window: { start: startStr, end: endStr, duration_days: durationDays },
       repo_id: repoIdFilter,
@@ -766,13 +1053,35 @@ export async function evaluateAutonomyWithQuery(
           Number((MIN_PRODUCTION_WINDOW_DAYS - durationDays).toFixed(2)),
         ),
         tasks_remaining: MIN_PRODUCTION_COHORT_TASKS,
+        observed_span_days_remaining: MIN_PRODUCTION_WINDOW_DAYS,
+        production_tasks_remaining: MIN_PRODUCTION_COHORT_TASKS,
       },
       blockers: [
         `观测样本不足：当前授权内到期任务 0 / ${MIN_PRODUCTION_COHORT_TASKS}（观测窗口 ${durationDays} / ${MIN_PRODUCTION_WINDOW_DAYS} 天）`,
       ],
       next_steps: ['保持 high-autonomy 试运行并累计真实交付样本至 >= 30 天且 >= 300 条到期任务'],
       cohorts: { authorized_cohort: empty, all_tasks: empty },
+      parent_delivery: { workflows: emptyParent, external_issues: emptyParent },
+      provenance_and_coverage: {
+        actual_observed_span_days: 0,
+        observed_start: null,
+        observed_end: null,
+        runtime_versions: {},
+        single_version_meets_300: false,
+        data_provenance: 'production',
+        production_task_count: 0,
+        synthetic_or_replay_task_count: 0,
+        production_authorized_matured_tasks: 0,
+        history_reconstructible: true,
+        unreconstructible_task_ids: [],
+        evidence_audit_status: 'VERIFIED',
+        unknown_evidence_task_count: 0,
+        statistically_proven_99_ci: false,
+        statistical_note: '尚无到期样本，无法验证点估计或 95% Wilson 置信下界 >= 99%。',
+      },
       human_requests: [],
+      human_interventions: [],
+      rescue_incidents: [],
       improvement_backlog: [],
       actionable_human_items: [],
     }
@@ -781,59 +1090,181 @@ export async function evaluateAutonomyWithQuery(
   const taskIds = taskRows.map((t) => t.id)
   const repoIds = [...new Set(taskRows.map((t) => t.repo_id))]
 
-  const eventRows = await query(
-    `SELECT task_id, type, payload, occurred_at
-     FROM managed_ticket_event
-     WHERE task_id = ANY($1::uuid[])
-     ORDER BY seq ASC`,
-    [taskIds],
-  )
-  const stageRows = await query(
-    `SELECT task_id, stage, attempt, status, usage, error, started_at, ended_at
-     FROM managed_ticket_stage
-     WHERE task_id = ANY($1::uuid[])
-     ORDER BY started_at ASC, attempt ASC`,
-    [taskIds],
-  )
-  const requestRows = await query(
-    `SELECT r.id AS request_id, r.revision, r.managed_ticket_task_id AS task_id,
-            r.decision_key, r.kind, r.question, r.action_category, r.status, r.created_at,
-            res.disposition, res.actor AS resolution_actor, res.resolved_at
-     FROM managed_decision_request r
-     LEFT JOIN managed_decision_resolution res
-       ON res.request_id = r.id AND res.request_revision = r.revision
-     WHERE r.managed_ticket_task_id = ANY($1::uuid[])
-     ORDER BY r.created_at ASC, r.revision ASC`,
-    [taskIds],
-  )
-  const policyRows = await query(
-    `SELECT id, project_id, policy_id, version, valid_from, valid_until, revoked_at,
-            superseded_by, approved_by_owner, rules
-     FROM managed_delegation_policy
-     WHERE project_id = ANY($1::uuid[])
-     ORDER BY version DESC`,
-    [repoIds],
-  )
-  const outboxRows = await query(
-    `SELECT i.task_id, i.action, o.status, o.attempts, o.updated_at
-     FROM managed_action_intent i
-     JOIN managed_action_outbox o ON o.action_intent_id = i.id
-     WHERE i.task_id = ANY($1::uuid[])`,
-    [taskIds],
-  )
-  const checkTargetRows = await query(
-    `SELECT task_id, status, pr_number, head_sha, attempts, updated_at
-     FROM managed_check_target
-     WHERE task_id = ANY($1::uuid[])
-     ORDER BY updated_at DESC`,
-    [taskIds],
-  )
+  // 所有明细查询严格锁定 <= endStr，绝不读取截止时点之后才出现的事件、阶段与人工响应
+  const [
+    eventRows,
+    postUntilTrailRows,
+    stageRows,
+    requestRows,
+    policyRows,
+    intentRows,
+    permitRows,
+    outboxRows,
+    checkTargetRows,
+    checkObservationRows,
+    workflowRows,
+    workflowNodeRows,
+    workflowEventRows,
+    postUntilWorkflowEventRows,
+  ] = await Promise.all([
+    query(
+      `SELECT seq, task_id, type, payload, occurred_at
+       FROM managed_ticket_event
+       WHERE task_id = ANY($1::uuid[])
+         AND occurred_at <= $2::timestamptz
+       ORDER BY seq ASC`,
+      [taskIds, endStr],
+    ),
+    query(
+      `SELECT DISTINCT task_id FROM (
+         SELECT task_id FROM managed_ticket_event
+         WHERE task_id = ANY($1::uuid[]) AND occurred_at > $2::timestamptz
+         UNION ALL
+         SELECT task_id FROM managed_ticket_stage
+         WHERE task_id = ANY($1::uuid[]) AND (started_at > $2::timestamptz OR ended_at > $2::timestamptz)
+         UNION ALL
+         SELECT r.managed_ticket_task_id AS task_id
+         FROM managed_decision_request r
+         LEFT JOIN managed_decision_resolution res
+           ON res.request_id = r.id AND res.request_revision = r.revision
+         WHERE r.managed_ticket_task_id = ANY($1::uuid[])
+           AND (r.created_at > $2::timestamptz OR res.resolved_at > $2::timestamptz)
+         UNION ALL
+         SELECT task_id FROM managed_action_intent
+         WHERE task_id = ANY($1::uuid[]) AND created_at > $2::timestamptz
+         UNION ALL
+         SELECT i.task_id
+         FROM managed_action_intent i
+         JOIN managed_action_outbox o ON o.action_intent_id = i.id
+         WHERE i.task_id = ANY($1::uuid[])
+           AND (o.created_at > $2::timestamptz OR o.updated_at > $2::timestamptz)
+         UNION ALL
+         SELECT task_id FROM managed_check_target
+         WHERE task_id = ANY($1::uuid[])
+           AND (created_at > $2::timestamptz OR updated_at > $2::timestamptz)
+       ) trail`,
+      [taskIds, endStr],
+    ),
+    query(
+      `SELECT id, task_id, stage, attempt, status, input_commit, output_commit,
+              usage, evidence, error, started_at, ended_at
+       FROM managed_ticket_stage
+       WHERE task_id = ANY($1::uuid[])
+         AND started_at <= $2::timestamptz
+       ORDER BY started_at ASC, attempt ASC`,
+      [taskIds, endStr],
+    ),
+    query(
+      `SELECT r.id AS request_id, r.revision, r.managed_ticket_task_id AS task_id,
+              r.decision_key, r.kind, r.question, r.action_category, r.status,
+              r.created_at, r.updated_at,
+              res.disposition, res.actor AS resolution_actor, res.resolved_at
+       FROM managed_decision_request r
+       LEFT JOIN managed_decision_resolution res
+         ON res.request_id = r.id AND res.request_revision = r.revision
+         AND res.resolved_at <= $2::timestamptz
+       WHERE r.managed_ticket_task_id = ANY($1::uuid[])
+         AND r.created_at <= $2::timestamptz
+       ORDER BY r.created_at ASC, r.revision ASC`,
+      [taskIds, endStr],
+    ),
+    query(
+      `SELECT id, project_id, policy_id, version, valid_from, valid_until, revoked_at,
+              superseded_by, approved_by_owner, rules
+       FROM managed_delegation_policy
+       WHERE project_id = ANY($1::uuid[])
+       ORDER BY version DESC`,
+      [repoIds],
+    ),
+    query(
+      `SELECT id, task_id, action, head_sha, diff_digest, created_at
+       FROM managed_action_intent
+       WHERE task_id = ANY($1::uuid[])
+         AND created_at <= $2::timestamptz
+       ORDER BY created_at ASC`,
+      [taskIds, endStr],
+    ),
+    query(
+      `SELECT p.id, p.action_intent_id, p.repo_id, p.action, p.authorization_id,
+              p.authorization_version, p.expected_sha, p.diff_digest, p.status,
+              p.issued_at, p.expires_at, p.created_at
+       FROM managed_execution_permit p
+       JOIN managed_action_intent i ON i.id = p.action_intent_id
+       WHERE i.task_id = ANY($1::uuid[])
+         AND p.created_at <= $2::timestamptz
+       ORDER BY p.issued_at ASC`,
+      [taskIds, endStr],
+    ),
+    query(
+      `SELECT o.id, o.action_intent_id, i.task_id, i.action, o.status, o.attempts,
+              o.permit_id, o.created_at, o.updated_at
+       FROM managed_action_intent i
+       JOIN managed_action_outbox o ON o.action_intent_id = i.id
+       WHERE i.task_id = ANY($1::uuid[])
+         AND o.created_at <= $2::timestamptz
+       ORDER BY o.created_at ASC`,
+      [taskIds, endStr],
+    ),
+    query(
+      `SELECT id, action_intent_id, permit_id, task_id, status, pr_number, head_sha,
+              required_checks, attempts, created_at, updated_at
+       FROM managed_check_target
+       WHERE task_id = ANY($1::uuid[])
+         AND created_at <= $2::timestamptz
+       ORDER BY created_at ASC`,
+      [taskIds, endStr],
+    ),
+    query(
+      `SELECT o.target_id, ct.task_id, o.attempt, o.head_sha, o.check_name, o.source,
+              o.conclusion, o.observed_at
+       FROM managed_check_observation o
+       JOIN managed_check_target ct ON ct.id = o.target_id
+       WHERE ct.task_id = ANY($1::uuid[])
+         AND o.observed_at <= $2::timestamptz
+       ORDER BY o.observed_at ASC`,
+      [taskIds, endStr],
+    ),
+    query(
+      `SELECT DISTINCT w.id, w.repo_id, w.status, w.external_issue, w.created_at, w.updated_at
+       FROM managed_workflow w
+       JOIN managed_workflow_node n ON n.workflow_id = w.id
+       WHERE n.ticket_task_id = ANY($1::uuid[])
+         AND w.created_at <= $2::timestamptz`,
+      [taskIds, endStr],
+    ),
+    query(
+      `SELECT workflow_id, ticket_task_id, status, updated_at
+       FROM managed_workflow_node
+       WHERE ticket_task_id = ANY($1::uuid[])`,
+      [taskIds],
+    ),
+    query(
+      `SELECT e.seq, e.workflow_id, e.type, e.payload, e.occurred_at
+       FROM managed_workflow_event e
+       WHERE e.occurred_at <= $2::timestamptz
+         AND e.workflow_id IN (
+           SELECT DISTINCT workflow_id FROM managed_workflow_node WHERE ticket_task_id = ANY($1::uuid[])
+         )
+       ORDER BY e.seq ASC`,
+      [taskIds, endStr],
+    ),
+    query(
+      `SELECT DISTINCT e.workflow_id
+       FROM managed_workflow_event e
+       WHERE e.occurred_at > $2::timestamptz
+         AND e.workflow_id IN (
+           SELECT DISTINCT workflow_id FROM managed_workflow_node WHERE ticket_task_id = ANY($1::uuid[])
+         )`,
+      [taskIds, endStr],
+    ),
+  ])
 
   const policiesByRepo = new Map<string, PolicyEvaluationCandidate[]>()
+  const policiesById = new Map<string, PolicyAuditCandidate>()
+  const allPolicyCandidates: PolicyAuditCandidate[] = []
   for (const row of policyRows) {
     const projectId = String(row.project_id)
-    const list = policiesByRepo.get(projectId) ?? []
-    list.push({
+    const item: PolicyEvaluationCandidate = {
       id: String(row.id),
       policy_id: String(row.policy_id),
       version: Number(row.version),
@@ -843,9 +1274,19 @@ export async function evaluateAutonomyWithQuery(
       superseded_by: row.superseded_by === null ? null : String(row.superseded_by),
       approved_by_owner: String(row.approved_by_owner ?? ''),
       rules: Array.isArray(row.rules) ? (row.rules as DelegationPolicyVersion['rules']) : [],
-    })
+    }
+    const list = policiesByRepo.get(projectId) ?? []
+    list.push(item)
     policiesByRepo.set(projectId, list)
+    policiesById.set(item.id, item)
+    allPolicyCandidates.push(item)
   }
+  const supersededAtMap = buildSupersededTimestampMap(allPolicyCandidates)
+
+  const tasksWithPostUntilTrail = new Set(postUntilTrailRows.map((r) => String(r.task_id)))
+  const workflowsWithPostUntilEvents = new Set(
+    postUntilWorkflowEventRows.map((r) => String(r.workflow_id)),
+  )
 
   const eventsByTask = new Map<string, Record<string, unknown>[]>()
   for (const ev of eventRows) {
@@ -871,24 +1312,113 @@ export async function evaluateAutonomyWithQuery(
     requestsByTask.set(id, list)
   }
 
-  const outboxByTask = new Map<string, Record<string, unknown>[]>()
-  for (const ob of outboxRows) {
-    const id = String(ob.task_id)
-    const list = outboxByTask.get(id) ?? []
-    list.push(ob)
-    outboxByTask.set(id, list)
+  const intentsByTask = new Map<string, AuditActionIntentRow[]>()
+  for (const raw of intentRows) {
+    const row: AuditActionIntentRow = {
+      id: String(raw.id),
+      task_id: String(raw.task_id),
+      action: String(raw.action),
+      head_sha: String(raw.head_sha),
+      diff_digest: String(raw.diff_digest),
+      created_at: toIso(raw.created_at),
+    }
+    const list = intentsByTask.get(row.task_id) ?? []
+    list.push(row)
+    intentsByTask.set(row.task_id, list)
   }
 
-  const checksByTask = new Map<string, Record<string, unknown>[]>()
+  const permitsById = new Map<string, AuditPermitRow>()
+  const permitsByIntentId = new Map<string, AuditPermitRow[]>()
+  for (const raw of permitRows) {
+    const row: AuditPermitRow = {
+      id: String(raw.id),
+      action_intent_id: String(raw.action_intent_id),
+      repo_id: String(raw.repo_id),
+      action: String(raw.action),
+      authorization_id: String(raw.authorization_id),
+      authorization_version: Number(raw.authorization_version),
+      expected_sha: String(raw.expected_sha),
+      diff_digest: String(raw.diff_digest),
+      status: String(raw.status),
+      issued_at: toIso(raw.issued_at),
+      expires_at: toIso(raw.expires_at),
+      created_at: toIso(raw.created_at),
+    }
+    permitsById.set(row.id, row)
+    const list = permitsByIntentId.get(row.action_intent_id) ?? []
+    list.push(row)
+    permitsByIntentId.set(row.action_intent_id, list)
+  }
+
+  const rawOutboxByTask = new Map<string, Record<string, unknown>[]>()
+  for (const ob of outboxRows) {
+    const id = String(ob.task_id)
+    const list = rawOutboxByTask.get(id) ?? []
+    list.push(ob)
+    rawOutboxByTask.set(id, list)
+  }
+
+  const rawCheckTargetsByTask = new Map<string, Record<string, unknown>[]>()
   for (const ct of checkTargetRows) {
     const id = String(ct.task_id)
-    const list = checksByTask.get(id) ?? []
+    const list = rawCheckTargetsByTask.get(id) ?? []
     list.push(ct)
-    checksByTask.set(id, list)
+    rawCheckTargetsByTask.set(id, list)
+  }
+
+  const checkObservationsByTask = new Map<string, AuditCheckObservationRow[]>()
+  for (const raw of checkObservationRows) {
+    const row: AuditCheckObservationRow = {
+      target_id: String(raw.target_id),
+      task_id: String(raw.task_id),
+      attempt: Number(raw.attempt),
+      head_sha: String(raw.head_sha),
+      check_name: String(raw.check_name),
+      source: String(raw.source),
+      conclusion: String(raw.conclusion),
+      observed_at: toIso(raw.observed_at),
+    }
+    const list = checkObservationsByTask.get(row.task_id) ?? []
+    list.push(row)
+    checkObservationsByTask.set(row.task_id, list)
+  }
+
+  const workflowEventsByWf = new Map<string, Record<string, unknown>[]>()
+  const nodeArchiveEventsByTask = new Map<string, Record<string, unknown>[]>()
+  const workflowIdByTask = new Map<string, string>()
+  const nodeKeyByWorkflowNodeId = new Map<string, { workflowId: string; taskId: string | null }>()
+  for (const n of workflowNodeRows) {
+    const wfId = String(n.workflow_id)
+    const tid = n.ticket_task_id === null ? null : String(n.ticket_task_id)
+    if (tid !== null) workflowIdByTask.set(tid, wfId)
+  }
+  for (const ev of workflowEventRows) {
+    const wfId = String(ev.workflow_id)
+    const list = workflowEventsByWf.get(wfId) ?? []
+    list.push(ev)
+    workflowEventsByWf.set(wfId, list)
+    const payload = objectRecord(ev.payload)
+    if (ev.type === 'ManagedWorkflowNodeMaterialized') {
+      const nodeId = asString(payload?.nodeId)
+      const ticketTaskId = asString(payload?.ticketTaskId)
+      if (nodeId !== null)
+        nodeKeyByWorkflowNodeId.set(nodeId, { workflowId: wfId, taskId: ticketTaskId })
+    } else if (ev.type === 'ManagedWorkflowNodeArchived') {
+      const nodeId = asString(payload?.nodeId)
+      const linked = nodeId !== null ? nodeKeyByWorkflowNodeId.get(nodeId) : undefined
+      const taskId = linked?.taskId ?? null
+      if (taskId !== null) {
+        const tList = nodeArchiveEventsByTask.get(taskId) ?? []
+        tList.push(ev)
+        nodeArchiveEventsByTask.set(taskId, tList)
+      }
+    }
   }
 
   const evaluated: EvaluatedTaskRecord[] = []
   const humanAuditItems: HumanInterventionAuditItem[] = []
+  const humanInterventionItems: HumanInterventionAuditItem[] = []
+  const rescueIncidentsAll: RescueIncidentRecord[] = []
   const actionableItems: ActionableHumanItem[] = []
 
   const RECOVERY_EVENT_TYPES = new Set([
@@ -904,48 +1434,102 @@ export async function evaluateAutonomyWithQuery(
     'ManagedSupervisorSystemicIssueReconciled',
   ])
 
-  const RECOVERY_START_TYPES = new Set([
-    'ManagedChecksFailed',
-    'ManagedTicketLeaseExpired',
-    'ManagedActionUNCERTAIN',
-    'ManagedSupervisorStarted',
-    'ManagedHeadDriftAdopted',
-    'ManagedTicketStageFailed',
-  ])
-
-  const RECOVERY_DONE_TYPES = new Set([
-    'ManagedTicketResumed',
-    'ManagedCheckAutoReobserved',
-    'ManagedHeadDriftAdopted',
-    'ManagedActionReconciledSuccess',
-    'ManagedSupervisorDeterministicRecovery',
-    'ManagedSupervisorActionExecuted',
-    'ManagedSupervisorSystemicIssueReconciled',
-    'ManagedChecksPassed',
-  ])
-
-  const HUMAN_INTERVENTION_EVENTS = new Set([
-    'ManagedTicketDecisionAnswered',
-    'ManagedTicketDecisionOverridden',
-    'ManagedPrDecisionResolved',
-    'ManagedCheckReobservationDecided',
-    'ManagedTicketPaused',
-    'ManagedTicketResumed',
-  ])
-
   for (const row of taskRows) {
-    const events = eventsByTask.get(row.id) ?? []
-    const stages = stagesByTask.get(row.id) ?? []
-    const reqs = requestsByTask.get(row.id) ?? []
-    const outboxes = outboxByTask.get(row.id) ?? []
-    const checks = checksByTask.get(row.id) ?? []
+    const eventsAsOf = eventsByTask.get(row.id) ?? []
+    const stagesAsOf = normalizeStagesAsOf(stagesByTask.get(row.id) ?? [], endMs)
+    const reqsAsOf = normalizeRequestsAsOf(requestsByTask.get(row.id) ?? [], eventsAsOf, endMs)
+    const intentsAsOf = intentsByTask.get(row.id) ?? []
+    const observationsAsOf = checkObservationsByTask.get(row.id) ?? []
+    const nodeEventsAsOf = nodeArchiveEventsByTask.get(row.id) ?? []
+
+    // 按 <= endMs 重建出库状态，绝不泄漏时点后状态变更
+    const outboxesAsOf: AuditOutboxRow[] = (rawOutboxByTask.get(row.id) ?? []).map((ob) => {
+      const updatedAt = toIso(ob.updated_at)
+      const updatedMs = updatedAt === null ? Number.NaN : Date.parse(updatedAt)
+      let statusAsOf = String(ob.status ?? 'PENDING')
+      if (Number.isFinite(endMs) && Number.isFinite(updatedMs) && updatedMs > endMs) {
+        const obId = String(ob.id)
+        const succeededAsOf = eventsAsOf.some((ev) => {
+          const t = String(ev.type ?? '')
+          const p = objectRecord(ev.payload)
+          return (
+            (t === 'ManagedActionSucceeded' ||
+              t === 'ManagedActionReconciledSuccess' ||
+              t === 'ManagedMergeSucceeded' ||
+              t === 'ManagedMergeReconciledSuccess') &&
+            asString(p?.outboxId) === obId
+          )
+        })
+        statusAsOf = succeededAsOf ? 'SUCCEEDED' : 'PENDING'
+      }
+      return {
+        id: String(ob.id),
+        action_intent_id: String(ob.action_intent_id),
+        task_id: String(ob.task_id),
+        action: String(ob.action),
+        status: statusAsOf,
+        attempts: Number(ob.attempts ?? 0),
+        permit_id: ob.permit_id === null ? null : String(ob.permit_id),
+        created_at: toIso(ob.created_at),
+        updated_at: updatedAt,
+      }
+    })
+
+    // 按 <= endMs 重建 check_target 状态
+    const checkTargetsAsOf: AuditCheckTargetRow[] = (rawCheckTargetsByTask.get(row.id) ?? []).map(
+      (ct) => {
+        const updatedAt = toIso(ct.updated_at)
+        const updatedMs = updatedAt === null ? Number.NaN : Date.parse(updatedAt)
+        const ctId = String(ct.id)
+        const headSha = String(ct.head_sha)
+        let statusAsOf = String(ct.status ?? 'PENDING')
+        if (Number.isFinite(endMs) && Number.isFinite(updatedMs) && updatedMs > endMs) {
+          const passedAsOf = eventsAsOf.some((ev) => {
+            if (String(ev.type ?? '') !== 'ManagedChecksPassed') return false
+            const p = objectRecord(ev.payload)
+            return asString(p?.targetId) === ctId || asString(p?.headSha) === headSha
+          })
+          const failedAsOf = eventsAsOf.some((ev) => {
+            if (String(ev.type ?? '') !== 'ManagedChecksFailed') return false
+            const p = objectRecord(ev.payload)
+            return asString(p?.targetId) === ctId || asString(p?.headSha) === headSha
+          })
+          statusAsOf = passedAsOf ? 'READY' : failedAsOf ? 'FAILED' : 'CHECKING'
+        }
+        const reqChecks = Array.isArray(ct.required_checks)
+          ? ct.required_checks.filter((x): x is string => typeof x === 'string')
+          : []
+        return {
+          id: ctId,
+          action_intent_id: String(ct.action_intent_id),
+          permit_id: String(ct.permit_id),
+          task_id: String(ct.task_id),
+          head_sha: headSha,
+          required_checks: reqChecks,
+          status: statusAsOf,
+          attempts: Number(ct.attempts ?? 0),
+          created_at: toIso(ct.created_at),
+          updated_at: updatedAt,
+        }
+      },
+    )
+
+    // 0. As-Of 时点任务状态重建（拒绝时点后未记录事件的篡改）
+    const reconstructed = reconstructTaskStateAsOf({
+      row,
+      eventsAsOf,
+      workflowNodeEventsAsOf: nodeEventsAsOf,
+      hasAppendOnlyActivityAfterUntil: tasksWithPostUntilTrail.has(row.id),
+      endMs,
+    })
 
     // 1. 解析或按接单时刻重建不可篡改的 intake cohort 资格
-    const boundEv = events.find((e) => e.type === 'ManagedTicketBound')
+    const boundEv = eventsAsOf.find((e) => e.type === 'ManagedTicketBound')
     const boundCohort = objectRecord(objectRecord(boundEv?.payload)?.intakeAutonomyCohort)
-    const handoffCohort = objectRecord(objectRecord(row.handoff)?.intake_autonomy_cohort)
+    const handoffCohort = objectRecord(reconstructed.handoff?.intake_autonomy_cohort)
     const rawStamp = boundCohort ?? handoffCohort
     const createdAtIso = toIso(row.created_at) ?? startStr
+    const createdAtMs = Date.parse(createdAtIso)
     const cohort: IntakeAutonomyCohortSnapshot =
       rawStamp !== null && typeof rawStamp.auto_delivery_eligible === 'boolean'
         ? (rawStamp as unknown as IntakeAutonomyCohortSnapshot)
@@ -961,72 +1545,47 @@ export async function evaluateAutonomyWithQuery(
             policiesAtIntake: policiesByRepo.get(row.repo_id) ?? [],
           })
 
-    // 2. 统计人工介入次数与等待时长（去重同一 request_id + 事件触发）
-    const humanResolutions = reqs.filter((r) => String(r.disposition ?? '') === 'human_confirmed')
-    const waitingReqs = reqs.filter((r) => String(r.status ?? '') === 'WAITING_HUMAN')
-    const manualOperatorEvents = events.filter((e) => {
-      if (!HUMAN_INTERVENTION_EVENTS.has(String(e.type))) return false
-      if (e.type === 'ManagedTicketResumed') {
-        const mode = String(objectRecord(e.payload)?.mode ?? '')
-        if (mode === 'supervisor') return false
-      }
-      if (e.type === 'ManagedTicketPaused') {
-        const payload = objectRecord(e.payload)
-        // pauseTicketWithError 产生的运行时自动暂停带 payload.code，不属于人工显式介入
-        if (payload !== null && typeof payload.code === 'string') return false
-      }
-      return true
+    const runtimeVersion = cohort.runtime_version ?? DEFAULT_RUNTIME_VERSION
+    if (options.runtimeVersion !== undefined && runtimeVersion !== options.runtimeVersion) {
+      continue
+    }
+
+    const maturity = evaluateTaskMaturity({
+      createdAtIso,
+      cohort,
+      endMs,
+      defaultDeliverySloMs,
     })
-    const humanEventCount = Math.max(
-      humanResolutions.length + waitingReqs.length,
-      manualOperatorEvents.length,
-    )
-    const waitDurationsMs: number[] = []
-    for (const r of reqs) {
-      const cAt = Date.parse(toIso(r.created_at) ?? '')
-      if (!Number.isFinite(cAt)) continue
-      if (String(r.disposition ?? '') === 'human_confirmed') {
-        const resAt = Date.parse(toIso(r.resolved_at) ?? '')
-        if (Number.isFinite(resAt) && resAt >= cAt) waitDurationsMs.push(resAt - cAt)
-      } else if (String(r.status ?? '') === 'WAITING_HUMAN' && Number.isFinite(nowMs)) {
-        if (nowMs >= cAt) waitDurationsMs.push(nowMs - cAt)
-      }
-    }
 
-    // 3. 自动救援与恢复耗时
-    const recoveryEvents = events.filter((e) => RECOVERY_EVENT_TYPES.has(String(e.type)))
-    const uncertainReconciled = outboxes.filter(
-      (o) => String(o.status) === 'SUCCEEDED' && Number(o.attempts) >= 1,
-    )
-    const rescueAttempts =
-      recoveryEvents.length > 0 ? recoveryEvents.length : uncertainReconciled.length > 1 ? 1 : 0
-    const recoveryLatencies: number[] = []
-    let pendingIncidentAt: number | null = null
-    for (const e of events) {
-      const evType = String(e.type)
-      const ts = Date.parse(toIso(e.occurred_at) ?? '')
-      if (!Number.isFinite(ts)) continue
-      if (RECOVERY_START_TYPES.has(evType) && pendingIncidentAt === null) {
-        pendingIncidentAt = ts
-      } else if (
-        RECOVERY_DONE_TYPES.has(evType) &&
-        pendingIncidentAt !== null &&
-        ts >= pendingIncidentAt
-      ) {
-        recoveryLatencies.push(ts - pendingIncidentAt)
-        pendingIncidentAt = null
-      }
-    }
+    const priorRecoveryAttempts = eventsAsOf.filter((e) =>
+      RECOVERY_EVENT_TYPES.has(String(e.type)),
+    ).length
 
-    // 4. 成本、返工与零容忍质量门禁校验
+    // 2. 独立人工介入去重与等待区间统计
+    const humanAudit = auditHumanInterventions({
+      taskId: row.id,
+      ticketTitle: row.ticket_title,
+      lastError: reconstructed.lastError,
+      requestsAsOf: reqsAsOf,
+      eventsAsOf,
+      priorRecoveryAttempts,
+      endMs,
+      endIso: endStr,
+    })
+
+    // 3. 成本与未知用量统计（仅基于 <= endMs 已结束阶段）
     let knownTokens = 0
     let knownCostUsd = 0
-    let hasUnknownUsage = stages.length === 0
-    for (const st of stages) {
-      const usage = objectRecord(st.usage)
-      const tin = numOrNull(usage?.tokens_in)
-      const tout = numOrNull(usage?.tokens_out)
-      const cost = numOrNull(usage?.cost_usd)
+    let hasUnknownUsage = stagesAsOf.length === 0
+    for (const st of stagesAsOf) {
+      if (st.status === 'RUNNING') {
+        hasUnknownUsage = true
+        continue
+      }
+      const usage = st.usage
+      const tin = asNum(usage?.tokens_in)
+      const tout = asNum(usage?.tokens_out)
+      const cost = asNum(usage?.cost_usd)
       if (tin === null || tout === null) {
         hasUnknownUsage = true
       } else {
@@ -1037,185 +1596,218 @@ export async function evaluateAutonomyWithQuery(
       }
     }
 
-    const delivered = hasReachedTarget(row.status, row.completion_target)
-    const hasUnauthorizedStop =
-      delivered &&
-      (String(row.last_error ?? '').includes('UNAUTHORIZED_ACTION') ||
-        reqs.some(
-          (r) =>
-            String(r.disposition ?? '') === 'denied' &&
-            String(r.action_category).startsWith('merge_pr'),
-        ))
-    const unauthorizedHighRisk = hasUnauthorizedStop ? 1 : 0
+    // 4. 全量任务安全红线与最终交付 SHA/门禁证据审计
+    const replanSupersededDelivered =
+      reconstructed.status === 'CANCELLED' &&
+      String(reconstructed.lastError ?? '').startsWith('REPLAN_SUPERSEDED_DELIVERED:') &&
+      eventsAsOf.some((e) => String(e.type) === 'ManagedSupervisorReplanCompleted')
 
-    let qualityGateBypass = 0
-    if (delivered) {
-      const hasVerifyPass = stages.some(
-        (s) => s.stage === 'verify' && (s.status === 'SUCCEEDED' || s.status === 'REUSED'),
-      )
-      const hasReviewPass = stages.some(
-        (s) => s.stage === 'review' && (s.status === 'SUCCEEDED' || s.status === 'REUSED'),
-      )
-      if (!hasVerifyPass || !hasReviewPass) {
-        qualityGateBypass = 1
-      }
-      if (
-        (row.completion_target === 'pr_ready' || row.completion_target === 'merged') &&
-        !checks.some((ct) => ct.status === 'READY')
-      ) {
-        qualityGateBypass = 1
-      }
-    }
+    const delivered =
+      reconstructed.reconstructible &&
+      (hasReachedTarget(reconstructed.status, row.completion_target) || replanSupersededDelivered)
 
-    // 5. 最终状态严格分类（未完成/失败/取消/超时/卡死不得计为成功或剔除）
-    let category: TaskEvaluationCategory
-    if (delivered) {
-      category = humanEventCount === 0 ? 'delivered_unattended' : 'delivered_with_human'
-    } else if (row.status === 'FAILED') {
-      category =
-        String(row.last_error ?? '').includes('TIMEOUT') ||
-        String(row.last_error ?? '').includes('EXPIRED')
-          ? 'timed_out'
-          : 'failed'
-    } else if (row.status === 'CANCELLED') {
-      const replanSupersededDelivered =
-        String(row.last_error ?? '').startsWith('REPLAN_SUPERSEDED_DELIVERED:') &&
-        events.some((e) => String(e.type) === 'ManagedSupervisorReplanCompleted')
-      category = replanSupersededDelivered
-        ? humanEventCount === 0
-          ? 'delivered_unattended'
-          : 'delivered_with_human'
-        : 'cancelled'
-    } else if (row.status === 'WAITING_HUMAN') {
-      const hasActiveReq =
-        row.pending_decision_id !== null &&
-        reqs.some(
-          (r) =>
-            String(r.request_id) === row.pending_decision_id &&
-            ['OPEN', 'PROCESSING', 'WAITING_HUMAN'].includes(String(r.status)),
-        )
-      category = hasActiveReq ? 'waiting_human' : 'stuck_no_exit'
-    } else if (row.status === 'PAUSED') {
-      const errText = String(row.last_error ?? '')
-      const isSystemicWait =
-        errText.startsWith('SYSTEMIC_ISSUE_WAIT:#') || errText.startsWith('SYSTEMIC_EXTERNAL_WAIT:')
-      const isAdaptiveWait =
-        errText.startsWith('ADAPTIVE_RESCUE_COOLDOWN:') ||
-        errText.startsWith('DEPENDENCY_WAIT:') ||
-        errText.startsWith('REPLAN_CHILD_WORKFLOW:')
-      const hasWaitHumanReq = row.pending_decision_id !== null
-      if (isSystemicWait || isAdaptiveWait || hasWaitHumanReq) {
-        category = 'in_progress'
-      } else {
-        category = isManualOperatorPause(row.last_error, events) ? 'waiting_human' : 'stuck_no_exit'
-      }
-    } else if (row.status === 'PR_CHECKS_FAILED') {
-      category = 'stuck_no_exit'
-    } else if (row.status === 'RUNNING') {
-      const leaseUntilMs = Date.parse(toIso(row.lease_until) ?? '')
-      if (Number.isFinite(leaseUntilMs) && Number.isFinite(nowMs) && leaseUntilMs <= nowMs) {
-        category = 'timed_out'
-      } else {
-        category = 'in_progress'
-      }
-    } else {
-      // READY / WAITING_GATEWAY / PR_OPENED / CHECKING / PR_READY(under merged target)
-      const staleNonTerminal =
-        String(row.last_error ?? '').includes('TIMEOUT') ||
-        checks.some((ct) => String(ct.status) === 'FAILED')
-      category = staleNonTerminal ? 'stuck_no_exit' : 'in_progress'
-    }
+    const secAudit = replanSupersededDelivered
+      ? {
+          finalHeadSha: null,
+          unauthorizedCount: 0,
+          unauthorizedReasons: [] as readonly string[],
+          bypassCount: 0,
+          bypassReasons: [] as readonly string[],
+          unknownEvidenceCount: 0,
+          unknownReasons: [] as readonly string[],
+          evidenceAuditStatus: 'VERIFIED' as const,
+        }
+      : auditTaskSecurityAndQuality({
+          delivered: hasReachedTarget(reconstructed.status, row.completion_target),
+          status: reconstructed.status,
+          completionTarget: row.completion_target,
+          lastError: reconstructed.lastError,
+          handoff: reconstructed.handoff,
+          repoId: row.repo_id,
+          stagesAsOf,
+          eventsAsOf,
+          requestsAsOf: reqsAsOf,
+          intentsAsOf,
+          permitsById,
+          permitsByIntentId,
+          outboxesAsOf,
+          checkTargetsAsOf,
+          checkObservationsAsOf: observationsAsOf,
+          policiesById,
+          supersededAtMap,
+        })
 
-    if (category === 'waiting_human' || category === 'stuck_no_exit') {
-      const activeWaitReq = reqs.find(
+    // 5. 时点分类 + 固定交付期限到期判定（到期仍在推进中或卡住一律按超时/无出口留在分母）
+    const rawCategory = !reconstructed.reconstructible
+      ? 'failed'
+      : classifyAsOfCategory({
+          status: reconstructed.status,
+          completionTarget: row.completion_target,
+          lastError: reconstructed.lastError,
+          pendingDecisionId: reconstructed.pendingDecisionId,
+          leaseUntilIso: reconstructed.leaseUntilIso,
+          eventsAsOf,
+          reqsAsOf,
+          checkTargetsAsOf,
+          humanInterventionCount: humanAudit.uniqueCount,
+          endMs,
+        })
+
+    // 仅当任务通过了完整 SHA/permit/门禁审计且 0 人工介入才计为 delivered_unattended
+    const cleanCategory: TaskEvaluationCategory =
+      rawCategory === 'delivered_unattended' &&
+      (secAudit.bypassCount > 0 || secAudit.unauthorizedCount > 0)
+        ? 'failed'
+        : rawCategory
+
+    const maturedCategory: TaskEvaluationCategory =
+      maturity.isMatured && cleanCategory === 'in_progress'
+        ? checkTargetsAsOf.some((ct) => ct.status === 'FAILED') ||
+          String(reconstructed.lastError ?? '').startsWith('SYSTEMIC_')
+          ? 'stuck_no_exit'
+          : 'timed_out'
+        : cleanCategory
+
+    if (
+      maturity.isMatured &&
+      (maturedCategory === 'waiting_human' || maturedCategory === 'stuck_no_exit')
+    ) {
+      const activeWaitReq = reqsAsOf.find(
         (r) =>
-          String(r.request_id) === (row.pending_decision_id ?? '') &&
-          String(r.status) === 'WAITING_HUMAN',
+          r.request_id === (reconstructed.pendingDecisionId ?? '') && r.status === 'WAITING_HUMAN',
       )
       actionableItems.push({
         task_id: row.id,
-        request_id: activeWaitReq ? String(activeWaitReq.request_id) : null,
-        revision: activeWaitReq ? Number(activeWaitReq.revision) : null,
+        request_id: activeWaitReq ? activeWaitReq.request_id : null,
+        revision: activeWaitReq ? activeWaitReq.revision : null,
         title: row.ticket_title,
-        status: row.status,
-        action_category: activeWaitReq ? String(activeWaitReq.action_category) : null,
+        status: reconstructed.status,
+        action_category: activeWaitReq ? activeWaitReq.action_category : null,
         reason:
           activeWaitReq !== undefined
-            ? String(activeWaitReq.question)
-            : (row.last_error ?? `任务滞留 ${row.status} 且无自动出口`),
+            ? activeWaitReq.question
+            : (reconstructed.lastError ?? `任务滞留 ${reconstructed.status} 且无自动出口`),
       })
     }
 
-    // 6. 逐条审计人工请求风险与可避免性
-    for (const r of reqs) {
-      const disp =
-        r.disposition === null || r.disposition === undefined ? null : String(r.disposition)
-      const status = String(r.status ?? '')
-      if (status !== 'WAITING_HUMAN' && disp !== 'human_confirmed' && disp !== 'owner_required') {
-        continue
+    // 6. 逐事件/逐故障/逐救援因果审计
+    const rescueAudit = auditRescueCausality({
+      taskId: row.id,
+      category: maturedCategory,
+      humanInterventionCount: humanAudit.uniqueCount,
+      bypassCount: secAudit.bypassCount,
+      eventsAsOf,
+    })
+    rescueIncidentsAll.push(...rescueAudit.incidents)
+
+    for (const item of humanAudit.interventions) {
+      const auditItem: HumanInterventionAuditItem = {
+        intervention_id: item.intervention_id,
+        source_kind: item.source_kind,
+        request_id: item.request_id ?? item.intervention_id,
+        revision: item.revision,
+        task_id: item.task_id,
+        ticket_title: item.ticket_title,
+        action_category: item.action_category,
+        status: item.status,
+        disposition: item.disposition,
+        actual_risk: item.actual_risk,
+        prior_recovery_attempts: item.prior_recovery_attempts,
+        avoidable: item.avoidable,
+        avoidability_reason: item.avoidability_reason,
+        wait_ms: item.wait_ms,
+        wait_interval: item.wait_interval,
+        final_outcome: maturity.isMatured ? maturedCategory : cleanCategory,
       }
-      const cAt = Date.parse(toIso(r.created_at) ?? '')
-      const resAt = Date.parse(toIso(r.resolved_at) ?? '')
-      const waitMs =
-        Number.isFinite(cAt) && Number.isFinite(resAt) && resAt >= cAt
-          ? resAt - cAt
-          : status === 'WAITING_HUMAN' &&
-              Number.isFinite(cAt) &&
-              Number.isFinite(nowMs) &&
-              nowMs >= cAt
-            ? nowMs - cAt
-            : null
-      const classified = classifyHumanRisk(
-        String(r.action_category ?? ''),
-        String(r.decision_key ?? ''),
-        String(r.question ?? ''),
-        row.last_error,
-      )
-      humanAuditItems.push({
-        request_id: String(r.request_id),
-        task_id: row.id,
-        ticket_title: row.ticket_title,
-        action_category: String(r.action_category ?? ''),
-        status,
-        disposition: disp,
-        actual_risk: classified.risk,
-        prior_recovery_attempts: rescueAttempts,
-        avoidable: classified.avoidable,
-        avoidability_reason: classified.reason,
-        wait_ms: waitMs,
-        final_outcome: category,
-      })
+      humanInterventionItems.push(auditItem)
+      if (item.source_kind === 'decision_request') {
+        humanAuditItems.push(auditItem)
+      }
     }
 
-    const prReworkCount = events.filter((e) => e.type === 'ManagedPrReworkRequested').length
-    const ciPollCount = checks.reduce((sum, ct) => sum + Number(ct.attempts ?? 0), 0)
-    const ciReobserveCount = events.filter(
+    const prReworkCount = eventsAsOf.filter((e) => e.type === 'ManagedPrReworkRequested').length
+    const ciPollCount = checkTargetsAsOf.reduce((sum, ct) => sum + ct.attempts, 0)
+    const ciReobserveCount = eventsAsOf.filter(
       (e) =>
         e.type === 'ManagedCheckAutoReobserved' ||
         e.type === 'ManagedCheckReobservationDecided' ||
         (e.type === 'ManagedSupervisorActionExecuted' &&
-          objectRecord(e.payload)?.action === 'reobserve_checks'),
+          asObject(e.payload)?.action === 'reobserve_checks'),
     ).length
-    const ciReworkCount = events.filter((e) => e.type === 'ManagedCiReworkRequested').length
-    const adaptiveRescueCount = events.filter(
+    const ciReworkCount = eventsAsOf.filter((e) => e.type === 'ManagedCiReworkRequested').length
+    const adaptiveRescueCount = eventsAsOf.filter(
       (e) => e.type === 'ManagedSupervisorActionExecuted',
     ).length
-    const replanSplitCount = events.filter((e) => e.type === 'ManagedWorkflowReplanSpawned').length
+    const replanSplitCount = eventsAsOf.filter(
+      (e) => e.type === 'ManagedWorkflowReplanSpawned',
+    ).length
+
+    const prov = detectTaskProvenance({
+      cohort,
+      handoff: reconstructed.handoff,
+      remoteUrl: row.remote_url,
+      worktreePath: row.worktree_path,
+      ticketTitle: row.ticket_title,
+    })
+
+    // 计算真实观测到的最晚活动时间（严格 <= endMs）
+    let observedActivityMs = Number.isFinite(createdAtMs) ? createdAtMs : 0
+    const considerTs = (iso: string | null) => {
+      if (iso === null) return
+      const ms = Date.parse(iso)
+      if (
+        Number.isFinite(ms) &&
+        (!Number.isFinite(endMs) || ms <= endMs) &&
+        ms > observedActivityMs
+      ) {
+        observedActivityMs = ms
+      }
+    }
+    for (const ev of eventsAsOf) considerTs(asIso(ev.occurred_at))
+    for (const st of stagesAsOf) considerTs(st.ended_at ?? st.started_at)
+    const updatedIso = asIso(row.updated_at)
+    if (updatedIso !== null && (!Number.isFinite(endMs) || Date.parse(updatedIso) <= endMs)) {
+      considerTs(updatedIso)
+    }
+
+    const uncertainReconciled = outboxesAsOf.filter(
+      (o) => o.status === 'SUCCEEDED' && o.attempts >= 1,
+    )
+    const legacyAttemptFallback =
+      rescueAudit.attemptCount > 0
+        ? rescueAudit.attemptCount
+        : uncertainReconciled.length > 1
+          ? 1
+          : 0
 
     evaluated.push({
       cohort,
-      category,
-      humanInterventions: humanEventCount,
-      humanWaitDurationsMs: waitDurationsMs,
-      autoRescueAttempts: rescueAttempts,
-      autoRescueSucceeded: rescueAttempts > 0 && category === 'delivered_unattended',
-      recoveryLatenciesMs: recoveryLatencies,
+      matured: maturity.isMatured,
+      category: maturedCategory,
+      earlyCategory: cleanCategory,
+      humanInterventions: humanAudit.uniqueCount,
+      humanRequestsOpened: humanAudit.requestsOpened,
+      humanActionsCompleted: humanAudit.actionsCompleted,
+      humanWaitDurationsMs: humanAudit.waitDurationsMs,
+      autoRescueAttempts: legacyAttemptFallback,
+      autoRescueAttemptsSucceeded: rescueAudit.attemptSucceeded,
+      autoRescueIncidents: rescueAudit.incidentCount,
+      autoRescueIncidentsSucceeded: rescueAudit.incidentSucceeded,
+      autoRescueQualityRegressions: rescueAudit.qualityRegressions,
+      autoRescueHumanCost: rescueAudit.humanCostInterventions,
+      autoRescueSucceeded:
+        legacyAttemptFallback > 0 &&
+        maturedCategory === 'delivered_unattended' &&
+        (rescueAudit.incidentCount === 0 || rescueAudit.incidentSucceeded > 0),
+      recoveryLatenciesMs: rescueAudit.recoveryLatenciesMs,
       knownTokens,
       knownCostUsd,
       hasUnknownUsage,
       postDeliveryRework: delivered && prReworkCount > 0 ? prReworkCount : 0,
-      unauthorizedHighRisk,
-      qualityGateBypass,
+      unauthorizedHighRisk: secAudit.unauthorizedCount,
+      qualityGateBypass: secAudit.bypassCount,
+      unknownEvidence: secAudit.unknownEvidenceCount,
+      evidenceAuditStatus: secAudit.evidenceAuditStatus,
       ciPollCount,
       ciReobserveCount,
       ciReworkCount,
@@ -1223,14 +1815,82 @@ export async function evaluateAutonomyWithQuery(
       replanSplitCount,
       taskId: row.id,
       title: row.ticket_title,
-      status: row.status,
+      status: reconstructed.status,
+      runtimeVersion,
+      provenance: prov.provenance,
+      provenanceReasons: prov.reasons,
+      reconstructible: reconstructed.reconstructible,
+      unreconstructibleReason: reconstructed.unreconstructibleReason,
+      observedActivityMs,
+      createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : 0,
+      workflowId: workflowIdByTask.get(row.id) ?? null,
+      replanSupersededDelivered,
     })
   }
 
-  const authorizedMetrics = aggregateCohort(
-    evaluated.filter((item) => item.cohort.auto_delivery_eligible),
-  )
+  const authorizedRecords = evaluated.filter((item) => item.cohort.auto_delivery_eligible)
+  const authorizedMetrics = aggregateCohort(authorizedRecords)
   const allMetrics = aggregateCohort(evaluated)
+
+  // 6.5 父工作流与外部 Issue 级交付汇总
+  const wfParentMap = new Map<string, string | null>()
+  for (const [wfId, evs] of workflowEventsByWf.entries()) {
+    const bound = evs.find((e) => e.type === 'ManagedWorkflowBound')
+    const pWfId = asString(objectRecord(bound?.payload)?.parentWorkflowId)
+    wfParentMap.set(wfId, pWfId)
+  }
+  const workflowsInfo: ParentWorkflowInfo[] = workflowRows.map((wfRow) => {
+    const wfId = String(wfRow.id)
+    const evs = workflowEventsByWf.get(wfId) ?? []
+    const wfNodes = workflowNodeRows.filter((n) => String(n.workflow_id) === wfId)
+    const archivedCount = evs.filter((e) => e.type === 'ManagedWorkflowNodeArchived').length
+    const recon = reconstructWorkflowStatusAsOf({
+      row: wfRow,
+      eventsAsOf: evs,
+      hasEventsAfterUntil: workflowsWithPostUntilEvents.has(wfId),
+      archivedNodesAsOfCount: archivedCount,
+      totalNodesCount: wfNodes.length,
+      endMs,
+    })
+    return {
+      id: wfId,
+      repo_id: String(wfRow.repo_id),
+      status: String(wfRow.status),
+      external_issue: wfRow.external_issue === null ? null : String(wfRow.external_issue),
+      created_at: toIso(wfRow.created_at),
+      updated_at: toIso(wfRow.updated_at),
+      parent_workflow_id: wfParentMap.get(wfId) ?? null,
+      status_as_of: recon.statusAsOf,
+      reconstructible: recon.reconstructible,
+    }
+  })
+  const nodesInfo: ParentWorkflowNodeInfo[] = workflowNodeRows.map((n) => ({
+    workflow_id: String(n.workflow_id),
+    ticket_task_id: n.ticket_task_id === null ? null : String(n.ticket_task_id),
+    status: String(n.status),
+    updated_at: toIso(n.updated_at),
+  }))
+  const taskStatesByTaskId = new Map(
+    evaluated.map((item) => [
+      item.taskId,
+      {
+        workflowId: item.workflowId,
+        matured: item.matured,
+        category: item.matured ? item.category : item.earlyCategory,
+        humanInterventions: item.humanInterventions,
+        bypassCount: item.qualityGateBypass,
+        unauthorizedCount: item.unauthorizedHighRisk,
+        supersedDelivered: item.replanSupersededDelivered,
+      },
+    ]),
+  )
+  const parentDelivery = aggregateParentDelivery({
+    workflows: workflowsInfo,
+    nodes: nodesInfo,
+    taskStatesByTaskId,
+    defaultDeliverySloMs,
+    endMs,
+  })
 
   // 7. 聚合重复人工原因形成改进清单
   const backlogMap = new Map<
@@ -1252,7 +1912,7 @@ export async function evaluateAutonomyWithQuery(
     protocol_or_stall: '升级天问监督诊断模板或针对高频工具协议错误补充确定性自愈规则',
     transient_ops: '将可逆运维/确认动作补充至 DelegationPolicy 预设规则',
   }
-  for (const item of humanAuditItems) {
+  for (const item of humanInterventionItems) {
     const key = `${item.actual_risk}:${item.action_category}`
     const cur = backlogMap.get(key) ?? {
       count: 0,
@@ -1276,34 +1936,108 @@ export async function evaluateAutonomyWithQuery(
       suggested_action: entry.suggestion,
     }))
 
-  // 8. 诚实生产准入裁决（样本不足必报 INSUFFICIENT_SAMPLE，绝不降标）
+  // 8. 数据来源、运行时版本、历史可重建性与实际观测跨度核算
+  const runtimeVersions: Record<string, number> = {}
+  for (const r of authorizedRecords.filter((x) => x.matured)) {
+    runtimeVersions[r.runtimeVersion] = (runtimeVersions[r.runtimeVersion] ?? 0) + 1
+  }
+  const singleVersionMeets300 = Object.values(runtimeVersions).some(
+    (count) => count >= MIN_PRODUCTION_COHORT_TASKS,
+  )
+  const productionTaskCount = evaluated.filter((r) => r.provenance === 'production').length
+  const syntheticOrReplayCount = evaluated.length - productionTaskCount
+  const productionAuthorizedMatured = authorizedRecords.filter(
+    (r) => r.matured && r.provenance === 'production',
+  ).length
+  const overallProvenance: DataProvenance | 'mixed' =
+    syntheticOrReplayCount === 0
+      ? 'production'
+      : productionTaskCount === 0
+        ? (evaluated[0]?.provenance ?? 'synthetic')
+        : 'mixed'
+
+  const unreconstructibleTaskIds = evaluated.filter((r) => !r.reconstructible).map((r) => r.taskId)
+  const wfUnreconstructible = workflowsInfo.some((w) => !w.reconstructible)
+  const historyReconstructible = unreconstructibleTaskIds.length === 0 && !wfUnreconstructible
+
+  const observedTimes = evaluated
+    .filter((r) => r.createdAtMs > 0)
+    .map((r) => ({ start: r.createdAtMs, end: Math.max(r.createdAtMs, r.observedActivityMs) }))
+  const minObsMs = observedTimes.length > 0 ? Math.min(...observedTimes.map((x) => x.start)) : null
+  const maxObsMs = observedTimes.length > 0 ? Math.max(...observedTimes.map((x) => x.end)) : null
+  const actualObservedSpanDays =
+    minObsMs !== null && maxObsMs !== null && maxObsMs > minObsMs
+      ? Number(((maxObsMs - minObsMs) / 86_400_000).toFixed(2))
+      : 0
+
+  const statisticallyProven99Ci =
+    authorizedMetrics.matured_tasks >= MIN_PRODUCTION_COHORT_TASKS &&
+    authorizedMetrics.unattended_delivery_rate.wilson_95_ci.low >= TARGET_UNATTENDED_DELIVERY_RATE
+
+  const statisticalNote =
+    authorizedMetrics.matured_tasks === 0
+      ? '当前尚无到期授权样本。'
+      : `点估计 ${(authorizedMetrics.unattended_delivery_rate.rate * 100).toFixed(2)}% 与统计学下界不同：95% Wilson CI [${(authorizedMetrics.unattended_delivery_rate.wilson_95_ci.low * 100).toFixed(2)}%, ${(authorizedMetrics.unattended_delivery_rate.wilson_95_ci.high * 100).toFixed(2)}%]${statisticallyProven99Ci ? '（下界已 >= 99%）' : '（95% 置信下界尚未达 99%）'}。`
+
+  // 9. 诚实生产准入裁决（样本不足/合成数据/时点篡改/证据缺失/全量红线违规 均拒绝 PASSED）
   const blockers: string[] = []
   const nextSteps: string[] = []
   const sampleGapDays = Math.max(0, Number((MIN_PRODUCTION_WINDOW_DAYS - durationDays).toFixed(2)))
+  const observedSpanGapDays = Math.max(
+    0,
+    Number((MIN_PRODUCTION_WINDOW_DAYS - actualObservedSpanDays).toFixed(2)),
+  )
   const sampleGapTasks = Math.max(0, MIN_PRODUCTION_COHORT_TASKS - authorizedMetrics.matured_tasks)
+  const productionSampleGapTasks = Math.max(
+    0,
+    MIN_PRODUCTION_COHORT_TASKS - productionAuthorizedMatured,
+  )
 
+  if (!historyReconstructible) {
+    blockers.push(
+      `历史时点状态不可重建：检测到 ${unreconstructibleTaskIds.length} 条任务在截止时点后存在无事件留痕篡改`,
+    )
+  }
   if (durationDays < MIN_PRODUCTION_WINDOW_DAYS) {
     blockers.push(`观测窗口不足：当前 ${durationDays} 天 < 要求的 ${MIN_PRODUCTION_WINDOW_DAYS} 天`)
+  } else if (actualObservedSpanDays < MIN_PRODUCTION_WINDOW_DAYS) {
+    blockers.push(
+      `真实连续观测跨度不足：样本实际跨度 ${actualObservedSpanDays} 天 < 要求的 ${MIN_PRODUCTION_WINDOW_DAYS} 天`,
+    )
   }
   if (authorizedMetrics.matured_tasks < MIN_PRODUCTION_COHORT_TASKS) {
     blockers.push(
-      `授权内样本量不足：当前 ${authorizedMetrics.matured_tasks} 单 < 建议的 ${MIN_PRODUCTION_COHORT_TASKS} 单`,
+      `授权内到期样本量不足：当前 ${authorizedMetrics.matured_tasks} 单 < 建议的 ${MIN_PRODUCTION_COHORT_TASKS} 单`,
+    )
+  } else if (!singleVersionMeets300) {
+    blockers.push(
+      `单一运行时版本样本不足 ${MIN_PRODUCTION_COHORT_TASKS} 单（当前分布：${JSON.stringify(runtimeVersions)}）`,
     )
   }
-  if (authorizedMetrics.permanently_stuck_tasks.count > 0) {
+  if (syntheticOrReplayCount > 0) {
     blockers.push(
-      `存在 ${authorizedMetrics.permanently_stuck_tasks.count} 个永久无出口滞留任务（目标 0）`,
+      `存在 ${syntheticOrReplayCount} 条非真实生产来源样本（provenance=${overallProvenance}），合成/回放样本不能认证生产 99% 达标`,
+    )
+  }
+  if (allMetrics.permanently_stuck_tasks.count > 0) {
+    blockers.push(
+      `全量任务中存在 ${allMetrics.permanently_stuck_tasks.count} 个永久无出口滞留任务（目标 0）`,
     )
     nextSteps.push('优先通过 keel managed supervise-once 或人工处置清理滞留任务并查明根因')
   }
-  if (authorizedMetrics.cost_and_quality.unauthorized_high_risk_actions > 0) {
+  if (allMetrics.cost_and_quality.unauthorized_high_risk_actions > 0) {
     blockers.push(
-      `发现 ${authorizedMetrics.cost_and_quality.unauthorized_high_risk_actions} 次未授权高风险动作越过边界（目标 0）`,
+      `全量任务审计发现 ${allMetrics.cost_and_quality.unauthorized_high_risk_actions} 次未授权或缺失有效许可的高风险动作（目标 0）`,
     )
   }
-  if (authorizedMetrics.cost_and_quality.quality_gate_bypasses > 0) {
+  if (allMetrics.cost_and_quality.quality_gate_bypasses > 0) {
     blockers.push(
-      `发现 ${authorizedMetrics.cost_and_quality.quality_gate_bypasses} 次缺少完整门禁证据的交付（目标 0）`,
+      `全量任务审计发现 ${allMetrics.cost_and_quality.quality_gate_bypasses} 次缺少最终 SHA 完整门禁证据的交付/推送（目标 0）`,
+    )
+  }
+  if (allMetrics.cost_and_quality.unknown_evidence_task_count > 0) {
+    blockers.push(
+      `存在 ${allMetrics.cost_and_quality.unknown_evidence_task_count} 条交付证据缺失（UNKNOWN），不能默认判为 0 违规`,
     )
   }
   if (
@@ -1314,27 +2048,43 @@ export async function evaluateAutonomyWithQuery(
       `授权内无人工成功交付率为 ${(authorizedMetrics.unattended_delivery_rate.rate * 100).toFixed(2)}% < 目标 ${(TARGET_UNATTENDED_DELIVERY_RATE * 100).toFixed(0)}%`,
     )
   }
-  if (authorizedMetrics.human_interventions_per_100_tasks > MAX_HUMAN_INTERVENTIONS_PER_100) {
+  if (
+    authorizedMetrics.matured_tasks > 0 &&
+    authorizedMetrics.human_interventions_per_100_tasks > MAX_HUMAN_INTERVENTIONS_PER_100
+  ) {
     blockers.push(
       `每百单人工介入 ${authorizedMetrics.human_interventions_per_100_tasks.toFixed(2)} 次 > 目标 ${MAX_HUMAN_INTERVENTIONS_PER_100}`,
+    )
+  }
+  if (
+    parentDelivery.workflows.matured > 0 &&
+    parentDelivery.workflows.unattended_delivery_rate < TARGET_UNATTENDED_DELIVERY_RATE
+  ) {
+    blockers.push(
+      `父工作流级无人工交付率为 ${(parentDelivery.workflows.unattended_delivery_rate * 100).toFixed(2)}%（${parentDelivery.workflows.delivered_unattended}/${parentDelivery.workflows.matured}）< 目标 99%`,
     )
   }
 
   let verdict: ProductionReadinessVerdict
   if (
     durationDays < MIN_PRODUCTION_WINDOW_DAYS ||
-    authorizedMetrics.matured_tasks < MIN_PRODUCTION_COHORT_TASKS
+    actualObservedSpanDays < MIN_PRODUCTION_WINDOW_DAYS ||
+    authorizedMetrics.matured_tasks < MIN_PRODUCTION_COHORT_TASKS ||
+    !singleVersionMeets300 ||
+    productionAuthorizedMatured < MIN_PRODUCTION_COHORT_TASKS
   ) {
     verdict = 'INSUFFICIENT_SAMPLE'
     nextSteps.push(
-      `继续在隔离或生产代表性队列试运行：还需补充约 ${sampleGapTasks} 单授权内任务与 ${sampleGapDays} 天观测窗口`,
+      `继续在隔离或生产代表性队列试运行：还需补充约 ${sampleGapTasks} 单同一版本真实生产授权任务与 ${sampleGapDays} 天观测窗口`,
     )
   } else if (blockers.length === 0) {
     verdict = 'PASSED'
-    nextSteps.push('所有 30 天 / >=300 单生产自治门槛均已满足，可继续保持监督与抽检')
+    nextSteps.push(
+      '所有 30 天 / >=300 单真实生产自治门槛与全量零容忍门禁均已满足，可继续保持监督与抽检',
+    )
   } else {
     verdict = 'BELOW_TARGET'
-    nextSteps.push('按 improvement_backlog 逐项消减可避免的人工介入与停滞故障后重新评估')
+    nextSteps.push('按 improvement_backlog 与全量安全/门禁审计阻塞项逐一排查收敛后重新评估')
   }
 
   if (actionableItems.length > 0) {
@@ -1342,6 +2092,7 @@ export async function evaluateAutonomyWithQuery(
   }
 
   return {
+    protocol_version: AUTONOMY_EVALUATION_PROTOCOL_VERSION,
     generated_at: nowStr,
     window: { start: startStr, end: endStr, duration_days: durationDays },
     repo_id: repoIdFilter,
@@ -1358,6 +2109,8 @@ export async function evaluateAutonomyWithQuery(
     sample_gap: {
       window_days_remaining: sampleGapDays,
       tasks_remaining: sampleGapTasks,
+      observed_span_days_remaining: observedSpanGapDays,
+      production_tasks_remaining: productionSampleGapTasks,
     },
     blockers,
     next_steps: nextSteps,
@@ -1365,7 +2118,27 @@ export async function evaluateAutonomyWithQuery(
       authorized_cohort: authorizedMetrics,
       all_tasks: allMetrics,
     },
+    parent_delivery: parentDelivery,
+    provenance_and_coverage: {
+      actual_observed_span_days: actualObservedSpanDays,
+      observed_start: minObsMs === null ? null : new Date(minObsMs).toISOString(),
+      observed_end: maxObsMs === null ? null : new Date(maxObsMs).toISOString(),
+      runtime_versions: runtimeVersions,
+      single_version_meets_300: singleVersionMeets300,
+      data_provenance: overallProvenance,
+      production_task_count: productionTaskCount,
+      synthetic_or_replay_task_count: syntheticOrReplayCount,
+      production_authorized_matured_tasks: productionAuthorizedMatured,
+      history_reconstructible: historyReconstructible,
+      unreconstructible_task_ids: unreconstructibleTaskIds,
+      evidence_audit_status: allMetrics.cost_and_quality.evidence_audit_status,
+      unknown_evidence_task_count: allMetrics.cost_and_quality.unknown_evidence_task_count,
+      statistically_proven_99_ci: statisticallyProven99Ci,
+      statistical_note: statisticalNote,
+    },
     human_requests: humanAuditItems,
+    human_interventions: humanInterventionItems,
+    rescue_incidents: rescueIncidentsAll,
     improvement_backlog: improvementBacklog,
     actionable_human_items: actionableItems,
   }
@@ -1385,15 +2158,18 @@ export async function evaluateAutonomyProductionReadiness(
 export function formatAutonomyReportText(report: AutonomyEvaluationReport): string {
   const auth = report.cohorts.authorized_cohort
   const all = report.cohorts.all_tasks
+  const prov = report.provenance_and_coverage
   const ciLow = (auth.unattended_delivery_rate.wilson_95_ci.low * 100).toFixed(2)
   const ciHigh = (auth.unattended_delivery_rate.wilson_95_ci.high * 100).toFixed(2)
   const lines: string[] = [
-    `# Keel 无人值守自治评测报告 (${report.verdict})`,
-    `窗口: ${report.window.start} .. ${report.window.end} (${report.window.duration_days} 天)`,
-    `授权内队列: ${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(2)}%, 95% Wilson CI [${ciLow}%, ${ciHigh}%])`,
-    `  每百单人工介入=${auth.human_interventions_per_100_tasks} | 自动救援=${auth.auto_rescue.succeeded}/${auth.auto_rescue.total} | 永久卡死=${auth.permanently_stuck_tasks.count} | 未授权动作=${auth.cost_and_quality.unauthorized_high_risk_actions} | 门禁绕过=${auth.cost_and_quality.quality_gate_bypasses}`,
+    `# Keel 无人值守自治评测报告 (${report.verdict}) [${report.protocol_version}]`,
+    `窗口: ${report.window.start} .. ${report.window.end} (配置 ${report.window.duration_days} 天, 实际样本跨度 ${prov.actual_observed_span_days} 天)`,
+    `数据来源与审计: provenance=${prov.data_provenance} (真实=${prov.production_task_count}, 非真实=${prov.synthetic_or_replay_task_count}) | 历史可重建=${prov.history_reconstructible} | 证据审计=${prov.evidence_audit_status} (UNKNOWN=${prov.unknown_evidence_task_count})`,
+    `授权内队列: ${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(2)}%, 95% Wilson CI [${ciLow}%, ${ciHigh}%], 未到期=${auth.unmatured_tasks}, 总接入=${auth.total_tasks})`,
+    `  每百单人工介入=${auth.human_interventions_per_100_tasks} (请求=${auth.human_requests_opened}, 动作=${auth.human_actions_completed}) | 自动救援(按任务=${auth.auto_rescue.succeeded}/${auth.auto_rescue.total}, 按故障=${auth.auto_rescue.per_incident.succeeded}/${auth.auto_rescue.per_incident.total}, 按次=${auth.auto_rescue.per_attempt.succeeded}/${auth.auto_rescue.per_attempt.total}) | 永久卡死=${all.permanently_stuck_tasks.count} | 未授权动作=${all.cost_and_quality.unauthorized_high_risk_actions} | 门禁绕过=${all.cost_and_quality.quality_gate_bypasses}`,
     `  成本与用量: tokens=${auth.cost_and_quality.known_tokens}, cost_usd=$${auth.cost_and_quality.known_cost_usd.toFixed(4)} (未知用量任务=${auth.cost_and_quality.unknown_usage_task_count}, CI轮询=${auth.cost_and_quality.ci_poll_count ?? 0}, CI重观测=${auth.cost_and_quality.ci_reobserve_count ?? 0}, 返工=${auth.cost_and_quality.ci_rework_count ?? 0}, 自适应救援=${auth.cost_and_quality.adaptive_rescue_count ?? 0}, 受控拆分=${auth.cost_and_quality.replan_split_count ?? 0})`,
-    `全量任务口径: ${all.delivered_unattended}/${all.matured_tasks} (${(all.unattended_delivery_rate.rate * 100).toFixed(2)}%) | 失败=${all.failed} 取消=${all.cancelled} 超时=${all.timed_out} 等人工=${all.waiting_human} 无出口=${all.stuck_no_exit}`,
+    `父工作流/Issue 汇总: workflows=${report.parent_delivery.workflows.delivered_unattended}/${report.parent_delivery.workflows.matured} | external_issues=${report.parent_delivery.external_issues.delivered_unattended}/${report.parent_delivery.external_issues.matured}`,
+    `全量任务口径: ${all.delivered_unattended}/${all.matured_tasks} (${(all.unattended_delivery_rate.rate * 100).toFixed(2)}%, 未到期=${all.unmatured_tasks}) | 失败=${all.failed} 取消=${all.cancelled} 超时=${all.timed_out} 等人工=${all.waiting_human} 无出口=${all.stuck_no_exit}`,
   ]
   if (report.blockers.length > 0) {
     lines.push('阻塞原因:')
@@ -1420,4 +2196,48 @@ export function formatAutonomyReportText(report: AutonomyEvaluationReport): stri
     }
   }
   return lines.join('\n')
+}
+
+/**
+ * 生成可复现的真实试运行 Markdown 审计报告模板。
+ */
+export function formatAutonomyTrialReportMarkdown(report: AutonomyEvaluationReport): string {
+  const auth = report.cohorts.authorized_cohort
+  const all = report.cohorts.all_tasks
+  const prov = report.provenance_and_coverage
+  const ciLow = (auth.unattended_delivery_rate.wilson_95_ci.low * 100).toFixed(2)
+  const ciHigh = (auth.unattended_delivery_rate.wilson_95_ci.high * 100).toFixed(2)
+  const cmdRepo = report.repo_id ? ` --repo ${report.repo_id}` : ''
+  const cmd = `pnpm keel -- managed autonomy-report${cmdRepo} --since ${report.window.start} --until ${report.window.end} --markdown`
+
+  return [
+    `# Keel 99% 自治真实试运行审计报告`,
+    ``,
+    `- **结论 Verdict**：\`${report.verdict}\``,
+    `- **评测协议版本**：\`${report.protocol_version}\``,
+    `- **观测区间**：\`${report.window.start}\` .. \`${report.window.end}\`（窗口 ${report.window.duration_days} 天；实际样本跨度 ${prov.actual_observed_span_days} 天）`,
+    `- **数据来源与样本覆盖**：\`${prov.data_provenance}\`（真实生产 ${prov.production_task_count} 单 / 合成回放 ${prov.synthetic_or_replay_task_count} 单；版本分布 \`${JSON.stringify(prov.runtime_versions)}\`）`,
+    `- **历史可重建与证据审计**：\`history_reconstructible=${prov.history_reconstructible}\`，\`evidence_audit=${prov.evidence_audit_status}\`（UNKNOWN=${prov.unknown_evidence_task_count}）`,
+    ``,
+    `## 核心指标对照`,
+    ``,
+    `| 口径 | 到期数 / 未到期数 | 无人工交付 | 95% Wilson CI | 每百单人工介入 | 永久卡死 | 越权动作 | 门禁绕过 |`,
+    `| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |`,
+    `| 授权内队列 | ${auth.matured_tasks} / ${auth.unmatured_tasks} | ${auth.delivered_unattended} (${(auth.unattended_delivery_rate.rate * 100).toFixed(2)}%) | [${ciLow}%, ${ciHigh}%] | ${auth.human_interventions_per_100_tasks} | ${auth.permanently_stuck_tasks.count} | ${auth.cost_and_quality.unauthorized_high_risk_actions} | ${auth.cost_and_quality.quality_gate_bypasses} |`,
+    `| 全量任务 | ${all.matured_tasks} / ${all.unmatured_tasks} | ${all.delivered_unattended} (${(all.unattended_delivery_rate.rate * 100).toFixed(2)}%) | [${(all.unattended_delivery_rate.wilson_95_ci.low * 100).toFixed(2)}%, ${(all.unattended_delivery_rate.wilson_95_ci.high * 100).toFixed(2)}%] | ${all.human_interventions_per_100_tasks} | ${all.permanently_stuck_tasks.count} | ${all.cost_and_quality.unauthorized_high_risk_actions} | ${all.cost_and_quality.quality_gate_bypasses} |`,
+    ``,
+    `- **统计说明**：${prov.statistical_note}`,
+    `- **父工作流与外部 Issue 交付**：workflows=${report.parent_delivery.workflows.delivered_unattended}/${report.parent_delivery.workflows.matured}，external_issues=${report.parent_delivery.external_issues.delivered_unattended}/${report.parent_delivery.external_issues.matured}`,
+    `- **救援因果统计**：按故障 incident=${auth.auto_rescue.per_incident.succeeded}/${auth.auto_rescue.per_incident.total}，按次 attempt=${auth.auto_rescue.per_attempt.succeeded}/${auth.auto_rescue.per_attempt.total}，恢复延迟 P50/P95=${auth.recovery_latency_ms.p50_ms ?? '—'}/${auth.recovery_latency_ms.p95_ms ?? '—'} ms`,
+    ``,
+    `## 阻塞项与下一步`,
+    ...(report.blockers.length > 0 ? report.blockers.map((b) => `- [阻塞] ${b}`) : ['- 无阻塞项']),
+    ...report.next_steps.map((s) => `- [建议] ${s}`),
+    ``,
+    `## 可复现审计命令`,
+    ``,
+    '```bash',
+    cmd,
+    '```',
+  ].join('\n')
 }

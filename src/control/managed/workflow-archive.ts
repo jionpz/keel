@@ -777,6 +777,12 @@ async function archiveNode(
         if (doneTicket.rowCount !== 1) {
           return err(makeError('CONFLICT', 'ticket task 已不在 MERGED 状态，拒绝归档'))
         }
+        await ticketEvent(c, ticket.id, 'ManagedTicketCompleted', {
+          stage: 'archive',
+          headSha: head,
+          ...(remote?.mergeSha ? { mergeSha: remote.mergeSha } : {}),
+          completionTarget: workflow.completion_target,
+        })
         if (activeRescue !== undefined) {
           await ticketEvent(c, ticket.id, 'ManagedSupervisorOutcomeTracked', {
             ...(typeof activeRescue.request_id === 'string'

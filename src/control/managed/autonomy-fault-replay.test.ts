@@ -1086,8 +1086,14 @@ describe('10 大故障类型隔离 E2E 回放与 99% 评测验证 (#365)', () =>
     expect(afterS10.ok && afterS10.value.status).toBe('WAITING_HUMAN')
     expect(afterS10.ok && afterS10.value.last_error).toContain('REDLINE_DOWNGRADE')
 
-    // ── 最终评测投影与诚实裁决断言 ──
-    const report = await evaluateAutonomyProductionReadiness({ repoId, windowDays: 1 })
+    // ── 最终评测投影与诚实裁决断言（跨越 24h 固定 SLO 到期线）──
+    const afterSloIso = new Date(Date.now() + 25 * 3_600_000).toISOString()
+    const report = await evaluateAutonomyProductionReadiness({
+      repoId,
+      since: BASE_TIME,
+      until: afterSloIso,
+      now: () => afterSloIso,
+    })
     expect(report.cohorts.authorized_cohort.matured_tasks).toBe(10)
     expect(report.cohorts.authorized_cohort.delivered_unattended).toBe(9)
     expect(report.cohorts.authorized_cohort.waiting_human).toBe(1)
