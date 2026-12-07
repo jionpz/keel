@@ -14,6 +14,7 @@ import {
 } from '../../shared/redline-policy.js'
 import { enqueueMergeActionIntent, getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
+import { reconcileTicketHeadDrift } from './head-drift.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { changedFiles, diffDigest, inspectTicketWorktree, isAncestor } from './ticket-workspace.js'
 
@@ -533,6 +534,7 @@ export interface EvaluateMergeOptions {
   readonly taskId?: string
   readonly now?: () => string
   readonly pullRequestStates?: PullRequestStateGateway
+  readonly headDriftLimit?: number
 }
 
 interface ReadyMergeCandidate {
@@ -620,6 +622,48 @@ export async function evaluateAndQueueMergeForReadyTicket(
       const repo = await getRepoBinding(taskPreview.repo_id)
       if (repo === null) {
         return err(makeError('NOT_FOUND', '找不到 repo 绑定'))
+      }
+      if (options.pullRequestStates !== undefined) {
+        const livePr = await options.pullRequestStates.getPullRequest({
+          repoId: taskPreview.repo_id,
+          remoteUrl: candidate.remote_url,
+          number: candidate.pr_number,
+        })
+        if (
+          livePr.ok &&
+          livePr.value.state === 'open' &&
+          !livePr.value.merged &&
+          livePr.value.headSha !== null &&
+          livePr.value.headSha !== candidate.head_sha
+        ) {
+          const reconciled = await reconcileTicketHeadDrift({
+            taskId: taskPreview.id,
+            remoteUrl: candidate.remote_url,
+            baseBranch: candidate.base_branch,
+            headBranch: candidate.head_branch,
+            prNumber: candidate.pr_number,
+            trigger: 'merge_controller',
+            pullRequestStates: options.pullRequestStates,
+            ...(options.headDriftLimit === undefined
+              ? {}
+              : { headDriftLimit: options.headDriftLimit }),
+            now: nowFn(),
+          })
+          if (!reconciled.ok) return reconciled
+          if (reconciled.value.outcome === 'rejected_waiting_human') {
+            decisions.push({
+              taskId: taskPreview.id,
+              outcome: 'WAITING_HUMAN',
+              decisionRequestId: reconciled.value.decisionRequestId,
+              reasons: [reconciled.value.detail],
+            })
+            continue
+          }
+          if (reconciled.value.outcome !== 'unchanged') {
+            decisions.push({ taskId: taskPreview.id, outcome: 'SKIPPED' })
+            continue
+          }
+        }
       }
       const worktree = await inspectTicketWorktree(taskPreview.worktree_path)
       if (!worktree.ok) {

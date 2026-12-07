@@ -17,6 +17,7 @@ import {
 import { getRepoBinding } from './action-store.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import { recheckTicketDecisionAuthority } from './decision-store.js'
+import { reconcileLocalStageHeadDrift } from './head-drift.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
 import {
   buildTicketContext,
@@ -139,6 +140,8 @@ export async function tickManagedTicket(
   const recovered = await recoverFailedPrChecks({
     ...(taskId === undefined ? {} : { taskId }),
     ...(worker.ciReworkLimit === undefined ? {} : { ciReworkLimit: worker.ciReworkLimit }),
+    ...(worker.pullRequests === undefined ? {} : { pullRequestStates: worker.pullRequests }),
+    ...(worker.headDriftLimit === undefined ? {} : { headDriftLimit: worker.headDriftLimit }),
   })
   if (!recovered.ok || recovered.value !== null) return recovered
 
@@ -241,12 +244,34 @@ async function runClaimedManagedTicket(
   if (timeoutRecovery !== null && !timeoutRecovery.ok)
     return pauseTicketWithError(claim, timeoutRecovery.error.kind, timeoutRecovery.error.detail)
   const recovery = decided.value ?? (timeoutRecovery?.ok ? timeoutRecovery.value : null)
-  if (recovery === null && commitPolicyRework === null && worktree.value.head !== expectedInput)
+  if (recovery === null && commitPolicyRework === null && worktree.value.head !== expectedInput) {
+    if (worktree.value.clean && (stage === 'review' || stage === 'land')) {
+      const reconciled = await reconcileLocalStageHeadDrift({
+        task: claim.task,
+        repoBinding,
+        workflowNode,
+        stages: previous,
+        expectedHeadSha: expectedInput,
+        actualHeadSha: worktree.value.head,
+        ...(worker.pullRequests === undefined ? {} : { pullRequestStates: worker.pullRequests }),
+        ...(worker.headDriftLimit === undefined ? {} : { headDriftLimit: worker.headDriftLimit }),
+      })
+      if (!reconciled.ok) {
+        return pauseTicketWithError(claim, reconciled.error.kind, reconciled.error.detail)
+      }
+      if (reconciled.value.outcome === 'adopted_reverify') {
+        return ok({ taskId: claim.task.id, status: 'READY', stage })
+      }
+      if (reconciled.value.outcome === 'rejected_waiting_human') {
+        return ok({ taskId: claim.task.id, status: 'WAITING_HUMAN', stage })
+      }
+    }
     return pauseTicketWithError(
       claim,
       'WORKTREE_DRIFT',
       `worktree HEAD ${worktree.value.head} 与绑定输入 ${expectedInput} 不一致`,
     )
+  }
   if (!worktree.value.clean && recovery === null)
     return pauseTicketWithError(claim, 'WORKSPACE_ERROR', STAGE_PREFLIGHT_CLEAN_DETAIL)
   const inputCommit = recovery?.inputCommit ?? expectedInput

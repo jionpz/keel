@@ -291,6 +291,22 @@ export async function resetTaskForMergeBranchSync(
         : null
     const prevCount = typeof prevSync?.count === 'number' ? prevSync.count : 0
     const nextCount = prevCount + 1
+    let executeCommitSha =
+      typeof prevSync?.execute_commit_sha === 'string' &&
+      /^[a-f0-9]{40}$/.test(prevSync.execute_commit_sha)
+        ? prevSync.execute_commit_sha
+        : null
+    if (executeCommitSha === null) {
+      const execRow = (
+        await c.query<{ output_commit: string | null }>(
+          `SELECT output_commit FROM managed_ticket_stage
+           WHERE task_id=$1 AND stage='execute' AND status IN ('SUCCEEDED','REUSED')
+           ORDER BY attempt DESC LIMIT 1`,
+          [claim.intent.task_id],
+        )
+      ).rows[0]
+      executeCommitSha = execRow?.output_commit ?? claim.intent.head_sha
+    }
 
     const workflowNode = (
       await c.query<{ id: string; workflow_id: string }>(
@@ -342,6 +358,12 @@ export async function resetTaskForMergeBranchSync(
     }
 
     if (sync.status === 'synced') {
+      assertManagedTicketStatusTransition(
+        taskRow.status as ManagedTicketStatus,
+        'READY',
+        taskRow.status === 'MERGING' ? 'BranchSyncOrDriftReverify' : undefined,
+        { allowSameNonTerminal: true },
+      )
       await c.query(
         `UPDATE managed_ticket_task
          SET status='READY',
@@ -358,6 +380,7 @@ export async function resetTaskForMergeBranchSync(
             merge_sync: {
               count: nextCount,
               base_sha: sync.baseSha,
+              execute_commit_sha: executeCommitSha,
               synced_head_sha: sync.headSha,
               previous_head_sha: claim.intent.head_sha,
               conflict: false,
@@ -375,6 +398,12 @@ export async function resetTaskForMergeBranchSync(
         syncedHeadSha: sync.headSha,
       })
     } else {
+      assertManagedTicketStatusTransition(
+        taskRow.status as ManagedTicketStatus,
+        'READY',
+        taskRow.status === 'MERGING' ? 'BranchSyncOrDriftReverify' : undefined,
+        { allowSameNonTerminal: true },
+      )
       const conflictPatch = buildReworkHandoffPatch(
         {
           kind: 'merge_sync_conflict',
@@ -392,6 +421,7 @@ export async function resetTaskForMergeBranchSync(
           merge_sync: {
             count: nextCount,
             base_sha: sync.baseSha,
+            execute_commit_sha: executeCommitSha,
             previous_head_sha: claim.intent.head_sha,
             conflict: true,
             synced_at: now,
@@ -410,7 +440,6 @@ export async function resetTaskForMergeBranchSync(
         `UPDATE managed_ticket_task
          SET status='READY',
              current_stage='execute',
-             rework_count=rework_count+1,
              handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
              lease_token=NULL,
              lease_until=NULL,

@@ -43,7 +43,27 @@ export interface PullRequestFile {
   readonly previousFilename: string | null
 }
 
+/** 远端提交来源审计信息，用于分支头变更时核对提交作者与仓库权限。 */
+export interface PullRequestCommitProvenance {
+  readonly sha: string
+  readonly authorLogin: string | null
+  readonly committerLogin: string | null
+  readonly authorName: string | null
+  readonly authorEmail: string | null
+  readonly authorAssociation?: string | null
+  readonly permission?: 'admin' | 'maintain' | 'write' | 'triage' | 'read' | 'none' | null
+  readonly verified?: boolean
+  readonly parentShas: readonly string[]
+}
+
+export interface PullRequestCommitInput {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly sha: string
+}
+
 export interface PullRequestStateGateway {
   getPullRequest(input: PullRequestStateInput): Promise<Result<PullRequestState>>
   listPullRequestFiles?(input: PullRequestStateInput): Promise<Result<readonly PullRequestFile[]>>
+  inspectCommit?(input: PullRequestCommitInput): Promise<Result<PullRequestCommitProvenance>>
 }

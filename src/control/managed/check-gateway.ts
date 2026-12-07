@@ -19,6 +19,7 @@ import {
   finalizeCheckFailed,
   finalizeCheckReady,
   type ManagedCheckClaim,
+  type ManagedCheckFailure,
   type ManagedCheckObservationDraft,
   type ManagedCheckTargetRecord,
 } from './check-store.js'
@@ -388,12 +389,34 @@ function evidenceDigest(
   })
 }
 
+function extractDriftedHeadSha(
+  targetHeadSha: string,
+  snapshot: Result<RequiredCheckSnapshot>,
+  observationError: KeelError,
+): string | null {
+  if (snapshot.ok) {
+    return snapshot.value.headSha !== targetHeadSha ? snapshot.value.headSha : null
+  }
+  if (observationError.kind !== 'CONFLICT') return null
+  const match = /head SHA ([a-f0-9]{40}) 与目标 SHA ([a-f0-9]{40}) 不一致/.exec(
+    observationError.detail,
+  )
+  if (match === null) return null
+  return match[1] ?? null
+}
+
 async function failClaim(
   claim: ManagedCheckClaim,
   error: string,
   observations: readonly ManagedCheckObservationDraft[],
   now: string,
+  options: {
+    readonly failureKind?: ManagedCheckFailure
+    readonly observedHeadSha?: string | null
+  } = {},
 ): Promise<Result<ManagedCheckGatewayResult>> {
+  const failureKind =
+    options.failureKind ?? (error.startsWith('CHECK_TIMEOUT:') ? 'CHECK_TIMEOUT' : 'BLOCKED')
   const handoff = {
     completion_target: claim.task.completion_target,
     check_gate: {
@@ -406,6 +429,7 @@ async function failClaim(
       pr_number: claim.target.pr_number,
       pr_url: claim.target.pr_url,
       head_sha: claim.target.head_sha,
+      ...(options.observedHeadSha ? { observed_head_sha: options.observedHeadSha } : {}),
       required_checks: [...claim.target.required_checks],
       observed_at: observations[0]?.observedAt ?? null,
       checks: observations.map((observation) => ({
@@ -418,14 +442,7 @@ async function failClaim(
       error,
     },
   }
-  const failed = await finalizeCheckFailed(
-    claim,
-    observations,
-    error,
-    handoff,
-    now,
-    error.startsWith('CHECK_TIMEOUT:') ? 'CHECK_TIMEOUT' : 'BLOCKED',
-  )
+  const failed = await finalizeCheckFailed(claim, observations, error, handoff, now, failureKind)
   if (!failed.ok) return failed
   return ok(result(claim, 'FAILED', { error }))
 }
@@ -470,7 +487,14 @@ export async function runCheckGatewayOnce(
     ? snapshotMismatch(claim.target, snapshot.value)
     : snapshot.error
   if (observationError !== null) {
+    const driftedHeadSha = extractDriftedHeadSha(claim.target.head_sha, snapshot, observationError)
     const detail = `${observationError.kind}: ${observationError.detail}`
+    if (driftedHeadSha !== null && claim.target.attempts >= 2) {
+      return failClaim(claim, detail, [], checkedAt, {
+        failureKind: 'PR_HEAD_DRIFT',
+        observedHeadSha: driftedHeadSha,
+      })
+    }
     return isTransientCiObservation(observationError)
       ? deferObservation(detail)
       : failClaim(claim, detail, [], checkedAt)

@@ -333,7 +333,13 @@ function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
                 AND t.status IN ('READY','WAITING_HUMAN','WAITING_GATEWAY','PR_OPENED','CHECKING','PR_READY')
                 AND EXISTS (
               SELECT 1 FROM managed_ticket_event e WHERE e.task_id=t.id
-                AND e.type IN ('ManagedCiReworkRequested', 'ManagedCiReworkEscalated')
+                AND e.type IN (
+                  'ManagedCiReworkRequested',
+                  'ManagedCiReworkEscalated',
+                  'ManagedHeadDriftAdopted',
+                  'ManagedHeadDriftRejected',
+                  'ManagedBranchSyncReverifyRequested'
+                )
             ))
           )
       ))

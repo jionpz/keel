@@ -44,6 +44,7 @@ import {
 } from './action-store.js'
 import { readTaskAvailableEvidence, readTaskBudgetUsage } from './budget-evidence.js'
 import { listDelegationPoliciesInTx } from './decision-store.js'
+import { reconcileTicketHeadDrift } from './head-drift.js'
 import {
   downgradeMergeClaimOnRedline,
   evaluateTaskGovernanceForHead,
@@ -95,6 +96,26 @@ function checkDeadline(now: string, deps: ManagedActionGatewayDeps): string {
   if (!Number.isSafeInteger(timeout) || timeout <= 0)
     throw makeError('SCHEMA_VIOLATION', 'checkTimeoutMs 必须是正整数')
   return new Date(Date.parse(now) + timeout).toISOString()
+}
+
+async function pauseGatewayTaskFallback(
+  taskId: string,
+  detail: string,
+  now: string,
+): Promise<void> {
+  await asRole('keel_control', async (c) => {
+    const row = (
+      await c.query<{ status: string }>(
+        'SELECT status FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+        [taskId],
+      )
+    ).rows[0]
+    if (row === undefined || (row.status !== 'WAITING_GATEWAY' && row.status !== 'MERGING')) return
+    await c.query(
+      `UPDATE managed_ticket_task SET status='PAUSED', last_error=$2, updated_at=$1 WHERE id=$3`,
+      [now, `ACTION_FAILED: ${detail}`, taskId],
+    )
+  })
 }
 
 function result(
@@ -712,8 +733,24 @@ async function executeMergeClaim(
     }
     if (pr.value.headSha !== claim.intent.head_sha) {
       const detail = `PR #${prNumber} head SHA ${pr.value.headSha ?? '未知'} 与 intent ${claim.intent.head_sha} 不一致`
-      const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now)
+      const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now, {
+        pauseTask: false,
+      })
       if (!settled.ok) return settled
+      const reconciled = await reconcileTicketHeadDrift({
+        taskId: claim.intent.task_id,
+        remoteUrl: claim.intent.remote_url,
+        baseBranch: claim.intent.base_branch,
+        headBranch: claim.intent.head_branch,
+        prNumber,
+        trigger: 'merge_pr',
+        pullRequestStates: stateGw,
+        now,
+      })
+      if (!reconciled.ok) return reconciled
+      if (reconciled.value.outcome === 'unchanged') {
+        await pauseGatewayTaskFallback(claim.intent.task_id, detail, now)
+      }
       return ok(result(claim, settled.value.status, { error: detail }))
     }
     if (pr.value.mergeableState === 'behind') {
@@ -831,6 +868,27 @@ async function executeClaim(
   })
   if (!push.ok) {
     const status = definiteFailure(push.error.kind) ? 'FAILED' : 'UNCERTAIN'
+    if (status === 'FAILED' && push.error.kind === 'CONFLICT') {
+      const settled = await settleActionFailure(claim, permit, 'FAILED', push.error.detail, now, {
+        pauseTask: false,
+      })
+      if (!settled.ok) return settled
+      const stateGw = stateGatewayFor(deps)
+      const reconciled = await reconcileTicketHeadDrift({
+        taskId: claim.intent.task_id,
+        remoteUrl: claim.intent.remote_url,
+        baseBranch: claim.intent.base_branch,
+        headBranch: claim.intent.head_branch,
+        trigger: 'push_and_pr',
+        ...(stateGw === undefined ? {} : { pullRequestStates: stateGw }),
+        now,
+      })
+      if (!reconciled.ok) return reconciled
+      if (reconciled.value.outcome === 'unchanged') {
+        await pauseGatewayTaskFallback(claim.intent.task_id, push.error.detail, now)
+      }
+      return ok(result(claim, settled.value.status, { error: push.error.detail }))
+    }
     const settled = await settleActionFailure(claim, permit, status, push.error.detail, now)
     if (!settled.ok) return settled
     return ok(result(claim, settled.value.status, { error: push.error.detail }))
@@ -944,6 +1002,37 @@ async function reconcileMergeClaim(
     if (!retried.ok) return retried
     return ok(result(claim, retried.value.status))
   }
+  if (
+    pr.value.state === 'open' &&
+    !pr.value.merged &&
+    pr.value.headSha !== null &&
+    pr.value.headSha !== claim.intent.head_sha
+  ) {
+    const detail = `远端 PR #${prNumber} head SHA ${pr.value.headSha} 与 merge_pr intent ${claim.intent.head_sha} 不一致`
+    const failed = await markReconciledFailure(claim, detail, now)
+    if (!failed.ok) return failed
+    const reconciled = await reconcileTicketHeadDrift({
+      taskId: claim.intent.task_id,
+      remoteUrl: claim.intent.remote_url,
+      baseBranch: claim.intent.base_branch,
+      headBranch: claim.intent.head_branch,
+      prNumber,
+      trigger: 'merge_pr',
+      pullRequestStates: stateGw,
+      now,
+    })
+    if (!reconciled.ok) return reconciled
+    if (reconciled.value.outcome === 'unchanged') {
+      await pauseGatewayTaskFallback(claim.intent.task_id, detail, now)
+    }
+    return ok(
+      result(
+        claim,
+        failed.value.status,
+        failed.value.last_error === null ? {} : { error: failed.value.last_error },
+      ),
+    )
+  }
   const failed = await markReconciledFailure(
     claim,
     `远端 PR #${prNumber} 状态为 ${pr.value.state}（merged=${String(pr.value.merged)}, headSha=${pr.value.headSha ?? '未知'}），不能自动重排`,
@@ -1001,12 +1090,23 @@ async function reconcileClaim(
     return ok(result(claim, retried.value.status))
   }
   if (inspect.value.headSha !== claim.intent.head_sha) {
-    const failed = await markReconciledFailure(
-      claim,
-      `远端分支指向 ${inspect.value.headSha ?? '未知 SHA'}，不是 intent SHA`,
-      now,
-    )
+    const detail = `远端分支指向 ${inspect.value.headSha ?? '未知 SHA'}，不是 intent SHA`
+    const failed = await markReconciledFailure(claim, detail, now)
     if (!failed.ok) return failed
+    const stateGw = stateGatewayFor(deps)
+    const reconciled = await reconcileTicketHeadDrift({
+      taskId: claim.intent.task_id,
+      remoteUrl: claim.intent.remote_url,
+      baseBranch: claim.intent.base_branch,
+      headBranch: claim.intent.head_branch,
+      trigger: 'push_and_pr',
+      ...(stateGw === undefined ? {} : { pullRequestStates: stateGw }),
+      now,
+    })
+    if (!reconciled.ok) return reconciled
+    if (reconciled.value.outcome === 'unchanged') {
+      await pauseGatewayTaskFallback(claim.intent.task_id, detail, now)
+    }
     return ok(
       result(
         claim,

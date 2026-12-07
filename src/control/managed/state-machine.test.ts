@@ -65,6 +65,13 @@ describe('managed 状态机纯转移表', () => {
       to: 'MERGING',
     })
     expect(assertTicketTransition('MERGED', 'DONE', 'ArchiveMerged')).toBe('MT-032')
+    expect(assertTicketTransition('WAITING_GATEWAY', 'READY', 'HeadDriftReverify')).toBe('MT-054')
+    expect(assertTicketTransition('WAITING_GATEWAY', 'WAITING_HUMAN', 'HeadDriftNeedsHuman')).toBe(
+      'MT-055',
+    )
+    expect(assertTicketTransition('PR_READY', 'READY', 'HeadDriftReverify')).toBe('MT-056')
+    expect(assertTicketTransition('MERGING', 'READY', 'BranchSyncOrDriftReverify')).toBe('MT-057')
+    expect(assertTicketTransition('PAUSED', 'WAITING_HUMAN', 'HeadDriftNeedsHuman')).toBe('MT-058')
     expect(() => assertTicketTransition('CANCELLED', 'READY')).toThrow(/非法 ticket 状态转移/)
   })
 })

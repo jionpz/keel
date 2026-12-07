@@ -116,10 +116,20 @@ export function expectedInputCommit(
     /^[a-f0-9]{40}$/.test(mergeSync.synced_head_sha)
       ? mergeSync.synced_head_sha
       : null
+  const executeAnchor =
+    typeof mergeSync?.execute_commit_sha === 'string' &&
+    /^[a-f0-9]{40}$/.test(mergeSync.execute_commit_sha)
+      ? mergeSync.execute_commit_sha
+      : null
+  const prevHead =
+    typeof mergeSync?.previous_head_sha === 'string' &&
+    /^[a-f0-9]{40}$/.test(mergeSync.previous_head_sha)
+      ? mergeSync.previous_head_sha
+      : null
   if (
     mergeSync?.conflict !== true &&
     syncedHead !== null &&
-    mergeSync?.previous_head_sha === lastOutput
+    (prevHead === lastOutput || executeAnchor === lastOutput)
   ) {
     return syncedHead
   }

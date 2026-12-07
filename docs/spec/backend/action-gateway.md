@@ -147,7 +147,10 @@ push 或 PR 结果不确定时：
 
 `action-gateway` 认领 `merge_pr` 后，先再次核验任务状态（`MERGING` / `WAITING_GATEWAY`）、工作树、持久 `review`/`check` 证据及实时仓库红线与加审配置（包括远端 PR `previous_filename`；若中途开启加审、收紧路径、提高遍数或红线收紧则直接阻塞 outbox 并降级为 `PR_READY + WAITING_HUMAN`），再按 `authorizeAction` 签发 `ExecutionPermit`（`managed_execution_permit_available()` 允许 `merge_pr` 在 `MERGING` 状态通行），之后：
 
-1. 先经 `PullRequestStateGateway.getPullRequest` 只读核验远端 PR：若已合并且含 40 位 `mergeSha` 则幂等结算 `MERGED`（必要时最佳努力清理源分支）；若已关闭未合并或 `headSha` 漂移则结算 `FAILED`；
+1. 先经 `PullRequestStateGateway.getPullRequest` 只读核验远端 PR：若已合并且含 40 位 `mergeSha` 则幂等结算 `MERGED`（必要时最佳努力清理源分支）；若已关闭未合并则结算 `FAILED`；若 PR 仍开放且 `headSha` 漂移，则不永久暂停，而是触发 `reconcileTicketHeadDrift` 做来源、范围、受保护路径与授权复核：
+   - 校验通过时将变更同步到本地 worktree，撤销旧 `VALID` `ExecutionPermit` 并阻塞旧待发动作，失效 `verify`/`review`/`land`（含外部实质代码提交时追加不可变 `execute` 记录并失效旧 `execute`）后退回 `READY / verify` 重跑全量门禁，并复用同一 PR 继续交付；
+   - 使用独立于 `rework_count` / `ci_rework` 的头漂移预算（上限 `3` 次）与 `0s` / `15s` / `60s` 退避，不误扣普通返工次数；
+   - 未知作者、越界路径、非纯基线合并（evil merge）、非快进强推、授权/策略失效或超限时 fail-closed 保留本地工作树 `HEAD` 不变、撤销有效许可并升 `WAITING_HUMAN`；
 2. 若 `mergeableState === 'behind'` 或 `PUT .../merge` 返回 `out-of-date`/`behind` 冲突，调用 `syncTicketBranchWithBase` 在隔离本地 worktree 安全执行 `fetch + merge --no-edit --no-ff FETCH_HEAD`（绝不从网关直接向远端强推）：
    - 无冲突同步出新提交：标记旧 `merge_pr` 为 `FAILED`，退回 `READY / verify` 并记录 `handoff.merge_sync` 重跑 `verify → review → land → push_and_pr → checks`（上限 2 次，超限转 `PAUSED`）；
    - 存在合并冲突：`git merge --abort` 保留现场，退回 `READY / execute` 并附带 `handoff.merge_sync_conflict` 交由执行器解决冲突；

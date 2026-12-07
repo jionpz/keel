@@ -15,6 +15,7 @@ export type ManagedCheckFailure =
   | 'BLOCKED'
   | 'PR_CONFLICT'
   | 'CHECK_NOT_TRIGGERED'
+  | 'PR_HEAD_DRIFT'
 
 export interface ManagedCheckTargetRecord {
   readonly id: string

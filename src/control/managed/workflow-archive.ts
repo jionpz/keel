@@ -22,6 +22,7 @@ import {
   observeBoundPullRequest,
 } from './check-reconcile.js'
 import { listCheckEvidence, listCheckEvidenceInTx } from './check-store.js'
+import { reconcileTicketHeadDrift } from './head-drift.js'
 import { buildTicketPackageForNode } from './route-protocol.js'
 import { createManagedTicketTaskFromPackage } from './ticket-context.js'
 import { stageGateDigest } from './ticket-protocol.js'
@@ -352,7 +353,13 @@ export async function syncNodeFromTicket(
         (
           await c.query(
             `SELECT seq FROM managed_ticket_event WHERE task_id=$1
-               AND type IN ('ManagedCiReworkRequested', 'ManagedCiReworkEscalated')
+               AND type IN (
+                 'ManagedCiReworkRequested',
+                 'ManagedCiReworkEscalated',
+                 'ManagedHeadDriftAdopted',
+                 'ManagedHeadDriftRejected',
+                 'ManagedBranchSyncReverifyRequested'
+               )
              LIMIT 1`,
             [ticket.id],
           )
@@ -438,7 +445,30 @@ async function archiveNode(
       const observed = await observeBoundPullRequest(bound.target, pullRequests, {
         allowMergedHeadMismatch: workflow.completion_target === 'pr_ready',
       })
-      if (!observed.ok) return observed
+      if (!observed.ok) {
+        if (
+          workflow.completion_target === 'pr_ready' &&
+          observed.error.kind === 'STALE_EVIDENCE' &&
+          observed.error.detail.includes('head SHA')
+        ) {
+          const reconciled = await reconcileTicketHeadDrift({
+            taskId: bound.target.task_id,
+            remoteUrl: bound.target.remote_url,
+            baseBranch: bound.target.base_branch,
+            headBranch: bound.target.head_branch,
+            prNumber: bound.target.pr_number,
+            trigger: 'archive_pr_ready',
+            pullRequestStates: pullRequests,
+            skipWorkflowLock: true,
+          })
+          if (!reconciled.ok) return reconciled
+          if (reconciled.value.outcome !== 'unchanged') {
+            await syncNodeFromTicket(claim, node.id)
+            return ok(false)
+          }
+        }
+        return observed
+      }
       if (observed.value.disposition === 'CLOSED_UNMERGED')
         return err(
           makeError(
@@ -519,20 +549,27 @@ async function archiveNode(
           : null
       let syncedExecuteCommit: string | null = null
       let syncedExecuteDiff: string | null = null
+      const executeCommitRef =
+        typeof mergeSync?.execute_commit_sha === 'string' &&
+        /^[a-f0-9]{40}$/.test(mergeSync.execute_commit_sha)
+          ? mergeSync.execute_commit_sha
+          : typeof mergeSync?.previous_head_sha === 'string' &&
+              /^[a-f0-9]{40}$/.test(mergeSync.previous_head_sha)
+            ? mergeSync.previous_head_sha
+            : null
       if (
         mergeSync?.conflict !== true &&
         mergeSync?.synced_head_sha === head &&
-        typeof mergeSync.previous_head_sha === 'string' &&
-        /^[a-f0-9]{40}$/.test(mergeSync.previous_head_sha) &&
-        (await isAncestor(ticket.worktree_path, mergeSync.previous_head_sha, head))
+        executeCommitRef !== null &&
+        (await isAncestor(ticket.worktree_path, executeCommitRef, head))
       ) {
         const prevDiff = await diffDigest(
           ticket.worktree_path,
           ticket.baseline_commit,
-          mergeSync.previous_head_sha,
+          executeCommitRef,
         )
         if (prevDiff.ok) {
-          syncedExecuteCommit = mergeSync.previous_head_sha
+          syncedExecuteCommit = executeCommitRef
           syncedExecuteDiff = prevDiff.value
         }
       }
