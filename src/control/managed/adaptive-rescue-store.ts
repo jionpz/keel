@@ -1,0 +1,1191 @@
+/**
+ * 自适应救援账本、有效进展取证、历史经验统计与受控重规划/等待对账持久化（#377，Control Plane）。
+ *
+ * 严格约束（C2）：
+ *   - 仅 Control Plane (`keel_control`) 读写任务台账、事件与子工作流，Execution Plane 零写权限；
+ *   - 不直接让天问修改状态机或数据库，所有重规划、并发隔离、依赖等待与冷却恢复均通过 Control 核验；
+ *   - 继承成本/token/救援次数写死在 `ManagedWorkflowBound` 与子任务 `handoff.replan_budget_inheritance`，
+ *     重启与拆分后均无法洗白或绕过预算上限。
+ */
+
+import { randomUUID } from 'node:crypto'
+import type { PoolClient } from 'pg'
+import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import type { ManagedTicketTask } from '../../contracts/managed.js'
+import { asRole } from '../../fact/db.js'
+import type {
+  DelegationPolicyVersion,
+  JstackRoutePackage,
+  JstackRoutePlan,
+} from '../../generated/managed.js'
+import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import {
+  effectiveProtectedPaths,
+  HIGH_AUTONOMY_SENSITIVE_CODE_PATHS,
+} from '../../shared/redline-policy.js'
+import { blockPendingActionsInTx } from './action-control.js'
+import { getRepoBinding } from './action-store.js'
+import {
+  ADAPTIVE_COOLDOWN_ERROR_PREFIX,
+  type AdaptiveFaultClass,
+  type AdaptiveRescueAction,
+  type AdaptiveRescueHistoryEntry,
+  type AdaptiveRescuePolicyConfig,
+  DEFAULT_ADAPTIVE_RESCUE_POLICY,
+  DEPENDENCY_WAIT_ERROR_PREFIX,
+  type IndependentBudgetLedger,
+  normalizeErrorSignature,
+  type OwnerHardBudgetCaps,
+  type ProgressEvidenceSnapshot,
+  REPLAN_CHILD_ERROR_PREFIX,
+  REPLAN_DELIVERED_ERROR_PREFIX,
+  REPLAN_FAILED_ERROR_PREFIX,
+  type ReplanSpecInput,
+  type VerifiedRecoveryExperienceStat,
+  validateControlledReplanSpec,
+} from './adaptive-rescue-policy.js'
+import { readTaskBudgetUsage } from './budget-evidence.js'
+import { buildTicketPackageForNode, routePlanDigest, validateRoutePlan } from './route-protocol.js'
+import { findParallelActiveScopeConflictsInTx, workflowNodeForTicketInTx } from './ticket-scope.js'
+import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from './ticket-store.js'
+import {
+  assertManagedWorkflowStatusTransition,
+  isolateWorkflowNodeOnNonBusinessExitInTx,
+  lockWorkflowForTaskResumeInTx,
+  syncManagedWorkflowStatusInTx,
+  syncWorkflowOnTaskResumeInTx,
+  workflowEvent,
+} from './workflow-store.js'
+
+const VALID_ADAPTIVE_ACTIONS = new Set<AdaptiveRescueAction>([
+  'reobserve_checks',
+  'reverify',
+  'rework',
+  'adopt_commit',
+  'reset_worktree',
+  'expand_scope',
+  'switch_diagnostic_profile',
+  'targeted_investigate',
+  'cooldown_reschedule',
+  'coordinate_dependency',
+  'revise_plan_split',
+  'isolate_cancel',
+  'terminate_failed',
+  'escalate_human',
+])
+
+export interface ReplanBudgetInheritance {
+  readonly root_task_id: string
+  readonly root_workflow_id: string | null
+  readonly inherited_cost_usd: number
+  readonly inherited_tokens: number
+  readonly inherited_rescues: number
+  readonly strategy_fingerprint: string
+}
+
+function toIsoOrNull(val: unknown): string | null {
+  if (val === null || val === undefined) return null
+  if (val instanceof Date) return val.toISOString()
+  if (typeof val === 'string' && val.trim() !== '') return val
+  return null
+}
+
+function numOrNull(val: unknown): number | null {
+  return typeof val === 'number' && Number.isFinite(val) ? val : null
+}
+
+function normalizedErrCode(lastError: string | null): string {
+  if (lastError === null || lastError.trim() === '') return 'UNKNOWN'
+  const head = lastError.split(/[:\n\s]/, 1)[0]?.trim() ?? 'UNKNOWN'
+  return head.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'UNKNOWN'
+}
+
+export function readReplanBudgetInheritance(handoff: unknown): ReplanBudgetInheritance | null {
+  const root = objectRecord(handoff)
+  const raw = objectRecord(root?.replan_budget_inheritance)
+  if (raw === null || typeof raw.root_task_id !== 'string') return null
+  return {
+    root_task_id: raw.root_task_id,
+    root_workflow_id: typeof raw.root_workflow_id === 'string' ? raw.root_workflow_id : null,
+    inherited_cost_usd: Math.max(0, numOrNull(raw.inherited_cost_usd) ?? 0),
+    inherited_tokens: Math.max(0, numOrNull(raw.inherited_tokens) ?? 0),
+    inherited_rescues: Math.max(0, numOrNull(raw.inherited_rescues) ?? 0),
+    strategy_fingerprint:
+      typeof raw.strategy_fingerprint === 'string' ? raw.strategy_fingerprint : '',
+  }
+}
+
+export function filterActiveSupervisorPolicies(
+  allPolicies: readonly DelegationPolicyVersion[],
+  nowIso: string,
+): readonly DelegationPolicyVersion[] {
+  const nowMs = Date.parse(nowIso) || Date.now()
+  return allPolicies.filter((policy) => {
+    if (
+      policy.approved_by_owner.trim() === '' ||
+      policy.revoked_at !== undefined ||
+      policy.superseded_by !== undefined
+    ) {
+      return false
+    }
+    const validFrom = Date.parse(policy.valid_from)
+    if (!Number.isFinite(validFrom) || validFrom > nowMs) return false
+    if (policy.valid_until === undefined) return true
+    const validUntil = Date.parse(policy.valid_until)
+    return Number.isFinite(validUntil) && nowMs < validUntil
+  })
+}
+
+export function deriveOwnerHardBudgetCaps(input: {
+  readonly allPolicies: readonly DelegationPolicyVersion[]
+  readonly now: string
+  readonly taskMaxAttempts: number
+  readonly config?: AdaptiveRescuePolicyConfig
+}): OwnerHardBudgetCaps {
+  const cfg = input.config ?? DEFAULT_ADAPTIVE_RESCUE_POLICY
+  const activePolicies = filterActiveSupervisorPolicies(input.allPolicies, input.now)
+  const matchingRules = activePolicies
+    .flatMap((p) => p.rules)
+    .filter(
+      (r) =>
+        r.mode === 'delegated' &&
+        (r.actions.includes('supervisor_recovery') || r.actions.includes('*')),
+    )
+
+  if (matchingRules.length === 0) {
+    return {
+      maxCostUsd: null,
+      maxTokens: null,
+      maxAttempts: input.taskMaxAttempts,
+      maxDurationMs: cfg.defaultMaxDurationMs,
+      maxConcurrentRescuesPerRepo: cfg.defaultMaxConcurrentRescuesPerRepo,
+      absoluteMaxRescuesPerTask: cfg.absoluteMaxRescuesPerTask,
+      maxTotalRecoveryActions: cfg.defaultMaxTotalRecoveryActions,
+      policyAvailable: false,
+      policyRevokedOrMissingReason: input.allPolicies.some((p) => p.revoked_at !== undefined)
+        ? '监督委托策略已被所有者撤销，停止自动续跑并交由人工处理'
+        : '缺少有效 supervisor_recovery 委托策略，停止自动续跑并交由人工处理',
+    }
+  }
+
+  const supRules = matchingRules.filter((r) => r.actions.includes('supervisor_recovery'))
+  const sourceRules = supRules.length > 0 ? supRules : matchingRules
+
+  let minCost: number | null = null
+  let minTokens: number | null = null
+  let maxRuleAttempts: number | null = null
+  for (const r of sourceRules) {
+    if (r.budget_limits.max_cost_usd !== undefined) {
+      minCost =
+        minCost === null
+          ? r.budget_limits.max_cost_usd
+          : Math.min(minCost, r.budget_limits.max_cost_usd)
+    }
+    if (r.budget_limits.max_tokens !== undefined) {
+      minTokens =
+        minTokens === null
+          ? r.budget_limits.max_tokens
+          : Math.min(minTokens, r.budget_limits.max_tokens)
+    }
+    if (r.budget_limits.max_attempts !== undefined) {
+      maxRuleAttempts =
+        maxRuleAttempts === null
+          ? r.budget_limits.max_attempts
+          : Math.max(maxRuleAttempts, r.budget_limits.max_attempts)
+    }
+  }
+
+  return {
+    maxCostUsd: minCost,
+    maxTokens: minTokens,
+    maxAttempts: maxRuleAttempts ?? input.taskMaxAttempts,
+    maxDurationMs: cfg.defaultMaxDurationMs,
+    maxConcurrentRescuesPerRepo: cfg.defaultMaxConcurrentRescuesPerRepo,
+    absoluteMaxRescuesPerTask: cfg.absoluteMaxRescuesPerTask,
+    maxTotalRecoveryActions: cfg.defaultMaxTotalRecoveryActions,
+    policyAvailable: true,
+  }
+}
+
+/**
+ * 读取任务当前真实、防伪造的进展证据快照（阶段门禁、verify 命令通过集、review findings、required checks 与错误签名）。
+ */
+export async function computeRichProgressSnapshotInTx(
+  c: PoolClient,
+  task: ManagedTicketTask,
+): Promise<ProgressEvidenceSnapshot> {
+  const stageRows = (
+    await c.query<{
+      stage: string
+      status: string
+      output_commit: string | null
+      result: unknown
+    }>(
+      `SELECT stage, status, output_commit, result
+       FROM managed_ticket_stage
+       WHERE task_id=$1
+       ORDER BY started_at DESC, attempt DESC`,
+      [task.id],
+    )
+  ).rows
+
+  const latestOutputCommit =
+    stageRows.find((r) => typeof r.output_commit === 'string' && r.output_commit.length > 0)
+      ?.output_commit ?? null
+  const stageRunCount = stageRows.length
+
+  const verifiedGates = Array.from(
+    new Set(
+      stageRows
+        .filter(
+          (r) =>
+            (r.status === 'SUCCEEDED' || r.status === 'REUSED') &&
+            (latestOutputCommit === null || r.output_commit === latestOutputCommit),
+        )
+        .map((r) => r.stage),
+    ),
+  )
+
+  const latestVerify = stageRows.find((r) => r.stage === 'verify')
+  const passedVerify: string[] = []
+  const failedVerify: string[] = []
+  const verifyResult = objectRecord(latestVerify?.result)
+  const verifyChecks = Array.isArray(verifyResult?.checks) ? verifyResult.checks : []
+  for (const item of verifyChecks) {
+    const rec = objectRecord(item)
+    const cmd = typeof rec?.command === 'string' ? rec.command.trim() : ''
+    if (!cmd) continue
+    if (rec?.passed === true) passedVerify.push(cmd)
+    else failedVerify.push(cmd)
+  }
+
+  const latestReview = stageRows.find((r) => r.stage === 'review')
+  let openFindingsCount: number | null = null
+  const reviewObj = objectRecord(objectRecord(latestReview?.result)?.review)
+  if (Array.isArray(reviewObj?.findings)) {
+    openFindingsCount = reviewObj.findings.filter((entry) => {
+      const f = objectRecord(entry)
+      return f !== null && f.disposition !== 'dismissed' && f.disposition !== 'fixed'
+    }).length
+  }
+
+  const checkTarget = (
+    await c.query<{
+      id: string
+      attempts: number | null
+      head_sha: string
+    }>(
+      `SELECT id, attempts, head_sha
+       FROM managed_check_target
+       WHERE task_id=$1
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+      [task.id],
+    )
+  ).rows[0]
+  const checkAttempts = checkTarget?.attempts ?? 0
+
+  const passingChecks: string[] = []
+  const failingChecks: string[] = []
+  if (checkTarget !== undefined) {
+    const obsRows = (
+      await c.query<{ check_name: string; conclusion: string }>(
+        `SELECT DISTINCT ON (check_name) check_name, conclusion
+         FROM managed_check_observation
+         WHERE target_id=$1 AND head_sha=$2
+         ORDER BY check_name, attempt DESC, observed_at DESC`,
+        [checkTarget.id, checkTarget.head_sha],
+      )
+    ).rows
+    for (const obs of obsRows) {
+      if (obs.conclusion === 'success') passingChecks.push(obs.check_name)
+      else failingChecks.push(obs.check_name)
+    }
+  }
+
+  const acceptanceProgressCount =
+    verifiedGates.length + (failedVerify.length === 0 && passedVerify.length > 0 ? 1 : 0)
+  const errorCode = normalizedErrCode(task.last_error)
+  const errorSignature = normalizeErrorSignature(task.last_error)
+
+  const progressFingerprint = sha256CanonicalJson({
+    stage: task.current_stage,
+    verified_stage_gates: verifiedGates,
+    passed_verify_commands: passedVerify.sort(),
+    failed_verify_commands: failedVerify.sort(),
+    open_review_findings_count: openFindingsCount,
+    passing_required_checks: passingChecks.sort(),
+    failing_required_checks: failingChecks.sort(),
+    error_signature: errorSignature,
+  })
+
+  return {
+    progress_fingerprint: progressFingerprint,
+    stage: task.current_stage,
+    status: task.status,
+    output_commit: latestOutputCommit,
+    stage_run_count: stageRunCount,
+    check_attempts: checkAttempts,
+    passed_verify_commands: passedVerify,
+    failed_verify_commands: failedVerify,
+    open_review_findings_count: openFindingsCount,
+    passing_required_checks: passingChecks,
+    failing_required_checks: failingChecks,
+    verified_stage_gates: verifiedGates,
+    acceptance_progress_count: acceptanceProgressCount,
+    error_code: errorCode,
+    error_signature: errorSignature,
+  }
+}
+
+/**
+ * 读取任务独立分类账本（CI 重观测、head_drift、代码返工与监督救援互不混扣）与所有者硬预算上限。
+ */
+export async function readIndependentBudgetLedgerInTx(
+  c: PoolClient,
+  task: ManagedTicketTask & { readonly pr_rework_count?: number },
+  allPolicies: readonly DelegationPolicyVersion[],
+  rescueHistoryCount: number,
+  now: string,
+  config?: AdaptiveRescuePolicyConfig,
+): Promise<{
+  readonly ledger: IndependentBudgetLedger
+  readonly ownerHardCaps: OwnerHardBudgetCaps
+}> {
+  const usage = await readTaskBudgetUsage(c, task.id)
+  const countsRow = (
+    await c.query<{
+      ci_reobserve_count: number
+      head_drift_count: number
+      ci_rework_count: number
+      supervisor_action_count: number
+      repo_concurrent_rescues: number
+    }>(
+      `SELECT
+         (SELECT count(*)::int FROM managed_ticket_event
+          WHERE task_id=$1 AND (type IN ('ManagedCheckAutoReobserved','ManagedCheckReobservationDecided')
+            OR (type='ManagedSupervisorActionExecuted' AND payload->>'action'='reobserve_checks'))) AS ci_reobserve_count,
+         (SELECT count(*)::int FROM managed_ticket_event
+          WHERE task_id=$1 AND type='ManagedHeadDriftAdopted') AS head_drift_count,
+         (SELECT count(*)::int FROM managed_ticket_event
+          WHERE task_id=$1 AND type='ManagedCiReworkRequested') AS ci_rework_count,
+         (SELECT count(*)::int FROM managed_ticket_event
+          WHERE task_id=$1 AND type='ManagedSupervisorActionExecuted') AS supervisor_action_count,
+         (SELECT count(*)::int FROM managed_ticket_task t2
+          JOIN managed_decision_request r ON r.id=t2.pending_decision_id AND r.revision=t2.pending_decision_revision
+          WHERE t2.repo_id=$2 AND t2.id<>$1 AND r.action_category='supervisor_recovery' AND r.status='PROCESSING'
+            AND t2.lease_until IS NOT NULL AND t2.lease_until > $3::timestamptz) AS repo_concurrent_rescues`,
+      [task.id, task.repo_id, now],
+    )
+  ).rows[0]
+
+  const inheritance = readReplanBudgetInheritance(task.handoff)
+  const createdMs = Date.parse(toIsoOrNull(task.created_at) ?? now) || Date.now()
+  const nowMs = Date.parse(now) || Date.now()
+
+  const ledger: IndependentBudgetLedger = {
+    attempts: usage.attempts,
+    max_attempts: Number(task.max_attempts),
+    tokens: usage.tokens,
+    cost_usd: usage.cost_usd,
+    elapsed_ms: Math.max(0, nowMs - createdMs),
+    ci_reobserve_count: Number(countsRow?.ci_reobserve_count ?? 0),
+    head_drift_count: Number(countsRow?.head_drift_count ?? 0),
+    code_rework_count: Number(countsRow?.ci_rework_count ?? 0) + Number(task.pr_rework_count ?? 0),
+    supervisory_rescue_count: Math.max(
+      rescueHistoryCount,
+      Number(countsRow?.supervisor_action_count ?? 0),
+    ),
+    inherited_cost_usd: inheritance?.inherited_cost_usd ?? 0,
+    inherited_tokens: inheritance?.inherited_tokens ?? 0,
+    inherited_rescues: inheritance?.inherited_rescues ?? 0,
+    repo_concurrent_rescues: Number(countsRow?.repo_concurrent_rescues ?? 0),
+  }
+
+  const ownerHardCaps = deriveOwnerHardBudgetCaps({
+    allPolicies,
+    now,
+    taskMaxAttempts: Number(task.max_attempts),
+    ...(config === undefined ? {} : { config }),
+  })
+  return { ledger, ownerHardCaps }
+}
+
+/**
+ * 复用同仓经过真实 Control 门禁验证的监督恢复历史经验统计（只读统计，不复制任何模型自由文本）。
+ */
+export async function loadVerifiedRecoveryExperienceInTx(
+  c: PoolClient,
+  repoId: string,
+  faultFingerprint: string,
+  errorCode: string,
+): Promise<readonly VerifiedRecoveryExperienceStat[]> {
+  const rows = (
+    await c.query<{ payload: unknown }>(
+      `SELECT e.payload
+       FROM managed_ticket_event e
+       JOIN managed_ticket_task t ON t.id = e.task_id
+       WHERE t.repo_id=$1
+         AND e.type='ManagedSupervisorOutcomeTracked'
+         AND (e.payload->>'faultFingerprint' = $2 OR e.payload->>'errorCode' = $3)
+       ORDER BY e.occurred_at DESC
+       LIMIT 200`,
+      [repoId, faultFingerprint, errorCode],
+    )
+  ).rows
+
+  const byAction = new Map<
+    AdaptiveRescueAction,
+    { succ: number; fail: number; costSum: number; costCount: number }
+  >()
+  for (const row of rows) {
+    const p = objectRecord(row.payload)
+    const rawAction = typeof p?.action === 'string' ? p.action : ''
+    if (!VALID_ADAPTIVE_ACTIONS.has(rawAction as AdaptiveRescueAction)) continue
+    const action = rawAction as AdaptiveRescueAction
+    const bucket = byAction.get(action) ?? { succ: 0, fail: 0, costSum: 0, costCount: 0 }
+    if (p?.effective === true) bucket.succ += 1
+    else if (p?.effective === false) bucket.fail += 1
+    const costDelta = numOrNull(p?.costUsdDelta)
+    if (costDelta !== null) {
+      bucket.costSum += costDelta
+      bucket.costCount += 1
+    }
+    byAction.set(action, bucket)
+  }
+
+  const stats: VerifiedRecoveryExperienceStat[] = []
+  for (const [action, b] of byAction.entries()) {
+    const total = b.succ + b.fail
+    if (total === 0) continue
+    stats.push({
+      action,
+      fault_key: faultFingerprint,
+      verified_success_count: b.succ,
+      failure_count: b.fail,
+      verified_success_rate: Number((b.succ / total).toFixed(4)),
+      avg_cost_usd_delta: b.costCount > 0 ? Number((b.costSum / b.costCount).toFixed(6)) : null,
+    })
+  }
+  return stats.sort((a, b) => b.verified_success_rate - a.verified_success_rate)
+}
+
+/** 检查 dependency_wait 是否形成任务间等待环。 */
+export async function detectCircularDependencyWaitInTx(
+  c: PoolClient,
+  waitingTaskId: string,
+  targetTaskId: string,
+): Promise<boolean> {
+  if (waitingTaskId === targetTaskId) return true
+  const visited = new Set<string>([waitingTaskId])
+  let cursor: string | null = targetTaskId
+  for (let depth = 0; depth < 16 && cursor !== null; depth++) {
+    if (visited.has(cursor)) return true
+    visited.add(cursor)
+    const row = (
+      await c.query<{ handoff: unknown }>('SELECT handoff FROM managed_ticket_task WHERE id=$1', [
+        cursor,
+      ])
+    ).rows[0]
+    if (row === undefined) return false
+    const depWait = objectRecord(
+      objectRecord(objectRecord(row.handoff)?.supervision)?.dependency_wait,
+    )
+    cursor = typeof depWait?.target_task_id === 'string' ? depWait.target_task_id : null
+  }
+  return false
+}
+
+function chooseRouteSizeForCount(
+  routePackage: JstackRoutePackage,
+  count: number,
+): JstackRoutePlan['route_size'] | null {
+  const orderedSizes: readonly JstackRoutePlan['route_size'][] = ['XS', 'S', 'M', 'L', 'XL']
+  for (const size of orderedSizes) {
+    const rule = routePackage.route_rules.find((r) => r.size === size)
+    if (rule !== undefined && count >= rule.min_tickets && count <= rule.max_tickets) {
+      return size
+    }
+  }
+  return null
+}
+
+export interface SpawnControlledReplanResult {
+  readonly childWorkflowId: string
+  readonly parentWorkflowId: string
+  readonly nodeKeys: readonly string[]
+  readonly alreadyExisted: boolean
+  readonly budgetInheritance: ReplanBudgetInheritance
+}
+
+/**
+ * Control Plane 严格验证并在同一事务内物化受控重规划 / 拆分子工作流：
+ *   - 幂等性校验：同一 `(task_id, strategy_fingerprint)` 重试不重复建单或重复执行；
+ *   - 复用 `validateControlledReplanSpec` + `validateRoutePlan` + `findParallelActiveScopeConflictsInTx`；
+ *   - 保留父任务全部 acceptance、父 workflow scope、protected/sensitive 隔离，并将已消耗预算写入 `replanBudgetInheritance`。
+ */
+export async function spawnControlledReplanWorkflowInTx(
+  c: PoolClient,
+  input: {
+    readonly task: ManagedTicketTask
+    readonly spec: ReplanSpecInput
+    readonly faultClass: AdaptiveFaultClass
+    readonly faultFingerprint: string
+    readonly strategyFingerprint: string
+    readonly ledger: IndependentBudgetLedger
+    readonly now: string
+  },
+): Promise<Result<SpawnControlledReplanResult>> {
+  const supObj = objectRecord(objectRecord(input.task.handoff)?.supervision)
+  const existingReplan = objectRecord(supObj?.replan_followup)
+  if (
+    existingReplan !== null &&
+    typeof existingReplan.child_workflow_id === 'string' &&
+    existingReplan.strategy_fingerprint === input.strategyFingerprint
+  ) {
+    return ok({
+      childWorkflowId: existingReplan.child_workflow_id,
+      parentWorkflowId:
+        typeof existingReplan.parent_workflow_id === 'string'
+          ? existingReplan.parent_workflow_id
+          : '',
+      nodeKeys: Array.isArray(existingReplan.node_keys)
+        ? existingReplan.node_keys.filter((v): v is string => typeof v === 'string')
+        : [],
+      alreadyExisted: true,
+      budgetInheritance: {
+        root_task_id: input.task.id,
+        root_workflow_id:
+          typeof existingReplan.parent_workflow_id === 'string'
+            ? existingReplan.parent_workflow_id
+            : null,
+        inherited_cost_usd: input.ledger.cost_usd ?? 0,
+        inherited_tokens: input.ledger.tokens ?? 0,
+        inherited_rescues: input.ledger.supervisory_rescue_count,
+        strategy_fingerprint: input.strategyFingerprint,
+      },
+    })
+  }
+
+  const node = await workflowNodeForTicketInTx(c, input.task.id)
+  if (node === null) {
+    return err(makeError('NOT_FOUND', '当前任务未绑定工作流节点，无法进行受控工作流拆分重规划'))
+  }
+
+  const [parentWfRes, repoBinding] = await Promise.all([
+    c.query<{
+      id: string
+      package_digest: string
+      repo_config_digest: string
+      baseline_commit: string
+      baseline_source: string
+      worktree_root: string
+      request: string
+      scope_paths: readonly string[]
+      completion_target: 'branch_ready' | 'pr_ready' | 'merged'
+      verification_contract: unknown
+    }>(
+      `SELECT id, package_digest, repo_config_digest, baseline_commit, baseline_source,
+              worktree_root, request, scope_paths, completion_target, verification_contract
+       FROM managed_workflow WHERE id=$1 FOR SHARE`,
+      [node.workflow_id],
+    ),
+    getRepoBinding(input.task.repo_id, c),
+  ])
+  const parentWf = parentWfRes.rows[0]
+  if (parentWf === undefined) {
+    return err(makeError('NOT_FOUND', '找不到所属父工作流'))
+  }
+
+  const existingSpawnEvent = (
+    await c.query<{ payload: unknown }>(
+      `SELECT payload FROM managed_workflow_event
+       WHERE workflow_id=$1 AND type='ManagedWorkflowReplanSpawned'
+         AND payload->>'parentTaskId'=$2 AND payload->>'strategyFingerprint'=$3
+       LIMIT 1`,
+      [parentWf.id, input.task.id, input.strategyFingerprint],
+    )
+  ).rows[0]
+  const existingEvObj = objectRecord(existingSpawnEvent?.payload)
+  if (existingEvObj !== null && typeof existingEvObj.childWorkflowId === 'string') {
+    return ok({
+      childWorkflowId: existingEvObj.childWorkflowId,
+      parentWorkflowId: parentWf.id,
+      nodeKeys: Array.isArray(existingEvObj.nodeKeys)
+        ? existingEvObj.nodeKeys.filter((v): v is string => typeof v === 'string')
+        : [],
+      alreadyExisted: true,
+      budgetInheritance: {
+        root_task_id: input.task.id,
+        root_workflow_id: parentWf.id,
+        inherited_cost_usd: input.ledger.cost_usd ?? 0,
+        inherited_tokens: input.ledger.tokens ?? 0,
+        inherited_rescues: input.ledger.supervisory_rescue_count,
+        strategy_fingerprint: input.strategyFingerprint,
+      },
+    })
+  }
+
+  const pkgRow = (
+    await c.query<{ body: unknown }>('SELECT body FROM managed_package WHERE digest=$1', [
+      parentWf.package_digest,
+    ])
+  ).rows[0]
+  const routePackage = pkgRow?.body as JstackRoutePackage | undefined
+  if (routePackage === undefined || routePackage.mode !== 'route') {
+    return err(makeError('NOT_FOUND', '找不到父工作流绑定的 route package'))
+  }
+
+  const protectedList = [
+    ...effectiveProtectedPaths(repoBinding?.protected_paths),
+    ...(repoBinding?.autonomy_preset === 'high_autonomy' ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS : []),
+  ]
+  const specCheck = validateControlledReplanSpec({
+    spec: input.spec,
+    parentAcceptance: node.acceptance,
+    parentWorkflowScopePaths: parentWf.scope_paths,
+    protectedPaths: protectedList,
+  })
+  if (!specCheck.ok) return specCheck
+
+  const crossConflicts = await findParallelActiveScopeConflictsInTx(
+    c,
+    input.task.repo_id,
+    input.task.id,
+    specCheck.value.union_scope_paths,
+  )
+  if (crossConflicts.length > 0) {
+    const preview = crossConflicts
+      .slice(0, 4)
+      .map((item) => `${item.ticketId}(${item.conflictingScope})`)
+      .join(', ')
+    return err(
+      makeError(
+        'CONFLICT',
+        `PARALLEL_WRITE_CONFLICT: 重规划子票路径与活跃并行任务 [${preview}] 重叠，禁止平行写冲突`,
+      ),
+    )
+  }
+
+  const routeSize = chooseRouteSizeForCount(routePackage, specCheck.value.sub_tickets.length)
+  if (routeSize === null) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `route package 不支持 ${specCheck.value.sub_tickets.length} 张子票拆分`,
+      ),
+    )
+  }
+
+  const childWorkflowId = randomUUID()
+  const syntheticPlan: JstackRoutePlan = {
+    schema_version: '1.0',
+    route_size: routeSize,
+    summary: `Controlled adaptive replan for task ${input.task.ticket_id}: ${specCheck.value.reason}`,
+    tickets: specCheck.value.sub_tickets.map((sub) => {
+      const size: 'XS' | 'S' | 'M' =
+        routeSize === 'XS' || routeSize === 'S' ? routeSize : (sub.size ?? 'S')
+      return {
+        key: sub.key,
+        ticket_id: `replan-${childWorkflowId.slice(0, 8)}-${sub.key}`,
+        title: sub.title,
+        ...(sub.description === undefined ? {} : { description: sub.description }),
+        size,
+        depends_on: [...sub.depends_on],
+        scope_paths: [...sub.scope_paths],
+        acceptance: [...sub.acceptance],
+      }
+    }),
+  }
+
+  const planValidated = validateRoutePlan(syntheticPlan, routePackage, parentWf.scope_paths)
+  if (!planValidated.ok) return planValidated
+
+  const parentInheritance = readReplanBudgetInheritance(input.task.handoff)
+  const budgetInheritance: ReplanBudgetInheritance = {
+    root_task_id: parentInheritance?.root_task_id ?? input.task.id,
+    root_workflow_id: parentInheritance?.root_workflow_id ?? parentWf.id,
+    inherited_cost_usd: Number(
+      ((input.ledger.cost_usd ?? 0) + input.ledger.inherited_cost_usd).toFixed(6),
+    ),
+    inherited_tokens: (input.ledger.tokens ?? 0) + input.ledger.inherited_tokens,
+    inherited_rescues: input.ledger.supervisory_rescue_count + input.ledger.inherited_rescues + 1,
+    strategy_fingerprint: input.strategyFingerprint,
+  }
+
+  const childRequest =
+    `[Controlled Adaptive Replan from workflow ${parentWf.id} / task ${input.task.id} (${input.task.ticket_id})]\n` +
+    `Reason: ${specCheck.value.reason.slice(0, 800)}\n` +
+    `Original request: ${parentWf.request}`.slice(0, 16000)
+
+  await c.query(
+    `INSERT INTO managed_workflow(
+       id, repo_id, package_digest, repo_config_digest, baseline_commit, baseline_source,
+       worktree_root, request, scope_paths, external_issue, completion_target, status, verification_contract,
+       created_at, updated_at
+     ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,NULL,$10,'ROUTING',$11::jsonb,$12,$12)`,
+    [
+      childWorkflowId,
+      input.task.repo_id,
+      parentWf.package_digest,
+      parentWf.repo_config_digest,
+      parentWf.baseline_commit,
+      parentWf.baseline_source,
+      parentWf.worktree_root,
+      childRequest,
+      JSON.stringify(parentWf.scope_paths),
+      parentWf.completion_target,
+      JSON.stringify(parentWf.verification_contract ?? null),
+      input.now,
+    ],
+  )
+  await workflowEvent(c, childWorkflowId, 'ManagedWorkflowBound', {
+    repoId: input.task.repo_id,
+    packageDigest: parentWf.package_digest,
+    baselineCommit: parentWf.baseline_commit,
+    baselineSource: parentWf.baseline_source,
+    repoConfigDigest: parentWf.repo_config_digest,
+    worktreeRoot: parentWf.worktree_root,
+    scopePaths: parentWf.scope_paths,
+    externalIssue: null,
+    completionTarget: parentWf.completion_target,
+    parentWorkflowId: parentWf.id,
+    parentTaskId: input.task.id,
+    replanBudgetInheritance: budgetInheritance,
+  })
+
+  const digest = routePlanDigest(planValidated.value.plan)
+  await c.query(
+    `INSERT INTO managed_workflow_graph(workflow_id,version,plan_digest,plan,status,invalidated_reason)
+     VALUES($1,1,$2,$3::jsonb,'COMMITTED',NULL)`,
+    [childWorkflowId, digest, JSON.stringify(planValidated.value.plan)],
+  )
+  for (const ticket of planValidated.value.plan.tickets) {
+    const built = buildTicketPackageForNode(routePackage, ticket)
+    if (!built.ok) return built
+    await c.query(
+      `INSERT INTO managed_workflow_node(
+         id,workflow_id,graph_version,node_key,ticket_id,external_issue,ticket_title,
+         ticket_size,depends_on,scope_paths,acceptance,status
+       ) VALUES($1,$2,1,$3,$4,NULL,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,'PENDING')`,
+      [
+        randomUUID(),
+        childWorkflowId,
+        ticket.key,
+        ticket.ticket_id,
+        ticket.title,
+        ticket.size,
+        JSON.stringify(ticket.depends_on),
+        JSON.stringify(ticket.scope_paths),
+        JSON.stringify(ticket.acceptance),
+      ],
+    )
+  }
+
+  assertManagedWorkflowStatusTransition('ROUTING', 'READY', 'CommitPlan')
+  await c.query(
+    `UPDATE managed_workflow SET status='READY',current_graph_version=1,updated_at=$2 WHERE id=$1`,
+    [childWorkflowId, input.now],
+  )
+  await workflowEvent(c, childWorkflowId, 'ManagedWorkflowGraphCommitted', {
+    version: 1,
+    planDigest: digest,
+    routeSize: planValidated.value.plan.route_size,
+    tickets: planValidated.value.plan.tickets.map((t) => ({
+      key: t.key,
+      ticketId: t.ticket_id,
+      size: t.size,
+      dependsOn: t.depends_on,
+      scopePaths: t.scope_paths,
+    })),
+  })
+  await workflowEvent(c, parentWf.id, 'ManagedWorkflowReplanSpawned', {
+    childWorkflowId,
+    parentTaskId: input.task.id,
+    nodeId: node.id,
+    faultClass: input.faultClass,
+    faultFingerprint: input.faultFingerprint,
+    strategyFingerprint: input.strategyFingerprint,
+    nodeKeys: planValidated.value.plan.tickets.map((t) => t.key),
+    budgetInheritance,
+  })
+  await ticketEvent(c, input.task.id, 'ManagedWorkflowReplanSpawned', {
+    childWorkflowId,
+    parentWorkflowId: parentWf.id,
+    nodeKeys: planValidated.value.plan.tickets.map((t) => t.key),
+    budgetInheritance,
+  })
+
+  return ok({
+    childWorkflowId,
+    parentWorkflowId: parentWf.id,
+    nodeKeys: planValidated.value.plan.tickets.map((t) => t.key),
+    alreadyExisted: false,
+    budgetInheritance,
+  })
+}
+
+export interface AdaptiveWaitReconcileResult {
+  readonly kind: 'deterministic_recovery'
+  readonly taskId: string
+  readonly workflowId?: string
+  readonly action: string
+  readonly status: string
+  readonly detail: string
+}
+
+/**
+ * 有界对账（LIMIT 32）：
+ *   1. 到期的 ADAPTIVE_RESCUE_COOLDOWN 自动恢复 READY；
+ *   2. DEPENDENCY_WAIT 目标已 DONE/MERGED 时恢复 READY，目标 FAILED/CANCELLED 或超时时释放进入重估；
+ *   3. REPLAN_CHILD_WORKFLOW 子工作流已 DONE 时将父任务与父节点收敛为受控取代完成（REPLAN_SUPERSEDED_DELIVERED），
+ *      子工作流 FAILED/CANCELLED 时将父任务安全退出 FAILED 并释放兄弟节点。
+ */
+export async function reconcileReplanAndAdaptiveWaits(
+  now: string,
+  options: { readonly taskId?: string; readonly repoId?: string } = {},
+): Promise<AdaptiveWaitReconcileResult | null> {
+  const candidates = await asRole('keel_control', async (c) => {
+    const res = await c.query<ManagedTicketTask>(
+      `SELECT *
+       FROM managed_ticket_task
+       WHERE status='PAUSED'
+         AND ($1::uuid IS NULL OR id=$1)
+         AND ($2::uuid IS NULL OR repo_id=$2)
+         AND (
+           last_error LIKE $3
+           OR last_error LIKE $4
+           OR last_error LIKE $5
+         )
+       ORDER BY updated_at ASC
+       LIMIT 32`,
+      [
+        options.taskId ?? null,
+        options.repoId ?? null,
+        `${ADAPTIVE_COOLDOWN_ERROR_PREFIX}%`,
+        `${DEPENDENCY_WAIT_ERROR_PREFIX}%`,
+        `${REPLAN_CHILD_ERROR_PREFIX}%`,
+      ],
+    )
+    return res.rows
+  })
+
+  for (const cand of candidates) {
+    const errText = cand.last_error ?? ''
+
+    // 1. 冷却调度到期自动唤醒
+    if (errText.startsWith(ADAPTIVE_COOLDOWN_ERROR_PREFIX)) {
+      const supObj = objectRecord(objectRecord(cand.handoff)?.supervision)
+      const cooldown = objectRecord(supObj?.adaptive_cooldown)
+      const nextRetryAt =
+        typeof cooldown?.next_retry_at === 'string' ? cooldown.next_retry_at : null
+      if (nextRetryAt !== null && Date.parse(nextRetryAt) > Date.parse(now)) continue
+
+      const woke = await asRole('keel_control', async (c) => {
+        const wfLock = await lockWorkflowForTaskResumeInTx(c, cand.id)
+        if (!wfLock.ok) return false
+        const locked = (
+          await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+            [cand.id],
+          )
+        ).rows[0]
+        if (locked === undefined || locked.status !== 'PAUSED') return false
+        assertManagedTicketStatusTransition('PAUSED', 'READY', 'ResumeTicket')
+        const nextGen = Number(locked.control_generation) + 1
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=NULL,
+               handoff=COALESCE(handoff,'{}'::jsonb) #- '{supervision,adaptive_cooldown}',
+               updated_at=$3
+           WHERE id=$1`,
+          [locked.id, nextGen, now],
+        )
+        await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+        await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+          anomaly: 'adaptive_cooldown_elapsed',
+          action: 'cooldown_reschedule_wakeup',
+          controlGeneration: nextGen,
+        })
+        return true
+      })
+      if (woke) {
+        return {
+          kind: 'deterministic_recovery',
+          taskId: cand.id,
+          action: 'cooldown_reschedule_wakeup',
+          status: 'READY',
+          detail: '自适应冷却窗口到期，任务恢复 READY 重新调度',
+        }
+      }
+    }
+
+    // 2. 依赖等待对账
+    if (errText.startsWith(DEPENDENCY_WAIT_ERROR_PREFIX)) {
+      const supObj = objectRecord(objectRecord(cand.handoff)?.supervision)
+      const depWait = objectRecord(supObj?.dependency_wait)
+      const targetId = typeof depWait?.target_task_id === 'string' ? depWait.target_task_id : null
+      if (targetId === null) continue
+      const deadlineAt =
+        typeof depWait?.wait_deadline_at === 'string' ? depWait.wait_deadline_at : null
+
+      const depOutcome = await asRole('keel_control', async (c) => {
+        const target = (
+          await c.query<{ status: string }>('SELECT status FROM managed_ticket_task WHERE id=$1', [
+            targetId,
+          ])
+        ).rows[0]
+        const expired = deadlineAt !== null && Date.parse(deadlineAt) <= Date.parse(now)
+        const targetReady = target !== undefined && ['DONE', 'MERGED'].includes(target.status)
+        const targetDead = target === undefined || ['FAILED', 'CANCELLED'].includes(target.status)
+        if (!targetReady && !targetDead && !expired) return null
+
+        const wfLock = await lockWorkflowForTaskResumeInTx(c, cand.id)
+        if (!wfLock.ok) return null
+        const locked = (
+          await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+            [cand.id],
+          )
+        ).rows[0]
+        if (locked === undefined || locked.status !== 'PAUSED') return null
+        const nextGen = Number(locked.control_generation) + 1
+        if (targetReady) {
+          assertManagedTicketStatusTransition('PAUSED', 'READY', 'ResumeTicket')
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 last_error=NULL,
+                 handoff=COALESCE(handoff,'{}'::jsonb) #- '{supervision,dependency_wait}',
+                 updated_at=$3
+             WHERE id=$1`,
+            [locked.id, nextGen, now],
+          )
+          await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+          await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+            anomaly: 'dependency_satisfied',
+            action: 'coordinate_dependency_wakeup',
+            dependencyTaskId: targetId,
+            controlGeneration: nextGen,
+          })
+          return {
+            status: 'READY',
+            action: 'coordinate_dependency_wakeup',
+            detail: `前置依赖任务 ${targetId} 已完成，恢复当前任务 READY`,
+          }
+        }
+        const reasonErr = targetDead
+          ? `DEPENDENCY_FAILED: 目标任务 ${targetId} 已进入终态 ${target?.status ?? 'MISSING'}`
+          : `DEPENDENCY_WAIT_TIMEOUT: 等待任务 ${targetId} 超时，交由监督评估兜底策略`
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET control_generation=$2, last_error=$3,
+               handoff=COALESCE(handoff,'{}'::jsonb) #- '{supervision,dependency_wait}',
+               updated_at=$4
+           WHERE id=$1`,
+          [locked.id, nextGen, reasonErr, now],
+        )
+        return { status: 'PAUSED', action: 'coordinate_dependency_unblocked', detail: reasonErr }
+      })
+      if (depOutcome !== null) {
+        return {
+          kind: 'deterministic_recovery',
+          taskId: cand.id,
+          ...depOutcome,
+        }
+      }
+    }
+
+    // 3. 重规划子工作流完成后父任务收口对账
+    if (errText.startsWith(REPLAN_CHILD_ERROR_PREFIX)) {
+      const childWfId = errText.slice(REPLAN_CHILD_ERROR_PREFIX.length).split(':', 1)[0]?.trim()
+      if (!childWfId) continue
+
+      const replanSettled = await asRole('keel_control', async (c) => {
+        const childWf = (
+          await c.query<{ status: string; last_error: string | null }>(
+            'SELECT status, last_error FROM managed_workflow WHERE id=$1',
+            [childWfId],
+          )
+        ).rows[0]
+        if (childWf === undefined || !['DONE', 'FAILED', 'CANCELLED'].includes(childWf.status)) {
+          return null
+        }
+
+        const wfLock = await lockWorkflowForTaskResumeInTx(c, cand.id)
+        if (!wfLock.ok) return null
+        const locked = (
+          await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+            [cand.id],
+          )
+        ).rows[0]
+        if (
+          locked === undefined ||
+          locked.status !== 'PAUSED' ||
+          !(locked.last_error ?? '').startsWith(REPLAN_CHILD_ERROR_PREFIX)
+        ) {
+          return null
+        }
+
+        const nextGen = Number(locked.control_generation) + 1
+        await blockPendingActionsInTx(
+          c,
+          locked.id,
+          `重规划子工作流 ${childWfId} 已终态收敛`,
+          now,
+        ).catch(() => undefined)
+
+        if (childWf.status === 'DONE') {
+          assertManagedTicketStatusTransition('PAUSED', 'CANCELLED', 'CancelTicket')
+          const supObj = objectRecord(objectRecord(locked.handoff)?.supervision)
+          const activeRescue = objectRecord(supObj?.active_rescue)
+          const historyRaw = Array.isArray(supObj?.rescue_history) ? supObj.rescue_history : []
+          const nextEntry: AdaptiveRescueHistoryEntry | null =
+            activeRescue === null
+              ? null
+              : {
+                  request_id: String(activeRescue.request_id ?? ''),
+                  fault_fingerprint: String(activeRescue.fault_fingerprint ?? ''),
+                  ...(typeof activeRescue.strategy_fingerprint === 'string'
+                    ? { strategy_fingerprint: activeRescue.strategy_fingerprint }
+                    : {}),
+                  progress_fingerprint: String(activeRescue.progress_fingerprint ?? ''),
+                  action: 'revise_plan_split',
+                  effective: true,
+                  progress_reason: 'task_delivered',
+                  actual_effect: `受控重规划子工作流 ${childWfId} 已全部交付 DONE`,
+                  tracked_at: now,
+                }
+          const nextHistory =
+            nextEntry === null ? historyRaw : [...historyRaw, nextEntry].slice(-16)
+          const baseHandoff: Record<string, unknown> = { ...(objectRecord(locked.handoff) ?? {}) }
+          const nextSup: Record<string, unknown> = { ...(supObj ?? {}) }
+          delete nextSup.active_rescue
+          nextSup.rescue_history = nextHistory
+          nextSup.replan_followup = {
+            ...(objectRecord(nextSup.replan_followup) ?? {}),
+            child_workflow_id: childWfId,
+            outcome: 'delivered',
+            completed_at: now,
+          }
+          baseHandoff.supervision = nextSup
+
+          const doneDetail = `${REPLAN_DELIVERED_ERROR_PREFIX}${childWfId}`
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='CANCELLED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 last_error=$3, handoff=$4::jsonb, updated_at=$5
+             WHERE id=$1`,
+            [locked.id, nextGen, doneDetail, JSON.stringify(baseHandoff), now],
+          )
+          const node = await workflowNodeForTicketInTx(c, locked.id)
+          if (node !== null) {
+            // 满足 managed_workflow_node_guard：FAILED 不得直接改 ARCHIVED，须先回 READY 再归档
+            await c.query(
+              `UPDATE managed_workflow_node
+               SET status='READY', updated_at=$2
+               WHERE id=$1 AND status='FAILED'`,
+              [node.id, now],
+            )
+            await c.query(
+              `UPDATE managed_workflow_node
+               SET status='ARCHIVED', last_error=$2, updated_at=$3
+               WHERE id=$1 AND status NOT IN ('ARCHIVED', 'CANCELLED')`,
+              [node.id, doneDetail, now],
+            )
+            const siblings = (
+              await c.query<{ status: string }>(
+                'SELECT status FROM managed_workflow_node WHERE workflow_id=$1 AND graph_version=$2',
+                [node.workflow_id, node.graph_version],
+              )
+            ).rows
+            const hasRunnable = siblings.some((s) =>
+              ['PENDING', 'READY', 'RUNNING', 'WAITING_GATEWAY', 'PR_READY'].includes(s.status),
+            )
+            if (hasRunnable || siblings.every((s) => s.status === 'ARCHIVED')) {
+              await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'WorkflowRetry', {
+                expectedFromStatuses: ['PAUSED'],
+                lastError: null,
+                clearLease: true,
+                updatedAt: now,
+              })
+              await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'ResumeReady', {
+                expectedFromStatuses: ['WAITING_HUMAN'],
+                lastError: null,
+                clearLease: true,
+                updatedAt: now,
+              })
+              await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'GatewaySettled', {
+                expectedFromStatuses: ['WAITING_GATEWAY'],
+                lastError: null,
+                clearLease: true,
+                updatedAt: now,
+              })
+            }
+          }
+
+          await ticketEvent(c, locked.id, 'ManagedSupervisorOutcomeTracked', {
+            action: 'revise_plan_split',
+            faultFingerprint: String(activeRescue?.fault_fingerprint ?? ''),
+            effective: true,
+            progressReason: 'task_delivered',
+            childWorkflowId: childWfId,
+          })
+          await ticketEvent(c, locked.id, 'ManagedSupervisorReplanCompleted', {
+            childWorkflowId: childWfId,
+            outcome: 'delivered',
+            controlGeneration: nextGen,
+          })
+          return {
+            workflowId: childWfId,
+            action: 'replan_child_delivered',
+            status: 'CANCELLED',
+            detail: `受控拆分重规划子工作流 ${childWfId} 已完成交付，原父任务安全收口为取代完成态`,
+          }
+        }
+
+        // 子工作流 FAILED 或 CANCELLED -> 父任务清晰失败 FAILED 并隔离释放兄弟节点
+        assertManagedTicketStatusTransition('PAUSED', 'FAILED', 'SupervisorFailTicket')
+        const failDetail = `${REPLAN_FAILED_ERROR_PREFIX}${childWfId}:${childWf.last_error ?? childWf.status}`
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='FAILED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3, handoff=COALESCE(handoff,'{}'::jsonb) #- '{supervision,active_rescue}',
+               updated_at=$4
+           WHERE id=$1`,
+          [locked.id, nextGen, failDetail, now],
+        )
+        await isolateWorkflowNodeOnNonBusinessExitInTx(c, locked.id, failDetail, now)
+        await ticketEvent(c, locked.id, 'ManagedSupervisorOutcomeTracked', {
+          action: 'revise_plan_split',
+          effective: false,
+          progressReason: 'no_change',
+          childWorkflowId: childWfId,
+        })
+        await ticketEvent(c, locked.id, 'ManagedSupervisorReplanFailed', {
+          childWorkflowId: childWfId,
+          childStatus: childWf.status,
+          controlGeneration: nextGen,
+        })
+        return {
+          workflowId: childWfId,
+          action: 'replan_child_failed',
+          status: 'FAILED',
+          detail: `重规划子工作流 ${childWfId} 终态 ${childWf.status}，原任务安全退出为 FAILED`,
+        }
+      })
+
+      if (replanSettled !== null) {
+        return {
+          kind: 'deterministic_recovery',
+          taskId: cand.id,
+          ...replanSettled,
+        }
+      }
+    }
+  }
+
+  return null
+}

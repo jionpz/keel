@@ -94,6 +94,10 @@
             "reset_worktree",
             "expand_scope",
             "switch_diagnostic_profile",
+            "targeted_investigate",
+            "cooldown_reschedule",
+            "coordinate_dependency",
+            "revise_plan_split",
             "isolate_cancel",
             "terminate_failed",
             "escalate_human"
@@ -112,8 +116,66 @@
           "additionalProperties": false,
           "required": ["max_rescue_attempts"],
           "properties": {
-            "max_rescue_attempts": {"type": "integer", "minimum": 1, "maximum": 3},
-            "max_extra_stage_attempts": {"type": "integer", "minimum": 0, "maximum": 2}
+            "max_rescue_attempts": {"type": "integer", "minimum": 1, "maximum": 10},
+            "max_extra_stage_attempts": {"type": "integer", "minimum": 0, "maximum": 4}
+          }
+        },
+        "investigation_focus": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "strategy_rationale": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "cooldown_ms": {"type": "integer", "minimum": 0, "maximum": 3600000},
+        "dependency_wait": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["target_task_id"],
+          "properties": {
+            "target_task_id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+            "max_wait_ms": {"type": "integer", "minimum": 0, "maximum": 86400000}
+          }
+        },
+        "replan_spec": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reason", "sub_tickets"],
+          "properties": {
+            "reason": {"type": "string", "minLength": 1, "maxLength": 2000},
+            "preserve_acceptance_mode": {"enum": ["cover_all_parent_acceptance"]},
+            "sub_tickets": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 6,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["key", "title", "scope_paths", "acceptance", "depends_on"],
+                "properties": {
+                  "key": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,47}$"},
+                  "title": {"type": "string", "minLength": 1, "maxLength": 300},
+                  "description": {"type": "string", "minLength": 1, "maxLength": 4000},
+                  "size": {"enum": ["XS", "S", "M"]},
+                  "scope_paths": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 512}
+                  },
+                  "acceptance": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 1000}
+                  },
+                  "depends_on": {
+                    "type": "array",
+                    "maxItems": 12,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 48}
+                  }
+                }
+              }
+            }
           }
         },
         "rollback_method": {"type": "string", "minLength": 1, "maxLength": 2000},

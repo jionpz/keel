@@ -677,8 +677,8 @@ export async function openDecisionRequestForTicket(
   client?: PoolClient,
 ): Promise<Result<DecisionRequest>> {
   if (timestamp(now) === null) return err(makeError('SCHEMA_VIOLATION', 'created_at 不是合法时间'))
-  if (input.options.length < 2 || input.options.length > 12)
-    return err(makeError('SCHEMA_VIOLATION', 'ticket decision 选项必须是 2..12 个'))
+  if (input.options.length < 2 || input.options.length > 16)
+    return err(makeError('SCHEMA_VIOLATION', 'ticket decision 选项必须是 2..16 个'))
   const run = async (c: PoolClient): Promise<Result<DecisionRequest>> => {
     const idempotencyKey = `managed-ticket:${input.task_id}:${input.stage}:${input.attempt}:${input.decision_key}`
     const existing = await c.query<{ body: unknown }>(

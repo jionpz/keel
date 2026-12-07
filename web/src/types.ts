@@ -512,6 +512,11 @@ export interface StatsAutonomyCohort {
     readonly post_delivery_rework_count: number
     readonly unauthorized_high_risk_actions: number
     readonly quality_gate_bypasses: number
+    readonly ci_poll_count?: number
+    readonly ci_reobserve_count?: number
+    readonly ci_rework_count?: number
+    readonly adaptive_rescue_count?: number
+    readonly replan_split_count?: number
   }
 }
 

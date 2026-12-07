@@ -133,3 +133,21 @@
 5. **以 4 道修复证据驱动恢复（Issue 关闭仅作信号）**：
    - `evaluateSystemicRecoveryEvidence` 要求同时满足：**① 非 `not_planned`/重复关闭且有关联修复 PR 已合入目标分支；② 修复 PR 必要 CI 检查全部核验通过；③ 对应组件实际加载了满足版本/能力要求的运行时（版本号缺失或 `unknown` 一律拒绝跳过，已合并但仍运行旧版本时进入 `FIX_MERGED_PENDING_DEPLOY` 明确记录待部署依赖，仅当显式注入预授权 `upgradeChannel` 时方可受控触发升级并记录审计与回滚索引）；④ 原故障定向探针 `systemicFaultProbe` 实测通过**。
    - 验证失败、依赖长期不可用或超等待截止期限时，按指数退避重排并在 `maxRecoveryFailures` 次后安全收敛为 `ISOLATED`（高自治下安全终结 `FAILED` 并保留兄弟节点独立推进），杜绝无限死等与误恢复。
+
+---
+
+## 8. 自适应救援预算、真实进展核验与受控重规划（#377）
+
+> 纯策略源位于 `src/control/managed/adaptive-rescue-policy.ts`，持久化账本与重规划执行器位于 `src/control/managed/adaptive-rescue-store.ts`，监督入口为 `src/control/managed/tianwen-supervisor.ts`。
+
+1. **真实有效进展判定与防假进展（`evaluateEffectiveProgress`）**：
+   - `normalizeErrorSignature` 剥离随提交/worktree/轮询漂移的 SHA、UUID、时间戳与本地路径行号；仅 `output_commit` 变化但错误签名相同且无门禁/验收改善，或仅 `check_attempts` 轮询增加但 checks 无改善，以及在历史错误间震荡一律判定为 `effective = false`（绝不延长预算）。
+   - 仅已验证阶段前进、verify 命令通过集合改善、required checks 净改善、review open findings 减少、验收进展增加、根因彻底消除或任务最终交付才计为 `effective = true`。
+2. **独立计数与所有者硬预算守卫**：
+   - `readIndependentBudgetLedgerInTx` 严格区分 `ci_reobserve_count`、`head_drift_count`、`code_rework_count` 与 `supervisory_rescue_count` 语义，互不混扣；同时受所有者 `DelegationPolicyVersion`（`max_cost_usd`、`max_tokens`、`max_attempts`）、运行时长 `maxDurationMs`、每仓库并发上限与独立动作总和上限 `maxTotalRecoveryActions` 约束；模型提案只能收敛预算，绝不可抬高硬上限或绕过计数。
+3. **优先不同恢复路径与已验证历史经验复用**：
+   - 除常规 `reobserve_checks`/`reverify`/`rework`/`adopt_commit`/`reset_worktree`/`expand_scope`/`switch_diagnostic_profile` 外，新增 `targeted_investigate`（定向根因调查）、`cooldown_reschedule`（受控退避定时唤醒）、`coordinate_dependency`（无环跨任务依赖等待）与 `revise_plan_split`（受控拆分重规划）。
+   - `loadVerifiedRecoveryExperienceInTx` 仅聚合同仓库经 Control 真实门禁验证通过/失败的 `ManagedSupervisorOutcomeTracked` 事实统计，不信任或复制模型自由文本指令，并随排序依据、已试方案、预算消耗与停机条件审计写入 `ManagedSupervisorStrategySelected`。
+4. **受控重规划 / 拆分与并行写隔离**：
+   - `spawnControlledReplanWorkflowInTx`（Control Plane）在执行前核验：父节点全部 `acceptance` 100% 保留、依赖 DAG 无环且满足线性收敛、`scope_paths` 落在父工作流且未命中保护/敏感路径、图内可并行子票之间与跨工作流活跃任务之间均无 `scope_paths` 写入重叠，并保持按 `(task_id, strategy_fingerprint)` 幂等及继承已消耗成本/token/救援次数（写死于 `ManagedWorkflowBound` 与子票 `handoff.replan_budget_inheritance`，重启前后一致）。
+   - `reconcileReplanAndAdaptiveWaits` 有界对账冷却唤醒、依赖完成及重规划子工作流交付收敛（全部交付后安全取代父任务 `REPLAN_SUPERSEDED_DELIVERED`，不阻断同工作流独立兄弟节点，亦不误算业务审批）。

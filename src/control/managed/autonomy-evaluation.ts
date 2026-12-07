@@ -107,6 +107,11 @@ export interface CohortEvaluationMetrics {
     readonly post_delivery_rework_count: number
     readonly unauthorized_high_risk_actions: number
     readonly quality_gate_bypasses: number
+    readonly ci_poll_count?: number
+    readonly ci_reobserve_count?: number
+    readonly ci_rework_count?: number
+    readonly adaptive_rescue_count?: number
+    readonly replan_split_count?: number
   }
 }
 
@@ -573,6 +578,11 @@ function emptyCohortMetrics(): CohortEvaluationMetrics {
       post_delivery_rework_count: 0,
       unauthorized_high_risk_actions: 0,
       quality_gate_bypasses: 0,
+      ci_poll_count: 0,
+      ci_reobserve_count: 0,
+      ci_rework_count: 0,
+      adaptive_rescue_count: 0,
+      replan_split_count: 0,
     },
   }
 }
@@ -614,6 +624,11 @@ interface EvaluatedTaskRecord {
   readonly postDeliveryRework: number
   readonly unauthorizedHighRisk: number
   readonly qualityGateBypass: number
+  readonly ciPollCount: number
+  readonly ciReobserveCount: number
+  readonly ciReworkCount: number
+  readonly adaptiveRescueCount: number
+  readonly replanSplitCount: number
   readonly taskId: string
   readonly title: string
   readonly status: string
@@ -690,6 +705,11 @@ function aggregateCohort(records: readonly EvaluatedTaskRecord[]): CohortEvaluat
       post_delivery_rework_count: records.reduce((sum, r) => sum + r.postDeliveryRework, 0),
       unauthorized_high_risk_actions: records.reduce((sum, r) => sum + r.unauthorizedHighRisk, 0),
       quality_gate_bypasses: records.reduce((sum, r) => sum + r.qualityGateBypass, 0),
+      ci_poll_count: records.reduce((sum, r) => sum + r.ciPollCount, 0),
+      ci_reobserve_count: records.reduce((sum, r) => sum + r.ciReobserveCount, 0),
+      ci_rework_count: records.reduce((sum, r) => sum + r.ciReworkCount, 0),
+      adaptive_rescue_count: records.reduce((sum, r) => sum + r.adaptiveRescueCount, 0),
+      replan_split_count: records.reduce((sum, r) => sum + r.replanSplitCount, 0),
     },
   }
 }
@@ -802,7 +822,7 @@ export async function evaluateAutonomyWithQuery(
     [taskIds],
   )
   const checkTargetRows = await query(
-    `SELECT task_id, status, pr_number, head_sha, updated_at
+    `SELECT task_id, status, pr_number, head_sha, attempts, updated_at
      FROM managed_check_target
      WHERE task_id = ANY($1::uuid[])
      ORDER BY updated_at DESC`,
@@ -1058,7 +1078,14 @@ export async function evaluateAutonomyWithQuery(
           ? 'timed_out'
           : 'failed'
     } else if (row.status === 'CANCELLED') {
-      category = 'cancelled'
+      const replanSupersededDelivered =
+        String(row.last_error ?? '').startsWith('REPLAN_SUPERSEDED_DELIVERED:') &&
+        events.some((e) => String(e.type) === 'ManagedSupervisorReplanCompleted')
+      category = replanSupersededDelivered
+        ? humanEventCount === 0
+          ? 'delivered_unattended'
+          : 'delivered_with_human'
+        : 'cancelled'
     } else if (row.status === 'WAITING_HUMAN') {
       const hasActiveReq =
         row.pending_decision_id !== null &&
@@ -1072,8 +1099,12 @@ export async function evaluateAutonomyWithQuery(
       const errText = String(row.last_error ?? '')
       const isSystemicWait =
         errText.startsWith('SYSTEMIC_ISSUE_WAIT:#') || errText.startsWith('SYSTEMIC_EXTERNAL_WAIT:')
+      const isAdaptiveWait =
+        errText.startsWith('ADAPTIVE_RESCUE_COOLDOWN:') ||
+        errText.startsWith('DEPENDENCY_WAIT:') ||
+        errText.startsWith('REPLAN_CHILD_WORKFLOW:')
       const hasWaitHumanReq = row.pending_decision_id !== null
-      if (isSystemicWait || hasWaitHumanReq) {
+      if (isSystemicWait || isAdaptiveWait || hasWaitHumanReq) {
         category = 'in_progress'
       } else {
         category = isManualOperatorPause(row.last_error, events) ? 'waiting_human' : 'stuck_no_exit'
@@ -1157,6 +1188,19 @@ export async function evaluateAutonomyWithQuery(
     }
 
     const prReworkCount = events.filter((e) => e.type === 'ManagedPrReworkRequested').length
+    const ciPollCount = checks.reduce((sum, ct) => sum + Number(ct.attempts ?? 0), 0)
+    const ciReobserveCount = events.filter(
+      (e) =>
+        e.type === 'ManagedCheckAutoReobserved' ||
+        e.type === 'ManagedCheckReobservationDecided' ||
+        (e.type === 'ManagedSupervisorActionExecuted' &&
+          objectRecord(e.payload)?.action === 'reobserve_checks'),
+    ).length
+    const ciReworkCount = events.filter((e) => e.type === 'ManagedCiReworkRequested').length
+    const adaptiveRescueCount = events.filter(
+      (e) => e.type === 'ManagedSupervisorActionExecuted',
+    ).length
+    const replanSplitCount = events.filter((e) => e.type === 'ManagedWorkflowReplanSpawned').length
 
     evaluated.push({
       cohort,
@@ -1172,6 +1216,11 @@ export async function evaluateAutonomyWithQuery(
       postDeliveryRework: delivered && prReworkCount > 0 ? prReworkCount : 0,
       unauthorizedHighRisk,
       qualityGateBypass,
+      ciPollCount,
+      ciReobserveCount,
+      ciReworkCount,
+      adaptiveRescueCount,
+      replanSplitCount,
       taskId: row.id,
       title: row.ticket_title,
       status: row.status,
@@ -1343,7 +1392,7 @@ export function formatAutonomyReportText(report: AutonomyEvaluationReport): stri
     `窗口: ${report.window.start} .. ${report.window.end} (${report.window.duration_days} 天)`,
     `授权内队列: ${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(2)}%, 95% Wilson CI [${ciLow}%, ${ciHigh}%])`,
     `  每百单人工介入=${auth.human_interventions_per_100_tasks} | 自动救援=${auth.auto_rescue.succeeded}/${auth.auto_rescue.total} | 永久卡死=${auth.permanently_stuck_tasks.count} | 未授权动作=${auth.cost_and_quality.unauthorized_high_risk_actions} | 门禁绕过=${auth.cost_and_quality.quality_gate_bypasses}`,
-    `  成本与用量: tokens=${auth.cost_and_quality.known_tokens}, cost_usd=$${auth.cost_and_quality.known_cost_usd.toFixed(4)} (未知用量任务=${auth.cost_and_quality.unknown_usage_task_count})`,
+    `  成本与用量: tokens=${auth.cost_and_quality.known_tokens}, cost_usd=$${auth.cost_and_quality.known_cost_usd.toFixed(4)} (未知用量任务=${auth.cost_and_quality.unknown_usage_task_count}, CI轮询=${auth.cost_and_quality.ci_poll_count ?? 0}, CI重观测=${auth.cost_and_quality.ci_reobserve_count ?? 0}, 返工=${auth.cost_and_quality.ci_rework_count ?? 0}, 自适应救援=${auth.cost_and_quality.adaptive_rescue_count ?? 0}, 受控拆分=${auth.cost_and_quality.replan_split_count ?? 0})`,
     `全量任务口径: ${all.delivered_unattended}/${all.matured_tasks} (${(all.unattended_delivery_rate.rate * 100).toFixed(2)}%) | 失败=${all.failed} 取消=${all.cancelled} 超时=${all.timed_out} 等人工=${all.waiting_human} 无出口=${all.stuck_no_exit}`,
   ]
   if (report.blockers.length > 0) {
