@@ -88,23 +88,48 @@ const NEXT_BY_STAGE: Readonly<Record<string, string>> = {
   land: '等待最终归档',
 }
 
-const EVENT_LABELS: Readonly<Record<string, string>> = {
+export const EVENT_LABELS: Readonly<Record<string, string>> = {
   ManagedTicketBound: '执行上下文绑定',
-  ManagedTicketAttemptStarted: '尝试开始',
+  ManagedTicketAttemptStarted: '启动执行轮次',
   ManagedTicketStageStarted: '阶段开始',
   ManagedTicketStageCompleted: '阶段完成',
   ManagedTicketStageFailed: '阶段失败',
-  ManagedTicketReworkRequested: '评审返工',
-  ManagedTicketTimeoutRecovery: '超时恢复',
+  ManagedTicketReworkRequested: '评审打回返工',
+  ManagedPrReworkRequested: 'PR 阶段退回返工',
+  ManagedPrDecisionResolved: 'PR 人工拍板已记录',
+  ManagedPrReviewReworkLimitReached: '外部评审返工达上限',
+  ManagedMergeRedlineDowngraded: '触发红线门禁（待拍板）',
+  ManagedMergeElevatedReviewDowngraded: '触发高危加审门禁（待拍板）',
+  ManagedTicketTimeoutRecovery: '超时现场恢复',
   ManagedTicketProgress: '执行进展',
   ManagedTicketCompleted: '工作项完成',
-  ManagedTicketPaused: '执行暂停',
-  ManagedTicketResumed: '执行恢复',
-  ManagedTicketCancelled: '执行取消',
-  ManagedChecksStarted: '检查开始',
-  ManagedChecksCompleted: '检查完成',
+  ManagedTicketPaused: '人工暂停',
+  ManagedTicketResumed: '人工恢复',
+  ManagedTicketCancelled: '人工取消',
+  ManagedTicketLeaseExpired: '执行租约超时（待重试）',
+  ManagedTicketBudgetExhausted: '已达重试上限',
+  ManagedTicketTianwenStarted: '天问分析开始',
+  ManagedTicketTianwenUnavailable: '天问不可用',
+  ManagedTicketTianwenMemoryEscalated: '天问记忆升级',
+  ManagedTicketDecisionRequested: '发起决策请求',
+  ManagedTicketDecisionDelegated: '天问自动代决',
+  ManagedTicketDecisionEscalated: '升级人工拍板',
+  ManagedTicketDecisionAnswered: '人工已拍板确认',
+  ManagedTicketDecisionOverridden: '人工已覆盖裁决',
+  ManagedTicketActionQueued: '远端操作已入队',
   ManagedActionRequested: '动作请求',
   ManagedActionApplied: '动作完成',
+  ManagedActionBlockedByControl: '已暂停待执行的远端动作',
+  ManagedActionControlBoundary: '远端动作触发安全边界',
+  ManagedActionBlocked: '远端动作已拦截',
+  ManagedActionSucceeded: 'PR 远端动作成功',
+  ManagedActionSucceededWhileControlled: '暂停期间远端动作已完成',
+  ManagedChecksStarted: '开始检测 CI 状态',
+  ManagedChecksPending: 'CI 检查进行中',
+  ManagedChecksPassed: 'CI 检查全部通过',
+  ManagedChecksFailed: 'CI 检查未通过',
+  ManagedChecksCompleted: '检查完成',
+  SideEffectApplied: '远端副作用已完成',
 }
 
 const FIELD_LABELS: Readonly<Record<string, string>> = {
@@ -134,8 +159,14 @@ const FIELD_LABELS: Readonly<Record<string, string>> = {
   evidenceDigest: '证据摘要',
   dirtyDigest: '工作树摘要',
   changedFiles: '改动文件',
+  matchedFiles: '命中受保护文件',
+  fileCount: '改动文件数',
+  prNumber: 'PR 编号',
+  prUrl: 'PR 链接',
+  headSha: '提交 SHA',
   worktreeState: '工作树状态',
   findings: '评审意见',
+  reasons: '触发原因',
   handoff: '交付交接',
   usage: '用量',
   toolPlan: '执行代理',
@@ -149,6 +180,24 @@ const RUN_ERROR_LABELS: Readonly<Record<string, string>> = {
   RUN_TIMEOUT: '执行超时',
   RUN_FAILED: '执行失败',
   STAGE_TIMEOUT: '阶段超时',
+  HARNESS_UNAVAILABLE: '执行器（Harness）不可用',
+  LEASE_EXPIRED: '执行租约超时（等待自动恢复）',
+  'owner lease expired': '执行租约超时（等待自动恢复）',
+  TEST_FAILED: '验证测试未通过',
+  STAGE_GATE_FAILED: '阶段门禁未通过',
+  STALE_EVIDENCE: '评审或检查证据已过期',
+  WORKSPACE_ERROR: '工作树状态异常',
+  REDLINE_DOWNGRADE: '触发自动合并红线（待人工拍板）',
+  ELEVATED_DOWNGRADE: '触发高危路径加审门禁（待人工拍板）',
+  COMMIT_POLICY_DOWNGRADE: '合并提交规范校验未通过（待人工拍板）',
+  PR_REVIEW_REWORK_LIMIT: '外部评审返工轮次已达上限（待人工拍板）',
+  CHECK_RED: '必需 CI 检查未通过',
+  CHECK_TIMEOUT: '等待远端 CI 检查超时',
+  CHECK_NOT_TRIGGERED: '远端 CI 检查尚未触发',
+  MERGE_CONFLICT: 'PR 存在合并冲突',
+  PR_CLOSED_UNMERGED: '远端 PR 已关闭且未合并',
+  PR_MERGED_EVIDENCE_MISSING: '远端 PR 已合并（缺本地 CI 证据）',
+  BUDGET_EXHAUSTED: '已达最大尝试次数上限',
 }
 
 const ROLE_LABELS: Readonly<Record<string, string>> = {
@@ -355,11 +404,24 @@ export function statusToneOf(
 }
 
 export function humanizeStatusPrefix(text: string): string {
-  const match = /^([A-Z][A-Z0-9_]*|S-[A-Z_]+):\s*([\s\S]+)$/.exec(text.trim())
-  if (!match?.[1] || !match[2]) return text
-  const label = humanStatusLabel(match[1])
+  const trimmed = text.trim()
+  if (!trimmed) return text
+  const direct = RUN_ERROR_LABELS[trimmed] ?? RUN_ERROR_LABELS[trimmed.toLowerCase()]
+  if (direct) return direct
+  const match = /^([A-Z][A-Z0-9_]*|S-[A-Z_]+):\s*([\s\S]+)$/.exec(trimmed)
+  if (!match?.[1] || !match[2]) {
+    if (/^owner lease expired\b/i.test(trimmed)) {
+      return trimmed.replace(/^owner lease expired[:\s]*/i, '执行租约超时（等待自动恢复）')
+    }
+    return text
+  }
+  const code = match[1]
+  const rest = match[2].trim()
+  const errLabel = RUN_ERROR_LABELS[code]
+  if (errLabel) return rest ? `${errLabel}：${rest}` : errLabel
+  const label = humanStatusLabel(code)
   if (label === '状态未知') return text
-  return `${label}：${match[2]}`
+  return `${label}：${rest}`
 }
 
 function summarizeTitle(text: string, maxLen = 60): string {
@@ -697,9 +759,10 @@ function numeric(value: unknown): number | null {
 
 function humanError(error: string | null | undefined): string {
   if (!error) return '执行失败'
-  if (RUN_ERROR_LABELS[error]) return RUN_ERROR_LABELS[error]
+  const direct = RUN_ERROR_LABELS[error] ?? RUN_ERROR_LABELS[error.toLowerCase()]
+  if (direct) return direct
   if (error.startsWith('S-')) return humanStatusLabel(error, null)
-  return error
+  return humanizeStatusPrefix(error)
 }
 
 function tokensLabel(value: unknown): string | null {
@@ -847,7 +910,7 @@ function techFieldsFor(
       continue
     }
     if (key === 'stage' || key === 'attempt' || key === 'stageId') continue
-    if (['inputCommit', 'outputCommit', 'commit', 'baselineCommit'].includes(key)) {
+    if (['inputCommit', 'outputCommit', 'commit', 'baselineCommit', 'headSha'].includes(key)) {
       const sha = textOf(value)
       if (sha) fields.push({ label, value: shortSha(sha), mono: true, title: sha })
       continue
@@ -890,7 +953,7 @@ function techFieldsFor(
       }
       continue
     }
-    if (key === 'changedFiles' && Array.isArray(value)) {
+    if ((key === 'changedFiles' || key === 'matchedFiles') && Array.isArray(value)) {
       const files = value.filter((f): f is string => typeof f === 'string')
       fields.push({ label, value: `${files.length} 个文件`, title: files.join('\n') })
       continue
@@ -937,7 +1000,7 @@ function techFieldsFor(
       })
       continue
     }
-    if (key === 'findings' && Array.isArray(value)) {
+    if ((key === 'findings' || key === 'reasons') && Array.isArray(value)) {
       fields.push({ label, value: `${value.length} 条` })
       continue
     }
@@ -1116,6 +1179,37 @@ export function describeTimelineEvent(
       summary: `${stageName}打回 · ${findings.length} 项问题`,
       facts,
       findings,
+      techFields: techFieldsFor(rawType, payload, stage),
+    }
+  }
+
+  if (
+    rawType === 'ManagedMergeRedlineDowngraded' ||
+    rawType === 'ManagedMergeElevatedReviewDowngraded'
+  ) {
+    const reasons = Array.isArray(payload.reasons)
+      ? payload.reasons.filter((item): item is string => typeof item === 'string')
+      : []
+    const files = Array.isArray(payload.matchedFiles)
+      ? payload.matchedFiles.filter((item): item is string => typeof item === 'string')
+      : []
+    const prNumber = numeric(payload.prNumber)
+    const headSha = textOf(payload.headSha)
+    const facts: TimelineFact[] = []
+    if (prNumber !== null) facts.push({ label: '关联 PR', value: `#${prNumber}` })
+    if (headSha)
+      facts.push({ label: '候选提交', value: shortSha(headSha), mono: true, title: headSha })
+    if (files.length > 0)
+      facts.push({ label: '命中文件', value: `${files.length} 个`, tone: 'warning' })
+    return {
+      ...base,
+      summary:
+        rawType === 'ManagedMergeElevatedReviewDowngraded'
+          ? '触发高危路径加审门禁 · 转交人工拍板'
+          : '触发自动合并红线 · 转交人工拍板',
+      facts,
+      findings: reasons,
+      files,
       techFields: techFieldsFor(rawType, payload, stage),
     }
   }
@@ -1395,6 +1489,73 @@ function resolveDecisionStage(
   return fallbackStage
 }
 
+const ROUND_TAG_RE = /^(.+?)(?:\s*·\s*第(\d+)轮)?$/
+
+/**
+ * 折叠连续同代理、同文本的瞬态失败消息（如连续多轮 HARNESS_UNAVAILABLE 或租约重试），
+ * 避免无人值守自动恢复期间刷屏淹没真正的代码变更与评审结论。
+ */
+export function foldConsecutiveErrorMessages(
+  messages: readonly TeamChatMessage[],
+): TeamChatMessage[] {
+  const out: TeamChatMessage[] = []
+  let i = 0
+  while (i < messages.length) {
+    const curr = messages[i]
+    if (!curr) break
+    const isFoldable =
+      curr.tone === 'danger' &&
+      !curr.isMe &&
+      !curr.isLive &&
+      (!curr.checks || curr.checks.length === 0) &&
+      (!curr.findings || curr.findings.length === 0)
+    if (!isFoldable) {
+      out.push(curr)
+      i += 1
+      continue
+    }
+    let end = i
+    while (end + 1 < messages.length) {
+      const next = messages[end + 1]
+      if (
+        next?.tone !== 'danger' ||
+        next.isMe ||
+        next.isLive ||
+        next.senderKind !== curr.senderKind ||
+        next.text !== curr.text ||
+        (next.checks && next.checks.length > 0) ||
+        (next.findings && next.findings.length > 0)
+      ) {
+        break
+      }
+      end += 1
+    }
+    const runLen = end - i + 1
+    if (runLen === 1) {
+      out.push(curr)
+    } else {
+      const last = messages[end] ?? curr
+      const firstMatch = ROUND_TAG_RE.exec(curr.stageTag)
+      const lastMatch = ROUND_TAG_RE.exec(last.stageTag)
+      const baseLabel = firstMatch?.[1] ?? curr.stageTag
+      const firstRound = firstMatch?.[2] ?? '1'
+      const lastRound = lastMatch?.[2] ?? ''
+      const mergedTag =
+        lastRound && lastRound !== firstRound
+          ? `${baseLabel} · 第${firstRound}–${lastRound}轮`
+          : `${baseLabel} · 连续 ${runLen} 轮`
+      out.push({
+        ...last,
+        id: `${curr.id}..${last.id}`,
+        stageTag: mergedTag,
+        badge: `连续 ${runLen} 次`,
+      })
+    }
+    i = end + 1
+  }
+  return out
+}
+
 /** 为单个 Ticket 构建「关键节点 Agent 群聊流」，并过滤非 `http(s)` 外链。 */
 export function buildTicketChatMessages(
   data: TicketDetailInput,
@@ -1567,6 +1728,34 @@ export function buildTicketChatMessages(
         text: '上次执行超时后已安全恢复现场，继续推进当前阶段。',
         tone: 'warning',
       })
+    } else if (
+      ev.type === 'ManagedMergeRedlineDowngraded' ||
+      ev.type === 'ManagedMergeElevatedReviewDowngraded'
+    ) {
+      const reasons = Array.isArray(p.reasons)
+        ? p.reasons.filter((r): r is string => typeof r === 'string')
+        : []
+      const files = Array.isArray(p.matchedFiles)
+        ? p.matchedFiles.filter((f): f is string => typeof f === 'string')
+        : []
+      const evPrUrl = safeHttpUrl(textOf(p.prUrl)) ?? prUrl
+      const evPrNum = numeric(p.prNumber) ?? prNumber
+      messages.push({
+        id: `chat-ev-${ev.seq}`,
+        senderKind: 'land',
+        senderName: '交付代理',
+        stageTag: ev.type === 'ManagedMergeElevatedReviewDowngraded' ? '加审门禁' : '红线门禁',
+        timeIso,
+        text:
+          reasons.length > 0
+            ? `自动合并触发安全红线，已安全降级等待人工拍板：${reasons.join('；')}`
+            : '自动合并触发安全红线，已安全降级等待人工拍板。',
+        tone: 'warning',
+        ...(files.length > 0 ? { findings: files.map((f) => `命中受保护路径：${f}`) } : {}),
+        ...(evPrUrl
+          ? { linkHref: evPrUrl, linkLabel: evPrNum ? `查看 PR #${evPrNum}` : '查看 PR' }
+          : {}),
+      })
     } else if (ev.type === 'ManagedTicketPaused') {
       messages.push({
         id: `chat-ev-${ev.seq}`,
@@ -1661,11 +1850,13 @@ export function buildTicketChatMessages(
 
   for (const dec of decisions) {
     const decAgent = stageAgentOf(resolveDecisionStage(dec, events, stages, ticket.current_stage))
+    const isRedlineDec =
+      dec.action_category?.startsWith('merge_pr.') || dec.action_category === 'scope_expansion'
     messages.push({
       id: `chat-dec-${dec.id}-${dec.revision}`,
       senderKind: decAgent.kind,
       senderName: decAgent.name,
-      stageTag: '请求裁决',
+      stageTag: isRedlineDec ? '红线待拍板' : '请求裁决',
       timeIso: isoText(dec.created_at) ?? '',
       text: dec.question,
       tone: dec.status === 'WAITING_HUMAN' ? 'warning' : 'neutral',
@@ -1725,6 +1916,8 @@ export function buildTicketChatMessages(
     return a.id.localeCompare(b.id)
   })
 
+  const folded = foldConsecutiveErrorMessages(messages)
+
   const activeDec = decisions[decisions.length - 1]
   const tianwenProcessing = ticket.status === 'WAITING_HUMAN' && activeDec?.status === 'PROCESSING'
   const lastProgressMsg = [...events]
@@ -1737,7 +1930,7 @@ export function buildTicketChatMessages(
     )
 
   if (tianwenProcessing) {
-    messages.push({
+    folded.push({
       id: 'chat-live-tianwen',
       senderKind: 'tianwen',
       senderName: '天问',
@@ -1752,7 +1945,7 @@ export function buildTicketChatMessages(
       typeof lastProgressMsg?.payload?.message === 'string'
         ? lastProgressMsg.payload.message.trim()
         : null
-    messages.push({
+    folded.push({
       id: 'chat-live-running',
       senderKind: currentAgent.kind,
       senderName: currentAgent.name,
@@ -1764,8 +1957,8 @@ export function buildTicketChatMessages(
       isLive: true,
       tone: 'neutral',
     })
-  } else if (messages.length === 0) {
-    messages.push({
+  } else if (folded.length === 0) {
+    folded.push({
       id: 'chat-empty-intro',
       senderKind: 'plan',
       senderName: '规划代理',
@@ -1778,7 +1971,7 @@ export function buildTicketChatMessages(
     })
   }
 
-  return messages
+  return folded
 }
 
 /** 为父 Issue（多子任务 Workflow）构建全局汇总群聊流。 */
