@@ -47,7 +47,8 @@
 | 超出 `workflow_scope_paths` 的越界文件改动 | `ticket-stage-gates.ts`、`ticket-scope.ts` | 破坏并行多 ticket 写隔离边界或修改无关核心模块 | `autonomy-policy.test.ts` |
 | 所有者显式保留的 `repo.protected_paths`（非默认值）或精确规则未覆盖的资源/动作 | `merge-controller.ts`、`decision-acceptor.ts`、`action-authorization.ts` | 仓库所有者主动锁定的高敏路径与未授权资源 | `autonomy-policy.test.ts`、`merge-gateway.test.ts` |
 | 命中 `DelegationPolicy` 的 `deny` 规则，或所有者调用 `policy-revoke` 撤销策略 | `decision-acceptor.ts`、`action-authorization.ts`、`policy-store.ts` | 所有者明确禁止或已收回授权，必须秒级阻断 | `autonomy-policy.test.ts`、`decision-store.test.ts` |
-| 超出预算上限（`attempts` / `rework_count` / `pr_rework_limit` / 第二次重观测失败） | `check-rework.ts`、`pr-review-poller.ts`、`ticket-gates.ts` | 防止失控消耗 token/CI 资源形成无限循环 | `autonomy-policy.test.ts`、`check-rework.test.ts` |
+| 超出预算上限（`attempts` / `rework_count` / 第二次重观测失败 / `HEAD_DRIFT_LIMIT`） | `check-rework.ts`、`head-drift.ts`、`tianwen-supervisor.ts` | **`conservative` 保留 `WAITING_HUMAN`；`high_autonomy` 转干净非业务退出**：`CHECK_REOBSERVE_EXHAUSTED`（授权仍有效）与 `HEAD_DRIFT_LIMIT` 先进入受控冷却 `PAUSED`（`non_business_exit`），到期重观测或再超限及 `CI_REWORK_LIMIT` / 监督救援预算耗尽时干净终结为 `FAILED` 并写入明确 `retry_condition`（保留在自治率统计分母，绝不伪造 `CANCELLED`；同工作流独立兄弟任务继续推进）；授权失效（`AUTHORIZATION_UNAVAILABLE`）或安全类 `head_drift` 仍走 `WAITING_HUMAN`。 | `autonomy-policy.test.ts`、`human-escalation-last.test.ts` |
+| `merge_pr.review_rework_limit`（受信外部审核达返工上限） | `pr-review-poller.ts`、`escalation-policy.ts` | 属真实代码意见分歧/取舍，保留 `WAITING_HUMAN` 等待所有者裁决（不自动强合）。 | `pr-review-poller.test.ts` |
 | 缺少必须的 `elevated_review` 通过证据或 `required checks` 未全绿 | `merge-controller.ts`、`check-gateway.ts` | 不允许跳过质量门禁与精确 SHA 证据合并 | `autonomy-policy.test.ts`、`merge-gateway.test.ts` |
 | `must_stop` / 权限不足以外的阶段异常导致超出预算无法继续 | `ticket-gates.ts`、`workflow-store.ts` | 隔离故障任务防阻塞其他节点，同时交由上层或人工接管 | `workflow-runtime.test.ts` |
 
@@ -57,7 +58,12 @@
 
 - **新仓库或更新仓库配置**：
   - `keel register-repo <git-url> --autonomy-preset high-autonomy --owner <OWNER> --confirm [...]`
-  - 开启高自治预设必须显式传 `--owner` 与 `--confirm`；除非命令行显式传入 `--protected-paths` / `--max-auto-merge-files`，否则自动落库 `autonomy_preset = 'high_autonomy'`、`protected_paths = []`、`max_auto_merge_files = 0`；若配置了 `--elevated-review-profile` 则自动启用 `elevated_review = 'on'` 与 `HIGH_AUTONOMY_SENSITIVE_CODE_PATHS`；同时原子（Control 事务）发布或更新 `autonomy-first-preset` 委托策略。
+  - 开启高自治预设必须显式传 `--owner` 与 `--confirm`；除非命令行显式传入 `--protected-paths` / `--max-auto-merge-files`，否则自动落库 `autonomy_preset = 'high_autonomy'` 与 `max_auto_merge_files = 0`；并由 `resolveHighAutonomySensitiveGovernance` 强制执行敏感代码（`HIGH_AUTONOMY_SENSITIVE_CODE_PATHS`：`.github/workflows/**`、`migrations/**`、`docs/schemas/**`）不降级保护：
+    - 配置了 `--elevated-review-profile` 时自动开启 `elevated_review = 'on'`，将自定义 `--elevated-paths` 与 `HIGH_AUTONOMY_SENSITIVE_CODE_PATHS` 取并集，并清空此前由降级保护写入的 `protected_paths`；
+    - 缺省 `--elevated-review-profile` 时强制在 `protected_paths` 中保留 `HIGH_AUTONOMY_SENSITIVE_CODE_PATHS` 并输出明确 CLI 警告，绝不静默清空敏感路径红线；
+    - 显式 `--elevated-review off`（除非 `--protected-paths` 显式保留全部 `HIGH_AUTONOMY_SENSITIVE_CODE_PATHS`）或无 profile 时传 `--protected-paths none` 或 `--elevated-paths none` 一律以退出码 1 拒绝；
+    - 合并前由 `evaluateMergeGovernance`（传入 `autonomyPreset`）再次 fail-closed 复核：即使历史库行存在 `protected_paths = []`，无有效 `elevated_review = 'on' + profile` 仍硬降级 `redline`（`WAITING_HUMAN`）。
+  - 同时原子（Control 事务）发布或更新 `autonomy-first-preset` 委托策略。
 - **已有项目单独发布预设策略**：
   - `keel managed policy-publish --preset high-autonomy --project <PROJECT_ID> --owner <OWNER> --confirm [--required-checks check1,check2] [--expires-at <ISO>]`
 - **立即撤销**：

@@ -994,3 +994,102 @@ export async function syncWorkflowOnTaskResumeInTx(
     ...(extendedMaxAttempts === null ? {} : { budgetExtendedTo: extendedMaxAttempts }),
   })
 }
+
+/**
+ * 在 ticket 因非业务技术故障进入隔离 PAUSED / FAILED 时同步隔离其所属工作流节点，
+ * 同时确保同图内尚可推进的独立兄弟节点不被阻塞。
+ */
+export async function isolateWorkflowNodeOnNonBusinessExitInTx(
+  c: PoolClient,
+  taskId: string,
+  lastError: string,
+  now: string,
+): Promise<void> {
+  const node = (
+    await c.query<{ id: string; workflow_id: string; graph_version: number; status: string }>(
+      `SELECT n.id, n.workflow_id, n.graph_version, n.status
+       FROM managed_workflow_node n
+       JOIN managed_workflow w
+         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE n.ticket_task_id=$1
+       LIMIT 1`,
+      [taskId],
+    )
+  ).rows[0]
+  if (node === undefined || ['ARCHIVED', 'CANCELLED'].includes(node.status)) return
+
+  await c.query(
+    `UPDATE managed_workflow_node
+     SET status='FAILED', last_error=$2, updated_at=$3
+     WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
+    [node.id, lastError, now],
+  )
+
+  const wf = (
+    await c.query<{ status: string; last_error: string | null }>(
+      'SELECT status, last_error FROM managed_workflow WHERE id=$1 FOR UPDATE',
+      [node.workflow_id],
+    )
+  ).rows[0]
+  if (wf === undefined) return
+
+  const wfErr = wf.last_error ?? ''
+  const isManualWfPause =
+    wfErr.startsWith('PAUSED:') ||
+    wfErr.startsWith('PAUSED_BY_USER') ||
+    wfErr.startsWith('MANUALLY_PAUSED')
+
+  const siblings = (
+    await c.query<{ status: string }>(
+      `SELECT status FROM managed_workflow_node WHERE workflow_id=$1 AND graph_version=$2`,
+      [node.workflow_id, node.graph_version],
+    )
+  ).rows
+  const hasRunWork = siblings.some((s) =>
+    ['PENDING', 'READY', 'RUNNING', 'WAITING_GATEWAY', 'PR_READY'].includes(s.status),
+  )
+  const hasOtherWaitingHuman = siblings.some((s) => s.status === 'WAITING_HUMAN')
+
+  if (hasRunWork) {
+    if (wf.status === 'PAUSED' && !isManualWfPause) {
+      await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'WorkflowRetry', {
+        expectedFromStatuses: ['PAUSED'],
+        lastError: null,
+        clearLease: true,
+        updatedAt: now,
+      })
+    } else if (wf.status === 'WAITING_HUMAN') {
+      await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'ResumeReady', {
+        expectedFromStatuses: ['WAITING_HUMAN'],
+        lastError: null,
+        clearLease: true,
+        updatedAt: now,
+      })
+    }
+    return
+  }
+
+  if (hasOtherWaitingHuman) return
+
+  if (wf.status === 'WAITING_HUMAN') {
+    await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'ResumeReady', {
+      expectedFromStatuses: ['WAITING_HUMAN'],
+      lastError: null,
+      clearLease: true,
+      updatedAt: now,
+    })
+  } else if (wf.status === 'WAITING_GATEWAY') {
+    await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'GatewaySettled', {
+      expectedFromStatuses: ['WAITING_GATEWAY'],
+      lastError: null,
+      clearLease: true,
+      updatedAt: now,
+    })
+  }
+  await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'PAUSED', 'AggregatePaused', {
+    expectedFromStatuses: ['READY', 'RUNNING', 'ROUTING'],
+    lastError,
+    clearLease: true,
+    updatedAt: now,
+  })
+}

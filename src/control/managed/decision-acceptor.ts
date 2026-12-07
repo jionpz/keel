@@ -643,7 +643,9 @@ function evaluateDecision(
     /(?:^|[._:/-])scope[._:/-]?expan/i.test(input.request.action_category) ||
     /(?:^|[._:/-])scope[._:/-]?expan/i.test(input.request.decision_key)
   const isExpandableScopeExpansion =
-    isScopeExpansion && input.request.constraints.includes('scope_expansion:expandable')
+    isScopeExpansion &&
+    (input.request.constraints.includes('scope_expansion:expandable') ||
+      input.request.constraints.includes('scope_expansion:repo_followup_eligible'))
   if (isScopeExpansion && !isExpandableScopeExpansion) {
     return ownerRequired(
       input,

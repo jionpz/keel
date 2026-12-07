@@ -33,6 +33,11 @@ import {
   openDecisionRequestForTicket,
   recheckTicketDecisionAuthority,
 } from './decision-store.js'
+import {
+  DEFAULT_NON_BUSINESS_COOLDOWN_MS,
+  type NonBusinessExitMetadata,
+  readNonBusinessExitState,
+} from './escalation-policy.js'
 import { isAllowedManagedTicketTransition } from './state-machine.js'
 import { loadTicketPackage, recordWorkflowStageEvidence } from './ticket-gates.js'
 import { stageGateDigest } from './ticket-protocol.js'
@@ -49,7 +54,11 @@ import {
   ticketEvent,
 } from './ticket-store.js'
 import { diffDigest, inspectTicketWorktree, listCommitsInRange } from './ticket-workspace.js'
-import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
+import {
+  invalidateNodeEvidence,
+  isolateWorkflowNodeOnNonBusinessExitInTx,
+  syncManagedWorkflowStatusInTx,
+} from './workflow-store.js'
 
 const VALID_SHA = /^[a-f0-9]{40}$/
 const TRUSTED_COLLABORATOR_PERMISSIONS = new Set(['admin', 'maintain', 'write'])
@@ -116,6 +125,12 @@ export type ReconcileHeadDriftResult =
       readonly reason: HeadDriftRejectionReason
       readonly detail: string
       readonly decisionRequestId: string
+    }
+  | {
+      readonly outcome: 'paused_cooldown'
+      readonly status: 'PAUSED'
+      readonly reason: 'HEAD_DRIFT_LIMIT'
+      readonly detail: string
     }
 
 function resolveReadyTransitionTrigger(
@@ -529,6 +544,29 @@ async function revokeTaskActionsAndTargetsInTx(
   )
 }
 
+function resolvePauseTransitionTrigger(
+  from: ManagedTicketStatus,
+): Parameters<typeof assertManagedTicketStatusTransition>[2] | null {
+  switch (from) {
+    case 'WAITING_GATEWAY':
+      return 'GatewayBlockedOrFailed'
+    case 'MERGING':
+      return 'MergePrBlockedOrUncertain'
+    case 'PAUSED':
+      return null
+    case 'READY':
+    case 'RUNNING':
+    case 'WAITING_HUMAN':
+    case 'PR_OPENED':
+    case 'CHECKING':
+    case 'PR_READY':
+    case 'PR_CHECKS_FAILED':
+      return 'PauseTicket'
+    default:
+      return null
+  }
+}
+
 async function rejectHeadDriftInTx(input: {
   readonly c: PoolClient
   readonly task: ManagedTicketTask
@@ -541,7 +579,12 @@ async function rejectHeadDriftInTx(input: {
   readonly trigger: HeadDriftTrigger
   readonly now: string
 }): Promise<
-  Result<Extract<ReconcileHeadDriftResult, { readonly outcome: 'rejected_waiting_human' }>>
+  Result<
+    Extract<
+      ReconcileHeadDriftResult,
+      { readonly outcome: 'rejected_waiting_human' | 'paused_cooldown' }
+    >
+  >
 > {
   const { c } = input
   const lockedTask = (
@@ -559,6 +602,95 @@ async function rejectHeadDriftInTx(input: {
       decisionRequestId: lockedTask.pending_decision_id,
     })
   }
+
+  // HEAD_DRIFT_LIMIT（非安全类越权）：high_autonomy 下先冷却 PAUSED，避免无意义阻塞人工
+  if (input.reason === 'HEAD_DRIFT_LIMIT') {
+    const repoBinding = await getRepoBinding(lockedTask.repo_id, c)
+    if (repoBinding?.autonomy_preset === 'high_autonomy') {
+      const pauseTrigger = resolvePauseTransitionTrigger(lockedTask.status)
+      if (lockedTask.status !== 'PAUSED' && pauseTrigger !== null) {
+        await revokeTaskActionsAndTargetsInTx(
+          c,
+          lockedTask.id,
+          'PR_HEAD_DRIFT',
+          input.detail,
+          input.now,
+        )
+        assertManagedTicketStatusTransition(lockedTask.status, 'PAUSED', pauseTrigger)
+        const prevExit = readNonBusinessExitState(lockedTask.handoff)
+        const cooldownAttempts =
+          prevExit?.code === 'HEAD_DRIFT_LIMIT' ? prevExit.cooldown_attempts + 1 : 1
+        const nextRetryAt = new Date(
+          (Date.parse(input.now) || Date.now()) + DEFAULT_NON_BUSINESS_COOLDOWN_MS,
+        ).toISOString()
+        const exitMeta: NonBusinessExitMetadata = {
+          attribution: 'transient_resource_unavailable',
+          code: 'HEAD_DRIFT_LIMIT',
+          reason: input.detail,
+          retry_condition: 'remote_branch_stabilized_after_cooldown',
+          next_retry_at: nextRetryAt,
+          cooldown_attempts: cooldownAttempts,
+          exited_at: input.now,
+        }
+        const handoff = buildHandoffAfterHeadDrift(lockedTask.handoff, {
+          head_drift_rejection: {
+            reason: input.reason,
+            detail: input.detail,
+            trigger: input.trigger,
+            local_head_sha: input.localHeadSha,
+            observed_head_sha: input.observedHeadSha,
+            pr_number: input.prNumber ?? null,
+            rejected_at: input.now,
+          },
+          supervision: {
+            ...(objectRecord(objectRecord(lockedTask.handoff)?.supervision) ?? {}),
+            non_business_exit: exitMeta,
+          },
+        })
+        const lastError = `HEAD_DRIFT_LIMIT: ${input.detail}`.slice(0, 2000)
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED',
+               pending_decision_id=NULL,
+               pending_decision_revision=NULL,
+               control_generation=control_generation+1,
+               handoff=$2::jsonb,
+               lease_token=NULL,
+               lease_until=NULL,
+               last_error=$3,
+               updated_at=$4
+           WHERE id=$1`,
+          [lockedTask.id, JSON.stringify(handoff), lastError, input.now],
+        )
+        await isolateWorkflowNodeOnNonBusinessExitInTx(c, lockedTask.id, lastError, input.now)
+        await ticketEvent(c, lockedTask.id, 'ManagedTicketPaused', {
+          code: 'HEAD_DRIFT_LIMIT',
+          detail: input.detail,
+          nonBusinessExit: exitMeta,
+        })
+        await ticketEvent(c, lockedTask.id, 'ManagedHeadDriftRejected', {
+          reason: input.reason,
+          detail: input.detail,
+          trigger: input.trigger,
+          localHeadSha: input.localHeadSha,
+          observedHeadSha: input.observedHeadSha,
+          prNumber: input.prNumber ?? null,
+          targetId: input.targetId ?? null,
+          nonBusinessExit: true,
+          attribution: exitMeta.attribution,
+          ownerOnly: false,
+          nextRetryAt,
+        })
+        return ok({
+          outcome: 'paused_cooldown',
+          status: 'PAUSED',
+          reason: 'HEAD_DRIFT_LIMIT',
+          detail: input.detail,
+        })
+      }
+    }
+  }
+
   const humanTrigger = resolveWaitingHumanTransitionTrigger(lockedTask.status)
   if (
     humanTrigger === null ||

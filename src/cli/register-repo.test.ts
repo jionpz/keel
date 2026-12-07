@@ -875,4 +875,117 @@ describe('Zero-Touch Merge 红线仓库配置', () => {
     expect(explicitRes.exitCode, explicitRes.stderr).toBeUndefined()
     expect(await readEngine(explicitUrl)).toBe('managed')
   })
+
+  it('high-autonomy 敏感代码防降级：缺 profile 时保留敏感 protected_paths 并告警；拒绝绕过；补配 profile 自动升级加审（#374）', async () => {
+    const readGov = async (url: string) => {
+      const q = await asOwner((c) =>
+        c.query<{
+          autonomy_preset: string
+          protected_paths: string[] | null
+          max_auto_merge_files: number
+          elevated_review: string
+          elevated_paths: string[] | null
+          elevated_review_profile: string | null
+        }>(
+          `SELECT autonomy_preset, protected_paths, max_auto_merge_files,
+                  elevated_review, elevated_paths, elevated_review_profile
+           FROM repo WHERE remote_url=$1`,
+          [url],
+        ),
+      )
+      return q.rows[0]
+    }
+
+    // 1. 缺 profile 的 high-autonomy 注册：必须保留敏感 protected_paths 且警告
+    const noProfUrl = remote('ha-no-profile')
+    const rNoProf = await run([
+      noProfUrl,
+      '--autonomy-preset',
+      'high-autonomy',
+      '--owner',
+      'alice',
+      '--confirm',
+    ])
+    expect(rNoProf.exitCode, rNoProf.stderr).toBeUndefined()
+    expect(rNoProf.warn).toContain('--elevated-review-profile')
+    expect(await readGov(noProfUrl)).toEqual({
+      autonomy_preset: 'high_autonomy',
+      protected_paths: ['.github/workflows/**', 'migrations/**', 'docs/schemas/**'],
+      max_auto_merge_files: 0,
+      elevated_review: 'off',
+      elevated_paths: null,
+      elevated_review_profile: null,
+    })
+
+    // 2. 无 profile 时企图 --protected-paths none 或 --elevated-review off 绕过 -> 拒绝
+    const rBypassNone = await run([
+      noProfUrl,
+      '--autonomy-preset',
+      'high-autonomy',
+      '--owner',
+      'alice',
+      '--confirm',
+      '--protected-paths',
+      'none',
+    ])
+    expect(rBypassNone.exitCode).toBe(1)
+
+    const rBypassOff = await run([
+      noProfUrl,
+      '--autonomy-preset',
+      'high-autonomy',
+      '--owner',
+      'alice',
+      '--confirm',
+      '--elevated-review',
+      'off',
+    ])
+    expect(rBypassOff.exitCode).toBe(1)
+
+    // 3. 补配 --elevated-review-profile 与自定义 --elevated-paths -> 取并集并解锁降级 protected_paths
+    const rWithProf = await run([
+      noProfUrl,
+      '--elevated-review-profile',
+      'strong-reviewer',
+      '--elevated-paths',
+      'src/auth/**',
+    ])
+    expect(rWithProf.exitCode, rWithProf.stderr).toBeUndefined()
+    expect(await readGov(noProfUrl)).toEqual({
+      autonomy_preset: 'high_autonomy',
+      protected_paths: [],
+      max_auto_merge_files: 0,
+      elevated_review: 'on',
+      elevated_paths: ['src/auth/**', '.github/workflows/**', 'migrations/**', 'docs/schemas/**'],
+      elevated_review_profile: 'strong-reviewer',
+    })
+
+    // 4. 新建仓库直接带 --elevated-review-profile 与自定义 --elevated-paths
+    const freshUrl = remote('ha-fresh-profile')
+    const rFresh = await run([
+      freshUrl,
+      '--autonomy-preset',
+      'high-autonomy',
+      '--owner',
+      'alice',
+      '--confirm',
+      '--elevated-review-profile',
+      'strong-reviewer',
+      '--elevated-paths',
+      'src/core/**',
+    ])
+    expect(rFresh.exitCode, rFresh.stderr).toBeUndefined()
+    expect(await readGov(freshUrl)).toEqual({
+      autonomy_preset: 'high_autonomy',
+      protected_paths: [],
+      max_auto_merge_files: 0,
+      elevated_review: 'on',
+      elevated_paths: ['src/core/**', '.github/workflows/**', 'migrations/**', 'docs/schemas/**'],
+      elevated_review_profile: 'strong-reviewer',
+    })
+
+    // 5. 已配置 profile 时传入 --elevated-review off 仍被拒绝
+    const rDisableElevated = await run([freshUrl, '--elevated-review', 'off'])
+    expect(rDisableElevated.exitCode).toBe(1)
+  })
 })

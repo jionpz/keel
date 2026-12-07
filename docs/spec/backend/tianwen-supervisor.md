@@ -93,3 +93,21 @@
    - 主备路由均遇瞬态或格式失败时，释放 `PROCESSING` 请求并按幂等键与指数退避（尊重 `Retry-After`、夹紧 `[baseBackoffMs, maxBackoffMs]`）写入 `handoff.supervision.failover`（普通决策写入 `handoff.tianwen_failover`），保留原始故障上下文且**不误扣代码返工次数（`attempts` / `rework_count`）与监督救援预算**。
    - 冷却期内确定性恢复与其他仓库任务照常运行；到期后自动重排，长期永久不可用或超尝试/成本硬上限时明确隔离（写入 `isolated_at` 与原因码）停转，不阻塞独立兄弟节点。
 3. **跨入口统一接线**：`keel serve`（`src/cli/service.ts`）、`keel managed supervise-once`（`src/cli/managed.ts`）与 Console（`src/cli/console.ts`）均通过 `src/cli/supervisor-runtime.ts` 与 `src/shared/runtime-version.ts` 统一透传 `allowedProfiles`、`runtimeVersion` 与同源 `decide` 路由。
+
+---
+
+## 6. 已有 `WAITING_HUMAN` 再评估、7 类归因与受控扩圈子工作流（#374）
+
+> 纯策略源位于 `src/control/managed/escalation-policy.ts`，状态机新增 `MT-064`（`WAITING_HUMAN → PR_READY`，触发器 `PolicyReevalRequeueMerge`），复用 `decision-store.ts`、`ticket-scope.ts`、`workflow-store.ts` 与 `tianwen-supervisor.ts` 闭环。
+
+1. **7 类结构化归因（`attributeEscalation`）**：
+   - 严格基于结构化请求元数据（`action_category`、`kind`、`impact`）、repo 治理配置、有效 `DelegationPolicyVersion` / `ProjectDecision`、已验证 PR/checks/review/git 事实与安全拒绝码划分 7 类：`real_business_tradeoff`、`missing_or_denied_authority`、`explicit_operator_pause`、`mechanically_recoverable_fault`、`delegatable_within_policy`、`transient_resource_unavailable`、`no_feasible_path`。
+   - **禁止使用错误文本正则或主观模型信心做放行依据**；凡保留人工等待（`ownerOnly = true`）均产出可解释的中文 `ownerOnlyReason` 与 `evidenceSummary`，并在事件流记录 `ManagedHumanEscalationAttributed`。
+2. **已有 `WAITING_HUMAN` 存量请求有界再评估（`tryReevaluateWaitingHuman`）**：
+   - `selectAnomalyCandidates` 在 `repo` 高自治开关开启、新策略/项目决定发布、红线/加审配置变化、或 epoch 摘要变化 / `recheck_after` 到期时将存量 `WAITING_HUMAN` 纳入有界巡检（受每请求 `MAX_HUMAN_REEVALS_PER_REQUEST = 3` 上限、SQL 游标与公平队列保护）；
+   - **严格不变量**：绝不抢占活跃 `PROCESSING` 租约，绝不覆写已有 `human_confirmed` 裁决，绝不绕过 `explicit_operator_pause`、`must_stop`、显式 `protected_paths`、`revoked` 策略、过期请求或伪造 `input_digest`；
+   - 根据 `recommendedExit` 分发：`requeue_merge_gate` 取消陈旧红线待决并经 `MT-064` 回到 `PR_READY`；`requeue_elevated_review` 清降级标记后经 `MT-008` 回到 `READY/review` 补跑绑定精确 SHA 的加强评审；`cooldown_pause` / `terminate_failed` 按 `MT-035` / `MT-062` 干净退出；可委托技术决策经 `supersedeDecisionRequestForReevalInTx`（`SUPERSEDED → revision + 1`）交由 `runTicketTianwen` 在既有验收链重判。
+3. **非业务故障与预算耗尽干净退出**：
+   - 高自治下 `CHECK_REOBSERVE_EXHAUSTED`（授权有效时）、`HEAD_DRIFT_LIMIT` 先进入受控冷却 `PAUSED`（写入 `handoff.supervision.non_business_exit`）；`CI_REWORK_LIMIT`、`ATTEMPT_LIMIT`、冷却上限耗尽以及天问监督救援预算耗尽不再制造无意义 `WAITING_HUMAN` 或伪成功 `CANCELLED`，而是通过 `MT-061` / `MT-062` / `MT-007` / `MT-033` 安全终结为 `FAILED`（保留在 `evaluateAutonomy` 自治分母）并调用 `isolateWorkflowNodeOnNonBusinessExitInTx` 释放同工作流独立兄弟节点继续推进。
+4. **受控跨工作流技术扩圈（`spawnControlledScopeFollowupWorkflowInTx`）**：
+   - 当技术必需扩圈路径超出当前 `workflow.scope_paths`，同时满足：**全部落入所有者预授权 `repo.default_scope_paths`、不命中 `protected_paths` 与敏感代码路径、未改变目标/生产风险、存在未撤销严格 `scope:` 委托策略、且通过 `findParallelActiveScopeConflictsInTx` 无活跃并行写冲突**时，在不变更已执行父工作流图（`docs/managed-state-machine.md`）的前提下插入关联 `ROUTING` 子工作流，并将当前任务置为 `PAUSED`（`SCOPE_FOLLOWUP_WORKFLOW:<childWorkflowId>`）；任一条件不满足或存在并行冲突立即 fail-closed 退回 `WAITING_HUMAN`。

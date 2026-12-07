@@ -766,6 +766,9 @@ export async function validateReviewStageResult(input: {
 
     const governance = evaluateMergeGovernance({
       changedFiles: changedForGovernance.value,
+      ...(repoBinding?.autonomy_preset === undefined
+        ? {}
+        : { autonomyPreset: repoBinding.autonomy_preset }),
       redline: {
         protectedPaths: repoBinding?.protected_paths ?? null,
         maxAutoMergeFiles: repoBinding?.max_auto_merge_files ?? DEFAULT_MAX_AUTO_MERGE_FILES,

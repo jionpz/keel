@@ -1,0 +1,1230 @@
+/**
+ * 人工请求结构化归因、有界再评估与非业务故障退出纯策略（#374）。
+ *
+ * 约束：
+ *   - 100% 纯模块：禁止引入 Node I/O、数据库或环境读取；
+ *   - 归因严格依据结构化请求元数据、风险等级、已验证事实与统一 DelegationPolicy，
+ *     绝不依赖错误文本正则或模型主观信心；
+ *   - 绝不覆写已确认的人工裁决、绝不绕过显式暂停/撤销/保护路径/真实业务取舍。
+ */
+
+import type {
+  DecisionRequest,
+  DecisionResolution,
+  DelegationPolicyVersion,
+  ProjectDecision,
+  TianwenProposal,
+} from '../../generated/managed.js'
+import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import {
+  type AutonomyPreset,
+  type ElevatedReviewMode,
+  effectiveProtectedPaths,
+  evaluateMergeGovernance,
+  HIGH_AUTONOMY_SENSITIVE_CODE_PATHS,
+  matchesProtectedPath,
+  type RepoElevatedReviewPolicy,
+} from '../../shared/redline-policy.js'
+import { isManualPauseError } from './liveness-policy.js'
+
+export const MAX_HUMAN_REEVALS_PER_REQUEST = 3
+export const DEFAULT_NON_BUSINESS_COOLDOWN_MS = 5 * 60 * 1000
+export const MAX_NON_BUSINESS_COOLDOWN_RETRIES = 2
+export const SCOPE_FOLLOWUP_ERROR_PREFIX = 'SCOPE_FOLLOWUP_WORKFLOW:'
+
+export type EscalationAttributionClass =
+  | 'real_business_tradeoff'
+  | 'missing_or_denied_authority'
+  | 'explicit_operator_pause'
+  | 'mechanically_recoverable_fault'
+  | 'delegatable_within_policy'
+  | 'transient_resource_unavailable'
+  | 'no_feasible_path'
+
+export type EscalationRecommendedExit =
+  | 'keep_waiting_human'
+  | 'reevaluate_with_tianwen'
+  | 'requeue_merge_gate'
+  | 'requeue_elevated_review'
+  | 'propose_repo_scope_followup'
+  | 'cooldown_pause'
+  | 'terminate_failed'
+
+export interface HumanEscalationReevalState {
+  readonly request_id: string
+  readonly last_evaluated_revision: number
+  readonly repo_config_tag: string
+  readonly policy_epoch_tag: string
+  readonly fact_epoch_tag: string
+  readonly reeval_count: number
+  readonly last_evaluated_at: string
+  readonly recheck_after: string | null
+  readonly last_attribution: EscalationAttributionClass
+  readonly last_owner_only: boolean
+  readonly last_reason: string
+}
+
+export interface NonBusinessExitMetadata {
+  readonly attribution: 'transient_resource_unavailable' | 'no_feasible_path'
+  readonly code: string
+  readonly reason: string
+  readonly retry_condition: string
+  readonly next_retry_at: string | null
+  readonly cooldown_attempts: number
+  readonly exited_at: string
+}
+
+export interface ScopeFollowupMetadata {
+  readonly child_workflow_id: string
+  readonly parent_workflow_id: string
+  readonly requested_paths: readonly string[]
+  readonly repo_default_scope_paths: readonly string[]
+  readonly created_at: string
+}
+
+export interface ParallelTaskScope {
+  readonly taskId: string
+  readonly ticketId: string
+  readonly scopePaths: readonly string[]
+}
+
+export interface ParallelScopeConflict {
+  readonly taskId: string
+  readonly ticketId: string
+  readonly candidatePath: string
+  readonly conflictingScope: string
+}
+
+export interface RequestPolicyCoverage {
+  readonly hasDeny: boolean
+  readonly hasOwnerRequired: boolean
+  readonly hasDelegatedCoverage: boolean
+  readonly hasLiteralDecisionCoverage: boolean
+  readonly hasRevokedPolicy: boolean
+  readonly matchedPolicyIds: readonly string[]
+  readonly deniedReasons: readonly string[]
+  readonly ownerRequiredReasons: readonly string[]
+}
+
+export interface MergeGovernanceReevalFacts {
+  readonly changedFiles: readonly string[]
+  readonly hasReadyChecks: boolean
+  readonly hasQualifyingElevatedReview: boolean
+  readonly hadTransientElevatedUnavailable: boolean
+  readonly hasMergePolicyAuthority: boolean
+}
+
+export interface ScopeExpansionReevalFacts {
+  readonly isScopeExpansion: boolean
+  readonly requestedPaths: readonly string[]
+  readonly workflowScopePaths: readonly string[]
+  readonly repoDefaultScopePaths: readonly string[] | null
+  readonly parallelConflicts: readonly ParallelScopeConflict[]
+}
+
+export interface EscalationAttributionFacts {
+  readonly projectId: string
+  readonly repoAutonomyPreset: AutonomyPreset
+  readonly repoProtectedPaths: readonly string[] | null
+  readonly repoMaxAutoMergeFiles: number
+  readonly repoElevatedReview: RepoElevatedReviewPolicy
+  readonly lastErrorCode: string | null
+  readonly lastError: string | null
+  readonly hasManualPauseEvent: boolean
+  readonly hasHumanConfirmedResolution: boolean
+  readonly request: DecisionRequest
+  readonly latestResolution: DecisionResolution | null
+  readonly latestProposal: TianwenProposal | null
+  readonly activePolicies: readonly DelegationPolicyVersion[]
+  readonly allPolicies: readonly DelegationPolicyVersion[]
+  readonly activeDecisions: readonly ProjectDecision[]
+  readonly mergeGovernance: MergeGovernanceReevalFacts | null
+  readonly scopeExpansion: ScopeExpansionReevalFacts | null
+  readonly authValidForChecks: boolean | null
+  readonly headDriftReason: string | null
+  readonly nowIso: string
+  readonly nonBusinessCooldownAttempts?: number
+}
+
+export interface EscalationAttributionResult {
+  readonly attribution: EscalationAttributionClass
+  readonly ownerOnly: boolean
+  readonly reevaluatable: boolean
+  readonly recommendedExit: EscalationRecommendedExit
+  readonly ownerOnlyReason: string
+  readonly recheckAfter: string | null
+  readonly evidenceSummary: readonly string[]
+}
+
+const REVERSIBILITY_RANK = {
+  reversible: 0,
+  partially_reversible: 1,
+  irreversible: 2,
+} as const
+
+const SECURITY_HEAD_DRIFT_REASONS = new Set([
+  'UNTRUSTED_COMMIT_SOURCE',
+  'SCOPE_VIOLATION',
+  'PROTECTED_PATH_TOUCHED',
+  'EVIL_MERGE',
+  'NON_FAST_FORWARD',
+  'AUTHORIZATION_CHANGED',
+])
+
+const SCOPE_EXPANSION_CATEGORY_RE = /(?:^|[._:/-])scope[._:/-]?expan/i
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function parseMs(value: string | undefined | null): number | null {
+  if (typeof value !== 'string' || value.trim() === '') return null
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? ms : null
+}
+
+function isRecordActiveAt(
+  validFrom: string,
+  validUntil: string | undefined,
+  revokedAt: string | undefined,
+  supersededBy: string | undefined,
+  nowMs: number,
+): boolean {
+  const from = parseMs(validFrom)
+  if (from === null || from > nowMs || revokedAt !== undefined || supersededBy !== undefined) {
+    return false
+  }
+  if (validUntil === undefined) return true
+  const until = parseMs(validUntil)
+  return until !== null && nowMs < until
+}
+
+function fieldMatches(values: readonly string[], target: string): boolean {
+  return values.includes('*') || values.includes(target)
+}
+
+function selectorMatches(selector: string, resource: string): boolean {
+  if (selector === '*') return true
+  if (!selector.includes('*')) return selector.length > 0 && selector === resource
+  if (selector.endsWith('*') && !selector.slice(0, -1).includes('*')) {
+    return resource.startsWith(selector.slice(0, -1))
+  }
+  return false
+}
+
+function resourcesMatch(selectors: readonly string[], resources: readonly string[]): boolean {
+  return (
+    resources.length > 0 &&
+    resources.every((resource) => selectors.some((selector) => selectorMatches(selector, resource)))
+  )
+}
+
+function policyRuleMatchesRequest(
+  rule: DelegationPolicyVersion['rules'][number],
+  request: DecisionRequest,
+): boolean {
+  return (
+    fieldMatches(rule.decision_kinds, request.kind) &&
+    fieldMatches(rule.actions, request.action_category) &&
+    fieldMatches(rule.environments, request.impact.environment) &&
+    REVERSIBILITY_RANK[request.impact.reversibility] <= REVERSIBILITY_RANK[rule.reversibility] &&
+    resourcesMatch(rule.resource_selectors, request.impact.affected_resources) &&
+    rule.impact_limits.environments.includes(request.impact.environment) &&
+    rule.impact_limits.reversibilities.includes(request.impact.reversibility) &&
+    request.impact.affected_resources.length <= rule.impact_limits.max_affected_resources
+  )
+}
+
+function exactApprovalRule(rule: DelegationPolicyVersion['rules'][number]): boolean {
+  const exact = (values: readonly string[]) => values.every((value) => !value.includes('*'))
+  return (
+    exact(rule.decision_kinds) &&
+    exact(rule.actions) &&
+    exact(rule.resource_selectors) &&
+    exact(rule.environments)
+  )
+}
+
+function addCooldownIso(nowIso: string, deltaMs: number): string {
+  const base = parseMs(nowIso) ?? 0
+  return new Date(base + deltaMs).toISOString()
+}
+
+export function pureScopeAllows(scope: string, targetPath: string): boolean {
+  return scope === '*' || targetPath === scope || targetPath.startsWith(`${scope}/`)
+}
+
+export function scopePathsOverlap(left: string, right: string): boolean {
+  return pureScopeAllows(left, right) || pureScopeAllows(right, left)
+}
+
+export function findParallelScopeConflicts(
+  candidatePaths: readonly string[],
+  activeOthers: readonly ParallelTaskScope[],
+): readonly ParallelScopeConflict[] {
+  const conflicts: ParallelScopeConflict[] = []
+  const seen = new Set<string>()
+  for (const candidatePath of candidatePaths) {
+    for (const other of activeOthers) {
+      for (const conflictingScope of other.scopePaths) {
+        if (scopePathsOverlap(candidatePath, conflictingScope)) {
+          const key = `${other.taskId}|${candidatePath}|${conflictingScope}`
+          if (!seen.has(key)) {
+            seen.add(key)
+            conflicts.push({
+              taskId: other.taskId,
+              ticketId: other.ticketId,
+              candidatePath,
+              conflictingScope,
+            })
+          }
+        }
+      }
+    }
+  }
+  return conflicts
+}
+
+export function readHumanReevalState(handoff: unknown): HumanEscalationReevalState | null {
+  const root = asObject(handoff)
+  const sup = asObject(root?.supervision)
+  const raw = asObject(sup?.human_reeval)
+  if (raw === null || typeof raw.request_id !== 'string') return null
+  const count =
+    typeof raw.reeval_count === 'number' && Number.isFinite(raw.reeval_count)
+      ? Math.max(0, Math.trunc(raw.reeval_count))
+      : 0
+  return {
+    request_id: raw.request_id,
+    last_evaluated_revision:
+      typeof raw.last_evaluated_revision === 'number' ? raw.last_evaluated_revision : 1,
+    repo_config_tag: typeof raw.repo_config_tag === 'string' ? raw.repo_config_tag : '',
+    policy_epoch_tag: typeof raw.policy_epoch_tag === 'string' ? raw.policy_epoch_tag : '',
+    fact_epoch_tag: typeof raw.fact_epoch_tag === 'string' ? raw.fact_epoch_tag : '',
+    reeval_count: count,
+    last_evaluated_at:
+      typeof raw.last_evaluated_at === 'string'
+        ? raw.last_evaluated_at
+        : '1970-01-01T00:00:00.000Z',
+    recheck_after: typeof raw.recheck_after === 'string' ? raw.recheck_after : null,
+    last_attribution:
+      typeof raw.last_attribution === 'string'
+        ? (raw.last_attribution as EscalationAttributionClass)
+        : 'missing_or_denied_authority',
+    last_owner_only: raw.last_owner_only === true,
+    last_reason: typeof raw.last_reason === 'string' ? raw.last_reason : '',
+  }
+}
+
+export function readNonBusinessExitState(handoff: unknown): NonBusinessExitMetadata | null {
+  const root = asObject(handoff)
+  const sup = asObject(root?.supervision)
+  const raw = asObject(sup?.non_business_exit)
+  if (raw === null || typeof raw.code !== 'string' || typeof raw.reason !== 'string') return null
+  return {
+    attribution:
+      raw.attribution === 'transient_resource_unavailable'
+        ? 'transient_resource_unavailable'
+        : 'no_feasible_path',
+    code: raw.code,
+    reason: raw.reason,
+    retry_condition: typeof raw.retry_condition === 'string' ? raw.retry_condition : '',
+    next_retry_at: typeof raw.next_retry_at === 'string' ? raw.next_retry_at : null,
+    cooldown_attempts:
+      typeof raw.cooldown_attempts === 'number' && Number.isFinite(raw.cooldown_attempts)
+        ? Math.max(0, Math.trunc(raw.cooldown_attempts))
+        : 0,
+    exited_at: typeof raw.exited_at === 'string' ? raw.exited_at : '',
+  }
+}
+
+export function readScopeFollowupState(handoff: unknown): ScopeFollowupMetadata | null {
+  const root = asObject(handoff)
+  const sup = asObject(root?.supervision)
+  const raw = asObject(sup?.scope_followup)
+  if (raw === null || typeof raw.child_workflow_id !== 'string') return null
+  return {
+    child_workflow_id: raw.child_workflow_id,
+    parent_workflow_id: typeof raw.parent_workflow_id === 'string' ? raw.parent_workflow_id : '',
+    requested_paths: Array.isArray(raw.requested_paths)
+      ? raw.requested_paths.filter((p): p is string => typeof p === 'string')
+      : [],
+    repo_default_scope_paths: Array.isArray(raw.repo_default_scope_paths)
+      ? raw.repo_default_scope_paths.filter((p): p is string => typeof p === 'string')
+      : [],
+    created_at: typeof raw.created_at === 'string' ? raw.created_at : '',
+  }
+}
+
+export function computeRepoConfigTag(repo: {
+  readonly autonomy_preset: AutonomyPreset
+  readonly protected_paths: readonly string[] | null
+  readonly max_auto_merge_files: number
+  readonly elevated_review: ElevatedReviewMode
+  readonly elevated_paths: readonly string[] | null
+  readonly elevated_review_profile: string | null
+  readonly elevated_review_passes: number
+  readonly default_scope_paths: readonly string[] | null
+}): string {
+  return sha256CanonicalJson({
+    autonomy_preset: repo.autonomy_preset,
+    protected_paths: repo.protected_paths,
+    max_auto_merge_files: repo.max_auto_merge_files,
+    elevated_review: repo.elevated_review,
+    elevated_paths: repo.elevated_paths,
+    elevated_review_profile: repo.elevated_review_profile,
+    elevated_review_passes: repo.elevated_review_passes,
+    default_scope_paths: repo.default_scope_paths,
+  })
+}
+
+export function computePolicyEpochTag(
+  policies: readonly DelegationPolicyVersion[],
+  decisions: readonly ProjectDecision[],
+): string {
+  return sha256CanonicalJson({
+    policies: policies
+      .map((p) => ({
+        id: p.id,
+        version: p.version,
+        revoked_at: p.revoked_at ?? null,
+        superseded_by: p.superseded_by ?? null,
+        valid_until: p.valid_until ?? null,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+    decisions: decisions
+      .map((d) => ({
+        id: d.id,
+        version: d.version,
+        revoked_at: d.revoked_at ?? null,
+        superseded_by: d.superseded_by ?? null,
+        valid_until: d.valid_until ?? null,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  })
+}
+
+export function computeFactEpochTag(facts: {
+  readonly controlGeneration: number
+  readonly prHeadSha: string | null
+  readonly checkTargetStatus: string | null
+  readonly checkUpdatedAt: string | null
+  readonly qualifyingReviewHead: string | null
+  readonly elevatedReviewProfile: string | null
+  readonly elevatedReviewUnavailable: boolean
+}): string {
+  return sha256CanonicalJson(facts)
+}
+
+export function evaluateRequestPolicyCoverage(
+  request: DecisionRequest,
+  allPolicies: readonly DelegationPolicyVersion[],
+  activeDecisions: readonly ProjectDecision[],
+  nowIso: string,
+): RequestPolicyCoverage {
+  const nowMs = parseMs(nowIso) ?? 0
+  const activePolicies = allPolicies.filter(
+    (p) =>
+      p.project_id === request.project_id &&
+      p.approved_by_owner.trim() !== '' &&
+      isRecordActiveAt(p.valid_from, p.valid_until, p.revoked_at, p.superseded_by, nowMs),
+  )
+  const hasRevokedPolicy = allPolicies.some(
+    (p) => p.project_id === request.project_id && p.revoked_at !== undefined,
+  )
+
+  const matchingLiteralDecision = activeDecisions.some(
+    (d) =>
+      d.project_id === request.project_id &&
+      d.source_type === 'owner_confirmed' &&
+      d.decision_key === request.decision_key &&
+      isRecordActiveAt(d.valid_from, d.valid_until, d.revoked_at, d.superseded_by, nowMs) &&
+      fieldMatches(d.scope.decision_kinds, request.kind) &&
+      fieldMatches(d.scope.actions, request.action_category) &&
+      fieldMatches(d.scope.environments, request.impact.environment) &&
+      fieldMatches(d.scope.reversibilities, request.impact.reversibility) &&
+      resourcesMatch(d.scope.resource_selectors, request.impact.affected_resources),
+  )
+
+  let hasDeny = false
+  let hasOwnerRequired = false
+  let hasDelegatedCoverage = false
+  const matchedPolicyIds: string[] = []
+  const deniedReasons: string[] = []
+  const ownerRequiredReasons: string[] = []
+
+  const isApproval = request.kind === 'approval'
+  const isScopeExpansion =
+    request.constraints.some((c) => c.startsWith('scope_expansion:')) ||
+    SCOPE_EXPANSION_CATEGORY_RE.test(request.action_category) ||
+    SCOPE_EXPANSION_CATEGORY_RE.test(request.decision_key)
+
+  for (const policy of activePolicies) {
+    const matchedRules = policy.rules.filter((rule) => policyRuleMatchesRequest(rule, request))
+    if (matchedRules.length === 0) continue
+    matchedPolicyIds.push(`${policy.policy_id}@v${policy.version}`)
+    for (const rule of matchedRules) {
+      if (rule.mode === 'deny') {
+        hasDeny = true
+        deniedReasons.push(`策略 ${policy.policy_id}@v${policy.version} 规则 ${rule.id} 明确禁止`)
+      } else if (rule.mode === 'owner_required') {
+        hasOwnerRequired = true
+        ownerRequiredReasons.push(
+          `策略 ${policy.policy_id}@v${policy.version} 规则 ${rule.id} 要求所有者决定`,
+        )
+      } else {
+        const approvalOk = !isApproval || exactApprovalRule(rule)
+        const scopeOk =
+          !isScopeExpansion ||
+          rule.resource_selectors.every((s) => s.startsWith('scope:') && s.length > 6)
+        if (approvalOk && scopeOk) {
+          hasDelegatedCoverage = true
+        }
+      }
+    }
+  }
+
+  return {
+    hasDeny,
+    hasOwnerRequired,
+    hasDelegatedCoverage: !hasDeny && !hasOwnerRequired && hasDelegatedCoverage,
+    hasLiteralDecisionCoverage: matchingLiteralDecision,
+    hasRevokedPolicy,
+    matchedPolicyIds,
+    deniedReasons,
+    ownerRequiredReasons,
+  }
+}
+
+/**
+ * 判断处于 WAITING_HUMAN 的请求是否具备高自治自动委托策略覆盖（用于 merge_pr.redline / elevated 等评估）。
+ */
+export function hasActiveDelegatedMergeAuthority(
+  policies: readonly DelegationPolicyVersion[],
+  projectId: string,
+  remoteUrl: string,
+  defaultBranch: string,
+  nowIso: string,
+): boolean {
+  const nowMs = parseMs(nowIso) ?? 0
+  const active = policies.filter(
+    (p) =>
+      p.project_id === projectId &&
+      p.approved_by_owner.trim() !== '' &&
+      isRecordActiveAt(p.valid_from, p.valid_until, p.revoked_at, p.superseded_by, nowMs),
+  )
+  let hasDenyOrOwner = false
+  let hasDelegated = false
+  for (const policy of active) {
+    for (const rule of policy.rules) {
+      const actionMatch = rule.actions.includes('merge_pr')
+      const envMatch =
+        rule.environments.includes('production') &&
+        rule.impact_limits.environments.includes('production')
+      const selectorMatch =
+        rule.resource_selectors.includes(remoteUrl) &&
+        rule.resource_selectors.includes(`base:${defaultBranch}`)
+      if (!actionMatch || !envMatch || !selectorMatch) continue
+      if (rule.mode === 'deny' || rule.mode === 'owner_required') {
+        hasDenyOrOwner = true
+      } else if (
+        rule.mode === 'delegated' &&
+        rule.actions.every((a) => !a.includes('*')) &&
+        rule.resource_selectors.every((s) => !s.includes('*')) &&
+        rule.environments.every((e) => !e.includes('*')) &&
+        rule.decision_kinds.every((k) => !k.includes('*'))
+      ) {
+        hasDelegated = true
+      }
+    }
+  }
+  return !hasDenyOrOwner && hasDelegated
+}
+
+const POLICY_STRICTNESS = {
+  delegated: 0,
+  owner_required: 1,
+  deny: 2,
+} as const
+
+/** 校验候选路径列表是否已在有效且未撤销的 `DelegationPolicy` 中获明确 `scope:` 委托授权。 */
+export function hasDelegatedScopeExpansionAuthority(
+  projectId: string,
+  candidatePaths: readonly string[],
+  now: string,
+  policies: readonly DelegationPolicyVersion[],
+): boolean {
+  if (candidatePaths.length === 0) return false
+  const nowMs = parseMs(now)
+  if (nowMs === null) return false
+  const resources = candidatePaths.map((path) => `scope:${path}`)
+
+  const matching = policies
+    .filter(
+      (policy) =>
+        policy.project_id === projectId &&
+        policy.approved_by_owner.trim() !== '' &&
+        isRecordActiveAt(
+          policy.valid_from,
+          policy.valid_until,
+          policy.revoked_at,
+          policy.superseded_by,
+          nowMs,
+        ),
+    )
+    .flatMap((policy) =>
+      policy.rules.filter((rule) => {
+        const kindMatches =
+          rule.decision_kinds.includes('*') || rule.decision_kinds.includes('design')
+        const envMatches =
+          (rule.environments.includes('*') || rule.environments.includes('local')) &&
+          rule.impact_limits.environments.includes('local')
+        const revAllowed =
+          REVERSIBILITY_RANK.partially_reversible <= REVERSIBILITY_RANK[rule.reversibility] &&
+          rule.impact_limits.reversibilities.includes('partially_reversible')
+        const withinResourceLimit = resources.length <= rule.impact_limits.max_affected_resources
+        const allResourcesMatch = resources.every((resource) =>
+          rule.resource_selectors.some((selector) => selectorMatches(selector, resource)),
+        )
+        return kindMatches && envMatches && revAllowed && withinResourceLimit && allResourcesMatch
+      }),
+    )
+
+  if (matching.length === 0) return false
+  const strictest = matching.reduce<'delegated' | 'owner_required' | 'deny'>(
+    (current, rule) =>
+      POLICY_STRICTNESS[rule.mode] > POLICY_STRICTNESS[current] ? rule.mode : current,
+    'delegated',
+  )
+  if (strictest !== 'delegated') return false
+
+  return matching.some(
+    (rule) =>
+      rule.mode === 'delegated' &&
+      rule.resource_selectors.every(
+        (selector) => selector.startsWith('scope:') && selector.length > 6,
+      ),
+  )
+}
+
+function isPolicyAbsenceMissingAuthorityOnly(
+  request: DecisionRequest,
+  proposal: TianwenProposal | null,
+  policyCoverage: RequestPolicyCoverage,
+): boolean {
+  if (proposal === null) return false
+  if (proposal.unresolved_conflicts.length > 0) return false
+  if (request.kind === 'approval' && request.impact.environment === 'production') return false
+  if (request.action_category === 'business_tradeoff') return false
+  if (proposal.supervision_plan?.fault_class === 'business_or_redline_stop') return false
+  // 若旧提案因当时无 DelegationPolicy 而记录了 missing_authority，且当前已经有有效委托规则覆盖（非 deny / owner_required），
+  // 但如果 proposal 本身明确涉及业务/产品裁决或缺失关键需求信息，不盲目视为纯策略缺失。
+  return (
+    proposal.missing_authority.length > 0 &&
+    policyCoverage.hasDelegatedCoverage &&
+    request.missing_information.length === 0
+  )
+}
+
+/**
+ * 严格基于结构化风险、事实与策略对人工等待进行 7 类归因。
+ */
+export function attributeEscalation(
+  facts: EscalationAttributionFacts,
+): EscalationAttributionResult {
+  const { request, latestProposal, latestResolution } = facts
+  const evidenceSummary: string[] = [
+    `action_category=${request.action_category}`,
+    `kind=${request.kind}`,
+    `environment=${request.impact.environment}`,
+    `reversibility=${request.impact.reversibility}`,
+    `autonomy_preset=${facts.repoAutonomyPreset}`,
+  ]
+  if (facts.lastErrorCode !== null) {
+    evidenceSummary.push(`last_error_code=${facts.lastErrorCode}`)
+  }
+
+  // 1. 已有显式人工裁决（human_confirmed），绝不覆写
+  if (facts.hasHumanConfirmedResolution || latestResolution?.disposition === 'human_confirmed') {
+    return {
+      attribution: 'real_business_tradeoff',
+      ownerOnly: true,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason: '操作员已做出明确人工裁决（human_confirmed），控制面绝不自动覆写。',
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  // 2. 操作者显式暂停，绝不越权恢复
+  if (isManualPauseError(facts.lastError) || facts.hasManualPauseEvent) {
+    return {
+      attribution: 'explicit_operator_pause',
+      ownerOnly: true,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason: '任务处于操作者显式暂停状态，须由操作者恢复。',
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  // 3. 硬安全红线 / 权限拒绝 / 撤销 / must_stop
+  if (
+    facts.lastErrorCode === 'MUST_STOP' ||
+    facts.lastErrorCode === 'UNAUTHORIZED_ACTION' ||
+    facts.lastErrorCode === 'AUTHORIZATION_UNAVAILABLE' ||
+    request.constraints.includes('authorization_recheck_failed') ||
+    (facts.headDriftReason !== null && SECURITY_HEAD_DRIFT_REASONS.has(facts.headDriftReason))
+  ) {
+    const detail =
+      facts.lastErrorCode === 'MUST_STOP'
+        ? '命中固定包声明的硬阻断动作（must_stop）'
+        : facts.headDriftReason !== null
+          ? `分支头安全门禁拒绝（${facts.headDriftReason}）`
+          : '命中未授权高危动作或控制授权已失效'
+    return {
+      attribution: 'missing_or_denied_authority',
+      ownerOnly: true,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason: `${detail}，属不可委托硬红线，仅项目所有者可决定。`,
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  // 4. 请求已过期（留给 liveness deterministic recovery 取消释放，不进入人工重提）
+  const expiresMs = parseMs(request.expires_at)
+  const nowMs = parseMs(facts.nowIso) ?? 0
+  if (expiresMs !== null && expiresMs <= nowMs) {
+    return {
+      attribution: 'mechanically_recoverable_fault',
+      ownerOnly: false,
+      reevaluatable: true,
+      recommendedExit: 'cooldown_pause',
+      ownerOnlyReason: 'DecisionRequest 已超 expires_at，按活性规则释放旧请求。',
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  const coverage = evaluateRequestPolicyCoverage(
+    request,
+    facts.allPolicies,
+    facts.activeDecisions,
+    facts.nowIso,
+  )
+  if (coverage.matchedPolicyIds.length > 0) {
+    evidenceSummary.push(`matched_policies=${coverage.matchedPolicyIds.join(',')}`)
+  }
+
+  // 5. merge_pr.redline / merge_pr.elevated_review / merge_pr.review_rework_limit / merge_pr.commit_policy
+  if (
+    request.action_category === 'merge_pr.redline' ||
+    request.action_category === 'merge_pr.elevated_review'
+  ) {
+    const mg = facts.mergeGovernance
+    if (mg === null) {
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason: '缺少合并门禁实时证据（worktree/PR/checks），保守保留人工审查。',
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    const gov = evaluateMergeGovernance({
+      changedFiles: mg.changedFiles,
+      autonomyPreset: facts.repoAutonomyPreset,
+      redline: {
+        protectedPaths: facts.repoProtectedPaths,
+        maxAutoMergeFiles: facts.repoMaxAutoMergeFiles,
+      },
+      elevated: facts.repoElevatedReview,
+    })
+    evidenceSummary.push(`merge_tier=${gov.tier}`, `merge_authority=${mg.hasMergePolicyAuthority}`)
+    if (!mg.hasMergePolicyAuthority) {
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason:
+          '当前缺少未撤销且精确绑定本仓与基线分支的 merge_pr 委托策略，仅所有者可批准合并。',
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    if (gov.tier === 'redline') {
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason: `当前改动仍命中合并红线或缺少必要敏感代码加审配置：${gov.redline.reasons.join('；')}，仅所有者可裁决。`,
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    if (gov.tier === 'elevated') {
+      if (mg.hasQualifyingElevatedReview && mg.hasReadyChecks) {
+        return {
+          attribution: 'delegatable_within_policy',
+          ownerOnly: false,
+          reevaluatable: true,
+          recommendedExit: 'requeue_merge_gate',
+          ownerOnlyReason:
+            '敏感代码加审证据与 required checks 已绑定当前提交通过，且高自治合并策略有效，可自动恢复合并门禁。',
+          recheckAfter: null,
+          evidenceSummary,
+        }
+      }
+      if (facts.repoElevatedReview.mode === 'on' && facts.repoElevatedReview.profile !== null) {
+        return {
+          attribution: mg.hadTransientElevatedUnavailable
+            ? 'transient_resource_unavailable'
+            : 'delegatable_within_policy',
+          ownerOnly: false,
+          reevaluatable: true,
+          recommendedExit: 'requeue_elevated_review',
+          ownerOnlyReason:
+            '当前仓库已配置有效的 elevated_review_profile 与策略，旧降级请求可重排执行独立加审而无需人工拍板。',
+          recheckAfter: null,
+          evidenceSummary,
+        }
+      }
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason: '命中敏感路径但缺少可用的 elevated_review_profile，仅所有者可决定合并。',
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    if (mg.hasReadyChecks) {
+      return {
+        attribution: 'delegatable_within_policy',
+        ownerOnly: false,
+        reevaluatable: true,
+        recommendedExit: 'requeue_merge_gate',
+        ownerOnlyReason:
+          '当前合并策略已授权且未命中任何红线，旧红线等待已失效，可自动放行至 PR_READY 合并门禁。',
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    return {
+      attribution: 'transient_resource_unavailable',
+      ownerOnly: true,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason: '缺少当前提交匹配的 READY check 证据，暂停自动重入合并门禁。',
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  if (
+    request.action_category === 'merge_pr.review_rework_limit' ||
+    request.action_category === 'merge_pr.commit_policy'
+  ) {
+    return {
+      attribution:
+        request.action_category === 'merge_pr.review_rework_limit'
+          ? 'real_business_tradeoff'
+          : 'missing_or_denied_authority',
+      ownerOnly: true,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason:
+        request.action_category === 'merge_pr.review_rework_limit'
+          ? '受信外部审核方持续要求修改且已达返工上限，须由仓库所有者裁决是否合入或退回。'
+          : '合并提交规范/模板校验失败无法由默认配置自动代答，须由所有者处理。',
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  // 6. Scope expansion（含工作流内扩圈 vs 工作流外受控技术扩圈子流程）
+  const isScopeReq =
+    facts.scopeExpansion?.isScopeExpansion === true ||
+    request.constraints.some((c) => c.startsWith('scope_expansion:')) ||
+    SCOPE_EXPANSION_CATEGORY_RE.test(request.action_category)
+  if (isScopeReq) {
+    const se = facts.scopeExpansion
+    if (se === null || se.requestedPaths.length === 0) {
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason: '扩圈请求缺少可校验的目标相对路径，禁止自动放行。',
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    const effectiveProtected = effectiveProtectedPaths(facts.repoProtectedPaths)
+    const protectedHits = se.requestedPaths.filter((p) =>
+      effectiveProtected.some((pat) => matchesProtectedPath(p, pat)),
+    )
+    if (protectedHits.length > 0) {
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason: `扩圈目标 [${protectedHits.join(', ')}] 命中 repo.protected_paths 红线，仅所有者可批准。`,
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    if (se.parallelConflicts.length > 0) {
+      const conflictList = se.parallelConflicts
+        .slice(0, 4)
+        .map((c) => `${c.ticketId}(${c.conflictingScope})`)
+        .join(', ')
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason: `扩圈路径与活跃并行任务写入范围存在冲突 [${conflictList}]，禁止自动扩圈，需人工协调并行边界。`,
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    if (coverage.hasDeny) {
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason: `${coverage.deniedReasons.join('；')}，禁止自动扩圈。`,
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    const allWithinWorkflow =
+      se.workflowScopePaths.length > 0 &&
+      se.requestedPaths.every((p) => se.workflowScopePaths.some((wf) => pureScopeAllows(wf, p)))
+    if (allWithinWorkflow) {
+      if (coverage.hasDelegatedCoverage && !coverage.hasOwnerRequired) {
+        return {
+          attribution: 'delegatable_within_policy',
+          ownerOnly: false,
+          reevaluatable: true,
+          recommendedExit: 'reevaluate_with_tianwen',
+          ownerOnlyReason:
+            '目标路径位于父工作流总 scope_paths 内且有有效 scope: 委托规则覆盖，可自动重评估扩圈。',
+          recheckAfter: null,
+          evidenceSummary,
+        }
+      }
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason:
+          '缺少有效的 scope: 委托授权策略（或策略已撤销/要求所有者审批），仅所有者可批准扩圈。',
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    // 工作流外技术扩圈：必须在所有者预授权的 repo.default_scope_paths 内、非敏感路径、无目标变更、且策略明确委托
+    const repoDefaults = se.repoDefaultScopePaths
+    const allWithinRepoDefault =
+      repoDefaults !== null &&
+      repoDefaults.length > 0 &&
+      se.requestedPaths.every((p) => repoDefaults.some((ds) => pureScopeAllows(ds, p)))
+    const hitsSensitive = se.requestedPaths.some((p) =>
+      HIGH_AUTONOMY_SENSITIVE_CODE_PATHS.some((pat) => matchesProtectedPath(p, pat)),
+    )
+    const goalUnchanged =
+      request.kind !== 'approval' &&
+      (request.impact.environment === 'local' || request.impact.environment === 'test')
+    let hasScopeDenyOrOwner = coverage.hasDeny || coverage.hasOwnerRequired
+    let hasScopeDelegated = false
+    for (const policy of facts.activePolicies) {
+      if (policy.project_id !== facts.projectId) continue
+      for (const rule of policy.rules) {
+        if (!rule.decision_kinds.includes('*') && !rule.decision_kinds.includes('design')) {
+          continue
+        }
+        const scopeSelectors = rule.resource_selectors.filter(
+          (sel) => sel.startsWith('scope:') && sel.length > 6,
+        )
+        const matchesAnyRequested =
+          scopeSelectors.length > 0 &&
+          se.requestedPaths.some((p) =>
+            scopeSelectors.some((sel) => selectorMatches(sel, `scope:${p}`)),
+          )
+        if (!matchesAnyRequested) continue
+        if (rule.mode === 'deny' || rule.mode === 'owner_required') {
+          hasScopeDenyOrOwner = true
+        } else if (
+          rule.mode === 'delegated' &&
+          se.requestedPaths.every((p) =>
+            scopeSelectors.some((sel) => selectorMatches(sel, `scope:${p}`)),
+          )
+        ) {
+          hasScopeDelegated = true
+        }
+      }
+    }
+    const hasScopeDelegation = !hasScopeDenyOrOwner && hasScopeDelegated
+    if (allWithinRepoDefault && !hitsSensitive && goalUnchanged && hasScopeDelegation) {
+      return {
+        attribution: 'delegatable_within_policy',
+        ownerOnly: false,
+        reevaluatable: true,
+        recommendedExit: 'propose_repo_scope_followup',
+        ownerOnlyReason:
+          '技术扩圈路径落入所有者预授权的 repo.default_scope_paths 且无并行写冲突，可在保留已执行工作流图的前提下提出受控后续子工作流。',
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    const reasonDetail = !allWithinRepoDefault
+      ? '扩圈路径超出所有者预授权的 repo.default_scope_paths'
+      : hitsSensitive
+        ? '跨工作流扩圈命中敏感代码路径'
+        : !hasScopeDelegation
+          ? '缺少未撤销的 scope: 委托授权规则'
+          : '可能涉及目标/高风险范围变更'
+    return {
+      attribution: 'missing_or_denied_authority',
+      ownerOnly: true,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason: `${reasonDetail}，仅项目所有者可扩大范围或拍板重排。`,
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  // 7. 真实业务取舍（结构化类别、irreversible、unresolved_conflicts 或业务 missing_authority）
+  if (
+    request.action_category === 'business_tradeoff' ||
+    request.impact.reversibility === 'irreversible' ||
+    (latestProposal !== null &&
+      (latestProposal.supervision_plan?.fault_class === 'business_or_redline_stop' ||
+        latestProposal.unresolved_conflicts.length > 0 ||
+        (latestProposal.missing_authority.length > 0 &&
+          !isPolicyAbsenceMissingAuthorityOnly(request, latestProposal, coverage))))
+  ) {
+    return {
+      attribution: 'real_business_tradeoff',
+      ownerOnly: true,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason:
+        latestProposal?.operator_summary ??
+        '涉及不可逆影响、真实业务取舍或未解决权限冲突，必须由项目所有者拍板。',
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  // 8. 非业务技术故障与预算耗尽出口（不再制造无意义的 WAITING_HUMAN）
+  if (request.action_category === 'ticket.check.reobserve-exhausted') {
+    if (facts.authValidForChecks === false) {
+      return {
+        attribution: 'missing_or_denied_authority',
+        ownerOnly: true,
+        reevaluatable: false,
+        recommendedExit: 'keep_waiting_human',
+        ownerOnlyReason:
+          '原 PR 绑定或 DelegationPolicy 授权已失效，无法自动重观测，须由所有者处理。',
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    const cooldownCount = facts.nonBusinessCooldownAttempts ?? 0
+    if (facts.repoAutonomyPreset === 'high_autonomy') {
+      const canCooldown = cooldownCount < MAX_NON_BUSINESS_COOLDOWN_RETRIES
+      return {
+        attribution: 'transient_resource_unavailable',
+        ownerOnly: false,
+        reevaluatable: true,
+        recommendedExit: canCooldown ? 'cooldown_pause' : 'terminate_failed',
+        ownerOnlyReason: canCooldown
+          ? 'CI 检查多次未触发/超时属暂时外部资源不可用，高自治下进入受控冷却而非阻塞人工。'
+          : 'CI 检查冷却次数已耗尽，属非业务技术故障，安全终结为 FAILED（计入自治分母）。',
+        recheckAfter: canCooldown
+          ? addCooldownIso(facts.nowIso, DEFAULT_NON_BUSINESS_COOLDOWN_MS)
+          : null,
+        evidenceSummary,
+      }
+    }
+    return {
+      attribution: 'transient_resource_unavailable',
+      ownerOnly: false,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason: '保守模式下 checks 重观测耗尽保持 WAITING_HUMAN 等待确认。',
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  if (request.action_category === 'ticket.delivery.head-drift-limit') {
+    const cooldownCount = facts.nonBusinessCooldownAttempts ?? 0
+    if (facts.repoAutonomyPreset === 'high_autonomy') {
+      const canCooldown = cooldownCount < MAX_NON_BUSINESS_COOLDOWN_RETRIES
+      return {
+        attribution: 'transient_resource_unavailable',
+        ownerOnly: false,
+        reevaluatable: true,
+        recommendedExit: canCooldown ? 'cooldown_pause' : 'terminate_failed',
+        ownerOnlyReason: canCooldown
+          ? '远端分支持续更新导致 head drift 预算触顶，进入受控冷却待分支稳定后自动对账。'
+          : '远端分支漂移冷却仍未收敛，安全隔离并终结为 FAILED（保留工作树现场）。',
+        recheckAfter: canCooldown
+          ? addCooldownIso(facts.nowIso, DEFAULT_NON_BUSINESS_COOLDOWN_MS)
+          : null,
+        evidenceSummary,
+      }
+    }
+    return {
+      attribution: 'transient_resource_unavailable',
+      ownerOnly: false,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason: '保守模式下 head drift 超限保持 WAITING_HUMAN 等待人工核对。',
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  if (
+    request.action_category === 'ticket.ci.rework-limit' ||
+    request.decision_key.startsWith('supervisor.rescue.exhausted.')
+  ) {
+    if (facts.repoAutonomyPreset === 'high_autonomy') {
+      return {
+        attribution: 'no_feasible_path',
+        ownerOnly: false,
+        reevaluatable: true,
+        recommendedExit: 'terminate_failed',
+        ownerOnlyReason:
+          '技术恢复/CI 返工预算已耗尽，不存在业务取舍，高自治下自动终结为 FAILED 并计入自治分母（独立兄弟任务不受影响）。',
+        recheckAfter: null,
+        evidenceSummary,
+      }
+    }
+    return {
+      attribution: 'no_feasible_path',
+      ownerOnly: false,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason: '保守模式下预算耗尽停在 WAITING_HUMAN 等待操作员处置。',
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  // 9. 策略明确拒绝或要求所有者审批
+  if (coverage.hasDeny) {
+    return {
+      attribution: 'missing_or_denied_authority',
+      ownerOnly: true,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason: `${coverage.deniedReasons.join('；')}，仅项目所有者可处理。`,
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+  if (coverage.hasOwnerRequired) {
+    return {
+      attribution: 'missing_or_denied_authority',
+      ownerOnly: true,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason: `${coverage.ownerRequiredReasons.join('；')}，仅项目所有者可处理。`,
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+  if (request.kind === 'approval' && request.impact.environment === 'production') {
+    return {
+      attribution: 'missing_or_denied_authority',
+      ownerOnly: true,
+      reevaluatable: false,
+      recommendedExit: 'keep_waiting_human',
+      ownerOnlyReason: '生产环境显式审批类请求默认仅允许项目所有者裁决。',
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  // 10. 若策略现在允许委托代答（例如旧保守策略升级为 high-autonomy 后，旧的技术/设计/恢复请求重评估）
+  if (coverage.hasDelegatedCoverage || coverage.hasLiteralDecisionCoverage) {
+    return {
+      attribution: 'delegatable_within_policy',
+      ownerOnly: false,
+      reevaluatable: true,
+      recommendedExit: 'reevaluate_with_tianwen',
+      ownerOnlyReason:
+        '当前有效委托策略/项目决定已覆盖本请求风险范围，可由监督流重新评估并自动决策。',
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
+  const missingReason = coverage.hasRevokedPolicy
+    ? '原委托策略已撤销或失效且当前无有效覆盖策略'
+    : '当前缺少覆盖本请求的委托授权策略或明确项目决定'
+  return {
+    attribution: 'missing_or_denied_authority',
+    ownerOnly: true,
+    reevaluatable: false,
+    recommendedExit: 'keep_waiting_human',
+    ownerOnlyReason: `${missingReason}，仅项目所有者可授权或拍板。`,
+    recheckAfter: null,
+    evidenceSummary,
+  }
+}
+
+export function shouldTriggerHumanReeval(input: {
+  readonly prior: HumanEscalationReevalState | null
+  readonly requestId: string
+  readonly repoConfigTag: string
+  readonly policyEpochTag: string
+  readonly factEpochTag: string
+  readonly nowIso: string
+  readonly maxReevals?: number
+}): boolean {
+  const maxReevals = input.maxReevals ?? MAX_HUMAN_REEVALS_PER_REQUEST
+  const prior = input.prior
+  if (prior === null || prior.request_id !== input.requestId) {
+    return true
+  }
+  if (prior.reeval_count >= maxReevals) {
+    return false
+  }
+  if (
+    prior.repo_config_tag !== input.repoConfigTag ||
+    prior.policy_epoch_tag !== input.policyEpochTag ||
+    prior.fact_epoch_tag !== input.factEpochTag
+  ) {
+    return true
+  }
+  if (prior.recheck_after !== null) {
+    const recheckMs = parseMs(prior.recheck_after)
+    const nowMs = parseMs(input.nowIso)
+    if (recheckMs !== null && nowMs !== null && nowMs >= recheckMs) {
+      return true
+    }
+  }
+  return false
+}

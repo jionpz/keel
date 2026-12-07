@@ -265,7 +265,7 @@ export async function evaluateTaskGovernanceForHead(
     | 'elevated_paths'
     | 'elevated_review_profile'
     | 'elevated_review_passes'
-  >,
+  > & { readonly autonomy_preset?: RepoActionBinding['autonomy_preset'] },
   headSha: string,
   prFiles?: readonly PullRequestFile[],
 ): Promise<Result<MergeGovernanceEvaluation>> {
@@ -276,6 +276,7 @@ export async function evaluateTaskGovernanceForHead(
   return ok(
     evaluateMergeGovernance({
       changedFiles: allPaths,
+      ...(repo.autonomy_preset === undefined ? {} : { autonomyPreset: repo.autonomy_preset }),
       redline: {
         protectedPaths: repo.protected_paths,
         maxAutoMergeFiles: repo.max_auto_merge_files,

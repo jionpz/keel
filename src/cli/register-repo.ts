@@ -39,18 +39,16 @@ import {
   type AutonomyPreset,
   DEFAULT_AUTONOMY_PRESET,
   DEFAULT_DELETE_BRANCH_ON_MERGE,
-  DEFAULT_ELEVATED_REVIEW_MODE,
   DEFAULT_ELEVATED_REVIEW_PASSES,
   DEFAULT_MAX_AUTO_MERGE_FILES,
   DEFAULT_MERGE_METHOD,
   type ElevatedReviewMode,
-  HIGH_AUTONOMY_SENSITIVE_CODE_PATHS,
   type MergeMethod,
   parseAutonomyPreset,
+  resolveHighAutonomySensitiveGovernance,
   validateElevatedPaths,
   validateElevatedReviewMode,
   validateElevatedReviewPasses,
-  validateElevatedReviewPolicy,
   validateElevatedReviewProfile,
   validateMaxAutoMergeFiles,
   validateMergeMethod,
@@ -377,7 +375,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       autonomyOwner = rawOwner.trim()
     }
   }
-  let protectedPathsJson: string | undefined
+  let protectedPaths: readonly string[] | undefined
   if (flags['protected-paths'] !== undefined) {
     const validated = parseProtectedPathsFlag(flags['protected-paths'])
     if (!validated.ok) {
@@ -385,7 +383,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       process.exitCode = 1
       return
     }
-    protectedPathsJson = JSON.stringify(validated.value)
+    protectedPaths = validated.value
   }
   let maxAutoMergeFiles: number | undefined
   if (flags['max-auto-merge-files'] !== undefined) {
@@ -554,33 +552,31 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       )
       const row = existing.rows[0]
       const targetAutonomyPreset = autonomyPreset ?? row?.autonomy_preset ?? DEFAULT_AUTONOMY_PRESET
-      const resolvedElevatedProfile = elevatedReviewProfile ?? row?.elevated_review_profile ?? null
-      const autoEnableSensitiveElevated =
-        autonomyPreset === 'high_autonomy' &&
-        resolvedElevatedProfile !== null &&
-        elevatedReview !== 'off'
-      const effectiveElevatedMode =
-        elevatedReview ??
-        (autoEnableSensitiveElevated ? 'on' : row?.elevated_review) ??
-        DEFAULT_ELEVATED_REVIEW_MODE
-      const effectiveElevatedPaths =
-        elevatedPaths ??
-        row?.elevated_paths ??
-        (autoEnableSensitiveElevated ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS : null)
-      const elevatedPolicy = validateElevatedReviewPolicy({
-        mode: effectiveElevatedMode,
-        paths: effectiveElevatedPaths,
-        profile: resolvedElevatedProfile,
-        passes:
+      const resolvedGovernance = resolveHighAutonomySensitiveGovernance({
+        targetAutonomyPreset,
+        prevProtectedPaths: row?.protected_paths ?? null,
+        prevElevatedMode: row?.elevated_review ?? null,
+        prevElevatedPaths: row?.elevated_paths ?? null,
+        prevElevatedProfile: row?.elevated_review_profile ?? null,
+        explicitProtectedPaths: protectedPaths,
+        explicitElevatedMode: elevatedReview,
+        explicitElevatedPaths: elevatedPaths,
+        explicitElevatedProfile: elevatedReviewProfile,
+        effectivePasses:
           elevatedReviewPasses ?? row?.elevated_review_passes ?? DEFAULT_ELEVATED_REVIEW_PASSES,
       })
-      if (!elevatedPolicy.ok) {
-        console.error(`register-repo: ${elevatedPolicy.error.detail}`)
+      if (!resolvedGovernance.ok) {
+        console.error(`register-repo: ${resolvedGovernance.error.detail}`)
         process.exitCode = 1
         return null
       }
+      const elevatedPolicy = resolvedGovernance.value.elevatedPolicy
       const elevatedPathsJson =
-        elevatedPolicy.value.paths === null ? null : JSON.stringify(elevatedPolicy.value.paths)
+        elevatedPolicy.paths === null ? null : JSON.stringify(elevatedPolicy.paths)
+      const resolvedProtectedPathsJson =
+        resolvedGovernance.value.protectedPaths === null
+          ? null
+          : JSON.stringify(resolvedGovernance.value.protectedPaths)
       const storedPolicy = commitPolicyFromRow(row ?? {})
       const commitPolicy = storedPolicy.ok
         ? validateCommitPolicy({ ...storedPolicy.value, ...commitFlags })
@@ -596,8 +592,6 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         const id = randomUUID()
         const finalEngine = ingressEngine ?? 'managed'
         const trustedAuthorsJson = JSON.stringify(trustedSpecAuthors ?? [])
-        const insertProtectedPathsJson =
-          protectedPathsJson ?? (targetAutonomyPreset === 'high_autonomy' ? '[]' : null)
         const insertMaxAutoMergeFiles =
           maxAutoMergeFiles ??
           (targetAutonomyPreset === 'high_autonomy' ? 0 : DEFAULT_MAX_AUTO_MERGE_FILES)
@@ -626,12 +620,12 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
             verificationJson ?? null,
             mergeMethod ?? DEFAULT_MERGE_METHOD,
             deleteBranchOnMerge ?? DEFAULT_DELETE_BRANCH_ON_MERGE,
-            insertProtectedPathsJson,
+            resolvedProtectedPathsJson,
             insertMaxAutoMergeFiles,
-            elevatedPolicy.value.mode,
+            elevatedPolicy.mode,
             elevatedPathsJson,
-            elevatedPolicy.value.profile,
-            elevatedPolicy.value.passes,
+            elevatedPolicy.profile,
+            elevatedPolicy.passes,
             trustedAuthorsJson,
             targetAutonomyPreset,
             ...commitValues,
@@ -641,27 +635,18 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           id,
           ingressEngine: finalEngine,
           localPath: canonicalPath ?? null,
-          elevatedMode: elevatedPolicy.value.mode,
-          elevatedProfile: elevatedPolicy.value.profile,
+          elevatedMode: elevatedPolicy.mode,
+          elevatedProfile: elevatedPolicy.profile,
+          governanceWarning: resolvedGovernance.value.warning,
         }
       }
 
       // 每个 flag 独立判断「不传即保留 / 传了且不同才写」：
       // 只改 label 的调用不能被 local_path 的缺省值顺带覆盖，反之亦然。
-      const effectiveUpdateProtectedPathsJson =
-        protectedPathsJson ??
-        (autonomyPreset === 'high_autonomy' && row.protected_paths === null ? '[]' : undefined)
       const effectiveUpdateMaxAutoMergeFiles =
         maxAutoMergeFiles ??
         (autonomyPreset === 'high_autonomy' && row.autonomy_preset !== 'high_autonomy'
           ? 0
-          : undefined)
-      const effectiveUpdateElevatedMode =
-        elevatedReview ?? (autoEnableSensitiveElevated ? 'on' : undefined)
-      const effectiveUpdateElevatedPaths =
-        elevatedPaths ??
-        (autoEnableSensitiveElevated && row.elevated_paths === null
-          ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS
           : undefined)
       const nextPath = canonicalPath !== undefined && row.local_path !== canonicalPath
       const nextLabel = issueLabel !== undefined && row.issue_label !== issueLabel
@@ -686,19 +671,15 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       const nextDeleteBranch =
         deleteBranchOnMerge !== undefined && row.delete_branch_on_merge !== deleteBranchOnMerge
       const nextProtectedPaths =
-        effectiveUpdateProtectedPathsJson !== undefined &&
-        JSON.stringify(row.protected_paths) !== effectiveUpdateProtectedPathsJson
+        JSON.stringify(row.protected_paths) !==
+        JSON.stringify(resolvedGovernance.value.protectedPaths)
       const nextMaxAutoMergeFiles =
         effectiveUpdateMaxAutoMergeFiles !== undefined &&
         row.max_auto_merge_files !== effectiveUpdateMaxAutoMergeFiles
-      const nextElevatedReview =
-        effectiveUpdateElevatedMode !== undefined &&
-        row.elevated_review !== effectiveUpdateElevatedMode
+      const nextElevatedReview = row.elevated_review !== elevatedPolicy.mode
       const nextElevatedPaths =
-        effectiveUpdateElevatedPaths !== undefined &&
-        JSON.stringify(row.elevated_paths) !== JSON.stringify(effectiveUpdateElevatedPaths)
-      const nextElevatedProfile =
-        elevatedReviewProfile !== undefined && row.elevated_review_profile !== elevatedReviewProfile
+        JSON.stringify(row.elevated_paths) !== JSON.stringify(elevatedPolicy.paths)
+      const nextElevatedProfile = row.elevated_review_profile !== elevatedPolicy.profile
       const nextElevatedPasses =
         elevatedReviewPasses !== undefined && row.elevated_review_passes !== elevatedReviewPasses
       const nextTrustedSpecAuthors =
@@ -732,7 +713,10 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           id: row.id,
           ingressEngine: finalEngine,
           localPath: finalLocalPath,
+          elevatedMode: elevatedPolicy.mode,
+          elevatedProfile: elevatedPolicy.profile,
           autoUpgradedEngine: false,
+          governanceWarning: resolvedGovernance.value.warning,
         }
 
       updatingRepoId = row.id
@@ -780,7 +764,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       }
       if (nextProtectedPaths) {
         await c.query('UPDATE repo SET protected_paths=$1::jsonb WHERE id=$2', [
-          effectiveUpdateProtectedPathsJson,
+          resolvedProtectedPathsJson,
           row.id,
         ])
       }
@@ -790,29 +774,22 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           row.id,
         ])
       }
-      if (nextElevatedReview) {
-        await c.query('UPDATE repo SET elevated_review=$1 WHERE id=$2', [
-          elevatedPolicy.value.mode,
-          row.id,
-        ])
-      }
-      if (nextElevatedPaths) {
-        await c.query('UPDATE repo SET elevated_paths=$1::jsonb WHERE id=$2', [
-          elevatedPathsJson,
-          row.id,
-        ])
-      }
-      if (nextElevatedProfile) {
-        await c.query('UPDATE repo SET elevated_review_profile=$1 WHERE id=$2', [
-          elevatedPolicy.value.profile,
-          row.id,
-        ])
-      }
-      if (nextElevatedPasses) {
-        await c.query('UPDATE repo SET elevated_review_passes=$1 WHERE id=$2', [
-          elevatedPolicy.value.passes,
-          row.id,
-        ])
+      if (nextElevatedReview || nextElevatedPaths || nextElevatedProfile || nextElevatedPasses) {
+        await c.query(
+          `UPDATE repo
+           SET elevated_review=$1,
+               elevated_paths=$2::jsonb,
+               elevated_review_profile=$3,
+               elevated_review_passes=$4
+           WHERE id=$5`,
+          [
+            elevatedPolicy.mode,
+            elevatedPathsJson,
+            elevatedPolicy.profile,
+            elevatedPolicy.passes,
+            row.id,
+          ],
+        )
       }
       if (nextTrustedSpecAuthors) {
         await c.query('UPDATE repo SET trusted_spec_authors=$1::jsonb WHERE id=$2', [
@@ -839,9 +816,10 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         id: row.id,
         ingressEngine: finalEngine,
         localPath: finalLocalPath,
-        elevatedMode: elevatedPolicy.value.mode,
-        elevatedProfile: elevatedPolicy.value.profile,
+        elevatedMode: elevatedPolicy.mode,
+        elevatedProfile: elevatedPolicy.profile,
         autoUpgradedEngine: autoUpgradeManagedEngine,
+        governanceWarning: resolvedGovernance.value.warning,
       }
     })
 
@@ -880,6 +858,9 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       console.log(
         `trustedSpecAuthors: ${trustedSpecAuthors.length === 0 ? 'none' : trustedSpecAuthors.join(',')}`,
       )
+    }
+    if (outcome.governanceWarning !== null) {
+      console.warn(`register-repo: 警告：${outcome.governanceWarning}`)
     }
     if (outcome.ingressEngine === 'managed' && outcome.localPath === null) {
       console.warn(

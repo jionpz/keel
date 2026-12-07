@@ -22,10 +22,11 @@ import {
   decisionContinues,
   escalateDecisionRequestInTx,
   getDecisionRequest,
-  type listDelegationPolicies,
+  listDelegationPoliciesInTx,
   resolveTianwenProposalInTx,
   submitTianwenProposalInTx,
 } from './decision-store.js'
+import { SCOPE_FOLLOWUP_ERROR_PREFIX } from './escalation-policy.js'
 import {
   type ProjectDecisionRetrieval,
   retrieveActiveProjectDecisionsInTx,
@@ -42,7 +43,11 @@ import {
   type TianwenFailureCategory,
 } from './tianwen-failover-policy.js'
 import { validateTicketPackage } from './ticket-protocol.js'
-import { applyApprovedScopeExpansionInTx } from './ticket-scope.js'
+import {
+  applyApprovedScopeExpansionInTx,
+  extractCandidateScopePaths,
+  spawnControlledScopeFollowupWorkflowInTx,
+} from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   listManagedTicketStages,
@@ -65,7 +70,7 @@ export interface TicketTianwenResult {
   readonly taskId: string
   readonly requestId: string
   readonly revision: number
-  readonly status: 'READY' | 'WAITING_HUMAN' | 'CANCELLED'
+  readonly status: 'READY' | 'WAITING_HUMAN' | 'CANCELLED' | 'PAUSED'
   readonly disposition: DecisionResolution['disposition'] | null
   readonly rationale: string | null
   readonly failover?: TicketTianwenFailoverSummary
@@ -212,25 +217,6 @@ async function buildTianwenContext(
     },
     memory: memory.value,
   }
-}
-
-async function listDelegationPoliciesInTx(
-  c: PoolClient,
-  projectId: string,
-): Promise<Awaited<ReturnType<typeof listDelegationPolicies>>> {
-  const rows = await c.query<{ body: unknown }>(
-    `SELECT jsonb_strip_nulls(to_jsonb(p)) AS body
-     FROM (
-       SELECT id, '1.0'::text AS schema_version, policy_id, version, project_id,
-         approved_by_owner, approved_at, valid_from, valid_until, rules,
-         supersedes_id, superseded_by, revoked_at, revoked_by,
-         revocation_reason, created_at
-       FROM managed_delegation_policy WHERE project_id=$1
-       ORDER BY policy_id, version
-     ) p`,
-    [projectId],
-  )
-  return rows.rows.map((row) => row.body) as Awaited<ReturnType<typeof listDelegationPolicies>>
 }
 
 function proposalFrom(request: DecisionRequest, decision: TianwenDecision): TianwenProposal {
@@ -791,6 +777,7 @@ export async function runTicketTianwen(
         settleNow,
         attemptId,
       )
+    await c.query('SAVEPOINT keel_ticket_before_resolve')
     const resolved = await resolveTianwenProposalInTx(
       c,
       currentRequest.id,
@@ -825,6 +812,131 @@ export async function runTicketTianwen(
       const shouldContinue =
         answerOption !== undefined && decisionContinues(answerOption.text, mustStop)
       const nextGeneration = Number(task.control_generation) + 1
+      const boundScopeOption = currentRequest.constraints.find((cEntry) =>
+        cEntry.startsWith('scope_expansion_option_id:'),
+      )
+      const wantsRepoFollowup =
+        shouldContinue &&
+        answerOption !== undefined &&
+        currentRequest.constraints.includes('scope_expansion:repo_followup_eligible') &&
+        (boundScopeOption === undefined ||
+          boundScopeOption.slice('scope_expansion_option_id:'.length) === answerOption.id)
+      if (wantsRepoFollowup && answerOption !== undefined) {
+        const rawPathEntry = currentRequest.constraints.find((cEntry) =>
+          cEntry.startsWith('scope_expansion_paths:'),
+        )
+        let candidatePaths: readonly string[] = []
+        if (rawPathEntry !== undefined) {
+          try {
+            const parsed = JSON.parse(
+              rawPathEntry.slice('scope_expansion_paths:'.length),
+            ) as unknown
+            if (Array.isArray(parsed)) {
+              candidatePaths = parsed.filter((item): item is string => typeof item === 'string')
+            }
+          } catch {
+            candidatePaths = []
+          }
+        }
+        if (candidatePaths.length === 0) {
+          candidatePaths = extractCandidateScopePaths(
+            currentRequest.impact.affected_resources,
+            task.worktree_path,
+          )
+        }
+        const activePolicies = await listDelegationPoliciesInTx(c, task.repo_id)
+        const spawned = await spawnControlledScopeFollowupWorkflowInTx(c, {
+          task,
+          rawPaths: candidatePaths,
+          activePolicies,
+          now: settleNow,
+          rationale: proposal.rationale,
+        })
+        if (!spawned.ok) {
+          await c.query('ROLLBACK TO SAVEPOINT keel_ticket_before_resolve')
+          const escalated = await escalateDecisionRequestInTx(
+            c,
+            currentRequest.id,
+            currentRequest.revision,
+            spawned.error.detail,
+            settleNow,
+          )
+          await clearClaimedTianwenLease(c, task.id, attemptId, settleNow)
+          await ticketEvent(c, task.id, 'ManagedTicketDecisionEscalated', {
+            requestId: currentRequest.id,
+            requestRevision: currentRequest.revision,
+            proposal,
+            resolution: escalated.ok ? escalated.value : resolution,
+            reason: spawned.error.detail,
+            usage: roundUsage,
+          })
+          return ok({
+            taskId: task.id,
+            requestId: currentRequest.id,
+            revision: currentRequest.revision,
+            status: 'WAITING_HUMAN',
+            disposition: escalated.ok ? escalated.value.disposition : 'owner_required',
+            rationale: spawned.error.detail,
+            failover: failoverMeta,
+          })
+        }
+        assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
+        const existingSupervision = objectRecord(objectRecord(task.handoff)?.supervision) ?? {}
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+               control_generation=control_generation+1, lease_token=NULL, lease_until=NULL,
+               last_error=$3, updated_at=$2,
+               handoff=(COALESCE(handoff,'{}'::jsonb) - 'tianwen_failover') || $4::jsonb
+           WHERE id=$1`,
+          [
+            task.id,
+            settleNow,
+            `${SCOPE_FOLLOWUP_ERROR_PREFIX}${spawned.value.childWorkflowId}`,
+            JSON.stringify({
+              supervision: {
+                ...existingSupervision,
+                scope_followup: {
+                  child_workflow_id: spawned.value.childWorkflowId,
+                  parent_workflow_id: spawned.value.parentWorkflowId,
+                  requested_paths: spawned.value.requestedPaths,
+                  repo_default_scope_paths: spawned.value.repoDefaultScopePaths,
+                  created_at: settleNow,
+                },
+              },
+              last_decision: {
+                request_id: resolution.request_id,
+                request_revision: resolution.request_revision,
+                resolution_id: resolution.id,
+                digest: resolution.context_digest,
+                control_generation: nextGeneration,
+                child_workflow_id: spawned.value.childWorkflowId,
+              },
+            }),
+          ],
+        )
+        await ticketEvent(c, task.id, 'ManagedTicketDecisionDelegated', {
+          requestId: currentRequest.id,
+          requestRevision: currentRequest.revision,
+          proposal,
+          resolution,
+          taskStatus: 'PAUSED',
+          childWorkflowId: spawned.value.childWorkflowId,
+          scopeExpansionPaths: spawned.value.requestedPaths,
+          usage: roundUsage,
+          ...(switchedFromSet.length > 0 ? { failover: failoverMeta } : {}),
+        })
+        return ok({
+          taskId: task.id,
+          requestId: currentRequest.id,
+          revision: currentRequest.revision,
+          status: 'PAUSED',
+          disposition: resolution.disposition,
+          rationale: `已创建受控扩圈子工作流 ${spawned.value.childWorkflowId}（路径：${spawned.value.requestedPaths.join(', ')}）`,
+          failover: failoverMeta,
+        })
+      }
+
       let expandedScopePaths: readonly string[] | null = null
       if (shouldContinue && answerOption !== undefined) {
         const expanded = await applyApprovedScopeExpansionInTx(

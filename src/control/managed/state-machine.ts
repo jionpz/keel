@@ -769,6 +769,22 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     to: 'CHECKING',
     guardText: '自治监督授权对绑定开放 PR 重新观测 required checks',
   },
+  {
+    id: 'MT-064',
+    from: 'WAITING_HUMAN',
+    trigger: 'PolicyReevalRequeueMerge',
+    to: 'PR_READY',
+    guardText:
+      '策略或事实变化后重新评估原降级合并请求，释放旧待决请求并回到 PR_READY 重走自动合并门禁',
+  },
+  {
+    id: 'MT-065',
+    from: 'RUNNING',
+    trigger: 'CompleteElevatedReview',
+    to: 'PR_READY',
+    guardText:
+      '补跑加审通过且当前提交已有匹配 head_sha 与 diff_digest 的 READY check 及 land 证据，直接回到 PR_READY 评估合并',
+  },
 ] as const
 
 export type ManagedWorkflowTrigger = (typeof MANAGED_WORKFLOW_TRANSITIONS)[number]['trigger']
