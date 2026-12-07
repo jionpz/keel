@@ -243,6 +243,9 @@ export interface TicketActionRecord {
   readonly remote_id: string | null
   readonly pr_url: string | null
   readonly outbox_error: string | null
+  readonly outbox_lease_until?: string | null
+  readonly outbox_next_attempt_at?: string | null
+  readonly outbox_created_at?: string | null
   readonly outbox_updated_at: string | null
 }
 
@@ -256,7 +259,9 @@ export interface CheckTargetRecord {
   readonly required_checks: readonly unknown[]
   readonly status: 'PENDING' | 'CHECKING' | 'READY' | 'FAILED'
   readonly failure_kind?: string | null
+  readonly deadline_at?: string | null
   readonly reobserve_deadline_at?: string | null
+  readonly lease_until?: string | null
   readonly attempts: number
   readonly last_observed_at: string | null
   readonly last_error: string | null
@@ -322,6 +327,8 @@ export interface TicketDetailInput {
     readonly max_attempts: number
     readonly rework_count: number
     readonly pr_rework_count?: number
+    readonly lease_token?: string | null
+    readonly lease_until?: string | null
     readonly pending_decision_id: string | null
     readonly pending_decision_revision: number | null
     readonly last_error: string | null
@@ -620,12 +627,26 @@ export interface NextStepModel {
   readonly inlineAction?: NextStepInlineAction | null
 }
 
+export interface TicketLivenessView {
+  readonly status: string
+  readonly liveness_state: 'active' | 'valid_wait' | 'expired_wait' | 'anomalous' | 'terminal'
+  readonly owner: string
+  readonly waiting_reason: string
+  readonly last_meaningful_progress_at: string | null
+  readonly last_heartbeat_at: string | null
+  readonly deadline_at: string | null
+  readonly next_eligible_action: string
+  readonly next_eligible_at: string | null
+  readonly anomaly: string | null
+}
+
 export interface InspectorModel {
   readonly headerTitle: string
   readonly bannerTone: StatusTone
   readonly bannerTitle: string
   readonly currentActionText: string
   readonly nextStep: NextStepModel
+  readonly liveness?: TicketLivenessView | null
   readonly summaryText: string
   readonly candidateCommit: string | null
   readonly latestToolEvent: string | null

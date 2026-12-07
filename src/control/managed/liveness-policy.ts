@@ -1,0 +1,1056 @@
+/**
+ * managed ticket 全生命周期活性矩阵与纯判定策略（#373）。
+ *
+ * 约束：
+ *   - 100% 纯模块：禁止引入 Node I/O、数据库或环境读取，供控制面与控制台投影共同复用；
+ *   - 严格区分「纯心跳（heartbeat / keepalive / lease_renewed / spawn）」与「有效业务进展」；
+ *   - 覆盖全部非终态的合法等待条件、进展期限、责任方与下一步动作，绝不误抢正常推进任务。
+ */
+
+import type { ManagedTicketStatus } from '../../contracts/managed.js'
+
+export type LivenessOwner =
+  | 'ticket_worker'
+  | 'action_gateway'
+  | 'check_gateway'
+  | 'merge_controller'
+  | 'workflow_archive'
+  | 'tianwen_decision'
+  | 'tianwen_supervisor'
+  | 'systemic_reconciler'
+  | 'human_operator'
+  | 'none'
+
+export type LivenessState = 'active' | 'valid_wait' | 'expired_wait' | 'anomalous' | 'terminal'
+
+export type LivenessAnomalyKind =
+  | 'uncertain_action'
+  | 'stale_outbox_wait'
+  | 'orphaned_gateway_wait'
+  | 'pr_checks_failed'
+  | 'missing_check_target'
+  | 'stale_check_target'
+  | 'desynced_check_ready'
+  | 'stalled_pr_ready'
+  | 'orphaned_waiting_human'
+  | 'expired_decision_wait'
+  | 'expired_supervisor_decision'
+  | 'expired_lease_stall'
+  | 'heartbeat_only_stall'
+  | 'ready_budget_exhausted'
+  | 'worktree_anomaly'
+  | 'model_or_harness_fault'
+  | 'repeated_stage_failure'
+  | 'stalled_paused'
+
+export interface LivenessThresholds {
+  /** RUNNING 状态下仅续约/纯心跳但无有效进展的判定阈值（毫秒）。 */
+  readonly runningNoProgressMs: number
+  /** outbox PENDING 超期未推进判定阈值（毫秒）。 */
+  readonly outboxPendingStaleMs: number
+  /** outbox LEASED 租约过期后的宽限期（毫秒），避免抢占正常重领。 */
+  readonly outboxLeasedGraceMs: number
+  /** WAITING_GATEWAY / MERGING 缺失在途 outbox 的宽限期（毫秒）。 */
+  readonly gatewayMissingOutboxGraceMs: number
+  /** PR_OPENED / CHECKING 缺少 check target 或与 READY 脱节的宽限期（毫秒）。 */
+  readonly checkMissingTargetGraceMs: number
+  /** check target 超过截止时间后的宽限期（毫秒），优先留给 check-gateway 正常结算。 */
+  readonly checkStaleGraceMs: number
+  /** PR_READY（merged 目标）等待 merge_controller 入队的宽限期（毫秒）。 */
+  readonly prReadyMergeGraceMs: number
+  /** MERGED 等待 workflow-archive 归档的宽限期（毫秒）。 */
+  readonly mergedArchiveGraceMs: number
+  /** PROCESSING 决策租约过期后的宽限期（毫秒）。 */
+  readonly decisionProcessingGraceMs: number
+  /** SYSTEMIC_ISSUE_WAIT 系统依赖等待的最大展示期限（毫秒）。 */
+  readonly systemicWaitMaxMs: number
+}
+
+export const DEFAULT_LIVENESS_THRESHOLDS: LivenessThresholds = {
+  runningNoProgressMs: 30 * 60 * 1000,
+  outboxPendingStaleMs: 10 * 60 * 1000,
+  outboxLeasedGraceMs: 60 * 1000,
+  gatewayMissingOutboxGraceMs: 60 * 1000,
+  checkMissingTargetGraceMs: 2 * 60 * 1000,
+  checkStaleGraceMs: 5 * 60 * 1000,
+  prReadyMergeGraceMs: 5 * 60 * 1000,
+  mergedArchiveGraceMs: 5 * 60 * 1000,
+  decisionProcessingGraceMs: 60 * 1000,
+  systemicWaitMaxMs: 7 * 24 * 60 * 60 * 1000,
+}
+
+export interface LifecycleLivenessRule {
+  readonly status: ManagedTicketStatus
+  readonly validWaitCondition: string
+  readonly deadlineRule: string
+  readonly owner: LivenessOwner
+  readonly expiredNextAction: string
+}
+
+/**
+ * 全生命周期活性清单（状态 × 合法等待条件 × 进展期限 × 责任方 × 下一步）。
+ */
+export const LIFECYCLE_LIVENESS_MATRIX: readonly LifecycleLivenessRule[] = [
+  {
+    status: 'READY',
+    validWaitCondition: 'attempts < max_attempts 且处于 infra_backoff 冷却期或排队等待 worker 认领',
+    deadlineRule: 'handoff.infra_backoff.retry_after（或立即可认领）',
+    owner: 'ticket_worker',
+    expiredNextAction: 'attempts 耗尽时确定性转 FAILED（MT-033）并同步工作流节点',
+  },
+  {
+    status: 'RUNNING',
+    validWaitCondition: 'lease_until > now 且距最近有效进展未超 runningNoProgressMs',
+    deadlineRule: 'min(lease_until, last_meaningful_progress_at + runningNoProgressMs)',
+    owner: 'ticket_worker',
+    expiredNextAction: '租约过期交天问/确定性恢复；纯心跳无进展围栏转 PAUSED 并释放旧租约',
+  },
+  {
+    status: 'WAITING_HUMAN',
+    validWaitCondition:
+      '存在未过 expires_at 的有效活跃 DecisionRequest（OPEN/PROCESSING/WAITING_HUMAN）',
+    deadlineRule: 'decision.expires_at（PROCESSING 监督请求另受 lease_until + grace 约束）',
+    owner: 'human_operator',
+    expiredNextAction: '孤立/过期决策取消旧请求并转 PAUSED 重新评估，或交天问继续处理',
+  },
+  {
+    status: 'WAITING_GATEWAY',
+    validWaitCondition: '存在未超期的 PENDING / LEASED / 未过期 EXECUTING outbox 动作',
+    deadlineRule: 'outbox.lease_until 或 outbox(next_attempt_at/created_at) + outboxPendingStaleMs',
+    owner: 'action_gateway',
+    expiredNextAction:
+      '先对账 UNCERTAIN/过期 EXECUTING，重置超期 LEASED/PENDING，孤立缺失转 PAUSED',
+  },
+  {
+    status: 'PAUSED',
+    validWaitCondition:
+      '人工显式暂停（PAUSED:/无 code 暂停事件）或挂载有效 SYSTEMIC_ISSUE_WAIT:#<N>',
+    deadlineRule: '人工暂停无自动截止；系统依赖等待展示 linked_at + systemicWaitMaxMs',
+    owner: 'human_operator',
+    expiredNextAction: '非人工/非系统等待的停滞 PAUSED 由确定性恢复或天问诊断推进',
+  },
+  {
+    status: 'PR_OPENED',
+    validWaitCondition: '存在未超期且状态非 FAILED 的关联 managed_check_target',
+    deadlineRule: 'COALESCE(reobserve_deadline_at, deadline_at) + checkStaleGraceMs',
+    owner: 'check_gateway',
+    expiredNextAction: '缺失或超期未观测时标 PAUSED / 触发确定性检查与对账',
+  },
+  {
+    status: 'CHECKING',
+    validWaitCondition: '存在活跃观测中的 managed_check_target（PENDING/CHECKING 且未超截止时间）',
+    deadlineRule: 'COALESCE(reobserve_deadline_at, deadline_at) + checkStaleGraceMs',
+    owner: 'check_gateway',
+    expiredNextAction: '目标已 READY 则同步进 PR_READY；超期未结束转 PR_CHECKS_FAILED（MT-015）',
+  },
+  {
+    status: 'PR_READY',
+    validWaitCondition:
+      'completion_target=pr_ready 等待归档，或 merged 等待 merge_controller 评估入队',
+    deadlineRule: 'updated_at + prReadyMergeGraceMs',
+    owner: 'merge_controller',
+    expiredNextAction: '超时未入队时触发 evaluateAndQueueMergeForReadyTicket，异常阻断转 PAUSED',
+  },
+  {
+    status: 'PR_CHECKS_FAILED',
+    validWaitCondition: '处于检查失败待自动重观测或返工分派的瞬态入口',
+    deadlineRule: '立即由确定性恢复 / 天问监督接手',
+    owner: 'tianwen_supervisor',
+    expiredNextAction: '执行 recoverFailedPrChecks（MT-059/MT-016）或交天问决策',
+  },
+  {
+    status: 'MERGING',
+    validWaitCondition: '存在未超期的 merge_pr 在途 outbox（PENDING / LEASED / 未过期 EXECUTING）',
+    deadlineRule: 'outbox.lease_until 或 outbox 推进窗口',
+    owner: 'action_gateway',
+    expiredNextAction: '过期 EXECUTING 转 UNCERTAIN 对账，孤立缺失转 PAUSED',
+  },
+  {
+    status: 'MERGED',
+    validWaitCondition: 'PR 已远端合并，等待 workflow_archive 执行最终收口归档',
+    deadlineRule: 'updated_at + mergedArchiveGraceMs',
+    owner: 'workflow_archive',
+    expiredNextAction: '提示/等待 workflow-archive 完成 DONE 归档门禁',
+  },
+]
+
+export interface TicketLivenessProjection {
+  readonly status: ManagedTicketStatus
+  readonly liveness_state: LivenessState
+  readonly owner: LivenessOwner
+  readonly waiting_reason: string
+  readonly last_meaningful_progress_at: string | null
+  readonly last_heartbeat_at: string | null
+  readonly deadline_at: string | null
+  readonly next_eligible_action: string
+  readonly next_eligible_at: string | null
+  readonly anomaly: LivenessAnomalyKind | null
+}
+
+export interface TicketLivenessFacts {
+  readonly status: ManagedTicketStatus
+  readonly currentStage: string
+  readonly completionTarget: 'branch_ready' | 'pr_ready' | 'merged'
+  readonly attempts: number
+  readonly maxAttempts: number
+  readonly leaseToken: string | null
+  readonly leaseUntil: string | null
+  readonly pendingDecisionId: string | null
+  readonly lastError: string | null
+  readonly handoff: unknown
+  readonly createdAt: string
+  readonly updatedAt: string
+  readonly activeDecisionStatus: string | null
+  readonly activeDecisionCategory: string | null
+  readonly activeDecisionExpiresAt: string | null
+  readonly activeDecisionCreatedAt: string | null
+  readonly hasUncertainOutbox: boolean
+  readonly hasExpiredExecutingOutbox: boolean
+  readonly hasInflightOutbox: boolean
+  readonly latestOutboxStatus: string | null
+  readonly latestOutboxAction: string | null
+  readonly latestOutboxLeaseUntil: string | null
+  readonly latestOutboxNextAttemptAt: string | null
+  readonly latestOutboxUpdatedAt: string | null
+  readonly latestOutboxCreatedAt: string | null
+  readonly latestCheckTargetId: string | null
+  readonly latestCheckStatus: string | null
+  readonly latestCheckDeadlineAt: string | null
+  readonly latestCheckReobserveDeadlineAt: string | null
+  readonly latestCheckLeaseUntil: string | null
+  readonly latestCheckUpdatedAt: string | null
+  readonly lastMeaningfulProgressAt: string | null
+  readonly lastHeartbeatAt: string | null
+  readonly hasManualPauseEvent: boolean
+  readonly worktreeAnomalyKind: 'adoptable_commit' | 'drifted' | 'missing_worktree' | null
+  readonly recentFailedStageCount: number
+}
+
+/** 纯心跳遥测 kind 集合：这些信号只证明进程存活，不算有效业务进展。 */
+export const PURE_HEARTBEAT_PROGRESS_KINDS = new Set([
+  'heartbeat',
+  'ping',
+  'keepalive',
+  'lease_renewed',
+  'spawn',
+])
+
+/** 代表有效业务进展的控制面事件类型。 */
+export const MEANINGFUL_PROGRESS_EVENT_TYPES = [
+  'ManagedTicketAttemptStarted',
+  'ManagedTicketStageStarted',
+  'ManagedTicketStageCompleted',
+  'ManagedTicketEvidenceReused',
+  'ManagedTicketCompleted',
+  'ManagedTicketCommitAdopted',
+  'ManagedTicketReworkRequested',
+  'ManagedTicketScopeExpanded',
+  'ManagedTicketDecisionDelegated',
+  'ManagedTicketDecisionAnswered',
+  'ManagedTicketDecisionOverridden',
+  'ManagedTicketDecisionRecovery',
+  'ManagedTicketResumed',
+  'ManagedTicketActionQueued',
+  'ManagedActionSucceeded',
+  'ManagedActionReconciledSuccess',
+  'ManagedActionReconciledRetry',
+  'ManagedMergeQueued',
+  'ManagedMergeBranchSynced',
+  'ManagedChecksStarted',
+  'ManagedChecksPassed',
+  'ManagedCheckAutoReobserved',
+  'ManagedCiReworkRequested',
+  'ManagedPrReworkRequested',
+  'ManagedHeadDriftAdopted',
+  'ManagedSupervisorDeterministicRecovery',
+  'ManagedSupervisorActionExecuted',
+  'ManagedSupervisorSystemicIssueReconciled',
+] as const
+
+const MEANINGFUL_EVENT_SET = new Set<string>(MEANINGFUL_PROGRESS_EVENT_TYPES)
+const SYSTEMIC_WAIT_PREFIX = 'SYSTEMIC_ISSUE_WAIT:#'
+
+export function isManualPauseError(lastError: string | null | undefined): boolean {
+  if (typeof lastError !== 'string' || lastError.length === 0) return false
+  return (
+    lastError.startsWith('PAUSED:') ||
+    lastError.startsWith('PAUSED_BY_USER') ||
+    lastError.startsWith('MANUALLY_PAUSED')
+  )
+}
+
+export function parseSystemicWaitIssueNumber(lastError: string | null | undefined): number | null {
+  if (typeof lastError !== 'string' || !lastError.startsWith(SYSTEMIC_WAIT_PREFIX)) return null
+  const match = /^SYSTEMIC_ISSUE_WAIT:#([1-9]\d*)/.exec(lastError)
+  if (match === null) return null
+  const num = Number(match[1])
+  return Number.isSafeInteger(num) && num > 0 ? num : null
+}
+
+export function isPureHeartbeatProgressKind(kind: string | null | undefined): boolean {
+  if (kind === null || kind === undefined) return false
+  return PURE_HEARTBEAT_PROGRESS_KINDS.has(kind.trim().toLowerCase())
+}
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function parseMs(iso: string | null | undefined): number | null {
+  if (iso === null || iso === undefined || iso.trim() === '') return null
+  const ms = Date.parse(iso)
+  return Number.isFinite(ms) ? ms : null
+}
+
+function addMsIso(baseMs: number | null, deltaMs: number): string | null {
+  if (baseMs === null || !Number.isFinite(baseMs)) return null
+  return new Date(baseMs + deltaMs).toISOString()
+}
+
+function maxIso(candidates: readonly (string | null | undefined)[]): string | null {
+  let bestMs = Number.NEGATIVE_INFINITY
+  let bestIso: string | null = null
+  for (const item of candidates) {
+    const ms = parseMs(item)
+    if (ms !== null && ms > bestMs) {
+      bestMs = ms
+      bestIso = new Date(ms).toISOString()
+    }
+  }
+  return bestIso
+}
+
+function extractInfraRetryAfter(handoff: unknown): string | null {
+  const root = asObject(handoff)
+  const backoff = asObject(root?.infra_backoff)
+  const raw = backoff?.retry_after
+  return typeof raw === 'string' && parseMs(raw) !== null ? raw : null
+}
+
+function extractSystemicLinkedAt(handoff: unknown): string | null {
+  const root = asObject(handoff)
+  const sup = asObject(root?.supervision)
+  const wait = asObject(sup?.systemic_wait)
+  const raw = wait?.linked_at
+  return typeof raw === 'string' && parseMs(raw) !== null ? raw : null
+}
+
+function normalizedErrorCode(lastError: string | null | undefined): string {
+  if (typeof lastError !== 'string' || lastError.trim() === '') return 'UNKNOWN'
+  const head = lastError.split(/[:\n\s]/, 1)[0]?.trim() ?? 'UNKNOWN'
+  return head.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'UNKNOWN'
+}
+
+/**
+ * 从持久 stage / event / outbox / check 记录中计算：
+ * - `lastMeaningfulProgressAt`（忽略纯心跳事件）
+ * - `lastHeartbeatAt`（包含所有 ManagedTicketProgress 与活动心跳）
+ */
+export function computeMeaningfulProgressFromRecords(input: {
+  readonly taskCreatedAt: string
+  readonly stages: readonly {
+    readonly started_at?: string | null
+    readonly ended_at?: string | null
+  }[]
+  readonly events: readonly {
+    readonly type: string
+    readonly payload?: unknown
+    readonly occurred_at?: string | null
+  }[]
+  readonly outboxes?: readonly {
+    readonly status: string
+    readonly updated_at?: string | null
+  }[]
+  readonly checkTargets?: readonly {
+    readonly last_observed_at?: string | null
+  }[]
+}): {
+  readonly lastMeaningfulProgressAt: string | null
+  readonly lastHeartbeatAt: string | null
+} {
+  const meaningfulCandidates: (string | null | undefined)[] = [input.taskCreatedAt]
+  const heartbeatCandidates: (string | null | undefined)[] = []
+
+  for (const st of input.stages) {
+    meaningfulCandidates.push(st.ended_at ?? st.started_at ?? null)
+  }
+  for (const ev of input.events) {
+    if (MEANINGFUL_EVENT_SET.has(ev.type)) {
+      meaningfulCandidates.push(ev.occurred_at ?? null)
+    } else if (ev.type === 'ManagedTicketProgress') {
+      const payload = asObject(ev.payload)
+      const kind = typeof payload?.kind === 'string' ? payload.kind : null
+      const observedAt =
+        typeof payload?.observedAt === 'string' ? payload.observedAt : (ev.occurred_at ?? null)
+      heartbeatCandidates.push(observedAt)
+      if (!isPureHeartbeatProgressKind(kind)) {
+        meaningfulCandidates.push(observedAt)
+      }
+    }
+  }
+  for (const ob of input.outboxes ?? []) {
+    if (ob.status === 'SUCCEEDED') {
+      meaningfulCandidates.push(ob.updated_at ?? null)
+    }
+  }
+  for (const ct of input.checkTargets ?? []) {
+    meaningfulCandidates.push(ct.last_observed_at ?? null)
+  }
+
+  return {
+    lastMeaningfulProgressAt: maxIso(meaningfulCandidates),
+    lastHeartbeatAt: maxIso(heartbeatCandidates),
+  }
+}
+
+/**
+ * 判断单个 managed ticket 在 `nowIso` 时刻的活性、责任方、等待原因、期限与下一步动作。
+ */
+export function evaluateTicketLiveness(
+  facts: TicketLivenessFacts,
+  nowIso: string,
+  overrides: Partial<LivenessThresholds> = {},
+): TicketLivenessProjection {
+  const thresholds: LivenessThresholds = { ...DEFAULT_LIVENESS_THRESHOLDS, ...overrides }
+  const nowMs = parseMs(nowIso) ?? 0
+  const lastMeaningful = facts.lastMeaningfulProgressAt ?? facts.createdAt
+  const lastMeaningfulMs = parseMs(lastMeaningful) ?? parseMs(facts.createdAt) ?? nowMs
+  const updatedMs = parseMs(facts.updatedAt) ?? nowMs
+
+  if (facts.status === 'DONE' || facts.status === 'FAILED' || facts.status === 'CANCELLED') {
+    return {
+      status: facts.status,
+      liveness_state: 'terminal',
+      owner: 'none',
+      waiting_reason: `任务已到达终态 ${facts.status}`,
+      last_meaningful_progress_at: lastMeaningful,
+      last_heartbeat_at: facts.lastHeartbeatAt,
+      deadline_at: null,
+      next_eligible_action: 'none',
+      next_eligible_at: null,
+      anomaly: null,
+    }
+  }
+
+  // 显式人工暂停优先级高于一般异常判定（绝不擅自恢复）
+  if (
+    isManualPauseError(facts.lastError) ||
+    (facts.status === 'PAUSED' && facts.hasManualPauseEvent)
+  ) {
+    return {
+      status: facts.status,
+      liveness_state: 'valid_wait',
+      owner: 'human_operator',
+      waiting_reason: '人工显式暂停，等待操作者恢复',
+      last_meaningful_progress_at: lastMeaningful,
+      last_heartbeat_at: facts.lastHeartbeatAt,
+      deadline_at: null,
+      next_eligible_action: 'wait_for_human_resume',
+      next_eligible_at: null,
+      anomaly: null,
+    }
+  }
+
+  // UNCERTAIN 或已过期 EXECUTING outbox 优先对账
+  if (facts.hasUncertainOutbox || facts.hasExpiredExecutingOutbox) {
+    return {
+      status: facts.status,
+      liveness_state: 'anomalous',
+      owner: 'tianwen_supervisor',
+      waiting_reason: facts.hasUncertainOutbox
+        ? '存在 UNCERTAIN 外部动作等待远端对账'
+        : '存在 EXECUTING 租约已过期的外部动作待转 UNCERTAIN 对账',
+      last_meaningful_progress_at: lastMeaningful,
+      last_heartbeat_at: facts.lastHeartbeatAt,
+      deadline_at: facts.latestOutboxLeaseUntil,
+      next_eligible_action: 'reconcile_uncertain_outbox',
+      next_eligible_at: nowIso,
+      anomaly: 'uncertain_action',
+    }
+  }
+
+  switch (facts.status) {
+    case 'READY': {
+      if (facts.attempts >= facts.maxAttempts) {
+        return {
+          status: facts.status,
+          liveness_state: 'anomalous',
+          owner: 'tianwen_supervisor',
+          waiting_reason: `阶段尝试次数已耗尽（${facts.attempts}/${facts.maxAttempts}）但仍停留在 READY`,
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: null,
+          next_eligible_action: 'fail_budget_exhausted_ready',
+          next_eligible_at: nowIso,
+          anomaly: 'ready_budget_exhausted',
+        }
+      }
+      const retryAfter = extractInfraRetryAfter(facts.handoff)
+      const retryAfterMs = parseMs(retryAfter)
+      const inBackoff = retryAfterMs !== null && retryAfterMs > nowMs
+      return {
+        status: facts.status,
+        liveness_state: inBackoff ? 'valid_wait' : 'active',
+        owner: 'ticket_worker',
+        waiting_reason: inBackoff
+          ? `基础设施退避冷却中，等待 ${retryAfter} 后重试`
+          : `已在 ${facts.currentStage} 阶段就绪，等待 worker 认领执行`,
+        last_meaningful_progress_at: lastMeaningful,
+        last_heartbeat_at: facts.lastHeartbeatAt,
+        deadline_at: retryAfter,
+        next_eligible_action: 'claim_stage',
+        next_eligible_at: inBackoff ? retryAfter : nowIso,
+        anomaly: null,
+      }
+    }
+
+    case 'RUNNING': {
+      const leaseUntilMs = parseMs(facts.leaseUntil)
+      const leaseActive = facts.leaseToken !== null && leaseUntilMs !== null && leaseUntilMs > nowMs
+      if (!leaseActive) {
+        return {
+          status: facts.status,
+          liveness_state: 'expired_wait',
+          owner: 'tianwen_supervisor',
+          waiting_reason: 'RUNNING 阶段租约已过期，原执行者可能崩溃或失联',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: facts.leaseUntil,
+          next_eligible_action:
+            facts.attempts >= facts.maxAttempts
+              ? 'fail_expired_lease_budget_exhausted'
+              : 'recover_expired_lease',
+          next_eligible_at: nowIso,
+          anomaly: 'expired_lease_stall',
+        }
+      }
+      const noProgressDeadlineMs = lastMeaningfulMs + thresholds.runningNoProgressMs
+      if (nowMs >= noProgressDeadlineMs) {
+        return {
+          status: facts.status,
+          liveness_state: 'anomalous',
+          owner: 'tianwen_supervisor',
+          waiting_reason: '租约仍在续期或仅见纯心跳，但超过阈值未产生有效业务进展',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: new Date(noProgressDeadlineMs).toISOString(),
+          next_eligible_action: 'fence_heartbeat_only_stall',
+          next_eligible_at: nowIso,
+          anomaly: 'heartbeat_only_stall',
+        }
+      }
+      const nextDeadline =
+        leaseUntilMs !== null && leaseUntilMs < noProgressDeadlineMs
+          ? facts.leaseUntil
+          : new Date(noProgressDeadlineMs).toISOString()
+      return {
+        status: facts.status,
+        liveness_state: 'active',
+        owner: 'ticket_worker',
+        waiting_reason: `正在执行 ${facts.currentStage} 阶段（持有有效租约）`,
+        last_meaningful_progress_at: lastMeaningful,
+        last_heartbeat_at: facts.lastHeartbeatAt,
+        deadline_at: nextDeadline,
+        next_eligible_action: 'continue_stage_execution',
+        next_eligible_at: null,
+        anomaly: null,
+      }
+    }
+
+    case 'WAITING_HUMAN': {
+      const hasActiveDecision =
+        facts.pendingDecisionId !== null &&
+        facts.activeDecisionStatus !== null &&
+        ['OPEN', 'PROCESSING', 'WAITING_HUMAN'].includes(facts.activeDecisionStatus)
+      if (!hasActiveDecision) {
+        return {
+          status: facts.status,
+          liveness_state: 'anomalous',
+          owner: 'tianwen_supervisor',
+          waiting_reason: '处于 WAITING_HUMAN 但缺失有效的活跃 DecisionRequest',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: null,
+          next_eligible_action: 'rescue_orphaned_waiting_human',
+          next_eligible_at: nowIso,
+          anomaly: 'orphaned_waiting_human',
+        }
+      }
+      const expiresAtMs = parseMs(facts.activeDecisionExpiresAt)
+      if (expiresAtMs !== null && expiresAtMs <= nowMs) {
+        return {
+          status: facts.status,
+          liveness_state: 'expired_wait',
+          owner: 'tianwen_supervisor',
+          waiting_reason: '活跃 DecisionRequest 已过 expires_at 截止时间',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: facts.activeDecisionExpiresAt,
+          next_eligible_action: 'expire_stale_decision_request',
+          next_eligible_at: nowIso,
+          anomaly: 'expired_decision_wait',
+        }
+      }
+      if (facts.activeDecisionStatus === 'PROCESSING') {
+        const leaseMs = parseMs(facts.leaseUntil)
+        const leaseActive = facts.leaseToken !== null && leaseMs !== null && leaseMs > nowMs
+        const isSupervisorReq = facts.activeDecisionCategory === 'supervisor_recovery'
+        if (
+          isSupervisorReq &&
+          !leaseActive &&
+          updatedMs + thresholds.decisionProcessingGraceMs <= nowMs
+        ) {
+          return {
+            status: facts.status,
+            liveness_state: 'expired_wait',
+            owner: 'tianwen_supervisor',
+            waiting_reason: '天问监督 PROCESSING 租约已过期，可能在上轮诊断中崩溃',
+            last_meaningful_progress_at: lastMeaningful,
+            last_heartbeat_at: facts.lastHeartbeatAt,
+            deadline_at:
+              facts.leaseUntil ?? addMsIso(updatedMs, thresholds.decisionProcessingGraceMs),
+            next_eligible_action: 'recover_expired_supervisor_decision',
+            next_eligible_at: nowIso,
+            anomaly: 'expired_supervisor_decision',
+          }
+        }
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'tianwen_decision',
+          waiting_reason: '天问正在处理待决请求',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: facts.leaseUntil ?? facts.activeDecisionExpiresAt,
+          next_eligible_action: 'tick_tianwen_decision',
+          next_eligible_at: null,
+          anomaly: null,
+        }
+      }
+      return {
+        status: facts.status,
+        liveness_state: 'valid_wait',
+        owner: 'human_operator',
+        waiting_reason: '等待人工操作者裁决当前 DecisionRequest',
+        last_meaningful_progress_at: lastMeaningful,
+        last_heartbeat_at: facts.lastHeartbeatAt,
+        deadline_at: facts.activeDecisionExpiresAt,
+        next_eligible_action: 'wait_for_human_decision',
+        next_eligible_at: null,
+        anomaly: null,
+      }
+    }
+
+    case 'WAITING_GATEWAY':
+    case 'MERGING': {
+      if (facts.hasInflightOutbox) {
+        const leasedDeadlineMs = parseMs(facts.latestOutboxLeaseUntil)
+        if (
+          facts.latestOutboxStatus === 'LEASED' &&
+          leasedDeadlineMs !== null &&
+          leasedDeadlineMs + thresholds.outboxLeasedGraceMs <= nowMs
+        ) {
+          return {
+            status: facts.status,
+            liveness_state: 'expired_wait',
+            owner: 'tianwen_supervisor',
+            waiting_reason: 'outbox LEASED 租约过期且长期未重领推进',
+            last_meaningful_progress_at: lastMeaningful,
+            last_heartbeat_at: facts.lastHeartbeatAt,
+            deadline_at: addMsIso(leasedDeadlineMs, thresholds.outboxLeasedGraceMs),
+            next_eligible_action: 'requeue_stale_leased_outbox',
+            next_eligible_at: nowIso,
+            anomaly: 'stale_outbox_wait',
+          }
+        }
+        if (facts.latestOutboxStatus === 'PENDING') {
+          const anchorMs =
+            parseMs(facts.latestOutboxNextAttemptAt) ??
+            parseMs(facts.latestOutboxCreatedAt) ??
+            parseMs(facts.latestOutboxUpdatedAt)
+          if (anchorMs !== null && anchorMs + thresholds.outboxPendingStaleMs <= nowMs) {
+            return {
+              status: facts.status,
+              liveness_state: 'expired_wait',
+              owner: 'tianwen_supervisor',
+              waiting_reason: 'PENDING outbox 动作超过等待期限仍未执行',
+              last_meaningful_progress_at: lastMeaningful,
+              last_heartbeat_at: facts.lastHeartbeatAt,
+              deadline_at: addMsIso(anchorMs, thresholds.outboxPendingStaleMs),
+              next_eligible_action: 'requeue_stale_pending_outbox',
+              next_eligible_at: nowIso,
+              anomaly: 'stale_outbox_wait',
+            }
+          }
+        }
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'action_gateway',
+          waiting_reason:
+            facts.status === 'MERGING'
+              ? '自动合并动作已在 outbox 队列中，等待网关执行'
+              : '推送/建 PR 动作已在 outbox 队列中，等待网关执行',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at:
+            facts.latestOutboxLeaseUntil ??
+            addMsIso(
+              parseMs(facts.latestOutboxNextAttemptAt) ?? parseMs(facts.latestOutboxCreatedAt),
+              thresholds.outboxPendingStaleMs,
+            ),
+          next_eligible_action: 'run_action_gateway',
+          next_eligible_at: facts.latestOutboxNextAttemptAt,
+          anomaly: null,
+        }
+      }
+
+      const missingDeadlineMs = updatedMs + thresholds.gatewayMissingOutboxGraceMs
+      if (nowMs >= missingDeadlineMs) {
+        return {
+          status: facts.status,
+          liveness_state: 'anomalous',
+          owner: 'tianwen_supervisor',
+          waiting_reason: `处于 ${facts.status} 但无在途 outbox 动作且超过宽限期`,
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: new Date(missingDeadlineMs).toISOString(),
+          next_eligible_action: 'reconcile_orphaned_gateway_wait',
+          next_eligible_at: nowIso,
+          anomaly: 'orphaned_gateway_wait',
+        }
+      }
+      return {
+        status: facts.status,
+        liveness_state: 'valid_wait',
+        owner: 'action_gateway',
+        waiting_reason: `正在等待 ${facts.status} 动作结算`,
+        last_meaningful_progress_at: lastMeaningful,
+        last_heartbeat_at: facts.lastHeartbeatAt,
+        deadline_at: new Date(missingDeadlineMs).toISOString(),
+        next_eligible_action: 'run_action_gateway',
+        next_eligible_at: null,
+        anomaly: null,
+      }
+    }
+
+    case 'PR_OPENED':
+    case 'CHECKING': {
+      if (facts.latestCheckTargetId === null) {
+        const missingDeadlineMs = updatedMs + thresholds.checkMissingTargetGraceMs
+        if (nowMs >= missingDeadlineMs) {
+          return {
+            status: facts.status,
+            liveness_state: 'anomalous',
+            owner: 'tianwen_supervisor',
+            waiting_reason: `处于 ${facts.status} 但缺少关联的 managed_check_target`,
+            last_meaningful_progress_at: lastMeaningful,
+            last_heartbeat_at: facts.lastHeartbeatAt,
+            deadline_at: new Date(missingDeadlineMs).toISOString(),
+            next_eligible_action: 'pause_missing_check_target',
+            next_eligible_at: nowIso,
+            anomaly: 'missing_check_target',
+          }
+        }
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'check_gateway',
+          waiting_reason: 'PR 已创建，等待初始化 check target',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: new Date(missingDeadlineMs).toISOString(),
+          next_eligible_action: 'run_check_gateway',
+          next_eligible_at: null,
+          anomaly: null,
+        }
+      }
+
+      if (facts.latestCheckStatus === 'FAILED') {
+        return {
+          status: facts.status,
+          liveness_state: 'anomalous',
+          owner: 'tianwen_supervisor',
+          waiting_reason: '关联 check target 已标记 FAILED 但任务状态尚未推进',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: facts.latestCheckReobserveDeadlineAt ?? facts.latestCheckDeadlineAt,
+          next_eligible_action: 'reconcile_stale_check_target',
+          next_eligible_at: nowIso,
+          anomaly: 'stale_check_target',
+        }
+      }
+
+      if (facts.latestCheckStatus === 'READY') {
+        const desyncDeadlineMs =
+          (parseMs(facts.latestCheckUpdatedAt) ?? updatedMs) + thresholds.checkMissingTargetGraceMs
+        if (nowMs >= desyncDeadlineMs) {
+          return {
+            status: facts.status,
+            liveness_state: 'anomalous',
+            owner: 'tianwen_supervisor',
+            waiting_reason: 'check target 已 READY 但任务仍停留在检查态',
+            last_meaningful_progress_at: lastMeaningful,
+            last_heartbeat_at: facts.lastHeartbeatAt,
+            deadline_at: new Date(desyncDeadlineMs).toISOString(),
+            next_eligible_action: 'sync_ready_check_target',
+            next_eligible_at: nowIso,
+            anomaly: 'desynced_check_ready',
+          }
+        }
+      }
+
+      const effectiveCheckDeadlineMs = parseMs(
+        facts.latestCheckReobserveDeadlineAt ?? facts.latestCheckDeadlineAt,
+      )
+      const checkLeaseMs = parseMs(facts.latestCheckLeaseUntil)
+      const checkLeaseActive = checkLeaseMs !== null && checkLeaseMs > nowMs
+      if (
+        effectiveCheckDeadlineMs !== null &&
+        !checkLeaseActive &&
+        effectiveCheckDeadlineMs + thresholds.checkStaleGraceMs <= nowMs
+      ) {
+        return {
+          status: facts.status,
+          liveness_state: 'expired_wait',
+          owner: 'tianwen_supervisor',
+          waiting_reason: 'PR required checks 观测已超过截止时间仍未收敛',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: addMsIso(effectiveCheckDeadlineMs, thresholds.checkStaleGraceMs),
+          next_eligible_action: 'timeout_stale_check_target',
+          next_eligible_at: nowIso,
+          anomaly: 'stale_check_target',
+        }
+      }
+
+      return {
+        status: facts.status,
+        liveness_state: 'valid_wait',
+        owner: 'check_gateway',
+        waiting_reason: '正在观测 PR required checks 结果',
+        last_meaningful_progress_at: lastMeaningful,
+        last_heartbeat_at: facts.lastHeartbeatAt,
+        deadline_at:
+          addMsIso(effectiveCheckDeadlineMs, thresholds.checkStaleGraceMs) ??
+          facts.latestCheckDeadlineAt,
+        next_eligible_action: 'run_check_gateway',
+        next_eligible_at: null,
+        anomaly: null,
+      }
+    }
+
+    case 'PR_READY': {
+      if (facts.completionTarget !== 'merged') {
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'workflow_archive',
+          waiting_reason: 'PR 已就绪（目标 pr_ready），等待工作流归档收口',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: addMsIso(updatedMs, thresholds.mergedArchiveGraceMs),
+          next_eligible_action: 'archive_pr_ready_node',
+          next_eligible_at: null,
+          anomaly: null,
+        }
+      }
+      if (facts.pendingDecisionId !== null || facts.hasInflightOutbox) {
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: facts.pendingDecisionId !== null ? 'human_operator' : 'action_gateway',
+          waiting_reason:
+            facts.pendingDecisionId !== null
+              ? 'PR_READY 等待红线/加审人工裁决'
+              : 'PR_READY 已有合并动作在途',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: facts.activeDecisionExpiresAt,
+          next_eligible_action:
+            facts.pendingDecisionId !== null ? 'wait_for_human_decision' : 'run_action_gateway',
+          next_eligible_at: null,
+          anomaly: null,
+        }
+      }
+      const mergeGraceDeadlineMs = updatedMs + thresholds.prReadyMergeGraceMs
+      if (nowMs >= mergeGraceDeadlineMs) {
+        return {
+          status: facts.status,
+          liveness_state: 'expired_wait',
+          owner: 'tianwen_supervisor',
+          waiting_reason: 'PR_READY 长时间未入队自动合并（可能存在现场冲突或门禁阻塞）',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: new Date(mergeGraceDeadlineMs).toISOString(),
+          next_eligible_action: 'evaluate_stalled_pr_ready_merge',
+          next_eligible_at: nowIso,
+          anomaly: 'stalled_pr_ready',
+        }
+      }
+      return {
+        status: facts.status,
+        liveness_state: 'valid_wait',
+        owner: 'merge_controller',
+        waiting_reason: 'required checks 已通过，等待评估红线并入队自动合并',
+        last_meaningful_progress_at: lastMeaningful,
+        last_heartbeat_at: facts.lastHeartbeatAt,
+        deadline_at: new Date(mergeGraceDeadlineMs).toISOString(),
+        next_eligible_action: 'evaluate_and_queue_merge',
+        next_eligible_at: null,
+        anomaly: null,
+      }
+    }
+
+    case 'PR_CHECKS_FAILED': {
+      const hasActiveDecision =
+        facts.pendingDecisionId !== null &&
+        facts.activeDecisionStatus !== null &&
+        ['OPEN', 'PROCESSING', 'WAITING_HUMAN'].includes(facts.activeDecisionStatus)
+      if (hasActiveDecision) {
+        const expiresAtMs = parseMs(facts.activeDecisionExpiresAt)
+        if (expiresAtMs !== null && expiresAtMs <= nowMs) {
+          return {
+            status: facts.status,
+            liveness_state: 'expired_wait',
+            owner: 'tianwen_supervisor',
+            waiting_reason: 'PR_CHECKS_FAILED 关联决策已过期',
+            last_meaningful_progress_at: lastMeaningful,
+            last_heartbeat_at: facts.lastHeartbeatAt,
+            deadline_at: facts.activeDecisionExpiresAt,
+            next_eligible_action: 'expire_stale_decision_request',
+            next_eligible_at: nowIso,
+            anomaly: 'expired_decision_wait',
+          }
+        }
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'human_operator',
+          waiting_reason: 'PR 检查失败已升级等待人工裁决',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: facts.activeDecisionExpiresAt,
+          next_eligible_action: 'wait_for_human_decision',
+          next_eligible_at: null,
+          anomaly: null,
+        }
+      }
+      return {
+        status: facts.status,
+        liveness_state: 'anomalous',
+        owner: 'tianwen_supervisor',
+        waiting_reason: 'PR required checks 失败，待执行确定性重观测/返工或天问诊断',
+        last_meaningful_progress_at: lastMeaningful,
+        last_heartbeat_at: facts.lastHeartbeatAt,
+        deadline_at: null,
+        next_eligible_action: 'recover_failed_pr_checks',
+        next_eligible_at: nowIso,
+        anomaly: 'pr_checks_failed',
+      }
+    }
+
+    case 'MERGED': {
+      const archiveDeadlineMs = updatedMs + thresholds.mergedArchiveGraceMs
+      return {
+        status: facts.status,
+        liveness_state: nowMs >= archiveDeadlineMs ? 'expired_wait' : 'valid_wait',
+        owner: 'workflow_archive',
+        waiting_reason: 'PR 已合并，等待 workflow_archive 完成节点归档与闭环',
+        last_meaningful_progress_at: lastMeaningful,
+        last_heartbeat_at: facts.lastHeartbeatAt,
+        deadline_at: new Date(archiveDeadlineMs).toISOString(),
+        next_eligible_action: 'archive_merged_node',
+        next_eligible_at: nowMs >= archiveDeadlineMs ? nowIso : null,
+        anomaly: null,
+      }
+    }
+
+    case 'PAUSED': {
+      const systemicIssue = parseSystemicWaitIssueNumber(facts.lastError)
+      if (systemicIssue !== null) {
+        const linkedMs = parseMs(extractSystemicLinkedAt(facts.handoff)) ?? updatedMs
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'systemic_reconciler',
+          waiting_reason: `等待系统级修复单 #${systemicIssue} 关闭与兼容验证`,
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: addMsIso(linkedMs, thresholds.systemicWaitMaxMs),
+          next_eligible_action: `reconcile_systemic_issue_#${systemicIssue}`,
+          next_eligible_at: null,
+          anomaly: null,
+        }
+      }
+
+      const hasActiveDecision =
+        facts.pendingDecisionId !== null &&
+        facts.activeDecisionStatus !== null &&
+        ['OPEN', 'PROCESSING', 'WAITING_HUMAN'].includes(facts.activeDecisionStatus)
+      if (hasActiveDecision) {
+        const expiresAtMs = parseMs(facts.activeDecisionExpiresAt)
+        if (expiresAtMs !== null && expiresAtMs <= nowMs) {
+          return {
+            status: facts.status,
+            liveness_state: 'expired_wait',
+            owner: 'tianwen_supervisor',
+            waiting_reason: 'PAUSED 关联的 DecisionRequest 已过截止时间',
+            last_meaningful_progress_at: lastMeaningful,
+            last_heartbeat_at: facts.lastHeartbeatAt,
+            deadline_at: facts.activeDecisionExpiresAt,
+            next_eligible_action: 'expire_stale_decision_request',
+            next_eligible_at: nowIso,
+            anomaly: 'expired_decision_wait',
+          }
+        }
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'human_operator',
+          waiting_reason: '任务暂停且已有活跃 DecisionRequest 等待处理',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: facts.activeDecisionExpiresAt,
+          next_eligible_action: 'wait_for_human_decision',
+          next_eligible_at: null,
+          anomaly: null,
+        }
+      }
+
+      const code = normalizedErrorCode(facts.lastError)
+      let anomaly: LivenessAnomalyKind = 'stalled_paused'
+      if (code.startsWith('WORKTREE') || facts.worktreeAnomalyKind !== null) {
+        anomaly = 'worktree_anomaly'
+      } else if (
+        [
+          'HARNESS_UNAVAILABLE',
+          'MODEL_ERROR',
+          'CONTEXT_BUDGET_EXCEEDED',
+          'PROTOCOL_ERROR',
+          'SCHEMA_VIOLATION',
+          'RUN_TIMEOUT',
+        ].includes(code)
+      ) {
+        anomaly = 'model_or_harness_fault'
+      } else if (facts.recentFailedStageCount >= 2) {
+        anomaly = 'repeated_stage_failure'
+      }
+
+      return {
+        status: facts.status,
+        liveness_state: 'anomalous',
+        owner: 'tianwen_supervisor',
+        waiting_reason: `非人工暂停停滞（${code}），需要确定性恢复或天问诊断`,
+        last_meaningful_progress_at: lastMeaningful,
+        last_heartbeat_at: facts.lastHeartbeatAt,
+        deadline_at: null,
+        next_eligible_action: 'supervise_stalled_paused',
+        next_eligible_at: nowIso,
+        anomaly,
+      }
+    }
+  }
+}

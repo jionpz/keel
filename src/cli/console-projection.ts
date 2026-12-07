@@ -2,6 +2,11 @@
  * 控制台服务端纯视图模型投影：直接从托管强类型事实计算列表工作项（ADR-0013）与详情页视图模型。
  */
 
+import type { ManagedTicketStatus } from '../contracts/managed.js'
+import {
+  computeMeaningfulProgressFromRecords,
+  evaluateTicketLiveness,
+} from '../control/managed/liveness-policy.js'
 import {
   buildTicketChatMessages,
   buildWorkflowChatMessages,
@@ -1464,6 +1469,103 @@ export function projectTicketViewModel(
     ticket.status === 'RUNNING' ? STUCK_SILENCE_THRESHOLD_MS : null,
     nowMs,
   )
+  const latestAction = actions[0] ?? null
+  const latestCt = latestCheckTarget(checkTargets)
+  const latestPauseEv = [...events]
+    .reverse()
+    .find((ev) =>
+      [
+        'ManagedTicketPaused',
+        'ManagedTicketResumed',
+        'ManagedTicketDecisionAnswered',
+        'ManagedTicketDecisionOverridden',
+        'ManagedTicketDecisionDelegated',
+        'ManagedSupervisorActionExecuted',
+        'ManagedSupervisorDeterministicRecovery',
+        'ManagedSupervisorSystemicIssueLinked',
+        'ManagedSupervisorSystemicIssueReconciled',
+      ].includes(ev.type),
+    )
+  const pausePayload = recordOf(latestPauseEv?.payload)
+  const hasManualPauseEvent =
+    latestPauseEv?.type === 'ManagedTicketPaused' &&
+    (pausePayload === null || typeof pausePayload.code !== 'string')
+  const progressFacts = computeMeaningfulProgressFromRecords({
+    taskCreatedAt: isoText(ticket.created_at) ?? new Date(nowMs).toISOString(),
+    stages: stages.map((st) => ({
+      started_at: isoText(st.started_at),
+      ended_at: isoText(st.ended_at),
+    })),
+    events: events.map((ev) => ({
+      type: ev.type,
+      payload: ev.payload,
+      occurred_at: isoText(ev.occurred_at),
+    })),
+    outboxes: actions
+      .filter((a) => a.outbox_status !== null)
+      .map((a) => ({
+        status: a.outbox_status ?? 'PENDING',
+        updated_at: isoText(a.outbox_updated_at),
+      })),
+    checkTargets: checkTargets.map((ct) => ({
+      last_observed_at: isoText(ct.last_observed_at),
+    })),
+  })
+  const hasUncertainOutbox = actions.some((a) => a.outbox_status === 'UNCERTAIN')
+  const hasExpiredExecutingOutbox = actions.some((a) => {
+    if (a.outbox_status !== 'EXECUTING') return false
+    const leaseMs = Date.parse(isoText(a.outbox_lease_until) ?? '')
+    return Number.isFinite(leaseMs) && leaseMs <= nowMs
+  })
+  const hasInflightOutbox = actions.some((a) => {
+    if (a.outbox_status === 'PENDING' || a.outbox_status === 'LEASED') return true
+    if (a.outbox_status === 'EXECUTING') {
+      const leaseMs = Date.parse(isoText(a.outbox_lease_until) ?? '')
+      return Number.isFinite(leaseMs) && leaseMs > nowMs
+    }
+    return false
+  })
+  const ticketLiveness = evaluateTicketLiveness(
+    {
+      status: (ticket.status === 'ARCHIVED' ? 'DONE' : ticket.status) as ManagedTicketStatus,
+      currentStage: ticket.current_stage,
+      completionTarget: effectiveTarget as 'branch_ready' | 'pr_ready' | 'merged',
+      attempts: Number(ticket.attempts ?? 0),
+      maxAttempts: Number(ticket.max_attempts ?? 5),
+      leaseToken: ticket.lease_token ?? null,
+      leaseUntil: isoText(ticket.lease_until),
+      pendingDecisionId: ticket.pending_decision_id ?? null,
+      lastError: ticket.last_error ?? null,
+      handoff: ticket.handoff ?? {},
+      createdAt: isoText(ticket.created_at) ?? new Date(nowMs).toISOString(),
+      updatedAt: isoText(ticket.updated_at) ?? new Date(nowMs).toISOString(),
+      activeDecisionStatus: activeDecision?.status ?? null,
+      activeDecisionCategory: activeDecision?.action_category ?? null,
+      activeDecisionExpiresAt: isoText(activeDecision?.expires_at),
+      activeDecisionCreatedAt: isoText(activeDecision?.created_at),
+      hasUncertainOutbox,
+      hasExpiredExecutingOutbox,
+      hasInflightOutbox,
+      latestOutboxStatus: latestAction?.outbox_status ?? null,
+      latestOutboxAction: latestAction?.action ?? null,
+      latestOutboxLeaseUntil: isoText(latestAction?.outbox_lease_until),
+      latestOutboxNextAttemptAt: isoText(latestAction?.outbox_next_attempt_at),
+      latestOutboxUpdatedAt: isoText(latestAction?.outbox_updated_at),
+      latestOutboxCreatedAt: isoText(latestAction?.outbox_created_at),
+      latestCheckTargetId: latestCt?.id ?? null,
+      latestCheckStatus: latestCt?.status ?? null,
+      latestCheckDeadlineAt: isoText(latestCt?.deadline_at),
+      latestCheckReobserveDeadlineAt: isoText(latestCt?.reobserve_deadline_at),
+      latestCheckLeaseUntil: isoText(latestCt?.lease_until),
+      latestCheckUpdatedAt: isoText(latestCt?.updated_at),
+      lastMeaningfulProgressAt: progressFacts.lastMeaningfulProgressAt,
+      lastHeartbeatAt: progressFacts.lastHeartbeatAt,
+      hasManualPauseEvent,
+      worktreeAnomalyKind: null,
+      recentFailedStageCount: stages.slice(-2).filter((s) => s.status === 'FAILED').length,
+    },
+    new Date(nowMs).toISOString(),
+  )
   const statusLabel = humanStatusLabel(ticket.status, meta, {
     completionTarget: effectiveTarget,
     decisionStatus: activeDecision?.status ?? null,
@@ -1479,7 +1581,6 @@ export function projectTicketViewModel(
   const reworkLabel = reworkParts.length > 0 ? reworkParts.join(' · ') : null
 
   const redlineEvidence = extractRedlineEvidence(ticket.handoff, activeDecision, events)
-  const latestCt = latestCheckTarget(checkTargets)
   const prGovernance = buildPrGovernanceModel(
     data,
     latestCt,
@@ -1516,7 +1617,6 @@ export function projectTicketViewModel(
   const prUrl = firstPr?.url ?? safeHttpUrl(prAction?.pr_url) ?? null
   const prStatusDetail = firstPr?.statusText ?? (prUrl ? 'PR 已创建，等待检查结果' : null)
   const hasBoundPr = checkTargets.length > 0
-  const hasUncertainOutbox = actions.some((a) => a.outbox_status === 'UNCERTAIN')
 
   let nextStep: NextStepModel
   if (isCompleted) {
@@ -1962,6 +2062,7 @@ export function projectTicketViewModel(
       bannerTitle,
       currentActionText,
       nextStep,
+      liveness: ticketLiveness,
       summaryText,
       candidateCommit: shortSha(candidateCommit),
       latestToolEvent: latestToolEv?.summary ?? null,

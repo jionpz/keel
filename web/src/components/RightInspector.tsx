@@ -1063,6 +1063,26 @@ export function RightInspector({
           {inspector.nextStep.detail && (
             <div className="keel-pulse-detail">{inspector.nextStep.detail}</div>
           )}
+          {inspector.liveness && inspector.liveness.liveness_state !== 'terminal' && (
+            <div
+              className="keel-pulse-detail"
+              style={{ fontSize: 11, color: 'var(--keel-muted)', marginTop: 2 }}
+            >
+              {[
+                `责任方：${inspector.liveness.owner}`,
+                inspector.liveness.waiting_reason,
+                inspector.liveness.last_meaningful_progress_at
+                  ? `有效进展：${fmtClock(inspector.liveness.last_meaningful_progress_at)}`
+                  : null,
+                inspector.liveness.deadline_at
+                  ? `期限：${fmtClock(inspector.liveness.deadline_at)}`
+                  : null,
+                `下一步：${inspector.liveness.next_eligible_action}${inspector.liveness.next_eligible_at ? ` @ ${fmtClock(inspector.liveness.next_eligible_at)}` : ''}`,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </div>
+          )}
           {hasNextStepActions && (
             <Space size={6} wrap style={{ marginTop: 2 }}>
               {inspector.nextStep.inlineAction && (

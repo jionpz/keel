@@ -31,6 +31,31 @@
 | `worktree_anomaly` / `model_or_harness_fault` | 对首次 `RUN_TIMEOUT` / `HARNESS_UNAVAILABLE` 且 `assessTicketResumeWorktree === 'recoverable'` 直接安全恢复 `READY` | 同指纹已试过或存在 `adoptable_commit` / `drifted` / 模型故障 |
 | `orphaned_waiting_human` / `repeated_stage_failure` / `expired_lease_stall` / `stalled_paused` | — | 直接创建幂等 `supervisor.rescue` 诊断请求（`PAUSED` → `WAITING_HUMAN`，`MT-060`） |
 
+### 2.3 有界公平可续扫（消除扫描饥饿，#373）
+
+- **SQL 下推过滤**：`selectAnomalyCandidates` 在数据库中通过 LATERAL 事实汇总（租约、活跃决策、outbox 状态、check target、最近有效进展 `last_meaningful_progress_at` 与纯心跳区分）直接剔除正常任务、合法等待、人工暂停及 `SYSTEMIC_ISSUE_WAIT:#<N>`，不再先取 `LIMIT 32` 后再内存丢弃。
+- **跨仓 × 跨故障类别公平探测 + 微秒游标续扫**：每轮扫描严格受 `pageSize`（默认 `32`，上限 `128`）约束；优先抽取不同 `(repo_id, anomaly_bucket)` 的队首代表并按上轮已服务对象轮转，同时推进 `(cursor_updated_at, id)` 精确微秒游标并支持回绕续扫，确保千级多仓混合队列在有限轮数内覆盖全部可恢复任务且健康任务零干扰。
+- **系统等待对账同样有界**：`reconcileSystemicIssueWaits` 同步采用 `LIMIT 32` + 独立游标续扫。
+- **`supervisor_recovery` 隔离**：`tickPendingTicketTianwen` 显式跳过 `action_category = 'supervisor_recovery'`，防止普通决策循环误抢天问监督的 `PROCESSING` 请求。
+
+### 2.4 全生命周期活性清单（状态 × 合法等待条件 × 进展期限 × 责任方 × 下一步）
+
+> 由纯模块 `src/control/managed/liveness-policy.ts`（`LIFECYCLE_LIVENESS_MATRIX` 与 `evaluateTicketLiveness`）作为唯一判定源，并由 CLI `keel managed ticket-status` 与 Console `InspectorModel.liveness` 同步只读投影。
+
+| 状态 | 合法等待条件 | 进展 / 截止期限 | 责任方 | 超期 / 异常下一步动作 |
+|---|---|---|---|---|
+| `READY` | `attempts < max_attempts` 且处于 `infra_backoff` 冷却期或等待 worker 认领 | `handoff.infra_backoff.retry_after` | `ticket_worker` | `attempts >= max_attempts` 时确定性转 `FAILED`（`MT-033`）并同步节点 |
+| `RUNNING` | `lease_until > now` 且距最近有效进展未超 `runningNoProgressMs`（30m） | `min(lease_until, last_meaningful_progress_at + 30m)` | `ticket_worker` | 租约过期按预算恢复/终结或交天问；纯心跳无进展围栏转 `PAUSED`（`MT-006`） |
+| `WAITING_HUMAN` | 存在未过 `expires_at` 的有效活跃 `DecisionRequest` | `decision.expires_at`（监督 `PROCESSING` 另受 `lease_until + 60s` 约束） | `human_operator` / `tianwen_decision` | 孤立或过期请求取消旧单并转 `PAUSED` 重新评估（`MT-035`） |
+| `WAITING_GATEWAY` | 存在未超期 `PENDING` / `LEASED` / 未过期 `EXECUTING` outbox | `outbox.lease_until` 或 `PENDING` 10m 阈值 | `action_gateway` | 过期 `EXECUTING` 转 `UNCERTAIN` 对账；超期 `LEASED`/`PENDING` 重置 `PENDING`；孤立转 `PAUSED` |
+| `PAUSED` | 人工显式暂停或挂载有效 `SYSTEMIC_ISSUE_WAIT:#<N>` | 系统依赖展示 7d 参考期限 | `human_operator` / `systemic_reconciler` | 非人工停滞先走确定性恢复，再交天问诊断救援 |
+| `PR_OPENED` | 存在未超期且非 `FAILED` 的 `managed_check_target` | `COALESCE(reobserve_deadline_at, deadline_at) + 5m` | `check_gateway` | 缺失或超期收敛转 `PAUSED`（`MT-036`） |
+| `CHECKING` | 存在观测中 `managed_check_target`（`PENDING`/`CHECKING` 未超期） | `COALESCE(reobserve_deadline_at, deadline_at) + 5m` | `check_gateway` | 目标已 `READY` 同步进 `PR_READY`（`MT-014`）；超期转 `PR_CHECKS_FAILED`（`MT-015`） |
+| `PR_READY` | `pr_ready` 等归档，或 `merged` 宽限内等待 `merge_controller` | `updated_at + 5m` | `merge_controller` / `workflow_archive` | 超宽限自动触发合并门禁复核，受阻转 `PAUSED`（`MT-038`） |
+| `PR_CHECKS_FAILED` | 检查失败入口（或等待已绑定未过期人工请求） | 立即处理 | `tianwen_supervisor` | `recoverFailedPrChecks`（`MT-059` / `MT-016`）或天问诊断 |
+| `MERGING` | 存在未超期 `merge_pr` 在途 outbox | `outbox.lease_until` 或 `PENDING` 10m 阈值 | `action_gateway` | 同 `WAITING_GATEWAY`：对账 `UNCERTAIN`、重置超期、孤立转 `PAUSED`（`MT-022`） |
+| `MERGED` | PR 已合并，等待 `workflow_archive` 归档收口 | `updated_at + 5m` | `workflow_archive` | 由 `workflow-archive` 完成 `DONE` 归档门禁 |
+
 ---
 
 ## 3. 受控恢复动作与前置门禁
