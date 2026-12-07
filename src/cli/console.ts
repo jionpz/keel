@@ -21,6 +21,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { queryRepoQueueStatusWithQuery } from '../control/intake-visibility.js'
+import { evaluateAutonomyWithQuery } from '../control/managed/autonomy-evaluation.js'
 import { reconcileManagedPullRequest } from '../control/managed/check-reconcile.js'
 import {
   answerCheckReobservation,
@@ -1077,6 +1078,42 @@ export function createConsoleHandler(
       return
     }
 
+    if (path === '/api/autonomy') {
+      try {
+        const repoParam = url.searchParams.get('repo')?.trim() || undefined
+        if (repoParam !== undefined && !UUID_RE.test(repoParam)) {
+          sendJson(res, 400, { error: 'repo 参数必须是合法 UUID' })
+          return
+        }
+        const sinceParam = url.searchParams.get('since')?.trim() || undefined
+        const untilParam = url.searchParams.get('until')?.trim() || undefined
+        const windowDaysRaw = url.searchParams.get('windowDays')?.trim()
+        let windowDays: number | undefined
+        if (windowDaysRaw !== undefined && windowDaysRaw !== '') {
+          const parsed = Number(windowDaysRaw)
+          if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > 365) {
+            sendJson(res, 400, { error: 'windowDays 必须是 1..365 的整数' })
+            return
+          }
+          windowDays = parsed
+        }
+        const report = await evaluateAutonomyWithQuery(deps.query, {
+          ...(repoParam === undefined ? {} : { repoId: repoParam }),
+          ...(sinceParam === undefined ? {} : { since: sinceParam }),
+          ...(untilParam === undefined ? {} : { until: untilParam }),
+          ...(windowDays === undefined ? {} : { windowDays }),
+        })
+        sendJson(res, 200, report)
+      } catch (e) {
+        sendJson(res, 503, {
+          error: '数据库不可用',
+          detail: message(e),
+          connection: connectionString(),
+        })
+      }
+      return
+    }
+
     if (path === '/api/stats') {
       try {
         const [days, totals, funnelRows, healthRows] = await Promise.all([
@@ -1085,6 +1122,9 @@ export function createConsoleHandler(
           deps.query(STATS_FUNNEL_SQL, []),
           deps.query(WORKER_HEALTH_SQL, []),
         ])
+        const autonomyReport = await evaluateAutonomyWithQuery(deps.query, {
+          windowDays: 30,
+        }).catch(() => null)
         sendJson(res, 200, {
           days,
           totals: totals[0] ?? { tasks: 0, tasks_done: 0, runs: 0, cost_usd: '0' },
@@ -1097,6 +1137,19 @@ export function createConsoleHandler(
             failed: 0,
           },
           service_health: healthRows,
+          ...(autonomyReport === null
+            ? {}
+            : {
+                autonomy: {
+                  verdict: autonomyReport.verdict,
+                  window: autonomyReport.window,
+                  authorized_cohort: autonomyReport.cohorts.authorized_cohort,
+                  all_tasks: autonomyReport.cohorts.all_tasks,
+                  blockers: autonomyReport.blockers,
+                  next_steps: autonomyReport.next_steps,
+                  actionable_human_items: autonomyReport.actionable_human_items,
+                },
+              }),
           generated_at: new Date().toISOString(),
         })
       } catch (e) {

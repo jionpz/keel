@@ -34,6 +34,7 @@ import {
 import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { readRepoVerification } from '../project-verification.js'
+import { computeIntakeAutonomyCohortInTx } from './autonomy-evaluation.js'
 import { ticketHasBoundCheckTarget } from './check-store.js'
 import { computeInfraBackoffSeconds } from './infra-backoff.js'
 import {
@@ -338,6 +339,12 @@ export async function createManagedWorkflow(
               profile: repoPolicyRow.elevated_review_profile,
               passes: repoPolicyRow.elevated_review_passes,
             }
+      const intakeAutonomyCohort = await computeIntakeAutonomyCohortInTx(c, {
+        repoId,
+        taskKind: 'managed_workflow',
+        completionTarget: validated.value.package.completion_target,
+        now: new Date().toISOString(),
+      })
       await workflowEvent(c, id, 'ManagedWorkflowBound', {
         repoId,
         packageDigest: digest,
@@ -352,6 +359,7 @@ export async function createManagedWorkflow(
         scopePaths: scopes.value,
         externalIssue: externalIssue ?? null,
         completionTarget: validated.value.package.completion_target,
+        intakeAutonomyCohort,
       })
       await enqueueManagedWorkflowWriteback(c, {
         workflowId: id,

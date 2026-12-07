@@ -7,6 +7,10 @@ import {
   reconcileUncertainActions,
 } from '../control/managed/action-gateway.js'
 import { listActions, retryAction } from '../control/managed/action-store.js'
+import {
+  evaluateAutonomyProductionReadiness,
+  formatAutonomyReportText,
+} from '../control/managed/autonomy-evaluation.js'
 import { publishHighAutonomyPolicy } from '../control/managed/autonomy-policy.js'
 import {
   answerCheckReobservation,
@@ -162,6 +166,7 @@ action-checks [--task TASK_UUID] [--id TARGET_UUID]
 action-check-reobserve TARGET_UUID [--request UUID --revision N --option OPTION]
 rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--statement TEXT] [--valid-from TIME] [--valid-until TIME] [--supersedes UUID]
 supervise-once [--task TASK_UUID] [--repo REPO_UUID]
+autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--json]
 policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有调用路径。
 日常接入与自动执行统一由 keel serve 驱动。`)
       return
@@ -593,9 +598,31 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         printJson(result.value ?? { idle: true })
         return
       }
+      case 'autonomy-report': {
+        const flags = parseFlags(rest, ['repo', 'since', 'until', 'window-days', 'json'], ['json'])
+        const repoRaw = optional(flags, 'repo')
+        const repoId = repoRaw === undefined ? undefined : uuid(repoRaw, '--repo')
+        const since = optional(flags, 'since')
+        const until = optional(flags, 'until')
+        const windowDaysRaw = optional(flags, 'window-days')
+        const windowDays =
+          windowDaysRaw === undefined ? undefined : positiveInteger(windowDaysRaw, '--window-days')
+        const report = await evaluateAutonomyProductionReadiness({
+          ...(repoId === undefined ? {} : { repoId }),
+          ...(since === undefined ? {} : { since }),
+          ...(until === undefined ? {} : { until }),
+          ...(windowDays === undefined ? {} : { windowDays }),
+        })
+        if (flags.has('json')) {
+          printJson(report)
+        } else {
+          console.log(formatAutonomyReportText(report))
+        }
+        return
+      }
       default:
         throw new Error(
-          '用法：managed ticket-status|ticket-answer|ticket-override|ticket-pr-decide|ticket-pause|ticket-cancel|ticket-resume|policy-list|policy-publish|policy-revoke|workflow-status|workflow-list|workflow-retry|workflow-cancel|issue-redrive|action-list|action-reconcile|action-retry|action-checks|action-check-reobserve|rule-promote|supervise-once',
+          '用法：managed ticket-status|ticket-answer|ticket-override|ticket-pr-decide|ticket-pause|ticket-cancel|ticket-resume|policy-list|policy-publish|policy-revoke|workflow-status|workflow-list|workflow-retry|workflow-cancel|issue-redrive|action-list|action-reconcile|action-retry|action-checks|action-check-reobserve|rule-promote|supervise-once|autonomy-report',
         )
     }
   } catch (error) {

@@ -8,6 +8,10 @@ import {
   queryRepoQueueStatus,
   type RepoQueueStatus,
 } from '../control/intake-visibility.js'
+import {
+  type AutonomyEvaluationReport,
+  evaluateAutonomyProductionReadiness,
+} from '../control/managed/autonomy-evaluation.js'
 import { asRole } from '../fact/db.js'
 import { parseArgs } from './argv.js'
 
@@ -22,6 +26,7 @@ export interface StatusMainDeps {
   readonly queryQueue?: (repoIdOrUrl: string) => Promise<RepoQueueStatus | null>
   readonly listRepos?: () => Promise<readonly { readonly id: string }[]>
   readonly detectOriginUrl?: () => string | null
+  readonly evaluateAutonomy?: (repoId: string) => Promise<AutonomyEvaluationReport | null>
 }
 
 function defaultDetectOriginUrl(): string | null {
@@ -75,7 +80,10 @@ function printActiveItems(
   }
 }
 
-function printRepoQueueStatus(queue: RepoQueueStatus): void {
+function printRepoQueueStatus(
+  queue: RepoQueueStatus,
+  autonomy?: AutonomyEvaluationReport | null,
+): void {
   console.log(
     `repo ${queue.repo.id}: ${queue.repo.remote_url} [${queue.repo.ingress_engine}] label=${queue.repo.issue_label} dep_check=${queue.repo.issue_dependency_check}`,
   )
@@ -85,6 +93,12 @@ function printRepoQueueStatus(queue: RepoQueueStatus): void {
   console.log(
     `  governance_samples: completed_workflows=${queue.governance_samples.completed_workflows} delegated=${queue.governance_samples.delegated_decisions} human_confirmed=${queue.governance_samples.human_confirmed_decisions} uncertain_or_failed=${queue.governance_samples.uncertain_or_failed_actions}`,
   )
+  if (autonomy !== undefined && autonomy !== null) {
+    const auth = autonomy.cohorts.authorized_cohort
+    console.log(
+      `  autonomy: verdict=${autonomy.verdict} authorized=${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(1)}%) interventions_per_100=${auth.human_interventions_per_100_tasks} stuck=${auth.permanently_stuck_tasks.count} actionable_human=${autonomy.actionable_human_items.length}`,
+    )
+  }
   printActiveItems('running', queue.running)
   printActiveItems('ready', queue.ready)
   printActiveItems('paused', queue.paused)
@@ -125,6 +139,15 @@ export async function statusMain(
   const queryQueue = deps.queryQueue ?? queryRepoQueueStatus
   const listRepos = deps.listRepos ?? defaultListRepos
   const detectOriginUrl = deps.detectOriginUrl ?? defaultDetectOriginUrl
+  const evaluateAutonomy =
+    deps.evaluateAutonomy ??
+    (async (repoId: string) => {
+      try {
+        return await evaluateAutonomyProductionReadiness({ repoId, windowDays: 30 })
+      } catch {
+        return null
+      }
+    })
   const asJson = flags.json === true
 
   if (flags.repo === undefined) {
@@ -132,8 +155,18 @@ export async function statusMain(
     if (originUrl !== null) {
       const matched = await queryQueue(originUrl)
       if (matched !== null) {
-        if (asJson) console.log(JSON.stringify({ repos: [matched] }, null, 2))
-        else printRepoQueueStatus(matched)
+        const autonomy = await evaluateAutonomy(matched.repo.id)
+        if (asJson) {
+          console.log(
+            JSON.stringify(
+              { repos: [autonomy === null ? matched : { ...matched, autonomy }] },
+              null,
+              2,
+            ),
+          )
+        } else {
+          printRepoQueueStatus(matched, autonomy)
+        }
         return
       }
     }
@@ -156,23 +189,44 @@ export async function statusMain(
         process.exitCode = 1
         return
       }
-      if (asJson) console.log(JSON.stringify({ repos: [queue] }, null, 2))
-      else printRepoQueueStatus(queue)
+      const autonomy = await evaluateAutonomy(queue.repo.id)
+      if (asJson) {
+        console.log(
+          JSON.stringify({ repos: [autonomy === null ? queue : { ...queue, autonomy }] }, null, 2),
+        )
+      } else {
+        printRepoQueueStatus(queue, autonomy)
+      }
       return
     }
 
     const queues: RepoQueueStatus[] = []
+    const autonomies: (AutonomyEvaluationReport | null)[] = []
     for (const repo of repos) {
       const q = await queryQueue(repo.id)
-      if (q !== null) queues.push(q)
+      if (q !== null) {
+        queues.push(q)
+        autonomies.push(await evaluateAutonomy(q.repo.id))
+      }
     }
     if (asJson) {
-      console.log(JSON.stringify({ repos: queues }, null, 2))
+      console.log(
+        JSON.stringify(
+          {
+            repos: queues.map((q, i) => {
+              const a = autonomies[i]
+              return a === undefined || a === null ? q : { ...q, autonomy: a }
+            }),
+          },
+          null,
+          2,
+        ),
+      )
       return
     }
     queues.forEach((queue, idx) => {
       if (idx > 0) console.log('')
-      printRepoQueueStatus(queue)
+      printRepoQueueStatus(queue, autonomies[idx])
     })
     return
   }
@@ -190,9 +244,10 @@ export async function statusMain(
     process.exitCode = 1
     return
   }
+  const autonomy = await evaluateAutonomy(queue.repo.id)
   if (asJson) {
-    console.log(JSON.stringify(queue, null, 2))
+    console.log(JSON.stringify(autonomy === null ? queue : { ...queue, autonomy }, null, 2))
   } else {
-    printRepoQueueStatus(queue)
+    printRepoQueueStatus(queue, autonomy)
   }
 }
