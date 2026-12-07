@@ -355,6 +355,44 @@ async function loadRegisteredReposInTx(c: PoolClient): Promise<readonly Register
   ).rows
 }
 
+/**
+ * 按 `(workflow_id ASC, task_id ASC)` 规范顺序排列任务（未绑定当前图版本工作流的任务置于末尾），
+ * 保证多线程/并发事务锁定 `managed_workflow` 行时的加锁全序一致，消除 AB-BA 死锁。
+ */
+async function orderTasksByWorkflowLockOrderInTx<T extends { readonly id: string }>(
+  c: PoolClient,
+  tasks: readonly T[],
+): Promise<readonly T[]> {
+  if (tasks.length <= 1) return tasks
+  const rows = (
+    await c.query<{ readonly ticket_task_id: string; readonly workflow_id: string }>(
+      `SELECT n.ticket_task_id, w.id AS workflow_id
+       FROM managed_workflow_node n
+       JOIN managed_workflow w
+         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE n.ticket_task_id = ANY($1::uuid[])`,
+      [tasks.map((t) => t.id)],
+    )
+  ).rows
+  const workflowByTaskId = new Map<string, string>()
+  for (const row of rows) {
+    if (!workflowByTaskId.has(row.ticket_task_id)) {
+      workflowByTaskId.set(row.ticket_task_id, row.workflow_id)
+    }
+  }
+  return [...tasks].sort((a, b) => {
+    const wfA = workflowByTaskId.get(a.id)
+    const wfB = workflowByTaskId.get(b.id)
+    if (wfA !== undefined && wfB !== undefined) {
+      if (wfA !== wfB) return wfA < wfB ? -1 : 1
+    } else if (wfA !== undefined || wfB !== undefined) {
+      return wfA !== undefined ? -1 : 1
+    }
+    if (a.id === b.id) return 0
+    return a.id < b.id ? -1 : 1
+  })
+}
+
 async function stampSystemicWaitInTx(
   c: PoolClient,
   input: {
@@ -372,7 +410,8 @@ async function stampSystemicWaitInTx(
     ? `${SYSTEMIC_EXTERNAL_WAIT_PREFIX}${input.incident.id} (${input.incident.root_cause_code})`
     : `${SYSTEMIC_ISSUE_WAIT_PREFIX}${input.incident.issue_number} (${input.incident.root_cause_code})`
 
-  for (const item of input.tasks) {
+  const orderedTasks = await orderTasksByWorkflowLockOrderInTx(c, input.tasks)
+  for (const item of orderedTasks) {
     const wfLock = await lockWorkflowForTaskResumeInTx(c, item.id)
     if (!wfLock.ok) continue
     const locked = (
@@ -1042,16 +1081,17 @@ export async function aggregateAndLinkSystemicFault(input: {
     return [...byId.values()]
   })
 
-  const linkedTaskIds = await asRole('keel_control', (c) =>
-    stampSystemicWaitInTx(c, {
+  const linkedTaskIds = await asRole('keel_control', async (c) => {
+    await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`systemic:${fingerprint}`])
+    return stampSystemicWaitInTx(c, {
       incident: issueOutcome,
       tasks: latestCandidates,
       diagnosis: input.diagnosis,
       now: input.now,
       waitDeadlineAt: issueOutcome.wait_deadline_at ?? waitDeadlineAt,
       nextProbeAt: null,
-    }),
-  )
+    })
+  })
 
   return {
     outcome: 'linked',
@@ -1871,7 +1911,8 @@ async function resumeWaitingTasksForVerifiedIncident(
     ).rows
 
     let firstResumedTaskId: string | null = null
-    for (const row of waitingRows) {
+    const orderedWaitingRows = await orderTasksByWorkflowLockOrderInTx(c, waitingRows)
+    for (const row of orderedWaitingRows) {
       if (
         row.last_error?.startsWith(SYSTEMIC_ISSUE_WAIT_PREFIX) !== true &&
         row.last_error?.startsWith(SYSTEMIC_EXTERNAL_WAIT_PREFIX) !== true
@@ -2006,7 +2047,8 @@ async function isolateIncidentAndWaitingTasks(
     let firstTaskId: string | null = null
     const isolatedError = sanitizeSystemicText(`${SYSTEMIC_ISOLATED_PREFIX} ${reason}`, 1200)
 
-    for (const row of waitingRows) {
+    const orderedWaitingRows = await orderTasksByWorkflowLockOrderInTx(c, waitingRows)
+    for (const row of orderedWaitingRows) {
       const wfLock = await lockWorkflowForTaskResumeInTx(c, row.id)
       if (!wfLock.ok) continue
       const locked = (
@@ -2176,8 +2218,11 @@ export async function reconcileSystemicIncidents(input: {
         locked.wait_deadline_at ?? new Date(nowMs + DEFAULT_SYSTEMIC_MAX_WAIT_MS).toISOString(),
     })
     if (reconciled !== null) {
-      await asRole('keel_control', (c) =>
-        stampSystemicWaitInTx(c, {
+      await asRole('keel_control', async (c) => {
+        await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+          `systemic:${reconciled.fingerprint}`,
+        ])
+        return stampSystemicWaitInTx(c, {
           incident: reconciled,
           tasks,
           diagnosis: reconciled.issue_title ?? reconciled.root_cause_code,
@@ -2186,8 +2231,8 @@ export async function reconcileSystemicIncidents(input: {
             reconciled.wait_deadline_at ??
             new Date(nowMs + DEFAULT_SYSTEMIC_MAX_WAIT_MS).toISOString(),
           nextProbeAt: null,
-        }),
-      )
+        })
+      })
     }
   }
 
