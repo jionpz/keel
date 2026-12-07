@@ -36,6 +36,9 @@ function makeTicketDetail(
     readonly resolutions?: TicketDetailInput['resolutions']
     readonly actions?: TicketDetailInput['actions']
     readonly checkTargets?: TicketDetailInput['checkTargets']
+    readonly checkObservations?: TicketDetailInput['checkObservations']
+    readonly prReviewRevisions?: TicketDetailInput['prReviewRevisions']
+    readonly specSupplements?: TicketDetailInput['specSupplements']
     readonly evidence?: TicketDetailInput['evidence']
   } = {},
 ): TicketDetailInput {
@@ -81,6 +84,9 @@ function makeTicketDetail(
     resolutions: overrides.resolutions ?? [],
     actions: overrides.actions ?? [],
     checkTargets: overrides.checkTargets ?? [],
+    ...(overrides.checkObservations ? { checkObservations: overrides.checkObservations } : {}),
+    ...(overrides.prReviewRevisions ? { prReviewRevisions: overrides.prReviewRevisions } : {}),
+    ...(overrides.specSupplements ? { specSupplements: overrides.specSupplements } : {}),
     evidence: overrides.evidence ?? [],
   }
 }
@@ -569,5 +575,257 @@ describe('工作流详情视图模型、时间线归并与群聊投影', () => {
       evidence: [],
     })
     expect(wfChat.length).toBeGreaterThan(0)
+  })
+
+  it('红线证据包、PR与CI必检矩阵、高危复核轮次、卡死检测与连续瞬态错误折叠完整投影', () => {
+    const headSha = 'f'.repeat(40)
+    const prUrl = ['https:', '', 'example.org', 'pull', '340'].join('/')
+    const logUrl = ['https:', '', 'example.org', 'runs', '100'].join('/')
+    const repoGitUrl = ['https:', '', 'example.org', 'keel.git'].join('/')
+    const f1 = ['migrations', '043.sql'].join('/')
+    const f2 = ['src', 'fact', 'db.ts'].join('/')
+    const stuckWorkflows: WorkflowRecord[] = [
+      {
+        id: 'wf-scale',
+        repo_id: 'r1',
+        repo: repoGitUrl,
+        repo_provider: 'github',
+        status: 'RUNNING',
+        current_graph_version: 1,
+        tickets: [
+          {
+            id: 'n-red',
+            node_key: 'red',
+            ticket_task_id: 't-red',
+            ticket_id: '340-1',
+            ticket_title: '修改受保护迁移脚本',
+            ticket_status: 'WAITING_HUMAN',
+            decision_status: 'WAITING_HUMAN',
+            decision_category: 'merge_pr.redline',
+            pr_number: 340,
+            pr_url: prUrl,
+            check_status: 'READY',
+            updated_at: BASE_ISO,
+          },
+          {
+            id: 'n-stuck',
+            node_key: 'stuck',
+            ticket_task_id: 't-stuck',
+            ticket_id: '340-2',
+            ticket_title: '长时间无进展任务',
+            ticket_status: 'RUNNING',
+            stage_started_at: '2026-12-01T09:40:00Z',
+            updated_at: '2026-12-01T09:40:00Z',
+          },
+        ],
+      },
+    ]
+    const listItems = projectWorkItems(stuckWorkflows, Date.parse('2026-12-01T10:00:00Z'))
+    const redItem = listItems.find((i) => i.id === 't-red')
+    const stuckItem = listItems.find((i) => i.id === 't-stuck')
+    expect(redItem?.is_redline).toBe(true)
+    expect(redItem?.pr_number).toBe(340)
+    expect(stuckItem?.liveness_tone).toBe('stuck')
+
+    const govDetail = makeTicketDetail({
+      ticket: {
+        status: 'WAITING_HUMAN',
+        current_stage: 'land',
+        completion_target: 'merged',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 1,
+        merge_method: 'squash',
+        delete_branch_on_merge: true,
+        elevated_review: 'on',
+        elevated_review_passes: 2,
+        handoff: {
+          redline_downgrade: {
+            reasons: ['命中受保护路径', '单次改动超过自动合并上限'],
+            matched_files: [f1, f2],
+            file_count: 14,
+            pr_number: 340,
+            head_sha: headSha,
+          },
+        },
+      },
+      stages: [
+        makeStage({
+          id: 'st-rev-1',
+          stage: 'review',
+          attempt: 2,
+          status: 'FAILED',
+          result: null,
+          error: 'HARNESS_UNAVAILABLE',
+          started_at: '2026-12-01T09:10:00Z',
+          ended_at: '2026-12-01T09:10:05Z',
+        }),
+        makeStage({
+          id: 'st-rev-2',
+          stage: 'review',
+          attempt: 3,
+          status: 'FAILED',
+          result: null,
+          error: 'HARNESS_UNAVAILABLE',
+          started_at: '2026-12-01T09:11:00Z',
+          ended_at: '2026-12-01T09:11:05Z',
+        }),
+        makeStage({
+          id: 'st-rev-3',
+          stage: 'review',
+          attempt: 4,
+          status: 'FAILED',
+          result: null,
+          error: 'HARNESS_UNAVAILABLE',
+          started_at: '2026-12-01T09:12:00Z',
+          ended_at: '2026-12-01T09:12:05Z',
+        }),
+        makeStage({
+          id: 'st-land',
+          stage: 'land',
+          attempt: 5,
+          status: 'SUCCEEDED',
+          started_at: '2026-12-01T09:15:00Z',
+          ended_at: '2026-12-01T09:16:00Z',
+          evidence: {
+            elevated_review_gate: {
+              profile: 'security',
+              completed_passes: 2,
+              required_passes: 2,
+            },
+          },
+        }),
+      ],
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'dk-redline',
+          kind: 'execution_gate',
+          action_category: 'merge_pr.redline',
+          status: 'WAITING_HUMAN',
+          question: 'PR #340 命中红线，请人工拍板',
+          options: [
+            { id: 'approve', label: '批准合并' },
+            { id: 'rework', label: '退回返工' },
+          ],
+          created_at: BASE_ISO,
+          updated_at: BASE_ISO,
+        },
+      ],
+      actions: [
+        {
+          intent_id: 'act-1',
+          action: 'merge_pr',
+          target_remote_url: repoGitUrl,
+          base_branch: 'main',
+          head_branch: 'feat-340',
+          head_sha: headSha,
+          pr_title: 'feat: 340',
+          pr_number: 340,
+          merge_method: 'squash',
+          delete_branch: true,
+          intent_created_at: BASE_ISO,
+          outbox_id: 'ob-1',
+          outbox_status: 'UNCERTAIN',
+          remote_id: null,
+          pr_url: prUrl,
+          outbox_error: 'gateway timeout',
+          outbox_updated_at: BASE_ISO,
+        },
+      ],
+      checkTargets: [
+        {
+          id: 'ct-340',
+          pr_number: 340,
+          pr_url: prUrl,
+          base_branch: 'main',
+          head_branch: 'feat-340',
+          head_sha: headSha,
+          required_checks: ['ci-build', 'ci-security'],
+          status: 'READY',
+          attempts: 2,
+          last_observed_at: BASE_ISO,
+          last_error: null,
+          created_at: BASE_ISO,
+          updated_at: BASE_ISO,
+        },
+      ],
+      checkObservations: [
+        {
+          id: 'obs-1',
+          target_id: 'ct-340',
+          attempt: 2,
+          pr_number: 340,
+          head_sha: headSha,
+          check_name: 'ci-build',
+          source: 'check_run',
+          conclusion: 'SUCCESS',
+          details_url: logUrl,
+          observed_at: BASE_ISO,
+        },
+        {
+          id: 'obs-2',
+          target_id: 'ct-340',
+          attempt: 2,
+          pr_number: 340,
+          head_sha: headSha,
+          check_name: 'ci-security',
+          source: 'check_run',
+          conclusion: 'SUCCESS',
+          details_url: 'mailto:none',
+          observed_at: BASE_ISO,
+        },
+      ],
+      prReviewRevisions: [
+        {
+          id: 1,
+          pr_number: 340,
+          comment_id: 9001,
+          head_sha: headSha,
+          reviewer: 'alice',
+          sanitized_body: '请补充权限边界断言',
+          revision_round: 1,
+          outcome: 'pushed',
+          pushed_sha: headSha,
+          created_at: BASE_ISO,
+          updated_at: BASE_ISO,
+        },
+      ],
+      specSupplements: [
+        {
+          id: 'sup-1',
+          issue_number: 340,
+          author_login: 'jionpz',
+          source_kind: 'comment',
+          body: '补充要求：保留向后兼容字段',
+          phase_applied: 'pre_pr',
+          applied_at: BASE_ISO,
+        },
+      ],
+    })
+
+    const vm = projectTicketViewModel(govDetail, null, Date.parse(BASE_ISO) + 10_000)
+    expect(vm.steps).toHaveLength(5)
+    expect(vm.inspector.redlineEvidence?.matchedFiles).toEqual([f1, f2])
+    expect(vm.inspector.gate?.redlineEvidence?.fileCount).toBe(14)
+    expect(vm.inspector.prGovernance?.mergeMethodLabel).toBe('Squash 压缩合并')
+    expect(vm.inspector.prGovernance?.outboxStatus).toBe('UNCERTAIN')
+    expect(vm.inspector.prGovernance?.outboxAlert).toContain('核对远端 PR 状态')
+    expect(vm.inspector.prGovernance?.elevatedReview).toEqual({
+      profile: 'security',
+      completedPasses: 2,
+      requiredPasses: 2,
+    })
+    expect(vm.inspector.prGovernance?.checks).toHaveLength(2)
+    expect(vm.inspector.prGovernance?.checks[0]?.detailsUrl).toBe(logUrl)
+    expect(vm.inspector.prGovernance?.checks[1]?.detailsUrl).toBeNull()
+    expect(vm.inspector.prGovernance?.deliverySteps).toHaveLength(4)
+    expect(vm.specSupplements?.[0]?.body).toContain('保留向后兼容字段')
+
+    const foldedMsg = vm.chatMessages.find((m) => m.badge === '连续 3 次')
+    expect(foldedMsg).toBeDefined()
+    expect(foldedMsg?.stageTag).toBe('评审 · 第2–4轮')
+    expect(foldedMsg?.text).toContain('不可用')
+    expect(foldedMsg?.text).not.toContain('HARNESS_UNAVAILABLE')
   })
 })

@@ -22,6 +22,7 @@ import { ProjectSidebar } from './components/ProjectSidebar.js'
 import { RightInspector } from './components/RightInspector.js'
 import { TeamChatBox } from './components/TeamChatBox.js'
 import { TopBar } from './components/TopBar.js'
+import { TriageInboxView } from './components/TriageInboxView.js'
 import { WorkflowView } from './components/WorkflowView.js'
 import type {
   ConsoleMeta,
@@ -1039,5 +1040,235 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     fireEvent.keyDown(searchInput, { key: 'Enter' })
     await act(async () => {})
     expect(onSelectItem).toHaveBeenCalled()
+  })
+
+  it('千级任务虚拟滚动窗口、红线拍板分诊台、PR必检矩阵、完整Diff展开与纯SVG工作流DAG验证', async () => {
+    setTokenMeta('tok-scale')
+    const mockPrUrl = ['https:', '', 'example.org', 'pull', '400'].join('/')
+    const thousandItems: WorkItem[] = Array.from({ length: 1200 }, (_, i) => ({
+      id: `t-scale-${i}`,
+      item_type: 'ticket',
+      title: `自动化规模任务 ${i}`,
+      shortRef: `#${1000 + i}`,
+      status: i === 0 ? 'WAITING_HUMAN' : 'RUNNING',
+      repo: REPO_URL,
+      repo_id: 'r1',
+      repo_provider: 'github',
+      workflow_id: `wf-scale-${i}`,
+      ticket_task_id: `t-scale-${i}`,
+      decision_status: i === 0 ? 'WAITING_HUMAN' : null,
+      decision_category: i === 0 ? 'merge_pr.redline' : null,
+      is_redline: i === 0,
+      pr_number: i < 3 ? 400 + i : null,
+      check_status: i === 0 ? 'READY' : 'CHECKING',
+      outbox_status: i === 1 ? 'UNCERTAIN' : null,
+      liveness_tone: i === 2 ? 'stuck' : 'active',
+      updated_at: NOW_ISO,
+      raw: {},
+    }))
+    const scaleProjects = groupByRepo(
+      thousandItems,
+      [{ id: 'r1', repo: REPO_URL, provider: 'github', default_branch: 'main' }],
+      [],
+      null,
+    )
+
+    render(
+      <ProjectSidebar
+        project={must(scaleProjects[0])}
+        items={thousandItems}
+        activeItemId="t-scale-0"
+        meta={null}
+        relations={[
+          { id: 'rel-1', label: '1000 依赖 999', targetTaskId: 't-scale-1', kind: 'depends' },
+        ]}
+        prs={[
+          {
+            id: 'pr-400',
+            title: 'PR #400',
+            statusText: '检查已通过',
+            url: mockPrUrl,
+            tone: 'ready',
+          },
+        ]}
+        onSelectItem={vi.fn()}
+        onJumpToTaskId={vi.fn()}
+      />,
+    )
+    const virtualList = must(document.querySelector('.keel-issue-list'))
+    expect(virtualList.getAttribute('data-total-groups')).toBe('1200')
+    expect(Number(virtualList.getAttribute('data-rendered-groups'))).toBeLessThan(60)
+    expect(screen.getByText('PR #400')).toBeTruthy()
+    expect(screen.getByText('1000 依赖 999')).toBeTruthy()
+    cleanup()
+
+    const brokenDoctor: DoctorReportResponse = {
+      ...makeDoctorReport(false),
+      ok: false,
+      blockers: ['默认 Harness claude 未安装'],
+    }
+    const onSelectTriage = vi.fn()
+    render(
+      <TriageInboxView
+        items={thousandItems.slice(0, 5)}
+        meta={null}
+        doctor={brokenDoctor}
+        serviceHealth={[
+          {
+            name: 'pr-monitor',
+            status: 'DEGRADED',
+            stale: true,
+            last_error: 'GitHub API rate limit',
+          },
+        ]}
+        onSelectItem={onSelectTriage}
+        onOpenOverview={vi.fn()}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('triage-inbox-view')).toBeTruthy()
+    expect(screen.getByText(/默认 Harness claude 未安装/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /审阅红线并拍板/ }))
+    expect(onSelectTriage).toHaveBeenCalledWith(expect.objectContaining({ id: 't-scale-0' }))
+    cleanup()
+
+    const targetPath = ['src', 'fact', 'db.ts'].join('/')
+    const aFile = ['a', targetPath].join('/')
+    const bFile = ['b', targetPath].join('/')
+    const longPatchLines = [
+      `diff --git ${aFile} ${bFile}`,
+      `--- ${aFile}`,
+      `+++ ${bFile}`,
+      '@@ -1,3 +1,180 @@',
+      ...Array.from({ length: 180 }, (_, idx) => `+const line_${idx} = ${idx}`),
+    ].join('\n')
+    const redlineDetail = makeTicketRes({
+      ticket: {
+        id: 't-redline',
+        status: 'WAITING_HUMAN',
+        current_stage: 'land',
+        completion_target: 'merged',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 1,
+        handoff: {
+          redline_downgrade: {
+            reasons: ['命中核心事实层保护路径'],
+            matched_files: [targetPath],
+            file_count: 1,
+          },
+        },
+      },
+      stages: [
+        {
+          id: 'st-exec',
+          task_id: 't-redline',
+          stage: 'execute',
+          attempt: 1,
+          status: 'SUCCEEDED',
+          baseline_commit: 'a1',
+          input_commit: 'a1',
+          output_commit: 'b2',
+          result: { claim: '完成改造' },
+          evidence: null,
+          usage: { cost_usd: 0.42 },
+          error: null,
+          started_at: NOW_ISO,
+          ended_at: NOW_ISO,
+        },
+      ],
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'dk-red',
+          kind: 'execution_gate',
+          action_category: 'merge_pr.redline',
+          status: 'WAITING_HUMAN',
+          question: '请拍板是否允许合并红线改动',
+          options: [
+            { id: 'approve', label: '批准合并' },
+            { id: 'rework', label: '退回返工' },
+          ],
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        },
+      ],
+      checkTargets: [
+        {
+          id: 'ct-red',
+          pr_number: 512,
+          pr_url: mockPrUrl,
+          base_branch: 'main',
+          head_branch: 'feat-512',
+          head_sha: 'c'.repeat(40),
+          required_checks: ['ci-check'],
+          status: 'READY',
+          attempts: 1,
+          last_observed_at: NOW_ISO,
+          last_error: null,
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        },
+      ],
+    })
+    const modelWithDiff: WorkspaceDetailModel = {
+      ...must(redlineDetail.view_model),
+      diffPatches: [{ label: '阶段变更', patch: longPatchLines }],
+    }
+    render(
+      <RightInspector
+        itemId="t-redline"
+        model={modelWithDiff}
+        remainingNeedsCount={2}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('redline-evidence-card').textContent).toContain(targetPath)
+    expect(screen.getByTestId('pr-governance-card').textContent).toContain('ci-check')
+    expect(screen.getByText(/拍板后自动跳至下一待处理项/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /审阅完整代码 Diff 变更/ }))
+    expect(screen.getByText('红线文件')).toBeTruthy()
+    const expandDiffBtn = screen.getByRole('button', { name: /展开完整变更/ })
+    fireEvent.click(expandDiffBtn)
+    expect(screen.getByText(/line_179/)).toBeTruthy()
+    cleanup()
+
+    const onOpenDagTicket = vi.fn()
+    const dagNodes = [
+      {
+        id: 'dn-1',
+        node_key: 'schema',
+        ticket_id: '360-1',
+        ticket_title: '数据契约定义',
+        ticket_task_id: 'task-dag-1',
+        ticket_status: 'MERGED',
+        pr_number: 361,
+      },
+      {
+        id: 'dn-2',
+        node_key: 'ui',
+        ticket_id: '360-2',
+        ticket_title: '驾驶舱视图实现',
+        ticket_task_id: 'task-dag-2',
+        ticket_status: 'RUNNING',
+        depends_on: ['schema'],
+      },
+    ]
+    render(
+      <WorkflowView
+        workflows={[makeWorkflowRecord({ id: 'wf-dag' })]}
+        selectedWorkflowId="wf-dag"
+        detail={makeWorkflowRes({ id: 'wf-dag', status: 'RUNNING' }, dagNodes)}
+        meta={null}
+        error=""
+        onSelectWorkflow={vi.fn()}
+        onOpenTicket={onOpenDagTicket}
+      />,
+    )
+    const dagBox = screen.getByTestId('workflow-dag-graph')
+    expect(dagBox.querySelectorAll('g.keel-dag-node')).toHaveLength(2)
+    expect(dagBox.querySelectorAll('svg > path')).toHaveLength(1)
+    fireEvent.click(must(dagBox.querySelectorAll('g.keel-dag-node')[1]))
+    expect(onOpenDagTicket).toHaveBeenCalledWith('task-dag-2')
   })
 })

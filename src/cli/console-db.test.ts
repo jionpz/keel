@@ -248,6 +248,125 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
       expect(Date.parse(String(after.workflows[0]?.activity_at))).toBe(
         Date.parse('2026-11-13T04:00:00Z'),
       )
+
+      const wm = (after as unknown as { watermark: string }).watermark
+      expect(typeof wm).toBe('string')
+      const workflowsEndpoint = ['', 'api', 'workflows'].join('/')
+      const statsEndpoint = ['', 'api', 'stats'].join('/')
+      const ticketsPrefix = ['', 'api', 'tickets'].join('/')
+      const prUrl = ['https:', '', 'example.org', 'pull', '350'].join('/')
+      const logUrl = ['https:', '', 'example.org', 'runs', '1'].join('/')
+      const shortCircuit = (await (
+        await api(`${workflowsEndpoint}?since=${encodeURIComponent(wm)}`)
+      ).json()) as { unchanged?: boolean; watermark?: string }
+      expect(shortCircuit).toEqual({
+        projection: 'jstack-managed-v1',
+        unchanged: true,
+        watermark: wm,
+      })
+
+      const prReadyTaskId = randomUUID()
+      const checkTargetId = randomUUID()
+      const intentId = randomUUID()
+      const permitId = randomUUID()
+      const policyId = randomUUID()
+      const headSha = 'a'.repeat(40)
+      const diffDigest = 'd'.repeat(64)
+      const headBranch = ['ai', 't350'].join('/')
+      await asOwner(async (client) => {
+        await client.query(
+          `INSERT INTO managed_delegation_policy
+           (id,policy_id,version,project_id,approved_by_owner,approved_at,valid_from,rules,created_at)
+           VALUES ($1,'p1',1,$2,'owner',now(),now(),'[{"id":"r1"}]'::jsonb,now())`,
+          [policyId, repoId],
+        )
+        await client.query(
+          `INSERT INTO managed_ticket_task
+           (id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
+            worktree_path,current_stage,status,completion_target,updated_at)
+           VALUES ($1,$2,$3,'pr-ready-1','PR Ready 完成口径',$4,'wt-pr-ready','land','PR_READY','pr_ready',now())`,
+          [prReadyTaskId, repoId, packageDigest, headSha],
+        )
+        await client.query(
+          `INSERT INTO managed_action_intent
+           (id,task_id,project_id,repo_id,action,remote_url,base_branch,head_branch,
+            head_sha,diff_digest,environment,reversibility,affected_resources,pr_title,pr_body,idempotency_key)
+           VALUES ($1,$2,$3,$3,'push_and_pr',$4,'main',$5,$6,$7,'production','reversible',
+                   '["repo"]'::jsonb,'PR 350','body',$8)`,
+          [
+            intentId,
+            prReadyTaskId,
+            repoId,
+            prUrl,
+            headBranch,
+            headSha,
+            diffDigest,
+            `intent:${intentId}`,
+          ],
+        )
+        await client.query(
+          `INSERT INTO managed_execution_permit
+           (id,action_intent_id,project_id,repo_id,action,authorization_kind,
+            authorization_id,authorization_version,authorization_rule_id,authorization_digest,
+            authorization_epoch,task_control_generation,budget,expected_sha,diff_digest,target_digest,
+            required_checks,environment,idempotency_key,issued_at,expires_at)
+           VALUES ($1,$2,$3,$3,'push_and_pr','delegation_policy',$4,1,'r1',$5,0,0,'{}'::jsonb,
+                   $6,$7,$8,'["ci-check"]'::jsonb,'production',$9,now(),now() + interval '1 hour')`,
+          [
+            permitId,
+            intentId,
+            repoId,
+            policyId,
+            '1'.repeat(64),
+            headSha,
+            diffDigest,
+            '2'.repeat(64),
+            `permit:${permitId}`,
+          ],
+        )
+        await client.query(
+          `INSERT INTO managed_check_target
+           (id,action_intent_id,permit_id,task_id,project_id,repo_id,remote_url,
+            base_branch,head_branch,head_sha,diff_digest,authorization_id,authorization_version,
+            pr_number,pr_url,required_checks,status,attempts,deadline_at,created_at)
+           VALUES ($1,$2,$3,$4,$5,$5,$6,'main',$7,$8,$9,$10,1,350,$11,
+                   '["ci-check"]'::jsonb,'READY',1,now() + interval '1 hour',now())`,
+          [
+            checkTargetId,
+            intentId,
+            permitId,
+            prReadyTaskId,
+            repoId,
+            prUrl,
+            headBranch,
+            headSha,
+            diffDigest,
+            policyId,
+            prUrl,
+          ],
+        )
+        await client.query(
+          `INSERT INTO managed_check_observation
+           (id,target_id,attempt,repo,repo_url,pr_number,pr_url,pr_state,head_branch,base_branch,head_sha,
+            check_name,source,conclusion,details_url,observed_at)
+           VALUES ($1,$2,1,'keel',$3,350,$3,'open',$4,'main',$5,'ci-check','check_run','SUCCESS',$6,now())`,
+          [randomUUID(), checkTargetId, prUrl, headBranch, headSha, logUrl],
+        )
+      })
+      const prReadyStats = (await (await api(statsEndpoint)).json()) as {
+        totals: { tasks: number; tasks_done: number }
+        funnel: { completed: number }
+      }
+      expect(prReadyStats.totals).toMatchObject({ tasks: 3, tasks_done: 2 })
+      expect(prReadyStats.funnel.completed).toBe(2)
+
+      const prTicketDetail = (await (await api(`${ticketsPrefix}/${prReadyTaskId}`)).json()) as {
+        checkObservations: unknown[]
+        view_model: { inspector: { prGovernance?: { prNumber: number; checks: unknown[] } } }
+      }
+      expect(prTicketDetail.checkObservations).toHaveLength(1)
+      expect(prTicketDetail.view_model.inspector.prGovernance?.prNumber).toBe(350)
+      expect(prTicketDetail.view_model.inspector.prGovernance?.checks).toHaveLength(1)
     })
   })
 })
