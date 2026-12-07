@@ -7,6 +7,7 @@ import {
   buildWorkflowChatMessages,
   collapseTimelineProgress,
   completionTargetLabel,
+  EVENT_LABELS,
   enrichTimelineDetails,
   evaluateLiveness,
   evaluateWorkflowRetry,
@@ -18,6 +19,7 @@ import {
   mergeAttemptStarts,
   parseWorkflowRequest,
   receiptFromStage,
+  recordOf,
   safeHttpUrl,
   shortId,
   shortSha,
@@ -25,23 +27,32 @@ import {
   stageDisplayName,
   stageRecoveryAction,
   statusToneOf,
+  textOf,
   workflowDisplayTitle,
 } from './console-projection-timeline.js'
 import type {
   ActiveDecisionGate,
   AssociatedPrItem,
+  CheckObservationRecord,
   CheckTargetRecord,
   ConsoleMeta,
   DecisionOption,
   DecisionRequestRecord,
   DialogueMessage,
   NextStepModel,
+  PrCheckRunItem,
+  PrGovernanceModel,
+  PrReviewRevisionRecord,
+  RedlineEvidenceModel,
   RelationPill,
   ScopeDecisionGuidance,
+  SpecSupplementItem,
   StageReceipt,
   StatusTone,
   StepperNode,
+  TicketActionRecord,
   TicketDetailInput,
+  TicketEventRecord,
   TicketStageRecord,
   TimelineEntry,
   WorkflowDetailInput,
@@ -50,6 +61,9 @@ import type {
   WorkItem,
   WorkspaceDetailModel,
 } from './console-projection-types.js'
+
+/** RUNNING 阶段超过 5 分钟无进展信号即标为可能卡死。 */
+export const STUCK_SILENCE_THRESHOLD_MS = 5 * 60 * 1000
 
 function laterTimestamp(
   current: string | null | undefined,
@@ -74,8 +88,21 @@ function ticketShortRef(node: WorkflowNodeSummary, fallbackId: string): string {
   return shortId(fallbackId)
 }
 
+function isRedlineCategory(category: string | null | undefined): boolean {
+  if (!category) return false
+  return (
+    category.startsWith('merge_pr.') ||
+    category === 'scope_expansion' ||
+    category.includes('redline') ||
+    category.includes('must_stop')
+  )
+}
+
 /** 按 ADR-0013 把工作流及节点投影为平铺强类型 WorkItem 列表。 */
-export function projectWorkItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
+export function projectWorkItems(
+  workflows: readonly WorkflowRecord[],
+  nowMs = Date.now(),
+): WorkItem[] {
   const out: WorkItem[] = []
 
   for (const wf of workflows) {
@@ -118,6 +145,27 @@ export function projectWorkItems(workflows: readonly WorkflowRecord[]): WorkItem
         : node.workflow_request
           ? workflowDisplayTitle(node.workflow_request, `工作流 ${shortId(wf.id)}`)
           : null
+      const progressIso = isoText(node.last_progress_at)
+      const liveness =
+        effectiveStatus === 'RUNNING'
+          ? evaluateLiveness(
+              progressIso ?? isoText(node.stage_started_at),
+              STUCK_SILENCE_THRESHOLD_MS,
+              nowMs,
+            ).tone
+          : 'none'
+      const waitingHuman =
+        node.decision_status === 'WAITING_HUMAN' ||
+        (effectiveStatus === 'WAITING_HUMAN' &&
+          node.decision_status !== 'PROCESSING' &&
+          node.decision_status !== 'OPEN')
+      const redline =
+        waitingHuman &&
+        (isRedlineCategory(node.decision_category) ||
+          (typeof node.ticket_error === 'string' &&
+            (node.ticket_error.startsWith('REDLINE_DOWNGRADE') ||
+              node.ticket_error.startsWith('ELEVATED_DOWNGRADE') ||
+              node.ticket_error.startsWith('COMMIT_POLICY_DOWNGRADE'))))
       out.push({
         id,
         item_type: 'ticket',
@@ -143,6 +191,14 @@ export function projectWorkItems(workflows: readonly WorkflowRecord[]): WorkItem
         current_stage: node.current_stage ?? node.latest_stage ?? null,
         decision_status: node.decision_status ?? null,
         decision_question: node.decision_question ?? null,
+        decision_category: node.decision_category ?? null,
+        is_redline: redline,
+        pr_number: typeof node.pr_number === 'number' ? node.pr_number : null,
+        pr_url: safeHttpUrl(node.pr_url),
+        check_status: node.check_status ?? null,
+        outbox_status: node.outbox_status ?? null,
+        outbox_action: node.outbox_action ?? null,
+        liveness_tone: liveness,
         ticket_error: node.ticket_error ?? node.last_error ?? null,
         run_count: node.run_count ?? null,
         updated_at:
@@ -154,7 +210,7 @@ export function projectWorkItems(workflows: readonly WorkflowRecord[]): WorkItem
             wf.updated_at,
           ) ?? isoText(wf.created_at),
         last_status_event: node.last_status_event ?? null,
-        last_progress_at: isoText(node.last_progress_at),
+        last_progress_at: progressIso,
         raw: node,
       })
     }
@@ -180,6 +236,7 @@ const DECISION_KIND_LABELS: Readonly<Record<string, string>> = {
   preference: '偏好确认',
   must_stop: '安全门禁',
   recovery: '恢复确认',
+  approval: '合并审批',
 }
 
 const PR_DOWNGRADE_HANDOFF_KEYS = {
@@ -206,9 +263,9 @@ function managedEventSummary(
     message !== type &&
     !/^(Managed|Legacy|SideEffect|Workflow)[A-Za-z]/.test(message)
   ) {
-    return message
+    return humanizeStatusPrefix(message)
   }
-  const label = meta?.managedEventLabels?.[type]
+  const label = meta?.managedEventLabels?.[type] ?? EVENT_LABELS[type]
   if (label && label !== type && !/^(Managed|Legacy|SideEffect|Workflow)[A-Za-z]/.test(label)) {
     return label
   }
@@ -330,6 +387,453 @@ function resolvePrDecisionBinding(
     }
   }
   return legacyBinding
+}
+
+function extractRedlineEvidence(
+  handoff: TicketDetailInput['ticket']['handoff'],
+  activeDecision: DecisionRequestRecord | null,
+  events: readonly TicketEventRecord[],
+): RedlineEvidenceModel | null {
+  const candidates: readonly {
+    readonly key: string
+    readonly category: string
+    readonly tier: RedlineEvidenceModel['tier']
+    readonly label: string
+  }[] = [
+    {
+      key: 'redline_downgrade',
+      category: 'merge_pr.redline',
+      tier: 'redline',
+      label: '自动合并红线（受保护路径或改动规模超限）',
+    },
+    {
+      key: 'elevated_review_downgrade',
+      category: 'merge_pr.elevated_review',
+      tier: 'elevated_review',
+      label: '高危路径独立加审门禁',
+    },
+    {
+      key: 'commit_policy_downgrade',
+      category: 'merge_pr.commit_policy',
+      tier: 'commit_policy',
+      label: '合并提交规范门禁',
+    },
+    {
+      key: 'pr_review_limit_downgrade',
+      category: 'merge_pr.review_rework_limit',
+      tier: 'review_limit',
+      label: '外部 PR 评审返工达上限',
+    },
+  ]
+
+  if (handoff) {
+    const ordered = activeDecision?.action_category
+      ? [
+          ...candidates.filter((c) => c.category === activeDecision.action_category),
+          ...candidates.filter((c) => c.category !== activeDecision.action_category),
+        ]
+      : candidates
+    for (const item of ordered) {
+      const entry = recordOf(handoff[item.key])
+      if (!entry) continue
+      const rawReasons = Array.isArray(entry.reasons)
+        ? entry.reasons.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+        : typeof entry.reason === 'string' && entry.reason.trim()
+          ? [entry.reason.trim()]
+          : []
+      const matchedFiles = Array.isArray(entry.matched_files)
+        ? entry.matched_files.filter(
+            (f): f is string => typeof f === 'string' && f.trim().length > 0,
+          )
+        : []
+      if (rawReasons.length === 0 && matchedFiles.length === 0 && entry.triggered !== true) {
+        continue
+      }
+      return {
+        tier: item.tier,
+        label: item.label,
+        reasons: rawReasons,
+        matchedFiles,
+        fileCount: typeof entry.file_count === 'number' ? entry.file_count : null,
+        prNumber: typeof entry.pr_number === 'number' ? entry.pr_number : null,
+        headSha: textOf(entry.head_sha),
+      }
+    }
+  }
+
+  const latestEv = [...events]
+    .reverse()
+    .find(
+      (ev) =>
+        ev.type === 'ManagedMergeRedlineDowngraded' ||
+        ev.type === 'ManagedMergeElevatedReviewDowngraded',
+    )
+  if (latestEv) {
+    const p = latestEv.payload ?? {}
+    const reasons = Array.isArray(p.reasons)
+      ? p.reasons.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : []
+    const matchedFiles = Array.isArray(p.matchedFiles)
+      ? p.matchedFiles.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+      : []
+    const isElevated = latestEv.type === 'ManagedMergeElevatedReviewDowngraded'
+    return {
+      tier: isElevated ? 'elevated_review' : 'redline',
+      label: isElevated ? '高危路径独立加审门禁' : '自动合并红线（受保护路径或改动规模超限）',
+      reasons,
+      matchedFiles,
+      fileCount: typeof p.fileCount === 'number' ? p.fileCount : null,
+      prNumber: typeof p.prNumber === 'number' ? p.prNumber : null,
+      headSha: textOf(p.headSha),
+    }
+  }
+
+  return null
+}
+
+const CHECK_PASS_CONCLUSIONS = new Set(['success', 'neutral', 'skipped', 'passed'])
+const CHECK_PENDING_CONCLUSIONS = new Set([
+  'pending',
+  'queued',
+  'in_progress',
+  'waiting',
+  'requested',
+  'expected',
+])
+
+function humanCheckConclusion(conclusion: string): {
+  readonly status: PrCheckRunItem['status']
+  readonly label: string
+} {
+  const norm = conclusion.trim().toLowerCase()
+  if (CHECK_PASS_CONCLUSIONS.has(norm)) {
+    return { status: 'passed', label: norm === 'skipped' ? '已跳过' : '已通过' }
+  }
+  if (!norm || CHECK_PENDING_CONCLUSIONS.has(norm)) {
+    return { status: 'pending', label: norm === 'in_progress' ? '运行中' : '排队/运行中' }
+  }
+  if (norm === 'timed_out' || norm === 'timeout') return { status: 'failed', label: '执行超时' }
+  if (norm === 'cancelled' || norm === 'canceled') return { status: 'failed', label: '已取消' }
+  if (norm === 'action_required') return { status: 'failed', label: '需人工授权' }
+  if (norm === 'missing' || norm === 'not_triggered') return { status: 'pending', label: '未触发' }
+  return { status: 'failed', label: '未通过' }
+}
+
+function mergeMethodDisplay(method: string | null | undefined): string | null {
+  if (!method) return null
+  if (method === 'squash') return 'Squash 压缩合并'
+  if (method === 'rebase') return 'Rebase 线性合并'
+  if (method === 'merge') return 'Merge 合并提交'
+  return method
+}
+
+function outboxStatusDisplay(status: string | null | undefined): {
+  readonly label: string | null
+  readonly alert: string | null
+} {
+  if (!status) return { label: null, alert: null }
+  switch (status) {
+    case 'SUCCEEDED':
+      return { label: '远端动作已成功', alert: null }
+    case 'PENDING':
+      return { label: '排队等待网关执行', alert: null }
+    case 'LEASED':
+    case 'EXECUTING':
+      return { label: '网关正在调用远端 API', alert: null }
+    case 'UNCERTAIN':
+      return {
+        label: '远端结果待核实',
+        alert:
+          '动作网关调用期间发生超时或中断，远端可能已生效。请先点击「核对远端 PR 状态」确认，切勿盲目重复执行。',
+      }
+    case 'BLOCKED':
+      return { label: '已被安全边界拦截', alert: null }
+    case 'FAILED':
+      return { label: '远端动作执行失败', alert: null }
+    default:
+      return { label: status, alert: null }
+  }
+}
+
+function buildPrGovernanceModel(
+  data: TicketDetailInput,
+  latestCt: CheckTargetRecord | null,
+  effectiveTarget: string,
+  isCompleted: boolean,
+  redlineEvidence: RedlineEvidenceModel | null,
+): PrGovernanceModel | null {
+  const { ticket, stages, actions } = data
+  const observations: readonly CheckObservationRecord[] = data.checkObservations ?? []
+  const revisions: readonly PrReviewRevisionRecord[] = data.prReviewRevisions ?? []
+  const latestAction: TicketActionRecord | null = actions[0] ?? null
+
+  const hasPrSignal =
+    latestCt !== null ||
+    latestAction !== null ||
+    ticket.status === 'WAITING_GATEWAY' ||
+    ticket.status === 'PR_OPENED' ||
+    ticket.status === 'CHECKING' ||
+    ticket.status === 'PR_READY' ||
+    ticket.status === 'PR_CHECKS_FAILED' ||
+    ticket.status === 'MERGING' ||
+    ticket.status === 'MERGED'
+  if (!hasPrSignal) return null
+
+  const prNumber =
+    latestCt?.pr_number ??
+    latestAction?.pr_number ??
+    (latestAction?.remote_id && /^\d+$/.test(latestAction.remote_id)
+      ? Number(latestAction.remote_id)
+      : null) ??
+    redlineEvidence?.prNumber ??
+    null
+  const prUrl = safeHttpUrl(latestCt?.pr_url ?? latestAction?.pr_url ?? null)
+  const headBranch =
+    latestCt?.head_branch ?? latestAction?.head_branch ?? textOf(ticket.handoff?.branch) ?? null
+  const baseBranch =
+    latestCt?.base_branch ?? latestAction?.base_branch ?? ticket.default_branch ?? null
+  const headSha = latestCt?.head_sha ?? latestAction?.head_sha ?? redlineEvidence?.headSha ?? null
+
+  const requiredNames: string[] = Array.isArray(latestCt?.required_checks)
+    ? latestCt.required_checks.filter((c): c is string => typeof c === 'string' && c.trim() !== '')
+    : []
+  const requiredSet = new Set(requiredNames)
+
+  // 取当前 check target 最新一次观测轮次的结果
+  const targetObs = latestCt ? observations.filter((o) => o.target_id === latestCt.id) : []
+  const maxAttempt = targetObs.reduce((max, o) => Math.max(max, o.attempt), 0)
+  const latestAttemptObs =
+    maxAttempt > 0 ? targetObs.filter((o) => o.attempt === maxAttempt) : targetObs
+  const obsByName = new Map<string, CheckObservationRecord>()
+  for (const obs of latestAttemptObs) {
+    if (!obsByName.has(obs.check_name)) {
+      obsByName.set(obs.check_name, obs)
+    }
+  }
+
+  const handoffCheckGate = recordOf(ticket.handoff?.check_gate)
+  const failedFromHandoff = new Set<string>(
+    Array.isArray(handoffCheckGate?.failed_checks)
+      ? handoffCheckGate.failed_checks.filter((c): c is string => typeof c === 'string')
+      : [],
+  )
+
+  const checkItems: PrCheckRunItem[] = []
+  const seenNames = new Set<string>()
+  for (const name of requiredNames) {
+    seenNames.add(name)
+    const obs = obsByName.get(name)
+    if (obs) {
+      const mapped = humanCheckConclusion(obs.conclusion)
+      checkItems.push({
+        name,
+        required: true,
+        status: mapped.status,
+        conclusionLabel: mapped.label,
+        sourceLabel:
+          obs.source === 'check_run'
+            ? 'GitHub Actions'
+            : obs.source === 'commit_status'
+              ? '状态检查'
+              : '门禁必需',
+        detailsUrl: safeHttpUrl(obs.details_url),
+        observedAt: isoText(obs.observed_at),
+      })
+    } else {
+      const status: PrCheckRunItem['status'] =
+        latestCt?.status === 'READY'
+          ? 'passed'
+          : failedFromHandoff.has(name) || latestCt?.status === 'FAILED'
+            ? 'failed'
+            : 'pending'
+      checkItems.push({
+        name,
+        required: true,
+        status,
+        conclusionLabel:
+          status === 'passed'
+            ? '已通过'
+            : status === 'failed'
+              ? latestCt?.failure_kind === 'CHECK_NOT_TRIGGERED'
+                ? '未触发'
+                : '未通过'
+              : '等待汇报',
+        sourceLabel: '必检门禁',
+        detailsUrl: null,
+        observedAt: isoText(latestCt?.last_observed_at),
+      })
+    }
+  }
+  for (const obs of latestAttemptObs) {
+    if (seenNames.has(obs.check_name)) continue
+    seenNames.add(obs.check_name)
+    const mapped = humanCheckConclusion(obs.conclusion)
+    checkItems.push({
+      name: obs.check_name,
+      required: requiredSet.has(obs.check_name),
+      status: mapped.status,
+      conclusionLabel: mapped.label,
+      sourceLabel: obs.source === 'check_run' ? 'GitHub Actions' : '状态检查',
+      detailsUrl: safeHttpUrl(obs.details_url),
+      observedAt: isoText(obs.observed_at),
+    })
+  }
+
+  const checkStatus: PrGovernanceModel['checkStatus'] = latestCt?.status ?? 'NONE'
+  const passedCount = checkItems.filter((c) => c.status === 'passed').length
+  const failedCount = checkItems.filter((c) => c.status === 'failed').length
+  const checkSummaryLabel =
+    checkItems.length > 0
+      ? failedCount > 0
+        ? `${passedCount}/${checkItems.length} 项通过 · ${failedCount} 项异常`
+        : `${passedCount}/${checkItems.length} 项必检通过`
+      : checkStatus === 'READY'
+        ? '远端必检已通过'
+        : checkStatus === 'FAILED'
+          ? '远端必检未通过'
+          : checkStatus === 'CHECKING'
+            ? '正在轮询远端 CI'
+            : '等待远端 CI 结果'
+
+  const failureKindLabel = latestCt?.failure_kind
+    ? humanizeStatusPrefix(latestCt.failure_kind)
+    : latestCt?.last_error
+      ? humanizeStatusPrefix(latestCt.last_error)
+      : null
+
+  const outboxDisp = outboxStatusDisplay(latestAction?.outbox_status)
+  const outboxActionLabel = latestAction
+    ? latestAction.action === 'merge_pr'
+      ? '合并 PR'
+      : latestAction.action === 'push_and_pr'
+        ? '推送并创建 PR'
+        : latestAction.action
+    : null
+
+  const mergeSync = recordOf(ticket.handoff?.merge_sync)
+  const mergeSyncConflict = recordOf(ticket.handoff?.merge_sync_conflict)
+  const mergeSyncLabel = mergeSyncConflict
+    ? '主干同步检测到冲突（已打回开发解冲突）'
+    : mergeSync && textOf(mergeSync.base_sha)
+      ? `已同步基线 ${shortSha(textOf(mergeSync.base_sha))}`
+      : null
+
+  let elevatedReview: PrGovernanceModel['elevatedReview'] = null
+  for (const rs of [...stages].reverse()) {
+    const gate = recordOf(rs.evidence?.elevated_review_gate)
+    if (gate && typeof gate.required_passes === 'number') {
+      elevatedReview = {
+        profile: textOf(gate.profile) ?? ticket.elevated_review_profile ?? null,
+        completedPasses: typeof gate.completed_passes === 'number' ? gate.completed_passes : 0,
+        requiredPasses: gate.required_passes,
+      }
+      break
+    }
+  }
+  if (!elevatedReview && ticket.elevated_review === 'on') {
+    elevatedReview = {
+      profile: ticket.elevated_review_profile ?? null,
+      completedPasses: 0,
+      requiredPasses: ticket.elevated_review_passes ?? 1,
+    }
+  }
+
+  const externalRevisions = revisions.slice(0, 5).map((rev) => ({
+    round: rev.revision_round,
+    reviewer: rev.reviewer,
+    outcomeLabel:
+      rev.outcome === 'pushed'
+        ? `已推送修复 ${shortSha(rev.pushed_sha)}`
+        : rev.outcome === 'limit_reached'
+          ? '达返工上限'
+          : '正在修订',
+    summary:
+      rev.sanitized_body.length > 100
+        ? `${rev.sanitized_body.slice(0, 97)}…`
+        : rev.sanitized_body || '外部评审要求修改',
+  }))
+
+  // 交付后四步子流水线：PR 创建 → CI 必检 → 门禁拍板 → 合并入库
+  const prCreated = Boolean(prNumber || prUrl || checkStatus !== 'NONE')
+  const ciDone = checkStatus === 'READY' || ticket.status === 'MERGED' || isCompleted
+  const ciFailed = checkStatus === 'FAILED' || ticket.status === 'PR_CHECKS_FAILED'
+  const waitingGate =
+    ticket.status === 'WAITING_HUMAN' &&
+    (redlineEvidence !== null || Boolean(prCreated && checkStatus === 'READY'))
+  const mergedDone = ticket.status === 'MERGED'
+  const deliverySteps: StepperNode[] = [
+    {
+      key: 'pr_open',
+      label: prNumber ? `PR #${prNumber}` : '创建 PR',
+      status: prCreated
+        ? 'done'
+        : ticket.status === 'WAITING_GATEWAY'
+          ? 'active'
+          : ticket.status === 'FAILED'
+            ? 'failed'
+            : 'pending',
+    },
+    {
+      key: 'ci_checks',
+      label: 'CI 必检',
+      status: ciDone
+        ? 'done'
+        : ciFailed
+          ? 'failed'
+          : prCreated && (checkStatus === 'CHECKING' || checkStatus === 'PENDING')
+            ? 'active'
+            : 'pending',
+    },
+    ...(effectiveTarget === 'merged'
+      ? ([
+          {
+            key: 'merge_gate',
+            label: redlineEvidence ? '红线拍板' : '合并门禁',
+            status:
+              mergedDone || ticket.status === 'MERGING'
+                ? 'done'
+                : waitingGate
+                  ? 'waiting'
+                  : ciDone
+                    ? 'active'
+                    : 'pending',
+          },
+          {
+            key: 'merged',
+            label: '自动合并',
+            status: mergedDone
+              ? 'done'
+              : ticket.status === 'MERGING'
+                ? 'active'
+                : latestAction?.action === 'merge_pr' && latestAction.outbox_status === 'FAILED'
+                  ? 'failed'
+                  : 'pending',
+          },
+        ] as StepperNode[])
+      : []),
+  ]
+
+  return {
+    prNumber,
+    prUrl,
+    headBranch,
+    baseBranch,
+    headSha,
+    mergeMethodLabel: mergeMethodDisplay(latestAction?.merge_method ?? ticket.merge_method ?? null),
+    deleteBranchOnMerge: latestAction?.delete_branch ?? ticket.delete_branch_on_merge ?? null,
+    checkStatus,
+    checkSummaryLabel,
+    failureKindLabel,
+    checks: checkItems,
+    outboxActionLabel,
+    outboxStatus: latestAction?.outbox_status ?? null,
+    outboxStatusLabel: outboxDisp.label,
+    outboxAlert: outboxDisp.alert,
+    mergeSyncLabel,
+    elevatedReview,
+    externalRevisions,
+    deliverySteps,
+  }
 }
 
 function isScopeExpansionOptionLabel(text: string): boolean {
@@ -689,16 +1193,18 @@ export function projectTicketViewModel(
       id: ct.id,
       title: `PR #${ct.pr_number}`,
       statusText:
-        ct.status === 'READY'
-          ? 'CI 检查已通过'
-          : ct.status === 'FAILED'
-            ? 'CI 检查失败'
-            : ct.status === 'CHECKING'
-              ? '评审中 · CI 检查中'
-              : '评审中 · CI 未完成',
-      url: ct.pr_url,
+        ticket.status === 'MERGED'
+          ? '已合并'
+          : ct.status === 'READY'
+            ? 'CI 检查已通过'
+            : ct.status === 'FAILED'
+              ? 'CI 检查失败'
+              : ct.status === 'CHECKING'
+                ? '评审中 · CI 检查中'
+                : '评审中 · CI 未完成',
+      url: safeHttpUrl(ct.pr_url),
       tone:
-        ct.status === 'READY'
+        ct.status === 'READY' || ticket.status === 'MERGED'
           ? 'ready'
           : ct.status === 'FAILED'
             ? 'failed'
@@ -717,10 +1223,12 @@ export function projectTicketViewModel(
           statusText:
             act.outbox_status === 'SUCCEEDED'
               ? 'PR 已创建'
-              : `动作状态：${act.outbox_status ?? 'PENDING'}`,
-          url: act.pr_url,
+              : act.outbox_status === 'UNCERTAIN'
+                ? '远端结果待核实'
+                : `动作状态：${humanStatusLabel(act.outbox_status ?? 'PENDING', meta)}`,
+          url: safeHttpUrl(act.pr_url),
           tone:
-            act.outbox_status === 'FAILED'
+            act.outbox_status === 'FAILED' || act.outbox_status === 'UNCERTAIN'
               ? 'failed'
               : act.outbox_status === 'SUCCEEDED'
                 ? 'checking'
@@ -833,6 +1341,7 @@ export function projectTicketViewModel(
     if (
       ev.type === 'ManagedTicketDecisionAnswered' ||
       ev.type === 'ManagedTicketDecisionOverridden' ||
+      ev.type === 'ManagedPrDecisionResolved' ||
       ev.type === 'ManagedTicketPaused' ||
       ev.type === 'ManagedTicketResumed' ||
       ev.type === 'ManagedTicketCancelled'
@@ -935,9 +1444,14 @@ export function projectTicketViewModel(
   const lastProgressIso =
     (typeof lastProgressEv?.payload?.observedAt === 'string'
       ? lastProgressEv.payload.observedAt
-      : isoText(lastProgressEv?.occurred_at)) ?? null
+      : isoText(lastProgressEv?.occurred_at)) ??
+    (latestStage?.status === 'RUNNING' ? isoText(latestStage.started_at) : null)
 
-  const liveness = evaluateLiveness(lastProgressIso, null, nowMs)
+  const liveness = evaluateLiveness(
+    lastProgressIso,
+    ticket.status === 'RUNNING' ? STUCK_SILENCE_THRESHOLD_MS : null,
+    nowMs,
+  )
   const statusLabel = humanStatusLabel(ticket.status, meta, {
     completionTarget: effectiveTarget,
     decisionStatus: activeDecision?.status ?? null,
@@ -952,6 +1466,16 @@ export function projectTicketViewModel(
   if (prReworkCount > 0) reworkParts.push(`PR 返工 ${prReworkCount} 次`)
   const reworkLabel = reworkParts.length > 0 ? reworkParts.join(' · ') : null
 
+  const redlineEvidence = extractRedlineEvidence(ticket.handoff, activeDecision, events)
+  const latestCt = latestCheckTarget(checkTargets)
+  const prGovernance = buildPrGovernanceModel(
+    data,
+    latestCt,
+    effectiveTarget,
+    isCompleted,
+    redlineEvidence,
+  )
+
   const bannerTone: StatusTone = statusToneOf(ticket.status, {
     needsHuman: ticket.status === 'WAITING_HUMAN' && activeDecision?.status === 'WAITING_HUMAN',
     decisionStatus: activeDecision?.status ?? null,
@@ -959,25 +1483,28 @@ export function projectTicketViewModel(
   })
   const bannerTitle = tianwenProcessing
     ? '天问正在处理当前决定'
-    : ticket.status === 'RUNNING' && liveness.tone === 'stuck'
-      ? `进行中 · ${liveness.label}`
-      : statusLabel
+    : ticket.status === 'WAITING_HUMAN' && redlineEvidence
+      ? '触发红线门禁 · 等待拍板'
+      : ticket.status === 'RUNNING' && liveness.tone === 'stuck'
+        ? `进行中 · ${liveness.label}`
+        : statusLabel
 
   const latestToolEv = [...groupedTimeline].reverse().find((t) => t.isToolEvent)
   const latestBusinessEv =
     [...groupedTimeline].reverse().find((t) => !t.run) ?? [...groupedTimeline].reverse()[0] ?? null
   const candidateCommit =
+    latestCt?.head_sha ??
     latestStage?.output_commit ??
     node?.output_commit ??
     latestStage?.input_commit ??
     ticket.baseline_commit
 
   const firstPr = prs[0] ?? null
-  const prAction = actions.find((action) => action.pr_url)
-  const prUrl = firstPr?.url ?? prAction?.pr_url ?? null
+  const prAction = actions.find((action) => safeHttpUrl(action.pr_url))
+  const prUrl = firstPr?.url ?? safeHttpUrl(prAction?.pr_url) ?? null
   const prStatusDetail = firstPr?.statusText ?? (prUrl ? 'PR 已创建，等待检查结果' : null)
   const hasBoundPr = checkTargets.length > 0
-  const latestCt = latestCheckTarget(checkTargets)
+  const hasUncertainOutbox = actions.some((a) => a.outbox_status === 'UNCERTAIN')
 
   let nextStep: NextStepModel
   if (isCompleted) {
@@ -997,6 +1524,19 @@ export function projectTicketViewModel(
           href: null,
           linkLabel: null,
         }
+  } else if (hasUncertainOutbox && hasBoundPr) {
+    nextStep = {
+      kind: 'paused',
+      title: '远端动作结果待核实',
+      detail: '网关执行出现超时或中断，请先核对远端 PR 状态后再决定后续动作。',
+      href: prUrl,
+      linkLabel: prUrl ? '查看 PR' : null,
+      inlineAction: {
+        kind: 'reconcile_pr',
+        label: '核对远端 PR 状态',
+        targetId: ticket.id,
+      },
+    }
   } else if (tianwenProcessing) {
     nextStep = {
       kind: 'running',
@@ -1008,10 +1548,10 @@ export function projectTicketViewModel(
   } else if (ticket.status === 'WAITING_HUMAN' || activeDecision?.status === 'WAITING_HUMAN') {
     nextStep = {
       kind: 'waiting_human',
-      title: '等待你确认后继续',
+      title: redlineEvidence ? '触发红线门禁，等待你拍板' : '等待你确认后继续',
       detail: activeDecision?.question ?? '请在下方选择一个选项后继续。',
-      href: null,
-      linkLabel: null,
+      href: prUrl,
+      linkLabel: prUrl ? '打开 PR' : null,
     }
   } else if (ticket.status === 'PAUSED') {
     nextStep = hasBoundPr
@@ -1081,7 +1621,7 @@ export function projectTicketViewModel(
     nextStep = {
       kind: 'running',
       title: 'CI 检查中',
-      detail: '正在等待 GitHub 必需的 CI 检查全部通过。',
+      detail: prGovernance?.checkSummaryLabel ?? '正在等待 GitHub 必需的 CI 检查全部通过。',
       href: prUrl,
       linkLabel: prUrl ? '打开 PR' : null,
     }
@@ -1089,7 +1629,7 @@ export function projectTicketViewModel(
     nextStep = {
       kind: 'running',
       title: 'CI 已通过，等待自动合并',
-      detail: '全部必需 CI 检查已通过，即将自动合并 PR。',
+      detail: '全部必需 CI 检查已通过，正在评估红线门禁并执行自动合并。',
       href: prUrl,
       linkLabel: prUrl ? '打开 PR' : null,
     }
@@ -1097,7 +1637,7 @@ export function projectTicketViewModel(
     nextStep = {
       kind: 'running',
       title: '正在自动合并 PR',
-      detail: '已发起自动合并，正在等待远端完成。',
+      detail: '已通过全部门禁并发起远端合并，正在等待完成。',
       href: prUrl,
       linkLabel: prUrl ? '打开 PR' : null,
     }
@@ -1108,7 +1648,7 @@ export function projectTicketViewModel(
       title: 'CI 检查未通过',
       detail:
         (ticket.last_error ? humanizeStatusPrefix(ticket.last_error) : null) ??
-        '请查看 PR 失败检查详情后处理。',
+        '请查看下方 PR 检查矩阵定位失败项。',
       href: prUrl,
       linkLabel: prUrl ? '查看 PR' : null,
       ...(canReobserve && latestCt
@@ -1228,6 +1768,7 @@ export function projectTicketViewModel(
         kind: 'managed_pr_decision',
         requestId: activeDecision.id,
         revision: activeDecision.revision,
+        actionCategory: activeDecision.action_category,
         headSha: prHeadSha,
         prNumber: binding?.pr_number ?? null,
         question: activeDecision.question,
@@ -1237,7 +1778,7 @@ export function projectTicketViewModel(
               {
                 id: 'approve',
                 label: '批准合并当前 PR',
-                consequence: `自动合并当前提交 ${prHeadSha.slice(0, 8)} 对应的 PR。`,
+                consequence: `签发受控合并许可，自动合并提交 ${prHeadSha.slice(0, 8)} 对应的 PR。`,
               },
               {
                 id: 'rework',
@@ -1253,6 +1794,7 @@ export function projectTicketViewModel(
           : [],
         tianwenNote,
         tianwenDetail,
+        redlineEvidence,
         cliCommands: prHeadSha
           ? [
               `pnpm keel managed ticket-pr-decide ${ticket.id} --decision approve --head-sha ${prHeadSha}`,
@@ -1266,6 +1808,7 @@ export function projectTicketViewModel(
         kind: 'managed_decision',
         requestId: activeDecision.id,
         revision: activeDecision.revision,
+        actionCategory: activeDecision.action_category,
         question: activeDecision.question,
         suggestedOptionId: activeDecision.suggested_option_id ?? null,
         options: activeDecision.options ?? [],
@@ -1281,12 +1824,14 @@ export function projectTicketViewModel(
         kind: 'managed_decision',
         requestId: activeDecision.id,
         revision: activeDecision.revision,
+        actionCategory: activeDecision.action_category,
         question: activeDecision.question,
         suggestedOptionId: activeDecision.suggested_option_id ?? null,
         options: scopePresentation.options,
         tianwenNote,
         tianwenDetail,
         scopeGuidance: scopePresentation.guidance,
+        redlineEvidence,
         cliCommands: [
           `pnpm keel managed ticket-answer ${activeDecision.id} --revision ${activeDecision.revision} --option <option_id>`,
           ...scopePresentation.commands,
@@ -1305,6 +1850,7 @@ export function projectTicketViewModel(
       kind: 'managed_override',
       requestId: activeDecision.id,
       revision: activeDecision.revision,
+      actionCategory: activeDecision.action_category,
       question: activeDecision.question,
       suggestedOptionId: activeDecision.suggested_option_id ?? null,
       options: activeDecision.options ?? [],
@@ -1331,6 +1877,23 @@ export function projectTicketViewModel(
   const issueBodyMarkdown = hasAcceptance ? (parsedReq?.body ?? null) : null
   const sourceUrl = safeHttpUrl(parsedReq?.sourceUrl) ?? parsedReq?.sourceUrl ?? null
 
+  const specSupplements: SpecSupplementItem[] = (data.specSupplements ?? []).map((sup) => ({
+    id: sup.id,
+    authorLogin: sup.author_login,
+    sourceLabel:
+      sup.source_kind === 'issue_body_edit'
+        ? `原 Issue 修订 v${sup.revision ?? 1}`
+        : `维护者补充评论${sup.comment_id ? ` #${sup.comment_id}` : ''}`,
+    phaseLabel:
+      sup.phase_applied === 'post_pr_rework'
+        ? 'PR 阶段采纳'
+        : sup.phase_applied === 'pre_pr'
+          ? '开发中采纳'
+          : '接单时采纳',
+    body: sup.body,
+    appliedAt: isoText(sup.applied_at) ?? '',
+  }))
+
   const diffPatches: { label: string; patch: string }[] = []
   for (const st of stages) {
     const resultDiff = st.result?.diff_collected as Record<string, unknown> | undefined
@@ -1350,6 +1913,10 @@ export function projectTicketViewModel(
 
   const costSummary = summarizeStagesCost(stages)
   const chatMessages = buildTicketChatMessages(data, meta)
+  const displayBranch =
+    prGovernance?.headBranch && prGovernance.baseBranch
+      ? `${prGovernance.headBranch} → ${prGovernance.baseBranch}`
+      : (prGovernance?.headBranch ?? ticket.worktree_path)
 
   return {
     kind: 'ticket',
@@ -1360,11 +1927,12 @@ export function projectTicketViewModel(
     phaseLabel,
     attemptLabel,
     reworkLabel,
-    modeLabel: null,
+    modeLabel: `目标：${completionTargetLabel(effectiveTarget)}`,
     steps,
     objectiveText,
     objectiveMarkdown,
     issueBodyMarkdown,
+    ...(specSupplements.length > 0 ? { specSupplements } : {}),
     sourceUrl,
     timeline: groupedTimeline,
     chatMessages,
@@ -1372,7 +1940,12 @@ export function projectTicketViewModel(
     prs,
     diffPatches,
     inspector: {
-      headerTitle: nextStep.kind === 'waiting_human' ? '等待你的决定' : '进展与下一步',
+      headerTitle:
+        nextStep.kind === 'waiting_human'
+          ? redlineEvidence
+            ? '红线门禁拍板'
+            : '等待你的决定'
+          : '进展与下一步',
       bannerTone,
       bannerTitle,
       currentActionText,
@@ -1381,18 +1954,23 @@ export function projectTicketViewModel(
       candidateCommit: shortSha(candidateCommit),
       latestToolEvent: latestToolEv?.summary ?? null,
       latestEventId: latestToolEv?.id ?? latestBusinessEv?.id ?? null,
-      workBranch: ticket.worktree_path,
+      workBranch: displayBranch,
+      worktreePath: ticket.worktree_path,
       costSummary,
+      prGovernance,
+      redlineEvidence,
       dialogueTitle:
         gate?.kind === 'managed_pr_decision'
-          ? 'PR 合并裁决'
+          ? redlineEvidence
+            ? '红线与 PR 合并拍板'
+            : 'PR 合并裁决'
           : gate?.kind === 'managed_decision'
             ? '人工裁决'
             : '决策与协作记录',
       dialogueHint:
         gate?.kind === 'managed_pr_decision'
           ? gate.headSha
-            ? '当前 PR 需要你确认；批准后系统将自动合并。'
+            ? '当前 PR 触发门禁需你拍板；批准后系统将绑定该提交 SHA 自动执行合并。'
             : '当前决策缺少对应的 PR 提交证据，暂时无法提交。'
           : gate?.kind === 'managed_decision'
             ? '当前正在等待人工裁决，选择选项后即可提交并推进阶段。'
@@ -1408,7 +1986,16 @@ export function projectTicketViewModel(
       canPause: !isTerminal && ticket.status !== 'PAUSED' && ticket.status !== 'PR_CHECKS_FAILED',
       canResume: ticket.status === 'PAUSED' && !hasBoundPr,
       canCancel: !isTerminal,
-      logsPayload: { ticket, stages, events, decisions, checkTargets, evidence: data.evidence },
+      logsPayload: {
+        ticket,
+        stages,
+        events,
+        decisions,
+        checkTargets,
+        checkObservations: data.checkObservations ?? [],
+        prReviewRevisions: data.prReviewRevisions ?? [],
+        evidence: data.evidence,
+      },
       cliStatusCmd: `pnpm keel managed ticket-status ${ticket.id}`,
       cliTimelineCmd: `pnpm keel managed ticket-status ${ticket.id}`,
     },

@@ -653,19 +653,44 @@ describe('keel console 读写 API', () => {
       expect(workflowsRes.status).toBe(200)
       const workflowsBody = (await workflowsRes.json()) as {
         projection: string
+        watermark: string
         workflows: unknown[]
         repos: unknown[]
         work_items: unknown[]
       }
       expect(workflowsBody.projection).toBe('jstack-managed-v1')
+      expect(typeof workflowsBody.watermark).toBe('string')
+      expect(workflowsBody.watermark.length).toBeGreaterThan(0)
       expect(workflowsBody.workflows).toHaveLength(1)
       expect(workflowsBody.repos).toHaveLength(1)
       expect(workflowsBody.work_items).toHaveLength(1)
+
+      const unchangedRes = await api(
+        `/api/workflows?since=${encodeURIComponent(workflowsBody.watermark)}`,
+      )
+      expect(unchangedRes.status).toBe(200)
+      const unchangedBody = (await unchangedRes.json()) as {
+        projection: string
+        unchanged?: boolean
+        watermark?: string
+        workflows?: unknown[]
+      }
+      expect(unchangedBody.unchanged).toBe(true)
+      expect(unchangedBody.watermark).toBe(workflowsBody.watermark)
+      expect(unchangedBody.workflows).toBeUndefined()
+
       const wfDetailRes = await api(`/api/workflows/${TASK_ID}`)
       expect(wfDetailRes.status).toBe(200)
       const wfDetail = (await wfDetailRes.json()) as { view_model?: { steps?: unknown[] } }
       expect(wfDetail.view_model?.steps).toHaveLength(5)
-      expect((await api('/api/stats')).status).toBe(200)
+      const statsRes = await api('/api/stats')
+      expect(statsRes.status).toBe(200)
+      const statsBody = (await statsRes.json()) as {
+        funnel?: { completed: number }
+        service_health?: unknown[]
+      }
+      expect(statsBody.funnel).toBeDefined()
+      expect(Array.isArray(statsBody.service_health)).toBe(true)
       expect((await api('/api/tasks')).status).toBe(404)
       expect((await api(`/api/tasks/${TASK_ID}`)).status).toBe(404)
     })

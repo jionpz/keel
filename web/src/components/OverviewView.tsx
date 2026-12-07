@@ -1,10 +1,19 @@
-import { ArrowRightOutlined, QuestionCircleOutlined, WarningOutlined } from '@ant-design/icons'
+import {
+  ArrowRightOutlined,
+  BranchesOutlined,
+  CheckCircleFilled,
+  CloseCircleFilled,
+  HeartOutlined,
+  QuestionCircleOutlined,
+  WarningOutlined,
+} from '@ant-design/icons'
 import { Alert, Card, Col, Empty, Row, Segmented, Statistic, Table, Tag, Tooltip } from 'antd'
 import { useMemo, useState } from 'react'
 import type {
   ConsoleMeta,
   DoctorReportResponse,
   ProjectGroup,
+  StatsFunnel,
   StatsResponse,
   WorkItem,
 } from '../types.js'
@@ -18,7 +27,14 @@ import {
   sliceStatsForPeriod,
 } from '../utils/overviewStats.js'
 import { antdTagColor, statusToneOf } from '../utils/statusText.js'
-import { isTerminalWorkItem, recordNeedsHuman, statusDisplayLabel } from '../utils/workItems.js'
+import { fmtCompactRelative } from '../utils/statusTransitions.js'
+import {
+  isTerminalWorkItem,
+  isWorkItemCompleted,
+  recordIsRedline,
+  recordNeedsHuman,
+  statusDisplayLabel,
+} from '../utils/workItems.js'
 import { HarnessStatusPanel } from './HarnessStatusPanel.js'
 
 interface OverviewViewProps {
@@ -32,6 +48,48 @@ interface OverviewViewProps {
   readonly onRefreshDoctor?: () => void
   readonly onSelectItem: (item: WorkItem) => void
   readonly onSelectProject: (repo: string) => void
+}
+
+function computeClientFallbackFunnel(items: readonly WorkItem[]): StatsFunnel {
+  let queued = 0
+  let running = 0
+  let waitingHuman = 0
+  let prChecking = 0
+  let completed = 0
+  let failed = 0
+  for (const it of items) {
+    if (it.item_type !== 'ticket') continue
+    if (recordNeedsHuman(it)) {
+      waitingHuman += 1
+    } else if (isWorkItemCompleted(it)) {
+      completed += 1
+    } else if (
+      it.status === 'FAILED' ||
+      it.status === 'PR_CHECKS_FAILED' ||
+      it.status === 'CANCELLED'
+    ) {
+      failed += 1
+    } else if (
+      it.status === 'PR_OPENED' ||
+      it.status === 'CHECKING' ||
+      it.status === 'MERGING' ||
+      (it.status === 'PR_READY' && it.completion_target === 'merged')
+    ) {
+      prChecking += 1
+    } else if (it.status === 'RUNNING' || it.status === 'WAITING_GATEWAY') {
+      running += 1
+    } else {
+      queued += 1
+    }
+  }
+  return {
+    queued,
+    running,
+    waiting_human: waitingHuman,
+    pr_checking: prChecking,
+    completed,
+    failed,
+  }
 }
 
 export function OverviewView({
@@ -48,10 +106,43 @@ export function OverviewView({
 }: OverviewViewProps) {
   const [period, setPeriod] = useState<OverviewPeriod>('14d')
 
-  const activeItems = useMemo(
-    () => items.filter((it) => !isTerminalWorkItem(it)).slice(0, 12),
-    [items],
+  const activeItems = useMemo(() => {
+    const list = items.filter((it) => !isTerminalWorkItem(it))
+    return [...list].sort((a, b) => {
+      const ra = recordIsRedline(a) ? 0 : recordNeedsHuman(a) ? 1 : 2
+      const rb = recordIsRedline(b) ? 0 : recordNeedsHuman(b) ? 1 : 2
+      if (ra !== rb) return ra - rb
+      const aMs = a.updated_at ? Date.parse(a.updated_at) : 0
+      const bMs = b.updated_at ? Date.parse(b.updated_at) : 0
+      return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0)
+    })
+  }, [items])
+
+  const funnel = useMemo<StatsFunnel>(() => {
+    if (stats?.funnel) {
+      const sum =
+        stats.funnel.queued +
+        stats.funnel.running +
+        stats.funnel.waiting_human +
+        stats.funnel.pr_checking +
+        stats.funnel.completed +
+        stats.funnel.failed
+      if (sum > 0 || items.length === 0) return stats.funnel
+    }
+    return computeClientFallbackFunnel(items)
+  }, [stats?.funnel, items])
+
+  const funnelTotal = Math.max(
+    1,
+    funnel.queued +
+      funnel.running +
+      funnel.waiting_human +
+      funnel.pr_checking +
+      funnel.completed +
+      funnel.failed,
   )
+
+  const serviceHealth = stats?.service_health ?? []
 
   const periodStats = useMemo(() => sliceStatsForPeriod(stats?.days ?? [], period), [stats, period])
 
@@ -95,6 +186,43 @@ export function OverviewView({
             title="历史统计加载失败，以下进行中工作项与项目列表仍为实时数据。"
           />
         )}
+
+        {/* 实时全量任务流水线漏斗 */}
+        <Card size="small" title="全量任务实时流水线漏斗" data-testid="overview-pipeline-funnel">
+          <div className="keel-funnel-bar" aria-hidden="true">
+            {[
+              { key: 'queued', count: funnel.queued, cls: 'neutral' },
+              { key: 'running', count: funnel.running, cls: 'running' },
+              { key: 'waiting', count: funnel.waiting_human, cls: 'waiting' },
+              { key: 'pr', count: funnel.pr_checking, cls: 'pr' },
+              { key: 'done', count: funnel.completed, cls: 'done' },
+              { key: 'failed', count: funnel.failed, cls: 'failed' },
+            ]
+              .filter((seg) => seg.count > 0)
+              .map((seg) => (
+                <span
+                  key={seg.key}
+                  className={`keel-funnel-seg ${seg.cls}`}
+                  style={{ flexGrow: seg.count, width: `${(seg.count / funnelTotal) * 100}%` }}
+                />
+              ))}
+          </div>
+          <div className="keel-funnel-grid">
+            {[
+              { label: '排队待调', count: funnel.queued, tone: 'neutral' },
+              { label: '代理执行中', count: funnel.running, tone: 'running' },
+              { label: '待人工拍板', count: funnel.waiting_human, tone: 'waiting' },
+              { label: 'PR / CI 核验中', count: funnel.pr_checking, tone: 'pr' },
+              { label: '已交付闭环', count: funnel.completed, tone: 'done' },
+              { label: '异常终止', count: funnel.failed, tone: 'failed' },
+            ].map((cell) => (
+              <div key={cell.label} className={`keel-funnel-cell ${cell.tone}`}>
+                <span className="keel-funnel-label">{cell.label}</span>
+                <strong className="keel-funnel-val tabular">{cell.count}</strong>
+              </div>
+            ))}
+          </div>
+        </Card>
 
         <Row gutter={[16, 16]}>
           <Col xs={12} md={6}>
@@ -158,6 +286,51 @@ export function OverviewView({
           </Col>
         </Row>
 
+        {serviceHealth.length > 0 && (
+          <Card
+            size="small"
+            title={
+              <span>
+                <HeartOutlined style={{ marginRight: 6, color: 'var(--keel-emerald)' }} />
+                7×24 守护进程心跳（{serviceHealth.length}）
+              </span>
+            }
+            data-testid="overview-worker-health"
+          >
+            <div className="keel-worker-grid">
+              {serviceHealth.map((w) => {
+                const bad = w.status === 'DEGRADED' || w.status === 'STOPPED' || w.stale
+                const seen = fmtCompactRelative(w.last_seen_at)
+                return (
+                  <div key={w.name} className={`keel-worker-card${bad ? ' bad' : ''}`}>
+                    <div className="keel-worker-head">
+                      <span className="mono" style={{ fontWeight: 600 }}>
+                        {w.name}
+                      </span>
+                      <Tag
+                        color={bad ? 'error' : w.status === 'OK' ? 'success' : 'default'}
+                        style={{ margin: 0 }}
+                      >
+                        {bad ? (
+                          <CloseCircleFilled style={{ marginRight: 4 }} />
+                        ) : (
+                          <CheckCircleFilled style={{ marginRight: 4 }} />
+                        )}
+                        {w.stale ? '心跳超时' : w.status === 'OK' ? '正常' : w.status}
+                      </Tag>
+                    </div>
+                    <div className="keel-worker-sub">
+                      {seen ? <span>最近心跳 {seen}</span> : <span>暂无心跳时间</span>}
+                      {w.pid ? <span className="mono">PID {w.pid}</span> : null}
+                    </div>
+                    {w.last_error ? <div className="keel-worker-err">{w.last_error}</div> : null}
+                  </div>
+                )
+              })}
+            </div>
+          </Card>
+        )}
+
         {doctor !== null && Array.isArray(doctor.harnesses) && (
           <HarnessStatusPanel
             doctor={doctor}
@@ -167,7 +340,20 @@ export function OverviewView({
         )}
 
         {periodStats.days.length > 0 && (
-          <Card size="small" title={periodTrendTitle(period)}>
+          <Card
+            size="small"
+            title={periodTrendTitle(period)}
+            extra={
+              <span className="keel-trend-legend">
+                <span>
+                  <i className="keel-legend-dot ok" /> 成功
+                </span>
+                <span>
+                  <i className="keel-legend-dot failed" /> 失败
+                </span>
+              </span>
+            }
+          >
             <div
               className="keel-trend-grid"
               style={{
@@ -176,21 +362,43 @@ export function OverviewView({
             >
               {periodStats.days.map((d, idx) => {
                 const runs = Number(d.runs || 0)
-                const ratio = runs > 0 ? Math.max(0.08, Math.min(1, runs / maxRuns)) : 0.02
-                const tone =
-                  runs === 0 ? 'empty' : d.runs_failed > 0 && d.runs_ok === 0 ? 'failed' : 'ok'
+                const okCount = Number(d.runs_ok || 0)
+                const failCount = Number(d.runs_failed || 0)
+                const totalHeightPct =
+                  runs > 0 ? Math.max(8, Math.min(100, Math.round((runs / maxRuns) * 100))) : 2
+                const failSharePct =
+                  runs > 0 && failCount > 0
+                    ? Math.round((failCount / Math.max(1, okCount + failCount)) * 100)
+                    : 0
                 const showDenseLabel = periodStats.days.length <= 7 || idx % 2 === 0
                 return (
                   <Tooltip
                     key={d.date}
-                    title={`${d.date}：${runs} 次（成功 ${d.runs_ok} / 失败 ${d.runs_failed}）`}
+                    title={`${d.date}：${runs} 轮（成功 ${okCount} / 失败 ${failCount} · 完成任务 ${d.tasks_done}）`}
                   >
                     <div className="keel-trend-col">
                       <div className="keel-trend-track">
-                        <div
-                          className={`keel-trend-bar ${tone}`}
-                          style={{ transform: `scaleY(${ratio})` }}
-                        />
+                        {runs === 0 ? (
+                          <div className="keel-trend-bar empty" style={{ height: '2%' }} />
+                        ) : (
+                          <div
+                            className="keel-trend-stack"
+                            style={{ height: `${totalHeightPct}%` }}
+                          >
+                            {failSharePct > 0 && (
+                              <span
+                                className="keel-trend-seg failed"
+                                style={{ height: `${failSharePct}%` }}
+                              />
+                            )}
+                            {100 - failSharePct > 0 && (
+                              <span
+                                className="keel-trend-seg ok"
+                                style={{ height: `${100 - failSharePct}%` }}
+                              />
+                            )}
+                          </div>
+                        )}
                       </div>
                       <span
                         className={`keel-trend-date tabular${showDenseLabel ? '' : ' keel-trend-date-alt'}`}
@@ -218,7 +426,11 @@ export function OverviewView({
               ) : (
                 <Table
                   size="small"
-                  pagination={false}
+                  pagination={{
+                    pageSize: 15,
+                    hideOnSinglePage: true,
+                    showSizeChanger: false,
+                  }}
                   scroll={{ x: 'max-content' }}
                   rowKey="id"
                   dataSource={activeItems}
@@ -234,6 +446,26 @@ export function OverviewView({
                         <span>
                           <strong style={{ marginRight: 6 }}>{r.shortRef}</strong>
                           {r.title}
+                        </span>
+                      ),
+                    },
+                    {
+                      title: 'PR / 红线',
+                      key: 'pr',
+                      width: 120,
+                      render: (_v, r) => (
+                        <span className="keel-inline-badges">
+                          {recordIsRedline(r) && (
+                            <span className="keel-inline-chip redline">红线</span>
+                          )}
+                          {r.pr_number != null && (
+                            <span className="keel-inline-chip pr tabular">
+                              <BranchesOutlined /> #{r.pr_number}
+                            </span>
+                          )}
+                          {!recordIsRedline(r) && r.pr_number == null && (
+                            <span style={{ color: 'var(--keel-ink-3)' }}>—</span>
+                          )}
                         </span>
                       ),
                     },

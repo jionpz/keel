@@ -1,31 +1,53 @@
 import {
   BranchesOutlined,
+  CheckCircleFilled,
   CheckCircleOutlined,
   CheckOutlined,
   ClockCircleOutlined,
+  CloseCircleFilled,
   CloseCircleOutlined,
   CopyOutlined,
   DollarOutlined,
+  ExportOutlined,
+  FileProtectOutlined,
   FileTextOutlined,
+  FireOutlined,
   InfoCircleOutlined,
   LoadingOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
   RobotOutlined,
+  SafetyCertificateOutlined,
   SendOutlined,
   StopOutlined,
   UserOutlined,
 } from '@ant-design/icons'
-import { Alert, Button, Collapse, Input, Popconfirm, Segmented, Space, Tag, Tooltip } from 'antd'
+import {
+  Alert,
+  Button,
+  Checkbox,
+  Collapse,
+  Input,
+  Popconfirm,
+  Segmented,
+  Space,
+  Tag,
+  Tooltip,
+} from 'antd'
 import type { TextAreaRef } from 'antd/es/input/TextArea'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { postAction } from '../api.js'
 import {
   getGateReasonError,
   resolveDefaultGateOption,
   submitDecisionGate,
 } from '../utils/decisionGate.js'
-import type { NextStepInlineAction, WorkspaceDetailModel } from '../utils/detailViewModel.js'
+import type {
+  NextStepInlineAction,
+  PrGovernanceModel,
+  RedlineEvidenceModel,
+  WorkspaceDetailModel,
+} from '../utils/detailViewModel.js'
 import { fmtClock, parseUnifiedDiff } from '../utils/format.js'
 import { isMacPlatform, useCopyFeedback } from '../utils/uiHelpers.js'
 import { Disclosure } from './Disclosure.js'
@@ -34,21 +56,231 @@ import { SmoothCollapse } from './SmoothCollapse.js'
 interface RightInspectorProps {
   readonly itemId: string
   readonly model: WorkspaceDetailModel
-  readonly onActionSuccess: () => void
+  readonly remainingNeedsCount?: number
+  readonly onActionSuccess: (opts?: { readonly advanceNext?: boolean }) => void
   readonly onFocusTimelineEvent?: (eventId: string) => void
 }
 
 type PendingAction = 'pause' | 'resume' | 'cancel' | 'submit' | 'inline' | null
 
+const DIFF_PREVIEW_LINES = 160
+
 function tailSegment(pathText: string): string {
+  if (pathText.includes('→')) return pathText
   const parts = pathText.split('/').filter(Boolean)
   if (parts.length <= 2) return pathText
   return `…/${parts.slice(-2).join('/')}`
 }
 
+function RedlineSpotlightCard({
+  evidence,
+  hasDiff,
+  onOpenDiff,
+}: {
+  readonly evidence: RedlineEvidenceModel
+  readonly hasDiff: boolean
+  readonly onOpenDiff: () => void
+}) {
+  return (
+    <div className="keel-redline-card" data-testid="redline-evidence-card">
+      <div className="keel-redline-head">
+        <span className="keel-redline-title">
+          <FireOutlined /> {evidence.label}
+        </span>
+        {evidence.fileCount !== null && (
+          <span className="keel-redline-count tabular">涉及 {evidence.fileCount} 个文件</span>
+        )}
+      </div>
+
+      {evidence.reasons.length > 0 && (
+        <ul className="keel-redline-reasons">
+          {evidence.reasons.map((r) => (
+            <li key={r}>{r}</li>
+          ))}
+        </ul>
+      )}
+
+      {evidence.matchedFiles.length > 0 && (
+        <div className="keel-redline-files">
+          <div className="keel-redline-files-label">
+            <FileProtectOutlined /> 命中受保护 / 高危路径（{evidence.matchedFiles.length}）
+          </div>
+          <div className="keel-redline-file-list">
+            {evidence.matchedFiles.map((fp) => (
+              <code key={fp} className="keel-redline-file-pill mono">
+                {fp}
+              </code>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {hasDiff && (
+        <div style={{ marginTop: 6 }}>
+          <Button
+            size="small"
+            type="link"
+            style={{ padding: 0, height: 'auto' }}
+            onClick={onOpenDiff}
+          >
+            审阅完整代码 Diff 变更 →
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function PrGovernanceCard({ gov }: { readonly gov: PrGovernanceModel }) {
+  return (
+    <div className="keel-pr-gov-card" data-testid="pr-governance-card">
+      <div className="keel-pr-gov-head">
+        <div className="keel-pr-gov-title">
+          <BranchesOutlined />
+          <span>
+            {gov.prNumber !== null ? `PR #${gov.prNumber} 交付与合并门禁` : '远端交付与合并门禁'}
+          </span>
+        </div>
+        {gov.prUrl ? (
+          <a href={gov.prUrl} target="_blank" rel="noreferrer" className="keel-pr-gov-link">
+            打开 PR <ExportOutlined style={{ fontSize: 10 }} />
+          </a>
+        ) : null}
+      </div>
+
+      {gov.deliverySteps.length > 0 && (
+        <section className="keel-delivery-steps" aria-label="交付与合并进度">
+          {gov.deliverySteps.map((st, idx) => (
+            <div key={st.key} className={`keel-delivery-step ${st.status}`}>
+              <span className={`keel-delivery-dot ${st.status}`} />
+              <span>{st.label}</span>
+              {idx < gov.deliverySteps.length - 1 && (
+                <span className="keel-delivery-arrow" aria-hidden="true">
+                  →
+                </span>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
+
+      {gov.outboxAlert && (
+        <Alert
+          type="error"
+          showIcon
+          title={gov.outboxAlert}
+          style={{ fontSize: 11.5, marginTop: 6 }}
+        />
+      )}
+
+      <div className="keel-pr-gov-meta">
+        {gov.headBranch && gov.baseBranch && (
+          <span className="keel-pr-gov-chip mono" title={`${gov.headBranch} → ${gov.baseBranch}`}>
+            {gov.headBranch} → {gov.baseBranch}
+          </span>
+        )}
+        {gov.mergeMethodLabel && (
+          <span className="keel-pr-gov-chip">
+            {gov.mergeMethodLabel}
+            {gov.deleteBranchOnMerge ? ' · 合并删分支' : ''}
+          </span>
+        )}
+        {gov.elevatedReview && (
+          <span className="keel-pr-gov-chip">
+            <SafetyCertificateOutlined /> 高危复核 {gov.elevatedReview.completedPasses}/
+            {gov.elevatedReview.requiredPasses} 轮
+          </span>
+        )}
+        {gov.outboxActionLabel && gov.outboxStatusLabel && (
+          <span
+            className={`keel-pr-gov-chip${gov.outboxStatus === 'UNCERTAIN' || gov.outboxStatus === 'FAILED' ? ' danger' : ''}`}
+          >
+            {gov.outboxActionLabel} · {gov.outboxStatusLabel}
+          </span>
+        )}
+      </div>
+
+      {gov.mergeSyncLabel && <div className="keel-pr-gov-sync">{gov.mergeSyncLabel}</div>}
+
+      <div className="keel-ci-matrix">
+        <div className="keel-ci-matrix-head">
+          <span>CI 必检矩阵</span>
+          <span
+            className={`keel-ci-summary ${
+              gov.checkStatus === 'READY'
+                ? 'ready'
+                : gov.checkStatus === 'FAILED'
+                  ? 'failed'
+                  : 'checking'
+            }`}
+          >
+            {gov.checkSummaryLabel}
+          </span>
+        </div>
+        {gov.failureKindLabel && (
+          <div className="keel-ci-failure-reason">异常原因：{gov.failureKindLabel}</div>
+        )}
+        {gov.checks.length > 0 ? (
+          <div className="keel-ci-list">
+            {gov.checks.map((chk) => (
+              <div key={chk.name} className={`keel-ci-row ${chk.status}`}>
+                <span className="keel-ci-row-left">
+                  {chk.status === 'passed' ? (
+                    <CheckCircleFilled style={{ color: 'var(--keel-emerald)' }} />
+                  ) : chk.status === 'failed' ? (
+                    <CloseCircleFilled style={{ color: 'var(--keel-red)' }} />
+                  ) : (
+                    <ClockCircleOutlined style={{ color: 'var(--keel-amber)' }} />
+                  )}
+                  <span className="keel-ci-name mono">{chk.name}</span>
+                  {chk.required && <span className="keel-ci-req-tag">必检</span>}
+                </span>
+                <span className="keel-ci-row-right">
+                  <span className={`keel-ci-conclusion ${chk.status}`}>{chk.conclusionLabel}</span>
+                  {chk.detailsUrl ? (
+                    <a
+                      href={chk.detailsUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="keel-ci-log-link"
+                    >
+                      日志 <ExportOutlined style={{ fontSize: 9 }} />
+                    </a>
+                  ) : null}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      {gov.externalRevisions.length > 0 && (
+        <Disclosure
+          className="keel-pr-revisions"
+          summary={`外部 PR 评审返工记录（${gov.externalRevisions.length} 轮）`}
+        >
+          <div className="keel-pr-revision-list">
+            {gov.externalRevisions.map((rev) => (
+              <div key={`${rev.round}:${rev.reviewer}`} className="keel-pr-revision-item">
+                <div className="keel-pr-revision-meta">
+                  <strong>第 {rev.round} 轮</strong>
+                  <span>@{rev.reviewer}</span>
+                  <Tag style={{ margin: 0, fontSize: 10.5 }}>{rev.outcomeLabel}</Tag>
+                </div>
+                {rev.summary && <div className="keel-pr-revision-body">{rev.summary}</div>}
+              </div>
+            ))}
+          </div>
+        </Disclosure>
+      )}
+    </div>
+  )
+}
+
 export function RightInspector({
   itemId,
   model,
+  remainingNeedsCount = 0,
   onActionSuccess,
   onFocusTimelineEvent,
 }: RightInspectorProps) {
@@ -58,6 +290,8 @@ export function RightInspector({
     resolveDefaultGateOption(inspector.gate),
   )
   const [note, setNote] = useState('')
+  const [autoAdvance, setAutoAdvance] = useState(true)
+  const [expandedDiffFiles, setExpandedDiffFiles] = useState<ReadonlySet<string>>(new Set())
   const [pendingAction, setPendingAction] = useState<PendingAction>(null)
   const [actionMsg, setActionMsg] = useState<{
     kind: 'success' | 'error'
@@ -75,15 +309,18 @@ export function RightInspector({
 
   const busy = pendingAction !== null
   const gate = inspector.gate
+  const redlineEvidence = gate?.redlineEvidence ?? inspector.redlineEvidence ?? null
+  const redlineFileSet = useMemo(
+    () => new Set(redlineEvidence?.matchedFiles ?? []),
+    [redlineEvidence],
+  )
 
   const gateKey = `${gate?.requestId ?? ''}:${gate?.revision ?? ''}`
-  // 切换待决请求或版本时收起详细审计依据，保持默认展示简明摘要
   useEffect(() => {
     void gateKey
     setShowTianwenDetail(false)
   }, [gateKey])
 
-  // 当同一工作项下 gate 选项变化时，同步有效选中项但不清空用户正在输入的备注
   useEffect(() => {
     if (!gate || gate.options.length === 0) return
     if (gate.kind === 'managed_pr_decision' && !gate.suggestedOptionId) {
@@ -103,7 +340,6 @@ export function RightInspector({
     })
   }
 
-  // 成功提示 3.2 秒后温和自动收回，失败提示保持供排查
   useEffect(() => {
     if (actionMsg?.kind !== 'success') return undefined
     const timer = window.setTimeout(() => {
@@ -186,16 +422,16 @@ export function RightInspector({
   }
 
   const handleSubmitGate = async () => {
-    const gate = inspector.gate
-    if (!gate) return
+    const activeGate = inspector.gate
+    if (!activeGate) return
     setPendingAction('submit')
     setActionMsg(null)
     try {
-      await submitDecisionGate(itemId, gate, selectedOption, note)
+      await submitDecisionGate(itemId, activeGate, selectedOption, note)
       setNote('')
       setShowOverride(false)
       setActionMsg({ kind: 'success', text: '已提交，正在同步最新状态…', area: 'gate' })
-      onActionSuccess()
+      onActionSuccess({ advanceNext: autoAdvance && remainingNeedsCount > 0 })
     } catch (err) {
       setActionMsg({
         kind: 'error',
@@ -207,9 +443,17 @@ export function RightInspector({
     }
   }
 
+  const toggleDiffFileExpand = (fileKey: string) => {
+    setExpandedDiffFiles((prev) => {
+      const next = new Set(prev)
+      if (next.has(fileKey)) next.delete(fileKey)
+      else next.add(fileKey)
+      return next
+    })
+  }
+
   const isActionableGate = gate !== null && (gate.kind !== 'managed_override' || showOverride)
 
-  // 统一衍生 reasonCheck，使输入框占位文案、禁用状态和提交校验 100% 一致
   const reasonCheck = isActionableGate
     ? getGateReasonError(gate, selectedOption, note)
     : { required: false, error: null }
@@ -376,7 +620,6 @@ export function RightInspector({
         </Space>
       </div>
 
-      {/* 唯一的状态块：后续动作不再重复状态词 */}
       <div className={`keel-live-banner ${inspector.bannerTone}`}>
         {inspector.bannerTone === 'running' ? (
           <LoadingOutlined spin />
@@ -390,7 +633,6 @@ export function RightInspector({
         <span>{inspector.bannerTitle}</span>
       </div>
 
-      {/* 控制与下一步反馈展示在顶部按钮附近；决策提交反馈原地展示在交互区 */}
       <SmoothCollapse open={actionMsg !== null && actionMsg.area !== 'gate'}>
         {actionMsg && actionMsg.area !== 'gate' ? (
           <Alert
@@ -403,6 +645,14 @@ export function RightInspector({
           />
         ) : null}
       </SmoothCollapse>
+
+      {redlineEvidence && (
+        <RedlineSpotlightCard
+          evidence={redlineEvidence}
+          hasDiff={hasDiffOrArtifacts}
+          onOpenDiff={() => setTab('diff')}
+        />
+      )}
 
       <div className={`keel-next-step ${inspector.nextStep.kind}`}>
         <div className="keel-next-step-title">{inspector.nextStep.title}</div>
@@ -469,6 +719,8 @@ export function RightInspector({
 
       {effectiveTab === 'summary' && (
         <div key="tab-summary" className="keel-panel-enter keel-inspector-panel">
+          {inspector.prGovernance && <PrGovernanceCard gov={inspector.prGovernance} />}
+
           {hasOverviewFacts && (
             <div className="keel-kv-list">
               {inspector.candidateCommit && inspector.candidateCommit !== '—' && (
@@ -501,8 +753,10 @@ export function RightInspector({
                   <button
                     type="button"
                     className="keel-kv-copy-btn keel-pressable-compact"
-                    onClick={() => void copy('branch', inspector.workBranch ?? '')}
-                    title={`${inspector.workBranch}（点击复制）`}
+                    onClick={() =>
+                      void copy('branch', inspector.worktreePath ?? inspector.workBranch ?? '')
+                    }
+                    title={`${inspector.worktreePath ?? inspector.workBranch}（点击复制）`}
                   >
                     <span className="mono">
                       {failedKey === 'branch' ? '复制失败' : tailSegment(inspector.workBranch)}
@@ -552,42 +806,69 @@ export function RightInspector({
                 <div style={{ fontWeight: 600, marginBottom: 6 }}>
                   {d.label}（{parsed.length} 个文件）
                 </div>
-                {parsed.map((file) => (
-                  <div key={file.file} style={{ marginBottom: 8 }}>
-                    <div
-                      className="mono"
-                      style={{ fontSize: 11.5, marginBottom: 4, display: 'flex', gap: 8 }}
-                    >
-                      <span>{file.file}</span>
-                      <span style={{ color: 'var(--keel-emerald)' }}>+{file.added}</span>
-                      <span style={{ color: 'var(--keel-red)' }}>-{file.removed}</span>
+                {parsed.map((file) => {
+                  const fileKey = `${d.label}:${file.file}`
+                  const isExpanded = expandedDiffFiles.has(fileKey)
+                  const totalLines = file.lines.length
+                  const visibleLines = isExpanded
+                    ? file.lines
+                    : file.lines.slice(0, DIFF_PREVIEW_LINES)
+                  const hitRedline = redlineFileSet.has(file.file)
+                  return (
+                    <div key={file.file} style={{ marginBottom: 10 }}>
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: 11.5,
+                          marginBottom: 4,
+                          display: 'flex',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                        }}
+                      >
+                        <span>{file.file}</span>
+                        {hitRedline && <span className="keel-inline-chip redline">红线文件</span>}
+                        <span style={{ color: 'var(--keel-emerald)' }}>+{file.added}</span>
+                        <span style={{ color: 'var(--keel-red)' }}>-{file.removed}</span>
+                      </div>
+                      <pre className="keel-diff-pre">
+                        {visibleLines.map((line) => {
+                          const cls =
+                            line.text.startsWith('+') && !line.text.startsWith('+++')
+                              ? 'keel-diff-add'
+                              : line.text.startsWith('-') && !line.text.startsWith('---')
+                                ? 'keel-diff-del'
+                                : line.text.startsWith('@@')
+                                  ? 'keel-diff-hunk'
+                                  : ''
+                          return (
+                            <span key={line.id} className={cls}>
+                              {line.text}
+                            </span>
+                          )
+                        })}
+                      </pre>
+                      {totalLines > DIFF_PREVIEW_LINES && (
+                        <button
+                          type="button"
+                          className="keel-diff-expand-btn keel-pressable-compact"
+                          onClick={() => toggleDiffFileExpand(fileKey)}
+                        >
+                          {isExpanded
+                            ? `收起至前 ${DIFF_PREVIEW_LINES} 行`
+                            : `展开完整变更（共 ${totalLines} 行）`}
+                        </button>
+                      )}
                     </div>
-                    <pre className="keel-diff-pre">
-                      {file.lines.slice(0, 80).map((line) => {
-                        const cls =
-                          line.text.startsWith('+') && !line.text.startsWith('+++')
-                            ? 'keel-diff-add'
-                            : line.text.startsWith('-') && !line.text.startsWith('---')
-                              ? 'keel-diff-del'
-                              : line.text.startsWith('@@')
-                                ? 'keel-diff-hunk'
-                                : ''
-                        return (
-                          <span key={line.id} className={cls}>
-                            {line.text}
-                          </span>
-                        )
-                      })}
-                    </pre>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )
           })}
         </div>
       )}
 
-      {/* 对话与人工决策区（summary 和 dialogue Tab 下均可见，dialogue Tab 展开更多历史） */}
       {effectiveTab !== 'diff' && hasDialogue && (
         <div className="keel-dialogue-box">
           <div className="keel-dialogue-head">
@@ -791,6 +1072,15 @@ export function RightInspector({
                 <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
                   当前操作必须填写理由后才可发送。
                 </div>
+              )}
+              {remainingNeedsCount > 0 && (
+                <Checkbox
+                  checked={autoAdvance}
+                  onChange={(e) => setAutoAdvance(e.target.checked)}
+                  style={{ fontSize: 12, color: 'var(--keel-ink-2)' }}
+                >
+                  拍板后自动跳至下一待处理项（剩余 {remainingNeedsCount} 项）
+                </Checkbox>
               )}
             </div>
           )}

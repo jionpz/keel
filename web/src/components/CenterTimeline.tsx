@@ -1,4 +1,5 @@
 import {
+  BranchesOutlined,
   CheckCircleFilled,
   CloseCircleFilled,
   CompassOutlined,
@@ -245,7 +246,6 @@ export function CenterTimeline({
     }
   }, [])
 
-  // 仅在切换工作项时按当前活跃/失败阶段初始化展开态；5 秒静默轮询绝不覆写用户已收起的卡片。
   useEffect(() => {
     if (initializedScopeRef.current === itemScope) return
     initializedScopeRef.current = itemScope
@@ -267,7 +267,6 @@ export function CenterTimeline({
     setExpandedStages(defaults)
   }, [itemScope, model.timeline, model.steps, model.inspector.latestEventId])
 
-  // 响应外部跳转到指定事件（每条 focusRequest.seq 只消费一次，不打断用户后续切回或轮询）
   useEffect(() => {
     if (!focusRequest) return
     if (focusRequest.seq <= lastHandledFocusSeqRef.current) return
@@ -356,6 +355,9 @@ export function CenterTimeline({
           ? '暂无阶段记录'
           : '暂无动态事件'
 
+  const deliverySteps = model.inspector.prGovernance?.deliverySteps ?? []
+  const supplements = model.specSupplements ?? []
+
   return (
     <main className="keel-col-center">
       <div className="keel-center-header">
@@ -440,6 +442,26 @@ export function CenterTimeline({
         })}
       </section>
 
+      {deliverySteps.length > 0 && (
+        <section className="keel-center-delivery-bar" aria-label="远端 PR 与合并流水线">
+          <span className="keel-center-delivery-tag">
+            <BranchesOutlined /> 远端交付链
+          </span>
+          {deliverySteps.map((st, idx) => (
+            <span key={st.key} className={`keel-center-delivery-node ${st.status}`}>
+              <span className={`keel-delivery-dot ${st.status}`} />
+              <span>{st.label}</span>
+              <span className="keel-center-delivery-state">{STEP_STATUS_LABELS[st.status]}</span>
+              {idx < deliverySteps.length - 1 && (
+                <span className="keel-delivery-arrow" aria-hidden="true">
+                  →
+                </span>
+              )}
+            </span>
+          ))}
+        </section>
+      )}
+
       {model.objectiveMarkdown ? (
         (() => {
           const isLong = isLongObjectiveContent(model.objectiveMarkdown, model.issueBodyMarkdown)
@@ -472,6 +494,25 @@ export function CenterTimeline({
                   <MarkdownContent content={model.issueBodyMarkdown} />
                 </Disclosure>
               ) : null}
+              {supplements.length > 0 && (
+                <Disclosure
+                  className="keel-issue-body-disclosure"
+                  summary={`查看可信补充需求记录（${supplements.length} 条）`}
+                >
+                  <div className="keel-supplement-list">
+                    {supplements.map((sup) => (
+                      <div key={sup.id} className="keel-supplement-item">
+                        <div className="keel-supplement-meta">
+                          <strong>@{sup.authorLogin}</strong>
+                          <span>{sup.sourceLabel}</span>
+                          <Tag style={{ margin: 0, fontSize: 10.5 }}>{sup.phaseLabel}</Tag>
+                        </div>
+                        <div className="keel-supplement-body">{sup.body}</div>
+                      </div>
+                    ))}
+                  </div>
+                </Disclosure>
+              )}
             </section>
           )
         })()

@@ -18,7 +18,7 @@
  *   KEEL_CONSOLE_HOST=0.0.0.0 KEEL_CONSOLE_PASSWORD=… pnpm run console   # 对外监听
  */
 
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { queryRepoQueueStatusWithQuery } from '../control/intake-visibility.js'
 import { reconcileManagedPullRequest } from '../control/managed/check-reconcile.js'
@@ -59,6 +59,7 @@ import {
   projectWorkflowFallbackViewModel,
   projectWorkItems,
 } from './console-projection.js'
+import { EVENT_LABELS } from './console-projection-timeline.js'
 import type {
   TicketDetailInput,
   WorkflowDetailInput,
@@ -74,27 +75,45 @@ const DEFAULT_HOST = '127.0.0.1'
 /** 只用来解析相对 URL；与监听地址无关。 */
 const URL_BASE = 'http://127.0.0.1'
 
-/** 列表与详情共用节点读模型；ticket 与决策进展不必等待 workflow 再次同步。 */
+/** 列表与详情共用节点读模型；ticket、决策、PR 检查与网关状态一次到位。 */
 const WORKFLOW_NODE_SELECT = `
   SELECT n.*, t.status AS ticket_status, t.current_stage,
          t.completion_target AS ticket_completion_target,
          t.attempts AS ticket_attempts, t.max_attempts AS ticket_max_attempts,
-         EXISTS (SELECT 1 FROM managed_check_target ct WHERE ct.task_id = t.id) AS has_bound_pr,
+         (ct.id IS NOT NULL) AS has_bound_pr,
+         ct.pr_number, ct.pr_url, ct.status AS check_status,
+         ao.outbox_status, ao.outbox_action,
          t.last_error AS ticket_error, d.status AS decision_status,
-         d.question AS decision_question,
+         d.question AS decision_question, d.action_category AS decision_category,
          COALESCE(s.run_count, 0)::int AS run_count,
          s.stage AS latest_stage, s.status AS stage_status,
          s.attempt AS stage_attempt, s.error AS stage_error,
          s.started_at AS stage_started_at, s.ended_at AS stage_ended_at,
          p.payload->>'observedAt' AS last_progress_at,
-         GREATEST(n.updated_at, t.updated_at, d.updated_at, le.occurred_at) AS status_updated_at,
+         GREATEST(n.updated_at, t.updated_at, d.updated_at, ct.updated_at,
+                  ao.outbox_updated_at, le.occurred_at) AS status_updated_at,
          le.type AS last_status_event,
-         GREATEST(n.updated_at, t.updated_at, d.updated_at,
-                  s.started_at, s.ended_at, p.occurred_at) AS activity_at
+         GREATEST(n.updated_at, t.updated_at, d.updated_at, ct.updated_at,
+                  ao.outbox_updated_at, s.started_at, s.ended_at, p.occurred_at) AS activity_at
   FROM managed_workflow_node n
   LEFT JOIN managed_ticket_task t ON t.id = n.ticket_task_id
   LEFT JOIN managed_decision_request d
     ON d.id = t.pending_decision_id AND d.revision = t.pending_decision_revision
+  LEFT JOIN LATERAL (
+    SELECT id, pr_number, pr_url, status, updated_at
+    FROM managed_check_target
+    WHERE task_id = t.id
+    ORDER BY updated_at DESC
+    LIMIT 1
+  ) ct ON true
+  LEFT JOIN LATERAL (
+    SELECT o.status AS outbox_status, i.action AS outbox_action, o.updated_at AS outbox_updated_at
+    FROM managed_action_intent i
+    JOIN managed_action_outbox o ON o.action_intent_id = i.id
+    WHERE i.task_id = t.id
+    ORDER BY i.created_at DESC
+    LIMIT 1
+  ) ao ON true
   LEFT JOIN LATERAL (
     SELECT count(*) OVER () AS run_count, id, stage, status, attempt, error, started_at, ended_at
     FROM managed_ticket_stage
@@ -155,6 +174,7 @@ const MANAGED_STAGE_LABELS: Record<string, string> = {
 }
 
 const MANAGED_EVENT_LABELS: Record<string, string> = {
+  ...EVENT_LABELS,
   ManagedTicketAttemptStarted: '启动执行轮次',
   ManagedTicketProgress: '执行进展',
   ManagedTicketStageCompleted: '阶段完成',
@@ -191,7 +211,7 @@ const MANAGED_EVENT_LABELS: Record<string, string> = {
  * 概览统计：近 14 天按天聚合 + 全量累计（managed 口径，只读聚合）。
  *
  *  - 执行轮次 = managed_ticket_stage.started_at 落在当天的阶段执行（SUCCEEDED / REUSED 计成功，FAILED / MUST_STOP 计失败）；
- *  - 完成任务 = managed_ticket_task.updated_at 落在当天且状态为 DONE；
+ *  - 完成任务 = managed_ticket_task.updated_at 落在当天且到达交付终态（DONE / MERGED，或 completion_target = 'pr_ready' 下的 PR_READY）；
  *  - 问题闭环 = managed_workflow 当天完成且挂有 external_issue 的去重数量；
  *  - 成本 = managed_ticket_stage.usage->>'cost_usd' 合法数值之和（unavailable 记 0，不臆造）。
  * 日期边界用数据库会话时区的 00:00，不做二次换算。
@@ -220,7 +240,10 @@ const STATS_DAYS_SQL = `
     WHERE started_at >= d.day AND started_at < d.day + interval '1 day'
   ) r ON true
   LEFT JOIN LATERAL (
-    SELECT count(*) FILTER (WHERE status IN ('DONE', 'MERGED')) AS done,
+    SELECT count(*) FILTER (
+             WHERE status IN ('DONE', 'MERGED')
+                OR (status = 'PR_READY' AND completion_target = 'pr_ready')
+           ) AS done,
            count(*) FILTER (WHERE status IN ('FAILED', 'CANCELLED')) AS failed
     FROM managed_ticket_task
     WHERE updated_at >= d.day AND updated_at < d.day + interval '1 day'
@@ -235,13 +258,56 @@ const STATS_DAYS_SQL = `
 
 const STATS_TOTALS_SQL = `
   SELECT (SELECT count(*) FROM managed_ticket_task)::int AS tasks,
-         (SELECT count(*) FROM managed_ticket_task WHERE status IN ('DONE', 'MERGED'))::int AS tasks_done,
+         (SELECT count(*) FROM managed_ticket_task
+           WHERE status IN ('DONE', 'MERGED')
+              OR (status = 'PR_READY' AND completion_target = 'pr_ready'))::int AS tasks_done,
          (SELECT count(*) FROM managed_ticket_stage)::int AS runs,
          (SELECT COALESCE(
             SUM(CASE WHEN usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$'
                      THEN (usage->>'cost_usd')::numeric ELSE 0 END),
             0
           ) FROM managed_ticket_stage)::text AS cost_usd`
+
+/** 全量任务实时状态漏斗：支撑千级任务驾驶舱一眼掌握在途分布。 */
+const STATS_FUNNEL_SQL = `
+  SELECT count(*) FILTER (WHERE status IN ('PENDING', 'READY', 'PAUSED'))::int AS queued,
+         count(*) FILTER (WHERE status IN ('RUNNING', 'WAITING_GATEWAY'))::int AS running,
+         count(*) FILTER (WHERE status = 'WAITING_HUMAN')::int AS waiting_human,
+         count(*) FILTER (
+           WHERE status IN ('PR_OPENED', 'CHECKING', 'MERGING')
+              OR (status = 'PR_READY' AND completion_target <> 'pr_ready')
+         )::int AS pr_checking,
+         count(*) FILTER (
+           WHERE status IN ('DONE', 'MERGED')
+              OR (status = 'PR_READY' AND completion_target = 'pr_ready')
+         )::int AS completed,
+         count(*) FILTER (WHERE status IN ('FAILED', 'PR_CHECKS_FAILED', 'CANCELLED'))::int AS failed
+  FROM public.managed_ticket_task`
+
+/** 7×24 守护进程心跳快照（超过 30 秒未刷新记为 stale）。 */
+const WORKER_HEALTH_SQL = `
+  SELECT name, status, reason_code, detail, last_seen_at, last_error,
+         started_at, last_success_at, pid,
+         (now() - last_seen_at > interval '30 seconds') AS stale
+  FROM public.worker_health
+  ORDER BY name`
+
+/** 轻量全局水位探针：用于 GET /api/workflows?since=<watermark> O(1) 增量短路。 */
+const WORKFLOWS_WATERMARK_SQL = `
+  SELECT concat_ws(
+    '|',
+    (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_workflow),
+    (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_ticket_task),
+    (SELECT COALESCE(max(seq)::text, '0') FROM public.managed_ticket_event),
+    (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_decision_request),
+    (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_check_target),
+    (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_action_outbox),
+    (SELECT count(*)::text FROM public.repo)
+  ) AS watermark`
+
+function computeFallbackWatermark(workflows: readonly Row[], repos: readonly Row[]): string {
+  return createHash('sha1').update(JSON.stringify({ workflows, repos })).digest('hex').slice(0, 20)
+}
 
 export type Row = Record<string, unknown>
 export type QueryFn = (sql: string, params: readonly unknown[]) => Promise<readonly Row[]>
@@ -1013,13 +1079,24 @@ export function createConsoleHandler(
 
     if (path === '/api/stats') {
       try {
-        const [days, totals] = await Promise.all([
+        const [days, totals, funnelRows, healthRows] = await Promise.all([
           deps.query(STATS_DAYS_SQL, []),
           deps.query(STATS_TOTALS_SQL, []),
+          deps.query(STATS_FUNNEL_SQL, []),
+          deps.query(WORKER_HEALTH_SQL, []),
         ])
         sendJson(res, 200, {
           days,
           totals: totals[0] ?? { tasks: 0, tasks_done: 0, runs: 0, cost_usd: '0' },
+          funnel: funnelRows[0] ?? {
+            queued: 0,
+            running: 0,
+            waiting_human: 0,
+            pr_checking: 0,
+            completed: 0,
+            failed: 0,
+          },
+          service_health: healthRows,
           generated_at: new Date().toISOString(),
         })
       } catch (e) {
@@ -1034,7 +1111,25 @@ export function createConsoleHandler(
 
     if (path === '/api/workflows') {
       try {
-        const [rows, repos] = await Promise.all([
+        const since = url.searchParams.get('since')?.trim() || null
+        let precomputedWatermark: string | null = null
+        if (since !== null) {
+          const wmProbe = await deps.query(WORKFLOWS_WATERMARK_SQL, [])
+          const wmValue = wmProbe[0]?.watermark
+          if (typeof wmValue === 'string' && wmValue !== '') {
+            precomputedWatermark = wmValue
+            if (wmValue === since) {
+              sendJson(res, 200, {
+                projection: 'jstack-managed-v1',
+                unchanged: true,
+                watermark: wmValue,
+              })
+              return
+            }
+          }
+        }
+
+        const [rows, repos, wmRows] = await Promise.all([
           deps.query(
             `SELECT w.id, w.repo_id, r.remote_url AS repo, r.provider AS repo_provider,
                     w.status, w.current_graph_version,
@@ -1075,9 +1170,28 @@ export function createConsoleHandler(
              ORDER BY remote_url, id`,
             [],
           ),
+          precomputedWatermark === null
+            ? deps.query(WORKFLOWS_WATERMARK_SQL, [])
+            : Promise.resolve([]),
         ])
+        const dbWatermark =
+          precomputedWatermark ??
+          (typeof wmRows[0]?.watermark === 'string' ? wmRows[0].watermark : null)
+        const watermark =
+          dbWatermark !== null && dbWatermark !== ''
+            ? dbWatermark
+            : computeFallbackWatermark(rows, repos)
+        if (since !== null && watermark === since) {
+          sendJson(res, 200, {
+            projection: 'jstack-managed-v1',
+            unchanged: true,
+            watermark,
+          })
+          return
+        }
         sendJson(res, 200, {
           projection: 'jstack-managed-v1',
+          watermark,
           workflows: rows,
           repos,
           work_items: projectWorkItems(rows as unknown as readonly WorkflowRecord[]),
@@ -1573,7 +1687,10 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
             t.pending_decision_id, t.pending_decision_revision,
             t.last_error, t.handoff, t.created_at, t.updated_at,
             r.remote_url AS repo, r.provider AS repo_provider, r.default_branch,
-            r.default_scope_paths AS repo_default_scope_paths
+            r.default_scope_paths AS repo_default_scope_paths,
+            r.merge_method, r.delete_branch_on_merge, r.protected_paths,
+            r.max_auto_merge_files, r.elevated_review, r.elevated_paths,
+            r.elevated_review_profile, r.elevated_review_passes
      FROM managed_ticket_task t
      JOIN repo r ON r.id = t.repo_id
      WHERE t.id = $1`,
@@ -1582,89 +1699,119 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
   const ticket = tickets[0]
   if (ticket === undefined) return undefined
 
-  const [nodes, stages, events, decisions, proposals, resolutions, actions, checkTargets] =
-    await Promise.all([
-      query(
-        `SELECT n.*, w.id AS workflow_id, w.status AS workflow_status, w.request AS workflow_request,
-                w.scope_paths AS workflow_scope_paths,
-                w.current_graph_version, w.completion_target AS workflow_completion_target,
-                w.external_issue AS workflow_external_issue, w.baseline_commit AS workflow_baseline_commit
-         FROM managed_workflow_node n
-         JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
-         WHERE n.ticket_task_id = $1`,
-        [id],
-      ),
-      query(
-        `SELECT id, task_id, stage, attempt, status, package_digest, baseline_commit,
-                input_commit, output_commit, input_digest, output_digest, evidence_digest,
-                result, evidence, usage, error, reused_from_evidence_id, gate_digest,
-                started_at, ended_at
-         FROM managed_ticket_stage
-         WHERE task_id = $1
-         ORDER BY started_at ASC, attempt ASC`,
-        [id],
-      ),
-      query(
-        `SELECT seq, task_id, type, payload, occurred_at
-         FROM managed_ticket_event
-         WHERE task_id = $1
-         ORDER BY seq ASC`,
-        [id],
-      ),
-      query(
-        `SELECT id, revision, decision_key, kind, question, options, suggested_option_id,
-                constraints, missing_information, impact, action_category, status,
-                expires_at, created_at, updated_at
-         FROM managed_decision_request
-         WHERE managed_ticket_task_id = $1
-         ORDER BY created_at ASC, revision ASC`,
-        [id],
-      ),
-      query(
-        `SELECT p.id, p.request_id, p.request_revision, p.payload, p.created_at
-         FROM managed_tianwen_proposal p
-         JOIN managed_decision_request d ON d.id = p.request_id AND d.revision = p.request_revision
-         WHERE d.managed_ticket_task_id = $1
-         ORDER BY p.created_at ASC`,
-        [id],
-      ),
-      query(
-        `SELECT r.id, r.request_id, r.request_revision, r.disposition, r.answer_option_id,
-                r.answer, r.rationale, r.evidence_grade, r.actor, r.resolved_at
-         FROM managed_decision_resolution r
-         JOIN managed_decision_request d ON d.id = r.request_id AND d.revision = r.request_revision
-         WHERE d.managed_ticket_task_id = $1
-         ORDER BY r.resolved_at ASC`,
-        [id],
-      ),
-      query(
-        `SELECT i.id AS intent_id, i.action, i.remote_url AS target_remote_url,
-                i.base_branch, i.head_branch, i.head_sha, i.pr_title, i.created_at AS intent_created_at,
-                o.id AS outbox_id, o.status AS outbox_status, o.remote_kind, o.remote_id,
-                o.remote_url AS pr_url, o.result AS outbox_result, o.last_error AS outbox_error,
-                o.updated_at AS outbox_updated_at
-         FROM managed_action_intent i
-         LEFT JOIN managed_action_outbox o ON o.action_intent_id = i.id
-         WHERE i.task_id = $1
-         ORDER BY i.created_at DESC`,
-        [id],
-      ),
-      query(
-        `SELECT id, pr_number, pr_url, base_branch, head_branch, head_sha,
-                required_checks, status, failure_kind, reobserve_deadline_at,
-                attempts, last_observed_at, last_error, created_at, updated_at
-         FROM managed_check_target
-         WHERE task_id = $1
-         ORDER BY updated_at DESC`,
-        [id],
-      ),
-    ])
+  const [
+    nodes,
+    stages,
+    events,
+    decisions,
+    proposals,
+    resolutions,
+    actions,
+    checkTargets,
+    checkObservations,
+    prReviewRevisions,
+  ] = await Promise.all([
+    query(
+      `SELECT n.*, w.id AS workflow_id, w.status AS workflow_status, w.request AS workflow_request,
+              w.scope_paths AS workflow_scope_paths,
+              w.current_graph_version, w.completion_target AS workflow_completion_target,
+              w.external_issue AS workflow_external_issue, w.baseline_commit AS workflow_baseline_commit
+       FROM managed_workflow_node n
+       JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE n.ticket_task_id = $1`,
+      [id],
+    ),
+    query(
+      `SELECT id, task_id, stage, attempt, status, package_digest, baseline_commit,
+              input_commit, output_commit, input_digest, output_digest, evidence_digest,
+              result, evidence, usage, error, reused_from_evidence_id, gate_digest,
+              started_at, ended_at
+       FROM managed_ticket_stage
+       WHERE task_id = $1
+       ORDER BY started_at ASC, attempt ASC`,
+      [id],
+    ),
+    query(
+      `SELECT seq, task_id, type, payload, occurred_at
+       FROM managed_ticket_event
+       WHERE task_id = $1
+       ORDER BY seq ASC`,
+      [id],
+    ),
+    query(
+      `SELECT id, revision, decision_key, kind, question, options, suggested_option_id,
+              constraints, missing_information, impact, action_category, status,
+              expires_at, created_at, updated_at
+       FROM managed_decision_request
+       WHERE managed_ticket_task_id = $1
+       ORDER BY created_at ASC, revision ASC`,
+      [id],
+    ),
+    query(
+      `SELECT p.id, p.request_id, p.request_revision, p.payload, p.created_at
+       FROM managed_tianwen_proposal p
+       JOIN managed_decision_request d ON d.id = p.request_id AND d.revision = p.request_revision
+       WHERE d.managed_ticket_task_id = $1
+       ORDER BY p.created_at ASC`,
+      [id],
+    ),
+    query(
+      `SELECT r.id, r.request_id, r.request_revision, r.disposition, r.answer_option_id,
+              r.answer, r.rationale, r.evidence_grade, r.actor, r.resolved_at
+       FROM managed_decision_resolution r
+       JOIN managed_decision_request d ON d.id = r.request_id AND d.revision = r.request_revision
+       WHERE d.managed_ticket_task_id = $1
+       ORDER BY r.resolved_at ASC`,
+      [id],
+    ),
+    query(
+      `SELECT i.id AS intent_id, i.action, i.remote_url AS target_remote_url,
+              i.base_branch, i.head_branch, i.head_sha, i.pr_title,
+              i.pr_number, i.merge_method, i.delete_branch,
+              i.created_at AS intent_created_at,
+              o.id AS outbox_id, o.status AS outbox_status, o.remote_kind, o.remote_id,
+              o.remote_url AS pr_url, o.result AS outbox_result, o.last_error AS outbox_error,
+              o.updated_at AS outbox_updated_at
+       FROM managed_action_intent i
+       LEFT JOIN managed_action_outbox o ON o.action_intent_id = i.id
+       WHERE i.task_id = $1
+       ORDER BY i.created_at DESC`,
+      [id],
+    ),
+    query(
+      `SELECT id, pr_number, pr_url, base_branch, head_branch, head_sha,
+              required_checks, status, failure_kind, reobserve_deadline_at,
+              attempts, last_observed_at, last_error, created_at, updated_at
+       FROM managed_check_target
+       WHERE task_id = $1
+       ORDER BY updated_at DESC`,
+      [id],
+    ),
+    query(
+      `SELECT o.id, o.target_id, o.attempt, o.pr_number, o.head_sha,
+              o.check_name, o.source, o.conclusion, o.details_url, o.observed_at
+       FROM public.managed_check_observation o
+       JOIN public.managed_check_target ct ON ct.id = o.target_id
+       WHERE ct.task_id = $1
+       ORDER BY o.attempt DESC, o.check_name ASC`,
+      [id],
+    ),
+    query(
+      `SELECT id, pr_number, comment_id, head_sha, reviewer, sanitized_body,
+              revision_round, outcome, pushed_sha, created_at, updated_at
+       FROM public.managed_pr_review_revision
+       WHERE task_id = $1
+       ORDER BY revision_round ASC, id ASC`,
+      [id],
+    ),
+  ])
 
   const node = nodes[0] ?? null
   let siblings: readonly Row[] = []
   let evidence: readonly Row[] = []
+  let specSupplements: readonly Row[] = []
   if (node !== null && node.workflow_id !== undefined) {
-    const [siblingRows, evidenceRows] = await Promise.all([
+    const [siblingRows, evidenceRows, supplementRows] = await Promise.all([
       query(
         `SELECT to_jsonb(nodes) AS node FROM (${WORKFLOW_NODE_SELECT}
          WHERE n.workflow_id = $1 AND n.graph_version = $2
@@ -1678,9 +1825,19 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
          ORDER BY created_at DESC`,
         [node.id],
       ),
+      query(
+        `SELECT id, issue_number, comment_id, source_kind, revision,
+                author_login, author_association, body, phase_applied,
+                comment_created_at, applied_at
+         FROM public.managed_spec_supplement
+         WHERE workflow_id = $1
+         ORDER BY applied_at ASC, id ASC`,
+        [node.workflow_id],
+      ),
     ])
     siblings = siblingRows.map((row) => row.node as Row)
     evidence = evidenceRows
+    specSupplements = supplementRows
   }
 
   return {
@@ -1694,6 +1851,9 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
     resolutions,
     actions,
     checkTargets,
+    checkObservations,
+    prReviewRevisions,
+    specSupplements,
     evidence,
   }
 }

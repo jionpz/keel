@@ -54,10 +54,16 @@ export interface WorkflowNodeSummary {
   readonly ticket_attempts?: number | null
   readonly ticket_max_attempts?: number | null
   readonly has_bound_pr?: boolean | null
+  readonly pr_number?: number | null
+  readonly pr_url?: string | null
+  readonly check_status?: string | null
+  readonly outbox_status?: string | null
+  readonly outbox_action?: string | null
   readonly current_stage?: string | null
   readonly ticket_error?: string | null
   readonly decision_status?: string | null
   readonly decision_question?: string | null
+  readonly decision_category?: string | null
   readonly run_count?: number | null
   readonly latest_stage?: string | null
   readonly stage_status?: string | null
@@ -129,6 +135,14 @@ export interface WorkItem {
   readonly current_stage?: string | null
   readonly decision_status?: string | null
   readonly decision_question?: string | null
+  readonly decision_category?: string | null
+  readonly is_redline?: boolean
+  readonly pr_number?: number | null
+  readonly pr_url?: string | null
+  readonly check_status?: string | null
+  readonly outbox_status?: string | null
+  readonly outbox_action?: string | null
+  readonly liveness_tone?: LivenessTone
   readonly ticket_error?: string | null
   readonly work_branch?: string | null
   readonly control_mode?: string | null
@@ -220,6 +234,9 @@ export interface TicketActionRecord {
   readonly head_branch: string
   readonly head_sha: string
   readonly pr_title: string
+  readonly pr_number?: number | null
+  readonly merge_method?: string | null
+  readonly delete_branch?: boolean | null
   readonly intent_created_at: string
   readonly outbox_id: string | null
   readonly outbox_status: string | null
@@ -245,6 +262,47 @@ export interface CheckTargetRecord {
   readonly last_error: string | null
   readonly created_at: string
   readonly updated_at: string
+}
+
+export interface CheckObservationRecord {
+  readonly id: string
+  readonly target_id: string
+  readonly attempt: number
+  readonly pr_number: number
+  readonly head_sha: string
+  readonly check_name: string
+  readonly source: 'check_run' | 'commit_status' | 'none' | string
+  readonly conclusion: string
+  readonly details_url?: string | null
+  readonly observed_at: string
+}
+
+export interface PrReviewRevisionRecord {
+  readonly id: number | string
+  readonly pr_number: number
+  readonly comment_id: number | string
+  readonly head_sha: string
+  readonly reviewer: string
+  readonly sanitized_body: string
+  readonly revision_round: number
+  readonly outcome: 'revising' | 'pushed' | 'limit_reached' | string
+  readonly pushed_sha?: string | null
+  readonly created_at: string
+  readonly updated_at: string
+}
+
+export interface SpecSupplementRecord {
+  readonly id: string
+  readonly issue_number: number
+  readonly comment_id?: number | string | null
+  readonly source_kind?: 'comment' | 'issue_body_edit' | string
+  readonly revision?: number | null
+  readonly author_login: string
+  readonly author_association?: string | null
+  readonly body: string
+  readonly phase_applied: 'intake' | 'pre_pr' | 'post_pr_rework' | string
+  readonly comment_created_at?: string | null
+  readonly applied_at: string
 }
 
 export interface TicketDetailInput {
@@ -274,6 +332,14 @@ export interface TicketDetailInput {
     readonly repo_provider: string
     readonly default_branch?: string | null
     readonly repo_default_scope_paths?: readonly string[] | null
+    readonly merge_method?: 'squash' | 'merge' | 'rebase' | string | null
+    readonly delete_branch_on_merge?: boolean | null
+    readonly protected_paths?: readonly string[] | null
+    readonly max_auto_merge_files?: number | null
+    readonly elevated_review?: 'off' | 'on' | string | null
+    readonly elevated_paths?: readonly string[] | null
+    readonly elevated_review_profile?: string | null
+    readonly elevated_review_passes?: number | null
   }
   readonly node: WorkflowNodeSummary | null
   readonly siblings: readonly WorkflowNodeSummary[]
@@ -284,6 +350,9 @@ export interface TicketDetailInput {
   readonly resolutions: readonly DecisionResolutionRecord[]
   readonly actions: readonly TicketActionRecord[]
   readonly checkTargets: readonly CheckTargetRecord[]
+  readonly checkObservations?: readonly CheckObservationRecord[]
+  readonly prReviewRevisions?: readonly PrReviewRevisionRecord[]
+  readonly specSupplements?: readonly SpecSupplementRecord[]
   readonly evidence: readonly Record<string, unknown>[]
 }
 
@@ -447,10 +516,71 @@ export interface ScopeDecisionGuidance {
   readonly commands: readonly string[]
 }
 
+export interface RedlineEvidenceModel {
+  readonly tier: 'redline' | 'elevated_review' | 'commit_policy' | 'review_limit'
+  readonly label: string
+  readonly reasons: readonly string[]
+  readonly matchedFiles: readonly string[]
+  readonly fileCount: number | null
+  readonly prNumber: number | null
+  readonly headSha: string | null
+}
+
+export interface PrCheckRunItem {
+  readonly name: string
+  readonly required: boolean
+  readonly status: 'passed' | 'failed' | 'pending'
+  readonly conclusionLabel: string
+  readonly sourceLabel: string
+  readonly detailsUrl: string | null
+  readonly observedAt: string | null
+}
+
+export interface PrGovernanceModel {
+  readonly prNumber: number | null
+  readonly prUrl: string | null
+  readonly headBranch: string | null
+  readonly baseBranch: string | null
+  readonly headSha: string | null
+  readonly mergeMethodLabel: string | null
+  readonly deleteBranchOnMerge: boolean | null
+  readonly checkStatus: 'PENDING' | 'CHECKING' | 'READY' | 'FAILED' | 'NONE'
+  readonly checkSummaryLabel: string
+  readonly failureKindLabel: string | null
+  readonly checks: readonly PrCheckRunItem[]
+  readonly outboxActionLabel: string | null
+  readonly outboxStatus: string | null
+  readonly outboxStatusLabel: string | null
+  readonly outboxAlert: string | null
+  readonly mergeSyncLabel: string | null
+  readonly elevatedReview: {
+    readonly profile: string | null
+    readonly completedPasses: number
+    readonly requiredPasses: number
+  } | null
+  readonly externalRevisions: readonly {
+    readonly round: number
+    readonly reviewer: string
+    readonly outcomeLabel: string
+    readonly summary: string
+  }[]
+  readonly deliverySteps: readonly StepperNode[]
+}
+
+export interface SpecSupplementItem {
+  readonly id: string
+  readonly authorLogin: string
+  readonly sourceLabel: string
+  readonly phaseLabel: string
+  readonly body: string
+  readonly appliedAt: string
+}
+
 export interface ActiveDecisionGate {
   readonly kind: 'managed_decision' | 'managed_pr_decision' | 'managed_override'
   readonly requestId?: string
   readonly revision?: number
+  readonly actionCategory?: string | null
   readonly headSha?: string | null
   readonly prNumber?: number | null
   readonly question?: string
@@ -459,6 +589,7 @@ export interface ActiveDecisionGate {
   readonly tianwenNote?: string | null
   readonly tianwenDetail?: string | null
   readonly scopeGuidance?: ScopeDecisionGuidance | null
+  readonly redlineEvidence?: RedlineEvidenceModel | null
   readonly cliCommands: readonly string[]
 }
 
@@ -500,7 +631,10 @@ export interface InspectorModel {
   readonly latestToolEvent: string | null
   readonly latestEventId: string | null
   readonly workBranch: string | null
+  readonly worktreePath?: string | null
   readonly costSummary: string | null
+  readonly prGovernance?: PrGovernanceModel | null
+  readonly redlineEvidence?: RedlineEvidenceModel | null
   readonly dialogueTitle: string
   readonly dialogueHint: string
   readonly dialogueMessages: readonly DialogueMessage[]
@@ -528,6 +662,7 @@ export interface WorkspaceDetailModel {
   readonly objectiveText: string
   readonly objectiveMarkdown?: string | null
   readonly issueBodyMarkdown?: string | null
+  readonly specSupplements?: readonly SpecSupplementItem[]
   readonly sourceUrl?: string | null
   readonly timeline: readonly TimelineEntry[]
   readonly chatMessages: readonly TeamChatMessage[]
