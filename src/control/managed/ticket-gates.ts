@@ -80,6 +80,7 @@ export interface ManagedTicketWorker extends ManagedTicketStageWorker {
    */
   readonly maxRunMs?: number
   readonly decide?: ManagedTicketDecisionRunner
+  readonly allowedProfiles?: readonly string[]
   readonly plan?: ManagedWorkflowPlanRunner
   readonly ciReworkLimit?: number
   readonly pullRequests?: PullRequestStateGateway
@@ -1054,6 +1055,7 @@ export async function resumeAfterDecision(
   }
   const decided = await runTicketTianwen(worker.decide, request.id, request.revision, {
     leaseSeconds: managedExecutionLeaseSeconds(worker.maxRunMs),
+    ...(worker.allowedProfiles === undefined ? {} : { allowedProfiles: worker.allowedProfiles }),
   })
   if (!decided.ok) {
     if (decided.error.kind === 'CONFLICT' && decided.error.detail.includes('已由其他执行者认领')) {
