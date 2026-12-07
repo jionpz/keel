@@ -13,11 +13,28 @@ export interface IssueCommentPage {
   readonly truncated: boolean
 }
 
+export type IssueStateReason = 'completed' | 'not_planned' | 'reopened' | 'duplicate' | null
+
+export interface IssueLinkedPullRequestRef {
+  readonly number: number
+  readonly url?: string
+  readonly state?: 'open' | 'closed'
+  readonly merged?: boolean
+  readonly mergeCommitSha?: string | null
+  readonly headSha?: string | null
+  readonly baseBranch?: string
+  readonly headBranch?: string
+}
+
 export interface IssueBodySnapshot {
   readonly number: number
   readonly title: string
   readonly body: string
   readonly state: 'open' | 'closed'
+  readonly stateReason?: IssueStateReason
+  readonly labels?: readonly string[]
+  readonly closedAt?: string | null
+  readonly linkedPullRequests?: readonly IssueLinkedPullRequestRef[]
   readonly author?: string
   readonly authorAssociation?: string
   readonly updatedAt?: string
@@ -36,6 +53,10 @@ export interface IssueGateway {
     remoteUrl: string,
     marker: string,
   ): Promise<Result<IssueBodySnapshot | null>>
+  listLinkedPullRequests?(
+    remoteUrl: string,
+    number: number,
+  ): Promise<Result<readonly IssueLinkedPullRequestRef[]>>
   createIssueComment(remoteUrl: string, number: number, body: string): Promise<Result<IssueComment>>
   updateIssueComment?(
     remoteUrl: string,

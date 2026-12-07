@@ -98,7 +98,7 @@ async function controlTicket(
     await c.query(
       `UPDATE managed_ticket_task
        SET status=$2,control_generation=$3,lease_token=NULL,lease_until=NULL,
-           handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
+           handoff=(COALESCE(handoff,'{}'::jsonb) - 'infra_backoff') #- '{supervision,active_systemic_fault}',
            pending_decision_id=NULL,pending_decision_revision=NULL,
            last_error=$4,updated_at=$1
        WHERE id=$5`,
@@ -310,12 +310,12 @@ export async function resumeManagedTicket(
       grantReworkHeadroom
         ? `UPDATE managed_ticket_task
            SET status='READY',rework_count=LEAST(rework_count, 2),
-               handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
+               handoff=(COALESCE(handoff,'{}'::jsonb) - 'infra_backoff') #- '{supervision,active_systemic_fault}',
                control_generation=$2,lease_token=NULL,lease_until=NULL,
                last_error=NULL,updated_at=$1
            WHERE id=$3`
         : `UPDATE managed_ticket_task
-           SET status='READY',handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
+           SET status='READY',handoff=(COALESCE(handoff,'{}'::jsonb) - 'infra_backoff') #- '{supervision,active_systemic_fault}',
                control_generation=$2,lease_token=NULL,lease_until=NULL,
                last_error=NULL,updated_at=$1
            WHERE id=$3`,

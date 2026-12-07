@@ -219,11 +219,11 @@ export async function enqueueActionIntent(
     const completionTarget = taskRow?.completion_target ?? 'pr_ready'
     await c.query(
       `UPDATE managed_ticket_task SET status='WAITING_GATEWAY',
-         handoff=(COALESCE(handoff,'{}'::jsonb)
+         handoff=((COALESCE(handoff,'{}'::jsonb)
            - 'infra_backoff' - 'rework_envelope' - 'ci_rework' - 'pr_rework'
            - 'merge_sync_conflict' - 'check_gate' - 'merge_intent' - 'merge_gate'
            - 'redline_downgrade' - 'elevated_review_downgrade'
-           - 'commit_policy_downgrade' - 'pr_review_limit_downgrade') || $2::jsonb,
+           - 'commit_policy_downgrade' - 'pr_review_limit_downgrade') #- '{supervision,active_systemic_fault}') || $2::jsonb,
          lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=$3
        WHERE id=$1`,
       [

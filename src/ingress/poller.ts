@@ -141,15 +141,16 @@ export interface PollRoundResult {
   readonly stopped: boolean
 }
 
-export type DrivePriority = 'work' | 'wait'
+export type DrivePriority = 'urgent' | 'work' | 'wait'
 
 export function orderDrivesForRound(
   drives: readonly DriveRequest[],
   lastScheduledRound: ReadonlyMap<string, number>,
 ): DriveRequest[] {
+  const rank = (p: DrivePriority | undefined): number => (p === 'urgent' ? 0 : p === 'wait' ? 2 : 1)
   return [...drives].sort((a, b) => {
-    const pa = (a.priority ?? 'work') === 'work' ? 0 : 1
-    const pb = (b.priority ?? 'work') === 'work' ? 0 : 1
+    const pa = rank(a.priority)
+    const pb = rank(b.priority)
     if (pa !== pb) return pa - pb
     const ra = lastScheduledRound.get(a.externalRef) ?? 0
     const rb = lastScheduledRound.get(b.externalRef) ?? 0
@@ -334,9 +335,10 @@ export async function scanOnce(
         continue
       }
 
+      const isSystemicFixIssue = (issue.labels ?? []).includes('keel-systemic-fix')
       const driveReq: DriveRequest = {
         externalRef,
-        priority: 'work',
+        priority: isSystemicFixIssue ? 'urgent' : 'work',
         input: {
           issueUrl: issueUrlFor(parsed.value, issue.number),
           repoId: repo.id,
@@ -435,7 +437,7 @@ export async function pollOnce(
   }
   let stopped = scan.stopped
 
-  for (const req of scan.drives) {
+  for (const req of orderDrivesForRound(scan.drives, new Map())) {
     if (shouldStop()) {
       stopped = true
       break
