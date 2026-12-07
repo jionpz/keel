@@ -57,7 +57,7 @@ interface ProjectSidebarProps {
 type SidebarFilter = 'all' | 'recent' | 'needs' | 'active' | 'pr' | 'bad'
 
 const VIRTUAL_GROUP_THRESHOLD = 60
-const VIRTUAL_ROW_ESTIMATE_PX = 44
+const VIRTUAL_ROW_ESTIMATE_PX = 46
 const VIRTUAL_VIEWPORT_FALLBACK_PX = 680
 const VIRTUAL_OVERSCAN = 10
 
@@ -87,14 +87,14 @@ function renderItemInlineBadges(item: WorkItem) {
 
   if (!isRedline && !uncertain && !isStuck && prNum == null) return null
 
-  const prColor =
+  const prDotColor =
     checkSt === 'READY'
-      ? 'success'
+      ? 'var(--keel-emerald)'
       : checkSt === 'FAILED'
-        ? 'error'
+        ? 'var(--keel-red)'
         : checkSt === 'CHECKING' || checkSt === 'PENDING'
-          ? 'processing'
-          : 'blue'
+          ? 'var(--keel-amber)'
+          : 'var(--keel-ink-3)'
 
   return (
     <span className="keel-inline-badges">
@@ -114,9 +114,19 @@ function renderItemInlineBadges(item: WorkItem) {
         </Tag>
       )}
       {prNum != null && (
-        <Tag color={prColor} className="keel-compact-tag tabular" title={`PR #${prNum}`}>
-          #{prNum}
-        </Tag>
+        <span className="keel-mono-chip" title={`PR #${prNum}`}>
+          <span
+            style={{
+              width: 5,
+              height: 5,
+              borderRadius: '50%',
+              background: prDotColor,
+              flexShrink: 0,
+            }}
+            aria-hidden="true"
+          />
+          <span>#{prNum}</span>
+        </span>
       )}
     </span>
   )
@@ -371,7 +381,7 @@ export function ProjectSidebar({
     <aside className="keel-col-left" aria-label="项目侧栏">
       <div className="keel-proj-head">
         <h2 className="keel-proj-title" title={project?.repo}>
-          项目 · {projTitle}
+          {projTitle}
         </h2>
         {browserUrl ? (
           <Button
@@ -382,7 +392,7 @@ export function ProjectSidebar({
             icon={project?.provider === 'gitlab' ? <GitlabOutlined /> : <GithubOutlined />}
             style={{ fontSize: 11, flexShrink: 0 }}
           >
-            {project?.provider === 'gitlab' ? 'GitLab 仓库' : 'GitHub 仓库'}
+            {project?.provider === 'gitlab' ? 'GitLab' : 'GitHub'}
             <ExportOutlined style={{ fontSize: 9, marginLeft: 3 }} />
           </Button>
         ) : null}
@@ -394,14 +404,14 @@ export function ProjectSidebar({
             <section className="keel-side-section">
               <div className="keel-side-label">关联 PR</div>
               {prs.map((pr) => {
-                const tagColor =
+                const pillCls =
                   pr.tone === 'ready'
-                    ? 'success'
+                    ? 'done'
                     : pr.tone === 'failed'
-                      ? 'error'
+                      ? 'failed'
                       : pr.tone === 'checking'
-                        ? 'processing'
-                        : 'default'
+                        ? 'waiting'
+                        : ''
                 const inner = (
                   <>
                     <span
@@ -409,8 +419,9 @@ export function ProjectSidebar({
                     >
                       <BranchesOutlined style={{ color: 'var(--keel-ink-3)' }} />
                       <span
+                        className="mono"
                         style={{
-                          fontWeight: 600,
+                          fontWeight: 650,
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
@@ -419,9 +430,9 @@ export function ProjectSidebar({
                         {pr.title}
                       </span>
                     </span>
-                    <Tag color={tagColor} className="keel-compact-tag">
+                    <span className={`keel-signal-pill ${pillCls}`} style={{ fontSize: 10.5 }}>
                       {pr.statusText}
-                    </Tag>
+                    </span>
                   </>
                 )
                 return pr.url ? (
@@ -445,7 +456,7 @@ export function ProjectSidebar({
 
           {relations.length > 0 && (
             <section className="keel-side-section">
-              <div className="keel-side-label">关系</div>
+              <div className="keel-side-label">依赖与关联</div>
               <div className="keel-relation-wrap">
                 {relations.map((rel) => (
                   <Button
@@ -548,7 +559,7 @@ export function ProjectSidebar({
 
       <section className="keel-side-section">
         <div className="keel-side-label">
-          <span>任务列表</span>
+          <span>任务目录</span>
           <span className="tabular">
             {groups.length === items.length
               ? `${groups.length} 个任务`
@@ -592,7 +603,7 @@ export function ProjectSidebar({
                 >
                   <span>{opt.label}</span>
                   {opt.count != null && opt.count > 0 ? (
-                    <span className="tabular" style={{ opacity: 0.8 }}>
+                    <span className="tabular" style={{ opacity: 0.85 }}>
                       {opt.count}
                     </span>
                   ) : null}
@@ -663,13 +674,17 @@ export function ProjectSidebar({
                   completionTarget: parentTarget.completion_target ?? null,
                 })
                 const progressText = `${group.completedSubCount}/${group.totalSubCount}`
+                const progressPct =
+                  group.totalSubCount > 0
+                    ? Math.round((group.completedSubCount / group.totalSubCount) * 100)
+                    : 0
 
                 return (
                   <div className="keel-issue-group keel-issue-tree" key={group.key}>
                     <div className={`keel-issue-row${parentActive ? ' active' : ''}`}>
                       <button
                         type="button"
-                        className={`keel-issue-item keel-issue-primary${parentActive ? ' active' : ''}`}
+                        className={`keel-issue-item keel-issue-primary${parentActive ? ' active' : ''}${anySubRedline ? ' is-redline' : ''}`}
                         onClick={() => onSelectItem(parentTarget)}
                         title={`${group.shortRef} ${group.title}（${progressText} · ${parentStatusText}）`}
                       >
@@ -680,7 +695,15 @@ export function ProjectSidebar({
                             {group.title}
                           </span>
                           <span className="keel-tree-meta">
-                            <Tag className="keel-compact-tag tabular">{progressText}</Tag>
+                            <span className="keel-progress-well">
+                              <span className="keel-progress-track" aria-hidden="true">
+                                <span
+                                  className="keel-progress-fill"
+                                  style={{ width: `${progressPct}%` }}
+                                />
+                              </span>
+                              <span>{progressText}</span>
+                            </span>
                             {anySubRedline ? (
                               <Tag color="error" className="keel-compact-tag">
                                 红线
@@ -723,23 +746,24 @@ export function ProjectSidebar({
                           })
                           const subRef = subTicketBadge(item)
                           const cleanTitle = stripLeadingRef(item.title, subRef)
+                          const isRedline = recordIsRedline(item)
                           return (
                             <button
                               type="button"
                               key={item.id}
-                              className={`keel-tree-node${active ? ' active' : ''}`}
+                              className={`keel-tree-node${active ? ' active' : ''}${isRedline ? ' is-redline' : ''}`}
                               onClick={() => onSelectItem(item)}
                               title={`${item.shortRef} ${item.title}（${childStatus}）`}
                             >
                               <span className={`keel-status-dot ${childTone}`} aria-hidden="true" />
                               <span className="keel-issue-body">
                                 <span className="keel-issue-text">
-                                  <Tag
-                                    className="keel-compact-tag mono"
-                                    style={{ marginRight: 4, verticalAlign: '1px' }}
+                                  <span
+                                    className="keel-mono-chip"
+                                    style={{ marginRight: 5, verticalAlign: '1px' }}
                                   >
                                     {subRef}
-                                  </Tag>
+                                  </span>
                                   {cleanTitle}
                                 </span>
                                 <span className="keel-issue-meta">
@@ -789,15 +813,12 @@ export function ProjectSidebar({
                                           />
                                           <span className="keel-issue-body">
                                             <span className="keel-issue-text">
-                                              <Tag
-                                                className="keel-compact-tag"
-                                                color={
-                                                  item.item_type === 'ticket' ? 'cyan' : 'default'
-                                                }
-                                                style={{ marginRight: 4 }}
+                                              <span
+                                                className="keel-meta-pill"
+                                                style={{ marginRight: 5 }}
                                               >
                                                 {itemTypeLabel(item)}
-                                              </Tag>
+                                              </span>
                                               {item.title}
                                             </span>
                                             <span className="keel-issue-meta">
@@ -831,12 +852,13 @@ export function ProjectSidebar({
                 completionTarget: displayItem.completion_target ?? null,
               })
               const historyItems = group.children.filter((item) => item.id !== displayItem.id)
+              const isRedline = recordIsRedline(displayItem)
               return (
                 <div className="keel-issue-group" key={group.key}>
                   <div className={`keel-issue-row${groupActive ? ' active' : ''}`}>
                     <button
                       type="button"
-                      className={`keel-issue-item keel-issue-primary${groupActive ? ' active' : ''}`}
+                      className={`keel-issue-item keel-issue-primary${groupActive ? ' active' : ''}${isRedline ? ' is-redline' : ''}`}
                       onClick={() => onSelectItem(displayItem)}
                       title={`${group.shortRef} ${group.title}（${primaryStatus}）`}
                     >
@@ -893,13 +915,9 @@ export function ProjectSidebar({
                               <span className={`keel-status-dot ${childTone}`} aria-hidden="true" />
                               <span className="keel-issue-body">
                                 <span className="keel-issue-text">
-                                  <Tag
-                                    className="keel-compact-tag"
-                                    color={item.item_type === 'ticket' ? 'cyan' : 'default'}
-                                    style={{ marginRight: 4 }}
-                                  >
+                                  <span className="keel-meta-pill" style={{ marginRight: 5 }}>
                                     {itemTypeLabel(item)}
-                                  </Tag>
+                                  </span>
                                   {item.title}
                                 </span>
                                 <span className="keel-issue-meta">

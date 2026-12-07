@@ -1,29 +1,17 @@
 import {
   BranchesOutlined,
-  CheckCircleFilled,
-  CloseCircleFilled,
+  CheckOutlined,
+  CloseOutlined,
   CompassOutlined,
   ExportOutlined,
-  PauseCircleOutlined,
+  PauseOutlined,
   SyncOutlined,
 } from '@ant-design/icons'
-import {
-  Button,
-  Card,
-  Collapse,
-  Empty,
-  Segmented,
-  Space,
-  Steps,
-  Tag,
-  Timeline,
-  Typography,
-} from 'antd'
+import { Button, Card, Collapse, Empty, Segmented, Space, Tag, Timeline, Typography } from 'antd'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { TimelineEntry, WorkspaceDetailModel } from '../utils/detailViewModel.js'
 import { groupTimelineByDay } from '../utils/detailViewModel.js'
 import { fmtClock } from '../utils/format.js'
-import { antdTagColor } from '../utils/statusText.js'
 import { groupTimelineByStage, type TimelineStageTone } from '../utils/timelineGroups.js'
 import { usePrefersReducedMotion } from '../utils/uiHelpers.js'
 import { MarkdownContent } from './MarkdownContent.js'
@@ -112,20 +100,12 @@ function stageToneTagColor(tone: TimelineStageTone): string {
   return 'default'
 }
 
-function deliveryStatusTagColor(status: WorkspaceDetailModel['steps'][number]['status']): string {
-  if (status === 'done') return 'success'
-  if (status === 'active') return 'processing'
-  if (status === 'waiting') return 'warning'
-  if (status === 'failed') return 'error'
-  return 'default'
-}
-
-function renderStepIcon(status: WorkspaceDetailModel['steps'][number]['status']) {
-  if (status === 'done') return <CheckCircleFilled style={{ color: 'var(--keel-emerald)' }} />
-  if (status === 'active') return <SyncOutlined spin style={{ color: 'var(--keel-emerald)' }} />
-  if (status === 'waiting') return <PauseCircleOutlined style={{ color: 'var(--keel-amber)' }} />
-  if (status === 'failed') return <CloseCircleFilled style={{ color: 'var(--keel-red)' }} />
-  return undefined
+function renderSpineMarker(status: WorkspaceDetailModel['steps'][number]['status'], idx: number) {
+  if (status === 'done') return <CheckOutlined style={{ fontSize: 9 }} />
+  if (status === 'active') return <SyncOutlined spin style={{ fontSize: 9 }} />
+  if (status === 'waiting') return <PauseOutlined style={{ fontSize: 9 }} />
+  if (status === 'failed') return <CloseOutlined style={{ fontSize: 9 }} />
+  return <span style={{ fontSize: 9.5, fontFamily: 'var(--keel-mono)' }}>{idx + 1}</span>
 }
 
 function buildTimelineItems(
@@ -161,7 +141,7 @@ export function CenterTimeline({
   const [mode, setMode] = useState<TimelineMode>('stages')
   const [showProgress, setShowProgress] = useState(false)
   const [expandedStages, setExpandedStages] = useState<ReadonlySet<string>>(new Set())
-  const itemScope = `${model.kind}:${model.title}:${model.subtitle}`
+  const itemScope = `${model.kind}:${itemId ?? model.title}:${model.subtitle}`
   const [objectiveExpanded, setObjectiveExpanded] = useState(false)
   const [prevScope, setPrevScope] = useState(itemScope)
   if (prevScope !== itemScope) {
@@ -324,388 +304,385 @@ export function CenterTimeline({
 
   return (
     <main className="keel-col-center">
-      <div className="keel-center-header">
-        <div className="keel-center-header-main">
-          <h1 className="keel-center-title">{model.title}</h1>
-          <div className="keel-center-meta-row">
-            <span>{model.subtitle}</span>
-            {model.sourceUrl ? (
-              <>
-                <span aria-hidden="true">·</span>
-                <Typography.Link
-                  href={model.sourceUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={{ fontSize: 11.5 }}
-                >
-                  查看原 Issue <ExportOutlined style={{ fontSize: 10 }} />
-                </Typography.Link>
-              </>
-            ) : null}
-            {statusFacts.map((fact) => (
-              <Tag key={fact} className="keel-compact-tag">
-                {fact}
-              </Tag>
-            ))}
-          </div>
-        </div>
-        <Tag color={antdTagColor(model.statusTone)} style={{ margin: 0, fontWeight: 600 }}>
-          {model.statusLabel}
-        </Tag>
-      </div>
-
-      <section className="keel-steps-wrap" aria-label="阶段进度">
-        <Steps
-          size="small"
-          items={model.steps.map((step) => {
-            const canJump = availableStageKeys.has(step.key)
-            const stepStatus: 'finish' | 'process' | 'error' | 'wait' =
-              step.status === 'done'
-                ? 'finish'
-                : step.status === 'active' || step.status === 'waiting'
-                  ? 'process'
-                  : step.status === 'failed'
-                    ? 'error'
-                    : 'wait'
-            const stepIcon = renderStepIcon(step.status)
-
-            return {
-              key: step.key,
-              status: stepStatus,
-              icon: stepIcon,
-              title: canJump ? (
-                <button
-                  type="button"
-                  className="keel-step-btn"
-                  onClick={() => handleStepClick(step.key)}
-                  title={`查看「${step.label}」阶段记录`}
-                >
-                  {step.label}
-                </button>
-              ) : (
-                <span>{step.label}</span>
-              ),
-              content: (
-                <span style={{ fontSize: 10.5, color: 'var(--keel-ink-3)' }}>
-                  {STEP_STATUS_LABELS[step.status]}
-                </span>
-              ),
-            }
-          })}
-        />
-      </section>
-
-      {deliverySteps.length > 0 && (
-        <section className="keel-center-delivery-bar" aria-label="PR 交付进度">
-          <Tag color="blue" icon={<BranchesOutlined />} className="keel-compact-tag">
-            PR 交付进度
-          </Tag>
-          {deliverySteps.map((st, idx) => (
-            <Space key={st.key} size={4}>
-              <Tag color={deliveryStatusTagColor(st.status)} className="keel-compact-tag">
-                {st.label} · {STEP_STATUS_LABELS[st.status]}
-              </Tag>
-              {idx < deliverySteps.length - 1 ? (
-                <span style={{ color: 'var(--keel-ink-3)', fontSize: 10 }} aria-hidden="true">
-                  →
-                </span>
-              ) : null}
-            </Space>
-          ))}
-        </section>
-      )}
-
-      {model.objectiveMarkdown ? (
-        (() => {
-          const isLong = isLongObjectiveContent(model.objectiveMarkdown, model.issueBodyMarkdown)
-          const clamped = isLong && !objectiveExpanded
-          const extraCollapseItems = [
-            ...((!isLong || objectiveExpanded) && model.issueBodyMarkdown
-              ? [
-                  {
-                    key: 'issue-body',
-                    label: (
-                      <span style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
-                        查看原 Issue 内容
-                      </span>
-                    ),
-                    children: <MarkdownContent content={model.issueBodyMarkdown} />,
-                  },
-                ]
-              : []),
-            ...(supplements.length > 0
-              ? [
-                  {
-                    key: 'supplements',
-                    label: (
-                      <span style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
-                        需求补充记录（{supplements.length} 条）
-                      </span>
-                    ),
-                    children: (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                        {supplements.map((sup) => (
-                          <Card key={sup.id} size="small" className="keel-inspector-card">
-                            <Space size={6} style={{ marginBottom: 4, fontSize: 11 }}>
-                              <strong>@{sup.authorLogin}</strong>
-                              <span style={{ color: 'var(--keel-ink-3)' }}>{sup.sourceLabel}</span>
-                              <Tag className="keel-compact-tag">{sup.phaseLabel}</Tag>
-                            </Space>
-                            <div style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}>{sup.body}</div>
-                          </Card>
-                        ))}
-                      </div>
-                    ),
-                  },
-                ]
-              : []),
-          ]
-          return (
-            <Card
-              size="small"
-              className="keel-objective-card"
-              aria-label={model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}
-              title={
-                <Space size={6}>
-                  <CompassOutlined style={{ color: 'var(--keel-ink-3)' }} />
-                  <span>{model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}</span>
-                </Space>
-              }
-              extra={
-                isLong ? (
-                  <Button
-                    type="link"
-                    size="small"
-                    style={{ padding: 0, height: 'auto', fontSize: 11.5 }}
-                    aria-expanded={objectiveExpanded}
-                    onClick={() => setObjectiveExpanded((prev) => !prev)}
+      <div className="keel-center-inner">
+        <header className="keel-center-header">
+          <div className="keel-center-header-main">
+            <div className="keel-center-meta-row">
+              <span className="mono">{model.subtitle}</span>
+              {model.sourceUrl ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <Typography.Link
+                    href={model.sourceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ fontSize: 12 }}
                   >
-                    {objectiveExpanded ? '收起' : '展开看全部'}
-                  </Button>
-                ) : null
-              }
-            >
-              <div className={`keel-objective-body${clamped ? ' clamped' : ''}`}>
-                <MarkdownContent content={model.objectiveMarkdown} />
-                {clamped ? <div className="keel-objective-fade" aria-hidden="true" /> : null}
-              </div>
-              {extraCollapseItems.length > 0 && (
-                <Collapse ghost size="small" style={{ marginTop: 6 }} items={extraCollapseItems} />
-              )}
-            </Card>
-          )
-        })()
-      ) : isLongObjectiveText(model.objectiveText) ? (
-        <Card
-          size="small"
-          className="keel-objective-card"
-          aria-label={model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}
-          title={
-            <Space size={6}>
-              <CompassOutlined style={{ color: 'var(--keel-ink-3)' }} />
-              <span>{model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}</span>
-            </Space>
-          }
-          extra={
-            <Button
-              type="link"
-              size="small"
-              style={{ padding: 0, height: 'auto', fontSize: 11.5 }}
-              aria-expanded={objectiveExpanded}
-              onClick={() => setObjectiveExpanded((prev) => !prev)}
-            >
-              {objectiveExpanded ? '收起' : '展开看全部'}
-            </Button>
-          }
-        >
-          <div className={`keel-objective-body${!objectiveExpanded ? ' clamped' : ''}`}>
-            <div style={{ whiteSpace: 'pre-wrap', fontSize: 12, color: 'var(--keel-ink-2)' }}>
-              {model.objectiveText}
+                    查看原 Issue <ExportOutlined style={{ fontSize: 10 }} />
+                  </Typography.Link>
+                </>
+              ) : null}
+              {statusFacts.map((fact) => (
+                <span key={fact} className="keel-meta-pill">
+                  {fact}
+                </span>
+              ))}
             </div>
-            {!objectiveExpanded ? <div className="keel-objective-fade" aria-hidden="true" /> : null}
+            <h1 className="keel-center-title">{model.title}</h1>
           </div>
-        </Card>
-      ) : (
-        <div className="keel-objective-line">
-          <CompassOutlined style={{ color: 'var(--keel-ink-3)', flex: '0 0 auto', marginTop: 2 }} />
-          <span>{model.objectiveText}</span>
-        </div>
-      )}
+          <span className={`keel-signal-pill ${model.statusTone}`}>{model.statusLabel}</span>
+        </header>
 
-      <div className="keel-timeline-head">
-        <h3>团队动态</h3>
-        <div className="keel-timeline-controls">
-          <Segmented
-            size="small"
-            value={view}
-            onChange={(value) => setView(value as 'chat' | 'logs')}
-            options={[
-              { label: '群聊', value: 'chat' },
-              { label: '排查日志', value: 'logs' },
-            ]}
-          />
-          {view === 'logs' && model.kind !== 'workflow' && (
-            <>
-              <Segmented
+        {/* 龙骨全链路轨：本地阶段与远端 PR 交付门禁物理耦合 */}
+        <section
+          className="keel-spine-rail"
+          aria-label="阶段进度"
+          data-testid="keel-pipeline-spine"
+        >
+          <div className="keel-spine-stages">
+            {model.steps.map((step, idx) => {
+              const canJump = availableStageKeys.has(step.key)
+              return (
+                <div key={step.key} className={`keel-spine-node ${step.status}`}>
+                  <span className="keel-spine-marker" aria-hidden="true">
+                    {renderSpineMarker(step.status, idx)}
+                  </span>
+                  <span className="keel-spine-title">
+                    {canJump ? (
+                      <button
+                        type="button"
+                        className="keel-step-btn"
+                        onClick={() => handleStepClick(step.key)}
+                        title={`查看「${step.label}」阶段记录`}
+                      >
+                        {step.label}
+                      </button>
+                    ) : (
+                      <span>{step.label}</span>
+                    )}
+                  </span>
+                  <span className="keel-spine-sub">{STEP_STATUS_LABELS[step.status]}</span>
+                </div>
+              )
+            })}
+          </div>
+
+          {deliverySteps.length > 0 && (
+            <section className="keel-spine-delivery" aria-label="PR 交付进度">
+              <span className="keel-spine-delivery-label">
+                <BranchesOutlined style={{ color: 'var(--keel-ink-3)' }} />
+                <span>远端交付门禁</span>
+              </span>
+              <div className="keel-spine-delivery-track">
+                {deliverySteps.map((st) => (
+                  <span key={st.key} className={`keel-delivery-step ${st.status}`}>
+                    <span className="keel-delivery-dot" aria-hidden="true" />
+                    <span style={{ fontWeight: 600 }}>{st.label}</span>
+                    <span style={{ opacity: 0.85 }}>{STEP_STATUS_LABELS[st.status]}</span>
+                  </span>
+                ))}
+              </div>
+            </section>
+          )}
+        </section>
+
+        {model.objectiveMarkdown ? (
+          (() => {
+            const isLong = isLongObjectiveContent(model.objectiveMarkdown, model.issueBodyMarkdown)
+            const clamped = isLong && !objectiveExpanded
+            const extraCollapseItems = [
+              ...((!isLong || objectiveExpanded) && model.issueBodyMarkdown
+                ? [
+                    {
+                      key: 'issue-body',
+                      label: (
+                        <span style={{ fontSize: 12, color: 'var(--keel-ink-2)' }}>
+                          查看原 Issue 内容
+                        </span>
+                      ),
+                      children: <MarkdownContent content={model.issueBodyMarkdown} />,
+                    },
+                  ]
+                : []),
+              ...(supplements.length > 0
+                ? [
+                    {
+                      key: 'supplements',
+                      label: (
+                        <span style={{ fontSize: 12, color: 'var(--keel-ink-2)' }}>
+                          需求补充记录（{supplements.length} 条）
+                        </span>
+                      ),
+                      children: (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          {supplements.map((sup) => (
+                            <Card key={sup.id} size="small" className="keel-inspector-card">
+                              <Space size={6} style={{ marginBottom: 4, fontSize: 11.5 }}>
+                                <strong>@{sup.authorLogin}</strong>
+                                <span style={{ color: 'var(--keel-ink-3)' }}>
+                                  {sup.sourceLabel}
+                                </span>
+                                <span className="keel-meta-pill">{sup.phaseLabel}</span>
+                              </Space>
+                              <div style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}>{sup.body}</div>
+                            </Card>
+                          ))}
+                        </div>
+                      ),
+                    },
+                  ]
+                : []),
+            ]
+            return (
+              <section
+                className="keel-spec-sheet"
+                aria-label={model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}
+              >
+                <div className="keel-spec-head">
+                  <Space size={6}>
+                    <CompassOutlined style={{ color: 'var(--keel-ink-3)' }} />
+                    <span>{model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}</span>
+                  </Space>
+                  {isLong ? (
+                    <Button
+                      type="link"
+                      size="small"
+                      style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                      aria-expanded={objectiveExpanded}
+                      onClick={() => setObjectiveExpanded((prev) => !prev)}
+                    >
+                      {objectiveExpanded ? '收起' : '展开看全部'}
+                    </Button>
+                  ) : null}
+                </div>
+                <div className={`keel-objective-body${clamped ? ' clamped' : ''}`}>
+                  <MarkdownContent content={model.objectiveMarkdown} />
+                  {clamped ? <div className="keel-objective-fade" aria-hidden="true" /> : null}
+                </div>
+                {extraCollapseItems.length > 0 && (
+                  <Collapse
+                    ghost
+                    size="small"
+                    style={{ marginTop: 6 }}
+                    items={extraCollapseItems}
+                  />
+                )}
+              </section>
+            )
+          })()
+        ) : isLongObjectiveText(model.objectiveText) ? (
+          <section
+            className="keel-spec-sheet"
+            aria-label={model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}
+          >
+            <div className="keel-spec-head">
+              <Space size={6}>
+                <CompassOutlined style={{ color: 'var(--keel-ink-3)' }} />
+                <span>{model.kind === 'workflow' ? 'Issue 内容' : '目标与验收'}</span>
+              </Space>
+              <Button
+                type="link"
                 size="small"
-                value={effectiveMode}
-                onChange={(value) => setMode(value as TimelineMode)}
-                options={[
-                  { label: '阶段概览', value: 'stages' },
-                  { label: '全部事件', value: 'events' },
-                  ...(hasToolEvents ? [{ label: '底层操作', value: 'tools' }] : []),
-                ]}
-              />
-              {effectiveMode === 'events' && hasProgressRuns ? (
+                style={{ padding: 0, height: 'auto', fontSize: 12 }}
+                aria-expanded={objectiveExpanded}
+                onClick={() => setObjectiveExpanded((prev) => !prev)}
+              >
+                {objectiveExpanded ? '收起' : '展开看全部'}
+              </Button>
+            </div>
+            <div className={`keel-objective-body${!objectiveExpanded ? ' clamped' : ''}`}>
+              <div style={{ whiteSpace: 'pre-wrap', fontSize: 12.5, color: 'var(--keel-ink-2)' }}>
+                {model.objectiveText}
+              </div>
+              {!objectiveExpanded ? (
+                <div className="keel-objective-fade" aria-hidden="true" />
+              ) : null}
+            </div>
+          </section>
+        ) : (
+          <div className="keel-objective-line">
+            <CompassOutlined
+              style={{ color: 'var(--keel-ink-3)', flex: '0 0 auto', marginTop: 3 }}
+            />
+            <span>{model.objectiveText}</span>
+          </div>
+        )}
+
+        <div className="keel-timeline-head">
+          <h3>团队动态</h3>
+          <div className="keel-timeline-controls">
+            <Segmented
+              size="small"
+              value={view}
+              onChange={(value) => setView(value as 'chat' | 'logs')}
+              options={[
+                { label: '群聊', value: 'chat' },
+                { label: '排查日志', value: 'logs' },
+              ]}
+            />
+            {view === 'logs' && model.kind !== 'workflow' && (
+              <>
                 <Segmented
                   size="small"
-                  value={showProgress ? 'detail' : 'key'}
-                  onChange={(value) => setShowProgress(value === 'detail')}
+                  value={effectiveMode}
+                  onChange={(value) => setMode(value as TimelineMode)}
                   options={[
-                    { label: '关键事件', value: 'key' },
-                    { label: '含心跳明细', value: 'detail' },
+                    { label: '阶段概览', value: 'stages' },
+                    { label: '全部事件', value: 'events' },
+                    ...(hasToolEvents ? [{ label: '底层操作', value: 'tools' }] : []),
                   ]}
                 />
-              ) : null}
-            </>
-          )}
+                {effectiveMode === 'events' && hasProgressRuns ? (
+                  <Segmented
+                    size="small"
+                    value={showProgress ? 'detail' : 'key'}
+                    onChange={(value) => setShowProgress(value === 'detail')}
+                    options={[
+                      { label: '关键事件', value: 'key' },
+                      { label: '含心跳明细', value: 'detail' },
+                    ]}
+                  />
+                ) : null}
+              </>
+            )}
+          </div>
         </div>
-      </div>
 
-      <div
-        key={
-          view === 'chat'
-            ? `chat-${model.kind}`
-            : model.kind === 'workflow'
-              ? 'workflow-feed'
-              : effectiveMode
-        }
-        className="keel-panel-enter"
-      >
-        {view === 'chat' ? (
-          <TeamChatBox
-            itemId={itemId}
-            itemTitle={model.title}
-            messages={model.chatMessages}
-            gate={model.inspector.gate}
-            onJumpToTaskId={onJumpToTaskId}
-            onActionSuccess={onActionSuccess}
-          />
-        ) : model.kind !== 'workflow' && effectiveMode === 'stages' ? (
-          stageGroups.length === 0 ? (
+        <div
+          key={
+            view === 'chat'
+              ? `chat-${model.kind}`
+              : model.kind === 'workflow'
+                ? 'workflow-feed'
+                : effectiveMode
+          }
+          className="keel-panel-enter"
+        >
+          {view === 'chat' ? (
+            <TeamChatBox
+              itemId={itemId}
+              itemTitle={model.title}
+              messages={model.chatMessages}
+              gate={model.inspector.gate}
+              onJumpToTaskId={onJumpToTaskId}
+              onActionSuccess={onActionSuccess}
+            />
+          ) : model.kind !== 'workflow' && effectiveMode === 'stages' ? (
+            stageGroups.length === 0 ? (
+              <Empty
+                description={emptyDescription}
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                styles={{ image: { height: 34, marginBottom: 6 } }}
+              />
+            ) : (
+              <>
+                <div className="keel-stage-bar">
+                  <div className="keel-stage-day">
+                    {stageDayLabel(stageGroups[0]?.firstIso ?? '')}
+                  </div>
+                  {stageGroups.length >= 2 ? (
+                    <Button size="small" type="text" onClick={toggleAllStages}>
+                      {allExpanded ? '全部收起' : '全部展开'}
+                    </Button>
+                  ) : null}
+                </div>
+                <Collapse
+                  size="small"
+                  className="keel-stage-collapse"
+                  expandIconPlacement="end"
+                  classNames={{ header: 'keel-stage-head' }}
+                  activeKey={[...expandedStages]}
+                  onChange={(keys) => setExpandedStages(new Set(keys))}
+                  items={stageGroups.map((group) => {
+                    const fallback = group.highlights.join(' · ')
+                    const receipt = group.receipt
+                    const facts = receipt?.facts ?? []
+                    const highlighted = highlightedStageKey === group.stage
+                    return {
+                      key: group.id,
+                      id: `stage-card-${group.stage}`,
+                      className: `keel-stage-tone-${group.tone}${highlighted ? ' keel-highlight-pulse' : ''}`,
+                      label: (
+                        <div className="keel-stage-head-inner">
+                          <div className="keel-stage-title-line">
+                            <ActorIcon kind={stageActorKind(group.stage)} />
+                            <strong style={{ fontSize: 13 }}>{group.label}</strong>
+                            <Tag color={stageToneTagColor(group.tone)} className="keel-compact-tag">
+                              {group.statusLabel}
+                            </Tag>
+                            <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
+                              {group.attemptSummary}
+                            </span>
+                            <span className="keel-stage-aside tabular">
+                              {stageRangeLabel(group.firstIso, group.lastIso)}
+                            </span>
+                          </div>
+                          {receipt?.claim ? (
+                            <div
+                              style={{ fontSize: 12, color: 'var(--keel-ink-2)' }}
+                              title={receipt.claim}
+                            >
+                              <span className="keel-meta-pill" style={{ marginRight: 6 }}>
+                                执行总结
+                              </span>
+                              <span>{receipt.claim}</span>
+                            </div>
+                          ) : fallback ? (
+                            <div
+                              style={{ fontSize: 12, color: 'var(--keel-ink-2)' }}
+                              title={fallback}
+                            >
+                              {fallback}
+                            </div>
+                          ) : null}
+                          {facts.length > 0 ? (
+                            <div className="keel-stage-facts">
+                              {facts.map((fact) => (
+                                <span
+                                  key={`${fact.label}:${fact.value}`}
+                                  className={fact.mono ? 'keel-mono-chip' : 'keel-meta-pill'}
+                                >
+                                  {fact.label}: {fact.value}
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+                          {receipt?.next ? (
+                            <div style={{ fontSize: 11.5, color: 'var(--keel-emerald-ink)' }}>
+                              下一步 · {receipt.next}
+                            </div>
+                          ) : null}
+                        </div>
+                      ),
+                      children: (
+                        <Timeline
+                          items={buildTimelineItems(group.entries, false, highlightedEventId)}
+                        />
+                      ),
+                    }
+                  })}
+                />
+              </>
+            )
+          ) : entries.length === 0 ? (
             <Empty
               description={emptyDescription}
               image={Empty.PRESENTED_IMAGE_SIMPLE}
               styles={{ image: { height: 34, marginBottom: 6 } }}
             />
           ) : (
-            <>
-              <div className="keel-stage-bar">
-                <div className="keel-stage-day">
-                  {stageDayLabel(stageGroups[0]?.firstIso ?? '')}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {dayGroups.map((day) => (
+                <div key={day.key}>
+                  <div className="keel-feed-day">{day.label}</div>
+                  <Timeline
+                    items={buildTimelineItems(day.entries, showProgress, highlightedEventId)}
+                  />
                 </div>
-                {stageGroups.length >= 2 ? (
-                  <Button size="small" type="text" onClick={toggleAllStages}>
-                    {allExpanded ? '全部收起' : '全部展开'}
-                  </Button>
-                ) : null}
-              </div>
-              <Collapse
-                size="small"
-                className="keel-stage-collapse"
-                expandIconPlacement="end"
-                classNames={{ header: 'keel-stage-head' }}
-                activeKey={[...expandedStages]}
-                onChange={(keys) => setExpandedStages(new Set(keys))}
-                items={stageGroups.map((group) => {
-                  const fallback = group.highlights.join(' · ')
-                  const receipt = group.receipt
-                  const facts = receipt?.facts ?? []
-                  const highlighted = highlightedStageKey === group.stage
-                  return {
-                    key: group.id,
-                    id: `stage-card-${group.stage}`,
-                    className: `keel-stage-tone-${group.tone}${highlighted ? ' keel-highlight-pulse' : ''}`,
-                    label: (
-                      <div className="keel-stage-head-inner">
-                        <div className="keel-stage-title-line">
-                          <ActorIcon kind={stageActorKind(group.stage)} />
-                          <strong style={{ fontSize: 12.5 }}>{group.label}</strong>
-                          <Tag color={stageToneTagColor(group.tone)} className="keel-compact-tag">
-                            {group.statusLabel}
-                          </Tag>
-                          <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
-                            {group.attemptSummary}
-                          </span>
-                          <span className="keel-stage-aside tabular">
-                            {stageRangeLabel(group.firstIso, group.lastIso)}
-                          </span>
-                        </div>
-                        {receipt?.claim ? (
-                          <div
-                            style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}
-                            title={receipt.claim}
-                          >
-                            <Tag className="keel-compact-tag" style={{ marginRight: 5 }}>
-                              执行总结
-                            </Tag>
-                            <span>{receipt.claim}</span>
-                          </div>
-                        ) : fallback ? (
-                          <div
-                            style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}
-                            title={fallback}
-                          >
-                            {fallback}
-                          </div>
-                        ) : null}
-                        {facts.length > 0 ? (
-                          <div className="keel-stage-facts">
-                            {facts.map((fact) => (
-                              <Tag
-                                key={`${fact.label}:${fact.value}`}
-                                className={`keel-compact-tag${fact.mono ? ' mono' : ''}`}
-                              >
-                                {fact.label}: {fact.value}
-                              </Tag>
-                            ))}
-                          </div>
-                        ) : null}
-                        {receipt?.next ? (
-                          <div style={{ fontSize: 11, color: 'var(--keel-emerald-ink)' }}>
-                            下一步 · {receipt.next}
-                          </div>
-                        ) : null}
-                      </div>
-                    ),
-                    children: (
-                      <Timeline
-                        items={buildTimelineItems(group.entries, false, highlightedEventId)}
-                      />
-                    ),
-                  }
-                })}
-              />
-            </>
-          )
-        ) : entries.length === 0 ? (
-          <Empty
-            description={emptyDescription}
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
-            styles={{ image: { height: 34, marginBottom: 6 } }}
-          />
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {dayGroups.map((day) => (
-              <div key={day.key}>
-                <div className="keel-feed-day">{day.label}</div>
-                <Timeline
-                  items={buildTimelineItems(day.entries, showProgress, highlightedEventId)}
-                />
-              </div>
-            ))}
-          </div>
-        )}
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </main>
   )

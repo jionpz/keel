@@ -15,18 +15,7 @@ import {
   SunOutlined,
 } from '@ant-design/icons'
 import type { MenuProps } from 'antd'
-import {
-  Alert,
-  Badge,
-  Button,
-  Divider,
-  Dropdown,
-  Popover,
-  Segmented,
-  Space,
-  Tag,
-  Tooltip,
-} from 'antd'
+import { Alert, Badge, Button, Divider, Dropdown, Popover, Space, Tag, Tooltip } from 'antd'
 import type {
   DoctorReportResponse,
   ProjectGroup,
@@ -149,7 +138,7 @@ export function TopBar({
       label: (
         <Space size={8} style={{ width: '100%', justifyContent: 'space-between' }}>
           <span>{p.shortName}</span>
-          {p.needsYou > 0 ? <Badge count={`${p.needsYou} 待处理`} color="#d97706" /> : null}
+          {p.needsYou > 0 ? <Badge count={`${p.needsYou} 待处理`} color="#b45309" /> : null}
         </Space>
       ),
       onClick: () => {
@@ -164,7 +153,9 @@ export function TopBar({
       key: it.id,
       label: (
         <span>
-          <strong style={{ marginRight: 6 }}>{it.shortRef}</strong>
+          <strong className="mono" style={{ marginRight: 6 }}>
+            {it.shortRef}
+          </strong>
           {it.title}
         </span>
       ),
@@ -214,48 +205,53 @@ export function TopBar({
           title="返回 Keel 工作台"
         >
           <svg
-            width="14"
+            width="16"
             height="16"
-            viewBox="0 0 14 18"
+            viewBox="0 0 18 18"
             fill="none"
             stroke="var(--keel-emerald)"
             strokeWidth="1.9"
             aria-hidden="true"
           >
-            <path d="M2 2V11L5.2 15.8h3.6L12 11V6" strokeLinejoin="miter" />
+            <path
+              d="M9 2v13M4 6.5l5 3.2 5-3.2M5.2 12.2L9 15l3.8-2.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
           </svg>
           <span>Keel</span>
         </Button>
 
-        <Divider orientation="vertical" style={{ margin: '0 2px', height: 14 }} />
+        <Divider orientation="vertical" style={{ margin: '0 2px', height: 16 }} />
 
-        <Segmented
-          size="small"
-          className="keel-nav-segmented"
-          aria-label="主视图"
-          value={viewMode}
-          onChange={(val) => onChangeViewMode(val as ViewMode)}
-          options={VIEW_TABS.map((tab) => ({
-            value: tab.key,
-            label: (
-              <span className="keel-nav-tab-label">
+        <nav className="keel-nav-tabs" aria-label="主视图">
+          {VIEW_TABS.map((tab) => {
+            const active = viewMode === tab.key
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                className={`keel-nav-tab${active ? ' active' : ''}`}
+                aria-current={active ? 'page' : undefined}
+                onClick={() => onChangeViewMode(tab.key)}
+              >
                 <span>{tab.label}</span>
                 {tab.key === 'triage' && triageBadgeCount > 0 ? (
-                  <Badge
-                    count={triageBadgeCount}
-                    size="small"
-                    color={redlineCount > 0 ? '#dc2626' : '#d97706'}
+                  <span
+                    className={`keel-nav-badge ${redlineCount > 0 ? 'red' : 'amber'}`}
                     title={
                       redlineCount > 0
                         ? `${redlineCount} 项红线待拍板 / 共 ${triageBadgeCount} 项待分诊`
                         : `${triageBadgeCount} 项待分诊`
                     }
-                  />
+                  >
+                    {triageBadgeCount}
+                  </span>
                 ) : null}
-              </span>
-            ),
-          }))}
-        />
+              </button>
+            )
+          })}
+        </nav>
 
         <nav className="keel-breadcrumb" aria-label="导航路径">
           <Dropdown menu={viewMenu} trigger={['click']}>
@@ -296,7 +292,7 @@ export function TopBar({
                   className="keel-crumb-btn keel-crumb-item"
                   title={itemDisplay}
                 >
-                  <span className="keel-crumb-ref">{itemRef}</span>
+                  <span className="keel-crumb-ref mono">{itemRef}</span>
                   {itemTitle ? <span className="keel-crumb-title">· {itemTitle}</span> : null}
                   <DownOutlined style={{ fontSize: 9, flexShrink: 0 }} />
                 </Button>
@@ -359,7 +355,7 @@ export function TopBar({
               </Space>
             }
             content={
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 270 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 276 }}>
                 {doctor.blockers.length > 0 && (
                   <Alert
                     type="error"
@@ -375,15 +371,13 @@ export function TopBar({
                       alignItems: 'center',
                       justifyContent: 'space-between',
                       gap: 10,
-                      fontSize: 11.5,
+                      fontSize: 12,
                     }}
                   >
-                    <Space size={4}>
+                    <Space size={5}>
                       <span>{harnessDisplayName(h.id)}</span>
                       {h.id === doctor.selected_harness && (
-                        <Tag color="green" className="keel-compact-tag">
-                          默认
-                        </Tag>
+                        <span className="keel-meta-pill">默认</span>
                       )}
                     </Space>
                     <Space size={4}>
@@ -488,7 +482,7 @@ export function TopBar({
               <span className="keel-sync-label">{syncLabel}</span>
               <ReloadOutlined
                 spin={syncStatus === 'loading'}
-                style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}
+                style={{ fontSize: 11, color: 'var(--keel-ink-3)', marginLeft: 3 }}
               />
             </Button>
           </Tooltip>

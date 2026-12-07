@@ -10,20 +10,7 @@ import {
   SafetyCertificateOutlined,
   SyncOutlined,
 } from '@ant-design/icons'
-import {
-  Alert,
-  Button,
-  Card,
-  Col,
-  Empty,
-  message,
-  Row,
-  Space,
-  Statistic,
-  Table,
-  Tag,
-  Typography,
-} from 'antd'
+import { Alert, Button, Card, Empty, message, Space, Table, Tag, Typography } from 'antd'
 import { useMemo, useState } from 'react'
 import { postAction } from '../api.js'
 import type { ConsoleMeta, DoctorReportResponse, WorkerHealthItem, WorkItem } from '../types.js'
@@ -118,7 +105,7 @@ function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEn
       lane: 'anomaly',
       priority: 30,
       badgeLabel: '超 5 分钟无进展',
-      badgeColor: 'volcano',
+      badgeColor: 'warning',
       reasonText: humanizeStatusPrefix(
         item.ticket_error || `${statusDisplayLabel(item, meta)} 已超过 5 分钟无最新进展`,
       ),
@@ -161,6 +148,10 @@ export function TriageInboxView({
 }: TriageInboxViewProps) {
   const [lane, setLane] = useState<TriageLane>('all')
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [actionFeedback, setActionFeedback] = useState<{
+    kind: 'success' | 'error'
+    text: string
+  } | null>(null)
   const [msgApi, contextHolder] = message.useMessage()
 
   const entries = useMemo(() => {
@@ -211,12 +202,16 @@ export function TriageInboxView({
     successMsg: string,
   ) => {
     setBusyId(`${ticketTaskId}:${endpoint}`)
+    setActionFeedback(null)
     try {
       await postAction(`/api/tickets/${encodeURIComponent(ticketTaskId)}/${endpoint}`, {})
+      setActionFeedback({ kind: 'success', text: successMsg })
       msgApi.success(successMsg)
       onActionSuccess()
     } catch (err) {
-      msgApi.error(err instanceof Error ? err.message : '操作失败')
+      const errText = err instanceof Error ? err.message : '操作失败'
+      setActionFeedback({ kind: 'error', text: errText })
+      msgApi.error(errText)
     } finally {
       setBusyId(null)
     }
@@ -239,7 +234,7 @@ export function TriageInboxView({
               汇总所有需要人工拍板、触发安全红线或执行异常的任务，其余任务在后台自动推进
             </div>
           </div>
-          <Space size={8} style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
+          <Space size={10} style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
             <span>
               <Typography.Text keyboard>N</Typography.Text> 跳下一待处理
             </span>
@@ -289,7 +284,8 @@ export function TriageInboxView({
           />
         )}
 
-        <Row gutter={[8, 8]} role="tablist" aria-label="待处理分类">
+        {/* 五联一体式安灯分诊带 */}
+        <div className="keel-andon-strip" role="tablist" aria-label="待处理分类">
           {(
             [
               {
@@ -330,61 +326,41 @@ export function TriageInboxView({
             ] as const
           ).map((card) => {
             const active = lane === card.key
-            const valColor =
-              card.count === 0
-                ? 'var(--keel-ink-3)'
-                : card.tone === 'danger'
-                  ? 'var(--keel-red)'
-                  : card.tone === 'warning'
-                    ? 'var(--keel-amber)'
-                    : 'var(--keel-ink)'
             return (
-              <Col key={card.key} flex="1 1 170px">
-                <Card
-                  size="small"
-                  hoverable
-                  role="tab"
-                  tabIndex={0}
-                  aria-selected={active}
-                  data-testid={`triage-lane-${card.key}`}
-                  className={`keel-triage-lane-card ${card.tone}${active ? ' active' : ''}${
-                    card.count > 0 ? ' has-items' : ''
-                  }`}
-                  onClick={() => setLane(card.key)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      setLane(card.key)
-                    }
-                  }}
-                >
-                  <Statistic
-                    title={
-                      <Space size={5} style={{ fontSize: 11.5 }}>
-                        <span>{card.icon}</span>
-                        <span>{card.label}</span>
-                      </Space>
-                    }
-                    value={card.count}
-                    styles={{
-                      content: {
-                        fontSize: 18,
-                        fontWeight: 700,
-                        lineHeight: 1.2,
-                        color: valColor,
-                        fontVariantNumeric: 'tabular-nums',
-                      },
-                    }}
-                  />
-                </Card>
-              </Col>
+              <button
+                key={card.key}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`triage-lane-${card.key}`}
+                className={`keel-andon-cell ${card.tone}${active ? ' active' : ''}${
+                  card.count > 0 ? ' has-items' : ''
+                }`}
+                onClick={() => setLane(card.key)}
+              >
+                <span className="keel-andon-label">
+                  <span>{card.icon}</span>
+                  <span>{card.label}</span>
+                </span>
+                <strong className="keel-andon-val tabular">{card.count}</strong>
+              </button>
             )
           })}
-        </Row>
+        </div>
+
+        {actionFeedback && (
+          <Alert
+            type={actionFeedback.kind}
+            showIcon
+            closable
+            onClose={() => setActionFeedback(null)}
+            title={actionFeedback.text}
+          />
+        )}
 
         <Card
           size="small"
-          styles={{ body: { padding: visibleEntries.length > 0 ? 0 : '20px 16px' } }}
+          styles={{ body: { padding: visibleEntries.length > 0 ? 0 : '24px 16px' } }}
         >
           {visibleEntries.length === 0 ? (
             <Empty
@@ -405,19 +381,19 @@ export function TriageInboxView({
               description={
                 lane === 'all' && hasInfraAlert ? (
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--keel-ink)' }}>
+                    <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--keel-ink)' }}>
                       当前无待拍板或异常工作项
                     </div>
-                    <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)', marginTop: 3 }}>
+                    <div style={{ fontSize: 12, color: 'var(--keel-ink-3)', marginTop: 4 }}>
                       任务队列已清空，但上方存在运行环境或后台服务异常，建议先前往总览排查。
                     </div>
                   </div>
                 ) : (
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--keel-ink)' }}>
+                    <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--keel-ink)' }}>
                       {lane === 'all' ? '所有任务都在自动正常推进' : '该分类下暂无待处理任务'}
                     </div>
-                    <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)', marginTop: 3 }}>
+                    <div style={{ fontSize: 12, color: 'var(--keel-ink-3)', marginTop: 4 }}>
                       {lane === 'all'
                         ? '暂无需要你拍板或处理的异常，系统会自动完成剩余工作。'
                         : '可切换其他分类查看，或返回工作台。'}
@@ -446,7 +422,7 @@ export function TriageInboxView({
                 {
                   title: '分类',
                   key: 'lane',
-                  width: 116,
+                  width: 120,
                   render: (_v, r) => (
                     <Tag
                       color={r.badgeColor}
@@ -462,36 +438,38 @@ export function TriageInboxView({
                   key: 'workitem',
                   render: (_v, r) => (
                     <div
-                      style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 260 }}
+                      style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 260 }}
                     >
-                      <Space size={5} wrap>
-                        <Tag className="keel-compact-tag">{shortRepoTitle(r.item.repo)}</Tag>
+                      <Space size={6} wrap>
+                        <span className="keel-meta-pill">{shortRepoTitle(r.item.repo)}</span>
                         <strong className="mono" style={{ fontSize: 12 }}>
                           {r.item.shortRef}
                         </strong>
-                        <span style={{ fontWeight: 500, color: 'var(--keel-ink)' }}>
+                        <span style={{ fontWeight: 550, color: 'var(--keel-ink)' }}>
                           {r.item.title}
                         </span>
                         {r.item.pr_number != null && (
-                          <Tag
-                            color="blue"
-                            icon={<BranchesOutlined />}
-                            className="keel-compact-tag tabular"
-                          >
-                            PR #{r.item.pr_number}
-                          </Tag>
+                          <span className="keel-mono-chip">
+                            <BranchesOutlined />
+                            <span>PR #{r.item.pr_number}</span>
+                          </span>
                         )}
                       </Space>
-                      <div style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>{r.reasonText}</div>
+                      <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
+                        {r.reasonText}
+                      </div>
                     </div>
                   ),
                 },
                 {
                   title: '更新',
                   key: 'updated',
-                  width: 72,
+                  width: 76,
                   render: (_v, r) => (
-                    <span className="tabular" style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                    <span
+                      className="tabular"
+                      style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}
+                    >
                       {fmtCompactRelative(r.item.updated_at) || '—'}
                     </span>
                   ),
@@ -499,7 +477,7 @@ export function TriageInboxView({
                 {
                   title: '操作',
                   key: 'actions',
-                  width: 240,
+                  width: 248,
                   align: 'right',
                   render: (_v, r) => {
                     const { item, lane: itemLane } = r

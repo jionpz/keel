@@ -1,4 +1,4 @@
-/* ─── Keel 统一动效语言（Apple-level 细腻、克制、可打断、尊重减少动态效果） ─── */
+/* ─── Keel 统一动效语言（克制、可打断、尊重减少动态效果） ─── */
 
 :root {
   /* 曲线：同一类变化复用同一条曲线 */
@@ -9,27 +9,23 @@
 
   /* 节奏：高频操作更快，退出快于进入 */
   --dur-instant: 100ms;
-  --dur-fast: 160ms;
-  --dur-base: 220ms;
-  --dur-slow: 320ms;
+  --dur-fast: 150ms;
+  --dur-base: 210ms;
+  --dur-slow: 300ms;
   --dur-pulse: 2.2s;
 
-  /* 统一表面、阴影与语义色补齐 */
-  --keel-amber-ink: #92400e;
-  --keel-red-ink: #991b1b;
-  --keel-focus-ring: rgba(13, 138, 101, 0.24);
-  --keel-surface-elevated: rgba(255, 255, 255, 0.92);
-  --keel-shadow-sm: 0 1px 2px rgba(17, 24, 39, 0.05), 0 4px 12px rgba(17, 24, 39, 0.04);
-  --keel-shadow-md: 0 8px 28px -8px rgba(17, 24, 39, 0.14), 0 2px 6px rgba(17, 24, 39, 0.05);
+  /* 焦点环与浅浮层阴影 */
+  --keel-focus-ring: rgba(10, 123, 90, 0.26);
+  --keel-surface-elevated: rgba(255, 255, 255, 0.94);
+  --keel-shadow-sm: 0 1px 2px rgba(13, 21, 32, 0.05), 0 3px 10px rgba(13, 21, 32, 0.04);
+  --keel-shadow-md: 0 10px 28px -10px rgba(13, 21, 32, 0.14), 0 2px 6px rgba(13, 21, 32, 0.05);
 }
 
 :root[data-theme="dark"] {
-  --keel-amber-ink: #fcd34d;
-  --keel-red-ink: #fca5a5;
-  --keel-focus-ring: rgba(16, 185, 129, 0.32);
-  --keel-surface-elevated: rgba(22, 29, 36, 0.92);
-  --keel-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 12px rgba(0, 0, 0, 0.2);
-  --keel-shadow-md: 0 12px 32px -8px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.28);
+  --keel-focus-ring: rgba(34, 184, 137, 0.34);
+  --keel-surface-elevated: rgba(16, 23, 34, 0.94);
+  --keel-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32), 0 3px 10px rgba(0, 0, 0, 0.22);
+  --keel-shadow-md: 0 14px 34px -10px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.3);
 }
 
 /* ─── 基础按压、悬停与无障碍焦点反馈 ─── */
@@ -65,20 +61,14 @@
 .keel-search-trigger:focus-visible,
 .keel-issue-item:focus-visible,
 .keel-issue-toggle:focus-visible,
+.keel-tree-node:focus-visible,
 .keel-issue-child:focus-visible,
-.keel-relation-pill:focus-visible,
 .keel-pr-card:focus-visible,
 .keel-stage-head:focus-visible,
 .keel-decision-option:focus-visible,
-.keel-sha-pill:focus-visible,
-.keel-disclosure-btn:focus-visible,
 .keel-step-btn:focus-visible,
-.keel-nav-pill-btn:focus-visible,
-.keel-harness-pill:focus-visible,
-.keel-triage-lane-card:focus-visible,
-.keel-project-card:focus-visible,
-.keel-sync-refresh:focus-visible,
-.keel-sync-toggle:focus-visible,
+.keel-nav-tab:focus-visible,
+.keel-andon-cell:focus-visible,
 .keel-splitter:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2.5px var(--keel-focus-ring);
@@ -122,7 +112,7 @@
 @keyframes keel-view-enter {
   from {
     opacity: 0;
-    transform: translateY(5px);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
@@ -143,8 +133,8 @@
 
 @keyframes keel-num-tick {
   from {
-    opacity: 0.42;
-    transform: translateY(4px);
+    opacity: 0.45;
+    transform: translateY(3px);
   }
   to {
     opacity: 1;
@@ -155,7 +145,7 @@
 @keyframes keel-check-pop {
   from {
     opacity: 0.5;
-    transform: scale(0.72);
+    transform: scale(0.75);
   }
   to {
     opacity: 1;
@@ -166,7 +156,7 @@
 @keyframes keel-icon-swap {
   from {
     opacity: 0.25;
-    transform: rotate(-28deg) scale(0.8);
+    transform: rotate(-24deg) scale(0.82);
   }
   to {
     opacity: 1;
@@ -188,7 +178,7 @@
 
 @keyframes keel-highlight-pulse {
   0% {
-    box-shadow: 0 0 0 0 rgba(13, 138, 101, 0);
+    box-shadow: 0 0 0 0 rgba(10, 123, 90, 0);
   }
   22% {
     box-shadow:
@@ -199,7 +189,7 @@
     box-shadow: 0 0 0 2px var(--keel-focus-ring);
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(13, 138, 101, 0);
+    box-shadow: 0 0 0 0 rgba(10, 123, 90, 0);
   }
 }
 
@@ -215,18 +205,6 @@
   }
 }
 
-@keyframes keel-shimmer {
-  0% {
-    opacity: 0.48;
-  }
-  50% {
-    opacity: 0.88;
-  }
-  100% {
-    opacity: 0.48;
-  }
-}
-
 .keel-view-enter {
   animation: keel-view-enter var(--dur-base) var(--ease-out-expo) both;
 }
@@ -237,24 +215,24 @@
 
 .keel-num-tick {
   display: inline-block;
-  animation: keel-num-tick 190ms var(--ease-out-expo) both;
+  animation: keel-num-tick 180ms var(--ease-out-expo) both;
 }
 
 .keel-check-pop {
   display: inline-flex;
   align-items: center;
-  animation: keel-check-pop 190ms var(--ease-spring) both;
+  animation: keel-check-pop 180ms var(--ease-spring) both;
 }
 
 .keel-icon-swap {
   display: inline-flex;
   align-items: center;
-  animation: keel-icon-swap 180ms var(--ease-out-expo) both;
+  animation: keel-icon-swap 170ms var(--ease-out-expo) both;
 }
 
 .keel-highlight-pulse {
-  animation: keel-highlight-pulse 950ms var(--ease-out-expo) 1;
-  border-radius: 10px;
+  animation: keel-highlight-pulse 900ms var(--ease-out-expo) 1;
+  border-radius: 6px;
 }
 
 /* ─── 减少动态效果：完整降级，保留明确静态状态指示 ─── */
