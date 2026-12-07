@@ -13,6 +13,7 @@ import type {
   ManagedWorkflowPlanRunner,
 } from '../../contracts/managed.js'
 import type { ProjectVerificationRunner } from '../../contracts/project-verification.js'
+import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type { Usage } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
 import { gitAuthSecrets, readTokenFromEnv, redactSecrets } from '../../fact/github-auth.js'
@@ -81,6 +82,8 @@ export interface ManagedTicketWorker extends ManagedTicketStageWorker {
   readonly decide?: ManagedTicketDecisionRunner
   readonly plan?: ManagedWorkflowPlanRunner
   readonly ciReworkLimit?: number
+  readonly pullRequests?: PullRequestStateGateway
+  readonly headDriftLimit?: number
 }
 
 export interface ManagedTicketTickResult {

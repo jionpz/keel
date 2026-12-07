@@ -365,3 +365,628 @@ export async function syncTicketBranchWithBase(
     return failure(error, token, 'git merge base 分支失败')
   }
 }
+
+export interface BranchDriftCommitInfo {
+  readonly sha: string
+  readonly kind: 'pure_base_merge' | 'external_code_change'
+  readonly authorName: string
+  readonly authorEmail: string
+  readonly committerName: string
+  readonly committerEmail: string
+  readonly subject: string
+  readonly parentShas: readonly string[]
+  readonly syncedBaseSha?: string
+  readonly changedFiles: readonly string[]
+}
+
+export type RemoteBranchDriftInspection =
+  | { readonly status: 'remote_absent'; readonly remoteBaseSha: string }
+  | {
+      readonly status: 'up_to_date'
+      readonly remoteHeadSha: string
+      readonly remoteBaseSha: string
+    }
+  | {
+      readonly status: 'non_fast_forward'
+      readonly remoteHeadSha: string
+      readonly remoteBaseSha: string
+    }
+  | {
+      readonly status: 'unsupported_merge'
+      readonly remoteHeadSha: string
+      readonly remoteBaseSha: string
+      readonly detail: string
+    }
+  | {
+      readonly status: 'drifted'
+      readonly topology: 'fast_forward' | 'concurrent_pure_base_merge'
+      readonly anchorSha: string
+      readonly remoteHeadSha: string
+      readonly remoteBaseSha: string
+      readonly pureBaseOnly: boolean
+      readonly latestSyncedBaseSha: string | null
+      readonly commits: readonly BranchDriftCommitInfo[]
+    }
+
+export interface InspectRemoteBranchDriftInput {
+  readonly worktreePath: string
+  readonly remoteUrl: string
+  readonly baseBranch: string
+  readonly headBranch: string
+  readonly localHeadSha: string
+  readonly previousPushedHeadSha?: string | null
+  readonly token?: string | null
+}
+
+async function resolveGitRefSha(safeArgs: readonly string[], ref: string): Promise<string | null> {
+  try {
+    const out = (
+      await run('git', [...safeArgs, 'rev-parse', '--verify', `${ref}^{commit}`], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 15_000,
+      })
+    ).stdout.trim()
+    return /^[a-f0-9]{40}$/.test(out) ? out : null
+  } catch {
+    return null
+  }
+}
+
+async function isGitAncestor(
+  safeArgs: readonly string[],
+  ancestor: string,
+  descendant: string,
+): Promise<boolean> {
+  try {
+    await run('git', [...safeArgs, 'merge-base', '--is-ancestor', ancestor, descendant], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 15_000,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function gitDiffFiles(
+  safeArgs: readonly string[],
+  fromSha: string,
+  toSha: string,
+): Promise<readonly string[]> {
+  const out = (
+    await run(
+      'git',
+      [...safeArgs, 'diff', '--name-only', '--no-renames', '-z', `${fromSha}..${toSha}`],
+      {
+        encoding: 'utf8',
+        env: baseEnv(),
+        maxBuffer: 8 * 1024 * 1024,
+        timeout: 15_000,
+      },
+    )
+  ).stdout
+  return [...new Set(out.split('\0'))].filter((entry) => entry !== '').sort()
+}
+
+async function isPureMechanicalMerge(
+  safeArgs: readonly string[],
+  commitSha: string,
+  firstParent: string,
+  secondParent: string,
+): Promise<boolean> {
+  try {
+    const [mergeTree, commitTree] = await Promise.all([
+      run('git', [...safeArgs, 'merge-tree', '--write-tree', firstParent, secondParent], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        maxBuffer: 4 * 1024 * 1024,
+        timeout: 15_000,
+      }),
+      run('git', [...safeArgs, 'rev-parse', '--verify', `${commitSha}^{tree}`], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 15_000,
+      }),
+    ])
+    const computed = (mergeTree.stdout.split(/\r?\n/)[0] ?? '').trim()
+    const actual = commitTree.stdout.trim()
+    return /^[a-f0-9]{40}$/.test(computed) && computed === actual
+  } catch {
+    return false
+  }
+}
+
+async function classifyCommitRange(
+  safeArgs: readonly string[],
+  anchorSha: string,
+  targetHeadSha: string,
+  baseShaForExclusion: string | null,
+): Promise<
+  | { readonly ok: true; readonly commits: readonly BranchDriftCommitInfo[] }
+  | { readonly ok: false; readonly detail: string }
+> {
+  const revArgs = [
+    ...safeArgs,
+    'rev-list',
+    '--reverse',
+    '--topo-order',
+    `${anchorSha}..${targetHeadSha}`,
+    ...(baseShaForExclusion === null ? [] : [`^${baseShaForExclusion}`]),
+  ]
+  const rawList = (
+    await run('git', revArgs, {
+      encoding: 'utf8',
+      env: baseEnv(),
+      maxBuffer: 4 * 1024 * 1024,
+      timeout: 15_000,
+    })
+  ).stdout.trim()
+  const shas = rawList === '' ? [] : rawList.split(/\r?\n/).filter((s) => /^[a-f0-9]{40}$/.test(s))
+  const commits: BranchDriftCommitInfo[] = []
+  for (const sha of shas) {
+    const metaRaw = (
+      await run(
+        'git',
+        [...safeArgs, 'show', '-s', '--format=%P%x01%an%x01%ae%x01%cn%x01%ce%x01%s', sha],
+        {
+          encoding: 'utf8',
+          env: baseEnv(),
+          timeout: 15_000,
+        },
+      )
+    ).stdout.replace(/\r?\n$/, '')
+    const [
+      parentsRaw = '',
+      authorName = '',
+      authorEmail = '',
+      committerName = '',
+      committerEmail = '',
+      subject = '',
+    ] = metaRaw.split('\x01')
+    const parentShas = parentsRaw
+      .split(/\s+/)
+      .map((entry) => entry.trim())
+      .filter((entry) => /^[a-f0-9]{40}$/.test(entry))
+    if (parentShas.length === 1) {
+      const p1 = parentShas[0] as string
+      const files = await gitDiffFiles(safeArgs, p1, sha)
+      commits.push({
+        sha,
+        kind: 'external_code_change',
+        authorName,
+        authorEmail,
+        committerName,
+        committerEmail,
+        subject,
+        parentShas,
+        changedFiles: files,
+      })
+      continue
+    }
+    if (parentShas.length === 2) {
+      const [p1, p2] = parentShas as [string, string]
+      const secondIsBase =
+        baseShaForExclusion !== null && (await isGitAncestor(safeArgs, p2, baseShaForExclusion))
+      if (secondIsBase) {
+        if (await isPureMechanicalMerge(safeArgs, sha, p1, p2)) {
+          commits.push({
+            sha,
+            kind: 'pure_base_merge',
+            authorName,
+            authorEmail,
+            committerName,
+            committerEmail,
+            subject,
+            parentShas,
+            syncedBaseSha: p2,
+            changedFiles: [],
+          })
+          continue
+        }
+        const files = await gitDiffFiles(safeArgs, p2, sha)
+        commits.push({
+          sha,
+          kind: 'external_code_change',
+          authorName,
+          authorEmail,
+          committerName,
+          committerEmail,
+          subject,
+          parentShas,
+          syncedBaseSha: p2,
+          changedFiles: files,
+        })
+        continue
+      }
+      const files = await gitDiffFiles(safeArgs, p1, sha)
+      commits.push({
+        sha,
+        kind: 'external_code_change',
+        authorName,
+        authorEmail,
+        committerName,
+        committerEmail,
+        subject,
+        parentShas,
+        changedFiles: files,
+      })
+      continue
+    }
+    return {
+      ok: false,
+      detail: `提交 ${sha.slice(0, 7)} 拥有 ${parentShas.length} 个父提交，不支持自动核验`,
+    }
+  }
+  return { ok: true, commits }
+}
+
+/**
+ * 非破坏式探查远端分支头变更：仅 fetch 到私有临时 refs（不改动本地 HEAD 或工作区），
+ * 区分快进纯基线合并、可信外部提交、并发纯基线合并及非快进改写。
+ */
+export async function inspectRemoteBranchDrift(
+  input: InspectRemoteBranchDriftInput,
+): Promise<Result<RemoteBranchDriftInspection>> {
+  if (!validBranch(input.headBranch))
+    return err(makeError('SCHEMA_VIOLATION', `不允许的 head 分支：${input.headBranch}`))
+  if (!validBaseBranch(input.baseBranch))
+    return err(makeError('SCHEMA_VIOLATION', `不允许的 base 分支：${input.baseBranch}`))
+  if (!/^[a-f0-9]{40}$/.test(input.localHeadSha))
+    return err(
+      makeError('SCHEMA_VIOLATION', `localHeadSha 必须是 40 位 SHA：${input.localHeadSha}`),
+    )
+
+  let token: string | undefined
+  if (input.token !== undefined) {
+    token = input.token ?? undefined
+  } else {
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    token = parsed.ok ? await resolveGitHubToken(parsed.value.host) : undefined
+  }
+
+  const safeArgs = [
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-C',
+    input.worktreePath,
+  ]
+  const env = gitEnv(input.remoteUrl, token)
+
+  const remoteInspect = await lsRemote(
+    {
+      worktreePath: input.worktreePath,
+      remoteUrl: input.remoteUrl,
+      headBranch: input.headBranch,
+    },
+    token,
+  )
+  if (!remoteInspect.ok) return remoteInspect
+
+  const refSpecs =
+    remoteInspect.value.state === 'present'
+      ? [
+          `+refs/heads/${input.headBranch}:refs/keel/inspect/remote-head`,
+          `+refs/heads/${input.baseBranch}:refs/keel/inspect/remote-base`,
+        ]
+      : [`+refs/heads/${input.baseBranch}:refs/keel/inspect/remote-base`]
+  try {
+    await run('git', [...safeArgs, 'fetch', '--no-tags', input.remoteUrl, ...refSpecs], {
+      encoding: 'utf8',
+      env,
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: 60_000,
+    })
+  } catch (error) {
+    return failure(error, token, 'git fetch 远端分支头失败')
+  }
+
+  const remoteBaseSha = await resolveGitRefSha(safeArgs, 'refs/keel/inspect/remote-base')
+  if (remoteBaseSha === null) {
+    return err(makeError('PROTOCOL_ERROR', '无法解析远端 base 分支 SHA'))
+  }
+  if (remoteInspect.value.state === 'absent') {
+    return ok({ status: 'remote_absent', remoteBaseSha })
+  }
+  const remoteHeadSha = await resolveGitRefSha(safeArgs, 'refs/keel/inspect/remote-head')
+  if (remoteHeadSha === null) {
+    return err(makeError('PROTOCOL_ERROR', '无法解析远端 head 分支 SHA'))
+  }
+  if (remoteHeadSha === input.localHeadSha) {
+    return ok({ status: 'up_to_date', remoteHeadSha, remoteBaseSha })
+  }
+
+  const fastForward = await isGitAncestor(safeArgs, input.localHeadSha, remoteHeadSha)
+  if (fastForward) {
+    const classified = await classifyCommitRange(
+      safeArgs,
+      input.localHeadSha,
+      remoteHeadSha,
+      remoteBaseSha,
+    )
+    if (!classified.ok) {
+      return ok({
+        status: 'unsupported_merge',
+        remoteHeadSha,
+        remoteBaseSha,
+        detail: classified.detail,
+      })
+    }
+    let commits = classified.commits
+    let latestSyncedBaseSha: string | null = null
+    for (const commit of commits) {
+      if (commit.syncedBaseSha !== undefined) latestSyncedBaseSha = commit.syncedBaseSha
+    }
+    if (commits.length === 0 && (await isGitAncestor(safeArgs, remoteHeadSha, remoteBaseSha))) {
+      commits = [
+        {
+          sha: remoteHeadSha,
+          kind: 'pure_base_merge',
+          authorName: 'base',
+          authorEmail: 'base@invalid',
+          committerName: 'base',
+          committerEmail: 'base@invalid',
+          subject: 'fast-forward along base branch',
+          parentShas: [input.localHeadSha],
+          syncedBaseSha: remoteHeadSha,
+          changedFiles: [],
+        },
+      ]
+      latestSyncedBaseSha = remoteHeadSha
+    }
+    return ok({
+      status: 'drifted',
+      topology: 'fast_forward',
+      anchorSha: input.localHeadSha,
+      remoteHeadSha,
+      remoteBaseSha,
+      pureBaseOnly: commits.every((commit) => commit.kind === 'pure_base_merge'),
+      latestSyncedBaseSha,
+      commits,
+    })
+  }
+
+  const prev = input.previousPushedHeadSha
+  if (
+    typeof prev === 'string' &&
+    /^[a-f0-9]{40}$/.test(prev) &&
+    (await isGitAncestor(safeArgs, prev, input.localHeadSha)) &&
+    (await isGitAncestor(safeArgs, prev, remoteHeadSha))
+  ) {
+    const classified = await classifyCommitRange(safeArgs, prev, remoteHeadSha, remoteBaseSha)
+    if (
+      classified.ok &&
+      classified.commits.length > 0 &&
+      classified.commits.every((commit) => commit.kind === 'pure_base_merge')
+    ) {
+      let latestSyncedBaseSha: string | null = null
+      for (const commit of classified.commits) {
+        if (commit.syncedBaseSha !== undefined) latestSyncedBaseSha = commit.syncedBaseSha
+      }
+      return ok({
+        status: 'drifted',
+        topology: 'concurrent_pure_base_merge',
+        anchorSha: prev,
+        remoteHeadSha,
+        remoteBaseSha,
+        pureBaseOnly: true,
+        latestSyncedBaseSha,
+        commits: classified.commits,
+      })
+    }
+  }
+
+  return ok({ status: 'non_fast_forward', remoteHeadSha, remoteBaseSha })
+}
+
+export type LocalBranchDriftInspection =
+  | { readonly status: 'up_to_date' }
+  | { readonly status: 'non_fast_forward' }
+  | { readonly status: 'unsupported_merge'; readonly detail: string }
+  | {
+      readonly status: 'drifted'
+      readonly anchorSha: string
+      readonly headSha: string
+      readonly pureBaseOnly: boolean
+      readonly latestSyncedBaseSha: string | null
+      readonly commits: readonly BranchDriftCommitInfo[]
+    }
+
+/** 仅读本地对象库核对工作树本地分支推进（例如 review/land 前被外部快进）。 */
+export async function inspectLocalBranchDrift(input: {
+  readonly worktreePath: string
+  readonly expectedInputSha: string
+  readonly localHeadSha: string
+  readonly baseBranch: string
+}): Promise<Result<LocalBranchDriftInspection>> {
+  if (input.expectedInputSha === input.localHeadSha) {
+    return ok({ status: 'up_to_date' })
+  }
+  const safeArgs = [
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-C',
+    input.worktreePath,
+  ]
+  if (!(await isGitAncestor(safeArgs, input.expectedInputSha, input.localHeadSha))) {
+    return ok({ status: 'non_fast_forward' })
+  }
+  const syncBaseSha =
+    (await resolveGitRefSha(safeArgs, 'refs/keel/sync-base')) ??
+    (await resolveGitRefSha(safeArgs, `refs/remotes/origin/${input.baseBranch}`))
+  const classified = await classifyCommitRange(
+    safeArgs,
+    input.expectedInputSha,
+    input.localHeadSha,
+    syncBaseSha,
+  )
+  if (!classified.ok) {
+    return ok({ status: 'unsupported_merge', detail: classified.detail })
+  }
+  let latestSyncedBaseSha: string | null = null
+  for (const commit of classified.commits) {
+    if (commit.syncedBaseSha !== undefined) latestSyncedBaseSha = commit.syncedBaseSha
+  }
+  return ok({
+    status: 'drifted',
+    anchorSha: input.expectedInputSha,
+    headSha: input.localHeadSha,
+    pureBaseOnly: classified.commits.every((commit) => commit.kind === 'pure_base_merge'),
+    latestSyncedBaseSha,
+    commits: classified.commits,
+  })
+}
+
+export type ApplyVerifiedHeadDriftResult =
+  | { readonly status: 'applied'; readonly headSha: string; readonly syncedBaseSha?: string }
+  | {
+      readonly status: 'merged_concurrent_base'
+      readonly headSha: string
+      readonly syncedBaseSha: string
+    }
+  | {
+      readonly status: 'conflict'
+      readonly conflictFiles: readonly string[]
+      readonly syncedBaseSha: string
+    }
+
+/**
+ * 仅在 Control Plane 完成来源、scope、红线与授权校验后，将已 fetch 到私有引用的远端变更落到本地 worktree。
+ */
+export async function applyVerifiedHeadDriftToWorktree(input: {
+  readonly worktreePath: string
+  readonly headBranch: string
+  readonly localHeadSha: string
+  readonly remoteHeadSha: string
+  readonly remoteBaseSha: string
+  readonly topology: 'fast_forward' | 'concurrent_pure_base_merge'
+  readonly latestSyncedBaseSha: string | null
+}): Promise<Result<ApplyVerifiedHeadDriftResult>> {
+  const safeArgs = [
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-C',
+    input.worktreePath,
+  ]
+  const currentHead = await resolveGitRefSha(safeArgs, 'HEAD')
+  if (currentHead !== input.localHeadSha) {
+    return err(
+      makeError(
+        'CONFLICT',
+        `应用分支头变更前工作树 HEAD ${currentHead ?? '未知'} 与预期 ${input.localHeadSha} 不一致`,
+      ),
+    )
+  }
+  const currentBranch = (
+    await run('git', [...safeArgs, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 15_000,
+    })
+  ).stdout.trim()
+  if (currentBranch !== input.headBranch) {
+    return err(
+      makeError('CONFLICT', `工作树分支 ${currentBranch} 与预期 ${input.headBranch} 不一致`),
+    )
+  }
+  const dirty = (
+    await run('git', [...safeArgs, 'status', '--porcelain', '--untracked-files=normal'], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 15_000,
+    })
+  ).stdout.trim()
+  if (dirty !== '') {
+    return err(makeError('WORKSPACE_ERROR', '工作树存在未提交改动，拒绝覆盖'))
+  }
+
+  const effectiveBaseSha = input.latestSyncedBaseSha ?? input.remoteBaseSha
+  if (input.topology === 'fast_forward') {
+    if (!(await isGitAncestor(safeArgs, input.localHeadSha, input.remoteHeadSha))) {
+      return err(makeError('CONFLICT', '远端分支不再是本地分支的 fast-forward 后代'))
+    }
+    try {
+      await run('git', [...safeArgs, 'merge', '--ff-only', input.remoteHeadSha], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 30_000,
+      })
+    } catch (error) {
+      return failure(error, undefined, 'fast-forward 本地工作树失败')
+    }
+    if (input.latestSyncedBaseSha !== null) {
+      await run(
+        'git',
+        [...safeArgs, 'update-ref', 'refs/keel/sync-base', input.latestSyncedBaseSha],
+        {
+          encoding: 'utf8',
+          env: baseEnv(),
+          timeout: 15_000,
+        },
+      ).catch(() => undefined)
+    }
+    return ok({
+      status: 'applied',
+      headSha: input.remoteHeadSha,
+      ...(input.latestSyncedBaseSha === null ? {} : { syncedBaseSha: input.latestSyncedBaseSha }),
+    })
+  }
+
+  const env = {
+    ...baseEnv(),
+    GIT_AUTHOR_NAME: 'Keel Managed Gateway',
+    GIT_AUTHOR_EMAIL: 'keel-managed@invalid',
+    GIT_COMMITTER_NAME: 'Keel Managed Gateway',
+    GIT_COMMITTER_EMAIL: 'keel-managed@invalid',
+  }
+  try {
+    await run('git', [...safeArgs, 'merge', '--no-edit', '--no-ff', input.remoteHeadSha], {
+      encoding: 'utf8',
+      env,
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: 30_000,
+    })
+    const mergedHead = await resolveGitRefSha(safeArgs, 'HEAD')
+    if (mergedHead === null) {
+      return err(makeError('PROTOCOL_ERROR', '并发基线合并后 HEAD 不是完整 40 位 SHA'))
+    }
+    await run('git', [...safeArgs, 'update-ref', 'refs/keel/sync-base', effectiveBaseSha], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 15_000,
+    }).catch(() => undefined)
+    return ok({
+      status: 'merged_concurrent_base',
+      headSha: mergedHead,
+      syncedBaseSha: effectiveBaseSha,
+    })
+  } catch (error) {
+    let conflictFiles: string[] = []
+    try {
+      const diff = await run('git', [...safeArgs, 'diff', '--name-only', '--diff-filter=U', '-z'], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 15_000,
+      })
+      conflictFiles = [...new Set(diff.stdout.split('\0'))].filter((entry) => entry !== '').sort()
+    } catch {
+      conflictFiles = []
+    }
+    await run('git', [...safeArgs, 'merge', '--abort'], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 15_000,
+    }).catch(() => undefined)
+    if (conflictFiles.length > 0) {
+      return ok({ status: 'conflict', conflictFiles, syncedBaseSha: effectiveBaseSha })
+    }
+    return failure(error, undefined, '合并并发远端基线更新失败')
+  }
+}

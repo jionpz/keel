@@ -17,6 +17,7 @@ import {
   type RepoCommitPolicy,
 } from '../../shared/commit-policy.js'
 import type { ElevatedReviewMode, MergeMethod } from '../../shared/redline-policy.js'
+import { normalizeTrustedSpecAuthors } from '../trusted-comments.js'
 import type { ActionAuthorization } from './action-authorization.js'
 import { actionTargetDigest } from './action-protocol.js'
 import { insertCheckTarget } from './check-store.js'
@@ -214,7 +215,12 @@ export async function enqueueActionIntent(
     const completionTarget = taskRow?.completion_target ?? 'pr_ready'
     await c.query(
       `UPDATE managed_ticket_task SET status='WAITING_GATEWAY',
-         handoff=$2::jsonb,lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=$3
+         handoff=(COALESCE(handoff,'{}'::jsonb)
+           - 'infra_backoff' - 'rework_envelope' - 'ci_rework' - 'pr_rework'
+           - 'merge_sync_conflict' - 'check_gate' - 'merge_intent' - 'merge_gate'
+           - 'redline_downgrade' - 'elevated_review_downgrade'
+           - 'commit_policy_downgrade' - 'pr_review_limit_downgrade') || $2::jsonb,
+         lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=$3
        WHERE id=$1`,
       [
         input.task_id,
@@ -452,6 +458,7 @@ export interface RepoActionBinding {
   readonly elevated_paths: readonly string[] | null
   readonly elevated_review_profile: string | null
   readonly elevated_review_passes: number
+  readonly trusted_spec_authors: readonly string[]
   readonly commit_policy: RepoCommitPolicy
 }
 
@@ -461,10 +468,13 @@ export async function getRepoBinding(
 ): Promise<RepoActionBinding | null> {
   const run = async (c: PoolClient): Promise<RepoActionBinding | null> => {
     const row = (
-      await c.query<Omit<RepoActionBinding, 'commit_policy'> & Record<string, unknown>>(
+      await c.query<
+        Omit<RepoActionBinding, 'commit_policy' | 'trusted_spec_authors'> & Record<string, unknown>
+      >(
         `SELECT remote_url, default_branch, default_scope_paths, merge_method, delete_branch_on_merge,
                 protected_paths, max_auto_merge_files,
                 elevated_review, elevated_paths, elevated_review_profile, elevated_review_passes,
+                trusted_spec_authors,
                 ${COMMIT_POLICY_COLUMNS.join(', ')}
          FROM repo WHERE id=$1`,
         [repoId],
@@ -484,6 +494,7 @@ export async function getRepoBinding(
       elevated_paths: row.elevated_paths ?? null,
       elevated_review_profile: row.elevated_review_profile ?? null,
       elevated_review_passes: row.elevated_review_passes,
+      trusted_spec_authors: normalizeTrustedSpecAuthors(row.trusted_spec_authors),
       commit_policy: parsedPolicy.ok ? parsedPolicy.value : {},
     }
   }
@@ -884,6 +895,7 @@ export async function settleActionFailure(
   status: 'FAILED' | 'UNCERTAIN',
   error: string,
   now: string,
+  options: { readonly pauseTask?: boolean } = {},
 ): Promise<Result<ManagedActionOutboxRecord>> {
   return asRole('keel_control', async (c) => {
     const updated = await c.query<Record<string, unknown>>(
@@ -902,7 +914,14 @@ export async function settleActionFailure(
         [permit.id],
       )
     }
-    await pauseActionTaskIfInGatewayInTx(c, claim.intent.task_id, `ACTION_${status}: ${error}`, now)
+    if (options.pauseTask !== false) {
+      await pauseActionTaskIfInGatewayInTx(
+        c,
+        claim.intent.task_id,
+        `ACTION_${status}: ${error}`,
+        now,
+      )
+    }
     await ticketEvent(c, claim.intent.task_id, `ManagedAction${status}`, {
       outboxId: claim.outbox.id,
       permitId: permit.id,

@@ -692,6 +692,41 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     to: 'READY',
     guardText: '人工覆盖合并态决策恢复任务执行',
   },
+  {
+    id: 'MT-054',
+    from: 'WAITING_GATEWAY',
+    trigger: 'HeadDriftReverify',
+    to: 'READY',
+    guardText: '远端分支头安全变更，失效旧证据并重跑验证门禁',
+  },
+  {
+    id: 'MT-055',
+    from: 'WAITING_GATEWAY',
+    trigger: 'HeadDriftNeedsHuman',
+    to: 'WAITING_HUMAN',
+    guardText: '远端分支头变更越权或超限，保留现场升级人工',
+  },
+  {
+    id: 'MT-056',
+    from: 'PR_READY',
+    trigger: 'HeadDriftReverify',
+    to: 'READY',
+    guardText: 'PR 分支头或基线安全变更，失效旧证据并重跑验证门禁',
+  },
+  {
+    id: 'MT-057',
+    from: 'MERGING',
+    trigger: 'BranchSyncOrDriftReverify',
+    to: 'READY',
+    guardText: '合并前分支落后或分支头安全变更，退回重验或解冲突',
+  },
+  {
+    id: 'MT-058',
+    from: 'PAUSED',
+    trigger: 'HeadDriftNeedsHuman',
+    to: 'WAITING_HUMAN',
+    guardText: '暂停态对账发现分支头变更越权或超限，升级人工',
+  },
 ] as const
 
 export type ManagedWorkflowTrigger = (typeof MANAGED_WORKFLOW_TRANSITIONS)[number]['trigger']

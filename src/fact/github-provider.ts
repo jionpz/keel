@@ -37,6 +37,8 @@ import type {
 } from '../contracts/git-provider.js'
 import type { IssueComment, IssueCommentPage, IssueGateway } from '../contracts/issue-gateway.js'
 import type {
+  PullRequestCommitInput,
+  PullRequestCommitProvenance,
   PullRequestFile,
   PullRequestState,
   PullRequestStateGateway,
@@ -909,6 +911,101 @@ export class GitHubProvider
     return ok(files)
   }
 
+  /**
+   * 读取单个提交的作者、提交者、父提交与仓库协作者权限，供分支头变更可信性核对。
+   */
+  async inspectCommit(input: PullRequestCommitInput): Promise<Result<PullRequestCommitProvenance>> {
+    if (!validHeadSha(input.sha)) {
+      return err(makeError('SCHEMA_VIOLATION', `commit SHA 必须是完整 40 位：${input.sha}`))
+    }
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    const { host, owner, repo } = parsed.value
+    const slug = `${owner}/${repo}`
+    const response = await this.request(host, `/repos/${slug}/commits/${input.sha}`)
+    if (!response.ok) return response
+    if (response.value.status !== 200) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          `读取提交 ${input.sha.slice(0, 7)} 返回非预期状态 HTTP ${response.value.status}`,
+        ),
+      )
+    }
+    const raw = response.value.json as {
+      sha?: unknown
+      author?: { login?: unknown } | null
+      committer?: { login?: unknown } | null
+      commit?: {
+        author?: { name?: unknown; email?: unknown } | null
+        verification?: { verified?: unknown } | null
+      } | null
+      parents?: readonly { sha?: unknown }[]
+    } | null
+    if (raw === null || typeof raw !== 'object' || raw.sha !== input.sha) {
+      return err(makeError('PROTOCOL_ERROR', `GitHub 提交 ${input.sha} 响应缺少准确 SHA`))
+    }
+    const authorLogin =
+      typeof raw.author?.login === 'string' && raw.author.login.trim() !== ''
+        ? raw.author.login.trim()
+        : null
+    const committerLogin =
+      typeof raw.committer?.login === 'string' && raw.committer.login.trim() !== ''
+        ? raw.committer.login.trim()
+        : null
+    const authorName =
+      typeof raw.commit?.author?.name === 'string' && raw.commit.author.name.trim() !== ''
+        ? raw.commit.author.name.trim()
+        : null
+    const authorEmail =
+      typeof raw.commit?.author?.email === 'string' && raw.commit.author.email.trim() !== ''
+        ? raw.commit.author.email.trim()
+        : null
+    const parentShas = Array.isArray(raw.parents)
+      ? raw.parents
+          .map((parent) => (typeof parent?.sha === 'string' ? parent.sha : ''))
+          .filter((sha) => validHeadSha(sha))
+      : []
+
+    let permission: PullRequestCommitProvenance['permission']
+    if (authorLogin !== null && authorLogin !== 'web-flow') {
+      const permRes = await this.request(
+        host,
+        `/repos/${slug}/collaborators/${encodeURIComponent(authorLogin)}/permission`,
+      )
+      if (permRes.ok) {
+        if (permRes.value.status === 200) {
+          const permRaw = (permRes.value.json as { permission?: unknown } | null)?.permission
+          if (
+            permRaw === 'admin' ||
+            permRaw === 'maintain' ||
+            permRaw === 'write' ||
+            permRaw === 'triage' ||
+            permRaw === 'read' ||
+            permRaw === 'none'
+          ) {
+            permission = permRaw
+          }
+        } else if (permRes.value.status === 404 || permRes.value.status === 403) {
+          permission = 'none'
+        }
+      }
+    }
+
+    return ok({
+      sha: raw.sha,
+      authorLogin,
+      committerLogin,
+      authorName,
+      authorEmail,
+      ...(permission === undefined ? {} : { permission }),
+      ...(typeof raw.commit?.verification?.verified === 'boolean'
+        ? { verified: raw.commit.verification.verified }
+        : {}),
+      parentShas,
+    })
+  }
+
   async waitForCi(input: CiWaitInput): Promise<Result<'passed' | 'failed'>> {
     const deadline = Date.now() + this.pollTimeoutMs
     let unreportedSince: number | undefined
@@ -1549,7 +1646,12 @@ export class GitHubProvider
     const before = await this.pullRequestObservation(host, slug, input.prNumber)
     if (!before.ok) return before
     if (input.expectedHeadSha !== undefined && input.expectedHeadSha !== before.value.headSha)
-      return err(makeError('CONFLICT', 'PR head 与 required checks 的目标 SHA 不一致'))
+      return err(
+        makeError(
+          'CONFLICT',
+          `PR_HEAD_DRIFT: PR #${before.value.number} head SHA ${before.value.headSha} 与目标 SHA ${input.expectedHeadSha} 不一致`,
+        ),
+      )
 
     const facts: RequiredCheckFact[] = []
     const required = new Set(input.requiredChecks)

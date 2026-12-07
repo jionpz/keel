@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg'
 import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
+import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type { RequiredCheckFailureSummary } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
 import { type MergeBranchSyncResult, syncTicketBranchWithBase } from '../../fact/git-push.js'
@@ -16,6 +17,7 @@ import {
   type ManagedCheckTargetRecord,
 } from './check-store.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
+import { reconcileTicketHeadDrift } from './head-drift.js'
 import { buildReworkHandoffPatch, type CiReworkHandoff } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
@@ -31,6 +33,8 @@ export interface RecoverFailedPrChecksResult {
 export interface RecoverFailedPrChecksOptions {
   readonly taskId?: string
   readonly ciReworkLimit?: number
+  readonly headDriftLimit?: number
+  readonly pullRequestStates?: PullRequestStateGateway
   readonly now?: () => string
   readonly syncBranch?: typeof syncTicketBranchWithBase
 }
@@ -186,12 +190,18 @@ async function selectRecoverableTarget(
          AND t.pending_decision_id IS NULL
          AND t.lease_token IS NULL
          AND ct.status='FAILED'
-         AND ct.failure_kind IN ('CHECK_RED', 'PR_CONFLICT')
+         AND ct.failure_kind IN ('CHECK_RED', 'PR_CONFLICT', 'PR_HEAD_DRIFT')
          AND ct.lease_token IS NULL
          AND NOT EXISTS (
            SELECT 1 FROM managed_ticket_event e
            WHERE e.task_id=t.id
-             AND e.type IN ('ManagedCiReworkRequested', 'ManagedCiReworkEscalated')
+             AND e.type IN (
+               'ManagedCiReworkRequested',
+               'ManagedCiReworkEscalated',
+               'ManagedHeadDriftAdopted',
+               'ManagedHeadDriftRejected',
+               'ManagedBranchSyncReverifyRequested'
+             )
              AND e.payload->>'targetId' = ct.id::text
          )
        ORDER BY t.updated_at, t.id
@@ -234,6 +244,31 @@ export async function recoverFailedPrChecks(
       lockCheckTargetForRecovery(c, candidate.targetId),
     )
     if (previewTarget === null) return ok(null)
+
+    if (previewTarget.failure_kind === 'PR_HEAD_DRIFT') {
+      const reconciled = await reconcileTicketHeadDrift({
+        taskId: candidate.task.id,
+        remoteUrl: previewTarget.remote_url,
+        baseBranch: previewTarget.base_branch,
+        headBranch: previewTarget.head_branch,
+        prNumber: previewTarget.pr_number,
+        targetId: previewTarget.id,
+        trigger: 'check_gateway',
+        ...(options.pullRequestStates === undefined
+          ? {}
+          : { pullRequestStates: options.pullRequestStates }),
+        ...(options.headDriftLimit === undefined ? {} : { headDriftLimit: options.headDriftLimit }),
+        now: nowFn(),
+      })
+      if (!reconciled.ok) return reconciled
+      if (reconciled.value.outcome === 'adopted_reverify') {
+        return ok({ taskId: candidate.task.id, status: 'READY', stage: 'land' })
+      }
+      if (reconciled.value.outcome === 'rejected_waiting_human') {
+        return ok({ taskId: candidate.task.id, status: 'WAITING_HUMAN', stage: 'land' })
+      }
+      return ok(null)
+    }
 
     const willRework =
       candidate.ciReworkCount < limit && candidate.task.attempts < candidate.task.max_attempts
@@ -286,7 +321,13 @@ export async function recoverFailedPrChecks(
       const alreadyHandled = await c.query(
         `SELECT 1 FROM managed_ticket_event
          WHERE task_id=$1
-           AND type IN ('ManagedCiReworkRequested', 'ManagedCiReworkEscalated')
+           AND type IN (
+             'ManagedCiReworkRequested',
+             'ManagedCiReworkEscalated',
+             'ManagedHeadDriftAdopted',
+             'ManagedHeadDriftRejected',
+             'ManagedBranchSyncReverifyRequested'
+           )
            AND payload->>'targetId'=$2
          LIMIT 1`,
         [task.id, target.id],
@@ -325,6 +366,12 @@ export async function recoverFailedPrChecks(
           syncedOutcome.status !== 'up_to_date'
         ) {
           const prevSync = asRecord(asRecord(task.handoff)?.merge_sync)
+          const executeCommitSha =
+            typeof prevSync?.execute_commit_sha === 'string'
+              ? prevSync.execute_commit_sha
+              : typeof prevSync?.previous_head_sha === 'string'
+                ? prevSync.previous_head_sha
+                : target.head_sha
           const nextSyncCount = (typeof prevSync?.count === 'number' ? prevSync.count : 0) + 1
           if (syncedOutcome.status === 'synced') {
             if (workflowNode !== undefined) {
@@ -371,11 +418,13 @@ export async function recoverFailedPrChecks(
               [
                 task.id,
                 JSON.stringify({
+                  head_sha: syncedOutcome.headSha,
                   merge_sync: {
                     count: nextSyncCount,
                     base_sha: syncedOutcome.baseSha,
                     synced_head_sha: syncedOutcome.headSha,
                     previous_head_sha: target.head_sha,
+                    execute_commit_sha: executeCommitSha,
                     conflict: false,
                     synced_at: checkedAt,
                   },
@@ -391,13 +440,11 @@ export async function recoverFailedPrChecks(
               previousHeadSha: target.head_sha,
               syncedHeadSha: syncedOutcome.headSha,
             })
-            await ticketEvent(c, task.id, 'ManagedCiReworkRequested', {
+            await ticketEvent(c, task.id, 'ManagedBranchSyncReverifyRequested', {
               targetId: target.id,
               prNumber: target.pr_number,
               prUrl: target.pr_url,
               headSha: target.head_sha,
-              round: ciReworkCount + 1,
-              limit,
               reason: 'pr_conflict_synced',
               baseSha: syncedOutcome.baseSha,
               syncedHeadSha: syncedOutcome.headSha,

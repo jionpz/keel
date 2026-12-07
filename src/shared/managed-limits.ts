@@ -5,6 +5,10 @@ export const MANAGED_STAGE_CLEANUP_MS = 5_000
 /** 远端 PR required checks 失败后允许免审批自动回流修复重推的默认上限。 */
 export const MANAGED_TICKET_CI_REWORK_LIMIT = 2
 
+/** 远端/本地分支头变更允许免审批自动重验的独立上限与退避阶梯（不占用代码返工次数）。 */
+export const MANAGED_TICKET_HEAD_DRIFT_LIMIT = 3
+export const MANAGED_HEAD_DRIFT_BACKOFF_SECONDS = [0, 15, 60] as const
+
 /**
  * 执行租约秒数 = 单次运行的最长墙钟 + 清理等待 + 60 秒余量。
  *
