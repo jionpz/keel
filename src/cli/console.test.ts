@@ -688,9 +688,20 @@ describe('keel console 读写 API', () => {
       const statsBody = (await statsRes.json()) as {
         funnel?: { completed: number }
         service_health?: unknown[]
+        autonomy?: {
+          verdict: string
+          thresholds?: { min_authorized_tasks: number }
+          sample_gap?: { tasks_remaining: number; window_days_remaining: number }
+          improvement_backlog?: unknown[]
+        }
       }
       expect(statsBody.funnel).toBeDefined()
       expect(Array.isArray(statsBody.service_health)).toBe(true)
+      expect(statsBody.autonomy?.verdict).toBe('INSUFFICIENT_SAMPLE')
+      expect(statsBody.autonomy?.thresholds?.min_authorized_tasks).toBe(300)
+      expect(statsBody.autonomy?.sample_gap?.window_days_remaining).toBe(0)
+      expect(statsBody.autonomy?.sample_gap?.tasks_remaining).toBe(300)
+      expect(Array.isArray(statsBody.autonomy?.improvement_backlog)).toBe(true)
       expect((await api('/api/tasks')).status).toBe(404)
       expect((await api(`/api/tasks/${TASK_ID}`)).status).toBe(404)
     })
@@ -730,6 +741,17 @@ describe('keel console 读写 API', () => {
         calls.push(`reobserveChecks ${ticketTaskId}`)
         return { status: 200, body: { ok: true, status: 'CHECKING' } }
       },
+      async superviseTicket(ticketTaskId) {
+        calls.push(`superviseTicket ${ticketTaskId}`)
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            worked: true,
+            result: { kind: 'deterministic_recovery', status: 'RESCUED', taskId: ticketTaskId },
+          },
+        }
+      },
       async workflowRetry(workflowId, nodeKey) {
         calls.push(`workflowRetry ${workflowId} ${nodeKey ?? ''}`)
         return { status: 200, body: { ok: true, workflowId, status: 'READY' } }
@@ -749,29 +771,36 @@ describe('keel console 读写 API', () => {
         (await post(`/api/tickets/${TASK_ID}/reconcile-pr`, {}, { 'x-keel-console': '' })).status,
       ).toBe(403)
       expect(
+        (await post(`/api/tickets/${TASK_ID}/supervise`, {}, { 'x-keel-console': '' })).status,
+      ).toBe(403)
+      expect(
         (await post(`/api/workflows/${TASK_ID}/retry`, {}, { 'x-keel-console': '' })).status,
       ).toBe(403)
 
       // 非法 UUID 与非法方法
       expect((await post('/api/tickets/not-uuid/reconcile-pr')).status).toBe(404)
+      expect((await post('/api/tickets/not-uuid/supervise')).status).toBe(404)
       expect((await api(`/api/workflows/${TASK_ID}/retry`, { method: 'GET' })).status).toBe(405)
 
       // 合法请求正常转发
       expect((await post(`/api/tickets/${TASK_ID}/reconcile-pr`, {})).status).toBe(200)
       expect((await post(`/api/tickets/${TASK_ID}/reobserve-checks`, {})).status).toBe(200)
+      expect((await post(`/api/tickets/${TASK_ID}/supervise`, {})).status).toBe(200)
       expect((await post(`/api/workflows/${TASK_ID}/retry`, { node_key: 'n-1' })).status).toBe(200)
 
       expect(calls).toEqual([
         `reconcilePr ${TASK_ID}`,
         `reobserveChecks ${TASK_ID}`,
+        `superviseTicket ${TASK_ID}`,
         `workflowRetry ${TASK_ID} n-1`,
       ])
     })
 
-    // 鉴权与四道写校验矩阵覆盖 reconcile-pr / reobserve-checks / workflows/:id/retry
+    // 鉴权与四道写校验矩阵覆盖 reconcile-pr / reobserve-checks / supervise / workflows/:id/retry
     const writeEndpoints = [
       `/api/tickets/${TASK_ID}/reconcile-pr`,
       `/api/tickets/${TASK_ID}/reobserve-checks`,
+      `/api/tickets/${TASK_ID}/supervise`,
       `/api/workflows/${TASK_ID}/retry`,
     ]
     await withServer(

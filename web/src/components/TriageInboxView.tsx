@@ -7,6 +7,7 @@ import {
   FireOutlined,
   ReloadOutlined,
   RightOutlined,
+  RobotOutlined,
   SafetyCertificateOutlined,
   SyncOutlined,
 } from '@ant-design/icons'
@@ -134,6 +135,35 @@ function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEn
     }
   }
 
+  if (item.status === 'PAUSED') {
+    const errText = (item.ticket_error ?? '').trim()
+    if (errText.startsWith('SYSTEMIC_ISSUE_WAIT:#')) {
+      return null
+    }
+    if (errText.startsWith('PAUSED:')) {
+      return {
+        item,
+        lane: 'human',
+        priority: 22,
+        badgeLabel: '人工已暂停',
+        badgeColor: 'warning',
+        reasonText: humanizeStatusPrefix(
+          item.ticket_error || '任务已由操作者显式暂停，等待人工恢复或诊断。',
+        ),
+      }
+    }
+    return {
+      item,
+      lane: 'anomaly',
+      priority: 28,
+      badgeLabel: '系统暂停待救援',
+      badgeColor: 'error',
+      reasonText: humanizeStatusPrefix(
+        item.ticket_error || '任务处于暂停且缺少自动出口，可触发天问诊断救援。',
+      ),
+    }
+  }
+
   return null
 }
 
@@ -198,7 +228,7 @@ export function TriageInboxView({
 
   const handleQuickAction = async (
     ticketTaskId: string,
-    endpoint: 'reconcile-pr' | 'reobserve-checks',
+    endpoint: 'reconcile-pr' | 'reobserve-checks' | 'supervise',
     successMsg: string,
   ) => {
     setBusyId(`${ticketTaskId}:${endpoint}`)
@@ -519,6 +549,25 @@ export function TriageInboxView({
                             }
                           >
                             重新检查 CI
+                          </Button>
+                        ) : null}
+                        {ticketTaskId &&
+                        (itemLane === 'anomaly' ||
+                          item.status === 'PAUSED' ||
+                          item.status === 'PR_CHECKS_FAILED') ? (
+                          <Button
+                            size="small"
+                            icon={<RobotOutlined />}
+                            loading={busyId === `${ticketTaskId}:supervise`}
+                            onClick={() =>
+                              void handleQuickAction(
+                                ticketTaskId,
+                                'supervise',
+                                '已触发天问主动监督诊断与救援',
+                              )
+                            }
+                          >
+                            天问诊断救援
                           </Button>
                         ) : null}
                         <Button

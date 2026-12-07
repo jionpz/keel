@@ -823,4 +823,56 @@ describe('Zero-Touch Merge 红线仓库配置', () => {
       else process.env.KEEL_MODEL_PROFILES_FILE = prevProfilesFile
     }
   })
+
+  it('既有 legacy 仓库传入 --autonomy-preset high-autonomy 时自动升级 ingress_engine=managed，显式 --ingress-engine 则保留显式值', async () => {
+    const legacyUrl = remote('upgrade-high-autonomy')
+    const initRes = await run([legacyUrl])
+    expect(initRes.exitCode, initRes.stderr).toBeUndefined()
+
+    const setLegacyEngine = async (url: string): Promise<void> => {
+      await asOwner((c) =>
+        c.query("UPDATE repo SET ingress_engine='legacy' WHERE remote_url=$1", [url]),
+      )
+    }
+    const readEngine = async (url: string): Promise<string | undefined> => {
+      const q = await asOwner((c) =>
+        c.query<{ ingress_engine: string; autonomy_preset: string }>(
+          'SELECT ingress_engine, autonomy_preset FROM repo WHERE remote_url=$1',
+          [url],
+        ),
+      )
+      return q.rows[0]?.ingress_engine
+    }
+    await setLegacyEngine(legacyUrl)
+    expect(await readEngine(legacyUrl)).toBe('legacy')
+
+    // 未显式传 --ingress-engine 且开启 high-autonomy 时自动切入 managed
+    const upgraded = await run([
+      legacyUrl,
+      '--autonomy-preset',
+      'high-autonomy',
+      '--owner',
+      'owner-upgrade',
+      '--confirm',
+    ])
+    expect(upgraded.exitCode, upgraded.stderr).toBeUndefined()
+    expect(upgraded.stdout).toContain('ingressEngine: managed')
+    expect(await readEngine(legacyUrl)).toBe('managed')
+
+    // 若已传入显式 --ingress-engine managed 且原本已是 managed，保持一致
+    const explicitUrl = remote('explicit-managed-kept')
+    expect((await run([explicitUrl])).exitCode).toBeUndefined()
+    const explicitRes = await run([
+      explicitUrl,
+      '--ingress-engine',
+      'managed',
+      '--autonomy-preset',
+      'high-autonomy',
+      '--owner',
+      'owner-explicit',
+      '--confirm',
+    ])
+    expect(explicitRes.exitCode, explicitRes.stderr).toBeUndefined()
+    expect(await readEngine(explicitUrl)).toBe('managed')
+  })
 })

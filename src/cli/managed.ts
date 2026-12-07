@@ -1,6 +1,7 @@
 /** managed 控制面人工排障、授权与运维 CLI。 */
 
 import { readFileSync } from 'node:fs'
+import type { ManagedTicketDecisionRunner } from '../contracts/managed.js'
 import {
   type ManagedActionGatewayDeps,
   reconcileAction,
@@ -48,12 +49,14 @@ import { parseRemoteUrl } from '../fact/github-remote.js'
 import type { DelegationPolicyVersion } from '../generated/managed.js'
 import { createStopToken, interruptibleSleep } from '../ingress/poller.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
+import { resolveHarness } from './harness-options.js'
 import {
   findManagedIssueWorkflowStatus,
   loadGithubRepos,
   managedIngressPreflight,
   runManagedIssue,
 } from './managed-ingress.js'
+import { createManagedTicketWorker } from './managed-worker.js'
 import { githubPrGatewaysFromEnv } from './pr-gateways.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -165,7 +168,7 @@ action-retry OUTBOX_UUID
 action-checks [--task TASK_UUID] [--id TARGET_UUID]
 action-check-reobserve TARGET_UUID [--request UUID --revision N --option OPTION]
 rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--statement TEXT] [--valid-from TIME] [--valid-until TIME] [--supersedes UUID]
-supervise-once [--task TASK_UUID] [--repo REPO_UUID]
+supervise-once [--task TASK_UUID] [--repo REPO_UUID] [--harness NAME]
 autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--json]
 policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有调用路径。
 日常接入与自动执行统一由 keel serve 驱动。`)
@@ -577,17 +580,26 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         return
       }
       case 'supervise-once': {
-        const flags = parseFlags(rest, ['task', 'repo'])
+        const flags = parseFlags(rest, ['task', 'repo', 'harness'])
         const taskRaw = optional(flags, 'task')
         const repoRaw = optional(flags, 'repo')
+        const harnessRaw = optional(flags, 'harness')
         const taskId = taskRaw === undefined ? undefined : uuid(taskRaw, '--task')
         const repoId = repoRaw === undefined ? undefined : uuid(repoRaw, '--repo')
+        let decide: ManagedTicketDecisionRunner | undefined
+        if (harnessRaw !== undefined) {
+          const resolved = resolveHarness(harnessRaw, undefined)
+          if (!resolved.ok) throw new Error(resolved.error.detail)
+          const worker = await createManagedTicketWorker({ harness: resolved.value })
+          decide = worker.decide
+        }
         const provider = new GitHubProvider()
         const result = await tickTianwenSupervisor(
           {
             actionDeps: actionGatewayDeps(),
             pullRequestStates: provider,
             issueGateway: provider,
+            ...(decide === undefined ? {} : { decide }),
           },
           {
             ...(taskId === undefined ? {} : { taskId }),

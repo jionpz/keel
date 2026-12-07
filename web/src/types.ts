@@ -457,6 +457,110 @@ export interface WorkerHealthItem {
   readonly stale?: boolean
 }
 
+export interface StatsAutonomyCohort {
+  readonly total_tasks: number
+  readonly delivered_unattended: number
+  readonly delivered_with_human: number
+  readonly failed: number
+  readonly cancelled: number
+  readonly timed_out: number
+  readonly waiting_human: number
+  readonly stuck_no_exit: number
+  readonly in_progress: number
+  readonly unattended_delivery_rate: {
+    readonly rate: number
+    readonly numerator: number
+    readonly denominator: number
+    readonly wilson_95_ci: {
+      readonly lower: number
+      readonly upper: number
+    }
+  }
+  readonly human_interventions_total: number
+  readonly human_interventions_per_100_tasks: number
+  readonly human_wait_duration_ms: {
+    readonly count: number
+    readonly total_ms: number
+    readonly p50_ms: number | null
+    readonly p95_ms: number | null
+    readonly max_ms: number | null
+  }
+  readonly auto_rescue: {
+    readonly succeeded: number
+    readonly total: number
+    readonly rate: number | null
+  }
+  readonly permanently_stuck_tasks: {
+    readonly count: number
+    readonly task_ids: readonly string[]
+  }
+  readonly outcome_rates: {
+    readonly failure_rate: number
+    readonly cancel_rate: number
+    readonly timeout_rate: number
+  }
+  readonly recovery_latency_ms: {
+    readonly count: number
+    readonly p50_ms: number | null
+    readonly p95_ms: number | null
+    readonly max_ms: number | null
+  }
+  readonly cost_and_quality: {
+    readonly known_tokens: number
+    readonly known_cost_usd: number
+    readonly unknown_usage_task_count: number
+    readonly post_delivery_rework_count: number
+    readonly unauthorized_high_risk_actions: number
+    readonly quality_gate_bypasses: number
+  }
+}
+
+export interface StatsAutonomyImprovementItem {
+  readonly reason_key: string
+  readonly count: number
+  readonly avoidable_count: number
+  readonly sample_task_ids: readonly string[]
+  readonly suggested_action: string
+}
+
+export interface StatsAutonomyActionableItem {
+  readonly task_id: string
+  readonly request_id: string | null
+  readonly revision: number | null
+  readonly title: string
+  readonly status: string
+  readonly action_category: string | null
+  readonly reason: string
+}
+
+export interface StatsAutonomySummary {
+  readonly verdict: 'PASSED' | 'BELOW_TARGET' | 'INSUFFICIENT_SAMPLE'
+  readonly window: {
+    readonly start: string
+    readonly end: string
+    readonly duration_days: number
+  }
+  readonly authorized_cohort: StatsAutonomyCohort
+  readonly all_tasks: StatsAutonomyCohort
+  readonly thresholds?: {
+    readonly min_window_days: number
+    readonly min_authorized_tasks: number
+    readonly min_unattended_delivery_rate: number
+    readonly max_human_interventions_per_100: number
+    readonly max_permanently_stuck: number
+    readonly max_unauthorized_high_risk_actions: number
+    readonly max_quality_gate_bypasses: number
+  }
+  readonly sample_gap?: {
+    readonly window_days_remaining: number
+    readonly tasks_remaining: number
+  }
+  readonly blockers: readonly string[]
+  readonly next_steps: readonly string[]
+  readonly improvement_backlog?: readonly StatsAutonomyImprovementItem[]
+  readonly actionable_human_items: readonly StatsAutonomyActionableItem[]
+}
+
 export interface StatsResponse {
   readonly days: readonly {
     readonly date: string
@@ -476,6 +580,7 @@ export interface StatsResponse {
   }
   readonly funnel?: StatsFunnel
   readonly service_health?: readonly WorkerHealthItem[]
+  readonly autonomy?: StatsAutonomySummary
   readonly generated_at: string
 }
 
