@@ -1,41 +1,47 @@
-# 后端规范 · 无人值守生产自治评测与故障回放（`#362` / `#365`）
+# 后端规范 · 无人值守生产自治评测与故障回放（`#362` / `#365` / `#378`）
 
-> 本文描述 `src/control/managed/autonomy-evaluation.ts`、接单资格不可篡改盖章、CLI/控制台只读投影以及端到端多故障回放验证边界。架构背景见 [ADR-0023](../../adr/0023-autonomy-first-runtime.md)。
+> 本文描述 `src/control/managed/autonomy-evaluation.ts`、`src/control/managed/autonomy-evaluation-audit.ts`、接单资格不可篡改盖章、历史时点 as-of 重建、全量证据审计与试运行报告模板。架构背景见 [ADR-0023](../../adr/0023-autonomy-first-runtime.md)。
 
 ---
 
-## 1. 接单队列资格盖章（不可事后剔除）
+## 1. 接单队列资格盖章与固定交付期限（不可事后剔除）
 
 - 在创建 `managed_workflow`（`ManagedWorkflowBound` 事件）与 `managed_ticket_task`（`handoff.intake_autonomy_cohort` 与 `ManagedTicketBound` 事件）的同一 Control Plane 事务内调用 `computeIntakeAutonomyCohortInTx`。
-- 判定依据**仅限接单时刻事实**：`repo.autonomy_preset`、当前有效 `managed_delegation_policy`（未撤销、未过期、未被替代）与固定 `completion_target`（`branch_ready` / `pr_ready` / `merged`）。
-- 由于事件表仅允许 `INSERT`，资格快照一经落盘即不可按事后成败修改或剔除；缺乏显式盖章的早期历史记录由评测器严格按 `created_at` 时刻有效策略时间旅行重建（`cohort_source = 'reconstructed_at_intake'`）。
+- 接单即固定写入队列资格、`runtime_version`、`package_digest`、`delivery_slo_ms`、`maturity_deadline_at`（默认 24h）与 `observation_protocol_version`（`keel-autonomy-eval-v2`）。
+- **严格区分到期与未到期**：未到达 `maturity_deadline_at` 的任务独立统计在 `unmatured_tasks` / `unmatured_breakdown`，不提前计入成功分子或失败分母；已到期任务（含到期失败、取消、超时、卡单）一律留在 `matured_tasks` 分母中。
+- 缺少显式盖章的早期记录由评测器按 `created_at` 时刻有效策略（且尊重后继策略生效时间 `valid_from`）进行时间旅行重建（`cohort_source = 'reconstructed_at_intake'`）。
 
 ---
 
-## 2. 双口径指标与严格分母纪律
+## 2. 历史时点（`--until`）As-Of 重建与不可变性
 
-- 同时报告 **`authorized_cohort`**（接单时判定具备自动交付资格）与 **`all_tasks`**（窗口内全部任务）。
-- 窗口 `[since, until)` 内所有任务均计入分母：未完成、失败、取消、超时与无出口卡住任务**绝不剔除**，也不得算作成功分子。
-- 关键指标：
-  1. **无人工成功交付率**：`delivered_unattended / matured_tasks`（到达固定 `completion_target` 且全程 0 人工处置、0 质量门禁绕过、0 未授权高风险动作），附带 95% **Wilson 置信区间**；
-  2. **每百单人工介入次数** 与 **人工等待时长**（数量、总量、P50 / P95 / Max）；
-  3. **自动救援成功率** 与 **恢复延迟**（覆盖 `#361` head drift、`#363` `MT-059` 自动重观测、CI 返工、超时/协议恢复、`UNCERTAIN` 动作对账、`#364` 天问主动监督）；
-  4. **永久无出口任务数**（`permanently_stuck_tasks`，目标 `0`）与失败/取消/超时率；
-  5. **成本与质量门禁指标**：已知 token/cost 汇总（缺失用量诚实计入 `unknown_usage_task_count`，不伪造为 0）、交付后返工计数、未授权高风险动作（目标 `0`）、门禁绕过（目标 `0`）；
-  6. **人工请求归因与改进清单**：逐笔记录实际风险分类、已有恢复尝试、是否可避免及最终结果，并按原因码聚合高频可避免原因输出 `improvement_backlog`。
+- `--until` 查询将 `managed_ticket_event`、`managed_ticket_stage`、`managed_decision_request/resolution`、`managed_action_intent/permit/outbox`、`managed_check_target/observation` 与 `managed_workflow_event` 全部锁定在 `<= until`。
+- 若任务的 `updated_at > until`，评测器**禁止直接读取当前可变表行**，而是按 `seq` 顺序列印重构该任务在 `until` 时刻的历史状态；若检测到 `updated_at > until` 却没有任何事件/阶段/裁决留痕，立即标记 `history_reconstructible = false` 并拒绝认证（fail-closed）。
 
 ---
 
-## 3. 诚实生产准入裁决（严禁降低标准）
+## 3. 双口径指标、父工作流汇总与人工介入去重
 
-生产验收要求同时满足：`window_days >= 30`、`authorized_cohort.matured_tasks >= 300`、`unattended_delivery_rate >= 99%`、`human_interventions_per_100_tasks <= 1`、且 `permanently_stuck_tasks = 0`、`unauthorized_high_risk_actions = 0`、`quality_gate_bypasses = 0`。
-
-- 只要窗口不足 30 天或授权内到期样本不足 300 单，一律输出 `verdict = 'INSUFFICIENT_SAMPLE'` 并给出缺口天数/任务数与统计不确定性，**绝不降低门槛或宣称 99% 已达标**。
+- 同时报告 **`authorized_cohort`**、`all_tasks` 以及 **`parent_delivery`（父工作流与外部 Issue 级汇总）**，防止子票拆分掩盖整体失败。
+- **独立人工介入去重**：按稳定 `intervention_id`（`decision:<request_id>:<revision>` 与 `manual:<operation_id>`）合并审计记录，区分发起请求（`human_requests_opened`）、人工动作（`human_actions_completed`）与真实等待区间；审批加独立手工恢复计为两次，同操作重复审计仅计一次，自动恢复（`mode=supervisor`、带 `code` 的自动暂停、天问恢复）绝不误算人工。
+- **按故障与按救援因果绑定**：通过 `auditRescueCausality` 按 `incident_id` 与 `attempt_id` 追踪每次恢复尝试的验证结果、复发率、延迟与人工代价；仅关闭关联系统修复单而原任务未通过验证交付，不计救援成功。
 
 ---
 
-## 4. 投影入口与自动化故障回放
+## 4. 全量安全审计、来源校验与诚实生产裁决
 
-- **CLI**：`keel managed autonomy-report [--repo <UUID>] [--since ISO] [--until ISO] [--window-days N] [--json]`；`keel status` 摘要展示同一只读投影结果。
+- 对窗口内**全部任务**（含未交付与已交付）独立审计 `action_intent` / `execution_permit` / `managed_delegation_policy` / 最终交付 SHA 上的 `verify`、`review`、`elevated_review`、`check_target` 与 `check_observation` 绑定；证据缺失报告 `UNKNOWN` 阻断认证，绝不默认为零违规。
+- 必须同时满足：观测窗口 `>= 30 天`、实际连续观测跨度 `>= 30 天`、单一运行时版本下真实生产到期授权样本 `>= 300 单`、无合成/回放来源伪装、`history_reconstructible = true`、`evidence_audit_status = 'VERIFIED'`、全量零永久卡死/越权/门禁绕过、授权内无人交付率 `>= 99%`、每百单人工介入 `<= 1`。并明确区分点估计与 95% Wilson CI 下界。
+
+---
+
+## 5. 真实试运行报告模板与可复现审计命令
+
+- **CLI**：`keel managed autonomy-report [--repo <UUID>] [--since ISO] [--until ISO] [--window-days N] [--runtime-version VER] [--slo-hours N] [--json|--markdown]`；`keel status` 摘要展示同一只读投影结果。
 - **Console**：`GET /api/autonomy` 与 `GET /api/stats.autonomy` 共用 `evaluateAutonomyWithQuery`。
-- **多故障端到端回放**：`src/control/managed/autonomy-fault-replay.test.ts` 使用隔离的真实 PostgreSQL 与临时本地 Git 仓库回放 10 个核心场景（正常高自治交付、分支头漂移、CI 瞬态超时重观测、协议错误恢复、工作树漂移备份重置、`land` 返工、重启租约过期接管、`UNCERTAIN` 动作对账、天问主动停滞救援、真实红线拦截），验证指标口径准确与 0 门禁绕过。
+- **可复现审计命令与 Markdown 报告模板**：
+  ```bash
+  pnpm keel -- managed autonomy-report --repo <REPO_UUID> --since <SINCE_ISO> --until <UNTIL_ISO> --runtime-version 0.8.0 --markdown
+  ```
+  生成包含结论裁决、观测跨度与数据来源、授权/全量双口径与 95% Wilson CI 对照表、父工作流/外部 Issue 交付汇总、逐故障/逐救援因果统计、阻塞项及可复现命令的标准化试运行报告。
+- **自动化验证**：`src/control/managed/autonomy-evaluation.test.ts`、`src/control/managed/autonomy-evaluation-hardening.test.ts` 与 `src/control/managed/autonomy-fault-replay.test.ts` 使用隔离真实 PostgreSQL 与本地 Git 仓库覆盖 10 场景故障回放、历史时点不变性、去重与证据安全负例。

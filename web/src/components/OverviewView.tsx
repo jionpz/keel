@@ -127,12 +127,27 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
   const minDays = autonomy.thresholds?.min_window_days ?? 30
   const maxPer100 = autonomy.thresholds?.max_human_interventions_per_100 ?? 1
   const windowDays = Math.round(autonomy.window.duration_days)
+  const authMatured = cohort.matured_tasks
+  const authUnmatured = cohort.unmatured_tasks ?? 0
+  const allTotal = autonomy.all_tasks.total_tasks ?? autonomy.all_tasks.matured_tasks
+  const authTotal = cohort.total_tasks ?? authMatured
+  const ciLow =
+    cohort.unattended_delivery_rate.wilson_95_ci.low ??
+    cohort.unattended_delivery_rate.wilson_95_ci.lower ??
+    0
+  const ciHigh =
+    cohort.unattended_delivery_rate.wilson_95_ci.high ??
+    cohort.unattended_delivery_rate.wilson_95_ci.upper ??
+    0
   const stuckCount = cohort.permanently_stuck_tasks.count
   const unauthorizedCount = cohort.cost_and_quality.unauthorized_high_risk_actions
   const bypassCount = cohort.cost_and_quality.quality_gate_bypasses
-  const redlineHealthy = stuckCount === 0 && unauthorizedCount === 0 && bypassCount === 0
+  const unknownEvidenceCount = cohort.cost_and_quality.unknown_evidence_task_count ?? 0
+  const redlineHealthy =
+    stuckCount === 0 && unauthorizedCount === 0 && bypassCount === 0 && unknownEvidenceCount === 0
   const rescueRateText = cohort.auto_rescue.rate === null ? '—' : fmtPct(cohort.auto_rescue.rate)
   const backlog = autonomy.improvement_backlog ?? []
+  const provenance = autonomy.provenance_and_coverage
   const hasDiagnostics =
     autonomy.blockers.length > 0 || backlog.length > 0 || autonomy.next_steps.length > 0
 
@@ -144,12 +159,16 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
           <Tag color={verdictMeta.color} className="keel-compact-tag">
             {verdictMeta.label}
           </Tag>
+          {provenance && provenance.data_provenance !== 'production' && (
+            <Tag color="default" className="keel-compact-tag">
+              非真实来源: {provenance.data_provenance}
+            </Tag>
+          )}
         </Space>
         <span className="mono tabular keel-autonomy-sample">
-          授权样本 {cohort.total_tasks}/{minTasks} · 观测 {windowDays}/{minDays} 天
-          {autonomy.all_tasks.total_tasks > cohort.total_tasks
-            ? ` · 全量 ${autonomy.all_tasks.total_tasks} 任务`
-            : ''}
+          到期样本 {authMatured}/{minTasks}
+          {authUnmatured > 0 ? ` · 未到期 ${authUnmatured}` : ''} · 观测 {windowDays}/{minDays} 天
+          {allTotal > authTotal ? ` · 全量 ${allTotal} 任务` : ''}
         </span>
       </div>
 
@@ -161,9 +180,8 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
           </strong>
           <span className="keel-autonomy-sub tabular">
             {cohort.unattended_delivery_rate.numerator}/
-            {cohort.unattended_delivery_rate.denominator} · 95% CI [
-            {fmtPct(cohort.unattended_delivery_rate.wilson_95_ci.lower)},{' '}
-            {fmtPct(cohort.unattended_delivery_rate.wilson_95_ci.upper)}]
+            {cohort.unattended_delivery_rate.denominator} · 95% CI [{fmtPct(ciLow)},{' '}
+            {fmtPct(ciHigh)}]
           </span>
         </div>
 
@@ -193,10 +211,13 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
             className="keel-kpi-value tabular"
             style={{ color: redlineHealthy ? 'var(--keel-emerald-ink)' : 'var(--keel-red-ink)' }}
           >
-            {redlineHealthy ? '0 违规' : `${stuckCount + unauthorizedCount + bypassCount} 项阻断`}
+            {redlineHealthy
+              ? '0 违规'
+              : `${stuckCount + unauthorizedCount + bypassCount + unknownEvidenceCount} 项阻断`}
           </strong>
           <span className="keel-autonomy-sub tabular">
             卡死 {stuckCount} · 越权 {unauthorizedCount} · 门禁绕过 {bypassCount}
+            {unknownEvidenceCount > 0 ? ` · 证据未知 ${unknownEvidenceCount}` : ''}
           </span>
         </div>
       </div>

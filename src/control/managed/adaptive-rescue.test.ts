@@ -1377,7 +1377,13 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     expect(capturedFactsJson).not.toContain('DO_NOT_COPY_RAW_MODEL_TEXT')
 
     // 4d. 评测报告覆盖无人交付率、人工介入、恢复时延、模型/CI 成本与质量指标
-    const report = await evaluateAutonomyProductionReadiness({ repoId: repo.repoId })
+    const afterSloIso = new Date(Date.now() + 25 * 3_600_000).toISOString()
+    const report = await evaluateAutonomyProductionReadiness({
+      repoId: repo.repoId,
+      windowDays: 2,
+      until: afterSloIso,
+      now: () => afterSloIso,
+    })
     const auth = report.cohorts.authorized_cohort
     expect(auth.delivered_unattended).toBeGreaterThanOrEqual(2)
     expect(auth.auto_rescue.total).toBeGreaterThanOrEqual(2)

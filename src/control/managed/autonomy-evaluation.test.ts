@@ -81,6 +81,7 @@ async function seedRepoAndPackage(input: {
   readonly baseDir: string
   readonly preset?: 'high_autonomy' | 'conservative'
   readonly withPolicy?: boolean
+  readonly productionMode?: boolean
 }): Promise<{
   readonly repoId: string
   readonly remoteUrl: string
@@ -107,6 +108,12 @@ async function seedRepoAndPackage(input: {
   if ((input.preset ?? 'high_autonomy') === 'high_autonomy') {
     await asOwner((c) =>
       c.query("UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1", [repoRow.id]),
+    )
+  }
+  if (input.productionMode === true) {
+    const prodRemote = `https://github.com/org/keel-prod-${repoRow.id.slice(0, 8)}.git`
+    await asOwner((c) =>
+      c.query('UPDATE repo SET remote_url=$2 WHERE id=$1', [repoRow.id, prodRemote]),
     )
   }
 
@@ -155,12 +162,14 @@ async function seedSyntheticCohort(input: {
   readonly bypassReviewStageCount?: number
   readonly windowSpanDays?: number
   readonly completedAt?: string
+  readonly productionMode?: boolean
 }): Promise<readonly string[]> {
   const baseMs = Date.parse(input.completedAt ?? NOW)
   const spanDays = input.windowSpanDays ?? 33
   const humanDone = input.humanConfirmedDoneCount ?? 0
   const pausedCount = input.pausedWithoutRequestCount ?? 0
   const bypassCount = input.bypassReviewStageCount ?? 0
+  const isProdFixture = input.productionMode === true
 
   const taskIds: string[] = []
   await asRole('keel_control', async (c) => {
@@ -187,6 +196,8 @@ async function seedSyntheticCohort(input: {
         active_policy_id: 'high-autonomy-default',
         active_policy_version: 1,
         ineligibility_reasons: [],
+        runtime_version: '0.8.0',
+        data_provenance: isProdFixture ? 'production' : 'synthetic',
       }
 
       await c.query(
@@ -199,12 +210,15 @@ async function seedSyntheticCohort(input: {
           input.repoId,
           input.pkgDigest,
           `T-${i + 1}`,
-          `合成测试任务 ${i + 1}`,
+          `${isProdFixture ? '生产交付任务' : '合成测试任务'} ${i + 1}`,
           input.head,
-          `/worktree/${taskId}`,
+          `${isProdFixture ? '/srv/keel/worktrees' : '/worktree'}/${taskId}`,
           isPaused ? 'execute' : 'land',
           status,
-          JSON.stringify({ intake_autonomy_cohort: cohortStamp }),
+          JSON.stringify({
+            intake_autonomy_cohort: cohortStamp,
+            provenance: isProdFixture ? 'production' : 'synthetic',
+          }),
           isPaused ? 'PROTOCOL_ERROR: stalled without decision request' : null,
           createdAt,
         ],
@@ -218,6 +232,28 @@ async function seedSyntheticCohort(input: {
 
       const needVerify = !isPaused
       const needReview = !isPaused && i >= bypassCount
+      if (!isPaused && isProdFixture) {
+        await c.query(
+          `INSERT INTO managed_ticket_stage(
+             id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,output_commit,
+             input_digest,usage,started_at,ended_at
+           ) VALUES($1,$2,'execute',1,'SUCCEEDED',$3,$4,$4,$4,$5,$6::jsonb,$7,$7)`,
+          [
+            randomUUID(),
+            taskId,
+            input.pkgDigest,
+            input.head,
+            sha256Text(`e-${taskId}`),
+            JSON.stringify({
+              tokens_in: 80,
+              tokens_out: 40,
+              cost_usd: 0.01,
+              cost_basis: 'billed',
+            }),
+            createdAt,
+          ],
+        )
+      }
       if (needVerify) {
         await c.query(
           `INSERT INTO managed_ticket_stage(
@@ -409,9 +445,22 @@ describe('生产自治评测与接单队列盖章 (#365)', () => {
       c.query("UPDATE managed_ticket_task SET status='CANCELLED' WHERE id=$1", [revokedTaskRow.id]),
     )
 
-    const report = await evaluateAutonomyProductionReadiness({
+    // 未到 24h 固定 SLO 到期线时留在 unmatured_tasks，绝不提前算成功或失败
+    const unmaturedReport = await evaluateAutonomyProductionReadiness({
       repoId: repoA.repoId,
       windowDays: 1,
+    })
+    expect(unmaturedReport.cohorts.authorized_cohort.matured_tasks).toBe(0)
+    expect(unmaturedReport.cohorts.authorized_cohort.unmatured_tasks).toBe(1)
+    expect(unmaturedReport.cohorts.all_tasks.unmatured_tasks).toBe(2)
+
+    // 越过 24h 固定 SLO 到期线后进入 matured_tasks 分母，失败与取消绝不移出分母
+    const afterSloIso = new Date(Date.now() + 25 * 3_600_000).toISOString()
+    const report = await evaluateAutonomyProductionReadiness({
+      repoId: repoA.repoId,
+      windowDays: 2,
+      until: afterSloIso,
+      now: () => afterSloIso,
     })
     expect(report.verdict).toBe('INSUFFICIENT_SAMPLE')
     // 只有第一单是高自治接单且失败留在分母中；撤销后的 CANCELLED 任务只在 all_tasks 分母，不在 authorized_cohort
@@ -458,9 +507,9 @@ describe('生产自治评测与接单队列盖章 (#365)', () => {
 
   it('30 天 >=300 样本下按阈值严格判定 PASSED 与 BELOW_TARGET，零容忍卡死/门禁绕过', async () => {
     const windowStart = daysAgoIso(35)
-    // 1. PASSED 队列：35 天窗口，300 单授权内样本（298 无人交付 + 2 合理红线人工确认 <= 1/100）
+    // 1. PASSED 队列：35 天窗口，300 单真实生产等效授权样本（298 无人交付 + 2 合理红线人工确认 <= 1/100）
     const dirPass = await mkdtemp(join(tmpdir(), 'keel-eval-pass-'))
-    const repoPass = await seedRepoAndPackage({ baseDir: dirPass })
+    const repoPass = await seedRepoAndPackage({ baseDir: dirPass, productionMode: true })
     await seedSyntheticCohort({
       repoId: repoPass.repoId,
       pkgDigest: repoPass.pkgDigest,
@@ -468,6 +517,7 @@ describe('生产自治评测与接单队列盖章 (#365)', () => {
       count: 300,
       unattendedCount: 298,
       humanConfirmedDoneCount: 2,
+      productionMode: true,
     })
 
     const passedReport = await evaluateAutonomyProductionReadiness({
@@ -493,7 +543,7 @@ describe('生产自治评测与接单队列盖章 (#365)', () => {
 
     // 2. BELOW_TARGET（存在 1 条永久无出口 PAUSED 滞留任务）
     const dirStuck = await mkdtemp(join(tmpdir(), 'keel-eval-stuck-'))
-    const repoStuck = await seedRepoAndPackage({ baseDir: dirStuck })
+    const repoStuck = await seedRepoAndPackage({ baseDir: dirStuck, productionMode: true })
     await seedSyntheticCohort({
       repoId: repoStuck.repoId,
       pkgDigest: repoStuck.pkgDigest,
@@ -501,6 +551,7 @@ describe('生产自治评测与接单队列盖章 (#365)', () => {
       count: 300,
       unattendedCount: 299,
       pausedWithoutRequestCount: 1,
+      productionMode: true,
     })
     const stuckReport = await evaluateAutonomyProductionReadiness({
       repoId: repoStuck.repoId,
@@ -514,7 +565,7 @@ describe('生产自治评测与接单队列盖章 (#365)', () => {
 
     // 3. BELOW_TARGET（存在 1 条绕过 review 门禁的 DONE 任务）
     const dirBypass = await mkdtemp(join(tmpdir(), 'keel-eval-bypass-'))
-    const repoBypass = await seedRepoAndPackage({ baseDir: dirBypass })
+    const repoBypass = await seedRepoAndPackage({ baseDir: dirBypass, productionMode: true })
     await seedSyntheticCohort({
       repoId: repoBypass.repoId,
       pkgDigest: repoBypass.pkgDigest,
@@ -522,6 +573,7 @@ describe('生产自治评测与接单队列盖章 (#365)', () => {
       count: 300,
       unattendedCount: 300,
       bypassReviewStageCount: 1,
+      productionMode: true,
     })
     const bypassReport = await evaluateAutonomyProductionReadiness({
       repoId: repoBypass.repoId,

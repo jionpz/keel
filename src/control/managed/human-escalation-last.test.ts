@@ -1737,7 +1737,13 @@ describe('Human Escalation Last (#374)', () => {
     expect(driftFail.ok && driftFail.value?.status).toBe('FAILED')
 
     // evaluateAutonomyProductionReadiness preserves all failed tasks in denominator (never cancelled!)
-    const report = await evaluateAutonomyProductionReadiness({ repoId, windowDays: 1 })
+    const afterSloIso = new Date(Date.now() + 25 * 3_600_000).toISOString()
+    const report = await evaluateAutonomyProductionReadiness({
+      repoId,
+      windowDays: 2,
+      until: afterSloIso,
+      now: () => afterSloIso,
+    })
     expect(report.cohorts.all_tasks.failed).toBeGreaterThanOrEqual(3)
     expect(report.cohorts.all_tasks.cancelled).toBe(0)
     expect(workflowId).toBeTruthy()
