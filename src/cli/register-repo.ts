@@ -667,7 +667,14 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       const nextLabel = issueLabel !== undefined && row.issue_label !== issueLabel
       const nextDependencyCheck =
         issueDependencyCheck !== undefined && row.issue_dependency_check !== issueDependencyCheck
-      const nextEngine = ingressEngine !== undefined && row.ingress_engine !== ingressEngine
+      const autoUpgradeManagedEngine =
+        ingressEngine === undefined &&
+        autonomyPreset === 'high_autonomy' &&
+        row.ingress_engine === 'legacy'
+      const resolvedUpdateEngine =
+        ingressEngine ?? (autoUpgradeManagedEngine ? 'managed' : undefined)
+      const nextEngine =
+        resolvedUpdateEngine !== undefined && row.ingress_engine !== resolvedUpdateEngine
       const nextRoutePackage =
         routePackagePath !== undefined && row.route_package_path !== routePackagePath
       const nextDefaultScope =
@@ -698,7 +705,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         trustedSpecAuthors !== undefined &&
         JSON.stringify(row.trusted_spec_authors ?? []) !== JSON.stringify(trustedSpecAuthors)
       const nextCommitPolicy = Object.keys(commitFlags).length > 0
-      const finalEngine = ingressEngine ?? row.ingress_engine
+      const finalEngine = resolvedUpdateEngine ?? row.ingress_engine
       const finalLocalPath = canonicalPath ?? row.local_path
       if (
         !nextPath &&
@@ -725,6 +732,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
           id: row.id,
           ingressEngine: finalEngine,
           localPath: finalLocalPath,
+          autoUpgradedEngine: false,
         }
 
       updatingRepoId = row.id
@@ -741,7 +749,10 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         ])
       }
       if (nextEngine) {
-        await c.query('UPDATE repo SET ingress_engine=$1 WHERE id=$2', [ingressEngine, row.id])
+        await c.query('UPDATE repo SET ingress_engine=$1 WHERE id=$2', [
+          resolvedUpdateEngine,
+          row.id,
+        ])
       }
       if (nextRoutePackage) {
         await c.query('UPDATE repo SET route_package_path=$1 WHERE id=$2', [
@@ -830,6 +841,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
         localPath: finalLocalPath,
         elevatedMode: elevatedPolicy.value.mode,
         elevatedProfile: elevatedPolicy.value.profile,
+        autoUpgradedEngine: autoUpgradeManagedEngine,
       }
     })
 
@@ -840,7 +852,12 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
     if (issueDependencyCheck !== undefined) {
       console.log(`issueDependencyCheck: ${issueDependencyCheck}`)
     }
-    if (ingressEngine !== undefined) console.log(`ingressEngine: ${ingressEngine}`)
+    if (
+      ingressEngine !== undefined ||
+      ('autoUpgradedEngine' in outcome && outcome.autoUpgradedEngine)
+    ) {
+      console.log(`ingressEngine: ${outcome.ingressEngine}`)
+    }
     if (routePackagePath !== undefined) console.log(`routePackagePath: ${routePackagePath}`)
     if (autonomyPreset !== undefined) console.log(`autonomyPreset: ${autonomyPreset}`)
     if (defaultScopePaths !== undefined) {

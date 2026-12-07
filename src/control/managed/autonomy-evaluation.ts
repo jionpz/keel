@@ -430,6 +430,31 @@ function hasReachedTarget(status: string, completionTarget: string): boolean {
   return false
 }
 
+function isManualOperatorPause(
+  lastError: string | null,
+  events: readonly { readonly type?: unknown; readonly payload?: unknown }[],
+): boolean {
+  if (
+    String(lastError ?? '')
+      .trimStart()
+      .startsWith('PAUSED:')
+  ) {
+    return true
+  }
+  const latestPauseLifecycle = [...events].reverse().find((ev) => {
+    const evType = String(ev.type ?? '')
+    return evType === 'ManagedTicketPaused' || evType === 'ManagedTicketResumed'
+  })
+  if (
+    latestPauseLifecycle === undefined ||
+    String(latestPauseLifecycle.type ?? '') !== 'ManagedTicketPaused'
+  ) {
+    return false
+  }
+  const payload = objectRecord(latestPauseLifecycle.payload)
+  return typeof payload?.code !== 'string' || payload.code.trim() === ''
+}
+
 function classifyHumanRisk(
   actionCategory: string,
   decisionKey: string,
@@ -441,7 +466,8 @@ function classifyHumanRisk(
   readonly reason: string
 } {
   const errText = lastError ?? ''
-  if (actionCategory === 'merge_pr.redline' || errText.includes('MUST_STOP')) {
+  const combined = `${actionCategory} ${decisionKey} ${question} ${errText}`
+  if (actionCategory === 'merge_pr.redline' || combined.includes('MUST_STOP')) {
     return {
       risk: 'redline',
       avoidable: false,
@@ -451,8 +477,8 @@ function classifyHumanRisk(
   if (actionCategory === 'merge_pr.elevated_review') {
     return {
       risk: 'elevated_review',
-      avoidable: errText.includes('unavailable'),
-      reason: errText.includes('unavailable')
+      avoidable: combined.includes('unavailable'),
+      reason: combined.includes('unavailable')
         ? '加审模型/profile 不可用导致降级人工'
         : '命中敏感路径缺少有效独立加审证据',
     }
@@ -460,7 +486,7 @@ function classifyHumanRisk(
   if (
     actionCategory.includes('scope') ||
     decisionKey.includes('scope') ||
-    errText.includes('SCOPE_VIOLATION')
+    combined.includes('SCOPE_VIOLATION')
   ) {
     return {
       risk: 'scope_out_of_bounds',
@@ -480,7 +506,7 @@ function classifyHumanRisk(
       reason: '涉及真实产品语义或商业取舍，需所有者拍板',
     }
   }
-  if (errText.includes('REWORK_LIMIT') || actionCategory.includes('rework')) {
+  if (combined.includes('REWORK_LIMIT') || actionCategory.includes('rework')) {
     return {
       risk: 'budget_or_retry_limit',
       avoidable: true,
@@ -489,8 +515,12 @@ function classifyHumanRisk(
   }
   if (
     actionCategory.startsWith('supervisor') ||
-    errText.includes('PROTOCOL_ERROR') ||
-    errText.includes('STALL')
+    actionCategory.includes('environment_recovery') ||
+    combined.includes('PROTOCOL_ERROR') ||
+    combined.includes('STALL') ||
+    combined.includes('WORKTREE_DRIFT') ||
+    combined.includes('WORKSPACE_ERROR') ||
+    combined.includes('environment-preflight')
   ) {
     return {
       risk: 'protocol_or_stall',
@@ -498,7 +528,7 @@ function classifyHumanRisk(
       reason: '执行停滞或协议/工具错误升级人工',
     }
   }
-  if (errText.includes('撤销') || errText.includes('PERMISSION_DENIED')) {
+  if (combined.includes('撤销') || combined.includes('PERMISSION_DENIED')) {
     return {
       risk: 'policy_revoked_or_missing',
       avoidable: false,
@@ -1041,7 +1071,11 @@ export async function evaluateAutonomyWithQuery(
     } else if (row.status === 'PAUSED') {
       const isSystemicWait = String(row.last_error ?? '').startsWith('SYSTEMIC_ISSUE_WAIT:#')
       const hasWaitHumanReq = row.pending_decision_id !== null
-      category = isSystemicWait || hasWaitHumanReq ? 'in_progress' : 'stuck_no_exit'
+      if (isSystemicWait || hasWaitHumanReq) {
+        category = 'in_progress'
+      } else {
+        category = isManualOperatorPause(row.last_error, events) ? 'waiting_human' : 'stuck_no_exit'
+      }
     } else if (row.status === 'PR_CHECKS_FAILED') {
       category = 'stuck_no_exit'
     } else if (row.status === 'RUNNING') {

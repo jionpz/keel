@@ -20,6 +20,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { ManagedTicketDecisionRunner } from '../contracts/managed.js'
 import { queryRepoQueueStatusWithQuery } from '../control/intake-visibility.js'
 import { evaluateAutonomyWithQuery } from '../control/managed/autonomy-evaluation.js'
 import { reconcileManagedPullRequest } from '../control/managed/check-reconcile.js'
@@ -45,6 +46,7 @@ import {
   MANAGED_WORKFLOW_TERMINAL_STATUSES,
   MANAGED_WORKFLOW_TRANSITIONS,
 } from '../control/managed/state-machine.js'
+import { tickTianwenSupervisor } from '../control/managed/tianwen-supervisor.js'
 import {
   cancelManagedTicket,
   pauseManagedTicket,
@@ -52,6 +54,10 @@ import {
 } from '../control/managed/ticket-control.js'
 import { retryManagedWorkflow } from '../control/managed/workflow-runtime.js'
 import { asRole, closePool, connectionString } from '../fact/db.js'
+import { GitCliPushGateway } from '../fact/git-push.js'
+import { resolveGitHubToken } from '../fact/github-auth.js'
+import { GitHubProvider } from '../fact/github-provider.js'
+import { parseRemoteUrl } from '../fact/github-remote.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
 import { type AuthOptions, ConsoleAuth, resolveConsoleAuth } from './console-auth.js'
 import { readConsoleAsset, renderConsoleIndexHtml, resolveConsoleWebDir } from './console-page.js'
@@ -69,6 +75,7 @@ import type {
 } from './console-projection-types.js'
 import { collectDoctorReport, type DoctorDeps, type DoctorReport } from './doctor.js'
 import { resolveHarness } from './harness-options.js'
+import { createManagedTicketWorker } from './managed-worker.js'
 import { resolveGitHubPrGateways } from './pr-gateways.js'
 
 const DEFAULT_PORT = 4321
@@ -206,6 +213,18 @@ const MANAGED_EVENT_LABELS: Record<string, string> = {
   ManagedChecksPending: 'CI 检查进行中',
   ManagedChecksPassed: 'CI 检查全部通过',
   ManagedChecksFailed: 'CI 检查失败',
+  ManagedCheckAutoReobserved: 'CI 自动重新观测',
+  ManagedHeadDriftAdopted: '分支头变更已重验采纳',
+  ManagedHeadDriftRejected: '分支头变更升级人工确认',
+  ManagedSupervisorStarted: '天问主动监督诊断开始',
+  ManagedSupervisorDeterministicRecovery: '确定性自愈恢复',
+  ManagedSupervisorDiagnosed: '天问监督根因诊断',
+  ManagedSupervisorActionExecuted: '受控监督救援已执行',
+  ManagedSupervisorOutcomeTracked: '监督救援成效跟踪',
+  ManagedSupervisorProposalRejected: '监督提案被拒绝并升级',
+  ManagedSupervisorBudgetExhausted: '监督救援预算已耗尽',
+  ManagedSupervisorSystemicIssueLinked: '已关联系统性修复 Issue',
+  ManagedSupervisorSystemicIssueReconciled: '系统性修复关闭已对账恢复',
 }
 
 /**
@@ -353,6 +372,7 @@ export interface ConsoleActions {
     ticketTaskId: string,
     target?: { readonly targetId?: string; readonly headSha?: string },
   ): Promise<ActionReply>
+  superviseTicket?(ticketTaskId: string): Promise<ActionReply>
   workflowRetry?(workflowId: string, nodeKey?: string): Promise<ActionReply>
 }
 
@@ -714,6 +734,69 @@ const defaultActions: ConsoleActions = {
     }
     return { status: 200, body: { ok: true, ...res.value } }
   },
+  async superviseTicket(ticketTaskId) {
+    const remoteUrl = await resolveTicketRemoteUrl(ticketTaskId)
+    if (remoteUrl === undefined) {
+      return {
+        status: 404,
+        body: { ok: false, kind: 'NOT_FOUND', error: `找不到 ticket ${ticketTaskId}` },
+      }
+    }
+    const gateways = await resolveGitHubPrGateways(remoteUrl)
+    let provider: GitHubProvider | undefined
+    if (!remoteUrl.trim().startsWith('file://')) {
+      const parsed = remoteUrl.trim() !== '' ? parseRemoteUrl(remoteUrl.trim()) : undefined
+      const host = parsed?.ok ? parsed.value.host : 'github.com'
+      const ghToken = await resolveGitHubToken(host)
+      if (ghToken !== undefined && ghToken.trim() !== '') {
+        provider = new GitHubProvider({ token: ghToken.trim() })
+      }
+    }
+    let decide: ManagedTicketDecisionRunner | undefined
+    const resolvedHarness = resolveHarness(undefined, process.env.KEEL_HARNESS)
+    if (resolvedHarness.ok) {
+      try {
+        const worker = await createManagedTicketWorker({ harness: resolvedHarness.value })
+        decide = worker.decide
+      } catch {
+        // 控制台未配置 LLM 执行凭据时仍执行确定性监督恢复
+      }
+    }
+    const res = await tickTianwenSupervisor(
+      {
+        actionDeps: {
+          push: new GitCliPushGateway(),
+          pullRequests: provider ?? new GitHubProvider({ token: null }),
+        },
+        ...(gateways.pullRequestStates !== undefined
+          ? { pullRequestStates: gateways.pullRequestStates }
+          : provider !== undefined
+            ? { pullRequestStates: provider }
+            : {}),
+        ...(provider === undefined ? {} : { issueGateway: provider }),
+        ...(decide === undefined ? {} : { decide }),
+      },
+      { taskId: ticketTaskId },
+    )
+    if (!res.ok) {
+      return {
+        status: ACTION_STATUS[res.error.kind] ?? 400,
+        body: { ok: false, kind: res.error.kind, error: res.error.detail },
+      }
+    }
+    if (res.value === null) {
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          worked: false,
+          result: null,
+          message: '当前未检测到需要天问救援的停滞或异常状态',
+        },
+      }
+    }
+    return { status: 200, body: { ok: true, worked: true, result: res.value } }
+  },
 }
 
 function metaPayload() {
@@ -1014,7 +1097,7 @@ export function createConsoleHandler(
     }
 
     const ticketAction =
-      /^\/api\/tickets\/([^/]+)\/(decision|control|pr-decision|reconcile-pr|reobserve-checks)$/.exec(
+      /^\/api\/tickets\/([^/]+)\/(decision|control|pr-decision|reconcile-pr|reobserve-checks|supervise)$/.exec(
         path,
       )
     if (ticketAction !== null) {
@@ -1048,7 +1131,7 @@ export function createConsoleHandler(
     if (method !== 'GET' && method !== 'HEAD') {
       sendJson(res, 405, {
         error:
-          '只接受 GET；写操作仅有 /api/tickets/:id/decision|control|pr-decision|reconcile-pr|reobserve-checks 与 /api/workflows/:id/retry',
+          '只接受 GET；写操作仅有 /api/tickets/:id/decision|control|pr-decision|reconcile-pr|reobserve-checks|supervise 与 /api/workflows/:id/retry',
       })
       return
     }
@@ -1145,8 +1228,11 @@ export function createConsoleHandler(
                   window: autonomyReport.window,
                   authorized_cohort: autonomyReport.cohorts.authorized_cohort,
                   all_tasks: autonomyReport.cohorts.all_tasks,
+                  thresholds: autonomyReport.thresholds,
+                  sample_gap: autonomyReport.sample_gap,
                   blockers: autonomyReport.blockers,
                   next_steps: autonomyReport.next_steps,
+                  improvement_backlog: autonomyReport.improvement_backlog.slice(0, 5),
                   actionable_human_items: autonomyReport.actionable_human_items,
                 },
               }),
@@ -1509,6 +1595,14 @@ async function handleTicketAction(
     if (verb === 'reconcile-pr') {
       const fn = act.reconcilePr ?? defaultActions.reconcilePr
       if (fn === undefined) throw new Error('reconcilePr 未配置')
+      const reply = await fn(id)
+      sendJson(res, reply.status, reply.body)
+      return
+    }
+
+    if (verb === 'supervise') {
+      const fn = act.superviseTicket ?? defaultActions.superviseTicket
+      if (fn === undefined) throw new Error('superviseTicket 未配置')
       const reply = await fn(id)
       sendJson(res, reply.status, reply.body)
       return

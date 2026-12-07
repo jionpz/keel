@@ -616,4 +616,193 @@ describe('生产自治评测与接单队列盖章 (#365)', () => {
       await close()
     }
   })
+
+  it('人工 PAUSED: 归为 waiting_human 而非 stuck_no_exit，且 WORKTREE_DRIFT / REWORK_LIMIT / environment-preflight 精准归类', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-eval-calib-'))
+    const repo = await seedRepoAndPackage({ baseDir: dir })
+    const manualPausedId = randomUUID()
+    const driftTaskId = randomUUID()
+    const reworkTaskId = randomUUID()
+    const stuckTaskId = randomUUID()
+    const createdAt = new Date(Date.parse(NOW) - 2 * DAY_MS).toISOString()
+
+    await asOwner(async (c) => {
+      for (const item of [
+        {
+          id: manualPausedId,
+          ticketId: 'M-PAUSE-1',
+          title: '人工手工暂停任务',
+          status: 'PAUSED',
+          stage: 'execute',
+          lastError: 'PAUSED: 操作者暂缓合入',
+        },
+        {
+          id: stuckTaskId,
+          ticketId: 'SYS-STUCK-1',
+          title: '无前缀系统暂停任务',
+          status: 'PAUSED',
+          stage: 'execute',
+          lastError: 'UNEXPECTED_STATE: missing handler',
+        },
+        {
+          id: driftTaskId,
+          ticketId: 'DRIFT-1',
+          title: '工作区漂移人工恢复任务',
+          status: 'DONE',
+          stage: 'land',
+          lastError: null,
+        },
+        {
+          id: reworkTaskId,
+          ticketId: 'REWORK-1',
+          title: '返工上限升级人工任务',
+          status: 'DONE',
+          stage: 'land',
+          lastError: null,
+        },
+      ]) {
+        const cohortStamp = {
+          stamped_at: createdAt,
+          cohort_source: 'intake_stamp',
+          task_kind: 'managed_ticket',
+          completion_target: 'branch_ready',
+          autonomy_preset: 'high_autonomy',
+          auto_delivery_eligible: true,
+          active_policy_uuid: repo.policyUuid,
+          active_policy_id: 'high-autonomy-default',
+          active_policy_version: 1,
+          ineligibility_reasons: [],
+        }
+        await c.query(
+          `INSERT INTO managed_ticket_task(
+             id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
+             worktree_path,current_stage,status,completion_target,handoff,last_error,created_at,updated_at
+           ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'branch_ready',$10::jsonb,$11,$12,$12)`,
+          [
+            item.id,
+            repo.repoId,
+            repo.pkgDigest,
+            item.ticketId,
+            item.title,
+            repo.head,
+            `/worktree/${item.id}`,
+            item.stage,
+            item.status,
+            JSON.stringify({ intake_autonomy_cohort: cohortStamp }),
+            item.lastError,
+            createdAt,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+           VALUES($1,'ManagedTicketBound',$2::jsonb,$3)`,
+          [item.id, JSON.stringify({ intakeAutonomyCohort: cohortStamp }), createdAt],
+        )
+      }
+
+      // 人工暂停补充无 code 的 ManagedTicketPaused 事件
+      await c.query(
+        `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+         VALUES($1,'ManagedTicketPaused',$2::jsonb,$3)`,
+        [manualPausedId, JSON.stringify({ reason: '操作者暂缓合入' }), createdAt],
+      )
+
+      for (const stTask of [driftTaskId, reworkTaskId]) {
+        for (const stage of ['verify', 'review']) {
+          await c.query(
+            `INSERT INTO managed_ticket_stage(
+               id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,
+               input_digest,usage,started_at,ended_at
+             ) VALUES($1,$2,$3,1,'SUCCEEDED',$4,$5,$5,$6,$7::jsonb,$8,$8)`,
+            [
+              randomUUID(),
+              stTask,
+              stage,
+              repo.pkgDigest,
+              repo.head,
+              sha256Text(`${stTask}-${stage}`),
+              JSON.stringify({
+                tokens_in: 50,
+                tokens_out: 25,
+                cost_usd: 0.01,
+                cost_basis: 'billed',
+              }),
+              createdAt,
+            ],
+          )
+        }
+      }
+
+      const reqDrift = randomUUID()
+      const reqRework = randomUUID()
+      const resolvedAt = new Date(Date.parse(createdAt) + 30_000).toISOString()
+      await c.query(
+        `INSERT INTO managed_decision_request(
+           id,revision,idempotency_key,project_id,repo_id,managed_ticket_task_id,
+           decision_key,kind,question,options,constraints,missing_information,impact,
+           action_category,input_digest,status,created_at,updated_at
+         ) VALUES
+           ($1,1,$2,$3,$3,$4,'ticket.verify.environment-preflight','approval',
+            'WORKTREE_DRIFT 需要环境恢复确认',$5::jsonb,'[]'::jsonb,'[]'::jsonb,'{}'::jsonb,
+            'verification_environment_recovery',$6,'RESOLVED',$7,$8),
+           ($9,1,$10,$3,$3,$11,'ticket.execute.rework-limit','approval',
+            '触发 REWORK_LIMIT 上限，是否继续返工',$5::jsonb,'[]'::jsonb,'[]'::jsonb,'{}'::jsonb,
+            'ticket_stage',$12,'RESOLVED',$7,$8)`,
+        [
+          reqDrift,
+          `drift-${reqDrift}`,
+          repo.repoId,
+          driftTaskId,
+          JSON.stringify([
+            { id: 'option-1', text: '继续' },
+            { id: 'option-2', text: '中止' },
+          ]),
+          sha256Text(reqDrift),
+          createdAt,
+          resolvedAt,
+          reqRework,
+          `rework-${reqRework}`,
+          reworkTaskId,
+          sha256Text(reqRework),
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_decision_resolution(
+           id,request_id,request_revision,input_digest,disposition,answer_option_id,answer,
+           rationale,evidence_grade,basis_refs,actor,authority_refs,validity_conditions,
+           context_digest,resolved_at
+         ) VALUES
+           ($1,$2,1,$3,'human_confirmed','option-1','继续','ok','E2','[]'::jsonb,$4::jsonb,'[]'::jsonb,'[]'::jsonb,$3,$5),
+           ($6,$7,1,$8,'human_confirmed','option-1','继续','ok','E2','[]'::jsonb,$4::jsonb,'[]'::jsonb,'[]'::jsonb,$8,$5)`,
+        [
+          randomUUID(),
+          reqDrift,
+          sha256Text(reqDrift),
+          JSON.stringify({ kind: 'human', id: 'owner' }),
+          resolvedAt,
+          randomUUID(),
+          reqRework,
+          sha256Text(reqRework),
+        ],
+      )
+    })
+
+    const report = await evaluateAutonomyProductionReadiness({
+      repoId: repo.repoId,
+      windowDays: 30,
+      now: () => NOW,
+    })
+
+    expect(report.cohorts.authorized_cohort.waiting_human).toBe(1)
+    expect(report.cohorts.authorized_cohort.stuck_no_exit).toBe(1)
+    expect(report.cohorts.authorized_cohort.permanently_stuck_tasks.task_ids).toEqual([stuckTaskId])
+    expect(report.actionable_human_items.some((i) => i.task_id === manualPausedId)).toBe(true)
+
+    const driftAudit = report.human_requests.find((r) => r.task_id === driftTaskId)
+    const reworkAudit = report.human_requests.find((r) => r.task_id === reworkTaskId)
+    expect(driftAudit?.actual_risk).toBe('protocol_or_stall')
+    expect(driftAudit?.avoidable).toBe(true)
+    expect(reworkAudit?.actual_risk).toBe('budget_or_retry_limit')
+    expect(reworkAudit?.avoidable).toBe(true)
+  })
 })

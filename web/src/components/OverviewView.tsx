@@ -12,6 +12,7 @@ import type {
   ConsoleMeta,
   DoctorReportResponse,
   ProjectGroup,
+  StatsAutonomySummary,
   StatsFunnel,
   StatsResponse,
   WorkItem,
@@ -94,6 +95,156 @@ function computeClientFallbackFunnel(items: readonly WorkItem[]): StatsFunnel {
     completed,
     failed,
   }
+}
+
+function fmtPct(rate: number): string {
+  return `${(rate * 100).toFixed(1)}%`
+}
+
+function fmtDurationMs(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return '—'
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  const sec = ms / 1000
+  if (sec < 60) return `${sec.toFixed(1)}s`
+  const min = sec / 60
+  if (min < 60) return `${min.toFixed(1)}m`
+  return `${(min / 60).toFixed(1)}h`
+}
+
+function autonomyVerdictMeta(verdict: StatsAutonomySummary['verdict']): {
+  readonly label: string
+  readonly color: string
+} {
+  if (verdict === 'PASSED') return { label: '已达标 99% 自治', color: 'success' }
+  if (verdict === 'BELOW_TARGET') return { label: '未达标需收敛', color: 'error' }
+  return { label: '样本积累中', color: 'warning' }
+}
+
+function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomySummary }) {
+  const cohort = autonomy.authorized_cohort
+  const verdictMeta = autonomyVerdictMeta(autonomy.verdict)
+  const minTasks = autonomy.thresholds?.min_authorized_tasks ?? 300
+  const minDays = autonomy.thresholds?.min_window_days ?? 30
+  const maxPer100 = autonomy.thresholds?.max_human_interventions_per_100 ?? 1
+  const windowDays = Math.round(autonomy.window.duration_days)
+  const stuckCount = cohort.permanently_stuck_tasks.count
+  const unauthorizedCount = cohort.cost_and_quality.unauthorized_high_risk_actions
+  const bypassCount = cohort.cost_and_quality.quality_gate_bypasses
+  const redlineHealthy = stuckCount === 0 && unauthorizedCount === 0 && bypassCount === 0
+  const rescueRateText = cohort.auto_rescue.rate === null ? '—' : fmtPct(cohort.auto_rescue.rate)
+  const backlog = autonomy.improvement_backlog ?? []
+  const hasDiagnostics =
+    autonomy.blockers.length > 0 || backlog.length > 0 || autonomy.next_steps.length > 0
+
+  return (
+    <section className="keel-autonomy-panel" data-testid="autonomy-readiness-panel">
+      <div className="keel-autonomy-head">
+        <Space size={8} wrap>
+          <span className="keel-autonomy-title">99% 自治就绪度（近 {windowDays} 天窗口）</span>
+          <Tag color={verdictMeta.color} className="keel-compact-tag">
+            {verdictMeta.label}
+          </Tag>
+        </Space>
+        <span className="mono tabular keel-autonomy-sample">
+          授权样本 {cohort.total_tasks}/{minTasks} · 观测 {windowDays}/{minDays} 天
+          {autonomy.all_tasks.total_tasks > cohort.total_tasks
+            ? ` · 全量 ${autonomy.all_tasks.total_tasks} 任务`
+            : ''}
+        </span>
+      </div>
+
+      <div className="keel-autonomy-kpi-grid">
+        <div className="keel-autonomy-kpi-cell">
+          <span className="keel-kpi-title">授权队列无人值守率</span>
+          <strong className="keel-kpi-value tabular">
+            {fmtPct(cohort.unattended_delivery_rate.rate)}
+          </strong>
+          <span className="keel-autonomy-sub tabular">
+            {cohort.unattended_delivery_rate.numerator}/
+            {cohort.unattended_delivery_rate.denominator} · 95% CI [
+            {fmtPct(cohort.unattended_delivery_rate.wilson_95_ci.lower)},{' '}
+            {fmtPct(cohort.unattended_delivery_rate.wilson_95_ci.upper)}]
+          </span>
+        </div>
+
+        <div className="keel-autonomy-kpi-cell">
+          <span className="keel-kpi-title">每百任务人工介入</span>
+          <strong className="keel-kpi-value tabular">
+            {cohort.human_interventions_per_100_tasks.toFixed(2)}
+          </strong>
+          <span className="keel-autonomy-sub tabular">
+            阈值 ≤ {maxPer100} · 等待 P50 {fmtDurationMs(cohort.human_wait_duration_ms.p50_ms)} /
+            P95 {fmtDurationMs(cohort.human_wait_duration_ms.p95_ms)}
+          </span>
+        </div>
+
+        <div className="keel-autonomy-kpi-cell">
+          <span className="keel-kpi-title">天问自动救援成功率</span>
+          <strong className="keel-kpi-value tabular">{rescueRateText}</strong>
+          <span className="keel-autonomy-sub tabular">
+            成功 {cohort.auto_rescue.succeeded} / {cohort.auto_rescue.total} 次 · 恢复 P50{' '}
+            {fmtDurationMs(cohort.recovery_latency_ms.p50_ms)}
+          </span>
+        </div>
+
+        <div className="keel-autonomy-kpi-cell">
+          <span className="keel-kpi-title">零容忍安全红线</span>
+          <strong
+            className="keel-kpi-value tabular"
+            style={{ color: redlineHealthy ? 'var(--keel-emerald-ink)' : 'var(--keel-red-ink)' }}
+          >
+            {redlineHealthy ? '0 违规' : `${stuckCount + unauthorizedCount + bypassCount} 项阻断`}
+          </strong>
+          <span className="keel-autonomy-sub tabular">
+            卡死 {stuckCount} · 越权 {unauthorizedCount} · 门禁绕过 {bypassCount}
+          </span>
+        </div>
+      </div>
+
+      {hasDiagnostics && (
+        <div className="keel-autonomy-details">
+          {(autonomy.blockers.length > 0 || autonomy.next_steps.length > 0) && (
+            <div className="keel-autonomy-detail-col">
+              {autonomy.blockers.length > 0 && (
+                <div>
+                  <div className="keel-autonomy-detail-label">当前阻断项</div>
+                  <ul className="keel-autonomy-list">
+                    {autonomy.blockers.map((b) => (
+                      <li key={b}>{b}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {autonomy.next_steps.length > 0 && (
+                <div>
+                  <div className="keel-autonomy-detail-label">推进动作</div>
+                  <ul className="keel-autonomy-list">
+                    {autonomy.next_steps.map((s) => (
+                      <li key={s}>{s}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+
+          {backlog.length > 0 && (
+            <div className="keel-autonomy-detail-col">
+              <div className="keel-autonomy-detail-label">人工介入 Top 收敛清单</div>
+              <ul className="keel-autonomy-list">
+                {backlog.slice(0, 5).map((item) => (
+                  <li key={item.reason_key}>
+                    <span className="mono">{item.reason_key}</span>（{item.count} 次，可避免{' '}
+                    {item.avoidable_count} 次）— {item.suggested_action}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  )
 }
 
 export function OverviewView({
@@ -273,6 +424,8 @@ export function OverviewView({
             </div>
           </div>
         </section>
+
+        {stats?.autonomy && <AutonomyReadinessPanel autonomy={stats.autonomy} />}
 
         {serviceHealth.length > 0 && (
           <Card

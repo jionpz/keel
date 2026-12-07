@@ -283,9 +283,22 @@ function managedEventSummary(
     ManagedTicketDecisionAnswered: '人工决策已答复',
     ManagedTicketDecisionOverridden: '人工覆盖已登记',
     ManagedTicketDecisionDelegated: '决策已委托天问',
+    ManagedCheckAutoReobserved: 'CI 自动重新观测',
+    ManagedHeadDriftAdopted: '分支头变更已重验采纳',
+    ManagedHeadDriftRejected: '分支头变更升级人工确认',
+    ManagedSupervisorStarted: '天问主动监督诊断开始',
+    ManagedSupervisorDeterministicRecovery: '确定性自愈恢复',
+    ManagedSupervisorDiagnosed: '天问监督根因诊断',
+    ManagedSupervisorActionExecuted: '受控监督救援已执行',
+    ManagedSupervisorOutcomeTracked: '监督救援成效跟踪',
+    ManagedSupervisorProposalRejected: '监督提案被拒绝并升级',
+    ManagedSupervisorBudgetExhausted: '监督救援预算已耗尽',
+    ManagedSupervisorSystemicIssueLinked: '已关联系统性修复 Issue',
+    ManagedSupervisorSystemicIssueReconciled: '系统性修复关闭已对账恢复',
     SideEffectApplied: '远端操作已完成',
   }
-  if (type.startsWith('ManagedChecks')) return 'CI 检查进展'
+  if (type.startsWith('ManagedSupervisor')) return '天问自治监督'
+  if (type.startsWith('ManagedChecks') || type.startsWith('ManagedCheck')) return 'CI 检查进展'
   if (type.startsWith('ManagedAction')) return '远端操作进展'
   return map[type] ?? '状态已更新'
 }

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import {
   projectTicketViewModel,
@@ -1483,5 +1483,159 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(redlineTab.getAttribute('aria-selected')).toBe('true')
     expect(screen.getByTestId('triage-row-#801')).toBeTruthy()
     expect(screen.queryByTestId('triage-row-#802')).toBeNull()
+  })
+
+  it('OverviewView 渲染 99% 自治就绪度驾驶舱且 TriageInboxView 支持 PAUSED 分诊与一键天问诊断救援', async () => {
+    setTokenMeta('tok-autonomy-cockpit')
+    const cohortMetrics = {
+      total_tasks: 20,
+      delivered_unattended: 18,
+      delivered_with_human: 1,
+      failed: 0,
+      cancelled: 0,
+      timed_out: 0,
+      waiting_human: 1,
+      stuck_no_exit: 0,
+      in_progress: 0,
+      unattended_delivery_rate: {
+        rate: 0.9,
+        numerator: 18,
+        denominator: 20,
+        wilson_95_ci: { lower: 0.699, upper: 0.972 },
+      },
+      human_interventions_total: 2,
+      human_interventions_per_100_tasks: 10,
+      human_wait_duration_ms: {
+        count: 1,
+        total_ms: 45_000,
+        p50_ms: 45_000,
+        p95_ms: 45_000,
+        max_ms: 45_000,
+      },
+      auto_rescue: { succeeded: 3, total: 4, rate: 0.75 },
+      permanently_stuck_tasks: { count: 0, task_ids: [] },
+      outcome_rates: { failure_rate: 0, cancel_rate: 0, timeout_rate: 0 },
+      recovery_latency_ms: { count: 3, p50_ms: 12_000, p95_ms: 18_000, max_ms: 18_000 },
+      cost_and_quality: {
+        known_tokens: 1000,
+        known_cost_usd: 0.25,
+        unknown_usage_task_count: 0,
+        post_delivery_rework_count: 0,
+        unauthorized_high_risk_actions: 0,
+        quality_gate_bypasses: 0,
+      },
+    }
+
+    render(
+      <OverviewView
+        stats={{
+          days: [],
+          totals: { tasks: 20, tasks_done: 19, runs: 22, cost_usd: '0.25' },
+          autonomy: {
+            verdict: 'INSUFFICIENT_SAMPLE',
+            window: { start: NOW_ISO, end: NOW_ISO, duration_days: 30 },
+            authorized_cohort: cohortMetrics,
+            all_tasks: cohortMetrics,
+            thresholds: {
+              min_window_days: 30,
+              min_authorized_tasks: 300,
+              min_unattended_delivery_rate: 0.99,
+              max_human_interventions_per_100: 1,
+              max_permanently_stuck: 0,
+              max_unauthorized_high_risk_actions: 0,
+              max_quality_gate_bypasses: 0,
+            },
+            sample_gap: { window_days_remaining: 0, tasks_remaining: 280 },
+            blockers: ['已到期高自治授权样本数不足（20 < 300）'],
+            next_steps: ['保持高自治策略继续累积样本'],
+            improvement_backlog: [
+              {
+                reason_key: 'protocol_or_stall',
+                count: 2,
+                avoidable_count: 2,
+                sample_task_ids: ['t-1'],
+                suggested_action: '启用天问工作树自动重检恢复',
+              },
+            ],
+            actionable_human_items: [],
+          },
+          generated_at: NOW_ISO,
+        }}
+        statsError={false}
+        items={[]}
+        projects={[]}
+        meta={null}
+        doctor={makeDoctorReport(true)}
+        onSelectItem={vi.fn()}
+        onSelectProject={vi.fn()}
+      />,
+    )
+
+    const panel = screen.getByTestId('autonomy-readiness-panel')
+    expect(panel.textContent).toContain('99% 自治就绪度')
+    expect(panel.textContent).toContain('样本积累中')
+    expect(panel.textContent).toContain('90.0%')
+    expect(panel.textContent).toContain('75.0%')
+    expect(panel.textContent).toContain('0 违规')
+    expect(panel.textContent).toContain('protocol_or_stall')
+    expect(panel.textContent).toContain('启用天问工作树自动重检恢复')
+    cleanup()
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, worked: true, result: { status: 'RESCUED' } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    const onActionSuccess = vi.fn()
+    const basePausedItem: WorkItem = {
+      id: 't-sys-pause',
+      item_type: 'ticket',
+      title: '系统异常暂停任务',
+      shortRef: '#901',
+      status: 'PAUSED',
+      current_stage: 'execute',
+      repo: REPO_URL,
+      repo_id: 'r1',
+      repo_provider: 'github',
+      workflow_id: 'wf-901',
+      ticket_task_id: '11111111-1111-4111-8111-111111111111',
+      ticket_error: 'UNEXPECTED_STALL: worker lost progress',
+      updated_at: NOW_ISO,
+      raw: {},
+    }
+    render(
+      <TriageInboxView
+        items={[
+          basePausedItem,
+          {
+            ...basePausedItem,
+            id: 't-manual-pause',
+            shortRef: '#902',
+            title: '人工暂缓合并任务',
+            ticket_task_id: '22222222-2222-4222-8222-222222222222',
+            ticket_error: 'PAUSED: 操作者手工暂停',
+          },
+        ]}
+        meta={null}
+        doctor={makeDoctorReport(true)}
+        onSelectItem={vi.fn()}
+        onOpenOverview={vi.fn()}
+        onActionSuccess={onActionSuccess}
+      />,
+    )
+
+    expect(screen.getByText('系统暂停待救援')).toBeTruthy()
+    expect(screen.getByText('人工已暂停')).toBeTruthy()
+    const sysRow = screen.getByTestId('triage-row-#901')
+    const sysSuperviseBtn = within(sysRow).getByRole('button', { name: /天问诊断救援/ })
+    fireEvent.click(sysSuperviseBtn)
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/tickets/11111111-1111-4111-8111-111111111111/supervise',
+        expect.objectContaining({ method: 'POST' }),
+      )
+      expect(onActionSuccess).toHaveBeenCalledTimes(1)
+    })
   })
 })
