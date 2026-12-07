@@ -90,12 +90,12 @@ interface DagEdge {
   readonly done: boolean
 }
 
-const DAG_NODE_W = 236
-const DAG_NODE_H = 60
-const DAG_COL_GAP = 56
-const DAG_ROW_GAP = 14
-const DAG_PAD_X = 16
-const DAG_PAD_Y = 14
+const DAG_NODE_W = 248
+const DAG_NODE_H = 64
+const DAG_COL_GAP = 60
+const DAG_ROW_GAP = 16
+const DAG_PAD_X = 18
+const DAG_PAD_Y = 16
 
 function truncateText(text: string, maxChars: number): string {
   const chars = Array.from(text.trim())
@@ -186,7 +186,7 @@ function WorkflowDagGraph({
           key,
           node,
           refLabel: nodeRef(node),
-          title: truncateText(rawTitle, 21),
+          title: truncateText(rawTitle, 22),
           fullTitle: rawTitle,
           statusLabel,
           tone,
@@ -254,6 +254,7 @@ function WorkflowDagGraph({
           </marker>
         </defs>
 
+        {/* 仅保留依赖边作为 svg > path 直接子元素，确保拓扑连线语义纯净 */}
         {layout.edges.map((edge) => {
           const midX = Math.round((edge.fromX + edge.toX) / 2)
           const d = `M ${edge.fromX} ${edge.fromY} C ${midX} ${edge.fromY}, ${midX} ${edge.toY}, ${edge.toX} ${edge.toY}`
@@ -300,18 +301,19 @@ function WorkflowDagGraph({
               <rect
                 width={DAG_NODE_W}
                 height={DAG_NODE_H}
-                rx={8}
-                ry={8}
+                rx={6}
+                ry={6}
                 className="keel-dag-rect"
               />
-              <circle cx={14} cy={20} r={4} className="keel-dag-dot" />
-              <text x={24} y={24} className="keel-dag-ref">
+              <rect x={0} y={0} width={3.5} height={DAG_NODE_H} rx={2} className="keel-dag-spine" />
+              <circle cx={15} cy={22} r={4} className="keel-dag-dot" />
+              <text x={25} y={26} className="keel-dag-ref">
                 {item.refLabel}
               </text>
-              <text x={DAG_NODE_W - 10} y={23} textAnchor="end" className="keel-dag-status">
+              <text x={DAG_NODE_W - 11} y={25} textAnchor="end" className="keel-dag-status">
                 {prNum != null ? `PR #${prNum} · ${item.statusLabel}` : item.statusLabel}
               </text>
-              <text x={14} y={44} className="keel-dag-title">
+              <text x={15} y={47} className="keel-dag-title">
                 {item.title}
               </text>
             </g>
@@ -338,7 +340,7 @@ function ReceiptCell({ receipt }: { readonly receipt: StageReceipt | null }) {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 1, maxWidth: 220 }}>
         <span
           style={{
-            fontSize: 11.5,
+            fontSize: 12,
             overflow: 'hidden',
             textOverflow: 'ellipsis',
             whiteSpace: 'nowrap',
@@ -349,7 +351,7 @@ function ReceiptCell({ receipt }: { readonly receipt: StageReceipt | null }) {
         {factText ? (
           <span
             style={{
-              fontSize: 10.5,
+              fontSize: 11,
               color: 'var(--keel-ink-3)',
               overflow: 'hidden',
               textOverflow: 'ellipsis',
@@ -427,7 +429,7 @@ export function WorkflowView({
         <div className="keel-page-head">
           <div>
             <h1 className="keel-page-title">
-              <BranchesOutlined style={{ marginRight: 6, color: 'var(--keel-emerald)' }} />
+              <BranchesOutlined style={{ marginRight: 8, color: 'var(--keel-emerald)' }} />
               工作流编排
             </h1>
             <div className="keel-page-sub">子任务依赖、阶段进展与验收记录</div>
@@ -481,7 +483,7 @@ export function WorkflowView({
           <div
             key={wf.id}
             className="keel-panel-enter"
-            style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+            style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
           >
             <Card
               size="small"
@@ -567,7 +569,7 @@ export function WorkflowView({
                               href={parsedWf.sourceUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              style={{ fontSize: 11.5 }}
+                              style={{ fontSize: 12 }}
                             >
                               查看原 Issue <ExportOutlined style={{ fontSize: 10 }} />
                             </Typography.Link>
@@ -586,7 +588,7 @@ export function WorkflowView({
                     {
                       key: 'body',
                       label: (
-                        <span style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+                        <span style={{ fontSize: 12, color: 'var(--keel-ink-2)' }}>
                           查看 Issue / 需求内容
                         </span>
                       ),
@@ -633,9 +635,9 @@ export function WorkflowView({
                   {
                     title: '子任务',
                     key: 'node',
-                    width: 82,
+                    width: 84,
                     render: (_v, r) => (
-                      <span className="mono" style={{ fontWeight: 600 }}>
+                      <span className="mono" style={{ fontWeight: 650 }}>
                         {nodeRef(r)}
                       </span>
                     ),
@@ -643,23 +645,29 @@ export function WorkflowView({
                   {
                     title: '任务标题',
                     key: 'ticket',
-                    render: (_v, r) => (
-                      <div style={{ wordBreak: 'break-word' }}>
-                        <strong className="mono" style={{ marginRight: 6 }}>
-                          {r.ticket_id}
-                        </strong>
-                        <span>
-                          {r.ticket_title
-                            ? workflowDisplayTitle(r.ticket_title, r.ticket_title)
-                            : ''}
-                        </span>
-                      </div>
-                    ),
+                    render: (_v, r) => {
+                      const ref = nodeRef(r)
+                      const showTicketId = Boolean(r.ticket_id && r.ticket_id !== ref)
+                      return (
+                        <div style={{ wordBreak: 'break-word' }}>
+                          {showTicketId ? (
+                            <strong className="mono" style={{ marginRight: 6 }}>
+                              {r.ticket_id}
+                            </strong>
+                          ) : null}
+                          <span>
+                            {r.ticket_title
+                              ? workflowDisplayTitle(r.ticket_title, r.ticket_title)
+                              : ''}
+                          </span>
+                        </div>
+                      )
+                    },
                   },
                   {
                     title: '状态',
                     key: 'status',
-                    width: 96,
+                    width: 98,
                     render: (_v, r) => {
                       const st = r.ticket_status ?? r.status ?? 'PENDING'
                       const completionTarget =
@@ -682,30 +690,42 @@ export function WorkflowView({
                   {
                     title: 'PR / CI',
                     key: 'pr',
-                    width: 112,
+                    width: 118,
                     render: (_v, r) => {
                       if (r.pr_number == null) {
                         return <span style={{ color: 'var(--keel-ink-3)' }}>—</span>
                       }
-                      const prTagColor =
+                      const prDot =
                         r.check_status === 'READY'
-                          ? 'success'
+                          ? 'var(--keel-emerald)'
                           : r.check_status === 'FAILED'
-                            ? 'error'
+                            ? 'var(--keel-red)'
                             : r.check_status
-                              ? 'processing'
-                              : 'blue'
+                              ? 'var(--keel-amber)'
+                              : 'var(--keel-ink-3)'
                       const inner = (
-                        <Tag color={prTagColor} className="keel-compact-tag tabular">
-                          PR #{r.pr_number}
-                          {r.check_status === 'READY'
-                            ? ' · 通过'
-                            : r.check_status === 'FAILED'
-                              ? ' · 失败'
-                              : r.check_status
-                                ? ' · 检查中'
-                                : ''}
-                        </Tag>
+                        <span className="keel-mono-chip">
+                          <span
+                            style={{
+                              width: 5,
+                              height: 5,
+                              borderRadius: '50%',
+                              background: prDot,
+                              flexShrink: 0,
+                            }}
+                            aria-hidden="true"
+                          />
+                          <span>
+                            PR #{r.pr_number}
+                            {r.check_status === 'READY'
+                              ? ' · 通过'
+                              : r.check_status === 'FAILED'
+                                ? ' · 失败'
+                                : r.check_status
+                                  ? ' · 检查中'
+                                  : ''}
+                          </span>
+                        </span>
                       )
                       return r.pr_url ? (
                         <a
@@ -725,19 +745,19 @@ export function WorkflowView({
                   {
                     title: '当前阶段',
                     dataIndex: 'current_stage',
-                    width: 82,
+                    width: 84,
                     render: (v: string | null) => workflowStageLabel(v),
                   },
                   {
                     title: '最新进展',
                     key: 'receipt',
-                    width: 210,
+                    width: 170,
                     render: (_v, r) => <ReceiptCell receipt={nodeStageReceipt(r, evidence)} />,
                   },
                   {
                     title: '前置依赖',
                     dataIndex: 'depends_on',
-                    width: 80,
+                    width: 150,
                     render: (deps: readonly string[] | undefined) => {
                       const labels = dependencyLabels(deps, nodes)
                       return labels.length > 0 ? labels.join('、') : '无'
@@ -746,7 +766,7 @@ export function WorkflowView({
                   {
                     title: '操作',
                     key: 'action',
-                    width: 100,
+                    width: 108,
                     fixed: 'right',
                     render: (_v, r) => {
                       const nodeRetry = evaluateWorkflowNodeRetry(
@@ -805,7 +825,7 @@ export function WorkflowView({
             <Card
               size="small"
               title={`阶段执行记录 (${evidenceSummary.length} 个阶段 / ${evidence.length} 条)`}
-              styles={{ body: { padding: evidenceSummary.length > 0 ? 0 : '14px 12px' } }}
+              styles={{ body: { padding: evidenceSummary.length > 0 ? 0 : '16px 12px' } }}
             >
               {evidenceSummary.length === 0 ? (
                 <Empty
@@ -852,7 +872,7 @@ export function WorkflowView({
                             key: 'time',
                             width: 150,
                             render: (_v, item) => (
-                              <span className="tabular" style={{ fontSize: 11 }}>
+                              <span className="tabular" style={{ fontSize: 11.5 }}>
                                 {fmtTime(item.timeIso)}
                               </span>
                             ),

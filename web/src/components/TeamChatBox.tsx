@@ -12,7 +12,7 @@ import {
   SendOutlined,
   UserOutlined,
 } from '@ant-design/icons'
-import { Alert, Avatar, Badge, Button, Card, Collapse, Input, Popconfirm, Space, Tag } from 'antd'
+import { Alert, Avatar, Badge, Button, Collapse, Input, Popconfirm, Space, Tag } from 'antd'
 import { useEffect, useState } from 'react'
 import {
   getGateReasonError,
@@ -80,7 +80,7 @@ function avatarColor(kind: TeamChatSenderKind): { bg: string; color: string } {
   if (kind === 'dev' || kind === 'verify' || kind === 'review' || kind === 'land') {
     return { bg: 'var(--keel-emerald-wash)', color: 'var(--keel-emerald-ink)' }
   }
-  return { bg: 'var(--keel-surface-hover)', color: 'var(--keel-ink-2)' }
+  return { bg: 'var(--keel-surface-well)', color: 'var(--keel-ink-2)' }
 }
 
 export function TeamChatBox({
@@ -175,7 +175,7 @@ export function TeamChatBox({
   )
 
   return (
-    <div className="keel-groupchat" role="log" aria-label="Agent 群聊动态">
+    <div className="keel-activity-stream" role="log" aria-label="Agent 群聊动态">
       <div className="keel-groupchat-stream">
         {messages.map((msg) => {
           const checks = msg.checks ?? []
@@ -201,26 +201,25 @@ export function TeamChatBox({
                 msg.tone ? ` tone-${msg.tone}` : ''
               }`}
             >
-              {!msg.isMe && (
-                <Avatar
-                  size={24}
-                  icon={<ChatAvatarIcon kind={msg.senderKind} />}
-                  style={{
-                    backgroundColor: avColors.bg,
-                    color: avColors.color,
-                    flexShrink: 0,
-                    fontSize: 12,
-                  }}
-                />
-              )}
+              <Avatar
+                size={24}
+                icon={<ChatAvatarIcon kind={msg.senderKind} />}
+                style={{
+                  backgroundColor: avColors.bg,
+                  color: avColors.color,
+                  border: '1px solid var(--keel-border)',
+                  flexShrink: 0,
+                  fontSize: 12,
+                }}
+              />
               <div className="keel-groupchat-body">
                 <div className="keel-groupchat-meta">
                   <strong className="keel-groupchat-sender">{msg.senderName}</strong>
-                  <Tag className="keel-compact-tag">{msg.stageTag}</Tag>
+                  <span className="keel-meta-pill">{msg.stageTag}</span>
                   {msg.badge ? (
-                    <Tag color="blue" className="keel-compact-tag tabular">
+                    <span className="keel-mono-chip" style={{ fontSize: 10.5 }}>
                       {msg.badge}
-                    </Tag>
+                    </span>
                   ) : null}
                   {msg.isLive && <Badge status="processing" />}
                   <span className="keel-groupchat-time tabular">{fmtClock(msg.timeIso)}</span>
@@ -257,7 +256,7 @@ export function TeamChatBox({
                             {
                               key: 'passed',
                               label: (
-                                <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                                <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
                                   查看 {passedChecks.length} 项通过检查
                                 </span>
                               ),
@@ -296,7 +295,7 @@ export function TeamChatBox({
                           {
                             key: 'findings',
                             label: (
-                              <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                              <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
                                 查看 {findingItems.length} 条评审意见
                               </span>
                             ),
@@ -322,12 +321,12 @@ export function TeamChatBox({
                           {
                             key: 'detail',
                             label: (
-                              <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                              <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
                                 {isFoldedRetry ? '查看各轮重试时间' : '查看分析依据'}
                               </span>
                             ),
                             children: (
-                              <div style={{ whiteSpace: 'pre-wrap', fontSize: 11.5 }}>
+                              <div style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>
                                 {msg.detailText}
                               </div>
                             ),
@@ -363,18 +362,6 @@ export function TeamChatBox({
                   )}
                 </div>
               </div>
-              {msg.isMe && (
-                <Avatar
-                  size={24}
-                  icon={<UserOutlined />}
-                  style={{
-                    backgroundColor: 'var(--keel-emerald)',
-                    color: '#fff',
-                    flexShrink: 0,
-                    fontSize: 12,
-                  }}
-                />
-              )}
             </div>
           )
         })}
@@ -391,14 +378,7 @@ export function TeamChatBox({
       )}
 
       {canReplyInline && gate && (
-        <Card
-          size="small"
-          className="keel-inspector-card"
-          style={{
-            borderColor: 'var(--keel-amber-border)',
-            background: 'var(--keel-amber-wash)',
-          }}
-        >
+        <div className="keel-inline-gate-box">
           {(() => {
             const questionInStream = Boolean(
               gate.question && messages.some((m) => m.text === gate.question),
@@ -407,7 +387,7 @@ export function TeamChatBox({
               gate.tianwenNote && messages.some((m) => m.text === gate.tianwenNote),
             )
             return (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <>
                 <div
                   style={{
                     display: 'flex',
@@ -421,7 +401,7 @@ export function TeamChatBox({
                     <Tag color="warning" className="keel-compact-tag">
                       待你确认
                     </Tag>
-                    <span style={{ fontWeight: 500 }}>
+                    <span style={{ fontWeight: 550, color: 'var(--keel-ink)' }}>
                       {questionInStream
                         ? '上方问题需要你拍板，可直接在此选择并回复'
                         : (gate.question ?? '请选择下一步处理方式')}
@@ -437,7 +417,7 @@ export function TeamChatBox({
                 </div>
 
                 {!noteInStream && gate.tianwenNote ? (
-                  <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+                  <div style={{ fontSize: 12, color: 'var(--keel-ink-2)' }}>
                     AI 顾问（天问）建议：{gate.tianwenNote}
                   </div>
                 ) : null}
@@ -518,10 +498,10 @@ export function TeamChatBox({
                     {reasonCheck.error && <Alert type="error" showIcon title={reasonCheck.error} />}
                   </div>
                 )}
-              </div>
+              </>
             )
           })()}
-        </Card>
+        </div>
       )}
     </div>
   )

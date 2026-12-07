@@ -1,82 +1,87 @@
 @import "./motion.css";
 
-/* ─── Keel Desktop 紧凑设计 Token（参考 Codex / Claude Code Desktop，增强 Ant Design） ─── */
+/* ─── Keel 龙骨精密总控台（Maritime Precision Bridge）设计令牌 ─── */
 
 :root {
-  --keel-bg: #f5f6f8;
+  --keel-bg: #f1f4f8;
   --keel-surface: #ffffff;
-  --keel-surface-subtle: #f7f8fa;
-  --keel-surface-hover: #eef1f5;
-  --keel-border: #e3e7ee;
-  --keel-border-soft: #edf0f4;
-  --keel-border-strong: #cbd5e1;
+  --keel-surface-subtle: #f6f8fb;
+  --keel-surface-well: #edf1f6;
+  --keel-surface-hover: #e7ecf3;
+  --keel-border: #dce2ec;
+  --keel-border-soft: #e8ecf3;
+  --keel-border-strong: #bcc7d6;
 
-  --keel-ink: #111827;
-  --keel-ink-2: #475569;
-  --keel-ink-3: #64748b;
-  --keel-link: #0d8a65;
-  --keel-link-hover: #096c4f;
+  --keel-ink: #0d1520;
+  --keel-ink-2: #3b495c;
+  --keel-ink-3: #68778d;
+  --keel-link: #0a7b5a;
+  --keel-link-hover: #065a41;
 
-  --keel-emerald: #0d8a65;
-  --keel-emerald-wash: #eaf7f1;
-  --keel-emerald-border: #a7e3cb;
-  --keel-emerald-ink: #065f46;
+  --keel-emerald: #0a7b5a;
+  --keel-emerald-wash: #e6f5ef;
+  --keel-emerald-border: #9adbc4;
+  --keel-emerald-ink: #065a41;
 
-  --keel-amber: #d97706;
-  --keel-amber-wash: #fef6e4;
-  --keel-amber-border: #f7d688;
-  --keel-amber-ink: #92400e;
+  --keel-amber: #b45309;
+  --keel-amber-wash: #fef8ec;
+  --keel-amber-border: #f6d28b;
+  --keel-amber-ink: #854d0e;
 
-  --keel-red: #dc2626;
-  --keel-red-wash: #fef2f2;
-  --keel-red-border: #fecaca;
-  --keel-red-ink: #991b1b;
+  --keel-red: #c81e1e;
+  --keel-red-wash: #fdf2f2;
+  --keel-red-border: #f8b4b4;
+  --keel-red-ink: #9b1c1c;
 
-  --keel-blue: #2563eb;
-  --keel-blue-wash: #eff6ff;
-  --keel-blue-border: #bfdbfe;
-  --keel-blue-ink: #1d4ed8;
+  --keel-blue: #1d5fbf;
+  --keel-blue-wash: #eef4fc;
+  --keel-blue-border: #bfd4f2;
+  --keel-blue-ink: #1a4e9b;
 
-  --keel-mono:
-    "SF Mono", "JetBrains Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace;
+  --keel-display:
+    "SF Pro Display", "Avenir Next", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei",
+    sans-serif;
   --keel-sans:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB",
     "Microsoft YaHei", sans-serif;
+  --keel-mono:
+    "SF Mono", "JetBrains Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace;
 }
 
 :root[data-theme="dark"] {
-  --keel-bg: #0c1015;
-  --keel-surface: #131920;
-  --keel-surface-subtle: #18202a;
-  --keel-surface-hover: #1f2936;
-  --keel-border: #26303d;
-  --keel-border-soft: #1e2732;
-  --keel-border-strong: #374557;
+  --keel-bg: #0a0f16;
+  --keel-surface: #101722;
+  --keel-surface-subtle: #151e2c;
+  --keel-surface-well: #0d131d;
+  --keel-surface-hover: #1b2638;
+  --keel-border: #222e40;
+  --keel-border-soft: #1a2433;
+  --keel-border-strong: #33445c;
 
-  --keel-ink: #edf2f7;
-  --keel-ink-2: #b6c2d2;
-  --keel-ink-3: #7d8da1;
-  --keel-link: #34d399;
-  --keel-link-hover: #6ee7b7;
+  --keel-ink: #e8eef6;
+  --keel-ink-2: #a2b1c6;
+  --keel-ink-3: #6b7c93;
+  --keel-link: #22b889;
+  --keel-link-hover: #4fd6aa;
 
-  --keel-emerald: #10b981;
-  --keel-emerald-wash: rgba(16, 185, 129, 0.13);
-  --keel-emerald-border: rgba(16, 185, 129, 0.34);
+  --keel-emerald: #22b889;
+  --keel-emerald-wash: rgba(34, 184, 137, 0.13);
+  --keel-emerald-border: rgba(34, 184, 137, 0.34);
   --keel-emerald-ink: #6ee7b7;
 
-  --keel-amber: #f59e0b;
-  --keel-amber-wash: rgba(245, 158, 11, 0.13);
-  --keel-amber-border: rgba(245, 158, 11, 0.34);
+  --keel-amber: #e59a23;
+  --keel-amber-wash: rgba(229, 154, 35, 0.13);
+  --keel-amber-border: rgba(229, 154, 35, 0.34);
   --keel-amber-ink: #fcd34d;
 
-  --keel-red: #f87171;
-  --keel-red-wash: rgba(248, 113, 113, 0.13);
-  --keel-red-border: rgba(248, 113, 113, 0.34);
+  --keel-red: #f05252;
+  --keel-red-wash: rgba(240, 82, 82, 0.13);
+  --keel-red-border: rgba(240, 82, 82, 0.34);
   --keel-red-ink: #fca5a5;
 
-  --keel-blue: #60a5fa;
-  --keel-blue-wash: rgba(96, 165, 250, 0.13);
-  --keel-blue-border: rgba(96, 165, 250, 0.34);
+  --keel-blue: #5b9cf5;
+  --keel-blue-wash: rgba(91, 156, 245, 0.13);
+  --keel-blue-border: rgba(91, 156, 245, 0.34);
   --keel-blue-ink: #93c5fd;
 }
 
@@ -97,8 +102,8 @@ body {
   background: var(--keel-bg);
   color: var(--keel-ink);
   font-family: var(--keel-sans);
-  font-size: 12.5px;
-  line-height: 1.45;
+  font-size: 13px;
+  line-height: 1.55;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -119,7 +124,8 @@ button {
 
 .keel-col-left::-webkit-scrollbar,
 .keel-col-center::-webkit-scrollbar,
-.keel-col-right::-webkit-scrollbar,
+.keel-inspector-body::-webkit-scrollbar,
+.keel-gate-dock::-webkit-scrollbar,
 .keel-scroll-page::-webkit-scrollbar,
 .keel-page-scroll::-webkit-scrollbar,
 .keel-summary-box::-webkit-scrollbar,
@@ -132,7 +138,8 @@ button {
 
 .keel-col-left::-webkit-scrollbar-thumb,
 .keel-col-center::-webkit-scrollbar-thumb,
-.keel-col-right::-webkit-scrollbar-thumb,
+.keel-inspector-body::-webkit-scrollbar-thumb,
+.keel-gate-dock::-webkit-scrollbar-thumb,
 .keel-scroll-page::-webkit-scrollbar-thumb,
 .keel-page-scroll::-webkit-scrollbar-thumb,
 .keel-summary-box::-webkit-scrollbar-thumb,
@@ -145,7 +152,8 @@ button {
 
 .keel-col-left::-webkit-scrollbar-track,
 .keel-col-center::-webkit-scrollbar-track,
-.keel-col-right::-webkit-scrollbar-track,
+.keel-inspector-body::-webkit-scrollbar-track,
+.keel-gate-dock::-webkit-scrollbar-track,
 .keel-scroll-page::-webkit-scrollbar-track,
 .keel-page-scroll::-webkit-scrollbar-track,
 .keel-summary-box::-webkit-scrollbar-track,
@@ -155,43 +163,216 @@ button {
   background: transparent;
 }
 
-/* ─── 登录页与全局壳层 ─── */
+/* ─── 单色精密铭牌与状态标记 ─── */
+
+.keel-mono-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--keel-border);
+  background: var(--keel-surface-well);
+  color: var(--keel-ink-2);
+  font-family: var(--keel-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.keel-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--keel-border-soft);
+  background: var(--keel-surface-subtle);
+  color: var(--keel-ink-2);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.keel-signal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid var(--keel-border);
+  background: var(--keel-surface-subtle);
+  color: var(--keel-ink-2);
+  white-space: nowrap;
+}
+
+.keel-signal-pill.done,
+.keel-signal-pill.running {
+  border-color: var(--keel-emerald-border);
+  background: var(--keel-emerald-wash);
+  color: var(--keel-emerald-ink);
+}
+
+.keel-signal-pill.waiting {
+  border-color: var(--keel-amber-border);
+  background: var(--keel-amber-wash);
+  color: var(--keel-amber-ink);
+}
+
+.keel-signal-pill.failed {
+  border-color: var(--keel-red-border);
+  background: var(--keel-red-wash);
+  color: var(--keel-red-ink);
+}
+
+/* ─── 非对称双栏架构登录页（/login） ─── */
 
 .keel-login-shell {
-  position: relative;
   min-height: 100%;
   display: grid;
-  place-items: center;
-  padding: 20px;
-  background:
-    radial-gradient(560px circle at 50% 24%, var(--keel-emerald-wash), transparent 72%),
-    var(--keel-bg);
+  grid-template-columns: minmax(0, 1.12fr) minmax(360px, 0.88fr);
+  background: var(--keel-bg);
+}
+
+.keel-login-poster {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 40px 48px;
+  border-right: 1px solid var(--keel-border);
+  background-color: var(--keel-surface-subtle);
+  background-image:
+    linear-gradient(to right, var(--keel-border-soft) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--keel-border-soft) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+.keel-login-poster-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.keel-login-logo {
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--keel-surface);
+  border: 1px solid var(--keel-border-strong);
+  flex-shrink: 0;
+}
+
+.keel-login-brand-name {
+  font-family: var(--keel-display);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--keel-ink);
+}
+
+.keel-login-brand-sub {
+  font-size: 12px;
+  color: var(--keel-ink-3);
+}
+
+.keel-login-hero {
+  max-width: 540px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  margin: 24px 0;
+}
+
+.keel-login-headline {
+  margin: 0;
+  font-family: var(--keel-display);
+  font-size: clamp(24px, 2.6vw, 32px);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.24;
+  color: var(--keel-ink);
+}
+
+.keel-login-lead {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--keel-ink-2);
+  max-width: 48ch;
+}
+
+.keel-login-diagram {
+  width: 100%;
+  border-radius: 6px;
+  border: 1px solid var(--keel-border);
+  background: var(--keel-surface);
+  padding: 16px;
+  box-shadow: var(--keel-shadow-sm);
+}
+
+.keel-login-poster-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--keel-ink-3);
+}
+
+.keel-login-bench {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  padding: 36px 32px;
+  background: var(--keel-surface);
 }
 
 .keel-login-theme-btn {
   position: absolute;
-  top: 12px;
-  right: 16px;
+  top: 16px;
+  right: 20px;
 }
 
-.keel-login-card {
+.keel-login-panel {
   width: 100%;
   max-width: 380px;
-  box-shadow: var(--keel-shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
-.keel-login-logo {
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--keel-emerald);
-  color: #fff;
-  font-size: 14px;
-  flex-shrink: 0;
+.keel-login-panel-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--keel-border-soft);
 }
+
+.keel-login-panel-title {
+  margin: 0;
+  font-family: var(--keel-display);
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--keel-ink);
+}
+
+.keel-login-panel-sub {
+  font-size: 12.5px;
+  color: var(--keel-ink-3);
+}
+
+/* ─── 全局壳层与 46px 精密驾驶舱顶栏 ─── */
 
 .keel-shell {
   position: relative;
@@ -202,16 +383,14 @@ button {
   background: var(--keel-bg);
 }
 
-/* ─── 顶部导航栏（42px Desktop 紧凑工具栏，基于 Ant Design） ─── */
-
 .keel-topbar {
-  height: 42px;
-  flex: 0 0 42px;
+  height: 46px;
+  flex: 0 0 46px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 0 12px;
+  gap: 10px;
+  padding: 0 14px;
   border-bottom: 1px solid var(--keel-border);
   background: var(--keel-surface);
   z-index: 20;
@@ -219,7 +398,7 @@ button {
 
 .keel-top-progress {
   position: absolute;
-  inset: 42px 0 auto;
+  inset: 46px 0 auto;
   height: 2px;
   overflow: hidden;
   z-index: 30;
@@ -239,35 +418,98 @@ button {
   flex: 1 1 0;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   overflow: hidden;
+  height: 100%;
 }
 
 .keel-topbar-right {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   flex: 0 0 auto;
 }
 
 .keel-topbar .ant-btn.keel-brand {
-  font-weight: 700;
-  font-size: 13px;
-  letter-spacing: -0.02em;
+  font-family: var(--keel-display);
+  font-weight: 750;
+  font-size: 14px;
+  letter-spacing: -0.025em;
   flex: 0 0 auto;
   padding-inline: 4px;
+  gap: 6px;
 }
 
-.keel-nav-segmented {
+/* 齐平底线指示视图切换条 */
+.keel-nav-tabs {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 2px;
+  height: 100%;
   flex: 0 0 auto;
 }
 
-.keel-nav-tab-label {
+.keel-nav-tab {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  font-size: 12px;
+  gap: 6px;
+  height: 100%;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--keel-ink-3);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--dur-fast) var(--ease-in-out);
+}
+
+.keel-nav-tab:hover {
+  color: var(--keel-ink);
+}
+
+.keel-nav-tab.active {
+  color: var(--keel-ink);
+  font-weight: 650;
+}
+
+.keel-nav-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 0;
+  height: 2px;
+  background: var(--keel-emerald);
+}
+
+.keel-nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: var(--keel-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.keel-nav-badge.red {
+  background: var(--keel-red-wash);
+  color: var(--keel-red-ink);
+  border: 1px solid var(--keel-red-border);
+}
+
+.keel-nav-badge.amber {
+  background: var(--keel-amber-wash);
+  color: var(--keel-amber-ink);
+  border: 1px solid var(--keel-amber-border);
 }
 
 .keel-breadcrumb {
@@ -282,7 +524,7 @@ button {
 .keel-topbar .ant-btn.keel-crumb-btn {
   padding-inline: 6px;
   flex: 0 0 auto;
-  font-size: 12px;
+  font-size: 12.5px;
 }
 
 .keel-topbar .ant-btn.keel-crumb-item {
@@ -328,12 +570,13 @@ button {
 }
 
 .keel-topbar .ant-btn.keel-search-trigger {
-  flex: 0 1 210px;
-  min-width: 130px;
-  max-width: 230px;
+  flex: 0 1 218px;
+  min-width: 136px;
+  max-width: 240px;
   justify-content: space-between;
   color: var(--keel-ink-3);
-  background: var(--keel-surface-subtle);
+  background: var(--keel-surface-well);
+  border-color: var(--keel-border);
   padding-inline: 8px;
 }
 
@@ -350,7 +593,7 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .keel-kbd {
@@ -388,17 +631,18 @@ button {
   font-size: 11.5px;
 }
 
-/* ─── 三栏高密度工作台 ─── */
+/* ─── 三栏齐平建筑接缝工作台 ─── */
 
 .keel-workspace {
   flex: 1 1 auto;
   display: grid;
   grid-template-columns:
-    clamp(210px, var(--keel-left-w, 256px), 360px)
+    clamp(216px, var(--keel-left-w, 268px), 380px)
     1px
     minmax(0, 1fr)
     1px
-    clamp(290px, var(--keel-right-w, 344px), 480px);
+    clamp(300px, var(--keel-right-w, 368px), 500px);
+  grid-template-rows: minmax(0, 1fr);
   min-height: 0;
   overflow: hidden;
   background: var(--keel-surface);
@@ -437,8 +681,7 @@ button {
 }
 
 .keel-col-left,
-.keel-col-center,
-.keel-col-right {
+.keel-col-center {
   min-height: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
@@ -447,28 +690,35 @@ button {
 .keel-col-left {
   display: flex;
   flex-direction: column;
-  padding: 10px 10px 16px;
+  padding: 12px 10px 18px;
   gap: 10px;
-  background: var(--keel-surface);
+  background: var(--keel-surface-subtle);
 }
 
 .keel-col-center {
-  padding: 14px 18px 24px;
+  padding: 18px 24px 32px;
   background: var(--keel-surface);
   container-type: inline-size;
 }
 
-.keel-col-right {
+.keel-center-inner {
+  max-width: 820px;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
-  padding: 10px 12px 18px;
-  gap: 8px;
+  gap: 14px;
+}
+
+.keel-col-right {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: var(--keel-surface-subtle);
 }
 
 /* 防止可滚动 Flex 列子区块被压成 0px 发生重叠 */
-.keel-col-left > *,
-.keel-col-right > * {
+.keel-col-left > * {
   flex: 0 0 auto;
 }
 
@@ -479,20 +729,21 @@ button {
   padding: 8px 0;
 }
 
-/* ─── 左栏（AntD Collapse / Input / Tag / Badge 增强） ─── */
+/* ─── 左栏：精密项目目录树 ─── */
 
 .keel-proj-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--keel-border-soft);
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--keel-border);
 }
 
 .keel-proj-title {
   margin: 0;
-  font-size: 12.5px;
+  font-family: var(--keel-display);
+  font-size: 13px;
   font-weight: 700;
   color: var(--keel-ink);
   min-width: 0;
@@ -505,8 +756,10 @@ button {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--keel-border-soft);
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--keel-border-soft);
+  background: var(--keel-surface);
 }
 
 .keel-side-section,
@@ -518,8 +771,8 @@ button {
 }
 
 .keel-side-intake-section {
-  padding-top: 8px;
-  border-top: 1px solid var(--keel-border-soft);
+  padding-top: 9px;
+  border-top: 1px solid var(--keel-border);
 }
 
 .keel-side-collapse.ant-collapse > .ant-collapse-item > .ant-collapse-header {
@@ -537,11 +790,9 @@ button {
   justify-content: space-between;
   gap: 6px;
   width: 100%;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  font-size: 11.5px;
+  font-weight: 650;
   color: var(--keel-ink-3);
-  text-transform: uppercase;
 }
 
 .keel-side-filters {
@@ -552,10 +803,10 @@ button {
 }
 
 .keel-side-filters .ant-btn.keel-side-filter-btn {
-  height: 22px;
+  height: 23px;
   padding: 0 7px;
-  font-size: 11px;
-  border-radius: 5px;
+  font-size: 11.5px;
+  border-radius: 4px;
 }
 
 .keel-relation-wrap {
@@ -571,7 +822,7 @@ button {
   justify-content: space-between;
   gap: 6px;
   padding: 5px 8px;
-  border-radius: 6px;
+  border-radius: 5px;
   border: 1px solid var(--keel-border-soft);
   background: var(--keel-surface-subtle);
   text-decoration: none;
@@ -585,15 +836,15 @@ button {
 }
 
 .keel-recent-section {
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--keel-border-soft);
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--keel-border);
 }
 
 .keel-recent-list {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 204px;
+  max-height: 198px;
   overflow-y: auto;
   padding: 0 2px 4px 0;
 }
@@ -605,10 +856,10 @@ button {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 5px 7px;
-  border-radius: 6px;
+  padding: 6px 8px;
+  border-radius: 5px;
   border: 1px solid var(--keel-border-soft);
-  background: var(--keel-surface-subtle);
+  background: var(--keel-surface);
   color: inherit;
   cursor: pointer;
 }
@@ -625,20 +876,20 @@ button {
 .keel-recent-item-top {
   display: flex;
   align-items: flex-start;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
 }
 
 .keel-recent-time {
   margin-left: auto;
-  font-size: 10px;
+  font-size: 10.5px;
   color: var(--keel-ink-3);
   flex-shrink: 0;
 }
 
 .keel-recent-item-delta {
-  padding-left: 11px;
-  font-size: 10.5px;
+  padding-left: 12px;
+  font-size: 11px;
   color: var(--keel-ink-3);
 }
 
@@ -650,7 +901,7 @@ button {
 
 .keel-intake-title {
   display: block;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1.4;
   color: var(--keel-ink);
@@ -658,12 +909,12 @@ button {
 }
 
 .keel-intake-reason {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--keel-ink-3);
-  line-height: 1.35;
+  line-height: 1.38;
 }
 
-/* 工作项紧凑列表与父子树 */
+/* 目录树与微进度槽 */
 .keel-issue-list {
   gap: 2px;
 }
@@ -691,9 +942,9 @@ button {
   position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 6px;
-  padding: 5px 7px;
-  border-radius: 6px;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 5px;
   border: 1px solid transparent;
   background: transparent;
   cursor: pointer;
@@ -713,7 +964,7 @@ button {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .keel-issue-meta,
@@ -721,7 +972,7 @@ button {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
 }
 
@@ -735,11 +986,13 @@ button {
 .keel-issue-item.active,
 .keel-tree-node.active,
 .keel-issue-child.active {
-  background: var(--keel-emerald-wash);
+  background: var(--keel-surface);
   border-color: var(--keel-emerald-border);
+  box-shadow: 0 1px 2px rgba(13, 21, 32, 0.04);
 }
 
-.keel-issue-item.active::before {
+.keel-issue-item.active::before,
+.keel-tree-node.active::before {
   content: "";
   position: absolute;
   left: 0;
@@ -750,8 +1003,43 @@ button {
   background: var(--keel-emerald);
 }
 
+.keel-issue-item.active.is-redline::before,
+.keel-tree-node.active.is-redline::before {
+  background: var(--keel-red);
+}
+
+.keel-issue-item.active.is-redline,
+.keel-tree-node.active.is-redline {
+  border-color: var(--keel-red-border);
+}
+
+.keel-progress-well {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--keel-mono);
+  font-size: 10.5px;
+  color: var(--keel-ink-2);
+}
+
+.keel-progress-track {
+  width: 28px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--keel-border);
+  overflow: hidden;
+  display: inline-block;
+}
+
+.keel-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--keel-emerald);
+}
+
 .keel-issue-toggle {
-  flex: 0 0 20px;
+  flex: 0 0 22px;
   margin-top: 3px;
 }
 
@@ -765,9 +1053,9 @@ button {
 }
 
 .keel-issue-text {
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
-  line-height: 1.35;
+  line-height: 1.38;
   color: var(--keel-ink);
   overflow: hidden;
   display: -webkit-box;
@@ -777,13 +1065,15 @@ button {
 }
 
 .keel-issue-ref {
-  font-weight: 700;
-  color: var(--keel-ink);
-  margin-right: 4px;
+  font-family: var(--keel-mono);
+  font-weight: 650;
+  font-size: 11.5px;
+  color: var(--keel-ink-2);
+  margin-right: 5px;
 }
 
 .keel-issue-status {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--keel-ink-3);
 }
@@ -811,7 +1101,7 @@ button {
   height: 6px;
   border-radius: 50%;
   flex: 0 0 auto;
-  margin-top: 5px;
+  margin-top: 6px;
   background: var(--keel-ink-3);
 }
 
@@ -843,17 +1133,17 @@ button {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin: 1px 0 3px 9px;
-  padding-left: 8px;
+  margin: 2px 0 4px 10px;
+  padding-left: 9px;
   border-left: 1px solid var(--keel-border);
 }
 
 .keel-tree-node::before {
   content: "";
   position: absolute;
-  left: -8px;
-  top: 12px;
-  width: 6px;
+  left: -9px;
+  top: 13px;
+  width: 7px;
   height: 1px;
   background: var(--keel-border);
 }
@@ -861,67 +1151,171 @@ button {
 .ant-tag.keel-compact-tag {
   margin: 0;
   padding-inline: 5px;
-  font-size: 10px;
-  line-height: 16px;
+  font-size: 10.5px;
+  line-height: 17px;
 }
 
 .keel-inline-badges {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 3px;
+  gap: 4px;
 }
 
-/* ─── 中栏（AntD Steps / Card / Collapse / Timeline / Avatar） ─── */
+/* ─── 中栏：编辑级头部 + 龙骨全链路轨（Keel Pipeline Spine）+ 规格纸 + 因果流 ─── */
 
 .keel-center-header {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 10px;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--keel-border-soft);
 }
 
 .keel-center-header-main {
   flex: 1 1 auto;
   min-width: 0;
-}
-
-.keel-center-title {
-  margin: 0 0 4px;
-  font-size: 15.5px;
-  font-weight: 700;
-  letter-spacing: -0.015em;
-  line-height: 1.32;
-  color: var(--keel-ink);
-  word-break: break-word;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .keel-center-meta-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 5px;
-  font-size: 11.5px;
+  gap: 6px;
+  font-size: 12px;
   color: var(--keel-ink-3);
 }
 
-.keel-steps-wrap {
-  padding: 8px 12px;
-  margin-bottom: 10px;
-  border-radius: 8px;
-  border: 1px solid var(--keel-border-soft);
-  background: var(--keel-surface-subtle);
-}
-
-.keel-steps-wrap .ant-steps .ant-steps-item-title {
-  font-size: 12px;
-  line-height: 18px;
-}
-
-.keel-steps-wrap .ant-steps .ant-steps-item-description {
-  font-size: 10.5px;
+.keel-center-title {
+  margin: 0;
+  font-family: var(--keel-display);
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
   line-height: 1.3;
+  color: var(--keel-ink);
+  word-break: break-word;
+}
+
+/* 标志性组件：龙骨全链路轨 */
+.keel-spine-rail {
+  border: 1px solid var(--keel-border);
+  border-radius: 6px;
+  background: var(--keel-surface-subtle);
+  overflow: hidden;
+}
+
+.keel-spine-stages {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  padding: 12px 10px 10px;
+  gap: 4px;
+}
+
+.keel-spine-node {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 0 6px;
+}
+
+/* 水平贯穿基准线 */
+.keel-spine-node::before {
+  content: "";
+  position: absolute;
+  top: 7px;
+  left: 16px;
+  right: -4px;
+  height: 2px;
+  background: var(--keel-border);
+  z-index: 0;
+}
+
+.keel-spine-node:last-child::before {
+  display: none;
+}
+
+.keel-spine-node.done::before {
+  background: var(--keel-emerald);
+}
+
+.keel-spine-node.active::before {
+  background: linear-gradient(90deg, var(--keel-emerald) 35%, var(--keel-border) 100%);
+}
+
+.keel-spine-node.failed::before {
+  background: var(--keel-red-border);
+}
+
+.keel-spine-marker {
+  position: relative;
+  z-index: 1;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--keel-surface);
+  border: 1.5px solid var(--keel-border-strong);
+  color: var(--keel-ink-3);
+  font-size: 10px;
+}
+
+.keel-spine-node.done .keel-spine-marker {
+  background: var(--keel-emerald);
+  border-color: var(--keel-emerald);
+  color: #ffffff;
+}
+
+.keel-spine-node.active .keel-spine-marker {
+  border-color: var(--keel-emerald);
+  color: var(--keel-emerald);
+  box-shadow: 0 0 0 3px var(--keel-emerald-wash);
+}
+
+.keel-spine-node.waiting .keel-spine-marker {
+  border-color: var(--keel-amber);
+  background: var(--keel-amber-wash);
+  color: var(--keel-amber-ink);
+}
+
+.keel-spine-node.failed .keel-spine-marker {
+  border-color: var(--keel-red);
+  background: var(--keel-red-wash);
+  color: var(--keel-red);
+}
+
+.keel-spine-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--keel-ink);
+  line-height: 1.3;
+}
+
+.keel-spine-node.pending .keel-spine-title {
+  color: var(--keel-ink-3);
+  font-weight: 500;
+}
+
+.keel-spine-sub {
+  font-size: 11px;
+  color: var(--keel-ink-3);
+  line-height: 1.25;
+}
+
+.keel-spine-node.waiting .keel-spine-sub {
+  color: var(--keel-amber-ink);
+}
+
+.keel-spine-node.failed .keel-spine-sub {
+  color: var(--keel-red-ink);
 }
 
 .keel-step-btn {
@@ -931,36 +1325,125 @@ button {
   cursor: pointer;
   font: inherit;
   color: inherit;
-  font-weight: 600;
+  font-weight: 650;
+  text-decoration: underline;
+  text-decoration-color: var(--keel-border-strong);
+  text-underline-offset: 3px;
 }
 
 .keel-step-btn:hover {
   color: var(--keel-emerald);
+  text-decoration-color: var(--keel-emerald);
 }
 
-.keel-center-delivery-bar {
+/* 耦合远端 PR 门禁子轨 */
+.keel-spine-delivery {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 14px;
+  border-top: 1px solid var(--keel-border);
+  background: var(--keel-surface-well);
+  font-size: 11.5px;
+}
+
+.keel-spine-delivery-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 650;
+  color: var(--keel-ink-2);
+  margin-right: 4px;
+}
+
+.keel-spine-delivery-track {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  margin-bottom: 10px;
-  padding: 6px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--keel-border-soft);
-  background: var(--keel-surface-subtle);
-  font-size: 11.5px;
 }
 
-.ant-card.keel-objective-card {
-  margin-bottom: 12px;
+.keel-delivery-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--keel-border);
+  background: var(--keel-surface);
+  color: var(--keel-ink-2);
+}
+
+.keel-delivery-step.done {
+  border-color: var(--keel-emerald-border);
+  color: var(--keel-emerald-ink);
+}
+
+.keel-delivery-step.active {
+  border-color: var(--keel-emerald);
+  color: var(--keel-ink);
+}
+
+.keel-delivery-step.waiting {
+  border-color: var(--keel-amber-border);
+  background: var(--keel-amber-wash);
+  color: var(--keel-amber-ink);
+}
+
+.keel-delivery-step.failed {
+  border-color: var(--keel-red-border);
+  background: var(--keel-red-wash);
+  color: var(--keel-red-ink);
+}
+
+.keel-delivery-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--keel-ink-3);
+  flex-shrink: 0;
+}
+
+.keel-delivery-step.done .keel-delivery-dot,
+.keel-delivery-step.active .keel-delivery-dot {
+  background: var(--keel-emerald);
+}
+
+.keel-delivery-step.waiting .keel-delivery-dot {
+  background: var(--keel-amber);
+}
+
+.keel-delivery-step.failed .keel-delivery-dot {
+  background: var(--keel-red);
+}
+
+/* 阅读级规格说明书 */
+.keel-spec-sheet {
+  padding: 12px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--keel-border-soft);
+  background: var(--keel-surface-subtle);
+}
+
+.keel-spec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--keel-ink-2);
 }
 
 .keel-objective-body {
   position: relative;
+  max-width: 74ch;
 }
 
 .keel-objective-body.clamped {
-  max-height: 4.15em;
+  max-height: 4.5em;
   overflow: hidden;
 }
 
@@ -969,32 +1452,32 @@ button {
   inset: auto 0 0;
   height: 26px;
   pointer-events: none;
-  background: linear-gradient(to bottom, transparent, var(--keel-surface));
+  background: linear-gradient(to bottom, transparent, var(--keel-surface-subtle));
 }
 
 .keel-objective-line {
   display: flex;
   align-items: flex-start;
-  gap: 6px;
-  margin-bottom: 12px;
-  padding: 7px 10px;
-  border-radius: 7px;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 6px;
   border: 1px solid var(--keel-border-soft);
   background: var(--keel-surface-subtle);
   color: var(--keel-ink-2);
-  font-size: 12px;
+  font-size: 12.5px;
+  max-width: 74ch;
 }
 
 /* Markdown 紧凑排版 */
 .keel-markdown {
-  font-size: 12px;
-  line-height: 1.55;
+  font-size: 13px;
+  line-height: 1.6;
   color: var(--keel-ink-2);
   word-break: break-word;
 }
 
 .keel-markdown p {
-  margin: 0 0 6px;
+  margin: 0 0 8px;
 }
 
 .keel-markdown p:last-child,
@@ -1005,29 +1488,30 @@ button {
 
 .keel-markdown ul,
 .keel-markdown ol {
-  margin: 0 0 6px;
+  margin: 0 0 8px;
   padding-left: 18px;
 }
 
 .keel-markdown li + li {
-  margin-top: 2px;
+  margin-top: 3px;
 }
 
 .keel-markdown h1,
 .keel-markdown h2,
 .keel-markdown h3,
 .keel-markdown h4 {
-  margin: 8px 0 4px;
-  font-size: 12.5px;
+  margin: 10px 0 5px;
+  font-family: var(--keel-display);
+  font-size: 13.5px;
   font-weight: 700;
   color: var(--keel-ink);
 }
 
 .keel-markdown code {
   font-family: var(--keel-mono);
-  font-size: 11px;
-  background: var(--keel-surface-subtle);
-  border: 1px solid var(--keel-border-soft);
+  font-size: 11.5px;
+  background: var(--keel-surface);
+  border: 1px solid var(--keel-border);
   border-radius: 4px;
   padding: 0 4px;
   color: var(--keel-ink);
@@ -1035,13 +1519,13 @@ button {
 
 .keel-markdown pre {
   font-family: var(--keel-mono);
-  font-size: 11px;
-  background: var(--keel-surface-subtle);
+  font-size: 11.5px;
+  background: var(--keel-surface);
   border: 1px solid var(--keel-border);
   border-radius: 6px;
-  padding: 8px 10px;
+  padding: 9px 11px;
   overflow-x: auto;
-  margin: 6px 0;
+  margin: 8px 0;
 }
 
 .keel-markdown pre code {
@@ -1058,12 +1542,12 @@ button {
 .keel-markdown table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .keel-markdown th,
 .keel-markdown td {
-  padding: 4px 8px;
+  padding: 5px 8px;
   border-bottom: 1px solid var(--keel-border-soft);
   text-align: left;
 }
@@ -1085,12 +1569,14 @@ button {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  margin: 2px 0 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--keel-border-soft);
 }
 
 .keel-timeline-head h3 {
   margin: 0;
-  font-size: 13px;
+  font-family: var(--keel-display);
+  font-size: 13.5px;
   font-weight: 700;
   color: var(--keel-ink);
 }
@@ -1102,51 +1588,54 @@ button {
   gap: 6px;
 }
 
-/* 群聊（紧凑桌面消息流） */
-.keel-groupchat {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px;
-  border: 1px solid var(--keel-border);
-  border-radius: 8px;
-  background: var(--keel-surface);
-}
-
-.keel-groupchat-stream {
+/* 左对齐因果工程活动流（取代靠右聊天气泡） */
+.keel-activity-stream {
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
-.keel-groupchat-row {
+.keel-groupchat-stream {
+  position: relative;
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
+  flex-direction: column;
+  gap: 10px;
+  padding-left: 4px;
 }
 
-.keel-groupchat-row.me {
-  justify-content: flex-end;
+.keel-groupchat-stream::before {
+  content: "";
+  position: absolute;
+  left: 15px;
+  top: 12px;
+  bottom: 12px;
+  width: 1px;
+  background: var(--keel-border);
+}
+
+.keel-groupchat-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  z-index: 1;
 }
 
 .keel-groupchat-body {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
-  max-width: min(90%, 720px);
-}
-
-.keel-groupchat-row.me .keel-groupchat-body {
-  align-items: flex-end;
+  flex: 1 1 auto;
+  max-width: 74ch;
 }
 
 .keel-groupchat-meta {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 5px;
-  font-size: 11px;
+  gap: 6px;
+  font-size: 11.5px;
 }
 
 .keel-groupchat-sender {
@@ -1156,7 +1645,7 @@ button {
 
 .keel-groupchat-time {
   font-family: var(--keel-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--keel-ink-3);
 }
 
@@ -1164,11 +1653,11 @@ button {
 .keel-feed-bubble {
   background: var(--keel-surface-subtle);
   border: 1px solid var(--keel-border-soft);
-  border-radius: 7px;
-  padding: 7px 10px;
+  border-radius: 6px;
+  padding: 8px 11px;
   color: var(--keel-ink);
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: 12.5px;
+  line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -1191,15 +1680,15 @@ button {
 }
 
 .keel-groupchat-extra {
-  margin-top: 6px;
-  padding-top: 6px;
+  margin-top: 7px;
+  padding-top: 7px;
   border-top: 1px dashed var(--keel-border);
 }
 
 .keel-groupchat-findings {
-  margin: 2px 0 0;
+  margin: 3px 0 0;
   padding-left: 16px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--keel-ink-2);
   display: flex;
   flex-direction: column;
@@ -1209,11 +1698,22 @@ button {
 .keel-groupchat-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 6px;
+  gap: 6px;
+  margin-top: 7px;
 }
 
-/* 排查日志：阶段概览 AntD Collapse 增强 */
+.keel-inline-gate-box {
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--keel-amber-border);
+  border-left: 3px solid var(--keel-amber);
+  background: var(--keel-amber-wash);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+/* 排查日志：阶段概览账本 */
 .keel-stage-bar {
   display: flex;
   align-items: center;
@@ -1223,16 +1723,16 @@ button {
 
 .keel-stage-day,
 .keel-feed-day {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--keel-ink-3);
-  margin-bottom: 4px;
+  margin-bottom: 6px;
 }
 
 .keel-stage-collapse.ant-collapse {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   background: transparent;
   border: 0;
 }
@@ -1240,7 +1740,7 @@ button {
 .keel-stage-collapse.ant-collapse > .ant-collapse-item {
   border: 1px solid var(--keel-border);
   border-left-width: 3px;
-  border-radius: 7px;
+  border-radius: 6px;
   background: var(--keel-surface);
   overflow: hidden;
 }
@@ -1261,7 +1761,7 @@ button {
 .keel-stage-head-inner {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   width: 100%;
   min-width: 0;
 }
@@ -1292,12 +1792,12 @@ button {
 .keel-check-row {
   display: flex;
   align-items: flex-start;
-  gap: 5px;
-  padding: 3px 6px;
-  border-radius: 5px;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 4px;
   background: var(--keel-surface);
   border: 1px solid var(--keel-border-soft);
-  font-size: 11px;
+  font-size: 11.5px;
 }
 
 .keel-check-row.failed {
@@ -1311,29 +1811,187 @@ button {
   background: var(--keel-surface);
   border: 1px solid var(--keel-border-soft);
   border-radius: 5px;
-  padding: 6px 8px;
+  padding: 7px 9px;
   margin: 0;
   max-height: 200px;
   overflow: auto;
   color: var(--keel-ink-2);
 }
 
-/* ─── 右栏（AntD Alert / Card / Descriptions / Radio） ─── */
+/* ─── 右栏：三段式检视台与底部锚定拍板裁决台 ─── */
+
+.keel-inspector-header {
+  flex: 0 0 auto;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--keel-border);
+  background: var(--keel-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.keel-inspector-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 
 .keel-right-title {
   margin: 0;
+  font-family: var(--keel-display);
   font-size: 13px;
   font-weight: 700;
   color: var(--keel-ink);
 }
 
-.ant-card.keel-inspector-card > .ant-card-body {
+.keel-pulse-strip {
   padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--keel-border);
+  background: var(--keel-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
-.ant-card.keel-redline-card {
+.keel-pulse-strip.waiting {
+  border-color: var(--keel-amber-border);
+  background: var(--keel-amber-wash);
+}
+
+.keel-pulse-strip.failed {
   border-color: var(--keel-red-border);
   background: var(--keel-red-wash);
+}
+
+.keel-pulse-strip.done,
+.keel-pulse-strip.running {
+  border-color: var(--keel-emerald-border);
+  background: var(--keel-emerald-wash);
+}
+
+.keel-pulse-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--keel-ink);
+}
+
+.keel-pulse-strip.waiting .keel-pulse-head {
+  color: var(--keel-amber-ink);
+}
+
+.keel-pulse-strip.failed .keel-pulse-head {
+  color: var(--keel-red-ink);
+}
+
+.keel-pulse-strip.done .keel-pulse-head,
+.keel-pulse-strip.running .keel-pulse-head {
+  color: var(--keel-emerald-ink);
+}
+
+.keel-pulse-detail {
+  font-size: 11.5px;
+  color: var(--keel-ink-2);
+  line-height: 1.45;
+}
+
+.keel-inspector-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 10px 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.keel-inspector-body > * {
+  flex: 0 0 auto;
+}
+
+/* 红线证据聚焦块 */
+.keel-redline-block {
+  padding: 10px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--keel-red-border);
+  border-left: 3px solid var(--keel-red);
+  background: var(--keel-red-wash);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.keel-redline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--keel-red-ink);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+/* PR & CI 必检矩阵块 */
+.keel-pr-gov-block {
+  padding: 10px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--keel-border);
+  background: var(--keel-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.keel-pr-gov-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--keel-ink);
+}
+
+.keel-branch-well {
+  padding: 5px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--keel-border-soft);
+  background: var(--keel-surface-well);
+  font-family: var(--keel-mono);
+  font-size: 11px;
+  color: var(--keel-ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.keel-ci-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: var(--keel-surface-subtle);
+  border: 1px solid var(--keel-border-soft);
+  font-size: 11.5px;
+}
+
+.keel-ci-row.failed {
+  border-color: var(--keel-red-border);
+  background: var(--keel-red-wash);
+}
+
+.keel-facts-ledger {
+  border: 1px solid var(--keel-border);
+  border-radius: 6px;
+  background: var(--keel-surface);
+  padding: 6px 10px;
 }
 
 .keel-kv-descriptions.ant-descriptions .ant-descriptions-item-label {
@@ -1349,27 +2007,54 @@ button {
 }
 
 .keel-summary-box {
-  font-size: 11.5px;
-  line-height: 1.5;
+  font-size: 12px;
+  line-height: 1.55;
   color: var(--keel-ink-2);
   max-height: 280px;
   overflow-y: auto;
   padding: 8px 10px;
   border-radius: 6px;
   border: 1px solid var(--keel-border-soft);
-  background: var(--keel-surface-subtle);
+  background: var(--keel-surface);
   white-space: pre-wrap;
   word-break: break-word;
 }
 
 /* Diff 查看器 */
+.keel-diff-panel {
+  border: 1px solid var(--keel-border);
+  border-radius: 6px;
+  background: var(--keel-surface);
+  overflow: hidden;
+}
+
+.keel-diff-panel-head {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--keel-border-soft);
+  background: var(--keel-surface-well);
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--keel-ink);
+}
+
+.keel-diff-file-head {
+  font-family: var(--keel-mono);
+  font-size: 11px;
+  padding: 5px 8px;
+  background: var(--keel-surface-subtle);
+  border-bottom: 1px solid var(--keel-border-soft);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
 .keel-diff-pre {
   font-family: var(--keel-mono);
   font-size: 11px;
-  line-height: 1.48;
+  line-height: 1.52;
   background: var(--keel-surface);
-  border: 1px solid var(--keel-border);
-  border-radius: 6px;
+  border: 0;
   padding: 6px 0;
   margin: 0;
   overflow-x: auto;
@@ -1378,7 +2063,7 @@ button {
 
 .keel-diff-pre > span {
   display: block;
-  padding: 0 8px;
+  padding: 0 9px;
   min-width: max-content;
 }
 
@@ -1398,21 +2083,60 @@ button {
   font-weight: 600;
 }
 
-/* 右栏决策选项卡 */
+/* 底部锚定人工拍板裁决台 */
+.keel-gate-dock {
+  flex: 0 0 auto;
+  max-height: 56%;
+  overflow-y: auto;
+  padding: 9px 12px 10px;
+  border-top: 2px solid var(--keel-border-strong);
+  background: var(--keel-surface);
+  box-shadow: 0 -4px 16px rgba(13, 21, 32, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.keel-gate-dock > * {
+  flex: 0 0 auto;
+}
+
+.keel-gate-dock.is-redline {
+  border-top-color: var(--keel-red);
+}
+
+.keel-gate-dock.is-waiting {
+  border-top-color: var(--keel-amber);
+}
+
+.keel-gate-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.keel-gate-dock-title {
+  font-family: var(--keel-display);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--keel-ink);
+}
+
 .keel-chat-thread {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 240px;
+  max-height: 220px;
   overflow-y: auto;
 }
 
 .keel-chat-bubble {
-  padding: 6px 8px;
-  border-radius: 6px;
+  padding: 6px 9px;
+  border-radius: 5px;
   background: var(--keel-surface-subtle);
   border: 1px solid var(--keel-border-soft);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
@@ -1426,11 +2150,11 @@ button {
 .keel-decision-option {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   width: 100%;
   text-align: left;
-  padding: 7px 9px;
-  border-radius: 6px;
+  padding: 5px 8px;
+  border-radius: 5px;
   border: 1px solid var(--keel-border);
   background: var(--keel-surface);
   cursor: pointer;
@@ -1446,33 +2170,18 @@ button {
   background: var(--keel-emerald-wash);
 }
 
-.keel-ci-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 3px 6px;
-  border-radius: 5px;
-  background: var(--keel-surface-subtle);
-  border: 1px solid var(--keel-border-soft);
-  font-size: 11px;
-}
-
-.keel-ci-row.failed {
-  border-color: var(--keel-red-border);
-}
-
 /* ─── 命令面板（⌘K） ─── */
 
 .keel-palette-modal .ant-modal-content {
-  border-radius: 10px;
-  border: 1px solid var(--keel-border);
+  border-radius: 8px;
+  border: 1px solid var(--keel-border-strong);
+  box-shadow: var(--keel-shadow-md);
 }
 
 .keel-palette-row {
   align-items: center;
   justify-content: space-between;
-  padding: 6px 8px;
+  padding: 7px 9px;
 }
 
 .keel-palette-row.palette-active {
@@ -1483,7 +2192,7 @@ button {
 .keel-palette-footer {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--keel-border-soft);
@@ -1491,44 +2200,47 @@ button {
   color: var(--keel-ink-3);
 }
 
-/* ─── 独立页面容器（高密度老板驾驶舱：拍板中心 / 总览 / 工作流） ─── */
+/* ─── 独立驾驶舱页面（拍板中心 / 总览 / 工作流） ─── */
 
 .keel-page-scroll,
 .keel-scroll-page {
   flex: 1 1 auto;
   overflow-y: auto;
-  padding: 14px 18px 24px;
+  padding: 18px 24px 32px;
   background: var(--keel-bg);
 }
 
 .keel-page-container,
 .keel-page-inner {
-  max-width: 1440px;
+  max-width: 1400px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 14px;
 }
 
 .keel-page-head {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--keel-border);
 }
 
 .keel-page-title {
   margin: 0;
-  font-size: 16px;
+  font-family: var(--keel-display);
+  font-size: 18px;
   font-weight: 700;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.02em;
   color: var(--keel-ink);
 }
 
 .keel-page-sub {
-  margin-top: 2px;
-  font-size: 11.5px;
+  margin-top: 3px;
+  font-size: 12px;
   color: var(--keel-ink-3);
 }
 
@@ -1536,41 +2248,121 @@ button {
   cursor: pointer;
 }
 
-/* 拍板中心统计卡 */
-.keel-triage-lane-card {
+/* 五联一体式安灯分诊带 */
+.keel-andon-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  border: 1px solid var(--keel-border);
+  border-radius: 6px;
+  background: var(--keel-surface);
+  overflow: hidden;
+}
+
+.keel-andon-cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 11px 14px;
+  border: 0;
+  border-right: 1px solid var(--keel-border-soft);
+  background: transparent;
   cursor: pointer;
-  transition:
-    border-color var(--dur-fast) var(--ease-in-out),
-    background-color var(--dur-fast) var(--ease-in-out);
+  text-align: left;
+  transition: background-color var(--dur-fast) var(--ease-in-out);
 }
 
-.ant-card.keel-triage-lane-card.active {
-  border-color: var(--keel-emerald);
-  background: var(--keel-emerald-wash);
+.keel-andon-cell:last-child {
+  border-right: 0;
 }
 
-.ant-card.keel-triage-lane-card.danger.active {
-  border-color: var(--keel-red);
-  background: var(--keel-red-wash);
+.keel-andon-cell:hover {
+  background: var(--keel-surface-subtle);
 }
 
-.keel-triage-lane-card.danger.has-items {
-  border-color: var(--keel-red-border);
+.keel-andon-cell.active {
+  background: var(--keel-surface-well);
 }
 
-.keel-triage-lane-card.warning.has-items {
-  border-color: var(--keel-amber-border);
+.keel-andon-cell.active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2.5px;
+  background: var(--keel-emerald);
 }
 
-/* 总览漏斗、守护心跳、Harness 与趋势图 */
+.keel-andon-cell.danger.active::after {
+  background: var(--keel-red);
+}
+
+.keel-andon-cell.warning.active::after {
+  background: var(--keel-amber);
+}
+
+.keel-andon-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--keel-ink-2);
+}
+
+.keel-andon-val {
+  font-family: var(--keel-display);
+  font-size: 24px;
+  font-weight: 750;
+  line-height: 1.1;
+  color: var(--keel-ink-3);
+}
+
+.keel-andon-cell.has-items .keel-andon-val {
+  color: var(--keel-ink);
+}
+
+.keel-andon-cell.has-items.danger .keel-andon-val {
+  color: var(--keel-red);
+}
+
+.keel-andon-cell.has-items.warning .keel-andon-val {
+  color: var(--keel-amber);
+}
+
+/* 总览全舰遥测总表与四联指标带 */
+.keel-funnel-panel {
+  border: 1px solid var(--keel-border);
+  border-radius: 6px;
+  background: var(--keel-surface);
+  overflow: hidden;
+}
+
+.keel-funnel-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--keel-border-soft);
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--keel-ink);
+}
+
+.keel-funnel-body {
+  padding: 12px 14px;
+}
+
 .keel-funnel-bar {
-  height: 7px;
+  height: 9px;
   border-radius: 999px;
   overflow: hidden;
   display: flex;
   gap: 2px;
-  background: var(--keel-surface-subtle);
-  margin-bottom: 8px;
+  background: var(--keel-surface-well);
+  margin-bottom: 10px;
 }
 
 .keel-funnel-seg {
@@ -1600,7 +2392,7 @@ button {
 
 .keel-funnel-seg.done,
 .keel-funnel-dot.done {
-  background: #059669;
+  background: var(--keel-emerald-ink);
 }
 
 .keel-funnel-seg.failed,
@@ -1611,12 +2403,12 @@ button {
 .keel-funnel-grid {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 6px;
+  gap: 8px;
 }
 
 .keel-funnel-cell {
-  padding: 6px 9px;
-  border-radius: 6px;
+  padding: 7px 10px;
+  border-radius: 5px;
   border: 1px solid var(--keel-border-soft);
   background: var(--keel-surface-subtle);
   display: flex;
@@ -1650,7 +2442,7 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--keel-ink-2);
   white-space: nowrap;
 }
@@ -1663,7 +2455,8 @@ button {
 }
 
 .keel-funnel-val {
-  font-size: 16px;
+  font-family: var(--keel-display);
+  font-size: 17px;
   font-weight: 700;
   color: var(--keel-ink);
 }
@@ -1673,24 +2466,60 @@ button {
   font-weight: 500;
 }
 
-.keel-worker-grid {
+.keel-kpi-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-top: 1px solid var(--keel-border);
+  background: var(--keel-surface-subtle);
 }
 
-.keel-worker-card {
-  padding: 7px 9px;
-  border-radius: 6px;
-  border: 1px solid var(--keel-border);
-  background: var(--keel-surface-subtle);
+.keel-kpi-cell {
+  padding: 10px 14px;
+  border-right: 1px solid var(--keel-border-soft);
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
 
+.keel-kpi-cell:last-child {
+  border-right: 0;
+}
+
+.keel-kpi-title {
+  font-size: 11.5px;
+  color: var(--keel-ink-3);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.keel-kpi-value {
+  font-family: var(--keel-display);
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--keel-ink);
+  line-height: 1.2;
+}
+
+.keel-worker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px;
+}
+
+.keel-worker-card {
+  padding: 8px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--keel-border);
+  background: var(--keel-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .keel-worker-card.bad {
   border-color: var(--keel-red-border);
+  border-left: 3px solid var(--keel-red);
   background: var(--keel-red-wash);
 }
 
@@ -1703,19 +2532,19 @@ button {
 }
 
 .keel-worker-sub {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--keel-ink-3);
 }
 
 .keel-harness-card {
   border: 1px solid var(--keel-border);
-  border-radius: 7px;
-  padding: 8px 10px;
+  border-radius: 6px;
+  padding: 9px 11px;
   background: var(--keel-surface-subtle);
   height: 100%;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 
 .keel-harness-card.selected {
@@ -1735,26 +2564,41 @@ button {
   position: relative;
 }
 
+.keel-trend-guides {
+  position: absolute;
+  inset: 0 0 22px;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.keel-trend-guide-line {
+  border-top: 1px dashed var(--keel-border-soft);
+}
+
 .keel-trend-grid {
+  position: relative;
+  z-index: 1;
   display: grid;
   gap: 6px;
   align-items: end;
-  height: 84px;
+  height: 92px;
 }
 
 .keel-trend-col {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   height: 100%;
   justify-content: flex-end;
 }
 
 .keel-trend-track {
   width: 100%;
-  max-width: 22px;
-  height: 60px;
+  max-width: 24px;
+  height: 68px;
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -1788,17 +2632,18 @@ button {
 }
 
 .keel-trend-date {
-  font-size: 10px;
+  font-size: 10.5px;
   color: var(--keel-ink-3);
 }
 
 .keel-trend-date-alt {
-  opacity: 0.7;
+  opacity: 0.72;
 }
 
 .keel-trend-empty-overlay {
   position: absolute;
   inset: 4px 0 22px;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1811,18 +2656,20 @@ button {
   border: 1px dashed var(--keel-border-strong);
   background: var(--keel-surface-subtle);
   color: var(--keel-ink-3);
-  font-size: 11px;
+  font-size: 11.5px;
 }
 
-/* 工作流纯 SVG DAG */
+/* 工作流纯 SVG 制图蓝图 DAG */
 .keel-dag-scroll {
   overflow-x: auto;
-  padding: 8px;
-  border-radius: 7px;
-  border: 1px solid var(--keel-border-soft);
+  padding: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--keel-border);
   background-color: var(--keel-surface-subtle);
-  background-image: radial-gradient(var(--keel-border) 1px, transparent 1px);
-  background-size: 14px 14px;
+  background-image:
+    linear-gradient(to right, var(--keel-border-soft) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--keel-border-soft) 1px, transparent 1px);
+  background-size: 20px 20px;
 }
 
 .keel-dag-node.clickable {
@@ -1840,24 +2687,40 @@ button {
   stroke-width: 1.8;
 }
 
+.keel-dag-spine {
+  fill: var(--keel-ink-3);
+}
+
 .keel-dag-node.tone-done .keel-dag-rect {
-  fill: var(--keel-emerald-wash);
   stroke: var(--keel-emerald-border);
 }
 
+.keel-dag-node.tone-done .keel-dag-spine {
+  fill: var(--keel-emerald);
+}
+
 .keel-dag-node.tone-running .keel-dag-rect {
-  fill: var(--keel-surface);
   stroke: var(--keel-emerald);
 }
 
+.keel-dag-node.tone-running .keel-dag-spine {
+  fill: var(--keel-emerald);
+}
+
 .keel-dag-node.tone-waiting .keel-dag-rect {
-  fill: var(--keel-amber-wash);
   stroke: var(--keel-amber-border);
 }
 
+.keel-dag-node.tone-waiting .keel-dag-spine {
+  fill: var(--keel-amber);
+}
+
 .keel-dag-node.tone-failed .keel-dag-rect {
-  fill: var(--keel-red-wash);
   stroke: var(--keel-red-border);
+}
+
+.keel-dag-node.tone-failed .keel-dag-spine {
+  fill: var(--keel-red);
 }
 
 .keel-dag-dot {
@@ -1878,31 +2741,32 @@ button {
 }
 
 .keel-dag-ref {
+  font-family: var(--keel-mono);
   font-size: 11px;
   font-weight: 700;
   fill: var(--keel-ink);
 }
 
 .keel-dag-status {
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 600;
   fill: var(--keel-ink-2);
 }
 
 .keel-dag-title {
-  font-size: 11px;
+  font-size: 11.5px;
   fill: var(--keel-ink-2);
 }
 
 /* ─── 响应式断点 ─── */
 
-@media (max-width: 1200px) {
+@media (max-width: 1240px) {
   .keel-crumb-title {
     display: none;
   }
 
   .keel-search-trigger {
-    flex-basis: 165px;
+    flex-basis: 170px;
     min-width: 120px;
   }
 
@@ -1912,22 +2776,40 @@ button {
 }
 
 @media (max-width: 1120px) {
+  .keel-breadcrumb {
+    display: none;
+  }
+
   .keel-workspace {
     grid-template-columns:
-      clamp(200px, var(--keel-left-w, 224px), 250px)
+      clamp(204px, var(--keel-left-w, 232px), 256px)
       1px
       minmax(0, 1fr)
       1px
-      clamp(276px, var(--keel-right-w, 316px), 340px);
+      clamp(284px, var(--keel-right-w, 328px), 356px);
   }
 }
 
 @media (max-width: 960px) {
-  .keel-breadcrumb,
+  .keel-nav-tabs,
   .keel-kbd,
   .keel-sync-label,
-  .keel-logout-label {
+  .keel-logout-label,
+  .keel-search-text {
     display: none;
+  }
+
+  .keel-breadcrumb {
+    display: flex;
+  }
+
+  .keel-topbar .ant-btn.keel-crumb-view-mobile {
+    display: inline-flex;
+  }
+
+  .keel-topbar .ant-btn.keel-search-trigger {
+    flex: 0 0 auto;
+    min-width: 0;
   }
 
   .keel-workspace {
@@ -1943,35 +2825,59 @@ button {
   .keel-col-center,
   .keel-col-right {
     border-bottom: 1px solid var(--keel-border);
-    overflow-y: visible;
-    padding: 12px;
+    overflow: visible;
+    padding: 14px;
+  }
+
+  .keel-inspector-header,
+  .keel-inspector-body,
+  .keel-gate-dock {
+    overflow: visible;
+    max-height: none;
+    padding-inline: 0;
+  }
+
+  .keel-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 860px) {
+  .keel-login-shell {
+    grid-template-columns: 1fr;
+  }
+
+  .keel-login-poster {
+    padding: 24px 20px;
+    border-right: 0;
+    border-bottom: 1px solid var(--keel-border);
+  }
+
+  .keel-login-bench {
+    padding: 32px 20px;
   }
 }
 
 @media (max-width: 720px) {
-  .keel-topbar .ant-segmented.keel-nav-segmented {
-    display: none;
-  }
-
-  .keel-breadcrumb {
-    display: flex;
-  }
-
-  .keel-topbar .ant-btn.keel-crumb-view-mobile {
-    display: inline-flex;
-  }
-
-  .keel-search-text {
-    display: none;
-  }
-
-  .keel-topbar .ant-btn.keel-search-trigger {
-    flex: 0 0 auto;
-    min-width: 0;
-  }
-
-  .keel-funnel-grid {
+  .keel-funnel-grid,
+  .keel-andon-strip,
+  .keel-kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .keel-spine-stages {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .keel-spine-node {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .keel-spine-node::before {
+    display: none;
   }
 }
 

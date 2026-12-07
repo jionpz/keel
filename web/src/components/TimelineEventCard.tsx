@@ -22,7 +22,7 @@ export function ActorIcon({ kind }: { readonly kind: TimelineEntry['actorKind'] 
     case 'review':
       return <SafetyCertificateOutlined style={{ color: 'var(--keel-emerald)' }} />
     case 'tianwen':
-      return <RobotOutlined style={{ color: '#0284c7' }} />
+      return <RobotOutlined style={{ color: 'var(--keel-blue)' }} />
     case 'tool':
       return <ToolOutlined style={{ color: 'var(--keel-ink-3)' }} />
     case 'human':
@@ -91,7 +91,7 @@ export function TimelineEventCard({
       <Space size={6} wrap style={{ fontSize: 11.5 }}>
         <ActorIcon kind={entry.actorKind} />
         <strong style={{ color: 'var(--keel-ink)' }}>{entry.actorName}</strong>
-        <Tag className="keel-compact-tag">{entry.tagLabel}</Tag>
+        <span className="keel-meta-pill">{entry.tagLabel}</span>
         <span className="mono tabular" style={{ fontSize: 10.5, color: 'var(--keel-ink-3)' }}>
           {fmtClock(entry.timeIso)}
         </span>
@@ -102,24 +102,31 @@ export function TimelineEventCard({
 
         {entry.facts && entry.facts.length > 0 ? (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 5 }}>
-            {entry.facts.map((fact) => (
-              <Tag
-                key={`${fact.label}-${fact.value}`}
-                color={
-                  fact.tone === 'success'
-                    ? 'success'
-                    : fact.tone === 'danger'
-                      ? 'error'
-                      : fact.tone === 'warning'
-                        ? 'warning'
-                        : 'default'
-                }
-                className={`keel-compact-tag${fact.mono ? ' mono' : ''}`}
-                title={fact.title ?? fact.value}
-              >
-                {fact.label}: {fact.value}
-              </Tag>
-            ))}
+            {entry.facts.map((fact) => {
+              const toneCls =
+                fact.tone === 'success'
+                  ? 'done'
+                  : fact.tone === 'danger'
+                    ? 'failed'
+                    : fact.tone === 'warning'
+                      ? 'waiting'
+                      : ''
+              return (
+                <span
+                  key={`${fact.label}-${fact.value}`}
+                  className={
+                    toneCls
+                      ? `keel-signal-pill ${toneCls}${fact.mono ? ' mono' : ''}`
+                      : fact.mono
+                        ? 'keel-mono-chip'
+                        : 'keel-meta-pill'
+                  }
+                  title={fact.title ?? fact.value}
+                >
+                  {fact.label}: {fact.value}
+                </span>
+              )
+            })}
           </div>
         ) : null}
 
@@ -149,7 +156,7 @@ export function TimelineEventCard({
                   {
                     key: 'passed',
                     label: (
-                      <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                      <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
                         查看 {passedChecks.length} 项通过检查
                       </span>
                     ),
@@ -182,7 +189,7 @@ export function TimelineEventCard({
                   <span style={{ color: 'var(--keel-ink-2)' }}>{preview(finding)}</span>
                 </Space>
               ),
-              children: <div style={{ fontSize: 11.5, whiteSpace: 'pre-wrap' }}>{finding}</div>,
+              children: <div style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}>{finding}</div>,
             }))}
           />
         ) : null}
@@ -196,12 +203,12 @@ export function TimelineEventCard({
               {
                 key: 'files',
                 label: (
-                  <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                  <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
                     保留的 {entry.files.length} 个改动文件
                   </span>
                 ),
                 children: (
-                  <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11 }}>
+                  <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11.5 }}>
                     {entry.files.map((file) => (
                       <li key={file} className="mono">
                         {file}
@@ -264,7 +271,7 @@ export function TimelineEventCard({
           items={[
             {
               key: 'tech',
-              label: <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>技术详情</span>,
+              label: <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>技术详情</span>,
               children: (
                 <div>
                   <Descriptions

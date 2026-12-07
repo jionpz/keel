@@ -292,8 +292,8 @@ export function CommandPalette({
       onCancel={onClose}
       footer={null}
       closable={false}
-      width={560}
-      styles={{ body: { padding: 10 } }}
+      width={580}
+      styles={{ body: { padding: 12 } }}
       destroyOnHidden
       className="keel-palette-modal"
     >
@@ -354,7 +354,7 @@ export function CommandPalette({
                   role="option"
                   aria-selected={isSelected}
                   className={`keel-issue-item keel-palette-row${
-                    isSelected ? ' palette-active' : ''
+                    isSelected ? ' palette-active active' : ''
                   }`}
                   onMouseEnter={() => setSelectedId(cmdId)}
                   onClick={() => {
@@ -403,7 +403,7 @@ export function CommandPalette({
                   role="option"
                   aria-selected={isSelected}
                   className={`keel-issue-item keel-palette-row${
-                    isSelected ? ' palette-active' : ''
+                    isSelected ? ' palette-active active' : ''
                   }`}
                   onMouseEnter={() => setSelectedId(cmdId)}
                   onClick={() => {
@@ -444,7 +444,7 @@ export function CommandPalette({
                   role="option"
                   aria-selected={isSelected}
                   className={`keel-issue-item keel-palette-row${
-                    isSelected ? ' palette-active' : ''
+                    isSelected ? ' palette-active active' : ''
                   }`}
                   onMouseEnter={() => setSelectedId(cmdId)}
                   onClick={() => {
@@ -483,7 +483,7 @@ export function CommandPalette({
                   role="option"
                   aria-selected={isSelected}
                   className={`keel-issue-item keel-palette-row${
-                    isSelected ? ' palette-active' : ''
+                    isSelected ? ' palette-active active' : ''
                   }`}
                   onMouseEnter={() => setSelectedId(cmdId)}
                   onClick={() => {
@@ -495,7 +495,7 @@ export function CommandPalette({
                     {act.icon}
                     {act.label}
                   </span>
-                  <Tag className="keel-compact-tag">命令</Tag>
+                  <span className="keel-meta-pill">命令</span>
                 </button>
               )
             })}

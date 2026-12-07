@@ -56,9 +56,7 @@ export function HarnessStatusPanel({ doctor, loading, onRefresh }: HarnessStatus
             {doctor.ok ? '运行正常' : `有 ${doctor.blockers.length} 项环境问题`}
           </Tag>
           {doctor.managed_write.backend === 'host' && (
-            <Tag color="cyan" className="keel-compact-tag">
-              本机直接运行
-            </Tag>
+            <span className="keel-meta-pill">本机直接运行</span>
           )}
         </Space>
       }
@@ -99,9 +97,9 @@ export function HarnessStatusPanel({ doctor, loading, onRefresh }: HarnessStatus
               >
                 <div className="keel-harness-head">
                   <Space size={5} wrap>
-                    <strong style={{ fontSize: 12 }}>{harnessDisplayName(h.id)}</strong>
+                    <strong style={{ fontSize: 12.5 }}>{harnessDisplayName(h.id)}</strong>
                     <Tooltip title={tier.tip}>
-                      <Tag className="keel-compact-tag">{tier.label}</Tag>
+                      <span className="keel-meta-pill">{tier.label}</span>
                     </Tooltip>
                     {isSelected && (
                       <Tag color="green" className="keel-compact-tag">
@@ -121,7 +119,7 @@ export function HarnessStatusPanel({ doctor, loading, onRefresh }: HarnessStatus
                   </Space>
                 </div>
 
-                <div style={{ fontSize: 11, color: 'var(--keel-ink-2)' }}>
+                <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
                   配置：{h.config.config_present ? '已发现' : '未创建'} · Skills{' '}
                   {h.config.skills_count} · MCP {h.config.mcp_count} · Hooks{' '}
                   {h.config.hooks_configured ? '已配置' : '无'}
@@ -137,7 +135,7 @@ export function HarnessStatusPanel({ doctor, loading, onRefresh }: HarnessStatus
                 )}
 
                 {h.config.hints.length > 0 && (
-                  <div style={{ fontSize: 10.5, color: 'var(--keel-ink-3)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
                     {h.config.hints.map((hint) => (
                       <div key={hint}>· {hint}</div>
                     ))}

@@ -6,20 +6,7 @@ import {
   QuestionCircleOutlined,
   WarningOutlined,
 } from '@ant-design/icons'
-import {
-  Alert,
-  Badge,
-  Card,
-  Col,
-  Empty,
-  Row,
-  Segmented,
-  Space,
-  Statistic,
-  Table,
-  Tag,
-  Tooltip,
-} from 'antd'
+import { Alert, Badge, Card, Col, Empty, Row, Segmented, Space, Table, Tag, Tooltip } from 'antd'
 import { useMemo, useState } from 'react'
 import type {
   ConsoleMeta,
@@ -192,118 +179,100 @@ export function OverviewView({
           />
         )}
 
-        <Card
-          size="small"
-          title="任务进度总览"
-          extra={
-            <span className="tabular" style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
+        {/* 统一全舰遥测总表：流水线漏斗 + 四联核心指标带 */}
+        <section className="keel-funnel-panel" data-testid="overview-pipeline-funnel">
+          <div className="keel-funnel-panel-head">
+            <span>任务进度总览</span>
+            <span className="mono tabular" style={{ fontSize: 12, color: 'var(--keel-ink-3)' }}>
               共 {funnelRawTotal} 项
             </span>
-          }
-          data-testid="overview-pipeline-funnel"
-        >
-          <div className="keel-funnel-bar" aria-hidden="true">
-            {[
-              { key: 'queued', count: funnel.queued, cls: 'neutral' },
-              { key: 'running', count: funnel.running, cls: 'running' },
-              { key: 'waiting', count: funnel.waiting_human, cls: 'waiting' },
-              { key: 'pr', count: funnel.pr_checking, cls: 'pr' },
-              { key: 'done', count: funnel.completed, cls: 'done' },
-              { key: 'failed', count: funnel.failed, cls: 'failed' },
-            ]
-              .filter((seg) => seg.count > 0)
-              .map((seg) => (
-                <span
-                  key={seg.key}
-                  className={`keel-funnel-seg ${seg.cls}`}
-                  style={{ flexGrow: seg.count, width: `${(seg.count / funnelTotal) * 100}%` }}
-                />
+          </div>
+          <div className="keel-funnel-body">
+            <div className="keel-funnel-bar" aria-hidden="true">
+              {[
+                { key: 'queued', count: funnel.queued, cls: 'neutral' },
+                { key: 'running', count: funnel.running, cls: 'running' },
+                { key: 'waiting', count: funnel.waiting_human, cls: 'waiting' },
+                { key: 'pr', count: funnel.pr_checking, cls: 'pr' },
+                { key: 'done', count: funnel.completed, cls: 'done' },
+                { key: 'failed', count: funnel.failed, cls: 'failed' },
+              ]
+                .filter((seg) => seg.count > 0)
+                .map((seg) => (
+                  <span
+                    key={seg.key}
+                    className={`keel-funnel-seg ${seg.cls}`}
+                    style={{ flexGrow: seg.count, width: `${(seg.count / funnelTotal) * 100}%` }}
+                  />
+                ))}
+            </div>
+            <div className="keel-funnel-grid">
+              {[
+                { label: '排队等待', count: funnel.queued, tone: 'neutral' },
+                { label: 'AI 执行中', count: funnel.running, tone: 'running' },
+                { label: '待人工拍板', count: funnel.waiting_human, tone: 'waiting' },
+                { label: 'PR 检查中', count: funnel.pr_checking, tone: 'pr' },
+                { label: '已完成', count: funnel.completed, tone: 'done' },
+                { label: '失败 / 取消', count: funnel.failed, tone: 'failed' },
+              ].map((cell) => (
+                <div
+                  key={cell.label}
+                  className={`keel-funnel-cell ${cell.tone}${cell.count > 0 ? ' has-value' : ''}`}
+                >
+                  <span className="keel-funnel-label">
+                    <span className={`keel-funnel-dot ${cell.tone}`} aria-hidden="true" />
+                    <span>{cell.label}</span>
+                  </span>
+                  <strong className="keel-funnel-val tabular">{cell.count}</strong>
+                </div>
               ))}
+            </div>
           </div>
-          <div className="keel-funnel-grid">
-            {[
-              { label: '排队等待', count: funnel.queued, tone: 'neutral' },
-              { label: 'AI 执行中', count: funnel.running, tone: 'running' },
-              { label: '待人工拍板', count: funnel.waiting_human, tone: 'waiting' },
-              { label: 'PR 检查中', count: funnel.pr_checking, tone: 'pr' },
-              { label: '已完成', count: funnel.completed, tone: 'done' },
-              { label: '失败 / 取消', count: funnel.failed, tone: 'failed' },
-            ].map((cell) => (
-              <div
-                key={cell.label}
-                className={`keel-funnel-cell ${cell.tone}${cell.count > 0 ? ' has-value' : ''}`}
-              >
-                <span className="keel-funnel-label">
-                  <span className={`keel-funnel-dot ${cell.tone}`} aria-hidden="true" />
-                  <span>{cell.label}</span>
-                </span>
-                <strong className="keel-funnel-val tabular">{cell.count}</strong>
-              </div>
-            ))}
-          </div>
-        </Card>
 
-        <Row gutter={[10, 10]}>
-          <Col xs={12} md={6}>
-            <Card size="small">
-              <Statistic
-                title={
-                  <span>
-                    {periodCardTitle('runs', period)}{' '}
-                    <Tooltip title="所选周期内各阶段（开发、验证、评审、交付）的累计执行次数。">
-                      <QuestionCircleOutlined style={{ color: 'var(--keel-ink-3)' }} />
-                    </Tooltip>
-                  </span>
-                }
-                value={periodStats.runs}
-                formatter={(val) => (
-                  <span key={`${period}-runs-${String(val)}`} className="keel-num-tick tabular">
-                    {val}
-                  </span>
-                )}
-              />
-            </Card>
-          </Col>
-          <Col xs={12} md={6}>
-            <Card size="small">
-              <Statistic
-                title={periodCardTitle('success', period)}
-                value={`${periodStats.ok} / ${periodStats.failed}`}
-                formatter={(val) => (
-                  <span key={`${period}-succ-${String(val)}`} className="keel-num-tick tabular">
-                    {val}
-                  </span>
-                )}
-              />
-            </Card>
-          </Col>
-          <Col xs={12} md={6}>
-            <Card size="small">
-              <Statistic
-                title={periodCardTitle('done', period)}
-                value={periodStats.done}
-                formatter={(val) => (
-                  <span key={`${period}-done-${String(val)}`} className="keel-num-tick tabular">
-                    {val}
-                  </span>
-                )}
-              />
-            </Card>
-          </Col>
-          <Col xs={12} md={6}>
-            <Card size="small">
-              <Statistic
-                title={periodCardTitle('cost', period)}
-                value={fmtCost(periodStats.cost)}
-                formatter={(val) => (
-                  <span key={`${period}-cost-${String(val)}`} className="keel-num-tick tabular">
-                    {val}
-                  </span>
-                )}
-              />
-            </Card>
-          </Col>
-        </Row>
+          <div className="keel-kpi-strip">
+            <div className="keel-kpi-cell">
+              <span className="keel-kpi-title">
+                <span>{periodCardTitle('runs', period)}</span>
+                <Tooltip title="所选周期内各阶段（开发、验证、评审、交付）的累计执行次数。">
+                  <QuestionCircleOutlined style={{ color: 'var(--keel-ink-3)' }} />
+                </Tooltip>
+              </span>
+              <span
+                key={`${period}-runs-${String(periodStats.runs)}`}
+                className="keel-kpi-value keel-num-tick tabular"
+              >
+                {periodStats.runs}
+              </span>
+            </div>
+            <div className="keel-kpi-cell">
+              <span className="keel-kpi-title">{periodCardTitle('success', period)}</span>
+              <span
+                key={`${period}-succ-${periodStats.ok}-${periodStats.failed}`}
+                className="keel-kpi-value keel-num-tick tabular"
+              >
+                {periodStats.ok} / {periodStats.failed}
+              </span>
+            </div>
+            <div className="keel-kpi-cell">
+              <span className="keel-kpi-title">{periodCardTitle('done', period)}</span>
+              <span
+                key={`${period}-done-${String(periodStats.done)}`}
+                className="keel-kpi-value keel-num-tick tabular"
+              >
+                {periodStats.done}
+              </span>
+            </div>
+            <div className="keel-kpi-cell">
+              <span className="keel-kpi-title">{periodCardTitle('cost', period)}</span>
+              <span
+                key={`${period}-cost-${String(periodStats.cost)}`}
+                className="keel-kpi-value keel-num-tick tabular"
+              >
+                {fmtCost(periodStats.cost)}
+              </span>
+            </div>
+          </div>
+        </section>
 
         {serviceHealth.length > 0 && (
           <Card
@@ -325,14 +294,14 @@ export function OverviewView({
                 return (
                   <div key={w.name} className={`keel-worker-card${bad ? ' bad' : ''}`}>
                     <div className="keel-worker-head">
-                      <span style={{ fontWeight: 600, fontSize: 11.5 }}>
+                      <span style={{ fontWeight: 600, fontSize: 12 }}>
                         {compLabel}
                         {compLabel !== w.name ? (
                           <span
                             className="mono"
                             style={{
-                              marginLeft: 4,
-                              fontSize: 10,
+                              marginLeft: 5,
+                              fontSize: 10.5,
                               fontWeight: 400,
                               color: 'var(--keel-ink-3)',
                             }}
@@ -358,7 +327,7 @@ export function OverviewView({
                       {w.pid ? <span className="mono">PID {w.pid}</span> : null}
                     </div>
                     {w.last_error ? (
-                      <div style={{ fontSize: 10.5, color: 'var(--keel-red-ink)' }}>
+                      <div style={{ fontSize: 11, color: 'var(--keel-red-ink)' }}>
                         {w.last_error}
                       </div>
                     ) : null}
@@ -382,13 +351,18 @@ export function OverviewView({
             size="small"
             title={periodTrendTitle(period)}
             extra={
-              <Space size={10} style={{ fontSize: 11 }}>
+              <Space size={10} style={{ fontSize: 11.5 }}>
                 <Badge status="success" text="成功" />
                 <Badge status="error" text="失败" />
               </Space>
             }
           >
             <div className="keel-trend-wrap">
+              <div className="keel-trend-guides" aria-hidden="true">
+                <div className="keel-trend-guide-line" />
+                <div className="keel-trend-guide-line" />
+                <div className="keel-trend-guide-line" />
+              </div>
               <div
                 className="keel-trend-grid"
                 style={{
@@ -456,12 +430,12 @@ export function OverviewView({
           </Card>
         )}
 
-        <Row gutter={[10, 10]}>
+        <Row gutter={[12, 12]}>
           <Col xs={24} lg={14}>
             <Card
               size="small"
               title={`活跃任务 (${activeItems.length})`}
-              styles={{ body: { padding: activeItems.length > 0 ? 0 : '14px 12px' } }}
+              styles={{ body: { padding: activeItems.length > 0 ? 0 : '16px 12px' } }}
             >
               {activeItems.length === 0 ? (
                 <Empty
@@ -509,7 +483,7 @@ export function OverviewView({
                     {
                       title: 'PR / 风险',
                       key: 'pr',
-                      width: 96,
+                      width: 100,
                       render: (_v, r) => (
                         <span className="keel-inline-badges">
                           {recordIsRedline(r) && (
@@ -518,13 +492,10 @@ export function OverviewView({
                             </Tag>
                           )}
                           {r.pr_number != null && (
-                            <Tag
-                              color="blue"
-                              icon={<BranchesOutlined />}
-                              className="keel-compact-tag tabular"
-                            >
-                              #{r.pr_number}
-                            </Tag>
+                            <span className="keel-mono-chip">
+                              <BranchesOutlined />
+                              <span>#{r.pr_number}</span>
+                            </span>
                           )}
                           {!recordIsRedline(r) && r.pr_number == null && (
                             <span style={{ color: 'var(--keel-ink-3)' }}>—</span>
@@ -535,7 +506,7 @@ export function OverviewView({
                     {
                       title: '状态',
                       key: 'status',
-                      width: 92,
+                      width: 96,
                       render: (_v, r) => {
                         const tone = statusToneOf(r.status, {
                           needsHuman: recordNeedsHuman(r),
@@ -553,11 +524,11 @@ export function OverviewView({
                     {
                       title: '更新',
                       dataIndex: 'updated_at',
-                      width: 88,
+                      width: 90,
                       render: (val: string | null) => (
                         <span
                           className="tabular"
-                          style={{ color: 'var(--keel-ink-3)', fontSize: 11 }}
+                          style={{ color: 'var(--keel-ink-3)', fontSize: 11.5 }}
                         >
                           {fmtListTime(val)}
                         </span>
@@ -573,7 +544,7 @@ export function OverviewView({
             <Card
               size="small"
               title={`项目 (${projects.length})`}
-              styles={{ body: { padding: projects.length > 0 ? 0 : '14px 12px' } }}
+              styles={{ body: { padding: projects.length > 0 ? 0 : '16px 12px' } }}
             >
               {projects.length === 0 ? (
                 <Empty
@@ -613,7 +584,7 @@ export function OverviewView({
                     {
                       title: '待处理',
                       key: 'needs',
-                      width: 78,
+                      width: 82,
                       align: 'right',
                       render: (_v, p) =>
                         p.needsYou > 0 ? (
@@ -629,7 +600,7 @@ export function OverviewView({
                     {
                       title: '完成/总计',
                       key: 'total',
-                      width: 82,
+                      width: 84,
                       align: 'right',
                       render: (_v, p) => (
                         <span className="tabular" style={{ color: 'var(--keel-ink-2)' }}>

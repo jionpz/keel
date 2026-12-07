@@ -84,16 +84,16 @@ interface LoadedWorkflowGraphDetail {
   readonly data: WorkflowDetailResponse
 }
 
-const DEFAULT_PANE_WIDTHS: PaneWidths = { left: 256, right: 344 }
-const LEFT_WIDTH_MIN = 210
-const LEFT_WIDTH_MAX = 360
-const RIGHT_WIDTH_MIN = 290
-const RIGHT_WIDTH_MAX = 480
+const DEFAULT_PANE_WIDTHS: PaneWidths = { left: 268, right: 368 }
+const LEFT_WIDTH_MIN = 216
+const LEFT_WIDTH_MAX = 380
+const RIGHT_WIDTH_MIN = 300
+const RIGHT_WIDTH_MAX = 500
 const NARROW_DESKTOP_BREAKPOINT = 1120
-const NARROW_LEFT_WIDTH_MIN = 200
-const NARROW_LEFT_WIDTH_MAX = 250
-const NARROW_RIGHT_WIDTH_MIN = 276
-const NARROW_RIGHT_WIDTH_MAX = 340
+const NARROW_LEFT_WIDTH_MIN = 204
+const NARROW_LEFT_WIDTH_MAX = 256
+const NARROW_RIGHT_WIDTH_MIN = 284
+const NARROW_RIGHT_WIDTH_MAX = 356
 
 function getPaneWidthBounds(viewportWidth?: number) {
   const width =
@@ -236,30 +236,30 @@ export function App() {
           ? [antdTheme.darkAlgorithm, antdTheme.compactAlgorithm]
           : [antdTheme.defaultAlgorithm, antdTheme.compactAlgorithm],
         token: {
-          colorPrimary: isDark ? '#10b981' : '#0d8a65',
-          colorLink: isDark ? '#34d399' : '#0d8a65',
-          colorLinkHover: isDark ? '#6ee7b7' : '#096c4f',
-          colorBgContainer: isDark ? '#131920' : '#ffffff',
-          colorBgElevated: isDark ? '#1a222c' : '#ffffff',
-          colorBgLayout: isDark ? '#0c1015' : '#f5f6f8',
-          colorBorder: isDark ? '#26303d' : '#e3e7ee',
-          colorBorderSecondary: isDark ? '#1e2732' : '#edf0f4',
-          colorText: isDark ? '#edf2f7' : '#111827',
-          colorTextSecondary: isDark ? '#b6c2d2' : '#475569',
-          colorTextTertiary: isDark ? '#7d8da1' : '#64748b',
-          fontSize: 12,
-          fontSizeSM: 11,
-          fontSizeLG: 13,
-          fontSizeHeading1: 16,
-          fontSizeHeading2: 14,
-          fontSizeHeading3: 13,
-          fontSizeHeading4: 12.5,
-          lineHeight: 1.45,
+          colorPrimary: isDark ? '#22b889' : '#0a7b5a',
+          colorLink: isDark ? '#22b889' : '#0a7b5a',
+          colorLinkHover: isDark ? '#4fd6aa' : '#065a41',
+          colorBgContainer: isDark ? '#101722' : '#ffffff',
+          colorBgElevated: isDark ? '#151e2c' : '#ffffff',
+          colorBgLayout: isDark ? '#0a0f16' : '#f1f4f8',
+          colorBorder: isDark ? '#222e40' : '#dce2ec',
+          colorBorderSecondary: isDark ? '#1a2433' : '#e8ecf3',
+          colorText: isDark ? '#e8eef6' : '#0d1520',
+          colorTextSecondary: isDark ? '#a2b1c6' : '#3b495c',
+          colorTextTertiary: isDark ? '#6b7c93' : '#68778d',
+          fontSize: 12.5,
+          fontSizeSM: 11.5,
+          fontSizeLG: 13.5,
+          fontSizeHeading1: 18,
+          fontSizeHeading2: 15,
+          fontSizeHeading3: 13.5,
+          fontSizeHeading4: 13,
+          lineHeight: 1.5,
           borderRadius: 6,
           borderRadiusSM: 4,
-          borderRadiusLG: 8,
-          controlHeight: 26,
-          controlHeightSM: 22,
+          borderRadiusLG: 6,
+          controlHeight: 28,
+          controlHeightSM: 24,
           fontFamily:
             '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
           fontFamilyCode:
@@ -276,22 +276,22 @@ export function App() {
         },
         components: {
           Card: {
-            borderRadiusLG: 8,
-            headerHeightSM: 30,
-            headerFontSizeSM: 12,
-            paddingSM: 10,
+            borderRadiusLG: 6,
+            headerHeightSM: 32,
+            headerFontSizeSM: 12.5,
+            paddingSM: 12,
           },
           Button: {
             fontWeight: 500,
-            paddingInlineSM: 7,
+            paddingInlineSM: 8,
           },
           Tag: {
             borderRadiusSM: 4,
             fontSizeSM: 11,
           },
           Alert: {
-            defaultPadding: '6px 10px',
-            withDescriptionPadding: '8px 10px',
+            defaultPadding: '7px 11px',
+            withDescriptionPadding: '9px 11px',
           },
           Collapse: {
             headerPadding: '5px 8px',
@@ -302,20 +302,20 @@ export function App() {
             fontSizeSM: 12,
           },
           Statistic: {
-            titleFontSize: 11,
+            titleFontSize: 11.5,
             contentFontSize: 18,
           },
           Segmented: {
             controlHeightSM: 24,
-            trackBg: isDark ? '#1a222c' : '#eef1f5',
-            itemSelectedBg: isDark ? '#25303e' : '#ffffff',
+            trackBg: isDark ? '#151e2c' : '#edf1f6',
+            itemSelectedBg: isDark ? '#1b2638' : '#ffffff',
           },
           Table: {
-            headerBg: isDark ? '#171f28' : '#f7f8fa',
-            rowHoverBg: isDark ? '#1c2530' : '#f3f7f5',
-            cellPaddingBlockSM: 5,
-            cellPaddingInlineSM: 8,
-            cellFontSizeSM: 12,
+            headerBg: isDark ? '#151e2c' : '#f6f8fb',
+            rowHoverBg: isDark ? '#1b2638' : '#eef5f2',
+            cellPaddingBlockSM: 6,
+            cellPaddingInlineSM: 10,
+            cellFontSizeSM: 12.5,
           },
         },
       }}

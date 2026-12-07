@@ -1388,4 +1388,100 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(screen.getByText('PR 标题按仓库规范生成')).toBeTruthy()
     expect(screen.queryByText(/用户确认批次标题/)).toBeNull()
   })
+
+  it('龙骨全链路轨、itemId 稳定防折叠重置、非对称登录架构页与五联安灯分诊切换一致', () => {
+    setTokenMeta('tok-bridge')
+    const { unmount } = render(<LoginView isDark={false} onToggleTheme={vi.fn()} />)
+    expect(screen.getByText(/龙骨运行层/)).toBeTruthy()
+    expect(screen.getByRole('heading', { name: '进入 Keel 控制台' })).toBeTruthy()
+    unmount()
+
+    const longGoal = '第1行目标\n第2行目标\n第3行目标\n第4行补充细节\n第5行验收条件'
+    const res = makeTicketRes({
+      ticket: {
+        id: 't-spine',
+        status: 'CHECKING',
+        current_stage: 'land',
+        completion_target: 'merged',
+      },
+      checkTargets: [
+        {
+          id: 'ct-spine',
+          pr_number: 601,
+          pr_url: 'https://github.com/jionpz/keel/pull/601',
+          base_branch: 'main',
+          head_branch: 'feat/601',
+          head_sha: 'a'.repeat(40),
+          required_checks: ['ci'],
+          status: 'CHECKING',
+          attempts: 1,
+          last_observed_at: NOW_ISO,
+          last_error: null,
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        },
+      ],
+    })
+    const baseModel: WorkspaceDetailModel = {
+      ...must(res.view_model),
+      objectiveMarkdown: longGoal,
+    }
+    const { rerender } = render(<CenterTimeline itemId="t-spine" model={baseModel} />)
+    const spine = screen.getByTestId('keel-pipeline-spine')
+    expect(spine.textContent).toContain('远端交付门禁')
+    fireEvent.click(screen.getByText('展开看全部'))
+    expect(document.querySelector('.keel-objective-body.clamped')).toBeNull()
+    rerender(<CenterTimeline itemId="t-spine" model={{ ...baseModel, title: '标题微调后' }} />)
+    expect(document.querySelector('.keel-objective-body.clamped')).toBeNull()
+    cleanup()
+
+    const triageItems: WorkItem[] = [
+      {
+        id: 't-red',
+        item_type: 'ticket',
+        title: '红线任务',
+        shortRef: '#801',
+        status: 'WAITING_HUMAN',
+        repo: REPO_URL,
+        repo_id: 'r1',
+        repo_provider: 'github',
+        workflow_id: 'wf-801',
+        ticket_task_id: 't-red',
+        decision_status: 'WAITING_HUMAN',
+        decision_category: 'merge_pr.redline',
+        is_redline: true,
+        updated_at: NOW_ISO,
+        raw: {},
+      },
+      {
+        id: 't-ci-fail',
+        item_type: 'ticket',
+        title: 'CI 失败任务',
+        shortRef: '#802',
+        status: 'PR_CHECKS_FAILED',
+        repo: REPO_URL,
+        repo_id: 'r1',
+        repo_provider: 'github',
+        workflow_id: 'wf-802',
+        ticket_task_id: 't-ci-fail',
+        updated_at: NOW_ISO,
+        raw: {},
+      },
+    ]
+    render(
+      <TriageInboxView
+        items={triageItems}
+        meta={null}
+        doctor={makeDoctorReport(true)}
+        onSelectItem={vi.fn()}
+        onOpenOverview={vi.fn()}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    const redlineTab = screen.getByTestId('triage-lane-redline')
+    fireEvent.click(redlineTab)
+    expect(redlineTab.getAttribute('aria-selected')).toBe('true')
+    expect(screen.getByTestId('triage-row-#801')).toBeTruthy()
+    expect(screen.queryByTestId('triage-row-#802')).toBeNull()
+  })
 })
