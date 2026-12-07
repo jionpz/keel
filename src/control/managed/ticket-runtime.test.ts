@@ -3379,7 +3379,7 @@ describe('managed ticket runtime', () => {
     expect(task.value.last_error).toBe('STOPPED_BY_DECISION')
   })
 
-  it('天问不可用时升级人工并保留 owner_required 决议', async () => {
+  it('天问永久不可用时升级人工并保留 owner_required 决议', async () => {
     const { taskId } = await seed()
     const worker: ManagedTicketWorker = {
       ...workerWith(async () => ({
@@ -3402,7 +3402,7 @@ describe('managed ticket runtime', () => {
       })),
       decide: async () => ({
         ok: false,
-        error: makeError('RUN_TIMEOUT', 'fixture timeout'),
+        error: makeError('AUTH_FAILED', 'fixture permanent auth failure'),
         usage: ZERO_USAGE,
       }),
     }

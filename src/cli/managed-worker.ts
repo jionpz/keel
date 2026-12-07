@@ -92,7 +92,12 @@ export async function createManagedTicketWorker(
     if (worker === undefined) throw new Error(`managed worker 未初始化 harness=${harness}`)
     return worker
   }
-  const worker = { ...workerFor(defaultHarness), pullRequests: new GitHubProvider() }
+  const allowedProfiles = Object.keys(modelRouting.profiles?.profiles ?? {})
+  const worker = {
+    ...workerFor(defaultHarness),
+    allowedProfiles,
+    pullRequests: new GitHubProvider(),
+  }
   if (harnesses.size === 1) return worker
   return {
     ...worker,

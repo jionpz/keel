@@ -50,7 +50,11 @@ async function attemptManagedPhase(
   switch (phase) {
     case 'decision': {
       if (options.worker.decide === undefined) return { ok: true, value: null }
-      const result = await tickPendingTicketTianwen(options.worker.decide, options.ticketTaskId)
+      const decisionProfiles =
+        options.supervisorDeps?.allowedProfiles ?? options.worker.allowedProfiles
+      const result = await tickPendingTicketTianwen(options.worker.decide, options.ticketTaskId, {
+        ...(decisionProfiles === undefined ? {} : { allowedProfiles: decisionProfiles }),
+      })
       if (!result.ok) return result
       if (result.value === null) return { ok: true, value: null }
       return {
