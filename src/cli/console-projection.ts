@@ -534,22 +534,22 @@ function outboxStatusDisplay(status: string | null | undefined): {
   if (!status) return { label: null, alert: null }
   switch (status) {
     case 'SUCCEEDED':
-      return { label: '远端动作已成功', alert: null }
+      return { label: '远端同步已完成', alert: null }
     case 'PENDING':
-      return { label: '排队等待网关执行', alert: null }
+      return { label: '排队等待同步到远端', alert: null }
     case 'LEASED':
     case 'EXECUTING':
-      return { label: '网关正在调用远端 API', alert: null }
+      return { label: '正在同步到 GitHub / GitLab', alert: null }
     case 'UNCERTAIN':
       return {
-        label: '远端结果待核实',
+        label: '远端状态待核对',
         alert:
-          '动作网关调用期间发生超时或中断，远端可能已生效。请先点击「核对远端 PR 状态」确认，切勿盲目重复执行。',
+          '同步远端仓库时发生超时或中断，操作可能已生效。请先点击「核对远端 PR 状态」确认，切勿重复操作。',
       }
     case 'BLOCKED':
-      return { label: '已被安全边界拦截', alert: null }
+      return { label: '已被安全策略拦截', alert: null }
     case 'FAILED':
-      return { label: '远端动作执行失败', alert: null }
+      return { label: '远端同步失败', alert: null }
     default:
       return { label: status, alert: null }
   }
@@ -962,14 +962,14 @@ function resolveScopeDecisionPresentation(
     const currentWfText = workflowScopes.length > 0 ? `[${workflowScopes.join(', ')}]` : '外层约束'
     const outsideText =
       inferredOutside.length > 0
-        ? `请求路径 [${inferredOutside.join(', ')}] 超出外层 workflow.scope_paths (${currentWfText})`
-        : '当前扩圈请求未落入外层 workflow.scope_paths 可扩展范围'
+        ? `需要修改的路径 [${inferredOutside.join(', ')}] 超出了项目允许修改的范围 (${currentWfText})`
+        : '本次需要修改的路径超出了项目允许的范围'
     return {
       options: safeOptions,
       guidance: {
         tone: 'warning',
-        title: '外层工作流范围限制，无法在此直接扩圈',
-        detail: `${outsideText}，已隐藏无法兑现的直接扩圈选项。请停止当前工单，放宽仓库默认范围并取消后重派：`,
+        title: '超出项目允许修改的目录范围，无法直接放行',
+        detail: `${outsideText}，因此已隐藏无法直接放行的选项。如需修改这些目录，请先停止当前任务、在命令行放宽仓库允许目录后再重新派发：`,
         commands,
       },
       commands,
@@ -980,9 +980,8 @@ function resolveScopeDecisionPresentation(
     options: decision.options ?? [],
     guidance: {
       tone: 'info',
-      title: '受控节点扩圈（在工作流允许范围内）',
-      detail:
-        '选择「批准将当前节点 scope_paths 扩展至 … 并继续执行」并提交后，控制面将先校验并写入扩圈记录，再自动重新派发执行。',
+      title: '允许扩展本次任务的修改目录范围',
+      detail: '选择批准扩展目录范围并提交后，系统将记录审批结果并自动继续执行。',
       commands: [],
     },
     commands: [],
@@ -1274,9 +1273,9 @@ export function projectTicketViewModel(
       return {
         id: `ev-${ev.seq}`,
         timeIso,
-        actorName: '工具事件',
+        actorName: '后台记录',
         actorKind: 'tool',
-        tagLabel: '工具',
+        tagLabel: '记录',
         summary: msg ?? `${stageDisplayName(stageStr)}阶段${kindLabel}`,
         isToolEvent: true,
         rawType: ev.type,
@@ -1362,9 +1361,9 @@ export function projectTicketViewModel(
       return {
         id: `ev-${ev.seq}`,
         timeIso,
-        actorName: '工具事件',
+        actorName: '后台记录',
         actorKind: 'tool',
-        tagLabel: '工具',
+        tagLabel: '记录',
         summary: managedEventSummary(ev.type, stageStr, meta, msg),
         isToolEvent: true,
         rawType: ev.type,
@@ -1374,7 +1373,7 @@ export function projectTicketViewModel(
     return {
       id: `ev-${ev.seq}`,
       timeIso,
-      actorName: '控制平面',
+      actorName: '系统调度',
       actorKind: 'system',
       tagLabel: '状态',
       summary: managedEventSummary(ev.type, stageStr, meta, msg),
@@ -1457,9 +1456,9 @@ export function projectTicketViewModel(
     decisionStatus: activeDecision?.status ?? null,
   })
   const phaseLabel = isTerminal
-    ? `结束于 ${currentStageName}`
-    : `当前阶段：${currentStageName}${tianwenProcessing ? ' · 天问处理中' : ''}`
-  const attemptLabel = `第 ${ticket.attempts} 次尝试（上限 ${ticket.max_attempts}）`
+    ? `完成于「${currentStageName}」`
+    : `当前阶段：${currentStageName}${tianwenProcessing ? ' · 天问分析中' : ''}`
+  const attemptLabel = `尝试 ${ticket.attempts}/${ticket.max_attempts} 次`
   const prReworkCount = ticket.pr_rework_count ?? 0
   const reworkParts: string[] = []
   if (ticket.rework_count > 0) reworkParts.push(`返工 ${ticket.rework_count} 次`)
@@ -1519,16 +1518,16 @@ export function projectTicketViewModel(
         }
       : {
           kind: 'done_no_pr',
-          title: '已完成，PR 尚未创建',
-          detail: '工作项已完成；当前没有关联 PR。需要对外交付时，请从 CLI 创建 PR。',
+          title: '已完成，尚未创建 PR',
+          detail: '代码已保存在本地分支，暂未创建 PR；如需提审，可在命令行创建 PR。',
           href: null,
           linkLabel: null,
         }
   } else if (hasUncertainOutbox && hasBoundPr) {
     nextStep = {
       kind: 'paused',
-      title: '远端动作结果待核实',
-      detail: '网关执行出现超时或中断，请先核对远端 PR 状态后再决定后续动作。',
+      title: 'PR 远端状态待核对',
+      detail: '同步远端仓库时发生超时或中断，请先核对远端 PR 状态后再决定后续动作。',
       href: prUrl,
       linkLabel: prUrl ? '查看 PR' : null,
       inlineAction: {
@@ -1540,8 +1539,8 @@ export function projectTicketViewModel(
   } else if (tianwenProcessing) {
     nextStep = {
       kind: 'running',
-      title: '天问正在处理当前决定',
-      detail: '系统正在分析已绑定版本的请求；如需主动接管，可使用人工覆盖。',
+      title: 'AI 顾问（天问）正在分析',
+      detail: '系统正在评估当前风险并生成建议；如需立即自行决定，可点击「人工覆盖」。',
       href: null,
       linkLabel: null,
     }
@@ -1570,18 +1569,18 @@ export function projectTicketViewModel(
       : {
           kind: 'paused',
           title: '已暂停，等待恢复',
-          detail: '可点上方「恢复」交回 Agent 继续执行。',
+          detail: '点击上方「恢复」即可让 AI 继续执行。',
           href: null,
           linkLabel: null,
         }
   } else if (ticket.status === 'RUNNING') {
     nextStep = {
       kind: 'running',
-      title: `正在执行 ${currentStageName}`,
+      title: `正在执行「${currentStageName}」`,
       detail:
         latestStage?.attempt != null
-          ? `第 ${latestStage.attempt} 次尝试${liveness.tone === 'stuck' ? ` · ${liveness.label}` : ''}；当前只读，可暂停。`
-          : '当前只读，可暂停。',
+          ? `第 ${latestStage.attempt} 次尝试${liveness.tone === 'stuck' ? ` · ${liveness.label}` : ''}；AI 正在自动执行，如需干预可点击上方「暂停」。`
+          : 'AI 正在自动执行，如需干预可点击上方「暂停」。',
       href: null,
       linkLabel: null,
     }
@@ -1778,7 +1777,7 @@ export function projectTicketViewModel(
               {
                 id: 'approve',
                 label: '批准合并当前 PR',
-                consequence: `签发受控合并许可，自动合并提交 ${prHeadSha.slice(0, 8)} 对应的 PR。`,
+                consequence: `批准后系统将自动合并提交 ${prHeadSha.slice(0, 8)} 对应的 PR。`,
               },
               {
                 id: 'rework',
@@ -1921,7 +1920,7 @@ export function projectTicketViewModel(
   return {
     kind: 'ticket',
     title,
-    subtitle: `工作项编号 ${ticket.ticket_id}`,
+    subtitle: `任务编号 ${ticket.ticket_id}`,
     statusLabel,
     statusTone: bannerTone,
     phaseLabel,

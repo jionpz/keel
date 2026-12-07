@@ -12,7 +12,7 @@ import {
   SendOutlined,
   UserOutlined,
 } from '@ant-design/icons'
-import { Alert, Button, Input, Popconfirm } from 'antd'
+import { Alert, Avatar, Badge, Button, Card, Collapse, Input, Popconfirm, Space, Tag } from 'antd'
 import { useEffect, useState } from 'react'
 import {
   getGateReasonError,
@@ -23,7 +23,6 @@ import type { ActiveDecisionGate } from '../utils/detailViewModel.js'
 import { fmtClock } from '../utils/format.js'
 import type { TeamChatMessage, TeamChatSenderKind } from '../utils/teamChat.js'
 import { isMacPlatform } from '../utils/uiHelpers.js'
-import { Disclosure } from './Disclosure.js'
 
 interface TeamChatBoxProps {
   readonly itemId?: string | null | undefined
@@ -73,6 +72,15 @@ function ChatAvatarIcon({ kind }: { readonly kind: TeamChatSenderKind }) {
     default:
       return <ControlOutlined />
   }
+}
+
+function avatarColor(kind: TeamChatSenderKind): { bg: string; color: string } {
+  if (kind === 'human') return { bg: 'var(--keel-emerald)', color: '#fff' }
+  if (kind === 'tianwen') return { bg: 'var(--keel-blue-wash)', color: 'var(--keel-blue-ink)' }
+  if (kind === 'dev' || kind === 'verify' || kind === 'review' || kind === 'land') {
+    return { bg: 'var(--keel-emerald-wash)', color: 'var(--keel-emerald-ink)' }
+  }
+  return { bg: 'var(--keel-surface-hover)', color: 'var(--keel-ink-2)' }
 }
 
 export function TeamChatBox({
@@ -185,6 +193,7 @@ export function TeamChatBox({
           )
           const safeHref = isSafeHttpUrl(msg.linkHref) ? msg.linkHref.trim() : null
           const isFoldedRetry = Boolean(msg.badge?.startsWith('连续'))
+          const avColors = avatarColor(msg.senderKind)
           return (
             <div
               key={msg.id}
@@ -193,107 +202,178 @@ export function TeamChatBox({
               }`}
             >
               {!msg.isMe && (
-                <div className={`keel-chat-avatar ${msg.senderKind}`} aria-hidden="true">
-                  <ChatAvatarIcon kind={msg.senderKind} />
-                </div>
+                <Avatar
+                  size={24}
+                  icon={<ChatAvatarIcon kind={msg.senderKind} />}
+                  style={{
+                    backgroundColor: avColors.bg,
+                    color: avColors.color,
+                    flexShrink: 0,
+                    fontSize: 12,
+                  }}
+                />
               )}
               <div className="keel-groupchat-body">
                 <div className="keel-groupchat-meta">
                   <strong className="keel-groupchat-sender">{msg.senderName}</strong>
-                  <span className="keel-groupchat-tag">{msg.stageTag}</span>
+                  <Tag className="keel-compact-tag">{msg.stageTag}</Tag>
                   {msg.badge ? (
-                    <span className="keel-groupchat-fold-badge tabular">{msg.badge}</span>
+                    <Tag color="blue" className="keel-compact-tag tabular">
+                      {msg.badge}
+                    </Tag>
                   ) : null}
-                  {msg.isLive && <span className="keel-status-dot running" aria-hidden="true" />}
+                  {msg.isLive && <Badge status="processing" />}
                   <span className="keel-groupchat-time tabular">{fmtClock(msg.timeIso)}</span>
                 </div>
                 <div className="keel-groupchat-bubble">
-                  <div className="keel-groupchat-text">{msg.text}</div>
+                  <div>{msg.text}</div>
 
                   {checks.length > 0 ? (
                     <div className="keel-groupchat-extra">
                       {failedChecks.length > 0 ? (
-                        <div className="keel-check-failed-list">
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                           {failedChecks.map(({ item: check, key }) => (
                             <div key={key} className="keel-check-row failed">
                               <CloseCircleFilled
-                                style={{ color: 'var(--keel-red)', fontSize: 12, marginTop: 2 }}
+                                style={{
+                                  color: 'var(--keel-red)',
+                                  fontSize: 12,
+                                  marginTop: 2,
+                                  flexShrink: 0,
+                                }}
                               />
-                              <div className="keel-check-command">{check.command}</div>
+                              <div className="mono" style={{ fontSize: 11 }}>
+                                {check.command}
+                              </div>
                             </div>
                           ))}
                         </div>
                       ) : null}
                       {passedChecks.length > 0 ? (
-                        <Disclosure
-                          className="keel-check-passed"
-                          summary={`查看 ${passedChecks.length} 项通过检查`}
-                        >
-                          {passedChecks.map(({ item: check, key }) => (
-                            <div key={key} className="keel-check-row">
-                              <CheckCircleFilled
-                                style={{ color: 'var(--keel-emerald)', fontSize: 12, marginTop: 2 }}
-                              />
-                              <div className="keel-check-command">{check.command}</div>
-                            </div>
-                          ))}
-                        </Disclosure>
+                        <Collapse
+                          ghost
+                          size="small"
+                          items={[
+                            {
+                              key: 'passed',
+                              label: (
+                                <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                                  查看 {passedChecks.length} 项通过检查
+                                </span>
+                              ),
+                              children: (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                  {passedChecks.map(({ item: check, key }) => (
+                                    <div key={key} className="keel-check-row">
+                                      <CheckCircleFilled
+                                        style={{
+                                          color: 'var(--keel-emerald)',
+                                          fontSize: 12,
+                                          marginTop: 2,
+                                          flexShrink: 0,
+                                        }}
+                                      />
+                                      <div className="mono" style={{ fontSize: 11 }}>
+                                        {check.command}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              ),
+                            },
+                          ]}
+                        />
                       ) : null}
                     </div>
                   ) : null}
 
                   {findingItems.length > 0 ? (
-                    <Disclosure
-                      className="keel-groupchat-extra keel-check-passed"
-                      summary={`查看 ${findingItems.length} 条评审意见`}
-                    >
-                      <ul className="keel-groupchat-findings">
-                        {findingItems.map(({ item: finding, key }) => (
-                          <li key={key}>{finding}</li>
-                        ))}
-                      </ul>
-                    </Disclosure>
+                    <div className="keel-groupchat-extra">
+                      <Collapse
+                        ghost
+                        size="small"
+                        items={[
+                          {
+                            key: 'findings',
+                            label: (
+                              <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                                查看 {findingItems.length} 条评审意见
+                              </span>
+                            ),
+                            children: (
+                              <ul className="keel-groupchat-findings">
+                                {findingItems.map(({ item: finding, key }) => (
+                                  <li key={key}>{finding}</li>
+                                ))}
+                              </ul>
+                            ),
+                          },
+                        ]}
+                      />
+                    </div>
                   ) : null}
 
                   {msg.detailText ? (
-                    <Disclosure
-                      className="keel-groupchat-extra keel-check-passed"
-                      summary={isFoldedRetry ? '查看合并重试轮次时间' : '查看分析依据'}
-                    >
-                      <div style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>{msg.detailText}</div>
-                    </Disclosure>
+                    <div className="keel-groupchat-extra">
+                      <Collapse
+                        ghost
+                        size="small"
+                        items={[
+                          {
+                            key: 'detail',
+                            label: (
+                              <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                                {isFoldedRetry ? '查看各轮重试时间' : '查看分析依据'}
+                              </span>
+                            ),
+                            children: (
+                              <div style={{ whiteSpace: 'pre-wrap', fontSize: 11.5 }}>
+                                {msg.detailText}
+                              </div>
+                            ),
+                          },
+                        ]}
+                      />
+                    </div>
                   ) : null}
 
                   {(safeHref || (msg.jumpTaskId && onJumpToTaskId)) && (
                     <div className="keel-groupchat-actions">
                       {safeHref ? (
-                        <a
+                        <Button
+                          size="small"
                           href={safeHref}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="keel-groupchat-pill"
+                          icon={<ExportOutlined style={{ fontSize: 10 }} />}
+                          iconPlacement="end"
                         >
-                          <span>{msg.linkLabel ?? '查看详情'}</span>
-                          <ExportOutlined style={{ fontSize: 10 }} />
-                        </a>
+                          {msg.linkLabel ?? '查看详情'}
+                        </Button>
                       ) : null}
                       {msg.jumpTaskId && onJumpToTaskId ? (
-                        <button
-                          type="button"
-                          className="keel-groupchat-pill keel-pressable-compact"
+                        <Button
+                          size="small"
                           onClick={() => onJumpToTaskId(msg.jumpTaskId as string)}
                         >
                           {msg.jumpLabel ?? '查看子任务'}
-                        </button>
+                        </Button>
                       ) : null}
                     </div>
                   )}
                 </div>
               </div>
               {msg.isMe && (
-                <div className="keel-chat-avatar human" aria-hidden="true">
-                  <UserOutlined />
-                </div>
+                <Avatar
+                  size={24}
+                  icon={<UserOutlined />}
+                  style={{
+                    backgroundColor: 'var(--keel-emerald)',
+                    color: '#fff',
+                    flexShrink: 0,
+                    fontSize: 12,
+                  }}
+                />
               )}
             </div>
           )
@@ -307,12 +387,18 @@ export function TeamChatBox({
           title={feedback.text}
           closable
           onClose={() => setFeedback(null)}
-          style={{ fontSize: 12 }}
         />
       )}
 
       {canReplyInline && gate && (
-        <div className="keel-groupchat-composer">
+        <Card
+          size="small"
+          className="keel-inspector-card"
+          style={{
+            borderColor: 'var(--keel-amber-border)',
+            background: 'var(--keel-amber-wash)',
+          }}
+        >
           {(() => {
             const questionInStream = Boolean(
               gate.question && messages.some((m) => m.text === gate.question),
@@ -321,16 +407,26 @@ export function TeamChatBox({
               gate.tianwenNote && messages.some((m) => m.text === gate.tianwenNote),
             )
             return (
-              <>
-                <div className="keel-groupchat-composer-head">
-                  <div className="keel-groupchat-composer-q">
-                    <span className="keel-groupchat-composer-badge">待你确认</span>
-                    <span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <Space size={6} style={{ fontSize: 12 }}>
+                    <Tag color="warning" className="keel-compact-tag">
+                      待你确认
+                    </Tag>
+                    <span style={{ fontWeight: 500 }}>
                       {questionInStream
-                        ? '上方问题等待你的裁决，可直接在此选择回复'
+                        ? '上方问题需要你拍板，可直接在此选择并回复'
                         : (gate.question ?? '请选择下一步处理方式')}
                     </span>
-                  </div>
+                  </Space>
                   <Button
                     size="small"
                     type={composerOpen ? 'default' : 'primary'}
@@ -341,7 +437,9 @@ export function TeamChatBox({
                 </div>
 
                 {!noteInStream && gate.tianwenNote ? (
-                  <div className="keel-groupchat-composer-hint">天问建议：{gate.tianwenNote}</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+                    AI 顾问（天问）建议：{gate.tianwenNote}
+                  </div>
                 ) : null}
 
                 {gate.scopeGuidance ? (
@@ -350,74 +448,80 @@ export function TeamChatBox({
                     showIcon
                     title={gate.scopeGuidance.title}
                     description={gate.scopeGuidance.detail}
-                    style={{ fontSize: 12 }}
                   />
                 ) : null}
-              </>
-            )
-          })()}
 
-          {composerOpen && (
-            <div className="keel-groupchat-composer-body">
-              <div className="keel-groupchat-composer-options">
-                {gate.options.map((opt) => {
-                  const active = selectedOption === opt.id
-                  const isRec = gate.suggestedOptionId === opt.id
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className={`keel-groupchat-opt keel-pressable-compact${active ? ' selected' : ''}`}
-                      aria-pressed={active}
-                      onClick={() => setSelectedOption(opt.id)}
-                    >
-                      <span>{opt.label ?? opt.text ?? opt.id}</span>
-                      {isRec ? <span className="keel-option-recommend">推荐</span> : null}
-                    </button>
-                  )
-                })}
-              </div>
-              <div className="keel-groupchat-composer-input">
-                <Input.TextArea
-                  autoSize={{ minRows: 1, maxRows: 3 }}
-                  value={note}
-                  onChange={(e) => setNote(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !submitDisabled) {
-                      e.preventDefault()
-                      if (!isDestructive) void handleSendReply()
-                    }
-                  }}
-                  disabled={submitting}
-                  placeholder={
-                    reasonCheck.required
-                      ? `填写说明或修改意见（必填，${submitShortcut} 发送）…`
-                      : `补充回复说明（可选，${submitShortcut} 发送）…`
-                  }
-                />
-                {isDestructive ? (
-                  <Popconfirm
-                    title={`确认否决并关闭 PR「${itemTitle}」？`}
-                    description="否决后将关闭对应 PR 并彻底取消任务，无法恢复。"
-                    okText="确认否决"
-                    cancelText="取消"
-                    okButtonProps={{ danger: true, loading: submitting }}
-                    placement="topRight"
-                    onConfirm={() => void handleSendReply()}
-                  >
-                    {sendButton}
-                  </Popconfirm>
-                ) : (
-                  sendButton
+                {composerOpen && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <Space size={5} wrap>
+                      {gate.options.map((opt) => {
+                        const active = selectedOption === opt.id
+                        const isRec = gate.suggestedOptionId === opt.id
+                        return (
+                          <Button
+                            key={opt.id}
+                            size="small"
+                            color={active ? 'primary' : 'default'}
+                            variant={active ? 'filled' : 'outlined'}
+                            aria-pressed={active}
+                            onClick={() => setSelectedOption(opt.id)}
+                          >
+                            <span>{opt.label ?? opt.text ?? opt.id}</span>
+                            {isRec ? (
+                              <Tag
+                                color="green"
+                                className="keel-compact-tag"
+                                style={{ marginLeft: 4 }}
+                              >
+                                推荐
+                              </Tag>
+                            ) : null}
+                          </Button>
+                        )
+                      })}
+                    </Space>
+                    <div style={{ display: 'flex', alignItems: 'flex-end', gap: 6 }}>
+                      <Input.TextArea
+                        autoSize={{ minRows: 1, maxRows: 3 }}
+                        value={note}
+                        onChange={(e) => setNote(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !submitDisabled) {
+                            e.preventDefault()
+                            if (!isDestructive) void handleSendReply()
+                          }
+                        }}
+                        disabled={submitting}
+                        placeholder={
+                          reasonCheck.required
+                            ? `填写说明或修改意见（必填，${submitShortcut} 发送）…`
+                            : `补充回复说明（可选，${submitShortcut} 发送）…`
+                        }
+                      />
+                      {isDestructive ? (
+                        <Popconfirm
+                          title={`确认否决并关闭 PR「${itemTitle}」？`}
+                          description="否决后将关闭对应 PR 并彻底取消任务，无法恢复。"
+                          okText="确认否决"
+                          cancelText="取消"
+                          okButtonProps={{ danger: true, loading: submitting }}
+                          placement="topRight"
+                          onConfirm={() => void handleSendReply()}
+                        >
+                          {sendButton}
+                        </Popconfirm>
+                      ) : (
+                        sendButton
+                      )}
+                    </div>
+                    {reasonCheck.error && <Alert type="error" showIcon title={reasonCheck.error} />}
+                  </div>
                 )}
               </div>
-              {reasonCheck.error && (
-                <div className="keel-groupchat-composer-err">{reasonCheck.error}</div>
-              )}
-            </div>
-          )}
-        </div>
+            )
+          })()}
+        </Card>
       )}
     </div>
   )

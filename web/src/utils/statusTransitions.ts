@@ -174,7 +174,7 @@ export function reconcileRepoStatusTransitions(
   }
 }
 
-/** 面向极窄侧栏的紧凑相对时间（刚刚 / 3m前 / 2h前 / 1d前）。 */
+/** 面向极窄侧栏的紧凑相对时间（刚刚 / 3分前 / 2小时前 / 1天前）。 */
 export function fmtCompactRelative(iso: string | null | undefined, nowMs = Date.now()): string {
   if (!iso) return ''
   const ms = Date.parse(iso)
@@ -182,11 +182,11 @@ export function fmtCompactRelative(iso: string | null | undefined, nowMs = Date.
   const diff = Math.max(0, nowMs - ms)
   if (diff < 60_000) return '刚刚'
   const mins = Math.floor(diff / 60_000)
-  if (mins < 60) return `${mins}m前`
+  if (mins < 60) return `${mins}分前`
   const hours = Math.floor(mins / 60)
-  if (hours < 24) return `${hours}h前`
+  if (hours < 24) return `${hours}小时前`
   const days = Math.floor(hours / 24)
-  return `${days}d前`
+  return `${days}天前`
 }
 
 /**

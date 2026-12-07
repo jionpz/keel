@@ -655,6 +655,12 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     )
     expect(screen.getByText('1/3')).toBeTruthy()
     expect(screen.getByText(/#500/)).toBeTruthy()
+    const intakeToggle = screen.getByRole('button', { name: /待接单队列/ })
+    expect(intakeToggle.getAttribute('aria-expanded')).toBe('true')
+    fireEvent.click(intakeToggle)
+    expect(intakeToggle.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(intakeToggle)
+    expect(intakeToggle.getAttribute('aria-expanded')).toBe('true')
 
     fireEvent.click(screen.getByRole('button', { name: /待处理/ }))
     fireEvent.click(must(screen.getAllByText('子票二待决')[0]))
@@ -1344,7 +1350,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
         doctor={makeDoctorReport(true)}
       />,
     )
-    expect(screen.getByTestId('topbar-harness-pill').textContent).toContain('守护异常 · 1')
+    expect(screen.getByTestId('topbar-harness-pill').textContent).toContain('后台异常 · 1')
     cleanup()
 
     render(

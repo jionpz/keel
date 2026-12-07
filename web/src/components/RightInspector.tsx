@@ -13,26 +13,31 @@ import {
   FileTextOutlined,
   FireOutlined,
   InfoCircleOutlined,
-  LoadingOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
   RobotOutlined,
   SafetyCertificateOutlined,
   SendOutlined,
   StopOutlined,
+  SyncOutlined,
   UserOutlined,
 } from '@ant-design/icons'
 import {
   Alert,
   Button,
+  Card,
   Checkbox,
   Collapse,
+  Descriptions,
+  Divider,
   Input,
   Popconfirm,
+  Radio,
   Segmented,
   Space,
   Tag,
   Tooltip,
+  Typography,
 } from 'antd'
 import type { TextAreaRef } from 'antd/es/input/TextArea'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -50,8 +55,6 @@ import type {
 } from '../utils/detailViewModel.js'
 import { fmtClock, parseUnifiedDiff } from '../utils/format.js'
 import { isMacPlatform, useCopyFeedback } from '../utils/uiHelpers.js'
-import { Disclosure } from './Disclosure.js'
-import { SmoothCollapse } from './SmoothCollapse.js'
 
 interface RightInspectorProps {
   readonly itemId: string
@@ -72,6 +75,14 @@ function tailSegment(pathText: string): string {
   return `…/${parts.slice(-2).join('/')}`
 }
 
+function deliveryStatusColor(status: 'done' | 'active' | 'waiting' | 'failed' | 'pending'): string {
+  if (status === 'done') return 'success'
+  if (status === 'active') return 'processing'
+  if (status === 'waiting') return 'warning'
+  if (status === 'failed') return 'error'
+  return 'default'
+}
+
 function RedlineSpotlightCard({
   evidence,
   hasDiff,
@@ -82,198 +93,300 @@ function RedlineSpotlightCard({
   readonly onOpenDiff: () => void
 }) {
   return (
-    <div className="keel-redline-card" data-testid="redline-evidence-card">
-      <div className="keel-redline-head">
-        <span className="keel-redline-title">
-          <FireOutlined /> {evidence.label}
-        </span>
-        {evidence.fileCount !== null && (
-          <span className="keel-redline-count tabular">涉及 {evidence.fileCount} 个文件</span>
+    <Card
+      size="small"
+      className="keel-inspector-card keel-redline-card"
+      data-testid="redline-evidence-card"
+      title={
+        <Space size={5} style={{ color: 'var(--keel-red-ink)', fontSize: 12 }}>
+          <FireOutlined />
+          <span>{evidence.label}</span>
+        </Space>
+      }
+      extra={
+        evidence.fileCount !== null ? (
+          <Tag color="error" className="keel-compact-tag tabular">
+            涉及 {evidence.fileCount} 个文件
+          </Tag>
+        ) : null
+      }
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        {evidence.reasons.length > 0 && (
+          <ul
+            style={{
+              margin: 0,
+              paddingLeft: 16,
+              fontSize: 11.5,
+              color: 'var(--keel-red-ink)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 2,
+            }}
+          >
+            {evidence.reasons.map((r) => (
+              <li key={r}>{r}</li>
+            ))}
+          </ul>
+        )}
+
+        {evidence.matchedFiles.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--keel-red-ink)' }}>
+              <FileProtectOutlined style={{ marginRight: 4 }} />
+              命中受保护 / 高危路径（{evidence.matchedFiles.length}）
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+              {evidence.matchedFiles.map((fp) => (
+                <Tag key={fp} color="error" className="keel-compact-tag mono">
+                  {fp}
+                </Tag>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {hasDiff && (
+          <div>
+            <Button
+              size="small"
+              type="link"
+              style={{ padding: 0, height: 'auto', fontSize: 11.5 }}
+              onClick={onOpenDiff}
+            >
+              审阅完整代码 Diff 变更 →
+            </Button>
+          </div>
         )}
       </div>
-
-      {evidence.reasons.length > 0 && (
-        <ul className="keel-redline-reasons">
-          {evidence.reasons.map((r) => (
-            <li key={r}>{r}</li>
-          ))}
-        </ul>
-      )}
-
-      {evidence.matchedFiles.length > 0 && (
-        <div className="keel-redline-files">
-          <div className="keel-redline-files-label">
-            <FileProtectOutlined /> 命中受保护 / 高危路径（{evidence.matchedFiles.length}）
-          </div>
-          <div className="keel-redline-file-list">
-            {evidence.matchedFiles.map((fp) => (
-              <code key={fp} className="keel-redline-file-pill mono">
-                {fp}
-              </code>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {hasDiff && (
-        <div style={{ marginTop: 6 }}>
-          <Button
-            size="small"
-            type="link"
-            style={{ padding: 0, height: 'auto' }}
-            onClick={onOpenDiff}
-          >
-            审阅完整代码 Diff 变更 →
-          </Button>
-        </div>
-      )}
-    </div>
+    </Card>
   )
 }
 
 function PrGovernanceCard({ gov }: { readonly gov: PrGovernanceModel }) {
   return (
-    <div className="keel-pr-gov-card" data-testid="pr-governance-card">
-      <div className="keel-pr-gov-head">
-        <div className="keel-pr-gov-title">
+    <Card
+      size="small"
+      className="keel-inspector-card"
+      data-testid="pr-governance-card"
+      title={
+        <Space size={5} style={{ fontSize: 12 }}>
           <BranchesOutlined />
           <span>
-            {gov.prNumber !== null ? `PR #${gov.prNumber} 交付与合并门禁` : '远端交付与合并门禁'}
+            {gov.prNumber !== null ? `PR #${gov.prNumber} 检查与合并状态` : 'PR 检查与合并状态'}
           </span>
-        </div>
-        {gov.prUrl ? (
-          <a href={gov.prUrl} target="_blank" rel="noreferrer" className="keel-pr-gov-link">
-            打开 PR <ExportOutlined style={{ fontSize: 10 }} />
-          </a>
-        ) : null}
-      </div>
+        </Space>
+      }
+      extra={
+        gov.prUrl ? (
+          <Typography.Link
+            href={gov.prUrl}
+            target="_blank"
+            rel="noreferrer"
+            style={{ fontSize: 11 }}
+          >
+            打开 PR <ExportOutlined style={{ fontSize: 9 }} />
+          </Typography.Link>
+        ) : null
+      }
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        {gov.deliverySteps.length > 0 && (
+          <section
+            style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}
+            aria-label="交付与合并进度"
+          >
+            {gov.deliverySteps.map((st, idx) => (
+              <Space key={st.key} size={3}>
+                <Tag color={deliveryStatusColor(st.status)} className="keel-compact-tag">
+                  {st.label}
+                </Tag>
+                {idx < gov.deliverySteps.length - 1 ? (
+                  <span style={{ color: 'var(--keel-ink-3)', fontSize: 10 }} aria-hidden="true">
+                    →
+                  </span>
+                ) : null}
+              </Space>
+            ))}
+          </section>
+        )}
 
-      {gov.deliverySteps.length > 0 && (
-        <section className="keel-delivery-steps" aria-label="交付与合并进度">
-          {gov.deliverySteps.map((st, idx) => (
-            <div key={st.key} className={`keel-delivery-step ${st.status}`}>
-              <span className={`keel-delivery-dot ${st.status}`} />
-              <span>{st.label}</span>
-              {idx < gov.deliverySteps.length - 1 && (
-                <span className="keel-delivery-arrow" aria-hidden="true">
-                  →
-                </span>
-              )}
+        {gov.outboxAlert && <Alert type="error" showIcon title={gov.outboxAlert} />}
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+          {gov.headBranch && gov.baseBranch && (
+            <Tag className="keel-compact-tag mono" title={`${gov.headBranch} → ${gov.baseBranch}`}>
+              {gov.headBranch} → {gov.baseBranch}
+            </Tag>
+          )}
+          {gov.mergeMethodLabel && (
+            <Tag className="keel-compact-tag">
+              {gov.mergeMethodLabel}
+              {gov.deleteBranchOnMerge ? ' · 合并删分支' : ''}
+            </Tag>
+          )}
+          {gov.elevatedReview && (
+            <Tag color="blue" icon={<SafetyCertificateOutlined />} className="keel-compact-tag">
+              高危加审 {gov.elevatedReview.completedPasses}/{gov.elevatedReview.requiredPasses} 轮
+            </Tag>
+          )}
+          {gov.outboxActionLabel && gov.outboxStatusLabel && (
+            <Tag
+              color={
+                gov.outboxStatus === 'UNCERTAIN' || gov.outboxStatus === 'FAILED'
+                  ? 'error'
+                  : 'default'
+              }
+              className="keel-compact-tag"
+            >
+              {gov.outboxActionLabel} · {gov.outboxStatusLabel}
+            </Tag>
+          )}
+        </div>
+
+        {gov.mergeSyncLabel && (
+          <div style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>{gov.mergeSyncLabel}</div>
+        )}
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              fontSize: 11,
+            }}
+          >
+            <span style={{ fontWeight: 600, color: 'var(--keel-ink-2)' }}>CI 必检项</span>
+            <Tag
+              color={
+                gov.checkStatus === 'READY'
+                  ? 'success'
+                  : gov.checkStatus === 'FAILED'
+                    ? 'error'
+                    : 'processing'
+              }
+              className="keel-compact-tag"
+            >
+              {gov.checkSummaryLabel}
+            </Tag>
+          </div>
+          {gov.failureKindLabel && (
+            <div style={{ fontSize: 11, color: 'var(--keel-red-ink)' }}>
+              异常原因：{gov.failureKindLabel}
             </div>
-          ))}
-        </section>
-      )}
-
-      {gov.outboxAlert && (
-        <Alert
-          type="error"
-          showIcon
-          title={gov.outboxAlert}
-          style={{ fontSize: 11.5, marginTop: 6 }}
-        />
-      )}
-
-      <div className="keel-pr-gov-meta">
-        {gov.headBranch && gov.baseBranch && (
-          <span className="keel-pr-gov-chip mono" title={`${gov.headBranch} → ${gov.baseBranch}`}>
-            {gov.headBranch} → {gov.baseBranch}
-          </span>
-        )}
-        {gov.mergeMethodLabel && (
-          <span className="keel-pr-gov-chip">
-            {gov.mergeMethodLabel}
-            {gov.deleteBranchOnMerge ? ' · 合并删分支' : ''}
-          </span>
-        )}
-        {gov.elevatedReview && (
-          <span className="keel-pr-gov-chip">
-            <SafetyCertificateOutlined /> 高危复核 {gov.elevatedReview.completedPasses}/
-            {gov.elevatedReview.requiredPasses} 轮
-          </span>
-        )}
-        {gov.outboxActionLabel && gov.outboxStatusLabel && (
-          <span
-            className={`keel-pr-gov-chip${gov.outboxStatus === 'UNCERTAIN' || gov.outboxStatus === 'FAILED' ? ' danger' : ''}`}
-          >
-            {gov.outboxActionLabel} · {gov.outboxStatusLabel}
-          </span>
-        )}
-      </div>
-
-      {gov.mergeSyncLabel && <div className="keel-pr-gov-sync">{gov.mergeSyncLabel}</div>}
-
-      <div className="keel-ci-matrix">
-        <div className="keel-ci-matrix-head">
-          <span>CI 必检矩阵</span>
-          <span
-            className={`keel-ci-summary ${
-              gov.checkStatus === 'READY'
-                ? 'ready'
-                : gov.checkStatus === 'FAILED'
-                  ? 'failed'
-                  : 'checking'
-            }`}
-          >
-            {gov.checkSummaryLabel}
-          </span>
-        </div>
-        {gov.failureKindLabel && (
-          <div className="keel-ci-failure-reason">异常原因：{gov.failureKindLabel}</div>
-        )}
-        {gov.checks.length > 0 ? (
-          <div className="keel-ci-list">
-            {gov.checks.map((chk) => (
-              <div key={chk.name} className={`keel-ci-row ${chk.status}`}>
-                <span className="keel-ci-row-left">
-                  {chk.status === 'passed' ? (
-                    <CheckCircleFilled style={{ color: 'var(--keel-emerald)' }} />
-                  ) : chk.status === 'failed' ? (
-                    <CloseCircleFilled style={{ color: 'var(--keel-red)' }} />
-                  ) : (
-                    <ClockCircleOutlined style={{ color: 'var(--keel-amber)' }} />
-                  )}
-                  <span className="keel-ci-name mono">{chk.name}</span>
-                  {chk.required && <span className="keel-ci-req-tag">必检</span>}
-                </span>
-                <span className="keel-ci-row-right">
-                  <span className={`keel-ci-conclusion ${chk.status}`}>{chk.conclusionLabel}</span>
-                  {chk.detailsUrl ? (
-                    <a
-                      href={chk.detailsUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="keel-ci-log-link"
+          )}
+          {gov.checks.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+              {gov.checks.map((chk) => (
+                <div key={chk.name} className={`keel-ci-row ${chk.status}`}>
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      minWidth: 0,
+                    }}
+                  >
+                    {chk.status === 'passed' ? (
+                      <CheckCircleFilled style={{ color: 'var(--keel-emerald)' }} />
+                    ) : chk.status === 'failed' ? (
+                      <CloseCircleFilled style={{ color: 'var(--keel-red)' }} />
+                    ) : (
+                      <ClockCircleOutlined style={{ color: 'var(--keel-amber)' }} />
+                    )}
+                    <span
+                      className="mono"
+                      style={{
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
                     >
-                      日志 <ExportOutlined style={{ fontSize: 9 }} />
-                    </a>
-                  ) : null}
-                </span>
-              </div>
-            ))}
-          </div>
-        ) : null}
-      </div>
-
-      {gov.externalRevisions.length > 0 && (
-        <Disclosure
-          className="keel-pr-revisions"
-          summary={`外部 PR 评审返工记录（${gov.externalRevisions.length} 轮）`}
-        >
-          <div className="keel-pr-revision-list">
-            {gov.externalRevisions.map((rev) => (
-              <div key={`${rev.round}:${rev.reviewer}`} className="keel-pr-revision-item">
-                <div className="keel-pr-revision-meta">
-                  <strong>第 {rev.round} 轮</strong>
-                  <span>@{rev.reviewer}</span>
-                  <Tag style={{ margin: 0, fontSize: 10.5 }}>{rev.outcomeLabel}</Tag>
+                      {chk.name}
+                    </span>
+                    {chk.required && (
+                      <Tag color="blue" className="keel-compact-tag">
+                        必检
+                      </Tag>
+                    )}
+                  </span>
+                  <Space size={6} style={{ flexShrink: 0 }}>
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        color:
+                          chk.status === 'failed'
+                            ? 'var(--keel-red-ink)'
+                            : chk.status === 'passed'
+                              ? 'var(--keel-emerald-ink)'
+                              : 'var(--keel-ink-3)',
+                      }}
+                    >
+                      {chk.conclusionLabel}
+                    </span>
+                    {chk.detailsUrl ? (
+                      <Typography.Link
+                        href={chk.detailsUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ fontSize: 10.5 }}
+                      >
+                        日志 <ExportOutlined style={{ fontSize: 9 }} />
+                      </Typography.Link>
+                    ) : null}
+                  </Space>
                 </div>
-                {rev.summary && <div className="keel-pr-revision-body">{rev.summary}</div>}
-              </div>
-            ))}
-          </div>
-        </Disclosure>
-      )}
-    </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+
+        {gov.externalRevisions.length > 0 && (
+          <Collapse
+            ghost
+            size="small"
+            items={[
+              {
+                key: 'revisions',
+                label: (
+                  <span style={{ fontSize: 11, color: 'var(--keel-ink-2)' }}>
+                    外部 PR 评审返工记录（{gov.externalRevisions.length} 轮）
+                  </span>
+                ),
+                children: (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                    {gov.externalRevisions.map((rev) => (
+                      <div
+                        key={`${rev.round}:${rev.reviewer}`}
+                        style={{
+                          padding: '5px 7px',
+                          borderRadius: 5,
+                          border: '1px solid var(--keel-border-soft)',
+                          background: 'var(--keel-surface-subtle)',
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <Space size={6} style={{ marginBottom: 2 }}>
+                          <strong>第 {rev.round} 轮</strong>
+                          <span style={{ color: 'var(--keel-ink-3)' }}>@{rev.reviewer}</span>
+                          <Tag className="keel-compact-tag">{rev.outcomeLabel}</Tag>
+                        </Space>
+                        {rev.summary && (
+                          <div style={{ color: 'var(--keel-ink-2)', whiteSpace: 'pre-wrap' }}>
+                            {rev.summary}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ),
+              },
+            ]}
+          />
+        )}
+      </div>
+    </Card>
   )
 }
 
@@ -470,11 +583,74 @@ export function RightInspector({
 
   const isDestructiveGate = gate?.kind === 'managed_pr_decision' && selectedOption === 'reject'
 
-  const hasOverviewFacts =
-    Boolean(inspector.workBranch) ||
-    Boolean(inspector.costSummary) ||
-    (inspector.candidateCommit !== null && inspector.candidateCommit !== '—')
+  const overviewDescItems = [
+    ...(inspector.candidateCommit && inspector.candidateCommit !== '—'
+      ? [
+          {
+            key: 'sha',
+            label: (
+              <Space size={4}>
+                <FileTextOutlined />
+                <span>最新提交</span>
+              </Space>
+            ),
+            children: (
+              <Typography.Text
+                code
+                copyable={{ text: inspector.candidateCommit }}
+                className="mono"
+                style={{ fontSize: 11 }}
+              >
+                {inspector.candidateCommit}
+              </Typography.Text>
+            ),
+          },
+        ]
+      : []),
+    ...(inspector.workBranch
+      ? [
+          {
+            key: 'branch',
+            label: (
+              <Space size={4}>
+                <BranchesOutlined />
+                <span>
+                  {inspector.workBranch.includes('→') || !inspector.workBranch.startsWith('/')
+                    ? '代码分支'
+                    : '本地目录'}
+                </span>
+              </Space>
+            ),
+            children: (
+              <Typography.Text
+                ellipsis={{ tooltip: inspector.worktreePath ?? inspector.workBranch }}
+                copyable={{ text: inspector.worktreePath ?? inspector.workBranch }}
+                className="mono"
+                style={{ fontSize: 11, maxWidth: 196 }}
+              >
+                {tailSegment(inspector.workBranch)}
+              </Typography.Text>
+            ),
+          },
+        ]
+      : []),
+    ...(inspector.costSummary
+      ? [
+          {
+            key: 'cost',
+            label: (
+              <Space size={4}>
+                <DollarOutlined />
+                <span>AI 费用与用量</span>
+              </Space>
+            ),
+            children: <span className="tabular">{inspector.costSummary}</span>,
+          },
+        ]
+      : []),
+  ]
 
+  const hasOverviewFacts = overviewDescItems.length > 0
   const hasDialogue = gate !== null || inspector.dialogueMessages.length > 0
   const hasDiffOrArtifacts = model.diffPatches.length > 0
 
@@ -511,6 +687,7 @@ export function RightInspector({
 
   const sendButton = (
     <Button
+      size="small"
       type="primary"
       danger={isDestructiveGate}
       icon={<SendOutlined />}
@@ -522,13 +699,33 @@ export function RightInspector({
     </Button>
   )
 
+  const bannerAlertType =
+    inspector.bannerTone === 'done'
+      ? 'success'
+      : inspector.bannerTone === 'failed'
+        ? 'error'
+        : inspector.bannerTone === 'running'
+          ? 'info'
+          : 'warning'
+
+  const bannerIcon =
+    inspector.bannerTone === 'running' ? (
+      <SyncOutlined spin />
+    ) : inspector.bannerTone === 'done' ? (
+      <CheckCircleOutlined />
+    ) : inspector.bannerTone === 'failed' ? (
+      <CloseCircleOutlined />
+    ) : (
+      <ClockCircleOutlined />
+    )
+
   return (
     <aside className="keel-col-right" aria-label="当前步骤与对话">
       <div
-        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}
       >
         <h2 className="keel-right-title">{inspector.headerTitle}</h2>
-        <Space size={6}>
+        <Space size={4}>
           {inspector.canPause &&
             (model.prs.length > 0 ? (
               <Popconfirm
@@ -588,7 +785,7 @@ export function RightInspector({
           {inspector.canCancel && (
             <>
               {(inspector.canPause || inspector.canResume) && (
-                <span className="keel-control-sep" aria-hidden="true" />
+                <Divider orientation="vertical" style={{ margin: '0 1px', height: 14 }} />
               )}
               <Popconfirm
                 open={cancelConfirmOpen}
@@ -604,14 +801,14 @@ export function RightInspector({
                   void handleControl('cancel')
                 }}
               >
-                <Tooltip title="取消该 Ticket" {...(cancelConfirmOpen ? { open: false } : {})}>
+                <Tooltip title="取消此任务" {...(cancelConfirmOpen ? { open: false } : {})}>
                   <Button
                     size="small"
                     danger
                     icon={<StopOutlined />}
                     loading={pendingAction === 'cancel'}
                     disabled={busy}
-                    aria-label="取消该 Ticket"
+                    aria-label="取消此任务"
                   />
                 </Tooltip>
               </Popconfirm>
@@ -620,31 +817,17 @@ export function RightInspector({
         </Space>
       </div>
 
-      <div className={`keel-live-banner ${inspector.bannerTone}`}>
-        {inspector.bannerTone === 'running' ? (
-          <LoadingOutlined spin />
-        ) : inspector.bannerTone === 'done' ? (
-          <CheckCircleOutlined />
-        ) : inspector.bannerTone === 'failed' ? (
-          <CloseCircleOutlined />
-        ) : (
-          <ClockCircleOutlined />
-        )}
-        <span>{inspector.bannerTitle}</span>
-      </div>
+      <Alert type={bannerAlertType} showIcon icon={bannerIcon} title={inspector.bannerTitle} />
 
-      <SmoothCollapse open={actionMsg !== null && actionMsg.area !== 'gate'}>
-        {actionMsg && actionMsg.area !== 'gate' ? (
-          <Alert
-            type={actionMsg.kind}
-            title={actionMsg.text}
-            showIcon
-            closable={actionMsg.kind === 'error'}
-            onClose={() => setActionMsg(null)}
-            style={{ fontSize: 12 }}
-          />
-        ) : null}
-      </SmoothCollapse>
+      {actionMsg && actionMsg.area !== 'gate' ? (
+        <Alert
+          type={actionMsg.kind}
+          title={actionMsg.text}
+          showIcon
+          closable={actionMsg.kind === 'error'}
+          onClose={() => setActionMsg(null)}
+        />
+      ) : null}
 
       {redlineEvidence && (
         <RedlineSpotlightCard
@@ -654,13 +837,35 @@ export function RightInspector({
         />
       )}
 
-      <div className={`keel-next-step ${inspector.nextStep.kind}`}>
-        <div className="keel-next-step-title">{inspector.nextStep.title}</div>
+      <Card
+        size="small"
+        className="keel-inspector-card"
+        {...(inspector.nextStep.kind === 'waiting_human'
+          ? {
+              style: {
+                borderColor: 'var(--keel-amber-border)',
+                background: 'var(--keel-amber-wash)',
+              },
+            }
+          : inspector.nextStep.kind === 'failed'
+            ? {
+                style: {
+                  borderColor: 'var(--keel-red-border)',
+                  background: 'var(--keel-red-wash)',
+                },
+              }
+            : {})}
+      >
+        <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--keel-ink)' }}>
+          {inspector.nextStep.title}
+        </div>
         {inspector.nextStep.detail && (
-          <div className="keel-next-step-detail">{inspector.nextStep.detail}</div>
+          <div style={{ fontSize: 11.5, color: 'var(--keel-ink-2)', marginTop: 3 }}>
+            {inspector.nextStep.detail}
+          </div>
         )}
         {hasNextStepActions && (
-          <div className="keel-next-step-actions">
+          <Space size={6} wrap style={{ marginTop: 6 }}>
             {inspector.nextStep.inlineAction && (
               <Button
                 size="small"
@@ -691,6 +896,7 @@ export function RightInspector({
               <Button
                 size="small"
                 type="link"
+                style={{ paddingInline: 2 }}
                 onClick={() => {
                   if (onFocusTimelineEvent && inspector.latestEventId) {
                     onFocusTimelineEvent(inspector.latestEventId)
@@ -704,12 +910,13 @@ export function RightInspector({
                 在中栏查看最近事件
               </Button>
             )}
-          </div>
+          </Space>
         )}
-      </div>
+      </Card>
 
       {segOptions.length > 1 && (
         <Segmented
+          size="small"
           block
           value={effectiveTab}
           onChange={(v) => setTab(v as 'summary' | 'dialogue' | 'diff')}
@@ -722,70 +929,34 @@ export function RightInspector({
           {inspector.prGovernance && <PrGovernanceCard gov={inspector.prGovernance} />}
 
           {hasOverviewFacts && (
-            <div className="keel-kv-list">
-              {inspector.candidateCommit && inspector.candidateCommit !== '—' && (
-                <div className="keel-kv-row">
-                  <span className="keel-kv-key">
-                    <FileTextOutlined /> 候选提交
-                  </span>
-                  <button
-                    type="button"
-                    className={`keel-sha-pill keel-pressable-compact${
-                      copiedKey === 'sha' ? ' copied' : failedKey === 'sha' ? ' copy-err' : ''
-                    }`}
-                    onClick={() => void copy('sha', inspector.candidateCommit ?? '')}
-                    title="点击复制提交 SHA"
-                  >
-                    <span>{failedKey === 'sha' ? '复制失败' : inspector.candidateCommit}</span>
-                    {copiedKey === 'sha' ? (
-                      <CheckOutlined className="keel-check-pop" />
-                    ) : (
-                      <CopyOutlined style={{ fontSize: 10.5, opacity: 0.7 }} />
-                    )}
-                  </button>
-                </div>
-              )}
-              {inspector.workBranch && (
-                <div className="keel-kv-row">
-                  <span className="keel-kv-key">
-                    <BranchesOutlined /> 工作路径/分支
-                  </span>
-                  <button
-                    type="button"
-                    className="keel-kv-copy-btn keel-pressable-compact"
-                    onClick={() =>
-                      void copy('branch', inspector.worktreePath ?? inspector.workBranch ?? '')
-                    }
-                    title={`${inspector.worktreePath ?? inspector.workBranch}（点击复制）`}
-                  >
-                    <span className="mono">
-                      {failedKey === 'branch' ? '复制失败' : tailSegment(inspector.workBranch)}
-                    </span>
-                    {copiedKey === 'branch' ? (
-                      <CheckOutlined
-                        className="keel-check-pop"
-                        style={{ color: 'var(--keel-emerald)' }}
-                      />
-                    ) : null}
-                  </button>
-                </div>
-              )}
-              {inspector.costSummary && (
-                <div className="keel-kv-row">
-                  <span className="keel-kv-key">
-                    <DollarOutlined /> 成本与用量
-                  </span>
-                  <span className="keel-kv-val tabular">{inspector.costSummary}</span>
-                </div>
-              )}
-            </div>
+            <Card size="small" className="keel-inspector-card">
+              <Descriptions
+                size="small"
+                column={1}
+                colon={false}
+                className="keel-kv-descriptions"
+                items={overviewDescItems}
+              />
+            </Card>
           )}
 
           {inspector.summaryText?.trim() ? (
             hasOverviewFacts ? (
-              <Disclosure className="keel-summary-collapse" summary="执行摘要（原文）">
-                <div className="keel-summary-box">{inspector.summaryText}</div>
-              </Disclosure>
+              <Collapse
+                ghost
+                size="small"
+                items={[
+                  {
+                    key: 'summary',
+                    label: (
+                      <span style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}>
+                        执行结果详情
+                      </span>
+                    ),
+                    children: <div className="keel-summary-box">{inspector.summaryText}</div>,
+                  },
+                ]}
+              />
             ) : (
               <div className="keel-summary-box">{inspector.summaryText}</div>
             )
@@ -797,90 +968,111 @@ export function RightInspector({
         <div
           key="tab-diff"
           className="keel-panel-enter"
-          style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+          style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
         >
           {model.diffPatches.map((d) => {
             const parsed = parseUnifiedDiff(d.patch)
             return (
-              <div key={d.label} className="keel-summary-box">
-                <div style={{ fontWeight: 600, marginBottom: 6 }}>
-                  {d.label}（{parsed.length} 个文件）
-                </div>
-                {parsed.map((file) => {
-                  const fileKey = `${d.label}:${file.file}`
-                  const isExpanded = expandedDiffFiles.has(fileKey)
-                  const totalLines = file.lines.length
-                  const visibleLines = isExpanded
-                    ? file.lines
-                    : file.lines.slice(0, DIFF_PREVIEW_LINES)
-                  const hitRedline = redlineFileSet.has(file.file)
-                  return (
-                    <div key={file.file} style={{ marginBottom: 10 }}>
-                      <div
-                        className="mono"
-                        style={{
-                          fontSize: 11.5,
-                          marginBottom: 4,
-                          display: 'flex',
-                          alignItems: 'center',
-                          flexWrap: 'wrap',
-                          gap: 8,
-                        }}
-                      >
-                        <span>{file.file}</span>
-                        {hitRedline && <span className="keel-inline-chip redline">红线文件</span>}
-                        <span style={{ color: 'var(--keel-emerald)' }}>+{file.added}</span>
-                        <span style={{ color: 'var(--keel-red)' }}>-{file.removed}</span>
-                      </div>
-                      <pre className="keel-diff-pre">
-                        {visibleLines.map((line) => {
-                          const cls =
-                            line.text.startsWith('+') && !line.text.startsWith('+++')
-                              ? 'keel-diff-add'
-                              : line.text.startsWith('-') && !line.text.startsWith('---')
-                                ? 'keel-diff-del'
-                                : line.text.startsWith('@@')
-                                  ? 'keel-diff-hunk'
-                                  : ''
-                          return (
-                            <span key={line.id} className={cls}>
-                              {line.text}
-                            </span>
-                          )
-                        })}
-                      </pre>
-                      {totalLines > DIFF_PREVIEW_LINES && (
-                        <button
-                          type="button"
-                          className="keel-diff-expand-btn keel-pressable-compact"
-                          onClick={() => toggleDiffFileExpand(fileKey)}
+              <Card
+                key={d.label}
+                size="small"
+                className="keel-inspector-card"
+                title={`${d.label}（${parsed.length} 个文件）`}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {parsed.map((file) => {
+                    const fileKey = `${d.label}:${file.file}`
+                    const isExpanded = expandedDiffFiles.has(fileKey)
+                    const totalLines = file.lines.length
+                    const visibleLines = isExpanded
+                      ? file.lines
+                      : file.lines.slice(0, DIFF_PREVIEW_LINES)
+                    const hitRedline = redlineFileSet.has(file.file)
+                    return (
+                      <div key={file.file}>
+                        <div
+                          className="mono"
+                          style={{
+                            fontSize: 11,
+                            marginBottom: 4,
+                            display: 'flex',
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            gap: 5,
+                          }}
                         >
-                          {isExpanded
-                            ? `收起至前 ${DIFF_PREVIEW_LINES} 行`
-                            : `展开完整变更（共 ${totalLines} 行）`}
-                        </button>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
+                          <span style={{ fontWeight: 600, wordBreak: 'break-all' }}>
+                            {file.file}
+                          </span>
+                          {hitRedline && (
+                            <Tag color="error" className="keel-compact-tag">
+                              红线文件
+                            </Tag>
+                          )}
+                          <Tag color="success" className="keel-compact-tag tabular">
+                            +{file.added}
+                          </Tag>
+                          <Tag color="error" className="keel-compact-tag tabular">
+                            -{file.removed}
+                          </Tag>
+                        </div>
+                        <pre className="keel-diff-pre">
+                          {visibleLines.map((line) => {
+                            const cls =
+                              line.text.startsWith('+') && !line.text.startsWith('+++')
+                                ? 'keel-diff-add'
+                                : line.text.startsWith('-') && !line.text.startsWith('---')
+                                  ? 'keel-diff-del'
+                                  : line.text.startsWith('@@')
+                                    ? 'keel-diff-hunk'
+                                    : ''
+                            return (
+                              <span key={line.id} className={cls}>
+                                {line.text}
+                              </span>
+                            )
+                          })}
+                        </pre>
+                        {totalLines > DIFF_PREVIEW_LINES && (
+                          <Button
+                            size="small"
+                            type="link"
+                            style={{ padding: 0, height: 'auto', marginTop: 4, fontSize: 11.5 }}
+                            onClick={() => toggleDiffFileExpand(fileKey)}
+                          >
+                            {isExpanded
+                              ? `收起至前 ${DIFF_PREVIEW_LINES} 行`
+                              : `展开完整变更（共 ${totalLines} 行）`}
+                          </Button>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              </Card>
             )
           })}
         </div>
       )}
 
       {effectiveTab !== 'diff' && hasDialogue && (
-        <div className="keel-dialogue-box">
-          <div className="keel-dialogue-head">
-            <span>{inspector.dialogueTitle}</span>
-            <Tooltip title={inspector.dialogueHint}>
-              <InfoCircleOutlined style={{ color: 'var(--keel-ink-3)', fontSize: 13 }} />
-            </Tooltip>
-            {gate?.kind === 'managed_override' && (
+        <Card
+          size="small"
+          className="keel-inspector-card"
+          title={
+            <Space size={5} style={{ fontSize: 12 }}>
+              <span>{inspector.dialogueTitle}</span>
+              <Tooltip title={inspector.dialogueHint}>
+                <InfoCircleOutlined style={{ color: 'var(--keel-ink-3)', fontSize: 12 }} />
+              </Tooltip>
+            </Space>
+          }
+          extra={
+            gate?.kind === 'managed_override' ? (
               <Button
                 size="small"
                 type="link"
-                style={{ marginLeft: 'auto', padding: 0 }}
+                style={{ padding: 0, height: 'auto', fontSize: 11.5 }}
                 onClick={() => {
                   setShowOverride((v) => {
                     const next = !v
@@ -891,201 +1083,218 @@ export function RightInspector({
               >
                 {showOverride ? '收起覆盖' : '人工覆盖'}
               </Button>
-            )}
-          </div>
-
-          {inspector.dialogueMessages.length > 0 && (
-            <div
-              className="keel-chat-thread"
-              style={effectiveTab === 'dialogue' ? { maxHeight: 440 } : undefined}
-            >
-              {inspector.dialogueMessages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`keel-chat-msg ${msg.sender === 'human' ? 'human' : ''}`}
-                >
-                  <div className="keel-chat-meta">
-                    {msg.sender === 'human' ? (
-                      <UserOutlined />
-                    ) : (
-                      <RobotOutlined style={{ color: 'var(--keel-emerald)' }} />
-                    )}
-                    <strong>{msg.senderLabel}</strong>
-                    <span className="tabular">{fmtClock(msg.timeIso)}</span>
-                    {msg.badge && <Tag style={{ margin: 0, fontSize: 10.5 }}>{msg.badge}</Tag>}
-                  </div>
-                  <div className="keel-chat-bubble">{msg.text}</div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {isActionableGate &&
-            (gate.options.length > 0 ||
-              Boolean(gate.tianwenNote) ||
-              Boolean(gate.scopeGuidance)) && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {gate.tianwenNote && (
-                  <Alert
-                    type="info"
-                    showIcon
-                    title="天问建议"
-                    description={
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                        <div style={{ whiteSpace: 'pre-wrap' }}>{gate.tianwenNote}</div>
-                        {gate.tianwenDetail && (
-                          <div>
-                            <Button
-                              size="small"
-                              type="link"
-                              style={{ padding: 0, height: 'auto', fontSize: 12 }}
-                              onClick={() => setShowTianwenDetail((prev) => !prev)}
-                            >
-                              {showTianwenDetail ? '收起详细审计依据' : '查看详细审计依据'}
-                            </Button>
-                            {showTianwenDetail && (
-                              <div
-                                style={{
-                                  marginTop: 4,
-                                  paddingTop: 6,
-                                  borderTop: '1px dashed var(--keel-border)',
-                                  fontSize: 11.5,
-                                  color: 'var(--keel-ink-2)',
-                                  whiteSpace: 'pre-wrap',
-                                }}
-                              >
-                                {gate.tianwenDetail}
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    }
-                    style={{ fontSize: 12 }}
-                  />
-                )}
-                {gate.scopeGuidance && (
-                  <Alert
-                    type={gate.scopeGuidance.tone}
-                    showIcon
-                    title={gate.scopeGuidance.title}
-                    description={
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                        <div>{gate.scopeGuidance.detail}</div>
-                        {gate.scopeGuidance.commands.length > 0 && (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                            {gate.scopeGuidance.commands.map((cmd) => (
-                              <code
-                                key={cmd}
-                                className="mono"
-                                style={{ fontSize: 11, wordBreak: 'break-all' }}
-                              >
-                                {cmd}
-                              </code>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    }
-                    style={{ fontSize: 12 }}
-                  />
-                )}
-                {gate.options.map((opt) => {
-                  const isSel = selectedOption === opt.id
-                  const isSuggested = gate.suggestedOptionId === opt.id
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className={`keel-decision-option keel-pressable${isSel ? ' selected' : ''}`}
-                      style={{ textAlign: 'left' }}
-                      aria-pressed={isSel}
-                      onClick={() => {
-                        setSelectedOption(opt.id)
-                        if (
-                          gate.kind === 'managed_override' ||
-                          (gate.kind === 'managed_pr_decision' && opt.id !== 'approve')
-                        ) {
-                          focusNoteInput()
-                        }
-                      }}
-                    >
-                      <div className="keel-decision-option-head">
-                        <span className={`keel-option-radio${isSel ? ' selected' : ''}`} />
-                        <span style={{ fontWeight: 600, fontSize: 13 }}>
-                          {opt.label ?? opt.text ?? opt.id}
-                        </span>
-                        {isSuggested && <span className="keel-option-recommend">推荐</span>}
-                      </div>
-                      {opt.consequence && (
-                        <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)', marginTop: 3 }}>
-                          {opt.consequence}
-                        </div>
-                      )}
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-
-          {isActionableGate && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
-                <Input.TextArea
-                  ref={noteInputRef}
-                  autoSize={{ minRows: 1, maxRows: 3 }}
-                  value={note}
-                  onChange={(e) => setNote(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !submitDisabled) {
-                      e.preventDefault()
-                      if (!isDestructiveGate) void handleSubmitGate()
-                    }
-                  }}
-                  disabled={busy}
-                  placeholder={
-                    gate.kind === 'managed_pr_decision' && selectedOption === 'rework'
-                      ? `输入修改意见（必填，${submitShortcut} 发送）…`
-                      : reasonRequired
-                        ? `填写理由（必填，${submitShortcut} 发送）…`
-                        : `填写补充说明（可选，${submitShortcut} 发送）…`
-                  }
-                />
-                {isDestructiveGate ? (
-                  <Popconfirm
-                    title={`确认否决并关闭 PR「${model.title}」？`}
-                    description="否决后将关闭对应 PR 并彻底取消任务，无法恢复。"
-                    okText="确认否决"
-                    cancelText="取消"
-                    okButtonProps={{ danger: true, loading: pendingAction === 'submit' }}
-                    placement="topRight"
-                    onConfirm={() => handleSubmitGate()}
+            ) : null
+          }
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {inspector.dialogueMessages.length > 0 && (
+              <div
+                className="keel-chat-thread"
+                style={effectiveTab === 'dialogue' ? { maxHeight: 420 } : undefined}
+              >
+                {inspector.dialogueMessages.map((msg) => (
+                  <div
+                    key={msg.id}
+                    className={`keel-chat-msg ${msg.sender === 'human' ? 'human' : ''}`}
+                    style={{ display: 'flex', flexDirection: 'column', gap: 3 }}
                   >
-                    {sendButton}
-                  </Popconfirm>
-                ) : (
-                  sendButton
-                )}
+                    <Space size={5} style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                      {msg.sender === 'human' ? (
+                        <UserOutlined />
+                      ) : (
+                        <RobotOutlined style={{ color: 'var(--keel-emerald)' }} />
+                      )}
+                      <strong style={{ color: 'var(--keel-ink)' }}>{msg.senderLabel}</strong>
+                      <span className="mono tabular">{fmtClock(msg.timeIso)}</span>
+                      {msg.badge && <Tag className="keel-compact-tag">{msg.badge}</Tag>}
+                    </Space>
+                    <div className="keel-chat-bubble">{msg.text}</div>
+                  </div>
+                ))}
               </div>
-              {missingRequiredReason && (
-                <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
-                  当前操作必须填写理由后才可发送。
+            )}
+
+            {isActionableGate &&
+              (gate.options.length > 0 ||
+                Boolean(gate.tianwenNote) ||
+                Boolean(gate.scopeGuidance)) && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {gate.tianwenNote && (
+                    <Alert
+                      type="info"
+                      showIcon
+                      title="AI 顾问（天问）建议"
+                      description={
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <div style={{ whiteSpace: 'pre-wrap' }}>{gate.tianwenNote}</div>
+                          {gate.tianwenDetail && (
+                            <div>
+                              <Button
+                                size="small"
+                                type="link"
+                                style={{ padding: 0, height: 'auto', fontSize: 11.5 }}
+                                onClick={() => setShowTianwenDetail((prev) => !prev)}
+                              >
+                                {showTianwenDetail ? '收起详细分析过程' : '查看详细分析过程'}
+                              </Button>
+                              {showTianwenDetail && (
+                                <div
+                                  style={{
+                                    marginTop: 4,
+                                    paddingTop: 5,
+                                    borderTop: '1px dashed var(--keel-border)',
+                                    fontSize: 11,
+                                    color: 'var(--keel-ink-2)',
+                                    whiteSpace: 'pre-wrap',
+                                  }}
+                                >
+                                  {gate.tianwenDetail}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      }
+                    />
+                  )}
+                  {gate.scopeGuidance && (
+                    <Alert
+                      type={gate.scopeGuidance.tone}
+                      showIcon
+                      title={gate.scopeGuidance.title}
+                      description={
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <div>{gate.scopeGuidance.detail}</div>
+                          {gate.scopeGuidance.commands.length > 0 && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              {gate.scopeGuidance.commands.map((cmd) => (
+                                <Typography.Text
+                                  key={cmd}
+                                  code
+                                  className="mono"
+                                  style={{ fontSize: 11, wordBreak: 'break-all' }}
+                                >
+                                  {cmd}
+                                </Typography.Text>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      }
+                    />
+                  )}
+                  {gate.options.map((opt) => {
+                    const isSel = selectedOption === opt.id
+                    const isSuggested = gate.suggestedOptionId === opt.id
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`keel-decision-option${isSel ? ' selected' : ''}`}
+                        aria-pressed={isSel}
+                        onClick={() => {
+                          setSelectedOption(opt.id)
+                          if (
+                            gate.kind === 'managed_override' ||
+                            (gate.kind === 'managed_pr_decision' && opt.id !== 'approve')
+                          ) {
+                            focusNoteInput()
+                          }
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                          <Radio
+                            checked={isSel}
+                            tabIndex={-1}
+                            style={{ pointerEvents: 'none', marginInlineEnd: 2 }}
+                          />
+                          <span style={{ fontWeight: 600, fontSize: 12 }}>
+                            {opt.label ?? opt.text ?? opt.id}
+                          </span>
+                          {isSuggested && (
+                            <Tag
+                              color="green"
+                              className="keel-compact-tag"
+                              style={{ marginLeft: 4 }}
+                            >
+                              推荐
+                            </Tag>
+                          )}
+                        </div>
+                        {opt.consequence && (
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: 'var(--keel-ink-3)',
+                              paddingLeft: 22,
+                            }}
+                          >
+                            {opt.consequence}
+                          </div>
+                        )}
+                      </button>
+                    )
+                  })}
                 </div>
               )}
-              {remainingNeedsCount > 0 && (
-                <Checkbox
-                  checked={autoAdvance}
-                  onChange={(e) => setAutoAdvance(e.target.checked)}
-                  style={{ fontSize: 12, color: 'var(--keel-ink-2)' }}
-                >
-                  拍板后自动跳至下一待处理项（剩余 {remainingNeedsCount} 项）
-                </Checkbox>
-              )}
-            </div>
-          )}
 
-          <SmoothCollapse open={actionMsg?.area === 'gate'}>
+            {isActionableGate && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'flex-end' }}>
+                  <Input.TextArea
+                    ref={noteInputRef}
+                    autoSize={{ minRows: 1, maxRows: 3 }}
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !submitDisabled) {
+                        e.preventDefault()
+                        if (!isDestructiveGate) void handleSubmitGate()
+                      }
+                    }}
+                    disabled={busy}
+                    placeholder={
+                      gate.kind === 'managed_pr_decision' && selectedOption === 'rework'
+                        ? `输入修改意见（必填，${submitShortcut} 发送）…`
+                        : reasonRequired
+                          ? `填写理由（必填，${submitShortcut} 发送）…`
+                          : `填写补充说明（可选，${submitShortcut} 发送）…`
+                    }
+                  />
+                  {isDestructiveGate ? (
+                    <Popconfirm
+                      title={`确认否决并关闭 PR「${model.title}」？`}
+                      description="否决后将关闭对应 PR 并彻底取消任务，无法恢复。"
+                      okText="确认否决"
+                      cancelText="取消"
+                      okButtonProps={{ danger: true, loading: pendingAction === 'submit' }}
+                      placement="topRight"
+                      onConfirm={() => handleSubmitGate()}
+                    >
+                      {sendButton}
+                    </Popconfirm>
+                  ) : (
+                    sendButton
+                  )}
+                </div>
+                {missingRequiredReason && (
+                  <div style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                    当前操作必须填写理由后才可发送。
+                  </div>
+                )}
+                {remainingNeedsCount > 0 && (
+                  <Checkbox
+                    checked={autoAdvance}
+                    onChange={(e) => setAutoAdvance(e.target.checked)}
+                    style={{ fontSize: 11.5, color: 'var(--keel-ink-2)' }}
+                  >
+                    拍板后自动跳至下一待处理项（剩余 {remainingNeedsCount} 项）
+                  </Checkbox>
+                )}
+              </div>
+            )}
+
             {actionMsg?.area === 'gate' ? (
               <Alert
                 type={actionMsg.kind}
@@ -1093,11 +1302,10 @@ export function RightInspector({
                 showIcon
                 closable={actionMsg.kind === 'error'}
                 onClose={() => setActionMsg(null)}
-                style={{ fontSize: 12 }}
               />
             ) : null}
-          </SmoothCollapse>
-        </div>
+          </div>
+        </Card>
       )}
 
       <Collapse
@@ -1106,10 +1314,10 @@ export function RightInspector({
         items={[
           {
             key: 'logs',
-            label: <span style={{ fontWeight: 600, fontSize: 13 }}>完整日志与 CLI 命令</span>,
+            label: <span style={{ fontWeight: 600, fontSize: 12 }}>排查日志与命令行</span>,
             children: (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <Space size={6} wrap>
                   <Button
                     size="small"
                     icon={
@@ -1122,10 +1330,10 @@ export function RightInspector({
                     onClick={() => void copy('cli-status', inspector.cliStatusCmd)}
                   >
                     {copiedKey === 'cli-status'
-                      ? '已复制 status'
+                      ? '已复制状态命令'
                       : failedKey === 'cli-status'
                         ? '复制失败'
-                        : '复制 status 命令'}
+                        : '复制状态命令'}
                   </Button>
                   {inspector.cliTimelineCmd && (
                     <Button
@@ -1140,19 +1348,20 @@ export function RightInspector({
                       onClick={() => void copy('cli-timeline', inspector.cliTimelineCmd ?? '')}
                     >
                       {copiedKey === 'cli-timeline'
-                        ? '已复制 timeline'
+                        ? '已复制日志命令'
                         : failedKey === 'cli-timeline'
                           ? '复制失败'
-                          : '复制 timeline 命令'}
+                          : '复制日志命令'}
                     </Button>
                   )}
-                </div>
+                </Space>
                 <div
                   className="mono"
                   style={{
                     fontSize: 11,
                     color: 'var(--keel-ink-2)',
-                    background: 'var(--keel-surface-subtle)',
+                    background: 'var(--keel-surface)',
+                    border: '1px solid var(--keel-border-soft)',
                     padding: '6px 8px',
                     borderRadius: 6,
                     wordBreak: 'break-all',
@@ -1161,20 +1370,7 @@ export function RightInspector({
                   <div>{inspector.cliStatusCmd}</div>
                   {inspector.cliTimelineCmd && <div>{inspector.cliTimelineCmd}</div>}
                 </div>
-                <pre
-                  className="mono"
-                  style={{
-                    margin: 0,
-                    padding: 10,
-                    borderRadius: 8,
-                    background: 'var(--keel-surface-subtle)',
-                    fontSize: 11,
-                    maxHeight: 280,
-                    overflow: 'auto',
-                    whiteSpace: 'pre-wrap',
-                    wordBreak: 'break-all',
-                  }}
-                >
+                <pre className="keel-tech-raw" style={{ maxHeight: 240 }}>
                   {JSON.stringify(inspector.logsPayload, null, 2)}
                 </pre>
               </div>

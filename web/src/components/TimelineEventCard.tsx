@@ -9,10 +9,9 @@ import {
   ToolOutlined,
   UserOutlined,
 } from '@ant-design/icons'
-import { Collapse } from 'antd'
+import { Collapse, Descriptions, Space, Tag } from 'antd'
 import type { TimelineEntry } from '../utils/detailViewModel.js'
 import { fmtClock } from '../utils/format.js'
-import { Disclosure } from './Disclosure.js'
 
 export function ActorIcon({ kind }: { readonly kind: TimelineEntry['actorKind'] }) {
   switch (kind) {
@@ -41,19 +40,25 @@ function preview(text: string, max = 110): string {
 function CheckRow({ check }: { readonly check: NonNullable<TimelineEntry['checks']>[number] }) {
   return (
     <div className={`keel-check-row${check.passed ? '' : ' failed'}`}>
-      <span className="keel-check-icon">
-        {check.passed ? (
-          <CheckCircleFilled style={{ color: 'var(--keel-emerald)', fontSize: 13 }} />
-        ) : (
-          <CloseCircleFilled style={{ color: 'var(--keel-red)', fontSize: 13 }} />
-        )}
-      </span>
+      {check.passed ? (
+        <CheckCircleFilled
+          style={{ color: 'var(--keel-emerald)', fontSize: 12, marginTop: 2, flexShrink: 0 }}
+        />
+      ) : (
+        <CloseCircleFilled
+          style={{ color: 'var(--keel-red)', fontSize: 12, marginTop: 2, flexShrink: 0 }}
+        />
+      )}
       <div style={{ minWidth: 0 }}>
-        <div className="keel-check-command" title={check.command}>
+        <div
+          className="mono"
+          style={{ fontSize: 11, fontWeight: 500, wordBreak: 'break-all' }}
+          title={check.command}
+        >
           {check.command}
         </div>
         {check.detail ? (
-          <div className="keel-check-detail" title={check.detail}>
+          <div style={{ fontSize: 10.5, color: 'var(--keel-ink-3)' }} title={check.detail}>
             {check.detail}
           </div>
         ) : null}
@@ -73,10 +78,6 @@ export function TimelineEventCard({
   showProgress,
   highlighted = false,
 }: TimelineEventCardProps) {
-  const dotTone =
-    entry.actorKind === 'tianwen' || entry.actorKind === 'review' || entry.actorKind === 'human'
-      ? 'emerald'
-      : ''
   const run = entry.run
   const failedChecks = entry.checks?.filter((check) => !check.passed) ?? []
   const passedChecks = entry.checks?.filter((check) => check.passed) ?? []
@@ -84,178 +85,241 @@ export function TimelineEventCard({
   return (
     <div
       id={`timeline-${entry.id}`}
-      className={`keel-feed-row${highlighted ? ' keel-highlight-pulse' : ''}`}
+      className={highlighted ? 'keel-highlight-pulse' : undefined}
+      style={{ display: 'flex', flexDirection: 'column', gap: 4 }}
     >
-      <div className="keel-feed-time">{fmtClock(entry.timeIso)}</div>
-      <div className="keel-feed-rail">
-        <span className={`keel-feed-dot ${dotTone}`} />
-      </div>
-      <div className="keel-feed-content">
-        <div className="keel-feed-actor">
-          <ActorIcon kind={entry.actorKind} />
-          <span className="keel-feed-actor-name">{entry.actorName}</span>
-          <span className="keel-feed-tag">{entry.tagLabel}</span>
-        </div>
-        <div className="keel-feed-bubble">
-          <div className="keel-feed-summary">{entry.summary}</div>
-          {entry.facts && entry.facts.length > 0 ? (
-            <div className="keel-feed-facts">
-              {entry.facts.map((fact) => (
-                <div key={`${fact.label}-${fact.value}`} className="keel-feed-fact">
-                  <span className="keel-feed-fact-label">{fact.label}</span>
-                  <span
-                    className={`keel-feed-fact-value${fact.mono ? ' mono' : ''}${
-                      fact.tone ? ` ${fact.tone}` : ''
-                    }`}
-                    title={fact.title ?? fact.value}
-                  >
-                    {fact.value}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-          {entry.checks && entry.checks.length > 0 ? (
-            <div className="keel-feed-checks">
-              <div className="keel-check-title">
-                <span>本次检查</span>
-                <span className={`keel-check-count${failedChecks.length > 0 ? ' failed' : ''}`}>
-                  {passedChecks.length}/{entry.checks.length} 通过
-                </span>
-              </div>
-              {failedChecks.length > 0 ? (
-                <div className="keel-check-failed-list">
-                  {failedChecks.map((check) => (
-                    <CheckRow check={check} key={`${check.command}-${check.detail ?? ''}`} />
-                  ))}
-                </div>
-              ) : null}
-              {passedChecks.length > 0 ? (
-                <Disclosure
-                  className="keel-check-passed"
-                  summary={`查看 ${passedChecks.length} 项通过检查`}
-                >
-                  {passedChecks.map((check) => (
-                    <CheckRow check={check} key={`${check.command}-${check.detail ?? ''}`} />
-                  ))}
-                </Disclosure>
-              ) : null}
-            </div>
-          ) : null}
-          {entry.findings && entry.findings.length > 0 ? (
-            <div className="keel-feed-findings">
-              {entry.findings.map((finding, index) => (
-                <Disclosure
-                  className="keel-finding"
-                  key={`${finding.length}-${finding.slice(0, 48)}`}
-                  summary={
-                    <span className="keel-finding-summary-wrap">
-                      <span className="keel-finding-index">评审意见 {index + 1}</span>
-                      <span className="keel-finding-preview">{preview(finding)}</span>
-                    </span>
-                  }
-                >
-                  <div className="keel-finding-full">{finding}</div>
-                </Disclosure>
-              ))}
-            </div>
-          ) : null}
-          {entry.files && entry.files.length > 0 ? (
-            <Disclosure
-              className="keel-feed-files"
-              summary={`保留的 ${entry.files.length} 个改动文件`}
-            >
-              <ul>
-                {entry.files.map((file) => (
-                  <li key={file} className="mono">
-                    {file}
-                  </li>
+      <Space size={6} wrap style={{ fontSize: 11.5 }}>
+        <ActorIcon kind={entry.actorKind} />
+        <strong style={{ color: 'var(--keel-ink)' }}>{entry.actorName}</strong>
+        <Tag className="keel-compact-tag">{entry.tagLabel}</Tag>
+        <span className="mono tabular" style={{ fontSize: 10.5, color: 'var(--keel-ink-3)' }}>
+          {fmtClock(entry.timeIso)}
+        </span>
+      </Space>
+
+      <div className="keel-feed-bubble">
+        <div style={{ fontWeight: 500 }}>{entry.summary}</div>
+
+        {entry.facts && entry.facts.length > 0 ? (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 5 }}>
+            {entry.facts.map((fact) => (
+              <Tag
+                key={`${fact.label}-${fact.value}`}
+                color={
+                  fact.tone === 'success'
+                    ? 'success'
+                    : fact.tone === 'danger'
+                      ? 'error'
+                      : fact.tone === 'warning'
+                        ? 'warning'
+                        : 'default'
+                }
+                className={`keel-compact-tag${fact.mono ? ' mono' : ''}`}
+                title={fact.title ?? fact.value}
+              >
+                {fact.label}: {fact.value}
+              </Tag>
+            ))}
+          </div>
+        ) : null}
+
+        {entry.checks && entry.checks.length > 0 ? (
+          <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <Space size={6} style={{ fontSize: 11 }}>
+              <span style={{ color: 'var(--keel-ink-3)', fontWeight: 600 }}>本次检查</span>
+              <Tag
+                color={failedChecks.length > 0 ? 'error' : 'success'}
+                className="keel-compact-tag tabular"
+              >
+                {passedChecks.length}/{entry.checks.length} 通过
+              </Tag>
+            </Space>
+            {failedChecks.length > 0 ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                {failedChecks.map((check) => (
+                  <CheckRow check={check} key={`${check.command}-${check.detail ?? ''}`} />
                 ))}
-              </ul>
-            </Disclosure>
-          ) : null}
-          {run ? (
-            <div className="keel-run-meta">
-              运行 {fmtClock(run.firstIso)} – {fmtClock(run.lastIso)}
-              {run.attempt !== null ? ` · 第 ${run.attempt} 次尝试` : ''}
-              {` · ${run.count} 条进展`}
-            </div>
-          ) : null}
-          {run && showProgress && run.readableMessages.length > 0 ? (
-            <div className="keel-run-messages">
-              {run.readableMessages.map((message) => (
-                <div key={message.id} className="keel-run-message">
-                  <span className="keel-run-message-time">{fmtClock(message.timeIso)}</span>
-                  <span>{message.summary}</span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-          {run && showProgress && run.readableMessages.length === 0 ? (
-            <div className="keel-run-empty">
-              这 {run.count} 条进展都是运行信号，没有可读文字；请看上面的阶段结论。
-            </div>
-          ) : null}
+              </div>
+            ) : null}
+            {passedChecks.length > 0 ? (
+              <Collapse
+                ghost
+                size="small"
+                items={[
+                  {
+                    key: 'passed',
+                    label: (
+                      <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                        查看 {passedChecks.length} 项通过检查
+                      </span>
+                    ),
+                    children: (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                        {passedChecks.map((check) => (
+                          <CheckRow check={check} key={`${check.command}-${check.detail ?? ''}`} />
+                        ))}
+                      </div>
+                    ),
+                  },
+                ]}
+              />
+            ) : null}
+          </div>
+        ) : null}
+
+        {entry.findings && entry.findings.length > 0 ? (
+          <Collapse
+            ghost
+            size="small"
+            style={{ marginTop: 4 }}
+            items={entry.findings.map((finding, index) => ({
+              key: `${index}-${finding.slice(0, 32)}`,
+              label: (
+                <Space size={5} style={{ fontSize: 11.5 }}>
+                  <Tag color="warning" className="keel-compact-tag">
+                    评审意见 {index + 1}
+                  </Tag>
+                  <span style={{ color: 'var(--keel-ink-2)' }}>{preview(finding)}</span>
+                </Space>
+              ),
+              children: <div style={{ fontSize: 11.5, whiteSpace: 'pre-wrap' }}>{finding}</div>,
+            }))}
+          />
+        ) : null}
+
+        {entry.files && entry.files.length > 0 ? (
           <Collapse
             ghost
             size="small"
             style={{ marginTop: 4 }}
             items={[
               {
-                key: 'tech',
-                label: <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>技术详情</span>,
+                key: 'files',
+                label: (
+                  <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                    保留的 {entry.files.length} 个改动文件
+                  </span>
+                ),
                 children: (
-                  <div>
-                    {entry.techFields && entry.techFields.length > 0 ? (
-                      <dl className="keel-tech-grid">
-                        {entry.techFields.map((field) => (
-                          <div className="keel-tech-item" key={`${field.label}-${field.value}`}>
-                            <dt>{field.label}</dt>
-                            <dd
-                              className={field.mono ? 'mono' : undefined}
-                              title={field.title ?? field.value}
-                            >
-                              {field.value}
-                            </dd>
-                          </div>
-                        ))}
-                      </dl>
-                    ) : (
-                      <div className="keel-tech-grid">
-                        <div className="keel-tech-item">
-                          <dt>事件类型</dt>
-                          <dd className="mono">{entry.rawType}</dd>
-                        </div>
-                      </div>
-                    )}
-                    {(entry.techRaw ?? entry.payload) ? (
-                      <Collapse
-                        ghost
-                        size="small"
-                        style={{ marginTop: 4 }}
-                        items={[
-                          {
-                            key: 'raw',
-                            label: (
-                              <span style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
-                                查看原始数据
-                              </span>
-                            ),
-                            children: (
-                              <pre className="keel-tech-raw">
-                                {JSON.stringify(entry.techRaw ?? entry.payload, null, 2)}
-                              </pre>
-                            ),
-                          },
-                        ]}
-                      />
-                    ) : null}
-                  </div>
+                  <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11 }}>
+                    {entry.files.map((file) => (
+                      <li key={file} className="mono">
+                        {file}
+                      </li>
+                    ))}
+                  </ul>
                 ),
               },
             ]}
           />
-        </div>
+        ) : null}
+
+        {run ? (
+          <div
+            style={{ marginTop: 4, fontSize: 11, color: 'var(--keel-ink-3)' }}
+            className="tabular"
+          >
+            运行 {fmtClock(run.firstIso)} – {fmtClock(run.lastIso)}
+            {run.attempt !== null ? ` · 第 ${run.attempt} 次尝试` : ''}
+            {` · ${run.count} 条进展`}
+          </div>
+        ) : null}
+
+        {run && showProgress && run.readableMessages.length > 0 ? (
+          <div
+            style={{
+              marginTop: 5,
+              paddingTop: 5,
+              borderTop: '1px dashed var(--keel-border)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+              fontSize: 11.5,
+            }}
+          >
+            {run.readableMessages.map((message) => (
+              <div key={message.id} style={{ display: 'flex', gap: 6 }}>
+                <span
+                  className="mono tabular"
+                  style={{ color: 'var(--keel-ink-3)', flexShrink: 0 }}
+                >
+                  {fmtClock(message.timeIso)}
+                </span>
+                <span>{message.summary}</span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        {run && showProgress && run.readableMessages.length === 0 ? (
+          <div style={{ marginTop: 4, fontSize: 11, color: 'var(--keel-ink-3)' }}>
+            这 {run.count} 条仅为后台运行心跳，无文字输出，直接看上方阶段结果即可。
+          </div>
+        ) : null}
+
+        <Collapse
+          ghost
+          size="small"
+          style={{ marginTop: 4 }}
+          items={[
+            {
+              key: 'tech',
+              label: <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>技术详情</span>,
+              children: (
+                <div>
+                  <Descriptions
+                    size="small"
+                    column={2}
+                    items={
+                      entry.techFields && entry.techFields.length > 0
+                        ? entry.techFields.map((field) => ({
+                            key: `${field.label}-${field.value}`,
+                            label: field.label,
+                            children: (
+                              <span
+                                className={field.mono ? 'mono' : undefined}
+                                title={field.title ?? field.value}
+                              >
+                                {field.value}
+                              </span>
+                            ),
+                          }))
+                        : [
+                            {
+                              key: 'rawType',
+                              label: '事件类型',
+                              children: <span className="mono">{entry.rawType}</span>,
+                            },
+                          ]
+                    }
+                  />
+                  {(entry.techRaw ?? entry.payload) ? (
+                    <Collapse
+                      ghost
+                      size="small"
+                      style={{ marginTop: 4 }}
+                      items={[
+                        {
+                          key: 'raw',
+                          label: (
+                            <span style={{ fontSize: 11, color: 'var(--keel-ink-3)' }}>
+                              查看原始 JSON
+                            </span>
+                          ),
+                          children: (
+                            <pre className="keel-tech-raw">
+                              {JSON.stringify(entry.techRaw ?? entry.payload, null, 2)}
+                            </pre>
+                          ),
+                        },
+                      ]}
+                    />
+                  ) : null}
+                </div>
+              ),
+            },
+          ]}
+        />
       </div>
     </div>
   )
