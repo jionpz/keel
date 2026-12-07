@@ -1033,6 +1033,7 @@ export function evaluateTicketLiveness(
     }
 
     case 'PAUSED': {
+      const supObj = asObject(asObject(facts.handoff)?.supervision)
       if (
         typeof facts.lastError === 'string' &&
         facts.lastError.startsWith('SCOPE_FOLLOWUP_WORKFLOW:')
@@ -1050,8 +1051,60 @@ export function evaluateTicketLiveness(
           anomaly: null,
         }
       }
+      if (
+        typeof facts.lastError === 'string' &&
+        facts.lastError.startsWith('REPLAN_CHILD_WORKFLOW:')
+      ) {
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'tianwen_supervisor',
+          waiting_reason: '已生成受控重规划拆分子工作流，等待全部子票交付完成后收口',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: null,
+          next_eligible_action: 'reconcile_replan_child_workflow',
+          next_eligible_at: null,
+          anomaly: null,
+        }
+      }
+      if (typeof facts.lastError === 'string' && facts.lastError.startsWith('DEPENDENCY_WAIT:')) {
+        const depWait = asObject(supObj?.dependency_wait)
+        const deadlineAt =
+          typeof depWait?.wait_deadline_at === 'string' ? depWait.wait_deadline_at : null
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'tianwen_supervisor',
+          waiting_reason: '正在等待同仓前置依赖任务交付完成',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: deadlineAt,
+          next_eligible_action: 'reconcile_dependency_wait',
+          next_eligible_at: deadlineAt,
+          anomaly: null,
+        }
+      }
+      if (
+        typeof facts.lastError === 'string' &&
+        facts.lastError.startsWith('ADAPTIVE_RESCUE_COOLDOWN:')
+      ) {
+        const cool = asObject(supObj?.adaptive_cooldown)
+        const retryAt = typeof cool?.next_retry_at === 'string' ? cool.next_retry_at : null
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'tianwen_supervisor',
+          waiting_reason: '自适应救援冷却调度等待中，到期后由 Control 自动唤醒重排',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: retryAt,
+          next_eligible_action: 'cooldown_reschedule_wakeup',
+          next_eligible_at: retryAt,
+          anomaly: null,
+        }
+      }
 
-      const supObj = asObject(asObject(facts.handoff)?.supervision)
       const nonBiz = asObject(supObj?.non_business_exit)
       const nonBizRetryAt = typeof nonBiz?.next_retry_at === 'string' ? nonBiz.next_retry_at : null
       const nonBizRetryMs = parseMs(nonBizRetryAt)

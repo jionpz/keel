@@ -1,0 +1,1185 @@
+/**
+ * 自适应救援预算、有效进展判定与受控重规划纯策略源（#377）。
+ *
+ * 硬约束：
+ *   - 100% 纯模块（零 Node I/O、零时钟、零随机数、零数据库读取）；
+ *   - 绝对上限（成本、token、时长、并发、总尝试次数）只来自所有者 DelegationPolicy 与平台硬配置，
+ *     任何模型提案都不得抬高硬上限或绕过计数；
+ *   - 严格区分真实业务/门禁进展与假进展（新 SHA 但同错误无改善、CI 纯轮询增加、根因震荡均不算进展）。
+ */
+
+import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { matchesProtectedPath } from '../../shared/redline-policy.js'
+import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
+import { pureScopeAllows, scopePathsOverlap } from './escalation-policy.js'
+
+export const ADAPTIVE_COOLDOWN_ERROR_PREFIX = 'ADAPTIVE_RESCUE_COOLDOWN:'
+export const DEPENDENCY_WAIT_ERROR_PREFIX = 'DEPENDENCY_WAIT:'
+export const REPLAN_CHILD_ERROR_PREFIX = 'REPLAN_CHILD_WORKFLOW:'
+export const REPLAN_DELIVERED_ERROR_PREFIX = 'REPLAN_SUPERSEDED_DELIVERED:'
+export const REPLAN_FAILED_ERROR_PREFIX = 'REPLAN_CHILD_FAILED:'
+
+export type AdaptiveFaultClass =
+  | 'stalled_execution'
+  | 'repeated_ci_failure'
+  | 'worktree_anomaly'
+  | 'model_or_harness_fault'
+  | 'scope_or_plan_adjustment'
+  | 'systemic_keel_defect'
+  | 'business_or_redline_stop'
+
+export type AdaptiveRescueAction =
+  | 'reobserve_checks'
+  | 'reverify'
+  | 'rework'
+  | 'adopt_commit'
+  | 'reset_worktree'
+  | 'expand_scope'
+  | 'switch_diagnostic_profile'
+  | 'targeted_investigate'
+  | 'cooldown_reschedule'
+  | 'coordinate_dependency'
+  | 'revise_plan_split'
+  | 'isolate_cancel'
+  | 'terminate_failed'
+  | 'escalate_human'
+
+export type TaskPriorityLevel = 'urgent' | 'high' | 'normal' | 'low'
+
+export interface ProgressEvidenceSnapshot {
+  readonly progress_fingerprint: string
+  readonly stage: string
+  readonly status?: string
+  readonly output_commit: string | null
+  readonly stage_run_count: number
+  readonly check_attempts: number
+  readonly passed_verify_commands?: readonly string[]
+  readonly failed_verify_commands?: readonly string[]
+  readonly open_review_findings_count?: number | null
+  readonly passing_required_checks?: readonly string[]
+  readonly failing_required_checks?: readonly string[]
+  readonly verified_stage_gates?: readonly string[]
+  readonly acceptance_progress_count?: number
+  readonly error_code?: string
+  readonly error_signature?: string
+}
+
+export type EffectiveProgressReason =
+  | 'task_delivered'
+  | 'verified_stage_advance'
+  | 'verify_checks_improved'
+  | 'ci_checks_improved'
+  | 'review_findings_reduced'
+  | 'acceptance_progress_increased'
+  | 'root_cause_eliminated'
+  | 'new_sha_same_error_no_acceptance_gain'
+  | 'more_ci_polls_no_check_improvement'
+  | 'oscillating_root_cause'
+  | 'no_change'
+
+export interface EffectiveProgressEvaluation {
+  readonly effective: boolean
+  readonly reason: EffectiveProgressReason
+  readonly detail: string
+}
+
+export interface AdaptiveRescueHistoryEntry {
+  readonly request_id: string
+  readonly fault_fingerprint: string
+  readonly strategy_fingerprint?: string
+  readonly fault_class?: AdaptiveFaultClass
+  readonly progress_fingerprint: string
+  readonly action: string
+  readonly effective: boolean | null
+  readonly progress_reason?: EffectiveProgressReason
+  readonly selection_rationale?: string
+  readonly expected_effect?: string
+  readonly actual_effect?: string
+  readonly budget_consumed?: {
+    readonly cost_usd?: number | null
+    readonly tokens?: number | null
+    readonly attempts_delta?: number
+    readonly ci_polls_delta?: number
+  }
+  readonly exit_condition?: string
+  readonly cost_usd_delta?: number | null
+  readonly tokens_delta?: number | null
+  readonly ci_polls_delta?: number
+  readonly error_signature?: string
+  readonly tracked_at?: string
+  readonly declared_max_rescue_attempts?: number
+}
+
+export interface IndependentBudgetLedger {
+  readonly attempts: number
+  readonly max_attempts: number
+  readonly tokens: number | null
+  readonly cost_usd: number | null
+  readonly elapsed_ms: number
+  readonly ci_reobserve_count: number
+  readonly head_drift_count: number
+  readonly code_rework_count: number
+  readonly supervisory_rescue_count: number
+  readonly inherited_cost_usd: number
+  readonly inherited_tokens: number
+  readonly inherited_rescues: number
+  readonly repo_concurrent_rescues: number
+}
+
+export interface OwnerHardBudgetCaps {
+  readonly maxCostUsd: number | null
+  readonly maxTokens: number | null
+  readonly maxAttempts: number | null
+  readonly maxDurationMs: number | null
+  readonly maxConcurrentRescuesPerRepo: number
+  readonly absoluteMaxRescuesPerTask: number
+  readonly maxTotalRecoveryActions: number
+  readonly policyAvailable: boolean
+  readonly policyRevokedOrMissingReason?: string
+}
+
+export interface FaultClassAdaptiveBudget {
+  readonly maxRescues: number
+  readonly maxExtraStageAttempts: number
+  readonly preferredOrder: readonly AdaptiveRescueAction[]
+}
+
+export interface AdaptiveRescuePolicyConfig {
+  readonly absoluteMaxRescuesPerTask: number
+  readonly maxSameStrategyNoProgress: number
+  readonly maxConsecutiveNoProgressDistinct: number
+  readonly defaultMaxDurationMs: number
+  readonly defaultMaxConcurrentRescuesPerRepo: number
+  readonly defaultMaxTotalRecoveryActions: number
+  readonly minCooldownMs: number
+  readonly maxCooldownMs: number
+  readonly defaultCooldownMs: number
+  readonly defaultDependencyWaitMs: number
+  readonly maxDependencyWaitMs: number
+  readonly faultClassBudgets: Readonly<Record<AdaptiveFaultClass, FaultClassAdaptiveBudget>>
+}
+
+export const DEFAULT_ADAPTIVE_RESCUE_POLICY: AdaptiveRescuePolicyConfig = {
+  absoluteMaxRescuesPerTask: 6,
+  maxSameStrategyNoProgress: 2,
+  maxConsecutiveNoProgressDistinct: 4,
+  defaultMaxDurationMs: 4 * 60 * 60 * 1000,
+  defaultMaxConcurrentRescuesPerRepo: 4,
+  defaultMaxTotalRecoveryActions: 12,
+  minCooldownMs: 15_000,
+  maxCooldownMs: 30 * 60 * 1000,
+  defaultCooldownMs: 60_000,
+  defaultDependencyWaitMs: 30 * 60 * 1000,
+  maxDependencyWaitMs: 2 * 60 * 60 * 1000,
+  faultClassBudgets: {
+    stalled_execution: {
+      maxRescues: 4,
+      maxExtraStageAttempts: 2,
+      preferredOrder: [
+        'adopt_commit',
+        'targeted_investigate',
+        'rework',
+        'switch_diagnostic_profile',
+        'reset_worktree',
+        'cooldown_reschedule',
+        'revise_plan_split',
+      ],
+    },
+    repeated_ci_failure: {
+      maxRescues: 4,
+      maxExtraStageAttempts: 2,
+      preferredOrder: [
+        'reobserve_checks',
+        'targeted_investigate',
+        'rework',
+        'switch_diagnostic_profile',
+        'reverify',
+        'cooldown_reschedule',
+        'revise_plan_split',
+      ],
+    },
+    worktree_anomaly: {
+      maxRescues: 3,
+      maxExtraStageAttempts: 1,
+      preferredOrder: ['adopt_commit', 'reset_worktree', 'reverify', 'rework', 'revise_plan_split'],
+    },
+    model_or_harness_fault: {
+      maxRescues: 4,
+      maxExtraStageAttempts: 2,
+      preferredOrder: [
+        'switch_diagnostic_profile',
+        'cooldown_reschedule',
+        'targeted_investigate',
+        'rework',
+        'revise_plan_split',
+      ],
+    },
+    scope_or_plan_adjustment: {
+      maxRescues: 5,
+      maxExtraStageAttempts: 2,
+      preferredOrder: [
+        'expand_scope',
+        'coordinate_dependency',
+        'revise_plan_split',
+        'targeted_investigate',
+        'rework',
+      ],
+    },
+    systemic_keel_defect: {
+      maxRescues: 3,
+      maxExtraStageAttempts: 1,
+      preferredOrder: [
+        'cooldown_reschedule',
+        'targeted_investigate',
+        'rework',
+        'switch_diagnostic_profile',
+      ],
+    },
+    business_or_redline_stop: {
+      maxRescues: 0,
+      maxExtraStageAttempts: 0,
+      preferredOrder: ['escalate_human'],
+    },
+  },
+}
+
+export interface VerifiedRecoveryExperienceStat {
+  readonly action: AdaptiveRescueAction
+  readonly fault_key: string
+  readonly verified_success_count: number
+  readonly failure_count: number
+  readonly verified_success_rate: number
+  readonly avg_cost_usd_delta: number | null
+}
+
+export interface RankedStrategyCandidate {
+  readonly action: AdaptiveRescueAction
+  readonly score: number
+  readonly reason: string
+  readonly already_exhausted: boolean
+  readonly historical_success_count: number
+  readonly historical_failure_count: number
+}
+
+export interface AdaptiveBudgetDecision {
+  readonly kind: 'allow' | 'defer_concurrency' | 'exhausted'
+  readonly reason: string
+  readonly effective_cap: number
+  readonly remaining_rescues: number
+  readonly remaining_cost_usd: number | null
+  readonly remaining_tokens: number | null
+  readonly remaining_duration_ms: number | null
+  readonly total_independent_actions: number
+  readonly selection_rationale: string
+  readonly exit_condition: string
+  readonly ranked_candidates: readonly RankedStrategyCandidate[]
+}
+
+export interface ReplanSubTicketInput {
+  readonly key: string
+  readonly title: string
+  readonly description?: string
+  readonly size?: 'XS' | 'S' | 'M'
+  readonly scope_paths: readonly string[]
+  readonly acceptance: readonly string[]
+  readonly depends_on: readonly string[]
+}
+
+export interface ReplanSpecInput {
+  readonly reason: string
+  readonly preserve_acceptance_mode?: 'cover_all_parent_acceptance'
+  readonly sub_tickets: readonly ReplanSubTicketInput[]
+}
+
+export type ReplanValidationErrorCode =
+  | 'INVALID_SUB_TICKETS'
+  | 'DAG_CYCLE'
+  | 'NON_LINEAR_CONVERGENCE'
+  | 'ACCEPTANCE_LOST'
+  | 'SCOPE_OUT_OF_BOUNDS'
+  | 'PROTECTED_PATH_TOUCHED'
+  | 'PARALLEL_SPLIT_WRITE_CONFLICT'
+
+export interface ValidatedControlledReplan {
+  readonly reason: string
+  readonly sub_tickets: readonly (ReplanSubTicketInput & {
+    readonly scope_paths: readonly string[]
+    readonly acceptance: readonly string[]
+    readonly depends_on: readonly string[]
+  })[]
+  readonly union_scope_paths: readonly string[]
+  readonly covered_parent_acceptance: readonly string[]
+}
+
+export function parseReplanChildWorkflowId(lastError: string | null): string | null {
+  if (typeof lastError !== 'string' || !lastError.startsWith(REPLAN_CHILD_ERROR_PREFIX)) {
+    return null
+  }
+  const rest = lastError.slice(REPLAN_CHILD_ERROR_PREFIX.length).split(':', 1)[0]?.trim() ?? ''
+  return rest.length > 0 ? rest : null
+}
+
+export function parseDependencyWaitTaskId(lastError: string | null): string | null {
+  if (typeof lastError !== 'string' || !lastError.startsWith(DEPENDENCY_WAIT_ERROR_PREFIX)) {
+    return null
+  }
+  const rest = lastError.slice(DEPENDENCY_WAIT_ERROR_PREFIX.length).split(':', 1)[0]?.trim() ?? ''
+  return rest.length > 0 ? rest : null
+}
+
+export function isAdaptiveCooldownError(lastError: string | null): boolean {
+  return typeof lastError === 'string' && lastError.startsWith(ADAPTIVE_COOLDOWN_ERROR_PREFIX)
+}
+
+export function isReplanDeliveredError(lastError: string | null): boolean {
+  return typeof lastError === 'string' && lastError.startsWith(REPLAN_DELIVERED_ERROR_PREFIX)
+}
+
+export function isReplanFailedError(lastError: string | null): boolean {
+  return typeof lastError === 'string' && lastError.startsWith(REPLAN_FAILED_ERROR_PREFIX)
+}
+
+/**
+ * 归一化错误签名：剥离随提交/轮询/worktree 变化而漂移的 SHA、UUID、时间戳、本机路径与行号，
+ * 保证同一根因在新 SHA 上复现时得到稳定一致的签名。
+ */
+export function normalizeErrorSignature(lastError: string | null): string {
+  if (lastError === null || lastError.trim() === '') return 'none'
+  return lastError
+    .trim()
+    .toLowerCase()
+    .replace(
+      /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/g,
+      '<uuid>',
+    )
+    .replace(/\b\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2}(?:\.\d+)?z\b/g, '<ts>')
+    .replace(/(?:\/(?:users|home|tmp|var|opt|app|private|workspaces)\/[^\s"')]+)/g, '<path>')
+    .replace(/[a-z]:\\[^\s"'),;]+/g, '<path>')
+    .replace(/\b[0-9a-f]{7,40}\b/g, '<sha>')
+    .replace(/(?::\d+){1,2}\b/g, '')
+    .replace(/\battempt[=:\s]+\d+\b/g, 'attempt=<n>')
+    .replace(/\s+/g, ' ')
+    .slice(0, 200)
+}
+
+export function computeStableFaultFingerprint(input: {
+  readonly anomaly: string
+  readonly errorCode: string
+  readonly errorSignature: string
+  readonly stage: string
+  readonly rootCauseCode?: string
+}): string {
+  return sha256CanonicalJson({
+    anomaly: input.anomaly,
+    error_code: input.errorCode,
+    error_signature: input.errorSignature,
+    stage: input.stage,
+    ...(input.rootCauseCode === undefined ? {} : { root_cause_code: input.rootCauseCode }),
+  }).slice(0, 24)
+}
+
+export function computeStrategyFingerprint(input: {
+  readonly faultFingerprint: string
+  readonly action: AdaptiveRescueAction
+  readonly diagnosticProfile?: string | undefined
+  readonly expandScopePaths?: readonly string[] | undefined
+  readonly dependencyTargetId?: string | undefined
+  readonly replanKeys?: readonly string[] | undefined
+}): string {
+  return sha256CanonicalJson({
+    fault_fingerprint: input.faultFingerprint,
+    action: input.action,
+    ...(input.diagnosticProfile === undefined ? {} : { profile: input.diagnosticProfile }),
+    ...(input.expandScopePaths !== undefined && input.expandScopePaths.length > 0
+      ? { expand_scope_paths: [...input.expandScopePaths].sort() }
+      : {}),
+    ...(input.dependencyTargetId === undefined ? {} : { dep: input.dependencyTargetId }),
+    ...(input.replanKeys !== undefined && input.replanKeys.length > 0
+      ? { replan_keys: [...input.replanKeys].sort() }
+      : {}),
+  }).slice(0, 24)
+}
+
+const STAGE_ORDER: Readonly<Record<string, number>> = {
+  execute: 0,
+  verify: 1,
+  review: 2,
+  land: 3,
+}
+
+function newlyPassedCount(
+  before: readonly string[] | undefined,
+  after: readonly string[] | undefined,
+): number {
+  const prev = new Set(before ?? [])
+  return (after ?? []).filter((item) => !prev.has(item)).length
+}
+
+/**
+ * 严格判定真实有效进展：
+ *   - 阶段向前推进（或当前阶段产出经过 verify/review/land 验证的 gate）、
+ *     verify 命令通过数净增加、required checks 通过数净增加、open review findings 减少、
+ *     验收计数上升、或根因彻底消除（非在旧错误之间来回震荡）才记为有效进展；
+ *   - 仅有 output_commit 变化但报错签名一致且无任何门禁/验收改善，
+ *     或仅 check_attempts 轮询次数增长但 required checks 未变绿，一律判定为无效进展！
+ */
+export function evaluateEffectiveProgress(
+  previous: ProgressEvidenceSnapshot,
+  current: ProgressEvidenceSnapshot,
+  history: readonly AdaptiveRescueHistoryEntry[] = [],
+): EffectiveProgressEvaluation {
+  if (current.status === 'DONE' || current.status === 'MERGED') {
+    return {
+      effective: true,
+      reason: 'task_delivered',
+      detail: `任务已进入 ${current.status} 交付态`,
+    }
+  }
+
+  const prevStageRank = STAGE_ORDER[previous.stage] ?? 0
+  const curStageRank = STAGE_ORDER[current.stage] ?? 0
+  if (curStageRank > prevStageRank) {
+    return {
+      effective: true,
+      reason: 'verified_stage_advance',
+      detail: `任务阶段由 ${previous.stage} 实质推进至 ${current.stage}`,
+    }
+  }
+
+  const prevGates = new Set(previous.verified_stage_gates ?? [])
+  const gainedGate = (current.verified_stage_gates ?? []).some((g) => !prevGates.has(g))
+  if (gainedGate) {
+    return {
+      effective: true,
+      reason: 'verified_stage_advance',
+      detail: `新增通过校验的阶段门禁 [${(current.verified_stage_gates ?? []).join(', ')}]`,
+    }
+  }
+
+  const prevVerifyFail = previous.failed_verify_commands?.length ?? 0
+  const curVerifyFail = current.failed_verify_commands?.length ?? 0
+  const verifyGain = newlyPassedCount(
+    previous.passed_verify_commands,
+    current.passed_verify_commands,
+  )
+  if (verifyGain > 0 || (prevVerifyFail > 0 && curVerifyFail < prevVerifyFail)) {
+    return {
+      effective: true,
+      reason: 'verify_checks_improved',
+      detail: 'verify 门禁命令通过集合实质改善',
+    }
+  }
+
+  const prevCiFail = previous.failing_required_checks?.length ?? 0
+  const curCiFail = current.failing_required_checks?.length ?? 0
+  const ciGain = newlyPassedCount(previous.passing_required_checks, current.passing_required_checks)
+  if (ciGain > 0 || (prevCiFail > 0 && curCiFail < prevCiFail)) {
+    return {
+      effective: true,
+      reason: 'ci_checks_improved',
+      detail: '远端 required checks 通过状态实质改善',
+    }
+  }
+
+  if (
+    previous.open_review_findings_count !== undefined &&
+    previous.open_review_findings_count !== null &&
+    current.open_review_findings_count !== undefined &&
+    current.open_review_findings_count !== null &&
+    current.open_review_findings_count < previous.open_review_findings_count
+  ) {
+    return {
+      effective: true,
+      reason: 'review_findings_reduced',
+      detail: `review 未解决 findings 从 ${previous.open_review_findings_count} 降至 ${current.open_review_findings_count}`,
+    }
+  }
+
+  if ((current.acceptance_progress_count ?? 0) > (previous.acceptance_progress_count ?? 0)) {
+    return {
+      effective: true,
+      reason: 'acceptance_progress_increased',
+      detail: `验收达成项由 ${previous.acceptance_progress_count ?? 0} 增至 ${current.acceptance_progress_count ?? 0}`,
+    }
+  }
+
+  const prevSig = previous.error_signature ?? 'none'
+  const curSig = current.error_signature ?? 'none'
+  if (prevSig !== 'none' && curSig !== prevSig) {
+    if (curSig === 'none') {
+      return {
+        effective: true,
+        reason: 'root_cause_eliminated',
+        detail: `原根因 (${prevSig}) 已消除`,
+      }
+    }
+    const priorSignatures = new Set(
+      history.map((h) => h.error_signature).filter((s): s is string => typeof s === 'string'),
+    )
+    if (priorSignatures.has(curSig)) {
+      return {
+        effective: false,
+        reason: 'oscillating_root_cause',
+        detail: `错误在历史已知根因之间来回震荡 (${prevSig} ↔ ${curSig})，不计为有效进展`,
+      }
+    }
+    if ((current.verified_stage_gates?.length ?? 0) > 0 && curStageRank >= prevStageRank) {
+      return {
+        effective: true,
+        reason: 'root_cause_eliminated',
+        detail: `原根因 (${prevSig}) 已被验证门禁消除`,
+      }
+    }
+  }
+
+  if (current.output_commit !== null && current.output_commit !== previous.output_commit) {
+    return {
+      effective: false,
+      reason: 'new_sha_same_error_no_acceptance_gain',
+      detail: '产生了新提交 SHA 但错误签名未变且无 verify/CI/验收改善，不计为有效进展',
+    }
+  }
+
+  if (current.check_attempts > previous.check_attempts) {
+    return {
+      effective: false,
+      reason: 'more_ci_polls_no_check_improvement',
+      detail: 'CI 观测轮询次数增加但 checks 通过状态无实质改善，不计为有效进展',
+    }
+  }
+
+  return {
+    effective: false,
+    reason: 'no_change',
+    detail: '两次救援之间未观测到有效门禁、阶段或验收进展',
+  }
+}
+
+const EXPENSIVE_ACTIONS = new Set<AdaptiveRescueAction>([
+  'rework',
+  'revise_plan_split',
+  'reset_worktree',
+  'switch_diagnostic_profile',
+])
+
+const LOW_COST_ACTIONS = new Set<AdaptiveRescueAction>([
+  'reobserve_checks',
+  'reverify',
+  'adopt_commit',
+  'cooldown_reschedule',
+  'coordinate_dependency',
+])
+
+export function rankRecoveryStrategies(input: {
+  readonly faultClass: AdaptiveFaultClass
+  readonly faultFingerprint: string
+  readonly history: readonly AdaptiveRescueHistoryEntry[]
+  readonly verifiedExperience: readonly VerifiedRecoveryExperienceStat[]
+  readonly remainingCostRatio: number | null
+  readonly priority: TaskPriorityLevel
+  readonly allowedProfilesCount: number
+  readonly canSplitWorkflow: boolean
+  readonly config?: AdaptiveRescuePolicyConfig
+}): readonly RankedStrategyCandidate[] {
+  const config = input.config ?? DEFAULT_ADAPTIVE_RESCUE_POLICY
+  const preferred = config.faultClassBudgets[input.faultClass]?.preferredOrder ?? ['rework']
+  const candidateActions = new Set<AdaptiveRescueAction>(preferred)
+  for (const act of ['targeted_investigate', 'cooldown_reschedule', 'rework'] as const) {
+    if (input.faultClass !== 'business_or_redline_stop') candidateActions.add(act)
+  }
+
+  const statByAction = new Map<AdaptiveRescueAction, VerifiedRecoveryExperienceStat>()
+  for (const stat of input.verifiedExperience) {
+    statByAction.set(stat.action, stat)
+  }
+
+  const ranked: RankedStrategyCandidate[] = []
+  let orderIndex = 0
+  for (const action of candidateActions) {
+    if (action === 'switch_diagnostic_profile' && input.allowedProfilesCount <= 0) {
+      orderIndex += 1
+      continue
+    }
+    if (action === 'revise_plan_split' && !input.canSplitWorkflow) {
+      orderIndex += 1
+      continue
+    }
+
+    const sameActionEntries = input.history.filter(
+      (h) => h.fault_fingerprint === input.faultFingerprint && h.action === action,
+    )
+    const noProgressCount = sameActionEntries.filter((h) => h.effective !== true).length
+    const alreadyExhausted = noProgressCount >= config.maxSameStrategyNoProgress
+
+    let score = Math.max(10, 100 - orderIndex * 10)
+    const stat = statByAction.get(action)
+    if (stat !== undefined) {
+      score += Math.round(stat.verified_success_rate * 35)
+      score += Math.min(stat.verified_success_count, 5) * 4
+      score -= stat.failure_count * 12
+    }
+    score -= noProgressCount * 45
+
+    if (input.remainingCostRatio !== null && input.remainingCostRatio < 0.35) {
+      if (LOW_COST_ACTIONS.has(action)) score += 20
+      if (EXPENSIVE_ACTIONS.has(action)) score -= 22
+    }
+    if (
+      (input.priority === 'urgent' || input.priority === 'high') &&
+      (action === 'switch_diagnostic_profile' ||
+        action === 'targeted_investigate' ||
+        action === 'revise_plan_split')
+    ) {
+      score += 8
+    }
+
+    const reasonParts: string[] = [`优先级序=${orderIndex + 1}`]
+    if (stat !== undefined) {
+      reasonParts.push(
+        `历史验证=${stat.verified_success_count}/${stat.verified_success_count + stat.failure_count}`,
+      )
+    }
+    if (noProgressCount > 0) {
+      reasonParts.push(`当前指纹已无进展失败=${noProgressCount}`)
+    }
+    ranked.push({
+      action,
+      score,
+      reason: reasonParts.join('，'),
+      already_exhausted: alreadyExhausted,
+      historical_success_count: stat?.verified_success_count ?? 0,
+      historical_failure_count: stat?.failure_count ?? 0,
+    })
+    orderIndex += 1
+  }
+
+  return ranked.sort((a, b) => {
+    if (a.already_exhausted !== b.already_exhausted) {
+      return a.already_exhausted ? 1 : -1
+    }
+    return b.score - a.score
+  })
+}
+
+export function mergeOwnerHardCaps(
+  caps: OwnerHardBudgetCaps,
+  policy: AdaptiveRescuePolicyConfig,
+): OwnerHardBudgetCaps {
+  return {
+    ...caps,
+    maxDurationMs: caps.maxDurationMs ?? policy.defaultMaxDurationMs,
+    maxConcurrentRescuesPerRepo: Math.max(
+      1,
+      Math.min(caps.maxConcurrentRescuesPerRepo, policy.defaultMaxConcurrentRescuesPerRepo),
+    ),
+    absoluteMaxRescuesPerTask: Math.max(
+      1,
+      Math.min(caps.absoluteMaxRescuesPerTask, policy.absoluteMaxRescuesPerTask),
+    ),
+    maxTotalRecoveryActions: Math.max(
+      1,
+      Math.min(caps.maxTotalRecoveryActions, policy.defaultMaxTotalRecoveryActions),
+    ),
+  }
+}
+
+const TERMINAL_OR_ESCALATE_ACTIONS = new Set<AdaptiveRescueAction>([
+  'isolate_cancel',
+  'terminate_failed',
+  'escalate_human',
+])
+
+/**
+ * 按独立计数账本、所有者硬上限、故障类别自适应上限与有效进展历史裁决是否允许继续救援。
+ */
+export function evaluateAdaptiveRescueBudget(input: {
+  readonly faultClass: AdaptiveFaultClass
+  readonly faultFingerprint: string
+  readonly history: readonly AdaptiveRescueHistoryEntry[]
+  readonly ledger: IndependentBudgetLedger
+  readonly ownerHardCaps: OwnerHardBudgetCaps
+  readonly verifiedExperience: readonly VerifiedRecoveryExperienceStat[]
+  readonly priority: TaskPriorityLevel
+  readonly allowedProfilesCount: number
+  readonly canSplitWorkflow: boolean
+  readonly proposedAction?: AdaptiveRescueAction
+  readonly proposedStrategyFingerprint?: string
+  readonly modelRequestedMaxRescues?: number
+  readonly config?: AdaptiveRescuePolicyConfig
+}): AdaptiveBudgetDecision {
+  const config = input.config ?? DEFAULT_ADAPTIVE_RESCUE_POLICY
+  const hardCaps = mergeOwnerHardCaps(input.ownerHardCaps, config)
+  const totalCostUsd =
+    input.ledger.cost_usd === null
+      ? null
+      : Number((input.ledger.cost_usd + input.ledger.inherited_cost_usd).toFixed(6))
+  const totalTokens =
+    input.ledger.tokens === null ? null : input.ledger.tokens + input.ledger.inherited_tokens
+  const remainingCostUsd =
+    hardCaps.maxCostUsd === null || totalCostUsd === null
+      ? null
+      : Number(Math.max(0, hardCaps.maxCostUsd - totalCostUsd).toFixed(6))
+  const remainingTokens =
+    hardCaps.maxTokens === null || totalTokens === null
+      ? null
+      : Math.max(0, hardCaps.maxTokens - totalTokens)
+  const remainingDurationMs =
+    hardCaps.maxDurationMs === null
+      ? null
+      : Math.max(0, hardCaps.maxDurationMs - input.ledger.elapsed_ms)
+  const remainingCostRatio =
+    hardCaps.maxCostUsd !== null && hardCaps.maxCostUsd > 0 && remainingCostUsd !== null
+      ? remainingCostUsd / hardCaps.maxCostUsd
+      : null
+
+  const ranked = rankRecoveryStrategies({
+    faultClass: input.faultClass,
+    faultFingerprint: input.faultFingerprint,
+    history: input.history,
+    verifiedExperience: input.verifiedExperience,
+    remainingCostRatio,
+    priority: input.priority,
+    allowedProfilesCount: input.allowedProfilesCount,
+    canSplitWorkflow: input.canSplitWorkflow,
+    config,
+  })
+
+  const totalIndependentActions =
+    input.ledger.ci_reobserve_count +
+    input.ledger.head_drift_count +
+    input.ledger.code_rework_count +
+    input.ledger.supervisory_rescue_count
+
+  const effectiveRescuesUsed =
+    input.ledger.supervisory_rescue_count + input.ledger.inherited_rescues
+  const classCap =
+    config.faultClassBudgets[input.faultClass]?.maxRescues ?? hardCaps.absoluteMaxRescuesPerTask
+  const boundedClassCap = Math.min(hardCaps.absoluteMaxRescuesPerTask, classCap)
+  // 模型请求上限只能收敛不能抬高所有者与故障类别的硬上限
+  const effectiveCap =
+    input.modelRequestedMaxRescues !== undefined && input.modelRequestedMaxRescues >= 1
+      ? Math.min(boundedClassCap, input.modelRequestedMaxRescues)
+      : boundedClassCap
+  const remainingRescues = Math.max(0, effectiveCap - effectiveRescuesUsed)
+
+  const rejectExhausted = (reason: string, exitCondition: string): AdaptiveBudgetDecision => ({
+    kind: 'exhausted',
+    reason,
+    effective_cap: effectiveCap,
+    remaining_rescues: 0,
+    remaining_cost_usd: remainingCostUsd,
+    remaining_tokens: remainingTokens,
+    remaining_duration_ms: remainingDurationMs,
+    total_independent_actions: totalIndependentActions,
+    selection_rationale: reason,
+    exit_condition: exitCondition,
+    ranked_candidates: ranked,
+  })
+
+  if (!hardCaps.policyAvailable && input.proposedAction !== undefined) {
+    return rejectExhausted(
+      hardCaps.policyRevokedOrMissingReason ?? '缺少有效或未撤销的监督委托策略，拒绝越权续跑',
+      'policy_missing_or_revoked',
+    )
+  }
+
+  // 显式终结或升级人工作为干净退出始终允许在硬成本检查之前结算
+  if (
+    input.proposedAction !== undefined &&
+    TERMINAL_OR_ESCALATE_ACTIONS.has(input.proposedAction)
+  ) {
+    return {
+      kind: 'allow',
+      reason: `允许执行明确退出动作 ${input.proposedAction}`,
+      effective_cap: effectiveCap,
+      remaining_rescues: remainingRescues,
+      remaining_cost_usd: remainingCostUsd,
+      remaining_tokens: remainingTokens,
+      remaining_duration_ms: remainingDurationMs,
+      total_independent_actions: totalIndependentActions,
+      selection_rationale: `采用明确退出或人工升级策略 ${input.proposedAction}`,
+      exit_condition: input.proposedAction,
+      ranked_candidates: ranked,
+    }
+  }
+
+  if (
+    hardCaps.maxCostUsd !== null &&
+    totalCostUsd !== null &&
+    totalCostUsd >= hardCaps.maxCostUsd
+  ) {
+    return rejectExhausted(
+      `累计成本 $${totalCostUsd.toFixed(4)} 已达到或超过所有者上限 $${hardCaps.maxCostUsd.toFixed(4)}`,
+      'owner_cost_cap_exceeded',
+    )
+  }
+  if (hardCaps.maxTokens !== null && totalTokens !== null && totalTokens >= hardCaps.maxTokens) {
+    return rejectExhausted(
+      `累计 token ${totalTokens} 已达到或超过所有者上限 ${hardCaps.maxTokens}`,
+      'owner_token_cap_exceeded',
+    )
+  }
+  if (hardCaps.maxDurationMs !== null && input.ledger.elapsed_ms >= hardCaps.maxDurationMs) {
+    return rejectExhausted(
+      `任务运行时长 ${input.ledger.elapsed_ms}ms 已达到所有者时间上限 ${hardCaps.maxDurationMs}ms`,
+      'owner_duration_cap_exceeded',
+    )
+  }
+  if (
+    input.proposedAction === undefined &&
+    input.ledger.repo_concurrent_rescues >= hardCaps.maxConcurrentRescuesPerRepo
+  ) {
+    return {
+      kind: 'defer_concurrency',
+      reason: `同仓库正在进行的天问监督救援已达并发上限 ${input.ledger.repo_concurrent_rescues}/${hardCaps.maxConcurrentRescuesPerRepo}`,
+      effective_cap: effectiveCap,
+      remaining_rescues: remainingRescues,
+      remaining_cost_usd: remainingCostUsd,
+      remaining_tokens: remainingTokens,
+      remaining_duration_ms: remainingDurationMs,
+      total_independent_actions: totalIndependentActions,
+      selection_rationale: '并发受限顺延下一轮扫描',
+      exit_condition: 'repo_concurrency_cap_deferred',
+      ranked_candidates: ranked,
+    }
+  }
+  if (totalIndependentActions >= hardCaps.maxTotalRecoveryActions) {
+    return rejectExhausted(
+      `各独立恢复计数总和 ${totalIndependentActions} 已触及硬上限 ${hardCaps.maxTotalRecoveryActions}` +
+        `（ci_reobserve=${input.ledger.ci_reobserve_count}, head_drift=${input.ledger.head_drift_count}, code_rework=${input.ledger.code_rework_count}, supervisory=${input.ledger.supervisory_rescue_count}）`,
+      'total_recovery_actions_cap_exceeded',
+    )
+  }
+  if (effectiveRescuesUsed >= effectiveCap) {
+    return rejectExhausted(
+      `故障类别 ${input.faultClass} 救援次数 ${effectiveRescuesUsed}/${effectiveCap} 已耗尽（继承=${input.ledger.inherited_rescues}，所有者硬上限=${hardCaps.absoluteMaxRescuesPerTask}）`,
+      'adaptive_rescue_budget_exhausted',
+    )
+  }
+
+  if (input.proposedStrategyFingerprint !== undefined) {
+    const sameStrategyNoProg = input.history.filter(
+      (h) =>
+        (h.strategy_fingerprint === input.proposedStrategyFingerprint ||
+          (h.strategy_fingerprint === undefined &&
+            h.fault_fingerprint === input.faultFingerprint &&
+            h.action === input.proposedAction)) &&
+        h.effective !== true,
+    ).length
+    if (sameStrategyNoProg >= config.maxSameStrategyNoProgress) {
+      return rejectExhausted(
+        `同一修复策略 ${input.proposedAction ?? ''} 已在当前指纹上连续失败 ${sameStrategyNoProg} 次且无有效进展`,
+        'same_strategy_no_progress_limit',
+      )
+    }
+  }
+
+  let trailingNoProgress = 0
+  for (let i = input.history.length - 1; i >= 0; i--) {
+    const entry = input.history[i]
+    if (entry === undefined || entry.effective === true) break
+    trailingNoProgress += 1
+  }
+  const faultNoProgressEntries = input.history.filter(
+    (h) => h.fault_fingerprint === input.faultFingerprint && h.effective !== true,
+  )
+  const lastFaultEntry = faultNoProgressEntries[faultNoProgressEntries.length - 1]
+  if (input.proposedAction === undefined && lastFaultEntry !== undefined) {
+    let trailingSameStrategy = 0
+    for (let i = faultNoProgressEntries.length - 1; i >= 0; i--) {
+      const e = faultNoProgressEntries[i]
+      if (e === undefined || e.action !== lastFaultEntry.action) break
+      trailingSameStrategy += 1
+    }
+    const declaredCap = lastFaultEntry.declared_max_rescue_attempts
+    if (
+      trailingSameStrategy >= config.maxSameStrategyNoProgress &&
+      declaredCap !== undefined &&
+      faultNoProgressEntries.length >= declaredCap
+    ) {
+      return rejectExhausted(
+        `同一策略 ${lastFaultEntry.action} 已在当前指纹连续无进展失败 ${trailingSameStrategy} 次并触达声明上限 ${declaredCap}`,
+        'same_strategy_declared_cap_exhausted',
+      )
+    }
+  }
+  if (trailingNoProgress >= config.maxConsecutiveNoProgressDistinct) {
+    return rejectExhausted(
+      `已连续尝试 ${trailingNoProgress} 次不同救援方案仍无真实进展（上限 ${config.maxConsecutiveNoProgressDistinct}）`,
+      'consecutive_no_progress_limit',
+    )
+  }
+
+  const availableNonExhausted = ranked.filter((item) => !item.already_exhausted)
+  if (availableNonExhausted.length === 0) {
+    return rejectExhausted(
+      '当前故障指纹下已无可尝试的未耗尽恢复路径',
+      'no_feasible_strategy_remaining',
+    )
+  }
+
+  const topCandidate = availableNonExhausted[0]
+  return {
+    kind: 'allow',
+    reason:
+      topCandidate === undefined
+        ? '在所有者预算内允许继续监督恢复'
+        : `优先推荐 ${topCandidate.action}（${topCandidate.reason}），剩余救援额度 ${remainingRescues}/${effectiveCap}`,
+    effective_cap: effectiveCap,
+    remaining_rescues: remainingRescues,
+    remaining_cost_usd: remainingCostUsd,
+    remaining_tokens: remainingTokens,
+    remaining_duration_ms: remainingDurationMs,
+    total_independent_actions: totalIndependentActions,
+    selection_rationale:
+      topCandidate === undefined
+        ? '预算可用'
+        : `故障类=${input.faultClass}，优先候选=${topCandidate.action}（${topCandidate.reason}）`,
+    exit_condition: `停机条件：累计救援达到 ${effectiveCap}、同策略失败 ${config.maxSameStrategyNoProgress} 次、连续无进展 ${config.maxConsecutiveNoProgressDistinct} 次或触达成本/时间上限`,
+    ranked_candidates: ranked,
+  }
+}
+
+function normalizeAcceptanceText(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, ' ')
+}
+
+function computeReachability(
+  keys: readonly string[],
+  depsByKey: ReadonlyMap<string, readonly string[]>,
+): ReadonlyMap<string, ReadonlySet<string>> | null {
+  const inDegree = new Map<string, number>()
+  const dependents = new Map<string, string[]>()
+  for (const key of keys) {
+    inDegree.set(key, 0)
+    dependents.set(key, [])
+  }
+  for (const key of keys) {
+    for (const dep of depsByKey.get(key) ?? []) {
+      inDegree.set(key, (inDegree.get(key) ?? 0) + 1)
+      dependents.get(dep)?.push(key)
+    }
+  }
+  const queue: string[] = []
+  for (const [key, deg] of inDegree.entries()) {
+    if (deg === 0) queue.push(key)
+  }
+  const topo: string[] = []
+  while (queue.length > 0) {
+    const cur = queue.shift()
+    if (cur === undefined) break
+    topo.push(cur)
+    for (const next of dependents.get(cur) ?? []) {
+      const nextDeg = (inDegree.get(next) ?? 0) - 1
+      inDegree.set(next, nextDeg)
+      if (nextDeg === 0) queue.push(next)
+    }
+  }
+  if (topo.length !== keys.length) return null
+
+  const ancestors = new Map<string, Set<string>>()
+  for (const key of topo) {
+    const set = new Set<string>()
+    for (const dep of depsByKey.get(key) ?? []) {
+      set.add(dep)
+      for (const anc of ancestors.get(dep) ?? []) {
+        set.add(anc)
+      }
+    }
+    ancestors.set(key, set)
+  }
+  return ancestors
+}
+
+/**
+ * 校验受控任务重规划 / 拆分方案（Control Plane 强校验）：
+ *   1. 1..6 个不重名子票、合法相对 scope_paths、落在父 workflow scope_paths 内、不命中保护路径；
+ *   2. 依赖 DAG 无环且满足线性收敛约束（禁止分叉汇合菱形依赖）；
+ *   3. 严格保留全部父任务验收条目（sub_tickets[].acceptance 并集必须逐条覆盖 parentAcceptance）；
+ *   4. 图内可并行执行的子票（互不可达）之间 scope_paths 严格无写入重叠。
+ */
+export function validateControlledReplanSpec(input: {
+  readonly spec: ReplanSpecInput
+  readonly parentAcceptance: readonly string[]
+  readonly parentWorkflowScopePaths: readonly string[]
+  readonly protectedPaths: readonly string[]
+}): Result<ValidatedControlledReplan> {
+  if (input.spec.sub_tickets.length === 0 || input.spec.sub_tickets.length > 6) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `ACCEPTANCE_OR_SPEC_INVALID(${'INVALID_SUB_TICKETS'}): sub_tickets 必须为 1..6 个`,
+      ),
+    )
+  }
+
+  const keys = new Set<string>()
+  const unionScopes = new Set<string>()
+  const normalizedSubs: (ReplanSubTicketInput & {
+    readonly scope_paths: readonly string[]
+    readonly acceptance: readonly string[]
+    readonly depends_on: readonly string[]
+  })[] = []
+
+  for (const sub of input.spec.sub_tickets) {
+    const key = sub.key.trim()
+    if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(key) || keys.has(key)) {
+      return err(
+        makeError('SCHEMA_VIOLATION', `INVALID_SUB_TICKETS: 子票 key 非法或重复 (${sub.key})`),
+      )
+    }
+    keys.add(key)
+
+    if (sub.scope_paths.length === 0) {
+      return err(makeError('SCHEMA_VIOLATION', `INVALID_SUB_TICKETS: 子票 ${key} 缺少 scope_paths`))
+    }
+    const subScopes: string[] = []
+    for (const rawPath of sub.scope_paths) {
+      const cleaned = stripScopePathTrailingSlashes(rawPath.trim())
+      if (!isRelativeScopePath(cleaned) || (cleaned === '*' && rawPath.trim() !== '*')) {
+        return err(
+          makeError('SCHEMA_VIOLATION', `SCOPE_OUT_OF_BOUNDS: 子票 ${key} 含非法路径 ${rawPath}`),
+        )
+      }
+      if (!input.parentWorkflowScopePaths.some((allowed) => pureScopeAllows(allowed, cleaned))) {
+        return err(
+          makeError(
+            'PERMISSION_DENIED',
+            `SCOPE_OUT_OF_BOUNDS: 子票 ${key} 的路径 ${cleaned} 超出父工作流范围 [${input.parentWorkflowScopePaths.join(', ')}]`,
+          ),
+        )
+      }
+      if (input.protectedPaths.some((pat) => matchesProtectedPath(cleaned, pat))) {
+        return err(
+          makeError(
+            'PERMISSION_DENIED',
+            `PROTECTED_PATH_TOUCHED: 子票 ${key} 命中受保护/敏感路径 ${cleaned}`,
+          ),
+        )
+      }
+      if (!subScopes.includes(cleaned)) subScopes.push(cleaned)
+      unionScopes.add(cleaned)
+    }
+
+    const cleanedAcceptance = sub.acceptance.map((a) => a.trim()).filter((a) => a.length > 0)
+    if (cleanedAcceptance.length === 0) {
+      return err(
+        makeError('SCHEMA_VIOLATION', `INVALID_SUB_TICKETS: 子票 ${key} 缺少有效 acceptance 条目`),
+      )
+    }
+    const deps = [...new Set(sub.depends_on.map((d) => d.trim()).filter((d) => d.length > 0))]
+    if (deps.includes(key)) {
+      return err(makeError('SCHEMA_VIOLATION', `DAG_CYCLE: 子票 ${key} 不能依赖自身`))
+    }
+    normalizedSubs.push({
+      ...sub,
+      key,
+      title: sub.title.trim(),
+      scope_paths: subScopes,
+      acceptance: cleanedAcceptance,
+      depends_on: deps,
+    })
+  }
+
+  const depsByKey = new Map<string, readonly string[]>()
+  for (const sub of normalizedSubs) {
+    for (const dep of sub.depends_on) {
+      if (!keys.has(dep)) {
+        return err(
+          makeError(
+            'SCHEMA_VIOLATION',
+            `INVALID_SUB_TICKETS: 子票 ${sub.key} 依赖了不存在的键 ${dep}`,
+          ),
+        )
+      }
+    }
+    depsByKey.set(sub.key, sub.depends_on)
+  }
+
+  const ancestors = computeReachability(
+    normalizedSubs.map((s) => s.key),
+    depsByKey,
+  )
+  if (ancestors === null) {
+    return err(makeError('SCHEMA_VIOLATION', 'DAG_CYCLE: 重规划子票依赖存在环形依赖'))
+  }
+
+  // 与 workflow 线性基线约束保持一致：多依赖节点的所有父分支必须可线性串联，不允许独立分叉汇合
+  for (const sub of normalizedSubs) {
+    if (sub.depends_on.length > 1) {
+      const sorted = sub.depends_on
+      const independentPairs = sorted.some((a, idx) =>
+        sorted.slice(idx + 1).some((b) => !ancestors.get(a)?.has(b) && !ancestors.get(b)?.has(a)),
+      )
+      if (independentPairs) {
+        return err(
+          makeError(
+            'SCHEMA_VIOLATION',
+            `NON_LINEAR_CONVERGENCE: 子票 ${sub.key} 同时依赖互不串联的分支节点，违反线性基线约束`,
+          ),
+        )
+      }
+    }
+  }
+
+  // 图内可并行执行的节点（互不可达）之间禁止写入范围重叠，防止并发冲突与重复修改
+  for (let i = 0; i < normalizedSubs.length; i++) {
+    const left = normalizedSubs[i]
+    if (left === undefined) continue
+    for (let j = i + 1; j < normalizedSubs.length; j++) {
+      const right = normalizedSubs[j]
+      if (right === undefined) continue
+      const ordered =
+        Boolean(ancestors.get(left.key)?.has(right.key)) ||
+        Boolean(ancestors.get(right.key)?.has(left.key))
+      if (ordered) continue
+      const overlaps = left.scope_paths.some((lp) =>
+        right.scope_paths.some((rp) => scopePathsOverlap(lp, rp)),
+      )
+      if (overlaps) {
+        return err(
+          makeError(
+            'CONFLICT',
+            `PARALLEL_SPLIT_WRITE_CONFLICT: 可并行子票 ${left.key} 与 ${right.key} 写入 scope_paths 存在重叠`,
+          ),
+        )
+      }
+    }
+  }
+
+  // 严格校验不丢失任一父任务 acceptance
+  const subAcceptanceTexts = normalizedSubs.flatMap((s) =>
+    s.acceptance.map((item) => normalizeAcceptanceText(item)),
+  )
+  const missingParentItems: string[] = []
+  const coveredParent: string[] = []
+  for (const rawParentItem of input.parentAcceptance) {
+    const trimmed = rawParentItem.trim()
+    if (trimmed === '') continue
+    const norm = normalizeAcceptanceText(trimmed)
+    const isCovered = subAcceptanceTexts.some(
+      (subNorm) => subNorm === norm || subNorm.includes(norm),
+    )
+    if (!isCovered) {
+      missingParentItems.push(trimmed)
+    } else {
+      coveredParent.push(trimmed)
+    }
+  }
+  if (missingParentItems.length > 0) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `ACCEPTANCE_LOST: 重规划遗漏父任务验收条目 [${missingParentItems.join(' | ')}]`,
+      ),
+    )
+  }
+
+  return ok({
+    reason: input.spec.reason.trim(),
+    sub_tickets: normalizedSubs,
+    union_scope_paths: [...unionScopes],
+    covered_parent_acceptance: coveredParent,
+  })
+}

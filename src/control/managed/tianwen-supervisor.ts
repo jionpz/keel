@@ -42,6 +42,34 @@ import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import { type ManagedActionGatewayDeps, reconcileUncertainActions } from './action-gateway.js'
 import { expireExecutingActions, getRepoBinding, type RepoActionBinding } from './action-store.js'
+import {
+  ADAPTIVE_COOLDOWN_ERROR_PREFIX,
+  type AdaptiveBudgetDecision,
+  type AdaptiveFaultClass,
+  type AdaptiveRescueAction,
+  type AdaptiveRescueHistoryEntry,
+  type AdaptiveRescuePolicyConfig,
+  computeStableFaultFingerprint,
+  computeStrategyFingerprint,
+  DEFAULT_ADAPTIVE_RESCUE_POLICY,
+  DEPENDENCY_WAIT_ERROR_PREFIX,
+  evaluateAdaptiveRescueBudget,
+  evaluateEffectiveProgress,
+  type IndependentBudgetLedger,
+  normalizeErrorSignature,
+  type ProgressEvidenceSnapshot,
+  REPLAN_CHILD_ERROR_PREFIX,
+  type TaskPriorityLevel,
+  type VerifiedRecoveryExperienceStat,
+} from './adaptive-rescue-policy.js'
+import {
+  computeRichProgressSnapshotInTx,
+  detectCircularDependencyWaitInTx,
+  loadVerifiedRecoveryExperienceInTx,
+  readIndependentBudgetLedgerInTx,
+  reconcileReplanAndAdaptiveWaits,
+  spawnControlledReplanWorkflowInTx,
+} from './adaptive-rescue-store.js'
 import { readTaskObservedFacts } from './budget-evidence.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import {
@@ -194,6 +222,7 @@ export interface TianwenSupervisorDeps {
   readonly syncBranch?: typeof syncTicketBranchWithBase
   readonly livenessThresholds?: Partial<LivenessThresholds>
   readonly failoverPolicy?: Partial<TianwenFailoverPolicy>
+  readonly adaptiveRescuePolicy?: Partial<AdaptiveRescuePolicyConfig>
   readonly now?: () => string
 }
 
@@ -244,25 +273,18 @@ export interface TianwenSupervisorTickResult {
   readonly failover?: SupervisorFailoverSummary
 }
 
-interface RescueHistoryEntry {
-  readonly request_id: string
-  readonly fault_fingerprint: string
-  readonly progress_fingerprint: string
-  readonly action: string
-  readonly effective: boolean | null
-  readonly tracked_at?: string
-}
+type RescueHistoryEntry = AdaptiveRescueHistoryEntry
 
-interface ActiveRescueSnapshot {
+interface ActiveRescueSnapshot extends ProgressEvidenceSnapshot {
   readonly request_id: string
   readonly fault_fingerprint: string
-  readonly progress_fingerprint: string
-  readonly stage: string
-  readonly output_commit: string | null
-  readonly stage_run_count: number
-  readonly check_attempts: number
+  readonly strategy_fingerprint?: string
+  readonly fault_class?: AdaptiveFaultClass
   readonly action: string
   readonly started_at: string
+  readonly cost_usd_before?: number | null
+  readonly tokens_before?: number | null
+  readonly declared_max_rescue_attempts?: number
 }
 
 interface SystemicWaitMetadata {
@@ -284,19 +306,26 @@ interface SupervisionHandoffState {
   readonly human_reeval?: HumanEscalationReevalState & { readonly sql_epoch_tag?: string }
   readonly non_business_exit?: NonBusinessExitMetadata
   readonly scope_followup?: { readonly child_workflow_id: string }
+  readonly adaptive_cooldown?: {
+    readonly next_retry_at: string
+    readonly strategy_fingerprint: string
+    readonly reason: string
+  }
+  readonly dependency_wait?: {
+    readonly target_task_id: string
+    readonly wait_deadline_at: string
+    readonly reason: string
+  }
+  readonly replan_followup?: {
+    readonly child_workflow_id: string
+    readonly parent_workflow_id: string
+    readonly strategy_fingerprint: string
+    readonly node_keys: readonly string[]
+    readonly outcome?: string
+  }
 }
 
-type SupervisoryOptionAction =
-  | 'reobserve_checks'
-  | 'reverify'
-  | 'rework'
-  | 'adopt_commit'
-  | 'reset_worktree'
-  | 'expand_scope'
-  | 'switch_diagnostic_profile'
-  | 'isolate_cancel'
-  | 'terminate_failed'
-  | 'escalate_human'
+type SupervisoryOptionAction = AdaptiveRescueAction
 
 const SUPERVISORY_OPTIONS: readonly {
   readonly action: SupervisoryOptionAction
@@ -322,6 +351,22 @@ const SUPERVISORY_OPTIONS: readonly {
     text: 'switch_diagnostic_profile: 切换到已授权的诊断模型 profile 并重试当前阶段',
   },
   {
+    action: 'targeted_investigate',
+    text: 'targeted_investigate: 在不消耗额外代码修改预算下执行定向根因调查',
+  },
+  {
+    action: 'cooldown_reschedule',
+    text: 'cooldown_reschedule: 进入受控退避冷却窗口，到期后由 Control 自动唤醒重排',
+  },
+  {
+    action: 'coordinate_dependency',
+    text: 'coordinate_dependency: 显式等待同仓前置依赖任务交付后恢复调度',
+  },
+  {
+    action: 'revise_plan_split',
+    text: 'revise_plan_split: 在严格保留全部验收与写隔离下受控拆分/重规划子工作流',
+  },
+  {
     action: 'isolate_cancel',
     text: 'isolate_cancel: 停止并隔离当前故障任务以免阻塞工作流其他任务',
   },
@@ -331,6 +376,31 @@ const SUPERVISORY_OPTIONS: readonly {
   },
   { action: 'escalate_human', text: 'escalate_human: 升级人工操作者确认与处置' },
 ]
+
+function inferInitialFaultClass(
+  anomaly: LivenessAnomalyKind,
+  errorCode: string,
+): AdaptiveFaultClass {
+  if (
+    anomaly === 'pr_checks_failed' ||
+    anomaly === 'stale_check_target' ||
+    anomaly === 'missing_check_target' ||
+    errorCode.includes('CHECK') ||
+    errorCode.includes('CI')
+  ) {
+    return 'repeated_ci_failure'
+  }
+  if (anomaly === 'worktree_anomaly' || errorCode.includes('WORKTREE')) return 'worktree_anomaly'
+  if (
+    anomaly === 'model_or_harness_fault' ||
+    errorCode.includes('HARNESS') ||
+    errorCode.includes('MODEL')
+  ) {
+    return 'model_or_harness_fault'
+  }
+  if (errorCode.includes('SCOPE') || errorCode.includes('EXPAN')) return 'scope_or_plan_adjustment'
+  return 'stalled_execution'
+}
 
 function sanitizeText(raw: string, maxLen = 1000): string {
   return sanitizeSystemicText(raw, maxLen).replace(/[A-Za-z]:\\[^\s"'`),;]+/g, '<local-path>')
@@ -379,6 +449,9 @@ function readSupervisionState(handoff: unknown): SupervisionHandoffState {
       : undefined
   const nonBusinessExit = readNonBusinessExitState(handoff)
   const rawScopeFollowup = objectRecord(raw.scope_followup)
+  const rawCooldown = objectRecord(raw.adaptive_cooldown)
+  const rawDepWait = objectRecord(raw.dependency_wait)
+  const rawReplanFollowup = objectRecord(raw.replan_followup)
   return {
     ...(objectRecord(raw.active_rescue) !== null
       ? { active_rescue: raw.active_rescue as unknown as ActiveRescueSnapshot }
@@ -409,6 +482,39 @@ function readSupervisionState(handoff: unknown): SupervisionHandoffState {
     ...(rawScopeFollowup !== null && typeof rawScopeFollowup.child_workflow_id === 'string'
       ? { scope_followup: { child_workflow_id: rawScopeFollowup.child_workflow_id } }
       : {}),
+    ...(rawCooldown !== null && typeof rawCooldown.next_retry_at === 'string'
+      ? {
+          adaptive_cooldown: {
+            next_retry_at: rawCooldown.next_retry_at,
+            strategy_fingerprint: String(rawCooldown.strategy_fingerprint ?? ''),
+            reason: String(rawCooldown.reason ?? ''),
+          },
+        }
+      : {}),
+    ...(rawDepWait !== null && typeof rawDepWait.target_task_id === 'string'
+      ? {
+          dependency_wait: {
+            target_task_id: rawDepWait.target_task_id,
+            wait_deadline_at: String(rawDepWait.wait_deadline_at ?? ''),
+            reason: String(rawDepWait.reason ?? ''),
+          },
+        }
+      : {}),
+    ...(rawReplanFollowup !== null && typeof rawReplanFollowup.child_workflow_id === 'string'
+      ? {
+          replan_followup: {
+            child_workflow_id: rawReplanFollowup.child_workflow_id,
+            parent_workflow_id: String(rawReplanFollowup.parent_workflow_id ?? ''),
+            strategy_fingerprint: String(rawReplanFollowup.strategy_fingerprint ?? ''),
+            node_keys: Array.isArray(rawReplanFollowup.node_keys)
+              ? rawReplanFollowup.node_keys.filter((v): v is string => typeof v === 'string')
+              : [],
+            ...(typeof rawReplanFollowup.outcome === 'string'
+              ? { outcome: rawReplanFollowup.outcome }
+              : {}),
+          },
+        }
+      : {}),
   }
 }
 
@@ -432,6 +538,11 @@ function mergeSupervisionHandoffJson(
     readonly clearNonBusinessExit?: boolean
     readonly scopeFollowup?: Record<string, unknown>
     readonly clearScopeFollowup?: boolean
+    readonly adaptiveCooldown?: Record<string, unknown>
+    readonly clearAdaptiveCooldown?: boolean
+    readonly dependencyWait?: Record<string, unknown>
+    readonly clearDependencyWait?: boolean
+    readonly replanFollowup?: Record<string, unknown>
     readonly clearDowngrades?: boolean
     readonly elevatedReviewSnapshot?: Record<string, unknown>
   },
@@ -461,6 +572,8 @@ function mergeSupervisionHandoffJson(
   if (patch.clearHumanReeval === true) delete sup.human_reeval
   if (patch.clearNonBusinessExit === true) delete sup.non_business_exit
   if (patch.clearScopeFollowup === true) delete sup.scope_followup
+  if (patch.clearAdaptiveCooldown === true) delete sup.adaptive_cooldown
+  if (patch.clearDependencyWait === true) delete sup.dependency_wait
   if (patch.activeRescue !== undefined) sup.active_rescue = patch.activeRescue
   if (patch.rescueHistory !== undefined) sup.rescue_history = patch.rescueHistory
   if (patch.deterministicFingerprints !== undefined) {
@@ -471,79 +584,11 @@ function mergeSupervisionHandoffJson(
   if (patch.humanReeval !== undefined) sup.human_reeval = patch.humanReeval
   if (patch.nonBusinessExit !== undefined) sup.non_business_exit = patch.nonBusinessExit
   if (patch.scopeFollowup !== undefined) sup.scope_followup = patch.scopeFollowup
+  if (patch.adaptiveCooldown !== undefined) sup.adaptive_cooldown = patch.adaptiveCooldown
+  if (patch.dependencyWait !== undefined) sup.dependency_wait = patch.dependencyWait
+  if (patch.replanFollowup !== undefined) sup.replan_followup = patch.replanFollowup
   base.supervision = sup
   return JSON.stringify(base)
-}
-
-async function computeProgressSnapshot(
-  c: PoolClient,
-  task: ManagedTicketTask,
-): Promise<{
-  readonly progress_fingerprint: string
-  readonly stage: string
-  readonly output_commit: string | null
-  readonly stage_run_count: number
-  readonly check_attempts: number
-}> {
-  const stageRow = (
-    await c.query<{
-      run_count: number
-      latest_output_commit: string | null
-    }>(
-      `SELECT count(*)::int AS run_count,
-              (SELECT output_commit FROM managed_ticket_stage
-               WHERE task_id=$1 AND output_commit IS NOT NULL
-               ORDER BY started_at DESC, attempt DESC LIMIT 1) AS latest_output_commit
-       FROM managed_ticket_stage WHERE task_id=$1`,
-      [task.id],
-    )
-  ).rows[0]
-  const checkRow = (
-    await c.query<{ attempts: number | null }>(
-      `SELECT attempts FROM managed_check_target WHERE task_id=$1 ORDER BY updated_at DESC LIMIT 1`,
-      [task.id],
-    )
-  ).rows[0]
-  const stageRunCount = stageRow?.run_count ?? 0
-  const outputCommit = stageRow?.latest_output_commit ?? null
-  const checkAttempts = checkRow?.attempts ?? 0
-  const fingerprint = sha256CanonicalJson({
-    stage: task.current_stage,
-    output_commit: outputCommit,
-    stage_run_count: stageRunCount,
-    check_attempts: checkAttempts,
-  })
-  return {
-    progress_fingerprint: fingerprint,
-    stage: task.current_stage,
-    output_commit: outputCommit,
-    stage_run_count: stageRunCount,
-    check_attempts: checkAttempts,
-  }
-}
-
-function hasProgressAdvanced(
-  previous: ActiveRescueSnapshot,
-  current: {
-    readonly progress_fingerprint: string
-    readonly stage: string
-    readonly output_commit: string | null
-    readonly stage_run_count: number
-    readonly check_attempts: number
-  },
-): boolean {
-  const stageOrder: Record<string, number> = {
-    execute: 0,
-    verify: 1,
-    review: 2,
-    land: 3,
-  }
-  if ((stageOrder[current.stage] ?? 0) > (stageOrder[previous.stage] ?? 0)) return true
-  if (current.output_commit !== null && current.output_commit !== previous.output_commit) {
-    return true
-  }
-  if (current.check_attempts > previous.check_attempts) return true
-  return false
 }
 
 async function hasManualPauseAsLatestPauseEvent(c: PoolClient, taskId: string): Promise<boolean> {
@@ -808,6 +853,14 @@ async function selectAnomalyCandidates(
         AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_EXTERNAL_WAIT:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_ISOLATED:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'SCOPE_FOLLOWUP_WORKFLOW:%')
+        AND NOT (COALESCE(t.last_error, '') LIKE 'REPLAN_CHILD_WORKFLOW:%')
+        AND NOT (COALESCE(t.last_error, '') LIKE 'DEPENDENCY_WAIT:%')
+        AND NOT (
+          t.status = 'PAUSED'
+          AND COALESCE(t.last_error, '') LIKE 'ADAPTIVE_RESCUE_COOLDOWN:%'
+          AND NULLIF(t.handoff->'supervision'->'adaptive_cooldown'->>'next_retry_at', '') IS NOT NULL
+          AND (t.handoff->'supervision'->'adaptive_cooldown'->>'next_retry_at')::timestamptz > p.ref_now
+        )
         AND NOT (
           COALESCE(t.last_error, '') LIKE 'PAUSED:%'
           OR COALESCE(t.last_error, '') LIKE 'PAUSED_BY_USER%'
@@ -2442,11 +2495,18 @@ function buildSanitizedDiagnosisContext(input: {
   readonly assessment: TicketResumeWorktreeAssessment | null
   readonly stages: Awaited<ReturnType<typeof listManagedTicketStages>>
   readonly workflowScopePaths: readonly string[] | null
+  readonly parentAcceptance?: readonly string[] | null
   readonly policies: readonly DelegationPolicyVersion[]
   readonly observedFacts: Awaited<ReturnType<typeof readTaskObservedFacts>>
   readonly memory: unknown
   readonly rescueHistory: readonly RescueHistoryEntry[]
   readonly allowedProfiles: readonly string[]
+  readonly adaptiveGuidance?: {
+    readonly fault_fingerprint: string
+    readonly budget_decision: AdaptiveBudgetDecision
+    readonly ledger: IndependentBudgetLedger
+    readonly verified_recovery_experience: readonly VerifiedRecoveryExperienceStat[]
+  }
   readonly request: DecisionRequest
 }): Context {
   const section = (id: string, content: string, sourceRef: string): ContextSection => ({
@@ -2485,8 +2545,45 @@ function buildSanitizedDiagnosisContext(input: {
         }
       : null,
     workflow_scope_paths: input.workflowScopePaths,
+    ...(input.parentAcceptance === undefined ? {} : { parent_acceptance: input.parentAcceptance }),
     allowed_diagnostic_profiles: input.allowedProfiles,
-    rescue_history: input.rescueHistory.slice(-5),
+    rescue_history: input.rescueHistory.slice(-8).map((entry) => ({
+      request_id: entry.request_id,
+      fault_fingerprint: entry.fault_fingerprint,
+      ...(entry.strategy_fingerprint === undefined
+        ? {}
+        : { strategy_fingerprint: entry.strategy_fingerprint }),
+      ...(entry.fault_class === undefined ? {} : { fault_class: entry.fault_class }),
+      action: entry.action,
+      effective: entry.effective,
+      ...(entry.progress_reason === undefined ? {} : { progress_reason: entry.progress_reason }),
+      ...(entry.budget_consumed === undefined ? {} : { budget_consumed: entry.budget_consumed }),
+      ...(entry.error_signature === undefined ? {} : { error_signature: entry.error_signature }),
+    })),
+    ...(input.adaptiveGuidance === undefined
+      ? {}
+      : {
+          adaptive_rescue_guidance: {
+            fault_fingerprint: input.adaptiveGuidance.fault_fingerprint,
+            remaining_rescues: input.adaptiveGuidance.budget_decision.remaining_rescues,
+            effective_cap: input.adaptiveGuidance.budget_decision.effective_cap,
+            remaining_cost_usd: input.adaptiveGuidance.budget_decision.remaining_cost_usd,
+            remaining_tokens: input.adaptiveGuidance.budget_decision.remaining_tokens,
+            remaining_duration_ms: input.adaptiveGuidance.budget_decision.remaining_duration_ms,
+            independent_counters: {
+              ci_reobserve_count: input.adaptiveGuidance.ledger.ci_reobserve_count,
+              head_drift_count: input.adaptiveGuidance.ledger.head_drift_count,
+              code_rework_count: input.adaptiveGuidance.ledger.code_rework_count,
+              supervisory_rescue_count: input.adaptiveGuidance.ledger.supervisory_rescue_count,
+              inherited_rescues: input.adaptiveGuidance.ledger.inherited_rescues,
+              inherited_cost_usd: input.adaptiveGuidance.ledger.inherited_cost_usd,
+            },
+            selection_rationale: input.adaptiveGuidance.budget_decision.selection_rationale,
+            exit_condition: input.adaptiveGuidance.budget_decision.exit_condition,
+            ranked_candidates: input.adaptiveGuidance.budget_decision.ranked_candidates,
+            verified_recovery_experience: input.adaptiveGuidance.verified_recovery_experience,
+          },
+        }),
     stage_history: input.stages.slice(-8).map((s) => ({
       stage: s.stage,
       attempt: s.attempt,
@@ -3807,6 +3904,24 @@ export async function tickTianwenSupervisor(
     })
   }
 
+  // Step A2: 自适应冷却调度、跨任务依赖等待与受控重规划子工作流对账（#377）
+  const adaptiveWaitOutcome = await reconcileReplanAndAdaptiveWaits(nowFn(), {
+    ...(options.taskId === undefined ? {} : { taskId: options.taskId }),
+    ...(options.repoId === undefined ? {} : { repoId: options.repoId }),
+  })
+  if (adaptiveWaitOutcome !== null) {
+    return ok({
+      kind: adaptiveWaitOutcome.kind,
+      taskId: adaptiveWaitOutcome.taskId,
+      ...(adaptiveWaitOutcome.workflowId === undefined
+        ? {}
+        : { workflowId: adaptiveWaitOutcome.workflowId }),
+      action: adaptiveWaitOutcome.action,
+      status: adaptiveWaitOutcome.status,
+      detail: adaptiveWaitOutcome.detail,
+    })
+  }
+
   // Step B: 扫描非正常推进/非人工暂停/无活跃 DecisionRequest 的异常任务（SQL 下推 + 公平有界可续扫）
   const { candidates, scanStats } = await asRole('keel_control', (c) =>
     selectAnomalyCandidates(c, deps, options),
@@ -3924,19 +4039,83 @@ export async function tickTianwenSupervisor(
         }
       }
 
-      const currentProgress = await computeProgressSnapshot(c, task)
+      const adaptiveCfg: AdaptiveRescuePolicyConfig = {
+        ...DEFAULT_ADAPTIVE_RESCUE_POLICY,
+        ...(deps.adaptiveRescuePolicy ?? {}),
+      }
+      const currentProgress = await computeRichProgressSnapshotInTx(c, task)
+      const stableFaultFingerprint = computeStableFaultFingerprint({
+        anomaly: candidate.anomaly,
+        errorCode:
+          currentProgress.error_code ??
+          normalizedErrorCode(prevFailover?.original_error ?? task.last_error),
+        errorSignature:
+          currentProgress.error_signature ??
+          normalizeErrorSignature(prevFailover?.original_error ?? task.last_error),
+        stage: task.current_stage,
+      })
       const supervision = readSupervisionState(task.handoff)
       let history: RescueHistoryEntry[] = [...(supervision.rescue_history ?? [])]
       let activeRescue = supervision.active_rescue
+      const policies = await listDelegationPoliciesInTx(c, task.repo_id)
+      const initialBudgetState = await readIndependentBudgetLedgerInTx(
+        c,
+        task,
+        policies,
+        history.length,
+        prepTime,
+        adaptiveCfg,
+      )
 
       if (activeRescue !== undefined) {
-        const effective = hasProgressAdvanced(activeRescue, currentProgress)
+        const progressEval = evaluateEffectiveProgress(activeRescue, currentProgress, history)
+        const costDelta =
+          initialBudgetState.ledger.cost_usd !== null &&
+          typeof activeRescue.cost_usd_before === 'number'
+            ? Number(
+                Math.max(
+                  0,
+                  initialBudgetState.ledger.cost_usd - activeRescue.cost_usd_before,
+                ).toFixed(6),
+              )
+            : null
+        const tokensDelta =
+          initialBudgetState.ledger.tokens !== null &&
+          typeof activeRescue.tokens_before === 'number'
+            ? Math.max(0, initialBudgetState.ledger.tokens - activeRescue.tokens_before)
+            : null
+        const ciPollsDelta = Math.max(
+          0,
+          currentProgress.check_attempts - activeRescue.check_attempts,
+        )
         const tracked: RescueHistoryEntry = {
           request_id: activeRescue.request_id,
           fault_fingerprint: activeRescue.fault_fingerprint,
+          ...(activeRescue.strategy_fingerprint === undefined
+            ? {}
+            : { strategy_fingerprint: activeRescue.strategy_fingerprint }),
+          ...(activeRescue.fault_class === undefined
+            ? {}
+            : { fault_class: activeRescue.fault_class }),
           progress_fingerprint: activeRescue.progress_fingerprint,
           action: activeRescue.action,
-          effective,
+          effective: progressEval.effective,
+          progress_reason: progressEval.reason,
+          actual_effect: progressEval.detail,
+          budget_consumed: {
+            cost_usd: costDelta,
+            tokens: tokensDelta,
+            ci_polls_delta: ciPollsDelta,
+          },
+          cost_usd_delta: costDelta,
+          tokens_delta: tokensDelta,
+          ci_polls_delta: ciPollsDelta,
+          ...(currentProgress.error_signature === undefined
+            ? {}
+            : { error_signature: currentProgress.error_signature }),
+          ...(activeRescue.declared_max_rescue_attempts === undefined
+            ? {}
+            : { declared_max_rescue_attempts: activeRescue.declared_max_rescue_attempts }),
           tracked_at: prepTime,
         }
         history = [...history, tracked].slice(-16)
@@ -3944,8 +4123,18 @@ export async function tickTianwenSupervisor(
         await ticketEvent(c, task.id, 'ManagedSupervisorOutcomeTracked', {
           requestId: tracked.request_id,
           faultFingerprint: tracked.fault_fingerprint,
+          ...(tracked.strategy_fingerprint === undefined
+            ? {}
+            : { strategyFingerprint: tracked.strategy_fingerprint }),
+          ...(tracked.fault_class === undefined ? {} : { faultClass: tracked.fault_class }),
+          errorCode: currentProgress.error_code ?? 'UNKNOWN',
           action: tracked.action,
-          effective,
+          effective: progressEval.effective,
+          progressReason: progressEval.reason,
+          detail: progressEval.detail,
+          costUsdDelta: costDelta,
+          tokensDelta,
+          ciPollsDelta,
           currentProgressFingerprint: currentProgress.progress_fingerprint,
         })
         await c.query(
@@ -3972,18 +4161,52 @@ export async function tickTianwenSupervisor(
         [task.id, prepTime],
       )
 
+      const ledger: IndependentBudgetLedger = {
+        ...initialBudgetState.ledger,
+        supervisory_rescue_count: Math.max(
+          history.length,
+          initialBudgetState.ledger.supervisory_rescue_count,
+        ),
+      }
+      const ownerHardCaps = initialBudgetState.ownerHardCaps
+      const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+      const verifiedExperience = await loadVerifiedRecoveryExperienceInTx(
+        c,
+        task.repo_id,
+        stableFaultFingerprint,
+        currentProgress.error_code ?? 'UNKNOWN',
+      )
+      const priority: TaskPriorityLevel = 'normal'
+      const budgetDecision = evaluateAdaptiveRescueBudget({
+        faultClass: inferInitialFaultClass(
+          candidate.anomaly,
+          currentProgress.error_code ?? 'UNKNOWN',
+        ),
+        faultFingerprint: stableFaultFingerprint,
+        history,
+        ledger,
+        ownerHardCaps,
+        verifiedExperience,
+        priority,
+        allowedProfilesCount: allowedProfiles.length,
+        canSplitWorkflow: workflowNode !== null,
+        config: adaptiveCfg,
+      })
+
+      if (budgetDecision.kind === 'defer_concurrency') {
+        return { kind: 'skip' as const }
+      }
+
       const attemptsForFingerprint = history.filter(
-        (entry) => entry.fault_fingerprint === faultFingerprint,
+        (entry) => entry.fault_fingerprint === stableFaultFingerprint,
       ).length
       const totalAttempts = history.length
 
-      // 超出故障指纹或任务级救援上限：高自治非业务技术故障干净终结为 FAILED（绝不制造伪成功或无效等待）
-      if (
-        attemptsForFingerprint >= MAX_SUPERVISOR_RESCUES_PER_FINGERPRINT ||
-        totalAttempts >= MAX_SUPERVISOR_RESCUES_PER_TASK
-      ) {
+      // 超出自适应预算、策略撤销或硬上限：高自治非业务技术故障干净终结为 FAILED（绝不制造伪成功或无效等待）
+      if (budgetDecision.kind === 'exhausted') {
         const repoBindingForBudget = await getRepoBinding(task.repo_id, c)
         const isHighAutonomyNonBusiness =
+          ownerHardCaps.policyAvailable &&
           repoBindingForBudget?.autonomy_preset === 'high_autonomy' &&
           !isManualPauseError(task.last_error) &&
           !(task.last_error?.startsWith('MUST_STOP') === true) &&
@@ -3993,7 +4216,7 @@ export async function tickTianwenSupervisor(
           await blockPendingActionsInTx(
             c,
             task.id,
-            `监督救援预算耗尽（共 ${totalAttempts} 次）`,
+            `自适应监督救援达到停机条件：${budgetDecision.exit_condition}`,
             prepTime,
           ).catch(() => undefined)
           if (task.status === 'RUNNING') {
@@ -4022,7 +4245,7 @@ export async function tickTianwenSupervisor(
           }
           const nextGen = Number(task.control_generation) + 1
           const detail = sanitizeText(
-            `SUPERVISOR_RESCUE_BUDGET_EXHAUSTED: 天问监督已尝试 ${totalAttempts} 次救援（同指纹 ${attemptsForFingerprint} 次）仍未突破技术停滞（${task.last_error ?? candidate.anomaly}），高自治下安全终结为 FAILED（计入自治分母）`,
+            `SUPERVISOR_RESCUE_BUDGET_EXHAUSTED: ${budgetDecision.reason}（原错误=${task.last_error ?? candidate.anomaly}），高自治下安全终结为 FAILED 并保留现场（计入自治分母）`,
             1500,
           )
           const exitMeta: NonBusinessExitMetadata = {
@@ -4055,9 +4278,12 @@ export async function tickTianwenSupervisor(
           )
           await isolateWorkflowNodeOnNonBusinessExitInTx(c, task.id, detail, prepTime)
           await ticketEvent(c, task.id, 'ManagedSupervisorBudgetExhausted', {
-            faultFingerprint,
+            faultFingerprint: stableFaultFingerprint,
             attemptsForFingerprint,
             totalAttempts,
+            exitCondition: budgetDecision.exit_condition,
+            exhaustionReason: budgetDecision.reason,
+            budgetConsumed: ledger,
             status: 'FAILED',
             nonBusinessExit: true,
             attribution: 'no_feasible_path',
@@ -4086,9 +4312,9 @@ export async function tickTianwenSupervisor(
             repo_id: task.repo_id,
             stage: task.current_stage,
             attempt: Math.max(1, task.attempts),
-            decision_key: `${SUPERVISOR_DECISION_KEY}.exhausted.${faultFingerprint.slice(0, 12)}`,
+            decision_key: `${SUPERVISOR_DECISION_KEY}.exhausted.${stableFaultFingerprint.slice(0, 12)}`,
             kind: 'recovery',
-            question: `天问监督已尝试 ${totalAttempts} 次救援（同故障指纹 ${attemptsForFingerprint} 次）仍未突破当前停滞（${sanitizeText(task.last_error ?? candidate.anomaly, 200)}），请人工拍板。`,
+            question: `${budgetDecision.reason}（原异常：${sanitizeText(task.last_error ?? candidate.anomaly, 200)}），请人工拍板。`,
             options: ['确认已手工处理现场并继续执行', '停止并取消当前任务'],
             action_category: SUPERVISOR_ACTION_CATEGORY,
             impact: {
@@ -4105,17 +4331,21 @@ export async function tickTianwenSupervisor(
         if (!exhaustionReq.ok) return { kind: 'error' as const, error: exhaustionReq.error }
         await escalateTaskForHumanInTx(c, task, {
           request: exhaustionReq.value,
-          reason: 'supervisor_rescue_budget_exhausted',
-          operatorSummary: `监督救援次数已达上限（共 ${totalAttempts} 次），请手工检查后决定继续或取消。`,
+          reason: budgetDecision.exit_condition,
+          operatorSummary: budgetDecision.reason,
           now: prepTime,
           eventType: 'ManagedSupervisorBudgetExhausted',
           eventPayload: {
-            faultFingerprint,
+            faultFingerprint: stableFaultFingerprint,
             attemptsForFingerprint,
             totalAttempts,
+            exitCondition: budgetDecision.exit_condition,
+            budgetConsumed: ledger,
           },
           sqlEpochTag: candidate.task.reeval_epoch_tag,
-          attribution: 'no_feasible_path',
+          attribution: ownerHardCaps.policyAvailable
+            ? 'no_feasible_path'
+            : 'missing_or_denied_authority',
         })
         return {
           kind: 'budget_exhausted' as const,
@@ -4206,9 +4436,7 @@ export async function tickTianwenSupervisor(
       if (!pkgParsed.ok) return { kind: 'error' as const, error: pkgParsed.error }
 
       const stages = await listManagedTicketStages(task.id)
-      const policies = await listDelegationPoliciesInTx(c, task.repo_id)
       const observedFacts = await readTaskObservedFacts(c, task.id, task.repo_id)
-      const workflowNode = await workflowNodeForTicketInTx(c, task.id)
       const memory = await retrieveActiveProjectDecisionsInTx(c, {
         project_id: task.repo_id,
         query: [originalError ?? candidate.anomaly, task.current_stage, task.ticket_title].join(
@@ -4238,11 +4466,18 @@ export async function tickTianwenSupervisor(
         assessment: candidate.assessment,
         stages,
         workflowScopePaths: workflowNode?.workflow_scope_paths ?? null,
+        parentAcceptance: workflowNode?.acceptance ?? null,
         policies,
         observedFacts,
         memory: memory.value,
         rescueHistory: history,
         allowedProfiles,
+        adaptiveGuidance: {
+          fault_fingerprint: stableFaultFingerprint,
+          budget_decision: budgetDecision,
+          ledger,
+          verified_recovery_experience: verifiedExperience,
+        },
         request: opened.value,
       })
       if (context.total_tokens > 60000) {
@@ -4254,7 +4489,7 @@ export async function tickTianwenSupervisor(
 
       await ticketEvent(c, task.id, 'ManagedSupervisorStarted', {
         anomaly: candidate.anomaly,
-        faultFingerprint,
+        faultFingerprint: stableFaultFingerprint,
         progressFingerprint: currentProgress.progress_fingerprint,
         requestId: opened.value.id,
         revision: opened.value.revision,
@@ -4268,6 +4503,10 @@ export async function tickTianwenSupervisor(
         request: opened.value,
         controlGeneration: nextGen,
         currentProgress,
+        stableFaultFingerprint,
+        ledger,
+        verifiedExperience,
+        adaptiveCfg,
         context,
         prevFailover,
         originalError,
@@ -4788,7 +5027,7 @@ export async function tickTianwenSupervisor(
         }
       }
 
-      // 若 rework 需要且策略上限允许 +1 次阶段额度，在 savepoint 内临时提供 1 次额度，若接纳被拒立即回滚
+      // 若 rework/targeted 需要且策略上限允许 +1 次阶段额度，在 savepoint 内临时提供 1 次额度，若接纳被拒立即回滚
       let grantedAttemptWithinPolicy = false
       const policies = await listDelegationPoliciesInTx(c, locked.repo_id)
       const supervisorRuleMaxAttempts = policies
@@ -4796,12 +5035,21 @@ export async function tickTianwenSupervisor(
         .flatMap((p) => p.rules)
         .filter((r) => r.actions.includes(SUPERVISOR_ACTION_CATEGORY) && r.mode === 'delegated')
         .reduce<number>((max, r) => Math.max(max, r.budget_limits.max_attempts ?? 0), 0)
+      const classExtraBudget =
+        plan === undefined
+          ? 0
+          : (prepared.adaptiveCfg.faultClassBudgets[plan.fault_class]?.maxExtraStageAttempts ?? 0)
+      const boundedRequestedExtra =
+        plan === undefined
+          ? 0
+          : Math.min(plan.rescue_budget.max_extra_stage_attempts ?? 0, classExtraBudget)
 
       await c.query('SAVEPOINT keel_supervisor_before_accept')
       if (
         plan !== undefined &&
-        plan.recommended_action === 'rework' &&
-        (plan.rescue_budget.max_extra_stage_attempts ?? 0) > 0 &&
+        (plan.recommended_action === 'rework' ||
+          plan.recommended_action === 'targeted_investigate') &&
+        boundedRequestedExtra > 0 &&
         locked.attempts >= locked.max_attempts &&
         supervisorRuleMaxAttempts >= locked.attempts + 1
       ) {
@@ -4969,18 +5217,62 @@ export async function tickTianwenSupervisor(
         }
       }
 
-      // 执行 Control 侧校验后按推荐动作分发到既有受控恢复原语
+      // 执行 Control 侧预算/方案指纹校验后按推荐动作分发到受控恢复原语
       const nextGen = Number(locked.control_generation) + 1
+      const settleSupervision = readSupervisionState(locked.handoff)
+      const settleHistory = settleSupervision.rescue_history ?? []
+      const settleBudgetState = await readIndependentBudgetLedgerInTx(
+        c,
+        locked,
+        policies,
+        settleHistory.length,
+        settleTime,
+        prepared.adaptiveCfg,
+      )
+      const strategyFingerprint = computeStrategyFingerprint({
+        faultFingerprint: prepared.stableFaultFingerprint,
+        action: plan.recommended_action,
+        ...(plan.diagnostic_profile === undefined
+          ? {}
+          : { diagnosticProfile: plan.diagnostic_profile }),
+        ...(plan.expand_scope_paths === undefined
+          ? {}
+          : { expandScopePaths: plan.expand_scope_paths }),
+        ...(plan.dependency_wait === undefined
+          ? {}
+          : { dependencyTargetId: plan.dependency_wait.target_task_id }),
+        ...(plan.replan_spec === undefined
+          ? {}
+          : { replanKeys: plan.replan_spec.sub_tickets.map((s) => s.key) }),
+      })
+      const settleWorkflowNode = await workflowNodeForTicketInTx(c, locked.id)
+      const settleBudget = evaluateAdaptiveRescueBudget({
+        faultClass: plan.fault_class,
+        faultFingerprint: prepared.stableFaultFingerprint,
+        history: settleHistory,
+        ledger: settleBudgetState.ledger,
+        ownerHardCaps: settleBudgetState.ownerHardCaps,
+        verifiedExperience: prepared.verifiedExperience,
+        priority: 'normal',
+        allowedProfilesCount: allowedProfiles.length,
+        canSplitWorkflow: settleWorkflowNode !== null,
+        proposedAction: plan.recommended_action,
+        proposedStrategyFingerprint: strategyFingerprint,
+        modelRequestedMaxRescues: plan.rescue_budget.max_rescue_attempts,
+        config: prepared.adaptiveCfg,
+      })
+
       const activeRescueRecord: ActiveRescueSnapshot = {
+        ...prepared.currentProgress,
         request_id: currentReq.id,
-        fault_fingerprint: faultFingerprint,
-        progress_fingerprint: prepared.currentProgress.progress_fingerprint,
-        stage: prepared.currentProgress.stage,
-        output_commit: prepared.currentProgress.output_commit,
-        stage_run_count: prepared.currentProgress.stage_run_count,
-        check_attempts: prepared.currentProgress.check_attempts,
+        fault_fingerprint: prepared.stableFaultFingerprint,
+        strategy_fingerprint: strategyFingerprint,
+        fault_class: plan.fault_class,
         action: plan.recommended_action,
         started_at: settleTime,
+        cost_usd_before: settleBudgetState.ledger.cost_usd,
+        tokens_before: settleBudgetState.ledger.tokens,
+        declared_max_rescue_attempts: plan.rescue_budget.max_rescue_attempts,
       }
 
       const rejectActionWithAudit = async (reason: string) => {
@@ -5005,6 +5297,10 @@ export async function tickTianwenSupervisor(
           action: plan.recommended_action,
           detail: reason,
         }
+      }
+
+      if (settleBudget.kind === 'exhausted') {
+        return rejectActionWithAudit(`自适应救援预算/重复限制拒绝执行：${settleBudget.reason}`)
       }
 
       const switchOutcome = await (async (): Promise<{
@@ -5444,6 +5740,330 @@ export async function tickTianwenSupervisor(
             }
           }
 
+          case 'targeted_investigate': {
+            const profile = plan.diagnostic_profile?.trim()
+            if (profile !== undefined && profile !== '' && !allowedProfiles.includes(profile)) {
+              return rejectActionWithAudit(
+                `targeted_investigate 指定的诊断 profile '${profile}' 不在已授权白名单内`,
+              )
+            }
+            const focusText = sanitizeText(
+              plan.investigation_focus ?? plan.guidance ?? plan.diagnosis,
+              1500,
+            )
+            const guidance = {
+              mode: 'targeted_investigate',
+              fault_class: plan.fault_class,
+              root_cause_code: plan.root_cause_code,
+              diagnosis: sanitizeText(plan.diagnosis, 1500),
+              guidance: focusText,
+              investigation_focus: focusText,
+              strategy_rationale: sanitizeText(
+                plan.strategy_rationale ?? settleBudget.selection_rationale,
+                500,
+              ),
+              rollback_method: sanitizeText(plan.rollback_method, 500),
+              recorded_at: settleTime,
+            }
+            assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET status='READY', pending_decision_id=NULL, pending_decision_revision=NULL,
+                   control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=NULL,
+                   handoff=$3::jsonb, updated_at=$4
+               WHERE id=$1`,
+              [
+                locked.id,
+                nextGen,
+                mergeSupervisionHandoffJson(locked.handoff, {
+                  clearInfraBackoff: true,
+                  clearFailover: true,
+                  supervisorGuidance: guidance,
+                  ...(profile ? { diagnosticProfileOverride: profile } : {}),
+                  activeRescue: activeRescueRecord,
+                }),
+                settleTime,
+              ],
+            )
+            await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
+            await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+              action: 'targeted_investigate',
+              requestId: currentReq.id,
+              controlGeneration: nextGen,
+              ...(profile ? { diagnosticProfile: profile } : {}),
+            })
+            return {
+              kind: 'rescued' as const,
+              status: 'READY',
+              action: 'targeted_investigate' as const,
+              detail: '已下发定向根因调查指引并恢复 READY 重跑验证',
+              plan,
+            }
+          }
+
+          case 'cooldown_reschedule': {
+            const rawCooldownMs = plan.cooldown_ms ?? prepared.adaptiveCfg.defaultCooldownMs
+            const cooldownMs = Math.min(
+              prepared.adaptiveCfg.maxCooldownMs,
+              Math.max(prepared.adaptiveCfg.minCooldownMs, Math.trunc(rawCooldownMs)),
+            )
+            if (
+              settleBudget.remaining_duration_ms !== null &&
+              cooldownMs > settleBudget.remaining_duration_ms
+            ) {
+              return rejectActionWithAudit(
+                `cooldown_reschedule 冷却时长 ${cooldownMs}ms 超出剩余任务时间预算 ${settleBudget.remaining_duration_ms}ms`,
+              )
+            }
+            const nextRetryAt = new Date(
+              (Date.parse(settleTime) || Date.now()) + cooldownMs,
+            ).toISOString()
+            const cooldownReason = sanitizeText(plan.strategy_rationale ?? plan.diagnosis, 500)
+            const cooldownErr =
+              `${ADAPTIVE_COOLDOWN_ERROR_PREFIX}${nextRetryAt}:${cooldownReason}`.slice(0, 1000)
+            assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+                   control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=$3,
+                   handoff=$4::jsonb, updated_at=$5
+               WHERE id=$1`,
+              [
+                locked.id,
+                nextGen,
+                cooldownErr,
+                mergeSupervisionHandoffJson(locked.handoff, {
+                  clearFailover: true,
+                  adaptiveCooldown: {
+                    next_retry_at: nextRetryAt,
+                    strategy_fingerprint: strategyFingerprint,
+                    reason: cooldownReason,
+                  },
+                  activeRescue: activeRescueRecord,
+                }),
+                settleTime,
+              ],
+            )
+            await syncWorkflowOnTaskResumeInTx(c, locked.id, settleTime).catch(() => undefined)
+            await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+              code: 'ADAPTIVE_RESCUE_COOLDOWN',
+              nextRetryAt,
+              reason: cooldownReason,
+              source: 'tianwen_supervisor',
+            })
+            await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+              action: 'cooldown_reschedule',
+              nextRetryAt,
+              cooldownMs,
+              requestId: currentReq.id,
+              controlGeneration: nextGen,
+            })
+            return {
+              kind: 'rescued' as const,
+              status: 'PAUSED',
+              action: 'cooldown_reschedule' as const,
+              detail: `已安排冷却重排至 ${nextRetryAt}，到期后由 Control 自动恢复 READY`,
+              plan,
+            }
+          }
+
+          case 'coordinate_dependency': {
+            const depWait = plan.dependency_wait
+            if (depWait === undefined) {
+              return rejectActionWithAudit(
+                'coordinate_dependency 缺少 dependency_wait 目标任务配置',
+              )
+            }
+            const targetTask = (
+              await c.query<{ id: string; repo_id: string; status: string }>(
+                'SELECT id, repo_id, status FROM managed_ticket_task WHERE id=$1',
+                [depWait.target_task_id],
+              )
+            ).rows[0]
+            if (targetTask === undefined || targetTask.repo_id !== locked.repo_id) {
+              return rejectActionWithAudit(
+                `coordinate_dependency 目标任务 ${depWait.target_task_id} 不存在或跨仓越界`,
+              )
+            }
+            if (['FAILED', 'CANCELLED'].includes(targetTask.status)) {
+              return rejectActionWithAudit(
+                `coordinate_dependency 目标任务 ${depWait.target_task_id} 已进入终态 ${targetTask.status}`,
+              )
+            }
+            if (['DONE', 'MERGED'].includes(targetTask.status)) {
+              assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
+              await c.query(
+                `UPDATE managed_ticket_task
+                 SET status='READY', pending_decision_id=NULL, pending_decision_revision=NULL,
+                     control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=NULL,
+                     handoff=$3::jsonb, updated_at=$4
+                 WHERE id=$1`,
+                [
+                  locked.id,
+                  nextGen,
+                  mergeSupervisionHandoffJson(locked.handoff, {
+                    clearFailover: true,
+                    activeRescue: activeRescueRecord,
+                  }),
+                  settleTime,
+                ],
+              )
+              await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, settleTime)
+              await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+                action: 'coordinate_dependency',
+                targetTaskId: targetTask.id,
+                immediatelyReady: true,
+                requestId: currentReq.id,
+                controlGeneration: nextGen,
+              })
+              return {
+                kind: 'rescued' as const,
+                status: 'READY',
+                action: 'coordinate_dependency' as const,
+                detail: `前置依赖任务 ${targetTask.id} 已完成交付，立即恢复当前任务 READY`,
+                plan,
+              }
+            }
+            if (await detectCircularDependencyWaitInTx(c, locked.id, targetTask.id)) {
+              return rejectActionWithAudit(
+                `coordinate_dependency 在 ${locked.id} -> ${targetTask.id} 之间检测到循环等待，禁止形成死锁`,
+              )
+            }
+            const waitMs = Math.min(
+              prepared.adaptiveCfg.maxDependencyWaitMs,
+              Math.max(
+                prepared.adaptiveCfg.minCooldownMs,
+                Math.trunc(depWait.max_wait_ms ?? prepared.adaptiveCfg.defaultDependencyWaitMs),
+              ),
+            )
+            const waitDeadlineAt = new Date(
+              (Date.parse(settleTime) || Date.now()) + waitMs,
+            ).toISOString()
+            const depReason = sanitizeText(depWait.reason ?? plan.diagnosis, 500)
+            const depErr = `${DEPENDENCY_WAIT_ERROR_PREFIX}${targetTask.id}:${depReason}`.slice(
+              0,
+              1000,
+            )
+            assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+                   control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=$3,
+                   handoff=$4::jsonb, updated_at=$5
+               WHERE id=$1`,
+              [
+                locked.id,
+                nextGen,
+                depErr,
+                mergeSupervisionHandoffJson(locked.handoff, {
+                  clearFailover: true,
+                  dependencyWait: {
+                    target_task_id: targetTask.id,
+                    wait_deadline_at: waitDeadlineAt,
+                    reason: depReason,
+                  },
+                  activeRescue: activeRescueRecord,
+                }),
+                settleTime,
+              ],
+            )
+            await syncWorkflowOnTaskResumeInTx(c, locked.id, settleTime).catch(() => undefined)
+            await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+              code: 'DEPENDENCY_WAIT',
+              targetTaskId: targetTask.id,
+              waitDeadlineAt,
+              source: 'tianwen_supervisor',
+            })
+            await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+              action: 'coordinate_dependency',
+              targetTaskId: targetTask.id,
+              waitDeadlineAt,
+              requestId: currentReq.id,
+              controlGeneration: nextGen,
+            })
+            return {
+              kind: 'rescued' as const,
+              status: 'PAUSED',
+              action: 'coordinate_dependency' as const,
+              detail: `已协调依赖等待前置任务 ${targetTask.id} 完成（期限 ${waitDeadlineAt}）`,
+              plan,
+            }
+          }
+
+          case 'revise_plan_split': {
+            if (plan.replan_spec === undefined) {
+              return rejectActionWithAudit('revise_plan_split 缺少结构化 replan_spec 拆分计划')
+            }
+            const spawned = await spawnControlledReplanWorkflowInTx(c, {
+              task: locked,
+              spec: plan.replan_spec,
+              faultClass: plan.fault_class,
+              faultFingerprint: prepared.stableFaultFingerprint,
+              strategyFingerprint,
+              ledger: settleBudgetState.ledger,
+              now: settleTime,
+            })
+            if (!spawned.ok) {
+              return rejectActionWithAudit(
+                `revise_plan_split 被 Control 校验拒绝：${spawned.error.detail}`,
+              )
+            }
+            await blockPendingActionsInTx(
+              c,
+              locked.id,
+              `受控重规划子工作流 ${spawned.value.childWorkflowId} 已接管执行`,
+              settleTime,
+            ).catch(() => undefined)
+            assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+            const replanErr = `${REPLAN_CHILD_ERROR_PREFIX}${spawned.value.childWorkflowId}`
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+                   control_generation=$2, lease_token=NULL, lease_until=NULL, last_error=$3,
+                   handoff=$4::jsonb, updated_at=$5
+               WHERE id=$1`,
+              [
+                locked.id,
+                nextGen,
+                replanErr,
+                mergeSupervisionHandoffJson(locked.handoff, {
+                  clearFailover: true,
+                  replanFollowup: {
+                    child_workflow_id: spawned.value.childWorkflowId,
+                    parent_workflow_id: spawned.value.parentWorkflowId,
+                    strategy_fingerprint: strategyFingerprint,
+                    node_keys: spawned.value.nodeKeys,
+                  },
+                  activeRescue: activeRescueRecord,
+                }),
+                settleTime,
+              ],
+            )
+            await syncWorkflowOnTaskResumeInTx(c, locked.id, settleTime).catch(() => undefined)
+            await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+              code: 'REPLAN_CHILD_WORKFLOW',
+              childWorkflowId: spawned.value.childWorkflowId,
+              nodeKeys: spawned.value.nodeKeys,
+              source: 'tianwen_supervisor',
+            })
+            await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
+              action: 'revise_plan_split',
+              childWorkflowId: spawned.value.childWorkflowId,
+              nodeKeys: spawned.value.nodeKeys,
+              alreadyExisted: spawned.value.alreadyExisted,
+              requestId: currentReq.id,
+              controlGeneration: nextGen,
+            })
+            return {
+              kind: 'rescued' as const,
+              status: 'PAUSED',
+              workflowId: spawned.value.childWorkflowId,
+              action: 'revise_plan_split' as const,
+              detail: `已通过 Control 校验并生成受控拆分子工作流 ${spawned.value.childWorkflowId}（子票: ${spawned.value.nodeKeys.join(', ')}）`,
+              plan,
+            }
+          }
+
           case 'isolate_cancel':
           case 'terminate_failed': {
             const targetStatus =
@@ -5498,6 +6118,33 @@ export async function tickTianwenSupervisor(
           }
         }
       })()
+
+      if (
+        switchOutcome.kind === 'rescued' &&
+        !['isolate_cancel', 'terminate_failed'].includes(plan.recommended_action)
+      ) {
+        await ticketEvent(c, locked.id, 'ManagedSupervisorStrategySelected', {
+          requestId: currentReq.id,
+          faultFingerprint: prepared.stableFaultFingerprint,
+          strategyFingerprint,
+          faultClass: plan.fault_class,
+          action: switchOutcome.action,
+          selectionRationale: sanitizeText(
+            plan.strategy_rationale ?? settleBudget.selection_rationale,
+            600,
+          ),
+          triedStrategies: settleHistory.map((h) => ({
+            action: h.action,
+            effective: h.effective,
+            progressReason: h.progress_reason ?? null,
+          })),
+          expectedEffect: sanitizeText(plan.expected_effect, 600),
+          exitCondition: settleBudget.exit_condition,
+          remainingRescues: settleBudget.remaining_rescues,
+          remainingCostUsd: settleBudget.remaining_cost_usd,
+          remainingDurationMs: settleBudget.remaining_duration_ms,
+        })
+      }
 
       if (
         switchOutcome.kind === 'rescued' &&

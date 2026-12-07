@@ -26,7 +26,11 @@ import { reconcileTicketHeadDrift } from './head-drift.js'
 import { buildTicketPackageForNode } from './route-protocol.js'
 import { createManagedTicketTaskFromPackage } from './ticket-context.js'
 import { stageGateDigest } from './ticket-protocol.js'
-import { assertManagedTicketStatusTransition, getManagedTicketTask } from './ticket-store.js'
+import {
+  assertManagedTicketStatusTransition,
+  getManagedTicketTask,
+  ticketEvent,
+} from './ticket-store.js'
 import {
   commitExists,
   createTicketRepository,
@@ -266,8 +270,12 @@ export async function materializeOneNode(
         rawVerification == null ? ok(null) : parseRepoVerification(rawVerification)
       if (!verification.ok) throw verification.error
       const boundRow = (
-        await c.query<{ snapshot: RepoElevatedReviewPolicy | null }>(
-          `SELECT payload->'elevatedReviewSnapshot' AS snapshot
+        await c.query<{
+          snapshot: RepoElevatedReviewPolicy | null
+          inheritance: Record<string, unknown> | null
+        }>(
+          `SELECT payload->'elevatedReviewSnapshot' AS snapshot,
+                  payload->'replanBudgetInheritance' AS inheritance
            FROM managed_workflow_event
            WHERE workflow_id=$1 AND type='ManagedWorkflowBound'
            ORDER BY seq ASC LIMIT 1`,
@@ -291,6 +299,14 @@ export async function materializeOneNode(
         },
       )
       if (!created.ok) throw created.error
+      if (boundRow?.inheritance !== null && boundRow?.inheritance !== undefined) {
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET handoff = COALESCE(handoff, '{}'::jsonb) || jsonb_build_object('replan_budget_inheritance', $2::jsonb)
+           WHERE id=$1`,
+          [created.value, JSON.stringify(boundRow.inheritance)],
+        )
+      }
       await attachNodeTicket(c, node.id, {
         task_id: created.value,
         base_commit: base.value.commit,
@@ -744,13 +760,38 @@ async function archiveNode(
       })
       if (workflow.completion_target === 'merged') {
         assertManagedTicketStatusTransition(ticket.status, 'DONE', 'ArchiveMerged')
+        const supObj =
+          typeof ticket.handoff === 'object' && ticket.handoff !== null
+            ? (ticket.handoff as { supervision?: { active_rescue?: Record<string, unknown> } })
+                .supervision
+            : undefined
+        const activeRescue = supObj?.active_rescue
         const doneTicket = await c.query(
-          `UPDATE managed_ticket_task SET status='DONE',updated_at=now()
+          `UPDATE managed_ticket_task
+           SET status='DONE',
+               handoff=COALESCE(handoff,'{}'::jsonb) #- '{supervision,active_rescue}',
+               updated_at=now()
            WHERE id=$1 AND status='MERGED'`,
           [ticket.id],
         )
         if (doneTicket.rowCount !== 1) {
           return err(makeError('CONFLICT', 'ticket task 已不在 MERGED 状态，拒绝归档'))
+        }
+        if (activeRescue !== undefined) {
+          await ticketEvent(c, ticket.id, 'ManagedSupervisorOutcomeTracked', {
+            ...(typeof activeRescue.request_id === 'string'
+              ? { requestId: activeRescue.request_id }
+              : {}),
+            ...(typeof activeRescue.fault_fingerprint === 'string'
+              ? { faultFingerprint: activeRescue.fault_fingerprint }
+              : {}),
+            ...(typeof activeRescue.fault_class === 'string'
+              ? { faultClass: activeRescue.fault_class }
+              : {}),
+            ...(typeof activeRescue.action === 'string' ? { action: activeRescue.action } : {}),
+            effective: true,
+            progressReason: 'task_delivered',
+          })
         }
       }
       await setNodeStatus(c, node.id, 'ARCHIVED', {

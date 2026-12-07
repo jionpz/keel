@@ -966,6 +966,14 @@ export async function persistLandCompletionInTx(
   }
   if (ticketPackage.completion_target === 'branch_ready') {
     assertManagedTicketStatusTransition(claim.task.status, 'DONE', 'CompleteBranch')
+    const prevHandoff =
+      typeof claim.task.handoff === 'object' && claim.task.handoff !== null
+        ? (claim.task.handoff as {
+            replan_budget_inheritance?: unknown
+            supervision?: { active_rescue?: Record<string, unknown> }
+          })
+        : undefined
+    const activeRescue = prevHandoff?.supervision?.active_rescue
     await c.query(
       `UPDATE managed_ticket_task SET status='DONE',handoff=$2::jsonb,
          lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
@@ -980,9 +988,28 @@ export async function persistLandCompletionInTx(
           baseline_commit: claim.task.baseline_commit,
           diff_digest: changedDiffDigest,
           completion_target: 'branch_ready',
+          ...(prevHandoff?.replan_budget_inheritance === undefined
+            ? {}
+            : { replan_budget_inheritance: prevHandoff.replan_budget_inheritance }),
         }),
       ],
     )
+    if (activeRescue !== undefined) {
+      await ticketEvent(c, claim.task.id, 'ManagedSupervisorOutcomeTracked', {
+        ...(typeof activeRescue.request_id === 'string'
+          ? { requestId: activeRescue.request_id }
+          : {}),
+        ...(typeof activeRescue.fault_fingerprint === 'string'
+          ? { faultFingerprint: activeRescue.fault_fingerprint }
+          : {}),
+        ...(typeof activeRescue.fault_class === 'string'
+          ? { faultClass: activeRescue.fault_class }
+          : {}),
+        ...(typeof activeRescue.action === 'string' ? { action: activeRescue.action } : {}),
+        effective: true,
+        progressReason: 'task_delivered',
+      })
+    }
   } else {
     const decision = lastDecisionFromHandoff(claim.task.handoff)
     const stageRecords = (
