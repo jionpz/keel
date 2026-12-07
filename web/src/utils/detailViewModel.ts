@@ -88,10 +88,71 @@ export interface ScopeDecisionGuidance {
   readonly commands: readonly string[]
 }
 
+export interface RedlineEvidenceModel {
+  readonly tier: 'redline' | 'elevated_review' | 'commit_policy' | 'review_limit'
+  readonly label: string
+  readonly reasons: readonly string[]
+  readonly matchedFiles: readonly string[]
+  readonly fileCount: number | null
+  readonly prNumber: number | null
+  readonly headSha: string | null
+}
+
+export interface PrCheckRunItem {
+  readonly name: string
+  readonly required: boolean
+  readonly status: 'passed' | 'failed' | 'pending'
+  readonly conclusionLabel: string
+  readonly sourceLabel: string
+  readonly detailsUrl: string | null
+  readonly observedAt: string | null
+}
+
+export interface PrGovernanceModel {
+  readonly prNumber: number | null
+  readonly prUrl: string | null
+  readonly headBranch: string | null
+  readonly baseBranch: string | null
+  readonly headSha: string | null
+  readonly mergeMethodLabel: string | null
+  readonly deleteBranchOnMerge: boolean | null
+  readonly checkStatus: 'PENDING' | 'CHECKING' | 'READY' | 'FAILED' | 'NONE'
+  readonly checkSummaryLabel: string
+  readonly failureKindLabel: string | null
+  readonly checks: readonly PrCheckRunItem[]
+  readonly outboxActionLabel: string | null
+  readonly outboxStatus: string | null
+  readonly outboxStatusLabel: string | null
+  readonly outboxAlert: string | null
+  readonly mergeSyncLabel: string | null
+  readonly elevatedReview: {
+    readonly profile: string | null
+    readonly completedPasses: number
+    readonly requiredPasses: number
+  } | null
+  readonly externalRevisions: readonly {
+    readonly round: number
+    readonly reviewer: string
+    readonly outcomeLabel: string
+    readonly summary: string
+  }[]
+  readonly deliverySteps: readonly StepperNode[]
+}
+
+export interface SpecSupplementItem {
+  readonly id: string
+  readonly authorLogin: string
+  readonly sourceLabel: string
+  readonly phaseLabel: string
+  readonly body: string
+  readonly appliedAt: string
+}
+
 export interface ActiveDecisionGate {
   readonly kind: 'managed_decision' | 'managed_pr_decision' | 'managed_override'
   readonly requestId?: string
   readonly revision?: number
+  readonly actionCategory?: string | null
   readonly headSha?: string | null
   readonly prNumber?: number | null
   readonly question?: string
@@ -100,6 +161,7 @@ export interface ActiveDecisionGate {
   readonly tianwenNote?: string | null
   readonly tianwenDetail?: string | null
   readonly scopeGuidance?: ScopeDecisionGuidance | null
+  readonly redlineEvidence?: RedlineEvidenceModel | null
   readonly cliCommands: readonly string[]
 }
 
@@ -141,7 +203,10 @@ export interface InspectorModel {
   readonly latestToolEvent: string | null
   readonly latestEventId: string | null
   readonly workBranch: string | null
+  readonly worktreePath?: string | null
   readonly costSummary: string | null
+  readonly prGovernance?: PrGovernanceModel | null
+  readonly redlineEvidence?: RedlineEvidenceModel | null
   readonly dialogueTitle: string
   readonly dialogueHint: string
   readonly dialogueMessages: readonly DialogueMessage[]
@@ -169,6 +234,7 @@ export interface WorkspaceDetailModel {
   readonly objectiveText: string
   readonly objectiveMarkdown?: string | null
   readonly issueBodyMarkdown?: string | null
+  readonly specSupplements?: readonly SpecSupplementItem[]
   readonly sourceUrl?: string | null
   readonly timeline: readonly TimelineEntry[]
   readonly chatMessages: readonly TeamChatMessage[]
@@ -282,7 +348,8 @@ export function buildTicketViewModel(
       candidateCommit: shortSha(latestStage?.output_commit ?? t.baseline_commit),
       latestToolEvent: null,
       latestEventId: null,
-      workBranch: t.worktree_path || null,
+      workBranch: pr ? `${pr.head_branch} → ${pr.base_branch}` : t.worktree_path || null,
+      worktreePath: t.worktree_path || null,
       costSummary: cost,
       dialogueTitle: openDecision ? '当前需要你的决定' : '工作项与系统对话',
       dialogueHint: openDecision?.question ?? '当前无需人工介入。',
@@ -292,6 +359,7 @@ export function buildTicketViewModel(
             kind: 'managed_decision',
             requestId: openDecision.id,
             revision: openDecision.revision,
+            actionCategory: openDecision.action_category,
             question: openDecision.question,
             options: openDecision.options ?? [],
             cliCommands: [`pnpm keel managed decision-answer ${t.id}`],

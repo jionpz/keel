@@ -12,12 +12,22 @@ import {
   Tag,
   Tooltip,
 } from 'antd'
-import { useState } from 'react'
+import { type KeyboardEvent, useMemo, useState } from 'react'
 import { postAction } from '../api.js'
-import type { ConsoleMeta, WorkflowDetailResponse, WorkflowRecord } from '../types.js'
+import type {
+  ConsoleMeta,
+  WorkflowDetailResponse,
+  WorkflowNodeSummary,
+  WorkflowRecord,
+} from '../types.js'
 import { extractIssueRefNumber, fmtTime, shortId, shortSha } from '../utils/format.js'
 import type { StageReceipt } from '../utils/stageReceipt.js'
-import { antdTagColor, humanStatusLabel, statusToneOf } from '../utils/statusText.js'
+import {
+  antdTagColor,
+  humanStatusLabel,
+  type StatusTone,
+  statusToneOf,
+} from '../utils/statusText.js'
 import { parseWorkflowRequest, workflowDisplayTitle } from '../utils/workflowRequest.js'
 import {
   completionTargetLabel,
@@ -55,6 +65,254 @@ function nodeRef(node: {
     node.ticket_id ??
     shortId(node.node_key ?? '') ??
     '未命名子任务'
+  )
+}
+
+interface DagPositionedNode {
+  readonly key: string
+  readonly node: WorkflowNodeSummary
+  readonly refLabel: string
+  readonly title: string
+  readonly statusLabel: string
+  readonly tone: StatusTone
+  readonly x: number
+  readonly y: number
+}
+
+interface DagEdge {
+  readonly id: string
+  readonly fromX: number
+  readonly fromY: number
+  readonly toX: number
+  readonly toY: number
+  readonly done: boolean
+}
+
+const DAG_NODE_W = 204
+const DAG_NODE_H = 64
+const DAG_COL_GAP = 64
+const DAG_ROW_GAP = 18
+const DAG_PAD_X = 18
+const DAG_PAD_Y = 18
+
+function truncateText(text: string, maxChars: number): string {
+  const chars = Array.from(text.trim())
+  if (chars.length <= maxChars) return text.trim()
+  return `${chars.slice(0, maxChars - 1).join('')}…`
+}
+
+function WorkflowDagGraph({
+  nodes,
+  workflowCompletionTarget,
+  meta,
+  onOpenTicket,
+}: {
+  readonly nodes: readonly WorkflowNodeSummary[]
+  readonly workflowCompletionTarget?: string | null | undefined
+  readonly meta: ConsoleMeta | null
+  readonly onOpenTicket: (ticketTaskId: string) => void
+}) {
+  const layout = useMemo(() => {
+    const byKey = new Map<string, WorkflowNodeSummary>()
+    nodes.forEach((n, idx) => {
+      const k = n.node_key ?? n.ticket_id ?? n.id ?? `node-${idx}`
+      byKey.set(k, n)
+    })
+
+    const depthMemo = new Map<string, number>()
+    const visiting = new Set<string>()
+    const depthOf = (k: string): number => {
+      const cached = depthMemo.get(k)
+      if (cached !== undefined) return cached
+      if (visiting.has(k)) return 0
+      visiting.add(k)
+      const node = byKey.get(k)
+      let maxParent = -1
+      for (const dep of node?.depends_on ?? []) {
+        if (byKey.has(dep)) {
+          maxParent = Math.max(maxParent, depthOf(dep))
+        }
+      }
+      visiting.delete(k)
+      const d = maxParent + 1
+      depthMemo.set(k, d)
+      return d
+    }
+
+    const columns = new Map<number, Array<{ key: string; node: WorkflowNodeSummary }>>()
+    let maxDepth = 0
+    for (const [k, n] of byKey.entries()) {
+      const d = depthOf(k)
+      maxDepth = Math.max(maxDepth, d)
+      const col = columns.get(d)
+      if (col) col.push({ key: k, node: n })
+      else columns.set(d, [{ key: k, node: n }])
+    }
+
+    let maxRows = 1
+    for (const col of columns.values()) {
+      maxRows = Math.max(maxRows, col.length)
+    }
+
+    const totalHeight =
+      DAG_PAD_Y * 2 + maxRows * DAG_NODE_H + Math.max(0, maxRows - 1) * DAG_ROW_GAP
+    const totalWidth =
+      DAG_PAD_X * 2 + (maxDepth + 1) * DAG_NODE_W + Math.max(0, maxDepth) * DAG_COL_GAP
+
+    const positioned = new Map<string, DagPositionedNode>()
+    for (let colIdx = 0; colIdx <= maxDepth; colIdx += 1) {
+      const col = columns.get(colIdx) ?? []
+      const colContentH = col.length * DAG_NODE_H + Math.max(0, col.length - 1) * DAG_ROW_GAP
+      const startY = Math.round((totalHeight - colContentH) / 2)
+      const x = DAG_PAD_X + colIdx * (DAG_NODE_W + DAG_COL_GAP)
+      col.forEach(({ key, node }, rowIdx) => {
+        const st = node.ticket_status ?? node.status ?? 'PENDING'
+        const ct = node.ticket_completion_target ?? workflowCompletionTarget ?? null
+        const tone = statusToneOf(st, {
+          needsHuman: node.decision_status === 'WAITING_HUMAN',
+          decisionStatus: node.decision_status ?? null,
+          completionTarget: ct,
+        })
+        const statusLabel = humanStatusLabel(st, meta, {
+          completionTarget: ct,
+          decisionStatus: node.decision_status ?? null,
+        })
+        const rawTitle = node.ticket_title
+          ? workflowDisplayTitle(node.ticket_title, node.ticket_title)
+          : (node.ticket_id ?? key)
+        positioned.set(key, {
+          key,
+          node,
+          refLabel: nodeRef(node),
+          title: truncateText(rawTitle, 18),
+          statusLabel,
+          tone,
+          x,
+          y: startY + rowIdx * (DAG_NODE_H + DAG_ROW_GAP),
+        })
+      })
+    }
+
+    const edges: DagEdge[] = []
+    for (const target of positioned.values()) {
+      for (const dep of target.node.depends_on ?? []) {
+        const source = positioned.get(dep)
+        if (!source) continue
+        edges.push({
+          id: `${source.key}->${target.key}`,
+          fromX: source.x + DAG_NODE_W,
+          fromY: source.y + DAG_NODE_H / 2,
+          toX: target.x,
+          toY: target.y + DAG_NODE_H / 2,
+          done: source.tone === 'done',
+        })
+      }
+    }
+
+    return {
+      width: totalWidth,
+      height: totalHeight,
+      nodes: [...positioned.values()],
+      edges,
+    }
+  }, [nodes, workflowCompletionTarget, meta])
+
+  return (
+    <div className="keel-dag-scroll" data-testid="workflow-dag-graph">
+      <svg
+        width={layout.width}
+        height={layout.height}
+        viewBox={`0 0 ${layout.width} ${layout.height}`}
+        role="img"
+        aria-label="工作流子任务拓扑依赖图"
+      >
+        <defs>
+          <marker
+            id="keel-dag-arrow"
+            viewBox="0 0 8 8"
+            refX="7"
+            refY="4"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--keel-ink-3)" />
+          </marker>
+          <marker
+            id="keel-dag-arrow-done"
+            viewBox="0 0 8 8"
+            refX="7"
+            refY="4"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--keel-emerald)" />
+          </marker>
+        </defs>
+
+        {layout.edges.map((edge) => {
+          const midX = Math.round((edge.fromX + edge.toX) / 2)
+          const d = `M ${edge.fromX} ${edge.fromY} C ${midX} ${edge.fromY}, ${midX} ${edge.toY}, ${edge.toX} ${edge.toY}`
+          return (
+            <path
+              key={edge.id}
+              d={d}
+              fill="none"
+              stroke={edge.done ? 'var(--keel-emerald)' : 'var(--keel-border)'}
+              strokeWidth={1.75}
+              markerEnd={edge.done ? 'url(#keel-dag-arrow-done)' : 'url(#keel-dag-arrow)'}
+            />
+          )
+        })}
+
+        {layout.nodes.map((item) => {
+          const ticketTaskId = item.node.ticket_task_id
+          const clickable = Boolean(ticketTaskId)
+          const prNum = item.node.pr_number
+          return (
+            <g
+              key={item.key}
+              transform={`translate(${item.x}, ${item.y})`}
+              className={`keel-dag-node tone-${item.tone}${clickable ? ' clickable' : ''}`}
+              {...(clickable
+                ? {
+                    role: 'button',
+                    tabIndex: 0,
+                    onClick: () => {
+                      if (ticketTaskId) onOpenTicket(ticketTaskId)
+                    },
+                    onKeyDown: (e: KeyboardEvent<SVGGElement>) => {
+                      if ((e.key === 'Enter' || e.key === ' ') && ticketTaskId) {
+                        e.preventDefault()
+                        onOpenTicket(ticketTaskId)
+                      }
+                    },
+                  }
+                : {})}
+            >
+              <rect
+                width={DAG_NODE_W}
+                height={DAG_NODE_H}
+                rx={9}
+                ry={9}
+                className="keel-dag-rect"
+              />
+              <circle cx={14} cy={20} r={4} className="keel-dag-dot" />
+              <text x={24} y={24} className="keel-dag-ref">
+                {item.refLabel}
+              </text>
+              <text x={DAG_NODE_W - 10} y={23} textAnchor="end" className="keel-dag-status">
+                {prNum != null ? `PR #${prNum} · ${item.statusLabel}` : item.statusLabel}
+              </text>
+              <text x={14} y={46} className="keel-dag-title">
+                {item.title}
+              </text>
+            </g>
+          )
+        })}
+      </svg>
+    </div>
   )
 }
 
@@ -277,6 +535,17 @@ export function WorkflowView({
               ) : null}
             </Card>
 
+            {nodes.length > 0 && (
+              <Card size="small" title={`拓扑执行图 (${nodes.length} 节点)`}>
+                <WorkflowDagGraph
+                  nodes={nodes}
+                  workflowCompletionTarget={wf.completion_target}
+                  meta={meta}
+                  onOpenTicket={onOpenTicket}
+                />
+              </Card>
+            )}
+
             <Card size="small" title={`拆分子任务 (${nodes.length})`}>
               <Table
                 size="small"
@@ -330,6 +599,41 @@ export function WorkflowView({
                             decisionStatus: r.decision_status ?? null,
                           })}
                         </Tag>
+                      )
+                    },
+                  },
+                  {
+                    title: 'PR / CI',
+                    key: 'pr',
+                    width: 120,
+                    render: (_v, r) => {
+                      if (r.pr_number == null) {
+                        return <span style={{ color: 'var(--keel-ink-3)' }}>—</span>
+                      }
+                      const inner = (
+                        <span className="keel-inline-chip pr tabular">
+                          PR #{r.pr_number}
+                          {r.check_status === 'READY'
+                            ? ' · 通过'
+                            : r.check_status === 'FAILED'
+                              ? ' · 失败'
+                              : r.check_status
+                                ? ' · 检查中'
+                                : ''}
+                        </span>
+                      )
+                      return r.pr_url ? (
+                        <a
+                          href={r.pr_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          style={{ textDecoration: 'none' }}
+                        >
+                          {inner}
+                        </a>
+                      ) : (
+                        inner
                       )
                     },
                   },

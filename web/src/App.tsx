@@ -18,6 +18,7 @@ import { OverviewView } from './components/OverviewView.js'
 import { ProjectSidebar } from './components/ProjectSidebar.js'
 import { RightInspector } from './components/RightInspector.js'
 import { TopBar } from './components/TopBar.js'
+import { TriageInboxView } from './components/TriageInboxView.js'
 import { WorkflowView } from './components/WorkflowView.js'
 import type {
   ConsoleMeta,
@@ -44,7 +45,13 @@ import {
   type StatusTrackerState,
 } from './utils/statusTransitions.js'
 import { usePrefersReducedMotion } from './utils/uiHelpers.js'
-import { groupByRepo, groupWorkItems, recordNeedsHuman, workItems } from './utils/workItems.js'
+import {
+  groupByRepo,
+  groupWorkItems,
+  recordIsRedline,
+  recordNeedsHuman,
+  workItems,
+} from './utils/workItems.js'
 
 interface InitialHashState {
   mode: ViewMode
@@ -118,6 +125,13 @@ function workItemKey(item: WorkItem): string {
   return `${item.item_type}:${item.ticket_task_id ?? item.id}:${item.workflow_id ?? ''}`
 }
 
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  return target.isContentEditable
+}
+
 function readStoredPaneWidths(): PaneWidths {
   try {
     const raw = localStorage.getItem('keel-pane-widths')
@@ -157,7 +171,10 @@ function parseInitialHash(): InitialHashState {
   const params = new URLSearchParams(raw)
   const modeRaw = params.get('mode')
   const mode: ViewMode =
-    modeRaw === 'overview' || modeRaw === 'workflow' || modeRaw === 'workspace'
+    modeRaw === 'overview' ||
+    modeRaw === 'workflow' ||
+    modeRaw === 'triage' ||
+    modeRaw === 'workspace'
       ? modeRaw
       : 'workspace'
   return {
@@ -172,7 +189,6 @@ export function App() {
   const [isDark, setIsDark] = useState<boolean>(resolveInitialTheme)
   const reducedMotion = usePrefersReducedMotion()
 
-  // 同步主题到 DOM；若用户未显式固定，随系统外观自动变化
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light')
   }, [isDark])
@@ -276,7 +292,6 @@ function ConsoleWorkspace({
   const [selectedItemId, setSelectedItemId] = useState<string | null>(initial.itemId)
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<string | null>(initial.workflowId)
 
-  // 工作台详情与工作流图谱详情彻底分离，且工作台详情必须携带 itemKey 校验身份
   const [loadedDetail, setLoadedDetail] = useState<LoadedWorkspaceDetail | null>(null)
   const [graphWorkflowDetail, setGraphWorkflowDetail] = useState<LoadedWorkflowGraphDetail | null>(
     null,
@@ -314,6 +329,7 @@ function ConsoleWorkspace({
 
   const recordsSeqRef = useRef(0)
   const recordsInFlightRef = useRef(false)
+  const watermarkRef = useRef<string | null>(null)
   const focusSeqRef = useRef(0)
   const inFlightDetailKeysRef = useRef<Set<string>>(new Set())
   const detailSeqByKeyRef = useRef<Map<string, number>>(new Map())
@@ -327,7 +343,6 @@ function ConsoleWorkspace({
   selectedWorkflowIdRef.current = selectedWorkflowId
   const lastItemByRepoRef = useRef<Map<string, string>>(new Map())
 
-  // ─── 跟手分栏拖拽（拖拽期间直接改 CSS 变量 + RAF 合帧，松手才提交 React 状态） ───
   const persistWidths = useCallback((next: PaneWidths) => {
     try {
       localStorage.setItem('keel-pane-widths', JSON.stringify(next))
@@ -348,7 +363,6 @@ function ConsoleWorkspace({
     rightSplitterRef.current?.setAttribute('aria-valuenow', String(nextRight))
   }, [])
 
-  // 视口宽度跨越 1120px 断点时同步分栏有效上下限与当前渲染/拖拽宽度
   useEffect(() => {
     if (typeof window === 'undefined') return undefined
     const onResize = () => {
@@ -380,19 +394,6 @@ function ConsoleWorkspace({
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [applyCssWidths])
-
-  // 全局 ⌘K / Ctrl+K 搜索快捷键（中文输入法组词态不抢键）
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.key === 'Process' || e.keyCode === 229) return
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault()
-        setSearchOpen((prev) => !prev)
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
 
   const items = useMemo(() => serverWorkItems ?? workItems(workflows), [serverWorkItems, workflows])
   const groups = useMemo(() => groupWorkItems(items, workflows), [items, workflows])
@@ -457,7 +458,6 @@ function ConsoleWorkspace({
     )
   }, [activeProject, projectItems, statusTracker, meta])
 
-  // 严格只从当前选中项目挑选工作项；空项目绝不回退到其他仓库；未完成全量加载时不把显式深链回退到其他项
   const activeItem = useMemo(() => {
     if (selectedItemId) {
       const foundInProj = projectItems.find((i) => i.id === selectedItemId)
@@ -473,9 +473,14 @@ function ConsoleWorkspace({
       if (!recordsComplete) return null
     }
     if (activeProject) {
-      return projectItems.find(recordNeedsHuman) ?? projectItems[0] ?? null
+      return (
+        projectItems.find(recordIsRedline) ??
+        projectItems.find(recordNeedsHuman) ??
+        projectItems[0] ??
+        null
+      )
     }
-    return items.find(recordNeedsHuman) ?? items[0] ?? null
+    return items.find(recordIsRedline) ?? items.find(recordNeedsHuman) ?? items[0] ?? null
   }, [
     selectedItemId,
     selectedRepo,
@@ -490,8 +495,6 @@ function ConsoleWorkspace({
     !recordsComplete && selectedItemId && activeItem?.id !== selectedItemId,
   )
 
-  // 首次加载（即使部分接口失败）无显式 #item 时立即锁定首项，避免下轮被待人工项抢走；
-  // 显式深链 #item=xxx 仅在最近一次同步双接口都成功确认其确实不存在时才回退并改写选中项
   useEffect(() => {
     if (!activeItem) return
     if (!selectedItemId) {
@@ -521,14 +524,12 @@ function ConsoleWorkspace({
   const activeItemByKeyRef = useRef(activeItemByKey)
   activeItemByKeyRef.current = activeItemByKey
 
-  // 记录每个仓库最后查看的工作项（部分同步期间不拿临时回退项覆盖记录）
   useEffect(() => {
     if (activeItem?.repo && !unresolvedDeepLink) {
       lastItemByRepoRef.current.set(activeItem.repo, activeItem.id)
     }
   }, [activeItem?.repo, activeItem?.id, unresolvedDeepLink])
 
-  // 同步 URL Hash（存在未决深链时保留原 item 与已解析的 repo，同时让 mode 与 workflow 跟随用户切换）
   useEffect(() => {
     const params = new URLSearchParams()
     params.set('mode', viewMode)
@@ -559,15 +560,24 @@ function ConsoleWorkspace({
     recordsInFlightRef.current = true
     if (!silent) setSyncing(true)
     try {
+      const sinceParam =
+        silent && watermarkRef.current ? `?since=${encodeURIComponent(watermarkRef.current)}` : ''
       const res = await fetchJSON<{
-        workflows: WorkflowRecord[]
+        unchanged?: boolean
+        watermark?: string
+        workflows?: WorkflowRecord[]
         repos?: RepoRecord[]
         work_items?: readonly WorkItem[]
-      }>('/api/workflows')
+      }>(`/api/workflows${sinceParam}`)
       if (recordsSeqRef.current !== nextSeq) return
-      setWorkflows(res.workflows ?? [])
-      setRepos(res.repos ?? [])
-      setServerWorkItems(Array.isArray(res.work_items) ? res.work_items : null)
+      if (typeof res.watermark === 'string' && res.watermark !== '') {
+        watermarkRef.current = res.watermark
+      }
+      if (!res.unchanged) {
+        setWorkflows(res.workflows ?? [])
+        setRepos(res.repos ?? [])
+        setServerWorkItems(Array.isArray(res.work_items) ? res.work_items : null)
+      }
       setWorkflowsError('')
       const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
       setLastSyncText(`已同步 · ${nowClock}`)
@@ -621,7 +631,6 @@ function ConsoleWorkspace({
       return
     }
     const targetKey = workItemKey(item)
-    // 同一个目标已在请求中时，跳过重复静默轮询，避免慢响应（>5s）被覆盖或打断
     if (silent && inFlightDetailKeysRef.current.has(targetKey)) return
 
     const nextSeq = (detailSeqByKeyRef.current.get(targetKey) ?? 0) + 1
@@ -676,7 +685,6 @@ function ConsoleWorkspace({
     }
   }, [])
 
-  // 切换工作项超过 120ms 才展示顶部 2px 进度线，快请求零闪烁
   useEffect(() => {
     if (!detailLoading) {
       setShowTopProgress(false)
@@ -745,7 +753,7 @@ function ConsoleWorkspace({
         setQueueStatus({ repoId, data })
       }
     } catch {
-      // 队列可见性属于补充信息；接口不可用时静默降级，不打断工作台主流程
+      // 队列可见性属于补充信息；接口不可用时静默降级
     } finally {
       if (queueSeqByRepoRef.current.get(repoId) === nextSeq) {
         inFlightQueueReposRef.current.delete(repoId)
@@ -753,16 +761,15 @@ function ConsoleWorkspace({
     }
   }, [])
 
-  // 初始加载 meta、工作项与宿主 Harness 状态
   useEffect(() => {
     void fetchJSON<ConsoleMeta>('/api/meta')
       .then((m) => setMeta(m))
       .catch(() => undefined)
     void loadDoctor(false)
     void loadRecords(false)
-  }, [loadRecords, loadDoctor])
+    void loadStats()
+  }, [loadRecords, loadDoctor, loadStats])
 
-  // 选中项或视图切换时按需加载详情：各视图依赖隔离，避免无关 workflow 轮询重排打断工作台慢详情加载
   const firstWorkflowId = workflows[0]?.id ?? null
   useEffect(() => {
     if (viewMode !== 'workspace') return
@@ -776,7 +783,7 @@ function ConsoleWorkspace({
   }, [viewMode, activeRepoId, loadRepoQueueStatus])
 
   useEffect(() => {
-    if (viewMode !== 'overview') return
+    if (viewMode !== 'overview' && viewMode !== 'triage') return
     void loadStats()
   }, [viewMode, loadStats])
 
@@ -791,7 +798,7 @@ function ConsoleWorkspace({
     void loadWorkflowGraphDetail(selectedWorkflowId, false)
   }, [viewMode, selectedWorkflowId, loadWorkflowGraphDetail])
 
-  // 5 秒静默轮询
+  // 5 秒静默增量轮询（带 ?since=<watermark> 短路）
   useEffect(() => {
     if (!autoRefresh) return undefined
     const timer = window.setInterval(() => {
@@ -800,7 +807,7 @@ function ConsoleWorkspace({
       if (viewMode === 'workspace') {
         if (activeItemRef.current) void loadActiveDetail(activeItemRef.current, true)
         if (activeRepoIdRef.current) void loadRepoQueueStatus(activeRepoIdRef.current, true)
-      } else if (viewMode === 'overview') {
+      } else if (viewMode === 'overview' || viewMode === 'triage') {
         void loadStats()
       } else if (viewMode === 'workflow' && selectedWorkflowId) {
         void loadWorkflowGraphDetail(selectedWorkflowId, true)
@@ -818,7 +825,6 @@ function ConsoleWorkspace({
     loadWorkflowGraphDetail,
   ])
 
-  // 仅当已加载详情的 itemKey 与当前 activeItemKey 完全一致时才构建可写的工作台模型
   const matchedLoadedDetail =
     loadedDetail && activeItemKey && loadedDetail.itemKey === activeItemKey ? loadedDetail : null
 
@@ -859,7 +865,8 @@ function ConsoleWorkspace({
       const proj = projects.find((p) => p.repo === repo)
       const rememberedId = lastItemByRepoRef.current.get(repo)
       const remembered = rememberedId ? proj?.items.find((it) => it.id === rememberedId) : undefined
-      const fallback = proj?.items.find(recordNeedsHuman) ?? proj?.items[0]
+      const fallback =
+        proj?.items.find(recordIsRedline) ?? proj?.items.find(recordNeedsHuman) ?? proj?.items[0]
       setSelectedItemId(remembered?.id ?? fallback?.id ?? null)
     },
     [projects],
@@ -880,22 +887,81 @@ function ConsoleWorkspace({
     [items, handleSelectItem],
   )
 
-  const handleJumpNextNeedsHuman = useCallback(() => {
-    const waitingItems = items.filter(recordNeedsHuman)
-    if (waitingItems.length === 0) return
-    const currId = activeItemRef.current?.id
-    const idx = currId ? waitingItems.findIndex((item) => item.id === currId) : -1
-    const next = waitingItems[(idx + 1) % waitingItems.length]
-    if (next) handleSelectItem(next)
-  }, [items, handleSelectItem])
+  const orderedWaitingItems = useMemo(() => {
+    const waiting = items.filter(recordNeedsHuman)
+    return [...waiting].sort((a, b) => {
+      const ra = recordIsRedline(a) ? 0 : 1
+      const rb = recordIsRedline(b) ? 0 : 1
+      if (ra !== rb) return ra - rb
+      const aMs = a.updated_at ? Date.parse(a.updated_at) : 0
+      const bMs = b.updated_at ? Date.parse(b.updated_at) : 0
+      return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0)
+    })
+  }, [items])
+
+  const handleJumpNextNeedsHuman = useCallback(
+    (excludeId?: string | null) => {
+      const pool = excludeId
+        ? orderedWaitingItems.filter((item) => item.id !== excludeId)
+        : orderedWaitingItems
+      if (pool.length === 0) return
+      const currId = activeItemRef.current?.id
+      const idx = currId ? pool.findIndex((item) => item.id === currId) : -1
+      const next = pool[(idx + 1) % pool.length]
+      if (next) handleSelectItem(next)
+    },
+    [orderedWaitingItems, handleSelectItem],
+  )
+
+  // 全局快捷键：⌘K 搜索；非输入焦点下 N 跳下一待决，J / K 在当前项目工作项间切换
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.key === 'Process' || e.keyCode === 229) return
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setSearchOpen((prev) => !prev)
+        return
+      }
+      if (searchOpen || e.metaKey || e.ctrlKey || e.altKey || isEditableKeyboardTarget(e.target)) {
+        return
+      }
+      const key = e.key.toLowerCase()
+      if (key === 'n') {
+        if (orderedWaitingItems.length > 0) {
+          e.preventDefault()
+          handleJumpNextNeedsHuman()
+        }
+        return
+      }
+      if ((key === 'j' || key === 'k') && viewMode === 'workspace' && projectItems.length > 0) {
+        e.preventDefault()
+        const currId = activeItemRef.current?.id
+        const idx = currId ? projectItems.findIndex((it) => it.id === currId) : 0
+        const delta = key === 'j' ? 1 : -1
+        const nextIdx = (Math.max(0, idx) + delta + projectItems.length) % projectItems.length
+        const nextItem = projectItems[nextIdx]
+        if (nextItem) handleSelectItem(nextItem)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    searchOpen,
+    orderedWaitingItems,
+    viewMode,
+    projectItems,
+    handleJumpNextNeedsHuman,
+    handleSelectItem,
+  ])
 
   const handleManualRefresh = useCallback(() => {
+    watermarkRef.current = null
     void loadRecords(false)
     void loadDoctor(false)
     if (viewMode === 'workspace') {
       void loadActiveDetail(activeItemRef.current, false)
       void loadRepoQueueStatus(activeRepoIdRef.current, false)
-    } else if (viewMode === 'overview') void loadStats()
+    } else if (viewMode === 'overview' || viewMode === 'triage') void loadStats()
     else if (viewMode === 'workflow') void loadWorkflowGraphDetail(selectedWorkflowId, false)
   }, [
     viewMode,
@@ -1056,6 +1122,11 @@ function ConsoleWorkspace({
     '--keel-right-w': `${effectiveRightWidth}px`,
   } as CSSProperties
 
+  const remainingNeedsCount = useMemo(
+    () => orderedWaitingItems.filter((it) => it.id !== activeItem?.id).length,
+    [orderedWaitingItems, activeItem?.id],
+  )
+
   return (
     <div className="keel-shell">
       <TopBar
@@ -1066,6 +1137,8 @@ function ConsoleWorkspace({
         onSelectProject={handleSelectProject}
         activeItem={activeItem}
         projectItems={projectItems}
+        allItems={items}
+        serviceHealth={stats?.service_health ?? []}
         onSelectItem={handleSelectItem}
         onOpenSearch={() => setSearchOpen(true)}
         syncStatus={syncStatus}
@@ -1076,7 +1149,7 @@ function ConsoleWorkspace({
         isDark={isDark}
         onToggleTheme={onToggleTheme}
         onLogout={() => void handleLogout()}
-        onJumpNextNeedsHuman={handleJumpNextNeedsHuman}
+        onJumpNextNeedsHuman={() => handleJumpNextNeedsHuman()}
         doctor={doctor}
         doctorLoading={doctorLoading}
         onRefreshDoctor={() => void loadDoctor(true)}
@@ -1085,6 +1158,21 @@ function ConsoleWorkspace({
       {showTopProgress && <div className="keel-top-progress" aria-hidden="true" />}
 
       {workflowsError && <Alert type="warning" banner title={workflowsError} />}
+
+      {viewMode === 'triage' && (
+        <TriageInboxView
+          items={items}
+          meta={meta}
+          doctor={doctor}
+          serviceHealth={stats?.service_health ?? []}
+          onSelectItem={handleSelectItem}
+          onOpenOverview={() => setViewMode('overview')}
+          onActionSuccess={() => {
+            watermarkRef.current = null
+            void loadRecords(false)
+          }}
+        />
+      )}
 
       {viewMode === 'overview' && (
         <OverviewView
@@ -1114,6 +1202,7 @@ function ConsoleWorkspace({
           onSelectWorkflow={(id) => setSelectedWorkflowId(id)}
           onOpenTicket={(tid) => handleJumpToTaskId(tid)}
           onActionSuccess={(wfId) => {
+            watermarkRef.current = null
             void loadRecords(false)
             void loadWorkflowGraphDetail(wfId, false)
           }}
@@ -1217,6 +1306,7 @@ function ConsoleWorkspace({
                 onFocusConsumed={handleFocusConsumed}
                 onJumpToTaskId={handleJumpToTaskId}
                 onActionSuccess={() => {
+                  watermarkRef.current = null
                   void loadRecords(false)
                   void loadActiveDetail(activeItem, false)
                 }}
@@ -1245,10 +1335,17 @@ function ConsoleWorkspace({
                 key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}`}
                 itemId={matchedLoadedDetail.targetId}
                 model={detailModel}
+                remainingNeedsCount={remainingNeedsCount}
                 onFocusTimelineEvent={handleFocusTimelineEvent}
-                onActionSuccess={() => {
+                onActionSuccess={(opts) => {
+                  const finishedId = activeItem?.id ?? null
+                  watermarkRef.current = null
                   void loadRecords(false)
-                  void loadActiveDetail(activeItem, false)
+                  if (opts?.advanceNext && remainingNeedsCount > 0) {
+                    handleJumpNextNeedsHuman(finishedId)
+                  } else {
+                    void loadActiveDetail(activeItem, false)
+                  }
                 }}
               />
             </>

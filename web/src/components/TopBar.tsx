@@ -4,6 +4,8 @@ import {
   CaretRightOutlined,
   CheckCircleOutlined,
   DownOutlined,
+  ExclamationCircleFilled,
+  FireOutlined,
   FolderOutlined,
   LogoutOutlined,
   MoonOutlined,
@@ -14,9 +16,16 @@ import {
 } from '@ant-design/icons'
 import type { MenuProps } from 'antd'
 import { Badge, Button, Dropdown, Popover, Space, Tag, Tooltip } from 'antd'
-import type { DoctorReportResponse, ProjectGroup, ViewMode, WorkItem } from '../types.js'
+import type {
+  DoctorReportResponse,
+  ProjectGroup,
+  ViewMode,
+  WorkerHealthItem,
+  WorkItem,
+} from '../types.js'
 import { shortRepoTitle } from '../utils/format.js'
 import { isMacPlatform } from '../utils/uiHelpers.js'
+import { recordHasUncertainGateway, recordIsRedline } from '../utils/workItems.js'
 import { harnessDisplayName } from './HarnessStatusPanel.js'
 
 interface TopBarProps {
@@ -27,6 +36,8 @@ interface TopBarProps {
   readonly onSelectProject: (repo: string) => void
   readonly activeItem: WorkItem | null
   readonly projectItems: readonly WorkItem[]
+  readonly allItems?: readonly WorkItem[]
+  readonly serviceHealth?: readonly WorkerHealthItem[]
   readonly onSelectItem: (item: WorkItem) => void
   readonly onOpenSearch: () => void
   readonly syncStatus: 'ok' | 'partial' | 'error' | 'loading'
@@ -45,6 +56,7 @@ interface TopBarProps {
 
 const VIEW_TABS: readonly { key: ViewMode; label: string }[] = [
   { key: 'workspace', label: '工作台' },
+  { key: 'triage', label: '拍板中心' },
   { key: 'overview', label: '总览' },
   { key: 'workflow', label: '工作流' },
 ]
@@ -57,6 +69,8 @@ export function TopBar({
   onSelectProject,
   activeItem,
   projectItems,
+  allItems = [],
+  serviceHealth = [],
   onSelectItem,
   onOpenSearch,
   syncStatus,
@@ -75,6 +89,17 @@ export function TopBar({
   const isMac = isMacPlatform()
   const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K'
   const totalNeedsYou = projects.reduce((sum, p) => sum + p.needsYou, 0)
+  const redlineCount = allItems.filter(recordIsRedline).length
+  const anomalyCount = allItems.filter(
+    (it) => recordHasUncertainGateway(it) || it.liveness_tone === 'stuck',
+  ).length
+  const triageBadgeCount = totalNeedsYou + anomalyCount
+
+  const unhealthyDaemons = serviceHealth.filter(
+    (w) => w.status === 'DEGRADED' || w.status === 'STOPPED' || w.stale === true,
+  )
+  const harnessHasBlocker = Boolean(doctor && (!doctor.ok || doctor.blockers.length > 0))
+  const infraHasAlert = harnessHasBlocker || unhealthyDaemons.length > 0
 
   const viewMenu: MenuProps = {
     items: [
@@ -83,6 +108,12 @@ export function TopBar({
         icon: <CheckCircleOutlined />,
         label: 'Issue 工作台',
         onClick: () => onChangeViewMode('workspace'),
+      },
+      {
+        key: 'triage',
+        icon: <FireOutlined />,
+        label: '红线与异常拍板中心',
+        onClick: () => onChangeViewMode('triage'),
       },
       {
         key: 'overview',
@@ -117,7 +148,7 @@ export function TopBar({
   }
 
   const itemMenu: MenuProps = {
-    items: projectItems.slice(0, 20).map((it) => ({
+    items: projectItems.slice(0, 30).map((it) => ({
       key: it.id,
       label: (
         <span>
@@ -185,7 +216,6 @@ export function TopBar({
 
         <span className="keel-divider-v" />
 
-        {/* 桌面与平板端 1-click 视图切换；超窄屏自动折叠为下拉菜单 */}
         <nav className="keel-nav-pills" aria-label="主视图">
           {VIEW_TABS.map((tab) => {
             const active = viewMode === tab.key
@@ -198,9 +228,16 @@ export function TopBar({
                 onClick={() => onChangeViewMode(tab.key)}
               >
                 <span>{tab.label}</span>
-                {tab.key === 'workspace' && totalNeedsYou > 0 ? (
-                  <span className="keel-nav-needs-badge" title={`${totalNeedsYou} 项待处理`}>
-                    {totalNeedsYou}
+                {tab.key === 'triage' && triageBadgeCount > 0 ? (
+                  <span
+                    className={`keel-nav-needs-badge${redlineCount > 0 ? ' danger' : ''}`}
+                    title={
+                      redlineCount > 0
+                        ? `${redlineCount} 项红线待拍板 / 共 ${triageBadgeCount} 项待分诊`
+                        : `${triageBadgeCount} 项待分诊`
+                    }
+                  >
+                    {triageBadgeCount}
                   </span>
                 ) : null}
               </button>
@@ -216,7 +253,13 @@ export function TopBar({
               data-testid="nav-view-switch"
             >
               <span>
-                {viewMode === 'overview' ? '总览' : viewMode === 'workflow' ? '工作流' : '项目'}
+                {viewMode === 'overview'
+                  ? '总览'
+                  : viewMode === 'workflow'
+                    ? '工作流'
+                    : viewMode === 'triage'
+                      ? '拍板中心'
+                      : '项目'}
               </span>
               <DownOutlined style={{ fontSize: 10 }} />
             </button>
@@ -267,15 +310,17 @@ export function TopBar({
 
       <div className="keel-topbar-right">
         {totalNeedsYou > 0 && onJumpNextNeedsHuman && (
-          <Tooltip title="点击直接跳转到下一项待你处理的工作项">
+          <Tooltip title="点击跳转到下一项待你处理的工作项（快捷键 N）">
             <button
               type="button"
-              className="keel-needs-jump-btn keel-pressable-compact"
+              className={`keel-needs-jump-btn keel-pressable-compact${redlineCount > 0 ? ' redline' : ''}`}
               onClick={onJumpNextNeedsHuman}
               data-testid="jump-needs-human"
             >
               <span className="keel-needs-jump-dot" aria-hidden="true" />
-              <span>待你处理 · {totalNeedsYou}</span>
+              <span>
+                {redlineCount > 0 ? `红线待批 · ${redlineCount}` : `待你处理 · ${totalNeedsYou}`}
+              </span>
             </button>
           </Tooltip>
         )}
@@ -285,7 +330,7 @@ export function TopBar({
             placement="bottomRight"
             title={
               <Space style={{ width: '100%', justifyContent: 'space-between' }}>
-                <span>宿主 Harness 状态</span>
+                <span>宿主 Harness 与守护进程</span>
                 {onRefreshDoctor ? (
                   <Button
                     type="link"
@@ -300,7 +345,14 @@ export function TopBar({
               </Space>
             }
             content={
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 260 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 280 }}>
+                {doctor.blockers.length > 0 && (
+                  <div className="keel-popover-blocker">
+                    {doctor.blockers.map((b) => (
+                      <div key={b}>阻断：{b}</div>
+                    ))}
+                  </div>
+                )}
                 {doctor.harnesses.map((h) => (
                   <div
                     key={h.id}
@@ -317,7 +369,15 @@ export function TopBar({
                       {h.id === doctor.selected_harness && <Tag color="green">默认</Tag>}
                     </Space>
                     <Space size={4}>
-                      <Tag color={h.available ? 'success' : 'default'}>
+                      <Tag
+                        color={
+                          h.available
+                            ? 'success'
+                            : h.id === doctor.selected_harness
+                              ? 'error'
+                              : 'default'
+                        }
+                      >
                         {h.available ? (h.version ?? '可用') : '缺失'}
                       </Tag>
                       <Tag
@@ -338,15 +398,41 @@ export function TopBar({
                     </Space>
                   </div>
                 ))}
+                {serviceHealth.length > 0 && (
+                  <div className="keel-popover-workers">
+                    <div className="keel-popover-workers-title">守护循环（worker_health）</div>
+                    {serviceHealth.map((w) => {
+                      const bad = w.status === 'DEGRADED' || w.status === 'STOPPED' || w.stale
+                      return (
+                        <div key={w.name} className="keel-popover-worker-row">
+                          <span className="mono">{w.name}</span>
+                          <Tag color={bad ? 'error' : w.status === 'OK' ? 'success' : 'default'}>
+                            {w.stale ? '心跳超时' : w.status}
+                          </Tag>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
               </div>
             }
           >
             <button
               type="button"
-              className="keel-crumb-btn keel-pressable-compact"
+              className={`keel-crumb-btn keel-pressable-compact${infraHasAlert ? ' keel-harness-pill-alert' : ''}`}
               data-testid="topbar-harness-pill"
-              title="查看检测到的宿主 Harness 与凭据状态"
+              title={
+                infraHasAlert
+                  ? '宿主默认 Harness 或后台守护进程存在异常，点击查看详情'
+                  : '查看检测到的宿主 Harness 与凭据状态'
+              }
             >
+              {infraHasAlert && (
+                <ExclamationCircleFilled
+                  style={{ color: 'var(--keel-red)', fontSize: 12 }}
+                  aria-hidden="true"
+                />
+              )}
               <span>
                 Harness {doctor.harnesses.filter((h) => h.available).length}/
                 {doctor.harnesses.length}

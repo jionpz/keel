@@ -184,6 +184,7 @@ export function TeamChatBox({
             (finding) => `${finding.length}-${finding.slice(0, 48)}`,
           )
           const safeHref = isSafeHttpUrl(msg.linkHref) ? msg.linkHref.trim() : null
+          const isFoldedRetry = Boolean(msg.badge?.startsWith('连续'))
           return (
             <div
               key={msg.id}
@@ -200,6 +201,9 @@ export function TeamChatBox({
                 <div className="keel-groupchat-meta">
                   <strong className="keel-groupchat-sender">{msg.senderName}</strong>
                   <span className="keel-groupchat-tag">{msg.stageTag}</span>
+                  {msg.badge ? (
+                    <span className="keel-groupchat-fold-badge tabular">{msg.badge}</span>
+                  ) : null}
                   {msg.isLive && <span className="keel-status-dot running" aria-hidden="true" />}
                   <span className="keel-groupchat-time tabular">{fmtClock(msg.timeIso)}</span>
                 </div>
@@ -254,7 +258,7 @@ export function TeamChatBox({
                   {msg.detailText ? (
                     <Disclosure
                       className="keel-groupchat-extra keel-check-passed"
-                      summary="查看分析依据"
+                      summary={isFoldedRetry ? '查看合并重试轮次时间' : '查看分析依据'}
                     >
                       <div style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>{msg.detailText}</div>
                     </Disclosure>

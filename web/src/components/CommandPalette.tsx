@@ -1,6 +1,7 @@
 import {
   AppstoreOutlined,
   BranchesOutlined,
+  FireOutlined,
   FolderOutlined,
   MoonOutlined,
   ReloadOutlined,
@@ -64,9 +65,10 @@ export function CommandPalette({
 
   const q = query.trim().toLowerCase()
 
-  const groups = useMemo(() => groupWorkItems(items), [items])
+  const groups = useMemo(() => (open ? groupWorkItems(items) : []), [open, items])
 
   const matchedGroups = useMemo(() => {
+    if (!open) return []
     if (!q) return groups.slice(0, 8)
     return groups
       .filter((group) => {
@@ -82,6 +84,7 @@ export function CommandPalette({
             it.work_branch ?? '',
             it.ticket_id ?? '',
             it.external_issue ?? '',
+            it.pr_number != null ? `#${it.pr_number} pr${it.pr_number}` : '',
             it.status,
           ]),
         ]
@@ -90,7 +93,7 @@ export function CommandPalette({
         return hay.includes(q)
       })
       .slice(0, 12)
-  }, [groups, q])
+  }, [open, groups, q])
 
   const matchedProjects = useMemo(() => {
     if (!q) return projects.slice(0, 4)
@@ -130,6 +133,13 @@ export function CommandPalette({
         keywords: '工作台 workspace 三栏 issue',
         icon: <AppstoreOutlined style={{ marginRight: 6 }} />,
         run: () => onChangeViewMode('workspace'),
+      },
+      {
+        id: 'act-triage',
+        label: '打开红线与异常拍板中心',
+        keywords: '拍板 红线 分诊 待处理 triage redline',
+        icon: <FireOutlined style={{ marginRight: 6, color: 'var(--keel-red)' }} />,
+        run: () => onChangeViewMode('triage'),
       },
       {
         id: 'act-overview',

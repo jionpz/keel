@@ -9,7 +9,7 @@ import type {
   WorkItemKind,
 } from '../types.js'
 import { extractIssueRefNumber, shortId, shortRepo } from './format.js'
-import { humanStatusLabel } from './statusText.js'
+import { computeLivenessTone, humanStatusLabel, isRedlineCategory } from './statusText.js'
 import { workflowDisplayTitle } from './workflowRequest.js'
 
 export function isWorkItemCompleted(item: WorkItem): boolean {
@@ -79,6 +79,7 @@ export function parseSubTicketRef(ref: string | null | undefined): ParsedSubTick
 
 export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
   const out: WorkItem[] = []
+  const nowMs = Date.now()
 
   for (const wf of workflows) {
     const wfTitle = wf.request
@@ -103,6 +104,7 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
         completion_target: wf.completion_target ?? null,
         external_issue: wf.external_issue ?? null,
         run_count: wf.run_count ?? null,
+        liveness_tone: 'none',
         updated_at: wf.activity_at ?? wfUpdated,
         status_updated_at: wfUpdated,
         last_status_event: null,
@@ -120,6 +122,13 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
         : node.workflow_request
           ? workflowDisplayTitle(node.workflow_request, `工作流 ${shortId(wf.id)}`)
           : null
+      const updatedAt =
+        laterTimestamp(node.activity_at ?? node.updated_at, wf.updated_at) ?? wf.created_at ?? null
+      const needsHuman =
+        node.decision_status === 'WAITING_HUMAN' ||
+        (node.decision_status !== 'PROCESSING' &&
+          node.decision_status !== 'OPEN' &&
+          effectiveStatus === 'WAITING_HUMAN')
       out.push({
         id,
         item_type: 'ticket',
@@ -145,12 +154,22 @@ export function workItems(workflows: readonly WorkflowRecord[]): WorkItem[] {
         current_stage: node.current_stage ?? node.latest_stage ?? null,
         decision_status: node.decision_status ?? null,
         decision_question: node.decision_question ?? null,
+        decision_category: node.decision_category ?? null,
+        is_redline: needsHuman && isRedlineCategory(node.decision_category),
+        pr_number: node.pr_number ?? null,
+        pr_url: node.pr_url ?? null,
+        check_status: node.check_status ?? null,
+        outbox_status: node.outbox_status ?? null,
+        outbox_action: node.outbox_action ?? null,
+        liveness_tone: computeLivenessTone(
+          effectiveStatus,
+          node.last_progress_at ?? node.stage_started_at,
+          updatedAt,
+          nowMs,
+        ),
         ticket_error: node.ticket_error ?? node.last_error ?? null,
         run_count: node.run_count ?? null,
-        updated_at:
-          laterTimestamp(node.activity_at ?? node.updated_at, wf.updated_at) ??
-          wf.created_at ??
-          null,
+        updated_at: updatedAt,
         status_updated_at:
           laterTimestamp(node.status_updated_at ?? node.updated_at, wf.updated_at) ??
           wf.created_at ??
@@ -196,7 +215,6 @@ export interface WorkItemGroup {
 function sortSubTicketsStructurally(tickets: readonly WorkItem[]): WorkItem[] {
   if (tickets.length <= 1) return [...tickets]
 
-  // 拓扑层级：基于同组 node_key 的 depends_on 计算深度，依赖在前
   const byNodeKey = new Map<string, WorkItem>()
   for (const t of tickets) {
     if (t.node_key) byNodeKey.set(t.node_key, t)
@@ -267,7 +285,6 @@ export function groupWorkItems(
     workflowById.set(wf.id, wf)
   }
 
-  // 统计同仓库内父子编号前缀与多票 workflow，支持无 workflow_external_issue 的场景归树
   const subParentCounts = new Map<string, number>()
   const explicitIssueKeys = new Set<string>()
   const workflowTicketCounts = new Map<string, number>()
@@ -336,7 +353,6 @@ export function groupWorkItems(
     const rawTickets = children.filter((item) => item.item_type === 'ticket')
     const rawWorkflows = children.filter((item) => item.item_type !== 'ticket')
 
-    // 若同组存在多个 workflow 的 ticket 且其中既有非终态/较新 workflow 又有已取消/失败旧 workflow，将旧作废 workflow 的 ticket 归入历史
     const wfIdsInTickets = [
       ...new Set(rawTickets.map((t) => t.workflow_id).filter(Boolean)),
     ] as string[]
@@ -419,6 +435,7 @@ export function groupWorkItems(
             completion_target: matchedWf?.completion_target ?? primary.completion_target ?? null,
             external_issue: matchedWf?.external_issue ?? primary.workflow_external_issue ?? null,
             run_count: matchedWf?.run_count ?? null,
+            is_redline: subTickets.some(recordIsRedline),
             updated_at: updatedAt,
             status_updated_at: statusUpdatedAt,
             last_status_event: null,
@@ -463,6 +480,26 @@ export function recordNeedsHuman(item: WorkItem): boolean {
   }
   const wf = (item.raw ?? item) as WorkflowRecord | undefined
   return Number(wf?.waiting_human ?? 0) > 0
+}
+
+export function recordIsRedline(item: WorkItem): boolean {
+  if (item.is_redline) return true
+  return recordNeedsHuman(item) && isRedlineCategory(item.decision_category)
+}
+
+export function recordHasUncertainGateway(item: WorkItem): boolean {
+  return item.outbox_status === 'UNCERTAIN'
+}
+
+export function recordHasActivePr(item: WorkItem): boolean {
+  return (
+    item.pr_number != null ||
+    item.status === 'PR_OPENED' ||
+    item.status === 'CHECKING' ||
+    item.status === 'PR_READY' ||
+    item.status === 'PR_CHECKS_FAILED' ||
+    item.status === 'MERGING'
+  )
 }
 
 export function recordKind(item: WorkItem, _meta?: ConsoleMeta | null): WorkItemKind {
