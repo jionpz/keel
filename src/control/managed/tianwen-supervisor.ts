@@ -619,6 +619,34 @@ async function selectAnomalyCandidates(
     WITH params AS (
       SELECT COALESCE($3::timestamptz, clock_timestamp()) AS ref_now
     ),
+    repo_pol AS (
+      SELECT
+        project_id AS repo_id,
+        MAX(created_at) FILTER (WHERE revoked_at IS NULL AND superseded_by IS NULL) AS latest_active_policy_at,
+        string_agg(id::text || ':' || version::text || ':' || COALESCE(revoked_at::text, '') || ':' || COALESCE(superseded_by::text, ''), ',' ORDER BY id, version) AS policy_epoch
+      FROM managed_delegation_policy
+      WHERE ($2::uuid IS NULL OR project_id = $2)
+      GROUP BY project_id
+    ),
+    repo_pd AS (
+      SELECT
+        project_id AS repo_id,
+        MAX(created_at) FILTER (WHERE revoked_at IS NULL AND superseded_by IS NULL) AS latest_active_decision_at,
+        string_agg(id::text || ':' || version::text || ':' || COALESCE(revoked_at::text, '') || ':' || COALESCE(superseded_by::text, ''), ',' ORDER BY id, version) AS decision_epoch
+      FROM managed_project_decision
+      WHERE ($2::uuid IS NULL OR project_id = $2)
+      GROUP BY project_id
+    ),
+    repo_ps AS (
+      SELECT
+        o.repo_id,
+        string_agg(o.id::text || ':' || COALESCE(n.scope_paths::text, ''), ';' ORDER BY o.id) AS parallel_scopes
+      FROM managed_ticket_task o
+      LEFT JOIN managed_workflow_node n ON n.ticket_task_id = o.id
+      WHERE o.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
+        AND ($2::uuid IS NULL OR o.repo_id = $2)
+      GROUP BY o.repo_id
+    ),
     base AS (
       SELECT
         t.*,
@@ -688,20 +716,8 @@ async function selectAnomalyCandidates(
           WHERE dr.request_id = d.id AND dr.disposition = 'human_confirmed'
         ) AS has_human_confirmed
       ) dres ON d.id IS NOT NULL
-      LEFT JOIN LATERAL (
-        SELECT
-          MAX(created_at) FILTER (WHERE revoked_at IS NULL AND superseded_by IS NULL) AS latest_active_policy_at,
-          string_agg(id::text || ':' || version::text || ':' || COALESCE(revoked_at::text, '') || ':' || COALESCE(superseded_by::text, ''), ',' ORDER BY id, version) AS policy_epoch
-        FROM managed_delegation_policy
-        WHERE project_id = t.repo_id
-      ) pol ON true
-      LEFT JOIN LATERAL (
-        SELECT
-          MAX(created_at) FILTER (WHERE revoked_at IS NULL AND superseded_by IS NULL) AS latest_active_decision_at,
-          string_agg(id::text || ':' || version::text || ':' || COALESCE(revoked_at::text, '') || ':' || COALESCE(superseded_by::text, ''), ',' ORDER BY id, version) AS decision_epoch
-        FROM managed_project_decision
-        WHERE project_id = t.repo_id
-      ) pd ON true
+      LEFT JOIN repo_pol pol ON pol.repo_id = t.repo_id
+      LEFT JOIN repo_pd pd ON pd.repo_id = t.repo_id
       LEFT JOIN LATERAL (
         SELECT id::text || ':' || status || ':' || COALESCE(output_commit, '') AS rev_key
         FROM managed_ticket_stage
@@ -709,14 +725,7 @@ async function selectAnomalyCandidates(
         ORDER BY attempt DESC, started_at DESC
         LIMIT 1
       ) rv ON true
-      LEFT JOIN LATERAL (
-        SELECT string_agg(o.id::text || ':' || COALESCE(n.scope_paths::text, ''), ';' ORDER BY o.id) AS parallel_scopes
-        FROM managed_ticket_task o
-        LEFT JOIN managed_workflow_node n ON n.ticket_task_id = o.id
-        WHERE o.repo_id = t.repo_id
-          AND o.id <> t.id
-          AND o.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
-      ) ps ON true
+      LEFT JOIN repo_ps ps ON ps.repo_id = t.repo_id
       LEFT JOIN LATERAL (
         SELECT
           bool_or(o.status = 'UNCERTAIN') AS has_uncertain_outbox,
@@ -2962,7 +2971,6 @@ async function computeSqlEpochTagInTx(c: PoolClient, taskId: string): Promise<st
          FROM managed_ticket_task o
          LEFT JOIN managed_workflow_node n ON n.ticket_task_id = o.id
          WHERE o.repo_id = t.repo_id
-           AND o.id <> t.id
            AND o.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
        ) ps ON true
        LEFT JOIN LATERAL (
