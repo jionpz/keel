@@ -39,6 +39,7 @@ export type ActionAuthorization =
     }
 
 const POLICY_STRICTNESS = { delegated: 0, owner_required: 1, deny: 2 } as const
+const REVERSIBILITY_RANK = { reversible: 0, partially_reversible: 1, irreversible: 2 } as const
 
 function timestamp(value: string): number | null {
   const parsed = Date.parse(value)
@@ -91,7 +92,7 @@ function ruleMatches(
     fieldMatches(rule.decision_kinds, 'approval') &&
     fieldMatches(rule.actions, request.action) &&
     fieldMatches(rule.environments, request.environment) &&
-    rule.reversibility === request.reversibility &&
+    REVERSIBILITY_RANK[request.reversibility] <= REVERSIBILITY_RANK[rule.reversibility] &&
     resourcesMatch(rule.resource_selectors, request.affected_resources) &&
     limits.environments.includes(request.environment) &&
     limits.reversibilities.includes(request.reversibility) &&

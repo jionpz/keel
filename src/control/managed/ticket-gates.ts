@@ -935,6 +935,34 @@ export async function pauseForDecision(
               `binding:${sha256CanonicalJson(verifyRecovery.binding)}`,
               `evidence:${sha256CanonicalJson(evidence)}`,
             ]
+      const resolvedKind =
+        verifyRecovery !== undefined
+          ? VERIFY_REWORK_DECISION.kind
+          : preparedScope?.expandable === true &&
+              !mustStop &&
+              (decision?.kind === undefined || decision.kind === 'approval')
+            ? 'design'
+            : (decision?.kind ?? (mustStop || requestedAction !== null ? 'approval' : 'recovery'))
+      const resolvedImpact =
+        verifyRecovery !== undefined
+          ? {
+              environment: 'local' as const,
+              reversibility: 'reversible' as const,
+              affected_resources: [`verify:${verifyRecovery.failure.fingerprint}`],
+            }
+          : preparedScope?.expandable === true &&
+              preparedScope.scopedResources !== undefined &&
+              preparedScope.scopedResources.length > 0
+            ? {
+                environment: decision?.impact.environment ?? ('local' as const),
+                reversibility: decision?.impact.reversibility ?? ('partially_reversible' as const),
+                affected_resources: preparedScope.scopedResources,
+              }
+            : (decision?.impact ?? {
+                environment: 'local' as const,
+                reversibility: 'reversible' as const,
+                affected_resources: [claim.task.worktree_path],
+              })
       const request = await openDecisionRequestForTicket(
         {
           task_id: claim.task.id,
@@ -945,25 +973,18 @@ export async function pauseForDecision(
             verifyRecovery === undefined
               ? (decision?.decision_key ?? `ticket.${result.stage}.${code.toLowerCase()}`)
               : VERIFY_REWORK_DECISION.decision_key,
-          kind:
-            verifyRecovery === undefined
-              ? (decision?.kind ?? 'approval')
-              : VERIFY_REWORK_DECISION.kind,
+          kind: resolvedKind,
           question: effectiveQuestion,
           options: effectiveOptions,
           action_category:
             verifyRecovery === undefined
               ? (decision?.action_category ?? requestedAction ?? 'ticket_stage')
               : VERIFY_REWORK_ACTION,
-          impact: decision?.impact ?? {
-            environment: 'local',
-            reversibility: 'reversible',
-            affected_resources: [claim.task.worktree_path],
-          },
+          impact: resolvedImpact,
           workflow_digest: claim.task.package_digest,
           constraints: effectiveConstraints,
           missing_information: [],
-          initial_status: verifyRecovery === undefined ? 'PROCESSING' : 'WAITING_HUMAN',
+          initial_status: 'PROCESSING',
         },
         new Date().toISOString(),
         c,

@@ -172,6 +172,8 @@ function hasConflictingDecisions(input: DecisionAcceptanceInput, now: number): b
   return answers.size > 1
 }
 
+const REVERSIBILITY_RANK = { reversible: 0, partially_reversible: 1, irreversible: 2 } as const
+
 function policyRuleMatches(
   rule: DelegationPolicyVersion['rules'][number],
   request: DecisionRequest,
@@ -180,7 +182,7 @@ function policyRuleMatches(
     fieldMatches(rule.decision_kinds, request.kind) &&
     fieldMatches(rule.actions, request.action_category) &&
     fieldMatches(rule.environments, request.impact.environment) &&
-    rule.reversibility === request.impact.reversibility &&
+    REVERSIBILITY_RANK[request.impact.reversibility] <= REVERSIBILITY_RANK[rule.reversibility] &&
     resourcesMatch(rule.resource_selectors, request.impact.affected_resources) &&
     policyImpactLimitsMatch(rule, request)
   )
@@ -636,12 +638,17 @@ function evaluateDecision(
     return denied(input, '任务控制状态或预算不允许自动接纳')
   if (input.proposal.recommendation !== 'answer')
     return ownerRequired(input, `本切片不接受 ${input.proposal.recommendation} 型提案`)
-  if (
+  const isScopeExpansion =
     input.request.constraints.some((item) => item.startsWith('scope_expansion:')) ||
     /(?:^|[._:/-])scope[._:/-]?expan/i.test(input.request.action_category) ||
     /(?:^|[._:/-])scope[._:/-]?expan/i.test(input.request.decision_key)
-  ) {
-    return ownerRequired(input, '受管 scope_paths 扩圈决策必须由人工显式确认')
+  const isExpandableScopeExpansion =
+    isScopeExpansion && input.request.constraints.includes('scope_expansion:expandable')
+  if (isScopeExpansion && !isExpandableScopeExpansion) {
+    return ownerRequired(
+      input,
+      '受管 scope_paths 扩圈超出工作流边界或命中保护路径，必须由人工显式确认',
+    )
   }
   if (input.proposal.unresolved_conflicts.length > 0 || input.proposal.missing_authority.length > 0)
     return ownerRequired(input, '提案仍有未解决冲突或缺失授权')
@@ -731,8 +738,15 @@ function evaluateDecision(
   }
 
   const approvalRequest = input.request.kind === 'approval'
+  if (isExpandableScopeExpansion && (!refs.value.policyReferenced || refs.value.policy === null)) {
+    return ownerRequired(input, '受管 scope_paths 自动扩圈必须引用有效 DelegationPolicy')
+  }
   if (refs.value.policyReferenced && refs.value.policy !== null) {
-    if (!approvalRequest && input.request.impact.reversibility !== 'reversible')
+    if (
+      !approvalRequest &&
+      !isExpandableScopeExpansion &&
+      input.request.impact.reversibility !== 'reversible'
+    )
       return ownerRequired(input, 'E1/E2 自动委托只允许可逆影响，当前影响不可逆')
     const matching = refs.value.policy.rules.filter((rule) =>
       policyRuleMatches(rule, input.request),
@@ -744,6 +758,19 @@ function evaluateDecision(
     const delegated = matching.filter((rule) => rule.mode === 'delegated')
     if (approvalRequest && delegated.some((rule) => !exactApprovalRule(rule)))
       return ownerRequired(input, '审批类委托必须使用精确的动作、环境与资源范围，不能使用通配符')
+    if (
+      isExpandableScopeExpansion &&
+      delegated.some(
+        (rule) =>
+          !rule.resource_selectors.every(
+            (selector) => selector.startsWith('scope:') && selector.length > 6,
+          ),
+      )
+    )
+      return ownerRequired(
+        input,
+        'scope_paths 自动扩圈委托必须使用精确的 scope: 选择器，不能使用通配符 *',
+      )
     const defaults = new Set(
       delegated
         .map((rule) => rule.default_option_id)

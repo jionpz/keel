@@ -43,7 +43,11 @@
 ### `ProjectDecision` & `DelegationPolicy`
 
 - **`ProjectDecision`（项目决定）**：经人工明确确认并落入 `managed_project_decision` 的持久化项目规则，带生效时间窗与版本链，作为天问自动接纳的事实依据。
-- **`DelegationPolicy`（委托策略）**：用户确认的可复用权限范围，规定哪些决定/动作可由天问代决、需要哪些证据，以及何时必须升级 owner。
+- **`DelegationPolicy`（委托策略）**：用户确认的可复用权限范围，规定哪些决定/动作可由天问代决、需要哪些证据，以及何时必须升级 owner（支持通过高自治预设 `high-autonomy` 开启）。
+
+### `AutonomyPreset`（自治预设）
+
+**定义**：仓库级风险基线开关（`conservative` | `high_autonomy`）。`conservative` 保留静态敏感路径/文件数红线；`high_autonomy` 由所有者显式开启，将 `.github/workflows/**`、`migrations/**`、`docs/schemas/**` 转为 `elevated_review` 强评审门禁，并在配套 `DelegationPolicy` 下开放可逆技术决策与 workflow 内 scope 扩展。
 
 ### 天问（Tianwen）
 

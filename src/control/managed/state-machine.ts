@@ -727,6 +727,13 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     to: 'WAITING_HUMAN',
     guardText: '暂停态对账发现分支头变更越权或超限，升级人工',
   },
+  {
+    id: 'MT-059',
+    from: 'PR_CHECKS_FAILED',
+    trigger: 'AutoReobserve',
+    to: 'CHECKING',
+    guardText: '检查未触发或观测超时在授权与现场有效时自动重观测一次',
+  },
 ] as const
 
 export type ManagedWorkflowTrigger = (typeof MANAGED_WORKFLOW_TRANSITIONS)[number]['trigger']

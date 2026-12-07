@@ -960,7 +960,9 @@ async function runClaimedManagedTicket(
       changedDiffDigest: changedDiff.value,
     })
     if (!verifyGate.ok) return verifyGate
-    if (verifyGate.value !== null) return ok(verifyGate.value)
+    if (verifyGate.value !== null) {
+      return resumeAfterDecision(worker, ok(verifyGate.value), claim.task.id)
+    }
   }
 
   let finalResult = effectiveResult

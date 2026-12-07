@@ -18,6 +18,8 @@ import {
   type RepoElevatedReviewPolicy,
 } from '../../shared/redline-policy.js'
 import type { RepoActionBinding } from './action-store.js'
+import { hasDelegatedScopeExpansionAuthority } from './autonomy-policy.js'
+import { listDelegationPoliciesInTx } from './decision-store.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
 import { buildTicketContext } from './ticket-context.js'
 import {
@@ -386,12 +388,25 @@ export async function validateExecuteStageResult(input: {
           (path) =>
             isSupportingOnlyPath(path) || reviewFindingPaths.some((ref) => scopeAllows(ref, path)),
         )
-      if (allAllowableAutoExpand) {
+      const delegatedScopeAuthorized =
+        !allAllowableAutoExpand &&
+        allWithinWorkflow &&
+        !hitsProtected &&
+        repoBinding?.autonomy_preset === 'high_autonomy' &&
+        hasDelegatedScopeExpansionAuthority(
+          claim.task.repo_id,
+          outside,
+          new Date().toISOString(),
+          await asRole('keel_control', (c) => listDelegationPoliciesInTx(c, claim.task.repo_id)),
+        )
+      if (allAllowableAutoExpand || delegatedScopeAuthorized) {
         autoExpandExecuteScope = {
           paths: outside,
-          reason: outside.every((path) => isSupportingOnlyPath(path))
-            ? 'supporting_only_auto_expand'
-            : 'review_finding_auto_expand',
+          reason: allAllowableAutoExpand
+            ? outside.every((path) => isSupportingOnlyPath(path))
+              ? 'supporting_only_auto_expand'
+              : 'review_finding_auto_expand'
+            : 'delegated_policy_auto_expand',
         }
       } else {
         const failed = await failStage(
@@ -780,27 +795,47 @@ export async function validateReviewStageResult(input: {
             },
           ),
         )
-        let elevatedOutcome: Awaited<ReturnType<ManagedTicketStageWorker['run']>>
-        try {
-          elevatedOutcome = await stageWorker.run({
-            ...stageInput,
-            attempt_id: `${stageId}:elevated:${pass}`,
-            context: elevatedContext,
-            model_profile_override: governance.profile,
-          })
-        } catch (error) {
+        let elevatedOutcome: Awaited<ReturnType<ManagedTicketStageWorker['run']>> | null = null
+        let elevatedThrown: string | null = null
+        for (let elevatedAttempt = 1; elevatedAttempt <= 2; elevatedAttempt++) {
+          elevatedThrown = null
+          try {
+            elevatedOutcome = await stageWorker.run({
+              ...stageInput,
+              attempt_id:
+                elevatedAttempt === 1
+                  ? `${stageId}:elevated:${pass}`
+                  : `${stageId}:elevated:${pass}:retry-${elevatedAttempt - 1}`,
+              context: elevatedContext,
+              model_profile_override: governance.profile,
+            })
+          } catch (error) {
+            elevatedThrown = error instanceof Error ? error.message : '加审执行异常'
+            if (elevatedAttempt === 1) continue
+            break
+          }
+          stageUsage = combineVerificationUsage(
+            stageUsage,
+            elevatedOutcome.ok ? elevatedOutcome.value.usage : elevatedOutcome.usage,
+          )
+          if (
+            !elevatedOutcome.ok &&
+            elevatedAttempt === 1 &&
+            ['HARNESS_UNAVAILABLE', 'RUN_TIMEOUT'].includes(elevatedOutcome.error.kind)
+          ) {
+            continue
+          }
+          break
+        }
+        if (elevatedThrown !== null || elevatedOutcome === null) {
           elevatedUnavailable = {
             head_sha: after.head,
             profile: governance.profile,
             pass,
-            reason: error instanceof Error ? error.message : '加审执行异常',
+            reason: elevatedThrown ?? '加审执行异常',
           }
           break
         }
-        stageUsage = combineVerificationUsage(
-          stageUsage,
-          elevatedOutcome.ok ? elevatedOutcome.value.usage : elevatedOutcome.usage,
-        )
         if (!elevatedOutcome.ok) {
           elevatedUnavailable = {
             head_sha: after.head,

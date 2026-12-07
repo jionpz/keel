@@ -517,7 +517,7 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
       }),
     ).toMatchObject({ ok: true, value: { status: 'SUCCEEDED' } })
 
-    // 超时导致 PR_CHECKS_FAILED (failure_kind = 'CHECK_TIMEOUT')
+    // 超时导致 PR_CHECKS_FAILED (failure_kind = 'CHECK_TIMEOUT')，仅触发单次 MT-059 自动重观测而非 CI 代码返工
     const timedOut = await runCheckGatewayOnce({
       checks,
       now: () => '2026-11-11T00:05:00.000Z',
@@ -525,7 +525,7 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
     expect(timedOut.ok && timedOut.value?.status).toBe('FAILED')
     expect(await recoverFailedPrChecks({ taskId: seeded.taskId })).toEqual({
       ok: true,
-      value: null,
+      value: { taskId: seeded.taskId, status: 'CHECKING', stage: 'land' },
     })
 
     // 远端 HEAD 不等于 expectedParentSha 时拒绝推送
@@ -856,7 +856,7 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
     expect(notTriggered.ok && notTriggered.value?.error).toContain('CHECK_NOT_TRIGGERED:')
     expect(await recoverFailedPrChecks({ taskId: seeded.taskId })).toEqual({
       ok: true,
-      value: null,
+      value: { taskId: seeded.taskId, status: 'CHECKING', stage: 'land' },
     })
   })
 })

@@ -7,6 +7,7 @@ import {
   reconcileUncertainActions,
 } from '../control/managed/action-gateway.js'
 import { listActions, retryAction } from '../control/managed/action-store.js'
+import { publishHighAutonomyPolicy } from '../control/managed/autonomy-policy.js'
 import {
   answerCheckReobservation,
   requestCheckReobservation,
@@ -313,8 +314,50 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         return
       }
       case 'policy-publish': {
-        if (rest[0]?.startsWith('--'))
-          throw new Error('用法：managed policy-publish <policy JSON> --owner OWNER --confirm')
+        if (rest[0]?.startsWith('--')) {
+          const flags = parseFlags(
+            rest,
+            ['preset', 'project', 'owner', 'confirm', 'required-checks', 'expires-at'],
+            ['confirm'],
+          )
+          if (!flags.has('confirm')) throw new Error('policy-publish 需要显式 --confirm')
+          const preset = required(flags, 'preset')
+          if (preset !== 'high-autonomy' && preset !== 'high_autonomy') {
+            throw new Error('--preset 只支持 high-autonomy')
+          }
+          const projectId = uuid(required(flags, 'project'), '--project')
+          const owner = required(flags, 'owner')
+          const rawChecks = optional(flags, 'required-checks')
+          const requiredChecks =
+            rawChecks === undefined
+              ? undefined
+              : rawChecks
+                  .split(',')
+                  .map((item) => item.trim())
+                  .filter((item) => item !== '')
+          if (
+            rawChecks !== undefined &&
+            (requiredChecks === undefined || requiredChecks.length === 0)
+          ) {
+            throw new Error('--required-checks 必须包含至少一个非空检查名')
+          }
+          const expiresAt = optional(flags, 'expires-at')
+          const result = await publishHighAutonomyPolicy({
+            projectId,
+            owner,
+            now: new Date().toISOString(),
+            ...(requiredChecks === undefined ? {} : { requiredChecks }),
+            ...(expiresAt === undefined ? {} : { validUntil: expiresAt }),
+          })
+          if (!result.ok) throw new Error(result.error.detail)
+          printJson(result.value)
+          return
+        }
+        if (rest.length === 0) {
+          throw new Error(
+            '用法：managed policy-publish <policy JSON> --owner OWNER --confirm | managed policy-publish --preset high-autonomy --project UUID --owner OWNER --confirm [--required-checks a,b] [--expires-at ISO]',
+          )
+        }
         const flags = parseFlags(rest.slice(1), ['owner', 'confirm'], ['confirm'])
         if (!flags.has('confirm')) throw new Error('policy-publish 需要显式 --confirm')
         const body = readJsonFile(rest[0] ?? '', 'delegation policy')
