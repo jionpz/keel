@@ -84,7 +84,7 @@ jobs:
         shell: bash
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git xz-utils
+          apt-get install -y --no-install-recommends ca-certificates curl git libatomic1 xz-utils
           rm -rf /var/lib/apt/lists/*
           git --version | grep -Eq '^git version 2\.34\.1\b'
 
