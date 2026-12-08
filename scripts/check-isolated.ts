@@ -81,7 +81,7 @@ async function main(): Promise<void> {
   await Promise.all([home, tmpdir, socket].map((path) => mkdir(path, { mode: 0o700 })))
   const env = buildIsolatedCheckEnv(home, tmpdir)
   env.KEEL_DATABASE_URL = `postgres://keel@localhost/keel_verify?host=${encodeURIComponent(socket)}`
-  env.DATABASE_URL = env.KEEL_DATABASE_URL
+  delete env.DATABASE_URL
   env.KEEL_BLOB_DIR = join(home, '.keel', 'blob')
   let active: ChildProcess | undefined
   const onInterrupt = () => active?.kill('SIGTERM')

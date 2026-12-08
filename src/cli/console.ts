@@ -61,7 +61,12 @@ import {
   resumeManagedTicket,
 } from '../control/managed/ticket-control.js'
 import { retryManagedWorkflow } from '../control/managed/workflow-runtime.js'
-import { asRole, closePool, redactedConnectionString } from '../fact/db.js'
+import {
+  asRole,
+  closePool,
+  redactedConnectionString,
+  verifyConfiguredKeelDatabase,
+} from '../fact/db.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
 import { resolveGitHubToken } from '../fact/github-auth.js'
 import { GitHubProvider } from '../fact/github-provider.js'
@@ -2714,6 +2719,7 @@ Web 控制台，默认 http://${DEFAULT_HOST}:${DEFAULT_PORT}
   }
 
   const host = parseHost(process.env.KEEL_CONSOLE_HOST)
+  await verifyConfiguredKeelDatabase()
   const resolved = resolveConsoleAuth(process.env)
   const server = await startConsole({ host, auth: { password: resolved.password } })
   const address = server.address()

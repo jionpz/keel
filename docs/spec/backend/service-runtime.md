@@ -151,9 +151,9 @@ pnpm run check
 pnpm run build
 
 # 变更迁移后，使用全新库：
-DATABASE_URL=postgres://localhost/<fresh-db> pnpm exec node-pg-migrate up
-DATABASE_URL=postgres://localhost/<fresh-db> pnpm exec node-pg-migrate down 1
-DATABASE_URL=postgres://localhost/<fresh-db> pnpm exec node-pg-migrate up
+KEEL_DATABASE_URL=postgres://localhost/<fresh-db> pnpm run db:migrate -- up --allow-empty-init
+KEEL_DATABASE_URL=postgres://localhost/<fresh-db> pnpm run db:migrate -- down 1
+KEEL_DATABASE_URL=postgres://localhost/<fresh-db> pnpm run db:migrate -- up
 ```
 
 确定性回归覆盖：

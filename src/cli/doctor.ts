@@ -807,7 +807,7 @@ export async function collectDoctorReport(
 
   if (database.status !== 'ready')
     blockers.push(
-      `数据库 schema 未就绪：${database.detail ?? database.status}（初始化：createdb keel_dev && keel-migrate，或开发环境 pnpm run db:migrate）`,
+      `数据库 schema 未就绪：${database.detail ?? database.status}（请先设置显式 KEEL_DATABASE_URL，初始化：createdb keel_dev && KEEL_DATABASE_URL=postgres://localhost/keel_dev keel-migrate up --allow-empty-init，或开发环境 KEEL_DATABASE_URL=postgres://localhost/keel_dev pnpm run db:migrate -- --allow-empty-init）`,
     )
   if (!selected.available)
     blockers.push(`选定 Harness（${HARNESS_LABEL[selected.id]}）不可用：${selected.binary}`)

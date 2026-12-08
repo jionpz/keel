@@ -75,7 +75,7 @@ const { Client, Pool } = require('pg')
 const installDir = process.env.KEEL_TEST_INSTALL_DIR
 const mode = process.env.KEEL_TEST_WORKER_MODE || 'healthy'
 const manifest = JSON.parse(readFileSync(join(installDir, 'RELEASE_MANIFEST.json'), 'utf8'))
-const dbUrl = process.env.KEEL_DATABASE_URL || process.env.DATABASE_URL
+const dbUrl = process.env.KEEL_DATABASE_URL
 const pool = new Pool({ connectionString: dbUrl })
 const lockClient = new Client({ connectionString: dbUrl })
 

@@ -271,7 +271,8 @@ describe('JT-07 doctor', () => {
     )
     expect(report.ok).toBe(false)
     expect(report.database.detail).toBe('postgres://*** connection refused')
-    expect(report.blockers.join('\n')).toContain('createdb keel_dev && keel-migrate')
+    expect(report.blockers.join('\n')).toContain('KEEL_DATABASE_URL=')
+    expect(report.blockers.join('\n')).toContain('keel-migrate up --allow-empty-init')
   })
 
   it('开启 elevated_review 的仓库加审 profile 缺失时在 doctor 中阻断，配置有效时通过', async () => {

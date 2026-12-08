@@ -47,6 +47,11 @@ pnpm exec tsx scripts/release-manifest.ts generate-stage "$stage" \
   test -x node_modules/.bin/node-pg-migrate
   node dist/cli/index.js --help >/dev/null
   node dist/cli/index.js --version >/dev/null
+  node dist/cli/index.js db-migrate --help >/dev/null
+  if env -u KEEL_DATABASE_URL DATABASE_URL="postgres://localhost/business_db" node dist/cli/index.js db-migrate up >/dev/null 2>&1; then
+    echo "✗ 安装包在缺少 KEEL_DATABASE_URL 时未拒绝 DATABASE_URL 回退" >&2
+    exit 1
+  fi
 )
 echo "✓ candidate: production dependencies, migrations and compiled CLI verified"
 

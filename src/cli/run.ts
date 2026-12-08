@@ -14,6 +14,7 @@ import { readRuntimeVersion } from '../shared/runtime-version.js'
 import { consoleMain } from './console.js'
 import { doctorMain } from './doctor.js'
 import { managedMain } from './managed.js'
+import { migrateMain } from './migrate.js'
 import { registerRepoMain } from './register-repo.js'
 import { serveMain, serviceHealthMain, serviceStatusMain } from './service.js'
 import { statusMain } from './status.js'
@@ -30,6 +31,7 @@ export const HELP = `keel — AI Engineering Runtime CLI
   service-status [--stale-ms <ms>]             只读角色、队列与恢复状态
   service-health [--json]                      无副作用健康检查（非健康时退出 1）
   doctor [--harness omp|claude|pi|codex] [--scope full|ticket] [--json]    Harness/平台/数据库就绪矩阵
+  db-migrate [up|down|...] [--allow-empty-init]   仅面向经确认 KEEL_DATABASE_URL 执行受控迁移
   managed <ticket-*|policy-*|workflow-*|action-*|rule-promote>   ticket、授权生命周期、路线图、受控 PR、required checks 与规则提升
   console                          观测与人工控制面板(默认 http://127.0.0.1:4321)
   register-repo <remoteUrl> [--default-branch <name>] [--local-path <dir>] [--issue-label <name>] [--route-package <file>]   注册 managed 仓库；可配置本地目录、扫描 label 与策略
@@ -62,6 +64,9 @@ export async function dispatch(argv: readonly string[]): Promise<void> {
       return
     case 'doctor':
       await doctorMain(rest)
+      return
+    case 'db-migrate':
+      await migrateMain(rest)
       return
     case 'managed':
       await managedMain(rest)

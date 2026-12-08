@@ -25,7 +25,8 @@ import {
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { Result } from '../../contracts/errors.js'
-import { asRole } from '../../fact/db.js'
+import { asRole, verifyConfiguredKeelDatabase } from '../../fact/db.js'
+import { runControlledMigrations } from '../../fact/db-migrate.js'
 import {
   acquireResidentLock,
   RESIDENT_LOCK_CLASS_ID,
@@ -357,17 +358,11 @@ async function defaultInstallArtifact(input: {
 }
 
 async function defaultRunMigrations(input: { readonly installDir: string }): Promise<void> {
-  const migrateBin = join(input.installDir, 'node_modules', '.bin', 'node-pg-migrate')
-  if (!existsSync(migrateBin)) {
-    throw new Error(`缺少迁移工具: ${migrateBin}`)
-  }
-  const dbUrl = process.env.KEEL_DATABASE_URL ?? process.env.DATABASE_URL
-  if (!dbUrl) {
-    throw new Error('缺少 KEEL_DATABASE_URL / DATABASE_URL，无法执行受控迁移')
-  }
-  await execFileAsync(migrateBin, ['up'], {
+  const activeIdentity = await verifyConfiguredKeelDatabase()
+  await runControlledMigrations({
     cwd: input.installDir,
-    env: { ...process.env, DATABASE_URL: dbUrl },
+    args: ['up'],
+    expectedFingerprint: activeIdentity.fingerprint,
   })
 }
 
