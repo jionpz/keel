@@ -630,8 +630,14 @@ export function receiptFromStage(record: TicketStageRecord): StageReceipt {
 
   if (record.status !== 'RUNNING') {
     if (record.stage === 'execute') {
-      const commit = textOf(result?.commit) ?? record.output_commit
+      const succeeded = record.status === 'SUCCEEDED' || record.status === 'REUSED'
+      const commit = succeeded ? (textOf(result?.commit) ?? record.output_commit) : null
       if (commit) facts.push({ label: '提交', value: shortSha(commit), mono: true })
+      else {
+        const checkpointSha = textOf(recordOf(evidence?.execute_checkpoint)?.head_commit)
+        if (checkpointSha)
+          facts.push({ label: '候选存档', value: shortSha(checkpointSha), mono: true })
+      }
       if (recordOf(record.evidence)?.adopted_commit !== undefined) {
         facts.push({ label: '来源', value: '采纳已有提交' })
       }
@@ -1045,7 +1051,11 @@ function stageFactsForTimeline(
   if (inputSha)
     facts.push({ label: '输入提交', value: shortSha(inputSha), mono: true, title: inputSha })
   if (options.output) {
-    const outSha = textOf(payload.outputCommit ?? stage?.output_commit)
+    const isSucceededStage =
+      stage === null || stage.status === 'SUCCEEDED' || stage.status === 'REUSED'
+    const outSha = isSucceededStage
+      ? textOf(payload.outputCommit ?? stage?.output_commit)
+      : textOf(payload.outputCommit)
     if (outSha)
       facts.push({ label: '产出提交', value: shortSha(outSha), mono: true, title: outSha })
   }
@@ -1647,9 +1657,11 @@ export function buildTicketChatMessages(
       }
     } else if (!text) {
       if (st.stage === 'execute') {
-        text = st.output_commit
-          ? `已完成开发实现（产出提交 ${shortSha(st.output_commit)}）。`
-          : '已完成开发实现。'
+        const succeeded = st.status === 'SUCCEEDED' || st.status === 'REUSED'
+        text =
+          succeeded && st.output_commit
+            ? `已完成开发实现（产出提交 ${shortSha(st.output_commit)}）。`
+            : '已完成开发实现。'
       } else if (st.stage === 'verify') {
         text = checks.length > 0 ? `全部 ${checks.length} 项验证检查通过。` : '验证检查已通过。'
       } else if (st.stage === 'review') {

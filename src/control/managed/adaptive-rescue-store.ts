@@ -230,8 +230,12 @@ export async function computeRichProgressSnapshotInTx(
   ).rows
 
   const latestOutputCommit =
-    stageRows.find((r) => typeof r.output_commit === 'string' && r.output_commit.length > 0)
-      ?.output_commit ?? null
+    stageRows.find(
+      (r) =>
+        (r.status === 'SUCCEEDED' || r.status === 'REUSED') &&
+        typeof r.output_commit === 'string' &&
+        r.output_commit.length > 0,
+    )?.output_commit ?? null
   const stageRunCount = stageRows.length
 
   const verifiedGates = Array.from(

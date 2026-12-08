@@ -14,11 +14,7 @@ import type { ToolPolicyDocument } from '../../execution/tool-policy.js'
 import { asRole } from '../../fact/db.js'
 import type { JstackTicketPackage, ManagedTicketStageResult } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
-import {
-  COMMIT_POLICY_COLUMNS,
-  commitPolicyFromRow,
-  validateManagedCommitList,
-} from '../../shared/commit-policy.js'
+import { COMMIT_POLICY_COLUMNS, commitPolicyFromRow } from '../../shared/commit-policy.js'
 import { MANAGED_STAGE_TIMEOUT_MS } from '../../shared/managed-limits.js'
 import {
   coversLocalProjectChecks,
@@ -34,8 +30,6 @@ import {
   failedChecks,
   failNonVerifyHarnessUnavailable,
   failStage,
-  formatScopeViolationDetail,
-  isolationViolations,
   isVerifyEnvMissingToolsFailure,
   lastDecisionFromHandoff,
   loadTicketPackage,
@@ -56,12 +50,9 @@ import {
   MANAGED_TICKET_REWORK_LIMIT,
   verifyCheckFailure,
   verifyRecoveryRemaining,
+  verifyWorktreeCommitProvenance,
 } from './ticket-rework.js'
-import {
-  scopeAllows,
-  type WorkflowNodeReference,
-  workflowNodeForTicketInTx,
-} from './ticket-scope.js'
+import { type WorkflowNodeReference, workflowNodeForTicketInTx } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   expectedInputCommit,
@@ -71,12 +62,8 @@ import {
   withManagedTicketClaim,
 } from './ticket-store.js'
 import {
-  changedFiles,
   commitMessage,
-  diffDigest,
   inspectTicketWorktree,
-  isAncestor,
-  listCommitsInRange,
   resolveCommit,
   type TicketWorktreeState,
 } from './ticket-workspace.js'
@@ -214,6 +201,7 @@ export async function failVerifyRunner(
 export async function assessTicketResumeWorktree(
   c: PoolClient,
   task: ManagedTicketTask,
+  options: { readonly mode?: 'autonomous' | 'operator_explicit' } = {},
 ): Promise<TicketResumeWorktreeAssessment> {
   const previous = await listManagedTicketStagesInTx(c, task.id)
   const expectedInput = expectedInputCommit(task, previous)
@@ -273,11 +261,20 @@ export async function assessTicketResumeWorktree(
   if (
     task.current_stage === 'execute' &&
     worktree.value.clean &&
-    worktree.value.head !== expectedInput &&
-    (await isAncestor(worktree.value.path, expectedInput, worktree.value.head))
+    worktree.value.head !== expectedInput
   ) {
-    const changed = await changedFiles(worktree.value.path, expectedInput, worktree.value.head)
-    if (changed.ok && changed.value.length > 0) {
+    const repoBinding = await getRepoBinding(task.repo_id)
+    const provenance = await verifyWorktreeCommitProvenance({
+      task,
+      previous,
+      workflowNode,
+      repoBinding,
+      expectedInput,
+      worktree: worktree.value,
+      mode: options.mode ?? 'operator_explicit',
+      dbClient: c,
+    })
+    if (provenance.ok) {
       return { kind: 'adoptable_commit', expectedInput, head: worktree.value.head }
     }
   }
@@ -298,6 +295,7 @@ export async function adoptManagedTicketCommitInTx(
   c: PoolClient,
   task: ManagedTicketTask,
   now: string,
+  options: { readonly mode?: 'autonomous' | 'operator_explicit' } = {},
 ): Promise<Result<{ readonly commit: string; readonly attempt: number }>> {
   if (task.current_stage !== 'execute') {
     return err(
@@ -318,74 +316,32 @@ export async function adoptManagedTicketCommitInTx(
   const expectedInput = expectedInputCommit(task, previous)
   const worktree = await inspectTicketWorktree(task.worktree_path)
   if (!worktree.ok) return err(makeError('WORKSPACE_ERROR', worktree.error.detail))
-  const isolated = await isolationViolations(worktree.value.path)
-  if (!isolated.ok) return isolated
-  if (!worktree.value.clean) {
-    return err(
-      makeError(
-        'WORKSPACE_ERROR',
-        'WORKTREE_DIRTY: worktree 仍有未提交改动，无法按成品 commit 采纳；请先提交或使用 --reset-worktree 备份重置',
-      ),
-    )
+  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
+  const repoBinding = await getRepoBinding(task.repo_id)
+  const provenance = await verifyWorktreeCommitProvenance({
+    task,
+    previous,
+    workflowNode,
+    repoBinding,
+    expectedInput,
+    worktree: worktree.value,
+    mode: options.mode ?? 'operator_explicit',
+    dbClient: c,
+    now,
+  })
+  if (!provenance.ok) {
+    const errKind: ErrorKind = [
+      'NO_NEW_COMMIT',
+      'EMPTY_DELTA',
+      'SCOPE_VIOLATION',
+      'COMMIT_POLICY_VIOLATION',
+    ].includes(provenance.reasonCode)
+      ? 'STAGE_GATE_FAILED'
+      : 'WORKSPACE_ERROR'
+    return err(makeError(errKind, provenance.detail))
   }
   const head = worktree.value.head
-  if (head === expectedInput) {
-    return err(
-      makeError('STAGE_GATE_FAILED', `worktree HEAD ${head} 与绑定输入一致，没有可采纳的新 commit`),
-    )
-  }
-  if (!(await isAncestor(worktree.value.path, expectedInput, head))) {
-    return err(
-      makeError(
-        'WORKSPACE_ERROR',
-        `WORKTREE_DRIFT: worktree HEAD ${head} 不是绑定输入 ${expectedInput} 的后代，拒绝采纳`,
-      ),
-    )
-  }
-  const delta = await changedFiles(worktree.value.path, expectedInput, head)
-  if (!delta.ok) return delta
-  if (delta.value.length === 0) {
-    return err(makeError('STAGE_GATE_FAILED', '成品 commit 相对绑定输入没有文件改动，拒绝采纳'))
-  }
-  const changedDiff = await diffDigest(worktree.value.path, task.baseline_commit, head)
-  if (!changedDiff.ok) return changedDiff
-
-  const workflowNode = await workflowNodeForTicketInTx(c, task.id)
-  if (workflowNode !== null) {
-    const allChanged = await changedFiles(worktree.value.path, task.baseline_commit, head)
-    if (!allChanged.ok) return allChanged
-    const outside = allChanged.value.filter(
-      (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
-    )
-    if (outside.length > 0) {
-      return err(
-        makeError(
-          'STAGE_GATE_FAILED',
-          formatScopeViolationDetail({
-            context: '成品 commit',
-            taskId: task.id,
-            allowedScopes: workflowNode.scope_paths,
-            workflowScopes: workflowNode.workflow_scope_paths,
-            outside,
-            suggestAdoptCommit: true,
-          }),
-        ),
-      )
-    }
-  }
-
-  const repoBinding = await getRepoBinding(task.repo_id)
-  const repoCommitPolicy = repoBinding?.commit_policy ?? {}
-  if (Object.keys(repoCommitPolicy).length > 0) {
-    const commits = await listCommitsInRange(worktree.value.path, expectedInput, head)
-    if (!commits.ok) return commits
-    const policyCheck = validateManagedCommitList(repoCommitPolicy, commits.value)
-    if (!policyCheck.ok) {
-      return err(
-        makeError('STAGE_GATE_FAILED', `COMMIT_POLICY_VIOLATION: ${policyCheck.error.detail}`),
-      )
-    }
-  }
+  const changedDiff = { ok: true as const, value: provenance.value.diffDigestValue }
 
   const projectBinding = parseProjectVerificationBinding(task.project_verification)
   if (!projectBinding.ok) return projectBinding

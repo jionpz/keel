@@ -932,20 +932,39 @@ describe('天问主动自治监督者 (#364)', () => {
     await git(
       taskA.value.worktree_path,
       '-c',
-      'user.name=Keel Test',
+      'user.name=Keel Managed Executor',
       '-c',
-      'user.email=keel@example.test',
+      'user.email=keel-managed@invalid',
       'commit',
       '-m',
       'feat: unconfirmed worktree commit',
     )
     const commitToAdopt = await git(taskA.value.worktree_path, 'rev-parse', 'HEAD')
-    await asOwner((c) =>
-      c.query(
+    await asOwner(async (c) => {
+      await c.query(
         `UPDATE managed_ticket_task SET status='PAUSED', last_error='INTERRUPTED' WHERE id=$1`,
         [a.taskId],
-      ),
-    )
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_stage(
+           id, task_id, stage, attempt, status, package_digest, baseline_commit,
+           input_commit, input_digest, gate_digest, error, ended_at
+         ) VALUES($1,$2,'execute',1,'FAILED',$3,$4,$4,$5,$6,'INTERRUPTED',now())`,
+        [
+          randomUUID(),
+          a.taskId,
+          taskA.value.package_digest,
+          taskA.value.baseline_commit,
+          sha256Text('in'),
+          sha256Text('gate'),
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_event(task_id,type,payload)
+         VALUES($1,'ManagedTicketAttemptStarted',$2::jsonb)`,
+        [a.taskId, JSON.stringify({ stage: 'execute', attempt: 1 })],
+      )
+    })
 
     const decideAdopt: ManagedTicketDecisionRunner = async (input) => {
       const parsed = JSON.parse(

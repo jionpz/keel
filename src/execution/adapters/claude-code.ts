@@ -13,6 +13,7 @@ import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   HarnessDescriptor,
   RunHandle,
+  RunHooks,
   RunResult,
   RunSpec,
 } from '../../contracts/harness-adapter.js'
@@ -22,6 +23,7 @@ import {
   BaseCliHarnessAdapter,
   type CliAdapterOptions,
   type CliRunState,
+  createCliProgressTracker,
   renderContextPrompt,
   spawnCliProcess,
 } from './base-cli-adapter.js'
@@ -117,7 +119,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
     }
   }
 
-  async startRun(spec: RunSpec): Promise<Result<RunHandle>> {
+  async startRun(spec: RunSpec, hooks?: RunHooks): Promise<Result<RunHandle>> {
     if (spec.model !== undefined && spec.model.trim() === '') {
       return err(makeError('CAPABILITY_UNSUPPORTED', 'RunSpec.model 不能为空白；空白不等于未指定'))
     }
@@ -157,7 +159,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
         proc: null,
         promise: Promise.resolve(ok({} as RunResult)),
       }),
-      (state) => this.exec(spec, state, tools.value),
+      (state) => this.exec(spec, state, tools.value, hooks),
     )
   }
 
@@ -165,6 +167,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
     spec: RunSpec,
     state: ClaudeRunState,
     tools: readonly string[],
+    hooks?: RunHooks,
   ): Promise<Result<RunResult>> {
     const prompt = renderContextPrompt(spec)
     const requestedModel = spec.model !== undefined ? spec.model.trim() : this.model?.trim()
@@ -176,15 +179,17 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       tools,
     }
     const argv = buildClaudeArgv(spec, argvOpts)
+    const progress = createCliProgressTracker<{ readonly kind: string; readonly at: number }>(
+      hooks,
+      'message_update',
+    )
 
     const proc = await spawnCliProcess(
       this.bin,
       argv,
       spec.workspace.path,
       this.opts.spawnFn,
-      (p) => {
-        state.proc = p
-      },
+      (p) => progress.onSpawn(p, state, true),
       undefined,
       this.opts.env,
     )

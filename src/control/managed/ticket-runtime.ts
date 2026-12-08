@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { hostname } from 'node:os'
 import { makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketStageInput } from '../../contracts/managed.js'
 import type { ProjectCheck } from '../../contracts/project-verification.js'
@@ -54,6 +55,7 @@ import {
   TICKET_STAGE_ORDER,
   ticketStageAt,
   ticketStageIndex,
+  tryRepairCosmeticStageReceipt,
   validateTicketStageResult,
 } from './ticket-protocol.js'
 import {
@@ -68,11 +70,14 @@ import {
 } from './ticket-resume.js'
 import {
   authorizedVerifyFailures,
+  buildExecuteWorktreeCheckpoint,
   type CommitPolicyReworkHandoff,
   ciReworkForInput,
   commitPolicyReworkForTask,
   decisionRecoveryForExecute,
   dispatchApprovedVerifyRework,
+  type ExecuteWorktreeCheckpoint,
+  extractExecuteCheckpoint,
   hasExecuteEvidence,
   hasManualResumeAfterVerifyFailure,
   interruptedExecuteRecovery,
@@ -81,6 +86,7 @@ import {
   type PrReworkHandoff,
   pendingVerifyFailure,
   prReworkForInput,
+  readProtocolRecoveryBudget,
   verifyRecoveryHistory,
 } from './ticket-rework.js'
 import { expandManagedTicketScopeInTx, workflowNodeForTicketInTx } from './ticket-scope.js'
@@ -98,8 +104,10 @@ import {
   withManagedTicketClaim,
 } from './ticket-store.js'
 import {
+  type ActiveWriterProcessInfo,
   changedFiles,
   configureWorktreeCommitAuthor,
+  confirmWriterProcessExited,
   diffDigest,
   inspectTicketWorktree,
 } from './ticket-workspace.js'
@@ -205,6 +213,19 @@ async function runClaimedManagedTicket(
     listManagedTicketStagesInTx(c, claim.task.id),
   )
   const expectedInput = expectedInputCommit(claim.task, previous)
+  const activeWriter = objectRecord(
+    objectRecord(claim.task.handoff)?.active_writer,
+  ) as ActiveWriterProcessInfo | null
+  const writerExit = await confirmWriterProcessExited(activeWriter)
+  if (writerExit !== 'confirmed_exited') {
+    return pauseTicketWithError(
+      claim,
+      'WORKSPACE_ERROR',
+      writerExit === 'still_running'
+        ? 'ACTIVE_WRITER_RUNNING: 前序执行进程仍在运行，隔离工作区禁止并发启动新 attempt'
+        : 'ACTIVE_WRITER_UNCERTAIN: 无法确认前序执行进程已退出，隔离现场并暂停恢复',
+    )
+  }
   const worktree = await inspectTicketWorktree(claim.task.worktree_path)
   if (!worktree.ok) return pauseTicketWithError(claim, 'WORKSPACE_ERROR', worktree.error.detail)
   const isolated = await isolationViolations(worktree.value.path)
@@ -581,11 +602,16 @@ async function runClaimedManagedTicket(
       ],
     )
     if (recovery !== null) {
+      const checkpoint = stage === 'execute' ? extractExecuteCheckpoint(claim.task, previous) : null
+      const isTimeoutOrLease =
+        recovery.previousError === 'RUN_TIMEOUT' || recovery.previousError === 'owner lease expired'
       await ticketEvent(
         c,
         claim.task.id,
         recovery.decisionRequestId === undefined
-          ? 'ManagedTicketTimeoutRecovery'
+          ? checkpoint !== null && !isTimeoutOrLease
+            ? 'ManagedTicketCheckpointRecovered'
+            : 'ManagedTicketTimeoutRecovery'
           : 'ManagedTicketDecisionRecovery',
         {
           stageId,
@@ -597,6 +623,12 @@ async function runClaimedManagedTicket(
           worktreeState: recovery.worktreeState,
           changedFiles: recovery.changedFiles,
           dirtyDigest: recovery.dirtyDigest,
+          ...(checkpoint === null
+            ? {}
+            : {
+                checkpointDigest: checkpoint.checkpoint_digest,
+                pinRef: checkpoint.pin_ref,
+              }),
           ...(recovery.decisionRequestId === undefined
             ? {}
             : {
@@ -626,6 +658,7 @@ async function runClaimedManagedTicket(
   let lastProgressAt = 0
   let progressWrite: Promise<unknown> | null = null
   let progressClosed = false
+  let observedWriter: ActiveWriterProcessInfo | null = null
   const abort = new AbortController()
   const diagnosticProfileRaw = objectRecord(claim.task.handoff)?.diagnostic_profile_override
   const diagnosticProfileOverride =
@@ -635,8 +668,46 @@ async function runClaimedManagedTicket(
   const stageInput: ManagedTicketStageInput = {
     signal: abort.signal,
     onProgress: (event) => {
+      if (progressClosed) return
       const now = Date.now()
-      if (progressClosed || progressWrite !== null || now - lastProgressAt < 10_000) return
+      const eventRec = event as unknown as {
+        readonly kind: string
+        readonly pid?: number
+        readonly pgid?: number
+        readonly startedAt?: string
+      }
+      if (eventRec.kind === 'spawn' && typeof eventRec.pid === 'number') {
+        const writerInfo: ActiveWriterProcessInfo = {
+          stage_id: stageId,
+          attempt: claim.attempt,
+          lease_token: claim.token,
+          control_generation: Number(claim.task.control_generation),
+          pid: eventRec.pid,
+          pgid: typeof eventRec.pgid === 'number' ? eventRec.pgid : eventRec.pid,
+          host: hostname(),
+          started_at:
+            typeof eventRec.startedAt === 'string'
+              ? eventRec.startedAt
+              : new Date(now).toISOString(),
+          exited_confirmed: false,
+        }
+        observedWriter = writerInfo
+        void asRole('keel_control', async (c) => {
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET handoff = COALESCE(handoff, '{}'::jsonb) || jsonb_build_object('active_writer', $3::jsonb)
+             WHERE id=$1 AND lease_token=$2 AND status='RUNNING'`,
+            [claim.task.id, claim.token, JSON.stringify(writerInfo)],
+          )
+          await ticketEvent(c, claim.task.id, 'ManagedTicketWriterSpawned', {
+            stageId,
+            attempt: claim.attempt,
+            ...writerInfo,
+          })
+        }).catch(() => console.warn('[managed-ticket] spawn writer write failed', { stageId }))
+        return
+      }
+      if (progressWrite !== null || now - lastProgressAt < 10_000) return
       lastProgressAt = now
       progressWrite = asRole('keel_control', (c) =>
         c.query(
@@ -706,35 +777,160 @@ async function runClaimedManagedTicket(
   })
   if (!execution.ok) return execution
   if (execution.value.tickResult !== undefined) return ok(execution.value.tickResult)
-  const outcome = execution.value.outcome
-  if (outcome === undefined) {
-    return failStage(claim, stageId, 'HARNESS_UNAVAILABLE', ZERO_USAGE, true, '阶段未返回执行结果')
-  }
-  const projectResults = execution.value.projectResults
-  if (!outcome.ok) {
-    if (stage === 'verify')
-      return failVerifyRunner(claim, stageId, outcome.error, outcome.usage, binding, verifyHistory)
-    if (outcome.error.kind === 'HARNESS_UNAVAILABLE')
+  const captureExecuteCheckpointAndFail = async (
+    errorKind: string,
+    usage: typeof ZERO_USAGE,
+    requestedPause: boolean,
+    detail: string,
+    useHarnessBackoff = false,
+  ): Promise<Result<ManagedTicketTickResult>> => {
+    const settledWriter =
+      observedWriter === null
+        ? null
+        : { ...(observedWriter as ActiveWriterProcessInfo), exited_confirmed: false }
+    const writerExited = (await confirmWriterProcessExited(settledWriter)) === 'confirmed_exited'
+    const finalWriter =
+      settledWriter === null ? null : { ...settledWriter, exited_confirmed: writerExited }
+
+    let executeCheckpoint: ExecuteWorktreeCheckpoint | undefined
+    if (stage === 'execute') {
+      const postWorktree = await inspectTicketWorktree(claim.task.worktree_path)
+      if (postWorktree.ok) {
+        executeCheckpoint = await buildExecuteWorktreeCheckpoint({
+          task: claim.task,
+          stageId,
+          attempt: claim.attempt,
+          leaseToken: claim.token,
+          expectedInput: inputCommit,
+          worktree: postWorktree.value,
+          workflowNode,
+          errorKind,
+          receiptIssue: detail,
+          provenance: 'runtime_observed_checkpoint',
+          writer: finalWriter,
+          writerExitedConfirmed: writerExited,
+        })
+      }
+    }
+
+    const recoverableCommit =
+      executeCheckpoint !== undefined &&
+      Boolean(executeCheckpoint.clean) &&
+      executeCheckpoint.head_commit !== executeCheckpoint.expected_input &&
+      executeCheckpoint.scope_ok &&
+      executeCheckpoint.writer_exited_confirmed &&
+      executeCheckpoint.commit_count > 0 &&
+      [
+        'SCHEMA_VIOLATION',
+        'PROTOCOL_ERROR',
+        'RUN_TIMEOUT',
+        'HARNESS_UNAVAILABLE',
+        'RUN_STALLED',
+      ].includes(errorKind)
+    const protocolBudget = readProtocolRecoveryBudget(claim.task.handoff)
+    const canAutoRecoverReceipt =
+      recoverableCommit &&
+      protocolBudget.count < protocolBudget.limit &&
+      claim.attempt < claim.task.max_attempts
+
+    const nextPause = canAutoRecoverReceipt ? false : requestedPause
+    const handoffPatch: Record<string, unknown> = {
+      ...(finalWriter === null ? {} : { active_writer: finalWriter }),
+      ...(canAutoRecoverReceipt && executeCheckpoint !== undefined
+        ? {
+            protocol_recovery: {
+              count: protocolBudget.count + 1,
+              limit: protocolBudget.limit,
+              last_checkpoint_digest: executeCheckpoint.checkpoint_digest,
+              last_recovered_at: executeCheckpoint.observed_at,
+            },
+          }
+        : {}),
+    }
+    const checkpointOptions =
+      executeCheckpoint === undefined && Object.keys(handoffPatch).length === 0
+        ? undefined
+        : {
+            ...(executeCheckpoint === undefined
+              ? {}
+              : {
+                  executeCheckpoint: executeCheckpoint as unknown as Readonly<
+                    Record<string, unknown>
+                  >,
+                }),
+            ...(Object.keys(handoffPatch).length === 0 ? {} : { handoffPatch }),
+          }
+
+    if (useHarnessBackoff) {
       return failNonVerifyHarnessUnavailable(
         claim,
         stage,
         stageId,
         inputCommit,
         previous,
+        usage,
+        detail,
+        checkpointOptions,
+      )
+    }
+    return failStage(
+      claim,
+      stageId,
+      errorKind,
+      usage,
+      nextPause,
+      detail,
+      undefined,
+      undefined,
+      checkpointOptions,
+    )
+  }
+
+  const outcome = execution.value.outcome
+  if (outcome === undefined) {
+    return captureExecuteCheckpointAndFail(
+      'HARNESS_UNAVAILABLE',
+      ZERO_USAGE,
+      true,
+      '阶段未返回执行结果',
+    )
+  }
+  const projectResults = execution.value.projectResults
+  if (!outcome.ok) {
+    if (stage === 'verify')
+      return failVerifyRunner(claim, stageId, outcome.error, outcome.usage, binding, verifyHistory)
+    if (outcome.error.kind === 'HARNESS_UNAVAILABLE')
+      return captureExecuteCheckpointAndFail(
+        'HARNESS_UNAVAILABLE',
         outcome.usage,
+        true,
         outcome.error.detail,
+        true,
       )
     const pause =
       claim.attempt >= claim.task.max_attempts ||
       !['PROTOCOL_ERROR', 'RUN_TIMEOUT'].includes(outcome.error.kind)
-    return failStage(claim, stageId, outcome.error.kind, outcome.usage, pause, outcome.error.detail)
+    return captureExecuteCheckpointAndFail(
+      outcome.error.kind,
+      outcome.usage,
+      pause,
+      outcome.error.detail,
+    )
   }
   let stageUsage = outcome.value.usage
-  const parsed = validateTicketStageResult(outcome.value.output)
+  let parsed = validateTicketStageResult(outcome.value.output)
+  let receiptRepairs: readonly string[] | null = null
+  if (!parsed.ok && stage !== 'verify') {
+    const repaired = tryRepairCosmeticStageReceipt(outcome.value.output)
+    if (repaired !== null) {
+      parsed = ok(repaired.repaired)
+      receiptRepairs = repaired.repairs
+    }
+  }
   if (!parsed.ok)
     return stage === 'verify'
       ? failVerifyRunner(claim, stageId, parsed.error, stageUsage, binding, verifyHistory)
-      : failStage(claim, stageId, 'SCHEMA_VIOLATION', stageUsage, true, parsed.error.detail)
+      : captureExecuteCheckpointAndFail('SCHEMA_VIOLATION', stageUsage, true, parsed.error.detail)
   const result: typeof parsed.value = {
     ...parsed.value,
     ...(parsed.value.checks === undefined
@@ -756,9 +952,7 @@ async function runClaimedManagedTicket(
           binding,
           verifyHistory,
         )
-      : failStage(
-          claim,
-          stageId,
+      : captureExecuteCheckpointAndFail(
           'PROTOCOL_ERROR',
           stageUsage,
           true,
@@ -863,6 +1057,7 @@ async function runClaimedManagedTicket(
     land: effectiveResult.land ?? null,
     ...(nonLandPrematureHandoff ? { ignored_premature_handoff_action: requestedAction } : {}),
     ...(autoProvenFlakeReverify ? { auto_flake_reverify: true } : {}),
+    ...(receiptRepairs === null ? {} : { receipt_repair: receiptRepairs }),
     ...(projectResults === null
       ? stage === 'verify'
         ? { project_verification: { status: 'unconfigured' } }
@@ -1084,7 +1279,7 @@ async function runClaimedManagedTicket(
         assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage='execute',rework_count=rework_count+$2,
-             handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
+             handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer',
              lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
           [claim.task.id, 1],
         )
@@ -1196,7 +1391,7 @@ async function runClaimedManagedTicket(
                handoff=COALESCE(handoff,'{}'::jsonb)
                  - 'elevated_review_unavailable' - 'elevated_review_downgrade' - 'redline_downgrade'
                  - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance'
-                 - 'diagnostic_profile_override',
+                 - 'diagnostic_profile_override' - 'execute_checkpoint' - 'active_writer',
                lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now()
              WHERE id=$1`,
             [claim.task.id, verifyReworkDelta],
@@ -1234,7 +1429,7 @@ async function runClaimedManagedTicket(
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage=$2,
              rework_count=rework_count+$3,
-             handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff') #- '{supervision,active_systemic_fault}') || $4::jsonb,
+             handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer') #- '{supervision,active_systemic_fault}') || $4::jsonb,
              lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=now() WHERE id=$1`,
           [
@@ -1253,7 +1448,7 @@ async function runClaimedManagedTicket(
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage=$2,
              rework_count=rework_count+$3,
-             handoff=(COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance' - 'diagnostic_profile_override') #- '{supervision,active_systemic_fault}',
+             handoff=(COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance' - 'diagnostic_profile_override' - 'execute_checkpoint' - 'active_writer') #- '{supervision,active_systemic_fault}',
              lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=now() WHERE id=$1`,
           [claim.task.id, nextStage, verifyReworkDelta],

@@ -221,7 +221,11 @@ export async function claimManagedTicketTask(
          WHERE task_id=$1 AND status='RUNNING'`,
         [task.id, now],
       )
-      await ticketEvent(c, task.id, 'ManagedTicketLeaseExpired', { token: task.lease_token })
+      const activeWriter = objectRecord(objectRecord(task.handoff)?.active_writer)
+      await ticketEvent(c, task.id, 'ManagedTicketLeaseExpired', {
+        token: task.lease_token,
+        ...(activeWriter === null ? {} : { activeWriter }),
+      })
     }
     if (task.attempts >= task.max_attempts) {
       assertManagedTicketStatusTransition(task.status, 'FAILED', 'FailTicket')

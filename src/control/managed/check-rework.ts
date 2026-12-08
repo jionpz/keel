@@ -18,7 +18,10 @@ import {
   lockCheckTargetForRecovery,
   type ManagedCheckTargetRecord,
 } from './check-store.js'
-import { openDecisionRequestForTicket } from './decision-store.js'
+import {
+  defaultTechnicalDecisionExpiresAt,
+  openDecisionRequestForTicket,
+} from './decision-store.js'
 import {
   DEFAULT_NON_BUSINESS_COOLDOWN_MS,
   type NonBusinessExitMetadata,
@@ -449,6 +452,12 @@ export async function recoverFailedPrChecks(
         const reasonPrefix = authValid
           ? 'CHECK_REOBSERVE_EXHAUSTED: 自动重观测后 required checks 仍未就绪或超时'
           : 'AUTHORIZATION_UNAVAILABLE: 原 PR 绑定、授权或控制代次已失效，无法自动重观测'
+        const expiresAt = defaultTechnicalDecisionExpiresAt({
+          kind: 'recovery',
+          actionCategory: 'ticket.check.reobserve-exhausted',
+          decisionKey: escalationDecisionKey(task, target),
+          nowIso: checkedAt,
+        })
         const opened = await openDecisionRequestForTicket(
           {
             task_id: task.id,
@@ -470,6 +479,7 @@ export async function recoverFailedPrChecks(
               affected_resources: [`check-target:${target.id}`],
             },
             workflow_digest: task.package_digest,
+            ...(expiresAt === undefined ? {} : { expires_at: expiresAt }),
           },
           checkedAt,
           c,
@@ -987,6 +997,12 @@ export async function recoverFailedPrChecks(
         ciReworkCount >= limit
           ? `CI_REWORK_LIMIT: 已达 CI 自动返工上限（${ciReworkCount}/${limit}）`
           : `ATTEMPT_LIMIT: ticket 尝试预算不足，无法继续 CI 自动返工`
+      const ciExpiresAt = defaultTechnicalDecisionExpiresAt({
+        kind: 'recovery',
+        actionCategory: 'ticket.ci.rework-limit',
+        decisionKey: escalationDecisionKey(task, target),
+        nowIso: checkedAt,
+      })
       const opened = await openDecisionRequestForTicket(
         {
           task_id: task.id,
@@ -1006,6 +1022,7 @@ export async function recoverFailedPrChecks(
             affected_resources: [`check-target:${target.id}`],
           },
           workflow_digest: task.package_digest,
+          ...(ciExpiresAt === undefined ? {} : { expires_at: ciExpiresAt }),
         },
         checkedAt,
         c,

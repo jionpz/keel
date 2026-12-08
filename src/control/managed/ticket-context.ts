@@ -645,6 +645,7 @@ export async function buildTicketContext(
       ? commitPolicy
       : null
   const supervisorGuidance = objectRecord(objectRecord(claim.task.handoff)?.supervisor_guidance)
+  const executeCheckpoint = objectRecord(objectRecord(claim.task.handoff)?.execute_checkpoint)
   const snapshot = JSON.stringify({
     ticket: ticketPackage.ticket,
     route: ticketPackage.route,
@@ -653,6 +654,7 @@ export async function buildTicketContext(
     gate: stageDefinition.gate,
     completion_target: ticketPackage.completion_target,
     baseline_commit: claim.task.baseline_commit,
+    ...(executeCheckpoint === null ? {} : { execute_checkpoint: executeCheckpoint }),
     input_commit: inputCommit,
     expected_diff_digest: expectedDiffDigest,
     worktree: claim.task.worktree_path,

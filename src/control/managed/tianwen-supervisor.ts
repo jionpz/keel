@@ -22,6 +22,7 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { type Context, type ContextSection, type Usage, ZERO_USAGE } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
+import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
 import type { syncTicketBranchWithBase } from '../../fact/git-push.js'
 import type {
   DecisionRequest,
@@ -38,6 +39,7 @@ import {
   matchesProtectedPath,
   type RepoElevatedReviewPolicy,
 } from '../../shared/redline-policy.js'
+import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import { type ManagedActionGatewayDeps, reconcileUncertainActions } from './action-gateway.js'
@@ -100,6 +102,7 @@ import {
   DEFAULT_NON_BUSINESS_COOLDOWN_MS,
   type EscalationAttributionClass,
   type EscalationAttributionResult,
+  evaluateHumanReevalTrigger,
   type HumanEscalationReevalState,
   hasActiveDelegatedMergeAuthority,
   MAX_HUMAN_REEVALS_PER_REQUEST,
@@ -110,7 +113,6 @@ import {
   readNonBusinessExitState,
   SCOPE_FOLLOWUP_ERROR_PREFIX,
   type ScopeExpansionReevalFacts,
-  shouldTriggerHumanReeval,
 } from './escalation-policy.js'
 import {
   DEFAULT_LIVENESS_THRESHOLDS,
@@ -160,6 +162,7 @@ import {
   assessTicketResumeWorktree,
   type TicketResumeWorktreeAssessment,
 } from './ticket-resume.js'
+import { extractExecuteCheckpoint, verifyWorktreeCommitProvenance } from './ticket-rework.js'
 import {
   expandManagedTicketScopeInTx,
   extractCandidateScopePaths,
@@ -171,13 +174,19 @@ import {
 } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
+  expectedInputCommit,
   listManagedTicketStages,
   listManagedTicketStagesInTx,
   objectRecord,
   ticketEvent,
 } from './ticket-store.js'
 import { runTicketTianwen } from './ticket-tianwen.js'
-import { changedFiles, diffDigest, snapshotAndResetWorktree } from './ticket-workspace.js'
+import {
+  changedFiles,
+  diffDigest,
+  inspectTicketWorktree,
+  snapshotAndResetWorktree,
+} from './ticket-workspace.js'
 import {
   invalidateNodeEvidence,
   isolateWorkflowNodeOnNonBusinessExitInTx,
@@ -544,12 +553,21 @@ function mergeSupervisionHandoffJson(
     readonly clearDependencyWait?: boolean
     readonly replanFollowup?: Record<string, unknown>
     readonly clearDowngrades?: boolean
+    readonly clearHeadDrift?: boolean
+    readonly clearExecuteCheckpoint?: boolean
     readonly elevatedReviewSnapshot?: Record<string, unknown>
   },
 ): string {
   const base: Record<string, unknown> = { ...(objectRecord(currentHandoff) ?? {}) }
   if (patch.clearInfraBackoff === true) {
     delete base.infra_backoff
+  }
+  if (patch.clearHeadDrift === true) {
+    delete base.head_drift_rejection
+  }
+  if (patch.clearExecuteCheckpoint === true) {
+    delete base.execute_checkpoint
+    delete base.active_writer
   }
   if (patch.clearDowngrades === true) {
     delete base.redline_downgrade
@@ -674,6 +692,8 @@ async function selectAnomalyCandidates(
   const explicitNow = deps.now === undefined ? null : deps.now()
   const refNowIso = explicitNow ?? new Date().toISOString()
   const lastServed = options.taskId === undefined ? (lastServedFairness.get(key) ?? null) : null
+  const gitCap = await probeGitMergeProofCapability()
+  const runtimeCapabilityTag = `${deps.runtimeVersion ?? readRuntimeVersion()}:${gitCap.fingerprint}`
 
   const ctePrefix = `
     WITH params AS (
@@ -753,9 +773,11 @@ async function selectAnomalyCandidates(
           COALESCE(r.default_scope_paths::text, 'null') || '|' ||
           COALESCE(pol.policy_epoch, '') || '|' ||
           COALESCE(pd.decision_epoch, '') || '|' ||
-          COALESCE(ct.id::text, '') || ':' || COALESCE(ct.status, '') || ':' || COALESCE(ct.updated_at::text, '') || '|' ||
+          COALESCE(ct.id::text, '') || ':' || COALESCE(ct.status, '') || ':' || COALESCE(ct.head_sha, '') || ':' || COALESCE(ct.failure_kind, '') || '|' ||
           COALESCE(rv.rev_key, '') || '|' ||
           COALESCE((t.handoff->'elevated_review_unavailable')::text, '') || '|' ||
+          COALESCE(t.handoff->'execute_checkpoint'->>'checkpoint_digest', '') || '|' ||
+          COALESCE($13::text, '') || '|' ||
           COALESCE(ps.parallel_scopes, '')
         ) AS reeval_epoch_tag,
         pol.latest_active_policy_at,
@@ -810,7 +832,7 @@ async function selectAnomalyCandidates(
         WHERE i.task_id = t.id
       ) ob ON true
       LEFT JOIN LATERAL (
-        SELECT id, status, deadline_at, reobserve_deadline_at, lease_until, last_observed_at, updated_at
+        SELECT id, status, head_sha, failure_kind, deadline_at, reobserve_deadline_at, lease_until, last_observed_at, updated_at
         FROM managed_check_target
         WHERE task_id = t.id
         ORDER BY updated_at DESC
@@ -911,6 +933,14 @@ async function selectAnomalyCandidates(
             AND (
               (handoff->'supervision'->'human_reeval'->>'request_id') IS DISTINCT FROM pending_decision_id::text
               OR COALESCE((handoff->'supervision'->'human_reeval'->>'reeval_count')::int, 0) < 3
+              OR (
+                COALESCE((handoff->'supervision'->'human_reeval'->>'deterministic_recheck_count')::int, 0) < 10
+                AND (handoff->'supervision'->'human_reeval'->>'sql_epoch_tag') IS DISTINCT FROM reeval_epoch_tag
+                AND (
+                  NULLIF(handoff->'supervision'->'human_reeval'->>'last_deterministic_recheck_at', '') IS NULL
+                  OR (handoff->'supervision'->'human_reeval'->>'last_deterministic_recheck_at')::timestamptz <= ref_now - interval '60 seconds'
+                )
+              )
             )
             AND (
               (
@@ -990,6 +1020,7 @@ async function selectAnomalyCandidates(
     thresholds.decisionProcessingGraceMs,
     thresholds.prReadyMergeGraceMs,
     [...MEANINGFUL_PROGRESS_EVENT_TYPES],
+    runtimeCapabilityTag,
   ]
 
   // 1. 跨仓库 × 跨故障类别公平探测（受 pageSize/4 上限约束，按上轮服务对象轮转）
@@ -1007,10 +1038,10 @@ async function selectAnomalyCandidates(
              )
              SELECT * FROM fair_heads
              ORDER BY
-               CASE WHEN $13::uuid IS NOT NULL AND repo_id = $13 THEN 1 ELSE 0 END ASC,
-               CASE WHEN $14::text IS NOT NULL AND anomaly_bucket = $14 THEN 1 ELSE 0 END ASC,
+               CASE WHEN $14::uuid IS NOT NULL AND repo_id = $14 THEN 1 ELSE 0 END ASC,
+               CASE WHEN $15::text IS NOT NULL AND anomaly_bucket = $15 THEN 1 ELSE 0 END ASC,
                updated_at ASC, id ASC
-             LIMIT $15`,
+             LIMIT $16`,
             [...baseParams, lastServed?.repoId ?? null, lastServed?.bucket ?? null, probeLimit],
           )
         ).rows
@@ -1022,9 +1053,9 @@ async function selectAnomalyCandidates(
     await c.query<CandidateTaskRow>(
       `${ctePrefix}
        SELECT * FROM anomalies
-       WHERE ($13::timestamptz IS NULL OR (updated_at, id) > ($13::timestamptz, $14::uuid))
+       WHERE ($14::timestamptz IS NULL OR (updated_at, id) > ($14::timestamptz, $15::uuid))
        ORDER BY updated_at ASC, id ASC
-       LIMIT $15`,
+       LIMIT $16`,
       [...baseParams, activeCursor?.updatedAt ?? null, activeCursor?.taskId ?? null, seqLimit],
     )
   ).rows
@@ -1039,9 +1070,9 @@ async function selectAnomalyCandidates(
         await c.query<CandidateTaskRow>(
           `${ctePrefix}
            SELECT * FROM anomalies
-           WHERE (updated_at, id) <= ($13::timestamptz, $14::uuid)
+           WHERE (updated_at, id) <= ($14::timestamptz, $15::uuid)
            ORDER BY updated_at ASC, id ASC
-           LIMIT $15`,
+           LIMIT $16`,
           [...baseParams, activeCursor.updatedAt, activeCursor.taskId, remaining],
         )
       ).rows
@@ -1965,6 +1996,7 @@ async function tryDeterministicRecovery(
       if (candidate.anomaly === 'expired_decision_wait') {
         const expMs = Date.parse(req.expires_at ?? '')
         if (!Number.isFinite(expMs) || expMs > nowMs) return null
+        if (await hasHumanConfirmedResolutionInTx(c, req.id)) return null
       } else {
         if (req.status !== 'PROCESSING' || req.action_category !== SUPERVISOR_ACTION_CATEGORY) {
           return null
@@ -1975,11 +2007,21 @@ async function tryDeterministicRecovery(
         }
       }
 
-      await c.query(
-        `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$3
-         WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
-        [req.id, req.revision, now],
-      )
+      if (req.status === 'WAITING_HUMAN') {
+        const cancelled = await cancelStaleDecisionRequestForReevalInTx(
+          c,
+          req.id,
+          req.revision,
+          now,
+        )
+        if (!cancelled.ok) return null
+      } else {
+        await c.query(
+          `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$3
+           WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
+          [req.id, req.revision, now],
+        )
+      }
       if (locked.status !== 'PAUSED') {
         assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
       }
@@ -2112,7 +2154,11 @@ async function tryDeterministicRecovery(
     candidate.task.status === 'PAUSED' &&
     candidate.assessment?.kind === 'recoverable' &&
     (candidate.task.last_error?.startsWith('RUN_TIMEOUT') === true ||
-      candidate.task.last_error?.startsWith('HARNESS_UNAVAILABLE') === true)
+      candidate.task.last_error?.startsWith('HARNESS_UNAVAILABLE') === true ||
+      candidate.task.last_error?.startsWith('SCHEMA_VIOLATION') === true ||
+      candidate.task.last_error?.startsWith('PROTOCOL_ERROR') === true ||
+      candidate.task.last_error?.startsWith('WORKTREE_DRIFT') === true ||
+      candidate.task.last_error?.includes('owner lease expired') === true)
   ) {
     const supervision = readSupervisionState(candidate.task.handoff)
     const tried = supervision.deterministic_fingerprints ?? []
@@ -2804,6 +2850,8 @@ async function escalateTaskForHumanInTx(
   const nextGen = Number(task.control_generation) + 1
   const attributionClass: EscalationAttributionClass =
     input.attribution ?? 'missing_or_denied_authority'
+  const existingReeval = readHumanReevalState(task.handoff)
+  const preserveTags = existingReeval?.request_id === input.request.id
   const nextHandoff =
     input.sqlEpochTag === undefined
       ? null
@@ -2811,16 +2859,25 @@ async function escalateTaskForHumanInTx(
           humanReeval: {
             request_id: input.request.id,
             last_evaluated_revision: input.request.revision,
-            repo_config_tag: input.sqlEpochTag,
-            policy_epoch_tag: input.sqlEpochTag,
-            fact_epoch_tag: input.sqlEpochTag,
+            repo_config_tag: preserveTags ? existingReeval.repo_config_tag : '',
+            policy_epoch_tag: preserveTags ? existingReeval.policy_epoch_tag : '',
+            fact_epoch_tag: preserveTags ? existingReeval.fact_epoch_tag : '',
             sql_epoch_tag: input.sqlEpochTag,
-            reeval_count: 0,
+            reeval_count: preserveTags ? existingReeval.reeval_count : 0,
             last_evaluated_at: input.now,
             recheck_after: null,
             last_attribution: attributionClass,
             last_owner_only: true,
             last_reason: errSummary,
+            ...(existingReeval?.deterministic_recheck_count === undefined
+              ? {}
+              : { deterministic_recheck_count: existingReeval.deterministic_recheck_count }),
+            ...(existingReeval?.last_deterministic_recheck_at === undefined
+              ? {}
+              : { last_deterministic_recheck_at: existingReeval.last_deterministic_recheck_at }),
+            ...(existingReeval?.seen_fact_fingerprints === undefined
+              ? {}
+              : { seen_fact_fingerprints: existingReeval.seen_fact_fingerprints }),
           },
         })
   await c.query(
@@ -2870,7 +2927,11 @@ async function escalateTaskForHumanInTx(
   })
 }
 
-async function computeSqlEpochTagInTx(c: PoolClient, taskId: string): Promise<string | null> {
+async function computeSqlEpochTagInTx(
+  c: PoolClient,
+  taskId: string,
+  runtimeCapabilityTag = '',
+): Promise<string | null> {
   const row = (
     await c.query<{ tag: string }>(
       `SELECT md5(
@@ -2884,9 +2945,11 @@ async function computeSqlEpochTagInTx(c: PoolClient, taskId: string): Promise<st
           COALESCE(r.default_scope_paths::text, 'null') || '|' ||
           COALESCE(pol.policy_epoch, '') || '|' ||
           COALESCE(pd.decision_epoch, '') || '|' ||
-          COALESCE(ct.id::text, '') || ':' || COALESCE(ct.status, '') || ':' || COALESCE(ct.updated_at::text, '') || '|' ||
+          COALESCE(ct.id::text, '') || ':' || COALESCE(ct.status, '') || ':' || COALESCE(ct.head_sha, '') || ':' || COALESCE(ct.failure_kind, '') || '|' ||
           COALESCE(rv.rev_key, '') || '|' ||
           COALESCE((t.handoff->'elevated_review_unavailable')::text, '') || '|' ||
+          COALESCE(t.handoff->'execute_checkpoint'->>'checkpoint_digest', '') || '|' ||
+          COALESCE($2::text, '') || '|' ||
           COALESCE(ps.parallel_scopes, '')
         ) AS tag
        FROM managed_ticket_task t
@@ -2916,14 +2979,14 @@ async function computeSqlEpochTagInTx(c: PoolClient, taskId: string): Promise<st
            AND o.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
        ) ps ON true
        LEFT JOIN LATERAL (
-         SELECT id, status, updated_at
+         SELECT id, status, head_sha, failure_kind
          FROM managed_check_target
          WHERE task_id = t.id
          ORDER BY updated_at DESC
          LIMIT 1
        ) ct ON true
        WHERE t.id = $1`,
-      [taskId],
+      [taskId, runtimeCapabilityTag],
     )
   ).rows[0]
   return row?.tag ?? null
@@ -2962,20 +3025,31 @@ async function stampSupervisorEscalationAttributionInTx(
     readonly now: string
   },
 ): Promise<void> {
+  const existingReeval = readHumanReevalState(handoff)
+  const preserveTags = existingReeval?.request_id === input.request.id
   const nextHandoff = mergeSupervisionHandoffJson(handoff, {
     humanReeval: {
       request_id: input.request.id,
       last_evaluated_revision: input.request.revision,
-      repo_config_tag: input.sqlEpochTag,
-      policy_epoch_tag: input.sqlEpochTag,
-      fact_epoch_tag: input.sqlEpochTag,
+      repo_config_tag: preserveTags ? existingReeval.repo_config_tag : '',
+      policy_epoch_tag: preserveTags ? existingReeval.policy_epoch_tag : '',
+      fact_epoch_tag: preserveTags ? existingReeval.fact_epoch_tag : '',
       sql_epoch_tag: input.sqlEpochTag,
-      reeval_count: 0,
+      reeval_count: preserveTags ? existingReeval.reeval_count : 0,
       last_evaluated_at: input.now,
       recheck_after: null,
       last_attribution: input.attribution,
       last_owner_only: true,
       last_reason: input.operatorSummary.slice(0, 2000),
+      ...(existingReeval?.deterministic_recheck_count === undefined
+        ? {}
+        : { deterministic_recheck_count: existingReeval.deterministic_recheck_count }),
+      ...(existingReeval?.last_deterministic_recheck_at === undefined
+        ? {}
+        : { last_deterministic_recheck_at: existingReeval.last_deterministic_recheck_at }),
+      ...(existingReeval?.seen_fact_fingerprints === undefined
+        ? {}
+        : { seen_fact_fingerprints: existingReeval.seen_fact_fingerprints }),
     },
   })
   await c.query(`UPDATE managed_ticket_task SET handoff=$2::jsonb, updated_at=$3 WHERE id=$1`, [
@@ -3019,6 +3093,10 @@ async function loadEscalationContextInTx(
   task: ManagedTicketTask,
   request: DecisionRequest,
   now: string,
+  runtimeInfo?: {
+    readonly runtimeVersion?: string
+    readonly gitCap?: Awaited<ReturnType<typeof probeGitMergeProofCapability>>
+  },
 ): Promise<{
   readonly attribution: EscalationAttributionResult
   readonly repoBinding: RepoActionBinding | null
@@ -3026,6 +3104,13 @@ async function loadEscalationContextInTx(
   readonly policyEpochTag: string
   readonly factEpochTag: string
   readonly checkTarget: ManagedCheckTargetRecord | null
+  readonly executeCheckpoint: {
+    readonly verified: boolean
+    readonly commitCount: number
+    readonly headCommit: string
+    readonly digest: string
+  } | null
+  readonly runtimeCapabilityTag: string
 }> {
   const [
     repoBinding,
@@ -3210,6 +3295,88 @@ async function loadEscalationContextInTx(
           passes: repoBinding.elevated_review_passes,
         }
 
+  const gitCap = runtimeInfo?.gitCap ?? (await probeGitMergeProofCapability())
+  const runtimeVersion = runtimeInfo?.runtimeVersion ?? readRuntimeVersion()
+  const runtimeCapabilityTag = `${runtimeVersion}:${gitCap.fingerprint}`
+  const previousStages = await listManagedTicketStagesInTx(c, task.id)
+  const rawExecuteCheckpoint =
+    task.current_stage === 'execute' ? extractExecuteCheckpoint(task, previousStages) : null
+  let executeCheckpointSummary: {
+    readonly verified: boolean
+    readonly commitCount: number
+    readonly headCommit: string
+    readonly digest: string
+  } | null = null
+  let checkpointProvenanceStatus: string | null = null
+  if (
+    task.current_stage === 'execute' &&
+    !hasHumanConfirmed &&
+    !hasManualPause &&
+    request.kind !== 'approval' &&
+    request.action_category !== 'merge_pr.redline' &&
+    task.worktree_path.trim() !== '' &&
+    (rawExecuteCheckpoint !== null ||
+      task.last_error?.includes('SCHEMA_VIOLATION') === true ||
+      task.last_error?.includes('PROTOCOL_ERROR') === true ||
+      task.last_error?.includes('RUN_TIMEOUT') === true ||
+      task.last_error?.includes('RUN_STALLED') === true)
+  ) {
+    const wt = await inspectTicketWorktree(task.worktree_path)
+    if (wt.ok) {
+      const wfNode = await workflowNodeForTicketInTx(c, task.id)
+      const prov = await verifyWorktreeCommitProvenance({
+        task,
+        previous: previousStages,
+        workflowNode: wfNode,
+        repoBinding,
+        expectedInput: expectedInputCommit(task, previousStages),
+        worktree: wt.value,
+        mode: 'autonomous',
+        dbClient: c,
+        now,
+      })
+      if (prov.ok) {
+        const digest =
+          prov.value.checkpoint?.checkpoint_digest ??
+          rawExecuteCheckpoint?.checkpoint_digest ??
+          sha256CanonicalJson({ head: wt.value.head, diff: prov.value.diffDigestValue })
+        executeCheckpointSummary = {
+          verified: true,
+          commitCount: prov.value.commits.length,
+          headCommit: wt.value.head,
+          digest,
+        }
+        checkpointProvenanceStatus = 'verified'
+      } else if (rawExecuteCheckpoint !== null) {
+        checkpointProvenanceStatus = prov.reasonCode
+      }
+    } else if (rawExecuteCheckpoint !== null) {
+      checkpointProvenanceStatus = 'WORKTREE_UNAVAILABLE'
+    }
+  }
+
+  const factEpochTag = computeFactEpochTag({
+    controlGeneration: Number(task.control_generation),
+    prHeadSha: checkTarget?.head_sha ?? null,
+    checkTargetStatus: checkTarget?.status ?? null,
+    qualifyingReviewHead: latestReviewRow?.output_commit ?? null,
+    elevatedReviewProfile: repoBinding?.elevated_review_profile ?? null,
+    elevatedReviewUnavailable: elevatedUnavailableObj !== null,
+    runtimeVersion,
+    gitCapabilityFingerprint: gitCap.fingerprint,
+    checkpointDigest:
+      executeCheckpointSummary?.digest ?? rawExecuteCheckpoint?.checkpoint_digest ?? null,
+    checkpointProvenanceStatus,
+    prBaseSha: repoBinding?.default_branch ?? null,
+    checkConclusionDigest: checkTarget?.failure_kind ?? null,
+    systemicIncidentState: readSupervisionState(task.handoff).systemic_wait?.fingerprint ?? null,
+  })
+  const priorReeval = readHumanReevalState(task.handoff)
+  const runtimeCapabilityChanged =
+    priorReeval !== null &&
+    priorReeval.request_id === request.id &&
+    priorReeval.fact_epoch_tag !== factEpochTag
+
   const attribution = attributeEscalation({
     projectId: task.repo_id,
     repoAutonomyPreset: repoBinding?.autonomy_preset ?? 'conservative',
@@ -3234,6 +3401,9 @@ async function loadEscalationContextInTx(
     ...(nonBusinessState === null
       ? {}
       : { nonBusinessCooldownAttempts: nonBusinessState.cooldown_attempts }),
+    ...(executeCheckpointSummary === null ? {} : { executeCheckpoint: executeCheckpointSummary }),
+    gitMergeProofReady: gitCap.ready,
+    runtimeCapabilityChanged,
   })
 
   const repoConfigTag =
@@ -3250,15 +3420,6 @@ async function loadEscalationContextInTx(
           default_scope_paths: repoBinding.default_scope_paths,
         })
   const policyEpochTag = computePolicyEpochTag(allPolicies, activeDecisions)
-  const factEpochTag = computeFactEpochTag({
-    controlGeneration: Number(task.control_generation),
-    prHeadSha: checkTarget?.head_sha ?? null,
-    checkTargetStatus: checkTarget?.status ?? null,
-    checkUpdatedAt: checkTarget?.updated_at ?? null,
-    qualifyingReviewHead: latestReviewRow?.output_commit ?? null,
-    elevatedReviewProfile: repoBinding?.elevated_review_profile ?? null,
-    elevatedReviewUnavailable: elevatedUnavailableObj !== null,
-  })
 
   return {
     attribution,
@@ -3267,6 +3428,8 @@ async function loadEscalationContextInTx(
     policyEpochTag,
     factEpochTag,
     checkTarget,
+    executeCheckpoint: executeCheckpointSummary,
+    runtimeCapabilityTag,
   }
 }
 
@@ -3312,21 +3475,25 @@ async function tryReevaluateWaitingHuman(
     if (request.expires_at !== undefined && Date.parse(request.expires_at) <= Date.parse(now)) {
       return { kind: 'noop' as const }
     }
-    if (await hasHumanConfirmedResolutionInTx(c, request.id)) {
+    const hasHumanConfirmed = await hasHumanConfirmedResolutionInTx(c, request.id)
+    if (hasHumanConfirmed) {
       return { kind: 'noop' as const }
     }
 
-    const ctx = await loadEscalationContextInTx(c, locked, request, now)
+    const ctx = await loadEscalationContextInTx(c, locked, request, now, {
+      ...(deps.runtimeVersion === undefined ? {} : { runtimeVersion: deps.runtimeVersion }),
+    })
     const priorReeval = readHumanReevalState(locked.handoff)
-    const shouldRun = shouldTriggerHumanReeval({
+    const triggerMode = evaluateHumanReevalTrigger({
       prior: priorReeval,
       requestId: request.id,
       repoConfigTag: ctx.repoConfigTag,
       policyEpochTag: ctx.policyEpochTag,
       factEpochTag: ctx.factEpochTag,
       nowIso: now,
+      hasHumanConfirmed,
     })
-    if (!shouldRun) {
+    if (triggerMode === 'none') {
       if (priorReeval !== null) {
         const refreshed = mergeSupervisionHandoffJson(locked.handoff, {
           humanReeval: {
@@ -3343,7 +3510,10 @@ async function tryReevaluateWaitingHuman(
     }
 
     const priorCount = priorReeval?.request_id === request.id ? priorReeval.reeval_count : 0
-    const nextCount = Math.min(MAX_HUMAN_REEVALS_PER_REQUEST, priorCount + 1)
+    const nextCount =
+      triggerMode === 'deterministic_fact_recheck'
+        ? priorCount
+        : Math.min(MAX_HUMAN_REEVALS_PER_REQUEST, priorCount + 1)
     let exit = ctx.attribution.recommendedExit
     let reasonDetail = ctx.attribution.ownerOnlyReason
     let scopeOverrides:
@@ -3354,6 +3524,82 @@ async function tryReevaluateWaitingHuman(
           readonly impact?: DecisionRequest['impact']
         }
       | undefined
+
+    if (exit === 'resume_technical_recovery') {
+      let nextStage = locked.current_stage
+      let nextAttempts = Number(locked.attempts)
+      if (locked.current_stage === 'execute' && ctx.executeCheckpoint?.verified === true) {
+        const adopted = await adoptManagedTicketCommitInTx(c, locked, now, { mode: 'autonomous' })
+        if (!adopted.ok) {
+          return { kind: 'noop' as const }
+        }
+        nextStage = 'verify'
+        nextAttempts = Math.max(nextAttempts, adopted.value.attempt)
+      }
+      const cancelled = await cancelStaleDecisionRequestForReevalInTx(
+        c,
+        request.id,
+        request.revision,
+        now,
+      )
+      if (!cancelled.ok) return { kind: 'noop' as const }
+      assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
+      const nextGen = Number(locked.control_generation) + 1
+      const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+        clearHumanReeval: true,
+        clearInfraBackoff: true,
+        clearHeadDrift: true,
+        clearExecuteCheckpoint: true,
+      })
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='READY',
+             current_stage=$2,
+             attempts=$3,
+             pending_decision_id=NULL,
+             pending_decision_revision=NULL,
+             control_generation=$4,
+             lease_token=NULL,
+             lease_until=NULL,
+             last_error=NULL,
+             handoff=$5::jsonb,
+             updated_at=$6
+         WHERE id=$1`,
+        [locked.id, nextStage, nextAttempts, nextGen, nextHandoff, now],
+      )
+      await moveWorkflowNodeAndSyncInTx(c, locked.id, 'READY', null, now)
+      await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
+        requestId: request.id,
+        revision: request.revision,
+        attribution: ctx.attribution.attribution,
+        ownerOnly: false,
+        ownerOnlyReason: reasonDetail,
+        evidenceSummary: ctx.attribution.evidenceSummary,
+        recommendedExit: exit,
+      })
+      await ticketEvent(c, locked.id, 'ManagedHumanEscalationReevaluated', {
+        requestId: request.id,
+        revision: request.revision,
+        exit,
+        toStatus: 'READY',
+        stage: nextStage,
+        controlGeneration: nextGen,
+        reevalCount: nextCount,
+        deterministicRecheck: triggerMode === 'deterministic_fact_recheck',
+      })
+      return {
+        kind: 'done' as const,
+        result: {
+          kind: 'deterministic_recovery' as const,
+          taskId: locked.id,
+          requestId: request.id,
+          revision: request.revision,
+          action: 'resume_technical_recovery',
+          status: 'READY',
+          detail: reasonDetail,
+        },
+      }
+    }
 
     if (exit === 'propose_repo_scope_followup') {
       const preparedScope = await prepareScopeExpansionDecisionInTx(c, locked, {
@@ -3383,7 +3629,15 @@ async function tryReevaluateWaitingHuman(
       }
     }
 
-    if (exit === 'keep_waiting_human') {
+    if (exit === 'keep_waiting_human' || triggerMode === 'deterministic_fact_recheck') {
+      const seenFingerprints =
+        triggerMode === 'deterministic_fact_recheck'
+          ? [...(priorReeval?.seen_fact_fingerprints ?? []), ctx.factEpochTag].slice(-20)
+          : priorReeval?.seen_fact_fingerprints
+      const deterministicCount =
+        triggerMode === 'deterministic_fact_recheck'
+          ? (priorReeval?.deterministic_recheck_count ?? 0) + 1
+          : priorReeval?.deterministic_recheck_count
       const stamped = mergeSupervisionHandoffJson(locked.handoff, {
         humanReeval: {
           request_id: request.id,
@@ -3398,6 +3652,15 @@ async function tryReevaluateWaitingHuman(
           last_attribution: ctx.attribution.attribution,
           last_owner_only: ctx.attribution.ownerOnly,
           last_reason: reasonDetail,
+          ...(deterministicCount === undefined
+            ? {}
+            : { deterministic_recheck_count: deterministicCount }),
+          ...(triggerMode === 'deterministic_fact_recheck'
+            ? { last_deterministic_recheck_at: now }
+            : priorReeval?.last_deterministic_recheck_at === undefined
+              ? {}
+              : { last_deterministic_recheck_at: priorReeval.last_deterministic_recheck_at }),
+          ...(seenFingerprints === undefined ? {} : { seen_fact_fingerprints: seenFingerprints }),
         },
       })
       await c.query(`UPDATE managed_ticket_task SET handoff=$2::jsonb WHERE id=$1`, [
@@ -3412,7 +3675,10 @@ async function tryReevaluateWaitingHuman(
         ownerOnlyReason: reasonDetail,
         evidenceSummary: ctx.attribution.evidenceSummary,
         reevalCount: nextCount,
-        recommendedExit: exit,
+        ...(deterministicCount === undefined
+          ? {}
+          : { deterministicRecheckCount: deterministicCount }),
+        recommendedExit: triggerMode === 'deterministic_fact_recheck' ? 'keep_waiting_human' : exit,
       })
       return { kind: 'noop' as const }
     }
@@ -3775,6 +4041,7 @@ async function tryReevaluateWaitingHuman(
       taskId: locked.id,
       request: superseded.value,
       exit,
+      runtimeCapabilityTag: ctx.runtimeCapabilityTag,
       decideRunner,
     }
   })
@@ -3806,7 +4073,7 @@ async function tryReevaluateWaitingHuman(
   }
   if (tianwenRes.value.status === 'WAITING_HUMAN') {
     await asRole('keel_control', async (c) => {
-      const tag = await computeSqlEpochTagInTx(c, phase1.taskId)
+      const tag = await computeSqlEpochTagInTx(c, phase1.taskId, phase1.runtimeCapabilityTag)
       if (tag === null) return
       const cur = (
         await c.query<{
@@ -3836,7 +4103,6 @@ async function tryReevaluateWaitingHuman(
           humanReeval: {
             ...priorReeval,
             sql_epoch_tag: tag,
-            last_owner_only: true,
           },
         }),
       ])
@@ -5455,7 +5721,9 @@ export async function tickTianwenSupervisor(
           }
 
           case 'adopt_commit': {
-            const adopted = await adoptManagedTicketCommitInTx(c, locked, settleTime)
+            const adopted = await adoptManagedTicketCommitInTx(c, locked, settleTime, {
+              mode: 'autonomous',
+            })
             if (!adopted.ok) {
               return rejectActionWithAudit(`adopt_commit 前置校验失败：${adopted.error.detail}`)
             }
