@@ -10,6 +10,7 @@ import type {
   GitPushResult,
 } from '../contracts/git-push.js'
 import { withTrustedGitDirectory } from '../shared/trusted-git.js'
+import { type MechanicalMergeProofVerdict, proveMechanicalMerge } from './git-merge-proof.js'
 import { authEnvFor, gitAuthSecrets, redactSecrets, resolveGitHubToken } from './github-auth.js'
 import { parseRemoteUrl } from './github-remote.js'
 
@@ -368,7 +369,11 @@ export async function syncTicketBranchWithBase(
 
 export interface BranchDriftCommitInfo {
   readonly sha: string
-  readonly kind: 'pure_base_merge' | 'external_code_change'
+  readonly kind:
+    | 'pure_base_merge'
+    | 'conflict_base_merge'
+    | 'non_pure_base_merge'
+    | 'external_code_change'
   readonly authorName: string
   readonly authorEmail: string
   readonly committerName: string
@@ -377,6 +382,7 @@ export interface BranchDriftCommitInfo {
   readonly parentShas: readonly string[]
   readonly syncedBaseSha?: string
   readonly changedFiles: readonly string[]
+  readonly mergeProof?: MechanicalMergeProofVerdict
 }
 
 export type RemoteBranchDriftInspection =
@@ -396,6 +402,15 @@ export type RemoteBranchDriftInspection =
       readonly remoteHeadSha: string
       readonly remoteBaseSha: string
       readonly detail: string
+    }
+  | {
+      readonly status: 'merge_proof_unknown'
+      readonly remoteHeadSha: string
+      readonly remoteBaseSha: string
+      readonly detail: string
+      readonly proofCode: string
+      readonly retryable: boolean
+      readonly commitSha?: string
     }
   | {
       readonly status: 'drifted'
@@ -470,122 +485,118 @@ async function gitDiffFiles(
   return [...new Set(out.split('\0'))].filter((entry) => entry !== '').sort()
 }
 
-async function isPureMechanicalMerge(
-  safeArgs: readonly string[],
-  commitSha: string,
-  firstParent: string,
-  secondParent: string,
-): Promise<boolean> {
-  try {
-    const [mergeTree, commitTree] = await Promise.all([
-      run('git', [...safeArgs, 'merge-tree', '--write-tree', firstParent, secondParent], {
-        encoding: 'utf8',
-        env: baseEnv(),
-        maxBuffer: 4 * 1024 * 1024,
-        timeout: 15_000,
-      }),
-      run('git', [...safeArgs, 'rev-parse', '--verify', `${commitSha}^{tree}`], {
-        encoding: 'utf8',
-        env: baseEnv(),
-        timeout: 15_000,
-      }),
-    ])
-    const computed = (mergeTree.stdout.split(/\r?\n/)[0] ?? '').trim()
-    const actual = commitTree.stdout.trim()
-    return /^[a-f0-9]{40}$/.test(computed) && computed === actual
-  } catch {
-    return false
+type ClassifyCommitRangeResult =
+  | { readonly ok: true; readonly commits: readonly BranchDriftCommitInfo[] }
+  | { readonly ok: false; readonly kind: 'unsupported_merge'; readonly detail: string }
+  | {
+      readonly ok: false
+      readonly kind: 'proof_unknown'
+      readonly detail: string
+      readonly proofCode: string
+      readonly retryable: boolean
+      readonly commitSha?: string
+    }
+
+function classifyRangeUnexpectedGitError(
+  error: unknown,
+  context: string,
+): ClassifyCommitRangeResult {
+  const errObj = error as {
+    readonly message?: string
+    readonly killed?: boolean
+    readonly code?: string | number
+  }
+  const msg = errObj?.message ?? String(error)
+  if (errObj?.killed === true || errObj?.code === 'ETIMEDOUT') {
+    return {
+      ok: false,
+      kind: 'proof_unknown',
+      proofCode: 'GIT_TIMEOUT',
+      retryable: true,
+      detail: `${context}超时：${msg.slice(0, 400)}`,
+    }
+  }
+  if (/dubious ownership|safe\.directory/i.test(msg)) {
+    return {
+      ok: false,
+      kind: 'proof_unknown',
+      proofCode: 'GIT_CONFIG_OR_OWNERSHIP_ERROR',
+      retryable: false,
+      detail: `${context}存在仓库所有权配置异常：${msg.slice(0, 400)}`,
+    }
+  }
+  if (/bad object|not a valid object|missing|unknown revision/i.test(msg)) {
+    return {
+      ok: false,
+      kind: 'proof_unknown',
+      proofCode: 'GIT_OBJECT_MISSING',
+      retryable: false,
+      detail: `${context}缺少 Git 对象：${msg.slice(0, 400)}`,
+    }
+  }
+  return {
+    ok: false,
+    kind: 'proof_unknown',
+    proofCode: 'GIT_EXEC_ERROR',
+    retryable: true,
+    detail: `${context}失败：${msg.slice(0, 400)}`,
   }
 }
 
 async function classifyCommitRange(
   safeArgs: readonly string[],
+  worktreePath: string,
   anchorSha: string,
   targetHeadSha: string,
   baseShaForExclusion: string | null,
-): Promise<
-  | { readonly ok: true; readonly commits: readonly BranchDriftCommitInfo[] }
-  | { readonly ok: false; readonly detail: string }
-> {
-  const revArgs = [
-    ...safeArgs,
-    'rev-list',
-    '--reverse',
-    '--topo-order',
-    `${anchorSha}..${targetHeadSha}`,
-    ...(baseShaForExclusion === null ? [] : [`^${baseShaForExclusion}`]),
-  ]
-  const rawList = (
-    await run('git', revArgs, {
-      encoding: 'utf8',
-      env: baseEnv(),
-      maxBuffer: 4 * 1024 * 1024,
-      timeout: 15_000,
-    })
-  ).stdout.trim()
-  const shas = rawList === '' ? [] : rawList.split(/\r?\n/).filter((s) => /^[a-f0-9]{40}$/.test(s))
-  const commits: BranchDriftCommitInfo[] = []
-  for (const sha of shas) {
-    const metaRaw = (
-      await run(
-        'git',
-        [...safeArgs, 'show', '-s', '--format=%P%x01%an%x01%ae%x01%cn%x01%ce%x01%s', sha],
-        {
-          encoding: 'utf8',
-          env: baseEnv(),
-          timeout: 15_000,
-        },
-      )
-    ).stdout.replace(/\r?\n$/, '')
-    const [
-      parentsRaw = '',
-      authorName = '',
-      authorEmail = '',
-      committerName = '',
-      committerEmail = '',
-      subject = '',
-    ] = metaRaw.split('\x01')
-    const parentShas = parentsRaw
-      .split(/\s+/)
-      .map((entry) => entry.trim())
-      .filter((entry) => /^[a-f0-9]{40}$/.test(entry))
-    if (parentShas.length === 1) {
-      const p1 = parentShas[0] as string
-      const files = await gitDiffFiles(safeArgs, p1, sha)
-      commits.push({
-        sha,
-        kind: 'external_code_change',
-        authorName,
-        authorEmail,
-        committerName,
-        committerEmail,
-        subject,
-        parentShas,
-        changedFiles: files,
+): Promise<ClassifyCommitRangeResult> {
+  try {
+    const revArgs = [
+      ...safeArgs,
+      'rev-list',
+      '--reverse',
+      '--topo-order',
+      `${anchorSha}..${targetHeadSha}`,
+      ...(baseShaForExclusion === null ? [] : [`^${baseShaForExclusion}`]),
+    ]
+    const rawList = (
+      await run('git', revArgs, {
+        encoding: 'utf8',
+        env: baseEnv(),
+        maxBuffer: 4 * 1024 * 1024,
+        timeout: 15_000,
       })
-      continue
-    }
-    if (parentShas.length === 2) {
-      const [p1, p2] = parentShas as [string, string]
-      const secondIsBase =
-        baseShaForExclusion !== null && (await isGitAncestor(safeArgs, p2, baseShaForExclusion))
-      if (secondIsBase) {
-        if (await isPureMechanicalMerge(safeArgs, sha, p1, p2)) {
-          commits.push({
-            sha,
-            kind: 'pure_base_merge',
-            authorName,
-            authorEmail,
-            committerName,
-            committerEmail,
-            subject,
-            parentShas,
-            syncedBaseSha: p2,
-            changedFiles: [],
-          })
-          continue
-        }
-        const files = await gitDiffFiles(safeArgs, p2, sha)
+    ).stdout.trim()
+    const shas =
+      rawList === '' ? [] : rawList.split(/\r?\n/).filter((s) => /^[a-f0-9]{40}$/.test(s))
+    const commits: BranchDriftCommitInfo[] = []
+    for (const sha of shas) {
+      const metaRaw = (
+        await run(
+          'git',
+          [...safeArgs, 'show', '-s', '--format=%P%x01%an%x01%ae%x01%cn%x01%ce%x01%s', sha],
+          {
+            encoding: 'utf8',
+            env: baseEnv(),
+            timeout: 15_000,
+          },
+        )
+      ).stdout.replace(/\r?\n$/, '')
+      const [
+        parentsRaw = '',
+        authorName = '',
+        authorEmail = '',
+        committerName = '',
+        committerEmail = '',
+        subject = '',
+      ] = metaRaw.split('\x01')
+      const parentShas = parentsRaw
+        .split(/\s+/)
+        .map((entry) => entry.trim())
+        .filter((entry) => /^[a-f0-9]{40}$/.test(entry))
+      if (parentShas.length === 1) {
+        const p1 = parentShas[0] as string
+        const files = await gitDiffFiles(safeArgs, p1, sha)
         commits.push({
           sha,
           kind: 'external_code_change',
@@ -595,31 +606,111 @@ async function classifyCommitRange(
           committerEmail,
           subject,
           parentShas,
-          syncedBaseSha: p2,
           changedFiles: files,
         })
         continue
       }
-      const files = await gitDiffFiles(safeArgs, p1, sha)
-      commits.push({
-        sha,
-        kind: 'external_code_change',
-        authorName,
-        authorEmail,
-        committerName,
-        committerEmail,
-        subject,
-        parentShas,
-        changedFiles: files,
-      })
-      continue
+      if (parentShas.length === 2) {
+        const [p1, p2] = parentShas as [string, string]
+        const secondIsBase =
+          baseShaForExclusion !== null && (await isGitAncestor(safeArgs, p2, baseShaForExclusion))
+        if (secondIsBase) {
+          const proof = await proveMechanicalMerge({
+            worktreePath,
+            commitSha: sha,
+            firstParent: p1,
+            secondParent: p2,
+          })
+          if (proof.status === 'VERIFIED_PURE') {
+            commits.push({
+              sha,
+              kind: 'pure_base_merge',
+              authorName,
+              authorEmail,
+              committerName,
+              committerEmail,
+              subject,
+              parentShas,
+              syncedBaseSha: p2,
+              changedFiles: [],
+              mergeProof: proof,
+            })
+            continue
+          }
+          if (proof.status === 'UNKNOWN') {
+            return {
+              ok: false,
+              kind: 'proof_unknown',
+              detail: proof.detail,
+              proofCode: proof.code,
+              retryable: proof.retryable,
+              commitSha: sha,
+            }
+          }
+          if (proof.reason === 'conflict_merge') {
+            const [filesFromP1, filesFromP2] = await Promise.all([
+              gitDiffFiles(safeArgs, p1, sha),
+              gitDiffFiles(safeArgs, p2, sha),
+            ])
+            const p2Set = new Set(filesFromP2)
+            const conflictChanged = new Set<string>(proof.extraFiles)
+            for (const file of filesFromP1) {
+              if (p2Set.has(file)) conflictChanged.add(file)
+            }
+            commits.push({
+              sha,
+              kind: 'conflict_base_merge',
+              authorName,
+              authorEmail,
+              committerName,
+              committerEmail,
+              subject,
+              parentShas,
+              syncedBaseSha: p2,
+              changedFiles: [...conflictChanged].sort(),
+              mergeProof: proof,
+            })
+            continue
+          }
+          commits.push({
+            sha,
+            kind: 'non_pure_base_merge',
+            authorName,
+            authorEmail,
+            committerName,
+            committerEmail,
+            subject,
+            parentShas,
+            syncedBaseSha: p2,
+            changedFiles: proof.extraFiles,
+            mergeProof: proof,
+          })
+          continue
+        }
+        const files = await gitDiffFiles(safeArgs, p1, sha)
+        commits.push({
+          sha,
+          kind: 'external_code_change',
+          authorName,
+          authorEmail,
+          committerName,
+          committerEmail,
+          subject,
+          parentShas,
+          changedFiles: files,
+        })
+        continue
+      }
+      return {
+        ok: false,
+        kind: 'unsupported_merge',
+        detail: `提交 ${sha.slice(0, 7)} 拥有 ${parentShas.length} 个父提交，不支持自动核验`,
+      }
     }
-    return {
-      ok: false,
-      detail: `提交 ${sha.slice(0, 7)} 拥有 ${parentShas.length} 个父提交，不支持自动核验`,
-    }
+    return { ok: true, commits }
+  } catch (error) {
+    return classifyRangeUnexpectedGitError(error, '分析提交区间')
   }
-  return { ok: true, commits }
 }
 
 /**
@@ -703,11 +794,23 @@ export async function inspectRemoteBranchDrift(
   if (fastForward) {
     const classified = await classifyCommitRange(
       safeArgs,
+      input.worktreePath,
       input.localHeadSha,
       remoteHeadSha,
       remoteBaseSha,
     )
     if (!classified.ok) {
+      if (classified.kind === 'proof_unknown') {
+        return ok({
+          status: 'merge_proof_unknown',
+          remoteHeadSha,
+          remoteBaseSha,
+          detail: classified.detail,
+          proofCode: classified.proofCode,
+          retryable: classified.retryable,
+          ...(classified.commitSha === undefined ? {} : { commitSha: classified.commitSha }),
+        })
+      }
       return ok({
         status: 'unsupported_merge',
         remoteHeadSha,
@@ -756,9 +859,33 @@ export async function inspectRemoteBranchDrift(
     (await isGitAncestor(safeArgs, prev, input.localHeadSha)) &&
     (await isGitAncestor(safeArgs, prev, remoteHeadSha))
   ) {
-    const classified = await classifyCommitRange(safeArgs, prev, remoteHeadSha, remoteBaseSha)
+    const classified = await classifyCommitRange(
+      safeArgs,
+      input.worktreePath,
+      prev,
+      remoteHeadSha,
+      remoteBaseSha,
+    )
+    if (!classified.ok) {
+      if (classified.kind === 'proof_unknown') {
+        return ok({
+          status: 'merge_proof_unknown',
+          remoteHeadSha,
+          remoteBaseSha,
+          detail: classified.detail,
+          proofCode: classified.proofCode,
+          retryable: classified.retryable,
+          ...(classified.commitSha === undefined ? {} : { commitSha: classified.commitSha }),
+        })
+      }
+      return ok({
+        status: 'unsupported_merge',
+        remoteHeadSha,
+        remoteBaseSha,
+        detail: classified.detail,
+      })
+    }
     if (
-      classified.ok &&
       classified.commits.length > 0 &&
       classified.commits.every((commit) => commit.kind === 'pure_base_merge')
     ) {
@@ -786,6 +913,13 @@ export type LocalBranchDriftInspection =
   | { readonly status: 'up_to_date' }
   | { readonly status: 'non_fast_forward' }
   | { readonly status: 'unsupported_merge'; readonly detail: string }
+  | {
+      readonly status: 'merge_proof_unknown'
+      readonly detail: string
+      readonly proofCode: string
+      readonly retryable: boolean
+      readonly commitSha?: string
+    }
   | {
       readonly status: 'drifted'
       readonly anchorSha: string
@@ -821,11 +955,21 @@ export async function inspectLocalBranchDrift(input: {
     (await resolveGitRefSha(safeArgs, `refs/remotes/origin/${input.baseBranch}`))
   const classified = await classifyCommitRange(
     safeArgs,
+    input.worktreePath,
     input.expectedInputSha,
     input.localHeadSha,
     syncBaseSha,
   )
   if (!classified.ok) {
+    if (classified.kind === 'proof_unknown') {
+      return ok({
+        status: 'merge_proof_unknown',
+        detail: classified.detail,
+        proofCode: classified.proofCode,
+        retryable: classified.retryable,
+        ...(classified.commitSha === undefined ? {} : { commitSha: classified.commitSha }),
+      })
+    }
     return ok({ status: 'unsupported_merge', detail: classified.detail })
   }
   let latestSyncedBaseSha: string | null = null

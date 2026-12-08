@@ -405,7 +405,7 @@ async function verifyExternalCommits(input: {
       readonly detail: string
     }
 > {
-  const externalCommits = input.commits.filter((commit) => commit.kind === 'external_code_change')
+  const externalCommits = input.commits.filter((commit) => commit.kind !== 'pure_base_merge')
   if (externalCommits.length === 0) return { ok: true }
 
   const protectedPatterns = effectiveProtectedPaths(input.repoBinding.protected_paths)
@@ -430,12 +430,12 @@ async function verifyExternalCommits(input: {
   }
 
   for (const commit of externalCommits) {
-    if (commit.parentShas.length >= 2 && commit.syncedBaseSha !== undefined) {
+    if (commit.kind === 'non_pure_base_merge') {
       return {
         ok: false,
         transient: false,
         reason: 'UNTRUSTED_COMMIT_SOURCE',
-        detail: `检测到非纯合并（evil merge）${commit.sha.slice(0, 7)}：合并提交相对基线额外引入代码修改 [${commit.changedFiles.slice(0, 5).join(', ')}]`,
+        detail: `未证明为纯机械合并 ${commit.sha.slice(0, 7)}：合并提交相对机械合并额外改动文件 [${commit.changedFiles.slice(0, 5).join(', ')}]`,
       }
     }
     if (input.pullRequestStates?.inspectCommit !== undefined) {
@@ -1416,6 +1416,14 @@ export async function reconcileTicketHeadDrift(
       }),
     )
   }
+  if (inspected.value.status === 'merge_proof_unknown') {
+    return err(
+      makeError(
+        inspected.value.retryable ? 'HARNESS_UNAVAILABLE' : 'CAPABILITY_UNSUPPORTED',
+        inspected.value.detail,
+      ),
+    )
+  }
   if (inspected.value.status === 'unsupported_merge') {
     const remoteHead = inspected.value.remoteHeadSha
     const detail = inspected.value.detail
@@ -1604,6 +1612,14 @@ export async function reconcileLocalStageHeadDrift(
         trigger: 'local_stage',
         now,
       }),
+    )
+  }
+  if (inspected.value.status === 'merge_proof_unknown') {
+    return err(
+      makeError(
+        inspected.value.retryable ? 'HARNESS_UNAVAILABLE' : 'CAPABILITY_UNSUPPORTED',
+        inspected.value.detail,
+      ),
     )
   }
   if (inspected.value.status === 'unsupported_merge') {
