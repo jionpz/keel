@@ -1772,4 +1772,125 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(screen.getByTestId('repo-readiness-list').textContent).toContain('处置 45s')
     expect(screen.getByTestId('repo-readiness-list').textContent).toContain('等待 120s')
   })
+
+  it('OverviewView 渲染运行指纹与系统自愈/升级台账，TriageInboxView 区分系统等待与系统隔离', () => {
+    render(
+      <OverviewView
+        stats={{
+          days: [],
+          totals: { tasks: 2, tasks_done: 1, runs: 3, cost_usd: '0.10' },
+          runtime: {
+            version: '0.9.0-rc.2',
+            tag: 'v0.9.0-rc.2',
+            source_commit: 'c'.repeat(40),
+            runtime_digest: 'sha256:' + 'd'.repeat(64),
+            manifest_status: 'verified',
+          },
+          systemic_incidents: [
+            {
+              id: 'inc-ui-1',
+              attribution: 'keel',
+              root_cause_code: 'RUNTIME_REGRESSION',
+              target_remote_url: 'https://github.com/jionpz/keel.git',
+              status: 'FIX_MERGED_PENDING_DEPLOY',
+              issue_number: 388,
+              issue_title: '升级闭环',
+              recovery_failures: 1,
+              max_recovery_failures: 3,
+              last_error: 'pending verified deploy',
+              updated_at: NOW_ISO,
+            },
+          ],
+          runtime_upgrades: [
+            {
+              id: 'upg-ui-1',
+              component: 'keel',
+              target_repo_authority: 'github.com/jionpz/keel',
+              fix_pr_number: 406,
+              fix_merge_sha: 'e'.repeat(40),
+              from_version: '0.9.0-rc.1',
+              to_version: '0.9.0-rc.2',
+              to_digest: 'sha256:' + 'f'.repeat(64),
+              status: 'ROLLED_BACK',
+              attempt: 1,
+              max_attempts: 2,
+              rollback_ref: '/opt/keel/releases/v0.9.0-rc.1',
+              rollback_verified: true,
+              last_error: 'health timeout',
+              updated_at: NOW_ISO,
+            },
+          ],
+          generated_at: NOW_ISO,
+        }}
+        statsError={false}
+        items={[]}
+        projects={[]}
+        meta={null}
+        doctor={makeDoctorReport(true)}
+        onSelectItem={vi.fn()}
+        onSelectProject={vi.fn()}
+      />,
+    )
+    const runtimeBadge = screen.getByTestId('overview-runtime-identity')
+    expect(runtimeBadge.textContent).toContain('v0.9.0-rc.2')
+    expect(runtimeBadge.textContent).toContain('清单已验签')
+    const upgradeCard = screen.getByTestId('overview-systemic-upgrades')
+    expect(upgradeCard.textContent).toContain('FIX_MERGED_PENDING_DEPLOY')
+    expect(upgradeCard.textContent).toContain('Issue #388')
+    expect(upgradeCard.textContent).toContain('ROLLED_BACK')
+    expect(upgradeCard.textContent).toContain('回滚已验证')
+    cleanup()
+
+    const baseItem: WorkItem = {
+      id: 't-sys-wait',
+      item_type: 'ticket',
+      title: '系统等待升级任务',
+      shortRef: '#910',
+      status: 'PAUSED',
+      current_stage: 'execute',
+      repo: REPO_URL,
+      repo_id: 'r1',
+      repo_provider: 'github',
+      workflow_id: 'wf-910',
+      ticket_task_id: '33333333-3333-4333-8333-333333333333',
+      ticket_error: 'SYSTEMIC_ISSUE_WAIT:#388 等待修复升级',
+      updated_at: NOW_ISO,
+      raw: {},
+    }
+    render(
+      <TriageInboxView
+        items={[
+          baseItem,
+          {
+            ...baseItem,
+            id: 't-ext-wait',
+            shortRef: '#911',
+            title: '外部依赖等待恢复任务',
+            ticket_task_id: '44444444-4444-4444-8444-444444444444',
+            ticket_error: 'SYSTEMIC_EXTERNAL_WAIT: upstream rate limit',
+          },
+          {
+            ...baseItem,
+            id: 't-sys-iso',
+            shortRef: '#912',
+            title: '系统故障连续自愈失败隔离任务',
+            ticket_task_id: '55555555-5555-4555-8555-555555555555',
+            ticket_error: 'SYSTEMIC_ISOLATED: upgrade rolled back twice',
+          },
+        ]}
+        meta={null}
+        doctor={makeDoctorReport(true)}
+        onSelectItem={vi.fn()}
+        onOpenOverview={vi.fn()}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('triage-row-#910')).toBeNull()
+    expect(screen.queryByTestId('triage-row-#911')).toBeNull()
+    const isolatedRow = screen.getByTestId('triage-row-#912')
+    expect(isolatedRow.textContent).toContain('系统故障已隔离')
+    expect(isolatedRow.textContent).toContain(
+      '系统故障连续自愈失败已隔离：upgrade rolled back twice',
+    )
+  })
 })

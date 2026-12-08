@@ -330,6 +330,9 @@ export function OverviewView({
   const funnelTotal = Math.max(1, funnelRawTotal)
 
   const serviceHealth = stats?.service_health ?? []
+  const runtimeIdentity = stats?.runtime
+  const systemicIncidents = stats?.systemic_incidents ?? []
+  const runtimeUpgrades = stats?.runtime_upgrades ?? []
   const periodStats = useMemo(() => sliceStatsForPeriod(stats?.days ?? [], period), [stats, period])
   const maxRuns = useMemo(
     () => Math.max(1, ...periodStats.days.map((d) => Number(d.runs || 0))),
@@ -341,7 +344,34 @@ export function OverviewView({
       <div className="keel-page-container">
         <div className="keel-page-head">
           <div>
-            <h1 className="keel-page-title">运行总览</h1>
+            <Space size={8} wrap>
+              <h1 className="keel-page-title">运行总览</h1>
+              {runtimeIdentity && (
+                <Tag
+                  color={
+                    runtimeIdentity.manifest_status === 'verified'
+                      ? 'green'
+                      : runtimeIdentity.manifest_status === 'tampered'
+                        ? 'error'
+                        : 'warning'
+                  }
+                  className="keel-compact-tag mono"
+                  data-testid="overview-runtime-identity"
+                >
+                  v{runtimeIdentity.version}
+                  {runtimeIdentity.runtime_digest
+                    ? ` · ${runtimeIdentity.runtime_digest.slice(0, 12)}`
+                    : ''}
+                  {runtimeIdentity.manifest_status === 'verified'
+                    ? ' · 清单已验签'
+                    : runtimeIdentity.manifest_status === 'tampered'
+                      ? ' · 清单篡改'
+                      : runtimeIdentity.manifest_status === 'dev_source'
+                        ? ' · 源码运行'
+                        : ' · 缺少清单'}
+                </Tag>
+              )}
+            </Space>
             <div className="keel-page-sub">
               全项目任务实时进展与{overviewPeriodLabel(period)}执行统计
             </div>
@@ -530,6 +560,91 @@ export function OverviewView({
             loading={doctorLoading}
             {...(onRefreshDoctor === undefined ? {} : { onRefresh: onRefreshDoctor })}
           />
+        )}
+
+        {(systemicIncidents.length > 0 || runtimeUpgrades.length > 0) && (
+          <Card size="small" title="系统自愈与运行时升级" data-testid="overview-systemic-upgrades">
+            <Space orientation="vertical" size={8} style={{ width: '100%' }}>
+              {systemicIncidents.map((inc) => (
+                <div
+                  key={inc.id}
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontSize: 12,
+                  }}
+                >
+                  <Tag
+                    color={
+                      inc.status === 'VERIFIED_RECOVERED'
+                        ? 'success'
+                        : inc.status === 'ISOLATED'
+                          ? 'error'
+                          : 'processing'
+                    }
+                    className="keel-compact-tag"
+                  >
+                    {inc.status}
+                  </Tag>
+                  <span style={{ fontWeight: 600 }}>
+                    {inc.attribution}:{inc.root_cause_code}
+                  </span>
+                  {inc.issue_number !== null && (
+                    <span className="mono">Issue #{inc.issue_number}</span>
+                  )}
+                  <span style={{ color: 'var(--keel-ink-3)' }}>
+                    失败 {inc.recovery_failures}/{inc.max_recovery_failures}
+                  </span>
+                  {inc.last_error && (
+                    <span style={{ color: 'var(--keel-red-ink)' }}>{inc.last_error}</span>
+                  )}
+                </div>
+              ))}
+              {runtimeUpgrades.map((upg) => (
+                <div
+                  key={upg.id}
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontSize: 12,
+                  }}
+                >
+                  <Tag
+                    color={
+                      upg.status === 'APPLIED'
+                        ? 'success'
+                        : upg.status === 'ROLLED_BACK' ||
+                            upg.status === 'FAILED' ||
+                            upg.status === 'REJECTED'
+                          ? 'error'
+                          : 'warning'
+                    }
+                    className="keel-compact-tag"
+                  >
+                    {upg.status}
+                  </Tag>
+                  <span className="mono">
+                    {upg.component} {upg.from_version ?? '?'}→{upg.to_version}
+                  </span>
+                  <span className="mono" style={{ color: 'var(--keel-ink-3)' }}>
+                    {upg.to_digest.slice(0, 12)}
+                  </span>
+                  {upg.rollback_verified && (
+                    <Tag color="green" className="keel-compact-tag">
+                      回滚已验证
+                    </Tag>
+                  )}
+                  {upg.last_error && (
+                    <span style={{ color: 'var(--keel-red-ink)' }}>{upg.last_error}</span>
+                  )}
+                </div>
+              ))}
+            </Space>
+          </Card>
         )}
 
         {periodStats.days.length > 0 && (

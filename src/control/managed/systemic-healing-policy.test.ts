@@ -435,7 +435,7 @@ describe('systemic-healing-policy · 纯策略单元测试', () => {
       }).verdict,
     ).toBe('pending_deploy')
 
-    // 7. 兼容版本已生效但定向探针失败 -> blocked_probe_failed
+    // 6b. 仅版本号变化（0.7.4 -> 0.8.0）但缺少可信清单 / commit / digest -> 禁止仅凭版本号解锁，保持 pending_deploy
     expect(
       evaluateSystemicRecoveryEvidence({
         attribution: 'keel',
@@ -443,6 +443,34 @@ describe('systemic-healing-policy · 纯策略单元测试', () => {
         linkedPullRequests: [{ number: 20, merged: true, mergeCommitSha: mergeSha }],
         requiredSpec: spec,
         currentComponents: { keel: '0.8.0' },
+        targetRemoteUrl: 'https://github.com/org/keel.git',
+        checksVerified: true,
+        passedChecks: ['ci/test'],
+        failedChecks: [],
+        fixMergedToTargetBranch: true,
+        probeResult: { passed: true, summary: 'ok', checkedAt: now },
+        now,
+      }).verdict,
+    ).toBe('pending_deploy')
+
+    const verifiedComponents = {
+      keel: '0.8.0',
+      keelCommit: mergeSha,
+      keelDigest: `sha256:${'b'.repeat(64)}`,
+      keelSourceRepo: 'https://github.com/org/keel.git',
+      keelIncludedMergeShas: [mergeSha],
+      keelManifestStatus: 'verified' as const,
+    }
+
+    // 7. 兼容版本且可信制品已加载生效但定向探针失败 -> blocked_probe_failed
+    expect(
+      evaluateSystemicRecoveryEvidence({
+        attribution: 'keel',
+        issue: { number: 10, title: 'fix', body: '', state: 'closed', stateReason: 'completed' },
+        linkedPullRequests: [{ number: 20, merged: true, mergeCommitSha: mergeSha }],
+        requiredSpec: spec,
+        currentComponents: verifiedComponents,
+        targetRemoteUrl: 'https://github.com/org/keel.git',
         checksVerified: true,
         passedChecks: ['ci/test'],
         failedChecks: [],
@@ -458,7 +486,8 @@ describe('systemic-healing-policy · 纯策略单元测试', () => {
       issue: { number: 10, title: 'fix', body: '', state: 'closed', stateReason: 'completed' },
       linkedPullRequests: [{ number: 20, merged: true, mergeCommitSha: mergeSha }],
       requiredSpec: spec,
-      currentComponents: { keel: '0.8.0' },
+      currentComponents: verifiedComponents,
+      targetRemoteUrl: 'https://github.com/org/keel.git',
       checksVerified: true,
       passedChecks: ['ci/test'],
       failedChecks: [],
@@ -468,6 +497,7 @@ describe('systemic-healing-policy · 纯策略单元测试', () => {
     })
     expect(verified.verdict).toBe('verified_ready')
     expect(verified.evidence?.mergeSha).toBe(mergeSha)
+    expect(verified.evidence?.loadedDigest).toBe(verifiedComponents.keelDigest)
     expect(verified.evidence?.probePassed).toBe(true)
   })
 

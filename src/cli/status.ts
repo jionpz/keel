@@ -12,7 +12,10 @@ import {
   type AutonomyEvaluationReport,
   evaluateAutonomyProductionReadiness,
 } from '../control/managed/autonomy-evaluation.js'
+import { listRuntimeUpgrades } from '../control/managed/runtime-upgrade-store.js'
+import { listSystemicIncidents } from '../control/managed/systemic-healing-store.js'
 import { asRole } from '../fact/db.js'
+import { readRuntimeIdentity } from '../shared/runtime-version.js'
 import { parseArgs } from './argv.js'
 
 const HELP = `用法:
@@ -97,6 +100,10 @@ function printRepoQueueStatus(
     const auth = autonomy.cohorts.authorized_cohort
     const allStuck = autonomy.cohorts.all_tasks.permanently_stuck_tasks.count
     const svc = autonomy.single_version_certification
+    const rtId = readRuntimeIdentity()
+    console.log(
+      `  runtime: version=${rtId.version} commit=${rtId.sourceCommit?.slice(0, 8) ?? '—'} digest=${rtId.runtimeDigest ?? '—'} manifest=${rtId.manifestStatus}`,
+    )
     console.log(
       `  autonomy: verdict=${autonomy.verdict} release=${svc.target_release ?? '—'} certified=${svc.certified} authorized=${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(1)}%) interventions_per_100=${auth.human_interventions_per_100_tasks} stuck=${allStuck} actionable_human=${autonomy.actionable_human_items.length}`,
     )
@@ -117,6 +124,31 @@ function printRepoQueueStatus(
   if (queue.filtered_out.length > 0) {
     console.log('filtered_out:')
     for (const item of queue.filtered_out) console.log(formatIntakeLine(item))
+  }
+}
+
+function printSystemicAndUpgrades(
+  incidents: readonly Awaited<ReturnType<typeof listSystemicIncidents>>[number][],
+  upgrades: readonly Awaited<ReturnType<typeof listRuntimeUpgrades>>[number][],
+): void {
+  if (incidents.length > 0) {
+    console.log('systemic_incidents:')
+    for (const inc of incidents) {
+      const target = inc.target_remote_url ?? '—'
+      const issue = inc.issue_number === null ? '—' : `#${inc.issue_number}`
+      const affected = inc.affected_task_ids.length
+      console.log(
+        `  [${inc.status}] ${inc.id.slice(0, 8)} ${inc.attribution}:${inc.root_cause_code} target=${target} issue=${issue} affected=${affected} failures=${inc.recovery_failures}/${inc.max_recovery_failures}${inc.last_error ? ` err=${inc.last_error}` : ''}`,
+      )
+    }
+  }
+  if (upgrades.length > 0) {
+    console.log('runtime_upgrades:')
+    for (const upg of upgrades) {
+      console.log(
+        `  [${upg.status}] ${upg.id.slice(0, 8)} ${upg.component} ${upg.from_version ?? '?'}->${upg.to_version} digest=${upg.to_digest.slice(0, 12)} rollback_verified=${upg.rollback_verified}${upg.last_error ? ` err=${upg.last_error}` : ''}`,
+      )
+    }
   }
 }
 
@@ -151,23 +183,45 @@ export async function statusMain(
       }
     })
   const asJson = flags.json === true
+  const loadSystemicSnapshot =
+    deps.queryQueue === undefined
+      ? async () => {
+          const [systemicIncidents, runtimeUpgrades] = await Promise.all([
+            listSystemicIncidents({ activeOnly: true, limit: 10 }).catch(() => []),
+            listRuntimeUpgrades({ limit: 5 }).catch(() => []),
+          ])
+          return { systemicIncidents, runtimeUpgrades }
+        }
+      : async () => ({ systemicIncidents: [] as const, runtimeUpgrades: [] as const })
 
   if (flags.repo === undefined) {
     const originUrl = detectOriginUrl()
     if (originUrl !== null) {
       const matched = await queryQueue(originUrl)
       if (matched !== null) {
-        const autonomy = await evaluateAutonomy(matched.repo.id)
+        const [autonomy, sysSnap] = await Promise.all([
+          evaluateAutonomy(matched.repo.id),
+          loadSystemicSnapshot(),
+        ])
         if (asJson) {
           console.log(
             JSON.stringify(
-              { repos: [autonomy === null ? matched : { ...matched, autonomy }] },
+              {
+                repos: [autonomy === null ? matched : { ...matched, autonomy }],
+                ...(sysSnap.systemicIncidents.length > 0
+                  ? { systemic_incidents: sysSnap.systemicIncidents }
+                  : {}),
+                ...(sysSnap.runtimeUpgrades.length > 0
+                  ? { runtime_upgrades: sysSnap.runtimeUpgrades }
+                  : {}),
+              },
               null,
               2,
             ),
           )
         } else {
           printRepoQueueStatus(matched, autonomy)
+          printSystemicAndUpgrades(sysSnap.systemicIncidents, sysSnap.runtimeUpgrades)
         }
         return
       }
@@ -175,10 +229,26 @@ export async function statusMain(
 
     const repos = await listRepos()
     if (repos.length === 0) {
+      const sysSnap = await loadSystemicSnapshot()
       if (asJson) {
-        console.log(JSON.stringify({ repos: [] }, null, 2))
+        console.log(
+          JSON.stringify(
+            {
+              repos: [],
+              ...(sysSnap.systemicIncidents.length > 0
+                ? { systemic_incidents: sysSnap.systemicIncidents }
+                : {}),
+              ...(sysSnap.runtimeUpgrades.length > 0
+                ? { runtime_upgrades: sysSnap.runtimeUpgrades }
+                : {}),
+            },
+            null,
+            2,
+          ),
+        )
       } else {
         console.log('尚未注册仓库；请先运行 keel register-repo <remoteUrl> --local-path <目录>')
+        printSystemicAndUpgrades(sysSnap.systemicIncidents, sysSnap.runtimeUpgrades)
       }
       return
     }
@@ -191,13 +261,29 @@ export async function statusMain(
         process.exitCode = 1
         return
       }
-      const autonomy = await evaluateAutonomy(queue.repo.id)
+      const [autonomy, sysSnap] = await Promise.all([
+        evaluateAutonomy(queue.repo.id),
+        loadSystemicSnapshot(),
+      ])
       if (asJson) {
         console.log(
-          JSON.stringify({ repos: [autonomy === null ? queue : { ...queue, autonomy }] }, null, 2),
+          JSON.stringify(
+            {
+              repos: [autonomy === null ? queue : { ...queue, autonomy }],
+              ...(sysSnap.systemicIncidents.length > 0
+                ? { systemic_incidents: sysSnap.systemicIncidents }
+                : {}),
+              ...(sysSnap.runtimeUpgrades.length > 0
+                ? { runtime_upgrades: sysSnap.runtimeUpgrades }
+                : {}),
+            },
+            null,
+            2,
+          ),
         )
       } else {
         printRepoQueueStatus(queue, autonomy)
+        printSystemicAndUpgrades(sysSnap.systemicIncidents, sysSnap.runtimeUpgrades)
       }
       return
     }
@@ -211,6 +297,7 @@ export async function statusMain(
         autonomies.push(await evaluateAutonomy(q.repo.id))
       }
     }
+    const sysSnap = await loadSystemicSnapshot()
     if (asJson) {
       console.log(
         JSON.stringify(
@@ -219,6 +306,12 @@ export async function statusMain(
               const a = autonomies[i]
               return a === undefined || a === null ? q : { ...q, autonomy: a }
             }),
+            ...(sysSnap.systemicIncidents.length > 0
+              ? { systemic_incidents: sysSnap.systemicIncidents }
+              : {}),
+            ...(sysSnap.runtimeUpgrades.length > 0
+              ? { runtime_upgrades: sysSnap.runtimeUpgrades }
+              : {}),
           },
           null,
           2,
@@ -230,6 +323,7 @@ export async function statusMain(
       if (idx > 0) console.log('')
       printRepoQueueStatus(queue, autonomies[idx])
     })
+    printSystemicAndUpgrades(sysSnap.systemicIncidents, sysSnap.runtimeUpgrades)
     return
   }
 
@@ -246,10 +340,28 @@ export async function statusMain(
     process.exitCode = 1
     return
   }
-  const autonomy = await evaluateAutonomy(queue.repo.id)
+  const [autonomy, sysSnap] = await Promise.all([
+    evaluateAutonomy(queue.repo.id),
+    loadSystemicSnapshot(),
+  ])
   if (asJson) {
-    console.log(JSON.stringify(autonomy === null ? queue : { ...queue, autonomy }, null, 2))
+    console.log(
+      JSON.stringify(
+        {
+          ...(autonomy === null ? queue : { ...queue, autonomy }),
+          ...(sysSnap.systemicIncidents.length > 0
+            ? { systemic_incidents: sysSnap.systemicIncidents }
+            : {}),
+          ...(sysSnap.runtimeUpgrades.length > 0
+            ? { runtime_upgrades: sysSnap.runtimeUpgrades }
+            : {}),
+        },
+        null,
+        2,
+      ),
+    )
   } else {
     printRepoQueueStatus(queue, autonomy)
+    printSystemicAndUpgrades(sysSnap.systemicIncidents, sysSnap.runtimeUpgrades)
   }
 }

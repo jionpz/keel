@@ -153,6 +153,8 @@ function fakeQuery(rows: {
   ticketResolutions?: readonly Row[]
   ticketActions?: readonly Row[]
   ticketChecks?: readonly Row[]
+  systemicIncidents?: readonly Row[]
+  runtimeUpgrades?: readonly Row[]
 }): QueryFn {
   return async (sql: string) => {
     if (sql.includes('WITH days AS')) return rows.statsDays ?? []
@@ -173,6 +175,8 @@ function fakeQuery(rows: {
     if (sql.includes('FROM managed_decision_resolution')) return rows.ticketResolutions ?? []
     if (sql.includes('FROM managed_action_intent')) return rows.ticketActions ?? []
     if (sql.includes('FROM managed_check_target')) return rows.ticketChecks ?? []
+    if (sql.includes('FROM public.managed_systemic_incident')) return rows.systemicIncidents ?? []
+    if (sql.includes('FROM public.managed_runtime_upgrade')) return rows.runtimeUpgrades ?? []
     if (sql.includes('FROM repo')) return rows.repos ?? []
     return []
   }
@@ -646,6 +650,34 @@ describe('keel console 读写 API', () => {
         },
       ],
       statsTotals: [{ tasks: 1, tasks_done: 1, runs: 3, cost_usd: '0.5' }],
+      systemicIncidents: [
+        {
+          id: 'inc-1',
+          attribution: 'keel',
+          root_cause_code: 'RUNTIME_CRASH',
+          status: 'FIX_MERGED_PENDING_DEPLOY',
+          issue_number: 388,
+          recovery_failures: 1,
+          max_recovery_failures: 3,
+          last_error: 'pending deploy',
+          updated_at: '2026-12-08T00:00:00Z',
+        },
+      ],
+      runtimeUpgrades: [
+        {
+          id: 'upg-1',
+          component: 'keel',
+          target_repo_authority: 'github.com/jionpz/keel',
+          fix_merge_sha: 'a'.repeat(40),
+          from_version: '0.9.0-rc.1',
+          to_version: '0.9.0-rc.2',
+          to_digest: 'sha256:' + 'b'.repeat(64),
+          status: 'ROLLED_BACK',
+          rollback_verified: true,
+          last_error: 'probe failed',
+          updated_at: '2026-12-08T00:01:00Z',
+        },
+      ],
     })
 
     await withServer({ query }, async (_base, api) => {
@@ -688,6 +720,9 @@ describe('keel console 读写 API', () => {
       const statsBody = (await statsRes.json()) as {
         funnel?: { completed: number }
         service_health?: unknown[]
+        runtime?: { version: string; manifest_status: string }
+        systemic_incidents?: { id: string; status: string }[]
+        runtime_upgrades?: { id: string; status: string; rollback_verified: boolean }[]
         autonomy?: {
           verdict: string
           thresholds?: { min_authorized_tasks: number }
@@ -697,6 +732,19 @@ describe('keel console 读写 API', () => {
       }
       expect(statsBody.funnel).toBeDefined()
       expect(Array.isArray(statsBody.service_health)).toBe(true)
+      expect(statsBody.runtime?.version).toBeTruthy()
+      expect(statsBody.systemic_incidents).toHaveLength(1)
+      expect(statsBody.systemic_incidents?.[0]?.status).toBe('FIX_MERGED_PENDING_DEPLOY')
+      expect(statsBody.runtime_upgrades).toHaveLength(1)
+      expect(statsBody.runtime_upgrades?.[0]?.rollback_verified).toBe(true)
+      const incidentsRes = await api('/api/systemic-incidents')
+      expect(incidentsRes.status).toBe(200)
+      const incidentsBody = (await incidentsRes.json()) as { incidents: { id: string }[] }
+      expect(incidentsBody.incidents[0]?.id).toBe('inc-1')
+      const upgradesRes = await api('/api/upgrades')
+      expect(upgradesRes.status).toBe(200)
+      const upgradesBody = (await upgradesRes.json()) as { upgrades: { id: string }[] }
+      expect(upgradesBody.upgrades[0]?.id).toBe('upg-1')
       expect(statsBody.autonomy?.verdict).toBe('INSUFFICIENT_SAMPLE')
       expect(statsBody.autonomy?.thresholds?.min_authorized_tasks).toBe(300)
       expect(statsBody.autonomy?.sample_gap?.window_days_remaining).toBe(0)

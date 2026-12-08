@@ -7,26 +7,29 @@
  * `systemicHealing` 与遵循同套路由策略的 `decide` 执行器。
  */
 
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import type { ManagedTicketDecisionRunner } from '../contracts/managed.js'
+import {
+  createAuthorizedUpgradeChannel,
+  loadRuntimeUpgradePolicyFromFile,
+} from '../control/managed/runtime-upgrade-executor.js'
 import {
   type ComponentVersionSnapshot,
   parseSystemicTargetReposJson,
   type SystemicHealingConfig,
+  type SystemicUpgradeChannel,
 } from '../control/managed/systemic-healing-policy.js'
 import { loadModelRoutingSettings, type ModelRoutingSettings } from '../execution/model-routing.js'
-import {
-  type RuntimeManifestStatus,
-  readRuntimeIdentity,
-  readRuntimeVersion,
-} from '../shared/runtime-version.js'
+import { type RuntimeManifestStatus, readRuntimeIdentity } from '../shared/runtime-version.js'
 import { resolveHarness } from './harness-options.js'
 import { createManagedTicketWorker } from './managed-worker.js'
 
 export interface SystemicRuntimeSettings {
   readonly componentVersions: ComponentVersionSnapshot
+  readonly getComponentVersions: () => ComponentVersionSnapshot
   readonly systemicHealing?: SystemicHealingConfig
+  readonly upgradeChannel?: SystemicUpgradeChannel
 }
 
 export interface SupervisorRuntimeConfig extends SystemicRuntimeSettings {
@@ -39,33 +42,100 @@ export interface SupervisorRuntimeConfig extends SystemicRuntimeSettings {
   readonly decide?: ManagedTicketDecisionRunner
 }
 
-function readJstackVersionFromLock(cwd: string): string | null {
+function readJstackLockAndRouteMetadata(cwd: string): {
+  readonly version: string | null
+  readonly commit: string | null
+  readonly digest: string | null
+} {
+  let version: string | null = null
+  let commit: string | null = null
+  let digest: string | null = null
   try {
     const raw = readFileSync(resolve(cwd, '.jstack', 'lock.json'), 'utf8')
-    const parsed = JSON.parse(raw) as { jstack?: { version?: unknown } | null }
-    const v = parsed.jstack?.version
-    return typeof v === 'string' && v.trim() !== '' ? v.trim() : null
+    const parsed = JSON.parse(raw) as {
+      jstack?: { version?: unknown; commit?: unknown; digest?: unknown } | null
+    }
+    if (typeof parsed.jstack?.version === 'string' && parsed.jstack.version.trim() !== '') {
+      version = parsed.jstack.version.trim()
+    }
+    if (typeof parsed.jstack?.commit === 'string' && parsed.jstack.commit.trim() !== '') {
+      commit = parsed.jstack.commit.trim().toLowerCase()
+    }
+    if (typeof parsed.jstack?.digest === 'string' && parsed.jstack.digest.trim() !== '') {
+      digest = parsed.jstack.digest.trim()
+    }
   } catch {
-    return null
+    // 忽略不可读 lockfile
+  }
+  return { version, commit, digest }
+}
+
+/** 构造动态组件版本/制品摘要快照读取器（供常驻服务升级后即时重读实载版本与 digest）。 */
+export function buildLiveComponentVersionsReader(
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
+): () => ComponentVersionSnapshot {
+  return () => {
+    const runtimeIdentity = readRuntimeIdentity({ bypassCache: true })
+    const jstackMeta = readJstackLockAndRouteMetadata(cwd)
+    const jstackEnv = env.KEEL_JSTACK_VERSION?.trim()
+    const jstackVersion =
+      jstackEnv !== undefined && jstackEnv !== '' ? jstackEnv : jstackMeta.version
+    const jspaceEnv = env.KEEL_JSPACE_VERSION?.trim()
+    const jspaceVersion = jspaceEnv !== undefined && jspaceEnv !== '' ? jspaceEnv : null
+
+    const installRootEnv = env.KEEL_INSTALL_ROOT?.trim()
+    let keelInstalledDigest: string | null = null
+    if (installRootEnv !== undefined && installRootEnv !== '') {
+      const currentLink = join(resolve(installRootEnv), 'current')
+      if (existsSync(currentLink)) {
+        keelInstalledDigest = readRuntimeIdentity({
+          rootDir: currentLink,
+          bypassCache: true,
+        }).runtimeDigest
+      }
+    }
+
+    return {
+      keel: runtimeIdentity.version,
+      keelCommit: runtimeIdentity.sourceCommit,
+      keelDigest: runtimeIdentity.runtimeDigest,
+      keelSourceRepo: runtimeIdentity.sourceRepo,
+      keelIncludedMergeShas: runtimeIdentity.includedMergeShas,
+      keelManifestStatus: runtimeIdentity.manifestStatus,
+      ...(keelInstalledDigest === null ? {} : { keelInstalledDigest }),
+      jstack: jstackVersion,
+      jstackCommit: jstackMeta.commit,
+      jstackPackageDigest: jstackMeta.digest,
+      jspace: jspaceVersion,
+    }
   }
 }
 
-/** 解析当前运行时各组件版本快照与所有者显式配置的跨仓系统修复路由（fail-closed）。 */
+/** 解析当前运行时各组件版本快照与所有者显式配置的跨仓系统修复/升级授权（fail-closed）。 */
 export function loadSystemicRuntimeSettings(
   env: NodeJS.ProcessEnv = process.env,
   cwd: string = process.cwd(),
 ): SystemicRuntimeSettings {
-  const runtimeVersion = readRuntimeVersion()
-  const jstackEnv = env.KEEL_JSTACK_VERSION?.trim()
-  const jstackVersion =
-    jstackEnv !== undefined && jstackEnv !== '' ? jstackEnv : readJstackVersionFromLock(cwd)
-  const jspaceEnv = env.KEEL_JSPACE_VERSION?.trim()
-  const jspaceVersion = jspaceEnv !== undefined && jspaceEnv !== '' ? jspaceEnv : null
+  const getComponentVersions = buildLiveComponentVersionsReader(env, cwd)
+  const componentVersions = getComponentVersions()
 
-  const componentVersions: ComponentVersionSnapshot = {
-    keel: runtimeVersion,
-    jstack: jstackVersion,
-    jspace: jspaceVersion,
+  const upgradePolicyFile = env.KEEL_UPGRADE_POLICY_FILE?.trim()
+  let upgradeChannel: SystemicUpgradeChannel | undefined
+  if (upgradePolicyFile !== undefined && upgradePolicyFile !== '') {
+    if (!existsSync(resolve(upgradePolicyFile))) {
+      throw new Error(`无法读取 KEEL_UPGRADE_POLICY_FILE (${upgradePolicyFile})`)
+    }
+    const parsedPolicy = loadRuntimeUpgradePolicyFromFile(upgradePolicyFile)
+    if (parsedPolicy !== null && !parsedPolicy.ok) {
+      throw new Error(parsedPolicy.error.detail)
+    }
+    if (parsedPolicy !== null && parsedPolicy.ok && parsedPolicy.value.policy.enabled) {
+      upgradeChannel = createAuthorizedUpgradeChannel({
+        policyFilePath: upgradePolicyFile,
+        autoExecute: false,
+      })
+    }
   }
 
   const filePath = env.KEEL_SYSTEMIC_TARGET_REPOS_FILE?.trim()
@@ -84,7 +154,11 @@ export function loadSystemicRuntimeSettings(
   }
 
   if (targetReposRaw === undefined) {
-    return { componentVersions }
+    return {
+      componentVersions,
+      getComponentVersions,
+      ...(upgradeChannel === undefined ? {} : { upgradeChannel }),
+    }
   }
 
   const parsed = parseSystemicTargetReposJson(targetReposRaw)
@@ -94,9 +168,11 @@ export function loadSystemicRuntimeSettings(
 
   return {
     componentVersions,
+    getComponentVersions,
     systemicHealing: {
       targetRepos: parsed.value,
     },
+    ...(upgradeChannel === undefined ? {} : { upgradeChannel }),
   }
 }
 
@@ -115,7 +191,7 @@ export async function resolveSupervisorRuntimeConfig(
 
   const modelRouting = routing.value
   const allowedProfiles = Object.keys(modelRouting.profiles?.profiles ?? {})
-  const runtimeIdentity = readRuntimeIdentity()
+  const runtimeIdentity = readRuntimeIdentity({ bypassCache: true })
   const runtimeVersion = runtimeIdentity.version
   const systemic = loadSystemicRuntimeSettings(env)
 
@@ -155,9 +231,11 @@ export async function resolveSupervisorRuntimeConfig(
     runtimeDigest: runtimeIdentity.runtimeDigest,
     manifestStatus: runtimeIdentity.manifestStatus,
     componentVersions: systemic.componentVersions,
+    getComponentVersions: systemic.getComponentVersions,
     ...(systemic.systemicHealing === undefined
       ? {}
       : { systemicHealing: systemic.systemicHealing }),
+    ...(systemic.upgradeChannel === undefined ? {} : { upgradeChannel: systemic.upgradeChannel }),
     modelRouting,
     ...(decide === undefined ? {} : { decide }),
   }

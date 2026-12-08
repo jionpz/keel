@@ -30,6 +30,8 @@ const ACTIVE_TABLES = [
   'managed_package',
   'managed_pr_review_revision',
   'managed_project_decision',
+  'managed_runtime_upgrade',
+  'managed_runtime_upgrade_event',
   'managed_spec_supplement',
   'managed_systemic_incident',
   'managed_tianwen_proposal',
@@ -130,6 +132,8 @@ describe('角色隔离与审计不变量（keel_execution / keel_control）', ()
       'managed_decision_resolution',
       'managed_action_outbox',
       'managed_execution_permit',
+      'managed_runtime_upgrade',
+      'managed_runtime_upgrade_event',
       'managed_systemic_incident',
       'issue_delivery',
     ]) {
@@ -154,6 +158,7 @@ describe('角色隔离与审计不变量（keel_execution / keel_control）', ()
       'managed_ticket_event',
       'managed_workflow_event',
       'managed_decision_change',
+      'managed_runtime_upgrade_event',
       'managed_spec_supplement',
       'issue_delivery',
     ]) {

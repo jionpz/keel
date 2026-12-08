@@ -228,10 +228,13 @@ function buildDefaultComponents(options: {
           issueGateway: provider,
           allowedProfiles,
           runtimeVersion: readRuntimeVersion(),
-          componentVersions: systemic.componentVersions,
+          componentVersions: systemic.getComponentVersions,
           ...(systemic.systemicHealing === undefined
             ? {}
             : { systemicHealing: systemic.systemicHealing }),
+          ...(systemic.upgradeChannel === undefined
+            ? {}
+            : { upgradeChannel: systemic.upgradeChannel }),
           now: options.now,
         },
       }),

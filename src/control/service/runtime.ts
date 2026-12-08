@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import type { KeelError } from '../../contracts/errors.js'
 import { createStopToken, interruptibleSleep, type StopToken } from '../../ingress/poller.js'
+import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 import {
   recordServiceHealth,
   type ServiceCheckpoint,
@@ -207,9 +208,28 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       },
     )
 
+  const rtId = readRuntimeIdentity({ bypassCache: true })
+  const runtimeCheckpoint = {
+    version: rtId.version,
+    tag: rtId.tag,
+    source_commit: rtId.sourceCommit,
+    runtime_digest: rtId.runtimeDigest,
+    manifest_status: rtId.manifestStatus,
+    release_root: rtId.releaseRoot,
+  }
+
   const onSignal = (): void => {
     if (stop.requested) return
     stop.request()
+    void write('service', 'RUNNING', {
+      checkpoint: {
+        components: options.components.map((component) => component.name),
+        pid,
+        started_at: startedAt,
+        runtime: runtimeCheckpoint,
+        draining: true,
+      },
+    })
     onLog({ ts: now(), event: 'service', state: 'stopping', instance_id: instanceId })
   }
 
@@ -220,6 +240,8 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     checkpoint: {
       components: options.components.map((component) => component.name),
       pid,
+      runtime: runtimeCheckpoint,
+      draining: false,
     },
   })
 
@@ -244,6 +266,8 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       components: options.components.map((component) => component.name),
       pid,
       started_at: startedAt,
+      runtime: runtimeCheckpoint,
+      draining: false,
     },
   })
   onLog({ ts: now(), event: 'service', state: 'running', instance_id: instanceId, pid })
@@ -253,6 +277,8 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     components: options.components.map((component) => component.name),
     pid,
     started_at: startedAt,
+    runtime: runtimeCheckpoint,
+    draining: stop.requested,
   })
   let pendingServiceHeartbeat: Promise<boolean> | undefined
   const serviceHeartbeat = setInterval(() => {
@@ -531,6 +557,8 @@ export async function runService(options: RunServiceOptions): Promise<void> {
         components: options.components.map((component) => component.name),
         started_at: startedAt,
         stopped_at: iso(now()),
+        runtime: runtimeCheckpoint,
+        draining: false,
       },
     })
     onLog({ ts: now(), event: 'service', state: 'stopped', instance_id: instanceId })
