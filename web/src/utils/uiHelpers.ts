@@ -35,7 +35,7 @@ export function usePrefersReducedMotion(): boolean {
 }
 
 /** 复制文本到剪贴板，优先 Clipboard API，不支持时降级到 execCommand 并确保清理节点与恢复焦点 */
-export async function copyToClipboard(text: string): Promise<boolean> {
+async function copyToClipboard(text: string): Promise<boolean> {
   if (!text) return false
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {

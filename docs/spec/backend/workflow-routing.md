@@ -202,18 +202,13 @@ ticket 已达到完成目标时只重试 archive，不改写已结束 ticket、�
 
 控制台只读 API：
 
-- `GET /api/tasks` → `projection: legacy-v01`
 - `GET /api/workflows` → `projection: jstack-managed-v1`
 - `GET /api/workflows/:id` → workflow、当前图、节点、证据
-
-两套投影不共享状态机；旧 poller/driver 不认领 `managed_workflow`。
 
 ## 9. 未覆盖
 
 - 真实 L 多 ticket 模型 E2E 已通过（Pi + `opencode-go/deepseek-v4.1-flash`，2 个
   依赖 ticket、两节点 archive、outbox 为空）；XL 复用同一路径，但未单独跑真实模型 E2E。
 - archive 不自动关闭 GitHub Issue；远程关闭需要后续受控写入口。
-- legacy intake 与 managed issue claim 共用事务 advisory lock 并双向检查所有权；
-  两个引擎并发进入时只有一个成功。该边界在 Control 入口强制，不是数据库触发器，
-  不允许新入口绕过 `WorkflowDriver.intake` / `claimIssue` 直接写所有权。
-- 工作流图的真实重规划仍由 jstack planner 产出；Keel 不做语义重规划。
+- managed issue claim 通过事务 advisory lock（`lockIssueOwnership` / `claimIssue`）保证唯一认领；不允许新入口绕过 Control 事务直接写 `managed_issue_claim`。
+- 节点级有限可控重规划已支持受控子工作流拆分，仍由 Control 校验范围与预算边界。

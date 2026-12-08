@@ -31,10 +31,9 @@ export type Result<T> =
 
 **唯一可执行注册表**是 [`src/contracts/errors.ts`](../../../src/contracts/errors.ts) 的 `ERROR_KINDS` 和 `RETRYABLE`。增删种类或调整可重试性，必须先对照运行时、受影响的 guard 和测试，再同步解释文档。不能仅改 Markdown 声称已经生效。
 
-## `retryable` 不是建议
+## `retryable` 与控制面恢复
 
-它是 `docs/04-state-machine.md` 中 `T-030`（重试自环）与 `T-031`（升人工）的
-**guard 输入**。标错的后果是实打实的：
+`retryable` 作为 Control Plane 判定退避重跑、故障转移或升级人工的重要信号之一。标错的后果是实打实的：
 
 - 把不可重试的标成可重试 → 系统白白重跑到 `max_attempts` 才升人工
 - 反过来 → 一次偶发失败直接惊动人
@@ -101,20 +100,11 @@ if (files.length === 0) {
 > 是 Stage 8 的反例验证抓出来的。
 > **未经反例验证的检查，等同于没有检查。**
 
-### CLI 真实模式：凭据闸门必须先于副作用
+### CLI 与 Ingress 真实模式：凭据闸门必须先于副作用
 
-`keel run-task --ci real` / `keel run-issue --ci real`：缺 `KEEL_GITHUB_TOKEN` 时
-立刻返回 `AUTH_FAILED`，**不得**先 ingest / 克隆 / 跑模型。否则会留下
-「已建 task 却永远建不了 PR」的半成品，且浪费 token。
+`keel serve` / `keel managed` 进入远端同步或执行阶段前，缺目标仓库所需的 GitHub Token（`KEEL_GITHUB_TOKEN` / 仓库绑定 host token）或 Harness 凭据时立刻返回 `AUTH_FAILED` / `HARNESS_UNAVAILABLE`，**不得**先认领 issue 或创建半成品工单。
 
-`--harness claude` 同理：缺 `ANTHROPIC_API_KEY`（`AUTH_FAILED`；`--bare` 不读 OAuth）
-或缺 `claude` 二进制（`HARNESS_UNAVAILABLE`）时立刻失败，**不得**先 ingest。
-缺二进制若拖到 spawn，错误可重试，会一路 T-030 落到 T-031，与 Policy 闸门同终态。
-
-`run-issue` 组合命令若 ingest 成功、驱动失败：错误 detail 必须带上已 ingest 的
-`taskId`（可继续 `keel status`），不能只丢 `run` 侧错误。
-
-缺省 `--ci` 仍是 `passed`（模拟）—— 默认路径禁止悄悄打真实 GitHub API。
+缺省测试路径不得静默向真实 GitHub 仓库写入；集成路径由确定性 Gateway 注入隔离验证。
 
 ### 第二层：skip 之后仍要防假绿（2026-08-24，issue #21）
 

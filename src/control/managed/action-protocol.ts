@@ -1,14 +1,13 @@
 import type { ValidateFunction } from 'ajv'
 import { Ajv2020 } from 'ajv/dist/2020.js'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
-import type { ManagedActionIntent, ManagedExecutionPermit } from '../../generated/managed.js'
+import type { ManagedActionIntent } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 
 const ajv = new Ajv2020({ allErrors: true })
 const validators = {
   intent: ajv.compile<ManagedActionIntent>(MANAGED_SCHEMAS.action_intent),
-  permit: ajv.compile<ManagedExecutionPermit>(MANAGED_SCHEMAS.execution_permit),
 }
 
 function validated<T>(validate: ValidateFunction<T>, value: unknown): Result<T> {
@@ -19,10 +18,6 @@ function validated<T>(validate: ValidateFunction<T>, value: unknown): Result<T> 
 
 export function validateActionIntent(value: unknown): Result<ManagedActionIntent> {
   return validated(validators.intent, value)
-}
-
-export function validateExecutionPermit(value: unknown): Result<ManagedExecutionPermit> {
-  return validated(validators.permit, value)
 }
 
 export function actionTargetDigest(

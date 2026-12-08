@@ -460,11 +460,3 @@ export function createChecksComponent(options: {
     },
   }
 }
-
-export async function tickServiceComponent(
-  component: ServiceComponent,
-  context: ServiceComponentContext,
-): Promise<ServiceTickResult> {
-  if (component.tick === undefined) throw new Error(`组件 ${component.name} 不是 tick 模式`)
-  return component.tick(context)
-}

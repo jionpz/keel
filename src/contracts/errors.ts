@@ -2,11 +2,8 @@
  * 错误语义。
  *
  * 唯一可执行注册表为本文件 ERROR_KINDS / RETRYABLE；
- * docs/05-contracts/README.md「错误语义」只解释 legacy 契约。
- *
- * `retryable` 不是建议 —— 它是 docs/04-state-machine.md 中
- * T-030（重试自环）与 T-031（升人工）的 guard 输入。
- * 把不可重试的错误标成可重试，系统会白白重跑到 max_attempts 才升人工。
+ * `retryable` 作为控制面决定是否允许退避重试或升级人工的信号之一，
+ * 不可重试的错误标成可重试会导致无效重跑消耗预算。
  */
 
 import type { Usage } from './types.js'

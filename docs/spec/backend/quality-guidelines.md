@@ -128,7 +128,7 @@ HTTP 夹具统一使用 `src/test-support/http-server.ts` 的 Unix socket。OS �
 
 实测后果:完整编排无人干预跑 2 分钟、真实 push 成功之后,
 才在 CreatePullRequest 上撞 403。因此
-`v01-criterion-github.acceptance.test.ts` 的 beforeEach 带**预检探针**:
+`src/acceptance/github-pr.acceptance.test.ts` 的 beforeEach 带**预检探针**:
 GET repo(401 → token 过期)+ 对不存在的 head 分支 POST /pulls
 (403 → 没有 PR 写权限;422 → 权限 OK)。两个探针都不改变远程状态。
 **新增打真实外部服务的验收测试时照抄这个模式:分钟级流程之前先做秒级权限探针。**
@@ -167,8 +167,8 @@ GET repo(401 → token 过期)+ 对不存在的 head 分支 POST /pulls
 |---|---|
 | `execution` 平面 import `fact` 平面 | I5;`boundaries` 红 |
 | 手改 `src/generated/` | schema 是唯一事实来源;`check:generated` 红 |
-| 绕过 `docs/04-state-machine.md` 直接改 `table.ts`(或反之) | 两处必须一致;`check:transitions` 红 |
-| 在 `transition/` 用 `Date.now` / `Math.random` / `process.*` | 破坏确定性重放;`check:purity` 红 |
+| 绕过 `docs/managed-state-machine.md` 直接改 `state-machine.ts`(或反之) | 两处必须一致;`check:transitions` 红 |
+| 在 `state-machine.ts` 用 `Date.now` / `Math.random` / `process.*` | 破坏确定性重放;`check:purity` 红 |
 | mock harness / 数据库做单测 | 验证的是想象,不是现实 |
 | 条件不满足时静默 skip 测试 | 假绿;输出和通过一样 |
 | 为稳定而放宽断言或 schema | 用假绿换稳定性 |
@@ -180,7 +180,7 @@ GET repo(401 → token 过期)+ 对不存在的 head 分支 POST /pulls
 提交前过一遍(与 `pnpm run check` 互补,机器查不了的部分):
 
 - [ ] 改了 `docs/schemas/*.schema.json`?→ 已重新生成且 `check:generated` 绿
-- [ ] 改了状态机文档或 `table.ts` 其中之一?→ 另一处已同步
+- [ ] 改了状态机文档或 `src/control/managed/state-machine.ts` 其中之一?→ 另一处已同步
 - [ ] 新增了检查逻辑?→ 有反例验证记录(制造过违规并看到变红)
 - [ ] 新增依赖外部系统的代码?→ 测试分层正确(波动性断言没进默认 check)
 - [ ] 错误路径:可预期失败走 `Result`,没有吞掉意外错误

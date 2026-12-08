@@ -3,7 +3,7 @@
 **Status**: Accepted — 用户已确认产品方向与职责边界；JT-01～JT-06 的实现已合入 `main`，
 JT-07 就绪工具已实现，但真实 7 天试运行、独立评测与生产准入仍未完成。
 **Date**: 2026-11-10
-**Related**: ADR-0003、0004、0006、0010；[完整方案](../plans/jstack-tianwen/README.md)。
+**Related**: ADR-0003、0004、0006、0010（原 `plans/jstack-tianwen/*` 规划文档已归档于 Git 历史）。
 
 ## Context
 
@@ -45,10 +45,9 @@ ADR-0010 只规定开发 Keel 时使用 jstack，没有实现 Keel 在产品运�
 | JT-02D / 02E / JT-05 | `action-gateway.ts` 重验授权、工作树、SHA 与 diff 后执行受控 push/PR；`check-gateway.ts` 只接受准确 PR head 的显式 required-check success；`action-gateway.test.ts`、`check-gateway.test.ts` 覆盖撤销、暂停、幂等与旧 SHA 拒绝 | `PR_READY` 仅表示 required checks 已通过，不表示 PR 已 merge；自动 merge/部署不在当前路径 |
 | JT-03 | `memory-protocol.ts` 与 `memory-store.ts` 实现项目隔离、版本化摘要、epoch/水位失效、增量检索、回滚与人工答案提升 | 当前检索为关键词/子串与受控扩展，不是语义检索；跨项目记忆和自动扩权不在范围 |
 | JT-04 | `route-protocol.ts`、`workflow-runtime.ts` 实现 XS/S/M/L/XL route 包、依赖图、scope、节点调度、证据复用与 archive | 有限多 ticket 实测不等于 XL、所有 provider 或生产故障场景均已验收 |
-| JT-06 / JT-07 | `keel serve`、备份恢复、`doctor` 支持矩阵与试运行账本是当前实现的一部分，详见 [实施进度](../plans/jstack-tianwen/implementation.md) | 尚无生产部署；完整试运行门槛、独立评测、原生 Claude、Pi 完整原生协议与生产恢复演练仍未完成 |
+| JT-06 / JT-07 | `keel serve`、备份恢复、`doctor` 支持矩阵与试运行账本是当前实现的一部分（规划归档于 Git 历史） | 尚无生产部署；完整试运行门槛、独立评测、原生 Claude、Pi 完整原生协议与生产恢复演练仍未完成 |
 
-当前最可靠的总体证据是
-[实施进度](../plans/jstack-tianwen/implementation.md)；GitHub issue 的具体状态以
+当前最可靠的总体证据是现行 `main` 代码与校验门禁；GitHub issue 的具体状态以
 tracker 为准。代码与测试通过只证明对应切片可重复验证，**不构成生产验收通过**。
 
 ## Consequences
@@ -62,6 +61,6 @@ tracker 为准。代码与测试通过只证明对应切片可重复验证，**�
 
 ## Verification
 
-采用[交付与准入](../plans/jstack-tianwen/delivery.md)及[验收场景](../plans/jstack-tianwen/acceptance.md)。
+采用現行的确定性 CI 与独立验收分层（详见 `src/acceptance/README.md`）。
 本 ADR 的采用不替代各切片验收，也不授予生产动作权限；当前实现进度与未验项以上文
 “当前实现进度”为准。代码合入、确定性测试和有限真实证据均不等于生产准入通过。

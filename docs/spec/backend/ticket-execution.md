@@ -374,8 +374,7 @@ pnpm keel managed workflow-worker --harness pi --model <id>
   required checks 与 `PR_READY` 已在 JT-02E check gateway 中实现，见
   [action-gateway.md](./action-gateway.md)。
 - archive、多 ticket 图与证据复用已在 JT-04 实现，见
-  [workflow-routing.md](./workflow-routing.md)；项目记忆增量检索在
-  [project-memory.md](./project-memory.md) 中定义。
+  [workflow-routing.md](./workflow-routing.md)。
 - 真实模型端到端验收仍属 JT-02F；确定性测试和有限真实证据不能替代完整 Harness /
   生产验收。
 - 自动 merge 与部署不在本路径内；`PR_READY` 只代表准确 PR head 的 required checks

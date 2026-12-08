@@ -317,34 +317,6 @@ export interface ValidatedControlledReplan {
   readonly covered_parent_acceptance: readonly string[]
 }
 
-export function parseReplanChildWorkflowId(lastError: string | null): string | null {
-  if (typeof lastError !== 'string' || !lastError.startsWith(REPLAN_CHILD_ERROR_PREFIX)) {
-    return null
-  }
-  const rest = lastError.slice(REPLAN_CHILD_ERROR_PREFIX.length).split(':', 1)[0]?.trim() ?? ''
-  return rest.length > 0 ? rest : null
-}
-
-export function parseDependencyWaitTaskId(lastError: string | null): string | null {
-  if (typeof lastError !== 'string' || !lastError.startsWith(DEPENDENCY_WAIT_ERROR_PREFIX)) {
-    return null
-  }
-  const rest = lastError.slice(DEPENDENCY_WAIT_ERROR_PREFIX.length).split(':', 1)[0]?.trim() ?? ''
-  return rest.length > 0 ? rest : null
-}
-
-export function isAdaptiveCooldownError(lastError: string | null): boolean {
-  return typeof lastError === 'string' && lastError.startsWith(ADAPTIVE_COOLDOWN_ERROR_PREFIX)
-}
-
-export function isReplanDeliveredError(lastError: string | null): boolean {
-  return typeof lastError === 'string' && lastError.startsWith(REPLAN_DELIVERED_ERROR_PREFIX)
-}
-
-export function isReplanFailedError(lastError: string | null): boolean {
-  return typeof lastError === 'string' && lastError.startsWith(REPLAN_FAILED_ERROR_PREFIX)
-}
-
 /**
  * 归一化错误签名：剥离随提交/轮询/worktree 变化而漂移的 SHA、UUID、时间戳、本机路径与行号，
  * 保证同一根因在新 SHA 上复现时得到稳定一致的签名。

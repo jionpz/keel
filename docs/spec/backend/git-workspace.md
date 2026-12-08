@@ -136,8 +136,7 @@ R-007 将具体原因反馈给 Developer；单 run 默认最多 3 轮提案，�
 execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: ws })
 ```
 
-已覆盖的夹具：`git-workspace` / `effects` / `orchestrator-workspace` /
-`ci-wiring` / `v01-criterion` 五处。新夹具照抄。
+已覆盖的夹具：`git-workspace` / `ticket-workspace` / `merge-controller` / `action-gateway` / 验收夹具等。新夹具照抄。
 
 > 注意与凭据的边界：跑**验收**时不要用 `GIT_CONFIG_GLOBAL=/dev/null` 一刀切 ——
 > 那会连 `gh` 的 credential helper 一起屏蔽，push 失去鉴权

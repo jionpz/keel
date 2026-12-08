@@ -129,27 +129,6 @@ export async function probeHostGitCapability(
   return probeGitMergeProofCapability(opts)
 }
 
-/** 当环境指纹（PATH / git binary / 版本）变化时做一次有界复检。 */
-export async function recheckGitCapabilityIfChanged(
-  previousFingerprint: string | null | undefined,
-  opts?: Omit<ProbeGitCapabilityOptions, 'forceRefresh'>,
-): Promise<{
-  readonly changed: boolean
-  readonly recovered: boolean
-  readonly capability: GitMergeProofCapability
-}> {
-  const capability = await probeGitMergeProofCapability({ ...opts, forceRefresh: false })
-  const changed =
-    previousFingerprint === null ||
-    previousFingerprint === undefined ||
-    previousFingerprint !== capability.fingerprint
-  return {
-    changed,
-    recovered: changed && capability.ready,
-    capability,
-  }
-}
-
 export interface EvaluateRepoReadinessInput {
   readonly repo: ReadinessRepoRow
   readonly policies?: readonly DelegationPolicyVersion[]

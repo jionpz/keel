@@ -51,10 +51,6 @@ const WORKER_COMPONENT_LABELS: Readonly<Record<string, string>> = {
   managed: '任务执行引擎',
   outbox: 'PR / Git 同步',
   checks: 'CI 状态巡检',
-  patrol: '后台巡检服务',
-  maintenance: '环境清理维护',
-  memory: '经验记忆同步',
-  watcher: '仓库监听服务',
   tianwen: 'AI 顾问服务',
   scheduler: '任务调度器',
 }
