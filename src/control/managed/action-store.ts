@@ -16,6 +16,7 @@ import {
   commitPolicyFromRow,
   type RepoCommitPolicy,
 } from '../../shared/commit-policy.js'
+import { MANAGED_MERGE_QUEUE_LEASE_SECONDS } from '../../shared/managed-limits.js'
 import type {
   AutonomyPreset,
   ElevatedReviewMode,
@@ -27,7 +28,11 @@ import { actionTargetDigest } from './action-protocol.js'
 import { insertCheckTarget } from './check-store.js'
 import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
-import { lockWorkflowForTaskResumeInTx, syncWorkflowOnTaskResumeInTx } from './workflow-store.js'
+import {
+  lockWorkflowForTaskResumeInTx,
+  syncManagedWorkflowStatusInTx,
+  syncWorkflowOnTaskResumeInTx,
+} from './workflow-store.js'
 
 const INTENT_JSON = `jsonb_strip_nulls(to_jsonb(i)) AS body
   FROM (
@@ -142,6 +147,8 @@ export interface EnqueueActionInput {
   readonly delete_branch?: boolean
   readonly review_evidence_digest?: string
   readonly check_evidence_digest?: string
+  readonly merge_slot_lease_token?: string
+  readonly merge_slot_generation?: number
   readonly decision?: ManagedActionIntent['decision']
   readonly created_at: string
 }
@@ -208,9 +215,17 @@ export async function enqueueActionIntent(
     ],
   )
   await c.query(
-    `INSERT INTO managed_action_outbox(id,action_intent_id,status,created_at,updated_at)
-     VALUES($1,$2,'PENDING',$3,$3)`,
-    [outboxId, intentId, input.created_at],
+    `INSERT INTO managed_action_outbox(
+       id,action_intent_id,status,merge_slot_lease_token,merge_slot_generation,created_at,updated_at
+     )
+     VALUES($1,$2,'PENDING',$3,$4,$5,$5)`,
+    [
+      outboxId,
+      intentId,
+      input.merge_slot_lease_token ?? null,
+      input.merge_slot_generation ?? null,
+      input.created_at,
+    ],
   )
   if (action === 'push_and_pr') {
     const taskRow = (
@@ -278,12 +293,14 @@ async function tryRearmBlockedAutonomousMergeInTx(
   c: PoolClient,
   input: EnqueueMergeActionInput,
 ): Promise<EnqueuedAction | null> {
-  if (input.decision !== undefined) return null
+  const resolutionId = input.decision?.resolution_id ?? null
   const existing = (
     await c.query<{
       intent_id: string
       outbox_id: string
       outbox_status: string
+      outbox_permit_id: string | null
+      outbox_last_error: string | null
       diff_digest: string
       pr_number: number | null
       review_evidence_digest: string | null
@@ -292,6 +309,8 @@ async function tryRearmBlockedAutonomousMergeInTx(
       `SELECT i.id AS intent_id,
               o.id AS outbox_id,
               o.status AS outbox_status,
+              o.permit_id AS outbox_permit_id,
+              o.last_error AS outbox_last_error,
               i.diff_digest,
               i.pr_number,
               i.review_evidence_digest,
@@ -301,15 +320,22 @@ async function tryRearmBlockedAutonomousMergeInTx(
        WHERE i.task_id=$1
          AND i.action='merge_pr'
          AND i.head_sha=$2
-         AND i.decision_resolution_id IS NULL
+         AND i.decision_resolution_id IS NOT DISTINCT FROM $3
        LIMIT 1
        FOR UPDATE OF o`,
-      [input.task_id, input.head_sha],
+      [input.task_id, input.head_sha, resolutionId],
     )
   ).rows[0]
+  const canRearmBlocked =
+    existing !== undefined && existing.outbox_status === 'BLOCKED' && resolutionId === null
+  const canRearmLostSlot =
+    existing !== undefined &&
+    existing.outbox_status === 'BLOCKED' &&
+    existing.outbox_permit_id === null &&
+    (existing.outbox_last_error ?? '').startsWith('MERGE_SLOT_LOST:')
   if (
     existing === undefined ||
-    existing.outbox_status !== 'BLOCKED' ||
+    (!canRearmBlocked && !canRearmLostSlot) ||
     existing.diff_digest !== input.diff_digest ||
     existing.pr_number !== input.pr_number ||
     existing.review_evidence_digest !== input.review_evidence_digest ||
@@ -324,10 +350,17 @@ async function tryRearmBlockedAutonomousMergeInTx(
          lease_until=NULL,
          permit_id=NULL,
          last_error=NULL,
+         merge_slot_lease_token=$3,
+         merge_slot_generation=$4,
          next_attempt_at=$2,
          updated_at=$2
      WHERE id=$1`,
-    [existing.outbox_id, input.created_at],
+    [
+      existing.outbox_id,
+      input.created_at,
+      input.merge_slot_lease_token ?? null,
+      input.merge_slot_generation ?? null,
+    ],
   )
   return { intentId: existing.intent_id, outboxId: existing.outbox_id }
 }
@@ -416,6 +449,39 @@ export async function enqueueMergeActionIntent(
     checkEvidenceDigest: input.check_evidence_digest,
   })
   return enqueued
+}
+
+export interface ActionOutboxMergeSlotBinding {
+  readonly leaseToken: string | null
+  readonly leaseGeneration: number | null
+}
+
+/** 查询 merge_pr outbox 绑定的队列租约令牌与代次，保持 managed_action_intent 不可变且避免篡改公开 JSON schema。 */
+export async function getActionOutboxMergeSlotBinding(
+  outboxId: string,
+  client?: PoolClient,
+): Promise<ActionOutboxMergeSlotBinding> {
+  const run = async (c: PoolClient): Promise<ActionOutboxMergeSlotBinding> => {
+    const row = (
+      await c.query<{
+        merge_slot_lease_token: string | null
+        merge_slot_generation: string | number | null
+      }>(
+        `SELECT merge_slot_lease_token, merge_slot_generation
+         FROM managed_action_outbox
+         WHERE id=$1`,
+        [outboxId],
+      )
+    ).rows[0]
+    return {
+      leaseToken: row?.merge_slot_lease_token ?? null,
+      leaseGeneration:
+        row?.merge_slot_generation === null || row?.merge_slot_generation === undefined
+          ? null
+          : Number(row.merge_slot_generation),
+    }
+  }
+  return client === undefined ? asRole('keel_control', run) : run(client)
 }
 
 export async function getActionIntent(
@@ -792,10 +858,14 @@ export async function blockAction(
     if (updated.rows[0] === undefined)
       return err(makeError('CONFLICT', 'action outbox lease 已过期或被其他 gateway 替代'))
     if (claim.intent.action === 'merge_pr') {
+      const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
       await releaseMergeQueueSlotInTx(c, {
         repoId: claim.intent.repo_id,
         baseBranch: claim.intent.base_branch,
         holderTaskId: claim.intent.task_id,
+        ...(slotBinding.leaseToken !== null
+          ? { leaseToken: slotBinding.leaseToken }
+          : { holderIntentId: claim.intent.id }),
       })
     }
     await pauseActionTaskIfInGatewayInTx(c, claim.intent.task_id, `ACTION_BLOCKED: ${reason}`, now)
@@ -933,10 +1003,14 @@ export async function settleActionFailure(
         [permit.id],
       )
       if (claim.intent.action === 'merge_pr') {
+        const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
         await releaseMergeQueueSlotInTx(c, {
           repoId: claim.intent.repo_id,
           baseBranch: claim.intent.base_branch,
           holderTaskId: claim.intent.task_id,
+          ...(slotBinding.leaseToken !== null
+            ? { leaseToken: slotBinding.leaseToken }
+            : { holderIntentId: claim.intent.id }),
         })
       }
     }
@@ -1017,6 +1091,26 @@ export async function markReconciledRetry(
         [now, claim.intent.task_id, resumeStatus],
       )
     }
+    if (claim.intent.action === 'merge_pr') {
+      const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
+      const leaseUntil = new Date(
+        Date.parse(now) + MANAGED_MERGE_QUEUE_LEASE_SECONDS * 1000,
+      ).toISOString()
+      await c.query(
+        `UPDATE managed_merge_queue_slot
+         SET lease_until=$4::timestamptz, updated_at=$5::timestamptz
+         WHERE repo_id=$1 AND base_branch=$2 AND holder_task_id=$3
+           AND ($6::uuid IS NULL OR lease_token=$6::uuid)`,
+        [
+          claim.intent.repo_id,
+          claim.intent.base_branch,
+          claim.intent.task_id,
+          leaseUntil,
+          now,
+          slotBinding.leaseToken,
+        ],
+      )
+    }
     await ticketEvent(c, claim.intent.task_id, 'ManagedActionReconciledRetry', {
       outboxId: claim.outbox.id,
       reason,
@@ -1048,10 +1142,14 @@ export async function markReconciledFailure(
       )
     }
     if (claim.intent.action === 'merge_pr') {
+      const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
       await releaseMergeQueueSlotInTx(c, {
         repoId: claim.intent.repo_id,
         baseBranch: claim.intent.base_branch,
         holderTaskId: claim.intent.task_id,
+        ...(slotBinding.leaseToken !== null
+          ? { leaseToken: slotBinding.leaseToken }
+          : { holderIntentId: claim.intent.id }),
       })
     }
     await c.query(
@@ -1190,6 +1288,103 @@ export async function retryAction(
     await ticketEvent(c, intent.task_id, 'ManagedActionRetryRequested', { outboxId })
     await syncWorkflowOnTaskResumeInTx(c, intent.task_id, now)
     return ok(outboxRow(updated.rows[0] as Record<string, unknown>))
+  })
+}
+
+export async function requeueMergeTaskOnLostSlot(
+  claim: ManagedActionOutboxClaim,
+  reason: string,
+  now: string,
+): Promise<Result<ManagedActionOutboxRecord>> {
+  const formattedReason = reason.startsWith('MERGE_SLOT_LOST:')
+    ? reason
+    : `MERGE_SLOT_LOST: ${reason}`
+  return asRole('keel_control', async (c) => {
+    const updated = await c.query<Record<string, unknown>>(
+      `UPDATE managed_action_outbox
+       SET status='BLOCKED', last_error=$2, lease_token=NULL, lease_until=NULL, updated_at=$1
+       WHERE id=$3 AND status='LEASED' AND lease_token=$4
+       RETURNING *`,
+      [now, formattedReason, claim.outbox.id, claim.outbox.lease_token],
+    )
+    if (updated.rows[0] === undefined) {
+      return err(makeError('CONFLICT', 'action outbox lease 已变化，拒绝回队过期的 merge_pr 意图'))
+    }
+    const task = (
+      await c.query<{ status: ManagedTicketStatus }>(
+        'SELECT status FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+        [claim.intent.task_id],
+      )
+    ).rows[0]
+    if (task !== undefined && task.status === 'MERGING') {
+      assertManagedTicketStatusTransition(task.status, 'PR_READY', 'RequeueLostMergeSlot')
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PR_READY',
+             handoff=(COALESCE(handoff,'{}'::jsonb) - 'merge_intent') || $2::jsonb,
+             lease_token=NULL,
+             lease_until=NULL,
+             last_error=NULL,
+             updated_at=$1
+         WHERE id=$3`,
+        [
+          now,
+          JSON.stringify({
+            merge_slot_requeue: {
+              outbox_id: claim.outbox.id,
+              intent_id: claim.intent.id,
+              reason,
+              requeued_at: now,
+            },
+          }),
+          claim.intent.task_id,
+        ],
+      )
+      const workflowNode = (
+        await c.query<{ id: string; workflow_id: string }>(
+          `SELECT n.id, n.workflow_id
+           FROM managed_workflow_node n
+           JOIN managed_workflow w
+             ON w.id=n.workflow_id AND w.current_graph_version=n.graph_version
+           WHERE n.ticket_task_id=$1
+           LIMIT 1`,
+          [claim.intent.task_id],
+        )
+      ).rows[0]
+      if (workflowNode !== undefined) {
+        await c.query(
+          `UPDATE managed_workflow_node
+           SET status='PR_READY', last_error=NULL, updated_at=$2
+           WHERE id=$1 AND status='WAITING_GATEWAY'`,
+          [workflowNode.id, now],
+        )
+        await syncManagedWorkflowStatusInTx(
+          c,
+          workflowNode.workflow_id,
+          'WAITING_GATEWAY',
+          'AggregateWaitingGateway',
+          {
+            expectedFromStatuses: [
+              'READY',
+              'RUNNING',
+              'WAITING_HUMAN',
+              'WAITING_GATEWAY',
+              'PAUSED',
+            ],
+            allowSameNonTerminal: true,
+            lastError: null,
+            clearLease: true,
+            updatedAt: now,
+          },
+        )
+      }
+      await ticketEvent(c, claim.intent.task_id, 'ManagedMergeSlotLostRequeued', {
+        outboxId: claim.outbox.id,
+        intentId: claim.intent.id,
+        reason,
+      })
+    }
+    return ok(outboxRow(updated.rows[0]))
   })
 }
 

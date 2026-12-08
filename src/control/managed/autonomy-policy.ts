@@ -11,7 +11,8 @@ import { hasDelegatedScopeExpansionAuthority } from './escalation-policy.js'
 export { hasDelegatedScopeExpansionAuthority }
 
 export const HIGH_AUTONOMY_POLICY_ID = 'autonomy-first-preset'
-export const HIGH_AUTONOMY_MAX_ATTEMPTS = 5
+/** 每个阶段认领（execute/verify/review/land）均计入 task.attempts，24 与单任务默认 30 上限对齐以覆盖多轮合法同步 */
+export const HIGH_AUTONOMY_MAX_ATTEMPTS = 24
 export const HIGH_AUTONOMY_MAX_TOKENS = 4_000_000
 export const HIGH_AUTONOMY_MAX_COST_USD = 50
 

@@ -785,6 +785,14 @@ export const MANAGED_TICKET_TRANSITIONS: readonly ManagedTicketTransitionRule[] 
     guardText:
       '补跑加审通过且当前提交已有匹配 head_sha 与 diff_digest 的 READY check 及 land 证据，直接回到 PR_READY 评估合并',
   },
+  {
+    id: 'MT-066',
+    from: 'MERGING',
+    trigger: 'RequeueLostMergeSlot',
+    to: 'PR_READY',
+    guardText:
+      '合并队列槽位租约已过期转移给其他任务；不扣减预算，保留已有评审与人工批准证据安全回队',
+  },
 ] as const
 
 export type ManagedWorkflowTrigger = (typeof MANAGED_WORKFLOW_TRANSITIONS)[number]['trigger']

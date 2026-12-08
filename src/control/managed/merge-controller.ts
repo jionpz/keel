@@ -15,7 +15,12 @@ import {
   evaluateMergeGovernance,
   type MergeGovernanceEvaluation,
 } from '../../shared/redline-policy.js'
-import { enqueueMergeActionIntent, getRepoBinding, type RepoActionBinding } from './action-store.js'
+import {
+  enqueueMergeActionIntent,
+  getActionOutboxMergeSlotBinding,
+  getRepoBinding,
+  type RepoActionBinding,
+} from './action-store.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
 import { verifyStageEvidenceRecord } from './execution-identity.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
@@ -530,10 +535,14 @@ export async function downgradeMergeClaimOnRedline(
         [claim.outbox.permit_id],
       )
     }
+    const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
     await releaseMergeQueueSlotInTx(c, {
       repoId: claim.intent.repo_id,
       baseBranch: claim.intent.base_branch,
       holderTaskId: claim.intent.task_id,
+      ...(slotBinding.leaseToken !== null
+        ? { leaseToken: slotBinding.leaseToken }
+        : { holderIntentId: claim.intent.id }),
     })
     const task = (
       await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [
@@ -615,7 +624,13 @@ async function listReadyMergeCandidates(
            AND i.head_sha=ct.head_sha
            AND o.status IN ('PENDING','LEASED','EXECUTING','UNCERTAIN','SUCCEEDED')
        )
-     ORDER BY t.updated_at, t.id
+     ORDER BY (
+       CASE
+         WHEN COALESCE((t.handoff->'merge_sync'->>'pure_base_sync_count')::int, 0) > 0 THEN 0
+         ELSE 1
+       END
+     ),
+     t.updated_at, t.id
      LIMIT 20`,
     [taskId ?? null],
   )
@@ -652,6 +667,7 @@ export async function evaluateAndQueueMergeForReadyTicket(
         return err(makeError('NOT_FOUND', '找不到 repo 绑定'))
       }
       let livePrBaseSha: string | null = null
+      let integrationAssurance: Record<string, unknown> | null = null
       if (options.pullRequestStates !== undefined) {
         const livePr = await options.pullRequestStates.getPullRequest({
           repoId: taskPreview.repo_id,
@@ -694,6 +710,32 @@ export async function evaluateAndQueueMergeForReadyTicket(
           if (reconciled.value.outcome !== 'unchanged') {
             decisions.push({ taskId: taskPreview.id, outcome: 'SKIPPED' })
             continue
+          }
+        }
+        if (options.pullRequestStates.probeMergeIntegrationCapability !== undefined) {
+          const cap = await options.pullRequestStates.probeMergeIntegrationCapability({
+            repoId: taskPreview.repo_id,
+            remoteUrl: candidate.remote_url,
+            baseBranch: repo.default_branch,
+          })
+          if (cap.ok) {
+            integrationAssurance = {
+              mode: cap.value.mode,
+              atomic_base_binding: cap.value.atomicBaseBinding,
+              native_merge_queue_enabled: cap.value.nativeMergeQueueEnabled,
+              strict_required_status_checks: cap.value.strictRequiredStatusChecks,
+              residual_risk: cap.value.residualRisk,
+              reason: cap.value.reason,
+            }
+          } else {
+            integrationAssurance = {
+              mode: 'rest_expected_head_unverified',
+              atomic_base_binding: false,
+              native_merge_queue_enabled: false,
+              strict_required_status_checks: null,
+              residual_risk: 'external_base_advance_between_precheck_and_put',
+              reason: `能力探测失败降级：${cap.error.detail}`,
+            }
           }
         }
       }
@@ -767,13 +809,45 @@ export async function evaluateAndQueueMergeForReadyTicket(
             return ok({ taskId: task.id, outcome: 'SKIPPED' })
           }
 
+          const approval = objectRecord(objectRecord(task.handoff)?.pr_decision_approval)
+          const matchingApproval =
+            approval !== null &&
+            approval.head_sha === candidate.head_sha &&
+            approval.pr_number === candidate.pr_number &&
+            typeof approval.resolution_id === 'string'
+              ? approval
+              : null
+          const approvedDecision =
+            matchingApproval !== null &&
+            typeof matchingApproval.request_id === 'string' &&
+            typeof matchingApproval.request_revision === 'number' &&
+            typeof matchingApproval.resolution_id === 'string' &&
+            typeof matchingApproval.digest === 'string'
+              ? {
+                  request_id: matchingApproval.request_id,
+                  request_revision: matchingApproval.request_revision,
+                  resolution_id: matchingApproval.resolution_id,
+                  digest: matchingApproval.digest,
+                }
+              : undefined
+
           const review = await findQualifyingReviewStage(
             c,
             task.id,
             candidate.head_sha,
             candidate.diff_digest,
           )
-          if (governance.value.tier === 'redline' || !review.ok) {
+          const approvedReviewDigest =
+            matchingApproval !== null && typeof matchingApproval.review_evidence_digest === 'string'
+              ? matchingApproval.review_evidence_digest
+              : null
+          const effectiveReviewDigest = review.ok
+            ? review.value.evidenceDigest
+            : approvedReviewDigest
+          if (
+            (governance.value.tier === 'redline' && matchingApproval === null) ||
+            effectiveReviewDigest === null
+          ) {
             const downgradeReasons =
               governance.value.tier === 'redline' ? [...governance.value.redline.reasons] : []
             if (!review.ok) {
@@ -806,7 +880,14 @@ export async function evaluateAndQueueMergeForReadyTicket(
             })
           }
 
-          if (governance.value.tier === 'elevated') {
+          if (governance.value.tier === 'elevated' && matchingApproval === null) {
+            if (!review.ok) {
+              return ok({
+                taskId: task.id,
+                outcome: 'SKIPPED',
+                reasons: [review.error.detail],
+              })
+            }
             const elevatedCheck = verifyElevatedReviewGate(
               review.value.elevatedReviewGate,
               candidate.head_sha,
@@ -851,6 +932,36 @@ export async function evaluateAndQueueMergeForReadyTicket(
             }
           }
 
+          const activeSiblingSync = await c.query(
+            `SELECT 1
+             FROM managed_ticket_task s
+             WHERE s.id <> $1
+               AND s.repo_id = $2
+               AND s.status IN ('READY','RUNNING','WAITING_GATEWAY','PR_OPENED','CHECKING')
+               AND (s.handoff->'merge_sync'->>'conflict') = 'false'
+               AND COALESCE(s.handoff->'merge_sync'->>'synced_head_sha', '') <> ''
+               AND s.updated_at > ($4::timestamptz - interval '15 minutes')
+               AND COALESCE(
+                 (
+                   SELECT ct2.base_branch
+                   FROM managed_check_target ct2
+                   WHERE ct2.task_id = s.id
+                   ORDER BY ct2.created_at DESC
+                   LIMIT 1
+                 ),
+                 $3
+               ) = $3
+             LIMIT 1`,
+            [task.id, task.repo_id, repo.default_branch, now],
+          )
+          if (activeSiblingSync.rowCount !== 0) {
+            return ok({
+              taskId: task.id,
+              outcome: 'SKIPPED',
+              reasons: ['MERGE_SYNC_PIPELINE_BUSY'],
+            })
+          }
+
           const effectiveBaseSha = candidate.base_sha ?? livePrBaseSha
           const slot = await acquireMergeQueueSlotInTx(c, {
             repoId: task.repo_id,
@@ -890,8 +1001,21 @@ export async function evaluateAndQueueMergeForReadyTicket(
             pr_number: candidate.pr_number,
             merge_method: repo.merge_method,
             delete_branch: repo.delete_branch_on_merge,
-            review_evidence_digest: review.value.evidenceDigest,
+            review_evidence_digest: effectiveReviewDigest,
             check_evidence_digest: candidate.check_evidence_digest,
+            merge_slot_lease_token: slot.slot.lease_token,
+            merge_slot_generation: slot.slot.lease_generation,
+            ...(approvedDecision === undefined ? {} : { decision: approvedDecision }),
+            ...(integrationAssurance === null
+              ? {}
+              : {
+                  extraHandoff: {
+                    integration_assurance: {
+                      ...integrationAssurance,
+                      probed_at: now,
+                    },
+                  },
+                }),
             created_at: now,
           })
           await attachMergeQueueIntentInTx(c, {
@@ -899,6 +1023,7 @@ export async function evaluateAndQueueMergeForReadyTicket(
             baseBranch: repo.default_branch,
             holderTaskId: task.id,
             intentId: enqueued.intentId,
+            leaseToken: slot.slot.lease_token,
             now,
           })
           return ok({

@@ -36,6 +36,7 @@ import {
   expireExecutingActions,
   getActionIntent,
   getActionOutbox,
+  getActionOutboxMergeSlotBinding,
   getLastSucceededPushHeadSha,
   getManagedActionTask,
   getRepoBinding,
@@ -45,6 +46,7 @@ import {
   markReconciledFailure,
   markReconciledRetry,
   markReconciledSuccess,
+  requeueMergeTaskOnLostSlot,
   settleActionFailure,
   settleActionSuccess,
 } from './action-store.js'
@@ -59,7 +61,10 @@ import {
   type QualifyingReviewGate,
   verifyElevatedReviewGate,
 } from './merge-controller.js'
-import { classifyMergeConflict } from './merge-queue-store.js'
+import {
+  classifyMergeConflict,
+  verifyOrRenewMergeSlotForExecutionInTx,
+} from './merge-queue-store.js'
 import { commitMessage, diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 
 export interface ManagedActionGatewayDeps {
@@ -778,6 +783,28 @@ async function executeMergeClaim(
     return ok(result(claim, blocked.value.status, { error: reason }))
   }
 
+  const slotCheck = await asRole('keel_control', async (c) => {
+    const binding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
+    return verifyOrRenewMergeSlotForExecutionInTx(c, {
+      repoId: claim.intent.repo_id,
+      baseBranch: claim.intent.base_branch,
+      holderTaskId: claim.intent.task_id,
+      intentId: claim.intent.id,
+      outboxId: claim.outbox.id,
+      holderHeadSha: claim.intent.head_sha,
+      baseSha: claim.intent.base_sha ?? null,
+      integrationTreeSha: claim.intent.integration_tree_sha ?? null,
+      expectedLeaseToken: binding.leaseToken,
+      expectedGeneration: binding.leaseGeneration,
+      now,
+    })
+  })
+  if (!slotCheck.ok) {
+    const requeued = await requeueMergeTaskOnLostSlot(claim, slotCheck.detail, now)
+    if (!requeued.ok) return requeued
+    return ok(result(claim, requeued.value.status, { error: slotCheck.detail }))
+  }
+
   const stateGw = stateGatewayFor(deps)
   const acquired = await acquireExecutingPermit(claim, now, stateGw)
   if (!acquired.ok) return acquired.response
@@ -810,6 +837,12 @@ async function executeMergeClaim(
     prMergeable = pr.value.mergeable
     prMergeableState = pr.value.mergeableState
     if (pr.value.merged) {
+      if (pr.value.headSha !== null && pr.value.headSha !== claim.intent.head_sha) {
+        const detail = `PR #${prNumber} 已按另一 head SHA ${pr.value.headSha} 合并，不能用当前 intent ${claim.intent.head_sha} 核销`
+        const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now)
+        if (!settled.ok) return settled
+        return ok(result(claim, settled.value.status, { error: detail }))
+      }
       if (pr.value.mergeSha === null || !VALID_SHA.test(pr.value.mergeSha)) {
         const detail = `PR #${prNumber} 已合并但缺少 40 位 mergeSha`
         const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now)
@@ -922,6 +955,36 @@ async function executeMergeClaim(
       : { commitMessage: renderedMergeCommit.commitMessage }),
   })
   if (!merged.ok) {
+    if (stateGw !== undefined) {
+      const afterPr = await stateGw.getPullRequest({
+        repoId: claim.intent.repo_id,
+        remoteUrl: claim.intent.remote_url,
+        number: prNumber,
+      })
+      if (
+        afterPr.ok &&
+        afterPr.value.merged &&
+        afterPr.value.mergeSha !== null &&
+        VALID_SHA.test(afterPr.value.mergeSha) &&
+        (afterPr.value.headSha === null || afterPr.value.headSha === claim.intent.head_sha)
+      ) {
+        const branchDeleted = await cleanupBranchBestEffort(mergeGw, claim)
+        const settled = await settleMergeActionSuccess(
+          claim,
+          permit,
+          {
+            prNumber,
+            prUrl: afterPr.value.url,
+            mergeSha: afterPr.value.mergeSha,
+            mergeMethod,
+            branchDeleted,
+          },
+          now,
+        )
+        if (!settled.ok) return settled
+        return ok(result(claim, settled.value.status, { prNumber, prUrl: afterPr.value.url }))
+      }
+    }
     const conflictClassification = classifyMergeConflict({
       errorKind: merged.error.kind,
       errorDetail: merged.error.detail,
@@ -1101,6 +1164,21 @@ async function reconcileMergeClaim(
     return ok(result(claim, 'UNCERTAIN', { error: pr.error.detail }))
   }
   if (pr.value.merged && pr.value.mergeSha !== null && VALID_SHA.test(pr.value.mergeSha)) {
+    if (pr.value.headSha !== null && pr.value.headSha !== claim.intent.head_sha) {
+      const failed = await markReconciledFailure(
+        claim,
+        `远端 PR #${prNumber} 已按 ${pr.value.headSha} 合并，与 intent ${claim.intent.head_sha} 不一致`,
+        now,
+      )
+      if (!failed.ok) return failed
+      return ok(
+        result(
+          claim,
+          failed.value.status,
+          failed.value.last_error === null ? {} : { error: failed.value.last_error },
+        ),
+      )
+    }
     const branchDeleted = await cleanupBranchBestEffort(mergeGatewayFor(deps), claim)
     const settled = await markReconciledMergeSuccess(
       claim,
