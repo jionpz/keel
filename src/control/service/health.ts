@@ -8,6 +8,7 @@
 
 import type { PoolClient } from 'pg'
 import { asRole } from '../../fact/db.js'
+import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 
 export const SERVICE_COMPONENT_NAMES = [
   'service',
@@ -114,6 +115,16 @@ export interface ServiceStatusSnapshot {
     readonly outbox: number
   }
   readonly recovery: ServiceRecoverySnapshot
+  readonly runtime?: {
+    readonly version: string
+    readonly tag: string | null
+    readonly source_commit: string | null
+    readonly runtime_digest: string | null
+    readonly manifest_status: string
+    readonly draining: boolean
+  }
+  readonly systemic_incidents?: StatusCounts
+  readonly runtime_upgrades?: StatusCounts
 }
 
 const CHECKPOINT_LIMIT = 64 * 1024
@@ -291,6 +302,35 @@ export async function readServiceStatus(
       outbox: await statusCounts(c, 'managed_action_outbox'),
       checks: await statusCounts(c, 'managed_check_target'),
     }
+    const systemicIncidents = await statusCounts(c, 'managed_systemic_incident')
+    const runtimeUpgrades = await statusCounts(c, 'managed_runtime_upgrade')
+    const serviceRow = healthRows.rows.find((row) => row.name === 'service')
+    const serviceCp =
+      serviceRow?.checkpoint !== null && typeof serviceRow?.checkpoint === 'object'
+        ? (serviceRow.checkpoint as Record<string, unknown>)
+        : null
+    const serviceRt =
+      serviceCp?.runtime !== null && typeof serviceCp?.runtime === 'object'
+        ? (serviceCp.runtime as Record<string, unknown>)
+        : null
+    const fallbackRt = readRuntimeIdentity()
+    const runtimeSnapshot = {
+      version: typeof serviceRt?.version === 'string' ? serviceRt.version : fallbackRt.version,
+      tag: typeof serviceRt?.tag === 'string' ? serviceRt.tag : fallbackRt.tag,
+      source_commit:
+        typeof serviceRt?.source_commit === 'string'
+          ? serviceRt.source_commit
+          : fallbackRt.sourceCommit,
+      runtime_digest:
+        typeof serviceRt?.runtime_digest === 'string'
+          ? serviceRt.runtime_digest
+          : fallbackRt.runtimeDigest,
+      manifest_status:
+        typeof serviceRt?.manifest_status === 'string'
+          ? serviceRt.manifest_status
+          : fallbackRt.manifestStatus,
+      draining: serviceCp?.draining === true,
+    }
 
     const pending = {
       decisions: sumStatuses(queues.decisions, ['OPEN', 'PROCESSING', 'WAITING_HUMAN']),
@@ -375,6 +415,9 @@ export async function readServiceStatus(
         outbox: deadLetter.outbox,
       },
       recovery,
+      runtime: runtimeSnapshot,
+      systemic_incidents: systemicIncidents,
+      runtime_upgrades: runtimeUpgrades,
     }
   })
 }

@@ -40,6 +40,9 @@ const INTERNAL_ERROR_LABELS: Readonly<Record<string, string>> = {
   PR_CONFLICT: '远端 PR 存在合并冲突',
   HEAD_DRIFT: '远端 PR 分支有新提交，与本地不一致',
   OUTBOX_UNCERTAIN: 'PR 远端状态待核对',
+  SYSTEMIC_ISSUE_WAIT: '等待系统故障上游修复发布',
+  SYSTEMIC_EXTERNAL_WAIT: '外部依赖异常等待恢复',
+  SYSTEMIC_ISOLATED: '系统故障连续自愈失败已隔离',
 }
 
 const WORKER_COMPONENT_LABELS: Readonly<Record<string, string>> = {

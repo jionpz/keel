@@ -1468,6 +1468,8 @@ describe('跨项目系统级自愈闭环 E2E（#376）', () => {
 
     // 负例 4f：CI 全绿 + 合并 PR + 旧版本 0.7.4，且预授权升级通道先失败回滚 -> 保持 FIX_MERGED_PENDING_DEPLOY 并留存回滚审计
     let liveKeelVersion = '0.7.4'
+    let liveVerified = false
+    const verifiedDigest = `sha256:${'e'.repeat(64)}`
     let upgradeAttempt = 0
     const upgradeChannel: SystemicUpgradeChannel = {
       channelId: 'managed-rolling-channel',
@@ -1478,26 +1480,41 @@ describe('跨项目系统级自愈闭环 E2E（#376）', () => {
             status: 'rolled_back',
             channelId: 'managed-rolling-channel',
             rollbackRef: 'rb-sha-074',
+            rollbackVerified: true,
             auditRef: `aud-${req.incidentId}-1`,
             detail: 'canary health check failed, rolled back safely',
           }
         }
         liveKeelVersion = '0.8.0'
+        liveVerified = true
         return {
           status: 'applied',
           channelId: 'managed-rolling-channel',
           newVersion: '0.8.0',
+          appliedCommit: mergeSha,
+          appliedDigest: verifiedDigest,
           auditRef: `aud-${req.incidentId}-2`,
           detail: 'upgraded keel runtime to 0.8.0 cleanly',
         }
       },
     }
+    const readComponents = () =>
+      liveVerified
+        ? {
+            keel: liveKeelVersion,
+            keelCommit: mergeSha,
+            keelDigest: verifiedDigest,
+            keelSourceRepo: keelRepo.remoteUrl,
+            keelIncludedMergeShas: [mergeSha],
+            keelManifestStatus: 'verified' as const,
+          }
+        : { keel: liveKeelVersion }
     const rDeployPend = await tickTianwenSupervisor(
       {
         issueGateway: stub,
         pullRequestStates: stub,
         requiredChecks: stub,
-        componentVersions: () => ({ keel: liveKeelVersion }),
+        componentVersions: readComponents,
         upgradeChannel,
         systemicHealing: healingConfig,
       },
@@ -1515,13 +1532,31 @@ describe('跨项目系统级自愈闭环 E2E（#376）', () => {
     expect(upgradeAuditEvents.length).toBe(1)
     expect(upgradeAuditEvents[0]?.payload?.rollbackRef).toBe('rb-sha-074')
 
-    // 负例 4g：升级通道第二次应用 0.8.0 成功，但原故障定向探针返回 false -> 拒绝恢复
+    // 负例 4f-b：无 verified 清单与 digest 时，即使版本号变为 0.8.0 也绝不解锁
+    const rUnverifiedVer = await tickTianwenSupervisor(
+      {
+        issueGateway: stub,
+        pullRequestStates: stub,
+        requiredChecks: stub,
+        componentVersions: { keel: '0.8.0' },
+        systemicFaultProbe: async (p) => ({
+          passed: true,
+          summary: 'untrusted version bump probe',
+          checkedAt: p.now,
+        }),
+        systemicHealing: healingConfig,
+      },
+      { repoId: bizA.repoId },
+    )
+    expect(rUnverifiedVer.ok && rUnverifiedVer.value?.kind).toBe('systemic_deployment_pending')
+
+    // 负例 4g：升级通道第二次应用 0.8.0（含 verified provenance）成功，但原故障定向探针返回 false -> 拒绝恢复
     const rBadProbe = await tickTianwenSupervisor(
       {
         issueGateway: stub,
         pullRequestStates: stub,
         requiredChecks: stub,
-        componentVersions: () => ({ keel: liveKeelVersion }),
+        componentVersions: readComponents,
         upgradeChannel,
         systemicFaultProbe: async (p) => ({
           passed: false,
@@ -1541,7 +1576,7 @@ describe('跨项目系统级自愈闭环 E2E（#376）', () => {
         issueGateway: stub,
         pullRequestStates: stub,
         requiredChecks: stub,
-        componentVersions: () => ({ keel: liveKeelVersion }),
+        componentVersions: readComponents,
         systemicFaultProbe: async (p) => ({
           passed: true,
           summary: 'repro passed on 0.8.0',
@@ -1818,13 +1853,44 @@ describe('跨项目系统级自愈闭环 E2E（#376）', () => {
     )
     expect(pend.ok && pend.value?.kind).toBe('systemic_deployment_pending')
 
-    // 4. 新运行时 0.8.0 加载生效且定向探针通过 -> bizA 与 bizB 受影响任务同步恢复 READY 并最终交付 DONE！
+    // 4. 先断言无清单的新版本号 0.8.0 仍停留在 FIX_MERGED_PENDING_DEPLOY，随后提供可信清单与含 fixMergeSha 的 digest + 定向探针通过 -> 自动恢复！
+    const linkedPrRes5 = await stub.listLinkedPullRequests(keelRepo.remoteUrl, fixIssueNum)
+    const fixMergeSha5 =
+      linkedPrRes5.ok && linkedPrRes5.value[0]?.mergeCommitSha
+        ? linkedPrRes5.value[0].mergeCommitSha
+        : null
+    expect(fixMergeSha5).toBeTruthy()
+    const pendUnverified = await tickTianwenSupervisor(
+      {
+        issueGateway: stub,
+        pullRequestStates: stub,
+        requiredChecks: stub,
+        runtimeVersion: '0.8.0',
+        systemicFaultProbe: async (p) => ({
+          passed: true,
+          summary: 'untrusted version bump probe',
+          checkedAt: p.now,
+        }),
+        systemicHealing: healingConfig,
+      },
+      { repoId: bizA.repoId },
+    )
+    expect(pendUnverified.ok && pendUnverified.value?.kind).toBe('systemic_deployment_pending')
+
     const rec = await tickTianwenSupervisor(
       {
         issueGateway: stub,
         pullRequestStates: stub,
         requiredChecks: stub,
         runtimeVersion: '0.8.0',
+        componentVersions: {
+          keel: '0.8.0',
+          keelCommit: fixMergeSha5,
+          keelDigest: `sha256:${'d'.repeat(64)}`,
+          keelSourceRepo: keelRepo.remoteUrl,
+          keelIncludedMergeShas: fixMergeSha5 === null ? [] : [fixMergeSha5],
+          keelManifestStatus: 'verified',
+        },
         systemicFaultProbe: async (p) => ({
           passed: true,
           summary: 'e2e repro verified',

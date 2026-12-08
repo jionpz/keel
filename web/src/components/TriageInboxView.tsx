@@ -137,8 +137,21 @@ function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEn
 
   if (item.status === 'PAUSED') {
     const errText = (item.ticket_error ?? '').trim()
-    if (errText.startsWith('SYSTEMIC_ISSUE_WAIT:#')) {
+    if (
+      errText.startsWith('SYSTEMIC_ISSUE_WAIT:#') ||
+      errText.startsWith('SYSTEMIC_EXTERNAL_WAIT:')
+    ) {
       return null
+    }
+    if (errText.startsWith('SYSTEMIC_ISOLATED:')) {
+      return {
+        item,
+        lane: 'failed',
+        priority: 30,
+        badgeLabel: '系统故障已隔离',
+        badgeColor: 'error',
+        reasonText: humanizeStatusPrefix(errText),
+      }
     }
     if (errText.startsWith('PAUSED:')) {
       return {

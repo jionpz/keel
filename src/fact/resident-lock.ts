@@ -18,7 +18,7 @@ import { Client } from 'pg'
 import { redactError } from '../shared/redact.js'
 import { connectionString } from './db.js'
 
-export type ResidentRole = 'poller' | 'keel-service'
+export type ResidentRole = 'poller' | 'keel-service' | 'keel-upgrade'
 
 /** advisory lock 的 classid：ASCII "KEEL" */
 export const RESIDENT_LOCK_CLASS_ID = 0x4b45454c
@@ -27,6 +27,7 @@ export const RESIDENT_LOCK_CLASS_ID = 0x4b45454c
 export const RESIDENT_LOCK_OBJ_IDS = {
   poller: 1,
   'keel-service': 3,
+  'keel-upgrade': 4,
 } as const satisfies Record<ResidentRole, number>
 
 export interface ResidentLock {

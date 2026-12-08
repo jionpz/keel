@@ -15,6 +15,11 @@ import { err, makeError, ok } from '../../contracts/errors.js'
 import type { IssueBodySnapshot, IssueLinkedPullRequestRef } from '../../contracts/issue-gateway.js'
 import type { ManagedTicketStatus } from '../../contracts/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import {
+  type AppliedUpgradeReceiptEvidence,
+  type ComponentDeploymentProvenance,
+  verifyLoadedComponentDeployment,
+} from './runtime-upgrade-policy.js'
 
 export const SYSTEMIC_FIX_LABEL = 'keel-systemic-fix'
 export const SYSTEMIC_ISSUE_WAIT_PREFIX = 'SYSTEMIC_ISSUE_WAIT:#'
@@ -53,8 +58,24 @@ export type SystemicIncidentStatus =
 
 export interface ComponentVersionSnapshot {
   readonly keel?: string | null
+  readonly keelCommit?: string | null
+  readonly keelDigest?: string | null
+  readonly keelSourceRepo?: string | null
+  readonly keelIncludedMergeShas?: readonly string[] | null
+  readonly keelManifestStatus?: 'verified' | 'dev_source' | 'tampered' | 'missing' | null
+  readonly keelInstalledDigest?: string | null
   readonly jstack?: string | null
+  readonly jstackCommit?: string | null
+  readonly jstackPackageDigest?: string | null
+  readonly jstackSourceRepo?: string | null
+  readonly jstackIncludedMergeShas?: readonly string[] | null
+  readonly jstackManifestStatus?: 'verified' | 'dev_source' | 'tampered' | 'missing' | null
   readonly jspace?: string | null
+  readonly jspaceCommit?: string | null
+  readonly jspaceDigest?: string | null
+  readonly jspaceSourceRepo?: string | null
+  readonly jspaceIncludedMergeShas?: readonly string[] | null
+  readonly jspaceManifestStatus?: 'verified' | 'dev_source' | 'tampered' | 'missing' | null
   readonly harness?: string | null
   readonly capabilities?: Readonly<Record<string, boolean>>
   readonly observedAt?: string
@@ -155,22 +176,32 @@ export type SystemicFaultProbe = (
 ) => Promise<SystemicFaultProbeResult>
 
 export interface SystemicUpgradeRequest {
+  readonly idempotencyKey?: string
   readonly incidentId: string
   readonly component: SystemicCodeRepoAttribution
+  readonly targetRepoId?: string | null
+  readonly targetRemoteUrl?: string | null
   readonly rootCauseCode: string
   readonly requiredVersion: string | null
   readonly requiredCapability: string | null
   readonly mergeSha: string
   readonly fixPrNumber: number
   readonly currentVersion: string | null
+  readonly currentCommit?: string | null
+  readonly currentDigest?: string | null
   readonly now: string
 }
 
 export interface SystemicUpgradeOutcome {
   readonly status: 'applied' | 'deferred' | 'rolled_back' | 'rejected'
   readonly channelId: string
+  readonly upgradeId?: string
   readonly newVersion?: string | null
+  readonly appliedCommit?: string | null
+  readonly appliedDigest?: string | null
+  readonly artifactSha256?: string | null
   readonly rollbackRef?: string | null
+  readonly rollbackVerified?: boolean
   readonly auditRef: string
   readonly detail: string
 }
@@ -191,6 +222,10 @@ export interface SystemicFixEvidence {
   readonly passedChecks: readonly string[]
   readonly component: SystemicFaultAttribution
   readonly loadedVersion: string | null
+  readonly loadedCommit?: string | null
+  readonly loadedDigest?: string | null
+  readonly upgradeRunId?: string | null
+  readonly upgradeAuditRef?: string | null
   readonly requiredVersion: string | null
   readonly capabilityVerified: boolean
   readonly probePassed: boolean
@@ -713,12 +748,13 @@ export interface SystemicRecoveryEvidenceInput {
   readonly linkedPullRequests: readonly IssueLinkedPullRequestRef[]
   readonly requiredSpec: SystemicFixRequirement
   readonly currentComponents: ComponentVersionSnapshot
+  readonly targetRemoteUrl?: string | null
   readonly checksVerified: boolean
   readonly passedChecks: readonly string[]
   readonly failedChecks: readonly string[]
   readonly fixMergedToTargetBranch: boolean
   readonly probeResult: SystemicFaultProbeResult | null
-  readonly explicitDeployVerifiedForMergeSha?: boolean
+  readonly appliedUpgradeReceipt?: AppliedUpgradeReceiptEvidence | null
   readonly now: string
 }
 
@@ -741,7 +777,7 @@ export interface SystemicRecoveryDecision {
   readonly evidence?: SystemicFixEvidence
 }
 
-function selectMergedFixPr(
+export function selectMergedFixPr(
   prs: readonly IssueLinkedPullRequestRef[],
 ): IssueLinkedPullRequestRef | null {
   const merged = prs.filter(
@@ -920,16 +956,50 @@ export function evaluateSystemicRecoveryEvidence(
         loadedVersion,
       }
     }
-    if (
-      reqVer === null &&
-      reqCap === null &&
-      isVersionKnown(input.requiredSpec.observedBrokenVersion) &&
-      loadedVersion === input.requiredSpec.observedBrokenVersion &&
-      input.explicitDeployVerifiedForMergeSha !== true
-    ) {
+    const provenance: ComponentDeploymentProvenance =
+      input.attribution === 'keel'
+        ? {
+            component: 'keel',
+            loadedVersion,
+            loadedCommit: input.currentComponents.keelCommit ?? null,
+            loadedDigest: input.currentComponents.keelDigest ?? null,
+            manifestStatus: input.currentComponents.keelManifestStatus ?? null,
+            sourceRepoAuthority: input.currentComponents.keelSourceRepo ?? null,
+            includedMergeShas: input.currentComponents.keelIncludedMergeShas ?? null,
+            installedOnDiskDigest: input.currentComponents.keelInstalledDigest ?? null,
+          }
+        : input.attribution === 'jstack'
+          ? {
+              component: 'jstack',
+              loadedVersion,
+              loadedCommit: input.currentComponents.jstackCommit ?? null,
+              loadedDigest: input.currentComponents.jstackPackageDigest ?? null,
+              manifestStatus: input.currentComponents.jstackManifestStatus ?? null,
+              sourceRepoAuthority: input.currentComponents.jstackSourceRepo ?? null,
+              includedMergeShas: input.currentComponents.jstackIncludedMergeShas ?? null,
+            }
+          : {
+              component: 'jspace',
+              loadedVersion,
+              loadedCommit: input.currentComponents.jspaceCommit ?? null,
+              loadedDigest: input.currentComponents.jspaceDigest ?? null,
+              manifestStatus: input.currentComponents.jspaceManifestStatus ?? null,
+              sourceRepoAuthority: input.currentComponents.jspaceSourceRepo ?? null,
+              includedMergeShas: input.currentComponents.jspaceIncludedMergeShas ?? null,
+            }
+
+    const deployVerification = verifyLoadedComponentDeployment({
+      expectedTargetAuthority: input.targetRemoteUrl ?? null,
+      fixMergeSha: mergeSha,
+      requiredVersion: reqVer,
+      observedBrokenVersion: input.requiredSpec.observedBrokenVersion,
+      provenance,
+      appliedUpgradeReceipt: input.appliedUpgradeReceipt ?? null,
+    })
+    if (!deployVerification.verified) {
       return {
         verdict: 'pending_deploy',
-        reason: `修复 PR #${fixPrNumber} 已合并，但当前 ${input.attribution} 版本仍停留在故障时版本 ${loadedVersion} 且无部署生效证明`,
+        reason: `修复 PR #${fixPrNumber}（${mergeSha?.slice(0, 8)}）已合并，但部署溯源未通过（${deployVerification.code}）：${deployVerification.reason}`,
         fixPrNumber,
         fixPrUrl,
         mergeSha,
@@ -974,6 +1044,23 @@ export function evaluateSystemicRecoveryEvidence(
     }
   }
 
+  const evidenceCommit =
+    input.attribution === 'keel'
+      ? (input.currentComponents.keelCommit ?? null)
+      : input.attribution === 'jstack'
+        ? (input.currentComponents.jstackCommit ?? null)
+        : input.attribution === 'jspace'
+          ? (input.currentComponents.jspaceCommit ?? null)
+          : null
+  const evidenceDigest =
+    input.attribution === 'keel'
+      ? (input.currentComponents.keelDigest ?? null)
+      : input.attribution === 'jstack'
+        ? (input.currentComponents.jstackPackageDigest ?? null)
+        : input.attribution === 'jspace'
+          ? (input.currentComponents.jspaceDigest ?? null)
+          : null
+
   return {
     verdict: 'verified_ready',
     reason: `修复 PR #${fixPrNumber}（${mergeSha?.slice(0, 8)}）已合并、CI 全绿、兼容版本已生效且定向探针通过`,
@@ -992,6 +1079,11 @@ export function evaluateSystemicRecoveryEvidence(
       passedChecks: [...input.passedChecks],
       component: input.attribution,
       loadedVersion,
+      ...(evidenceCommit === null ? {} : { loadedCommit: evidenceCommit }),
+      ...(evidenceDigest === null ? {} : { loadedDigest: evidenceDigest }),
+      ...(input.appliedUpgradeReceipt === undefined || input.appliedUpgradeReceipt === null
+        ? {}
+        : { upgradeRunId: input.appliedUpgradeReceipt.upgradeId }),
       requiredVersion: reqVer,
       capabilityVerified: capOk,
       probePassed: true,

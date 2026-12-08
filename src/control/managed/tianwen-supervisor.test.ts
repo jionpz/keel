@@ -1613,11 +1613,11 @@ describe('天问主动自治监督者 (#364)', () => {
     expect(closedWithoutPr.ok).toBe(true)
     expect(closedWithoutPr.ok && closedWithoutPr.value?.kind).toBe('systemic_recovery_blocked')
 
-    // 绑定已合并修复 PR + CI 全绿 + 兼容新版本 0.8.0 + 探针通过：自动恢复 t1 & t2 为 READY
+    // 绑定已合并修复 PR + CI 全绿，但仅传版本号无 verified 清单 -> 禁止提前解锁
     issueGateway.linkedPrs.set(9001, [
       { number: 301, merged: true, mergeCommitSha: mergeSha, headSha },
     ])
-    const rec = await tickTianwenSupervisor(
+    const pendUntrusted = await tickTianwenSupervisor(
       {
         decide: decideSystemic,
         issueGateway,
@@ -1626,10 +1626,37 @@ describe('天问主动自治监督者 (#364)', () => {
         runtimeVersion: '0.8.0',
         systemicFaultProbe: async (p) => ({
           passed: true,
+          summary: 'untrusted probe',
+          checkedAt: p.now,
+        }),
+        systemicHealing: { ...systemicHealing, probeBackoffBaseMs: 0 },
+      },
+      { repoId },
+    )
+    expect(pendUntrusted.ok && pendUntrusted.value?.kind).toBe('systemic_deployment_pending')
+
+    // 提供可信清单（含 fixMergeSha、sourceRepo 与 digest）+ 探针通过：自动恢复 t1 & t2 为 READY
+    const rec = await tickTianwenSupervisor(
+      {
+        decide: decideSystemic,
+        issueGateway,
+        pullRequestStates: prStates,
+        requiredChecks: reqChecks,
+        runtimeVersion: '0.8.0',
+        componentVersions: {
+          keel: '0.8.0',
+          keelCommit: mergeSha,
+          keelDigest: `sha256:${'f'.repeat(64)}`,
+          keelSourceRepo: keelFixture.remoteUrl,
+          keelIncludedMergeShas: [mergeSha],
+          keelManifestStatus: 'verified',
+        },
+        systemicFaultProbe: async (p) => ({
+          passed: true,
           summary: 'verified runner fix',
           checkedAt: p.now,
         }),
-        systemicHealing,
+        systemicHealing: { ...systemicHealing, probeBackoffBaseMs: 0 },
       },
       { repoId },
     )

@@ -635,6 +635,46 @@ export interface StatsAutonomySummary {
   readonly actionable_human_items: readonly StatsAutonomyActionableItem[]
 }
 
+export interface StatsRuntimeIdentity {
+  readonly version: string
+  readonly tag: string | null
+  readonly source_commit: string | null
+  readonly runtime_digest: string | null
+  readonly manifest_status: 'verified' | 'dev_source' | 'tampered' | 'missing'
+}
+
+export interface StatsSystemicIncidentSummary {
+  readonly id: string
+  readonly attribution: string
+  readonly root_cause_code: string
+  readonly target_remote_url: string | null
+  readonly status: string
+  readonly issue_number: number | null
+  readonly issue_title: string | null
+  readonly recovery_failures: number
+  readonly max_recovery_failures: number
+  readonly last_error: string | null
+  readonly updated_at: string
+}
+
+export interface StatsRuntimeUpgradeSummary {
+  readonly id: string
+  readonly component: string
+  readonly target_repo_authority: string
+  readonly fix_pr_number: number | null
+  readonly fix_merge_sha: string
+  readonly from_version: string | null
+  readonly to_version: string
+  readonly to_digest: string
+  readonly status: string
+  readonly attempt: number
+  readonly max_attempts: number
+  readonly rollback_ref: string | null
+  readonly rollback_verified: boolean
+  readonly last_error: string | null
+  readonly updated_at: string
+}
+
 export interface StatsResponse {
   readonly days: readonly {
     readonly date: string
@@ -654,6 +694,9 @@ export interface StatsResponse {
   }
   readonly funnel?: StatsFunnel
   readonly service_health?: readonly WorkerHealthItem[]
+  readonly runtime?: StatsRuntimeIdentity
+  readonly systemic_incidents?: readonly StatsSystemicIncidentSummary[]
+  readonly runtime_upgrades?: readonly StatsRuntimeUpgradeSummary[]
   readonly autonomy?: StatsAutonomySummary
   readonly generated_at: string
 }

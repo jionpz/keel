@@ -148,6 +148,13 @@ export const EVENT_LABELS: Readonly<Record<string, string>> = {
   ManagedSupervisorBudgetExhausted: '监督救援预算已耗尽',
   ManagedSupervisorSystemicIssueLinked: '已关联系统性修复 Issue',
   ManagedSupervisorSystemicIssueReconciled: '系统性修复关闭已对账恢复',
+  ManagedSupervisorSystemicInvestigating: '系统故障归属调查中',
+  ManagedSupervisorSystemicRouteRejected: '系统修复跨仓路由未授权',
+  ManagedSupervisorSystemicDeploymentPending: '等待修复版本部署验证',
+  ManagedSupervisorSystemicUpgradeAttempted: '尝试执行预授权运行时升级',
+  ManagedSupervisorSystemicRecoveryBlocked: '系统故障恢复证据未通过',
+  ManagedSupervisorSystemicRescheduled: '系统故障重排下一轮核验',
+  ManagedSupervisorSystemicIsolated: '系统故障超限已隔离等待',
   SideEffectApplied: '远端副作用已完成',
 }
 

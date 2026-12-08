@@ -24,7 +24,9 @@ import { asRole } from '../../fact/db.js'
 import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
+import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 import { blockPendingActionsInTx } from './action-control.js'
+import { findLatestVerifiedAppliedUpgradeForIncident } from './runtime-upgrade-store.js'
 import {
   type ActiveSystemicFaultSnapshot,
   attributeSystemicFault,
@@ -58,7 +60,9 @@ import {
   type SystemicIncidentStatus,
   type SystemicRecoveryDecision,
   type SystemicUpgradeChannel,
+  type SystemicUpgradeOutcome,
   type SystemicWaitMetadata,
+  selectMergedFixPr,
   shouldIsolateSystemicIncident,
 } from './systemic-healing-policy.js'
 import { assessTicketResumeWorktree } from './ticket-resume.js'
@@ -201,10 +205,68 @@ export async function resolveLiveComponentVersions(
     typeof componentVersions === 'function' ? await componentVersions() : (componentVersions ?? {})
   const keelVer =
     raw.keel !== undefined ? raw.keel : runtimeVersion !== undefined ? runtimeVersion : null
+
+  const liveId =
+    raw.keelManifestStatus === undefined || raw.keelDigest === undefined
+      ? readRuntimeIdentity({ bypassCache: true })
+      : null
+  const canInheritVerifiedLive =
+    liveId !== null &&
+    liveId.manifestStatus === 'verified' &&
+    (keelVer === null || keelVer === liveId.version)
+
   return {
     ...(keelVer !== undefined ? { keel: keelVer } : {}),
+    ...(raw.keelCommit !== undefined
+      ? { keelCommit: raw.keelCommit }
+      : canInheritVerifiedLive && liveId !== null
+        ? { keelCommit: liveId.sourceCommit }
+        : {}),
+    ...(raw.keelDigest !== undefined
+      ? { keelDigest: raw.keelDigest }
+      : canInheritVerifiedLive && liveId !== null
+        ? { keelDigest: liveId.runtimeDigest }
+        : {}),
+    ...(raw.keelSourceRepo !== undefined
+      ? { keelSourceRepo: raw.keelSourceRepo }
+      : canInheritVerifiedLive && liveId !== null
+        ? { keelSourceRepo: liveId.sourceRepo }
+        : {}),
+    ...(raw.keelIncludedMergeShas !== undefined
+      ? { keelIncludedMergeShas: raw.keelIncludedMergeShas }
+      : canInheritVerifiedLive && liveId !== null
+        ? { keelIncludedMergeShas: liveId.includedMergeShas }
+        : {}),
+    ...(raw.keelManifestStatus !== undefined
+      ? { keelManifestStatus: raw.keelManifestStatus }
+      : canInheritVerifiedLive && liveId !== null
+        ? { keelManifestStatus: liveId.manifestStatus }
+        : {}),
+    ...(raw.keelInstalledDigest !== undefined
+      ? { keelInstalledDigest: raw.keelInstalledDigest }
+      : {}),
     ...(raw.jstack !== undefined ? { jstack: raw.jstack } : {}),
+    ...(raw.jstackCommit !== undefined ? { jstackCommit: raw.jstackCommit } : {}),
+    ...(raw.jstackPackageDigest !== undefined
+      ? { jstackPackageDigest: raw.jstackPackageDigest }
+      : {}),
+    ...(raw.jstackSourceRepo !== undefined ? { jstackSourceRepo: raw.jstackSourceRepo } : {}),
+    ...(raw.jstackIncludedMergeShas !== undefined
+      ? { jstackIncludedMergeShas: raw.jstackIncludedMergeShas }
+      : {}),
+    ...(raw.jstackManifestStatus !== undefined
+      ? { jstackManifestStatus: raw.jstackManifestStatus }
+      : {}),
     ...(raw.jspace !== undefined ? { jspace: raw.jspace } : {}),
+    ...(raw.jspaceCommit !== undefined ? { jspaceCommit: raw.jspaceCommit } : {}),
+    ...(raw.jspaceDigest !== undefined ? { jspaceDigest: raw.jspaceDigest } : {}),
+    ...(raw.jspaceSourceRepo !== undefined ? { jspaceSourceRepo: raw.jspaceSourceRepo } : {}),
+    ...(raw.jspaceIncludedMergeShas !== undefined
+      ? { jspaceIncludedMergeShas: raw.jspaceIncludedMergeShas }
+      : {}),
+    ...(raw.jspaceManifestStatus !== undefined
+      ? { jspaceManifestStatus: raw.jspaceManifestStatus }
+      : {}),
     ...(raw.harness !== undefined ? { harness: raw.harness } : {}),
     ...(raw.capabilities !== undefined ? { capabilities: raw.capabilities } : {}),
     ...(raw.observedAt !== undefined
@@ -213,6 +275,22 @@ export async function resolveLiveComponentVersions(
         ? { observedAt }
         : {}),
   }
+}
+
+export async function listSystemicIncidents(
+  options: { readonly limit?: number; readonly activeOnly?: boolean } = {},
+): Promise<readonly SystemicIncidentRow[]> {
+  return asRole('keel_control', async (c) => {
+    const limit = Math.min(200, Math.max(1, options.limit ?? 50))
+    const res = await c.query<Record<string, unknown>>(
+      `SELECT * FROM managed_systemic_incident
+       WHERE ($1::boolean = false OR status = ANY($2::text[]))
+       ORDER BY updated_at DESC, id DESC
+       LIMIT $3`,
+      [options.activeOnly === true, [...ACTIVE_INCIDENT_STATUSES], limit],
+    )
+    return res.rows.map(mapIncidentRow)
+  })
 }
 
 export function readActiveSystemicFaultFromHandoff(
@@ -1506,6 +1584,7 @@ async function collectAndEvaluateIncident(input: {
   readonly decision: SystemicRecoveryDecision
   readonly fixWorkflowId: string | null
   readonly components: ComponentVersionSnapshot
+  readonly upgradeOutcome?: SystemicUpgradeOutcome
   readonly transientError?: string
 }> {
   const { incident } = input
@@ -1659,19 +1738,13 @@ async function collectAndEvaluateIncident(input: {
     enrichedPrs.push(ref)
   }
 
-  const mergedPr =
-    enrichedPrs.find(
-      (pr) =>
-        pr.merged === true &&
-        typeof pr.mergeCommitSha === 'string' &&
-        SHA40_RE.test(pr.mergeCommitSha),
-    ) ?? null
+  const mergedPr = selectMergedFixPr(enrichedPrs)
   const defaultBranch = targetRepoRow?.default_branch
   const fixMergedToTargetBranch =
     mergedPr !== null &&
-    (mergedPr.baseBranch === undefined ||
-      defaultBranch === undefined ||
-      mergedPr.baseBranch === defaultBranch)
+    (mergedPr.baseBranch !== undefined
+      ? defaultBranch !== undefined && mergedPr.baseBranch === defaultBranch
+      : input.pullRequestStates === undefined)
 
   let checksVerified = false
   const passedChecks: string[] = []
@@ -1739,21 +1812,36 @@ async function collectAndEvaluateIncident(input: {
     }
   }
 
-  let explicitDeployVerifiedForMergeSha = false
+  const candidateMergeSha = mergedPr?.mergeCommitSha ?? null
+  let appliedUpgradeReceipt =
+    candidateMergeSha !== null &&
+    (incident.attribution === 'keel' ||
+      incident.attribution === 'jstack' ||
+      incident.attribution === 'jspace')
+      ? await findLatestVerifiedAppliedUpgradeForIncident({
+          incidentId: incident.id,
+          component: incident.attribution,
+          fixMergeSha: candidateMergeSha,
+        })
+      : null
+
   let preDecision = evaluateSystemicRecoveryEvidence({
     attribution: incident.attribution,
     issue: issueSnapshot,
     linkedPullRequests: enrichedPrs,
     requiredSpec: incident.required_fix_spec,
     currentComponents: components,
+    targetRemoteUrl: incident.target_remote_url,
     checksVerified,
     passedChecks,
     failedChecks,
     fixMergedToTargetBranch,
     probeResult: null,
+    appliedUpgradeReceipt,
     now: input.now,
   })
 
+  let upgradeOutcome: SystemicUpgradeOutcome | undefined
   if (
     preDecision.verdict === 'pending_deploy' &&
     input.upgradeChannel !== undefined &&
@@ -1763,17 +1851,37 @@ async function collectAndEvaluateIncident(input: {
     preDecision.mergeSha !== null &&
     preDecision.fixPrNumber !== null
   ) {
-    const upgradeOutcome = await input.upgradeChannel.requestUpgrade({
+    const idempotencyKey = `upgrade:${incident.id}:${incident.attribution}:${preDecision.mergeSha}`
+    const currentCommit =
+      incident.attribution === 'keel'
+        ? (components.keelCommit ?? null)
+        : incident.attribution === 'jstack'
+          ? (components.jstackCommit ?? null)
+          : (components.jspaceCommit ?? null)
+    const currentDigest =
+      incident.attribution === 'keel'
+        ? (components.keelDigest ?? null)
+        : incident.attribution === 'jstack'
+          ? (components.jstackPackageDigest ?? null)
+          : (components.jspaceDigest ?? null)
+
+    const outcome = await input.upgradeChannel.requestUpgrade({
+      idempotencyKey,
       incidentId: incident.id,
       component: incident.attribution,
+      targetRepoId: incident.target_repo_id,
+      targetRemoteUrl: incident.target_remote_url,
       rootCauseCode: incident.root_cause_code,
       requiredVersion: incident.required_fix_spec.requiredVersion,
       requiredCapability: incident.required_fix_spec.requiredCapability,
       mergeSha: preDecision.mergeSha,
       fixPrNumber: preDecision.fixPrNumber,
       currentVersion: preDecision.loadedVersion,
+      currentCommit,
+      currentDigest,
       now: input.now,
     })
+    upgradeOutcome = outcome
     await asRole('keel_control', (c) =>
       emitEventOnIncidentTasksInTx(
         c,
@@ -1781,55 +1889,51 @@ async function collectAndEvaluateIncident(input: {
         'ManagedSupervisorSystemicUpgradeAttempted',
         {
           incidentId: incident.id,
-          channelId: upgradeOutcome.channelId,
-          auditRef: upgradeOutcome.auditRef,
-          status: upgradeOutcome.status,
-          ...(upgradeOutcome.newVersion !== undefined
-            ? { newVersion: upgradeOutcome.newVersion }
+          channelId: outcome.channelId,
+          auditRef: outcome.auditRef,
+          status: outcome.status,
+          ...(outcome.upgradeId !== undefined ? { upgradeId: outcome.upgradeId } : {}),
+          ...(outcome.newVersion !== undefined ? { newVersion: outcome.newVersion } : {}),
+          ...(outcome.appliedCommit !== undefined ? { appliedCommit: outcome.appliedCommit } : {}),
+          ...(outcome.appliedDigest !== undefined ? { appliedDigest: outcome.appliedDigest } : {}),
+          ...(outcome.rollbackRef !== undefined ? { rollbackRef: outcome.rollbackRef } : {}),
+          ...(outcome.rollbackVerified !== undefined
+            ? { rollbackVerified: outcome.rollbackVerified }
             : {}),
-          ...(upgradeOutcome.rollbackRef !== undefined
-            ? { rollbackRef: upgradeOutcome.rollbackRef }
-            : {}),
-          detail: sanitizeSystemicText(upgradeOutcome.detail, 300),
+          detail: sanitizeSystemicText(outcome.detail, 300),
         },
       ),
     )
-    if (upgradeOutcome.status === 'applied') {
+    if (outcome.status === 'applied') {
       components = await resolveLiveComponentVersions(
         input.componentVersions,
         input.runtimeVersion,
         input.now,
       )
-      // 仅当升级通道返回了新版本或实时组件指纹确认更新且不弱于预期时，记录精确 mergeSha 部署生效证据
-      const liveAfter = extractComponentVersionFor(incident.attribution, components)
-      if (liveAfter !== null && liveAfter !== incident.required_fix_spec.observedBrokenVersion) {
-        explicitDeployVerifiedForMergeSha = true
-      } else if (
-        upgradeOutcome.newVersion !== undefined &&
-        upgradeOutcome.newVersion !== null &&
-        typeof input.componentVersions !== 'function' &&
-        liveAfter === upgradeOutcome.newVersion
-      ) {
-        explicitDeployVerifiedForMergeSha = true
-      }
+      appliedUpgradeReceipt = await findLatestVerifiedAppliedUpgradeForIncident({
+        incidentId: incident.id,
+        component: incident.attribution,
+        fixMergeSha: preDecision.mergeSha,
+      })
       preDecision = evaluateSystemicRecoveryEvidence({
         attribution: incident.attribution,
         issue: issueSnapshot,
         linkedPullRequests: enrichedPrs,
         requiredSpec: incident.required_fix_spec,
         currentComponents: components,
+        targetRemoteUrl: incident.target_remote_url,
         checksVerified,
         passedChecks,
         failedChecks,
         fixMergedToTargetBranch,
         probeResult: null,
-        explicitDeployVerifiedForMergeSha,
+        appliedUpgradeReceipt,
         now: input.now,
       })
     }
   }
 
-  // 只有前 3 道门禁（合入、CI、兼容版本/能力）均满足，才执行原故障定向探针（Gate 4）
+  // 只有前 3 道门禁（合入、CI、已验证溯源部署与实载 digest）均满足，才执行原故障定向探针（Gate 4）
   let probeResult: SystemicFaultProbeResult | null = null
   if (preDecision.verdict === 'blocked_probe_failed') {
     probeResult = await (input.systemicFaultProbe ?? defaultSystemicFaultProbe)({
@@ -1855,12 +1959,13 @@ async function collectAndEvaluateIncident(input: {
     linkedPullRequests: enrichedPrs,
     requiredSpec: incident.required_fix_spec,
     currentComponents: components,
+    targetRemoteUrl: incident.target_remote_url,
     checksVerified,
     passedChecks,
     failedChecks,
     fixMergedToTargetBranch,
     probeResult,
-    explicitDeployVerifiedForMergeSha,
+    appliedUpgradeReceipt,
     now: input.now,
   })
 
@@ -1868,6 +1973,7 @@ async function collectAndEvaluateIncident(input: {
     decision: finalDecision,
     fixWorkflowId: localFacts.fixWorkflowId ?? incident.fix_workflow_id,
     components,
+    ...(upgradeOutcome === undefined ? {} : { upgradeOutcome }),
   }
 }
 
@@ -2342,17 +2448,26 @@ export async function reconcileSystemicIncidents(input: {
     }
 
     if (decision.verdict === 'pending_deploy') {
+      const upgradeFailedOrRolledBack =
+        evalRes.upgradeOutcome?.status === 'rolled_back' ||
+        evalRes.upgradeOutcome?.status === 'rejected'
+      const nextFailures = upgradeFailedOrRolledBack
+        ? incident.recovery_failures + 1
+        : incident.recovery_failures
+
       if (
         shouldIsolateSystemicIncident({
-          recoveryFailures: incident.recovery_failures,
+          recoveryFailures: nextFailures,
           maxRecoveryFailures: incident.max_recovery_failures,
           nowMs,
           waitDeadlineAt: incident.wait_deadline_at,
         })
       ) {
         const isolated = await isolateIncidentAndWaitingTasks(
-          incident,
-          `修复 PR 已合并但等待部署兼容版本超时（${decision.reason}），已隔离退出`,
+          { ...incident, recovery_failures: nextFailures },
+          upgradeFailedOrRolledBack
+            ? `预授权升级失败或回滚达到上限 (${nextFailures}/${incident.max_recovery_failures})：${evalRes.upgradeOutcome?.detail ?? decision.reason}`
+            : `修复 PR 已合并但等待部署兼容版本超时（${decision.reason}），已隔离退出`,
           input.now,
         )
         return {
@@ -2360,28 +2475,42 @@ export async function reconcileSystemicIncidents(input: {
           incidentId: incident.id,
           issueNumber: incident.issue_number,
           ...(isolated.isolatedTaskId === null ? {} : { taskId: isolated.isolatedTaskId }),
-          action: 'isolate_systemic_deploy_timeout',
+          action: upgradeFailedOrRolledBack
+            ? 'isolate_systemic_upgrade_failed'
+            : 'isolate_systemic_deploy_timeout',
           status: 'ISOLATED',
           detail: decision.reason,
         }
       }
 
       const nextProbeAt = computeNextSystemicBackoffIso(
-        1,
+        Math.max(1, nextFailures),
         nowMs,
         input.healingConfig?.probeBackoffBaseMs,
         input.healingConfig?.probeBackoffMaxMs,
       )
+      const pendingDeployGuidance = {
+        owner: input.upgradeChannel === undefined ? 'repository_owner' : 'runtime_upgrade_executor',
+        next_step:
+          input.upgradeChannel === undefined
+            ? `请在维护窗口由所有者发布/升级 ${incident.attribution} 至包含修复 ${decision.mergeSha?.slice(0, 8) ?? 'fix'} 的可信制品（或配置 KEEL_UPGRADE_POLICY_FILE 开启预授权升级）`
+            : `当前升级通道状态=${evalRes.upgradeOutcome?.status ?? 'deferred'}，等待可信制品就绪或冷却后重验`,
+        wait_deadline_at: incident.wait_deadline_at,
+        required_merge_sha: decision.mergeSha,
+        target_remote_url: incident.target_remote_url,
+        upgrade_status: evalRes.upgradeOutcome?.status ?? 'unconfigured',
+      }
       await asRole('keel_control', async (c) => {
         await c.query(
           `UPDATE managed_systemic_incident
            SET status='FIX_MERGED_PENDING_DEPLOY',
-               fix_workflow_id=COALESCE($2, fix_workflow_id),
-               next_probe_at=$3::timestamptz,
-               last_error=$4,
-               updated_at=$5::timestamptz
+               recovery_failures=$2,
+               fix_workflow_id=COALESCE($3, fix_workflow_id),
+               next_probe_at=$4::timestamptz,
+               last_error=$5,
+               updated_at=$6::timestamptz
            WHERE id=$1`,
-          [incident.id, fixWorkflowId, nextProbeAt, decision.reason, input.now],
+          [incident.id, nextFailures, fixWorkflowId, nextProbeAt, decision.reason, input.now],
         )
         await emitEventOnIncidentTasksInTx(
           c,
@@ -2396,6 +2525,7 @@ export async function reconcileSystemicIncidents(input: {
             requiredVersion: incident.required_fix_spec.requiredVersion,
             nextProbeAt,
             reason: decision.reason,
+            pending_deploy_guidance: pendingDeployGuidance,
           },
         )
       })
@@ -2405,7 +2535,7 @@ export async function reconcileSystemicIncidents(input: {
         issueNumber: incident.issue_number,
         action: 'wait_systemic_deployment',
         status: 'FIX_MERGED_PENDING_DEPLOY',
-        detail: decision.reason,
+        detail: `${decision.reason} | ${pendingDeployGuidance.next_step}`,
       }
     }
 
