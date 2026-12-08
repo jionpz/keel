@@ -176,7 +176,7 @@ function parseInitialHash(): InitialHashState {
     modeRaw === 'triage' ||
     modeRaw === 'workspace'
       ? modeRaw
-      : 'workspace'
+      : 'triage'
   return {
     mode,
     repo: params.get('repo'),

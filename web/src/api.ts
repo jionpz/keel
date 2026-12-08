@@ -3,6 +3,50 @@ export function readConsoleToken(): string {
   return meta?.getAttribute('content') ?? ''
 }
 
+export function updateConsoleToken(token: string): void {
+  if (token === '') return
+  let meta = document.querySelector('meta[name="keel-console-token"]')
+  if (meta === null) {
+    meta = document.createElement('meta')
+    meta.setAttribute('name', 'keel-console-token')
+    document.head.appendChild(meta)
+  }
+  meta.setAttribute('content', token)
+}
+
+export interface RawLogChunkResponse {
+  readonly ok: boolean
+  readonly run_id: string
+  readonly stream: 'stdout' | 'stderr' | 'verify'
+  readonly segment: number
+  readonly offset: number
+  readonly next_offset: number
+  readonly total_bytes: number
+  readonly text: string
+  readonly eof: boolean
+  readonly rotated: boolean
+  readonly truncated: boolean
+  readonly closed: boolean
+  readonly next_segment?: number
+}
+
+export function fetchRawLogChunk(input: {
+  readonly runId: string
+  readonly stream: 'stdout' | 'stderr' | 'verify'
+  readonly segment?: number
+  readonly offset?: number
+  readonly maxBytes?: number
+}): Promise<RawLogChunkResponse> {
+  const params = new URLSearchParams({
+    run_id: input.runId,
+    stream: input.stream,
+    segment: String(input.segment ?? 0),
+    offset: String(input.offset ?? 0),
+    max_bytes: String(input.maxBytes ?? 16384),
+  })
+  return fetchJSON<RawLogChunkResponse>(`/api/v1/logs/stream?${params.toString()}`)
+}
+
 export async function fetchJSON<T>(url: string): Promise<T> {
   const res = await fetch(url, { cache: 'no-store' })
   if (res.status === 401) {

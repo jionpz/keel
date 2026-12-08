@@ -478,6 +478,7 @@ describe('SPA 登录页（<LoginView /> 与 /login 路由）', () => {
     setTokenMeta('login-csrf')
     window.history.replaceState(null, '', '/login')
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    window.location.hash = '#mode=workspace'
     render(<App />)
     expect(document.querySelector('#login-form')).not.toBeNull()
     expect(screen.getByText('进入控制台')).toBeTruthy()
@@ -492,7 +493,9 @@ describe('SPA 登录页（<LoginView /> 与 /login 路由）', () => {
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(new Response(JSON.stringify({ error: '口令不正确' }), { status: 401 }))
       .mockResolvedValueOnce(new Response('{}', { status: 429, headers: { 'retry-after': '45' } }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true, csrf_token: 'rotated-csrf-2' }), { status: 200 }),
+      )
 
     render(<LoginView isDark={false} onToggleTheme={onToggle} onLoginSuccess={onSuccess} />)
     fireEvent.click(screen.getByRole('button', { name: '切换到暗色主题' }))
@@ -509,6 +512,9 @@ describe('SPA 登录页（<LoginView /> 与 /login 路由）', () => {
     fireEvent.change(must(document.querySelector('#password')), { target: { value: 'good-pass' } })
     fireEvent.submit(must(document.querySelector('#login-form')))
     await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+    expect(document.querySelector('meta[name="keel-console-token"]')?.getAttribute('content')).toBe(
+      'rotated-csrf-2',
+    )
 
     const call2 = must(fetchSpy.mock.calls[2])
     const lastHeaders = call2[1]?.headers as Record<string, string> | undefined
@@ -702,6 +708,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
             }),
     })
 
+    window.location.hash = '#mode=workspace'
     render(<App />)
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
 
@@ -1892,5 +1899,29 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(isolatedRow.textContent).toContain(
       '系统故障连续自愈失败已隔离：upgrade rolled back twice',
     )
+  })
+
+  it('无 hash 默认首屏进入异常裁决收件箱，避免少数问题掩盖全局可见性', async () => {
+    const wf = makeWorkflowRecord({
+      id: 'wf-default-triage',
+      tickets: [
+        {
+          id: 'n-triage',
+          node_key: 's1',
+          ticket_task_id: 't-triage',
+          ticket_title: '待分诊任务',
+          ticket_status: 'PAUSED',
+          status: 'PAUSED',
+          current_stage: 'execute',
+        },
+      ],
+    })
+    mockConsoleApi({
+      workflows: [wf],
+      ticketDetail: () => makeTicketRes({ ticket: { id: 't-triage', status: 'PAUSED' } }),
+    })
+    window.location.hash = ''
+    render(<App />)
+    await waitFor(() => expect(screen.getByTestId('triage-inbox-view')).toBeTruthy())
   })
 })
