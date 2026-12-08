@@ -442,7 +442,7 @@ describe('execute checkpoint decoupling, stale decision recheck, and controlled 
             harness: 'pi',
             pid: process.pid,
             pgid: process.pid,
-            started_at: NOW,
+            started_at: new Date().toISOString(),
           },
         }),
       ]),

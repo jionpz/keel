@@ -381,6 +381,21 @@ export async function executeApprovedSupervisorActionInTx(
     grantedAttemptWithinPolicy = true
   }
 
+  const settleSupervision = readSupervisionState(locked.handoff)
+  const settleHistory = settleSupervision.rescue_history ?? []
+  const settleBudgetState = await readIndependentBudgetLedgerInTx(
+    c,
+    locked,
+    policies,
+    settleHistory.length,
+    settleTime,
+    prepared.adaptiveCfg,
+  )
+  const unobservableCap = Math.max(0, prepared.adaptiveCfg.maxUnobservableBudgetRescues ?? 1)
+  const effectiveRescuesUsed =
+    settleBudgetState.ledger.supervisory_rescue_count + settleBudgetState.ledger.inherited_rescues
+  const allowConservativeUnobservableBudget = effectiveRescuesUsed < unobservableCap
+
   const resolved = await resolveTianwenProposalInTx(
     c,
     currentReq.id,
@@ -388,6 +403,7 @@ export async function executeApprovedSupervisorActionInTx(
     submitted.value,
     randomUUID(),
     settleTime,
+    { allowConservativeUnobservableBudget },
   )
   if (!resolved.ok || resolved.value.disposition !== 'delegated') {
     if (grantedAttemptWithinPolicy) {
@@ -530,16 +546,6 @@ export async function executeApprovedSupervisorActionInTx(
 
   // 执行 Control 侧预算/方案指纹校验后按推荐动作分发到受控恢复原语
   const nextGen = Number(locked.control_generation) + 1
-  const settleSupervision = readSupervisionState(locked.handoff)
-  const settleHistory = settleSupervision.rescue_history ?? []
-  const settleBudgetState = await readIndependentBudgetLedgerInTx(
-    c,
-    locked,
-    policies,
-    settleHistory.length,
-    settleTime,
-    prepared.adaptiveCfg,
-  )
   const strategyFingerprint = computeStrategyFingerprint({
     faultFingerprint: prepared.stableFaultFingerprint,
     action: plan.recommended_action,

@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
+import { mergeUsage, ZERO_USAGE } from '../../contracts/types.js'
 import {
   type AdaptiveRescueHistoryEntry,
   computeStableFaultFingerprint,
   computeStrategyFingerprint,
   DEFAULT_ADAPTIVE_RESCUE_POLICY,
+  detectOscillationCycle,
   evaluateAdaptiveRescueBudget,
   evaluateEffectiveProgress,
   type IndependentBudgetLedger,
@@ -346,5 +348,284 @@ describe('adaptive-rescue-policy 纯策略单测 (#377)', () => {
       expect(validParallel.value.covered_parent_acceptance).toEqual(parentAcc)
       expect(validParallel.value.union_scope_paths).toEqual(['src/config', 'src/tests'])
     }
+  })
+
+  it('mergeUsage 保持不可观测 usage 为 null/unavailable，不伪造 0 或 estimated', () => {
+    expect(mergeUsage(ZERO_USAGE, ZERO_USAGE)).toEqual({
+      tokens_in: null,
+      tokens_out: null,
+      cost_usd: null,
+      cost_basis: 'unavailable',
+    })
+
+    const billed = { tokens_in: 100, tokens_out: 40, cost_usd: 0.02, cost_basis: 'billed' as const }
+    expect(mergeUsage(ZERO_USAGE, billed)).toEqual(billed)
+
+    const est = { tokens_in: 50, tokens_out: 10, cost_usd: 0.01, cost_basis: 'estimated' as const }
+    expect(mergeUsage(billed, est)).toEqual({
+      tokens_in: 150,
+      tokens_out: 50,
+      cost_usd: 0.03,
+      cost_basis: 'estimated',
+    })
+  })
+
+  it('配置 maxCostUsd/maxTokens 但用量不可观测时收敛保守上界并 fail-closed', () => {
+    const faultFp = computeStableFaultFingerprint({
+      anomaly: 'stalled_execution',
+      errorCode: 'RUN_TIMEOUT',
+      stage: 'execute',
+      errorSignature: 'run_timeout',
+    })
+
+    const firstAllow = evaluateAdaptiveRescueBudget({
+      faultClass: 'stalled_execution',
+      faultFingerprint: faultFp,
+      history: [],
+      ledger: baseLedger({ cost_usd: null, tokens: null, supervisory_rescue_count: 0 }),
+      ownerHardCaps: baseCaps({ maxCostUsd: 10, maxTokens: 1_000_000 }),
+      verifiedExperience: [],
+      priority: 'normal',
+      allowedProfilesCount: 0,
+      canSplitWorkflow: false,
+    })
+    expect(firstAllow.kind).toBe('allow')
+    expect(firstAllow.effective_cap).toBe(1)
+    expect(firstAllow.remaining_cost_usd).toBeNull()
+    expect(firstAllow.remaining_tokens).toBeNull()
+
+    const costUnobs = evaluateAdaptiveRescueBudget({
+      faultClass: 'stalled_execution',
+      faultFingerprint: faultFp,
+      history: [],
+      ledger: baseLedger({ cost_usd: null, tokens: 500, supervisory_rescue_count: 1 }),
+      ownerHardCaps: baseCaps({ maxCostUsd: 10, maxTokens: 1_000_000 }),
+      verifiedExperience: [],
+      priority: 'normal',
+      allowedProfilesCount: 0,
+      canSplitWorkflow: false,
+    })
+    expect(costUnobs.kind).toBe('exhausted')
+    expect(costUnobs.exit_condition).toBe('owner_cost_unobservable')
+
+    const tokenUnobs = evaluateAdaptiveRescueBudget({
+      faultClass: 'stalled_execution',
+      faultFingerprint: faultFp,
+      history: [],
+      ledger: baseLedger({ cost_usd: 0.1, tokens: null, supervisory_rescue_count: 1 }),
+      ownerHardCaps: baseCaps({ maxCostUsd: 10, maxTokens: 1_000_000 }),
+      verifiedExperience: [],
+      priority: 'normal',
+      allowedProfilesCount: 0,
+      canSplitWorkflow: false,
+    })
+    expect(tokenUnobs.kind).toBe('exhausted')
+    expect(tokenUnobs.exit_condition).toBe('owner_token_unobservable')
+
+    const zeroCap = evaluateAdaptiveRescueBudget({
+      faultClass: 'stalled_execution',
+      faultFingerprint: faultFp,
+      history: [],
+      ledger: baseLedger({ cost_usd: null, tokens: 0, supervisory_rescue_count: 0 }),
+      ownerHardCaps: baseCaps({ maxCostUsd: 0, maxTokens: 1_000_000 }),
+      verifiedExperience: [],
+      priority: 'normal',
+      allowedProfilesCount: 0,
+      canSplitWorkflow: false,
+    })
+    expect(zeroCap.kind).toBe('exhausted')
+    expect(zeroCap.exit_condition).toBe('owner_cost_unobservable')
+  })
+
+  it('A→B→A 震荡与暂态容错：阻止来回打乒乓同时允许切换有效新策略与暂态退避', () => {
+    const prev: ProgressEvidenceSnapshot = {
+      progress_fingerprint: 'fp-a1',
+      stage: 'verify',
+      output_commit: 'a'.repeat(40),
+      stage_run_count: 2,
+      check_attempts: 1,
+      passed_verify_commands: ['lint'],
+      failed_verify_commands: ['unit', 'e2e'],
+      passing_required_checks: [],
+      failing_required_checks: [],
+      verified_stage_gates: [],
+      error_signature: 'sig-B',
+    }
+    const returnToA: ProgressEvidenceSnapshot = {
+      ...prev,
+      progress_fingerprint: 'fp-a2',
+      failed_verify_commands: ['unit'], // 失败数表面减少，但实际回跳到了历史已知根因 sig-A
+      error_signature: 'sig-A',
+    }
+    const oscEval = evaluateEffectiveProgress(prev, returnToA, [
+      {
+        request_id: 'r1',
+        fault_fingerprint: 'fp-A',
+        progress_fingerprint: 'p1',
+        action: 'rework',
+        effective: false,
+        error_signature: 'sig-A',
+      },
+      {
+        request_id: 'r2',
+        fault_fingerprint: 'fp-B',
+        progress_fingerprint: 'p2',
+        action: 'reset_worktree',
+        effective: false,
+        error_signature: 'sig-B',
+      },
+    ])
+    expect(oscEval.effective).toBe(false)
+    expect(oscEval.reason).toBe('oscillating_root_cause')
+
+    const abaHistory: AdaptiveRescueHistoryEntry[] = [
+      {
+        request_id: 'h1',
+        fault_fingerprint: 'fp-A',
+        progress_fingerprint: 'p1',
+        action: 'rework',
+        effective: false,
+      },
+      {
+        request_id: 'h2',
+        fault_fingerprint: 'fp-B',
+        progress_fingerprint: 'p2',
+        action: 'reset_worktree',
+        effective: false,
+      },
+    ]
+    const aba = detectOscillationCycle(abaHistory, 'fp-A')
+    expect(aba.detected).toBe(true)
+    expect(aba.sustained).toBe(false)
+    expect(aba.oscillatingActions).toEqual(['rework', 'reset_worktree'])
+
+    const rejectSamePath = evaluateAdaptiveRescueBudget({
+      faultClass: 'stalled_execution',
+      faultFingerprint: 'fp-A',
+      history: abaHistory,
+      ledger: baseLedger({ supervisory_rescue_count: 2 }),
+      ownerHardCaps: baseCaps(),
+      verifiedExperience: [],
+      priority: 'normal',
+      allowedProfilesCount: 1,
+      canSplitWorkflow: true,
+      proposedAction: 'rework',
+    })
+    expect(rejectSamePath.kind).toBe('exhausted')
+    expect(rejectSamePath.exit_condition).toBe('oscillation_cycle_detected')
+
+    // A→B→A→B 持续震荡无条件终止
+    const ababHistory: AdaptiveRescueHistoryEntry[] = [
+      ...abaHistory,
+      {
+        request_id: 'h3',
+        fault_fingerprint: 'fp-A',
+        progress_fingerprint: 'p3',
+        action: 'rework',
+        effective: false,
+      },
+      {
+        request_id: 'h4',
+        fault_fingerprint: 'fp-B',
+        progress_fingerprint: 'p4',
+        action: 'reset_worktree',
+        effective: false,
+      },
+    ]
+    const abab = evaluateAdaptiveRescueBudget({
+      faultClass: 'stalled_execution',
+      faultFingerprint: 'fp-A',
+      history: ababHistory,
+      ledger: baseLedger({ supervisory_rescue_count: 3 }),
+      ownerHardCaps: baseCaps(),
+      verifiedExperience: [],
+      priority: 'normal',
+      allowedProfilesCount: 1,
+      canSplitWorkflow: true,
+      proposedAction: 'switch_diagnostic_profile',
+    })
+    expect(abab.kind).toBe('exhausted')
+    expect(abab.exit_condition).toBe('oscillation_cycle_detected')
+
+    // 暂态故障容错：reobserve_checks 允许 2 次无进展后第 3 次仍可放行，rework 保持 2 次即止
+    const ciFp = computeStableFaultFingerprint({
+      anomaly: 'repeated_ci_failure',
+      errorCode: 'CI_FAILED',
+      stage: 'land',
+      errorSignature: 'ci_timeout',
+    })
+    const twoReobserve: AdaptiveRescueHistoryEntry[] = [
+      {
+        request_id: 'c1',
+        fault_fingerprint: ciFp,
+        strategy_fingerprint: computeStrategyFingerprint({
+          faultFingerprint: ciFp,
+          action: 'reobserve_checks',
+        }),
+        progress_fingerprint: 'p1',
+        action: 'reobserve_checks',
+        effective: false,
+      },
+      {
+        request_id: 'c2',
+        fault_fingerprint: ciFp,
+        strategy_fingerprint: computeStrategyFingerprint({
+          faultFingerprint: ciFp,
+          action: 'reobserve_checks',
+        }),
+        progress_fingerprint: 'p2',
+        action: 'reobserve_checks',
+        effective: false,
+      },
+    ]
+    const thirdReobserve = evaluateAdaptiveRescueBudget({
+      faultClass: 'repeated_ci_failure',
+      faultFingerprint: ciFp,
+      history: twoReobserve,
+      ledger: baseLedger({ supervisory_rescue_count: 2 }),
+      ownerHardCaps: baseCaps(),
+      verifiedExperience: [],
+      priority: 'normal',
+      allowedProfilesCount: 0,
+      canSplitWorkflow: false,
+      proposedAction: 'reobserve_checks',
+      proposedStrategyFingerprint: computeStrategyFingerprint({
+        faultFingerprint: ciFp,
+        action: 'reobserve_checks',
+      }),
+    })
+    expect(thirdReobserve.kind).toBe('allow')
+
+    const fourthReobserve = evaluateAdaptiveRescueBudget({
+      faultClass: 'repeated_ci_failure',
+      faultFingerprint: ciFp,
+      history: [
+        ...twoReobserve,
+        {
+          request_id: 'c3',
+          fault_fingerprint: ciFp,
+          strategy_fingerprint: computeStrategyFingerprint({
+            faultFingerprint: ciFp,
+            action: 'reobserve_checks',
+          }),
+          progress_fingerprint: 'p3',
+          action: 'reobserve_checks',
+          effective: false,
+        },
+      ],
+      ledger: baseLedger({ supervisory_rescue_count: 3 }),
+      ownerHardCaps: baseCaps(),
+      verifiedExperience: [],
+      priority: 'normal',
+      allowedProfilesCount: 0,
+      canSplitWorkflow: false,
+      proposedAction: 'reobserve_checks',
+      proposedStrategyFingerprint: computeStrategyFingerprint({
+        faultFingerprint: ciFp,
+        action: 'reobserve_checks',
+      }),
+    })
+    expect(fourthReobserve.kind).toBe('exhausted')
+    expect(fourthReobserve.exit_condition).toBe('same_strategy_no_progress_limit')
   })
 })

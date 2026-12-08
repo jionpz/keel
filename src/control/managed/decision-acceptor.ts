@@ -57,6 +57,7 @@ export interface DecisionAcceptanceInput {
   readonly observed_facts?: readonly VerifiedObservedFact[]
   readonly budget_usage?: DecisionBudgetUsage
   readonly available_evidence?: readonly string[]
+  readonly allow_conservative_unobservable_budget?: boolean
   readonly control: DecisionAcceptanceControl
 }
 
@@ -236,19 +237,30 @@ function delegatedRuleGateError(
     if (attempts > rule.budget_limits.max_attempts)
       return `任务尝试次数 ${attempts} 超过委托上限 ${rule.budget_limits.max_attempts}`
   }
+  const allowConservativeUnobservable =
+    input.allow_conservative_unobservable_budget === true &&
+    input.request.action_category === 'supervisor_recovery'
   if (rule.budget_limits.max_tokens !== undefined) {
     const tokens = input.budget_usage?.tokens
-    if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens < 0)
-      return '当前委托策略配置了 max_tokens，但缺少可信 token 用量统计'
-    if (tokens > rule.budget_limits.max_tokens)
-      return `任务 token 用量 ${tokens} 超过委托上限 ${rule.budget_limits.max_tokens}`
+    const conservativeSkip =
+      allowConservativeUnobservable && tokens === null && rule.budget_limits.max_tokens > 0
+    if (!conservativeSkip) {
+      if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens < 0)
+        return '当前委托策略配置了 max_tokens，但缺少可信 token 用量统计'
+      if (tokens > rule.budget_limits.max_tokens)
+        return `任务 token 用量 ${tokens} 超过委托上限 ${rule.budget_limits.max_tokens}`
+    }
   }
   if (rule.budget_limits.max_cost_usd !== undefined) {
     const cost = input.budget_usage?.cost_usd
-    if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0)
-      return '当前委托策略配置了 max_cost_usd，但缺少可信成本统计'
-    if (cost > rule.budget_limits.max_cost_usd)
-      return `任务成本 $${cost} 超过委托上限 $${rule.budget_limits.max_cost_usd}`
+    const conservativeSkip =
+      allowConservativeUnobservable && cost === null && rule.budget_limits.max_cost_usd > 0
+    if (!conservativeSkip) {
+      if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0)
+        return '当前委托策略配置了 max_cost_usd，但缺少可信成本统计'
+      if (cost > rule.budget_limits.max_cost_usd)
+        return `任务成本 $${cost} 超过委托上限 $${rule.budget_limits.max_cost_usd}`
+    }
   }
   return null
 }

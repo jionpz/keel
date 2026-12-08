@@ -863,6 +863,98 @@ describe('确定性决策接纳器', () => {
         }),
       ),
     ).toMatchObject({ ok: true, value: { disposition: 'owner_required' } })
+
+    // 普通决策即使传入 allow_conservative_unobservable_budget 也不得跳过缺失用量校验
+    expect(
+      acceptDecision(
+        input({
+          request: req,
+          proposal: p,
+          policy: budgeted,
+          budget_usage: { tokens: null, cost_usd: null },
+          available_evidence: ['verify'],
+          allow_conservative_unobservable_budget: true,
+        }),
+      ),
+    ).toMatchObject({ ok: true, value: { disposition: 'owner_required' } })
+
+    const supervisorReq = request({ action_category: 'supervisor_recovery' })
+    const supervisorProp = proposal(supervisorReq, {
+      basis_refs: [{ kind: 'delegation_policy', id: POLICY_ID, version: 1 }],
+    })
+    const supervisorBudgeted = policy({
+      rules: [
+        {
+          ...baseRule,
+          actions: ['supervisor_recovery'],
+          budget_limits: { max_tokens: 500, max_cost_usd: 0.5 },
+          required_evidence: ['verify'],
+        },
+      ],
+    })
+
+    // 未开启保守兜底标记时，supervisor_recovery 同样拒绝缺失用量
+    expect(
+      acceptDecision(
+        input({
+          request: supervisorReq,
+          proposal: supervisorProp,
+          policy: supervisorBudgeted,
+          budget_usage: { tokens: null, cost_usd: null },
+          available_evidence: ['verify'],
+        }),
+      ),
+    ).toMatchObject({ ok: true, value: { disposition: 'owner_required' } })
+
+    // 显式保守兜底且策略上限 > 0 时允许 supervisor_recovery，上限为 0 或超限仍拒绝
+    expect(
+      acceptDecision(
+        input({
+          request: supervisorReq,
+          proposal: supervisorProp,
+          policy: supervisorBudgeted,
+          budget_usage: { tokens: null, cost_usd: null },
+          available_evidence: ['verify'],
+          allow_conservative_unobservable_budget: true,
+        }),
+      ),
+    ).toMatchObject({ ok: true, value: { disposition: 'delegated' } })
+
+    expect(
+      acceptDecision(
+        input({
+          request: supervisorReq,
+          proposal: supervisorProp,
+          policy: supervisorBudgeted,
+          budget_usage: { tokens: 900, cost_usd: 0.2 },
+          available_evidence: ['verify'],
+          allow_conservative_unobservable_budget: true,
+        }),
+      ),
+    ).toMatchObject({ ok: true, value: { disposition: 'owner_required' } })
+
+    const zeroCostPolicy = policy({
+      rules: [
+        {
+          ...baseRule,
+          actions: ['supervisor_recovery'],
+          budget_limits: { max_tokens: 500, max_cost_usd: 0 },
+          required_evidence: ['verify'],
+        },
+      ],
+    })
+    expect(
+      acceptDecision(
+        input({
+          request: supervisorReq,
+          proposal: supervisorProp,
+          policy: zeroCostPolicy,
+          budget_usage: { tokens: null, cost_usd: null },
+          available_evidence: ['verify'],
+          allow_conservative_unobservable_budget: true,
+        }),
+      ),
+    ).toMatchObject({ ok: true, value: { disposition: 'owner_required' } })
   })
 
   it('校验 TianwenDecision / TianwenProposal 的可选 operator_summary 并拒绝自动代批 scope 扩圈', () => {

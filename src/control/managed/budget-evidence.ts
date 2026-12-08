@@ -38,8 +38,8 @@ export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promis
   if (taskRow === undefined) {
     return { attempts: 0, tokens: null, cost_usd: null }
   }
-  const stages = await c.query<{ usage: unknown }>(
-    'SELECT usage FROM managed_ticket_stage WHERE task_id=$1',
+  const stages = await c.query<{ status: string; usage: unknown }>(
+    'SELECT status, usage FROM managed_ticket_stage WHERE task_id=$1',
     [taskId],
   )
   let totalTokens = 0
@@ -48,7 +48,12 @@ export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promis
   let costAvailable = true
   for (const row of stages.rows) {
     const usage = objectRecord(row.usage)
-    if (usage === null || Object.keys(usage).length === 0) continue
+    if (usage === null || Object.keys(usage).length === 0) {
+      if (row.status === 'RUNNING' || row.status === 'REUSED') continue
+      tokensAvailable = false
+      costAvailable = false
+      continue
+    }
     const typed = usage as Partial<Usage>
     if (
       typeof typed.tokens_in === 'number' &&

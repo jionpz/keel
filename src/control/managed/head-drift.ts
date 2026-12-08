@@ -1069,6 +1069,7 @@ async function adoptHeadDriftCommitsInTx(input: {
     )
     const outputDigest = sha256CanonicalJson(syntheticResult)
     const evidenceDigest = sha256CanonicalJson(syntheticEvidence)
+    // 远端 head_drift 采纳未调用任何 Keel 模型，确切消耗为 0（而非缺失不可观测）
     await c.query(
       `UPDATE managed_ticket_stage
        SET status='SUCCEEDED',
@@ -1077,7 +1078,7 @@ async function adoptHeadDriftCommitsInTx(input: {
            evidence_digest=$4,
            result=$5::jsonb,
            evidence=$6::jsonb,
-           usage='{}'::jsonb,
+           usage='{"tokens_in":0,"tokens_out":0,"cost_usd":0,"cost_basis":"billed"}'::jsonb,
            ended_at=$7
        WHERE id=$1`,
       [
