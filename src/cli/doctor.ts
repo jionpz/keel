@@ -31,6 +31,7 @@ import { resolveGitHubToken } from '../fact/github-auth.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import type { CapabilityId, HarnessTier } from '../shared/ids.js'
 import { redactError } from '../shared/redact.js'
+import { type RuntimeManifestStatus, readRuntimeIdentity } from '../shared/runtime-version.js'
 import { parseArgs } from './argv.js'
 import {
   loadEnabledElevatedReviewRepos,
@@ -91,6 +92,13 @@ export interface DoctorReport {
     readonly node: string
     readonly git: boolean
     readonly pg_dump: boolean
+  }
+  readonly runtime?: {
+    readonly version: string
+    readonly tag: string | null
+    readonly source_commit: string | null
+    readonly runtime_digest: string | null
+    readonly manifest_status: RuntimeManifestStatus
   }
   readonly selected_harness: HarnessId
   readonly ok: boolean
@@ -733,7 +741,7 @@ export async function collectDoctorReport(
   const registeredRemotes =
     deps.githubRepos !== undefined
       ? await deps.githubRepos()
-      : database.status === 'ready'
+      : database.status === 'ready' && deps.database === undefined
         ? await loadRegisteredGithubRepoRemotes()
         : []
   const registeredHosts = new Set<string>()
@@ -873,6 +881,13 @@ export async function collectDoctorReport(
       )
     }
   }
+  const runtimeIdentity = readRuntimeIdentity()
+  if (runtimeIdentity.manifestStatus === 'tampered') {
+    blockers.push(
+      `RELEASE_MANIFEST 完整性校验失败：${runtimeIdentity.manifestError ?? 'runtime_digest 不匹配'}`,
+    )
+  }
+
   return {
     format: 'keel-doctor/v1',
     observed_at: observedAt,
@@ -883,6 +898,13 @@ export async function collectDoctorReport(
       node: deps.nodeVersion ?? process.version,
       git,
       pg_dump: run('pg_dump', ['--version']).ok,
+    },
+    runtime: {
+      version: runtimeIdentity.version,
+      tag: runtimeIdentity.tag,
+      source_commit: runtimeIdentity.sourceCommit,
+      runtime_digest: runtimeIdentity.runtimeDigest,
+      manifest_status: runtimeIdentity.manifestStatus,
     },
     selected_harness: selected.id,
     ok: blockers.length === 0,

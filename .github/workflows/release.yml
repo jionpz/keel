@@ -8,8 +8,105 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Verify exact SHA, branch ancestry, 0.x freeze & CI checks
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          actual_head=$(git rev-parse HEAD)
+          pkg_version=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")
+          if git merge-base --is-ancestor "${{ github.sha }}" origin/main; then
+            on_main=true
+          else
+            on_main=false
+          fi
+          gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/check-runs" --paginate > checks.json
+          pnpm exec tsx scripts/release-manifest.ts verify-ci-gate \
+            --sha "${{ github.sha }}" \
+            --head-sha "$actual_head" \
+            --tag "${{ github.ref_name }}" \
+            --pkg-version "$pkg_version" \
+            --on-main "$on_main" \
+            --checks-json checks.json \
+            --required-checks "check,git-234-regression,package"
+
+  git-234-regression:
+    needs: [preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container:
+      image: ubuntu:22.04
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: keel
+          POSTGRES_PASSWORD: keel
+          POSTGRES_DB: keel_test
+        ports: ['5432:5432']
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+
+    env:
+      KEEL_DATABASE_URL: postgres://keel:keel@postgres:5432/keel_test
+      KEEL_REQUIRE_GIT_234: '1'
+
+    steps:
+      - name: Install Ubuntu 22.04 official Git 2.34.1 and base tools
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git libatomic1 xz-utils
+          rm -rf /var/lib/apt/lists/*
+          git --version | grep -Eq '^git version 2\.34\.1\b'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Run Git 2.34.1 release regression suite
+        shell: bash
+        run: sh scripts/run-git-234-regression.sh
+
   release:
+    needs: [preflight, git-234-regression]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
@@ -22,10 +119,11 @@ jobs:
           POSTGRES_DB: keel_test
         ports: ['5432:5432']
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
           --health-cmd pg_isready
-          --health-interval 10s
+          --health-interval 2s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 15
 
     env:
       KEEL_DATABASE_URL: postgres://keel:keel@localhost:5432/keel_test
@@ -53,14 +151,22 @@ jobs:
             exit 1
           fi
           echo "$pg16" >> "$GITHUB_PATH"
+          if [[ -x "$pg16/psql" ]]; then
+            "$pg16/psql" -v ON_ERROR_STOP=1 "$KEEL_DATABASE_URL" \
+              -c "ALTER SYSTEM SET synchronous_commit = off" \
+              -c "SELECT pg_reload_conf()"
+          fi
 
       - run: pnpm run check
 
-      - name: Build release archive
+      - name: Build deterministic release archive & manifest
         shell: bash
+        env:
+          KEEL_RELEASE_CHECKS: "check,git-234-regression,package"
+          KEEL_RELEASE_CHANNEL: "0.x"
         run: sh scripts/build-release.sh "${GITHUB_REF_NAME}" dist-release
 
-      - name: Smoke test one-line installer
+      - name: Smoke test one-line installer with strict manifest verification
         shell: bash
         run: |
           tmp=$(mktemp -d "${RUNNER_TEMP:-/tmp}/keel-install-smoke.XXXXXX")
@@ -69,12 +175,16 @@ jobs:
           KEEL_DOWNLOAD_BASE_URL="file://$PWD/dist-release" \
           KEEL_INSTALL_DIR="$tmp/install" \
           KEEL_BIN_DIR="$tmp/bin" \
+          KEEL_REQUIRE_MANIFEST="1" \
           sh ./install.sh
           "$tmp/bin/keel" --version
           "$tmp/bin/keel" --help >/dev/null
           "$tmp/bin/keel-migrate" --help >/dev/null
+          pnpm exec tsx scripts/release-manifest.ts verify-install \
+            "$tmp/install/current" \
+            --manifest "dist-release/keel-${GITHUB_REF_NAME}.manifest.json"
 
-      - name: Publish GitHub Release
+      - name: Publish immutable GitHub Release (never clobber differing assets)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -82,8 +192,46 @@ jobs:
         run: |
           archive="dist-release/keel-${TAG}.tar.gz"
           checksum="dist-release/keel-${TAG}.tar.gz.sha256"
+          manifest="dist-release/keel-${TAG}.manifest.json"
+          manifest_checksum="dist-release/keel-${TAG}.manifest.json.sha256"
+
+          existing_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/keel-existing-release.XXXXXX")
+          trap 'rm -rf "$existing_dir"' EXIT
+          existing_present=false
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$archive" "$checksum" --clobber
+            existing_present=true
+            gh release download "$TAG" --pattern "keel-${TAG}.manifest.json" --dir "$existing_dir" || true
+            gh release download "$TAG" --pattern "keel-${TAG}.tar.gz.sha256" --dir "$existing_dir" || true
+          fi
+
+          decision=$(pnpm exec tsx scripts/release-manifest.ts verify-publish-immutability \
+            --tag "$TAG" \
+            --candidate-manifest "$manifest" \
+            --candidate-checksum "$checksum" \
+            --existing-present "$existing_present" \
+            --existing-manifest "$existing_dir/keel-${TAG}.manifest.json" \
+            --existing-checksum "$existing_dir/keel-${TAG}.tar.gz.sha256")
+          echo "$decision"
+          action=$(node -e "console.log(JSON.parse(process.argv[1]).action)" "$decision")
+
+          if [ "$action" = "create" ]; then
+            notes_file="$existing_dir/notes.md"
+            {
+              echo "Keel ${TAG}（0.x 候选/试运行发行版；非 1.0 稳定版，且不代表已完成 #362 连续 30 天 / 300 条真实生产 99% 自治认证）。"
+              echo ""
+              echo "- 源提交: \`${{ github.sha }}\`"
+              echo "- 清单校验资产: \`keel-${TAG}.manifest.json\`"
+            } > "$notes_file"
+            gh release create "$TAG" "$archive" "$checksum" "$manifest" "$manifest_checksum" \
+              --title "Keel ${TAG}" --notes-file "$notes_file"
+          elif [ "$action" = "idempotent_noop" ]; then
+            for asset in "$archive" "$checksum" "$manifest" "$manifest_checksum"; do
+              base=$(basename "$asset")
+              if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxq "$base"; then
+                gh release upload "$TAG" "$asset"
+              fi
+            done
           else
-            gh release create "$TAG" "$archive" "$checksum" --title "Keel ${TAG}" --generate-notes
+            echo "::error::发布不可变检查拒绝覆盖 $TAG"
+            exit 1
           fi

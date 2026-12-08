@@ -268,7 +268,9 @@ function classifyGitError(
     }
   }
   if (
-    /unknown option|unknown subcommand|usage:\s*git merge-tree/i.test(combined) ||
+    /unknown option|unknown subcommand|unknown rev --write-tree|usage:\s*git merge-tree/i.test(
+      combined,
+    ) ||
     output.exitCode === 129
   ) {
     return {

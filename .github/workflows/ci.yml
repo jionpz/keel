@@ -89,10 +89,69 @@ jobs:
       # no external model/GitHub credentials or nondeterministic runs in PR CI.
       # See src/acceptance/README.md.
 
+  git-234-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container:
+      image: ubuntu:22.04
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: keel
+          POSTGRES_PASSWORD: keel
+          POSTGRES_DB: keel_test
+        ports: ['5432:5432']
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+
+    env:
+      KEEL_DATABASE_URL: postgres://keel:keel@postgres:5432/keel_test
+      KEEL_REQUIRE_GIT_234: '1'
+
+    steps:
+      - name: Install Ubuntu 22.04 official Git 2.34.1 and base tools
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git libatomic1 xz-utils
+          rm -rf /var/lib/apt/lists/*
+          git --version
+          git --version | grep -Eq '^git version 2\.34\.1\b'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Verify exact SHA on non-PR builds
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          actual_head=$(git rev-parse HEAD)
+          test "$actual_head" = "${{ github.sha }}"
+
+      - name: Run real Git 2.34.1 deterministic regression suite
+        shell: bash
+        run: sh scripts/run-git-234-regression.sh
+
   package:
-    # The only delivery candidate is built after check passes for this SHA.
+    # The only delivery candidate is built after check and Git 2.34.1 regression pass for this SHA.
     # PRs validate the same package; only integrated main commits upload it.
-    needs: [check]
+    needs: [check, git-234-regression]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
@@ -109,6 +168,13 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
+
+      - name: Verify exact SHA on non-PR builds
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          actual_head=$(git rev-parse HEAD)
+          test "$actual_head" = "${{ github.sha }}"
 
       # Rebuild in a clean job, install only declared production dependencies,
       # then launch the compiled CLI. A green typecheck alone is insufficient.

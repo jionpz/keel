@@ -98,6 +98,7 @@ describe('git-merge-proof', () => {
     const refsBefore = await git(repo, 'show-ref')
     const objectsBefore = await listObjects(repo)
 
+    const cap = await probeGitMergeProofCapability()
     const mt = await proveMechanicalMerge({
       worktreePath: repo,
       commitSha: mergeSha,
@@ -105,10 +106,29 @@ describe('git-merge-proof', () => {
       secondParent: p2,
       mode: 'merge_tree_write_tree',
     })
-    expect(mt.status).toBe('VERIFIED_PURE')
-    if (mt.status === 'VERIFIED_PURE') {
-      expect(mt.method).toBe('merge_tree_write_tree')
-      expect(mt.computedTreeSha).toBe(mt.actualTreeSha)
+    if (cap.mergeTreeWriteTreeSupported) {
+      expect(mt.status).toBe('VERIFIED_PURE')
+      if (mt.status === 'VERIFIED_PURE') {
+        expect(mt.method).toBe('merge_tree_write_tree')
+        expect(mt.computedTreeSha).toBe(mt.actualTreeSha)
+      }
+    } else {
+      expect(mt.status).toBe('UNKNOWN')
+      if (mt.status === 'UNKNOWN') {
+        expect(mt.code).toBe('GIT_CAPABILITY_UNSUPPORTED')
+      }
+      const auto = await proveMechanicalMerge({
+        worktreePath: repo,
+        commitSha: mergeSha,
+        firstParent: p1,
+        secondParent: p2,
+        mode: 'auto',
+      })
+      expect(auto.status).toBe('VERIFIED_PURE')
+      if (auto.status === 'VERIFIED_PURE') {
+        expect(auto.method).toBe('isolated_ort_worktree')
+        expect(auto.computedTreeSha).toBe(auto.actualTreeSha)
+      }
     }
 
     const ort = await proveMechanicalMerge({

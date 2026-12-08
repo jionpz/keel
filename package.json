@@ -22,6 +22,8 @@
     "build": "tsc -p tsconfig.build.json && pnpm run build:web",
     "test": "vitest run",
     "test:acceptance": "vitest run --config vitest.acceptance.config.ts",
+    "test:git234": "sh scripts/run-git-234-regression.sh",
+    "acceptance:campaign": "tsx scripts/acceptance-campaign.ts",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "boundaries": "depcruise src scripts",

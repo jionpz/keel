@@ -230,6 +230,25 @@ export interface ActionableHumanItem {
 
 export type ProductionReadinessVerdict = 'PASSED' | 'BELOW_TARGET' | 'INSUFFICIENT_SAMPLE'
 
+export type QualificationStage =
+  | 'deterministic_ci'
+  | 'isolated_real_acceptance'
+  | 'trial_canary'
+  | 'production_99_certified'
+
+export interface AutonomyAttentionMetrics {
+  readonly qualification_stage: QualificationStage
+  readonly run_status: 'NOT_RUN' | ProductionReadinessVerdict
+  readonly human_interventions_total: number
+  readonly human_interventions_per_100_tasks: number
+  readonly human_action_ms_total: number
+  readonly human_action_ms_per_100_tasks: number
+  readonly human_wait_ms_total: number
+  readonly delivery_cost_usd: number
+  readonly cost_usd_per_100_tasks: number | null
+  readonly attention_savings_methodology: string | null
+}
+
 export interface AutonomyProvenanceAndCoverage {
   readonly actual_observed_span_days: number
   readonly observed_start: string | null
@@ -330,6 +349,7 @@ export interface AutonomyEvaluationReport {
   readonly rescue_incidents: readonly RescueIncidentRecord[]
   readonly improvement_backlog: readonly ImprovementBacklogItem[]
   readonly actionable_human_items: readonly ActionableHumanItem[]
+  readonly attention_metrics?: AutonomyAttentionMetrics
 }
 
 export interface EvaluateAutonomyOptions {
@@ -1173,6 +1193,18 @@ export async function evaluateAutonomyWithQuery(
       rescue_incidents: [],
       improvement_backlog: [],
       actionable_human_items: [],
+      attention_metrics: {
+        qualification_stage: 'production_99_certified',
+        run_status: 'NOT_RUN',
+        human_interventions_total: 0,
+        human_interventions_per_100_tasks: 0,
+        human_action_ms_total: 0,
+        human_action_ms_per_100_tasks: 0,
+        human_wait_ms_total: 0,
+        delivery_cost_usd: 0,
+        cost_usd_per_100_tasks: null,
+        attention_savings_methodology: null,
+      },
     }
   }
 
@@ -2499,6 +2531,42 @@ export async function evaluateAutonomyWithQuery(
     blockers,
   }
 
+  let totalHumanActionMs = 0
+  for (const rawReq of requestRows) {
+    const reqObj = rawReq as Record<string, unknown>
+    const resolvedIso = toIso(reqObj.resolved_at)
+    const createdIso = toIso(reqObj.created_at)
+    const updatedIso = toIso(reqObj.updated_at)
+    if (resolvedIso === null || createdIso === null) continue
+    const resMs = Date.parse(resolvedIso)
+    const crMs = Date.parse(createdIso)
+    if (!Number.isFinite(resMs) || !Number.isFinite(crMs) || resMs < crMs) continue
+    if (Number.isFinite(endMs) && resMs > endMs) continue
+    const resolutionObj = objectRecord(reqObj.resolution)
+    const explicitAction = asNum(resolutionObj?.explicit_action_ms)
+    if (explicitAction !== null && explicitAction >= 0) {
+      totalHumanActionMs += Math.trunc(explicitAction)
+    } else if (updatedIso !== null) {
+      const upMs = Date.parse(updatedIso)
+      if (Number.isFinite(upMs) && upMs > crMs && upMs < resMs) {
+        totalHumanActionMs += resMs - upMs
+      }
+    }
+  }
+  const authTotalForRate = effectiveAuthorizedMetrics.total_tasks
+  const humanActionPer100 =
+    authTotalForRate > 0 ? Number(((totalHumanActionMs / authTotalForRate) * 100).toFixed(2)) : 0
+  const costPer100 =
+    effectiveAuthorizedMetrics.total_tasks > 0
+      ? Number(
+          (
+            (effectiveAuthorizedMetrics.cost_and_quality.known_cost_usd /
+              effectiveAuthorizedMetrics.total_tasks) *
+            100
+          ).toFixed(4),
+        )
+      : null
+
   return {
     protocol_version: AUTONOMY_EVALUATION_PROTOCOL_VERSION,
     generated_at: nowStr,
@@ -2553,6 +2621,19 @@ export async function evaluateAutonomyWithQuery(
     rescue_incidents: rescueIncidentsAll,
     improvement_backlog: improvementBacklog,
     actionable_human_items: actionableItems,
+    attention_metrics: {
+      qualification_stage: 'production_99_certified',
+      run_status: verdict,
+      human_interventions_total: effectiveAuthorizedMetrics.human_interventions_total,
+      human_interventions_per_100_tasks:
+        effectiveAuthorizedMetrics.human_interventions_per_100_tasks,
+      human_action_ms_total: totalHumanActionMs,
+      human_action_ms_per_100_tasks: humanActionPer100,
+      human_wait_ms_total: effectiveAuthorizedMetrics.human_wait_duration_ms.total_ms,
+      delivery_cost_usd: effectiveAuthorizedMetrics.cost_and_quality.known_cost_usd,
+      cost_usd_per_100_tasks: costPer100,
+      attention_savings_methodology: null,
+    },
   }
 }
 

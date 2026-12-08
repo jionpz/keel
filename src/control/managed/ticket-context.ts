@@ -35,6 +35,7 @@ import {
   type ElevatedReviewMode,
   type RepoElevatedReviewPolicy,
 } from '../../shared/redline-policy.js'
+import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 import {
   bindProjectVerification,
   projectRuleSections,
@@ -42,7 +43,6 @@ import {
 } from '../project-verification.js'
 import {
   computeIntakeAutonomyCohortInTx,
-  DEFAULT_RUNTIME_VERSION,
   type IntakeAutonomyCohortSnapshot,
 } from './autonomy-evaluation.js'
 import {
@@ -394,14 +394,22 @@ export async function createManagedTicketTaskFromPackage(
                 passes: repoPolicyRow.elevated_review_passes,
               }
         })())
+      const runtimeIdentity = readRuntimeIdentity()
       const freshCohort = await computeIntakeAutonomyCohortInTx(c, {
         repoId,
         taskKind: 'managed_ticket',
         completionTarget: worksheetPackage.completion_target,
         packageDigest: digest,
+        runtimeVersion: runtimeIdentity.version,
+        ...(runtimeIdentity.runtimeDigest === null
+          ? {}
+          : { runtimeDigest: runtimeIdentity.runtimeDigest }),
         now: new Date().toISOString(),
       })
       const inheritedVersion = options.inheritedCohort?.runtime_version
+      const inheritedDigest = options.inheritedCohort?.runtime_digest
+      const currentVersion = runtimeIdentity.version
+      const currentDigest = runtimeIdentity.runtimeDigest
       const intakeAutonomyCohort: IntakeAutonomyCohortSnapshot =
         options.inheritedCohort !== undefined
           ? {
@@ -414,17 +422,18 @@ export async function createManagedTicketTaskFromPackage(
               active_policy_version: options.inheritedCohort.active_policy_version,
               ineligibility_reasons: options.inheritedCohort.ineligibility_reasons,
               ...(inheritedVersion === undefined ? {} : { runtime_version: inheritedVersion }),
-              ...(options.inheritedCohort.runtime_digest === undefined
-                ? {}
-                : { runtime_digest: options.inheritedCohort.runtime_digest }),
+              ...(inheritedDigest === undefined ? {} : { runtime_digest: inheritedDigest }),
               ...(options.inheritedCohort.delivery_slo_ms === undefined
                 ? {}
                 : { delivery_slo_ms: options.inheritedCohort.delivery_slo_ms }),
               ...(options.inheritedCohort.maturity_deadline_at === undefined
                 ? {}
                 : { maturity_deadline_at: options.inheritedCohort.maturity_deadline_at }),
-              ...(inheritedVersion !== undefined && inheritedVersion !== DEFAULT_RUNTIME_VERSION
-                ? { execution_runtime_version: DEFAULT_RUNTIME_VERSION }
+              ...(inheritedVersion !== undefined && inheritedVersion !== currentVersion
+                ? { execution_runtime_version: currentVersion }
+                : {}),
+              ...(currentDigest !== null && inheritedDigest !== currentDigest
+                ? { execution_runtime_digest: currentDigest }
                 : {}),
             }
           : freshCohort

@@ -16,7 +16,11 @@ import {
   type SystemicHealingConfig,
 } from '../control/managed/systemic-healing-policy.js'
 import { loadModelRoutingSettings, type ModelRoutingSettings } from '../execution/model-routing.js'
-import { readRuntimeVersion } from '../shared/runtime-version.js'
+import {
+  type RuntimeManifestStatus,
+  readRuntimeIdentity,
+  readRuntimeVersion,
+} from '../shared/runtime-version.js'
 import { resolveHarness } from './harness-options.js'
 import { createManagedTicketWorker } from './managed-worker.js'
 
@@ -28,6 +32,9 @@ export interface SystemicRuntimeSettings {
 export interface SupervisorRuntimeConfig extends SystemicRuntimeSettings {
   readonly allowedProfiles: readonly string[]
   readonly runtimeVersion: string
+  readonly sourceCommit?: string | null
+  readonly runtimeDigest?: string | null
+  readonly manifestStatus?: RuntimeManifestStatus
   readonly modelRouting: ModelRoutingSettings
   readonly decide?: ManagedTicketDecisionRunner
 }
@@ -108,7 +115,8 @@ export async function resolveSupervisorRuntimeConfig(
 
   const modelRouting = routing.value
   const allowedProfiles = Object.keys(modelRouting.profiles?.profiles ?? {})
-  const runtimeVersion = readRuntimeVersion()
+  const runtimeIdentity = readRuntimeIdentity()
+  const runtimeVersion = runtimeIdentity.version
   const systemic = loadSystemicRuntimeSettings(env)
 
   let decide: ManagedTicketDecisionRunner | undefined
@@ -143,6 +151,9 @@ export async function resolveSupervisorRuntimeConfig(
   return {
     allowedProfiles,
     runtimeVersion,
+    sourceCommit: runtimeIdentity.sourceCommit,
+    runtimeDigest: runtimeIdentity.runtimeDigest,
+    manifestStatus: runtimeIdentity.manifestStatus,
     componentVersions: systemic.componentVersions,
     ...(systemic.systemicHealing === undefined
       ? {}
