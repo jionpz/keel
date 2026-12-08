@@ -35,12 +35,33 @@ export interface AuthOptions {
   readonly now?: () => number
 }
 
+export type ConsoleTokenScope = 'read' | 'admin'
+
+export interface IssuedScopedToken {
+  readonly id: string
+  readonly token: string
+  readonly scope: ConsoleTokenScope
+  readonly expiresAt: number
+}
+
 export type LoginOutcome =
-  | { readonly ok: true; readonly token: string; readonly maxAgeSec: number }
+  | {
+      readonly ok: true
+      readonly token: string
+      readonly csrfToken: string
+      readonly maxAgeSec: number
+    }
   | { readonly ok: false; readonly reason: 'bad-password' }
   | { readonly ok: false; readonly reason: 'rate-limited'; readonly retryAfterSec: number }
 
 interface SessionRecord {
+  readonly expiresAt: number
+  readonly csrfToken: string
+}
+
+interface ScopedTokenRecord {
+  readonly id: string
+  readonly scope: ConsoleTokenScope
   readonly expiresAt: number
 }
 
@@ -118,6 +139,7 @@ export class ConsoleAuth {
   private readonly maxSessions: number
   private readonly now: () => number
   private readonly sessions = new Map<string, SessionRecord>()
+  private readonly scopedTokens = new Map<string, ScopedTokenRecord>()
   private readonly failures = new Map<string, FailureRecord>()
 
   constructor(opts: AuthOptions) {
@@ -148,24 +170,83 @@ export class ConsoleAuth {
     }
     this.failures.delete(ip)
     const token = randomBytes(32).toString('base64url')
+    const csrfToken = randomBytes(24).toString('hex')
     const ttl = remember ? this.rememberTtlMs : this.sessionTtlMs
-    this.storeSession(token, ttl)
-    return { ok: true, token, maxAgeSec: Math.floor(ttl / 1000) }
+    this.storeSession(token, csrfToken, ttl)
+    return { ok: true, token, csrfToken, maxAgeSec: Math.floor(ttl / 1000) }
+  }
+
+  /** 校验会话并返回该会话独立的轮换 CSRF 令牌。 */
+  validateSession(
+    cookieHeader: string | undefined,
+  ): { readonly valid: true; readonly csrfToken: string } | { readonly valid: false } {
+    this.pruneSessions()
+    const token = parseCookies(cookieHeader).get(SESSION_COOKIE)
+    if (token === undefined || token === '') return { valid: false }
+    const key = digestToken(token)
+    const record = this.sessions.get(key)
+    if (record === undefined) return { valid: false }
+    if (record.expiresAt <= this.now()) {
+      this.sessions.delete(key)
+      return { valid: false }
+    }
+    return { valid: true, csrfToken: record.csrfToken }
   }
 
   /** Cookie 里有会话、未过期、且服务端仍记得它。 */
   isValid(cookieHeader: string | undefined): boolean {
-    this.pruneSessions()
-    const token = parseCookies(cookieHeader).get(SESSION_COOKIE)
-    if (token === undefined || token === '') return false
-    const key = digestToken(token)
-    const record = this.sessions.get(key)
-    if (record === undefined) return false
-    if (record.expiresAt <= this.now()) {
-      this.sessions.delete(key)
-      return false
+    return this.validateSession(cookieHeader).valid
+  }
+
+  /** 为非浏览器 CLI/MCP 调用签发短期分权限 Bearer 令牌（严禁通过 URL 查询参数传递）。 */
+  issueScopedToken(scope: ConsoleTokenScope, ttlMs = HOUR_MS): IssuedScopedToken {
+    this.pruneScopedTokens()
+    const token = `keel_${scope}_${randomBytes(24).toString('base64url')}`
+    const id = randomBytes(8).toString('hex')
+    const expiresAt = this.now() + Math.max(1_000, ttlMs)
+    this.scopedTokens.set(digestToken(token), { id, scope, expiresAt })
+    while (this.scopedTokens.size > 64) {
+      let oldestKey: string | undefined
+      let oldestAt = Number.POSITIVE_INFINITY
+      for (const [k, rec] of this.scopedTokens) {
+        if (rec.expiresAt < oldestAt) {
+          oldestAt = rec.expiresAt
+          oldestKey = k
+        }
+      }
+      if (oldestKey === undefined) break
+      this.scopedTokens.delete(oldestKey)
     }
-    return true
+    return { id, token, scope, expiresAt }
+  }
+
+  verifyBearerToken(
+    authHeader: string | undefined,
+    requiredScope: ConsoleTokenScope,
+  ):
+    | { readonly ok: true; readonly scope: ConsoleTokenScope; readonly id: string }
+    | { readonly ok: false } {
+    if (authHeader === undefined) return { ok: false }
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim())
+    const token = match?.[1]?.trim()
+    if (token === undefined || token === '') return { ok: false }
+    this.pruneScopedTokens()
+    const rec = this.scopedTokens.get(digestToken(token))
+    if (rec === undefined) return { ok: false }
+    if (requiredScope === 'admin' && rec.scope !== 'admin') {
+      return { ok: false }
+    }
+    return { ok: true, scope: rec.scope, id: rec.id }
+  }
+
+  revokeScopedToken(tokenId: string): boolean {
+    for (const [k, rec] of this.scopedTokens) {
+      if (rec.id === tokenId) {
+        this.scopedTokens.delete(k)
+        return true
+      }
+    }
+    return false
   }
 
   /** 幂等：没有会话、Cookie 损坏都不抛错。 */
@@ -202,9 +283,9 @@ export class ConsoleAuth {
     return timingSafeEqual(candidate, this.passwordHash)
   }
 
-  private storeSession(token: string, ttlMs: number): void {
+  private storeSession(token: string, csrfToken: string, ttlMs: number): void {
     this.pruneSessions()
-    this.sessions.set(digestToken(token), { expiresAt: this.now() + ttlMs })
+    this.sessions.set(digestToken(token), { expiresAt: this.now() + ttlMs, csrfToken })
     while (this.sessions.size > this.maxSessions) {
       let oldestKey: string | undefined
       let oldestAt = Number.POSITIVE_INFINITY
@@ -223,6 +304,13 @@ export class ConsoleAuth {
     const now = this.now()
     for (const [key, record] of this.sessions) {
       if (record.expiresAt <= now) this.sessions.delete(key)
+    }
+  }
+
+  private pruneScopedTokens(): void {
+    const now = this.now()
+    for (const [key, record] of this.scopedTokens) {
+      if (record.expiresAt <= now) this.scopedTokens.delete(key)
     }
   }
 

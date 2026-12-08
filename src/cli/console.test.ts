@@ -13,6 +13,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { createRawLogStore } from '../shared/raw-log-store.js'
 import { listenTestServer } from '../test-support/http-server.js'
 import {
   type ConsoleActions,
@@ -21,8 +22,9 @@ import {
   createConsoleHandler,
   type QueryFn,
   type Row,
+  startConsole,
 } from './console.js'
-import { type AuthOptions, SESSION_COOKIE } from './console-auth.js'
+import { type AuthOptions, ConsoleAuth, SESSION_COOKIE } from './console-auth.js'
 import { CONSOLE_TOKEN_PLACEHOLDER } from './console-page.js'
 import type { DoctorDeps, DoctorReport } from './doctor.js'
 import { resolveGitHubPrGateways } from './pr-gateways.js'
@@ -33,9 +35,14 @@ const TOKEN = 'test-token-0123456789abcdef'
 const PASSWORD = 'test-password-0123456789'
 
 type ServerDeps = Omit<ConsoleDeps, 'auth'> & { readonly auth?: AuthOptions }
-type ApiFetch = (path: string, init?: RequestInit) => Promise<Response>
+type ApiFetch = ((path: string, init?: RequestInit) => Promise<Response>) & {
+  readonly csrfToken?: string
+}
 
-async function loginCookie(fetch: typeof globalThis.fetch, base: string): Promise<string> {
+async function loginSession(
+  fetch: typeof globalThis.fetch,
+  base: string,
+): Promise<{ readonly cookie: string; readonly csrfToken: string }> {
   const res = await loginRequest(fetch, base, PASSWORD)
   if (res.status !== 200) throw new Error(`测试登录失败：HTTP ${res.status}`)
   const setCookie = res.headers.get('set-cookie') ?? ''
@@ -43,7 +50,11 @@ async function loginCookie(fetch: typeof globalThis.fetch, base: string): Promis
   if (!pair.startsWith(`${SESSION_COOKIE}=`)) {
     throw new Error(`登录没有返回会话 Cookie：${setCookie}`)
   }
-  return pair
+  const body = (await res.json()) as { csrf_token?: string }
+  if (typeof body.csrf_token !== 'string' || body.csrf_token === '') {
+    throw new Error('登录未返回会话级 csrf_token')
+  }
+  return { cookie: pair, csrfToken: body.csrf_token }
 }
 
 function loginRequest(
@@ -69,6 +80,11 @@ async function withServer(
     query: input.query,
     token: input.token ?? TOKEN,
     auth: input.auth ?? { password: PASSWORD },
+    ...(input.authInstance !== undefined ? { authInstance: input.authInstance } : {}),
+    ...(input.rawLogStore !== undefined ? { rawLogStore: input.rawLogStore } : {}),
+    ...(input.autonomyCacheTtlMs !== undefined
+      ? { autonomyCacheTtlMs: input.autonomyCacheTtlMs }
+      : {}),
     ...(input.act !== undefined ? { act: input.act } : {}),
     ...(input.boundHost !== undefined ? { boundHost: input.boundHost } : {}),
     ...(input.secureCookie !== undefined ? { secureCookie: input.secureCookie } : {}),
@@ -81,15 +97,19 @@ async function withServer(
   })
   const { baseUrl: base, fetch, close } = await listenTestServer(server)
   try {
-    const cookie = opts.anonymous === true ? undefined : await loginCookie(fetch, base)
-    const api: ApiFetch = (path, init = {}) =>
+    const logged = opts.anonymous === true ? undefined : await loginSession(fetch, base)
+    const rawApi = (path: string, init: RequestInit = {}) =>
       fetch(`${base}${path}`, {
         ...init,
         headers: {
-          ...(cookie === undefined ? {} : { cookie }),
+          ...(logged === undefined ? {} : { cookie: logged.cookie }),
           ...(init.headers as Record<string, string> | undefined),
         },
       })
+    const api: ApiFetch = Object.assign(
+      rawApi,
+      logged === undefined ? {} : { csrfToken: logged.csrfToken },
+    )
     await fn(base, api, fetch)
   } finally {
     await close()
@@ -130,7 +150,11 @@ function ticketAction(
 ): Promise<Response> {
   return api(`/api/tickets/${TASK_ID}/${verb}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-keel-console': TOKEN, ...headers },
+    headers: {
+      'content-type': 'application/json',
+      'x-keel-console': api.csrfToken ?? TOKEN,
+      ...headers,
+    },
     body: typeof body === 'string' ? body : JSON.stringify(body),
   })
 }
@@ -337,7 +361,7 @@ describe('keel console 鉴权与 SPA 静态托管', () => {
       expect((await api('/api/workflows')).status).toBe(200)
       const out = await api('/api/logout', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-keel-console': TOKEN },
+        headers: { 'content-type': 'application/json', 'x-keel-console': api.csrfToken ?? TOKEN },
         body: '{}',
       })
       expect(out.status).toBe(200)
@@ -362,7 +386,7 @@ describe('keel console 鉴权与 SPA 静态托管', () => {
         expect(page.headers.get('x-frame-options')).toBe('DENY')
         expect(page.headers.get('content-security-policy')).toContain("script-src 'self'")
         const html = await page.text()
-        expect(html).toContain(`content="${TOKEN}"`)
+        expect(html).toContain(`content="${api.csrfToken ?? ''}"`)
         expect(html).not.toContain(CONSOLE_TOKEN_PLACEHOLDER)
 
         const asset = await api('/assets/app.js')
@@ -844,7 +868,11 @@ describe('keel console 读写 API', () => {
       const post = (path: string, body: unknown = {}, headers: Record<string, string> = {}) =>
         api(path, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-keel-console': TOKEN, ...headers },
+          headers: {
+            'content-type': 'application/json',
+            'x-keel-console': api.csrfToken ?? TOKEN,
+            ...headers,
+          },
           body: JSON.stringify(body),
         })
 
@@ -936,7 +964,7 @@ describe('keel console 读写 API', () => {
               method: 'POST',
               headers: {
                 'content-type': 'application/json-patch+json',
-                'x-keel-console': TOKEN,
+                'x-keel-console': api.csrfToken ?? TOKEN,
               },
               body: '{}',
             })
@@ -971,7 +999,7 @@ describe('keel console 读写 API', () => {
       const post = (body: unknown) =>
         api(`/api/tickets/${TASK_ID}/reobserve-checks`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-keel-console': TOKEN },
+          headers: { 'content-type': 'application/json', 'x-keel-console': api.csrfToken ?? TOKEN },
           body: JSON.stringify(body),
         })
       expect((await post({ target_id: 'bad-id' })).status).toBe(400)
@@ -1084,6 +1112,208 @@ describe('keel console 读写 API', () => {
       })
     } finally {
       rmSync(emptyHome, { recursive: true, force: true })
+    }
+  })
+
+  it('拦截 GET DNS rebinding、跨源 GET、URL 查询参数令牌与会话外/跨会话 CSRF', async () => {
+    const { act } = fakeActions()
+    await withServer({ query: fakeQuery({}), act, token: TOKEN }, async (base, api, fetch) => {
+      // GET DNS rebinding（/login, /api/meta, /healthz）均返回 403
+      expect((await fetch(`${base}/login`, { headers: { host: 'evil.example.com' } })).status).toBe(
+        403,
+      )
+      expect((await api('/api/meta', { headers: { host: 'evil.example.com' } })).status).toBe(403)
+      expect(
+        (await fetch(`${base}/healthz`, { headers: { host: 'evil.example.com' } })).status,
+      ).toBe(403)
+
+      // 跨源 GET 拒绝
+      expect(
+        (await api('/api/meta', { headers: { origin: 'https://evil.example.com' } })).status,
+      ).toBe(403)
+
+      // URL query token 拒绝
+      expect((await api('/api/meta?token=abc')).status).toBe(400)
+      expect((await api('/api/meta?access_token=abc')).status).toBe(400)
+
+      // 会话已轮换 CSRF：拿登录前静态 TOKEN 发起写请求必须被 403 拒绝
+      const preLoginCsrfRes = await api(`/api/tickets/${TASK_ID}/control`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-keel-console': TOKEN },
+        body: JSON.stringify({ action: 'pause' }),
+      })
+      expect(preLoginCsrfRes.status).toBe(403)
+
+      // 第二个独立会话的 csrfToken 与当前会话不得互用
+      const otherSession = await loginSession(fetch, base)
+      const crossSessionRes = await api(`/api/tickets/${TASK_ID}/control`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-keel-console': otherSession.csrfToken,
+        },
+        body: JSON.stringify({ action: 'pause' }),
+      })
+      expect(crossSessionRes.status).toBe(403)
+    })
+  })
+
+  it('分权限 Bearer 令牌支持 CLI/MCP 无 Origin 访问与 /api/v1/* 统一路由，且非回环裸露 fail-closed', async () => {
+    const authInstance = new ConsoleAuth({ password: PASSWORD })
+    const readTok = authInstance.issueScopedToken('read', 60_000)
+    const adminTok = authInstance.issueScopedToken('admin', 60_000)
+    const { act, calls } = fakeActions()
+
+    await withServer(
+      { query: fakeQuery({}), authInstance, act },
+      async (base, _api, fetch) => {
+        // read bearer 可访问 /api/v1/meta 与 /api/meta，不可发起写操作
+        const v1Read = await fetch(`${base}/api/v1/meta`, {
+          headers: { authorization: `Bearer ${readTok.token}` },
+        })
+        expect(v1Read.status).toBe(200)
+
+        const writeDeniedForRead = await fetch(`${base}/api/v1/tickets/${TASK_ID}/control`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${readTok.token}`,
+          },
+          body: JSON.stringify({ action: 'pause' }),
+        })
+        expect(writeDeniedForRead.status).toBe(403)
+
+        // 带跨源 Origin 的 Bearer 写请求被拒
+        const crossOriginBearer = await fetch(`${base}/api/v1/tickets/${TASK_ID}/control`, {
+          method: 'POST',
+          headers: {
+            origin: 'https://evil.example.com',
+            'content-type': 'application/json',
+            authorization: `Bearer ${adminTok.token}`,
+          },
+          body: JSON.stringify({ action: 'pause' }),
+        })
+        expect(crossOriginBearer.status).toBe(403)
+
+        // 合法 CLI/MCP 无 Origin admin Bearer 写请求成功
+        const adminOk = await fetch(`${base}/api/v1/tickets/${TASK_ID}/control`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${adminTok.token}`,
+          },
+          body: JSON.stringify({ action: 'pause', reason: 'cli-mcp' }),
+        })
+        expect(adminOk.status).toBe(200)
+        expect(calls).toEqual([`ticketControl ${TASK_ID} pause cli-mcp`])
+      },
+      { anonymous: true },
+    )
+
+    // 非回环绑定缺少显式密码或未启用 TLS/allowRemote 时必须 fail-closed 拒绝启动
+    await expect(startConsole({ host: '0.0.0.0', query: async () => [] })).rejects.toThrow(
+      /KEEL_CONSOLE_PASSWORD/,
+    )
+    await expect(
+      startConsole({ host: '0.0.0.0', auth: { password: PASSWORD }, query: async () => [] }),
+    ).rejects.toThrow(/KEEL_CONSOLE_ALLOW_REMOTE|KEEL_CONSOLE_SECURE_COOKIE/)
+  })
+
+  it('双轨 SSE：/api/v1/events/stream 支持 Last-Event-ID 游标续传，/api/v1/logs/stream 支持分段偏移与终态关闭', async () => {
+    const rawDir = mkdtempSync(join(tmpdir(), 'keel-console-rawlog-'))
+    try {
+      const rawLogStore = createRawLogStore({ rootDir: rawDir, maxSegmentBytes: 64 })
+      rawLogStore.append(
+        'run-e1',
+        'stdout',
+        'header postgresql://user:topsecret@db.internal:5432/keel\n你好🚀\n',
+      )
+      rawLogStore.seal('run-e1')
+
+      const t1 = '2026-12-08T10:00:00.000Z'
+      const t2 = '2026-12-08T10:00:01.000Z'
+      const mockEvents = [
+        {
+          seq: 10,
+          task_id: TASK_ID,
+          type: 'ManagedTicketStageStarted',
+          payload: {},
+          occurred_at: t1,
+        },
+        {
+          seq: 11,
+          task_id: TASK_ID,
+          type: 'ManagedTicketStageCompleted',
+          payload: {},
+          occurred_at: t2,
+        },
+      ]
+
+      await withServer(
+        {
+          query: async (sql: string) => {
+            if (sql.includes('FROM public.managed_ticket_event')) return mockEvents
+            return []
+          },
+          rawLogStore,
+        },
+        async (_base, api) => {
+          // 传入 Last-Event-ID 跳过 seq 10，仅补发 seq 11
+          const cursorId = `${Date.parse(t1)}:10`
+          const sseRes = await api(`/api/v1/events/stream?once=1&task_id=${TASK_ID}`, {
+            headers: { 'last-event-id': cursorId },
+          })
+          expect(sseRes.status).toBe(200)
+          expect(sseRes.headers.get('content-type')).toContain('text/event-stream')
+          const sseBody = await sseRes.text()
+          expect(sseBody).toContain('event: snapshot')
+          expect(sseBody).toContain('event: ticket_event')
+          expect(sseBody).not.toContain(`"seq":10`)
+          expect(sseBody).toContain(`"seq":11`)
+
+          // JSON 方式按分段+偏移续读原始日志，脱敏并看到 EOF+closed
+          let seg = 0
+          let off = 0
+          let collectedText = ''
+          let sawClosed = false
+          for (let guard = 0; guard < 10; guard += 1) {
+            const logJson = await api(
+              `/api/v1/logs/stream?run_id=run-e1&stream=stdout&segment=${seg}&offset=${off}`,
+            )
+            expect(logJson.status).toBe(200)
+            const parsedLog = (await logJson.json()) as {
+              ok: boolean
+              text: string
+              closed: boolean
+              eof: boolean
+              next_segment?: number
+              next_offset: number
+            }
+            expect(parsedLog.ok).toBe(true)
+            collectedText += parsedLog.text
+            if (parsedLog.eof) {
+              sawClosed = parsedLog.closed
+              break
+            }
+            seg = parsedLog.next_segment ?? seg
+            off = parsedLog.next_segment !== undefined ? 0 : parsedLog.next_offset
+          }
+          expect(sawClosed).toBe(true)
+          expect(collectedText).toContain('你好🚀')
+          expect(collectedText).not.toContain('topsecret')
+
+          // SSE 方式读取原始日志可收到 log 与 close 事件
+          const logSse = await api(
+            '/api/v1/logs/stream?run_id=run-e1&stream=stdout&format=sse&once=1',
+          )
+          expect(logSse.status).toBe(200)
+          const logSseText = await logSse.text()
+          expect(logSseText).toContain('event: log')
+          expect(logSseText).toContain('event: close')
+        },
+      )
+    } finally {
+      rmSync(rawDir, { recursive: true, force: true })
     }
   })
 })

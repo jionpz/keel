@@ -66,6 +66,11 @@ import { GitCliPushGateway } from '../fact/git-push.js'
 import { resolveGitHubToken } from '../fact/github-auth.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
+import {
+  createRawLogStore,
+  type RawLogStore,
+  type RawLogStreamName,
+} from '../shared/raw-log-store.js'
 import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
 import { readRuntimeIdentity, readRuntimeVersion } from '../shared/runtime-version.js'
@@ -376,7 +381,7 @@ const WORKFLOWS_WATERMARK_SQL = `
     '|',
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_workflow),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_ticket_task),
-    (SELECT COALESCE(max(seq)::text, '0') FROM public.managed_ticket_event),
+    (SELECT count(*)::text || ':' || COALESCE(max(seq)::text, '0') || ':' || COALESCE(max(occurred_at)::text, '') FROM public.managed_ticket_event),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_decision_request),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_check_target),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_action_outbox),
@@ -446,6 +451,12 @@ export interface ConsoleDeps {
    * 其余选项（会话时长、限流窗口、时钟）见 `console-auth.ts`。
    */
   readonly auth: AuthOptions
+  /** 测试或单 daemon 嵌入时直接注入既有 ConsoleAuth 实例。 */
+  readonly authInstance?: ConsoleAuth
+  /** 独立分段原始日志存储（用于 `GET /api/logs/stream`）。 */
+  readonly rawLogStore?: RawLogStore
+  /** `/api/stats` 中 `evaluateAutonomyWithQuery` 的内存缓存窗口（毫秒，默认 15000；0 关闭）。 */
+  readonly autonomyCacheTtlMs?: number
   /** 实际监听地址。决定写端点是否强制 Host 回环；默认 127.0.0.1。 */
   readonly boundHost?: string
   /** 经 HTTPS 反代时给会话 Cookie 加 Secure。 */
@@ -994,22 +1005,9 @@ function sameOrigin(origin: string, host: string | undefined): boolean {
   }
 }
 
-/**
- * 写端点的 CSRF 校验。会话之外仍要全部通过：
- *
- *  1. 绑定回环时，`Host` 必须是回环地址 —— 挡 DNS rebinding（攻击者域名解析到
- *     127.0.0.1 时，浏览器发出的 Host 仍是攻击者域名）；
- *  2. `Origin`（浏览器一定带）必须与 `Host` 同源 —— 绑非回环时同样成立；
- *  3. `Content-Type: application/json` —— 跨源简单请求发不出这个值，
- *     必须走 preflight，而我们对 OPTIONS 一律不回 CORS 头；
- *  4. `X-Keel-Console` 等于本次进程随机令牌 —— 自定义头同样要求 preflight。
- *
- * 登录后会话 Cookie 已是 SameSite=Strict；这四道是纵深防御，不是替代品。
- * 新增写端点时不要放宽其中任何一条。
- */
-function writeRejection(
+/** 校验 Host（绑回环时禁止 DNS rebinding）与 Origin（存在时必须同源），拦截跨源/DNS rebinding。 */
+function requestHostOriginRejection(
   req: IncomingMessage,
-  token: string,
   boundHost: string,
 ): { status: number; error: string } | undefined {
   const host = headerValue(req, 'host')
@@ -1020,12 +1018,42 @@ function writeRejection(
   if (origin !== undefined && origin !== '' && !sameOrigin(origin, host)) {
     return { status: 403, error: 'Origin 与 Host 不同源' }
   }
+  return undefined
+}
+
+function hasQueryTokenParam(url: URL): boolean {
+  return (
+    url.searchParams.has('token') ||
+    url.searchParams.has('access_token') ||
+    url.searchParams.has('api_key')
+  )
+}
+
+/**
+ * 写端点的 CSRF 校验。会话之外仍要全部通过：
+ *
+ *  1. 绑定回环时，`Host` 必须是回环地址 —— 挡 DNS rebinding；
+ *  2. `Origin`（浏览器一定带）必须与 `Host` 同源 —— 绑非回环时同样成立；
+ *  3. `Content-Type: application/json` —— 跨源简单请求发不出这个值；
+ *  4. 浏览器会话要求 `X-Keel-Console` 等于会话级轮换 CSRF 令牌；无 Origin 的 CLI/MCP admin Bearer 已通过鉴权则放行。
+ */
+function writeRejection(
+  req: IncomingMessage,
+  token: string,
+  boundHost: string,
+  allowAdminBearerWithoutOrigin = false,
+): { status: number; error: string } | undefined {
+  const hostOriginErr = requestHostOriginRejection(req, boundHost)
+  if (hostOriginErr !== undefined) return hostOriginErr
   const ctype = headerValue(req, 'content-type') ?? ''
   const mediaType = ctype.split(';', 1)[0]?.trim().toLowerCase() ?? ''
   if (mediaType !== 'application/json') {
     return { status: 415, error: '写请求必须是 application/json' }
   }
-  if (headerValue(req, 'x-keel-console') !== token) {
+  if (allowAdminBearerWithoutOrigin && headerValue(req, 'origin') === undefined) {
+    return undefined
+  }
+  if (token === '' || headerValue(req, 'x-keel-console') !== token) {
     return { status: 403, error: '缺少或错误的本机令牌' }
   }
   return undefined
@@ -1111,21 +1139,51 @@ export function createConsoleDoctorProbe(
 export function createConsoleHandler(
   deps: ConsoleDeps,
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
-  const token = deps.token ?? randomBytes(16).toString('hex')
+  const loginToken = deps.token ?? randomBytes(16).toString('hex')
   const webDir = resolveConsoleWebDir(deps.webDir)
   const act = deps.act ?? defaultActions
-  const auth = new ConsoleAuth(deps.auth)
+  const auth = deps.authInstance ?? new ConsoleAuth(deps.auth)
   const boundHost = deps.boundHost ?? DEFAULT_HOST
   const secureCookie = deps.secureCookie ?? false
   const probeDoctor = deps.doctor ?? createConsoleDoctorProbe()
+  const rawLogStore =
+    deps.rawLogStore ??
+    (process.env.KEEL_RAW_LOG_DIR !== undefined && process.env.KEEL_RAW_LOG_DIR.trim() !== ''
+      ? createRawLogStore({ rootDir: process.env.KEEL_RAW_LOG_DIR })
+      : undefined)
+  const autonomyCacheTtlMs = deps.autonomyCacheTtlMs ?? 15_000
+  let statsAutonomyCache: {
+    readonly at: number
+    readonly report: Awaited<ReturnType<typeof evaluateAutonomyWithQuery>> | null
+  } | null = null
 
   return async (req, res) => {
     const method = req.method ?? 'GET'
     const url = new URL(req.url ?? '/', URL_BASE)
-    const path = url.pathname
+    const rawPath = url.pathname
+    // 收敛版本化 API：/api/v1/* 与 /api/* 共享唯一实现与语义
+    const path = rawPath.startsWith('/api/v1/')
+      ? `/api/${rawPath.slice('/api/v1/'.length)}`
+      : rawPath
+
+    if (hasQueryTokenParam(url)) {
+      sendJson(res, 400, { ok: false, error: '禁止通过 URL 查询参数传递访问令牌' })
+      return
+    }
+
+    const hostOriginRejected = requestHostOriginRejection(req, boundHost)
+    if (hostOriginRejected !== undefined) {
+      sendJson(res, hostOriginRejected.status, { ok: false, error: hostOriginRejected.error })
+      return
+    }
 
     const cookie = headerValue(req, 'cookie')
-    const authenticated = auth.isValid(cookie)
+    const session = auth.validateSession(cookie)
+    const origin = headerValue(req, 'origin')
+    const bearerHeader = headerValue(req, 'authorization')
+    const readBearerOk = origin === undefined && auth.verifyBearerToken(bearerHeader, 'read').ok
+    const adminBearerOk = origin === undefined && auth.verifyBearerToken(bearerHeader, 'admin').ok
+    const authenticated = session.valid || readBearerOk
 
     // ── 公开路径 ────────────────────────────────────────────────────────
     // 登录页（由 SPA /login 路由承载）、SPA 静态资源、登录提交、退出、探活。其余一切先过会话闸门。
@@ -1138,7 +1196,7 @@ export function createConsoleHandler(
         redirect(res, '/')
         return
       }
-      sendText(res, 200, renderConsoleIndexHtml(webDir, token), 'text/html; charset=utf-8')
+      sendText(res, 200, renderConsoleIndexHtml(webDir, loginToken), 'text/html; charset=utf-8')
       return
     }
 
@@ -1162,13 +1220,21 @@ export function createConsoleHandler(
     }
 
     if (path === '/api/login') {
-      await handleLogin(auth, token, boundHost, secureCookie, req, res, method)
+      await handleLogin(auth, loginToken, boundHost, secureCookie, req, res, method)
       return
     }
 
     // 退出是幂等的：即使会话已过期，也要把浏览器里的旧 Cookie 清掉。
     if (path === '/api/logout') {
-      await handleLogout(auth, token, boundHost, secureCookie, req, res, method)
+      await handleLogout(
+        auth,
+        session.valid ? session.csrfToken : loginToken,
+        boundHost,
+        secureCookie,
+        req,
+        res,
+        method,
+      )
       return
     }
 
@@ -1204,10 +1270,15 @@ export function createConsoleHandler(
         path,
       )
     if (ticketAction !== null) {
+      if (!session.valid && !adminBearerOk) {
+        sendJson(res, 403, { ok: false, error: '当前令牌缺少 admin 写权限' })
+        return
+      }
       await handleTicketAction(
         act,
-        token,
+        session.valid ? session.csrfToken : '',
         boundHost,
+        adminBearerOk,
         req,
         res,
         method,
@@ -1219,10 +1290,15 @@ export function createConsoleHandler(
 
     const workflowRetryMatch = /^\/api\/workflows\/([^/]+)\/retry$/.exec(path)
     if (workflowRetryMatch !== null) {
+      if (!session.valid && !adminBearerOk) {
+        sendJson(res, 403, { ok: false, error: '当前令牌缺少 admin 写权限' })
+        return
+      }
       await handleWorkflowRetryAction(
         act,
-        token,
+        session.valid ? session.csrfToken : '',
         boundHost,
+        adminBearerOk,
         req,
         res,
         method,
@@ -1240,7 +1316,12 @@ export function createConsoleHandler(
     }
 
     if (path === '/' || path === '/index.html') {
-      sendText(res, 200, renderConsoleIndexHtml(webDir, token), 'text/html; charset=utf-8')
+      sendText(
+        res,
+        200,
+        renderConsoleIndexHtml(webDir, session.valid ? session.csrfToken : loginToken),
+        'text/html; charset=utf-8',
+      )
       return
     }
 
@@ -1364,6 +1445,7 @@ export function createConsoleHandler(
 
     if (path === '/api/stats') {
       try {
+        const refreshAutonomy = url.searchParams.get('refresh') === '1'
         const [days, totals, funnelRows, healthRows, systemicRows, upgradeRows] = await Promise.all(
           [
             deps.query(STATS_DAYS_SQL, []),
@@ -1374,9 +1456,23 @@ export function createConsoleHandler(
             deps.query(RUNTIME_UPGRADES_SQL, []).catch(() => [] as readonly Row[]),
           ],
         )
-        const autonomyReport = await evaluateAutonomyWithQuery(deps.query, {
-          windowDays: 30,
-        }).catch(() => null)
+        const nowMs = Date.now()
+        let autonomyReport: Awaited<ReturnType<typeof evaluateAutonomyWithQuery>> | null
+        if (
+          !refreshAutonomy &&
+          autonomyCacheTtlMs > 0 &&
+          statsAutonomyCache !== null &&
+          nowMs - statsAutonomyCache.at < autonomyCacheTtlMs
+        ) {
+          autonomyReport = statsAutonomyCache.report
+        } else {
+          autonomyReport = await evaluateAutonomyWithQuery(deps.query, {
+            windowDays: 30,
+          }).catch(() => null)
+          if (autonomyCacheTtlMs > 0) {
+            statsAutonomyCache = { at: nowMs, report: autonomyReport }
+          }
+        }
         const rtIdentity = readRuntimeIdentity()
         sendJson(res, 200, {
           days,
@@ -1476,8 +1572,22 @@ export function createConsoleHandler(
       return
     }
 
+    if (path === '/api/events/stream') {
+      await handleEventStream(deps.query, url, req, res)
+      return
+    }
+
+    if (path === '/api/logs/stream') {
+      await handleLogStream(rawLogStore, url, req, res)
+      return
+    }
+
     if (path === '/api/workflows') {
       try {
+        const limitRaw = Number.parseInt(url.searchParams.get('limit') ?? '', 10)
+        const offsetRaw = Number.parseInt(url.searchParams.get('offset') ?? '', 10)
+        const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(500, limitRaw)) : 200
+        const offset = Number.isFinite(offsetRaw) ? Math.max(0, offsetRaw) : 0
         const since = url.searchParams.get('since')?.trim() || null
         let precomputedWatermark: string | null = null
         if (since !== null) {
@@ -1527,8 +1637,9 @@ export function createConsoleHandler(
                  WHERE n.workflow_id = w.id AND n.graph_version = w.current_graph_version
                ) nodes
              ) n ON true
-             ORDER BY activity_at DESC, w.id`,
-            [],
+             ORDER BY activity_at DESC, w.id
+             LIMIT $1 OFFSET $2`,
+            [limit, offset],
           ),
           // 项目下拉与项目视图以注册表为全集；workflow 只补记录，不再定义项目是否存在。
           deps.query(
@@ -1562,6 +1673,12 @@ export function createConsoleHandler(
           workflows: rows,
           repos,
           work_items: projectWorkItems(rows as unknown as readonly WorkflowRecord[]),
+          pagination: {
+            limit,
+            offset,
+            returned: rows.length,
+            has_more: rows.length === limit,
+          },
         })
       } catch (e) {
         sendJson(res, 503, {
@@ -1743,7 +1860,8 @@ async function handleLogin(
   }
 
   res.setHeader('set-cookie', auth.sessionCookie(outcome.token, outcome.maxAgeSec, secureCookie))
-  sendJson(res, 200, { ok: true })
+  res.setHeader('x-keel-csrf-token', outcome.csrfToken)
+  sendJson(res, 200, { ok: true, csrf_token: outcome.csrfToken })
 }
 
 /** 退出：删服务端会话 + 清 Cookie。重复调用、会话已过期都返回 200。 */
@@ -1780,6 +1898,7 @@ async function handleTicketAction(
   act: ConsoleActions,
   token: string,
   boundHost: string,
+  adminBearerOk: boolean,
   req: IncomingMessage,
   res: ServerResponse,
   method: string,
@@ -1801,7 +1920,7 @@ async function handleTicketAction(
     return
   }
 
-  const rejected = writeRejection(req, token, boundHost)
+  const rejected = writeRejection(req, token, boundHost, adminBearerOk)
   if (rejected !== undefined) {
     sendJson(res, rejected.status, { ok: false, error: rejected.error })
     return
@@ -2009,6 +2128,7 @@ async function handleWorkflowRetryAction(
   act: ConsoleActions,
   token: string,
   boundHost: string,
+  adminBearerOk: boolean,
   req: IncomingMessage,
   res: ServerResponse,
   method: string,
@@ -2029,7 +2149,7 @@ async function handleWorkflowRetryAction(
     return
   }
 
-  const rejected = writeRejection(req, token, boundHost)
+  const rejected = writeRejection(req, token, boundHost, adminBearerOk)
   if (rejected !== undefined) {
     sendJson(res, rejected.status, { ok: false, error: rejected.error })
     return
@@ -2120,8 +2240,13 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
     ),
     query(
       `SELECT seq, task_id, type, payload, occurred_at
-       FROM managed_ticket_event
-       WHERE task_id = $1
+       FROM (
+         SELECT seq, task_id, type, payload, occurred_at
+         FROM managed_ticket_event
+         WHERE task_id = $1
+         ORDER BY seq DESC
+         LIMIT 200
+       ) recent_events
        ORDER BY seq ASC`,
       [id],
     ),
@@ -2181,7 +2306,8 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
        FROM public.managed_check_observation o
        JOIN public.managed_check_target ct ON ct.id = o.target_id
        WHERE ct.task_id = $1
-       ORDER BY o.attempt DESC, o.check_name ASC`,
+       ORDER BY o.attempt DESC, o.check_name ASC
+       LIMIT 200`,
       [id],
     ),
     query(
@@ -2273,12 +2399,253 @@ function secureCookieFromEnv(env: NodeJS.ProcessEnv): boolean {
   return raw === '1' || raw === 'true'
 }
 
+interface EventCursor {
+  readonly occurredMs: number
+  readonly seq: number
+}
+
+function parseEventCursor(raw: string | undefined): EventCursor | null {
+  if (raw === undefined) return null
+  const trimmed = raw.trim()
+  if (trimmed === '') return null
+  const parts = /^(\d+):(\d+)$/.exec(trimmed)
+  if (parts !== null) {
+    const ms = Number.parseInt(parts[1] ?? '', 10)
+    const seq = Number.parseInt(parts[2] ?? '', 10)
+    if (Number.isSafeInteger(ms) && Number.isSafeInteger(seq)) {
+      return { occurredMs: ms, seq }
+    }
+  }
+  const plainSeq = /^\d+$/.exec(trimmed)
+  if (plainSeq !== null) {
+    const seq = Number.parseInt(trimmed, 10)
+    if (Number.isSafeInteger(seq)) return { occurredMs: 0, seq }
+  }
+  return null
+}
+
+function writeSseFrame(
+  res: ServerResponse,
+  opts: { readonly event?: string; readonly id?: string; readonly data: unknown },
+): boolean {
+  if (res.writableEnded || res.destroyed) return false
+  const lines: string[] = []
+  if (opts.id !== undefined) lines.push(`id: ${opts.id}`)
+  if (opts.event !== undefined) lines.push(`event: ${opts.event}`)
+  lines.push(`data: ${JSON.stringify(opts.data)}`)
+  return res.write(`${lines.join('\n')}\n\n`)
+}
+
+/**
+ * 轨 1（离散控制事件 SSE）：按已提交可见顺序 `(occurred_at, seq)` 续传，附带 2 秒回看窗口与 seq 去重，
+ * 避免 BIGSERIAL seq 并发晚提交漏事件；支持 `?once=1` 单批关闭与背压让步。
+ */
+async function handleEventStream(
+  query: QueryFn,
+  url: URL,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const taskId = url.searchParams.get('task_id')?.trim() || undefined
+  if (taskId !== undefined && !UUID_RE.test(taskId)) {
+    sendJson(res, 400, { ok: false, error: 'task_id 必须是合法 UUID' })
+    return
+  }
+  const rawLimit = Number.parseInt(url.searchParams.get('limit') ?? '', 10)
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, rawLimit)) : 50
+  const once = url.searchParams.get('once') === '1'
+  const rawCursor = headerValue(req, 'last-event-id') ?? url.searchParams.get('cursor') ?? undefined
+  let cursor = parseEventCursor(rawCursor) ?? { occurredMs: 0, seq: 0 }
+  const seenSeqs = new Set<number>()
+  if (cursor.seq > 0 && cursor.occurredMs === 0) {
+    seenSeqs.add(cursor.seq)
+  }
+
+  res.writeHead(200, {
+    ...SECURITY_HEADERS,
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  })
+
+  let closed = false
+  req.on('close', () => {
+    closed = true
+  })
+
+  const pump = async (): Promise<void> => {
+    const lookbackIso = new Date(Math.max(0, cursor.occurredMs - 2_000)).toISOString()
+    const sql =
+      taskId !== undefined
+        ? `SELECT seq, task_id, type, payload, occurred_at
+           FROM public.managed_ticket_event
+           WHERE task_id = $1 AND occurred_at >= $2::timestamptz
+           ORDER BY occurred_at ASC, seq ASC
+           LIMIT $3`
+        : `SELECT seq, task_id, type, payload, occurred_at
+           FROM public.managed_ticket_event
+           WHERE occurred_at >= $1::timestamptz
+           ORDER BY occurred_at ASC, seq ASC
+           LIMIT $2`
+    const params = taskId !== undefined ? [taskId, lookbackIso, limit] : [lookbackIso, limit]
+    const rows = await query(sql, params)
+    for (const row of rows) {
+      if (closed) return
+      const seq = Number(row.seq)
+      if (!Number.isSafeInteger(seq)) continue
+      const occurredRaw = row.occurred_at
+      const occurredMs =
+        occurredRaw instanceof Date
+          ? occurredRaw.getTime()
+          : typeof occurredRaw === 'string'
+            ? Date.parse(occurredRaw)
+            : Number.NaN
+      const effMs = Number.isFinite(occurredMs) ? occurredMs : cursor.occurredMs
+      if (effMs === cursor.occurredMs && seq <= cursor.seq) continue
+      if (seenSeqs.has(seq)) continue
+      seenSeqs.add(seq)
+      if (seenSeqs.size > 4096) {
+        const first = seenSeqs.values().next().value
+        if (first !== undefined) seenSeqs.delete(first)
+      }
+      if (effMs > cursor.occurredMs || (effMs === cursor.occurredMs && seq > cursor.seq)) {
+        cursor = { occurredMs: effMs, seq }
+      }
+      const id = `${effMs}:${seq}`
+      const okWrite = writeSseFrame(res, { event: 'ticket_event', id, data: row })
+      if (!okWrite && !closed) {
+        await new Promise<void>((r) => res.once('drain', r))
+      }
+    }
+  }
+
+  try {
+    writeSseFrame(res, {
+      event: 'snapshot',
+      id: `${cursor.occurredMs}:${cursor.seq}`,
+      data: { cursor: `${cursor.occurredMs}:${cursor.seq}`, task_id: taskId ?? null },
+    })
+    await pump()
+    if (once || closed) {
+      if (!res.writableEnded) res.end()
+      return
+    }
+    const timer = setInterval(() => {
+      if (closed) {
+        clearInterval(timer)
+        return
+      }
+      void pump().catch(() => {
+        clearInterval(timer)
+        if (!res.writableEnded) res.end()
+      })
+    }, 1500)
+    timer.unref?.()
+    req.on('close', () => clearInterval(timer))
+  } catch (e) {
+    if (!res.headersSent) {
+      sendJson(res, 503, { ok: false, error: '数据库不可用', detail: message(e) })
+      return
+    }
+    writeSseFrame(res, { event: 'error', data: { error: message(e) } })
+    res.end()
+  }
+}
+
+/**
+ * 轨 2（原始日志字节偏移续读）：按 run_id + stream + segment + byte offset 提供 JSON 或 SSE，
+ * 严守 UTF-8 边界、段轮转、配额淘汰标记、脱敏与终态关闭。
+ */
+async function handleLogStream(
+  rawLogStore: RawLogStore | undefined,
+  url: URL,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  if (rawLogStore === undefined) {
+    sendJson(res, 404, { ok: false, error: '未配置原始日志目录' })
+    return
+  }
+  const runId = url.searchParams.get('run_id')?.trim() ?? ''
+  const streamRaw = url.searchParams.get('stream')?.trim() ?? 'stdout'
+  if (runId === '' || !/^[A-Za-z0-9._-]{1,128}$/.test(runId) || runId === '.' || runId === '..') {
+    sendJson(res, 400, { ok: false, error: 'run_id 非法或缺失' })
+    return
+  }
+  if (streamRaw !== 'stdout' && streamRaw !== 'stderr' && streamRaw !== 'verify') {
+    sendJson(res, 400, { ok: false, error: 'stream 必须是 stdout / stderr / verify' })
+    return
+  }
+  const stream: RawLogStreamName = streamRaw
+  const segRaw = Number.parseInt(url.searchParams.get('segment') ?? '0', 10)
+  const offRaw = Number.parseInt(url.searchParams.get('offset') ?? '0', 10)
+  const maxRaw = Number.parseInt(url.searchParams.get('max_bytes') ?? '16384', 10)
+  const segment = Number.isFinite(segRaw) && segRaw >= 0 ? segRaw : 0
+  const offset = Number.isFinite(offRaw) && offRaw >= 0 ? offRaw : 0
+  const maxBytes = Number.isFinite(maxRaw) ? Math.max(256, Math.min(65536, maxRaw)) : 16384
+
+  const wantsSse =
+    url.searchParams.get('format') === 'sse' ||
+    (headerValue(req, 'accept') ?? '').includes('text/event-stream')
+  if (!wantsSse) {
+    const chunk = rawLogStore.readChunk({ runId, stream, segment, offset, maxBytes })
+    sendJson(res, 200, { ok: true, ...chunk })
+    return
+  }
+
+  res.writeHead(200, {
+    ...SECURITY_HEADERS,
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  })
+  const once = url.searchParams.get('once') === '1'
+  let curSeg = segment
+  let curOff = offset
+  for (let round = 0; round < 256; round += 1) {
+    if (res.writableEnded || res.destroyed) return
+    const chunk = rawLogStore.readChunk({
+      runId,
+      stream,
+      segment: curSeg,
+      offset: curOff,
+      maxBytes,
+    })
+    const okWrite = writeSseFrame(res, {
+      event: 'log',
+      id: `${chunk.segment}:${chunk.next_offset}`,
+      data: chunk,
+    })
+    if (!okWrite) {
+      await new Promise<void>((r) => res.once('drain', r))
+    }
+    if (chunk.next_segment !== undefined) {
+      curSeg = chunk.next_segment
+      curOff = 0
+      continue
+    }
+    if (chunk.eof) {
+      if (chunk.closed) {
+        writeSseFrame(res, { event: 'close', data: { run_id: runId, stream, closed: true } })
+      }
+      break
+    }
+    curSeg = chunk.segment
+    curOff = chunk.next_offset
+    if (once && round >= 255) break
+  }
+  if (!res.writableEnded) res.end()
+}
+
 export interface StartConsoleOptions {
   readonly port?: number
   readonly host?: string
   readonly query?: QueryFn
   readonly auth?: AuthOptions
   readonly secureCookie?: boolean
+  readonly allowRemote?: boolean
   readonly doctor?: (refresh?: boolean) => Promise<DoctorReport>
 }
 
@@ -2286,11 +2653,28 @@ export interface StartConsoleOptions {
 export function startConsole(opts: StartConsoleOptions = {}): Promise<Server> {
   const host = opts.host ?? parseHost(process.env.KEEL_CONSOLE_HOST)
   const resolved = resolveConsoleAuth(process.env)
+  const secureCookie = opts.secureCookie ?? secureCookieFromEnv(process.env)
+  const allowRemote =
+    opts.allowRemote === true || process.env.KEEL_CONSOLE_ALLOW_REMOTE === '1' || secureCookie
+  if (!isLoopbackHost(host)) {
+    if (opts.auth === undefined && resolved.source === 'generated') {
+      return Promise.reject(
+        new Error('非回环地址监听必须显式配置 KEEL_CONSOLE_PASSWORD，禁止使用随机口令暴露到网络'),
+      )
+    }
+    if (!allowRemote) {
+      return Promise.reject(
+        new Error(
+          '非回环地址监听必须显式启用 KEEL_CONSOLE_SECURE_COOKIE=1（反向代理 TLS）或 KEEL_CONSOLE_ALLOW_REMOTE=1',
+        ),
+      )
+    }
+  }
   const deps: ConsoleDeps = {
     query: opts.query ?? controlQuery,
     auth: opts.auth ?? { password: resolved.password },
     boundHost: host,
-    secureCookie: opts.secureCookie ?? secureCookieFromEnv(process.env),
+    secureCookie,
     ...(opts.doctor === undefined ? {} : { doctor: opts.doctor }),
   }
   const handler = createConsoleHandler(deps)

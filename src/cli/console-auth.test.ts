@@ -213,4 +213,30 @@ describe('ConsoleAuth', () => {
   it('空口令在构造时就失败，不留无鉴权路径', () => {
     expect(() => new ConsoleAuth({ password: '' })).toThrow('控制台口令不能为空')
   })
+
+  it('每次登录签发独立轮换 CSRF 令牌，且支持分权限 CLI/MCP Bearer 令牌校验与撤销', () => {
+    const { auth, advance } = authWith()
+    const s1 = auth.login(PASSWORD, '1.1.1.1', false)
+    const s2 = auth.login(PASSWORD, '1.1.1.2', false)
+    if (!s1.ok || !s2.ok) throw new Error('expected ok')
+    expect(s1.csrfToken).not.toBe(s2.csrfToken)
+    expect(auth.validateSession(cookieOf(s1.token))).toEqual({
+      valid: true,
+      csrfToken: s1.csrfToken,
+    })
+
+    const readTok = auth.issueScopedToken('read', 60_000)
+    const adminTok = auth.issueScopedToken('admin', 60_000)
+
+    expect(auth.verifyBearerToken(`Bearer ${readTok.token}`, 'read').ok).toBe(true)
+    expect(auth.verifyBearerToken(`Bearer ${readTok.token}`, 'admin').ok).toBe(false)
+    expect(auth.verifyBearerToken(`Bearer ${adminTok.token}`, 'read').ok).toBe(true)
+    expect(auth.verifyBearerToken(`Bearer ${adminTok.token}`, 'admin').ok).toBe(true)
+
+    expect(auth.revokeScopedToken(readTok.id)).toBe(true)
+    expect(auth.verifyBearerToken(`Bearer ${readTok.token}`, 'read').ok).toBe(false)
+
+    advance(60_001)
+    expect(auth.verifyBearerToken(`Bearer ${adminTok.token}`, 'admin').ok).toBe(false)
+  })
 })
