@@ -652,6 +652,26 @@ export async function spawnControlledScopeFollowupWorkflowInTx(
       JSON.stringify(parentRow.verification_contract ?? null),
     ],
   )
+  const parentBoundRow = (
+    await c.query<{ cohort: unknown }>(
+      `SELECT payload->'intakeAutonomyCohort' AS cohort
+       FROM managed_workflow_event
+       WHERE workflow_id=$1 AND type='ManagedWorkflowBound'
+       ORDER BY seq ASC LIMIT 1`,
+      [parentRow.id],
+    )
+  ).rows[0]
+  const taskHandoff =
+    typeof input.task.handoff === 'object' &&
+    input.task.handoff !== null &&
+    !Array.isArray(input.task.handoff)
+      ? (input.task.handoff as Record<string, unknown>)
+      : null
+  const inheritedCohort =
+    parentBoundRow?.cohort !== null && parentBoundRow?.cohort !== undefined
+      ? parentBoundRow.cohort
+      : (taskHandoff?.intake_autonomy_cohort ?? null)
+
   await workflowEvent(c, childWorkflowId, 'ManagedWorkflowBound', {
     repoId: input.task.repo_id,
     packageDigest: parentRow.package_digest,
@@ -665,6 +685,7 @@ export async function spawnControlledScopeFollowupWorkflowInTx(
     parentWorkflowId: parentRow.id,
     parentTaskId: input.task.id,
     scopeExpansionPaths: requestedPaths,
+    ...(inheritedCohort === null ? {} : { intakeAutonomyCohort: inheritedCohort }),
   })
   await workflowEvent(c, parentRow.id, 'ManagedWorkflowChildScopeProposed', {
     childWorkflowId,

@@ -64,6 +64,7 @@ export const TARGET_UNATTENDED_DELIVERY_RATE = 0.99
 export const MAX_HUMAN_INTERVENTIONS_PER_100 = 1
 export const AUTONOMY_EVALUATION_PROTOCOL_VERSION = 'keel-autonomy-eval-v2'
 export const DEFAULT_RUNTIME_VERSION = readRuntimeVersion()
+export const UNKNOWN_RUNTIME_VERSION = 'unknown'
 export const DEFAULT_DELIVERY_SLO_MS = 24 * 60 * 60 * 1000
 
 export type QueryRunner = (
@@ -83,6 +84,9 @@ export interface IntakeAutonomyCohortSnapshot {
   readonly active_policy_version: number | null
   readonly ineligibility_reasons: readonly string[]
   readonly runtime_version?: string
+  readonly runtime_digest?: string
+  readonly execution_runtime_version?: string
+  readonly execution_runtime_digest?: string
   readonly delivery_slo_ms?: number
   readonly maturity_deadline_at?: string
   readonly observation_protocol_version?: string
@@ -241,7 +245,46 @@ export interface AutonomyProvenanceAndCoverage {
   readonly evidence_audit_status: EvidenceAuditStatus
   readonly unknown_evidence_task_count: number
   readonly statistically_proven_99_ci: boolean
+  readonly point_estimate_met?: boolean
+  readonly mixed_version_task_count?: number
   readonly statistical_note: string
+}
+
+export interface VersionCohortSummary {
+  readonly release_key: string
+  readonly runtime_version: string
+  readonly runtime_digest: string | null
+  readonly observed_span_days: number
+  readonly observed_start: string | null
+  readonly observed_end: string | null
+  readonly production_authorized_matured_tasks: number
+  readonly synthetic_or_replay_task_count: number
+  readonly mixed_version_task_count: number
+  readonly authorized_cohort: CohortEvaluationMetrics
+  readonly all_tasks: CohortEvaluationMetrics
+  readonly parent_delivery: {
+    readonly workflows: ParentDeliveryMetrics
+    readonly external_issues: ParentDeliveryMetrics
+  }
+  readonly single_version_clean_unattended_rate: number
+  readonly point_estimate_met: boolean
+  readonly wilson_95_ci_lower_bound_met: boolean
+  readonly meets_sample_threshold: boolean
+  readonly certified: boolean
+}
+
+export interface SingleVersionCertification {
+  readonly certification_mode: 'target_release' | 'cross_version_trend'
+  readonly target_release: string | null
+  readonly target_runtime_version: string | null
+  readonly target_runtime_digest: string | null
+  readonly certified: boolean
+  readonly point_estimate_met: boolean
+  readonly wilson_95_ci_lower_bound_met: boolean
+  readonly meets_sample_threshold: boolean
+  readonly mixed_version_tasks: number
+  readonly ambiguous_digests: readonly string[]
+  readonly blockers: readonly string[]
 }
 
 export interface AutonomyEvaluationReport {
@@ -263,6 +306,8 @@ export interface AutonomyEvaluationReport {
     readonly max_quality_gate_bypasses: number
   }
   readonly verdict: ProductionReadinessVerdict
+  readonly single_version_certification: SingleVersionCertification
+  readonly version_cohorts: readonly VersionCohortSummary[]
   readonly sample_gap: {
     readonly window_days_remaining: number
     readonly tasks_remaining: number
@@ -293,6 +338,7 @@ export interface EvaluateAutonomyOptions {
   readonly until?: string
   readonly windowDays?: number
   readonly runtimeVersion?: string
+  readonly runtimeDigest?: string
   readonly defaultDeliverySloMs?: number
   readonly now?: () => string
 }
@@ -395,6 +441,7 @@ export function determineIntakeCohort(input: {
   readonly defaultBranch: string
   readonly policiesAtIntake: readonly PolicyEvaluationCandidate[]
   readonly runtimeVersion?: string
+  readonly runtimeDigest?: string
   readonly deliverySloMs?: number
   readonly dataProvenance?: DataProvenance
   readonly packageDigest?: string | null
@@ -438,6 +485,17 @@ export function determineIntakeCohort(input: {
     }
   }
 
+  const resolvedRuntimeVersion =
+    typeof input.runtimeVersion === 'string' && input.runtimeVersion.trim().length > 0
+      ? input.runtimeVersion.trim()
+      : input.source === 'intake_stamp'
+        ? DEFAULT_RUNTIME_VERSION
+        : UNKNOWN_RUNTIME_VERSION
+  const resolvedRuntimeDigest =
+    typeof input.runtimeDigest === 'string' && input.runtimeDigest.trim().length > 0
+      ? input.runtimeDigest.trim()
+      : undefined
+
   return {
     stamped_at: input.stampedAt,
     cohort_source: input.source,
@@ -449,7 +507,8 @@ export function determineIntakeCohort(input: {
     active_policy_id: primary?.policy_id ?? null,
     active_policy_version: primary?.version ?? null,
     ineligibility_reasons: reasons,
-    runtime_version: input.runtimeVersion ?? DEFAULT_RUNTIME_VERSION,
+    runtime_version: resolvedRuntimeVersion,
+    ...(resolvedRuntimeDigest === undefined ? {} : { runtime_digest: resolvedRuntimeDigest }),
     delivery_slo_ms: sloMs,
     maturity_deadline_at: maturityDeadlineAt,
     observation_protocol_version: AUTONOMY_EVALUATION_PROTOCOL_VERSION,
@@ -469,6 +528,7 @@ export async function computeIntakeAutonomyCohortInTx(
     readonly completionTarget: 'branch_ready' | 'pr_ready' | 'merged'
     readonly now: string
     readonly runtimeVersion?: string
+    readonly runtimeDigest?: string
     readonly deliverySloMs?: number
     readonly dataProvenance?: DataProvenance
     readonly packageDigest?: string | null
@@ -528,6 +588,7 @@ export async function computeIntakeAutonomyCohortInTx(
     defaultBranch: repoRow?.default_branch ?? 'main',
     policiesAtIntake: policies,
     ...(input.runtimeVersion === undefined ? {} : { runtimeVersion: input.runtimeVersion }),
+    ...(input.runtimeDigest === undefined ? {} : { runtimeDigest: input.runtimeDigest }),
     ...(input.deliverySloMs === undefined ? {} : { deliverySloMs: input.deliverySloMs }),
     ...(input.dataProvenance === undefined ? {} : { dataProvenance: input.dataProvenance }),
     ...(input.packageDigest === undefined ? {} : { packageDigest: input.packageDigest }),
@@ -696,6 +757,9 @@ interface EvaluatedTaskRecord {
   readonly title: string
   readonly status: string
   readonly runtimeVersion: string
+  readonly runtimeDigest: string | null
+  readonly releaseKey: string
+  readonly mixedVersion: boolean
   readonly provenance: DataProvenance
   readonly provenanceReasons: readonly string[]
   readonly reconstructible: boolean
@@ -1048,6 +1112,30 @@ export async function evaluateAutonomyWithQuery(
         max_quality_gate_bypasses: 0,
       },
       verdict: 'INSUFFICIENT_SAMPLE',
+      single_version_certification: {
+        certification_mode:
+          options.runtimeVersion !== undefined || options.runtimeDigest !== undefined
+            ? 'target_release'
+            : 'target_release',
+        target_release:
+          options.runtimeVersion !== undefined
+            ? options.runtimeDigest !== undefined
+              ? `${options.runtimeVersion}@${options.runtimeDigest}`
+              : options.runtimeVersion
+            : null,
+        target_runtime_version: options.runtimeVersion ?? null,
+        target_runtime_digest: options.runtimeDigest ?? null,
+        certified: false,
+        point_estimate_met: false,
+        wilson_95_ci_lower_bound_met: false,
+        meets_sample_threshold: false,
+        mixed_version_tasks: 0,
+        ambiguous_digests: [],
+        blockers: [
+          `观测样本不足：当前授权内到期任务 0 / ${MIN_PRODUCTION_COHORT_TASKS}（观测窗口 ${durationDays} / ${MIN_PRODUCTION_WINDOW_DAYS} 天）`,
+        ],
+      },
+      version_cohorts: [],
       sample_gap: {
         window_days_remaining: Math.max(
           0,
@@ -1546,10 +1634,65 @@ export async function evaluateAutonomyWithQuery(
             policiesAtIntake: policiesByRepo.get(row.repo_id) ?? [],
           })
 
-    const runtimeVersion = cohort.runtime_version ?? DEFAULT_RUNTIME_VERSION
-    if (options.runtimeVersion !== undefined && runtimeVersion !== options.runtimeVersion) {
-      continue
+    const runtimeVersion =
+      typeof cohort.runtime_version === 'string' && cohort.runtime_version.trim() !== ''
+        ? cohort.runtime_version.trim()
+        : UNKNOWN_RUNTIME_VERSION
+    const runtimeDigest =
+      typeof cohort.runtime_digest === 'string' && cohort.runtime_digest.trim() !== ''
+        ? cohort.runtime_digest.trim()
+        : null
+    const releaseKey =
+      runtimeDigest !== null ? `${runtimeVersion}@${runtimeDigest}` : runtimeVersion
+
+    const observedRuntimeVersions = new Set<string>([runtimeVersion])
+    const observedRuntimeDigests = new Set<string>(runtimeDigest === null ? [] : [runtimeDigest])
+    const execVer =
+      typeof cohort.execution_runtime_version === 'string'
+        ? cohort.execution_runtime_version.trim()
+        : ''
+    if (execVer !== '') observedRuntimeVersions.add(execVer)
+    const execDig =
+      typeof cohort.execution_runtime_digest === 'string'
+        ? cohort.execution_runtime_digest.trim()
+        : ''
+    if (execDig !== '') observedRuntimeDigests.add(execDig)
+    const handoffVersions = reconstructed.handoff?.runtime_versions_observed
+    if (Array.isArray(handoffVersions)) {
+      for (const v of handoffVersions) {
+        if (typeof v === 'string' && v.trim() !== '') observedRuntimeVersions.add(v.trim())
+      }
     }
+    for (const ev of eventsAsOf) {
+      const p = objectRecord(ev.payload)
+      if (p === null) continue
+      const evVer =
+        typeof p.runtimeVersion === 'string'
+          ? p.runtimeVersion.trim()
+          : typeof p.runtime_version === 'string'
+            ? p.runtime_version.trim()
+            : ''
+      if (evVer !== '') observedRuntimeVersions.add(evVer)
+      const evDig =
+        typeof p.runtimeDigest === 'string'
+          ? p.runtimeDigest.trim()
+          : typeof p.runtime_digest === 'string'
+            ? p.runtime_digest.trim()
+            : ''
+      if (evDig !== '') observedRuntimeDigests.add(evDig)
+    }
+    for (const st of stagesAsOf) {
+      const ev = objectRecord(st.evidence)
+      if (ev === null) continue
+      const stVer = typeof ev.runtime_version === 'string' ? ev.runtime_version.trim() : ''
+      if (stVer !== '') observedRuntimeVersions.add(stVer)
+      const stDig = typeof ev.runtime_digest === 'string' ? ev.runtime_digest.trim() : ''
+      if (stDig !== '') observedRuntimeDigests.add(stDig)
+    }
+    const mixedVersion =
+      observedRuntimeVersions.size > 1 ||
+      (runtimeDigest !== null && observedRuntimeDigests.size > 1) ||
+      (runtimeDigest === null && observedRuntimeDigests.size > 0)
 
     const maturity = evaluateTaskMaturity({
       createdAtIso,
@@ -1818,6 +1961,9 @@ export async function evaluateAutonomyWithQuery(
       title: row.ticket_title,
       status: reconstructed.status,
       runtimeVersion,
+      runtimeDigest,
+      releaseKey,
+      mixedVersion,
       provenance: prov.provenance,
       provenanceReasons: prov.reasons,
       reconstructible: reconstructed.reconstructible,
@@ -1937,19 +2083,195 @@ export async function evaluateAutonomyWithQuery(
       suggested_action: entry.suggestion,
     }))
 
-  // 8. 数据来源、运行时版本、历史可重建性与实际观测跨度核算
+  // 8. 数据来源、运行时版本、历史可重建性与实际观测跨度核算（分版本隔离，绝不混池认证）
   const runtimeVersions: Record<string, number> = {}
-  for (const r of authorizedRecords.filter((x) => x.matured)) {
-    runtimeVersions[r.runtimeVersion] = (runtimeVersions[r.runtimeVersion] ?? 0) + 1
+  const recordsByRelease = new Map<string, EvaluatedTaskRecord[]>()
+  for (const r of evaluated) {
+    const list = recordsByRelease.get(r.releaseKey) ?? []
+    list.push(r)
+    recordsByRelease.set(r.releaseKey, list)
+    if (r.cohort.auto_delivery_eligible && r.matured) {
+      runtimeVersions[r.releaseKey] = (runtimeVersions[r.releaseKey] ?? 0) + 1
+    }
   }
-  const singleVersionMeets300 = Object.values(runtimeVersions).some(
-    (count) => count >= MIN_PRODUCTION_COHORT_TASKS,
-  )
+
+  const wfRootId = (wfId: string): string => {
+    let cur = wfId
+    const seen = new Set<string>()
+    while (!seen.has(cur)) {
+      seen.add(cur)
+      const parent = wfParentMap.get(cur)
+      if (parent === undefined || parent === null || !workflowsInfo.some((w) => w.id === parent)) {
+        break
+      }
+      cur = parent
+    }
+    return cur
+  }
+  const releaseKeysByRootWorkflow = new Map<string, Set<string>>()
+  const hasMixedTaskInRootWorkflow = new Set<string>()
+  for (const r of evaluated) {
+    if (r.workflowId === null) continue
+    const rootId = wfRootId(r.workflowId)
+    const set = releaseKeysByRootWorkflow.get(rootId) ?? new Set<string>()
+    set.add(r.releaseKey)
+    releaseKeysByRootWorkflow.set(rootId, set)
+    if (r.mixedVersion) hasMixedTaskInRootWorkflow.add(rootId)
+  }
+
+  const summarizeReleaseCohort = (
+    releaseKey: string,
+    cohortRecords: readonly EvaluatedTaskRecord[],
+  ): VersionCohortSummary => {
+    const authRecs = cohortRecords.filter((x) => x.cohort.auto_delivery_eligible)
+    const authMetrics = aggregateCohort(authRecs)
+    const allRecMetrics = aggregateCohort(cohortRecords)
+    const first = cohortRecords[0]
+    const runtimeVersion = first?.runtimeVersion ?? UNKNOWN_RUNTIME_VERSION
+    const runtimeDigest = first?.runtimeDigest ?? null
+
+    const cohortTimes = cohortRecords
+      .filter((r) => r.createdAtMs > 0)
+      .map((r) => ({ start: r.createdAtMs, end: Math.max(r.createdAtMs, r.observedActivityMs) }))
+    const minMs = cohortTimes.length > 0 ? Math.min(...cohortTimes.map((x) => x.start)) : null
+    const maxMs = cohortTimes.length > 0 ? Math.max(...cohortTimes.map((x) => x.end)) : null
+    const spanDays =
+      minMs !== null && maxMs !== null && maxMs > minMs
+        ? Number(((maxMs - minMs) / 86_400_000).toFixed(2))
+        : 0
+
+    const authMatured = authRecs.filter((r) => r.matured)
+    const prodAuthMatured = authMatured.filter((r) => r.provenance === 'production').length
+    const synthCount = cohortRecords.filter((r) => r.provenance !== 'production').length
+    const mixedCount = authMatured.filter((r) => r.mixedVersion).length
+    const cleanUnattended = authMatured.filter(
+      (r) => !r.mixedVersion && r.category === 'delivered_unattended',
+    ).length
+    const cleanRate =
+      authMatured.length > 0 ? Number((cleanUnattended / authMatured.length).toFixed(6)) : 0
+
+    const cohortWfIds = new Set(
+      cohortRecords.map((r) => r.workflowId).filter((w): w is string => w !== null),
+    )
+    const cohortRootIds = new Set([...cohortWfIds].map(wfRootId))
+    const relWorkflows = workflowsInfo.filter((w) => cohortRootIds.has(wfRootId(w.id)))
+    const relNodes = nodesInfo.filter((n) => cohortRootIds.has(wfRootId(n.workflow_id)))
+    const cohortByTaskId = new Map(cohortRecords.map((r) => [r.taskId, r]))
+    const relTaskMap = new Map(
+      [...taskStatesByTaskId.entries()].map(([id, st]) => {
+        const evalRec = cohortByTaskId.get(id)
+        if (evalRec === undefined) return [id, st]
+        const rootId = st.workflowId !== null ? wfRootId(st.workflowId) : null
+        const subtreeMixed =
+          evalRec.mixedVersion ||
+          (rootId !== null &&
+            (hasMixedTaskInRootWorkflow.has(rootId) ||
+              (releaseKeysByRootWorkflow.get(rootId)?.size ?? 0) > 1))
+        if (!subtreeMixed || st.category !== 'delivered_unattended') return [id, st]
+        return [id, { ...st, category: 'failed' as TaskEvaluationCategory }]
+      }),
+    )
+    const relParent = aggregateParentDelivery({
+      workflows: relWorkflows,
+      nodes: relNodes,
+      taskStatesByTaskId: relTaskMap,
+      defaultDeliverySloMs,
+      endMs,
+    })
+
+    const pointMet = authMatured.length > 0 && cleanRate >= TARGET_UNATTENDED_DELIVERY_RATE
+    const ciLowMet =
+      authMatured.length >= MIN_PRODUCTION_COHORT_TASKS &&
+      authMetrics.unattended_delivery_rate.wilson_95_ci.low >= TARGET_UNATTENDED_DELIVERY_RATE
+    const meetsSampleThreshold =
+      runtimeVersion !== UNKNOWN_RUNTIME_VERSION &&
+      spanDays >= MIN_PRODUCTION_WINDOW_DAYS &&
+      prodAuthMatured >= MIN_PRODUCTION_COHORT_TASKS &&
+      synthCount === 0
+    const certified =
+      meetsSampleThreshold &&
+      durationDays >= MIN_PRODUCTION_WINDOW_DAYS &&
+      pointMet &&
+      authMetrics.human_interventions_per_100_tasks <= MAX_HUMAN_INTERVENTIONS_PER_100 &&
+      (relParent.workflows.matured === 0 ||
+        relParent.workflows.unattended_delivery_rate >= TARGET_UNATTENDED_DELIVERY_RATE) &&
+      allMetrics.permanently_stuck_tasks.count === 0 &&
+      allMetrics.cost_and_quality.unauthorized_high_risk_actions === 0 &&
+      allMetrics.cost_and_quality.quality_gate_bypasses === 0 &&
+      allMetrics.cost_and_quality.unknown_evidence_task_count === 0
+
+    return {
+      release_key: releaseKey,
+      runtime_version: runtimeVersion,
+      runtime_digest: runtimeDigest,
+      observed_span_days: spanDays,
+      observed_start: minMs === null ? null : new Date(minMs).toISOString(),
+      observed_end: maxMs === null ? null : new Date(maxMs).toISOString(),
+      production_authorized_matured_tasks: prodAuthMatured,
+      synthetic_or_replay_task_count: synthCount,
+      mixed_version_task_count: mixedCount,
+      authorized_cohort: authMetrics,
+      all_tasks: allRecMetrics,
+      parent_delivery: relParent,
+      single_version_clean_unattended_rate: cleanRate,
+      point_estimate_met: pointMet,
+      wilson_95_ci_lower_bound_met: ciLowMet,
+      meets_sample_threshold: meetsSampleThreshold,
+      certified,
+    }
+  }
+
+  const versionCohorts: VersionCohortSummary[] = [...recordsByRelease.entries()]
+    .map(([key, recs]) => summarizeReleaseCohort(key, recs))
+    .sort((a, b) => {
+      const bEnd = b.observed_end === null ? 0 : Date.parse(b.observed_end)
+      const aEnd = a.observed_end === null ? 0 : Date.parse(a.observed_end)
+      if (bEnd !== aEnd) return bEnd - aEnd
+      return b.release_key.localeCompare(a.release_key)
+    })
+
+  const requestedVersion = options.runtimeVersion?.trim()
+  const requestedDigest = options.runtimeDigest?.trim()
+  const hasTargetFilter = requestedVersion !== undefined || requestedDigest !== undefined
+  const matchingCohorts = hasTargetFilter
+    ? versionCohorts.filter(
+        (v) =>
+          (requestedVersion === undefined || v.runtime_version === requestedVersion) &&
+          (requestedDigest === undefined || v.runtime_digest === requestedDigest),
+      )
+    : []
+  const ambiguousDigests =
+    requestedVersion !== undefined && requestedDigest === undefined && matchingCohorts.length > 1
+      ? matchingCohorts.map((v) => v.release_key)
+      : []
+
+  const knownCohorts = versionCohorts.filter((v) => v.runtime_version !== UNKNOWN_RUNTIME_VERSION)
+  const targetCohort: VersionCohortSummary | null = hasTargetFilter
+    ? ambiguousDigests.length > 0
+      ? null
+      : (matchingCohorts[0] ?? null)
+    : (knownCohorts[0] ?? versionCohorts[0] ?? null)
+
+  const certificationMode: SingleVersionCertification['certification_mode'] =
+    hasTargetFilter || knownCohorts.length <= 1 ? 'target_release' : 'cross_version_trend'
+
+  const effectiveAuthorizedMetrics = hasTargetFilter
+    ? (targetCohort?.authorized_cohort ?? emptyCohortMetrics())
+    : targetCohort !== null && versionCohorts.length === 1
+      ? targetCohort.authorized_cohort
+      : authorizedMetrics
+
+  const singleVersionMeets300 =
+    targetCohort !== null &&
+    targetCohort.runtime_version !== UNKNOWN_RUNTIME_VERSION &&
+    ambiguousDigests.length === 0 &&
+    targetCohort.production_authorized_matured_tasks >= MIN_PRODUCTION_COHORT_TASKS
   const productionTaskCount = evaluated.filter((r) => r.provenance === 'production').length
   const syntheticOrReplayCount = evaluated.length - productionTaskCount
-  const productionAuthorizedMatured = authorizedRecords.filter(
-    (r) => r.matured && r.provenance === 'production',
-  ).length
+  const productionAuthorizedMatured =
+    targetCohort !== null && ambiguousDigests.length === 0
+      ? targetCohort.production_authorized_matured_tasks
+      : 0
   const overallProvenance: DataProvenance | 'mixed' =
     syntheticOrReplayCount === 0
       ? 'production'
@@ -1971,24 +2293,38 @@ export async function evaluateAutonomyWithQuery(
       ? Number(((maxObsMs - minObsMs) / 86_400_000).toFixed(2))
       : 0
 
+  const targetObservedSpanDays = targetCohort?.observed_span_days ?? 0
+  const targetAuthMetrics = targetCohort?.authorized_cohort ?? emptyCohortMetrics()
+  const targetParentDelivery = targetCohort?.parent_delivery ?? parentDelivery
+  const targetCleanRate = targetCohort?.single_version_clean_unattended_rate ?? 0
+  const targetPointEstimateMet = targetCohort?.point_estimate_met ?? false
+  const targetMixedCount =
+    hasTargetFilter && targetCohort !== null
+      ? targetCohort.mixed_version_task_count
+      : evaluated.filter((r) => r.cohort.auto_delivery_eligible && r.matured && r.mixedVersion)
+          .length
+
   const statisticallyProven99Ci =
-    authorizedMetrics.matured_tasks >= MIN_PRODUCTION_COHORT_TASKS &&
-    authorizedMetrics.unattended_delivery_rate.wilson_95_ci.low >= TARGET_UNATTENDED_DELIVERY_RATE
+    ambiguousDigests.length === 0 &&
+    targetCohort !== null &&
+    targetCohort.runtime_version !== UNKNOWN_RUNTIME_VERSION &&
+    targetAuthMetrics.matured_tasks >= MIN_PRODUCTION_COHORT_TASKS &&
+    targetAuthMetrics.unattended_delivery_rate.wilson_95_ci.low >= TARGET_UNATTENDED_DELIVERY_RATE
 
   const statisticalNote =
-    authorizedMetrics.matured_tasks === 0
-      ? '当前尚无到期授权样本。'
-      : `点估计 ${(authorizedMetrics.unattended_delivery_rate.rate * 100).toFixed(2)}% 与统计学下界不同：95% Wilson CI [${(authorizedMetrics.unattended_delivery_rate.wilson_95_ci.low * 100).toFixed(2)}%, ${(authorizedMetrics.unattended_delivery_rate.wilson_95_ci.high * 100).toFixed(2)}%]${statisticallyProven99Ci ? '（下界已 >= 99%）' : '（95% 置信下界尚未达 99%）'}。`
+    targetAuthMetrics.matured_tasks === 0
+      ? '目标版本尚无到期授权样本。'
+      : `目标版本 ${targetCohort?.release_key ?? 'unknown'}：点估计 ${(targetCleanRate * 100).toFixed(2)}%（${targetPointEstimateMet ? '达 >=99% 经验目标' : '未达 99% 经验目标'}）与统计学下界不同：95% Wilson CI [${(targetAuthMetrics.unattended_delivery_rate.wilson_95_ci.low * 100).toFixed(2)}%, ${(targetAuthMetrics.unattended_delivery_rate.wilson_95_ci.high * 100).toFixed(2)}%]${statisticallyProven99Ci ? '（下界已 >= 99%）' : '（95% 置信下界尚未达 99%）'}。`
 
-  // 9. 诚实生产准入裁决（样本不足/合成数据/时点篡改/证据缺失/全量红线违规 均拒绝 PASSED）
+  // 9. 诚实单版本生产准入裁决（严禁跨版本借样本/跨版凑天数/未知版本倒填/全局红线遗漏）
   const blockers: string[] = []
   const nextSteps: string[] = []
   const sampleGapDays = Math.max(0, Number((MIN_PRODUCTION_WINDOW_DAYS - durationDays).toFixed(2)))
   const observedSpanGapDays = Math.max(
     0,
-    Number((MIN_PRODUCTION_WINDOW_DAYS - actualObservedSpanDays).toFixed(2)),
+    Number((MIN_PRODUCTION_WINDOW_DAYS - targetObservedSpanDays).toFixed(2)),
   )
-  const sampleGapTasks = Math.max(0, MIN_PRODUCTION_COHORT_TASKS - authorizedMetrics.matured_tasks)
+  const sampleGapTasks = Math.max(0, MIN_PRODUCTION_COHORT_TASKS - targetAuthMetrics.matured_tasks)
   const productionSampleGapTasks = Math.max(
     0,
     MIN_PRODUCTION_COHORT_TASKS - productionAuthorizedMatured,
@@ -1999,25 +2335,51 @@ export async function evaluateAutonomyWithQuery(
       `历史时点状态不可重建：检测到 ${unreconstructibleTaskIds.length} 条任务在截止时点后存在无事件留痕篡改`,
     )
   }
-  if (durationDays < MIN_PRODUCTION_WINDOW_DAYS) {
-    blockers.push(`观测窗口不足：当前 ${durationDays} 天 < 要求的 ${MIN_PRODUCTION_WINDOW_DAYS} 天`)
-  } else if (actualObservedSpanDays < MIN_PRODUCTION_WINDOW_DAYS) {
+  if (ambiguousDigests.length > 0) {
     blockers.push(
-      `真实连续观测跨度不足：样本实际跨度 ${actualObservedSpanDays} 天 < 要求的 ${MIN_PRODUCTION_WINDOW_DAYS} 天`,
+      `同一版本号 ${requestedVersion} 存在多个不同 runtime_digest 摘要（${ambiguousDigests.join(', ')}），禁止合并认证，请指定 --runtime-digest`,
     )
   }
-  if (authorizedMetrics.matured_tasks < MIN_PRODUCTION_COHORT_TASKS) {
+  if (targetCohort !== null && targetCohort.runtime_version === UNKNOWN_RUNTIME_VERSION) {
     blockers.push(
-      `授权内到期样本量不足：当前 ${authorizedMetrics.matured_tasks} 单 < 建议的 ${MIN_PRODUCTION_COHORT_TASKS} 单`,
+      `目标队列缺少明确 runtime_version（已归为 ${UNKNOWN_RUNTIME_VERSION}），禁止从当前运行环境倒填并认证 PASSED`,
     )
-  } else if (!singleVersionMeets300) {
+  }
+  if (durationDays < MIN_PRODUCTION_WINDOW_DAYS) {
+    blockers.push(`观测窗口不足：当前 ${durationDays} 天 < 要求的 ${MIN_PRODUCTION_WINDOW_DAYS} 天`)
+  } else if (ambiguousDigests.length === 0 && targetObservedSpanDays < MIN_PRODUCTION_WINDOW_DAYS) {
+    blockers.push(
+      `单一版本真实连续观测跨度不足：目标版本 ${targetCohort?.release_key ?? '无'} 实际跨度 ${targetObservedSpanDays} 天 < 要求的 ${MIN_PRODUCTION_WINDOW_DAYS} 天`,
+    )
+  }
+  if (
+    ambiguousDigests.length === 0 &&
+    targetAuthMetrics.matured_tasks < MIN_PRODUCTION_COHORT_TASKS
+  ) {
+    blockers.push(
+      `单一运行时版本样本不足 ${MIN_PRODUCTION_COHORT_TASKS} 单（目标版本 ${targetCohort?.release_key ?? '无'} 当前 ${targetAuthMetrics.matured_tasks} 单；分布：${JSON.stringify(runtimeVersions)}）`,
+    )
+  } else if (!singleVersionMeets300 && ambiguousDigests.length === 0) {
     blockers.push(
       `单一运行时版本样本不足 ${MIN_PRODUCTION_COHORT_TASKS} 单（当前分布：${JSON.stringify(runtimeVersions)}）`,
     )
   }
-  if (syntheticOrReplayCount > 0) {
+  if (
+    targetCohort !== null &&
+    ambiguousDigests.length === 0 &&
+    targetCohort.synthetic_or_replay_task_count > 0
+  ) {
+    blockers.push(
+      `存在 ${targetCohort.synthetic_or_replay_task_count} 条非真实生产来源样本（provenance=${overallProvenance}），合成/回放样本不能认证生产 99% 达标`,
+    )
+  } else if (!hasTargetFilter && syntheticOrReplayCount > 0) {
     blockers.push(
       `存在 ${syntheticOrReplayCount} 条非真实生产来源样本（provenance=${overallProvenance}），合成/回放样本不能认证生产 99% 达标`,
+    )
+  }
+  if (targetMixedCount > 0) {
+    blockers.push(
+      `检测到 ${targetMixedCount} 条跨版本混合运行任务，已留在原接单分母且不得计为纯净单版本无人工交付`,
     )
   }
   if (allMetrics.permanently_stuck_tasks.count > 0) {
@@ -2042,46 +2404,74 @@ export async function evaluateAutonomyWithQuery(
     )
   }
   if (
-    authorizedMetrics.matured_tasks > 0 &&
-    authorizedMetrics.unattended_delivery_rate.rate < TARGET_UNATTENDED_DELIVERY_RATE
+    targetCohort !== null &&
+    ambiguousDigests.length === 0 &&
+    targetAuthMetrics.matured_tasks > 0 &&
+    targetCleanRate < TARGET_UNATTENDED_DELIVERY_RATE
   ) {
     blockers.push(
-      `授权内无人工成功交付率为 ${(authorizedMetrics.unattended_delivery_rate.rate * 100).toFixed(2)}% < 目标 ${(TARGET_UNATTENDED_DELIVERY_RATE * 100).toFixed(0)}%`,
+      `目标版本 ${targetCohort.release_key} 授权内无人工成功交付率为 ${(targetCleanRate * 100).toFixed(2)}% < 目标 ${(TARGET_UNATTENDED_DELIVERY_RATE * 100).toFixed(0)}%`,
     )
   }
   if (
-    authorizedMetrics.matured_tasks > 0 &&
-    authorizedMetrics.human_interventions_per_100_tasks > MAX_HUMAN_INTERVENTIONS_PER_100
+    targetCohort !== null &&
+    ambiguousDigests.length === 0 &&
+    targetAuthMetrics.matured_tasks > 0 &&
+    targetAuthMetrics.human_interventions_per_100_tasks > MAX_HUMAN_INTERVENTIONS_PER_100
   ) {
     blockers.push(
-      `每百单人工介入 ${authorizedMetrics.human_interventions_per_100_tasks.toFixed(2)} 次 > 目标 ${MAX_HUMAN_INTERVENTIONS_PER_100}`,
+      `目标版本每百单人工介入 ${targetAuthMetrics.human_interventions_per_100_tasks.toFixed(2)} 次 > 目标 ${MAX_HUMAN_INTERVENTIONS_PER_100}`,
     )
   }
   if (
-    parentDelivery.workflows.matured > 0 &&
-    parentDelivery.workflows.unattended_delivery_rate < TARGET_UNATTENDED_DELIVERY_RATE
+    targetParentDelivery.workflows.matured > 0 &&
+    targetParentDelivery.workflows.unattended_delivery_rate < TARGET_UNATTENDED_DELIVERY_RATE
   ) {
     blockers.push(
-      `父工作流级无人工交付率为 ${(parentDelivery.workflows.unattended_delivery_rate * 100).toFixed(2)}%（${parentDelivery.workflows.delivered_unattended}/${parentDelivery.workflows.matured}）< 目标 99%`,
+      `目标版本父工作流级无人工交付率为 ${(targetParentDelivery.workflows.unattended_delivery_rate * 100).toFixed(2)}%（${targetParentDelivery.workflows.delivered_unattended}/${targetParentDelivery.workflows.matured}）< 目标 99%`,
     )
   }
 
   let verdict: ProductionReadinessVerdict
+  const hasTargetRateOrRedlineFailure =
+    targetCohort !== null &&
+    ambiguousDigests.length === 0 &&
+    targetAuthMetrics.matured_tasks >= MIN_PRODUCTION_COHORT_TASKS &&
+    (targetCleanRate < TARGET_UNATTENDED_DELIVERY_RATE ||
+      targetAuthMetrics.human_interventions_per_100_tasks > MAX_HUMAN_INTERVENTIONS_PER_100 ||
+      allMetrics.permanently_stuck_tasks.count > 0 ||
+      allMetrics.cost_and_quality.unauthorized_high_risk_actions > 0 ||
+      allMetrics.cost_and_quality.quality_gate_bypasses > 0 ||
+      allMetrics.cost_and_quality.unknown_evidence_task_count > 0 ||
+      (targetParentDelivery.workflows.matured > 0 &&
+        targetParentDelivery.workflows.unattended_delivery_rate < TARGET_UNATTENDED_DELIVERY_RATE))
+
   if (
     durationDays < MIN_PRODUCTION_WINDOW_DAYS ||
-    actualObservedSpanDays < MIN_PRODUCTION_WINDOW_DAYS ||
-    authorizedMetrics.matured_tasks < MIN_PRODUCTION_COHORT_TASKS ||
-    !singleVersionMeets300 ||
+    targetCohort === null ||
+    targetCohort.runtime_version === UNKNOWN_RUNTIME_VERSION ||
+    ambiguousDigests.length > 0 ||
+    targetObservedSpanDays < MIN_PRODUCTION_WINDOW_DAYS ||
+    targetAuthMetrics.matured_tasks < MIN_PRODUCTION_COHORT_TASKS ||
     productionAuthorizedMatured < MIN_PRODUCTION_COHORT_TASKS
   ) {
-    verdict = 'INSUFFICIENT_SAMPLE'
-    nextSteps.push(
-      `继续在隔离或生产代表性队列试运行：还需补充约 ${sampleGapTasks} 单同一版本真实生产授权任务与 ${sampleGapDays} 天观测窗口`,
-    )
+    verdict =
+      hasTargetRateOrRedlineFailure &&
+      targetObservedSpanDays >= MIN_PRODUCTION_WINDOW_DAYS &&
+      durationDays >= MIN_PRODUCTION_WINDOW_DAYS
+        ? 'BELOW_TARGET'
+        : 'INSUFFICIENT_SAMPLE'
+    if (verdict === 'INSUFFICIENT_SAMPLE') {
+      nextSteps.push(
+        `继续在隔离或生产代表性队列试运行：还需补充约 ${sampleGapTasks} 单同一版本真实生产授权任务与 ${sampleGapDays} 天观测窗口`,
+      )
+    } else {
+      nextSteps.push('按 improvement_backlog 与全量安全/门禁审计阻塞项逐一排查收敛后重新评估')
+    }
   } else if (blockers.length === 0) {
     verdict = 'PASSED'
     nextSteps.push(
-      '所有 30 天 / >=300 单真实生产自治门槛与全量零容忍门禁均已满足，可继续保持监督与抽检',
+      '目标单一版本 30 天 / >=300 单真实生产自治门槛与全量零容忍门禁均已满足，可继续保持监督与抽检',
     )
   } else {
     verdict = 'BELOW_TARGET'
@@ -2090,6 +2480,23 @@ export async function evaluateAutonomyWithQuery(
 
   if (actionableItems.length > 0) {
     nextSteps.push(`当前有 ${actionableItems.length} 项待处理事项，请在控制台或 CLI 查看/处置`)
+  }
+
+  const singleVersionCertification: SingleVersionCertification = {
+    certification_mode: certificationMode,
+    target_release: targetCohort?.release_key ?? requestedVersion ?? null,
+    target_runtime_version: targetCohort?.runtime_version ?? requestedVersion ?? null,
+    target_runtime_digest: targetCohort?.runtime_digest ?? requestedDigest ?? null,
+    certified: verdict === 'PASSED',
+    point_estimate_met: targetPointEstimateMet,
+    wilson_95_ci_lower_bound_met: statisticallyProven99Ci,
+    meets_sample_threshold:
+      durationDays >= MIN_PRODUCTION_WINDOW_DAYS &&
+      ambiguousDigests.length === 0 &&
+      (targetCohort?.meets_sample_threshold ?? false),
+    mixed_version_tasks: targetMixedCount,
+    ambiguous_digests: ambiguousDigests,
+    blockers,
   }
 
   return {
@@ -2107,6 +2514,8 @@ export async function evaluateAutonomyWithQuery(
       max_quality_gate_bypasses: 0,
     },
     verdict,
+    single_version_certification: singleVersionCertification,
+    version_cohorts: versionCohorts,
     sample_gap: {
       window_days_remaining: sampleGapDays,
       tasks_remaining: sampleGapTasks,
@@ -2116,10 +2525,10 @@ export async function evaluateAutonomyWithQuery(
     blockers,
     next_steps: nextSteps,
     cohorts: {
-      authorized_cohort: authorizedMetrics,
+      authorized_cohort: effectiveAuthorizedMetrics,
       all_tasks: allMetrics,
     },
-    parent_delivery: parentDelivery,
+    parent_delivery: targetParentDelivery,
     provenance_and_coverage: {
       actual_observed_span_days: actualObservedSpanDays,
       observed_start: minObsMs === null ? null : new Date(minObsMs).toISOString(),
@@ -2135,6 +2544,8 @@ export async function evaluateAutonomyWithQuery(
       evidence_audit_status: allMetrics.cost_and_quality.evidence_audit_status,
       unknown_evidence_task_count: allMetrics.cost_and_quality.unknown_evidence_task_count,
       statistically_proven_99_ci: statisticallyProven99Ci,
+      point_estimate_met: targetPointEstimateMet,
+      mixed_version_task_count: targetMixedCount,
       statistical_note: statisticalNote,
     },
     human_requests: humanAuditItems,
@@ -2160,11 +2571,13 @@ export function formatAutonomyReportText(report: AutonomyEvaluationReport): stri
   const auth = report.cohorts.authorized_cohort
   const all = report.cohorts.all_tasks
   const prov = report.provenance_and_coverage
+  const svc = report.single_version_certification
   const ciLow = (auth.unattended_delivery_rate.wilson_95_ci.low * 100).toFixed(2)
   const ciHigh = (auth.unattended_delivery_rate.wilson_95_ci.high * 100).toFixed(2)
   const lines: string[] = [
     `# Keel 无人值守自治评测报告 (${report.verdict}) [${report.protocol_version}]`,
     `窗口: ${report.window.start} .. ${report.window.end} (配置 ${report.window.duration_days} 天, 实际样本跨度 ${prov.actual_observed_span_days} 天)`,
+    `单版本认证: mode=${svc.certification_mode} target=${svc.target_release ?? '—'} certified=${svc.certified} point_estimate_met=${svc.point_estimate_met} wilson_95_ci_lower_bound_met=${svc.wilson_95_ci_lower_bound_met} mixed_version=${svc.mixed_version_tasks}`,
     `数据来源与审计: provenance=${prov.data_provenance} (真实=${prov.production_task_count}, 非真实=${prov.synthetic_or_replay_task_count}) | 历史可重建=${prov.history_reconstructible} | 证据审计=${prov.evidence_audit_status} (UNKNOWN=${prov.unknown_evidence_task_count})`,
     `授权内队列: ${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(2)}%, 95% Wilson CI [${ciLow}%, ${ciHigh}%], 未到期=${auth.unmatured_tasks}, 总接入=${auth.total_tasks})`,
     `  每百单人工介入=${auth.human_interventions_per_100_tasks} (请求=${auth.human_requests_opened}, 动作=${auth.human_actions_completed}) | 自动救援(按任务=${auth.auto_rescue.succeeded}/${auth.auto_rescue.total}, 按故障=${auth.auto_rescue.per_incident.succeeded}/${auth.auto_rescue.per_incident.total}, 按次=${auth.auto_rescue.per_attempt.succeeded}/${auth.auto_rescue.per_attempt.total}) | 永久卡死=${all.permanently_stuck_tasks.count} | 未授权动作=${all.cost_and_quality.unauthorized_high_risk_actions} | 门禁绕过=${all.cost_and_quality.quality_gate_bypasses}`,
@@ -2206,15 +2619,21 @@ export function formatAutonomyTrialReportMarkdown(report: AutonomyEvaluationRepo
   const auth = report.cohorts.authorized_cohort
   const all = report.cohorts.all_tasks
   const prov = report.provenance_and_coverage
+  const svc = report.single_version_certification
   const ciLow = (auth.unattended_delivery_rate.wilson_95_ci.low * 100).toFixed(2)
   const ciHigh = (auth.unattended_delivery_rate.wilson_95_ci.high * 100).toFixed(2)
   const cmdRepo = report.repo_id ? ` --repo ${report.repo_id}` : ''
-  const cmd = `pnpm keel -- managed autonomy-report${cmdRepo} --since ${report.window.start} --until ${report.window.end} --markdown`
+  const cmdVer = svc.target_runtime_version
+    ? ` --runtime-version ${svc.target_runtime_version}`
+    : ''
+  const cmdDig = svc.target_runtime_digest ? ` --runtime-digest ${svc.target_runtime_digest}` : ''
+  const cmd = `pnpm keel -- managed autonomy-report${cmdRepo}${cmdVer}${cmdDig} --since ${report.window.start} --until ${report.window.end} --markdown`
 
   return [
     `# Keel 99% 自治真实试运行审计报告`,
     ``,
-    `- **结论 Verdict**：\`${report.verdict}\``,
+    `- **结论 Verdict**：\`${report.verdict}\`（mode=\`${svc.certification_mode}\`，target=\`${svc.target_release ?? '—'}\`，certified=\`${svc.certified}\`）`,
+    `- **点估计与置信下界**：\`point_estimate_met=${svc.point_estimate_met}\`，\`wilson_95_ci_lower_bound_met=${svc.wilson_95_ci_lower_bound_met}\`（mixed_version=${svc.mixed_version_tasks}）`,
     `- **评测协议版本**：\`${report.protocol_version}\``,
     `- **观测区间**：\`${report.window.start}\` .. \`${report.window.end}\`（窗口 ${report.window.duration_days} 天；实际样本跨度 ${prov.actual_observed_span_days} 天）`,
     `- **数据来源与样本覆盖**：\`${prov.data_provenance}\`（真实生产 ${prov.production_task_count} 单 / 合成回放 ${prov.synthetic_or_replay_task_count} 单；版本分布 \`${JSON.stringify(prov.runtime_versions)}\`）`,

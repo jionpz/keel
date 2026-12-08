@@ -572,11 +572,41 @@ export interface StatsAutonomyProvenanceCoverage {
   readonly evidence_audit_status: 'VERIFIED' | 'VIOLATION' | 'UNKNOWN'
   readonly unknown_evidence_task_count: number
   readonly statistically_proven_99_ci: boolean
+  readonly point_estimate_met?: boolean
+  readonly mixed_version_task_count?: number
+}
+
+export interface StatsSingleVersionCertification {
+  readonly certification_mode: 'target_release' | 'cross_version_trend'
+  readonly target_release: string | null
+  readonly target_runtime_version: string | null
+  readonly target_runtime_digest: string | null
+  readonly certified: boolean
+  readonly point_estimate_met: boolean
+  readonly wilson_95_ci_lower_bound_met: boolean
+  readonly meets_sample_threshold: boolean
+  readonly mixed_version_tasks: number
+  readonly ambiguous_digests?: readonly string[]
+  readonly blockers?: readonly string[]
+}
+
+export interface StatsVersionCohortSummary {
+  readonly release_key: string
+  readonly runtime_version: string
+  readonly runtime_digest: string | null
+  readonly observed_span_days: number
+  readonly production_authorized_matured_tasks: number
+  readonly mixed_version_task_count: number
+  readonly point_estimate_met: boolean
+  readonly wilson_95_ci_lower_bound_met: boolean
+  readonly certified: boolean
 }
 
 export interface StatsAutonomySummary {
   readonly protocol_version?: string
   readonly verdict: 'PASSED' | 'BELOW_TARGET' | 'INSUFFICIENT_SAMPLE'
+  readonly single_version_certification?: StatsSingleVersionCertification
+  readonly version_cohorts?: readonly StatsVersionCohortSummary[]
   readonly window: {
     readonly start: string
     readonly end: string

@@ -139,10 +139,12 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
     cohort.unattended_delivery_rate.wilson_95_ci.high ??
     cohort.unattended_delivery_rate.wilson_95_ci.upper ??
     0
-  const stuckCount = cohort.permanently_stuck_tasks.count
-  const unauthorizedCount = cohort.cost_and_quality.unauthorized_high_risk_actions
-  const bypassCount = cohort.cost_and_quality.quality_gate_bypasses
-  const unknownEvidenceCount = cohort.cost_and_quality.unknown_evidence_task_count ?? 0
+  const allTasks = autonomy.all_tasks
+  const stuckCount = allTasks.permanently_stuck_tasks.count
+  const unauthorizedCount = allTasks.cost_and_quality.unauthorized_high_risk_actions
+  const bypassCount = allTasks.cost_and_quality.quality_gate_bypasses
+  const unknownEvidenceCount = allTasks.cost_and_quality.unknown_evidence_task_count ?? 0
+  const singleVersionCert = autonomy.single_version_certification
   const redlineHealthy =
     stuckCount === 0 && unauthorizedCount === 0 && bypassCount === 0 && unknownEvidenceCount === 0
   const rescueRateText = cohort.auto_rescue.rate === null ? '—' : fmtPct(cohort.auto_rescue.rate)
@@ -162,6 +164,16 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
           {provenance && provenance.data_provenance !== 'production' && (
             <Tag color="default" className="keel-compact-tag">
               非真实来源: {provenance.data_provenance}
+            </Tag>
+          )}
+          {singleVersionCert && (
+            <Tag
+              color={singleVersionCert.certified ? 'green' : 'blue'}
+              className="keel-compact-tag"
+            >
+              {singleVersionCert.target_release ?? 'unknown'} ·{' '}
+              {singleVersionCert.point_estimate_met ? '点估计≥99%' : '点估计未达99%'} ·{' '}
+              {singleVersionCert.wilson_95_ci_lower_bound_met ? 'CI下界≥99%' : 'CI下界未达99%'}
             </Tag>
           )}
         </Space>

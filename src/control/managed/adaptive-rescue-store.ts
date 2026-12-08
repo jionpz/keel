@@ -743,6 +743,26 @@ export async function spawnControlledReplanWorkflowInTx(
       input.now,
     ],
   )
+  const parentBoundRow = (
+    await c.query<{ cohort: unknown }>(
+      `SELECT payload->'intakeAutonomyCohort' AS cohort
+       FROM managed_workflow_event
+       WHERE workflow_id=$1 AND type='ManagedWorkflowBound'
+       ORDER BY seq ASC LIMIT 1`,
+      [parentWf.id],
+    )
+  ).rows[0]
+  const taskHandoff =
+    typeof input.task.handoff === 'object' &&
+    input.task.handoff !== null &&
+    !Array.isArray(input.task.handoff)
+      ? (input.task.handoff as Record<string, unknown>)
+      : null
+  const inheritedCohort =
+    parentBoundRow?.cohort !== null && parentBoundRow?.cohort !== undefined
+      ? parentBoundRow.cohort
+      : (taskHandoff?.intake_autonomy_cohort ?? null)
+
   await workflowEvent(c, childWorkflowId, 'ManagedWorkflowBound', {
     repoId: input.task.repo_id,
     packageDigest: parentWf.package_digest,
@@ -756,6 +776,7 @@ export async function spawnControlledReplanWorkflowInTx(
     parentWorkflowId: parentWf.id,
     parentTaskId: input.task.id,
     replanBudgetInheritance: budgetInheritance,
+    ...(inheritedCohort === null ? {} : { intakeAutonomyCohort: inheritedCohort }),
   })
 
   const digest = routePlanDigest(planValidated.value.plan)

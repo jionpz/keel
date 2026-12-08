@@ -40,7 +40,11 @@ import {
   projectRuleSections,
   readRepoVerification,
 } from '../project-verification.js'
-import { computeIntakeAutonomyCohortInTx } from './autonomy-evaluation.js'
+import {
+  computeIntakeAutonomyCohortInTx,
+  DEFAULT_RUNTIME_VERSION,
+  type IntakeAutonomyCohortSnapshot,
+} from './autonomy-evaluation.js'
 import {
   listWorkflowSpecSupplementsInTx,
   selectActiveSpecSupplementsForContext,
@@ -81,6 +85,7 @@ export interface CreateManagedTicketOptions {
   readonly verificationContract?: RepoVerificationContract | null
   readonly verificationBaselineCommit?: string
   readonly elevatedReviewSnapshot?: RepoElevatedReviewPolicy
+  readonly inheritedCohort?: IntakeAutonomyCohortSnapshot
 }
 
 export interface HumanDecision {
@@ -389,13 +394,40 @@ export async function createManagedTicketTaskFromPackage(
                 passes: repoPolicyRow.elevated_review_passes,
               }
         })())
-      const intakeAutonomyCohort = await computeIntakeAutonomyCohortInTx(c, {
+      const freshCohort = await computeIntakeAutonomyCohortInTx(c, {
         repoId,
         taskKind: 'managed_ticket',
         completionTarget: worksheetPackage.completion_target,
         packageDigest: digest,
         now: new Date().toISOString(),
       })
+      const inheritedVersion = options.inheritedCohort?.runtime_version
+      const intakeAutonomyCohort: IntakeAutonomyCohortSnapshot =
+        options.inheritedCohort !== undefined
+          ? {
+              ...freshCohort,
+              stamped_at: options.inheritedCohort.stamped_at,
+              cohort_source: options.inheritedCohort.cohort_source,
+              auto_delivery_eligible: options.inheritedCohort.auto_delivery_eligible,
+              active_policy_uuid: options.inheritedCohort.active_policy_uuid,
+              active_policy_id: options.inheritedCohort.active_policy_id,
+              active_policy_version: options.inheritedCohort.active_policy_version,
+              ineligibility_reasons: options.inheritedCohort.ineligibility_reasons,
+              ...(inheritedVersion === undefined ? {} : { runtime_version: inheritedVersion }),
+              ...(options.inheritedCohort.runtime_digest === undefined
+                ? {}
+                : { runtime_digest: options.inheritedCohort.runtime_digest }),
+              ...(options.inheritedCohort.delivery_slo_ms === undefined
+                ? {}
+                : { delivery_slo_ms: options.inheritedCohort.delivery_slo_ms }),
+              ...(options.inheritedCohort.maturity_deadline_at === undefined
+                ? {}
+                : { maturity_deadline_at: options.inheritedCohort.maturity_deadline_at }),
+              ...(inheritedVersion !== undefined && inheritedVersion !== DEFAULT_RUNTIME_VERSION
+                ? { execution_runtime_version: DEFAULT_RUNTIME_VERSION }
+                : {}),
+            }
+          : freshCohort
       await c.query(
         `INSERT INTO managed_ticket_task(
           id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
