@@ -12,6 +12,7 @@ import type {
 } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
 import { syncTicketBranchWithBase } from '../../fact/git-push.js'
+import { parseRemoteUrl, pullRequestUrlFor } from '../../fact/github-remote.js'
 import type { ManagedExecutionPermit } from '../../generated/managed.js'
 import {
   type RenderedMergeCommitMessage,
@@ -465,7 +466,7 @@ async function resolveCheckTargetPrUrl(
   taskId: string,
   headSha: string,
   prNumber: number,
-  fallbackUrl: string | null,
+  fallbackRemoteOrUrl: string | null,
 ): Promise<string> {
   const row = await asRole('keel_control', async (c) => {
     const found = await c.query<{ pr_url: string }>(
@@ -476,7 +477,14 @@ async function resolveCheckTargetPrUrl(
     )
     return found.rows[0]?.pr_url ?? null
   })
-  return row ?? fallbackUrl ?? `https://github.com/pulls/${prNumber}`
+  if (row !== null) return row
+  if (fallbackRemoteOrUrl !== null) {
+    if (/\/pull\/\d+$/.test(fallbackRemoteOrUrl)) return fallbackRemoteOrUrl
+    const parsed = parseRemoteUrl(fallbackRemoteOrUrl)
+    if (parsed.ok) return pullRequestUrlFor(parsed.value, prNumber)
+    return fallbackRemoteOrUrl
+  }
+  return `pulls/${prNumber}`
 }
 
 async function cleanupBranchBestEffort(

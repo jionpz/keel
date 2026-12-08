@@ -11,6 +11,7 @@
  */
 
 import { Pool, type PoolClient } from 'pg'
+import { redactDatabaseUrl } from '../shared/redact.js'
 
 export type KeelRole = 'keel_control' | 'keel_execution' | 'keel_ingress'
 
@@ -18,6 +19,14 @@ export function connectionString(): string {
   return (
     process.env.KEEL_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://localhost/keel_dev'
   )
+}
+
+/**
+ * 返回脱敏后的数据库连接串，用于健康检查、控制台展示与诊断输出，
+ * 确保用户名、密码与查询凭据不会暴露在响应或日志中。
+ */
+export function redactedConnectionString(): string {
+  return redactDatabaseUrl(connectionString())
 }
 
 let pool: Pool | undefined

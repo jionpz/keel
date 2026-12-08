@@ -13,7 +13,13 @@
  */
 
 import { execFile } from 'node:child_process'
-import { parseRemoteUrl } from './github-remote.js'
+import {
+  isGheCloudHost,
+  normalizeAuthority,
+  normalizeHostName,
+  parseConfiguredEnterpriseHosts,
+  parseRemoteUrl,
+} from './github-remote.js'
 
 /**
  * 从进程环境读 GitHub token（`KEEL_GITHUB_TOKEN` 优先，其次 `GITHUB_TOKEN`）。
@@ -38,14 +44,128 @@ const DEFAULT_GITHUB_HOST = 'github.com'
 const GH_TIMEOUT_MS = 5_000
 /** token 只有几十字节；上限给小值，避免意外的大输出常驻内存 */
 const GH_MAX_BUFFER = 64 * 1024
+const HOST_TOKEN_ENV_PREFIX = 'KEEL_GITHUB_TOKEN_'
 
-function firstUsableEnvToken(env: NodeJS.ProcessEnv): string | undefined {
-  for (const raw of [env.KEEL_GITHUB_TOKEN, env.GITHUB_TOKEN]) {
+/** 把 host 或 authority（如 `octocorp.ghe.com` / `ghe.corp.example:8443`）映射为宿主绑定环境变量名。 */
+export function hostTokenEnvKey(host: string): string {
+  const normalized = normalizeAuthority(host)
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+  return `${HOST_TOKEN_ENV_PREFIX}${normalized}`
+}
+
+/**
+ * 解析 `KEEL_GITHUB_TOKENS`：
+ * 支持 JSON 对象（`{"octocorp.ghe.com":"..."}`）或分号/逗号分隔的 `host=token` 映射。
+ */
+export function parseHostTokenMap(raw: string | undefined): ReadonlyMap<string, string> {
+  const result = new Map<string, string>()
+  if (raw === undefined || raw.trim() === '') return result
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [key, value] of Object.entries(parsed)) {
+          if (typeof value !== 'string') continue
+          const token = value.trim()
+          const hostKey = normalizeAuthority(key)
+          if (hostKey !== '' && token !== '') {
+            result.set(hostKey, token)
+          }
+        }
+      }
+      return result
+    } catch {
+      return result
+    }
+  }
+  for (const entry of trimmed.split(/[;,]+/)) {
+    const eq = entry.indexOf('=')
+    if (eq <= 0) continue
+    const hostKey = normalizeAuthority(entry.slice(0, eq))
+    const token = entry.slice(eq + 1).trim()
+    if (hostKey !== '' && token !== '') {
+      result.set(hostKey, token)
+    }
+  }
+  return result
+}
+
+function firstUsableValue(values: readonly (string | undefined)[]): string | undefined {
+  for (const raw of values) {
     if (raw === undefined) continue
     const trimmed = raw.trim()
     if (trimmed !== '') return trimmed
   }
   return undefined
+}
+
+function hasHostScopedTokenConfig(env: NodeJS.ProcessEnv): boolean {
+  if (parseHostTokenMap(env.KEEL_GITHUB_TOKENS).size > 0) return true
+  if (firstUsableValue([env.GH_ENTERPRISE_TOKEN, env.GITHUB_ENTERPRISE_TOKEN]) !== undefined) {
+    return true
+  }
+  if (parseConfiguredEnterpriseHosts(env.KEEL_GITHUB_ENTERPRISE_HOSTS).size > 0) return true
+  return Object.keys(env).some(
+    (key) => key.startsWith(HOST_TOKEN_ENV_PREFIX) && (env[key] ?? '').trim() !== '',
+  )
+}
+
+function resolveEnvTokenForHost(host: string, env: NodeJS.ProcessEnv): string | undefined {
+  const authority = normalizeAuthority(host)
+  const hostname = normalizeHostName(host) || DEFAULT_GITHUB_HOST
+
+  // 1. 显式 per-host map（KEEL_GITHUB_TOKENS）：仅精准匹配当前 host/authority，绝不跨主机回退
+  const tokenMap = parseHostTokenMap(env.KEEL_GITHUB_TOKENS)
+  const fromMap = tokenMap.get(authority) ?? tokenMap.get(hostname)
+  if (fromMap !== undefined) return fromMap
+
+  // 2. Host 绑定 env：KEEL_GITHUB_TOKEN_<HOST>
+  const fromHostEnv = firstUsableValue([
+    env[hostTokenEnvKey(authority)],
+    env[hostTokenEnvKey(hostname)],
+  ])
+  if (fromHostEnv !== undefined) return fromHostEnv
+
+  // 3. 企业 host 专用 env：GH_ENTERPRISE_TOKEN / GITHUB_ENTERPRISE_TOKEN
+  if (hostname !== DEFAULT_GITHUB_HOST) {
+    const fromEnterprise = firstUsableValue([env.GH_ENTERPRISE_TOKEN, env.GITHUB_ENTERPRISE_TOKEN])
+    if (fromEnterprise !== undefined) return fromEnterprise
+
+    // 4. 严格凭据隔离：*.ghe.com、KEEL_GITHUB_ENTERPRISE_HOSTS 或存在任何 host 绑定/企业配置时，
+    // 禁止把公网 GITHUB_TOKEN / 无绑定 KEEL_GITHUB_TOKEN 发送给企业 host。
+    if (isGheCloudHost(hostname) || hasHostScopedTokenConfig(env)) {
+      return undefined
+    }
+    // 仅在单机传统 `github.*` 且未启用多主机/企业配置时保留向后兼容
+    return firstUsableValue([env.KEEL_GITHUB_TOKEN, env.GITHUB_TOKEN])
+  }
+
+  return firstUsableValue([env.KEEL_GITHUB_TOKEN, env.GITHUB_TOKEN])
+}
+
+/** 收集进程环境中所有可能存在的 GitHub 凭据及其 basic 编码形式，供全量日志/错误脱敏。 */
+export function collectConfiguredGitHubSecrets(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly string[] {
+  const secrets = new Set<string>()
+  const addToken = (raw: string | undefined) => {
+    for (const item of gitAuthSecrets(raw)) secrets.add(item)
+  }
+  addToken(env.KEEL_GITHUB_TOKEN)
+  addToken(env.GITHUB_TOKEN)
+  addToken(env.GH_TOKEN)
+  addToken(env.GH_ENTERPRISE_TOKEN)
+  addToken(env.GITHUB_ENTERPRISE_TOKEN)
+  for (const [key, value] of Object.entries(env)) {
+    if (key.startsWith(HOST_TOKEN_ENV_PREFIX)) addToken(value)
+  }
+  for (const value of parseHostTokenMap(env.KEEL_GITHUB_TOKENS).values()) {
+    addToken(value)
+  }
+  return [...secrets].sort((left, right) => right.length - left.length)
 }
 
 /**
@@ -74,11 +194,13 @@ function runGhAuthToken(host: string): Promise<string | undefined> {
 }
 
 /**
- * 解析 GitHub token —— 来源优先级固定：
+ * 解析 GitHub token —— 按目标 host 严格隔离：
  *
- * ```
- * 非空 KEEL_GITHUB_TOKEN > 非空 GITHUB_TOKEN > gh auth token --hostname <host>
- * ```
+ * 1. `KEEL_GITHUB_TOKENS` 中匹配该 host/authority 的条目
+ * 2. `KEEL_GITHUB_TOKEN_<HOST>` 宿主绑定环境变量
+ * 3. 非 `github.com` 时回退 `GH_ENTERPRISE_TOKEN` / `GITHUB_ENTERPRISE_TOKEN`
+ * 4. 仅 `github.com`（及未启用多主机/企业配置时的传统单机 `github.*`）回退 `KEEL_GITHUB_TOKEN` > `GITHUB_TOKEN`
+ * 5. `gh auth token --hostname <host>`
  *
  * 空白值等同未设置（`KEEL_GITHUB_TOKEN=''` 不得遮蔽 `gh` 的登录态）。
  * 纯读函数，**不做进程级缓存**：缓存放在调用方实例上，避免测试互相污染，
@@ -88,12 +210,14 @@ export async function resolveGitHubToken(
   host: string = DEFAULT_GITHUB_HOST,
   deps: TokenResolveDeps = {},
 ): Promise<string | undefined> {
-  const fromEnv = firstUsableEnvToken(deps.env ?? process.env)
+  const env = deps.env ?? process.env
+  const fromEnv = resolveEnvTokenForHost(host, env)
   if (fromEnv !== undefined) return fromEnv
 
+  const ghHost = normalizeHostName(host) || DEFAULT_GITHUB_HOST
   const runGh = deps.runGh ?? runGhAuthToken
   try {
-    const fromGh = await runGh(host)
+    const fromGh = await runGh(ghHost)
     if (fromGh === undefined) return undefined
     const trimmed = fromGh.trim()
     return trimmed === '' ? undefined : trimmed

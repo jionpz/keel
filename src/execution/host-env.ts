@@ -17,6 +17,7 @@ const CONTROL_PLANE_ENV_KEYS = new Set([
   'KEEL_AUTOMATION_TOKEN',
   'KEEL_REVIEW_HMAC_SECRET',
   'KEEL_GITHUB_TOKEN',
+  'KEEL_GITHUB_TOKENS',
   'GITHUB_TOKEN',
   'GH_TOKEN',
   'GITHUB_ENTERPRISE_TOKEN',
@@ -45,7 +46,7 @@ const NESTED_HARNESS_ENV_KEYS = new Set([
 ])
 
 const CONTROL_PLANE_SECRET_PATTERN =
-  /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|API_KEY|PRIVATE_KEY|COOKIE)(?:_|$)|^KEEL_DATABASE_URL$|^DATABASE_URL$|^PGPASSWORD$/i
+  /(?:^|_)(?:TOKENS?|SECRET|PASSWORD|PASSWD|CREDENTIALS?|API_KEY|PRIVATE_KEY|COOKIE)(?:_|$)|^KEEL_DATABASE_URL$|^DATABASE_URL$|^PGPASSWORD$/i
 
 /** 用于控制面脱敏：识别可能包含敏感凭据的环境变量名。 */
 export function isControlPlaneSecretKey(key: string): boolean {
@@ -64,7 +65,9 @@ export function sanitizeHostExecutorEnv(
   const env: NodeJS.ProcessEnv = {}
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined) continue
-    if (CONTROL_PLANE_ENV_KEYS.has(key)) continue
+    if (CONTROL_PLANE_ENV_KEYS.has(key) || key.startsWith('KEEL_GITHUB_TOKEN_')) {
+      continue
+    }
     if (NESTED_HARNESS_ENV_KEYS.has(key)) continue
     env[key] = value
   }

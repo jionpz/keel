@@ -57,11 +57,12 @@ import {
   resumeManagedTicket,
 } from '../control/managed/ticket-control.js'
 import { retryManagedWorkflow } from '../control/managed/workflow-runtime.js'
-import { asRole, closePool, connectionString } from '../fact/db.js'
+import { asRole, closePool, redactedConnectionString } from '../fact/db.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
 import { resolveGitHubToken } from '../fact/github-auth.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
+import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
 import { readRuntimeVersion } from '../shared/runtime-version.js'
 import { type AuthOptions, ConsoleAuth, resolveConsoleAuth } from './console-auth.js'
@@ -771,12 +772,18 @@ const defaultActions: ConsoleActions = {
     }
     const gateways = await resolveGitHubPrGateways(remoteUrl)
     let provider: GitHubProvider | undefined
-    if (!remoteUrl.trim().startsWith('file://')) {
-      const parsed = remoteUrl.trim() !== '' ? parseRemoteUrl(remoteUrl.trim()) : undefined
-      const host = parsed?.ok ? parsed.value.host : 'github.com'
-      const ghToken = await resolveGitHubToken(host)
-      if (ghToken !== undefined && ghToken.trim() !== '') {
-        provider = new GitHubProvider({ token: ghToken.trim() })
+    if (!remoteUrl.trim().startsWith('file://') && remoteUrl.trim() !== '') {
+      const parsed = parseRemoteUrl(remoteUrl.trim())
+      if (parsed.ok) {
+        const tokenHost =
+          parsed.value.port !== undefined && parsed.value.authority !== undefined
+            ? parsed.value.authority
+            : parsed.value.host
+        const ghToken = await resolveGitHubToken(tokenHost)
+        if (ghToken !== undefined && ghToken.trim() !== '') {
+          // 构造按 host 解析凭据的 Provider，避免跨仓/系统自愈把源仓库凭据发往另一 host
+          provider = new GitHubProvider()
+        }
       }
     }
     let allowedProfiles: readonly string[] = []
@@ -1118,12 +1125,12 @@ export function createConsoleHandler(
         await deps.query('SELECT 1', [])
         sendJson(res, 200, { ok: true })
       } catch (e) {
-        // 匿名探活只回答「活着吗」；错误详情与连接串仅登录后可见。
+        // 匿名探活只回答「活着吗」；错误详情与脱敏后的连接串仅登录后可见。
         sendJson(
           res,
           503,
           authenticated
-            ? { ok: false, error: message(e), connection: connectionString() }
+            ? { ok: false, error: message(e), connection: redactedConnectionString() }
             : { ok: false },
         )
       }
@@ -1273,7 +1280,7 @@ export function createConsoleHandler(
         sendJson(res, 503, {
           error: '数据库不可用',
           detail: message(e),
-          connection: connectionString(),
+          connection: redactedConnectionString(),
         })
       }
       return
@@ -1327,7 +1334,7 @@ export function createConsoleHandler(
         sendJson(res, 503, {
           error: '数据库不可用',
           detail: message(e),
-          connection: connectionString(),
+          connection: redactedConnectionString(),
         })
       }
       return
@@ -1424,7 +1431,7 @@ export function createConsoleHandler(
         sendJson(res, 503, {
           error: '数据库不可用',
           detail: message(e),
-          connection: connectionString(),
+          connection: redactedConnectionString(),
         })
       }
       return
@@ -1448,7 +1455,7 @@ export function createConsoleHandler(
         sendJson(res, 503, {
           error: '数据库不可用',
           detail: message(e),
-          connection: connectionString(),
+          connection: redactedConnectionString(),
         })
       }
       return
@@ -1504,7 +1511,7 @@ export function createConsoleHandler(
         sendJson(res, 503, {
           error: '数据库不可用',
           detail: message(e),
-          connection: connectionString(),
+          connection: redactedConnectionString(),
         })
       }
       return
@@ -1533,7 +1540,7 @@ export function createConsoleHandler(
         sendJson(res, 503, {
           error: '数据库不可用',
           detail: message(e),
-          connection: connectionString(),
+          connection: redactedConnectionString(),
         })
       }
       return
@@ -2104,7 +2111,7 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
 }
 
 function message(e: unknown): string {
-  return e instanceof Error ? e.message : String(e)
+  return redactError(e)
 }
 
 function parsePort(raw: string | undefined): number {
@@ -2207,7 +2214,7 @@ Web 控制台，默认 http://${DEFAULT_HOST}:${DEFAULT_PORT}
   if (!isLoopbackHost(host)) {
     console.log(`⚠ 正在监听非回环地址 ${host}；请确认网络边界，建议由反向代理终止 TLS。`)
   }
-  console.log(`数据库: ${connectionString()}`)
+  console.log(`数据库: ${redactedConnectionString()}`)
   console.log('读取全量事实；人工闸门的批准 / 驳回 / 返工 / 澄清可在页面上直接提交。')
   console.log('Ctrl-C 退出。')
 

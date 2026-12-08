@@ -5,7 +5,11 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import type { RequiredCheckFailureSummary } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
 import { type MergeBranchSyncResult, syncTicketBranchWithBase } from '../../fact/git-push.js'
-import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
+import {
+  collectConfiguredGitHubSecrets,
+  gitAuthSecrets,
+  readTokenFromEnv,
+} from '../../fact/github-auth.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import { MANAGED_TICKET_CI_REWORK_LIMIT } from '../../shared/managed-limits.js'
@@ -92,7 +96,7 @@ async function failedChecksForTarget(
   task: ManagedTicketTask,
   target: ManagedCheckTargetRecord,
 ): Promise<readonly RequiredCheckFailureSummary[]> {
-  const secrets = gitAuthSecrets(readTokenFromEnv())
+  const secrets = [...collectConfiguredGitHubSecrets(), ...gitAuthSecrets(readTokenFromEnv())]
   const checkGate = asRecord(asRecord(task.handoff)?.check_gate)
   const rawFailed = checkGate?.failed_checks
   if (Array.isArray(rawFailed) && rawFailed.length > 0) {

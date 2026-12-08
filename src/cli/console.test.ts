@@ -729,6 +729,40 @@ describe('keel console 读写 API', () => {
     })
   })
 
+  it('控制台 503 与 /healthz 绝不泄露数据库连接串口令或内联 DSN', async () => {
+    const saved = process.env.KEEL_DATABASE_URL
+    process.env.KEEL_DATABASE_URL =
+      'postgres://keel_user:super_secret_pw@db.internal:5432/keel_prod?sslpassword=keypass'
+    try {
+      const broken: QueryFn = async () => {
+        throw new Error(
+          'failed to connect postgresql://keel_user:super_secret_pw@db.internal:5432/keel_prod',
+        )
+      }
+      await withServer(broken, async (_base, api) => {
+        const health = await api('/healthz')
+        expect(health.status).toBe(503)
+        const healthText = await health.text()
+        expect(healthText).toContain('postgres://***@db.internal:5432/keel_prod?sslpassword=***')
+        expect(healthText).not.toContain('super_secret_pw')
+        expect(healthText).not.toContain('keel_user')
+        expect(healthText).not.toContain('keypass')
+
+        const workflows = await api('/api/workflows')
+        expect(workflows.status).toBe(503)
+        const wfText = await workflows.text()
+        expect(wfText).toContain('postgres://***@db.internal:5432/keel_prod?sslpassword=***')
+        expect(wfText).toContain('postgres://***')
+        expect(wfText).not.toContain('super_secret_pw')
+        expect(wfText).not.toContain('keel_user')
+        expect(wfText).not.toContain('keypass')
+      })
+    } finally {
+      if (saved === undefined) delete process.env.KEEL_DATABASE_URL
+      else process.env.KEEL_DATABASE_URL = saved
+    }
+  })
+
   it('reconcile-pr、reobserve-checks 与 workflows/:id/retry 校验 CSRF、方法与 UUID 并转发执行', async () => {
     const calls: string[] = []
     const act: ConsoleActions = {

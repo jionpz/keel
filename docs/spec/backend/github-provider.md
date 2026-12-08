@@ -63,29 +63,29 @@ class GitHubProvider {
 **host 白名单**
 
 - `github.com`
+- `<subdomain>.ghe.com`（GitHub Enterprise Cloud 数据驻留域名，如 `octocorp.ghe.com`）
 - `github.*`，但排除 `github.com.*`
+- 由运维显式配置的 `KEEL_GITHUB_ENTERPRISE_HOSTS`（逗号或空白分隔，如 `git.corp.example,ghe.corp.example:8443`）
 
-其它 host（`gitlab.com`、`ghe.corp.example` 等）一律拒绝：provider 是 GitHub 专用，
-把非 GitHub 地址误当 GHES 只会把请求打到错误的服务。
-
-**owner / repo 校验**
-
-- owner：`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$`
-- repo：`^[A-Za-z0-9._-]+$`，且不为 `.` / `..`
-- path 归一后必须恰好两段；`.git` 只剥离一次
+其它未注册的任意 host（`gitlab.com`、未配置时的 `ghe.corp.example` 等）一律拒绝：
+provider 是 GitHub 专用，把非 GitHub 地址误当 GHES 只会把请求打到错误的服务。
 
 **API root 优先级**
 
 ```
 opts.apiRoot               （测试/显式注入，最高）
-  > KEEL_GITHUB_API_ROOT   （部署配置，构造时读一次）
-  > apiRootForHost(host)   （缺省推导）
+  > KEEL_GITHUB_API_ROOTS  （多主机按 host/authority 映射）
+  > KEEL_GITHUB_API_ROOT   （单主机部署覆盖；同一实例跨多主机复用时拒绝跨源错配）
+  > apiRootForRemote       （缺省推导）
 ```
 
 - `apiRootForHost('github.com')` → `https://api.github.com`
-- `apiRootForHost('<其它 host>')` → `https://<host>/api/v3`
-- 空白或非 `http(s)` 的 `apiRoot` / `KEEL_GITHUB_API_ROOT` **不是「未设置」**：
+- `apiRootForHost('<subdomain>.ghe.com')` → `https://api.<subdomain>.ghe.com`
+- `apiRootForHost('<其它 GHES host>')` → `https://<host>/api/v3`（`http://` 与显式非默认端口保持真实 scheme/port）
+- 空白或非 `http(s)` 的 `apiRoot` / `KEEL_GITHUB_API_ROOT` / `KEEL_GITHUB_API_ROOTS` **不是「未设置」**：
   返回 `WORKSPACE_ERROR`，绝不静默回退公网。
+- 重定向保护：`fetch(..., { redirect: 'manual' })` 拒绝任何跨源或降级重定向并返回 `AUTH_FAILED`，绝不转发 `Authorization` 头。
+- GHES 接口能力兼容：`listLinkedPullRequests`（`/timeline`）与 `listOpenBlockingIssueNumbers`（`/dependencies/blocked_by`）对 HTTP `404`/`410`/`501` 优雅回退空列表；必需检查（required checks）严格保持实证通过契约，不把缺失接口判为通过。
 
 ### 4. Validation & Error Matrix
 
@@ -226,16 +226,22 @@ export async function loadTaskRemoteUrl(taskId: string): Promise<Result<string |
 
 ### 3. Contracts
 
-**来源优先级（唯一事实源）**
+**来源优先级与多主机凭据隔离（唯一事实源）**
 
 ```
-非空 KEEL_GITHUB_TOKEN > 非空 GITHUB_TOKEN > gh auth token --hostname <host>
+1. KEEL_GITHUB_TOKENS（按 host/authority 精准查找，支持 JSON 或 host=token;...）
+2. KEEL_GITHUB_TOKEN_<NORMALIZED_HOST>
+3. 非 github.com：GH_ENTERPRISE_TOKEN / GITHUB_ENTERPRISE_TOKEN
+4. 仅 github.com（或未配置任何企业/多主机变量时的传统单机 github.*）：KEEL_GITHUB_TOKEN > GITHUB_TOKEN
+5. gh auth token --hostname <host>
 ```
 
+- **严格跨主机隔离**：`<subdomain>.ghe.com`、配置了 `KEEL_GITHUB_ENTERPRISE_HOSTS` 或存在任意 host 绑定配置时，禁止将全局 `GITHUB_TOKEN` / `KEEL_GITHUB_TOKEN` 发往企业 host。
 - 空白值等同未设置：`KEEL_GITHUB_TOKEN=''` 不得遮蔽 `GITHUB_TOKEN` 或 `gh` 登录态。
 - `gh` 用 `execFile`（无 shell，5s 超时）；gh 不存在 / 未登录 / 超时 / 输出空白
   一律返回 `undefined`，**不抛异常、不把 stderr 带出**（错误文本可能含凭据）。
-- 解析器无状态；缓存放在消费方实例（按 host），避免测试互相污染。
+- 解析器无状态；缓存放在消费方实例（按 host），避免测试互相污染，
+  也避免「token 轮换后进程仍拿旧值」的歧义。
 - token 会被 `trim()`；带空白的值不进 header。
 
 **消费方**
