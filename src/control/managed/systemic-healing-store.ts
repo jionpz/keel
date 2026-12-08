@@ -26,6 +26,8 @@ import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 import { blockPendingActionsInTx } from './action-control.js'
+import { isManualPauseEventRow, PAUSE_LIFECYCLE_EVENT_TYPES } from './liveness-policy.js'
+import { hasManualPauseEventInTx } from './liveness-store.js'
 import { findLatestVerifiedAppliedUpgradeForIncident } from './runtime-upgrade-store.js'
 import {
   type ActiveSystemicFaultSnapshot,
@@ -67,7 +69,12 @@ import {
 } from './systemic-healing-policy.js'
 import { assessTicketResumeWorktree } from './ticket-resume.js'
 import { workflowNodeForTicketInTx } from './ticket-scope.js'
-import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from './ticket-store.js'
+import {
+  assertManagedTicketStatusTransition,
+  objectRecord,
+  ticketEvent,
+  toIsoString,
+} from './ticket-store.js'
 import {
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
@@ -135,11 +142,6 @@ export interface SystemicIncidentRow {
   readonly resolved_at: string | null
 }
 
-function isoOrNull(val: unknown): string | null {
-  if (val === null || val === undefined) return null
-  return val instanceof Date ? val.toISOString() : String(val)
-}
-
 function mapIncidentRow(row: Record<string, unknown>): SystemicIncidentRow {
   const affectedRaw = row.affected_task_ids
   const affectedTaskIds = Array.isArray(affectedRaw)
@@ -169,14 +171,14 @@ function mapIncidentRow(row: Record<string, unknown>): SystemicIncidentRow {
     max_recovery_failures: Number(
       row.max_recovery_failures ?? DEFAULT_SYSTEMIC_MAX_RECOVERY_FAILURES,
     ),
-    next_probe_at: isoOrNull(row.next_probe_at),
-    wait_deadline_at: isoOrNull(row.wait_deadline_at),
+    next_probe_at: toIsoString(row.next_probe_at),
+    wait_deadline_at: toIsoString(row.wait_deadline_at),
     last_error: row.last_error === null ? null : String(row.last_error),
     lease_token: row.lease_token === null ? null : String(row.lease_token),
-    lease_until: isoOrNull(row.lease_until),
-    created_at: isoOrNull(row.created_at) ?? String(row.created_at),
-    updated_at: isoOrNull(row.updated_at) ?? String(row.updated_at),
-    resolved_at: isoOrNull(row.resolved_at),
+    lease_until: toIsoString(row.lease_until),
+    created_at: toIsoString(row.created_at) ?? String(row.created_at),
+    updated_at: toIsoString(row.updated_at) ?? String(row.updated_at),
+    resolved_at: toIsoString(row.resolved_at),
   }
 }
 
@@ -191,6 +193,7 @@ export function sanitizeSystemicText(raw: string, maxLen = 1000): string {
     .replace(/\/home\/[^\s"'`),;]+/g, '<local-path>')
     .replace(/\/private\/tmp\/[^\s"'`),;]+/g, '<temp-workspace>')
     .replace(/\/tmp\/[^\s"'`),;]+/g, '<temp-workspace>')
+    .replace(/[A-Za-z]:\\[^\s"'`),;]+/g, '<local-path>')
     .slice(0, maxLen)
 }
 
@@ -378,29 +381,29 @@ export async function findActiveSystemicCandidatesInTx(
          SELECT e.type, e.payload
          FROM managed_ticket_event e
          WHERE e.task_id = t.id
-           AND e.type IN (
-             'ManagedTicketPaused','ManagedTicketResumed','ManagedTicketDecisionAnswered',
-             'ManagedTicketDecisionOverridden','ManagedTicketDecisionDelegated',
-             'ManagedSupervisorActionExecuted','ManagedSupervisorDeterministicRecovery',
-             'ManagedSupervisorSystemicIssueLinked','ManagedSupervisorSystemicIssueReconciled'
-           )
+           AND e.type = ANY($4::text[])
          ORDER BY e.seq DESC LIMIT 1
        ) pause_info ON true
        WHERE t.handoff->'supervision'->'active_systemic_fault'->>'fingerprint' = $1
          AND ($2::uuid IS NULL OR t.repo_id = $2)
          AND t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
        ORDER BY t.id ASC`,
-      [input.fingerprint, input.scopeRepoId, MEANINGFUL_OR_PAUSE_SEQ_EVENT_TYPES],
+      [
+        input.fingerprint,
+        input.scopeRepoId,
+        MEANINGFUL_OR_PAUSE_SEQ_EVENT_TYPES,
+        [...PAUSE_LIFECYCLE_EVENT_TYPES],
+      ],
     )
   ).rows
 
   const nowMs = Date.parse(input.now) || Date.now()
   const eligible: ManagedTicketTask[] = []
   for (const row of rows) {
-    const pausePayload = objectRecord(row.latest_pause_payload)
-    const hasManualPauseEvent =
-      row.latest_pause_type === 'ManagedTicketPaused' &&
-      (pausePayload === null || typeof pausePayload.code !== 'string')
+    const hasManualPauseEvent = isManualPauseEventRow({
+      type: row.latest_pause_type,
+      payload: row.latest_pause_payload,
+    })
     const activeFault = readActiveSystemicFaultFromHandoff(row.handoff)
     const leaseUntilMs = row.lease_until === null ? null : Date.parse(row.lease_until)
     const verdict = isCandidateTaskEligibleForSystemicLink({
@@ -507,24 +510,7 @@ async function stampSystemicWaitInTx(
         [locked.id, MEANINGFUL_OR_PAUSE_SEQ_EVENT_TYPES],
       )
     ).rows[0]
-    const latestPauseRow = (
-      await c.query<{ type: string; payload: unknown }>(
-        `SELECT type, payload FROM managed_ticket_event
-         WHERE task_id=$1
-           AND type IN (
-             'ManagedTicketPaused','ManagedTicketResumed','ManagedTicketDecisionAnswered',
-             'ManagedTicketDecisionOverridden','ManagedTicketDecisionDelegated',
-             'ManagedSupervisorActionExecuted','ManagedSupervisorDeterministicRecovery',
-             'ManagedSupervisorSystemicIssueLinked','ManagedSupervisorSystemicIssueReconciled'
-           )
-         ORDER BY seq DESC LIMIT 1`,
-        [locked.id],
-      )
-    ).rows[0]
-    const pausePayload = objectRecord(latestPauseRow?.payload)
-    const hasManualPauseEvent =
-      latestPauseRow?.type === 'ManagedTicketPaused' &&
-      (pausePayload === null || typeof pausePayload.code !== 'string')
+    const hasManualPauseEvent = await hasManualPauseEventInTx(c, locked.id)
     const activeFault = readActiveSystemicFaultFromHandoff(locked.handoff)
     const leaseUntilMs = locked.lease_until === null ? null : Date.parse(locked.lease_until)
     const nowMs = Date.parse(input.now) || Date.now()

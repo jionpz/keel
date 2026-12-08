@@ -22,15 +22,29 @@ import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { ManagedTicketDecisionRunner } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
-import { ZERO_USAGE } from '../../contracts/types.js'
+import { type Context, ZERO_USAGE } from '../../contracts/types.js'
 import { CLAUDE_TOOL_INVENTORY_2_1_314 } from '../../execution/adapters/claude-code.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
-import type { JstackRoutePackage } from '../../generated/managed.js'
+import type {
+  DecisionRequest,
+  DelegationPolicyVersion,
+  JstackRoutePackage,
+  TianwenDecision,
+} from '../../generated/managed.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { listDelegationPolicies, openDecisionRequestForTicket } from './decision-store.js'
+import { buildHumanReevalStamp, filterActiveDelegationPolicies } from './escalation-policy.js'
+import {
+  isManualPauseError,
+  isManualPauseEventRow,
+  normalizedErrorCode,
+} from './liveness-policy.js'
+import { mergeSupervisionHandoffJson, readSupervisionState } from './supervisor-handoff.js'
 import { reconcileSystemicIncidents } from './systemic-healing-store.js'
+import { buildTianwenProposal, DEFAULT_TIANWEN_FAILOVER_POLICY } from './tianwen-failover-policy.js'
+import { runTianwenDecisionWithFailover } from './tianwen-runner.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { getManagedTicket } from './ticket-runtime.js'
 import {
@@ -786,5 +800,241 @@ describe('#393 天问监督器与系统自愈并发锁序及不变量回归', ()
     expect(budgetConsumedOut.ok && budgetConsumedOut.value?.status).toBe('FAILED')
     const afterConsumed = await getManagedTicket(fx.taskId)
     expect(afterConsumed.ok && afterConsumed.value.status).toBe('FAILED')
+  })
+
+  it('5. 共享 tianwen-runner 一致性：Schema 纠错反馈注入、备用 profile 切换、成本上限熔断与提案构造', async () => {
+    const baseCtx: Context = {
+      context_id: randomUUID(),
+      recipe_id: 'managed-ticket/tianwen-supervisor',
+      recipe_version: '1',
+      sections: [
+        {
+          id: 'role',
+          content: 'test',
+          source_ref: 'fixed:test',
+          source_kind: 'fixed',
+          priority: 'required',
+          tokens: 1,
+        },
+      ],
+      total_tokens: 1,
+      dropped: [],
+    }
+    const validDecision: TianwenDecision = {
+      recommendation: 'answer',
+      answer_option_id: 'opt-1',
+      operator_summary: '测试恢复',
+      rationale: '已核对持久化事实并确认可重放',
+      basis_refs: [{ kind: 'delegation_policy', id: randomUUID(), version: 1 }],
+      assumptions: [],
+      alternatives: [],
+      unresolved_conflicts: [],
+      missing_authority: [],
+    }
+
+    // 5a: 瞬态 429 后切换到授权备用 profile，再遇 Schema 失败注入 validation_feedback 后纠错成功
+    let calls = 0
+    const runnerCalls: {
+      attemptId: string
+      preferred: readonly string[]
+      hasFeedback: boolean
+      formatAttempt: number | undefined
+    }[] = []
+    const resOk = await runTianwenDecisionWithFailover({
+      decide: async (input) => {
+        calls++
+        runnerCalls.push({
+          attemptId: input.attempt_id,
+          preferred: input.failover?.preferred_profiles ?? [],
+          hasFeedback: input.context.sections.some((s) => s.id === 'tianwen_validation_feedback'),
+          formatAttempt: input.failover?.format_attempt,
+        })
+        if (calls === 1) {
+          return {
+            ok: false,
+            error: makeError('HARNESS_UNAVAILABLE', '429 rate limit exceeded'),
+            usage: { tokens_in: 10, tokens_out: 0, cost_usd: 0.05, cost_basis: 'billed' },
+          }
+        }
+        if (calls === 2) {
+          return {
+            ok: true,
+            value: {
+              output: { schema_version: '1.0', invalid: true } as unknown as TianwenDecision,
+              usage: { tokens_in: 20, tokens_out: 10, cost_usd: 0.05, cost_basis: 'billed' },
+            },
+          }
+        }
+        return {
+          ok: true,
+          value: {
+            output: validDecision,
+            usage: { tokens_in: 30, tokens_out: 20, cost_usd: 0.05, cost_basis: 'billed' },
+          },
+        }
+      },
+      attemptId: 'att-base',
+      taskId: 'task-1',
+      repoId: 'repo-1',
+      workspacePath: '/tmp/ws',
+      context: baseCtx,
+      nowIso: NOW,
+      allowedProfiles: ['backup-a', 'backup-b'],
+      cooldownUntilByRoute: { 'profile:backup-a': '2099-01-01T00:00:00.000Z' },
+      failoverPolicy: DEFAULT_TIANWEN_FAILOVER_POLICY,
+      enableLeaseRenewal: false,
+      feedbackSourceRef: 'control:test:feedback',
+    })
+    expect(resOk.decision).toEqual(validDecision)
+    expect(resOk.selectedRoute).toBe('profile:backup-b')
+    expect(resOk.switchedFrom).toEqual(['primary', 'profile:backup-b'])
+    expect(resOk.failedRoutes).toEqual(['primary'])
+    expect(resOk.roundCostUsd).toBe(0.15)
+    expect(resOk.roundUsage.tokens_in).toBe(60)
+    expect(runnerCalls[1]?.preferred).toEqual(['backup-b'])
+    expect(runnerCalls[1]?.hasFeedback).toBe(false)
+    expect(runnerCalls[2]?.hasFeedback).toBe(true)
+    expect(runnerCalls[2]?.formatAttempt).toBe(1)
+
+    // 5b: priorCostUsd + roundCostUsd 触达 maxCostUsd 时停止继续重试/切换
+    let cappedCalls = 0
+    const resCapped = await runTianwenDecisionWithFailover({
+      decide: async () => {
+        cappedCalls++
+        return {
+          ok: false,
+          error: makeError('HARNESS_UNAVAILABLE', '429'),
+          usage: { tokens_in: 10, tokens_out: 0, cost_usd: 0.1, cost_basis: 'billed' },
+        }
+      },
+      attemptId: 'att-cap',
+      taskId: 'task-1',
+      repoId: 'repo-1',
+      workspacePath: '/tmp/ws',
+      context: baseCtx,
+      nowIso: NOW,
+      allowedProfiles: ['backup-b'],
+      priorCostUsd: 0.4,
+      failoverPolicy: DEFAULT_TIANWEN_FAILOVER_POLICY,
+      enableLeaseRenewal: false,
+    })
+    expect(cappedCalls).toBe(1)
+    expect(resCapped.decision).toBeNull()
+
+    // 5c: buildTianwenProposal 绑定 Control 持久化 request 字段
+    const req: DecisionRequest = {
+      schema_version: '1.0',
+      id: randomUUID(),
+      revision: 3,
+      project_id: randomUUID(),
+      repo_id: randomUUID(),
+      decision_key: 'k',
+      kind: 'recovery',
+      question: 'q',
+      options: [{ id: 'opt-1', text: 'o' }],
+      constraints: [],
+      missing_information: [],
+      impact: { environment: 'local', reversibility: 'reversible', affected_resources: [] },
+      action_category: 'supervisor_recovery',
+      input_digest: 'e'.repeat(64),
+      idempotency_key: 'idemp-test',
+      status: 'PROCESSING',
+      created_at: NOW,
+    }
+    const prop = buildTianwenProposal(req, validDecision)
+    expect(prop.request_id).toBe(req.id)
+    expect(prop.request_revision).toBe(3)
+    expect(prop.input_digest).toBe('e'.repeat(64))
+    expect(prop.claimed_evidence_grade).toBe('E0')
+  })
+
+  it('6. 合并后的纯判定规则（人工暂停事件/策略过滤/再评估标记/handoff 补丁）与原语义等价', () => {
+    // 6a: 人工暂停判定
+    expect(isManualPauseError('PAUSED_BY_USER: operator stopped')).toBe(true)
+    expect(isManualPauseError('CHECK_REOBSERVE_EXHAUSTED: timeout')).toBe(false)
+    expect(isManualPauseEventRow({ type: 'ManagedTicketPaused', payload: null })).toBe(true)
+    expect(isManualPauseEventRow({ type: 'ManagedTicketPaused', payload: { code: '' } })).toBe(true)
+    expect(
+      isManualPauseEventRow({ type: 'ManagedTicketPaused', payload: { code: 'STALL_AUTO' } }),
+    ).toBe(false)
+    expect(isManualPauseEventRow({ type: 'ManagedTicketResumed', payload: null })).toBe(false)
+    expect(normalizedErrorCode('ERR_ONE: detail line')).toBe('ERR_ONE')
+    expect(normalizedErrorCode(null)).toBe('UNKNOWN')
+
+    // 6b: filterActiveDelegationPolicies 仅保留 owner 非空、未撤销/取代且在有效期内的策略
+    const makePol = (extra: Record<string, string | undefined> = {}): DelegationPolicyVersion => ({
+      schema_version: '1.0',
+      id: randomUUID(),
+      policy_id: 'p1',
+      version: 1,
+      project_id: randomUUID(),
+      rules: [],
+      valid_from: extra.valid_from ?? '2026-12-01T00:00:00.000Z',
+      approved_by_owner: extra.approved_by_owner ?? 'owner-alice',
+      approved_at: '2026-12-01T00:00:00.000Z',
+      created_at: '2026-12-01T00:00:00.000Z',
+      ...(extra.revoked_at === undefined ? {} : { revoked_at: extra.revoked_at }),
+      ...(extra.superseded_by === undefined ? {} : { superseded_by: extra.superseded_by }),
+      ...(extra.valid_until === undefined ? {} : { valid_until: extra.valid_until }),
+    })
+    const active = makePol({})
+    const revoked = makePol({ revoked_at: NOW })
+    const superseded = makePol({ superseded_by: randomUUID() })
+    const expired = makePol({ valid_until: '2026-12-02T00:00:00.000Z' })
+    const future = makePol({ valid_from: '2099-01-01T00:00:00.000Z' })
+    const blankOwner = makePol({ approved_by_owner: '  ' })
+    expect(
+      filterActiveDelegationPolicies(
+        [active, revoked, superseded, expired, future, blankOwner],
+        NOW,
+      ).map((p) => p.id),
+    ).toEqual([active.id])
+
+    // 6c: buildHumanReevalStamp + handoff patch 往返保留同请求标签并在新请求时重置
+    const req1 = randomUUID()
+    const existingStamp = buildHumanReevalStamp({
+      existing: null,
+      requestId: req1,
+      revision: 1,
+      now: NOW,
+      attribution: 'delegatable_within_policy',
+      lastReason: 'r1',
+      repoConfigTag: 'rc1',
+      policyEpochTag: 'pe1',
+      factEpochTag: 'fe1',
+      sqlEpochTag: 'se1',
+      reevalCount: 2,
+      deterministicRecheckCount: 3,
+      seenFactFingerprints: ['fp-a'],
+    })
+    const updatedSameReq = buildHumanReevalStamp({
+      existing: existingStamp,
+      requestId: req1,
+      revision: 2,
+      now: NOW,
+      attribution: 'missing_or_denied_authority',
+      lastReason: 'r2',
+      sqlEpochTag: 'se2',
+    })
+    expect(updatedSameReq.repo_config_tag).toBe('rc1')
+    expect(updatedSameReq.reeval_count).toBe(2)
+    expect(updatedSameReq.deterministic_recheck_count).toBe(3)
+    expect(updatedSameReq.seen_fact_fingerprints).toEqual(['fp-a'])
+
+    const resetNewReq = buildHumanReevalStamp({
+      existing: existingStamp,
+      requestId: randomUUID(),
+      revision: 1,
+      now: NOW,
+      attribution: 'missing_or_denied_authority',
+      lastReason: 'r3',
+    })
+    expect(resetNewReq.repo_config_tag).toBe('')
+    expect(resetNewReq.reeval_count).toBe(0)
+
+    const handoffJson = mergeSupervisionHandoffJson({}, { humanReeval: updatedSameReq })
+    const readBack = readSupervisionState(JSON.parse(handoffJson))
+    expect(readBack.human_reeval?.sql_epoch_tag).toBe('se2')
+    expect(readBack.human_reeval?.reeval_count).toBe(2)
   })
 })

@@ -73,6 +73,13 @@ export function objectRecord(value: unknown): Record<string, unknown> | null {
     : null
 }
 
+export function toIsoString(value: unknown): string | null {
+  if (value === null || value === undefined) return null
+  if (value instanceof Date) return value.toISOString()
+  if (typeof value === 'string') return value
+  return String(value)
+}
+
 export function eventPayload(value: unknown): Record<string, unknown> {
   return objectRecord(value) ?? {}
 }

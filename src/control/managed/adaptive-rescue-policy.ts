@@ -9,10 +9,15 @@
  */
 
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { matchesProtectedPath } from '../../shared/redline-policy.js'
 import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
-import { pureScopeAllows, scopePathsOverlap } from './escalation-policy.js'
+import {
+  filterActiveDelegationPolicies,
+  pureScopeAllows,
+  scopePathsOverlap,
+} from './escalation-policy.js'
 
 export const ADAPTIVE_COOLDOWN_ERROR_PREFIX = 'ADAPTIVE_RESCUE_COOLDOWN:'
 export const DEPENDENCY_WAIT_ERROR_PREFIX = 'DEPENDENCY_WAIT:'
@@ -1182,4 +1187,108 @@ export function validateControlledReplanSpec(input: {
     union_scope_paths: [...unionScopes],
     covered_parent_acceptance: coveredParent,
   })
+}
+
+export interface ReplanBudgetInheritance {
+  readonly root_task_id: string
+  readonly root_workflow_id: string | null
+  readonly inherited_cost_usd: number
+  readonly inherited_tokens: number
+  readonly inherited_rescues: number
+  readonly strategy_fingerprint: string
+}
+
+export function readReplanBudgetInheritance(handoff: unknown): ReplanBudgetInheritance | null {
+  const root =
+    handoff !== null && typeof handoff === 'object' && !Array.isArray(handoff)
+      ? (handoff as Record<string, unknown>)
+      : null
+  const raw =
+    root?.replan_budget_inheritance !== null &&
+    typeof root?.replan_budget_inheritance === 'object' &&
+    !Array.isArray(root?.replan_budget_inheritance)
+      ? (root.replan_budget_inheritance as Record<string, unknown>)
+      : null
+  if (raw === null || typeof raw.root_task_id !== 'string') return null
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+  return {
+    root_task_id: raw.root_task_id,
+    root_workflow_id: typeof raw.root_workflow_id === 'string' ? raw.root_workflow_id : null,
+    inherited_cost_usd: Math.max(0, num(raw.inherited_cost_usd) ?? 0),
+    inherited_tokens: Math.max(0, num(raw.inherited_tokens) ?? 0),
+    inherited_rescues: Math.max(0, num(raw.inherited_rescues) ?? 0),
+    strategy_fingerprint:
+      typeof raw.strategy_fingerprint === 'string' ? raw.strategy_fingerprint : '',
+  }
+}
+
+export function deriveOwnerHardBudgetCaps(input: {
+  readonly allPolicies: readonly DelegationPolicyVersion[]
+  readonly now: string
+  readonly taskMaxAttempts: number
+  readonly config?: AdaptiveRescuePolicyConfig
+}): OwnerHardBudgetCaps {
+  const cfg = input.config ?? DEFAULT_ADAPTIVE_RESCUE_POLICY
+  const activePolicies = filterActiveDelegationPolicies(input.allPolicies, input.now)
+  const matchingRules = activePolicies
+    .flatMap((p) => p.rules)
+    .filter(
+      (r) =>
+        r.mode === 'delegated' &&
+        (r.actions.includes('supervisor_recovery') || r.actions.includes('*')),
+    )
+
+  if (matchingRules.length === 0) {
+    return {
+      maxCostUsd: null,
+      maxTokens: null,
+      maxAttempts: input.taskMaxAttempts,
+      maxDurationMs: cfg.defaultMaxDurationMs,
+      maxConcurrentRescuesPerRepo: cfg.defaultMaxConcurrentRescuesPerRepo,
+      absoluteMaxRescuesPerTask: cfg.absoluteMaxRescuesPerTask,
+      maxTotalRecoveryActions: cfg.defaultMaxTotalRecoveryActions,
+      policyAvailable: false,
+      policyRevokedOrMissingReason: input.allPolicies.some((p) => p.revoked_at !== undefined)
+        ? '监督委托策略已被所有者撤销，停止自动续跑并交由人工处理'
+        : '缺少有效 supervisor_recovery 委托策略，停止自动续跑并交由人工处理',
+    }
+  }
+
+  const supRules = matchingRules.filter((r) => r.actions.includes('supervisor_recovery'))
+  const sourceRules = supRules.length > 0 ? supRules : matchingRules
+
+  let minCost: number | null = null
+  let minTokens: number | null = null
+  let maxRuleAttempts: number | null = null
+  for (const r of sourceRules) {
+    if (r.budget_limits.max_cost_usd !== undefined) {
+      minCost =
+        minCost === null
+          ? r.budget_limits.max_cost_usd
+          : Math.min(minCost, r.budget_limits.max_cost_usd)
+    }
+    if (r.budget_limits.max_tokens !== undefined) {
+      minTokens =
+        minTokens === null
+          ? r.budget_limits.max_tokens
+          : Math.min(minTokens, r.budget_limits.max_tokens)
+    }
+    if (r.budget_limits.max_attempts !== undefined) {
+      maxRuleAttempts =
+        maxRuleAttempts === null
+          ? r.budget_limits.max_attempts
+          : Math.max(maxRuleAttempts, r.budget_limits.max_attempts)
+    }
+  }
+
+  return {
+    maxCostUsd: minCost,
+    maxTokens: minTokens,
+    maxAttempts: maxRuleAttempts ?? input.taskMaxAttempts,
+    maxDurationMs: cfg.defaultMaxDurationMs,
+    maxConcurrentRescuesPerRepo: cfg.defaultMaxConcurrentRescuesPerRepo,
+    absoluteMaxRescuesPerTask: cfg.absoluteMaxRescuesPerTask,
+    maxTotalRecoveryActions: cfg.defaultMaxTotalRecoveryActions,
+    policyAvailable: true,
+  }
 }

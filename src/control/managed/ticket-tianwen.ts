@@ -10,14 +10,11 @@ import type {
   DecisionResolution,
   JstackTicketPackage,
   ManagedTicketStageResult,
-  TianwenDecision,
-  TianwenProposal,
 } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { readTaskObservedFacts } from './budget-evidence.js'
-import { validateTianwenDecision } from './decision-protocol.js'
 import {
   decisionContinues,
   escalateDecisionRequestInTx,
@@ -32,16 +29,16 @@ import {
   retrieveActiveProjectDecisionsInTx,
 } from './project-decision-query.js'
 import {
+  buildTianwenProposal,
   classifyTianwenFailure,
   DEFAULT_TIANWEN_FAILOVER_POLICY,
   decideFailoverAction,
-  isTransientTianwenFailure,
   readTianwenFailoverState,
-  selectAuthorizedFailoverProfiles,
   type TianwenFailoverPolicy,
   type TianwenFailoverState,
   type TianwenFailureCategory,
 } from './tianwen-failover-policy.js'
+import { runTianwenDecisionWithFailover } from './tianwen-runner.js'
 import { validateTicketPackage } from './ticket-protocol.js'
 import {
   applyApprovedScopeExpansionInTx,
@@ -219,37 +216,6 @@ async function buildTianwenContext(
   }
 }
 
-function proposalFrom(request: DecisionRequest, decision: TianwenDecision): TianwenProposal {
-  return {
-    schema_version: '1.0',
-    request_id: request.id,
-    request_revision: request.revision,
-    input_digest: request.input_digest,
-    recommendation: decision.recommendation,
-    ...(decision.answer_option_id === undefined
-      ? {}
-      : { answer_option_id: decision.answer_option_id }),
-    ...(decision.operator_summary === undefined
-      ? {}
-      : { operator_summary: decision.operator_summary }),
-    rationale: decision.rationale,
-    claimed_evidence_grade: 'E0',
-    basis_refs: decision.basis_refs,
-    observed_fact_refs: decision.observed_fact_refs ?? [],
-    assumptions: decision.assumptions,
-    alternatives: decision.alternatives,
-    unresolved_conflicts: decision.unresolved_conflicts,
-    missing_authority: decision.missing_authority,
-    ...(decision.validation_plan === undefined
-      ? {}
-      : { validation_plan: decision.validation_plan }),
-    ...(decision.rollback_plan === undefined ? {} : { rollback_plan: decision.rollback_plan }),
-    ...(decision.supervision_plan === undefined
-      ? {}
-      : { supervision_plan: decision.supervision_plan }),
-  }
-}
-
 async function lockClaimedTianwenTask(
   c: PoolClient,
   taskId: string,
@@ -286,27 +252,6 @@ async function clearClaimedTianwenLease(
      WHERE id=$1 AND status='WAITING_HUMAN' AND lease_token=$2`,
     [taskId, attemptId, now],
   )
-}
-
-function withTicketValidationFeedback(context: Context, feedback: string): Context {
-  const trimmed = feedback.trim().slice(0, 1200)
-  const tokenEstimate = Math.ceil(trimmed.length / 4)
-  if (context.total_tokens + tokenEstimate > 60_000) return context
-  return {
-    ...context,
-    total_tokens: context.total_tokens + tokenEstimate,
-    sections: [
-      ...context.sections.filter((s) => s.id !== 'tianwen_validation_feedback'),
-      {
-        id: 'tianwen_validation_feedback',
-        content: trimmed,
-        source_ref: 'control:ticket-tianwen:validation-feedback',
-        source_kind: 'fixed',
-        priority: 'required',
-        tokens: tokenEstimate,
-      },
-    ],
-  }
 }
 
 async function finalizeUnavailable(
@@ -464,22 +409,6 @@ async function claimTianwenInput(
   })
 }
 
-async function renewTianwenLease(
-  taskId: string,
-  attemptId: string,
-  leaseSeconds: number,
-): Promise<boolean> {
-  return asRole('keel_control', async (c) => {
-    const res = await c.query(
-      `UPDATE managed_ticket_task
-       SET lease_until=clock_timestamp() + $3 * interval '1 second'
-       WHERE id=$1 AND status='WAITING_HUMAN' AND lease_token=$2 AND lease_until > clock_timestamp()`,
-      [taskId, attemptId, leaseSeconds],
-    )
-    return res.rowCount === 1
-  })
-}
-
 export async function runTicketTianwen(
   decide: ManagedTicketDecisionRunner,
   requestId: string,
@@ -505,177 +434,41 @@ export async function runTicketTianwen(
   const failoverKey = sha256CanonicalJson({ request_id: request.id, revision: request.revision })
   const rawPrevFailover = readTianwenFailoverState(objectRecord(task.handoff)?.tianwen_failover)
   const prevFailover = rawPrevFailover?.idempotency_key === failoverKey ? rawPrevFailover : null
-  const authorizedProfiles = selectAuthorizedFailoverProfiles({
-    allowedProfiles: options.allowedProfiles ?? [],
-    ...(prevFailover === null ? {} : { cooldownByRoute: prevFailover.cooldown_until_by_route }),
+
+  const runResult = await runTianwenDecisionWithFailover({
+    decide,
+    attemptId,
+    taskId: task.id,
+    repoId: task.repo_id,
+    workspacePath: task.worktree_path,
+    context,
     nowIso: now,
+    allowedProfiles: options.allowedProfiles ?? [],
+    ...(prevFailover === null
+      ? {}
+      : { cooldownUntilByRoute: prevFailover.cooldown_until_by_route }),
+    ...(prevFailover === null ? {} : { priorCostUsd: prevFailover.total_cost_usd }),
+    failoverPolicy,
+    enableLeaseRenewal: true,
+    feedbackSourceRef: 'control:ticket-tianwen:validation-feedback',
   })
-  const cooldownRoutes = Object.entries(prevFailover?.cooldown_until_by_route ?? {})
-    .filter(([, until]) => Date.parse(until) > Date.parse(now))
-    .map(([route]) => route)
 
-  const renewIntervalMs = Math.max(1_000, Math.floor((leaseSeconds * 1_000) / 3))
-  const renewTimer = setInterval(() => {
-    void renewTianwenLease(task.id, attemptId, leaseSeconds).catch(() => undefined)
-  }, renewIntervalMs)
-  renewTimer.unref?.()
-
-  let outcome: Awaited<ReturnType<ManagedTicketDecisionRunner>> = {
-    ok: false,
-    error: makeError('HARNESS_UNAVAILABLE', '未执行天问决策'),
-    usage: ZERO_USAGE,
-  }
-  let checked: ReturnType<typeof validateTianwenDecision> | null = null
-  let roundCostUsd = 0
-  let roundUsage: Usage = ZERO_USAGE
-  let roundTryCount = 0
-  let formatRetriesThisTurn = 0
-  const switchedFromSet: string[] = []
-  const failedRoutesSet: string[] = []
-  let finalSelectedRoute: string | undefined
-
-  const invokeOnce = async (
-    ctx: Context,
-    opts: {
-      readonly preferredProfiles: readonly string[]
-      readonly validationFeedback?: string
-      readonly formatAttempt?: number
-    },
-  ): Promise<Awaited<ReturnType<ManagedTicketDecisionRunner>>> => {
-    const idx = roundTryCount++
-    try {
-      return await decide({
-        attempt_id: idx === 0 ? attemptId : `${attemptId}-r${idx}`,
-        task_id: task.id,
-        repo_id: task.repo_id,
-        workspace_path: task.worktree_path,
-        context: ctx,
-        failover: {
-          ...(opts.preferredProfiles.length > 0
-            ? { preferred_profiles: opts.preferredProfiles }
-            : {}),
-          ...(cooldownRoutes.length > 0 ? { cooldown_routes: cooldownRoutes } : {}),
-          ...(opts.validationFeedback === undefined
-            ? {}
-            : { validation_feedback: opts.validationFeedback }),
-          ...(opts.formatAttempt === undefined ? {} : { format_attempt: opts.formatAttempt }),
-        },
-      })
-    } catch (error) {
-      return {
-        ok: false,
-        error: makeError('HARNESS_UNAVAILABLE', errorMessage(error)),
-        usage: ZERO_USAGE,
-      }
-    }
-  }
-
-  const recordOutcome = (res: Awaited<ReturnType<ManagedTicketDecisionRunner>>) => {
-    const u = res.ok ? res.value.usage : res.usage
-    roundUsage = {
-      tokens_in: (roundUsage.tokens_in ?? 0) + (u.tokens_in ?? 0),
-      tokens_out: (roundUsage.tokens_out ?? 0) + (u.tokens_out ?? 0),
-      cost_usd: Number(((roundUsage.cost_usd ?? 0) + (u.cost_usd ?? 0)).toFixed(6)),
-      cost_basis:
-        roundUsage.cost_basis === 'billed' || u.cost_basis === 'billed' ? 'billed' : 'estimated',
-    }
-    roundCostUsd = roundUsage.cost_usd ?? 0
-    const meta = res.ok ? res.value.route_meta : res.route_meta
-    if (meta !== undefined) {
-      finalSelectedRoute = meta.selected_route
-      for (const s of meta.switched_from) {
-        if (!switchedFromSet.includes(s)) switchedFromSet.push(s)
-      }
-      for (const att of meta.attempts) {
-        if (!att.ok && !failedRoutesSet.includes(att.route)) failedRoutesSet.push(att.route)
-      }
-    }
-  }
-
-  try {
-    let currentCtx = context
-    let profileCursor = 0
-    let remainingProfiles = authorizedProfiles
-
-    for (let guard = 0; guard < 16; guard++) {
-      outcome = await invokeOnce(currentCtx, {
-        preferredProfiles: remainingProfiles,
-        ...(formatRetriesThisTurn > 0 ? { formatAttempt: formatRetriesThisTurn } : {}),
-      })
-      recordOutcome(outcome)
-
-      if (outcome.ok) {
-        checked = validateTianwenDecision(outcome.value.output)
-        if (checked.ok) break
-
-        const projectedCost = (prevFailover?.total_cost_usd ?? 0) + roundCostUsd
-        if (
-          formatRetriesThisTurn < failoverPolicy.maxFormatRetriesPerTurn &&
-          projectedCost < failoverPolicy.maxCostUsd
-        ) {
-          formatRetriesThisTurn++
-          switchedFromSet.push(finalSelectedRoute ?? 'primary(schema_retry)')
-          currentCtx = withTicketValidationFeedback(
-            context,
-            `上轮决策未通过 Schema 校验：${checked.error.detail}。请仅输出严格符合 schema 的 JSON。`,
-          )
-          continue
-        }
-        break
-      }
-
-      const category = classifyTianwenFailure(outcome.error)
-      const hasRouteMeta = outcome.route_meta !== undefined
-      const projectedCost = (prevFailover?.total_cost_usd ?? 0) + roundCostUsd
-
-      if (
-        !hasRouteMeta &&
-        isTransientTianwenFailure(category) &&
-        profileCursor < authorizedProfiles.length &&
-        projectedCost < failoverPolicy.maxCostUsd
-      ) {
-        const nextProfile = authorizedProfiles[profileCursor++]
-        if (nextProfile !== undefined) {
-          switchedFromSet.push(
-            profileCursor === 1 ? 'primary' : (authorizedProfiles[profileCursor - 2] ?? 'primary'),
-          )
-          failedRoutesSet.push(
-            profileCursor === 1 ? 'primary' : (authorizedProfiles[profileCursor - 2] ?? 'primary'),
-          )
-          remainingProfiles = [nextProfile]
-          finalSelectedRoute = `profile:${nextProfile}`
-          continue
-        }
-      }
-
-      if (
-        !hasRouteMeta &&
-        category === 'format_or_schema_invalid' &&
-        formatRetriesThisTurn < failoverPolicy.maxFormatRetriesPerTurn &&
-        projectedCost < failoverPolicy.maxCostUsd
-      ) {
-        formatRetriesThisTurn++
-        switchedFromSet.push(finalSelectedRoute ?? 'primary(protocol_retry)')
-        currentCtx = withTicketValidationFeedback(
-          context,
-          `上轮输出格式失败：${outcome.error.detail}。请严格仅输出有效 JSON。`,
-        )
-        continue
-      }
-      break
-    }
-  } finally {
-    clearInterval(renewTimer)
-  }
+  const {
+    outcome,
+    decision: validDecision,
+    validationErrorDetail,
+    roundUsage,
+    roundCostUsd,
+    selectedRoute: finalSelectedRoute,
+    switchedFrom: switchedFromSet,
+    failedRoutes: failedRoutesSet,
+  } = runResult
 
   const settleNow = nowFn()
-  if (!outcome.ok || checked === null || !checked.ok) {
+  if (!outcome.ok || validDecision === null) {
     const failureError = !outcome.ok
       ? outcome.error
-      : makeError(
-          'SCHEMA_VIOLATION',
-          checked?.ok === false ? checked.error.detail : '未知天问决策校验失败',
-        )
+      : makeError('SCHEMA_VIOLATION', validationErrorDetail ?? '未知天问决策校验失败')
     const category = classifyTianwenFailure(failureError)
     const failoverDecision = decideFailoverAction({
       previousState: prevFailover,
@@ -684,7 +477,7 @@ export async function runTicketTianwen(
       detail: failureError.detail,
       roundCostUsd,
       failedRoutes:
-        failedRoutesSet.length > 0 ? failedRoutesSet : [finalSelectedRoute ?? 'primary'],
+        failedRoutesSet.length > 0 ? [...failedRoutesSet] : [finalSelectedRoute ?? 'primary'],
       originalError: task.last_error,
       nowIso: settleNow,
       policy: failoverPolicy,
@@ -759,7 +552,7 @@ export async function runTicketTianwen(
     const currentRequest = await getDecisionRequest(requestId, revision, c)
     if (currentRequest === null || currentRequest.status !== 'PROCESSING')
       return err(makeError('CONFLICT', 'decision request 已发生变化'))
-    const proposal = proposalFrom(currentRequest, checked.value)
+    const proposal = buildTianwenProposal(currentRequest, validDecision)
     const submitted = await submitTianwenProposalInTx(
       c,
       currentRequest.id,

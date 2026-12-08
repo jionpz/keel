@@ -22,6 +22,7 @@ import { asRole } from '../../fact/db.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { lockIssueOwnership } from '../issue-ownership.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
+import { isManualPauseError } from './liveness-policy.js'
 import {
   isManagedWorkflowTerminal,
   type ManagedWorkflowTrigger,
@@ -969,6 +970,7 @@ export async function syncWorkflowOnTaskResumeInTx(
   }
 
   const wfErr = bound.workflow_last_error ?? ''
+  // resumeManagedTicket 需唤醒因子节点 PAUSED: <reason> 聚合挂起的工作流，仅显式工作流人工暂停保持阻塞
   if (
     bound.workflow_status !== 'PAUSED' ||
     wfErr.startsWith('PAUSED_BY_USER') ||
@@ -1057,11 +1059,7 @@ export async function isolateWorkflowNodeOnNonBusinessExitInTx(
   ).rows[0]
   if (wf === undefined) return
 
-  const wfErr = wf.last_error ?? ''
-  const isManualWfPause =
-    wfErr.startsWith('PAUSED:') ||
-    wfErr.startsWith('PAUSED_BY_USER') ||
-    wfErr.startsWith('MANUALLY_PAUSED')
+  const isManualWfPause = isManualPauseError(wf.last_error)
 
   const siblings = (
     await c.query<{ status: string }>(
@@ -1116,4 +1114,133 @@ export async function isolateWorkflowNodeOnNonBusinessExitInTx(
     clearLease: true,
     updatedAt: now,
   })
+}
+
+export async function readParentWorkflowCohortInTx(
+  c: PoolClient,
+  parentWorkflowId: string,
+  taskHandoff: unknown,
+): Promise<unknown> {
+  const parentBoundRow = (
+    await c.query<{ cohort: unknown }>(
+      `SELECT payload->'intakeAutonomyCohort' AS cohort
+       FROM managed_workflow_event
+       WHERE workflow_id=$1 AND type='ManagedWorkflowBound'
+       ORDER BY seq ASC LIMIT 1`,
+      [parentWorkflowId],
+    )
+  ).rows[0]
+  if (parentBoundRow?.cohort !== null && parentBoundRow?.cohort !== undefined) {
+    return parentBoundRow.cohort
+  }
+  if (typeof taskHandoff === 'object' && taskHandoff !== null && !Array.isArray(taskHandoff)) {
+    const raw = (taskHandoff as Record<string, unknown>).intake_autonomy_cohort
+    if (raw !== undefined) return raw
+  }
+  return null
+}
+
+/**
+ * 监督器/人工控制面在隔离、取消、升级等人或就绪切换时，原子同步所属工作流节点与父工作流状态，
+ * 遵循数据库 `managed_workflow_node_guard`（FAILED 必须先回到 READY 再切目标状态）。
+ */
+export async function moveWorkflowNodeAndSyncInTx(
+  c: PoolClient,
+  taskId: string,
+  targetNodeStatus: 'READY' | 'PR_READY' | 'WAITING_HUMAN' | 'CANCELLED' | 'FAILED',
+  lastError: string | null,
+  now: string,
+): Promise<void> {
+  const node = (
+    await c.query<{ id: string; workflow_id: string; graph_version: number; status: string }>(
+      `SELECT n.id, n.workflow_id, n.graph_version, n.status
+       FROM managed_workflow_node n
+       JOIN managed_workflow w
+         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+       WHERE n.ticket_task_id=$1
+       LIMIT 1`,
+      [taskId],
+    )
+  ).rows[0]
+  if (node === undefined || ['ARCHIVED', 'CANCELLED'].includes(node.status)) return
+
+  if (node.status === 'FAILED' && targetNodeStatus !== 'READY') {
+    await c.query(
+      `UPDATE managed_workflow_node SET status='READY', last_error=NULL, updated_at=$2 WHERE id=$1`,
+      [node.id, now],
+    )
+  }
+  await c.query(
+    `UPDATE managed_workflow_node
+     SET status=$2, last_error=$3, updated_at=$4
+     WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
+    [node.id, targetNodeStatus, lastError, now],
+  )
+
+  if (targetNodeStatus === 'READY') {
+    await syncWorkflowOnTaskResumeInTx(c, taskId, now)
+    return
+  }
+
+  const wf = (
+    await c.query<{ status: string; last_error: string | null }>(
+      'SELECT status, last_error FROM managed_workflow WHERE id=$1',
+      [node.workflow_id],
+    )
+  ).rows[0]
+  if (wf === undefined) return
+  if (targetNodeStatus === 'PR_READY') {
+    if (wf.status === 'WAITING_HUMAN') {
+      await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'ResumeReady', {
+        expectedFromStatuses: ['WAITING_HUMAN'],
+        lastError: null,
+        clearLease: true,
+        updatedAt: now,
+      })
+    } else if (wf.status === 'PAUSED' && !isManualPauseError(wf.last_error)) {
+      await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'WorkflowRetry', {
+        expectedFromStatuses: ['PAUSED'],
+        lastError: null,
+        clearLease: true,
+        updatedAt: now,
+      })
+    }
+    return
+  }
+  if (targetNodeStatus === 'CANCELLED') {
+    const siblings = (
+      await c.query<{ status: string; ticket_task_id: string | null }>(
+        `SELECT status, ticket_task_id FROM managed_workflow_node
+         WHERE workflow_id=$1 AND graph_version=$2`,
+        [node.workflow_id, node.graph_version],
+      )
+    ).rows
+    const hasRunWork = siblings.some((s) =>
+      ['PENDING', 'READY', 'RUNNING', 'WAITING_GATEWAY', 'PR_READY'].includes(s.status),
+    )
+    if (hasRunWork && wf.status === 'PAUSED' && !isManualPauseError(wf.last_error)) {
+      await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'WorkflowRetry', {
+        expectedFromStatuses: ['PAUSED'],
+        lastError: null,
+        clearLease: true,
+        updatedAt: now,
+      })
+    }
+    return
+  }
+
+  if (targetNodeStatus === 'WAITING_HUMAN') {
+    await syncManagedWorkflowStatusInTx(
+      c,
+      node.workflow_id,
+      'WAITING_HUMAN',
+      'AggregateWaitingHuman',
+      {
+        expectedFromStatuses: ['READY', 'PAUSED', 'WAITING_GATEWAY'],
+        ...(lastError === null ? {} : { lastError }),
+        clearLease: true,
+        updatedAt: now,
+      },
+    )
+  }
 }

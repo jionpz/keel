@@ -9,10 +9,14 @@
 
 import type { ManagedTicketStatus } from '../../contracts/managed.js'
 import {
+  isManualPauseError,
   parseSystemicExternalWaitIncidentId,
   parseSystemicIsolatedReason,
   SYSTEMIC_ISSUE_WAIT_PREFIX,
 } from './systemic-healing-policy.js'
+
+export { isManualPauseError }
+
 import { readTianwenFailoverState } from './tianwen-failover-policy.js'
 
 export type LivenessOwner =
@@ -279,13 +283,24 @@ export const MEANINGFUL_PROGRESS_EVENT_TYPES = [
 
 const MEANINGFUL_EVENT_SET = new Set<string>(MEANINGFUL_PROGRESS_EVENT_TYPES)
 
-export function isManualPauseError(lastError: string | null | undefined): boolean {
-  if (typeof lastError !== 'string' || lastError.length === 0) return false
-  return (
-    lastError.startsWith('PAUSED:') ||
-    lastError.startsWith('PAUSED_BY_USER') ||
-    lastError.startsWith('MANUALLY_PAUSED')
-  )
+export const PAUSE_LIFECYCLE_EVENT_TYPES = [
+  'ManagedTicketPaused',
+  'ManagedTicketResumed',
+  'ManagedTicketDecisionAnswered',
+  'ManagedTicketDecisionOverridden',
+  'ManagedTicketDecisionDelegated',
+  'ManagedSupervisorActionExecuted',
+  'ManagedSupervisorDeterministicRecovery',
+  'ManagedSupervisorSystemicIssueLinked',
+  'ManagedSupervisorSystemicIssueReconciled',
+] as const
+
+export function isManualPauseEventRow(
+  row: { readonly type?: string | null; readonly payload?: unknown } | null | undefined,
+): boolean {
+  if (row?.type !== 'ManagedTicketPaused') return false
+  const payload = asObject(row.payload)
+  return payload === null || typeof payload.code !== 'string' || payload.code.trim() === ''
 }
 
 export function parseSystemicWaitIssueNumber(lastError: string | null | undefined): number | null {
@@ -357,7 +372,7 @@ function extractSystemicWaitInfo(handoff: unknown): {
   }
 }
 
-function normalizedErrorCode(lastError: string | null | undefined): string {
+export function normalizedErrorCode(lastError: string | null | undefined): string {
   if (typeof lastError !== 'string' || lastError.trim() === '') return 'UNKNOWN'
   const head = lastError.split(/[:\n\s]/, 1)[0]?.trim() ?? 'UNKNOWN'
   return head.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'UNKNOWN'
