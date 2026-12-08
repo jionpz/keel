@@ -569,6 +569,8 @@ export async function resolveManagedPrDecision(
             delete_branch: repo.delete_branch_on_merge,
             review_evidence_digest: approvedReviewEvidenceDigest,
             check_evidence_digest: checkEvidenceDigest,
+            merge_slot_lease_token: slot.slot.lease_token,
+            merge_slot_generation: slot.slot.lease_generation,
             ...(resolvedDecision === undefined ? {} : { decision: resolvedDecision }),
             allowedFromStatuses: ['WAITING_HUMAN', 'PR_READY'],
             clearPendingDecision: true,
@@ -592,6 +594,7 @@ export async function resolveManagedPrDecision(
                 head_sha: input.headSha,
                 pr_number: bound.value.prNumber,
                 approved_tier: approvedTier,
+                review_evidence_digest: approvedReviewEvidenceDigest,
                 approved_at: input.now,
                 actor_id: actorId,
                 ...(reasonText === '' ? {} : { reason: reasonText }),
@@ -604,6 +607,7 @@ export async function resolveManagedPrDecision(
             baseBranch: repo.default_branch,
             holderTaskId: taskRow.id,
             intentId: enqueued.intentId,
+            leaseToken: slot.slot.lease_token,
             now: input.now,
           })
 

@@ -65,8 +65,30 @@ export interface PullRequestCommitInput {
   readonly sha: string
 }
 
+export interface MergeIntegrationCapabilityInput {
+  readonly repoId: string
+  readonly remoteUrl: string
+  readonly baseBranch: string
+}
+
+export interface MergeIntegrationCapability {
+  readonly mode:
+    | 'native_merge_queue'
+    | 'strict_required_checks'
+    | 'rest_expected_head'
+    | 'rest_expected_head_unverified'
+  readonly atomicBaseBinding: boolean
+  readonly nativeMergeQueueEnabled: boolean
+  readonly strictRequiredStatusChecks: boolean | null
+  readonly residualRisk: 'external_base_advance_between_precheck_and_put' | null
+  readonly reason: string
+}
+
 export interface PullRequestStateGateway {
   getPullRequest(input: PullRequestStateInput): Promise<Result<PullRequestState>>
   listPullRequestFiles?(input: PullRequestStateInput): Promise<Result<readonly PullRequestFile[]>>
   inspectCommit?(input: PullRequestCommitInput): Promise<Result<PullRequestCommitProvenance>>
+  probeMergeIntegrationCapability?(
+    input: MergeIntegrationCapabilityInput,
+  ): Promise<Result<MergeIntegrationCapability>>
 }

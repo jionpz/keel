@@ -45,6 +45,8 @@ import type {
   IssueStateReason,
 } from '../contracts/issue-gateway.js'
 import type {
+  MergeIntegrationCapability,
+  MergeIntegrationCapabilityInput,
   PullRequestCommitInput,
   PullRequestCommitProvenance,
   PullRequestFile,
@@ -2600,6 +2602,96 @@ export class GitHubProvider
       reason: enabled
         ? `分支 ${branch} 已配置 GitHub 原生 merge_queue 规则`
         : `分支 ${branch} 支持 rulesets API 但未启用 merge_queue 规则`,
+    })
+  }
+
+  /**
+   * 探测远端目标分支的实际集成一致性保证（rulesets merge_queue / 经典分支保护 strict required checks / REST expected_head_sha）。
+   * 对 403/404/501 等权限或 GHES 版本受限场景显式返回 `rest_expected_head_unverified` 与残余风险，不伪称原子保证。
+   */
+  async probeMergeIntegrationCapability(
+    input: MergeIntegrationCapabilityInput,
+  ): Promise<Result<MergeIntegrationCapability>> {
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    const branch = input.baseBranch.trim()
+    if (branch === '') {
+      return err(makeError('SCHEMA_VIOLATION', '探测集成能力需要非空 baseBranch'))
+    }
+    const mq = await this.probeNativeMergeQueueCapability(input.remoteUrl, branch)
+    if (!mq.ok) return mq
+    if (mq.value.supported && mq.value.enabled) {
+      return ok({
+        mode: 'native_merge_queue',
+        atomicBaseBinding: true,
+        nativeMergeQueueEnabled: true,
+        strictRequiredStatusChecks: true,
+        residualRisk: null,
+        reason: mq.value.reason,
+      })
+    }
+
+    const slug = `${parsed.value.owner}/${parsed.value.repo}`
+    const protection = await this.request(
+      parsed.value,
+      `/repos/${slug}/branches/${encodeURIComponent(branch)}/protection`,
+      { allowStatuses: [403, 404, 501] },
+    )
+    if (!protection.ok) return protection
+
+    if (
+      protection.value.status === 200 &&
+      typeof protection.value.json === 'object' &&
+      protection.value.json !== null
+    ) {
+      const rsc = (
+        protection.value.json as {
+          required_status_checks?: { strict?: unknown } | null
+        }
+      ).required_status_checks
+      const strict = rsc !== null && rsc !== undefined && rsc.strict === true
+      if (strict) {
+        return ok({
+          mode: 'strict_required_checks',
+          atomicBaseBinding: true,
+          nativeMergeQueueEnabled: false,
+          strictRequiredStatusChecks: true,
+          residualRisk: null,
+          reason: `分支 ${branch} 已启用 strict required status checks，远端会拒绝落后 base 的合入`,
+        })
+      }
+      return ok({
+        mode: 'rest_expected_head',
+        atomicBaseBinding: false,
+        nativeMergeQueueEnabled: false,
+        strictRequiredStatusChecks: false,
+        residualRisk: 'external_base_advance_between_precheck_and_put',
+        reason: `分支 ${branch} 未启用原生 merge_queue 与 strict required checks，仅支持 expected_head_sha 原子绑定`,
+      })
+    }
+
+    if (
+      protection.value.status === 403 ||
+      protection.value.status === 404 ||
+      protection.value.status === 501
+    ) {
+      return ok({
+        mode: 'rest_expected_head_unverified',
+        atomicBaseBinding: false,
+        nativeMergeQueueEnabled: false,
+        strictRequiredStatusChecks: null,
+        residualRisk: 'external_base_advance_between_precheck_and_put',
+        reason: `无法核验 ${branch} 分支保护（HTTP ${protection.value.status}）；${mq.value.reason}`,
+      })
+    }
+
+    return ok({
+      mode: 'rest_expected_head_unverified',
+      atomicBaseBinding: false,
+      nativeMergeQueueEnabled: false,
+      strictRequiredStatusChecks: null,
+      residualRisk: 'external_base_advance_between_precheck_and_put',
+      reason: `分支 ${branch} 保护状态非预期（HTTP ${protection.value.status}）；降级按 REST expected_head_sha 处理`,
     })
   }
 }

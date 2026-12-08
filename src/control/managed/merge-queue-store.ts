@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
+import { makeError } from '../../contracts/errors.js'
 import { asRole } from '../../fact/db.js'
 import { MANAGED_MERGE_QUEUE_LEASE_SECONDS } from '../../shared/managed-limits.js'
 
@@ -19,6 +20,7 @@ export interface ManagedMergeQueueSlotRecord {
   readonly base_sha: string | null
   readonly integration_tree_sha: string | null
   readonly lease_token: string
+  readonly lease_generation: number
   readonly lease_until: string
   readonly acquired_at: string
   readonly updated_at: string
@@ -64,6 +66,7 @@ function slotRow(row: Record<string, unknown>): ManagedMergeQueueSlotRecord {
     integration_tree_sha:
       row.integration_tree_sha === null ? null : String(row.integration_tree_sha),
     lease_token: String(row.lease_token),
+    lease_generation: Number(row.lease_generation ?? 1),
     lease_until: iso(row.lease_until as Date | string) ?? String(row.lease_until),
     acquired_at: iso(row.acquired_at as Date | string) ?? String(row.acquired_at),
     updated_at: iso(row.updated_at as Date | string) ?? String(row.updated_at),
@@ -97,17 +100,36 @@ export async function acquireMergeQueueSlotInTx(
        SET holder_task_id = EXCLUDED.holder_task_id,
            holder_intent_id = EXCLUDED.holder_intent_id,
            holder_head_sha = EXCLUDED.holder_head_sha,
-           base_sha = COALESCE(EXCLUDED.base_sha, managed_merge_queue_slot.base_sha),
-           integration_tree_sha = COALESCE(
-             EXCLUDED.integration_tree_sha,
-             managed_merge_queue_slot.integration_tree_sha
-           ),
+           base_sha = CASE
+             WHEN managed_merge_queue_slot.holder_task_id = EXCLUDED.holder_task_id
+             THEN COALESCE(EXCLUDED.base_sha, managed_merge_queue_slot.base_sha)
+             ELSE EXCLUDED.base_sha
+           END,
+           integration_tree_sha = CASE
+             WHEN managed_merge_queue_slot.holder_task_id = EXCLUDED.holder_task_id
+             THEN COALESCE(
+               EXCLUDED.integration_tree_sha,
+               managed_merge_queue_slot.integration_tree_sha
+             )
+             ELSE EXCLUDED.integration_tree_sha
+           END,
            lease_token = EXCLUDED.lease_token,
+           lease_generation = managed_merge_queue_slot.lease_generation + 1,
            lease_until = EXCLUDED.lease_until,
            acquired_at = EXCLUDED.acquired_at,
            updated_at = EXCLUDED.updated_at
-       WHERE managed_merge_queue_slot.holder_task_id = EXCLUDED.holder_task_id
-          OR managed_merge_queue_slot.lease_until <= $10::timestamptz
+       WHERE (
+         managed_merge_queue_slot.holder_task_id = EXCLUDED.holder_task_id
+         OR managed_merge_queue_slot.lease_until <= $10::timestamptz
+       )
+         AND NOT EXISTS (
+           SELECT 1
+           FROM managed_action_outbox o
+           WHERE managed_merge_queue_slot.holder_intent_id IS NOT NULL
+             AND o.action_intent_id = managed_merge_queue_slot.holder_intent_id
+             AND managed_merge_queue_slot.holder_task_id <> EXCLUDED.holder_task_id
+             AND o.status IN ('EXECUTING', 'UNCERTAIN')
+         )
      RETURNING *`,
     [
       input.repoId,
@@ -154,15 +176,31 @@ export async function attachMergeQueueIntentInTx(
     readonly baseBranch: string
     readonly holderTaskId: string
     readonly intentId: string
+    readonly leaseToken?: string
     readonly now: string
   },
 ): Promise<void> {
-  await c.query(
+  const params: unknown[] = [
+    input.repoId,
+    input.baseBranch,
+    input.holderTaskId,
+    input.intentId,
+    input.now,
+  ]
+  let leaseClause = ''
+  if (input.leaseToken !== undefined) {
+    params.push(input.leaseToken)
+    leaseClause = ` AND lease_token=$${params.length}`
+  }
+  const updated = await c.query(
     `UPDATE managed_merge_queue_slot
      SET holder_intent_id=$4, updated_at=$5::timestamptz
-     WHERE repo_id=$1 AND base_branch=$2 AND holder_task_id=$3`,
-    [input.repoId, input.baseBranch, input.holderTaskId, input.intentId, input.now],
+     WHERE repo_id=$1 AND base_branch=$2 AND holder_task_id=$3${leaseClause}`,
+    params,
   )
+  if (input.leaseToken !== undefined && updated.rowCount !== 1) {
+    throw makeError('CONFLICT', '合并队列槽位租约已变化，拒绝绑定旧 intent')
+  }
 }
 
 export async function releaseMergeQueueSlotInTx(
@@ -172,6 +210,7 @@ export async function releaseMergeQueueSlotInTx(
     readonly baseBranch?: string
     readonly holderTaskId?: string
     readonly holderIntentId?: string
+    readonly leaseToken?: string
   },
 ): Promise<boolean> {
   const clauses: string[] = []
@@ -192,12 +231,138 @@ export async function releaseMergeQueueSlotInTx(
     params.push(input.holderIntentId)
     clauses.push(`holder_intent_id=$${params.length}`)
   }
+  if (input.leaseToken !== undefined) {
+    params.push(input.leaseToken)
+    clauses.push(`lease_token=$${params.length}`)
+  }
   if (clauses.length === 0) return false
   const res = await c.query(
     `DELETE FROM managed_merge_queue_slot WHERE ${clauses.join(' AND ')}`,
     params,
   )
   return (res.rowCount ?? 0) > 0
+}
+
+export type VerifyMergeSlotResult =
+  | { readonly ok: true; readonly slot: ManagedMergeQueueSlotRecord }
+  | { readonly ok: false; readonly reason: 'MERGE_SLOT_LOST'; readonly detail: string }
+
+/**
+ * 在签发 merge_pr 执行许可前校验并续期 `(repo_id, base_branch)` 槽位所有权，
+ * 防止队列租约过期转移给新持有人后，旧 intent 仍以过期队列身份继续调用远端 merge API。
+ */
+export async function verifyOrRenewMergeSlotForExecutionInTx(
+  c: PoolClient,
+  input: {
+    readonly repoId: string
+    readonly baseBranch: string
+    readonly holderTaskId: string
+    readonly intentId: string
+    readonly outboxId: string
+    readonly holderHeadSha: string
+    readonly baseSha?: string | null
+    readonly integrationTreeSha?: string | null
+    readonly expectedLeaseToken: string | null
+    readonly expectedGeneration: number | null
+    readonly leaseSeconds?: number
+    readonly now: string
+  },
+): Promise<VerifyMergeSlotResult> {
+  const leaseSeconds = input.leaseSeconds ?? MANAGED_MERGE_QUEUE_LEASE_SECONDS
+  const currentRow = (
+    await c.query<Record<string, unknown>>(
+      `SELECT * FROM managed_merge_queue_slot WHERE repo_id=$1 AND base_branch=$2 FOR UPDATE`,
+      [input.repoId, input.baseBranch],
+    )
+  ).rows[0]
+
+  if (input.expectedLeaseToken !== null) {
+    if (currentRow === undefined) {
+      return {
+        ok: false,
+        reason: 'MERGE_SLOT_LOST',
+        detail: `合并队列槽位（${input.baseBranch}）已释放，旧 merge_pr 意图 ${input.intentId} 不能继续执行`,
+      }
+    }
+    const current = slotRow(currentRow)
+    const intentMatches =
+      current.holder_intent_id === null || current.holder_intent_id === input.intentId
+    const exactLeaseMatch =
+      current.lease_token === input.expectedLeaseToken &&
+      (input.expectedGeneration === null || current.lease_generation === input.expectedGeneration)
+    const reboundSameHolder =
+      current.holder_intent_id === null && current.holder_head_sha === input.holderHeadSha
+    if (
+      current.holder_task_id !== input.holderTaskId ||
+      !intentMatches ||
+      (!exactLeaseMatch && !reboundSameHolder)
+    ) {
+      return {
+        ok: false,
+        reason: 'MERGE_SLOT_LOST',
+        detail: `合并队列槽位（${input.baseBranch}）当前由任务 ${current.holder_task_id}（代次 ${current.lease_generation}）持有，旧意图 ${input.intentId} 已失去所有权`,
+      }
+    }
+    const leaseUntil = new Date(Date.parse(input.now) + leaseSeconds * 1000).toISOString()
+    const renewed = await c.query<Record<string, unknown>>(
+      `UPDATE managed_merge_queue_slot
+       SET holder_intent_id=$4, lease_until=$5::timestamptz, updated_at=$6::timestamptz
+       WHERE repo_id=$1 AND base_branch=$2 AND holder_task_id=$3 AND lease_token=$7
+       RETURNING *`,
+      [
+        input.repoId,
+        input.baseBranch,
+        input.holderTaskId,
+        input.intentId,
+        leaseUntil,
+        input.now,
+        current.lease_token,
+      ],
+    )
+    const renewedRow = renewed.rows[0]
+    if (renewedRow === undefined) {
+      return {
+        ok: false,
+        reason: 'MERGE_SLOT_LOST',
+        detail: `合并队列槽位（${input.baseBranch}）续期并发冲突，旧意图 ${input.intentId} 需回队重审`,
+      }
+    }
+    if (!exactLeaseMatch) {
+      await c.query(
+        `UPDATE managed_action_outbox
+         SET merge_slot_lease_token=$2, merge_slot_generation=$3
+         WHERE id=$1`,
+        [input.outboxId, current.lease_token, current.lease_generation],
+      )
+    }
+    return { ok: true, slot: slotRow(renewedRow) }
+  }
+
+  const acquired = await acquireMergeQueueSlotInTx(c, {
+    repoId: input.repoId,
+    baseBranch: input.baseBranch,
+    holderTaskId: input.holderTaskId,
+    holderIntentId: input.intentId,
+    holderHeadSha: input.holderHeadSha,
+    baseSha: input.baseSha ?? null,
+    integrationTreeSha: input.integrationTreeSha ?? null,
+    leaseSeconds,
+    now: input.now,
+  })
+  if (!acquired.acquired) {
+    return {
+      ok: false,
+      reason: 'MERGE_SLOT_LOST',
+      detail: `合并队列槽位（${input.baseBranch}）正由任务 ${acquired.holderTaskId} 持有（租约至 ${acquired.leaseUntil}）`,
+    }
+  }
+  await c.query(
+    `UPDATE managed_action_outbox
+     SET merge_slot_lease_token=$2, merge_slot_generation=$3
+     WHERE id=$1`,
+    [input.outboxId, acquired.slot.lease_token, acquired.slot.lease_generation],
+  )
+  return { ok: true, slot: acquired.slot }
 }
 
 export async function getActiveMergeQueueSlot(

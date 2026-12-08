@@ -12,7 +12,7 @@ import {
   MANAGED_PURE_BASE_SYNC_LIMIT,
 } from '../../shared/managed-limits.js'
 import type { MergeMethod } from '../../shared/redline-policy.js'
-import { outboxRow } from './action-store.js'
+import { getActionOutboxMergeSlotBinding, outboxRow } from './action-store.js'
 import { classifyMergeConflict, releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
@@ -145,10 +145,14 @@ async function settleMergeTaskInTx(
       branchDeleted: input.branchDeleted,
     },
   )
+  const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
   await releaseMergeQueueSlotInTx(c, {
     repoId: claim.intent.repo_id,
     baseBranch: claim.intent.base_branch,
     holderTaskId: claim.intent.task_id,
+    ...(slotBinding.leaseToken !== null
+      ? { leaseToken: slotBinding.leaseToken }
+      : { holderIntentId: claim.intent.id }),
   })
   return ok(undefined)
 }
@@ -278,10 +282,14 @@ export async function resetTaskForMergeBranchSync(
         [permit.id],
       )
     }
+    const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
     await releaseMergeQueueSlotInTx(c, {
       repoId: claim.intent.repo_id,
       baseBranch: claim.intent.base_branch,
       holderTaskId: claim.intent.task_id,
+      ...(slotBinding.leaseToken !== null
+        ? { leaseToken: slotBinding.leaseToken }
+        : { holderIntentId: claim.intent.id }),
     })
     const taskRow = (
       await c.query<{ status: string; baseline_commit: string; handoff: unknown }>(
@@ -316,6 +324,17 @@ export async function resetTaskForMergeBranchSync(
         : prevSync?.conflict === true && typeof prevSync?.count === 'number'
           ? prevSync.count
           : 0
+    const rawSeenBaseShas = Array.isArray(prevSync?.seen_base_shas)
+      ? prevSync.seen_base_shas.filter(
+          (item): item is string => typeof item === 'string' && /^[a-f0-9]{40}$/.test(item),
+        )
+      : typeof prevSync?.base_sha === 'string' && /^[a-f0-9]{40}$/.test(prevSync.base_sha)
+        ? [prevSync.base_sha]
+        : []
+    const oscillatingOnSameBase = sync.status === 'synced' && rawSeenBaseShas.includes(sync.baseSha)
+    const seenBaseShas = rawSeenBaseShas.includes(sync.baseSha)
+      ? rawSeenBaseShas
+      : [...rawSeenBaseShas, sync.baseSha].slice(-16)
     const nextPureBaseCount = sync.status === 'synced' ? prevPureBaseCount + 1 : prevPureBaseCount
     const nextConflictCount = sync.status === 'conflict' ? prevConflictCount + 1 : prevConflictCount
     const conflictClassification = classifyMergeConflict({
@@ -337,6 +356,23 @@ export async function resetTaskForMergeBranchSync(
         )
       ).rows[0]
       executeCommitSha = execRow?.output_commit ?? claim.intent.head_sha
+    }
+
+    if (oscillatingOnSameBase) {
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED',
+             last_error='MERGE_SYNC_OSCILLATION: PR 分支在同一基线 SHA 上重复触发同步，阻止无进展循环',
+             lease_token=NULL,lease_until=NULL,updated_at=$1
+         WHERE id=$2`,
+        [now, claim.intent.task_id],
+      )
+      await ticketEvent(c, claim.intent.task_id, 'ManagedMergeSyncOscillationBlocked', {
+        outboxId: claim.outbox.id,
+        baseSha: sync.baseSha,
+        seenBaseShas,
+      })
+      return ok({ status: 'PAUSED', syncCount: prevCount })
     }
 
     const workflowNode = (
@@ -421,6 +457,7 @@ export async function resetTaskForMergeBranchSync(
               conflict_sync_count: nextConflictCount,
               conflict_classification: conflictClassification,
               base_sha: sync.baseSha,
+              seen_base_shas: seenBaseShas,
               execute_commit_sha: executeCommitSha,
               synced_head_sha: sync.headSha,
               previous_head_sha: claim.intent.head_sha,
