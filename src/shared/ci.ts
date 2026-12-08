@@ -1,3 +1,4 @@
+import { sliceUtf8Head, sliceUtf8Tail, utf8ByteLength } from './fault-capsule.js'
 import { redactSecretsInText } from './redact.js'
 
 export interface CiFailureEvidence {
@@ -28,10 +29,10 @@ export function sanitizeCiDiagnosticText(
     )
     .replace(/\r\n/g, '\n')
     .trim()
-  if (maxLength <= 0 || clean.length <= maxLength) return clean
+  if (maxLength <= 0 || utf8ByteLength(clean) <= maxLength) return clean
   const separator = '\n...\n'
-  if (maxLength <= separator.length) return clean.slice(0, maxLength)
-  const head = Math.ceil((maxLength - separator.length) / 2)
-  const tail = maxLength - separator.length - head
-  return `${clean.slice(0, head)}${separator}${clean.slice(clean.length - tail)}`
+  if (maxLength <= utf8ByteLength(separator)) return sliceUtf8Head(clean, maxLength)
+  const head = Math.ceil((maxLength - utf8ByteLength(separator)) / 2)
+  const tail = maxLength - utf8ByteLength(separator) - head
+  return `${sliceUtf8Head(clean, head)}${separator}${sliceUtf8Tail(clean, tail)}`
 }

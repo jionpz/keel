@@ -7,35 +7,22 @@ import type {
   ProjectCheckResult,
   ProjectVerificationRunner,
 } from '../contracts/project-verification.js'
+import {
+  createBoundedLogCapture,
+  DEFAULT_FAULT_CAPSULE_MAX_UTF8_BYTES,
+} from '../shared/fault-capsule.js'
 import { reclaimProcessTree } from '../shared/process-reclamation.js'
 import { sanitizeHostExecutorEnv } from './host-env.js'
 
 const KILL_GRACE_MS = 2000
 
 /**
- * output_excerpt 上限是 16000 字符；stdout、stderr 各保留固定上限的尾部窗口，
- * 加上截断前缀与流间分隔符后仍低于该上限（2 * (7900 + 19) + 1 = 15839）。
- * 尾部窗口而非整段丢弃，是为了让超长输出里的最终失败行仍然可见。
+ * output_excerpt 上限是 16384 字节；stdout、stderr 各保留固定上限的尾部窗口，
+ * 加上截断前缀与流间分隔符后严格受 UTF-8 字节上限约束。
+ * 同时附加 Head+Tail+Meta 结构化 `fault_capsule`（≤16384 UTF-8 字节），保留首因与末尾总结。
  */
 export const OUTPUT_TAIL_LIMIT = 7900
 export const OUTPUT_TRUNCATION_PREFIX = '（输出过长，已截断前部，以下为末尾）\n'
-
-/** 只保留末尾 limit 个字符，且不从一个 UTF-16 代理对的中间切开。 */
-function tailOf(value: string, limit: number): string {
-  if (value.length <= limit) return value
-  let start = value.length - limit
-  const first = value.charCodeAt(start)
-  if (first >= 0xdc00 && first <= 0xdfff) start += 1
-  return value.slice(start)
-}
-
-/**
- * 把新分块并入尾部窗口。只拼接「上一次的尾部 + 本次分块」，中间串不超过 2 * limit，
- * 因此缓存大小与累计输出量无关。
- */
-function appendTail(previous: string, chunk: string, limit: number): string {
-  return tailOf(chunk.length >= limit ? chunk : previous + chunk, limit)
-}
 
 export const runProjectChecks: ProjectVerificationRunner = async (input) => {
   const results: ProjectCheckResult[] = []
@@ -56,15 +43,24 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
           detached: true,
           stdio: ['ignore', 'pipe', 'pipe'],
         })
-        const streams = [child.stdout, child.stderr].map((stream) => {
-          let tail = ''
-          let truncated = false
+        const combinedCapture = createBoundedLogCapture({
+          stream: 'combined',
+          maxHeadBytes: 4_096,
+          maxTailBytes: 8_192,
+          maxUtf8Bytes: DEFAULT_FAULT_CAPSULE_MAX_UTF8_BYTES,
+        })
+        const streams = [child.stdout, child.stderr].map((stream, index) => {
+          const capture = createBoundedLogCapture({
+            stream: index === 0 ? 'stdout' : 'stderr',
+            maxHeadBytes: 4_096,
+            maxTailBytes: OUTPUT_TAIL_LIMIT,
+          })
           stream.setEncoding('utf8').on('data', (text: string) => {
-            if (!truncated && tail.length + text.length > OUTPUT_TAIL_LIMIT) truncated = true
-            tail = appendTail(tail, text, OUTPUT_TAIL_LIMIT)
+            capture.append(text)
+            combinedCapture.append(text)
           })
           return () => {
-            const excerpt = tail.replaceAll('\0', '')
+            const { excerpt, truncated } = capture.tailExcerpt(OUTPUT_TAIL_LIMIT)
             return truncated ? `${OUTPUT_TRUNCATION_PREFIX}${excerpt}` : excerpt
           }
         })
@@ -104,16 +100,24 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
           } else if (code === null) {
             settle(err(makeError('CAPABILITY_UNSUPPORTED', `项目验证异常终止：${check.id}`)))
           } else {
+            const outputExcerpt =
+              streams
+                .map((read) => read())
+                .filter(Boolean)
+                .join('\n') || '（无输出）'
+            const capsule =
+              code !== 0 || combinedCapture.totalBytes() > OUTPUT_TAIL_LIMIT
+                ? combinedCapture.buildCapsule({
+                    maxUtf8Bytes: DEFAULT_FAULT_CAPSULE_MAX_UTF8_BYTES,
+                  })
+                : undefined
             settle(
               ok({
                 id: check.id,
                 argv: check.argv,
                 exit_code: code,
-                output_excerpt:
-                  streams
-                    .map((read) => read())
-                    .filter(Boolean)
-                    .join('\n') || '（无输出）',
+                output_excerpt: outputExcerpt,
+                ...(capsule === undefined ? {} : { fault_capsule: capsule }),
               }),
             )
           }

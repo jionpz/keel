@@ -1,4 +1,5 @@
 import type { RepoVerificationContract } from '../generated/managed.js'
+import type { FaultCapsule } from '../shared/fault-capsule.js'
 import type { Result } from './errors.js'
 
 export type ProjectCheck = RepoVerificationContract['checks'][number]
@@ -21,6 +22,7 @@ export interface ProjectCheckResult {
   readonly argv: readonly string[]
   readonly exit_code: number
   readonly output_excerpt: string
+  readonly fault_capsule?: FaultCapsule
 }
 
 export type ProjectVerificationRunner = (input: {

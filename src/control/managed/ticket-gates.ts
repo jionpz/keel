@@ -27,6 +27,7 @@ import type {
   ManagedTicketStageResult,
 } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { sliceJsonEscapedUtf8, sliceUtf8Head } from '../../shared/fault-capsule.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { inspectWorkspaceIsolation } from '../../shared/private-git.js'
 import { redactSecretsInText } from '../../shared/redact.js'
@@ -198,18 +199,8 @@ export function stageSummary(record: ManagedTicketStageRecord): string | null {
   return typeof summary === 'string' ? summary : null
 }
 
-function serializedLength(text: string): number {
-  return JSON.stringify(text).length - 2
-}
-
 function clipSerialized(text: string, limit: number, keep: 'head' | 'tail'): string {
-  let clipped = keep === 'head' ? text.slice(0, limit) : text.slice(-limit)
-  for (;;) {
-    const excess = serializedLength(clipped) - limit
-    if (excess <= 0) return clipped
-    const drop = Math.ceil(excess / 6)
-    clipped = keep === 'head' ? clipped.slice(0, -drop) : clipped.slice(drop)
-  }
+  return sliceJsonEscapedUtf8(text, limit, keep)
 }
 
 export function failedChecks(result: unknown): readonly FailedCheck[] {
@@ -690,7 +681,7 @@ export function lastDecisionFromHandoff(
 export function sanitizeErrorDetail(raw: string, limit = 1500): string {
   const redacted = redactSecretsInText(raw).trim()
   if (redacted.length <= limit) return redacted
-  return `${redacted.slice(0, limit - 20)}…[truncated]`
+  return `${sliceUtf8Head(redacted, Math.max(64, limit - 20))}…[truncated]`
 }
 
 export async function pauseTicketWithError(
