@@ -1,7 +1,7 @@
 import { MoonOutlined, SunOutlined } from '@ant-design/icons'
 import { Alert, Button, Checkbox, Form, Input, Typography } from 'antd'
 import { useState } from 'react'
-import { readConsoleToken } from '../api.js'
+import { readConsoleToken, updateConsoleToken } from '../api.js'
 
 interface LoginViewProps {
   readonly isDark: boolean
@@ -187,6 +187,18 @@ export function LoginView({ isDark, onToggleTheme, onLoginSuccess }: LoginViewPr
         body: JSON.stringify({ password, remember: Boolean(values.remember) }),
       })
       if (res.ok) {
+        const headerCsrf = res.headers.get('x-keel-csrf-token')?.trim() ?? ''
+        let bodyCsrf = ''
+        try {
+          const okBody = (await res.json()) as { csrf_token?: string }
+          bodyCsrf = typeof okBody.csrf_token === 'string' ? okBody.csrf_token : ''
+        } catch {
+          // 兼容无 JSON body 的响应
+        }
+        const rotatedCsrf = bodyCsrf !== '' ? bodyCsrf : headerCsrf
+        if (rotatedCsrf !== '') {
+          updateConsoleToken(rotatedCsrf)
+        }
         if (onLoginSuccess) {
           onLoginSuccess()
         } else {

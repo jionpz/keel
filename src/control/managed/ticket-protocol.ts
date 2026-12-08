@@ -8,6 +8,7 @@ import {
 import type { JstackTicketPackage, ManagedTicketStageResult } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
+import { sliceUtf8Head, sliceUtf8Tail, utf8ByteLength } from '../../shared/fault-capsule.js'
 
 export const TICKET_STAGE_ORDER = ['execute', 'verify', 'review', 'land'] as const
 
@@ -239,11 +240,14 @@ export function tryRepairCosmeticStageReceipt(
     }
   }
 
-  if (typeof raw.summary === 'string' && raw.summary.length > 16000) {
-    const headLen = 7800
-    const tailLen = 7800
+  if (
+    typeof raw.summary === 'string' &&
+    (raw.summary.length > 16000 || utf8ByteLength(raw.summary) > 16000)
+  ) {
     const marker = '\n...[cosmetic summary bounded]...\n'
-    candidate.summary = `${raw.summary.slice(0, headLen)}${marker}${raw.summary.slice(-tailLen)}`
+    const head = sliceUtf8Head(raw.summary, 7800)
+    const tail = sliceUtf8Tail(raw.summary, 7800)
+    candidate.summary = `${head}${marker}${tail}`
     repairs.push(`bounded_summary(${raw.summary.length}->${String(candidate.summary).length})`)
   }
 
