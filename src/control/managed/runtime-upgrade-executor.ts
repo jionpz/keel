@@ -22,6 +22,7 @@ import {
   rmSync,
   symlinkSync,
 } from 'node:fs'
+import { hostname } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { Result } from '../../contracts/errors.js'
@@ -71,9 +72,23 @@ export interface CandidateReleaseArtifact {
   readonly archiveSha256: string
 }
 
+export interface UpgradeServiceLaunchProfile {
+  readonly cwd: string
+  readonly args: readonly string[]
+  readonly ticket_workers: number
+  readonly with_ingress: boolean
+  readonly managed_by: 'systemd' | 'cli'
+  readonly host: string
+}
+
 export interface ActiveDrainState {
   readonly pid: number | null
   readonly serviceLockHeld: boolean
+  readonly lockHolderPids?: readonly number[]
+  readonly lockBackendPid?: number | null
+  readonly instanceId?: string | null
+  readonly host?: string | null
+  readonly launchProfile?: UpgradeServiceLaunchProfile | null
   readonly activeTickets: number
   readonly activeWorkflows: number
   readonly executingOutbox: number
@@ -84,12 +99,18 @@ export interface RuntimeHealthProbeResult {
   readonly loadedDigest: string | null
   readonly loadedCommit: string | null
   readonly loadedVersion: string | null
+  readonly instanceId?: string | null
+  readonly pid?: number | null
+  readonly lockBackendPid?: number | null
+  readonly startedAt?: string | null
   readonly detail?: string
 }
 
 export interface RuntimeUpgradeExecutorDeps {
   readonly policyFilePath?: string
   readonly installRoot?: string
+  readonly serviceManager?: 'systemd' | 'cli'
+  readonly systemdExec?: (args: readonly string[]) => Promise<void>
   readonly readPolicy?: () => Promise<Result<ParsedRuntimeUpgradePolicy> | null>
   readonly findCandidate?: (input: {
     readonly component: 'keel' | 'jstack' | 'jspace'
@@ -108,6 +129,12 @@ export interface RuntimeUpgradeExecutorDeps {
     readonly pid: number | null
     readonly reason: string
   }) => Promise<void>
+  readonly stopService?: (input: {
+    readonly pid: number | null
+    readonly expectedInstanceId?: string | null
+    readonly installRoot: string
+    readonly reason: string
+  }) => Promise<{ readonly stopped: boolean; readonly detail: string }>
   readonly installArtifact?: (input: {
     readonly archivePath: string
     readonly manifest: ReleaseManifest
@@ -118,10 +145,14 @@ export interface RuntimeUpgradeExecutorDeps {
   readonly runMigrations?: (input: { readonly installDir: string }) => Promise<void>
   readonly startService?: (input: {
     readonly installDir: string
+    readonly launchProfile?: UpgradeServiceLaunchProfile | null
   }) => Promise<{ readonly pid?: number }>
   readonly probeHealth?: (input: {
     readonly expectedDigest: string
     readonly expectedCommit: string
+    readonly excludedInstanceIds?: readonly string[]
+    readonly expectedPid?: number | null
+    readonly probeMode?: 'upgrade' | 'rollback'
   }) => Promise<RuntimeHealthProbeResult>
   readonly runFaultProbe?: (input: {
     readonly upgrade: RuntimeUpgradeRow
@@ -227,8 +258,8 @@ function defaultInspectRollbackSnapshot(installRoot: string): {
   }
 }
 
-const SERVICE_LOCK_HELD_SQL = `EXISTS (
-  SELECT 1 FROM pg_locks
+const SERVICE_LOCK_HOLDER_PIDS_SQL = `ARRAY(
+  SELECT pid FROM pg_locks
   WHERE locktype='advisory'
     AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
     AND classid=$1::oid AND objid=$2::oid AND objsubid=2
@@ -236,20 +267,92 @@ const SERVICE_LOCK_HELD_SQL = `EXISTS (
 )`
 const SERVICE_LOCK_KEY = [RESIDENT_LOCK_CLASS_ID, RESIDENT_LOCK_OBJ_IDS['keel-service']]
 
+function parseLaunchProfile(raw: unknown): UpgradeServiceLaunchProfile | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  if (typeof obj.cwd !== 'string' || !Array.isArray(obj.args)) return null
+  const args = obj.args.filter((item): item is string => typeof item === 'string')
+  const managedBy = obj.managed_by === 'systemd' ? 'systemd' : 'cli'
+  const ticketWorkers =
+    typeof obj.ticket_workers === 'number' && Number.isInteger(obj.ticket_workers)
+      ? obj.ticket_workers
+      : 1
+  const withIngress = typeof obj.with_ingress === 'boolean' ? obj.with_ingress : true
+  const host = typeof obj.host === 'string' && obj.host.length > 0 ? obj.host : hostname()
+  return {
+    cwd: obj.cwd,
+    args,
+    ticket_workers: ticketWorkers,
+    with_ingress: withIngress,
+    managed_by: managedBy,
+    host,
+  }
+}
+
+function isLocalPidAlive(pid: number | null | undefined): boolean {
+  if (pid === null || pid === undefined || !Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as { code?: string })?.code === 'EPERM'
+  }
+}
+
+function resolveServiceManagerMode(
+  deps: RuntimeUpgradeExecutorDeps,
+  launchProfile: UpgradeServiceLaunchProfile | null,
+): 'systemd' | 'cli' {
+  if (deps.serviceManager !== undefined) return deps.serviceManager
+  if (process.env.KEEL_SERVICE_MANAGER === 'systemd') return 'systemd'
+  if (process.env.KEEL_SERVICE_MANAGER === 'cli') return 'cli'
+  if (launchProfile !== null) return launchProfile.managed_by
+  return 'cli'
+}
+
+async function runSystemctl(
+  args: readonly string[],
+  deps: RuntimeUpgradeExecutorDeps,
+): Promise<void> {
+  const scopePrefix = process.env.KEEL_SYSTEMD_SCOPE === 'user' ? ['--user'] : []
+  const fullArgs = [...scopePrefix, ...args]
+  if (deps.systemdExec !== undefined) {
+    await deps.systemdExec(fullArgs)
+    return
+  }
+  await execFileAsync('systemctl', fullArgs)
+}
+
+function systemdServeUnit(): string {
+  const unit = process.env.KEEL_SYSTEMD_SERVE_UNIT?.trim()
+  return unit !== undefined && unit !== '' ? unit : 'keel-serve.service'
+}
+
 async function defaultCheckActiveDrainState(): Promise<ActiveDrainState> {
   return asRole('keel_control', async (c) => {
     const health = await c.query<{
       status: string
+      instance_id: string | null
       pid: number | null
       checkpoint: Record<string, unknown> | null
-    }>(`SELECT status, pid, checkpoint FROM worker_health WHERE name='service' LIMIT 1`)
-    const cp = health.rows[0]?.checkpoint ?? null
-    const pidRaw = health.rows[0]?.pid ?? cp?.pid
+    }>(
+      `SELECT status, instance_id, pid, checkpoint FROM worker_health WHERE name='service' LIMIT 1`,
+    )
+    const row = health.rows[0]
+    const cp = row?.checkpoint ?? null
+    const pidRaw = row?.pid ?? cp?.pid
     const pid = typeof pidRaw === 'number' && Number.isFinite(pidRaw) ? pidRaw : null
+    const lockBackendRaw = cp?.lock_backend_pid
+    const lockBackendPid =
+      typeof lockBackendRaw === 'number' && Number.isInteger(lockBackendRaw) ? lockBackendRaw : null
+    const launchProfile = parseLaunchProfile(cp?.launch_profile)
 
-    const lockRes = await c.query<{ held: boolean }>(
-      `SELECT ${SERVICE_LOCK_HELD_SQL} AS held`,
+    const lockRes = await c.query<{ lock_holder_pids: number[] }>(
+      `SELECT ${SERVICE_LOCK_HOLDER_PIDS_SQL} AS lock_holder_pids`,
       SERVICE_LOCK_KEY,
+    )
+    const lockHolderPids = (lockRes.rows[0]?.lock_holder_pids ?? []).filter((n) =>
+      Number.isInteger(n),
     )
     const ticketRes = await c.query<{ cnt: string }>(
       `SELECT count(*)::text AS cnt FROM managed_ticket_task WHERE lease_token IS NOT NULL`,
@@ -262,7 +365,12 @@ async function defaultCheckActiveDrainState(): Promise<ActiveDrainState> {
     )
     return {
       pid,
-      serviceLockHeld: lockRes.rows[0]?.held === true,
+      serviceLockHeld: lockHolderPids.length > 0,
+      lockHolderPids,
+      lockBackendPid,
+      instanceId: row?.instance_id ?? null,
+      host: launchProfile?.host ?? null,
+      launchProfile,
       activeTickets: Number(ticketRes.rows[0]?.cnt ?? '0'),
       activeWorkflows: Number(wfRes.rows[0]?.cnt ?? '0'),
       executingOutbox: Number(outboxRes.rows[0]?.cnt ?? '0'),
@@ -270,18 +378,29 @@ async function defaultCheckActiveDrainState(): Promise<ActiveDrainState> {
   })
 }
 
-async function defaultProbeHealth(): Promise<RuntimeHealthProbeResult> {
+async function defaultProbeHealth(input: {
+  readonly expectedDigest: string
+  readonly expectedCommit: string
+  readonly excludedInstanceIds?: readonly string[]
+  readonly expectedPid?: number | null
+  readonly probeMode?: 'upgrade' | 'rollback'
+}): Promise<RuntimeHealthProbeResult> {
   return asRole('keel_control', async (c) => {
     const res = await c.query<{
       status: string
+      instance_id: string | null
+      pid: number | null
+      started_at: string | null
       checkpoint: Record<string, unknown> | null
       recent_heartbeat: boolean
-      service_lock_held: boolean
+      valid_started_at: boolean
+      lock_holder_pids: number[]
     }>(
-      `SELECT status, checkpoint,
+      `SELECT status, instance_id, pid, started_at, checkpoint,
          last_seen_at BETWEEN statement_timestamp() - interval '30 seconds'
-           AND statement_timestamp() AS recent_heartbeat,
-         ${SERVICE_LOCK_HELD_SQL} AS service_lock_held
+           AND statement_timestamp() + interval '5 seconds' AS recent_heartbeat,
+         (started_at IS NULL OR started_at <= statement_timestamp() + interval '5 seconds') AS valid_started_at,
+         ${SERVICE_LOCK_HOLDER_PIDS_SQL} AS lock_holder_pids
        FROM worker_health WHERE name='service' LIMIT 1`,
       SERVICE_LOCK_KEY,
     )
@@ -292,6 +411,10 @@ async function defaultProbeHealth(): Promise<RuntimeHealthProbeResult> {
         loadedDigest: null,
         loadedCommit: null,
         loadedVersion: null,
+        instanceId: null,
+        pid: null,
+        lockBackendPid: null,
+        startedAt: null,
         detail: 'worker_health 中缺少 service 记录',
       }
     }
@@ -305,11 +428,35 @@ async function defaultProbeHealth(): Promise<RuntimeHealthProbeResult> {
     const loadedCommit = typeof rt.source_commit === 'string' ? rt.source_commit : null
     const loadedVersion = typeof rt.version === 'string' ? rt.version : null
     const manifestStatus = typeof rt.manifest_status === 'string' ? rt.manifest_status : null
+    const lockHolderPids = (row.lock_holder_pids ?? []).filter((n) => Number.isInteger(n))
+    const serviceLockHeld = lockHolderPids.length === 1
+    const lockHolderPid = serviceLockHeld ? (lockHolderPids[0] ?? null) : null
+    const lockBackendPid =
+      typeof cp.lock_backend_pid === 'number' && Number.isInteger(cp.lock_backend_pid)
+        ? cp.lock_backend_pid
+        : null
+    const excluded = new Set((input.excludedInstanceIds ?? []).filter((id) => id.length > 0))
+    const instanceIdentityOk =
+      typeof row.instance_id === 'string' &&
+      row.instance_id.length > 0 &&
+      !excluded.has(row.instance_id)
+    const backendBindingOk =
+      lockBackendPid !== null ? lockBackendPid === lockHolderPid : input.probeMode === 'rollback'
+    const expectedPidOk =
+      input.expectedPid === undefined || input.expectedPid === null || row.pid === input.expectedPid
+    const launchProfile = parseLaunchProfile(cp.launch_profile)
+    const isLocalHost = launchProfile === null || launchProfile.host === hostname()
+    const pidAliveOk = !isLocalHost || isLocalPidAlive(row.pid)
     const healthy =
       row.status === 'RUNNING' &&
       !draining &&
       row.recent_heartbeat &&
-      row.service_lock_held &&
+      row.valid_started_at &&
+      serviceLockHeld &&
+      instanceIdentityOk &&
+      backendBindingOk &&
+      expectedPidOk &&
+      pidAliveOk &&
       manifestStatus === 'verified' &&
       loadedDigest !== null &&
       loadedCommit !== null
@@ -318,7 +465,11 @@ async function defaultProbeHealth(): Promise<RuntimeHealthProbeResult> {
       loadedDigest,
       loadedCommit,
       loadedVersion,
-      detail: `status=${row.status} draining=${draining} manifest=${manifestStatus ?? 'missing'} recent_heartbeat=${row.recent_heartbeat} service_lock_held=${row.service_lock_held}`,
+      instanceId: row.instance_id,
+      pid: row.pid,
+      lockBackendPid,
+      startedAt: row.started_at,
+      detail: `status=${row.status} draining=${draining} manifest=${manifestStatus ?? 'missing'} recent_heartbeat=${row.recent_heartbeat} valid_started_at=${row.valid_started_at} lock_holders=${lockHolderPids.length} instance_ok=${instanceIdentityOk} backend_ok=${backendBindingOk} expected_pid_ok=${expectedPidOk} pid_alive=${pidAliveOk}`,
     }
   })
 }
@@ -366,17 +517,121 @@ async function defaultRunMigrations(input: { readonly installDir: string }): Pro
   })
 }
 
-async function defaultStartService(input: {
-  readonly installDir: string
-}): Promise<{ readonly pid?: number }> {
+async function defaultStartService(
+  input: {
+    readonly installDir: string
+    readonly launchProfile?: UpgradeServiceLaunchProfile | null
+  },
+  deps: RuntimeUpgradeExecutorDeps,
+): Promise<{ readonly pid?: number }> {
+  const manager = resolveServiceManagerMode(deps, input.launchProfile ?? null)
+  if (manager === 'systemd') {
+    await runSystemctl(['start', systemdServeUnit()], deps)
+    return {}
+  }
   const entry = join(input.installDir, 'dist', 'cli', 'index.js')
-  const child = spawn(process.execPath, [entry, 'serve'], {
-    cwd: input.installDir,
+  const savedArgs = input.launchProfile?.args ?? []
+  const cwd =
+    input.launchProfile?.cwd !== undefined && existsSync(input.launchProfile.cwd)
+      ? input.launchProfile.cwd
+      : input.installDir
+  const child = spawn(process.execPath, [entry, 'serve', ...savedArgs], {
+    cwd,
+    env: process.env,
     detached: true,
     stdio: 'ignore',
   })
   child.unref()
   return child.pid === undefined ? {} : { pid: child.pid }
+}
+
+async function stopActiveServiceAndWaitLockRelease(input: {
+  readonly deps: RuntimeUpgradeExecutorDeps
+  readonly launchProfile: UpgradeServiceLaunchProfile | null
+  readonly spawnedPid?: number | null
+  readonly expectedInstanceId?: string | null
+  readonly installRoot: string
+  readonly drainPollMs: number
+  readonly stopTimeoutMs: number
+  readonly reason: string
+}): Promise<{ readonly stopped: boolean; readonly detail: string }> {
+  const drainStateFn = input.deps.checkActiveDrainState ?? defaultCheckActiveDrainState
+  const initial = await drainStateFn()
+  if (!initial.serviceLockHeld && !isLocalPidAlive(input.spawnedPid)) {
+    return { stopped: true, detail: '无活跃持锁服务' }
+  }
+
+  if (input.deps.stopService !== undefined) {
+    const custom = await input.deps.stopService({
+      pid: input.spawnedPid ?? initial.pid,
+      expectedInstanceId: input.expectedInstanceId ?? initial.instanceId ?? null,
+      installRoot: input.installRoot,
+      reason: input.reason,
+    })
+    if (!custom.stopped) return custom
+  } else {
+    const manager = resolveServiceManagerMode(input.deps, input.launchProfile)
+    if (manager === 'systemd') {
+      await runSystemctl(['stop', systemdServeUnit()], input.deps).catch(() => undefined)
+    } else {
+      let targetPid: number | null = null
+      if (isLocalPidAlive(input.spawnedPid)) {
+        targetPid = input.spawnedPid ?? null
+      } else if (
+        initial.pid !== null &&
+        initial.pid > 0 &&
+        (initial.host === null || initial.host === hostname()) &&
+        initial.lockBackendPid !== null &&
+        initial.lockBackendPid !== undefined &&
+        (initial.lockHolderPids ?? []).includes(initial.lockBackendPid) &&
+        (input.expectedInstanceId == null || initial.instanceId === input.expectedInstanceId) &&
+        isLocalPidAlive(initial.pid)
+      ) {
+        targetPid = initial.pid
+      }
+      if (targetPid !== null) {
+        try {
+          process.kill(targetPid, 'SIGTERM')
+        } catch {
+          // 忽略已退出进程
+        }
+        const termDeadline = Date.now() + Math.floor(input.stopTimeoutMs * 0.7)
+        while (Date.now() <= termDeadline) {
+          const cur = await drainStateFn()
+          if (!cur.serviceLockHeld && !isLocalPidAlive(targetPid)) {
+            return { stopped: true, detail: `已优雅停止存活服务 pid=${targetPid} 并释放锁` }
+          }
+          await sleepMs(input.drainPollMs)
+        }
+        if (isLocalPidAlive(targetPid)) {
+          try {
+            process.kill(targetPid, 'SIGKILL')
+          } catch {
+            // 忽略已退出进程
+          }
+        }
+      } else if (initial.serviceLockHeld) {
+        return {
+          stopped: false,
+          detail: '检测到 keel-service 锁被未绑定本机实例或外部主机持有，拒绝盲杀未知 PID',
+        }
+      }
+    }
+  }
+
+  const deadline = Date.now() + input.stopTimeoutMs
+  while (Date.now() <= deadline) {
+    const cur = await drainStateFn()
+    if (!cur.serviceLockHeld && !isLocalPidAlive(input.spawnedPid)) {
+      return { stopped: true, detail: '已确认旧版/失效新版退出并释放 keel-service 常驻锁' }
+    }
+    await sleepMs(input.drainPollMs)
+  }
+  const last = await drainStateFn()
+  return {
+    stopped: !last.serviceLockHeld && !isLocalPidAlive(input.spawnedPid),
+    detail: `停止持锁服务超时（serviceLockHeld=${last.serviceLockHeld}, pid=${last.pid ?? 'null'}）`,
+  }
 }
 
 function loadCurrentMigrations(installRoot: string, previousTarget: string | null) {
@@ -431,6 +686,12 @@ async function executeVerifiedRollback(input: {
   readonly installRoot: string
   readonly currentSymlink: string
   readonly previousTarget: string | null
+  readonly launchProfile?: UpgradeServiceLaunchProfile | null
+  readonly previousInstanceId?: string | null
+  readonly failedNewInstanceId?: string | null
+  readonly spawnedNewPid?: number | null
+  readonly drainTimeoutSeconds?: number
+  readonly drainPollIntervalMs?: number
   readonly healthTimeoutSeconds: number
   readonly healthPollIntervalMs: number
   readonly cooldownSeconds: number
@@ -468,30 +729,64 @@ async function executeVerifiedRollback(input: {
       restoreDetail = rb.detail
     } else {
       try {
-        const tempLink = `${input.currentSymlink}.rb-${randomUUID().slice(0, 8)}`
-        symlinkSync(input.previousTarget, tempLink)
-        renameSync(tempLink, input.currentSymlink)
-        const starter = input.deps.startService ?? defaultStartService
-        await starter({ installDir: input.previousTarget })
-        const prober = input.deps.probeHealth ?? defaultProbeHealth
-        const deadline = Date.now() + input.healthTimeoutSeconds * 1000
-        while (Date.now() <= deadline) {
-          const hp = await prober({
-            expectedDigest: input.upgrade.from_digest ?? '',
-            expectedCommit: input.upgrade.from_commit ?? '',
+        const stopRes = await stopActiveServiceAndWaitLockRelease({
+          deps: input.deps,
+          launchProfile: input.launchProfile ?? null,
+          ...(input.spawnedNewPid === undefined ? {} : { spawnedPid: input.spawnedNewPid }),
+          ...(input.failedNewInstanceId === undefined
+            ? {}
+            : { expectedInstanceId: input.failedNewInstanceId }),
+          installRoot: input.installRoot,
+          drainPollMs: input.drainPollIntervalMs ?? 50,
+          stopTimeoutMs: Math.min(Math.max(input.drainTimeoutSeconds ?? 10, 5), 15) * 1000,
+          reason: `回滚前停止失效新版本：${input.reason}`,
+        })
+        if (!stopRes.stopped) {
+          restored = false
+          restoreDetail = `拒绝双实例启动：${stopRes.detail}`
+        } else {
+          const tempLink = `${input.currentSymlink}.rb-${randomUUID().slice(0, 8)}`
+          symlinkSync(input.previousTarget, tempLink)
+          renameSync(tempLink, input.currentSymlink)
+          const starter =
+            input.deps.startService ??
+            ((startInput: {
+              readonly installDir: string
+              readonly launchProfile?: UpgradeServiceLaunchProfile | null
+            }) => defaultStartService(startInput, input.deps))
+          const rbStarted = await starter({
+            installDir: input.previousTarget,
+            ...(input.launchProfile === undefined ? {} : { launchProfile: input.launchProfile }),
           })
-          if (
-            hp.healthy &&
-            (input.upgrade.from_digest === null || hp.loadedDigest === input.upgrade.from_digest)
-          ) {
-            restored = true
-            restoreDetail = `已回滚并验证恢复旧版 ${hp.loadedVersion ?? input.upgrade.from_version ?? 'unknown'}`
-            break
+          const prober = input.deps.probeHealth ?? defaultProbeHealth
+          const excludedInstanceIds = [
+            ...(input.previousInstanceId ? [input.previousInstanceId] : []),
+            ...(input.failedNewInstanceId ? [input.failedNewInstanceId] : []),
+          ]
+          const deadline = Date.now() + input.healthTimeoutSeconds * 1000
+          let lastDetail = '等待旧版健康探测'
+          while (Date.now() <= deadline) {
+            const hp = await prober({
+              expectedDigest: input.upgrade.from_digest ?? '',
+              expectedCommit: input.upgrade.from_commit ?? '',
+              probeMode: 'rollback',
+              ...(excludedInstanceIds.length > 0 ? { excludedInstanceIds } : {}),
+              ...(rbStarted?.pid === undefined ? {} : { expectedPid: rbStarted.pid }),
+            })
+            lastDetail = hp.detail ?? `loaded_digest=${hp.loadedDigest ?? 'null'}`
+            if (
+              hp.healthy &&
+              (input.upgrade.from_digest === null || hp.loadedDigest === input.upgrade.from_digest)
+            ) {
+              restored = true
+              restoreDetail = `已停止新版释放锁、回滚并验证恢复旧版 ${hp.loadedVersion ?? input.upgrade.from_version ?? 'unknown'}`
+              break
+            }
+            await sleepMs(input.healthPollIntervalMs)
           }
-          await sleepMs(input.healthPollIntervalMs)
-        }
-        if (!restored) {
-          restoreDetail = '回滚后健康探测超时未确认旧版本恢复'
+          if (!restored) {
+            restoreDetail = `回滚后健康探测超时未确认旧版本恢复（${lastDetail}）`
+          }
         }
       } catch (error) {
         restoreDetail = `回滚异常: ${error instanceof Error ? error.message : String(error)}`
@@ -564,6 +859,9 @@ export async function executeRuntimeUpgradeRun(
     const rbSnap = claimed.rollback_snapshot ?? {}
     const previousTarget =
       typeof rbSnap.previous_target === 'string' ? rbSnap.previous_target : null
+    const snapLaunchProfile = parseLaunchProfile(rbSnap.launch_profile)
+    const snapPrevInstanceId =
+      typeof rbSnap.previous_instance_id === 'string' ? rbSnap.previous_instance_id : null
 
     // 1. 重启/中断后对账：针对 UNCERTAIN / DRAINING / ROLLING_BACK / VERIFYING / APPLYING / MIGRATING 状态，绝不重复升级或重复迁移
     if (
@@ -574,12 +872,45 @@ export async function executeRuntimeUpgradeRun(
       claimed.status === 'MIGRATING' ||
       claimed.status === 'ROLLING_BACK'
     ) {
+      const prober = deps.probeHealth ?? defaultProbeHealth
+      if (claimed.status === 'ROLLING_BACK') {
+        const rbCheck = await prober({
+          expectedDigest: claimed.from_digest ?? '',
+          expectedCommit: claimed.from_commit ?? '',
+          probeMode: 'rollback',
+          ...(snapPrevInstanceId === null ? {} : { excludedInstanceIds: [snapPrevInstanceId] }),
+        })
+        if (
+          rbCheck.healthy &&
+          (claimed.from_digest === null || rbCheck.loadedDigest === claimed.from_digest)
+        ) {
+          const endNow = now()
+          return transitionRuntimeUpgradeState({
+            upgradeId: claimed.id,
+            leaseToken,
+            status: 'ROLLED_BACK',
+            actor: 'keel-upgrade-reconciler',
+            eventType: 'RuntimeUpgradeRolledBack',
+            rollbackRef: previousTarget,
+            rollbackVerified: true,
+            cooldownUntil: addSecondsIso(endNow, cooldownSec),
+            lastError: claimed.last_error ?? '回滚期间中断对账：旧版已健康持锁运行',
+            completed: true,
+            eventPayload: {
+              reconciled_from: claimed.status,
+              rollback_verified: true,
+              loaded_digest: rbCheck.loadedDigest,
+            },
+            now: endNow,
+          })
+        }
+      }
       let faultProbe: FaultProbeEvidence | undefined
       if (claimed.status !== 'ROLLING_BACK' && claimed.status !== 'DRAINING') {
-        const prober = deps.probeHealth ?? defaultProbeHealth
         const hp = await prober({
           expectedDigest: claimed.to_digest,
           expectedCommit: claimed.to_commit,
+          ...(snapPrevInstanceId === null ? {} : { excludedInstanceIds: [snapPrevInstanceId] }),
         })
         if (
           hp.healthy &&
@@ -623,6 +954,10 @@ export async function executeRuntimeUpgradeRun(
         installRoot,
         currentSymlink,
         previousTarget,
+        launchProfile: snapLaunchProfile,
+        previousInstanceId: snapPrevInstanceId,
+        drainTimeoutSeconds: drainTimeoutSec,
+        drainPollIntervalMs: drainPollMs,
         healthTimeoutSeconds: healthTimeoutSec,
         healthPollIntervalMs: healthPollMs,
         cooldownSeconds: cooldownSec,
@@ -729,11 +1064,20 @@ export async function executeRuntimeUpgradeRun(
       })
     }
 
+    const drainStateFn = deps.checkActiveDrainState ?? defaultCheckActiveDrainState
+    const initialDrain = await drainStateFn()
+    const previousInstanceId = initialDrain.instanceId ?? null
+    const launchProfile = initialDrain.launchProfile ?? null
+
     const rollbackSnapshot = {
       previous_target: rollbackInfo.previousTarget,
       previous_version: rollbackInfo.previousVersion,
       previous_commit: rollbackInfo.previousCommit,
       previous_digest: rollbackInfo.previousDigest,
+      previous_instance_id: previousInstanceId,
+      previous_pid: initialDrain.pid,
+      previous_lock_backend_pid: initialDrain.lockBackendPid ?? null,
+      launch_profile: launchProfile,
     }
 
     // 3. DRAINING：有界排空正在运行的 service，保留租约与 outbox，超时安全中止不切换
@@ -747,14 +1091,18 @@ export async function executeRuntimeUpgradeRun(
       now: now(),
     })
 
-    const drainStateFn = deps.checkActiveDrainState ?? defaultCheckActiveDrainState
-    const initialDrain = await drainStateFn()
     if (deps.signalServiceDrain !== undefined) {
       await deps.signalServiceDrain({
         pid: initialDrain.pid,
         reason: `pre-authorized runtime upgrade ${claimed.id}`,
       })
-    } else if (initialDrain.pid !== null && initialDrain.pid > 0) {
+    } else if (resolveServiceManagerMode(deps, launchProfile) === 'systemd') {
+      await runSystemctl(['stop', systemdServeUnit()], deps).catch(() => undefined)
+    } else if (
+      initialDrain.pid !== null &&
+      initialDrain.pid > 0 &&
+      (initialDrain.host === null || initialDrain.host === hostname())
+    ) {
       try {
         process.kill(initialDrain.pid, 'SIGTERM')
       } catch {
@@ -819,6 +1167,10 @@ export async function executeRuntimeUpgradeRun(
         installRoot,
         currentSymlink,
         previousTarget: rollbackInfo.previousTarget,
+        launchProfile,
+        previousInstanceId,
+        drainTimeoutSeconds: drainTimeoutSec,
+        drainPollIntervalMs: drainPollMs,
         healthTimeoutSeconds: healthTimeoutSec,
         healthPollIntervalMs: healthPollMs,
         cooldownSeconds: cooldownSec,
@@ -847,6 +1199,10 @@ export async function executeRuntimeUpgradeRun(
         installRoot,
         currentSymlink,
         previousTarget: rollbackInfo.previousTarget,
+        launchProfile,
+        previousInstanceId,
+        drainTimeoutSeconds: drainTimeoutSec,
+        drainPollIntervalMs: drainPollMs,
         healthTimeoutSeconds: healthTimeoutSec,
         healthPollIntervalMs: healthPollMs,
         cooldownSeconds: cooldownSec,
@@ -865,9 +1221,16 @@ export async function executeRuntimeUpgradeRun(
       now: now(),
     })
 
+    let spawnedNewPid: number | undefined
     try {
-      const starter = deps.startService ?? defaultStartService
-      await starter({ installDir: currentSymlink })
+      const starter =
+        deps.startService ??
+        ((startInput: {
+          readonly installDir: string
+          readonly launchProfile?: UpgradeServiceLaunchProfile | null
+        }) => defaultStartService(startInput, deps))
+      const started = await starter({ installDir: currentSymlink, launchProfile })
+      spawnedNewPid = started?.pid
     } catch (error) {
       return executeVerifiedRollback({
         upgrade: { ...claimed, rollback_snapshot: rollbackSnapshot },
@@ -876,6 +1239,10 @@ export async function executeRuntimeUpgradeRun(
         installRoot,
         currentSymlink,
         previousTarget: rollbackInfo.previousTarget,
+        launchProfile,
+        previousInstanceId,
+        drainTimeoutSeconds: drainTimeoutSec,
+        drainPollIntervalMs: drainPollMs,
         healthTimeoutSeconds: healthTimeoutSec,
         healthPollIntervalMs: healthPollMs,
         cooldownSeconds: cooldownSec,
@@ -887,12 +1254,17 @@ export async function executeRuntimeUpgradeRun(
     const prober = deps.probeHealth ?? defaultProbeHealth
     const healthDeadline = Date.now() + healthTimeoutSec * 1000
     let matchedHealth: RuntimeHealthProbeResult | null = null
+    let lastHealthObserved: RuntimeHealthProbeResult | null = null
     let lastHealthDetail = '超时未观测到健康心跳'
     while (Date.now() <= healthDeadline) {
       const hp = await prober({
         expectedDigest: candidate.manifest.runtime_digest,
         expectedCommit: candidate.manifest.source_commit,
+        probeMode: 'upgrade',
+        ...(previousInstanceId === null ? {} : { excludedInstanceIds: [previousInstanceId] }),
+        ...(spawnedNewPid === undefined ? {} : { expectedPid: spawnedNewPid }),
       })
+      lastHealthObserved = hp
       lastHealthDetail = hp.detail ?? `loaded_digest=${hp.loadedDigest ?? 'null'}`
       if (
         hp.healthy &&
@@ -913,6 +1285,12 @@ export async function executeRuntimeUpgradeRun(
         installRoot,
         currentSymlink,
         previousTarget: rollbackInfo.previousTarget,
+        launchProfile,
+        previousInstanceId,
+        failedNewInstanceId: lastHealthObserved?.instanceId ?? null,
+        ...(spawnedNewPid === undefined ? {} : { spawnedNewPid }),
+        drainTimeoutSeconds: drainTimeoutSec,
+        drainPollIntervalMs: drainPollMs,
         healthTimeoutSeconds: healthTimeoutSec,
         healthPollIntervalMs: healthPollMs,
         cooldownSeconds: cooldownSec,
@@ -935,6 +1313,12 @@ export async function executeRuntimeUpgradeRun(
         installRoot,
         currentSymlink,
         previousTarget: rollbackInfo.previousTarget,
+        launchProfile,
+        previousInstanceId,
+        failedNewInstanceId: matchedHealth.instanceId ?? lastHealthObserved?.instanceId ?? null,
+        ...(spawnedNewPid === undefined ? {} : { spawnedNewPid }),
+        drainTimeoutSeconds: drainTimeoutSec,
+        drainPollIntervalMs: drainPollMs,
         healthTimeoutSeconds: healthTimeoutSec,
         healthPollIntervalMs: healthPollMs,
         cooldownSeconds: cooldownSec,
@@ -953,6 +1337,10 @@ export async function executeRuntimeUpgradeRun(
         loaded_version: matchedHealth.loadedVersion ?? candidate.manifest.package_version,
         loaded_commit: matchedHealth.loadedCommit ?? candidate.manifest.source_commit,
         loaded_digest: matchedHealth.loadedDigest ?? candidate.manifest.runtime_digest,
+        ...(matchedHealth.instanceId == null ? {} : { instance_id: matchedHealth.instanceId }),
+        ...(matchedHealth.lockBackendPid == null
+          ? {}
+          : { lock_backend_pid: matchedHealth.lockBackendPid }),
         artifact_sha256: candidate.archiveSha256,
         fault_probe: faultProbe,
         verified_at: now(),
@@ -975,7 +1363,81 @@ export async function reconcileUncertainUpgrades(
     const out = await executeRuntimeUpgradeRun(row.id, deps)
     if (out !== null) results.push(out)
   }
+  if (deps.restoreRollback === undefined) {
+    const recovery = await recoverServiceAfterAbortedDrain(deps).catch(() => null)
+    if (recovery !== null) results.push(recovery)
+  }
   return results
+}
+
+async function recoverServiceAfterAbortedDrain(
+  deps: RuntimeUpgradeExecutorDeps,
+): Promise<RuntimeUpgradeRow | null> {
+  const candidateRow = await asRole('keel_control', async (c) => {
+    const active = await c.query<{ exists: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM managed_runtime_upgrade
+         WHERE component='keel'
+           AND status IN ('DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK','UNCERTAIN')
+       ) AS exists`,
+    )
+    if (active.rows[0]?.exists === true) return null
+    const res = await c.query<RuntimeUpgradeRow>(
+      `SELECT * FROM managed_runtime_upgrade
+       WHERE component='keel' AND status='FAILED'
+         AND last_error LIKE '%排空超时%'
+         AND updated_at >= now() - interval '15 minutes'
+       ORDER BY updated_at DESC LIMIT 1`,
+    )
+    return res.rows[0] ?? null
+  })
+  if (candidateRow === null) return null
+
+  const lock = deps.acquireLock
+    ? await deps.acquireLock()
+    : await acquireResidentLock('keel-upgrade')
+  if (lock === null) return null
+  try {
+    const drainStateFn = deps.checkActiveDrainState ?? defaultCheckActiveDrainState
+    const curDrain = await drainStateFn()
+    if (curDrain.serviceLockHeld) return null
+
+    const policyRes = deps.readPolicy
+      ? await deps.readPolicy()
+      : loadRuntimeUpgradePolicyFromFile(deps.policyFilePath)
+    const policy = policyRes?.ok ? policyRes.value.policy : null
+    const installRoot = resolve(
+      deps.installRoot ?? policy?.allowed_install_roots[0] ?? process.cwd(),
+    )
+    const currentSymlink = join(installRoot, 'current')
+    const rbSnap = candidateRow.rollback_snapshot ?? {}
+    const snapTarget = typeof rbSnap.previous_target === 'string' ? rbSnap.previous_target : null
+    const installDir = existsSync(currentSymlink)
+      ? currentSymlink
+      : snapTarget !== null && existsSync(snapTarget)
+        ? snapTarget
+        : null
+    if (installDir === null) return null
+    const launchProfile = parseLaunchProfile(rbSnap.launch_profile)
+    const entryExists = existsSync(join(installDir, 'dist', 'cli', 'index.js'))
+    if (
+      deps.startService === undefined &&
+      resolveServiceManagerMode(deps, launchProfile) === 'cli' &&
+      !entryExists
+    ) {
+      return null
+    }
+    const starter =
+      deps.startService ??
+      ((startInput: {
+        readonly installDir: string
+        readonly launchProfile?: UpgradeServiceLaunchProfile | null
+      }) => defaultStartService(startInput, deps))
+    await starter({ installDir, launchProfile })
+    return null
+  } finally {
+    await lock.release().catch(() => undefined)
+  }
 }
 
 export async function runRuntimeUpgradeOnce(

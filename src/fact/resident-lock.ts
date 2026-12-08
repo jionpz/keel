@@ -38,6 +38,8 @@ export interface AcquireResidentLockOptions {
 
 export interface ResidentLock {
   readonly role: ResidentRole
+  /** 返回持有本会话锁的 PostgreSQL `pg_backend_pid()`（用于实例与锁归属核验）。 */
+  readonly backendPid?: number
   /** 返回当前本地会话是否仍然存活（未释放且底层连接未断开）。 */
   readonly isAlive?: () => boolean
   /** 主动向当前 PG 会话核验 advisory lock 是否仍然由本连接实际持有。 */
@@ -94,20 +96,20 @@ export async function acquireResidentLock(
       return null
     }
     alive = true
-  } catch (error) {
-    released = true
-    await client.end().catch(() => undefined)
-    throw error
-  }
-
-  return {
-    role,
-    isAlive: () => alive && !released,
-    async verifyHeld(): Promise<boolean> {
-      if (!alive || released) return false
-      try {
-        const res = await client.query<{ held: boolean }>(
-          `SELECT EXISTS (
+    let backendPid: number | undefined
+    const pidRes = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
+    if (typeof pidRes.rows[0]?.pid === 'number' && Number.isInteger(pidRes.rows[0].pid)) {
+      backendPid = pidRes.rows[0].pid
+    }
+    return {
+      role,
+      ...(backendPid === undefined ? {} : { backendPid }),
+      isAlive: () => alive && !released,
+      async verifyHeld(): Promise<boolean> {
+        if (!alive || released) return false
+        try {
+          const res = await client.query<{ held: boolean }>(
+            `SELECT EXISTS (
              SELECT 1 FROM pg_locks
              WHERE locktype = 'advisory'
                AND pid = pg_backend_pid()
@@ -115,27 +117,32 @@ export async function acquireResidentLock(
                AND objid = $2::oid
                AND granted
            ) AS held`,
-          values,
-        )
-        const held = res.rows[0]?.held === true
-        if (!held) notifyLost('advisory lock no longer granted on backend session')
-        return held
-      } catch (error) {
-        notifyLost(lockErrorMessage(error))
-        return false
-      }
-    },
-    async release(): Promise<void> {
-      if (released) return
-      released = true
-      alive = false
-      // 先显式解锁，让「已释放」早于连接拆除；两步失败都吞掉 ——
-      // 进程已经干完活了，释放失败只说明连接被对端提前关掉，不能改变退出码。
-      await client
-        .query('SELECT pg_advisory_unlock($1::int, $2::int)', values)
-        .catch(() => undefined)
-      await client.end().catch(() => undefined)
-    },
+            values,
+          )
+          const held = res.rows[0]?.held === true
+          if (!held) notifyLost('advisory lock no longer granted on backend session')
+          return held
+        } catch (error) {
+          notifyLost(lockErrorMessage(error))
+          return false
+        }
+      },
+      async release(): Promise<void> {
+        if (released) return
+        released = true
+        alive = false
+        // 先显式解锁，让「已释放」早于连接拆除；两步失败都吞掉 ——
+        // 进程已经干完活了，释放失败只说明连接被对端提前关掉，不能改变退出码。
+        await client
+          .query('SELECT pg_advisory_unlock($1::int, $2::int)', values)
+          .catch(() => undefined)
+        await client.end().catch(() => undefined)
+      },
+    }
+  } catch (error) {
+    released = true
+    await client.end().catch(() => undefined)
+    throw error
   }
 }
 

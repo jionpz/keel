@@ -1,0 +1,14 @@
+# Keel 预授权运行时升级定时器（每分钟驱动对账并履行预授权升级）
+
+[Unit]
+Description=Run Keel Runtime Upgrade Reconcile and Executor periodically
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=10s
+Persistent=true
+Unit=keel-upgrade.service
+
+[Install]
+WantedBy=timers.target

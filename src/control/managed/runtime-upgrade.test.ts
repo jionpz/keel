@@ -68,6 +68,7 @@ interface StagedBundle {
 }
 
 const WORKER_SCRIPT = `
+const { randomUUID } = require('node:crypto')
 const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { Client, Pool } = require('pg')
@@ -78,10 +79,15 @@ const manifest = JSON.parse(readFileSync(join(installDir, 'RELEASE_MANIFEST.json
 const dbUrl = process.env.KEEL_DATABASE_URL
 const pool = new Pool({ connectionString: dbUrl })
 const lockClient = new Client({ connectionString: dbUrl })
+const instanceId = randomUUID()
+const startedAt = new Date().toISOString()
+let lockBackendPid = null
 
 async function writeHealth(status, draining) {
   const cp = {
     pid: process.pid,
+    lock_backend_pid: lockBackendPid,
+    started_at: startedAt,
     draining,
     runtime: {
       version: manifest.package_version,
@@ -93,14 +99,16 @@ async function writeHealth(status, draining) {
     },
   }
   await pool.query(
-    \`INSERT INTO worker_health(name, last_seen_at, status, pid, checkpoint)
-     VALUES ('service', now(), $1, $2, $3::jsonb)
+    \`INSERT INTO worker_health(name, last_seen_at, status, instance_id, pid, started_at, checkpoint)
+     VALUES ('service', now(), $1, $2, $3, $4, $5::jsonb)
      ON CONFLICT (name) DO UPDATE SET
        last_seen_at=EXCLUDED.last_seen_at,
        status=EXCLUDED.status,
+       instance_id=EXCLUDED.instance_id,
        pid=EXCLUDED.pid,
+       started_at=EXCLUDED.started_at,
        checkpoint=EXCLUDED.checkpoint\`,
-    [status, process.pid, JSON.stringify(cp)],
+    [status, instanceId, process.pid, startedAt, JSON.stringify(cp)],
   )
 }
 
@@ -124,10 +132,11 @@ async function main() {
 
   await lockClient.connect()
   const lockResult = await lockClient.query(
-    'SELECT pg_try_advisory_lock($1::int, $2::int) AS locked',
+    'SELECT pg_try_advisory_lock($1::int, $2::int) AS locked, pg_backend_pid() AS pid',
     [0x4b45454c, 3],
   )
   if (lockResult.rows[0]?.locked !== true) throw new Error('无法获取 keel-service 测试锁')
+  lockBackendPid = lockResult.rows[0]?.pid ?? null
   process.on('SIGTERM', () => { void shutdown() })
   process.on('SIGINT', () => { void shutdown() })
 
@@ -1154,7 +1163,7 @@ describe('预授权运行时自升级与可验证回滚闭环（#388）', () => 
           },
         ],
         drain_timeout_seconds: 5,
-        health_timeout_seconds: 1,
+        health_timeout_seconds: 3,
         max_attempts_per_incident: 2,
         cooldown_seconds: 300,
         rollback_required: true,

@@ -1,0 +1,21 @@
+# Keel 预授权运行时升级独立执行器 systemd 单元（由 keel-upgrade.timer 周期触发）
+#
+# 安装示例：
+#   sudo cp deploy/systemd/keel-upgrade.service deploy/systemd/keel-upgrade.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now keel-upgrade.timer
+
+[Unit]
+Description=Keel Pre-Authorized Runtime Upgrade Executor & Reconciler
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=keel
+Group=keel
+WorkingDirectory=/opt/keel
+Environment=KEEL_SERVICE_MANAGER=systemd
+EnvironmentFile=-/etc/keel/keel.env
+ExecStartPre=/usr/bin/env keel managed upgrade-reconcile
+ExecStart=/usr/bin/env keel managed upgrade-run-once
+TimeoutStartSec=360

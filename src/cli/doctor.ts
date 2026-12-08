@@ -9,12 +9,13 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import {
   type AutonomyReadinessReport,
   collectAutonomyReadiness,
   probeHostGitCapability,
 } from '../control/managed/readiness-preflight.js'
+import { loadRuntimeUpgradePolicyFromFile } from '../control/managed/runtime-upgrade-executor.js'
 import { CLAUDE_CAPABILITIES } from '../execution/adapters/claude-code.js'
 import { CODEX_CAPABILITIES } from '../execution/adapters/codex.js'
 import { OMP_CAPABILITIES } from '../execution/adapters/omp.js'
@@ -82,6 +83,17 @@ export interface DoctorDatabase {
   readonly detail: string | null
 }
 
+export interface DoctorRuntimeUpgradeReadiness {
+  readonly policy_configured: boolean
+  readonly policy_enabled: boolean
+  readonly policy_valid: boolean
+  readonly policy_id: string | null
+  readonly scheduler_detected: boolean
+  readonly scheduler_source: string | null
+  readonly pending_upgrades: number
+  readonly detail: string
+}
+
 export interface DoctorReport {
   readonly format: 'keel-doctor/v1'
   readonly observed_at: string
@@ -125,6 +137,7 @@ export interface DoctorReport {
   }
   readonly git_capability?: GitMergeProofCapability
   readonly autonomy_readiness?: AutonomyReadinessReport
+  readonly runtime_upgrade?: DoctorRuntimeUpgradeReadiness
   readonly harnesses: readonly HarnessReadiness[]
 }
 
@@ -893,6 +906,93 @@ export async function collectDoctorReport(
     )
   }
 
+  let runtimeUpgrade: DoctorRuntimeUpgradeReadiness | undefined
+  const policyFileRaw = env.KEEL_UPGRADE_POLICY_FILE?.trim()
+  if (policyFileRaw !== undefined && policyFileRaw !== '') {
+    const policyRes = loadRuntimeUpgradePolicyFromFile(policyFileRaw)
+    if (policyRes === null) {
+      blockers.push(`KEEL_UPGRADE_POLICY_FILE 不存在或无法读取：${policyFileRaw}`)
+      runtimeUpgrade = {
+        policy_configured: true,
+        policy_enabled: false,
+        policy_valid: false,
+        policy_id: null,
+        scheduler_detected: false,
+        scheduler_source: null,
+        pending_upgrades: 0,
+        detail: '策略文件缺失',
+      }
+    } else if (!policyRes.ok) {
+      blockers.push(`KEEL_UPGRADE_POLICY_FILE 无效：${policyRes.error.detail}`)
+      runtimeUpgrade = {
+        policy_configured: true,
+        policy_enabled: false,
+        policy_valid: false,
+        policy_id: null,
+        scheduler_detected: false,
+        scheduler_source: null,
+        pending_upgrades: 0,
+        detail: policyRes.error.detail,
+      }
+    } else {
+      const policy = policyRes.value.policy
+      let schedulerDetected = false
+      let schedulerSource: string | null = null
+      if (env.KEEL_UPGRADE_SCHEDULER?.trim() === 'external') {
+        schedulerDetected = true
+        schedulerSource = 'KEEL_UPGRADE_SCHEDULER=external'
+      } else if (platform === 'linux') {
+        const unitName = env.KEEL_SYSTEMD_UPGRADE_TIMER?.trim() || 'keel-upgrade.timer'
+        const isEnabled = run('systemctl', ['is-enabled', unitName])
+        if (isEnabled.ok && !isEnabled.output.includes('disabled')) {
+          schedulerDetected = true
+          schedulerSource = `systemd:${unitName}`
+        } else {
+          const userEnabled = run('systemctl', ['--user', 'is-enabled', unitName])
+          if (userEnabled.ok && !userEnabled.output.includes('disabled')) {
+            schedulerDetected = true
+            schedulerSource = `systemd-user:${unitName}`
+          } else if (
+            existsSync(resolve('/etc/systemd/system', unitName)) ||
+            existsSync(join(deps.homeDir ?? homedir(), '.config/systemd/user', unitName))
+          ) {
+            schedulerDetected = true
+            schedulerSource = `unit-file:${unitName}`
+          }
+        }
+      }
+      let pendingUpgrades = 0
+      if (database.status === 'ready' && deps.database === undefined) {
+        pendingUpgrades = await asRole('keel_control', async (c) => {
+          const r = await c.query<{ cnt: string }>(
+            `SELECT count(*)::text AS cnt FROM managed_runtime_upgrade
+             WHERE status IN ('REQUESTED','PREFLIGHT','DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK','UNCERTAIN')`,
+          )
+          return Number(r.rows[0]?.cnt ?? '0')
+        }).catch(() => 0)
+      }
+      if (policy.enabled && !schedulerDetected) {
+        warnings.push(
+          `已启用预授权自升级策略 (${policy.policy_id})，但未检测到 keel-upgrade.timer / 外部升级调度器；pending 升级（当前 ${pendingUpgrades} 条）不会自动执行，请安装 deploy/systemd/keel-upgrade.timer 或外部定时执行 keel managed upgrade-reconcile && keel managed upgrade-run-once`,
+        )
+      }
+      runtimeUpgrade = {
+        policy_configured: true,
+        policy_enabled: policy.enabled,
+        policy_valid: true,
+        policy_id: policy.policy_id,
+        scheduler_detected: schedulerDetected,
+        scheduler_source: schedulerSource,
+        pending_upgrades: pendingUpgrades,
+        detail: policy.enabled
+          ? schedulerDetected
+            ? `已启用且已接入调度器 (${schedulerSource})`
+            : '已启用但缺少升级调度器（keel-upgrade.timer）'
+          : '策略已禁用 (enabled=false)',
+      }
+    }
+  }
+
   return {
     format: 'keel-doctor/v1',
     observed_at: observedAt,
@@ -925,6 +1025,7 @@ export async function collectDoctorReport(
     managed_write: managedWrite,
     git_capability: gitCap,
     ...(autonomyReadiness === undefined ? {} : { autonomy_readiness: autonomyReadiness }),
+    ...(runtimeUpgrade === undefined ? {} : { runtime_upgrade: runtimeUpgrade }),
     harnesses,
   }
 }
@@ -952,6 +1053,12 @@ function printHuman(report: DoctorReport): void {
         console.log(`  [${f.severity}] ${f.code}: ${f.fact} | fix: ${f.remediation}`)
       }
     }
+  }
+  if (report.runtime_upgrade !== undefined) {
+    const u = report.runtime_upgrade
+    console.log(
+      `- runtime_upgrade: enabled=${u.policy_enabled} valid=${u.policy_valid} scheduler=${u.scheduler_source ?? 'missing'} pending=${u.pending_upgrades} (${u.detail})`,
+    )
   }
   for (const harness of report.harnesses) {
     console.log(

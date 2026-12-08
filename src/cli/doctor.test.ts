@@ -389,4 +389,82 @@ describe('JT-07 doctor', () => {
     expect(report.blockers.join('\n')).toContain('https://***@not valid host/repo.git')
     expect(report.blockers.join('\n')).not.toContain('synthetic_pw_999')
   })
+
+  it('启用预授权自升级策略时检测 keel-upgrade.timer 或外部调度器，缺失则给出 warning', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keel-doctor-upgrade-'))
+    try {
+      const policyFile = join(dir, 'upgrade-policy.json')
+      writeFileSync(
+        policyFile,
+        JSON.stringify({
+          schema_version: '1.0',
+          policy_id: 'owner-doctor-test',
+          enabled: true,
+          allowed_components: ['keel'],
+          allowed_release_channels: ['candidate'],
+          allowed_install_roots: ['/opt/keel'],
+          trusted_release_sources: [
+            {
+              component: 'keel',
+              repo_authority: 'github.com/jionpz/keel',
+              local_release_dirs: ['/opt/releases'],
+            },
+          ],
+          drain_timeout_seconds: 30,
+          health_timeout_seconds: 30,
+          max_attempts_per_incident: 2,
+          cooldown_seconds: 300,
+          rollback_required: true,
+          allow_irreversible_migrations: false,
+        }),
+      )
+
+      const noScheduler = await collectDoctorReport(
+        'omp',
+        deps({
+          platform: 'linux',
+          env: { KEEL_UPGRADE_POLICY_FILE: policyFile },
+          run: (bin, args) => {
+            if (bin === 'systemctl' && args.includes('is-enabled')) {
+              return { ok: false, output: 'disabled\n' }
+            }
+            if (bin === 'omp' && args[0] === 'models') {
+              return { ok: true, output: JSON.stringify({ models: [{ selector: MODEL }] }) }
+            }
+            if (bin === 'git' && args[0] === '--version') {
+              return { ok: true, output: 'git version 2.40.0\n' }
+            }
+            return { ok: true, output: `${bin} 1.0.0\n` }
+          },
+        }),
+      )
+      expect(noScheduler.runtime_upgrade?.policy_enabled).toBe(true)
+      expect(noScheduler.runtime_upgrade?.scheduler_detected).toBe(false)
+      expect(noScheduler.warnings.join('\n')).toContain('keel-upgrade.timer')
+
+      const externalScheduler = await collectDoctorReport(
+        'omp',
+        deps({
+          platform: 'darwin',
+          env: {
+            KEEL_UPGRADE_POLICY_FILE: policyFile,
+            KEEL_UPGRADE_SCHEDULER: 'external',
+          },
+        }),
+      )
+      expect(externalScheduler.runtime_upgrade?.scheduler_detected).toBe(true)
+      expect(externalScheduler.warnings.join('\n')).not.toContain('keel-upgrade.timer')
+
+      const missingPolicy = await collectDoctorReport(
+        'omp',
+        deps({
+          env: { KEEL_UPGRADE_POLICY_FILE: join(dir, 'absent.json') },
+        }),
+      )
+      expect(missingPolicy.ok).toBe(false)
+      expect(missingPolicy.blockers.join('\n')).toContain('KEEL_UPGRADE_POLICY_FILE')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

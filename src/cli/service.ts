@@ -1,5 +1,9 @@
 /** JT-06 统一服务入口与无副作用健康检查。 */
 
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { hostname } from 'node:os'
+import { join, resolve } from 'node:path'
 import type { GitPushGateway } from '../contracts/git-push.js'
 import {
   collectAutonomyReadiness,
@@ -19,6 +23,7 @@ import {
 import {
   runService,
   type ServiceComponent,
+  type ServiceLaunchProfile,
   type ServiceSignalSource,
   serviceReasonCode,
 } from '../control/service/runtime.js'
@@ -28,11 +33,16 @@ import {
   type ModelRoutingSettings,
   preflightModelRouting,
 } from '../execution/model-routing.js'
-import { closePool } from '../fact/db.js'
+import { asRole, closePool } from '../fact/db.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
-import { acquireResidentLock, lockErrorMessage } from '../fact/resident-lock.js'
+import {
+  acquireResidentLock,
+  lockErrorMessage,
+  RESIDENT_LOCK_CLASS_ID,
+  RESIDENT_LOCK_OBJ_IDS,
+} from '../fact/resident-lock.js'
 import { type PollerSignalSource, runPollerForever } from '../ingress/poller.js'
 import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
@@ -298,6 +308,10 @@ export async function serveMain(
 ): Promise<void> {
   const now = deps.now ?? (() => new Date().toISOString())
   const locks: ResidentLock[] = []
+  let managedBy: 'systemd' | 'cli' =
+    process.env.KEEL_SERVICE_MANAGER === 'systemd' ? 'systemd' : 'cli'
+  let drainUpgradeIdPromise: Promise<string | null> | null = null
+  let runCompletedNormally = false
   try {
     const { positionals, flags } = parseArgs(argv)
     if (flags.help === true) {
@@ -354,8 +368,18 @@ export async function serveMain(
             console.error(`[keel-service] resident advisory lock lost (${role}): ${reason}`)
           },
         }))
-    locks.push(await acquireLockOrThrow('keel-service', acquire))
+    const serviceLock = await acquireLockOrThrow('keel-service', acquire)
+    locks.push(serviceLock)
     if (withIngress) locks.push(await acquireLockOrThrow('poller', acquire))
+    managedBy = process.env.KEEL_SERVICE_MANAGER === 'systemd' ? 'systemd' : 'cli'
+    const launchProfile: ServiceLaunchProfile = {
+      cwd: process.cwd(),
+      args: [...argv],
+      ticket_workers: ticketWorkers,
+      with_ingress: withIngress,
+      managed_by: managedBy,
+      host: hostname(),
+    }
 
     await assertServiceSchema()
     const gitCap = await probeHostGitCapability().catch(() => null)
@@ -490,9 +514,24 @@ export async function serveMain(
     await runService({
       components,
       ...(deps.signals === undefined ? {} : { signals: deps.signals }),
+      lockBackendPid: serviceLock.backendPid ?? null,
+      launchProfile,
+      onStopSignal: (signal) => {
+        if (signal === 'SIGTERM' && deps.signals === undefined && drainUpgradeIdPromise === null) {
+          drainUpgradeIdPromise = asRole('keel_control', async (c) => {
+            const res = await c.query<{ id: string }>(
+              `SELECT id FROM managed_runtime_upgrade
+               WHERE component='keel' AND status='DRAINING'
+               ORDER BY updated_at DESC LIMIT 1`,
+            )
+            return res.rows[0]?.id ?? null
+          }).catch(() => null)
+        }
+      },
       now,
       heartbeatMs: positiveInteger(flags, 'heartbeat-ms', DEFAULT_HEARTBEAT_MS),
     })
+    runCompletedNormally = true
   } catch (error) {
     const detail = redactError(error)
     await tryRecordServiceHealth({
@@ -506,9 +545,111 @@ export async function serveMain(
     console.error(`serve: ${detail}`)
     process.exitCode = 1
   } finally {
+    const drainUpgradeId = drainUpgradeIdPromise === null ? null : await drainUpgradeIdPromise
     for (const lock of locks.reverse()) await lock.release().catch(() => undefined)
+    if (runCompletedNormally && drainUpgradeId !== null && deps.signals === undefined) {
+      await handleLateDrainExitRecovery({ drainUpgradeId, managedBy, argv }).catch(() => undefined)
+    }
     await (deps.closePool ?? closePool)().catch(() => undefined)
   }
+}
+
+async function handleLateDrainExitRecovery(input: {
+  readonly drainUpgradeId: string
+  readonly managedBy: 'systemd' | 'cli'
+  readonly argv: readonly string[]
+}): Promise<void> {
+  const state = await asRole('keel_control', async (c) => {
+    const upgRes = await c.query<{ status: string; last_error: string | null }>(
+      `SELECT status, last_error FROM managed_runtime_upgrade WHERE id=$1 LIMIT 1`,
+      [input.drainUpgradeId],
+    )
+    const activeRes = await c.query<{ exists: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM managed_runtime_upgrade
+         WHERE component='keel'
+           AND status IN ('DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK')
+       ) AS exists`,
+    )
+    const locksRes = await c.query<{ service_held: boolean; upgrade_held: boolean }>(
+      `SELECT
+         EXISTS (
+           SELECT 1 FROM pg_locks
+           WHERE locktype='advisory'
+             AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+             AND classid=$1::oid AND objid=$2::oid AND objsubid=2
+             AND mode='ExclusiveLock' AND granted
+         ) AS service_held,
+         EXISTS (
+           SELECT 1 FROM pg_locks
+           WHERE locktype='advisory'
+             AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+             AND classid=$1::oid AND objid=$3::oid AND objsubid=2
+             AND mode='ExclusiveLock' AND granted
+         ) AS upgrade_held`,
+      [
+        RESIDENT_LOCK_CLASS_ID,
+        RESIDENT_LOCK_OBJ_IDS['keel-service'],
+        RESIDENT_LOCK_OBJ_IDS['keel-upgrade'],
+      ],
+    )
+    return {
+      upgrade: upgRes.rows[0],
+      hasActiveUpgrade: activeRes.rows[0]?.exists === true,
+      serviceHeld: locksRes.rows[0]?.service_held === true,
+      upgradeHeld: locksRes.rows[0]?.upgrade_held === true,
+    }
+  })
+  if (
+    state.upgrade === undefined ||
+    state.upgrade.status !== 'FAILED' ||
+    !(state.upgrade.last_error ?? '').includes('排空超时') ||
+    state.hasActiveUpgrade ||
+    state.serviceHeld ||
+    state.upgradeHeld
+  ) {
+    return
+  }
+  if (input.managedBy === 'systemd') {
+    console.warn(
+      JSON.stringify({
+        event: 'service_late_drain_exit_recovery',
+        upgrade_id: input.drainUpgradeId,
+        managed_by: 'systemd',
+        exit_code: 75,
+        detail:
+          '排空超时结算 FAILED 后迟到退出，返回非零退出码交由 systemd Restart=on-failure 拉起',
+      }),
+    )
+    process.exitCode = 75
+    return
+  }
+  const installRoot = process.env.KEEL_INSTALL_ROOT?.trim()
+  const currentEntry =
+    installRoot !== undefined && installRoot !== ''
+      ? join(resolve(installRoot), 'current', 'dist', 'cli', 'index.js')
+      : null
+  const entry =
+    currentEntry !== null && existsSync(currentEntry)
+      ? currentEntry
+      : (process.argv[1] ?? resolve('dist/cli/index.js'))
+  if (!existsSync(entry)) return
+  const child = spawn(process.execPath, [entry, 'serve', ...input.argv], {
+    cwd: process.cwd(),
+    detached: true,
+    stdio: 'ignore',
+    env: process.env,
+  })
+  child.unref()
+  console.warn(
+    JSON.stringify({
+      event: 'service_late_drain_exit_recovery',
+      upgrade_id: input.drainUpgradeId,
+      managed_by: 'cli',
+      replacement_pid: child.pid ?? null,
+      detail: '排空超时结算 FAILED 后迟到退出，已在保留原启动参数下自愈拉起替代 serve 实例',
+    }),
+  )
 }
 
 function staleAfter(flags: Readonly<Record<string, FlagValue>>): number {

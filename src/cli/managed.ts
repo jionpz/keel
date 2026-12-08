@@ -51,13 +51,14 @@ import {
   pauseManagedTicket,
   resumeManagedTicket,
 } from '../control/managed/ticket-control.js'
-import { getManagedTicket } from '../control/managed/ticket-runtime.js'
+import { getManagedTicket, tickManagedTicket } from '../control/managed/ticket-runtime.js'
 import { cancelManagedWorkflow } from '../control/managed/workflow-control.js'
 import {
   getManagedWorkflowProjection,
   listManagedWorkflowProjections,
   retryManagedWorkflow,
 } from '../control/managed/workflow-runtime.js'
+import { asRole } from '../fact/db.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
 import { GitHubProvider, issueUrlFor, parseIssueUrl } from '../fact/github-provider.js'
 import {
@@ -70,12 +71,14 @@ import type { DelegationPolicyVersion } from '../generated/managed.js'
 import { createStopToken, interruptibleSleep, type RepoRow } from '../ingress/poller.js'
 import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
+import { readRuntimeIdentity } from '../shared/runtime-version.js'
 import {
   findManagedIssueWorkflowStatus,
   loadGithubRepos,
   managedIngressPreflight,
   runManagedIssue,
 } from './managed-ingress.js'
+import { createManagedTicketWorker } from './managed-worker.js'
 import { githubPrGatewaysFromEnv } from './pr-gateways.js'
 import { resolveSupervisorRuntimeConfig } from './supervisor-runtime.js'
 
@@ -280,6 +283,7 @@ ticket-pr-decide TASK_UUID --decision approve|reject|rework --head-sha SHA [--fe
 ticket-pause TASK_UUID --reason TEXT
 ticket-cancel TASK_UUID --reason TEXT
 ticket-resume TASK_UUID [--adopt-commit | --reset-worktree | --reverify] [--expand-scope PATH[,PATH...]]
+ticket-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|pi|codex] [--model ID]
 policy-list --project UUID
 policy-publish FILE --owner OWNER --confirm
 policy-revoke POLICY_UUID --owner OWNER --reason TEXT --confirm
@@ -861,9 +865,12 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         printJson(rows)
         return
       }
+      case 'ticket-worker':
+        await runExternalTicketWorker(rest)
+        return
       default:
         throw new Error(
-          '用法：managed ticket-status|ticket-answer|ticket-override|ticket-pr-decide|ticket-pause|ticket-cancel|ticket-resume|ticket-recover|policy-list|policy-publish|policy-revoke|workflow-status|workflow-list|workflow-retry|workflow-cancel|issue-redrive|action-list|action-reconcile|action-retry|action-checks|action-check-reobserve|rule-promote|supervise-once|autonomy-report|systemic-list|upgrade-status|upgrade-run-once|upgrade-reconcile',
+          '用法：managed ticket-status|ticket-answer|ticket-override|ticket-pr-decide|ticket-pause|ticket-cancel|ticket-resume|ticket-recover|ticket-worker|policy-list|policy-publish|policy-revoke|workflow-status|workflow-list|workflow-retry|workflow-cancel|issue-redrive|action-list|action-reconcile|action-retry|action-checks|action-check-reobserve|rule-promote|supervise-once|autonomy-report|systemic-list|upgrade-status|upgrade-run-once|upgrade-reconcile',
         )
     }
   } catch (error) {
@@ -913,6 +920,86 @@ async function runActionReconcile(argv: readonly string[]): Promise<void> {
     while (!stop.requested) {
       const worked = await step()
       if (!worked) await interruptibleSleep(intervalMs, stop)
+    }
+  } finally {
+    process.off('SIGINT', onSignal)
+    process.off('SIGTERM', onSignal)
+  }
+}
+
+async function runExternalTicketWorker(argv: readonly string[]): Promise<void> {
+  const flags = parseFlags(argv, ['once', 'interval', 'task', 'harness', 'model'], ['once'])
+  const once = flags.has('once')
+  const intervalRaw = optional(flags, 'interval')
+  const intervalMs = intervalRaw === undefined ? 1000 : positiveInteger(intervalRaw, '--interval')
+  const taskRaw = optional(flags, 'task')
+  const taskId = taskRaw === undefined ? undefined : uuid(taskRaw, '--task')
+  const harness = optional(flags, 'harness')
+  const model = optional(flags, 'model')
+  const worker = await createManagedTicketWorker({
+    ...(harness === undefined ? {} : { harness }),
+    ...(model === undefined ? {} : { model }),
+  })
+  const ownIdentity = readRuntimeIdentity({ bypassCache: true })
+  const runOnce = async (): Promise<boolean> => {
+    const res = await tickManagedTicket(worker, taskId)
+    if (!res.ok) throw new Error(res.error.detail)
+    if (res.value !== null) {
+      printJson(res.value)
+      return true
+    }
+    return false
+  }
+  if (once) {
+    await runOnce()
+    return
+  }
+  const stop = createStopToken()
+  const onSignal = (): void => stop.request()
+  process.on('SIGINT', onSignal)
+  process.on('SIGTERM', onSignal)
+  try {
+    while (!stop.requested) {
+      const worked = await runOnce()
+      if (!worked) {
+        if (ownIdentity.manifestStatus === 'verified' && ownIdentity.runtimeDigest !== null) {
+          const serviceRt = await asRole('keel_control', async (c) => {
+            const r = await c.query<{
+              status: string
+              checkpoint: Record<string, unknown> | null
+            }>(`SELECT status, checkpoint FROM worker_health WHERE name='service' LIMIT 1`)
+            return r.rows[0]
+          }).catch(() => undefined)
+          const rt =
+            serviceRt?.checkpoint?.runtime !== null &&
+            typeof serviceRt?.checkpoint?.runtime === 'object'
+              ? (serviceRt.checkpoint.runtime as Record<string, unknown>)
+              : null
+          const serviceDigest = typeof rt?.runtime_digest === 'string' ? rt.runtime_digest : null
+          const serviceManifest =
+            typeof rt?.manifest_status === 'string' ? rt.manifest_status : null
+          if (
+            serviceRt?.status === 'RUNNING' &&
+            serviceManifest === 'verified' &&
+            serviceDigest !== null &&
+            serviceDigest !== ownIdentity.runtimeDigest
+          ) {
+            console.warn(
+              JSON.stringify({
+                event: 'ticket_worker_version_drift_exit',
+                own_digest: ownIdentity.runtimeDigest,
+                service_digest: serviceDigest,
+                exit_code: 75,
+                detail:
+                  '检测到 serve 已切换至新版 verified 制品，独立 ticket-worker 空闲退出 75 以便 systemd 重载新版',
+              }),
+            )
+            process.exitCode = 75
+            return
+          }
+        }
+        await interruptibleSleep(intervalMs, stop)
+      }
     }
   } finally {
     process.off('SIGINT', onSignal)
