@@ -26,6 +26,7 @@ import {
   hasHumanConfirmedResolutionInTx,
 } from './decision-store.js'
 import { isManualPauseError } from './liveness-policy.js'
+import { hasManualPauseEventInTx } from './liveness-store.js'
 import { adoptManagedTicketCommitInTx } from './ticket-resume.js'
 import { extractExecuteCheckpoint, verifyWorktreeCommitProvenance } from './ticket-rework.js'
 import { workflowNodeForTicketInTx } from './ticket-scope.js'
@@ -146,23 +147,6 @@ const SECURITY_HEAD_DRIFT_SET = new Set([
 ])
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-async function hasManualPauseEventInTx(c: PoolClient, taskId: string): Promise<boolean> {
-  const row = (
-    await c.query<{ type: string; payload: unknown }>(
-      `SELECT type, payload FROM managed_ticket_event
-       WHERE task_id=$1
-         AND type IN ('ManagedTicketPaused','ManagedTicketResumed','ManagedTicketDecisionAnswered',
-                      'ManagedTicketDecisionOverridden','ManagedTicketDecisionDelegated',
-                      'ManagedSupervisorActionExecuted','ManagedSupervisorDeterministicRecovery')
-       ORDER BY seq DESC LIMIT 1`,
-      [taskId],
-    )
-  ).rows[0]
-  if (row?.type !== 'ManagedTicketPaused') return false
-  const payload = objectRecord(row.payload)
-  return payload === null || typeof payload.code !== 'string'
-}
 
 function startsWithAny(value: string | null, prefixes: readonly string[]): boolean {
   if (value === null) return false

@@ -9,6 +9,9 @@
  * - 计算受上界约束的指数退避与冷却重排，或明确隔离长期不可用/超预算现场。
  */
 
+import type { Context } from '../../contracts/types.js'
+import type { DecisionRequest, TianwenDecision, TianwenProposal } from '../../generated/managed.js'
+
 export type TianwenFailureCategory =
   | 'rate_limit_or_quota'
   | 'transient_network'
@@ -456,5 +459,64 @@ export function decideFailoverAction(input: {
       isolated_reason: null,
       isolated_at: null,
     },
+  }
+}
+
+export function buildTianwenProposal(
+  request: DecisionRequest,
+  decision: TianwenDecision,
+): TianwenProposal {
+  return {
+    schema_version: '1.0',
+    request_id: request.id,
+    request_revision: request.revision,
+    input_digest: request.input_digest,
+    recommendation: decision.recommendation,
+    ...(decision.answer_option_id === undefined
+      ? {}
+      : { answer_option_id: decision.answer_option_id }),
+    ...(decision.operator_summary === undefined
+      ? {}
+      : { operator_summary: decision.operator_summary }),
+    rationale: decision.rationale,
+    claimed_evidence_grade: 'E0',
+    basis_refs: decision.basis_refs,
+    observed_fact_refs: decision.observed_fact_refs ?? [],
+    assumptions: decision.assumptions,
+    alternatives: decision.alternatives,
+    unresolved_conflicts: decision.unresolved_conflicts,
+    missing_authority: decision.missing_authority,
+    ...(decision.validation_plan === undefined
+      ? {}
+      : { validation_plan: decision.validation_plan }),
+    ...(decision.rollback_plan === undefined ? {} : { rollback_plan: decision.rollback_plan }),
+    ...(decision.supervision_plan === undefined
+      ? {}
+      : { supervision_plan: decision.supervision_plan }),
+  }
+}
+
+export function withTianwenValidationFeedback(
+  context: Context,
+  feedback: string,
+  sourceRef = 'control:tianwen:validation-feedback',
+): Context {
+  const trimmed = feedback.trim().slice(0, 1200)
+  const tokenEstimate = Math.ceil(trimmed.length / 4)
+  if (context.total_tokens + tokenEstimate > 60_000) return context
+  return {
+    ...context,
+    total_tokens: context.total_tokens + tokenEstimate,
+    sections: [
+      ...context.sections.filter((s) => s.id !== 'tianwen_validation_feedback'),
+      {
+        id: 'tianwen_validation_feedback',
+        content: trimmed,
+        source_ref: sourceRef,
+        source_kind: 'fixed',
+        priority: 'required',
+        tokens: tokenEstimate,
+      },
+    ],
   }
 }

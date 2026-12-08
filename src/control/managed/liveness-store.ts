@@ -5,21 +5,30 @@
  * 供 CLI `ticket-status` 与运维诊断复用。
  */
 
+import type { PoolClient } from 'pg'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import {
   computeMeaningfulProgressFromRecords,
   evaluateTicketLiveness,
+  isManualPauseEventRow,
   type LivenessThresholds,
+  PAUSE_LIFECYCLE_EVENT_TYPES,
   type TicketLivenessProjection,
 } from './liveness-policy.js'
-import { objectRecord } from './ticket-store.js'
+import { toIsoString } from './ticket-store.js'
 
-function toIso(value: unknown): string | null {
-  if (value === null || value === undefined) return null
-  if (value instanceof Date) return value.toISOString()
-  if (typeof value === 'string') return value
-  return String(value)
+export async function hasManualPauseEventInTx(c: PoolClient, taskId: string): Promise<boolean> {
+  const row = (
+    await c.query<{ type: string; payload: unknown }>(
+      `SELECT type, payload FROM managed_ticket_event
+       WHERE task_id=$1
+         AND type = ANY($2::text[])
+       ORDER BY seq DESC LIMIT 1`,
+      [taskId, [...PAUSE_LIFECYCLE_EVENT_TYPES]],
+    )
+  ).rows[0]
+  return isManualPauseEventRow(row)
 }
 
 export async function loadTicketLivenessProjection(
@@ -110,13 +119,13 @@ export async function loadTicketLivenessProjection(
     const hasUncertainOutbox = outboxes.some((o) => o.status === 'UNCERTAIN')
     const hasExpiredExecutingOutbox = outboxes.some((o) => {
       if (o.status !== 'EXECUTING') return false
-      const leaseMs = Date.parse(toIso(o.lease_until) ?? '')
+      const leaseMs = Date.parse(toIsoString(o.lease_until) ?? '')
       return Number.isFinite(leaseMs) && Number.isFinite(nowMs) && leaseMs <= nowMs
     })
     const hasInflightOutbox = outboxes.some((o) => {
       if (o.status === 'PENDING' || o.status === 'LEASED') return true
       if (o.status === 'EXECUTING') {
-        const leaseMs = Date.parse(toIso(o.lease_until) ?? '')
+        const leaseMs = Date.parse(toIsoString(o.lease_until) ?? '')
         return Number.isFinite(leaseMs) && Number.isFinite(nowMs) && leaseMs > nowMs
       }
       return false
@@ -124,44 +133,29 @@ export async function loadTicketLivenessProjection(
 
     const latestCheck = checkRes.rows[0]
     const progress = computeMeaningfulProgressFromRecords({
-      taskCreatedAt: toIso(task.created_at) ?? nowIso,
+      taskCreatedAt: toIsoString(task.created_at) ?? nowIso,
       stages: stageRes.rows.map((s) => ({
-        started_at: toIso(s.started_at),
-        ended_at: toIso(s.ended_at),
+        started_at: toIsoString(s.started_at),
+        ended_at: toIsoString(s.ended_at),
       })),
       events: eventRes.rows.map((e) => ({
         type: e.type,
         payload: e.payload,
-        occurred_at: toIso(e.occurred_at),
+        occurred_at: toIsoString(e.occurred_at),
       })),
       outboxes: outboxes.map((o) => ({
         status: o.status,
-        updated_at: toIso(o.updated_at),
+        updated_at: toIsoString(o.updated_at),
       })),
       checkTargets: checkRes.rows.map((ct) => ({
-        last_observed_at: toIso(ct.last_observed_at),
+        last_observed_at: toIsoString(ct.last_observed_at),
       })),
     })
 
     const latestPauseEv = [...eventRes.rows]
       .reverse()
-      .find((e) =>
-        [
-          'ManagedTicketPaused',
-          'ManagedTicketResumed',
-          'ManagedTicketDecisionAnswered',
-          'ManagedTicketDecisionOverridden',
-          'ManagedTicketDecisionDelegated',
-          'ManagedSupervisorActionExecuted',
-          'ManagedSupervisorDeterministicRecovery',
-          'ManagedSupervisorSystemicIssueLinked',
-          'ManagedSupervisorSystemicIssueReconciled',
-        ].includes(e.type),
-      )
-    const pausePayload = objectRecord(latestPauseEv?.payload)
-    const hasManualPauseEvent =
-      latestPauseEv?.type === 'ManagedTicketPaused' &&
-      (pausePayload === null || typeof pausePayload.code !== 'string')
+      .find((e) => (PAUSE_LIFECYCLE_EVENT_TYPES as readonly string[]).includes(e.type))
+    const hasManualPauseEvent = isManualPauseEventRow(latestPauseEv)
 
     const recentFailedStageCount = stageRes.rows
       .slice(-2)
@@ -175,31 +169,31 @@ export async function loadTicketLivenessProjection(
         attempts: Number(task.attempts),
         maxAttempts: Number(task.max_attempts),
         leaseToken: task.lease_token,
-        leaseUntil: toIso(task.lease_until),
+        leaseUntil: toIsoString(task.lease_until),
         pendingDecisionId: task.pending_decision_id,
         lastError: task.last_error,
         handoff: task.handoff,
-        createdAt: toIso(task.created_at) ?? nowIso,
-        updatedAt: toIso(task.updated_at) ?? nowIso,
+        createdAt: toIsoString(task.created_at) ?? nowIso,
+        updatedAt: toIsoString(task.updated_at) ?? nowIso,
         activeDecisionStatus: activeReq?.status ?? null,
         activeDecisionCategory: activeReq?.action_category ?? null,
-        activeDecisionExpiresAt: toIso(activeReq?.expires_at),
-        activeDecisionCreatedAt: toIso(activeReq?.created_at),
+        activeDecisionExpiresAt: toIsoString(activeReq?.expires_at),
+        activeDecisionCreatedAt: toIsoString(activeReq?.created_at),
         hasUncertainOutbox,
         hasExpiredExecutingOutbox,
         hasInflightOutbox,
         latestOutboxStatus: latestOutbox?.status ?? null,
         latestOutboxAction: latestOutbox?.action ?? null,
-        latestOutboxLeaseUntil: toIso(latestOutbox?.lease_until),
-        latestOutboxNextAttemptAt: toIso(latestOutbox?.next_attempt_at),
-        latestOutboxUpdatedAt: toIso(latestOutbox?.updated_at),
-        latestOutboxCreatedAt: toIso(latestOutbox?.created_at),
+        latestOutboxLeaseUntil: toIsoString(latestOutbox?.lease_until),
+        latestOutboxNextAttemptAt: toIsoString(latestOutbox?.next_attempt_at),
+        latestOutboxUpdatedAt: toIsoString(latestOutbox?.updated_at),
+        latestOutboxCreatedAt: toIsoString(latestOutbox?.created_at),
         latestCheckTargetId: latestCheck?.id ?? null,
         latestCheckStatus: latestCheck?.status ?? null,
-        latestCheckDeadlineAt: toIso(latestCheck?.deadline_at),
-        latestCheckReobserveDeadlineAt: toIso(latestCheck?.reobserve_deadline_at),
-        latestCheckLeaseUntil: toIso(latestCheck?.lease_until),
-        latestCheckUpdatedAt: toIso(latestCheck?.updated_at),
+        latestCheckDeadlineAt: toIsoString(latestCheck?.deadline_at),
+        latestCheckReobserveDeadlineAt: toIsoString(latestCheck?.reobserve_deadline_at),
+        latestCheckLeaseUntil: toIsoString(latestCheck?.lease_until),
+        latestCheckUpdatedAt: toIsoString(latestCheck?.updated_at),
         lastMeaningfulProgressAt: progress.lastMeaningfulProgressAt,
         lastHeartbeatAt: progress.lastHeartbeatAt,
         hasManualPauseEvent,

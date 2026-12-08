@@ -59,6 +59,7 @@ export interface HumanEscalationReevalState {
   readonly repo_config_tag: string
   readonly policy_epoch_tag: string
   readonly fact_epoch_tag: string
+  readonly sql_epoch_tag?: string
   readonly reeval_count: number
   readonly last_evaluated_at: string
   readonly recheck_after: string | null
@@ -1347,6 +1348,68 @@ export function evaluateHumanReevalTrigger(input: {
     return 'none'
   }
   return 'deterministic_fact_recheck'
+}
+
+export function filterActiveDelegationPolicies(
+  allPolicies: readonly DelegationPolicyVersion[],
+  nowIso: string,
+): readonly DelegationPolicyVersion[] {
+  const nowMs = Date.parse(nowIso) || 0
+  return allPolicies.filter((policy) => {
+    if (policy.approved_by_owner.trim() === '') return false
+    return isRecordActiveAt(
+      policy.valid_from,
+      policy.valid_until,
+      policy.revoked_at,
+      policy.superseded_by,
+      nowMs,
+    )
+  })
+}
+
+export function buildHumanReevalStamp(input: {
+  readonly existing: HumanEscalationReevalState | null | undefined
+  readonly requestId: string
+  readonly revision: number
+  readonly now: string
+  readonly attribution: EscalationAttributionClass
+  readonly lastReason: string
+  readonly ownerOnly?: boolean
+  readonly recheckAfter?: string | null
+  readonly repoConfigTag?: string | undefined
+  readonly policyEpochTag?: string | undefined
+  readonly factEpochTag?: string | undefined
+  readonly sqlEpochTag?: string | undefined
+  readonly reevalCount?: number | undefined
+  readonly deterministicRecheckCount?: number | undefined
+  readonly lastDeterministicRecheckAt?: string | null | undefined
+  readonly seenFactFingerprints?: readonly string[] | undefined
+}): HumanEscalationReevalState {
+  const preserve = input.existing?.request_id === input.requestId
+  const prior = preserve ? input.existing : undefined
+  const detCount = input.deterministicRecheckCount ?? prior?.deterministic_recheck_count
+  const lastDetAt =
+    input.lastDeterministicRecheckAt !== undefined
+      ? input.lastDeterministicRecheckAt
+      : prior?.last_deterministic_recheck_at
+  const seenFps = input.seenFactFingerprints ?? prior?.seen_fact_fingerprints
+  return {
+    request_id: input.requestId,
+    last_evaluated_revision: input.revision,
+    repo_config_tag: input.repoConfigTag ?? prior?.repo_config_tag ?? '',
+    policy_epoch_tag: input.policyEpochTag ?? prior?.policy_epoch_tag ?? '',
+    fact_epoch_tag: input.factEpochTag ?? prior?.fact_epoch_tag ?? '',
+    ...(input.sqlEpochTag === undefined ? {} : { sql_epoch_tag: input.sqlEpochTag }),
+    reeval_count: input.reevalCount ?? prior?.reeval_count ?? 0,
+    last_evaluated_at: input.now,
+    recheck_after: input.recheckAfter ?? null,
+    last_attribution: input.attribution,
+    last_owner_only: input.ownerOnly ?? true,
+    last_reason: input.lastReason.slice(0, 2000),
+    ...(detCount === undefined ? {} : { deterministic_recheck_count: detCount }),
+    ...(lastDetAt === undefined ? {} : { last_deterministic_recheck_at: lastDetAt }),
+    ...(seenFps === undefined ? {} : { seen_fact_fingerprints: seenFps }),
+  }
 }
 
 export function shouldTriggerHumanReeval(input: {

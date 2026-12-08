@@ -1,0 +1,322 @@
+/**
+ * 天问监督器 handoff 结构、可审批恢复选项与纯分类辅助模块（#393）。
+ *
+ * 严格保持 100% 纯模块（零 Node I/O、零数据库读取、零隐式时钟或随机数），
+ * 仅依赖纯 policy / contracts / generated 类型，防止任何循环依赖。
+ */
+
+import type {
+  AdaptiveFaultClass,
+  AdaptiveRescueAction,
+  AdaptiveRescueHistoryEntry,
+  ProgressEvidenceSnapshot,
+} from './adaptive-rescue-policy.js'
+import {
+  type HumanEscalationReevalState,
+  type NonBusinessExitMetadata,
+  readHumanReevalState,
+  readNonBusinessExitState,
+} from './escalation-policy.js'
+import type { LivenessAnomalyKind } from './liveness-policy.js'
+import type { SystemicWaitMetadata } from './systemic-healing-policy.js'
+import { readTianwenFailoverState, type TianwenFailoverState } from './tianwen-failover-policy.js'
+
+export type { SystemicWaitMetadata }
+
+export type RescueHistoryEntry = AdaptiveRescueHistoryEntry
+
+export interface ActiveRescueSnapshot extends ProgressEvidenceSnapshot {
+  readonly request_id: string
+  readonly fault_fingerprint: string
+  readonly strategy_fingerprint?: string
+  readonly fault_class?: AdaptiveFaultClass
+  readonly action: string
+  readonly started_at: string
+  readonly cost_usd_before?: number | null
+  readonly tokens_before?: number | null
+  readonly declared_max_rescue_attempts?: number
+}
+
+export interface SupervisionHandoffState {
+  readonly active_rescue?: ActiveRescueSnapshot
+  readonly rescue_history?: readonly RescueHistoryEntry[]
+  readonly deterministic_fingerprints?: readonly string[]
+  readonly systemic_wait?: SystemicWaitMetadata
+  readonly failover?: TianwenFailoverState
+  readonly human_reeval?: HumanEscalationReevalState
+  readonly non_business_exit?: NonBusinessExitMetadata
+  readonly scope_followup?: { readonly child_workflow_id: string }
+  readonly adaptive_cooldown?: {
+    readonly next_retry_at: string
+    readonly strategy_fingerprint: string
+    readonly reason: string
+  }
+  readonly dependency_wait?: {
+    readonly target_task_id: string
+    readonly wait_deadline_at: string
+    readonly reason: string
+  }
+  readonly replan_followup?: {
+    readonly child_workflow_id: string
+    readonly parent_workflow_id: string
+    readonly strategy_fingerprint: string
+    readonly node_keys: readonly string[]
+    readonly outcome?: string
+  }
+}
+
+export type SupervisoryOptionAction = AdaptiveRescueAction
+
+export const SUPERVISORY_OPTIONS: readonly {
+  readonly action: SupervisoryOptionAction
+  readonly text: string
+}[] = [
+  { action: 'reobserve_checks', text: 'reobserve_checks: 重新观测当前绑定 PR 的 required checks' },
+  { action: 'reverify', text: 'reverify: 在当前干净提交上重新执行 verify 门禁' },
+  { action: 'rework', text: 'rework: 附带诊断指导回到 execute 执行可逆修复' },
+  {
+    action: 'adopt_commit',
+    text: 'adopt_commit: 校验 scope 与规范后采纳已提交成品并进入 verify',
+  },
+  {
+    action: 'reset_worktree',
+    text: 'reset_worktree: 备份当前工作区现场到 refs/keel/backups/ 后重置并重跑',
+  },
+  {
+    action: 'expand_scope',
+    text: 'expand_scope: 在父工作流总范围与非红线路径内扩展节点 scope 并继续',
+  },
+  {
+    action: 'switch_diagnostic_profile',
+    text: 'switch_diagnostic_profile: 切换到已授权的诊断模型 profile 并重试当前阶段',
+  },
+  {
+    action: 'targeted_investigate',
+    text: 'targeted_investigate: 在不消耗额外代码修改预算下执行定向根因调查',
+  },
+  {
+    action: 'cooldown_reschedule',
+    text: 'cooldown_reschedule: 进入受控退避冷却窗口，到期后由 Control 自动唤醒重排',
+  },
+  {
+    action: 'coordinate_dependency',
+    text: 'coordinate_dependency: 显式等待同仓前置依赖任务交付后恢复调度',
+  },
+  {
+    action: 'revise_plan_split',
+    text: 'revise_plan_split: 在严格保留全部验收与写隔离下受控拆分/重规划子工作流',
+  },
+  {
+    action: 'isolate_cancel',
+    text: 'isolate_cancel: 停止并隔离当前故障任务以免阻塞工作流其他任务',
+  },
+  {
+    action: 'terminate_failed',
+    text: 'terminate_failed: 确认故障不可恢复并安全终结为 FAILED',
+  },
+  { action: 'escalate_human', text: 'escalate_human: 升级人工操作者确认与处置' },
+]
+
+export function optionForAction(
+  request: { readonly options: readonly { readonly id: string; readonly text: string }[] },
+  action: SupervisoryOptionAction,
+): { readonly id: string; readonly text: string } | undefined {
+  return request.options.find((opt) => opt.text.startsWith(`${action}:`))
+}
+
+export function inferInitialFaultClass(
+  anomaly: LivenessAnomalyKind,
+  errorCode: string,
+): AdaptiveFaultClass {
+  if (
+    anomaly === 'pr_checks_failed' ||
+    anomaly === 'stale_check_target' ||
+    anomaly === 'missing_check_target' ||
+    errorCode.includes('CHECK') ||
+    errorCode.includes('CI')
+  ) {
+    return 'repeated_ci_failure'
+  }
+  if (anomaly === 'worktree_anomaly' || errorCode.includes('WORKTREE')) return 'worktree_anomaly'
+  if (
+    anomaly === 'model_or_harness_fault' ||
+    errorCode.includes('HARNESS') ||
+    errorCode.includes('MODEL')
+  ) {
+    return 'model_or_harness_fault'
+  }
+  if (errorCode.includes('SCOPE') || errorCode.includes('EXPAN')) return 'scope_or_plan_adjustment'
+  return 'stalled_execution'
+}
+
+function asObjectRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+export function readSupervisionState(handoff: unknown): SupervisionHandoffState {
+  const obj = asObjectRecord(handoff)
+  const raw = asObjectRecord(obj?.supervision)
+  if (raw === null) return {}
+  const failover = readTianwenFailoverState(raw.failover)
+  const humanReeval = readHumanReevalState(handoff)
+  const rawHumanReeval = asObjectRecord(raw.human_reeval)
+  const sqlEpochTag =
+    rawHumanReeval !== null && typeof rawHumanReeval.sql_epoch_tag === 'string'
+      ? rawHumanReeval.sql_epoch_tag
+      : undefined
+  const nonBusinessExit = readNonBusinessExitState(handoff)
+  const rawScopeFollowup = asObjectRecord(raw.scope_followup)
+  const rawCooldown = asObjectRecord(raw.adaptive_cooldown)
+  const rawDepWait = asObjectRecord(raw.dependency_wait)
+  const rawReplanFollowup = asObjectRecord(raw.replan_followup)
+  return {
+    ...(asObjectRecord(raw.active_rescue) !== null
+      ? { active_rescue: raw.active_rescue as unknown as ActiveRescueSnapshot }
+      : {}),
+    ...(Array.isArray(raw.rescue_history)
+      ? { rescue_history: raw.rescue_history as readonly RescueHistoryEntry[] }
+      : {}),
+    ...(Array.isArray(raw.deterministic_fingerprints)
+      ? {
+          deterministic_fingerprints: raw.deterministic_fingerprints.filter(
+            (v): v is string => typeof v === 'string',
+          ),
+        }
+      : {}),
+    ...(asObjectRecord(raw.systemic_wait) !== null
+      ? { systemic_wait: raw.systemic_wait as unknown as SystemicWaitMetadata }
+      : {}),
+    ...(failover !== null ? { failover } : {}),
+    ...(humanReeval !== null
+      ? {
+          human_reeval: {
+            ...humanReeval,
+            ...(sqlEpochTag === undefined ? {} : { sql_epoch_tag: sqlEpochTag }),
+          },
+        }
+      : {}),
+    ...(nonBusinessExit !== null ? { non_business_exit: nonBusinessExit } : {}),
+    ...(rawScopeFollowup !== null && typeof rawScopeFollowup.child_workflow_id === 'string'
+      ? { scope_followup: { child_workflow_id: rawScopeFollowup.child_workflow_id } }
+      : {}),
+    ...(rawCooldown !== null && typeof rawCooldown.next_retry_at === 'string'
+      ? {
+          adaptive_cooldown: {
+            next_retry_at: rawCooldown.next_retry_at,
+            strategy_fingerprint: String(rawCooldown.strategy_fingerprint ?? ''),
+            reason: String(rawCooldown.reason ?? ''),
+          },
+        }
+      : {}),
+    ...(rawDepWait !== null && typeof rawDepWait.target_task_id === 'string'
+      ? {
+          dependency_wait: {
+            target_task_id: rawDepWait.target_task_id,
+            wait_deadline_at: String(rawDepWait.wait_deadline_at ?? ''),
+            reason: String(rawDepWait.reason ?? ''),
+          },
+        }
+      : {}),
+    ...(rawReplanFollowup !== null && typeof rawReplanFollowup.child_workflow_id === 'string'
+      ? {
+          replan_followup: {
+            child_workflow_id: rawReplanFollowup.child_workflow_id,
+            parent_workflow_id: String(rawReplanFollowup.parent_workflow_id ?? ''),
+            strategy_fingerprint: String(rawReplanFollowup.strategy_fingerprint ?? ''),
+            node_keys: Array.isArray(rawReplanFollowup.node_keys)
+              ? rawReplanFollowup.node_keys.filter((v): v is string => typeof v === 'string')
+              : [],
+            ...(typeof rawReplanFollowup.outcome === 'string'
+              ? { outcome: rawReplanFollowup.outcome }
+              : {}),
+          },
+        }
+      : {}),
+  }
+}
+
+export interface SupervisionHandoffPatch {
+  readonly clearInfraBackoff?: boolean
+  readonly clearSystemicWait?: boolean
+  readonly activeRescue?: ActiveRescueSnapshot
+  readonly clearActiveRescue?: boolean
+  readonly rescueHistory?: readonly RescueHistoryEntry[]
+  readonly deterministicFingerprints?: readonly string[]
+  readonly systemicWait?: SystemicWaitMetadata
+  readonly failover?: TianwenFailoverState
+  readonly clearFailover?: boolean
+  readonly supervisorGuidance?: Record<string, unknown>
+  readonly diagnosticProfileOverride?: string
+  readonly humanReeval?: HumanEscalationReevalState
+  readonly clearHumanReeval?: boolean
+  readonly nonBusinessExit?: NonBusinessExitMetadata
+  readonly clearNonBusinessExit?: boolean
+  readonly scopeFollowup?: Record<string, unknown>
+  readonly clearScopeFollowup?: boolean
+  readonly adaptiveCooldown?: Record<string, unknown>
+  readonly clearAdaptiveCooldown?: boolean
+  readonly dependencyWait?: Record<string, unknown>
+  readonly clearDependencyWait?: boolean
+  readonly replanFollowup?: Record<string, unknown>
+  readonly clearDowngrades?: boolean
+  readonly clearHeadDrift?: boolean
+  readonly clearExecuteCheckpoint?: boolean
+  readonly elevatedReviewSnapshot?: Record<string, unknown>
+}
+
+export function mergeSupervisionHandoffJson(
+  currentHandoff: unknown,
+  patch: SupervisionHandoffPatch,
+): string {
+  const base: Record<string, unknown> = { ...(asObjectRecord(currentHandoff) ?? {}) }
+  if (patch.clearInfraBackoff === true) {
+    delete base.infra_backoff
+  }
+  if (patch.clearHeadDrift === true) {
+    delete base.head_drift_rejection
+  }
+  if (patch.clearExecuteCheckpoint === true) {
+    delete base.execute_checkpoint
+    delete base.active_writer
+  }
+  if (patch.clearDowngrades === true) {
+    delete base.redline_downgrade
+    delete base.elevated_review_downgrade
+    delete base.elevated_review_unavailable
+  }
+  if (patch.elevatedReviewSnapshot !== undefined) {
+    base.elevated_review_snapshot = patch.elevatedReviewSnapshot
+  }
+  if (patch.supervisorGuidance !== undefined) {
+    base.supervisor_guidance = patch.supervisorGuidance
+  }
+  if (patch.diagnosticProfileOverride !== undefined) {
+    base.diagnostic_profile_override = patch.diagnosticProfileOverride
+  }
+  const sup: Record<string, unknown> = { ...(asObjectRecord(base.supervision) ?? {}) }
+  if (patch.clearSystemicWait === true) delete sup.systemic_wait
+  if (patch.clearActiveRescue === true) delete sup.active_rescue
+  if (patch.clearFailover === true) delete sup.failover
+  if (patch.clearHumanReeval === true) delete sup.human_reeval
+  if (patch.clearNonBusinessExit === true) delete sup.non_business_exit
+  if (patch.clearScopeFollowup === true) delete sup.scope_followup
+  if (patch.clearAdaptiveCooldown === true) delete sup.adaptive_cooldown
+  if (patch.clearDependencyWait === true) delete sup.dependency_wait
+  if (patch.activeRescue !== undefined) sup.active_rescue = patch.activeRescue
+  if (patch.rescueHistory !== undefined) sup.rescue_history = patch.rescueHistory
+  if (patch.deterministicFingerprints !== undefined) {
+    sup.deterministic_fingerprints = patch.deterministicFingerprints
+  }
+  if (patch.systemicWait !== undefined) sup.systemic_wait = patch.systemicWait
+  if (patch.failover !== undefined) sup.failover = patch.failover
+  if (patch.humanReeval !== undefined) sup.human_reeval = patch.humanReeval
+  if (patch.nonBusinessExit !== undefined) sup.non_business_exit = patch.nonBusinessExit
+  if (patch.scopeFollowup !== undefined) sup.scope_followup = patch.scopeFollowup
+  if (patch.adaptiveCooldown !== undefined) sup.adaptive_cooldown = patch.adaptiveCooldown
+  if (patch.dependencyWait !== undefined) sup.dependency_wait = patch.dependencyWait
+  if (patch.replanFollowup !== undefined) sup.replan_followup = patch.replanFollowup
+  base.supervision = sup
+  return JSON.stringify(base)
+}

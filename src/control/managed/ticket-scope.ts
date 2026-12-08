@@ -25,7 +25,7 @@ import {
   type ParallelTaskScope,
 } from './escalation-policy.js'
 import { ticketEvent } from './ticket-store.js'
-import { workflowEvent } from './workflow-store.js'
+import { readParentWorkflowCohortInTx, workflowEvent } from './workflow-store.js'
 
 export interface WorkflowNodeReference {
   readonly id: string
@@ -652,25 +652,7 @@ export async function spawnControlledScopeFollowupWorkflowInTx(
       JSON.stringify(parentRow.verification_contract ?? null),
     ],
   )
-  const parentBoundRow = (
-    await c.query<{ cohort: unknown }>(
-      `SELECT payload->'intakeAutonomyCohort' AS cohort
-       FROM managed_workflow_event
-       WHERE workflow_id=$1 AND type='ManagedWorkflowBound'
-       ORDER BY seq ASC LIMIT 1`,
-      [parentRow.id],
-    )
-  ).rows[0]
-  const taskHandoff =
-    typeof input.task.handoff === 'object' &&
-    input.task.handoff !== null &&
-    !Array.isArray(input.task.handoff)
-      ? (input.task.handoff as Record<string, unknown>)
-      : null
-  const inheritedCohort =
-    parentBoundRow?.cohort !== null && parentBoundRow?.cohort !== undefined
-      ? parentBoundRow.cohort
-      : (taskHandoff?.intake_autonomy_cohort ?? null)
+  const inheritedCohort = await readParentWorkflowCohortInTx(c, parentRow.id, input.task.handoff)
 
   await workflowEvent(c, childWorkflowId, 'ManagedWorkflowBound', {
     repoId: input.task.repo_id,
@@ -709,7 +691,7 @@ export async function spawnControlledScopeFollowupWorkflowInTx(
   })
 }
 
-function parseJsonStringArrayConstraint(
+export function parseJsonStringArrayConstraint(
   constraints: readonly string[],
   prefix: string,
 ): readonly string[] | null {
@@ -722,6 +704,17 @@ function parseJsonStringArrayConstraint(
   } catch {
     return null
   }
+}
+
+export function parseJsonConstraintPaths(
+  constraints: readonly string[],
+  prefixes: readonly string[],
+): readonly string[] {
+  for (const prefix of prefixes) {
+    const parsed = parseJsonStringArrayConstraint(constraints, prefix)
+    if (parsed !== null && parsed.length > 0) return parsed
+  }
+  return []
 }
 
 /**

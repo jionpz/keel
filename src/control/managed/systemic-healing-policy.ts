@@ -665,8 +665,8 @@ export function resolveAuthorizedTargetRepo(input: {
   }
 }
 
-function hasSystemicManualPauseError(lastError: string | null): boolean {
-  if (lastError === null) return false
+export function isManualPauseError(lastError: string | null | undefined): boolean {
+  if (typeof lastError !== 'string' || lastError.length === 0) return false
   return (
     lastError.startsWith('PAUSED:') ||
     lastError.startsWith('PAUSED_BY_USER') ||
@@ -710,7 +710,7 @@ export function isCandidateTaskEligibleForSystemicLink(input: CandidateSystemicT
   if (input.leaseToken !== null && input.status !== 'PAUSED' && input.status !== 'WAITING_HUMAN') {
     return { eligible: false, reason: '任务存在未释放执行租约' }
   }
-  if (hasSystemicManualPauseError(input.lastError) || input.hasManualPauseEvent) {
+  if (isManualPauseError(input.lastError) || input.hasManualPauseEvent) {
     return { eligible: false, reason: '任务为显式人工暂停，严禁自动接管或挂起' }
   }
   if (input.lastError?.startsWith(SYSTEMIC_ISSUE_WAIT_PREFIX) === true) {

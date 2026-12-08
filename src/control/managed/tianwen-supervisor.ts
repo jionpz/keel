@@ -20,7 +20,7 @@ import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { ManagedTicketDecisionRunner, ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
-import { type Context, type ContextSection, type Usage, ZERO_USAGE } from '../../contracts/types.js'
+import type { Context, ContextSection } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
 import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
 import type { syncTicketBranchWithBase } from '../../fact/git-push.js'
@@ -47,9 +47,6 @@ import { expireExecutingActions, getRepoBinding, type RepoActionBinding } from '
 import {
   ADAPTIVE_COOLDOWN_ERROR_PREFIX,
   type AdaptiveBudgetDecision,
-  type AdaptiveFaultClass,
-  type AdaptiveRescueAction,
-  type AdaptiveRescueHistoryEntry,
   type AdaptiveRescuePolicyConfig,
   computeStableFaultFingerprint,
   computeStrategyFingerprint,
@@ -59,7 +56,6 @@ import {
   evaluateEffectiveProgress,
   type IndependentBudgetLedger,
   normalizeErrorSignature,
-  type ProgressEvidenceSnapshot,
   REPLAN_CHILD_ERROR_PREFIX,
   type TaskPriorityLevel,
   type VerifiedRecoveryExperienceStat,
@@ -79,7 +75,6 @@ import {
   lockCheckTargetForRecovery,
   type ManagedCheckTargetRecord,
 } from './check-store.js'
-import { validateTianwenDecision } from './decision-protocol.js'
 import {
   cancelStaleDecisionRequestForReevalInTx,
   decisionsForProject,
@@ -95,6 +90,7 @@ import {
 } from './decision-store.js'
 import {
   attributeEscalation,
+  buildHumanReevalStamp,
   computeFactEpochTag,
   computePolicyEpochTag,
   computeRepoConfigTag,
@@ -102,7 +98,7 @@ import {
   type EscalationAttributionClass,
   type EscalationAttributionResult,
   evaluateHumanReevalTrigger,
-  type HumanEscalationReevalState,
+  filterActiveDelegationPolicies,
   hasActiveDelegatedMergeAuthority,
   MAX_HUMAN_REEVALS_PER_REQUEST,
   MAX_NON_BUSINESS_COOLDOWN_RETRIES,
@@ -120,8 +116,10 @@ import {
   type LivenessAnomalyKind,
   type LivenessThresholds,
   MEANINGFUL_PROGRESS_EVENT_TYPES,
+  normalizedErrorCode,
   type TicketLivenessProjection,
 } from './liveness-policy.js'
+import { hasManualPauseEventInTx } from './liveness-store.js'
 import {
   effectiveRedlineBaseline,
   evaluateAndQueueMergeForReadyTicket,
@@ -129,6 +127,16 @@ import {
   verifyElevatedReviewGate,
 } from './merge-controller.js'
 import { retrieveActiveProjectDecisionsInTx } from './project-decision-query.js'
+import {
+  type ActiveRescueSnapshot,
+  inferInitialFaultClass,
+  mergeSupervisionHandoffJson,
+  optionForAction,
+  type RescueHistoryEntry,
+  readSupervisionState,
+  SUPERVISORY_OPTIONS,
+  type SupervisoryOptionAction,
+} from './supervisor-handoff.js'
 import {
   attributeSystemicFault,
   type ComponentVersionSnapshot,
@@ -145,16 +153,14 @@ import {
   sanitizeSystemicText,
 } from './systemic-healing-store.js'
 import {
+  buildTianwenProposal,
   classifyTianwenFailure,
   DEFAULT_TIANWEN_FAILOVER_POLICY,
   decideFailoverAction,
-  isTransientTianwenFailure,
-  readTianwenFailoverState,
-  selectAuthorizedFailoverProfiles,
   type TianwenFailoverPolicy,
-  type TianwenFailoverState,
   type TianwenFailureCategory,
 } from './tianwen-failover-policy.js'
+import { runTianwenDecisionWithFailover } from './tianwen-runner.js'
 import { validateTicketPackage } from './ticket-protocol.js'
 import {
   adoptManagedTicketCommitInTx,
@@ -167,6 +173,7 @@ import {
   extractCandidateScopePaths,
   findParallelActiveScopeConflictsInTx,
   isScopeExpansionDecisionMeta,
+  parseJsonConstraintPaths,
   prepareScopeExpansionDecisionInTx,
   spawnControlledScopeFollowupWorkflowInTx,
   workflowNodeForTicketInTx,
@@ -177,6 +184,7 @@ import {
   listManagedTicketStagesInTx,
   objectRecord,
   ticketEvent,
+  toIsoString,
 } from './ticket-store.js'
 import { runTicketTianwen } from './ticket-tianwen.js'
 import {
@@ -189,7 +197,7 @@ import {
   invalidateNodeEvidence,
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
-  syncManagedWorkflowStatusInTx,
+  moveWorkflowNodeAndSyncInTx,
   syncWorkflowOnTaskResumeInTx,
 } from './workflow-store.js'
 
@@ -278,152 +286,6 @@ export interface TianwenSupervisorTickResult {
   readonly failover?: SupervisorFailoverSummary
 }
 
-type RescueHistoryEntry = AdaptiveRescueHistoryEntry
-
-interface ActiveRescueSnapshot extends ProgressEvidenceSnapshot {
-  readonly request_id: string
-  readonly fault_fingerprint: string
-  readonly strategy_fingerprint?: string
-  readonly fault_class?: AdaptiveFaultClass
-  readonly action: string
-  readonly started_at: string
-  readonly cost_usd_before?: number | null
-  readonly tokens_before?: number | null
-  readonly declared_max_rescue_attempts?: number
-}
-
-interface SystemicWaitMetadata {
-  readonly issue_number: number
-  readonly issue_title?: string
-  readonly fingerprint: string
-  readonly root_cause_code: string
-  readonly compatible_runtime_version?: string
-  readonly baseline_commit?: string
-  readonly linked_at: string
-}
-
-interface SupervisionHandoffState {
-  readonly active_rescue?: ActiveRescueSnapshot
-  readonly rescue_history?: readonly RescueHistoryEntry[]
-  readonly deterministic_fingerprints?: readonly string[]
-  readonly systemic_wait?: SystemicWaitMetadata
-  readonly failover?: TianwenFailoverState
-  readonly human_reeval?: HumanEscalationReevalState & { readonly sql_epoch_tag?: string }
-  readonly non_business_exit?: NonBusinessExitMetadata
-  readonly scope_followup?: { readonly child_workflow_id: string }
-  readonly adaptive_cooldown?: {
-    readonly next_retry_at: string
-    readonly strategy_fingerprint: string
-    readonly reason: string
-  }
-  readonly dependency_wait?: {
-    readonly target_task_id: string
-    readonly wait_deadline_at: string
-    readonly reason: string
-  }
-  readonly replan_followup?: {
-    readonly child_workflow_id: string
-    readonly parent_workflow_id: string
-    readonly strategy_fingerprint: string
-    readonly node_keys: readonly string[]
-    readonly outcome?: string
-  }
-}
-
-type SupervisoryOptionAction = AdaptiveRescueAction
-
-const SUPERVISORY_OPTIONS: readonly {
-  readonly action: SupervisoryOptionAction
-  readonly text: string
-}[] = [
-  { action: 'reobserve_checks', text: 'reobserve_checks: 重新观测当前绑定 PR 的 required checks' },
-  { action: 'reverify', text: 'reverify: 在当前干净提交上重新执行 verify 门禁' },
-  { action: 'rework', text: 'rework: 附带诊断指导回到 execute 执行可逆修复' },
-  {
-    action: 'adopt_commit',
-    text: 'adopt_commit: 校验 scope 与规范后采纳已提交成品并进入 verify',
-  },
-  {
-    action: 'reset_worktree',
-    text: 'reset_worktree: 备份当前工作区现场到 refs/keel/backups/ 后重置并重跑',
-  },
-  {
-    action: 'expand_scope',
-    text: 'expand_scope: 在父工作流总范围与非红线路径内扩展节点 scope 并继续',
-  },
-  {
-    action: 'switch_diagnostic_profile',
-    text: 'switch_diagnostic_profile: 切换到已授权的诊断模型 profile 并重试当前阶段',
-  },
-  {
-    action: 'targeted_investigate',
-    text: 'targeted_investigate: 在不消耗额外代码修改预算下执行定向根因调查',
-  },
-  {
-    action: 'cooldown_reschedule',
-    text: 'cooldown_reschedule: 进入受控退避冷却窗口，到期后由 Control 自动唤醒重排',
-  },
-  {
-    action: 'coordinate_dependency',
-    text: 'coordinate_dependency: 显式等待同仓前置依赖任务交付后恢复调度',
-  },
-  {
-    action: 'revise_plan_split',
-    text: 'revise_plan_split: 在严格保留全部验收与写隔离下受控拆分/重规划子工作流',
-  },
-  {
-    action: 'isolate_cancel',
-    text: 'isolate_cancel: 停止并隔离当前故障任务以免阻塞工作流其他任务',
-  },
-  {
-    action: 'terminate_failed',
-    text: 'terminate_failed: 确认故障不可恢复并安全终结为 FAILED',
-  },
-  { action: 'escalate_human', text: 'escalate_human: 升级人工操作者确认与处置' },
-]
-
-function inferInitialFaultClass(
-  anomaly: LivenessAnomalyKind,
-  errorCode: string,
-): AdaptiveFaultClass {
-  if (
-    anomaly === 'pr_checks_failed' ||
-    anomaly === 'stale_check_target' ||
-    anomaly === 'missing_check_target' ||
-    errorCode.includes('CHECK') ||
-    errorCode.includes('CI')
-  ) {
-    return 'repeated_ci_failure'
-  }
-  if (anomaly === 'worktree_anomaly' || errorCode.includes('WORKTREE')) return 'worktree_anomaly'
-  if (
-    anomaly === 'model_or_harness_fault' ||
-    errorCode.includes('HARNESS') ||
-    errorCode.includes('MODEL')
-  ) {
-    return 'model_or_harness_fault'
-  }
-  if (errorCode.includes('SCOPE') || errorCode.includes('EXPAN')) return 'scope_or_plan_adjustment'
-  return 'stalled_execution'
-}
-
-function sanitizeText(raw: string, maxLen = 1000): string {
-  return sanitizeSystemicText(raw, maxLen).replace(/[A-Za-z]:\\[^\s"'`),;]+/g, '<local-path>')
-}
-
-function normalizedErrorCode(lastError: string | null): string {
-  if (lastError === null || lastError.trim() === '') return 'UNKNOWN'
-  const head = lastError.split(/[:\n\s]/, 1)[0]?.trim() ?? 'UNKNOWN'
-  return head.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'UNKNOWN'
-}
-
-function toIsoString(value: unknown): string | null {
-  if (value === null || value === undefined) return null
-  if (value instanceof Date) return value.toISOString()
-  if (typeof value === 'string') return value
-  return String(value)
-}
-
 const DEFAULT_SUPERVISOR_PAGE_SIZE = 32
 const MAX_SUPERVISOR_PAGE_SIZE = 128
 
@@ -437,188 +299,6 @@ export function resetSupervisorScanCursor(): void {
 
 function scanBucketKey(options: TianwenSupervisorOptions): string {
   return `${options.repoId ?? '*'}:${options.taskId ?? '*'}`
-}
-
-function readSupervisionState(handoff: unknown): SupervisionHandoffState {
-  const obj = objectRecord(handoff)
-  const raw = objectRecord(obj?.supervision)
-  if (raw === null) return {}
-  const failover = readTianwenFailoverState(raw.failover)
-  const humanReeval = readHumanReevalState(handoff)
-  const rawHumanReeval = objectRecord(raw.human_reeval)
-  const sqlEpochTag =
-    rawHumanReeval !== null && typeof rawHumanReeval.sql_epoch_tag === 'string'
-      ? rawHumanReeval.sql_epoch_tag
-      : undefined
-  const nonBusinessExit = readNonBusinessExitState(handoff)
-  const rawScopeFollowup = objectRecord(raw.scope_followup)
-  const rawCooldown = objectRecord(raw.adaptive_cooldown)
-  const rawDepWait = objectRecord(raw.dependency_wait)
-  const rawReplanFollowup = objectRecord(raw.replan_followup)
-  return {
-    ...(objectRecord(raw.active_rescue) !== null
-      ? { active_rescue: raw.active_rescue as unknown as ActiveRescueSnapshot }
-      : {}),
-    ...(Array.isArray(raw.rescue_history)
-      ? { rescue_history: raw.rescue_history as readonly RescueHistoryEntry[] }
-      : {}),
-    ...(Array.isArray(raw.deterministic_fingerprints)
-      ? {
-          deterministic_fingerprints: raw.deterministic_fingerprints.filter(
-            (v): v is string => typeof v === 'string',
-          ),
-        }
-      : {}),
-    ...(objectRecord(raw.systemic_wait) !== null
-      ? { systemic_wait: raw.systemic_wait as unknown as SystemicWaitMetadata }
-      : {}),
-    ...(failover !== null ? { failover } : {}),
-    ...(humanReeval !== null
-      ? {
-          human_reeval: {
-            ...humanReeval,
-            ...(sqlEpochTag === undefined ? {} : { sql_epoch_tag: sqlEpochTag }),
-          },
-        }
-      : {}),
-    ...(nonBusinessExit !== null ? { non_business_exit: nonBusinessExit } : {}),
-    ...(rawScopeFollowup !== null && typeof rawScopeFollowup.child_workflow_id === 'string'
-      ? { scope_followup: { child_workflow_id: rawScopeFollowup.child_workflow_id } }
-      : {}),
-    ...(rawCooldown !== null && typeof rawCooldown.next_retry_at === 'string'
-      ? {
-          adaptive_cooldown: {
-            next_retry_at: rawCooldown.next_retry_at,
-            strategy_fingerprint: String(rawCooldown.strategy_fingerprint ?? ''),
-            reason: String(rawCooldown.reason ?? ''),
-          },
-        }
-      : {}),
-    ...(rawDepWait !== null && typeof rawDepWait.target_task_id === 'string'
-      ? {
-          dependency_wait: {
-            target_task_id: rawDepWait.target_task_id,
-            wait_deadline_at: String(rawDepWait.wait_deadline_at ?? ''),
-            reason: String(rawDepWait.reason ?? ''),
-          },
-        }
-      : {}),
-    ...(rawReplanFollowup !== null && typeof rawReplanFollowup.child_workflow_id === 'string'
-      ? {
-          replan_followup: {
-            child_workflow_id: rawReplanFollowup.child_workflow_id,
-            parent_workflow_id: String(rawReplanFollowup.parent_workflow_id ?? ''),
-            strategy_fingerprint: String(rawReplanFollowup.strategy_fingerprint ?? ''),
-            node_keys: Array.isArray(rawReplanFollowup.node_keys)
-              ? rawReplanFollowup.node_keys.filter((v): v is string => typeof v === 'string')
-              : [],
-            ...(typeof rawReplanFollowup.outcome === 'string'
-              ? { outcome: rawReplanFollowup.outcome }
-              : {}),
-          },
-        }
-      : {}),
-  }
-}
-
-function mergeSupervisionHandoffJson(
-  currentHandoff: unknown,
-  patch: {
-    readonly clearInfraBackoff?: boolean
-    readonly clearSystemicWait?: boolean
-    readonly activeRescue?: ActiveRescueSnapshot
-    readonly clearActiveRescue?: boolean
-    readonly rescueHistory?: readonly RescueHistoryEntry[]
-    readonly deterministicFingerprints?: readonly string[]
-    readonly systemicWait?: SystemicWaitMetadata
-    readonly failover?: TianwenFailoverState
-    readonly clearFailover?: boolean
-    readonly supervisorGuidance?: Record<string, unknown>
-    readonly diagnosticProfileOverride?: string
-    readonly humanReeval?: HumanEscalationReevalState & { readonly sql_epoch_tag?: string }
-    readonly clearHumanReeval?: boolean
-    readonly nonBusinessExit?: NonBusinessExitMetadata
-    readonly clearNonBusinessExit?: boolean
-    readonly scopeFollowup?: Record<string, unknown>
-    readonly clearScopeFollowup?: boolean
-    readonly adaptiveCooldown?: Record<string, unknown>
-    readonly clearAdaptiveCooldown?: boolean
-    readonly dependencyWait?: Record<string, unknown>
-    readonly clearDependencyWait?: boolean
-    readonly replanFollowup?: Record<string, unknown>
-    readonly clearDowngrades?: boolean
-    readonly clearHeadDrift?: boolean
-    readonly clearExecuteCheckpoint?: boolean
-    readonly elevatedReviewSnapshot?: Record<string, unknown>
-  },
-): string {
-  const base: Record<string, unknown> = { ...(objectRecord(currentHandoff) ?? {}) }
-  if (patch.clearInfraBackoff === true) {
-    delete base.infra_backoff
-  }
-  if (patch.clearHeadDrift === true) {
-    delete base.head_drift_rejection
-  }
-  if (patch.clearExecuteCheckpoint === true) {
-    delete base.execute_checkpoint
-    delete base.active_writer
-  }
-  if (patch.clearDowngrades === true) {
-    delete base.redline_downgrade
-    delete base.elevated_review_downgrade
-    delete base.elevated_review_unavailable
-  }
-  if (patch.elevatedReviewSnapshot !== undefined) {
-    base.elevated_review_snapshot = patch.elevatedReviewSnapshot
-  }
-  if (patch.supervisorGuidance !== undefined) {
-    base.supervisor_guidance = patch.supervisorGuidance
-  }
-  if (patch.diagnosticProfileOverride !== undefined) {
-    base.diagnostic_profile_override = patch.diagnosticProfileOverride
-  }
-  const sup: Record<string, unknown> = { ...(objectRecord(base.supervision) ?? {}) }
-  if (patch.clearSystemicWait === true) delete sup.systemic_wait
-  if (patch.clearActiveRescue === true) delete sup.active_rescue
-  if (patch.clearFailover === true) delete sup.failover
-  if (patch.clearHumanReeval === true) delete sup.human_reeval
-  if (patch.clearNonBusinessExit === true) delete sup.non_business_exit
-  if (patch.clearScopeFollowup === true) delete sup.scope_followup
-  if (patch.clearAdaptiveCooldown === true) delete sup.adaptive_cooldown
-  if (patch.clearDependencyWait === true) delete sup.dependency_wait
-  if (patch.activeRescue !== undefined) sup.active_rescue = patch.activeRescue
-  if (patch.rescueHistory !== undefined) sup.rescue_history = patch.rescueHistory
-  if (patch.deterministicFingerprints !== undefined) {
-    sup.deterministic_fingerprints = patch.deterministicFingerprints
-  }
-  if (patch.systemicWait !== undefined) sup.systemic_wait = patch.systemicWait
-  if (patch.failover !== undefined) sup.failover = patch.failover
-  if (patch.humanReeval !== undefined) sup.human_reeval = patch.humanReeval
-  if (patch.nonBusinessExit !== undefined) sup.non_business_exit = patch.nonBusinessExit
-  if (patch.scopeFollowup !== undefined) sup.scope_followup = patch.scopeFollowup
-  if (patch.adaptiveCooldown !== undefined) sup.adaptive_cooldown = patch.adaptiveCooldown
-  if (patch.dependencyWait !== undefined) sup.dependency_wait = patch.dependencyWait
-  if (patch.replanFollowup !== undefined) sup.replan_followup = patch.replanFollowup
-  base.supervision = sup
-  return JSON.stringify(base)
-}
-
-async function hasManualPauseAsLatestPauseEvent(c: PoolClient, taskId: string): Promise<boolean> {
-  const row = (
-    await c.query<{ type: string; payload: unknown }>(
-      `SELECT type, payload FROM managed_ticket_event
-       WHERE task_id=$1
-         AND type IN ('ManagedTicketPaused','ManagedTicketResumed','ManagedTicketDecisionAnswered',
-                      'ManagedTicketDecisionOverridden','ManagedTicketDecisionDelegated',
-                      'ManagedSupervisorActionExecuted','ManagedSupervisorDeterministicRecovery',
-                      'ManagedSupervisorSystemicIssueLinked','ManagedSupervisorSystemicIssueReconciled')
-       ORDER BY seq DESC LIMIT 1`,
-      [taskId],
-    )
-  ).rows[0]
-  if (row?.type !== 'ManagedTicketPaused') return false
-  const payload = objectRecord(row.payload)
-  return payload === null || typeof payload.code !== 'string'
 }
 
 interface CandidateTaskRow extends ManagedTicketTask {
@@ -1923,7 +1603,7 @@ async function tryDeterministicRecovery(
         if (locked === undefined || locked.status !== 'PR_READY') return false
         assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
         const nextGen = Number(locked.control_generation) + 1
-        const safeErr = sanitizeText(mergeRes.error.detail, 800)
+        const safeErr = sanitizeSystemicText(mergeRes.error.detail, 800)
         await c.query(
           `UPDATE managed_ticket_task
            SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
@@ -2576,13 +2256,6 @@ function supervisorInstruction(): string {
   )
 }
 
-function optionForAction(
-  request: DecisionRequest,
-  action: SupervisoryOptionAction,
-): { readonly id: string; readonly text: string } | undefined {
-  return request.options.find((opt) => opt.text.startsWith(`${action}:`))
-}
-
 function buildSanitizedDiagnosisContext(input: {
   readonly task: ManagedTicketTask
   readonly ticketPackage: JstackTicketPackage
@@ -2624,7 +2297,8 @@ function buildSanitizedDiagnosisContext(input: {
       attempts: input.task.attempts,
       max_attempts: input.task.max_attempts,
       completion_target: input.ticketPackage.completion_target,
-      last_error: input.task.last_error === null ? null : sanitizeText(input.task.last_error, 800),
+      last_error:
+        input.task.last_error === null ? null : sanitizeSystemicText(input.task.last_error, 800),
     },
     worktree_assessment: input.assessment
       ? {
@@ -2635,7 +2309,7 @@ function buildSanitizedDiagnosisContext(input: {
             : input.assessment.kind === 'adoptable_commit'
               ? { head: input.assessment.head }
               : input.assessment.kind === 'missing_worktree'
-                ? { detail: sanitizeText(input.assessment.detail, 400) }
+                ? { detail: sanitizeSystemicText(input.assessment.detail, 400) }
                 : {}),
         }
       : null,
@@ -2683,7 +2357,7 @@ function buildSanitizedDiagnosisContext(input: {
       stage: s.stage,
       attempt: s.attempt,
       status: s.status,
-      error: s.error === null ? null : sanitizeText(s.error, 400),
+      error: s.error === null ? null : sanitizeSystemicText(s.error, 400),
       output_commit: s.output_commit,
     })),
     delegation_policies: input.policies,
@@ -2723,155 +2397,6 @@ function buildSanitizedDiagnosisContext(input: {
   }
 }
 
-async function moveWorkflowNodeAndSyncInTx(
-  c: PoolClient,
-  taskId: string,
-  targetNodeStatus: 'READY' | 'PR_READY' | 'WAITING_HUMAN' | 'CANCELLED' | 'FAILED',
-  lastError: string | null,
-  now: string,
-): Promise<void> {
-  const node = (
-    await c.query<{ id: string; workflow_id: string; graph_version: number; status: string }>(
-      `SELECT n.id, n.workflow_id, n.graph_version, n.status
-       FROM managed_workflow_node n
-       JOIN managed_workflow w
-         ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
-       WHERE n.ticket_task_id=$1
-       LIMIT 1`,
-      [taskId],
-    )
-  ).rows[0]
-  if (node === undefined || ['ARCHIVED', 'CANCELLED'].includes(node.status)) return
-
-  // managed_workflow_node_guard 规定 FAILED 节点只能先回到 READY，再落入目标非终态或终态
-  if (node.status === 'FAILED' && targetNodeStatus !== 'READY') {
-    await c.query(
-      `UPDATE managed_workflow_node SET status='READY', last_error=NULL, updated_at=$2 WHERE id=$1`,
-      [node.id, now],
-    )
-  }
-  await c.query(
-    `UPDATE managed_workflow_node
-     SET status=$2, last_error=$3, updated_at=$4
-     WHERE id=$1 AND status NOT IN ('ARCHIVED','CANCELLED')`,
-    [node.id, targetNodeStatus, lastError, now],
-  )
-
-  if (targetNodeStatus === 'READY') {
-    await syncWorkflowOnTaskResumeInTx(c, taskId, now)
-    return
-  }
-
-  // 若当前节点已被安全隔离/终止、就绪或升级等人，检查同工作流状态同步
-  const wf = (
-    await c.query<{ status: string; last_error: string | null }>(
-      'SELECT status, last_error FROM managed_workflow WHERE id=$1',
-      [node.workflow_id],
-    )
-  ).rows[0]
-  if (wf === undefined) return
-  if (targetNodeStatus === 'PR_READY') {
-    if (wf.status === 'WAITING_HUMAN') {
-      await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'ResumeReady', {
-        expectedFromStatuses: ['WAITING_HUMAN'],
-        lastError: null,
-        clearLease: true,
-        updatedAt: now,
-      })
-    } else if (wf.status === 'PAUSED' && !isManualPauseError(wf.last_error)) {
-      await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'WorkflowRetry', {
-        expectedFromStatuses: ['PAUSED'],
-        lastError: null,
-        clearLease: true,
-        updatedAt: now,
-      })
-    }
-    return
-  }
-  if (targetNodeStatus === 'CANCELLED') {
-    const siblings = (
-      await c.query<{ status: string; ticket_task_id: string | null }>(
-        `SELECT status, ticket_task_id FROM managed_workflow_node
-         WHERE workflow_id=$1 AND graph_version=$2`,
-        [node.workflow_id, node.graph_version],
-      )
-    ).rows
-    const hasRunWork = siblings.some((s) =>
-      ['PENDING', 'READY', 'RUNNING', 'WAITING_GATEWAY', 'PR_READY'].includes(s.status),
-    )
-    if (hasRunWork && wf.status === 'PAUSED' && !isManualPauseError(wf.last_error)) {
-      await syncManagedWorkflowStatusInTx(c, node.workflow_id, 'READY', 'WorkflowRetry', {
-        expectedFromStatuses: ['PAUSED'],
-        lastError: null,
-        clearLease: true,
-        updatedAt: now,
-      })
-    }
-    return
-  }
-
-  if (targetNodeStatus === 'WAITING_HUMAN') {
-    await syncManagedWorkflowStatusInTx(
-      c,
-      node.workflow_id,
-      'WAITING_HUMAN',
-      'AggregateWaitingHuman',
-      {
-        expectedFromStatuses: ['READY', 'PAUSED', 'WAITING_GATEWAY'],
-        ...(lastError === null ? {} : { lastError }),
-        clearLease: true,
-        updatedAt: now,
-      },
-    )
-  }
-}
-
-async function syncWorkflowOnSupervisorIsolationInTx(
-  c: PoolClient,
-  taskId: string,
-  lastError: string,
-  now: string,
-): Promise<void> {
-  await isolateWorkflowNodeOnNonBusinessExitInTx(c, taskId, lastError, now)
-}
-
-async function renewSupervisorLease(
-  taskId: string,
-  attemptId: string,
-  leaseSeconds: number,
-): Promise<boolean> {
-  return asRole('keel_control', async (c) => {
-    const res = await c.query(
-      `UPDATE managed_ticket_task
-       SET lease_until = clock_timestamp() + $3 * interval '1 second'
-       WHERE id=$1 AND status='WAITING_HUMAN' AND lease_token=$2 AND lease_until > clock_timestamp()`,
-      [taskId, attemptId, leaseSeconds],
-    )
-    return res.rowCount === 1
-  })
-}
-
-function withValidationFeedback(context: Context, feedback: string): Context {
-  const trimmed = feedback.trim().slice(0, 1200)
-  const tokenEstimate = Math.ceil(trimmed.length / 4)
-  if (context.total_tokens + tokenEstimate > 60_000) return context
-  return {
-    ...context,
-    total_tokens: context.total_tokens + tokenEstimate,
-    sections: [
-      ...context.sections.filter((s) => s.id !== 'tianwen_validation_feedback'),
-      {
-        id: 'tianwen_validation_feedback',
-        content: trimmed,
-        source_ref: 'control:tianwen-supervisor:validation-feedback',
-        source_kind: 'fixed',
-        priority: 'required',
-        tokens: tokenEstimate,
-      },
-    ],
-  }
-}
-
 async function escalateTaskForHumanInTx(
   c: PoolClient,
   task: ManagedTicketTask,
@@ -2900,34 +2425,19 @@ async function escalateTaskForHumanInTx(
   const attributionClass: EscalationAttributionClass =
     input.attribution ?? 'missing_or_denied_authority'
   const existingReeval = readHumanReevalState(task.handoff)
-  const preserveTags = existingReeval?.request_id === input.request.id
   const nextHandoff =
     input.sqlEpochTag === undefined
       ? null
       : mergeSupervisionHandoffJson(task.handoff, {
-          humanReeval: {
-            request_id: input.request.id,
-            last_evaluated_revision: input.request.revision,
-            repo_config_tag: preserveTags ? existingReeval.repo_config_tag : '',
-            policy_epoch_tag: preserveTags ? existingReeval.policy_epoch_tag : '',
-            fact_epoch_tag: preserveTags ? existingReeval.fact_epoch_tag : '',
-            sql_epoch_tag: input.sqlEpochTag,
-            reeval_count: preserveTags ? existingReeval.reeval_count : 0,
-            last_evaluated_at: input.now,
-            recheck_after: null,
-            last_attribution: attributionClass,
-            last_owner_only: true,
-            last_reason: errSummary,
-            ...(existingReeval?.deterministic_recheck_count === undefined
-              ? {}
-              : { deterministic_recheck_count: existingReeval.deterministic_recheck_count }),
-            ...(existingReeval?.last_deterministic_recheck_at === undefined
-              ? {}
-              : { last_deterministic_recheck_at: existingReeval.last_deterministic_recheck_at }),
-            ...(existingReeval?.seen_fact_fingerprints === undefined
-              ? {}
-              : { seen_fact_fingerprints: existingReeval.seen_fact_fingerprints }),
-          },
+          humanReeval: buildHumanReevalStamp({
+            existing: existingReeval,
+            requestId: input.request.id,
+            revision: input.request.revision,
+            now: input.now,
+            attribution: attributionClass,
+            lastReason: errSummary,
+            sqlEpochTag: input.sqlEpochTag,
+          }),
         })
   await c.query(
     `UPDATE managed_ticket_task
@@ -3041,26 +2551,6 @@ async function computeSqlEpochTagInTx(
   return row?.tag ?? null
 }
 
-function parseJsonConstraintPaths(
-  constraints: readonly string[],
-  prefixes: readonly string[],
-): readonly string[] {
-  for (const prefix of prefixes) {
-    const entry = constraints.find((item) => item.startsWith(prefix))
-    if (entry === undefined) continue
-    try {
-      const parsed = JSON.parse(entry.slice(prefix.length)) as unknown
-      if (Array.isArray(parsed)) {
-        const paths = parsed.filter((item): item is string => typeof item === 'string')
-        if (paths.length > 0) return paths
-      }
-    } catch {
-      // 忽略无法解析的非 JSON 约束前缀，继续尝试下一个候选前缀
-    }
-  }
-  return []
-}
-
 async function stampSupervisorEscalationAttributionInTx(
   c: PoolClient,
   taskId: string,
@@ -3075,31 +2565,16 @@ async function stampSupervisorEscalationAttributionInTx(
   },
 ): Promise<void> {
   const existingReeval = readHumanReevalState(handoff)
-  const preserveTags = existingReeval?.request_id === input.request.id
   const nextHandoff = mergeSupervisionHandoffJson(handoff, {
-    humanReeval: {
-      request_id: input.request.id,
-      last_evaluated_revision: input.request.revision,
-      repo_config_tag: preserveTags ? existingReeval.repo_config_tag : '',
-      policy_epoch_tag: preserveTags ? existingReeval.policy_epoch_tag : '',
-      fact_epoch_tag: preserveTags ? existingReeval.fact_epoch_tag : '',
-      sql_epoch_tag: input.sqlEpochTag,
-      reeval_count: preserveTags ? existingReeval.reeval_count : 0,
-      last_evaluated_at: input.now,
-      recheck_after: null,
-      last_attribution: input.attribution,
-      last_owner_only: true,
-      last_reason: input.operatorSummary.slice(0, 2000),
-      ...(existingReeval?.deterministic_recheck_count === undefined
-        ? {}
-        : { deterministic_recheck_count: existingReeval.deterministic_recheck_count }),
-      ...(existingReeval?.last_deterministic_recheck_at === undefined
-        ? {}
-        : { last_deterministic_recheck_at: existingReeval.last_deterministic_recheck_at }),
-      ...(existingReeval?.seen_fact_fingerprints === undefined
-        ? {}
-        : { seen_fact_fingerprints: existingReeval.seen_fact_fingerprints }),
-    },
+    humanReeval: buildHumanReevalStamp({
+      existing: existingReeval,
+      requestId: input.request.id,
+      revision: input.request.revision,
+      now: input.now,
+      attribution: input.attribution,
+      lastReason: input.operatorSummary,
+      sqlEpochTag: input.sqlEpochTag,
+    }),
   })
   await c.query(`UPDATE managed_ticket_task SET handoff=$2::jsonb, updated_at=$3 WHERE id=$1`, [
     taskId,
@@ -3113,27 +2588,6 @@ async function stampSupervisorEscalationAttributionInTx(
     ownerOnly: true,
     ownerOnlyReason: input.operatorSummary,
     reasonCode: input.reasonCode,
-  })
-}
-
-function filterActiveDelegationPolicies(
-  allPolicies: readonly DelegationPolicyVersion[],
-  nowIso: string,
-): readonly DelegationPolicyVersion[] {
-  const nowMs = Date.parse(nowIso) || Date.now()
-  return allPolicies.filter((policy) => {
-    if (
-      policy.approved_by_owner.trim() === '' ||
-      policy.revoked_at !== undefined ||
-      policy.superseded_by !== undefined
-    ) {
-      return false
-    }
-    const validFrom = Date.parse(policy.valid_from)
-    if (!Number.isFinite(validFrom) || validFrom > nowMs) return false
-    if (policy.valid_until === undefined) return true
-    const validUntil = Date.parse(policy.valid_until)
-    return Number.isFinite(validUntil) && nowMs < validUntil
   })
 }
 
@@ -3174,7 +2628,7 @@ async function loadEscalationContextInTx(
     decisionsForProject(c, task.repo_id),
     hasHumanConfirmedResolutionInTx(c, request.id),
     readDecisionResolution(request.id, request.revision, c),
-    hasManualPauseAsLatestPauseEvent(c, task.id),
+    hasManualPauseEventInTx(c, task.id),
   ])
   const activePolicies = filterActiveDelegationPolicies(allPolicies, now)
 
@@ -3688,29 +3142,26 @@ async function tryReevaluateWaitingHuman(
           ? (priorReeval?.deterministic_recheck_count ?? 0) + 1
           : priorReeval?.deterministic_recheck_count
       const stamped = mergeSupervisionHandoffJson(locked.handoff, {
-        humanReeval: {
-          request_id: request.id,
-          last_evaluated_revision: request.revision,
-          repo_config_tag: ctx.repoConfigTag,
-          policy_epoch_tag: ctx.policyEpochTag,
-          fact_epoch_tag: ctx.factEpochTag,
-          sql_epoch_tag: candidate.task.reeval_epoch_tag,
-          reeval_count: nextCount,
-          last_evaluated_at: now,
-          recheck_after: ctx.attribution.recheckAfter,
-          last_attribution: ctx.attribution.attribution,
-          last_owner_only: ctx.attribution.ownerOnly,
-          last_reason: reasonDetail,
-          ...(deterministicCount === undefined
-            ? {}
-            : { deterministic_recheck_count: deterministicCount }),
+        humanReeval: buildHumanReevalStamp({
+          existing: priorReeval,
+          requestId: request.id,
+          revision: request.revision,
+          now,
+          attribution: ctx.attribution.attribution,
+          lastReason: reasonDetail,
+          ownerOnly: ctx.attribution.ownerOnly,
+          recheckAfter: ctx.attribution.recheckAfter,
+          repoConfigTag: ctx.repoConfigTag,
+          policyEpochTag: ctx.policyEpochTag,
+          factEpochTag: ctx.factEpochTag,
+          sqlEpochTag: candidate.task.reeval_epoch_tag,
+          reevalCount: nextCount,
+          deterministicRecheckCount: deterministicCount,
           ...(triggerMode === 'deterministic_fact_recheck'
-            ? { last_deterministic_recheck_at: now }
-            : priorReeval?.last_deterministic_recheck_at === undefined
-              ? {}
-              : { last_deterministic_recheck_at: priorReeval.last_deterministic_recheck_at }),
-          ...(seenFingerprints === undefined ? {} : { seen_fact_fingerprints: seenFingerprints }),
-        },
+            ? { lastDeterministicRecheckAt: now }
+            : {}),
+          seenFactFingerprints: seenFingerprints,
+        }),
       })
       await c.query(`UPDATE managed_ticket_task SET handoff=$2::jsonb WHERE id=$1`, [
         locked.id,
@@ -4315,7 +3766,7 @@ export async function tickTianwenSupervisor(
       if (isManualPauseError(task.last_error)) {
         return { kind: 'skip' as const }
       }
-      if (task.status === 'PAUSED' && (await hasManualPauseAsLatestPauseEvent(c, task.id))) {
+      if (task.status === 'PAUSED' && (await hasManualPauseEventInTx(c, task.id))) {
         return { kind: 'skip' as const }
       }
       if (
@@ -4560,7 +4011,7 @@ export async function tickTianwenSupervisor(
             assertManagedTicketStatusTransition('PAUSED', 'FAILED', 'SupervisorFailTicket')
           }
           const nextGen = Number(task.control_generation) + 1
-          const detail = sanitizeText(
+          const detail = sanitizeSystemicText(
             `SUPERVISOR_RESCUE_BUDGET_EXHAUSTED: ${budgetDecision.reason}（原错误=${task.last_error ?? candidate.anomaly}），高自治下安全终结为 FAILED 并保留现场（计入自治分母）`,
             1500,
           )
@@ -4630,7 +4081,7 @@ export async function tickTianwenSupervisor(
             attempt: Math.max(1, task.attempts),
             decision_key: `${SUPERVISOR_DECISION_KEY}.exhausted.${stableFaultFingerprint.slice(0, 12)}`,
             kind: 'recovery',
-            question: `${budgetDecision.reason}（原异常：${sanitizeText(task.last_error ?? candidate.anomaly, 200)}），请人工拍板。`,
+            question: `${budgetDecision.reason}（原异常：${sanitizeSystemicText(task.last_error ?? candidate.anomaly, 200)}），请人工拍板。`,
             options: ['确认已手工处理现场并继续执行', '停止并取消当前任务'],
             action_category: SUPERVISOR_ACTION_CATEGORY,
             impact: {
@@ -4703,7 +4154,7 @@ export async function tickTianwenSupervisor(
           attempt: Number(task.control_generation) * 100 + totalAttempts + 1,
           decision_key: `${SUPERVISOR_DECISION_KEY}.g${task.control_generation}`,
           kind: 'recovery',
-          question: sanitizeText(
+          question: sanitizeSystemicText(
             `任务在阶段 ${task.current_stage} 遇到异常（${candidate.anomaly}：${originalError ?? '无明确错误信息'}）。请结合证据、工作区评估与项目委托策略决定最安全的恢复方式。`,
             12000,
           ),
@@ -4855,200 +4306,51 @@ export async function tickTianwenSupervisor(
     }
 
     // Step E: Execution Plane 调用天问产出结构化诊断与修复提案（含多模型故障转移与有界格式纠错）
-    const roundStartMs = Date.now()
-    const authorizedProfiles = selectAuthorizedFailoverProfiles({
+    const runResult = await runTianwenDecisionWithFailover({
+      decide: decideFn,
+      attemptId,
+      taskId: prepared.task.id,
+      repoId: prepared.task.repo_id,
+      workspacePath: prepared.task.worktree_path,
+      context: prepared.context,
+      nowIso: prepTime,
       allowedProfiles,
       ...(prepared.prevFailover === null
         ? {}
-        : { cooldownByRoute: prepared.prevFailover.cooldown_until_by_route }),
-      nowIso: prepTime,
+        : { cooldownUntilByRoute: prepared.prevFailover.cooldown_until_by_route }),
+      ...(prepared.prevFailover === null
+        ? {}
+        : { priorCostUsd: prepared.prevFailover.total_cost_usd }),
+      failoverPolicy,
+      enableLeaseRenewal: deps.now === undefined,
+      feedbackSourceRef: 'control:tianwen-supervisor:validation-feedback',
     })
-    const cooldownRoutes = Object.entries(prepared.prevFailover?.cooldown_until_by_route ?? {})
-      .filter(([, until]) => Date.parse(until) > Date.parse(prepTime))
-      .map(([route]) => route)
 
-    const renewIntervalMs = Math.max(1_000, Math.floor((failoverPolicy.leaseSeconds * 1_000) / 3))
-    const renewTimer =
-      deps.now === undefined
-        ? setInterval(() => {
-            void renewSupervisorLease(
-              prepared.task.id,
-              attemptId,
-              failoverPolicy.leaseSeconds,
-            ).catch(() => undefined)
-          }, renewIntervalMs)
-        : null
-    renewTimer?.unref?.()
-
-    let decideOutcome: Awaited<ReturnType<ManagedTicketDecisionRunner>> = {
-      ok: false,
-      error: makeError('HARNESS_UNAVAILABLE', '未启动天问诊断'),
-      usage: ZERO_USAGE,
-    }
-    let validatedDecision: ReturnType<typeof validateTianwenDecision> | null = null
-    let roundCostUsd = 0
-    let roundAttemptCount = 0
-    let formatRetriesThisTurn = 0
-    const switchedFromSet: string[] = []
-    const failedRoutesSet: string[] = []
-    let finalSelectedRoute: string | undefined
-
-    const invokeOnce = async (
-      ctx: Context,
-      opts: {
-        readonly preferredProfiles: readonly string[]
-        readonly validationFeedback?: string
-        readonly formatAttempt?: number
-      },
-    ): Promise<Awaited<ReturnType<ManagedTicketDecisionRunner>>> => {
-      const idx = roundAttemptCount++
-      try {
-        return await decideFn({
-          attempt_id: idx === 0 ? attemptId : `${attemptId}-r${idx}`,
-          task_id: prepared.task.id,
-          repo_id: prepared.task.repo_id,
-          workspace_path: prepared.task.worktree_path,
-          context: ctx,
-          failover: {
-            ...(opts.preferredProfiles.length > 0
-              ? { preferred_profiles: opts.preferredProfiles }
-              : {}),
-            ...(cooldownRoutes.length > 0 ? { cooldown_routes: cooldownRoutes } : {}),
-            ...(opts.validationFeedback === undefined
-              ? {}
-              : { validation_feedback: opts.validationFeedback }),
-            ...(opts.formatAttempt === undefined ? {} : { format_attempt: opts.formatAttempt }),
-          },
-        })
-      } catch (error) {
-        return {
-          ok: false,
-          error: makeError(
-            'HARNESS_UNAVAILABLE',
-            error instanceof Error ? error.message : String(error),
-          ),
-          usage: ZERO_USAGE,
-        }
-      }
-    }
-
-    const recordAttemptMeta = (outcome: Awaited<ReturnType<ManagedTicketDecisionRunner>>) => {
-      const usage: Usage = outcome.ok ? outcome.value.usage : outcome.usage
-      roundCostUsd = Number((roundCostUsd + Math.max(0, usage.cost_usd ?? 0)).toFixed(6))
-      const meta = outcome.ok ? outcome.value.route_meta : outcome.route_meta
-      if (meta !== undefined) {
-        finalSelectedRoute = meta.selected_route
-        for (const s of meta.switched_from) {
-          if (!switchedFromSet.includes(s)) switchedFromSet.push(s)
-        }
-        for (const att of meta.attempts) {
-          if (!att.ok && !failedRoutesSet.includes(att.route)) failedRoutesSet.push(att.route)
-        }
-      }
-    }
-
-    try {
-      let currentContext = prepared.context
-      let profileCursor = 0
-      let remainingProfiles = authorizedProfiles
-
-      for (let guard = 0; guard < 16; guard++) {
-        decideOutcome = await invokeOnce(currentContext, {
-          preferredProfiles: remainingProfiles,
-          ...(formatRetriesThisTurn > 0
-            ? {
-                formatAttempt: formatRetriesThisTurn,
-              }
-            : {}),
-        })
-        recordAttemptMeta(decideOutcome)
-
-        if (decideOutcome.ok) {
-          validatedDecision = validateTianwenDecision(decideOutcome.value.output)
-          if (validatedDecision.ok) break
-
-          const schemaFeedback = `上轮提案未通过 Schema 校验：${validatedDecision.error.detail}。请严格修正 JSON 字段后重新输出。`
-          const projectedCost = (prepared.prevFailover?.total_cost_usd ?? 0) + roundCostUsd
-          if (
-            formatRetriesThisTurn < failoverPolicy.maxFormatRetriesPerTurn &&
-            projectedCost < failoverPolicy.maxCostUsd
-          ) {
-            formatRetriesThisTurn++
-            switchedFromSet.push(finalSelectedRoute ?? 'primary(schema_retry)')
-            currentContext = withValidationFeedback(prepared.context, schemaFeedback)
-            continue
-          }
-          break
-        }
-
-        const errCategory = classifyTianwenFailure(decideOutcome.error)
-        const hasRouteMeta = decideOutcome.route_meta !== undefined
-        const projectedCost = (prepared.prevFailover?.total_cost_usd ?? 0) + roundCostUsd
-
-        if (
-          !hasRouteMeta &&
-          isTransientTianwenFailure(errCategory) &&
-          profileCursor < authorizedProfiles.length &&
-          projectedCost < failoverPolicy.maxCostUsd
-        ) {
-          const nextProfile = authorizedProfiles[profileCursor++]
-          if (nextProfile !== undefined) {
-            switchedFromSet.push(
-              profileCursor === 1
-                ? 'primary'
-                : (authorizedProfiles[profileCursor - 2] ?? 'primary'),
-            )
-            failedRoutesSet.push(
-              profileCursor === 1
-                ? 'primary'
-                : (authorizedProfiles[profileCursor - 2] ?? 'primary'),
-            )
-            remainingProfiles = [nextProfile]
-            finalSelectedRoute = `profile:${nextProfile}`
-            continue
-          }
-        }
-
-        if (
-          !hasRouteMeta &&
-          errCategory === 'format_or_schema_invalid' &&
-          formatRetriesThisTurn < failoverPolicy.maxFormatRetriesPerTurn &&
-          projectedCost < failoverPolicy.maxCostUsd
-        ) {
-          formatRetriesThisTurn++
-          switchedFromSet.push(finalSelectedRoute ?? 'primary(protocol_retry)')
-          currentContext = withValidationFeedback(
-            prepared.context,
-            `上轮输出格式解析失败：${decideOutcome.error.detail}。请仅输出符合 tianwen-decision schema 的有效 JSON。`,
-          )
-          continue
-        }
-        break
-      }
-    } finally {
-      if (renewTimer !== null) clearInterval(renewTimer)
-    }
+    const {
+      outcome: decideOutcome,
+      decision: validDecision,
+      validationErrorDetail,
+      roundCostUsd,
+      selectedRoute: finalSelectedRoute,
+      switchedFrom: switchedFromSet,
+      failedRoutes: failedRoutesSet,
+      latencyMs: totalLatencyMs,
+    } = runResult
 
     const settleTime = nowFn()
-    const totalLatencyMs = Math.max(0, Date.now() - roundStartMs)
     const cumulativeAttempts = (prepared.prevFailover?.attempt_count ?? 0) + 1
     const failoverSummaryBase = {
       ...(finalSelectedRoute === undefined ? {} : { selectedRoute: finalSelectedRoute }),
-      ...(switchedFromSet.length === 0 ? {} : { switchedFrom: switchedFromSet }),
+      ...(switchedFromSet.length === 0 ? {} : { switchedFrom: [...switchedFromSet] }),
       attemptCount: cumulativeAttempts,
       costUsd: Number(((prepared.prevFailover?.total_cost_usd ?? 0) + roundCostUsd).toFixed(6)),
       latencyMs: totalLatencyMs,
     }
 
-    if (!decideOutcome.ok || validatedDecision === null || !validatedDecision.ok) {
+    if (!decideOutcome.ok || validDecision === null) {
       const failureError = !decideOutcome.ok
         ? decideOutcome.error
-        : makeError(
-            'SCHEMA_VIOLATION',
-            validatedDecision?.ok === false
-              ? validatedDecision.error.detail
-              : '未知天问结构化校验失败',
-          )
+        : makeError('SCHEMA_VIOLATION', validationErrorDetail ?? '未知天问结构化校验失败')
       const failureCategory = classifyTianwenFailure(failureError)
 
       if (failureCategory === 'semantic_or_authority_violation') {
@@ -5136,7 +4438,7 @@ export async function tickTianwenSupervisor(
         detail: failureError.detail,
         roundCostUsd,
         failedRoutes:
-          failedRoutesSet.length > 0 ? failedRoutesSet : [finalSelectedRoute ?? 'primary'],
+          failedRoutesSet.length > 0 ? [...failedRoutesSet] : [finalSelectedRoute ?? 'primary'],
         originalError: prepared.originalError,
         nowIso: settleTime,
         policy: failoverPolicy,
@@ -5183,7 +4485,7 @@ export async function tickTianwenSupervisor(
             requestId: prepared.request.id,
             revision: prepared.request.revision,
             category: failureCategory,
-            detail: sanitizeText(failureError.detail, 400),
+            detail: sanitizeSystemicText(failureError.detail, 400),
             attemptCount: failoverDecision.nextState.attempt_count,
             formatRetryCount: failoverDecision.nextState.format_retry_count,
             nextRetryAt: failoverDecision.nextRetryAt,
@@ -5203,7 +4505,7 @@ export async function tickTianwenSupervisor(
           failoverDecision.decision === 'isolate_permanent_or_exhausted'
             ? failoverDecision.reasonCode
             : 'TIANWEN_FAILOVER_EXHAUSTED'
-        const isolatedError = sanitizeText(`${reasonCode}: ${failureError.detail}`, 1000)
+        const isolatedError = sanitizeSystemicText(`${reasonCode}: ${failureError.detail}`, 1000)
         await c.query(
           `UPDATE managed_ticket_task
            SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
@@ -5212,13 +4514,13 @@ export async function tickTianwenSupervisor(
            WHERE id=$1`,
           [locked.id, nextGen, isolatedError, nextHandoff, settleTime],
         )
-        await syncWorkflowOnSupervisorIsolationInTx(c, locked.id, isolatedError, settleTime)
+        await isolateWorkflowNodeOnNonBusinessExitInTx(c, locked.id, isolatedError, settleTime)
         await ticketEvent(c, locked.id, 'ManagedSupervisorFailoverIsolated', {
           requestId: prepared.request.id,
           revision: prepared.request.revision,
           category: failureCategory,
           reasonCode,
-          detail: sanitizeText(failureError.detail, 400),
+          detail: sanitizeSystemicText(failureError.detail, 400),
           attemptCount: failoverDecision.nextState.attempt_count,
           costUsd: failoverDecision.nextState.total_cost_usd,
         })
@@ -5270,7 +4572,7 @@ export async function tickTianwenSupervisor(
       })
     }
 
-    const decision = validatedDecision.value
+    const decision = validDecision
     const plan = decision.supervision_plan
     const preSettleNow = nowFn()
     const settlementComponentVersions = await resolveLiveComponentVersions(
@@ -5320,34 +4622,7 @@ export async function tickTianwenSupervisor(
       }
 
       // 构建不可伪造的 TianwenProposal（Control Plane 绑定持久化请求 ID 与 digest）
-      const proposal: TianwenProposal = {
-        schema_version: '1.0',
-        request_id: currentReq.id,
-        request_revision: currentReq.revision,
-        input_digest: currentReq.input_digest,
-        recommendation: decision.recommendation,
-        ...(decision.answer_option_id === undefined
-          ? {}
-          : { answer_option_id: decision.answer_option_id }),
-        ...(decision.operator_summary === undefined
-          ? {}
-          : { operator_summary: decision.operator_summary }),
-        rationale: decision.rationale,
-        claimed_evidence_grade: 'E0',
-        basis_refs: decision.basis_refs,
-        observed_fact_refs: decision.observed_fact_refs ?? [],
-        assumptions: decision.assumptions,
-        alternatives: decision.alternatives,
-        unresolved_conflicts: decision.unresolved_conflicts,
-        missing_authority: decision.missing_authority,
-        ...(decision.validation_plan === undefined
-          ? {}
-          : { validation_plan: decision.validation_plan }),
-        ...(decision.rollback_plan === undefined ? {} : { rollback_plan: decision.rollback_plan }),
-        ...(decision.supervision_plan === undefined
-          ? {}
-          : { supervision_plan: decision.supervision_plan }),
-      }
+      const proposal: TianwenProposal = buildTianwenProposal(currentReq, decision)
 
       const submitted = await submitTianwenProposalInTx(
         c,
@@ -5524,7 +4799,8 @@ export async function tickTianwenSupervisor(
         plan.recommended_action === 'escalate_human'
       ) {
         await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_before_accept')
-        const operatorSummary = decision.operator_summary ?? sanitizeText(plan.diagnosis, 380)
+        const operatorSummary =
+          decision.operator_summary ?? sanitizeSystemicText(plan.diagnosis, 380)
         await escalateDecisionRequestInTx(
           c,
           currentReq.id,
@@ -5777,9 +5053,9 @@ export async function tickTianwenSupervisor(
             const guidance = {
               fault_class: plan.fault_class,
               root_cause_code: plan.root_cause_code,
-              diagnosis: sanitizeText(plan.diagnosis, 1500),
-              guidance: sanitizeText(plan.guidance ?? plan.expected_effect, 1500),
-              rollback_method: sanitizeText(plan.rollback_method, 500),
+              diagnosis: sanitizeSystemicText(plan.diagnosis, 1500),
+              guidance: sanitizeSystemicText(plan.guidance ?? plan.expected_effect, 1500),
+              rollback_method: sanitizeSystemicText(plan.rollback_method, 500),
               recorded_at: settleTime,
             }
             assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
@@ -6113,7 +5389,7 @@ export async function tickTianwenSupervisor(
                 `targeted_investigate 指定的诊断 profile '${profile}' 不在已授权白名单内`,
               )
             }
-            const focusText = sanitizeText(
+            const focusText = sanitizeSystemicText(
               plan.investigation_focus ?? plan.guidance ?? plan.diagnosis,
               1500,
             )
@@ -6121,14 +5397,14 @@ export async function tickTianwenSupervisor(
               mode: 'targeted_investigate',
               fault_class: plan.fault_class,
               root_cause_code: plan.root_cause_code,
-              diagnosis: sanitizeText(plan.diagnosis, 1500),
+              diagnosis: sanitizeSystemicText(plan.diagnosis, 1500),
               guidance: focusText,
               investigation_focus: focusText,
-              strategy_rationale: sanitizeText(
+              strategy_rationale: sanitizeSystemicText(
                 plan.strategy_rationale ?? settleBudget.selection_rationale,
                 500,
               ),
-              rollback_method: sanitizeText(plan.rollback_method, 500),
+              rollback_method: sanitizeSystemicText(plan.rollback_method, 500),
               recorded_at: settleTime,
             }
             assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
@@ -6184,7 +5460,10 @@ export async function tickTianwenSupervisor(
             const nextRetryAt = new Date(
               (Date.parse(settleTime) || Date.now()) + cooldownMs,
             ).toISOString()
-            const cooldownReason = sanitizeText(plan.strategy_rationale ?? plan.diagnosis, 500)
+            const cooldownReason = sanitizeSystemicText(
+              plan.strategy_rationale ?? plan.diagnosis,
+              500,
+            )
             const cooldownErr =
               `${ADAPTIVE_COOLDOWN_ERROR_PREFIX}${nextRetryAt}:${cooldownReason}`.slice(0, 1000)
             assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
@@ -6305,7 +5584,7 @@ export async function tickTianwenSupervisor(
             const waitDeadlineAt = new Date(
               (Date.parse(settleTime) || Date.now()) + waitMs,
             ).toISOString()
-            const depReason = sanitizeText(depWait.reason ?? plan.diagnosis, 500)
+            const depReason = sanitizeSystemicText(depWait.reason ?? plan.diagnosis, 500)
             const depErr = `${DEPENDENCY_WAIT_ERROR_PREFIX}${targetTask.id}:${depReason}`.slice(
               0,
               1000,
@@ -6447,7 +5726,7 @@ export async function tickTianwenSupervisor(
               targetStatus,
               targetStatus === 'CANCELLED' ? 'CancelTicket' : 'SupervisorFailTicket',
             )
-            const terminalError = sanitizeText(
+            const terminalError = sanitizeSystemicText(
               `${targetStatus === 'CANCELLED' ? 'SUPERVISOR_ISOLATED' : 'SUPERVISOR_TERMINATED'}: ${plan.diagnosis}`,
               1500,
             )
@@ -6497,7 +5776,7 @@ export async function tickTianwenSupervisor(
           strategyFingerprint,
           faultClass: plan.fault_class,
           action: switchOutcome.action,
-          selectionRationale: sanitizeText(
+          selectionRationale: sanitizeSystemicText(
             plan.strategy_rationale ?? settleBudget.selection_rationale,
             600,
           ),
@@ -6506,7 +5785,7 @@ export async function tickTianwenSupervisor(
             effective: h.effective,
             progressReason: h.progress_reason ?? null,
           })),
-          expectedEffect: sanitizeText(plan.expected_effect, 600),
+          expectedEffect: sanitizeSystemicText(plan.expected_effect, 600),
           exitCondition: settleBudget.exit_condition,
           remainingRescues: settleBudget.remaining_rescues,
           remainingCostUsd: settleBudget.remaining_cost_usd,

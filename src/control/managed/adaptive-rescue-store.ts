@@ -31,8 +31,8 @@ import {
   type AdaptiveRescueAction,
   type AdaptiveRescueHistoryEntry,
   type AdaptiveRescuePolicyConfig,
-  DEFAULT_ADAPTIVE_RESCUE_POLICY,
   DEPENDENCY_WAIT_ERROR_PREFIX,
+  deriveOwnerHardBudgetCaps,
   type IndependentBudgetLedger,
   normalizeErrorSignature,
   type OwnerHardBudgetCaps,
@@ -40,22 +40,39 @@ import {
   REPLAN_CHILD_ERROR_PREFIX,
   REPLAN_DELIVERED_ERROR_PREFIX,
   REPLAN_FAILED_ERROR_PREFIX,
+  type ReplanBudgetInheritance,
   type ReplanSpecInput,
+  readReplanBudgetInheritance,
   type VerifiedRecoveryExperienceStat,
   validateControlledReplanSpec,
 } from './adaptive-rescue-policy.js'
 import { readTaskBudgetUsage } from './budget-evidence.js'
+import { filterActiveDelegationPolicies } from './escalation-policy.js'
+import { normalizedErrorCode } from './liveness-policy.js'
 import { buildTicketPackageForNode, routePlanDigest, validateRoutePlan } from './route-protocol.js'
 import { findParallelActiveScopeConflictsInTx, workflowNodeForTicketInTx } from './ticket-scope.js'
-import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from './ticket-store.js'
+import {
+  assertManagedTicketStatusTransition,
+  objectRecord,
+  ticketEvent,
+  toIsoString,
+} from './ticket-store.js'
 import {
   assertManagedWorkflowStatusTransition,
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
+  readParentWorkflowCohortInTx,
   syncManagedWorkflowStatusInTx,
   syncWorkflowOnTaskResumeInTx,
   workflowEvent,
 } from './workflow-store.js'
+
+export type { ReplanBudgetInheritance }
+export {
+  deriveOwnerHardBudgetCaps,
+  filterActiveDelegationPolicies as filterActiveSupervisorPolicies,
+  readReplanBudgetInheritance,
+}
 
 const VALID_ADAPTIVE_ACTIONS = new Set<AdaptiveRescueAction>([
   'reobserve_checks',
@@ -74,137 +91,8 @@ const VALID_ADAPTIVE_ACTIONS = new Set<AdaptiveRescueAction>([
   'escalate_human',
 ])
 
-export interface ReplanBudgetInheritance {
-  readonly root_task_id: string
-  readonly root_workflow_id: string | null
-  readonly inherited_cost_usd: number
-  readonly inherited_tokens: number
-  readonly inherited_rescues: number
-  readonly strategy_fingerprint: string
-}
-
-function toIsoOrNull(val: unknown): string | null {
-  if (val === null || val === undefined) return null
-  if (val instanceof Date) return val.toISOString()
-  if (typeof val === 'string' && val.trim() !== '') return val
-  return null
-}
-
 function numOrNull(val: unknown): number | null {
   return typeof val === 'number' && Number.isFinite(val) ? val : null
-}
-
-function normalizedErrCode(lastError: string | null): string {
-  if (lastError === null || lastError.trim() === '') return 'UNKNOWN'
-  const head = lastError.split(/[:\n\s]/, 1)[0]?.trim() ?? 'UNKNOWN'
-  return head.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'UNKNOWN'
-}
-
-export function readReplanBudgetInheritance(handoff: unknown): ReplanBudgetInheritance | null {
-  const root = objectRecord(handoff)
-  const raw = objectRecord(root?.replan_budget_inheritance)
-  if (raw === null || typeof raw.root_task_id !== 'string') return null
-  return {
-    root_task_id: raw.root_task_id,
-    root_workflow_id: typeof raw.root_workflow_id === 'string' ? raw.root_workflow_id : null,
-    inherited_cost_usd: Math.max(0, numOrNull(raw.inherited_cost_usd) ?? 0),
-    inherited_tokens: Math.max(0, numOrNull(raw.inherited_tokens) ?? 0),
-    inherited_rescues: Math.max(0, numOrNull(raw.inherited_rescues) ?? 0),
-    strategy_fingerprint:
-      typeof raw.strategy_fingerprint === 'string' ? raw.strategy_fingerprint : '',
-  }
-}
-
-export function filterActiveSupervisorPolicies(
-  allPolicies: readonly DelegationPolicyVersion[],
-  nowIso: string,
-): readonly DelegationPolicyVersion[] {
-  const nowMs = Date.parse(nowIso) || Date.now()
-  return allPolicies.filter((policy) => {
-    if (
-      policy.approved_by_owner.trim() === '' ||
-      policy.revoked_at !== undefined ||
-      policy.superseded_by !== undefined
-    ) {
-      return false
-    }
-    const validFrom = Date.parse(policy.valid_from)
-    if (!Number.isFinite(validFrom) || validFrom > nowMs) return false
-    if (policy.valid_until === undefined) return true
-    const validUntil = Date.parse(policy.valid_until)
-    return Number.isFinite(validUntil) && nowMs < validUntil
-  })
-}
-
-export function deriveOwnerHardBudgetCaps(input: {
-  readonly allPolicies: readonly DelegationPolicyVersion[]
-  readonly now: string
-  readonly taskMaxAttempts: number
-  readonly config?: AdaptiveRescuePolicyConfig
-}): OwnerHardBudgetCaps {
-  const cfg = input.config ?? DEFAULT_ADAPTIVE_RESCUE_POLICY
-  const activePolicies = filterActiveSupervisorPolicies(input.allPolicies, input.now)
-  const matchingRules = activePolicies
-    .flatMap((p) => p.rules)
-    .filter(
-      (r) =>
-        r.mode === 'delegated' &&
-        (r.actions.includes('supervisor_recovery') || r.actions.includes('*')),
-    )
-
-  if (matchingRules.length === 0) {
-    return {
-      maxCostUsd: null,
-      maxTokens: null,
-      maxAttempts: input.taskMaxAttempts,
-      maxDurationMs: cfg.defaultMaxDurationMs,
-      maxConcurrentRescuesPerRepo: cfg.defaultMaxConcurrentRescuesPerRepo,
-      absoluteMaxRescuesPerTask: cfg.absoluteMaxRescuesPerTask,
-      maxTotalRecoveryActions: cfg.defaultMaxTotalRecoveryActions,
-      policyAvailable: false,
-      policyRevokedOrMissingReason: input.allPolicies.some((p) => p.revoked_at !== undefined)
-        ? '监督委托策略已被所有者撤销，停止自动续跑并交由人工处理'
-        : '缺少有效 supervisor_recovery 委托策略，停止自动续跑并交由人工处理',
-    }
-  }
-
-  const supRules = matchingRules.filter((r) => r.actions.includes('supervisor_recovery'))
-  const sourceRules = supRules.length > 0 ? supRules : matchingRules
-
-  let minCost: number | null = null
-  let minTokens: number | null = null
-  let maxRuleAttempts: number | null = null
-  for (const r of sourceRules) {
-    if (r.budget_limits.max_cost_usd !== undefined) {
-      minCost =
-        minCost === null
-          ? r.budget_limits.max_cost_usd
-          : Math.min(minCost, r.budget_limits.max_cost_usd)
-    }
-    if (r.budget_limits.max_tokens !== undefined) {
-      minTokens =
-        minTokens === null
-          ? r.budget_limits.max_tokens
-          : Math.min(minTokens, r.budget_limits.max_tokens)
-    }
-    if (r.budget_limits.max_attempts !== undefined) {
-      maxRuleAttempts =
-        maxRuleAttempts === null
-          ? r.budget_limits.max_attempts
-          : Math.max(maxRuleAttempts, r.budget_limits.max_attempts)
-    }
-  }
-
-  return {
-    maxCostUsd: minCost,
-    maxTokens: minTokens,
-    maxAttempts: maxRuleAttempts ?? input.taskMaxAttempts,
-    maxDurationMs: cfg.defaultMaxDurationMs,
-    maxConcurrentRescuesPerRepo: cfg.defaultMaxConcurrentRescuesPerRepo,
-    absoluteMaxRescuesPerTask: cfg.absoluteMaxRescuesPerTask,
-    maxTotalRecoveryActions: cfg.defaultMaxTotalRecoveryActions,
-    policyAvailable: true,
-  }
 }
 
 /**
@@ -309,7 +197,7 @@ export async function computeRichProgressSnapshotInTx(
 
   const acceptanceProgressCount =
     verifiedGates.length + (failedVerify.length === 0 && passedVerify.length > 0 ? 1 : 0)
-  const errorCode = normalizedErrCode(task.last_error)
+  const errorCode = normalizedErrorCode(task.last_error)
   const errorSignature = normalizeErrorSignature(task.last_error)
 
   const progressFingerprint = sha256CanonicalJson({
@@ -384,7 +272,10 @@ export async function readIndependentBudgetLedgerInTx(
   ).rows[0]
 
   const inheritance = readReplanBudgetInheritance(task.handoff)
-  const createdMs = Date.parse(toIsoOrNull(task.created_at) ?? now) || Date.now()
+  const rawCreatedAt = toIsoString(task.created_at)
+  const createdMs =
+    Date.parse(rawCreatedAt !== null && rawCreatedAt.trim() !== '' ? rawCreatedAt : now) ||
+    Date.now()
   const nowMs = Date.parse(now) || Date.now()
 
   const ledger: IndependentBudgetLedger = {
@@ -743,25 +634,7 @@ export async function spawnControlledReplanWorkflowInTx(
       input.now,
     ],
   )
-  const parentBoundRow = (
-    await c.query<{ cohort: unknown }>(
-      `SELECT payload->'intakeAutonomyCohort' AS cohort
-       FROM managed_workflow_event
-       WHERE workflow_id=$1 AND type='ManagedWorkflowBound'
-       ORDER BY seq ASC LIMIT 1`,
-      [parentWf.id],
-    )
-  ).rows[0]
-  const taskHandoff =
-    typeof input.task.handoff === 'object' &&
-    input.task.handoff !== null &&
-    !Array.isArray(input.task.handoff)
-      ? (input.task.handoff as Record<string, unknown>)
-      : null
-  const inheritedCohort =
-    parentBoundRow?.cohort !== null && parentBoundRow?.cohort !== undefined
-      ? parentBoundRow.cohort
-      : (taskHandoff?.intake_autonomy_cohort ?? null)
+  const inheritedCohort = await readParentWorkflowCohortInTx(c, parentWf.id, input.task.handoff)
 
   await workflowEvent(c, childWorkflowId, 'ManagedWorkflowBound', {
     repoId: input.task.repo_id,
