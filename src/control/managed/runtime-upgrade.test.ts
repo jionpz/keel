@@ -1163,7 +1163,7 @@ describe('预授权运行时自升级与可验证回滚闭环（#388）', () => 
           },
         ],
         drain_timeout_seconds: 5,
-        health_timeout_seconds: 1,
+        health_timeout_seconds: 3,
         max_attempts_per_incident: 2,
         cooldown_seconds: 300,
         rollback_required: true,

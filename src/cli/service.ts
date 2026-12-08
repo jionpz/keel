@@ -309,7 +309,7 @@ export async function serveMain(
   const now = deps.now ?? (() => new Date().toISOString())
   const locks: ResidentLock[] = []
   let managedBy: 'systemd' | 'cli' =
-    process.env.KEEL_SERVICE_MANAGER === 'systemd' || process.env.INVOCATION_ID ? 'systemd' : 'cli'
+    process.env.KEEL_SERVICE_MANAGER === 'systemd' ? 'systemd' : 'cli'
   let drainUpgradeIdPromise: Promise<string | null> | null = null
   let runCompletedNormally = false
   try {
@@ -371,10 +371,7 @@ export async function serveMain(
     const serviceLock = await acquireLockOrThrow('keel-service', acquire)
     locks.push(serviceLock)
     if (withIngress) locks.push(await acquireLockOrThrow('poller', acquire))
-    managedBy =
-      process.env.KEEL_SERVICE_MANAGER === 'systemd' || process.env.INVOCATION_ID
-        ? 'systemd'
-        : 'cli'
+    managedBy = process.env.KEEL_SERVICE_MANAGER === 'systemd' ? 'systemd' : 'cli'
     const launchProfile: ServiceLaunchProfile = {
       cwd: process.cwd(),
       args: [...argv],

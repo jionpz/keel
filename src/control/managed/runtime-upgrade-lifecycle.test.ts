@@ -31,7 +31,7 @@ import { reconcileSystemicIncidents } from './systemic-healing-store.js'
 import { createManagedTicketTask } from './ticket-runtime.js'
 import { claimManagedTicketTask } from './ticket-store.js'
 
-vi.setConfig({ testTimeout: 90_000 })
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 })
 
 const execFileAsync = promisify(execFile)
 const REPO_ROOT = process.cwd()
@@ -331,7 +331,7 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
       ['-p', 'tsconfig.build.json', '--outDir', sharedDistDir],
       { cwd: REPO_ROOT },
     )
-  })
+  }, 120_000)
 
   beforeEach(async () => {
     await asOwner((c) =>

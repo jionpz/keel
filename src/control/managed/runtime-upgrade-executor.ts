@@ -307,7 +307,7 @@ function resolveServiceManagerMode(
   if (process.env.KEEL_SERVICE_MANAGER === 'systemd') return 'systemd'
   if (process.env.KEEL_SERVICE_MANAGER === 'cli') return 'cli'
   if (launchProfile !== null) return launchProfile.managed_by
-  return process.env.INVOCATION_ID ? 'systemd' : 'cli'
+  return 'cli'
 }
 
 async function runSystemctl(
@@ -398,8 +398,8 @@ async function defaultProbeHealth(input: {
     }>(
       `SELECT status, instance_id, pid, started_at, checkpoint,
          last_seen_at BETWEEN statement_timestamp() - interval '30 seconds'
-           AND statement_timestamp() AS recent_heartbeat,
-         (started_at IS NULL OR started_at <= statement_timestamp()) AS valid_started_at,
+           AND statement_timestamp() + interval '5 seconds' AS recent_heartbeat,
+         (started_at IS NULL OR started_at <= statement_timestamp() + interval '5 seconds') AS valid_started_at,
          ${SERVICE_LOCK_HOLDER_PIDS_SQL} AS lock_holder_pids
        FROM worker_health WHERE name='service' LIMIT 1`,
       SERVICE_LOCK_KEY,
