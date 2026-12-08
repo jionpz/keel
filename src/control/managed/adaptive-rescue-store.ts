@@ -1055,12 +1055,9 @@ export async function reconcileReplanAndAdaptiveWaits(
         }
 
         const nextGen = Number(locked.control_generation) + 1
-        await blockPendingActionsInTx(
-          c,
-          locked.id,
-          `重规划子工作流 ${childWfId} 已终态收敛`,
-          now,
-        ).catch(() => undefined)
+        await blockPendingActionsInTx(c, locked.id, `重规划子工作流 ${childWfId} 已终态收敛`, now, {
+          taskAlreadyLocked: true,
+        })
 
         if (childWf.status === 'DONE') {
           assertManagedTicketStatusTransition('PAUSED', 'CANCELLED', 'CancelTicket')

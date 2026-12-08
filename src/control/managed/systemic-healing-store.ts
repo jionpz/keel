@@ -549,7 +549,8 @@ async function stampSystemicWaitInTx(
         ? `等待外部依赖恢复（${input.incident.root_cause_code}）`
         : `挂载系统级修复单 #${input.incident.issue_number}（${input.incident.root_cause_code}）`,
       input.now,
-    ).catch(() => undefined)
+      { taskAlreadyLocked: true },
+    )
 
     if (locked.status !== 'PAUSED') {
       assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
@@ -2342,12 +2343,13 @@ export async function reconcileSystemicIncidents(input: {
     }
   }
 
-  // A2: 对处于 OPEN / FIX_MERGED_PENDING_DEPLOY / EXTERNAL_WAIT 的系统事件按修复证据对账
-  const incidents = await asRole('keel_control', async (c) => {
+  // A2: 对处于 OPEN / FIX_MERGED_PENDING_DEPLOY / EXTERNAL_WAIT 的系统事件先抢占短期租约再按修复证据对账，防止并发双写/重复升级副作用
+  const candidates = await asRole('keel_control', async (c) => {
     const res = await c.query<Record<string, unknown>>(
       `SELECT * FROM managed_systemic_incident
        WHERE status IN ('OPEN', 'FIX_MERGED_PENDING_DEPLOY', 'EXTERNAL_WAIT')
          AND (next_probe_at IS NULL OR next_probe_at <= $1::timestamptz)
+         AND (lease_token IS NULL OR lease_until IS NULL OR lease_until <= $1::timestamptz)
          AND (
            $2::uuid IS NULL
            OR origin_repo_id = $2
@@ -2369,91 +2371,219 @@ export async function reconcileSystemicIncidents(input: {
     return res.rows.map(mapIncidentRow)
   })
 
-  for (const incident of incidents) {
-    const evalRes = await collectAndEvaluateIncident({
-      incident,
-      ...(input.issueGateway === undefined ? {} : { issueGateway: input.issueGateway }),
-      ...(input.pullRequestStates === undefined
-        ? {}
-        : { pullRequestStates: input.pullRequestStates }),
-      ...(input.requiredChecks === undefined ? {} : { requiredChecks: input.requiredChecks }),
-      ...(input.componentVersions === undefined
-        ? {}
-        : { componentVersions: input.componentVersions }),
-      ...(input.runtimeVersion === undefined ? {} : { runtimeVersion: input.runtimeVersion }),
-      ...(input.systemicFaultProbe === undefined
-        ? {}
-        : { systemicFaultProbe: input.systemicFaultProbe }),
-      ...(input.upgradeChannel === undefined ? {} : { upgradeChannel: input.upgradeChannel }),
-      now: input.now,
+  for (const candidateRow of candidates) {
+    const a2LeaseToken = randomUUID()
+    const a2LeaseUntilIso = new Date(nowMs + 120_000).toISOString()
+    const incident = await asRole('keel_control', async (c) => {
+      const claimed = (
+        await c.query<Record<string, unknown>>(
+          `UPDATE managed_systemic_incident
+           SET lease_token=$2, lease_until=$3::timestamptz, updated_at=$4::timestamptz
+           WHERE id=$1
+             AND status IN ('OPEN', 'FIX_MERGED_PENDING_DEPLOY', 'EXTERNAL_WAIT')
+             AND (lease_token IS NULL OR lease_until IS NULL OR lease_until <= $4::timestamptz)
+           RETURNING *`,
+          [candidateRow.id, a2LeaseToken, a2LeaseUntilIso, input.now],
+        )
+      ).rows[0]
+      return claimed === undefined ? null : mapIncidentRow(claimed)
     })
+    if (incident === null) continue
 
-    if (evalRes.transientError !== undefined) {
-      continue
-    }
-
-    const { decision, fixWorkflowId, components } = evalRes
-    if (decision.verdict === 'verified_ready') {
-      const resumedTaskId = await resumeWaitingTasksForVerifiedIncident(
+    try {
+      const evalRes = await collectAndEvaluateIncident({
         incident,
-        decision,
-        fixWorkflowId,
-        components,
-        input.now,
-      )
-      return {
-        kind: 'systemic_reconciled',
-        incidentId: incident.id,
-        issueNumber: incident.issue_number,
-        ...(resumedTaskId === null ? {} : { taskId: resumedTaskId }),
-        action: 'reconcile_systemic_issue',
-        status: 'READY',
-        detail: decision.reason,
-      }
-    }
+        ...(input.issueGateway === undefined ? {} : { issueGateway: input.issueGateway }),
+        ...(input.pullRequestStates === undefined
+          ? {}
+          : { pullRequestStates: input.pullRequestStates }),
+        ...(input.requiredChecks === undefined ? {} : { requiredChecks: input.requiredChecks }),
+        ...(input.componentVersions === undefined
+          ? {}
+          : { componentVersions: input.componentVersions }),
+        ...(input.runtimeVersion === undefined ? {} : { runtimeVersion: input.runtimeVersion }),
+        ...(input.systemicFaultProbe === undefined
+          ? {}
+          : { systemicFaultProbe: input.systemicFaultProbe }),
+        ...(input.upgradeChannel === undefined ? {} : { upgradeChannel: input.upgradeChannel }),
+        now: input.now,
+      })
 
-    if (decision.verdict === 'pending_open') {
-      if (
-        shouldIsolateSystemicIncident({
-          recoveryFailures: incident.recovery_failures,
-          maxRecoveryFailures: incident.max_recovery_failures,
-          nowMs,
-          waitDeadlineAt: incident.wait_deadline_at,
-        })
-      ) {
-        const isolated = await isolateIncidentAndWaitingTasks(
+      if (evalRes.transientError !== undefined) {
+        continue
+      }
+
+      const { decision, fixWorkflowId, components } = evalRes
+      if (decision.verdict === 'verified_ready') {
+        const resumedTaskId = await resumeWaitingTasksForVerifiedIncident(
           incident,
-          `等待系统修复单 #${incident.issue_number} 超出最长等待截止期，已隔离退出`,
+          decision,
+          fixWorkflowId,
+          components,
           input.now,
         )
         return {
-          kind: 'systemic_isolated',
+          kind: 'systemic_reconciled',
           incidentId: incident.id,
           issueNumber: incident.issue_number,
-          ...(isolated.isolatedTaskId === null ? {} : { taskId: isolated.isolatedTaskId }),
-          action: 'isolate_systemic_timeout',
-          status: 'ISOLATED',
-          detail: `等待系统修复单 #${incident.issue_number} 超时，已安全隔离`,
+          ...(resumedTaskId === null ? {} : { taskId: resumedTaskId }),
+          action: 'reconcile_systemic_issue',
+          status: 'READY',
+          detail: decision.reason,
         }
       }
-      if (fixWorkflowId !== null && fixWorkflowId !== incident.fix_workflow_id) {
-        await asRole('keel_control', (c) =>
-          c.query(
-            'UPDATE managed_systemic_incident SET fix_workflow_id=$2, updated_at=$3 WHERE id=$1',
-            [incident.id, fixWorkflowId, input.now],
-          ),
-        )
-      }
-      continue
-    }
 
-    if (decision.verdict === 'pending_deploy') {
-      const upgradeFailedOrRolledBack =
-        evalRes.upgradeOutcome?.status === 'rolled_back' ||
-        evalRes.upgradeOutcome?.status === 'rejected'
-      const nextFailures = upgradeFailedOrRolledBack
-        ? incident.recovery_failures + 1
-        : incident.recovery_failures
+      if (decision.verdict === 'pending_open') {
+        if (
+          shouldIsolateSystemicIncident({
+            recoveryFailures: incident.recovery_failures,
+            maxRecoveryFailures: incident.max_recovery_failures,
+            nowMs,
+            waitDeadlineAt: incident.wait_deadline_at,
+          })
+        ) {
+          const isolated = await isolateIncidentAndWaitingTasks(
+            incident,
+            `等待系统修复单 #${incident.issue_number} 超出最长等待截止期，已隔离退出`,
+            input.now,
+          )
+          return {
+            kind: 'systemic_isolated',
+            incidentId: incident.id,
+            issueNumber: incident.issue_number,
+            ...(isolated.isolatedTaskId === null ? {} : { taskId: isolated.isolatedTaskId }),
+            action: 'isolate_systemic_timeout',
+            status: 'ISOLATED',
+            detail: `等待系统修复单 #${incident.issue_number} 超时，已安全隔离`,
+          }
+        }
+        if (fixWorkflowId !== null && fixWorkflowId !== incident.fix_workflow_id) {
+          await asRole('keel_control', (c) =>
+            c.query(
+              'UPDATE managed_systemic_incident SET fix_workflow_id=$2, updated_at=$3 WHERE id=$1',
+              [incident.id, fixWorkflowId, input.now],
+            ),
+          )
+        }
+        continue
+      }
+
+      if (decision.verdict === 'pending_deploy') {
+        const upgradeFailedOrRolledBack =
+          evalRes.upgradeOutcome?.status === 'rolled_back' ||
+          evalRes.upgradeOutcome?.status === 'rejected'
+        const nextFailures = upgradeFailedOrRolledBack
+          ? incident.recovery_failures + 1
+          : incident.recovery_failures
+
+        if (
+          shouldIsolateSystemicIncident({
+            recoveryFailures: nextFailures,
+            maxRecoveryFailures: incident.max_recovery_failures,
+            nowMs,
+            waitDeadlineAt: incident.wait_deadline_at,
+          })
+        ) {
+          const isolated = await isolateIncidentAndWaitingTasks(
+            { ...incident, recovery_failures: nextFailures },
+            upgradeFailedOrRolledBack
+              ? `预授权升级失败或回滚达到上限 (${nextFailures}/${incident.max_recovery_failures})：${evalRes.upgradeOutcome?.detail ?? decision.reason}`
+              : `修复 PR 已合并但等待部署兼容版本超时（${decision.reason}），已隔离退出`,
+            input.now,
+          )
+          return {
+            kind: 'systemic_isolated',
+            incidentId: incident.id,
+            issueNumber: incident.issue_number,
+            ...(isolated.isolatedTaskId === null ? {} : { taskId: isolated.isolatedTaskId }),
+            action: upgradeFailedOrRolledBack
+              ? 'isolate_systemic_upgrade_failed'
+              : 'isolate_systemic_deploy_timeout',
+            status: 'ISOLATED',
+            detail: decision.reason,
+          }
+        }
+
+        const nextProbeAt = computeNextSystemicBackoffIso(
+          Math.max(1, nextFailures),
+          nowMs,
+          input.healingConfig?.probeBackoffBaseMs,
+          input.healingConfig?.probeBackoffMaxMs,
+        )
+        const pendingDeployGuidance = {
+          owner:
+            input.upgradeChannel === undefined ? 'repository_owner' : 'runtime_upgrade_executor',
+          next_step:
+            input.upgradeChannel === undefined
+              ? `请在维护窗口由所有者发布/升级 ${incident.attribution} 至包含修复 ${decision.mergeSha?.slice(0, 8) ?? 'fix'} 的可信制品（或配置 KEEL_UPGRADE_POLICY_FILE 开启预授权升级）`
+              : `当前升级通道状态=${evalRes.upgradeOutcome?.status ?? 'deferred'}，等待可信制品就绪或冷却后重验`,
+          wait_deadline_at: incident.wait_deadline_at,
+          required_merge_sha: decision.mergeSha,
+          target_remote_url: incident.target_remote_url,
+          upgrade_status: evalRes.upgradeOutcome?.status ?? 'unconfigured',
+        }
+        await asRole('keel_control', async (c) => {
+          await c.query(
+            `UPDATE managed_systemic_incident
+             SET status='FIX_MERGED_PENDING_DEPLOY',
+                 recovery_failures=$2,
+                 fix_workflow_id=COALESCE($3, fix_workflow_id),
+                 next_probe_at=$4::timestamptz,
+                 last_error=$5,
+                 updated_at=$6::timestamptz
+             WHERE id=$1`,
+            [incident.id, nextFailures, fixWorkflowId, nextProbeAt, decision.reason, input.now],
+          )
+          await emitEventOnIncidentTasksInTx(
+            c,
+            incident.affected_task_ids,
+            'ManagedSupervisorSystemicDeploymentPending',
+            {
+              incidentId: incident.id,
+              issueNumber: incident.issue_number,
+              fixPrNumber: decision.fixPrNumber,
+              mergeSha: decision.mergeSha,
+              loadedVersion: decision.loadedVersion,
+              requiredVersion: incident.required_fix_spec.requiredVersion,
+              nextProbeAt,
+              reason: decision.reason,
+              pending_deploy_guidance: pendingDeployGuidance,
+            },
+          )
+        })
+        return {
+          kind: 'systemic_deployment_pending',
+          incidentId: incident.id,
+          issueNumber: incident.issue_number,
+          action: 'wait_systemic_deployment',
+          status: 'FIX_MERGED_PENDING_DEPLOY',
+          detail: `${decision.reason} | ${pendingDeployGuidance.next_step}`,
+        }
+      }
+
+      // blocked_closed_unfixed / blocked_ci_unverified / blocked_unknown_version / blocked_probe_failed
+      const nextFailures = incident.recovery_failures + 1
+      await asRole('keel_control', async (c) => {
+        await c.query(
+          `UPDATE managed_systemic_incident
+           SET recovery_failures=$2, last_error=$3, updated_at=$4::timestamptz
+           WHERE id=$1`,
+          [incident.id, nextFailures, decision.reason, input.now],
+        )
+        await emitEventOnIncidentTasksInTx(
+          c,
+          incident.affected_task_ids,
+          'ManagedSupervisorSystemicRecoveryBlocked',
+          {
+            incidentId: incident.id,
+            issueNumber: incident.issue_number,
+            verdict: decision.verdict,
+            recoveryFailures: nextFailures,
+            maxRecoveryFailures: incident.max_recovery_failures,
+            reason: decision.reason,
+          },
+        )
+      })
 
       if (
         shouldIsolateSystemicIncident({
@@ -2465,9 +2595,7 @@ export async function reconcileSystemicIncidents(input: {
       ) {
         const isolated = await isolateIncidentAndWaitingTasks(
           { ...incident, recovery_failures: nextFailures },
-          upgradeFailedOrRolledBack
-            ? `预授权升级失败或回滚达到上限 (${nextFailures}/${incident.max_recovery_failures})：${evalRes.upgradeOutcome?.detail ?? decision.reason}`
-            : `修复 PR 已合并但等待部署兼容版本超时（${decision.reason}），已隔离退出`,
+          `${decision.verdict} 连续失败 ${nextFailures}/${incident.max_recovery_failures} 次：${decision.reason}`,
           input.now,
         )
         return {
@@ -2475,157 +2603,61 @@ export async function reconcileSystemicIncidents(input: {
           incidentId: incident.id,
           issueNumber: incident.issue_number,
           ...(isolated.isolatedTaskId === null ? {} : { taskId: isolated.isolatedTaskId }),
-          action: upgradeFailedOrRolledBack
-            ? 'isolate_systemic_upgrade_failed'
-            : 'isolate_systemic_deploy_timeout',
+          action: 'isolate_systemic_exhausted',
           status: 'ISOLATED',
-          detail: decision.reason,
+          detail: `系统修复验证多次未通过（${nextFailures} 次）或超限，已隔离退出：${decision.reason}`,
         }
       }
 
+      const baseBackoffMs =
+        incident.attribution === 'external_dependency'
+          ? (input.healingConfig?.externalDependencyRetryCooldownMs ??
+            DEFAULT_EXTERNAL_DEPENDENCY_COOLDOWN_MS)
+          : input.healingConfig?.probeBackoffBaseMs
       const nextProbeAt = computeNextSystemicBackoffIso(
-        Math.max(1, nextFailures),
+        nextFailures,
         nowMs,
-        input.healingConfig?.probeBackoffBaseMs,
+        baseBackoffMs,
         input.healingConfig?.probeBackoffMaxMs,
       )
-      const pendingDeployGuidance = {
-        owner: input.upgradeChannel === undefined ? 'repository_owner' : 'runtime_upgrade_executor',
-        next_step:
-          input.upgradeChannel === undefined
-            ? `请在维护窗口由所有者发布/升级 ${incident.attribution} 至包含修复 ${decision.mergeSha?.slice(0, 8) ?? 'fix'} 的可信制品（或配置 KEEL_UPGRADE_POLICY_FILE 开启预授权升级）`
-            : `当前升级通道状态=${evalRes.upgradeOutcome?.status ?? 'deferred'}，等待可信制品就绪或冷却后重验`,
-        wait_deadline_at: incident.wait_deadline_at,
-        required_merge_sha: decision.mergeSha,
-        target_remote_url: incident.target_remote_url,
-        upgrade_status: evalRes.upgradeOutcome?.status ?? 'unconfigured',
-      }
       await asRole('keel_control', async (c) => {
         await c.query(
           `UPDATE managed_systemic_incident
-           SET status='FIX_MERGED_PENDING_DEPLOY',
-               recovery_failures=$2,
-               fix_workflow_id=COALESCE($3, fix_workflow_id),
-               next_probe_at=$4::timestamptz,
-               last_error=$5,
-               updated_at=$6::timestamptz
+           SET next_probe_at=$2::timestamptz, updated_at=$3::timestamptz
            WHERE id=$1`,
-          [incident.id, nextFailures, fixWorkflowId, nextProbeAt, decision.reason, input.now],
+          [incident.id, nextProbeAt, input.now],
         )
         await emitEventOnIncidentTasksInTx(
           c,
           incident.affected_task_ids,
-          'ManagedSupervisorSystemicDeploymentPending',
+          'ManagedSupervisorSystemicRescheduled',
           {
             incidentId: incident.id,
-            issueNumber: incident.issue_number,
-            fixPrNumber: decision.fixPrNumber,
-            mergeSha: decision.mergeSha,
-            loadedVersion: decision.loadedVersion,
-            requiredVersion: incident.required_fix_spec.requiredVersion,
+            verdict: decision.verdict,
+            recoveryFailures: nextFailures,
             nextProbeAt,
             reason: decision.reason,
-            pending_deploy_guidance: pendingDeployGuidance,
           },
         )
       })
+
       return {
-        kind: 'systemic_deployment_pending',
+        kind: 'systemic_recovery_blocked',
         incidentId: incident.id,
         issueNumber: incident.issue_number,
-        action: 'wait_systemic_deployment',
-        status: 'FIX_MERGED_PENDING_DEPLOY',
-        detail: `${decision.reason} | ${pendingDeployGuidance.next_step}`,
+        action: 'reschedule_systemic_probe',
+        status: incident.status,
+        detail: `${decision.reason}（已按有界退避重排下轮验证：${nextProbeAt}）`,
       }
-    }
-
-    // blocked_closed_unfixed / blocked_ci_unverified / blocked_unknown_version / blocked_probe_failed
-    const nextFailures = incident.recovery_failures + 1
-    await asRole('keel_control', async (c) => {
-      await c.query(
-        `UPDATE managed_systemic_incident
-         SET recovery_failures=$2, last_error=$3, updated_at=$4::timestamptz
-         WHERE id=$1`,
-        [incident.id, nextFailures, decision.reason, input.now],
-      )
-      await emitEventOnIncidentTasksInTx(
-        c,
-        incident.affected_task_ids,
-        'ManagedSupervisorSystemicRecoveryBlocked',
-        {
-          incidentId: incident.id,
-          issueNumber: incident.issue_number,
-          verdict: decision.verdict,
-          recoveryFailures: nextFailures,
-          maxRecoveryFailures: incident.max_recovery_failures,
-          reason: decision.reason,
-        },
-      )
-    })
-
-    if (
-      shouldIsolateSystemicIncident({
-        recoveryFailures: nextFailures,
-        maxRecoveryFailures: incident.max_recovery_failures,
-        nowMs,
-        waitDeadlineAt: incident.wait_deadline_at,
-      })
-    ) {
-      const isolated = await isolateIncidentAndWaitingTasks(
-        { ...incident, recovery_failures: nextFailures },
-        `${decision.verdict} 连续失败 ${nextFailures}/${incident.max_recovery_failures} 次：${decision.reason}`,
-        input.now,
-      )
-      return {
-        kind: 'systemic_isolated',
-        incidentId: incident.id,
-        issueNumber: incident.issue_number,
-        ...(isolated.isolatedTaskId === null ? {} : { taskId: isolated.isolatedTaskId }),
-        action: 'isolate_systemic_exhausted',
-        status: 'ISOLATED',
-        detail: `系统修复验证多次未通过（${nextFailures} 次）或超限，已隔离退出：${decision.reason}`,
-      }
-    }
-
-    const baseBackoffMs =
-      incident.attribution === 'external_dependency'
-        ? (input.healingConfig?.externalDependencyRetryCooldownMs ??
-          DEFAULT_EXTERNAL_DEPENDENCY_COOLDOWN_MS)
-        : input.healingConfig?.probeBackoffBaseMs
-    const nextProbeAt = computeNextSystemicBackoffIso(
-      nextFailures,
-      nowMs,
-      baseBackoffMs,
-      input.healingConfig?.probeBackoffMaxMs,
-    )
-    await asRole('keel_control', async (c) => {
-      await c.query(
-        `UPDATE managed_systemic_incident
-         SET next_probe_at=$2::timestamptz, updated_at=$3::timestamptz
-         WHERE id=$1`,
-        [incident.id, nextProbeAt, input.now],
-      )
-      await emitEventOnIncidentTasksInTx(
-        c,
-        incident.affected_task_ids,
-        'ManagedSupervisorSystemicRescheduled',
-        {
-          incidentId: incident.id,
-          verdict: decision.verdict,
-          recoveryFailures: nextFailures,
-          nextProbeAt,
-          reason: decision.reason,
-        },
-      )
-    })
-
-    return {
-      kind: 'systemic_recovery_blocked',
-      incidentId: incident.id,
-      issueNumber: incident.issue_number,
-      action: 'reschedule_systemic_probe',
-      status: incident.status,
-      detail: `${decision.reason}（已按有界退避重排下轮验证：${nextProbeAt}）`,
+    } finally {
+      await asRole('keel_control', (c) =>
+        c.query(
+          `UPDATE managed_systemic_incident
+           SET lease_token=NULL, lease_until=NULL
+           WHERE id=$1 AND lease_token=$2`,
+          [incident.id, a2LeaseToken],
+        ),
+      ).catch(() => undefined)
     }
   }
 

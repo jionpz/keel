@@ -50,7 +50,7 @@ import {
 } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
-  listManagedTicketStages,
+  listManagedTicketStagesInTx,
   objectRecord,
   ticketEvent,
 } from './ticket-store.js'
@@ -117,7 +117,7 @@ async function loadTicketPackage(
 }
 
 function lastBlockedResult(
-  stages: Awaited<ReturnType<typeof listManagedTicketStages>>,
+  stages: Awaited<ReturnType<typeof listManagedTicketStagesInTx>>,
 ): ManagedTicketStageResult | null {
   const record = [...stages].reverse().find((stage) => stage.status === 'MUST_STOP')
   return record?.result === null || record?.result === undefined
@@ -147,7 +147,7 @@ async function buildTianwenContext(
   ticketPackage: JstackTicketPackage,
   request: DecisionRequest,
 ): Promise<{ readonly context: Context; readonly memory: ProjectDecisionRetrieval }> {
-  const stages = await listManagedTicketStages(task.id)
+  const stages = await listManagedTicketStagesInTx(c, task.id)
   const policies = await listDelegationPoliciesInTx(c, task.repo_id)
   const observedFacts = await readTaskObservedFacts(c, task.id, task.repo_id)
   const memory = await retrieveActiveProjectDecisionsInTx(c, {
