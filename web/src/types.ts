@@ -655,6 +655,30 @@ export interface DoctorHarnessReadiness {
   readonly limits: readonly string[]
 }
 
+export interface ReadinessFindingView {
+  readonly repo_id: string | null
+  readonly remote_url: string | null
+  readonly host: string | null
+  readonly code: string
+  readonly severity: 'blocker' | 'degraded' | 'optional_unavailable' | 'ready'
+  readonly fact: string
+  readonly impact: string
+  readonly remediation: string
+  readonly requires_owner_confirmation?: boolean
+  readonly probed_at: string
+}
+
+export interface RepoReadinessView {
+  readonly repo_id: string
+  readonly remote_url: string
+  readonly host: string | null
+  readonly ingress_engine: string
+  readonly autonomy_preset: string
+  readonly status: 'ready' | 'degraded' | 'blocker'
+  readonly findings: readonly ReadinessFindingView[]
+  readonly probed_at: string
+}
+
 export interface DoctorReportResponse {
   readonly format: 'keel-doctor/v1'
   readonly observed_at: string
@@ -663,6 +687,32 @@ export interface DoctorReportResponse {
   readonly ok: boolean
   readonly blockers: readonly string[]
   readonly warnings: readonly string[]
+  readonly github?: {
+    readonly host: string
+    readonly credential: 'available' | 'missing'
+    readonly hosts?: readonly {
+      readonly host: string
+      readonly credential: 'available' | 'missing'
+    }[]
+  }
+  readonly git_capability?: {
+    readonly ready: boolean
+    readonly version: { readonly raw: string } | null
+    readonly versionText: string | null
+    readonly preferredMethod: 'merge_tree_write_tree' | 'isolated_ort_worktree' | null
+    readonly detail: string
+    readonly probedAt: string
+  }
+  readonly autonomy_readiness?: {
+    readonly format: 'keel-readiness/v1'
+    readonly overall_status: 'ready' | 'degraded' | 'blocker'
+    readonly repos: readonly RepoReadinessView[]
+    readonly human_attention: {
+      readonly total_decisions: number
+      readonly total_human_action_ms: number
+      readonly total_human_wait_ms: number
+    }
+  }
   readonly managed_write: {
     readonly supported: boolean
     readonly backend: 'host' | null

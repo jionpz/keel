@@ -36,7 +36,9 @@ function deps(over: Partial<DoctorDeps> = {}): DoctorDeps {
     githubToken: async () => 'token-is-not-in-report',
     elevatedReviewRepos: async () => [],
     run: (bin, args) => {
-      if (args[0] === '--version') return { ok: true, output: `${bin} 1.2.3\n` }
+      if (args[0] === '--version') {
+        return { ok: true, output: bin === 'git' ? 'git version 2.34.1\n' : `${bin} 1.2.3\n` }
+      }
       if (bin === 'claude' && args[0] === 'auth') {
         return { ok: true, output: '{"loggedIn":true}' }
       }
@@ -237,7 +239,9 @@ describe('JT-07 doctor', () => {
         env: { KEEL_MODEL: MODEL },
         githubToken: async () => undefined,
         run: (bin, args) => {
-          if (args[0] === '--version') return { ok: true, output: `${bin} 1.2.3\n` }
+          if (args[0] === '--version') {
+            return { ok: true, output: bin === 'git' ? 'git version 2.34.1\n' : `${bin} 1.2.3\n` }
+          }
           if (bin === 'pi' && args[0] === 'auth') {
             return { ok: true, output: '{"status":"not_ready"}' }
           }
@@ -326,5 +330,46 @@ describe('JT-07 doctor', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('Git 2.34.1（isolated_ort_worktree）判定就绪，低版本或缺失 git 阻断', async () => {
+    const ok234 = await collectDoctorReport(
+      'omp',
+      deps({
+        platform: 'linux',
+        run: (bin, args) => {
+          if (bin === 'git' && args[0] === '--version') {
+            return { ok: true, output: 'git version 2.34.1\n' }
+          }
+          if (bin === 'omp' && args[0] === 'models') {
+            return { ok: true, output: JSON.stringify({ models: [{ selector: MODEL }] }) }
+          }
+          return { ok: true, output: `${bin} 1.0.0\n` }
+        },
+      }),
+    )
+    expect(ok234.ok).toBe(true)
+    expect(ok234.git_capability?.ready).toBe(true)
+    expect(ok234.git_capability?.preferredMethod).toBe('isolated_ort_worktree')
+    expect(ok234.blockers).toEqual([])
+
+    const oldGit = await collectDoctorReport(
+      'omp',
+      deps({
+        platform: 'linux',
+        run: (bin, args) => {
+          if (bin === 'git' && args[0] === '--version') {
+            return { ok: true, output: 'git version 2.25.1\n' }
+          }
+          if (bin === 'omp' && args[0] === 'models') {
+            return { ok: true, output: JSON.stringify({ models: [{ selector: MODEL }] }) }
+          }
+          return { ok: true, output: `${bin} 1.0.0\n` }
+        },
+      }),
+    )
+    expect(oldGit.ok).toBe(false)
+    expect(oldGit.git_capability?.ready).toBe(false)
+    expect(oldGit.blockers.join('\n')).toContain('2.34.1')
   })
 })

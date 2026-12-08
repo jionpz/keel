@@ -10,6 +10,11 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import {
+  type AutonomyReadinessReport,
+  collectAutonomyReadiness,
+  probeHostGitCapability,
+} from '../control/managed/readiness-preflight.js'
 import { CLAUDE_CAPABILITIES } from '../execution/adapters/claude-code.js'
 import { CODEX_CAPABILITIES } from '../execution/adapters/codex.js'
 import { OMP_CAPABILITIES } from '../execution/adapters/omp.js'
@@ -21,6 +26,7 @@ import {
   type RepoElevatedReviewProfileCheckInput,
 } from '../execution/model-routing.js'
 import { asRole } from '../fact/db.js'
+import type { GitMergeProofCapability } from '../fact/git-merge-proof.js'
 import { resolveGitHubToken } from '../fact/github-auth.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import type { CapabilityId, HarnessTier } from '../shared/ids.js'
@@ -108,6 +114,8 @@ export interface DoctorReport {
     readonly backend: 'host' | null
     readonly detail: string
   }
+  readonly git_capability?: GitMergeProofCapability
+  readonly autonomy_readiness?: AutonomyReadinessReport
   readonly harnesses: readonly HarnessReadiness[]
 }
 
@@ -124,6 +132,8 @@ export interface DoctorDeps {
   readonly piModels?: () => unknown
   readonly elevatedReviewRepos?: () => Promise<readonly RepoElevatedReviewProfileCheckInput[]>
   readonly githubRepos?: () => Promise<readonly { readonly remote_url: string }[]>
+  readonly gitCapability?: () => Promise<GitMergeProofCapability>
+  readonly readinessReport?: () => Promise<AutonomyReadinessReport>
 }
 
 interface HarnessSpec {
@@ -645,13 +655,58 @@ async function loadRegisteredGithubRepoRemotes(): Promise<
       const result = await client.query<{ remote_url: string }>(
         `SELECT remote_url
          FROM repo
-         WHERE provider = 'github' AND enabled = true
+         WHERE provider = 'github'
          ORDER BY created_at ASC, id ASC`,
       )
       return result.rows
     })
   } catch {
     return []
+  }
+}
+
+function syntheticGitCapabilityFromCommand(
+  gitOutcome: CommandOutcome,
+  probedAt: string,
+): GitMergeProofCapability {
+  const versionText = gitOutcome.ok ? gitOutcome.output.trim() || null : null
+  const matched = versionText === null ? null : /(\d+)\.(\d+)(?:\.(\d+))?/.exec(versionText)
+  const parsed =
+    matched === null
+      ? null
+      : {
+          raw: matched[0],
+          major: Number(matched[1]),
+          minor: Number(matched[2]),
+          patch: Number(matched[3] ?? '0'),
+        }
+  const mergeTreeWriteTreeSupported =
+    parsed !== null && (parsed.major > 2 || (parsed.major === 2 && parsed.minor >= 38))
+  const isolatedOrtSupported =
+    parsed !== null && (parsed.major > 2 || (parsed.major === 2 && parsed.minor >= 34))
+  const ready = gitOutcome.ok && (mergeTreeWriteTreeSupported || isolatedOrtSupported)
+  const preferredMethod = mergeTreeWriteTreeSupported
+    ? ('merge_tree_write_tree' as const)
+    : isolatedOrtSupported
+      ? ('isolated_ort_worktree' as const)
+      : null
+  return {
+    ready,
+    gitBin: 'git',
+    resolvedPath: gitOutcome.ok ? 'git' : null,
+    versionText,
+    version: parsed,
+    mergeTreeWriteTreeSupported,
+    isolatedOrtSupported,
+    preferredMethod,
+    minimumRequiredVersion: '2.34.1',
+    fingerprint: `${versionText ?? 'missing'}:${preferredMethod ?? 'none'}`,
+    probedAt,
+    detail: !gitOutcome.ok
+      ? '缺少可执行 git 二进制'
+      : ready
+        ? `Git 机械合并证明就绪（method=${preferredMethod}）`
+        : `当前 Git 版本过低（${versionText ?? '未知'}），至少需要 Git 2.34.1（支持 merge -s ort）`,
   }
 }
 
@@ -718,10 +773,21 @@ export async function collectDoctorReport(
   const primaryGithubHost = probedGithubHosts[0]?.host ?? 'github.com'
   const githubCredentialReady = missingGithubHosts.length === 0
   const platform = deps.platform ?? process.platform
-  const git = run('git', ['--version']).ok
-  const managedRead = git
-    ? { supported: true, detail: 'Git 对象快照受控读取可用' }
-    : { supported: false, detail: '缺少 git，无法进行受控快照读取' }
+  const gitVersionOut = run('git', ['--version'])
+  const git = gitVersionOut.ok
+  const gitCap =
+    deps.gitCapability !== undefined
+      ? await deps.gitCapability()
+      : deps.run !== undefined
+        ? syntheticGitCapabilityFromCommand(gitVersionOut, observedAt)
+        : await probeHostGitCapability({ env })
+  const managedRead =
+    git && gitCap.ready
+      ? { supported: true, detail: gitCap.detail }
+      : {
+          supported: false,
+          detail: git ? gitCap.detail : '缺少 git，无法进行受控快照读取与机械合并证明',
+        }
   const managedWrite = managedWriteReadiness(platform, git)
   const blockers: string[] = []
   const warnings: string[] = []
@@ -758,7 +824,7 @@ export async function collectDoctorReport(
     } else {
       for (const entry of missingGithubHosts) {
         blockers.push(
-          `GitHub host ${entry.host} 凭据不可用，该 host 下仓库的 ingress 与 PR 网关会阻断`,
+          `GitHub 凭据不可用（host: ${entry.host}），该 host 下仓库的 ingress 与 PR 网关会阻断`,
         )
       }
     }
@@ -768,6 +834,21 @@ export async function collectDoctorReport(
   if (selected.id === 'pi') warnings.push('Pi 兼容烟测不等同原生 Pi managed 写执行验收。')
   if (run('pg_dump', ['--version']).ok === false) blockers.push('缺少 pg_dump，无法执行一致性备份')
   if (!git) blockers.push('缺少 git，无法执行工作树与 PR 流程')
+  else if (!gitCap.ready) blockers.push(`git_capability：${gitCap.detail}`)
+
+  let autonomyReadiness: AutonomyReadinessReport | undefined
+  if (deps.readinessReport !== undefined) {
+    autonomyReadiness = await deps.readinessReport()
+  } else if (database.status === 'ready' && deps.database === undefined) {
+    autonomyReadiness = await collectAutonomyReadiness({
+      env,
+      now,
+      selectedHarness: selected.id,
+      reviewHarness: resolveReviewHarnessForEnv(selectedHarness, env),
+      gitCapability: gitCap,
+      resolveToken,
+    }).catch(() => undefined)
+  }
 
   const routing = loadModelRoutingSettings(env)
   if (!routing.ok) {
@@ -809,6 +890,8 @@ export async function collectDoctorReport(
     },
     managed_read: managedRead,
     managed_write: managedWrite,
+    git_capability: gitCap,
+    ...(autonomyReadiness === undefined ? {} : { autonomy_readiness: autonomyReadiness }),
     harnesses,
   }
 }
@@ -820,6 +903,23 @@ function printHuman(report: DoctorReport): void {
       `database=${report.database.status} managed_read=${report.managed_read.supported} ` +
       `managed_write=${report.managed_write.supported}(${report.managed_write.backend ?? 'none'})`,
   )
+  if (report.git_capability !== undefined) {
+    const g = report.git_capability
+    console.log(
+      `- git: ${g.ready ? 'READY' : 'BLOCKED'} version=${g.version?.raw ?? g.versionText ?? 'missing'} ` +
+        `method=${g.preferredMethod ?? 'none'} ort=${g.isolatedOrtSupported} write_tree=${g.mergeTreeWriteTreeSupported}`,
+    )
+  }
+  if (report.autonomy_readiness !== undefined) {
+    for (const repo of report.autonomy_readiness.repos) {
+      console.log(
+        `- repo ${repo.remote_url} (${repo.host ?? 'unknown'}): status=${repo.status} preset=${repo.autonomy_preset}`,
+      )
+      for (const f of repo.findings) {
+        console.log(`  [${f.severity}] ${f.code}: ${f.fact} | fix: ${f.remediation}`)
+      }
+    }
+  }
   for (const harness of report.harnesses) {
     console.log(
       `- ${harness.id}: ${harness.available ? (harness.version ?? 'available') : 'missing'} ` +

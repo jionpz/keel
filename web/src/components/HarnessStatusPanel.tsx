@@ -58,6 +58,28 @@ export function HarnessStatusPanel({ doctor, loading, onRefresh }: HarnessStatus
           {doctor.managed_write.backend === 'host' && (
             <span className="keel-meta-pill">本机直接运行</span>
           )}
+          {doctor.git_capability && (
+            <Tooltip title={doctor.git_capability.detail}>
+              <Tag
+                color={doctor.git_capability.ready ? 'success' : 'error'}
+                className="keel-compact-tag"
+                data-testid="git-capability-tag"
+              >
+                {doctor.git_capability.ready
+                  ? `Git ${doctor.git_capability.version?.raw ?? 'OK'} 就绪 (${doctor.git_capability.preferredMethod ?? 'ok'})`
+                  : 'Git 能力受阻'}
+              </Tag>
+            </Tooltip>
+          )}
+          {doctor.github?.hosts?.map((entry) => (
+            <Tag
+              key={entry.host}
+              color={entry.credential === 'available' ? 'success' : 'error'}
+              className="keel-compact-tag"
+            >
+              {entry.host}: {entry.credential === 'available' ? '凭据就绪' : '缺凭据'}
+            </Tag>
+          ))}
         </Space>
       }
       extra={
@@ -146,6 +168,64 @@ export function HarnessStatusPanel({ doctor, loading, onRefresh }: HarnessStatus
           )
         })}
       </Row>
+
+      {doctor.autonomy_readiness && doctor.autonomy_readiness.repos.length > 0 && (
+        <div
+          data-testid="repo-readiness-list"
+          style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--keel-border-1)' }}
+        >
+          <Space size={8} wrap style={{ marginBottom: 6 }}>
+            <strong style={{ fontSize: 12 }}>仓库自治配置就绪预检</strong>
+            <span className="keel-meta-pill">
+              人工决策 {doctor.autonomy_readiness.human_attention.total_decisions} · 处置{' '}
+              {Math.round(doctor.autonomy_readiness.human_attention.total_human_action_ms / 1000)}s
+              {' · '}等待{' '}
+              {Math.round(doctor.autonomy_readiness.human_attention.total_human_wait_ms / 1000)}s
+            </span>
+          </Space>
+          <Space orientation="vertical" size={6} style={{ width: '100%' }}>
+            {doctor.autonomy_readiness.repos.map((repo) => {
+              const color =
+                repo.status === 'blocker'
+                  ? 'error'
+                  : repo.status === 'degraded'
+                    ? 'warning'
+                    : 'success'
+              const label =
+                repo.status === 'blocker'
+                  ? '存在阻断'
+                  : repo.status === 'degraded'
+                    ? '可降级'
+                    : '就绪'
+              return (
+                <div
+                  key={repo.repo_id}
+                  data-testid={`repo-readiness-${repo.repo_id}`}
+                  style={{ fontSize: 11.5 }}
+                >
+                  <Space size={6} wrap>
+                    <Tag color={color} className="keel-compact-tag">
+                      {label}
+                    </Tag>
+                    <span className="mono">{repo.remote_url}</span>
+                    {repo.host && <span className="keel-meta-pill">{repo.host}</span>}
+                    <span className="keel-meta-pill">{repo.autonomy_preset}</span>
+                  </Space>
+                  {repo.findings.map((finding) => (
+                    <div
+                      key={`${repo.repo_id}-${finding.code}`}
+                      style={{ color: 'var(--keel-ink-2)', marginLeft: 8, marginTop: 2 }}
+                    >
+                      [{finding.severity}] {finding.fact} —— 影响：{finding.impact}；建议：
+                      {finding.remediation}
+                    </div>
+                  ))}
+                </div>
+              )
+            })}
+          </Space>
+        </div>
+      )}
     </Card>
   )
 }

@@ -38,6 +38,10 @@ import {
   resolveManagedPrDecision,
 } from '../control/managed/pr-decision-control.js'
 import {
+  type CollectAutonomyReadinessOptions,
+  collectAutonomyReadinessWithQuery,
+} from '../control/managed/readiness-preflight.js'
+import {
   applyManagedRecovery,
   diagnoseManagedRecovery,
 } from '../control/managed/recovery-diagnosis.js'
@@ -409,6 +413,8 @@ export interface ConsoleDeps {
   readonly webDir?: string
   /** Harness 与环境诊断探针；省略时带 15s 内存缓存调用 `collectDoctorReport`。 */
   readonly doctor?: (refresh?: boolean) => Promise<DoctorReport>
+  /** `/api/readiness` 可选只读依赖注入（与 CLI 共用同一控制面计算路径）。 */
+  readonly readinessOptions?: CollectAutonomyReadinessOptions
 }
 
 /** 以 keel_control 角色执行只读查询 —— 与 CLI 共用同一套连接与角色解析。 */
@@ -1208,6 +1214,28 @@ export function createConsoleHandler(
         sendJson(res, 200, report)
       } catch (e) {
         sendJson(res, 500, { ok: false, error: 'doctor_failed', detail: message(e) })
+      }
+      return
+    }
+
+    if (path === '/api/readiness') {
+      try {
+        const repoParam = url.searchParams.get('repo')?.trim() || undefined
+        if (repoParam !== undefined && !UUID_RE.test(repoParam)) {
+          sendJson(res, 400, { ok: false, error: 'repo 参数必须是合法 UUID' })
+          return
+        }
+        const report = await collectAutonomyReadinessWithQuery(deps.query, {
+          ...deps.readinessOptions,
+          ...(repoParam === undefined ? {} : { repoId: repoParam }),
+        })
+        sendJson(res, 200, report)
+      } catch (e) {
+        sendJson(res, 503, {
+          error: '数据库不可用',
+          detail: message(e),
+          connection: redactedConnectionString(),
+        })
       }
       return
     }
