@@ -8,6 +8,7 @@
 
 import { randomUUID } from 'node:crypto'
 import type { KeelError } from '../../contracts/errors.js'
+import { isDatabaseInfraError } from '../../fact/db.js'
 import { createStopToken, interruptibleSleep, type StopToken } from '../../ingress/poller.js'
 import { redactSecretsInText } from '../../shared/redact.js'
 import { readRuntimeIdentity } from '../../shared/runtime-version.js'
@@ -122,13 +123,9 @@ export function serviceReasonCode(error: unknown): string {
     typeof error === 'object' && error !== null && 'code' in error
       ? String((error as { code?: unknown }).code)
       : null
-  if (
-    code !== null &&
-    ['57P01', '57P02', '57P03', '08000', '08001', '08003', '08006', 'ECONNREFUSED'].includes(code)
-  )
-    return 'DB_UNAVAILABLE'
   if (code === 'ETIMEDOUT' || (error instanceof Error && error.name === 'TimeoutError'))
     return 'TIMEOUT'
+  if (isDatabaseInfraError(error)) return 'DB_UNAVAILABLE'
   return 'COMPONENT_ERROR'
 }
 
