@@ -17,6 +17,7 @@
 import { Client } from 'pg'
 import { redactError } from '../shared/redact.js'
 import { connectionString } from './db.js'
+import { assertKeelDatabaseIdentity } from './db-identity.js'
 
 export type ResidentRole = 'poller' | 'keel-service' | 'keel-upgrade'
 
@@ -81,6 +82,7 @@ export async function acquireResidentLock(
 
   try {
     await client.connect()
+    await assertKeelDatabaseIdentity(client, { mode: 'runtime' })
     const result = await client.query<{ locked: boolean }>(
       'SELECT pg_try_advisory_lock($1::int, $2::int) AS locked',
       values,

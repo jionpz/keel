@@ -12,6 +12,11 @@
 
 import { Pool, type PoolClient } from 'pg'
 import { redactDatabaseUrl, redactError } from '../shared/redact.js'
+import {
+  assertKeelDatabaseIdentity,
+  type KeelDatabaseIdentityReport,
+  resolveKeelDatabaseUrl,
+} from './db-identity.js'
 
 export type KeelRole = 'keel_control' | 'keel_execution' | 'keel_ingress'
 
@@ -87,9 +92,7 @@ export function isDatabaseInfraError(error: unknown, depth = 0): boolean {
 }
 
 export function connectionString(): string {
-  return (
-    process.env.KEEL_DATABASE_URL ?? process.env.DATABASE_URL ?? 'postgres://localhost/keel_dev'
-  )
+  return resolveKeelDatabaseUrl(process.env)
 }
 
 /**
@@ -97,10 +100,13 @@ export function connectionString(): string {
  * 确保用户名、密码与查询凭据不会暴露在响应或日志中。
  */
 export function redactedConnectionString(): string {
-  return redactDatabaseUrl(connectionString())
+  const raw = process.env.KEEL_DATABASE_URL?.trim() ?? ''
+  if (raw === '') return '(未配置 KEEL_DATABASE_URL)'
+  return redactDatabaseUrl(raw)
 }
 
 let pool: Pool | undefined
+let verifiedIdentityPromise: Promise<KeelDatabaseIdentityReport> | undefined
 
 export function getPool(): Pool {
   if (pool === undefined) {
@@ -118,15 +124,39 @@ export function getPool(): Pool {
       console.error('[keel-db] idle pool client error:', redactError(err))
     })
     pool = created
+    verifiedIdentityPromise = undefined
   }
   return pool
 }
 
 export async function closePool(): Promise<void> {
+  verifiedIdentityPromise = undefined
   if (pool !== undefined) {
     await pool.end()
     pool = undefined
   }
+}
+
+async function ensurePoolIdentityVerified(activePool: Pool): Promise<KeelDatabaseIdentityReport> {
+  if (verifiedIdentityPromise === undefined) {
+    verifiedIdentityPromise = (async () => {
+      const client = await activePool.connect()
+      try {
+        return await assertKeelDatabaseIdentity(client, { mode: 'runtime' })
+      } finally {
+        client.release()
+      }
+    })().catch((error) => {
+      verifiedIdentityPromise = undefined
+      throw error
+    })
+  }
+  return verifiedIdentityPromise
+}
+
+/** 在首次使用前显式执行当前连接池的只读数据库身份确认。 */
+export async function verifyConfiguredKeelDatabase(): Promise<KeelDatabaseIdentityReport> {
+  return ensurePoolIdentityVerified(getPool())
 }
 
 async function withPoolClient<T>(
@@ -134,7 +164,9 @@ async function withPoolClient<T>(
   role: KeelRole | null,
   fn: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
-  const client = await getPool().connect()
+  const activePool = getPool()
+  await ensurePoolIdentityVerified(activePool)
+  const client = await activePool.connect()
   let releaseError: Error | undefined
   const onClientError = (err: Error) => {
     releaseError ??= err

@@ -5,6 +5,7 @@
 #   ingress、outbox 与 checks；各实例通过 PostgreSQL SKIP LOCKED 安全竞争并执行 READY ticket。
 #
 # 安装示例（启动 2 个独立执行器实例）：
+#   # 在 /etc/keel/keel.env 中显式设置 KEEL_DATABASE_URL=postgres://...（绝不复用通用 DATABASE_URL）
 #   sudo cp deploy/systemd/keel-ticket-worker@.service /etc/systemd/system/
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now keel-ticket-worker@1 keel-ticket-worker@2

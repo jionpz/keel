@@ -17,7 +17,7 @@
     "build:release": "sh scripts/build-release.sh",
     "keel": "tsx src/cli/index.ts",
     "db:migrate": "sh scripts/db-migrate.sh up",
-    "db:reset": "sh scripts/db-migrate.sh down 0 && sh scripts/db-migrate.sh up",
+    "db:reset": "sh scripts/db-migrate.sh down 0 && sh scripts/db-migrate.sh up --allow-empty-init",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "build": "tsc -p tsconfig.build.json && pnpm run build:web",
     "test": "vitest run",

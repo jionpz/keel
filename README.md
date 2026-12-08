@@ -28,8 +28,9 @@ Keel 是编排层之上的单机研发运行层（[总览](./docs/01-overview.md
 ```bash
 # 一键安装二进制与迁移脚本
 curl -fsSL https://raw.githubusercontent.com/jionpz/keel/main/install.sh | sh
-KEEL_DATABASE_URL=postgres://localhost/keel_dev keel-migrate
-keel doctor
+createdb keel_dev
+KEEL_DATABASE_URL=postgres://localhost/keel_dev keel-migrate up --allow-empty-init
+KEEL_DATABASE_URL=postgres://localhost/keel_dev keel doctor
 ```
 
 源码开发：
@@ -37,11 +38,12 @@ keel doctor
 ```bash
 createdb keel_dev
 pnpm install
-KEEL_DATABASE_URL=postgres://localhost/keel_dev pnpm run db:migrate
+KEEL_DATABASE_URL=postgres://localhost/keel_dev pnpm run db:migrate -- --allow-empty-init
 pnpm run check
 ```
 
-数据库连接串优先级：`KEEL_DATABASE_URL` > `DATABASE_URL` > `postgres://localhost/keel_dev`。
+数据库连接规则：运行与迁移**只读取显式 `KEEL_DATABASE_URL`**，绝不回退到通用 `DATABASE_URL` 或 `postgres://localhost/keel_dev`；首次初始化空库需显式传入 `--allow-empty-init`（或 `KEEL_DB_INIT_ALLOW_EMPTY=1`），并在写入前通过只读 Keel 数据库身份预检。
+以前依赖隐式 `DATABASE_URL` 或默认本地库的用户：请在 `/etc/keel/keel.env` 或进程环境中显式配置 `KEEL_DATABASE_URL`（勿把通用业务 `DATABASE_URL` 复制为 `KEEL_DATABASE_URL`）。
 
 ## 常用运维命令
 

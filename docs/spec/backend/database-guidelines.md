@@ -60,7 +60,7 @@ await asRole('keel_control', async (c) => { /* ... */ })
 ## 迁移与连接运维纪律
 
 - **已发布 `migrations/*.sql` 不可就地改写或删除**；任何必要的 schema 收缩须通过新增 forward migration 提交并经过升级验证。
-- 迁移脚本（`node-pg-migrate`）读取 `DATABASE_URL`；Keel 运行时依次读取 `KEEL_DATABASE_URL`、`DATABASE_URL`（缺省仅限本机开发库 `keel_dev`）。
+- 迁移与运行时**只读取显式非空的 `KEEL_DATABASE_URL`**，绝不回退到通用 `DATABASE_URL` 或本地开发库 `keel_dev`；所有写操作、常驻锁与迁移在首个 DDL/DML 前均须在同一实际连接上通过只读 Keel 数据库身份预检（首次空库初始化需显式传入 `--allow-empty-init` 或 `KEEL_DB_INIT_ALLOW_EMPTY=1`）。受控迁移包装器仅向子进程 `node-pg-migrate` 传入经校验的目标串。
 - CLI、Console、健康检查与错误日志输出数据库连接串时必须通过 `src/shared/redact.ts` 脱敏，绝不回显用户名、密码或查询串凭据。
 - PostgreSQL 16 实例支持一致性备份（`pg_dump` / `pg_restore`）与在途 `managed_workflow` / `managed_ticket_task` / `managed_action_outbox` / 证据日志保留。
 

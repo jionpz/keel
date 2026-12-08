@@ -1,6 +1,6 @@
-import { execFileSync } from 'node:child_process'
 import { Client } from 'pg'
 import type { GlobalSetupContext } from 'vitest/node'
+import { runControlledMigrations } from './src/fact/db-migrate.js'
 import {
   baseDatabaseUrl,
   parseDatabaseName,
@@ -19,9 +19,10 @@ import {
  */
 export default async function setup(project?: GlobalSetupContext): Promise<() => Promise<void>> {
   const baseUrl = baseDatabaseUrl()
-  execFileSync('node_modules/.bin/node-pg-migrate', ['up'], {
-    env: { ...process.env, DATABASE_URL: baseUrl },
-    stdio: 'pipe',
+  await runControlledMigrations({
+    args: ['up'],
+    allowEmptyInit: true,
+    env: { ...process.env, KEEL_DATABASE_URL: baseUrl },
   })
 
   if (project?.config.fileParallelism !== true) {
