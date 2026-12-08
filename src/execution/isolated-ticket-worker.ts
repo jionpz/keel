@@ -12,7 +12,7 @@ import type {
   ManagedWorkflowPlanRunner,
 } from '../contracts/managed.js'
 import type { Context } from '../contracts/types.js'
-import { type Usage, ZERO_USAGE } from '../contracts/types.js'
+import { mergeUsage, type Usage, ZERO_USAGE } from '../contracts/types.js'
 import type { ManagedTicketWorker } from '../control/managed/ticket-runtime.js'
 import { MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
 import { ClaudeCodeAdapter } from './adapters/claude-code.js'
@@ -179,21 +179,6 @@ interface TianwenCandidate {
   readonly routeId: string
   readonly profile?: string
   readonly route: ResolvedModelRoute
-}
-
-function mergeUsage(a: Usage, b: Usage): Usage {
-  const costA = a.cost_usd ?? 0
-  const costB = b.cost_usd ?? 0
-  const basis =
-    a.cost_basis === 'billed' || b.cost_basis === 'billed'
-      ? ('billed' as const)
-      : ('estimated' as const)
-  return {
-    tokens_in: (a.tokens_in ?? 0) + (b.tokens_in ?? 0),
-    tokens_out: (a.tokens_out ?? 0) + (b.tokens_out ?? 0),
-    cost_usd: Number((costA + costB).toFixed(6)),
-    cost_basis: basis,
-  }
 }
 
 function appendFeedbackContext(context: Context, feedback: string | undefined): Context {
@@ -434,31 +419,6 @@ async function runTianwenWithFailover<T>(params: {
   }
 }
 
-function accumulateStageUsage(a: Usage, b: Usage): Usage {
-  const tokensIn =
-    a.tokens_in === null && b.tokens_in === null ? null : (a.tokens_in ?? 0) + (b.tokens_in ?? 0)
-  const tokensOut =
-    a.tokens_out === null && b.tokens_out === null
-      ? null
-      : (a.tokens_out ?? 0) + (b.tokens_out ?? 0)
-  const costUsd =
-    a.cost_usd === null && b.cost_usd === null
-      ? null
-      : Number(((a.cost_usd ?? 0) + (b.cost_usd ?? 0)).toFixed(6))
-  const basis: Usage['cost_basis'] =
-    a.cost_basis === 'billed' || b.cost_basis === 'billed'
-      ? 'billed'
-      : a.cost_basis === 'estimated' || b.cost_basis === 'estimated'
-        ? 'estimated'
-        : 'unavailable'
-  return {
-    tokens_in: tokensIn,
-    tokens_out: tokensOut,
-    cost_usd: costUsd,
-    cost_basis: basis,
-  }
-}
-
 /**
  * 按主模型与 `fallback_models` 顺序执行；仅当返回 `HARNESS_UNAVAILABLE`（配额/限流/频道异常）
  * 且工作区尚未被前一模型改动/弄脏时才切换到下一个候选模型，同时累加全部尝试的 usage 与切换轨迹。
@@ -551,7 +511,7 @@ async function runWithModelFallbacks<
 
     const res = await invoke(adapter, candidate)
     const stepUsage = res.ok ? res.value.usage : res.usage
-    totalUsage = accumulateStageUsage(totalUsage, stepUsage)
+    totalUsage = mergeUsage(totalUsage, stepUsage)
     const stepProvenance = res.ok ? res.value.provenance : res.provenance
     let headAfter = headBefore
     if (worktreeGuard !== undefined) {

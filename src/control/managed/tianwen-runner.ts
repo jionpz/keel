@@ -10,7 +10,7 @@
 
 import { makeError } from '../../contracts/errors.js'
 import type { ManagedTicketDecisionRunner } from '../../contracts/managed.js'
-import { type Context, type Usage, ZERO_USAGE } from '../../contracts/types.js'
+import { type Context, mergeUsage, type Usage, ZERO_USAGE } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
 import type { TianwenDecision } from '../../generated/managed.js'
 import { validateTianwenDecision } from './decision-protocol.js'
@@ -154,13 +154,7 @@ export async function runTianwenDecisionWithFailover(
 
   const recordOutcome = (res: Awaited<ReturnType<ManagedTicketDecisionRunner>>) => {
     const u = res.ok ? res.value.usage : res.usage
-    roundUsage = {
-      tokens_in: (roundUsage.tokens_in ?? 0) + (u.tokens_in ?? 0),
-      tokens_out: (roundUsage.tokens_out ?? 0) + (u.tokens_out ?? 0),
-      cost_usd: Number(((roundUsage.cost_usd ?? 0) + Math.max(0, u.cost_usd ?? 0)).toFixed(6)),
-      cost_basis:
-        roundUsage.cost_basis === 'billed' || u.cost_basis === 'billed' ? 'billed' : 'estimated',
-    }
+    roundUsage = mergeUsage(roundUsage, u)
     roundCostUsd = roundUsage.cost_usd ?? 0
     const meta = res.ok ? res.value.route_meta : res.route_meta
     if (meta !== undefined) {

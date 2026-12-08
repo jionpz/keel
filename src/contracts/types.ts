@@ -43,6 +43,37 @@ export const ZERO_USAGE: Usage = {
   cost_basis: 'unavailable',
 }
 
+/**
+ * 诚实汇总多轮/多候选模型用量：双侧均未上报（null）时不伪造 0 或 estimated；
+ * 仅在至少一侧存在有效数值时累加，且 estimated 优先级高于 billed。
+ */
+export function mergeUsage(a: Usage, b: Usage): Usage {
+  const tokensIn =
+    a.tokens_in === null && b.tokens_in === null ? null : (a.tokens_in ?? 0) + (b.tokens_in ?? 0)
+  const tokensOut =
+    a.tokens_out === null && b.tokens_out === null
+      ? null
+      : (a.tokens_out ?? 0) + (b.tokens_out ?? 0)
+  const costUsd =
+    a.cost_usd === null && b.cost_usd === null
+      ? null
+      : Number(((a.cost_usd ?? 0) + (b.cost_usd ?? 0)).toFixed(6))
+  const aHasCost = a.cost_usd !== null && a.cost_basis !== 'unavailable'
+  const bHasCost = b.cost_usd !== null && b.cost_basis !== 'unavailable'
+  const costBasis: CostBasis =
+    !aHasCost && !bHasCost
+      ? 'unavailable'
+      : (aHasCost && a.cost_basis === 'estimated') || (bHasCost && b.cost_basis === 'estimated')
+        ? 'estimated'
+        : 'billed'
+  return {
+    tokens_in: tokensIn,
+    tokens_out: tokensOut,
+    cost_usd: costUsd,
+    cost_basis: costBasis,
+  }
+}
+
 // ─────────────────────────────── 工作区 ───────────────────────────────
 
 export interface WorkspaceSpec {

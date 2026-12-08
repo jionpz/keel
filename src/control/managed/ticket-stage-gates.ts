@@ -17,6 +17,10 @@ import {
   matchesProtectedPath,
   type RepoElevatedReviewPolicy,
 } from '../../shared/redline-policy.js'
+import {
+  detectTestWeakeningInDiff,
+  formatTestWeakeningDetail,
+} from '../../shared/test-weakening.js'
 import type { RepoActionBinding } from './action-store.js'
 import { hasDelegatedScopeExpansionAuthority } from './autonomy-policy.js'
 import { listDelegationPoliciesInTx } from './decision-store.js'
@@ -57,6 +61,7 @@ import {
   changedFiles,
   isAncestor,
   listCommitsInRange,
+  readUnifiedDiff,
   resolveCommit,
   type TicketWorktreeState,
 } from './ticket-workspace.js'
@@ -552,6 +557,35 @@ export async function validateExecuteStageResult(input: {
             autoExpandExecuteScope: null,
           })
         : failed
+    }
+  }
+
+  if (!reconfirmedCommit && resolvedCommit !== inputCommit) {
+    const diffRes = await readUnifiedDiff(
+      claim.task.worktree_path,
+      recovery?.previousInputCommit ?? inputCommit,
+      resolvedCommit,
+    )
+    if (diffRes.ok) {
+      const weakening = detectTestWeakeningInDiff(diffRes.value)
+      if (weakening.weakened) {
+        const failed = await failStage(
+          claim,
+          stageId,
+          'STAGE_GATE_FAILED',
+          stageUsage,
+          true,
+          formatTestWeakeningDetail(weakening),
+        )
+        return failed.ok
+          ? ok({
+              tickResult: failed.value,
+              reconfirmedCommit: false,
+              verifyReworkDelta: 0,
+              autoExpandExecuteScope: null,
+            })
+          : failed
+      }
     }
   }
 

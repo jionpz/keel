@@ -737,3 +737,50 @@ export async function snapshotAndResetWorktree(
     hadDirtyWip,
   })
 }
+
+/**
+ * 读取基线到目标提交之间的 unified diff（禁止 ext-diff/textconv，超大合法改动触发 buffer 上限时降级空串）。
+ */
+export async function readUnifiedDiff(
+  path: string,
+  baseline: string,
+  head: string,
+  maxBytes = 2 * 1024 * 1024,
+): Promise<Result<string>> {
+  if (!(await commitExists(path, baseline)) || !(await commitExists(path, head))) {
+    return err(makeError('WORKSPACE_ERROR', 'unified diff 基线或目标 commit 不存在'))
+  }
+  try {
+    const result = await run(
+      'git',
+      [
+        ...SAFE_GIT_ARGS,
+        '-C',
+        path,
+        'diff',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--no-renames',
+        '--unified=0',
+        `${baseline}..${head}`,
+      ],
+      {
+        encoding: 'utf8',
+        env: safeGitEnv(),
+        timeout: 15_000,
+        maxBuffer: maxBytes,
+      },
+    )
+    return ok(result.stdout)
+  } catch (error) {
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+    ) {
+      return ok('')
+    }
+    return err(makeError('WORKSPACE_ERROR', '无法读取 ticket unified diff'))
+  }
+}

@@ -153,6 +153,8 @@ export interface FaultClassAdaptiveBudget {
 export interface AdaptiveRescuePolicyConfig {
   readonly absoluteMaxRescuesPerTask: number
   readonly maxSameStrategyNoProgress: number
+  readonly maxTransientSameStrategyNoProgress?: number
+  readonly maxUnobservableBudgetRescues?: number
   readonly maxConsecutiveNoProgressDistinct: number
   readonly defaultMaxDurationMs: number
   readonly defaultMaxConcurrentRescuesPerRepo: number
@@ -168,6 +170,8 @@ export interface AdaptiveRescuePolicyConfig {
 export const DEFAULT_ADAPTIVE_RESCUE_POLICY: AdaptiveRescuePolicyConfig = {
   absoluteMaxRescuesPerTask: 6,
   maxSameStrategyNoProgress: 2,
+  maxTransientSameStrategyNoProgress: 3,
+  maxUnobservableBudgetRescues: 1,
   maxConsecutiveNoProgressDistinct: 4,
   defaultMaxDurationMs: 4 * 60 * 60 * 1000,
   defaultMaxConcurrentRescuesPerRepo: 4,
@@ -385,6 +389,130 @@ const STAGE_ORDER: Readonly<Record<string, number>> = {
   land: 3,
 }
 
+const TRANSIENT_FAULT_CLASSES = new Set<AdaptiveFaultClass>([
+  'repeated_ci_failure',
+  'model_or_harness_fault',
+])
+
+const TRANSIENT_RETRY_ACTIONS = new Set<AdaptiveRescueAction>([
+  'reobserve_checks',
+  'cooldown_reschedule',
+])
+
+function sameStrategyNoProgressCap(
+  faultClass: AdaptiveFaultClass,
+  action: AdaptiveRescueAction | string | undefined,
+  config: AdaptiveRescuePolicyConfig,
+): number {
+  if (
+    action !== undefined &&
+    TRANSIENT_FAULT_CLASSES.has(faultClass) &&
+    TRANSIENT_RETRY_ACTIONS.has(action as AdaptiveRescueAction)
+  ) {
+    return Math.max(
+      config.maxSameStrategyNoProgress,
+      config.maxTransientSameStrategyNoProgress ?? 3,
+    )
+  }
+  return config.maxSameStrategyNoProgress
+}
+
+export interface OscillationCycleDetection {
+  readonly detected: boolean
+  readonly sustained: boolean
+  readonly oscillatingActions: readonly AdaptiveRescueAction[]
+  readonly pattern?: string
+}
+
+/**
+ * 检测无进展救援历史中的 A→B→A 震荡或持续 A→B→A→B 回环，避免双策略在两种根因间交替空转。
+ */
+export function detectOscillationCycle(
+  history: readonly AdaptiveRescueHistoryEntry[],
+  currentFaultFingerprint?: string,
+): OscillationCycleDetection {
+  const trailing: AdaptiveRescueHistoryEntry[] = []
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const entry = history[i]
+    if (entry === undefined || entry.effective === true) break
+    trailing.unshift(entry)
+  }
+  if (trailing.length < 2) {
+    return { detected: false, sustained: false, oscillatingActions: [] }
+  }
+
+  const uniqueActions = (
+    entries: readonly AdaptiveRescueHistoryEntry[],
+  ): AdaptiveRescueAction[] => {
+    const out: AdaptiveRescueAction[] = []
+    for (const item of entries) {
+      const act = item.action as AdaptiveRescueAction
+      if (!out.includes(act)) out.push(act)
+    }
+    return out
+  }
+
+  if (trailing.length >= 4) {
+    const tail4 = trailing.slice(-4)
+    const [e0, e1, e2, e3] = tail4
+    if (
+      e0 !== undefined &&
+      e1 !== undefined &&
+      e2 !== undefined &&
+      e3 !== undefined &&
+      e0.fault_fingerprint !== e1.fault_fingerprint &&
+      e0.fault_fingerprint === e2.fault_fingerprint &&
+      e1.fault_fingerprint === e3.fault_fingerprint
+    ) {
+      return {
+        detected: true,
+        sustained: true,
+        oscillatingActions: uniqueActions(tail4),
+        pattern: 'A→B→A→B',
+      }
+    }
+  }
+
+  if (trailing.length >= 3) {
+    const tail3 = trailing.slice(-3)
+    const [e0, e1, e2] = tail3
+    if (
+      e0 !== undefined &&
+      e1 !== undefined &&
+      e2 !== undefined &&
+      e0.fault_fingerprint !== e1.fault_fingerprint &&
+      e0.fault_fingerprint === e2.fault_fingerprint
+    ) {
+      const sustained = currentFaultFingerprint === e1.fault_fingerprint
+      return {
+        detected: true,
+        sustained,
+        oscillatingActions: uniqueActions(tail3),
+        pattern: sustained ? 'A→B→A→B' : 'A→B→A',
+      }
+    }
+  }
+
+  const lastTwo = trailing.slice(-2)
+  const [a, b] = lastTwo
+  if (
+    a !== undefined &&
+    b !== undefined &&
+    currentFaultFingerprint !== undefined &&
+    a.fault_fingerprint !== b.fault_fingerprint &&
+    currentFaultFingerprint === a.fault_fingerprint
+  ) {
+    return {
+      detected: true,
+      sustained: false,
+      oscillatingActions: uniqueActions(lastTwo),
+      pattern: 'A→B→A',
+    }
+  }
+
+  return { detected: false, sustained: false, oscillatingActions: [] }
+}
+
 function newlyPassedCount(
   before: readonly string[] | undefined,
   after: readonly string[] | undefined,
@@ -431,6 +559,28 @@ export function evaluateEffectiveProgress(
       effective: true,
       reason: 'verified_stage_advance',
       detail: `新增通过校验的阶段门禁 [${(current.verified_stage_gates ?? []).join(', ')}]`,
+    }
+  }
+
+  const prevSig = previous.error_signature ?? 'none'
+  const curSig = current.error_signature ?? 'none'
+  if (
+    curStageRank <= prevStageRank &&
+    prevSig !== 'none' &&
+    curSig !== 'none' &&
+    curSig !== prevSig
+  ) {
+    const priorSignatures = new Set(
+      history
+        .map((h) => h.error_signature)
+        .filter((s): s is string => typeof s === 'string' && s !== 'none'),
+    )
+    if (priorSignatures.has(curSig)) {
+      return {
+        effective: false,
+        reason: 'oscillating_root_cause',
+        detail: `错误在历史已知根因之间来回震荡 (${prevSig} ↔ ${curSig})，不计为有效进展`,
+      }
     }
   }
 
@@ -481,8 +631,6 @@ export function evaluateEffectiveProgress(
     }
   }
 
-  const prevSig = previous.error_signature ?? 'none'
-  const curSig = current.error_signature ?? 'none'
   if (prevSig !== 'none' && curSig !== prevSig) {
     if (curSig === 'none') {
       return {
@@ -557,6 +705,8 @@ export function rankRecoveryStrategies(input: {
   readonly priority: TaskPriorityLevel
   readonly allowedProfilesCount: number
   readonly canSplitWorkflow: boolean
+  readonly budgetUnobservable?: boolean
+  readonly oscillatingActions?: ReadonlySet<AdaptiveRescueAction>
   readonly config?: AdaptiveRescuePolicyConfig
 }): readonly RankedStrategyCandidate[] {
   const config = input.config ?? DEFAULT_ADAPTIVE_RESCUE_POLICY
@@ -587,7 +737,9 @@ export function rankRecoveryStrategies(input: {
       (h) => h.fault_fingerprint === input.faultFingerprint && h.action === action,
     )
     const noProgressCount = sameActionEntries.filter((h) => h.effective !== true).length
-    const alreadyExhausted = noProgressCount >= config.maxSameStrategyNoProgress
+    const strategyCap = sameStrategyNoProgressCap(input.faultClass, action, config)
+    const oscillatingDisabled = input.oscillatingActions?.has(action) === true
+    const alreadyExhausted = noProgressCount >= strategyCap || oscillatingDisabled
 
     let score = Math.max(10, 100 - orderIndex * 10)
     const stat = statByAction.get(action)
@@ -598,7 +750,10 @@ export function rankRecoveryStrategies(input: {
     }
     score -= noProgressCount * 45
 
-    if (input.remainingCostRatio !== null && input.remainingCostRatio < 0.35) {
+    if (
+      input.budgetUnobservable === true ||
+      (input.remainingCostRatio !== null && input.remainingCostRatio < 0.35)
+    ) {
       if (LOW_COST_ACTIONS.has(action)) score += 20
       if (EXPENSIVE_ACTIONS.has(action)) score -= 22
     }
@@ -619,6 +774,9 @@ export function rankRecoveryStrategies(input: {
     }
     if (noProgressCount > 0) {
       reasonParts.push(`当前指纹已无进展失败=${noProgressCount}`)
+    }
+    if (oscillatingDisabled) {
+      reasonParts.push('触发 A→B→A 震荡回环已停用')
     }
     ranked.push({
       action,
@@ -710,6 +868,15 @@ export function evaluateAdaptiveRescueBudget(input: {
       ? remainingCostUsd / hardCaps.maxCostUsd
       : null
 
+  const costUnobservable = hardCaps.maxCostUsd !== null && totalCostUsd === null
+  const tokensUnobservable = hardCaps.maxTokens !== null && totalTokens === null
+  const budgetUnobservable = costUnobservable || tokensUnobservable
+  const zeroBudgetCap =
+    (hardCaps.maxCostUsd !== null && hardCaps.maxCostUsd <= 0) ||
+    (hardCaps.maxTokens !== null && hardCaps.maxTokens <= 0)
+  const unobservableCap = zeroBudgetCap ? 0 : Math.max(0, config.maxUnobservableBudgetRescues ?? 1)
+  const oscillation = detectOscillationCycle(input.history, input.faultFingerprint)
+
   const ranked = rankRecoveryStrategies({
     faultClass: input.faultClass,
     faultFingerprint: input.faultFingerprint,
@@ -719,6 +886,8 @@ export function evaluateAdaptiveRescueBudget(input: {
     priority: input.priority,
     allowedProfilesCount: input.allowedProfilesCount,
     canSplitWorkflow: input.canSplitWorkflow,
+    budgetUnobservable,
+    oscillatingActions: new Set(oscillation.oscillatingActions),
     config,
   })
 
@@ -733,11 +902,14 @@ export function evaluateAdaptiveRescueBudget(input: {
   const classCap =
     config.faultClassBudgets[input.faultClass]?.maxRescues ?? hardCaps.absoluteMaxRescuesPerTask
   const boundedClassCap = Math.min(hardCaps.absoluteMaxRescuesPerTask, classCap)
-  // 模型请求上限只能收敛不能抬高所有者与故障类别的硬上限
-  const effectiveCap =
+  // 模型请求上限只能收敛不能抬高所有者与故障类别的硬上限；预算不可观测时再收紧到保守上界
+  const requestedOrClassCap =
     input.modelRequestedMaxRescues !== undefined && input.modelRequestedMaxRescues >= 1
       ? Math.min(boundedClassCap, input.modelRequestedMaxRescues)
       : boundedClassCap
+  const effectiveCap = budgetUnobservable
+    ? Math.min(requestedOrClassCap, unobservableCap)
+    : requestedOrClassCap
   const remainingRescues = Math.max(0, effectiveCap - effectiveRescuesUsed)
 
   const rejectExhausted = (reason: string, exitCondition: string): AdaptiveBudgetDecision => ({
@@ -781,6 +953,18 @@ export function evaluateAdaptiveRescueBudget(input: {
     }
   }
 
+  if (costUnobservable && effectiveRescuesUsed >= unobservableCap) {
+    return rejectExhausted(
+      '所有者配置了成本上限，但当前任务累计成本无法观测且已达到保守救援上界',
+      'owner_cost_unobservable',
+    )
+  }
+  if (tokensUnobservable && effectiveRescuesUsed >= unobservableCap) {
+    return rejectExhausted(
+      '所有者配置了 token 上限，但当前任务累计 token 无法观测且已达到保守救援上界',
+      'owner_token_unobservable',
+    )
+  }
   if (
     hardCaps.maxCostUsd !== null &&
     totalCostUsd !== null &&
@@ -835,6 +1019,23 @@ export function evaluateAdaptiveRescueBudget(input: {
     )
   }
 
+  if (oscillation.sustained) {
+    return rejectExhausted(
+      `检测到持续故障震荡回环 (${oscillation.pattern ?? 'A→B→A→B'})，停止继续无进展循环`,
+      'oscillation_cycle_detected',
+    )
+  }
+  if (
+    oscillation.detected &&
+    input.proposedAction !== undefined &&
+    oscillation.oscillatingActions.includes(input.proposedAction)
+  ) {
+    return rejectExhausted(
+      `策略 ${input.proposedAction} 触发 A→B→A 故障震荡 (${oscillation.pattern ?? 'A→B→A'})，停止该路径`,
+      'oscillation_cycle_detected',
+    )
+  }
+
   if (input.proposedStrategyFingerprint !== undefined) {
     const sameStrategyNoProg = input.history.filter(
       (h) =>
@@ -844,7 +1045,8 @@ export function evaluateAdaptiveRescueBudget(input: {
             h.action === input.proposedAction)) &&
         h.effective !== true,
     ).length
-    if (sameStrategyNoProg >= config.maxSameStrategyNoProgress) {
+    const strategyCap = sameStrategyNoProgressCap(input.faultClass, input.proposedAction, config)
+    if (sameStrategyNoProg >= strategyCap) {
       return rejectExhausted(
         `同一修复策略 ${input.proposedAction ?? ''} 已在当前指纹上连续失败 ${sameStrategyNoProg} 次且无有效进展`,
         'same_strategy_no_progress_limit',
@@ -870,8 +1072,9 @@ export function evaluateAdaptiveRescueBudget(input: {
       trailingSameStrategy += 1
     }
     const declaredCap = lastFaultEntry.declared_max_rescue_attempts
+    const trailingCap = sameStrategyNoProgressCap(input.faultClass, lastFaultEntry.action, config)
     if (
-      trailingSameStrategy >= config.maxSameStrategyNoProgress &&
+      trailingSameStrategy >= trailingCap &&
       declaredCap !== undefined &&
       faultNoProgressEntries.length >= declaredCap
     ) {

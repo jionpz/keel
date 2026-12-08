@@ -246,6 +246,7 @@ export async function resolveTianwenProposalInTx(
   proposalId: string,
   resolutionId: string,
   now: string,
+  options?: { readonly allowConservativeUnobservableBudget?: boolean },
 ): Promise<Result<DecisionResolution>> {
   if (timestamp(now) === null) return err(makeError('SCHEMA_VIOLATION', '接纳时间不是合法时间'))
   const lockedRequest = await c.query(
@@ -279,6 +280,9 @@ export async function resolveTianwenProposalInTx(
     decisions,
     policies,
     ...evidence,
+    ...(options?.allowConservativeUnobservableBudget === true
+      ? { allow_conservative_unobservable_budget: true }
+      : {}),
     control,
   })
   if (!accepted.ok) return accepted
