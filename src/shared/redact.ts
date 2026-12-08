@@ -7,9 +7,12 @@
 
 const INLINE_DSN_PATTERN = /postgres(?:ql)?:\/\/[^\s"'`<>)}\]]+/gi
 const HTTP_USERINFO_PATTERN = /(https?:\/\/)([^\s/@"'`<>]+:[^\s/@"'`<>]+)@/gi
+const HTTP_PASSWORD_ONLY_PATTERN = /(https?:\/\/[^/\s:@]+):([^\s/@"'`<>]+)@/gi
 const AUTH_HEADER_PATTERN = /\b(Bearer|Basic)\s+([A-Za-z0-9._~+/-]+=*)/gi
 const GITHUB_TOKEN_PATTERN = /\b(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{16,})\b/g
 const GENERIC_API_KEY_PATTERN = /\b(sk-[A-Za-z0-9_-]{16,})\b/g
+const LIBPQ_SECRET_PATTERN =
+  /\b(password|sslpassword|PGPASSWORD)\s*=\s*(?:'[^']*'|"[^"]*"|[^\s;,\r\n]+)/gi
 const QUERY_SECRET_KEY_PATTERN =
   /^(?:password|pass|pwd|secret|token|apikey|api_key|sslpassword|sslkey|sslcert)$/i
 
@@ -39,14 +42,36 @@ export function redactDatabaseUrl(dsn: string): string {
     const authority = hostPort ? `***@${hostPort}` : '***'
     return `${scheme}://${authority}${path}${query ? `?${query}` : ''}`
   } catch {
-    return trimmed.replace(INLINE_DSN_PATTERN, 'postgres://***')
+    const schemeMatch = /^(postgres(?:ql)?):\/\/(.*)$/i.exec(trimmed)
+    if (schemeMatch !== null) {
+      const scheme =
+        (schemeMatch[1] ?? 'postgres').toLowerCase() === 'postgresql' ? 'postgresql' : 'postgres'
+      const rest = schemeMatch[2] ?? ''
+      const lastAt = rest.lastIndexOf('@')
+      if (lastAt >= 0) {
+        const hostPart = rest.slice(lastAt + 1)
+        if (hostPart !== '' && !/[\s"'`<>)}\]]/.test(hostPart)) {
+          return `${scheme}://***@${redactSecretsInText(hostPart)}`
+        }
+      }
+      return `${scheme}://***`
+    }
+    return redactSecretsInText(trimmed)
   }
 }
 
+export interface RedactTextOptions {
+  readonly preserveHttpUser?: boolean
+}
+
 /**
- * 清理自由文本中的数据库连接串、URL userinfo、常见 Token 以及显式传入的 Secret。
+ * 清理自由文本中的数据库连接串、URL userinfo、常见 Token、libpq 口令参数以及显式传入的 Secret。
  */
-export function redactSecretsInText(raw: string, secrets: readonly string[] = []): string {
+export function redactSecretsInText(
+  raw: string,
+  secrets: readonly string[] = [],
+  options: RedactTextOptions = {},
+): string {
   let result = raw
   for (const secret of secrets) {
     const trimmed = secret.trim()
@@ -55,7 +80,11 @@ export function redactSecretsInText(raw: string, secrets: readonly string[] = []
   }
   result = result
     .replace(INLINE_DSN_PATTERN, 'postgres://***')
-    .replace(HTTP_USERINFO_PATTERN, '$1***@')
+    .replace(LIBPQ_SECRET_PATTERN, '$1=***')
+    .replace(
+      options.preserveHttpUser ? HTTP_PASSWORD_ONLY_PATTERN : HTTP_USERINFO_PATTERN,
+      options.preserveHttpUser ? '$1:***@' : '$1***@',
+    )
     .replace(AUTH_HEADER_PATTERN, '$1 ***')
     .replace(GITHUB_TOKEN_PATTERN, '***')
     .replace(GENERIC_API_KEY_PATTERN, '***')

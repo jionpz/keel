@@ -155,6 +155,13 @@ export interface DisposeReport {
    */
   readonly session_ref_retained: boolean
   readonly workspace_cleaned: boolean
+  /** 进程树与逃逸后代是否已确认退出干净。 */
+  readonly reclamation_confirmed?: boolean
+  /** 实测回收耗时（毫秒）。 */
+  readonly reclamation_ms?: number
+  /** 无法确认回收干净时要求隔离工作区，防止孤儿写进程继续修改。 */
+  readonly quarantine_required?: boolean
+  readonly reclamation_detail?: string
 }
 
 export interface HarnessAdapter {

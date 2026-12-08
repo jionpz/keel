@@ -19,6 +19,7 @@ import type {
   RunSpec,
   WorkspaceDiff,
 } from '../../contracts/harness-adapter.js'
+import { reclaimProcessTree } from '../../shared/process-reclamation.js'
 import { sanitizeHostExecutorEnv } from '../host-env.js'
 import { collectGitDiff, gitHeadSha } from './git-diff.js'
 
@@ -46,6 +47,8 @@ export interface CliRunState {
   timeout: boolean
   /** 已 spawn 的子进程 —— interrupt 需要它按进程组整组终止 */
   proc: ChildProcess | null
+  /** interrupt 阶段登记的 SIGKILL 兜底定时器，子进程提前退出时立即撤销，防止 PGID 复用误伤。 */
+  interruptTimer?: ReturnType<typeof setTimeout> | undefined
 }
 
 export interface CliProcResult {
@@ -214,13 +217,28 @@ export abstract class BaseCliHarnessAdapter<TState extends CliRunState = CliRunS
     const proc = state.proc
     if (proc === null || proc.pid === undefined) return ok(undefined)
     const group = -proc.pid
+    if (state.interruptTimer !== undefined) {
+      clearTimeout(state.interruptTimer)
+      state.interruptTimer = undefined
+    }
     try {
       process.kill(group, 'SIGTERM')
     } catch {
       return ok(undefined)
     }
     const killTimeout = this.baseOpts.interruptKillTimeoutMs ?? 2000
+    const clearInterruptTimer = () => {
+      if (state.interruptTimer !== undefined) {
+        clearTimeout(state.interruptTimer)
+        state.interruptTimer = undefined
+      }
+      if (typeof proc.removeListener === 'function') {
+        proc.removeListener('exit', clearInterruptTimer)
+        proc.removeListener('close', clearInterruptTimer)
+      }
+    }
     const timer = setTimeout(() => {
+      clearInterruptTimer()
       try {
         process.kill(group, 'SIGKILL')
       } catch {
@@ -228,14 +246,58 @@ export abstract class BaseCliHarnessAdapter<TState extends CliRunState = CliRunS
       }
     }, killTimeout)
     timer.unref()
+    state.interruptTimer = timer
+    if (typeof proc.once === 'function') {
+      proc.once('exit', clearInterruptTimer)
+      proc.once('close', clearInterruptTimer)
+    } else if (typeof proc.on === 'function') {
+      proc.on('exit', clearInterruptTimer)
+      proc.on('close', clearInterruptTimer)
+    }
     return ok(undefined)
   }
 
   async dispose(handle: RunHandle): Promise<Result<DisposeReport>> {
     const state = this.find(handle)
+    let report: {
+      confirmed?: boolean
+      elapsedMs?: number
+      quarantineRequired?: boolean
+      detail?: string
+    } = {}
     if (state !== undefined) {
+      if (state.interruptTimer !== undefined) {
+        clearTimeout(state.interruptTimer)
+        state.interruptTimer = undefined
+      }
       const proc = state.proc
-      if (proc !== null && proc.exitCode === null && proc.signalCode === null) {
+      if (this.baseOpts.spawnFn === undefined && proc !== null && proc.pid !== undefined) {
+        const stillRunning = proc.exitCode === null && proc.signalCode === null
+        const graceMs = stillRunning
+          ? Math.min(2000, this.baseOpts.interruptKillTimeoutMs ?? 2000)
+          : 200
+        const reclaimed = await reclaimProcessTree({
+          pid: proc.pid,
+          pgid: proc.pid,
+          workspacePath: state.spec.workspace.path,
+          graceMs,
+          sigkillConfirmMs: 1000,
+          alreadySentSigterm: state.aborted,
+        })
+        if (typeof proc.stdout?.destroy === 'function') proc.stdout.destroy()
+        if (typeof proc.stderr?.destroy === 'function') proc.stderr.destroy()
+        report = {
+          confirmed: reclaimed.confirmed,
+          elapsedMs: reclaimed.elapsedMs,
+          quarantineRequired: reclaimed.quarantineRequired,
+          detail: reclaimed.detail,
+        }
+      } else if (
+        proc !== null &&
+        proc.exitCode === null &&
+        proc.signalCode === null &&
+        typeof proc.once === 'function'
+      ) {
         await new Promise<void>((resolve) => {
           let settled = false
           const finish = () => {
@@ -265,6 +327,12 @@ export abstract class BaseCliHarnessAdapter<TState extends CliRunState = CliRunS
     return ok({
       session_ref_retained: this.sessionRefRetained,
       workspace_cleaned: false,
+      ...(report.confirmed === undefined ? {} : { reclamation_confirmed: report.confirmed }),
+      ...(report.elapsedMs === undefined ? {} : { reclamation_ms: report.elapsedMs }),
+      ...(report.quarantineRequired === undefined
+        ? {}
+        : { quarantine_required: report.quarantineRequired }),
+      ...(report.detail === undefined ? {} : { reclamation_detail: report.detail }),
     })
   }
 

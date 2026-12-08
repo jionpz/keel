@@ -239,9 +239,8 @@ export function failedChecks(result: unknown): readonly FailedCheck[] {
 
 export function safeVerifyText(text: string): string {
   const secrets = [...collectConfiguredGitHubSecrets(), ...gitAuthSecrets(readTokenFromEnv())]
-  return redactSecrets(text, secrets)
+  return redactSecretsInText(redactSecrets(text, secrets), secrets)
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s@]*@/gi, '$1***@')
-    .replace(/\b(?:gh[pousr]_[a-z0-9]+|github_pat_[a-z0-9_]+)\b/gi, '***')
     .replace(/\b(authorization:?\s+(?:bearer|basic)\s+)[^\s"'`]+/gi, '$1***')
     .replace(
       /\b([a-z0-9_]*(?:password|token|api_key|secret)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"'`]+)/gi,

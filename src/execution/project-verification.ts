@@ -1,10 +1,13 @@
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import type {
   ProjectCheckResult,
   ProjectVerificationRunner,
 } from '../contracts/project-verification.js'
+import { reclaimProcessTree } from '../shared/process-reclamation.js'
 import { sanitizeHostExecutorEnv } from './host-env.js'
 
 const KILL_GRACE_MS = 2000
@@ -40,7 +43,7 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
   const signal = input.signal === undefined ? timeout : AbortSignal.any([input.signal, timeout])
   for (const check of input.checks) {
     if (signal.aborted) return err(makeError('RUN_TIMEOUT', '项目验证命令未全部执行'))
-    const tmpdir = await mkdtemp('/tmp/keel-project-check-tmp-')
+    const tmpdirPath = await mkdtemp(join(tmpdir(), 'keel-project-check-tmp-'))
     try {
       const [program, ...args] = check.argv
       if (program === undefined) {
@@ -49,7 +52,7 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
       const result = await new Promise<Result<ProjectCheckResult>>((resolve) => {
         const child = spawn(program, args, {
           cwd: input.workspace,
-          env: { ...sanitizeHostExecutorEnv(process.env), TMPDIR: tmpdir },
+          env: { ...sanitizeHostExecutorEnv(process.env), TMPDIR: tmpdirPath },
           detached: true,
           stdio: ['ignore', 'pipe', 'pipe'],
         })
@@ -65,35 +68,43 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
             return truncated ? `${OUTPUT_TRUNCATION_PREFIX}${excerpt}` : excerpt
           }
         })
-        let killTimer: ReturnType<typeof setTimeout> | undefined
+        let settled = false
+        let abortInFlight = false
+        const settle = (value: Result<ProjectCheckResult>) => {
+          if (settled) return
+          settled = true
+          signal.removeEventListener('abort', killGroup)
+          resolve(value)
+        }
         const killGroup = () => {
-          if (child.pid === undefined) return
-          try {
-            process.kill(-child.pid, 'SIGTERM')
-          } catch {
+          if (abortInFlight || settled) return
+          abortInFlight = true
+          const pid = child.pid
+          if (pid === undefined) {
+            child.stdout?.destroy()
+            child.stderr?.destroy()
+            settle(err(makeError('RUN_TIMEOUT', `项目验证未完成：${check.id}`)))
             return
           }
-          killTimer = setTimeout(() => {
-            if (child.pid === undefined) return
-            try {
-              process.kill(-child.pid, 'SIGKILL')
-            } catch {
-              // 进程组已退出
-            }
-          }, KILL_GRACE_MS)
-        }
-        const cleanup = () => {
-          signal.removeEventListener('abort', killGroup)
-          if (killTimer !== undefined) clearTimeout(killTimer)
+          void reclaimProcessTree({
+            pid,
+            pgid: pid,
+            workspacePath: input.workspace,
+            graceMs: KILL_GRACE_MS,
+            sigkillConfirmMs: 500,
+          }).then(() => {
+            child.stdout?.destroy()
+            child.stderr?.destroy()
+            settle(err(makeError('RUN_TIMEOUT', `项目验证未完成：${check.id}`)))
+          })
         }
         child.once('close', (code) => {
-          cleanup()
           if (signal.aborted) {
-            resolve(err(makeError('RUN_TIMEOUT', `项目验证未完成：${check.id}`)))
+            settle(err(makeError('RUN_TIMEOUT', `项目验证未完成：${check.id}`)))
           } else if (code === null) {
-            resolve(err(makeError('CAPABILITY_UNSUPPORTED', `项目验证异常终止：${check.id}`)))
+            settle(err(makeError('CAPABILITY_UNSUPPORTED', `项目验证异常终止：${check.id}`)))
           } else {
-            resolve(
+            settle(
               ok({
                 id: check.id,
                 argv: check.argv,
@@ -108,8 +119,7 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
           }
         })
         child.once('error', () => {
-          cleanup()
-          resolve(err(makeError('CAPABILITY_UNSUPPORTED', `无法启动项目验证命令：${check.id}`)))
+          settle(err(makeError('CAPABILITY_UNSUPPORTED', `无法启动项目验证命令：${check.id}`)))
         })
         signal.addEventListener('abort', killGroup, { once: true })
         if (signal.aborted) killGroup()
@@ -117,7 +127,7 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
       if (!result.ok) return result
       results.push(result.value)
     } finally {
-      await rm(tmpdir, { recursive: true, force: true })
+      await rm(tmpdirPath, { recursive: true, force: true })
     }
   }
   return ok(results)

@@ -740,6 +740,7 @@ async function runClaimedManagedTicket(
           pid: eventRec.pid,
           pgid: typeof eventRec.pgid === 'number' ? eventRec.pgid : eventRec.pid,
           host: hostname(),
+          workspace_path: claim.task.worktree_path,
           started_at:
             typeof eventRec.startedAt === 'string'
               ? eventRec.startedAt

@@ -9,9 +9,10 @@
  * 子命令清单见 `run.ts` 的 HELP。
  */
 
+import { redactError } from '../shared/redact.js'
 import { runCli } from './run.js'
 
 runCli(process.argv.slice(2)).catch((e) => {
-  console.error(`keel: ${e instanceof Error ? e.message : String(e)}`)
+  console.error(`keel: ${redactError(e)}`)
   process.exitCode = 1
 })

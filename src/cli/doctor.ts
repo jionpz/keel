@@ -30,7 +30,7 @@ import type { GitMergeProofCapability } from '../fact/git-merge-proof.js'
 import { resolveGitHubToken } from '../fact/github-auth.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import type { CapabilityId, HarnessTier } from '../shared/ids.js'
-import { redactError } from '../shared/redact.js'
+import { redactError, redactSecretsInText } from '../shared/redact.js'
 import { type RuntimeManifestStatus, readRuntimeIdentity } from '../shared/runtime-version.js'
 import { parseArgs } from './argv.js'
 import {
@@ -120,6 +120,7 @@ export interface DoctorReport {
   readonly managed_write: {
     readonly supported: boolean
     readonly backend: 'host' | null
+    readonly isolation_level?: 'trusted_host_same_uid' | 'unsupported'
     readonly detail: string
   }
   readonly git_capability?: GitMergeProofCapability
@@ -616,6 +617,7 @@ function managedWriteReadiness(
     return {
       supported: false,
       backend: null,
+      isolation_level: 'unsupported',
       detail: `managed 写执行当前仅支持 macOS 与 Linux 宿主环境；当前 ${platform} 不支持`,
     }
   }
@@ -623,13 +625,16 @@ function managedWriteReadiness(
     return {
       supported: false,
       backend: null,
+      isolation_level: 'unsupported',
       detail: '缺少 git，无法创建独立私有工作树进行宿主直连写执行',
     }
   }
   return {
     supported: true,
     backend: 'host',
-    detail: '宿主直连写执行就绪（独立私有 Git 克隆 + 控制面环境脱敏 + 进程组清理）',
+    isolation_level: 'trusted_host_same_uid',
+    detail:
+      '可信宿主同 UID 逻辑分权（非 OS 级沙箱；独立私有 Git 克隆 + 控制面环境脱敏 + 进程组与后代回收）',
   }
 }
 
@@ -829,7 +834,7 @@ export async function collectDoctorReport(
     )
   for (const remote of unparseableRemotes) {
     blockers.push(
-      `已注册 GitHub 仓库 remote 无法识别：${remote}（自定义 GHES 域名请配置 KEEL_GITHUB_ENTERPRISE_HOSTS）`,
+      `已注册 GitHub 仓库 remote 无法识别：${redactSecretsInText(remote)}（自定义 GHES 域名请配置 KEEL_GITHUB_ENTERPRISE_HOSTS）`,
     )
   }
   if (!githubCredentialReady) {

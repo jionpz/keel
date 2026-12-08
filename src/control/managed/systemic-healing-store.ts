@@ -186,9 +186,6 @@ export function sanitizeSystemicText(raw: string, maxLen = 1000): string {
   const secrets = gitAuthSecrets(readTokenFromEnv())
   const redacted = sanitizeCiDiagnosticText(raw, secrets, maxLen)
   return redacted
-    .replace(/\bgh[psu]_[A-Za-z0-9_]{8,}\b/g, '<redacted-token>')
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{8,}\b/g, '<redacted-token>')
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}\b/gi, 'Bearer <redacted>')
     .replace(/\/Users\/[^\s"'`),;]+/g, '<local-path>')
     .replace(/\/home\/[^\s"'`),;]+/g, '<local-path>')
     .replace(/\/private\/tmp\/[^\s"'`),;]+/g, '<temp-workspace>')
