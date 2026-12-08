@@ -40,6 +40,7 @@ import {
   getDecisionRequest,
   openDecisionRequestForTicket,
 } from './decision-store.js'
+import { extractExecutionIdentity } from './execution-identity.js'
 import { computeInfraBackoffSeconds } from './infra-backoff.js'
 import {
   stageGateDigest,
@@ -491,6 +492,7 @@ export function workflowEvidenceTarget(input: {
   readonly diffDigest: string
   readonly branch: string
   readonly packageDigest?: string
+  readonly policyDigest?: string
 }): string {
   return sha256CanonicalJson({
     stage: input.stage,
@@ -500,6 +502,7 @@ export function workflowEvidenceTarget(input: {
     diff_digest: input.diffDigest,
     branch: input.branch,
     ...(input.packageDigest === undefined ? {} : { package_digest: input.packageDigest }),
+    ...(input.policyDigest === undefined ? {} : { policy_digest: input.policyDigest }),
   })
 }
 
@@ -512,6 +515,7 @@ export async function tryReuseStage(
   inputCommit: string,
   inputDigest: string,
   packageDigest: string | undefined,
+  policyDigest?: string,
 ): Promise<Result<boolean>> {
   if (node === null || (stage !== 'verify' && stage !== 'review')) return ok(false)
   const diff = await diffDigest(claim.task.worktree_path, claim.task.baseline_commit, inputCommit)
@@ -524,11 +528,32 @@ export async function tryReuseStage(
     diffDigest: diff.value,
     branch: '',
     ...(packageDigest === undefined ? {} : { packageDigest }),
+    ...(policyDigest === undefined ? {} : { policyDigest }),
   })
   const evidence = await asRole('keel_control', (c) =>
     findReusableWorkflowEvidence(c, node.workflow_id, stage, target),
   )
   if (evidence === null) return ok(false)
+  const sha256Re = /^[a-f0-9]{64}$/
+  if (
+    !sha256Re.test(evidence.result_digest) ||
+    !sha256Re.test(evidence.evidence_digest) ||
+    (evidence.result !== null && sha256CanonicalJson(evidence.result) !== evidence.result_digest) ||
+    (evidence.evidence !== null &&
+      sha256CanonicalJson(evidence.evidence) !== evidence.evidence_digest)
+  ) {
+    return ok(false)
+  }
+  const sourceIdentity = extractExecutionIdentity(evidence.evidence)
+  if (sourceIdentity !== null) {
+    if (sourceIdentity.stage !== stage) return ok(false)
+    if (packageDigest !== undefined && sourceIdentity.package_digest !== packageDigest) {
+      return ok(false)
+    }
+    if (policyDigest !== undefined && sourceIdentity.policy_digest !== policyDigest) {
+      return ok(false)
+    }
+  }
   const nextStage = ticketStageAt(ticketStageIndex(stage) + 1)
   if (nextStage === null) return err(makeError('PROTOCOL_ERROR', '复用阶段没有后继阶段'))
   try {
@@ -598,6 +623,7 @@ export async function recordWorkflowStageEvidence(
   result: unknown,
   evidence: unknown,
   packageDigest: string | undefined,
+  policyDigest?: string,
 ): Promise<void> {
   if (node === null) return
   const stageDigest = stageGateDigest(stageDefinition)
@@ -618,6 +644,7 @@ export async function recordWorkflowStageEvidence(
       diffDigest: diffDigestValue,
       branch,
       ...(packageDigest === undefined ? {} : { packageDigest }),
+      ...(policyDigest === undefined ? {} : { policyDigest }),
     }),
     result_digest: sha256CanonicalJson(result),
     evidence_digest: sha256CanonicalJson(evidence),

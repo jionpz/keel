@@ -61,8 +61,12 @@ export interface ProgressEvent extends RunProgressEvent {
 }
 
 export interface ParsedRun {
-  /** 首个 session 事件的 id —— resume 句柄 */
+  /** session 事件的 id —— resume 句柄 */
   readonly sessionRef: string | null
+  /** 流中去重记录的全部原生 session id */
+  readonly sessionRefsObserved: readonly string[]
+  /** 单次执行期间原生 session id 是否发生变化 */
+  readonly sessionRefChanged: boolean
   /** 助手输出的纯文本：content block 拼接后，多轮之间以一个换行分隔 */
   readonly text: string
   /** 各轮 assistant 消息按消息身份去重后累加的用量 */
@@ -118,6 +122,8 @@ interface OmpEvent {
 export class OmpStreamParser {
   private buffer = ''
   private sessionRef: string | null = null
+  private readonly sessionRefsObserved: string[] = []
+  private sessionRefChanged = false
   private sawAgentEnd = false
   private readonly nonJsonLines: string[] = []
   /** 逐轮消息（message_end / turn_end）：中断时没有 agent_end，用它兜底 */
@@ -170,6 +176,8 @@ export class OmpStreamParser {
 
     return {
       sessionRef: this.sessionRef,
+      sessionRefsObserved: [...this.sessionRefsObserved],
+      sessionRefChanged: this.sessionRefChanged,
       text: texts.join('\n').trim(),
       usage: aggregateUsage(effective),
       nonTextBlocks,
@@ -199,7 +207,15 @@ export class OmpStreamParser {
     const type = e.type
 
     if (type === 'session') {
-      if (typeof e.id === 'string') this.sessionRef = e.id
+      if (typeof e.id === 'string' && e.id.trim() !== '') {
+        if (!this.sessionRefsObserved.includes(e.id)) {
+          this.sessionRefsObserved.push(e.id)
+        }
+        if (this.sessionRef !== null && this.sessionRef !== e.id) {
+          this.sessionRefChanged = true
+        }
+        this.sessionRef = e.id
+      }
       return 'session'
     }
 

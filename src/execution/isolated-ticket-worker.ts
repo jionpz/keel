@@ -1,10 +1,13 @@
 import { errorFrom, makeError, type ResultWithUsage } from '../contracts/errors.js'
 import type { HarnessAdapter, HarnessDescriptor } from '../contracts/harness-adapter.js'
 import type {
+  ExecutionFailoverHop,
+  ManagedExecutionProvenance,
   ManagedTicketDecisionRouteAttempt,
   ManagedTicketDecisionRouteMeta,
   ManagedTicketDecisionRunInput,
   ManagedTicketDecisionRunner,
+  ManagedTicketStageOutcome,
   ManagedTicketStageRunner,
   ManagedWorkflowPlanRunner,
 } from '../contracts/managed.js'
@@ -14,8 +17,10 @@ import type { ManagedTicketWorker } from '../control/managed/ticket-runtime.js'
 import { MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
 import { ClaudeCodeAdapter } from './adapters/claude-code.js'
 import { CodexAdapter } from './adapters/codex.js'
+import { collectGitDiff, gitHeadSha } from './adapters/git-diff.js'
 import { OmpAdapter } from './adapters/omp.js'
 import { PiAdapter } from './adapters/pi.js'
+import { assessHarnessGateCompatibility } from './adapters/tier.js'
 import { sanitizeHostExecutorEnv } from './host-env.js'
 import {
   configuredStageTimeoutS,
@@ -83,7 +88,7 @@ export function createIsolatedTicketWorker(
     })
   const stageTimeoutMs = stageTimeoutsFor(options.routing, options.harness)
   const workerFor = (adapter: HarnessAdapter) => ticketWorkerFromAdapter(adapter, stageTimeoutMs)
-  const run: ManagedTicketStageRunner = async (input) => {
+  const run: ManagedTicketStageRunner = async (input): Promise<ManagedTicketStageOutcome> => {
     try {
       const route =
         input.model_profile_override !== undefined
@@ -94,12 +99,35 @@ export function createIsolatedTicketWorker(
             })
           : routeFor(input.stage, roleForTicketRole(input.tool_plan.role))
       if (!route.ok) return { ok: false, error: route.error, usage: ZERO_USAGE }
-      const env = sanitizeHostExecutorEnv(
-        process.env,
-        input.commit_author === undefined ? {} : { commitAuthor: input.commit_author },
-      )
-      return await runWithModelFallbacks(options.harness, route.value, env, (adapter) =>
-        workerFor(adapter).run(input),
+      const env = sanitizeHostExecutorEnv(process.env, {
+        ...(input.commit_author === undefined ? {} : { commitAuthor: input.commit_author }),
+        ...(input.execution?.execution_id === undefined
+          ? {}
+          : { executionId: input.execution.execution_id }),
+        ...(input.execution?.jstack_state_dir === undefined
+          ? {}
+          : { jstackStateDir: input.execution.jstack_state_dir }),
+      })
+      return await runWithModelFallbacks(
+        options.harness,
+        route.value,
+        env,
+        (adapter, candidate) =>
+          workerFor(adapter).run(
+            input.execution === undefined || candidate.model === route.value.model
+              ? input
+              : {
+                  ...input,
+                  execution: {
+                    ...input.execution,
+                    execution_id: `${input.execution.execution_id}:${candidate.model ?? 'default'}`,
+                  },
+                },
+          ),
+        {
+          workspacePath: input.workspace_path,
+          expectedHead: input.input_commit,
+        },
       )
     } catch (error) {
       return { ok: false, error: managedEnvError(error), usage: ZERO_USAGE }
@@ -406,16 +434,47 @@ async function runTianwenWithFailover<T>(params: {
   }
 }
 
+function accumulateStageUsage(a: Usage, b: Usage): Usage {
+  const tokensIn =
+    a.tokens_in === null && b.tokens_in === null ? null : (a.tokens_in ?? 0) + (b.tokens_in ?? 0)
+  const tokensOut =
+    a.tokens_out === null && b.tokens_out === null
+      ? null
+      : (a.tokens_out ?? 0) + (b.tokens_out ?? 0)
+  const costUsd =
+    a.cost_usd === null && b.cost_usd === null
+      ? null
+      : Number(((a.cost_usd ?? 0) + (b.cost_usd ?? 0)).toFixed(6))
+  const basis: Usage['cost_basis'] =
+    a.cost_basis === 'billed' || b.cost_basis === 'billed'
+      ? 'billed'
+      : a.cost_basis === 'estimated' || b.cost_basis === 'estimated'
+        ? 'estimated'
+        : 'unavailable'
+  return {
+    tokens_in: tokensIn,
+    tokens_out: tokensOut,
+    cost_usd: costUsd,
+    cost_basis: basis,
+  }
+}
+
 /**
  * 按主模型与 `fallback_models` 顺序执行；仅当返回 `HARNESS_UNAVAILABLE`（配额/限流/频道异常）
- * 时切换到下一个候选模型，协议错误或业务失败立即原样返回，避免掩盖真实代码问题。
+ * 且工作区尚未被前一模型改动/弄脏时才切换到下一个候选模型，同时累加全部尝试的 usage 与切换轨迹。
  */
-async function runWithModelFallbacks<T>(
+async function runWithModelFallbacks<
+  T extends { readonly usage: Usage; readonly provenance?: ManagedExecutionProvenance },
+>(
   harness: ManagedHarness,
   route: ResolvedModelRoute,
   env: NodeJS.ProcessEnv,
-  invoke: (adapter: HarnessAdapter) => Promise<ResultWithUsage<T>>,
-): Promise<ResultWithUsage<T>> {
+  invoke: (
+    adapter: HarnessAdapter,
+    candidate: ResolvedModelRoute,
+  ) => Promise<ResultWithUsage<T> & { readonly provenance?: ManagedExecutionProvenance }>,
+  worktreeGuard?: { readonly workspacePath: string; readonly expectedHead?: string },
+): Promise<ResultWithUsage<T> & { readonly provenance?: ManagedExecutionProvenance }> {
   const candidates: readonly ResolvedModelRoute[] = [
     route,
     ...(route.fallback_models ?? []).map((fb) => {
@@ -428,20 +487,156 @@ async function runWithModelFallbacks<T>(
     }),
   ]
   const details: string[] = []
-  let lastUsage: Usage = ZERO_USAGE
-  let lastFailure: ResultWithUsage<T> | undefined
-  for (const candidate of candidates) {
-    const res = await invoke(adapterFor(harness, candidate, env))
-    if (res.ok || res.error.kind !== 'HARNESS_UNAVAILABLE') return res
-    lastUsage = res.usage
+  const hops: ExecutionFailoverHop[] = []
+  let totalUsage: Usage = ZERO_USAGE
+  let lastFailure:
+    | (Extract<ResultWithUsage<T>, { ok: false }> & {
+        readonly provenance?: ManagedExecutionProvenance
+      })
+    | undefined
+  let baselineHead: string | null = null
+  let enforceGitWorktreeGuard = false
+  if (worktreeGuard !== undefined) {
+    const headRes = await gitHeadSha(worktreeGuard.workspacePath)
+    if (headRes.ok && headRes.value !== null) {
+      baselineHead = headRes.value
+      enforceGitWorktreeGuard = true
+    }
+  }
+
+  for (let attemptIndex = 0; attemptIndex < candidates.length; attemptIndex++) {
+    const candidate = candidates[attemptIndex]
+    if (candidate === undefined) continue
+    const adapter = adapterFor(harness, candidate, env)
+    const compat = assessHarnessGateCompatibility(adapter.describe())
+    if (!compat.compatible) {
+      return {
+        ok: false,
+        error: makeError('CAPABILITY_UNSUPPORTED', compat.reason),
+        usage: totalUsage,
+      }
+    }
+    let headBefore = baselineHead
+    let cleanBefore: boolean | null = null
+    if (enforceGitWorktreeGuard && worktreeGuard !== undefined) {
+      const headRes = await gitHeadSha(worktreeGuard.workspacePath)
+      const diffRes = await collectGitDiff(worktreeGuard.workspacePath, { since: baselineHead })
+      headBefore = headRes.ok ? headRes.value : null
+      cleanBefore = diffRes.ok ? !diffRes.value.is_dirty : null
+      if (
+        attemptIndex > 0 &&
+        (!headRes.ok ||
+          (baselineHead !== null && headBefore !== baselineHead) ||
+          cleanBefore !== true)
+      ) {
+        const blockDetail = `${details.join(' | fallback ')} | 工作区已被前一次尝试修改或处于不确定状态（head=${headBefore ?? 'unknown'}, clean=${String(cleanBefore)}），拒绝切换模型直接重试`
+        const lastHop = hops[hops.length - 1]
+        const provenance: ManagedExecutionProvenance = {
+          harness_id: lastHop?.harness ?? (harness === 'claude' ? 'claude-code' : harness),
+          model: candidate.model ?? null,
+          native_session_ref: lastHop?.native_session_ref ?? null,
+          session_refs_observed: lastHop?.session_refs_observed ?? [],
+          session_ref_changed: lastHop?.session_ref_changed ?? false,
+          failover_trace: hops,
+          usage_accumulated: totalUsage,
+        }
+        return {
+          ok: false,
+          error: makeError('HARNESS_UNAVAILABLE', blockDetail),
+          usage: totalUsage,
+          provenance,
+        }
+      }
+    }
+
+    const res = await invoke(adapter, candidate)
+    const stepUsage = res.ok ? res.value.usage : res.usage
+    totalUsage = accumulateStageUsage(totalUsage, stepUsage)
+    const stepProvenance = res.ok ? res.value.provenance : res.provenance
+    let headAfter = headBefore
+    if (worktreeGuard !== undefined) {
+      const headAfterRes = await gitHeadSha(worktreeGuard.workspacePath)
+      if (headAfterRes.ok) headAfter = headAfterRes.value
+    }
+    const hop: ExecutionFailoverHop = {
+      harness: stepProvenance?.harness_id ?? (harness === 'claude' ? 'claude-code' : harness),
+      model: candidate.model ?? stepProvenance?.model ?? null,
+      attempt_index: attemptIndex,
+      ok: res.ok,
+      ...(!res.ok ? { error_kind: res.error.kind, error_detail: res.error.detail } : {}),
+      native_session_ref: stepProvenance?.native_session_ref ?? null,
+      session_refs_observed: stepProvenance?.session_refs_observed ?? [],
+      session_ref_changed: stepProvenance?.session_ref_changed ?? false,
+      worktree_clean_before: cleanBefore,
+      worktree_head_before: headBefore,
+      worktree_head_after: headAfter,
+    }
+    hops.push(hop)
+
+    if (res.ok) {
+      const mergedProvenance: ManagedExecutionProvenance = {
+        harness_id: hop.harness,
+        model: hop.model,
+        native_session_ref: hop.native_session_ref ?? null,
+        session_refs_observed: hop.session_refs_observed ?? [],
+        session_ref_changed: hop.session_ref_changed ?? false,
+        failover_trace: hops,
+        usage_accumulated: totalUsage,
+      }
+      return {
+        ok: true,
+        value: {
+          ...res.value,
+          usage: totalUsage,
+          provenance: mergedProvenance,
+        },
+      }
+    }
+
+    if (res.error.kind !== 'HARNESS_UNAVAILABLE') {
+      const provenance: ManagedExecutionProvenance = {
+        harness_id: hop.harness,
+        model: hop.model,
+        native_session_ref: hop.native_session_ref ?? null,
+        session_refs_observed: hop.session_refs_observed ?? [],
+        session_ref_changed: hop.session_ref_changed ?? false,
+        failover_trace: hops,
+        usage_accumulated: totalUsage,
+      }
+      return {
+        ok: false,
+        error: res.error,
+        usage: totalUsage,
+        provenance,
+      }
+    }
     lastFailure = res
     details.push(`${candidate.model ?? harness}: ${res.error.detail}`)
   }
-  if (candidates.length === 1 && lastFailure !== undefined) return lastFailure
+
+  const lastHop = hops[hops.length - 1]
+  const finalProvenance: ManagedExecutionProvenance | undefined =
+    lastHop === undefined
+      ? undefined
+      : {
+          harness_id: lastHop.harness,
+          model: lastHop.model,
+          native_session_ref: lastHop.native_session_ref ?? null,
+          session_refs_observed: lastHop.session_refs_observed ?? [],
+          session_ref_changed: lastHop.session_ref_changed ?? false,
+          failover_trace: hops,
+          usage_accumulated: totalUsage,
+        }
+  if (candidates.length === 1 && lastFailure !== undefined) {
+    return finalProvenance === undefined
+      ? { ok: false, error: lastFailure.error, usage: totalUsage }
+      : { ok: false, error: lastFailure.error, usage: totalUsage, provenance: finalProvenance }
+  }
   return {
     ok: false,
     error: makeError('HARNESS_UNAVAILABLE', details.join(' | fallback ')),
-    usage: lastUsage,
+    usage: totalUsage,
+    ...(finalProvenance === undefined ? {} : { provenance: finalProvenance }),
   }
 }
 

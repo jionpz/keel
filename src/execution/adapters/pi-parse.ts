@@ -40,6 +40,8 @@ export interface PiProgressEvent extends RunProgressEvent {
 
 export interface ParsedPiRun {
   readonly sessionRef: string | null
+  readonly sessionRefsObserved: readonly string[]
+  readonly sessionRefChanged: boolean
   readonly text: string | null
   readonly usage: Usage
   readonly nonTextBlocks: number
@@ -126,6 +128,8 @@ function collectText(content: PiMessage['content']): { text: string; nonText: nu
 export class PiStreamParser {
   private buffer = ''
   private sessionRef: string | null = null
+  private readonly sessionRefsObserved: string[] = []
+  private sessionRefChanged = false
   private lastText: string | null = null
   private nonTextBlocks = 0
   private sawAgentEnd = false
@@ -177,6 +181,8 @@ export class PiStreamParser {
 
     return {
       sessionRef: this.sessionRef,
+      sessionRefsObserved: [...this.sessionRefsObserved],
+      sessionRefChanged: this.sessionRefChanged,
       text: this.lastText,
       usage: toUsage(this.totals),
       nonTextBlocks: this.nonTextBlocks,
@@ -211,7 +217,15 @@ export class PiStreamParser {
     const type = e.type
 
     if (type === 'session') {
-      if (typeof e.id === 'string' && e.id !== '') this.sessionRef = e.id
+      if (typeof e.id === 'string' && e.id.trim() !== '') {
+        if (!this.sessionRefsObserved.includes(e.id)) {
+          this.sessionRefsObserved.push(e.id)
+        }
+        if (this.sessionRef !== null && this.sessionRef !== e.id) {
+          this.sessionRefChanged = true
+        }
+        this.sessionRef = e.id
+      }
       return 'session'
     }
 

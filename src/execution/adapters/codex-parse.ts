@@ -44,6 +44,10 @@ export interface CodexProgressEvent extends RunProgressEvent {
 export interface ParsedCodexRun {
   /** `thread.started` 的 `thread_id` —— resume 句柄 */
   readonly sessionRef: string | null
+  /** 流中去重记录的全部原生 thread_id */
+  readonly sessionRefsObserved: readonly string[]
+  /** 单次执行期间原生 thread_id 是否发生变化 */
+  readonly sessionRefChanged: boolean
   /** 最后一个 `agent_message` 的纯文本输出；未产生则 null */
   readonly text: string | null
   readonly usage: Usage
@@ -86,6 +90,8 @@ interface CodexEvent {
 export class CodexStreamParser {
   private buffer = ''
   private sessionRef: string | null = null
+  private readonly sessionRefsObserved: string[] = []
+  private sessionRefChanged = false
   private text: string | null = null
   private tokensIn: number | null = null
   private tokensOut: number | null = null
@@ -124,6 +130,8 @@ export class CodexStreamParser {
     }
     return {
       sessionRef: this.sessionRef,
+      sessionRefsObserved: [...this.sessionRefsObserved],
+      sessionRefChanged: this.sessionRefChanged,
       text: this.text,
       usage: {
         tokens_in: this.tokensIn,
@@ -159,11 +167,13 @@ export class CodexStreamParser {
     const type = event.type
 
     if (type === 'thread.started') {
-      if (
-        typeof event.thread_id === 'string' &&
-        event.thread_id !== '' &&
-        this.sessionRef === null
-      ) {
+      if (typeof event.thread_id === 'string' && event.thread_id.trim() !== '') {
+        if (!this.sessionRefsObserved.includes(event.thread_id)) {
+          this.sessionRefsObserved.push(event.thread_id)
+        }
+        if (this.sessionRef !== null && this.sessionRef !== event.thread_id) {
+          this.sessionRefChanged = true
+        }
         this.sessionRef = event.thread_id
       }
       return 'thread.started'

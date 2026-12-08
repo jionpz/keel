@@ -7,8 +7,10 @@ import type {
   RunSpec,
 } from '../contracts/harness-adapter.js'
 import type {
+  ManagedExecutionProvenance,
   ManagedTicketDecisionRunner,
   ManagedTicketStageInput,
+  ManagedTicketStageOutcome,
   ManagedTicketStageRunner,
   ManagedTicketToolPlan,
   ManagedWorkflowPlanRunner,
@@ -102,9 +104,32 @@ async function runStructured<T>(
   label: string,
   hooks?: RunHooks,
   signal?: AbortSignal,
-): Promise<ResultWithUsage<{ output: T; usage: Usage }>> {
+): Promise<
+  ResultWithUsage<{
+    output: T
+    usage: Usage
+    provenance?: ManagedExecutionProvenance
+  }> & { readonly provenance?: ManagedExecutionProvenance }
+> {
+  const descriptor = adapter.describe()
+  const baseProvenance = (result?: RunResult): ManagedExecutionProvenance => ({
+    harness_id: descriptor.harness_id === 'claude' ? 'claude-code' : descriptor.harness_id,
+    model: spec.model ?? null,
+    native_session_ref: result?.session_ref ?? null,
+    session_refs_observed:
+      result?.session_refs_observed ?? (result?.session_ref ? [result.session_ref] : []),
+    session_ref_changed: result?.session_ref_changed ?? false,
+    failover_trace: [],
+  })
   const started = await adapter.startRun(spec, hooks)
-  if (!started.ok) return { ok: false, error: started.error, usage: ZERO_USAGE }
+  if (!started.ok) {
+    return {
+      ok: false,
+      error: started.error,
+      usage: ZERO_USAGE,
+      provenance: baseProvenance(),
+    }
+  }
   try {
     const result = await awaitTicketResult(
       adapter,
@@ -112,7 +137,7 @@ async function runStructured<T>(
       spec.limits.wall_clock_s * 1000,
       signal,
     )
-    if (result === null)
+    if (result === null) {
       return {
         ok: false,
         error: makeError(
@@ -120,9 +145,19 @@ async function runStructured<T>(
           signal?.aborted ? `${label} 控制层已撤回执行` : `${label} wall clock`,
         ),
         usage: ZERO_USAGE,
+        provenance: baseProvenance(),
       }
-    if (!result.ok) return { ok: false, error: result.error, usage: ZERO_USAGE }
-    if (result.value.status !== 'SUCCEEDED')
+    }
+    if (!result.ok) {
+      return {
+        ok: false,
+        error: result.error,
+        usage: ZERO_USAGE,
+        provenance: baseProvenance(),
+      }
+    }
+    const provenance = baseProvenance(result.value)
+    if (result.value.status !== 'SUCCEEDED') {
       return {
         ok: false,
         error: makeError(
@@ -130,10 +165,12 @@ async function runStructured<T>(
           `${label} harness ${result.value.status}`,
         ),
         usage: result.value.usage,
+        provenance,
       }
+    }
     const rawText = result.value.text ?? ''
     const parsed = extractJson(rawText)
-    if (!parsed.ok)
+    if (!parsed.ok) {
       return {
         ok: false,
         error: makeError(
@@ -141,8 +178,17 @@ async function runStructured<T>(
           `post_validate JSON 提取失败：${rawText.trim() === '' ? '输出为空' : parsed.reason}`,
         ),
         usage: result.value.usage,
+        provenance,
       }
-    return { ok: true, value: { output: parsed.value as T, usage: result.value.usage } }
+    }
+    return {
+      ok: true,
+      value: {
+        output: parsed.value as T,
+        usage: result.value.usage,
+        provenance,
+      },
+    }
   } finally {
     await adapter.dispose(started.value)
   }
@@ -155,18 +201,21 @@ export function ticketWorkerFromAdapter(
   const descriptor = adapter.describe()
   const harness = descriptor.harness_id === 'claude' ? 'claude-code' : descriptor.harness_id
   const toolInventory = descriptor.tool_inventory ?? []
-  const run: ManagedTicketStageRunner = (input: ManagedTicketStageInput) =>
-    runStructured<ManagedTicketStageResult>(
+  const run: ManagedTicketStageRunner = async (
+    input: ManagedTicketStageInput,
+  ): Promise<ManagedTicketStageOutcome> => {
+    const runKey = input.execution?.execution_id ?? input.attempt_id
+    return runStructured<ManagedTicketStageResult>(
       adapter,
       {
         run: {
-          run_id: input.attempt_id,
+          run_id: runKey,
           task_id: input.task_id,
           stage: STAGE_MAP[input.stage],
           role: roleForTicketRole(input.tool_plan.role),
-          attempt: 1,
+          attempt: input.execution?.attempt ?? 1,
         },
-        idempotency_key: input.attempt_id,
+        idempotency_key: runKey,
         workspace: {
           path: input.workspace_path,
           repo_id: input.repo_id,
@@ -189,6 +238,7 @@ export function ticketWorkerFromAdapter(
       input.onProgress === undefined ? undefined : { onProgress: input.onProgress },
       input.signal,
     )
+  }
   const decide: ManagedTicketDecisionRunner = (input) =>
     runStructured<TianwenDecision>(
       adapter,

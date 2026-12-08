@@ -1,6 +1,10 @@
 import type { PoolClient } from 'pg'
 import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
-import type { ManagedActionOutboxClaim, ManagedTicketTask } from '../../contracts/managed.js'
+import type {
+  ManagedActionOutboxClaim,
+  ManagedTicketStageRecord,
+  ManagedTicketTask,
+} from '../../contracts/managed.js'
 import type {
   PullRequestFile,
   PullRequestStateGateway,
@@ -14,11 +18,11 @@ import {
 } from '../../shared/redline-policy.js'
 import { enqueueMergeActionIntent, getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
+import { verifyStageEvidenceRecord } from './execution-identity.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { changedFiles, diffDigest, inspectTicketWorktree, isAncestor } from './ticket-workspace.js'
 
-const SHA256 = /^[a-f0-9]{64}$/
 const GIT_SHA = /^[a-f0-9]{40}$/
 
 function objectRecord(value: unknown): Record<string, unknown> | null {
@@ -65,15 +69,41 @@ export async function findQualifyingReviewStage(
   expectedDiffDigest: string,
   requiredDigest?: string | null,
 ): Promise<Result<QualifyingReviewGate>> {
+  const taskRow = (
+    await c.query<
+      Pick<ManagedTicketTask, 'id' | 'package_digest' | 'baseline_commit' | 'control_generation'>
+    >(
+      `SELECT id, package_digest, baseline_commit, control_generation
+       FROM managed_ticket_task
+       WHERE id=$1
+       LIMIT 1`,
+      [taskId],
+    )
+  ).rows[0]
+  if (taskRow === undefined) {
+    return err(makeError('NOT_FOUND', '找不到关联 ticket task'))
+  }
   const row = (
-    await c.query<{
-      id: string
-      output_commit: string | null
-      evidence_digest: string | null
-      result: unknown
-      evidence: unknown
-    }>(
-      `SELECT id, output_commit, evidence_digest, result, evidence
+    await c.query<
+      Pick<
+        ManagedTicketStageRecord,
+        | 'id'
+        | 'task_id'
+        | 'stage'
+        | 'attempt'
+        | 'status'
+        | 'package_digest'
+        | 'baseline_commit'
+        | 'input_commit'
+        | 'output_commit'
+        | 'output_digest'
+        | 'evidence_digest'
+        | 'result'
+        | 'evidence'
+      >
+    >(
+      `SELECT id, task_id, stage, attempt, status, package_digest, baseline_commit,
+              input_commit, output_commit, output_digest, evidence_digest, result, evidence
        FROM managed_ticket_stage
        WHERE task_id=$1
          AND stage='review'
@@ -86,10 +116,15 @@ export async function findQualifyingReviewStage(
   if (row === undefined) {
     return err(makeError('STALE_EVIDENCE', '缺少已完成的独立 review 阶段证据'))
   }
-  if (row.output_commit !== headSha) {
-    return err(makeError('STALE_EVIDENCE', 'review 证据提交与当前 PR head SHA 不一致'))
-  }
-  if (row.evidence_digest === null || !SHA256.test(row.evidence_digest)) {
+  const verified = verifyStageEvidenceRecord({
+    record: row,
+    task: taskRow,
+    expectedStage: 'review',
+    expectedOutputCommit: headSha,
+    expectedDiffDigest,
+  })
+  if (!verified.ok) return verified
+  if (row.evidence_digest === null) {
     return err(makeError('STALE_EVIDENCE', 'review 证据缺少有效 SHA256 摘要'))
   }
   if (
@@ -98,10 +133,6 @@ export async function findQualifyingReviewStage(
     row.evidence_digest !== requiredDigest
   ) {
     return err(makeError('STALE_EVIDENCE', 'review 证据摘要与 merge_pr 意图不一致'))
-  }
-  const gitEvidence = objectRecord(objectRecord(row.evidence)?.git)
-  if (gitEvidence?.diff_digest !== expectedDiffDigest) {
-    return err(makeError('STALE_EVIDENCE', 'review 证据 diff_digest 与当前工作树不一致'))
   }
   if (hasOpenFindings(row.result)) {
     return err(makeError('STAGE_GATE_FAILED', 'review 仍存在未关闭的 finding，拒绝自动合并'))

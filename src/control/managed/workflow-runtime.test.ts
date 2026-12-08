@@ -26,8 +26,12 @@ import { runCheckGatewayOnce } from './check-gateway.js'
 import { answerCheckReobservation, requestCheckReobservation } from './check-recovery.js'
 import { listCheckEvidence } from './check-store.js'
 import { answerManagedTicketDecision, recordDelegationPolicy } from './decision-store.js'
+import { computeStagePolicyDigest } from './execution-identity.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
+import { elevatedReviewSnapshotFromHandoff } from './ticket-context.js'
 import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
+import { loadTicketPackage, workflowEvidenceTarget } from './ticket-gates.js'
+import { stageGateDigest } from './ticket-protocol.js'
 import { type ManagedTicketWorker, tickManagedTicket } from './ticket-runtime.js'
 import { claimManagedTicketTask, withManagedTicketClaim } from './ticket-store.js'
 import { diffDigest } from './ticket-workspace.js'
@@ -2228,39 +2232,56 @@ describe('managed workflow runtime', () => {
 
     const node = await nodeRow(seeded.workflowId, 'ticket-1')
     const ticket = await asRole('keel_control', (c) =>
-      c.query<{ baseline_commit: string; current_stage: string }>(
-        'SELECT baseline_commit,current_stage FROM managed_ticket_task WHERE id=$1',
+      c.query<{
+        baseline_commit: string
+        current_stage: string
+        package_digest: string
+        handoff: unknown
+      }>(
+        'SELECT baseline_commit,current_stage,package_digest,handoff FROM managed_ticket_task WHERE id=$1',
         [node.ticket_task_id],
       ),
     )
     const task = ticket.rows[0]
     if (task === undefined) throw new Error('缺少 ticket task')
     expect(task.current_stage).toBe('verify')
+    const loadedPkg = await asRole('keel_control', (c) => loadTicketPackage(c, task.package_digest))
+    if (!loadedPkg.ok) throw new Error(loadedPkg.error.detail)
     const worktree = join(seeded.worktreeRoot, `${seeded.workflowId.slice(0, 8)}-ticket-1`)
     const current = await head(worktree)
     const diff = await diffDigest(worktree, task.baseline_commit, current)
     if (!diff.ok) throw new Error(diff.error.detail)
-    const routePackage = fixtureRoutePackage({ completionTarget: 'branch_ready' })
-    const verifyDefinition = routePackage.stage_templates.find((entry) => entry.stage === 'verify')
+    const verifyDefinition = loadedPkg.value.package.stages.find(
+      (entry) => entry.stage === 'verify',
+    )
     if (verifyDefinition === undefined) throw new Error('缺少 verify stage')
-    const stageDigest = sha256CanonicalJson({
-      content_digest: verifyDefinition.content_digest,
-      gate: sha256Text(verifyDefinition.gate),
-      tool_profile: verifyDefinition.tool_profile,
+    const stageDigest = stageGateDigest(verifyDefinition)
+    const policyDigest = computeStagePolicyDigest({
+      stageDefinition: verifyDefinition,
+      toolPolicyDigest: loadedPkg.value.package.tool_policy?.content_digest ?? null,
+      verificationDigest: null,
+      repoCommitPolicy: {},
+      protectedPaths: null,
+      autonomyPreset: 'conservative',
+      elevatedReview: elevatedReviewSnapshotFromHandoff(task.handoff),
     })
     const nodeBinding = sha256CanonicalJson({
       ticket_id: 'JT-TEST-1',
       scope_paths: node.scope_paths,
       acceptance: node.acceptance,
     })
-    const targetDigest = sha256CanonicalJson({
+    const targetDigest = workflowEvidenceTarget({
       stage: 'verify',
-      node_binding: nodeBinding,
-      stage_digest: stageDigest,
-      input_commit: current,
-      diff_digest: diff.value,
+      nodeBinding,
+      stageDigest,
+      inputCommit: current,
+      diffDigest: diff.value,
       branch: '',
+      packageDigest: task.package_digest,
+      policyDigest,
     })
+    const reusedResult = { status: 'completed', stage: 'verify' }
+    const reusedEvidence = { reused: true }
     const evidenceResult = await asRole('keel_control', (c) =>
       insertWorkflowEvidence(c, {
         workflow_id: seeded.workflowId,
@@ -2272,10 +2293,10 @@ describe('managed workflow runtime', () => {
         stage_digest: stageDigest,
         branch: '',
         target_digest: targetDigest,
-        result_digest: sha256CanonicalJson({ reused: true }),
-        evidence_digest: sha256CanonicalJson({ fixture: true }),
-        result: { status: 'completed', stage: 'verify' },
-        evidence: { reused: true },
+        result_digest: sha256CanonicalJson(reusedResult),
+        evidence_digest: sha256CanonicalJson(reusedEvidence),
+        result: reusedResult,
+        evidence: reusedEvidence,
       }),
     )
     expect(evidenceResult.id).toBeTruthy()

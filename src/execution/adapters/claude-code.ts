@@ -21,13 +21,14 @@ import type { CapabilityId } from '../../shared/ids.js'
 import { sanitizeHostExecutorEnv } from '../host-env.js'
 import {
   BaseCliHarnessAdapter,
+  CLI_PROGRESS_THROTTLE_MS,
   type CliAdapterOptions,
   type CliRunState,
   createCliProgressTracker,
   renderContextPrompt,
   spawnCliProcess,
 } from './base-cli-adapter.js'
-import { parseClaudeStream } from './claude-code-parse.js'
+import { type ClaudeProgressEvent, ClaudeStreamParser } from './claude-code-parse.js'
 import { tierOf } from './tier.js'
 
 /**
@@ -179,9 +180,11 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       tools,
     }
     const argv = buildClaudeArgv(spec, argvOpts)
-    const progress = createCliProgressTracker<{ readonly kind: string; readonly at: number }>(
+    const parser = new ClaudeStreamParser()
+    const progress = createCliProgressTracker<ClaudeProgressEvent>(
       hooks,
       'message_update',
+      CLI_PROGRESS_THROTTLE_MS,
     )
 
     const proc = await spawnCliProcess(
@@ -190,18 +193,20 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       spec.workspace.path,
       this.opts.spawnFn,
       (p) => progress.onSpawn(p, state, true),
-      undefined,
+      (chunk) => {
+        for (const event of parser.push(chunk)) progress.emit(event)
+      },
       this.opts.env,
     )
 
     state.proc = null
+    const parsed = parser.end()
 
     if (state.aborted) {
       // 中断前的已花用量（issue #74）：stdout 由 run() 完整收集，中断后仍可解析。
       // 有 result 且带聚合值 → 以它为准（避免与 assistant 求和重复计数）；
       // result 存在但用量全空（畸形 / 被裁剪）→ 回退已见到的 assistant 累加值。
       // 两者都没有 → null + unavailable，不补 0（docs/08-cross-cutting.md §3.1）。
-      const parsed = parseClaudeStream(proc.stdout)
       const hasAggregate =
         parsed.usage.tokens_in !== null ||
         parsed.usage.tokens_out !== null ||
@@ -211,11 +216,11 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
         text: null,
         proposals: [],
         usage: hasAggregate ? parsed.usage : parsed.partialUsage,
-        session_ref: null,
+        session_ref: parsed.sessionRef,
+        session_refs_observed: parsed.sessionRefsObserved,
+        session_ref_changed: parsed.sessionRefChanged,
       })
     }
-
-    const parsed = parseClaudeStream(proc.stdout)
 
     if (proc.code !== 0) {
       const stdoutDetail =
@@ -250,6 +255,8 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       proposals: [],
       usage: parsed.usage,
       session_ref: parsed.sessionRef,
+      session_refs_observed: parsed.sessionRefsObserved,
+      session_ref_changed: parsed.sessionRefChanged,
     })
   }
 }

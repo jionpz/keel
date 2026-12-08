@@ -1,6 +1,8 @@
 import type { PoolClient } from 'pg'
+import type { ManagedTicketStageRecord, ManagedTicketTask } from '../../contracts/managed.js'
 import type { Usage } from '../../contracts/types.js'
 import type { VerifiedObservedFact } from './decision-acceptor.js'
+import { verifyStageEvidenceRecord } from './execution-identity.js'
 
 export interface TaskBudgetUsage {
   readonly attempts: number
@@ -87,32 +89,61 @@ export async function readTaskAvailableEvidence(
   if (input.diffDigest !== undefined && SHA256.test(input.diffDigest)) {
     tags.add('diff')
   }
-  const stages = await c.query<{
-    stage: string
-    status: string
-    output_commit: string | null
-    evidence_digest: string | null
-    result: unknown
-    evidence: unknown
-  }>(
-    `SELECT stage, status, output_commit, evidence_digest, result, evidence
-     FROM managed_ticket_stage
-     WHERE task_id=$1 AND status IN ('SUCCEEDED','REUSED')
-     ORDER BY attempt DESC, started_at DESC`,
-    [input.taskId],
-  )
-  for (const row of stages.rows) {
-    if (input.headSha !== undefined && row.output_commit !== input.headSha) continue
-    if (row.evidence_digest === null || !SHA256.test(row.evidence_digest)) continue
-    const git = objectRecord(objectRecord(row.evidence)?.git)
-    if (typeof git?.diff_digest === 'string' && SHA256.test(git.diff_digest)) {
-      tags.add('diff')
-    }
-    if (row.stage === 'verify') {
-      tags.add('verify')
-      tags.add('verification')
-    } else if (row.stage === 'review' && !hasOpenFindings(row.result)) {
-      tags.add('review')
+  const taskRow = (
+    await c.query<
+      Pick<ManagedTicketTask, 'id' | 'package_digest' | 'baseline_commit' | 'control_generation'>
+    >(
+      `SELECT id, package_digest, baseline_commit, control_generation
+       FROM managed_ticket_task
+       WHERE id=$1`,
+      [input.taskId],
+    )
+  ).rows[0]
+  if (taskRow !== undefined) {
+    const stages = await c.query<
+      Pick<
+        ManagedTicketStageRecord,
+        | 'id'
+        | 'task_id'
+        | 'stage'
+        | 'attempt'
+        | 'status'
+        | 'package_digest'
+        | 'baseline_commit'
+        | 'input_commit'
+        | 'output_commit'
+        | 'output_digest'
+        | 'evidence_digest'
+        | 'result'
+        | 'evidence'
+      >
+    >(
+      `SELECT id, task_id, stage, attempt, status, package_digest, baseline_commit,
+              input_commit, output_commit, output_digest, evidence_digest, result, evidence
+       FROM managed_ticket_stage
+       WHERE task_id=$1 AND status IN ('SUCCEEDED','REUSED')
+       ORDER BY attempt DESC, started_at DESC`,
+      [input.taskId],
+    )
+    for (const row of stages.rows) {
+      if (input.headSha !== undefined && row.output_commit !== input.headSha) continue
+      const verified = verifyStageEvidenceRecord({
+        record: row,
+        task: taskRow,
+        ...(input.headSha === undefined ? {} : { expectedOutputCommit: input.headSha }),
+        ...(input.diffDigest === undefined ? {} : { expectedDiffDigest: input.diffDigest }),
+      })
+      if (!verified.ok) continue
+      const git = objectRecord(objectRecord(row.evidence)?.git)
+      if (typeof git?.diff_digest === 'string' && SHA256.test(git.diff_digest)) {
+        tags.add('diff')
+      }
+      if (row.stage === 'verify') {
+        tags.add('verify')
+        tags.add('verification')
+      } else if (row.stage === 'review' && !hasOpenFindings(row.result)) {
+        tags.add('review')
+      }
     }
   }
   const checks = await c.query<{

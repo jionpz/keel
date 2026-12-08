@@ -19,7 +19,7 @@ import { CLAUDE_CAPABILITIES } from '../execution/adapters/claude-code.js'
 import { CODEX_CAPABILITIES } from '../execution/adapters/codex.js'
 import { OMP_CAPABILITIES } from '../execution/adapters/omp.js'
 import { PI_CAPABILITIES } from '../execution/adapters/pi.js'
-import { tierOf } from '../execution/adapters/tier.js'
+import { HARNESS_GATE_SUPPORT_MATRIX, tierOf } from '../execution/adapters/tier.js'
 import {
   checkElevatedReviewProfiles,
   loadModelRoutingSettings,
@@ -798,6 +798,12 @@ export async function collectDoctorReport(
     )
   if (!selected.available)
     blockers.push(`选定 Harness（${HARNESS_LABEL[selected.id]}）不可用：${selected.binary}`)
+  const gateSpec = HARNESS_GATE_SUPPORT_MATRIX[selected.id]
+  if (gateSpec === undefined || !gateSpec.supportsUntrustedWorkspace) {
+    blockers.push(
+      `选定 Harness（${HARNESS_LABEL[selected.id]}）未通过阶段门禁支持矩阵校验，拒绝不可验证交付`,
+    )
+  }
   if (selected.credentials.status === 'missing')
     blockers.push(
       `选定 Harness（${HARNESS_LABEL[selected.id]}）模型或凭据不可用：${selected.credentials.method}`,
