@@ -5,6 +5,7 @@ import type {
   ManagedActionGatewayResult,
   ManagedActionOutboxClaim,
   ManagedActionOutboxRecord,
+  ManagedTicketStageRecord,
 } from '../../contracts/managed.js'
 import type {
   PullRequestFile,
@@ -18,6 +19,10 @@ import {
   type RenderedMergeCommitMessage,
   renderMergeCommitMessage,
 } from '../../shared/commit-policy.js'
+import {
+  parseProjectVerificationBinding,
+  projectVerificationDigest,
+} from '../../shared/project-verification.js'
 import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
 import {
   markReconciledMergeSuccess,
@@ -45,6 +50,7 @@ import {
 } from './action-store.js'
 import { readTaskAvailableEvidence, readTaskBudgetUsage } from './budget-evidence.js'
 import { listDelegationPoliciesInTx } from './decision-store.js'
+import { verifyStageEvidenceRecord } from './execution-identity.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
 import {
   downgradeMergeClaimOnRedline,
@@ -315,6 +321,94 @@ async function validateMergeIntentEvidence(
         claim.intent.review_evidence_digest,
       )
       if (!review.ok) return review
+      const verifyRow = (
+        await c.query<
+          Pick<
+            ManagedTicketStageRecord,
+            | 'id'
+            | 'task_id'
+            | 'stage'
+            | 'attempt'
+            | 'status'
+            | 'package_digest'
+            | 'baseline_commit'
+            | 'input_commit'
+            | 'output_commit'
+            | 'output_digest'
+            | 'evidence_digest'
+            | 'result'
+            | 'evidence'
+          >
+        >(
+          `SELECT id, task_id, stage, attempt, status, package_digest, baseline_commit,
+                  input_commit, output_commit, output_digest, evidence_digest, result, evidence
+           FROM managed_ticket_stage
+           WHERE task_id=$1
+             AND stage='verify'
+             AND status IN ('SUCCEEDED','REUSED')
+           ORDER BY attempt DESC, started_at DESC
+           LIMIT 1`,
+          [task.id],
+        )
+      ).rows[0]
+      if (verifyRow === undefined) {
+        return err(makeError('STAGE_GATE_FAILED', 'merge_pr 缺少已完成的 verify 阶段证据'))
+      }
+      const verifiedVerify = verifyStageEvidenceRecord({
+        record: verifyRow,
+        task,
+        expectedStage: 'verify',
+        expectedOutputCommit: claim.intent.head_sha,
+        expectedDiffDigest: diffValue,
+      })
+      if (!verifiedVerify.ok) return verifiedVerify
+      const binding = parseProjectVerificationBinding(task.project_verification)
+      if (!binding.ok) return binding
+      const verifyEvObj =
+        verifyRow.evidence !== null &&
+        typeof verifyRow.evidence === 'object' &&
+        !Array.isArray(verifyRow.evidence)
+          ? (verifyRow.evidence as Record<string, unknown>)
+          : null
+      const projectVerif =
+        verifyEvObj?.project_verification !== null &&
+        typeof verifyEvObj?.project_verification === 'object' &&
+        !Array.isArray(verifyEvObj?.project_verification)
+          ? (verifyEvObj.project_verification as Record<string, unknown>)
+          : null
+      if (binding.value !== null) {
+        if (
+          projectVerif?.status !== 'executed' ||
+          projectVerif.contract_digest !== projectVerificationDigest(binding.value)
+        ) {
+          return err(
+            makeError(
+              'STAGE_GATE_FAILED',
+              '任务绑定了项目验证契约，verify 必须实际执行并匹配 contract_digest 后才允许 merge_pr',
+            ),
+          )
+        }
+      } else {
+        const verifyResObj =
+          verifyRow.result !== null &&
+          typeof verifyRow.result === 'object' &&
+          !Array.isArray(verifyRow.result)
+            ? (verifyRow.result as Record<string, unknown>)
+            : null
+        const checksArr = Array.isArray(verifyResObj?.checks) ? verifyResObj.checks : []
+        const hasPassingCheck =
+          checksArr.length > 0 &&
+          checksArr.every(
+            (chk) =>
+              typeof chk === 'object' &&
+              chk !== null &&
+              (chk as Record<string, unknown>).passed === true &&
+              (chk as Record<string, unknown>).exit_code === 0,
+          )
+        if (!hasPassingCheck) {
+          return err(makeError('STAGE_GATE_FAILED', 'verify 缺少有效的通过 checks 证据'))
+        }
+      }
       const check = await c.query<{ pr_number: number }>(
         `SELECT pr_number FROM managed_check_target
        WHERE task_id=$1

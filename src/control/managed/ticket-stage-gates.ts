@@ -20,6 +20,7 @@ import {
 import type { RepoActionBinding } from './action-store.js'
 import { hasDelegatedScopeExpansionAuthority } from './autonomy-policy.js'
 import { listDelegationPoliciesInTx } from './decision-store.js'
+import { computeCanonicalExecutionId } from './execution-identity.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
 import { buildTicketContext } from './ticket-context.js'
 import {
@@ -777,7 +778,17 @@ export async function validateReviewStageResult(input: {
     })
     if (governance.tier === 'elevated') {
       const passContextIds: string[] = []
+      const passExecutionIds: string[] = []
       for (let pass = 1; pass <= governance.passes; pass++) {
+        if (stageInput.signal?.aborted) {
+          elevatedUnavailable = {
+            head_sha: after.head,
+            profile: governance.profile,
+            pass,
+            reason: '控制代次或租约状态已变更，撤回加审 pass',
+          }
+          break
+        }
         const elevatedContext = await asRole('keel_control', (c) =>
           buildTicketContext(
             c,
@@ -798,9 +809,31 @@ export async function validateReviewStageResult(input: {
             },
           ),
         )
+        const elevatedPassExecutionId =
+          stageInput.execution === undefined
+            ? undefined
+            : computeCanonicalExecutionId({
+                workflowId: stageInput.execution.workflow_id,
+                ticketId: stageInput.execution.ticket_id,
+                taskId: claim.task.id,
+                stage: 'review',
+                stageId,
+                attempt: stageInput.execution.attempt,
+                controlGeneration: stageInput.execution.control_generation,
+                leaseToken: stageInput.execution.lease_token,
+                packageDigest: stageInput.execution.package_digest,
+                policyDigest: stageInput.execution.policy_digest,
+                inputCommit,
+                harnessId: plan.harness,
+                elevatedPass: pass,
+              })
         let elevatedOutcome: Awaited<ReturnType<ManagedTicketStageWorker['run']>> | null = null
         let elevatedThrown: string | null = null
         for (let elevatedAttempt = 1; elevatedAttempt <= 2; elevatedAttempt++) {
+          if (stageInput.signal?.aborted) {
+            elevatedThrown = '控制代次或租约状态已变更，撤回加审尝试'
+            break
+          }
           elevatedThrown = null
           try {
             elevatedOutcome = await stageWorker.run({
@@ -811,6 +844,15 @@ export async function validateReviewStageResult(input: {
                   : `${stageId}:elevated:${pass}:retry-${elevatedAttempt - 1}`,
               context: elevatedContext,
               model_profile_override: governance.profile,
+              ...(stageInput.execution === undefined || elevatedPassExecutionId === undefined
+                ? {}
+                : {
+                    execution: {
+                      ...stageInput.execution,
+                      stage_id: `${stageId}:elevated:${pass}`,
+                      execution_id: elevatedPassExecutionId,
+                    },
+                  }),
             })
           } catch (error) {
             elevatedThrown = error instanceof Error ? error.message : '加审执行异常'
@@ -915,6 +957,7 @@ export async function validateReviewStageResult(input: {
           break
         }
         passContextIds.push(elevatedContext.context_id)
+        if (elevatedPassExecutionId !== undefined) passExecutionIds.push(elevatedPassExecutionId)
       }
       if (finalResult.status === 'completed' && elevatedUnavailable === null) {
         elevatedGate = {
@@ -922,6 +965,7 @@ export async function validateReviewStageResult(input: {
           required_passes: governance.passes,
           completed_passes: governance.passes,
           pass_context_ids: passContextIds,
+          ...(passExecutionIds.length > 0 ? { pass_execution_ids: passExecutionIds } : {}),
           matched_files: [...governance.matchedFiles],
           reviewed_commit: after.head,
           diff_digest: changedDiffDigest,
@@ -956,6 +1000,18 @@ export async function validateReviewStageResult(input: {
     !rework && reviewOutput !== undefined
       ? await (async () => {
           const executeHarness = await asRole('keel_control', async (c) => {
+            const stageRow = await c.query<{ harness: string | null }>(
+              `SELECT evidence->'execution_identity'->>'harness_id' AS harness
+               FROM managed_ticket_stage
+               WHERE task_id=$1
+                 AND stage='execute'
+                 AND status IN ('SUCCEEDED','REUSED')
+                 AND output_commit=$2
+               ORDER BY attempt DESC, started_at DESC
+               LIMIT 1`,
+              [claim.task.id, after.head],
+            )
+            if (stageRow.rows[0]?.harness) return stageRow.rows[0].harness
             const row = await c.query<{ harness: string | null }>(
               `SELECT payload->'toolPlan'->>'harness' AS harness
                FROM managed_ticket_event

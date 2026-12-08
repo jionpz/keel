@@ -164,7 +164,9 @@ export class OmpAdapter extends BaseCliHarnessAdapter {
         text: null,
         proposals: [],
         usage: parsed.usage,
-        session_ref: null,
+        session_ref: parsed.sessionRef,
+        session_refs_observed: parsed.sessionRefsObserved,
+        session_ref_changed: parsed.sessionRefChanged,
       })
     }
 
@@ -187,6 +189,8 @@ export class OmpAdapter extends BaseCliHarnessAdapter {
       proposals: [],
       usage: parsed.usage,
       session_ref: parsed.sessionRef,
+      session_refs_observed: parsed.sessionRefsObserved,
+      session_ref_changed: parsed.sessionRefChanged,
     })
   }
 }

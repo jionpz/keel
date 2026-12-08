@@ -505,6 +505,17 @@ export async function verifyWorktreeCommitProvenance(input: {
       checkpoint.task_id !== task.id ||
       checkpoint.package_digest !== task.package_digest ||
       checkpoint.baseline_commit !== task.baseline_commit ||
+      !Number.isInteger(checkpoint.control_generation) ||
+      checkpoint.control_generation < 0 ||
+      checkpoint.control_generation > Number(task.control_generation) ||
+      (previous.length > 0 &&
+        !previous.some(
+          (record) =>
+            record.id === checkpoint.stage_id &&
+            record.stage === 'execute' &&
+            record.attempt === checkpoint.attempt &&
+            record.package_digest === task.package_digest,
+        )) ||
       !expectedInputMatches ||
       checkpoint.branch !== worktree.branch ||
       checkpoint.head_commit !== worktree.head ||

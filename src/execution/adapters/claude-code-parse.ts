@@ -11,11 +11,22 @@
  * 会话文件可能没落盘（OMP 实测课，对 Claude 同样适用）。
  */
 
+import type { ProgressEvent as RunProgressEvent } from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
 
+export type ClaudeProgressKind = 'system' | 'assistant' | 'message_update' | 'result'
+
+export interface ClaudeProgressEvent extends RunProgressEvent {
+  readonly kind: ClaudeProgressKind
+}
+
 export interface ParsedClaudeRun {
-  /** `type=result` 的 `session_id`；缺则 null，不从别处编造 */
+  /** 从 `system/init` 或 `type=result` 等事件观测到的 `session_id`；缺则 null，不从别处编造 */
   readonly sessionRef: string | null
+  /** 流中去重记录的全部原生 `session_id`（按首次出现顺序） */
+  readonly sessionRefsObserved: readonly string[]
+  /** 单次执行期间原生 `session_id` 是否发生过变更 */
+  readonly sessionRefChanged: boolean
   /** `type=result` 的 `result` 文本；缺或非字符串为 null */
   readonly text: string | null
   readonly usage: Usage
@@ -73,94 +84,137 @@ function sumAssistantUsage(byMessage: ReadonlyMap<string, ClaudeUsage>): Usage {
 }
 
 /**
- * 解析完整的 stream-json / NDJSON 输出。
+ * 增量解析 Claude Code `--output-format stream-json` NDJSON 事件流。
  *
- * 文本、费用、session 只认文档所述末行（或流中）`type=result`。
- * 中间 `assistant` / `stream_event` 的增量**不**当作终态文本 ——
- * 否则会把 partial 当成 post_validate 输入。
+ * `push()` 按行增量发出 `ClaudeProgressEvent`（供 `CAP-STREAM` 实时保活与遥测），
+ * 并在不丢失前置 `system/init` 会话 ID 的前提下记录会话变更；`end()` 返回终态结果。
  */
-export function parseClaudeStream(stdout: string): ParsedClaudeRun {
-  let sessionRef: string | null = null
-  let text: string | null = null
-  let sawResult = false
-  let isError = false
-  const nonJsonLines: string[] = []
-  let costUsd: number | null = null
-  let tokensIn: number | null = null
-  let tokensOut: number | null = null
+export class ClaudeStreamParser {
+  private buffer = ''
+  private sessionRef: string | null = null
+  private readonly sessionRefsObserved: string[] = []
+  private sessionRefChanged = false
+  private text: string | null = null
+  private sawResult = false
+  private isError = false
+  private readonly nonJsonLines: string[] = []
+  private costUsd: number | null = null
+  private tokensIn: number | null = null
+  private tokensOut: number | null = null
+  private readonly assistantUsage = new Map<string, ClaudeUsage>()
+  private assistantSeq = 0
 
-  // assistant 消息的用量按消息 id 去重：同一 id 出现多次（流式更新）取最后一次，
-  // 避免把同一次 API 调用重复计数。无 id 时用出现序号作键 —— 无法去重，
-  // 按出现次数累加（宁可这样，也不要丢掉已经发生过的调用）。
-  const assistantUsage = new Map<string, ClaudeUsage>()
-  let assistantSeq = 0
+  constructor(private readonly nowMs: () => number = () => performance.now()) {}
 
-  for (const raw of stdout.split('\n')) {
+  push(chunk: string): ClaudeProgressEvent[] {
+    this.buffer += chunk
+    const events: ClaudeProgressEvent[] = []
+    for (;;) {
+      const newline = this.buffer.indexOf('\n')
+      if (newline < 0) break
+      const line = this.buffer.slice(0, newline)
+      this.buffer = this.buffer.slice(newline + 1)
+      const kind = this.consume(line)
+      if (kind === null) continue
+      events.push({
+        kind,
+        at: this.nowMs(),
+        ...(this.sessionRef === null ? {} : { sessionRef: this.sessionRef }),
+      })
+    }
+    return events
+  }
+
+  end(): ParsedClaudeRun {
+    if (this.buffer.trim() !== '') this.consume(this.buffer)
+    this.buffer = ''
+    return {
+      sessionRef: this.sessionRef,
+      sessionRefsObserved: [...this.sessionRefsObserved],
+      sessionRefChanged: this.sessionRefChanged,
+      text: this.text,
+      usage: {
+        tokens_in: this.tokensIn,
+        tokens_out: this.tokensOut,
+        cost_usd: this.costUsd,
+        // 文档明确 total_cost_usd 是 client-side estimate。
+        // 没有数字时诚实报 unavailable，不用 0 冒充。
+        cost_basis: this.costUsd === null ? 'unavailable' : 'estimated',
+      },
+      partialUsage: sumAssistantUsage(this.assistantUsage),
+      nonJsonLines: this.nonJsonLines,
+      sawResult: this.sawResult,
+      isError: this.isError,
+    }
+  }
+
+  private observeSessionRef(raw: unknown): void {
+    if (typeof raw !== 'string' || raw.trim() === '') return
+    if (!this.sessionRefsObserved.includes(raw)) {
+      this.sessionRefsObserved.push(raw)
+    }
+    if (this.sessionRef !== null && this.sessionRef !== raw) {
+      this.sessionRefChanged = true
+    }
+    this.sessionRef = raw
+  }
+
+  private consume(raw: string): ClaudeProgressKind | null {
     const line = raw.trim()
-    if (line === '') continue
+    if (line === '') return null
     if (!line.startsWith('{')) {
-      nonJsonLines.push(line)
-      continue
+      this.nonJsonLines.push(line)
+      return null
     }
 
     let e: ClaudeResultEvent
     try {
       e = JSON.parse(line) as ClaudeResultEvent
     } catch {
-      nonJsonLines.push(line)
-      continue
+      this.nonJsonLines.push(line)
+      return null
     }
+
+    this.observeSessionRef(e.session_id)
 
     if (e.type === 'assistant') {
-      const id = typeof e.message?.id === 'string' ? e.message.id : `#${assistantSeq++}`
+      const id = typeof e.message?.id === 'string' ? e.message.id : `#${this.assistantSeq++}`
       // 输入是不可信的 CLI 输出：`usage: null` 不是「有 usage」，不能进 Map
       const usage = e.message?.usage
-      if (typeof usage === 'object' && usage !== null) assistantUsage.set(id, usage)
-      continue
+      if (typeof usage === 'object' && usage !== null) this.assistantUsage.set(id, usage)
+      return 'assistant'
     }
 
-    if (e.type !== 'result') continue
+    if (e.type === 'system') return 'system'
+    if (e.type === 'stream_event') return 'message_update'
+    if (e.type !== 'result') return null
 
-    sawResult = true
-    isError = e.is_error === true
-
-    if (typeof e.session_id === 'string' && e.session_id !== '') {
-      sessionRef = e.session_id
-    } else {
-      sessionRef = null
-    }
+    this.sawResult = true
+    this.isError = e.is_error === true
 
     if (typeof e.result === 'string') {
       const trimmed = e.result.trim()
-      text = trimmed === '' ? null : trimmed
+      this.text = trimmed === '' ? null : trimmed
     } else {
-      text = null
+      this.text = null
     }
 
-    if (typeof e.total_cost_usd === 'number') {
-      costUsd = e.total_cost_usd
-    } else {
-      costUsd = null
-    }
-
-    tokensIn = typeof e.usage?.input_tokens === 'number' ? e.usage.input_tokens : null
-    tokensOut = typeof e.usage?.output_tokens === 'number' ? e.usage.output_tokens : null
+    this.costUsd = typeof e.total_cost_usd === 'number' ? e.total_cost_usd : null
+    this.tokensIn = typeof e.usage?.input_tokens === 'number' ? e.usage.input_tokens : null
+    this.tokensOut = typeof e.usage?.output_tokens === 'number' ? e.usage.output_tokens : null
+    return 'result'
   }
+}
 
-  return {
-    sessionRef,
-    text,
-    usage: {
-      tokens_in: tokensIn,
-      tokens_out: tokensOut,
-      cost_usd: costUsd,
-      // 文档明确 total_cost_usd 是 client-side estimate。
-      // 没有数字时诚实报 unavailable，不用 0 冒充。
-      cost_basis: costUsd === null ? 'unavailable' : 'estimated',
-    },
-    partialUsage: sumAssistantUsage(assistantUsage),
-    nonJsonLines,
-    sawResult,
-    isError,
-  }
+/**
+ * 解析完整的 stream-json / NDJSON 输出。
+ *
+ * 文本与费用只认文档所述末行（或流中）`type=result`。
+ * 中间 `assistant` / `stream_event` 的增量**不**当作终态文本 ——
+ * 否则会把 partial 当成 post_validate 输入。
+ */
+export function parseClaudeStream(stdout: string): ParsedClaudeRun {
+  const parser = new ClaudeStreamParser(() => 0)
+  parser.push(stdout)
+  return parser.end()
 }

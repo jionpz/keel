@@ -12,6 +12,7 @@
 
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { HARNESS_GATE_SUPPORT_MATRIX } from '../../execution/adapters/tier.js'
 import {
   checkElevatedReviewProfiles,
   loadModelRoutingSettings,
@@ -459,9 +460,32 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
     }
   }
 
-  // 5. 模型路由、加强评审与备用模型检查
+  // 5. 模型路由、门禁兼容性、加强评审与备用模型检查
   const selectedHarness = input.selectedHarness ?? 'omp'
   const reviewHarness = input.reviewHarness ?? selectedHarness
+  const selectedGateSpec = HARNESS_GATE_SUPPORT_MATRIX[selectedHarness]
+  const reviewGateSpec = HARNESS_GATE_SUPPORT_MATRIX[reviewHarness]
+  if (selectedGateSpec === undefined || !selectedGateSpec.supportsUntrustedWorkspace) {
+    pushFinding({
+      code: 'harness_gate_incompatible',
+      severity: 'blocker',
+      fact: `选定执行 Harness（${selectedHarness}）未通过托管门禁与非信任工作区兼容矩阵校验`,
+      impact: '无法可靠实施阶段门禁或隔离执行，拒绝默认交付',
+      remediation: '切换至受支持的 Harness（omp / pi / claude / codex）',
+    })
+  }
+  if (
+    reviewHarness !== selectedHarness &&
+    (reviewGateSpec === undefined || !reviewGateSpec.supportsUntrustedWorkspace)
+  ) {
+    pushFinding({
+      code: 'harness_gate_incompatible',
+      severity: 'blocker',
+      fact: `选定评审 Harness（${reviewHarness}）未通过托管门禁与非信任工作区兼容矩阵校验`,
+      impact: '独立评审门禁无法在非信任工作区安全执行',
+      remediation: '切换评审 Harness 至受支持选项（omp / pi / claude / codex）',
+    })
+  }
   if (!input.routing.ok) {
     pushFinding({
       code: 'model_routing_invalid',

@@ -1,5 +1,9 @@
 export interface HostExecutorEnvOptions {
   readonly commitAuthor?: { readonly name: string; readonly email: string }
+  /** 运行时签发的规范执行 ID（写入 KEEL_EXECUTION_ID，不伪造上游原生 Session ID）。 */
+  readonly executionId?: string
+  /** 隔离的 jstack 状态目录（写入 JSTACK_STATE_DIR，避免多任务状态污染）。 */
+  readonly jstackStateDir?: string
 }
 
 const CONTROL_PLANE_ENV_KEYS = new Set([
@@ -79,6 +83,14 @@ export function sanitizeHostExecutorEnv(
     env.GIT_AUTHOR_EMAIL = email
     env.GIT_COMMITTER_NAME = name
     env.GIT_COMMITTER_EMAIL = email
+  }
+  if (options.executionId !== undefined && options.executionId.trim() !== '') {
+    const execId = sanitizeGitValue(options.executionId).trim()
+    if (execId !== '') env.KEEL_EXECUTION_ID = execId
+  }
+  if (options.jstackStateDir !== undefined && options.jstackStateDir.trim() !== '') {
+    const stateDir = sanitizeGitValue(options.jstackStateDir).trim()
+    if (stateDir !== '') env.JSTACK_STATE_DIR = stateDir
   }
   return env
 }

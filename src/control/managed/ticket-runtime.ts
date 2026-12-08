@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
+import { dirname, join } from 'node:path'
 import { makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketStageInput } from '../../contracts/managed.js'
 import type { ProjectCheck } from '../../contracts/project-verification.js'
@@ -18,6 +19,12 @@ import {
 import { getRepoBinding } from './action-store.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import { recheckTicketDecisionAuthority } from './decision-store.js'
+import {
+  buildCanonicalExecutionIdentity,
+  buildManagedExecutionBinding,
+  computeCanonicalExecutionId,
+  computeStagePolicyDigest,
+} from './execution-identity.js'
 import { reconcileLocalStageHeadDrift } from './head-drift.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
 import {
@@ -163,7 +170,12 @@ export async function tickManagedTicket(
   const renewTimer = setInterval(() => {
     if (renewingLease) return
     renewingLease = true
-    void renewManagedTicketLease(claim.task.id, claim.token, leaseSeconds)
+    void renewManagedTicketLease(
+      claim.task.id,
+      claim.token,
+      leaseSeconds,
+      Number(claim.task.control_generation),
+    )
       .catch(() => undefined)
       .finally(() => {
         renewingLease = false
@@ -490,8 +502,18 @@ async function runClaimedManagedTicket(
   }
 
   const elevatedSnapshot = elevatedReviewSnapshotFromHandoff(claim.task.handoff)
+  const policyDigest = computeStagePolicyDigest({
+    stageDefinition,
+    toolPolicyDigest: loaded.value.package.tool_policy?.content_digest ?? null,
+    verificationDigest: verificationDigest ?? null,
+    repoCommitPolicy,
+    protectedPaths: repoBinding?.protected_paths ?? null,
+    autonomyPreset: repoBinding?.autonomy_preset ?? null,
+    elevatedReview: elevatedSnapshot,
+  })
   const inputDigest = sha256CanonicalJson({
     package_digest: claim.task.package_digest,
+    policy_digest: policyDigest,
     stage,
     baseline_commit: claim.task.baseline_commit,
     input_commit: inputCommit,
@@ -532,11 +554,40 @@ async function runClaimedManagedTicket(
       stageDefinition,
       inputCommit,
       inputDigest,
-      verificationDigest === undefined ? undefined : claim.task.package_digest,
+      claim.task.package_digest,
+      policyDigest,
     )
     if (!reused.ok) return reused
     if (reused.value) return ok({ taskId: claim.task.id, status: 'READY', stage })
   }
+
+  const executionId = computeCanonicalExecutionId({
+    workflowId: workflowNode?.workflow_id ?? null,
+    ticketId: claim.task.ticket_id,
+    taskId: claim.task.id,
+    stage,
+    stageId,
+    attempt: claim.attempt,
+    controlGeneration: Number(claim.task.control_generation),
+    leaseToken: claim.token,
+    packageDigest: claim.task.package_digest,
+    policyDigest,
+    inputCommit,
+    harnessId: plan.value.harness,
+  })
+  const executionBinding = buildManagedExecutionBinding({
+    executionId,
+    workflowId: workflowNode?.workflow_id ?? null,
+    ticketId: claim.task.ticket_id,
+    taskId: claim.task.id,
+    stageId,
+    attempt: claim.attempt,
+    controlGeneration: Number(claim.task.control_generation),
+    leaseToken: claim.token,
+    packageDigest: claim.task.package_digest,
+    policyDigest,
+    jstackStateDir: join(dirname(claim.task.worktree_path), '.keel-jstack-state', stageId),
+  })
 
   const context = await asRole('keel_control', (c) =>
     buildTicketContext(
@@ -644,6 +695,10 @@ async function runClaimedManagedTicket(
       stageId,
       stage,
       attempt: claim.attempt,
+      executionId,
+      controlGeneration: Number(claim.task.control_generation),
+      policyDigest,
+      packageDigest: claim.task.package_digest,
       inputCommit,
       inputDigest,
       contextId: context.context_id,
@@ -696,12 +751,13 @@ async function runClaimedManagedTicket(
           await c.query(
             `UPDATE managed_ticket_task
              SET handoff = COALESCE(handoff, '{}'::jsonb) || jsonb_build_object('active_writer', $3::jsonb)
-             WHERE id=$1 AND lease_token=$2 AND status='RUNNING'`,
-            [claim.task.id, claim.token, JSON.stringify(writerInfo)],
+             WHERE id=$1 AND lease_token=$2 AND control_generation=$4 AND status='RUNNING'`,
+            [claim.task.id, claim.token, JSON.stringify(writerInfo), claim.task.control_generation],
           )
           await ticketEvent(c, claim.task.id, 'ManagedTicketWriterSpawned', {
             stageId,
             attempt: claim.attempt,
+            executionId,
             ...writerInfo,
           })
         }).catch(() => console.warn('[managed-ticket] spawn writer write failed', { stageId }))
@@ -714,7 +770,7 @@ async function runClaimedManagedTicket(
           `INSERT INTO managed_ticket_event(task_id,type,payload)
            SELECT t.id,'ManagedTicketProgress',$3::jsonb FROM managed_ticket_task t
            JOIN managed_ticket_stage s ON s.task_id=t.id
-           WHERE t.id=$1 AND t.lease_token=$2 AND t.status='RUNNING'
+           WHERE t.id=$1 AND t.lease_token=$2 AND t.control_generation=$5 AND t.status='RUNNING'
              AND s.id=$4 AND s.status='RUNNING'`,
           [
             claim.task.id,
@@ -722,10 +778,13 @@ async function runClaimedManagedTicket(
             JSON.stringify({
               stageId,
               stage,
+              executionId,
+              ...(event.sessionRef === undefined ? {} : { sessionRef: event.sessionRef }),
               kind: event.kind,
               observedAt: new Date(now).toISOString(),
             }),
             stageId,
+            claim.task.control_generation,
           ],
         ),
       )
@@ -753,6 +812,7 @@ async function runClaimedManagedTicket(
     ...(diagnosticProfileOverride === undefined
       ? {}
       : { model_profile_override: diagnosticProfileOverride }),
+    execution: executionBinding,
   }
   const execution = await runManagedStageExecution({
     worker,
@@ -1043,7 +1103,16 @@ async function runClaimedManagedTicket(
           ...(result.checks === undefined ? {} : { checks: result.checks }),
         }
       : result
+  const stageExecutionIdentity = buildCanonicalExecutionIdentity({
+    binding: executionBinding,
+    stage,
+    baselineCommit: claim.task.baseline_commit,
+    inputCommit,
+    fallbackHarnessId: plan.value.harness,
+    ...(outcome.value.provenance === undefined ? {} : { provenance: outcome.value.provenance }),
+  })
   const evidence = {
+    execution_identity: stageExecutionIdentity,
     git: {
       baseline_commit: claim.task.baseline_commit,
       input_commit: inputCommit,
@@ -1181,27 +1250,53 @@ async function runClaimedManagedTicket(
   } | null = null
   let reviewScopeDelta: readonly string[] = []
   if (stage === 'review') {
-    const reviewGate = await validateReviewStageResult({
-      stageWorker,
-      stageInput,
-      claim,
-      ticketPackage,
-      stageId,
-      initialUsage: stageUsage,
-      initialResult: effectiveResult,
-      evidence,
-      after: after.value,
-      inputCommit,
-      plan: plan.value,
-      recovery,
-      verification,
-      paths,
-      changedDiffDigest: changedDiff.value,
-      repoBinding,
-      workflowNode,
-      elevatedSnapshot,
-      contextId: context.context_id,
-    })
+    const reviewControlAbort = new AbortController()
+    let checkingReviewControl = false
+    const reviewControlTimer = setInterval(() => {
+      if (checkingReviewControl || reviewControlAbort.signal.aborted) return
+      checkingReviewControl = true
+      void asRole('keel_control', (c) =>
+        c.query(
+          `SELECT 1 FROM managed_ticket_task
+           WHERE id=$1 AND status='RUNNING' AND lease_token=$2
+             AND control_generation=$3 AND lease_until > now()`,
+          [claim.task.id, claim.token, claim.task.control_generation],
+        ),
+      )
+        .then((res) => {
+          if (res.rowCount !== 1) reviewControlAbort.abort()
+        })
+        .catch(() => reviewControlAbort.abort())
+        .finally(() => {
+          checkingReviewControl = false
+        })
+    }, 500)
+    let reviewGate: Awaited<ReturnType<typeof validateReviewStageResult>>
+    try {
+      reviewGate = await validateReviewStageResult({
+        stageWorker,
+        stageInput: { ...stageInput, signal: reviewControlAbort.signal },
+        claim,
+        ticketPackage,
+        stageId,
+        initialUsage: stageUsage,
+        initialResult: effectiveResult,
+        evidence,
+        after: after.value,
+        inputCommit,
+        plan: plan.value,
+        recovery,
+        verification,
+        paths,
+        changedDiffDigest: changedDiff.value,
+        repoBinding,
+        workflowNode,
+        elevatedSnapshot,
+        contextId: context.context_id,
+      })
+    } finally {
+      clearInterval(reviewControlTimer)
+    }
     if (!reviewGate.ok) return reviewGate
     if (reviewGate.value.tickResult !== undefined) return ok(reviewGate.value.tickResult)
     finalResult = reviewGate.value.finalResult
@@ -1333,7 +1428,8 @@ async function runClaimedManagedTicket(
         stage === 'land' ? after.value.branch : '',
         finalResult,
         finalEvidence,
-        verificationDigest === undefined ? undefined : claim.task.package_digest,
+        claim.task.package_digest,
+        policyDigest,
       )
       if (
         stage === 'review' &&

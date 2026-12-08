@@ -96,6 +96,10 @@ export interface RunResult {
   readonly usage: Usage
   /** 仅 CAP-RESUME 时非空 */
   readonly session_ref: string | null
+  /** 流中实际观测到的去重原生 session ID 列表（按首次出现顺序）；无则为空 */
+  readonly session_refs_observed?: readonly string[]
+  /** 同一执行过程中是否发生过原生 session ID 变更 */
+  readonly session_ref_changed?: boolean
 }
 
 export interface FileChange {

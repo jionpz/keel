@@ -190,7 +190,9 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
         text: null,
         proposals: [],
         usage: parsed.usage,
-        session_ref: null,
+        session_ref: parsed.sessionRef,
+        session_refs_observed: parsed.sessionRefsObserved,
+        session_ref_changed: parsed.sessionRefChanged,
       })
     }
 
@@ -203,6 +205,8 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
           proposals: [],
           usage: parsed.usage,
           session_ref: parsed.sessionRef,
+          session_refs_observed: parsed.sessionRefsObserved,
+          session_ref_changed: parsed.sessionRefChanged,
         })
       }
       return err(makeError('HARNESS_UNAVAILABLE', `pi 退出码 ${proc.code}：${detail}`))
@@ -269,6 +273,8 @@ export class PiAdapter extends BaseCliHarnessAdapter<PiRunState> {
       proposals: [],
       usage: parsed.usage,
       session_ref: parsed.sessionRef,
+      session_refs_observed: parsed.sessionRefsObserved,
+      session_ref_changed: parsed.sessionRefChanged,
     })
   }
 }

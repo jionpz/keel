@@ -268,31 +268,40 @@ export async function withManagedTicketClaim<T>(
   return asRole('keel_control', async (c) => {
     const locked = await c.query(
       `SELECT id FROM managed_ticket_task
-       WHERE id=$1 AND status='RUNNING' AND lease_token=$2 AND lease_until > clock_timestamp()
+       WHERE id=$1 AND status='RUNNING' AND lease_token=$2
+         AND control_generation=$3 AND lease_until > clock_timestamp()
        FOR UPDATE`,
-      [claim.task.id, claim.token],
+      [claim.task.id, claim.token, claim.task.control_generation],
     )
     if (locked.rowCount !== 1)
-      return err(makeError('CONFLICT', 'managed ticket lease 已过期或被其他 worker 替代'))
+      return err(
+        makeError(
+          'CONFLICT',
+          'managed ticket lease 或 control_generation 已过期或被其他 worker 替代',
+        ),
+      )
     return ok(await fn(c))
   })
 }
 
 /**
- * 仅在当前 worker 仍持有 RUNNING 认领且租约未过期时顺延 `lease_until`，
- * 不复活已过期或已被其他 worker 接管的认领。
+ * 仅在当前 worker 仍持有 RUNNING 认领、control_generation 一致且租约未过期时顺延 `lease_until`，
+ * 不复活已过期或已被暂停/控制代次接管的认领。
  */
 export async function renewManagedTicketLease(
   taskId: string,
   token: string,
   leaseSeconds: number,
+  controlGeneration?: number,
 ): Promise<boolean> {
   return asRole('keel_control', async (c) => {
     const renewed = await c.query(
       `UPDATE managed_ticket_task
        SET lease_until=clock_timestamp() + $3 * interval '1 second'
-       WHERE id=$1 AND status='RUNNING' AND lease_token=$2 AND lease_until > clock_timestamp()`,
-      [taskId, token, leaseSeconds],
+       WHERE id=$1 AND status='RUNNING' AND lease_token=$2
+         AND ($4::bigint IS NULL OR control_generation=$4)
+         AND lease_until > clock_timestamp()`,
+      [taskId, token, leaseSeconds, controlGeneration ?? null],
     )
     return renewed.rowCount === 1
   })

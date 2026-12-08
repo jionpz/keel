@@ -91,6 +91,45 @@ export interface ManagedTicketToolPlan {
   readonly missing_optional: readonly string[]
 }
 
+export interface ExecutionFailoverHop {
+  readonly harness: string
+  readonly model: string | null
+  readonly attempt_index: number
+  readonly ok: boolean
+  readonly error_kind?: string
+  readonly error_detail?: string
+  readonly native_session_ref?: string | null
+  readonly session_refs_observed?: readonly string[]
+  readonly session_ref_changed?: boolean
+  readonly worktree_clean_before?: boolean | null
+  readonly worktree_head_before?: string | null
+  readonly worktree_head_after?: string | null
+}
+
+export interface ManagedExecutionProvenance {
+  readonly harness_id: string
+  readonly model: string | null
+  readonly native_session_ref: string | null
+  readonly session_refs_observed: readonly string[]
+  readonly session_ref_changed: boolean
+  readonly failover_trace: readonly ExecutionFailoverHop[]
+  readonly usage_accumulated?: Usage
+}
+
+export interface ManagedExecutionBinding {
+  readonly execution_id: string
+  readonly workflow_id: string | null
+  readonly ticket_id: string
+  readonly task_id: string
+  readonly stage_id: string
+  readonly attempt: number
+  readonly control_generation: number
+  readonly lease_token: string
+  readonly package_digest: string
+  readonly policy_digest: string
+  readonly jstack_state_dir?: string
+}
+
 export interface ManagedTicketStageInput {
   /** 控制代次、暂停或租约变化时撤回当前执行；由 Control Plane 驱动。 */
   readonly signal?: AbortSignal
@@ -112,14 +151,23 @@ export interface ManagedTicketStageInput {
   readonly model_profile_override?: string
   /** 仓库配置的固定提交作者身份（注入隔离工作区 git config，不进入敏感凭据 env）。 */
   readonly commit_author?: { readonly name: string; readonly email: string }
+  /** 运行时签发的规范执行身份绑定（LLM 不可伪造）；执行面据此传递非凭据身份与状态隔离路径。 */
+  readonly execution?: ManagedExecutionBinding
 }
 
-export type ManagedTicketStageRunner = (input: ManagedTicketStageInput) => Promise<
-  ResultWithUsage<{
-    readonly output: ManagedTicketStageResult
-    readonly usage: Usage
-  }>
->
+export type ManagedTicketStageOutcome<
+  TOutput extends ManagedTicketStageResult = ManagedTicketStageResult,
+> = ResultWithUsage<{
+  readonly output: TOutput
+  readonly usage: Usage
+  readonly provenance?: ManagedExecutionProvenance
+}> & {
+  readonly provenance?: ManagedExecutionProvenance
+}
+
+export type ManagedTicketStageRunner = (
+  input: ManagedTicketStageInput,
+) => Promise<ManagedTicketStageOutcome>
 
 export interface ManagedTicketDecisionFailoverInput {
   readonly preferred_profiles?: readonly string[]

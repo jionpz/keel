@@ -172,6 +172,8 @@ describe('CodexAdapter', () => {
       proposals: [],
       usage: { tokens_in: 12, tokens_out: 4, cost_usd: null, cost_basis: 'unavailable' },
       session_ref: 'thr_123',
+      session_refs_observed: ['thr_123'],
+      session_ref_changed: false,
     })
 
     expect(calls[0]?.stdio).toEqual(['ignore', 'pipe', 'pipe'])
