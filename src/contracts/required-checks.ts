@@ -47,6 +47,9 @@ export interface RequiredCheckSnapshot {
   readonly headBranch: string
   readonly baseBranch: string
   readonly headSha: string
+  readonly baseSha?: string | null
+  readonly mergeCommitSha?: string | null
+  readonly integrationTreeSha?: string | null
   readonly observedAt: string
   readonly checks: readonly RequiredCheckFact[]
 }

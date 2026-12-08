@@ -17,6 +17,7 @@ import {
   resolveDecisionRequestByHumanInTx,
 } from './decision-store.js'
 import { findQualifyingReviewStage } from './merge-controller.js'
+import { acquireMergeQueueSlotInTx, attachMergeQueueIntentInTx } from './merge-queue-store.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
@@ -60,6 +61,8 @@ interface BoundPrContext {
   readonly prUrl: string
   readonly headSha: string
   readonly headBranch: string
+  readonly baseSha?: string | null
+  readonly integrationTreeSha?: string | null
   readonly diffDigest: string | null
   readonly checkEvidenceDigest: string | null
 }
@@ -113,11 +116,14 @@ async function resolveBoundPrForTask(
       pr_url: string
       head_sha: string
       head_branch: string
+      base_sha: string | null
+      integration_tree_sha: string | null
       diff_digest: string
       evidence_digest: string | null
       status: string
     }>(
-      `SELECT pr_number, pr_url, head_sha, head_branch, diff_digest, evidence_digest, status
+      `SELECT pr_number, pr_url, head_sha, head_branch, base_sha, integration_tree_sha,
+              diff_digest, evidence_digest, status
        FROM managed_check_target
        WHERE task_id=$1
        ORDER BY (status='READY') DESC, created_at DESC
@@ -140,6 +146,8 @@ async function resolveBoundPrForTask(
       prUrl: readyTarget.pr_url,
       headSha: readyTarget.head_sha,
       headBranch: readyTarget.head_branch,
+      baseSha: readyTarget.base_sha,
+      integrationTreeSha: readyTarget.integration_tree_sha,
       diffDigest: readyTarget.diff_digest,
       checkEvidenceDigest: readyTarget.status === 'READY' ? readyTarget.evidence_digest : null,
     })
@@ -521,6 +529,23 @@ export async function resolveManagedPrDecision(
           }
 
           const approvedTier = approvedTierFromActionCategory(requestCategoryRow?.action_category)
+          const slot = await acquireMergeQueueSlotInTx(c, {
+            repoId: taskRow.repo_id,
+            baseBranch: repo.default_branch,
+            holderTaskId: taskRow.id,
+            holderHeadSha: input.headSha,
+            baseSha: bound.value.baseSha ?? null,
+            integrationTreeSha: bound.value.integrationTreeSha ?? null,
+            now: input.now,
+          })
+          if (!slot.acquired) {
+            return err(
+              makeError(
+                'CONFLICT',
+                `仓库目标分支 ${repo.default_branch} 合并队列正由任务 ${slot.holderTaskId} 占用，请稍后重试放行`,
+              ),
+            )
+          }
           const enqueued = await enqueueMergeActionIntent(c, {
             task_id: taskRow.id,
             project_id: taskRow.repo_id,
@@ -529,6 +554,10 @@ export async function resolveManagedPrDecision(
             base_branch: repo.default_branch,
             head_branch: bound.value.headBranch,
             head_sha: input.headSha,
+            ...(bound.value.baseSha ? { base_sha: bound.value.baseSha } : {}),
+            ...(bound.value.integrationTreeSha
+              ? { integration_tree_sha: bound.value.integrationTreeSha }
+              : {}),
             diff_digest: diffValue,
             environment: 'production',
             reversibility: 'partially_reversible',
@@ -569,6 +598,13 @@ export async function resolveManagedPrDecision(
               },
             },
             created_at: input.now,
+          })
+          await attachMergeQueueIntentInTx(c, {
+            repoId: taskRow.repo_id,
+            baseBranch: repo.default_branch,
+            holderTaskId: taskRow.id,
+            intentId: enqueued.intentId,
+            now: input.now,
           })
 
           if (workflowNode !== null) {

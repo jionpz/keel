@@ -70,6 +70,36 @@ export interface ProveMechanicalMergeInput {
   readonly pathEnv?: string
 }
 
+export interface ComputeIntegrationProofInput {
+  readonly worktreePath: string
+  readonly baseSha: string
+  readonly headSha: string
+  readonly gitBin?: string
+  readonly mode?: 'auto' | MechanicalMergeProofMethod
+  readonly timeoutMs?: number
+  readonly pathEnv?: string
+}
+
+export type IntegrationProofVerdict =
+  | {
+      readonly status: 'CLEAN'
+      readonly method: MechanicalMergeProofMethod
+      readonly integrationTreeSha: string
+    }
+  | {
+      readonly status: 'CONFLICT'
+      readonly method: MechanicalMergeProofMethod
+      readonly conflictFiles: readonly string[]
+      readonly detail: string
+    }
+  | {
+      readonly status: 'UNKNOWN'
+      readonly code: MechanicalMergeProofUnknownCode
+      readonly method?: MechanicalMergeProofMethod
+      readonly detail: string
+      readonly retryable: boolean
+    }
+
 export interface GitVersionInfo {
   readonly raw: string
   readonly major: number
@@ -530,7 +560,7 @@ async function proveWithMergeTreeWriteTree(input: {
   readonly env: NodeJS.ProcessEnv
   readonly firstParent: string
   readonly secondParent: string
-  readonly actualTreeSha: string
+  readonly actualTreeSha: string | null
   readonly timeoutMs: number
 }): Promise<{ readonly unsupported?: boolean; readonly verdict: MechanicalMergeProofVerdict }> {
   const res = await runGitCapture(
@@ -541,13 +571,13 @@ async function proveWithMergeTreeWriteTree(input: {
   const firstLine = (res.stdout.split(/\r?\n/)[0] ?? '').trim()
 
   if (res.exitCode === 0 && VALID_SHA.test(firstLine)) {
-    if (firstLine === input.actualTreeSha) {
+    if (input.actualTreeSha === null || firstLine === input.actualTreeSha) {
       return {
         verdict: {
           status: 'VERIFIED_PURE',
           method: 'merge_tree_write_tree',
           strategy: 'ort',
-          actualTreeSha: input.actualTreeSha,
+          actualTreeSha: input.actualTreeSha ?? firstLine,
           computedTreeSha: firstLine,
         },
       }
@@ -600,7 +630,7 @@ async function proveWithMergeTreeWriteTree(input: {
           reason: 'conflict_merge',
           method: 'merge_tree_write_tree',
           strategy: 'ort',
-          actualTreeSha: input.actualTreeSha,
+          actualTreeSha: input.actualTreeSha ?? firstLine,
           computedTreeSha: firstLine,
           extraFiles: conflictFiles,
           detail: `纯机械合并存在冲突（${conflictFiles.length} 个文件）`,
@@ -625,7 +655,7 @@ async function proveWithIsolatedOrtWorktree(input: {
   readonly env: NodeJS.ProcessEnv
   readonly firstParent: string
   readonly secondParent: string
-  readonly actualTreeSha: string
+  readonly actualTreeSha: string | null
   readonly timeoutMs: number
 }): Promise<MechanicalMergeProofVerdict> {
   const initHead = await runGitCapture(
@@ -670,12 +700,12 @@ async function proveWithIsolatedOrtWorktree(input: {
         retryable: true,
       }
     }
-    if (computedTreeSha === input.actualTreeSha) {
+    if (input.actualTreeSha === null || computedTreeSha === input.actualTreeSha) {
       return {
         status: 'VERIFIED_PURE',
         method: 'isolated_ort_worktree',
         strategy: 'ort',
-        actualTreeSha: input.actualTreeSha,
+        actualTreeSha: input.actualTreeSha ?? computedTreeSha,
         computedTreeSha,
       }
     }
@@ -727,7 +757,7 @@ async function proveWithIsolatedOrtWorktree(input: {
           reason: 'conflict_merge',
           method: 'isolated_ort_worktree',
           strategy: 'ort',
-          actualTreeSha: input.actualTreeSha,
+          actualTreeSha: input.actualTreeSha ?? input.firstParent,
           extraFiles: conflictFiles,
           detail: `纯机械合并存在冲突（${conflictFiles.length} 个文件）`,
         }
@@ -736,6 +766,74 @@ async function proveWithIsolatedOrtWorktree(input: {
   }
 
   return classifyGitError(merged, '执行 git merge -s ort 证明失败', 'isolated_ort_worktree')
+}
+
+async function verifyParentCommitsExist(input: {
+  readonly gitBin: string
+  readonly env: NodeJS.ProcessEnv
+  readonly shallowPath: string | null
+  readonly parentShas: readonly string[]
+  readonly timeoutMs: number
+}): Promise<Extract<MechanicalMergeProofVerdict, { readonly status: 'UNKNOWN' }> | null> {
+  for (const parentSha of input.parentShas) {
+    const verifyParent = await runGitCapture(
+      input.gitBin,
+      ['rev-parse', '--verify', `${parentSha}^{commit}`],
+      { env: input.env, timeoutMs: input.timeoutMs },
+    )
+    if (verifyParent.exitCode !== 0) {
+      const err = classifyGitError(verifyParent, `父提交 ${parentSha.slice(0, 7)} 在对象库中不可用`)
+      if (input.shallowPath !== null && err.code === 'GIT_OBJECT_MISSING') {
+        return {
+          status: 'UNKNOWN',
+          code: 'GIT_SHALLOW_UNSUPPORTED',
+          detail: `浅历史仓库缺少父提交 ${parentSha.slice(0, 7)}，无法证明纯机械合并`,
+          retryable: false,
+        }
+      }
+      return err
+    }
+  }
+  return null
+}
+
+async function runOrtProofStrategy(input: {
+  readonly gitBin: string
+  readonly env: NodeJS.ProcessEnv
+  readonly baseEnv: NodeJS.ProcessEnv
+  readonly firstParent: string
+  readonly secondParent: string
+  readonly actualTreeSha: string | null
+  readonly mode: 'auto' | MechanicalMergeProofMethod
+  readonly timeoutMs: number
+}): Promise<MechanicalMergeProofVerdict> {
+  if (input.mode === 'merge_tree_write_tree' || input.mode === 'auto') {
+    const shouldTryMergeTree =
+      input.mode === 'merge_tree_write_tree' ||
+      (await isMergeTreeWriteTreeLikelySupported(input.gitBin, input.baseEnv, input.timeoutMs))
+    if (shouldTryMergeTree) {
+      const mergeTreeAttempt = await proveWithMergeTreeWriteTree({
+        gitBin: input.gitBin,
+        env: input.env,
+        firstParent: input.firstParent,
+        secondParent: input.secondParent,
+        actualTreeSha: input.actualTreeSha,
+        timeoutMs: input.timeoutMs,
+      })
+      if (input.mode === 'merge_tree_write_tree' || mergeTreeAttempt.unsupported !== true) {
+        return mergeTreeAttempt.verdict
+      }
+    }
+  }
+
+  return await proveWithIsolatedOrtWorktree({
+    gitBin: input.gitBin,
+    env: input.env,
+    firstParent: input.firstParent,
+    secondParent: input.secondParent,
+    actualTreeSha: input.actualTreeSha,
+    timeoutMs: input.timeoutMs,
+  })
 }
 
 async function resolveWorktreeGitPaths(input: {
@@ -878,57 +976,104 @@ export async function proveMechanicalMerge(
       }
     }
 
-    for (const parentSha of [input.firstParent, input.secondParent]) {
-      const verifyParent = await runGitCapture(
-        gitBin,
-        ['rev-parse', '--verify', `${parentSha}^{commit}`],
-        { env, timeoutMs },
-      )
-      if (verifyParent.exitCode !== 0) {
-        const err = classifyGitError(
-          verifyParent,
-          `父提交 ${parentSha.slice(0, 7)} 在对象库中不可用`,
-        )
-        if (paths.shallowPath !== null && err.code === 'GIT_OBJECT_MISSING') {
-          return {
-            status: 'UNKNOWN',
-            code: 'GIT_SHALLOW_UNSUPPORTED',
-            detail: `浅历史仓库缺少父提交 ${parentSha.slice(0, 7)}，无法证明纯机械合并`,
-            retryable: false,
-          }
-        }
-        return err
-      }
-    }
-
-    const mode = input.mode ?? 'auto'
-    if (mode === 'merge_tree_write_tree' || mode === 'auto') {
-      const shouldTryMergeTree =
-        mode === 'merge_tree_write_tree' ||
-        (await isMergeTreeWriteTreeLikelySupported(gitBin, baseEnv, timeoutMs))
-      if (shouldTryMergeTree) {
-        const mergeTreeAttempt = await proveWithMergeTreeWriteTree({
-          gitBin,
-          env,
-          firstParent: input.firstParent,
-          secondParent: input.secondParent,
-          actualTreeSha,
-          timeoutMs,
-        })
-        if (mode === 'merge_tree_write_tree' || mergeTreeAttempt.unsupported !== true) {
-          return mergeTreeAttempt.verdict
-        }
-      }
-    }
-
-    return await proveWithIsolatedOrtWorktree({
+    const parentErr = await verifyParentCommitsExist({
       gitBin,
       env,
+      shallowPath: paths.shallowPath,
+      parentShas: [input.firstParent, input.secondParent],
+      timeoutMs,
+    })
+    if (parentErr !== null) return parentErr
+
+    return await runOrtProofStrategy({
+      gitBin,
+      env,
+      baseEnv,
       firstParent: input.firstParent,
       secondParent: input.secondParent,
       actualTreeSha,
+      mode: input.mode ?? 'auto',
       timeoutMs,
     })
+  } finally {
+    await rm(isolated.rootDir, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
+/**
+ * 在隔离临时环境中使用只读对象库计算 `(baseSha, headSha)` 的预期集成树 SHA，
+ * 用于合并队列并发冲突探测与目标 base SHA 集成证据绑定；绝不触碰真实工作区。
+ */
+export async function computeIntegrationProof(
+  input: ComputeIntegrationProofInput,
+): Promise<IntegrationProofVerdict> {
+  if (!VALID_SHA.test(input.baseSha) || !VALID_SHA.test(input.headSha)) {
+    return {
+      status: 'UNKNOWN',
+      code: 'GIT_OBJECT_MISSING',
+      detail: '集成树计算要求完整 40 位 base/head commit SHA',
+      retryable: false,
+    }
+  }
+
+  const gitBin = input.gitBin ?? 'git'
+  const timeoutMs = input.timeoutMs ?? DEFAULT_PROOF_TIMEOUT_MS
+  const baseEnv = buildIsolatedBaseEnv(input.pathEnv)
+
+  const paths = await resolveWorktreeGitPaths({
+    gitBin,
+    worktreePath: input.worktreePath,
+    env: baseEnv,
+    timeoutMs,
+  })
+  if (!paths.ok) return paths.verdict
+
+  const isolated = await createIsolatedProofEnvironment({
+    objectsDir: paths.objectsDir,
+    shallowPath: paths.shallowPath,
+  })
+  const env: NodeJS.ProcessEnv = {
+    ...isolated.env,
+    PATH: baseEnv.PATH,
+  }
+
+  try {
+    const parentErr = await verifyParentCommitsExist({
+      gitBin,
+      env,
+      shallowPath: paths.shallowPath,
+      parentShas: [input.baseSha, input.headSha],
+      timeoutMs,
+    })
+    if (parentErr !== null) return parentErr
+
+    const verdict = await runOrtProofStrategy({
+      gitBin,
+      env,
+      baseEnv,
+      firstParent: input.baseSha,
+      secondParent: input.headSha,
+      actualTreeSha: null,
+      mode: input.mode ?? 'auto',
+      timeoutMs,
+    })
+
+    if (verdict.status === 'VERIFIED_PURE') {
+      return {
+        status: 'CLEAN',
+        method: verdict.method,
+        integrationTreeSha: verdict.computedTreeSha,
+      }
+    }
+    if (verdict.status === 'VERIFIED_NOT_PURE') {
+      return {
+        status: 'CONFLICT',
+        method: verdict.method,
+        conflictFiles: verdict.extraFiles,
+        detail: verdict.detail,
+      }
+    }
+    return verdict
   } finally {
     await rm(isolated.rootDir, { recursive: true, force: true }).catch(() => undefined)
   }

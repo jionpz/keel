@@ -28,6 +28,8 @@ export interface ManagedCheckTargetRecord {
   readonly base_branch: string
   readonly head_branch: string
   readonly head_sha: string
+  readonly base_sha: string | null
+  readonly integration_tree_sha: string | null
   readonly diff_digest: string
   readonly authorization_id: string
   readonly authorization_version: number
@@ -61,6 +63,8 @@ export interface ManagedCheckObservationRecord {
   readonly head_branch: string
   readonly base_branch: string
   readonly head_sha: string
+  readonly base_sha: string | null
+  readonly integration_tree_sha: string | null
   readonly check_name: string
   readonly source: ManagedCheckSource
   readonly conclusion: string
@@ -79,6 +83,8 @@ export interface ManagedCheckObservationDraft {
   readonly headBranch: string
   readonly baseBranch: string
   readonly headSha: string
+  readonly baseSha?: string | null
+  readonly integrationTreeSha?: string | null
   readonly checkName: string
   readonly source: ManagedCheckSource
   readonly conclusion: string
@@ -120,6 +126,11 @@ function targetRow(row: Record<string, unknown>): ManagedCheckTargetRecord {
     base_branch: String(row.base_branch),
     head_branch: String(row.head_branch),
     head_sha: String(row.head_sha),
+    base_sha: row.base_sha === null || row.base_sha === undefined ? null : String(row.base_sha),
+    integration_tree_sha:
+      row.integration_tree_sha === null || row.integration_tree_sha === undefined
+        ? null
+        : String(row.integration_tree_sha),
     diff_digest: String(row.diff_digest),
     authorization_id: String(row.authorization_id),
     authorization_version: Number(row.authorization_version),
@@ -155,6 +166,11 @@ function observationRow(row: Record<string, unknown>): ManagedCheckObservationRe
     head_branch: String(row.head_branch),
     base_branch: String(row.base_branch),
     head_sha: String(row.head_sha),
+    base_sha: row.base_sha === null || row.base_sha === undefined ? null : String(row.base_sha),
+    integration_tree_sha:
+      row.integration_tree_sha === null || row.integration_tree_sha === undefined
+        ? null
+        : String(row.integration_tree_sha),
     check_name: String(row.check_name),
     source: row.source as ManagedCheckSource,
     conclusion: String(row.conclusion),
@@ -207,11 +223,12 @@ export async function insertCheckTarget(
   await c.query(
     `INSERT INTO managed_check_target(
       id,action_intent_id,permit_id,task_id,project_id,repo_id,remote_url,
-      base_branch,head_branch,head_sha,diff_digest,authorization_id,authorization_version,
+      base_branch,head_branch,head_sha,base_sha,integration_tree_sha,
+      diff_digest,authorization_id,authorization_version,
       pr_number,pr_url,required_checks,status,next_attempt_at,deadline_at,created_at,updated_at
     ) VALUES(
-      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,
-      'PENDING',$17,$18,$17,$17
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,
+      'PENDING',$19,$20,$19,$19
     )`,
     [
       id,
@@ -224,6 +241,8 @@ export async function insertCheckTarget(
       intent.base_branch,
       intent.head_branch,
       permit.expected_sha,
+      intent.base_sha ?? null,
+      intent.integration_tree_sha ?? null,
       permit.diff_digest,
       permit.authorization.id,
       permit.authorization.version,
@@ -317,8 +336,9 @@ async function insertObservations(
     await c.query(
       `INSERT INTO managed_check_observation(
         id,target_id,attempt,repo,repo_url,pr_number,pr_url,pr_state,head_branch,
-        base_branch,head_sha,check_name,source,conclusion,external_id,details_url,observed_at
-      ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+        base_branch,head_sha,base_sha,integration_tree_sha,
+        check_name,source,conclusion,external_id,details_url,observed_at
+      ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
       ON CONFLICT (target_id,attempt,check_name,source) DO NOTHING`,
       [
         randomUUID(),
@@ -332,6 +352,8 @@ async function insertObservations(
         observation.headBranch,
         observation.baseBranch,
         observation.headSha,
+        observation.baseSha ?? null,
+        observation.integrationTreeSha ?? null,
         observation.checkName,
         observation.source,
         observation.conclusion,
@@ -442,7 +464,12 @@ export async function finalizeCheckReady(
   observations: readonly ManagedCheckObservationDraft[],
   evidenceDigest: string,
   handoff: unknown,
-  timing: { readonly checkedAt: string; readonly now: () => string },
+  timing: {
+    readonly checkedAt: string
+    readonly now: () => string
+    readonly baseSha?: string | null
+    readonly integrationTreeSha?: string | null
+  },
 ): Promise<Result<ManagedCheckTargetRecord>> {
   try {
     return ok(
@@ -457,11 +484,21 @@ export async function finalizeCheckReady(
           await c.query<Record<string, unknown>>(
             `UPDATE managed_check_target
              SET status='READY',last_observed_at=$2,evidence_digest=$3,last_error=NULL,
-               failure_kind=NULL,next_attempt_at=NULL,lease_token=NULL,lease_until=NULL,updated_at=$1
+               failure_kind=NULL,next_attempt_at=NULL,lease_token=NULL,lease_until=NULL,updated_at=$1,
+               base_sha=COALESCE($6,base_sha),
+               integration_tree_sha=COALESCE($7,integration_tree_sha)
              WHERE id=$4 AND status='CHECKING' AND lease_token=$5
                AND lease_until > clock_timestamp()
              RETURNING *`,
-            [now, timing.checkedAt, evidenceDigest, claim.target.id, claim.target.lease_token],
+            [
+              now,
+              timing.checkedAt,
+              evidenceDigest,
+              claim.target.id,
+              claim.target.lease_token,
+              timing.baseSha ?? null,
+              timing.integrationTreeSha ?? null,
+            ],
           )
         ).rows[0]
         if (updated === undefined) throw makeError('CONFLICT', 'check target lease 已过期')

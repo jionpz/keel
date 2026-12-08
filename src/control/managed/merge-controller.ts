@@ -20,6 +20,11 @@ import { enqueueMergeActionIntent, getRepoBinding, type RepoActionBinding } from
 import { openDecisionRequestForTicket } from './decision-store.js'
 import { verifyStageEvidenceRecord } from './execution-identity.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
+import {
+  acquireMergeQueueSlotInTx,
+  attachMergeQueueIntentInTx,
+  releaseMergeQueueSlotInTx,
+} from './merge-queue-store.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { changedFiles, diffDigest, inspectTicketWorktree, isAncestor } from './ticket-workspace.js'
 
@@ -543,6 +548,11 @@ export async function downgradeMergeClaimOnRedline(
         [claim.outbox.permit_id],
       )
     }
+    await releaseMergeQueueSlotInTx(c, {
+      repoId: claim.intent.repo_id,
+      baseBranch: claim.intent.base_branch,
+      holderTaskId: claim.intent.task_id,
+    })
     const task = (
       await c.query<ManagedTicketTask>('SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE', [
         claim.intent.task_id,
@@ -577,6 +587,8 @@ interface ReadyMergeCandidate {
   readonly head_branch: string
   readonly base_branch: string
   readonly head_sha: string
+  readonly base_sha: string | null
+  readonly integration_tree_sha: string | null
   readonly diff_digest: string
   readonly remote_url: string
   readonly check_evidence_digest: string
@@ -594,6 +606,8 @@ async function listReadyMergeCandidates(
             ct.head_branch,
             ct.base_branch,
             ct.head_sha,
+            ct.base_sha,
+            ct.integration_tree_sha,
             ct.diff_digest,
             ct.remote_url,
             ct.evidence_digest AS check_evidence_digest
@@ -655,12 +669,16 @@ export async function evaluateAndQueueMergeForReadyTicket(
       if (repo === null) {
         return err(makeError('NOT_FOUND', '找不到 repo 绑定'))
       }
+      let livePrBaseSha: string | null = null
       if (options.pullRequestStates !== undefined) {
         const livePr = await options.pullRequestStates.getPullRequest({
           repoId: taskPreview.repo_id,
           remoteUrl: candidate.remote_url,
           number: candidate.pr_number,
         })
+        if (livePr.ok && livePr.value.baseSha !== undefined && livePr.value.baseSha !== null) {
+          livePrBaseSha = livePr.value.baseSha
+        }
         if (
           livePr.ok &&
           livePr.value.state === 'open' &&
@@ -851,6 +869,24 @@ export async function evaluateAndQueueMergeForReadyTicket(
             }
           }
 
+          const effectiveBaseSha = candidate.base_sha ?? livePrBaseSha
+          const slot = await acquireMergeQueueSlotInTx(c, {
+            repoId: task.repo_id,
+            baseBranch: repo.default_branch,
+            holderTaskId: task.id,
+            holderHeadSha: candidate.head_sha,
+            baseSha: effectiveBaseSha,
+            integrationTreeSha: candidate.integration_tree_sha,
+            now,
+          })
+          if (!slot.acquired) {
+            return ok({
+              taskId: task.id,
+              outcome: 'SKIPPED',
+              reasons: ['MERGE_QUEUE_BUSY'],
+            })
+          }
+
           const enqueued = await enqueueMergeActionIntent(c, {
             task_id: task.id,
             project_id: task.repo_id,
@@ -859,6 +895,10 @@ export async function evaluateAndQueueMergeForReadyTicket(
             base_branch: repo.default_branch,
             head_branch: candidate.head_branch,
             head_sha: candidate.head_sha,
+            ...(effectiveBaseSha === null ? {} : { base_sha: effectiveBaseSha }),
+            ...(candidate.integration_tree_sha === null
+              ? {}
+              : { integration_tree_sha: candidate.integration_tree_sha }),
             diff_digest: candidate.diff_digest,
             environment: 'production',
             reversibility: 'partially_reversible',
@@ -871,6 +911,13 @@ export async function evaluateAndQueueMergeForReadyTicket(
             review_evidence_digest: review.value.evidenceDigest,
             check_evidence_digest: candidate.check_evidence_digest,
             created_at: now,
+          })
+          await attachMergeQueueIntentInTx(c, {
+            repoId: task.repo_id,
+            baseBranch: repo.default_branch,
+            holderTaskId: task.id,
+            intentId: enqueued.intentId,
+            now,
           })
           return ok({
             taskId: task.id,

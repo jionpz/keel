@@ -1,0 +1,1048 @@
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ok, type Result } from '../../contracts/errors.js'
+import type {
+  DeleteBranchInput,
+  PullRequestGateway,
+  PullRequestInfo,
+  PullRequestInput,
+  PullRequestMergeGateway,
+  PullRequestMergeInput,
+  PullRequestMergeResult,
+} from '../../contracts/git-provider.js'
+import type {
+  PullRequestFile,
+  PullRequestState,
+  PullRequestStateGateway,
+  PullRequestStateInput,
+} from '../../contracts/pull-request-state.js'
+import type {
+  RequiredCheckGateway,
+  RequiredCheckObservationInput,
+  RequiredCheckSnapshot,
+} from '../../contracts/required-checks.js'
+import { CLAUDE_TOOL_INVENTORY_2_1_314 } from '../../execution/adapters/claude-code.js'
+import { asOwner, asRole, closePool } from '../../fact/db.js'
+import { computeIntegrationProof } from '../../fact/git-merge-proof.js'
+import { GitCliPushGateway } from '../../fact/git-push.js'
+import { GitHubProvider } from '../../fact/github-provider.js'
+import type { DelegationPolicyVersion, JstackRoutePackage } from '../../generated/managed.js'
+import { sha256Text } from '../../shared/canonical-json.js'
+import {
+  MANAGED_MERGE_CONFLICT_SYNC_LIMIT,
+  MANAGED_PURE_BASE_SYNC_LIMIT,
+} from '../../shared/managed-limits.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import { authorizeAction } from './action-authorization.js'
+import { runActionGatewayOnce } from './action-gateway.js'
+import { resetTaskForMergeBranchSync } from './action-merge-store.js'
+import {
+  claimActionOutbox,
+  enqueueMergeActionIntent,
+  issuePermit,
+  markActionExecuting,
+} from './action-store.js'
+import { runCheckGatewayOnce } from './check-gateway.js'
+import { recordDelegationPolicy } from './decision-store.js'
+import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
+import {
+  acquireMergeQueueSlotInTx,
+  classifyMergeConflict,
+  getActiveMergeQueueSlot,
+  releaseMergeQueueSlotInTx,
+} from './merge-queue-store.js'
+import { claimManagedTicketTask, getManagedTicketTask } from './ticket-store.js'
+import { diffDigest } from './ticket-workspace.js'
+import {
+  createManagedWorkflow,
+  type ManagedWorkflowWorker,
+  tickManagedWorkflow,
+} from './workflow-runtime.js'
+
+vi.setConfig({ testTimeout: 30_000 })
+
+const run = promisify(execFile)
+const NOW = '2026-11-11T00:00:00.000Z'
+const LATER = '2026-11-11T00:01:00.000Z'
+const MERGE_SHA = '9'.repeat(40)
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const result = await run('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    },
+  })
+  return result.stdout.trim()
+}
+
+function zeroTouchPolicy(
+  projectId: string,
+  remoteUrl: string,
+  baseBranch = 'main',
+): DelegationPolicyVersion {
+  return {
+    schema_version: '1.0',
+    id: randomUUID(),
+    policy_id: 'zero-touch-delivery',
+    version: 1,
+    project_id: projectId,
+    approved_by_owner: 'owner-test',
+    approved_at: '2026-11-01T00:00:00.000Z',
+    valid_from: '2026-11-01T00:00:00.000Z',
+    rules: [
+      {
+        id: 'push-and-pr',
+        decision_kinds: ['approval'],
+        actions: ['push_and_pr'],
+        resource_selectors: ['*'],
+        environments: ['production'],
+        reversibility: 'reversible',
+        impact_limits: {
+          environments: ['production'],
+          reversibilities: ['reversible'],
+          max_affected_resources: 8,
+        },
+        budget_limits: {},
+        required_evidence: [],
+        required_checks: ['ci/test'],
+        mode: 'delegated',
+      },
+      {
+        id: 'merge-pr',
+        decision_kinds: ['approval'],
+        actions: ['merge_pr'],
+        resource_selectors: [remoteUrl, `base:${baseBranch}`],
+        environments: ['production'],
+        reversibility: 'partially_reversible',
+        impact_limits: {
+          environments: ['production'],
+          reversibilities: ['partially_reversible'],
+          max_affected_resources: 4,
+        },
+        budget_limits: { max_attempts: 3 },
+        required_evidence: ['diff', 'verify', 'review', 'checks'],
+        required_checks: ['ci/test'],
+        mode: 'delegated',
+      },
+    ],
+    created_at: '2026-11-01T00:00:00.000Z',
+  } as unknown as DelegationPolicyVersion
+}
+
+class StubPrFullGateway
+  implements
+    PullRequestGateway,
+    PullRequestStateGateway,
+    PullRequestMergeGateway,
+    RequiredCheckGateway
+{
+  readonly createCalls: PullRequestInput[] = []
+  readonly mergeCalls: PullRequestMergeInput[] = []
+  readonly deletedBranches: string[] = []
+  headSha = ''
+  headBranch = ''
+  baseBranch = 'main'
+  baseSha = ''
+  prNumber: number
+  prUrl: string
+  merged = false
+  closed = false
+  mergeSha: string | null = null
+  mergeable: boolean | null = true
+  mergeableState: string | null = 'clean'
+
+  constructor(prNumber = 101) {
+    this.prNumber = prNumber
+    this.prUrl = `https://github.com/acme/widget/pull/${prNumber}`
+  }
+
+  async createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>> {
+    this.createCalls.push(input)
+    this.headBranch = input.headBranch
+    return ok({
+      number: this.prNumber,
+      url: this.prUrl,
+      created: this.createCalls.length === 1,
+    })
+  }
+
+  async observeRequiredChecks(
+    input: RequiredCheckObservationInput,
+  ): Promise<Result<RequiredCheckSnapshot>> {
+    this.headSha = input.expectedHeadSha ?? this.headSha
+    return ok({
+      repoId: input.repoId,
+      repo: 'acme/widget',
+      remoteUrl: input.remoteUrl,
+      prNumber: input.prNumber,
+      prUrl: this.prUrl,
+      prState: 'open',
+      prMergeable: this.mergeable,
+      prMergeableState: this.mergeableState,
+      headBranch: this.headBranch,
+      baseBranch: this.baseBranch,
+      headSha: this.headSha,
+      baseSha: this.baseSha === '' ? null : this.baseSha,
+      observedAt: input.observedAt,
+      checks: [
+        {
+          name: 'ci/test',
+          source: 'check_run',
+          conclusion: 'success',
+          externalId: `cr-${this.headSha.slice(0, 8)}`,
+          detailsUrl: 'https://github.com/acme/widget/runs/1',
+        },
+      ],
+    })
+  }
+
+  async getPullRequest(_input: PullRequestStateInput): Promise<Result<PullRequestState>> {
+    return ok({
+      number: this.prNumber,
+      url: this.prUrl,
+      state: this.merged || this.closed ? 'closed' : 'open',
+      merged: this.merged,
+      mergedAt: this.merged ? LATER : null,
+      mergeSha: this.mergeSha,
+      closedAt: this.merged || this.closed ? LATER : null,
+      headSha: this.headSha,
+      headBranch: this.headBranch,
+      baseBranch: this.baseBranch,
+      baseSha: this.baseSha === '' ? null : this.baseSha,
+      mergeable: this.mergeable,
+      mergeableState: this.mergeableState,
+    })
+  }
+
+  async mergePullRequest(input: PullRequestMergeInput): Promise<Result<PullRequestMergeResult>> {
+    this.mergeCalls.push(input)
+    this.merged = true
+    this.mergeSha = MERGE_SHA
+    return ok({
+      merged: true,
+      sha: MERGE_SHA,
+      message: 'Pull Request successfully merged',
+    })
+  }
+
+  async deleteBranch(input: DeleteBranchInput): Promise<Result<boolean>> {
+    this.deletedBranches.push(input.branch)
+    return ok(true)
+  }
+
+  async listPullRequestFiles(
+    _input: PullRequestStateInput,
+  ): Promise<Result<readonly PullRequestFile[]>> {
+    return ok([])
+  }
+}
+
+async function createRepoFixture(opts: {
+  readonly baseDir: string
+  readonly defaultBranch?: string
+  readonly suffix?: string
+}) {
+  const defaultBranch = opts.defaultBranch ?? 'main'
+  const tag = opts.suffix ?? 'a'
+  const remote = join(opts.baseDir, `remote-${tag}.git`)
+  const root = join(opts.baseDir, `repo-${tag}`)
+  const worktreeRoot = join(opts.baseDir, `worktrees-${tag}`)
+  await mkdir(worktreeRoot, { recursive: true })
+  await run('git', ['init', '--bare', remote])
+  await run('git', ['--git-dir', remote, 'symbolic-ref', 'HEAD', `refs/heads/${defaultBranch}`])
+  await run('git', ['init', '-b', defaultBranch, root])
+  await git(root, 'config', 'user.name', 'Keel Test')
+  await git(root, 'config', 'user.email', 'keel@example.test')
+  await mkdir(join(root, 'src'), { recursive: true })
+  await writeFile(join(root, 'src', 'base.ts'), 'export const base = 1\n')
+  await writeFile(join(root, 'src', 'other.ts'), 'export const other = 1\n')
+  await git(root, 'add', '-A')
+  await git(root, 'commit', '-m', 'initial base')
+  await git(root, 'remote', 'add', 'origin', remote)
+  await git(root, 'push', '-u', 'origin', defaultBranch)
+  const initialBaseSha = await git(root, 'rev-parse', 'HEAD')
+
+  const repoId = randomUUID()
+  const remoteUrl = `file://${remote}`
+  await asOwner((c) =>
+    c.query(
+      `INSERT INTO repo(
+         id,provider,remote_url,default_branch,local_path,issue_writeback,
+         merge_method,delete_branch_on_merge,max_auto_merge_files,elevated_review
+       ) VALUES($1,'github',$2,$3,$4,'comment_and_close','squash',true,30,'off')`,
+      [repoId, remoteUrl, defaultBranch, root],
+    ),
+  )
+  const policy = zeroTouchPolicy(repoId, remoteUrl, defaultBranch)
+  const rec = await recordDelegationPolicy(policy)
+  if (!rec.ok) throw new Error(rec.error.detail)
+  return { repoId, remote, remoteUrl, root, worktreeRoot, defaultBranch, initialBaseSha, policy }
+}
+
+async function driveTicketToPrReady(opts: {
+  readonly baseDir: string
+  readonly repo: Awaited<ReturnType<typeof createRepoFixture>>
+  readonly ticketFile: string
+  readonly ticketContent: string
+  readonly gateway: StubPrFullGateway
+  readonly ticketTitle: string
+  readonly skipChecks?: boolean
+  readonly actionNow?: string
+}) {
+  const pkg = fixtureRoutePackage({
+    completionTarget: 'merged',
+    capabilityMode: 'needs-only',
+  }) as unknown as JstackRoutePackage
+  const pkgPath = join(opts.baseDir, `pkg-${randomUUID()}.json`)
+  await writeFile(pkgPath, JSON.stringify(pkg))
+
+  const created = await createManagedWorkflow(opts.repo.repoId, pkgPath, opts.ticketTitle, {
+    scopePaths: ['src'],
+    worktreeRoot: opts.repo.worktreeRoot,
+  })
+  if (!created.ok) throw new Error(created.error.detail)
+
+  const stageWorker = {
+    harness: 'pi',
+    toolInventory: [
+      'read',
+      'grep',
+      'find',
+      'ls',
+      'edit',
+      'write',
+      'bash',
+      'Agent',
+      'web_search',
+      'fetch_content',
+    ],
+    run: async (input: Parameters<NonNullable<ManagedWorkflowWorker['run']>>[0]) => {
+      if (input.stage === 'execute') {
+        const full = join(input.workspace_path, opts.ticketFile)
+        await mkdir(dirname(full), { recursive: true })
+        await writeFile(full, opts.ticketContent)
+        await git(input.workspace_path, 'add', '-A')
+        await git(input.workspace_path, 'commit', '-m', `feat: ${opts.ticketTitle}`)
+        const sha = await git(input.workspace_path, 'rev-parse', 'HEAD')
+        return {
+          ok: true as const,
+          value: {
+            usage: {
+              tokens_in: 50,
+              tokens_out: 25,
+              cost_usd: 0.005,
+              cost_basis: 'billed' as const,
+            },
+            output: {
+              schema_version: '1.0' as const,
+              stage: 'execute' as const,
+              status: 'completed' as const,
+              summary: 'implemented',
+              commit: sha,
+            },
+          },
+        }
+      }
+      if (input.stage === 'verify') {
+        const out = 'ok'
+        return {
+          ok: true as const,
+          value: {
+            usage: {
+              tokens_in: 30,
+              tokens_out: 10,
+              cost_usd: 0.003,
+              cost_basis: 'billed' as const,
+            },
+            output: {
+              schema_version: '1.0' as const,
+              stage: 'verify' as const,
+              status: 'completed' as const,
+              summary: 'verified',
+              worktree_head: input.input_commit,
+              checks: [
+                {
+                  command: 'pnpm test',
+                  exit_code: 0,
+                  passed: true,
+                  output_digest: sha256Text(out),
+                  output_excerpt: out,
+                },
+              ],
+            },
+          },
+        }
+      }
+      if (input.stage === 'review') {
+        const digest = await diffDigest(
+          input.workspace_path,
+          input.baseline_commit,
+          input.input_commit,
+        )
+        if (!digest.ok) throw new Error(digest.error.detail)
+        return {
+          ok: true as const,
+          value: {
+            usage: {
+              tokens_in: 30,
+              tokens_out: 10,
+              cost_usd: 0.003,
+              cost_basis: 'billed' as const,
+            },
+            output: {
+              schema_version: '1.0' as const,
+              stage: 'review' as const,
+              status: 'completed' as const,
+              summary: 'clean review',
+              review: {
+                reviewed_commit: input.input_commit,
+                diff_digest: digest.value,
+                findings: [],
+              },
+            },
+          },
+        }
+      }
+      const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+      return {
+        ok: true as const,
+        value: {
+          usage: { tokens_in: 10, tokens_out: 5, cost_usd: 0.001, cost_basis: 'billed' as const },
+          output: {
+            schema_version: '1.0' as const,
+            stage: 'land' as const,
+            status: 'completed' as const,
+            summary: 'landed to PR',
+            land: {
+              commit: input.input_commit,
+              branch,
+              action_intent: {
+                kind: 'push_and_pr' as const,
+                remote: 'origin',
+                pr_title: opts.ticketTitle,
+                pr_body: `${opts.ticketTitle} body`,
+              },
+            },
+          },
+        },
+      }
+    },
+  }
+  const claudeReview = {
+    ...stageWorker,
+    harness: 'claude-code',
+    toolInventory: [...CLAUDE_TOOL_INVENTORY_2_1_314],
+  }
+  const workflowWorker: ManagedWorkflowWorker = {
+    ...stageWorker,
+    selectStage: (stage) => (stage === 'review' ? claudeReview : stageWorker),
+    pullRequests: opts.gateway,
+    plan: async () => ({
+      ok: true as const,
+      value: {
+        usage: { tokens_in: 10, tokens_out: 10, cost_usd: 0.001, cost_basis: 'billed' as const },
+        output: {
+          ...fixtureRoutePlan('XS', 1),
+          tickets: [
+            {
+              key: 't1',
+              ticket_id: `T-${randomUUID().slice(0, 6)}`,
+              title: opts.ticketTitle,
+              size: 'XS' as const,
+              depends_on: [],
+              scope_paths: ['src'],
+              acceptance: ['passes'],
+            },
+          ],
+        },
+      },
+    }),
+  }
+
+  const workflowId = created.value
+  for (let i = 0; i < 8; i++) {
+    const tick = await tickManagedWorkflow(workflowWorker, workflowId)
+    if (!tick.ok) throw new Error(tick.error.detail)
+    if (tick.value?.status === 'WAITING_GATEWAY') break
+  }
+
+  const taskRow = (
+    await asOwner((c) =>
+      c.query<{ id: string }>(
+        'SELECT ticket_task_id AS id FROM managed_workflow_node WHERE workflow_id=$1 LIMIT 1',
+        [workflowId],
+      ),
+    )
+  ).rows[0]
+  if (taskRow === undefined) throw new Error('missing ticket task')
+
+  const actionNow = opts.actionNow ?? NOW
+  const gw = await runActionGatewayOnce({
+    push: new GitCliPushGateway(null),
+    pullRequests: opts.gateway,
+    now: () => actionNow,
+  })
+  if (!gw.ok || gw.value === null) throw new Error('push_and_pr action gateway did not run')
+
+  if (opts.skipChecks === true) {
+    return { taskId: taskRow.id, workflowId }
+  }
+  const checks = await runCheckGatewayOnce({
+    checks: opts.gateway,
+    pullRequestStates: opts.gateway,
+    now: () => LATER,
+  })
+  if (!checks.ok || checks.value === null) throw new Error('check gateway did not run')
+  return { taskId: taskRow.id, workflowId }
+}
+
+const tempDirs: string[] = []
+
+beforeEach(async () => {
+  await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
+})
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir !== undefined) await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+  }
+})
+
+afterAll(closePool)
+
+describe('PR 6 (#396 Part 2): merge queue serialization, base_sha & budget separation', () => {
+  it('computeIntegrationProof 在隔离环境返回 CLEAN / CONFLICT 且不污染真实工作区', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-396-proof-'))
+    tempDirs.push(dir)
+    const repo = join(dir, 'repo')
+    await run('git', ['init', '-b', 'main', repo])
+    await git(repo, 'config', 'user.name', 'Keel')
+    await git(repo, 'config', 'user.email', 'keel@example.test')
+    await writeFile(join(repo, 'a.txt'), 'a1\n')
+    await writeFile(join(repo, 'shared.txt'), 's1\n')
+    await git(repo, 'add', '-A')
+    await git(repo, 'commit', '-m', 'base')
+    const base0 = await git(repo, 'rev-parse', 'HEAD')
+
+    await git(repo, 'checkout', '-b', 'pr-clean')
+    await writeFile(join(repo, 'b.txt'), 'b1\n')
+    await git(repo, 'add', '-A')
+    await git(repo, 'commit', '-m', 'clean pr')
+    const headClean = await git(repo, 'rev-parse', 'HEAD')
+
+    await git(repo, 'checkout', '-b', 'pr-conflict', base0)
+    await writeFile(join(repo, 'shared.txt'), 'conflict-pr\n')
+    await git(repo, 'add', '-A')
+    await git(repo, 'commit', '-m', 'conflict pr')
+    const headConflict = await git(repo, 'rev-parse', 'HEAD')
+
+    await git(repo, 'checkout', 'main')
+    await writeFile(join(repo, 'shared.txt'), 'conflict-main\n')
+    await git(repo, 'add', '-A')
+    await git(repo, 'commit', '-m', 'main advance')
+    const base1 = await git(repo, 'rev-parse', 'HEAD')
+
+    // 真实工作区留一个未跟踪改动，证明隔离计算完全不触碰工作区
+    await writeFile(join(repo, 'dirty-untracked.txt'), 'keep me\n')
+
+    const cleanOrt = await computeIntegrationProof({
+      worktreePath: repo,
+      baseSha: base1,
+      headSha: headClean,
+      mode: 'isolated_ort_worktree',
+    })
+    expect(cleanOrt.status).toBe('CLEAN')
+    if (cleanOrt.status === 'CLEAN') {
+      expect(cleanOrt.integrationTreeSha).toMatch(/^[a-f0-9]{40}$/)
+    }
+
+    const cleanAuto = await computeIntegrationProof({
+      worktreePath: repo,
+      baseSha: base1,
+      headSha: headClean,
+      mode: 'auto',
+    })
+    expect(cleanAuto.status).toBe('CLEAN')
+    if (cleanOrt.status === 'CLEAN' && cleanAuto.status === 'CLEAN') {
+      expect(cleanAuto.integrationTreeSha).toBe(cleanOrt.integrationTreeSha)
+    }
+
+    const conflicted = await computeIntegrationProof({
+      worktreePath: repo,
+      baseSha: base1,
+      headSha: headConflict,
+      mode: 'isolated_ort_worktree',
+    })
+    expect(conflicted.status).toBe('CONFLICT')
+    if (conflicted.status === 'CONFLICT') {
+      expect(conflicted.conflictFiles).toContain('shared.txt')
+    }
+
+    expect(await git(repo, 'rev-parse', 'HEAD')).toBe(base1)
+    expect(await git(repo, 'status', '--porcelain')).toBe('?? dirty-untracked.txt')
+  })
+
+  it('GitHubProvider 透传 baseSha/mergeable、探测 baseSha 漂移并安全降级 probeNativeMergeQueueCapability', async () => {
+    const baseSha1 = '1'.repeat(40)
+    const baseSha2 = '2'.repeat(40)
+    const headSha = '3'.repeat(40)
+    const mergeCommitSha = '4'.repeat(40)
+    let prCall = 0
+    let rulesMode: 'enabled' | '404' = 'enabled'
+
+    const server = createServer((req, res) => {
+      const url = req.url ?? '/'
+      res.setHeader('content-type', 'application/json')
+      if (url === '/repos/acme/widget/pulls/77') {
+        prCall += 1
+        res.end(
+          JSON.stringify({
+            number: 77,
+            html_url: 'https://github.com/acme/widget/pull/77',
+            state: 'open',
+            merged: false,
+            mergeable: true,
+            mergeable_state: 'clean',
+            merge_commit_sha: mergeCommitSha,
+            head: { ref: 'ai/t-1', sha: headSha },
+            base: { ref: 'main', sha: prCall >= 3 ? baseSha2 : baseSha1 },
+          }),
+        )
+        return
+      }
+      if (url.startsWith('/repos/acme/widget/commits/')) {
+        res.end(JSON.stringify({ check_runs: [] }))
+        return
+      }
+      if (url === '/repos/acme/widget/rules/branches/main') {
+        if (rulesMode === '404') {
+          res.statusCode = 404
+          res.end(JSON.stringify({ message: 'Not Found' }))
+          return
+        }
+        res.end(JSON.stringify([{ type: 'merge_queue', parameters: { merge_method: 'SQUASH' } }]))
+        return
+      }
+      res.statusCode = 404
+      res.end('{}')
+    })
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const addr = server.address()
+      if (addr === null || typeof addr === 'string') throw new Error('bad server addr')
+      const provider = new GitHubProvider({
+        apiRoot: `http://127.0.0.1:${addr.port}`,
+        token: 'test-token',
+      })
+
+      const pr = await provider.getPullRequest({
+        repoId: randomUUID(),
+        remoteUrl: 'https://github.com/acme/widget.git',
+        number: 77,
+      })
+      expect(pr.ok && pr.value.baseSha).toBe(baseSha1)
+      expect(pr.ok && pr.value.mergeable).toBe(true)
+
+      // 连续两次 before/after 观测期间 baseSha 从 baseSha1 漂移到 baseSha2 -> 观测作废报 CONFLICT
+      const drifted = await provider.observeRequiredChecks({
+        repoId: randomUUID(),
+        remoteUrl: 'https://github.com/acme/widget.git',
+        prNumber: 77,
+        expectedHeadSha: headSha,
+        requiredChecks: [],
+        observedAt: NOW,
+      })
+      expect(drifted.ok).toBe(false)
+      if (!drifted.ok) expect(drifted.error.kind).toBe('CONFLICT')
+
+      // 稳定观测应带上 baseSha 与 mergeCommitSha
+      const stable = await provider.observeRequiredChecks({
+        repoId: randomUUID(),
+        remoteUrl: 'https://github.com/acme/widget.git',
+        prNumber: 77,
+        expectedHeadSha: headSha,
+        requiredChecks: [],
+        observedAt: NOW,
+      })
+      expect(stable.ok && stable.value.baseSha).toBe(baseSha2)
+      expect(stable.ok && stable.value.mergeCommitSha).toBe(mergeCommitSha)
+
+      const mqEnabled = await provider.probeNativeMergeQueueCapability(
+        'https://github.com/acme/widget.git',
+        'main',
+      )
+      expect(mqEnabled.ok && mqEnabled.value.enabled).toBe(true)
+      expect(mqEnabled.ok && mqEnabled.value.source).toBe('github_rulesets')
+
+      rulesMode = '404'
+      const mqFallback = await provider.probeNativeMergeQueueCapability(
+        'https://github.com/acme/widget.git',
+        'main',
+      )
+      expect(mqFallback.ok && mqFallback.value.supported).toBe(false)
+      expect(mqFallback.ok && mqFallback.value.enabled).toBe(false)
+      expect(mqFallback.ok && mqFallback.value.source).toBe('unsupported')
+    } finally {
+      server.close()
+    }
+  })
+
+  it('按 (repo_id, base_branch) 串行排队，跨分支与跨仓库并行且过期租约可接管', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-396-queue-'))
+    tempDirs.push(dir)
+    const repoA = await createRepoFixture({ baseDir: dir, defaultBranch: 'main', suffix: 'repoA' })
+    const repoB = await createRepoFixture({
+      baseDir: dir,
+      defaultBranch: 'release/1.0',
+      suffix: 'repoB',
+    })
+
+    const gw1 = new StubPrFullGateway(201)
+    gw1.baseSha = repoA.initialBaseSha
+    const t1 = await driveTicketToPrReady({
+      baseDir: dir,
+      repo: repoA,
+      ticketFile: 'src/t1.ts',
+      ticketContent: 'export const t1 = 1\n',
+      gateway: gw1,
+      ticketTitle: 'Queue PR 1',
+      skipChecks: true,
+      actionNow: '2026-11-11T00:00:01.000Z',
+    })
+
+    const gw2 = new StubPrFullGateway(202)
+    gw2.baseSha = repoA.initialBaseSha
+    const t2 = await driveTicketToPrReady({
+      baseDir: dir,
+      repo: repoA,
+      ticketFile: 'src/t2.ts',
+      ticketContent: 'export const t2 = 2\n',
+      gateway: gw2,
+      ticketTitle: 'Queue PR 2',
+      skipChecks: true,
+      actionNow: '2026-11-11T00:00:02.000Z',
+    })
+
+    const gwB = new StubPrFullGateway(301)
+    gwB.baseBranch = 'release/1.0'
+    gwB.baseSha = repoB.initialBaseSha
+    const tB = await driveTicketToPrReady({
+      baseDir: dir,
+      repo: repoB,
+      ticketFile: 'src/tb.ts',
+      ticketContent: 'export const tb = 1\n',
+      gateway: gwB,
+      ticketTitle: 'RepoB PR',
+      skipChecks: true,
+      actionNow: '2026-11-11T00:00:03.000Z',
+    })
+
+    // t1 check 就绪并自动入队拿下 (repoA, main) 槽位
+    const chk1 = await runCheckGatewayOnce({
+      checks: gw1,
+      pullRequestStates: gw1,
+      now: () => LATER,
+    })
+    expect(chk1.ok && chk1.value?.status).toBe('READY')
+    const slot1 = await getActiveMergeQueueSlot(repoA.repoId, 'main', LATER)
+    expect(slot1?.holder_task_id).toBe(t1.taskId)
+    expect(slot1?.base_sha).toBe(repoA.initialBaseSha)
+    expect(slot1?.integration_tree_sha).toMatch(/^[a-f0-9]{40}$/)
+
+    // t2 check 就绪但同仓库 main 槽位正被 t1 占用，保持 PR_READY 并返回 MERGE_QUEUE_BUSY
+    const chk2 = await runCheckGatewayOnce({
+      checks: gw2,
+      pullRequestStates: gw2,
+      now: () => LATER,
+    })
+    expect(chk2.ok && chk2.value?.status).toBe('READY')
+    const busyEval = await evaluateAndQueueMergeForReadyTicket({
+      taskId: t2.taskId,
+      pullRequestStates: gw2,
+      now: () => LATER,
+    })
+    expect(busyEval.ok).toBe(true)
+    if (busyEval.ok) {
+      expect(busyEval.value[0]?.outcome).toBe('SKIPPED')
+      expect(busyEval.value[0]?.reasons).toContain('MERGE_QUEUE_BUSY')
+    }
+    const t2RowAfterSkip = await getManagedTicketTask(t2.taskId)
+    expect(t2RowAfterSkip?.status).toBe('PR_READY')
+
+    // 跨仓库/独立基线分支 (repoB, release/1.0) 不受 (repoA, main) 占用影响，可并发入队
+    const chkB = await runCheckGatewayOnce({
+      checks: gwB,
+      pullRequestStates: gwB,
+      now: () => '2026-11-11T00:01:30.000Z',
+    })
+    expect(chkB.ok && chkB.value?.status).toBe('READY')
+    const slotB = await getActiveMergeQueueSlot(
+      repoB.repoId,
+      'release/1.0',
+      '2026-11-11T00:01:30.000Z',
+    )
+    expect(slotB?.holder_task_id).toBe(tB.taskId)
+
+    // 验证显式过期租约可由下一个竞争者接管
+    const head2 = await asOwner((c) =>
+      c.query<{ head_sha: string }>(
+        `SELECT head_sha FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC LIMIT 1`,
+        [t2.taskId],
+      ),
+    )
+    const takeover = await asRole('keel_control', (c) =>
+      acquireMergeQueueSlotInTx(c, {
+        repoId: repoA.repoId,
+        baseBranch: 'main',
+        holderTaskId: t2.taskId,
+        holderHeadSha: String(head2.rows[0]?.head_sha),
+        leaseSeconds: 60,
+        now: '2026-11-11T00:10:00.000Z',
+      }),
+    )
+    expect(takeover.acquired).toBe(true)
+
+    // 释放槽位还原给 t1 再由 Gateway 完成 merge 后，slot 自动释放
+    await asRole('keel_control', (c) =>
+      releaseMergeQueueSlotInTx(c, { repoId: repoA.repoId, baseBranch: 'main' }),
+    )
+    await asRole('keel_control', (c) =>
+      acquireMergeQueueSlotInTx(c, {
+        repoId: repoA.repoId,
+        baseBranch: 'main',
+        holderTaskId: t1.taskId,
+        holderHeadSha: gw1.headSha,
+        now: LATER,
+      }),
+    )
+    const mergeRun = await runActionGatewayOnce({
+      push: new GitCliPushGateway(),
+      pullRequests: gw1,
+      pullRequestStates: gw1,
+      pullRequestMerge: gw1,
+      now: () => LATER,
+    })
+    expect(mergeRun.ok).toBe(true)
+    expect(await getActiveMergeQueueSlot(repoA.repoId, 'main', LATER)).toBeNull()
+  })
+
+  it('merge_pr 执行前检测远端 baseSha 漂移即转入本地同步而非盲目合并', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-396-basesha-'))
+    tempDirs.push(dir)
+    const repo = await createRepoFixture({ baseDir: dir, defaultBranch: 'main', suffix: 'drift' })
+    const gw = new StubPrFullGateway(401)
+    gw.baseSha = repo.initialBaseSha
+
+    const t = await driveTicketToPrReady({
+      baseDir: dir,
+      repo,
+      ticketFile: 'src/feat.ts',
+      ticketContent: 'export const feat = 1\n',
+      gateway: gw,
+      ticketTitle: 'Base drift guard PR',
+    })
+
+    // 外部 actor 推进 main 到 newBaseSha，但 PR 的 mergeableState 仍报告 clean
+    const ext = join(dir, 'ext-main')
+    await run('git', ['clone', '--no-local', repo.remote, ext])
+    await git(ext, 'config', 'user.name', 'Ext')
+    await git(ext, 'config', 'user.email', 'ext@example.test')
+    await writeFile(join(ext, 'src', 'ext.ts'), 'export const ext = true\n')
+    await git(ext, 'add', '-A')
+    await git(ext, 'commit', '-m', 'ext commit on main')
+    await git(ext, 'push', 'origin', 'main')
+    const newBaseSha = await git(ext, 'rev-parse', 'HEAD')
+
+    gw.baseSha = newBaseSha
+    gw.mergeableState = 'clean'
+
+    const res = await runActionGatewayOnce({
+      push: new GitCliPushGateway(null),
+      pullRequests: gw,
+      pullRequestStates: gw,
+      pullRequestMerge: gw,
+      now: () => '2026-11-11T00:02:00.000Z',
+    })
+    expect(res.ok).toBe(true)
+    expect(gw.mergeCalls).toHaveLength(0)
+
+    const after = await getManagedTicketTask(t.taskId)
+    expect(after?.status).toBe('READY')
+    expect(after?.current_stage).toBe('verify')
+    expect(
+      await getActiveMergeQueueSlot(repo.repoId, 'main', '2026-11-11T00:02:00.000Z'),
+    ).toBeNull()
+  })
+
+  it('纯机械 base 同步与冲突同步预算分离、三态分类与 infra_backoff.retry_after 生效', async () => {
+    expect(
+      classifyMergeConflict({
+        errorKind: 'PERMISSION_DENIED',
+        errorDetail: 'Protected branch rule requires review',
+      }),
+    ).toBe('protected_or_unknown')
+    expect(classifyMergeConflict({ mergeStatus: 'conflict', conflictFiles: ['a.ts'] })).toBe(
+      'semantic_conflict',
+    )
+    expect(classifyMergeConflict({ mergeStatus: 'synced' })).toBe('mechanical_pure_base')
+
+    const dir = await mkdtemp(join(tmpdir(), 'keel-396-budget-'))
+    tempDirs.push(dir)
+    const repo = await createRepoFixture({ baseDir: dir, defaultBranch: 'main', suffix: 'budget' })
+    const gw = new StubPrFullGateway(501)
+    gw.baseSha = repo.initialBaseSha
+
+    const t = await driveTicketToPrReady({
+      baseDir: dir,
+      repo,
+      ticketFile: 'src/budget.ts',
+      ticketContent: 'export const b = 1\n',
+      gateway: gw,
+      ticketTitle: 'Budget separation test',
+    })
+
+    const acquireMergeClaimForTask = async (stepNow: string) => {
+      const claim = await claimActionOutbox(stepNow)
+      if (
+        claim === null ||
+        claim.intent.task_id !== t.taskId ||
+        claim.intent.action !== 'merge_pr'
+      ) {
+        throw new Error(`expected merge_pr claim for ${t.taskId}, got ${claim?.intent.action}`)
+      }
+      const auth = authorizeAction(
+        {
+          project_id: repo.repoId,
+          action: 'merge_pr',
+          environment: 'production',
+          reversibility: 'partially_reversible',
+          affected_resources: [repo.remoteUrl, 'base:main'],
+          attempts: 0,
+          usage: { tokens: 0, cost_usd: 0 },
+          available_evidence: ['diff', 'verify', 'review', 'checks'],
+          now: stepNow,
+        },
+        [repo.policy],
+      )
+      if (!auth.ok) throw new Error(auth.reason)
+      const permit = await issuePermit(claim, auth, stepNow)
+      const exec = await markActionExecuting(claim, permit, stepNow)
+      if (!exec.ok) throw new Error(exec.error.detail)
+      return { claim, permit }
+    }
+
+    // 连续 > 2 次（如 4 次）纯机械 base sync 均允许放行，不触发 PAUSED
+    for (let i = 1; i <= 4; i++) {
+      const syncNow = `2026-11-11T00:0${i}:00.000Z`
+      const { claim, permit } = await acquireMergeClaimForTask(syncNow)
+      const res = await resetTaskForMergeBranchSync(
+        claim,
+        permit,
+        { status: 'synced', baseSha: `${i}`.repeat(40), headSha: `${i + 1}`.repeat(40) },
+        syncNow,
+      )
+      expect(res.ok && res.value.status).toBe('READY')
+
+      if (i < 4) {
+        await asRole('keel_control', async (c) => {
+          await c.query(`UPDATE managed_ticket_task SET status='PR_READY' WHERE id=$1`, [t.taskId])
+          await enqueueMergeActionIntent(c, {
+            task_id: t.taskId,
+            project_id: repo.repoId,
+            repo_id: repo.repoId,
+            remote_url: repo.remoteUrl,
+            base_branch: 'main',
+            head_branch: gw.headBranch,
+            head_sha: `${i + 1}`.repeat(40),
+            diff_digest: 'd'.repeat(64),
+            environment: 'production',
+            reversibility: 'partially_reversible',
+            affected_resources: [repo.remoteUrl, 'base:main'],
+            pr_title: 'next',
+            pr_body: 'next',
+            pr_number: 501,
+            merge_method: 'squash',
+            delete_branch: true,
+            review_evidence_digest: 'e'.repeat(64),
+            check_evidence_digest: 'f'.repeat(64),
+            created_at: `2026-11-11T00:0${i}:10.000Z`,
+          })
+        })
+      }
+    }
+
+    const afterPureSyncs = await getManagedTicketTask(t.taskId)
+    const mergeSync = (afterPureSyncs?.handoff as { merge_sync?: Record<string, unknown> })
+      ?.merge_sync
+    expect(mergeSync?.pure_base_sync_count).toBe(4)
+    expect(mergeSync?.conflict_sync_count).toBe(0)
+    expect(MANAGED_PURE_BASE_SYNC_LIMIT).toBe(8)
+    expect(MANAGED_MERGE_CONFLICT_SYNC_LIMIT).toBe(2)
+
+    // 再来 3 次真实冲突同步，第 3 次（> 2）必须触发 PAUSED
+    for (let cRound = 1; cRound <= 3; cRound++) {
+      await asRole('keel_control', async (c) => {
+        await c.query(`UPDATE managed_ticket_task SET status='PR_READY' WHERE id=$1`, [t.taskId])
+        await enqueueMergeActionIntent(c, {
+          task_id: t.taskId,
+          project_id: repo.repoId,
+          repo_id: repo.repoId,
+          remote_url: repo.remoteUrl,
+          base_branch: 'main',
+          head_branch: gw.headBranch,
+          head_sha: `c${cRound}`.padEnd(40, '0'),
+          diff_digest: 'd'.repeat(64),
+          environment: 'production',
+          reversibility: 'partially_reversible',
+          affected_resources: [repo.remoteUrl, 'base:main'],
+          pr_title: 'conflict',
+          pr_body: 'conflict',
+          pr_number: 501,
+          merge_method: 'squash',
+          delete_branch: true,
+          review_evidence_digest: 'e'.repeat(64),
+          check_evidence_digest: 'f'.repeat(64),
+          created_at: `2026-11-11T00:2${cRound}:00.000Z`,
+        })
+      })
+      const stepNow = `2026-11-11T00:2${cRound}:30.000Z`
+      const { claim, permit } = await acquireMergeClaimForTask(stepNow)
+      const conflictRes = await resetTaskForMergeBranchSync(
+        claim,
+        permit,
+        { status: 'conflict', baseSha: 'b'.repeat(40), conflictFiles: ['src/budget.ts'] },
+        stepNow,
+      )
+      expect(conflictRes.ok && conflictRes.value.status).toBe(cRound <= 2 ? 'READY' : 'PAUSED')
+    }
+
+    // 验证 ticket-store claimManagedTicketTask 真实执行 infra_backoff.retry_after 退避
+    const futureRetryAfter = new Date(Date.now() + 600_000).toISOString()
+    await asRole('keel_control', (c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+         SET status='READY', lease_token=NULL, lease_until=NULL,
+             handoff = COALESCE(handoff,'{}'::jsonb) || $2::jsonb
+         WHERE id=$1`,
+        [
+          t.taskId,
+          JSON.stringify({ infra_backoff: { seconds: 600, retry_after: futureRetryAfter } }),
+        ],
+      ),
+    )
+    const blockedByBackoff = await claimManagedTicketTask(NOW)
+    expect(blockedByBackoff).toBeNull()
+  })
+})

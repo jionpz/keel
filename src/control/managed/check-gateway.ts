@@ -8,6 +8,7 @@ import type {
   RequiredCheckSnapshot,
 } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
+import { computeIntegrationProof } from '../../fact/git-merge-proof.js'
 import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
@@ -181,8 +182,11 @@ function result(
 function observationDrafts(
   snapshot: RequiredCheckSnapshot,
   requiredChecks: readonly string[],
+  resolvedIntegrationTreeSha?: string | null,
 ): ManagedCheckObservationDraft[] {
   const drafts: ManagedCheckObservationDraft[] = []
+  const baseSha = snapshot.baseSha ?? null
+  const integrationTreeSha = resolvedIntegrationTreeSha ?? snapshot.integrationTreeSha ?? null
   for (const name of requiredChecks) {
     const facts = snapshot.checks.filter((fact) => fact.name === name)
     if (facts.length === 0) {
@@ -195,6 +199,8 @@ function observationDrafts(
         headBranch: snapshot.headBranch,
         baseBranch: snapshot.baseBranch,
         headSha: snapshot.headSha,
+        ...(baseSha === null ? {} : { baseSha }),
+        ...(integrationTreeSha === null ? {} : { integrationTreeSha }),
         checkName: name,
         source: 'none',
         conclusion: 'missing',
@@ -214,6 +220,8 @@ function observationDrafts(
         headBranch: snapshot.headBranch,
         baseBranch: snapshot.baseBranch,
         headSha: snapshot.headSha,
+        ...(baseSha === null ? {} : { baseSha }),
+        ...(integrationTreeSha === null ? {} : { integrationTreeSha }),
         checkName: fact.name,
         source: fact.source,
         conclusion: fact.conclusion,
@@ -318,7 +326,9 @@ function checkHandoff(
   evidenceDigest: string,
   error: string | null,
   failedChecks: readonly RequiredCheckFailureSummary[] = [],
+  resolvedIntegrationTreeSha?: string | null,
 ): unknown {
+  const integrationTreeSha = resolvedIntegrationTreeSha ?? snapshot.integrationTreeSha ?? null
   return {
     completion_target: claim.task.completion_target,
     check_gate: {
@@ -338,6 +348,10 @@ function checkHandoff(
       head_branch: snapshot.headBranch,
       base_branch: snapshot.baseBranch,
       head_sha: snapshot.headSha,
+      ...(snapshot.baseSha === undefined || snapshot.baseSha === null
+        ? {}
+        : { base_sha: snapshot.baseSha }),
+      ...(integrationTreeSha === null ? {} : { integration_tree_sha: integrationTreeSha }),
       required_checks: [...claim.target.required_checks],
       observed_at: snapshot.observedAt,
       evidence_digest: evidenceDigest,
@@ -577,10 +591,63 @@ export async function runCheckGatewayOnce(
     )
   }
 
-  const handoff = checkHandoff(claim, snapshot.value, drafts, 'READY', digest, null)
-  const ready = await finalizeCheckReady(claim, drafts, digest, handoff, {
+  let resolvedIntegrationTreeSha: string | null = snapshot.value.integrationTreeSha ?? null
+  if (
+    evaluation.status === 'READY' &&
+    !isPullRequestConflicting(snapshot.value) &&
+    resolvedIntegrationTreeSha === null &&
+    typeof snapshot.value.baseSha === 'string' &&
+    /^[a-f0-9]{40}$/.test(snapshot.value.baseSha)
+  ) {
+    const proof = await computeIntegrationProof({
+      worktreePath: claim.task.worktree_path,
+      baseSha: snapshot.value.baseSha,
+      headSha: snapshot.value.headSha,
+    })
+    if (proof.status === 'CLEAN') {
+      resolvedIntegrationTreeSha = proof.integrationTreeSha
+    } else if (proof.status === 'CONFLICT') {
+      const conflictDetail = `PR_CONFLICT: PR #${claim.target.pr_number}（${claim.target.pr_url}，head=${claim.target.head_sha.slice(0, 7)}）与基线 ${snapshot.value.baseSha.slice(0, 7)} 存在纯机械合并冲突（${proof.conflictFiles.join(', ') || proof.detail}）`
+      const conflictHandoff = checkHandoff(
+        claim,
+        snapshot.value,
+        drafts,
+        'FAILED',
+        digest,
+        conflictDetail,
+      )
+      const failed = await finalizeCheckFailed(
+        claim,
+        drafts,
+        conflictDetail,
+        conflictHandoff,
+        checkedAt,
+        'PR_CONFLICT',
+      )
+      if (!failed.ok) return failed
+      return ok(result(claim, 'FAILED', { error: conflictDetail }))
+    }
+  }
+
+  const readyDrafts =
+    resolvedIntegrationTreeSha !== null && snapshot.value.integrationTreeSha === undefined
+      ? observationDrafts(snapshot.value, claim.target.required_checks, resolvedIntegrationTreeSha)
+      : drafts
+  const handoff = checkHandoff(
+    claim,
+    snapshot.value,
+    readyDrafts,
+    'READY',
+    digest,
+    null,
+    [],
+    resolvedIntegrationTreeSha,
+  )
+  const ready = await finalizeCheckReady(claim, readyDrafts, digest, handoff, {
     checkedAt,
     now: () => clock(deps),
+    baseSha: snapshot.value.baseSha ?? null,
+    integrationTreeSha: resolvedIntegrationTreeSha,
   })
   if (!ready.ok) return ready
   if (claim.task.completion_target === 'merged') {

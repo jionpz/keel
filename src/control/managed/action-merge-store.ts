@@ -7,8 +7,13 @@ import type {
 } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type { ManagedExecutionPermit } from '../../generated/managed.js'
+import {
+  MANAGED_MERGE_CONFLICT_SYNC_LIMIT,
+  MANAGED_PURE_BASE_SYNC_LIMIT,
+} from '../../shared/managed-limits.js'
 import type { MergeMethod } from '../../shared/redline-policy.js'
 import { outboxRow } from './action-store.js'
+import { classifyMergeConflict, releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { invalidateNodeEvidence } from './workflow-store.js'
@@ -28,8 +33,6 @@ export type MergeBranchSyncOutcome =
       readonly baseSha: string
       readonly conflictFiles: readonly string[]
     }
-
-const MAX_MERGE_BRANCH_SYNCS = 2
 
 async function settleMergeTaskInTx(
   c: PoolClient,
@@ -142,6 +145,11 @@ async function settleMergeTaskInTx(
       branchDeleted: input.branchDeleted,
     },
   )
+  await releaseMergeQueueSlotInTx(c, {
+    repoId: claim.intent.repo_id,
+    baseBranch: claim.intent.base_branch,
+    holderTaskId: claim.intent.task_id,
+  })
   return ok(undefined)
 }
 
@@ -270,6 +278,11 @@ export async function resetTaskForMergeBranchSync(
         [permit.id],
       )
     }
+    await releaseMergeQueueSlotInTx(c, {
+      repoId: claim.intent.repo_id,
+      baseBranch: claim.intent.base_branch,
+      holderTaskId: claim.intent.task_id,
+    })
     const taskRow = (
       await c.query<{ status: string; baseline_commit: string; handoff: unknown }>(
         'SELECT status,baseline_commit,handoff FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
@@ -291,6 +304,24 @@ export async function resetTaskForMergeBranchSync(
         : null
     const prevCount = typeof prevSync?.count === 'number' ? prevSync.count : 0
     const nextCount = prevCount + 1
+    const prevPureBaseCount =
+      typeof prevSync?.pure_base_sync_count === 'number'
+        ? prevSync.pure_base_sync_count
+        : prevSync?.conflict === false && typeof prevSync?.count === 'number'
+          ? prevSync.count
+          : 0
+    const prevConflictCount =
+      typeof prevSync?.conflict_sync_count === 'number'
+        ? prevSync.conflict_sync_count
+        : prevSync?.conflict === true && typeof prevSync?.count === 'number'
+          ? prevSync.count
+          : 0
+    const nextPureBaseCount = sync.status === 'synced' ? prevPureBaseCount + 1 : prevPureBaseCount
+    const nextConflictCount = sync.status === 'conflict' ? prevConflictCount + 1 : prevConflictCount
+    const conflictClassification = classifyMergeConflict({
+      mergeStatus: sync.status,
+      conflictFiles: sync.status === 'conflict' ? sync.conflictFiles : [],
+    })
     let executeCommitSha =
       typeof prevSync?.execute_commit_sha === 'string' &&
       /^[a-f0-9]{40}$/.test(prevSync.execute_commit_sha)
@@ -319,7 +350,11 @@ export async function resetTaskForMergeBranchSync(
       )
     ).rows[0]
 
-    if (nextCount > MAX_MERGE_BRANCH_SYNCS) {
+    const budgetExceeded =
+      sync.status === 'synced'
+        ? nextPureBaseCount > MANAGED_PURE_BASE_SYNC_LIMIT
+        : nextConflictCount > MANAGED_MERGE_CONFLICT_SYNC_LIMIT
+    if (budgetExceeded) {
       await c.query(
         `UPDATE managed_ticket_task
          SET status='PAUSED',
@@ -331,6 +366,9 @@ export async function resetTaskForMergeBranchSync(
       await ticketEvent(c, claim.intent.task_id, 'ManagedMergeSyncLimitExceeded', {
         outboxId: claim.outbox.id,
         syncCount: nextCount,
+        pureBaseSyncCount: nextPureBaseCount,
+        conflictSyncCount: nextConflictCount,
+        conflictClassification,
         baseSha: sync.baseSha,
         status: sync.status,
       })
@@ -379,6 +417,9 @@ export async function resetTaskForMergeBranchSync(
           JSON.stringify({
             merge_sync: {
               count: nextCount,
+              pure_base_sync_count: nextPureBaseCount,
+              conflict_sync_count: nextConflictCount,
+              conflict_classification: conflictClassification,
               base_sha: sync.baseSha,
               execute_commit_sha: executeCommitSha,
               synced_head_sha: sync.headSha,
@@ -393,6 +434,9 @@ export async function resetTaskForMergeBranchSync(
       await ticketEvent(c, claim.intent.task_id, 'ManagedMergeBranchSynced', {
         outboxId: claim.outbox.id,
         syncCount: nextCount,
+        pureBaseSyncCount: nextPureBaseCount,
+        conflictSyncCount: nextConflictCount,
+        conflictClassification,
         baseSha: sync.baseSha,
         previousHeadSha: claim.intent.head_sha,
         syncedHeadSha: sync.headSha,
@@ -409,8 +453,8 @@ export async function resetTaskForMergeBranchSync(
           kind: 'merge_sync_conflict',
           base_sha: sync.baseSha,
           head_sha: claim.intent.head_sha,
-          round: nextCount,
-          limit: MAX_MERGE_BRANCH_SYNCS,
+          round: nextConflictCount,
+          limit: MANAGED_MERGE_CONFLICT_SYNC_LIMIT,
           feedback_facts: {
             base_branch: claim.intent.base_branch,
             conflict_files: [...sync.conflictFiles],
@@ -420,6 +464,9 @@ export async function resetTaskForMergeBranchSync(
         {
           merge_sync: {
             count: nextCount,
+            pure_base_sync_count: nextPureBaseCount,
+            conflict_sync_count: nextConflictCount,
+            conflict_classification: conflictClassification,
             base_sha: sync.baseSha,
             execute_commit_sha: executeCommitSha,
             previous_head_sha: claim.intent.head_sha,
@@ -427,7 +474,7 @@ export async function resetTaskForMergeBranchSync(
             synced_at: now,
           },
           merge_sync_conflict: {
-            count: nextCount,
+            count: nextConflictCount,
             base_branch: claim.intent.base_branch,
             base_sha: sync.baseSha,
             head_sha: claim.intent.head_sha,
@@ -451,6 +498,9 @@ export async function resetTaskForMergeBranchSync(
       await ticketEvent(c, claim.intent.task_id, 'ManagedMergeBranchSyncConflict', {
         outboxId: claim.outbox.id,
         syncCount: nextCount,
+        pureBaseSyncCount: nextPureBaseCount,
+        conflictSyncCount: nextConflictCount,
+        conflictClassification,
         baseSha: sync.baseSha,
         headSha: claim.intent.head_sha,
         conflictFiles: [...sync.conflictFiles],

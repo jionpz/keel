@@ -59,6 +59,7 @@ import {
   type QualifyingReviewGate,
   verifyElevatedReviewGate,
 } from './merge-controller.js'
+import { classifyMergeConflict } from './merge-queue-store.js'
 import { commitMessage, diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
 
 export interface ManagedActionGatewayDeps {
@@ -791,6 +792,8 @@ async function executeMergeClaim(
   }
 
   let prUrl: string | undefined
+  let prMergeable: boolean | null | undefined
+  let prMergeableState: string | null | undefined
   if (stateGw !== undefined) {
     const pr = await stateGw.getPullRequest({
       repoId: claim.intent.repo_id,
@@ -804,6 +807,8 @@ async function executeMergeClaim(
       return ok(result(claim, settled.value.status, { error: pr.error.detail }))
     }
     prUrl = pr.value.url
+    prMergeable = pr.value.mergeable
+    prMergeableState = pr.value.mergeableState
     if (pr.value.merged) {
       if (pr.value.mergeSha === null || !VALID_SHA.test(pr.value.mergeSha)) {
         const detail = `PR #${prNumber} 已合并但缺少 40 位 mergeSha`
@@ -855,13 +860,20 @@ async function executeMergeClaim(
       }
       return ok(result(claim, settled.value.status, { error: detail }))
     }
-    if (pr.value.mergeableState === 'behind') {
+    const baseShaDrifted =
+      claim.intent.base_sha !== undefined &&
+      pr.value.baseSha !== undefined &&
+      pr.value.baseSha !== null &&
+      pr.value.baseSha !== claim.intent.base_sha
+    if (pr.value.mergeableState === 'behind' || baseShaDrifted) {
       return handleMergeBranchBehind(
         claim,
         permit,
         worktreePath,
         now,
-        `PR #${prNumber} mergeableState=behind`,
+        baseShaDrifted
+          ? `PR #${prNumber} base SHA 从 ${claim.intent.base_sha} 漂移至 ${pr.value.baseSha}`
+          : `PR #${prNumber} mergeableState=behind`,
       )
     }
   }
@@ -910,7 +922,16 @@ async function executeMergeClaim(
       : { commitMessage: renderedMergeCommit.commitMessage }),
   })
   if (!merged.ok) {
-    if (merged.error.kind === 'CONFLICT' && isBehindConflictMessage(merged.error.detail)) {
+    const conflictClassification = classifyMergeConflict({
+      errorKind: merged.error.kind,
+      errorDetail: merged.error.detail,
+      ...(prMergeable === undefined ? {} : { prMergeable }),
+      ...(prMergeableState === undefined ? {} : { prMergeableState }),
+    })
+    if (
+      conflictClassification === 'mechanical_pure_base' ||
+      (merged.error.kind === 'CONFLICT' && isBehindConflictMessage(merged.error.detail))
+    ) {
       return handleMergeBranchBehind(claim, permit, worktreePath, now, merged.error.detail)
     }
     const status = definiteFailure(merged.error.kind) ? 'FAILED' : 'UNCERTAIN'

@@ -249,6 +249,13 @@ export interface ListedIssue {
   readonly openBlockers?: number | null
 }
 
+export interface NativeMergeQueueCapability {
+  readonly supported: boolean
+  readonly enabled: boolean
+  readonly source: 'github_rulesets' | 'unsupported'
+  readonly reason: string
+}
+
 export interface IssueList {
   readonly issues: readonly ListedIssue[]
   /** 触到 maxPages 上限且最后一页仍是满页 —— 可能还有更多，不静默截断 */
@@ -315,7 +322,7 @@ interface RawPullRequest {
   readonly mergeable_state?: string | null
   readonly closed_at?: string | null
   readonly head?: { readonly ref?: string; readonly sha?: string }
-  readonly base?: { readonly ref?: string }
+  readonly base?: { readonly ref?: string; readonly sha?: string }
 }
 
 interface RawCheckRun {
@@ -392,11 +399,13 @@ interface PullRequestObservation {
   readonly url: string
   readonly state: 'open' | 'closed'
   readonly merged?: boolean
+  readonly mergeCommitSha?: string | null
   readonly mergeable?: boolean | null
   readonly mergeableState?: string | null
   readonly headBranch: string
   readonly baseBranch: string
   readonly headSha: string
+  readonly baseSha?: string | null
 }
 
 function isOpenState(value: string | undefined): 'open' | 'closed' | null {
@@ -1077,6 +1086,14 @@ export class GitHubProvider
       headSha: pr.head?.sha ?? null,
       ...(typeof pr.head?.ref === 'string' ? { headBranch: pr.head.ref } : {}),
       ...(typeof pr.base?.ref === 'string' ? { baseBranch: pr.base.ref } : {}),
+      ...(validHeadSha(pr.base?.sha)
+        ? { baseSha: pr.base.sha }
+        : pr.base?.sha === null
+          ? { baseSha: null }
+          : {}),
+      ...(typeof pr.mergeable === 'boolean' || pr.mergeable === null
+        ? { mergeable: pr.mergeable }
+        : {}),
       ...(typeof pr.mergeable_state === 'string' || pr.mergeable_state === null
         ? { mergeableState: pr.mergeable_state }
         : {}),
@@ -1479,6 +1496,11 @@ export class GitHubProvider
       url,
       state,
       ...(typeof raw.merged === 'boolean' ? { merged: raw.merged } : {}),
+      ...(validHeadSha(raw.merge_commit_sha ?? undefined)
+        ? { mergeCommitSha: raw.merge_commit_sha as string }
+        : raw.merge_commit_sha === null
+          ? { mergeCommitSha: null }
+          : {}),
       ...(typeof raw.mergeable === 'boolean' || raw.mergeable === null
         ? { mergeable: raw.mergeable }
         : {}),
@@ -1488,6 +1510,11 @@ export class GitHubProvider
       headBranch: raw.head.ref,
       baseBranch: raw.base.ref,
       headSha: raw.head.sha,
+      ...(validHeadSha(raw.base?.sha)
+        ? { baseSha: raw.base.sha }
+        : raw.base?.sha === null
+          ? { baseSha: null }
+          : {}),
     })
   }
 
@@ -1960,6 +1987,7 @@ export class GitHubProvider
     if (!after.ok) return after
     if (
       after.value.headSha !== before.value.headSha ||
+      after.value.baseSha !== before.value.baseSha ||
       after.value.headBranch !== before.value.headBranch ||
       after.value.baseBranch !== before.value.baseBranch ||
       after.value.merged !== before.value.merged ||
@@ -1987,6 +2015,10 @@ export class GitHubProvider
       headBranch: before.value.headBranch,
       baseBranch: before.value.baseBranch,
       headSha: before.value.headSha,
+      ...(before.value.baseSha === undefined ? {} : { baseSha: before.value.baseSha }),
+      ...(before.value.mergeCommitSha === undefined
+        ? {}
+        : { mergeCommitSha: before.value.mergeCommitSha }),
       observedAt: input.observedAt,
       checks: facts,
     })
@@ -2509,6 +2541,65 @@ export class GitHubProvider
       ...(author === undefined ? {} : { author }),
       ...(authorAssociation === undefined ? {} : { authorAssociation }),
       ...(updatedAt === undefined ? {} : { updatedAt }),
+    })
+  }
+
+  /**
+   * 探测远端目标分支是否启用了 GitHub 原生 Merge Queue（Repository Rulesets）。
+   * 对不支持 rulesets API 或 403/404 的仓库安全降级为 `supported: false`，不静默失败也不阻断本地队列。
+   */
+  async probeNativeMergeQueueCapability(
+    remoteUrl: string,
+    baseBranch: string,
+  ): Promise<Result<NativeMergeQueueCapability>> {
+    const parsed = parseRemoteUrl(remoteUrl)
+    if (!parsed.ok) return parsed
+    const branch = baseBranch.trim()
+    if (branch === '') {
+      return err(makeError('SCHEMA_VIOLATION', '探测原生 Merge Queue 需要非空 baseBranch'))
+    }
+    const slug = `${parsed.value.owner}/${parsed.value.repo}`
+    const response = await this.request(
+      parsed.value,
+      `/repos/${slug}/rules/branches/${encodeURIComponent(branch)}`,
+      { allowStatuses: [403, 404, 501] },
+    )
+    if (!response.ok) return response
+
+    if (
+      response.value.status === 403 ||
+      response.value.status === 404 ||
+      response.value.status === 501
+    ) {
+      return ok({
+        supported: false,
+        enabled: false,
+        source: 'unsupported',
+        reason: `远端 rulesets 接口返回 HTTP ${response.value.status}，降级使用本地串行合并队列`,
+      })
+    }
+    if (response.value.status !== 200 || !Array.isArray(response.value.json)) {
+      return ok({
+        supported: false,
+        enabled: false,
+        source: 'unsupported',
+        reason: `远端 rulesets 响应非预期（HTTP ${response.value.status}），降级使用本地串行合并队列`,
+      })
+    }
+
+    const enabled = response.value.json.some(
+      (rule) =>
+        typeof rule === 'object' &&
+        rule !== null &&
+        (rule as { readonly type?: unknown }).type === 'merge_queue',
+    )
+    return ok({
+      supported: true,
+      enabled,
+      source: 'github_rulesets',
+      reason: enabled
+        ? `分支 ${branch} 已配置 GitHub 原生 merge_queue 规则`
+        : `分支 ${branch} 支持 rulesets API 但未启用 merge_queue 规则`,
     })
   }
 }
