@@ -1134,3 +1134,84 @@ export async function applyVerifiedHeadDriftToWorktree(input: {
     return failure(error, undefined, '合并并发远端基线更新失败')
   }
 }
+
+export interface FetchMergedBaseInput {
+  readonly worktreePath: string
+  readonly remoteUrl: string
+  readonly baseBranch: string
+  readonly expectedSha: string
+  readonly token?: string | null
+  readonly timeoutMs?: number
+}
+
+/**
+ * 将上游合入主分支后的真实 `merge_sha` 连同其基线引用安全拉取至隔离工作区的 `refs/heads/keel-merged-base/*`
+ * （确保后续 `createTicketRepository` 使用 `--no-local` 克隆该工作区时可传输完整提交图）。
+ */
+export async function fetchMergedBaseIntoWorktree(input: FetchMergedBaseInput): Promise<boolean> {
+  if (!/^[a-f0-9]{40}$/.test(input.expectedSha)) return false
+  const branch = input.baseBranch.trim()
+  if (
+    branch === '' ||
+    branch.startsWith('-') ||
+    branch.includes('..') ||
+    /[\s~^:?*[\\\0]/.test(branch)
+  ) {
+    return false
+  }
+  const safeRefSuffix = branch.replace(/[^A-Za-z0-9._/-]/g, '-')
+  let token: string | undefined
+  if (input.token !== undefined) {
+    token = input.token ?? undefined
+  } else if (!input.remoteUrl.startsWith('/') && !input.remoteUrl.startsWith('file://')) {
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    token = parsed.ok ? await resolveGitHubToken(parsed.value.host) : undefined
+  }
+  const env = gitEnv(input.remoteUrl, token)
+  const safeArgs = [
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-C',
+    input.worktreePath,
+  ]
+  const targetRef = `refs/heads/keel-merged-base/${safeRefSuffix}`
+  try {
+    await run(
+      'git',
+      [...safeArgs, 'fetch', '--no-tags', input.remoteUrl, `+refs/heads/${branch}:${targetRef}`],
+      {
+        encoding: 'utf8',
+        env,
+        maxBuffer: 8 * 1024 * 1024,
+        timeout: input.timeoutMs ?? 8_000,
+      },
+    )
+    const rev = await run(
+      'git',
+      [...safeArgs, 'rev-parse', '--verify', `${input.expectedSha}^{commit}`],
+      {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 5_000,
+      },
+    ).catch(() => null)
+    if (rev === null) {
+      await run('git', [...safeArgs, 'fetch', '--no-tags', input.remoteUrl, input.expectedSha], {
+        encoding: 'utf8',
+        env,
+        maxBuffer: 8 * 1024 * 1024,
+        timeout: input.timeoutMs ?? 8_000,
+      })
+      await run('git', [...safeArgs, 'update-ref', targetRef, input.expectedSha], {
+        encoding: 'utf8',
+        env: baseEnv(),
+        timeout: 5_000,
+      })
+    }
+    return true
+  } catch {
+    return false
+  }
+}
