@@ -28,7 +28,7 @@ import { resolveGitHubToken } from '../../fact/github-auth.js'
 import { parseRemoteUrl } from '../../fact/github-remote.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { redactSecretsInText } from '../../shared/redact.js'
-import { readRuntimeVersion } from '../../shared/runtime-version.js'
+import { type RuntimeManifestStatus, readRuntimeIdentity } from '../../shared/runtime-version.js'
 import type { QueryRunner } from './autonomy-evaluation.js'
 import { validateRoutePackage } from './route-protocol.js'
 import { parseSystemicTargetReposJson } from './systemic-healing-policy.js'
@@ -80,6 +80,9 @@ export interface AutonomyReadinessReport {
   readonly format: 'keel-readiness/v1'
   readonly probed_at: string
   readonly runtime_version: string
+  readonly runtime_digest?: string | null
+  readonly source_commit?: string | null
+  readonly manifest_status?: RuntimeManifestStatus
   readonly git_capability: GitMergeProofCapability
   readonly overall_status: 'ready' | 'degraded' | 'blocker'
   readonly repos: readonly RepoReadinessProjection[]
@@ -938,10 +941,17 @@ export async function collectAutonomyReadinessWithQuery(
     overallStatus = 'degraded'
   }
 
+  const runtimeIdentity = readRuntimeIdentity()
+  if (runtimeIdentity.manifestStatus === 'tampered') {
+    overallStatus = 'blocker'
+  }
   return {
     format: 'keel-readiness/v1',
     probed_at: nowIso,
-    runtime_version: readRuntimeVersion(),
+    runtime_version: runtimeIdentity.version,
+    runtime_digest: runtimeIdentity.runtimeDigest,
+    source_commit: runtimeIdentity.sourceCommit,
+    manifest_status: runtimeIdentity.manifestStatus,
     git_capability: gitCap,
     overall_status: overallStatus,
     repos: repoProjections,

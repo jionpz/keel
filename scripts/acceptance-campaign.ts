@@ -1,0 +1,71 @@
+#!/usr/bin/env tsx
+/**
+ * 真实 managed 无人值守隔离验收战役入口 CLI（#391）。
+ */
+
+import { writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { parseArgs } from 'node:util'
+import {
+  formatAcceptanceCampaignMarkdown,
+  runAcceptanceCampaign,
+} from '../src/acceptance/campaign-runner.js'
+import type { CampaignScenarioId } from '../src/acceptance/campaign-types.js'
+
+const { values } = parseArgs({
+  args: process.argv.slice(2),
+  options: {
+    repo: { type: 'string' },
+    'install-dir': { type: 'string' },
+    manifest: { type: 'string' },
+    harness: { type: 'string' },
+    scenarios: { type: 'string', default: 'all' },
+    'max-tasks': { type: 'string', default: '10' },
+    'max-cost-usd': { type: 'string', default: '5' },
+    'max-duration-ms': { type: 'string', default: '900000' },
+    'max-concurrency': { type: 'string', default: '2' },
+    'allow-upgrade-scenario': { type: 'boolean', default: false },
+    'out-json': { type: 'string' },
+    'out-md': { type: 'string' },
+    json: { type: 'boolean', default: false },
+  },
+})
+
+const parsedScenarios =
+  values.scenarios === 'all'
+    ? 'all'
+    : (values.scenarios
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0) as CampaignScenarioId[])
+
+const report = await runAcceptanceCampaign({
+  ...(values.repo ? { acceptanceRepo: values.repo } : {}),
+  ...(values['install-dir'] ? { installDir: values['install-dir'] } : {}),
+  ...(values.manifest ? { manifestPath: values.manifest } : {}),
+  ...(values.harness ? { harness: values.harness } : {}),
+  upgradeAuthorized: values['allow-upgrade-scenario'],
+  scenarios: parsedScenarios,
+  maxTasks: Number(values['max-tasks']),
+  maxCostUsd: Number(values['max-cost-usd']),
+  maxDurationMs: Number(values['max-duration-ms']),
+  maxConcurrency: Number(values['max-concurrency']),
+})
+
+const md = formatAcceptanceCampaignMarkdown(report)
+if (values['out-json']) {
+  writeFileSync(resolve(values['out-json']), `${JSON.stringify(report, null, 2)}\n`, 'utf8')
+}
+if (values['out-md']) {
+  writeFileSync(resolve(values['out-md']), `${md}\n`, 'utf8')
+}
+
+if (values.json) {
+  console.log(JSON.stringify(report, null, 2))
+} else {
+  console.log(md)
+}
+
+if (report.overall_status !== 'PASSED') {
+  process.exitCode = 1
+}

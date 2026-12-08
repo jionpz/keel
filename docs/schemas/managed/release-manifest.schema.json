@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ReleaseManifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "format",
+    "tag",
+    "package_version",
+    "release_channel",
+    "production_certified",
+    "source_commit",
+    "source_repo",
+    "source_branch",
+    "included_merge_shas",
+    "built_at",
+    "node_engine",
+    "package_manager",
+    "runtime_digest"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "format": { "const": "keel-release-manifest/v1" },
+    "tag": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "package_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "release_channel": { "enum": ["candidate", "0.x", "stable"] },
+    "production_certified": { "type": "boolean" },
+    "source_commit": { "type": "string", "pattern": "^[a-f0-9]{40}$" },
+    "source_repo": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "source_branch": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "included_merge_shas": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[a-f0-9]{40}$" }
+    },
+    "built_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "node_engine": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "package_manager": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "runtime_digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+    "archive": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["filename", "sha256", "size_bytes"],
+      "properties": {
+        "filename": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "size_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ci_head_sha", "checks_passed"],
+      "properties": {
+        "ci_workflow_run_id": { "type": ["string", "null"] },
+        "ci_workflow_run_url": { "type": ["string", "null"] },
+        "ci_head_sha": { "type": "string", "pattern": "^[a-f0-9]{40}$" },
+        "checks_passed": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+        }
+      }
+    },
+    "migrations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["latest_id", "count", "digest", "files"],
+      "properties": {
+        "latest_id": { "type": ["string", "null"] },
+        "count": { "type": "integer", "minimum": 0 },
+        "digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "sha256", "additive_only"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+              "sha256": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+              "additive_only": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "component_digests": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["jstack_tools_sha256", "lockfile_sha256"],
+      "properties": {
+        "jstack_tools_sha256": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+        "lockfile_sha256": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" }
+      }
+    }
+  }
+}

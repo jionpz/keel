@@ -31,6 +31,7 @@ import {
   type ElevatedReviewMode,
   type RepoElevatedReviewPolicy,
 } from '../../shared/redline-policy.js'
+import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { readRepoVerification } from '../project-verification.js'
@@ -339,11 +340,16 @@ export async function createManagedWorkflow(
               profile: repoPolicyRow.elevated_review_profile,
               passes: repoPolicyRow.elevated_review_passes,
             }
+      const runtimeIdentity = readRuntimeIdentity()
       const intakeAutonomyCohort = await computeIntakeAutonomyCohortInTx(c, {
         repoId,
         taskKind: 'managed_workflow',
         completionTarget: validated.value.package.completion_target,
         packageDigest: digest,
+        runtimeVersion: runtimeIdentity.version,
+        ...(runtimeIdentity.runtimeDigest === null
+          ? {}
+          : { runtimeDigest: runtimeIdentity.runtimeDigest }),
         now: new Date().toISOString(),
       })
       await workflowEvent(c, id, 'ManagedWorkflowBound', {

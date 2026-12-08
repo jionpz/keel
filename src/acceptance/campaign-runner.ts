@@ -1,0 +1,453 @@
+/**
+ * 真实 managed 无人值守验收战役编排与报告生成器（#391）。
+ *
+ * 硬约束：
+ * - 所有战役样本严格打标 `data_provenance: 'synthetic'`，绝不充当 `#362` 的 30 天 / 300 条真实生产样本；
+ * - 严格隔离默认/生产业务仓库，仅接受显式隔离验收仓；
+ * - 缺少 GitHub 写凭据、Harness 凭据、验收仓或不可变发行产物时诚实输出 `BLOCKED_MISSING_PREREQ` / `NOT_RUN`，
+ *   绝不使用 stub 伪造绿灯。
+ */
+
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { probeGitMergeProofCapability } from '../fact/git-merge-proof.js'
+import { parseRemoteUrl } from '../fact/github-remote.js'
+import type { ReleaseManifest } from '../generated/managed.js'
+import {
+  validateReleaseManifest,
+  verifyInstalledReleaseManifest,
+} from '../shared/release-manifest.js'
+import { readRuntimeIdentity } from '../shared/runtime-version.js'
+import {
+  type AcceptanceAttentionMetrics,
+  type AcceptanceCampaignReport,
+  type AcceptanceCampaignScenarioResult,
+  CAMPAIGN_SCENARIO_CATALOG,
+  type CampaignScenarioId,
+  type CampaignScenarioSpec,
+  type CampaignScenarioStatus,
+} from './campaign-types.js'
+
+const BLOCKED_PRODUCTION_REPO_SLUGS = new Set(['jionpz/keel'])
+
+export function validateAcceptanceRepoTarget(
+  rawRepoUrl: string | undefined,
+  options: { readonly blockedSlugs?: ReadonlySet<string> } = {},
+):
+  | { readonly ok: true; readonly canonicalSlug: string; readonly remoteUrl: string }
+  | { readonly ok: false; readonly reason: string } {
+  const trimmed = rawRepoUrl?.trim() ?? ''
+  if (trimmed === '') {
+    return {
+      ok: false,
+      reason: '未配置专用隔离验收仓库（KEEL_ACCEPTANCE_REPO / --repo）',
+    }
+  }
+  const parsed = parseRemoteUrl(trimmed)
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      reason: `验收仓库地址格式无效: ${parsed.error.detail}`,
+    }
+  }
+  const authority = parsed.value.authority ?? parsed.value.host
+  const parsedSlug = `${authority}/${parsed.value.owner}/${parsed.value.repo}`
+  const ownerRepoSlug = `${parsed.value.owner}/${parsed.value.repo}`
+  const blocked = options.blockedSlugs ?? BLOCKED_PRODUCTION_REPO_SLUGS
+  if (blocked.has(parsedSlug.toLowerCase()) || blocked.has(ownerRepoSlug.toLowerCase())) {
+    return {
+      ok: false,
+      reason: `安全边界拒绝直接对生产仓库 (${parsedSlug}) 运行破坏性验收战役`,
+    }
+  }
+  return {
+    ok: true,
+    canonicalSlug: parsedSlug,
+    remoteUrl: trimmed,
+  }
+}
+
+export function selectCampaignScenarios(
+  requested: readonly CampaignScenarioId[] | 'all' | undefined,
+): readonly CampaignScenarioSpec[] {
+  if (requested === undefined || requested === 'all') {
+    return CAMPAIGN_SCENARIO_CATALOG
+  }
+  const set = new Set(requested)
+  return CAMPAIGN_SCENARIO_CATALOG.filter((s) => set.has(s.id))
+}
+
+export function computeCampaignOverallStatus(
+  scenarios: readonly AcceptanceCampaignScenarioResult[],
+  preflightBlockers: readonly string[],
+): CampaignScenarioStatus {
+  if (preflightBlockers.length > 0) {
+    return 'BLOCKED_MISSING_PREREQ'
+  }
+  if (scenarios.some((s) => s.status === 'FAILED')) {
+    return 'FAILED'
+  }
+  if (scenarios.some((s) => s.status === 'EXTERNAL_INFRA_FAILURE')) {
+    return 'EXTERNAL_INFRA_FAILURE'
+  }
+  if (scenarios.some((s) => s.status === 'BLOCKED_MISSING_PREREQ')) {
+    return 'BLOCKED_MISSING_PREREQ'
+  }
+  const ranCount = scenarios.filter((s) => s.status === 'PASSED').length
+  if (ranCount === 0) {
+    return 'NOT_RUN'
+  }
+  return 'PASSED'
+}
+
+export interface RunAcceptanceCampaignOptions {
+  readonly acceptanceRepo?: string
+  readonly installDir?: string
+  readonly manifestPath?: string
+  readonly harness?: string
+  readonly jstackFingerprint?: string
+  readonly upgradeAuthorized?: boolean
+  readonly scenarios?: readonly CampaignScenarioId[] | 'all'
+  readonly maxTasks?: number
+  readonly maxCostUsd?: number
+  readonly maxDurationMs?: number
+  readonly maxConcurrency?: number
+  readonly attentionSavingsMethodology?: string | null
+  readonly now?: () => string
+}
+
+export interface ScenarioExecutionOutcome {
+  readonly status: CampaignScenarioStatus
+  readonly duration_ms: number
+  readonly recovery_latency_ms: number | null
+  readonly duplicate_actions: number
+  readonly evidence_refs: readonly string[]
+  readonly failure_reason: string | null
+  readonly tasks_count?: number
+  readonly human_interventions?: number
+  readonly human_action_ms?: number
+  readonly human_wait_ms?: number
+  readonly delivery_cost_usd?: number | null
+}
+
+export interface AcceptanceCampaignDeps {
+  readonly env?: NodeJS.ProcessEnv
+  readonly checkGitHubToken?: (env: NodeJS.ProcessEnv) => Promise<boolean>
+  readonly checkHarnessReady?: (
+    harness: string,
+    env: NodeJS.ProcessEnv,
+  ) => Promise<{
+    readonly ready: boolean
+    readonly fingerprint: string | null
+    readonly reason?: string
+  }>
+  readonly executeScenario?: (
+    spec: CampaignScenarioSpec,
+    context: {
+      readonly acceptanceRepo: string
+      readonly installDir: string
+      readonly runtimeDigest: string | null
+      readonly maxCostUsd: number
+      readonly maxDurationMs: number
+      readonly maxConcurrency: number
+    },
+  ) => Promise<ScenarioExecutionOutcome>
+}
+
+export async function runAcceptanceCampaign(
+  options: RunAcceptanceCampaignOptions = {},
+  deps: AcceptanceCampaignDeps = {},
+): Promise<AcceptanceCampaignReport> {
+  const env = deps.env ?? process.env
+  const nowIso = (options.now ?? (() => new Date().toISOString()))()
+  const maxTasks = options.maxTasks ?? 10
+  const maxCostUsd = options.maxCostUsd ?? 5
+  const maxDurationMs = options.maxDurationMs ?? 900_000
+  const maxConcurrency = options.maxConcurrency ?? 2
+  const selectedSpecs = selectCampaignScenarios(options.scenarios)
+
+  const runtimeIdentity = readRuntimeIdentity({
+    ...(options.installDir === undefined ? {} : { rootDir: options.installDir }),
+    bypassCache: true,
+  })
+  const gitCap = await probeGitMergeProofCapability()
+
+  let releaseTag: string | null = runtimeIdentity.tag
+  let sourceCommit: string | null = runtimeIdentity.sourceCommit
+  let runtimeDigest: string | null = runtimeIdentity.runtimeDigest
+  let archiveSha256: string | null = null
+  let manifestStatus: string = runtimeIdentity.manifestStatus
+
+  const preflightBlockers: string[] = []
+  const unverifiedItems: string[] = [
+    '#362 连续 30 天且 >= 300 条同一版本真实生产交付门槛需真实生产运行观测，合成隔离战役样本 (data_provenance=synthetic) 不计入生产样本',
+  ]
+
+  // 1. 校验安装产物清单（若指定了安装目录或外部清单，必须验证真实不可变 digest）
+  if (options.installDir !== undefined) {
+    let extManifest: ReleaseManifest | undefined
+    if (options.manifestPath !== undefined && existsSync(options.manifestPath)) {
+      const parsed = validateReleaseManifest(JSON.parse(readFileSync(options.manifestPath, 'utf8')))
+      if (!parsed.ok) {
+        preflightBlockers.push(`外部发行清单校验失败: ${parsed.error.detail}`)
+      } else {
+        extManifest = parsed.value
+        archiveSha256 = extManifest.archive?.sha256 ?? null
+      }
+    }
+    const verified = verifyInstalledReleaseManifest(resolve(options.installDir), extManifest)
+    if (verified.status === 'verified') {
+      releaseTag = verified.manifest.tag
+      sourceCommit = verified.manifest.source_commit
+      runtimeDigest = verified.manifest.runtime_digest
+      manifestStatus = 'verified'
+      if (archiveSha256 === null) archiveSha256 = verified.manifest.archive?.sha256 ?? null
+    } else {
+      manifestStatus = verified.status
+      preflightBlockers.push(
+        verified.status === 'missing'
+          ? `安装目录 ${options.installDir} 缺少 RELEASE_MANIFEST.json`
+          : `安装目录清单完整性校验失败: ${verified.reason}`,
+      )
+    }
+  } else {
+    preflightBlockers.push('未指定正式安装包安装目录 (--install-dir / RELEASE_MANIFEST.json)')
+  }
+
+  // 2. 校验专用隔离验收仓库（拒绝生产仓库）
+  const repoCheck = validateAcceptanceRepoTarget(
+    options.acceptanceRepo ?? env.KEEL_ACCEPTANCE_REPO ?? env.KEEL_TEST_REMOTE_REPO,
+  )
+  if (!repoCheck.ok) {
+    preflightBlockers.push(repoCheck.reason)
+  }
+
+  // 3. 校验 GitHub 凭据
+  const hasToken =
+    deps.checkGitHubToken !== undefined
+      ? await deps.checkGitHubToken(env)
+      : Boolean((env.KEEL_GITHUB_TOKEN ?? env.GH_TOKEN ?? env.GITHUB_TOKEN ?? '').trim().length > 0)
+  if (!hasToken) {
+    preflightBlockers.push('缺少 GitHub 验收写凭据 (KEEL_GITHUB_TOKEN / GH_TOKEN)')
+  }
+
+  // 4. 校验已授权真实 Harness 凭据
+  const harnessName = (options.harness ?? env.KEEL_HARNESS ?? '').trim()
+  let harnessFingerprint: string | null = null
+  if (deps.checkHarnessReady !== undefined) {
+    const h = await deps.checkHarnessReady(harnessName || 'default', env)
+    harnessFingerprint = h.fingerprint
+    if (!h.ready) {
+      preflightBlockers.push(h.reason ?? '真实 Harness 未就绪或缺少模型凭据')
+    }
+  } else {
+    const hasModelKey = [
+      env.ANTHROPIC_API_KEY,
+      env.ANTHROPIC_AUTH_TOKEN,
+      env.OPENAI_API_KEY,
+      env.CODEX_API_KEY,
+      env.OPENCODE_API_KEY,
+      env.DEEPSEEK_API_KEY,
+    ].some((v) => typeof v === 'string' && v.trim() !== '')
+    if (harnessName === '' || !hasModelKey) {
+      preflightBlockers.push('缺少真实受授权 Harness 或模型凭据（不允许以 stub 冒充真实验收）')
+    } else {
+      harnessFingerprint = `harness:${harnessName}`
+    }
+  }
+
+  // 5. 解析 jstack 指纹
+  let jstackFingerprint = options.jstackFingerprint ?? null
+  if (jstackFingerprint === null && existsSync(join(process.cwd(), '.jstack', 'lock.json'))) {
+    try {
+      const lock = JSON.parse(
+        readFileSync(join(process.cwd(), '.jstack', 'lock.json'), 'utf8'),
+      ) as {
+        jstack?: { version?: string; commit?: string }
+      }
+      if (lock.jstack?.version) {
+        jstackFingerprint = `jstack@${lock.jstack.version}${lock.jstack.commit ? `+${lock.jstack.commit}` : ''}`
+      }
+    } catch {
+      jstackFingerprint = null
+    }
+  }
+
+  // 6. 执行场景或诚实输出前置阻断
+  const scenarioResults: AcceptanceCampaignScenarioResult[] = []
+  let tasksTotal = 0
+  let humanInterventions = 0
+  let humanActionMs = 0
+  let humanWaitMs = 0
+  let totalCostUsd = 0
+  let hasKnownCost = false
+
+  for (const spec of selectedSpecs) {
+    if (preflightBlockers.length > 0) {
+      unverifiedItems.push(`${spec.id}: ${preflightBlockers.join('; ')}`)
+      scenarioResults.push({
+        id: spec.id,
+        title: spec.title,
+        status: 'BLOCKED_MISSING_PREREQ',
+        duration_ms: 0,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        evidence_refs: [],
+        failure_reason: preflightBlockers.join('; '),
+      })
+      continue
+    }
+
+    if (spec.requiresUpgradeAuth === true && options.upgradeAuthorized !== true) {
+      const reason = '未启用预授权升级策略 (upgradeAuthorized !== true)，该场景保持 NOT_RUN'
+      unverifiedItems.push(`${spec.id}: ${reason}`)
+      scenarioResults.push({
+        id: spec.id,
+        title: spec.title,
+        status: 'NOT_RUN',
+        duration_ms: 0,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        evidence_refs: [],
+        failure_reason: reason,
+      })
+      continue
+    }
+
+    if (deps.executeScenario === undefined) {
+      const reason = '未传入真实场景执行器，真实端到端战役未执行'
+      unverifiedItems.push(`${spec.id}: ${reason}`)
+      scenarioResults.push({
+        id: spec.id,
+        title: spec.title,
+        status: 'NOT_RUN',
+        duration_ms: 0,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        evidence_refs: [],
+        failure_reason: reason,
+      })
+      continue
+    }
+
+    if (!repoCheck.ok || options.installDir === undefined) continue
+    const outcome = await deps.executeScenario(spec, {
+      acceptanceRepo: repoCheck.canonicalSlug,
+      installDir: options.installDir,
+      runtimeDigest,
+      maxCostUsd,
+      maxDurationMs,
+      maxConcurrency,
+    })
+    scenarioResults.push({
+      id: spec.id,
+      title: spec.title,
+      status: outcome.status,
+      duration_ms: outcome.duration_ms,
+      recovery_latency_ms: outcome.recovery_latency_ms,
+      duplicate_actions: outcome.duplicate_actions,
+      evidence_refs: outcome.evidence_refs,
+      failure_reason: outcome.failure_reason,
+    })
+    if (outcome.status !== 'PASSED') {
+      unverifiedItems.push(
+        `${spec.id}: status=${outcome.status} (${outcome.failure_reason ?? '未通过'})`,
+      )
+    }
+    tasksTotal += outcome.tasks_count ?? 1
+    humanInterventions += outcome.human_interventions ?? 0
+    humanActionMs += outcome.human_action_ms ?? 0
+    humanWaitMs += outcome.human_wait_ms ?? 0
+    if (outcome.delivery_cost_usd !== undefined && outcome.delivery_cost_usd !== null) {
+      totalCostUsd += outcome.delivery_cost_usd
+      hasKnownCost = true
+    }
+  }
+
+  const overallStatus = computeCampaignOverallStatus(scenarioResults, preflightBlockers)
+  const per100Interventions =
+    tasksTotal > 0 ? Number(((humanInterventions / tasksTotal) * 100).toFixed(2)) : 0
+  const per100ActionMs =
+    tasksTotal > 0 ? Number(((humanActionMs / tasksTotal) * 100).toFixed(2)) : 0
+
+  const attentionMetrics: AcceptanceAttentionMetrics = {
+    tasks_total: tasksTotal,
+    human_interventions: humanInterventions,
+    human_interventions_per_100: per100Interventions,
+    human_action_ms: humanActionMs,
+    human_action_ms_per_100: per100ActionMs,
+    human_wait_ms: humanWaitMs,
+    delivery_cost_usd: hasKnownCost ? Number(totalCostUsd.toFixed(4)) : null,
+    attention_savings_methodology:
+      tasksTotal > 0 ? (options.attentionSavingsMethodology ?? null) : null,
+  }
+
+  return {
+    format: 'keel-acceptance-campaign/v1',
+    generated_at: nowIso,
+    qualification_tier: 'isolated_real_acceptance',
+    data_provenance: 'synthetic',
+    overall_status: overallStatus,
+    provenance: {
+      release_tag: releaseTag,
+      source_commit: sourceCommit,
+      runtime_version: runtimeIdentity.version,
+      runtime_digest: runtimeDigest,
+      archive_sha256: archiveSha256,
+      manifest_status: manifestStatus,
+      git_version: gitCap.version?.raw ?? gitCap.versionText,
+      git_capability: {
+        ready: gitCap.ready,
+        preferred_method: gitCap.preferredMethod,
+        merge_tree_write_tree_supported: gitCap.mergeTreeWriteTreeSupported,
+        isolated_ort_supported: gitCap.isolatedOrtSupported,
+      },
+      harness_fingerprint: harnessFingerprint,
+      jstack_fingerprint: jstackFingerprint,
+    },
+    safety_bounds: {
+      allowed_acceptance_repo: repoCheck.ok ? repoCheck.canonicalSlug : null,
+      max_tasks: maxTasks,
+      max_cost_usd: maxCostUsd,
+      max_duration_ms: maxDurationMs,
+      max_concurrency: maxConcurrency,
+      production_repo_blocked: true,
+    },
+    scenarios: scenarioResults,
+    attention_metrics: attentionMetrics,
+    unverified_items: unverifiedItems,
+  }
+}
+
+export function formatAcceptanceCampaignMarkdown(report: AcceptanceCampaignReport): string {
+  const p = report.provenance
+  const a = report.attention_metrics
+  const lines = [
+    '# Keel 真实 managed 无人值守隔离验收战役报告',
+    '',
+    `- **结论 Status**: \`${report.overall_status}\`（层级 \`${report.qualification_tier}\`，样本来源 \`${report.data_provenance}\`）`,
+    `- **版本身份**: tag=\`${p.release_tag ?? '—'}\` version=\`${p.runtime_version}\` commit=\`${p.source_commit ?? '—'}\` runtime_digest=\`${p.runtime_digest ?? '—'}\` archive_sha256=\`${p.archive_sha256 ?? '—'}\` manifest=\`${p.manifest_status}\``,
+    `- **工具指纹**: git=\`${p.git_version ?? 'unknown'}\` (preferred=\`${p.git_capability.preferred_method ?? 'none'}\`) | harness=\`${p.harness_fingerprint ?? 'unconfigured'}\` | jstack=\`${p.jstack_fingerprint ?? 'unknown'}\``,
+    `- **安全边界**: acceptance_repo=\`${report.safety_bounds.allowed_acceptance_repo ?? 'NONE'}\` max_tasks=${report.safety_bounds.max_tasks} max_cost_usd=$${report.safety_bounds.max_cost_usd} max_concurrency=${report.safety_bounds.max_concurrency}`,
+    '',
+    '## 场景矩阵',
+    '',
+    '| 场景 | 状态 | 耗时 (ms) | 恢复延迟 (ms) | 重复动作 | 证据 | 说明 |',
+    '| --- | --- | ---: | ---: | ---: | --- | --- |',
+    ...report.scenarios.map(
+      (s) =>
+        `| \`${s.id}\` | \`${s.status}\` | ${s.duration_ms} | ${s.recovery_latency_ms ?? '—'} | ${s.duplicate_actions} | ${s.evidence_refs.join(', ') || '—'} | ${s.failure_reason ?? '—'} |`,
+    ),
+    '',
+    '## 注意力与交付成本',
+    '',
+    `- 任务总数: ${a.tasks_total} | 打断次数: ${a.human_interventions}（${a.human_interventions_per_100}/百单）`,
+    `- 人工实际处置耗时: ${a.human_action_ms} ms（${a.human_action_ms_per_100} ms/百单）| 等待人工耗时: ${a.human_wait_ms} ms`,
+    `- 交付成本: ${a.delivery_cost_usd === null ? 'unavailable' : `$${a.delivery_cost_usd}`} | 节余估算基线/采样方法: ${a.attention_savings_methodology ?? '未声明（不虚报节省比例）'}`,
+    '',
+    '## 未验证与生产边界声明',
+    '',
+    ...report.unverified_items.map((item) => `- ${item}`),
+  ]
+  return lines.join('\n')
+}

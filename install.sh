@@ -77,6 +77,9 @@ resolve_version() {
 version=$(resolve_version "$KEEL_VERSION")
 archive="keel-${version}.tar.gz"
 checksum="${archive}.sha256"
+manifest="keel-${version}.manifest.json"
+require_manifest="${KEEL_REQUIRE_MANIFEST:-0}"
+allow_overwrite="${KEEL_ALLOW_OVERWRITE:-0}"
 
 if [ -n "$KEEL_DOWNLOAD_BASE_URL" ]; then
   base_url="${KEEL_DOWNLOAD_BASE_URL%/}"
@@ -93,17 +96,82 @@ curl -fsSL "${base_url}/${archive}" -o "${tmp}/${archive}" \
 curl -fsSL "${base_url}/${checksum}" -o "${tmp}/${checksum}" \
   || fail "下载校验文件失败: ${base_url}/${checksum}"
 
+if [ "$require_manifest" = "1" ]; then
+  curl -fsSL "${base_url}/${manifest}" -o "${tmp}/${manifest}" \
+    || fail "下载发布清单失败: ${base_url}/${manifest}"
+else
+  curl -fsSL "${base_url}/${manifest}" -o "${tmp}/${manifest}" 2>/dev/null || rm -f "${tmp}/${manifest}"
+fi
+
 (
   cd "$tmp"
   verify_sha256 "$checksum" || fail "SHA-256 校验失败，已中止安装。"
 )
+archive_sha256=$(awk '{print tolower($1); exit}' "${tmp}/${checksum}")
 
 mkdir -p "${tmp}/extract"
 tar -xzf "${tmp}/${archive}" -C "${tmp}/extract"
 [ -s "${tmp}/extract/keel/dist/cli/index.js" ] || fail "安装包结构异常：缺少 dist/cli/index.js"
 
+if [ "$require_manifest" = "1" ] && [ ! -f "${tmp}/extract/keel/RELEASE_MANIFEST.json" ]; then
+  fail "安装包缺少必需的 RELEASE_MANIFEST.json"
+fi
+
+if [ -f "${tmp}/extract/keel/RELEASE_MANIFEST.json" ] || [ -f "${tmp}/${manifest}" ]; then
+  node --input-type=module - "${tmp}/extract/keel" "${tmp}/${manifest}" "$archive_sha256" "$version" <<'VERIFY_EOF' \
+    || fail "RELEASE_MANIFEST 完整性校验失败，已中止安装。"
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const [extractRoot, extManifestPath, archiveSha, expectedTag] = process.argv.slice(2)
+const modUrl = pathToFileURL(join(extractRoot, 'dist/shared/release-manifest.js')).href
+const { validateReleaseManifest, verifyInstalledReleaseManifest } = await import(modUrl)
+
+let extManifest
+if (extManifestPath && existsSync(extManifestPath)) {
+  const parsedExt = validateReleaseManifest(JSON.parse(readFileSync(extManifestPath, 'utf8')))
+  if (!parsedExt.ok) {
+    console.error(`外部 manifest 无效: ${parsedExt.error.detail}`)
+    process.exit(1)
+  }
+  extManifest = parsedExt.value
+  if (extManifest.tag !== expectedTag) {
+    console.error(`外部 manifest tag (${extManifest.tag}) 与请求版本 (${expectedTag}) 不一致`)
+    process.exit(1)
+  }
+  if (extManifest.archive?.sha256?.toLowerCase() !== archiveSha.toLowerCase()) {
+    console.error('外部 manifest archive.sha256 与安装包 SHA-256 不一致')
+    process.exit(1)
+  }
+}
+
+const verified = verifyInstalledReleaseManifest(extractRoot, extManifest)
+if (verified.status !== 'verified') {
+  console.error(verified.status === 'missing' ? '缺少 RELEASE_MANIFEST.json' : verified.reason)
+  process.exit(1)
+}
+if (verified.manifest.tag !== expectedTag) {
+  console.error(`包内 RELEASE_MANIFEST.tag (${verified.manifest.tag}) 与目标版本 (${expectedTag}) 不一致`)
+  process.exit(1)
+}
+VERIFY_EOF
+fi
+
 mkdir -p "${KEEL_INSTALL_DIR}/releases" "${KEEL_BIN_DIR}"
 target_dir="${KEEL_INSTALL_DIR}/releases/${version}"
+if [ -f "${target_dir}/RELEASE_MANIFEST.json" ] && [ -f "${tmp}/extract/keel/RELEASE_MANIFEST.json" ] && [ "$allow_overwrite" != "1" ]; then
+  node -e '
+const fs = require("node:fs");
+const cur = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const next = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (cur.runtime_digest !== next.runtime_digest || cur.source_commit !== next.source_commit) {
+  console.error(`拒绝同 tag 不同制品覆写 (${process.argv[3]}): 已有=${cur.runtime_digest}, 新包=${next.runtime_digest}`);
+  process.exit(1);
+}
+' "${target_dir}/RELEASE_MANIFEST.json" "${tmp}/extract/keel/RELEASE_MANIFEST.json" "$version" \
+    || fail "同版本制品 digest 不一致（如需强制覆盖请设 KEEL_ALLOW_OVERWRITE=1）"
+fi
 rm -rf "$target_dir"
 mv "${tmp}/extract/keel" "$target_dir"
 ln -sfn "releases/${version}" "${KEEL_INSTALL_DIR}/current"
