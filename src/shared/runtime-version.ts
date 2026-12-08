@@ -11,7 +11,7 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { verifyInstalledReleaseManifest } from './release-manifest.js'
 
-const FALLBACK_RUNTIME_VERSION = '0.10.0'
+const FALLBACK_RUNTIME_VERSION = '0.10.1'
 const SHA40_RE = /^[a-f0-9]{40}$/
 
 export type RuntimeManifestStatus = 'verified' | 'dev_source' | 'tampered' | 'missing'
