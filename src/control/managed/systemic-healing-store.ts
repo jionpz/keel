@@ -22,12 +22,14 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
 import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
+import { RESIDENT_LOCK_CLASS_ID, RESIDENT_LOCK_OBJ_IDS } from '../../fact/resident-lock.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import { isManualPauseEventRow, PAUSE_LIFECYCLE_EVENT_TYPES } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
+import { probeHostGitCapability } from './readiness-preflight.js'
 import { findLatestVerifiedAppliedUpgradeForIncident } from './runtime-upgrade-store.js'
 import {
   type ActiveSystemicFaultSnapshot,
@@ -1475,8 +1477,11 @@ async function defaultSystemicFaultProbe(
   if (input.attribution === 'external_dependency') {
     return {
       passed: false,
-      summary: '未配置外部依赖健康探针',
-      detail: 'external_dependency 恢复必须提供实测通过的 systemicFaultProbe，拒绝无探针自动恢复',
+      probeKind: 'not_configured',
+      faultEliminationVerified: false,
+      summary: 'not_configured: 未配置外部依赖健康探针',
+      detail:
+        'not_configured: external_dependency 恢复必须提供实测通过的 systemicFaultProbe，拒绝无探针自动恢复',
       checkedAt: input.now,
     }
   }
@@ -1484,14 +1489,18 @@ async function defaultSystemicFaultProbe(
   if (hint.startsWith('requires_custom_probe')) {
     return {
       passed: false,
-      summary: '需要专用故障回放探针',
-      detail: `故障诊断要求执行专用探针 (${hint})，当前未配置`,
+      probeKind: 'not_configured',
+      faultEliminationVerified: false,
+      summary: 'not_configured: 需要专用故障回放探针',
+      detail: `not_configured: 故障诊断要求执行专用探针 (${hint})，当前未配置`,
       checkedAt: input.now,
     }
   }
   if (input.fixMergeSha === null || !SHA40_RE.test(input.fixMergeSha)) {
     return {
       passed: false,
+      probeKind: 'not_configured',
+      faultEliminationVerified: false,
       summary: '缺少有效合并提交 SHA，探针拒绝放行',
       checkedAt: input.now,
     }
@@ -1507,16 +1516,119 @@ async function defaultSystemicFaultProbe(
     if (assessment.kind === 'missing_worktree') {
       return {
         passed: false,
+        probeKind: 'baseline_workspace_and_sha',
+        faultEliminationVerified: false,
         summary: '受影响任务工作区缺失',
         detail: assessment.detail,
         checkedAt: input.now,
       }
     }
   }
+
+  const rootCauseUpper = input.rootCauseCode.toUpperCase()
+  const reqCap = (input.requiredSpec.requiredCapability ?? '').trim().toLowerCase()
   const loadedVer = extractComponentVersionFor(input.attribution, input.componentVersions)
+
+  if (reqCap === 'git_merge_proof' || /GIT_CAPABILITY|MERGE_TREE|GIT_MERGE/.test(rootCauseUpper)) {
+    const gitCap = await probeHostGitCapability()
+    if (!gitCap.ready) {
+      return {
+        passed: false,
+        probeKind: 'targeted',
+        faultEliminationVerified: false,
+        summary: `定向探针失败：宿主 Git 合并证明能力未就绪 (${gitCap.detail})`,
+        detail: gitCap.detail,
+        checkedAt: input.now,
+      }
+    }
+    return {
+      passed: true,
+      probeKind: 'targeted',
+      faultEliminationVerified: true,
+      provenFacts: ['fix_merge_sha_valid', 'affected_worktrees_intact', 'host_git_merge_ready'],
+      summary: `定向探针通过（targeted）：Git 合并能力就绪 (${gitCap.versionText ?? 'ok'}) 且 SHA ${input.fixMergeSha.slice(0, 8)} / 工作区有效`,
+      checkedAt: input.now,
+    }
+  }
+
+  if (reqCap === 'db_schema' || /DB_SCHEMA|MIGRATION/.test(rootCauseUpper)) {
+    try {
+      await asRole('keel_control', (c) =>
+        c.query(
+          `SELECT status,reason_code,detail,checkpoint,instance_id,pid,started_at,last_success_at
+           FROM worker_health LIMIT 0`,
+        ),
+      )
+    } catch (error) {
+      return {
+        passed: false,
+        probeKind: 'targeted',
+        faultEliminationVerified: false,
+        summary: '定向探针失败：数据库控制面 schema 探测异常',
+        detail: error instanceof Error ? error.message : String(error),
+        checkedAt: input.now,
+      }
+    }
+    return {
+      passed: true,
+      probeKind: 'targeted',
+      faultEliminationVerified: true,
+      provenFacts: ['fix_merge_sha_valid', 'affected_worktrees_intact', 'control_schema_ready'],
+      summary: `定向探针通过（targeted）：数据库控制面 schema 可查询且修复提交 ${input.fixMergeSha.slice(0, 8)} 有效`,
+      checkedAt: input.now,
+    }
+  }
+
+  if (reqCap === 'service_lock_liveness' || /SERVICE_LOCK|HEARTBEAT/.test(rootCauseUpper)) {
+    const live = await asRole('keel_control', async (c) => {
+      const r = await c.query<{ fresh: boolean; lock_held: boolean }>(
+        `SELECT
+           EXISTS(
+             SELECT 1 FROM worker_health
+             WHERE name='service' AND status='RUNNING'
+               AND last_seen_at BETWEEN statement_timestamp() - interval '30 seconds' AND statement_timestamp()
+           ) AS fresh,
+           EXISTS(
+             SELECT 1 FROM pg_locks
+             WHERE locktype='advisory'
+               AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+               AND classid=$1::oid AND objid=$2::oid AND objsubid=2
+               AND mode='ExclusiveLock' AND granted
+           ) AS lock_held`,
+        [RESIDENT_LOCK_CLASS_ID, RESIDENT_LOCK_OBJ_IDS['keel-service']],
+      )
+      return r.rows[0]
+    })
+    if (live?.fresh !== true || live.lock_held !== true) {
+      return {
+        passed: false,
+        probeKind: 'targeted',
+        faultEliminationVerified: false,
+        summary: `定向探针失败：service 30s 心跳=${live?.fresh === true}、keel-service 锁=${live?.lock_held === true}`,
+        checkedAt: input.now,
+      }
+    }
+    return {
+      passed: true,
+      probeKind: 'targeted',
+      faultEliminationVerified: true,
+      provenFacts: [
+        'fix_merge_sha_valid',
+        'affected_worktrees_intact',
+        'service_lock_and_heartbeat_live',
+      ],
+      summary: `定向探针通过（targeted）：service 心跳与常驻锁活跃（${loadedVer ?? 'repo-fix'}）`,
+      checkedAt: input.now,
+    }
+  }
+
+  // 通用仓库基线校验仅证明合并 SHA 与受影响工作区存在，不伪称已完成专用故障回放验证
   return {
     passed: true,
-    summary: `修复提交 ${input.fixMergeSha.slice(0, 8)} 兼容校验与受影响任务现场探针通过（${loadedVer ?? 'repo-fix'}）`,
+    probeKind: 'baseline_workspace_and_sha',
+    faultEliminationVerified: false,
+    provenFacts: ['fix_merge_sha_valid', 'affected_worktrees_intact'],
+    summary: `基线探针通过（baseline_workspace_and_sha）：提交 ${input.fixMergeSha.slice(0, 8)} 与工作区现场有效（${loadedVer ?? 'repo-fix'}；未执行专用故障回放）`,
     checkedAt: input.now,
   }
 }

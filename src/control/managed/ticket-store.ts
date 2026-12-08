@@ -156,6 +156,11 @@ export async function claimManagedTicketTask(
          SELECT DISTINCT ON (cand.repo_id) cand.id
          FROM managed_ticket_task cand
          WHERE ($1::uuid IS NULL OR cand.id=$1)
+           AND NOT EXISTS (
+             SELECT 1 FROM managed_runtime_upgrade u
+             WHERE u.component='keel'
+               AND u.status IN ('DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK')
+           )
            AND (
              (
                cand.status='READY'
@@ -191,7 +196,12 @@ export async function claimManagedTicketTask(
            cand.updated_at,
            cand.id
        ) fair ON fair.id=t.id
-       WHERE (
+       WHERE NOT EXISTS (
+         SELECT 1 FROM managed_runtime_upgrade u
+         WHERE u.component='keel'
+           AND u.status IN ('DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK')
+       )
+       AND (
          (
            t.status='READY'
            AND (

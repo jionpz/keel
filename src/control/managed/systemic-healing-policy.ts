@@ -166,6 +166,9 @@ export interface SystemicFaultProbeInput {
 
 export interface SystemicFaultProbeResult {
   readonly passed: boolean
+  readonly probeKind?: 'targeted' | 'baseline_workspace_and_sha' | 'not_configured'
+  readonly faultEliminationVerified?: boolean
+  readonly provenFacts?: readonly string[]
   readonly summary: string
   readonly detail?: string
   readonly checkedAt: string
@@ -1087,6 +1090,15 @@ export function evaluateSystemicRecoveryEvidence(
       requiredVersion: reqVer,
       capabilityVerified: capOk,
       probePassed: true,
+      ...(input.probeResult.probeKind === undefined
+        ? {}
+        : { probeKind: input.probeResult.probeKind }),
+      ...(input.probeResult.faultEliminationVerified === undefined
+        ? {}
+        : { faultEliminationVerified: input.probeResult.faultEliminationVerified }),
+      ...(input.probeResult.provenFacts === undefined
+        ? {}
+        : { provenFacts: [...input.probeResult.provenFacts] }),
       probeSummary: input.probeResult.summary,
       verifiedAt: input.now,
     },

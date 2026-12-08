@@ -63,12 +63,24 @@ const processSignals: ServiceSignalSource = {
   },
 }
 
+export interface ServiceLaunchProfile {
+  readonly cwd: string
+  readonly args: readonly string[]
+  readonly ticket_workers: number
+  readonly with_ingress: boolean
+  readonly managed_by: 'systemd' | 'cli'
+  readonly host: string
+}
+
 export interface RunServiceOptions {
   readonly components: readonly ServiceComponent[]
   readonly signals?: ServiceSignalSource
   readonly now?: () => string
   readonly instanceId?: string
   readonly pid?: number
+  readonly lockBackendPid?: number | null
+  readonly launchProfile?: ServiceLaunchProfile | null
+  readonly onStopSignal?: (signal: 'SIGTERM' | 'SIGINT') => void
   readonly heartbeatMs?: number
   readonly backoffBaseMs?: number
   readonly backoffMaxMs?: number
@@ -216,31 +228,33 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     release_root: rtId.releaseRoot,
   }
 
-  const onSignal = (): void => {
+  const buildServiceCheckpoint = (draining: boolean): ServiceCheckpoint => ({
+    components: options.components.map((component) => component.name),
+    pid,
+    started_at: startedAt,
+    lock_backend_pid: options.lockBackendPid ?? null,
+    ...(options.launchProfile == null ? {} : { launch_profile: options.launchProfile }),
+    runtime: runtimeCheckpoint,
+    draining,
+  })
+
+  const handleSignal = (signal: 'SIGTERM' | 'SIGINT'): void => {
     if (stop.requested) return
     stop.request()
+    options.onStopSignal?.(signal)
     void write('service', 'RUNNING', {
-      checkpoint: {
-        components: options.components.map((component) => component.name),
-        pid,
-        started_at: startedAt,
-        runtime: runtimeCheckpoint,
-        draining: true,
-      },
+      checkpoint: buildServiceCheckpoint(true),
     })
     onLog({ ts: now(), event: 'service', state: 'stopping', instance_id: instanceId })
   }
+  const onSigterm = (): void => handleSignal('SIGTERM')
+  const onSigint = (): void => handleSignal('SIGINT')
 
-  signals.on('SIGTERM', onSignal)
-  signals.on('SIGINT', onSignal)
+  signals.on('SIGTERM', onSigterm)
+  signals.on('SIGINT', onSigint)
   componentStartedAt.set('service', startedAt)
   await write('service', 'STARTING', {
-    checkpoint: {
-      components: options.components.map((component) => component.name),
-      pid,
-      runtime: runtimeCheckpoint,
-      draining: false,
-    },
+    checkpoint: buildServiceCheckpoint(false),
   })
 
   const states = new Map<ServiceComponentName, ComponentState>()
@@ -260,24 +274,12 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     })
   }
   await write('service', 'RUNNING', {
-    checkpoint: {
-      components: options.components.map((component) => component.name),
-      pid,
-      started_at: startedAt,
-      runtime: runtimeCheckpoint,
-      draining: false,
-    },
+    checkpoint: buildServiceCheckpoint(false),
   })
   onLog({ ts: now(), event: 'service', state: 'running', instance_id: instanceId, pid })
 
   let serviceHeartbeatActive = true
-  const serviceCheckpoint = (): ServiceCheckpoint => ({
-    components: options.components.map((component) => component.name),
-    pid,
-    started_at: startedAt,
-    runtime: runtimeCheckpoint,
-    draining: stop.requested,
-  })
+  const serviceCheckpoint = (): ServiceCheckpoint => buildServiceCheckpoint(stop.requested)
   let pendingServiceHeartbeat: Promise<boolean> | undefined
   const serviceHeartbeat = setInterval(() => {
     if (!serviceHeartbeatActive) return
@@ -535,8 +537,8 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     serviceHeartbeatActive = false
     clearInterval(serviceHeartbeat)
     await pendingServiceHeartbeat
-    signals.off('SIGTERM', onSignal)
-    signals.off('SIGINT', onSignal)
+    signals.off('SIGTERM', onSigterm)
+    signals.off('SIGINT', onSigint)
     await write('service', 'STOPPING', {
       checkpoint: {
         components: options.components.map((component) => component.name),
