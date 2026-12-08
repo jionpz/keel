@@ -1033,6 +1033,12 @@ export async function validateReviewStageResult(input: {
   const finalEvidence: Record<string, unknown> =
     !rework && reviewOutput !== undefined
       ? await (async () => {
+          const syncRecord = objectRecord(objectRecord(claim.task.handoff)?.merge_sync)
+          const syncExecuteSha =
+            typeof syncRecord?.execute_commit_sha === 'string' &&
+            /^[a-f0-9]{40}$/.test(syncRecord.execute_commit_sha)
+              ? syncRecord.execute_commit_sha
+              : null
           const executeHarness = await asRole('keel_control', async (c) => {
             const stageRow = await c.query<{ harness: string | null }>(
               `SELECT evidence->'execution_identity'->>'harness_id' AS harness
@@ -1040,12 +1046,23 @@ export async function validateReviewStageResult(input: {
                WHERE task_id=$1
                  AND stage='execute'
                  AND status IN ('SUCCEEDED','REUSED')
-                 AND output_commit=$2
+                 AND (output_commit=$2 OR ($3::text IS NOT NULL AND output_commit=$3))
                ORDER BY attempt DESC, started_at DESC
                LIMIT 1`,
-              [claim.task.id, after.head],
+              [claim.task.id, after.head, syncExecuteSha],
             )
             if (stageRow.rows[0]?.harness) return stageRow.rows[0].harness
+            const latestExecRow = await c.query<{ harness: string | null }>(
+              `SELECT evidence->'execution_identity'->>'harness_id' AS harness
+               FROM managed_ticket_stage
+               WHERE task_id=$1
+                 AND stage='execute'
+                 AND status IN ('SUCCEEDED','REUSED')
+               ORDER BY attempt DESC, started_at DESC
+               LIMIT 1`,
+              [claim.task.id],
+            )
+            if (latestExecRow.rows[0]?.harness) return latestExecRow.rows[0].harness
             const row = await c.query<{ harness: string | null }>(
               `SELECT payload->'toolPlan'->>'harness' AS harness
                FROM managed_ticket_event

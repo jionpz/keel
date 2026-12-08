@@ -784,3 +784,178 @@ export async function readUnifiedDiff(
     return err(makeError('WORKSPACE_ERROR', '无法读取 ticket unified diff'))
   }
 }
+
+const VALID_HEX_SHA = /^[a-f0-9]{40}$/
+
+function objectRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+/**
+ * 计算基线同步后不引入上游合入噪声的局部基线（当 `merge_sync.base_sha` 已成为 `headSha` 祖先时使用它）。
+ */
+export async function resolveEffectiveDiffBase(
+  worktreePath: string,
+  task: { readonly baseline_commit: string; readonly handoff?: unknown },
+  headSha: string,
+): Promise<string> {
+  const handoff = objectRecord(task.handoff)
+  const sync = objectRecord(handoff?.merge_sync)
+  const syncBase = typeof sync?.base_sha === 'string' ? sync.base_sha : null
+  if (
+    syncBase !== null &&
+    VALID_HEX_SHA.test(syncBase) &&
+    (await isAncestor(worktreePath, syncBase, headSha))
+  ) {
+    return syncBase
+  }
+  return task.baseline_commit
+}
+
+/**
+ * 提取业务提交消息：若 `headSha` 为 `merge_sync` 产生的合并提交（>=2 个父提交），
+ * 优先回溯 `handoff.merge_sync.execute_commit_sha` 或 `effectiveBase..headSha` 区间内最新非合并业务提交。
+ */
+export async function resolveSemanticCommitMessage(
+  worktreePath: string,
+  headSha: string,
+  task: { readonly baseline_commit: string; readonly handoff?: unknown },
+): Promise<string | null> {
+  if (!VALID_HEX_SHA.test(headSha)) return commitMessage(worktreePath, headSha)
+  try {
+    const revListLine = await git(worktreePath, ['rev-list', '--parents', '-n', '1', headSha])
+    const parts = revListLine.trim().split(/\s+/).filter(Boolean)
+    const parentCount = Math.max(0, parts.length - 1)
+    if (parentCount <= 1) {
+      return commitMessage(worktreePath, headSha)
+    }
+    const sync = objectRecord(objectRecord(task.handoff)?.merge_sync)
+    const execSha = typeof sync?.execute_commit_sha === 'string' ? sync.execute_commit_sha : null
+    if (
+      execSha !== null &&
+      VALID_HEX_SHA.test(execSha) &&
+      execSha !== headSha &&
+      (await isAncestor(worktreePath, execSha, headSha))
+    ) {
+      const execParents = await git(worktreePath, ['rev-list', '--parents', '-n', '1', execSha])
+      if (execParents.trim().split(/\s+/).filter(Boolean).length <= 2) {
+        return commitMessage(worktreePath, execSha)
+      }
+    }
+    const effectiveBase = await resolveEffectiveDiffBase(worktreePath, task, headSha)
+    const semanticSha = await git(worktreePath, [
+      'log',
+      '--no-merges',
+      '-n',
+      '1',
+      '--format=%H',
+      `${effectiveBase}..${headSha}`,
+    ])
+    if (VALID_HEX_SHA.test(semanticSha)) {
+      return commitMessage(worktreePath, semanticSha)
+    }
+  } catch {
+    // 回退到读取 headSha 提交消息
+  }
+  return commitMessage(worktreePath, headSha)
+}
+
+export interface DependencyCommitInput {
+  readonly key: string
+  readonly commit: string
+  readonly sourcePath: string
+}
+
+/**
+ * 为多前置依赖汇聚节点生成确定性集成基线（按 `depends_on` 顺序在隔离工作区执行 `--no-ff` 合并）；
+ * 发生行级文件冲突时立即中止合并并返回带冲突文件列表的 `DEPENDENCY_HANDOFF_CONFLICT`。
+ */
+export async function integrateDependencyCommits(
+  targetPath: string,
+  dependencies: readonly DependencyCommitInput[],
+): Promise<
+  Result<{
+    readonly commit: string
+    readonly integrated: readonly { readonly key: string; readonly commit: string }[]
+  }>
+> {
+  const firstDep = dependencies[0]
+  if (firstDep === undefined) {
+    return err(makeError('SCHEMA_VIOLATION', '依赖集成缺少上游提交'))
+  }
+  const integrated: { readonly key: string; readonly commit: string }[] = [
+    { key: firstDep.key, commit: firstDep.commit },
+  ]
+  try {
+    let currentHead = await git(targetPath, ['rev-parse', 'HEAD'])
+    for (let i = 1; i < dependencies.length; i++) {
+      const dep = dependencies[i]
+      if (dep === undefined) continue
+      if (!VALID_HEX_SHA.test(dep.commit)) {
+        return err(makeError('CONFLICT', `依赖 ${dep.key} 输出 commit 无效：${dep.commit}`))
+      }
+      // 先拉取引用分支以确保 Git 2.34 在关闭 allowTipSHA1InWant 时仍可完整获取上游对象
+      await git(targetPath, [
+        'fetch',
+        '--no-tags',
+        dep.sourcePath,
+        `+refs/heads/*:refs/remotes/keel-dep-${i}/*`,
+      ])
+      if (!(await commitExists(targetPath, dep.commit))) {
+        await git(targetPath, ['fetch', '--no-tags', dep.sourcePath, dep.commit]).catch(
+          () => undefined,
+        )
+      }
+      if (!(await commitExists(targetPath, dep.commit))) {
+        return err(
+          makeError(
+            'CONFLICT',
+            `DEPENDENCY_HANDOFF_CONFLICT: 依赖 ${dep.key} 提交 ${dep.commit} 在源仓库不可达`,
+          ),
+        )
+      }
+      if (await isAncestor(targetPath, dep.commit, currentHead)) {
+        integrated.push({ key: dep.key, commit: dep.commit })
+        continue
+      }
+      try {
+        await git(targetPath, [
+          'merge',
+          '--no-ff',
+          '--no-edit',
+          '-m',
+          `chore(workflow): integrate dependency ${dep.key} (${dep.commit.slice(0, 7)})`,
+          dep.commit,
+        ])
+      } catch {
+        const conflictRaw = await git(targetPath, ['diff', '--name-only', '--diff-filter=U']).catch(
+          () => '',
+        )
+        const conflictFiles = conflictRaw
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean)
+        await git(targetPath, ['merge', '--abort']).catch(() => undefined)
+        const filesNote = conflictFiles.length > 0 ? conflictFiles.join(', ') : '未知冲突文件'
+        return err(
+          makeError(
+            'CONFLICT',
+            `DEPENDENCY_HANDOFF_CONFLICT: 依赖节点 ${dep.key} 与当前汇聚基线存在合并冲突（${filesNote}）`,
+          ),
+        )
+      }
+      currentHead = await git(targetPath, ['rev-parse', 'HEAD'])
+      integrated.push({ key: dep.key, commit: dep.commit })
+    }
+    return ok({ commit: currentHead, integrated })
+  } catch (error) {
+    return err(
+      makeError(
+        'CONFLICT',
+        `DEPENDENCY_HANDOFF_CONFLICT: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    )
+  }
+}

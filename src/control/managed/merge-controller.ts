@@ -30,9 +30,12 @@ import {
   releaseMergeQueueSlotInTx,
 } from './merge-queue-store.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
-import { changedFiles, diffDigest, inspectTicketWorktree, isAncestor } from './ticket-workspace.js'
-
-const GIT_SHA = /^[a-f0-9]{40}$/
+import {
+  changedFiles,
+  diffDigest,
+  inspectTicketWorktree,
+  resolveEffectiveDiffBase,
+} from './ticket-workspace.js'
 
 function objectRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -250,17 +253,7 @@ export async function effectiveRedlineBaseline(
   task: Pick<ManagedTicketTask, 'baseline_commit' | 'handoff'>,
   headSha: string,
 ): Promise<string> {
-  const handoff = objectRecord(task.handoff)
-  const sync = objectRecord(handoff?.merge_sync)
-  const syncBase = typeof sync?.base_sha === 'string' ? sync.base_sha : null
-  if (
-    syncBase !== null &&
-    GIT_SHA.test(syncBase) &&
-    (await isAncestor(worktreePath, syncBase, headSha))
-  ) {
-    return syncBase
-  }
-  return task.baseline_commit
+  return resolveEffectiveDiffBase(worktreePath, task, headSha)
 }
 
 export function mergeChangedPathsWithPullRequest(
@@ -507,7 +500,9 @@ export async function downgradeMergeClaimOnRedline(
   const prefix =
     details.actionCategory === 'merge_pr.elevated_review'
       ? 'ELEVATED_DOWNGRADE'
-      : 'REDLINE_DOWNGRADE'
+      : details.actionCategory === 'merge_pr.commit_policy'
+        ? 'COMMIT_POLICY_DOWNGRADE'
+        : 'REDLINE_DOWNGRADE'
   return asRole('keel_control', async (c) => {
     const outboxClause =
       claim.outbox.status === 'LEASED'

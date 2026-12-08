@@ -1,4 +1,4 @@
-import { mkdir, realpath } from 'node:fs/promises'
+import { mkdir, realpath, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { err, errorFrom, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
@@ -10,6 +10,7 @@ import type {
 } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import { asRole } from '../../fact/db.js'
+import { fetchMergedBaseIntoWorktree } from '../../fact/git-push.js'
 import { GitWorkspace, managedBaselineBranch } from '../../fact/git-workspace.js'
 import type { JstackRoutePackage, JstackRoutePlan } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
@@ -36,6 +37,7 @@ import {
   createTicketRepository,
   diffDigest,
   inspectTicketWorktree,
+  integrateDependencyCommits,
   isAncestor,
 } from './ticket-workspace.js'
 import {
@@ -120,16 +122,27 @@ export function depsDone(
   })
 }
 
+interface ResolvedNodeBaseline {
+  readonly commit: string
+  readonly sourcePath: string
+  readonly fanInDependencies: readonly {
+    readonly key: string
+    readonly commit: string
+    readonly sourcePath: string
+  }[]
+}
+
 async function nodeBaseCommit(
   repoPath: string,
   workflow: ManagedWorkflow,
   nodes: readonly ManagedWorkflowNode[],
   node: ManagedWorkflowNode,
-): Promise<Result<{ readonly commit: string; readonly sourcePath: string }>> {
-  if (node.depends_on.length === 0)
-    return ok({ commit: workflow.baseline_commit, sourcePath: repoPath })
+): Promise<Result<ResolvedNodeBaseline>> {
+  if (node.depends_on.length === 0) {
+    return ok({ commit: workflow.baseline_commit, sourcePath: repoPath, fanInDependencies: [] })
+  }
   const byKey = new Map(nodes.map((entry) => [entry.node_key, entry]))
-  const commits: { commit: string; sourcePath: string }[] = []
+  const commits: { key: string; commit: string; sourcePath: string }[] = []
   for (const key of node.depends_on) {
     const dependency = byKey.get(key)
     if (
@@ -138,7 +151,11 @@ async function nodeBaseCommit(
       dependency.worktree_path === null
     )
       return err(makeError('CONFLICT', `依赖 ${key} 没有可用的输出 commit`))
-    commits.push({ commit: dependency.output_commit, sourcePath: dependency.worktree_path })
+    commits.push({
+      key,
+      commit: dependency.output_commit,
+      sourcePath: dependency.worktree_path,
+    })
   }
   for (const candidate of commits) {
     let covers = true
@@ -149,9 +166,23 @@ async function nodeBaseCommit(
         break
       }
     }
-    if (covers) return ok(candidate)
+    if (covers) {
+      return ok({
+        commit: candidate.commit,
+        sourcePath: candidate.sourcePath,
+        fanInDependencies: [],
+      })
+    }
   }
-  return err(makeError('CONFLICT', '多个依赖输出不在同一条历史线上，无法建立确定性的 ticket 基线'))
+  const first = commits[0]
+  if (first === undefined) {
+    return err(makeError('CONFLICT', '多依赖基线缺少有效前置提交'))
+  }
+  return ok({
+    commit: first.commit,
+    sourcePath: first.sourcePath,
+    fanInDependencies: commits,
+  })
 }
 
 function nodeBranch(workflow: ManagedWorkflow, node: ManagedWorkflowNode): string {
@@ -190,19 +221,42 @@ async function ensureWorktree(
   node: ManagedWorkflowNode,
   baseCommit: string,
   sourceBranch?: string,
-): Promise<Result<{ readonly path: string; readonly branch: string }>> {
+  fanInDependencies: readonly {
+    readonly key: string
+    readonly commit: string
+    readonly sourcePath: string
+  }[] = [],
+): Promise<
+  Result<{ readonly path: string; readonly branch: string; readonly baseCommit: string }>
+> {
   const path = join(workflow.worktree_root, `${workflow.id.slice(0, 8)}-${node.node_key}`)
   const branch = nodeBranch(workflow, node)
   try {
     const existing = await inspectTicketWorktree(path)
     if (existing.ok) {
       if (
+        fanInDependencies.length >= 2 &&
+        existing.value.clean &&
+        existing.value.branch === branch
+      ) {
+        let allIncluded = true
+        for (const dep of fanInDependencies) {
+          if (!(await isAncestor(existing.value.path, dep.commit, existing.value.head))) {
+            allIncluded = false
+            break
+          }
+        }
+        if (allIncluded) {
+          return ok({ path: existing.value.path, branch, baseCommit: existing.value.head })
+        }
+      }
+      if (
         !existing.value.clean ||
         existing.value.head !== baseCommit ||
         existing.value.branch !== branch
       )
         return err(makeError('CONFLICT', '既有 ticket worktree 与图基线不一致'))
-      return ok({ path: existing.value.path, branch })
+      return ok({ path: existing.value.path, branch, baseCommit })
     }
   } catch {
     // 不存在：继续创建。
@@ -218,11 +272,20 @@ async function ensureWorktree(
     '无法创建 ticket worktree',
   )
   if (!cloned.ok) return cloned
+  let resolvedBaseCommit = baseCommit
+  if (fanInDependencies.length >= 2) {
+    const integrated = await integrateDependencyCommits(path, fanInDependencies)
+    if (!integrated.ok) {
+      await rm(path, { recursive: true, force: true }).catch(() => undefined)
+      return integrated
+    }
+    resolvedBaseCommit = integrated.value.commit
+  }
   const inspect = await inspectTicketWorktree(path)
   if (!inspect.ok) return inspect
-  if (inspect.value.head !== baseCommit)
+  if (inspect.value.head !== resolvedBaseCommit)
     return err(makeError('WORKSPACE_ERROR', '新建 ticket worktree 的 HEAD 与图基线不一致'))
-  return ok({ path: inspect.value.path, branch })
+  return ok({ path: inspect.value.path, branch, baseCommit: resolvedBaseCommit })
 }
 
 export async function materializeOneNode(
@@ -253,8 +316,10 @@ export async function materializeOneNode(
         node,
         base.value.commit,
         base.value.sourcePath === source.value.path ? source.value.sourceBranch : undefined,
+        base.value.fanInDependencies,
       )
       if (!worktree.ok) throw worktree.error
+      const resolvedBaselineCommit = worktree.value.baseCommit
       const plan = await c.query<{ plan: JstackRoutePlan }>(
         'SELECT plan FROM managed_workflow_graph WHERE workflow_id=$1 AND version=$2',
         [claim.workflow.id, claim.workflow.current_graph_version],
@@ -303,7 +368,7 @@ export async function materializeOneNode(
         ticketPackage.value,
         worktree.value.path,
         {
-          baselineCommit: base.value.commit,
+          baselineCommit: resolvedBaselineCommit,
           taskId: node.id,
           verificationBaselineCommit: claim.workflow.baseline_commit,
           verificationContract: verification.value,
@@ -322,16 +387,24 @@ export async function materializeOneNode(
       }
       await attachNodeTicket(c, node.id, {
         task_id: created.value,
-        base_commit: base.value.commit,
+        base_commit: resolvedBaselineCommit,
         worktree_path: worktree.value.path,
       })
       await workflowEvent(c, claim.workflow.id, 'ManagedWorkflowNodeMaterialized', {
         nodeId: node.id,
         nodeKey: node.node_key,
         ticketTaskId: created.value,
-        baseCommit: base.value.commit,
+        baseCommit: resolvedBaselineCommit,
         worktreePath: worktree.value.path,
         branch: worktree.value.branch,
+        ...(base.value.fanInDependencies.length >= 2
+          ? {
+              dependencyBaselines: base.value.fanInDependencies.map((dep) => ({
+                nodeKey: dep.key,
+                commit: dep.commit,
+              })),
+            }
+          : {}),
       })
       return { nodeKey: node.node_key }
     })
@@ -520,6 +593,62 @@ async function archiveNode(
       }
       remote = observed.value
       remoteTargetId = bound.target.id
+    }
+    let resolvedOutputMergeCommit: string | null = null
+    if (
+      workflow.completion_target === 'merged' &&
+      remote?.mergeSha !== undefined &&
+      remote.mergeSha !== null &&
+      /^[a-f0-9]{40}$/.test(remote.mergeSha)
+    ) {
+      const ticketPreview = await getManagedTicketTask(node.ticket_task_id)
+      const repoPreview = await repoLocation(workflow.repo_id)
+      if (ticketPreview !== null) {
+        let reachable = await commitExists(ticketPreview.worktree_path, remote.mergeSha)
+        if (!reachable && repoPreview.ok) {
+          if (await commitExists(repoPreview.value.local_path, remote.mergeSha)) {
+            await fetchMergedBaseIntoWorktree({
+              worktreePath: ticketPreview.worktree_path,
+              remoteUrl: repoPreview.value.local_path,
+              baseBranch: repoPreview.value.default_branch,
+              expectedSha: remote.mergeSha,
+              token: null,
+            })
+            reachable = await commitExists(ticketPreview.worktree_path, remote.mergeSha)
+          }
+          const mirrorPath = new GitWorkspace().managedMirrorPath(workflow.repo_id)
+          if (!reachable && (await commitExists(mirrorPath, remote.mergeSha))) {
+            await fetchMergedBaseIntoWorktree({
+              worktreePath: ticketPreview.worktree_path,
+              remoteUrl: mirrorPath,
+              baseBranch: repoPreview.value.default_branch,
+              expectedSha: remote.mergeSha,
+              token: null,
+            })
+            reachable = await commitExists(ticketPreview.worktree_path, remote.mergeSha)
+          }
+          const remoteUrl = repoPreview.value.remote_url
+          const canFetchRemote =
+            remoteUrl.startsWith('file://') ||
+            remoteUrl.startsWith('/') ||
+            /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//.test(remoteUrl) ||
+            (workflow.baseline_source ?? 'local') === 'remote_mirror' ||
+            process.env.GITHUB_TOKEN !== undefined ||
+            process.env.GH_TOKEN !== undefined
+          if (!reachable && canFetchRemote) {
+            await fetchMergedBaseIntoWorktree({
+              worktreePath: ticketPreview.worktree_path,
+              remoteUrl,
+              baseBranch: repoPreview.value.default_branch,
+              expectedSha: remote.mergeSha,
+            })
+            reachable = await commitExists(ticketPreview.worktree_path, remote.mergeSha)
+          }
+        }
+        if (reachable) {
+          resolvedOutputMergeCommit = remote.mergeSha
+        }
+      }
     }
     const archived = await asRole('keel_control', async (c): Promise<Result<boolean>> => {
       const lease = await c.query(
@@ -814,7 +943,10 @@ async function archiveNode(
         }
       }
       await setNodeStatus(c, node.id, 'ARCHIVED', {
-        outputCommit: head,
+        outputCommit:
+          workflow.completion_target === 'merged' && resolvedOutputMergeCommit !== null
+            ? resolvedOutputMergeCommit
+            : head,
         lastError: null,
       })
       await workflowEvent(c, workflow.id, 'ManagedWorkflowNodeArchived', {

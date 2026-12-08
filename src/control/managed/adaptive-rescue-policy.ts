@@ -1175,7 +1175,7 @@ function computeReachability(
 /**
  * 校验受控任务重规划 / 拆分方案（Control Plane 强校验）：
  *   1. 1..6 个不重名子票、合法相对 scope_paths、落在父 workflow scope_paths 内、不命中保护路径；
- *   2. 依赖 DAG 无环且满足线性收敛约束（禁止分叉汇合菱形依赖）；
+ *   2. 依赖 DAG 无环（支持无环多依赖扇入汇合，物化时确定性集成各依赖分支）；
  *   3. 严格保留全部父任务验收条目（sub_tickets[].acceptance 并集必须逐条覆盖 parentAcceptance）；
  *   4. 图内可并行执行的子票（互不可达）之间 scope_paths 严格无写入重叠。
  */
@@ -1285,23 +1285,7 @@ export function validateControlledReplanSpec(input: {
     return err(makeError('SCHEMA_VIOLATION', 'DAG_CYCLE: 重规划子票依赖存在环形依赖'))
   }
 
-  // 与 workflow 线性基线约束保持一致：多依赖节点的所有父分支必须可线性串联，不允许独立分叉汇合
-  for (const sub of normalizedSubs) {
-    if (sub.depends_on.length > 1) {
-      const sorted = sub.depends_on
-      const independentPairs = sorted.some((a, idx) =>
-        sorted.slice(idx + 1).some((b) => !ancestors.get(a)?.has(b) && !ancestors.get(b)?.has(a)),
-      )
-      if (independentPairs) {
-        return err(
-          makeError(
-            'SCHEMA_VIOLATION',
-            `NON_LINEAR_CONVERGENCE: 子票 ${sub.key} 同时依赖互不串联的分支节点，违反线性基线约束`,
-          ),
-        )
-      }
-    }
-  }
+  // 允许无环多依赖扇入汇合，具体集成顺序与冲突检测交由工作流物化阶段确定性执行
 
   // 图内可并行执行的节点（互不可达）之间禁止写入范围重叠，防止并发冲突与重复修改
   for (let i = 0; i < normalizedSubs.length; i++) {

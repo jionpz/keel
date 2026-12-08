@@ -130,39 +130,6 @@ function cycleNodes(plan: JstackRoutePlan): readonly string[] {
   return [...remaining]
 }
 
-function nonLinearConvergence(
-  plan: JstackRoutePlan,
-): { readonly key: string; readonly dependencies: readonly string[] } | null {
-  const depsByKey = new Map(plan.tickets.map((ticket) => [ticket.key, ticket.depends_on]))
-  const ancestorsCache = new Map<string, ReadonlySet<string>>()
-
-  const ancestorsOf = (key: string): ReadonlySet<string> => {
-    const cached = ancestorsCache.get(key)
-    if (cached !== undefined) return cached
-    const set = new Set<string>()
-    for (const dep of depsByKey.get(key) ?? []) {
-      set.add(dep)
-      for (const ancestor of ancestorsOf(dep)) {
-        set.add(ancestor)
-      }
-    }
-    ancestorsCache.set(key, set)
-    return set
-  }
-
-  for (const ticket of plan.tickets) {
-    const uniqueDeps = [...new Set(ticket.depends_on)]
-    if (uniqueDeps.length <= 1) continue
-    const maximal = uniqueDeps.filter(
-      (dep) => !uniqueDeps.some((other) => other !== dep && ancestorsOf(other).has(dep)),
-    )
-    if (maximal.length > 1) {
-      return { key: ticket.key, dependencies: maximal }
-    }
-  }
-  return null
-}
-
 export function validateRoutePlan(
   value: unknown,
   routePackage: JstackRoutePackage,
@@ -247,15 +214,7 @@ export function validateRoutePlan(
     return err(makeError('SCHEMA_VIOLATION', `ticket 依赖存在循环：${cyclic.join(',')}`))
   const roots = plan.tickets.filter((ticket) => ticket.depends_on.length === 0)
   if (roots.length === 0) return err(makeError('SCHEMA_VIOLATION', 'ticket 图没有可启动的根节点'))
-  const badConvergence = nonLinearConvergence(plan)
-  if (badConvergence !== null) {
-    return err(
-      makeError(
-        'SCHEMA_VIOLATION',
-        `ticket ${badConvergence.key} 同时依赖无法提供共同线性基线的分支节点（${badConvergence.dependencies.join('、')}）；当前仅沿线性基线推进、不隐式合并分支，请改写为串行链或移除分叉汇合依赖`,
-      ),
-    )
-  }
+  // 允许无环多依赖汇合（扇入节点）：物化阶段按拓扑序确定性集成分支提交，冲突则显式阻断
   return ok({ plan, digest: routePlanDigest(plan) })
 }
 

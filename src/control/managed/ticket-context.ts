@@ -77,7 +77,14 @@ import {
   objectRecord,
   ticketEvent,
 } from './ticket-store.js'
-import { commitExists, diffDigest, inspectTicketWorktree, isAncestor } from './ticket-workspace.js'
+import {
+  changedFiles,
+  commitExists,
+  diffDigest,
+  inspectTicketWorktree,
+  isAncestor,
+  resolveEffectiveDiffBase,
+} from './ticket-workspace.js'
 
 export interface CreateManagedTicketOptions {
   readonly baselineCommit?: string
@@ -607,6 +614,17 @@ export async function buildTicketContext(
     inputCommit,
   )
   const expectedDiffDigest = expectedDiff.ok ? expectedDiff.value : null
+  const effectiveDiffBase = await resolveEffectiveDiffBase(
+    claim.task.worktree_path,
+    claim.task,
+    inputCommit,
+  )
+  const hasIsolatedReviewDiff = effectiveDiffBase !== claim.task.baseline_commit
+  const isolatedChangedFiles = hasIsolatedReviewDiff
+    ? await changedFiles(claim.task.worktree_path, effectiveDiffBase, inputCommit).then((res) =>
+        res.ok ? res.value : [],
+      )
+    : []
   const ciRework = stage === 'execute' ? ciReworkForInput(claim.task.handoff, inputCommit) : null
   const prRework = stage === 'execute' ? prReworkForInput(claim.task.handoff, inputCommit) : null
   const mergeSyncConflict =
@@ -695,6 +713,12 @@ export async function buildTicketContext(
     gate: stageDefinition.gate,
     completion_target: ticketPackage.completion_target,
     baseline_commit: claim.task.baseline_commit,
+    ...(hasIsolatedReviewDiff
+      ? {
+          effective_diff_base: effectiveDiffBase,
+          isolated_changed_files: isolatedChangedFiles,
+        }
+      : {}),
     ...(executeCheckpoint === null ? {} : { execute_checkpoint: executeCheckpoint }),
     input_commit: inputCommit,
     expected_diff_digest: expectedDiffDigest,
@@ -790,9 +814,25 @@ export async function buildTicketContext(
             'acceptance_checklist',
             (stage === 'execute'
               ? `本票验收条目清单（共 ${workflowNode.acceptance.length} 条；提交前必须逐条核实并在 summary 中简述每条验收依据，且改动必须限定在 scope_paths [${workflowNode.scope_paths.join(', ')}] 内）：\n`
-              : `本票验收条目清单（共 ${workflowNode.acceptance.length} 条；请对照 baseline..HEAD diff 逐条核对落实情况，任一条目未满足或存在缺口必须标为 open finding 并输出 status="rework"）：\n`) +
+              : hasIsolatedReviewDiff
+                ? `本票验收条目清单（共 ${workflowNode.acceptance.length} 条；请仅对照 ${effectiveDiffBase}..HEAD diff 逐条核对落实情况，任一条目未满足或存在缺口必须标为 open finding 并输出 status="rework"）：\n`
+                : `本票验收条目清单（共 ${workflowNode.acceptance.length} 条；请对照 baseline..HEAD diff 逐条核对落实情况，任一条目未满足或存在缺口必须标为 open finding 并输出 status="rework"）：\n`) +
               workflowNode.acceptance.map((item, idx) => `${idx + 1}. ${item}`).join('\n'),
             'fixed:ticket/acceptance-checklist-v1',
+          ),
+        ]
+      : []),
+    ...(stage === 'review' && hasIsolatedReviewDiff
+      ? [
+          section(
+            'review_diff_isolation',
+            `基线同步范围隔离说明：本票已完成 merge_sync（同步基线 ${effectiveDiffBase}），baseline_commit..HEAD 中包含了上游合入主干的其他提交。` +
+              `本票自身增量改动范围仅限 ${effectiveDiffBase}..${inputCommit}` +
+              (isolatedChangedFiles.length === 0
+                ? ''
+                : `（变更文件：${isolatedChangedFiles.join(', ')}）`) +
+              `。请仅审查 git diff ${effectiveDiffBase}..${inputCommit}，禁止把上游同步带入的无关文件判定为越界或本票缺陷；同时 review.diff_digest 输出字段仍须填 expected_diff_digest。`,
+            'fixed:ticket/review-diff-isolation-v1',
           ),
         ]
       : []),

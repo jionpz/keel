@@ -178,24 +178,18 @@ describe('managed route protocol', () => {
     if (!result.ok) expect(result.error.detail).toMatch(/循环|根节点/)
   })
 
-  it('rejects converging nodes whose dependencies have no single linear baseline and accepts linear chains', () => {
+  it('accepts acyclic converging fan-in DAGs alongside linear chains and multi-root graphs', () => {
     const routePackage = fixtureRoutePackage()
 
-    // 反例 1：两个独立根 a、b 汇入 c
+    // 合法（扇入汇合）：两个独立根 a、b 汇入 c，物化时确定性集成各依赖分支
     const twoRoots = validateRoutePlan(
       plan('L', [ticket('a'), ticket('b'), ticket('c', { depends_on: ['a', 'b'] })]),
       routePackage,
       SCOPE,
     )
-    expect(twoRoots.ok).toBe(false)
-    if (!twoRoots.ok) {
-      expect(twoRoots.error.kind).toBe('SCHEMA_VIOLATION')
-      expect(twoRoots.error.detail).toContain('c')
-      expect(twoRoots.error.detail).toContain('a')
-      expect(twoRoots.error.detail).toContain('b')
-    }
+    expect(twoRoots.ok).toBe(true)
 
-    // 反例 2：菱形分叉汇合 r -> a, b -> c
+    // 合法（菱形扇入汇合）：r -> a, b -> c
     const diamond = validateRoutePlan(
       plan('L', [
         ticket('r'),
@@ -206,7 +200,7 @@ describe('managed route protocol', () => {
       routePackage,
       SCOPE,
     )
-    expect(diamond.ok).toBe(false)
+    expect(diamond.ok).toBe(true)
 
     // 合法 1：独立多根/独立叶节点（无汇合）
     expect(validateRoutePlan(plan('L', [ticket('a'), ticket('b')]), routePackage, SCOPE).ok).toBe(

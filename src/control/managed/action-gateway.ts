@@ -65,7 +65,11 @@ import {
   classifyMergeConflict,
   verifyOrRenewMergeSlotForExecutionInTx,
 } from './merge-queue-store.js'
-import { commitMessage, diffDigest, inspectTicketWorktree } from './ticket-workspace.js'
+import {
+  diffDigest,
+  inspectTicketWorktree,
+  resolveSemanticCommitMessage,
+} from './ticket-workspace.js'
 
 export interface ManagedActionGatewayDeps {
   readonly push: GitPushGateway
@@ -287,7 +291,11 @@ async function resolveMergeCommitForIntent(
       prTitle: pushPrRow?.pr_title ?? claim.intent.pr_title,
     }
   })
-  const fullCommitMsg = await commitMessage(task.worktree_path, claim.intent.head_sha)
+  const fullCommitMsg = await resolveSemanticCommitMessage(
+    task.worktree_path,
+    claim.intent.head_sha,
+    task,
+  )
   const latestCommitSubject = fullCommitMsg?.split('\n')[0]
   return renderMergeCommitMessage(repo.commit_policy, {
     issueNumber: dbFacts.issueNumber,

@@ -62,9 +62,9 @@ import {
   withManagedTicketClaim,
 } from './ticket-store.js'
 import {
-  commitMessage,
   inspectTicketWorktree,
   resolveCommit,
+  resolveSemanticCommitMessage,
   type TicketWorktreeState,
 } from './ticket-workspace.js'
 import { invalidateNodeEvidence } from './workflow-store.js'
@@ -985,7 +985,7 @@ export async function persistLandCompletionInTx(
     const policy = parsedPolicy.ok ? parsedPolicy.value : undefined
     const commitFields = commitFieldsFromHeader(
       policy,
-      await commitMessage(claim.task.worktree_path, head),
+      await resolveSemanticCommitMessage(claim.task.worktree_path, head, claim.task),
     )
     const prTitle = pullRequestTitle({
       issueTitle: claim.task.ticket_title,
