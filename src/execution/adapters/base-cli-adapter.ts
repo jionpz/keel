@@ -19,6 +19,11 @@ import type {
   RunSpec,
   WorkspaceDiff,
 } from '../../contracts/harness-adapter.js'
+import {
+  createBoundedLogCapture,
+  formatFaultCapsuleExcerpt,
+  utf8ByteLength,
+} from '../../shared/fault-capsule.js'
 import { reclaimProcessTree } from '../../shared/process-reclamation.js'
 import { sanitizeHostExecutorEnv } from '../host-env.js'
 import { collectGitDiff, gitHeadSha } from './git-diff.js'
@@ -131,11 +136,15 @@ export function createCliProgressTracker<
   }
 }
 
+/** 无头 CLI stdout 内存安全上限：常规 JSONL 输出完整保留，超出后退化为 Head+Tail 胶囊防止 OOM */
+const MAX_CLI_STDOUT_BYTES = 32 * 1024 * 1024
+
 /**
  * 执行无头 CLI 子进程并完整收集 stdout/stderr：
  * - stdin 显式 ignore，防止 CLI 等待标准输入挂起；
  * - detached: true 独立进程组，便于 interrupt 使用 kill(-pid) 整组清理；
- * - 完整收集 stdout 后再 resolve，避免提前断管引发 SIGPIPE 丢失会话文件。
+ * - 完整收集 stdout 后再 resolve，避免提前断管引发 SIGPIPE 丢失会话文件；
+ * - stderr 使用 O(1) 内存 Head+Tail+Meta 有界故障胶囊收集，避免巨量报错导致 OOM。
  */
 export function spawnCliProcess(
   bin: string,
@@ -154,18 +163,67 @@ export function spawnCliProcess(
       env: sanitizeHostExecutorEnv(env ?? process.env),
     })
     onSpawn?.(p)
+    const stdoutDecoder = new TextDecoder()
+    const stdoutCapsule = createBoundedLogCapture({ stream: 'stdout' })
+    const stderrCapsule = createBoundedLogCapture({ stream: 'stderr' })
     let stdout = ''
-    let stderr = ''
-    p.stdout?.on('data', (d: Buffer) => {
-      const chunk = d.toString('utf8')
-      stdout += chunk
+    let stdoutBytes = 0
+    let stdoutOverflowed = false
+    let settled = false
+
+    const finish = (code: number): void => {
+      if (settled) return
+      settled = true
+      const rem = stdoutDecoder.decode()
+      if (rem.length > 0) {
+        stdoutCapsule.append(rem)
+        if (!stdoutOverflowed) {
+          const remBytes = utf8ByteLength(rem)
+          if (stdoutBytes + remBytes <= MAX_CLI_STDOUT_BYTES) {
+            stdout += rem
+            stdoutBytes += remBytes
+          } else {
+            stdoutOverflowed = true
+          }
+        }
+        onChunk?.(rem)
+      }
+      const boundedStdout = stdoutOverflowed
+        ? formatFaultCapsuleExcerpt(stdoutCapsule.buildCapsule())
+        : stdout
+      const stderrText =
+        stderrCapsule.totalBytes() === 0
+          ? ''
+          : formatFaultCapsuleExcerpt(stderrCapsule.buildCapsule())
+      resolve({ code, stdout: boundedStdout, stderr: stderrText })
+    }
+
+    p.stdout?.on('data', (d: Buffer | string) => {
+      const chunk = typeof d === 'string' ? d : stdoutDecoder.decode(d, { stream: true })
+      if (chunk.length === 0) return
+      stdoutCapsule.append(chunk)
+      if (!stdoutOverflowed) {
+        const chunkBytes = utf8ByteLength(chunk)
+        if (stdoutBytes + chunkBytes <= MAX_CLI_STDOUT_BYTES) {
+          stdout += chunk
+          stdoutBytes += chunkBytes
+        } else {
+          stdoutOverflowed = true
+          stdout = ''
+        }
+      }
       onChunk?.(chunk)
     })
     p.stderr?.on('data', (d: Buffer) => {
-      stderr += d.toString('utf8')
+      stderrCapsule.append(d)
     })
-    p.on('error', (e: Error) => resolve({ code: -1, stdout, stderr: e.message }))
-    p.on('close', (code: number | null) => resolve({ code: code ?? -1, stdout, stderr }))
+    p.on('error', (e: Error) => {
+      if (stderrCapsule.totalBytes() === 0) {
+        stderrCapsule.append(e.message)
+      }
+      finish(-1)
+    })
+    p.on('close', (code: number | null) => finish(code ?? -1))
   })
 }
 
