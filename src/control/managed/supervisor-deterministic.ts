@@ -1,0 +1,1348 @@
+/**
+ * 天问监督器零 LLM 确定性恢复模块（#393 / #373）。
+ *
+ * 职责边界：
+ *   - 优先以零模型调用处理明确可由事实与受控原语收敛的异常：
+ *     `uncertain_action`、`stale_outbox_wait`、`orphaned_gateway_wait`、`heartbeat_only_stall`、
+ *     `expired_lease_stall`、`ready_budget_exhausted`、`missing_check_target`、`desynced_check_ready`、
+ *     `stale_check_target`、`stalled_pr_ready`、`expired_decision_wait` / `expired_supervisor_decision`、
+ *     `orphaned_waiting_human`、`pr_checks_failed`、可恢复 worktree 与 `non_business_exit` 冷却收口；
+ *   - 复用 `terminateTaskNonBusinessInTx` 与 `escalateTaskForHumanInTx`，严守 `workflow -> task` 锁序。
+ */
+
+import type { ManagedTicketTask } from '../../contracts/managed.js'
+import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
+import { asRole } from '../../fact/db.js'
+import { reconcileUncertainActions } from './action-gateway.js'
+import { expireExecutingActions } from './action-store.js'
+import { recoverFailedPrChecks } from './check-rework.js'
+import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
+import {
+  cancelStaleDecisionRequestForReevalInTx,
+  getDecisionRequest,
+  hasHumanConfirmedResolutionInTx,
+  openDecisionRequestForTicket,
+} from './decision-store.js'
+import {
+  DEFAULT_NON_BUSINESS_COOLDOWN_MS,
+  MAX_NON_BUSINESS_COOLDOWN_RETRIES,
+  type NonBusinessExitMetadata,
+  readNonBusinessExitState,
+} from './escalation-policy.js'
+import { DEFAULT_LIVENESS_THRESHOLDS, type LivenessThresholds } from './liveness-policy.js'
+import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
+import { mergeSupervisionHandoffJson, readSupervisionState } from './supervisor-handoff.js'
+import {
+  escalateTaskForHumanInTx,
+  terminateTaskNonBusinessInTx,
+} from './supervisor-human-reeval.js'
+import {
+  type SelectedAnomalyCandidate,
+  SUPERVISOR_ACTION_CATEGORY,
+  type TianwenSupervisorDeps,
+  type TianwenSupervisorTickResult,
+} from './supervisor-scanner.js'
+import { sanitizeSystemicText } from './systemic-healing-store.js'
+import { assessTicketResumeWorktree } from './ticket-resume.js'
+import {
+  assertManagedTicketStatusTransition,
+  objectRecord,
+  ticketEvent,
+  toIsoString,
+} from './ticket-store.js'
+import {
+  lockWorkflowForTaskResumeInTx,
+  moveWorkflowNodeAndSyncInTx,
+  syncWorkflowOnTaskResumeInTx,
+} from './workflow-store.js'
+
+export async function tryDeterministicRecovery(
+  candidate: SelectedAnomalyCandidate,
+  faultFingerprint: string,
+  deps: TianwenSupervisorDeps,
+): Promise<TianwenSupervisorTickResult | null> {
+  const now = (deps.now ?? (() => new Date().toISOString()))()
+  const thresholds: LivenessThresholds = {
+    ...DEFAULT_LIVENESS_THRESHOLDS,
+    ...(deps.livenessThresholds ?? {}),
+  }
+
+  if (candidate.anomaly === 'uncertain_action') {
+    const expiredCount = candidate.task.has_expired_executing_outbox
+      ? await expireExecutingActions(now)
+      : 0
+    if (deps.actionDeps !== undefined) {
+      const outboxRow = await asRole('keel_control', async (c) => {
+        const res = await c.query<{ id: string }>(
+          `SELECT o.id FROM managed_action_outbox o
+           JOIN managed_action_intent i ON i.id = o.action_intent_id
+           WHERE i.task_id=$1 AND o.status='UNCERTAIN'
+           ORDER BY o.updated_at ASC LIMIT 1`,
+          [candidate.task.id],
+        )
+        return res.rows[0]?.id ?? null
+      })
+      if (outboxRow !== null) {
+        const reconciled = await reconcileUncertainActions(deps.actionDeps)
+        if (reconciled.ok && reconciled.value.length > 0) {
+          const entry =
+            reconciled.value.find((item) => item.outboxId === outboxRow) ?? reconciled.value[0]
+          return {
+            kind: 'deterministic_recovery',
+            taskId: candidate.task.id,
+            action: `reconcile_uncertain:${entry?.status ?? 'checked'}`,
+            status: entry?.status ?? candidate.task.status,
+            detail: `对账 UNCERTAIN 外部动作 ${outboxRow} 完成（${entry?.status ?? 'reconciled'}）`,
+          }
+        }
+      }
+    }
+    if (expiredCount > 0) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: 'expire_executing_outbox_to_uncertain',
+        status: 'PAUSED',
+        detail: `已将 ${expiredCount} 条租约过期 EXECUTING outbox 转为 UNCERTAIN 等待对账`,
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'stale_outbox_wait') {
+    const requeued = await asRole('keel_control', async (c) => {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+      if (!wfLock.ok) return 0
+      const locked = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [candidate.task.id],
+        )
+      ).rows[0]
+      if (locked === undefined || !['WAITING_GATEWAY', 'MERGING'].includes(locked.status)) {
+        return 0
+      }
+      const res = await c.query<{ id: string }>(
+        `UPDATE managed_action_outbox o
+         SET status='PENDING', lease_token=NULL, lease_until=NULL, next_attempt_at=$2, updated_at=$2
+         FROM managed_action_intent i
+         WHERE o.action_intent_id = i.id
+           AND i.task_id = $1
+           AND (
+             (o.status = 'LEASED' AND o.lease_until <= $2::timestamptz - ($3::double precision * interval '1 millisecond'))
+             OR (o.status = 'PENDING' AND COALESCE(o.next_attempt_at, o.created_at, o.updated_at) <= $2::timestamptz - ($4::double precision * interval '1 millisecond'))
+           )
+         RETURNING o.id`,
+        [locked.id, now, thresholds.outboxLeasedGraceMs, thresholds.outboxPendingStaleMs],
+      )
+      if (res.rowCount === null || res.rowCount === 0) return 0
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: 'stale_outbox_wait',
+        requeuedOutboxIds: res.rows.map((r) => r.id),
+      })
+      return res.rowCount
+    })
+    if (requeued > 0) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: 'requeue_stale_outbox',
+        status: candidate.task.status,
+        detail: `已将 ${requeued} 条超时滞留的 outbox 动作重置为立即可执行 PENDING`,
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'orphaned_gateway_wait') {
+    const settledGateway = await asRole('keel_control', async (c) => {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+      if (!wfLock.ok) return null
+      const locked = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [candidate.task.id],
+        )
+      ).rows[0]
+      if (locked === undefined || !['WAITING_GATEWAY', 'MERGING'].includes(locked.status)) {
+        return null
+      }
+      const inflight = (
+        await c.query<{ cnt: number }>(
+          `SELECT count(*)::int AS cnt
+           FROM managed_action_intent i
+           JOIN managed_action_outbox o ON o.action_intent_id = i.id
+           WHERE i.task_id=$1
+             AND (o.status IN ('PENDING','LEASED','UNCERTAIN')
+                  OR (o.status='EXECUTING' AND o.lease_until > $2::timestamptz))`,
+          [locked.id, now],
+        )
+      ).rows[0]?.cnt
+      if ((inflight ?? 0) > 0) return null
+
+      const latestOb = (
+        await c.query<{ action: string; status: string }>(
+          `SELECT i.action, o.status
+           FROM managed_action_intent i
+           JOIN managed_action_outbox o ON o.action_intent_id = i.id
+           WHERE i.task_id=$1
+           ORDER BY o.updated_at DESC, o.created_at DESC LIMIT 1`,
+          [locked.id],
+        )
+      ).rows[0]
+
+      const nextGen = Number(locked.control_generation) + 1
+      if (
+        locked.status === 'WAITING_GATEWAY' &&
+        latestOb?.status === 'SUCCEEDED' &&
+        latestOb.action === 'push_and_pr'
+      ) {
+        const hasTarget =
+          (
+            await c.query<{ id: string }>(
+              'SELECT id FROM managed_check_target WHERE task_id=$1 LIMIT 1',
+              [locked.id],
+            )
+          ).rows.length > 0
+        if (hasTarget) {
+          assertManagedTicketStatusTransition(locked.status, 'PR_OPENED', 'PushAndPrSucceeded')
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PR_OPENED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 last_error=NULL, updated_at=$3
+             WHERE id=$1`,
+            [locked.id, nextGen, now],
+          )
+          await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+            anomaly: 'orphaned_gateway_wait',
+            action: 'sync_pr_opened',
+            controlGeneration: nextGen,
+          })
+          return { action: 'sync_orphaned_gateway_pr_opened', status: 'PR_OPENED' as const }
+        }
+      }
+
+      const mergeGate = objectRecord(objectRecord(locked.handoff)?.merge_gate)
+      if (
+        latestOb?.status === 'SUCCEEDED' &&
+        latestOb.action === 'merge_pr' &&
+        mergeGate !== null
+      ) {
+        assertManagedTicketStatusTransition(locked.status, 'MERGED', 'MergePrSucceeded')
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='MERGED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=NULL, updated_at=$3
+           WHERE id=$1`,
+          [locked.id, nextGen, now],
+        )
+        await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+          anomaly: 'orphaned_gateway_wait',
+          action: 'sync_merged',
+          controlGeneration: nextGen,
+        })
+        return { action: 'sync_orphaned_gateway_merged', status: 'MERGED' as const }
+      }
+
+      const trigger =
+        locked.status === 'MERGING' ? 'MergePrBlockedOrUncertain' : 'GatewayBlockedOrFailed'
+      assertManagedTicketStatusTransition(locked.status, 'PAUSED', trigger)
+      const detail = '外部动作网关无在途记录，已安全转为 PAUSED 等待对账或重排'
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=$3, updated_at=$4
+         WHERE id=$1`,
+        [locked.id, nextGen, `ORPHANED_GATEWAY_WAIT: ${detail}`, now],
+      )
+      await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+        code: 'ORPHANED_GATEWAY_WAIT',
+        detail,
+      })
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: 'orphaned_gateway_wait',
+        action: 'pause_orphaned_gateway',
+        controlGeneration: nextGen,
+      })
+      return { action: 'pause_orphaned_gateway', status: 'PAUSED' as const }
+    })
+    if (settledGateway !== null) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: settledGateway.action,
+        status: settledGateway.status,
+        detail: `孤立网关等待已确定性对账进入 ${settledGateway.status}`,
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'heartbeat_only_stall') {
+    const fenced = await asRole('keel_control', async (c) => {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+      if (!wfLock.ok) return false
+      const locked = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [candidate.task.id],
+        )
+      ).rows[0]
+      if (
+        locked === undefined ||
+        locked.status !== 'RUNNING' ||
+        locked.lease_token !== candidate.task.lease_token
+      ) {
+        return false
+      }
+      assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+      const nextGen = Number(locked.control_generation) + 1
+      const detail = '租约持续续约或仅见纯心跳但超过阈值无有效业务进展，已围栏释放租约'
+      await c.query(
+        `UPDATE managed_ticket_stage
+         SET status='FAILED', error=$2, ended_at=$3
+         WHERE task_id=$1 AND status='RUNNING'`,
+        [locked.id, `HEARTBEAT_ONLY_STALL: ${detail}`, now],
+      )
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=$3, updated_at=$4
+         WHERE id=$1`,
+        [locked.id, nextGen, `HEARTBEAT_ONLY_STALL: ${detail}`, now],
+      )
+      await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+        code: 'HEARTBEAT_ONLY_STALL',
+        detail,
+      })
+      await ticketEvent(c, locked.id, 'ManagedTicketHeartbeatStallFenced', {
+        previousToken: locked.lease_token,
+        controlGeneration: nextGen,
+        lastMeaningfulProgressAt: candidate.liveness.last_meaningful_progress_at,
+        lastHeartbeatAt: candidate.liveness.last_heartbeat_at,
+      })
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: 'heartbeat_only_stall',
+        action: 'fence_heartbeat_only_stall',
+        controlGeneration: nextGen,
+      })
+      return true
+    })
+    if (fenced) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: 'fence_heartbeat_only_stall',
+        status: 'PAUSED',
+        detail: '识别到仅有纯心跳无有效进展的失联任务，已围栏释放租约并转为 PAUSED',
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'expired_lease_stall') {
+    if (Number(candidate.task.attempts) >= Number(candidate.task.max_attempts)) {
+      const failed = await asRole('keel_control', async (c) => {
+        const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+        if (!wfLock.ok) return false
+        const locked = (
+          await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+            [candidate.task.id],
+          )
+        ).rows[0]
+        if (locked === undefined || locked.status !== 'RUNNING') return false
+        if (
+          locked.lease_token !== null &&
+          locked.lease_until !== null &&
+          Date.parse(toIsoString(locked.lease_until) ?? '') > Date.parse(now)
+        ) {
+          return false
+        }
+        if (Number(locked.attempts) < Number(locked.max_attempts)) return false
+        assertManagedTicketStatusTransition(locked.status, 'FAILED', 'FailTicket')
+        const nextGen = Number(locked.control_generation) + 1
+        const detail = 'managed ticket attempt budget exhausted'
+        await c.query(
+          `UPDATE managed_ticket_stage
+           SET status='FAILED', error='owner lease expired', ended_at=$2
+           WHERE task_id=$1 AND status='RUNNING'`,
+          [locked.id, now],
+        )
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='FAILED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3, updated_at=$4
+           WHERE id=$1`,
+          [locked.id, nextGen, detail, now],
+        )
+        await moveWorkflowNodeAndSyncInTx(c, locked.id, 'FAILED', detail, now)
+        await ticketEvent(c, locked.id, 'ManagedTicketLeaseExpired', {
+          previousToken: locked.lease_token,
+          source: 'tianwen_supervisor',
+        })
+        await ticketEvent(c, locked.id, 'ManagedTicketBudgetExhausted', {
+          attempts: locked.attempts,
+          maxAttempts: locked.max_attempts,
+        })
+        await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+          anomaly: 'expired_lease_stall',
+          action: 'fail_budget_exhausted',
+          controlGeneration: nextGen,
+        })
+        return true
+      })
+      if (failed) {
+        return {
+          kind: 'deterministic_recovery',
+          taskId: candidate.task.id,
+          action: 'fail_expired_lease_budget_exhausted',
+          status: 'FAILED',
+          detail: '租约过期且阶段尝试次数已耗尽，已安全终结为 FAILED',
+        }
+      }
+    } else if (deps.decide === undefined) {
+      const recovered = await asRole('keel_control', async (c) => {
+        const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+        if (!wfLock.ok) return null
+        const locked = (
+          await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+            [candidate.task.id],
+          )
+        ).rows[0]
+        if (locked === undefined || locked.status !== 'RUNNING') return null
+        if (
+          locked.lease_token !== null &&
+          locked.lease_until !== null &&
+          Date.parse(toIsoString(locked.lease_until) ?? '') > Date.parse(now)
+        ) {
+          return null
+        }
+        await c.query(
+          `UPDATE managed_ticket_stage
+           SET status='FAILED', error='owner lease expired', ended_at=$2
+           WHERE task_id=$1 AND status='RUNNING'`,
+          [locked.id, now],
+        )
+        await ticketEvent(c, locked.id, 'ManagedTicketLeaseExpired', {
+          previousToken: locked.lease_token,
+          source: 'tianwen_supervisor',
+        })
+        const assessment = await assessTicketResumeWorktree(c, locked)
+        const nextGen = Number(locked.control_generation) + 1
+        assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+        if (assessment.kind === 'clean' || assessment.kind === 'recoverable') {
+          assertManagedTicketStatusTransition('PAUSED', 'READY', 'ResumeTicket')
+          const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+            clearInfraBackoff: true,
+          })
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 last_error=NULL, handoff=$4::jsonb, updated_at=$3
+             WHERE id=$1`,
+            [locked.id, nextGen, now, nextHandoff],
+          )
+          await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+            anomaly: 'expired_lease_stall',
+            action: 'resume_clean_expired_lease',
+            controlGeneration: nextGen,
+          })
+          await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+          return 'READY' as const
+        }
+        const detail = `租约过期且工作区需要核验（${assessment.kind}）`
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3, updated_at=$4
+           WHERE id=$1`,
+          [locked.id, nextGen, `LEASE_EXPIRED_WORKTREE_DIRTY: ${detail}`, now],
+        )
+        await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+          code: 'LEASE_EXPIRED_WORKTREE_DIRTY',
+          detail,
+        })
+        await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+          anomaly: 'expired_lease_stall',
+          action: 'pause_dirty_expired_lease',
+          controlGeneration: nextGen,
+        })
+        return 'PAUSED' as const
+      })
+      if (recovered !== null) {
+        return {
+          kind: 'deterministic_recovery',
+          taskId: candidate.task.id,
+          action:
+            recovered === 'READY' ? 'resume_clean_expired_lease' : 'pause_dirty_expired_lease',
+          status: recovered,
+          detail:
+            recovered === 'READY'
+              ? '租约过期且工作区现场干净，已确定性恢复为 READY'
+              : '租约过期但工作区未干净，已转为 PAUSED 等待天问或人工处理',
+        }
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'ready_budget_exhausted') {
+    const failedReady = await asRole('keel_control', async (c) => {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+      if (!wfLock.ok) return false
+      const locked = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [candidate.task.id],
+        )
+      ).rows[0]
+      if (
+        locked === undefined ||
+        locked.status !== 'READY' ||
+        Number(locked.attempts) < Number(locked.max_attempts)
+      ) {
+        return false
+      }
+      assertManagedTicketStatusTransition(locked.status, 'FAILED', 'FailTicket')
+      const nextGen = Number(locked.control_generation) + 1
+      const detail = 'managed ticket attempt budget exhausted'
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='FAILED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=$3, updated_at=$4
+         WHERE id=$1`,
+        [locked.id, nextGen, detail, now],
+      )
+      await moveWorkflowNodeAndSyncInTx(c, locked.id, 'FAILED', detail, now)
+      await ticketEvent(c, locked.id, 'ManagedTicketBudgetExhausted', {
+        attempts: locked.attempts,
+        maxAttempts: locked.max_attempts,
+      })
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: 'ready_budget_exhausted',
+        action: 'fail_budget_exhausted_ready',
+        controlGeneration: nextGen,
+      })
+      return true
+    })
+    if (failedReady) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: 'fail_budget_exhausted_ready',
+        status: 'FAILED',
+        detail: 'READY 任务已耗尽尝试预算，已确定性终结为 FAILED',
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'missing_check_target') {
+    const pausedMissing = await asRole('keel_control', async (c) => {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+      if (!wfLock.ok) return false
+      const locked = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [candidate.task.id],
+        )
+      ).rows[0]
+      if (locked === undefined || !['PR_OPENED', 'CHECKING'].includes(locked.status)) return false
+      const ctCount =
+        (
+          await c.query<{ cnt: number }>(
+            'SELECT count(*)::int AS cnt FROM managed_check_target WHERE task_id=$1',
+            [locked.id],
+          )
+        ).rows[0]?.cnt ?? 0
+      if (ctCount > 0) return false
+      assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+      const nextGen = Number(locked.control_generation) + 1
+      const detail = `任务处于 ${locked.status} 但缺少关联 check target，已转为暂停等待对账`
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=$3, updated_at=$4
+         WHERE id=$1`,
+        [locked.id, nextGen, `MISSING_CHECK_TARGET: ${detail}`, now],
+      )
+      await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+        code: 'MISSING_CHECK_TARGET',
+        detail,
+      })
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: 'missing_check_target',
+        action: 'pause_missing_check_target',
+        controlGeneration: nextGen,
+      })
+      return true
+    })
+    if (pausedMissing) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: 'pause_missing_check_target',
+        status: 'PAUSED',
+        detail: '缺失关联 check target 且超过宽限期，已转为 PAUSED 等待恢复',
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'desynced_check_ready') {
+    const syncedReady = await asRole('keel_control', async (c) => {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+      if (!wfLock.ok) return false
+      const locked = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [candidate.task.id],
+        )
+      ).rows[0]
+      if (locked === undefined || locked.status !== 'CHECKING') return false
+      const ct = (
+        await c.query<{ id: string; status: string }>(
+          'SELECT id, status FROM managed_check_target WHERE task_id=$1 ORDER BY updated_at DESC LIMIT 1 FOR UPDATE',
+          [locked.id],
+        )
+      ).rows[0]
+      if (ct?.status !== 'READY') return false
+      assertManagedTicketStatusTransition(locked.status, 'PR_READY', 'ChecksPassed')
+      const nextGen = Number(locked.control_generation) + 1
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PR_READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=NULL, updated_at=$3
+         WHERE id=$1`,
+        [locked.id, nextGen, now],
+      )
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: 'desynced_check_ready',
+        targetId: ct.id,
+        controlGeneration: nextGen,
+      })
+      return true
+    })
+    if (syncedReady) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: 'sync_ready_check_target',
+        status: 'PR_READY',
+        detail: 'check target 已 READY，同步推进任务进入 PR_READY',
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'stale_check_target') {
+    const settledStale = await asRole('keel_control', async (c) => {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+      if (!wfLock.ok) return null
+      const locked = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [candidate.task.id],
+        )
+      ).rows[0]
+      if (locked === undefined || !['PR_OPENED', 'CHECKING'].includes(locked.status)) return null
+      const ct = (
+        await c.query<{
+          id: string
+          status: string
+          deadline_at: unknown
+          reobserve_deadline_at: unknown
+          lease_until: unknown
+        }>(
+          `SELECT id, status, deadline_at, reobserve_deadline_at, lease_until
+           FROM managed_check_target
+           WHERE task_id=$1
+           ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`,
+          [locked.id],
+        )
+      ).rows[0]
+      if (ct === undefined) return null
+
+      const nowMs = Date.parse(now)
+      const leaseMs = Date.parse(toIsoString(ct.lease_until) ?? '')
+      if (Number.isFinite(leaseMs) && leaseMs > nowMs) return null
+
+      const effDeadlineMs = Date.parse(
+        toIsoString(ct.reobserve_deadline_at) ?? toIsoString(ct.deadline_at) ?? '',
+      )
+      const isExpired =
+        ct.status === 'FAILED' ||
+        (Number.isFinite(effDeadlineMs) && effDeadlineMs + thresholds.checkStaleGraceMs <= nowMs)
+      if (!isExpired) return null
+
+      if (ct.status === 'PENDING' || ct.status === 'CHECKING') {
+        await c.query(
+          `UPDATE managed_check_target
+           SET status='FAILED', failure_kind='CHECK_TIMEOUT',
+               last_error='CHECK_TIMEOUT: check observation deadline expired',
+               lease_token=NULL, lease_until=NULL, updated_at=$2
+           WHERE id=$1`,
+          [ct.id, now],
+        )
+      }
+
+      const nextGen = Number(locked.control_generation) + 1
+      if (locked.status === 'CHECKING') {
+        assertManagedTicketStatusTransition(locked.status, 'PR_CHECKS_FAILED', 'ChecksFailed')
+        const detail = 'CHECK_TIMEOUT: required checks 观测超期未收敛'
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PR_CHECKS_FAILED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3, updated_at=$4
+           WHERE id=$1`,
+          [locked.id, nextGen, detail, now],
+        )
+        await ticketEvent(c, locked.id, 'ManagedChecksFailed', {
+          targetId: ct.id,
+          reason: detail,
+          source: 'supervisor_liveness',
+        })
+        await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+          anomaly: 'stale_check_target',
+          targetId: ct.id,
+          status: 'PR_CHECKS_FAILED',
+          controlGeneration: nextGen,
+        })
+        return 'PR_CHECKS_FAILED' as const
+      }
+
+      assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+      const detail = 'PR_OPENED 关联 check target 已过期或失败，已转为暂停等待恢复'
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=$3, updated_at=$4
+         WHERE id=$1`,
+        [locked.id, nextGen, `CHECK_TIMEOUT: ${detail}`, now],
+      )
+      await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+        code: 'CHECK_TIMEOUT',
+        detail,
+      })
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: 'stale_check_target',
+        targetId: ct.id,
+        status: 'PAUSED',
+        controlGeneration: nextGen,
+      })
+      return 'PAUSED' as const
+    })
+    if (settledStale !== null) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: 'timeout_stale_check_target',
+        status: settledStale,
+        detail: `过期 check target 已确定性收敛至 ${settledStale}`,
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'stalled_pr_ready') {
+    const pullRequestStates =
+      deps.pullRequestStates ?? deps.actionDeps?.pullRequestStates ?? deps.actionDeps?.pullRequests
+    const mergeRes = await evaluateAndQueueMergeForReadyTicket({
+      taskId: candidate.task.id,
+      ...(pullRequestStates === undefined
+        ? {}
+        : { pullRequestStates: pullRequestStates as PullRequestStateGateway }),
+      now: () => now,
+    })
+    if (mergeRes.ok) {
+      const decision = mergeRes.value[0]
+      if (decision !== undefined && decision.outcome !== 'SKIPPED') {
+        return {
+          kind: 'deterministic_recovery',
+          taskId: candidate.task.id,
+          action: 'evaluate_stalled_pr_ready',
+          status: decision.outcome,
+          detail: `滞留 PR_READY 已重新触发合并门禁评估 -> ${decision.outcome}`,
+        }
+      }
+    } else {
+      const pausedStalledPr = await asRole('keel_control', async (c) => {
+        const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+        if (!wfLock.ok) return false
+        const locked = (
+          await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+            [candidate.task.id],
+          )
+        ).rows[0]
+        if (locked === undefined || locked.status !== 'PR_READY') return false
+        assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+        const nextGen = Number(locked.control_generation) + 1
+        const safeErr = sanitizeSystemicText(mergeRes.error.detail, 800)
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3, updated_at=$4
+           WHERE id=$1`,
+          [locked.id, nextGen, `PR_READY_STALLED: ${safeErr}`, now],
+        )
+        await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+          code: 'PR_READY_STALLED',
+          detail: safeErr,
+        })
+        await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+          anomaly: 'stalled_pr_ready',
+          action: 'pause_blocked_pr_ready',
+          controlGeneration: nextGen,
+        })
+        return true
+      })
+      if (pausedStalledPr) {
+        return {
+          kind: 'deterministic_recovery',
+          taskId: candidate.task.id,
+          action: 'pause_blocked_pr_ready',
+          status: 'PAUSED',
+          detail: 'PR_READY 合并门禁复核受阻，已转为 PAUSED 等待天问恢复',
+        }
+      }
+    }
+  }
+
+  if (
+    candidate.anomaly === 'expired_decision_wait' ||
+    candidate.anomaly === 'expired_supervisor_decision'
+  ) {
+    const released = await asRole('keel_control', async (c) => {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+      if (!wfLock.ok) return null
+      const locked = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [candidate.task.id],
+        )
+      ).rows[0]
+      if (
+        locked === undefined ||
+        locked.pending_decision_id === null ||
+        locked.pending_decision_revision === null
+      ) {
+        return null
+      }
+      if (!['WAITING_HUMAN', 'PAUSED', 'PR_CHECKS_FAILED'].includes(locked.status)) {
+        return null
+      }
+      const req = await getDecisionRequest(
+        locked.pending_decision_id,
+        locked.pending_decision_revision,
+        c,
+      )
+      if (req === null || !['OPEN', 'PROCESSING', 'WAITING_HUMAN'].includes(req.status)) {
+        return null
+      }
+      const nowMs = Date.parse(now)
+      if (candidate.anomaly === 'expired_decision_wait') {
+        const expMs = Date.parse(req.expires_at ?? '')
+        if (!Number.isFinite(expMs) || expMs > nowMs) return null
+        if (await hasHumanConfirmedResolutionInTx(c, req.id)) return null
+      } else {
+        if (req.status !== 'PROCESSING' || req.action_category !== SUPERVISOR_ACTION_CATEGORY) {
+          return null
+        }
+        const leaseMs = Date.parse(toIsoString(locked.lease_until) ?? '')
+        if (locked.lease_token !== null && Number.isFinite(leaseMs) && leaseMs > nowMs) {
+          return null
+        }
+      }
+
+      if (req.status === 'WAITING_HUMAN') {
+        const cancelled = await cancelStaleDecisionRequestForReevalInTx(
+          c,
+          req.id,
+          req.revision,
+          now,
+        )
+        if (!cancelled.ok) return null
+      } else {
+        await c.query(
+          `UPDATE managed_decision_request SET status='CANCELLED', updated_at=$3
+           WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
+          [req.id, req.revision, now],
+        )
+      }
+      if (locked.status !== 'PAUSED') {
+        assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+      }
+      const nextGen = Number(locked.control_generation) + 1
+      const code =
+        candidate.anomaly === 'expired_decision_wait'
+          ? 'DECISION_EXPIRED'
+          : 'SUPERVISOR_LEASE_EXPIRED'
+      const detail =
+        candidate.anomaly === 'expired_decision_wait'
+          ? `决策请求 ${req.id}@${req.revision} 已过 expires_at，已释放并等待重新评估`
+          : `监督诊断请求 ${req.id}@${req.revision} 短租约过期，已释放等待重排`
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+             control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=$3, updated_at=$4
+         WHERE id=$1`,
+        [locked.id, nextGen, `${code}: ${detail}`, now],
+      )
+      await ticketEvent(c, locked.id, 'ManagedTicketPaused', { code, detail })
+      await ticketEvent(c, locked.id, 'ManagedDecisionExpired', {
+        requestId: req.id,
+        revision: req.revision,
+        reason: code,
+      })
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: candidate.anomaly,
+        requestId: req.id,
+        controlGeneration: nextGen,
+      })
+      return code
+    })
+    if (released !== null) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action:
+          released === 'DECISION_EXPIRED'
+            ? 'expire_stale_decision_request'
+            : 'recover_expired_supervisor_decision',
+        status: 'PAUSED',
+        detail: `已释放过期决策等待（${released}）并转为 PAUSED 等待重排`,
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'orphaned_waiting_human' && deps.decide === undefined) {
+    const pausedOrphan = await asRole('keel_control', async (c) => {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+      if (!wfLock.ok) return false
+      const locked = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [candidate.task.id],
+        )
+      ).rows[0]
+      if (locked === undefined || locked.status !== 'WAITING_HUMAN') return false
+      if (locked.pending_decision_id !== null && locked.pending_decision_revision !== null) {
+        const req = await getDecisionRequest(
+          locked.pending_decision_id,
+          locked.pending_decision_revision,
+          c,
+        )
+        if (req !== null && ['OPEN', 'PROCESSING', 'WAITING_HUMAN'].includes(req.status)) {
+          return false
+        }
+      }
+      assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+      const nextGen = Number(locked.control_generation) + 1
+      const detail = 'WAITING_HUMAN 缺少活跃决策请求，已转为 PAUSED 等待恢复'
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+             control_generation=$2, lease_token=NULL, lease_until=NULL,
+             last_error=$3, updated_at=$4
+         WHERE id=$1`,
+        [locked.id, nextGen, `ORPHANED_WAITING_HUMAN: ${detail}`, now],
+      )
+      await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+        code: 'ORPHANED_WAITING_HUMAN',
+        detail,
+      })
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: 'orphaned_waiting_human',
+        action: 'pause_orphaned_waiting_human',
+        controlGeneration: nextGen,
+      })
+      return true
+    })
+    if (pausedOrphan) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: 'pause_orphaned_waiting_human',
+        status: 'PAUSED',
+        detail: '孤立 WAITING_HUMAN 任务已确定性释放并转为 PAUSED',
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'pr_checks_failed') {
+    const pullRequestStates =
+      deps.pullRequestStates ?? deps.actionDeps?.pullRequestStates ?? deps.actionDeps?.pullRequests
+    const recovered = await recoverFailedPrChecks({
+      taskId: candidate.task.id,
+      ...(pullRequestStates === undefined
+        ? {}
+        : { pullRequestStates: pullRequestStates as PullRequestStateGateway }),
+      ...(deps.syncBranch === undefined ? {} : { syncBranch: deps.syncBranch }),
+      now: () => now,
+    })
+    if (recovered.ok && recovered.value !== null) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action:
+          recovered.value.status === 'CHECKING'
+            ? 'auto_reobserve_checks'
+            : recovered.value.status === 'READY'
+              ? 'auto_ci_rework'
+              : 'ci_escalated',
+        status: recovered.value.status,
+        detail: `PR 检查失败走确定性恢复流程进入 ${recovered.value.status}`,
+      }
+    }
+  }
+
+  if (
+    candidate.task.status === 'PAUSED' &&
+    candidate.assessment?.kind === 'recoverable' &&
+    (candidate.task.last_error?.startsWith('RUN_TIMEOUT') === true ||
+      candidate.task.last_error?.startsWith('HARNESS_UNAVAILABLE') === true ||
+      candidate.task.last_error?.startsWith('SCHEMA_VIOLATION') === true ||
+      candidate.task.last_error?.startsWith('PROTOCOL_ERROR') === true ||
+      candidate.task.last_error?.startsWith('WORKTREE_DRIFT') === true ||
+      candidate.task.last_error?.includes('owner lease expired') === true)
+  ) {
+    const supervision = readSupervisionState(candidate.task.handoff)
+    const tried = supervision.deterministic_fingerprints ?? []
+    if (!tried.includes(faultFingerprint)) {
+      const recovered = await asRole('keel_control', async (c) => {
+        const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+        if (!wfLock.ok) return false
+        const locked = (
+          await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+            [candidate.task.id],
+          )
+        ).rows[0]
+        if (locked === undefined || locked.status !== 'PAUSED') return false
+        assertManagedTicketStatusTransition(locked.status, 'READY', 'ResumeTicket')
+        const nextGen = Number(locked.control_generation) + 1
+        const nextDeterministic = [...tried, faultFingerprint].slice(-12)
+        const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+          clearInfraBackoff: true,
+          deterministicFingerprints: nextDeterministic,
+        })
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=NULL,
+               handoff=$4::jsonb,
+               updated_at=$3
+           WHERE id=$1`,
+          [locked.id, nextGen, now, nextHandoff],
+        )
+        await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+          faultFingerprint,
+          reason:
+            candidate.assessment?.kind === 'recoverable'
+              ? candidate.assessment.reason
+              : 'recoverable',
+          controlGeneration: nextGen,
+        })
+        await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+        return true
+      })
+      if (recovered) {
+        return {
+          kind: 'deterministic_recovery',
+          taskId: candidate.task.id,
+          action: 'deterministic_worktree_resume',
+          status: 'READY',
+          detail: `可恢复现场直接确定性恢复为 READY（${candidate.assessment.reason}）`,
+        }
+      }
+    }
+  }
+
+  if (candidate.task.status === 'PAUSED') {
+    const nonExit = readNonBusinessExitState(candidate.task.handoff)
+    if (nonExit !== null) {
+      const nowMs = Date.parse(now)
+      const retryMs = nonExit.next_retry_at === null ? null : Date.parse(nonExit.next_retry_at)
+      const retryDue = retryMs === null || (Number.isFinite(nowMs) && retryMs <= nowMs)
+
+      if (
+        nonExit.attribution === 'no_feasible_path' ||
+        (nonExit.next_retry_at !== null &&
+          retryDue &&
+          nonExit.cooldown_attempts >= MAX_NON_BUSINESS_COOLDOWN_RETRIES)
+      ) {
+        const failed = await asRole('keel_control', async (c) => {
+          const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+          if (!wfLock.ok) return false
+          const locked = (
+            await c.query<ManagedTicketTask>(
+              'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+              [candidate.task.id],
+            )
+          ).rows[0]
+          if (locked === undefined || locked.status !== 'PAUSED') return false
+          const lockedExit = readNonBusinessExitState(locked.handoff)
+          if (lockedExit === null || lockedExit.code !== nonExit.code) return false
+          assertManagedTicketStatusTransition(locked.status, 'FAILED', 'SupervisorFailTicket')
+          const nextGen = Number(locked.control_generation) + 1
+          const finalExit: NonBusinessExitMetadata = {
+            ...lockedExit,
+            next_retry_at: null,
+            exited_at: now,
+          }
+          await terminateTaskNonBusinessInTx(c, locked, {
+            exitMeta: finalExit,
+            lastError: lockedExit.reason,
+            isolateReason: lockedExit.reason,
+            now,
+            nextGeneration: nextGen,
+            clearActiveRescue: true,
+            clearFailover: true,
+          })
+          return true
+        })
+        if (failed) {
+          return {
+            kind: 'deterministic_recovery',
+            taskId: candidate.task.id,
+            action: 'non_business_exit_failed',
+            status: 'FAILED',
+            detail: `非业务故障（${nonExit.code}）冷却或预算耗尽，安全终结为 FAILED 并计入自治分母`,
+          }
+        }
+      }
+
+      if (
+        nonExit.attribution === 'transient_resource_unavailable' &&
+        nonExit.next_retry_at !== null &&
+        retryDue
+      ) {
+        if (nonExit.code === 'CHECK_REOBSERVE_EXHAUSTED') {
+          const outcome = await asRole('keel_control', async (c) => {
+            const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+            if (!wfLock.ok) return null
+            const locked = (
+              await c.query<ManagedTicketTask>(
+                'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+                [candidate.task.id],
+              )
+            ).rows[0]
+            if (locked === undefined || locked.status !== 'PAUSED') return null
+            const lockedExit = readNonBusinessExitState(locked.handoff)
+            if (lockedExit === null || lockedExit.code !== 'CHECK_REOBSERVE_EXHAUSTED') return null
+            const ctIdRow = (
+              await c.query<{ id: string }>(
+                `SELECT id FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC LIMIT 1`,
+                [locked.id],
+              )
+            ).rows[0]
+            const target =
+              ctIdRow === undefined ? null : await lockCheckTargetForRecovery(c, ctIdRow.id)
+            const authValid =
+              target !== null &&
+              (await checkAuthorizationAvailable(c, target, locked.control_generation, now))
+            if (!authValid || target === null) {
+              const reasonPrefix =
+                'AUTHORIZATION_UNAVAILABLE: 冷却到期后原 PR 绑定或委托授权已失效，无法自动重观测'
+              const opened = await openDecisionRequestForTicket(
+                {
+                  task_id: locked.id,
+                  repo_id: locked.repo_id,
+                  stage: locked.current_stage,
+                  attempt: Math.max(1, locked.attempts),
+                  decision_key: `check-reobserve-cooldown-auth.${locked.id}.${locked.control_generation}`,
+                  kind: 'recovery',
+                  question: `${reasonPrefix}：${lockedExit.reason}`.slice(0, 15000),
+                  options: ['人工确认授权或重建 PR 后继续', '停止并保留现场'],
+                  action_category: 'ticket.check.reobserve-exhausted',
+                  impact: {
+                    environment: 'local',
+                    reversibility: 'reversible',
+                    affected_resources: [
+                      target === null ? `task:${locked.id}` : `check-target:${target.id}`,
+                    ],
+                  },
+                  workflow_digest: locked.package_digest,
+                  initial_status: 'WAITING_HUMAN',
+                },
+                now,
+                c,
+              )
+              if (!opened.ok) return null
+              await escalateTaskForHumanInTx(c, locked, {
+                request: opened.value,
+                reason: 'authorization_unavailable',
+                operatorSummary: reasonPrefix,
+                now,
+                eventType: 'ManagedSupervisorProposalRejected',
+                eventPayload: { code: 'AUTHORIZATION_UNAVAILABLE' },
+                sqlEpochTag: candidate.task.reeval_epoch_tag,
+                attribution: 'missing_or_denied_authority',
+              })
+              return { action: 'escalate_invalid_auth' as const, status: 'WAITING_HUMAN' as const }
+            }
+
+            if (target.status === 'FAILED' && target.reobserve_deadline_at === null) {
+              await c.query(
+                `UPDATE managed_check_target
+                 SET status='CHECKING',
+                     failure_kind=NULL,
+                     last_error=NULL,
+                     next_attempt_at=$2,
+                     reobserve_deadline_at=$2::timestamptz + GREATEST(deadline_at - created_at, interval '60 seconds'),
+                     updated_at=$2
+                 WHERE id=$1`,
+                [target.id, now],
+              )
+            } else if (target.status === 'PENDING' || target.status === 'CHECKING') {
+              await c.query(
+                `UPDATE managed_check_target
+                 SET next_attempt_at=$2,
+                     updated_at=$2
+                 WHERE id=$1`,
+                [target.id, now],
+              )
+            } else if (target.status === 'FAILED') {
+              assertManagedTicketStatusTransition(locked.status, 'FAILED', 'SupervisorFailTicket')
+              const nextGen = Number(locked.control_generation) + 1
+              const finalExit: NonBusinessExitMetadata = {
+                ...lockedExit,
+                next_retry_at: null,
+                exited_at: now,
+                reason: `${lockedExit.reason}（check target 一次性重观测配额已耗尽）`.slice(
+                  0,
+                  2000,
+                ),
+              }
+              await terminateTaskNonBusinessInTx(c, locked, {
+                exitMeta: finalExit,
+                lastError: finalExit.reason,
+                isolateReason: finalExit.reason,
+                now,
+                nextGeneration: nextGen,
+                clearActiveRescue: true,
+                clearFailover: true,
+                trigger: 'reobserve_budget_consumed',
+              })
+              return { action: 'non_business_exit_failed' as const, status: 'FAILED' as const }
+            }
+            assertManagedTicketStatusTransition(locked.status, 'PR_OPENED', 'ReconcilePrOpened')
+            const updatedExit: NonBusinessExitMetadata = {
+              ...lockedExit,
+              next_retry_at: null,
+            }
+            const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+              clearInfraBackoff: true,
+              nonBusinessExit: updatedExit,
+            })
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET status='PR_OPENED',
+                   lease_token=NULL,
+                   lease_until=NULL,
+                   last_error=NULL,
+                   handoff=$2::jsonb,
+                   updated_at=$3
+               WHERE id=$1`,
+              [locked.id, nextHandoff, now],
+            )
+            await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+            await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+              anomaly: 'non_business_cooldown_reobserve',
+              targetId: target.id,
+              cooldownAttempts: lockedExit.cooldown_attempts,
+              status: 'PR_OPENED',
+            })
+            return {
+              action: 'non_business_cooldown_reobserve' as const,
+              status: 'PR_OPENED' as const,
+            }
+          })
+          if (outcome !== null) {
+            return {
+              kind: 'deterministic_recovery',
+              taskId: candidate.task.id,
+              action: outcome.action,
+              status: outcome.status,
+              detail:
+                outcome.status === 'PR_OPENED'
+                  ? 'checks 冷却到期且授权有效，已重新入队 PR_OPENED 观测 required checks'
+                  : outcome.status === 'FAILED'
+                    ? 'checks 重观测一次性配额已耗尽，按非业务退出安全终结为 FAILED'
+                    : 'checks 冷却到期但授权已失效，按红线升级 WAITING_HUMAN',
+            }
+          }
+        }
+
+        if (nonExit.code === 'HEAD_DRIFT_LIMIT') {
+          const outcome = await asRole('keel_control', async (c) => {
+            const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+            if (!wfLock.ok) return null
+            const locked = (
+              await c.query<ManagedTicketTask>(
+                'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+                [candidate.task.id],
+              )
+            ).rows[0]
+            if (locked === undefined || locked.status !== 'PAUSED') return null
+            const lockedExit = readNonBusinessExitState(locked.handoff)
+            if (lockedExit === null || lockedExit.code !== 'HEAD_DRIFT_LIMIT') return null
+            const nextAttempts = lockedExit.cooldown_attempts + 1
+            const nextGen = Number(locked.control_generation) + 1
+            if (nextAttempts >= MAX_NON_BUSINESS_COOLDOWN_RETRIES) {
+              assertManagedTicketStatusTransition(locked.status, 'FAILED', 'SupervisorFailTicket')
+              const finalExit: NonBusinessExitMetadata = {
+                ...lockedExit,
+                attribution: 'no_feasible_path',
+                next_retry_at: null,
+                cooldown_attempts: nextAttempts,
+                exited_at: now,
+              }
+              await terminateTaskNonBusinessInTx(c, locked, {
+                exitMeta: finalExit,
+                lastError: lockedExit.reason,
+                isolateReason: lockedExit.reason,
+                now,
+                nextGeneration: nextGen,
+              })
+              return 'FAILED' as const
+            }
+            const nextRetryAt = new Date(
+              (Date.parse(now) || Date.now()) + DEFAULT_NON_BUSINESS_COOLDOWN_MS,
+            ).toISOString()
+            const nextExit: NonBusinessExitMetadata = {
+              ...lockedExit,
+              next_retry_at: nextRetryAt,
+              cooldown_attempts: nextAttempts,
+            }
+            const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+              nonBusinessExit: nextExit,
+            })
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET control_generation=$2, handoff=$3::jsonb, updated_at=$4
+               WHERE id=$1`,
+              [locked.id, nextGen, nextHandoff, now],
+            )
+            return 'COOLDOWN' as const
+          })
+          if (outcome === 'FAILED') {
+            return {
+              kind: 'deterministic_recovery',
+              taskId: candidate.task.id,
+              action: 'non_business_exit_failed',
+              status: 'FAILED',
+              detail: 'head drift 冷却次数已耗尽且分支仍未收敛，安全终结为 FAILED',
+            }
+          }
+          if (outcome === 'COOLDOWN') {
+            return {
+              kind: 'cooldown',
+              taskId: candidate.task.id,
+              action: 'non_business_cooldown_extend',
+              status: 'PAUSED',
+              detail: 'head drift 进入下一轮受控冷却窗口等待分支稳定',
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return null
+}
