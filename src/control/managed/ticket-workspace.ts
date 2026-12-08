@@ -8,6 +8,7 @@ import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import type { ManagedBranchCommitRecord } from '../../shared/commit-policy.js'
 import { assertPrivateGitDirectory } from '../../shared/private-git.js'
+import { findWorkspaceHoldingPids, probeProcessIdentity } from '../../shared/process-reclamation.js'
 import { withTrustedGitDirectory } from '../../shared/trusted-git.js'
 
 const run = promisify(execFile)
@@ -249,21 +250,26 @@ export interface ActiveWriterProcessInfo {
   readonly pid?: number | null
   readonly pgid?: number | null
   readonly host?: string | null
+  readonly workspace_path?: string | null
   readonly started_at?: string | null
   readonly exited_confirmed?: boolean | null
+  readonly quarantine_required?: boolean | null
 }
 
 export type WriterExitConfirmation = 'confirmed_exited' | 'still_running' | 'uncertain_writer'
 
 /**
- * 校验记录的宿主写入进程（PID/PGID）是否已在本机确认退出，避免 DB 租约过期或超时后
- * 旧执行进程仍在写 Git 工作区时误冻结或复用产物。
+ * 校验记录的宿主写入进程（PID/PGID/工作区持有者/启动时间戳身份）是否已在本机确认退出，
+ * 避免 DB 租约过期或 `setsid()` 逃逸后代仍在写 Git 工作区时误冻结或复用产物。
  */
 export async function confirmWriterProcessExited(
   writer: ActiveWriterProcessInfo | null | undefined,
 ): Promise<WriterExitConfirmation> {
   if (writer === null || writer === undefined) {
     return 'confirmed_exited'
+  }
+  if (writer.quarantine_required === true) {
+    return 'uncertain_writer'
   }
   if (writer.exited_confirmed === true) {
     return 'confirmed_exited'
@@ -292,11 +298,38 @@ export async function confirmWriterProcessExited(
       return code === 'ESRCH' ? 'dead' : 'alive'
     }
   }
+  const parsedWriterStartMs =
+    typeof writer.started_at === 'string' && writer.started_at.trim() !== ''
+      ? Date.parse(writer.started_at)
+      : Number.NaN
   if (pgid !== null && probeAlive(-pgid) === 'alive') {
-    return 'still_running'
+    if (Number.isFinite(parsedWriterStartMs) && pid !== null) {
+      const id = await probeProcessIdentity(pid)
+      const isReusedPid =
+        id.alive && id.startedAtMs !== undefined && id.startedAtMs - parsedWriterStartMs > 5_000
+      if (!isReusedPid) return 'still_running'
+    } else {
+      return 'still_running'
+    }
   }
   if (pid !== null && probeAlive(pid) === 'alive') {
-    return 'still_running'
+    if (Number.isFinite(parsedWriterStartMs)) {
+      const id = await probeProcessIdentity(pid)
+      const isReusedPid =
+        id.alive && id.startedAtMs !== undefined && id.startedAtMs - parsedWriterStartMs > 5_000
+      if (!isReusedPid) return 'still_running'
+    } else {
+      return 'still_running'
+    }
+  }
+  if (typeof writer.workspace_path === 'string' && writer.workspace_path.trim() !== '') {
+    const holders = await findWorkspaceHoldingPids(writer.workspace_path)
+    if (holders.pids.length > 0) {
+      return 'still_running'
+    }
+    if (!holders.supported) {
+      return 'uncertain_writer'
+    }
   }
   return 'confirmed_exited'
 }

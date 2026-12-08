@@ -8,6 +8,7 @@
 
 import type { PoolClient } from 'pg'
 import { asRole } from '../../fact/db.js'
+import { redactSecretsInText } from '../../shared/redact.js'
 import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 
 export const SERVICE_COMPONENT_NAMES = [
@@ -135,7 +136,7 @@ function clipped(value: string, limit: number): string {
 }
 
 function redacted(value: string): string {
-  return value.replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgres://***')
+  return redactSecretsInText(value)
 }
 
 function normalizedDetail(value: string | null | undefined): string | null {

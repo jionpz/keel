@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import type { KeelError } from '../../contracts/errors.js'
 import { createStopToken, interruptibleSleep, type StopToken } from '../../ingress/poller.js'
+import { redactSecretsInText } from '../../shared/redact.js'
 import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 import {
   recordServiceHealth,
@@ -105,7 +106,7 @@ function errorDetail(error: unknown): string {
       : error instanceof Error
         ? error.message
         : String(error)
-  return clipped(raw.replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgres://***'))
+  return clipped(redactSecretsInText(raw))
 }
 
 export function serviceReasonCode(error: unknown): string {

@@ -111,6 +111,7 @@ describe('JT-07 doctor', () => {
     expect(report.managed_write).toMatchObject({
       supported: true,
       backend: 'host',
+      isolation_level: 'trusted_host_same_uid',
     })
     expect(report.blockers).toEqual([])
     expect(report.github.credential).toBe('available')
@@ -371,5 +372,20 @@ describe('JT-07 doctor', () => {
     expect(oldGit.ok).toBe(false)
     expect(oldGit.git_capability?.ready).toBe(false)
     expect(oldGit.blockers.join('\n')).toContain('2.34.1')
+  })
+
+  it('unparseable remote 携带凭据时在 blockers 中彻底脱敏', async () => {
+    const report = await collectDoctorReport(
+      'omp',
+      deps({
+        platform: 'linux',
+        githubRepos: async () => [
+          { remote_url: 'https://bot:synthetic_pw_999@not valid host/repo.git' },
+        ],
+      }),
+    )
+    expect(report.ok).toBe(false)
+    expect(report.blockers.join('\n')).toContain('https://***@not valid host/repo.git')
+    expect(report.blockers.join('\n')).not.toContain('synthetic_pw_999')
   })
 })
