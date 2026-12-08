@@ -1,6 +1,10 @@
 /** JT-06 统一服务入口与无副作用健康检查。 */
 
 import type { GitPushGateway } from '../contracts/git-push.js'
+import {
+  collectAutonomyReadiness,
+  probeHostGitCapability,
+} from '../control/managed/readiness-preflight.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import {
   createChecksComponent,
@@ -344,6 +348,43 @@ export async function serveMain(
     if (withIngress) locks.push(await acquireLockOrThrow('poller', acquire))
 
     await assertServiceSchema()
+    const gitCap = await probeHostGitCapability().catch(() => null)
+    if (gitCap !== null && !gitCap.ready) {
+      console.warn(
+        JSON.stringify({
+          event: 'git_capability_warning',
+          version: gitCap.versionText,
+          detail: gitCap.detail,
+          impact: '仅限制需要纯机械合并证明的自动操作，其他就绪任务继续运行',
+        }),
+      )
+    }
+    const readiness = await collectAutonomyReadiness({
+      env: process.env,
+      now,
+      selectedHarness: harnessRouting.defaultHarness,
+      reviewHarness: harnessRouting.stages.review ?? harnessRouting.defaultHarness,
+      ...(gitCap === null ? {} : { gitCapability: gitCap }),
+    }).catch(() => null)
+    if (readiness !== null) {
+      for (const repo of readiness.repos) {
+        if (repo.status === 'ready') continue
+        console.warn(
+          JSON.stringify({
+            event: 'repo_autonomy_readiness_gap',
+            repo_id: repo.repo_id,
+            remote_url: repo.remote_url,
+            status: repo.status,
+            findings: repo.findings.map((f) => ({
+              code: f.code,
+              severity: f.severity,
+              fact: f.fact,
+              remediation: f.remediation,
+            })),
+          }),
+        )
+      }
+    }
     const elevatedRepos = await loadEnabledElevatedReviewRepos()
     if (elevatedRepos.length > 0) {
       const reviewHarness = harnessRouting.stages.review ?? harnessRouting.defaultHarness

@@ -22,6 +22,7 @@ import { open, realpath } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import { publishHighAutonomyPolicy } from '../control/managed/autonomy-policy.js'
+import { collectAutonomyReadiness } from '../control/managed/readiness-preflight.js'
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
 import { parseTrustedSpecAuthorsFlag } from '../control/trusted-comments.js'
 import { loadModelRoutingSettings, resolveElevatedReviewRoute } from '../execution/model-routing.js'
@@ -889,6 +890,19 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
             `register-repo: 警告：elevated_review_profile=${outcome.elevatedProfile} 在当前 KEEL_MODEL_PROFILES_FILE（harness=${reviewHarness}）下不可用：${resolved.error.detail}；运行时命中加审路径将降级为 WAITING_HUMAN`,
           )
         }
+      }
+    }
+    const readiness = await collectAutonomyReadiness({ repoId: outcome.id }).catch(() => null)
+    const repoReadiness = readiness?.repos[0]
+    if (repoReadiness !== undefined) {
+      console.log(
+        `readiness: ${repoReadiness.status} (git=${readiness?.git_capability.preferredMethod ?? 'unknown'})`,
+      )
+      for (const finding of repoReadiness.findings) {
+        if (finding.severity === 'ready') continue
+        console.log(
+          `  [${finding.severity}] ${finding.code}: ${finding.fact} -> ${finding.remediation}`,
+        )
       }
     }
   } catch (e) {

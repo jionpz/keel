@@ -1653,4 +1653,68 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       expect(onActionSuccess).toHaveBeenCalledTimes(1)
     })
   })
+
+  it('HarnessStatusPanel 展示 Git 2.34.1 能力、多主机 GitHub 状态与每仓自治就绪预检明细', () => {
+    const base = makeDoctorReport(true)
+    const report: DoctorReportResponse = {
+      ...base,
+      github: {
+        host: 'octocorp.ghe.com',
+        credential: 'available',
+        hosts: [{ host: 'octocorp.ghe.com', credential: 'available' }],
+      },
+      git_capability: {
+        ready: true,
+        version: { raw: '2.34.1' },
+        versionText: 'git version 2.34.1',
+        preferredMethod: 'isolated_ort_worktree',
+        detail: 'Git 机械合并证明就绪（method=isolated_ort_worktree）',
+        probedAt: NOW_ISO,
+      },
+      autonomy_readiness: {
+        format: 'keel-readiness/v1',
+        overall_status: 'degraded',
+        repos: [
+          {
+            repo_id: 'repo-ghe-1',
+            remote_url: 'https://octocorp.ghe.com/acme/widget.git',
+            host: 'octocorp.ghe.com',
+            ingress_engine: 'managed',
+            autonomy_preset: 'conservative',
+            status: 'degraded',
+            findings: [
+              {
+                repo_id: 'repo-ghe-1',
+                remote_url: 'https://octocorp.ghe.com/acme/widget.git',
+                host: 'octocorp.ghe.com',
+                code: 'autonomy_conservative_mode',
+                severity: 'degraded',
+                fact: '仓库当前仍处于 conservative 保守预设',
+                impact: '高风险动作转人工闸门',
+                remediation: '由所有者确认开启 high_autonomy',
+                requires_owner_confirmation: true,
+                probed_at: NOW_ISO,
+              },
+            ],
+            probed_at: NOW_ISO,
+          },
+        ],
+        human_attention: {
+          total_decisions: 3,
+          total_human_action_ms: 45_000,
+          total_human_wait_ms: 120_000,
+        },
+      },
+    }
+    render(<HarnessStatusPanel doctor={report} />)
+    expect(screen.getByTestId('git-capability-tag').textContent).toContain('Git 2.34.1 就绪')
+    expect(screen.getByTestId('git-capability-tag').textContent).toContain('isolated_ort_worktree')
+    expect(screen.getByText('octocorp.ghe.com: 凭据就绪')).toBeTruthy()
+    const repoRow = screen.getByTestId('repo-readiness-repo-ghe-1')
+    expect(repoRow.textContent).toContain('https://octocorp.ghe.com/acme/widget.git')
+    expect(repoRow.textContent).toContain('可降级')
+    expect(repoRow.textContent).toContain('仓库当前仍处于 conservative 保守预设')
+    expect(screen.getByTestId('repo-readiness-list').textContent).toContain('处置 45s')
+    expect(screen.getByTestId('repo-readiness-list').textContent).toContain('等待 120s')
+  })
 })
