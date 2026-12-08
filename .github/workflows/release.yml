@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  checks: read
 
 concurrency:
   group: release-${{ github.ref_name }}
@@ -38,12 +39,16 @@ jobs:
         run: |
           actual_head=$(git rev-parse HEAD)
           pkg_version=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")
+          if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+            git fetch --no-tags origin main:refs/remotes/origin/main
+          fi
           if git merge-base --is-ancestor "${{ github.sha }}" origin/main; then
             on_main=true
           else
             on_main=false
           fi
-          gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/check-runs" --paginate > checks.json
+          gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/check-runs" --paginate --jq '.check_runs[]' \
+            | node -e "const fs=require('node:fs'); const lines=fs.readFileSync(0,'utf8').trim().split('\n').filter(Boolean); console.log(JSON.stringify(lines.map((l)=>JSON.parse(l))));" > checks.json
           pnpm exec tsx scripts/release-manifest.ts verify-ci-gate \
             --sha "${{ github.sha }}" \
             --head-sha "$actual_head" \
@@ -103,7 +108,9 @@ jobs:
 
       - name: Run Git 2.34.1 release regression suite
         shell: bash
-        run: sh scripts/run-git-234-regression.sh
+        run: |
+          git config --global --add safe.directory "$PWD"
+          sh scripts/run-git-234-regression.sh
 
   release:
     needs: [preflight, git-234-regression]
@@ -131,6 +138,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
@@ -223,7 +231,7 @@ jobs:
               echo "- 清单校验资产: \`keel-${TAG}.manifest.json\`"
             } > "$notes_file"
             gh release create "$TAG" "$archive" "$checksum" "$manifest" "$manifest_checksum" \
-              --title "Keel ${TAG}" --notes-file "$notes_file"
+              --title "Keel ${TAG}" --notes "$(cat "$notes_file")" --generate-notes
           elif [ "$action" = "idempotent_noop" ]; then
             for asset in "$archive" "$checksum" "$manifest" "$manifest_checksum"; do
               base=$(basename "$asset")
