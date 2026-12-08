@@ -10,13 +10,7 @@ import { ClaudeCodeAdapter } from '../execution/adapters/claude-code.js'
 import { CodexAdapter } from '../execution/adapters/codex.js'
 import { OmpAdapter } from '../execution/adapters/omp.js'
 import { PiAdapter } from '../execution/adapters/pi.js'
-import {
-  loadModelRoutingSettings,
-  MODEL_HARNESSES,
-  type ModelHarness,
-  type ModelRoutingSettings,
-} from '../execution/model-routing.js'
-import { hostTokenEnvKey, resolveGitHubToken, type TokenResolver } from '../fact/github-auth.js'
+import { MODEL_HARNESSES, type ModelHarness } from '../execution/model-routing.js'
 
 export const HARNESS_IDS = MODEL_HARNESSES
 export type HarnessId = ModelHarness
@@ -118,68 +112,4 @@ function parseModelToken(
     return err(makeError('CONFIG_INVALID', `${source} 为空。空白值不等于未指定，拒绝。`))
   }
   return ok(trimmed)
-}
-
-/** 各入口共用的凭据提示 —— 三类来源一次说清，不打印 token 本身。 */
-export const GITHUB_AUTH_HINT =
-  '需要 GitHub 凭据（KEEL_GITHUB_TOKEN / GITHUB_TOKEN / gh auth login）'
-
-/**
- * 启动期 token 解析 —— 需要 GitHub 访问的入口在进入驱动前调用。
- *
- * 解析器缺省走 `resolveGitHubToken`（env → `gh auth token --hostname <host>`）。
- * 解析失败 / 空白 / resolver 抛错统一映射 `AUTH_FAILED`，文案给出可执行修复命令。
- */
-export async function requireGitHubToken(
-  host: string | undefined,
-  tokenResolver?: TokenResolver,
-): Promise<Result<string>> {
-  const resolve = tokenResolver ?? resolveGitHubToken
-  const targetHost = host ?? 'github.com'
-  let token: string | undefined
-  try {
-    token = await resolve(targetHost)
-  } catch {
-    token = undefined
-  }
-  const trimmed = token?.trim() ?? ''
-  if (trimmed === '') {
-    const hostKey = hostTokenEnvKey(targetHost)
-    const hint =
-      targetHost === 'github.com'
-        ? `修复方式:\`export KEEL_GITHUB_TOKEN="$(gh auth token --hostname ${targetHost})"\` ` +
-          `或 \`gh auth login --hostname ${targetHost}\``
-        : `修复方式:\`export ${hostKey}="$(gh auth token --hostname ${targetHost})"\`、` +
-          `配置 \`KEEL_GITHUB_TOKENS\` / \`GH_ENTERPRISE_TOKEN\` 或 \`gh auth login --hostname ${targetHost}\``
-    return err(makeError('AUTH_FAILED', `${GITHUB_AUTH_HINT}（host: ${targetHost}）。${hint}`))
-  }
-  return ok(trimmed)
-}
-
-/** 解析 `--wall-clock <秒>`，只接受正整数，非法值拒绝不回退。 */
-export function parseWallClock(raw: unknown): Result<number | undefined> {
-  if (raw === undefined) return ok(undefined)
-  if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) return ok(raw)
-  return err(
-    makeError(
-      'CONFIG_INVALID',
-      `--wall-clock 只接受正整数秒（例如 600），收到:${stringifyArg(raw)}。`,
-    ),
-  )
-}
-
-function stringifyArg(raw: unknown): string {
-  if (raw === true) return '（缺少秒数）'
-  return `「${String(raw)}」`
-}
-
-/** 启动期校验模型路由环境变量。 */
-export function readModelRoutingEnv(command: string): ModelRoutingSettings | undefined {
-  const routing = loadModelRoutingSettings(process.env)
-  if (!routing.ok) {
-    console.error(`${command}: ${routing.error.detail}`)
-    process.exitCode = 1
-    return undefined
-  }
-  return routing.value
 }

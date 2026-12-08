@@ -81,14 +81,6 @@ export interface NonBusinessExitMetadata {
   readonly exited_at: string
 }
 
-export interface ScopeFollowupMetadata {
-  readonly child_workflow_id: string
-  readonly parent_workflow_id: string
-  readonly requested_paths: readonly string[]
-  readonly repo_default_scope_paths: readonly string[]
-  readonly created_at: string
-}
-
 export interface ParallelTaskScope {
   readonly taskId: string
   readonly ticketId: string
@@ -367,24 +359,6 @@ export function readNonBusinessExitState(handoff: unknown): NonBusinessExitMetad
         ? Math.max(0, Math.trunc(raw.cooldown_attempts))
         : 0,
     exited_at: typeof raw.exited_at === 'string' ? raw.exited_at : '',
-  }
-}
-
-export function readScopeFollowupState(handoff: unknown): ScopeFollowupMetadata | null {
-  const root = asObject(handoff)
-  const sup = asObject(root?.supervision)
-  const raw = asObject(sup?.scope_followup)
-  if (raw === null || typeof raw.child_workflow_id !== 'string') return null
-  return {
-    child_workflow_id: raw.child_workflow_id,
-    parent_workflow_id: typeof raw.parent_workflow_id === 'string' ? raw.parent_workflow_id : '',
-    requested_paths: Array.isArray(raw.requested_paths)
-      ? raw.requested_paths.filter((p): p is string => typeof p === 'string')
-      : [],
-    repo_default_scope_paths: Array.isArray(raw.repo_default_scope_paths)
-      ? raw.repo_default_scope_paths.filter((p): p is string => typeof p === 'string')
-      : [],
-    created_at: typeof raw.created_at === 'string' ? raw.created_at : '',
   }
 }
 

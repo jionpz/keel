@@ -13,7 +13,6 @@ import { asRole } from '../../fact/db.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import {
   evaluateMergeGovernance,
-  evaluateRedline,
   type MergeGovernanceEvaluation,
 } from '../../shared/redline-policy.js'
 import { enqueueMergeActionIntent, getRepoBinding, type RepoActionBinding } from './action-store.js'
@@ -257,23 +256,6 @@ export async function effectiveRedlineBaseline(
     return syncBase
   }
   return task.baseline_commit
-}
-
-export async function evaluateTaskRedlineForHead(
-  task: Pick<ManagedTicketTask, 'worktree_path' | 'baseline_commit' | 'handoff'>,
-  repo: Pick<RepoActionBinding, 'protected_paths' | 'max_auto_merge_files'>,
-  headSha: string,
-) {
-  const baseCommit = await effectiveRedlineBaseline(task.worktree_path, task, headSha)
-  const files = await changedFiles(task.worktree_path, baseCommit, headSha)
-  if (!files.ok) return files
-  return ok(
-    evaluateRedline({
-      changedFiles: files.value,
-      protectedPaths: repo.protected_paths,
-      maxAutoMergeFiles: repo.max_auto_merge_files,
-    }),
-  )
 }
 
 export function mergeChangedPathsWithPullRequest(

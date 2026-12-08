@@ -13,7 +13,6 @@ import type {
   ManagedTicketTask,
   ManagedWorkflow,
   ManagedWorkflowEvidence,
-  ManagedWorkflowGraph,
   ManagedWorkflowNode,
   ManagedWorkflowNodeStatus,
   ManagedWorkflowStatus,
@@ -170,13 +169,6 @@ export async function getManagedWorkflowInTx(
   return result.rows[0] ?? null
 }
 
-export async function listManagedWorkflows(): Promise<readonly ManagedWorkflow[]> {
-  const result = await asRole('keel_control', (c) =>
-    c.query<ManagedWorkflow>('SELECT * FROM managed_workflow ORDER BY updated_at DESC'),
-  )
-  return result.rows
-}
-
 export async function listWorkflowNodes(
   workflowId: string,
   graphVersion?: number,
@@ -196,26 +188,6 @@ export async function listWorkflowNodesInTx(
     [workflowId, graphVersion ?? null],
   )
   return result.rows
-}
-
-export async function getWorkflowGraph(
-  workflowId: string,
-  version?: number,
-): Promise<ManagedWorkflowGraph | null> {
-  const result = await asRole('keel_control', async (c) => {
-    const workflow = await getManagedWorkflowInTx(c, workflowId)
-    if (workflow === null) return null
-    const target = version ?? workflow.current_graph_version
-    return (
-      (
-        await c.query<ManagedWorkflowGraph>(
-          'SELECT * FROM managed_workflow_graph WHERE workflow_id=$1 AND version=$2',
-          [workflowId, target],
-        )
-      ).rows[0] ?? null
-    )
-  })
-  return result
 }
 
 export async function listWorkflowEvidence(
@@ -869,18 +841,6 @@ export async function claimIssue(
     }
     throw error
   }
-}
-
-export async function releaseIssueClaims(
-  c: PoolClient,
-  ownerKind: 'managed_workflow' | 'managed_node',
-  ownerId: string,
-): Promise<void> {
-  await c.query(
-    `UPDATE managed_issue_claim SET status='RELEASED',released_at=now()
-     WHERE owner_kind=$1 AND owner_id=$2 AND status='ACTIVE'`,
-    [ownerKind, ownerId],
-  )
 }
 
 /**

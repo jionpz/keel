@@ -130,10 +130,6 @@ export interface ServiceStatusSnapshot {
 const CHECKPOINT_LIMIT = 64 * 1024
 const DETAIL_LIMIT = 2_000
 
-function iso(value: Date | string): string {
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString()
-}
-
 function clipped(value: string, limit: number): string {
   return value.length <= limit ? value : `${value.slice(0, limit - 20)}…[truncated]`
 }
@@ -435,8 +431,4 @@ export async function tryRecordServiceHealth(
     onError(error)
     return false
   }
-}
-
-export function isoNow(now: () => string): string {
-  return iso(now())
 }

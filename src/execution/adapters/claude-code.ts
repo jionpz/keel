@@ -343,7 +343,7 @@ export function requireClaudeBinary(bin = 'claude'): Result<void> {
 }
 
 /**
- * CLI / run-issue 在副作用之前调用。
+ * 控制面与 CLI 在副作用之前调用的就绪检查。
  * 先认证（AUTH_FAILED）再二进制（HARNESS_UNAVAILABLE）：
  * 探测不可判定时认证放行，由二进制检查给出准确归类。
  */

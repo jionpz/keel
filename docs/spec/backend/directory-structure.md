@@ -43,9 +43,8 @@ scripts/            # 构建与检查脚本，不受平面约束
 ## `src/generated/` 的纪律
 
 `docs/schemas/managed/*.schema.json` 生成 `src/generated/managed.ts`，覆盖调查、决策、
-ticket/route 包、动作授权与项目记忆协议，不加入旧 ArtifactKind 注册表。
-持久运行和审计使用独立 managed 表，旧 driver/poller 不驱动这些表。
-实现与限制见[当前进度](../../plans/jstack-tianwen/implementation.md)。
+ticket/route 包与动作授权协议（受 `pnpm run check:generated` 强制校验）。
+持久运行和审计使用现行 managed 核心表（见 `migrations/*.sql`）。
 
 由 `pnpm run generate` 从 `docs/schemas/*.schema.json` 生成，**提交进 git**。
 
@@ -65,8 +64,8 @@ ticket/route 包、动作授权与项目记忆协议，不加入旧 ArtifactKind
 
 副作用**只能作为返回值中的描述**，由外层执行器实施。
 
-另有 `scripts/check-transition-table.ts`：代码转移表必须与
-`docs/04-state-machine.md` §2 一致。**改了文档不改代码（或反之）会红。**
+另有 `scripts/check-transition-table.ts`：代码转移表 `src/control/managed/state-machine.ts` 必须与
+[managed 状态机文档](../../managed-state-machine.md) 一致。**改了文档不改代码（或反之）会红。**
 
 ---
 

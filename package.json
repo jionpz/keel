@@ -30,13 +30,13 @@
     "check:generated": "sh scripts/check-generated.sh",
     "check:transitions": "tsx scripts/check-transition-table.ts",
     "check:purity": "tsx scripts/check-purity.ts",
+    "check:docs": "tsx scripts/check-docs-hygiene.ts",
     "check:isolated": "tsx scripts/check-isolated.ts",
     "check:package": "sh scripts/check-package.sh",
-    "check": "pnpm run lint && pnpm run typecheck && pnpm run boundaries && pnpm run check:generated && pnpm run check:transitions && pnpm run check:purity && pnpm run test && pnpm run build && node dist/cli/index.js --help"
+    "check": "pnpm run lint && pnpm run typecheck && pnpm run boundaries && pnpm run check:generated && pnpm run check:transitions && pnpm run check:purity && pnpm run check:docs && pnpm run test && pnpm run build && node dist/cli/index.js --help"
   },
   "dependencies": {
     "ajv": "^8.17.1",
-    "ajv-formats": "^3.0.1",
     "node-pg-migrate": "^9.0.0",
     "pg": "^8.23.0"
   },

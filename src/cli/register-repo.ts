@@ -654,9 +654,7 @@ export async function registerRepoMain(argv: readonly string[]): Promise<void> {
       const nextDependencyCheck =
         issueDependencyCheck !== undefined && row.issue_dependency_check !== issueDependencyCheck
       const autoUpgradeManagedEngine =
-        ingressEngine === undefined &&
-        autonomyPreset === 'high_autonomy' &&
-        row.ingress_engine === 'legacy'
+        ingressEngine === undefined && row.ingress_engine === 'legacy'
       const resolvedUpdateEngine =
         ingressEngine ?? (autoUpgradeManagedEngine ? 'managed' : undefined)
       const nextEngine =

@@ -2,7 +2,7 @@
 
 **Status**: Accepted — 2026-12-03，owner 接受 RFC Q1 推荐。
 **Date**: 2026-12-03
-**Related**: ADR-0014；GitHub #207；[架构收敛 RFC](../plans/rfc-architecture-convergence.md)。
+**Related**: ADR-0014；GitHub #207（历史 RFC 归档于 Git 历史）。
 
 ## Context
 

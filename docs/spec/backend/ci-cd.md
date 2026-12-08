@@ -31,7 +31,7 @@ pull_request / merge_group / push(main)
 | `pnpm run check:package` | 构建 `dist`，生成 `RELEASE_MANIFEST.json`，仅按 `dependencies` 安装产物运行依赖、校验迁移 CLI | 已在生产环境通过迁移、兼容真实 Harness 或客户数据 |
 | `main` candidate artifact | 精确 `GITHUB_SHA` 先经过上述全部门禁；产出 `keel-<shortsha>.tar.gz`、`.sha256` 与 `.manifest.json` | 正式稳定发布、自动部署或 99% 生产认证 |
 
-`check:package` 的意义不是再跑一遍单测，而是在**没有 devDependencies** 的隔离目录里证明程序真的能启动。`pg`、`ajv`、`ajv-formats` 和生产迁移 CLI `node-pg-migrate` 属于运行依赖，其余测试/类型/编译工具是开发依赖。每次改依赖都必须保证生产安装通过。
+`check:package` 的意义不是再跑一遍单测，而是在**没有 devDependencies** 的隔离目录里证明程序真的能启动。`pg`、`ajv` 和生产迁移 CLI `node-pg-migrate` 属于运行依赖，其余测试/类型/编译工具是开发依赖。每次改依赖都必须保证生产安装通过。
 
 ### 触发器、资源与权限
 

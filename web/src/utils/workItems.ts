@@ -1,6 +1,5 @@
 import type {
   ConsoleMeta,
-  ProjectActionGroup,
   ProjectGroup,
   RepoRecord,
   WorkflowNodeSummary,
@@ -528,23 +527,11 @@ export function recordKind(item: WorkItem, _meta?: ConsoleMeta | null): WorkItem
   return 'gate'
 }
 
-export function projectGroupOf(item: WorkItem, meta?: ConsoleMeta | null): ProjectActionGroup {
-  if (recordNeedsHuman(item)) return 'needs'
-  const kind = recordKind(item, meta)
-  if (kind === 'done' || kind === 'bad') return 'terminal'
-  if (kind === 'stage') return 'stage'
-  return 'waiting'
-}
-
 export function statusDisplayLabel(item: WorkItem, meta?: ConsoleMeta | null): string {
   return humanStatusLabel(item.status, meta, {
     completionTarget: item.completion_target,
     decisionStatus: item.decision_status ?? null,
   })
-}
-
-export function managedFallbackLabel(status: string): string {
-  return humanStatusLabel(status)
 }
 
 export function groupByRepo(

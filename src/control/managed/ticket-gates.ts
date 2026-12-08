@@ -1,5 +1,4 @@
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { PoolClient } from 'pg'
@@ -66,11 +65,7 @@ import {
 } from './ticket-store.js'
 import { runTicketTianwen } from './ticket-tianwen.js'
 import { diffDigest } from './ticket-workspace.js'
-import {
-  findReusableWorkflowEvidence,
-  insertWorkflowEvidence,
-  invalidateNodeEvidence,
-} from './workflow-store.js'
+import { findReusableWorkflowEvidence, insertWorkflowEvidence } from './workflow-store.js'
 
 export interface ManagedTicketStageWorker {
   readonly harness: string
@@ -312,19 +307,6 @@ export async function loadTicketPackage(
   if (ticketPackageDigest(parsed.value.package) !== digest)
     return err(makeError('PROTOCOL_ERROR', 'ticket 工作流包摘要与绑定不符'))
   return parsed
-}
-
-export async function readPackageJsonFile(path: string): Promise<Result<ValidatedTicketPackage>> {
-  let raw: unknown
-  try {
-    const bytes = await readFile(path)
-    if (bytes.length > 2 * 1024 * 1024)
-      return err(makeError('CONTEXT_BUDGET_EXCEEDED', 'ticket 工作流包超过 2MiB'))
-    raw = JSON.parse(bytes.toString('utf8'))
-  } catch {
-    return err(makeError('SCHEMA_VIOLATION', 'ticket 工作流包不存在或不是合法 JSON'))
-  }
-  return validateTicketPackage(raw)
 }
 
 export function workflowNodeBinding(node: WorkflowNodeReference): string {
@@ -1143,14 +1125,4 @@ export async function resumeAfterDecision(
     return decided
   }
   return ok({ taskId, status: decided.value.status, stage: paused.value.stage })
-}
-
-export async function invalidateStageNodeEvidenceInTx(
-  c: PoolClient,
-  node: WorkflowNodeReference | null,
-  reason: string,
-  stages: readonly ManagedTicketStageName[],
-): Promise<void> {
-  if (node === null) return
-  await invalidateNodeEvidence(c, node.workflow_id, node.id, reason, stages)
 }

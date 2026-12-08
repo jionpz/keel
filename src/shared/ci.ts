@@ -9,8 +9,6 @@ export interface CiFailureEvidence {
   readonly url?: string
 }
 
-export const EMPTY_DEVELOP_DIFF = 'develop 声称 implemented，但工作区在 git 上没有任何改动'
-
 /**
  * 清洗远端 CI 失败摘要/日志摘录：去除 NUL 字符，脱敏显式凭据与常见 token/口令模式，
  * 并按最大长度截断（超长时保留首尾上下文）。

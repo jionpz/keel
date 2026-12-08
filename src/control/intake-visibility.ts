@@ -557,7 +557,7 @@ export async function queryRepoQueueStatusWithQuery(
     provider: asString(repoRow.provider),
     remote_url: asString(repoRow.remote_url),
     default_branch: asString(repoRow.default_branch, 'main'),
-    ingress_engine: asString(repoRow.ingress_engine, 'legacy'),
+    ingress_engine: asString(repoRow.ingress_engine, 'managed'),
     issue_label: asString(repoRow.issue_label, 'keel'),
     issue_dependency_check: asString(repoRow.issue_dependency_check, 'on'),
   }

@@ -528,7 +528,6 @@ export async function runManagedIssue(
   return ok({ created: true })
 }
 
-export const DEFAULT_MAX_RUNNING_RUNS = 3
 export const MAX_INGRESS_CONCURRENCY = 64
 
 /** 所有已注册的 github repo —— serve ingress 的扫描范围。 */

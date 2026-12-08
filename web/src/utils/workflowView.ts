@@ -243,45 +243,6 @@ function latestValidReceipt(items: readonly EvidenceItem[]): StageReceipt | null
   return valid[0]?.receipt ?? null
 }
 
-export function summarizeEvidence(
-  evidence: readonly Record<string, unknown>[],
-): EvidenceStageSummary[] {
-  const buckets = new Map<string, EvidenceItem[]>()
-  for (const [index, record] of evidence.entries()) {
-    const item = evidenceItem(record, index, null)
-    const bucket = buckets.get(item.stage) ?? []
-    bucket.push(item)
-    buckets.set(item.stage, bucket)
-  }
-
-  const summaries: EvidenceStageSummary[] = []
-  for (const [stage, items] of buckets) {
-    const valid = items.filter((item) => item.statusLabel === '有效').length
-    const invalidated = items.filter((item) => item.statusLabel === '已失效').length
-    const latest = items
-      .filter((item) => item.inputCommit)
-      .sort((a, b) => (b.timeIso ?? '').localeCompare(a.timeIso ?? ''))[0]
-    summaries.push({
-      nodeId: null,
-      nodeLabel: null,
-      stage,
-      label: workflowStageLabel(stage),
-      receipt: latestValidReceipt(items),
-      valid,
-      invalidated,
-      total: items.length,
-      latestCommit: latest?.inputCommit ?? null,
-      items,
-    })
-  }
-
-  const order = (stage: string) => {
-    const idx = STAGE_ORDER.indexOf(stage)
-    return idx === -1 ? STAGE_ORDER.length : idx
-  }
-  return summaries.sort((a, b) => order(a.stage) - order(b.stage))
-}
-
 /**
  * 按「节点 + 阶段」汇总证据。节点摘要在表格里必须归属到具体节点，
  * 不能把多个节点的阶段证据混成一行。
