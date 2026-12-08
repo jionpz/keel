@@ -15,6 +15,7 @@
  */
 
 import { Client } from 'pg'
+import { redactError } from '../shared/redact.js'
 import { connectionString } from './db.js'
 
 export type ResidentRole = 'poller' | 'keel-service'
@@ -86,6 +87,5 @@ export async function acquireResidentLock(role: ResidentRole): Promise<ResidentL
  * `postgres://…` / `postgresql://…`，其余原样返回，便于定位问题。
  */
 export function lockErrorMessage(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error)
-  return raw.replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgres://***')
+  return redactError(error)
 }

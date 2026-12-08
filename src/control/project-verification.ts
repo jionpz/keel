@@ -9,7 +9,11 @@ import type { ContextSection } from '../contracts/types.js'
 import { isControlPlaneSecretKey } from '../execution/host-env.js'
 import { runProjectChecks } from '../execution/project-verification.js'
 import { asRole } from '../fact/db.js'
-import { gitAuthSecrets, redactSecrets } from '../fact/github-auth.js'
+import {
+  collectConfiguredGitHubSecrets,
+  gitAuthSecrets,
+  redactSecrets,
+} from '../fact/github-auth.js'
 import type { RepoVerificationContract } from '../generated/managed.js'
 import { sha256Text } from '../shared/canonical-json.js'
 import { applicableProjectRules, parseRepoVerification } from '../shared/project-verification.js'
@@ -70,7 +74,7 @@ export async function verifyProjectCommit(
 ): ReturnType<ProjectVerificationRunner> {
   if (input.checks.length === 0) return ok([])
   const root = await mkdtemp('/tmp/keel-project-check-source-')
-  const secrets = new Set<string>()
+  const secrets = new Set<string>(collectConfiguredGitHubSecrets(process.env))
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined || value.trim() === '') continue
     if (isControlPlaneSecretKey(key) || key === 'KEEL_DATABASE_URL' || key === 'DATABASE_URL')

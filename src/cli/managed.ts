@@ -49,10 +49,16 @@ import {
   retryManagedWorkflow,
 } from '../control/managed/workflow-runtime.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
-import { GitHubProvider } from '../fact/github-provider.js'
-import { parseRemoteUrl } from '../fact/github-remote.js'
+import { GitHubProvider, issueUrlFor, parseIssueUrl } from '../fact/github-provider.js'
+import {
+  normalizeAuthority,
+  normalizeHostName,
+  type ParsedRemote,
+  parseRemoteUrl,
+} from '../fact/github-remote.js'
 import type { DelegationPolicyVersion } from '../generated/managed.js'
-import { createStopToken, interruptibleSleep } from '../ingress/poller.js'
+import { createStopToken, interruptibleSleep, type RepoRow } from '../ingress/poller.js'
+import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig } from '../shared/review-config.js'
 import {
   findManagedIssueWorkflowStatus,
@@ -141,8 +147,114 @@ function printJson(value: unknown): void {
 }
 
 function reportFailure(error: unknown): void {
-  console.error(`managed: ${error instanceof Error ? error.message : String(error)}`)
+  console.error(`managed: ${redactError(error)}`)
   process.exitCode = 1
+}
+
+/** 从已注册 GitHub 仓库解析 `issue-redrive` 目标，拒绝同名仓库歧义并保持真实 host/URL。 */
+export function resolveIssueRedriveTarget<T extends Pick<RepoRow, 'id' | 'remote_url'>>(
+  ref: string,
+  repos: readonly T[],
+  opts: {
+    readonly host?: string
+    readonly repoId?: string
+  } = {},
+): {
+  readonly repo: T
+  readonly parsed: ParsedRemote
+  readonly externalRef: string
+  readonly issueNumber: number
+  readonly issueUrl: string
+} {
+  if (opts.repoId !== undefined && !UUID.test(opts.repoId)) {
+    throw new Error('--repo-id 必须是合法 UUID')
+  }
+  let hostFilter = opts.host === undefined ? undefined : normalizeAuthority(opts.host)
+  let slug: string
+  let issueNumber: number
+
+  if (/^https?:\/\//i.test(ref)) {
+    const parsedUrl = parseIssueUrl(ref)
+    if (!parsedUrl.ok) throw new Error(parsedUrl.error.detail)
+    const parsedRemote = parseRemoteUrl(parsedUrl.value.remoteUrl)
+    if (!parsedRemote.ok) throw new Error(parsedRemote.error.detail)
+    slug = `${parsedRemote.value.owner}/${parsedRemote.value.repo}`
+    issueNumber = parsedUrl.value.number
+    const urlAuthority = normalizeAuthority(parsedRemote.value.authority ?? parsedRemote.value.host)
+    if (
+      hostFilter !== undefined &&
+      hostFilter !== urlAuthority &&
+      normalizeHostName(hostFilter) !== parsedRemote.value.host
+    ) {
+      throw new Error(`--host ${opts.host} 与 Issue URL 的 host ${urlAuthority} 冲突`)
+    }
+    hostFilter = urlAuthority
+  } else {
+    const hostSlugMatched = /^([^/#]+)\/([^/#]+\/[^/#]+)#([1-9][0-9]*)$/.exec(ref)
+    if (hostSlugMatched !== null) {
+      const embeddedHost = normalizeAuthority(hostSlugMatched[1] ?? '')
+      if (
+        hostFilter !== undefined &&
+        hostFilter !== embeddedHost &&
+        normalizeHostName(hostFilter) !== normalizeHostName(embeddedHost)
+      ) {
+        throw new Error(`--host ${opts.host} 与 --issue 中的 host ${embeddedHost} 冲突`)
+      }
+      hostFilter = embeddedHost
+      slug = hostSlugMatched[2] ?? ''
+      issueNumber = Number(hostSlugMatched[3])
+    } else {
+      const matched = /^([^/#]+\/[^/#]+)#([1-9][0-9]*)$/.exec(ref)
+      if (matched === null) {
+        throw new Error(
+          '--issue 必须为 OWNER/REPO#NUMBER、HOST/OWNER/REPO#NUMBER 或完整 GitHub Issue URL',
+        )
+      }
+      slug = matched[1] ?? ''
+      issueNumber = Number(matched[2])
+    }
+  }
+
+  const externalRef = `${slug}#${issueNumber}`
+  const matches = repos.flatMap((candidate) => {
+    const parsed = parseRemoteUrl(candidate.remote_url)
+    if (!parsed.ok) return []
+    if (`${parsed.value.owner}/${parsed.value.repo}`.toLowerCase() !== slug.toLowerCase()) {
+      return []
+    }
+    if (opts.repoId !== undefined && candidate.id !== opts.repoId) return []
+    if (hostFilter !== undefined) {
+      const candidateAuthority = normalizeAuthority(parsed.value.authority ?? parsed.value.host)
+      if (
+        candidateAuthority !== hostFilter &&
+        parsed.value.host !== normalizeHostName(hostFilter)
+      ) {
+        return []
+      }
+    }
+    return [{ repo: candidate, parsed: parsed.value }]
+  })
+
+  if (matches.length === 0) {
+    throw new Error(`找不到匹配的已注册 managed GitHub 仓库：${slug}`)
+  }
+  if (matches.length > 1) {
+    const candidates = matches.map((item) => `${item.repo.id} (${item.repo.remote_url})`).join('；')
+    throw new Error(
+      `发现多个同名仓库 ${slug}（歧义拒绝）：${candidates}。请改用完整 Issue URL、--host 或 --repo-id 指定目标`,
+    )
+  }
+  const matchedTarget = matches[0]
+  if (matchedTarget === undefined) {
+    throw new Error(`找不到已注册的 managed GitHub 仓库：${slug}`)
+  }
+  return {
+    repo: matchedTarget.repo,
+    parsed: matchedTarget.parsed,
+    externalRef,
+    issueNumber,
+    issueUrl: issueUrlFor(matchedTarget.parsed, issueNumber),
+  }
 }
 
 /** 处理 managed 子命令；连接池由统一 CLI dispatch 生命周期关闭。 */
@@ -165,7 +277,7 @@ workflow-status WORKFLOW_UUID
 workflow-list
 workflow-retry --workflow UUID [--node NODE_KEY]
 workflow-cancel --workflow UUID --graph-version N --reason TEXT
-issue-redrive --issue OWNER/REPO#NUMBER
+issue-redrive --issue <OWNER/REPO#N|HOST/OWNER/REPO#N|ISSUE_URL> [--host HOST] [--repo-id UUID]
 action-list [--task TASK_UUID]
 action-reconcile [--id OUTBOX_UUID] [--once] [--interval MS]
 action-retry OUTBOX_UUID
@@ -473,29 +585,20 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         return
       }
       case 'issue-redrive': {
-        const flags = parseFlags(rest, ['issue'])
+        const flags = parseFlags(rest, ['issue', 'host', 'repo-id'])
         const ref = required(flags, 'issue')
-        const matched = /^([^/#]+\/[^/#]+)#([1-9][0-9]*)$/.exec(ref)
-        if (matched === null) {
-          throw new Error('--issue 必须为 OWNER/REPO#NUMBER 格式')
-        }
-        const slug = matched[1] ?? ''
-        const issueNumber = Number(matched[2])
+        const hostFilterRaw = optional(flags, 'host')
+        const repoIdFilter = optional(flags, 'repo-id')
         const repos = await loadGithubRepos()
-        const repo = repos.find((candidate) => {
-          const parsed = parseRemoteUrl(candidate.remote_url)
-          return (
-            parsed.ok &&
-            `${parsed.value.owner}/${parsed.value.repo}`.toLowerCase() === slug.toLowerCase()
-          )
+        const target = resolveIssueRedriveTarget(ref, repos, {
+          ...(hostFilterRaw === undefined ? {} : { host: hostFilterRaw }),
+          ...(repoIdFilter === undefined ? {} : { repoId: repoIdFilter }),
         })
-        if (repo === undefined) {
-          throw new Error(`找不到已注册的 managed GitHub 仓库：${slug}`)
-        }
-        const existingStatus = await findManagedIssueWorkflowStatus(repo.id, ref)
+        const { repo, externalRef, issueNumber, issueUrl } = target
+        const existingStatus = await findManagedIssueWorkflowStatus(repo.id, externalRef)
         if (existingStatus !== undefined && existingStatus !== 'CANCELLED') {
           throw new Error(
-            `issue ${ref} 当前存在 ${existingStatus} 工作流；请先使用 workflow-retry 或 workflow-cancel`,
+            `issue ${externalRef} 当前存在 ${existingStatus} 工作流；请先使用 workflow-retry 或 workflow-cancel`,
           )
         }
         const preflight = await managedIngressPreflight(repo, process.env)
@@ -503,11 +606,11 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         const provider = new GitHubProvider()
         const driven = await runManagedIssue(
           {
-            issueUrl: `https://github.com/${slug}/issues/${issueNumber}`,
+            issueUrl,
             repoId: repo.id,
             label: repo.issue_label,
             managed: {
-              externalRef: ref,
+              externalRef,
               issueNumber,
               remoteUrl: repo.remote_url,
               routePackagePath: preflight.value.routePackagePath,

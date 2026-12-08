@@ -60,12 +60,21 @@ import type {
 } from '../contracts/required-checks.js'
 import { type CiFailureEvidence, sanitizeCiDiagnosticText } from '../shared/ci.js'
 import {
+  collectConfiguredGitHubSecrets,
   gitAuthSecrets,
   redactSecrets,
   resolveGitHubToken,
   type TokenResolver,
 } from './github-auth.js'
-import { isGitHubHost, type ParsedRemote, parseRemoteUrl } from './github-remote.js'
+import {
+  isGheCloudHost,
+  isGitHubHost,
+  normalizeAuthority,
+  normalizeHostName,
+  type ParsedRemote,
+  parseRemoteUrl,
+  pullRequestUrlFor,
+} from './github-remote.js'
 
 /** 公网 GitHub 的 API 根。企业 host 由 apiRootForHost 推导。 */
 export const DEFAULT_API_ROOT = 'https://api.github.com'
@@ -74,13 +83,102 @@ const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/
 const REPO_RE = /^[A-Za-z0-9._-]+$/
 
 /**
- * 公网走 api.github.com；GHES 3.x 的 REST 根在 `/api/v3`。
- * 未设 KEEL_GITHUB_API_ROOT 时的缺省推导。
+ * 公网走 api.github.com；GHE Cloud (`*.ghe.com`) 走 `https://api.<host>`；
+ * GHES 3.x 的 REST 根在 `/api/v3`。未设 KEEL_GITHUB_API_ROOT(S) 时的缺省推导。
  */
-export function apiRootForHost(host: string): string {
-  return host.toLowerCase() === 'github.com'
-    ? DEFAULT_API_ROOT
-    : `https://${host.toLowerCase()}/api/v3`
+export function apiRootForHost(host: string, scheme: 'https' | 'http' = 'https'): string {
+  const authority = normalizeAuthority(host)
+  const hostname = normalizeHostName(authority)
+  if (hostname === 'github.com') return DEFAULT_API_ROOT
+  if (isGheCloudHost(hostname)) {
+    const colon = authority.indexOf(':')
+    const portSuffix = colon !== -1 && !authority.startsWith('[') ? authority.slice(colon) : ''
+    return `${scheme}://api.${hostname}${portSuffix}`
+  }
+  return `${scheme}://${authority}/api/v3`
+}
+
+/** 按归一化后的 remote 对象推导 REST API 根地址（保留协议与自定义端口）。 */
+export function apiRootForRemote(parsed: ParsedRemote): string {
+  return apiRootForHost(parsed.authority ?? parsed.host, parsed.scheme ?? 'https')
+}
+
+type RemoteTarget = string | ParsedRemote
+
+function targetIdentity(target: RemoteTarget): {
+  readonly host: string
+  readonly authority: string
+  readonly scheme: 'https' | 'http'
+  readonly tokenKey: string
+  readonly parsed?: ParsedRemote
+} {
+  if (typeof target === 'string') {
+    const authority = normalizeAuthority(target)
+    const host = normalizeHostName(authority)
+    return {
+      host,
+      authority,
+      scheme: 'https',
+      tokenKey: authority !== host && authority !== '' ? authority : host,
+    }
+  }
+  const authority = normalizeAuthority(target.authority ?? target.host)
+  const host = normalizeHostName(target.host)
+  return {
+    host,
+    authority,
+    scheme: target.scheme ?? 'https',
+    tokenKey: target.port !== undefined && authority !== '' ? authority : host,
+    parsed: target,
+  }
+}
+
+function parseApiRootsMap(raw: string | undefined): Result<ReadonlyMap<string, string>> {
+  const result = new Map<string, string>()
+  if (raw === undefined || raw.trim() === '') return ok(result)
+  const trimmed = raw.trim()
+  const validateUrl = (value: string, key: string): Result<string> => {
+    const clean = value.trim()
+    if (clean === '' || !/^https?:\/\//i.test(clean)) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          `KEEL_GITHUB_API_ROOTS[${key}] 非法:必须是非空的 http(s) 地址`,
+        ),
+      )
+    }
+    return ok(clean.replace(/\/+$/, ''))
+  }
+  if (trimmed.startsWith('{')) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      return err(makeError('WORKSPACE_ERROR', 'KEEL_GITHUB_API_ROOTS 不是合法 JSON'))
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return err(makeError('WORKSPACE_ERROR', 'KEEL_GITHUB_API_ROOTS 必须是对象映射'))
+    }
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value !== 'string') {
+        return err(makeError('WORKSPACE_ERROR', `KEEL_GITHUB_API_ROOTS[${key}] 必须是字符串`))
+      }
+      const checked = validateUrl(value, key)
+      if (!checked.ok) return checked
+      const hostKey = normalizeAuthority(key)
+      if (hostKey !== '') result.set(hostKey, checked.value)
+    }
+    return ok(result)
+  }
+  for (const entry of trimmed.split(/[;,]+/)) {
+    const eq = entry.indexOf('=')
+    if (eq <= 0) continue
+    const hostKey = normalizeAuthority(entry.slice(0, eq))
+    const checked = validateUrl(entry.slice(eq + 1), hostKey)
+    if (!checked.ok) return checked
+    if (hostKey !== '') result.set(hostKey, checked.value)
+  }
+  return ok(result)
 }
 
 const POLL_INTERVAL_MS = 10_000
@@ -164,7 +262,8 @@ export interface IssueList {
  * 避免 poller 直接拿 `repo.remote_url` 拼出 `git@host:...` 这种非 URL。
  */
 export function issueUrlFor(parsed: ParsedRemote, number: number): string {
-  return `https://${parsed.host}/${parsed.owner}/${parsed.repo}/issues/${number}`
+  const origin = parsed.origin ?? `${parsed.scheme ?? 'https'}://${parsed.authority ?? parsed.host}`
+  return `${origin}/${parsed.owner}/${parsed.repo}/issues/${number}`
 }
 
 const LIST_PAGE_SIZE = 100
@@ -175,7 +274,7 @@ export interface ParsedIssueUrl {
   readonly number: number
 }
 
-/** 从 GitHub Issue URL 解析 remoteUrl 与 issue 编号（公网与 GHES 同一套规则） */
+/** 从 GitHub Issue URL 解析 remoteUrl 与 issue 编号（公网、GHE.com 与 GHES 同一套规则） */
 export function parseIssueUrl(url: string): Result<ParsedIssueUrl> {
   let parsedUrl: URL
   try {
@@ -186,7 +285,7 @@ export function parseIssueUrl(url: string): Result<ParsedIssueUrl> {
   if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
     return err(makeError('WORKSPACE_ERROR', `不支持的 Issue URL 协议:${parsedUrl.protocol}`))
   }
-  if (!isGitHubHost(parsedUrl.hostname)) {
+  if (!isGitHubHost(parsedUrl.host)) {
     return err(makeError('WORKSPACE_ERROR', `不是 GitHub host:${parsedUrl.hostname}(${url})`))
   }
 
@@ -201,8 +300,8 @@ export function parseIssueUrl(url: string): Result<ParsedIssueUrl> {
     return err(makeError('WORKSPACE_ERROR', `Issue URL 的 owner/repo 非法:${owner}/${repo}`))
   }
 
-  const host = parsedUrl.hostname.toLowerCase()
-  return ok({ remoteUrl: `https://${host}/${owner}/${repo}.git`, number })
+  const authority = parsedUrl.host.toLowerCase()
+  return ok({ remoteUrl: `${parsedUrl.protocol}//${authority}/${owner}/${repo}.git`, number })
 }
 
 interface RawPullRequest {
@@ -371,13 +470,16 @@ export class GitHubProvider
   private readonly explicitToken: { readonly value: string | undefined } | undefined
   private readonly tokenResolver: TokenResolver
   private readonly fetchFn: typeof fetch
-  /** 按 host 缓存解析结果 —— 一次进程生命周期内不重复调 `gh` */
+  private readonly apiRootsEnv: string | undefined
+  private apiRootEnvBoundHost: string | undefined
+  /** 按 host/authority 缓存解析结果 —— 一次进程生命周期内不重复调 `gh` */
   private readonly tokenCache = new Map<string, string>()
 
   constructor(opts: GitHubProviderOptions = {}) {
     this.apiRootOverride = opts.apiRoot
     // 环境变量在构造时读一次，与 token 一致：进程生命周期内不变
     this.apiRootEnv = process.env.KEEL_GITHUB_API_ROOT
+    this.apiRootsEnv = process.env.KEEL_GITHUB_API_ROOTS
     this.explicitToken = opts.token === undefined ? undefined : { value: opts.token ?? undefined }
     this.tokenResolver = opts.tokenResolver ?? resolveGitHubToken
     this.fetchFn = opts.fetchFn ?? fetch
@@ -387,12 +489,13 @@ export class GitHubProvider
   }
 
   /**
-   * 按 host 选 API 根：显式注入 > KEEL_GITHUB_API_ROOT > apiRootForHost。
+   * 按 host/authority 选 API 根：显式注入 > KEEL_GITHUB_API_ROOTS > KEEL_GITHUB_API_ROOT > apiRootForRemote。
    *
    * 空白或非 http(s) 的配置**不是「未设置」**：返回错误而不是静默回退。
    * 企业部署里把内网 remote 静默打到 api.github.com 是数据外流，不是便利。
    */
-  private rootFor(host: string): Result<string> {
+  private rootFor(target: RemoteTarget): Result<string> {
+    const id = targetIdentity(target)
     const explicit = this.apiRootOverride
     if (explicit !== undefined) {
       const trimmed = explicit.trim()
@@ -401,6 +504,11 @@ export class GitHubProvider
       }
       return ok(trimmed.replace(/\/+$/, ''))
     }
+    const perHostRoots = parseApiRootsMap(this.apiRootsEnv)
+    if (!perHostRoots.ok) return perHostRoots
+    const mappedRoot = perHostRoots.value.get(id.authority) ?? perHostRoots.value.get(id.host)
+    if (mappedRoot !== undefined) return ok(mappedRoot)
+
     if (this.apiRootEnv !== undefined) {
       const trimmed = this.apiRootEnv.trim()
       if (trimmed === '' || !/^https?:\/\//i.test(trimmed)) {
@@ -408,9 +516,22 @@ export class GitHubProvider
           makeError('WORKSPACE_ERROR', 'KEEL_GITHUB_API_ROOT 非法:必须是非空的 http(s) 地址'),
         )
       }
+      if (this.apiRootEnvBoundHost !== undefined && this.apiRootEnvBoundHost !== id.authority) {
+        return err(
+          makeError(
+            'WORKSPACE_ERROR',
+            `KEEL_GITHUB_API_ROOT 仅适用于单主机（已绑定 ${this.apiRootEnvBoundHost}，拒绝用于 ${id.authority}；请改用 KEEL_GITHUB_API_ROOTS）`,
+          ),
+        )
+      }
+      this.apiRootEnvBoundHost = id.authority
       return ok(trimmed.replace(/\/+$/, ''))
     }
-    return ok(apiRootForHost(host))
+    return ok(
+      id.parsed !== undefined
+        ? apiRootForRemote(id.parsed)
+        : apiRootForHost(id.authority, id.scheme),
+    )
   }
 
   private readonly pollIntervalMs: number
@@ -418,28 +539,29 @@ export class GitHubProvider
   private readonly emptySettleMs: number
 
   /**
-   * 取某 host 的 token。
+   * 取某 host/authority 的 token。
    *
    * 显式 `opts.token`(含 `null`)优先级最高且不走 resolver —— 测试用它强制
-   * 「无凭据」路径。否则按 host 解析并缓存；resolver 抛错按无 token 处理，
+   * 「无凭据」路径。否则按 host/authority 解析并缓存；resolver 抛错按无 token 处理，
    * 不把异常内容(可能含凭据)带出去。
    */
-  private async tokenFor(host: string): Promise<string | undefined> {
+  private async tokenFor(target: RemoteTarget): Promise<string | undefined> {
     if (this.explicitToken !== undefined) return this.explicitToken.value
 
-    const cached = this.tokenCache.get(host)
+    const { tokenKey } = targetIdentity(target)
+    const cached = this.tokenCache.get(tokenKey)
     if (cached !== undefined) return cached
 
     let resolved: string | undefined
     try {
-      resolved = await this.tokenResolver(host)
+      resolved = await this.tokenResolver(tokenKey)
     } catch {
       resolved = undefined
     }
     if (resolved === undefined) return undefined
     const token = resolved.trim()
     if (token === '') return undefined
-    this.tokenCache.set(host, token)
+    this.tokenCache.set(tokenKey, token)
     return token
   }
 
@@ -452,49 +574,126 @@ export class GitHubProvider
     }
   }
   /**
-   * 统一请求入口。
+   * 统一请求入口（含同源重定向保护与受控状态透传）。
    *
    * 错误映射(design.md §7):
    *   401/403 → AUTH_FAILED(不可重试);404 → NOT_FOUND;
    *   429/5xx → HARNESS_UNAVAILABLE(可重试);网络层失败 → HARNESS_UNAVAILABLE。
+   *   allowStatuses 命中的状态码（如 GHES 缺失 timeline/blocked_by 时的 404/410/501）
+   *   由调用方自行降级处理，不提前阻断。
    */
   private async request(
-    host: string,
+    target: RemoteTarget,
     path: string,
-    init: { method?: string; body?: unknown } = {},
+    init: { method?: string; body?: unknown; allowStatuses?: readonly number[] } = {},
   ): Promise<Result<{ status: number; json: unknown; hasNextPage: boolean }>> {
-    const token = await this.tokenFor(host)
+    const id = targetIdentity(target)
+    const token = await this.tokenFor(target)
     if (token === undefined) {
       return err(
         makeError(
           'AUTH_FAILED',
-          `缺少 GitHub 凭据（${host}）：设置 KEEL_GITHUB_TOKEN / GITHUB_TOKEN，` +
-            `或先执行 \`gh auth login --hostname ${host}\``,
+          `缺少 GitHub 凭据（${id.tokenKey}）：请配置 host 绑定环境变量（KEEL_GITHUB_TOKENS / KEEL_GITHUB_TOKEN_* / GH_ENTERPRISE_TOKEN` +
+            `${id.host === 'github.com' ? ' / KEEL_GITHUB_TOKEN / GITHUB_TOKEN' : ''}），或执行 \`gh auth login --hostname ${id.host}\``,
         ),
       )
     }
-    const root = this.rootFor(host)
+    const root = this.rootFor(target)
     if (!root.ok) return root
-    let res: Response
-    try {
-      res = await this.fetchFn(
-        `${root.value}${path}`,
-        init.body === undefined
-          ? {
-              method: init.method ?? 'GET',
-              headers: this.headers(token),
-              signal: AbortSignal.timeout(30_000),
-            }
-          : {
-              method: init.method ?? 'GET',
-              headers: { ...this.headers(token), 'Content-Type': 'application/json' },
-              body: JSON.stringify(init.body),
-              signal: AbortSignal.timeout(30_000),
-            },
-      )
-    } catch {
-      // 刻意不透传错误对象:其信息可能包含完整 URL(含 query),虽无 token 也避免噪音
-      return err(makeError('HARNESS_UNAVAILABLE', `GitHub API 请求失败:${path}`))
+    const method = (init.method ?? 'GET').toUpperCase()
+    const baseUrl = new URL(`${root.value}${path}`)
+    const rootOrigin = new URL(root.value).origin
+
+    const doFetch = async (url: string): Promise<Result<Response>> => {
+      try {
+        const response = await this.fetchFn(
+          url,
+          init.body === undefined
+            ? {
+                method,
+                headers: this.headers(token),
+                redirect: 'manual',
+                signal: AbortSignal.timeout(30_000),
+              }
+            : {
+                method,
+                headers: { ...this.headers(token), 'Content-Type': 'application/json' },
+                body: JSON.stringify(init.body),
+                redirect: 'manual',
+                signal: AbortSignal.timeout(30_000),
+              },
+        )
+        return ok(response)
+      } catch {
+        // 刻意不透传错误对象:其信息可能包含完整 URL(含 query),虽无 token 也避免噪音
+        return err(makeError('HARNESS_UNAVAILABLE', `GitHub API 请求失败:${path}`))
+      }
+    }
+
+    let fetched = await doFetch(baseUrl.toString())
+    if (!fetched.ok) return fetched
+    let res = fetched.value
+
+    // 严禁把 Authorization 转发到跨源重定向目标（防御企业代理/SSO/外部域名泄露凭据）
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location') ?? ''
+      let redirectUrl: URL | undefined
+      if (location.trim() !== '') {
+        try {
+          redirectUrl = new URL(location, baseUrl)
+        } catch {
+          redirectUrl = undefined
+        }
+      }
+      if (
+        redirectUrl === undefined ||
+        redirectUrl.origin !== rootOrigin ||
+        (method !== 'GET' && method !== 'HEAD')
+      ) {
+        return err(
+          makeError('AUTH_FAILED', `GitHub API 重定向被拒绝(HTTP ${res.status})，拒绝跨源转发凭据`),
+        )
+      }
+      fetched = await doFetch(redirectUrl.toString())
+      if (!fetched.ok) return fetched
+      res = fetched.value
+      if (res.status >= 300 && res.status < 400) {
+        return err(makeError('AUTH_FAILED', `GitHub API 连续重定向被拒绝(HTTP ${res.status})`))
+      }
+    }
+
+    if (typeof res.url === 'string' && res.url !== '') {
+      let finalOrigin: string | undefined
+      try {
+        finalOrigin = new URL(res.url).origin
+      } catch {
+        finalOrigin = undefined
+      }
+      if (finalOrigin !== rootOrigin) {
+        return err(makeError('AUTH_FAILED', 'GitHub API 响应来源与预期 origin 不一致'))
+      }
+    }
+
+    if (init.allowStatuses?.includes(res.status) === true) {
+      let allowedText = ''
+      try {
+        allowedText = await res.text()
+      } catch {
+        allowedText = ''
+      }
+      let allowedJson: unknown = null
+      if (allowedText !== '') {
+        try {
+          allowedJson = JSON.parse(allowedText)
+        } catch {
+          allowedJson = null
+        }
+      }
+      return ok({
+        status: res.status,
+        json: allowedJson,
+        hasNextPage: false,
+      })
     }
 
     const limited =
@@ -528,8 +727,11 @@ export class GitHubProvider
     }
   }
 
-  async readJson(host: string, path: string): Promise<Result<{ status: number; json: unknown }>> {
-    const response = await this.request(host, path)
+  async readJson(
+    target: RemoteTarget,
+    path: string,
+  ): Promise<Result<{ status: number; json: unknown }>> {
+    const response = await this.request(target, path)
     return response.ok ? ok({ status: response.value.status, json: response.value.json }) : response
   }
 
@@ -541,13 +743,13 @@ export class GitHubProvider
    * 导致幂等查询永远落空、重复调用撞 422。
    */
   private async findExistingPr(
-    host: string,
+    target: RemoteTarget,
     slug: string,
     headBranch: string,
   ): Promise<Result<PullRequestInfo | null>> {
     const owner = slug.split('/')[0] ?? slug
     const r = await this.request(
-      host,
+      target,
       `/repos/${slug}/pulls?head=${encodeURIComponent(owner)}:${encodeURIComponent(headBranch)}&state=open`,
     )
     if (!r.ok) return r
@@ -565,14 +767,14 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
 
-    const existing = await this.findExistingPr(host, slug, input.headBranch)
+    const existing = await this.findExistingPr(parsed.value, slug, input.headBranch)
     if (!existing.ok) return existing
     if (existing.value !== null) return ok(existing.value)
 
-    const created = await this.request(host, `/repos/${slug}/pulls`, {
+    const created = await this.request(parsed.value, `/repos/${slug}/pulls`, {
       method: 'POST',
       body: {
         title: input.title,
@@ -603,18 +805,22 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
 
-    const response = await this.request(host, `/repos/${slug}/pulls/${input.prNumber}/merge`, {
-      method: 'PUT',
-      body: {
-        sha: input.expectedHeadSha,
-        merge_method: input.mergeMethod,
-        ...(input.commitTitle === undefined ? {} : { commit_title: input.commitTitle }),
-        ...(input.commitMessage === undefined ? {} : { commit_message: input.commitMessage }),
+    const response = await this.request(
+      parsed.value,
+      `/repos/${slug}/pulls/${input.prNumber}/merge`,
+      {
+        method: 'PUT',
+        body: {
+          sha: input.expectedHeadSha,
+          merge_method: input.mergeMethod,
+          ...(input.commitTitle === undefined ? {} : { commit_title: input.commitTitle }),
+          ...(input.commitMessage === undefined ? {} : { commit_message: input.commitMessage }),
+        },
       },
-    })
+    )
     if (!response.ok) return response
     const body = response.value.json as {
       merged?: unknown
@@ -622,7 +828,10 @@ export class GitHubProvider
       message?: unknown
     } | null
     const rawMessage = typeof body?.message === 'string' ? body.message : ''
-    const secrets = gitAuthSecrets(await this.tokenFor(host))
+    const secrets = [
+      ...gitAuthSecrets(await this.tokenFor(parsed.value)),
+      ...collectConfiguredGitHubSecrets(),
+    ]
     const message = sanitizeCiDiagnosticText(rawMessage, secrets, 500)
     if (response.value.status === 405 || response.value.status === 409) {
       return err(
@@ -680,11 +889,11 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
 
     const response = await this.request(
-      host,
+      parsed.value,
       `/repos/${slug}/pulls/${input.prNumber}/update-branch`,
       {
         method: 'PUT',
@@ -693,7 +902,10 @@ export class GitHubProvider
     )
     if (!response.ok) return response
     const body = response.value.json as { message?: unknown } | null
-    const secrets = gitAuthSecrets(await this.tokenFor(host))
+    const secrets = [
+      ...gitAuthSecrets(await this.tokenFor(parsed.value)),
+      ...collectConfiguredGitHubSecrets(),
+    ]
     const message = sanitizeCiDiagnosticText(
       typeof body?.message === 'string' ? body.message : '',
       secrets,
@@ -733,13 +945,17 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
     const encodedRef = encodeURIComponent(branch).replaceAll('%2F', '/')
 
-    const response = await this.request(host, `/repos/${slug}/git/refs/heads/${encodedRef}`, {
-      method: 'DELETE',
-    })
+    const response = await this.request(
+      parsed.value,
+      `/repos/${slug}/git/refs/heads/${encodedRef}`,
+      {
+        method: 'DELETE',
+      },
+    )
     if (!response.ok) {
       return response.error.kind === 'NOT_FOUND' ? ok(false) : response
     }
@@ -766,10 +982,10 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
 
-    const response = await this.request(host, `/repos/${slug}/pulls/${input.prNumber}`, {
+    const response = await this.request(parsed.value, `/repos/${slug}/pulls/${input.prNumber}`, {
       method: 'PATCH',
       body: { state: 'closed' },
     })
@@ -778,7 +994,10 @@ export class GitHubProvider
       return ok(true)
     }
     const body = response.value.json as { message?: unknown } | null
-    const secrets = gitAuthSecrets(await this.tokenFor(host))
+    const secrets = [
+      ...gitAuthSecrets(await this.tokenFor(parsed.value)),
+      ...collectConfiguredGitHubSecrets(),
+    ]
     const message = sanitizeCiDiagnosticText(
       typeof body?.message === 'string' ? body.message : '',
       secrets,
@@ -814,10 +1033,10 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
 
-    const r = await this.request(host, `/repos/${slug}/pulls/${input.number}`)
+    const r = await this.request(parsed.value, `/repos/${slug}/pulls/${input.number}`)
     if (!r.ok) return r
     if (r.value.status !== 200) {
       return err(
@@ -849,7 +1068,7 @@ export class GitHubProvider
 
     return ok({
       number: pr.number,
-      url: pr.html_url ?? `https://${host}/${slug}/pull/${input.number}`,
+      url: pr.html_url ?? pullRequestUrlFor(parsed.value, input.number),
       state,
       merged: pr.merged === true,
       mergedAt: pr.merged_at ?? null,
@@ -875,14 +1094,14 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
     const files: PullRequestFile[] = []
     const maxPages = 30
     for (let page = 1; page <= maxPages; page++) {
       const query = new URLSearchParams({ per_page: String(LIST_PAGE_SIZE), page: String(page) })
       const response = await this.request(
-        host,
+        parsed.value,
         `/repos/${slug}/pulls/${input.number}/files?${query}`,
       )
       if (!response.ok) return response
@@ -929,9 +1148,9 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
-    const response = await this.request(host, `/repos/${slug}/commits/${input.sha}`)
+    const response = await this.request(parsed.value, `/repos/${slug}/commits/${input.sha}`)
     if (!response.ok) return response
     if (response.value.status !== 200) {
       return err(
@@ -979,7 +1198,7 @@ export class GitHubProvider
     let permission: PullRequestCommitProvenance['permission']
     if (authorLogin !== null && authorLogin !== 'web-flow') {
       const permRes = await this.request(
-        host,
+        parsed.value,
         `/repos/${slug}/collaborators/${encodeURIComponent(authorLogin)}/permission`,
       )
       if (permRes.ok) {
@@ -1052,7 +1271,7 @@ export class GitHubProvider
   async observeCi(input: CiWaitInput): Promise<Result<CiObservation>> {
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
     if (!validHeadSha(input.headSha)) return err(makeError('PROTOCOL_ERROR', 'CI head SHA 无效'))
 
@@ -1060,7 +1279,12 @@ export class GitHubProvider
       const before = await this.boundCiPullRequest(input, input.prNumber)
       if (!before.ok) return before
     }
-    const snapshot = await this.commitCheckSnapshot(host, slug, input.headSha, input.prNumber)
+    const snapshot = await this.commitCheckSnapshot(
+      parsed.value,
+      slug,
+      input.headSha,
+      input.prNumber,
+    )
     if (!snapshot.ok) return snapshot
     if (input.prNumber !== undefined) {
       const after = await this.boundCiPullRequest(input, input.prNumber)
@@ -1092,12 +1316,17 @@ export class GitHubProvider
         ? workflows.get(suiteId)
         : undefined
     const safe = (value: string) =>
-      redactSecrets(value, gitAuthSecrets(this.tokenCache.get(host) ?? this.explicitToken?.value))
+      redactSecrets(value, [
+        ...gitAuthSecrets(
+          this.tokenCache.get(targetIdentity(parsed.value).tokenKey) ?? this.explicitToken?.value,
+        ),
+        ...collectConfiguredGitHubSecrets(),
+      ])
         .replaceAll(String.fromCharCode(0), '')
         .replace(/\s+/g, ' ')
         .slice(0, 160)
     const jobs =
-      workflow === undefined ? [] : await this.failedActionsJobs(host, slug, workflow, safe)
+      workflow === undefined ? [] : await this.failedActionsJobs(parsed.value, slug, workflow, safe)
     const key = createHash('sha256')
       .update(
         JSON.stringify({
@@ -1109,6 +1338,7 @@ export class GitHubProvider
         }),
       )
       .digest('hex')
+    const baseWebOrigin = parsed.value.origin ?? `https://${parsed.value.host}`
     return ok({
       state: 'failed',
       evidence: {
@@ -1125,7 +1355,7 @@ export class GitHubProvider
           })),
         ].slice(0, 12),
         jobs,
-        url: `https://${host}/${slug}/${
+        url: `${baseWebOrigin}/${slug}/${
           workflow === undefined
             ? `commit/${input.headSha}/checks`
             : `actions/runs/${workflow.id}/attempts/${workflow.run_attempt}`
@@ -1149,13 +1379,13 @@ export class GitHubProvider
   }
 
   private async failedActionsJobs(
-    host: string,
+    target: RemoteTarget,
     slug: string,
     run: RawActionsRun,
     safe: (value: string) => string,
   ): Promise<CiFailureEvidence['jobs']> {
     const response = await this.request(
-      host,
+      target,
       `/repos/${slug}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`,
     )
     if (!response.ok || response.value.status !== 200) return []
@@ -1186,9 +1416,9 @@ export class GitHubProvider
     if (!parsed.ok) return parsed
     if (!Number.isSafeInteger(target.runId) || target.runId <= 0 || target.attempt !== 1)
       return ok(false)
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const path = `/repos/${owner}/${repo}/actions/runs/${target.runId}`
-    const latest = await this.request(host, path)
+    const latest = await this.request(parsed.value, path)
     if (!latest.ok) return latest
     const run = latest.value.json as RawActionsRun | null
     if (latest.value.status !== 200 || run === null || run.id !== target.runId) return ok(false)
@@ -1209,16 +1439,16 @@ export class GitHubProvider
     if (!pr.ok) return pr
     if (pr.value.state !== 'open' || pr.value.merged || pr.value.headSha !== input.headSha)
       return err(makeError('CONFLICT', 'PR 状态或 head SHA 已变化'))
-    const result = await this.request(host, `${path}/rerun-failed-jobs`, { method: 'POST' })
+    const result = await this.request(parsed.value, `${path}/rerun-failed-jobs`, { method: 'POST' })
     return result.ok ? ok(result.value.status === 201) : result
   }
 
   private async pullRequestObservation(
-    host: string,
+    target: RemoteTarget,
     slug: string,
     prNumber: number,
   ): Promise<Result<PullRequestObservation>> {
-    const response = await this.request(host, `/repos/${slug}/pulls/${prNumber}`)
+    const response = await this.request(target, `/repos/${slug}/pulls/${prNumber}`)
     if (!response.ok) return response
     if (response.value.status !== 200)
       return err(
@@ -1237,10 +1467,13 @@ export class GitHubProvider
       return err(makeError('PROTOCOL_ERROR', `PR ${prNumber} 缺少 base branch`))
     if (!validHeadSha(raw.head.sha))
       return err(makeError('PROTOCOL_ERROR', `PR ${prNumber} 缺少完整 head SHA`))
+    const id = targetIdentity(target)
     const url =
       typeof raw.html_url === 'string' && raw.html_url.trim() !== ''
         ? raw.html_url
-        : `https://${host}/${slug}/pull/${prNumber}`
+        : id.parsed !== undefined
+          ? pullRequestUrlFor(id.parsed, prNumber)
+          : `${id.scheme}://${id.authority}/${slug}/pull/${prNumber}`
     return ok({
       number: raw.number,
       url,
@@ -1259,7 +1492,7 @@ export class GitHubProvider
   }
 
   private async ciPages(
-    host: string,
+    target: RemoteTarget,
     path: string,
     field: 'check_runs' | 'statuses' | 'workflow_runs' | 'jobs',
     expectedSha?: string,
@@ -1269,7 +1502,7 @@ export class GitHubProvider
     const separator = path.includes('?') ? '&' : '?'
     for (let page = 1; page <= CI_MAX_PAGES; page++) {
       const response = await this.request(
-        host,
+        target,
         `${path}${separator}per_page=${CI_PAGE_SIZE}&page=${page}`,
       )
       if (!response.ok) return response
@@ -1308,7 +1541,7 @@ export class GitHubProvider
   }
 
   private async actionsForChecks(
-    host: string,
+    target: RemoteTarget,
     slug: string,
     sha: string,
     checks: readonly RawCheckRun[],
@@ -1342,7 +1575,11 @@ export class GitHubProvider
         return err(makeError('PROTOCOL_ERROR', 'Actions 响应缺少有效工作流轮次'))
       if (workflow.head_sha !== sha) return err(makeError('CONFLICT', 'Actions 工作流属于其他 SHA'))
       if (suiteChecks.every((check) => check.status !== 'completed')) continue
-      const jobs = await this.ciPages(host, `${runsBase}/${workflow.id}/jobs?filter=latest`, 'jobs')
+      const jobs = await this.ciPages(
+        target,
+        `${runsBase}/${workflow.id}/jobs?filter=latest`,
+        'jobs',
+      )
       if (!jobs.ok) return jobs
       const latest = jobs.value as RawActionsJob[]
       for (const check of suiteChecks) {
@@ -1368,7 +1605,7 @@ export class GitHubProvider
         )
           return err(makeError('CONFLICT', 'Actions 检查与当前轮次的 job 不一致'))
       }
-      const reread = await this.request(host, `${runsBase}/${workflow.id}`)
+      const reread = await this.request(target, `${runsBase}/${workflow.id}`)
       if (!reread.ok) return reread
       const verified = reread.value.json as RawActionsRun | null
       if (
@@ -1389,7 +1626,7 @@ export class GitHubProvider
   }
 
   private async commitCheckSnapshot(
-    host: string,
+    target: RemoteTarget,
     slug: string,
     sha: string,
     prNumber?: number,
@@ -1397,8 +1634,8 @@ export class GitHubProvider
   ): Promise<Result<CommitCheckSnapshot>> {
     const commit = `/repos/${slug}/commits/${sha}`
     const [checks, statuses] = await Promise.all([
-      this.ciPages(host, `${commit}/check-runs?filter=all`, 'check_runs'),
-      this.ciPages(host, `${commit}/status`, 'statuses', sha),
+      this.ciPages(target, `${commit}/check-runs?filter=all`, 'check_runs'),
+      this.ciPages(target, `${commit}/status`, 'statuses', sha),
     ])
     if (!checks.ok && !isTransientCiObservation(checks.error)) return checks
     if (!statuses.ok && !isTransientCiObservation(statuses.error)) return statuses
@@ -1413,7 +1650,7 @@ export class GitHubProvider
       candidates.some((check) => check?.app?.slug === 'github-actions')
     ) {
       const observed = await this.ciPages(
-        host,
+        target,
         `/repos/${slug}/actions/runs?head_sha=${sha}`,
         'workflow_runs',
       )
@@ -1524,7 +1761,7 @@ export class GitHubProvider
     if (currentChecks.some(({ conclusion }) => conclusion === 'stale'))
       return err(makeError('CONFLICT', 'check-run 已过期'))
     const verifiedWorkflows = await this.actionsForChecks(
-      host,
+      target,
       slug,
       sha,
       currentChecks,
@@ -1543,13 +1780,13 @@ export class GitHubProvider
   }
 
   private async checkRunAnnotations(
-    host: string,
+    target: RemoteTarget,
     slug: string,
     checkId: number,
     secrets: readonly string[],
   ): Promise<readonly string[]> {
     const response = await this.request(
-      host,
+      target,
       `/repos/${slug}/check-runs/${checkId}/annotations?per_page=20`,
     )
     if (!response.ok || response.value.status !== 200 || !Array.isArray(response.value.json)) {
@@ -1589,7 +1826,7 @@ export class GitHubProvider
   }
 
   private async failedCheckDetails(
-    host: string,
+    target: RemoteTarget,
     slug: string,
     check: RawCheckRun,
     conclusion: string,
@@ -1598,7 +1835,11 @@ export class GitHubProvider
     Pick<RequiredCheckFact, 'failureTitle' | 'failureSummary' | 'failureExcerpt' | 'failedSteps'>
   > {
     if (['success', 'skipped', 'neutral', 'pending'].includes(conclusion)) return {}
-    const secrets = gitAuthSecrets(this.tokenCache.get(host) ?? this.explicitToken?.value)
+    const { tokenKey } = targetIdentity(target)
+    const secrets = [
+      ...gitAuthSecrets(this.tokenCache.get(tokenKey) ?? this.explicitToken?.value),
+      ...collectConfiguredGitHubSecrets(),
+    ]
     const failureTitle =
       typeof check.output?.title === 'string'
         ? sanitizeCiDiagnosticText(check.output.title, secrets, 300)
@@ -1611,7 +1852,7 @@ export class GitHubProvider
       typeof check.output?.text === 'string'
         ? sanitizeCiDiagnosticText(check.output.text, secrets, 1400)
         : ''
-    const annotations = await this.checkRunAnnotations(host, slug, check.id, secrets)
+    const annotations = await this.checkRunAnnotations(target, slug, check.id, secrets)
     let failedSteps: readonly string[] = []
     const suiteId = check.check_suite?.id
     const workflow =
@@ -1619,7 +1860,7 @@ export class GitHubProvider
         ? workflows.get(suiteId)
         : undefined
     if (workflow !== undefined) {
-      const jobs = await this.failedActionsJobs(host, slug, workflow, (value) =>
+      const jobs = await this.failedActionsJobs(target, slug, workflow, (value) =>
         sanitizeCiDiagnosticText(value, secrets, 160),
       )
       const matchingJobs = jobs.filter((job) => job.name === check.name)
@@ -1647,12 +1888,12 @@ export class GitHubProvider
   ): Promise<Result<RequiredCheckSnapshot>> {
     const parsed = parseRemoteUrl(input.remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
     if (!Number.isSafeInteger(input.prNumber) || input.prNumber <= 0)
       return err(makeError('SCHEMA_VIOLATION', `PR 编号无效：${input.prNumber}`))
 
-    const before = await this.pullRequestObservation(host, slug, input.prNumber)
+    const before = await this.pullRequestObservation(parsed.value, slug, input.prNumber)
     if (!before.ok) return before
     if (input.expectedHeadSha !== undefined && input.expectedHeadSha !== before.value.headSha)
       return err(
@@ -1666,18 +1907,22 @@ export class GitHubProvider
     const required = new Set(input.requiredChecks)
     if (required.size > 0) {
       const snapshot = await this.commitCheckSnapshot(
-        host,
+        parsed.value,
         slug,
         before.value.headSha,
         input.prNumber,
         required,
       )
       if (!snapshot.ok) return snapshot
-      const secrets = gitAuthSecrets(this.tokenCache.get(host) ?? this.explicitToken?.value)
+      const { tokenKey } = targetIdentity(parsed.value)
+      const secrets = [
+        ...gitAuthSecrets(this.tokenCache.get(tokenKey) ?? this.explicitToken?.value),
+        ...collectConfiguredGitHubSecrets(),
+      ]
       for (const check of snapshot.value.checks) {
         const conclusion = checkConclusion(check)
         const details = await this.failedCheckDetails(
-          host,
+          parsed.value,
           slug,
           check,
           conclusion,
@@ -1711,7 +1956,7 @@ export class GitHubProvider
       }
     }
 
-    const after = await this.pullRequestObservation(host, slug, input.prNumber)
+    const after = await this.pullRequestObservation(parsed.value, slug, input.prNumber)
     if (!after.ok) return after
     if (
       after.value.headSha !== before.value.headSha ||
@@ -1780,7 +2025,7 @@ export class GitHubProvider
 
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
 
     /** 跨页按 number 去重；Map 保留首次出现的顺序 */
@@ -1798,7 +2043,7 @@ export class GitHubProvider
         per_page: String(LIST_PAGE_SIZE),
         page: String(page),
       })
-      const r = await this.request(host, `/repos/${slug}/issues?${query.toString()}`)
+      const r = await this.request(parsed.value, `/repos/${slug}/issues?${query.toString()}`)
       if (!r.ok) return r
       if (r.value.status !== 200) {
         return err(makeError('WORKSPACE_ERROR', `列出 Issue 返回非预期状态 HTTP ${r.value.status}`))
@@ -1825,7 +2070,7 @@ export class GitHubProvider
   async issueActor(remoteUrl: string): Promise<Result<string>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
-    const response = await this.request(parsed.value.host, '/user')
+    const response = await this.request(parsed.value, '/user')
     if (!response.ok) return response
     const login = (response.value.json as { login?: unknown } | null)?.login
     return response.value.status === 200 && typeof login === 'string'
@@ -1840,13 +2085,13 @@ export class GitHubProvider
   ): Promise<Result<IssueCommentPage>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const comments: IssueComment[] = []
     for (let page = 1; page <= 10; page++) {
       const query = new URLSearchParams({ per_page: '100', page: String(page) })
       if (since !== undefined) query.set('since', since)
       const response = await this.request(
-        host,
+        parsed.value,
         `/repos/${owner}/${repo}/issues/${number}/comments?${query}`,
       )
       if (!response.ok) return response
@@ -1869,8 +2114,8 @@ export class GitHubProvider
   ): Promise<Result<IssueBodySnapshot>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
-    const response = await this.request(host, `/repos/${owner}/${repo}/issues`, {
+    const { owner, repo } = parsed.value
+    const response = await this.request(parsed.value, `/repos/${owner}/${repo}/issues`, {
       method: 'POST',
       body: {
         title: input.title,
@@ -1931,7 +2176,7 @@ export class GitHubProvider
     }
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     for (let page = 1; page <= LIST_MAX_PAGES; page++) {
       const query = new URLSearchParams({
         state: 'open',
@@ -1940,7 +2185,10 @@ export class GitHubProvider
         per_page: String(LIST_PAGE_SIZE),
         page: String(page),
       })
-      const r = await this.request(host, `/repos/${owner}/${repo}/issues?${query.toString()}`)
+      const r = await this.request(
+        parsed.value,
+        `/repos/${owner}/${repo}/issues?${query.toString()}`,
+      )
       if (!r.ok) return r
       if (r.value.status !== 200 || !Array.isArray(r.value.json)) {
         return err(
@@ -1998,11 +2246,15 @@ export class GitHubProvider
   ): Promise<Result<IssueComment>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
-    const response = await this.request(host, `/repos/${owner}/${repo}/issues/${number}/comments`, {
-      method: 'POST',
-      body: { body },
-    })
+    const { owner, repo } = parsed.value
+    const response = await this.request(
+      parsed.value,
+      `/repos/${owner}/${repo}/issues/${number}/comments`,
+      {
+        method: 'POST',
+        body: { body },
+      },
+    )
     if (!response.ok) return response
     const comment = parseIssueComment(response.value.json)
     return response.value.status === 201 && comment !== null
@@ -2018,9 +2270,9 @@ export class GitHubProvider
   ): Promise<Result<IssueComment>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const response = await this.request(
-      host,
+      parsed.value,
       `/repos/${owner}/${repo}/issues/comments/${commentId}`,
       {
         method: 'PATCH',
@@ -2041,10 +2293,11 @@ export class GitHubProvider
   ): Promise<Result<readonly IssueLinkedPullRequestRef[]>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const response = await this.request(
-      host,
+      parsed.value,
       `/repos/${owner}/${repo}/issues/${number}/timeline?per_page=100`,
+      { allowStatuses: [404, 410, 501] },
     )
     if (!response.ok) return response
     if (
@@ -2140,10 +2393,11 @@ export class GitHubProvider
   ): Promise<Result<readonly number[]>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const response = await this.request(
-      host,
+      parsed.value,
       `/repos/${owner}/${repo}/issues/${number}/dependencies/blocked_by?per_page=100`,
+      { allowStatuses: [404, 410, 501] },
     )
     if (!response.ok) return response
     if (
@@ -2181,8 +2435,8 @@ export class GitHubProvider
   ): Promise<Result<void>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
-    const response = await this.request(host, `/repos/${owner}/${repo}/issues/${number}`, {
+    const { owner, repo } = parsed.value
+    const response = await this.request(parsed.value, `/repos/${owner}/${repo}/issues/${number}`, {
       method: 'PATCH',
       body: { state: 'closed', state_reason: reason },
     })
@@ -2195,10 +2449,10 @@ export class GitHubProvider
   async getIssue(remoteUrl: string, issueNumber: number): Promise<Result<IssueInfo>> {
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
-    const { host, owner, repo } = parsed.value
+    const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
 
-    const r = await this.request(host, `/repos/${slug}/issues/${issueNumber}`)
+    const r = await this.request(parsed.value, `/repos/${slug}/issues/${issueNumber}`)
     if (!r.ok) return r
     if (r.value.status !== 200) {
       return err(makeError('WORKSPACE_ERROR', `读取 Issue 返回非预期状态 HTTP ${r.value.status}`))

@@ -30,6 +30,7 @@ import { GitHubProvider } from '../fact/github-provider.js'
 import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
 import { acquireResidentLock, lockErrorMessage } from '../fact/resident-lock.js'
 import { type PollerSignalSource, runPollerForever } from '../ingress/poller.js'
+import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
 import { readRuntimeVersion } from '../shared/runtime-version.js'
 import { parseArgs } from './argv.js'
@@ -442,7 +443,7 @@ export async function serveMain(
       heartbeatMs: positiveInteger(flags, 'heartbeat-ms', DEFAULT_HEARTBEAT_MS),
     })
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
+    const detail = redactError(error)
     await tryRecordServiceHealth({
       component: 'service',
       status: 'BLOCKED',
@@ -479,7 +480,7 @@ export async function serviceStatusMain(argv: readonly string[]): Promise<void> 
       JSON.stringify(await readServiceStatus({ staleAfterMs: staleAfter(flags) }), null, 2),
     )
   } catch (error) {
-    console.error(`service-status: ${error instanceof Error ? error.message : String(error)}`)
+    console.error(`service-status: ${redactError(error)}`)
     process.exitCode = 1
   }
 }
@@ -509,7 +510,7 @@ export async function serviceHealthMain(argv: readonly string[]): Promise<void> 
     }
     if (!status.ok) process.exitCode = 1
   } catch (error) {
-    console.error(`service-health: ${error instanceof Error ? error.message : String(error)}`)
+    console.error(`service-health: ${redactError(error)}`)
     process.exitCode = 1
   }
 }

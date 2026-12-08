@@ -22,7 +22,9 @@ import {
 } from '../execution/model-routing.js'
 import { asRole } from '../fact/db.js'
 import { resolveGitHubToken } from '../fact/github-auth.js'
+import { parseRemoteUrl } from '../fact/github-remote.js'
 import type { CapabilityId, HarnessTier } from '../shared/ids.js'
+import { redactError } from '../shared/redact.js'
 import { parseArgs } from './argv.js'
 import {
   loadEnabledElevatedReviewRepos,
@@ -92,6 +94,10 @@ export interface DoctorReport {
   readonly github: {
     readonly host: string
     readonly credential: 'available' | 'missing'
+    readonly hosts?: readonly {
+      readonly host: string
+      readonly credential: 'available' | 'missing'
+    }[]
   }
   readonly managed_read: {
     readonly supported: boolean
@@ -117,6 +123,7 @@ export interface DoctorDeps {
   readonly now?: () => string
   readonly piModels?: () => unknown
   readonly elevatedReviewRepos?: () => Promise<readonly RepoElevatedReviewProfileCheckInput[]>
+  readonly githubRepos?: () => Promise<readonly { readonly remote_url: string }[]>
 }
 
 interface HarnessSpec {
@@ -580,8 +587,7 @@ function probeHarness(
 }
 
 function safeDetail(error: unknown): string {
-  const text = error instanceof Error ? error.message : String(error)
-  return text.replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgres://***').slice(0, 1000)
+  return redactError(error, [], 1000)
 }
 
 function managedWriteReadiness(
@@ -631,6 +637,24 @@ async function defaultDatabase(): Promise<DoctorDatabase> {
   }
 }
 
+async function loadRegisteredGithubRepoRemotes(): Promise<
+  readonly { readonly remote_url: string }[]
+> {
+  try {
+    return await asRole('keel_control', async (client) => {
+      const result = await client.query<{ remote_url: string }>(
+        `SELECT remote_url
+         FROM repo
+         WHERE provider = 'github' AND enabled = true
+         ORDER BY created_at ASC, id ASC`,
+      )
+      return result.rows
+    })
+  } catch {
+    return []
+  }
+}
+
 export async function collectDoctorReport(
   selectedHarness: HarnessId,
   deps: DoctorDeps = {},
@@ -651,7 +675,48 @@ export async function collectDoctorReport(
     ...databaseRaw,
     detail: databaseRaw.detail === null ? null : safeDetail(databaseRaw.detail),
   }
-  const githubToken = await (deps.githubToken ?? resolveGitHubToken)('github.com')
+  const registeredRemotes =
+    deps.githubRepos !== undefined
+      ? await deps.githubRepos()
+      : database.status === 'ready'
+        ? await loadRegisteredGithubRepoRemotes()
+        : []
+  const registeredHosts = new Set<string>()
+  const unparseableRemotes: string[] = []
+  for (const row of registeredRemotes) {
+    const parsed = parseRemoteUrl(
+      row.remote_url,
+      env.KEEL_GITHUB_ENTERPRISE_HOSTS === undefined
+        ? {}
+        : { enterpriseHosts: env.KEEL_GITHUB_ENTERPRISE_HOSTS },
+    )
+    if (parsed.ok) {
+      const tokenHost =
+        parsed.value.port !== undefined && parsed.value.authority !== undefined
+          ? parsed.value.authority
+          : parsed.value.host
+      registeredHosts.add(tokenHost)
+    } else {
+      unparseableRemotes.push(row.remote_url)
+    }
+  }
+  const probeHosts = registeredHosts.size > 0 ? [...registeredHosts] : ['github.com']
+  const resolveToken = deps.githubToken ?? ((host: string) => resolveGitHubToken(host, { env }))
+  const probedGithubHosts = await Promise.all(
+    probeHosts.map(async (host) => {
+      const token = await resolveToken(host)
+      return {
+        host,
+        credential:
+          token === undefined || token.trim() === ''
+            ? ('missing' as const)
+            : ('available' as const),
+      }
+    }),
+  )
+  const missingGithubHosts = probedGithubHosts.filter((entry) => entry.credential === 'missing')
+  const primaryGithubHost = probedGithubHosts[0]?.host ?? 'github.com'
+  const githubCredentialReady = missingGithubHosts.length === 0
   const platform = deps.platform ?? process.platform
   const git = run('git', ['--version']).ok
   const managedRead = git
@@ -682,7 +747,22 @@ export async function collectDoctorReport(
     warnings.push(
       'managed 写执行目前仅支持 macOS 与 Linux 宿主环境；当前平台无法执行 managed 写阶段。',
     )
-  if (githubToken === undefined) blockers.push('GitHub 凭据不可用，ingress 与 PR 网关会阻断')
+  for (const remote of unparseableRemotes) {
+    blockers.push(
+      `已注册 GitHub 仓库 remote 无法识别：${remote}（自定义 GHES 域名请配置 KEEL_GITHUB_ENTERPRISE_HOSTS）`,
+    )
+  }
+  if (!githubCredentialReady) {
+    if (registeredHosts.size === 0) {
+      blockers.push('GitHub 凭据不可用，ingress 与 PR 网关会阻断')
+    } else {
+      for (const entry of missingGithubHosts) {
+        blockers.push(
+          `GitHub host ${entry.host} 凭据不可用，该 host 下仓库的 ingress 与 PR 网关会阻断`,
+        )
+      }
+    }
+  }
   if (selected.credentials.status === 'unknown')
     warnings.push(`选定 Harness 凭据未验证：${selected.credentials.method}`)
   if (selected.id === 'pi') warnings.push('Pi 兼容烟测不等同原生 Pi managed 写执行验收。')
@@ -723,8 +803,9 @@ export async function collectDoctorReport(
     warnings,
     database,
     github: {
-      host: 'github.com',
-      credential: githubToken === undefined ? 'missing' : 'available',
+      host: primaryGithubHost,
+      credential: githubCredentialReady ? 'available' : 'missing',
+      hosts: probedGithubHosts,
     },
     managed_read: managedRead,
     managed_write: managedWrite,
@@ -785,7 +866,7 @@ ticket 写执行；--scope ticket 只要求写执行。不会调用模型、访�
     else printHuman(report)
     if (!report.ok) process.exitCode = 1
   } catch (error) {
-    console.error(`doctor: ${error instanceof Error ? error.message : String(error)}`)
+    console.error(`doctor: ${redactError(error)}`)
     process.exitCode = 1
   }
 }

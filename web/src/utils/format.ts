@@ -39,8 +39,21 @@ export function repoBrowserUrl(
   if (url.startsWith('https://') || url.startsWith('http://')) {
     return url.replace(/\.git$/i, '')
   }
-  if (provider === 'github' && url.startsWith('git@github.com:')) {
-    return `https://github.com/${url.slice('git@github.com:'.length).replace(/\.git$/i, '')}`
+  if (provider === 'github') {
+    const scp = /^[^@/\s]+@([^:/\s]+):(.+)$/.exec(url)
+    if (scp !== null) {
+      const host = scp[1] as string
+      const path = (scp[2] as string).replace(/\.git$/i, '').replace(/^\/+/, '')
+      return `https://${host}/${path}`
+    }
+    if (url.startsWith('ssh://')) {
+      try {
+        const parsed = new URL(url)
+        return `https://${parsed.hostname}${parsed.pathname.replace(/\.git$/i, '')}`
+      } catch {
+        return null
+      }
+    }
   }
   return null
 }

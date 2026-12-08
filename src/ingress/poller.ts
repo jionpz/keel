@@ -8,9 +8,15 @@
  */
 
 import type { KeelError, Result } from '../contracts/errors.js'
-import { gitAuthSecrets, readTokenFromEnv, redactSecrets } from '../fact/github-auth.js'
+import {
+  collectConfiguredGitHubSecrets,
+  gitAuthSecrets,
+  readTokenFromEnv,
+  redactSecrets,
+} from '../fact/github-auth.js'
 import { type IssueList, issueUrlFor } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
+import { redactSecretsInText } from '../shared/redact.js'
 import {
   parseIssueNumber,
   type ReconcileDeps,
@@ -284,6 +290,7 @@ export async function scanOnce(
       repoOpenIssueNumbers.push(issue.number)
 
       const externalRef = `${slug}#${issue.number}`
+      const claimKey = `${repo.id}#${issue.number}`
       const visibilityCtx: IntakeVisibilityIssueContext = {
         repoId: repo.id,
         remoteUrl: repo.remote_url,
@@ -293,8 +300,8 @@ export async function scanOnce(
         ...(repo.issue_writeback === undefined ? {} : { issueWriteback: repo.issue_writeback }),
       }
 
-      if (claimed.has(externalRef)) continue
-      claimed.add(externalRef)
+      if (claimed.has(claimKey)) continue
+      claimed.add(claimKey)
 
       let managedRedrive: ManagedRedriveCandidate | undefined
       const existingStatus = await deps.managed.workflowStatus(repo.id, externalRef)
@@ -765,8 +772,8 @@ export function interruptibleSleep(ms: number, stop: StopToken): Promise<void> {
 }
 
 export function createSafeDetail(): (detail: string) => string {
-  const secrets = gitAuthSecrets(readTokenFromEnv())
-  return (detail) => redactSecrets(stripUserinfo(detail), secrets)
+  const secrets = [...collectConfiguredGitHubSecrets(), ...gitAuthSecrets(readTokenFromEnv())]
+  return (detail) => redactSecretsInText(redactSecrets(stripUserinfo(detail), secrets), secrets)
 }
 
 function stripUserinfo(text: string): string {

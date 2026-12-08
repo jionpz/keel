@@ -16,7 +16,12 @@ import type { ProjectVerificationRunner } from '../../contracts/project-verifica
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type { Usage } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
-import { gitAuthSecrets, readTokenFromEnv, redactSecrets } from '../../fact/github-auth.js'
+import {
+  collectConfiguredGitHubSecrets,
+  gitAuthSecrets,
+  readTokenFromEnv,
+  redactSecrets,
+} from '../../fact/github-auth.js'
 import type {
   JstackTicketPackage,
   ManagedActionIntent,
@@ -25,6 +30,7 @@ import type {
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { inspectWorkspaceIsolation } from '../../shared/private-git.js'
+import { redactSecretsInText } from '../../shared/redact.js'
 import { matchesProtectedPath } from '../../shared/redline-policy.js'
 import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
 import type { RecoveryBinding, RecoveryFailure, RecoverySelection } from '../recovery-policy.js'
@@ -236,7 +242,8 @@ export function failedChecks(result: unknown): readonly FailedCheck[] {
 }
 
 export function safeVerifyText(text: string): string {
-  return redactSecrets(text, gitAuthSecrets(readTokenFromEnv()))
+  const secrets = [...collectConfiguredGitHubSecrets(), ...gitAuthSecrets(readTokenFromEnv())]
+  return redactSecrets(text, secrets)
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s@]*@/gi, '$1***@')
     .replace(/\b(?:gh[pousr]_[a-z0-9]+|github_pat_[a-z0-9_]+)\b/gi, '***')
     .replace(/\b(authorization:?\s+(?:bearer|basic)\s+)[^\s"'`]+/gi, '$1***')
@@ -673,14 +680,7 @@ export function lastDecisionFromHandoff(
 }
 
 export function sanitizeErrorDetail(raw: string, limit = 1500): string {
-  const redacted = raw
-    .replace(/postgres(?:ql)?:\/\/[^\s"'`]+/gi, 'postgres://***')
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}/gi, '$1***')
-    .replace(
-      /\b(gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,})\b/g,
-      '***',
-    )
-    .trim()
+  const redacted = redactSecretsInText(raw).trim()
   if (redacted.length <= limit) return redacted
   return `${redacted.slice(0, limit - 20)}…[truncated]`
 }

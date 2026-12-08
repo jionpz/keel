@@ -16,7 +16,7 @@ import {
   type ModelHarness,
   type ModelRoutingSettings,
 } from '../execution/model-routing.js'
-import { resolveGitHubToken, type TokenResolver } from '../fact/github-auth.js'
+import { hostTokenEnvKey, resolveGitHubToken, type TokenResolver } from '../fact/github-auth.js'
 
 export const HARNESS_IDS = MODEL_HARNESSES
 export type HarnessId = ModelHarness
@@ -144,14 +144,14 @@ export async function requireGitHubToken(
   }
   const trimmed = token?.trim() ?? ''
   if (trimmed === '') {
-    return err(
-      makeError(
-        'AUTH_FAILED',
-        `${GITHUB_AUTH_HINT}（host: ${targetHost}）。` +
-          `修复方式:\`export KEEL_GITHUB_TOKEN="$(gh auth token --hostname ${targetHost})"\` ` +
-          `或 \`gh auth login --hostname ${targetHost}\``,
-      ),
-    )
+    const hostKey = hostTokenEnvKey(targetHost)
+    const hint =
+      targetHost === 'github.com'
+        ? `修复方式:\`export KEEL_GITHUB_TOKEN="$(gh auth token --hostname ${targetHost})"\` ` +
+          `或 \`gh auth login --hostname ${targetHost}\``
+        : `修复方式:\`export ${hostKey}="$(gh auth token --hostname ${targetHost})"\`、` +
+          `配置 \`KEEL_GITHUB_TOKENS\` / \`GH_ENTERPRISE_TOKEN\` 或 \`gh auth login --hostname ${targetHost}\``
+    return err(makeError('AUTH_FAILED', `${GITHUB_AUTH_HINT}（host: ${targetHost}）。${hint}`))
   }
   return ok(trimmed)
 }
