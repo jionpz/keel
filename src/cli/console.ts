@@ -1275,6 +1275,7 @@ export function createConsoleHandler(
         const sinceParam = url.searchParams.get('since')?.trim() || undefined
         const untilParam = url.searchParams.get('until')?.trim() || undefined
         const runtimeVersionParam = url.searchParams.get('runtimeVersion')?.trim() || undefined
+        const runtimeDigestParam = url.searchParams.get('runtimeDigest')?.trim() || undefined
         const sloHoursRaw = url.searchParams.get('sloHours')?.trim()
         let defaultDeliverySloMs: number | undefined
         if (sloHoursRaw !== undefined && sloHoursRaw !== '') {
@@ -1301,6 +1302,7 @@ export function createConsoleHandler(
           ...(untilParam === undefined ? {} : { until: untilParam }),
           ...(windowDays === undefined ? {} : { windowDays }),
           ...(runtimeVersionParam === undefined ? {} : { runtimeVersion: runtimeVersionParam }),
+          ...(runtimeDigestParam === undefined ? {} : { runtimeDigest: runtimeDigestParam }),
           ...(defaultDeliverySloMs === undefined ? {} : { defaultDeliverySloMs }),
         })
         sendJson(res, 200, report)
@@ -1343,6 +1345,18 @@ export function createConsoleHandler(
                 autonomy: {
                   protocol_version: autonomyReport.protocol_version,
                   verdict: autonomyReport.verdict,
+                  single_version_certification: autonomyReport.single_version_certification,
+                  version_cohorts: autonomyReport.version_cohorts.map((v) => ({
+                    release_key: v.release_key,
+                    runtime_version: v.runtime_version,
+                    runtime_digest: v.runtime_digest,
+                    observed_span_days: v.observed_span_days,
+                    production_authorized_matured_tasks: v.production_authorized_matured_tasks,
+                    mixed_version_task_count: v.mixed_version_task_count,
+                    point_estimate_met: v.point_estimate_met,
+                    wilson_95_ci_lower_bound_met: v.wilson_95_ci_lower_bound_met,
+                    certified: v.certified,
+                  })),
                   window: autonomyReport.window,
                   authorized_cohort: autonomyReport.cohorts.authorized_cohort,
                   all_tasks: autonomyReport.cohorts.all_tasks,

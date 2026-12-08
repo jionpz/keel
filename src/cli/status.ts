@@ -95,8 +95,10 @@ function printRepoQueueStatus(
   )
   if (autonomy !== undefined && autonomy !== null) {
     const auth = autonomy.cohorts.authorized_cohort
+    const allStuck = autonomy.cohorts.all_tasks.permanently_stuck_tasks.count
+    const svc = autonomy.single_version_certification
     console.log(
-      `  autonomy: verdict=${autonomy.verdict} authorized=${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(1)}%) interventions_per_100=${auth.human_interventions_per_100_tasks} stuck=${auth.permanently_stuck_tasks.count} actionable_human=${autonomy.actionable_human_items.length}`,
+      `  autonomy: verdict=${autonomy.verdict} release=${svc.target_release ?? '—'} certified=${svc.certified} authorized=${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(1)}%) interventions_per_100=${auth.human_interventions_per_100_tasks} stuck=${allStuck} actionable_human=${autonomy.actionable_human_items.length}`,
     )
   }
   printActiveItems('running', queue.running)

@@ -1596,6 +1596,61 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(panel.textContent).toContain('启用天问工作树自动重检恢复')
     cleanup()
 
+    // 单版本认证 + 全局 all_tasks 安全红线（authorized_cohort 为 0 但 all_tasks 存在违规时必须标红阻断）
+    const cleanCohort = cohortMetrics
+    const redlineAllTasks = {
+      ...cohortMetrics,
+      total_tasks: 25,
+      permanently_stuck_tasks: { count: 1, task_ids: ['stuck-1'] },
+      cost_and_quality: {
+        ...cohortMetrics.cost_and_quality,
+        unauthorized_high_risk_actions: 1,
+        quality_gate_bypasses: 1,
+      },
+    }
+    render(
+      <OverviewView
+        stats={{
+          days: [],
+          totals: { tasks: 25, tasks_done: 19, runs: 26, cost_usd: '0.25' },
+          autonomy: {
+            protocol_version: 'keel-autonomy-eval-v2',
+            verdict: 'BELOW_TARGET',
+            single_version_certification: {
+              certification_mode: 'target_release',
+              target_release: '0.9.0',
+              target_runtime_version: '0.9.0',
+              target_runtime_digest: null,
+              certified: false,
+              point_estimate_met: true,
+              wilson_95_ci_lower_bound_met: false,
+              meets_sample_threshold: true,
+              mixed_version_tasks: 0,
+            },
+            window: { start: NOW_ISO, end: NOW_ISO, duration_days: 30 },
+            authorized_cohort: cleanCohort,
+            all_tasks: redlineAllTasks,
+            blockers: ['全量任务中存在 1 个永久无出口滞留任务'],
+            next_steps: [],
+            actionable_human_items: [],
+          },
+          generated_at: NOW_ISO,
+        }}
+        statsError={false}
+        items={[]}
+        projects={[]}
+        meta={null}
+        doctor={makeDoctorReport(true)}
+        onSelectItem={vi.fn()}
+        onSelectProject={vi.fn()}
+      />,
+    )
+    const redlinePanel = screen.getByTestId('autonomy-readiness-panel')
+    expect(redlinePanel.textContent).toContain('3 项阻断')
+    expect(redlinePanel.textContent).toContain('卡死 1 · 越权 1 · 门禁绕过 1')
+    expect(redlinePanel.textContent).toContain('0.9.0 · 点估计≥99% · CI下界未达99%')
+    cleanup()
+
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ ok: true, worked: true, result: { status: 'RESCUED' } }), {
         status: 200,

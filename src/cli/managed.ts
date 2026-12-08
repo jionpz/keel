@@ -285,7 +285,7 @@ action-checks [--task TASK_UUID] [--id TARGET_UUID]
 action-check-reobserve TARGET_UUID [--request UUID --revision N --option OPTION]
 rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--statement TEXT] [--valid-from TIME] [--valid-until TIME] [--supersedes UUID]
 supervise-once [--task TASK_UUID] [--repo REPO_UUID] [--harness NAME]
-autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--json]
+autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--runtime-version VER] [--runtime-digest DIGEST] [--json] [--markdown]
 policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有调用路径。
 日常接入与自动执行统一由 keel serve 驱动。`)
       return
@@ -762,6 +762,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
             'until',
             'window-days',
             'runtime-version',
+            'runtime-digest',
             'slo-hours',
             'json',
             'markdown',
@@ -776,6 +777,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         const windowDays =
           windowDaysRaw === undefined ? undefined : positiveInteger(windowDaysRaw, '--window-days')
         const runtimeVersion = optional(flags, 'runtime-version')
+        const runtimeDigest = optional(flags, 'runtime-digest')
         const sloHoursRaw = optional(flags, 'slo-hours')
         const defaultDeliverySloMs =
           sloHoursRaw === undefined
@@ -787,6 +789,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
           ...(until === undefined ? {} : { until }),
           ...(windowDays === undefined ? {} : { windowDays }),
           ...(runtimeVersion === undefined ? {} : { runtimeVersion }),
+          ...(runtimeDigest === undefined ? {} : { runtimeDigest }),
           ...(defaultDeliverySloMs === undefined ? {} : { defaultDeliverySloMs }),
         })
         if (flags.has('json')) {
