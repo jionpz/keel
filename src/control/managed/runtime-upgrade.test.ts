@@ -11,16 +11,18 @@
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { lstatSync, readlinkSync, statSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { asOwner, closePool, connectionString } from '../../fact/db.js'
+import { acquireResidentLock } from '../../fact/resident-lock.js'
 import type { ReleaseManifest } from '../../generated/managed.js'
 import {
   buildReleaseManifest,
@@ -68,13 +70,14 @@ interface StagedBundle {
 const WORKER_SCRIPT = `
 const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
-const { Pool } = require('pg')
+const { Client, Pool } = require('pg')
 
 const installDir = process.env.KEEL_TEST_INSTALL_DIR
 const mode = process.env.KEEL_TEST_WORKER_MODE || 'healthy'
 const manifest = JSON.parse(readFileSync(join(installDir, 'RELEASE_MANIFEST.json'), 'utf8'))
 const dbUrl = process.env.KEEL_DATABASE_URL || process.env.DATABASE_URL
 const pool = new Pool({ connectionString: dbUrl })
+const lockClient = new Client({ connectionString: dbUrl })
 
 async function writeHealth(status, draining) {
   const cp = {
@@ -114,10 +117,17 @@ async function main() {
     exiting = true
     if (timer) clearInterval(timer)
     await writeHealth('RUNNING', true).catch(() => {})
+    await lockClient.end().catch(() => {})
     await pool.end().catch(() => {})
     process.exit(0)
   }
 
+  await lockClient.connect()
+  const lockResult = await lockClient.query(
+    'SELECT pg_try_advisory_lock($1::int, $2::int) AS locked',
+    [0x4b45454c, 3],
+  )
+  if (lockResult.rows[0]?.locked !== true) throw new Error('无法获取 keel-service 测试锁')
   process.on('SIGTERM', () => { void shutdown() })
   process.on('SIGINT', () => { void shutdown() })
 
@@ -131,7 +141,9 @@ async function main() {
 
 main().catch((err) => {
   console.error(err)
-  process.exit(1)
+  void lockClient.end().catch(() => {})
+    .then(() => pool.end().catch(() => {}))
+    .finally(() => process.exit(1))
 })
 `
 
@@ -518,7 +530,7 @@ async function waitForWorkerHealth(
 }
 
 describe('预授权运行时自升级与可验证回滚闭环（#388）', () => {
-  const spawnedPids: number[] = []
+  const spawnedChildren: ChildProcess[] = []
   const tempDirs: string[] = []
 
   beforeEach(async () => {
@@ -529,14 +541,16 @@ describe('预授权运行时自升级与可验证回滚闭环（#388）', () => 
     )
   })
 
-  afterAll(async () => {
-    for (const pid of spawnedPids) {
-      try {
-        process.kill(pid, 'SIGKILL')
-      } catch {
-        // 已退出
-      }
+  afterEach(async () => {
+    for (const child of spawnedChildren.splice(0)) {
+      if (child.exitCode !== null || child.signalCode !== null) continue
+      const exited = once(child, 'exit')
+      child.kill('SIGKILL')
+      await exited
     }
+  })
+
+  afterAll(async () => {
     for (const dir of tempDirs) {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined)
     }
@@ -821,7 +835,7 @@ describe('预授权运行时自升级与可验证回滚闭环（#388）', () => 
 
     // 启动真实 v0.9.0-rc.1 Node service 子进程并等待其写 PG16 worker_health
     const childV1 = await spawnServiceWorker(v1Dir, 'healthy')
-    if (childV1.pid) spawnedPids.push(childV1.pid)
+    spawnedChildren.push(childV1)
     await waitForWorkerHealth(bundle1.manifest.runtime_digest)
 
     const seeded = await seedIncidentAndTicket({
@@ -855,7 +869,6 @@ describe('预授权运行时自升级与可验证回滚闭环（#388）', () => 
     const upgradeId = reqRes.upgradeId!
 
     // 独立执行器履行完整闭环（真 SIGTERM 排空 v1 子进程 -> 真 tar 安装并切换 current -> 拉起真实 v2 子进程 -> 真探针确认 APPLIED）
-    let spawnedV2: ChildProcess | null = null
     let migrationsSeen = 0
     const appliedRow = await runRuntimeUpgradeOnce({
       policyFilePath: policyPath,
@@ -869,9 +882,9 @@ describe('预授权运行时自升级与可验证回滚闭环（#388）', () => 
         expect(content).toContain('SELECT 1')
       },
       startService: async ({ installDir }) => {
-        spawnedV2 = await spawnServiceWorker(installDir, 'healthy')
-        if (spawnedV2.pid) spawnedPids.push(spawnedV2.pid)
-        return spawnedV2.pid === undefined ? {} : { pid: spawnedV2.pid }
+        const childV2 = await spawnServiceWorker(installDir, 'healthy')
+        spawnedChildren.push(childV2)
+        return childV2.pid === undefined ? {} : { pid: childV2.pid }
       },
       runFaultProbe: async ({ loadedDigest, loadedCommit }) => ({
         passed: loadedDigest === bundle2.manifest.runtime_digest && loadedCommit === fixSha,
@@ -882,6 +895,10 @@ describe('预授权运行时自升级与可验证回滚闭环（#388）', () => 
     expect(appliedRow?.id).toBe(upgradeId)
     expect(appliedRow?.status).toBe('APPLIED')
     expect(appliedRow?.to_digest).toBe(bundle2.manifest.runtime_digest)
+    expect(appliedRow?.verification_evidence?.fault_probe).toEqual({
+      status: 'passed',
+      summary: 'post-upgrade fault probe passed',
+    })
     expect(migrationsSeen).toBe(1)
     expect(lstatSync(currentSymlink).isSymbolicLink()).toBe(true)
     expect(resolve(readlinkSync(currentSymlink))).toBe(
@@ -1146,7 +1163,7 @@ describe('预授权运行时自升级与可验证回滚闭环（#388）', () => 
     )
 
     const childV1 = await spawnServiceWorker(v1Dir, 'healthy')
-    if (childV1.pid) spawnedPids.push(childV1.pid)
+    spawnedChildren.push(childV1)
     await waitForWorkerHealth(bundle1.manifest.runtime_digest)
 
     const seeded = await seedIncidentAndTicket({
@@ -1167,7 +1184,7 @@ describe('预授权运行时自升级与可验证回滚闭环（#388）', () => 
         const targetResolved = resolve(readlinkSync(currentSymlink))
         const mode = targetResolved === resolve(v1Dir) ? 'healthy' : 'crash'
         const proc = await spawnServiceWorker(installDir, mode)
-        if (proc.pid) spawnedPids.push(proc.pid)
+        spawnedChildren.push(proc)
         return proc.pid === undefined ? {} : { pid: proc.pid }
       },
     })
@@ -1258,6 +1275,167 @@ describe('预授权运行时自升级与可验证回滚闭环（#388）', () => 
     expect(pausedTask.rows[0]?.last_error).toContain('SYSTEMIC_ISOLATED:')
   })
 
+  it.each([
+    {
+      name: '未配置',
+      probe: undefined,
+      status: 'APPLIED',
+      evidence: { status: 'not_configured' },
+    },
+    {
+      name: '失败',
+      probe: async () => ({ passed: false, summary: '故障仍可复现' }),
+      status: 'ROLLED_BACK',
+      evidence: { status: 'failed', summary: '故障仍可复现' },
+    },
+    {
+      name: '执行异常',
+      probe: async () => {
+        throw new Error('故障探针执行中断')
+      },
+      status: 'ROLLED_BACK',
+      evidence: { status: 'failed', summary: '故障探针执行中断' },
+    },
+  ])('重启对账记录故障探针结果 $name', async ({ probe, status, evidence }) => {
+    const fixSha = '9'.repeat(40)
+    const digest = `sha256:${'b'.repeat(64)}`
+    const seeded = await seedIncidentAndTicket({ fixMergeSha: fixSha, fixMergedReady: true })
+    const queued = await asOwner((c) =>
+      enqueueRuntimeUpgradeInTx(c, {
+        idempotencyKey: `reconcile-probe-${randomUUID()}`,
+        incidentId: seeded.incidentId,
+        component: 'keel',
+        targetRepoId: seeded.targetRepoId,
+        targetRepoAuthority: 'github.com/jionpz/keel',
+        fixMergeSha: fixSha,
+        fromVersion: '0.9.0-rc.1',
+        toVersion: '0.9.0-rc.2',
+        toCommit: fixSha,
+        toDigest: digest,
+        artifactRef: 'test-candidate.tar.gz',
+        artifactSha256: 'e'.repeat(64),
+        authorizationPolicyId: 'p1',
+        authorizationDigest: `sha256:${'d'.repeat(64)}`,
+        actor: 'test',
+        now: BASE_TS,
+      }),
+    )
+    expect(queued.kind).toBe('created')
+    const upgradeId = queued.kind === 'created' ? queued.row.id : ''
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_runtime_upgrade
+         SET status='UNCERTAIN', lease_token=NULL, lease_until=NULL,
+             rollback_snapshot='{"previous_target":"test-previous-release"}'::jsonb
+         WHERE id=$1`,
+        [upgradeId],
+      ),
+    )
+
+    const reconciled = await reconcileUncertainUpgrades({
+      ...(probe === undefined ? {} : { runFaultProbe: probe }),
+      restoreRollback: async () => ({ restored: true, detail: 'test rollback' }),
+      probeHealth: async () => ({
+        healthy: true,
+        loadedDigest: digest,
+        loadedCommit: fixSha,
+        loadedVersion: '0.9.0-rc.2',
+      }),
+    })
+
+    expect(reconciled.find((row) => row.id === upgradeId)?.status).toBe(status)
+    const recorded = (await getRuntimeUpgradeById(upgradeId))?.verification_evidence
+    expect(recorded?.fault_probe).toEqual(evidence)
+    expect(recorded).not.toHaveProperty('probe_summary')
+  })
+
+  it('默认健康探针拒绝陈旧心跳或缺少 keel-service 锁的实载', async () => {
+    const fixSha = '7'.repeat(40)
+    const digest = `sha256:${'c'.repeat(64)}`
+    const seeded = await seedIncidentAndTicket({ fixMergeSha: fixSha, fixMergedReady: true })
+    const serviceLock = await acquireResidentLock('keel-service')
+    expect(serviceLock).not.toBeNull()
+    if (serviceLock === null) throw new Error('测试需要持有 keel-service 锁')
+
+    async function enqueueUncertain(idempotencyKey: string): Promise<string> {
+      const queued = await asOwner((c) =>
+        enqueueRuntimeUpgradeInTx(c, {
+          idempotencyKey,
+          incidentId: seeded.incidentId,
+          component: 'keel',
+          targetRepoId: seeded.targetRepoId,
+          targetRepoAuthority: 'github.com/jionpz/keel',
+          fixMergeSha: fixSha,
+          fromVersion: '0.9.0-rc.1',
+          toVersion: '0.9.0-rc.2',
+          toCommit: fixSha,
+          toDigest: digest,
+          artifactRef: `/tmp/${idempotencyKey}.tar.gz`,
+          artifactSha256: 'c'.repeat(64),
+          authorizationPolicyId: 'p1',
+          authorizationDigest: 'sha256:' + 'd'.repeat(64),
+          actor: 'test',
+          now: BASE_TS,
+        }),
+      )
+      expect(queued.kind).toBe('created')
+      const id = queued.kind === 'created' ? queued.row.id : ''
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_runtime_upgrade
+           SET status='UNCERTAIN', lease_token=NULL, lease_until=NULL,
+               rollback_snapshot='{"previous_target":"/tmp/previous-release"}'::jsonb
+           WHERE id=$1`,
+          [id],
+        ),
+      )
+      return id
+    }
+
+    async function writeServiceHealth(lastSeenAt: string): Promise<void> {
+      await asOwner((c) =>
+        c.query(
+          `INSERT INTO worker_health(name,last_seen_at,status,pid,checkpoint)
+           VALUES ('service',$1,'RUNNING',12345,$2::jsonb)
+           ON CONFLICT (name) DO UPDATE SET last_seen_at=EXCLUDED.last_seen_at,
+             status=EXCLUDED.status,pid=EXCLUDED.pid,checkpoint=EXCLUDED.checkpoint`,
+          [
+            lastSeenAt,
+            JSON.stringify({
+              runtime: {
+                version: '0.9.0-rc.2',
+                source_commit: fixSha,
+                runtime_digest: digest,
+                manifest_status: 'verified',
+              },
+            }),
+          ],
+        ),
+      )
+    }
+
+    try {
+      const staleId = await enqueueUncertain(`stale-heartbeat-${randomUUID()}`)
+      await writeServiceHealth(new Date(Date.now() - 31_000).toISOString())
+      const staleResult = await reconcileUncertainUpgrades({
+        installRoot: '/opt',
+        restoreRollback: async () => ({ restored: true, detail: 'test rollback' }),
+      })
+      expect(staleResult.find((row) => row.id === staleId)?.status).toBe('ROLLED_BACK')
+
+      await serviceLock.release()
+      const noLockId = await enqueueUncertain(`no-service-lock-${randomUUID()}`)
+      await writeServiceHealth(new Date().toISOString())
+      const noLockResult = await reconcileUncertainUpgrades({
+        installRoot: '/opt',
+        restoreRollback: async () => ({ restored: true, detail: 'test rollback' }),
+      })
+      expect(noLockResult.find((row) => row.id === noLockId)?.status).toBe('ROLLED_BACK')
+    } finally {
+      await serviceLock.release()
+    }
+  })
+
   it('5. 故障注入 4, 5, 6：并发升级去重互斥、UNCERTAIN/DRAINING 重启对账、策略缺失/撤销安全等待且不阻塞兄弟工单', async () => {
     const fixSha = '8'.repeat(40)
     const digest = `sha256:${'a'.repeat(64)}`
@@ -1339,6 +1517,10 @@ describe('预授权运行时自升级与可验证回滚闭环（#388）', () => 
     })
     expect(installedAgain).toBe(false)
     expect(reconciled.find((r) => r.id === firstId)?.status).toBe('APPLIED')
+    expect((await getRuntimeUpgradeById(firstId))?.verification_evidence?.fault_probe).toEqual({
+      status: 'passed',
+      summary: 'reconcile ok',
+    })
 
     // 再测试 DRAINING 中途断电（租约已过期）-> 对账走 verified rollback 并结案为 ROLLED_BACK
     const drainCrashRow = await asOwner((c) =>

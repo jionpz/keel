@@ -60,6 +60,15 @@
 是否存在可选组件从 `service` checkpoint 的 `components` 读取，因此
 `--no-ingress` 后遗留的旧 `ingress=STOPPED` 行不会把服务判成不健康。
 
+升级执行器的默认健康探测要求 `keel-service` 锁仍被持有，`service` 心跳在
+最近 30 秒内且处于未排空的 `RUNNING` 状态。升级与重启对账还要核对实载制品
+的 digest 和 commit。
+
+`keel managed upgrade-status --id <id>` 的升级台账在
+`verification_evidence.fault_probe` 记录 `passed`、`failed` 或 `not_configured`。
+`APPLIED` 表示目标制品已实载并通过服务健康探测。原工单恢复仍须满足
+[系统级自愈的四道门禁](./tianwen-supervisor.md#7-跨项目系统级自愈闭环与证据驱动恢复)。
+
 ## 4. 信号与安全边界
 
 `SIGTERM` / `SIGINT` 的处理顺序：

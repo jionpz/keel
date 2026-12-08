@@ -26,8 +26,14 @@ import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { Result } from '../../contracts/errors.js'
 import { asRole } from '../../fact/db.js'
-import { acquireResidentLock, type ResidentLock } from '../../fact/resident-lock.js'
+import {
+  acquireResidentLock,
+  RESIDENT_LOCK_CLASS_ID,
+  RESIDENT_LOCK_OBJ_IDS,
+  type ResidentLock,
+} from '../../fact/resident-lock.js'
 import type { ReleaseManifest } from '../../generated/managed.js'
+import { redactError, redactSecretsInText } from '../../shared/redact.js'
 import {
   analyzeMigrationFiles,
   sha256FileHex,
@@ -220,6 +226,15 @@ function defaultInspectRollbackSnapshot(installRoot: string): {
   }
 }
 
+const SERVICE_LOCK_HELD_SQL = `EXISTS (
+  SELECT 1 FROM pg_locks
+  WHERE locktype='advisory'
+    AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+    AND classid=$1::oid AND objid=$2::oid AND objsubid=2
+    AND mode='ExclusiveLock' AND granted
+)`
+const SERVICE_LOCK_KEY = [RESIDENT_LOCK_CLASS_ID, RESIDENT_LOCK_OBJ_IDS['keel-service']]
+
 async function defaultCheckActiveDrainState(): Promise<ActiveDrainState> {
   return asRole('keel_control', async (c) => {
     const health = await c.query<{
@@ -232,14 +247,8 @@ async function defaultCheckActiveDrainState(): Promise<ActiveDrainState> {
     const pid = typeof pidRaw === 'number' && Number.isFinite(pidRaw) ? pidRaw : null
 
     const lockRes = await c.query<{ held: boolean }>(
-      `SELECT EXISTS(
-         SELECT 1 FROM pg_locks
-         WHERE locktype='advisory'
-           AND database=(SELECT oid FROM pg_database WHERE datname = current_database())
-           AND classid=$1::int
-           AND objid=3
-       ) AS held`,
-      [0x4b45454c],
+      `SELECT ${SERVICE_LOCK_HELD_SQL} AS held`,
+      SERVICE_LOCK_KEY,
     )
     const ticketRes = await c.query<{ cnt: string }>(
       `SELECT count(*)::text AS cnt FROM managed_ticket_task WHERE lease_token IS NOT NULL`,
@@ -264,9 +273,17 @@ async function defaultProbeHealth(): Promise<RuntimeHealthProbeResult> {
   return asRole('keel_control', async (c) => {
     const res = await c.query<{
       status: string
-      pid: number | null
       checkpoint: Record<string, unknown> | null
-    }>(`SELECT status, pid, checkpoint FROM worker_health WHERE name='service' LIMIT 1`)
+      recent_heartbeat: boolean
+      service_lock_held: boolean
+    }>(
+      `SELECT status, checkpoint,
+         last_seen_at BETWEEN statement_timestamp() - interval '30 seconds'
+           AND statement_timestamp() AS recent_heartbeat,
+         ${SERVICE_LOCK_HELD_SQL} AS service_lock_held
+       FROM worker_health WHERE name='service' LIMIT 1`,
+      SERVICE_LOCK_KEY,
+    )
     const row = res.rows[0]
     if (row === undefined) {
       return {
@@ -290,6 +307,8 @@ async function defaultProbeHealth(): Promise<RuntimeHealthProbeResult> {
     const healthy =
       row.status === 'RUNNING' &&
       !draining &&
+      row.recent_heartbeat &&
+      row.service_lock_held &&
       manifestStatus === 'verified' &&
       loadedDigest !== null &&
       loadedCommit !== null
@@ -298,7 +317,7 @@ async function defaultProbeHealth(): Promise<RuntimeHealthProbeResult> {
       loadedDigest,
       loadedCommit,
       loadedVersion,
-      detail: `status=${row.status} draining=${draining} manifest=${manifestStatus ?? 'missing'}`,
+      detail: `status=${row.status} draining=${draining} manifest=${manifestStatus ?? 'missing'} recent_heartbeat=${row.recent_heartbeat} service_lock_held=${row.service_lock_held}`,
     }
   })
 }
@@ -389,10 +408,31 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
 }
 
+type FaultProbeEvidence =
+  | { readonly status: 'not_configured' }
+  | { readonly status: 'passed' | 'failed'; readonly summary: string }
+
+async function observeFaultProbe(
+  probe: RuntimeUpgradeExecutorDeps['runFaultProbe'],
+  input: Parameters<NonNullable<RuntimeUpgradeExecutorDeps['runFaultProbe']>>[0],
+): Promise<FaultProbeEvidence> {
+  if (probe === undefined) return { status: 'not_configured' }
+  try {
+    const result = await probe(input)
+    return {
+      status: result.passed ? 'passed' : 'failed',
+      summary: redactSecretsInText(result.summary),
+    }
+  } catch (error) {
+    return { status: 'failed', summary: redactError(error) }
+  }
+}
+
 async function executeVerifiedRollback(input: {
   readonly upgrade: RuntimeUpgradeRow
   readonly leaseToken: string
   readonly reason: string
+  readonly faultProbe?: FaultProbeEvidence
   readonly installRoot: string
   readonly currentSymlink: string
   readonly previousTarget: string | null
@@ -410,6 +450,9 @@ async function executeVerifiedRollback(input: {
     actor: 'keel-upgrade-executor',
     eventType: 'RuntimeUpgradeRollingBack',
     lastError: input.reason,
+    ...(input.faultProbe === undefined
+      ? {}
+      : { verificationEvidence: { fault_probe: input.faultProbe } }),
     eventPayload: { reason: input.reason },
     now: rbNow,
   })
@@ -536,6 +579,7 @@ export async function executeRuntimeUpgradeRun(
       claimed.status === 'MIGRATING' ||
       claimed.status === 'ROLLING_BACK'
     ) {
+      let faultProbe: FaultProbeEvidence | undefined
       if (claimed.status !== 'ROLLING_BACK' && claimed.status !== 'DRAINING') {
         const prober = deps.probeHealth ?? defaultProbeHealth
         const hp = await prober({
@@ -547,14 +591,12 @@ export async function executeRuntimeUpgradeRun(
           hp.loadedDigest === claimed.to_digest &&
           hp.loadedCommit === claimed.to_commit
         ) {
-          const probeOk = deps.runFaultProbe
-            ? await deps.runFaultProbe({
-                upgrade: claimed,
-                loadedDigest: hp.loadedDigest,
-                loadedCommit: hp.loadedCommit,
-              })
-            : { passed: true, summary: '重启对账确认新版本已生效且无异常' }
-          if (probeOk.passed) {
+          faultProbe = await observeFaultProbe(deps.runFaultProbe, {
+            upgrade: claimed,
+            loadedDigest: hp.loadedDigest,
+            loadedCommit: hp.loadedCommit,
+          })
+          if (faultProbe.status !== 'failed') {
             return transitionRuntimeUpgradeState({
               upgradeId: claimed.id,
               leaseToken,
@@ -565,7 +607,8 @@ export async function executeRuntimeUpgradeRun(
                 reconciled_from: claimed.status,
                 loaded_digest: hp.loadedDigest,
                 loaded_commit: hp.loadedCommit,
-                probe_summary: probeOk.summary,
+                fault_probe: faultProbe,
+                ...(faultProbe.status === 'passed' ? { probe_summary: faultProbe.summary } : {}),
                 verified_at: now(),
               },
               completed: true,
@@ -577,7 +620,11 @@ export async function executeRuntimeUpgradeRun(
       return executeVerifiedRollback({
         upgrade: claimed,
         leaseToken,
-        reason: `服务重启后对账发现未完成状态 (${claimed.status}) 且目标制品未健康生效`,
+        reason:
+          faultProbe?.status === 'failed'
+            ? `重启对账发现原故障探针失败：${faultProbe.summary}`
+            : `服务重启后对账发现未完成状态 (${claimed.status}) 且目标制品未健康生效`,
+        ...(faultProbe === undefined ? {} : { faultProbe }),
         installRoot,
         currentSymlink,
         previousTarget,
@@ -879,27 +926,26 @@ export async function executeRuntimeUpgradeRun(
       })
     }
 
-    if (deps.runFaultProbe !== undefined) {
-      const probe = await deps.runFaultProbe({
-        upgrade: claimed,
-        loadedDigest: matchedHealth.loadedDigest ?? candidate.manifest.runtime_digest,
-        loadedCommit: matchedHealth.loadedCommit ?? candidate.manifest.source_commit,
+    const faultProbe = await observeFaultProbe(deps.runFaultProbe, {
+      upgrade: claimed,
+      loadedDigest: matchedHealth.loadedDigest ?? candidate.manifest.runtime_digest,
+      loadedCommit: matchedHealth.loadedCommit ?? candidate.manifest.source_commit,
+    })
+    if (faultProbe.status === 'failed') {
+      return executeVerifiedRollback({
+        upgrade: { ...claimed, rollback_snapshot: rollbackSnapshot },
+        leaseToken,
+        reason: `新版本实载后原故障探针仍失败：${faultProbe.summary}`,
+        faultProbe,
+        installRoot,
+        currentSymlink,
+        previousTarget: rollbackInfo.previousTarget,
+        healthTimeoutSeconds: healthTimeoutSec,
+        healthPollIntervalMs: healthPollMs,
+        cooldownSeconds: cooldownSec,
+        now,
+        deps,
       })
-      if (!probe.passed) {
-        return executeVerifiedRollback({
-          upgrade: { ...claimed, rollback_snapshot: rollbackSnapshot },
-          leaseToken,
-          reason: `新版本实载后原故障探针仍失败：${probe.summary}`,
-          installRoot,
-          currentSymlink,
-          previousTarget: rollbackInfo.previousTarget,
-          healthTimeoutSeconds: healthTimeoutSec,
-          healthPollIntervalMs: healthPollMs,
-          cooldownSeconds: cooldownSec,
-          now,
-          deps,
-        })
-      }
     }
 
     return transitionRuntimeUpgradeState({
@@ -913,6 +959,7 @@ export async function executeRuntimeUpgradeRun(
         loaded_commit: matchedHealth.loadedCommit ?? candidate.manifest.source_commit,
         loaded_digest: matchedHealth.loadedDigest ?? candidate.manifest.runtime_digest,
         artifact_sha256: candidate.archiveSha256,
+        fault_probe: faultProbe,
         verified_at: now(),
       },
       completed: true,
