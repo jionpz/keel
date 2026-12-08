@@ -89,7 +89,6 @@ import {
   listDelegationPoliciesInTx,
   openDecisionRequestForTicket,
   readDecisionResolution,
-  resolveDecisionRequestByHumanInTx,
   resolveTianwenProposalInTx,
   submitTianwenProposalInTx,
   supersedeDecisionRequestForReevalInTx,
@@ -175,7 +174,6 @@ import {
 import {
   assertManagedTicketStatusTransition,
   expectedInputCommit,
-  listManagedTicketStages,
   listManagedTicketStagesInTx,
   objectRecord,
   ticketEvent,
@@ -196,8 +194,6 @@ import {
 } from './workflow-store.js'
 
 export const MAX_SUPERVISOR_RESCUES_PER_FINGERPRINT = 2
-export const MAX_SUPERVISOR_RESCUES_PER_TASK = 3
-export const MAX_OPEN_SYSTEMIC_ISSUES_PER_REPO = 3
 export const SUPERVISOR_ACTION_CATEGORY = 'supervisor_recovery'
 export const SUPERVISOR_DECISION_KEY = 'supervisor.rescue'
 
@@ -432,12 +428,10 @@ const DEFAULT_SUPERVISOR_PAGE_SIZE = 32
 const MAX_SUPERVISOR_PAGE_SIZE = 128
 
 const supervisorScanCursors = new Map<string, SupervisorScanCursor>()
-const systemicScanCursors = new Map<string, SupervisorScanCursor>()
 const lastServedFairness = new Map<string, { readonly repoId: string; readonly bucket: string }>()
 
 export function resetSupervisorScanCursor(): void {
   supervisorScanCursors.clear()
-  systemicScanCursors.clear()
   lastServedFairness.clear()
 }
 
@@ -1384,8 +1378,7 @@ async function tryDeterministicRecovery(
         latestOb.action === 'merge_pr' &&
         mergeGate !== null
       ) {
-        const trigger = locked.status === 'MERGING' ? 'MergePrSucceeded' : 'MergePrSucceeded'
-        assertManagedTicketStatusTransition(locked.status, 'MERGED', trigger)
+        assertManagedTicketStatusTransition(locked.status, 'MERGED', 'MergePrSucceeded')
         await c.query(
           `UPDATE managed_ticket_task
            SET status='MERGED', control_generation=$2, lease_token=NULL, lease_until=NULL,
@@ -2356,16 +2349,70 @@ async function tryDeterministicRecovery(
               return { action: 'escalate_invalid_auth' as const, status: 'WAITING_HUMAN' as const }
             }
 
-            await c.query(
-              `UPDATE managed_check_target
-               SET status='PENDING',
-                   failure_kind=NULL,
-                   next_attempt_at=$2,
-                   reobserve_deadline_at=$2::timestamptz + GREATEST(deadline_at - created_at, interval '60 seconds'),
-                   updated_at=$2
-               WHERE id=$1`,
-              [target.id, now],
-            )
+            if (target.status === 'FAILED' && target.reobserve_deadline_at === null) {
+              await c.query(
+                `UPDATE managed_check_target
+                 SET status='CHECKING',
+                     failure_kind=NULL,
+                     last_error=NULL,
+                     next_attempt_at=$2,
+                     reobserve_deadline_at=$2::timestamptz + GREATEST(deadline_at - created_at, interval '60 seconds'),
+                     updated_at=$2
+                 WHERE id=$1`,
+                [target.id, now],
+              )
+            } else if (target.status === 'PENDING' || target.status === 'CHECKING') {
+              await c.query(
+                `UPDATE managed_check_target
+                 SET next_attempt_at=$2,
+                     updated_at=$2
+                 WHERE id=$1`,
+                [target.id, now],
+              )
+            } else if (target.status === 'FAILED') {
+              assertManagedTicketStatusTransition(locked.status, 'FAILED', 'SupervisorFailTicket')
+              const nextGen = Number(locked.control_generation) + 1
+              const finalExit: NonBusinessExitMetadata = {
+                ...lockedExit,
+                next_retry_at: null,
+                exited_at: now,
+                reason: `${lockedExit.reason}（check target 一次性重观测配额已耗尽）`.slice(
+                  0,
+                  2000,
+                ),
+              }
+              const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
+                clearActiveRescue: true,
+                clearFailover: true,
+                nonBusinessExit: finalExit,
+              })
+              await c.query(
+                `UPDATE managed_ticket_task
+                 SET status='FAILED',
+                     pending_decision_id=NULL,
+                     pending_decision_revision=NULL,
+                     control_generation=$2,
+                     lease_token=NULL,
+                     lease_until=NULL,
+                     last_error=$3,
+                     handoff=$4::jsonb,
+                     updated_at=$5
+                 WHERE id=$1`,
+                [locked.id, nextGen, finalExit.reason, nextHandoff, now],
+              )
+              await isolateWorkflowNodeOnNonBusinessExitInTx(c, locked.id, finalExit.reason, now)
+              await ticketEvent(c, locked.id, 'ManagedNonBusinessExit', {
+                code: lockedExit.code,
+                attribution: lockedExit.attribution,
+                reason: finalExit.reason,
+                retryCondition: lockedExit.retry_condition,
+                cooldownAttempts: lockedExit.cooldown_attempts,
+                status: 'FAILED',
+                controlGeneration: nextGen,
+                trigger: 'reobserve_budget_consumed',
+              })
+              return { action: 'non_business_exit_failed' as const, status: 'FAILED' as const }
+            }
             assertManagedTicketStatusTransition(locked.status, 'PR_OPENED', 'ReconcilePrOpened')
             const updatedExit: NonBusinessExitMetadata = {
               ...lockedExit,
@@ -2407,7 +2454,9 @@ async function tryDeterministicRecovery(
               detail:
                 outcome.status === 'PR_OPENED'
                   ? 'checks 冷却到期且授权有效，已重新入队 PR_OPENED 观测 required checks'
-                  : 'checks 冷却到期但授权已失效，按红线升级 WAITING_HUMAN',
+                  : outcome.status === 'FAILED'
+                    ? 'checks 重观测一次性配额已耗尽，按非业务退出安全终结为 FAILED'
+                    : 'checks 冷却到期但授权已失效，按红线升级 WAITING_HUMAN',
             }
           }
         }
@@ -2539,7 +2588,7 @@ function buildSanitizedDiagnosisContext(input: {
   readonly ticketPackage: JstackTicketPackage
   readonly anomaly: LivenessAnomalyKind
   readonly assessment: TicketResumeWorktreeAssessment | null
-  readonly stages: Awaited<ReturnType<typeof listManagedTicketStages>>
+  readonly stages: Awaited<ReturnType<typeof listManagedTicketStagesInTx>>
   readonly workflowScopePaths: readonly string[] | null
   readonly parentAcceptance?: readonly string[] | null
   readonly policies: readonly DelegationPolicyVersion[]
@@ -4484,7 +4533,8 @@ export async function tickTianwenSupervisor(
             task.id,
             `自适应监督救援达到停机条件：${budgetDecision.exit_condition}`,
             prepTime,
-          ).catch(() => undefined)
+            { taskAlreadyLocked: true },
+          )
           if (task.status === 'RUNNING') {
             await c.query(
               `UPDATE managed_ticket_stage
@@ -4701,7 +4751,7 @@ export async function tickTianwenSupervisor(
       const pkgParsed = validateTicketPackage(pkgRow?.body)
       if (!pkgParsed.ok) return { kind: 'error' as const, error: pkgParsed.error }
 
-      const stages = await listManagedTicketStages(task.id)
+      const stages = await listManagedTicketStagesInTx(c, task.id)
       const observedFacts = await readTaskObservedFacts(c, task.id, task.repo_id)
       const memory = await retrieveActiveProjectDecisionsInTx(c, {
         project_id: task.repo_id,
@@ -5002,14 +5052,32 @@ export async function tickTianwenSupervisor(
       const failureCategory = classifyTianwenFailure(failureError)
 
       if (failureCategory === 'semantic_or_authority_violation') {
+        let settledConflict = false
         await asRole('keel_control', async (c) => {
+          const wfLock = await lockWorkflowForTaskResumeInTx(c, prepared.task.id)
+          if (!wfLock.ok) {
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET lease_token=NULL, lease_until=NULL, updated_at=$2
+               WHERE id=$1 AND lease_token=$3`,
+              [prepared.task.id, settleTime, attemptId],
+            )
+            return
+          }
           const locked = (
             await c.query<ManagedTicketTask>(
               'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
               [prepared.task.id],
             )
           ).rows[0]
-          if (locked === undefined || locked.lease_token !== attemptId) return
+          if (
+            locked === undefined ||
+            locked.lease_token !== attemptId ||
+            Number(locked.control_generation) !== prepared.controlGeneration
+          ) {
+            return
+          }
+          settledConflict = true
           const resolved = await escalateDecisionRequestInTx(
             c,
             prepared.request.id,
@@ -5045,6 +5113,9 @@ export async function tickTianwenSupervisor(
             escalated: resolved.ok,
           })
         })
+        if (!settledConflict) {
+          return ok(null)
+        }
         recordServed(candidate)
         return ok({
           kind: 'rejected',
@@ -5580,23 +5651,50 @@ export async function tickTianwenSupervisor(
         switch (plan.recommended_action) {
           case 'reobserve_checks': {
             const target = (
-              await c.query<{ id: string; deadline_at: string; created_at: string }>(
-                `SELECT id, deadline_at, created_at FROM managed_check_target
-               WHERE task_id=$1 ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`,
+              await c.query<{
+                id: string
+                status: string
+                reobserve_deadline_at: string | null
+                deadline_at: string
+                created_at: string
+              }>(
+                `SELECT id, status, reobserve_deadline_at::text, deadline_at::text, created_at::text
+                 FROM managed_check_target
+                 WHERE task_id=$1 ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`,
                 [locked.id],
               )
             ).rows[0]
             if (target === undefined) {
               return rejectActionWithAudit('当前任务没有绑定的 managed_check_target，无法重观测')
             }
-            await c.query(
-              `UPDATE managed_check_target
-             SET status='CHECKING', next_attempt_at=$2,
-                 reobserve_deadline_at=($2::timestamptz + ($3::timestamptz - $4::timestamptz)),
-                 updated_at=$2
-             WHERE id=$1`,
-              [target.id, settleTime, target.deadline_at, target.created_at],
-            )
+            if (
+              (target.status === 'FAILED' && target.reobserve_deadline_at !== null) ||
+              target.status === 'READY'
+            ) {
+              return rejectActionWithAudit(
+                '该 check target 的一次性重观测配额已耗尽或已就绪，无法再次重观测',
+              )
+            }
+            if (target.status === 'FAILED' && target.reobserve_deadline_at === null) {
+              await c.query(
+                `UPDATE managed_check_target
+                 SET status='CHECKING',
+                     failure_kind=NULL,
+                     next_attempt_at=$2,
+                     reobserve_deadline_at=($2::timestamptz + GREATEST($3::timestamptz - $4::timestamptz, interval '60 seconds')),
+                     updated_at=$2
+                 WHERE id=$1`,
+                [target.id, settleTime, target.deadline_at, target.created_at],
+              )
+            } else {
+              await c.query(
+                `UPDATE managed_check_target
+                 SET next_attempt_at=$2,
+                     updated_at=$2
+                 WHERE id=$1`,
+                [target.id, settleTime],
+              )
+            }
             assertManagedTicketStatusTransition(locked.status, 'CHECKING', 'SupervisorReobserve')
             await c.query(
               `UPDATE managed_ticket_task
@@ -6281,7 +6379,8 @@ export async function tickTianwenSupervisor(
               locked.id,
               `受控重规划子工作流 ${spawned.value.childWorkflowId} 已接管执行`,
               settleTime,
-            ).catch(() => undefined)
+              { taskAlreadyLocked: true },
+            )
             assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
             const replanErr = `${REPLAN_CHILD_ERROR_PREFIX}${spawned.value.childWorkflowId}`
             await c.query(
@@ -6341,7 +6440,8 @@ export async function tickTianwenSupervisor(
               locked.id,
               `天问监督${targetStatus === 'CANCELLED' ? '隔离取消' : '安全终结'}：${plan.root_cause_code}`,
               settleTime,
-            ).catch(() => undefined)
+              { taskAlreadyLocked: true },
+            )
             assertManagedTicketStatusTransition(
               locked.status,
               targetStatus,
@@ -6565,24 +6665,4 @@ async function invalidateNodeEvidenceIfBound(
   if (node !== null) {
     await invalidateNodeEvidence(c, node.workflow_id, node.id, reason, stages)
   }
-}
-
-/** 测试或运维按需直写监督请求由人工覆盖（保持兼容决定协议）。 */
-export async function resolveSupervisorHumanEscalationInTx(
-  c: PoolClient,
-  input: {
-    readonly requestId: string
-    readonly revision: number
-    readonly optionIndex?: number
-    readonly rationale: string
-    readonly now: string
-  },
-): Promise<DecisionResolution> {
-  return resolveDecisionRequestByHumanInTx(c, {
-    requestId: input.requestId,
-    revision: input.revision,
-    optionIndex: input.optionIndex ?? 0,
-    rationale: input.rationale,
-    now: input.now,
-  })
 }

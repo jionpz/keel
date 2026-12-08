@@ -21,6 +21,7 @@ export async function blockPendingActionsInTx(
   opts?: {
     readonly rejectStatuses?: readonly string[]
     readonly skipStatuses?: readonly string[]
+    readonly taskAlreadyLocked?: boolean
   },
 ): Promise<ManagedActionControlBoundary> {
   const rows = await c.query<{
@@ -28,16 +29,25 @@ export async function blockPendingActionsInTx(
     status: string
     permit_id: string | null
   }>(
-    `SELECT o.id,o.status,o.permit_id
-     FROM managed_action_outbox o
-     JOIN managed_action_intent i ON i.id=o.action_intent_id
-     WHERE i.task_id=$1 AND o.status IN ('PENDING','LEASED','EXECUTING')
-     ORDER BY o.id
-     FOR UPDATE OF o`,
+    opts?.taskAlreadyLocked === true
+      ? `SELECT o.id,o.status,o.permit_id
+         FROM managed_action_outbox o
+         JOIN managed_action_intent i ON i.id=o.action_intent_id
+         WHERE i.task_id=$1 AND o.status IN ('PENDING','LEASED','EXECUTING')
+         ORDER BY o.id
+         FOR UPDATE OF o SKIP LOCKED`
+      : `SELECT o.id,o.status,o.permit_id
+         FROM managed_action_outbox o
+         JOIN managed_action_intent i ON i.id=o.action_intent_id
+         WHERE i.task_id=$1 AND o.status IN ('PENDING','LEASED','EXECUTING')
+         ORDER BY o.id
+         FOR UPDATE OF o`,
     [taskId],
   )
   const task = await c.query<{ id: string; status: string }>(
-    'SELECT id,status FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+    opts?.taskAlreadyLocked === true
+      ? 'SELECT id,status FROM managed_ticket_task WHERE id=$1'
+      : 'SELECT id,status FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
     [taskId],
   )
   const lockedTask = task.rows[0]
