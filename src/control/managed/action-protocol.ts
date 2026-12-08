@@ -42,6 +42,8 @@ export function actionTargetDigest(
       Pick<
         ManagedActionIntent,
         | 'action'
+        | 'base_sha'
+        | 'integration_tree_sha'
         | 'pr_number'
         | 'merge_method'
         | 'delete_branch'
@@ -55,6 +57,10 @@ export function actionTargetDigest(
     remote_url: intent.remote_url,
     base_branch: intent.base_branch,
     head_branch: intent.head_branch,
+    ...(intent.base_sha === undefined ? {} : { base_sha: intent.base_sha }),
+    ...(intent.integration_tree_sha === undefined
+      ? {}
+      : { integration_tree_sha: intent.integration_tree_sha }),
     pr_title: intent.pr_title,
     pr_body: intent.pr_body,
     environment: intent.environment,

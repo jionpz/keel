@@ -9,6 +9,11 @@ export const MANAGED_TICKET_CI_REWORK_LIMIT = 2
 export const MANAGED_TICKET_HEAD_DRIFT_LIMIT = 3
 export const MANAGED_HEAD_DRIFT_BACKOFF_SECONDS = [0, 15, 60] as const
 
+/** 纯机械 base 前移同步与真实代码冲突同步的独立预算（不混淆健康主干推进与代码返工）。 */
+export const MANAGED_PURE_BASE_SYNC_LIMIT = 8
+export const MANAGED_MERGE_CONFLICT_SYNC_LIMIT = 2
+export const MANAGED_MERGE_QUEUE_LEASE_SECONDS = 300
+
 /**
  * 执行租约秒数 = 单次运行的最长墙钟 + 清理等待 + 60 秒余量。
  *

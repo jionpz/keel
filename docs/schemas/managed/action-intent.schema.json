@@ -96,6 +96,14 @@
       "type": "string",
       "pattern": "^[a-f0-9]{40}$"
     },
+    "base_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "integration_tree_sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
     "diff_digest": {
       "type": "string",
       "pattern": "^[a-f0-9]{64}$"

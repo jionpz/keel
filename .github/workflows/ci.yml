@@ -4,6 +4,7 @@ name: CI
 # Do not run push on every feature branch: it duplicates PR runs for the same SHA.
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
@@ -11,9 +12,9 @@ on:
 permissions:
   contents: read
 
-# Stop obsolete PR checks, but never cancel the integrated main commit's checks.
+# Stop obsolete PR checks, never cancel merge_group or integrated main commits.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'merge_group' && format('mg-{0}', github.event.merge_group.head_sha) || format('push-{0}-{1}', github.ref, github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

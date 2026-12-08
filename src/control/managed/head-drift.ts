@@ -877,7 +877,7 @@ async function adoptHeadDriftCommitsInTx(input: {
       ? {
           infra_backoff: {
             seconds: input.backoffSeconds,
-            resume_after: new Date(
+            retry_after: new Date(
               Date.parse(input.now) + input.backoffSeconds * 1000,
             ).toISOString(),
             reason: 'PR_HEAD_DRIFT',

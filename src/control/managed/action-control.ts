@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg'
 import { makeError } from '../../contracts/errors.js'
+import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { ticketEvent } from './ticket-store.js'
 
 export interface ManagedActionControlBoundary {
@@ -71,6 +72,9 @@ export async function blockPendingActionsInTx(
        AND p.status='VALID'`,
     [taskId],
   )
+  if (executingOutboxIds.length === 0) {
+    await releaseMergeQueueSlotInTx(c, { holderTaskId: taskId })
+  }
   if (blockedOutboxIds.length > 0) {
     await ticketEvent(c, taskId, 'ManagedActionBlockedByControl', {
       reason,

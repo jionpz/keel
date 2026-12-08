@@ -31,8 +31,11 @@ export interface PullRequestState {
   readonly closedAt: string | null
   /** PR 当前 head SHA；响应缺失时为 null */
   readonly headSha: string | null
+  /** PR 目标 base 分支当前 SHA；响应缺失时为 null */
+  readonly baseSha?: string | null
   readonly headBranch?: string
   readonly baseBranch?: string
+  readonly mergeable?: boolean | null
   /** GitHub 返回的 mergeable_state（例如 clean / behind / dirty / blocked） */
   readonly mergeableState?: string | null
 }

@@ -25,13 +25,15 @@ import { normalizeTrustedSpecAuthors } from '../trusted-comments.js'
 import type { ActionAuthorization } from './action-authorization.js'
 import { actionTargetDigest } from './action-protocol.js'
 import { insertCheckTarget } from './check-store.js'
+import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { lockWorkflowForTaskResumeInTx, syncWorkflowOnTaskResumeInTx } from './workflow-store.js'
 
 const INTENT_JSON = `jsonb_strip_nulls(to_jsonb(i)) AS body
   FROM (
     SELECT id, '1.0'::text AS schema_version, project_id, repo_id, task_id, action,
-      remote_url, base_branch, head_branch, head_sha, diff_digest, environment,
+      remote_url, base_branch, head_branch, head_sha, base_sha, integration_tree_sha,
+      diff_digest, environment,
       reversibility, affected_resources, pr_title, pr_body, project_required_checks,
       pr_number, merge_method, delete_branch, review_evidence_digest, check_evidence_digest,
       CASE WHEN decision_request_id IS NULL THEN NULL ELSE jsonb_build_object(
@@ -126,6 +128,8 @@ export interface EnqueueActionInput {
   readonly base_branch: string
   readonly head_branch: string
   readonly head_sha: string
+  readonly base_sha?: string
+  readonly integration_tree_sha?: string
   readonly diff_digest: string
   readonly environment: ManagedActionIntent['environment']
   readonly reversibility: ManagedActionIntent['reversibility']
@@ -161,13 +165,13 @@ export async function enqueueActionIntent(
   await c.query(
     `INSERT INTO managed_action_intent(
       id,task_id,project_id,repo_id,action,remote_url,base_branch,head_branch,
-      head_sha,diff_digest,environment,reversibility,affected_resources,
+      head_sha,base_sha,integration_tree_sha,diff_digest,environment,reversibility,affected_resources,
       pr_title,pr_body,decision_request_id,decision_request_revision,
       decision_resolution_id,decision_digest,idempotency_key,created_at,project_required_checks,
       pr_number,merge_method,delete_branch,review_evidence_digest,check_evidence_digest
     ) VALUES(
-      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,
-      $16,$17,$18,$19,$20,$21,$22::jsonb,$23,$24,$25,$26,$27
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,
+      $18,$19,$20,$21,$22,$23,$24::jsonb,$25,$26,$27,$28,$29
     )`,
     [
       intentId,
@@ -179,6 +183,8 @@ export async function enqueueActionIntent(
       input.base_branch,
       input.head_branch,
       input.head_sha,
+      input.base_sha ?? null,
+      input.integration_tree_sha ?? null,
       input.diff_digest,
       input.environment,
       input.reversibility,
@@ -785,6 +791,13 @@ export async function blockAction(
     )
     if (updated.rows[0] === undefined)
       return err(makeError('CONFLICT', 'action outbox lease 已过期或被其他 gateway 替代'))
+    if (claim.intent.action === 'merge_pr') {
+      await releaseMergeQueueSlotInTx(c, {
+        repoId: claim.intent.repo_id,
+        baseBranch: claim.intent.base_branch,
+        holderTaskId: claim.intent.task_id,
+      })
+    }
     await pauseActionTaskIfInGatewayInTx(c, claim.intent.task_id, `ACTION_BLOCKED: ${reason}`, now)
     await ticketEvent(c, claim.intent.task_id, 'ManagedActionBlocked', {
       outboxId: claim.outbox.id,
@@ -919,6 +932,13 @@ export async function settleActionFailure(
          WHERE id=$1 AND status='VALID'`,
         [permit.id],
       )
+      if (claim.intent.action === 'merge_pr') {
+        await releaseMergeQueueSlotInTx(c, {
+          repoId: claim.intent.repo_id,
+          baseBranch: claim.intent.base_branch,
+          holderTaskId: claim.intent.task_id,
+        })
+      }
     }
     if (options.pauseTask !== false) {
       await pauseActionTaskIfInGatewayInTx(
@@ -1026,6 +1046,13 @@ export async function markReconciledFailure(
          WHERE id=$1 AND status='VALID'`,
         [claim.outbox.permit_id],
       )
+    }
+    if (claim.intent.action === 'merge_pr') {
+      await releaseMergeQueueSlotInTx(c, {
+        repoId: claim.intent.repo_id,
+        baseBranch: claim.intent.base_branch,
+        holderTaskId: claim.intent.task_id,
+      })
     }
     await c.query(
       `UPDATE managed_ticket_task SET status='PAUSED',last_error=$2,updated_at=$1
