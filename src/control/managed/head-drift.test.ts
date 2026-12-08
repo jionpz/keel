@@ -28,7 +28,7 @@ import type {
   RequiredCheckSnapshot,
 } from '../../contracts/required-checks.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
-import { GitCliPushGateway } from '../../fact/git-push.js'
+import { GitCliPushGateway, inspectLocalBranchDrift } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
@@ -1060,6 +1060,177 @@ describe('head-drift deterministic re-verification (#361)', () => {
       expect(rec4.ok && rec4.value?.status).toBe('WAITING_HUMAN')
       const finalSnap = await getManagedTicket(taskId)
       expect(finalSnap.ok && finalSnap.value.rework_count).toBe(0)
+    }
+  })
+
+  it('受信任范围的 conflict_base_merge 进入全量 verify/review 而不误判 evil merge；越界或受保护路径仍拒绝', async () => {
+    // 1. 合法受信任的冲突解决合并（在 scope src/** 内）-> 接纳进 READY/verify 全量重验，rework_count=0
+    {
+      const env = await setupWorkflowRepo({ completionTarget: 'merged' })
+      const worker = makeWorkflowWorker(env.controller)
+      const taskId = await advanceUntil(env.workflowId, worker, (s) => s === 'WAITING_GATEWAY', 10)
+      await runGatewayStep(env.controller, '2026-11-11T00:05:00.000Z')
+      const tBefore = await getManagedTicket(taskId)
+      if (!tBefore.ok) throw new Error(tBefore.error.detail)
+      const localHead = await git(tBefore.value.worktree_path, 'rev-parse', 'HEAD')
+
+      const workMain = await mkdtemp(join(env.base, 'conflict-ok-'))
+      await run('git', ['clone', '--no-local', env.remote, workMain])
+      await git(workMain, 'checkout', 'main')
+      const baseSha = await commitFile(workMain, 'src/app.ts', 'export const conflict = "main"\n')
+      await git(workMain, 'push', 'origin', 'main')
+
+      await git(
+        workMain,
+        'checkout',
+        '-b',
+        env.controller.headBranch,
+        `origin/${env.controller.headBranch}`,
+      )
+      await run('git', ['-C', workMain, 'merge', '--no-commit', '--no-ff', baseSha]).catch(
+        () => undefined,
+      )
+      await writeFile(join(workMain, 'src/app.ts'), 'export const conflict = "resolved"\n')
+      await git(workMain, 'add', 'src/app.ts')
+      await git(
+        workMain,
+        '-c',
+        'user.name=Trusted Reviewer',
+        '-c',
+        'user.email=trusted@example.test',
+        'commit',
+        '-m',
+        'resolve conflict cleanly',
+      )
+      const resolvedSha = await git(workMain, 'rev-parse', 'HEAD')
+      await git(workMain, 'push', 'origin', env.controller.headBranch)
+      env.controller.provenance.set(resolvedSha, {
+        sha: resolvedSha,
+        authorLogin: 'collab-1',
+        committerLogin: 'collab-1',
+        authorName: 'Trusted Reviewer',
+        authorEmail: 'trusted@example.test',
+        authorAssociation: 'COLLABORATOR',
+        permission: 'write',
+        parentShas: [localHead, baseSha],
+      })
+
+      await runCheckPass(env.controller, '2026-11-11T00:06:00.000Z')
+      await runCheckPass(env.controller, '2026-11-11T00:06:30.000Z')
+      const rec = await recoverFailedPrChecks({
+        taskId,
+        pullRequestStates: env.controller,
+        now: () => '2026-11-11T00:07:00.000Z',
+      })
+      expect(rec.ok && rec.value?.status).toBe('READY')
+      const after = await getManagedTicket(taskId)
+      expect(after.ok && after.value.current_stage).toBe('verify')
+      expect(after.ok && after.value.rework_count).toBe(0)
+      expect(await git(tBefore.value.worktree_path, 'rev-parse', 'HEAD')).toBe(resolvedSha)
+    }
+
+    // 2. 冲突解决同时触及受保护路径 .github/workflows/ci.yml -> 仍 fail-closed 升 WAITING_HUMAN
+    {
+      const env = await setupWorkflowRepo({ completionTarget: 'merged' })
+      const worker = makeWorkflowWorker(env.controller)
+      const taskId = await advanceUntil(env.workflowId, worker, (s) => s === 'WAITING_GATEWAY', 10)
+      await runGatewayStep(env.controller, '2026-11-11T00:05:00.000Z')
+      const tBefore = await getManagedTicket(taskId)
+      if (!tBefore.ok) throw new Error(tBefore.error.detail)
+      const localHead = await git(tBefore.value.worktree_path, 'rev-parse', 'HEAD')
+
+      const workMain = await mkdtemp(join(env.base, 'conflict-protected-'))
+      await run('git', ['clone', '--no-local', env.remote, workMain])
+      await git(workMain, 'checkout', 'main')
+      const baseSha = await commitFile(workMain, 'src/app.ts', 'export const v = "main"\n')
+      await git(workMain, 'push', 'origin', 'main')
+
+      await git(
+        workMain,
+        'checkout',
+        '-b',
+        env.controller.headBranch,
+        `origin/${env.controller.headBranch}`,
+      )
+      await run('git', ['-C', workMain, 'merge', '--no-commit', '--no-ff', baseSha]).catch(
+        () => undefined,
+      )
+      await writeFile(join(workMain, 'src/app.ts'), 'export const v = "resolved"\n')
+      await mkdir(join(workMain, '.github/workflows'), { recursive: true })
+      await writeFile(join(workMain, '.github/workflows/ci.yml'), 'name: tampered\n')
+      await git(workMain, 'add', 'src/app.ts', '.github/workflows/ci.yml')
+      await git(
+        workMain,
+        '-c',
+        'user.name=Trusted Reviewer',
+        '-c',
+        'user.email=trusted@example.test',
+        'commit',
+        '-m',
+        'resolve conflict + protected path',
+      )
+      const badResolvedSha = await git(workMain, 'rev-parse', 'HEAD')
+      await git(workMain, 'push', 'origin', env.controller.headBranch)
+      env.controller.provenance.set(badResolvedSha, {
+        sha: badResolvedSha,
+        authorLogin: 'collab-1',
+        committerLogin: 'collab-1',
+        authorName: 'Trusted Reviewer',
+        authorEmail: 'trusted@example.test',
+        authorAssociation: 'COLLABORATOR',
+        permission: 'write',
+        parentShas: [localHead, baseSha],
+      })
+
+      await runCheckPass(env.controller, '2026-11-11T00:06:00.000Z')
+      await runCheckPass(env.controller, '2026-11-11T00:06:30.000Z')
+      const rec = await recoverFailedPrChecks({
+        taskId,
+        pullRequestStates: env.controller,
+        now: () => '2026-11-11T00:07:00.000Z',
+      })
+      expect(rec.ok && rec.value?.status).toBe('WAITING_HUMAN')
+      expect(await git(tBefore.value.worktree_path, 'rev-parse', 'HEAD')).toBe(localHead)
+    }
+  })
+
+  it('机械合并证明遇到 UNKNOWN（如自定义 merge 属性）时返回 merge_proof_unknown 而非 evil merge', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'keel-unknown-drift-'))
+    const repo = join(base, 'repo')
+    await mkdir(repo, { recursive: true })
+    await run('git', ['init', '-b', 'main', repo])
+    await git(repo, 'config', 'user.name', 'Test')
+    await git(repo, 'config', 'user.email', 'test@example.test')
+    await writeFile(join(repo, '.gitattributes'), '*.txt merge=custom\n')
+    await writeFile(join(repo, 'x.txt'), '0\n')
+    await git(repo, 'add', '.gitattributes', 'x.txt')
+    await git(repo, 'commit', '-m', 'base')
+
+    await git(repo, 'checkout', '-b', 'ai/topic')
+    const anchor = await commitFile(repo, 'a.txt', '1\n')
+    await git(repo, 'checkout', 'main')
+    const baseTip = await commitFile(repo, 'b.txt', '2\n')
+    await git(repo, 'checkout', 'ai/topic')
+    await git(repo, 'merge', '--no-commit', '--no-ff', baseTip)
+    await writeFile(join(repo, 'x.txt'), 'custom-driver-result\n')
+    await git(repo, 'add', 'x.txt')
+    await git(repo, 'commit', '-m', 'custom attr merge')
+    await git(repo, 'update-ref', 'refs/remotes/origin/main', baseTip)
+    const head = await git(repo, 'rev-parse', 'HEAD')
+
+    const inspected = await inspectLocalBranchDrift({
+      worktreePath: repo,
+      expectedInputSha: anchor,
+      localHeadSha: head,
+      baseBranch: 'main',
+    })
+    expect(inspected.ok).toBe(true)
+    if (inspected.ok) {
+      expect(inspected.value.status).toBe('merge_proof_unknown')
+      if (inspected.value.status === 'merge_proof_unknown') {
+        expect(inspected.value.proofCode).toBe('GIT_CAPABILITY_UNSUPPORTED')
+        expect(inspected.value.retryable).toBe(false)
+      }
     }
   })
 })
