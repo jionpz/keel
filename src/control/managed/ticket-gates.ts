@@ -29,6 +29,7 @@ import { matchesProtectedPath } from '../../shared/redline-policy.js'
 import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
 import type { RecoveryBinding, RecoveryFailure, RecoverySelection } from '../recovery-policy.js'
 import {
+  defaultTechnicalDecisionExpiresAt,
   escalateDecisionRequest,
   getDecisionRequest,
   openDecisionRequestForTicket,
@@ -752,6 +753,10 @@ export async function failNonVerifyHarnessUnavailable(
   previous: readonly ManagedTicketStageRecord[],
   usage: Usage,
   detail?: string,
+  checkpointOptions?: {
+    readonly executeCheckpoint?: Readonly<Record<string, unknown>>
+    readonly handoffPatch?: Readonly<Record<string, unknown>>
+  },
 ): Promise<Result<ManagedTicketTickResult>> {
   const prior = await priorConsecutiveHarnessUnavailable(
     claim.task.id,
@@ -780,6 +785,7 @@ export async function failNonVerifyHarnessUnavailable(
     detail,
     undefined,
     infraBackoff,
+    checkpointOptions,
   )
 }
 
@@ -797,6 +803,10 @@ export async function failStage(
     readonly output?: { readonly commit: string; readonly result: ManagedTicketStageResult }
   },
   infraBackoff?: InfraBackoffState,
+  checkpointOptions?: {
+    readonly executeCheckpoint?: Readonly<Record<string, unknown>>
+    readonly handoffPatch?: Readonly<Record<string, unknown>>
+  },
 ): Promise<Result<ManagedTicketTickResult>> {
   const status = pause ? 'PAUSED' : 'READY'
   const cleanDetail = detail === undefined ? undefined : sanitizeErrorDetail(detail)
@@ -819,7 +829,14 @@ export async function failStage(
           },
         }
       : undefined
-  const storedEvidence = recoveryEvidence?.evidence ?? protocolEvidence
+  const baseEvidence = recoveryEvidence?.evidence ?? protocolEvidence
+  const storedEvidence =
+    checkpointOptions?.executeCheckpoint === undefined
+      ? baseEvidence
+      : {
+          ...(baseEvidence ?? {}),
+          execute_checkpoint: checkpointOptions.executeCheckpoint,
+        }
   const persisted = await withManagedTicketClaim(claim, async (c) => {
     await c.query(
       `UPDATE managed_ticket_stage SET status='FAILED',error=$2,usage=$3::jsonb,ended_at=now(),
@@ -843,16 +860,25 @@ export async function failStage(
       status,
       pause ? 'PauseTicket' : 'AdvanceStage',
     )
+    const handoffPatch: Record<string, unknown> = {
+      ...(checkpointOptions?.handoffPatch ?? {}),
+      ...(checkpointOptions?.executeCheckpoint === undefined
+        ? {}
+        : { execute_checkpoint: checkpointOptions.executeCheckpoint }),
+      ...(!pause && infraBackoff !== undefined ? { infra_backoff: infraBackoff } : {}),
+    }
+    const patchKeys = Object.keys(handoffPatch)
+    const clearInfraSql =
+      !pause && infraBackoff !== undefined
+        ? `COALESCE(handoff,'{}'::jsonb)`
+        : `COALESCE(handoff,'{}'::jsonb) - 'infra_backoff'`
+    const nextHandoffExpr = patchKeys.length > 0 ? `${clearInfraSql} || $4::jsonb` : clearInfraSql
     await c.query(
-      !pause && infraBackoff !== undefined
-        ? `UPDATE managed_ticket_task SET status=$3,last_error=$2,
-             handoff=COALESCE(handoff,'{}'::jsonb) || jsonb_build_object('infra_backoff', $4::jsonb),
-             lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`
-        : `UPDATE managed_ticket_task SET status=$3,last_error=$2,
-             handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
-             lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
-      !pause && infraBackoff !== undefined
-        ? [claim.task.id, lastError, status, JSON.stringify(infraBackoff)]
+      `UPDATE managed_ticket_task SET status=$3,last_error=$2,
+         handoff=${nextHandoffExpr},
+         lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
+      patchKeys.length > 0
+        ? [claim.task.id, lastError, status, JSON.stringify(handoffPatch)]
         : [claim.task.id, lastError, status],
     )
     await ticketEvent(c, claim.task.id, 'ManagedTicketStageFailed', {
@@ -864,9 +890,23 @@ export async function failStage(
         ? {}
         : { recovery: recoveryEvidence.evidence.recovery.selection }),
       ...(!pause && infraBackoff !== undefined ? { infraBackoff } : {}),
+      ...(checkpointOptions?.executeCheckpoint === undefined
+        ? {}
+        : {
+            executeCheckpointDigest: checkpointOptions.executeCheckpoint.checkpoint_digest,
+            executeCheckpointHead: checkpointOptions.executeCheckpoint.head_commit,
+          }),
       status,
       usage,
     })
+    if (checkpointOptions?.executeCheckpoint !== undefined) {
+      await ticketEvent(c, claim.task.id, 'ManagedTicketCheckpointRecorded', {
+        stageId,
+        attempt: claim.attempt,
+        errorKind,
+        checkpoint: checkpointOptions.executeCheckpoint,
+      })
+    }
   })
   if (!persisted.ok) return persisted
   return ok({ taskId: claim.task.id, status, stage: claim.task.current_stage })
@@ -964,30 +1004,42 @@ export async function pauseForDecision(
                 reversibility: 'reversible' as const,
                 affected_resources: [claim.task.worktree_path],
               })
+      const decisionKey =
+        verifyRecovery === undefined
+          ? (decision?.decision_key ?? `ticket.${result.stage}.${code.toLowerCase()}`)
+          : VERIFY_REWORK_DECISION.decision_key
+      const actionCategory =
+        verifyRecovery === undefined
+          ? (decision?.action_category ?? requestedAction ?? 'ticket_stage')
+          : VERIFY_REWORK_ACTION
+      const decisionNow = new Date().toISOString()
+      const expiresAt = defaultTechnicalDecisionExpiresAt({
+        kind: resolvedKind,
+        actionCategory,
+        decisionKey,
+        mustStop,
+        requestedAction,
+        nowIso: decisionNow,
+      })
       const request = await openDecisionRequestForTicket(
         {
           task_id: claim.task.id,
           repo_id: claim.task.repo_id,
           stage: claim.task.current_stage,
           attempt: claim.attempt,
-          decision_key:
-            verifyRecovery === undefined
-              ? (decision?.decision_key ?? `ticket.${result.stage}.${code.toLowerCase()}`)
-              : VERIFY_REWORK_DECISION.decision_key,
+          decision_key: decisionKey,
           kind: resolvedKind,
           question: effectiveQuestion,
           options: effectiveOptions,
-          action_category:
-            verifyRecovery === undefined
-              ? (decision?.action_category ?? requestedAction ?? 'ticket_stage')
-              : VERIFY_REWORK_ACTION,
+          action_category: actionCategory,
           impact: resolvedImpact,
           workflow_digest: claim.task.package_digest,
           constraints: effectiveConstraints,
           missing_information: [],
           initial_status: 'PROCESSING',
+          ...(expiresAt === undefined ? {} : { expires_at: expiresAt }),
         },
-        new Date().toISOString(),
+        decisionNow,
         c,
       )
       if (!request.ok) throw request.error

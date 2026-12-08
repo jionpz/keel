@@ -814,9 +814,10 @@ describe('进展遥测（liveness）', () => {
     if (!started.ok) return
     await a.awaitResult(started.value)
 
-    expect(events[0]?.kind).toBe('session')
+    expect(events[0]?.kind).toBe('spawn')
     expect(events[0]?.pid).toBe(41000)
     expect(events[0]?.pgid).toBe(41000)
+    expect(events[1]?.kind).toBe('session')
     expect(events.filter((e) => e.kind === 'message_update')).toHaveLength(1)
     expect(events.some((e) => e.kind === 'tool_execution_start')).toBe(true)
     expect(events[1]?.pid).toBeUndefined()

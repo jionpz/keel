@@ -38,6 +38,10 @@ import {
   resolveManagedPrDecision,
 } from '../control/managed/pr-decision-control.js'
 import {
+  applyManagedRecovery,
+  diagnoseManagedRecovery,
+} from '../control/managed/recovery-diagnosis.js'
+import {
   MANAGED_TICKET_STAGES,
   MANAGED_TICKET_STATUSES,
   MANAGED_TICKET_TERMINAL_STATUSES,
@@ -380,6 +384,7 @@ export interface ConsoleActions {
     ticketTaskId: string,
     target?: { readonly targetId?: string; readonly headSha?: string },
   ): Promise<ActionReply>
+  ticketRecover?(ticketTaskId: string, input?: { readonly dryRun?: boolean }): Promise<ActionReply>
   superviseTicket?(ticketTaskId: string): Promise<ActionReply>
   workflowRetry?(workflowId: string, nodeKey?: string): Promise<ActionReply>
 }
@@ -731,6 +736,20 @@ const defaultActions: ConsoleActions = {
       }
     }
     return { status: 200, body: { ok: true, ...answered.value } }
+  },
+  async ticketRecover(ticketTaskId, input) {
+    const res = await applyManagedRecovery({
+      taskIds: [ticketTaskId],
+      dryRun: input?.dryRun !== false,
+      maxApply: 1,
+    })
+    if (!res.ok) {
+      return {
+        status: ACTION_STATUS[res.error.kind] ?? 400,
+        body: { ok: false, kind: res.error.kind, error: res.error.detail },
+      }
+    }
+    return { status: 200, body: { ok: true, ...res.value } }
   },
   async workflowRetry(workflowId, nodeKey) {
     const res = await retryManagedWorkflow(workflowId, nodeKey)
@@ -1122,7 +1141,7 @@ export function createConsoleHandler(
     }
 
     const ticketAction =
-      /^\/api\/tickets\/([^/]+)\/(decision|control|pr-decision|reconcile-pr|reobserve-checks|supervise)$/.exec(
+      /^\/api\/tickets\/([^/]+)\/(decision|control|pr-decision|reconcile-pr|reobserve-checks|supervise|recover)$/.exec(
         path,
       )
     if (ticketAction !== null) {
@@ -1156,7 +1175,7 @@ export function createConsoleHandler(
     if (method !== 'GET' && method !== 'HEAD') {
       sendJson(res, 405, {
         error:
-          '只接受 GET；写操作仅有 /api/tickets/:id/decision|control|pr-decision|reconcile-pr|reobserve-checks|supervise 与 /api/workflows/:id/retry',
+          '只接受 GET；写操作仅有 /api/tickets/:id/decision|control|pr-decision|reconcile-pr|reobserve-checks|supervise|recover 与 /api/workflows/:id/retry',
       })
       return
     }
@@ -1182,6 +1201,31 @@ export function createConsoleHandler(
         sendJson(res, 200, report)
       } catch (e) {
         sendJson(res, 500, { ok: false, error: 'doctor_failed', detail: message(e) })
+      }
+      return
+    }
+
+    if (path === '/api/recovery/diagnose') {
+      try {
+        const repoParam = url.searchParams.get('repo_id')?.trim() || undefined
+        if (repoParam !== undefined && !UUID_RE.test(repoParam)) {
+          sendJson(res, 400, { ok: false, error: 'repo_id 参数必须是合法 UUID' })
+          return
+        }
+        const diagnosed = await diagnoseManagedRecovery(
+          repoParam === undefined ? {} : { repoId: repoParam },
+        )
+        if (!diagnosed.ok) {
+          sendJson(res, 400, {
+            ok: false,
+            kind: diagnosed.error.kind,
+            error: diagnosed.error.detail,
+          })
+          return
+        }
+        sendJson(res, 200, { ok: true, ...diagnosed.value })
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: 'recovery_diagnose_failed', detail: message(e) })
       }
       return
     }
@@ -1637,6 +1681,18 @@ async function handleTicketAction(
       const fn = act.reconcilePr ?? defaultActions.reconcilePr
       if (fn === undefined) throw new Error('reconcilePr 未配置')
       const reply = await fn(id)
+      sendJson(res, reply.status, reply.body)
+      return
+    }
+
+    if (verb === 'recover') {
+      if (payload.dry_run !== undefined && typeof payload.dry_run !== 'boolean') {
+        sendJson(res, 400, { ok: false, error: 'dry_run 必须是布尔值' })
+        return
+      }
+      const fn = act.ticketRecover ?? defaultActions.ticketRecover
+      if (fn === undefined) throw new Error('ticketRecover 未配置')
+      const reply = await fn(id, { dryRun: payload.dry_run !== false })
       sendJson(res, reply.status, reply.body)
       return
     }

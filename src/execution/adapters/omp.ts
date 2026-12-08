@@ -141,7 +141,7 @@ export class OmpAdapter extends BaseCliHarnessAdapter {
       spec.workspace.path,
       this.opts.spawnFn,
       // 子进程创建后立即持有引用 —— interrupt 需要 kill 它
-      (p) => progress.onSpawn(p, state),
+      (p) => progress.onSpawn(p, state, true),
       (chunk) => {
         for (const event of parser.push(chunk)) progress.emit(event)
       },

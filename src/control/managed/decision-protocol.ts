@@ -70,6 +70,11 @@ export function decisionRequestDigest(request: DecisionRequest): string {
     action_category: request.action_category,
     workflow_digest: request.workflow_digest ?? null,
     observed_memory_epoch: request.observed_memory_epoch ?? null,
-    expires_at: request.expires_at ?? null,
+    expires_at:
+      request.expires_at === undefined
+        ? null
+        : Number.isFinite(Date.parse(request.expires_at))
+          ? new Date(Date.parse(request.expires_at)).toISOString()
+          : request.expires_at,
   })
 }

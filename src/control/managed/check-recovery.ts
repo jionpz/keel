@@ -14,6 +14,7 @@ import {
 } from './check-store.js'
 import {
   CHECK_REOBSERVATION_CATEGORY,
+  defaultTechnicalDecisionExpiresAt,
   getDecisionRequest,
   openDecisionRequestForTicket,
   resolveCheckReobservationDecision,
@@ -98,6 +99,12 @@ export async function requestCheckReobservation(
         return err(makeError('CONFLICT', 'ticket 已有待决请求'))
       if (!(await checkAuthorizationAvailable(c, target, task.control_generation, now)))
         return err(makeError('PERMISSION_DENIED', '原 PR 绑定、授权或控制代次已失效'))
+      const expiresAt = defaultTechnicalDecisionExpiresAt({
+        kind: 'recovery',
+        actionCategory: CHECK_REOBSERVATION_CATEGORY,
+        decisionKey: key,
+        nowIso: now,
+      })
       const opened = await openDecisionRequestForTicket(
         {
           task_id: task.id,
@@ -119,6 +126,7 @@ export async function requestCheckReobservation(
             affected_resources: [`check-target:${target.id}`],
           },
           workflow_digest: task.package_digest,
+          ...(expiresAt === undefined ? {} : { expires_at: expiresAt }),
         },
         now,
         c,

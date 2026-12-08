@@ -234,6 +234,32 @@ export abstract class BaseCliHarnessAdapter<TState extends CliRunState = CliRunS
   async dispose(handle: RunHandle): Promise<Result<DisposeReport>> {
     const state = this.find(handle)
     if (state !== undefined) {
+      const proc = state.proc
+      if (proc !== null && proc.exitCode === null && proc.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          let settled = false
+          const finish = () => {
+            if (settled) return
+            settled = true
+            clearTimeout(waitTimer)
+            resolve()
+          }
+          const waitMs = Math.min(2500, (this.baseOpts.interruptKillTimeoutMs ?? 2000) + 300)
+          const waitTimer = setTimeout(() => {
+            if (proc.pid !== undefined) {
+              try {
+                process.kill(-proc.pid, 'SIGKILL')
+              } catch {
+                // 进程已退出
+              }
+            }
+            finish()
+          }, waitMs)
+          proc.once('close', finish)
+          proc.once('exit', finish)
+          proc.once('error', finish)
+        })
+      }
       for (const [k, v] of this.runs) if (v === state) this.runs.delete(k)
     }
     return ok({

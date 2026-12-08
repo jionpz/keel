@@ -209,6 +209,49 @@ export function validateTicketStageResult(value: unknown): Result<ManagedTicketS
     : err(makeError('SCHEMA_VIOLATION', ajv.errorsText(stageResultValidator.errors)))
 }
 
+/**
+ * 契约允许的有界、可验证修饰性字段修复：
+ * 仅处理 `status === 'completed'` 时纯展示字段（`claim` 单行 160 字限制 / `summary` 16000 字上限），
+ * 严禁截断或改写 `decision`、`requested_action`、`review`、`checks`、`land` 等有语义授权或证据字段。
+ */
+export function tryRepairCosmeticStageReceipt(
+  value: unknown,
+): { readonly repaired: ManagedTicketStageResult; readonly repairs: readonly string[] } | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+  const raw = value as Record<string, unknown>
+  if (raw.status !== 'completed') return null
+  if ('decision' in raw || 'requested_action' in raw) return null
+
+  const candidate: Record<string, unknown> = { ...raw }
+  const repairs: string[] = []
+
+  if (typeof raw.claim === 'string') {
+    const singleLine = raw.claim
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (singleLine === '') {
+      delete candidate.claim
+      repairs.push('removed_blank_claim')
+    } else if (singleLine !== raw.claim || singleLine.length > 160) {
+      candidate.claim = singleLine.length > 160 ? `${singleLine.slice(0, 159)}…` : singleLine
+      repairs.push(`normalized_claim(${raw.claim.length}->${String(candidate.claim).length})`)
+    }
+  }
+
+  if (typeof raw.summary === 'string' && raw.summary.length > 16000) {
+    const headLen = 7800
+    const tailLen = 7800
+    const marker = '\n...[cosmetic summary bounded]...\n'
+    candidate.summary = `${raw.summary.slice(0, headLen)}${marker}${raw.summary.slice(-tailLen)}`
+    repairs.push(`bounded_summary(${raw.summary.length}->${String(candidate.summary).length})`)
+  }
+
+  if (repairs.length === 0) return null
+  if (!stageResultValidator(candidate)) return null
+  return { repaired: candidate, repairs }
+}
+
 export function ticketStageIndex(stage: string): number {
   return TICKET_STAGE_ORDER.indexOf(stage as (typeof TICKET_STAGE_ORDER)[number])
 }

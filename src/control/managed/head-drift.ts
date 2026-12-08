@@ -29,6 +29,7 @@ import { getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { readTaskBudgetUsage } from './budget-evidence.js'
 import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
 import {
+  defaultTechnicalDecisionExpiresAt,
   listDelegationPoliciesInTx,
   openDecisionRequestForTicket,
   recheckTicketDecisionAuthority,
@@ -717,6 +718,15 @@ async function rejectHeadDriftInTx(input: {
     observedHeadSha: input.observedHeadSha,
     targetId: input.targetId ?? null,
   })}`
+  const technicalDriftExpiresAt =
+    input.reason === 'HEAD_DRIFT_LIMIT' || input.reason === 'WORKTREE_DIRTY'
+      ? defaultTechnicalDecisionExpiresAt({
+          kind: 'recovery',
+          actionCategory: 'ticket.delivery.head-drift-limit',
+          decisionKey,
+          nowIso: input.now,
+        })
+      : undefined
   const opened = await openDecisionRequestForTicket(
     {
       task_id: lockedTask.id,
@@ -745,6 +755,7 @@ async function rejectHeadDriftInTx(input: {
         ...(input.reason === 'AUTHORIZATION_CHANGED' ? ['authorization_recheck_failed'] : []),
       ],
       initial_status: 'WAITING_HUMAN',
+      ...(technicalDriftExpiresAt === undefined ? {} : { expires_at: technicalDriftExpiresAt }),
     },
     input.now,
     c,

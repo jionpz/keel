@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
@@ -253,6 +253,190 @@ export async function listCommitsInRange(
     return ok(records)
   } catch {
     return err(makeError('WORKSPACE_ERROR', '无法读取 ticket 提交历史'))
+  }
+}
+
+export interface CommitProvenanceRecord {
+  readonly sha: string
+  readonly authorName: string
+  readonly authorEmail: string
+  readonly committerName: string
+  readonly committerEmail: string
+  readonly authoredAt: string
+  readonly committedAt: string
+  readonly parentShas: readonly string[]
+  readonly subject: string
+  readonly body: string
+}
+
+export interface ActiveWriterProcessInfo {
+  readonly stage_id?: string | null
+  readonly attempt?: number | null
+  readonly lease_token?: string | null
+  readonly control_generation?: number | null
+  readonly pid?: number | null
+  readonly pgid?: number | null
+  readonly host?: string | null
+  readonly started_at?: string | null
+  readonly exited_confirmed?: boolean | null
+}
+
+export type WriterExitConfirmation = 'confirmed_exited' | 'still_running' | 'uncertain_writer'
+
+/**
+ * 校验记录的宿主写入进程（PID/PGID）是否已在本机确认退出，避免 DB 租约过期或超时后
+ * 旧执行进程仍在写 Git 工作区时误冻结或复用产物。
+ */
+export async function confirmWriterProcessExited(
+  writer: ActiveWriterProcessInfo | null | undefined,
+): Promise<WriterExitConfirmation> {
+  if (writer === null || writer === undefined) {
+    return 'confirmed_exited'
+  }
+  if (writer.exited_confirmed === true) {
+    return 'confirmed_exited'
+  }
+  const pid =
+    typeof writer.pid === 'number' && Number.isSafeInteger(writer.pid) && writer.pid > 0
+      ? writer.pid
+      : null
+  const pgid =
+    typeof writer.pgid === 'number' && Number.isSafeInteger(writer.pgid) && writer.pgid > 0
+      ? writer.pgid
+      : pid
+  if (pid === null && pgid === null) {
+    return 'uncertain_writer'
+  }
+  const currentHost = hostname()
+  if (typeof writer.host === 'string' && writer.host.trim() !== '' && writer.host !== currentHost) {
+    return 'uncertain_writer'
+  }
+  const probeAlive = (target: number): 'dead' | 'alive' => {
+    try {
+      process.kill(target, 0)
+      return 'alive'
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code
+      return code === 'ESRCH' ? 'dead' : 'alive'
+    }
+  }
+  if (pgid !== null && probeAlive(-pgid) === 'alive') {
+    return 'still_running'
+  }
+  if (pid !== null && probeAlive(pid) === 'alive') {
+    return 'still_running'
+  }
+  return 'confirmed_exited'
+}
+
+export async function getCommitTreeSha(path: string, commit: string): Promise<string | null> {
+  if (!/^[a-f0-9]{40}$/.test(commit)) return null
+  try {
+    const tree = await git(path, ['rev-parse', '--verify', `${commit}^{tree}`])
+    return /^[a-f0-9]{40}$/.test(tree) ? tree : null
+  } catch {
+    return null
+  }
+}
+
+export async function readWorktreeConfiguredAuthor(
+  path: string,
+): Promise<{ readonly name: string; readonly email: string } | null> {
+  try {
+    const [name, email] = await Promise.all([
+      git(path, ['config', '--local', '--get', 'user.name']).catch(() => ''),
+      git(path, ['config', '--local', '--get', 'user.email']).catch(() => ''),
+    ])
+    const trimmedName = name.trim()
+    const trimmedEmail = email.trim()
+    if (trimmedName === '' || trimmedEmail === '') return null
+    return { name: trimmedName, email: trimmedEmail }
+  } catch {
+    return null
+  }
+}
+
+export async function pinExecuteCheckpointRef(
+  path: string,
+  taskId: string,
+  attempt: number,
+  commitSha: string,
+): Promise<Result<string>> {
+  if (!/^[a-f0-9]{40}$/.test(commitSha)) {
+    return err(makeError('WORKSPACE_ERROR', 'checkpoint pin 需要完整的 40 位 SHA'))
+  }
+  const ref = `refs/keel/checkpoints/${taskId.slice(0, 8)}-a${Math.max(1, Math.trunc(attempt))}`
+  try {
+    await git(path, ['update-ref', ref, commitSha])
+    return ok(ref)
+  } catch (error) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `无法固定 execute checkpoint ref ${ref}：${error instanceof Error ? error.message : String(error)}`,
+      ),
+    )
+  }
+}
+
+export async function listCommitsWithProvenance(
+  path: string,
+  base: string,
+  head: string,
+): Promise<Result<readonly CommitProvenanceRecord[]>> {
+  if (!(await commitExists(path, base)) || !(await commitExists(path, head))) {
+    return err(makeError('WORKSPACE_ERROR', '读取提交来源的基线或目标 commit 不存在'))
+  }
+  if (base === head) return ok([])
+  try {
+    const raw = await git(
+      path,
+      [
+        'log',
+        '--reverse',
+        '--topo-order',
+        '--format=%H%x01%an%x01%ae%x01%cn%x01%ce%x01%aI%x01%cI%x01%P%x01%s%x01%b%x02',
+        `${base}..${head}`,
+      ],
+      true,
+    )
+    const records: CommitProvenanceRecord[] = []
+    for (const chunk of raw.split('\x02')) {
+      const trimmed = chunk.replace(/^\n+/, '')
+      if (trimmed === '') continue
+      const [
+        sha = '',
+        authorName = '',
+        authorEmail = '',
+        committerName = '',
+        committerEmail = '',
+        authoredAt = '',
+        committedAt = '',
+        parentsRaw = '',
+        subject = '',
+        body = '',
+      ] = trimmed.split('\x01')
+      if (!/^[a-f0-9]{40}$/.test(sha)) continue
+      const parentShas = parentsRaw
+        .split(/\s+/)
+        .map((p) => p.trim())
+        .filter((p) => /^[a-f0-9]{40}$/.test(p))
+      records.push({
+        sha,
+        authorName,
+        authorEmail,
+        committerName,
+        committerEmail,
+        authoredAt,
+        committedAt,
+        parentShas,
+        subject,
+        body: body.trimEnd(),
+      })
+    }
+    return ok(records)
+  } catch {
+    return err(makeError('WORKSPACE_ERROR', '无法读取 ticket 提交来源历史'))
   }
 }
 

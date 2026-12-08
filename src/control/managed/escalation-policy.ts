@@ -28,6 +28,8 @@ import {
 import { isManualPauseError } from './liveness-policy.js'
 
 export const MAX_HUMAN_REEVALS_PER_REQUEST = 3
+export const MAX_DETERMINISTIC_FACT_RECHECKS_PER_REQUEST = 10
+export const MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS = 60_000
 export const DEFAULT_NON_BUSINESS_COOLDOWN_MS = 5 * 60 * 1000
 export const MAX_NON_BUSINESS_COOLDOWN_RETRIES = 2
 export const SCOPE_FOLLOWUP_ERROR_PREFIX = 'SCOPE_FOLLOWUP_WORKFLOW:'
@@ -46,6 +48,7 @@ export type EscalationRecommendedExit =
   | 'reevaluate_with_tianwen'
   | 'requeue_merge_gate'
   | 'requeue_elevated_review'
+  | 'resume_technical_recovery'
   | 'propose_repo_scope_followup'
   | 'cooldown_pause'
   | 'terminate_failed'
@@ -62,6 +65,9 @@ export interface HumanEscalationReevalState {
   readonly last_attribution: EscalationAttributionClass
   readonly last_owner_only: boolean
   readonly last_reason: string
+  readonly deterministic_recheck_count?: number
+  readonly last_deterministic_recheck_at?: string | null
+  readonly seen_fact_fingerprints?: readonly string[]
 }
 
 export interface NonBusinessExitMetadata {
@@ -144,6 +150,14 @@ export interface EscalationAttributionFacts {
   readonly headDriftReason: string | null
   readonly nowIso: string
   readonly nonBusinessCooldownAttempts?: number
+  readonly executeCheckpoint?: {
+    readonly verified: boolean
+    readonly commitCount: number
+    readonly headCommit: string
+    readonly digest: string
+  } | null
+  readonly gitMergeProofReady?: boolean
+  readonly runtimeCapabilityChanged?: boolean
 }
 
 export interface EscalationAttributionResult {
@@ -315,6 +329,21 @@ export function readHumanReevalState(handoff: unknown): HumanEscalationReevalSta
         : 'missing_or_denied_authority',
     last_owner_only: raw.last_owner_only === true,
     last_reason: typeof raw.last_reason === 'string' ? raw.last_reason : '',
+    ...(typeof raw.deterministic_recheck_count === 'number' &&
+    Number.isFinite(raw.deterministic_recheck_count)
+      ? { deterministic_recheck_count: Math.max(0, Math.trunc(raw.deterministic_recheck_count)) }
+      : {}),
+    ...(typeof raw.last_deterministic_recheck_at === 'string' ||
+    raw.last_deterministic_recheck_at === null
+      ? { last_deterministic_recheck_at: raw.last_deterministic_recheck_at }
+      : {}),
+    ...(Array.isArray(raw.seen_fact_fingerprints)
+      ? {
+          seen_fact_fingerprints: raw.seen_fact_fingerprints.filter(
+            (item): item is string => typeof item === 'string',
+          ),
+        }
+      : {}),
   }
 }
 
@@ -410,12 +439,34 @@ export function computeFactEpochTag(facts: {
   readonly controlGeneration: number
   readonly prHeadSha: string | null
   readonly checkTargetStatus: string | null
-  readonly checkUpdatedAt: string | null
+  /** 仅作调用方兼容保留，不参与实质事实摘要计算（避免无结论变化的轮询时间戳抖动）。 */
+  readonly checkUpdatedAt?: string | null
   readonly qualifyingReviewHead: string | null
   readonly elevatedReviewProfile: string | null
   readonly elevatedReviewUnavailable: boolean
+  readonly runtimeVersion?: string | null
+  readonly gitCapabilityFingerprint?: string | null
+  readonly checkpointDigest?: string | null
+  readonly checkpointProvenanceStatus?: string | null
+  readonly prBaseSha?: string | null
+  readonly checkConclusionDigest?: string | null
+  readonly systemicIncidentState?: string | null
 }): string {
-  return sha256CanonicalJson(facts)
+  return sha256CanonicalJson({
+    controlGeneration: facts.controlGeneration,
+    prHeadSha: facts.prHeadSha,
+    checkTargetStatus: facts.checkTargetStatus,
+    qualifyingReviewHead: facts.qualifyingReviewHead,
+    elevatedReviewProfile: facts.elevatedReviewProfile,
+    elevatedReviewUnavailable: facts.elevatedReviewUnavailable,
+    runtimeVersion: facts.runtimeVersion ?? null,
+    gitCapabilityFingerprint: facts.gitCapabilityFingerprint ?? null,
+    checkpointDigest: facts.checkpointDigest ?? null,
+    checkpointProvenanceStatus: facts.checkpointProvenanceStatus ?? null,
+    prBaseSha: facts.prBaseSha ?? null,
+    checkConclusionDigest: facts.checkConclusionDigest ?? null,
+    systemicIncidentState: facts.systemicIncidentState ?? null,
+  })
 }
 
 export function evaluateRequestPolicyCoverage(
@@ -709,6 +760,51 @@ export function attributeEscalation(
       ownerOnlyReason: 'DecisionRequest 已超 expires_at，按活性规则释放旧请求。',
       recheckAfter: null,
       evidenceSummary,
+    }
+  }
+
+  // 4b. 已验证 execute 工作树 checkpoint 或运行期 Git merge-proof 能力修复的技术恢复场景
+  const isApprovalOrRedlineOrScope =
+    request.kind === 'approval' ||
+    request.action_category === 'merge_pr.redline' ||
+    facts.scopeExpansion?.isScopeExpansion === true
+  if (
+    !isApprovalOrRedlineOrScope &&
+    !request.action_category.startsWith('merge_pr.') &&
+    !request.action_category.startsWith('ticket.delivery.head-drift') &&
+    facts.executeCheckpoint?.verified === true &&
+    facts.executeCheckpoint.commitCount > 0
+  ) {
+    return {
+      attribution: 'mechanically_recoverable_fault',
+      ownerOnly: false,
+      reevaluatable: true,
+      recommendedExit: 'resume_technical_recovery',
+      ownerOnlyReason: `检测到已通过来源与作用域校验的 execute 工作树 checkpoint（${facts.executeCheckpoint.headCommit}，${facts.executeCheckpoint.commitCount} 提交），可直接确定性恢复推进后续验证。`,
+      recheckAfter: null,
+      evidenceSummary: [
+        ...evidenceSummary,
+        `execute_checkpoint=${facts.executeCheckpoint.headCommit}`,
+      ],
+    }
+  }
+  if (
+    !isApprovalOrRedlineOrScope &&
+    (request.action_category === 'ticket.delivery.head-drift-rejected' ||
+      request.action_category === 'ticket.delivery.head-drift-limit') &&
+    facts.gitMergeProofReady === true &&
+    facts.runtimeCapabilityChanged === true &&
+    (facts.headDriftReason === null || !SECURITY_HEAD_DRIFT_REASONS.has(facts.headDriftReason))
+  ) {
+    return {
+      attribution: 'mechanically_recoverable_fault',
+      ownerOnly: false,
+      reevaluatable: true,
+      recommendedExit: 'resume_technical_recovery',
+      ownerOnlyReason:
+        '运行时 Git merge-proof 能力已就绪且分支漂移非安全红线拒绝，释放旧等待并确定性恢复重验。',
+      recheckAfter: null,
+      evidenceSummary: [...evidenceSummary, 'git_merge_proof_ready=true'],
     }
   }
 
@@ -1195,6 +1291,64 @@ export function attributeEscalation(
   }
 }
 
+export type HumanReevalTriggerMode = 'none' | 'full_reeval' | 'deterministic_fact_recheck'
+
+export function evaluateHumanReevalTrigger(input: {
+  readonly prior: HumanEscalationReevalState | null
+  readonly requestId: string
+  readonly repoConfigTag: string
+  readonly policyEpochTag: string
+  readonly factEpochTag: string
+  readonly nowIso: string
+  readonly maxReevals?: number
+  readonly hasHumanConfirmed?: boolean
+  readonly maxDeterministicRechecks?: number
+  readonly deterministicCooldownMs?: number
+}): HumanReevalTriggerMode {
+  const maxReevals = input.maxReevals ?? MAX_HUMAN_REEVALS_PER_REQUEST
+  const prior = input.prior
+  if (prior === null || prior.request_id !== input.requestId) {
+    return 'full_reeval'
+  }
+  if (prior.reeval_count < maxReevals) {
+    if (
+      prior.repo_config_tag !== input.repoConfigTag ||
+      prior.policy_epoch_tag !== input.policyEpochTag ||
+      prior.fact_epoch_tag !== input.factEpochTag
+    ) {
+      return 'full_reeval'
+    }
+    if (prior.recheck_after !== null) {
+      const recheckMs = parseMs(prior.recheck_after)
+      const nowMs = parseMs(input.nowIso)
+      if (recheckMs !== null && nowMs !== null && nowMs >= recheckMs) {
+        return 'full_reeval'
+      }
+    }
+    return 'none'
+  }
+  if (input.hasHumanConfirmed === true) {
+    return 'none'
+  }
+  const deterministicCount = prior.deterministic_recheck_count ?? 0
+  const maxDeterministic =
+    input.maxDeterministicRechecks ?? MAX_DETERMINISTIC_FACT_RECHECKS_PER_REQUEST
+  if (deterministicCount >= maxDeterministic) {
+    return 'none'
+  }
+  const seen = new Set(prior.seen_fact_fingerprints ?? [])
+  if (prior.fact_epoch_tag === input.factEpochTag || seen.has(input.factEpochTag)) {
+    return 'none'
+  }
+  const lastDeterministicMs = parseMs(prior.last_deterministic_recheck_at ?? null)
+  const nowMs = parseMs(input.nowIso)
+  const cooldownMs = input.deterministicCooldownMs ?? MIN_DETERMINISTIC_FACT_RECHECK_INTERVAL_MS
+  if (lastDeterministicMs !== null && nowMs !== null && nowMs - lastDeterministicMs < cooldownMs) {
+    return 'none'
+  }
+  return 'deterministic_fact_recheck'
+}
+
 export function shouldTriggerHumanReeval(input: {
   readonly prior: HumanEscalationReevalState | null
   readonly requestId: string
@@ -1204,27 +1358,5 @@ export function shouldTriggerHumanReeval(input: {
   readonly nowIso: string
   readonly maxReevals?: number
 }): boolean {
-  const maxReevals = input.maxReevals ?? MAX_HUMAN_REEVALS_PER_REQUEST
-  const prior = input.prior
-  if (prior === null || prior.request_id !== input.requestId) {
-    return true
-  }
-  if (prior.reeval_count >= maxReevals) {
-    return false
-  }
-  if (
-    prior.repo_config_tag !== input.repoConfigTag ||
-    prior.policy_epoch_tag !== input.policyEpochTag ||
-    prior.fact_epoch_tag !== input.factEpochTag
-  ) {
-    return true
-  }
-  if (prior.recheck_after !== null) {
-    const recheckMs = parseMs(prior.recheck_after)
-    const nowMs = parseMs(input.nowIso)
-    if (recheckMs !== null && nowMs !== null && nowMs >= recheckMs) {
-      return true
-    }
-  }
-  return false
+  return evaluateHumanReevalTrigger(input) === 'full_reeval'
 }

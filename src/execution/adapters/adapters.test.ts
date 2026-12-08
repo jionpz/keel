@@ -271,6 +271,7 @@ describe('OmpAdapter · onProgress 进展通道', () => {
     await adapter.awaitResult(started.value)
 
     expect(seen.map((e) => e.kind)).toEqual([
+      'spawn',
       'session',
       'agent_start',
       'turn_start',

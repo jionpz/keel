@@ -1609,9 +1609,14 @@ export function projectTicketViewModel(
   const latestToolEv = [...groupedTimeline].reverse().find((t) => t.isToolEvent)
   const latestBusinessEv =
     [...groupedTimeline].reverse().find((t) => !t.run) ?? [...groupedTimeline].reverse()[0] ?? null
+  const latestSucceededOutput = [...stages]
+    .reverse()
+    .find(
+      (s) => (s.status === 'SUCCEEDED' || s.status === 'REUSED') && Boolean(s.output_commit),
+    )?.output_commit
   const candidateCommit =
     latestCt?.head_sha ??
-    latestStage?.output_commit ??
+    latestSucceededOutput ??
     node?.output_commit ??
     latestStage?.input_commit ??
     ticket.baseline_commit

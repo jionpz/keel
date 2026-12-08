@@ -80,7 +80,12 @@ const REQUEST_JSON = `jsonb_strip_nulls(to_jsonb(r)) AS body
       node_id, attempt_id, decision_key, kind, question, options,
       suggested_option_id, constraints, missing_information, impact,
       action_category, workflow_digest, observed_memory_epoch, input_digest,
-      status, expires_at, created_at
+      status,
+      CASE
+        WHEN expires_at IS NULL THEN NULL
+        ELSE to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+      END AS expires_at,
+      created_at
     FROM managed_decision_request
   ) r`
 
@@ -668,7 +673,66 @@ export interface ManagedTicketDecisionInput {
   readonly constraints?: readonly string[]
   readonly missing_information?: readonly string[]
   readonly initial_status?: 'PROCESSING' | 'WAITING_HUMAN'
+  readonly expires_at?: string | null | undefined
   readonly writeback_governance?: ManagedPrGovernanceWritebackContext
+}
+
+export const DEFAULT_TECHNICAL_DECISION_TTL_MS = 24 * 60 * 60 * 1000
+
+const OWNER_ONLY_TTL_EXEMPT_CATEGORIES = new Set([
+  'merge_pr.redline',
+  'ticket.redline',
+  'business_tradeoff',
+  'owner_only',
+  'ticket.delivery.head-drift-rejected',
+])
+
+/**
+ * 为纯技术恢复或检查等待类的决策请求计算默认 24 小时失效时间；
+ * owner_only / business_tradeoff / must_stop / approval / redline 永不自动设置过期时间。
+ */
+export function defaultTechnicalDecisionExpiresAt(input: {
+  readonly kind: DecisionRequest['kind']
+  readonly actionCategory: string
+  readonly decisionKey?: string
+  readonly mustStop?: boolean
+  readonly requestedAction?: string | null
+  readonly nowIso: string
+  readonly ttlMs?: number
+}): string | undefined {
+  if (input.mustStop === true || input.requestedAction === 'merge_pr.redline') {
+    return undefined
+  }
+  if (input.kind === 'approval') {
+    return undefined
+  }
+  const normalizedCategory = input.actionCategory.trim().toLowerCase()
+  const normalizedKey = (input.decisionKey ?? '').trim().toLowerCase()
+  if (
+    OWNER_ONLY_TTL_EXEMPT_CATEGORIES.has(normalizedCategory) ||
+    normalizedCategory.includes('redline') ||
+    normalizedCategory.includes('owner_only') ||
+    normalizedCategory.includes('business_tradeoff') ||
+    normalizedCategory.includes('must_stop') ||
+    normalizedKey.includes('redline') ||
+    normalizedKey.includes('owner_only')
+  ) {
+    return undefined
+  }
+  if (
+    input.kind !== 'recovery' &&
+    input.kind !== 'clarification' &&
+    !normalizedCategory.startsWith('ticket.check.') &&
+    !normalizedCategory.startsWith('ticket.ci.') &&
+    !normalizedCategory.startsWith('ticket.verify.') &&
+    !normalizedCategory.startsWith('ticket.worktree.') &&
+    normalizedCategory !== 'ticket.delivery.head-drift-limit'
+  ) {
+    return undefined
+  }
+  const baseMs = Date.parse(input.nowIso)
+  if (!Number.isFinite(baseMs)) return undefined
+  return new Date(baseMs + (input.ttlMs ?? DEFAULT_TECHNICAL_DECISION_TTL_MS)).toISOString()
 }
 
 export async function openDecisionRequestForTicket(
@@ -715,6 +779,9 @@ export async function openDecisionRequestForTicket(
       workflow_digest: input.workflow_digest,
       input_digest: '',
       status: input.initial_status ?? 'WAITING_HUMAN',
+      ...(typeof input.expires_at === 'string' && input.expires_at.length > 0
+        ? { expires_at: input.expires_at }
+        : {}),
       created_at: now,
     }
     request.input_digest = decisionRequestDigest(request)
@@ -725,10 +792,10 @@ export async function openDecisionRequestForTicket(
         id, revision, idempotency_key, project_id, repo_id, managed_ticket_task_id,
         node_id, attempt_id, decision_key, kind, question, options,
         constraints, missing_information, impact, action_category, workflow_digest,
-        input_digest, status, created_at, updated_at
+        input_digest, status, expires_at, created_at, updated_at
       ) VALUES(
         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,
-        $15::jsonb,$16,$17,$18,$19,$20,$20
+        $15::jsonb,$16,$17,$18,$19,$20,$21,$21
       )`,
       [
         request.id,
@@ -750,6 +817,7 @@ export async function openDecisionRequestForTicket(
         request.workflow_digest,
         request.input_digest,
         request.status,
+        request.expires_at ?? null,
         request.created_at,
       ],
     )
@@ -1213,6 +1281,7 @@ export async function supersedeDecisionRequestForReevalInTx(
       readonly constraints?: readonly string[]
       readonly impact?: DecisionRequest['impact']
       readonly action_category?: string
+      readonly expires_at?: string | null
     }
   },
 ): Promise<Result<DecisionRequest>> {
@@ -1238,8 +1307,13 @@ export async function supersedeDecisionRequestForReevalInTx(
   const nextRevision = current.revision + 1
   const nextOptions =
     input.overrides?.options !== undefined ? optionList(input.overrides.options) : current.options
+  const { expires_at: currentExpiresAt, ...currentWithoutExpiry } = current
+  const resolvedExpiresAt =
+    input.overrides?.expires_at === null
+      ? undefined
+      : (input.overrides?.expires_at ?? currentExpiresAt)
   const candidate: DecisionRequest = {
-    ...current,
+    ...currentWithoutExpiry,
     revision: nextRevision,
     idempotency_key: `managed-decision:${current.id}:r${nextRevision}`,
     kind: input.overrides?.kind ?? current.kind,
@@ -1249,6 +1323,7 @@ export async function supersedeDecisionRequestForReevalInTx(
     impact: input.overrides?.impact ?? current.impact,
     action_category: input.overrides?.action_category ?? current.action_category,
     status: input.nextStatus ?? 'PROCESSING',
+    ...(resolvedExpiresAt === undefined ? {} : { expires_at: resolvedExpiresAt }),
     input_digest: '',
     created_at: input.now,
   }

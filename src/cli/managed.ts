@@ -31,6 +31,10 @@ import {
   resolveManagedPrDecision,
 } from '../control/managed/pr-decision-control.js'
 import { promoteHumanAnswerToProjectRule } from '../control/managed/project-decision-query.js'
+import {
+  applyManagedRecovery,
+  diagnoseManagedRecovery,
+} from '../control/managed/recovery-diagnosis.js'
 import { tickTianwenSupervisor } from '../control/managed/tianwen-supervisor.js'
 import {
   cancelManagedTicket,
@@ -286,6 +290,37 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
           mode,
           ...(expandScope === undefined ? {} : { expandScope }),
         })
+        if (!result.ok) throw new Error(result.error.detail)
+        printJson(result.value)
+        return
+      }
+      case 'ticket-recover': {
+        const flags = parseFlags(rest, ['repo', 'task', 'apply', 'max', 'delay-ms'], ['apply'])
+        const repoRaw = optional(flags, 'repo')
+        const repoId = repoRaw === undefined ? undefined : uuid(repoRaw, '--repo')
+        const taskRaw = optional(flags, 'task')
+        const taskIds =
+          taskRaw === undefined
+            ? undefined
+            : taskRaw.split(',').map((item) => uuid(item.trim(), '--task'))
+        const apply = flags.has('apply')
+        const maxRaw = optional(flags, 'max')
+        const maxApply = maxRaw === undefined ? undefined : positiveInteger(maxRaw, '--max')
+        const delayRaw = optional(flags, 'delay-ms')
+        const batchDelayMs =
+          delayRaw === undefined ? undefined : positiveInteger(delayRaw, '--delay-ms')
+        const result = apply
+          ? await applyManagedRecovery({
+              ...(repoId === undefined ? {} : { repoId }),
+              ...(taskIds === undefined ? {} : { taskIds }),
+              dryRun: false,
+              ...(maxApply === undefined ? {} : { maxApply }),
+              ...(batchDelayMs === undefined ? {} : { batchDelayMs }),
+            })
+          : await diagnoseManagedRecovery({
+              ...(repoId === undefined ? {} : { repoId }),
+              ...(taskIds === undefined ? {} : { taskIds }),
+            })
         if (!result.ok) throw new Error(result.error.detail)
         printJson(result.value)
         return
@@ -662,7 +697,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
       }
       default:
         throw new Error(
-          '用法：managed ticket-status|ticket-answer|ticket-override|ticket-pr-decide|ticket-pause|ticket-cancel|ticket-resume|policy-list|policy-publish|policy-revoke|workflow-status|workflow-list|workflow-retry|workflow-cancel|issue-redrive|action-list|action-reconcile|action-retry|action-checks|action-check-reobserve|rule-promote|supervise-once|autonomy-report',
+          '用法：managed ticket-status|ticket-answer|ticket-override|ticket-pr-decide|ticket-pause|ticket-cancel|ticket-resume|ticket-recover|policy-list|policy-publish|policy-revoke|workflow-status|workflow-list|workflow-retry|workflow-cancel|issue-redrive|action-list|action-reconcile|action-retry|action-checks|action-check-reobserve|rule-promote|supervise-once|autonomy-report',
         )
     }
   } catch (error) {

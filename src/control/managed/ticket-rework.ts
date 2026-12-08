@@ -8,12 +8,16 @@ import type {
 import type { RequiredCheckFailureSummary } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
 import { canonicalJson, sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { parseAuthorIdentity, validateManagedCommitList } from '../../shared/commit-policy.js'
+import { matchesProtectedPath } from '../../shared/redline-policy.js'
 import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recovery-policy.js'
 import { selectRecovery } from '../recovery-policy.js'
+import { getRepoBinding, type RepoActionBinding } from './action-store.js'
 import { decisionContinues, recheckTicketDecisionAuthority } from './decision-store.js'
 import {
   failedChecks,
   formatScopeViolationDetail,
+  isolationViolations,
   isVerifyEnvMissingToolsFailure,
   lastDecisionFromHandoff,
   VERIFY_REWORK_ACTION,
@@ -29,14 +33,23 @@ import {
   withManagedTicketClaim,
 } from './ticket-store.js'
 import {
+  type ActiveWriterProcessInfo,
+  type CommitProvenanceRecord,
+  confirmWriterProcessExited,
   diffDigest,
+  getCommitTreeSha,
+  changedFiles as gitChangedFiles,
   isAncestor,
+  listCommitsWithProvenance,
+  pinExecuteCheckpointRef,
+  readWorktreeConfiguredAuthor,
   type TicketWorktreeState,
   workingTreeChangedFiles,
 } from './ticket-workspace.js'
 import { invalidateNodeEvidence } from './workflow-store.js'
 
 export const MANAGED_TICKET_REWORK_LIMIT = 3
+export const MAX_PROTOCOL_CHECKPOINT_RECOVERIES = 3
 
 export type TicketReworkKind =
   | 'verify_auto'
@@ -64,6 +77,552 @@ export interface ExecuteCheckpoint {
   readonly head_commit: string
   readonly clean: boolean
   readonly error?: string | null
+}
+
+export interface ExecuteWorktreeCheckpointCommitProvenance {
+  readonly sha: string
+  readonly author_name: string
+  readonly author_email: string
+  readonly committer_name: string
+  readonly committer_email: string
+  readonly authored_at: string
+  readonly committed_at: string
+}
+
+export interface ExecuteWorktreeCheckpoint {
+  readonly task_id: string
+  readonly stage_id: string
+  readonly attempt: number
+  readonly lease_token: string | null
+  readonly control_generation: number
+  readonly package_digest: string
+  readonly baseline_commit: string
+  readonly expected_input: string
+  readonly branch: string
+  readonly head_commit: string
+  readonly tree_sha: string | null
+  readonly diff_digest: string | null
+  readonly changed_files: readonly string[]
+  readonly scope_ok: boolean
+  readonly clean: boolean
+  readonly commit_count: number
+  readonly commit_provenance: readonly ExecuteWorktreeCheckpointCommitProvenance[]
+  readonly writer: ActiveWriterProcessInfo | null
+  readonly writer_exited_confirmed: boolean
+  readonly provenance: 'runtime_observed_checkpoint' | 'crash_reconciled_checkpoint'
+  readonly pin_ref: string | null
+  readonly error_kind: string
+  readonly receipt_issue: string
+  readonly observed_at: string
+  readonly checkpoint_digest: string
+}
+
+export interface ProtocolRecoveryBudgetState {
+  readonly count: number
+  readonly limit: number
+  readonly last_checkpoint_digest: string | null
+  readonly last_recovered_at: string | null
+}
+
+export function readProtocolRecoveryBudget(handoff: unknown): ProtocolRecoveryBudgetState {
+  const rec = objectRecord(objectRecord(handoff)?.protocol_recovery)
+  const rawCount =
+    typeof rec?.count === 'number' && Number.isFinite(rec.count)
+      ? Math.max(0, Math.trunc(rec.count))
+      : 0
+  const rawLimit =
+    typeof rec?.limit === 'number' && Number.isFinite(rec.limit) && rec.limit > 0
+      ? Math.trunc(rec.limit)
+      : MAX_PROTOCOL_CHECKPOINT_RECOVERIES
+  return {
+    count: rawCount,
+    limit: rawLimit,
+    last_checkpoint_digest:
+      typeof rec?.last_checkpoint_digest === 'string' ? rec.last_checkpoint_digest : null,
+    last_recovered_at: typeof rec?.last_recovered_at === 'string' ? rec.last_recovered_at : null,
+  }
+}
+
+export function computeExecuteCheckpointDigest(
+  cp: Omit<ExecuteWorktreeCheckpoint, 'checkpoint_digest'>,
+): string {
+  return sha256CanonicalJson(cp)
+}
+
+export function parseExecuteWorktreeCheckpoint(value: unknown): ExecuteWorktreeCheckpoint | null {
+  const rec = objectRecord(value)
+  if (
+    rec === null ||
+    typeof rec.task_id !== 'string' ||
+    typeof rec.stage_id !== 'string' ||
+    typeof rec.attempt !== 'number' ||
+    typeof rec.expected_input !== 'string' ||
+    typeof rec.head_commit !== 'string' ||
+    typeof rec.checkpoint_digest !== 'string'
+  ) {
+    return null
+  }
+  return rec as unknown as ExecuteWorktreeCheckpoint
+}
+
+export function extractExecuteCheckpoint(
+  task: ManagedTicketTask,
+  previous: readonly ManagedTicketStageRecord[],
+): ExecuteWorktreeCheckpoint | null {
+  const fromHandoff = parseExecuteWorktreeCheckpoint(objectRecord(task.handoff)?.execute_checkpoint)
+  if (fromHandoff !== null) return fromHandoff
+  for (let i = previous.length - 1; i >= 0; i -= 1) {
+    const stage = previous[i]
+    if (stage?.stage !== 'execute') continue
+    const fromStage = parseExecuteWorktreeCheckpoint(
+      objectRecord(stage.evidence)?.execute_checkpoint,
+    )
+    if (fromStage !== null) return fromStage
+  }
+  return null
+}
+
+export async function buildExecuteWorktreeCheckpoint(input: {
+  readonly task: ManagedTicketTask
+  readonly stageId: string
+  readonly attempt: number
+  readonly leaseToken: string | null
+  readonly expectedInput: string
+  readonly worktree: TicketWorktreeState
+  readonly workflowNode: WorkflowNodeReference | null
+  readonly errorKind: string
+  readonly receiptIssue: string
+  readonly provenance: 'runtime_observed_checkpoint' | 'crash_reconciled_checkpoint'
+  readonly writer: ActiveWriterProcessInfo | null
+  readonly writerExitedConfirmed: boolean
+  readonly observedAt?: string
+}): Promise<ExecuteWorktreeCheckpoint> {
+  const observedAt = input.observedAt ?? new Date().toISOString()
+  const hasDescendant =
+    input.worktree.head !== input.expectedInput &&
+    (await isAncestor(input.worktree.path, input.expectedInput, input.worktree.head))
+  const hasCommitAheadOfBaseline =
+    input.worktree.head !== input.task.baseline_commit &&
+    (await isAncestor(input.worktree.path, input.task.baseline_commit, input.worktree.head))
+  const hasCommitWork = hasDescendant || hasCommitAheadOfBaseline
+  const changed = await workingTreeChangedFiles(input.worktree.path, input.expectedInput)
+  const changedFilesList = changed.ok ? changed.value : []
+  const treeSha = hasCommitWork
+    ? await getCommitTreeSha(input.worktree.path, input.worktree.head)
+    : null
+  const diffRes = hasCommitWork
+    ? await diffDigest(input.worktree.path, input.task.baseline_commit, input.worktree.head)
+    : null
+  const commitProvRes = hasDescendant
+    ? await listCommitsWithProvenance(input.worktree.path, input.expectedInput, input.worktree.head)
+    : null
+  const commitProvenance: ExecuteWorktreeCheckpointCommitProvenance[] = commitProvRes?.ok
+    ? commitProvRes.value.map((c) => ({
+        sha: c.sha,
+        author_name: c.authorName,
+        author_email: c.authorEmail,
+        committer_name: c.committerName,
+        committer_email: c.committerEmail,
+        authored_at: c.authoredAt,
+        committed_at: c.committedAt,
+      }))
+    : []
+
+  const allBaselineChanged = hasDescendant
+    ? await gitChangedFiles(input.worktree.path, input.task.baseline_commit, input.worktree.head)
+    : changed
+  const scopePaths = input.workflowNode?.scope_paths ?? null
+  const scopeOk =
+    scopePaths === null ||
+    (allBaselineChanged.ok &&
+      allBaselineChanged.value.every((file) =>
+        scopePaths.some((scope) => scopeAllows(scope, file)),
+      ))
+
+  let pinRef: string | null = null
+  if (hasDescendant && changedFilesList.length > 0 && input.writerExitedConfirmed) {
+    const pinned = await pinExecuteCheckpointRef(
+      input.worktree.path,
+      input.task.id,
+      input.attempt,
+      input.worktree.head,
+    )
+    if (pinned.ok) pinRef = pinned.value
+  }
+
+  const core: Omit<ExecuteWorktreeCheckpoint, 'checkpoint_digest'> = {
+    task_id: input.task.id,
+    stage_id: input.stageId,
+    attempt: input.attempt,
+    lease_token: input.leaseToken,
+    control_generation: Number(input.task.control_generation),
+    package_digest: input.task.package_digest,
+    baseline_commit: input.task.baseline_commit,
+    expected_input: input.expectedInput,
+    branch: input.worktree.branch,
+    head_commit: input.worktree.head,
+    tree_sha: treeSha,
+    diff_digest: diffRes?.ok ? diffRes.value : null,
+    changed_files: changedFilesList,
+    scope_ok: scopeOk,
+    clean: input.worktree.clean,
+    commit_count: commitProvenance.length,
+    commit_provenance: commitProvenance,
+    writer: input.writer,
+    writer_exited_confirmed: input.writerExitedConfirmed,
+    provenance: input.provenance,
+    pin_ref: pinRef,
+    error_kind: input.errorKind,
+    receipt_issue: input.receiptIssue.slice(0, 600),
+    observed_at: observedAt,
+  }
+  return {
+    ...core,
+    checkpoint_digest: computeExecuteCheckpointDigest(core),
+  }
+}
+
+export interface VerifiedWorktreeCommitProvenance {
+  readonly provenance: 'runtime_checkpoint' | 'legacy_event_provenance' | 'operator_verified'
+  readonly checkpoint: ExecuteWorktreeCheckpoint | null
+  readonly changedFiles: readonly string[]
+  readonly diffDigestValue: string
+  readonly commits: readonly CommitProvenanceRecord[]
+}
+
+function sameIdentity(
+  actualName: string,
+  actualEmail: string,
+  expected: { readonly name: string; readonly email: string },
+): boolean {
+  return (
+    actualName.trim().toLowerCase() === expected.name.trim().toLowerCase() &&
+    actualEmail.trim().toLowerCase() === expected.email.trim().toLowerCase()
+  )
+}
+
+/**
+ * 验证工作树提交的真实身份、来源、时间窗、边界与隔离性：
+ * - `clean + isAncestor` 永远不足以单独作为采纳依据；
+ * - 存在运行时 checkpoint 时严格校验 digest / SHA / tree / diff / branch / writer 退出；
+ * - 无 checkpoint 时（存量故障或显式采纳）核查提交作者、时间窗、执行尝试记录与隔离环境。
+ */
+export async function verifyWorktreeCommitProvenance(input: {
+  readonly task: ManagedTicketTask
+  readonly previous: readonly ManagedTicketStageRecord[]
+  readonly workflowNode: WorkflowNodeReference | null
+  readonly repoBinding: RepoActionBinding | null
+  readonly expectedInput: string
+  readonly worktree: TicketWorktreeState
+  readonly mode: 'autonomous' | 'operator_explicit'
+  readonly dbClient?: PoolClient
+  readonly now?: string
+}): Promise<
+  | { readonly ok: true; readonly value: VerifiedWorktreeCommitProvenance }
+  | { readonly ok: false; readonly reasonCode: string; readonly detail: string }
+> {
+  const { task, previous, workflowNode, repoBinding, expectedInput, worktree } = input
+  const nowIso = input.now ?? new Date().toISOString()
+
+  const isolated = await isolationViolations(worktree.path)
+  if (!isolated.ok) {
+    return { ok: false, reasonCode: 'ISOLATION_VIOLATION', detail: isolated.error.detail }
+  }
+
+  const activeWriter = objectRecord(
+    objectRecord(task.handoff)?.active_writer,
+  ) as ActiveWriterProcessInfo | null
+  const exitStatus = await confirmWriterProcessExited(activeWriter)
+  if (exitStatus !== 'confirmed_exited') {
+    return {
+      ok: false,
+      reasonCode: 'ACTIVE_WRITER_UNCERTAIN',
+      detail:
+        exitStatus === 'still_running'
+          ? '原执行写入进程仍在运行，拒绝冻结或采纳工作区提交'
+          : '无法确认原执行写入进程已退出，保留现场并拒绝并发恢复',
+    }
+  }
+
+  if (!worktree.clean) {
+    return {
+      ok: false,
+      reasonCode: 'WORKTREE_DIRTY',
+      detail: 'WORKTREE_DIRTY: worktree 仍有未提交改动，无法按成品 commit 采纳',
+    }
+  }
+  if (worktree.head === expectedInput) {
+    return {
+      ok: false,
+      reasonCode: 'NO_NEW_COMMIT',
+      detail: `worktree HEAD ${worktree.head} 与绑定输入一致，没有可采纳的新 commit`,
+    }
+  }
+  if (!(await isAncestor(worktree.path, expectedInput, worktree.head))) {
+    return {
+      ok: false,
+      reasonCode: 'WORKTREE_DRIFT',
+      detail: `WORKTREE_DRIFT: worktree HEAD ${worktree.head} 不是绑定输入 ${expectedInput} 的后代，拒绝采纳`,
+    }
+  }
+
+  const delta = await gitChangedFiles(worktree.path, expectedInput, worktree.head)
+  if (!delta.ok) {
+    return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: delta.error.detail }
+  }
+  if (delta.value.length === 0) {
+    return {
+      ok: false,
+      reasonCode: 'EMPTY_DELTA',
+      detail: '成品 commit 相对绑定输入没有文件改动，拒绝采纳',
+    }
+  }
+
+  const allChanged = await gitChangedFiles(worktree.path, task.baseline_commit, worktree.head)
+  if (!allChanged.ok) {
+    return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: allChanged.error.detail }
+  }
+
+  if (workflowNode !== null) {
+    const outside = allChanged.value.filter(
+      (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
+    )
+    if (outside.length > 0) {
+      return {
+        ok: false,
+        reasonCode: 'SCOPE_VIOLATION',
+        detail: formatScopeViolationDetail({
+          context: '成品 commit',
+          taskId: task.id,
+          allowedScopes: workflowNode.scope_paths,
+          workflowScopes: workflowNode.workflow_scope_paths,
+          outside,
+          suggestAdoptCommit: true,
+        }),
+      }
+    }
+  }
+
+  const configuredProtected = repoBinding?.protected_paths ?? []
+  if (configuredProtected.length > 0) {
+    const scopePaths = workflowNode?.scope_paths ?? []
+    const blockedProtected = delta.value.filter((filePath) => {
+      const hitsProtected = configuredProtected.some((pattern) =>
+        matchesProtectedPath(filePath, pattern),
+      )
+      if (!hitsProtected) return false
+      // 若任务自身 scope 明确包含受保护目录（排除 '.' 宽泛授权），说明属授权内改动
+      return !scopePaths.some(
+        (scope) => scope !== '.' && scope !== '*' && scopeAllows(scope, filePath),
+      )
+    })
+    if (blockedProtected.length > 0) {
+      return {
+        ok: false,
+        reasonCode: 'PROTECTED_PATH_TOUCHED',
+        detail: `成品 commit 触及未授权受保护路径：[${blockedProtected.slice(0, 5).join(', ')}]`,
+      }
+    }
+  }
+
+  const commitsRes = await listCommitsWithProvenance(worktree.path, expectedInput, worktree.head)
+  if (!commitsRes.ok || commitsRes.value.length === 0) {
+    return {
+      ok: false,
+      reasonCode: 'MISSING_COMMIT_PROVENANCE',
+      detail: commitsRes.ok ? '无法读取成品提交历史，拒绝采纳' : commitsRes.error.detail,
+    }
+  }
+  const commits = commitsRes.value
+
+  const repoCommitPolicy = repoBinding?.commit_policy ?? {}
+  if (Object.keys(repoCommitPolicy).length > 0) {
+    const policyCheck = validateManagedCommitList(repoCommitPolicy, commits)
+    if (!policyCheck.ok) {
+      return {
+        ok: false,
+        reasonCode: 'COMMIT_POLICY_VIOLATION',
+        detail: `COMMIT_POLICY_VIOLATION: ${policyCheck.error.detail}`,
+      }
+    }
+  }
+
+  const diffRes = await diffDigest(worktree.path, task.baseline_commit, worktree.head)
+  if (!diffRes.ok) {
+    return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: diffRes.error.detail }
+  }
+  const liveTreeSha = await getCommitTreeSha(worktree.path, worktree.head)
+  if (liveTreeSha === null) {
+    return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: '无法读取工作区 HEAD 树摘要' }
+  }
+
+  // 检查提交时间戳不早于任务创建时间（防历史篡改/带入外部旧提交）
+  const taskCreatedMs = Date.parse(String(task.created_at))
+  const parsedNowMs = Date.parse(nowIso)
+  const effectiveNowMs = Number.isFinite(parsedNowMs)
+    ? Math.max(parsedNowMs, Date.now())
+    : Date.now()
+  for (const commit of commits) {
+    const committedMs = Date.parse(commit.committedAt)
+    if (!Number.isFinite(committedMs)) {
+      return {
+        ok: false,
+        reasonCode: 'UNTRUSTED_WORKTREE_COMMIT',
+        detail: `提交 ${commit.sha.slice(0, 7)} 缺少合法提交时间，拒绝接纳`,
+      }
+    }
+    if (Number.isFinite(taskCreatedMs) && committedMs < taskCreatedMs - 120_000) {
+      return {
+        ok: false,
+        reasonCode: 'UNTRUSTED_WORKTREE_COMMIT',
+        detail: `提交 ${commit.sha.slice(0, 7)} 时间早于任务创建时间，非本任务产出`,
+      }
+    }
+    if (committedMs > effectiveNowMs + 300_000) {
+      return {
+        ok: false,
+        reasonCode: 'UNTRUSTED_WORKTREE_COMMIT',
+        detail: `提交 ${commit.sha.slice(0, 7)} 提交时间异常超前`,
+      }
+    }
+  }
+
+  const checkpoint = extractExecuteCheckpoint(task, previous)
+  if (checkpoint !== null) {
+    const { checkpoint_digest: actualDigest, ...core } = checkpoint
+    const expectedDigest = computeExecuteCheckpointDigest(core)
+    if (actualDigest !== expectedDigest) {
+      return {
+        ok: false,
+        reasonCode: 'CHECKPOINT_TAMPERED',
+        detail: '运行时 checkpoint 摘要校验失败，拒绝恢复',
+      }
+    }
+    const expectedInputMatches =
+      checkpoint.expected_input === expectedInput ||
+      (await isAncestor(worktree.path, expectedInput, checkpoint.expected_input))
+    if (
+      checkpoint.task_id !== task.id ||
+      checkpoint.package_digest !== task.package_digest ||
+      checkpoint.baseline_commit !== task.baseline_commit ||
+      !expectedInputMatches ||
+      checkpoint.branch !== worktree.branch ||
+      checkpoint.head_commit !== worktree.head ||
+      checkpoint.tree_sha !== liveTreeSha ||
+      checkpoint.diff_digest !== diffRes.value ||
+      !checkpoint.writer_exited_confirmed ||
+      !checkpoint.scope_ok
+    ) {
+      return {
+        ok: false,
+        reasonCode: 'CHECKPOINT_MISMATCH',
+        detail: `工作区现场（${worktree.head.slice(0, 7)}）与受信任运行时 checkpoint（${checkpoint.head_commit.slice(0, 7)}）不一致，可能存在后续未授权修改`,
+      }
+    }
+    return {
+      ok: true,
+      value: {
+        provenance: 'runtime_checkpoint',
+        checkpoint,
+        changedFiles: delta.value,
+        diffDigestValue: diffRes.value,
+        commits,
+      },
+    }
+  }
+
+  // 无运行时 checkpoint 时（存量故障或显式采纳）：必须验证提交作者与执行器身份
+  const configuredAuthor = repoCommitPolicy.commit_author
+    ? parseAuthorIdentity(repoCommitPolicy.commit_author)
+    : null
+  const worktreeAuthor = await readWorktreeConfiguredAuthor(worktree.path)
+  const keelDefaultAuthor = { name: 'Keel Managed Executor', email: 'keel-managed@invalid' }
+  const allowedIdentities: { readonly name: string; readonly email: string }[] = []
+  if (configuredAuthor !== null) {
+    allowedIdentities.push(configuredAuthor)
+  } else {
+    allowedIdentities.push(keelDefaultAuthor)
+    if (worktreeAuthor !== null) allowedIdentities.push(worktreeAuthor)
+  }
+
+  for (const commit of commits) {
+    const authorTrusted = allowedIdentities.some((id) =>
+      sameIdentity(commit.authorName, commit.authorEmail, id),
+    )
+    const committerTrusted = allowedIdentities.some((id) =>
+      sameIdentity(commit.committerName, commit.committerEmail, id),
+    )
+    if (!authorTrusted || !committerTrusted) {
+      return {
+        ok: false,
+        reasonCode: 'UNTRUSTED_WORKTREE_COMMIT',
+        detail: `提交 ${commit.sha.slice(0, 7)} 作者 ${commit.authorName} <${commit.authorEmail}> 与当前执行工作区受信任身份不符，拒绝接纳未知进程提交`,
+      }
+    }
+  }
+
+  if (input.mode === 'autonomous') {
+    const executeAttempts = previous.filter((r) => r.stage === 'execute')
+    if (executeAttempts.length === 0) {
+      return {
+        ok: false,
+        reasonCode: 'MISSING_EXECUTE_PROVENANCE',
+        detail: '缺少运行时 checkpoint 且无 execute 执行历史记录，拒绝自动采纳孤立工作区提交',
+      }
+    }
+    const queryDb = <T>(fn: (c: PoolClient) => Promise<T>) =>
+      input.dbClient === undefined ? asRole('keel_control', fn) : fn(input.dbClient)
+    const attemptEventCount = (
+      await queryDb((c) =>
+        c.query<{ count: string }>(
+          `SELECT count(*)::int AS count FROM managed_ticket_event
+           WHERE task_id=$1 AND type IN ('ManagedTicketAttemptStarted', 'ManagedTicketStageStarted')`,
+          [task.id],
+        ),
+      )
+    ).rows[0]
+    if (Number(attemptEventCount?.count ?? 0) === 0) {
+      return {
+        ok: false,
+        reasonCode: 'MISSING_EXECUTE_PROVENANCE',
+        detail: '缺少 execute 阶段启动事件证据链，拒绝自动采纳',
+      }
+    }
+    const earliestStartMs = Math.min(
+      ...executeAttempts.map((a) => Date.parse(String(a.started_at))).filter(Number.isFinite),
+    )
+    for (const commit of commits) {
+      const committedMs = Date.parse(commit.committedAt)
+      if (Number.isFinite(earliestStartMs) && committedMs < earliestStartMs - 120_000) {
+        return {
+          ok: false,
+          reasonCode: 'UNTRUSTED_WORKTREE_COMMIT',
+          detail: `提交 ${commit.sha.slice(0, 7)} 早于首次 execute 尝试时间，非受控执行产出`,
+        }
+      }
+    }
+    return {
+      ok: true,
+      value: {
+        provenance: 'legacy_event_provenance',
+        checkpoint: null,
+        changedFiles: delta.value,
+        diffDigestValue: diffRes.value,
+        commits,
+      },
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      provenance: 'operator_verified',
+      checkpoint: null,
+      changedFiles: delta.value,
+      diffDigestValue: diffRes.value,
+      commits,
+    },
+  }
 }
 
 export interface CiReworkHandoff {
@@ -112,6 +671,7 @@ export interface DecisionRecoveryBinding {
 
 export interface ExecuteRecovery extends DecisionRecoveryBinding {
   readonly previousAttempt: number
+  readonly previousError?: string
   readonly previousInputCommit: string
   readonly inputCommit: string
   readonly worktreeState: 'dirty' | 'committed' | 'committed_and_dirty'
@@ -485,7 +1045,16 @@ export function verifyCheckFailure(
   }
 }
 
-const INTERRUPTED_EXECUTE_ERRORS = new Set(['RUN_TIMEOUT', 'owner lease expired'])
+const INTERRUPTED_EXECUTE_ERRORS = new Set([
+  'RUN_TIMEOUT',
+  'owner lease expired',
+  'SCHEMA_VIOLATION',
+  'PROTOCOL_ERROR',
+  'RUN_STALLED',
+  'HARNESS_UNAVAILABLE',
+])
+
+const CHECKPOINT_ONLY_EXECUTE_ERRORS = new Set(['SCHEMA_VIOLATION', 'PROTOCOL_ERROR'])
 
 export async function interruptedExecuteRecovery(
   task: ManagedTicketTask,
@@ -508,7 +1077,8 @@ export async function interruptedExecuteRecovery(
   while (
     interruptedIndex >= 0 &&
     executeHistory[interruptedIndex]?.status === 'FAILED' &&
-    executeHistory[interruptedIndex]?.error === 'HARNESS_UNAVAILABLE'
+    executeHistory[interruptedIndex]?.error === 'HARNESS_UNAVAILABLE' &&
+    objectRecord(executeHistory[interruptedIndex]?.evidence)?.execute_checkpoint === undefined
   ) {
     const skipped = executeHistory[interruptedIndex]
     if (skipped !== undefined) skippedInfraStageIds.add(skipped.id)
@@ -523,7 +1093,22 @@ export async function interruptedExecuteRecovery(
   )
     return ok(null)
   const errorLabel = interrupted.error
-  if (workflowNode === null || workflowNode.scope_paths.length === 0)
+  const activeWriter = objectRecord(
+    objectRecord(task.handoff)?.active_writer,
+  ) as ActiveWriterProcessInfo | null
+  const exitStatus = await confirmWriterProcessExited(activeWriter)
+  if (exitStatus !== 'confirmed_exited') {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        exitStatus === 'still_running'
+          ? '原执行写入进程仍在运行，拒绝抢占并恢复工作区'
+          : '无法确认原执行写入进程已退出，保留现场并拒绝恢复',
+      ),
+    )
+  }
+
+  if (workflowNode === null && !(worktree.clean && worktree.head !== expectedInput))
     return err(
       makeError(
         'WORKSPACE_ERROR',
@@ -531,11 +1116,19 @@ export async function interruptedExecuteRecovery(
       ),
     )
 
+  if (
+    CHECKPOINT_ONLY_EXECUTE_ERRORS.has(errorLabel) &&
+    !(worktree.clean && worktree.head !== expectedInput)
+  ) {
+    // 无干净后代 commit 的协议/格式错误不走脏 WIP 自动续跑
+    return ok(null)
+  }
+
   const queryDb = <T>(fn: (c: PoolClient) => Promise<T>) =>
     dbClient === undefined ? asRole('keel_control', fn) : fn(dbClient)
 
   let anchorSeq: string | undefined
-  if (errorLabel === 'RUN_TIMEOUT') {
+  if (errorLabel !== 'owner lease expired') {
     const failedEvent = await queryDb((c) =>
       c.query<{ seq: string }>(
         `SELECT seq::text AS seq FROM managed_ticket_event
@@ -570,100 +1163,165 @@ export async function interruptedExecuteRecovery(
       anchorSeq = expiredEvent.rows[0]?.seq
     }
   }
-  if (anchorSeq === undefined)
-    return err(makeError('WORKSPACE_ERROR', `无法证明脏工作区来自紧接的 ${errorLabel}，拒绝续跑`))
-
-  const laterEvents = await queryDb((c) =>
-    c.query<{ type: string; payload: unknown }>(
-      `SELECT type,payload FROM managed_ticket_event
-       WHERE task_id=$1 AND seq > $2::bigint ORDER BY seq`,
-      [task.id, anchorSeq],
-    ),
-  )
-  for (const event of laterEvents.rows) {
-    if (event.type === 'ManagedTicketResumed') continue
-    if (errorLabel === 'owner lease expired' && event.type === 'ManagedTicketLeaseExpired') continue
-    const payload = eventPayload(event.payload)
-    if (event.type === 'ManagedTicketAttemptStarted') {
-      if (
-        payload.stage === 'execute' &&
-        Number.isSafeInteger(payload.attempt) &&
-        Number(payload.attempt) > interrupted.attempt &&
-        Number(payload.attempt) <= maxAllowedAttempt
-      )
-        continue
-      return err(makeError('WORKSPACE_ERROR', `${errorLabel} 后出现不连续的执行尝试，拒绝续跑`))
-    }
-    if (event.type === 'ManagedTicketDecisionOverridden') {
-      let semanticApproved = false
-      if (
-        decisionBinding?.decisionRequestId !== undefined &&
-        decisionBinding.decisionRequestRevision !== undefined &&
-        decisionBinding.decisionResolutionId !== undefined &&
-        decisionBinding.decisionContextDigest !== undefined &&
-        payload.requestId === decisionBinding.decisionRequestId &&
-        payload.priorRevision === decisionBinding.decisionRequestRevision - 1 &&
-        payload.newRevision === decisionBinding.decisionRequestRevision &&
-        payload.resolutionId === decisionBinding.decisionResolutionId &&
-        payload.contextDigest === decisionBinding.decisionContextDigest &&
-        payload.controlGeneration === Number(task.control_generation) &&
-        payload.disposition === 'human_confirmed'
-      ) {
-        if (typeof payload.optionText === 'string') {
-          semanticApproved = decisionContinues(payload.optionText, true)
-        } else if (typeof payload.approvedContinue === 'boolean') {
-          semanticApproved = payload.approvedContinue
-        } else if (typeof payload.optionId === 'string') {
-          const optId = payload.optionId
-          const resolutionRow = (
-            await queryDb((c) =>
-              c.query<{ options: unknown; answer_text: string | null }>(
-                `SELECT r.options, res.answer AS answer_text
-                 FROM managed_decision_request r
-                 JOIN managed_decision_resolution res
-                   ON res.request_id=r.id AND res.request_revision=r.revision
-                 WHERE r.id=$1 AND r.revision=$2 AND res.id=$3`,
-                [
-                  decisionBinding.decisionRequestId,
-                  decisionBinding.decisionRequestRevision,
-                  decisionBinding.decisionResolutionId,
-                ],
-              ),
-            )
-          ).rows[0]
-          semanticApproved =
-            resolutionRow !== undefined &&
-            isHumanApprovedRecoveryOption(resolutionRow.options, optId, resolutionRow.answer_text)
-        }
-      }
-      if (semanticApproved) continue
-      return err(
-        makeError('WORKSPACE_ERROR', `${errorLabel} 后出现无关的决策覆盖，不能确认恢复授权`),
-      )
-    }
-    if (event.type === 'ManagedTicketPaused' || event.type === 'ManagedTicketScopeExpanded') {
-      continue
-    }
+  if (anchorSeq === undefined) {
     if (
-      event.type === 'ManagedTicketTimeoutRecovery' &&
-      payload.stage === 'execute' &&
-      Number(payload.previousAttempt) === interrupted.attempt
+      worktree.clean &&
+      worktree.head !== expectedInput &&
+      extractExecuteCheckpoint(task, previous) !== null
     ) {
-      continue
+      // 显式运行时 checkpoint 允许进入下方严格 provenance 校验
+    } else {
+      return err(makeError('WORKSPACE_ERROR', `无法证明脏工作区来自紧接的 ${errorLabel}，拒绝续跑`))
     }
-    if (
-      (event.type === 'ManagedTicketStageStarted' ||
-        event.type === 'ManagedTicketProgress' ||
-        event.type === 'ManagedTicketStageFailed') &&
-      typeof payload.stageId === 'string' &&
-      skippedInfraStageIds.has(payload.stageId)
-    ) {
-      continue
-    }
-    return err(
-      makeError('WORKSPACE_ERROR', `${errorLabel} 后出现 ${event.type}，不能确认是紧接的中断恢复`),
-    )
   }
+
+  if (anchorSeq !== undefined) {
+    const laterEvents = await queryDb((c) =>
+      c.query<{ type: string; payload: unknown }>(
+        `SELECT type,payload FROM managed_ticket_event
+         WHERE task_id=$1 AND seq > $2::bigint ORDER BY seq`,
+        [task.id, anchorSeq],
+      ),
+    )
+    for (const event of laterEvents.rows) {
+      if (event.type === 'ManagedTicketResumed') continue
+      if (errorLabel === 'owner lease expired' && event.type === 'ManagedTicketLeaseExpired')
+        continue
+      const payload = eventPayload(event.payload)
+      if (event.type === 'ManagedTicketAttemptStarted') {
+        if (
+          payload.stage === 'execute' &&
+          Number.isSafeInteger(payload.attempt) &&
+          Number(payload.attempt) > interrupted.attempt &&
+          Number(payload.attempt) <= maxAllowedAttempt
+        )
+          continue
+        return err(makeError('WORKSPACE_ERROR', `${errorLabel} 后出现不连续的执行尝试，拒绝续跑`))
+      }
+      if (event.type === 'ManagedTicketDecisionOverridden') {
+        let semanticApproved = false
+        if (
+          decisionBinding?.decisionRequestId !== undefined &&
+          decisionBinding.decisionRequestRevision !== undefined &&
+          decisionBinding.decisionResolutionId !== undefined &&
+          decisionBinding.decisionContextDigest !== undefined &&
+          payload.requestId === decisionBinding.decisionRequestId &&
+          payload.priorRevision === decisionBinding.decisionRequestRevision - 1 &&
+          payload.newRevision === decisionBinding.decisionRequestRevision &&
+          payload.resolutionId === decisionBinding.decisionResolutionId &&
+          payload.contextDigest === decisionBinding.decisionContextDigest &&
+          payload.controlGeneration === Number(task.control_generation) &&
+          payload.disposition === 'human_confirmed'
+        ) {
+          if (typeof payload.optionText === 'string') {
+            semanticApproved = decisionContinues(payload.optionText, true)
+          } else if (typeof payload.approvedContinue === 'boolean') {
+            semanticApproved = payload.approvedContinue
+          } else if (typeof payload.optionId === 'string') {
+            const optId = payload.optionId
+            const resolutionRow = (
+              await queryDb((c) =>
+                c.query<{ options: unknown; answer_text: string | null }>(
+                  `SELECT r.options, res.answer AS answer_text
+                   FROM managed_decision_request r
+                   JOIN managed_decision_resolution res
+                     ON res.request_id=r.id AND res.request_revision=r.revision
+                   WHERE r.id=$1 AND r.revision=$2 AND res.id=$3`,
+                  [
+                    decisionBinding.decisionRequestId,
+                    decisionBinding.decisionRequestRevision,
+                    decisionBinding.decisionResolutionId,
+                  ],
+                ),
+              )
+            ).rows[0]
+            semanticApproved =
+              resolutionRow !== undefined &&
+              isHumanApprovedRecoveryOption(resolutionRow.options, optId, resolutionRow.answer_text)
+          }
+        }
+        if (semanticApproved) continue
+        return err(
+          makeError('WORKSPACE_ERROR', `${errorLabel} 后出现无关的决策覆盖，不能确认恢复授权`),
+        )
+      }
+      if (event.type === 'ManagedTicketPaused' || event.type === 'ManagedTicketScopeExpanded') {
+        continue
+      }
+      if (
+        (event.type === 'ManagedTicketTimeoutRecovery' ||
+          event.type === 'ManagedTicketCheckpointRecovered') &&
+        payload.stage === 'execute' &&
+        Number(payload.previousAttempt) === interrupted.attempt
+      ) {
+        continue
+      }
+      if (
+        (event.type === 'ManagedTicketStageStarted' ||
+          event.type === 'ManagedTicketProgress' ||
+          event.type === 'ManagedTicketStageFailed' ||
+          event.type === 'ManagedTicketCheckpointRecorded' ||
+          event.type === 'ManagedTicketWriterSpawned') &&
+        typeof payload.stageId === 'string' &&
+        (payload.stageId === interrupted.id || skippedInfraStageIds.has(payload.stageId))
+      ) {
+        continue
+      }
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          `${errorLabel} 后出现 ${event.type}，不能确认是紧接的中断恢复`,
+        ),
+      )
+    }
+  }
+
+  // 若已有干净的后代 commit（例如 execute 已提交但回执 SCHEMA_VIOLATION / PROTOCOL_ERROR / 超时 / 崩溃），
+  // 优先走严格来源与 checkpoint 核验，确认无误后进入回执补齐/复核而不重复扣代码返工次数。
+  if (worktree.clean && worktree.head !== expectedInput) {
+    if (CHECKPOINT_ONLY_EXECUTE_ERRORS.has(errorLabel) && decisionBinding === undefined) {
+      const budget = readProtocolRecoveryBudget(task.handoff)
+      if (budget.count >= budget.limit) {
+        return err(
+          makeError(
+            'WORKSPACE_ERROR',
+            `PROTOCOL_RECOVERY_BUDGET_EXHAUSTED: 协议/回执 checkpoint 恢复次数已达上限（${budget.count}/${budget.limit}）`,
+          ),
+        )
+      }
+    }
+    const repoBinding = await getRepoBinding(task.repo_id)
+    const provenance = await verifyWorktreeCommitProvenance({
+      task,
+      previous,
+      workflowNode,
+      repoBinding,
+      expectedInput,
+      worktree,
+      mode: 'autonomous',
+      ...(dbClient === undefined ? {} : { dbClient }),
+    })
+    if (!provenance.ok) {
+      return err(makeError('WORKSPACE_ERROR', provenance.detail))
+    }
+    return ok({
+      previousAttempt: interrupted.attempt,
+      previousError: errorLabel,
+      previousInputCommit: expectedInput,
+      inputCommit: worktree.head,
+      worktreeState: 'committed',
+      changedFiles: provenance.value.changedFiles,
+      dirtyDigest: provenance.value.diffDigestValue,
+    })
+  }
+
+  if (workflowNode === null || workflowNode.scope_paths.length === 0)
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `SCOPE_VIOLATION: ${errorLabel} 后保留的 WIP 需要 ticket 声明 scope_paths，无法证明边界时拒绝续跑`,
+      ),
+    )
 
   if (
     worktree.head !== expectedInput &&
@@ -699,6 +1357,7 @@ export async function interruptedExecuteRecovery(
     )
   return ok({
     previousAttempt: interrupted.attempt,
+    previousError: errorLabel,
     previousInputCommit: expectedInput,
     inputCommit: worktree.head,
     worktreeState:
@@ -727,9 +1386,14 @@ export async function decisionRecoveryForExecute(
   while (
     previous[blockedIndex]?.stage === 'execute' &&
     previous[blockedIndex]?.status === 'FAILED' &&
-    ['HARNESS_UNAVAILABLE', 'PROTOCOL_ERROR', 'RUN_TIMEOUT', 'owner lease expired'].includes(
-      previous[blockedIndex]?.error ?? '',
-    )
+    [
+      'HARNESS_UNAVAILABLE',
+      'PROTOCOL_ERROR',
+      'SCHEMA_VIOLATION',
+      'RUN_TIMEOUT',
+      'RUN_STALLED',
+      'owner lease expired',
+    ].includes(previous[blockedIndex]?.error ?? '')
   )
     blockedIndex--
   const blocked = previous[blockedIndex]
