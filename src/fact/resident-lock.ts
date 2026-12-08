@@ -30,8 +30,17 @@ export const RESIDENT_LOCK_OBJ_IDS = {
   'keel-upgrade': 4,
 } as const satisfies Record<ResidentRole, number>
 
+export interface AcquireResidentLockOptions {
+  /** 锁连接意外断开或丢失会话时触发（至多触发一次）。 */
+  readonly onLost?: (reason: string) => void
+}
+
 export interface ResidentLock {
   readonly role: ResidentRole
+  /** 返回当前本地会话是否仍然存活（未释放且底层连接未断开）。 */
+  readonly isAlive?: () => boolean
+  /** 主动向当前 PG 会话核验 advisory lock 是否仍然由本连接实际持有。 */
+  readonly verifyHeld?: () => Promise<boolean>
   /** 幂等：先 unlock 再 end；释放失败不改变调用方退出码 */
   release(): Promise<void>
 }
@@ -45,9 +54,30 @@ export interface ResidentLock {
  *
  * 连接失败时尽力关闭客户端，避免半开连接留在事件循环里。
  */
-export async function acquireResidentLock(role: ResidentRole): Promise<ResidentLock | null> {
+export async function acquireResidentLock(
+  role: ResidentRole,
+  options: AcquireResidentLockOptions = {},
+): Promise<ResidentLock | null> {
   const client = new Client({ connectionString: connectionString() })
   const values = [RESIDENT_LOCK_CLASS_ID, RESIDENT_LOCK_OBJ_IDS[role]]
+  let alive = false
+  let released = false
+  let lostNotified = false
+
+  const notifyLost = (reason: string) => {
+    alive = false
+    if (!released && !lostNotified) {
+      lostNotified = true
+      options.onLost?.(reason)
+    }
+  }
+
+  client.on('error', (error) => {
+    notifyLost(lockErrorMessage(error))
+  })
+  client.on('end', () => {
+    notifyLost('advisory lock connection ended unexpectedly')
+  })
 
   try {
     await client.connect()
@@ -57,20 +87,46 @@ export async function acquireResidentLock(role: ResidentRole): Promise<ResidentL
     )
     if (result.rows[0]?.locked !== true) {
       // 已有人持有：这条连接没有锁，直接收掉
+      released = true
       await client.end().catch(() => undefined)
       return null
     }
+    alive = true
   } catch (error) {
+    released = true
     await client.end().catch(() => undefined)
     throw error
   }
 
-  let released = false
   return {
     role,
+    isAlive: () => alive && !released,
+    async verifyHeld(): Promise<boolean> {
+      if (!alive || released) return false
+      try {
+        const res = await client.query<{ held: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM pg_locks
+             WHERE locktype = 'advisory'
+               AND pid = pg_backend_pid()
+               AND classid = $1::oid
+               AND objid = $2::oid
+               AND granted
+           ) AS held`,
+          values,
+        )
+        const held = res.rows[0]?.held === true
+        if (!held) notifyLost('advisory lock no longer granted on backend session')
+        return held
+      } catch (error) {
+        notifyLost(lockErrorMessage(error))
+        return false
+      }
+    },
     async release(): Promise<void> {
       if (released) return
       released = true
+      alive = false
       // 先显式解锁，让「已释放」早于连接拆除；两步失败都吞掉 ——
       // 进程已经干完活了，释放失败只说明连接被对端提前关掉，不能改变退出码。
       await client

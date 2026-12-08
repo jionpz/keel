@@ -28,6 +28,9 @@ export function resolveTestWorkerCount(
   return Math.min(DEFAULT_MAX_TEST_WORKERS, cpuCap, memCap)
 }
 
+/**
+ * 测试基准库解析故意不读取环境里的 `DATABASE_URL`，防止回归测试误把开发或生产库当成测试库执行 TRUNCATE。
+ */
 export function baseDatabaseUrl(env: NodeJS.ProcessEnv = process.env): string {
   return env.KEEL_TEST_BASE_DATABASE_URL ?? env.KEEL_DATABASE_URL ?? DEFAULT_TEST_DATABASE_URL
 }

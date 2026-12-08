@@ -346,7 +346,14 @@ export async function serveMain(
     const concurrency = resolveIngressConcurrency(flags)
     const ingressInterval = positiveInteger(flags, 'ingress-interval', 60_000)
 
-    const acquire = deps.acquireLock ?? acquireResidentLock
+    const acquire =
+      deps.acquireLock ??
+      ((role: ResidentRole) =>
+        acquireResidentLock(role, {
+          onLost: (reason) => {
+            console.error(`[keel-service] resident advisory lock lost (${role}): ${reason}`)
+          },
+        }))
     locks.push(await acquireLockOrThrow('keel-service', acquire))
     if (withIngress) locks.push(await acquireLockOrThrow('poller', acquire))
 
