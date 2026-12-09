@@ -38,8 +38,8 @@ export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promis
   if (taskRow === undefined) {
     return { attempts: 0, tokens: null, cost_usd: null }
   }
-  const stages = await c.query<{ status: string; usage: unknown }>(
-    'SELECT status, usage FROM managed_ticket_stage WHERE task_id=$1',
+  const stages = await c.query<{ status: string; error: string | null; usage: unknown }>(
+    'SELECT status, error, usage FROM managed_ticket_stage WHERE task_id=$1',
     [taskId],
   )
   let totalTokens = 0
@@ -55,6 +55,16 @@ export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promis
       continue
     }
     const typed = usage as Partial<Usage>
+    if (
+      row.status === 'FAILED' &&
+      typeof row.error === 'string' &&
+      row.error.startsWith('SUPERSEDED_BY_') &&
+      typed.tokens_in === null &&
+      typed.tokens_out === null &&
+      typed.cost_usd === null
+    ) {
+      continue
+    }
     const hasValidTokenCounts =
       typeof typed.tokens_in === 'number' &&
       Number.isFinite(typed.tokens_in) &&
