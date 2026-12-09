@@ -37,6 +37,7 @@ import {
   buildWorkflowFallbackViewModel,
   type WorkspaceDetailModel,
 } from './utils/detailViewModel.js'
+import { loadLastViewedMs, persistLastViewedMs } from './utils/lastViewed.js'
 import {
   buildRecentStatusUpdates,
   loadStatusTrackerState,
@@ -46,6 +47,7 @@ import {
 } from './utils/statusTransitions.js'
 import { usePrefersReducedMotion } from './utils/uiHelpers.js'
 import {
+  applyLastViewedLiveness,
   groupByRepo,
   groupWorkItems,
   recordIsRedline,
@@ -232,9 +234,9 @@ export function App() {
       locale={zhCN}
       button={{ autoInsertSpace: false }}
       theme={{
-        algorithm: isDark
-          ? [antdTheme.darkAlgorithm, antdTheme.compactAlgorithm]
-          : [antdTheme.defaultAlgorithm, antdTheme.compactAlgorithm],
+        // 不用 compactAlgorithm：它会以 fontSizeSM 为基准重算字号(实测正文 10px)并把 controlHeight 再减 4，
+        // 密度改为在下方 seed token 中显式给定。
+        algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
         token: {
           colorPrimary: isDark ? '#22b889' : '#0a7b5a',
           colorLink: isDark ? '#22b889' : '#0a7b5a',
@@ -247,9 +249,9 @@ export function App() {
           colorText: isDark ? '#e8eef6' : '#0d1520',
           colorTextSecondary: isDark ? '#a2b1c6' : '#3b495c',
           colorTextTertiary: isDark ? '#6b7c93' : '#68778d',
-          fontSize: 12.5,
-          fontSizeSM: 11.5,
-          fontSizeLG: 13.5,
+          fontSize: 13,
+          fontSizeSM: 12,
+          fontSizeLG: 14,
           fontSizeHeading1: 18,
           fontSizeHeading2: 15,
           fontSizeHeading3: 13.5,
@@ -258,10 +260,11 @@ export function App() {
           borderRadius: 6,
           borderRadiusSM: 4,
           borderRadiusLG: 6,
-          controlHeight: 28,
+          controlHeight: 30,
           controlHeightSM: 24,
-          fontFamily:
-            '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+          controlHeightLG: 36,
+          // 字体栈唯一来源：web/src/styles/app.css 的 --keel-sans
+          fontFamily: 'var(--keel-sans)',
           fontFamilyCode:
             '"SF Mono", "JetBrains Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace',
           ...(reducedMotion
@@ -278,7 +281,6 @@ export function App() {
           Card: {
             borderRadiusLG: 6,
             headerHeightSM: 32,
-            headerFontSizeSM: 12.5,
             paddingSM: 12,
           },
           Button: {
@@ -287,7 +289,6 @@ export function App() {
           },
           Tag: {
             borderRadiusSM: 4,
-            fontSizeSM: 11,
           },
           Alert: {
             defaultPadding: '7px 11px',
@@ -299,14 +300,11 @@ export function App() {
           },
           Descriptions: {
             itemPaddingBottom: 4,
-            fontSizeSM: 12,
           },
           Statistic: {
-            titleFontSize: 11.5,
             contentFontSize: 18,
           },
           Segmented: {
-            controlHeightSM: 24,
             trackBg: isDark ? '#151e2c' : '#edf1f6',
             itemSelectedBg: isDark ? '#1b2638' : '#ffffff',
           },
@@ -315,7 +313,6 @@ export function App() {
             rowHoverBg: isDark ? '#1b2638' : '#eef5f2',
             cellPaddingBlockSM: 6,
             cellPaddingInlineSM: 10,
-            cellFontSizeSM: 12.5,
           },
         },
       }}
@@ -337,6 +334,21 @@ function ConsoleWorkspace({
   readonly onToggleTheme: () => void
 }) {
   const initial = useMemo(() => parseInitialHash(), [])
+  // 上次打开控制台的时间：本会话内固定，只在离开页面时写回
+  const lastViewedMs = useMemo(() => loadLastViewedMs(), [])
+  const sessionStartMs = useMemo(() => Date.now(), [])
+  useEffect(() => {
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') persistLastViewedMs()
+    }
+    const onPageHide = () => persistLastViewedMs()
+    document.addEventListener('visibilitychange', onHidden)
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      document.removeEventListener('visibilitychange', onHidden)
+      window.removeEventListener('pagehide', onPageHide)
+    }
+  }, [])
   const [viewMode, setViewMode] = useState<ViewMode>(initial.mode)
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -461,7 +473,13 @@ function ConsoleWorkspace({
     return () => window.removeEventListener('resize', onResize)
   }, [applyCssWidths])
 
-  const items = useMemo(() => serverWorkItems ?? workItems(workflows), [serverWorkItems, workflows])
+  const items = useMemo(
+    () =>
+      serverWorkItems
+        ? applyLastViewedLiveness(serverWorkItems, lastViewedMs, Date.now(), sessionStartMs)
+        : workItems(workflows, lastViewedMs, sessionStartMs),
+    [serverWorkItems, workflows, lastViewedMs, sessionStartMs],
+  )
   const groups = useMemo(() => groupWorkItems(items, workflows), [items, workflows])
   const parentWorkflowItemsById = useMemo(() => {
     const map = new Map<string, WorkItem>()
