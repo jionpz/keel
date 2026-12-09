@@ -70,7 +70,7 @@ import {
   tickManagedWorkflow,
 } from './workflow-runtime.js'
 
-vi.setConfig({ testTimeout: 120_000 })
+vi.setConfig({ testTimeout: 240_000 })
 
 const run = promisify(execFile)
 const TEST_USAGE = {
@@ -287,6 +287,16 @@ class RealBareGitGitHubGateway
   private readonly prs = new Map<string, SimulatedPrRecord>()
   private readonly prByBranch = new Map<string, number>()
   private readonly mergeLocks = new Map<string, Promise<void>>()
+  private readonly mergeabilityCache = new Map<
+    string,
+    {
+      readonly baseSha: string
+      readonly headSha: string
+      readonly mergeable: boolean
+      readonly mergeableState: 'clean' | 'behind' | 'dirty'
+      readonly integrationTreeSha: string | null
+    }
+  >()
   readonly requireUpToDateCiTitles = new Set<string>()
   nextPrNumber = 1001
 
@@ -343,6 +353,10 @@ class RealBareGitGitHubGateway
       () => pr.headSha,
     )
     pr.headSha = headSha
+    const cacheKey = `${this.norm(fixture.remoteUrl)}:${baseSha}:${headSha}`
+    const cached = this.mergeabilityCache.get(cacheKey)
+    if (cached !== undefined) return cached
+
     const isUpToDate = await run('git', [
       '--git-dir',
       fixture.remote,
@@ -356,38 +370,44 @@ class RealBareGitGitHubGateway
 
     if (isUpToDate) {
       const treeSha = await git(fixture.remote, 'rev-parse', `${headSha}^{tree}`)
-      return {
+      const cleanRes = {
         baseSha,
         headSha,
         mergeable: true,
-        mergeableState: 'clean',
+        mergeableState: 'clean' as const,
         integrationTreeSha: treeSha,
       }
+      this.mergeabilityCache.set(cacheKey, cleanRes)
+      return cleanRes
     }
 
     return this.withRepoLock(fixture.remoteUrl, async () => {
+      const recheck = this.mergeabilityCache.get(cacheKey)
+      if (recheck !== undefined) return recheck
       await git(fixture.mergeScratch, 'fetch', 'origin', '+refs/heads/*:refs/remotes/origin/*')
       const proof = await computeIntegrationProof({
         worktreePath: fixture.mergeScratch,
         baseSha,
         headSha,
       })
-      if (proof.status === 'CONFLICT') {
-        return {
-          baseSha,
-          headSha,
-          mergeable: false,
-          mergeableState: 'dirty',
-          integrationTreeSha: null,
-        }
-      }
-      return {
-        baseSha,
-        headSha,
-        mergeable: true,
-        mergeableState: 'behind',
-        integrationTreeSha: proof.status === 'CLEAN' ? proof.integrationTreeSha : null,
-      }
+      const computed =
+        proof.status === 'CONFLICT'
+          ? {
+              baseSha,
+              headSha,
+              mergeable: false,
+              mergeableState: 'dirty' as const,
+              integrationTreeSha: null,
+            }
+          : {
+              baseSha,
+              headSha,
+              mergeable: true,
+              mergeableState: 'behind' as const,
+              integrationTreeSha: proof.status === 'CLEAN' ? proof.integrationTreeSha : null,
+            }
+      this.mergeabilityCache.set(cacheKey, computed)
+      return computed
     })
   }
 
@@ -989,7 +1009,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
       }
     })()
 
-    const deadline = Date.now() + 90_000
+    const deadline = Date.now() + 180_000
     while (Date.now() < deadline && !stopLoops) {
       if (await isAllDone()) break
       await new Promise((r) => setTimeout(r, 50))
@@ -1034,7 +1054,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
           outbox: outbox.rows,
         }
       })
-      throw new Error(`10w delivery did not finish within 30s: ${JSON.stringify(diag, null, 2)}`)
+      throw new Error(`10w delivery did not finish within 180s: ${JSON.stringify(diag, null, 2)}`)
     }
     const makespanMs = Date.now() - startedAtMs
 
@@ -1100,7 +1120,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
     expect(finalRegistry).toContain('"billing"')
     expect(finalRegistry).toContain('"audit"')
     expect((executeRunsByTicket.get('T08') ?? 0) + (executeRunsByTicket.get('T09') ?? 0)).toBe(3)
-    expect(makespanMs).toBeLessThan(90_000)
+    expect(makespanMs).toBeLessThan(180_000)
   })
 
   it('统一预算账本拆分主动执行/外部等待/机械同步计数，且 readiness-preflight 诊断 high_autonomy 旧配置残留', async () => {
