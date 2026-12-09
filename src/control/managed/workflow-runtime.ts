@@ -49,6 +49,7 @@ import {
   listWorkflowSpecSupplementsInTx,
   selectActiveSpecSupplementsForContext,
 } from './spec-supplement-sync.js'
+import { isAutonomousCyclePackage } from './ticket-protocol.js'
 import {
   assessTicketResumeWorktree,
   type ManagedTicketWorker,
@@ -380,6 +381,123 @@ export async function createManagedWorkflow(
     return err(errorFrom(error, 'CONFLICT', 'workflow 绑定失败'))
   }
   return ok(id)
+}
+
+const MULTI_TICKET_SIGNAL_RE =
+  /(?:\[epic\]|\bepic\s*:|\bdag\b|\bdepends_on\b|\bmulti[-_ ]?ticket\b|\bmultiple\s+prs?\b|拆票|多节点|分阶段\s*pr|拆分为多个|多个独立\s*pr|跨包分阶段)/i
+
+const SUB_TICKET_HEADING_RE =
+  /^\s*(?:#{1,4}\s*|- \[[ xX]\]\s*)?(?:ticket|sub-?ticket|node|phase|子任务|子票|阶段)\s*[#-]?\d+\b/gim
+
+function deriveDirectAutonomousTicketId(workflow: ManagedWorkflow): string {
+  const ext = workflow.external_issue?.trim()
+  if (ext !== undefined && ext !== '') {
+    const numMatch = /(?:#|\/issues\/)(\d+)\b/.exec(ext)
+    if (numMatch?.[1] !== undefined) return `GH-${numMatch[1]}`
+    const cleaned = ext
+      .replace(/^https?:\/\/[^/]+\//i, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+    if (cleaned.length > 0) return cleaned.slice(0, 120)
+  }
+  return `WF-${workflow.id.slice(0, 8)}`
+}
+
+function extractDirectAutonomousTitle(request: string): string {
+  for (const rawLine of request.split(/\r?\n/)) {
+    const cleaned = rawLine
+      .trim()
+      .replace(/^#{1,6}\s+/, '')
+      .trim()
+    if (cleaned.length > 0) return cleaned.slice(0, 240)
+  }
+  return request.trim().slice(0, 240) || 'Autonomous task'
+}
+
+function extractDirectAutonomousAcceptance(
+  request: string,
+  fallbackTitle: string,
+): readonly string[] {
+  const checklist: string[] = []
+  for (const rawLine of request.split(/\r?\n/)) {
+    const match = /^\s*[-*]\s+\[[ xX]\]\s+(.+)$/.exec(rawLine)
+    const item = match?.[1]?.trim()
+    if (item !== undefined && item.length > 0) {
+      checklist.push(item.slice(0, 2000))
+      if (checklist.length >= 15) break
+    }
+  }
+  if (checklist.length > 0) return checklist
+
+  const lines = request.split(/\r?\n/)
+  let inAcceptanceSection = false
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (/^#{1,4}\s*(?:acceptance|acceptance criteria|dod|验收|验收标准|完成标准)/i.test(trimmed)) {
+      inAcceptanceSection = true
+      continue
+    }
+    if (inAcceptanceSection && /^#{1,4}\s+/.test(trimmed)) {
+      break
+    }
+    if (inAcceptanceSection) {
+      const bullet = /^(?:[-*]|\d+\.)\s+(.+)$/.exec(trimmed)?.[1]?.trim()
+      if (bullet !== undefined && bullet.length > 0) {
+        checklist.push(bullet.slice(0, 2000))
+        if (checklist.length >= 15) break
+      }
+    }
+  }
+  if (checklist.length > 0) return checklist
+  return [`完成需求并通过独立验证与独立评审：${fallbackTitle}`]
+}
+
+/**
+ * 协议 2.0 极简接单：单一内聚任务直接生成单节点路线图，跳过独立 planner LLM 会话与临时规划克隆；
+ * 含多节点依赖/拆票信号或大篇幅复合需求时回退 `worker.plan`。
+ */
+export function tryBuildDirectAutonomousPlan(
+  workflow: ManagedWorkflow,
+  routePackage: JstackRoutePackage,
+): Result<{ readonly plan: JstackRoutePlan; readonly digest: string }> | null {
+  if (!isAutonomousCyclePackage(routePackage)) return null
+  const allowedSizes = routePackage.direct_single_ticket_sizes ?? []
+  if (allowedSizes.length === 0) return null
+  const request = workflow.request.trim()
+  if (request.length > 6000) return null
+  if (MULTI_TICKET_SIGNAL_RE.test(request)) return null
+  const subTicketMatches = request.match(SUB_TICKET_HEADING_RE)
+  if (subTicketMatches !== null && subTicketMatches.length >= 2) return null
+
+  const preferredSize: 'XS' | 'S' =
+    request.length <= 400 &&
+    workflow.scope_paths.length === 1 &&
+    workflow.scope_paths[0] !== '*' &&
+    allowedSizes.includes('XS')
+      ? 'XS'
+      : allowedSizes.includes('S')
+        ? 'S'
+        : 'XS'
+  const title = extractDirectAutonomousTitle(request)
+  const rawPlan: JstackRoutePlan = {
+    schema_version: '1.0',
+    route_size: preferredSize,
+    summary: `协议 2.0 单任务直达自主轮次（跳过独立 planner 会话）：${title}`,
+    tickets: [
+      {
+        key: 'main',
+        ticket_id: deriveDirectAutonomousTicketId(workflow),
+        title,
+        description: request.slice(0, 20000),
+        size: preferredSize,
+        depends_on: [],
+        scope_paths: [...workflow.scope_paths],
+        acceptance: [...extractDirectAutonomousAcceptance(request, title)],
+      },
+    ],
+  }
+  const validated = validateRoutePlan(rawPlan, routePackage, workflow.scope_paths)
+  return validated.ok ? validated : null
 }
 
 async function buildPlanContext(
@@ -745,6 +863,43 @@ export async function tickManagedWorkflow(
   }
   const routePackage = loaded.value.package
   if (claim.workflow.current_graph_version === 0) {
+    const hasPriorRejection = await asRole('keel_control', async (c) => {
+      const rejection = await latestWorkflowPlanRejectionInTx(c, claim.workflow.id)
+      return rejection !== null
+    })
+    const directPlan = hasPriorRejection
+      ? null
+      : tryBuildDirectAutonomousPlan(claim.workflow, routePackage)
+    if (directPlan?.ok) {
+      const committed = await commitPlanWithClaim(
+        claim,
+        routePackage,
+        directPlan.value.plan,
+        directPlan.value.digest,
+      )
+      if (!committed.ok) return releaseClaimOnConflict(committed)
+      await asRole('keel_control', (c) =>
+        workflowEvent(c, claim.workflow.id, 'ManagedWorkflowDirectIntakeCommitted', {
+          version: committed.value.version,
+          planDigest: directPlan.value.digest,
+          routeSize: directPlan.value.plan.route_size,
+          plannerSessionSkipped: true,
+        }),
+      )
+      if (!inlineTicket) {
+        const materialized = await tickManagedWorkflow(worker, claim.workflow.id, {
+          inlineTicket: false,
+        })
+        if (materialized.ok && materialized.value !== null) {
+          return materialized
+        }
+      }
+      return ok({
+        workflowId: claim.workflow.id,
+        status: 'READY',
+        action: 'planned',
+      })
+    }
     if (worker.plan === undefined) {
       return finish(
         'PAUSED',

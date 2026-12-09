@@ -28,6 +28,11 @@ import {
 import { reconcileLocalStageHeadDrift } from './head-drift.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
 import {
+  runAutonomousVerifyReviewLandCycle,
+  runDeterministicLandStage,
+  trySynthesizeCleanCommitExecuteReceipt,
+} from './ticket-autonomous-cycle.js'
+import {
   buildTicketContext,
   type CreateManagedTicketOptions,
   createManagedTicketTask,
@@ -58,6 +63,7 @@ import {
   tryReuseStage,
 } from './ticket-gates.js'
 import {
+  isAutonomousCyclePackage,
   stageGateDigest,
   TICKET_STAGE_ORDER,
   ticketStageAt,
@@ -212,8 +218,23 @@ async function runClaimedManagedTicket(
   const stageDefinition = ticketPackage.stages.find((entry) => entry.stage === stage)
   if (stageDefinition === undefined)
     return pauseTicketWithError(claim, 'PROTOCOL_ERROR', `固定包缺少阶段 ${stage}`)
+  const autonomousCycle = isAutonomousCyclePackage(ticketPackage)
+  const deterministicLand =
+    autonomousCycle &&
+    stage === 'land' &&
+    ticketPackage.obligations?.delivery_settlement.mode === 'deterministic_control'
   const stageWorker = worker.selectStage?.(stage) ?? worker
-  const plan = toolPlan(loaded.value.toolPolicy, stageDefinition, stageWorker)
+  const plan = deterministicLand
+    ? ok({
+        harness: 'keel-control',
+        stage: 'land' as const,
+        profile: 'deterministic_control',
+        role: 'control',
+        native_tools: [] as readonly string[],
+        degradations: [] as readonly string[],
+        missing_optional: [] as readonly string[],
+      })
+    : toolPlan(loaded.value.toolPolicy, stageDefinition, stageWorker)
   if (!plan.ok) return pauseTicketWithError(claim, 'TOOL_PROFILE_MISSING', plan.error.detail)
 
   const repoBinding = await getRepoBinding(claim.task.repo_id)
@@ -502,6 +523,50 @@ async function runClaimedManagedTicket(
   }
 
   const elevatedSnapshot = elevatedReviewSnapshotFromHandoff(claim.task.handoff)
+  const diagnosticProfileRaw = objectRecord(claim.task.handoff)?.diagnostic_profile_override
+  const diagnosticProfileOverride =
+    typeof diagnosticProfileRaw === 'string' && diagnosticProfileRaw.trim() !== ''
+      ? diagnosticProfileRaw.trim()
+      : undefined
+  if (deterministicLand) {
+    return runDeterministicLandStage({
+      claim,
+      ticketPackage,
+      repoBinding,
+      repoCommitPolicy,
+      workflowNode,
+      verificationDigest,
+      configuredVerification,
+      checks,
+      remoteChecks,
+      inputCommit,
+      elevatedSnapshot,
+    })
+  }
+  if (
+    autonomousCycle &&
+    stage === 'verify' &&
+    latestVerify?.status !== 'MUST_STOP' &&
+    !retryingVerify &&
+    !resumedInfraVerify &&
+    !resumedManualReverify &&
+    verifyHistory.length === 0
+  ) {
+    return runAutonomousVerifyReviewLandCycle({
+      worker,
+      claim,
+      ticketPackage,
+      toolPolicy: loaded.value.toolPolicy,
+      verification,
+      verificationDigest,
+      configuredVerification,
+      repoBinding,
+      repoCommitPolicy,
+      elevatedSnapshot,
+      inputCommit,
+      ...(diagnosticProfileOverride === undefined ? {} : { diagnosticProfileOverride }),
+    })
+  }
   const policyDigest = computeStagePolicyDigest({
     stageDefinition,
     toolPolicyDigest: loaded.value.package.tool_policy?.content_digest ?? null,
@@ -715,11 +780,6 @@ async function runClaimedManagedTicket(
   let progressClosed = false
   let observedWriter: ActiveWriterProcessInfo | null = null
   const abort = new AbortController()
-  const diagnosticProfileRaw = objectRecord(claim.task.handoff)?.diagnostic_profile_override
-  const diagnosticProfileOverride =
-    typeof diagnosticProfileRaw === 'string' && diagnosticProfileRaw.trim() !== ''
-      ? diagnosticProfileRaw.trim()
-      : undefined
   const stageInput: ManagedTicketStageInput = {
     signal: abort.signal,
     onProgress: (event) => {
@@ -957,6 +1017,14 @@ async function runClaimedManagedTicket(
     )
   }
   const projectResults = execution.value.projectResults
+  let stageUsage = ZERO_USAGE
+  let parsed: Result<ManagedTicketStageResult>
+  let receiptRepairs: readonly string[] | null = null
+  let synthesizedProvenance: ManagedTicketStageInput['execution'] extends infer _
+    ? undefined
+    : undefined
+  void synthesizedProvenance
+  const outcomeProvenance = outcome.ok ? outcome.value.provenance : undefined
   if (!outcome.ok) {
     if (stage === 'verify')
       return failVerifyRunner(claim, stageId, outcome.error, outcome.usage, binding, verifyHistory)
@@ -968,24 +1036,54 @@ async function runClaimedManagedTicket(
         outcome.error.detail,
         true,
       )
-    const pause =
-      claim.attempt >= claim.task.max_attempts ||
-      !['PROTOCOL_ERROR', 'RUN_TIMEOUT'].includes(outcome.error.kind)
-    return captureExecuteCheckpointAndFail(
-      outcome.error.kind,
-      outcome.usage,
-      pause,
-      outcome.error.detail,
-    )
-  }
-  let stageUsage = outcome.value.usage
-  let parsed = validateTicketStageResult(outcome.value.output)
-  let receiptRepairs: readonly string[] | null = null
-  if (!parsed.ok && stage !== 'verify') {
-    const repaired = tryRepairCosmeticStageReceipt(outcome.value.output)
-    if (repaired !== null) {
-      parsed = ok(repaired.repaired)
-      receiptRepairs = repaired.repairs
+    const synthesizedFromOutcomeError =
+      stage === 'execute'
+        ? await trySynthesizeCleanCommitExecuteReceipt({
+            claim,
+            ticketPackage,
+            inputCommit,
+            observedWriter,
+            aborted: abort.signal.aborted,
+            outcomeErrorKind: outcome.error.kind,
+          })
+        : null
+    if (synthesizedFromOutcomeError === null) {
+      const pause =
+        claim.attempt >= claim.task.max_attempts ||
+        !['PROTOCOL_ERROR', 'RUN_TIMEOUT'].includes(outcome.error.kind)
+      return captureExecuteCheckpointAndFail(
+        outcome.error.kind,
+        outcome.usage,
+        pause,
+        outcome.error.detail,
+      )
+    }
+    stageUsage = outcome.usage
+    parsed = ok(synthesizedFromOutcomeError.result)
+    receiptRepairs = synthesizedFromOutcomeError.repairs
+  } else {
+    stageUsage = outcome.value.usage
+    parsed = validateTicketStageResult(outcome.value.output)
+    if (!parsed.ok && stage !== 'verify') {
+      const repaired = tryRepairCosmeticStageReceipt(outcome.value.output)
+      if (repaired !== null) {
+        parsed = ok(repaired.repaired)
+        receiptRepairs = repaired.repairs
+      }
+    }
+    if ((!parsed.ok || parsed.value.stage !== stage) && stage === 'execute') {
+      const synthesizedFromMalformed = await trySynthesizeCleanCommitExecuteReceipt({
+        claim,
+        ticketPackage,
+        inputCommit,
+        observedWriter,
+        aborted: abort.signal.aborted,
+        rawOutput: outcome.value.output,
+      })
+      if (synthesizedFromMalformed !== null) {
+        parsed = ok(synthesizedFromMalformed.result)
+        receiptRepairs = synthesizedFromMalformed.repairs
+      }
     }
   }
   if (!parsed.ok)
@@ -1110,7 +1208,7 @@ async function runClaimedManagedTicket(
     baselineCommit: claim.task.baseline_commit,
     inputCommit,
     fallbackHarnessId: plan.value.harness,
-    ...(outcome.value.provenance === undefined ? {} : { provenance: outcome.value.provenance }),
+    ...(outcomeProvenance === undefined ? {} : { provenance: outcomeProvenance }),
   })
   const evidence = {
     execution_identity: stageExecutionIdentity,
@@ -1521,6 +1619,51 @@ async function runClaimedManagedTicket(
           remoteChecks,
         })
       }
+      const continueInSameClaim =
+        autonomousCycle && (stage === 'execute' || stage === 'review') && nextStage !== null
+      if (continueInSameClaim) {
+        if (elevatedUnavailable !== null) {
+          await c.query(
+            `UPDATE managed_ticket_task SET current_stage=$2,
+               rework_count=rework_count+$3,
+               handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer') #- '{supervision,active_systemic_fault}') || $4::jsonb,
+               last_error=NULL,updated_at=now() WHERE id=$1`,
+            [
+              claim.task.id,
+              nextStage,
+              verifyReworkDelta,
+              JSON.stringify({ elevated_review_unavailable: elevatedUnavailable }),
+            ],
+          )
+          await ticketEvent(c, claim.task.id, 'ManagedTicketElevatedReviewUnavailable', {
+            stageId,
+            ...elevatedUnavailable,
+          })
+        } else {
+          await c.query(
+            `UPDATE managed_ticket_task SET current_stage=$2,
+               rework_count=rework_count+$3,
+               handoff=(COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance' - 'diagnostic_profile_override' - 'execute_checkpoint' - 'active_writer') #- '{supervision,active_systemic_fault}',
+               last_error=NULL,updated_at=now() WHERE id=$1`,
+            [claim.task.id, nextStage, verifyReworkDelta],
+          )
+        }
+        await ticketEvent(c, claim.task.id, 'ManagedTicketStageCompleted', {
+          stageId,
+          stage,
+          nextStage,
+          continuousAutonomousCycle: true,
+          outputCommit: after.value.head,
+          outputDigest: sha256CanonicalJson(finalResult),
+          evidenceDigest: sha256CanonicalJson(finalEvidence),
+          ...(verifyReworkDelta === 0
+            ? {}
+            : { reworkCount: claim.task.rework_count + verifyReworkDelta }),
+        })
+        return stage === 'execute'
+          ? ('CONTINUE_VERIFY_REVIEW' as const)
+          : ('CONTINUE_LAND' as const)
+      }
       if (elevatedUnavailable !== null) {
         assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
         await c.query(
@@ -1565,6 +1708,51 @@ async function runClaimedManagedTicket(
       return 'READY'
     })
     if (!persisted.ok) return persisted
+    if (persisted.value === 'CONTINUE_VERIFY_REVIEW') {
+      const updatedTask = await getManagedTicket(claim.task.id)
+      const nextClaim: ManagedTicketClaim = updatedTask.ok
+        ? { ...claim, task: updatedTask.value }
+        : {
+            ...claim,
+            task: {
+              ...claim.task,
+              current_stage: 'verify',
+              rework_count: claim.task.rework_count + verifyReworkDelta,
+            },
+          }
+      return runAutonomousVerifyReviewLandCycle({
+        worker,
+        claim: nextClaim,
+        ticketPackage,
+        toolPolicy: loaded.value.toolPolicy,
+        verification,
+        verificationDigest,
+        configuredVerification,
+        repoBinding,
+        repoCommitPolicy,
+        elevatedSnapshot: elevatedReviewSnapshotFromHandoff(nextClaim.task.handoff),
+        inputCommit: after.value.head,
+      })
+    }
+    if (persisted.value === 'CONTINUE_LAND') {
+      const updatedTask = await getManagedTicket(claim.task.id)
+      const nextClaim: ManagedTicketClaim = updatedTask.ok
+        ? { ...claim, task: updatedTask.value }
+        : { ...claim, task: { ...claim.task, current_stage: 'land' } }
+      return runDeterministicLandStage({
+        claim: nextClaim,
+        ticketPackage,
+        repoBinding,
+        repoCommitPolicy,
+        workflowNode,
+        verificationDigest,
+        configuredVerification,
+        checks,
+        remoteChecks,
+        inputCommit: after.value.head,
+        elevatedSnapshot: elevatedReviewSnapshotFromHandoff(nextClaim.task.handoff),
+      })
+    }
     return ok({ taskId: claim.task.id, status: persisted.value, stage })
   } catch (error) {
     return failStage(
