@@ -21,6 +21,8 @@
 
   /* 焦点环与浅浮层阴影（陶土 accent、暖调阴影） */
   --keel-focus-ring: rgba(201, 100, 66, 0.32);
+  /* 键盘焦点描边：不透明，与相邻表面 ≥3:1 */
+  --keel-focus-outline: #a44f31;
   --keel-surface-elevated: rgba(252, 250, 245, 0.96);
   --keel-shadow-sm: 0 1px 2px rgba(74, 58, 30, 0.05), 0 3px 10px rgba(74, 58, 30, 0.05);
   --keel-shadow-md: 0 2px 4px rgba(74, 58, 30, 0.07), 0 8px 22px rgba(74, 58, 30, 0.09);
@@ -28,6 +30,7 @@
 
 :root[data-theme="dark"] {
   --keel-focus-ring: rgba(217, 119, 87, 0.4);
+  --keel-focus-outline: #f0a184;
   --keel-surface-elevated: rgba(39, 36, 32, 0.96);
   --keel-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25), 0 3px 10px rgba(0, 0, 0, 0.2);
   --keel-shadow-md: 0 2px 4px rgba(0, 0, 0, 0.3), 0 8px 22px rgba(0, 0, 0, 0.3);
@@ -75,8 +78,8 @@
 .keel-nav-tab:focus-visible,
 .keel-andon-cell:focus-visible,
 .keel-splitter:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2.5px var(--keel-focus-ring);
+  outline: 2px solid var(--keel-focus-outline);
+  outline-offset: 1px;
 }
 
 /* ─── 平滑折叠容器（可打断、仅 Grid + Opacity + Transform） ─── */
@@ -226,13 +229,13 @@
 .keel-check-pop {
   display: inline-flex;
   align-items: center;
-  animation: keel-check-pop 180ms var(--ease-spring) both;
+  animation: keel-check-pop var(--t-state) var(--ease-out) both;
 }
 
 .keel-icon-swap {
   display: inline-flex;
   align-items: center;
-  animation: keel-icon-swap 170ms var(--ease-out-expo) both;
+  animation: keel-icon-swap var(--t-state) var(--ease-out) both;
 }
 
 .keel-highlight-pulse {
@@ -243,6 +246,9 @@
 /* ─── 减少动态效果：完整降级，保留明确静态状态指示 ─── */
 @media (prefers-reduced-motion: reduce) {
   :root {
+    --t-press: 0.01ms;
+    --t-state: 0.01ms;
+    --t-move: 0.01ms;
     --dur-instant: 0.01ms;
     --dur-fast: 0.01ms;
     --dur-base: 0.01ms;
@@ -262,5 +268,11 @@
   .keel-pressable:active:not(:disabled),
   .keel-pressable-compact:active:not(:disabled) {
     transform: none;
+  }
+
+  /* 侧栏运行/等待圆点的脉冲环：选择器优先级高于通配降级，需显式关闭 */
+  .keel-status-dot.running::after,
+  .keel-status-dot.waiting::after {
+    animation: none;
   }
 }

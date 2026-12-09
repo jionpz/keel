@@ -254,7 +254,7 @@ export function App() {
           colorBorderSecondary: isDark ? '#302c26' : '#eee8dc',
           colorText: isDark ? '#efe9dd' : '#2a2620',
           colorTextSecondary: isDark ? '#c9c1b2' : '#544d42',
-          colorTextTertiary: isDark ? '#8f8778' : '#8f8674',
+          colorTextTertiary: isDark ? '#b0a796' : '#625a4b',
           fontSize: 13,
           fontSizeSM: 12,
           fontSizeLG: 14,
@@ -290,6 +290,11 @@ export function App() {
             paddingSM: 12,
           },
           Button: {
+            // 主按钮文字需 ≥4.5:1：亮色用深陶土底配白字，暗色保留陶土底改深色字
+            colorPrimary: isDark ? '#d97757' : '#a44f31',
+            colorPrimaryHover: isDark ? '#e58c6e' : '#8f4329',
+            colorPrimaryActive: isDark ? '#c96442' : '#7d3a23',
+            primaryColor: isDark ? '#1e1c18' : '#ffffff',
             fontWeight: 500,
             borderRadius: 16,
             borderRadiusSM: 13,
