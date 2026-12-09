@@ -22,10 +22,11 @@ export default defineConfig({
         maxForks: workerCount,
       },
     },
-    setupFiles: parallel ? ['./vitest.workerSetup.ts'] : [],
+    // 单 worker 也克隆独立库，避免同一工作树内并发运行互清基线库 (#452)。
+    setupFiles: ['./vitest.workerSetup.ts'],
     env: {
       ...SHARED_TEST_CONFIG.env,
-      ...(parallel ? { KEEL_TEST_BASE_DATABASE_URL: baseDatabaseUrl() } : {}),
+      KEEL_TEST_BASE_DATABASE_URL: baseDatabaseUrl(),
     },
 
     include: ['src/**/*.test.ts', 'web/src/**/*.test.ts', 'web/src/**/*.test.tsx'],

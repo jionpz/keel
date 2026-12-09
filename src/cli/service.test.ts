@@ -639,10 +639,13 @@ describe('serveMain', () => {
       },
     )
     try {
+      // 内存回调先于健康行落库触发；须同时等 ingress 本轮结束写入 DEGRADED，否则会读到启动时的 RUNNING 行
       await waitUntil(
-        '健康 host 已完成接单与对账',
-        () => driven.size > 0 && reconciled.size > 0,
-        2500,
+        '健康 host 已完成接单与对账，且 ingress 已记录缺凭据降级',
+        async () =>
+          driven.size > 0 &&
+          reconciled.size > 0 &&
+          (await health()).find((row) => row.name === 'ingress')?.status === 'DEGRADED',
       )
       expect([...scanned]).toEqual(['repo-0'])
       expect([...driven]).toEqual(['repo-0'])
@@ -661,7 +664,12 @@ describe('serveMain', () => {
       expect([...reconciled]).toEqual([repos[0]?.remote_url])
       expect((await health()).find((row) => row.name === 'ingress')?.status).toBe('DEGRADED')
       enterpriseToken = 'test-restored'
-      await waitUntil('已恢复 host 加入后续轮次', () => driven.size === 2 && reconciled.size === 2)
+      // 同上：内存回调先于健康行落库，须等 ingress 本轮把恢复后的 RUNNING 行写入
+      await waitUntil('已恢复 host 加入后续轮次，且 ingress 已记录恢复', async () => {
+        if (driven.size !== 2 || reconciled.size !== 2) return false
+        const row = (await health()).find((r) => r.name === 'ingress')
+        return row?.status === 'RUNNING' && row.reason_code === null
+      })
       const recovered = await health()
       expect(recovered.find((row) => row.name === 'ingress')).toMatchObject({
         status: 'RUNNING',
