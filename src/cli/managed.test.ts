@@ -85,7 +85,7 @@ describe('managed CLI · 参数拒绝', () => {
       ['ticket-answer', randomUUID(), '--revision', '1', '--option', '   '],
       '不能为空',
     )
-    await expectRejected(['ticket-status', 'not-a-uuid'], 'UUID')
+    await expectRejected(['ticket-pause', 'not-a-uuid', '--reason', 'pause'], 'UUID')
     await expectRejected(['action-reconcile', '--interval', '0'], '正整数')
     await expectRejected(['rule-promote', '--key', 'report.language'], '用法')
   })
@@ -188,54 +188,8 @@ describe('managed worker · 按阶段选择 Harness', () => {
   })
 })
 
-describe('managed CLI · ticket-status 输出', () => {
-  it('正确返回受管工单状态摘要与节点信息', async () => {
-    await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
-    const repoId = randomUUID()
-    const taskId = randomUUID()
-    const digest = 'a'.repeat(64)
-    await asOwner(async (c) => {
-      await c.query(
-        `INSERT INTO repo(id,provider,remote_url,default_branch,local_path)
-         VALUES($1,'local','file:///tmp/keel-cli','main',$2)`,
-        [repoId, `/tmp/keel-cli-${repoId}`],
-      )
-      await c.query(`INSERT INTO managed_package(digest,body) VALUES($1,'{}'::jsonb)`, [digest])
-      await c.query(
-        `INSERT INTO managed_ticket_task(
-           id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,worktree_path,current_stage
-         ) VALUES($1,$2,$3,'#193','控制台阶段摘要','abc1234','/tmp/keel-cli-ticket','execute')`,
-        [taskId, repoId, digest],
-      )
-    })
-
-    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
-    try {
-      await managedMain(['ticket-status', taskId])
-      expect(process.exitCode).not.toBe(1)
-      const status = JSON.parse(String(log.mock.calls.at(-1)?.[0] ?? '{}')) as Record<
-        string,
-        unknown
-      >
-      expect(status).toMatchObject({
-        id: taskId,
-        ticket_id: '#193',
-        ticket_title: '控制台阶段摘要',
-        current_stage: 'execute',
-        liveness: {
-          status: 'READY',
-          owner: 'ticket_worker',
-          next_eligible_action: 'claim_stage',
-        },
-      })
-    } finally {
-      log.mockRestore()
-    }
-  })
-})
-
 describe('managed CLI · workflow 接线', () => {
-  it('查询、列出 route workflow 与拒绝冲突恢复参数', async () => {
+  it('列出 route workflow 并拒绝冲突恢复参数', async () => {
     await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
     const base = await mkdtemp(join(tmpdir(), 'keel-workflow-cli-'))
     const repo = join(base, 'repo')
@@ -271,17 +225,6 @@ describe('managed CLI · workflow 接线', () => {
       expect(planned.ok).toBe(true)
 
       const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
-      await managedMain(['workflow-status', workflowId])
-      const status = JSON.parse(String(log.mock.calls.at(-1)?.[0] ?? '{}')) as {
-        projection: string
-        workflow: { id: string; current_graph_version: number }
-        nodes: unknown[]
-      }
-      expect(status.projection).toBe('jstack-managed-v1')
-      expect(status.workflow.id).toBe(workflowId)
-      expect(status.workflow.current_graph_version).toBe(1)
-      expect(status.nodes).toHaveLength(1)
-
       await managedMain(['workflow-list'])
       const list = JSON.parse(String(log.mock.calls.at(-1)?.[0] ?? '[]')) as unknown[]
       expect(list).toHaveLength(1)

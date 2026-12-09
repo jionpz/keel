@@ -7,7 +7,6 @@ import {
   reconcileUncertainActions,
 } from '../control/managed/action-gateway.js'
 import { listActions, retryAction } from '../control/managed/action-store.js'
-import { readIndependentBudgetLedgerInTx } from '../control/managed/adaptive-rescue-store.js'
 import {
   evaluateAutonomyProductionReadiness,
   formatAutonomyReportText,
@@ -26,7 +25,6 @@ import {
   publishDelegationPolicy,
   revokeDelegationPolicy,
 } from '../control/managed/decision-store.js'
-import { loadTicketLivenessProjection } from '../control/managed/liveness-store.js'
 import {
   type ManagedPrDecisionKind,
   resolveManagedPrDecision,
@@ -45,10 +43,6 @@ import {
   listRuntimeUpgradeEvents,
   listRuntimeUpgrades,
 } from '../control/managed/runtime-upgrade-store.js'
-import {
-  projectManagedTicketLifecycle,
-  projectManagedWorkflowLifecycle,
-} from '../control/managed/state-machine.js'
 import { listSystemicIncidents } from '../control/managed/systemic-healing-store.js'
 import { tickTianwenSupervisor } from '../control/managed/tianwen-supervisor.js'
 import {
@@ -56,10 +50,9 @@ import {
   pauseManagedTicket,
   resumeManagedTicket,
 } from '../control/managed/ticket-control.js'
-import { getManagedTicket, tickManagedTicket } from '../control/managed/ticket-runtime.js'
+import { tickManagedTicket } from '../control/managed/ticket-runtime.js'
 import { cancelManagedWorkflow } from '../control/managed/workflow-control.js'
 import {
-  getManagedWorkflowProjection,
   listManagedWorkflowProjections,
   retryManagedWorkflow,
 } from '../control/managed/workflow-runtime.js'
@@ -281,7 +274,6 @@ export async function managedMain(argv: readonly string[]): Promise<void> {
     const [command, ...rest] = argv
     if (command === '--help' || command === '-h' || command === undefined) {
       console.log(`keel managed — jstack managed 人工运维与控制面 CLI
-ticket-status TASK_UUID
 ticket-answer REQUEST_UUID --revision N --option OPTION_ID
 ticket-override REQUEST_UUID --revision N --option OPTION_ID --reason TEXT
 ticket-pr-decide TASK_UUID --decision approve|reject|rework --head-sha SHA [--feedback TEXT] [--reason TEXT]
@@ -292,7 +284,6 @@ ticket-worker [--once] [--interval MS] [--task TASK_UUID] [--harness omp|claude|
 policy-list --project UUID
 policy-publish FILE --owner OWNER --confirm
 policy-revoke POLICY_UUID --owner OWNER --reason TEXT --confirm
-workflow-status WORKFLOW_UUID
 workflow-list
 workflow-retry --workflow UUID [--node NODE_KEY]
 workflow-cancel --workflow UUID --graph-version N --reason TEXT
@@ -314,39 +305,6 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
       return
     }
     switch (command) {
-      case 'ticket-status': {
-        if (rest.length !== 1) throw new Error('用法：managed ticket-status <task UUID>')
-        const id = uuid(rest[0] ?? '', 'task ID')
-        const task = await getManagedTicket(id)
-        if (!task.ok) throw new Error(task.error.detail)
-        const nowIso = new Date().toISOString()
-        const [liveness, budget] = await Promise.all([
-          loadTicketLivenessProjection(id),
-          asRole('keel_control', async (c) => {
-            const policies = await listDelegationPolicies(task.value.repo_id)
-            const { ledger } = await readIndependentBudgetLedgerInTx(
-              c,
-              task.value,
-              policies,
-              0,
-              nowIso,
-            )
-            return ledger
-          }).catch(() => null),
-        ])
-        const lifecycle = projectManagedTicketLifecycle({
-          status: task.value.status,
-          completionTarget: task.value.completion_target,
-          lastError: task.value.last_error,
-        })
-        printJson({
-          ...task.value,
-          lifecycle,
-          ...(budget === null ? {} : { budget_ledger: budget }),
-          liveness,
-        })
-        return
-      }
       case 'ticket-answer': {
         if (rest[0]?.startsWith('--'))
           throw new Error('用法：managed ticket-answer <request UUID> --revision N --option OPTION')
@@ -594,17 +552,6 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         )
         if (!result.ok) throw new Error(result.error.detail)
         printJson({ revoked: policyId })
-        return
-      }
-      case 'workflow-status': {
-        if (rest.length !== 1) throw new Error('用法：managed workflow-status <workflow UUID>')
-        const result = await getManagedWorkflowProjection(uuid(rest[0] ?? '', 'workflow ID'))
-        if (!result.ok) throw new Error(result.error.detail)
-        const lifecycle = projectManagedWorkflowLifecycle(
-          result.value.workflow.status,
-          result.value.workflow.last_error,
-        )
-        printJson({ ...result.value, lifecycle })
         return
       }
       case 'workflow-list':
@@ -903,9 +850,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         await runExternalTicketWorker(rest)
         return
       default:
-        throw new Error(
-          '用法：managed ticket-status|ticket-answer|ticket-override|ticket-pr-decide|ticket-pause|ticket-cancel|ticket-resume|ticket-recover|ticket-worker|policy-list|policy-publish|policy-revoke|workflow-status|workflow-list|workflow-retry|workflow-cancel|issue-redrive|action-list|action-reconcile|action-retry|action-checks|action-check-reobserve|rule-promote|supervise-once|autonomy-report|systemic-list|upgrade-status|upgrade-run-once|upgrade-reconcile',
-        )
+        throw new Error('用法：keel managed --help')
     }
   } catch (error) {
     reportFailure(error)

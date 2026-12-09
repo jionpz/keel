@@ -40,7 +40,7 @@
 
 ### 2.4 全生命周期活性清单（状态 × 合法等待条件 × 进展期限 × 责任方 × 下一步）
 
-> 由纯模块 `src/control/managed/liveness-policy.ts`（`LIFECYCLE_LIVENESS_MATRIX` 与 `evaluateTicketLiveness`）作为唯一判定源，并由 CLI `keel managed ticket-status` 与 Console `InspectorModel.liveness` 同步只读投影。
+> 由纯模块 `src/control/managed/liveness-policy.ts`（`LIFECYCLE_LIVENESS_MATRIX` 与 `evaluateTicketLiveness`）作为唯一判定源，`keel work inspect ticket:<UUID>` 返回活性状态、等待期限与异常，控制台通过 `InspectorModel.liveness` 展示详细判定。
 
 | 状态 | 合法等待条件 | 进展 / 截止期限 | 责任方 | 超期 / 异常下一步动作 |
 |---|---|---|---|---|

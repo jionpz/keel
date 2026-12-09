@@ -36,9 +36,11 @@
     "check": "pnpm run lint && pnpm run typecheck && pnpm run boundaries && pnpm run check:generated && pnpm run check:transitions && pnpm run check:purity && pnpm run check:docs && pnpm run test && pnpm run build && node dist/cli/index.js --help"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "ajv": "^8.17.1",
     "node-pg-migrate": "^9.0.0",
-    "pg": "^8.23.0"
+    "pg": "^8.23.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@ant-design/icons": "^6.3.4",

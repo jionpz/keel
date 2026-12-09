@@ -99,7 +99,7 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
     }
   })
 
-  it('拒绝位置参数并提示使用 managed 命令', async () => {
+  it('拒绝位置参数并提示单项查询命令', async () => {
     const errors: string[] = []
     const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
       errors.push(args.map(String).join(' '))
@@ -108,7 +108,7 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
     try {
       await statusMain([randomUUID()])
       expect(process.exitCode).toBe(1)
-      expect(errors.join('\n')).toContain('managed')
+      expect(errors.join('\n')).toContain('keel work inspect')
     } finally {
       process.exitCode = prev
       spy.mockRestore()

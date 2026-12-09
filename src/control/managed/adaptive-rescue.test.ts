@@ -26,7 +26,7 @@ import {
   formatAutonomyReportText,
 } from './autonomy-evaluation.js'
 import { listDelegationPolicies, revokeDelegationPolicy } from './decision-store.js'
-import { loadTicketLivenessProjection } from './liveness-store.js'
+import { readTicketLivenessInTx } from './liveness-store.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
 import { ticketEvent } from './ticket-store.js'
@@ -1212,7 +1212,9 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
       { taskId: waitTaskId },
     )
     expect(coolRes.ok && coolRes.value?.action).toBe('cooldown_reschedule')
-    const projCool = await loadTicketLivenessProjection(waitTaskId, tBefore)
+    const projCool = await asRole('keel_control', (c) =>
+      readTicketLivenessInTx(c, waitTaskId, tBefore),
+    )
     expect(projCool?.liveness_state).toBe('valid_wait')
     const earlyCheck = await tickTianwenSupervisor({ now: () => tBefore }, { taskId: waitTaskId })
     expect(earlyCheck.ok && earlyCheck.value).toBeNull()

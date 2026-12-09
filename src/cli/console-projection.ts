@@ -2173,8 +2173,6 @@ export function projectTicketViewModel(
         prReviewRevisions: data.prReviewRevisions ?? [],
         evidence: data.evidence,
       },
-      cliStatusCmd: `pnpm keel managed ticket-status ${ticket.id}`,
-      cliTimelineCmd: `pnpm keel managed ticket-status ${ticket.id}`,
     },
   }
 }
@@ -2377,7 +2375,6 @@ export function projectWorkflowFallbackViewModel(
       canResume: false,
       canCancel: false,
       logsPayload: data,
-      cliStatusCmd: `pnpm keel managed workflow-status ${wf.id}`,
     },
   }
 }

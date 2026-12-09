@@ -21,6 +21,10 @@
 
 ## 2. 核心工作单元
 
+### 工作项引用（work ref）
+
+`work inspect` 与 `keel_inspect_work` 用同一引用定位 ticket、workflow 或已登记仓库的 GitHub 对象。PR 可以有远端快照且没有关联的 managed 任务。[查询示例](../README.md#查询单个工作项)
+
 ### Managed Workflow（`managed_workflow`）
 
 **定义**：固定在某个 jstack route 包上的持久编排聚合，保存 route/graph 版本、依赖节点、scope、completion target 和证据，按依赖前沿调度 managed ticket。
