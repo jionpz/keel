@@ -205,6 +205,38 @@ describe('managed ticket protocol', () => {
       expect(instruction).toContain('summary 继续承载技术诊断')
     }
   })
+
+  it('校验协议 2.0 autonomous_cycle 包，显式拒绝未知协议版本与独立门禁越权写能力', () => {
+    const v2 = fixtureTicketPackage({
+      protocolVersion: '2.0',
+      routeSize: 'M',
+      completionTarget: 'merged',
+    })
+    const okRes = validateTicketPackage(v2)
+    expect(okRes.ok).toBe(true)
+    if (okRes.ok) {
+      expect(okRes.value.package.protocol_version).toBe('2.0')
+      expect(okRes.value.package.execution_model).toBe('autonomous_cycle')
+    }
+
+    const unknownVer = { ...v2, protocol_version: '3.0' }
+    const unknownRes = validateTicketPackage(unknownVer)
+    expect(unknownRes.ok).toBe(false)
+    if (!unknownRes.ok) {
+      expect(unknownRes.error.detail).toContain('不支持的 managed 协议版本：3.0')
+    }
+
+    const polluted = fixtureTicketPackage({
+      protocolVersion: '2.0',
+      capabilityMode: 'transitional',
+      stageNeeds: { review: ['read', 'edit', 'shell'] },
+    })
+    const pollutedRes = validateTicketPackage(polluted)
+    expect(pollutedRes.ok).toBe(false)
+    if (!pollutedRes.ok) {
+      expect(pollutedRes.error.detail).toContain('不得包含作者写权限')
+    }
+  })
 })
 
 type JstackTicketPackageStage = ReturnType<typeof fixtureTicketPackage>['stages'][number]

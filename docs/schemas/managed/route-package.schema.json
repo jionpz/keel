@@ -17,7 +17,124 @@
     "content_digest"
   ],
   "properties": {
-    "protocol_version": {"const": "1.0"},
+    "protocol_version": {"enum": ["1.0", "2.0"]},
+    "execution_model": {"const": "autonomous_cycle"},
+    "direct_single_ticket_sizes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"enum": ["XS", "S", "M"]}
+    },
+    "obligations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["recommended_order", "author_turn", "independent_gates", "delivery_settlement"],
+      "properties": {
+        "recommended_order": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {"enum": ["execute", "verify", "review", "land"]}
+        },
+        "author_turn": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stage",
+            "provider",
+            "tool_profile",
+            "composable_capabilities",
+            "settlement",
+            "receipt_policy"
+          ],
+          "properties": {
+            "stage": {"const": "execute"},
+            "provider": {"type": "string", "minLength": 1, "maxLength": 300},
+            "tool_profile": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"},
+            "composable_capabilities": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"type": "string", "minLength": 1, "maxLength": 64}
+            },
+            "settlement": {"const": "clean_worktree_commit_in_scope"},
+            "receipt_policy": {"enum": ["strict", "optional_on_clean_commit"]}
+          }
+        },
+        "independent_gates": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "stage",
+              "after",
+              "provider",
+              "tool_profile",
+              "gate",
+              "fresh_context",
+              "author_self_report_excluded"
+            ],
+            "properties": {
+              "stage": {"enum": ["verify", "review"]},
+              "after": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {"enum": ["execute", "verify", "review"]}
+              },
+              "provider": {"type": "string", "minLength": 1, "maxLength": 300},
+              "tool_profile": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"},
+              "gate": {"type": "string", "minLength": 1, "maxLength": 2000},
+              "fresh_context": {"const": true},
+              "author_self_report_excluded": {"const": true},
+              "allow_deterministic_project_contract": {"type": "boolean"},
+              "required_reports_by_size": {
+                "type": "object",
+                "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 5}
+              },
+              "parallel_with": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": {"enum": ["verify", "review"]}
+              }
+            }
+          }
+        },
+        "delivery_settlement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stage", "after", "provider", "tool_profile", "mode", "completion_target"],
+          "properties": {
+            "stage": {"const": "land"},
+            "after": {
+              "type": "array",
+              "minItems": 2,
+              "uniqueItems": true,
+              "items": {"enum": ["verify", "review"]}
+            },
+            "provider": {"type": "string", "minLength": 1, "maxLength": 300},
+            "tool_profile": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"},
+            "mode": {"enum": ["deterministic_control", "agent_stage"]},
+            "completion_target": {"enum": ["branch_ready", "pr_ready", "merged"]}
+          }
+        }
+      }
+    },
+    "stage_tiers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["work", "gate"],
+        "properties": {
+          "work": {"type": "string", "minLength": 1, "maxLength": 64},
+          "gate": {"type": ["string", "null"], "maxLength": 64}
+        }
+      }
+    },
     "workflow_id": {"const": "jstack"},
     "mode": {"const": "route"},
     "source_commit": {"type": "string", "minLength": 1, "maxLength": 100},

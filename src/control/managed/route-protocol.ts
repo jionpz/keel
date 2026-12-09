@@ -10,9 +10,11 @@ import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
 import {
+  checkProtocolVersionEnvelope,
   TICKET_STAGE_ORDER,
   ticketPackageDigest,
   validateManagedPackageCore,
+  validateProtocolVersionSemantics,
   validateTicketPackage,
 } from './ticket-protocol.js'
 
@@ -79,6 +81,8 @@ function validateRouteRules(rules: JstackRoutePackage['route_rules']): Result<tr
 }
 
 export function validateRoutePackage(value: unknown): Result<ValidatedRoutePackage> {
+  const versionEnv = checkProtocolVersionEnvelope(value, 'route ')
+  if (!versionEnv.ok) return versionEnv
   if (!routePackageValidator(value)) {
     return err(makeError('SCHEMA_VIOLATION', ajv.errorsText(routePackageValidator.errors)))
   }
@@ -96,6 +100,13 @@ export function validateRoutePackage(value: unknown): Result<ValidatedRoutePacka
   }
   const core = validateManagedPackageCore(routePackage, routePackage.stage_templates, 'route ')
   if (!core.ok) return core
+  const sem = validateProtocolVersionSemantics(
+    routePackage,
+    routePackage.stage_templates,
+    core.value,
+    { isRoute: true, scopePrefix: 'route ' },
+  )
+  if (!sem.ok) return sem
   const planSource = sourceFor(routePackage.sources, 'src/managed/plan.md')
   if (
     planSource === undefined ||
@@ -222,10 +233,25 @@ export function buildTicketPackageForNode(
   routePackage: JstackRoutePackage,
   ticket: JstackRoutePlan['tickets'][number],
 ): Result<JstackTicketPackage> {
-  const ticketPackage = {
-    protocol_version: '1.0' as const,
-    workflow_id: 'jstack' as const,
-    mode: 'ticket' as const,
+  const ticketPackage: JstackTicketPackage = {
+    protocol_version: routePackage.protocol_version,
+    ...(routePackage.execution_model === undefined
+      ? {}
+      : { execution_model: routePackage.execution_model }),
+    ...(routePackage.obligations === undefined
+      ? {}
+      : {
+          obligations: {
+            ...routePackage.obligations,
+            delivery_settlement: {
+              ...routePackage.obligations.delivery_settlement,
+              completion_target: routePackage.completion_target,
+            },
+          },
+        }),
+    ...(routePackage.stage_tiers === undefined ? {} : { stage_tiers: routePackage.stage_tiers }),
+    workflow_id: 'jstack',
+    mode: 'ticket',
     source_commit: routePackage.source_commit,
     ticket: {
       id: ticket.ticket_id,

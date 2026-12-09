@@ -182,7 +182,183 @@ export function validateManagedPackageCore(
   return ok(policy)
 }
 
+export const SUPPORTED_MANAGED_PROTOCOL_VERSIONS = ['1.0', '2.0'] as const
+
+export function isAutonomousCyclePackage(pkg: {
+  readonly protocol_version: string
+  readonly execution_model?: string
+}): boolean {
+  return pkg.protocol_version === '2.0' && pkg.execution_model === 'autonomous_cycle'
+}
+
+export function checkProtocolVersionEnvelope(value: unknown, scopePrefix = ''): Result<true> {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const rawVersion = (value as Record<string, unknown>).protocol_version
+    if (
+      typeof rawVersion === 'string' &&
+      !SUPPORTED_MANAGED_PROTOCOL_VERSIONS.includes(
+        rawVersion as (typeof SUPPORTED_MANAGED_PROTOCOL_VERSIONS)[number],
+      )
+    ) {
+      return err(
+        makeError(
+          'SCHEMA_VIOLATION',
+          `${scopePrefix}不支持的 managed 协议版本：${rawVersion}（当前 Keel 仅支持 1.0 或 2.0，拒绝静默回退）`,
+        ),
+      )
+    }
+  }
+  return ok(true)
+}
+
+export function validateProtocolVersionSemantics(
+  pkg: {
+    readonly protocol_version: '1.0' | '2.0'
+    readonly execution_model?: 'autonomous_cycle'
+    readonly completion_target: 'branch_ready' | 'pr_ready' | 'merged'
+    readonly obligations?: JstackTicketPackage['obligations']
+    readonly direct_single_ticket_sizes?: readonly ('XS' | 'S' | 'M')[]
+  },
+  stages: readonly PackageStageLike[],
+  policy: ToolPolicyDocument | null,
+  options: { readonly isRoute?: boolean; readonly scopePrefix?: string } = {},
+): Result<true> {
+  const scopePrefix = options.scopePrefix ?? ''
+  if (pkg.protocol_version === '1.0') {
+    if (
+      pkg.execution_model !== undefined ||
+      pkg.obligations !== undefined ||
+      pkg.direct_single_ticket_sizes !== undefined
+    ) {
+      return err(
+        makeError(
+          'SCHEMA_VIOLATION',
+          `${scopePrefix}protocol_version=1.0 不允许携带 2.0 自治契约字段（execution_model / obligations / direct_single_ticket_sizes）`,
+        ),
+      )
+    }
+    return ok(true)
+  }
+
+  if (pkg.execution_model !== 'autonomous_cycle' || pkg.obligations === undefined) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `${scopePrefix}protocol_version=2.0 必须显式声明 execution_model="autonomous_cycle" 与完整 obligations`,
+      ),
+    )
+  }
+  if (
+    options.isRoute === true &&
+    (pkg.direct_single_ticket_sizes === undefined || pkg.direct_single_ticket_sizes.length === 0)
+  ) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `${scopePrefix}protocol_version=2.0 的 route 包必须声明 direct_single_ticket_sizes`,
+      ),
+    )
+  }
+
+  const ob = pkg.obligations
+  if (ob.recommended_order.join(',') !== TICKET_STAGE_ORDER.join(',')) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `${scopePrefix}obligations.recommended_order 必须与工程阶段表一致`,
+      ),
+    )
+  }
+  const byStage = new Map(stages.map((s) => [s.stage, s]))
+  const execStage = byStage.get('execute')
+  if (
+    execStage === undefined ||
+    ob.author_turn.provider !== execStage.provider ||
+    (execStage.tool_profile !== undefined && ob.author_turn.tool_profile !== execStage.tool_profile)
+  ) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `${scopePrefix}obligations.author_turn 与 execute 阶段 provider/tool_profile 不一致`,
+      ),
+    )
+  }
+
+  const gateStages = new Set<string>()
+  for (const gate of ob.independent_gates) {
+    if (gateStages.has(gate.stage)) {
+      return err(makeError('SCHEMA_VIOLATION', `${scopePrefix}重复声明独立门禁：${gate.stage}`))
+    }
+    gateStages.add(gate.stage)
+    const def = byStage.get(gate.stage)
+    if (
+      def === undefined ||
+      gate.provider !== def.provider ||
+      gate.gate !== def.gate ||
+      (def.tool_profile !== undefined && gate.tool_profile !== def.tool_profile)
+    ) {
+      return err(
+        makeError('SCHEMA_VIOLATION', `${scopePrefix}独立门禁 ${gate.stage} 与阶段模板定义不一致`),
+      )
+    }
+    if (!gate.after.includes('execute')) {
+      return err(
+        makeError('SCHEMA_VIOLATION', `${scopePrefix}独立门禁 ${gate.stage} 必须依赖 execute 产出`),
+      )
+    }
+    if (def.needs?.includes('edit')) {
+      return err(
+        makeError(
+          'SCHEMA_VIOLATION',
+          `${scopePrefix}独立门禁 ${gate.stage} 的 needs 不得包含作者写权限`,
+        ),
+      )
+    }
+    const prof = policy?.profiles[gate.tool_profile]
+    if (
+      prof !== undefined &&
+      (prof.capabilities.includes('edit') || prof.capabilities.includes('write'))
+    ) {
+      return err(
+        makeError(
+          'SCHEMA_VIOLATION',
+          `${scopePrefix}独立门禁 ${gate.stage} 的 tool_profile (${gate.tool_profile}) 不得包含作者写权限`,
+        ),
+      )
+    }
+  }
+  if (!gateStages.has('verify') || !gateStages.has('review')) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `${scopePrefix}obligations.independent_gates 必须同时包含独立 verify 与 review 义务`,
+      ),
+    )
+  }
+
+  const landDef = byStage.get('land')
+  if (
+    landDef === undefined ||
+    ob.delivery_settlement.provider !== landDef.provider ||
+    (landDef.tool_profile !== undefined &&
+      ob.delivery_settlement.tool_profile !== landDef.tool_profile) ||
+    !ob.delivery_settlement.after.includes('verify') ||
+    !ob.delivery_settlement.after.includes('review') ||
+    ob.delivery_settlement.completion_target !== pkg.completion_target
+  ) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `${scopePrefix}obligations.delivery_settlement 缺少前置独立门禁或与 completion_target 不一致`,
+      ),
+    )
+  }
+  return ok(true)
+}
+
 export function validateTicketPackage(value: unknown): Result<ValidatedTicketPackage> {
+  const versionEnv = checkProtocolVersionEnvelope(value, 'ticket ')
+  if (!versionEnv.ok) return versionEnv
   if (!packageValidator(value)) {
     return err(makeError('SCHEMA_VIOLATION', ajv.errorsText(packageValidator.errors)))
   }
@@ -201,6 +377,10 @@ export function validateTicketPackage(value: unknown): Result<ValidatedTicketPac
 
   const core = validateManagedPackageCore(ticketPackage, ticketPackage.stages)
   if (!core.ok) return core
+  const sem = validateProtocolVersionSemantics(ticketPackage, ticketPackage.stages, core.value, {
+    scopePrefix: 'ticket ',
+  })
+  if (!sem.ok) return sem
   return ok({ package: ticketPackage, toolPolicy: core.value })
 }
 

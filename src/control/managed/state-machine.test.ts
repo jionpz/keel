@@ -10,6 +10,8 @@ import {
   MANAGED_TICKET_TRANSITIONS,
   MANAGED_WORKFLOW_STATUSES,
   MANAGED_WORKFLOW_TRANSITIONS,
+  projectManagedTicketLifecycle,
+  projectManagedWorkflowLifecycle,
   resolveTicketTransition,
   resolveWorkflowTransition,
 } from './state-machine.js'
@@ -87,5 +89,39 @@ describe('managed 状态机纯转移表', () => {
     expect(assertTicketTransition('RUNNING', 'PR_READY', 'CompleteElevatedReview')).toBe('MT-065')
     expect(assertWorkflowTransition('PAUSED', 'FAILED', 'SupervisorWorkflowFailed')).toBe('MW-035')
     expect(() => assertTicketTransition('CANCELLED', 'READY')).toThrow(/非法 ticket 状态转移/)
+  })
+
+  it('projectManagedTicketLifecycle 与 projectManagedWorkflowLifecycle 纯投影收敛顶层生命周期与责任方', () => {
+    expect(projectManagedTicketLifecycle({ status: 'READY' }).lifecycle).toBe('READY')
+    expect(
+      projectManagedTicketLifecycle({
+        status: 'READY',
+        nextEligibleAt: '2026-12-09T06:00:00Z',
+      }),
+    ).toMatchObject({ lifecycle: 'WAITING', responsibleParty: 'task_agent' })
+    expect(projectManagedTicketLifecycle({ status: 'WAITING_HUMAN' })).toMatchObject({
+      lifecycle: 'NEEDS_OWNER',
+      responsibleParty: 'owner',
+    })
+    expect(
+      projectManagedTicketLifecycle({ status: 'CHECKING', completionTarget: 'merged' }),
+    ).toMatchObject({ lifecycle: 'WAITING', responsibleParty: 'delivery_gateway' })
+    expect(
+      projectManagedTicketLifecycle({ status: 'PR_READY', completionTarget: 'pr_ready' }).lifecycle,
+    ).toBe('DONE')
+    expect(
+      projectManagedTicketLifecycle({ status: 'PR_READY', completionTarget: 'merged' }).lifecycle,
+    ).toBe('WAITING')
+    expect(
+      projectManagedTicketLifecycle({ status: 'PAUSED', lastError: 'PAUSED: operator hold' }),
+    ).toMatchObject({ lifecycle: 'PAUSED', responsibleParty: 'owner' })
+    expect(
+      projectManagedTicketLifecycle({
+        status: 'PAUSED',
+        lastError: 'DEPENDENCY_WAIT:task-upstream',
+      }),
+    ).toMatchObject({ lifecycle: 'WAITING', responsibleParty: 'tianwen_supervisor' })
+    expect(projectManagedWorkflowLifecycle('DONE').lifecycle).toBe('DONE')
+    expect(projectManagedWorkflowLifecycle('WAITING_HUMAN').lifecycle).toBe('NEEDS_OWNER')
   })
 })
