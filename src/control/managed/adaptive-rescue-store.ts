@@ -1124,7 +1124,15 @@ export async function reconcileReplanAndAdaptiveWaits(
                 baseBranch: repo.default_branch,
                 headBranch: wt.value.branch,
               })
-              if (synced.ok && synced.value.status === 'synced') {
+              if (!synced.ok) {
+                // 同步失败：保持 PAUSED 与 dependency_wait（last_error 前缀不变，下一轮重试），留下诊断事件
+                await ticketEvent(c, locked.id, 'ManagedSupervisorDependencySyncFailed', {
+                  dependencyTaskId: targetId,
+                  error: synced.error,
+                })
+                return null
+              }
+              if (synced.value.status === 'synced') {
                 syncedMergePatch = {
                   base_branch: repo.default_branch,
                   base_sha: synced.value.baseSha,
