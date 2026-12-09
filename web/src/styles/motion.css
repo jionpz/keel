@@ -77,7 +77,9 @@
 .keel-step-btn:focus-visible,
 .keel-nav-tab:focus-visible,
 .keel-andon-cell:focus-visible,
-.keel-splitter:focus-visible {
+.keel-splitter:focus-visible,
+.ant-btn.keel-crumb-btn:not(:disabled):focus-visible,
+.ant-btn.keel-search-trigger:not(:disabled):focus-visible {
   outline: 2px solid var(--keel-focus-outline);
   outline-offset: 1px;
 }
