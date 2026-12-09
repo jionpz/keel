@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   formatAcceptanceCampaignMarkdown,
+  probeDefaultHarnessReadiness,
   runAcceptanceCampaign,
   validateAcceptanceRepoTarget,
 } from './campaign-runner.js'
@@ -148,5 +149,18 @@ describe('acceptance campaign runner (#391)', () => {
     expect(report.scenarios.find((s) => s.id === 'systemic_healing_upgrade')?.status).toBe(
       'NOT_RUN',
     )
+  })
+
+  it('probeDefaultHarnessReadiness 识别环境变量密钥并在隔离空 env 下保持确定性拒绝', async () => {
+    const emptyRes = await probeDefaultHarnessReadiness('codex', {})
+    expect(emptyRes.ready).toBe(false)
+
+    const envKeyRes = await probeDefaultHarnessReadiness('claude-code', {
+      ANTHROPIC_API_KEY: 'sk-ant-test',
+    })
+    expect(envKeyRes).toEqual({
+      ready: true,
+      fingerprint: 'harness:claude-code+env-key',
+    })
   })
 })

@@ -238,8 +238,8 @@ export async function queryOwnerAttentionProjection(options?: {
               r.action_category, r.input_digest, r.status, r.created_at, r.expires_at,
               t.ticket_id, t.ticket_title, t.handoff,
               res.rationale AS latest_rationale,
-              prop.body->>'operator_summary' AS latest_operator_summary,
-              prop.body->>'answer_option_id' AS latest_answer_option_id
+              prop.payload->>'operator_summary' AS latest_operator_summary,
+              prop.payload->>'answer_option_id' AS latest_answer_option_id
        FROM managed_decision_request r
        JOIN managed_ticket_task t ON t.id = r.managed_ticket_task_id
        LEFT JOIN LATERAL (
@@ -248,7 +248,7 @@ export async function queryOwnerAttentionProjection(options?: {
          ORDER BY dr.resolved_at DESC LIMIT 1
        ) res ON true
        LEFT JOIN LATERAL (
-         SELECT body FROM managed_tianwen_proposal tp
+         SELECT payload FROM managed_tianwen_proposal tp
          WHERE tp.request_id = r.id AND tp.request_revision = r.revision
          ORDER BY tp.created_at DESC LIMIT 1
        ) prop ON true

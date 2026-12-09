@@ -152,6 +152,9 @@ export interface WorkItem {
   readonly status_updated_at?: string | null
   readonly last_status_event?: string | null
   readonly last_progress_at?: string | null
+  readonly lifecycle_state?: string | null
+  readonly responsible_party?: string | null
+  readonly next_action_summary?: string | null
   readonly raw: WorkflowNodeSummary | WorkflowRecord
 }
 

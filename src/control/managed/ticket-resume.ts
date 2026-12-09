@@ -9,7 +9,7 @@ import type {
   ManagedTicketTask,
 } from '../../contracts/managed.js'
 import type { ProjectCheck, ProjectCheckResult } from '../../contracts/project-verification.js'
-import { type Usage, ZERO_USAGE } from '../../contracts/types.js'
+import { DETERMINISTIC_STAGE_ZERO_USAGE, type Usage, ZERO_USAGE } from '../../contracts/types.js'
 import type { ToolPolicyDocument } from '../../execution/tool-policy.js'
 import { asRole } from '../../fact/db.js'
 import type { JstackTicketPackage, ManagedTicketStageResult } from '../../generated/managed.js'
@@ -573,7 +573,7 @@ export async function runManagedStageExecution(input: {
     }
     outcome =
       projectOutcome !== null
-        ? { ok: true, value: { usage: ZERO_USAGE, output: projectOutcome } }
+        ? { ok: true, value: { usage: DETERMINISTIC_STAGE_ZERO_USAGE, output: projectOutcome } }
         : await stageWorker.run(stageInput)
   } catch (error) {
     if (stage === 'verify') {

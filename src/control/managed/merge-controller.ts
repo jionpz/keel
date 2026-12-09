@@ -645,6 +645,7 @@ export async function evaluateAndQueueMergeForReadyTicket(
       listReadyMergeCandidates(c, options.taskId),
     )
     const decisions: MergeQueueDecision[] = []
+    const busyRepoBranches = new Map<string, 'MERGE_QUEUE_BUSY' | 'MERGE_SYNC_PIPELINE_BUSY'>()
     for (const candidate of candidates) {
       const taskPreview = await asRole('keel_control', async (c) => {
         const row = await c.query<ManagedTicketTask>(
@@ -660,6 +661,71 @@ export async function evaluateAndQueueMergeForReadyTicket(
       const repo = await getRepoBinding(taskPreview.repo_id)
       if (repo === null) {
         return err(makeError('NOT_FOUND', '找不到 repo 绑定'))
+      }
+      const repoBranchKey = `${taskPreview.repo_id}::${repo.default_branch}`
+      const cachedBusyReason = busyRepoBranches.get(repoBranchKey)
+      if (cachedBusyReason !== undefined) {
+        decisions.push({
+          taskId: candidate.task_id,
+          outcome: 'SKIPPED',
+          reasons: [cachedBusyReason],
+        })
+        continue
+      }
+      const precheckNow = nowFn()
+      const precheckBusyReason = await asRole('keel_control', async (c) => {
+        const sibling = await c.query(
+          `SELECT 1
+           FROM managed_ticket_task s
+           WHERE s.id <> $1
+             AND s.repo_id = $2
+             AND s.status IN ('READY','RUNNING','WAITING_GATEWAY','PR_OPENED','CHECKING')
+             AND (s.handoff->'merge_sync'->>'conflict') = 'false'
+             AND COALESCE(s.handoff->'merge_sync'->>'synced_head_sha', '') <> ''
+             AND s.updated_at > ($4::timestamptz - interval '15 minutes')
+             AND COALESCE(
+               (
+                 SELECT ct2.base_branch
+                 FROM managed_check_target ct2
+                 WHERE ct2.task_id = s.id
+                 ORDER BY ct2.created_at DESC
+                 LIMIT 1
+               ),
+               $3
+             ) = $3
+           LIMIT 1`,
+          [taskPreview.id, taskPreview.repo_id, repo.default_branch, precheckNow],
+        )
+        if (sibling.rowCount !== 0) return 'MERGE_SYNC_PIPELINE_BUSY' as const
+        const slotBusy = await c.query(
+          `SELECT 1
+           FROM managed_merge_queue_slot m
+           WHERE m.repo_id = $1
+             AND m.base_branch = $2
+             AND m.holder_task_id <> $3
+             AND (
+               m.lease_until > $4::timestamptz
+               OR EXISTS (
+                 SELECT 1 FROM managed_action_outbox o
+                 WHERE m.holder_intent_id IS NOT NULL
+                   AND o.action_intent_id = m.holder_intent_id
+                   AND o.status IN ('EXECUTING', 'UNCERTAIN')
+               )
+             )
+           LIMIT 1`,
+          [taskPreview.repo_id, repo.default_branch, taskPreview.id, precheckNow],
+        )
+        if (slotBusy.rowCount !== 0) return 'MERGE_QUEUE_BUSY' as const
+        return null
+      })
+      if (precheckBusyReason !== null) {
+        busyRepoBranches.set(repoBranchKey, precheckBusyReason)
+        decisions.push({
+          taskId: candidate.task_id,
+          outcome: 'SKIPPED',
+          reasons: [precheckBusyReason],
+        })
+        continue
       }
       let livePrBaseSha: string | null = null
       let integrationAssurance: Record<string, unknown> | null = null
@@ -1030,6 +1096,13 @@ export async function evaluateAndQueueMergeForReadyTicket(
         },
       )
       if (!settled.ok) return settled
+      if (settled.value.outcome === 'MERGING') {
+        busyRepoBranches.set(repoBranchKey, 'MERGE_QUEUE_BUSY')
+      } else if (settled.value.reasons?.includes('MERGE_QUEUE_BUSY')) {
+        busyRepoBranches.set(repoBranchKey, 'MERGE_QUEUE_BUSY')
+      } else if (settled.value.reasons?.includes('MERGE_SYNC_PIPELINE_BUSY')) {
+        busyRepoBranches.set(repoBranchKey, 'MERGE_SYNC_PIPELINE_BUSY')
+      }
       decisions.push(settled.value)
     }
     return ok(decisions)

@@ -44,6 +44,18 @@ export const ZERO_USAGE: Usage = {
 }
 
 /**
+ * 确定性控制面阶段（如本地确定性 verifyProjectCommit 与零 LLM runDeterministicLandStage）的真实零用量：
+ * 与未知/未上报的 `ZERO_USAGE` 不同，确定性非 LLM 步骤客观消耗 0 token 与 $0，
+ * 不得写 `null` 污染带 `max_tokens` / `max_cost_usd` 委托策略的任务预算观测。
+ */
+export const DETERMINISTIC_STAGE_ZERO_USAGE: Usage = {
+  tokens_in: 0,
+  tokens_out: 0,
+  cost_usd: 0,
+  cost_basis: 'billed',
+}
+
+/**
  * 诚实汇总多轮/多候选模型用量：双侧均未上报（null）时不伪造 0 或 estimated；
  * 仅在至少一侧存在有效数值时累加，且 estimated 优先级高于 billed。
  */

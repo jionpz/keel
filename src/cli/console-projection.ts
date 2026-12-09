@@ -2,11 +2,17 @@
  * 控制台服务端纯视图模型投影：直接从托管强类型事实计算列表工作项（ADR-0013）与详情页视图模型。
  */
 
-import type { ManagedTicketStatus } from '../contracts/managed.js'
+import type { ManagedTicketStatus, ManagedWorkflowStatus } from '../contracts/managed.js'
 import {
   computeMeaningfulProgressFromRecords,
   evaluateTicketLiveness,
 } from '../control/managed/liveness-policy.js'
+import {
+  MANAGED_TICKET_STATUSES,
+  MANAGED_WORKFLOW_STATUSES,
+  projectManagedTicketLifecycle,
+  projectManagedWorkflowLifecycle,
+} from '../control/managed/state-machine.js'
 import {
   buildTicketChatMessages,
   buildWorkflowChatMessages,
@@ -117,6 +123,9 @@ export function projectWorkItems(
     const tickets = wf.tickets ?? []
     if (tickets.length === 0) {
       const wfUpdated = isoText(wf.updated_at) ?? isoText(wf.created_at)
+      const wfLifecycle = (MANAGED_WORKFLOW_STATUSES as readonly string[]).includes(wf.status)
+        ? projectManagedWorkflowLifecycle(wf.status as ManagedWorkflowStatus, wf.last_error)
+        : null
       out.push({
         id: wf.id,
         item_type: 'workflow',
@@ -136,6 +145,13 @@ export function projectWorkItems(
         updated_at: isoText(wf.activity_at) ?? wfUpdated,
         status_updated_at: wfUpdated,
         last_status_event: null,
+        ...(wfLifecycle === null
+          ? {}
+          : {
+              lifecycle_state: wfLifecycle.lifecycle,
+              responsible_party: wfLifecycle.responsibleParty,
+              next_action_summary: wfLifecycle.nextAction,
+            }),
         raw: wf,
       })
       continue
@@ -171,6 +187,26 @@ export function projectWorkItems(
             (node.ticket_error.startsWith('REDLINE_DOWNGRADE') ||
               node.ticket_error.startsWith('ELEVATED_DOWNGRADE') ||
               node.ticket_error.startsWith('COMMIT_POLICY_DOWNGRADE'))))
+      const resolvedCompletionTarget = node.ticket_completion_target ?? wf.completion_target ?? null
+      const resolvedTicketError = node.ticket_error ?? node.last_error ?? null
+      const ticketLifecycle = (MANAGED_TICKET_STATUSES as readonly string[]).includes(
+        effectiveStatus,
+      )
+        ? projectManagedTicketLifecycle({
+            status: effectiveStatus as ManagedTicketStatus,
+            ...(resolvedCompletionTarget === 'branch_ready' ||
+            resolvedCompletionTarget === 'pr_ready' ||
+            resolvedCompletionTarget === 'merged'
+              ? { completionTarget: resolvedCompletionTarget }
+              : {}),
+            lastError: resolvedTicketError,
+          })
+        : (MANAGED_WORKFLOW_STATUSES as readonly string[]).includes(effectiveStatus)
+          ? projectManagedWorkflowLifecycle(
+              effectiveStatus as ManagedWorkflowStatus,
+              resolvedTicketError,
+            )
+          : null
       out.push({
         id,
         item_type: 'ticket',
@@ -190,7 +226,7 @@ export function projectWorkItems(
         node_key: node.node_key ?? null,
         node_status: node.status ?? null,
         ...(node.depends_on ? { depends_on: node.depends_on } : {}),
-        completion_target: node.ticket_completion_target ?? wf.completion_target ?? null,
+        completion_target: resolvedCompletionTarget,
         ticket_id: node.ticket_id ?? null,
         external_issue: node.external_issue ?? null,
         current_stage: node.current_stage ?? node.latest_stage ?? null,
@@ -204,7 +240,7 @@ export function projectWorkItems(
         outbox_status: node.outbox_status ?? null,
         outbox_action: node.outbox_action ?? null,
         liveness_tone: liveness,
-        ticket_error: node.ticket_error ?? node.last_error ?? null,
+        ticket_error: resolvedTicketError,
         run_count: node.run_count ?? null,
         updated_at:
           laterTimestamp(isoText(node.activity_at) ?? isoText(node.updated_at), wf.updated_at) ??
@@ -216,6 +252,13 @@ export function projectWorkItems(
           ) ?? isoText(wf.created_at),
         last_status_event: node.last_status_event ?? null,
         last_progress_at: progressIso,
+        ...(ticketLifecycle === null
+          ? {}
+          : {
+              lifecycle_state: ticketLifecycle.lifecycle,
+              responsible_party: ticketLifecycle.responsibleParty,
+              next_action_summary: ticketLifecycle.nextAction,
+            }),
         raw: node,
       })
     }

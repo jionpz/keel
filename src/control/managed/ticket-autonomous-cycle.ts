@@ -13,7 +13,7 @@ import type {
   ProjectCheckResult,
   ProjectVerificationBinding,
 } from '../../contracts/project-verification.js'
-import { type Usage, ZERO_USAGE } from '../../contracts/types.js'
+import { DETERMINISTIC_STAGE_ZERO_USAGE, type Usage, ZERO_USAGE } from '../../contracts/types.js'
 import type { ToolPolicyDocument } from '../../execution/tool-policy.js'
 import { asRole } from '../../fact/db.js'
 import type { JstackTicketPackage, ManagedTicketStageResult } from '../../generated/managed.js'
@@ -540,7 +540,7 @@ export async function runDeterministicLandStage(input: {
   const landGate = await validateLandStageResult({
     claim,
     stageId,
-    stageUsage: ZERO_USAGE,
+    stageUsage: DETERMINISTIC_STAGE_ZERO_USAGE,
     finalResult,
     after: after.value,
     inputCommit,
@@ -563,7 +563,7 @@ export async function runDeterministicLandStage(input: {
           sha256CanonicalJson(finalEvidence),
           JSON.stringify(finalResult),
           JSON.stringify(finalEvidence),
-          JSON.stringify(ZERO_USAGE),
+          JSON.stringify(DETERMINISTIC_STAGE_ZERO_USAGE),
         ],
       )
       await recordWorkflowStageEvidence(
@@ -1116,7 +1116,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
           })),
         }
         return {
-          outcome: { ok: true, value: { usage: ZERO_USAGE, output: projectOutcome } },
+          outcome: {
+            ok: true,
+            value: { usage: DETERMINISTIC_STAGE_ZERO_USAGE, output: projectOutcome },
+          },
           projectResults: verified.value,
         }
       }

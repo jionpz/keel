@@ -18,6 +18,7 @@
 - `tool_policy`（可选）：jstack 旧包导出的阶段/能力/harness 映射与自身摘要；仅提供 `needs` 时可省略；
 - `must_stop`（可选）：动作表（允许 `actions` 为空数组）、hook 名与全文摘要；jstack 停用 must-stop 守卫后可省略，由消费方忽略；
 - `completion_target`：`branch_ready`、`pr_ready` 或 `merged`；后两者必须继续经过受控网关；
+- `protocol_version`：`1.0`（经典串行四阶段）或 `2.0`（`execution_model=autonomous_cycle`，附带 `autonomy_obligations`，允许 `execute` 回执在工作树干净且存在合法后代提交时按 `optional_on_clean_commit` 确定性结算，`land` 设为确定性零 LLM 交付，`verify` 与独立 `review` 并发执行并合并单轮返工）；
 - `sources`：所有固定来源的路径、SHA256 与字节数（不再强制要求 `must-stop.md`，若存在则仍核验摘要）；
 - `content_digest`：对整个包（排除该字段本身）做 canonical JSON SHA256。
 

@@ -254,6 +254,9 @@ export async function readIndependentBudgetLedgerInTx(
       ci_rework_count: number
       supervisor_action_count: number
       repo_concurrent_rescues: number
+      mechanical_sync_event_count: number
+      active_execution_ms: string | number
+      human_wait_ms: string | number
     }>(
       `SELECT
          (SELECT count(*)::int FROM managed_ticket_event
@@ -265,6 +268,20 @@ export async function readIndependentBudgetLedgerInTx(
           WHERE task_id=$1 AND type='ManagedCiReworkRequested') AS ci_rework_count,
          (SELECT count(*)::int FROM managed_ticket_event
           WHERE task_id=$1 AND type='ManagedSupervisorActionExecuted') AS supervisor_action_count,
+         (SELECT count(*)::int FROM managed_ticket_event
+          WHERE task_id=$1 AND type='ManagedMergeBranchSynced') AS mechanical_sync_event_count,
+         (SELECT COALESCE(SUM(GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(ended_at, $3::timestamptz) - started_at)) * 1000)), 0)::bigint
+          FROM managed_ticket_stage
+          WHERE task_id=$1) AS active_execution_ms,
+         (SELECT COALESCE(SUM(GREATEST(0, EXTRACT(EPOCH FROM (
+            COALESCE(res.resolved_at, CASE WHEN r.status = 'WAITING_HUMAN' THEN $3::timestamptz ELSE r.updated_at END) - r.created_at
+          )) * 1000)), 0)::bigint
+          FROM managed_decision_request r
+          LEFT JOIN managed_decision_resolution res
+            ON res.request_id = r.id AND res.request_revision = r.revision
+          WHERE r.managed_ticket_task_id=$1
+            AND r.status IN ('WAITING_HUMAN', 'RESOLVED')
+            AND (res.disposition IS NULL OR res.disposition IN ('human_confirmed', 'owner_required', 'denied'))) AS human_wait_ms,
          (SELECT count(*)::int FROM managed_ticket_task t2
           JOIN managed_decision_request r ON r.id=t2.pending_decision_id AND r.revision=t2.pending_decision_revision
           WHERE t2.repo_id=$2 AND t2.id<>$1 AND r.action_category='supervisor_recovery' AND r.status='PROCESSING'
@@ -274,18 +291,57 @@ export async function readIndependentBudgetLedgerInTx(
   ).rows[0]
 
   const inheritance = readReplanBudgetInheritance(task.handoff)
+  const handoffObj = objectRecord(task.handoff)
+  const mergeSyncObj = objectRecord(handoffObj?.merge_sync)
+  const intakeCohortObj = objectRecord(handoffObj?.intake_autonomy_cohort)
+  const handoffPureSyncCount =
+    typeof mergeSyncObj?.pure_base_sync_count === 'number' &&
+    Number.isFinite(mergeSyncObj.pure_base_sync_count)
+      ? Math.max(0, Math.trunc(mergeSyncObj.pure_base_sync_count))
+      : 0
+  const mechanicalSyncCount = Math.max(
+    handoffPureSyncCount,
+    Number(countsRow?.mechanical_sync_event_count ?? 0),
+  )
+  const intakeDeliverySloMs =
+    typeof intakeCohortObj?.delivery_slo_ms === 'number' &&
+    Number.isFinite(intakeCohortObj.delivery_slo_ms)
+      ? Math.max(0, Math.trunc(intakeCohortObj.delivery_slo_ms))
+      : null
+  const ownerHardDeadlineAt =
+    typeof handoffObj?.owner_hard_deadline_at === 'string' &&
+    handoffObj.owner_hard_deadline_at.trim() !== ''
+      ? handoffObj.owner_hard_deadline_at.trim()
+      : null
   const rawCreatedAt = toIsoString(task.created_at)
   const createdMs =
     Date.parse(rawCreatedAt !== null && rawCreatedAt.trim() !== '' ? rawCreatedAt : now) ||
     Date.now()
   const nowMs = Date.parse(now) || Date.now()
+  const elapsedMs = Math.max(0, nowMs - createdMs)
+  const activeExecutionMs = Math.min(
+    elapsedMs,
+    Math.max(0, Number(countsRow?.active_execution_ms ?? 0)),
+  )
+  const humanWaitMs = Math.min(
+    Math.max(0, elapsedMs - activeExecutionMs),
+    Math.max(0, Number(countsRow?.human_wait_ms ?? 0)),
+  )
+  const externalWaitMs = Math.max(0, elapsedMs - activeExecutionMs - humanWaitMs)
 
   const ledger: IndependentBudgetLedger = {
     attempts: usage.attempts,
     max_attempts: Number(task.max_attempts),
     tokens: usage.tokens,
     cost_usd: usage.cost_usd,
-    elapsed_ms: Math.max(0, nowMs - createdMs),
+    elapsed_ms: elapsedMs,
+    active_execution_ms: activeExecutionMs,
+    external_wait_ms: externalWaitMs,
+    human_wait_ms: humanWaitMs,
+    mechanical_sync_count: mechanicalSyncCount,
+    intake_delivery_slo_ms: intakeDeliverySloMs,
+    owner_hard_deadline_at: ownerHardDeadlineAt,
+    now_iso: now,
     ci_reobserve_count: Number(countsRow?.ci_reobserve_count ?? 0),
     head_drift_count: Number(countsRow?.head_drift_count ?? 0),
     code_rework_count: Number(countsRow?.ci_rework_count ?? 0) + Number(task.pr_rework_count ?? 0),

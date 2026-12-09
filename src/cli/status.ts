@@ -12,6 +12,10 @@ import {
   type AutonomyEvaluationReport,
   evaluateAutonomyProductionReadiness,
 } from '../control/managed/autonomy-evaluation.js'
+import {
+  type OwnerAttentionProjection,
+  queryOwnerAttentionProjection,
+} from '../control/managed/owner-decision-card.js'
 import { listRuntimeUpgrades } from '../control/managed/runtime-upgrade-store.js'
 import { listSystemicIncidents } from '../control/managed/systemic-healing-store.js'
 import { asRole } from '../fact/db.js'
@@ -130,7 +134,20 @@ function printRepoQueueStatus(
 function printSystemicAndUpgrades(
   incidents: readonly Awaited<ReturnType<typeof listSystemicIncidents>>[number][],
   upgrades: readonly Awaited<ReturnType<typeof listRuntimeUpgrades>>[number][],
+  ownerAttention?: OwnerAttentionProjection | null,
 ): void {
+  if (
+    ownerAttention !== undefined &&
+    ownerAttention !== null &&
+    ownerAttention.needs_owner.length > 0
+  ) {
+    console.log('needs_owner:')
+    for (const card of ownerAttention.needs_owner) {
+      console.log(
+        `  [${card.action_category}] req=${card.primary_request_id.slice(0, 8)} affected=${card.affected_tasks.length} suppressed=${card.suppressed_duplicate_count} ${card.fact}`,
+      )
+    }
+  }
   if (incidents.length > 0) {
     console.log('systemic_incidents:')
     for (const inc of incidents) {
@@ -185,14 +202,19 @@ export async function statusMain(
   const asJson = flags.json === true
   const loadSystemicSnapshot =
     deps.queryQueue === undefined
-      ? async () => {
-          const [systemicIncidents, runtimeUpgrades] = await Promise.all([
+      ? async (repoId?: string) => {
+          const [systemicIncidents, runtimeUpgrades, ownerAttention] = await Promise.all([
             listSystemicIncidents({ activeOnly: true, limit: 10 }).catch(() => []),
             listRuntimeUpgrades({ limit: 5 }).catch(() => []),
+            queryOwnerAttentionProjection(repoId === undefined ? {} : { repoId }).catch(() => null),
           ])
-          return { systemicIncidents, runtimeUpgrades }
+          return { systemicIncidents, runtimeUpgrades, ownerAttention }
         }
-      : async () => ({ systemicIncidents: [] as const, runtimeUpgrades: [] as const })
+      : async (_repoId?: string) => ({
+          systemicIncidents: [] as const,
+          runtimeUpgrades: [] as const,
+          ownerAttention: null as OwnerAttentionProjection | null,
+        })
 
   if (flags.repo === undefined) {
     const originUrl = detectOriginUrl()
@@ -201,13 +223,16 @@ export async function statusMain(
       if (matched !== null) {
         const [autonomy, sysSnap] = await Promise.all([
           evaluateAutonomy(matched.repo.id),
-          loadSystemicSnapshot(),
+          loadSystemicSnapshot(matched.repo.id),
         ])
         if (asJson) {
           console.log(
             JSON.stringify(
               {
                 repos: [autonomy === null ? matched : { ...matched, autonomy }],
+                ...(sysSnap.ownerAttention !== null && sysSnap.ownerAttention.needs_owner.length > 0
+                  ? { owner_attention: sysSnap.ownerAttention }
+                  : {}),
                 ...(sysSnap.systemicIncidents.length > 0
                   ? { systemic_incidents: sysSnap.systemicIncidents }
                   : {}),
@@ -221,7 +246,11 @@ export async function statusMain(
           )
         } else {
           printRepoQueueStatus(matched, autonomy)
-          printSystemicAndUpgrades(sysSnap.systemicIncidents, sysSnap.runtimeUpgrades)
+          printSystemicAndUpgrades(
+            sysSnap.systemicIncidents,
+            sysSnap.runtimeUpgrades,
+            sysSnap.ownerAttention,
+          )
         }
         return
       }
@@ -263,13 +292,16 @@ export async function statusMain(
       }
       const [autonomy, sysSnap] = await Promise.all([
         evaluateAutonomy(queue.repo.id),
-        loadSystemicSnapshot(),
+        loadSystemicSnapshot(queue.repo.id),
       ])
       if (asJson) {
         console.log(
           JSON.stringify(
             {
               repos: [autonomy === null ? queue : { ...queue, autonomy }],
+              ...(sysSnap.ownerAttention !== null && sysSnap.ownerAttention.needs_owner.length > 0
+                ? { owner_attention: sysSnap.ownerAttention }
+                : {}),
               ...(sysSnap.systemicIncidents.length > 0
                 ? { systemic_incidents: sysSnap.systemicIncidents }
                 : {}),
@@ -283,7 +315,11 @@ export async function statusMain(
         )
       } else {
         printRepoQueueStatus(queue, autonomy)
-        printSystemicAndUpgrades(sysSnap.systemicIncidents, sysSnap.runtimeUpgrades)
+        printSystemicAndUpgrades(
+          sysSnap.systemicIncidents,
+          sysSnap.runtimeUpgrades,
+          sysSnap.ownerAttention,
+        )
       }
       return
     }
@@ -342,13 +378,16 @@ export async function statusMain(
   }
   const [autonomy, sysSnap] = await Promise.all([
     evaluateAutonomy(queue.repo.id),
-    loadSystemicSnapshot(),
+    loadSystemicSnapshot(queue.repo.id),
   ])
   if (asJson) {
     console.log(
       JSON.stringify(
         {
           ...(autonomy === null ? queue : { ...queue, autonomy }),
+          ...(sysSnap.ownerAttention !== null && sysSnap.ownerAttention.needs_owner.length > 0
+            ? { owner_attention: sysSnap.ownerAttention }
+            : {}),
           ...(sysSnap.systemicIncidents.length > 0
             ? { systemic_incidents: sysSnap.systemicIncidents }
             : {}),
@@ -362,6 +401,10 @@ export async function statusMain(
     )
   } else {
     printRepoQueueStatus(queue, autonomy)
-    printSystemicAndUpgrades(sysSnap.systemicIncidents, sysSnap.runtimeUpgrades)
+    printSystemicAndUpgrades(
+      sysSnap.systemicIncidents,
+      sysSnap.runtimeUpgrades,
+      sysSnap.ownerAttention,
+    )
   }
 }

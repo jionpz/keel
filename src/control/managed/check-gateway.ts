@@ -33,6 +33,7 @@ export interface ManagedCheckGatewayDeps {
   readonly now?: () => string
   readonly pollIntervalMs?: number
   readonly untriggeredTimeoutMs?: number
+  readonly behindUntriggeredTimeoutMs?: number
 }
 
 export interface RequiredCheckEvaluation {
@@ -42,6 +43,7 @@ export interface RequiredCheckEvaluation {
 }
 
 const DEFAULT_UNTRIGGERED_CHECK_TIMEOUT_MS = 5 * 60_000
+const DEFAULT_BEHIND_UNTRIGGERED_CHECK_TIMEOUT_MS = 15_000
 
 function clock(deps: ManagedCheckGatewayDeps): string {
   return deps.now?.() ?? new Date().toISOString()
@@ -58,6 +60,13 @@ function untriggeredTimeout(deps: ManagedCheckGatewayDeps): number {
   const value = deps.untriggeredTimeoutMs ?? DEFAULT_UNTRIGGERED_CHECK_TIMEOUT_MS
   if (!Number.isSafeInteger(value) || value <= 0)
     throw makeError('SCHEMA_VIOLATION', 'untriggeredTimeoutMs 必须是正整数')
+  return value
+}
+
+function behindUntriggeredTimeout(deps: ManagedCheckGatewayDeps): number {
+  const value = deps.behindUntriggeredTimeoutMs ?? DEFAULT_BEHIND_UNTRIGGERED_CHECK_TIMEOUT_MS
+  if (!Number.isSafeInteger(value) || value <= 0)
+    throw makeError('SCHEMA_VIOLATION', 'behindUntriggeredTimeoutMs 必须是正整数')
   return value
 }
 
@@ -353,6 +362,10 @@ function checkHandoff(
         : { base_sha: snapshot.baseSha }),
       ...(integrationTreeSha === null ? {} : { integration_tree_sha: integrationTreeSha }),
       required_checks: [...claim.target.required_checks],
+      required_checks_contract_status:
+        claim.target.required_checks.length === 0 ? 'explicitly_empty_contract' : 'configured',
+      required_checks_risk_level:
+        claim.target.required_checks.length === 0 ? 'unverified_remote_ci' : 'enforced',
       observed_at: snapshot.observedAt,
       evidence_digest: evidenceDigest,
       checks: drafts.map((draft) => ({
@@ -445,6 +458,10 @@ async function failClaim(
       head_sha: claim.target.head_sha,
       ...(options.observedHeadSha ? { observed_head_sha: options.observedHeadSha } : {}),
       required_checks: [...claim.target.required_checks],
+      required_checks_contract_status:
+        claim.target.required_checks.length === 0 ? 'explicitly_empty_contract' : 'configured',
+      required_checks_risk_level:
+        claim.target.required_checks.length === 0 ? 'unverified_remote_ci' : 'enforced',
       observed_at: observations[0]?.observedAt ?? null,
       checks: observations.map((observation) => ({
         name: observation.checkName,
@@ -559,7 +576,10 @@ export async function runCheckGatewayOnce(
       claim.target.reobserve_deadline_at === null
         ? Date.parse(claim.target.created_at)
         : Date.parse(claim.target.reobserve_deadline_at) - totalWindowMs
-    const untriggeredLimit = untriggeredTimeout(deps)
+    const isBehindBase = snapshot.value.prMergeableState?.toLowerCase() === 'behind'
+    const untriggeredLimit = isBehindBase
+      ? Math.min(untriggeredTimeout(deps), behindUntriggeredTimeout(deps))
+      : untriggeredTimeout(deps)
     if (
       evaluation.allMissing === true &&
       snapshot.value.prMergeableState?.toLowerCase() !== 'unknown' &&
@@ -567,8 +587,11 @@ export async function runCheckGatewayOnce(
       untriggeredLimit < totalWindowMs &&
       Date.parse(checkedAt) - windowStartMs >= untriggeredLimit
     ) {
-      const minutes = Math.round(untriggeredLimit / 60_000) || 1
-      const detail = `CHECK_NOT_TRIGGERED: PR #${claim.target.pr_number}（${claim.target.pr_url}，head=${claim.target.head_sha.slice(0, 7)}，mergeable_state=${snapshot.value.prMergeableState ?? 'unknown'}）在 ${minutes} 分钟内未产生任何 required check 运行记录（${claim.target.required_checks.join(',')}）`
+      const waitWindowLabel =
+        untriggeredLimit < 60_000
+          ? `${Math.max(1, Math.round(untriggeredLimit / 1000))} 秒`
+          : `${Math.round(untriggeredLimit / 60_000) || 1} 分钟`
+      const detail = `CHECK_NOT_TRIGGERED: PR #${claim.target.pr_number}（${claim.target.pr_url}，head=${claim.target.head_sha.slice(0, 7)}，mergeable_state=${snapshot.value.prMergeableState ?? 'unknown'}）在 ${waitWindowLabel}内未产生任何 required check 运行记录（${claim.target.required_checks.join(',')}）`
       const handoff = checkHandoff(claim, snapshot.value, drafts, 'FAILED', digest, detail)
       const failed = await finalizeCheckFailed(
         claim,

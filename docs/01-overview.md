@@ -1,6 +1,6 @@
 # 01 · 总览
 
-> 当前唯一产品路径为 jstack `managed`，定义源与运行职责见 [ADR-0011](./adr/0011-jstack-tianwen-runtime.md)、[ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md) 与 [ADR-0021](./adr/0021-host-harness-execution-and-codex.md)。
+> 当前唯一产品路径为 jstack `managed`，定义源与运行职责见 [ADR-0011](./adr/0011-jstack-tianwen-runtime.md)、[ADR-0020](./adr/0020-remove-legacy-v01-and-linux-sandbox.md)、[ADR-0021](./adr/0021-host-harness-execution-and-codex.md) 与 [ADR-0024](./adr/0024-ai-native-autonomous-cycle.md)。
 > 早期 `legacy-v01` 历史契约已固化至 Git 标签 `archive/legacy-v01-final`，不再作为当前功能设计源。
 
 ---
@@ -19,7 +19,7 @@ GitHub Issue → route/依赖图 → ticket(execute → verify → review → la
 - `pr_ready`：受控 push/PR 且准确 head SHA 的 required checks 全部通过；
 - `merged`：在 `pr_ready` 基础上 PR 完成合并并对账确认已合并后，对应节点才归档。
 
-工作流全部节点 `ARCHIVED` 才进入 `DONE`。天问先处理持久决策请求，确定性接纳器依据有效项目规则与委托策略决定自动接纳还是升级人工。详细状态与失败路径见 [managed 状态机](./managed-state-machine.md)。
+工作流全部节点 `ARCHIVED` 才进入 `DONE`。协议 `2.0` 默认采用 `autonomous_cycle` 极简自治轮次（单逻辑任务零 planner 直通物化、单租约连续执行 + 并发独立 `verify || review` + 确定性零 LLM `land`），同时对外统一投影 8 个顶层生命周期（`READY / RUNNING / WAITING / NEEDS_OWNER / PAUSED / DONE / FAILED / CANCELLED`），并对已落库 `1.0` 包保持完整向后兼容。天问拥有只读工作区调查能力并先处理持久决策请求与跨任务热点错峰协调，确定性接纳器依据有效项目规则与委托策略决定自动接纳还是聚合成 `NEEDS_OWNER` 决策卡升级人工。详细状态与失败路径见 [managed 状态机](./managed-state-machine.md)。
 
 ---
 

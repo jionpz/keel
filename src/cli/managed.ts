@@ -7,6 +7,7 @@ import {
   reconcileUncertainActions,
 } from '../control/managed/action-gateway.js'
 import { listActions, retryAction } from '../control/managed/action-store.js'
+import { readIndependentBudgetLedgerInTx } from '../control/managed/adaptive-rescue-store.js'
 import {
   evaluateAutonomyProductionReadiness,
   formatAutonomyReportText,
@@ -44,6 +45,10 @@ import {
   listRuntimeUpgradeEvents,
   listRuntimeUpgrades,
 } from '../control/managed/runtime-upgrade-store.js'
+import {
+  projectManagedTicketLifecycle,
+  projectManagedWorkflowLifecycle,
+} from '../control/managed/state-machine.js'
 import { listSystemicIncidents } from '../control/managed/systemic-healing-store.js'
 import { tickTianwenSupervisor } from '../control/managed/tianwen-supervisor.js'
 import {
@@ -314,8 +319,32 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         const id = uuid(rest[0] ?? '', 'task ID')
         const task = await getManagedTicket(id)
         if (!task.ok) throw new Error(task.error.detail)
-        const liveness = await loadTicketLivenessProjection(id)
-        printJson({ ...task.value, liveness })
+        const nowIso = new Date().toISOString()
+        const [liveness, budget] = await Promise.all([
+          loadTicketLivenessProjection(id),
+          asRole('keel_control', async (c) => {
+            const policies = await listDelegationPolicies(task.value.repo_id)
+            const { ledger } = await readIndependentBudgetLedgerInTx(
+              c,
+              task.value,
+              policies,
+              0,
+              nowIso,
+            )
+            return ledger
+          }).catch(() => null),
+        ])
+        const lifecycle = projectManagedTicketLifecycle({
+          status: task.value.status,
+          completionTarget: task.value.completion_target,
+          lastError: task.value.last_error,
+        })
+        printJson({
+          ...task.value,
+          lifecycle,
+          ...(budget === null ? {} : { budget_ledger: budget }),
+          liveness,
+        })
         return
       }
       case 'ticket-answer': {
@@ -571,7 +600,11 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
         if (rest.length !== 1) throw new Error('用法：managed workflow-status <workflow UUID>')
         const result = await getManagedWorkflowProjection(uuid(rest[0] ?? '', 'workflow ID'))
         if (!result.ok) throw new Error(result.error.detail)
-        printJson(result.value)
+        const lifecycle = projectManagedWorkflowLifecycle(
+          result.value.workflow.status,
+          result.value.workflow.last_error,
+        )
+        printJson({ ...result.value, lifecycle })
         return
       }
       case 'workflow-list':
