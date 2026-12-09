@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  GitCliPushGateway,
   applyVerifiedHeadDriftToWorktree,
+  GitCliPushGateway,
   syncTicketBranchWithBase,
 } from './git-push.js'
 
