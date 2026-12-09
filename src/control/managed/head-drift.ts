@@ -1607,6 +1607,7 @@ export async function reconcileLocalStageHeadDrift(
     expectedInputSha: expectedHeadSha,
     localHeadSha: actualHeadSha,
     baseBranch: repoBinding.default_branch,
+    remoteUrl: repoBinding.remote_url,
   })
   if (!inspected.ok) return inspected
   if (inspected.value.status === 'up_to_date') {
