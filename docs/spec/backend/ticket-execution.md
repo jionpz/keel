@@ -345,28 +345,19 @@ permit 和旧决定都因代次或权限校验失败而无法继续，同时按 
 ## 8. CLI
 
 ```bash
-pnpm keel managed ticket-create --repo <repo-uuid> --package <json> --worktree <path>
-pnpm keel managed ticket-status <task-uuid>
-pnpm keel managed ticket-stages <task-uuid>
-pnpm keel managed ticket-tick --harness pi
+pnpm keel work inspect ticket:<task-uuid>
 pnpm keel managed ticket-worker --once --harness pi
 pnpm keel managed ticket-answer <request-uuid> --revision 1 --option option-2
 pnpm keel managed ticket-override <request-uuid> --revision 1 --option option-2 --reason '...'
 pnpm keel managed ticket-pause <task-uuid> --reason '...'
 pnpm keel managed ticket-cancel <task-uuid> --reason '...'
 pnpm keel managed ticket-resume <task-uuid> [--adopt-commit | --reset-worktree] [--expand-scope <path[,path...]>]
-pnpm keel managed ticket-tianwen <request-uuid> --revision 1 --harness pi --model <id>
 pnpm keel managed policy-list --project <repo-uuid>
 pnpm keel managed policy-publish <policy.json> --owner <owner> --confirm
 pnpm keel managed policy-revoke <policy-uuid> --owner <owner> --reason '...' --confirm
-pnpm keel managed workflow-create --repo <repo-uuid> --package <route.json> \
-  --worktree-root <dir> --scope src,docs --request '...'
-pnpm keel managed workflow-plan --workflow <workflow-uuid> --plan <plan.json>
-pnpm keel managed workflow-status <workflow-uuid>
+pnpm keel work inspect workflow:<workflow-uuid>
 pnpm keel managed workflow-list
 pnpm keel managed workflow-retry --workflow <workflow-uuid> [--node <node-key>]
-pnpm keel managed workflow-tick --harness pi --model <id>
-pnpm keel managed workflow-worker --harness pi --model <id>
 ```
 
 ## 9. 当前边界

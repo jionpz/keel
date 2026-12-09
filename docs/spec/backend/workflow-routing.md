@@ -184,16 +184,11 @@ workflow 为 `PAUSED`，修复后用 `workflow-retry` 重新尝试完成门。`a
 CLI：
 
 ```bash
-pnpm keel managed workflow-create --repo <uuid> --package <route.json> \
-  --worktree-root <dir> --scope src,docs --request '...'
-pnpm keel managed workflow-plan --workflow <uuid> --plan <plan.json>
-pnpm keel managed workflow-status <uuid>
+pnpm keel work inspect workflow:<uuid>
 pnpm keel managed workflow-list
 pnpm keel managed workflow-retry --workflow <uuid> [--node <node-key>]
 pnpm keel managed workflow-cancel --workflow <workflow-uuid> --graph-version 2 \
   --reason '停止已到静止边界的工作流'
-pnpm keel managed workflow-tick --harness pi --model <id>
-pnpm keel managed workflow-worker --harness pi --model <id>
 ```
 
 `workflow-retry` 只把失败节点恢复为 `READY`，保留原 attempt 预算与当前阶段；

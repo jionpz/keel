@@ -11,7 +11,7 @@ import { makeError } from '../../contracts/errors.js'
 import type { ManagedTicketDecisionRunner } from '../../contracts/managed.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { CLAUDE_TOOL_INVENTORY_2_1_314 } from '../../execution/adapters/claude-code.js'
-import { asOwner, closePool } from '../../fact/db.js'
+import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { JstackRoutePackage, TianwenDecision } from '../../generated/managed.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import {
@@ -20,7 +20,7 @@ import {
   revokeDelegationPolicy,
 } from './decision-store.js'
 import { evaluateTicketLiveness } from './liveness-policy.js'
-import { loadTicketLivenessProjection } from './liveness-store.js'
+import { readTicketLivenessInTx } from './liveness-store.js'
 import {
   classifyTianwenFailure,
   computeFailoverBackoffMs,
@@ -685,9 +685,8 @@ describe('天问监督器自身高可用与故障转移 (#375)', () => {
       expect(tick1.value?.status).toBe('PAUSED')
       expect(tick1.value?.failover?.nextRetryAt).toBe(new Date(baseMs + 30_000).toISOString())
 
-      const projCooling = await loadTicketLivenessProjection(
-        tFailover.taskId,
-        new Date(clockMs).toISOString(),
+      const projCooling = await asRole('keel_control', (c) =>
+        readTicketLivenessInTx(c, tFailover.taskId, new Date(clockMs).toISOString()),
       )
       expect(projCooling?.liveness_state).toBe('valid_wait')
       expect(projCooling?.next_eligible_action).toBe('retry_supervisor_diagnosis')

@@ -45,7 +45,7 @@ import {
   LIFECYCLE_LIVENESS_MATRIX,
   type TicketLivenessFacts,
 } from './liveness-policy.js'
-import { loadTicketLivenessProjection } from './liveness-store.js'
+import { readTicketLivenessInTx } from './liveness-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { cancelManagedTicket, pauseManagedTicket } from './ticket-control.js'
@@ -1505,7 +1505,9 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
         ),
       )
 
-      const expiredProj = await loadTicketLivenessProjection(taskId, NOW)
+      const expiredProj = await asRole('keel_control', (c) =>
+        readTicketLivenessInTx(c, taskId, NOW),
+      )
       expect(expiredProj?.anomaly).toBe('expired_lease_stall')
       expect(expiredProj?.owner).toBe('tianwen_supervisor')
 
@@ -1540,7 +1542,7 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       const finalTask = await getManagedTicket(taskId)
       expect(finalTask.ok && finalTask.value.status).toBe('DONE')
 
-      const terminalProj = await loadTicketLivenessProjection(taskId, new Date().toISOString())
+      const terminalProj = await asRole('keel_control', (c) => readTicketLivenessInTx(c, taskId))
       expect(terminalProj?.liveness_state).toBe('terminal')
       expect(terminalProj?.owner).toBe('none')
     } finally {

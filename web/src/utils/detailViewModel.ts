@@ -230,8 +230,6 @@ export interface InspectorModel {
   readonly canCancel: boolean
   readonly controlMode?: string | null
   readonly logsPayload: unknown
-  readonly cliStatusCmd: string
-  readonly cliTimelineCmd?: string
 }
 
 export interface WorkspaceDetailModel {
@@ -383,8 +381,6 @@ export function buildTicketViewModel(
       canResume: t.status === 'PAUSED' || t.status === 'FAILED',
       canCancel: tone !== 'done' && t.status !== 'CANCELLED',
       logsPayload: { ticket: t, stages: detail.stages, events: detail.events },
-      cliStatusCmd: `pnpm keel managed ticket-status ${t.id}`,
-      cliTimelineCmd: `pnpm keel managed timeline ${t.id}`,
     },
     relations: [],
     prs: pr
@@ -459,7 +455,6 @@ export function buildWorkflowFallbackViewModel(
       canResume: false,
       canCancel: false,
       logsPayload: detail,
-      cliStatusCmd: `pnpm keel managed workflow-status ${wf.id}`,
     },
     relations: [],
     prs: [],

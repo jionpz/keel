@@ -27,7 +27,7 @@ const HELP = `用法:
 
 只读查询仓库当前执行中、等人工与接入队列/阻塞/过滤明细。
 省略 --repo 时，优先匹配当前目录 Git 仓库；若未命中，则自动展示唯一或全部已注册仓库。
-单条 managed 工作流 / ticket 状态请使用 \`keel managed workflow-status <id>\` 或 \`keel managed ticket-status <id>\`。`
+单条 managed 工作流 / ticket 状态请使用 \`keel work inspect workflow:<id>\` 或 \`keel work inspect ticket:<id>\`。`
 
 export interface StatusMainDeps {
   readonly queryQueue?: (repoIdOrUrl: string) => Promise<RepoQueueStatus | null>
@@ -197,7 +197,7 @@ export async function statusMain(
 
   if (positionals.length > 0) {
     console.error(
-      'status: legacy task 查询已移除；请使用 --repo <id|url> 查仓库队列，或使用 keel managed workflow-status / ticket-status',
+      'status: 使用 --repo <id|url> 查询仓库队列，使用 keel work inspect <ref> 查询单个工作项',
     )
     process.exitCode = 1
     return

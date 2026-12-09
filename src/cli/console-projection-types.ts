@@ -670,8 +670,6 @@ export interface InspectorModel {
   readonly canCancel: boolean
   readonly controlMode?: string | null
   readonly logsPayload: unknown
-  readonly cliStatusCmd: string
-  readonly cliTimelineCmd?: string
 }
 
 export interface WorkspaceDetailModel {

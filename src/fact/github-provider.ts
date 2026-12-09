@@ -396,6 +396,37 @@ interface CommitCheckSnapshot {
   readonly actionsPending: boolean
 }
 
+export type CheckEvidenceIssue = 'ambiguous' | 'stale' | 'unavailable'
+
+export interface CheckEvidence {
+  readonly source: RequiredCheckFact['source']
+  readonly id: string
+  readonly conclusion: string
+}
+
+type CheckEvidenceList = readonly [CheckEvidence, ...CheckEvidence[]]
+type CheckEvidenceIssues = Map<string, CheckEvidenceIssue>
+
+function recordCheckIssue(
+  issues: CheckEvidenceIssues | undefined,
+  name: string,
+  issue: CheckEvidenceIssue,
+): boolean {
+  if (issues === undefined) return false
+  if (!issues.has(name) || issue === 'ambiguous') issues.set(name, issue)
+  return true
+}
+
+function recordSuiteIssue(
+  issues: CheckEvidenceIssues | undefined,
+  checks: readonly RawCheckRun[],
+  issue: CheckEvidenceIssue,
+): boolean {
+  if (issues === undefined) return false
+  for (const { name } of checks) recordCheckIssue(issues, name, issue)
+  return true
+}
+
 interface PullRequestObservation {
   readonly number: number
   readonly url: string
@@ -414,7 +445,7 @@ function isOpenState(value: string | undefined): 'open' | 'closed' | null {
   return value === 'open' || value === 'closed' ? value : null
 }
 
-function validHeadSha(value: string | undefined): value is string {
+export function validHeadSha(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{40}$/.test(value)
 }
 
@@ -1544,6 +1575,7 @@ export class GitHubProvider
     path: string,
     field: 'check_runs' | 'statuses' | 'workflow_runs' | 'jobs',
     expectedSha?: string,
+    staleKind: 'CONFLICT' | 'STALE_EVIDENCE' = 'CONFLICT',
   ): Promise<Result<readonly unknown[]>> {
     const entries: unknown[] = []
     let total: number | undefined
@@ -1571,7 +1603,7 @@ export class GitHubProvider
       if (expectedSha !== undefined) {
         if (typeof raw?.sha !== 'string' || !validHeadSha(raw.sha))
           return err(makeError('PROTOCOL_ERROR', `${field} 响应缺少有效 SHA`))
-        if (raw.sha !== expectedSha) return err(makeError('CONFLICT', `${field} 响应属于其他 SHA`))
+        if (raw.sha !== expectedSha) return err(makeError(staleKind, `${field} 响应属于其他 SHA`))
       }
       total ??= count
       entries.push(...batch)
@@ -1595,6 +1627,7 @@ export class GitHubProvider
     checks: readonly RawCheckRun[],
     candidates: readonly RawActionsRun[],
     prNumber: number | undefined,
+    issues?: CheckEvidenceIssues,
   ): Promise<Result<ReadonlyMap<number, RawActionsRun>>> {
     const suites = new Map<number, RawCheckRun[]>()
     for (const check of checks) {
@@ -1611,24 +1644,34 @@ export class GitHubProvider
     const runsBase = `/repos/${slug}/actions/runs`
     for (const [suite, suiteChecks] of suites) {
       const linked = candidates.filter((workflow) => workflow?.check_suite_id === suite)
-      if (linked.length !== 1)
+      if (linked.length !== 1) {
+        if (recordSuiteIssue(issues, suiteChecks, 'ambiguous')) continue
         return err(makeError('CONFLICT', 'Actions check suite 未能绑定唯一工作流'))
+      }
       const workflow = linked[0]
       if (
         !workflow ||
         !positiveId(workflow.id) ||
         !positiveId(workflow.run_attempt) ||
         !validHeadSha(workflow.head_sha)
-      )
+      ) {
+        if (recordSuiteIssue(issues, suiteChecks, 'unavailable')) continue
         return err(makeError('PROTOCOL_ERROR', 'Actions 响应缺少有效工作流轮次'))
-      if (workflow.head_sha !== sha) return err(makeError('CONFLICT', 'Actions 工作流属于其他 SHA'))
+      }
+      if (workflow.head_sha !== sha) {
+        if (recordSuiteIssue(issues, suiteChecks, 'stale')) continue
+        return err(makeError('CONFLICT', 'Actions 工作流属于其他 SHA'))
+      }
       if (suiteChecks.every((check) => check.status !== 'completed')) continue
       const jobs = await this.ciPages(
         target,
         `${runsBase}/${workflow.id}/jobs?filter=latest`,
         'jobs',
       )
-      if (!jobs.ok) return jobs
+      if (!jobs.ok) {
+        if (recordSuiteIssue(issues, suiteChecks, 'unavailable')) continue
+        return jobs
+      }
       const latest = jobs.value as RawActionsJob[]
       for (const check of suiteChecks) {
         const matches = latest.filter(
@@ -1640,8 +1683,10 @@ export class GitHubProvider
         if (
           job !== undefined &&
           (!validHeadSha(job.head_sha) || !positiveId(job.run_id) || !positiveId(job.run_attempt))
-        )
+        ) {
+          if (recordCheckIssue(issues, check.name, 'unavailable')) continue
           return err(makeError('PROTOCOL_ERROR', 'Actions job 缺少有效 SHA 或轮次'))
+        }
         if (
           matches.length !== 1 ||
           job?.name !== check.name ||
@@ -1650,11 +1695,17 @@ export class GitHubProvider
           job.head_sha !== sha ||
           job.status !== check.status ||
           job.conclusion !== check.conclusion
-        )
+        ) {
+          if (recordCheckIssue(issues, check.name, matches.length > 1 ? 'ambiguous' : 'stale'))
+            continue
           return err(makeError('CONFLICT', 'Actions 检查与当前轮次的 job 不一致'))
+        }
       }
       const reread = await this.request(target, `${runsBase}/${workflow.id}`)
-      if (!reread.ok) return reread
+      if (!reread.ok) {
+        if (recordSuiteIssue(issues, suiteChecks, 'unavailable')) continue
+        return reread
+      }
       const verified = reread.value.json as RawActionsRun | null
       if (
         reread.value.status !== 200 ||
@@ -1664,10 +1715,12 @@ export class GitHubProvider
         verified.run_attempt !== workflow.run_attempt ||
         verified.status !== workflow.status ||
         verified.conclusion !== workflow.conclusion ||
-        verified.status !== 'completed' ||
+        (issues === undefined && verified.status !== 'completed') ||
         !workflowBelongsToPullRequest(verified, prNumber, sha)
-      )
+      ) {
+        if (recordSuiteIssue(issues, suiteChecks, 'stale')) continue
         return err(makeError('CONFLICT', 'Actions 轮次尚未完成或在观测期间发生变化'))
+      }
       if (actionsRunMatches(verified, sha)) current.set(suite, verified)
     }
     return ok(current)
@@ -1679,11 +1732,13 @@ export class GitHubProvider
     sha: string,
     prNumber?: number,
     required?: ReadonlySet<string>,
+    issues?: CheckEvidenceIssues,
   ): Promise<Result<CommitCheckSnapshot>> {
     const commit = `/repos/${slug}/commits/${sha}`
+    const staleKind = issues === undefined ? 'CONFLICT' : 'STALE_EVIDENCE'
     const [checks, statuses] = await Promise.all([
       this.ciPages(target, `${commit}/check-runs?filter=all`, 'check_runs'),
-      this.ciPages(target, `${commit}/status`, 'statuses', sha),
+      this.ciPages(target, `${commit}/status`, 'statuses', sha, staleKind),
     ])
     if (!checks.ok && !isTransientCiObservation(checks.error)) return checks
     if (!statuses.ok && !isTransientCiObservation(statuses.error)) return statuses
@@ -1691,25 +1746,39 @@ export class GitHubProvider
     if (!statuses.ok) return statuses
 
     const candidates = checks.value as RawCheckRun[]
+    let actionsUnavailable = false
     let workflows: readonly RawActionsRun[] = []
     let scopedWorkflows: readonly RawActionsRun[] = []
     if (
       (prNumber !== undefined && required === undefined) ||
-      candidates.some((check) => check?.app?.slug === 'github-actions')
+      candidates.some(
+        (check) =>
+          check?.app?.slug === 'github-actions' &&
+          (issues === undefined || required?.has(check.name)),
+      )
     ) {
       const observed = await this.ciPages(
         target,
         `/repos/${slug}/actions/runs?head_sha=${sha}`,
         'workflow_runs',
       )
-      if (!observed.ok) return observed
-      workflows = (observed.value as RawActionsRun[]).filter((workflow) => workflow != null)
-      scopedWorkflows = workflows.filter((workflow) =>
-        workflowBelongsToPullRequest(workflow, prNumber, sha),
-      )
+      if (observed.ok) {
+        workflows = (observed.value as RawActionsRun[]).filter((workflow) => workflow != null)
+        scopedWorkflows = workflows.filter((workflow) =>
+          workflowBelongsToPullRequest(workflow, prNumber, sha),
+        )
+      } else {
+        if (issues === undefined) return observed
+        actionsUnavailable = true
+      }
     }
     const scopedSuites = new Set(scopedWorkflows.map(({ check_suite_id }) => check_suite_id))
-    const knownSuites = new Map(workflows.map((workflow) => [workflow.check_suite_id, workflow]))
+    const knownSuites = new Map<number, RawActionsRun>()
+    const duplicateSuites = new Set<number>()
+    for (const workflow of workflows) {
+      if (knownSuites.has(workflow.check_suite_id)) duplicateSuites.add(workflow.check_suite_id)
+      knownSuites.set(workflow.check_suite_id, workflow)
+    }
 
     const latestChecks = new Map<string, RawCheckRun>()
     const checksByName = new Map<string, RawCheckRun[]>()
@@ -1726,25 +1795,40 @@ export class GitHubProvider
           (check.conclusion === null || !CHECK_CONCLUSIONS.includes(check.conclusion)))
       )
         return err(makeError('PROTOCOL_ERROR', 'check-run 缺少有效身份、SHA 或结论'))
-      if (check.head_sha !== sha) return err(makeError('CONFLICT', 'check-run 属于其他 SHA'))
+      if (check.head_sha !== sha) return err(makeError(staleKind, 'check-run 属于其他 SHA'))
       if (checkIds.has(check.id)) return err(makeError('CONFLICT', 'check-run 分页返回重复标识'))
       checkIds.add(check.id)
       if (required !== undefined && !required.has(check.name)) continue
       const suiteId = check.check_suite?.id
       const isActions = check.app?.slug === 'github-actions'
       if (isActions) {
-        if (!positiveId(suiteId))
+        if (actionsUnavailable && recordCheckIssue(issues, check.name, 'unavailable')) continue
+        if (!positiveId(suiteId)) {
+          if (recordCheckIssue(issues, check.name, 'unavailable')) continue
           return err(makeError('PROTOCOL_ERROR', 'Actions 检查缺少有效 check suite'))
+        }
+        if (duplicateSuites.has(suiteId) && recordCheckIssue(issues, check.name, 'ambiguous'))
+          continue
         const workflow = knownSuites.get(suiteId)
-        if (workflow === undefined)
+        if (workflow === undefined) {
+          if (recordCheckIssue(issues, check.name, 'ambiguous')) continue
           return err(makeError('CONFLICT', 'Actions 检查没有匹配的工作流'))
+        }
+        if (
+          validHeadSha(workflow.head_sha) &&
+          workflow.head_sha !== sha &&
+          recordCheckIssue(issues, check.name, 'stale')
+        )
+          continue
         if (!scopedSuites.has(suiteId)) {
           if (
             workflow.event === undefined ||
             (isPullRequestWorkflow(workflow) &&
               (!Array.isArray(workflow.pull_requests) || workflow.pull_requests.length === 0))
-          )
+          ) {
+            if (recordCheckIssue(issues, check.name, 'ambiguous')) continue
             return err(makeError('CONFLICT', 'Actions 工作流缺少可验证的 PR 关联'))
+          }
           continue
         }
       }
@@ -1756,8 +1840,10 @@ export class GitHubProvider
           !positiveId(check.app?.id) ||
           previous.check_suite?.id !== check.check_suite?.id ||
           previous.app?.id !== check.app?.id)
-      )
+      ) {
+        if (recordCheckIssue(issues, check.name, 'ambiguous')) continue
         return err(makeError('CONFLICT', '同名 check-run 来自不同或未知来源'))
+      }
       if (previous === undefined || previous.id < check.id) latestChecks.set(key, check)
     }
     for (const check of latestChecks.values()) {
@@ -1767,8 +1853,10 @@ export class GitHubProvider
         (required !== undefined ||
           check.app?.slug !== 'github-actions' ||
           sameName.some((previous) => previous.app?.slug !== 'github-actions'))
-      )
+      ) {
+        if (recordCheckIssue(issues, check.name, 'ambiguous')) continue
         return err(makeError('CONFLICT', '同名 check-run 来自不同或未知来源'))
+      }
       sameName.push(check)
       checksByName.set(check.name, sameName)
     }
@@ -1784,17 +1872,27 @@ export class GitHubProvider
         !['success', 'error', 'failure', 'pending'].includes(status.state)
       )
         return err(makeError('PROTOCOL_ERROR', 'commit status 缺少有效身份或状态'))
-      if (statusIds.has(status.id) || currentStatuses.has(status.context))
+      if (statusIds.has(status.id))
         return err(makeError('CONFLICT', 'combined status 分页返回重复标识或上下文'))
       statusIds.add(status.id)
+      if (currentStatuses.has(status.context)) {
+        if (recordCheckIssue(issues, status.context, 'ambiguous')) continue
+        return err(makeError('CONFLICT', 'combined status 分页返回重复标识或上下文'))
+      }
       currentStatuses.set(status.context, status)
       if (required !== undefined && !required.has(status.context)) continue
       if (
         checksByName
           .get(status.context)
-          ?.some((check) => verdict(checkConclusion(check)) !== verdict(status.state))
-      )
+          ?.some(
+            (check) =>
+              (issues === undefined || check.conclusion !== 'stale') &&
+              verdict(checkConclusion(check)) !== verdict(status.state),
+          )
+      ) {
+        if (recordCheckIssue(issues, status.context, 'ambiguous')) continue
         return err(makeError('CONFLICT', '同名 check-run 和 commit status 的结论不一致'))
+      }
     }
     const currentChecks = [...latestChecks.values()]
     const observedSuites = new Set(currentChecks.map((check) => check.check_suite?.id))
@@ -1806,15 +1904,18 @@ export class GitHubProvider
       (prNumber !== undefined &&
         scopedWorkflows.length === 0 &&
         candidates.some((check) => check?.app?.slug === 'github-actions'))
-    if (currentChecks.some(({ conclusion }) => conclusion === 'stale'))
-      return err(makeError('CONFLICT', 'check-run 已过期'))
+    for (const check of currentChecks) {
+      if (check.conclusion === 'stale' && !recordCheckIssue(issues, check.name, 'stale'))
+        return err(makeError('CONFLICT', 'check-run 已过期'))
+    }
     const verifiedWorkflows = await this.actionsForChecks(
       target,
       slug,
       sha,
-      currentChecks,
+      currentChecks.filter(({ name }) => !issues?.has(name)),
       scopedWorkflows,
       prNumber,
+      issues,
     )
     if (!verifiedWorkflows.ok) return verifiedWorkflows
     return ok({
@@ -1825,6 +1926,56 @@ export class GitHubProvider
       workflows: verifiedWorkflows.value,
       actionsPending,
     })
+  }
+
+  /** 调用方前后复核 PR 绑定。本方法仅读取准确 SHA 的检查证据。 */
+  async getRequiredCheckEvidence(
+    input: Pick<RequiredCheckObservationInput, 'remoteUrl' | 'prNumber' | 'requiredChecks'> & {
+      readonly headSha: string
+    },
+  ): Promise<
+    Result<{
+      readonly evidence: ReadonlyMap<string, CheckEvidenceList>
+      readonly issues: ReadonlyMap<string, CheckEvidenceIssue>
+    }>
+  > {
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    if (!Number.isSafeInteger(input.prNumber) || input.prNumber <= 0)
+      return err(makeError('SCHEMA_VIOLATION', `PR 编号无效：${input.prNumber}`))
+    if (!validHeadSha(input.headSha))
+      return err(makeError('PROTOCOL_ERROR', 'PR 缺少完整 head SHA'))
+    const issues: CheckEvidenceIssues = new Map()
+    const { owner, repo } = parsed.value
+    const snapshot = await this.commitCheckSnapshot(
+      parsed.value,
+      `${owner}/${repo}`,
+      input.headSha,
+      input.prNumber,
+      new Set(input.requiredChecks),
+      issues,
+    )
+    if (!snapshot.ok) return snapshot
+
+    const evidence = new Map<string, [CheckEvidence, ...CheckEvidence[]]>()
+    for (const check of snapshot.value.checks) {
+      if (issues.has(check.name)) continue
+      evidence.set(check.name, [
+        { source: 'check_run', id: String(check.id), conclusion: checkConclusion(check) },
+      ])
+    }
+    for (const status of snapshot.value.statuses) {
+      if (issues.has(status.context)) continue
+      const fact: CheckEvidence = {
+        source: 'commit_status',
+        id: String(status.id),
+        conclusion: status.state,
+      }
+      const facts = evidence.get(status.context)
+      if (facts === undefined) evidence.set(status.context, [fact])
+      else facts.push(fact)
+    }
+    return ok({ evidence, issues })
   }
 
   private async checkRunAnnotations(

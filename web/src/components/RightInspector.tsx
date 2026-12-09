@@ -370,6 +370,7 @@ export function RightInspector({
   onFocusTimelineEvent,
 }: RightInspectorProps) {
   const { inspector } = model
+  const inspectCommand = `keel work inspect ${model.kind}:${itemId}`
   const [tab, setTab] = useState<'summary' | 'dialogue' | 'diff'>('summary')
   const [selectedOption, setSelectedOption] = useState<string>(() =>
     resolveDefaultGateOption(inspector.gate),
@@ -1319,7 +1320,7 @@ export function RightInspector({
                           <CopyOutlined />
                         )
                       }
-                      onClick={() => void copy('cli-status', inspector.cliStatusCmd)}
+                      onClick={() => void copy('cli-status', inspectCommand)}
                     >
                       {copiedKey === 'cli-status'
                         ? '已复制状态命令'
@@ -1327,25 +1328,6 @@ export function RightInspector({
                           ? '复制失败'
                           : '复制状态命令'}
                     </Button>
-                    {inspector.cliTimelineCmd && (
-                      <Button
-                        size="small"
-                        icon={
-                          copiedKey === 'cli-timeline' ? (
-                            <CheckOutlined className="keel-check-pop" />
-                          ) : (
-                            <CopyOutlined />
-                          )
-                        }
-                        onClick={() => void copy('cli-timeline', inspector.cliTimelineCmd ?? '')}
-                      >
-                        {copiedKey === 'cli-timeline'
-                          ? '已复制日志命令'
-                          : failedKey === 'cli-timeline'
-                            ? '复制失败'
-                            : '复制日志命令'}
-                      </Button>
-                    )}
                   </Space>
                   <div
                     className="mono"
@@ -1359,8 +1341,7 @@ export function RightInspector({
                       wordBreak: 'break-all',
                     }}
                   >
-                    <div>{inspector.cliStatusCmd}</div>
-                    {inspector.cliTimelineCmd && <div>{inspector.cliTimelineCmd}</div>}
+                    {inspectCommand}
                   </div>
                   <pre className="keel-tech-raw" style={{ maxHeight: 240 }}>
                     {JSON.stringify(inspector.logsPayload, null, 2)}

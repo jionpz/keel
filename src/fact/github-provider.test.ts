@@ -22,6 +22,7 @@ import {
   parseIssueUrl,
 } from './github-provider.js'
 import { isGitHubHost, parseRemoteUrl } from './github-remote.js'
+import { inspectPullRequest } from './inspect-pull-request.js'
 
 let server: Server
 let baseUrl: string
@@ -1421,6 +1422,239 @@ describe('observeRequiredChecks', () => {
     expect(result.value.prMergeable).toBe(false)
     expect(result.value.prMergeableState).toBe('dirty')
     expect(result.value.checks).toEqual([])
+  })
+})
+
+describe('inspectPullRequest', () => {
+  const input = { repoId: CI_INPUT.repoId, remoteUrl: REMOTE, number: 7, requiredChecks: ['test'] }
+  const requests: string[] = []
+
+  beforeEach(() => {
+    requests.length = 0
+    routes.set(routeKey('GET', CI_PR_PATH), () => ({ status: 200, json: pullRequest() }))
+    vi.stubEnv('KEEL_GITHUB_API_ROOTS', JSON.stringify({ 'github.com': baseUrl }))
+    vi.stubEnv('KEEL_GITHUB_TOKENS', JSON.stringify({ 'github.com': 'test-token' }))
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+      requests.push(String(url))
+      return http.fetch(url, init)
+    })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+  })
+
+  it('保留各来源的准确 ID 和原始结论，并明确标出未上报的必需检查', async () => {
+    ciRoutes({
+      checks: [
+        {
+          ...checkRun(12, 'test', 'failure'),
+          details_url: 'https://example.test/check/12',
+          output: { text: '诊断不属于精简快照' },
+        },
+        actionsCheck(13, 'failure'),
+        checkRun(14, 'queued', null),
+      ],
+      statuses: [{ id: 21, context: 'test', state: 'error' }],
+    })
+    expect(
+      await inspectPullRequest({ ...input, requiredChecks: ['test', 'lint', 'queued', 'test'] }),
+    ).toEqual({
+      ok: true,
+      value: {
+        number: 7,
+        disposition: 'OPEN',
+        headSha: CI_SHA,
+        checks: {
+          test: { status: 'ambiguous', check_run: '12', commit_status: '21' },
+          lint: { status: 'missing' },
+          queued: { status: 'pending', check_run: '14' },
+        },
+      },
+    })
+    expect(requests).toHaveLength(4)
+    expect(requests.some((url) => /\/actions\/|\/annotations/.test(url))).toBe(false)
+  })
+
+  it('空必需集只读 PR，已合并 PR 保留 head 与 disposition', async () => {
+    routes.set(routeKey('GET', CI_PR_PATH), () => ({
+      status: 200,
+      json: { ...pullRequest(), state: 'closed', merged: true },
+    }))
+    expect(await inspectPullRequest({ ...input, requiredChecks: [] })).toEqual({
+      ok: true,
+      value: {
+        number: 7,
+        disposition: 'MERGED',
+        headSha: CI_SHA,
+        checks: {},
+      },
+    })
+    expect(requests).toEqual([`${baseUrl}${CI_PR_PATH}`])
+  })
+
+  it.each([
+    { merged: false, disposition: 'CLOSED' },
+    { merged: true, disposition: 'MERGED' },
+  ])('检查读权限不足时仍可读取 $disposition PR', async ({ merged, disposition }) => {
+    routes.set(routeKey('GET', CI_PR_PATH), () => ({
+      status: 200,
+      json: { ...pullRequest(), state: 'closed', merged },
+    }))
+    ciRoutes()
+    routes.set(routeKey('GET', CHECKS_PATH), () => ({
+      status: 403,
+      json: { message: '检查不可读取' },
+    }))
+    expect(await inspectPullRequest(input)).toMatchObject({
+      ok: true,
+      value: {
+        disposition,
+        headSha: CI_SHA,
+        checksError: 'AUTH_FAILED',
+        checks: { test: { status: 'unavailable' } },
+      },
+    })
+  })
+
+  it('逐项保留歧义、过期、缺失和可验证结论', async () => {
+    ciRoutes({
+      checks: [
+        checkRun(12, 'test', 'success'),
+        checkRun(15, 'policy', 'stale'),
+        checkRun(16, 'lint', 'success'),
+        { ...checkRun(17, 'build', 'success'), app: { id: 3 }, check_suite: { id: 10 } },
+        { ...checkRun(18, 'build', 'success'), app: { id: 4 }, check_suite: { id: 10 } },
+      ],
+      statuses: [
+        { id: 22, context: 'test', state: 'failure' },
+        { id: 23, context: 'legacy', state: 'success' },
+        { id: 24, context: 'legacy', state: 'pending' },
+      ],
+    })
+    const result = await inspectPullRequest({
+      ...input,
+      requiredChecks: ['build', 'test', 'policy', 'publish', 'legacy', 'lint'],
+    })
+    expect(result.ok && result.value.checks).toEqual({
+      build: { status: 'ambiguous' },
+      test: { status: 'ambiguous' },
+      policy: { status: 'stale' },
+      publish: { status: 'missing' },
+      legacy: { status: 'ambiguous' },
+      lint: { status: 'success', check_run: '16' },
+    })
+  })
+
+  it('其他 SHA 的合并状态清单只报告过期', async () => {
+    ciRoutes({ checks: [checkRun(12, 'test', 'success')] })
+    routes.set(routeKey('GET', STATUS_PATH), () => ({
+      status: 200,
+      json: combinedStatus([], OTHER_SHA),
+    }))
+    expect(await inspectPullRequest(input)).toMatchObject({
+      ok: true,
+      value: {
+        headSha: CI_SHA,
+        checksError: 'STALE_EVIDENCE',
+        checks: { test: { status: 'stale' } },
+      },
+    })
+  })
+
+  it('Actions 权限不足时保留已验证的独立 commit status', async () => {
+    ciRoutes({
+      checks: [actionsCheck(12, 'success')],
+      statuses: [{ id: 21, context: 'test', state: 'success' }],
+    })
+    routes.set(routeKey('GET', ACTIONS_LIST_PATH), () => ({
+      status: 403,
+      json: { message: '检查不可读取' },
+    }))
+    const result = await inspectPullRequest({ ...input, requiredChecks: ['verify', 'test'] })
+    expect(result.ok && result.value.checks).toEqual({
+      verify: { status: 'unavailable' },
+      test: { status: 'success', commit_status: '21' },
+    })
+  })
+
+  it.each([
+    { name: 'head SHA 改变', sha: OTHER_SHA, state: 'open', merged: false, status: 200 },
+    { name: '合并时检查不可读', sha: CI_SHA, state: 'closed', merged: true, status: 403 },
+  ])('$name 时拒绝混合快照', async ({ sha, state, merged, status }) => {
+    let changed = false
+    routes.set(routeKey('GET', CI_PR_PATH), () => ({
+      status: 200,
+      json: changed ? { ...pullRequest(sha), state, merged } : pullRequest(),
+    }))
+    ciRoutes()
+    routes.set(routeKey('GET', CHECKS_PATH), () => {
+      changed = true
+      return { status, json: checkRuns([checkRun(12, 'test', 'success')]) }
+    })
+    expect(await inspectPullRequest(input)).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+  })
+
+  it('拒绝不完整的 PR head SHA', async () => {
+    routes.set(routeKey('GET', CI_PR_PATH), () => ({ status: 200, json: pullRequest('aaaaaaa') }))
+    expect(await inspectPullRequest({ ...input, requiredChecks: [] })).toMatchObject({
+      ok: false,
+      error: { kind: 'PROTOCOL_ERROR' },
+    })
+  })
+
+  it('Actions 终态绑定当前 PR 轮次，轮次漂移时丢弃该项证据', async () => {
+    const check = actionsCheck(12, 'success')
+    const workflow = actionsRun(2, 'success')
+    let latestAttempt = 2
+    ciRoutes({ checks: [check, checkRun(13, 'test', 'success')] })
+    routes.set(routeKey('GET', ACTIONS_LIST_PATH), () => ({
+      status: 200,
+      json: { total_count: 1, workflow_runs: [workflow] },
+    }))
+    routes.set(routeKey('GET', ACTIONS_JOBS_PATH), () => ({
+      status: 200,
+      json: { total_count: 1, jobs: [actionsJob(check, 2)] },
+    }))
+    routes.set(routeKey('GET', ACTIONS_RUN_PATH), () => ({
+      status: 200,
+      json: { ...workflow, run_attempt: latestAttempt },
+    }))
+    const actionInput = { ...input, requiredChecks: ['verify', 'test'] }
+    const exact = await inspectPullRequest(actionInput)
+    expect(exact.ok && exact.value.checks.verify).toEqual({
+      status: 'success',
+      check_run: '12',
+    })
+    latestAttempt = 3
+    const changed = await inspectPullRequest(actionInput)
+    expect(changed.ok && changed.value.checks).toEqual({
+      verify: { status: 'stale' },
+      test: { status: 'success', check_run: '13' },
+    })
+  })
+
+  it('当前 Actions job 已完成且同轮次其他 job 运行中时报告该 job 的结论', async () => {
+    const check = actionsCheck(12, 'success')
+    const workflow = actionsRun(2, null)
+    ciRoutes({ checks: [check] })
+    routes.set(routeKey('GET', ACTIONS_LIST_PATH), () => ({
+      status: 200,
+      json: { total_count: 1, workflow_runs: [workflow] },
+    }))
+    routes.set(routeKey('GET', ACTIONS_JOBS_PATH), () => ({
+      status: 200,
+      json: { total_count: 1, jobs: [actionsJob(check, 2)] },
+    }))
+    routes.set(routeKey('GET', ACTIONS_RUN_PATH), () => ({ status: 200, json: workflow }))
+    const result = await inspectPullRequest({ ...input, requiredChecks: ['verify'] })
+    expect(result.ok && result.value.checks).toEqual({
+      verify: { status: 'success', check_run: '12' },
+    })
   })
 })
 
