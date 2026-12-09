@@ -61,6 +61,70 @@ describe('PR 标题生成', () => {
       }),
     ).toBe('来源 issue 标题')
   })
+
+  it.each([
+    { commit_message_check: '^修复：.+' },
+    { commit_types: ['fix'], commit_scopes: ['queue'] },
+  ])('只有标题约束时采用合规的提交首行', (policy) => {
+    const header = 'commit_message_check' in policy ? '修复：队列' : 'fix(queue): 修复队列'
+    expect(
+      pullRequestTitle({
+        issueTitle: '整理队列',
+        policy,
+        commitMessage: `${header}\n\n提交正文中的另一行`,
+      }),
+    ).toBe(header)
+  })
+
+  it('保留合规票名，截短后仍须同时通过枚举与正则', () => {
+    const policy = { commit_types: ['fix'], commit_message_check: '完毕$' }
+    const header = 'fix: 修复完毕'
+    expect(
+      pullRequestTitle({
+        issueTitle: 'fix: 工单完毕',
+        policy,
+        commitMessage: header,
+      }),
+    ).toBe('fix: 工单完毕')
+    expect(
+      pullRequestTitle({
+        issueTitle: 'chore: 工单完毕',
+        policy,
+        commitMessage: header,
+      }),
+    ).toBe(header)
+    expect(
+      pullRequestTitle({
+        issueTitle: '工单',
+        policy,
+        commitMessage: `fix: ${'🌲'.repeat(100)}完毕`,
+      }),
+    ).toBe('工单')
+    expect(
+      pullRequestTitle({
+        issueTitle: '工单',
+        policy: { commit_types: ['fix'] },
+        commitMessage: `fix: ${'🌲'.repeat(100)}`,
+      }),
+    ).toBe(`fix: ${'🌲'.repeat(95)}`)
+  })
+
+  it('无法从已注册规则选出标题时沿用来源，忽略提交正文', () => {
+    for (const policy of [
+      {},
+      { commit_message_check: 'hook' },
+      { commit_message_check: '[' },
+      { commit_scopes: ['queue'] },
+    ]) {
+      expect(
+        pullRequestTitle({
+          issueTitle: '原工单',
+          policy,
+          commitMessage: 'fix(other): 错误范围\n\nfix(queue): 正文',
+        }),
+      ).toBe('原工单')
+    }
+  })
 })
 
 describe('PR 正文兼容契约', () => {
