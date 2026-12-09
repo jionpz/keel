@@ -1,9 +1,19 @@
 import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
-import { afterAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ManagedTicketTask } from '../contracts/managed.js'
+import { downgradeTaskOnRedlineInTx } from '../control/managed/merge-controller.js'
+import {
+  queryOwnerAttentionProjection,
+  type StructuredOwnerDecisionCard,
+} from '../control/managed/owner-decision-card.js'
+import { pauseManagedTicket } from '../control/managed/ticket-control.js'
 import { asOwner, asRole, closePool } from '../fact/db.js'
+import { sha256Text } from '../shared/canonical-json.js'
+import { evaluateRedline } from '../shared/redline-policy.js'
 import { listenTestServer } from '../test-support/http-server.js'
 import { createConsoleHandler } from './console.js'
+import { statusMain } from './status.js'
 
 const token = 'console-database-test-token'
 let repoId: string
@@ -368,5 +378,150 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
       expect(prTicketDetail.view_model.inspector.prGovernance?.prNumber).toBe(350)
       expect(prTicketDetail.view_model.inspector.prGovernance?.checks).toHaveLength(1)
     })
+  })
+
+  it('同一保护路径的真实 PR 降级归为一张卡，保留每个请求的修订和准确 SHA', async () => {
+    const repo = repoId
+    const otherRepo = randomUUID()
+    const digest = 'a'.repeat(64)
+    const now = new Date().toISOString()
+    await asOwner(async (c) => {
+      await c.query(
+        "INSERT INTO managed_package(digest,body) VALUES($1,'{}') ON CONFLICT DO NOTHING",
+        [digest],
+      )
+      await c.query(
+        "INSERT INTO repo(id,provider,remote_url,default_branch) VALUES($1,'local',$2,'main')",
+        [otherRepo, `file:///tmp/${otherRepo}`],
+      )
+    })
+    const files = Array.from({ length: 11 }, (_, i) => `.github/workflows/ci-${i}.yml`)
+    async function downgrade(
+      repoId: string,
+      pr: number,
+      paths = files,
+      extraReasons: string[] = [],
+      protectedPaths: readonly string[] | null = null,
+    ) {
+      const taskId = randomUUID()
+      const head = sha256Text(String(pr)).slice(0, 40)
+      const task = await asOwner(
+        async (c) =>
+          (
+            await c.query<ManagedTicketTask>(
+              `INSERT INTO managed_ticket_task(id,repo_id,package_digest,ticket_id,ticket_title,
+          baseline_commit,worktree_path,current_stage,status)
+       VALUES($1,$2,$3,$4,$4,$5,$6,'land','PR_READY') RETURNING *`,
+              [taskId, repoId, digest, `ticket-${pr}`, 'b'.repeat(40), `/tmp/${taskId}`],
+            )
+          ).rows[0],
+      )
+      const risk = evaluateRedline({ changedFiles: paths, protectedPaths, maxAutoMergeFiles: 30 })
+      if (!task || !risk.triggered) throw new Error('测试任务缺少保护路径命中')
+      const request = await asRole('keel_control', (c) =>
+        downgradeTaskOnRedlineInTx(
+          c,
+          task,
+          {
+            prNumber: pr,
+            prUrl: `https://example.test/pull/${pr}`,
+            headSha: head,
+            headBranch: `ai/${taskId}`,
+            baseBranch: 'main',
+            remoteUrl: repoId === repo ? 'file:///tmp/console-db' : `file:///tmp/${repoId}`,
+            reasons: [...risk.reasons, ...extraReasons],
+            matchedFiles: risk.matchedFiles,
+            fileCount: risk.fileCount,
+          },
+          now,
+        ),
+      )
+      if (!request.ok) throw new Error(request.error.detail)
+      return {
+        task_id: taskId,
+        request_id: request.value,
+        request_revision: 1,
+        pr_number: pr,
+        head_sha: head,
+      }
+    }
+    const first = await downgrade(repo, 41)
+    const second = await downgrade(repo, 42)
+    const otherFile = await downgrade(repo, 43, [
+      ...files.slice(0, 10),
+      '.github/workflows/other.yml',
+    ])
+    const otherRule = await downgrade(repo, 44, files, ['缺少已完成的独立 review 阶段证据'])
+    const other = await downgrade(otherRepo, 45)
+    const selectors = ['.github/workflows/ci-*.yml']
+    await asOwner((c) =>
+      c.query('UPDATE repo SET protected_paths=$2::jsonb WHERE id=$1', [
+        repo,
+        JSON.stringify(selectors),
+      ]),
+    )
+    const otherSelector = await downgrade(repo, 46, files, [], selectors)
+
+    const { needs_owner } = await queryOwnerAttentionProjection()
+    const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      await statusMain(['--json'], { detectOriginUrl: () => null })
+      const cli = JSON.parse(String(output.mock.calls[0]?.[0]))
+      expect(cli.owner_attention.needs_owner).toEqual(needs_owner)
+      await withConsole(async (api) => {
+        const response = await api('/api/workflows?limit=1')
+        expect(response.status).toBe(200)
+        const web = (await response.json()) as {
+          owner_decision_cards: StructuredOwnerDecisionCard[]
+        }
+        expect(web.owner_decision_cards).toEqual(cli.owner_attention.needs_owner)
+      })
+      output.mockClear()
+      await statusMain([], { detectOriginUrl: () => null })
+      const text = output.mock.calls.map(([line]) => line).join('\n')
+      for (const member of [first, second]) {
+        expect(text).toContain(
+          `task=${member.task_id} req=${member.request_id} revision=1 head_sha=${member.head_sha}`,
+        )
+      }
+    } finally {
+      output.mockRestore()
+    }
+    const cards = needs_owner.filter((card) => card.repo_id === repo)
+    expect(cards).toHaveLength(4)
+    const grouped = cards.find((card) => card.affected_tasks.length === 2)
+    expect(grouped?.affected_tasks).toEqual(
+      expect.arrayContaining([expect.objectContaining(first), expect.objectContaining(second)]),
+    )
+    expect(grouped?.suppressed_duplicate_count).toBe(1)
+    expect(grouped?.root_cause?.matched_files).toEqual(files.toSorted())
+    expect(grouped?.root_cause?.matched_rules).toEqual(['protected_paths:.github/workflows/**'])
+    expect(new Set(grouped?.affected_tasks.map((member) => member.decision_key)).size).toBe(2)
+    for (const member of [otherFile, otherRule, other, otherSelector]) {
+      expect(
+        needs_owner.some(
+          (card) =>
+            card.affected_tasks.length === 1 &&
+            card.affected_tasks[0]?.request_id === member.request_id,
+        ),
+      ).toBe(true)
+    }
+    // 已落库的旧证据没有 matched_rules 和修订号，仍可依靠首次请求绑定的完整原因和路径归组。
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET handoff = (handoff #- '{redline_downgrade,matched_rules}')
+       #- '{redline_downgrade,decision_request_revision}' WHERE id = ANY($1::uuid[])`,
+        [[first.task_id, second.task_id]],
+      ),
+    )
+    const legacy = (await queryOwnerAttentionProjection({ repoId: repo })).needs_owner.find(
+      (card) => card.affected_tasks.some((m) => m.request_id === second.request_id),
+    )
+    expect(legacy?.affected_tasks).toHaveLength(2)
+    expect((await pauseManagedTicket(first.task_id, '稍后核对首项', now)).ok).toBe(true)
+    const remaining = (await queryOwnerAttentionProjection({ repoId: repo })).needs_owner.find(
+      (card) => card.dedup_key === legacy?.dedup_key,
+    )
+    expect(remaining?.affected_tasks).toEqual([expect.objectContaining(second)])
   })
 })

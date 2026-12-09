@@ -12,8 +12,11 @@ import type {
 import { asRole } from '../../fact/db.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import {
+  effectiveProtectedPaths,
   evaluateMergeGovernance,
+  HIGH_AUTONOMY_SENSITIVE_CODE_PATHS,
   type MergeGovernanceEvaluation,
+  matchesProtectedPath,
 } from '../../shared/redline-policy.js'
 import {
   enqueueMergeActionIntent,
@@ -323,11 +326,35 @@ interface RedlineDowngradeContext {
     | 'merge_pr.commit_policy'
 }
 
+function matchedDecisionRules(repo: RepoActionBinding, details: RedlineDowngradeContext): string[] {
+  if (details.actionCategory === 'merge_pr.commit_policy') {
+    return [`commit_policy:${sha256CanonicalJson(repo.commit_policy)}`]
+  }
+  const elevated = details.actionCategory === 'merge_pr.elevated_review'
+  const patterns = elevated
+    ? [
+        ...(repo.elevated_paths ?? []),
+        ...(repo.autonomy_preset === 'high_autonomy' ? HIGH_AUTONOMY_SENSITIVE_CODE_PATHS : []),
+      ]
+    : effectiveProtectedPaths(repo.protected_paths)
+  const rules = [...new Set(patterns)]
+    .filter((pattern) => details.matchedFiles.some((file) => matchesProtectedPath(file, pattern)))
+    .map((pattern) => `${elevated ? 'elevated_paths' : 'protected_paths'}:${pattern}`)
+  if (elevated) {
+    rules.push(
+      `elevated_review_profile:${repo.elevated_review_profile}`,
+      `elevated_review_passes:${repo.elevated_review_passes}`,
+    )
+  }
+  return rules.sort()
+}
+
 export async function downgradeTaskOnRedlineInTx(
   c: PoolClient,
   task: ManagedTicketTask,
   details: RedlineDowngradeContext,
   now: string,
+  evaluatedRepo?: RepoActionBinding,
 ): Promise<Result<string>> {
   const category = details.actionCategory ?? 'merge_pr.redline'
   const isElevated = category === 'merge_pr.elevated_review'
@@ -399,53 +426,29 @@ export async function downgradeTaskOnRedlineInTx(
   if (!decision.ok) return decision
 
   const reasonText = `${isElevated ? 'ELEVATED_DOWNGRADE' : isCommitPolicy ? 'COMMIT_POLICY_DOWNGRADE' : 'REDLINE_DOWNGRADE'}: ${summary}`
-  const handoffPatch = isElevated
-    ? {
-        completion_target: 'merged',
-        elevated_review_downgrade: {
-          triggered: true,
-          downgraded_to: 'PR_READY',
-          reasons: [...details.reasons],
-          matched_files: [...details.matchedFiles],
-          file_count: details.fileCount,
-          pr_number: details.prNumber,
-          pr_url: details.prUrl,
-          head_sha: details.headSha,
-          decision_request_id: decision.value.id,
-          evaluated_at: now,
-        },
-      }
+  const handoffKey = isElevated
+    ? 'elevated_review_downgrade'
     : isCommitPolicy
-      ? {
-          completion_target: 'merged',
-          commit_policy_downgrade: {
-            triggered: true,
-            downgraded_to: 'PR_READY',
-            reasons: [...details.reasons],
-            matched_files: [...details.matchedFiles],
-            file_count: details.fileCount,
-            pr_number: details.prNumber,
-            pr_url: details.prUrl,
-            head_sha: details.headSha,
-            decision_request_id: decision.value.id,
-            evaluated_at: now,
-          },
-        }
-      : {
-          completion_target: 'merged',
-          redline_downgrade: {
-            triggered: true,
-            downgraded_to: 'PR_READY',
-            reasons: [...details.reasons],
-            matched_files: [...details.matchedFiles],
-            file_count: details.fileCount,
-            pr_number: details.prNumber,
-            pr_url: details.prUrl,
-            head_sha: details.headSha,
-            decision_request_id: decision.value.id,
-            evaluated_at: now,
-          },
-        }
+      ? 'commit_policy_downgrade'
+      : 'redline_downgrade'
+  const repo = evaluatedRepo ?? (await getRepoBinding(task.repo_id, c))
+  const handoffPatch = {
+    completion_target: 'merged',
+    [handoffKey]: {
+      triggered: true,
+      downgraded_to: 'PR_READY',
+      reasons: [...details.reasons],
+      matched_files: [...details.matchedFiles],
+      matched_rules: repo ? matchedDecisionRules(repo, details) : null,
+      file_count: details.fileCount,
+      pr_number: details.prNumber,
+      pr_url: details.prUrl,
+      head_sha: details.headSha,
+      decision_request_id: decision.value.id,
+      decision_request_revision: decision.value.revision,
+      evaluated_at: now,
+    },
+  }
   assertManagedTicketStatusTransition(
     task.status,
     'WAITING_HUMAN',
@@ -931,6 +934,7 @@ export async function evaluateAndQueueMergeForReadyTicket(
                 actionCategory: 'merge_pr.redline',
               },
               now,
+              repo,
             )
             if (!decisionId.ok) return decisionId
             return ok({
@@ -982,6 +986,7 @@ export async function evaluateAndQueueMergeForReadyTicket(
                   actionCategory: 'merge_pr.elevated_review',
                 },
                 now,
+                repo,
               )
               if (!decisionId.ok) return decisionId
               return ok({

@@ -23,6 +23,7 @@ import { WorkflowView } from './components/WorkflowView.js'
 import type {
   ConsoleMeta,
   DoctorReportResponse,
+  OwnerDecisionCard,
   RepoQueueStatusResponse,
   RepoRecord,
   StatsResponse,
@@ -50,6 +51,7 @@ import {
   groupWorkItems,
   recordIsRedline,
   recordNeedsHuman,
+  withOwnerDecisionCards,
   workItems,
 } from './utils/workItems.js'
 
@@ -346,7 +348,7 @@ function ConsoleWorkspace({
   const [doctorLoading, setDoctorLoading] = useState(false)
   const [repos, setRepos] = useState<readonly RepoRecord[]>([])
   const [workflows, setWorkflows] = useState<readonly WorkflowRecord[]>([])
-  const [serverWorkItems, setServerWorkItems] = useState<readonly WorkItem[] | null>(null)
+  const [items, setItems] = useState<readonly WorkItem[]>([])
   const [stats, setStats] = useState<StatsResponse | null>(null)
   const [statsError, setStatsError] = useState(false)
 
@@ -461,7 +463,6 @@ function ConsoleWorkspace({
     return () => window.removeEventListener('resize', onResize)
   }, [applyCssWidths])
 
-  const items = useMemo(() => serverWorkItems ?? workItems(workflows), [serverWorkItems, workflows])
   const groups = useMemo(() => groupWorkItems(items, workflows), [items, workflows])
   const parentWorkflowItemsById = useMemo(() => {
     const map = new Map<string, WorkItem>()
@@ -634,6 +635,7 @@ function ConsoleWorkspace({
         workflows?: WorkflowRecord[]
         repos?: RepoRecord[]
         work_items?: readonly WorkItem[]
+        owner_decision_cards?: readonly OwnerDecisionCard[]
       }>(`/api/workflows${sinceParam}`)
       if (recordsSeqRef.current !== nextSeq) return
       if (typeof res.watermark === 'string' && res.watermark !== '') {
@@ -642,7 +644,8 @@ function ConsoleWorkspace({
       if (!res.unchanged) {
         setWorkflows(res.workflows ?? [])
         setRepos(res.repos ?? [])
-        setServerWorkItems(Array.isArray(res.work_items) ? res.work_items : null)
+        const page = Array.isArray(res.work_items) ? res.work_items : workItems(res.workflows ?? [])
+        setItems(withOwnerDecisionCards(page, res.owner_decision_cards ?? [], res.repos ?? []))
       }
       setWorkflowsError('')
       const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })

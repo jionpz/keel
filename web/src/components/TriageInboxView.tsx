@@ -16,29 +16,10 @@ import { useMemo, useState } from 'react'
 import { postAction } from '../api.js'
 import type { ConsoleMeta, DoctorReportResponse, WorkerHealthItem, WorkItem } from '../types.js'
 import { shortRepoTitle } from '../utils/format.js'
-import {
-  humanizeStatusPrefix,
-  workerComponentLabel,
-  workerHealthStatusLabel,
-} from '../utils/statusText.js'
+import { workerComponentLabel, workerHealthStatusLabel } from '../utils/statusText.js'
 import { fmtCompactRelative } from '../utils/statusTransitions.js'
-import {
-  recordHasUncertainGateway,
-  recordIsRedline,
-  recordNeedsHuman,
-  statusDisplayLabel,
-} from '../utils/workItems.js'
-
-type TriageLane = 'all' | 'redline' | 'human' | 'anomaly' | 'failed'
-
-interface TriageEntry {
-  readonly item: WorkItem
-  readonly lane: Exclude<TriageLane, 'all'>
-  readonly priority: number
-  readonly badgeLabel: string
-  readonly badgeColor: string
-  readonly reasonText: string
-}
+import { buildTriageEntries, type TriageEntry, type TriageLane } from '../utils/triage.js'
+import { recordHasUncertainGateway } from '../utils/workItems.js'
 
 interface TriageInboxViewProps {
   readonly items: readonly WorkItem[]
@@ -48,136 +29,6 @@ interface TriageInboxViewProps {
   readonly onSelectItem: (item: WorkItem) => void
   readonly onOpenOverview: () => void
   readonly onActionSuccess: () => void
-}
-
-function classifyTriageEntry(item: WorkItem, meta: ConsoleMeta | null): TriageEntry | null {
-  if (item.item_type !== 'ticket') {
-    if (item.status === 'FAILED') {
-      return {
-        item,
-        lane: 'failed',
-        priority: 40,
-        badgeLabel: '工作流失败',
-        badgeColor: 'error',
-        reasonText: humanizeStatusPrefix(item.ticket_error || '工作流规划或执行失败'),
-      }
-    }
-    return null
-  }
-
-  if (recordIsRedline(item)) {
-    return {
-      item,
-      lane: 'redline',
-      priority: 10,
-      badgeLabel: '红线待拍板',
-      badgeColor: 'error',
-      reasonText:
-        item.decision_question ||
-        '命中保护路径、大范围改动或高危合并红线，已暂停自动合并等待人工拍板。',
-    }
-  }
-
-  if (recordNeedsHuman(item)) {
-    return {
-      item,
-      lane: 'human',
-      priority: 20,
-      badgeLabel: '待人工确认',
-      badgeColor: 'warning',
-      reasonText: item.decision_question || 'AI 顾问（天问）已升级该问题，等待你确认下一步方案。',
-    }
-  }
-
-  if (recordHasUncertainGateway(item)) {
-    return {
-      item,
-      lane: 'anomaly',
-      priority: 25,
-      badgeLabel: 'PR 状态待核对',
-      badgeColor: 'error',
-      reasonText: '推送或合并 PR 时未收到明确回执，请先核对远端状态，避免重复操作。',
-    }
-  }
-
-  if (item.liveness_tone === 'stuck') {
-    return {
-      item,
-      lane: 'anomaly',
-      priority: 30,
-      badgeLabel: '超 5 分钟无进展',
-      badgeColor: 'warning',
-      reasonText: humanizeStatusPrefix(
-        item.ticket_error || `${statusDisplayLabel(item, meta)} 已超过 5 分钟无最新进展`,
-      ),
-    }
-  }
-
-  if (item.status === 'PR_CHECKS_FAILED') {
-    return {
-      item,
-      lane: 'failed',
-      priority: 35,
-      badgeLabel: 'CI 未通过',
-      badgeColor: 'error',
-      reasonText: humanizeStatusPrefix(item.ticket_error || '远端必检 CI 用例未通过'),
-    }
-  }
-
-  if (item.status === 'FAILED') {
-    return {
-      item,
-      lane: 'failed',
-      priority: 40,
-      badgeLabel: '执行失败',
-      badgeColor: 'error',
-      reasonText: humanizeStatusPrefix(item.ticket_error || '任务执行异常终止'),
-    }
-  }
-
-  if (item.status === 'PAUSED') {
-    const errText = (item.ticket_error ?? '').trim()
-    if (
-      errText.startsWith('SYSTEMIC_ISSUE_WAIT:#') ||
-      errText.startsWith('SYSTEMIC_EXTERNAL_WAIT:')
-    ) {
-      return null
-    }
-    if (errText.startsWith('SYSTEMIC_ISOLATED:')) {
-      return {
-        item,
-        lane: 'failed',
-        priority: 30,
-        badgeLabel: '系统故障已隔离',
-        badgeColor: 'error',
-        reasonText: humanizeStatusPrefix(errText),
-      }
-    }
-    if (errText.startsWith('PAUSED:')) {
-      return {
-        item,
-        lane: 'human',
-        priority: 22,
-        badgeLabel: '人工已暂停',
-        badgeColor: 'warning',
-        reasonText: humanizeStatusPrefix(
-          item.ticket_error || '任务已由操作者显式暂停，等待人工恢复或诊断。',
-        ),
-      }
-    }
-    return {
-      item,
-      lane: 'anomaly',
-      priority: 28,
-      badgeLabel: '系统暂停待救援',
-      badgeColor: 'error',
-      reasonText: humanizeStatusPrefix(
-        item.ticket_error || '任务处于暂停且缺少自动出口，可触发天问诊断救援。',
-      ),
-    }
-  }
-
-  return null
 }
 
 export function TriageInboxView({
@@ -197,20 +48,7 @@ export function TriageInboxView({
   } | null>(null)
   const [msgApi, contextHolder] = message.useMessage()
 
-  const entries = useMemo(() => {
-    const list: TriageEntry[] = []
-    for (const item of items) {
-      const classified = classifyTriageEntry(item, meta)
-      if (classified) list.push(classified)
-    }
-    list.sort((a, b) => {
-      if (a.priority !== b.priority) return a.priority - b.priority
-      const aMs = a.item.updated_at ? Date.parse(a.item.updated_at) : 0
-      const bMs = b.item.updated_at ? Date.parse(b.item.updated_at) : 0
-      return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0)
-    })
-    return list
-  }, [items, meta])
+  const entries = useMemo(() => buildTriageEntries(items, meta), [items, meta])
 
   const counts = useMemo(() => {
     let redline = 0
@@ -454,11 +292,19 @@ export function TriageInboxView({
                 showSizeChanger: false,
               }}
               scroll={{ x: 'max-content' }}
-              rowKey={(record) => record.item.id}
+              rowKey={(record) =>
+                record.children && record.item.owner_decision_card
+                  ? record.item.owner_decision_card.dedup_key
+                  : record.item.id
+              }
+              expandable={{ expandRowByClick: true }}
+              locale={{ expand: '展开待决请求', collapse: '收起待决请求' }}
               dataSource={visibleEntries}
               onRow={(record) =>
                 ({
-                  'data-testid': `triage-row-${record.item.shortRef}`,
+                  'data-testid': record.children
+                    ? 'triage-decision-group'
+                    : `triage-row-${record.item.shortRef}`,
                 }) as React.HTMLAttributes<HTMLTableRowElement>
               }
               columns={[
@@ -486,12 +332,12 @@ export function TriageInboxView({
                       <Space size={6} wrap>
                         <span className="keel-meta-pill">{shortRepoTitle(r.item.repo)}</span>
                         <strong className="mono" style={{ fontSize: 12 }}>
-                          {r.item.shortRef}
+                          {r.children ? `${r.children.length} 个待决请求` : r.item.shortRef}
                         </strong>
                         <span style={{ fontWeight: 550, color: 'var(--keel-ink)' }}>
-                          {r.item.title}
+                          {r.children ? '逐项拍板' : r.item.title}
                         </span>
-                        {r.item.pr_number != null && (
+                        {!r.children && r.item.pr_number != null && (
                           <span className="keel-mono-chip">
                             <BranchesOutlined />
                             <span>PR #{r.item.pr_number}</span>
@@ -501,6 +347,12 @@ export function TriageInboxView({
                       <div style={{ fontSize: 11.5, color: 'var(--keel-ink-3)' }}>
                         {r.reasonText}
                       </div>
+                      {Boolean(r.item.owner_decision_card?.root_cause?.matched_rules?.length) && (
+                        <Typography.Text type="secondary">
+                          命中规则：
+                          {r.item.owner_decision_card?.root_cause?.matched_rules?.join('，')}
+                        </Typography.Text>
+                      )}
                     </div>
                   ),
                 },
@@ -523,6 +375,7 @@ export function TriageInboxView({
                   width: 248,
                   align: 'right',
                   render: (_v, r) => {
+                    if (r.children) return null
                     const { item, lane: itemLane } = r
                     const ticketTaskId = item.ticket_task_id
                     return (
