@@ -6,6 +6,8 @@
 
 import type { Result } from '../contracts/errors.js'
 import type { ManagedWorkflowStatus } from '../contracts/managed.js'
+import { issueUrlFor } from '../fact/github-provider.js'
+import { parseRemoteUrl } from '../fact/github-remote.js'
 
 /** 已接入、非终态的 GitHub issue 工作流 —— 对账输入 */
 export interface IngestedTask {
@@ -54,6 +56,7 @@ export interface ReconcileStats {
 export interface ReconcileOptions {
   /** SIGTERM / SIGINT 后返回 true：不再发起新的对账请求 */
   readonly shouldStop?: () => boolean
+  readonly canAccessRemote?: ((remoteUrl: string) => boolean) | undefined
 }
 
 const EXTERNAL_REF_NUMBER = /^[^#]+#(\d+)$/
@@ -84,8 +87,20 @@ export async function reconcileClosedIssues(
 
   for (const task of await deps.listIngestedTasks()) {
     if (shouldStop()) break
+    if (opts.canAccessRemote !== undefined && !opts.canAccessRemote(task.remoteUrl)) {
+      skipped += 1
+      continue
+    }
 
     if (openRefs.has(task.externalRef)) continue
+    const issueNumber = parseIssueNumber(task.externalRef)
+    const parsed = parseRemoteUrl(task.remoteUrl)
+    if (
+      issueNumber !== undefined &&
+      parsed.ok &&
+      openRefs.has(issueUrlFor(parsed.value, issueNumber))
+    )
+      continue
 
     if (!cancellationApplies(task.status, task.hasBoundPr)) {
       skipped += 1
@@ -101,7 +116,6 @@ export async function reconcileClosedIssues(
       continue
     }
 
-    const issueNumber = parseIssueNumber(task.externalRef)
     if (issueNumber === undefined) {
       errors += 1
       deps.log({
@@ -129,6 +143,7 @@ export async function reconcileClosedIssues(
     checked += 1
 
     if (issue.value.state !== 'closed') continue
+    if (shouldStop()) break
 
     const result = await deps.cancelTask(task, issue.value, deps.now())
     if (!result.ok) {

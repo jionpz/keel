@@ -204,6 +204,7 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       status,
       now: now(),
       instanceId,
+      lockBackendPid: options.lockBackendPid ?? null,
       pid,
       reasonCode: input.reasonCode ?? null,
       detail: input.detail ?? null,
@@ -259,6 +260,7 @@ export async function runService(options: RunServiceOptions): Promise<void> {
 
   const states = new Map<ServiceComponentName, ComponentState>()
   for (const component of options.components) {
+    if (stop.requested) break
     componentStartedAt.set(component.name, now())
     states.set(component.name, {
       failures: 0,
@@ -273,10 +275,13 @@ export async function runService(options: RunServiceOptions): Promise<void> {
       checkpoint: states.get(component.name)?.checkpoint ?? {},
     })
   }
-  await write('service', 'RUNNING', {
-    checkpoint: buildServiceCheckpoint(false),
-  })
-  onLog({ ts: now(), event: 'service', state: 'running', instance_id: instanceId, pid })
+  if (!stop.requested) {
+    await write('service', 'RUNNING', {
+      checkpoint: buildServiceCheckpoint(false),
+    })
+    if (!stop.requested)
+      onLog({ ts: now(), event: 'service', state: 'running', instance_id: instanceId, pid })
+  }
 
   let serviceHeartbeatActive = true
   const serviceCheckpoint = (): ServiceCheckpoint => buildServiceCheckpoint(stop.requested)
@@ -361,10 +366,9 @@ export async function runService(options: RunServiceOptions): Promise<void> {
   const withPeriodicHeartbeat = async <T>(
     name: ServiceComponentName,
     fn: () => Promise<T>,
-    checkpoint: ServiceCheckpoint,
   ): Promise<T> => {
     const timer = setInterval(() => {
-      void heartbeat(name, checkpoint, true)
+      void heartbeat(name, undefined, true)
     }, heartbeatMs)
     timer.unref?.()
     try {
@@ -375,17 +379,13 @@ export async function runService(options: RunServiceOptions): Promise<void> {
   }
 
   /** 长间隔休眠或退避等待期间保持周期心跳，避免轮询间隔接近 stale 阈值时误报失联。 */
-  const sleepWithHeartbeat = async (
-    name: ServiceComponentName,
-    ms: number,
-    checkpoint: ServiceCheckpoint,
-  ): Promise<void> => {
+  const sleepWithHeartbeat = async (name: ServiceComponentName, ms: number): Promise<void> => {
     if (stop.requested) return
     if (ms <= heartbeatMs) {
       await interruptibleSleep(ms, stop)
       return
     }
-    await withPeriodicHeartbeat(name, () => interruptibleSleep(ms, stop), checkpoint)
+    await withPeriodicHeartbeat(name, () => interruptibleSleep(ms, stop))
   }
 
   const recordFailure = async (
@@ -438,11 +438,7 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     }
     while (!stop.requested) {
       try {
-        const result = await withPeriodicHeartbeat(
-          component.name,
-          () => component.tick(context),
-          state.checkpoint,
-        )
+        const result = await withPeriodicHeartbeat(component.name, () => component.tick(context))
         if (result.checkpoint !== undefined) state.checkpoint = result.checkpoint
         if (result.reasonCode != null) {
           if (result.worked) state.lastSuccessAt = now()
@@ -459,7 +455,7 @@ export async function runService(options: RunServiceOptions): Promise<void> {
             checkpoint: state.checkpoint,
             lastSuccessAt: state.lastSuccessAt,
           })
-          await sleepWithHeartbeat(component.name, component.intervalMs, state.checkpoint)
+          await sleepWithHeartbeat(component.name, component.intervalMs)
           continue
         }
         state.status = 'RUNNING'
@@ -479,14 +475,13 @@ export async function runService(options: RunServiceOptions): Promise<void> {
         }
         state.failures = 0
         await heartbeat(component.name, state.checkpoint)
-        await sleepWithHeartbeat(component.name, component.intervalMs, state.checkpoint)
+        await sleepWithHeartbeat(component.name, component.intervalMs)
       } catch (error) {
         if (stop.requested) break
         await recordFailure(component, state, error)
         await sleepWithHeartbeat(
           component.name,
           backoffMs(state.failures, backoffBaseMs, backoffMaxMs),
-          state.checkpoint,
         )
       }
     }
@@ -508,7 +503,7 @@ export async function runService(options: RunServiceOptions): Promise<void> {
     }
     while (!stop.requested) {
       try {
-        await withPeriodicHeartbeat(component.name, () => component.run(context), state.checkpoint)
+        await withPeriodicHeartbeat(component.name, () => component.run(context))
         if (stop.requested) break
         await recordFailure(
           component,

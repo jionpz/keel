@@ -562,6 +562,7 @@ export interface MergeQueueDecision {
 }
 
 export interface EvaluateMergeOptions {
+  readonly shouldStop?: () => boolean
   readonly taskId?: string
   readonly now?: () => string
   readonly pullRequestStates?: PullRequestStateGateway
@@ -650,6 +651,7 @@ export async function evaluateAndQueueMergeForReadyTicket(
     const decisions: MergeQueueDecision[] = []
     const busyRepoBranches = new Map<string, 'MERGE_QUEUE_BUSY' | 'MERGE_SYNC_PIPELINE_BUSY'>()
     for (const candidate of candidates) {
+      if (options.shouldStop?.()) break
       const taskPreview = await asRole('keel_control', async (c) => {
         const row = await c.query<ManagedTicketTask>(
           'SELECT * FROM managed_ticket_task WHERE id=$1',

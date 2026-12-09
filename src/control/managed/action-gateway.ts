@@ -1129,9 +1129,11 @@ async function executeClaim(
 
 export async function runActionGatewayOnce(
   deps: ManagedActionGatewayDeps,
+  shouldStop?: () => boolean,
 ): Promise<Result<ManagedActionGatewayResult | null>> {
   const now = clock(deps)
   await expireExecutingActions(now)
+  if (shouldStop?.()) return ok(null)
   const claim = await claimActionOutbox(now)
   if (claim === null) return ok(null)
   return executeClaim(claim, deps, now)
@@ -1345,11 +1347,13 @@ async function reconcileClaim(
 
 export async function reconcileUncertainActions(
   deps: ManagedActionGatewayDeps,
+  shouldStop?: () => boolean,
 ): Promise<Result<readonly ManagedActionGatewayResult[]>> {
   const now = clock(deps)
   const uncertain = await listUncertainActions()
   const results: ManagedActionGatewayResult[] = []
   for (const claim of uncertain) {
+    if (shouldStop?.()) break
     const reconciled = await reconcileClaim(claim, deps, now)
     if (!reconciled.ok) return reconciled
     results.push(reconciled.value)

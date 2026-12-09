@@ -483,7 +483,7 @@ export class GitHubProvider
   private readonly fetchFn: typeof fetch
   private readonly apiRootsEnv: string | undefined
   private apiRootEnvBoundHost: string | undefined
-  /** 按 host/authority 缓存解析结果 —— 一次进程生命周期内不重复调 `gh` */
+  /** 按 host/authority 缓存成功解析的凭据。 */
   private readonly tokenCache = new Map<string, string>()
 
   constructor(opts: GitHubProviderOptions = {}) {
@@ -561,19 +561,38 @@ export class GitHubProvider
 
     const { tokenKey } = targetIdentity(target)
     const cached = this.tokenCache.get(tokenKey)
-    if (cached !== undefined) return cached
+    return cached ?? this.resolveHostToken(tokenKey, this.tokenResolver)
+  }
 
+  private async resolveHostToken(
+    tokenKey: string,
+    resolver: TokenResolver,
+  ): Promise<string | undefined> {
     let resolved: string | undefined
     try {
-      resolved = await this.tokenResolver(tokenKey)
+      resolved = await resolver(tokenKey)
     } catch {
       resolved = undefined
     }
-    if (resolved === undefined) return undefined
-    const token = resolved.trim()
-    if (token === '') return undefined
-    this.tokenCache.set(tokenKey, token)
+    const token = resolved?.trim()
+    if (!token) {
+      this.tokenCache.delete(tokenKey)
+      return undefined
+    }
+    if (this.explicitToken === undefined) this.tokenCache.set(tokenKey, token)
     return token
+  }
+
+  /** serve 每轮重读目标 authority 的凭据，使恢复或轮换对共享该 provider 的角色生效。 */
+  async refreshHostCredential(host: string, resolver?: TokenResolver): Promise<boolean> {
+    if (resolver === undefined && this.explicitToken !== undefined)
+      return Boolean(this.explicitToken.value?.trim())
+    return (
+      (await this.resolveHostToken(
+        targetIdentity(host).tokenKey,
+        resolver ?? this.tokenResolver,
+      )) !== undefined
+    )
   }
 
   /** GitHub API 公共头。Authorization 只在此处出现,不进 URL/argv/日志 */

@@ -145,7 +145,7 @@ export function createManagedComponent(options: ManagedComponentOptions): Servic
       await context.heartbeat({ phase: 'managed', next: phases[next] ?? 'decision' })
       const start = next
       let worked: ServiceTickResult = { worked: false, checkpoint: { phase: 'idle' } }
-      for (let offset = 0; offset < phases.length; offset++) {
+      for (let offset = 0; offset < phases.length && !context.stop.requested; offset++) {
         const index = (start + offset) % phases.length
         const phase = phases[index]
         if (phase === undefined) continue
@@ -352,9 +352,10 @@ export function createOutboxComponent(options: {
     async tick(context): Promise<ServiceTickResult> {
       const nowIso = context.now()
       const now = Date.parse(nowIso)
+      const shouldStop = () => context.stop.requested
       let reconciled = 0
       if (now - lastReconcileAt >= reconcileIntervalMs) {
-        const result = await reconcileUncertainActions(options.deps)
+        const result = await reconcileUncertainActions(options.deps, shouldStop)
         if (!result.ok) throw result.error
         reconciled = result.value.length
         lastReconcileAt = now
@@ -369,12 +370,14 @@ export function createOutboxComponent(options: {
           : undefined)
       let prReviewReworks = 0
       if (
+        !context.stop.requested &&
         options.issues !== undefined &&
         options.reviewRework !== undefined &&
         isReviewReworkEnabled(options.reviewRework)
       ) {
         const prReview = await pollManagedPrReviewReworkOnce({
           issues: options.issues,
+          shouldStop,
           ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
           reviewRework: options.reviewRework,
           now: () => nowIso,
@@ -382,21 +385,28 @@ export function createOutboxComponent(options: {
         if (!prReview.ok) throw prReview.error
         prReviewReworks = prReview.value.length
       }
+      if (context.stop.requested) return { worked: reconciled > 0 || prReviewReworks > 0 }
       const queuedMerges = await evaluateAndQueueMergeForReadyTicket({
+        shouldStop,
         now: () => nowIso,
         ...(pullRequestStates === undefined ? {} : { pullRequestStates }),
       })
       if (!queuedMerges.ok) throw queuedMerges.error
       const mergeEvaluated = queuedMerges.value.filter((item) => item.outcome !== 'SKIPPED').length
-      const action = await runActionGatewayOnce(options.deps)
+      if (context.stop.requested)
+        return { worked: reconciled > 0 || prReviewReworks > 0 || mergeEvaluated > 0 }
+      const action = await runActionGatewayOnce(options.deps, shouldStop)
       if (!action.ok) throw action.error
       const writebacks =
-        options.issues === undefined ? 0 : await drainIssueWriteback(options.issues, nowIso)
+        options.issues === undefined || context.stop.requested
+          ? 0
+          : await drainIssueWriteback(options.issues, nowIso, { shouldStop })
       const specSupplements =
-        options.issues === undefined
+        options.issues === undefined || context.stop.requested
           ? 0
           : (
               await syncManagedSpecSupplements(options.issues, nowIso, {
+                shouldStop,
                 ...(options.reviewRework === undefined
                   ? {}
                   : { maxPrReworkRounds: options.reviewRework.maxRounds }),

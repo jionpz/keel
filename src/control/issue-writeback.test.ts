@@ -130,6 +130,24 @@ describe('managed Issue 回写投递', () => {
     expect(create).toHaveBeenCalledTimes(1)
   })
 
+  it('在途回写完成后停止，接班实例只投递剩余评论', async () => {
+    const { api, comments } = gateway()
+    await enable()
+    await asRole('keel_control', async (client) => {
+      await enqueueManagedWorkflowWriteback(client, { workflowId, event: 'accepted', now })
+      await enqueueManagedWorkflowWriteback(client, {
+        workflowId,
+        event: 'pr_opened',
+        now,
+        pullRequest: { number: 12, url: 'https://github.example.com/acme/widget/pull/12' },
+      })
+    })
+    expect(await drainIssueWriteback(api, now, { shouldStop: () => comments.length > 0 })).toBe(1)
+    expect(await drainIssueWriteback(api, now)).toBe(1)
+    expect(await drainIssueWriteback(api, now)).toBe(0)
+    expect(comments).toHaveLength(2)
+  })
+
   it('comment 不关闭；comment_and_close 仅在 merged 时关闭且关闭失败不重发评论', async () => {
     const { api, create, close } = gateway()
     await enable('comment')

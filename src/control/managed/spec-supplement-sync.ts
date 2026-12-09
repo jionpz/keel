@@ -311,7 +311,11 @@ export function selectTrustedIntakeSupplements(
 export async function syncManagedSpecSupplements(
   gateway: Pick<IssueGateway, 'listIssueComments' | 'getIssue'>,
   now: string,
-  options: { readonly workflowId?: string; readonly maxPrReworkRounds?: number } = {},
+  options: {
+    readonly workflowId?: string
+    readonly maxPrReworkRounds?: number
+    readonly shouldStop?: () => boolean
+  } = {},
 ): Promise<SpecSupplementSyncResult> {
   const maxRounds = options.maxPrReworkRounds ?? DEFAULT_REVIEW_MAX_ROUNDS
   const workflows = await asRole('keel_control', async (client) => {
@@ -339,6 +343,7 @@ export async function syncManagedSpecSupplements(
 
   const applied: SpecSupplementApplicationItem[] = []
   for (const wf of workflows) {
+    if (options.shouldStop?.()) break
     const issueNumber = parseExternalIssueNumber(wf.external_issue)
     if (issueNumber === null) continue
 

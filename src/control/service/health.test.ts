@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 import { asOwner, closePool } from '../../fact/db.js'
+import { acquireResidentLock } from '../../fact/resident-lock.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import {
   assertServiceSchema,
@@ -103,6 +104,41 @@ beforeEach(clean)
 afterAll(closePool)
 
 describe('service health', () => {
+  it('接管后旧实例的迟到心跳与失锁记录不能覆盖新实例', async () => {
+    const previous = await acquireResidentLock('keel-service')
+    if (!previous?.backendPid) throw new Error('未取得前一实例测试锁')
+    const old = {
+      component: 'service' as const,
+      instanceId: randomUUID(),
+      now: NOW,
+      lockBackendPid: previous.backendPid,
+    }
+    try {
+      await recordServiceHealth({ ...old, status: 'RUNNING' })
+    } finally {
+      await previous.release()
+    }
+    const replacement = await acquireResidentLock('keel-service')
+    if (!replacement?.backendPid) throw new Error('接班实例未取得测试锁')
+    const owner = randomUUID()
+    try {
+      await recordServiceHealth({
+        ...old,
+        instanceId: owner,
+        lockBackendPid: replacement.backendPid,
+        status: 'RUNNING',
+      })
+      await recordServiceHealth({ ...old, status: 'STOPPED' })
+      await recordServiceHealth({ ...old, status: 'BLOCKED', reasonCode: 'RESIDENT_LOCK_LOST' })
+      const row = await asOwner((c) =>
+        c.query("SELECT status,instance_id FROM worker_health WHERE name='service'"),
+      )
+      expect(row.rows).toEqual([{ status: 'RUNNING', instance_id: owner }])
+    } finally {
+      await replacement.release()
+    }
+  })
+
   it('必需角色齐全时返回 healthy，且健康查询不改变队列表和心跳', async () => {
     await recordRequired()
     const before = await asOwner((c) =>

@@ -14,6 +14,7 @@ import type { IssueInfo } from '../fact/github-provider.js'
 import type { RepoRow } from '../ingress/poller.js'
 import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import {
+  buildPollerRuntime,
   cancelManagedIssueWorkflow,
   findManagedIssueWorkflowStatus,
   findManagedRedriveCandidate,
@@ -54,6 +55,26 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
   })
 
   afterAll(closePool)
+
+  it('独立 poller 在启动预检返回缺凭据 host，尚未扫描 issue', async () => {
+    const listIssues = vi.fn()
+    const runtime = await buildPollerRuntime({
+      harness: 'pi',
+      deps: {
+        listRepos: async () =>
+          ['github.com', 'github.example.test'].map((host) => ({
+            id: host,
+            remote_url: `https://${host}/acme/widget.git`,
+            default_branch: 'main',
+            issue_label: 'keel',
+          })),
+        tokenResolver: async (host) => (host === 'github.com' ? 'test-token' : undefined),
+        listIssues,
+      },
+    })
+    expect(runtime.missingHosts).toEqual(['github.example.test'])
+    expect(listIssues).not.toHaveBeenCalled()
+  })
 
   async function seedFixture(
     options: {

@@ -136,6 +136,35 @@ afterEach(() => {
 })
 
 describe('pollOnce · managed 仓库扫描与驱动判定', () => {
+  it('同一 host 上一个仓库被拒绝，仍接单另一个可访问仓库，已见 open 的 Issue 无需回查', async () => {
+    const issueState = vi.fn(async () => ok<IssueState>({ state: 'open', closedAt: null }))
+    const h = harness({
+      listIssues: async (repo) =>
+        repo.id === REPO_A.id ? issueList([listed(11)]) : err(makeError('AUTH_FAILED', 'HTTP 403')),
+    })
+    const report = vi.fn(async () => undefined)
+    await pollOnce(
+      {
+        ...h.deps,
+        reconcile: {
+          ...h.deps.reconcile,
+          issueState,
+          listIngestedTasks: async () =>
+            [REPO_A, REPO_B].map((repo) => ({
+              taskId: repo.id,
+              status: 'READY',
+              externalRef: repo === REPO_A ? 'acme/alpha#11' : 'acme/beta#11',
+              remoteUrl: repo.remote_url,
+            })),
+        },
+      },
+      { hostCredentials: { refresh: async () => true, report } },
+    )
+    expect(h.runCalls.map((req) => req.repoId)).toEqual([REPO_A.id])
+    expect(issueState).not.toHaveBeenCalled()
+    expect(report).toHaveBeenCalledWith([], [REPO_B.id])
+  })
+
   it('截断仓库不触发缺席清理，完整仓库仍独立触发；后续完整扫描才确认缺席', async () => {
     const scanned: { repoId: string; issueNumbers: readonly number[] }[] = []
     let firstScan = true
@@ -321,6 +350,28 @@ describe('对账 · 已关闭 issue 的 workflow', () => {
 })
 
 describe('createDriveScheduler / runPollerForever / interruptibleSleep', () => {
+  it('同名仓库与 Issue 号位于不同 host 时可同时占用两个执行位', async () => {
+    const h = harness()
+    const sched = createDriveScheduler(h.deps, { concurrency: 2 })
+    const first = drive(7)
+    const second = {
+      ...first,
+      input: {
+        ...first.input,
+        repoId: 'enterprise',
+        issueUrl: 'https://github.example.test/acme/alpha/issues/7',
+        managed: {
+          ...first.input.managed,
+          remoteUrl: 'https://github.example.test/acme/alpha.git',
+        },
+      },
+    }
+    expect(sched.schedule(first)).toBe('scheduled')
+    expect(sched.schedule(second)).toBe('scheduled')
+    await sched.drain()
+    expect(h.runCalls).toHaveLength(2)
+  })
+
   it('有界并发限制与在途去重', async () => {
     const gate = deferred<Result<PollIssueOutcome>>()
     const h = harness({
@@ -389,7 +440,7 @@ describe('createDriveScheduler / runPollerForever / interruptibleSleep', () => {
     const d1 = drive(1, 'work')
     const d2 = drive(2, 'work')
     const w1 = drive(3, 'wait')
-    const ordered = orderDrivesForRound([w1, d1, d2], new Map([['acme/alpha#1', 5]]))
+    const ordered = orderDrivesForRound([w1, d1, d2], new Map([[d1.input.issueUrl, 5]]))
     expect(ordered.map((d) => d.externalRef)).toEqual([
       'acme/alpha#2',
       'acme/alpha#1',

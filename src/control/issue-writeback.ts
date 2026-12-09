@@ -368,6 +368,7 @@ export async function drainIssueWriteback(
   options: {
     readonly limit?: number
     readonly maxAttempts?: number
+    readonly shouldStop?: () => boolean
     readonly workflowId?: string
   } = {},
 ): Promise<number> {
@@ -376,6 +377,7 @@ export async function drainIssueWriteback(
   const maxAttempts = options.maxAttempts ?? 5
   const workflowId = options.workflowId ?? null
   for (let index = 0; index < limit; index++) {
+    if (options.shouldStop?.()) break
     const worked = await asRole('keel_control', async (client) => {
       const pending = await client.query<{
         id: string

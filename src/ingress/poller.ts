@@ -158,8 +158,8 @@ export function orderDrivesForRound(
     const pa = rank(a.priority)
     const pb = rank(b.priority)
     if (pa !== pb) return pa - pb
-    const ra = lastScheduledRound.get(a.externalRef) ?? 0
-    const rb = lastScheduledRound.get(b.externalRef) ?? 0
+    const ra = lastScheduledRound.get(a.input.issueUrl) ?? 0
+    const rb = lastScheduledRound.get(b.input.issueUrl) ?? 0
     return ra - rb
   })
 }
@@ -177,10 +177,17 @@ export interface ScanRoundResult {
   readonly drives: readonly DriveRequest[]
   readonly openRefs: ReadonlySet<string>
   readonly stopped: boolean
+  readonly canAccessRemote?: (remoteUrl: string) => boolean
+}
+
+interface PollerHostCredentials {
+  refresh(host: string): Promise<boolean>
+  report(missingHosts: readonly string[], deniedRepoIds: readonly string[]): Promise<void>
 }
 
 export interface PollOnceOptions {
   readonly shouldStop?: () => boolean
+  readonly hostCredentials?: PollerHostCredentials
 }
 
 export async function scanOnce(
@@ -206,6 +213,8 @@ export async function scanOnce(
   stats.repos = repos.length
 
   const claimed = new Set<string>()
+  const access = new Map<string, boolean>()
+  const deniedRepos = new Map<string, string>()
 
   for (const repo of repos) {
     if (shouldStop()) {
@@ -227,6 +236,14 @@ export async function scanOnce(
       continue
     }
     const slug = `${parsed.value.owner}/${parsed.value.repo}`
+    const host = parsed.value.authority ?? parsed.value.host
+    if (opts.hostCredentials !== undefined) {
+      if (!access.has(host)) access.set(host, await opts.hostCredentials.refresh(host))
+      if (!access.get(host)) {
+        stats.skipped += 1
+        continue
+      }
+    }
 
     if (repo.ingress_engine === 'legacy') {
       stats.errors += 1
@@ -258,6 +275,8 @@ export async function scanOnce(
 
     const listed = await deps.listIssues(repo)
     if (!listed.ok) {
+      if (opts.hostCredentials !== undefined && listed.error.kind === 'AUTH_FAILED')
+        deniedRepos.set(repo.remote_url, repo.id)
       stats.errors += 1
       deps.log({
         ts: deps.now(),
@@ -290,7 +309,7 @@ export async function scanOnce(
       repoOpenIssueNumbers.push(issue.number)
 
       const externalRef = `${slug}#${issue.number}`
-      const claimKey = `${repo.id}#${issue.number}`
+      const issueUrl = issueUrlFor(parsed.value, issue.number)
       const visibilityCtx: IntakeVisibilityIssueContext = {
         repoId: repo.id,
         remoteUrl: repo.remote_url,
@@ -300,8 +319,8 @@ export async function scanOnce(
         ...(repo.issue_writeback === undefined ? {} : { issueWriteback: repo.issue_writeback }),
       }
 
-      if (claimed.has(claimKey)) continue
-      claimed.add(claimKey)
+      if (claimed.has(issueUrl)) continue
+      claimed.add(issueUrl)
 
       let managedRedrive: ManagedRedriveCandidate | undefined
       const existingStatus = await deps.managed.workflowStatus(repo.id, externalRef)
@@ -347,7 +366,7 @@ export async function scanOnce(
         externalRef,
         priority: isSystemicFixIssue ? 'urgent' : 'work',
         input: {
-          issueUrl: issueUrlFor(parsed.value, issue.number),
+          issueUrl,
           repoId: repo.id,
           label: repo.issue_label,
           managed: {
@@ -376,7 +395,27 @@ export async function scanOnce(
     if (stopped) break
   }
 
-  return { stats, drives, openRefs: claimed, stopped }
+  if (opts.hostCredentials === undefined) return { stats, drives, openRefs: claimed, stopped }
+  const canAccessRemote = (url: string): boolean => {
+    const target = parseRemoteUrl(url)
+    return (
+      target.ok &&
+      !deniedRepos.has(url) &&
+      access.get(target.value.authority ?? target.value.host) === true
+    )
+  }
+  if (!shouldStop())
+    await opts.hostCredentials.report(
+      [...access].filter(([, ready]) => !ready).map(([host]) => host),
+      [...deniedRepos.values()],
+    )
+  return {
+    stats,
+    drives: drives.filter((req) => canAccessRemote(req.input.managed.remoteUrl)),
+    openRefs: claimed,
+    stopped,
+    canAccessRemote,
+  }
 }
 
 function isActiveBaselineLockWait(error: KeelError): boolean {
@@ -435,7 +474,10 @@ export async function pollOnce(
   const scan = await scanOnce(deps, opts)
   const reconcile: ReconcileStats = scan.stopped
     ? { checked: 0, cancelled: 0, skipped: 0, errors: 0 }
-    : await reconcileClosedIssues(deps.reconcile, scan.openRefs, { shouldStop })
+    : await reconcileClosedIssues(deps.reconcile, scan.openRefs, {
+        shouldStop,
+        canAccessRemote: scan.canAccessRemote,
+      })
   const stats = {
     ...scan.stats,
     ingested: 0,
@@ -520,7 +562,7 @@ export function createDriveScheduler(
   let hasFatal = false
 
   const start = (req: DriveRequest): void => {
-    inFlightRefs.add(req.externalRef)
+    inFlightRefs.add(req.input.issueUrl)
     const run = async (): Promise<void> => {
       try {
         const driven = await deps.runIssue(req.input)
@@ -567,7 +609,7 @@ export function createDriveScheduler(
     const task = run()
     running.add(task)
     void task.finally(() => {
-      inFlightRefs.delete(req.externalRef)
+      inFlightRefs.delete(req.input.issueUrl)
       running.delete(task)
     })
   }
@@ -575,7 +617,7 @@ export function createDriveScheduler(
   return {
     schedule(req) {
       if (shouldStop()) return 'stopped'
-      if (inFlightRefs.has(req.externalRef)) return 'in_flight'
+      if (inFlightRefs.has(req.input.issueUrl)) return 'in_flight'
       if (inFlightRefs.size >= opts.concurrency) return 'at_capacity'
       start(req)
       return 'scheduled'
@@ -643,6 +685,7 @@ export interface RunPollerForeverOptions {
   readonly sleep?: (ms: number, stop: StopToken) => Promise<void>
   readonly stopToken?: StopToken
   readonly concurrency?: number
+  readonly hostCredentials?: PollerHostCredentials
 }
 
 const processSignals: PollerSignalSource = {
@@ -681,11 +724,12 @@ export async function runPollerForever(
   try {
     while (!stop.requested) {
       round += 1
-      const scan = await scanOnce(deps, { shouldStop: () => stop.requested })
+      const scan = await scanOnce(deps, { ...opts, shouldStop: () => stop.requested })
       const reconcile: ReconcileStats = stop.requested
         ? { checked: 0, cancelled: 0, skipped: 0, errors: 0 }
         : await reconcileClosedIssues(deps.reconcile, scan.openRefs, {
             shouldStop: () => stop.requested,
+            canAccessRemote: scan.canAccessRemote,
           })
 
       const safeDetail = createSafeDetail()
@@ -700,7 +744,7 @@ export async function runPollerForever(
         switch (scheduler.schedule(req)) {
           case 'scheduled':
             scheduled += 1
-            lastScheduledRound.set(req.externalRef, round)
+            lastScheduledRound.set(req.input.issueUrl, round)
             break
           case 'at_capacity': {
             deferred += 1
@@ -721,7 +765,7 @@ export async function runPollerForever(
         )
       }
 
-      const activeRefs = new Set(scan.drives.map((req) => req.externalRef))
+      const activeRefs = new Set(scan.drives.map((req) => req.input.issueUrl))
       for (const ref of lastScheduledRound.keys()) {
         if (!activeRefs.has(ref)) lastScheduledRound.delete(ref)
       }

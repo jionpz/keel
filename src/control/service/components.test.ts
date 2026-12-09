@@ -96,6 +96,19 @@ describe('managed 调度', () => {
 })
 
 describe('outbox 回写投递', () => {
+  it('在途对账结束时已请求停止，保留对账结果并由接班实例认领下一个出站动作', async () => {
+    const stop = createStopToken()
+    ticks.reconcileActions.mockImplementationOnce(async () => {
+      stop.request()
+      return ok([{ status: 'SUCCEEDED' }])
+    })
+    const outbox = createOutboxComponent({ deps: {} as ManagedActionGatewayDeps })
+    const result = await outbox.tick?.({ ...context, stop })
+    expect(result?.worked).toBe(true)
+    expect(ticks.runActionOnce).not.toHaveBeenCalled()
+    expect(ticks.drainWriteback).not.toHaveBeenCalled()
+  })
+
   it('注入 issues 网关时每轮 tick 排出待投递 issue_delivery 并记录 writebacks_delivered', async () => {
     const issues = {
       listIssueComments: vi.fn(async () => ok({ comments: [], truncated: false })),
@@ -110,7 +123,9 @@ describe('outbox 回写投递', () => {
     const outbox = createOutboxComponent({ deps, issues })
     const res = await outbox.tick?.(context)
 
-    expect(ticks.drainWriteback).toHaveBeenCalledWith(issues, '2026-12-04T10:00:00.000Z')
+    expect(ticks.drainWriteback).toHaveBeenCalledWith(issues, '2026-12-04T10:00:00.000Z', {
+      shouldStop: expect.any(Function),
+    })
     expect(res).toMatchObject({
       worked: true,
       checkpoint: {
