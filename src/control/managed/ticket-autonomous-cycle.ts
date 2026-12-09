@@ -624,13 +624,14 @@ async function closeSupersededRunningStage(
   claim: ManagedTicketClaim,
   stageId: string,
   reason: string,
+  usage: Usage = DETERMINISTIC_STAGE_ZERO_USAGE,
 ): Promise<void> {
   await withManagedTicketClaim(claim, async (c) => {
     await c.query(
       `UPDATE managed_ticket_stage
        SET status='FAILED',usage=$2::jsonb,error=$3,ended_at=now()
        WHERE id=$1 AND status='RUNNING'`,
-      [stageId, JSON.stringify(ZERO_USAGE), reason],
+      [stageId, JSON.stringify(usage), reason],
     )
   }).catch(() => undefined)
 }
@@ -1220,6 +1221,13 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     clearInterval(controlTimer)
   }
 
+  const observedReviewUsage: Usage =
+    reviewRun === null
+      ? DETERMINISTIC_STAGE_ZERO_USAGE
+      : reviewRun.ok
+        ? reviewRun.value.usage
+        : (reviewRun.usage ?? DETERMINISTIC_STAGE_ZERO_USAGE)
+
   const after = await inspectTicketWorktree(claim.task.worktree_path)
   if (!after.ok || !after.value.clean || after.value.head !== inputCommit) {
     const errKind = !after.ok
@@ -1233,8 +1241,15 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         ? '阶段结束后 worktree 仍有未提交改动'
         : `工作区 HEAD ${after.value.head} 偏离输入提交 ${inputCommit}`
     if (verifyBranch !== null && reviewBranch !== null) {
-      await closeSupersededRunningStage(claim, reviewBranch.stageId, errKind)
-      return failStage(claim, verifyBranch.stageId, errKind, ZERO_USAGE, true, errDetail)
+      await closeSupersededRunningStage(claim, reviewBranch.stageId, errKind, observedReviewUsage)
+      return failStage(
+        claim,
+        verifyBranch.stageId,
+        errKind,
+        DETERMINISTIC_STAGE_ZERO_USAGE,
+        true,
+        errDetail,
+      )
     }
     const active = verifyBranch ?? reviewBranch
     if (active !== null) {
@@ -1353,7 +1368,12 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         if (persistedReview.ok) return
       }
     }
-    await closeSupersededRunningStage(claim, reviewBranch.stageId, 'SUPERSEDED_BY_PARALLEL_VERIFY')
+    await closeSupersededRunningStage(
+      claim,
+      reviewBranch.stageId,
+      'SUPERSEDED_BY_PARALLEL_VERIFY',
+      observedReviewUsage,
+    )
   }
 
   // 第一步：结算 verify 分支（若本轮执行了 verify）
@@ -1364,6 +1384,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
           claim,
           reviewBranch.stageId,
           'SUPERSEDED_BY_VERIFY_PERMISSION',
+          observedReviewUsage,
         )
       }
       return failStage(
@@ -1631,6 +1652,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
           claim,
           reviewBranch.stageId,
           'SUPERSEDED_BY_VERIFY_FAILURE',
+          observedReviewUsage,
         )
       }
       const verifyGate = await validateVerifyStageResult({
@@ -1681,13 +1703,23 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     })
     if (!verifyGate.ok) {
       if (reviewBranch !== null) {
-        await closeSupersededRunningStage(claim, reviewBranch.stageId, 'SUPERSEDED_BY_VERIFY_GATE')
+        await closeSupersededRunningStage(
+          claim,
+          reviewBranch.stageId,
+          'SUPERSEDED_BY_VERIFY_GATE',
+          observedReviewUsage,
+        )
       }
       return verifyGate
     }
     if (verifyGate.value !== null) {
       if (reviewBranch !== null) {
-        await closeSupersededRunningStage(claim, reviewBranch.stageId, 'SUPERSEDED_BY_VERIFY_GATE')
+        await closeSupersededRunningStage(
+          claim,
+          reviewBranch.stageId,
+          'SUPERSEDED_BY_VERIFY_GATE',
+          observedReviewUsage,
+        )
       }
       return resumeAfterDecision(worker, ok(verifyGate.value), claim.task.id)
     }

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -30,7 +31,10 @@ export const runProjectChecks: ProjectVerificationRunner = async (input) => {
   const signal = input.signal === undefined ? timeout : AbortSignal.any([input.signal, timeout])
   for (const check of input.checks) {
     if (signal.aborted) return err(makeError('RUN_TIMEOUT', '项目验证命令未全部执行'))
-    const tmpdirPath = await mkdtemp(join(tmpdir(), 'keel-project-check-tmp-'))
+    // macOS 默认 tmpdir()（/var/folders/.../T）长达 ~49 字节，叠加长前缀会导致被测项目创建的 Unix Domain Socket 超出 sockaddr_un.sun_path 104 字节硬上限（listen EINVAL）。
+    const baseTmpDir =
+      process.platform !== 'win32' && tmpdir().length > 24 && existsSync('/tmp') ? '/tmp' : tmpdir()
+    const tmpdirPath = await mkdtemp(join(baseTmpDir, 'kpct-'))
     try {
       const [program, ...args] = check.argv
       if (program === undefined) {
