@@ -163,77 +163,77 @@ export async function enqueueRuntimeUpgradeInTx(
   c: PoolClient,
   input: EnqueueRuntimeUpgradeInput,
 ): Promise<EnqueueRuntimeUpgradeResult> {
-  const byKey = await c.query<Record<string, unknown>>(
-    'SELECT * FROM managed_runtime_upgrade WHERE idempotency_key=$1 FOR UPDATE',
-    [input.idempotencyKey],
-  )
-  if (byKey.rows[0] !== undefined) {
-    return { kind: 'existing_idempotent', row: mapUpgradeRow(byKey.rows[0]) }
+  let row: RuntimeUpgradeRow
+  while (true) {
+    const match = await c.query<Record<string, unknown>>(
+      `SELECT * FROM managed_runtime_upgrade
+       WHERE idempotency_key=$1 OR (component=$2 AND status=ANY($3::text[]))
+       ORDER BY (idempotency_key=$1) DESC LIMIT 1 FOR UPDATE`,
+      [input.idempotencyKey, input.component, [...ACTIVE_RUNTIME_UPGRADE_STATUSES]],
+    )
+    if (match.rows[0] !== undefined) {
+      const existing = mapUpgradeRow(match.rows[0])
+      return existing.idempotency_key === input.idempotencyKey
+        ? { kind: 'existing_idempotent', row: existing }
+        : { kind: 'active_conflict', activeRow: existing }
+    }
+
+    const prevCount = await c.query<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt FROM managed_runtime_upgrade
+       WHERE ($1::uuid IS NOT NULL AND incident_id=$1)
+          OR (component=$2 AND fix_merge_sha=$3)`,
+      [input.incidentId ?? null, input.component, input.fixMergeSha.toLowerCase()],
+    )
+    const attempt = Number(prevCount.rows[0]?.cnt ?? '0') + 1
+
+    const id = randomUUID()
+    const inserted = await c.query<Record<string, unknown>>(
+      `INSERT INTO managed_runtime_upgrade (
+        id, idempotency_key, incident_id, component, target_repo_id, target_repo_authority,
+        fix_pr_number, fix_merge_sha, from_version, from_commit, from_digest,
+        to_version, to_commit, to_digest, artifact_ref, artifact_sha256,
+        authorization_policy_id, authorization_digest, status, attempt, max_attempts,
+        rollback_snapshot, created_at, updated_at
+      ) VALUES (
+        $1,$2,$3,$4,$5,$6,
+        $7,$8,$9,$10,$11,
+        $12,$13,$14,$15,$16,
+        $17,$18,'REQUESTED',$19,$20,
+        $21::jsonb,$22::timestamptz,$22::timestamptz
+      ) ON CONFLICT DO NOTHING RETURNING *`,
+      [
+        id,
+        input.idempotencyKey,
+        input.incidentId ?? null,
+        input.component,
+        input.targetRepoId ?? null,
+        input.targetRepoAuthority,
+        input.fixPrNumber ?? null,
+        input.fixMergeSha.toLowerCase(),
+        input.fromVersion ?? null,
+        input.fromCommit ?? null,
+        input.fromDigest ?? null,
+        input.toVersion,
+        input.toCommit.toLowerCase(),
+        input.toDigest,
+        input.artifactRef,
+        input.artifactSha256.toLowerCase(),
+        input.authorizationPolicyId,
+        input.authorizationDigest,
+        attempt,
+        input.maxAttempts ?? 2,
+        input.rollbackSnapshot === undefined || input.rollbackSnapshot === null
+          ? null
+          : JSON.stringify(input.rollbackSnapshot),
+        input.now,
+      ],
+    )
+    if (inserted.rows[0] !== undefined) {
+      row = mapUpgradeRow(inserted.rows[0])
+      break
+    }
+    // 未提交的竞争请求对上一次查询不可见。唯一索引裁定后，重新读取已提交的胜者。
   }
-
-  const active = await c.query<Record<string, unknown>>(
-    `SELECT * FROM managed_runtime_upgrade
-     WHERE component=$1 AND status = ANY($2::text[])
-     ORDER BY created_at ASC
-     LIMIT 1
-     FOR UPDATE`,
-    [input.component, [...ACTIVE_RUNTIME_UPGRADE_STATUSES]],
-  )
-  if (active.rows[0] !== undefined) {
-    return { kind: 'active_conflict', activeRow: mapUpgradeRow(active.rows[0]) }
-  }
-
-  const prevCount = await c.query<{ cnt: string }>(
-    `SELECT count(*)::text AS cnt FROM managed_runtime_upgrade
-     WHERE ($1::uuid IS NOT NULL AND incident_id=$1)
-        OR (component=$2 AND fix_merge_sha=$3)`,
-    [input.incidentId ?? null, input.component, input.fixMergeSha.toLowerCase()],
-  )
-  const attempt = Number(prevCount.rows[0]?.cnt ?? '0') + 1
-
-  const id = randomUUID()
-  const inserted = await c.query<Record<string, unknown>>(
-    `INSERT INTO managed_runtime_upgrade (
-      id, idempotency_key, incident_id, component, target_repo_id, target_repo_authority,
-      fix_pr_number, fix_merge_sha, from_version, from_commit, from_digest,
-      to_version, to_commit, to_digest, artifact_ref, artifact_sha256,
-      authorization_policy_id, authorization_digest, status, attempt, max_attempts,
-      rollback_snapshot, created_at, updated_at
-    ) VALUES (
-      $1,$2,$3,$4,$5,$6,
-      $7,$8,$9,$10,$11,
-      $12,$13,$14,$15,$16,
-      $17,$18,'REQUESTED',$19,$20,
-      $21::jsonb,$22::timestamptz,$22::timestamptz
-    ) RETURNING *`,
-    [
-      id,
-      input.idempotencyKey,
-      input.incidentId ?? null,
-      input.component,
-      input.targetRepoId ?? null,
-      input.targetRepoAuthority,
-      input.fixPrNumber ?? null,
-      input.fixMergeSha.toLowerCase(),
-      input.fromVersion ?? null,
-      input.fromCommit ?? null,
-      input.fromDigest ?? null,
-      input.toVersion,
-      input.toCommit.toLowerCase(),
-      input.toDigest,
-      input.artifactRef,
-      input.artifactSha256.toLowerCase(),
-      input.authorizationPolicyId,
-      input.authorizationDigest,
-      attempt,
-      input.maxAttempts ?? 2,
-      input.rollbackSnapshot === undefined || input.rollbackSnapshot === null
-        ? null
-        : JSON.stringify(input.rollbackSnapshot),
-      input.now,
-    ],
-  )
-  const row = mapUpgradeRow(inserted.rows[0] as Record<string, unknown>)
   await recordRuntimeUpgradeEventInTx(c, {
     upgradeId: row.id,
     type: 'RuntimeUpgradeRequested',
