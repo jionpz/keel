@@ -6,6 +6,9 @@ const MAX_ALLOWED_TEST_WORKERS = 16
 const BYTES_PER_TEST_WORKER = 1024 ** 3
 export const DEFAULT_TEST_DATABASE_URL = 'postgres://localhost/keel_test'
 
+/** globalSetup 写入、worker 读取：本次 vitest 主进程 PID，用来区分同一工作树内的并发运行 (#452) */
+export const RUN_PID_ENV = 'KEEL_TEST_RUN_PID'
+
 /**
  * 解析测试并发 worker 数。
  *
@@ -55,31 +58,77 @@ export function withDatabaseName(connectionUrl: string, databaseName: string): s
 }
 
 /**
- * 工作树标识：同一台机器上多个工作树并发跑测试时，worker 库名必须互不相同，
- * 否则一方 globalSetup 的 DROP ... WITH (FORCE) 会删掉另一方正在用的库。
- *
- * 已知限制：该标识只区分不同工作树。同一工作树内并发启动两次 vitest 仍会互删库
- * （实测约 461 个用例失败），因此同一工作树内请串行跑测试。按 PID 隔离需配套
- * 残留库清理，暂不实现。
+ * 工作树标识：不同工作树的 worker 库名互不相同。
+ * 同一工作树内的并发运行再由 run PID 区分，见 {@link workerDatabaseName}。
  */
 export function worktreeTag(root: string = process.cwd()): string {
   return createHash('sha256').update(root).digest('hex').slice(0, 8)
 }
 
+function normalizePositiveInt(value: number | string, label: string): string {
+  const id = String(value).trim()
+  if (!/^[1-9]\d*$/.test(id)) {
+    throw new Error(`${label} 必须是正整数，当前为：${value}`)
+  }
+  return id
+}
+
+/** 本工作树全部 worker 库共享的前缀；用于启动时扫描残留库 */
+export function worktreeDatabasePrefix(baseDbName: string, tag: string = worktreeTag()): string {
+  return `${baseDbName}_${tag}_p`
+}
+
+/**
+ * worker 库名：`<base>_<worktreeTag>_p<runPid>_w<poolId>`。
+ *
+ * runPid 是 vitest 主进程 PID，保证同一工作树内并发启动的两次 vitest 不会互删库 (#452)。
+ */
 export function workerDatabaseName(
   baseDbName: string,
   poolId: number | string,
+  runPid: number | string,
   tag: string = worktreeTag(),
 ): string {
-  const id = String(poolId).trim()
-  if (!/^[1-9]\d*$/.test(id)) {
-    throw new Error(`worker poolId 必须是正整数，当前为：${poolId}`)
+  const id = normalizePositiveInt(poolId, 'worker poolId')
+  const pid = normalizePositiveInt(runPid, 'run PID')
+  const name = `${worktreeDatabasePrefix(baseDbName, tag)}${pid}_w${id}`
+  if (Buffer.byteLength(name) > 63) {
+    throw new Error(`worker 库名超过 Postgres 63 字节限制：${name}`)
   }
-  return `${baseDbName}_${tag}_w${id}`
+  return name
 }
 
-export function workerDatabaseUrl(connectionUrl: string, poolId: number | string): string {
-  return withDatabaseName(connectionUrl, workerDatabaseName(parseDatabaseName(connectionUrl), poolId))
+export function workerDatabaseUrl(
+  connectionUrl: string,
+  poolId: number | string,
+  runPid: number | string,
+): string {
+  return withDatabaseName(
+    connectionUrl,
+    workerDatabaseName(parseDatabaseName(connectionUrl), poolId, runPid),
+  )
+}
+
+/** 从本工作树的 worker 库名中解析出 run PID；不属于本工作树或格式不符时返回 null */
+export function parseRunPid(
+  databaseName: string,
+  baseDbName: string,
+  tag: string = worktreeTag(),
+): number | null {
+  const prefix = worktreeDatabasePrefix(baseDbName, tag)
+  if (!databaseName.startsWith(prefix)) return null
+  const match = /^([1-9]\d*)_w[1-9]\d*$/.exec(databaseName.slice(prefix.length))
+  return match ? Number.parseInt(match[1] as string, 10) : null
+}
+
+/** 进程是否仍存活；EPERM 说明进程存在但属于他人，按存活处理以免误删 */
+export function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
 }
 
 export function quotePgIdentifier(identifier: string): string {
