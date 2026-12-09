@@ -75,6 +75,23 @@ describe('managed ticket Harness 生命周期', () => {
     })
   })
 
+  it('execute 达到上限的详情记录重复查询种类和次数', async () => {
+    const adapter = recordingAdapter({
+      ...timedOut,
+      status: 'FAILED',
+      exhausted_limit: 'max_turns',
+      repeated_probe: { kind: 'workspace_query', turns: 5 },
+    })
+    const out = await ticketWorkerFromAdapter(adapter).run(stageInput('execute'))
+    expect(out).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'RUN_TURN_LIMIT',
+        detail: expect.stringContaining('连续 5 轮成功查询工作区状态'),
+      },
+      usage: timedOut.usage,
+    })
+  })
   it('区分 post_validate JSON 提取失败与底层 harness 异常终止 (#311)', async () => {
     const markdownAdapter = recordingAdapter({
       ...timedOut,

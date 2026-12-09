@@ -12,9 +12,12 @@
 
 import type {
   ExhaustedRunLimit,
+  RepeatedProbe,
   ProgressEvent as RunProgressEvent,
 } from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
+
+import { ClaudeProbeHistory } from './claude-code-probes.js'
 
 export type ClaudeProgressKind = 'system' | 'assistant' | 'message_update' | 'result'
 
@@ -39,6 +42,7 @@ export interface ParsedClaudeRun {
   readonly sawResult: boolean
   /** 文档：失败也可能打在 stdout 的 result 上 */
   readonly isError: boolean
+  readonly repeatedProbe: RepeatedProbe | null
   readonly exhaustedLimit: ExhaustedRunLimit | null
 }
 
@@ -48,6 +52,7 @@ interface ClaudeUsage {
 }
 
 interface ClaudeAssistantMessage {
+  content?: unknown
   id?: unknown
   usage?: ClaudeUsage
 }
@@ -102,6 +107,7 @@ function sumAssistantUsage(byMessage: ReadonlyMap<string, MessageUsage>): Usage 
  * 并在不丢失前置 `system/init` 会话 ID 的前提下记录会话变更；`end()` 返回终态结果。
  */
 export class ClaudeStreamParser {
+  private readonly probes = new ClaudeProbeHistory()
   private buffer = ''
   private sessionRef: string | null = null
   private readonly sessionRefsObserved: string[] = []
@@ -159,6 +165,7 @@ export class ClaudeStreamParser {
       sawResult: this.sawResult,
       isError: this.isError,
       exhaustedLimit: this.exhaustedLimit,
+      repeatedProbe: this.probes.longest(),
     }
   }
 
@@ -225,6 +232,8 @@ export class ClaudeStreamParser {
     }
 
     this.observeSessionRef(e.session_id)
+    if (e.parent_tool_use_id == null && (e.type === 'assistant' || e.type === 'user'))
+      this.probes.observe(e.type, e.session_id, e.message?.id, e.message?.content)
 
     if (e.type === 'assistant') {
       const scope = streamScope(e)
