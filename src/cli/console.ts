@@ -33,6 +33,7 @@ import {
   CHECK_REOBSERVATION_CATEGORY,
   overrideManagedTicketDecision,
 } from '../control/managed/decision-store.js'
+import { queryOwnerDecisionCards } from '../control/managed/owner-decision-card.js'
 import {
   type ManagedPrDecisionKind,
   resolveManagedPrDecision,
@@ -112,6 +113,7 @@ const WORKFLOW_NODE_SELECT = `
          ct.pr_number, ct.pr_url, ct.status AS check_status,
          ao.outbox_status, ao.outbox_action,
          t.last_error AS ticket_error, d.status AS decision_status,
+         t.pending_decision_id, t.pending_decision_revision,
          d.question AS decision_question, d.action_category AS decision_category,
          COALESCE(s.run_count, 0)::int AS run_count,
          s.stage AS latest_stage, s.status AS stage_status,
@@ -393,8 +395,15 @@ const WORKFLOWS_WATERMARK_SQL = `
     (SELECT count(*)::text FROM public.repo)
   ) AS watermark`
 
-function computeFallbackWatermark(workflows: readonly Row[], repos: readonly Row[]): string {
-  return createHash('sha1').update(JSON.stringify({ workflows, repos })).digest('hex').slice(0, 20)
+function computeFallbackWatermark(
+  workflows: readonly Row[],
+  repos: readonly Row[],
+  ownerCards: Awaited<ReturnType<typeof queryOwnerDecisionCards>>,
+): string {
+  return createHash('sha1')
+    .update(JSON.stringify({ workflows, repos, ownerCards }))
+    .digest('hex')
+    .slice(0, 20)
 }
 
 export type Row = Record<string, unknown>
@@ -1506,6 +1515,8 @@ export function createConsoleHandler(
                 autonomy: {
                   protocol_version: autonomyReport.protocol_version,
                   verdict: autonomyReport.verdict,
+                  verdict_scope: autonomyReport.verdict_scope,
+                  merged_original_issues: autonomyReport.merged_original_issues,
                   single_version_certification: autonomyReport.single_version_certification,
                   version_cohorts: autonomyReport.version_cohorts.map((v) => ({
                     release_key: v.release_key,
@@ -1594,24 +1605,14 @@ export function createConsoleHandler(
         const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(500, limitRaw)) : 200
         const offset = Number.isFinite(offsetRaw) ? Math.max(0, offsetRaw) : 0
         const since = url.searchParams.get('since')?.trim() || null
-        let precomputedWatermark: string | null = null
-        if (since !== null) {
-          const wmProbe = await deps.query(WORKFLOWS_WATERMARK_SQL, [])
-          const wmValue = wmProbe[0]?.watermark
-          if (typeof wmValue === 'string' && wmValue !== '') {
-            precomputedWatermark = wmValue
-            if (wmValue === since) {
-              sendJson(res, 200, {
-                projection: 'jstack-managed-v1',
-                unchanged: true,
-                watermark: wmValue,
-              })
-              return
-            }
-          }
+        // 先取水位，列表与待决卡读取期间发生的变化会在下一次轮询重读。
+        const wmRows = await deps.query(WORKFLOWS_WATERMARK_SQL, [])
+        const dbWatermark = wmRows[0]?.watermark
+        if (since !== null && dbWatermark === since) {
+          sendJson(res, 200, { projection: 'jstack-managed-v1', unchanged: true, watermark: since })
+          return
         }
-
-        const [rows, repos, wmRows] = await Promise.all([
+        const [rows, repos, ownerDecisionCards] = await Promise.all([
           deps.query(
             `SELECT w.id, w.repo_id, r.remote_url AS repo, r.provider AS repo_provider,
                     w.status, w.current_graph_version,
@@ -1653,17 +1654,12 @@ export function createConsoleHandler(
              ORDER BY remote_url, id`,
             [],
           ),
-          precomputedWatermark === null
-            ? deps.query(WORKFLOWS_WATERMARK_SQL, [])
-            : Promise.resolve([]),
+          queryOwnerDecisionCards(deps.query),
         ])
-        const dbWatermark =
-          precomputedWatermark ??
-          (typeof wmRows[0]?.watermark === 'string' ? wmRows[0].watermark : null)
         const watermark =
-          dbWatermark !== null && dbWatermark !== ''
+          typeof dbWatermark === 'string' && dbWatermark !== ''
             ? dbWatermark
-            : computeFallbackWatermark(rows, repos)
+            : computeFallbackWatermark(rows, repos, ownerDecisionCards)
         if (since !== null && watermark === since) {
           sendJson(res, 200, {
             projection: 'jstack-managed-v1',
@@ -1678,6 +1674,7 @@ export function createConsoleHandler(
           workflows: rows,
           repos,
           work_items: projectWorkItems(rows as unknown as readonly WorkflowRecord[]),
+          owner_decision_cards: ownerDecisionCards,
           pagination: {
             limit,
             offset,

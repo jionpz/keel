@@ -17,7 +17,13 @@ import {
 import type { ServiceComponent, ServiceSignalSource } from '../control/service/runtime.js'
 import { asOwner, asRole, closePool } from '../fact/db.js'
 import { GitHubProvider } from '../fact/github-provider.js'
-import type { ResidentLock, ResidentRole } from '../fact/resident-lock.js'
+import {
+  acquireResidentLock,
+  RESIDENT_LOCK_CLASS_ID,
+  RESIDENT_LOCK_OBJ_IDS,
+  type ResidentLock,
+  type ResidentRole,
+} from '../fact/resident-lock.js'
 import type { DelegationPolicyVersion } from '../generated/managed.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../test-support/route-test-utils.js'
 import { SERVICE_HELP, serveMain } from './service.js'
@@ -354,7 +360,7 @@ describe('serveMain', () => {
     expect(lines.join('\n')).toContain('ingress 扫描 managed 仓库')
   })
 
-  it('以 --no-ingress 启动统一服务，获取两把锁并在信号后释放', async () => {
+  it('以 --no-ingress 启动统一服务，仅获取服务锁并在信号后释放', async () => {
     const signals = new FakeSignals()
     const roles: ResidentRole[] = []
     const released: ResidentRole[] = []
@@ -392,6 +398,282 @@ describe('serveMain', () => {
     }
     expect(roles).toEqual(['keel-service'])
     expect(released.sort()).toEqual(['keel-service'])
+  })
+
+  it.each(['keel-service', 'poller'] as const)(
+    '%s 锁会话断开后停止认领并以非零码退出',
+    async (role) => {
+      const signals = new FakeSignals()
+      let stopped: (() => boolean) | undefined
+      let finishTick: (() => void) | undefined
+      const inFlight = new Promise<void>((resolve) => {
+        finishTick = resolve
+      })
+      let ticks = 0
+      const prior = process.exitCode
+      process.exitCode = undefined
+      const running = serveMain(['--harness', 'pi'], {
+        worker: dummyWorker,
+        signals,
+        components: [
+          {
+            name: 'managed',
+            intervalMs: 1,
+            async tick({ stop }) {
+              ticks++
+              stopped = () => stop.requested
+              await inFlight
+              return { worked: true }
+            },
+          },
+        ],
+        closePool: async () => undefined,
+      })
+      try {
+        await waitUntil('在途 tick 已启动', () => ticks === 1)
+        const terminated = await asOwner((c) =>
+          c.query(
+            `SELECT pg_terminate_backend(pid) AS terminated FROM pg_locks
+         WHERE locktype='advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+           AND classid=$1::oid AND objid=$2::oid AND objsubid=2 AND granted`,
+            [RESIDENT_LOCK_CLASS_ID, RESIDENT_LOCK_OBJ_IDS[role]],
+          ),
+        )
+        expect(terminated.rows).toEqual([{ terminated: true }])
+        await waitUntil('失锁触发停止令牌', () => stopped?.() === true, 1500)
+        finishTick?.()
+        await running
+        expect(ticks).toBe(1)
+        expect(process.exitCode).toBe(1)
+        const row = await asOwner((c) =>
+          c.query("SELECT status, reason_code FROM worker_health WHERE name='service'"),
+        )
+        expect(row.rows).toEqual([{ status: 'BLOCKED', reason_code: 'RESIDENT_LOCK_LOST' }])
+      } finally {
+        signals.emit('SIGTERM')
+        finishTick?.()
+        await running
+        process.exitCode = prior
+      }
+    },
+  )
+
+  it('锁连接未报告断开时，主动核验也能唤醒空闲调度器', async () => {
+    const signals = new FakeSignals()
+    const prior = process.exitCode
+    process.exitCode = undefined
+    let held = true
+    const running = serveMain(['--harness', 'pi', '--no-ingress', '--heartbeat-ms', '10'], {
+      worker: dummyWorker,
+      signals,
+      acquireLock: async (role) => ({
+        role,
+        verifyHeld: async () => held,
+        release: async () => undefined,
+      }),
+      components: [
+        {
+          name: 'managed',
+          intervalMs: 60_000,
+          async tick() {
+            held = false
+            return { worked: false }
+          },
+        },
+      ],
+      closePool: async () => undefined,
+    })
+    try {
+      await waitUntil('核验失败触发退出', () => process.exitCode === 1, 2500)
+      await running
+      expect(held).toBe(false)
+    } finally {
+      signals.emit('SIGTERM')
+      await running
+      process.exitCode = prior
+    }
+  })
+
+  it('竞争服务锁失败的进程不能覆盖持锁实例的健康记录', async () => {
+    const lock = await acquireResidentLock('keel-service')
+    if (lock === null) throw new Error('测试实例未能持锁')
+    const owner = randomUUID()
+    const prior = process.exitCode
+    try {
+      await asOwner((c) =>
+        c.query(
+          "INSERT INTO worker_health(name,last_seen_at,status,instance_id) VALUES ('service',now(),'RUNNING',$1)",
+          [owner],
+        ),
+      )
+      process.exitCode = undefined
+      await serveMain(['--no-ingress', '--harness', 'pi'], {
+        worker: dummyWorker,
+        closePool: async () => undefined,
+      })
+      expect(process.exitCode).toBe(1)
+      const row = await asOwner((c) =>
+        c.query("SELECT status,instance_id FROM worker_health WHERE name='service'"),
+      )
+      expect(row.rows).toEqual([{ status: 'RUNNING', instance_id: owner }])
+    } finally {
+      await lock.release()
+      process.exitCode = prior
+    }
+  })
+
+  it.each(['startup', 'shutdown'] as const)(
+    '在 %s 期间丢失仍需持有的锁也以非零码退出',
+    async (phase) => {
+      const signals = new FakeSignals()
+      const released: ResidentRole[] = []
+      let loseServiceLock: (() => void) | undefined
+      const tick = vi.fn(async () => {
+        signals.emit('SIGTERM')
+        return { worked: false }
+      })
+      const prior = process.exitCode
+      process.exitCode = undefined
+      try {
+        await serveMain(['--harness', 'pi'], {
+          worker: dummyWorker,
+          signals,
+          closePool: async () => undefined,
+          components: [{ name: 'managed', intervalMs: 1, tick }],
+          acquireLock: async (role, options) => {
+            if (role === 'keel-service')
+              loseServiceLock = () => options?.onLost?.('connection ended')
+            else if (phase === 'startup') loseServiceLock?.()
+            return {
+              role,
+              async release() {
+                released.push(role)
+                if (role === 'poller' && phase === 'shutdown') loseServiceLock?.()
+              },
+            }
+          },
+        })
+        expect(process.exitCode).toBe(1)
+        expect(tick).toHaveBeenCalledTimes(phase === 'startup' ? 0 : 1)
+        expect(released).toEqual(['poller', 'keel-service'])
+        const row = await asOwner((c) =>
+          c.query("SELECT status, reason_code FROM worker_health WHERE name='service'"),
+        )
+        expect(row.rows).toEqual([{ status: 'BLOCKED', reason_code: 'RESIDENT_LOCK_LOST' }])
+      } finally {
+        process.exitCode = prior
+      }
+    },
+  )
+
+  it('默认 ingress 按 host 隔离缺凭据的扫描与关闭对账，在同一实例中恢复', async () => {
+    const signals = new FakeSignals()
+    const enterprise = 'github.example.test:8443'
+    const repos = ['github.com', enterprise].map((host, i) => ({
+      id: `repo-${i}`,
+      remote_url: `https://${host}/acme/widget-${i}.git`,
+      default_branch: 'main',
+      issue_label: 'keel',
+    }))
+    let enterpriseToken: string | undefined
+    let denied = 0
+    const provider = new GitHubProvider({
+      tokenResolver: async (host) => {
+        if (host === 'github.com') return 'test-public'
+        if (host === enterprise && enterpriseToken !== undefined) return enterpriseToken
+        throw new Error('unavailable')
+      },
+      fetchFn: async (url, init) => {
+        const host = new URL(String(url)).host
+        const auth = new Headers(init?.headers).get('authorization')
+        if (host === enterprise && auth !== 'Bearer test-restored') {
+          denied++
+          return new Response(null, { status: 401 })
+        }
+        return Response.json([{ number: 1, title: 'fixture', state: 'open', labels: ['keel'] }])
+      },
+    })
+    const scanned = new Set<string>()
+    const driven = new Set<string>()
+    const reconciled = new Set<string>()
+    const health = async () =>
+      (
+        await asOwner((c) =>
+          c.query('SELECT name, status, reason_code, checkpoint, instance_id FROM worker_health'),
+        )
+      ).rows
+    const prior = process.exitCode
+    process.exitCode = undefined
+    const running = serveMain(
+      ['--harness', 'pi', '--workers', '0', '--ingress-interval', '20', '--heartbeat-ms', '10'],
+      {
+        worker: dummyWorker,
+        signals,
+        provider,
+        closePool: async () => undefined,
+        pollerDeps: {
+          listRepos: async () => repos,
+          listIssues: async (repo) => {
+            scanned.add(repo.id)
+            return provider.listOpenIssues(repo.remote_url, repo.issue_label)
+          },
+          managedPreflight: async () => ok({ routePackagePath: 'test-route', scopePaths: ['*'] }),
+          managedWorkflowStatus: async () => undefined,
+          runManagedIssue: async (input) => {
+            driven.add(input.repoId)
+            return ok({ created: true })
+          },
+          listIngestedTasks: async () =>
+            repos.map((repo) => ({
+              taskId: repo.id,
+              status: 'RUNNING',
+              externalRef: 'acme/widget#2',
+              remoteUrl: repo.remote_url,
+            })),
+          issueState: async (url) => {
+            reconciled.add(url)
+            return ok({ state: 'open', closedAt: null })
+          },
+          log: () => undefined,
+        },
+      },
+    )
+    try {
+      await waitUntil(
+        '健康 host 已完成接单与对账',
+        () => driven.size > 0 && reconciled.size > 0,
+        2500,
+      )
+      expect([...scanned]).toEqual(['repo-0'])
+      expect([...driven]).toEqual(['repo-0'])
+      expect([...reconciled]).toEqual([repos[0]?.remote_url])
+      const rows = await health()
+      const service = rows.find((row) => row.name === 'service')
+      expect(service?.status).toBe('RUNNING')
+      expect(rows.find((row) => row.name === 'ingress')).toMatchObject({
+        status: 'DEGRADED',
+        reason_code: 'AUTH_FAILED',
+        checkpoint: { missing_hosts: [enterprise] },
+      })
+      enterpriseToken = 'test-expired'
+      await waitUntil('被拒凭据在后续轮次重新核验', () => denied >= 2)
+      expect([...driven]).toEqual(['repo-0'])
+      expect([...reconciled]).toEqual([repos[0]?.remote_url])
+      expect((await health()).find((row) => row.name === 'ingress')?.status).toBe('DEGRADED')
+      enterpriseToken = 'test-restored'
+      await waitUntil('已恢复 host 加入后续轮次', () => driven.size === 2 && reconciled.size === 2)
+      const recovered = await health()
+      expect(recovered.find((row) => row.name === 'ingress')).toMatchObject({
+        status: 'RUNNING',
+        reason_code: null,
+        instance_id: service?.instance_id,
+      })
+      expect(process.exitCode).toBeUndefined()
+    } finally {
+      signals.emit('SIGTERM')
+      await running
+      process.exitCode = prior
+    }
   })
 
   it('端到端：打目标 label -> remote_mirror 创建 workflow -> 推进至 PR_READY/DONE 并完成 issue 回写', async () => {

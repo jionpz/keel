@@ -90,6 +90,12 @@ request 的 `attempt_id` 指向产生问题的 `managed_attempt`，把决策尝�
 答复选项按文案语义判断：停止类选项转 `CANCELLED`；must-stop 只有明确批准/允许/
 继续的选项才回到 `READY`，未知文案 fail closed，不按固定选项 ID 放行。
 
+## 集中拍板
+
+`keel status` 和控制台拍板中心共用 `queryOwnerDecisionCards`。每次查询只读取 ticket 当前绑定且状态为 `WAITING_HUMAN` 的请求修订。PR 降级卡的分组依据是仓库、动作类别、命中规则、完整原因和全部命中文件。展示问题中的 PR 号、分支和提交可因任务而异。首次修订的旧降级记录可用已有原因和文件集合归组；缺少匹配请求的降级证据时单列。
+
+每张卡列出成员的 task、request id、revision 和已绑定的 PR / head SHA。逐条答复仍走原有决策入口，`decision_key`、审批证据与网关校验独立于展示分组。处理一项后，下一次查询仍列出组内其余待决请求。
+
 ## 人工覆盖与纠正
 
 - 天问委派后任务进入 `READY`，runtime 下一轮自动继续。

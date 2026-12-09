@@ -115,13 +115,14 @@ function autonomyVerdictMeta(verdict: StatsAutonomySummary['verdict']): {
   readonly label: string
   readonly color: string
 } {
-  if (verdict === 'PASSED') return { label: '已达标 99% 自治', color: 'success' }
+  if (verdict === 'PASSED') return { label: '交付达标', color: 'success' }
   if (verdict === 'BELOW_TARGET') return { label: '未达标需收敛', color: 'error' }
   return { label: '样本积累中', color: 'warning' }
 }
 
 function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomySummary }) {
   const cohort = autonomy.authorized_cohort
+  const merges = autonomy.merged_original_issues?.production_all_issues
   const verdictMeta = autonomyVerdictMeta(autonomy.verdict)
   const minTasks = autonomy.thresholds?.min_authorized_tasks ?? 300
   const minDays = autonomy.thresholds?.min_window_days ?? 30
@@ -157,7 +158,29 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
     <section className="keel-autonomy-panel" data-testid="autonomy-readiness-panel">
       <div className="keel-autonomy-head">
         <Space size={8} wrap>
-          <span className="keel-autonomy-title">99% 自治就绪度（近 {windowDays} 天窗口）</span>
+          <span className="keel-autonomy-title">生产 Issue 按期无人合并率</span>
+          <strong className="mono tabular">
+            {merges?.on_time_rate == null ? '—' : fmtPct(merges.on_time_rate)}
+          </strong>
+          <span className="keel-autonomy-sample">
+            {merges === undefined ? (
+              '暂无合并统计'
+            ) : (
+              <>
+                {merges.matured === 0
+                  ? '暂无到期样本'
+                  : `${merges.on_time_unattended}/${merges.matured} 到期`}
+                {' · 未到期 '}
+                {merges.unmatured}
+              </>
+            )}
+          </span>
+        </Space>
+        <span className="keel-autonomy-sample">目标 99% · 近 {windowDays} 天</span>
+      </div>
+      <div className="keel-autonomy-head">
+        <Space size={8} wrap>
+          <span className="keel-autonomy-title">按接单目标的交付评测</span>
           <Tag color={verdictMeta.color} className="keel-compact-tag">
             {verdictMeta.label}
           </Tag>
@@ -178,8 +201,8 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
           )}
         </Space>
         <span className="mono tabular keel-autonomy-sample">
-          到期样本 {authMatured}/{minTasks}
-          {authUnmatured > 0 ? ` · 未到期 ${authUnmatured}` : ''} · 观测 {windowDays}/{minDays} 天
+          授权到期样本 {authMatured}/{minTasks}
+          {authUnmatured > 0 ? ` · 未到期 ${authUnmatured}` : ''} · 窗口要求 {minDays} 天
           {allTotal > authTotal ? ` · 全量 ${allTotal} 任务` : ''}
         </span>
       </div>

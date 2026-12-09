@@ -27,6 +27,7 @@ import { WorkflowView } from './components/WorkflowView.js'
 import type {
   ConsoleMeta,
   DoctorReportResponse,
+  OwnerDecisionCard,
   RepoQueueStatusResponse,
   TicketDetailResponse,
   WorkflowDetailResponse,
@@ -34,6 +35,7 @@ import type {
   WorkItem,
 } from './types.js'
 import { groupTimelineByDay, type WorkspaceDetailModel } from './utils/detailViewModel.js'
+import { persistLastViewedMs } from './utils/lastViewed.js'
 import { overviewPeriodLabel, sliceStatsForPeriod } from './utils/overviewStats.js'
 import { antdTagColor, humanStatusLabel, statusToneOf } from './utils/statusText.js'
 import {
@@ -277,7 +279,9 @@ function makeMeta(): ConsoleMeta {
 
 function mockConsoleApi(handlers: {
   readonly workflows: readonly WorkflowRecord[]
+  readonly ownerDecisionCards?: readonly OwnerDecisionCard[]
   readonly workItemsList?: readonly WorkItem[]
+  readonly includeWorkItems?: boolean
   readonly repos?: readonly { id: string; repo: string; provider: string; default_branch: string }[]
   readonly ticketDetail?: (id: string) => Promise<TicketDetailResponse> | TicketDetailResponse
   readonly workflowDetail?: (id: string) => Promise<WorkflowDetailResponse> | WorkflowDetailResponse
@@ -355,7 +359,8 @@ function mockConsoleApi(handlers: {
           projection: 'jstack-managed-v1',
           workflows: handlers.workflows,
           repos,
-          work_items: projectedItems,
+          work_items: handlers.includeWorkItems === false ? undefined : projectedItems,
+          owner_decision_cards: handlers.ownerDecisionCards,
         }),
         { status: 200 },
       )
@@ -524,6 +529,163 @@ describe('SPA 登录页（<LoginView /> 与 /login 路由）', () => {
 })
 
 describe('三栏工作台、父子树与关键用户交互', () => {
+  it.each([true, false])(
+    '拍板中心排除离开期间有进展的任务（服务端提供工作项：%s）',
+    async (includeWorkItems) => {
+      setTokenMeta()
+      const now = Date.now()
+      const hour = 3_600_000
+      persistLastViewedMs(now - 2 * hour)
+      mockConsoleApi({
+        includeWorkItems,
+        workflows: [
+          makeWorkflowRecord({
+            tickets: [
+              {
+                ticket_id: 'stalled',
+                ticket_status: 'RUNNING',
+                last_progress_at: new Date(now - 3 * hour).toISOString(),
+              },
+              {
+                ticket_id: 'progressed',
+                ticket_status: 'RUNNING',
+                last_progress_at: new Date(now - hour).toISOString(),
+              },
+            ],
+          }),
+        ],
+      })
+      window.location.hash = '#mode=triage'
+      render(<App />)
+      await screen.findByTestId('triage-row-stalled')
+      expect(screen.queryByTestId('triage-row-progressed')).toBeNull()
+    },
+  )
+
+  it('拍板中心按服务端原因卡计数，展开每项只处理选中 PR，普通待人与异常仍可操作', async () => {
+    setTokenMeta()
+    const path = '.github/workflows/ci.yml'
+    const reason = `命中受保护路径（${path}）`
+    const members = [41, 42].map((pr) => ({
+      task_id: `task-${pr}`,
+      ticket_id: `ticket-${pr}`,
+      ticket_title: `修改 CI ${pr}`,
+      request_id: `request-${pr}`,
+      request_revision: 1,
+      task_status: 'WAITING_HUMAN',
+      decision_key: `merge-redline.${String(pr).repeat(32)}`,
+      created_at: NOW_ISO,
+      question: `PR #${pr} 触发自动合并红线：${reason}`,
+      pr_number: pr,
+      pr_url: `https://example.test/pull/${pr}`,
+      head_sha: (pr === 41 ? 'a' : 'b').repeat(40),
+    }))
+    const card: OwnerDecisionCard = {
+      dedup_key: 'r1:group',
+      repo_id: 'r1',
+      action_category: 'merge_pr.redline',
+      root_cause: {
+        reasons: [reason],
+        matched_files: [path],
+        matched_rules: ['protected_paths:.github/workflows/**'],
+      },
+      fact: reason,
+      affected_tasks: members,
+      created_at: NOW_ISO,
+    }
+    const first = must(members[0])
+    const second = must(members[1])
+    const wf = makeWorkflowRecord({
+      tickets: [
+        {
+          ticket_task_id: first.task_id,
+          ticket_id: first.ticket_id,
+          ticket_title: first.ticket_title,
+          ticket_status: 'WAITING_HUMAN',
+          decision_status: 'WAITING_HUMAN',
+          decision_category: card.action_category,
+          pending_decision_id: first.request_id,
+          pending_decision_revision: 1,
+          pr_number: first.pr_number,
+          pr_url: first.pr_url,
+        },
+        {
+          ticket_task_id: 'ordinary',
+          ticket_id: 'ordinary',
+          ticket_status: 'WAITING_HUMAN',
+          decision_question: '请选择发布说明语言',
+        },
+        { ticket_task_id: 'failed', ticket_id: 'failed', ticket_status: 'PR_CHECKS_FAILED' },
+      ],
+    })
+    const posts = vi.fn(() => new Response('{"ok":true}'))
+    mockConsoleApi({
+      workflows: [wf],
+      ownerDecisionCards: [card],
+      onPost: posts,
+      ticketDetail: (id) => {
+        const m = must(members.find((member) => member.task_id === id))
+        return makeTicketRes({
+          ticket: {
+            id,
+            ticket_title: m.ticket_title,
+            status: m.task_status,
+            pending_decision_id: m.request_id,
+            pending_decision_revision: m.request_revision,
+            handoff: {
+              redline_downgrade: {
+                triggered: true,
+                reasons: [reason],
+                matched_files: [path],
+                decision_request_id: m.request_id,
+                head_sha: m.head_sha,
+                pr_number: m.pr_number,
+              },
+            },
+          },
+          decisions: [
+            {
+              id: m.request_id,
+              revision: 1,
+              decision_key: m.decision_key,
+              kind: 'approval',
+              question: m.question,
+              options: [],
+              action_category: card.action_category,
+              status: 'WAITING_HUMAN',
+              created_at: NOW_ISO,
+              updated_at: NOW_ISO,
+            },
+          ],
+        })
+      },
+    })
+    window.location.hash = '#mode=triage'
+    render(<App />)
+    const group = await screen.findByTestId('triage-decision-group')
+    expect(group.textContent).toContain(reason)
+    expect(group.textContent).toContain('protected_paths:.github/workflows/**')
+    expect(screen.getByTestId('triage-lane-all').textContent).toContain('3')
+    expect(screen.getByTestId('triage-lane-redline').textContent).toContain('1')
+    expect(screen.getByRole('button', { name: /立即处理/ })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /重新检查 CI/ })).toBeTruthy()
+    fireEvent.click(within(group).getByRole('button', { name: '展开待决请求' }))
+    expect(screen.getAllByRole('button', { name: /审阅红线并拍板/ })).toHaveLength(2)
+    const row = screen.getByTestId(`triage-row-${second.ticket_id}`)
+    expect(within(row).getByRole('link', { name: '查看 PR' }).getAttribute('href')).toBe(
+      second.pr_url,
+    )
+    fireEvent.click(within(row).getByRole('button', { name: /审阅红线并拍板/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /批准合并当前 PR/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^(?:send )?批准合并$/i }))
+    await waitFor(() => expect(posts).toHaveBeenCalledTimes(1))
+    expect(posts).toHaveBeenCalledWith(
+      `/api/tickets/${second.task_id}/pr-decision`,
+      { decision: 'approve', head_sha: second.head_sha },
+      expect.anything(),
+    )
+  })
+
   it('父子结构树收拢 2859-1/-2/-3 并展示完成度，支持「待处理」筛选与队列显示', async () => {
     const wf = makeWorkflowRecord({
       id: 'wf-2859',
@@ -1545,6 +1707,14 @@ describe('三栏工作台、父子树与关键用户交互', () => {
           autonomy: {
             protocol_version: 'keel-autonomy-eval-v2',
             verdict: 'INSUFFICIENT_SAMPLE',
+            merged_original_issues: {
+              production_all_issues: {
+                matured: 0,
+                unmatured: 2,
+                on_time_unattended: 0,
+                on_time_rate: null,
+              },
+            },
             window: { start: NOW_ISO, end: NOW_ISO, duration_days: 30 },
             authorized_cohort: cohortMetrics,
             all_tasks: cohortMetrics,
@@ -1594,7 +1764,8 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     )
 
     const panel = screen.getByTestId('autonomy-readiness-panel')
-    expect(panel.textContent).toContain('99% 自治就绪度')
+    expect(panel.textContent).toContain('生产 Issue 按期无人合并率')
+    expect(panel.textContent).toContain('暂无到期样本')
     expect(panel.textContent).toContain('样本积累中')
     expect(panel.textContent).toContain('90.0%')
     expect(panel.textContent).toContain('75.0%')
@@ -1623,6 +1794,14 @@ describe('三栏工作台、父子树与关键用户交互', () => {
           autonomy: {
             protocol_version: 'keel-autonomy-eval-v2',
             verdict: 'BELOW_TARGET',
+            merged_original_issues: {
+              production_all_issues: {
+                matured: 25,
+                unmatured: 0,
+                on_time_unattended: 0,
+                on_time_rate: 0,
+              },
+            },
             single_version_certification: {
               certification_mode: 'target_release',
               target_release: '0.9.0',
@@ -1653,6 +1832,9 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       />,
     )
     const redlinePanel = screen.getByTestId('autonomy-readiness-panel')
+    expect(redlinePanel.textContent).toContain('0.0%')
+    expect(redlinePanel.textContent).toContain('0/25 到期')
+    expect(redlinePanel.textContent).toContain('按接单目标的交付评测')
     expect(redlinePanel.textContent).toContain('3 项阻断')
     expect(redlinePanel.textContent).toContain('卡死 1 · 越权 1 · 门禁绕过 1')
     expect(redlinePanel.textContent).toContain('0.9.0 · 点估计≥99% · CI下界未达99%')

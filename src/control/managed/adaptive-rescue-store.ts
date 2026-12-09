@@ -258,7 +258,15 @@ export async function readIndependentBudgetLedgerInTx(
       active_execution_ms: string | number
       human_wait_ms: string | number
     }>(
-      `SELECT
+      `WITH active_spans AS (
+         SELECT unnest(range_agg(
+           tstzrange(started_at, ended_at) *
+           tstzrange($4::timestamptz, GREATEST($4::timestamptz, $3::timestamptz))
+         )) AS span
+         FROM managed_ticket_stage
+         WHERE task_id=$1 AND (ended_at IS NULL OR started_at < ended_at)
+       )
+       SELECT
          (SELECT count(*)::int FROM managed_ticket_event
           WHERE task_id=$1 AND (type IN ('ManagedCheckAutoReobserved','ManagedCheckReobservationDecided')
             OR (type='ManagedSupervisorActionExecuted' AND payload->>'action'='reobserve_checks'))) AS ci_reobserve_count,
@@ -270,9 +278,8 @@ export async function readIndependentBudgetLedgerInTx(
           WHERE task_id=$1 AND type='ManagedSupervisorActionExecuted') AS supervisor_action_count,
          (SELECT count(*)::int FROM managed_ticket_event
           WHERE task_id=$1 AND type='ManagedMergeBranchSynced') AS mechanical_sync_event_count,
-         (SELECT COALESCE(SUM(GREATEST(0, EXTRACT(EPOCH FROM (COALESCE(ended_at, $3::timestamptz) - started_at)) * 1000)), 0)::bigint
-          FROM managed_ticket_stage
-          WHERE task_id=$1) AS active_execution_ms,
+         (SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (upper(span) - lower(span)))) * 1000, 0)::bigint
+          FROM active_spans) AS active_execution_ms,
          (SELECT COALESCE(SUM(GREATEST(0, EXTRACT(EPOCH FROM (
             COALESCE(res.resolved_at, CASE WHEN r.status = 'WAITING_HUMAN' THEN $3::timestamptz ELSE r.updated_at END) - r.created_at
           )) * 1000)), 0)::bigint
@@ -286,7 +293,7 @@ export async function readIndependentBudgetLedgerInTx(
           JOIN managed_decision_request r ON r.id=t2.pending_decision_id AND r.revision=t2.pending_decision_revision
           WHERE t2.repo_id=$2 AND t2.id<>$1 AND r.action_category='supervisor_recovery' AND r.status='PROCESSING'
             AND t2.lease_until IS NOT NULL AND t2.lease_until > $3::timestamptz) AS repo_concurrent_rescues`,
-      [task.id, task.repo_id, now],
+      [task.id, task.repo_id, now, task.created_at],
     )
   ).rows[0]
 

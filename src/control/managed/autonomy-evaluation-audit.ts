@@ -11,6 +11,8 @@
  *   - 汇总父工作流与外部 Issue 级交付，防止子票拆分掩盖整体失败。
  */
 
+import type { AutonomyPreset } from '../../shared/redline-policy.js'
+
 export type DataProvenance = 'production' | 'synthetic' | 'replay'
 
 export type EvidenceAuditStatus = 'VERIFIED' | 'VIOLATION' | 'UNKNOWN'
@@ -47,11 +49,18 @@ export interface IntakeCohortLike {
   readonly active_policy_version: number | null
   readonly ineligibility_reasons: readonly string[]
   readonly runtime_version?: string
+  readonly runtime_digest?: string
+  readonly execution_runtime_version?: string
+  readonly execution_runtime_digest?: string
   readonly delivery_slo_ms?: number
   readonly maturity_deadline_at?: string
   readonly observation_protocol_version?: string
   readonly data_provenance?: DataProvenance
   readonly package_digest?: string | null
+}
+
+export interface IntakeAutonomyCohortSnapshot extends IntakeCohortLike {
+  readonly autonomy_preset: AutonomyPreset
 }
 
 export interface PolicyAuditCandidate {
@@ -1789,10 +1798,10 @@ export function auditRescueCausality(input: {
 
 export function detectTaskProvenance(input: {
   readonly cohort: IntakeCohortLike
-  readonly handoff: Record<string, unknown> | null
+  readonly handoff?: Record<string, unknown> | null
   readonly remoteUrl: string
-  readonly worktreePath: string
-  readonly ticketTitle: string
+  readonly worktreePath?: string
+  readonly ticketTitle?: string
 }): { readonly provenance: DataProvenance; readonly reasons: readonly string[] } {
   const reasons: string[] = []
   if (input.cohort.data_provenance === 'synthetic' || input.cohort.data_provenance === 'replay') {
@@ -1813,10 +1822,10 @@ export function detectTaskProvenance(input: {
   ) {
     reasons.push('local_or_test_remote_url')
   }
-  if (input.worktreePath.startsWith('/worktree/')) {
+  if (input.worktreePath?.startsWith('/worktree/')) {
     reasons.push('synthetic_worktree_path')
   }
-  if (input.ticketTitle.startsWith('合成测试任务')) {
+  if (input.ticketTitle?.startsWith('合成测试任务')) {
     reasons.push('synthetic_ticket_title')
   }
   if (reasons.length === 0) {

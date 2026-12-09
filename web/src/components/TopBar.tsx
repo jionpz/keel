@@ -16,6 +16,7 @@ import {
 } from '@ant-design/icons'
 import type { MenuProps } from 'antd'
 import { Alert, Badge, Button, Divider, Dropdown, Popover, Space, Tag, Tooltip } from 'antd'
+import { useMemo } from 'react'
 import type {
   DoctorReportResponse,
   ProjectGroup,
@@ -25,8 +26,9 @@ import type {
 } from '../types.js'
 import { shortRepoTitle } from '../utils/format.js'
 import { workerComponentLabel, workerHealthStatusLabel } from '../utils/statusText.js'
+import { buildTriageEntries } from '../utils/triage.js'
 import { isMacPlatform } from '../utils/uiHelpers.js'
-import { recordHasUncertainGateway, recordIsRedline } from '../utils/workItems.js'
+import { recordIsRedline } from '../utils/workItems.js'
 import { harnessDisplayName } from './HarnessStatusPanel.js'
 
 interface TopBarProps {
@@ -91,10 +93,9 @@ export function TopBar({
   const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K'
   const totalNeedsYou = projects.reduce((sum, p) => sum + p.needsYou, 0)
   const redlineCount = allItems.filter(recordIsRedline).length
-  const anomalyCount = allItems.filter(
-    (it) => recordHasUncertainGateway(it) || it.liveness_tone === 'stuck',
-  ).length
-  const triageBadgeCount = totalNeedsYou + anomalyCount
+  const triageEntries = useMemo(() => buildTriageEntries(allItems, null), [allItems])
+  const redlineGroups = triageEntries.filter((entry) => entry.lane === 'redline').length
+  const triageBadgeCount = triageEntries.length
 
   const unhealthyDaemons = serviceHealth.filter(
     (w) => w.status === 'DEGRADED' || w.status === 'STOPPED' || w.stale === true,
@@ -238,10 +239,10 @@ export function TopBar({
                 <span>{tab.label}</span>
                 {tab.key === 'triage' && triageBadgeCount > 0 ? (
                   <span
-                    className={`keel-nav-badge ${redlineCount > 0 ? 'red' : 'amber'}`}
+                    className={`keel-nav-badge ${redlineGroups > 0 ? 'red' : 'amber'}`}
                     title={
-                      redlineCount > 0
-                        ? `${redlineCount} 项红线待拍板 / 共 ${triageBadgeCount} 项待分诊`
+                      redlineGroups > 0
+                        ? `${redlineGroups} 组红线待拍板 / 共 ${triageBadgeCount} 项待分诊`
                         : `${triageBadgeCount} 项待分诊`
                     }
                   >

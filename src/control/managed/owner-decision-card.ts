@@ -1,12 +1,18 @@
 import { asRole } from '../../fact/db.js'
 import type { DecisionRequest } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import type { QueueQueryFn } from '../intake-visibility.js'
 
 export interface StructuredOwnerDecisionCard {
   /** 同仓库同根因聚合去重键 */
   readonly dedup_key: string
   readonly repo_id: string
   readonly root_cause_fingerprint: string
+  readonly root_cause: {
+    readonly reasons: readonly string[]
+    readonly matched_files: readonly string[]
+    readonly matched_rules?: readonly string[]
+  } | null
   readonly primary_request_id: string
   readonly primary_revision: number
   readonly decision_key: string
@@ -33,7 +39,15 @@ export interface StructuredOwnerDecisionCard {
     readonly task_id: string
     readonly ticket_id: string
     readonly ticket_title: string
+    readonly task_status: string
     readonly request_id: string
+    readonly request_revision: number
+    readonly decision_key: string
+    readonly created_at: string
+    readonly question: string
+    readonly pr_number: number | null
+    readonly pr_url: string | null
+    readonly head_sha: string | null
   }>
   readonly suppressed_duplicate_count: number
   readonly created_at: string
@@ -51,39 +65,98 @@ export interface OwnerAttentionProjection {
   readonly fyi_telemetry: readonly FyiAutonomousTelemetryItem[]
 }
 
+type OwnerRequest = Pick<
+  DecisionRequest,
+  | 'id'
+  | 'revision'
+  | 'repo_id'
+  | 'decision_key'
+  | 'kind'
+  | 'question'
+  | 'options'
+  | 'constraints'
+  | 'missing_information'
+  | 'impact'
+  | 'action_category'
+  | 'created_at'
+>
+
 export interface RawOwnerEscalationInput {
-  readonly request: DecisionRequest
+  readonly request: OwnerRequest
+  readonly downgrade?: Record<string, unknown> | null
   readonly taskId: string
   readonly ticketId: string
   readonly ticketTitle: string
+  readonly taskStatus?: string
   readonly operatorSummary?: string | null
   readonly recommendedOptionId?: string | null
   readonly whyAiCannotProceed?: string | null
 }
 
-function normalizeRootCauseText(question: string): string {
-  return question
-    .replace(/\b[0-9a-f]{7,40}\b/gi, '<sha>')
-    .replace(/#\d+\b/g, '#<num>')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 240)
+function stringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((s) => typeof s === 'string' && s.trim() !== '')
 }
 
-export function computeOwnerEscalationDedupKey(input: {
-  readonly repoId: string
-  readonly decisionKey: string
-  readonly actionCategory: string
-  readonly question: string
-}): { readonly dedupKey: string; readonly rootCauseFingerprint: string } {
-  const rootCauseFingerprint = sha256CanonicalJson({
-    decision_key: input.decisionKey,
-    action_category: input.actionCategory,
-    normalized_question: normalizeRootCauseText(input.question),
-  }).slice(0, 16)
+function projectEscalation(item: RawOwnerEscalationInput) {
+  const { request, downgrade } = item
+  // 旧版降级证据只写 request id，来自首次打开的 revision 1。
+  const bound =
+    downgrade?.decision_request_id === request.id &&
+    (downgrade.decision_request_revision ?? 1) === request.revision
+  const rootCause =
+    bound &&
+    stringList(downgrade.reasons) &&
+    downgrade.reasons.length > 0 &&
+    stringList(downgrade.matched_files)
+      ? {
+          reasons: [...new Set(downgrade.reasons)].sort(),
+          matched_files: [...new Set(downgrade.matched_files)].sort(),
+          ...(stringList(downgrade.matched_rules)
+            ? { matched_rules: [...new Set(downgrade.matched_rules)].sort() }
+            : {}),
+        }
+      : null
+  const cause =
+    rootCause ??
+    (request.action_category.startsWith('merge_pr.')
+      ? { request_id: request.id, revision: request.revision }
+      : { decision_key: request.decision_key, question: request.question })
+  const fingerprint = sha256CanonicalJson({
+    cause,
+    category: request.action_category,
+    kind: request.kind,
+    options: request.options,
+    constraints: request.constraints,
+    missing_information: request.missing_information,
+    impact: {
+      ...request.impact,
+      affected_resources: (request.impact.affected_resources ?? [])
+        .filter((resource) => rootCause === null || !resource.startsWith('branch:'))
+        .toSorted(),
+    },
+  })
   return {
-    dedupKey: `${input.repoId}:${rootCauseFingerprint}`,
-    rootCauseFingerprint,
+    item,
+    rootCause,
+    fingerprint,
+    dedupKey: `${request.repo_id}:${fingerprint}`,
+    member: {
+      task_id: item.taskId,
+      ticket_id: item.ticketId,
+      ticket_title: item.ticketTitle,
+      task_status: item.taskStatus ?? 'WAITING_HUMAN',
+      request_id: request.id,
+      request_revision: request.revision,
+      decision_key: request.decision_key,
+      created_at: request.created_at,
+      question: request.question,
+      pr_number: bound && typeof downgrade.pr_number === 'number' ? downgrade.pr_number : null,
+      pr_url:
+        bound && typeof downgrade.pr_url === 'string' && /^https?:\/\//i.test(downgrade.pr_url)
+          ? downgrade.pr_url
+          : null,
+      head_sha: bound && typeof downgrade.head_sha === 'string' ? downgrade.head_sha : null,
+    },
   }
 }
 
@@ -114,40 +187,26 @@ function inferWhyAiCannotProceed(item: RawOwnerEscalationInput): string {
 export function deduplicateOwnerDecisionCards(
   items: readonly RawOwnerEscalationInput[],
 ): readonly StructuredOwnerDecisionCard[] {
-  const sorted = [...items].sort((a, b) => a.request.created_at.localeCompare(b.request.created_at))
-  const groups = new Map<
-    string,
-    {
-      readonly rootCauseFingerprint: string
-      readonly primary: RawOwnerEscalationInput
-      readonly members: RawOwnerEscalationInput[]
-    }
-  >()
-
-  for (const item of sorted) {
-    const { dedupKey, rootCauseFingerprint } = computeOwnerEscalationDedupKey({
-      repoId: item.request.repo_id,
-      decisionKey: item.request.decision_key,
-      actionCategory: item.request.action_category,
-      question: item.request.question,
-    })
-    const existing = groups.get(dedupKey)
-    if (existing === undefined) {
-      groups.set(dedupKey, {
-        rootCauseFingerprint,
-        primary: item,
-        members: [item],
-      })
-    } else {
-      existing.members.push(item)
-    }
-  }
-
+  const sorted = items
+    .map(projectEscalation)
+    .sort(
+      (a, b) =>
+        a.item.request.created_at.localeCompare(b.item.request.created_at) ||
+        a.item.request.id.localeCompare(b.item.request.id),
+    )
   const cards: StructuredOwnerDecisionCard[] = []
-  for (const [dedupKey, group] of groups.entries()) {
-    const { primary, members, rootCauseFingerprint } = group
+  const groups = new Map<string, typeof sorted>()
+  for (const entry of sorted) {
+    const members = groups.get(entry.dedupKey)
+    if (members) members.push(entry)
+    else groups.set(entry.dedupKey, [entry])
+  }
+  for (const [dedupKey, members] of groups) {
+    const first = members[0]
+    if (!first) continue
+    const primary = first.item
     const allResources = [
-      ...new Set(members.flatMap((m) => m.request.impact.affected_resources)),
+      ...new Set(members.flatMap((m) => m.item.request.impact.affected_resources)),
     ].slice(0, 16)
     const preferredOpt =
       (primary.recommendedOptionId !== undefined && primary.recommendedOptionId !== null
@@ -162,7 +221,8 @@ export function deduplicateOwnerDecisionCards(
     cards.push({
       dedup_key: dedupKey,
       repo_id: primary.request.repo_id,
-      root_cause_fingerprint: rootCauseFingerprint,
+      root_cause_fingerprint: first.fingerprint,
+      root_cause: first.rootCause,
       primary_request_id: primary.request.id,
       primary_revision: primary.request.revision,
       decision_key: primary.request.decision_key,
@@ -182,12 +242,7 @@ export function deduplicateOwnerDecisionCards(
             : `建议优先评估选项 [${preferredOpt.id}]：${preferredOpt.text}`,
       },
       why_ai_cannot_proceed: inferWhyAiCannotProceed(primary),
-      affected_tasks: members.map((m) => ({
-        task_id: m.taskId,
-        ticket_id: m.ticketId,
-        ticket_title: m.ticketTitle,
-        request_id: m.request.id,
-      })),
+      affected_tasks: members.map((m) => m.member),
       suppressed_duplicate_count: Math.max(0, members.length - 1),
       created_at: primary.request.created_at,
     })
@@ -195,10 +250,48 @@ export function deduplicateOwnerDecisionCards(
   return cards
 }
 
-/**
- * 从数据库读取当前活跃的 `WAITING_HUMAN` 请求（聚合为 `needs_owner` 决策卡）
- * 并与自动处置的 `fyi_telemetry` 事件严格分离。
- */
+export async function queryOwnerDecisionCards(
+  query: QueueQueryFn,
+  repoId: string | null = null,
+): Promise<readonly StructuredOwnerDecisionCard[]> {
+  const rows = await query(
+    `SELECT to_jsonb(r) AS request, t.id AS task_id, t.ticket_id, t.ticket_title, t.status AS task_status,
+            CASE r.action_category
+              WHEN 'merge_pr.redline' THEN t.handoff->'redline_downgrade'
+              WHEN 'merge_pr.elevated_review' THEN t.handoff->'elevated_review_downgrade'
+              WHEN 'merge_pr.commit_policy' THEN t.handoff->'commit_policy_downgrade'
+              WHEN 'merge_pr.review_rework_limit' THEN t.handoff->'pr_review_limit_downgrade'
+            END AS downgrade,
+            res.rationale, prop.payload->>'operator_summary' AS operator_summary,
+            prop.payload->>'answer_option_id' AS answer_option_id
+     FROM managed_decision_request r
+     JOIN managed_ticket_task t ON t.id = r.managed_ticket_task_id
+       AND t.pending_decision_id = r.id AND t.pending_decision_revision = r.revision
+     LEFT JOIN managed_decision_resolution res ON res.request_id = r.id AND res.request_revision = r.revision
+     LEFT JOIN LATERAL (
+       SELECT payload FROM managed_tianwen_proposal tp
+       WHERE tp.request_id = r.id AND tp.request_revision = r.revision
+       ORDER BY tp.created_at DESC LIMIT 1
+     ) prop ON true
+     WHERE r.status = 'WAITING_HUMAN' AND t.status NOT IN ('DONE','FAILED','CANCELLED','MERGED')
+       AND ($1::uuid IS NULL OR r.repo_id = $1)`,
+    [repoId],
+  )
+  return deduplicateOwnerDecisionCards(
+    rows.map((row) => ({
+      request: row.request as OwnerRequest,
+      taskId: row.task_id as string,
+      ticketId: row.ticket_id as string,
+      ticketTitle: row.ticket_title as string,
+      taskStatus: row.task_status as string,
+      downgrade: row.downgrade as Record<string, unknown> | null,
+      operatorSummary: row.operator_summary as string | null,
+      recommendedOptionId: row.answer_option_id as string | null,
+      whyAiCannotProceed: row.rationale as string | null,
+    })),
+  )
+}
+
 export async function queryOwnerAttentionProjection(options?: {
   readonly repoId?: string
   readonly fyiLimit?: number
@@ -206,96 +299,10 @@ export async function queryOwnerAttentionProjection(options?: {
   const repoId = options?.repoId ?? null
   const fyiLimit = Math.max(1, Math.min(50, options?.fyiLimit ?? 15))
   return asRole('keel_control', async (c) => {
-    const reqRows = await c.query<{
-      id: string
-      revision: number
-      idempotency_key: string
-      project_id: string
-      repo_id: string
-      managed_ticket_task_id: string
-      decision_key: string
-      kind: DecisionRequest['kind']
-      question: string
-      options: DecisionRequest['options']
-      constraints: readonly string[]
-      missing_information: readonly string[]
-      impact: DecisionRequest['impact']
-      action_category: string
-      input_digest: string
-      status: DecisionRequest['status']
-      created_at: Date | string
-      expires_at: Date | string | null
-      ticket_id: string
-      ticket_title: string
-      handoff: Record<string, unknown> | null
-      latest_rationale: string | null
-      latest_operator_summary: string | null
-      latest_answer_option_id: string | null
-    }>(
-      `SELECT r.id, r.revision, r.idempotency_key, r.project_id, r.repo_id,
-              r.managed_ticket_task_id, r.decision_key, r.kind, r.question,
-              r.options, r.constraints, r.missing_information, r.impact,
-              r.action_category, r.input_digest, r.status, r.created_at, r.expires_at,
-              t.ticket_id, t.ticket_title, t.handoff,
-              res.rationale AS latest_rationale,
-              prop.payload->>'operator_summary' AS latest_operator_summary,
-              prop.payload->>'answer_option_id' AS latest_answer_option_id
-       FROM managed_decision_request r
-       JOIN managed_ticket_task t ON t.id = r.managed_ticket_task_id
-       LEFT JOIN LATERAL (
-         SELECT rationale FROM managed_decision_resolution dr
-         WHERE dr.request_id = r.id AND dr.request_revision = r.revision
-         ORDER BY dr.resolved_at DESC LIMIT 1
-       ) res ON true
-       LEFT JOIN LATERAL (
-         SELECT payload FROM managed_tianwen_proposal tp
-         WHERE tp.request_id = r.id AND tp.request_revision = r.revision
-         ORDER BY tp.created_at DESC LIMIT 1
-       ) prop ON true
-       WHERE r.status = 'WAITING_HUMAN'
-         AND t.status = 'WAITING_HUMAN'
-         AND ($1::uuid IS NULL OR r.repo_id = $1)
-       ORDER BY r.created_at ASC`,
-      [repoId],
+    const needs_owner = await queryOwnerDecisionCards(
+      async (sql, params) => (await c.query(sql, [...params])).rows,
+      repoId,
     )
-
-    const rawEscalations: RawOwnerEscalationInput[] = reqRows.rows.map((row) => ({
-      request: {
-        schema_version: '1.0',
-        id: row.id,
-        revision: row.revision,
-        idempotency_key: row.idempotency_key,
-        project_id: row.project_id,
-        repo_id: row.repo_id,
-        decision_key: row.decision_key,
-        kind: row.kind,
-        question: row.question,
-        options: row.options,
-        constraints: [...(row.constraints ?? [])],
-        missing_information: [...(row.missing_information ?? [])],
-        impact: row.impact,
-        action_category: row.action_category,
-        input_digest: row.input_digest,
-        status: row.status,
-        created_at:
-          row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
-        ...(row.expires_at === null
-          ? {}
-          : {
-              expires_at:
-                row.expires_at instanceof Date
-                  ? row.expires_at.toISOString()
-                  : String(row.expires_at),
-            }),
-      },
-      taskId: row.managed_ticket_task_id,
-      ticketId: row.ticket_id,
-      ticketTitle: row.ticket_title,
-      operatorSummary: row.latest_operator_summary,
-      recommendedOptionId: row.latest_answer_option_id,
-      whyAiCannotProceed: row.latest_rationale,
-    }))
-
     const fyiRows = await c.query<{
       task_id: string
       type: string
@@ -335,7 +342,7 @@ export async function queryOwnerAttentionProjection(options?: {
     })
 
     return {
-      needs_owner: deduplicateOwnerDecisionCards(rawEscalations),
+      needs_owner,
       fyi_telemetry,
     }
   })

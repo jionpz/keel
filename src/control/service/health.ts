@@ -8,6 +8,7 @@
 
 import type { PoolClient } from 'pg'
 import { asRole } from '../../fact/db.js'
+import { RESIDENT_LOCK_CLASS_ID, RESIDENT_LOCK_OBJ_IDS } from '../../fact/resident-lock.js'
 import { redactSecretsInText } from '../../shared/redact.js'
 import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 
@@ -47,6 +48,7 @@ export interface ServiceHealthRecord {
   readonly status: ServiceHealthStatus
   readonly now: string
   readonly instanceId?: string
+  readonly lockBackendPid?: number | null
   readonly pid?: number
   readonly reasonCode?: string | null
   readonly detail?: string | null
@@ -181,7 +183,16 @@ export async function recordServiceHealth(record: ServiceHealthRecord): Promise<
          detail=EXCLUDED.detail,
          checkpoint=EXCLUDED.checkpoint,
          started_at=COALESCE(EXCLUDED.started_at,worker_health.started_at),
-         last_success_at=COALESCE(EXCLUDED.last_success_at,worker_health.last_success_at)`,
+         last_success_at=COALESCE(EXCLUDED.last_success_at,worker_health.last_success_at)
+       WHERE CASE WHEN worker_health.instance_id = EXCLUDED.instance_id
+         THEN worker_health.reason_code IS DISTINCT FROM 'RESIDENT_LOCK_LOST'
+         ELSE EXCLUDED.reason_code IS DISTINCT FROM 'RESIDENT_LOCK_LOST'
+           AND ($12::int IS NULL OR EXISTS (
+             SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=$12
+               AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+               AND classid=$13::oid AND objid=$14::oid AND objsubid=2 AND granted
+           ))
+       END`,
       [
         record.component,
         record.now,
@@ -194,6 +205,9 @@ export async function recordServiceHealth(record: ServiceHealthRecord): Promise<
         JSON.stringify(checkpoint),
         record.startedAt ?? null,
         record.lastSuccessAt ?? null,
+        record.lockBackendPid ?? null,
+        RESIDENT_LOCK_CLASS_ID,
+        RESIDENT_LOCK_OBJ_IDS['keel-service'],
       ],
     )
   })

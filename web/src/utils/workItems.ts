@@ -1,5 +1,6 @@
 import type {
   ConsoleMeta,
+  OwnerDecisionCard,
   ProjectGroup,
   RepoRecord,
   WorkflowNodeSummary,
@@ -10,6 +11,67 @@ import type {
 import { extractIssueRefNumber, shortId, shortRepo } from './format.js'
 import { computeLivenessTone, humanStatusLabel, isRedlineCategory } from './statusText.js'
 import { workflowDisplayTitle } from './workflowRequest.js'
+
+export function withOwnerDecisionCards(
+  items: readonly WorkItem[],
+  cards: readonly OwnerDecisionCard[],
+  repos: readonly RepoRecord[],
+): readonly WorkItem[] {
+  if (cards.length === 0) return items
+  const result = [...items]
+  const taskIndex = new Map(items.map((item, i) => [item.ticket_task_id, i]))
+  const repoById = new Map(repos.map((repo) => [repo.id, repo]))
+  for (const card of cards) {
+    for (const member of card.affected_tasks) {
+      const index = taskIndex.get(member.task_id)
+      if (index !== undefined) {
+        const item = items[index]
+        if (
+          item &&
+          recordNeedsHuman(item) &&
+          item.repo_id === card.repo_id &&
+          'pending_decision_id' in item.raw &&
+          item.raw.pending_decision_id === member.request_id &&
+          item.raw.pending_decision_revision === member.request_revision
+        ) {
+          result[index] = {
+            ...item,
+            pr_number: member.pr_number ?? item.pr_number ?? null,
+            pr_url: member.pr_url ?? item.pr_url ?? null,
+            owner_decision_card: card,
+          }
+        }
+      } else {
+        // 收件箱包含独立 ticket 和工作流列表当前分页之外的待决请求。
+        const repo = repoById.get(card.repo_id)
+        result.push({
+          id: member.task_id,
+          ticket_task_id: member.task_id,
+          ticket_id: member.ticket_id,
+          item_type: 'ticket',
+          title: member.ticket_title,
+          shortRef: member.ticket_id,
+          status: member.task_status,
+          repo: repo?.repo ?? card.repo_id,
+          repo_id: card.repo_id,
+          repo_provider: repo?.provider ?? null,
+          decision_status: 'WAITING_HUMAN',
+          decision_category: card.action_category,
+          decision_question: member.question,
+          pr_number: member.pr_number,
+          pr_url: member.pr_url,
+          updated_at: member.created_at,
+          owner_decision_card: card,
+          raw: {
+            pending_decision_id: member.request_id,
+            pending_decision_revision: member.request_revision,
+          },
+        })
+      }
+    }
+  }
+  return result
+}
 
 export function isWorkItemCompleted(item: WorkItem): boolean {
   if (item.node_status === 'ARCHIVED') return true

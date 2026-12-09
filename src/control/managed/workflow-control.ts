@@ -32,7 +32,7 @@ export async function cancelManagedWorkflow(
   graphVersion: number,
   reason: string,
   now: string,
-  options: { readonly allowSucceededActions?: boolean } = {},
+  options: { readonly allowSucceededActions?: boolean; readonly automated?: boolean } = {},
 ): Promise<Result<ManagedWorkflowCancellation>> {
   if (!Number.isInteger(graphVersion) || graphVersion < 0 || !reason.trim()) {
     return err(makeError('SCHEMA_VIOLATION', '取消流程需要非负图版本与非空理由'))
@@ -157,6 +157,7 @@ export async function cancelManagedWorkflow(
         await ticketEvent(c, task.id, 'ManagedTicketCancelled', {
           workflowId,
           graphVersion,
+          ...(options.automated ? { automated: true } : {}),
           reason: reason.trim(),
           controlGeneration: task.control_generation + 1,
         })
@@ -196,6 +197,7 @@ export async function cancelManagedWorkflow(
       }
       await workflowEvent(c, workflowId, 'ManagedWorkflowCancelled', {
         ...result,
+        ...(options.automated ? { automated: true } : {}),
         reason: reason.trim(),
       })
       await enqueueManagedWorkflowWriteback(c, {

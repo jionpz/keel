@@ -21,7 +21,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
-import { asOwner, closePool, connectionString } from '../../fact/db.js'
+import { asOwner, asRole, closePool, connectionString } from '../../fact/db.js'
 import { acquireResidentLock } from '../../fact/resident-lock.js'
 import type { ReleaseManifest } from '../../generated/managed.js'
 import {
@@ -43,6 +43,7 @@ import {
   verifyLoadedComponentDeployment,
 } from './runtime-upgrade-policy.js'
 import {
+  type EnqueueRuntimeUpgradeResult,
   enqueueRuntimeUpgradeInTx,
   findLatestVerifiedAppliedUpgradeForIncident,
   getRuntimeUpgradeById,
@@ -1454,52 +1455,57 @@ describe('预授权运行时自升级与可验证回滚闭环（#388）', () => 
       fixMergedReady: true,
     })
 
-    // 故障 4：并发入队同一组件仅产生 1 条活跃记录（active_conflict 拦截第二条）
-    const [r1, r2] = await Promise.all([
-      asOwner((c) =>
-        enqueueRuntimeUpgradeInTx(c, {
-          idempotencyKey: `conc-1-${randomUUID()}`,
-          incidentId: seeded.incidentId,
-          component: 'keel',
-          targetRepoId: seeded.targetRepoId,
-          targetRepoAuthority: 'github.com/jionpz/keel',
-          fixMergeSha: fixSha,
-          fromVersion: '0.9.0-rc.1',
-          toVersion: '0.9.0-rc.2',
-          toCommit: fixSha,
-          toDigest: digest,
-          artifactRef: '/tmp/fake-a.tar.gz',
-          artifactSha256: 'c'.repeat(64),
-          authorizationPolicyId: 'p1',
-          authorizationDigest: 'sha256:' + 'd'.repeat(64),
-          actor: 'test',
-          now: BASE_TS,
-        }),
-      ),
-      asOwner((c) =>
-        enqueueRuntimeUpgradeInTx(c, {
-          idempotencyKey: `conc-2-${randomUUID()}`,
-          incidentId: seeded.incidentId,
-          component: 'keel',
-          targetRepoId: seeded.targetRepoId,
-          targetRepoAuthority: 'github.com/jionpz/keel',
-          fixMergeSha: fixSha,
-          fromVersion: '0.9.0-rc.1',
-          toVersion: '0.9.0-rc.2',
-          toCommit: fixSha,
-          toDigest: digest,
-          artifactRef: '/tmp/fake-b.tar.gz',
-          artifactSha256: 'e'.repeat(64),
-          authorizationPolicyId: 'p1',
-          authorizationDigest: 'sha256:' + 'd'.repeat(64),
-          actor: 'test',
-          now: BASE_TS,
-        }),
-      ),
+    const upgrade = {
+      idempotencyKey: randomUUID(),
+      incidentId: seeded.incidentId,
+      component: 'keel' as const,
+      targetRepoId: seeded.targetRepoId,
+      targetRepoAuthority: 'github.com/jionpz/keel',
+      fixMergeSha: fixSha,
+      fromVersion: '0.9.0-rc.1',
+      toVersion: '0.9.0-rc.2',
+      toCommit: fixSha,
+      toDigest: digest,
+      artifactRef: '/tmp/fake-a.tar.gz',
+      artifactSha256: 'c'.repeat(64),
+      authorizationPolicyId: 'p1',
+      authorizationDigest: `sha256:${'d'.repeat(64)}`,
+      actor: 'test',
+      now: BASE_TS,
+    }
+    // 保持首个请求未提交，直到数据库确认竞争者已在等待其事务。
+    let contenders = Promise.resolve<PromiseSettledResult<EnqueueRuntimeUpgradeResult>[]>([])
+    const first = await asRole('keel_control', async (c) => {
+      const result = await enqueueRuntimeUpgradeInTx(c, upgrade)
+      contenders = Promise.allSettled(
+        [upgrade.idempotencyKey, randomUUID()].map((idempotencyKey) =>
+          asRole('keel_control', (other) =>
+            enqueueRuntimeUpgradeInTx(other, { ...upgrade, idempotencyKey }),
+          ),
+        ),
+      )
+      await vi.waitFor(
+        async () => {
+          const blocked = await c.query(
+            `SELECT EXISTS (SELECT 1 FROM pg_locks
+           WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS waiting`,
+          )
+          expect(blocked.rows[0]?.waiting).toBe(true)
+        },
+        { timeout: 10_000 },
+      )
+      return result
+    })
+    expect(first.kind).toBe('created')
+    if (first.kind !== 'created') throw new Error('首个升级请求应创建记录')
+    const firstId = first.row.id
+    expect(await contenders).toMatchObject([
+      { status: 'fulfilled', value: { kind: 'existing_idempotent', row: { id: firstId } } },
+      { status: 'fulfilled', value: { kind: 'active_conflict', activeRow: { id: firstId } } },
     ])
-    const kinds = [r1.kind, r2.kind].sort()
-    expect(kinds).toEqual(['active_conflict', 'created'])
-    const firstId = r1.kind === 'created' ? r1.row.id : r2.kind === 'created' ? r2.row.id : ''
+    expect((await listRuntimeUpgradeEvents(firstId)).map((event) => event.type)).toEqual([
+      'RuntimeUpgradeRequested',
+    ])
 
     // 故障 5：模拟断电/重启后 UNCERTAIN 记录（新版已在运行且探针通过 -> 直接收敛 APPLIED 不重复安装）
     await asOwner((c) =>

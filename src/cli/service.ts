@@ -1,6 +1,7 @@
 /** JT-06 统一服务入口与无副作用健康检查。 */
 
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -18,6 +19,7 @@ import {
 import {
   assertServiceSchema,
   readServiceStatus,
+  recordServiceHealth,
   tryRecordServiceHealth,
 } from '../control/service/health.js'
 import {
@@ -43,16 +45,16 @@ import {
   RESIDENT_LOCK_CLASS_ID,
   RESIDENT_LOCK_OBJ_IDS,
 } from '../fact/resident-lock.js'
-import { type PollerSignalSource, runPollerForever } from '../ingress/poller.js'
+import { createStopToken, type PollerSignalSource, runPollerForever } from '../ingress/poller.js'
 import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
 import { readRuntimeVersion } from '../shared/runtime-version.js'
 import { parseArgs } from './argv.js'
 import { loadEnabledElevatedReviewRepos } from './elevated-review-preflight.js'
-import { type HarnessId, resolveOptionalModel } from './harness-options.js'
+import { resolveOptionalModel } from './harness-options.js'
 import { loadManagedHarnessRouting } from './managed-harness-routing.js'
 import {
-  buildPollerRuntime,
+  createPollerDeps,
   MAX_INGRESS_CONCURRENCY,
   type PollerMainDeps,
 } from './managed-ingress.js'
@@ -62,6 +64,7 @@ import { loadSystemicRuntimeSettings, type SystemicRuntimeSettings } from './sup
 type FlagValue = string | number | boolean
 
 const DEFAULT_HEARTBEAT_MS = 10_000
+const LOCK_LOSS_DRAIN_MS = 30_000
 const DEFAULT_CHECK_TIMEOUT_MS = 30 * 60_000
 const DEFAULT_TICKET_WORKERS = 1
 const MAX_TICKET_WORKERS = 64
@@ -150,7 +153,7 @@ function noPositionals(positionals: readonly string[]): void {
 }
 
 export interface ServiceMainDeps {
-  readonly acquireLock?: (role: ResidentRole) => Promise<ResidentLock | null>
+  readonly acquireLock?: typeof acquireResidentLock
   readonly signals?: ServiceSignalSource
   readonly now?: () => string
   readonly components?: readonly ServiceComponent[]
@@ -194,10 +197,8 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
 function buildDefaultComponents(options: {
   readonly worker: ManagedWorkflowWorker
   readonly push?: GitPushGateway
-  readonly provider?: GitHubProvider
+  readonly provider: GitHubProvider
   readonly reviewRework?: ReviewReworkConfig
-  readonly harness: HarnessId
-  readonly model?: string
   readonly modelRouting: ModelRoutingSettings
   readonly now: () => string
   readonly ticketWorkers: number
@@ -210,21 +211,18 @@ function buildDefaultComponents(options: {
   readonly ingress?: {
     readonly intervalMs: number
     readonly concurrency: number
-    readonly deps: Awaited<ReturnType<typeof buildPollerRuntime>>['deps']
+    readonly deps: ReturnType<typeof createPollerDeps>
+    readonly tokenResolver?: PollerMainDeps['tokenResolver']
   }
 }): readonly ServiceComponent[] {
-  const provider = options.provider ?? new GitHubProvider()
-  const workflowWorker: ManagedWorkflowWorker =
-    options.worker.pullRequests === undefined
-      ? { ...options.worker, pullRequests: provider }
-      : options.worker
+  const provider = options.provider
   const pushGateway = options.push ?? new GitCliPushGateway()
   const allowedProfiles = Object.keys(options.modelRouting.profiles?.profiles ?? {})
   const systemic = options.systemicSettings ?? loadSystemicRuntimeSettings()
   const components: ServiceComponent[] = [
     {
       ...createManagedPoolComponent({
-        worker: workflowWorker,
+        worker: options.worker,
         ticketWorkers: options.ticketWorkers,
         intervalMs: options.intervals.managed,
         supervisorDeps: {
@@ -275,13 +273,43 @@ function buildDefaultComponents(options: {
     components.push({
       name: 'ingress',
       intervalMs: ingress.intervalMs,
-      run: (context) =>
-        runPollerForever(ingress.deps, {
-          intervalMs: ingress.intervalMs,
-          concurrency: ingress.concurrency,
-          signals: noSignals,
-          stopToken: context.stop,
-        }),
+      async run(context) {
+        if (context.stop.requested) return
+        const stop = createStopToken()
+        const unsubscribe = context.stop.subscribe(() => stop.request())
+        try {
+          await runPollerForever(ingress.deps, {
+            intervalMs: ingress.intervalMs,
+            concurrency: ingress.concurrency,
+            signals: noSignals,
+            stopToken: stop,
+            hostCredentials: {
+              refresh: (host) => provider.refreshHostCredential(host, ingress.tokenResolver),
+              report: async (missingHosts, deniedRepoIds) => {
+                await context.reportHealth?.({
+                  ...(missingHosts.length === 0 && deniedRepoIds.length === 0
+                    ? { status: 'RUNNING' }
+                    : {
+                        status: 'DEGRADED',
+                        reasonCode: 'AUTH_FAILED',
+                        detail: [
+                          ...(missingHosts.length
+                            ? [`GitHub 凭据不可用（${missingHosts.join(', ')}）`]
+                            : []),
+                          ...(deniedRepoIds.length
+                            ? [`GitHub 拒绝访问 ${deniedRepoIds.length} 个仓库`]
+                            : []),
+                        ].join('；'),
+                      }),
+                  checkpoint: { missing_hosts: missingHosts, denied_repo_ids: deniedRepoIds },
+                })
+              },
+            },
+          })
+        } finally {
+          unsubscribe()
+        }
+      },
     })
   }
   return components
@@ -289,16 +317,46 @@ function buildDefaultComponents(options: {
 
 async function acquireLockOrThrow(
   role: ResidentRole,
-  acquire: (role: ResidentRole) => Promise<ResidentLock | null>,
+  acquire: typeof acquireResidentLock,
+  onLost: (role: ResidentRole, reason: string) => void,
+  heartbeatMs: number,
 ): Promise<ResidentLock> {
+  let releasing = false
+  const notify = (reason: string) => {
+    if (!releasing) onLost(role, reason)
+  }
   let lock: ResidentLock | null
   try {
-    lock = await acquire(role)
+    lock = await acquire(role, { onLost: notify })
   } catch (error) {
     throw new Error(`无法获取 ${role} 单实例锁：${lockErrorMessage(error)}`)
   }
   if (lock === null) throw new Error(`已有 ${role} 实例在运行（同一数据库）`)
-  return lock
+  const held = lock
+  // 网络半开时可能收不到 error/end。每把锁至多有一个在途核验，查询无响应也按失锁收口。
+  let deadline: NodeJS.Timeout | undefined
+  const probe = async () => {
+    if (held.verifyHeld === undefined || deadline !== undefined) return
+    deadline = setTimeout(() => notify('锁会话核验超时'), DEFAULT_HEARTBEAT_MS).unref()
+    try {
+      if (!(await held.verifyHeld())) notify('后端会话未持有锁')
+    } catch (error) {
+      notify(lockErrorMessage(error))
+    } finally {
+      clearTimeout(deadline)
+      deadline = undefined
+    }
+  }
+  const timer = setInterval(probe, Math.min(heartbeatMs, DEFAULT_HEARTBEAT_MS)).unref()
+  return {
+    ...held,
+    async release() {
+      releasing = true
+      clearInterval(timer)
+      clearTimeout(deadline)
+      await held.release()
+    },
+  }
 }
 
 /** 处理 `serve`；预检失败会写 BLOCKED 健康行并返回非零退出码。 */
@@ -308,6 +366,31 @@ export async function serveMain(
 ): Promise<void> {
   const now = deps.now ?? (() => new Date().toISOString())
   const locks: ResidentLock[] = []
+  const instanceId = randomUUID()
+  const stop = createStopToken()
+  let lockLost = false
+  let lockLossHealth: Promise<boolean> | undefined
+  let exitDeadline: NodeJS.Timeout | undefined
+  const onLockLost = (role: ResidentRole, reason: string): void => {
+    if (lockLost) return
+    lockLost = true
+    process.exitCode = 1
+    stop.request()
+    const detail = `${role} 单实例锁丢失：${redactError(reason)}`
+    console.error(`[keel-service] RESIDENT_LOCK_LOST: ${detail}`)
+    // 锁会话与工作连接独立。在途调用或关池也可能挂起，交由进程管理器限时接管。
+    exitDeadline = setTimeout(() => process.exit(1), LOCK_LOSS_DRAIN_MS).unref()
+    lockLossHealth = tryRecordServiceHealth({
+      component: 'service',
+      status: 'BLOCKED',
+      reasonCode: 'RESIDENT_LOCK_LOST',
+      now: now(),
+      instanceId,
+      pid: process.pid,
+      detail,
+      checkpoint: { lost_lock: role },
+    })
+  }
   let managedBy: 'systemd' | 'cli' =
     process.env.KEEL_SERVICE_MANAGER === 'systemd' ? 'systemd' : 'cli'
   let drainUpgradeIdPromise: Promise<string | null> | null = null
@@ -360,17 +443,14 @@ export async function serveMain(
     const concurrency = resolveIngressConcurrency(flags)
     const ingressInterval = positiveInteger(flags, 'ingress-interval', 60_000)
 
-    const acquire =
-      deps.acquireLock ??
-      ((role: ResidentRole) =>
-        acquireResidentLock(role, {
-          onLost: (reason) => {
-            console.error(`[keel-service] resident advisory lock lost (${role}): ${reason}`)
-          },
-        }))
-    const serviceLock = await acquireLockOrThrow('keel-service', acquire)
+    const heartbeatMs = positiveInteger(flags, 'heartbeat-ms', DEFAULT_HEARTBEAT_MS)
+    const acquire = (role: ResidentRole) =>
+      acquireLockOrThrow(role, deps.acquireLock ?? acquireResidentLock, onLockLost, heartbeatMs)
+    const serviceLock = await acquire('keel-service')
     locks.push(serviceLock)
-    if (withIngress) locks.push(await acquireLockOrThrow('poller', acquire))
+    if (stop.requested) return
+    if (withIngress) locks.push(await acquire('poller'))
+    if (stop.requested) return
     managedBy = process.env.KEEL_SERVICE_MANAGER === 'systemd' ? 'systemd' : 'cli'
     const launchProfile: ServiceLaunchProfile = {
       cwd: process.cwd(),
@@ -449,39 +529,6 @@ export async function serveMain(
         modelRouting: routing.value,
       }))
 
-    let ingressDeps: Awaited<ReturnType<typeof buildPollerRuntime>>['deps'] | undefined
-    if (ingressHarness !== null) {
-      const pollerDeps =
-        deps.provider === undefined && deps.pollerDeps === undefined
-          ? undefined
-          : {
-              ...deps.pollerDeps,
-              ...(deps.provider === undefined ? {} : { provider: deps.provider }),
-            }
-      const built = await buildPollerRuntime({
-        harness: ingressHarness,
-        ...(model.value === undefined ? {} : { model: model.value }),
-        modelRouting: routing.value,
-        ...(pollerDeps === undefined ? {} : { deps: pollerDeps }),
-        now,
-      })
-      if (built.missingHosts.length > 0) {
-        const error = new Error(
-          `GitHub 凭据缺失（${built.missingHosts.join(', ')}）；ingress 未认领任何 issue`,
-        )
-        await tryRecordServiceHealth({
-          component: 'ingress',
-          status: 'BLOCKED',
-          now: now(),
-          reasonCode: 'AUTH_FAILED',
-          detail: error.message,
-          checkpoint: { missing_hosts: built.missingHosts },
-        })
-        throw error
-      }
-      ingressDeps = built.deps
-    }
-
     let components = deps.components
     if (components === undefined) {
       const reviewRework =
@@ -489,13 +536,32 @@ export async function serveMain(
           ? parseReviewReworkConfig(process.env)
           : { ok: true as const, value: deps.reviewRework }
       if (!reviewRework.ok) throw new Error(reviewRework.error.detail)
+      const provider =
+        deps.provider ??
+        deps.pollerDeps?.provider ??
+        new GitHubProvider(
+          deps.pollerDeps?.tokenResolver === undefined
+            ? {}
+            : { tokenResolver: deps.pollerDeps.tokenResolver },
+        )
+      const ingressDeps =
+        ingressHarness === null
+          ? undefined
+          : createPollerDeps({
+              harness: ingressHarness,
+              ...(model.value === undefined ? {} : { model: model.value }),
+              modelRouting: routing.value,
+              reviewRework: reviewRework.value,
+              deps: { ...deps.pollerDeps, provider },
+              shouldStop: () => stop.requested,
+              now,
+            })
       components = buildDefaultComponents({
-        worker,
+        worker:
+          deps.worker?.pullRequests === undefined ? { ...worker, pullRequests: provider } : worker,
         ...(deps.push === undefined ? {} : { push: deps.push }),
-        ...(deps.provider === undefined ? {} : { provider: deps.provider }),
+        provider,
         reviewRework: reviewRework.value,
-        harness: harnessRouting.defaultHarness,
-        ...(model.value === undefined ? {} : { model: model.value }),
         modelRouting: routing.value,
         now,
         ticketWorkers,
@@ -507,12 +573,23 @@ export async function serveMain(
         },
         ...(ingressDeps === undefined
           ? {}
-          : { ingress: { intervalMs: ingressInterval, concurrency, deps: ingressDeps } }),
+          : {
+              ingress: {
+                intervalMs: ingressInterval,
+                concurrency,
+                deps: ingressDeps,
+                tokenResolver: deps.pollerDeps?.tokenResolver,
+              },
+            }),
       })
     }
 
+    if (stop.requested) return
     await runService({
       components,
+      instanceId,
+      externalStop: stop,
+      recordHealth: (record) => (lockLost ? Promise.resolve() : recordServiceHealth(record)),
       ...(deps.signals === undefined ? {} : { signals: deps.signals }),
       lockBackendPid: serviceLock.backendPid ?? null,
       launchProfile,
@@ -529,28 +606,40 @@ export async function serveMain(
         }
       },
       now,
-      heartbeatMs: positiveInteger(flags, 'heartbeat-ms', DEFAULT_HEARTBEAT_MS),
+      heartbeatMs,
     })
     runCompletedNormally = true
   } catch (error) {
     const detail = redactError(error)
-    await tryRecordServiceHealth({
-      component: 'service',
-      status: 'BLOCKED',
-      now: now(),
-      reasonCode: serviceReasonCode(error),
-      detail,
-      checkpoint: { startup_failed: true },
-    })
+    if (locks.length > 0 && !lockLost) {
+      await tryRecordServiceHealth({
+        component: 'service',
+        status: 'BLOCKED',
+        now: now(),
+        instanceId,
+        pid: process.pid,
+        lockBackendPid: locks[0]?.backendPid ?? null,
+        reasonCode: serviceReasonCode(error),
+        detail,
+        checkpoint: { startup_failed: true },
+      })
+    }
     console.error(`serve: ${detail}`)
     process.exitCode = 1
   } finally {
     const drainUpgradeId = drainUpgradeIdPromise === null ? null : await drainUpgradeIdPromise
     for (const lock of locks.reverse()) await lock.release().catch(() => undefined)
-    if (runCompletedNormally && drainUpgradeId !== null && deps.signals === undefined) {
+    if (
+      runCompletedNormally &&
+      !lockLost &&
+      drainUpgradeId !== null &&
+      deps.signals === undefined
+    ) {
       await handleLateDrainExitRecovery({ drainUpgradeId, managedBy, argv }).catch(() => undefined)
     }
+    await lockLossHealth
     await (deps.closePool ?? closePool)().catch(() => undefined)
+    clearTimeout(exitDeadline)
   }
 }
 

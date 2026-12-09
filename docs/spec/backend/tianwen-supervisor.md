@@ -144,6 +144,7 @@
    - `normalizeErrorSignature` 剥离随提交/worktree/轮询漂移的 SHA、UUID、时间戳与本地路径行号；仅 `output_commit` 变化但错误签名相同且无门禁/验收改善，或仅 `check_attempts` 轮询增加但 checks 无改善，以及在历史错误间震荡一律判定为 `effective = false`（绝不延长预算）。
    - 仅已验证阶段前进、verify 命令通过集合改善、required checks 净改善、review open findings 减少、验收进展增加、根因彻底消除或任务最终交付才计为 `effective = true`。
 2. **独立计数与所有者硬预算守卫**：
+   - 主动执行时长按同一任务所有阶段的执行区间并集计算，范围从接单到本次读取账本的时刻。并行的 verify 与 review 只占用一份墙钟时间。成本与 token 仍逐次累加，所有者设定的绝对截止时间继续独立生效。
    - `readIndependentBudgetLedgerInTx` 严格区分 `ci_reobserve_count`、`head_drift_count`、`code_rework_count` 与 `supervisory_rescue_count` 语义，互不混扣；同时受所有者 `DelegationPolicyVersion`（`max_cost_usd`、`max_tokens`、`max_attempts`）、运行时长 `maxDurationMs`、每仓库并发上限与独立动作总和上限 `maxTotalRecoveryActions` 约束；模型提案只能收敛预算，绝不可抬高硬上限或绕过计数。
 3. **优先不同恢复路径与已验证历史经验复用**：
    - 除常规 `reobserve_checks`/`reverify`/`rework`/`adopt_commit`/`reset_worktree`/`expand_scope`/`switch_diagnostic_profile` 外，新增 `targeted_investigate`（定向根因调查）、`cooldown_reschedule`（受控退避定时唤醒）、`coordinate_dependency`（无环跨任务依赖等待）与 `revise_plan_split`（受控拆分重规划）。

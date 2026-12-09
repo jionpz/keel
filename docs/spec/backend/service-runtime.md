@@ -17,7 +17,9 @@
 
 在 `keel serve` 中启用 `ingress`（缺省启用）时，`ingress`、`managed`、`outbox` 与 `checks` 协同完成 `managed` 仓库的端到端闭环：`ingress` 按仓库 `issue_label` 认领 open issue，基于远端默认分支（`remote_mirror`）与 `pr_ready` route 包创建 `managed_workflow`（`ROUTING`）；`managed` 轮转完成路线图提交、节点物化与阶段执行；`outbox` 受控执行 `push_and_pr` 并持续排出 `issue_delivery` 队列中的状态评论回写（`accepted`、`waiting_human`、`pr_opened`、`checks_passed`、`paused`、`failed`、`cancelled`）；`checks` 监测精确 SHA 的必需检查后推进节点进入 `PR_READY` 并由 `managed` 归档收口（`DONE`）。当源 issue 在未绑定 PR 时关闭，`ingress` 触发工作流安全取消；当绑定 PR 未合并即被关闭且源 issue 仍 open 时，`ingress` 在下一轮自动重驱动新工作流。
 
-`--no-ingress` 只适用于明确只处理已持久化 managed 工作的运维场景（不再扫描新增 GitHub issue）。启用 ingress 时，启动预检会从已注册仓库的 remote 推导 GitHub host；缺凭据直接写 `ingress=BLOCKED/AUTH_FAILED` 并以非零码退出。独立 `poller` 与 `serve` 启用 ingress 时通过会话锁互斥。
+`--no-ingress` 适用于只处理已持久化 managed 工作的场景。默认 ingress 每轮从已注册仓库的 remote 解析 GitHub host，按 host（含非默认 HTTPS 端口）重新读取凭据。缺凭据或解析凭据失败时，跳过该 host 的 issue 扫描、认领和关闭对账。凭据存在但 GitHub 拒绝列举某个仓库的 issue 时，只暂停该仓库的接入与对账。同一 host 的其他可访问仓库和其他服务角色继续工作。
+
+扫描完成后，`worker_health` 的 ingress 行记录 `DEGRADED/AUTH_FAILED`。`checkpoint.missing_hosts` 列出缺凭据的 host，`checkpoint.denied_repo_ids` 列出列举 issue 被拒的仓库。凭据或访问权限恢复后，后续扫描自动接入，两个列表均为空时回到 `RUNNING`。独立 poller 保留启动前全量凭据预检，与启用 ingress 的 `serve` 通过会话锁互斥。
 
 针对尚未建单的 open issue，`ingress` 在发现 `blocked_dependency`（未关闭前置依 `#N`）、`queued_capacity`（并发槽位已满）或 `filtered_out`（规则过滤）时持久化 `repo_issue_intake_status`，并通过 `<!-- keel:v1 kind=intake_status ... -->` 摘要对比原地 `PATCH` 更新单条 GitHub 评论（状态与参数未变化时零写请求；接单后更新为已接单并清理队列行）。运维人员与自动化系统可通过 `keel status --repo <repoId|remoteUrl> [--json]`、Console `GET /api/repos/:repoId/queue-status` 及自动化通道 `GET /api/v1/automation/repos/:repoId/queue-status`（`read_pending` 作用域）只读查询运行中、等人工与待接入队列详情。
 
@@ -34,6 +36,10 @@
 
 锁绑定专用数据库连接，进程崩溃或 `kill -9` 后由 PostgreSQL 在连接断开时释放。
 锁不替代队列租约；业务 claim 仍使用数据库租约和 fencing token。
+
+任一必需锁的连接意外断开时，`serve` 立即停止各角色的新认领。即使连接未报告断开，服务也按心跳间隔核验每把锁，核验间隔最长 10 秒，单次核验超时 10 秒。失锁从取锁期间一直监测到该锁开始主动释放。服务记录 `RESIDENT_LOCK_LOST` 和锁角色，数据库可用时将本实例的服务健康行置为 `BLOCKED`。竞争锁失败的进程和已失锁的旧实例都不能覆盖接班实例的健康记录。
+
+失锁后的在途动作最多有 30 秒到达安全边界。服务以退出码 1 结束，由配置了 `Restart=on-failure` 的进程管理器拉起。超时退出后，未完成的动作按原有租约、许可和 `UNCERTAIN` 对账规则接续。正常 `SIGTERM` 仍等待在途动作收尾。
 
 ## 3. 健康与退避
 

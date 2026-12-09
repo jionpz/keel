@@ -62,6 +62,8 @@ export interface WorkflowNodeSummary {
   readonly current_stage?: string | null
   readonly ticket_error?: string | null
   readonly decision_status?: string | null
+  readonly pending_decision_id?: string | null
+  readonly pending_decision_revision?: number | null
   readonly decision_question?: string | null
   readonly decision_category?: string | null
   readonly run_count?: number | null

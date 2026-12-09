@@ -1163,7 +1163,6 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
     const taskId = proj.value.nodes[0]?.ticket_task_id
     expect(taskId).toBeTruthy()
 
-    // 写入 2 分钟的真实阶段主动执行耗时 + 1 次纯机械基线同步，但在 5 小时后读取账本（模拟 4h58m 外部 CI 等待）
     await asOwner(async (c) => {
       await c.query(
         `UPDATE managed_ticket_task
@@ -1183,11 +1182,19 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
         `INSERT INTO managed_ticket_stage(
            id, task_id, stage, attempt, status, package_digest, baseline_commit, input_commit, input_digest,
            usage, started_at, ended_at
-         ) VALUES (
-           $1, $2, 'execute', 1, 'SUCCEEDED', $3, $4, $4, $3,
-           $5::jsonb, '2026-12-09T00:01:00.000Z', '2026-12-09T00:03:00.000Z'
-         )`,
-        [randomUUID(), taskId, 'a'.repeat(64), baseline, JSON.stringify(TEST_USAGE)],
+         ) VALUES
+           ($1,$2,'execute',1,'SUCCEEDED',$3,$4,$4,$3,$5,'2026-12-09T00:01Z','2026-12-09T00:03Z'),
+           ($6,$2,'verify',1,'SUCCEEDED',$3,$4,$4,$3,$5,'2026-12-09T01:00Z','2026-12-09T03:00Z'),
+           ($7,$2,'review',1,'SUCCEEDED',$3,$4,$4,$3,$5,'2026-12-09T02:00Z','2026-12-09T04:00Z')`,
+        [
+          randomUUID(),
+          taskId,
+          'a'.repeat(64),
+          baseline,
+          JSON.stringify(TEST_USAGE),
+          randomUUID(),
+          randomUUID(),
+        ],
       )
     })
 
@@ -1197,13 +1204,17 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
     if (!taskRes.ok) return
     const policies = await listDelegationPolicies(repo.repoId)
 
-    // 在 05:00（总墙钟 5h > 默认 4h 上限，但主动执行仅 2 分钟 < 4h，且未到 08:00 硬截止时间）：允许继续救援！
+    const duringParallelStages = await asRole('keel_control', (c) =>
+      readIndependentBudgetLedgerInTx(c, taskRes.value, policies, 0, '2026-12-09T02:30:00.000Z'),
+    )
+    expect(duringParallelStages.ledger.active_execution_ms).toBe(92 * 60_000)
+
     const atFiveHours = await asRole('keel_control', (c) =>
       readIndependentBudgetLedgerInTx(c, taskRes.value, policies, 0, '2026-12-09T05:00:00.000Z'),
     )
     expect(atFiveHours.ledger.elapsed_ms).toBe(5 * 3600_000)
-    expect(atFiveHours.ledger.active_execution_ms).toBe(2 * 60_000)
-    expect(atFiveHours.ledger.external_wait_ms).toBe(5 * 3600_000 - 2 * 60_000)
+    expect(atFiveHours.ledger.active_execution_ms).toBe(182 * 60_000)
+    expect(atFiveHours.ledger.external_wait_ms).toBe(118 * 60_000)
     expect(atFiveHours.ledger.mechanical_sync_count).toBe(2)
     expect(atFiveHours.ledger.code_rework_count).toBe(0)
     expect(atFiveHours.ledger.intake_delivery_slo_ms).toBe(1_800_000)

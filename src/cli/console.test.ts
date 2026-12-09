@@ -770,6 +770,12 @@ describe('keel console 读写 API', () => {
       const upgradesBody = (await upgradesRes.json()) as { upgrades: { id: string }[] }
       expect(upgradesBody.upgrades[0]?.id).toBe('upg-1')
       expect(statsBody.autonomy?.verdict).toBe('INSUFFICIENT_SAMPLE')
+      expect(statsBody.autonomy).toMatchObject({
+        verdict_scope: 'per_completion_target',
+        merged_original_issues: {
+          production_all_issues: { matured: 0, on_time_unattended: 0, on_time_rate: null },
+        },
+      })
       expect(statsBody.autonomy?.thresholds?.min_authorized_tasks).toBe(300)
       expect(statsBody.autonomy?.sample_gap?.window_days_remaining).toBe(0)
       expect(statsBody.autonomy?.sample_gap?.tasks_remaining).toBe(300)

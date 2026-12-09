@@ -14,6 +14,7 @@ import type { IssueInfo } from '../fact/github-provider.js'
 import type { RepoRow } from '../ingress/poller.js'
 import { fixtureRoutePackage } from '../test-support/route-test-utils.js'
 import {
+  buildPollerRuntime,
   cancelManagedIssueWorkflow,
   findManagedIssueWorkflowStatus,
   findManagedRedriveCandidate,
@@ -54,6 +55,26 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
   })
 
   afterAll(closePool)
+
+  it('独立 poller 在启动预检返回缺凭据 host，尚未扫描 issue', async () => {
+    const listIssues = vi.fn()
+    const runtime = await buildPollerRuntime({
+      harness: 'pi',
+      deps: {
+        listRepos: async () =>
+          ['github.com', 'github.example.test'].map((host) => ({
+            id: host,
+            remote_url: `https://${host}/acme/widget.git`,
+            default_branch: 'main',
+            issue_label: 'keel',
+          })),
+        tokenResolver: async (host) => (host === 'github.com' ? 'test-token' : undefined),
+        listIssues,
+      },
+    })
+    expect(runtime.missingHosts).toEqual(['github.example.test'])
+    expect(listIssues).not.toHaveBeenCalled()
+  })
 
   async function seedFixture(
     options: {
@@ -609,6 +630,13 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       expect(rows[0]).toMatchObject({ id: firstId, status: 'CANCELLED' })
       expect(rows[1]?.status).toBe('ROUTING')
       expect(rows[1]?.request).toContain('PR #5')
+      const cancellation = await asRole('keel_control', (c) =>
+        c.query(
+          "SELECT payload FROM managed_workflow_event WHERE workflow_id=$1 AND type='ManagedWorkflowCancelled'",
+          [firstId],
+        ),
+      )
+      expect(cancellation.rows[0]?.payload).toMatchObject({ automated: true })
       expect(await findManagedIssueWorkflowStatus(f.repoId, 'acme/demo#7')).toBe('ROUTING')
     })
 

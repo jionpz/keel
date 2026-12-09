@@ -246,6 +246,5 @@ if (!rows[0]?.locked) { await client.end(); return null }
 - `console` 是 Web 服务，本身不返回；关池发生在它停止之后，属于同一规则。
 - `runCli` 不管 `process.exit`：退出码由各子命令 / 入口设置，关池只负责句柄。
 - 常驻循环不做硬取消（`runForever` 只保证不再开新轮），理由见 `ingress-poller.md`。
-- 单实例锁不处理网络分区导致的「连接静默断开」：进程不会感知锁已丢失；
-  需要更强保证时应在上层加租约心跳，而不是在锁模块里猜。
+- `serve` 同时订阅锁连接断开事件并周期核验后端持锁状态。失锁或核验超时会触发限时排空与非零退出，见[服务与恢复](./service-runtime.md#2-进程与锁)。
 - `lockErrorMessage` 只脱敏 URL 形式连接串；libpq keyword/value DSN 不在当前连接方式内。

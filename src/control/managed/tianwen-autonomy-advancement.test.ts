@@ -277,18 +277,16 @@ describe('Tianwen autonomy advancement, hotspot coordination & WIP-preserving fa
     })
     expect(rejectRes.ok && rejectRes.value.disposition).toBe('owner_required')
 
-    // Deduplicate 3 sibling escalations sharing the same root cause (different commit SHAs / PR numbers)
+    // 普通待人请求保留相同问题与影响范围的聚合及选项建议。
     const req2: DecisionRequest = {
       ...approvalReq,
       id: '66666666-6666-4666-8666-666666666666',
-      question: 'PR #12 (commit abcdef123456) 命中红线需要人工确认',
-      action_category: 'merge_pr.redline',
+      status: 'WAITING_HUMAN',
     }
     const req3: DecisionRequest = {
       ...approvalReq,
       id: '77777777-7777-4777-8777-777777777777',
-      question: 'PR #19 (commit 987654fedcba) 命中红线需要人工确认',
-      action_category: 'merge_pr.redline',
+      status: 'WAITING_HUMAN',
     }
     const cards = deduplicateOwnerDecisionCards([
       {
@@ -308,7 +306,7 @@ describe('Tianwen autonomy advancement, hotspot coordination & WIP-preserving fa
     expect(cards).toHaveLength(1)
     expect(cards[0]?.affected_tasks).toHaveLength(2)
     expect(cards[0]?.suppressed_duplicate_count).toBe(1)
-    expect(cards[0]?.why_ai_cannot_proceed).toContain('红线')
+    expect(cards[0]?.why_ai_cannot_proceed).toContain('授权')
     expect(cards[0]?.recommendation.option_id).toBe('approve-preview')
   })
 

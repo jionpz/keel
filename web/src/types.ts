@@ -1,4 +1,16 @@
+import type { StructuredOwnerDecisionCard } from '../../src/control/managed/owner-decision-card.js'
 import type { WorkspaceDetailModel } from './utils/detailViewModel.js'
+
+export type OwnerDecisionCard = Pick<
+  StructuredOwnerDecisionCard,
+  | 'dedup_key'
+  | 'repo_id'
+  | 'action_category'
+  | 'root_cause'
+  | 'fact'
+  | 'affected_tasks'
+  | 'created_at'
+>
 
 export type ViewMode = 'workspace' | 'triage' | 'overview' | 'workflow'
 
@@ -47,6 +59,8 @@ export interface RepoRecord {
 }
 
 export interface WorkflowNodeSummary {
+  readonly pending_decision_id?: string | null
+  readonly pending_decision_revision?: number | null
   readonly id?: string
   readonly workflow_id?: string
   readonly graph_version?: number
@@ -124,6 +138,7 @@ export interface WorkflowRecord {
 }
 
 export interface WorkItem {
+  readonly owner_decision_card?: OwnerDecisionCard
   readonly id: string
   readonly item_type: WorkItemType
   readonly title: string
@@ -605,6 +620,14 @@ export interface StatsVersionCohortSummary {
 export interface StatsAutonomySummary {
   readonly protocol_version?: string
   readonly verdict: 'PASSED' | 'BELOW_TARGET' | 'INSUFFICIENT_SAMPLE'
+  readonly merged_original_issues?: {
+    readonly production_all_issues: {
+      readonly matured: number
+      readonly unmatured: number
+      readonly on_time_unattended: number
+      readonly on_time_rate: number | null
+    }
+  }
   readonly single_version_certification?: StatsSingleVersionCertification
   readonly version_cohorts?: readonly StatsVersionCohortSummary[]
   readonly window: {

@@ -104,12 +104,18 @@ function printRepoQueueStatus(
     const auth = autonomy.cohorts.authorized_cohort
     const allStuck = autonomy.cohorts.all_tasks.permanently_stuck_tasks.count
     const svc = autonomy.single_version_certification
+    const merges = autonomy.merged_original_issues.production_all_issues
+    const mergeRate =
+      merges.on_time_rate === null ? '无到期样本' : `${(merges.on_time_rate * 100).toFixed(1)}%`
     const rtId = readRuntimeIdentity()
     console.log(
       `  runtime: version=${rtId.version} commit=${rtId.sourceCommit?.slice(0, 8) ?? '—'} digest=${rtId.runtimeDigest ?? '—'} manifest=${rtId.manifestStatus}`,
     )
     console.log(
-      `  autonomy: verdict=${autonomy.verdict} release=${svc.target_release ?? '—'} certified=${svc.certified} authorized=${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(1)}%) interventions_per_100=${auth.human_interventions_per_100_tasks} stuck=${allStuck} actionable_human=${autonomy.actionable_human_items.length}`,
+      `  production_issue_merges: on_time_unattended=${merges.on_time_unattended}/${merges.matured} (${mergeRate}) unmatured=${merges.unmatured}`,
+    )
+    console.log(
+      `  autonomy: verdict=${autonomy.verdict} scope=${autonomy.verdict_scope} release=${svc.target_release ?? '—'} certified=${svc.certified} authorized=${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(1)}%) interventions_per_100=${auth.human_interventions_per_100_tasks} stuck=${allStuck} actionable_human=${autonomy.actionable_human_items.length}`,
     )
   }
   printActiveItems('running', queue.running)
@@ -144,8 +150,18 @@ function printSystemicAndUpgrades(
     console.log('needs_owner:')
     for (const card of ownerAttention.needs_owner) {
       console.log(
-        `  [${card.action_category}] req=${card.primary_request_id.slice(0, 8)} affected=${card.affected_tasks.length} suppressed=${card.suppressed_duplicate_count} ${card.fact}`,
+        `  [${card.action_category}] repo=${card.repo_id} affected=${card.affected_tasks.length} suppressed=${card.suppressed_duplicate_count} ${card.root_cause?.reasons.join('；') ?? card.fact}`,
       )
+      if (card.root_cause?.matched_rules?.length) {
+        console.log(`    rules=${card.root_cause.matched_rules.join(', ')}`)
+      }
+      for (const member of card.affected_tasks) {
+        const pr = member.pr_number === null ? '' : ` PR #${member.pr_number}`
+        const head = member.head_sha === null ? '' : ` head_sha=${member.head_sha}`
+        console.log(
+          `    ${member.ticket_title}${pr} task=${member.task_id} req=${member.request_id} revision=${member.request_revision}${head}`,
+        )
+      }
     }
   }
   if (incidents.length > 0) {
@@ -342,6 +358,9 @@ export async function statusMain(
               const a = autonomies[i]
               return a === undefined || a === null ? q : { ...q, autonomy: a }
             }),
+            ...(sysSnap.ownerAttention !== null && sysSnap.ownerAttention.needs_owner.length > 0
+              ? { owner_attention: sysSnap.ownerAttention }
+              : {}),
             ...(sysSnap.systemicIncidents.length > 0
               ? { systemic_incidents: sysSnap.systemicIncidents }
               : {}),
@@ -359,7 +378,11 @@ export async function statusMain(
       if (idx > 0) console.log('')
       printRepoQueueStatus(queue, autonomies[idx])
     })
-    printSystemicAndUpgrades(sysSnap.systemicIncidents, sysSnap.runtimeUpgrades)
+    printSystemicAndUpgrades(
+      sysSnap.systemicIncidents,
+      sysSnap.runtimeUpgrades,
+      sysSnap.ownerAttention,
+    )
     return
   }
 

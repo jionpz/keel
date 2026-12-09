@@ -20,8 +20,8 @@ import {
   evaluateAutonomyProductionReadiness,
   formatAutonomyTrialReportMarkdown,
 } from './autonomy-evaluation.js'
-import { publishHighAutonomyPolicy } from './autonomy-policy.js'
-import { revokeDelegationPolicy } from './decision-store.js'
+import { buildHighAutonomyDelegationPolicy, publishHighAutonomyPolicy } from './autonomy-policy.js'
+import { publishDelegationPolicy, revokeDelegationPolicy } from './decision-store.js'
 import { createManagedWorkflow, tickManagedWorkflow } from './workflow-runtime.js'
 
 vi.setConfig({ testTimeout: 45_000 })
@@ -134,6 +134,7 @@ async function seedDeliveredTask(input: {
   readonly completedAt?: string
   readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
   readonly runtimeVersion?: string
+  readonly runtimeDigest?: string
   readonly provenance?: 'production' | 'synthetic'
   readonly stageCommit?: string
   readonly title?: string
@@ -159,6 +160,7 @@ async function seedDeliveredTask(input: {
     active_policy_version: 1,
     ineligibility_reasons: [],
     runtime_version: input.runtimeVersion ?? '0.8.0',
+    ...(input.runtimeDigest ? { runtime_digest: input.runtimeDigest } : {}),
     delivery_slo_ms: DAY_MS,
     maturity_deadline_at: new Date(Date.parse(input.createdAt) + DAY_MS).toISOString(),
     observation_protocol_version: 'keel-autonomy-eval-v2',
@@ -236,6 +238,220 @@ async function seedDeliveredTask(input: {
   return taskId
 }
 
+type IssueRepo = Awaited<ReturnType<typeof setupProductionLikeRepo>>
+
+async function seedIssueWorkflow(
+  repo: IssueRepo,
+  input: {
+    issue: string | null
+    accepted: string
+    done?: string
+    digest?: string
+    eligible?: boolean
+    legacyIntake?: true
+    provenance?: 'synthetic' | 'replay'
+    operatorRedrive?: true
+    target?: 'branch_ready' | 'pr_ready' | 'merged'
+    parent?: { workflowId: string; taskId: string }
+  },
+): Promise<string> {
+  const id = randomUUID()
+  const target = input.target ?? 'merged'
+  await asRole('keel_control', async (c) => {
+    await c.query(
+      `INSERT INTO managed_workflow(id,repo_id,package_digest,repo_config_digest,baseline_commit,
+        worktree_root,request,scope_paths,external_issue,completion_target,status,current_graph_version,created_at,updated_at)
+       VALUES($1,$2,$3,$3,$4,$5,'Issue','["src"]',$6,$7,$8,$9,$10,$11)`,
+      [
+        id,
+        repo.repoId,
+        repo.pkgDigest,
+        repo.head,
+        repo.worktreeRoot,
+        input.issue,
+        target,
+        input.done ? 'DONE' : 'ROUTING',
+        input.done ? 1 : 0,
+        input.accepted,
+        input.done ?? input.accepted,
+      ],
+    )
+    await c.query(
+      `INSERT INTO managed_workflow_event(workflow_id,type,payload,occurred_at)
+       VALUES($1,'ManagedWorkflowBound',$2::jsonb,$3)`,
+      [
+        id,
+        JSON.stringify({
+          ...(input.parent
+            ? { parentWorkflowId: input.parent.workflowId, parentTaskId: input.parent.taskId }
+            : {}),
+          completionTarget: target,
+          ...(input.operatorRedrive ? { operatorRedrive: true } : {}),
+          intakeAutonomyCohort: input.legacyIntake
+            ? undefined
+            : {
+                ...(input.provenance ? { data_provenance: input.provenance } : {}),
+                completion_target: target,
+                auto_delivery_eligible: input.eligible ?? true,
+                runtime_version: '0.8.0',
+                runtime_digest: input.digest ?? 'A',
+                delivery_slo_ms: DAY_MS,
+                maturity_deadline_at: new Date(Date.parse(input.accepted) + DAY_MS).toISOString(),
+              },
+        }),
+        input.accepted,
+      ],
+    )
+    if (input.done) {
+      await c.query(
+        `INSERT INTO managed_workflow_graph(workflow_id,version,plan_digest,plan,created_at,committed_at)
+         VALUES($1,1,$2,'{}',$3,$3)`,
+        [id, repo.pkgDigest, input.accepted],
+      )
+    }
+  })
+  return id
+}
+
+async function seedIssueNode(
+  repo: IssueRepo,
+  input: {
+    workflowId: string
+    accepted: string
+    archived: string
+    pr: number
+    remote?: 'merged' | 'open' | 'replaced' | 'other_pr'
+  },
+): Promise<string> {
+  const taskId = await seedDeliveredTask({
+    ...repo,
+    completionTarget: 'merged',
+    createdAt: input.accepted,
+    completedAt: input.archived,
+    runtimeDigest: 'A',
+    status: input.remote === 'replaced' ? 'CANCELLED' : 'DONE',
+  })
+  const nodeId = randomUUID()
+  const mergeSha = '9'.repeat(40)
+  await asRole('keel_control', async (c) => {
+    await c.query(
+      `INSERT INTO managed_workflow_node(id,workflow_id,graph_version,node_key,ticket_id,ticket_title,ticket_size,
+        depends_on,scope_paths,acceptance,status,ticket_task_id,created_at,updated_at)
+       VALUES($1,$2,1,$3,$3,'ticket','S','[]','["src"]','["ok"]','ARCHIVED',$4,$5,$6)`,
+      [nodeId, input.workflowId, `node-${input.pr}`, taskId, input.accepted, input.archived],
+    )
+    if (input.remote === 'replaced') return
+    for (const action of ['push_and_pr', 'merge_pr']) {
+      const intent = randomUUID()
+      const permit = randomUUID()
+      await c.query(
+        `INSERT INTO managed_action_intent(id,task_id,repo_id,project_id,action,remote_url,base_branch,
+          head_branch,head_sha,diff_digest,environment,reversibility,affected_resources,pr_title,pr_body,
+          pr_number,idempotency_key,created_at)
+         VALUES($1,$2,$3,$3,$4,$5,'main','ai/test',$6,$7,'production','partially_reversible',
+          '["base:main"]','PR','PR',$8,$1::uuid::text,$9)`,
+        [
+          intent,
+          taskId,
+          repo.repoId,
+          action,
+          repo.remoteUrl,
+          repo.head,
+          repo.pkgDigest,
+          input.pr,
+          input.accepted,
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_execution_permit(id,action_intent_id,project_id,repo_id,action,authorization_kind,
+          authorization_id,authorization_version,authorization_rule_id,authorization_digest,expected_sha,
+          diff_digest,target_digest,environment,idempotency_key,issued_at,expires_at,created_at,status)
+         VALUES($1,$2,$3,$3,$4,'delegation_policy',$5,1,$4,$6,$7,$6,$6,'production',$1::uuid::text,
+          $8,$8::timestamptz+interval '1 day',$8,'CONSUMED')`,
+        [
+          permit,
+          intent,
+          repo.repoId,
+          action,
+          repo.policyUuid,
+          repo.pkgDigest,
+          repo.head,
+          input.accepted,
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_action_outbox(id,action_intent_id,permit_id,status,result,created_at,updated_at)
+         VALUES(gen_random_uuid(),$1,$2,'SUCCEEDED',$3::jsonb,$4,$4)`,
+        [
+          intent,
+          permit,
+          JSON.stringify(
+            action === 'merge_pr'
+              ? {
+                  merge: {
+                    merge_sha: mergeSha,
+                    head_sha: repo.head,
+                    pr_number: input.pr,
+                    url: 'https://example.test/pr',
+                  },
+                }
+              : {},
+          ),
+          input.archived,
+        ],
+      )
+      if (action === 'push_and_pr') {
+        await c.query(
+          `INSERT INTO managed_check_target(id,action_intent_id,permit_id,task_id,project_id,repo_id,
+           remote_url,base_branch,head_branch,head_sha,diff_digest,authorization_id,authorization_version,
+           pr_number,pr_url,required_checks,status,deadline_at,created_at,updated_at)
+           VALUES(gen_random_uuid(),$1,$2,$3,$4,$4,$5,'main','ai/test',$6,$7,$8,1,$9,'https://example.test/pr',
+             '[]','READY',$10::timestamptz+interval '1 day',$10,$10)`,
+          [
+            intent,
+            permit,
+            taskId,
+            repo.repoId,
+            repo.remoteUrl,
+            repo.head,
+            repo.pkgDigest,
+            repo.policyUuid,
+            input.remote === 'other_pr' ? input.pr + 100 : input.pr,
+            input.archived,
+          ],
+        )
+      }
+    }
+    await c.query(
+      `INSERT INTO managed_workflow_evidence(id,workflow_id,graph_version,node_id,stage,input_commit,
+         diff_digest,stage_digest,target_digest,result_digest,evidence_digest,result,evidence,created_at)
+       VALUES(gen_random_uuid(),$1,1,$2,'archive',$3,$4,$4,$5,$4,$4,$6::jsonb,$7::jsonb,$8)`,
+      [
+        input.workflowId,
+        nodeId,
+        repo.head,
+        repo.pkgDigest,
+        sha256Text(nodeId),
+        JSON.stringify({ head_sha: repo.head, merge_sha: mergeSha }),
+        JSON.stringify({
+          ticket_task_id: taskId,
+          remote_pr: {
+            disposition: input.remote === 'open' ? 'OPEN' : 'MERGED',
+            state: input.remote === 'open' ? 'open' : 'closed',
+            url: 'https://example.test/pr',
+            merged: input.remote !== 'open',
+            number: input.pr,
+            headSha: repo.head,
+            mergeSha,
+          },
+        }),
+        input.archived,
+      ],
+    )
+  })
+  return taskId
+}
+
 describe('自治评测加固：固定队列、历史时点与最终交付证据 (#378)', () => {
   const cleanDirs: string[] = []
 
@@ -249,6 +465,234 @@ describe('自治评测加固：固定队列、历史时点与最终交付证据 
       await rm(d, { recursive: true, force: true }).catch(() => undefined)
     }
     await closePool()
+  })
+
+  it('merged 原始 Issue 按首次接单入窗；ROUTING、未授权、未到期与跨窗重驱仍归原队列', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-issue-intake-'))
+    cleanDirs.push(dir)
+    const repo = await setupProductionLikeRepo({
+      baseDir: dir,
+      policyAt: '2026-10-01T00:00:00Z',
+      markProductionRemote: true,
+    })
+    const intake = '2026-10-10T00:00:00Z'
+    await seedIssueWorkflow(repo, { issue: 'r#1', accepted: intake })
+    await seedIssueWorkflow(repo, {
+      issue: 'r#2',
+      accepted: intake,
+      eligible: false,
+      digest: 'B',
+      provenance: 'replay',
+    })
+    await seedIssueWorkflow(repo, { issue: 'r#3', accepted: '2026-10-12T12:00:00Z' })
+    await seedIssueWorkflow(repo, {
+      issue: 'r#4',
+      accepted: '2026-10-01T00:00:00Z',
+      target: 'branch_ready',
+    })
+    await seedIssueWorkflow(repo, { issue: 'r#4', accepted: intake })
+    await seedIssueWorkflow(repo, { issue: 'r#2', accepted: '2026-10-11T00:00:00Z', digest: 'A' })
+    const options = { repoId: repo.repoId, since: intake, until: '2026-10-13T00:00:00Z' }
+    const report = await evaluateAutonomyProductionReadiness(options)
+    expect(report.cohorts.all_tasks.total_tasks).toBe(0)
+    expect(
+      report.version_cohorts.map((v) => [
+        v.runtime_digest,
+        v.merged_original_issues.all_issues.total,
+      ]),
+    ).toEqual([
+      ['A', 2],
+      ['B', 1],
+    ])
+    expect(report.merged_original_issues).toMatchObject({
+      production_all_issues: { total: 2, matured: 1, unmatured: 1 },
+      authorized_cohort: { total: 2, matured: 1, unmatured: 1, on_time_unattended: 0 },
+      all_merged_targets: { total: 3, matured: 2, eventual_unattended: 0 },
+    })
+    for (const [digest, count] of [
+      ['A', 2],
+      ['B', 1],
+      ['other', 0],
+    ] as const) {
+      const filtered = await evaluateAutonomyProductionReadiness({
+        ...options,
+        runtimeVersion: '0.8.0',
+        runtimeDigest: digest,
+      })
+      expect(filtered.merged_original_issues.all_issues.total).toBe(count)
+    }
+    const before = await evaluateAutonomyProductionReadiness({
+      ...options,
+      until: '2026-10-10T12:00:00Z',
+    })
+    expect(before.merged_original_issues.all_issues).toMatchObject({
+      total: 2,
+      matured: 0,
+      eventual_rate: null,
+    })
+  })
+
+  it('历史接单无印章时，事后发布并回填有效期的委托不能改写接单授权', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-issue-policy-'))
+    cleanDirs.push(dir)
+    const repo = await setupProductionLikeRepo({ baseDir: dir, policyAt: '2026-10-20T00:00:00Z' })
+    const intake = '2026-10-10T00:00:00Z'
+    const cutoff = '2026-10-11T00:00:00Z'
+    const approved = '2026-10-12T00:00:00Z'
+    await seedIssueWorkflow(repo, { issue: 'r#1', accepted: intake, legacyIntake: true })
+    const reportAt = async (until: string) =>
+      (await evaluateAutonomyProductionReadiness({ repoId: repo.repoId, since: intake, until }))
+        .merged_original_issues
+    const before = await reportAt(cutoff)
+    expect(before.all_issues.matured).toBe(1)
+    expect(before.authorized_cohort.matured).toBe(0)
+    const policy = buildHighAutonomyDelegationPolicy({
+      projectId: repo.repoId,
+      remoteUrl: repo.remoteUrl,
+      defaultBranch: 'main',
+      owner: 'owner-hardening',
+      now: intake,
+    })
+    const published = await publishDelegationPolicy(
+      { ...policy, policy_id: 'historical-approval' },
+      'owner-hardening',
+      approved,
+    )
+    if (!published.ok) throw new Error(published.error.detail)
+    await seedIssueWorkflow(repo, { issue: 'r#2', accepted: approved, legacyIntake: true })
+    expect(await reportAt(cutoff)).toEqual(before)
+    const after = await reportAt('2026-10-14T00:00:00Z')
+    expect(after.all_issues.matured).toBe(2)
+    expect(after.authorized_cohort.matured).toBe(1)
+  })
+
+  it('所有必需 PR 远端合并并根归档才成功，人工、迟交、拆票与重驱保留首次接单的期限', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-issue-merge-'))
+    cleanDirs.push(dir)
+    const repo = await setupProductionLikeRepo({ baseDir: dir, policyAt: '2026-10-01T00:00:00Z' })
+    const at = (hours: number) =>
+      new Date(Date.parse('2026-10-10T00:00:00Z') + hours * HOUR_MS).toISOString()
+    const workflow = (issue: string, accepted: number, done: number) =>
+      seedIssueWorkflow(repo, { issue, accepted: at(accepted), done: at(done) })
+    const node = (
+      workflowId: string,
+      hour: number,
+      pr: number,
+      remote?: 'open' | 'replaced' | 'other_pr',
+    ) =>
+      seedIssueNode(repo, {
+        workflowId,
+        accepted: at(hour - 1),
+        archived: at(hour),
+        pr,
+        ...(remote ? { remote } : {}),
+      })
+    const first = await workflow('r#1', 0, 12)
+    await node(first, 8, 1)
+    await node(first, 9, 2)
+    const previous = await seedIssueWorkflow(repo, { issue: 'r#2', accepted: at(0) })
+    await asRole('keel_control', (c) =>
+      c.query(
+        `INSERT INTO managed_workflow_event(workflow_id,type,payload,occurred_at)
+       VALUES($1,'ManagedWorkflowCancelled','{"automated":true}',$2)`,
+        [previous, at(19)],
+      ),
+    )
+    const redrive = await workflow('r#2', 20, 26)
+    await node(redrive, 22, 3)
+    const assisted = await workflow('r#3', 0, 12)
+    const assistedTask = await node(assisted, 8, 4)
+    await asRole('keel_control', (c) =>
+      c.query(
+        `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+       VALUES($1,'ManagedTicketDecisionAnswered','{}',$2)`,
+        [assistedTask, at(7)],
+      ),
+    )
+    const partial = await workflow('r#4', 0, 12)
+    await node(partial, 8, 5)
+    await node(partial, 9, 6, 'open')
+    const wrongPr = await workflow('r#8', 0, 12)
+    await node(wrongPr, 8, 11, 'other_pr')
+    const manual = await seedIssueWorkflow(repo, {
+      issue: 'r#6',
+      accepted: at(0),
+      done: at(11),
+      operatorRedrive: true,
+    })
+    await node(manual, 9, 9)
+    const split = await workflow('r#5', 0, 16)
+    const replaced = await seedIssueNode(repo, {
+      workflowId: split,
+      accepted: at(1),
+      archived: at(15),
+      pr: 7,
+      remote: 'replaced',
+    })
+    const child = await seedIssueWorkflow(repo, {
+      issue: null,
+      accepted: at(3),
+      done: at(12),
+      parent: { workflowId: split, taskId: replaced },
+    })
+    await node(child, 9, 8)
+    await asRole('keel_control', (c) =>
+      c.query(
+        `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+       VALUES($1,'ManagedSupervisorReplanCompleted',$2::jsonb,$3)`,
+        [replaced, JSON.stringify({ outcome: 'delivered', childWorkflowId: child }), at(15)],
+      ),
+    )
+    const options = {
+      repoId: repo.repoId,
+      since: at(0),
+      runtimeVersion: '0.8.0',
+      runtimeDigest: 'A',
+    }
+    const reportAt = (hours: number) =>
+      evaluateAutonomyProductionReadiness({ ...options, until: at(hours) })
+    const onDeadline = await reportAt(24)
+    expect(onDeadline.merged_original_issues.authorized_cohort).toMatchObject({
+      total: 7,
+      matured: 7,
+      on_time_unattended: 2,
+      eventual_unattended: 2,
+    })
+    const later = await reportAt(32)
+    expect(later.merged_original_issues.authorized_cohort).toMatchObject({
+      total: 7,
+      matured: 7,
+      on_time_rate: 2 / 7,
+      eventual_rate: 3 / 7,
+    })
+    expect(later.version_cohorts[0]?.merged_original_issues).toEqual(later.merged_original_issues)
+    expect((await reportAt(24)).merged_original_issues).toEqual(onDeadline.merged_original_issues)
+    expect(
+      (await evaluateAutonomyProductionReadiness({ ...options, since: at(18), until: at(32) }))
+        .merged_original_issues.all_issues.total,
+    ).toBe(0)
+
+    const mixedWf = await workflow('r#7', 40, 58)
+    const mixedTask = await node(mixedWf, 50, 10)
+    await asRole('keel_control', (c) =>
+      c.query(
+        `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+       VALUES($1,'ManagedTicketStageStarted','{"runtimeDigest":"B"}',$2)`,
+        [mixedTask, at(49)],
+      ),
+    )
+    const mixedWindow = { repoId: repo.repoId, since: at(39), until: at(66) }
+    const unfiltered = await evaluateAutonomyProductionReadiness(mixedWindow)
+    expect(unfiltered.merged_original_issues.all_issues.on_time_unattended).toBe(1)
+    const filtered = await evaluateAutonomyProductionReadiness({
+      ...mixedWindow,
+      runtimeDigest: 'A',
+    })
+    expect(filtered.merged_original_issues.all_issues).toMatchObject({
+      matured: 1,
+      eventual_unattended: 0,
+    })
+    expect((await reportAt(24)).merged_original_issues).toEqual(onDeadline.merged_original_issues)
   })
 
   it('1. 固定 SLO 到期线区分未到期/到期、--until 时点历史不可变，且无事件篡改直接 fail-closed', async () => {
@@ -924,6 +1368,6 @@ describe('自治评测加固：固定队列、历史时点与最终交付证据 
     })
     expect(burstReport.verdict).toBe('INSUFFICIENT_SAMPLE')
     expect(burstReport.provenance_and_coverage.actual_observed_span_days).toBeLessThan(30)
-    expect(burstReport.blockers.some((b) => b.includes('真实连续观测跨度不足'))).toBe(true)
+    expect(burstReport.blockers.some((b) => b.includes('任务活动跨度不足'))).toBe(true)
   })
 })

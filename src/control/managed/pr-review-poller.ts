@@ -25,6 +25,7 @@ export interface ManagedPrReviewPollOutcome {
 }
 
 export interface ManagedPrReviewPollerDeps {
+  readonly shouldStop?: () => boolean
   readonly issues: IssueGateway
   readonly pullRequestStates?: PullRequestStateGateway
   readonly reviewRework: ReviewReworkConfig
@@ -110,6 +111,7 @@ export async function pollManagedPrReviewReworkOnce(
 
     const outcomes: ManagedPrReviewPollOutcome[] = []
     for (const candidate of candidates) {
+      if (deps.shouldStop?.()) break
       const slug = resolveOwnerAndRepo(candidate.remote_url, candidate.external_issue)
       if (slug === null) continue
 

@@ -57,6 +57,8 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
         'governance_samples: completed_workflows=0 delegated=0 human_confirmed=0 uncertain_or_failed=0',
       )
       expect(lines.join('\n')).toContain('ready:')
+      expect(lines.join('\n')).toContain('production_issue_merges: on_time_unattended=')
+      expect(lines.join('\n')).toContain('scope=per_completion_target')
       expect(lines.join('\n')).toContain('#11 blocked issue [等待前置关闭 blockers=#9]')
 
       lines.length = 0

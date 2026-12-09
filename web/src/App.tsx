@@ -23,6 +23,7 @@ import { WorkflowView } from './components/WorkflowView.js'
 import type {
   ConsoleMeta,
   DoctorReportResponse,
+  OwnerDecisionCard,
   RepoQueueStatusResponse,
   RepoRecord,
   StatsResponse,
@@ -52,6 +53,7 @@ import {
   groupWorkItems,
   recordIsRedline,
   recordNeedsHuman,
+  withOwnerDecisionCards,
   workItems,
 } from './utils/workItems.js'
 
@@ -358,7 +360,7 @@ function ConsoleWorkspace({
   const [doctorLoading, setDoctorLoading] = useState(false)
   const [repos, setRepos] = useState<readonly RepoRecord[]>([])
   const [workflows, setWorkflows] = useState<readonly WorkflowRecord[]>([])
-  const [serverWorkItems, setServerWorkItems] = useState<readonly WorkItem[] | null>(null)
+  const [items, setItems] = useState<readonly WorkItem[]>([])
   const [stats, setStats] = useState<StatsResponse | null>(null)
   const [statsError, setStatsError] = useState(false)
 
@@ -473,13 +475,6 @@ function ConsoleWorkspace({
     return () => window.removeEventListener('resize', onResize)
   }, [applyCssWidths])
 
-  const items = useMemo(
-    () =>
-      serverWorkItems
-        ? applyLastViewedLiveness(serverWorkItems, lastViewedMs, Date.now(), sessionStartMs)
-        : workItems(workflows, lastViewedMs, sessionStartMs),
-    [serverWorkItems, workflows, lastViewedMs, sessionStartMs],
-  )
   const groups = useMemo(() => groupWorkItems(items, workflows), [items, workflows])
   const parentWorkflowItemsById = useMemo(() => {
     const map = new Map<string, WorkItem>()
@@ -637,50 +632,57 @@ function ConsoleWorkspace({
     selectedWorkflowId,
   ])
 
-  const loadRecords = useCallback(async (silent = false) => {
-    if (silent && recordsInFlightRef.current) return
-    const nextSeq = recordsSeqRef.current + 1
-    recordsSeqRef.current = nextSeq
-    recordsInFlightRef.current = true
-    if (!silent) setSyncing(true)
-    try {
-      const sinceParam =
-        silent && watermarkRef.current ? `?since=${encodeURIComponent(watermarkRef.current)}` : ''
-      const res = await fetchJSON<{
-        unchanged?: boolean
-        watermark?: string
-        workflows?: WorkflowRecord[]
-        repos?: RepoRecord[]
-        work_items?: readonly WorkItem[]
-      }>(`/api/workflows${sinceParam}`)
-      if (recordsSeqRef.current !== nextSeq) return
-      if (typeof res.watermark === 'string' && res.watermark !== '') {
-        watermarkRef.current = res.watermark
+  const loadRecords = useCallback(
+    async (silent = false) => {
+      if (silent && recordsInFlightRef.current) return
+      const nextSeq = recordsSeqRef.current + 1
+      recordsSeqRef.current = nextSeq
+      recordsInFlightRef.current = true
+      if (!silent) setSyncing(true)
+      try {
+        const sinceParam =
+          silent && watermarkRef.current ? `?since=${encodeURIComponent(watermarkRef.current)}` : ''
+        const res = await fetchJSON<{
+          unchanged?: boolean
+          watermark?: string
+          workflows?: WorkflowRecord[]
+          repos?: RepoRecord[]
+          work_items?: readonly WorkItem[]
+          owner_decision_cards?: readonly OwnerDecisionCard[]
+        }>(`/api/workflows${sinceParam}`)
+        if (recordsSeqRef.current !== nextSeq) return
+        if (typeof res.watermark === 'string' && res.watermark !== '') {
+          watermarkRef.current = res.watermark
+        }
+        if (!res.unchanged) {
+          setWorkflows(res.workflows ?? [])
+          setRepos(res.repos ?? [])
+          const page = Array.isArray(res.work_items)
+            ? applyLastViewedLiveness(res.work_items, lastViewedMs, Date.now(), sessionStartMs)
+            : workItems(res.workflows ?? [], lastViewedMs, sessionStartMs)
+          setItems(withOwnerDecisionCards(page, res.owner_decision_cards ?? [], res.repos ?? []))
+        }
+        setWorkflowsError('')
+        const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+        setLastSyncText(`已同步 · ${nowClock}`)
+        setRecordsComplete(true)
+      } catch (err) {
+        if (recordsSeqRef.current !== nextSeq) return
+        setWorkflowsError(
+          err instanceof Error ? err.message : '暂时无法连接后台，请检查 Keel 服务是否运行',
+        )
+        const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+        setLastSyncText(`同步异常 · ${nowClock}`)
+        setRecordsComplete(false)
+      } finally {
+        if (recordsSeqRef.current === nextSeq) {
+          recordsInFlightRef.current = false
+          setSyncing(false)
+        }
       }
-      if (!res.unchanged) {
-        setWorkflows(res.workflows ?? [])
-        setRepos(res.repos ?? [])
-        setServerWorkItems(Array.isArray(res.work_items) ? res.work_items : null)
-      }
-      setWorkflowsError('')
-      const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-      setLastSyncText(`已同步 · ${nowClock}`)
-      setRecordsComplete(true)
-    } catch (err) {
-      if (recordsSeqRef.current !== nextSeq) return
-      setWorkflowsError(
-        err instanceof Error ? err.message : '暂时无法连接后台，请检查 Keel 服务是否运行',
-      )
-      const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-      setLastSyncText(`同步异常 · ${nowClock}`)
-      setRecordsComplete(false)
-    } finally {
-      if (recordsSeqRef.current === nextSeq) {
-        recordsInFlightRef.current = false
-        setSyncing(false)
-      }
-    }
-  }, [])
+    },
+    [lastViewedMs, sessionStartMs],
+  )
 
   const loadStats = useCallback(async () => {
     try {

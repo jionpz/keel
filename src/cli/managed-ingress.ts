@@ -300,6 +300,7 @@ export async function cancelManagedIssueWorkflow(
     gv,
     `GitHub issue 已关闭（closed_at=${issue.closedAt ?? 'unknown'}）`,
     now,
+    { automated: true },
   )
   if (!cancelled.ok) {
     if (cancelled.error.kind === 'CONFLICT') {
@@ -473,7 +474,7 @@ export async function runManagedIssue(
         gv,
         releaseReason,
         now,
-        { allowSucceededActions: true },
+        { allowSucceededActions: true, automated: true },
       )
       if (!cancelled.ok) {
         if (cancelled.error.kind === 'CONFLICT') return ok({ created: false })
@@ -512,6 +513,7 @@ export async function runManagedIssue(
     scopePaths: m.scopePaths,
     worktreeRoot: m.worktreeRoot ?? join(resolveKeelHome(), 'workflows', input.repoId),
     externalIssue: m.externalRef,
+    ...(m.operatorRedrive ? { operatorRedrive: true } : {}),
     intakeIssueBodyDigest,
   })
   if (!created.ok) {
@@ -602,6 +604,7 @@ async function missingTokenHosts(
 }
 
 export interface BuildPollerRuntimeOptions {
+  readonly shouldStop?: () => boolean
   readonly harness: HarnessId
   readonly model?: string
   readonly modelRouting?: ModelRoutingSettings
@@ -616,10 +619,18 @@ export interface BuiltPollerRuntime {
   readonly missingHosts: readonly string[]
 }
 
-/** 构造 managed ingress 的真实依赖，并做启动前凭据预检。 */
+/** 独立 poller 在进入循环前一次性检查所有目标 host。 */
 export async function buildPollerRuntime(
   options: BuildPollerRuntimeOptions,
 ): Promise<BuiltPollerRuntime> {
+  const deps = createPollerDeps(options)
+  return {
+    deps,
+    missingHosts: await missingTokenHosts(deps.listRepos, options.deps?.tokenResolver),
+  }
+}
+
+export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps {
   if (options.reviewRework === undefined) {
     const parsed = parseReviewReworkConfig(process.env)
     if (!parsed.ok) throw new Error(parsed.error.detail)
@@ -633,12 +644,13 @@ export async function buildPollerRuntime(
     )
   const now = options.now ?? deps.now ?? (() => new Date().toISOString())
   const log = options.log ?? deps.log ?? ((line) => console.log(JSON.stringify(line)))
-  const pollerDeps: PollerDeps = {
+  const maintenance = options.shouldStop === undefined ? {} : { shouldStop: options.shouldStop }
+  return {
     maintain:
       deps.maintain ??
       (async () => {
-        await drainIssueWriteback(provider, now())
-        await syncManagedSpecSupplements(provider, now())
+        await drainIssueWriteback(provider, now(), maintenance)
+        await syncManagedSpecSupplements(provider, now(), maintenance)
       }),
     listRepos,
     listIssues:
@@ -661,7 +673,7 @@ export async function buildPollerRuntime(
           }))
       )(input)
       if (deps.runManagedIssue === undefined && res.ok && res.value.created) {
-        await drainIssueWriteback(provider, now())
+        await drainIssueWriteback(provider, now(), maintenance)
       }
       return res
     },
@@ -681,7 +693,7 @@ export async function buildPollerRuntime(
         (async (task, issue, roundNow) => {
           const res = await cancelManagedIssueWorkflow(task, issue, roundNow)
           if (res.ok && res.value.advanced) {
-            await drainIssueWriteback(provider, roundNow)
+            await drainIssueWriteback(provider, roundNow, maintenance)
           }
           return res
         }),
@@ -691,10 +703,6 @@ export async function buildPollerRuntime(
     },
     intakeVisibility:
       deps.intakeVisibility ?? createDefaultIntakeVisibilityHooks(provider, now, log),
-  }
-  return {
-    deps: pollerDeps,
-    missingHosts: await missingTokenHosts(listRepos, deps.tokenResolver),
   }
 }
 

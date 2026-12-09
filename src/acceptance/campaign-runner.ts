@@ -25,7 +25,6 @@ import {
   type AcceptanceCampaignReport,
   type AcceptanceCampaignScenarioResult,
   CAMPAIGN_SCENARIO_CATALOG,
-  type CampaignScenarioId,
   type CampaignScenarioSpec,
   type CampaignScenarioStatus,
 } from './campaign-types.js'
@@ -142,17 +141,18 @@ export function validateAcceptanceRepoTarget(
 }
 
 export function selectCampaignScenarios(
-  requested: readonly CampaignScenarioId[] | 'all' | undefined,
+  requested: readonly string[] | 'all' | undefined,
 ): readonly CampaignScenarioSpec[] {
   if (requested === undefined || requested === 'all') {
     return CAMPAIGN_SCENARIO_CATALOG
   }
-  const set = new Set(requested)
-  return CAMPAIGN_SCENARIO_CATALOG.filter((s) => set.has(s.id))
+  const unknown = requested.find((id) => !CAMPAIGN_SCENARIO_CATALOG.some((s) => s.id === id))
+  if (unknown !== undefined) throw new Error(`未知验收场景：${unknown}`)
+  return CAMPAIGN_SCENARIO_CATALOG.filter((s) => requested.includes(s.id))
 }
 
 export function computeCampaignOverallStatus(
-  scenarios: readonly AcceptanceCampaignScenarioResult[],
+  scenarios: readonly Pick<AcceptanceCampaignScenarioResult, 'status'>[],
   preflightBlockers: readonly string[],
 ): CampaignScenarioStatus {
   if (preflightBlockers.length > 0) {
@@ -167,11 +167,10 @@ export function computeCampaignOverallStatus(
   if (scenarios.some((s) => s.status === 'BLOCKED_MISSING_PREREQ')) {
     return 'BLOCKED_MISSING_PREREQ'
   }
-  const ranCount = scenarios.filter((s) => s.status === 'PASSED').length
-  if (ranCount === 0) {
+  if (scenarios.every((s) => s.status === 'NOT_RUN')) {
     return 'NOT_RUN'
   }
-  return 'PASSED'
+  return scenarios.every((s) => s.status === 'PASSED') ? 'PASSED' : 'INSUFFICIENT_SAMPLE'
 }
 
 export interface RunAcceptanceCampaignOptions {
@@ -181,7 +180,7 @@ export interface RunAcceptanceCampaignOptions {
   readonly harness?: string
   readonly jstackFingerprint?: string
   readonly upgradeAuthorized?: boolean
-  readonly scenarios?: readonly CampaignScenarioId[] | 'all'
+  readonly scenarios?: readonly string[] | 'all'
   readonly maxTasks?: number
   readonly maxCostUsd?: number
   readonly maxDurationMs?: number
