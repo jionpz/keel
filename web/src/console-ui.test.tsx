@@ -1082,6 +1082,110 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(screen.getAllByText(/确认暂停/).length).toBeGreaterThan(0)
   })
 
+  it('PR head 变化时清空右栏与群聊的已选决策，旧 head 上的批准不会提交到新 head', async () => {
+    setTokenMeta('tok-head')
+    const postSpy = vi
+      .fn()
+      .mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    vi.spyOn(globalThis, 'fetch').mockImplementation(postSpy)
+    const makePr = (sha: string) =>
+      must(
+        makeTicketRes({
+          ticket: {
+            status: 'WAITING_HUMAN',
+            pending_decision_id: DECISION_ID,
+            pending_decision_revision: 1,
+          },
+          decisions: [
+            {
+              id: DECISION_ID,
+              revision: 1,
+              decision_key: 'dk-pr-head',
+              kind: 'execution_gate',
+              action_category: 'merge_pr.approval',
+              status: 'WAITING_HUMAN',
+              question: '请裁决 PR #88 是否合并',
+              options: [
+                { id: 'approve', label: '批准合并' },
+                { id: 'rework', label: '退回返工' },
+              ],
+              created_at: NOW_ISO,
+              updated_at: NOW_ISO,
+            },
+          ],
+          checkTargets: [
+            {
+              id: 'chk-88',
+              pr_number: 88,
+              pr_url: 'https://github.com/jionpz/keel/pull/88',
+              base_branch: 'main',
+              head_branch: 'feat/88',
+              head_sha: sha,
+              required_checks: ['ci'],
+              status: 'READY',
+              attempts: 1,
+              last_observed_at: NOW_ISO,
+              last_error: null,
+              created_at: NOW_ISO,
+              updated_at: NOW_ISO,
+            },
+          ],
+        }).view_model,
+      )
+    const headA = 'a'.repeat(40)
+    const headB = 'b'.repeat(40)
+    const prA = makePr(headA)
+    const prB = makePr(headB)
+    const inspectorKey = (m: WorkspaceDetailModel) => {
+      const g = m.inspector.gate
+      return `t-1:${g?.kind ?? ''}:${g?.requestId ?? ''}:${g?.revision ?? ''}:${
+        g?.kind === 'managed_pr_decision' ? (g.headSha ?? '') : ''
+      }`
+    }
+
+    // 右栏：head A 选中批准 → head B 重挂载后必须重新选择
+    const inspector = render(
+      <RightInspector key={inspectorKey(prA)} itemId="t-1" model={prA} onActionSuccess={vi.fn()} />,
+    )
+    fireEvent.click(must(screen.getAllByRole('button', { name: /批准合并/ })[0]))
+    inspector.rerender(
+      <RightInspector key={inspectorKey(prB)} itemId="t-1" model={prB} onActionSuccess={vi.fn()} />,
+    )
+    const dockPrimary = document.querySelector<HTMLButtonElement>('.keel-gate-dock .ant-btn-primary')
+    if (dockPrimary) {
+      expect(dockPrimary.disabled).toBe(true)
+      fireEvent.click(dockPrimary)
+    }
+    expect(postSpy).not.toHaveBeenCalled()
+    cleanup()
+
+    // 群聊：同一请求与修订号，仅 head 变化也要清空选择
+    const chat = render(
+      <TeamChatBox
+        itemId="t-1"
+        itemTitle="测试任务"
+        messages={prA.chatMessages}
+        gate={prA.inspector.gate}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /在群聊中回复/ }))
+    fireEvent.click(must(screen.getAllByRole('button', { name: /批准合并/ })[0]))
+    chat.rerender(
+      <TeamChatBox
+        itemId="t-1"
+        itemTitle="测试任务"
+        messages={prB.chatMessages}
+        gate={prB.inspector.gate}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: /发送回复/ })?.hasAttribute('disabled') ?? true).toBe(
+      true,
+    )
+    expect(postSpy).not.toHaveBeenCalled()
+  })
+
   it('OverviewView / HarnessStatusPanel / WorkflowView / TopBar / CommandPalette 与全局 ⌘K 交互一致', async () => {
     setTokenMeta('tok-views')
     const wf = makeWorkflowRecord({

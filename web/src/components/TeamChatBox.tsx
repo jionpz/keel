@@ -101,7 +101,10 @@ export function TeamChatBox({
   const isMac = isMacPlatform()
   const submitShortcut = isMac ? '⌘↵' : 'Ctrl+Enter'
 
-  const gateKey = `${itemId ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}`
+  // head 变化也必须清空选择：旧 head 上的「批准」不能带到新 head 提交
+  const gateKey = `${itemId ?? ''}:${gate?.kind ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}:${
+    gate?.kind === 'managed_pr_decision' ? (gate.headSha ?? '') : ''
+  }`
   const [prevGateKey, setPrevGateKey] = useState(gateKey)
   if (prevGateKey !== gateKey) {
     setPrevGateKey(gateKey)

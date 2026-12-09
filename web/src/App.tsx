@@ -745,7 +745,8 @@ function ConsoleWorkspace({
     const nextSeq = (detailSeqByKeyRef.current.get(targetKey) ?? 0) + 1
     detailSeqByKeyRef.current.set(targetKey, nextSeq)
     inFlightDetailKeysRef.current.add(targetKey)
-    if (!silent) setDetailLoading(true)
+    // 只为当前项打开加载条：非当前项的请求结束时不会清除它，否则会卡住
+    if (!silent && activeItemKeyRef.current === targetKey) setDetailLoading(true)
     setDetailError((prev) => (prev?.itemKey === targetKey ? null : prev))
 
     const isLatestForTarget = () =>
@@ -1008,18 +1009,20 @@ function ConsoleWorkspace({
     })
   }, [items])
 
+  // 延迟跳转可能在队列更新后才执行，始终读取最新队列
+  const orderedWaitingItemsRef = useRef(orderedWaitingItems)
+  orderedWaitingItemsRef.current = orderedWaitingItems
   const handleJumpNextNeedsHuman = useCallback(
     (excludeId?: string | null) => {
-      const pool = excludeId
-        ? orderedWaitingItems.filter((item) => item.id !== excludeId)
-        : orderedWaitingItems
+      const latest = orderedWaitingItemsRef.current
+      const pool = excludeId ? latest.filter((item) => item.id !== excludeId) : latest
       if (pool.length === 0) return
       const currId = activeItemRef.current?.id
       const idx = currId ? pool.findIndex((item) => item.id === currId) : -1
       const next = pool[(idx + 1) % pool.length]
       if (next) handleSelectItem(next)
     },
-    [orderedWaitingItems, handleSelectItem],
+    [handleSelectItem],
   )
 
   // 全局快捷键：⌘K 搜索；非输入焦点下 N 跳下一待决，J / K 在当前项目工作项间切换
@@ -1235,6 +1238,8 @@ function ConsoleWorkspace({
     () => orderedWaitingItems.filter((it) => it.id !== activeItem?.id).length,
     [orderedWaitingItems, activeItem?.id],
   )
+  const remainingNeedsCountRef = useRef(remainingNeedsCount)
+  remainingNeedsCountRef.current = remainingNeedsCount
 
   return (
     <div className="keel-shell">
@@ -1441,19 +1446,22 @@ function ConsoleWorkspace({
               />
 
               <RightInspector
-                key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.kind ?? ''}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}`}
+                key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.kind ?? ''}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}:${detailModel.inspector.gate?.kind === 'managed_pr_decision' ? (detailModel.inspector.gate.headSha ?? '') : ''}`}
                 itemId={matchedLoadedDetail.targetId}
                 model={detailModel}
                 remainingNeedsCount={remainingNeedsCount}
                 onFocusTimelineEvent={handleFocusTimelineEvent}
                 onActionSuccess={(opts) => {
-                  const finishedId = activeItem?.id ?? null
+                  // 闭包里的 itemKey 是提交时的那一项；已切走则只刷新列表，不抢导航也不重拉旧项
+                  const submittedKey = matchedLoadedDetail.itemKey
                   watermarkRef.current = null
                   void loadRecords(false)
-                  if (opts?.advanceNext && remainingNeedsCount > 0) {
-                    handleJumpNextNeedsHuman(finishedId)
+                  const current = activeItemRef.current
+                  if (!current || workItemKey(current) !== submittedKey) return
+                  if (opts?.advanceNext && remainingNeedsCountRef.current > 0) {
+                    handleJumpNextNeedsHuman(current.id)
                   } else {
-                    void loadActiveDetail(activeItem, false)
+                    void loadActiveDetail(current, false)
                   }
                 }}
               />
