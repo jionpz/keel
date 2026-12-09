@@ -664,7 +664,15 @@ describe('serveMain', () => {
       expect([...reconciled]).toEqual([repos[0]?.remote_url])
       expect((await health()).find((row) => row.name === 'ingress')?.status).toBe('DEGRADED')
       enterpriseToken = 'test-restored'
-      await waitUntil('已恢复 host 加入后续轮次', () => driven.size === 2 && reconciled.size === 2)
+      // 同上：内存回调先于健康行落库，须等 ingress 本轮把恢复后的 RUNNING 行写入
+      await waitUntil(
+        '已恢复 host 加入后续轮次，且 ingress 已记录恢复',
+        async () => {
+          if (driven.size !== 2 || reconciled.size !== 2) return false
+          const row = (await health()).find((r) => r.name === 'ingress')
+          return row?.status === 'RUNNING' && row.reason_code === null
+        },
+      )
       const recovered = await health()
       expect(recovered.find((row) => row.name === 'ingress')).toMatchObject({
         status: 'RUNNING',
