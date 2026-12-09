@@ -945,6 +945,7 @@ async function runClaimedManagedTicket(
         'SCHEMA_VIOLATION',
         'PROTOCOL_ERROR',
         'RUN_TIMEOUT',
+        'RUN_TURN_LIMIT',
         'HARNESS_UNAVAILABLE',
         'RUN_STALLED',
       ].includes(errorKind)
@@ -1050,7 +1051,7 @@ async function runClaimedManagedTicket(
     if (synthesizedFromOutcomeError === null) {
       const pause =
         claim.attempt >= claim.task.max_attempts ||
-        !['PROTOCOL_ERROR', 'RUN_TIMEOUT'].includes(outcome.error.kind)
+        !['PROTOCOL_ERROR', 'RUN_TIMEOUT', 'RUN_TURN_LIMIT'].includes(outcome.error.kind)
       return captureExecuteCheckpointAndFail(
         outcome.error.kind,
         outcome.usage,

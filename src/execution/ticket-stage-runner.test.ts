@@ -40,6 +40,27 @@ describe('managed ticket Harness 生命周期', () => {
     }
   })
 
+  it('原生轮数耗尽进入阶段回执，带出用量和会话身份', async () => {
+    const adapter = recordingAdapter({
+      ...timedOut,
+      status: 'FAILED',
+      exhausted_limit: 'max_turns',
+      session_ref: 'limited-run',
+    })
+    const outcome = await ticketWorkerFromAdapter(adapter).run(stageInput('execute'))
+    expect(outcome).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'RUN_TURN_LIMIT',
+        retryable: true,
+        detail: expect.stringContaining('max_turns=40'),
+      },
+      usage: timedOut.usage,
+      provenance: { native_session_ref: 'limited-run' },
+    })
+    expect(adapter.dispose).toHaveBeenCalledExactlyOnceWith(handle)
+  })
+
   it('区分 post_validate JSON 提取失败与底层 harness 异常终止 (#311)', async () => {
     const markdownAdapter = recordingAdapter({
       ...timedOut,

@@ -81,6 +81,8 @@ return latest
 
 ## 契约 3：argv 以**当前版本** `--help` / `system.init` 为准
 
+Claude Code 每次启动都将 `RunSpec.limits.max_turns` 作为正整数传给原生 `--max-turns`。CLI 返回 `result.subtype=error_max_turns` 时，适配器回执保留本次会话标识和已报告的用量，managed 阶段记为 `RUN_TURN_LIMIT`。execute 的后续尝试沿用现有重试次数和工作区恢复检查。
+
 claude 2.1.300 → 2.1.314 的实测漂移：
 
 | 事实 | 记法 |
