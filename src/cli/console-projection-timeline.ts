@@ -134,6 +134,7 @@ export const EVENT_LABELS: Readonly<Record<string, string>> = {
   ManagedHeadDriftRejected: '分支头变更升级人工确认',
   ManagedSupervisorStarted: '天问主动监督诊断开始',
   ManagedSupervisorDeterministicRecovery: '确定性自愈恢复',
+  ManagedSupervisorDependencySyncFailed: '依赖唤醒基线同步失败',
   ManagedSupervisorDiagnosed: '天问监督根因诊断',
   ManagedSupervisorStrategySelected: '自适应救援策略选择',
   ManagedSupervisorActionExecuted: '受控监督救援已执行',

@@ -97,6 +97,16 @@ function failure(error: unknown, token: string | undefined, fallback: string): R
   return err(makeError('HARNESS_UNAVAILABLE', `git 命令失败：${text}`))
 }
 
+function syncBaseRefFailure(
+  error: unknown,
+  token: string | undefined,
+  context: string,
+): Result<never> {
+  const raw = error instanceof Error ? error.message : String(error)
+  const text = redactSecrets(raw, gitAuthSecrets(token)).slice(0, 2000)
+  return err(makeError('HARNESS_UNAVAILABLE', `${context}：${text}`))
+}
+
 async function lsRemote(
   input: GitPushInspectInput,
   token: string | undefined,
@@ -308,11 +318,15 @@ export async function syncTicketBranchWithBase(
   if (!/^[a-f0-9]{40}$/.test(baseSha) || !/^[a-f0-9]{40}$/.test(currentHead)) {
     return err(makeError('PROTOCOL_ERROR', '同步基线或本地 HEAD 不是完整 40 位 SHA'))
   }
-  await run('git', [...safeArgs, 'update-ref', 'refs/keel/sync-base', baseSha], {
-    encoding: 'utf8',
-    env: baseEnv(),
-    timeout: 15_000,
-  }).catch(() => undefined)
+  try {
+    await run('git', [...safeArgs, 'update-ref', 'refs/keel/sync-base', baseSha], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 15_000,
+    })
+  } catch (error) {
+    return syncBaseRefFailure(error, token, '记录同步基线 refs/keel/sync-base 失败')
+  }
 
   try {
     await run('git', [...safeArgs, 'merge-base', '--is-ancestor', baseSha, currentHead], {
@@ -1056,6 +1070,27 @@ export async function applyVerifiedHeadDriftToWorktree(input: {
     if (!(await isGitAncestor(safeArgs, input.localHeadSha, input.remoteHeadSha))) {
       return err(makeError('CONFLICT', '远端分支不再是本地分支的 fast-forward 后代'))
     }
+    // 先记录基线再推进 HEAD：ref 写入失败时 HEAD 未动，下一轮可正常重试；ff 失败时回滚 ref
+    const previousFfSyncBase = await resolveGitRefSha(safeArgs, 'refs/keel/sync-base')
+    if (input.latestSyncedBaseSha !== null) {
+      try {
+        await run(
+          'git',
+          [...safeArgs, 'update-ref', 'refs/keel/sync-base', input.latestSyncedBaseSha],
+          {
+            encoding: 'utf8',
+            env: baseEnv(),
+            timeout: 15_000,
+          },
+        )
+      } catch (error) {
+        return syncBaseRefFailure(
+          error,
+          undefined,
+          'fast-forward 前记录同步基线 refs/keel/sync-base 失败',
+        )
+      }
+    }
     try {
       await run('git', [...safeArgs, 'merge', '--ff-only', input.remoteHeadSha], {
         encoding: 'utf8',
@@ -1063,18 +1098,25 @@ export async function applyVerifiedHeadDriftToWorktree(input: {
         timeout: 30_000,
       })
     } catch (error) {
+      if (input.latestSyncedBaseSha !== null) {
+        try {
+          await run(
+            'git',
+            previousFfSyncBase === null
+              ? [...safeArgs, 'update-ref', '-d', 'refs/keel/sync-base']
+              : [...safeArgs, 'update-ref', 'refs/keel/sync-base', previousFfSyncBase],
+            { encoding: 'utf8', env: baseEnv(), timeout: 15_000 },
+          )
+        } catch (rollbackError) {
+          const ffText = error instanceof Error ? error.message : String(error)
+          return syncBaseRefFailure(
+            rollbackError,
+            undefined,
+            `fast-forward 失败（${ffText.slice(0, 500)}）且回滚 refs/keel/sync-base 失败`,
+          )
+        }
+      }
       return failure(error, undefined, 'fast-forward 本地工作树失败')
-    }
-    if (input.latestSyncedBaseSha !== null) {
-      await run(
-        'git',
-        [...safeArgs, 'update-ref', 'refs/keel/sync-base', input.latestSyncedBaseSha],
-        {
-          encoding: 'utf8',
-          env: baseEnv(),
-          timeout: 15_000,
-        },
-      ).catch(() => undefined)
     }
     return ok({
       status: 'applied',
@@ -1090,6 +1132,17 @@ export async function applyVerifiedHeadDriftToWorktree(input: {
     GIT_COMMITTER_NAME: 'Keel Managed Gateway',
     GIT_COMMITTER_EMAIL: 'keel-managed@invalid',
   }
+  // 先记录基线再合并：ref 写入失败时 HEAD 未动；非冲突合并失败时回滚 ref
+  const previousSyncBase = await resolveGitRefSha(safeArgs, 'refs/keel/sync-base')
+  try {
+    await run('git', [...safeArgs, 'update-ref', 'refs/keel/sync-base', effectiveBaseSha], {
+      encoding: 'utf8',
+      env: baseEnv(),
+      timeout: 15_000,
+    })
+  } catch (refError) {
+    return syncBaseRefFailure(refError, undefined, '合并并发基线前记录 refs/keel/sync-base 失败')
+  }
   try {
     await run('git', [...safeArgs, 'merge', '--no-edit', '--no-ff', input.remoteHeadSha], {
       encoding: 'utf8',
@@ -1101,11 +1154,6 @@ export async function applyVerifiedHeadDriftToWorktree(input: {
     if (mergedHead === null) {
       return err(makeError('PROTOCOL_ERROR', '并发基线合并后 HEAD 不是完整 40 位 SHA'))
     }
-    await run('git', [...safeArgs, 'update-ref', 'refs/keel/sync-base', effectiveBaseSha], {
-      encoding: 'utf8',
-      env: baseEnv(),
-      timeout: 15_000,
-    }).catch(() => undefined)
     return ok({
       status: 'merged_concurrent_base',
       headSha: mergedHead,
@@ -1130,6 +1178,22 @@ export async function applyVerifiedHeadDriftToWorktree(input: {
     }).catch(() => undefined)
     if (conflictFiles.length > 0) {
       return ok({ status: 'conflict', conflictFiles, syncedBaseSha: effectiveBaseSha })
+    }
+    try {
+      await run(
+        'git',
+        previousSyncBase === null
+          ? [...safeArgs, 'update-ref', '-d', 'refs/keel/sync-base']
+          : [...safeArgs, 'update-ref', 'refs/keel/sync-base', previousSyncBase],
+        { encoding: 'utf8', env: baseEnv(), timeout: 15_000 },
+      )
+    } catch (rollbackError) {
+      const mergeText = error instanceof Error ? error.message : String(error)
+      return syncBaseRefFailure(
+        rollbackError,
+        undefined,
+        `合并并发基线失败（${mergeText.slice(0, 500)}）且回滚 refs/keel/sync-base 失败`,
+      )
     }
     return failure(error, undefined, '合并并发远端基线更新失败')
   }

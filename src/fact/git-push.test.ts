@@ -1,10 +1,14 @@
 import { execFile } from 'node:child_process'
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
-import { GitCliPushGateway } from './git-push.js'
+import {
+  GitCliPushGateway,
+  applyVerifiedHeadDriftToWorktree,
+  syncTicketBranchWithBase,
+} from './git-push.js'
 
 const run = promisify(execFile)
 const roots: string[] = []
@@ -34,8 +38,10 @@ async function fixture(): Promise<{
   roots.push(base)
   const remote = join(base, 'remote.git')
   const root = join(base, 'work')
-  await run('git', ['init', '--bare', remote])
-  await run('git', ['init', '-b', 'main', root])
+  // lockSyncBaseRef 依赖 files 格式；清掉 GIT_DEFAULT_REF_FORMAT（Git 2.34 不支持 --ref-format）
+  const { GIT_DEFAULT_REF_FORMAT: _refFormat, ...initEnv } = process.env
+  await run('git', ['init', '--bare', remote], { env: initEnv })
+  await run('git', ['init', '-b', 'main', root], { env: initEnv })
   await git(root, 'config', 'user.name', 'Keel Test')
   await git(root, 'config', 'user.email', 'keel@example.test')
   await writeFile(join(root, 'README.md'), '# fixture\n')
@@ -47,6 +53,83 @@ async function fixture(): Promise<{
   await git(root, 'commit', '-m', 'feature')
   return { root, remote: `file://${remote}`, head: await git(root, 'rev-parse', 'HEAD') }
 }
+
+async function lockSyncBaseRef(root: string): Promise<void> {
+  const dir = join(root, '.git', 'refs', 'keel')
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'sync-base.lock'), '')
+}
+
+describe('sync-base ref 写入失败不再被吞', () => {
+  it('syncTicketBranchWithBase 在 update-ref 失败时返回错误', async () => {
+    const { root, remote } = await fixture()
+    await git(root, 'push', remote, 'main')
+    await lockSyncBaseRef(root)
+    const result = await syncTicketBranchWithBase({
+      worktreePath: root,
+      remoteUrl: remote,
+      baseBranch: 'main',
+      headBranch: 'ai/ticket-push',
+      token: null,
+    })
+    expect(result.ok).toBe(false)
+    expect(JSON.stringify(result)).toContain('记录同步基线')
+  })
+
+  it('applyVerifiedHeadDriftToWorktree fast_forward 后 update-ref 失败时返回错误', async () => {
+    const { root, remote, head } = await fixture()
+    await git(root, 'push', remote, 'main')
+    const baseSha = await git(root, 'rev-parse', 'main')
+    await writeFile(join(root, 'feature.txt'), 'feature v2\n')
+    await git(root, 'add', '-A')
+    await git(root, 'commit', '-m', 'remote drift')
+    const next = await git(root, 'rev-parse', 'HEAD')
+    await git(root, 'reset', '--hard', head)
+    await lockSyncBaseRef(root)
+    const result = await applyVerifiedHeadDriftToWorktree({
+      worktreePath: root,
+      headBranch: 'ai/ticket-push',
+      localHeadSha: head,
+      remoteHeadSha: next,
+      remoteBaseSha: baseSha,
+      topology: 'fast_forward',
+      latestSyncedBaseSha: baseSha,
+    })
+    // 先记录基线再推进 HEAD：基线 ref 写入失败必须上报，且 HEAD 不得前进，保证下一轮可安全重试
+    expect(result.ok).toBe(false)
+    expect(JSON.stringify(result)).toContain('记录同步基线')
+    expect(await git(root, 'rev-parse', 'HEAD')).toBe(head)
+    expect(await git(root, 'rev-parse', 'HEAD')).not.toBe(next)
+  })
+
+  it('applyVerifiedHeadDriftToWorktree fast_forward 合并失败时回滚 sync-base ref', async () => {
+    const { root, remote, head } = await fixture()
+    await git(root, 'push', remote, 'main')
+    const baseSha = await git(root, 'rev-parse', 'main')
+    await writeFile(join(root, 'feature.txt'), 'feature v3\n')
+    await git(root, 'add', '-A')
+    await git(root, 'commit', '-m', 'remote drift')
+    const next = await git(root, 'rev-parse', 'HEAD')
+    await git(root, 'reset', '--hard', head)
+    // 预置一个与本次基线不同的旧 sync-base，用于验证回滚到原值
+    await git(root, 'update-ref', 'refs/keel/sync-base', head)
+    // 锁住 index：status 可正常读取，但 merge --ff-only 必然失败
+    await writeFile(join(root, '.git', 'index.lock'), '')
+    const result = await applyVerifiedHeadDriftToWorktree({
+      worktreePath: root,
+      headBranch: 'ai/ticket-push',
+      localHeadSha: head,
+      remoteHeadSha: next,
+      remoteBaseSha: baseSha,
+      topology: 'fast_forward',
+      latestSyncedBaseSha: baseSha,
+    })
+    expect(result.ok).toBe(false)
+    expect(JSON.stringify(result)).toContain('merge --ff-only')
+    expect(await git(root, 'rev-parse', 'refs/keel/sync-base')).toBe(head)
+    expect(await git(root, 'rev-parse', 'HEAD')).toBe(head)
+  })
+})
 
 describe('git push gateway', () => {
   it('受控网关不采纳 workspace 的 URL 重写和传输命令', async () => {
