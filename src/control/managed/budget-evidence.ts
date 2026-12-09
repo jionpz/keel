@@ -55,22 +55,28 @@ export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promis
       continue
     }
     const typed = usage as Partial<Usage>
-    if (
+    const hasValidTokenCounts =
       typeof typed.tokens_in === 'number' &&
       Number.isFinite(typed.tokens_in) &&
+      typed.tokens_in >= 0 &&
       typeof typed.tokens_out === 'number' &&
-      Number.isFinite(typed.tokens_out)
-    ) {
-      totalTokens += typed.tokens_in + typed.tokens_out
+      Number.isFinite(typed.tokens_out) &&
+      typed.tokens_out >= 0
+    if (hasValidTokenCounts) {
+      totalTokens += (typed.tokens_in ?? 0) + (typed.tokens_out ?? 0)
     } else {
       tokensAvailable = false
     }
     if (
       typeof typed.cost_usd === 'number' &&
       Number.isFinite(typed.cost_usd) &&
+      typed.cost_usd >= 0 &&
       typed.cost_basis !== 'unavailable'
     ) {
       totalCostUsd += typed.cost_usd
+    } else if (hasValidTokenCounts && typed.cost_usd === null) {
+      // 对仅上报精确 token 而无账单美元字段的订阅型 Harness（如 Codex CLI），按保守前沿单价上界（$15/1M in, $60/1M out）折算上限成本，既避免 high_autonomy 误锁死又防止无界烧穿。
+      totalCostUsd += ((typed.tokens_in ?? 0) * 15 + (typed.tokens_out ?? 0) * 60) / 1_000_000
     } else {
       costAvailable = false
     }

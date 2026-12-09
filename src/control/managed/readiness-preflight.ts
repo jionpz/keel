@@ -561,13 +561,15 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
   if (autonomyPreset === 'high_autonomy') {
     const legacyV1Route = detectedRouteProtocolVersion === '1.0'
     const conservativeThreshold =
-      typeof repo.max_auto_merge_files === 'number' && repo.max_auto_merge_files <= 5
+      typeof repo.max_auto_merge_files === 'number' &&
+      repo.max_auto_merge_files > 0 &&
+      repo.max_auto_merge_files <= 5
     if (legacyV1Route || conservativeThreshold) {
       const mergedRemediation = [
         legacyV1Route
           ? `jstack managed export --route --protocol-version 2.0 --completion-target merged --output ${routePath || '<route-package.json>'}`
           : null,
-        `keel register-repo ${repo.remote_url}${routePath ? ` --route-package ${routePath}` : ''} --autonomy-preset high_autonomy --autonomy-owner <owner>${conservativeThreshold ? ' --max-auto-merge-files 20' : ''}`,
+        `keel register-repo ${repo.remote_url}${routePath ? ` --route-package ${routePath}` : ''} --autonomy-preset high-autonomy --owner <owner> --confirm${conservativeThreshold ? ' --max-auto-merge-files 0' : ''}`,
       ]
         .filter((cmd): cmd is string => cmd !== null)
         .join(' && ')
