@@ -38,6 +38,7 @@ import {
   buildWorkflowFallbackViewModel,
   type WorkspaceDetailModel,
 } from './utils/detailViewModel.js'
+import { loadLastViewedMs, persistLastViewedMs } from './utils/lastViewed.js'
 import {
   buildRecentStatusUpdates,
   loadStatusTrackerState,
@@ -47,6 +48,7 @@ import {
 } from './utils/statusTransitions.js'
 import { usePrefersReducedMotion } from './utils/uiHelpers.js'
 import {
+  applyLastViewedLiveness,
   groupByRepo,
   groupWorkItems,
   recordIsRedline,
@@ -234,9 +236,9 @@ export function App() {
       locale={zhCN}
       button={{ autoInsertSpace: false }}
       theme={{
-        algorithm: isDark
-          ? [antdTheme.darkAlgorithm, antdTheme.compactAlgorithm]
-          : [antdTheme.defaultAlgorithm, antdTheme.compactAlgorithm],
+        // 不用 compactAlgorithm：它会以 fontSizeSM 为基准重算字号(实测正文 10px)并把 controlHeight 再减 4，
+        // 密度改为在下方 seed token 中显式给定。
+        algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
         token: {
           colorPrimary: isDark ? '#22b889' : '#0a7b5a',
           colorLink: isDark ? '#22b889' : '#0a7b5a',
@@ -249,9 +251,9 @@ export function App() {
           colorText: isDark ? '#e8eef6' : '#0d1520',
           colorTextSecondary: isDark ? '#a2b1c6' : '#3b495c',
           colorTextTertiary: isDark ? '#6b7c93' : '#68778d',
-          fontSize: 12.5,
-          fontSizeSM: 11.5,
-          fontSizeLG: 13.5,
+          fontSize: 13,
+          fontSizeSM: 12,
+          fontSizeLG: 14,
           fontSizeHeading1: 18,
           fontSizeHeading2: 15,
           fontSizeHeading3: 13.5,
@@ -260,10 +262,11 @@ export function App() {
           borderRadius: 6,
           borderRadiusSM: 4,
           borderRadiusLG: 6,
-          controlHeight: 28,
+          controlHeight: 30,
           controlHeightSM: 24,
-          fontFamily:
-            '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+          controlHeightLG: 36,
+          // 字体栈唯一来源：web/src/styles/app.css 的 --keel-sans
+          fontFamily: 'var(--keel-sans)',
           fontFamilyCode:
             '"SF Mono", "JetBrains Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace',
           ...(reducedMotion
@@ -280,7 +283,6 @@ export function App() {
           Card: {
             borderRadiusLG: 6,
             headerHeightSM: 32,
-            headerFontSizeSM: 12.5,
             paddingSM: 12,
           },
           Button: {
@@ -289,7 +291,6 @@ export function App() {
           },
           Tag: {
             borderRadiusSM: 4,
-            fontSizeSM: 11,
           },
           Alert: {
             defaultPadding: '7px 11px',
@@ -301,14 +302,11 @@ export function App() {
           },
           Descriptions: {
             itemPaddingBottom: 4,
-            fontSizeSM: 12,
           },
           Statistic: {
-            titleFontSize: 11.5,
             contentFontSize: 18,
           },
           Segmented: {
-            controlHeightSM: 24,
             trackBg: isDark ? '#151e2c' : '#edf1f6',
             itemSelectedBg: isDark ? '#1b2638' : '#ffffff',
           },
@@ -317,7 +315,6 @@ export function App() {
             rowHoverBg: isDark ? '#1b2638' : '#eef5f2',
             cellPaddingBlockSM: 6,
             cellPaddingInlineSM: 10,
-            cellFontSizeSM: 12.5,
           },
         },
       }}
@@ -339,6 +336,21 @@ function ConsoleWorkspace({
   readonly onToggleTheme: () => void
 }) {
   const initial = useMemo(() => parseInitialHash(), [])
+  // 上次打开控制台的时间：本会话内固定，只在离开页面时写回
+  const lastViewedMs = useMemo(() => loadLastViewedMs(), [])
+  const sessionStartMs = useMemo(() => Date.now(), [])
+  useEffect(() => {
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') persistLastViewedMs()
+    }
+    const onPageHide = () => persistLastViewedMs()
+    document.addEventListener('visibilitychange', onHidden)
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      document.removeEventListener('visibilitychange', onHidden)
+      window.removeEventListener('pagehide', onPageHide)
+    }
+  }, [])
   const [viewMode, setViewMode] = useState<ViewMode>(initial.mode)
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -620,52 +632,57 @@ function ConsoleWorkspace({
     selectedWorkflowId,
   ])
 
-  const loadRecords = useCallback(async (silent = false) => {
-    if (silent && recordsInFlightRef.current) return
-    const nextSeq = recordsSeqRef.current + 1
-    recordsSeqRef.current = nextSeq
-    recordsInFlightRef.current = true
-    if (!silent) setSyncing(true)
-    try {
-      const sinceParam =
-        silent && watermarkRef.current ? `?since=${encodeURIComponent(watermarkRef.current)}` : ''
-      const res = await fetchJSON<{
-        unchanged?: boolean
-        watermark?: string
-        workflows?: WorkflowRecord[]
-        repos?: RepoRecord[]
-        work_items?: readonly WorkItem[]
-        owner_decision_cards?: readonly OwnerDecisionCard[]
-      }>(`/api/workflows${sinceParam}`)
-      if (recordsSeqRef.current !== nextSeq) return
-      if (typeof res.watermark === 'string' && res.watermark !== '') {
-        watermarkRef.current = res.watermark
+  const loadRecords = useCallback(
+    async (silent = false) => {
+      if (silent && recordsInFlightRef.current) return
+      const nextSeq = recordsSeqRef.current + 1
+      recordsSeqRef.current = nextSeq
+      recordsInFlightRef.current = true
+      if (!silent) setSyncing(true)
+      try {
+        const sinceParam =
+          silent && watermarkRef.current ? `?since=${encodeURIComponent(watermarkRef.current)}` : ''
+        const res = await fetchJSON<{
+          unchanged?: boolean
+          watermark?: string
+          workflows?: WorkflowRecord[]
+          repos?: RepoRecord[]
+          work_items?: readonly WorkItem[]
+          owner_decision_cards?: readonly OwnerDecisionCard[]
+        }>(`/api/workflows${sinceParam}`)
+        if (recordsSeqRef.current !== nextSeq) return
+        if (typeof res.watermark === 'string' && res.watermark !== '') {
+          watermarkRef.current = res.watermark
+        }
+        if (!res.unchanged) {
+          setWorkflows(res.workflows ?? [])
+          setRepos(res.repos ?? [])
+          const page = Array.isArray(res.work_items)
+            ? applyLastViewedLiveness(res.work_items, lastViewedMs, Date.now(), sessionStartMs)
+            : workItems(res.workflows ?? [], lastViewedMs, sessionStartMs)
+          setItems(withOwnerDecisionCards(page, res.owner_decision_cards ?? [], res.repos ?? []))
+        }
+        setWorkflowsError('')
+        const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+        setLastSyncText(`已同步 · ${nowClock}`)
+        setRecordsComplete(true)
+      } catch (err) {
+        if (recordsSeqRef.current !== nextSeq) return
+        setWorkflowsError(
+          err instanceof Error ? err.message : '暂时无法连接后台，请检查 Keel 服务是否运行',
+        )
+        const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+        setLastSyncText(`同步异常 · ${nowClock}`)
+        setRecordsComplete(false)
+      } finally {
+        if (recordsSeqRef.current === nextSeq) {
+          recordsInFlightRef.current = false
+          setSyncing(false)
+        }
       }
-      if (!res.unchanged) {
-        setWorkflows(res.workflows ?? [])
-        setRepos(res.repos ?? [])
-        const page = Array.isArray(res.work_items) ? res.work_items : workItems(res.workflows ?? [])
-        setItems(withOwnerDecisionCards(page, res.owner_decision_cards ?? [], res.repos ?? []))
-      }
-      setWorkflowsError('')
-      const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-      setLastSyncText(`已同步 · ${nowClock}`)
-      setRecordsComplete(true)
-    } catch (err) {
-      if (recordsSeqRef.current !== nextSeq) return
-      setWorkflowsError(
-        err instanceof Error ? err.message : '暂时无法连接后台，请检查 Keel 服务是否运行',
-      )
-      const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-      setLastSyncText(`同步异常 · ${nowClock}`)
-      setRecordsComplete(false)
-    } finally {
-      if (recordsSeqRef.current === nextSeq) {
-        recordsInFlightRef.current = false
-        setSyncing(false)
-      }
-    }
-  }, [])
+    },
+    [lastViewedMs, sessionStartMs],
+  )
 
   const loadStats = useCallback(async () => {
     try {

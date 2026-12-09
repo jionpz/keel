@@ -42,8 +42,8 @@
     "SF Pro Display", "Avenir Next", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei",
     sans-serif;
   --keel-sans:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB",
-    "Microsoft YaHei", sans-serif;
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --keel-mono:
     "SF Mono", "JetBrains Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace;
 }

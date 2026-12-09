@@ -35,6 +35,7 @@ import type {
   WorkItem,
 } from './types.js'
 import { groupTimelineByDay, type WorkspaceDetailModel } from './utils/detailViewModel.js'
+import { persistLastViewedMs } from './utils/lastViewed.js'
 import { overviewPeriodLabel, sliceStatsForPeriod } from './utils/overviewStats.js'
 import { antdTagColor, humanStatusLabel, statusToneOf } from './utils/statusText.js'
 import {
@@ -280,6 +281,7 @@ function mockConsoleApi(handlers: {
   readonly workflows: readonly WorkflowRecord[]
   readonly ownerDecisionCards?: readonly OwnerDecisionCard[]
   readonly workItemsList?: readonly WorkItem[]
+  readonly includeWorkItems?: boolean
   readonly repos?: readonly { id: string; repo: string; provider: string; default_branch: string }[]
   readonly ticketDetail?: (id: string) => Promise<TicketDetailResponse> | TicketDetailResponse
   readonly workflowDetail?: (id: string) => Promise<WorkflowDetailResponse> | WorkflowDetailResponse
@@ -357,7 +359,7 @@ function mockConsoleApi(handlers: {
           projection: 'jstack-managed-v1',
           workflows: handlers.workflows,
           repos,
-          work_items: projectedItems,
+          work_items: handlers.includeWorkItems === false ? undefined : projectedItems,
           owner_decision_cards: handlers.ownerDecisionCards,
         }),
         { status: 200 },
@@ -527,6 +529,39 @@ describe('SPA 登录页（<LoginView /> 与 /login 路由）', () => {
 })
 
 describe('三栏工作台、父子树与关键用户交互', () => {
+  it.each([true, false])(
+    '拍板中心排除离开期间有进展的任务（服务端提供工作项：%s）',
+    async (includeWorkItems) => {
+      setTokenMeta()
+      const now = Date.now()
+      const hour = 3_600_000
+      persistLastViewedMs(now - 2 * hour)
+      mockConsoleApi({
+        includeWorkItems,
+        workflows: [
+          makeWorkflowRecord({
+            tickets: [
+              {
+                ticket_id: 'stalled',
+                ticket_status: 'RUNNING',
+                last_progress_at: new Date(now - 3 * hour).toISOString(),
+              },
+              {
+                ticket_id: 'progressed',
+                ticket_status: 'RUNNING',
+                last_progress_at: new Date(now - hour).toISOString(),
+              },
+            ],
+          }),
+        ],
+      })
+      window.location.hash = '#mode=triage'
+      render(<App />)
+      await screen.findByTestId('triage-row-stalled')
+      expect(screen.queryByTestId('triage-row-progressed')).toBeNull()
+    },
+  )
+
   it('拍板中心按服务端原因卡计数，展开每项只处理选中 PR，普通待人与异常仍可操作', async () => {
     setTokenMeta()
     const path = '.github/workflows/ci.yml'

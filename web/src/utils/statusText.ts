@@ -239,13 +239,22 @@ export function isRedlineCategory(category: string | null | undefined): boolean 
 }
 
 const ACTIVE_SILENCE_MS = 90_000
+// 卡住判定的下限：即使刚刚查看过，也至少沉默这么久才算卡住
 const STUCK_SILENCE_MS = 300_000
 
+/**
+ * 计算运行中任务的活跃度。
+ * 沉默不足下限一律不算卡住；超过下限时，只有最后进展落在「上次查看之后、本次打开之前」
+ * （用户离开期间有过进展、还没看到）才降为 silent。本次会话内新发生的停滞照常按下限判定，
+ * 不会因为标签页开得久而迟迟不报。
+ */
 export function computeLivenessTone(
   status: string,
   lastProgressAt: string | null | undefined,
   fallbackAt: string | null | undefined,
   nowMs: number = Date.now(),
+  lastViewedMs: number | null = null,
+  sessionStartMs: number = nowMs,
 ): LivenessTone {
   if (status !== 'RUNNING' && status !== 'WAITING_GATEWAY' && status !== 'MERGING') {
     return 'none'
@@ -255,7 +264,12 @@ export function computeLivenessTone(
   const ts = Date.parse(refIso)
   if (!Number.isFinite(ts)) return 'silent'
   const elapsed = Math.max(0, nowMs - ts)
-  if (elapsed >= STUCK_SILENCE_MS) return 'stuck'
-  if (elapsed >= ACTIVE_SILENCE_MS) return 'silent'
-  return 'active'
+  if (elapsed < ACTIVE_SILENCE_MS) return 'active'
+  if (elapsed < STUCK_SILENCE_MS) return 'silent'
+  const progressedWhileAway =
+    lastViewedMs !== null &&
+    Number.isFinite(lastViewedMs) &&
+    ts > lastViewedMs &&
+    ts < sessionStartMs
+  return progressedWhileAway ? 'silent' : 'stuck'
 }
