@@ -77,7 +77,7 @@ keel work inspect "ticket:$TICKET_ID" --json
 
 `state` 给出 PR 是打开、关闭还是已合并。`checks` 一次返回上述状态、当前 head SHA，以及该提交上配置的必需检查和来源 ID。空检查集表示未配置必需检查。同名冲突、缺失、过期及读取失败各有独立状态。
 
-MCP 客户端以 `keel mcp` 启动 stdio 服务，并传入与 CLI 相同的运行环境。调用 `keel_inspect_work` 时传 `{"ref":"<PR URL>","view":"checks"}`。支持结构化工具结果的客户端可直接读取 `structuredContent`，内容与 CLI 的 JSON 一致。业务错误带有 `error.reason` 和 `error.retryable`。
+MCP 客户端以 `keel mcp` 启动 stdio 服务，并传入与 CLI 相同的运行环境。调用 `keel_inspect_work` 时传 `{"ref":"<PR URL>","view":"checks"}`。支持结构化工具结果的客户端可直接读取 `structuredContent`，内容与 CLI 的 JSON 一致。业务错误带有 `error.reason` 和 `error.retryable`。[配对评测与复现](./scripts/inspect-eval/README.md)
 
 ## 控制台环境变量
 
