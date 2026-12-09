@@ -19,7 +19,13 @@
 
 `--no-ingress` 适用于只处理已持久化 managed 工作的场景。默认 ingress 每轮从已注册仓库的 remote 解析 GitHub host，按 host（含非默认 HTTPS 端口）重新读取凭据。缺凭据或解析凭据失败时，跳过该 host 的 issue 扫描、认领和关闭对账。凭据存在但 GitHub 拒绝列举某个仓库的 issue 时，只暂停该仓库的接入与对账。同一 host 的其他可访问仓库和其他服务角色继续工作。
 
-扫描完成后，`worker_health` 的 ingress 行记录 `DEGRADED/AUTH_FAILED`。`checkpoint.missing_hosts` 列出缺凭据的 host，`checkpoint.denied_repo_ids` 列出列举 issue 被拒的仓库。凭据或访问权限恢复后，后续扫描自动接入，两个列表均为空时回到 `RUNNING`。独立 poller 保留启动前全量凭据预检，与启用 ingress 的 `serve` 通过会话锁互斥。
+每轮完整扫描后，`worker_health` 的 ingress 行记录本轮结果：
+
+- 缺凭据的 host 列在 `checkpoint.missing_hosts`，拒绝访问的仓库列在 `checkpoint.denied_repo_ids`。任一项非空时，状态为 `DEGRADED/AUTH_FAILED`。
+- 其他 Issue 列表读取错误的仓库列在 `checkpoint.unavailable_repo_ids`。无认证故障时，状态为 `DEGRADED`，原因码取本轮首个列表错误。其他可读仓库继续接单。
+- 三项记录均为空时，ingress 回到 `RUNNING`。成功返回空 Issue 列表也算读取成功。
+
+独立 poller 保留启动前全量凭据预检，与启用 ingress 的 `serve` 通过会话锁互斥。
 
 针对尚未建单的 open issue，`ingress` 在发现 `blocked_dependency`（未关闭前置依 `#N`）、`queued_capacity`（并发槽位已满）或 `filtered_out`（规则过滤）时持久化 `repo_issue_intake_status`，并通过 `<!-- keel:v1 kind=intake_status ... -->` 摘要对比原地 `PATCH` 更新单条 GitHub 评论（状态与参数未变化时零写请求；接单后更新为已接单并清理队列行）。运维人员与自动化系统可通过 `keel status --repo <repoId|remoteUrl> [--json]`、Console `GET /api/repos/:repoId/queue-status` 及自动化通道 `GET /api/v1/automation/repos/:repoId/queue-status`（`read_pending` 作用域）只读查询运行中、等人工与待接入队列详情。
 

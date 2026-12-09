@@ -285,13 +285,17 @@ function buildDefaultComponents(options: {
             stopToken: stop,
             hostCredentials: {
               refresh: (host) => provider.refreshHostCredential(host, ingress.tokenResolver),
-              report: async (missingHosts, deniedRepoIds) => {
+              report: async (missingHosts, deniedRepoIds, listFailures) => {
+                const reasonCode =
+                  missingHosts.length > 0 || deniedRepoIds.length > 0
+                    ? 'AUTH_FAILED'
+                    : listFailures[0]?.kind
                 await context.reportHealth?.({
-                  ...(missingHosts.length === 0 && deniedRepoIds.length === 0
+                  ...(reasonCode === undefined
                     ? { status: 'RUNNING' }
                     : {
                         status: 'DEGRADED',
-                        reasonCode: 'AUTH_FAILED',
+                        reasonCode,
                         detail: [
                           ...(missingHosts.length
                             ? [`GitHub 凭据不可用（${missingHosts.join(', ')}）`]
@@ -299,9 +303,16 @@ function buildDefaultComponents(options: {
                           ...(deniedRepoIds.length
                             ? [`GitHub 拒绝访问 ${deniedRepoIds.length} 个仓库`]
                             : []),
+                          ...(listFailures.length
+                            ? [`无法读取 ${listFailures.length} 个仓库的 Issue 列表`]
+                            : []),
                         ].join('；'),
                       }),
-                  checkpoint: { missing_hosts: missingHosts, denied_repo_ids: deniedRepoIds },
+                  checkpoint: {
+                    missing_hosts: missingHosts,
+                    denied_repo_ids: deniedRepoIds,
+                    unavailable_repo_ids: listFailures.map((failure) => failure.repoId),
+                  },
                 })
               },
             },
