@@ -64,7 +64,9 @@ export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promis
     if (
       row.status === 'FAILED' &&
       typeof row.error === 'string' &&
-      row.error.startsWith('SUPERSEDED_BY_') &&
+      (row.error === 'HARNESS_UNAVAILABLE' ||
+        row.error === 'owner lease expired' ||
+        row.error.startsWith('SUPERSEDED_BY_')) &&
       typed.tokens_in === null &&
       typed.tokens_out === null &&
       typed.cost_usd === null
