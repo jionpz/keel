@@ -193,7 +193,9 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
   ): Promise<void> => {
     if (failures.size > 0) {
       const entries = [...failures.entries()]
-      const reasonCode = entries[0]?.[1].reasonCode ?? 'COMPONENT_ERROR'
+      const specificReason = entries.find(([, errItem]) => errItem.reasonCode !== 'COMPONENT_ERROR')
+      const reasonCode =
+        specificReason?.[1].reasonCode ?? entries[0]?.[1].reasonCode ?? 'COMPONENT_ERROR'
       const detail = entries.map(([src, errItem]) => `${src}: ${errItem.detail}`).join('; ')
       const degradedCheckpoint: ServiceCheckpoint = {
         ...checkpoint,
