@@ -157,6 +157,57 @@ describe('parseClaudeStream —— 文档形状 fixture（非 live capture）', 
     expect(parsed.partialUsage.cost_basis).toBe('unavailable')
   })
 
+  it('交错工具流的累计快照按消息归属，结束后的孤立更新不计入', () => {
+    const stream = (event: object, parent: string | null = null, session = 's') => ({
+      type: 'stream_event',
+      event,
+      parent_tool_use_id: parent,
+      session_id: session,
+    })
+    const start = (id: string) => ({ type: 'message_start', message: { id } })
+    const delta = (usage: object) => ({ type: 'message_delta', usage })
+    const events = [
+      stream(start('root')),
+      stream(start('child'), 'tool'),
+      stream(delta({ input_tokens: 6, output_tokens: 4 }), 'tool'),
+      stream(delta({ output_tokens: 7 })),
+      stream(delta({ output_tokens: 8 })),
+      { type: 'assistant', message: { id: 'root', usage: { input_tokens: 10, output_tokens: 0 } } },
+      stream({ type: 'message_stop' }),
+      stream(delta({ output_tokens: 1000 })),
+      stream(delta({ output_tokens: 1000 }), 'tool', 'other-session'),
+      stream(delta({ output_tokens: 5 }), 'tool'),
+      stream({ type: 'message_start', message: {} }, 'tool'),
+      stream(delta({ output_tokens: 1000 }), 'tool'),
+    ]
+    const parsed = parseClaudeStream(events.map((e) => JSON.stringify(e)).join('\n'))
+    expect(parsed.partialUsage).toEqual({
+      tokens_in: 16,
+      tokens_out: 13,
+      cost_usd: null,
+      cost_basis: 'unavailable',
+    })
+    expect(parsed.text).toBeNull()
+  })
+
+  it('无法归属到原生消息的重复用量保持未知', () => {
+    const line = '{"type":"assistant","message":{"usage":{"output_tokens":7}}}'
+    const parsed = parseClaudeStream(line + '\n' + line)
+    expect(parsed.partialUsage.tokens_out).toBeNull()
+    expect(parsed.partialUsage.tokens_in).toBeNull()
+  })
+
+  it('没有消息 ID 的 assistant 可归属到当前尚未结束的原生消息', () => {
+    const parsed = parseClaudeStream(
+      [
+        '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1","usage":{"input_tokens":6}}}}',
+        '{"type":"assistant","message":{"usage":{"input_tokens":6,"output_tokens":0}}}',
+        '{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":7}}}',
+      ].join('\n'),
+    )
+    expect(parsed.partialUsage).toMatchObject({ tokens_in: 6, tokens_out: 7 })
+  })
+
   it('assistant.usage 为 null 不抛异常（CLI 输出不可信）', () => {
     const parsed = parseClaudeStream('{"type":"assistant","message":{"id":"m1","usage":null}}\n')
     expect(parsed.partialUsage.tokens_in).toBeNull()
@@ -230,6 +281,47 @@ describe('buildClaudeArgv', () => {
     })
   })
 
+  it('原生费用上限以非零退出时保留已报告的终态用量', async () => {
+    const terminal = {
+      type: 'result',
+      subtype: 'error_max_budget_usd',
+      is_error: true,
+      total_cost_usd: 0.12,
+      usage: { input_tokens: 41, output_tokens: 9 },
+    }
+    const { spawnFn, calls } = recordingSpawn(JSON.stringify(terminal) + '\n', 1)
+    const adapter = new ClaudeCodeAdapter({ spawnFn })
+    const run = await adapter.startRun(
+      spec({ limits: { max_turns: 6, wall_clock_s: 120, budget_usd: 0.1 } }),
+    )
+    if (!run.ok) throw new Error(run.error.detail)
+    expect(await adapter.awaitResult(run.value)).toMatchObject({
+      ok: true,
+      value: {
+        status: 'FAILED',
+        exhausted_limit: 'budget_usd',
+        usage: { tokens_in: 41, tokens_out: 9, cost_usd: 0.12, cost_basis: 'estimated' },
+      },
+    })
+    expect(calls[0]).toContain('--include-partial-messages')
+  })
+
+  it('正常终态优先取每一维聚合值，缺失维度取可核实的消息计数', async () => {
+    const stream = [
+      '{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":6,"output_tokens":4}}}',
+      '{"type":"result","result":"done","usage":{"input_tokens":0},"total_cost_usd":0.01}',
+    ].join('\n')
+    const adapter = new ClaudeCodeAdapter({ spawnFn: recordingSpawn(stream).spawnFn })
+    const run = await adapter.startRun(spec())
+    if (!run.ok) throw new Error(run.error.detail)
+    expect(await adapter.awaitResult(run.value)).toMatchObject({
+      ok: true,
+      value: {
+        status: 'SUCCEEDED',
+        usage: { tokens_in: 0, tokens_out: 4, cost_usd: 0.01 },
+      },
+    })
+  })
   it.each([0, -1, 1.5, Number.NaN])('拒绝无效轮数上限 %s，不启动子进程', async (max_turns) => {
     const { spawnFn, calls } = recordingSpawn()
     const result = await new ClaudeCodeAdapter({ spawnFn }).startRun(
@@ -837,7 +929,7 @@ describe('中断前的 usage 入账（#74）', () => {
   const ASSISTANT =
     '{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":10,"output_tokens":2}}}\n'
 
-  it('无 result 但 assistant 已上报 → TIMEOUT 带出累加值', async () => {
+  it('无 result 时 TIMEOUT 以最后一条可归属的增量结算', async () => {
     const { spawnFn, procs } = spawnWithStdout()
     const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true)
     try {
@@ -846,7 +938,13 @@ describe('中断前的 usage 入账（#74）', () => {
       expect(started.ok).toBe(true)
       if (!started.ok) return
 
+      procs[0]?.emitData(
+        '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}\n',
+      )
       procs[0]?.emitData(ASSISTANT)
+      procs[0]?.emitData(
+        '{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":19}}}\n',
+      )
       await adapter.interrupt(started.value, 'timeout')
       procs[0]?.emitClose(143)
 
@@ -855,7 +953,7 @@ describe('中断前的 usage 入账（#74）', () => {
       if (!res.ok) return
       expect(res.value.status).toBe('TIMEOUT')
       expect(res.value.usage.tokens_in).toBe(10)
-      expect(res.value.usage.tokens_out).toBe(2)
+      expect(res.value.usage.tokens_out).toBe(19)
       expect(res.value.usage.cost_basis).toBe('unavailable')
     } finally {
       killSpy.mockRestore()

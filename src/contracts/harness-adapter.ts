@@ -73,9 +73,11 @@ export interface RunSpec {
   readonly thinking?: string
 }
 
+export type ExhaustedRunLimit = 'max_turns' | 'budget_usd'
+
 export type RunResult = (
   | { readonly status: 'SUCCEEDED' | 'TIMEOUT' | 'CANCELLED' }
-  | { readonly status: 'FAILED'; readonly exhausted_limit?: 'max_turns' }
+  | { readonly status: 'FAILED'; readonly exhausted_limit?: ExhaustedRunLimit }
 ) & {
   /**
    * Harness 产出的原始文本。

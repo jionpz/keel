@@ -61,6 +61,20 @@ describe('managed ticket Harness 生命周期', () => {
     expect(adapter.dispose).toHaveBeenCalledExactlyOnceWith(handle)
   })
 
+  it('费用限额进入阶段账本时保留用量并停止重试', async () => {
+    const adapter = recordingAdapter({
+      ...timedOut,
+      status: 'FAILED',
+      exhausted_limit: 'budget_usd',
+    })
+    const outcome = await ticketWorkerFromAdapter(adapter).run(stageInput('execute'))
+    expect(outcome).toMatchObject({
+      ok: false,
+      error: { kind: 'BUDGET_EXCEEDED', retryable: false },
+      usage: timedOut.usage,
+    })
+  })
+
   it('区分 post_validate JSON 提取失败与底层 harness 异常终止 (#311)', async () => {
     const markdownAdapter = recordingAdapter({
       ...timedOut,
