@@ -55,21 +55,23 @@ describe('readTaskBudgetUsage', () => {
         [randomUUID(), taskWithMissingUsage, PKG_DIGEST, BASE_SHA, PKG_DIGEST, randomUUID()],
       )
 
-      // taskWithRunningOnly: 1 条有效 billed + 1 条 REUSED({}) + 1 条 RUNNING({})
+      // taskWithRunningOnly: 1 条有效 billed + 1 条 REUSED({}) + 1 条 RUNNING({}) + 1 条租约崩溃接管 FAILED(owner lease expired, {})
       await c.query(
         `INSERT INTO managed_ticket_stage(
-           id, task_id, stage, attempt, status, package_digest, baseline_commit, input_commit,
+           id, task_id, stage, attempt, status, error, package_digest, baseline_commit, input_commit,
            input_digest, usage
          ) VALUES
-         ($1, $2, 'execute', 1, 'SUCCEEDED', $3, $4, $4, $5, '{"tokens_in":80,"tokens_out":20,"cost_usd":0.03,"cost_basis":"billed"}'::jsonb),
-         ($6, $2, 'verify', 1, 'REUSED', $3, $4, $4, $5, '{}'::jsonb),
-         ($7, $2, 'review', 1, 'RUNNING', $3, $4, $4, $5, '{}'::jsonb)`,
+         ($1, $2, 'execute', 1, 'FAILED', 'owner lease expired', $3, $4, $4, $5, '{}'::jsonb),
+         ($8, $2, 'execute', 2, 'SUCCEEDED', NULL, $3, $4, $4, $5, '{"tokens_in":80,"tokens_out":20,"cost_usd":0.03,"cost_basis":"billed"}'::jsonb),
+         ($6, $2, 'verify', 2, 'REUSED', NULL, $3, $4, $4, $5, '{}'::jsonb),
+         ($7, $2, 'review', 2, 'RUNNING', NULL, $3, $4, $4, $5, '{}'::jsonb)`,
         [
           randomUUID(),
           taskWithRunningOnly,
           PKG_DIGEST,
           BASE_SHA,
           PKG_DIGEST,
+          randomUUID(),
           randomUUID(),
           randomUUID(),
         ],

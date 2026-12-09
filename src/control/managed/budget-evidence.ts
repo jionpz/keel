@@ -49,7 +49,13 @@ export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promis
   for (const row of stages.rows) {
     const usage = objectRecord(row.usage)
     if (usage === null || Object.keys(usage).length === 0) {
-      if (row.status === 'RUNNING' || row.status === 'REUSED') continue
+      if (
+        row.status === 'RUNNING' ||
+        row.status === 'REUSED' ||
+        (row.status === 'FAILED' && row.error === 'owner lease expired')
+      ) {
+        continue
+      }
       tokensAvailable = false
       costAvailable = false
       continue
