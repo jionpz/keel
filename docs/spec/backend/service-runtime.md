@@ -85,6 +85,8 @@
 4. 写入各组件 `STOPPED` 与最终 `service=STOPPED`；
 5. 释放锁并关闭连接池。
 
+预授权升级在 systemd 下只向 serve 主进程发送 `SIGTERM`。正在执行任务的子进程可以继续收尾。执行器在排空期限内核对服务锁、ticket 和 workflow 租约、在途 outbox，并等旧单元进入 `inactive` 或 `failed` 才安装候选。超时保留当前安装与在途工作。回滚时停止已确认失效的新版仍由 systemd 管理。
+
 进程被 `SIGKILL` 时没有机会执行 2–5 步；数据库租约、持久 outbox 和
 `UNCERTAIN` 回查负责恢复。不得用进程内状态假装已提交。
 
