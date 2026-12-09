@@ -66,8 +66,9 @@ import {
   cloneFromManagedSource,
   depsDone,
   materializeOneNode,
-  recomputeWorkflowStatus,
+  reconcileWorkflowNodes,
   repoLocation,
+  summarizeWorkflowNodes,
   syncNodeFromTicket,
   workflowSource,
 } from './workflow-archive.js'
@@ -794,16 +795,26 @@ export async function tickManagedWorkflow(
     `${error.kind}: ${error.detail}`
 
   const finish = async (
-    status: ManagedWorkflowStatus,
+    target: ManagedWorkflowStatus | 'aggregate',
     action: ManagedWorkflowTickResult['action'],
-    error: string | null = null,
+    reason: string | null = null,
     extra: Partial<ManagedWorkflowTickResult> = {},
     options: {
       readonly decrementAttempt?: boolean
       readonly eventPayload?: Record<string, unknown>
     } = {},
   ): Promise<Result<ManagedWorkflowTickResult>> => {
-    const saved = await withManagedWorkflowClaim(claim, async (c) => {
+    return withManagedWorkflowClaim(claim, async (c) => {
+      const { status, lastError: error } =
+        target === 'aggregate'
+          ? summarizeWorkflowNodes(
+              await listWorkflowNodesInTx(
+                c,
+                claim.workflow.id,
+                claim.workflow.current_graph_version,
+              ),
+            )
+          : { status: target, lastError: reason }
       await unlockWorkflow(c, claim.workflow.id, status, error, {
         ...(options.decrementAttempt === undefined
           ? {}
@@ -835,14 +846,13 @@ export async function tickManagedWorkflow(
           reason: error,
         })
       }
-    })
-    if (!saved.ok) return saved
-    return ok({
-      workflowId: claim.workflow.id,
-      status,
-      action,
-      ...(error === null ? {} : { error }),
-      ...extra,
+      return {
+        workflowId: claim.workflow.id,
+        status,
+        action,
+        ...(error === null ? {} : { error }),
+        ...extra,
+      }
     })
   }
   const releaseClaimOnConflict = async <T>(res: Result<T>): Promise<Result<T>> => {
@@ -997,6 +1007,15 @@ export async function tickManagedWorkflow(
     }
   }
 
+  const finishFromNodes = async (
+    action: ManagedWorkflowTickResult['action'],
+    extra: Partial<ManagedWorkflowTickResult> = {},
+  ): Promise<Result<ManagedWorkflowTickResult>> => {
+    const reconciled = await reconcileWorkflowNodes(claim, routePackage, worker.pullRequests)
+    if (!reconciled.ok) return releaseClaimOnConflict(reconciled)
+    return finish('aggregate', action, null, extra)
+  }
+
   for (const node of await listWorkflowNodes(
     claim.workflow.id,
     claim.workflow.current_graph_version,
@@ -1011,7 +1030,7 @@ export async function tickManagedWorkflow(
       claim.workflow.current_graph_version,
     )
     if (syncedNodes.some((node) => node.status === 'PR_READY')) {
-      const archived = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
+      const archived = await reconcileWorkflowNodes(claim, routePackage, worker.pullRequests)
       if (!archived.ok) return releaseClaimOnConflict(archived)
     }
     const materializedKeys: string[] = []
@@ -1023,13 +1042,9 @@ export async function tickManagedWorkflow(
       if (materialized.value === null) break
       materializedKeys.push(materialized.value.nodeKey)
     }
-    const summary = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
-    if (!summary.ok) return releaseClaimOnConflict(summary)
     const firstKey = materializedKeys[0]
-    return finish(
-      summary.value.status,
-      materializedKeys.length > 0 ? 'materialized' : 'waiting',
-      summary.value.lastError,
+    return finishFromNodes(
+      firstKey === undefined ? 'waiting' : 'materialized',
       firstKey === undefined ? {} : { nodeKey: firstKey },
     )
   }
@@ -1056,17 +1071,13 @@ export async function tickManagedWorkflow(
     if (!guarded.ok) return releaseClaimOnConflict(guarded)
     const ticked = guarded.value
     if (!ticked.ok) return finish('PAUSED', 'ticketed', formatWorkflowError(ticked.error))
-    const summary = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
-    if (!summary.ok) return releaseClaimOnConflict(summary)
-    return finish(summary.value.status, 'ticketed', summary.value.lastError, {
+    return finishFromNodes('ticketed', {
       nodeKey: ready.node_key,
       ...(ticked.value === null ? {} : { ticketStatus: ticked.value.status }),
     })
   }
 
-  const summary = await recomputeWorkflowStatus(claim, routePackage, worker.pullRequests)
-  if (!summary.ok) return releaseClaimOnConflict(summary)
-  return finish(summary.value.status, 'waiting', summary.value.lastError)
+  return finishFromNodes('waiting')
 }
 
 export async function getManagedWorkflowProjection(
