@@ -177,7 +177,7 @@ export function createManagedComponent(options: ManagedComponentOptions): Servic
 
 /**
  * 解耦式 managed 执行池：
- * - 1 个编排协调协程循环跑 decision / workflow（inlineTicket=false，不阻塞排队图）
+ * - 3 个独立并发协调协程分别运行 decision / supervise / workflow（inlineTicket=false），彻底消除长规划或天问推理导致的队头阻塞
  * - N 个并发 ticket worker 协程各自独立调用 tickManagedTicket，互不队头阻塞
  */
 export function createManagedPoolComponent(options: ManagedPoolComponentOptions): ServiceComponent {
@@ -193,7 +193,9 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
   ): Promise<void> => {
     if (failures.size > 0) {
       const entries = [...failures.entries()]
-      const reasonCode = entries[0]?.[1].reasonCode ?? 'COMPONENT_ERROR'
+      const specificReason = entries.find(([, errItem]) => errItem.reasonCode !== 'COMPONENT_ERROR')
+      const reasonCode =
+        specificReason?.[1].reasonCode ?? entries[0]?.[1].reasonCode ?? 'COMPONENT_ERROR'
       const detail = entries.map(([src, errItem]) => `${src}: ${errItem.detail}`).join('; ')
       const degradedCheckpoint: ServiceCheckpoint = {
         ...checkpoint,
@@ -236,26 +238,20 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
     await syncPoolHealth(context, checkpoint, false)
   }
 
-  const runCoordinator = async (context: ServiceComponentContext): Promise<void> => {
-    let next = 0
+  const runCoordinatorPhaseLoop = async (
+    context: ServiceComponentContext,
+    phase: ManagedPhase,
+  ): Promise<void> => {
     while (!context.stop.requested) {
-      const start = next
       let didWork = false
-      for (let offset = 0; offset < coordinatorPhases.length; offset++) {
-        if (context.stop.requested) break
-        const index = (start + offset) % coordinatorPhases.length
-        const phase = coordinatorPhases[index]
-        if (phase === undefined) continue
-        next = (index + 1) % coordinatorPhases.length
-        try {
-          const result = await attemptManagedPhase(phase, options, false)
-          if (!result.ok) {
-            await recordSourceFailure(context, phase, result.error.kind, result.error.detail, {
-              phase,
-              workers: ticketWorkers,
-            })
-            continue
-          }
+      try {
+        const result = await attemptManagedPhase(phase, options, false)
+        if (!result.ok) {
+          await recordSourceFailure(context, phase, result.error.kind, result.error.detail, {
+            phase,
+            workers: ticketWorkers,
+          })
+        } else {
           const recovered = failures.delete(phase)
           if (result.value !== null) {
             didWork = true
@@ -264,21 +260,19 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
               { ...result.value.checkpoint, workers: ticketWorkers },
               true,
             )
-            break
-          }
-          if (recovered) {
+          } else if (recovered) {
             await syncPoolHealth(context, { phase, workers: ticketWorkers }, false)
           }
-        } catch (error) {
-          // 单轮异常降级跳过并上报原因，等待下一轮退避重试而不影响 ticket worker 池
-          await recordSourceFailure(
-            context,
-            phase,
-            serviceReasonCode(error),
-            error instanceof Error ? error.message : String(error),
-            { phase, workers: ticketWorkers },
-          )
         }
+      } catch (error) {
+        // 单相协程单轮异常独立降级，不阻塞其他协调相或 ticket worker 池
+        await recordSourceFailure(
+          context,
+          phase,
+          serviceReasonCode(error),
+          error instanceof Error ? error.message : String(error),
+          { phase, workers: ticketWorkers },
+        )
       }
       if (!didWork && !context.stop.requested) {
         await interruptibleSleep(intervalMs, context.stop)
@@ -332,7 +326,9 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
     intervalMs,
     async run(context): Promise<void> {
       await context.heartbeat({ phase: 'pool', workers: ticketWorkers })
-      const loops: Promise<void>[] = [runCoordinator(context)]
+      const loops: Promise<void>[] = coordinatorPhases.map((phase) =>
+        runCoordinatorPhaseLoop(context, phase),
+      )
       for (let slot = 0; slot < ticketWorkers; slot++) {
         loops.push(runTicketSlot(context, slot))
       }

@@ -138,6 +138,34 @@ export const BUILTIN_HARNESS_TOOL_MAPPINGS: Readonly<
   },
 }
 
+export function resolveTianwenReadOnlyNativeTools(
+  harness: string,
+  inventory: readonly string[],
+): readonly string[] {
+  const mapping = BUILTIN_HARNESS_TOOL_MAPPINGS[harness]
+  if (mapping === undefined) return []
+  const forbidden = new Set<string>()
+  for (const unsafeCap of ['edit', 'write', 'bash'] as const) {
+    const entry = mapping[unsafeCap]
+    if (entry === undefined) continue
+    for (const tool of entry.native) forbidden.add(tool)
+    if (entry.fallback !== undefined) forbidden.add(entry.fallback)
+  }
+  const hasInventoryFilter = inventory.length > 0
+  const inventorySet = new Set(inventory)
+  const resolved: string[] = []
+  for (const safeCap of ['read', 'grep', 'find', 'ls'] as const) {
+    const entry = mapping[safeCap]
+    if (entry === undefined) continue
+    for (const tool of entry.native) {
+      if (forbidden.has(tool)) continue
+      if (hasInventoryFilter && !inventorySet.has(tool)) continue
+      if (!resolved.includes(tool)) resolved.push(tool)
+    }
+  }
+  return resolved
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }

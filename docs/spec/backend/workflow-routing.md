@@ -82,7 +82,7 @@ PENDING → READY → RUNNING → WAITING_HUMAN / WAITING_GATEWAY
 
 `tickManagedWorkflow` 默认兼容单步推进模式（`inlineTicket=true`），而在 `keel serve` 的解耦执行池中由编排协调协程以 `inlineTicket=false` 调用：
 
-1. 无图时调用 jstack planner，校验并提交图；
+1. 无图时：若绑定协议 `2.0`（`autonomous_cycle`）且请求不包含 `[Epic]` 或显式多节点依赖拆票标记，`tryBuildDirectAutonomousPlan` 零 planner LLM、零临时克隆直通构建单节点图并在同一轮 `inlineTicket=false` 调用内直接物化为 `READY` ticket；多 ticket / `[Epic]` 或 `1.0` 包仍调用 jstack planner 校验并提交图；
 2. 图已存在时先同步全部节点状态、对 `PR_READY` 节点执行 `archive`，再物化全部依赖已满足的 `PENDING` 节点并重算工作流状态，不内联等待 `READY` ticket 执行（`claimManagedWorkflow(..., { skipInlineTicket: true })` 会跳过仅剩已物化 `READY`/`RUNNING` ticket 的工作流）；
 3. 单步模式（`workflow-tick` / `workflow-worker`）仍在无未物化节点时推进一个 `READY` 节点的一个阶段；完整状态与优先级见 [managed 状态机](../../managed-state-machine.md)。
 

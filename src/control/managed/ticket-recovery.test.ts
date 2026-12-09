@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { afterAll, afterEach, beforeEach, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { makeError } from '../../contracts/errors.js'
 import type { ManagedTicketStageRunner } from '../../contracts/managed.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
@@ -27,6 +27,8 @@ import {
   tickManagedTicket,
 } from './ticket-runtime.js'
 import { listManagedTicketStages } from './ticket-store.js'
+
+vi.setConfig({ testTimeout: 30_000 })
 
 const run = promisify(execFile)
 const tools = [

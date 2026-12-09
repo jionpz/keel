@@ -19,6 +19,11 @@ import {
 } from '../../shared/scope-paths.js'
 import { getRepoBinding } from './action-store.js'
 import {
+  type ReplanBudgetInheritance,
+  readReplanBudgetInheritance,
+} from './adaptive-rescue-policy.js'
+import { readTaskBudgetUsage } from './budget-evidence.js'
+import {
   findParallelScopeConflicts,
   hasDelegatedScopeExpansionAuthority,
   type ParallelScopeConflict,
@@ -653,6 +658,18 @@ export async function spawnControlledScopeFollowupWorkflowInTx(
     ],
   )
   const inheritedCohort = await readParentWorkflowCohortInTx(c, parentRow.id, input.task.handoff)
+  const parentUsage = await readTaskBudgetUsage(c, input.task.id)
+  const parentInheritance = readReplanBudgetInheritance(input.task.handoff)
+  const replanBudgetInheritance: ReplanBudgetInheritance = {
+    root_task_id: parentInheritance?.root_task_id ?? input.task.id,
+    root_workflow_id: parentInheritance?.root_workflow_id ?? parentRow.id,
+    inherited_cost_usd: Number(
+      ((parentUsage.cost_usd ?? 0) + (parentInheritance?.inherited_cost_usd ?? 0)).toFixed(6),
+    ),
+    inherited_tokens: (parentUsage.tokens ?? 0) + (parentInheritance?.inherited_tokens ?? 0),
+    inherited_rescues: (parentInheritance?.inherited_rescues ?? 0) + 1,
+    strategy_fingerprint: `scope_followup:${requestedPaths.join(',')}`,
+  }
 
   await workflowEvent(c, childWorkflowId, 'ManagedWorkflowBound', {
     repoId: input.task.repo_id,
@@ -667,6 +684,7 @@ export async function spawnControlledScopeFollowupWorkflowInTx(
     parentWorkflowId: parentRow.id,
     parentTaskId: input.task.id,
     scopeExpansionPaths: requestedPaths,
+    replanBudgetInheritance,
     ...(inheritedCohort === null ? {} : { intakeAutonomyCohort: inheritedCohort }),
   })
   await workflowEvent(c, parentRow.id, 'ManagedWorkflowChildScopeProposed', {

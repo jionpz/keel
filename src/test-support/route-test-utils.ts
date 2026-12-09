@@ -5,6 +5,7 @@ import type { JstackRoutePackage, JstackRoutePlan } from '../generated/managed.j
 import { sha256Text } from '../shared/canonical-json.js'
 import {
   DEFAULT_STAGE_NEEDS,
+  fixtureAutonomousObligations,
   fixtureToolPolicy,
   type PackageCapabilityMode,
   TICKET_PROVIDERS,
@@ -25,6 +26,7 @@ const ROUTE_RULES: readonly {
 
 export function fixtureRoutePackage(
   overrides: {
+    readonly protocolVersion?: '1.0' | '2.0'
     readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
     readonly archiveGate?: string
     readonly capabilityMode?: PackageCapabilityMode
@@ -34,6 +36,7 @@ export function fixtureRoutePackage(
     readonly stageNeeds?: Partial<Readonly<Record<ManagedTicketStageName, readonly StageNeed[]>>>
   } = {},
 ): JstackRoutePackage {
+  const protocolVersion = overrides.protocolVersion ?? '1.0'
   const capabilityMode = overrides.capabilityMode ?? 'legacy'
   const includeMustStop = overrides.includeMustStop ?? capabilityMode !== 'needs-only'
   const includeMustStopSource =
@@ -84,12 +87,20 @@ export function fixtureRoutePackage(
       stageText[provider.stage] ?? '',
     ]),
   ]
+  const completionTarget = overrides.completionTarget ?? ('pr_ready' as const)
   const routePackage = {
-    protocol_version: '1.0' as const,
+    protocol_version: protocolVersion,
+    ...(protocolVersion === '2.0'
+      ? {
+          execution_model: 'autonomous_cycle' as const,
+          direct_single_ticket_sizes: ['XS', 'S'] as const,
+          obligations: fixtureAutonomousObligations(stageTemplates, completionTarget),
+        }
+      : {}),
     workflow_id: 'jstack' as const,
     mode: 'route' as const,
     source_commit: 'fixture',
-    completion_target: overrides.completionTarget ?? ('pr_ready' as const),
+    completion_target: completionTarget,
     route_rules: ROUTE_RULES.map((rule) => ({
       ...rule,
       stage_path: ['execute', 'verify', 'review', 'land'],

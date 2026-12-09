@@ -901,3 +901,267 @@ export function isAllowedManagedTicketTransition(
 ): boolean {
   return MANAGED_TICKET_TRANSITIONS.some((rule) => rule.from === from && rule.to === to)
 }
+
+/**
+ * 顶层生命周期纯投影（ADR-0024 / #428 §3.5）：
+ * 在不篡改底层 14 个持久化状态与 C4 转移表的前提下，把运行态收敛为
+ * READY / RUNNING / WAITING / NEEDS_OWNER / PAUSED / DONE / FAILED / CANCELLED，
+ * 并显式给出当前负责方与下一可执行动作或唤醒条件。
+ */
+export const MANAGED_TOP_LEVEL_LIFECYCLES = [
+  'READY',
+  'RUNNING',
+  'WAITING',
+  'NEEDS_OWNER',
+  'PAUSED',
+  'DONE',
+  'FAILED',
+  'CANCELLED',
+] as const
+
+export type ManagedTopLevelLifecycle = (typeof MANAGED_TOP_LEVEL_LIFECYCLES)[number]
+
+export interface ManagedTicketLifecycleInput {
+  readonly status: ManagedTicketStatus
+  readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
+  readonly lastError?: string | null
+  readonly hasOperatorPause?: boolean
+  readonly nextEligibleAt?: string | null
+}
+
+export interface ManagedLifecycleProjection {
+  readonly lifecycle: ManagedTopLevelLifecycle
+  readonly rawStatus: string
+  readonly responsibleParty:
+    | 'task_agent'
+    | 'delivery_gateway'
+    | 'tianwen_supervisor'
+    | 'owner'
+    | 'none'
+  readonly nextAction: string
+}
+
+function isWakeableTechnicalWaitError(lastError: string | null | undefined): boolean {
+  if (typeof lastError !== 'string' || lastError.trim() === '') return false
+  return (
+    lastError.startsWith('ADAPTIVE_RESCUE_COOLDOWN:') ||
+    lastError.startsWith('DEPENDENCY_WAIT:') ||
+    lastError.startsWith('REPLAN_CHILD_WORKFLOW:') ||
+    lastError.startsWith('SCOPE_FOLLOWUP_WORKFLOW:') ||
+    lastError.startsWith('SYSTEMIC_ISSUE_WAIT:') ||
+    lastError.startsWith('NON_BUSINESS_COOLDOWN:')
+  )
+}
+
+function isExplicitOperatorPauseError(
+  lastError: string | null | undefined,
+  hasOperatorPause?: boolean,
+): boolean {
+  if (hasOperatorPause === true) return true
+  if (typeof lastError !== 'string') return false
+  return (
+    lastError.startsWith('PAUSED:') ||
+    lastError.startsWith('PAUSED_BY_USER') ||
+    lastError.startsWith('MANUALLY_PAUSED')
+  )
+}
+
+export function projectManagedTicketLifecycle(
+  input: ManagedTicketLifecycleInput,
+): ManagedLifecycleProjection {
+  const { status, completionTarget } = input
+  switch (status) {
+    case 'READY':
+      if (typeof input.nextEligibleAt === 'string' && input.nextEligibleAt !== '') {
+        return {
+          lifecycle: 'WAITING',
+          rawStatus: status,
+          responsibleParty: 'task_agent',
+          nextAction: `退避冷却至 ${input.nextEligibleAt} 后自动唤醒执行`,
+        }
+      }
+      return {
+        lifecycle: 'READY',
+        rawStatus: status,
+        responsibleParty: 'task_agent',
+        nextAction: '等待执行 Worker 认领推进下一轮工作',
+      }
+    case 'RUNNING':
+      return {
+        lifecycle: 'RUNNING',
+        rawStatus: status,
+        responsibleParty: 'task_agent',
+        nextAction: 'Agent 正在自主执行当前轮次或独立交付门禁',
+      }
+    case 'WAITING_HUMAN':
+      return {
+        lifecycle: 'NEEDS_OWNER',
+        rawStatus: status,
+        responsibleParty: 'owner',
+        nextAction: '存在需所有者裁决的保留事项或授权缺口，答复后自动唤醒',
+      }
+    case 'WAITING_GATEWAY':
+    case 'PR_OPENED':
+    case 'CHECKING':
+    case 'MERGING':
+      return {
+        lifecycle: 'WAITING',
+        rawStatus: status,
+        responsibleParty: 'delivery_gateway',
+        nextAction:
+          status === 'CHECKING' || status === 'PR_OPENED'
+            ? '等待远端 required checks 完成或基线变化唤醒'
+            : status === 'MERGING'
+              ? '受控合并槽位串行提交远端合并与对账'
+              : '受控网关排队推送分支与同步 PR',
+      }
+    case 'PR_READY':
+      if (completionTarget === 'pr_ready') {
+        return {
+          lifecycle: 'DONE',
+          rawStatus: status,
+          responsibleParty: 'none',
+          nextAction: 'PR 检查已全绿达成 pr_ready 目标，等待/已完成工作流归档',
+        }
+      }
+      return {
+        lifecycle: 'WAITING',
+        rawStatus: status,
+        responsibleParty: 'delivery_gateway',
+        nextAction: 'PR 检查通过，等待合并门禁评估与入队合并',
+      }
+    case 'MERGED':
+      return {
+        lifecycle: 'WAITING',
+        rawStatus: status,
+        responsibleParty: 'delivery_gateway',
+        nextAction: '远端 PR 已合并，等待工作流完成门归档收口',
+      }
+    case 'PR_CHECKS_FAILED':
+      return {
+        lifecycle: 'WAITING',
+        rawStatus: status,
+        responsibleParty: 'tianwen_supervisor',
+        nextAction: '前置恢复/自动返工或天问诊断处理 CI 失败与基线漂移',
+      }
+    case 'PAUSED':
+      if (isExplicitOperatorPauseError(input.lastError, input.hasOperatorPause)) {
+        return {
+          lifecycle: 'PAUSED',
+          rawStatus: status,
+          responsibleParty: 'owner',
+          nextAction: '已按人工指令显式暂停，等待操作员恢复或取消',
+        }
+      }
+      if (isWakeableTechnicalWaitError(input.lastError)) {
+        return {
+          lifecycle: 'WAITING',
+          rawStatus: status,
+          responsibleParty: 'tianwen_supervisor',
+          nextAction: '外部依赖、子工作流、系统修复或冷却条件满足后自动唤醒',
+        }
+      }
+      return {
+        lifecycle: 'WAITING',
+        rawStatus: status,
+        responsibleParty: 'tianwen_supervisor',
+        nextAction: '天问主动监督巡检并执行确定性对账或授权内恢复',
+      }
+    case 'DONE':
+      return {
+        lifecycle: 'DONE',
+        rawStatus: status,
+        responsibleParty: 'none',
+        nextAction: '原始交付目标已达成并归档',
+      }
+    case 'FAILED':
+      return {
+        lifecycle: 'FAILED',
+        rawStatus: status,
+        responsibleParty: 'none',
+        nextAction: '硬预算耗尽或不可恢复故障已安全终结',
+      }
+    case 'CANCELLED':
+      return {
+        lifecycle: 'CANCELLED',
+        rawStatus: status,
+        responsibleParty: 'none',
+        nextAction: '已按取消指令安全停止并释放未完成资源',
+      }
+  }
+}
+
+export function projectManagedWorkflowLifecycle(
+  status: ManagedWorkflowStatus,
+  lastError?: string | null,
+): ManagedLifecycleProjection {
+  switch (status) {
+    case 'ROUTING':
+    case 'READY':
+      return {
+        lifecycle: 'READY',
+        rawStatus: status,
+        responsibleParty: 'task_agent',
+        nextAction:
+          status === 'ROUTING' ? '准备建图或单逻辑节点直通物化' : '按依赖前沿推进就绪任务节点',
+      }
+    case 'RUNNING':
+      return {
+        lifecycle: 'RUNNING',
+        rawStatus: status,
+        responsibleParty: 'task_agent',
+        nextAction: '工作流节点或归档协调正在执行',
+      }
+    case 'WAITING_HUMAN':
+      return {
+        lifecycle: 'NEEDS_OWNER',
+        rawStatus: status,
+        responsibleParty: 'owner',
+        nextAction: '子任务存在需所有者裁决事项（独立兄弟节点不阻塞）',
+      }
+    case 'WAITING_GATEWAY':
+    case 'PR_READY':
+      return {
+        lifecycle: 'WAITING',
+        rawStatus: status,
+        responsibleParty: 'delivery_gateway',
+        nextAction: '等待受控外部网关、CI 检查与节点归档收敛',
+      }
+    case 'PAUSED':
+      if (isExplicitOperatorPauseError(lastError)) {
+        return {
+          lifecycle: 'PAUSED',
+          rawStatus: status,
+          responsibleParty: 'owner',
+          nextAction: '工作流已显式暂停，等待操作员处理',
+        }
+      }
+      return {
+        lifecycle: 'WAITING',
+        rawStatus: status,
+        responsibleParty: 'tianwen_supervisor',
+        nextAction: '等待阻塞子节点经天问恢复、对账唤醒或重试归档',
+      }
+    case 'DONE':
+      return {
+        lifecycle: 'DONE',
+        rawStatus: status,
+        responsibleParty: 'none',
+        nextAction: '全部图节点均已验证并归档完成',
+      }
+    case 'FAILED':
+      return {
+        lifecycle: 'FAILED',
+        rawStatus: status,
+        responsibleParty: 'none',
+        nextAction: '工作流不可恢复失败已终结',
+      }
+    case 'CANCELLED':
+      return {
+        lifecycle: 'CANCELLED',
+        rawStatus: status,
+        responsibleParty: 'none',
+        nextAction: '工作流已在静止边界安全取消',
+      }
+  }
+}

@@ -1007,7 +1007,8 @@ function classifyAsOfCategory(input: {
     const isAdaptiveWait =
       errText.startsWith('ADAPTIVE_RESCUE_COOLDOWN:') ||
       errText.startsWith('DEPENDENCY_WAIT:') ||
-      errText.startsWith('REPLAN_CHILD_WORKFLOW:')
+      errText.startsWith('REPLAN_CHILD_WORKFLOW:') ||
+      errText.startsWith('SCOPE_FOLLOWUP_WORKFLOW:')
     const hasWaitHumanReq = input.pendingDecisionId !== null
     if (isSystemicWait || isAdaptiveWait || hasWaitHumanReq) {
       return 'in_progress'

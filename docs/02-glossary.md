@@ -29,7 +29,7 @@
 ### Managed Ticket（`managed_ticket_task`）
 
 **定义**：绑定固定 jstack ticket 包的工作单元，拥有独立私有 Git 工作区/分支、baseline commit、package digest、四阶段进度与控制代次。
-**生命周期**：推进 `execute → verify → review → land`，产出本地分支（`branch_ready`）、通过检查的 PR（`pr_ready`）或已合并 PR（`merged`）。
+**生命周期**：推进 `execute → verify → review → land`，产出本地分支（`branch_ready`）、通过检查的 PR（`pr_ready`）或已合并 PR（`merged`）。协议 `2.0`（`execution_model=autonomous_cycle`）在单次租约内执行作者自主实现、并发独立 `verify || review` 合并单轮返工与确定性零 LLM `land`；对外由 `projectManagedTicketLifecycle` / `projectManagedWorkflowLifecycle` 统一投影为 `READY / RUNNING / WAITING / NEEDS_OWNER / PAUSED / DONE / FAILED / CANCELLED`。
 
 ### Managed Stage（`managed_ticket_stage`）
 
@@ -51,7 +51,7 @@
 
 ### 天问（Tianwen）
 
-**定义**：项目范围内代表用户查证、建议与在委托授权内代答的 Role；属于 Execution Plane，只提交结构化 Proposal，由 Control Plane 确定性接纳器（`decision-acceptor`）裁决 `delegated` / `owner_required` / `denied`，不能冒充真实用户。
+**定义**：项目范围内代表用户查证、建议与在委托授权内代答的 Role；属于 Execution Plane，可使用只读工作区调查工具核实本地代码与证据，只提交结构化 Proposal，由 Control Plane 确定性接纳器（`decision-acceptor`）裁决 `delegated`（含 `answer` / `approve` / `defer`） / `owner_required` / `denied`，不能冒充真实用户。同仓库同根因的人工升级聚合为结构化 `NEEDS_OWNER` 决策卡，与自动处置的 `fyi_telemetry` 分离。
 
 ### `PR_READY`（PR 检查通过）
 

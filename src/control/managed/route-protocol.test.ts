@@ -311,4 +311,29 @@ describe('managed route protocol', () => {
     } as typeof routePackage)
     expect(validateRoutePackage(routePackage).ok).toBe(false)
   })
+
+  it('validates v2.0 autonomous_cycle route package and propagates v2.0 obligations to node tickets', () => {
+    const v2Route = fixtureRoutePackage({
+      protocolVersion: '2.0',
+      completionTarget: 'merged',
+    })
+    const validated = validateRoutePackage(v2Route)
+    expect(validated.ok).toBe(true)
+
+    const node = fixtureRoutePlan('S', 1).tickets[0]
+    if (node === undefined) throw new Error('missing node fixture')
+    const built = buildTicketPackageForNode(v2Route, node)
+    expect(built.ok).toBe(true)
+    if (built.ok) {
+      expect(built.value.protocol_version).toBe('2.0')
+      expect(built.value.execution_model).toBe('autonomous_cycle')
+      expect(built.value.obligations?.delivery_settlement.completion_target).toBe('merged')
+    }
+
+    const unknownRes = validateRoutePackage({ ...v2Route, protocol_version: '9.9' })
+    expect(unknownRes.ok).toBe(false)
+    if (!unknownRes.ok) {
+      expect(unknownRes.error.detail).toContain('不支持的 managed 协议版本：9.9')
+    }
+  })
 })

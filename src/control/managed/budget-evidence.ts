@@ -38,8 +38,8 @@ export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promis
   if (taskRow === undefined) {
     return { attempts: 0, tokens: null, cost_usd: null }
   }
-  const stages = await c.query<{ status: string; usage: unknown }>(
-    'SELECT status, usage FROM managed_ticket_stage WHERE task_id=$1',
+  const stages = await c.query<{ status: string; error: string | null; usage: unknown }>(
+    'SELECT status, error, usage FROM managed_ticket_stage WHERE task_id=$1',
     [taskId],
   )
   let totalTokens = 0
@@ -49,28 +49,52 @@ export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promis
   for (const row of stages.rows) {
     const usage = objectRecord(row.usage)
     if (usage === null || Object.keys(usage).length === 0) {
-      if (row.status === 'RUNNING' || row.status === 'REUSED') continue
+      if (
+        row.status === 'RUNNING' ||
+        row.status === 'REUSED' ||
+        (row.status === 'FAILED' && row.error === 'owner lease expired')
+      ) {
+        continue
+      }
       tokensAvailable = false
       costAvailable = false
       continue
     }
     const typed = usage as Partial<Usage>
     if (
+      row.status === 'FAILED' &&
+      typeof row.error === 'string' &&
+      (row.error === 'HARNESS_UNAVAILABLE' ||
+        row.error === 'owner lease expired' ||
+        row.error.startsWith('SUPERSEDED_BY_')) &&
+      typed.tokens_in === null &&
+      typed.tokens_out === null &&
+      typed.cost_usd === null
+    ) {
+      continue
+    }
+    const hasValidTokenCounts =
       typeof typed.tokens_in === 'number' &&
       Number.isFinite(typed.tokens_in) &&
+      typed.tokens_in >= 0 &&
       typeof typed.tokens_out === 'number' &&
-      Number.isFinite(typed.tokens_out)
-    ) {
-      totalTokens += typed.tokens_in + typed.tokens_out
+      Number.isFinite(typed.tokens_out) &&
+      typed.tokens_out >= 0
+    if (hasValidTokenCounts) {
+      totalTokens += (typed.tokens_in ?? 0) + (typed.tokens_out ?? 0)
     } else {
       tokensAvailable = false
     }
     if (
       typeof typed.cost_usd === 'number' &&
       Number.isFinite(typed.cost_usd) &&
+      typed.cost_usd >= 0 &&
       typed.cost_basis !== 'unavailable'
     ) {
       totalCostUsd += typed.cost_usd
+    } else if (hasValidTokenCounts && typed.cost_usd === null) {
+      // 对仅上报精确 token 而无账单美元字段的订阅型 Harness（如 Codex CLI），按保守前沿单价上界（$15/1M in, $60/1M out）折算上限成本，既避免 high_autonomy 误锁死又防止无界烧穿。
+      totalCostUsd += ((typed.tokens_in ?? 0) * 15 + (typed.tokens_out ?? 0) * 60) / 1_000_000
     } else {
       costAvailable = false
     }

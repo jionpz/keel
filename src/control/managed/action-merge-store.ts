@@ -341,22 +341,21 @@ export async function resetTaskForMergeBranchSync(
       mergeStatus: sync.status,
       conflictFiles: sync.status === 'conflict' ? sync.conflictFiles : [],
     })
-    let executeCommitSha =
-      typeof prevSync?.execute_commit_sha === 'string' &&
-      /^[a-f0-9]{40}$/.test(prevSync.execute_commit_sha)
-        ? prevSync.execute_commit_sha
-        : null
-    if (executeCommitSha === null) {
-      const execRow = (
-        await c.query<{ output_commit: string | null }>(
-          `SELECT output_commit FROM managed_ticket_stage
-           WHERE task_id=$1 AND stage='execute' AND status IN ('SUCCEEDED','REUSED')
-           ORDER BY attempt DESC LIMIT 1`,
-          [claim.intent.task_id],
-        )
-      ).rows[0]
-      executeCommitSha = execRow?.output_commit ?? claim.intent.head_sha
-    }
+    const execRow = (
+      await c.query<{ output_commit: string | null }>(
+        `SELECT output_commit FROM managed_ticket_stage
+         WHERE task_id=$1 AND stage='execute' AND status IN ('SUCCEEDED','REUSED')
+         ORDER BY attempt DESC LIMIT 1`,
+        [claim.intent.task_id],
+      )
+    ).rows[0]
+    const executeCommitSha =
+      typeof execRow?.output_commit === 'string' && /^[a-f0-9]{40}$/.test(execRow.output_commit)
+        ? execRow.output_commit
+        : typeof prevSync?.execute_commit_sha === 'string' &&
+            /^[a-f0-9]{40}$/.test(prevSync.execute_commit_sha)
+          ? prevSync.execute_commit_sha
+          : claim.intent.head_sha
 
     if (oscillatingOnSameBase) {
       await c.query(
@@ -442,6 +441,7 @@ export async function resetTaskForMergeBranchSync(
         `UPDATE managed_ticket_task
          SET status='READY',
              current_stage='verify',
+             max_attempts=LEAST(100, max_attempts + 1),
              handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
              lease_token=NULL,
              lease_until=NULL,

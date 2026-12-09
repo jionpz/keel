@@ -1,0 +1,955 @@
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { makeError, ok } from '../../contracts/errors.js'
+import { ZERO_USAGE } from '../../contracts/types.js'
+import { asOwner, asRole, closePool } from '../../fact/db.js'
+import { GitCliPushGateway } from '../../fact/git-push.js'
+import type { DelegationPolicyVersion } from '../../generated/managed.js'
+import { sha256Text } from '../../shared/canonical-json.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import { runActionGatewayOnce } from './action-gateway.js'
+import { runCheckGatewayOnce } from './check-gateway.js'
+import { listCheckEvidence } from './check-store.js'
+import { recordDelegationPolicy } from './decision-store.js'
+import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
+import { getManagedTicket, listManagedTicketStages, tickManagedTicket } from './ticket-runtime.js'
+import { diffDigest } from './ticket-workspace.js'
+import {
+  createManagedWorkflow,
+  getManagedWorkflowProjection,
+  type ManagedWorkflowWorker,
+  tickManagedWorkflow,
+} from './workflow-runtime.js'
+
+vi.setConfig({ testTimeout: 30_000 })
+
+const run = promisify(execFile)
+const tempDirs: string[] = []
+
+function okUsage<T>(value: T): { readonly ok: true; readonly value: T } {
+  return { ok: true, value }
+}
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const result = await run('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    },
+  })
+  return result.stdout.trim()
+}
+
+async function head(cwd: string): Promise<string> {
+  return git(cwd, 'rev-parse', 'HEAD')
+}
+
+async function commitFile(
+  cwd: string,
+  path: string,
+  body: string,
+  message = `feat: update ${path}`,
+): Promise<string> {
+  await mkdir(dirname(join(cwd, path)), { recursive: true })
+  await writeFile(join(cwd, path), body)
+  await git(cwd, 'add', path)
+  await git(cwd, 'commit', '-m', message)
+  return head(cwd)
+}
+
+const workerTools = [
+  'read',
+  'grep',
+  'find',
+  'ls',
+  'edit',
+  'write',
+  'bash',
+  'Agent',
+  'web_search',
+  'fetch_content',
+]
+
+function fixtureDeliveryPolicy(repoId: string, remoteUrl: string): DelegationPolicyVersion {
+  const at = new Date().toISOString()
+  return {
+    schema_version: '1.0',
+    id: randomUUID(),
+    policy_id: 'fixture-v2-delivery',
+    version: 1,
+    project_id: repoId,
+    approved_by_owner: 'owner',
+    approved_at: at,
+    valid_from: at,
+    created_at: at,
+    rules: [
+      {
+        id: 'push-pr',
+        decision_kinds: ['approval'],
+        actions: ['push_and_pr'],
+        resource_selectors: ['*'],
+        environments: ['production'],
+        reversibility: 'reversible',
+        impact_limits: {
+          environments: ['production'],
+          reversibilities: ['reversible'],
+          max_affected_resources: 8,
+        },
+        budget_limits: {},
+        required_evidence: [],
+        required_checks: ['test'],
+        mode: 'delegated',
+      },
+      {
+        id: 'merge-pr',
+        decision_kinds: ['approval'],
+        actions: ['merge_pr'],
+        resource_selectors: [remoteUrl, 'base:main'],
+        environments: ['production'],
+        reversibility: 'partially_reversible',
+        impact_limits: {
+          environments: ['production'],
+          reversibilities: ['reversible', 'partially_reversible'],
+          max_affected_resources: 8,
+        },
+        budget_limits: {},
+        required_evidence: [],
+        required_checks: ['test'],
+        mode: 'delegated',
+      },
+    ],
+  }
+}
+
+async function seedRepoAndWorkflow(options: {
+  readonly protocolVersion?: '1.0' | '2.0'
+  readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
+  readonly request?: string
+  readonly externalIssue?: string
+  readonly scopePaths?: readonly string[]
+}): Promise<{
+  readonly workflowId: string
+  readonly repoId: string
+  readonly repo: string
+  readonly bareRemote: string
+  readonly worktreeRoot: string
+}> {
+  const base = await mkdtemp(join(tmpdir(), 'keel-v2-cycle-'))
+  tempDirs.push(base)
+  const bareRemote = join(base, 'remote.git')
+  const repo = join(base, 'repo')
+  const worktreeRoot = join(base, 'worktrees')
+  await run('git', ['init', '--bare', '-b', 'main', bareRemote])
+  await run('git', ['init', '-b', 'main', repo])
+  await git(repo, 'config', 'user.name', 'Keel Test')
+  await git(repo, 'config', 'user.email', 'keel@example.test')
+  await git(repo, 'remote', 'add', 'origin', bareRemote)
+  await mkdir(join(repo, 'src'), { recursive: true })
+  await writeFile(join(repo, 'src', 'README.md'), '# fixture\n')
+  await git(repo, 'add', '-A')
+  await git(repo, 'commit', '-m', 'initial')
+  await git(repo, 'push', '-u', 'origin', 'main')
+
+  const repoId = randomUUID()
+  await asOwner((c) =>
+    c.query(
+      `INSERT INTO repo(id,provider,remote_url,default_branch,local_path,autonomy_preset)
+       VALUES($1,'local',$2,'main',$3,'high_autonomy')`,
+      [repoId, `file://${bareRemote}`, repo],
+    ),
+  )
+  const pkgPath = join(base, 'route-package.json')
+  await writeFile(
+    pkgPath,
+    JSON.stringify(
+      fixtureRoutePackage({
+        protocolVersion: options.protocolVersion ?? '2.0',
+        completionTarget: options.completionTarget ?? 'branch_ready',
+      }),
+    ),
+  )
+  const created = await createManagedWorkflow(
+    repoId,
+    pkgPath,
+    options.request ??
+      '# feat: add health endpoint\n\n- [ ] implement src/health.ts\n- [ ] keep output deterministic',
+    {
+      scopePaths: options.scopePaths ?? ['src'],
+      worktreeRoot,
+      ...(options.externalIssue === undefined ? {} : { externalIssue: options.externalIssue }),
+    },
+  )
+  if (!created.ok) throw new Error(created.error.detail)
+  return { workflowId: created.value, repoId, repo, bareRemote, worktreeRoot }
+}
+
+beforeEach(async () => {
+  await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
+})
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir !== undefined) {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
+})
+
+afterAll(closePool)
+
+describe('protocol 2.0 default autonomous cycle', () => {
+  it('skips planner & land LLM sessions on simple tasks and finishes execute + parallel verify/review + deterministic land in one ticket claim', async () => {
+    const seeded = await seedRepoAndWorkflow({
+      protocolVersion: '2.0',
+      completionTarget: 'branch_ready',
+      externalIssue: 'https://github.com/example/demo/issues/42',
+    })
+
+    let planCalls = 0
+    const stageCalls: string[] = []
+    let activeParallelGates = 0
+    let maxConcurrentVerifyReview = 0
+    let releaseBothGates: (() => void) | null = null
+    const bothGatesEntered = new Promise<void>((resolve) => {
+      releaseBothGates = resolve
+    })
+    const enterParallelBarrier = async (): Promise<void> => {
+      activeParallelGates += 1
+      maxConcurrentVerifyReview = Math.max(maxConcurrentVerifyReview, activeParallelGates)
+      if (activeParallelGates >= 2) releaseBothGates?.()
+      await Promise.race([
+        bothGatesEntered,
+        new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+      ])
+      activeParallelGates -= 1
+    }
+    const verifyWorkspacePaths: string[] = []
+    const reviewWorkspacePaths: string[] = []
+
+    const worker: ManagedWorkflowWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      plan: async () => {
+        planCalls += 1
+        throw new Error('simple v2.0 task should skip planner session')
+      },
+      run: async (input) => {
+        stageCalls.push(input.stage)
+        if (input.stage === 'execute') {
+          const roleSection = input.context.sections.find((s) => s.id === 'role')
+          expect(roleSection?.content).toContain('协议 2.0 自主工作轮次（autonomous_cycle）')
+          const commit = await commitFile(
+            input.workspace_path,
+            'src/health.ts',
+            'export const health = () => "ok"\n',
+          )
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'execute',
+              status: 'completed',
+              summary: 'implemented health endpoint',
+              commit,
+              worktree_head: commit,
+            } as never,
+          })
+        }
+        if (input.stage === 'verify') {
+          verifyWorkspacePaths.push(input.workspace_path)
+          await enterParallelBarrier()
+          const current = await head(input.workspace_path)
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'verify',
+              status: 'completed',
+              summary: 'verified isolated checkout',
+              worktree_head: current,
+              checks: [
+                {
+                  command: 'npm test',
+                  exit_code: 0,
+                  passed: true,
+                  output_digest: sha256Text('ok'),
+                  output_excerpt: 'ok',
+                },
+              ],
+            } as never,
+          })
+        }
+        if (input.stage === 'review') {
+          reviewWorkspacePaths.push(input.workspace_path)
+          await enterParallelBarrier()
+          const current = await head(input.workspace_path)
+          const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+          if (!digest.ok) throw new Error(digest.error.detail)
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'review',
+              status: 'completed',
+              summary: 'independent review passed',
+              review: {
+                reviewed_commit: current,
+                diff_digest: digest.value,
+                findings: [],
+              },
+            } as never,
+          })
+        }
+        throw new Error('land stage must not invoke LLM worker in protocol 2.0')
+      },
+    }
+
+    // 1. Daemon-mode coordinator tick (inlineTicket: false): direct intake + immediate materialization in 1 tick!
+    const intake = await tickManagedWorkflow(worker, seeded.workflowId, { inlineTicket: false })
+    expect(intake.ok).toBe(true)
+    if (!intake.ok || intake.value === null) throw new Error('expected materialized workflow')
+    expect(planCalls).toBe(0)
+    expect(intake.value.action).toBe('materialized')
+    expect(intake.value.nodeKey).toBe('main')
+
+    const projBefore = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!projBefore.ok) throw new Error(projBefore.error.detail)
+    expect(projBefore.value.nodes).toHaveLength(1)
+    expect(projBefore.value.nodes[0]?.ticket_id).toBe('GH-42')
+    expect(projBefore.value.nodes[0]?.acceptance).toEqual([
+      'implement src/health.ts',
+      'keep output deterministic',
+    ])
+    const taskId = projBefore.value.nodes[0]?.ticket_task_id
+    if (taskId === null || taskId === undefined) throw new Error('missing ticket_task_id')
+
+    // 2. Single ticket claim completes execute + parallel verify/review + deterministic land!
+    const tickedTicket = await tickManagedTicket(worker, taskId)
+    expect(tickedTicket.ok).toBe(true)
+    if (!tickedTicket.ok || tickedTicket.value === null) throw new Error('expected ticket result')
+    expect(tickedTicket.value.status).toBe('DONE')
+    expect(stageCalls.sort()).toEqual(['execute', 'review', 'verify'])
+    expect(maxConcurrentVerifyReview).toBe(2)
+    expect(verifyWorkspacePaths[0]).not.toBe(reviewWorkspacePaths[0])
+
+    const finalTask = await getManagedTicket(taskId)
+    if (!finalTask.ok) throw new Error(finalTask.error.detail)
+    expect(finalTask.value.attempts).toBe(1)
+    expect(finalTask.value.status).toBe('DONE')
+
+    const stages = await listManagedTicketStages(taskId)
+    expect(stages.map((s) => `${s.stage}:${s.status}`).sort()).toEqual([
+      'execute:SUCCEEDED',
+      'land:SUCCEEDED',
+      'review:SUCCEEDED',
+      'verify:SUCCEEDED',
+    ])
+
+    // 3. Archive workflow cleanly with full 4-gate evidence!
+    const archived = await tickManagedWorkflow(worker, seeded.workflowId, { inlineTicket: false })
+    expect(archived.ok).toBe(true)
+    if (!archived.ok || archived.value === null) throw new Error('expected archived workflow')
+    expect(archived.value.status).toBe('DONE')
+  })
+
+  it('delivers pr_ready and merged completion targets through action & check gateways without planner or land LLM calls', async () => {
+    for (const target of ['pr_ready', 'merged'] as const) {
+      await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
+      const seeded = await seedRepoAndWorkflow({
+        protocolVersion: '2.0',
+        completionTarget: target,
+      })
+      const recorded = await recordDelegationPolicy(
+        fixtureDeliveryPolicy(seeded.repoId, `file://${seeded.bareRemote}`),
+      )
+      if (!recorded.ok) throw new Error(recorded.error.detail)
+
+      let commitSha = ''
+      let headBranchName = ''
+      let mergedRemote = false
+      const prStates = {
+        getPullRequest: async ({ number }: { readonly number: number }) =>
+          ok({
+            number,
+            url: `https://example.test/pr/${number}`,
+            state: mergedRemote ? ('closed' as const) : ('open' as const),
+            merged: mergedRemote,
+            headSha: commitSha,
+            headBranch: headBranchName,
+            baseBranch: 'main',
+            mergeSha: mergedRemote ? commitSha : null,
+            mergedAt: mergedRemote ? new Date().toISOString() : null,
+            closedAt: mergedRemote ? new Date().toISOString() : null,
+            mergeable: true,
+            mergeableState: 'clean',
+          }),
+      }
+      const worker: ManagedWorkflowWorker = {
+        harness: 'pi',
+        toolInventory: workerTools,
+        pullRequests: prStates,
+        run: async (input) => {
+          if (input.stage === 'execute') {
+            commitSha = await commitFile(
+              input.workspace_path,
+              `src/${target}.ts`,
+              `export const target = "${target}"\n`,
+            )
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'execute',
+                status: 'completed',
+                summary: `implemented ${target}`,
+                commit: commitSha,
+                worktree_head: commitSha,
+              } as never,
+            })
+          }
+          if (input.stage === 'verify') {
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'verify',
+                status: 'completed',
+                summary: 'verified',
+                worktree_head: commitSha,
+                checks: [
+                  {
+                    command: 'npm test',
+                    exit_code: 0,
+                    passed: true,
+                    output_digest: sha256Text('pass'),
+                    output_excerpt: 'pass',
+                  },
+                ],
+              } as never,
+            })
+          }
+          if (input.stage === 'review') {
+            const digest = await diffDigest(input.workspace_path, input.baseline_commit, commitSha)
+            if (!digest.ok) throw new Error(digest.error.detail)
+            return okUsage({
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'review',
+                status: 'completed',
+                summary: 'reviewed',
+                review: {
+                  reviewed_commit: commitSha,
+                  diff_digest: digest.value,
+                  findings: [],
+                },
+              } as never,
+            })
+          }
+          throw new Error('land must be deterministic')
+        },
+      }
+
+      await tickManagedWorkflow(worker, seeded.workflowId, { inlineTicket: false })
+      const proj = await getManagedWorkflowProjection(seeded.workflowId)
+      if (!proj.ok) throw new Error(proj.error.detail)
+      const taskId = proj.value.nodes[0]?.ticket_task_id
+      if (!taskId) throw new Error('missing task')
+
+      const ticked = await tickManagedTicket(worker, taskId)
+      expect(ticked.ok && ticked.value?.status).toBe('WAITING_GATEWAY')
+
+      const pushed = await runActionGatewayOnce({
+        push: new GitCliPushGateway(),
+        pullRequests: {
+          createPullRequest: async () =>
+            ok({
+              number: 101,
+              url: 'https://example.test/pr/101',
+              created: true,
+            }),
+        },
+      })
+      if (!pushed.ok) throw new Error(pushed.error.detail)
+
+      const taskBeforeCheck = await getManagedTicket(taskId)
+      if (!taskBeforeCheck.ok) throw new Error(taskBeforeCheck.error.detail)
+      const headBranch = String(
+        (taskBeforeCheck.value.handoff as Record<string, unknown> | null)?.head_branch ??
+          `ai/wf-${seeded.workflowId.slice(0, 8)}-main`,
+      )
+      headBranchName = headBranch
+      const checked = await runCheckGatewayOnce({
+        checks: {
+          observeRequiredChecks: async (obs) =>
+            ok({
+              repoId: obs.repoId,
+              repo: 'example/demo',
+              remoteUrl: obs.remoteUrl,
+              prNumber: obs.prNumber,
+              prUrl: `https://example.test/pr/${obs.prNumber}`,
+              prState: 'open',
+              prMerged: false,
+              prMergeable: true,
+              prMergeableState: 'clean',
+              headBranch,
+              baseBranch: 'main',
+              headSha: commitSha,
+              observedAt: obs.observedAt,
+              checks: [
+                {
+                  name: 'test',
+                  source: 'check_run',
+                  conclusion: 'success',
+                  externalId: 'chk-1',
+                  detailsUrl: null,
+                },
+              ],
+            }),
+        },
+        pullRequestStates: prStates,
+      })
+      if (!checked.ok) throw new Error(checked.error.detail)
+      const targets = await listCheckEvidence({ taskId })
+      expect(targets[0]?.target.status).toBe('READY')
+
+      if (target === 'merged') {
+        await evaluateAndQueueMergeForReadyTicket({
+          taskId,
+          pullRequestStates: prStates,
+        })
+        await git(seeded.repo, 'fetch', 'origin')
+        const mergedAction = await runActionGatewayOnce({
+          push: new GitCliPushGateway(),
+          pullRequests: {
+            createPullRequest: async () =>
+              ok({
+                number: 101,
+                url: 'https://example.test/pr/101',
+                created: false,
+              }),
+          },
+          pullRequestStates: prStates,
+          pullRequestMerge: {
+            mergePullRequest: async () => {
+              mergedRemote = true
+              await run('git', [
+                '--git-dir',
+                seeded.bareRemote,
+                'update-ref',
+                'refs/heads/main',
+                commitSha,
+              ])
+              return ok({
+                merged: true,
+                sha: commitSha,
+                message: 'squash merged',
+              })
+            },
+          },
+        })
+        if (!mergedAction.ok) throw new Error(mergedAction.error.detail)
+      }
+
+      const archived = await tickManagedWorkflow(worker, seeded.workflowId, { inlineTicket: false })
+      const taskAfter = await getManagedTicket(taskId)
+      expect({
+        target,
+        wfStatus: archived.ok ? archived.value?.status : 'err',
+        wfError: archived.ok ? archived.value?.error : archived.error.detail,
+        taskStatus: taskAfter.ok ? taskAfter.value.status : 'err',
+        taskError: taskAfter.ok ? taskAfter.value.last_error : taskAfter.error.detail,
+      }).toEqual({
+        target,
+        wfStatus: 'DONE',
+        wfError: undefined,
+        taskStatus: target === 'merged' ? 'DONE' : 'PR_READY',
+        taskError: null,
+      })
+    }
+  })
+
+  it('settles execute from clean git commit on protocol/receipt noise while preserving scope & blocked decision redlines', async () => {
+    const seeded = await seedRepoAndWorkflow({
+      protocolVersion: '2.0',
+      completionTarget: 'branch_ready',
+      scopePaths: ['src'],
+    })
+
+    const noisyAuthorWorker: ManagedWorkflowWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async (input) => {
+        if (input.stage === 'execute') {
+          await commitFile(
+            input.workspace_path,
+            'src/feature.ts',
+            'export const feature = 1\n',
+            'feat(feature): implement feature cleanly without JSON receipt',
+          )
+          // Simulate missing/truncated trailing JSON receipt (PROTOCOL_ERROR)
+          return {
+            ok: false,
+            error: makeError('PROTOCOL_ERROR', 'harness output did not end with valid JSON object'),
+            usage: ZERO_USAGE,
+          }
+        }
+        if (input.stage === 'verify') {
+          const current = await head(input.workspace_path)
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'verify',
+              status: 'completed',
+              summary: 'verified',
+              worktree_head: current,
+              checks: [
+                {
+                  command: 'npm test',
+                  exit_code: 0,
+                  passed: true,
+                  output_digest: sha256Text('ok'),
+                  output_excerpt: 'ok',
+                },
+              ],
+            } as never,
+          })
+        }
+        const current = await head(input.workspace_path)
+        const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+        if (!digest.ok) throw new Error(digest.error.detail)
+        return okUsage({
+          usage: ZERO_USAGE,
+          output: {
+            schema_version: '1.0',
+            stage: 'review',
+            status: 'completed',
+            summary: 'reviewed',
+            review: {
+              reviewed_commit: current,
+              diff_digest: digest.value,
+              findings: [],
+            },
+          } as never,
+        })
+      },
+    }
+
+    await tickManagedWorkflow(noisyAuthorWorker, seeded.workflowId, { inlineTicket: false })
+    const proj = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!proj.ok) throw new Error(proj.error.detail)
+    const taskId = proj.value.nodes[0]?.ticket_task_id
+    if (!taskId) throw new Error('missing task')
+
+    const settled = await tickManagedTicket(noisyAuthorWorker, taskId)
+    expect(settled.ok && settled.value?.status).toBe('DONE')
+    const stages = await listManagedTicketStages(taskId)
+    const execStage = stages.find((s) => s.stage === 'execute')
+    expect(execStage?.status).toBe('SUCCEEDED')
+    expect((execStage?.evidence as Record<string, unknown>)?.receipt_repair).toEqual([
+      'optional_on_clean_commit:synthesized_from_git_head',
+    ])
+
+    // Negative check: out-of-scope clean commit with broken receipt MUST STILL be blocked by scope gate!
+    const outOfScopeSeeded = await seedRepoAndWorkflow({
+      protocolVersion: '2.0',
+      completionTarget: 'branch_ready',
+      scopePaths: ['src'],
+    })
+    const outOfScopeWorker: ManagedWorkflowWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async (input) => {
+        if (input.stage === 'execute') {
+          await commitFile(input.workspace_path, 'outside/secret.ts', 'export const bad = true\n')
+          return {
+            ok: false,
+            error: makeError('PROTOCOL_ERROR', 'missing json receipt'),
+            usage: ZERO_USAGE,
+          }
+        }
+        throw new Error('must not reach verify/review when scope gate fails')
+      },
+    }
+    await tickManagedWorkflow(outOfScopeWorker, outOfScopeSeeded.workflowId, {
+      inlineTicket: false,
+    })
+    const outProj = await getManagedWorkflowProjection(outOfScopeSeeded.workflowId)
+    if (!outProj.ok) throw new Error(outProj.error.detail)
+    const outTaskId = outProj.value.nodes[0]?.ticket_task_id
+    if (!outTaskId) throw new Error('missing out task')
+    const blockedRes = await tickManagedTicket(outOfScopeWorker, outTaskId)
+    expect(blockedRes.ok && blockedRes.value?.status).toBe('PAUSED')
+    const blockedTask = await getManagedTicket(outTaskId)
+    expect(blockedTask.ok && blockedTask.value.last_error).toContain('SCOPE_VIOLATION')
+  })
+
+  it('combines parallel verify failure and review rework findings into a single rework round', async () => {
+    const seeded = await seedRepoAndWorkflow({
+      protocolVersion: '2.0',
+      completionTarget: 'branch_ready',
+    })
+
+    let executeRound = 0
+    let secondExecuteSawVerifyRework = false
+    let secondExecuteSawReviewFinding = false
+
+    const worker: ManagedWorkflowWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async (input) => {
+        if (input.stage === 'execute') {
+          executeRound += 1
+          if (executeRound === 2) {
+            secondExecuteSawVerifyRework = input.context.sections.some(
+              (s) => s.id === 'verify_rework',
+            )
+            secondExecuteSawReviewFinding = input.rework_notes.some((note) =>
+              note.includes('missing null guard'),
+            )
+          }
+          const commit = await commitFile(
+            input.workspace_path,
+            'src/calc.ts',
+            `export const calc = () => ${executeRound}\n`,
+          )
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'execute',
+              status: 'completed',
+              summary: `round ${executeRound}`,
+              commit,
+              worktree_head: commit,
+            } as never,
+          })
+        }
+        if (input.stage === 'verify') {
+          const current = await head(input.workspace_path)
+          const pass = executeRound >= 2
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'verify',
+              status: 'completed',
+              summary: pass ? 'all green' : 'unit test failed',
+              worktree_head: current,
+              checks: [
+                {
+                  command: 'npm test',
+                  exit_code: pass ? 0 : 1,
+                  passed: pass,
+                  output_digest: sha256Text(pass ? 'ok' : 'fail: expected 2 got 1'),
+                  output_excerpt: pass ? 'ok' : 'fail: expected 2 got 1',
+                },
+              ],
+            } as never,
+          })
+        }
+        const current = await head(input.workspace_path)
+        const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+        if (!digest.ok) throw new Error(digest.error.detail)
+        const pass = executeRound >= 2
+        return okUsage({
+          usage: ZERO_USAGE,
+          output: {
+            schema_version: '1.0',
+            stage: 'review',
+            status: pass ? 'completed' : 'rework',
+            summary: pass ? 'clean' : 'needs guard',
+            review: {
+              reviewed_commit: current,
+              diff_digest: digest.value,
+              findings: pass
+                ? []
+                : [
+                    {
+                      id: 'F-1',
+                      severity: 'high',
+                      disposition: 'open',
+                      summary: 'src/calc.ts: missing null guard',
+                      reason: 'edge case throws TypeError',
+                    },
+                  ],
+            },
+          } as never,
+        })
+      },
+    }
+
+    await tickManagedWorkflow(worker, seeded.workflowId, { inlineTicket: false })
+    const proj = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!proj.ok) throw new Error(proj.error.detail)
+    const taskId = proj.value.nodes[0]?.ticket_task_id
+    if (!taskId) throw new Error('missing task')
+
+    // Round 1: execute -> parallel verify (fails) + review (rework) -> combined single rework!
+    const round1 = await tickManagedTicket(worker, taskId)
+    expect(round1.ok && round1.value?.status).toBe('READY')
+    const afterRound1 = await getManagedTicket(taskId)
+    if (!afterRound1.ok) throw new Error(afterRound1.error.detail)
+    expect(afterRound1.value.current_stage).toBe('execute')
+    expect(afterRound1.value.rework_count).toBe(1)
+
+    // Round 2: execute fixes both -> parallel verify + review pass -> deterministic land -> DONE!
+    const round2 = await tickManagedTicket(worker, taskId)
+    expect(round2.ok && round2.value?.status).toBe('DONE')
+    expect(secondExecuteSawVerifyRework).toBe(true)
+    expect(secondExecuteSawReviewFinding).toBe(true)
+    const afterRound2 = await getManagedTicket(taskId)
+    if (!afterRound2.ok) throw new Error(afterRound2.error.detail)
+    expect(afterRound2.value.rework_count).toBe(1)
+    expect(afterRound2.value.attempts).toBe(2)
+  })
+
+  it('routes multi-ticket Epic requests through planner DAG in v2.0 and preserves v1.0 sequential compatibility', async () => {
+    const epicSeeded = await seedRepoAndWorkflow({
+      protocolVersion: '2.0',
+      completionTarget: 'branch_ready',
+      request: '[Epic] 拆分为多个子任务依赖推进：\n- Ticket 1: core\n- Ticket 2: adapter',
+    })
+    let epicPlanCalls = 0
+    const epicWorker: ManagedWorkflowWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      plan: async () => {
+        epicPlanCalls += 1
+        return okUsage({
+          usage: ZERO_USAGE,
+          output: fixtureRoutePlan('M', 2),
+        })
+      },
+      run: async () => {
+        throw new Error('not reached in plan assertion')
+      },
+    }
+
+    const plannedEpic = await tickManagedWorkflow(epicWorker, epicSeeded.workflowId, {
+      inlineTicket: true,
+    })
+    expect(plannedEpic.ok && plannedEpic.value?.action).toBe('planned')
+    expect(epicPlanCalls).toBe(1)
+
+    // v1.0 in-flight compatibility check
+    const v1Seeded = await seedRepoAndWorkflow({
+      protocolVersion: '1.0',
+      completionTarget: 'branch_ready',
+    })
+    let v1PlanCalls = 0
+    let v1LandCalls = 0
+    const v1Worker: ManagedWorkflowWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      plan: async () => {
+        v1PlanCalls += 1
+        return okUsage({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) })
+      },
+      run: async (input) => {
+        if (input.stage === 'execute') {
+          const commit = await commitFile(
+            input.workspace_path,
+            'src/v1.ts',
+            'export const v1 = 1\n',
+          )
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'execute',
+              status: 'completed',
+              summary: 'v1 execute',
+              commit,
+              worktree_head: commit,
+            } as never,
+          })
+        }
+        const current = await head(input.workspace_path)
+        if (input.stage === 'verify') {
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'verify',
+              status: 'completed',
+              summary: 'v1 verify',
+              worktree_head: current,
+              checks: [
+                {
+                  command: 'true',
+                  exit_code: 0,
+                  passed: true,
+                  output_digest: sha256Text('ok'),
+                  output_excerpt: 'ok',
+                },
+              ],
+            } as never,
+          })
+        }
+        if (input.stage === 'review') {
+          const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+          if (!digest.ok) throw new Error(digest.error.detail)
+          return okUsage({
+            usage: ZERO_USAGE,
+            output: {
+              schema_version: '1.0',
+              stage: 'review',
+              status: 'completed',
+              summary: 'v1 review',
+              review: {
+                reviewed_commit: current,
+                diff_digest: digest.value,
+                findings: [],
+              },
+            } as never,
+          })
+        }
+        v1LandCalls += 1
+        const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+        return okUsage({
+          usage: ZERO_USAGE,
+          output: {
+            schema_version: '1.0',
+            stage: 'land',
+            status: 'completed',
+            summary: 'v1 land',
+            land: {
+              branch,
+              commit: current,
+              action_intent: {
+                kind: 'push_and_pr',
+                remote: 'origin',
+                pr_title: 'v1 pr',
+                pr_body: 'v1 body',
+              },
+            },
+          } as never,
+        })
+      },
+    }
+    for (let i = 0; i < 8; i++) {
+      const res = await tickManagedWorkflow(v1Worker, v1Seeded.workflowId, { inlineTicket: true })
+      if (!res.ok) throw new Error(res.error.detail)
+      if (res.value?.status === 'DONE') break
+    }
+    const v1Row = await asRole('keel_control', (c) =>
+      c.query<{ status: string }>('SELECT status FROM managed_workflow WHERE id=$1', [
+        v1Seeded.workflowId,
+      ]),
+    )
+    expect(v1Row.rows[0]?.status).toBe('DONE')
+    expect(v1PlanCalls).toBe(1)
+    expect(v1LandCalls).toBe(1)
+  })
+})

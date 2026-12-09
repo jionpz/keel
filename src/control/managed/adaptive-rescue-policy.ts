@@ -122,6 +122,13 @@ export interface IndependentBudgetLedger {
   readonly tokens: number | null
   readonly cost_usd: number | null
   readonly elapsed_ms: number
+  readonly active_execution_ms?: number
+  readonly external_wait_ms?: number
+  readonly human_wait_ms?: number
+  readonly mechanical_sync_count?: number
+  readonly intake_delivery_slo_ms?: number | null
+  readonly owner_hard_deadline_at?: string | null
+  readonly now_iso?: string
   readonly ci_reobserve_count: number
   readonly head_drift_count: number
   readonly code_rework_count: number
@@ -859,10 +866,11 @@ export function evaluateAdaptiveRescueBudget(input: {
     hardCaps.maxTokens === null || totalTokens === null
       ? null
       : Math.max(0, hardCaps.maxTokens - totalTokens)
+  const effectiveActiveDurationMs = input.ledger.active_execution_ms ?? input.ledger.elapsed_ms
   const remainingDurationMs =
     hardCaps.maxDurationMs === null
       ? null
-      : Math.max(0, hardCaps.maxDurationMs - input.ledger.elapsed_ms)
+      : Math.max(0, hardCaps.maxDurationMs - effectiveActiveDurationMs)
   const remainingCostRatio =
     hardCaps.maxCostUsd !== null && hardCaps.maxCostUsd > 0 && remainingCostUsd !== null
       ? remainingCostUsd / hardCaps.maxCostUsd
@@ -981,9 +989,22 @@ export function evaluateAdaptiveRescueBudget(input: {
       'owner_token_cap_exceeded',
     )
   }
-  if (hardCaps.maxDurationMs !== null && input.ledger.elapsed_ms >= hardCaps.maxDurationMs) {
+  if (
+    typeof input.ledger.owner_hard_deadline_at === 'string' &&
+    input.ledger.owner_hard_deadline_at.trim() !== ''
+  ) {
+    const deadlineMs = Date.parse(input.ledger.owner_hard_deadline_at)
+    const currentMs = input.ledger.now_iso ? Date.parse(input.ledger.now_iso) : Number.NaN
+    if (Number.isFinite(deadlineMs) && Number.isFinite(currentMs) && currentMs >= deadlineMs) {
+      return rejectExhausted(
+        `当前时刻 ${input.ledger.now_iso} 已超过所有者硬截止时间 ${input.ledger.owner_hard_deadline_at}`,
+        'owner_hard_deadline_exceeded',
+      )
+    }
+  }
+  if (hardCaps.maxDurationMs !== null && effectiveActiveDurationMs >= hardCaps.maxDurationMs) {
     return rejectExhausted(
-      `任务运行时长 ${input.ledger.elapsed_ms}ms 已达到所有者时间上限 ${hardCaps.maxDurationMs}ms`,
+      `任务主动执行时长 ${effectiveActiveDurationMs}ms 已达到所有者时间上限 ${hardCaps.maxDurationMs}ms`,
       'owner_duration_cap_exceeded',
     )
   }

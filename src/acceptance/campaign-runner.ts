@@ -8,8 +8,10 @@
  *   绝不使用 stub 伪造绿灯。
  */
 
+import { execFile } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { probeGitMergeProofCapability } from '../fact/git-merge-proof.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import type { ReleaseManifest } from '../generated/managed.js'
@@ -28,7 +30,79 @@ import {
   type CampaignScenarioStatus,
 } from './campaign-types.js'
 
+const execFileAsync = promisify(execFile)
 const BLOCKED_PRODUCTION_REPO_SLUGS = new Set(['jionpz/keel'])
+
+/**
+ * 探测真实受授权 Harness 就绪态：
+ * 既支持环境变量 API Key，也支持宿主机官方 CLI OAuth 登录态（`codex login status` / `claude auth status`）。
+ * 当调用方显式传入无 `PATH` 的隔离空 `env`（如负向单测）时不穿透宿主机全局凭据。
+ */
+export async function probeDefaultHarnessReadiness(
+  harnessName: string,
+  env: NodeJS.ProcessEnv,
+): Promise<{
+  readonly ready: boolean
+  readonly fingerprint: string | null
+  readonly reason?: string
+}> {
+  const normalized = harnessName.trim()
+  if (normalized === '') {
+    return {
+      ready: false,
+      fingerprint: null,
+      reason: '缺少真实受授权 Harness 或模型凭据（不允许以 stub 冒充真实验收）',
+    }
+  }
+  const hasModelKey = [
+    env.ANTHROPIC_API_KEY,
+    env.ANTHROPIC_AUTH_TOKEN,
+    env.OPENAI_API_KEY,
+    env.CODEX_API_KEY,
+    env.OPENCODE_API_KEY,
+    env.DEEPSEEK_API_KEY,
+  ].some((v) => typeof v === 'string' && v.trim() !== '')
+  if (hasModelKey) {
+    return {
+      ready: true,
+      fingerprint: `harness:${normalized}+env-key`,
+    }
+  }
+  if (typeof env.PATH !== 'string' || env.PATH.trim() === '') {
+    return {
+      ready: false,
+      fingerprint: null,
+      reason: '缺少真实受授权 Harness 或模型凭据（不允许以 stub 冒充真实验收）',
+    }
+  }
+  const lower = normalized.toLowerCase()
+  try {
+    if (lower === 'codex') {
+      const { stdout, stderr } = await execFileAsync('codex', ['login', 'status'], {
+        env,
+        timeout: 4_000,
+      })
+      if (/logged in/i.test(`${stdout}\n${stderr}`)) {
+        return { ready: true, fingerprint: `harness:${normalized}+cli-oauth` }
+      }
+    } else if (lower === 'claude' || lower === 'claude-code') {
+      const { stdout } = await execFileAsync('claude', ['auth', 'status'], {
+        env,
+        timeout: 4_000,
+      })
+      if (/"loggedIn"\s*:\s*true/i.test(stdout)) {
+        return { ready: true, fingerprint: `harness:${normalized}+cli-oauth` }
+      }
+    }
+  } catch {
+    // CLI 不存在或未登录时落入未就绪诊断
+  }
+  return {
+    ready: false,
+    fingerprint: null,
+    reason: `Harness (${normalized}) 未检测到环境变量密钥或宿主机 CLI OAuth 登录态`,
+  }
+}
 
 export function validateAcceptanceRepoTarget(
   rawRepoUrl: string | undefined,
@@ -241,18 +315,12 @@ export async function runAcceptanceCampaign(
       preflightBlockers.push(h.reason ?? '真实 Harness 未就绪或缺少模型凭据')
     }
   } else {
-    const hasModelKey = [
-      env.ANTHROPIC_API_KEY,
-      env.ANTHROPIC_AUTH_TOKEN,
-      env.OPENAI_API_KEY,
-      env.CODEX_API_KEY,
-      env.OPENCODE_API_KEY,
-      env.DEEPSEEK_API_KEY,
-    ].some((v) => typeof v === 'string' && v.trim() !== '')
-    if (harnessName === '' || !hasModelKey) {
-      preflightBlockers.push('缺少真实受授权 Harness 或模型凭据（不允许以 stub 冒充真实验收）')
-    } else {
-      harnessFingerprint = `harness:${harnessName}`
+    const probed = await probeDefaultHarnessReadiness(harnessName, env)
+    harnessFingerprint = probed.fingerprint
+    if (!probed.ready) {
+      preflightBlockers.push(
+        probed.reason ?? '缺少真实受授权 Harness 或模型凭据（不允许以 stub 冒充真实验收）',
+      )
     }
   }
 

@@ -488,6 +488,7 @@ export async function tryReuseStage(
   inputDigest: string,
   packageDigest: string | undefined,
   policyDigest?: string,
+  options?: { readonly keepClaimRunning?: boolean },
 ): Promise<Result<boolean>> {
   if (node === null || (stage !== 'verify' && stage !== 'review')) return ok(false)
   const diff = await diffDigest(claim.task.worktree_path, claim.task.baseline_commit, inputCommit)
@@ -562,12 +563,19 @@ export async function tryReuseStage(
           JSON.stringify(evidence.evidence),
         ],
       )
-      assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
-      await c.query(
-        `UPDATE managed_ticket_task SET status='READY',current_stage=$2,lease_token=NULL,
-           lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
-        [claim.task.id, nextStage],
-      )
+      if (options?.keepClaimRunning === true) {
+        await c.query(
+          `UPDATE managed_ticket_task SET current_stage=$2,last_error=NULL,updated_at=now() WHERE id=$1`,
+          [claim.task.id, nextStage],
+        )
+      } else {
+        assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
+        await c.query(
+          `UPDATE managed_ticket_task SET status='READY',current_stage=$2,lease_token=NULL,
+             lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
+          [claim.task.id, nextStage],
+        )
+      }
       await ticketEvent(c, claim.task.id, 'ManagedTicketEvidenceReused', {
         stageId,
         stage,
@@ -872,8 +880,10 @@ export async function failStage(
         ? `COALESCE(handoff,'{}'::jsonb)`
         : `COALESCE(handoff,'{}'::jsonb) - 'infra_backoff'`
     const nextHandoffExpr = patchKeys.length > 0 ? `${clearInfraSql} || $4::jsonb` : clearInfraSql
+    const refundInfraAttempt = !pause && infraBackoff !== undefined && infraBackoff.consecutive <= 6
+    const maxAttemptsSql = refundInfraAttempt ? ', max_attempts=LEAST(100, max_attempts + 1)' : ''
     await c.query(
-      `UPDATE managed_ticket_task SET status=$3,last_error=$2,
+      `UPDATE managed_ticket_task SET status=$3,last_error=$2${maxAttemptsSql},
          handoff=${nextHandoffExpr},
          lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
       patchKeys.length > 0

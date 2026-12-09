@@ -29,6 +29,7 @@
 | [0021](./0021-host-harness-execution-and-codex.md) | 退役执行器沙箱、归还用户 Harness 配置并接入 Codex | **Accepted** — 2026-12-05，Owner 明确授权 |
 | [0022](./0022-retire-ceremony-subsystems.md) | 退役 JT-01 独立调查、JT-05 记忆摘要、JT-07 试运行账本与自动化令牌通道 | **Accepted** — 2026-12-06，架构收敛 `slim-50` |
 | [0023](./0023-autonomy-first-runtime.md) | Autonomy First：从保守审批转向风险驱动的无人值守研发运行时 | **Proposed** — `#362` / `#363` 统一风险授权与高自治预设基线 |
+| [0024](./0024-ai-native-autonomous-cycle.md) | AI Native 极简自治闭环：自主工作轮次、天问主动协调、前置集成与可解释预算账本 | **Accepted** — 2026-12-09，`#428` 与 `jstack#187` |
 
 ## Status 语义
 

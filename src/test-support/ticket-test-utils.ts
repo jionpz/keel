@@ -80,8 +80,63 @@ export function fixtureToolPolicy(): ToolPolicyDocument {
   } as ToolPolicyDocument
 }
 
+export function fixtureAutonomousObligations(
+  stages: JstackTicketPackage['stages'],
+  completionTarget: 'branch_ready' | 'pr_ready' | 'merged',
+): NonNullable<JstackTicketPackage['obligations']> {
+  const byStage = new Map(stages.map((s) => [s.stage, s]))
+  const exec = byStage.get('execute')
+  const verify = byStage.get('verify')
+  const review = byStage.get('review')
+  const land = byStage.get('land')
+  if (!exec || !verify || !review || !land) throw new Error('missing fixture stages')
+  return {
+    recommended_order: ['execute', 'verify', 'review', 'land'],
+    author_turn: {
+      stage: 'execute',
+      provider: exec.provider,
+      tool_profile: exec.tool_profile ?? 'developer',
+      composable_capabilities: ['investigate', 'implement', 'self_test', 'self_repair'],
+      settlement: 'clean_worktree_commit_in_scope',
+      receipt_policy: 'optional_on_clean_commit',
+    },
+    independent_gates: [
+      {
+        stage: 'verify',
+        after: ['execute'],
+        provider: verify.provider,
+        tool_profile: verify.tool_profile ?? 'verifier',
+        gate: verify.gate,
+        fresh_context: true,
+        author_self_report_excluded: true,
+        allow_deterministic_project_contract: true,
+        required_reports_by_size: { XS: 1, S: 1, M: 1, L: 2, XL: 2 },
+      },
+      {
+        stage: 'review',
+        after: ['execute'],
+        provider: review.provider,
+        tool_profile: review.tool_profile ?? 'reviewer',
+        gate: review.gate,
+        fresh_context: true,
+        author_self_report_excluded: true,
+        parallel_with: ['verify'],
+      },
+    ],
+    delivery_settlement: {
+      stage: 'land',
+      after: ['verify', 'review'],
+      provider: land.provider,
+      tool_profile: land.tool_profile ?? 'releaser',
+      mode: 'deterministic_control',
+      completion_target: completionTarget,
+    },
+  }
+}
+
 export function fixtureTicketPackage(
   overrides: {
+    protocolVersion?: '1.0' | '2.0'
     ticketId?: string
     ticketTitle?: string
     ticketDescription?: string
@@ -99,6 +154,7 @@ export function fixtureTicketPackage(
     land?: string
   } = {},
 ): JstackTicketPackage {
+  const protocolVersion = overrides.protocolVersion ?? '1.0'
   const capabilityMode = overrides.capabilityMode ?? 'legacy'
   const includeMustStop = overrides.includeMustStop ?? capabilityMode !== 'needs-only'
   const includeMustStopSource =
@@ -161,8 +217,15 @@ export function fixtureTicketPackage(
     sha256: sha256Text(content),
     bytes: Buffer.byteLength(content),
   }))
+  const completionTarget = overrides.completionTarget ?? ('pr_ready' as const)
   const ticketPackage = {
-    protocol_version: '1.0' as const,
+    protocol_version: protocolVersion,
+    ...(protocolVersion === '2.0'
+      ? {
+          execution_model: 'autonomous_cycle' as const,
+          obligations: fixtureAutonomousObligations(stages, completionTarget),
+        }
+      : {}),
     workflow_id: 'jstack' as const,
     mode: 'ticket' as const,
     source_commit: 'fixture',
@@ -194,7 +257,7 @@ export function fixtureTicketPackage(
           },
         }
       : {}),
-    completion_target: overrides.completionTarget ?? ('pr_ready' as const),
+    completion_target: completionTarget,
     sources,
   }
   const digest = ticketPackageDigest({

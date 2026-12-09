@@ -25,7 +25,12 @@ import type { RoleId } from '../shared/ids.js'
 import { MANAGED_STAGE_CLEANUP_MS, MANAGED_STAGE_TIMEOUT_MS } from '../shared/managed-limits.js'
 import { extractJson } from './extract-json.js'
 import type { TimeoutStage } from './model-routing.js'
-import { parseToolPolicy, resolveNeedsToolPolicy, resolveToolPolicy } from './tool-policy.js'
+import {
+  parseToolPolicy,
+  resolveNeedsToolPolicy,
+  resolveTianwenReadOnlyNativeTools,
+  resolveToolPolicy,
+} from './tool-policy.js'
 
 const ROLE_MAP: Readonly<Record<string, RoleId>> = {
   developer: 'Developer',
@@ -239,6 +244,7 @@ export function ticketWorkerFromAdapter(
       input.signal,
     )
   }
+  const tianwenReadOnlyTools = resolveTianwenReadOnlyNativeTools(harness, toolInventory)
   const decide: ManagedTicketDecisionRunner = (input) =>
     runStructured<TianwenDecision>(
       adapter,
@@ -260,7 +266,7 @@ export function ticketWorkerFromAdapter(
         context: input.context,
         output_contract: { schema_ref: 'tianwen-decision', mode: 'post_validate' },
         permissions: {
-          allowed_tools: [],
+          allowed_tools: tianwenReadOnlyTools,
           mode: 'deny_unlisted',
         },
         limits: { wall_clock_s: MANAGED_STAGE_TIMEOUT_MS / 1000, budget_usd: null, max_turns: 20 },

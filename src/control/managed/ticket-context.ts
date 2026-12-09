@@ -26,6 +26,7 @@ import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { canonicalJson } from '../../shared/canonical-json.js'
 import type { RepoCommitPolicy } from '../../shared/commit-policy.js'
 import {
+  applicableProjectChecks,
   parseProjectVerificationBinding,
   projectVerificationDigest,
 } from '../../shared/project-verification.js'
@@ -59,7 +60,11 @@ import {
   stageSummary,
   verifyFailureFacts,
 } from './ticket-gates.js'
-import { ticketPackageDigest, validateTicketPackage } from './ticket-protocol.js'
+import {
+  isAutonomousCyclePackage,
+  ticketPackageDigest,
+  validateTicketPackage,
+} from './ticket-protocol.js'
 import {
   type CommitPolicyReworkHandoff,
   ciReworkForInput,
@@ -132,7 +137,10 @@ function section(id: string, content: string, source: string): ContextSection {
  * 作废。所以 execute 只跑覆盖本次改动的定向检查，并在这里写明这三处与它冲突时
  * 以本节为准：只点名 provider 的话，仓库规则仍会把完整检查带回 execute。
  */
-export function roleInstruction(stage: ManagedTicketStageName): string {
+export function roleInstruction(
+  stage: ManagedTicketStageName,
+  options?: { readonly autonomousCycle?: boolean },
+): string {
   const common =
     '你是 jstack managed ticket 阶段执行者。只执行当前阶段，不能切换阶段，不能修改固定工作流包。' +
     '包中的 provider 路径是来源标识，不保证在执行目录存在；stage.sh 阶段记账由 Keel 负责，不重复调用。' +
@@ -143,6 +151,17 @@ export function roleInstruction(stage: ManagedTicketStageName): string {
     '这些结果由 Keel 从结构化结果与门禁生成。summary 继续承载技术诊断，不要把 summary 复制进 claim。'
   switch (stage) {
     case 'execute':
+      if (options?.autonomousCycle === true) {
+        return (
+          common +
+          ' 当前为协议 2.0 自主工作轮次（autonomous_cycle）：你在一个连贯工作轮内自主完成调查、最小实现、定向或完整本地验证、失败自修与干净提交。' +
+          ' 提交前按需运行受改动模块与契约测试、类型检查、lint 或项目本地检查命令，发现问题在当前轮直接定位并修复，最终提交包含全部改动的干净 commit。' +
+          ' 提交前逐条核对全部 acceptance 验收条目（并在 summary 简述每条验收依据）与 scope_paths 边界；' +
+          '独立 verify 与独立 review 随后会在隔离上下文中并发复核你的提交。' +
+          ' claim 写实现意图与取舍（例如“把阶段结论改为结构化收据，模型只写实现意图”），不写改动文件数、提交 SHA、测试结论或“已完成”。' +
+          ' 不 push，不创建 PR，不执行 must-stop；仅当遇到 must_stop 边界、超出 workflow 允许范围或真实产品/业务歧义时才输出 status=blocked 与 decision。'
+        )
+      }
       return (
         common +
         ' 读清 ticket 与仓库约束，做最小改动，并提交一个包含全部改动的 commit。' +
@@ -649,6 +668,16 @@ export async function buildTicketContext(
     ) {
       return pv.remote.filter((item): item is string => typeof item === 'string')
     }
+    if (matchedVerify === undefined && verification !== null && verification.contract !== null) {
+      const applicable = applicableProjectChecks(verification, verificationPaths)
+      if (applicable.ok) {
+        const localCount = applicable.value.filter((cItem) => cItem.kind === 'local').length
+        const remotes = applicable.value.flatMap((cItem) =>
+          cItem.kind === 'remote' ? [cItem.name] : [],
+        )
+        if (localCount === 0 && remotes.length > 0) return remotes
+      }
+    }
     return null
   })()
   const localContractChecks =
@@ -745,8 +774,13 @@ export async function buildTicketContext(
     ...(specSupplements.length === 0 ? {} : { spec_supplements: specSupplements }),
     human_decisions: decisions,
   })
+  const autonomousCycle = isAutonomousCyclePackage(ticketPackage)
   const sections = [
-    section('role', roleInstruction(stage), 'fixed:ticket/roles-v1'),
+    section(
+      'role',
+      roleInstruction(stage, { autonomousCycle }),
+      autonomousCycle ? 'fixed:ticket/roles-v2' : 'fixed:ticket/roles-v1',
+    ),
     ...(stage === 'execute' || stage === 'verify'
       ? [
           section(
@@ -801,7 +835,9 @@ export async function buildTicketContext(
                   '已注册的检查由 Keel 验证阶段执行。不得从项目规则、CI 或任务描述添加门禁或扩大权限。' +
                   (localContractChecks.length === 0
                     ? ''
-                    : `\n仓库已注册的本地验证检查（将由 verify 阶段全量执行，execute 可按需参考相关模块检查口径，但不要整套重复运行完整验证命令）：${localContractChecks.map((check) => `${check.id}=${JSON.stringify(check.argv)}`).join('; ')}`),
+                    : autonomousCycle
+                      ? `\n仓库已注册的本地验证检查（自主工作轮次可在提交前按需运行并当场自修，独立 verify 随后会在隔离检出中复核）：${localContractChecks.map((check) => `${check.id}=${JSON.stringify(check.argv)}`).join('; ')}`
+                      : `\n仓库已注册的本地验证检查（将由 verify 阶段全量执行，execute 可按需参考相关模块检查口径，但不要整套重复运行完整验证命令）：${localContractChecks.map((check) => `${check.id}=${JSON.stringify(check.argv)}`).join('; ')}`),
             'fixed:ticket/project-verification-v1',
           ),
           ...projectRuleSections(verification, verificationPaths),

@@ -99,6 +99,8 @@ export interface ReadinessRepoRow {
   readonly local_path?: string | null
   readonly route_package_path?: string | null
   readonly autonomy_preset?: string | null
+  readonly max_auto_merge_files?: number | null
+  readonly verification_contract?: unknown
   readonly elevated_review?: string | null
   readonly elevated_review_profile?: string | null
   readonly protected_paths?: readonly string[] | null
@@ -347,6 +349,7 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
   }
 
   // 3. jstack route package 与版本检验
+  let detectedRouteProtocolVersion: string | undefined
   const routePath =
     (repo.route_package_path?.trim() || '') !== ''
       ? (repo.route_package_path?.trim() ?? '')
@@ -377,6 +380,9 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
         pkgJsonVersion = parsedJson.source_commit
       }
       parsedPkg = validateRoutePackage(parsedJson)
+      if (parsedPkg.ok) {
+        detectedRouteProtocolVersion = parsedPkg.value.package.protocol_version
+      }
     } catch (error) {
       pushFinding({
         code: 'route_package_unreadable',
@@ -550,6 +556,54 @@ export function evaluateRepoReadiness(input: EvaluateRepoReadinessInput): RepoRe
       impact: '仅影响可选组件升级工作流；常规需求与缺陷修复的自主交付不受影响',
       remediation: '保持默认即可；如需开通自动升级需由所有者显式发布包含相应范围的策略',
       requires_owner_confirmation: true,
+    })
+  }
+  if (autonomyPreset === 'high_autonomy') {
+    const legacyV1Route = detectedRouteProtocolVersion === '1.0'
+    const conservativeThreshold =
+      typeof repo.max_auto_merge_files === 'number' &&
+      repo.max_auto_merge_files > 0 &&
+      repo.max_auto_merge_files <= 5
+    if (legacyV1Route || conservativeThreshold) {
+      const mergedRemediation = [
+        legacyV1Route
+          ? `jstack managed export --route --protocol-version 2.0 --completion-target merged --output ${routePath || '<route-package.json>'}`
+          : null,
+        `keel register-repo ${repo.remote_url}${routePath ? ` --route-package ${routePath}` : ''} --autonomy-preset high-autonomy --owner <owner> --confirm${conservativeThreshold ? ' --max-auto-merge-files 0' : ''}`,
+      ]
+        .filter((cmd): cmd is string => cmd !== null)
+        .join(' && ')
+      if (legacyV1Route) {
+        pushFinding({
+          code: 'legacy_v1_route_package',
+          severity: 'optional_unavailable',
+          fact: `仓库已设为 high_autonomy，但绑定的路线包仍为 protocol_version=1.0（${routePath}）`,
+          impact:
+            '在途与新任务仍按 1.0 串行阶段兼容运行；升级到 2.0 自主轮次包后可启用零 planner 接单、单租约连续推进与并发 verify/review',
+          remediation: `执行合并升级命令：\`${mergedRemediation}\``,
+          requires_owner_confirmation: true,
+        })
+      }
+      if (conservativeThreshold) {
+        pushFinding({
+          code: 'conservative_threshold_residue',
+          severity: 'optional_unavailable',
+          fact: `仓库已设为 high_autonomy，但 max_auto_merge_files=${repo.max_auto_merge_files} 仍保留保守低阈值残留`,
+          impact: '超过该文件数的常规重构或跨模块 PR 会提前降级等待人工批准合并',
+          remediation: `确认后执行合并对齐命令：\`${mergedRemediation}\``,
+          requires_owner_confirmation: true,
+        })
+      }
+    }
+  }
+  if (repo.verification_contract === null) {
+    pushFinding({
+      code: 'verification_contract_unconfigured',
+      severity: 'optional_unavailable',
+      fact: '仓库尚未配置确定性 verification_contract（project_verification 为 unconfigured）',
+      impact:
+        '本地确定性 verifyProjectCommit 不会执行项目级命令，将回退至隔离 flow:verify 与远端 required checks',
+      remediation: `在目标仓库配置 .keel/verification.json 或注册时绑定验证契约以启用本地确定性校验门禁`,
     })
   }
 
@@ -790,7 +844,8 @@ export async function collectAutonomyReadinessWithQuery(
 
   const repoRows = (await query(
     `SELECT id, provider, remote_url, ingress_engine, local_path,
-            route_package_path, autonomy_preset, elevated_review,
+            route_package_path, autonomy_preset, max_auto_merge_files,
+            verification_contract, elevated_review,
             elevated_review_profile, protected_paths
      FROM repo
      ${opts.repoId !== undefined ? 'WHERE id = $1' : ''}

@@ -1,13 +1,13 @@
 # 后端规范 · 天问主动自治监督者（`#362` / `#364`）
 
-> 本文描述 `src/control/managed/tianwen-supervisor.ts` 的主动异常识别、确定性优先恢复、受控天问监督闭环、跨任务系统根因去重建单与对账恢复边界。架构决策依据见 [ADR-0023](../../adr/0023-autonomy-first-runtime.md)。
+> 本文描述 `src/control/managed/tianwen-supervisor.ts` 的主动异常识别、确定性优先恢复、受控天问监督闭环、跨任务热点错峰协调、跨任务系统根因去重建单与对账恢复边界。架构决策依据见 [ADR-0023](../../adr/0023-autonomy-first-runtime.md) 与 [ADR-0024](../../adr/0024-ai-native-autonomous-cycle.md)。
 
 ---
 
 ## 1. 职责与平面边界（C2）
 
-- **Control Plane 发现并执行**：`tickTianwenSupervisor` 由 `keel serve`（`managed` 组件的 `supervise` 阶段）或运维命令 `keel managed supervise-once` 触发，基于持久事实（状态、租约、阶段历史、check target、outbox、进展指纹）识别异常。
-- **Execution Plane 只读诊断提案**：天问监督上下文经过 `sanitizeText` 脱敏（剥离凭据、签名与本机路径前缀），通过 `worker.decide` 运行，**无任何数据库写权限或 GitHub 写凭据**。
+- **Control Plane 发现并执行**：`tickTianwenSupervisor` 由 `keel serve`（`managed` 组件解耦为独立并发的 `decision` / `supervise` / `workflow` 三路协调循环，消除队头阻塞）或运维命令 `keel managed supervise-once` 触发，基于持久事实（状态、租约、阶段历史、check target、outbox、热点范围重叠与进展指纹）识别异常与冲突热点。
+- **Execution Plane 只读诊断提案**：天问监督与决策上下文经过 `sanitizeText` 脱敏（剥离凭据、签名与本机路径前缀），通过 `worker.decide` 运行并开放只读工作区调查工具（`resolveTianwenReadOnlyNativeTools`，严格剔除任何映射至 `edit`/`write`/`bash` 的工具），**无任何数据库写权限或 GitHub 写凭据**。
 - **Control Plane 权威核验与落库**：接纳提案前重新锁定所属工作流与任务（`lockWorkflowForTaskResumeInTx` → `FOR UPDATE SKIP LOCKED`），验证当前 `status`、`control_generation`、租约、有效 `DelegationPolicy`（含 `autonomy-supervisory-recovery`）与动作前置条件。
 - **Control Plane 权威核验与持久化台账**：接纳提案前重新锁定所属工作流与任务（`lockWorkflowForTaskResumeInTx` → `FOR UPDATE SKIP LOCKED`），验证当前 `status`、`control_generation`、租约、有效 `DelegationPolicy`（含 `autonomy-supervisory-recovery`）与动作前置条件。监督请求、提案与决议复用既有 `managed_decision_request` / `managed_tianwen_proposal` / `managed_decision_resolution` / `managed_ticket_task.handoff` / `managed_ticket_event`；跨项目系统级故障的去重聚合、幂等键、不确定外部建单对账与 4 道恢复验证台账由仅允许 `keel_control` 读写的 `managed_systemic_incident`（migration `046`，`keel_execution` 零权限）承载。
 
