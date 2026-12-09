@@ -99,6 +99,7 @@ export interface PollIssueInput {
     readonly scopePaths: readonly string[]
     readonly worktreeRoot?: string
     readonly redrive?: ManagedRedriveCandidate
+    readonly operatorRedrive?: true
   }
 }
 

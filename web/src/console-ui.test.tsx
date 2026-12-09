@@ -1672,6 +1672,14 @@ describe('三栏工作台、父子树与关键用户交互', () => {
           autonomy: {
             protocol_version: 'keel-autonomy-eval-v2',
             verdict: 'INSUFFICIENT_SAMPLE',
+            merged_original_issues: {
+              production_all_issues: {
+                matured: 0,
+                unmatured: 2,
+                on_time_unattended: 0,
+                on_time_rate: null,
+              },
+            },
             window: { start: NOW_ISO, end: NOW_ISO, duration_days: 30 },
             authorized_cohort: cohortMetrics,
             all_tasks: cohortMetrics,
@@ -1721,7 +1729,8 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     )
 
     const panel = screen.getByTestId('autonomy-readiness-panel')
-    expect(panel.textContent).toContain('99% 自治就绪度')
+    expect(panel.textContent).toContain('生产 Issue 按期无人合并率')
+    expect(panel.textContent).toContain('暂无到期样本')
     expect(panel.textContent).toContain('样本积累中')
     expect(panel.textContent).toContain('90.0%')
     expect(panel.textContent).toContain('75.0%')
@@ -1750,6 +1759,14 @@ describe('三栏工作台、父子树与关键用户交互', () => {
           autonomy: {
             protocol_version: 'keel-autonomy-eval-v2',
             verdict: 'BELOW_TARGET',
+            merged_original_issues: {
+              production_all_issues: {
+                matured: 25,
+                unmatured: 0,
+                on_time_unattended: 0,
+                on_time_rate: 0,
+              },
+            },
             single_version_certification: {
               certification_mode: 'target_release',
               target_release: '0.9.0',
@@ -1780,6 +1797,9 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       />,
     )
     const redlinePanel = screen.getByTestId('autonomy-readiness-panel')
+    expect(redlinePanel.textContent).toContain('0.0%')
+    expect(redlinePanel.textContent).toContain('0/25 到期')
+    expect(redlinePanel.textContent).toContain('按接单目标的交付评测')
     expect(redlinePanel.textContent).toContain('3 项阻断')
     expect(redlinePanel.textContent).toContain('卡死 1 · 越权 1 · 门禁绕过 1')
     expect(redlinePanel.textContent).toContain('0.9.0 · 点估计≥99% · CI下界未达99%')

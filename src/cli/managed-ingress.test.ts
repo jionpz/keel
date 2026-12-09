@@ -630,6 +630,13 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       expect(rows[0]).toMatchObject({ id: firstId, status: 'CANCELLED' })
       expect(rows[1]?.status).toBe('ROUTING')
       expect(rows[1]?.request).toContain('PR #5')
+      const cancellation = await asRole('keel_control', (c) =>
+        c.query(
+          "SELECT payload FROM managed_workflow_event WHERE workflow_id=$1 AND type='ManagedWorkflowCancelled'",
+          [firstId],
+        ),
+      )
+      expect(cancellation.rows[0]?.payload).toMatchObject({ automated: true })
       expect(await findManagedIssueWorkflowStatus(f.repoId, 'acme/demo#7')).toBe('ROUTING')
     })
 

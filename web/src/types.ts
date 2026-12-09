@@ -620,6 +620,14 @@ export interface StatsVersionCohortSummary {
 export interface StatsAutonomySummary {
   readonly protocol_version?: string
   readonly verdict: 'PASSED' | 'BELOW_TARGET' | 'INSUFFICIENT_SAMPLE'
+  readonly merged_original_issues?: {
+    readonly production_all_issues: {
+      readonly matured: number
+      readonly unmatured: number
+      readonly on_time_unattended: number
+      readonly on_time_rate: number | null
+    }
+  }
   readonly single_version_certification?: StatsSingleVersionCertification
   readonly version_cohorts?: readonly StatsVersionCohortSummary[]
   readonly window: {

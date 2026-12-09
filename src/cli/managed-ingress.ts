@@ -300,6 +300,7 @@ export async function cancelManagedIssueWorkflow(
     gv,
     `GitHub issue 已关闭（closed_at=${issue.closedAt ?? 'unknown'}）`,
     now,
+    { automated: true },
   )
   if (!cancelled.ok) {
     if (cancelled.error.kind === 'CONFLICT') {
@@ -473,7 +474,7 @@ export async function runManagedIssue(
         gv,
         releaseReason,
         now,
-        { allowSucceededActions: true },
+        { allowSucceededActions: true, automated: true },
       )
       if (!cancelled.ok) {
         if (cancelled.error.kind === 'CONFLICT') return ok({ created: false })
@@ -512,6 +513,7 @@ export async function runManagedIssue(
     scopePaths: m.scopePaths,
     worktreeRoot: m.worktreeRoot ?? join(resolveKeelHome(), 'workflows', input.repoId),
     externalIssue: m.externalRef,
+    ...(m.operatorRedrive ? { operatorRedrive: true } : {}),
     intakeIssueBodyDigest,
   })
   if (!created.ok) {

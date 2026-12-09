@@ -661,6 +661,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
             repoId: repo.id,
             label: repo.issue_label,
             managed: {
+              operatorRedrive: true,
               externalRef,
               issueNumber,
               remoteUrl: repo.remote_url,

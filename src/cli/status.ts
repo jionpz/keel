@@ -104,12 +104,18 @@ function printRepoQueueStatus(
     const auth = autonomy.cohorts.authorized_cohort
     const allStuck = autonomy.cohorts.all_tasks.permanently_stuck_tasks.count
     const svc = autonomy.single_version_certification
+    const merges = autonomy.merged_original_issues.production_all_issues
+    const mergeRate =
+      merges.on_time_rate === null ? '无到期样本' : `${(merges.on_time_rate * 100).toFixed(1)}%`
     const rtId = readRuntimeIdentity()
     console.log(
       `  runtime: version=${rtId.version} commit=${rtId.sourceCommit?.slice(0, 8) ?? '—'} digest=${rtId.runtimeDigest ?? '—'} manifest=${rtId.manifestStatus}`,
     )
     console.log(
-      `  autonomy: verdict=${autonomy.verdict} release=${svc.target_release ?? '—'} certified=${svc.certified} authorized=${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(1)}%) interventions_per_100=${auth.human_interventions_per_100_tasks} stuck=${allStuck} actionable_human=${autonomy.actionable_human_items.length}`,
+      `  production_issue_merges: on_time_unattended=${merges.on_time_unattended}/${merges.matured} (${mergeRate}) unmatured=${merges.unmatured}`,
+    )
+    console.log(
+      `  autonomy: verdict=${autonomy.verdict} scope=${autonomy.verdict_scope} release=${svc.target_release ?? '—'} certified=${svc.certified} authorized=${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(1)}%) interventions_per_100=${auth.human_interventions_per_100_tasks} stuck=${allStuck} actionable_human=${autonomy.actionable_human_items.length}`,
     )
   }
   printActiveItems('running', queue.running)

@@ -19,6 +19,8 @@ import {
   type AutonomyEvaluationReport,
   determineIntakeCohort,
   evaluateAutonomyProductionReadiness,
+  formatAutonomyReportText,
+  formatAutonomyTrialReportMarkdown,
   UNKNOWN_RUNTIME_VERSION,
 } from './autonomy-evaluation.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
@@ -446,6 +448,36 @@ describe('PR 7 (#389): 单版本生产自治认证与严谨统计学边界', () 
       })
     }
     await seedBatchTasks(repo300, specs300)
+    // 每张分支交付票绑定一个独立原始 Issue，通用 PASSED 仍须同时报告零个 merged 样本。
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `INSERT INTO managed_workflow(id,repo_id,package_digest,repo_config_digest,baseline_commit,
+           worktree_root,request,scope_paths,external_issue,completion_target,status,current_graph_version,created_at,updated_at)
+         SELECT id,repo_id,package_digest,package_digest,baseline_commit,worktree_path,ticket_title,
+           '["src"]',ticket_id,completion_target,'DONE',1,created_at,updated_at
+         FROM managed_ticket_task WHERE repo_id=$1`,
+        [repo300.repoId],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_event(workflow_id,type,payload,occurred_at)
+         SELECT id,'ManagedWorkflowBound',jsonb_build_object('intakeAutonomyCohort',
+           (handoff->'intake_autonomy_cohort') || '{"task_kind":"managed_workflow"}'),created_at
+         FROM managed_ticket_task WHERE repo_id=$1`,
+        [repo300.repoId],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_graph(workflow_id,version,plan_digest,plan,created_at,committed_at)
+         SELECT id,1,package_digest,'{}',created_at,created_at FROM managed_workflow WHERE repo_id=$1`,
+        [repo300.repoId],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_node(id,workflow_id,graph_version,node_key,ticket_id,ticket_title,ticket_size,
+           depends_on,scope_paths,acceptance,status,ticket_task_id,created_at,updated_at)
+         SELECT gen_random_uuid(),id,1,'work',ticket_id,ticket_title,'S','[]','["src"]','["ok"]',
+           'ARCHIVED',id,created_at,updated_at FROM managed_ticket_task WHERE repo_id=$1`,
+        [repo300.repoId],
+      )
+    })
 
     const report300 = await evaluateAutonomyProductionReadiness({
       repoId: repo300.repoId,
@@ -454,6 +486,19 @@ describe('PR 7 (#389): 单版本生产自治认证与严谨统计学边界', () 
       now: () => new Date(baseMs).toISOString(),
     })
     expect(report300.verdict).toBe('PASSED')
+    expect(report300.verdict_scope).toBe('per_completion_target')
+    expect(report300.provenance_and_coverage.observed_span_basis).toBe('task_activity')
+    expect(report300.merged_original_issues).toMatchObject({
+      intake_targets: { branch_ready: 300, pr_ready: 0, merged: 0 },
+      all_issues: { matured: 300, on_time_unattended: 0, eventual_rate: 0 },
+      authorized_cohort: { matured: 0, on_time_rate: null },
+    })
+    for (const format of [formatAutonomyReportText, formatAutonomyTrialReportMarkdown]) {
+      const rendered = format(report300)
+      expect(rendered).toContain('按期无人合并 0/300')
+      expect(rendered).toContain('按期无人合并 0/0')
+      expect(rendered).toContain('未测运行可用性')
+    }
     expect(report300.single_version_certification.point_estimate_met).toBe(true)
     expect(report300.single_version_certification.wilson_95_ci_lower_bound_met).toBe(false)
     expect(

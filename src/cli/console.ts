@@ -1515,6 +1515,8 @@ export function createConsoleHandler(
                 autonomy: {
                   protocol_version: autonomyReport.protocol_version,
                   verdict: autonomyReport.verdict,
+                  verdict_scope: autonomyReport.verdict_scope,
+                  merged_original_issues: autonomyReport.merged_original_issues,
                   single_version_certification: autonomyReport.single_version_certification,
                   version_cohorts: autonomyReport.version_cohorts.map((v) => ({
                     release_key: v.release_key,

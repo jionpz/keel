@@ -94,6 +94,7 @@ export interface CreateManagedWorkflowOptions {
   readonly worktreeRoot: string
   readonly externalIssue?: string
   readonly intakeIssueBodyDigest?: string
+  readonly operatorRedrive?: true
 }
 
 export interface ManagedWorkflowProjection {
@@ -368,6 +369,7 @@ export async function createManagedWorkflow(
         externalIssue: externalIssue ?? null,
         completionTarget: validated.value.package.completion_target,
         intakeAutonomyCohort,
+        ...(options.operatorRedrive ? { operatorRedrive: true } : {}),
       })
       await enqueueManagedWorkflowWriteback(c, {
         workflowId: id,
