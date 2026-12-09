@@ -250,7 +250,7 @@ function WorkflowDagGraph({
             markerHeight="6"
             orient="auto-start-reverse"
           >
-            <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--keel-emerald)" />
+            <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--keel-done)" />
           </marker>
         </defs>
 
@@ -263,7 +263,7 @@ function WorkflowDagGraph({
               key={edge.id}
               d={d}
               fill="none"
-              stroke={edge.done ? 'var(--keel-emerald)' : 'var(--keel-border-strong)'}
+              stroke={edge.done ? 'var(--keel-done)' : 'var(--keel-border-strong)'}
               strokeWidth={1.6}
               markerEnd={edge.done ? 'url(#keel-dag-arrow-done)' : 'url(#keel-dag-arrow)'}
             />

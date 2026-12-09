@@ -1149,7 +1149,14 @@ button {
   inset: 0;
   border-radius: 50%;
   background: inherit;
-  animation: keel-ring-pulse var(--dur-pulse) var(--ease-in-out) infinite;
+}
+
+/* 脉冲只在用户未要求减少动态效果时声明，避免被导入顺序覆盖 */
+@media (prefers-reduced-motion: no-preference) {
+  .keel-status-dot.running::after,
+  .keel-status-dot.waiting::after {
+    animation: keel-ring-pulse var(--dur-pulse) var(--ease-in-out) infinite;
+  }
 }
 
 .keel-tree-children,
@@ -1173,25 +1180,25 @@ button {
 }
 
 /* 状态标签：文字/底/边映射到 Keel 的 ink/wash/border，保证小字 ≥4.5:1 */
-.ant-tag.ant-tag-success:not(.ant-tag-disabled).ant-tag-outlined {
+.ant-tag.ant-tag-success:not(.ant-tag-disabled) {
   color: var(--keel-success-ink);
   background-color: var(--keel-success-wash);
   border-color: var(--keel-success-border);
 }
 
-.ant-tag.ant-tag-processing:not(.ant-tag-disabled).ant-tag-outlined {
+.ant-tag.ant-tag-processing:not(.ant-tag-disabled) {
   color: var(--keel-blue-ink);
   background-color: var(--keel-blue-wash);
   border-color: var(--keel-blue-border);
 }
 
-.ant-tag.ant-tag-warning:not(.ant-tag-disabled).ant-tag-outlined {
+.ant-tag.ant-tag-warning:not(.ant-tag-disabled) {
   color: var(--keel-amber-ink);
   background-color: var(--keel-amber-wash);
   border-color: var(--keel-amber-border);
 }
 
-.ant-tag.ant-tag-error:not(.ant-tag-disabled).ant-tag-outlined {
+.ant-tag.ant-tag-error:not(.ant-tag-disabled) {
   color: var(--keel-red-ink);
   background-color: var(--keel-red-wash);
   border-color: var(--keel-red-border);

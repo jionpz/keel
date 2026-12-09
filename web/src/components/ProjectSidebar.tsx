@@ -89,7 +89,7 @@ function renderItemInlineBadges(item: WorkItem) {
 
   const prDotColor =
     checkSt === 'READY'
-      ? 'var(--keel-emerald)'
+      ? 'var(--keel-success)'
       : checkSt === 'FAILED'
         ? 'var(--keel-red)'
         : checkSt === 'CHECKING' || checkSt === 'PENDING'
