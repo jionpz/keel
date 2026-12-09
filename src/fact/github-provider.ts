@@ -323,7 +323,11 @@ interface RawPullRequest {
   readonly mergeable?: boolean | null
   readonly mergeable_state?: string | null
   readonly closed_at?: string | null
-  readonly head?: { readonly ref?: string; readonly sha?: string }
+  readonly head?: {
+    readonly ref?: string
+    readonly sha?: string
+    readonly repo?: { readonly full_name?: string } | null
+  }
   readonly base?: { readonly ref?: string; readonly sha?: string }
 }
 
@@ -804,20 +808,98 @@ export class GitHubProvider
    * 导致幂等查询永远落空、重复调用撞 422。
    */
   private async findExistingPr(
-    target: RemoteTarget,
-    slug: string,
-    headBranch: string,
+    target: ParsedRemote,
+    input: PullRequestInput,
   ): Promise<Result<PullRequestInfo | null>> {
-    const owner = slug.split('/')[0] ?? slug
-    const r = await this.request(
-      target,
-      `/repos/${slug}/pulls?head=${encodeURIComponent(owner)}:${encodeURIComponent(headBranch)}&state=open`,
+    const slug = `${target.owner}/${target.repo}`
+    const sha = input.expectedHeadSha
+    if (sha !== undefined && !validHeadSha(sha))
+      return err(makeError('SCHEMA_VIOLATION', 'PR intent 的 expectedHeadSha 无效'))
+    const query = new URLSearchParams({
+      head: `${target.owner}:${input.headBranch}`,
+      base: input.baseBranch,
+      state: sha === undefined ? 'open' : 'all',
+      per_page: String(LIST_PAGE_SIZE),
+    })
+    let open: Result<PullRequestInfo> | null = null
+    for (let page = 1; page <= LIST_MAX_PAGES; page++) {
+      query.set('page', String(page))
+      const r = await this.request(target, `/repos/${slug}/pulls?${query}`)
+      if (!r.ok) return r
+      if (r.value.status !== 200 || !Array.isArray(r.value.json))
+        return err(makeError('PROTOCOL_ERROR', 'GitHub PR 列表响应异常'))
+      const prs: readonly RawPullRequest[] = r.value.json
+      for (const pr of prs) {
+        if (!positiveId(pr?.number))
+          return err(makeError('PROTOCOL_ERROR', 'GitHub PR 列表缺少准确编号'))
+        const existing = {
+          number: pr.number,
+          url: pr.html_url ?? pullRequestUrlFor(target, pr.number),
+          created: false,
+        }
+        if (sha === undefined) return ok(existing)
+        if (!isOpenState(pr.state) || !pr.head?.ref || !pr.base?.ref || !validHeadSha(pr.head.sha))
+          return err(makeError('PROTOCOL_ERROR', `PR #${pr.number} 缺少状态或分支绑定`))
+        if (pr.head.ref !== input.headBranch || pr.base.ref !== input.baseBranch) continue
+        if (pr.state === 'closed' && (pr.head.sha !== sha || pr.merged_at === null)) continue
+        const sourceRepo = pr.head.repo?.full_name
+        if (typeof sourceRepo !== 'string' || !sourceRepo)
+          return err(makeError('STALE_EVIDENCE', `PR #${pr.number} 缺少来源仓库`))
+        if (sourceRepo.toLowerCase() !== slug.toLowerCase()) continue
+        if (pr.state === 'open') {
+          open =
+            pr.head.sha === sha
+              ? ok(existing)
+              : err(makeError('CONFLICT', `开放 PR #${pr.number} 的 head 与 intent 不一致`))
+          continue
+        }
+        const delivered = await this.mergedDeliveryOnBase(target, input, pr.number)
+        if (!delivered.ok) return delivered
+        if (delivered.value) return ok(existing)
+      }
+      if (!r.value.hasNextPage && prs.length < LIST_PAGE_SIZE) return open ?? ok(null)
+    }
+    return err(makeError('STALE_EVIDENCE', 'PR 列表超过分页上限，无法确认是否已经交付'))
+  }
+
+  private async mergedDeliveryOnBase(
+    target: ParsedRemote,
+    input: PullRequestInput,
+    number: number,
+  ): Promise<Result<boolean>> {
+    const detail = await this.getPullRequest({
+      repoId: input.repoId,
+      remoteUrl: input.remoteUrl,
+      number,
+    })
+    if (!detail.ok) return detail
+    const pr = detail.value
+    if (
+      pr.state !== 'closed' ||
+      pr.headSha !== input.expectedHeadSha ||
+      pr.headBranch !== input.headBranch ||
+      pr.baseBranch !== input.baseBranch
     )
-    if (!r.ok) return r
-    const list = r.value.json as { number: number; html_url: string }[] | null
-    const existing = Array.isArray(list) ? list[0] : undefined
-    if (existing === undefined) return ok(null)
-    return ok({ number: existing.number, url: existing.html_url, created: false })
+      return err(makeError('STALE_EVIDENCE', `历史 PR #${number} 的交付绑定已变化`))
+    if (!pr.merged) return ok(false)
+    if (!validHeadSha(pr.mergeSha))
+      return err(makeError('STALE_EVIDENCE', `已合并 PR #${number} 缺少合并 SHA`))
+    const comparison = await this.request(
+      target,
+      `/repos/${target.owner}/${target.repo}/compare/${pr.mergeSha}...${encodeURIComponent(input.baseBranch)}?per_page=1`,
+    )
+    if (!comparison.ok) return comparison
+    const body = comparison.value.json
+    if (
+      comparison.value.status === 200 &&
+      typeof body === 'object' &&
+      body !== null &&
+      'status' in body
+    ) {
+      if (body.status === 'ahead' || body.status === 'identical') return ok(true)
+      if (body.status === 'behind' || body.status === 'diverged') return ok(false)
+    }
+    return err(makeError('STALE_EVIDENCE', `无法核实目标分支是否包含 PR #${number} 的合并提交`))
   }
 
   async createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>> {
@@ -831,7 +913,7 @@ export class GitHubProvider
     const { owner, repo } = parsed.value
     const slug = `${owner}/${repo}`
 
-    const existing = await this.findExistingPr(parsed.value, slug, input.headBranch)
+    const existing = await this.findExistingPr(parsed.value, input)
     if (!existing.ok) return existing
     if (existing.value !== null) return ok(existing.value)
 

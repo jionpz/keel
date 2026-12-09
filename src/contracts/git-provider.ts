@@ -19,6 +19,8 @@ export interface PullRequestInput {
    * 幂等查询按 `owner:branch` 过滤,GitHub 只在 head 分支可解析时返回已有 PR。
    */
   readonly headBranch: string
+  /** 已推送的 intent 提交；提供时可找回相同交付已合并的 PR。 */
+  readonly expectedHeadSha?: string
   readonly title: string
   readonly body: string
 }

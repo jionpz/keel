@@ -224,13 +224,16 @@ function createFakeGitHub(originBare: string) {
         const state = url.searchParams.get('state') ?? 'open'
         const branch = headParam.includes(':') ? headParam.split(':').slice(1).join(':') : headParam
         const matched = prs
-          .filter((pr) => pr.state === state && (branch === '' || pr.headRef === branch))
+          .filter(
+            (pr) =>
+              (state === 'all' || pr.state === state) && (branch === '' || pr.headRef === branch),
+          )
           .map((pr) => ({
             number: pr.number,
             html_url: pr.html_url,
             state: pr.state,
             merged: pr.merged,
-            head: { ref: pr.headRef, sha: pr.headSha },
+            head: { ref: pr.headRef, sha: pr.headSha, repo: { full_name: 'acme/widget' } },
             base: { ref: pr.baseRef },
           }))
         return respond(200, matched)

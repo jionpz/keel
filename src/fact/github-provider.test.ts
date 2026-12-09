@@ -550,6 +550,121 @@ describe('createPullRequest 幂等', () => {
     expect(post).not.toHaveBeenCalled()
   })
 
+  const boundInput = {
+    repoId: 'r1',
+    remoteUrl: REMOTE,
+    baseBranch: 'main',
+    headBranch: 'ai/task-abc',
+    expectedHeadSha: 'a'.repeat(40),
+    title: 'fix: 修正队列',
+    body: '重试同一交付',
+  }
+  const mergedPr = {
+    number: 3,
+    html_url: `${REMOTE}/pull/3`,
+    state: 'closed',
+    merged: true,
+    merged_at: '2026-11-01T10:00:00Z',
+    merge_commit_sha: 'b'.repeat(40),
+    head: {
+      ref: boundInput.headBranch,
+      sha: boundInput.expectedHeadSha,
+      repo: { full_name: 'acme/widget' },
+    },
+    base: { ref: boundInput.baseBranch },
+  }
+
+  it('同一交付已合并时翻页找回原 PR，重试不再创建', async () => {
+    routes.set(
+      routeKey('GET', `/repos/acme/widget/compare/${mergedPr.merge_commit_sha}...main`),
+      () => ({ status: 200, json: { status: 'ahead' } }),
+    )
+    const pages: string[] = []
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls/3'), () => ({
+      status: 200,
+      json: mergedPr,
+    }))
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls'), (req) => {
+      const q = new URL(req.url ?? '', REMOTE).searchParams
+      pages.push(q.get('page') ?? '1')
+      if (
+        q.get('head') !== 'acme:ai/task-abc' ||
+        q.get('base') !== 'main' ||
+        q.get('state') !== 'all'
+      )
+        return { status: 200, json: [] }
+      if (q.get('page') === '2') return { status: 200, json: [mergedPr] }
+      return {
+        status: 200,
+        json: [{ ...mergedPr, number: 9, state: 'open', merged: false, merged_at: null }],
+        headers: { Link: '<next>; rel="next"' },
+      }
+    })
+    const post = vi.fn(() => ({ status: 201, json: { number: 4, html_url: `${REMOTE}/pull/4` } }))
+    routes.set(routeKey('POST', '/repos/acme/widget/pulls'), post)
+    expect(await provider().createPullRequest(boundInput)).toEqual({
+      ok: true,
+      value: { number: 3, url: mergedPr.html_url, created: false },
+    })
+    expect(pages).toEqual(['1', '2'])
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it('新提交、其他分支或仓库以及未合并关闭的历史 PR 不阻止新交付', async () => {
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls'), () => ({
+      status: 200,
+      json: [
+        { ...mergedPr, head: { ...mergedPr.head, sha: 'c'.repeat(40) } },
+        { ...mergedPr, base: { ref: 'stable' } },
+        { ...mergedPr, head: { ...mergedPr.head, ref: 'ai/other' } },
+        { ...mergedPr, head: { ...mergedPr.head, repo: { full_name: 'acme/other' } } },
+        { ...mergedPr, merged: false, merged_at: null },
+      ],
+    }))
+    const post = vi.fn(() => ({ status: 201, json: { number: 4, html_url: `${REMOTE}/pull/4` } }))
+    routes.set(routeKey('POST', '/repos/acme/widget/pulls'), post)
+    expect(await provider().createPullRequest(boundInput)).toEqual({
+      ok: true,
+      value: { number: 4, url: `${REMOTE}/pull/4`, created: true },
+    })
+    expect(post).toHaveBeenCalledOnce()
+  })
+
+  it('旧合并提交已不在目标基线时允许新交付', async () => {
+    routes.set(
+      routeKey('GET', `/repos/acme/widget/compare/${mergedPr.merge_commit_sha}...main`),
+      () => ({ status: 200, json: { status: 'diverged' } }),
+    )
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls/3'), () => ({
+      status: 200,
+      json: mergedPr,
+    }))
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls'), () => ({
+      status: 200,
+      json: [mergedPr],
+    }))
+    routes.set(routeKey('POST', '/repos/acme/widget/pulls'), () => ({
+      status: 201,
+      json: { number: 4, html_url: `${REMOTE}/pull/4` },
+    }))
+    expect(await provider().createPullRequest(boundInput)).toMatchObject({
+      ok: true,
+      value: { number: 4, created: true },
+    })
+  })
+
+  it('历史合并候选无法核实时保留错误，禁止盲目创建', async () => {
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls/3'), () => ({ status: 503, json: {} }))
+    routes.set(routeKey('GET', '/repos/acme/widget/pulls'), () => ({
+      status: 200,
+      json: [mergedPr],
+    }))
+    const post = vi.fn(() => ({ status: 201, json: { number: 4, html_url: `${REMOTE}/pull/4` } }))
+    routes.set(routeKey('POST', '/repos/acme/widget/pulls'), post)
+    expect(await provider().createPullRequest(boundInput)).toMatchObject({ ok: false })
+    expect(post).not.toHaveBeenCalled()
+  })
+
   it('非 ai/* 分支直接拒绝 —— PERMISSION_DENIED,不发任何请求', async () => {
     const r = await provider().createPullRequest({
       repoId: 'r1',
