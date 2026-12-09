@@ -1254,6 +1254,6 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
     expect(codes).toContain('verification_contract_unconfigured')
     const v1Finding = readiness.findings.find((f) => f.code === 'legacy_v1_route_package')
     expect(v1Finding?.remediation).toContain('--protocol-version 2.0')
-    expect(v1Finding?.remediation).toContain('--max-auto-merge-files 20')
+    expect(v1Finding?.remediation).toContain('--max-auto-merge-files 0')
   })
 })
