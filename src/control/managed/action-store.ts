@@ -1281,7 +1281,18 @@ export async function retryAction(
     }
     const resumeStatus = intent.action === 'merge_pr' ? 'MERGING' : 'WAITING_GATEWAY'
     await c.query(
-      `UPDATE managed_ticket_task SET status=$3,last_error=NULL,updated_at=$1
+      `UPDATE managed_decision_request
+       SET status='SUPERSEDED'
+       WHERE managed_ticket_task_id=$1 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')`,
+      [intent.task_id],
+    )
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET status=$3,
+           pending_decision_id=NULL,
+           pending_decision_revision=NULL,
+           last_error=NULL,
+           updated_at=$1
        WHERE id=$2`,
       [now, intent.task_id, resumeStatus],
     )
