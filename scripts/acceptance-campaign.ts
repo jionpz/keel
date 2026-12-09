@@ -10,7 +10,6 @@ import {
   formatAcceptanceCampaignMarkdown,
   runAcceptanceCampaign,
 } from '../src/acceptance/campaign-runner.js'
-import type { CampaignScenarioId } from '../src/acceptance/campaign-types.js'
 
 const { values } = parseArgs({
   args: process.argv.slice(2),
@@ -34,10 +33,10 @@ const { values } = parseArgs({
 const parsedScenarios =
   values.scenarios === 'all'
     ? 'all'
-    : (values.scenarios
+    : values.scenarios
         .split(',')
         .map((s) => s.trim())
-        .filter((s) => s.length > 0) as CampaignScenarioId[])
+        .filter((s) => s.length > 0)
 
 const report = await runAcceptanceCampaign({
   ...(values.repo ? { acceptanceRepo: values.repo } : {}),

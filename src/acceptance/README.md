@@ -32,7 +32,7 @@ pnpm run check:package
 
 ### 2. 隔离环境无人值守验收战役
 
-战役拒绝直接在生产业务仓库运行，并严格绑定安装目录下的 `RELEASE_MANIFEST.json`、GitHub 写凭据与已授权真实 Harness：
+下面的 CLI 校验隔离验收仓、安装目录中的 `RELEASE_MANIFEST.json`、GitHub 写凭据与真实 Harness，并输出报告。当前 CLI 尚未绑定场景执行器，前置条件满足后场景仍会显示 `NOT_RUN`。可独立执行的真实验收用例见上面的 `test:acceptance`。
 
 ```bash
 export KEEL_GITHUB_TOKEN="$(gh auth token)"
@@ -50,6 +50,8 @@ pnpm run acceptance:campaign -- \
 ```
 
 ### 诚实状态说明
+
+只有所选场景全部通过才汇总为 `PASSED`。全部未运行时返回 `NOT_RUN`；部分通过但仍有未运行或样本不足的场景时返回 `INSUFFICIENT_SAMPLE`。如本轮只验收部分场景，通过 `--scenarios` 明确指定范围。显式选择升级场景仍需独立的升级授权。
 
 - 若缺少隔离验收仓、GitHub 凭据、真实 Harness 凭据或已安装发行清单，战役固定返回 `BLOCKED_MISSING_PREREQ` 或 `NOT_RUN`（非 `PASSED`），严禁以 stub 结果冒充真实验收。
 - 所有战役指标同时记录打断次数、人工实际处置时间（`human_action_ms`，区别于等待人工耗时 `human_wait_ms`）、恢复延迟与交付成本；若未提供基线采样方法，`attention_savings_methodology` 保持 `null`。

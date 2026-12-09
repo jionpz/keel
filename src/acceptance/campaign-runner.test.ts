@@ -3,9 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  computeCampaignOverallStatus,
   formatAcceptanceCampaignMarkdown,
   probeDefaultHarnessReadiness,
   runAcceptanceCampaign,
+  selectCampaignScenarios,
   validateAcceptanceRepoTarget,
 } from './campaign-runner.js'
 
@@ -18,6 +20,20 @@ afterEach(() => {
 })
 
 describe('acceptance campaign runner (#391)', () => {
+  it('所选场景全部通过才能签收；未知场景不能被静默忽略', () => {
+    expect(computeCampaignOverallStatus([{ status: 'PASSED' }, { status: 'PASSED' }], [])).toBe(
+      'PASSED',
+    )
+    expect(computeCampaignOverallStatus([{ status: 'PASSED' }, { status: 'NOT_RUN' }], [])).toBe(
+      'INSUFFICIENT_SAMPLE',
+    )
+    expect(computeCampaignOverallStatus([{ status: 'INSUFFICIENT_SAMPLE' }], [])).toBe(
+      'INSUFFICIENT_SAMPLE',
+    )
+    expect(computeCampaignOverallStatus([{ status: 'NOT_RUN' }], [])).toBe('NOT_RUN')
+    expect(() => selectCampaignScenarios(['happy_path_merge', 'typo'])).toThrow(/typo/)
+  })
+
   it('拒绝直接针对生产仓库 jionpz/keel 运行隔离验收战役', () => {
     const blockedHttps = validateAcceptanceRepoTarget('https://github.com/jionpz/keel.git')
     expect(blockedHttps.ok).toBe(false)
@@ -71,7 +87,7 @@ describe('acceptance campaign runner (#391)', () => {
     expect(report.provenance.manifest_status).toBe('missing')
   })
 
-  it('隔离验收战役通过时区分人工实际处置耗时与等待耗时，并永久保留合成来源标记', async () => {
+  it('选中未运行的升级场景时保留缺口，已运行场景仍独立核算人工耗时与合成来源', async () => {
     // 复用带有效 RELEASE_MANIFEST.json 的临时安装目录
     const installDir = mkdtempSync(join(tmpdir(), 'keel-campaign-valid-'))
     tempDirs.push(installDir)
@@ -139,7 +155,7 @@ describe('acceptance campaign runner (#391)', () => {
       },
     )
 
-    expect(report.overall_status).toBe('PASSED')
+    expect(report.overall_status).toBe('INSUFFICIENT_SAMPLE')
     expect(report.data_provenance).toBe('synthetic')
     expect(report.attention_metrics.tasks_total).toBe(2)
     expect(report.attention_metrics.human_interventions).toBe(1)
