@@ -232,9 +232,9 @@ export function App() {
       locale={zhCN}
       button={{ autoInsertSpace: false }}
       theme={{
-        algorithm: isDark
-          ? [antdTheme.darkAlgorithm, antdTheme.compactAlgorithm]
-          : [antdTheme.defaultAlgorithm, antdTheme.compactAlgorithm],
+        // 不用 compactAlgorithm：它会以 fontSizeSM 为基准重算字号(实测正文 10px)并把 controlHeight 再减 4，
+        // 密度改为在下方 seed token 中显式给定。
+        algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
         token: {
           colorPrimary: isDark ? '#22b889' : '#0a7b5a',
           colorLink: isDark ? '#22b889' : '#0a7b5a',
@@ -247,9 +247,9 @@ export function App() {
           colorText: isDark ? '#e8eef6' : '#0d1520',
           colorTextSecondary: isDark ? '#a2b1c6' : '#3b495c',
           colorTextTertiary: isDark ? '#6b7c93' : '#68778d',
-          fontSize: 12.5,
-          fontSizeSM: 11.5,
-          fontSizeLG: 13.5,
+          fontSize: 13,
+          fontSizeSM: 12,
+          fontSizeLG: 14,
           fontSizeHeading1: 18,
           fontSizeHeading2: 15,
           fontSizeHeading3: 13.5,
@@ -258,10 +258,11 @@ export function App() {
           borderRadius: 6,
           borderRadiusSM: 4,
           borderRadiusLG: 6,
-          controlHeight: 28,
+          controlHeight: 30,
           controlHeightSM: 24,
-          fontFamily:
-            '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+          controlHeightLG: 36,
+          // 字体栈唯一来源：web/src/styles/app.css 的 --keel-sans
+          fontFamily: 'var(--keel-sans)',
           fontFamilyCode:
             '"SF Mono", "JetBrains Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace',
           ...(reducedMotion
@@ -278,7 +279,6 @@ export function App() {
           Card: {
             borderRadiusLG: 6,
             headerHeightSM: 32,
-            headerFontSizeSM: 12.5,
             paddingSM: 12,
           },
           Button: {
@@ -287,7 +287,6 @@ export function App() {
           },
           Tag: {
             borderRadiusSM: 4,
-            fontSizeSM: 11,
           },
           Alert: {
             defaultPadding: '7px 11px',
@@ -299,14 +298,11 @@ export function App() {
           },
           Descriptions: {
             itemPaddingBottom: 4,
-            fontSizeSM: 12,
           },
           Statistic: {
-            titleFontSize: 11.5,
             contentFontSize: 18,
           },
           Segmented: {
-            controlHeightSM: 24,
             trackBg: isDark ? '#151e2c' : '#edf1f6',
             itemSelectedBg: isDark ? '#1b2638' : '#ffffff',
           },
@@ -315,7 +311,6 @@ export function App() {
             rowHoverBg: isDark ? '#1b2638' : '#eef5f2',
             cellPaddingBlockSM: 6,
             cellPaddingInlineSM: 10,
-            cellFontSizeSM: 12.5,
           },
         },
       }}
