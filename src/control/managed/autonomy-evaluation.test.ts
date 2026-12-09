@@ -9,7 +9,6 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createConsoleHandler } from '../../cli/console.js'
 import { managedMain } from '../../cli/managed.js'
 import { registerRepoMain } from '../../cli/register-repo.js'
-import { statusMain } from '../../cli/status.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { JstackRoutePackage } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
@@ -614,14 +613,18 @@ describe('生产自治评测与接单队列盖章 (#365)', () => {
       'Keel 无人值守自治评测报告 (INSUFFICIENT_SAMPLE)',
     )
 
-    // 2. CLI `keel status --repo <id> --json`
-    const statusLogs: string[] = []
-    const statusSpy = vi.spyOn(console, 'log').mockImplementation((msg: unknown) => {
-      statusLogs.push(String(msg))
-    })
-    await statusMain(['--repo', repo.repoId, '--json'])
-    statusSpy.mockRestore()
-    const statusParsed = JSON.parse(statusLogs[0] ?? '{}') as {
+    // 2. 真实 CLI 在严格弃用检查下仍能读取有任务的仓库
+    const { stdout } = await run(process.execPath, [
+      '--throw-deprecation',
+      '--import',
+      'tsx',
+      'src/cli/index.ts',
+      'status',
+      '--repo',
+      repo.repoId,
+      '--json',
+    ])
+    const statusParsed = JSON.parse(stdout) as {
       autonomy?: AutonomyEvaluationReport
     }
     expect(statusParsed.autonomy?.cohorts.authorized_cohort.matured_tasks).toBe(5)
