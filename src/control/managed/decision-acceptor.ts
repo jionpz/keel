@@ -648,8 +648,12 @@ function evaluateDecision(
     !input.control.budget_available
   )
     return denied(input, '任务控制状态或预算不允许自动接纳')
-  if (input.proposal.recommendation !== 'answer')
-    return ownerRequired(input, `本切片不接受 ${input.proposal.recommendation} 型提案`)
+  if (
+    input.proposal.recommendation !== 'answer' &&
+    input.proposal.recommendation !== 'approve' &&
+    input.proposal.recommendation !== 'defer'
+  )
+    return ownerRequired(input, `当前委托接纳器不自动代决 ${input.proposal.recommendation} 型提案`)
   const isScopeExpansion =
     input.request.constraints.some((item) => item.startsWith('scope_expansion:')) ||
     /(?:^|[._:/-])scope[._:/-]?expan/i.test(input.request.action_category) ||

@@ -31,6 +31,10 @@ vi.setConfig({ testTimeout: 30_000 })
 const run = promisify(execFile)
 const tempDirs: string[] = []
 
+function okUsage<T>(value: T): { readonly ok: true; readonly value: T } {
+  return { ok: true, value }
+}
+
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const result = await run('git', ['-C', cwd, ...args], {
     encoding: 'utf8',
@@ -248,7 +252,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
             'src/health.ts',
             'export const health = () => "ok"\n',
           )
-          return ok({
+          return okUsage({
             usage: ZERO_USAGE,
             output: {
               schema_version: '1.0',
@@ -264,7 +268,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
           verifyWorkspacePaths.push(input.workspace_path)
           await enterParallelBarrier()
           const current = await head(input.workspace_path)
-          return ok({
+          return okUsage({
             usage: ZERO_USAGE,
             output: {
               schema_version: '1.0',
@@ -290,7 +294,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
           const current = await head(input.workspace_path)
           const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
           if (!digest.ok) throw new Error(digest.error.detail)
-          return ok({
+          return okUsage({
             usage: ZERO_USAGE,
             output: {
               schema_version: '1.0',
@@ -400,7 +404,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
               `src/${target}.ts`,
               `export const target = "${target}"\n`,
             )
-            return ok({
+            return okUsage({
               usage: ZERO_USAGE,
               output: {
                 schema_version: '1.0',
@@ -413,7 +417,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
             })
           }
           if (input.stage === 'verify') {
-            return ok({
+            return okUsage({
               usage: ZERO_USAGE,
               output: {
                 schema_version: '1.0',
@@ -436,7 +440,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
           if (input.stage === 'review') {
             const digest = await diffDigest(input.workspace_path, input.baseline_commit, commitSha)
             if (!digest.ok) throw new Error(digest.error.detail)
-            return ok({
+            return okUsage({
               usage: ZERO_USAGE,
               output: {
                 schema_version: '1.0',
@@ -601,7 +605,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         }
         if (input.stage === 'verify') {
           const current = await head(input.workspace_path)
-          return ok({
+          return okUsage({
             usage: ZERO_USAGE,
             output: {
               schema_version: '1.0',
@@ -624,7 +628,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         const current = await head(input.workspace_path)
         const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
         if (!digest.ok) throw new Error(digest.error.detail)
-        return ok({
+        return okUsage({
           usage: ZERO_USAGE,
           output: {
             schema_version: '1.0',
@@ -719,7 +723,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
             'src/calc.ts',
             `export const calc = () => ${executeRound}\n`,
           )
-          return ok({
+          return okUsage({
             usage: ZERO_USAGE,
             output: {
               schema_version: '1.0',
@@ -734,7 +738,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         if (input.stage === 'verify') {
           const current = await head(input.workspace_path)
           const pass = executeRound >= 2
-          return ok({
+          return okUsage({
             usage: ZERO_USAGE,
             output: {
               schema_version: '1.0',
@@ -758,7 +762,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
         if (!digest.ok) throw new Error(digest.error.detail)
         const pass = executeRound >= 2
-        return ok({
+        return okUsage({
           usage: ZERO_USAGE,
           output: {
             schema_version: '1.0',
@@ -822,7 +826,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
       toolInventory: workerTools,
       plan: async () => {
         epicPlanCalls += 1
-        return ok({
+        return okUsage({
           usage: ZERO_USAGE,
           output: fixtureRoutePlan('M', 2),
         })
@@ -850,7 +854,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
       toolInventory: workerTools,
       plan: async () => {
         v1PlanCalls += 1
-        return ok({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) })
+        return okUsage({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) })
       },
       run: async (input) => {
         if (input.stage === 'execute') {
@@ -859,7 +863,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
             'src/v1.ts',
             'export const v1 = 1\n',
           )
-          return ok({
+          return okUsage({
             usage: ZERO_USAGE,
             output: {
               schema_version: '1.0',
@@ -873,7 +877,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         }
         const current = await head(input.workspace_path)
         if (input.stage === 'verify') {
-          return ok({
+          return okUsage({
             usage: ZERO_USAGE,
             output: {
               schema_version: '1.0',
@@ -896,7 +900,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         if (input.stage === 'review') {
           const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
           if (!digest.ok) throw new Error(digest.error.detail)
-          return ok({
+          return okUsage({
             usage: ZERO_USAGE,
             output: {
               schema_version: '1.0',
@@ -913,7 +917,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         }
         v1LandCalls += 1
         const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
-        return ok({
+        return okUsage({
           usage: ZERO_USAGE,
           output: {
             schema_version: '1.0',

@@ -13,6 +13,7 @@ import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
+import { syncTicketBranchWithBase } from '../../fact/git-push.js'
 import type {
   DelegationPolicyVersion,
   JstackRoutePackage,
@@ -47,7 +48,7 @@ import {
   validateControlledReplanSpec,
 } from './adaptive-rescue-policy.js'
 import { readTaskBudgetUsage } from './budget-evidence.js'
-import { filterActiveDelegationPolicies } from './escalation-policy.js'
+import { filterActiveDelegationPolicies, scopePathsOverlap } from './escalation-policy.js'
 import { normalizedErrorCode } from './liveness-policy.js'
 import { buildTicketPackageForNode, routePlanDigest, validateRoutePlan } from './route-protocol.js'
 import { findParallelActiveScopeConflictsInTx, workflowNodeForTicketInTx } from './ticket-scope.js'
@@ -57,6 +58,7 @@ import {
   ticketEvent,
   toIsoString,
 } from './ticket-store.js'
+import { inspectTicketWorktree } from './ticket-workspace.js'
 import {
   assertManagedWorkflowStatusTransition,
   isolateWorkflowNodeOnNonBusinessExitInTx,
@@ -732,6 +734,193 @@ export interface AdaptiveWaitReconcileResult {
   readonly detail: string
 }
 
+const SCOPE_FOLLOWUP_ERROR_PREFIX = 'SCOPE_FOLLOWUP_WORKFLOW:'
+const BROAD_UMBRELLA_SCOPES = new Set([
+  '*',
+  '.',
+  'src',
+  'lib',
+  'app',
+  'packages',
+  'test',
+  'tests',
+  'docs',
+])
+
+function isNarrowHotspotScopePath(path: string): boolean {
+  const normalized = path.trim().replace(/^\/+|\/+$/g, '')
+  if (normalized === '' || BROAD_UMBRELLA_SCOPES.has(normalized)) return false
+  const slashIdx = normalized.lastIndexOf('/')
+  const basename = slashIdx === -1 ? normalized : normalized.slice(slashIdx + 1)
+  return basename.includes('.') || normalized.includes('/')
+}
+
+/**
+ * 主动跨任务热点协调（#428）：
+ * 当同仓库存在已启动活跃任务持有具体热点文件或窄子目录范围，且另一张尚未启动的 READY 任务命中重叠窄热点范围时，
+ * 主动将未启动任务置入有界 `DEPENDENCY_WAIT`（0 worker 占用）并提升唤醒调度优先级；
+ * 前置任务合并唤醒时自动快进未动过的执行工作树到最新主干，从源头消除热点文件双写冲突重跑。
+ */
+export async function reconcileProactiveHotspotCoordination(
+  now: string,
+  options: { readonly taskId?: string; readonly repoId?: string } = {},
+): Promise<AdaptiveWaitReconcileResult | null> {
+  return asRole('keel_control', async (c) => {
+    const activeRows = await c.query<{
+      task_id: string
+      ticket_id: string
+      repo_id: string
+      workflow_id: string
+      graph_version: number
+      node_key: string
+      scope_paths: readonly string[]
+      handoff: Record<string, unknown> | null
+    }>(
+      `SELECT t.id AS task_id, t.ticket_id, t.repo_id,
+              n.workflow_id, n.graph_version, n.node_key, n.scope_paths, t.handoff
+       FROM managed_ticket_task t
+       JOIN managed_workflow_node n ON n.ticket_task_id = t.id
+       WHERE t.status IN ('RUNNING', 'WAITING_GATEWAY', 'PR_OPENED', 'CHECKING', 'PR_READY', 'MERGING')
+         AND ($1::uuid IS NULL OR t.repo_id = $1)
+       ORDER BY t.updated_at ASC`,
+      [options.repoId ?? null],
+    )
+    if (activeRows.rows.length === 0) return null
+
+    const readyRows = await c.query<{
+      task_id: string
+      ticket_id: string
+      repo_id: string
+      workflow_id: string
+      graph_version: number
+      node_key: string
+      depends_on: readonly string[]
+      scope_paths: readonly string[]
+      handoff: Record<string, unknown> | null
+    }>(
+      `SELECT t.id AS task_id, t.ticket_id, t.repo_id,
+              n.workflow_id, n.graph_version, n.node_key, n.depends_on, n.scope_paths, t.handoff
+       FROM managed_ticket_task t
+       JOIN managed_workflow_node n ON n.ticket_task_id = t.id
+       WHERE t.status = 'READY'
+         AND t.lease_token IS NULL
+         AND t.current_stage = 'execute'
+         AND t.attempts = 0
+         AND ($1::uuid IS NULL OR t.id = $1)
+         AND ($2::uuid IS NULL OR t.repo_id = $2)
+       ORDER BY t.created_at ASC
+       LIMIT 32`,
+      [options.taskId ?? null, options.repoId ?? null],
+    )
+    if (readyRows.rows.length === 0) return null
+
+    for (const waiter of readyRows.rows) {
+      const waiterSup = objectRecord(objectRecord(waiter.handoff)?.supervision)
+      if (waiterSup?.hotspot_coordination !== undefined) continue
+      const waiterHotspots = waiter.scope_paths.filter(isNarrowHotspotScopePath)
+      if (waiterHotspots.length === 0) continue
+
+      for (const holder of activeRows.rows) {
+        if (holder.repo_id !== waiter.repo_id || holder.task_id === waiter.task_id) continue
+        if (
+          holder.workflow_id === waiter.workflow_id &&
+          waiter.depends_on.includes(holder.node_key)
+        ) {
+          continue
+        }
+        const holderDepWait = objectRecord(
+          objectRecord(objectRecord(holder.handoff)?.supervision)?.dependency_wait,
+        )
+        if (holderDepWait?.target_task_id === waiter.task_id) continue
+
+        const holderHotspots = holder.scope_paths.filter(isNarrowHotspotScopePath)
+        if (holderHotspots.length === 0) continue
+
+        const overlaps: string[] = []
+        for (const wPath of waiterHotspots) {
+          for (const hPath of holderHotspots) {
+            if (scopePathsOverlap(wPath, hPath)) {
+              const pair = wPath.length >= hPath.length ? wPath : hPath
+              if (!overlaps.includes(pair)) overlaps.push(pair)
+            }
+          }
+        }
+        if (overlaps.length === 0) continue
+
+        const locked = (
+          await c.query<ManagedTicketTask>(
+            `SELECT * FROM managed_ticket_task
+             WHERE id=$1 AND status='READY' AND lease_token IS NULL
+               AND current_stage='execute' AND attempts=0
+             FOR UPDATE SKIP LOCKED`,
+            [waiter.task_id],
+          )
+        ).rows[0]
+        if (locked === undefined) break
+
+        const holderAlive =
+          (
+            await c.query(
+              `SELECT 1 FROM managed_ticket_task
+               WHERE id=$1 AND status IN ('RUNNING', 'WAITING_GATEWAY', 'PR_OPENED', 'CHECKING', 'PR_READY', 'MERGING')`,
+              [holder.task_id],
+            )
+          ).rowCount === 1
+        if (!holderAlive) continue
+
+        const nextGen = Number(locked.control_generation) + 1
+        const waitDeadlineAt = new Date(Date.parse(now) + 15 * 60_000).toISOString()
+        const waitError = `${DEPENDENCY_WAIT_ERROR_PREFIX}${holder.task_id}:proactive_hotspot_coordination`
+        const baseHandoff: Record<string, unknown> = { ...(objectRecord(locked.handoff) ?? {}) }
+        const supObj: Record<string, unknown> = { ...(objectRecord(baseHandoff.supervision) ?? {}) }
+        supObj.dependency_wait = {
+          target_task_id: holder.task_id,
+          reason: 'proactive_hotspot_contention',
+          overlapping_paths: overlaps,
+          wait_deadline_at: waitDeadlineAt,
+          created_at: now,
+        }
+        supObj.hotspot_coordination = {
+          target_task_id: holder.task_id,
+          target_ticket_id: holder.ticket_id,
+          overlapping_paths: overlaps,
+          coordinated_at: now,
+        }
+        supObj.scheduling_priority = Math.max(
+          10,
+          typeof supObj.scheduling_priority === 'number' ? supObj.scheduling_priority : 0,
+        )
+        baseHandoff.supervision = supObj
+
+        assertManagedTicketStatusTransition('READY', 'PAUSED', 'PauseTicket')
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', control_generation=$2, last_error=$3,
+               handoff=$4::jsonb, updated_at=$5
+           WHERE id=$1`,
+          [locked.id, nextGen, waitError, JSON.stringify(baseHandoff), now],
+        )
+        await ticketEvent(c, locked.id, 'ManagedSupervisorHotspotCoordinated', {
+          targetTaskId: holder.task_id,
+          targetTicketId: holder.ticket_id,
+          overlappingPaths: overlaps,
+          waitDeadlineAt,
+          schedulingPriority: supObj.scheduling_priority,
+          controlGeneration: nextGen,
+        })
+        return {
+          kind: 'deterministic_recovery',
+          taskId: locked.id,
+          action: 'proactive_hotspot_coordinate',
+          status: 'PAUSED',
+          detail: `检测到与活跃任务 ${holder.ticket_id} 重叠热点路径 [${overlaps.join(', ')}]，主动错峰等待并提升后续调度优先级`,
+        }
+      }
+    }
+    return null
+  })
+}
+
 /**
  * 有界对账（LIMIT 32）：
  *   1. 到期的 ADAPTIVE_RESCUE_COOLDOWN 自动恢复 READY；
@@ -754,6 +943,7 @@ export async function reconcileReplanAndAdaptiveWaits(
            last_error LIKE $3
            OR last_error LIKE $4
            OR last_error LIKE $5
+           OR last_error LIKE $6
          )
        ORDER BY updated_at ASC
        LIMIT 32`,
@@ -763,6 +953,7 @@ export async function reconcileReplanAndAdaptiveWaits(
         `${ADAPTIVE_COOLDOWN_ERROR_PREFIX}%`,
         `${DEPENDENCY_WAIT_ERROR_PREFIX}%`,
         `${REPLAN_CHILD_ERROR_PREFIX}%`,
+        `${SCOPE_FOLLOWUP_ERROR_PREFIX}%`,
       ],
     )
     return res.rows
@@ -850,15 +1041,55 @@ export async function reconcileReplanAndAdaptiveWaits(
         if (locked === undefined || locked.status !== 'PAUSED') return null
         const nextGen = Number(locked.control_generation) + 1
         if (targetReady) {
+          let syncedMergePatch: Record<string, unknown> | null = null
+          if (
+            depWait?.reason === 'proactive_hotspot_contention' &&
+            locked.current_stage === 'execute' &&
+            locked.attempts === 0
+          ) {
+            const repo = await getRepoBinding(locked.repo_id)
+            const wt = await inspectTicketWorktree(locked.worktree_path)
+            if (
+              repo !== null &&
+              wt.ok &&
+              wt.value.clean &&
+              wt.value.head === locked.baseline_commit
+            ) {
+              const synced = await syncTicketBranchWithBase({
+                worktreePath: locked.worktree_path,
+                remoteUrl: repo.remote_url,
+                baseBranch: repo.default_branch,
+                headBranch: wt.value.branch,
+              })
+              if (synced.ok && synced.value.status === 'synced') {
+                syncedMergePatch = {
+                  base_branch: repo.default_branch,
+                  base_sha: synced.value.baseSha,
+                  previous_head_sha: locked.baseline_commit,
+                  execute_commit_sha: locked.baseline_commit,
+                  synced_head_sha: synced.value.headSha,
+                  conflict: false,
+                  pure_base_sync_count: 1,
+                  synced_at: now,
+                  reason: 'proactive_hotspot_wakeup_fast_forward',
+                }
+              }
+            }
+          }
           assertManagedTicketStatusTransition('PAUSED', 'READY', 'ResumeTicket')
           await c.query(
             `UPDATE managed_ticket_task
              SET status='READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
                  last_error=NULL,
-                 handoff=COALESCE(handoff,'{}'::jsonb) #- '{supervision,dependency_wait}',
+                 handoff=(COALESCE(handoff,'{}'::jsonb) #- '{supervision,dependency_wait}') || $4::jsonb,
                  updated_at=$3
              WHERE id=$1`,
-            [locked.id, nextGen, now],
+            [
+              locked.id,
+              nextGen,
+              now,
+              JSON.stringify(syncedMergePatch === null ? {} : { merge_sync: syncedMergePatch }),
+            ],
           )
           await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
           await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
@@ -866,6 +1097,7 @@ export async function reconcileReplanAndAdaptiveWaits(
             action: 'coordinate_dependency_wakeup',
             dependencyTaskId: targetId,
             controlGeneration: nextGen,
+            ...(syncedMergePatch === null ? {} : { preExecuteBaseFastForwarded: true }),
           })
           return {
             status: 'READY',
@@ -895,9 +1127,14 @@ export async function reconcileReplanAndAdaptiveWaits(
       }
     }
 
-    // 3. 重规划子工作流完成后父任务收口对账
-    if (errText.startsWith(REPLAN_CHILD_ERROR_PREFIX)) {
-      const childWfId = errText.slice(REPLAN_CHILD_ERROR_PREFIX.length).split(':', 1)[0]?.trim()
+    // 3. 重规划子工作流或受控扩圈跟进子工作流完成后父任务收口对账
+    const childPrefix = errText.startsWith(REPLAN_CHILD_ERROR_PREFIX)
+      ? REPLAN_CHILD_ERROR_PREFIX
+      : errText.startsWith(SCOPE_FOLLOWUP_ERROR_PREFIX)
+        ? SCOPE_FOLLOWUP_ERROR_PREFIX
+        : null
+    if (childPrefix !== null) {
+      const childWfId = errText.slice(childPrefix.length).split(':', 1)[0]?.trim()
       if (!childWfId) continue
 
       const replanSettled = await asRole('keel_control', async (c) => {
@@ -922,7 +1159,7 @@ export async function reconcileReplanAndAdaptiveWaits(
         if (
           locked === undefined ||
           locked.status !== 'PAUSED' ||
-          !(locked.last_error ?? '').startsWith(REPLAN_CHILD_ERROR_PREFIX)
+          !(locked.last_error ?? '').startsWith(childPrefix)
         ) {
           return null
         }

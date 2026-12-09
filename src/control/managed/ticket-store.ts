@@ -193,6 +193,14 @@ export async function claimManagedTicketTask(
              WHEN 'verify' THEN 2
              ELSE 3
            END,
+           COALESCE(
+             CASE
+               WHEN (cand.handoff->'supervision'->>'scheduling_priority') ~ '^-?[0-9]+$'
+               THEN (cand.handoff->'supervision'->>'scheduling_priority')::int
+               ELSE 0
+             END,
+             0
+           ) DESC,
            cand.updated_at,
            cand.id
        ) fair ON fair.id=t.id
@@ -226,6 +234,14 @@ export async function claimManagedTicketTask(
                OR w.external_issue LIKE '%#' || si.issue_number::text
              )
          ) THEN 0 ELSE 1 END ASC,
+         COALESCE(
+           CASE
+             WHEN (t.handoff->'supervision'->>'scheduling_priority') ~ '^-?[0-9]+$'
+             THEN (t.handoff->'supervision'->>'scheduling_priority')::int
+             ELSE 0
+           END,
+           0
+         ) DESC,
          t.updated_at,t.id
        FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
       [taskId ?? null],

@@ -34,6 +34,7 @@ import {
   computeRichProgressSnapshotInTx,
   loadVerifiedRecoveryExperienceInTx,
   readIndependentBudgetLedgerInTx,
+  reconcileProactiveHotspotCoordination,
   reconcileReplanAndAdaptiveWaits,
 } from './adaptive-rescue-store.js'
 import { readTaskObservedFacts } from './budget-evidence.js'
@@ -175,6 +176,21 @@ export async function tickTianwenSupervisor(
       action: adaptiveWaitOutcome.action,
       status: adaptiveWaitOutcome.status,
       detail: adaptiveWaitOutcome.detail,
+    })
+  }
+
+  // Step A3: 主动跨任务热点协调（#428）— 未启动 READY 任务与活跃热点任务重叠时主动错峰并在唤醒时快进基线
+  const hotspotOutcome = await reconcileProactiveHotspotCoordination(nowFn(), {
+    ...(options.taskId === undefined ? {} : { taskId: options.taskId }),
+    ...(options.repoId === undefined ? {} : { repoId: options.repoId }),
+  })
+  if (hotspotOutcome !== null) {
+    return ok({
+      kind: hotspotOutcome.kind,
+      taskId: hotspotOutcome.taskId,
+      action: hotspotOutcome.action,
+      status: hotspotOutcome.status,
+      detail: hotspotOutcome.detail,
     })
   }
 

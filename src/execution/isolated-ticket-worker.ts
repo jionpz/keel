@@ -108,25 +108,36 @@ export function createIsolatedTicketWorker(
           ? {}
           : { jstackStateDir: input.execution.jstack_state_dir }),
       })
+      const allowWipContinuation =
+        input.stage === 'execute' &&
+        input.package.protocol_version === '2.0' &&
+        input.package.execution_model === 'autonomous_cycle'
       return await runWithModelFallbacks(
         options.harness,
         route.value,
         env,
-        (adapter, candidate) =>
-          workerFor(adapter).run(
-            input.execution === undefined || candidate.model === route.value.model
-              ? input
+        (adapter, candidate, continuation) => {
+          const nextContext =
+            continuation === undefined
+              ? input.context
+              : appendModelFailoverContinuationContext(input.context, continuation)
+          return workerFor(adapter).run({
+            ...input,
+            context: nextContext,
+            ...(input.execution === undefined || candidate.model === route.value.model
+              ? {}
               : {
-                  ...input,
                   execution: {
                     ...input.execution,
                     execution_id: `${input.execution.execution_id}:${candidate.model ?? 'default'}`,
                   },
-                },
-          ),
+                }),
+          })
+        },
         {
           workspacePath: input.workspace_path,
           expectedHead: input.input_commit,
+          allowWipContinuation,
         },
       )
     } catch (error) {
@@ -179,6 +190,39 @@ interface TianwenCandidate {
   readonly routeId: string
   readonly profile?: string
   readonly route: ResolvedModelRoute
+}
+
+interface ModelFailoverContinuationInfo {
+  readonly baselineHead: string | null
+  readonly currentHead: string | null
+  readonly worktreeClean: boolean
+  readonly previousFailures: readonly string[]
+}
+
+function appendModelFailoverContinuationContext(
+  context: Context,
+  continuation: ModelFailoverContinuationInfo,
+): Context {
+  const content =
+    `模型故障转移续跑提示：前序候选模型因配额/限流或通道不可用（HARNESS_UNAVAILABLE）中断（${continuation.previousFailures.join('; ').slice(0, 500)}）。` +
+    `当前隔离工作区已保留既有进展（baseline=${continuation.baselineHead ?? 'unknown'}, head=${continuation.currentHead ?? 'unknown'}, clean=${String(continuation.worktreeClean)}）。` +
+    '请先运行 git status / git diff / git log 检查已有改动与提交，在既有进展基础上继续完成剩余实现、验证与干净提交，不要盲目 reset 或丢弃已完成的工作。'
+  const tokens = Math.ceil(content.length / 4)
+  return {
+    ...context,
+    total_tokens: context.total_tokens + tokens,
+    sections: [
+      ...context.sections.filter((s) => s.id !== 'model_failover_continuation'),
+      {
+        id: 'model_failover_continuation',
+        content,
+        source_ref: 'execution:isolated-ticket-worker:model-failover-continuation',
+        source_kind: 'fixed',
+        priority: 'required',
+        tokens,
+      },
+    ],
+  }
 }
 
 function appendFeedbackContext(context: Context, feedback: string | undefined): Context {
@@ -432,8 +476,13 @@ async function runWithModelFallbacks<
   invoke: (
     adapter: HarnessAdapter,
     candidate: ResolvedModelRoute,
+    continuation?: ModelFailoverContinuationInfo,
   ) => Promise<ResultWithUsage<T> & { readonly provenance?: ManagedExecutionProvenance }>,
-  worktreeGuard?: { readonly workspacePath: string; readonly expectedHead?: string },
+  worktreeGuard?: {
+    readonly workspacePath: string
+    readonly expectedHead?: string
+    readonly allowWipContinuation?: boolean
+  },
 ): Promise<ResultWithUsage<T> & { readonly provenance?: ManagedExecutionProvenance }> {
   const candidates: readonly ResolvedModelRoute[] = [
     route,
@@ -478,38 +527,51 @@ async function runWithModelFallbacks<
     }
     let headBefore = baselineHead
     let cleanBefore: boolean | null = null
+    let continuation: ModelFailoverContinuationInfo | undefined
     if (enforceGitWorktreeGuard && worktreeGuard !== undefined) {
       const headRes = await gitHeadSha(worktreeGuard.workspacePath)
       const diffRes = await collectGitDiff(worktreeGuard.workspacePath, { since: baselineHead })
       headBefore = headRes.ok ? headRes.value : null
       cleanBefore = diffRes.ok ? !diffRes.value.is_dirty : null
-      if (
-        attemptIndex > 0 &&
-        (!headRes.ok ||
-          (baselineHead !== null && headBefore !== baselineHead) ||
-          cleanBefore !== true)
-      ) {
-        const blockDetail = `${details.join(' | fallback ')} | 工作区已被前一次尝试修改或处于不确定状态（head=${headBefore ?? 'unknown'}, clean=${String(cleanBefore)}），拒绝切换模型直接重试`
-        const lastHop = hops[hops.length - 1]
-        const provenance: ManagedExecutionProvenance = {
-          harness_id: lastHop?.harness ?? (harness === 'claude' ? 'claude-code' : harness),
-          model: candidate.model ?? null,
-          native_session_ref: lastHop?.native_session_ref ?? null,
-          session_refs_observed: lastHop?.session_refs_observed ?? [],
-          session_ref_changed: lastHop?.session_ref_changed ?? false,
-          failover_trace: hops,
-          usage_accumulated: totalUsage,
+      const worktreeModified =
+        (baselineHead !== null && headBefore !== baselineHead) || cleanBefore !== true
+      if (attemptIndex > 0) {
+        const canContinueWithWip =
+          worktreeGuard.allowWipContinuation === true &&
+          headRes.ok &&
+          headBefore !== null &&
+          diffRes.ok
+        if (!headRes.ok || (worktreeModified && !canContinueWithWip)) {
+          const blockDetail = `${details.join(' | fallback ')} | 工作区已被前一次尝试修改或处于不确定状态（head=${headBefore ?? 'unknown'}, clean=${String(cleanBefore)}），拒绝切换模型直接重试`
+          const lastHop = hops[hops.length - 1]
+          const provenance: ManagedExecutionProvenance = {
+            harness_id: lastHop?.harness ?? (harness === 'claude' ? 'claude-code' : harness),
+            model: candidate.model ?? null,
+            native_session_ref: lastHop?.native_session_ref ?? null,
+            session_refs_observed: lastHop?.session_refs_observed ?? [],
+            session_ref_changed: lastHop?.session_ref_changed ?? false,
+            failover_trace: hops,
+            usage_accumulated: totalUsage,
+          }
+          return {
+            ok: false,
+            error: makeError('HARNESS_UNAVAILABLE', blockDetail),
+            usage: totalUsage,
+            provenance,
+          }
         }
-        return {
-          ok: false,
-          error: makeError('HARNESS_UNAVAILABLE', blockDetail),
-          usage: totalUsage,
-          provenance,
+        if (worktreeModified && canContinueWithWip) {
+          continuation = {
+            baselineHead,
+            currentHead: headBefore,
+            worktreeClean: cleanBefore === true,
+            previousFailures: [...details],
+          }
         }
       }
     }
 
-    const res = await invoke(adapter, candidate)
+    const res = await invoke(adapter, candidate, continuation)
     const stepUsage = res.ok ? res.value.usage : res.usage
     totalUsage = mergeUsage(totalUsage, stepUsage)
     const stepProvenance = res.ok ? res.value.provenance : res.provenance
