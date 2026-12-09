@@ -37,6 +37,7 @@ import {
   buildWorkflowFallbackViewModel,
   type WorkspaceDetailModel,
 } from './utils/detailViewModel.js'
+import { loadLastViewedMs, persistLastViewedMs } from './utils/lastViewed.js'
 import {
   buildRecentStatusUpdates,
   loadStatusTrackerState,
@@ -46,6 +47,7 @@ import {
 } from './utils/statusTransitions.js'
 import { usePrefersReducedMotion } from './utils/uiHelpers.js'
 import {
+  applyLastViewedLiveness,
   groupByRepo,
   groupWorkItems,
   recordIsRedline,
@@ -332,6 +334,21 @@ function ConsoleWorkspace({
   readonly onToggleTheme: () => void
 }) {
   const initial = useMemo(() => parseInitialHash(), [])
+  // 上次打开控制台的时间：本会话内固定，只在离开页面时写回
+  const lastViewedMs = useMemo(() => loadLastViewedMs(), [])
+  const sessionStartMs = useMemo(() => Date.now(), [])
+  useEffect(() => {
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') persistLastViewedMs()
+    }
+    const onPageHide = () => persistLastViewedMs()
+    document.addEventListener('visibilitychange', onHidden)
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      document.removeEventListener('visibilitychange', onHidden)
+      window.removeEventListener('pagehide', onPageHide)
+    }
+  }, [])
   const [viewMode, setViewMode] = useState<ViewMode>(initial.mode)
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -456,7 +473,13 @@ function ConsoleWorkspace({
     return () => window.removeEventListener('resize', onResize)
   }, [applyCssWidths])
 
-  const items = useMemo(() => serverWorkItems ?? workItems(workflows), [serverWorkItems, workflows])
+  const items = useMemo(
+    () =>
+      serverWorkItems
+        ? applyLastViewedLiveness(serverWorkItems, lastViewedMs, Date.now(), sessionStartMs)
+        : workItems(workflows, lastViewedMs, sessionStartMs),
+    [serverWorkItems, workflows, lastViewedMs, sessionStartMs],
+  )
   const groups = useMemo(() => groupWorkItems(items, workflows), [items, workflows])
   const parentWorkflowItemsById = useMemo(() => {
     const map = new Map<string, WorkItem>()

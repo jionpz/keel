@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { availableParallelism, totalmem } from 'node:os'
 
 export const DEFAULT_MAX_TEST_WORKERS = 4
@@ -53,12 +54,28 @@ export function withDatabaseName(connectionUrl: string, databaseName: string): s
   return parsed.toString()
 }
 
-export function workerDatabaseName(baseDbName: string, poolId: number | string): string {
+/**
+ * 工作树标识：同一台机器上多个工作树并发跑测试时，worker 库名必须互不相同，
+ * 否则一方 globalSetup 的 DROP ... WITH (FORCE) 会删掉另一方正在用的库。
+ *
+ * 已知限制：该标识只区分不同工作树。同一工作树内并发启动两次 vitest 仍会互删库
+ * （实测约 461 个用例失败），因此同一工作树内请串行跑测试。按 PID 隔离需配套
+ * 残留库清理，暂不实现。
+ */
+export function worktreeTag(root: string = process.cwd()): string {
+  return createHash('sha256').update(root).digest('hex').slice(0, 8)
+}
+
+export function workerDatabaseName(
+  baseDbName: string,
+  poolId: number | string,
+  tag: string = worktreeTag(),
+): string {
   const id = String(poolId).trim()
   if (!/^[1-9]\d*$/.test(id)) {
     throw new Error(`worker poolId 必须是正整数，当前为：${poolId}`)
   }
-  return `${baseDbName}_w${id}`
+  return `${baseDbName}_${tag}_w${id}`
 }
 
 export function workerDatabaseUrl(connectionUrl: string, poolId: number | string): string {
