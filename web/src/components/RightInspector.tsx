@@ -507,15 +507,24 @@ export function RightInspector({
     }
   }
 
+  const [gateJustDecided, setGateJustDecided] = useState(false)
+  useEffect(() => {
+    if (!gateJustDecided) return undefined
+    const timer = window.setTimeout(() => setGateJustDecided(false), 900)
+    return () => window.clearTimeout(timer)
+  }, [gateJustDecided])
+
   const handleSubmitGate = async () => {
     const activeGate = inspector.gate
     if (!activeGate) return
     setPendingAction('submit')
     setActionMsg(null)
+    setGateJustDecided(false)
     try {
       await submitDecisionGate(itemId, activeGate, selectedOption, note)
       setNote('')
       setShowOverride(false)
+      setGateJustDecided(true)
       setActionMsg({ kind: 'success', text: '已提交，正在同步最新状态…', area: 'gate' })
       onActionSuccess({ advanceNext: autoAdvance && remainingNeedsCount > 0 })
     } catch (err) {
@@ -663,12 +672,15 @@ export function RightInspector({
       size="small"
       type="primary"
       danger={isDestructiveGate}
-      icon={<SendOutlined />}
-      disabled={submitDisabled}
+      icon={gateJustDecided ? <CheckOutlined className="keel-check-pop" /> : <SendOutlined />}
+      disabled={submitDisabled || gateJustDecided}
       loading={pendingAction === 'submit'}
+      data-decided={gateJustDecided ? 'true' : undefined}
       onClick={isDestructiveGate ? undefined : () => void handleSubmitGate()}
     >
-      {gateSubmitLabel}
+      <span key={gateJustDecided ? 'done' : 'idle'} className="keel-icon-swap">
+        {gateJustDecided ? '已拍板' : gateSubmitLabel}
+      </span>
     </Button>
   )
 
