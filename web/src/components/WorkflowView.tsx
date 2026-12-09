@@ -697,7 +697,7 @@ export function WorkflowView({
                       }
                       const prDot =
                         r.check_status === 'READY'
-                          ? 'var(--keel-emerald)'
+                          ? 'var(--keel-success)'
                           : r.check_status === 'FAILED'
                             ? 'var(--keel-red)'
                             : r.check_status
