@@ -93,7 +93,7 @@ ticket 与 workflow 的租约由 worker 的最长单次运行派生：
 才允许下一轮使用这份脏工作区继续：
 
 - 最近一条 `execute` stage 记录是 `FAILED` / `RUN_TIMEOUT` 或 `FAILED` / `owner lease expired`（worker 崩溃或被杀死导致 lease 过期回收后，同样保留在节点 scope 内的已提交/WIP 工作现场）；
-- 从该失败（锚定在 `ManagedTicketAttemptStarted` 与随后的 `ManagedTicketLeaseExpired` / 阶段失败）到本次认领之间没有进入另一阶段，只有 `ManagedTicketLeaseExpired`、pause/resume、attempt 记录与同决议授权的 `ManagedTicketDecisionOverridden` 事件；pause/resume 不改写 Git，WIP 是否可续跑完全由下一条对 HEAD 和路径的独立校验决定；
+- 从该失败（锚定在 `ManagedTicketAttemptStarted` 与随后的 `ManagedTicketLeaseExpired` / 阶段失败）到本次认领之间没有进入另一阶段，只有 `ManagedTicketLeaseExpired`、pause/resume、attempt 记录、同决议授权的 `ManagedTicketDecisionOverridden`，以及不进入其他阶段且不改写 Git 的纯控制面审计事件（`ManagedSupervisorDeterministicRecovery`、`ManagedSupervisor*` 诊断与故障切换记录、`ManagedTicketTianwen*`、`ManagedSpecSupplementRecorded` 等）；pause/resume 不改写 Git，WIP 是否可续跑完全由下一条对 HEAD 和路径的独立校验决定；
 - ticket 已绑定 workflow node，HEAD 等于 baseline/input commit，或是该 commit 的后代；
   worktree 仍通过路径与隔离检查；
 - 从合法输入到当前工作树的全部已提交 / tracked / untracked 改动都在节点

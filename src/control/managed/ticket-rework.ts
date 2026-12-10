@@ -1068,6 +1068,52 @@ const INTERRUPTED_EXECUTE_ERRORS = new Set([
 
 const CHECKPOINT_ONLY_EXECUTE_ERRORS = new Set(['SCHEMA_VIOLATION', 'PROTOCOL_ERROR'])
 
+/** 控制面监督、天问故障切换与 Issue 补充审计事件；不改写 Git，也不代表进入其他阶段。 */
+const NON_STAGE_CONTROL_AUDIT_EVENTS = new Set([
+  'ManagedSupervisorDeterministicRecovery',
+  'ManagedSupervisorStarted',
+  'ManagedSupervisorDiagnosed',
+  'ManagedSupervisorStrategySelected',
+  'ManagedSupervisorProposalRejected',
+  'ManagedSupervisorFailoverScheduled',
+  'ManagedSupervisorFailoverIsolated',
+  'ManagedSupervisorBudgetExhausted',
+  'ManagedSupervisorOutcomeTracked',
+  'ManagedSupervisorHotspotCoordinated',
+  'ManagedSupervisorDependencySyncFailed',
+  'ManagedSupervisorSystemicIssueLinked',
+  'ManagedSupervisorSystemicRouteRejected',
+  'ManagedSupervisorSystemicInvestigating',
+  'ManagedSupervisorSystemicIssueReconciled',
+  'ManagedSupervisorSystemicIsolated',
+  'ManagedTicketTianwenStarted',
+  'ManagedTicketTianwenFailoverScheduled',
+  'ManagedTicketTianwenUnavailable',
+  'ManagedTicketTianwenLeaseExpired',
+  'ManagedTicketTianwenMemoryEscalated',
+  'ManagedTicketDecisionRequested',
+  'ManagedTicketDecisionEscalated',
+  'ManagedTicketDecisionDelegated',
+  'ManagedDecisionExpired',
+  'ManagedHumanEscalationAttributed',
+  'ManagedHumanEscalationReevaluated',
+  'ManagedBatchRecoveryApplied',
+  'ManagedTicketHeartbeatStallFenced',
+  'ManagedSpecSupplementRecorded',
+  'ManagedActionBlockedByControl',
+  'ManagedActionControlBoundary',
+])
+
+/** 在保留 execute 现场前提下允许继续恢复的非破坏性监督动作（排除 reset_worktree / adopt_commit 等）。 */
+const NON_MUTATING_SUPERVISOR_EXECUTE_ACTIONS = new Set([
+  'rework',
+  'expand_scope',
+  'cooldown_reschedule',
+  'switch_diagnostic_profile',
+  'targeted_investigate',
+  'coordinate_dependency',
+])
+
 export async function interruptedExecuteRecovery(
   task: ManagedTicketTask,
   maxAllowedAttempt: number,
@@ -1257,7 +1303,18 @@ export async function interruptedExecuteRecovery(
           makeError('WORKSPACE_ERROR', `${errorLabel} 后出现无关的决策覆盖，不能确认恢复授权`),
         )
       }
-      if (event.type === 'ManagedTicketPaused' || event.type === 'ManagedTicketScopeExpanded') {
+      if (
+        event.type === 'ManagedTicketPaused' ||
+        event.type === 'ManagedTicketScopeExpanded' ||
+        NON_STAGE_CONTROL_AUDIT_EVENTS.has(event.type)
+      ) {
+        continue
+      }
+      if (
+        event.type === 'ManagedSupervisorActionExecuted' &&
+        typeof payload.action === 'string' &&
+        NON_MUTATING_SUPERVISOR_EXECUTE_ACTIONS.has(payload.action)
+      ) {
         continue
       }
       if (
