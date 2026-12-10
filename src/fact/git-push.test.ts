@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   applyVerifiedHeadDriftToWorktree,
   GitCliPushGateway,
+  inspectLocalBranchDrift,
   syncTicketBranchWithBase,
 } from './git-push.js'
 
@@ -59,6 +60,72 @@ async function lockSyncBaseRef(root: string): Promise<void> {
   await mkdir(dir, { recursive: true })
   await writeFile(join(dir, 'sync-base.lock'), '')
 }
+
+describe('本地分支合并较新的目标基线 (#439)', () => {
+  it('排除已确认的上游历史，保留同一分支之后的独立更改', async () => {
+    const { root, remote, head } = await fixture()
+    await git(root, 'remote', 'add', 'origin', remote)
+    await git(root, 'push', 'origin', 'main')
+    const sync = await syncTicketBranchWithBase({
+      worktreePath: root,
+      remoteUrl: remote,
+      headBranch: 'ai/ticket-push',
+      baseBranch: 'main',
+      token: null,
+    })
+    expect(sync.ok && sync.value.status).toBe('up_to_date')
+    const priorBase = await git(root, 'rev-parse', 'refs/keel/sync-base')
+    await git(root, 'checkout', 'main')
+    await writeFile(join(root, 'upstream.txt'), 'first\n')
+    await git(root, 'add', 'upstream.txt')
+    await git(root, 'commit', '-m', 'upstream work')
+    const upstream = await git(root, 'rev-parse', 'HEAD')
+    await git(root, 'checkout', 'ai/ticket-push')
+    await git(root, 'merge', '--no-ff', '--no-edit', 'main')
+    const mergeHead = await git(root, 'rev-parse', 'HEAD')
+    const inspect = (localHeadSha: string) =>
+      inspectLocalBranchDrift({
+        worktreePath: root,
+        remoteUrl: remote,
+        expectedInputSha: head,
+        localHeadSha,
+        baseBranch: 'main',
+      })
+    const unpublished = await inspect(mergeHead)
+    expect(unpublished.ok && unpublished.value).toMatchObject({
+      status: 'drifted',
+      pureBaseOnly: false,
+      commits: [
+        { kind: 'external_code_change', sha: upstream, changedFiles: ['upstream.txt'] },
+        { kind: 'external_code_change', sha: mergeHead },
+      ],
+    })
+    await git(root, 'push', 'origin', 'main')
+    const clean = await inspect(mergeHead)
+    expect(clean.ok && clean.value).toMatchObject({
+      status: 'drifted',
+      pureBaseOnly: true,
+      commits: [{ kind: 'pure_base_merge', sha: mergeHead }],
+    })
+
+    await writeFile(join(root, 'independent.txt'), 'local work\n')
+    await git(root, 'add', 'independent.txt')
+    await git(root, 'commit', '-m', 'independent ticket change')
+    const tip = await git(root, 'rev-parse', 'HEAD')
+    const mixed = await inspect(tip)
+    expect(mixed.ok && mixed.value).toMatchObject({
+      status: 'drifted',
+      pureBaseOnly: false,
+      commits: [
+        { kind: 'pure_base_merge', sha: mergeHead },
+        { kind: 'external_code_change', sha: tip, changedFiles: ['independent.txt'] },
+      ],
+    })
+    expect(await git(root, 'rev-parse', 'HEAD')).toBe(tip)
+    expect(await git(root, 'rev-parse', 'refs/keel/sync-base')).toBe(priorBase)
+    expect(await git(root, 'status', '--porcelain')).toBe('')
+  })
+})
 
 describe('sync-base ref 写入失败不再被吞', () => {
   it('syncTicketBranchWithBase 在 update-ref 失败时返回错误', async () => {

@@ -166,6 +166,8 @@ verify 的 `checks` 每项都是硬门禁，只包含当前阶段必需的验收
 | `review` | `reviewed_commit` 必须等于当前 HEAD；`diff_digest` 必须等于 Keel 重新计算的 baseline..HEAD diff；open finding 只能进入 rework |
 | `land` | `land.commit` 必须等于当前 HEAD；branch 必须是 `ai/*` 且不等于 base；只登记 `push_and_pr` intent/outbox，不执行 push/PR |
 
+本地分支头发生漂移时，Keel 先用已记录的同步基线判断合并来源。遇到来源尚未确认的合并，Keel 从注册仓库读取当前目标分支，在临时 Git 库中重算提交范围和机械合并证明。票分支独有的提交仍须逐个通过来源、范围及受保护路径检查。取证失败会返回错误，保留工作区供重试。
+
 review 的 diff 摘要由 Control 运行 `git diff --binary baseline..HEAD` 计算；模型自报的
 旧 SHA、旧 diff 或旧 verify 证据都会被拒绝。review 提出 open finding 时任务回到
 `execute`，保留 findings 作为下一轮上下文。当仓库在工作流创建快照中开启了

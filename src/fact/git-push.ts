@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { err, makeError, ok, type Result } from '../contracts/errors.js'
 import type {
@@ -50,6 +52,15 @@ function gitEnv(remoteUrl: string, token: string | undefined): NodeJS.ProcessEnv
   return { ...env, ...authEnvFor(remoteUrl, token, env) }
 }
 
+async function gitObjectsPath(worktreePath: string): Promise<string> {
+  const { stdout } = await run(
+    'git',
+    ['-C', worktreePath, 'rev-parse', '--path-format=absolute', '--git-path', 'objects'],
+    { encoding: 'utf8', env: baseEnv(), timeout: 15_000 },
+  )
+  return stdout.trimEnd()
+}
+
 async function transport(
   input: GitPushInspectInput,
   token: string | undefined,
@@ -57,22 +68,7 @@ async function transport(
   push = false,
 ): Promise<string> {
   // rev-parse 只解析对象库路径，不运行源配置中的传输命令。
-  const objects = push
-    ? (
-        await run(
-          'git',
-          [
-            '-C',
-            input.worktreePath,
-            'rev-parse',
-            '--path-format=absolute',
-            '--git-path',
-            'objects',
-          ],
-          { encoding: 'utf8', env: baseEnv(), timeout: 15_000 },
-        )
-      ).stdout.trim()
-    : undefined
+  const objects = push ? await gitObjectsPath(input.worktreePath) : undefined
   return withTrustedGitDirectory(async (gitDir) => {
     const result = await run('git', ['--git-dir', gitDir, ...args], {
       encoding: 'utf8',
@@ -562,7 +558,7 @@ async function classifyCommitRange(
   worktreePath: string,
   anchorSha: string,
   targetHeadSha: string,
-  baseShaForExclusion: string | null,
+  baseRefForExclusion: string | null,
 ): Promise<ClassifyCommitRangeResult> {
   try {
     const revArgs = [
@@ -571,7 +567,7 @@ async function classifyCommitRange(
       '--reverse',
       '--topo-order',
       `${anchorSha}..${targetHeadSha}`,
-      ...(baseShaForExclusion === null ? [] : [`^${baseShaForExclusion}`]),
+      ...(baseRefForExclusion === null ? [] : [`^${baseRefForExclusion}`]),
     ]
     const rawList = (
       await run('git', revArgs, {
@@ -627,7 +623,7 @@ async function classifyCommitRange(
       if (parentShas.length === 2) {
         const [p1, p2] = parentShas as [string, string]
         const secondIsBase =
-          baseShaForExclusion !== null && (await isGitAncestor(safeArgs, p2, baseShaForExclusion))
+          baseRefForExclusion !== null && (await isGitAncestor(safeArgs, p2, baseRefForExclusion))
         if (secondIsBase) {
           const proof = await proveMechanicalMerge({
             worktreePath,
@@ -943,13 +939,72 @@ export type LocalBranchDriftInspection =
       readonly commits: readonly BranchDriftCommitInfo[]
     }
 
-/** 仅读本地对象库核对工作树本地分支推进（例如 review/land 前被外部快进）。 */
-export async function inspectLocalBranchDrift(input: {
+interface InspectLocalBranchDriftInput {
   readonly worktreePath: string
   readonly expectedInputSha: string
   readonly localHeadSha: string
   readonly baseBranch: string
-}): Promise<Result<LocalBranchDriftInspection>> {
+  readonly remoteUrl: string
+}
+
+async function classifyAgainstBoundBase(
+  input: InspectLocalBranchDriftInput,
+  previousBase: string | null,
+): Promise<Result<ClassifyCommitRangeResult>> {
+  if (!validBaseBranch(input.baseBranch))
+    return err(makeError('SCHEMA_VIOLATION', `不允许的 base 分支：${input.baseBranch}`))
+  const remote = parseRemoteUrl(input.remoteUrl)
+  const token = remote.ok ? await resolveGitHubToken(remote.value.host) : undefined
+  try {
+    const objects = await gitObjectsPath(input.worktreePath)
+    return await withTrustedGitDirectory(async (gitDir) => {
+      const args = ['--git-dir', gitDir]
+      const info = join(gitDir, 'objects', 'info')
+      await mkdir(info)
+      await writeFile(join(info, 'alternates'), `${JSON.stringify(objects)}\n`)
+      // 用已有基线参与 fetch 协商，远端对象和引用都写入临时库。
+      if (previousBase !== null) {
+        await run('git', [...args, 'update-ref', 'refs/keel/previous-base', previousBase], {
+          env: baseEnv(),
+          timeout: 15_000,
+        })
+      }
+      const baseRef = 'refs/keel/current-base'
+      await run(
+        'git',
+        [
+          ...args,
+          'fetch',
+          '--no-tags',
+          '--no-recurse-submodules',
+          '--',
+          input.remoteUrl,
+          `refs/heads/${input.baseBranch}:${baseRef}`,
+        ],
+        {
+          env: { ...gitEnv(input.remoteUrl, token), GIT_ALLOW_PROTOCOL: 'http:https:ssh:file' },
+          timeout: 60_000,
+        },
+      )
+      return ok(
+        await classifyCommitRange(
+          args,
+          input.worktreePath,
+          input.expectedInputSha,
+          input.localHeadSha,
+          baseRef,
+        ),
+      )
+    })
+  } catch (error) {
+    return failure(error, token, '核实绑定仓库的当前基线失败')
+  }
+}
+
+/** 核对工作树本地分支推进；本地证据未识别出合并来源时，从绑定仓库确认基线。 */
+export async function inspectLocalBranchDrift(
+  input: InspectLocalBranchDriftInput,
+): Promise<Result<LocalBranchDriftInspection>> {
   if (input.expectedInputSha === input.localHeadSha) {
     return ok({ status: 'up_to_date' })
   }
@@ -967,13 +1022,23 @@ export async function inspectLocalBranchDrift(input: {
   const syncBaseSha =
     (await resolveGitRefSha(safeArgs, 'refs/keel/sync-base')) ??
     (await resolveGitRefSha(safeArgs, `refs/remotes/origin/${input.baseBranch}`))
-  const classified = await classifyCommitRange(
+  let classified = await classifyCommitRange(
     safeArgs,
     input.worktreePath,
     input.expectedInputSha,
     input.localHeadSha,
     syncBaseSha,
   )
+  const unrecognizedMerge = classified.ok
+    ? classified.commits.some(
+        (commit) => commit.kind === 'external_code_change' && commit.parentShas.length > 1,
+      )
+    : classified.kind === 'unsupported_merge'
+  if (unrecognizedMerge) {
+    const confirmed = await classifyAgainstBoundBase(input, syncBaseSha)
+    if (!confirmed.ok) return confirmed
+    classified = confirmed.value
+  }
   if (!classified.ok) {
     if (classified.kind === 'proof_unknown') {
       return ok({
