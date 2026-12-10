@@ -776,7 +776,7 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
     expect(resCustom?.detail).toContain('not_configured')
   })
 
-  it('3. systemd 模式协调与单元模板验证：使用 systemctl stop/start，不脱离进程管理器并发裸起 serve', async () => {
+  it.each([false, true])('systemd 在途排空超期=%s', async (exceedDeadline) => {
     const dir = await mkdtemp(join(tmpdir(), 'keel-418-systemd-'))
     tempDirs.push(dir)
 
@@ -841,7 +841,7 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
             local_release_dirs: [releaseInbox],
           },
         ],
-        drain_timeout_seconds: 5,
+        drain_timeout_seconds: exceedDeadline ? 1 : 5,
         health_timeout_seconds: 5,
         max_attempts_per_incident: 2,
         cooldown_seconds: 60,
@@ -879,6 +879,11 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
 
     const systemctlCalls: string[] = []
     let lockHeld = true
+    let taskRunning = true
+    let taskInterrupted = false
+    let drainRequested = false
+    let drainObserved = false
+    let unitStateReads = 0
     let activeDigest = b1.manifest.runtime_digest
     let activeCommit = b1.manifest.source_commit
     let activeInstance = 'inst-v1'
@@ -889,8 +894,20 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
       installRoot,
       serviceManager: 'systemd',
       systemdExec: async (args) => {
+        if (args[0] === 'show') {
+          unitStateReads++
+          return unitStateReads === 1 ? 'deactivating' : 'inactive'
+        }
         systemctlCalls.push(args.join(' '))
-        if (args[0] === 'stop') {
+        if (
+          args[0] === 'kill' &&
+          args.includes('--kill-who=main') &&
+          args.includes('--signal=SIGTERM')
+        ) {
+          drainRequested = true
+        } else if (args[0] === 'stop') {
+          taskInterrupted ||= taskRunning
+          taskRunning = false
           lockHeld = false
         } else if (args[0] === 'start') {
           const target = readlinkSync(join(installRoot, 'current'))
@@ -905,18 +922,30 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
             activeInstance = 'inst-v1-rb'
           }
         }
+        return ''
       },
-      checkActiveDrainState: async () => ({
-        pid: 4242,
-        serviceLockHeld: lockHeld,
-        lockHolderPids: lockHeld ? [9001] : [],
-        lockBackendPid: 9001,
-        instanceId: activeInstance,
-        activeTickets: 0,
-        activeWorkflows: 0,
-        executingOutbox: 0,
-      }),
+      checkActiveDrainState: async () => {
+        if (drainRequested && taskRunning) {
+          if (drainObserved && !exceedDeadline) {
+            taskRunning = false
+            lockHeld = false
+          }
+          drainObserved = true
+        }
+        return {
+          pid: 4242,
+          serviceLockHeld: lockHeld,
+          lockHolderPids: lockHeld ? [9001] : [],
+          lockBackendPid: 9001,
+          instanceId: activeInstance,
+          activeTickets: Number(taskRunning),
+          activeWorkflows: 0,
+          executingOutbox: 0,
+        }
+      },
       installArtifact: async (inArg) => {
+        expect(unitStateReads).toBeGreaterThanOrEqual(2)
+        expect(taskRunning).toBe(false)
         await installTarballWithNodeModules(inArg)
       },
       runMigrations: async () => undefined,
@@ -927,16 +956,30 @@ describe('#418 运行时身份绑定、存活回滚、排空自愈、Gate 4 分�
         loadedVersion: activeDigest === b2.manifest.runtime_digest ? '0.10.1' : '0.10.0',
         instanceId: activeInstance,
       }),
-      runFaultProbe: async () => ({ passed: false, summary: 'probe still failing under systemd' }),
+      runFaultProbe: async () => ({
+        passed: false,
+        summary: 'probe still failing under systemd',
+      }),
       drainPollIntervalMs: 10,
       healthPollIntervalMs: 10,
     })
 
+    expect(taskInterrupted).toBe(false)
+    expect(drainObserved).toBe(true)
+    if (exceedDeadline) {
+      expect(row?.status).toBe('FAILED')
+      expect(row?.last_error).toContain('有界排空超时')
+      expect(taskRunning).toBe(true)
+      expect(systemctlCalls).toEqual(['kill --kill-who=main --signal=SIGTERM keel-serve.service'])
+      expect(readlinkSync(join(installRoot, 'current'))).toBe(
+        join(installRoot, 'releases', 'v0.10.0'),
+      )
+      return
+    }
     expect(row?.status).toBe('ROLLED_BACK')
     expect(row?.rollback_verified).toBe(true)
-    // 验证停旧 -> 启新 -> 停活新版 -> 启旧，全程交由 systemd stop/start，绝不并存双实例
     expect(systemctlCalls).toEqual([
-      'stop keel-serve.service',
+      'kill --kill-who=main --signal=SIGTERM keel-serve.service',
       'start keel-serve.service',
       'stop keel-serve.service',
       'start keel-serve.service',
