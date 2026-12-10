@@ -1058,6 +1058,7 @@ export function verifyCheckFailure(
 
 const INTERRUPTED_EXECUTE_ERRORS = new Set([
   'RUN_TIMEOUT',
+  'RUN_TURN_LIMIT',
   'owner lease expired',
   'SCHEMA_VIOLATION',
   'PROTOCOL_ERROR',
@@ -1402,6 +1403,7 @@ export async function decisionRecoveryForExecute(
       'PROTOCOL_ERROR',
       'SCHEMA_VIOLATION',
       'RUN_TIMEOUT',
+      'RUN_TURN_LIMIT',
       'RUN_STALLED',
       'owner lease expired',
     ].includes(previous[blockedIndex]?.error ?? '')
@@ -1565,6 +1567,7 @@ export async function decisionRecoveryForExecute(
     return err(makeError('WORKSPACE_ERROR', '恢复决定的原始 HEAD/diff 证据不一致'))
   if (
     previous.at(-1)?.error === 'RUN_TIMEOUT' ||
+    previous.at(-1)?.error === 'RUN_TURN_LIMIT' ||
     previous.at(-1)?.error === 'owner lease expired'
   ) {
     if (!(await isAncestor(worktree.path, checkpointHead, worktree.head)))

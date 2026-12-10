@@ -3,11 +3,13 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { err, makeError, ok } from '../contracts/errors.js'
 import type { IssueComment, IssueGateway } from '../contracts/issue-gateway.js'
 import { asOwner, asRole, closePool } from '../fact/db.js'
+import { createStopToken } from '../ingress/poller.js'
 import {
   drainIssueWriteback,
   enqueueManagedWorkflowWriteback,
   loadKeelPrCommentIds,
 } from './issue-writeback.js'
+import { createOutboxComponent } from './service/components.js'
 
 const now = '2026-11-12T14:00:00Z'
 let workflowId: string
@@ -81,6 +83,46 @@ describe('managed Issue 回写投递', () => {
     await expect(
       asRole('keel_control', (client) => client.query('DELETE FROM issue_delivery')),
     ).rejects.toMatchObject({ code: '42501' })
+  })
+
+  it('规范补充按分钟读取，间隔内入队的回写仍在下一轮投递', async () => {
+    const { api, create } = gateway()
+    const getIssue = vi.fn(async () =>
+      ok({ number: 7, title: '需求', body: '正文', state: 'open' as const }),
+    )
+    await enable()
+    await asOwner((c) =>
+      c.query('UPDATE managed_workflow SET intake_issue_body_digest=$2 WHERE id=$1', [
+        workflowId,
+        pkgDigest,
+      ]),
+    )
+    const outbox = createOutboxComponent({
+      deps: {
+        push: { push: vi.fn(), inspect: vi.fn() },
+        pullRequests: { createPullRequest: vi.fn() },
+      },
+      issues: { ...api, getIssue },
+    })
+    const stop = createStopToken()
+    const tickAt = (elapsedMs: number) =>
+      outbox.tick?.({
+        now: () => new Date(Date.parse(now) + elapsedMs).toISOString(),
+        instanceId: 'outbox-test',
+        stop,
+        heartbeat: async () => undefined,
+      })
+    await tickAt(0)
+    expect(getIssue).toHaveBeenCalledTimes(1)
+    await asRole('keel_control', (c) =>
+      enqueueManagedWorkflowWriteback(c, { workflowId, event: 'accepted', now }),
+    )
+    await tickAt(2_000)
+    expect(create).toHaveBeenCalledTimes(1)
+    await tickAt(59_999)
+    expect(getIssue).toHaveBeenCalledTimes(1)
+    await tickAt(60_000)
+    expect(getIssue).toHaveBeenCalledTimes(2)
   })
 
   it('默认 off 无出站调用；启用后标记稳定、重放幂等', async () => {

@@ -566,7 +566,7 @@ describe('serveMain', () => {
     },
   )
 
-  it('默认 ingress 按 host 隔离缺凭据的扫描与关闭对账，在同一实例中恢复', async () => {
+  it('默认 ingress 在同一实例中报告和恢复凭据与 Issue 列表故障，其他仓库继续接单', async () => {
     const signals = new FakeSignals()
     const enterprise = 'github.example.test:8443'
     const repos = ['github.com', enterprise].map((host, i) => ({
@@ -576,6 +576,7 @@ describe('serveMain', () => {
       issue_label: 'keel',
     }))
     let enterpriseToken: string | undefined
+    let publicList: 'issues' | 'unavailable' | 'empty' = 'issues'
     let denied = 0
     const provider = new GitHubProvider({
       tokenResolver: async (host) => {
@@ -586,6 +587,9 @@ describe('serveMain', () => {
       fetchFn: async (url, init) => {
         const host = new URL(String(url)).host
         const auth = new Headers(init?.headers).get('authorization')
+        if (host !== enterprise && publicList === 'unavailable')
+          return new Response(null, { status: 503 })
+        if (host !== enterprise && publicList === 'empty') return Response.json([])
         if (host === enterprise && auth !== 'Bearer test-restored') {
           denied++
           return new Response(null, { status: 401 })
@@ -663,10 +667,26 @@ describe('serveMain', () => {
       expect([...driven]).toEqual(['repo-0'])
       expect([...reconciled]).toEqual([repos[0]?.remote_url])
       expect((await health()).find((row) => row.name === 'ingress')?.status).toBe('DEGRADED')
+      publicList = 'unavailable'
+      await waitUntil('混合故障保留认证原因，同时列出暂不可用仓库', async () => {
+        const row = (await health()).find((r) => r.name === 'ingress')
+        return (
+          row?.reason_code === 'AUTH_FAILED' &&
+          row.checkpoint.unavailable_repo_ids?.includes('repo-0')
+        )
+      })
+      expect((await health()).find((row) => row.name === 'ingress')?.checkpoint).toMatchObject({
+        denied_repo_ids: ['repo-1'],
+        unavailable_repo_ids: ['repo-0'],
+      })
       enterpriseToken = 'test-restored'
-      // 同上：内存回调先于健康行落库，须等 ingress 本轮把恢复后的 RUNNING 行写入
-      await waitUntil('已恢复 host 加入后续轮次，且 ingress 已记录恢复', async () => {
+      await waitUntil('其他仓库恢复接单，剩余列表故障独立报告', async () => {
         if (driven.size !== 2 || reconciled.size !== 2) return false
+        const row = (await health()).find((r) => r.name === 'ingress')
+        return row?.status === 'DEGRADED' && row.reason_code === 'HARNESS_UNAVAILABLE'
+      })
+      publicList = 'empty'
+      await waitUntil('Issue 列表恢复为空列表后 ingress 回到 RUNNING', async () => {
         const row = (await health()).find((r) => r.name === 'ingress')
         return row?.status === 'RUNNING' && row.reason_code === null
       })
@@ -675,6 +695,7 @@ describe('serveMain', () => {
         status: 'RUNNING',
         reason_code: null,
         instance_id: service?.instance_id,
+        checkpoint: { unavailable_repo_ids: [], denied_repo_ids: [], missing_hosts: [] },
       })
       expect(process.exitCode).toBeUndefined()
     } finally {

@@ -69,7 +69,10 @@ function spec(over: Partial<RunSpec> = {}): RunSpec {
 const OK_STREAM =
   '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","total_cost_usd":0.01}\n'
 
-function recordingSpawn(): { spawnFn: typeof spawn; calls: string[][] } {
+function recordingSpawn(
+  stream = OK_STREAM,
+  exitCode = 0,
+): { spawnFn: typeof spawn; calls: string[][] } {
   const calls: string[][] = []
   const spawnFn = ((_bin: string, args: readonly string[]) => {
     calls.push([...args])
@@ -77,9 +80,9 @@ function recordingSpawn(): { spawnFn: typeof spawn; calls: string[][] } {
       stdout: Readable
       stderr: Readable
     }
-    p.stdout = Readable.from([OK_STREAM])
+    p.stdout = Readable.from([stream])
     p.stderr = Readable.from([])
-    p.stdout.on('end', () => p.emit('close', 0))
+    p.stdout.on('end', () => p.emit('close', exitCode))
     return p
   }) as unknown as typeof spawn
   return { spawnFn, calls }
@@ -195,6 +198,49 @@ describe('Claude capability / tier', () => {
 })
 
 describe('buildClaudeArgv', () => {
+  it('传递本次轮数上限，达到原生终态时保留聚合用量和会话', async () => {
+    const terminal = {
+      type: 'result',
+      subtype: 'error_max_turns',
+      is_error: true,
+      session_id: 'limited-run',
+      usage: { input_tokens: 120, output_tokens: 23 },
+      total_cost_usd: 0.04,
+    }
+    const { spawnFn, calls } = recordingSpawn(JSON.stringify(terminal) + '\n', 1)
+    const adapter = new ClaudeCodeAdapter({ spawnFn })
+    const started = await adapter.startRun(
+      spec({ limits: { wall_clock_s: 120, budget_usd: null, max_turns: 7 } }),
+    )
+    if (!started.ok) throw new Error(started.error.detail)
+    const result = await adapter.awaitResult(started.value)
+    const argv = calls[0] ?? []
+    expect(argv.slice(argv.indexOf('--max-turns'), argv.indexOf('--max-turns') + 2)).toEqual([
+      '--max-turns',
+      '7',
+    ])
+    expect(result).toMatchObject({
+      ok: true,
+      value: {
+        status: 'FAILED',
+        exhausted_limit: 'max_turns',
+        session_ref: 'limited-run',
+        usage: { tokens_in: 120, tokens_out: 23, cost_usd: 0.04 },
+      },
+    })
+  })
+
+  it.each([0, -1, 1.5, Number.NaN])('拒绝无效轮数上限 %s，不启动子进程', async (max_turns) => {
+    const { spawnFn, calls } = recordingSpawn()
+    const result = await new ClaudeCodeAdapter({ spawnFn }).startRun(
+      spec({
+        limits: { wall_clock_s: 120, budget_usd: null, max_turns },
+      }),
+    )
+    expect(result).toMatchObject({ ok: false, error: { kind: 'CONFIG_INVALID' } })
+    expect(calls).toHaveLength(0)
+  })
+
   it('不传 --bare，保留用户环境的 skills / MCP / hooks 与登录态', () => {
     const argv = buildClaudeArgv(spec())
     expect(argv).not.toContain('--bare')

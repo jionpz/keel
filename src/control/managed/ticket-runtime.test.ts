@@ -3506,69 +3506,84 @@ describe('managed ticket runtime', () => {
     expect(after.value.last_error).toContain('TOOL_PROFILE_MISSING')
   })
 
-  it('execute 超时后保留的同一 worktree WIP 可以跨前置检查失败继续', async () => {
-    const { repoId, root, taskId } = await seed()
-    await bindWorkflowIssue(repoId, taskId, '#134', ['feature.txt'])
-    const timeoutWorker: ManagedTicketWorker = {
-      harness: 'pi',
-      toolInventory: workerTools,
-      run: async () => {
-        await writeFile(join(root, 'feature.txt'), 'partial implementation\n')
-        return {
-          ok: false,
-          error: makeError('RUN_TIMEOUT', 'fixture stage timeout'),
-          usage: ZERO_USAGE,
-        }
-      },
-    }
-    const first = await tickManagedTicket(timeoutWorker, taskId)
-    expect(first).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+  it.each(['RUN_TIMEOUT', 'RUN_TURN_LIMIT'] as const)(
+    'execute %s 后保留用量并从同一工作区继续',
+    async (failure) => {
+      const { repoId, root, taskId } = await seed()
+      await bindWorkflowIssue(repoId, taskId, '#134', ['feature.txt'])
+      const usage = { ...ZERO_USAGE, tokens_in: 120, tokens_out: 23 }
+      const limitedWorker: ManagedTicketWorker = {
+        harness: 'pi',
+        toolInventory: workerTools,
+        run: async () => {
+          await writeFile(join(root, 'feature.txt'), 'partial implementation\n')
+          return {
+            ok: false,
+            error: makeError(failure, 'fixture reached stage limit'),
+            usage,
+          }
+        },
+      }
+      const first = await tickManagedTicket(limitedWorker, taskId)
+      expect(first).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
 
-    // 精确模拟现场：attempt 2 已被前置检查消耗，但没有 managed_ticket_stage 行。
-    expect(
-      await simulatePreflightPause(
-        taskId,
-        'WORKSPACE_ERROR',
-        'ticket worktree 在阶段开始前必须干净',
-      ),
-    ).toBe(2)
-
-    let recovered = false
-    const worker = workerWith(async (input) => {
-      recovered = true
-      await git(input.workspace_path, 'add', '-A')
-      await git(input.workspace_path, 'commit', '-m', 'complete timed out implementation')
-      const commit = await head(input.workspace_path)
-      return success('execute', { commit, worktree_head: commit })
-    })
-    const resumed = await tickManagedTicket(worker, taskId)
-    expect(resumed).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
-    expect(recovered).toBe(true)
-
-    const stages = await listManagedTicketStages(taskId)
-    expect(stages.map((stage) => [stage.attempt, stage.stage, stage.status, stage.error])).toEqual([
-      [1, 'execute', 'FAILED', 'RUN_TIMEOUT'],
-      [3, 'execute', 'SUCCEEDED', null],
-    ])
-    const recovery = (
-      await asRole('keel_control', (c) =>
-        c.query<{ payload: unknown }>(
-          `SELECT payload FROM managed_ticket_event
-           WHERE task_id=$1 AND type='ManagedTicketTimeoutRecovery'`,
-          [taskId],
+      // 精确模拟现场：attempt 2 已被前置检查消耗，但没有 managed_ticket_stage 行。
+      expect(
+        await simulatePreflightPause(
+          taskId,
+          'WORKSPACE_ERROR',
+          'ticket worktree 在阶段开始前必须干净',
         ),
+      ).toBe(2)
+
+      let recovered = false
+      const worker = workerWith(async (input) => {
+        recovered = true
+        expect(await readFile(join(input.workspace_path, 'feature.txt'), 'utf8')).toBe(
+          'partial implementation\n',
+        )
+        await git(input.workspace_path, 'add', '-A')
+        await git(input.workspace_path, 'commit', '-m', 'complete timed out implementation')
+        const commit = await head(input.workspace_path)
+        return success('execute', { commit, worktree_head: commit })
+      })
+      const resumed = await tickManagedTicket(worker, taskId)
+      expect(resumed).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+      expect(recovered).toBe(true)
+
+      const stages = await listManagedTicketStages(taskId)
+      expect(stages[0]?.usage).toEqual(usage)
+      expect(
+        stages.map((stage) => [stage.attempt, stage.stage, stage.status, stage.error]),
+      ).toEqual([
+        [1, 'execute', 'FAILED', failure],
+        [3, 'execute', 'SUCCEEDED', null],
+      ])
+      const recovery = (
+        await asRole('keel_control', (c) =>
+          c.query<{ payload: unknown }>(
+            `SELECT payload FROM managed_ticket_event
+           WHERE task_id=$1 AND type=$2`,
+            [
+              taskId,
+              failure === 'RUN_TIMEOUT'
+                ? 'ManagedTicketTimeoutRecovery'
+                : 'ManagedTicketCheckpointRecovered',
+            ],
+          ),
+        )
+      ).rows[0]
+      expect(recovery?.payload).toMatchObject({
+        stage: 'execute',
+        previousAttempt: 1,
+        attempt: 3,
+        changedFiles: ['feature.txt'],
+      })
+      expect((recovery?.payload as { dirtyDigest?: unknown } | undefined)?.dirtyDigest).toMatch(
+        /^[a-f0-9]{64}$/,
       )
-    ).rows[0]
-    expect(recovery?.payload).toMatchObject({
-      stage: 'execute',
-      previousAttempt: 1,
-      attempt: 3,
-      changedFiles: ['feature.txt'],
-    })
-    expect((recovery?.payload as { dirtyDigest?: unknown } | undefined)?.dirtyDigest).toMatch(
-      /^[a-f0-9]{64}$/,
-    )
-  })
+    },
+  )
 
   it.each([
     'unchanged',

@@ -3,7 +3,7 @@
 import type { KeelError, Result } from '../../contracts/errors.js'
 import type { IssueGateway } from '../../contracts/issue-gateway.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
-import { interruptibleSleep } from '../../ingress/poller.js'
+import { DEFAULT_INTERVAL_MS, interruptibleSleep } from '../../ingress/poller.js'
 import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/review-config.js'
 import { drainIssueWriteback } from '../issue-writeback.js'
 import {
@@ -343,8 +343,11 @@ export function createOutboxComponent(options: {
   readonly reviewRework?: ReviewReworkConfig
   readonly intervalMs?: number
   readonly reconcileIntervalMs?: number
+  readonly supplementPollIntervalMs?: number
 }): ServiceComponent {
   let lastReconcileAt = 0
+  let nextSupplementPollAt = Number.NEGATIVE_INFINITY
+  const supplementPollIntervalMs = options.supplementPollIntervalMs ?? DEFAULT_INTERVAL_MS
   const reconcileIntervalMs = options.reconcileIntervalMs ?? 60_000
   return {
     name: 'outbox',
@@ -401,17 +404,17 @@ export function createOutboxComponent(options: {
         options.issues === undefined || context.stop.requested
           ? 0
           : await drainIssueWriteback(options.issues, nowIso, { shouldStop })
-      const specSupplements =
-        options.issues === undefined || context.stop.requested
-          ? 0
-          : (
-              await syncManagedSpecSupplements(options.issues, nowIso, {
-                shouldStop,
-                ...(options.reviewRework === undefined
-                  ? {}
-                  : { maxPrReworkRounds: options.reviewRework.maxRounds }),
-              })
-            ).applied.filter((item) => item.outcome === 'applied').length
+      let specSupplements = 0
+      if (options.issues !== undefined && !context.stop.requested && now >= nextSupplementPollAt) {
+        const result = await syncManagedSpecSupplements(options.issues, nowIso, {
+          shouldStop,
+          ...(options.reviewRework === undefined
+            ? {}
+            : { maxPrReworkRounds: options.reviewRework.maxRounds }),
+        })
+        nextSupplementPollAt = Date.parse(context.now()) + supplementPollIntervalMs
+        specSupplements = result.applied.filter((item) => item.outcome === 'applied').length
+      }
       return {
         worked:
           action.value !== null ||

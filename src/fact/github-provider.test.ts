@@ -1985,6 +1985,138 @@ describe('parseRemoteUrl 归一与拒绝路径', () => {
   })
 })
 
+describe('Issue 读取限流', () => {
+  const issues = '/repos/acme/widget/issues'
+  const issue = { number: 1, title: '测试', body: '', state: 'open', labels: [] }
+  const start = Date.UTC(2026, 0, 10)
+
+  it.each<{ status: number; headers: Record<string, string>; seconds: number }>([
+    {
+      status: 403,
+      headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(start / 1000 + 60) },
+      seconds: 60,
+    },
+    { status: 429, headers: { 'retry-after': '12' }, seconds: 12 },
+    {
+      status: 403,
+      headers: { 'retry-after': new Date(start + 23_000).toUTCString() },
+      seconds: 23,
+    },
+    { status: 429, headers: {}, seconds: 60 },
+    { status: 429, headers: { 'retry-after': 'invalid' }, seconds: 60 },
+    {
+      status: 403,
+      headers: {
+        'retry-after': '12',
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': String(start / 1000 + 30),
+      },
+      seconds: 30,
+    },
+  ])(
+    'HTTP $status 限流持续 $seconds 秒，截止前同仓列表和明细不再发网',
+    async ({ status, headers, seconds }) => {
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
+      try {
+        const gh = provider()
+        const list = vi.fn<Handler>(() => ({ status, headers, json: {} }))
+        const detail = vi.fn<Handler>(() => ({ status: 200, json: issue }))
+        routes.set(routeKey('GET', `${issues}?`), list)
+        routes.set(routeKey('GET', `${issues}/1`), detail)
+        expect(await gh.listOpenIssues(REMOTE, 'keel')).toMatchObject({
+          ok: false,
+          error: { kind: 'HARNESS_UNAVAILABLE' },
+        })
+        clock.mockReturnValue(start + seconds * 1000 - 1)
+        expect(await gh.listOpenIssues(REMOTE, 'keel')).toMatchObject({
+          ok: false,
+          error: { retryable: true },
+        })
+        expect(await gh.getIssue(REMOTE, 1)).toMatchObject({
+          ok: false,
+          error: { kind: 'HARNESS_UNAVAILABLE' },
+        })
+        expect(list).toHaveBeenCalledTimes(1)
+        expect(detail).not.toHaveBeenCalled()
+        clock.mockReturnValue(start + seconds * 1000)
+        expect((await gh.getIssue(REMOTE, 1)).ok).toBe(true)
+        expect(detail).toHaveBeenCalledTimes(1)
+      } finally {
+        clock.mockRestore()
+      }
+    },
+  )
+
+  it('同一主机和凭据共享 Issue 读取窗口，其他主机和轮换后的凭据独立', async () => {
+    let token = 'fixture-first'
+    const gh = new GitHubProvider({
+      apiRoot: baseUrl,
+      tokenResolver: async () => token,
+      fetchFn: (input, init) => http.fetch(input, init),
+    })
+    routes.set(routeKey('GET', issues), () => ({
+      status: 429,
+      headers: { 'retry-after': '60' },
+      json: {},
+    }))
+    const sibling = vi.fn<Handler>(() => ({ status: 200, json: issue }))
+    routes.set(routeKey('GET', '/repos/acme/other/issues/1'), sibling)
+    expect((await gh.getIssue(REMOTE, 1)).ok).toBe(false)
+    expect((await gh.getIssue('https://github.com/acme/other.git', 1)).ok).toBe(false)
+    expect(sibling).not.toHaveBeenCalled()
+    expect((await gh.getIssue('https://github.example.org/acme/other.git', 1)).ok).toBe(true)
+    token = 'fixture-second'
+    expect(await gh.refreshHostCredential('github.com')).toBe(true)
+    expect((await gh.getIssue('https://github.com/acme/other.git', 1)).ok).toBe(true)
+    expect(sibling).toHaveBeenCalledTimes(2)
+  })
+
+  it('迟到的短限流回执保留并发请求已记录的较晚恢复时间', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
+    try {
+      let finishShort: (response: Response) => void = () => {
+        throw new Error('短请求尚未到达')
+      }
+      const fetchFn = vi
+        .fn<typeof fetch>()
+        .mockImplementationOnce(
+          () =>
+            new Promise<Response>((resolve) => {
+              finishShort = resolve
+            }),
+        )
+        .mockResolvedValueOnce(
+          new Response(null, { status: 429, headers: { 'retry-after': '60' } }),
+        )
+        .mockImplementation(async () => Response.json(issue))
+      const gh = provider({ fetchFn })
+      const shortRead = gh.getIssue(REMOTE, 1)
+      expect((await gh.getIssue(REMOTE, 2)).ok).toBe(false)
+      finishShort(new Response(null, { status: 429, headers: { 'retry-after': '10' } }))
+      expect((await shortRead).ok).toBe(false)
+      clock.mockReturnValue(start + 11_000)
+      expect((await gh.getIssue(REMOTE, 1)).ok).toBe(false)
+      expect(fetchFn).toHaveBeenCalledTimes(2)
+      clock.mockReturnValue(start + 60_000)
+      expect((await gh.getIssue(REMOTE, 1)).ok).toBe(true)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it.each([403, 503])('普通 HTTP %i 不建立限流窗口', async (status) => {
+    const gh = provider()
+    const response = vi
+      .fn<Handler>()
+      .mockReturnValueOnce({ status, json: {} })
+      .mockReturnValue({ status: 200, json: issue })
+    routes.set(routeKey('GET', `${issues}/1`), response)
+    expect((await gh.getIssue(REMOTE, 1)).ok).toBe(false)
+    expect((await gh.getIssue(REMOTE, 1)).ok).toBe(true)
+    expect(response).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('listOpenIssues —— poller 的扫描入口', () => {
   /** issues API 的列表元素形状；extra 用来模拟 PR / 跨页重复 */
   function listed(n: number, extra: Record<string, unknown> = {}): Record<string, unknown> {

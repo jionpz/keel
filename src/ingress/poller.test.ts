@@ -162,7 +162,7 @@ describe('pollOnce · managed 仓库扫描与驱动判定', () => {
     )
     expect(h.runCalls.map((req) => req.repoId)).toEqual([REPO_A.id])
     expect(issueState).not.toHaveBeenCalled()
-    expect(report).toHaveBeenCalledWith([], [REPO_B.id])
+    expect(report).toHaveBeenCalledWith([], [REPO_B.id], [])
   })
 
   it('截断仓库不触发缺席清理，完整仓库仍独立触发；后续完整扫描才确认缺席', async () => {

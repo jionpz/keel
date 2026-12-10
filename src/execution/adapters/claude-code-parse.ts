@@ -43,6 +43,7 @@ export interface ParsedClaudeRun {
   readonly sawResult: boolean
   /** 文档：失败也可能打在 stdout 的 result 上 */
   readonly isError: boolean
+  readonly maxTurnsReached: boolean
 }
 
 interface ClaudeUsage {
@@ -62,6 +63,7 @@ interface ClaudeResultEvent {
   total_cost_usd?: unknown
   usage?: ClaudeUsage
   is_error?: unknown
+  subtype?: unknown
   /** `type=assistant` 行才有 */
   message?: ClaudeAssistantMessage
 }
@@ -97,6 +99,7 @@ export class ClaudeStreamParser {
   private text: string | null = null
   private sawResult = false
   private isError = false
+  private maxTurnsReached = false
   private readonly nonJsonLines: string[] = []
   private costUsd: number | null = null
   private tokensIn: number | null = null
@@ -145,6 +148,7 @@ export class ClaudeStreamParser {
       nonJsonLines: this.nonJsonLines,
       sawResult: this.sawResult,
       isError: this.isError,
+      maxTurnsReached: this.maxTurnsReached,
     }
   }
 
@@ -191,6 +195,7 @@ export class ClaudeStreamParser {
 
     this.sawResult = true
     this.isError = e.is_error === true
+    this.maxTurnsReached = e.subtype === 'error_max_turns'
 
     if (typeof e.result === 'string') {
       const trimmed = e.result.trim()

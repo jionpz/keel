@@ -1789,7 +1789,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       }
       const pause =
         claim.attempt >= claim.task.max_attempts ||
-        !['PROTOCOL_ERROR', 'RUN_TIMEOUT'].includes(reviewRun.error.kind)
+        !['PROTOCOL_ERROR', 'RUN_TIMEOUT', 'RUN_TURN_LIMIT'].includes(reviewRun.error.kind)
       return failStage(
         claim,
         reviewBranch.stageId,

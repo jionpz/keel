@@ -186,6 +186,22 @@ function parseApiRootsMap(raw: string | undefined): Result<ReadonlyMap<string, s
 const POLL_INTERVAL_MS = 10_000
 const POLL_TIMEOUT_MS = 30 * 60_000
 const EMPTY_SETTLE_MS = 90_000
+const ISSUE_READ_BACKOFF_MS = 60_000
+
+function issueReadRetryAt(headers: Headers, now: number): number {
+  const after = headers.get('retry-after')
+  const reset = headers.get('x-ratelimit-reset')
+  const deadlines: number[] = []
+  if (after !== null) {
+    if (/^\d+$/.test(after)) deadlines.push(now + Number(after) * 1000)
+    else if (after.endsWith(' GMT')) deadlines.push(Date.parse(after))
+  }
+  if (headers.get('x-ratelimit-remaining') === '0' && reset !== null && /^\d+$/.test(reset))
+    deadlines.push(Number(reset) * 1000)
+  const valid = deadlines.filter((value) => Number.isFinite(new Date(value).getTime()))
+  return valid.length > 0 ? Math.max(...valid) : now + ISSUE_READ_BACKOFF_MS
+}
+
 const CI_PAGE_SIZE = 100
 const CI_MAX_PAGES = 10
 
@@ -516,6 +532,7 @@ export class GitHubProvider
   private apiRootEnvBoundHost: string | undefined
   /** 按 host/authority 缓存成功解析的凭据。 */
   private readonly tokenCache = new Map<string, string>()
+  private readonly issueReadLimits = new Map<string, number>()
 
   constructor(opts: GitHubProviderOptions = {}) {
     this.apiRootOverride = opts.apiRoot
@@ -664,6 +681,18 @@ export class GitHubProvider
     const method = (init.method ?? 'GET').toUpperCase()
     const baseUrl = new URL(`${root.value}${path}`)
     const rootOrigin = new URL(root.value).origin
+    const issueReadKey =
+      method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/issues(?:[/?]|$)/.test(path)
+        ? createHash('sha256').update(id.tokenKey).update('\0').update(token).digest('hex')
+        : undefined
+    const retryAt = issueReadKey === undefined ? undefined : this.issueReadLimits.get(issueReadKey)
+    if (retryAt !== undefined && retryAt > Date.now())
+      return err(
+        makeError(
+          'HARNESS_UNAVAILABLE',
+          `GitHub Issue 读取限流，重试时间 ${new Date(retryAt).toISOString()}`,
+        ),
+      )
 
     const doFetch = async (url: string): Promise<Result<Response>> => {
       try {
@@ -760,6 +789,15 @@ export class GitHubProvider
     const limited =
       res.status === 403 &&
       (res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after'))
+    if (issueReadKey !== undefined && (limited || res.status === 429)) {
+      const now = Date.now()
+      for (const [key, until] of this.issueReadLimits) {
+        if (until <= now) this.issueReadLimits.delete(key)
+      }
+      const deadline = issueReadRetryAt(res.headers, now)
+      if (deadline > (this.issueReadLimits.get(issueReadKey) ?? now))
+        this.issueReadLimits.set(issueReadKey, deadline)
+    }
     if ((res.status === 401 || res.status === 403) && !limited) {
       return err(makeError('AUTH_FAILED', `GitHub 认证失败(HTTP ${res.status})`))
     }

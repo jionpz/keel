@@ -121,6 +121,8 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
   }
 
   async startRun(spec: RunSpec, hooks?: RunHooks): Promise<Result<RunHandle>> {
+    if (!Number.isSafeInteger(spec.limits.max_turns) || spec.limits.max_turns < 1)
+      return err(makeError('CONFIG_INVALID', 'Claude Code max_turns 必须是正整数'))
     if (spec.model !== undefined && spec.model.trim() === '') {
       return err(makeError('CAPABILITY_UNSUPPORTED', 'RunSpec.model 不能为空白；空白不等于未指定'))
     }
@@ -202,7 +204,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
     state.proc = null
     const parsed = parser.end()
 
-    if (state.aborted) {
+    if (state.aborted || parsed.maxTurnsReached) {
       // 中断前的已花用量（issue #74）：stdout 由 run() 完整收集，中断后仍可解析。
       // 有 result 且带聚合值 → 以它为准（避免与 assistant 求和重复计数）；
       // result 存在但用量全空（畸形 / 被裁剪）→ 回退已见到的 assistant 累加值。
@@ -211,15 +213,16 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
         parsed.usage.tokens_in !== null ||
         parsed.usage.tokens_out !== null ||
         parsed.usage.cost_usd !== null
-      return ok({
-        status: state.timeout ? 'TIMEOUT' : 'CANCELLED',
+      const receipt = {
         text: null,
         proposals: [],
         usage: hasAggregate ? parsed.usage : parsed.partialUsage,
         session_ref: parsed.sessionRef,
         session_refs_observed: parsed.sessionRefsObserved,
         session_ref_changed: parsed.sessionRefChanged,
-      })
+      }
+      if (state.aborted) return ok({ ...receipt, status: state.timeout ? 'TIMEOUT' : 'CANCELLED' })
+      return ok({ ...receipt, status: 'FAILED', exhausted_limit: 'max_turns' })
     }
 
     if (proc.code !== 0) {
@@ -367,7 +370,12 @@ export function buildClaudeArgv(spec: RunSpec, opts: ClaudeArgvOpts = {}): strin
   // 不传 --bare，保留用户在宿主环境安装的 skills、MCP、hooks、插件与登录态。
   const argv = ['-p', opts.prompt ?? '', '--output-format', 'stream-json', '--verbose']
 
-  argv.push('--permission-mode', permissionMode(spec.permissions.mode))
+  argv.push(
+    '--permission-mode',
+    permissionMode(spec.permissions.mode),
+    '--max-turns',
+    String(spec.limits.max_turns),
+  )
 
   const tools =
     opts.tools !== undefined

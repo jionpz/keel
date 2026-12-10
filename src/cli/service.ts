@@ -45,7 +45,12 @@ import {
   RESIDENT_LOCK_CLASS_ID,
   RESIDENT_LOCK_OBJ_IDS,
 } from '../fact/resident-lock.js'
-import { createStopToken, type PollerSignalSource, runPollerForever } from '../ingress/poller.js'
+import {
+  createStopToken,
+  DEFAULT_INTERVAL_MS,
+  type PollerSignalSource,
+  runPollerForever,
+} from '../ingress/poller.js'
 import { redactError } from '../shared/redact.js'
 import { parseReviewReworkConfig, type ReviewReworkConfig } from '../shared/review-config.js'
 import { readRuntimeVersion } from '../shared/runtime-version.js'
@@ -177,7 +182,7 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
   --no-ingress              不运行 GitHub issue 接入 poller（默认运行）
   --workers <n>             并发 ticket worker 协程数（也可设 KEEL_TICKET_WORKERS），缺省 1，范围 0-64（0=仅运行编排协调）
   --ingress-concurrency <n> ingress 在途驱动上限，缺省 3，范围 1-64（--concurrency 为兼容别名）
-  --ingress-interval <ms>   ingress 扫描间隔，缺省 60000
+  --ingress-interval <ms>   Issue 接入与规范补充扫描间隔，缺省 60000
   --managed-interval <ms>   managed 空闲轮询间隔，缺省 1000
   --outbox-interval <ms>    outbox 空闲轮询间隔，缺省 2000
   --checks-interval <ms>    required checks 轮询间隔，缺省 10000
@@ -205,6 +210,7 @@ function buildDefaultComponents(options: {
   readonly systemicSettings?: SystemicRuntimeSettings
   readonly intervals: {
     readonly managed: number
+    readonly issueScan: number
     readonly outbox: number
     readonly checks: number
   }
@@ -257,6 +263,7 @@ function buildDefaultComponents(options: {
         issues: provider,
         ...(options.reviewRework === undefined ? {} : { reviewRework: options.reviewRework }),
         intervalMs: options.intervals.outbox,
+        supplementPollIntervalMs: options.intervals.issueScan,
       }),
     },
     {
@@ -285,13 +292,17 @@ function buildDefaultComponents(options: {
             stopToken: stop,
             hostCredentials: {
               refresh: (host) => provider.refreshHostCredential(host, ingress.tokenResolver),
-              report: async (missingHosts, deniedRepoIds) => {
+              report: async (missingHosts, deniedRepoIds, listFailures) => {
+                const reasonCode =
+                  missingHosts.length > 0 || deniedRepoIds.length > 0
+                    ? 'AUTH_FAILED'
+                    : listFailures[0]?.kind
                 await context.reportHealth?.({
-                  ...(missingHosts.length === 0 && deniedRepoIds.length === 0
+                  ...(reasonCode === undefined
                     ? { status: 'RUNNING' }
                     : {
                         status: 'DEGRADED',
-                        reasonCode: 'AUTH_FAILED',
+                        reasonCode,
                         detail: [
                           ...(missingHosts.length
                             ? [`GitHub 凭据不可用（${missingHosts.join(', ')}）`]
@@ -299,9 +310,16 @@ function buildDefaultComponents(options: {
                           ...(deniedRepoIds.length
                             ? [`GitHub 拒绝访问 ${deniedRepoIds.length} 个仓库`]
                             : []),
+                          ...(listFailures.length
+                            ? [`无法读取 ${listFailures.length} 个仓库的 Issue 列表`]
+                            : []),
                         ].join('；'),
                       }),
-                  checkpoint: { missing_hosts: missingHosts, denied_repo_ids: deniedRepoIds },
+                  checkpoint: {
+                    missing_hosts: missingHosts,
+                    denied_repo_ids: deniedRepoIds,
+                    unavailable_repo_ids: listFailures.map((failure) => failure.repoId),
+                  },
                 })
               },
             },
@@ -441,7 +459,7 @@ export async function serveMain(
     }
     const ticketWorkers = resolveTicketWorkers(flags)
     const concurrency = resolveIngressConcurrency(flags)
-    const ingressInterval = positiveInteger(flags, 'ingress-interval', 60_000)
+    const ingressInterval = positiveInteger(flags, 'ingress-interval', DEFAULT_INTERVAL_MS)
 
     const heartbeatMs = positiveInteger(flags, 'heartbeat-ms', DEFAULT_HEARTBEAT_MS)
     const acquire = (role: ResidentRole) =>
@@ -548,6 +566,7 @@ export async function serveMain(
         ingressHarness === null
           ? undefined
           : createPollerDeps({
+              maintenanceOwner: 'outbox',
               harness: ingressHarness,
               ...(model.value === undefined ? {} : { model: model.value }),
               modelRouting: routing.value,
@@ -568,6 +587,7 @@ export async function serveMain(
         systemicSettings,
         intervals: {
           managed: positiveInteger(flags, 'managed-interval', 1_000),
+          issueScan: ingressInterval,
           outbox: positiveInteger(flags, 'outbox-interval', 2_000),
           checks: positiveInteger(flags, 'checks-interval', 10_000),
         },
