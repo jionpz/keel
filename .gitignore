@@ -31,3 +31,9 @@ venv/
 
 # WorkBuddy 会话数据/工作日志（2026-08-27 加入）
 .workbuddy/
+
+# 本地设计预览与截图产物
+/design-demos/
+/.playwright-mcp/
+/.pi-glla/
+/*.png

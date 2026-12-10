@@ -15,9 +15,11 @@ import {
 import { Alert, Avatar, Badge, Button, Collapse, Input, Popconfirm, Space, Tag } from 'antd'
 import { useEffect, useState } from 'react'
 import {
+  decisionSubmissionKey,
   getGateReasonError,
   resolveDefaultGateOption,
-  submitDecisionGate,
+  submitDecisionGateOnce,
+  useDecisionSubmission,
 } from '../utils/decisionGate.js'
 import type { ActiveDecisionGate } from '../utils/detailViewModel.js'
 import { fmtClock } from '../utils/format.js'
@@ -99,7 +101,10 @@ export function TeamChatBox({
   const isMac = isMacPlatform()
   const submitShortcut = isMac ? '⌘↵' : 'Ctrl+Enter'
 
-  const gateKey = `${itemId ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}`
+  // head 变化也必须清空选择：旧 head 上的「批准」不能带到新 head 提交
+  const gateKey = `${itemId ?? ''}:${gate?.kind ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}:${
+    gate?.kind === 'managed_pr_decision' ? (gate.headSha ?? '') : ''
+  }`
   const [prevGateKey, setPrevGateKey] = useState(gateKey)
   if (prevGateKey !== gateKey) {
     setPrevGateKey(gateKey)
@@ -132,8 +137,11 @@ export function TeamChatBox({
   const reasonCheck = canReplyInline
     ? getGateReasonError(gate, selectedOption, note)
     : { required: false, error: null }
+  // 与右栏共用登记：任一入口在途或已成功，即禁止再次提交
+  const sharedSubmission = useDecisionSubmission(decisionSubmissionKey(itemId ?? '', gate))
   const submitDisabled =
     submitting ||
+    sharedSubmission !== undefined ||
     !canReplyInline ||
     reasonCheck.error !== null ||
     !selectedOption ||
@@ -141,11 +149,11 @@ export function TeamChatBox({
   const isDestructive = gate?.kind === 'managed_pr_decision' && selectedOption === 'reject'
 
   const handleSendReply = async () => {
-    if (!itemId || !gate || !onActionSuccess) return
+    if (!itemId || !gate || !onActionSuccess || submitDisabled) return
     setSubmitting(true)
     setFeedback(null)
     try {
-      await submitDecisionGate(itemId, gate, selectedOption, note)
+      await submitDecisionGateOnce(itemId, gate, selectedOption, note)
       setNote('')
       setComposerOpen(false)
       setFeedback({ kind: 'success', text: '回复已发送，正在推进流程…' })

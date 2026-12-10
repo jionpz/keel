@@ -195,7 +195,7 @@ export function antdTagColor(tone: StatusTone): string {
     case 'done':
       return 'success'
     case 'running':
-      return 'green'
+      return 'processing'
     default:
       return 'default'
   }

@@ -1,5 +1,83 @@
+import { useSyncExternalStore } from 'react'
 import { postAction } from '../api.js'
 import type { ActiveDecisionGate } from './detailViewModel.js'
+
+// 右栏与群聊共用的提交登记：同一决定（工作项+类型+请求号+修订号）只允许一次在途/成功提交
+export type DecisionSubmissionState = 'pending' | 'done'
+const submissions = new Map<string, DecisionSubmissionState>()
+const listeners = new Set<() => void>()
+const notify = () => {
+  for (const l of listeners) l()
+}
+
+export function decisionSubmissionKey(itemId: string, gate: ActiveDecisionGate | null): string {
+  return `${itemId}:${gate?.kind ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}:${
+    gate?.kind === 'managed_pr_decision' ? (gate.headSha ?? '') : ''
+  }`
+}
+
+export function useDecisionSubmission(key: string): DecisionSubmissionState | undefined {
+  return useSyncExternalStore(
+    (cb) => {
+      listeners.add(cb)
+      return () => listeners.delete(cb)
+    },
+    () => submissions.get(key),
+    () => undefined,
+  )
+}
+
+// 服务端已确认该项 gate 关闭或换成新决定后，回收它的旧 done 登记；在途和仍是当前 gate 的成功登记保留
+export function reconcileDecisionSubmissions(itemId: string, currentKey: string | null): void {
+  const prefix = `${itemId}:`
+  let changed = false
+  for (const [key, state] of submissions) {
+    if (state === 'done' && key.startsWith(prefix) && key !== currentKey) {
+      submissions.delete(key)
+      changed = true
+    }
+  }
+  if (changed) notify()
+}
+
+// 仅供测试：清空模块级提交登记，避免用例间串状态
+export function resetDecisionSubmissions(): void {
+  submissions.clear()
+  notify()
+}
+
+/** 仅供测试：当前登记条目数 */
+export function decisionSubmissionCount(): number {
+  return submissions.size
+}
+
+export class DuplicateDecisionSubmissionError extends Error {
+  constructor() {
+    super('该决定已提交，正在同步最新状态')
+    this.name = 'DuplicateDecisionSubmissionError'
+  }
+}
+
+export async function submitDecisionGateOnce(
+  itemId: string,
+  gate: ActiveDecisionGate,
+  selectedOption: string,
+  note: string,
+): Promise<void> {
+  const key = decisionSubmissionKey(itemId, gate)
+  if (submissions.has(key)) throw new DuplicateDecisionSubmissionError()
+  submissions.set(key, 'pending')
+  notify()
+  try {
+    await submitDecisionGate(itemId, gate, selectedOption, note)
+    submissions.set(key, 'done')
+  } catch (err) {
+    submissions.delete(key)
+    throw err
+  } finally {
+    notify()
+  }
+}
 
 export function getGateReasonError(
   gate: ActiveDecisionGate | null,

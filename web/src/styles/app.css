@@ -3,40 +3,53 @@
 /* ─── Keel 龙骨精密总控台（Maritime Precision Bridge）设计令牌 ─── */
 
 :root {
-  --keel-bg: #f1f4f8;
-  --keel-surface: #ffffff;
-  --keel-surface-subtle: #f6f8fb;
-  --keel-surface-well: #edf1f6;
-  --keel-surface-hover: #e7ecf3;
-  --keel-border: #dce2ec;
-  --keel-border-soft: #e8ecf3;
-  --keel-border-strong: #bcc7d6;
+  /* style-a 柔和米色：emerald 槽位承载陶土 accent，blue=进行中，amber=等待 */
+  --keel-bg: #f3eee3;
+  --keel-surface: #fcfaf5;
+  --keel-surface-subtle: #ebe5d7;
+  --keel-surface-well: #e2dbcb;
+  --keel-surface-hover: #f6f1e7;
+  --keel-border: #e4ddcd;
+  --keel-border-soft: #eee8dc;
+  --keel-border-strong: #d6cdb9;
 
-  --keel-ink: #0d1520;
-  --keel-ink-2: #3b495c;
-  --keel-ink-3: #68778d;
-  --keel-link: #0a7b5a;
-  --keel-link-hover: #065a41;
+  --keel-ink: #2a2620;
+  --keel-ink-2: #544d42;
+  --keel-ink-3: #625a4b;
+  --keel-link: #a44f31;
+  --keel-link-hover: #c96442;
 
-  --keel-emerald: #0a7b5a;
-  --keel-emerald-wash: #e6f5ef;
-  --keel-emerald-border: #9adbc4;
-  --keel-emerald-ink: #065a41;
+  --keel-emerald: #c96442;
+  --keel-emerald-wash: #f8e9df;
+  --keel-emerald-border: #f3d9ca;
+  --keel-emerald-ink: #a44f31;
 
-  --keel-amber: #b45309;
-  --keel-amber-wash: #fef8ec;
-  --keel-amber-border: #f6d28b;
-  --keel-amber-ink: #854d0e;
+  --keel-ok: #6b8a5a;
+  /* 成功语义（CI 通过、Diff 新增）：与陶土 accent 分离 */
+  --keel-success: #6b8a5a;
+  --keel-success-wash: #e8eee0;
+  --keel-success-border: #c9d6bb;
+  --keel-success-ink: #4a6440;
+  --keel-done: #9d9582;
+  --keel-done-wash: #ece6da;
 
-  --keel-red: #c81e1e;
-  --keel-red-wash: #fdf2f2;
-  --keel-red-border: #f8b4b4;
-  --keel-red-ink: #9b1c1c;
+  --keel-amber: #a08a48;
+  --keel-amber-wash: #f2ead6;
+  --keel-amber-border: #e3d3a8;
+  --keel-amber-ink: #6b5a26;
 
-  --keel-blue: #1d5fbf;
-  --keel-blue-wash: #eef4fc;
-  --keel-blue-border: #bfd4f2;
-  --keel-blue-ink: #1a4e9b;
+  --keel-red: #b4483a;
+  --keel-red-wash: #f7e4df;
+  --keel-red-border: #e8bdb3;
+  --keel-red-ink: #8f3528;
+
+  --keel-blue: #5b7c99;
+  --keel-blue-wash: #e9edef;
+  --keel-blue-border: #c6d2dc;
+  --keel-blue-ink: #46637d;
+
+  --keel-shadow: 0 1px 2px rgba(74, 58, 30, 0.05), 0 3px 10px rgba(74, 58, 30, 0.05);
+  --keel-shadow-hi: 0 2px 4px rgba(74, 58, 30, 0.07), 0 8px 22px rgba(74, 58, 30, 0.09);
 
   --keel-display:
     "SF Pro Display", "Avenir Next", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei",
@@ -49,40 +62,51 @@
 }
 
 :root[data-theme="dark"] {
-  --keel-bg: #0a0f16;
-  --keel-surface: #101722;
-  --keel-surface-subtle: #151e2c;
-  --keel-surface-well: #0d131d;
-  --keel-surface-hover: #1b2638;
-  --keel-border: #222e40;
-  --keel-border-soft: #1a2433;
-  --keel-border-strong: #33445c;
+  --keel-bg: #1e1c18;
+  --keel-surface: #272420;
+  --keel-surface-subtle: #312d27;
+  --keel-surface-well: #3a352e;
+  --keel-surface-hover: #2d2a25;
+  --keel-border: #38332c;
+  --keel-border-soft: #302c26;
+  --keel-border-strong: #4a443a;
 
-  --keel-ink: #e8eef6;
-  --keel-ink-2: #a2b1c6;
-  --keel-ink-3: #6b7c93;
-  --keel-link: #22b889;
-  --keel-link-hover: #4fd6aa;
+  --keel-ink: #efe9dd;
+  --keel-ink-2: #c9c1b2;
+  --keel-ink-3: #b0a796;
+  --keel-link: #f0a184;
+  --keel-link-hover: #d97757;
 
-  --keel-emerald: #22b889;
-  --keel-emerald-wash: rgba(34, 184, 137, 0.13);
-  --keel-emerald-border: rgba(34, 184, 137, 0.34);
-  --keel-emerald-ink: #6ee7b7;
+  --keel-emerald: #d97757;
+  --keel-emerald-wash: #3a2a22;
+  --keel-emerald-border: #4a3027;
+  --keel-emerald-ink: #f0a184;
 
-  --keel-amber: #e59a23;
-  --keel-amber-wash: rgba(229, 154, 35, 0.13);
-  --keel-amber-border: rgba(229, 154, 35, 0.34);
-  --keel-amber-ink: #fcd34d;
+  --keel-ok: #8fb07c;
+  --keel-success: #8fb07c;
+  --keel-success-wash: #263021;
+  --keel-success-border: #3b4b31;
+  --keel-success-ink: #b8d2a6;
+  --keel-done: #8a8374;
+  --keel-done-wash: #312d27;
 
-  --keel-red: #f05252;
-  --keel-red-wash: rgba(240, 82, 82, 0.13);
-  --keel-red-border: rgba(240, 82, 82, 0.34);
-  --keel-red-ink: #fca5a5;
+  --keel-amber: #c9ad62;
+  --keel-amber-wash: #36301f;
+  --keel-amber-border: #574c2e;
+  --keel-amber-ink: #e0c98a;
 
-  --keel-blue: #5b9cf5;
-  --keel-blue-wash: rgba(91, 156, 245, 0.13);
-  --keel-blue-border: rgba(91, 156, 245, 0.34);
-  --keel-blue-ink: #93c5fd;
+  --keel-red: #e07a6a;
+  --keel-red-wash: #3d2420;
+  --keel-red-border: #5e3229;
+  --keel-red-ink: #f2aa9c;
+
+  --keel-blue: #8fabc4;
+  --keel-blue-wash: #2b3238;
+  --keel-blue-border: #3e4a55;
+  --keel-blue-ink: #b4c9db;
+
+  --keel-shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 3px 10px rgba(0, 0, 0, 0.2);
+  --keel-shadow-hi: 0 2px 4px rgba(0, 0, 0, 0.3), 0 8px 22px rgba(0, 0, 0, 0.3);
 }
 
 /* ─── 基础排版与滚动条 ─── */
@@ -988,7 +1012,7 @@ button {
 .keel-issue-child.active {
   background: var(--keel-surface);
   border-color: var(--keel-emerald-border);
-  box-shadow: 0 1px 2px rgba(13, 21, 32, 0.04);
+  box-shadow: var(--keel-shadow-sm);
 }
 
 .keel-issue-item.active::before,
@@ -1125,7 +1149,14 @@ button {
   inset: 0;
   border-radius: 50%;
   background: inherit;
-  animation: keel-ring-pulse var(--dur-pulse) var(--ease-in-out) infinite;
+}
+
+/* 脉冲只在用户未要求减少动态效果时声明，避免被导入顺序覆盖 */
+@media (prefers-reduced-motion: no-preference) {
+  .keel-status-dot.running::after,
+  .keel-status-dot.waiting::after {
+    animation: keel-ring-pulse var(--dur-pulse) var(--ease-in-out) infinite;
+  }
 }
 
 .keel-tree-children,
@@ -1146,6 +1177,31 @@ button {
   width: 7px;
   height: 1px;
   background: var(--keel-border);
+}
+
+/* 状态标签：文字/底/边映射到 Keel 的 ink/wash/border，保证小字 ≥4.5:1 */
+.ant-tag.ant-tag-success:not(.ant-tag-disabled) {
+  color: var(--keel-success-ink);
+  background-color: var(--keel-success-wash);
+  border-color: var(--keel-success-border);
+}
+
+.ant-tag.ant-tag-processing:not(.ant-tag-disabled) {
+  color: var(--keel-blue-ink);
+  background-color: var(--keel-blue-wash);
+  border-color: var(--keel-blue-border);
+}
+
+.ant-tag.ant-tag-warning:not(.ant-tag-disabled) {
+  color: var(--keel-amber-ink);
+  background-color: var(--keel-amber-wash);
+  border-color: var(--keel-amber-border);
+}
+
+.ant-tag.ant-tag-error:not(.ant-tag-disabled) {
+  color: var(--keel-red-ink);
+  background-color: var(--keel-red-wash);
+  border-color: var(--keel-red-border);
 }
 
 .ant-tag.keel-compact-tag {
@@ -2068,8 +2124,8 @@ button {
 }
 
 .keel-diff-add {
-  background: var(--keel-emerald-wash);
-  color: var(--keel-emerald-ink);
+  background: var(--keel-success-wash);
+  color: var(--keel-success-ink);
 }
 
 .keel-diff-del {
@@ -2091,7 +2147,7 @@ button {
   padding: 9px 12px 10px;
   border-top: 2px solid var(--keel-border-strong);
   background: var(--keel-surface);
-  box-shadow: 0 -4px 16px rgba(13, 21, 32, 0.05);
+  box-shadow: 0 -4px 16px rgba(74, 58, 30, 0.06);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -2777,19 +2833,19 @@ button {
 }
 
 .keel-dag-node.tone-done .keel-dag-rect {
-  stroke: var(--keel-emerald-border);
+  stroke: var(--keel-border-strong);
 }
 
 .keel-dag-node.tone-done .keel-dag-spine {
-  fill: var(--keel-emerald);
+  fill: var(--keel-done);
 }
 
 .keel-dag-node.tone-running .keel-dag-rect {
-  stroke: var(--keel-emerald);
+  stroke: var(--keel-blue-border);
 }
 
 .keel-dag-node.tone-running .keel-dag-spine {
-  fill: var(--keel-emerald);
+  fill: var(--keel-blue);
 }
 
 .keel-dag-node.tone-waiting .keel-dag-rect {
@@ -2812,9 +2868,12 @@ button {
   fill: var(--keel-ink-3);
 }
 
-.keel-dag-node.tone-done .keel-dag-dot,
+.keel-dag-node.tone-done .keel-dag-dot {
+  fill: var(--keel-done);
+}
+
 .keel-dag-node.tone-running .keel-dag-dot {
-  fill: var(--keel-emerald);
+  fill: var(--keel-blue);
 }
 
 .keel-dag-node.tone-waiting .keel-dag-dot {

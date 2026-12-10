@@ -42,9 +42,12 @@ import type { TextAreaRef } from 'antd/es/input/TextArea'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { postAction } from '../api.js'
 import {
+  decisionSubmissionKey,
   getGateReasonError,
+  reconcileDecisionSubmissions,
   resolveDefaultGateOption,
-  submitDecisionGate,
+  submitDecisionGateOnce,
+  useDecisionSubmission,
 } from '../utils/decisionGate.js'
 import type {
   NextStepInlineAction,
@@ -60,6 +63,8 @@ interface RightInspectorProps {
   readonly model: WorkspaceDetailModel
   readonly remainingNeedsCount?: number
   readonly onActionSuccess: (opts?: { readonly advanceNext?: boolean }) => void
+  /** 取消勾选「自动跳转」时撤销 App 里已排定的跳转 */
+  readonly onCancelPendingAdvance?: () => void
   readonly onFocusTimelineEvent?: (eventId: string) => void
 }
 
@@ -367,6 +372,7 @@ export function RightInspector({
   model,
   remainingNeedsCount = 0,
   onActionSuccess,
+  onCancelPendingAdvance,
   onFocusTimelineEvent,
 }: RightInspectorProps) {
   const { inspector } = model
@@ -401,7 +407,7 @@ export function RightInspector({
     [redlineEvidence],
   )
 
-  const gateKey = `${gate?.requestId ?? ''}:${gate?.revision ?? ''}`
+  const gateKey = `${itemId}:${gate?.kind ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}`
   useEffect(() => {
     void gateKey
     setShowTianwenDetail(false)
@@ -507,17 +513,62 @@ export function RightInspector({
     }
   }
 
+  const [gateJustDecided, setGateJustDecided] = useState(false)
+  // 与群聊共用提交登记：任一入口在途或已成功即禁止重复提交，重挂载后仍保留「已提交」
+  const currentSubmissionKey = gate ? decisionSubmissionKey(itemId, gate) : null
+  const sharedSubmission = useDecisionSubmission(decisionSubmissionKey(itemId, gate))
+  const gateAlreadySubmitted = sharedSubmission !== undefined
+  // 服务端最新 gate 到达后：回收本项已关闭或已被替换的 gate 的 done 登记
+  useEffect(() => {
+    reconcileDecisionSubmissions(itemId, currentSubmissionKey)
+  }, [itemId, currentSubmissionKey])
+  // 延迟跳转由 App 持有（右栏重挂载不丢）；这里只上报 advanceNext 和取消勾选
+  const mountedRef = useRef(true)
+  const autoAdvanceRef = useRef(autoAdvance)
+  autoAdvanceRef.current = autoAdvance
+  const onCancelPendingAdvanceRef = useRef(onCancelPendingAdvance)
+  onCancelPendingAdvanceRef.current = onCancelPendingAdvance
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  useEffect(() => {
+    if (!autoAdvance) onCancelPendingAdvanceRef.current?.()
+  }, [autoAdvance])
+  useEffect(() => {
+    if (!gateJustDecided) return undefined
+    // 打勾反馈结束后再收起人工覆盖区，避免「已拍板」随覆盖区一起消失
+    const timer = window.setTimeout(() => {
+      setGateJustDecided(false)
+      setShowOverride(false)
+    }, 900)
+    return () => window.clearTimeout(timer)
+  }, [gateJustDecided])
+
   const handleSubmitGate = async () => {
     const activeGate = inspector.gate
-    if (!activeGate) return
+    if (!activeGate || gateAlreadySubmitted || pendingAction === 'submit') return
     setPendingAction('submit')
     setActionMsg(null)
+    setGateJustDecided(false)
     try {
-      await submitDecisionGate(itemId, activeGate, selectedOption, note)
+      await submitDecisionGateOnce(itemId, activeGate, selectedOption, note)
+      // 已卸载（用户已切走）：只刷新数据，不再抢占导航
+      if (!mountedRef.current) {
+        onActionSuccess()
+        return
+      }
       setNote('')
-      setShowOverride(false)
+      setGateJustDecided(true)
       setActionMsg({ kind: 'success', text: '已提交，正在同步最新状态…', area: 'gate' })
-      onActionSuccess({ advanceNext: autoAdvance && remainingNeedsCount > 0 })
+      const advanceNext = autoAdvanceRef.current && remainingNeedsCount > 0
+      if (!advanceNext) {
+        onActionSuccess()
+        return
+      }
+      onActionSuccess({ advanceNext: true })
     } catch (err) {
       setActionMsg({
         kind: 'error',
@@ -548,6 +599,8 @@ export function RightInspector({
 
   const submitDisabled =
     busy ||
+    gateAlreadySubmitted ||
+    pendingAction === 'submit' ||
     !isActionableGate ||
     missingRequiredReason ||
     (gate.kind === 'managed_override' && !selectedOption) ||
@@ -663,12 +716,15 @@ export function RightInspector({
       size="small"
       type="primary"
       danger={isDestructiveGate}
-      icon={<SendOutlined />}
-      disabled={submitDisabled}
+      icon={gateJustDecided ? <CheckOutlined className="keel-check-pop" /> : <SendOutlined />}
+      disabled={submitDisabled || gateJustDecided}
       loading={pendingAction === 'submit'}
+      data-decided={gateJustDecided ? 'true' : undefined}
       onClick={isDestructiveGate ? undefined : () => void handleSubmitGate()}
     >
-      {gateSubmitLabel}
+      <span key={gateJustDecided ? 'done' : 'idle'} className="keel-icon-swap">
+        {gateJustDecided ? '已拍板' : gateSubmitLabel}
+      </span>
     </Button>
   )
 

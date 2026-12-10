@@ -240,17 +240,21 @@ export function App() {
         // 密度改为在下方 seed token 中显式给定。
         algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
         token: {
-          colorPrimary: isDark ? '#22b889' : '#0a7b5a',
-          colorLink: isDark ? '#22b889' : '#0a7b5a',
-          colorLinkHover: isDark ? '#4fd6aa' : '#065a41',
-          colorBgContainer: isDark ? '#101722' : '#ffffff',
-          colorBgElevated: isDark ? '#151e2c' : '#ffffff',
-          colorBgLayout: isDark ? '#0a0f16' : '#f1f4f8',
-          colorBorder: isDark ? '#222e40' : '#dce2ec',
-          colorBorderSecondary: isDark ? '#1a2433' : '#e8ecf3',
-          colorText: isDark ? '#e8eef6' : '#0d1520',
-          colorTextSecondary: isDark ? '#a2b1c6' : '#3b495c',
-          colorTextTertiary: isDark ? '#6b7c93' : '#68778d',
+          colorPrimary: isDark ? '#d97757' : '#c96442',
+          colorLink: isDark ? '#f0a184' : '#a44f31',
+          colorLinkHover: isDark ? '#d97757' : '#c96442',
+          colorSuccess: isDark ? '#8fb07c' : '#6b8a5a',
+          colorWarning: isDark ? '#c9ad62' : '#a08a48',
+          colorError: isDark ? '#e07a6a' : '#b4483a',
+          colorInfo: isDark ? '#8fabc4' : '#5b7c99',
+          colorBgContainer: isDark ? '#272420' : '#fcfaf5',
+          colorBgElevated: isDark ? '#312d27' : '#fcfaf5',
+          colorBgLayout: isDark ? '#1e1c18' : '#f3eee3',
+          colorBorder: isDark ? '#38332c' : '#e4ddcd',
+          colorBorderSecondary: isDark ? '#302c26' : '#eee8dc',
+          colorText: isDark ? '#efe9dd' : '#2a2620',
+          colorTextSecondary: isDark ? '#c9c1b2' : '#544d42',
+          colorTextTertiary: isDark ? '#b0a796' : '#625a4b',
           fontSize: 13,
           fontSizeSM: 12,
           fontSizeLG: 14,
@@ -259,9 +263,9 @@ export function App() {
           fontSizeHeading3: 13.5,
           fontSizeHeading4: 13,
           lineHeight: 1.5,
-          borderRadius: 6,
-          borderRadiusSM: 4,
-          borderRadiusLG: 6,
+          borderRadius: 8,
+          borderRadiusSM: 6,
+          borderRadiusLG: 12,
           controlHeight: 30,
           controlHeightSM: 24,
           controlHeightLG: 36,
@@ -272,25 +276,42 @@ export function App() {
           ...(reducedMotion
             ? { motion: false }
             : {
-                motionDurationFast: '0.1s',
-                motionDurationMid: '0.15s',
-                motionDurationSlow: '0.2s',
+                motionDurationFast: '0.12s',
+                motionDurationMid: '0.2s',
+                motionDurationSlow: '0.32s',
                 motionEaseOut: 'cubic-bezier(0.22, 1, 0.36, 1)',
-                motionEaseInOut: 'cubic-bezier(0.4, 0, 0.2, 1)',
+                motionEaseInOut: 'cubic-bezier(0.3, 0, 0.5, 1)',
               }),
         },
         components: {
           Card: {
-            borderRadiusLG: 6,
+            borderRadiusLG: 12,
             headerHeightSM: 32,
             paddingSM: 12,
           },
           Button: {
+            // 主按钮文字需 ≥4.5:1：亮色用深陶土底配白字，暗色保留陶土底改深色字
+            colorPrimary: isDark ? '#d97757' : '#a44f31',
+            colorPrimaryHover: isDark ? '#e58c6e' : '#8f4329',
+            // 暗色按下态改为更亮而非更暗，保持深色字 ≥4.5:1（亦覆盖 primary ghost 前景）
+            colorPrimaryActive: isDark ? '#e08566' : '#7d3a23',
+            primaryColor: isDark ? '#1e1c18' : '#ffffff',
+            // 暗色实心危险按钮：白字在可辨识红底上无法达标，改深色字配浅红底
+            ...(isDark
+              ? {
+                  dangerColor: '#1e1c18',
+                  colorError: '#e07a6a',
+                  colorErrorHover: '#ea8d7e',
+                  colorErrorActive: '#f09d8f',
+                }
+              : {}),
             fontWeight: 500,
+            borderRadius: 16,
+            borderRadiusSM: 13,
             paddingInlineSM: 8,
           },
           Tag: {
-            borderRadiusSM: 4,
+            borderRadiusSM: 11,
           },
           Alert: {
             defaultPadding: '7px 11px',
@@ -307,12 +328,12 @@ export function App() {
             contentFontSize: 18,
           },
           Segmented: {
-            trackBg: isDark ? '#151e2c' : '#edf1f6',
-            itemSelectedBg: isDark ? '#1b2638' : '#ffffff',
+            trackBg: isDark ? '#312d27' : '#ebe5d7',
+            itemSelectedBg: isDark ? '#272420' : '#fcfaf5',
           },
           Table: {
-            headerBg: isDark ? '#151e2c' : '#f6f8fb',
-            rowHoverBg: isDark ? '#1b2638' : '#eef5f2',
+            headerBg: isDark ? '#272420' : '#fcfaf5',
+            rowHoverBg: isDark ? '#2d2a25' : '#f6f1e7',
             cellPaddingBlockSM: 6,
             cellPaddingInlineSM: 10,
           },
@@ -724,7 +745,8 @@ function ConsoleWorkspace({
     const nextSeq = (detailSeqByKeyRef.current.get(targetKey) ?? 0) + 1
     detailSeqByKeyRef.current.set(targetKey, nextSeq)
     inFlightDetailKeysRef.current.add(targetKey)
-    if (!silent) setDetailLoading(true)
+    // 只为当前项打开加载条：非当前项的请求结束时不会清除它，否则会卡住
+    if (!silent && activeItemKeyRef.current === targetKey) setDetailLoading(true)
     setDetailError((prev) => (prev?.itemKey === targetKey ? null : prev))
 
     const isLatestForTarget = () =>
@@ -960,12 +982,30 @@ function ConsoleWorkspace({
     [projects],
   )
 
-  const handleSelectItem = useCallback((item: WorkItem) => {
-    setFocusRequest(null)
-    setSelectedRepo(item.repo)
-    setSelectedItemId(item.id)
-    setViewMode('workspace')
+  // 拍板后的延迟跳转由 App 持有：右栏因 gate 关闭重挂载时不会丢；手动切项或取消勾选时撤销
+  const pendingAdvanceRef = useRef<{
+    readonly submittedKey: string
+    readonly timer: number
+  } | null>(null)
+  const cancelPendingAdvance = useCallback((): boolean => {
+    const pending = pendingAdvanceRef.current
+    if (!pending) return false
+    window.clearTimeout(pending.timer)
+    pendingAdvanceRef.current = null
+    return true
   }, [])
+  useEffect(() => () => void cancelPendingAdvance(), [cancelPendingAdvance])
+
+  const handleSelectItem = useCallback(
+    (item: WorkItem) => {
+      cancelPendingAdvance()
+      setFocusRequest(null)
+      setSelectedRepo(item.repo)
+      setSelectedItemId(item.id)
+      setViewMode('workspace')
+    },
+    [cancelPendingAdvance],
+  )
 
   const handleJumpToTaskId = useCallback(
     (taskId: string) => {
@@ -987,18 +1027,42 @@ function ConsoleWorkspace({
     })
   }, [items])
 
+  // 延迟跳转可能在队列更新后才执行，始终读取最新队列
+  const orderedWaitingItemsRef = useRef(orderedWaitingItems)
+  orderedWaitingItemsRef.current = orderedWaitingItems
   const handleJumpNextNeedsHuman = useCallback(
     (excludeId?: string | null) => {
-      const pool = excludeId
-        ? orderedWaitingItems.filter((item) => item.id !== excludeId)
-        : orderedWaitingItems
+      const latest = orderedWaitingItemsRef.current
+      const pool = excludeId ? latest.filter((item) => item.id !== excludeId) : latest
       if (pool.length === 0) return
       const currId = activeItemRef.current?.id
       const idx = currId ? pool.findIndex((item) => item.id === currId) : -1
       const next = pool[(idx + 1) % pool.length]
       if (next) handleSelectItem(next)
     },
-    [orderedWaitingItems, handleSelectItem],
+    [handleSelectItem],
+  )
+
+  // 先让「已拍板」打勾可见再跳；到点时当前项仍是提交的那一项才跳，并读最新队列
+  const scheduleAdvance = useCallback(
+    (submittedKey: string) => {
+      cancelPendingAdvance()
+      const reduceMotion =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      const timer = window.setTimeout(
+        () => {
+          pendingAdvanceRef.current = null
+          const current = activeItemRef.current
+          if (!current || workItemKey(current) !== submittedKey) return
+          if (remainingNeedsCountRef.current > 0) handleJumpNextNeedsHuman(current.id)
+          else void loadActiveDetail(current, false)
+        },
+        reduceMotion ? 300 : 600,
+      )
+      pendingAdvanceRef.current = { submittedKey, timer }
+    },
+    [cancelPendingAdvance, handleJumpNextNeedsHuman, loadActiveDetail],
   )
 
   // 全局快捷键：⌘K 搜索；非输入焦点下 N 跳下一待决，J / K 在当前项目工作项间切换
@@ -1214,6 +1278,8 @@ function ConsoleWorkspace({
     () => orderedWaitingItems.filter((it) => it.id !== activeItem?.id).length,
     [orderedWaitingItems, activeItem?.id],
   )
+  const remainingNeedsCountRef = useRef(remainingNeedsCount)
+  remainingNeedsCountRef.current = remainingNeedsCount
 
   return (
     <div className="keel-shell">
@@ -1420,20 +1486,29 @@ function ConsoleWorkspace({
               />
 
               <RightInspector
-                key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}`}
+                key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.kind ?? ''}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}:${detailModel.inspector.gate?.kind === 'managed_pr_decision' ? (detailModel.inspector.gate.headSha ?? '') : ''}`}
                 itemId={matchedLoadedDetail.targetId}
                 model={detailModel}
                 remainingNeedsCount={remainingNeedsCount}
                 onFocusTimelineEvent={handleFocusTimelineEvent}
                 onActionSuccess={(opts) => {
-                  const finishedId = activeItem?.id ?? null
+                  // 闭包里的 itemKey 是提交时的那一项；已切走则只刷新列表，不抢导航也不重拉旧项
+                  const submittedKey = matchedLoadedDetail.itemKey
                   watermarkRef.current = null
                   void loadRecords(false)
-                  if (opts?.advanceNext && remainingNeedsCount > 0) {
-                    handleJumpNextNeedsHuman(finishedId)
+                  const current = activeItemRef.current
+                  if (!current || workItemKey(current) !== submittedKey) return
+                  if (opts?.advanceNext && remainingNeedsCountRef.current > 0) {
+                    scheduleAdvance(submittedKey)
                   } else {
-                    void loadActiveDetail(activeItem, false)
+                    void loadActiveDetail(current, false)
                   }
+                }}
+                onCancelPendingAdvance={() => {
+                  // 撤销跳转后补拉当前项详情，本次提交的刷新不能丢
+                  if (!cancelPendingAdvance()) return
+                  const current = activeItemRef.current
+                  if (current) void loadActiveDetail(current, false)
                 }}
               />
             </>
