@@ -1229,8 +1229,8 @@ export async function evaluateAutonomyWithQuery(
     workflowNodeRows,
     workflowEventRows,
     postUntilWorkflowEventRows,
-  ] = await Promise.all([
-    query(
+  ] = [
+    await query(
       `SELECT seq, task_id, type, payload, occurred_at
        FROM managed_ticket_event
        WHERE task_id = ANY($1::uuid[])
@@ -1238,7 +1238,7 @@ export async function evaluateAutonomyWithQuery(
        ORDER BY seq ASC`,
       [taskIds, endStr],
     ),
-    query(
+    await query(
       `SELECT DISTINCT task_id FROM (
          SELECT task_id FROM managed_ticket_event
          WHERE task_id = ANY($1::uuid[]) AND occurred_at > $2::timestamptz
@@ -1268,7 +1268,7 @@ export async function evaluateAutonomyWithQuery(
        ) trail`,
       [taskIds, endStr],
     ),
-    query(
+    await query(
       `SELECT id, task_id, stage, attempt, status, input_commit, output_commit,
               usage, evidence, error, started_at, ended_at
        FROM managed_ticket_stage
@@ -1277,7 +1277,7 @@ export async function evaluateAutonomyWithQuery(
        ORDER BY started_at ASC, attempt ASC`,
       [taskIds, endStr],
     ),
-    query(
+    await query(
       `SELECT r.id AS request_id, r.revision, r.managed_ticket_task_id AS task_id,
               r.decision_key, r.kind, r.question, r.action_category, r.status,
               r.created_at, r.updated_at,
@@ -1291,7 +1291,7 @@ export async function evaluateAutonomyWithQuery(
        ORDER BY r.created_at ASC, r.revision ASC`,
       [taskIds, endStr],
     ),
-    query(
+    await query(
       `SELECT id, project_id, policy_id, version, greatest(valid_from, approved_at, created_at) AS valid_from,
               valid_until, revoked_at,
               superseded_by, approved_by_owner, rules
@@ -1300,7 +1300,7 @@ export async function evaluateAutonomyWithQuery(
        ORDER BY version DESC`,
       [repoIds],
     ),
-    query(
+    await query(
       `SELECT id, task_id, action, head_sha, diff_digest, created_at
        FROM managed_action_intent
        WHERE task_id = ANY($1::uuid[])
@@ -1308,7 +1308,7 @@ export async function evaluateAutonomyWithQuery(
        ORDER BY created_at ASC`,
       [taskIds, endStr],
     ),
-    query(
+    await query(
       `SELECT p.id, p.action_intent_id, p.repo_id, p.action, p.authorization_id,
               p.authorization_version, p.expected_sha, p.diff_digest, p.status,
               p.issued_at, p.expires_at, p.created_at
@@ -1319,7 +1319,7 @@ export async function evaluateAutonomyWithQuery(
        ORDER BY p.issued_at ASC`,
       [taskIds, endStr],
     ),
-    query(
+    await query(
       `SELECT o.id, o.action_intent_id, i.task_id, i.action, o.status, o.attempts,
               o.permit_id, o.created_at, o.updated_at
        FROM managed_action_intent i
@@ -1329,7 +1329,7 @@ export async function evaluateAutonomyWithQuery(
        ORDER BY o.created_at ASC`,
       [taskIds, endStr],
     ),
-    query(
+    await query(
       `SELECT id, action_intent_id, permit_id, task_id, status, pr_number, head_sha,
               required_checks, attempts, created_at, updated_at
        FROM managed_check_target
@@ -1338,7 +1338,7 @@ export async function evaluateAutonomyWithQuery(
        ORDER BY created_at ASC`,
       [taskIds, endStr],
     ),
-    query(
+    await query(
       `SELECT o.target_id, ct.task_id, o.attempt, o.head_sha, o.check_name, o.source,
               o.conclusion, o.observed_at
        FROM managed_check_observation o
@@ -1348,7 +1348,7 @@ export async function evaluateAutonomyWithQuery(
        ORDER BY o.observed_at ASC`,
       [taskIds, endStr],
     ),
-    query(
+    await query(
       `SELECT DISTINCT w.id, w.repo_id, w.status, w.external_issue, w.created_at, w.updated_at
        FROM managed_workflow w
        JOIN managed_workflow_node n ON n.workflow_id = w.id
@@ -1356,13 +1356,13 @@ export async function evaluateAutonomyWithQuery(
          AND w.created_at <= $2::timestamptz`,
       [windowTaskIds, endStr],
     ),
-    query(
+    await query(
       `SELECT workflow_id, ticket_task_id, status, updated_at
        FROM managed_workflow_node
        WHERE ticket_task_id = ANY($1::uuid[])`,
       [windowTaskIds],
     ),
-    query(
+    await query(
       `SELECT e.seq, e.workflow_id, e.type, e.payload, e.occurred_at
        FROM managed_workflow_event e
        WHERE e.occurred_at <= $2::timestamptz
@@ -1372,7 +1372,7 @@ export async function evaluateAutonomyWithQuery(
        ORDER BY e.seq ASC`,
       [windowTaskIds, endStr],
     ),
-    query(
+    await query(
       `SELECT DISTINCT e.workflow_id
        FROM managed_workflow_event e
        WHERE e.occurred_at > $2::timestamptz
@@ -1381,7 +1381,7 @@ export async function evaluateAutonomyWithQuery(
          )`,
       [windowTaskIds, endStr],
     ),
-  ])
+  ]
 
   const policiesByRepo = new Map<string, PolicyEvaluationCandidate[]>()
   const policiesById = new Map<string, PolicyAuditCandidate>()
