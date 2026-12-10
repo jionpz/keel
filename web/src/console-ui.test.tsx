@@ -34,6 +34,7 @@ import type {
   WorkflowRecord,
   WorkItem,
 } from './types.js'
+import { resetDecisionSubmissions } from './utils/decisionGate.js'
 import { groupTimelineByDay, type WorkspaceDetailModel } from './utils/detailViewModel.js'
 import { persistLastViewedMs } from './utils/lastViewed.js'
 import { overviewPeriodLabel, sliceStatsForPeriod } from './utils/overviewStats.js'
@@ -90,6 +91,7 @@ beforeAll(() => {
 
 afterEach(() => {
   cleanup()
+  resetDecisionSubmissions()
   vi.restoreAllMocks()
   window.location.hash = ''
   window.history.replaceState(null, '', '/')
@@ -885,6 +887,106 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(fetchSpy).toHaveBeenCalled()
   })
 
+  function setupTwoWaitingItems(onPost: (url: string) => Promise<Response> | Response) {
+    setTokenMeta('tok-p2')
+    const ids = ['t-a', 't-b'] as const
+    const titleOf = (id: string): string => (id === 't-a' ? '任务 Alpha' : '任务 Beta')
+    const reqId = (id: string) =>
+      id === 't-a' ? DECISION_ID : '88888888-8888-4888-8888-888888888888'
+    const wf = makeWorkflowRecord({
+      status: 'WAITING_HUMAN',
+      tickets: ids.map((id, i) => ({
+        id: `n${i + 1}`,
+        node_key: id,
+        ticket_task_id: id,
+        ticket_id: `keel-${id}`,
+        ticket_title: titleOf(id),
+        ticket_status: 'WAITING_HUMAN',
+        decision_status: 'WAITING_HUMAN',
+        decision_question: `${titleOf(id)} 选哪个方案？`,
+        pending_decision_id: reqId(id),
+        pending_decision_revision: 1,
+        updated_at: NOW_ISO,
+      })),
+    })
+    const detailCalls: Record<string, number> = { 't-a': 0, 't-b': 0 }
+    mockConsoleApi({
+      workflows: [wf],
+      onPost: (url) => onPost(url),
+      ticketDetail: (id) => {
+        detailCalls[id] = (detailCalls[id] ?? 0) + 1
+        return makeTicketRes({
+          ticket: {
+            id,
+            ticket_title: titleOf(id),
+            status: 'WAITING_HUMAN',
+            pending_decision_id: reqId(id),
+            pending_decision_revision: 1,
+          },
+          decisions: [
+            {
+              id: reqId(id),
+              revision: 1,
+              decision_key: `dk-${id}`,
+              kind: 'choice',
+              status: 'WAITING_HUMAN',
+              question: `${titleOf(id)} 选哪个方案？`,
+              options: [{ id: 'opt-1', label: '方案一' }],
+              created_at: NOW_ISO,
+              updated_at: NOW_ISO,
+            },
+          ] as unknown as TicketDetailResponse['decisions'],
+        })
+      },
+    })
+    return detailCalls
+  }
+
+  it('P2：A 提交 POST 在途时切到 B，返回后不重拉 A 详情、不抢导航、加载条不残留', async () => {
+    let resolvePost!: (res: Response) => void
+    const detailCalls = setupTwoWaitingItems(
+      () =>
+        new Promise<Response>((r) => {
+          resolvePost = r
+        }),
+    )
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
+
+    fireEvent.click(must(screen.getAllByText('任务 Beta')[0]))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy())
+    const aCallsBefore = detailCalls['t-a']
+
+    resolvePost(new Response('{"ok":true}', { status: 200 }))
+    await new Promise((r) => setTimeout(r, 800))
+
+    expect(detailCalls['t-a']).toBe(aCallsBefore)
+    expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy()
+    expect(document.querySelector('.keel-top-progress')).toBeNull()
+  })
+
+  it('P2：A 已拍板后在跳转延迟内切到 B，到点不跳回也不重拉 A 详情', async () => {
+    const detailCalls = setupTwoWaitingItems(() => new Response('{"ok":true}', { status: 200 }))
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(document.querySelector('[data-decided="true"]')).not.toBeNull())
+
+    fireEvent.click(must(screen.getAllByText('任务 Beta')[0]))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy())
+    const aCallsBefore = detailCalls['t-a']
+
+    await new Promise((r) => setTimeout(r, 800))
+
+    expect(detailCalls['t-a']).toBe(aCallsBefore)
+    expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy()
+    expect(document.querySelector('.keel-top-progress')).toBeNull()
+  })
+
   it('CenterTimeline 5 步步进条手动收起不被轮询打断，目标 3 行折叠与 Markdown 安全渲染', () => {
     const longGoal = '第1行目标描述\n第2行目标描述\n第3行目标描述\n第4行补充细节\n第5行验收条件'
     const res = makeTicketRes({
@@ -1151,7 +1253,9 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     inspector.rerender(
       <RightInspector key={inspectorKey(prB)} itemId="t-1" model={prB} onActionSuccess={vi.fn()} />,
     )
-    const dockPrimary = document.querySelector<HTMLButtonElement>('.keel-gate-dock .ant-btn-primary')
+    const dockPrimary = document.querySelector<HTMLButtonElement>(
+      '.keel-gate-dock .ant-btn-primary',
+    )
     if (dockPrimary) {
       expect(dockPrimary.disabled).toBe(true)
       fireEvent.click(dockPrimary)
@@ -1180,9 +1284,9 @@ describe('三栏工作台、父子树与关键用户交互', () => {
         onActionSuccess={vi.fn()}
       />,
     )
-    expect(screen.queryByRole('button', { name: /发送回复/ })?.hasAttribute('disabled') ?? true).toBe(
-      true,
-    )
+    expect(
+      screen.queryByRole('button', { name: /发送回复/ })?.hasAttribute('disabled') ?? true,
+    ).toBe(true)
     expect(postSpy).not.toHaveBeenCalled()
   })
 

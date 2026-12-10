@@ -982,12 +982,30 @@ function ConsoleWorkspace({
     [projects],
   )
 
-  const handleSelectItem = useCallback((item: WorkItem) => {
-    setFocusRequest(null)
-    setSelectedRepo(item.repo)
-    setSelectedItemId(item.id)
-    setViewMode('workspace')
+  // 拍板后的延迟跳转由 App 持有：右栏因 gate 关闭重挂载时不会丢；手动切项或取消勾选时撤销
+  const pendingAdvanceRef = useRef<{
+    readonly submittedKey: string
+    readonly timer: number
+  } | null>(null)
+  const cancelPendingAdvance = useCallback((): boolean => {
+    const pending = pendingAdvanceRef.current
+    if (!pending) return false
+    window.clearTimeout(pending.timer)
+    pendingAdvanceRef.current = null
+    return true
   }, [])
+  useEffect(() => () => void cancelPendingAdvance(), [cancelPendingAdvance])
+
+  const handleSelectItem = useCallback(
+    (item: WorkItem) => {
+      cancelPendingAdvance()
+      setFocusRequest(null)
+      setSelectedRepo(item.repo)
+      setSelectedItemId(item.id)
+      setViewMode('workspace')
+    },
+    [cancelPendingAdvance],
+  )
 
   const handleJumpToTaskId = useCallback(
     (taskId: string) => {
@@ -1023,6 +1041,28 @@ function ConsoleWorkspace({
       if (next) handleSelectItem(next)
     },
     [handleSelectItem],
+  )
+
+  // 先让「已拍板」打勾可见再跳；到点时当前项仍是提交的那一项才跳，并读最新队列
+  const scheduleAdvance = useCallback(
+    (submittedKey: string) => {
+      cancelPendingAdvance()
+      const reduceMotion =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      const timer = window.setTimeout(
+        () => {
+          pendingAdvanceRef.current = null
+          const current = activeItemRef.current
+          if (!current || workItemKey(current) !== submittedKey) return
+          if (remainingNeedsCountRef.current > 0) handleJumpNextNeedsHuman(current.id)
+          else void loadActiveDetail(current, false)
+        },
+        reduceMotion ? 300 : 600,
+      )
+      pendingAdvanceRef.current = { submittedKey, timer }
+    },
+    [cancelPendingAdvance, handleJumpNextNeedsHuman, loadActiveDetail],
   )
 
   // 全局快捷键：⌘K 搜索；非输入焦点下 N 跳下一待决，J / K 在当前项目工作项间切换
@@ -1459,10 +1499,16 @@ function ConsoleWorkspace({
                   const current = activeItemRef.current
                   if (!current || workItemKey(current) !== submittedKey) return
                   if (opts?.advanceNext && remainingNeedsCountRef.current > 0) {
-                    handleJumpNextNeedsHuman(current.id)
+                    scheduleAdvance(submittedKey)
                   } else {
                     void loadActiveDetail(current, false)
                   }
+                }}
+                onCancelPendingAdvance={() => {
+                  // 撤销跳转后补拉当前项详情，本次提交的刷新不能丢
+                  if (!cancelPendingAdvance()) return
+                  const current = activeItemRef.current
+                  if (current) void loadActiveDetail(current, false)
                 }}
               />
             </>

@@ -27,6 +27,30 @@ export function useDecisionSubmission(key: string): DecisionSubmissionState | un
   )
 }
 
+// 服务端已确认该项 gate 关闭或换成新决定后，回收它的旧 done 登记；在途和仍是当前 gate 的成功登记保留
+export function reconcileDecisionSubmissions(itemId: string, currentKey: string | null): void {
+  const prefix = `${itemId}:`
+  let changed = false
+  for (const [key, state] of submissions) {
+    if (state === 'done' && key.startsWith(prefix) && key !== currentKey) {
+      submissions.delete(key)
+      changed = true
+    }
+  }
+  if (changed) notify()
+}
+
+// 仅供测试：清空模块级提交登记，避免用例间串状态
+export function resetDecisionSubmissions(): void {
+  submissions.clear()
+  notify()
+}
+
+/** 仅供测试：当前登记条目数 */
+export function decisionSubmissionCount(): number {
+  return submissions.size
+}
+
 export class DuplicateDecisionSubmissionError extends Error {
   constructor() {
     super('该决定已提交，正在同步最新状态')
