@@ -1,0 +1,256 @@
+{
+  "version": 2,
+  "entry_mode": "minimal",
+  "vendor_mode": "cas",
+  "jstack": {
+    "version": "2.3.0",
+    "commit": "d7b0a62d30f6f607680d862817d373c8652530fa"
+  },
+  "vendor": {
+    "tree": "cb1720b2725465da9fb37dcd656e18452c0d5ae453dd9519fc20b49c6a680114",
+    "integrity": "31b2d77abc953bcc0e4c0e030993892eec57c4c8e7cdb1722e4f026aeb0ab0a1"
+  },
+  "upstream": {
+    "pstack": "b7b93c36be9bcc36a74db438e0fd385d660bc559",
+    "spec": "bbadaa631c37af594e5a05c9cefacd9956136b18"
+  },
+  "upstream_repositories": {
+    "pstack": "https://github.com/cursor/plugins.git",
+    "spec": "https://github.com/mattpocock/skills.git"
+  },
+  "plugins": {
+    "pstack": {
+      "version": "0.15.48+jstack.8f017ab"
+    },
+    "spec": {
+      "version": "1.3.2+jstack.ea62521"
+    },
+    "flow": {
+      "version": "2.3.0+jstack.aceabfe"
+    }
+  },
+  "harnesses": {
+    "claude-code": {
+      "scope": "project",
+      "records": [
+        ".claude/skills/route",
+        ".claude/rules/jstack-route.md",
+        ".claude/settings.json",
+        ".claude/agents/poteto-agent.md",
+        ".claude/agents/comment-sicko.md"
+      ]
+    },
+    "pi": {
+      "scope": "project",
+      "records": [
+        ".agents/skills/route",
+        "AGENTS.md",
+        ".pi/extensions/jstack-flow-gates.ts",
+        ".agents/agents/poteto-agent.md",
+        ".agents/agents/comment-sicko.md"
+      ]
+    },
+    "omp": {
+      "scope": "project",
+      "records": [
+        ".agents/skills/route",
+        "AGENTS.md",
+        ".omp/extensions/jstack-flow-gates.ts",
+        ".omp/agents/poteto-agent.md",
+        ".omp/agents/comment-sicko.md"
+      ]
+    },
+    "cursor": {
+      "scope": "project",
+      "records": [
+        ".agents/skills/route",
+        "AGENTS.md",
+        ".cursor/hooks.json",
+        ".cursor/agents/poteto-agent.md",
+        ".cursor/agents/comment-sicko.md"
+      ]
+    },
+    "codex": {
+      "scope": "project",
+      "records": [
+        ".agents/skills/route",
+        "AGENTS.md",
+        ".codex/hooks.json",
+        ".codex/agents/poteto-agent.toml",
+        ".codex/agents/comment-sicko.toml"
+      ]
+    }
+  },
+  "recommended": {},
+  "managed": {
+    ".agents/agents/comment-sicko.md": {
+      "kind": "file",
+      "sha256": "7f81873ae75e9ace790540a0d3e15f03ab9583bf282a45a375ec3ace811fd652",
+      "executable": false
+    },
+    ".agents/agents/poteto-agent.md": {
+      "kind": "file",
+      "sha256": "99f7ccba5e381025b48f3c1974c05c98156df4fdff67db0fe35a7977d6748772",
+      "executable": false
+    },
+    ".agents/skills/route": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/flow/skills/route"
+    },
+    ".claude/agents/comment-sicko.md": {
+      "kind": "file",
+      "sha256": "b2a69853ac811051d50c33dd1134898a1a2fd71d341e1a250d4a5fc0ef281833",
+      "executable": false
+    },
+    ".claude/agents/poteto-agent.md": {
+      "kind": "file",
+      "sha256": "b125cab2f6b6b3f7c33b58d76aa45a6034c56ef4c688948f9ecfed1533092f78",
+      "executable": false
+    },
+    ".claude/rules/jstack-route.md": {
+      "kind": "file",
+      "sha256": "0838413b6f81baa9364b1c7c870df3498c03eece3b18d77f9be4f04221333366",
+      "executable": false
+    },
+    ".claude/settings.json": {
+      "kind": "hooks",
+      "sha256": "f043116737c131abcb966c94337846164cd1c1a34fd7a23230adb4fb6659ab24",
+      "fragments": [
+        [
+          "UserPromptSubmit",
+          {},
+          {
+            "type": "command",
+            "command": "JSTACK_CURSOR_HOOK_SOURCE=claude-project exec \"${CLAUDE_PROJECT_DIR}/.jstack/vendor/plugins/flow/hooks/prompt.sh\"",
+            "timeout": 10
+          }
+        ],
+        [
+          "Stop",
+          {},
+          {
+            "type": "command",
+            "command": "JSTACK_CURSOR_HOOK_SOURCE=claude-project exec \"${CLAUDE_PROJECT_DIR}/.jstack/vendor/plugins/flow/hooks/stop.sh\"",
+            "timeout": 10
+          }
+        ]
+      ],
+      "created_file": false,
+      "created_hooks": true,
+      "created_events": [
+        "Stop",
+        "UserPromptSubmit"
+      ]
+    },
+    ".claude/skills/route": {
+      "kind": "symlink",
+      "target": "../../.jstack/vendor/plugins/flow/skills/route"
+    },
+    ".codex/agents/comment-sicko.toml": {
+      "kind": "file",
+      "sha256": "551c4de6f2e8609cf504f2fd4c98c012c8407791173f01750c3ee4319577445f",
+      "executable": false
+    },
+    ".codex/agents/poteto-agent.toml": {
+      "kind": "file",
+      "sha256": "57aedf5b6da9ac62401f0ff780a88ec9f09c9ddf360cc8b497896193c5ec4184",
+      "executable": false
+    },
+    ".codex/hooks.json": {
+      "kind": "hooks",
+      "sha256": "d119466df985e45198fcc48584305fe4a10c5299ba1e6266a4193393498e955f",
+      "fragments": [
+        [
+          "UserPromptSubmit",
+          {},
+          {
+            "type": "command",
+            "command": "input=$(cat); cwd=; if command -v jq >/dev/null 2>&1; then cwd=$(printf '%s' \"$input\" | jq -r '.cwd // empty' 2>/dev/null || true); elif command -v python3 >/dev/null 2>&1; then cwd=$(printf '%s' \"$input\" | python3 -IB -c 'import json,sys; print(json.load(sys.stdin).get(\"cwd\") or \"\")' 2>/dev/null || true); fi; d=${cwd:-$PWD}; [ -d \"$d\" ] || d=$PWD; d=$(cd \"$d\" 2>/dev/null && pwd -P) || d=$PWD; r=; c=$d; while :; do [ -x \"$c/.jstack/vendor/plugins/flow/hooks/prompt.sh\" ] && { r=$c; break; }; [ \"$c\" = / ] && break; c=$(dirname \"$c\"); done; [ -n \"$r\" ] || r=$(git -C \"$d\" rev-parse --show-toplevel 2>/dev/null || true); [ -n \"$r\" ] && [ -x \"$r/.jstack/vendor/plugins/flow/hooks/prompt.sh\" ] || exit 0; printf '%s' \"$input\" | exec \"$r/.jstack/vendor/plugins/flow/hooks/prompt.sh\"",
+            "timeout": 10
+          }
+        ],
+        [
+          "Stop",
+          {},
+          {
+            "type": "command",
+            "command": "input=$(cat); cwd=; if command -v jq >/dev/null 2>&1; then cwd=$(printf '%s' \"$input\" | jq -r '.cwd // empty' 2>/dev/null || true); elif command -v python3 >/dev/null 2>&1; then cwd=$(printf '%s' \"$input\" | python3 -IB -c 'import json,sys; print(json.load(sys.stdin).get(\"cwd\") or \"\")' 2>/dev/null || true); fi; d=${cwd:-$PWD}; [ -d \"$d\" ] || d=$PWD; d=$(cd \"$d\" 2>/dev/null && pwd -P) || d=$PWD; r=; c=$d; while :; do [ -x \"$c/.jstack/vendor/plugins/flow/hooks/stop.sh\" ] && { r=$c; break; }; [ \"$c\" = / ] && break; c=$(dirname \"$c\"); done; [ -n \"$r\" ] || r=$(git -C \"$d\" rev-parse --show-toplevel 2>/dev/null || true); [ -n \"$r\" ] && [ -x \"$r/.jstack/vendor/plugins/flow/hooks/stop.sh\" ] || exit 0; printf '%s' \"$input\" | exec \"$r/.jstack/vendor/plugins/flow/hooks/stop.sh\"",
+            "timeout": 10
+          }
+        ]
+      ],
+      "created_file": true,
+      "created_hooks": true,
+      "created_events": [
+        "Stop",
+        "UserPromptSubmit"
+      ]
+    },
+    ".cursor/agents/comment-sicko.md": {
+      "kind": "file",
+      "sha256": "087769f8c8aa2e8287f9a1f512145073f5dc3cc78eb1c0801d753fc8fed60a21",
+      "executable": false
+    },
+    ".cursor/agents/poteto-agent.md": {
+      "kind": "file",
+      "sha256": "3e7c9907b2fa24952761ce325172afba70bc1a8e777dd0d7492ba377125e12f5",
+      "executable": false
+    },
+    ".cursor/hooks.json": {
+      "kind": "hooks",
+      "sha256": "90744ab8b8d26103a24a1ed0fbcead6e4afdb9341ebb81e369b08c9c7312ce07",
+      "fragments": [
+        [
+          "beforeSubmitPrompt",
+          {},
+          {
+            "command": "\"${CURSOR_PROJECT_DIR}/.jstack/vendor/plugins/flow\"/hooks/prompt.sh",
+            "timeout": 10
+          }
+        ],
+        [
+          "stop",
+          {},
+          {
+            "command": "\"${CURSOR_PROJECT_DIR}/.jstack/vendor/plugins/flow\"/hooks/stop.sh",
+            "timeout": 10,
+            "loop_limit": 3
+          }
+        ]
+      ],
+      "created_file": true,
+      "created_hooks": true,
+      "created_events": [
+        "beforeSubmitPrompt",
+        "stop"
+      ],
+      "version": 1,
+      "created_version": true
+    },
+    ".omp/agents/comment-sicko.md": {
+      "kind": "file",
+      "sha256": "087769f8c8aa2e8287f9a1f512145073f5dc3cc78eb1c0801d753fc8fed60a21",
+      "executable": false
+    },
+    ".omp/agents/poteto-agent.md": {
+      "kind": "file",
+      "sha256": "d03f2187c66de8800292c5048755a6e818dc87fd46f24b96229f495b0448720a",
+      "executable": false
+    },
+    ".omp/extensions/jstack-flow-gates.ts": {
+      "kind": "file",
+      "sha256": "3304bff2315baf529998e8d17db14aa9b513acd46f420817bbaa1604cb67d3ea",
+      "executable": false
+    },
+    ".pi/extensions/jstack-flow-gates.ts": {
+      "kind": "file",
+      "sha256": "408ef0ea632b4fa74036508fbadbb8fa0ccd88dc952f1c6413e3ed637484a4c0",
+      "executable": false
+    },
+    "AGENTS.md": {
+      "kind": "instructions",
+      "sha256": "cd80c8d1827f32e30defd7930599b2fe76e266f4017a9bc2c4c4e60dbc1bc5c0",
+      "created_file": false
+    }
+  }
+}
