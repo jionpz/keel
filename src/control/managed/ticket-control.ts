@@ -36,6 +36,9 @@ export interface ResumeManagedTicketOptions {
   readonly expandScope?: readonly string[]
 }
 
+const RESUME_HANDOFF_CLEANUP_SQL =
+  "handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}'"
+
 function timestamp(value: string): number | null {
   const parsed = Date.parse(value)
   return Number.isFinite(parsed) ? parsed : null
@@ -202,7 +205,7 @@ export async function resumeManagedTicket(
       await c.query(
         `UPDATE managed_ticket_task
          SET status='READY',current_stage='verify',attempts=GREATEST(attempts,$4),
-             handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
+             ${RESUME_HANDOFF_CLEANUP_SQL},
              control_generation=$2,lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=$1
          WHERE id=$3`,
@@ -250,7 +253,7 @@ export async function resumeManagedTicket(
       }
       await c.query(
         `UPDATE managed_ticket_task
-         SET status='READY',handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
+         SET status='READY',${RESUME_HANDOFF_CLEANUP_SQL},
              control_generation=$2,lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=$1
          WHERE id=$3`,
@@ -310,12 +313,12 @@ export async function resumeManagedTicket(
       grantReworkHeadroom
         ? `UPDATE managed_ticket_task
            SET status='READY',rework_count=LEAST(rework_count, 2),
-               handoff=(COALESCE(handoff,'{}'::jsonb) - 'infra_backoff') #- '{supervision,active_systemic_fault}',
+               ${RESUME_HANDOFF_CLEANUP_SQL},
                control_generation=$2,lease_token=NULL,lease_until=NULL,
                last_error=NULL,updated_at=$1
            WHERE id=$3`
         : `UPDATE managed_ticket_task
-           SET status='READY',handoff=(COALESCE(handoff,'{}'::jsonb) - 'infra_backoff') #- '{supervision,active_systemic_fault}',
+           SET status='READY',${RESUME_HANDOFF_CLEANUP_SQL},
                control_generation=$2,lease_token=NULL,lease_until=NULL,
                last_error=NULL,updated_at=$1
            WHERE id=$3`,

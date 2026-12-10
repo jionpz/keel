@@ -3931,6 +3931,82 @@ describe('managed ticket runtime', () => {
     expect(state.value.last_error).toContain('RUN_TIMEOUT 后出现 ManagedTicketProgress')
   })
 
+  it('HARNESS_UNAVAILABLE 留下范围内 WIP 后出现监督自愈、天问故障切换与 Issue 补充事件仍可恢复续跑', async () => {
+    const { repoId, root, taskId } = await seed()
+    await bindWorkflowIssue(repoId, taskId, '#134', ['feature.txt'])
+    const first = await tickManagedTicket(
+      {
+        harness: 'pi',
+        toolInventory: workerTools,
+        run: async () => {
+          await writeFile(join(root, 'feature.txt'), 'uncommitted wip before 429\n')
+          return {
+            ok: false,
+            error: makeError('HARNESS_UNAVAILABLE', 'rate limit 429'),
+            usage: ZERO_USAGE,
+          }
+        },
+      },
+      taskId,
+    )
+    expect(first.ok).toBe(true)
+
+    const paused = await pauseManagedTicket(
+      taskId,
+      'simulating failover isolation',
+      new Date().toISOString(),
+    )
+    expect(paused.ok).toBe(true)
+
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET handoff = COALESCE(handoff, '{}'::jsonb) || '{"supervision":{"failover":{"isolated_reason":"TIANWEN_FAILOVER_EXHAUSTED"}}}'::jsonb
+         WHERE id = $1`,
+        [taskId],
+      )
+      for (const [type, payload] of [
+        ['ManagedSupervisorDeterministicRecovery', { reason: 'interrupted_execute' }],
+        ['ManagedSupervisorStarted', { anomaly: 'worktree_anomaly' }],
+        ['ManagedSupervisorFailoverIsolated', { reasonCode: 'TIANWEN_FAILOVER_EXHAUSTED' }],
+        ['ManagedTicketTianwenUnavailable', { reason: 'TIANWEN_FAILOVER_EXHAUSTED' }],
+        ['ManagedSpecSupplementRecorded', { phase: 'pre_pr' }],
+      ] as const) {
+        await c.query(
+          `INSERT INTO managed_ticket_event(task_id,type,payload)
+           VALUES($1,$2,$3::jsonb)`,
+          [taskId, type, JSON.stringify(payload)],
+        )
+      }
+    })
+
+    const resumed = await resumeManagedTicket(taskId, new Date().toISOString())
+    expect(resumed).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+
+    const afterResume = await getManagedTicket(taskId)
+    if (!afterResume.ok) throw new Error(afterResume.error.detail)
+    const handoffAfterResume = afterResume.value.handoff as {
+      supervision?: { failover?: unknown }
+    } | null
+    expect(handoffAfterResume?.supervision?.failover).toBeUndefined()
+
+    const finished = await tickManagedTicket(
+      workerWith(async () => {
+        expect(await readFile(join(root, 'feature.txt'), 'utf8')).toBe(
+          'uncommitted wip before 429\n',
+        )
+        const commit = await commitFile(root, 'feature.txt', 'completed wip implementation\n')
+        return success('execute', { commit, worktree_head: commit })
+      }),
+      taskId,
+    )
+    expect(finished).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+    expect(await getManagedTicket(taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', current_stage: 'verify' },
+    })
+  })
+
   it('RUN_TIMEOUT 后出现非绑定输入后代的 HEAD 时暂停', async () => {
     const { repoId, root, taskId } = await seed()
     await bindWorkflowIssue(repoId, taskId, '#134', ['feature.txt'])
