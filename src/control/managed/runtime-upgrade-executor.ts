@@ -110,7 +110,7 @@ export interface RuntimeUpgradeExecutorDeps {
   readonly policyFilePath?: string
   readonly installRoot?: string
   readonly serviceManager?: 'systemd' | 'cli'
-  readonly systemdExec?: (args: readonly string[]) => Promise<void>
+  readonly systemdExec?: (args: readonly string[]) => Promise<string | void>
   readonly readPolicy?: () => Promise<Result<ParsedRuntimeUpgradePolicy> | null>
   readonly findCandidate?: (input: {
     readonly component: 'keel' | 'jstack' | 'jspace'
@@ -313,14 +313,13 @@ function resolveServiceManagerMode(
 async function runSystemctl(
   args: readonly string[],
   deps: RuntimeUpgradeExecutorDeps,
-): Promise<void> {
+  timeout?: number,
+): Promise<string> {
   const scopePrefix = process.env.KEEL_SYSTEMD_SCOPE === 'user' ? ['--user'] : []
   const fullArgs = [...scopePrefix, ...args]
-  if (deps.systemdExec !== undefined) {
-    await deps.systemdExec(fullArgs)
-    return
-  }
-  await execFileAsync('systemctl', fullArgs)
+  if (deps.systemdExec !== undefined) return (await deps.systemdExec(fullArgs))?.trim() ?? ''
+  const { stdout } = await execFileAsync('systemctl', fullArgs, { timeout })
+  return stdout.trim()
 }
 
 function systemdServeUnit(): string {
@@ -1091,13 +1090,24 @@ export async function executeRuntimeUpgradeRun(
       now: now(),
     })
 
+    const drainDeadline = Date.now() + drainTimeoutSec * 1000
+    const remainingDrainMs = () => Math.max(1, drainDeadline - Date.now())
+    const drainUnit =
+      deps.signalServiceDrain === undefined &&
+      resolveServiceManagerMode(deps, launchProfile) === 'systemd'
+        ? systemdServeUnit()
+        : undefined
     if (deps.signalServiceDrain !== undefined) {
       await deps.signalServiceDrain({
         pid: initialDrain.pid,
         reason: `pre-authorized runtime upgrade ${claimed.id}`,
       })
-    } else if (resolveServiceManagerMode(deps, launchProfile) === 'systemd') {
-      await runSystemctl(['stop', systemdServeUnit()], deps).catch(() => undefined)
+    } else if (drainUnit !== undefined) {
+      await runSystemctl(
+        ['kill', '--kill-who=main', '--signal=SIGTERM', drainUnit],
+        deps,
+        remainingDrainMs(),
+      ).catch(() => undefined)
     } else if (
       initialDrain.pid !== null &&
       initialDrain.pid > 0 &&
@@ -1110,9 +1120,9 @@ export async function executeRuntimeUpgradeRun(
       }
     }
 
-    const drainDeadline = Date.now() + drainTimeoutSec * 1000
     let drained = false
     let lastDrain = initialDrain
+    let unitState: string | undefined
     while (Date.now() <= drainDeadline) {
       lastDrain = await drainStateFn()
       if (
@@ -1121,10 +1131,20 @@ export async function executeRuntimeUpgradeRun(
         lastDrain.activeWorkflows === 0 &&
         lastDrain.executingOutbox === 0
       ) {
-        drained = true
-        break
+        if (drainUnit !== undefined) {
+          // 旧进程释放数据库锁后仍可能在收尾，此时 start 可能只复用旧单元。
+          unitState = await runSystemctl(
+            ['show', '--property=ActiveState', '--value', drainUnit],
+            deps,
+            remainingDrainMs(),
+          ).catch(() => 'unknown')
+        }
+        if (drainUnit === undefined || unitState === 'inactive' || unitState === 'failed') {
+          drained = true
+          break
+        }
       }
-      await sleepMs(drainPollMs)
+      await sleepMs(Math.min(drainPollMs, remainingDrainMs()))
     }
     if (!drained) {
       return transitionRuntimeUpgradeState({
@@ -1133,7 +1153,7 @@ export async function executeRuntimeUpgradeRun(
         status: 'FAILED',
         actor: 'keel-upgrade-executor',
         eventType: 'RuntimeUpgradeDrainTimeout',
-        lastError: `有界排空超时 (${drainTimeoutSec}s)：lock=${lastDrain.serviceLockHeld}, tickets=${lastDrain.activeTickets}, wf=${lastDrain.activeWorkflows}, outbox=${lastDrain.executingOutbox}（保留现场租约未强杀）`,
+        lastError: `有界排空超时 (${drainTimeoutSec}s)：lock=${lastDrain.serviceLockHeld}, tickets=${lastDrain.activeTickets}, wf=${lastDrain.activeWorkflows}, outbox=${lastDrain.executingOutbox}${unitState === undefined ? '' : `, unit=${unitState}`}（保留现场租约未强杀）`,
         cooldownUntil: addSecondsIso(now(), cooldownSec),
         completed: true,
         now: now(),

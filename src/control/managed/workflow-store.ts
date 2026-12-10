@@ -282,6 +282,18 @@ function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
         )
       ))
       OR (${alias}.status='RUNNING' AND ${alias}.lease_until <= clock_timestamp())
+      OR (${alias}.status='PAUSED' AND starts_with(${alias}.last_error, 'CHECK_FAILED:')
+          AND NOT EXISTS (
+            SELECT 1 FROM managed_workflow_node n
+            WHERE n.workflow_id=${alias}.id AND n.graph_version=${alias}.current_graph_version
+              AND n.status='FAILED'
+          )
+          AND EXISTS (
+            SELECT 1 FROM managed_workflow_node n
+            JOIN managed_ticket_event e ON e.task_id=n.ticket_task_id
+            WHERE n.workflow_id=${alias}.id AND n.graph_version=${alias}.current_graph_version
+              AND e.type IN ('ManagedCiReworkRequested','ManagedCiReworkEscalated')
+          ))
       OR (${alias}.status IN ('WAITING_HUMAN','WAITING_GATEWAY','PAUSED') AND EXISTS (
         SELECT 1 FROM managed_workflow_node n
         JOIN managed_ticket_task t ON t.id=n.ticket_task_id

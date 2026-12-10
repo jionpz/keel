@@ -989,11 +989,11 @@ async function archiveNode(
   }
 }
 
-export async function recomputeWorkflowStatus(
+export async function reconcileWorkflowNodes(
   claim: ManagedWorkflowClaim,
   routePackage: JstackRoutePackage,
   pullRequests: PullRequestStateGateway | undefined,
-): Promise<Result<{ status: ManagedWorkflowStatus; lastError: string | null }>> {
+): Promise<Result<void>> {
   const workflow = claim.workflow
   const nodes = await listWorkflowNodes(workflow.id, workflow.current_graph_version)
   for (const node of nodes) {
@@ -1022,24 +1022,29 @@ export async function recomputeWorkflowStatus(
       }
     }
   }
-  const after = await listWorkflowNodes(workflow.id, workflow.current_graph_version)
-  const result = (status: ManagedWorkflowStatus, lastError: string | null = null) =>
-    ok({
-      status,
-      lastError,
-    })
-  if (after.length === 0) return result('PAUSED', 'workflow 当前图没有节点')
-  if (after.every((node) => node.status === 'ARCHIVED')) return result('DONE')
+  return ok(undefined)
+}
+
+export function summarizeWorkflowNodes(nodes: readonly ManagedWorkflowNode[]): {
+  status: ManagedWorkflowStatus
+  lastError: string | null
+} {
+  const result = (status: ManagedWorkflowStatus, lastError: string | null = null) => ({
+    status,
+    lastError,
+  })
+  if (nodes.length === 0) return result('PAUSED', 'workflow 当前图没有节点')
+  if (nodes.every((node) => node.status === 'ARCHIVED')) return result('DONE')
   const hasReady =
-    after.some((node) => node.status === 'READY' || node.status === 'RUNNING') ||
-    after.some(
-      (node) => node.status === 'PENDING' && node.ticket_task_id === null && depsDone(after, node),
+    nodes.some((node) => node.status === 'READY' || node.status === 'RUNNING') ||
+    nodes.some(
+      (node) => node.status === 'PENDING' && node.ticket_task_id === null && depsDone(nodes, node),
     )
   if (hasReady) return result('READY')
-  if (after.some((node) => node.status === 'WAITING_HUMAN')) return result('WAITING_HUMAN')
-  if (after.some((node) => node.status === 'WAITING_GATEWAY')) return result('WAITING_GATEWAY')
-  const failed = after.find((node) => node.status === 'FAILED')
+  if (nodes.some((node) => node.status === 'WAITING_HUMAN')) return result('WAITING_HUMAN')
+  if (nodes.some((node) => node.status === 'WAITING_GATEWAY')) return result('WAITING_GATEWAY')
+  const failed = nodes.find((node) => node.status === 'FAILED')
   if (failed !== undefined) return result('PAUSED', failed.last_error)
-  if (after.some((node) => node.status === 'CANCELLED')) return result('CANCELLED')
+  if (nodes.some((node) => node.status === 'CANCELLED')) return result('CANCELLED')
   return result('PAUSED', 'workflow 有未归档节点但没有可调度节点')
 }

@@ -204,26 +204,25 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
     state.proc = null
     const parsed = parser.end()
 
-    if (state.aborted || parsed.maxTurnsReached) {
-      // 中断前的已花用量（issue #74）：stdout 由 run() 完整收集，中断后仍可解析。
-      // 有 result 且带聚合值 → 以它为准（避免与 assistant 求和重复计数）；
-      // result 存在但用量全空（畸形 / 被裁剪）→ 回退已见到的 assistant 累加值。
-      // 两者都没有 → null + unavailable，不补 0（docs/08-cross-cutting.md §3.1）。
-      const hasAggregate =
-        parsed.usage.tokens_in !== null ||
-        parsed.usage.tokens_out !== null ||
-        parsed.usage.cost_usd !== null
-      const receipt = {
-        text: null,
-        proposals: [],
-        usage: hasAggregate ? parsed.usage : parsed.partialUsage,
-        session_ref: parsed.sessionRef,
-        session_refs_observed: parsed.sessionRefsObserved,
-        session_ref_changed: parsed.sessionRefChanged,
-      }
-      if (state.aborted) return ok({ ...receipt, status: state.timeout ? 'TIMEOUT' : 'CANCELLED' })
-      return ok({ ...receipt, status: 'FAILED', exhausted_limit: 'max_turns' })
+    const receipt = {
+      text: null,
+      proposals: [],
+      usage: {
+        ...parsed.usage,
+        tokens_in: parsed.usage.tokens_in ?? parsed.partialUsage.tokens_in,
+        tokens_out: parsed.usage.tokens_out ?? parsed.partialUsage.tokens_out,
+      },
+      session_ref: parsed.sessionRef,
+      session_refs_observed: parsed.sessionRefsObserved,
+      session_ref_changed: parsed.sessionRefChanged,
     }
+    const probe = parsed.repeatedProbe === null ? {} : { repeated_probe: parsed.repeatedProbe }
+    if (state.aborted)
+      return state.timeout
+        ? ok({ ...receipt, ...probe, status: 'TIMEOUT' })
+        : ok({ ...receipt, status: 'CANCELLED' })
+    if (parsed.exhaustedLimit !== null)
+      return ok({ ...receipt, ...probe, status: 'FAILED', exhausted_limit: parsed.exhaustedLimit })
 
     if (proc.code !== 0) {
       const stdoutDetail =
@@ -252,15 +251,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       )
     }
 
-    return ok({
-      status: 'SUCCEEDED',
-      text: parsed.text,
-      proposals: [],
-      usage: parsed.usage,
-      session_ref: parsed.sessionRef,
-      session_refs_observed: parsed.sessionRefsObserved,
-      session_ref_changed: parsed.sessionRefChanged,
-    })
+    return ok({ ...receipt, status: 'SUCCEEDED', text: parsed.text })
   }
 }
 
@@ -368,7 +359,14 @@ export function buildClaudeArgv(spec: RunSpec, opts: ClaudeArgvOpts = {}): strin
   // prompt 紧跟 -p；`--verbose` 是 2.1.300 起 `--print` + `stream-json` 的硬要求
   // （报错原文：`--output-format=stream-json requires --verbose`）。
   // 不传 --bare，保留用户在宿主环境安装的 skills、MCP、hooks、插件与登录态。
-  const argv = ['-p', opts.prompt ?? '', '--output-format', 'stream-json', '--verbose']
+  const argv = [
+    '-p',
+    opts.prompt ?? '',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+  ]
 
   argv.push(
     '--permission-mode',

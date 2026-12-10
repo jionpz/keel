@@ -4,15 +4,20 @@
  * 事实来源：`research/claude-code-interface.md` + 归档
  * `harness-interfaces.md` §1.3（官方文档形状）。
  *
- * 本会话**未抓到**本机 stdout。字段以文档为准：缺则 null，不编造
- * session id / 金额 / token。fixture 标了 `.docs.jsonl`，不是 live capture。
+ * 增量用量依据 CLI 2.1.337 的 stream_event 形状。缺失的会话标识、费用和 token 保持未知。
  *
  * ⚠️ 调用方必须传入**完整** stdout。提前关管道会 SIGPIPE，
  * 会话文件可能没落盘（OMP 实测课，对 Claude 同样适用）。
  */
 
-import type { ProgressEvent as RunProgressEvent } from '../../contracts/harness-adapter.js'
+import type {
+  ExhaustedRunLimit,
+  RepeatedProbe,
+  ProgressEvent as RunProgressEvent,
+} from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
+
+import { ClaudeProbeHistory } from './claude-code-probes.js'
 
 export type ClaudeProgressKind = 'system' | 'assistant' | 'message_update' | 'result'
 
@@ -30,20 +35,15 @@ export interface ParsedClaudeRun {
   /** `type=result` 的 `result` 文本；缺或非字符串为 null */
   readonly text: string | null
   readonly usage: Usage
-  /**
-   * 非 result 来源的用量：`assistant` 事件 `message.usage` 按消息 id 去重后累加。
-   *
-   * 只在 run 被中断（流里没有 `type=result`）时使用 —— 中断前已经花掉的钱。
-   * 流里有 result 时必须用 `usage`（result 是聚合值，再累加会重复计数）。
-   * 从未上报 → null + `unavailable`，不补 0。
-   */
+  /** 按原生消息去重的中间用量，供终态缺失的维度结算。 */
   readonly partialUsage: Usage
   readonly nonJsonLines: readonly string[]
   /** 是否见到过 `type=result` 行 */
   readonly sawResult: boolean
   /** 文档：失败也可能打在 stdout 的 result 上 */
   readonly isError: boolean
-  readonly maxTurnsReached: boolean
+  readonly repeatedProbe: RepeatedProbe | null
+  readonly exhaustedLimit: ExhaustedRunLimit | null
 }
 
 interface ClaudeUsage {
@@ -52,6 +52,7 @@ interface ClaudeUsage {
 }
 
 interface ClaudeAssistantMessage {
+  content?: unknown
   id?: unknown
   usage?: ClaudeUsage
 }
@@ -64,17 +65,31 @@ interface ClaudeResultEvent {
   usage?: ClaudeUsage
   is_error?: unknown
   subtype?: unknown
-  /** `type=assistant` 行才有 */
+  parent_tool_use_id?: unknown
+  event?: { type?: string; message?: ClaudeAssistantMessage; usage?: ClaudeUsage }
   message?: ClaudeAssistantMessage
 }
 
-/** 累加 assistant 消息的用量；没有任何数字时返回 null（不补 0） */
-function sumAssistantUsage(byMessage: ReadonlyMap<string, ClaudeUsage>): Usage {
+interface MessageUsage {
+  reported: ClaudeUsage
+  delta: ClaudeUsage
+}
+
+function streamScope(e: ClaudeResultEvent): string | undefined {
+  if (e.session_id != null && typeof e.session_id !== 'string') return undefined
+  if (e.parent_tool_use_id != null && typeof e.parent_tool_use_id !== 'string') return undefined
+  return JSON.stringify([e.session_id ?? null, e.parent_tool_use_id ?? null])
+}
+
+/** delta 为该消息的累计快照，晚到的 assistant 占位值不能将它覆盖。 */
+function sumAssistantUsage(byMessage: ReadonlyMap<string, MessageUsage>): Usage {
   let tokensIn: number | null = null
   let tokensOut: number | null = null
-  for (const u of byMessage.values()) {
-    if (typeof u.input_tokens === 'number') tokensIn = (tokensIn ?? 0) + u.input_tokens
-    if (typeof u.output_tokens === 'number') tokensOut = (tokensOut ?? 0) + u.output_tokens
+  for (const { reported, delta } of byMessage.values()) {
+    const input = delta.input_tokens ?? reported.input_tokens
+    const output = delta.output_tokens ?? reported.output_tokens
+    if (input !== undefined) tokensIn = (tokensIn ?? 0) + input
+    if (output !== undefined) tokensOut = (tokensOut ?? 0) + output
   }
   return {
     tokens_in: tokensIn,
@@ -92,6 +107,7 @@ function sumAssistantUsage(byMessage: ReadonlyMap<string, ClaudeUsage>): Usage {
  * 并在不丢失前置 `system/init` 会话 ID 的前提下记录会话变更；`end()` 返回终态结果。
  */
 export class ClaudeStreamParser {
+  private readonly probes = new ClaudeProbeHistory()
   private buffer = ''
   private sessionRef: string | null = null
   private readonly sessionRefsObserved: string[] = []
@@ -99,13 +115,13 @@ export class ClaudeStreamParser {
   private text: string | null = null
   private sawResult = false
   private isError = false
-  private maxTurnsReached = false
+  private exhaustedLimit: ExhaustedRunLimit | null = null
   private readonly nonJsonLines: string[] = []
   private costUsd: number | null = null
   private tokensIn: number | null = null
   private tokensOut: number | null = null
-  private readonly assistantUsage = new Map<string, ClaudeUsage>()
-  private assistantSeq = 0
+  private readonly assistantUsage = new Map<string, MessageUsage>()
+  private readonly activeMessages = new Map<string, string>()
 
   constructor(private readonly nowMs: () => number = () => performance.now()) {}
 
@@ -148,7 +164,8 @@ export class ClaudeStreamParser {
       nonJsonLines: this.nonJsonLines,
       sawResult: this.sawResult,
       isError: this.isError,
-      maxTurnsReached: this.maxTurnsReached,
+      exhaustedLimit: this.exhaustedLimit,
+      repeatedProbe: this.probes.longest(),
     }
   }
 
@@ -161,6 +178,41 @@ export class ClaudeStreamParser {
       this.sessionRefChanged = true
     }
     this.sessionRef = raw
+  }
+
+  private recordUsage(id: string, source: keyof MessageUsage, usage?: ClaudeUsage): void {
+    if (typeof usage !== 'object' || usage === null) return
+    const entry = this.assistantUsage.get(id) ?? { reported: {}, delta: {} }
+    for (const field of ['input_tokens', 'output_tokens'] as const) {
+      const value = usage[field]
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+        entry[source][field] = value
+    }
+    this.assistantUsage.set(id, entry)
+  }
+
+  private recordStreamUsage(e: ClaudeResultEvent): void {
+    const event = e.event
+    if (
+      event?.type !== 'message_start' &&
+      event?.type !== 'message_stop' &&
+      event?.type !== 'message_delta'
+    )
+      return
+    const scope = streamScope(e)
+    if (scope === undefined) return
+    if (event.type === 'message_start') {
+      const id = event.message?.id
+      if (typeof id === 'string' && id !== '') {
+        this.activeMessages.set(scope, id)
+        this.recordUsage(id, 'reported', event.message?.usage)
+      } else this.activeMessages.delete(scope)
+    } else if (event.type === 'message_stop') {
+      this.activeMessages.delete(scope)
+    } else {
+      const id = this.activeMessages.get(scope)
+      if (id !== undefined) this.recordUsage(id, 'delta', event.usage)
+    }
   }
 
   private consume(raw: string): ClaudeProgressKind | null {
@@ -180,22 +232,36 @@ export class ClaudeStreamParser {
     }
 
     this.observeSessionRef(e.session_id)
+    if (e.parent_tool_use_id == null && (e.type === 'assistant' || e.type === 'user'))
+      this.probes.observe(e.type, e.session_id, e.message?.id, e.message?.content)
 
     if (e.type === 'assistant') {
-      const id = typeof e.message?.id === 'string' ? e.message.id : `#${this.assistantSeq++}`
-      // 输入是不可信的 CLI 输出：`usage: null` 不是「有 usage」，不能进 Map
-      const usage = e.message?.usage
-      if (typeof usage === 'object' && usage !== null) this.assistantUsage.set(id, usage)
+      const scope = streamScope(e)
+      const id =
+        typeof e.message?.id === 'string' && e.message.id !== ''
+          ? e.message.id
+          : scope === undefined
+            ? undefined
+            : this.activeMessages.get(scope)
+      if (id !== undefined) this.recordUsage(id, 'reported', e.message?.usage)
       return 'assistant'
     }
 
     if (e.type === 'system') return 'system'
-    if (e.type === 'stream_event') return 'message_update'
+    if (e.type === 'stream_event') {
+      this.recordStreamUsage(e)
+      return 'message_update'
+    }
     if (e.type !== 'result') return null
 
     this.sawResult = true
     this.isError = e.is_error === true
-    this.maxTurnsReached = e.subtype === 'error_max_turns'
+    this.exhaustedLimit =
+      e.subtype === 'error_max_turns'
+        ? 'max_turns'
+        : e.subtype === 'error_max_budget_usd'
+          ? 'budget_usd'
+          : null
 
     if (typeof e.result === 'string') {
       const trimmed = e.result.trim()

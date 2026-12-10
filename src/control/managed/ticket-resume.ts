@@ -21,7 +21,7 @@ import {
   parseProjectVerificationBinding,
   projectVerificationDigest,
 } from '../../shared/project-verification.js'
-import { commitFieldsFromHeader, pullRequestTitle, ticketPrBody } from '../pr-description.js'
+import { pullRequestTitle, ticketPrBody } from '../pr-description.js'
 import { verifyProjectCommit } from '../project-verification.js'
 import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recovery-policy.js'
 import { selectRecovery } from '../recovery-policy.js'
@@ -983,14 +983,10 @@ export async function persistLandCompletionInTx(
       ).rows[0] ?? {}
     const parsedPolicy = commitPolicyFromRow(policyRow)
     const policy = parsedPolicy.ok ? parsedPolicy.value : undefined
-    const commitFields = commitFieldsFromHeader(
-      policy,
-      await resolveSemanticCommitMessage(claim.task.worktree_path, head, claim.task),
-    )
     const prTitle = pullRequestTitle({
       issueTitle: claim.task.ticket_title,
       ...(policy === undefined ? {} : { policy }),
-      ...(commitFields === undefined ? {} : { commitMessage: commitFields }),
+      commitMessage: await resolveSemanticCommitMessage(claim.task.worktree_path, head, claim.task),
     })
     await enqueueActionIntent(c, {
       task_id: claim.task.id,

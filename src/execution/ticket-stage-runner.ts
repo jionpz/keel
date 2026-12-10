@@ -163,18 +163,32 @@ async function runStructured<T>(
     }
     const provenance = baseProvenance(result.value)
     if (result.value.status !== 'SUCCEEDED') {
+      const limit = result.value.status === 'FAILED' ? result.value.exhausted_limit : undefined
+      let error = makeError(
+        result.value.status === 'TIMEOUT' ? 'RUN_TIMEOUT' : 'PROTOCOL_ERROR',
+        `${label} harness ${result.value.status}`,
+      )
+      if (limit === 'max_turns')
+        error = makeError(
+          'RUN_TURN_LIMIT',
+          `${label} 达到单次执行的 max_turns=${spec.limits.max_turns}`,
+        )
+      if (limit === 'budget_usd')
+        error = makeError('BUDGET_EXCEEDED', `${label} 达到原生执行费用上限`)
+      if (
+        (result.value.status === 'TIMEOUT' || limit === 'max_turns') &&
+        'repeated_probe' in result.value
+      ) {
+        const probe = result.value.repeated_probe
+        const action = probe.kind === 'workspace_query' ? '查询工作区状态' : '读取同一文件范围'
+        error = makeError(
+          error.kind,
+          `${error.detail}。本次执行曾连续 ${probe.turns} 轮成功${action}。`,
+        )
+      }
       return {
         ok: false,
-        error:
-          result.value.status === 'FAILED' && result.value.exhausted_limit === 'max_turns'
-            ? makeError(
-                'RUN_TURN_LIMIT',
-                `${label} 达到单次执行的 max_turns=${spec.limits.max_turns}`,
-              )
-            : makeError(
-                result.value.status === 'TIMEOUT' ? 'RUN_TIMEOUT' : 'PROTOCOL_ERROR',
-                `${label} harness ${result.value.status}`,
-              ),
+        error,
         usage: result.value.usage,
         provenance,
       }

@@ -995,7 +995,8 @@ async function applySingleSpecSupplement(input: {
         await client.query(
           `UPDATE managed_ticket_task
            SET handoff = COALESCE(handoff, '{}'::jsonb) || $2::jsonb,
-               updated_at = $3
+               updated_at = CASE WHEN status = 'READY' AND current_stage = 'execute'
+                                 THEN updated_at ELSE $3::timestamptz END
            WHERE id = $1`,
           [locked.id, JSON.stringify(supplementMeta), input.now],
         )

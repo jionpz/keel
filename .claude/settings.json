@@ -2,9 +2,28 @@
   "env": {
     "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR": "1"
   },
-  "enabledPlugins": {
-    "pstack@jstack": true,
-    "spec@jstack": true,
-    "flow@jstack": true
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "JSTACK_CURSOR_HOOK_SOURCE=claude-project exec \"${CLAUDE_PROJECT_DIR}/.jstack/vendor/plugins/flow/hooks/prompt.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "JSTACK_CURSOR_HOOK_SOURCE=claude-project exec \"${CLAUDE_PROJECT_DIR}/.jstack/vendor/plugins/flow/hooks/stop.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
   }
 }

@@ -93,6 +93,8 @@
 4. 写入各组件 `STOPPED` 与最终 `service=STOPPED`；
 5. 释放锁并关闭连接池。
 
+预授权升级在 systemd 下只向 serve 主进程发送 `SIGTERM`。正在执行任务的子进程可以继续收尾。执行器在排空期限内核对服务锁、ticket 和 workflow 租约、在途 outbox，并等旧单元进入 `inactive` 或 `failed` 才安装候选。超时保留当前安装与在途工作。回滚时停止已确认失效的新版仍由 systemd 管理。
+
 进程被 `SIGKILL` 时没有机会执行 2–5 步；数据库租约、持久 outbox 和
 `UNCERTAIN` 回查负责恢复。不得用进程内状态假装已提交。
 
@@ -102,6 +104,9 @@ ticket、workflow 和 outbox 的 claim 都按项目先取最久未推进的一�
 这些项目候选中取最旧的一条。这样单个项目不能连续占满所有认领机会。
 claim 仍在数据库事务中使用 `FOR UPDATE SKIP LOCKED`；实际阶段提交必须
 携带当前租约 token 或 fence。旧 worker 的迟到结果不会覆盖新认领者。
+
+已在 `READY/execute` 排队的 ticket 收到 pre-PR 规范补充时保留排队时间。补充账本和
+handoff 记录接收时间，下一次执行可读到新规格。从后续阶段回拨到 execute 时重新排队。
 
 失败重试、租约过期与死信状态沿用既有契约：
 

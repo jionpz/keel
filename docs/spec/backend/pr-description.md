@@ -8,14 +8,15 @@
 
 | 条件 | 标题 |
 |---|---|
-| 仓库未配置 `commit_message_template` | 来源 issue / ticket 标题（单行化、去掉首尾空白） |
+| 未配置模板、header 正则或 type/scope 枚举 | 来源 issue / ticket 标题（单行化、去掉首尾空白） |
+| 仅配置 header 正则或 type/scope 枚举，可同时配置 | 依次试用来源标题、语义提交首行；压缩空白、截短到 100 个 Unicode 字符后，选第一个满足所有已注册规则的标题。两者都不合规时沿用来源标题 |
 | 配置模板，且 develop 产物或 HEAD commit 能解析出模板字段 | 按同一模板渲染 header |
-| 配置模板，但字段缺失或不合法 | 退回来源标题，不把不合规标题送到 GitHub |
+| 配置模板，但字段缺失或不合法 | 沿用来源标题 |
 
 模板字段来自已落库事实，不从 `land` 阶段的模型自报标题重新生成：
 
 - legacy：最新未取代的 `stage_outcome/develop` 产物里的 `commit_message`；
-- managed：land 时真实 HEAD commit 的 header，按仓库模板解析。
+- managed：land 时的语义提交首行；HEAD 是同步目标分支产生的 merge commit 时，读取票内实际提交。有模板时按模板解析。
 
 渲染时先压缩字段空白，再截断到 100 个 Unicode 字符；`commit_message_check` 是正则时，
 最终标题还必须匹配该正则，否则退回来源标题。`hook` 无法在标题阶段执行，只按模板校验。

@@ -6,6 +6,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -33,6 +34,7 @@ import type {
   WorkflowRecord,
   WorkItem,
 } from './types.js'
+import { reconcileDecisionSubmissions } from './utils/decisionGate.js'
 import {
   buildTicketViewModel,
   buildWorkflowFallbackViewModel,
@@ -937,17 +939,31 @@ function ConsoleWorkspace({
 
   const matchedLoadedDetail =
     loadedDetail && activeItemKey && loadedDetail.itemKey === activeItemKey ? loadedDetail : null
-
-  const detailModel: WorkspaceDetailModel | null = useMemo(() => {
-    if (!matchedLoadedDetail) return null
-    if (matchedLoadedDetail.kind === 'ticket') {
-      return buildTicketViewModel(matchedLoadedDetail.data, meta)
-    }
-    return buildWorkflowFallbackViewModel(matchedLoadedDetail.data, meta)
-  }, [matchedLoadedDetail, meta])
-
+  // 切换任务时，新详情返回前继续展示上一个任务的详情（半透明、不可操作），避免整块换成骨架屏造成闪烁。
+  // 骨架屏只在还没有任何已加载详情时出现。
+  const shownDetail = matchedLoadedDetail ?? (activeItemKey ? loadedDetail : null)
   const activeDetailError =
     detailError && activeItemKey && detailError.itemKey === activeItemKey ? detailError.message : ''
+  // 新任务加载失败时显示错误提示，不能算作沿用旧详情，否则错误提示会被调暗并设为 inert
+  const detailIsStale = shownDetail !== null && matchedLoadedDetail === null && !activeDetailError
+
+  // 旧详情展示期间让中/右两栏 inert：pointer-events 只挡鼠标，inert 同时挡键盘与读屏，杜绝对上一个任务误操作。
+  useLayoutEffect(() => {
+    const root = workspaceRef.current
+    if (!root) return
+    for (const el of root.querySelectorAll<HTMLElement>('.keel-col-center, .keel-col-right')) {
+      if (detailIsStale) el.setAttribute('inert', '')
+      else el.removeAttribute('inert')
+    }
+  }, [detailIsStale])
+
+  const detailModel: WorkspaceDetailModel | null = useMemo(() => {
+    if (!shownDetail) return null
+    if (shownDetail.kind === 'ticket') {
+      return buildTicketViewModel(shownDetail.data, meta)
+    }
+    return buildWorkflowFallbackViewModel(shownDetail.data, meta)
+  }, [shownDetail, meta])
 
   const matchedGraphDetail =
     graphWorkflowDetail &&
@@ -994,17 +1010,38 @@ function ConsoleWorkspace({
     pendingAdvanceRef.current = null
     return true
   }, [])
-  useEffect(() => () => void cancelPendingAdvance(), [cancelPendingAdvance])
+  // 导航序号：提交时记下，手动切项、离开工作台、取消勾选或卸载都会递增，使在途提交的跳转意图失效
+  const navSeqRef = useRef(0)
+  const appMountedRef = useRef(true)
+  const invalidateAdvance = useCallback((): boolean => {
+    navSeqRef.current += 1
+    return cancelPendingAdvance()
+  }, [cancelPendingAdvance])
+  useEffect(() => {
+    appMountedRef.current = true
+    return () => {
+      appMountedRef.current = false
+      navSeqRef.current += 1
+      cancelPendingAdvance()
+    }
+  }, [cancelPendingAdvance])
+  // 离开工作台（总览、流程视图等）时使跳转失效，避免 POST 晚返回或到点后把用户拉回工作台
+  useEffect(() => {
+    if (viewMode !== 'workspace') invalidateAdvance()
+  }, [viewMode, invalidateAdvance])
 
   const handleSelectItem = useCallback(
     (item: WorkItem) => {
-      cancelPendingAdvance()
+      // 撤销了跳转且仍点当前项：工作项不变不会触发详情加载，这里补拉一次，本次提交的刷新不能丢
+      if (invalidateAdvance() && activeItemRef.current?.id === item.id) {
+        void loadActiveDetail(item, false)
+      }
       setFocusRequest(null)
       setSelectedRepo(item.repo)
       setSelectedItemId(item.id)
       setViewMode('workspace')
     },
-    [cancelPendingAdvance],
+    [invalidateAdvance, loadActiveDetail],
   )
 
   const handleJumpToTaskId = useCallback(
@@ -1027,6 +1064,16 @@ function ConsoleWorkspace({
     })
   }, [items])
 
+  // 列表确认已不需人工处理的非当前项：回收其提交登记（当前项由右栏按最新 gate 回收，避免详情未刷新时放行重复提交）
+  useEffect(() => {
+    // 以选中项为准判断当前项：切项后原项不再是当前项，也要回收（仅依赖 items 时，服务端返回 unchanged 会一直残留）
+    const activeId = selectedItemId ?? activeItemRef.current?.id
+    for (const item of items) {
+      if (item.id !== activeId && !recordNeedsHuman(item))
+        reconcileDecisionSubmissions(item.id, null)
+    }
+  }, [items, selectedItemId])
+
   // 延迟跳转可能在队列更新后才执行，始终读取最新队列
   const orderedWaitingItemsRef = useRef(orderedWaitingItems)
   orderedWaitingItemsRef.current = orderedWaitingItems
@@ -1045,7 +1092,7 @@ function ConsoleWorkspace({
 
   // 先让「已拍板」打勾可见再跳；到点时当前项仍是提交的那一项才跳，并读最新队列
   const scheduleAdvance = useCallback(
-    (submittedKey: string) => {
+    (submittedKey: string, token: number) => {
       cancelPendingAdvance()
       const reduceMotion =
         typeof window.matchMedia === 'function' &&
@@ -1054,9 +1101,12 @@ function ConsoleWorkspace({
         () => {
           pendingAdvanceRef.current = null
           const current = activeItemRef.current
+          if (navSeqRef.current !== token) return
           if (!current || workItemKey(current) !== submittedKey) return
-          if (remainingNeedsCountRef.current > 0) handleJumpNextNeedsHuman(current.id)
-          else void loadActiveDetail(current, false)
+          // 按到点时的最新队列决定：仍有其他待处理项才跳，否则刷新当前项
+          if (orderedWaitingItemsRef.current.some((i) => i.id !== current.id)) {
+            handleJumpNextNeedsHuman(current.id)
+          } else void loadActiveDetail(current, false)
         },
         reduceMotion ? 300 : 600,
       )
@@ -1369,6 +1419,8 @@ function ConsoleWorkspace({
           className="keel-workspace keel-view-enter"
           style={workspaceStyle}
           data-resizing={resizingSide !== null ? 'true' : undefined}
+          data-detail-stale={detailIsStale ? 'true' : undefined}
+          aria-busy={detailIsStale ? 'true' : undefined}
         >
           <ProjectSidebar
             project={activeProject}
@@ -1435,11 +1487,11 @@ function ConsoleWorkspace({
             >
               <Empty description="当前项目暂无任务" />
             </main>
-          ) : activeDetailError && !detailModel ? (
+          ) : activeDetailError && !matchedLoadedDetail ? (
             <main className="keel-col-center" style={{ gridColumn: '3 / span 3' }}>
               <Alert type="error" showIcon title="加载失败" description={activeDetailError} />
             </main>
-          ) : !detailModel || !matchedLoadedDetail ? (
+          ) : !detailModel || !shownDetail ? (
             <main
               className="keel-col-center"
               aria-label="正在加载工作项事实数据"
@@ -1454,15 +1506,20 @@ function ConsoleWorkspace({
           ) : (
             <>
               <CenterTimeline
-                itemId={matchedLoadedDetail.targetId}
+                itemId={shownDetail.targetId}
                 model={detailModel}
                 focusRequest={focusRequest}
                 onFocusConsumed={handleFocusConsumed}
                 onJumpToTaskId={handleJumpToTaskId}
                 onActionSuccess={() => {
+                  if (!appMountedRef.current) return
+                  // 与右栏一致：已切走则只刷新列表，不重拉已离开的工作项
+                  const submittedKey = shownDetail.itemKey
                   watermarkRef.current = null
                   void loadRecords(false)
-                  void loadActiveDetail(activeItem, false)
+                  const current = activeItemRef.current
+                  if (!current || workItemKey(current) !== submittedKey) return
+                  void loadActiveDetail(current, false)
                 }}
               />
 
@@ -1486,27 +1543,36 @@ function ConsoleWorkspace({
               />
 
               <RightInspector
-                key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.kind ?? ''}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}:${detailModel.inspector.gate?.kind === 'managed_pr_decision' ? (detailModel.inspector.gate.headSha ?? '') : ''}`}
-                itemId={matchedLoadedDetail.targetId}
+                key={`${shownDetail.itemKey}:${detailModel.inspector.gate?.kind ?? ''}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}:${detailModel.inspector.gate?.kind === 'managed_pr_decision' ? (detailModel.inspector.gate.headSha ?? '') : ''}`}
+                itemId={shownDetail.targetId}
                 model={detailModel}
                 remainingNeedsCount={remainingNeedsCount}
                 onFocusTimelineEvent={handleFocusTimelineEvent}
+                onBeginSubmit={() => navSeqRef.current}
                 onActionSuccess={(opts) => {
+                  // App 已卸载：不再发请求、不排定跳转
+                  if (!appMountedRef.current) return
                   // 闭包里的 itemKey 是提交时的那一项；已切走则只刷新列表，不抢导航也不重拉旧项
-                  const submittedKey = matchedLoadedDetail.itemKey
+                  const submittedKey = shownDetail.itemKey
                   watermarkRef.current = null
-                  void loadRecords(false)
+                  const refresh = loadRecords(false)
                   const current = activeItemRef.current
                   if (!current || workItemKey(current) !== submittedKey) return
-                  if (opts?.advanceNext && remainingNeedsCountRef.current > 0) {
-                    scheduleAdvance(submittedKey)
+                  const token = opts?.navToken
+                  if (opts?.advanceNext && token !== undefined && token === navSeqRef.current) {
+                    // 等本次提交触发的列表刷新返回后再排定，目的地由到点时的最新队列决定
+                    void refresh.then(() => {
+                      if (!appMountedRef.current || navSeqRef.current !== token) return
+                      scheduleAdvance(submittedKey, token)
+                    })
                   } else {
                     void loadActiveDetail(current, false)
                   }
                 }}
                 onCancelPendingAdvance={() => {
                   // 撤销跳转后补拉当前项详情，本次提交的刷新不能丢
-                  if (!cancelPendingAdvance()) return
+                  // 无论定时器是否已排定都使跳转意图失效（新 gate 上取消勾选也要生效）
+                  if (!invalidateAdvance()) return
                   const current = activeItemRef.current
                   if (current) void loadActiveDetail(current, false)
                 }}

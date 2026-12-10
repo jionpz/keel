@@ -753,6 +753,26 @@ button {
   padding: 8px 0;
 }
 
+/* 切换任务时沿用上一个任务的详情：半透明且不可操作，避免对旧任务误操作；左栏保持可点 */
+.keel-col-center,
+.keel-col-right {
+  transition: opacity 120ms ease;
+}
+
+.keel-workspace[data-detail-stale="true"] .keel-col-center,
+.keel-workspace[data-detail-stale="true"] .keel-col-right {
+  opacity: 0.55;
+  pointer-events: none;
+  user-select: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .keel-col-center,
+  .keel-col-right {
+    transition: none;
+  }
+}
+
 /* ─── 左栏：精密项目目录树 ─── */
 
 .keel-proj-head {

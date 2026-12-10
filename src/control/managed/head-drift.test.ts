@@ -740,7 +740,7 @@ describe('head-drift deterministic re-verification (#361)', () => {
     expect(ciReworkEvents.rows[0]?.cnt).toBe(0)
   })
 
-  it('在 review 前后本地 worktree 被外部可信提交推进时自动重跑 verify 并完成交付', async () => {
+  it.each([false, true])('本地可信提交触发重验并交付，含新基线=%s', async (withBaseMerge) => {
     const env = await setupWorkflowRepo({ completionTarget: 'merged' })
     const worker = makeWorkflowWorker(env.controller)
 
@@ -759,6 +759,24 @@ describe('head-drift deterministic re-verification (#361)', () => {
     const atReview = await getManagedTicket(taskId)
     if (!atReview.ok) throw new Error(atReview.error.detail)
     const prevHead = await git(atReview.value.worktree_path, 'rev-parse', 'HEAD')
+    if (withBaseMerge) {
+      const tree = atReview.value.worktree_path
+      await git(tree, 'update-ref', 'refs/keel/sync-base', atReview.value.baseline_commit)
+      await commitFile(env.seed, 'upstream/other-ticket.txt', 'merged independently\n')
+      await git(env.seed, 'push', 'origin', 'main')
+      await git(tree, 'fetch', env.remoteUrl, 'refs/heads/main')
+      await git(
+        tree,
+        '-c',
+        'user.name=Keel Test',
+        '-c',
+        'user.email=test@example.test',
+        'merge',
+        '--no-ff',
+        '--no-edit',
+        'FETCH_HEAD',
+      )
+    }
     // 外部在本地工作树追加同作者同范围提交
     const localNew = await commitFile(
       atReview.value.worktree_path,
@@ -1221,6 +1239,7 @@ describe('head-drift deterministic re-verification (#361)', () => {
     const inspected = await inspectLocalBranchDrift({
       worktreePath: repo,
       expectedInputSha: anchor,
+      remoteUrl: repo,
       localHeadSha: head,
       baseBranch: 'main',
     })

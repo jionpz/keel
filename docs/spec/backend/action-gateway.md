@@ -94,7 +94,7 @@ gateway 读取项目内当前有效的 `managed_delegation_policy`，只接受�
 
 1. `git ls-remote` 确认远端 `ai/*` 分支不存在、已指向同一 SHA，或（CI 返工重推）仍指向同一 ticket 前序成功 `push_and_pr` 的提交且本地满足 `merge-base --is-ancestor`（fast-forward）；
 2. `git push <sha>:refs/heads/<branch>`，绝不 `--force`；
-3. `GitHubProvider.createPullRequest`，按 head 分支幂等复用已有 PR；
+3. `GitHubProvider.createPullRequest` 按来源仓库、head 分支、base 分支和 intent SHA 查找已有 PR。重试或回查时，若同一交付已合并且目标基线仍包含其合并提交，复用原 PR 编号。列表未查全或合并事实无法核实时保留错误。复用编号后仍按原门禁核验检查与归档证据；
 4. 成功后 outbox `SUCCEEDED`、permit `CONSUMED`、task `PR_OPENED`，handoff 记录 PR；
    若人工已在执行期间暂停/取消，task 保持原控制状态，只记录
    `external_action_completed` 与 PR 事实，不自动恢复；

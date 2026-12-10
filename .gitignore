@@ -34,6 +34,7 @@ venv/
 
 # 本地设计预览与截图产物
 /design-demos/
+/frontend-review/
 /.playwright-mcp/
 /.pi-glla/
 /*.png

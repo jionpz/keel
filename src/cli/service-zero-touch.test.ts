@@ -286,7 +286,11 @@ async function startFakeGitHub(
           number: state.prNumber,
           html_url: state.prUrl,
           state: state.prState,
-          head: { sha: state.prHeadSha, ref: state.prHeadBranch },
+          head: {
+            sha: state.prHeadSha,
+            ref: state.prHeadBranch,
+            repo: { full_name: 'acme/widget' },
+          },
           base: { ref: 'main' },
         },
       ])
