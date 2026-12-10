@@ -103,6 +103,9 @@ ticket、workflow 和 outbox 的 claim 都按项目先取最久未推进的一�
 claim 仍在数据库事务中使用 `FOR UPDATE SKIP LOCKED`；实际阶段提交必须
 携带当前租约 token 或 fence。旧 worker 的迟到结果不会覆盖新认领者。
 
+已在 `READY/execute` 排队的 ticket 收到 pre-PR 规范补充时保留排队时间。补充账本和
+handoff 记录接收时间，下一次执行可读到新规格。从后续阶段回拨到 execute 时重新排队。
+
 失败重试、租约过期与死信状态沿用既有契约：
 
 - ticket/workflow 的 attempt 有上限，耗尽后 `FAILED`；

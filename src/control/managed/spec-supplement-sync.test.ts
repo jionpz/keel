@@ -720,6 +720,18 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
       )
       expect(rolledBack.rows[0]).toEqual({ current_stage: 'execute', status: 'READY' })
 
+      const secondPath = join(base, 'wt-second')
+      await run('git', ['clone', '--no-hardlinks', '--branch', 'main', bareRemote, secondPath])
+      await git(secondPath, 'checkout', '-b', 'ai/second-ticket')
+      const second = await createManagedTicketTask(repoId, ticketPkgPath, secondPath)
+      if (!second.ok) throw new Error(second.error.detail)
+      await asOwner((c) =>
+        c.query('UPDATE managed_ticket_task SET updated_at=$2 WHERE id=$1', [
+          second.value,
+          '2026-12-03T12:03:30.000Z',
+        ]),
+      )
+
       currentIssueState = {
         ...currentIssueState,
         body: '修订后正文 v2：改为严格校验',
@@ -815,7 +827,10 @@ describe('R4（#249）· 受信任 Issue 规范补充与同账号澄清修复', 
           }
         },
       }
-      expect((await tickManagedTicket(worker, ticketTaskId)).ok).toBe(true)
+      expect(await tickManagedTicket(worker)).toMatchObject({
+        ok: true,
+        value: { taskId: ticketTaskId },
+      })
       expect(seenPrompt).toContain('Issue 正文修订 v3')
       expect(seenPrompt).not.toContain('修订后正文 v1')
       expect(seenPrompt).not.toContain('修订后正文 v2')
