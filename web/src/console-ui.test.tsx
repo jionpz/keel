@@ -34,6 +34,7 @@ import type {
   WorkflowRecord,
   WorkItem,
 } from './types.js'
+import { resetDecisionSubmissions } from './utils/decisionGate.js'
 import { groupTimelineByDay, type WorkspaceDetailModel } from './utils/detailViewModel.js'
 import { persistLastViewedMs } from './utils/lastViewed.js'
 import { overviewPeriodLabel, sliceStatsForPeriod } from './utils/overviewStats.js'
@@ -90,6 +91,7 @@ beforeAll(() => {
 
 afterEach(() => {
   cleanup()
+  resetDecisionSubmissions()
   vi.restoreAllMocks()
   window.location.hash = ''
   window.history.replaceState(null, '', '/')
@@ -885,6 +887,106 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(fetchSpy).toHaveBeenCalled()
   })
 
+  function setupTwoWaitingItems(onPost: (url: string) => Promise<Response> | Response) {
+    setTokenMeta('tok-p2')
+    const ids = ['t-a', 't-b'] as const
+    const titleOf = (id: string): string => (id === 't-a' ? '任务 Alpha' : '任务 Beta')
+    const reqId = (id: string) =>
+      id === 't-a' ? DECISION_ID : '88888888-8888-4888-8888-888888888888'
+    const wf = makeWorkflowRecord({
+      status: 'WAITING_HUMAN',
+      tickets: ids.map((id, i) => ({
+        id: `n${i + 1}`,
+        node_key: id,
+        ticket_task_id: id,
+        ticket_id: `keel-${id}`,
+        ticket_title: titleOf(id),
+        ticket_status: 'WAITING_HUMAN',
+        decision_status: 'WAITING_HUMAN',
+        decision_question: `${titleOf(id)} 选哪个方案？`,
+        pending_decision_id: reqId(id),
+        pending_decision_revision: 1,
+        updated_at: NOW_ISO,
+      })),
+    })
+    const detailCalls: Record<string, number> = { 't-a': 0, 't-b': 0 }
+    mockConsoleApi({
+      workflows: [wf],
+      onPost: (url) => onPost(url),
+      ticketDetail: (id) => {
+        detailCalls[id] = (detailCalls[id] ?? 0) + 1
+        return makeTicketRes({
+          ticket: {
+            id,
+            ticket_title: titleOf(id),
+            status: 'WAITING_HUMAN',
+            pending_decision_id: reqId(id),
+            pending_decision_revision: 1,
+          },
+          decisions: [
+            {
+              id: reqId(id),
+              revision: 1,
+              decision_key: `dk-${id}`,
+              kind: 'choice',
+              status: 'WAITING_HUMAN',
+              question: `${titleOf(id)} 选哪个方案？`,
+              options: [{ id: 'opt-1', label: '方案一' }],
+              created_at: NOW_ISO,
+              updated_at: NOW_ISO,
+            },
+          ] as unknown as TicketDetailResponse['decisions'],
+        })
+      },
+    })
+    return detailCalls
+  }
+
+  it('P2：A 提交 POST 在途时切到 B，返回后不重拉 A 详情、不抢导航、加载条不残留', async () => {
+    let resolvePost!: (res: Response) => void
+    const detailCalls = setupTwoWaitingItems(
+      () =>
+        new Promise<Response>((r) => {
+          resolvePost = r
+        }),
+    )
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
+
+    fireEvent.click(must(screen.getAllByText('任务 Beta')[0]))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy())
+    const aCallsBefore = detailCalls['t-a']
+
+    resolvePost(new Response('{"ok":true}', { status: 200 }))
+    await new Promise((r) => setTimeout(r, 800))
+
+    expect(detailCalls['t-a']).toBe(aCallsBefore)
+    expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy()
+    expect(document.querySelector('.keel-top-progress')).toBeNull()
+  })
+
+  it('P2：A 已拍板后在跳转延迟内切到 B，到点不跳回也不重拉 A 详情', async () => {
+    const detailCalls = setupTwoWaitingItems(() => new Response('{"ok":true}', { status: 200 }))
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(document.querySelector('[data-decided="true"]')).not.toBeNull())
+
+    fireEvent.click(must(screen.getAllByText('任务 Beta')[0]))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy())
+    const aCallsBefore = detailCalls['t-a']
+
+    await new Promise((r) => setTimeout(r, 800))
+
+    expect(detailCalls['t-a']).toBe(aCallsBefore)
+    expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy()
+    expect(document.querySelector('.keel-top-progress')).toBeNull()
+  })
+
   it('CenterTimeline 5 步步进条手动收起不被轮询打断，目标 3 行折叠与 Markdown 安全渲染', () => {
     const longGoal = '第1行目标描述\n第2行目标描述\n第3行目标描述\n第4行补充细节\n第5行验收条件'
     const res = makeTicketRes({
@@ -1080,6 +1182,112 @@ describe('三栏工作台、父子树与关键用户交互', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /暂停/ }))
     expect(screen.getAllByText(/确认暂停/).length).toBeGreaterThan(0)
+  })
+
+  it('PR head 变化时清空右栏与群聊的已选决策，旧 head 上的批准不会提交到新 head', async () => {
+    setTokenMeta('tok-head')
+    const postSpy = vi
+      .fn()
+      .mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    vi.spyOn(globalThis, 'fetch').mockImplementation(postSpy)
+    const makePr = (sha: string) =>
+      must(
+        makeTicketRes({
+          ticket: {
+            status: 'WAITING_HUMAN',
+            pending_decision_id: DECISION_ID,
+            pending_decision_revision: 1,
+          },
+          decisions: [
+            {
+              id: DECISION_ID,
+              revision: 1,
+              decision_key: 'dk-pr-head',
+              kind: 'execution_gate',
+              action_category: 'merge_pr.approval',
+              status: 'WAITING_HUMAN',
+              question: '请裁决 PR #88 是否合并',
+              options: [
+                { id: 'approve', label: '批准合并' },
+                { id: 'rework', label: '退回返工' },
+              ],
+              created_at: NOW_ISO,
+              updated_at: NOW_ISO,
+            },
+          ],
+          checkTargets: [
+            {
+              id: 'chk-88',
+              pr_number: 88,
+              pr_url: 'https://github.com/jionpz/keel/pull/88',
+              base_branch: 'main',
+              head_branch: 'feat/88',
+              head_sha: sha,
+              required_checks: ['ci'],
+              status: 'READY',
+              attempts: 1,
+              last_observed_at: NOW_ISO,
+              last_error: null,
+              created_at: NOW_ISO,
+              updated_at: NOW_ISO,
+            },
+          ],
+        }).view_model,
+      )
+    const headA = 'a'.repeat(40)
+    const headB = 'b'.repeat(40)
+    const prA = makePr(headA)
+    const prB = makePr(headB)
+    const inspectorKey = (m: WorkspaceDetailModel) => {
+      const g = m.inspector.gate
+      return `t-1:${g?.kind ?? ''}:${g?.requestId ?? ''}:${g?.revision ?? ''}:${
+        g?.kind === 'managed_pr_decision' ? (g.headSha ?? '') : ''
+      }`
+    }
+
+    // 右栏：head A 选中批准 → head B 重挂载后必须重新选择
+    const inspector = render(
+      <RightInspector key={inspectorKey(prA)} itemId="t-1" model={prA} onActionSuccess={vi.fn()} />,
+    )
+    fireEvent.click(must(screen.getAllByRole('button', { name: /批准合并/ })[0]))
+    inspector.rerender(
+      <RightInspector key={inspectorKey(prB)} itemId="t-1" model={prB} onActionSuccess={vi.fn()} />,
+    )
+    const dockPrimary = document.querySelector<HTMLButtonElement>(
+      '.keel-gate-dock .ant-btn-primary',
+    )
+    if (dockPrimary) {
+      expect(dockPrimary.disabled).toBe(true)
+      fireEvent.click(dockPrimary)
+    }
+    expect(postSpy).not.toHaveBeenCalled()
+    cleanup()
+
+    // 群聊：同一请求与修订号，仅 head 变化也要清空选择
+    const chat = render(
+      <TeamChatBox
+        itemId="t-1"
+        itemTitle="测试任务"
+        messages={prA.chatMessages}
+        gate={prA.inspector.gate}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /在群聊中回复/ }))
+    fireEvent.click(must(screen.getAllByRole('button', { name: /批准合并/ })[0]))
+    chat.rerender(
+      <TeamChatBox
+        itemId="t-1"
+        itemTitle="测试任务"
+        messages={prB.chatMessages}
+        gate={prB.inspector.gate}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    expect(
+      screen.queryByRole('button', { name: /发送回复/ })?.hasAttribute('disabled') ?? true,
+    ).toBe(true)
+    expect(postSpy).not.toHaveBeenCalled()
   })
 
   it('OverviewView / HarnessStatusPanel / WorkflowView / TopBar / CommandPalette 与全局 ⌘K 交互一致', async () => {

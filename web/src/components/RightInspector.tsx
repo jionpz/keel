@@ -44,6 +44,7 @@ import { postAction } from '../api.js'
 import {
   decisionSubmissionKey,
   getGateReasonError,
+  reconcileDecisionSubmissions,
   resolveDefaultGateOption,
   submitDecisionGateOnce,
   useDecisionSubmission,
@@ -62,6 +63,8 @@ interface RightInspectorProps {
   readonly model: WorkspaceDetailModel
   readonly remainingNeedsCount?: number
   readonly onActionSuccess: (opts?: { readonly advanceNext?: boolean }) => void
+  /** 取消勾选「自动跳转」时撤销 App 里已排定的跳转 */
+  readonly onCancelPendingAdvance?: () => void
   readonly onFocusTimelineEvent?: (eventId: string) => void
 }
 
@@ -369,6 +372,7 @@ export function RightInspector({
   model,
   remainingNeedsCount = 0,
   onActionSuccess,
+  onCancelPendingAdvance,
   onFocusTimelineEvent,
 }: RightInspectorProps) {
   const { inspector } = model
@@ -511,34 +515,27 @@ export function RightInspector({
 
   const [gateJustDecided, setGateJustDecided] = useState(false)
   // 与群聊共用提交登记：任一入口在途或已成功即禁止重复提交，重挂载后仍保留「已提交」
+  const currentSubmissionKey = gate ? decisionSubmissionKey(itemId, gate) : null
   const sharedSubmission = useDecisionSubmission(decisionSubmissionKey(itemId, gate))
   const gateAlreadySubmitted = sharedSubmission !== undefined
-  // 自动跳下一项前先让「已拍板」打勾可见；卸载（含手动切项）时取消待执行的跳转
-  const advanceTimerRef = useRef<number | null>(null)
+  // 服务端最新 gate 到达后：回收本项已关闭或已被替换的 gate 的 done 登记
+  useEffect(() => {
+    reconcileDecisionSubmissions(itemId, currentSubmissionKey)
+  }, [itemId, currentSubmissionKey])
+  // 延迟跳转由 App 持有（右栏重挂载不丢）；这里只上报 advanceNext 和取消勾选
   const mountedRef = useRef(true)
   const autoAdvanceRef = useRef(autoAdvance)
   autoAdvanceRef.current = autoAdvance
-  const onActionSuccessRef = useRef(onActionSuccess)
-  onActionSuccessRef.current = onActionSuccess
+  const onCancelPendingAdvanceRef = useRef(onCancelPendingAdvance)
+  onCancelPendingAdvanceRef.current = onCancelPendingAdvance
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      if (advanceTimerRef.current !== null) {
-        window.clearTimeout(advanceTimerRef.current)
-        advanceTimerRef.current = null
-        // 跳转被取消，但本次提交的刷新不能丢
-        onActionSuccessRef.current()
-      }
     }
   }, [])
   useEffect(() => {
-    // 成功后取消勾选「自动跳转」时撤销已排定的跳转，只保留刷新
-    if (!autoAdvance && advanceTimerRef.current !== null) {
-      window.clearTimeout(advanceTimerRef.current)
-      advanceTimerRef.current = null
-      onActionSuccessRef.current()
-    }
+    if (!autoAdvance) onCancelPendingAdvanceRef.current?.()
   }, [autoAdvance])
   useEffect(() => {
     if (!gateJustDecided) return undefined
@@ -571,18 +568,7 @@ export function RightInspector({
         onActionSuccess()
         return
       }
-      const reduceMotion =
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      // 跳转本身会刷新列表；延迟期间被取消时由卸载/开关路径补一次刷新
-      advanceTimerRef.current = window.setTimeout(
-        () => {
-          advanceTimerRef.current = null
-          if (!mountedRef.current || !autoAdvanceRef.current) return
-          onActionSuccess({ advanceNext: true })
-        },
-        reduceMotion ? 300 : 600,
-      )
+      onActionSuccess({ advanceNext: true })
     } catch (err) {
       setActionMsg({
         kind: 'error',

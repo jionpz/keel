@@ -745,7 +745,8 @@ function ConsoleWorkspace({
     const nextSeq = (detailSeqByKeyRef.current.get(targetKey) ?? 0) + 1
     detailSeqByKeyRef.current.set(targetKey, nextSeq)
     inFlightDetailKeysRef.current.add(targetKey)
-    if (!silent) setDetailLoading(true)
+    // 只为当前项打开加载条：非当前项的请求结束时不会清除它，否则会卡住
+    if (!silent && activeItemKeyRef.current === targetKey) setDetailLoading(true)
     setDetailError((prev) => (prev?.itemKey === targetKey ? null : prev))
 
     const isLatestForTarget = () =>
@@ -981,12 +982,30 @@ function ConsoleWorkspace({
     [projects],
   )
 
-  const handleSelectItem = useCallback((item: WorkItem) => {
-    setFocusRequest(null)
-    setSelectedRepo(item.repo)
-    setSelectedItemId(item.id)
-    setViewMode('workspace')
+  // 拍板后的延迟跳转由 App 持有：右栏因 gate 关闭重挂载时不会丢；手动切项或取消勾选时撤销
+  const pendingAdvanceRef = useRef<{
+    readonly submittedKey: string
+    readonly timer: number
+  } | null>(null)
+  const cancelPendingAdvance = useCallback((): boolean => {
+    const pending = pendingAdvanceRef.current
+    if (!pending) return false
+    window.clearTimeout(pending.timer)
+    pendingAdvanceRef.current = null
+    return true
   }, [])
+  useEffect(() => () => void cancelPendingAdvance(), [cancelPendingAdvance])
+
+  const handleSelectItem = useCallback(
+    (item: WorkItem) => {
+      cancelPendingAdvance()
+      setFocusRequest(null)
+      setSelectedRepo(item.repo)
+      setSelectedItemId(item.id)
+      setViewMode('workspace')
+    },
+    [cancelPendingAdvance],
+  )
 
   const handleJumpToTaskId = useCallback(
     (taskId: string) => {
@@ -1008,18 +1027,42 @@ function ConsoleWorkspace({
     })
   }, [items])
 
+  // 延迟跳转可能在队列更新后才执行，始终读取最新队列
+  const orderedWaitingItemsRef = useRef(orderedWaitingItems)
+  orderedWaitingItemsRef.current = orderedWaitingItems
   const handleJumpNextNeedsHuman = useCallback(
     (excludeId?: string | null) => {
-      const pool = excludeId
-        ? orderedWaitingItems.filter((item) => item.id !== excludeId)
-        : orderedWaitingItems
+      const latest = orderedWaitingItemsRef.current
+      const pool = excludeId ? latest.filter((item) => item.id !== excludeId) : latest
       if (pool.length === 0) return
       const currId = activeItemRef.current?.id
       const idx = currId ? pool.findIndex((item) => item.id === currId) : -1
       const next = pool[(idx + 1) % pool.length]
       if (next) handleSelectItem(next)
     },
-    [orderedWaitingItems, handleSelectItem],
+    [handleSelectItem],
+  )
+
+  // 先让「已拍板」打勾可见再跳；到点时当前项仍是提交的那一项才跳，并读最新队列
+  const scheduleAdvance = useCallback(
+    (submittedKey: string) => {
+      cancelPendingAdvance()
+      const reduceMotion =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      const timer = window.setTimeout(
+        () => {
+          pendingAdvanceRef.current = null
+          const current = activeItemRef.current
+          if (!current || workItemKey(current) !== submittedKey) return
+          if (remainingNeedsCountRef.current > 0) handleJumpNextNeedsHuman(current.id)
+          else void loadActiveDetail(current, false)
+        },
+        reduceMotion ? 300 : 600,
+      )
+      pendingAdvanceRef.current = { submittedKey, timer }
+    },
+    [cancelPendingAdvance, handleJumpNextNeedsHuman, loadActiveDetail],
   )
 
   // 全局快捷键：⌘K 搜索；非输入焦点下 N 跳下一待决，J / K 在当前项目工作项间切换
@@ -1235,6 +1278,8 @@ function ConsoleWorkspace({
     () => orderedWaitingItems.filter((it) => it.id !== activeItem?.id).length,
     [orderedWaitingItems, activeItem?.id],
   )
+  const remainingNeedsCountRef = useRef(remainingNeedsCount)
+  remainingNeedsCountRef.current = remainingNeedsCount
 
   return (
     <div className="keel-shell">
@@ -1441,20 +1486,29 @@ function ConsoleWorkspace({
               />
 
               <RightInspector
-                key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.kind ?? ''}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}`}
+                key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.kind ?? ''}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}:${detailModel.inspector.gate?.kind === 'managed_pr_decision' ? (detailModel.inspector.gate.headSha ?? '') : ''}`}
                 itemId={matchedLoadedDetail.targetId}
                 model={detailModel}
                 remainingNeedsCount={remainingNeedsCount}
                 onFocusTimelineEvent={handleFocusTimelineEvent}
                 onActionSuccess={(opts) => {
-                  const finishedId = activeItem?.id ?? null
+                  // 闭包里的 itemKey 是提交时的那一项；已切走则只刷新列表，不抢导航也不重拉旧项
+                  const submittedKey = matchedLoadedDetail.itemKey
                   watermarkRef.current = null
                   void loadRecords(false)
-                  if (opts?.advanceNext && remainingNeedsCount > 0) {
-                    handleJumpNextNeedsHuman(finishedId)
+                  const current = activeItemRef.current
+                  if (!current || workItemKey(current) !== submittedKey) return
+                  if (opts?.advanceNext && remainingNeedsCountRef.current > 0) {
+                    scheduleAdvance(submittedKey)
                   } else {
-                    void loadActiveDetail(activeItem, false)
+                    void loadActiveDetail(current, false)
                   }
+                }}
+                onCancelPendingAdvance={() => {
+                  // 撤销跳转后补拉当前项详情，本次提交的刷新不能丢
+                  if (!cancelPendingAdvance()) return
+                  const current = activeItemRef.current
+                  if (current) void loadActiveDetail(current, false)
                 }}
               />
             </>
