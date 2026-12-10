@@ -115,6 +115,8 @@ action intent，外部副作用仍由 action gateway 与 check gateway 承担；
 `branch_ready` 目标的 `land` 只写 branch/commit handoff，不创建 action intent
 或 outbox，ticket 直接进入 `DONE`。
 
+协调器持有父 workflow 行锁后，按当前图的节点状态汇总，在同一事务更新父状态并记录回写。CI 返工也在更新父状态前锁定同一行。升级前残留的 `PAUSED / CHECK_FAILED` 可在后续轮询恢复。协调器检查当前图存在 CI 返工或升级人工的事件，且已无失败节点。恢复后沿用现有归档证据检查。
+
 ## 5. 证据与复用
 
 每个成功阶段写一条 `managed_workflow_evidence`：

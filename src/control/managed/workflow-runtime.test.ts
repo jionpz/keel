@@ -33,7 +33,7 @@ import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './
 import { loadTicketPackage, workflowEvidenceTarget } from './ticket-gates.js'
 import { stageGateDigest } from './ticket-protocol.js'
 import { type ManagedTicketWorker, tickManagedTicket } from './ticket-runtime.js'
-import { claimManagedTicketTask, withManagedTicketClaim } from './ticket-store.js'
+import { claimManagedTicketTask, ticketEvent, withManagedTicketClaim } from './ticket-store.js'
 import { diffDigest } from './ticket-workspace.js'
 import { cancelManagedWorkflow, releaseDoneWorkflowIssueClaims } from './workflow-control.js'
 import {
@@ -2845,6 +2845,43 @@ describe('managed ingress remote mirror baseline', () => {
       reason: 'workflow_retry_reset',
     })
     expect(String(cleanedEvents.rows[0]?.payload.backupRef)).toMatch(/^refs\/keel\/backups\//)
+  })
+
+  it('恢复返工后残留的 CHECK_FAILED 父状态，保留人工暂停和仍失败的节点 (#457)', async () => {
+    const { workflowId } = await seedWorkflow(fixtureRoutePlan('M', 2), {
+      completionTarget: 'merged',
+    })
+    const worker = happyWorker()
+    const tick = () => tickManagedWorkflow(worker, undefined, { inlineTicket: false })
+    await tick()
+    const first = await nodeRow(workflowId, 'ticket-1')
+    const pause = (reason: string) =>
+      asRole('keel_control', (c) =>
+        c.query("UPDATE managed_workflow SET status='PAUSED',last_error=$2 WHERE id=$1", [
+          workflowId,
+          reason,
+        ]),
+      )
+    await pause('CHECK_FAILED: ci/test')
+    expect(await tick()).toEqual(ok(null))
+    await asRole('keel_control', (c) =>
+      ticketEvent(c, first.ticket_task_id, 'ManagedCiReworkRequested', {}),
+    )
+    await pause('PAUSED_BY_USER: review')
+    expect(await tick()).toEqual(ok(null))
+
+    await pause('CHECK_FAILED: ci/test')
+    expect(await tick()).toMatchObject({ ok: true, value: { workflowId, status: 'READY' } })
+    expect(await tick()).toEqual(ok(null))
+
+    await pause('CHECK_FAILED: ci/test')
+    await asRole('keel_control', (c) =>
+      c.query(
+        "UPDATE managed_workflow_node SET status='FAILED',last_error='WORKSPACE_ERROR' WHERE workflow_id=$1 AND node_key='ticket-2'",
+        [workflowId],
+      ),
+    )
+    expect(await tick()).toEqual(ok(null))
   })
 
   it('inlineTicket=false 时跳过已物化但仍在运行 ticket 的 workflow 并在完成后重新接管归档，withManagedMirrorLock 串行化同仓操作', async () => {
