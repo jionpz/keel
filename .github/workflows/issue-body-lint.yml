@@ -35,7 +35,7 @@ jobs:
 
       - name: 命中时回写提醒
         if: steps.lint.outputs.clean != '1'
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const marker = '<!-- issue-body-lint -->'
@@ -68,7 +68,7 @@ jobs:
 
       - name: 通过时清掉旧提醒
         if: steps.lint.outputs.clean == '1'
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const marker = '<!-- issue-body-lint -->'
