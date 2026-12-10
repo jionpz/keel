@@ -98,6 +98,21 @@ describe('submitDecisionGateOnce 共享提交登记', () => {
     expect(decisionSubmissionCount()).toBe(before)
   })
 
+  it('在途期间 gate 变走又恢复时，成功登记仍阻止重复提交', async () => {
+    let release: () => void = () => {}
+    postAction.mockReturnValueOnce(new Promise<void>((r) => (release = r)))
+    const g = gate()
+    const key = decisionSubmissionKey('t-back', g)
+    const inflight = submitDecisionGateOnce('t-back', g, 'a', '')
+    reconcileDecisionSubmissions('t-back', null)
+    reconcileDecisionSubmissions('t-back', key)
+    release()
+    await inflight
+    await expect(submitDecisionGateOnce('t-back', g, 'a', '')).rejects.toBeInstanceOf(
+      DuplicateDecisionSubmissionError,
+    )
+  })
+
   it('PR 决策 head_sha 变化视为新决定', () => {
     const base = { kind: 'managed_pr_decision', requestId: 'r', revision: 1 }
     expect(decisionSubmissionKey('t1', gate({ ...base, headSha: 'aaa' }))).not.toBe(

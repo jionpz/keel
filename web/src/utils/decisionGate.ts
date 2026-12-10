@@ -33,6 +33,8 @@ export function useDecisionSubmission(key: string): DecisionSubmissionState | un
 export function reconcileDecisionSubmissions(itemId: string, currentKey: string | null): void {
   const prefix = `${itemId}:`
   let changed = false
+  // 当前 gate 重新生效（如 head 变走又变回）：撤销过期标记，成功登记须继续阻止重复提交
+  if (currentKey) staleSubmissions.delete(currentKey)
   for (const [key, state] of submissions) {
     if (!key.startsWith(prefix) || key === currentKey) continue
     if (state === 'done') {

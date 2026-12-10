@@ -34,7 +34,7 @@ import type {
   WorkflowRecord,
   WorkItem,
 } from './types.js'
-import { resetDecisionSubmissions } from './utils/decisionGate.js'
+import { decisionSubmissionCount, resetDecisionSubmissions } from './utils/decisionGate.js'
 import { groupTimelineByDay, type WorkspaceDetailModel } from './utils/detailViewModel.js'
 import { persistLastViewedMs } from './utils/lastViewed.js'
 import { overviewPeriodLabel, sliceStatsForPeriod } from './utils/overviewStats.js'
@@ -887,7 +887,12 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(fetchSpy).toHaveBeenCalled()
   })
 
-  function setupTwoWaitingItems(onPost: (url: string) => Promise<Response> | Response) {
+  function setupTwoWaitingItems(
+    onPost: (url: string) => Promise<Response> | Response,
+    revisionOf: (id: string) => number = () => 1,
+    // 传入时列表改由 workflows 客户端投影，用例可原地修改 wf 模拟服务端状态变化
+    onWorkflow?: (wf: WorkflowRecord) => void,
+  ) {
     setTokenMeta('tok-p2')
     const ids = ['t-a', 't-b'] as const
     const titleOf = (id: string): string =>
@@ -923,8 +928,10 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       ],
     })
     const detailCalls: Record<string, number> = { 't-a': 0, 't-b': 0, 't-c': 0 }
+    onWorkflow?.(wf)
     mockConsoleApi({
       workflows: [wf],
+      ...(onWorkflow ? { includeWorkItems: false } : {}),
       onPost: (url) => onPost(url),
       ticketDetail: (id) => {
         detailCalls[id] = (detailCalls[id] ?? 0) + 1
@@ -939,12 +946,12 @@ describe('三栏工作台、父子树与关键用户交互', () => {
             ticket_title: titleOf(id),
             status: 'WAITING_HUMAN',
             pending_decision_id: reqId(id),
-            pending_decision_revision: 1,
+            pending_decision_revision: revisionOf(id),
           },
           decisions: [
             {
               id: reqId(id),
-              revision: 1,
+              revision: revisionOf(id),
               decision_key: `dk-${id}`,
               kind: 'choice',
               status: 'WAITING_HUMAN',
@@ -974,9 +981,10 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
     await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
 
+    // 基线必须在切到 C 之前记录，才能发现切项过程中多余的 A 详情重拉
+    const aCallsBefore = detailCalls['t-a']
     fireEvent.click(must(screen.getAllByText('任务 Gamma')[0]))
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Gamma/ })).toBeTruthy())
-    const aCallsBefore = detailCalls['t-a']
 
     resolvePost(new Response('{"ok":true}', { status: 200 }))
     await new Promise((r) => setTimeout(r, 800))
@@ -1006,9 +1014,10 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
     await waitFor(() => expect(document.querySelector('[data-decided="true"]')).not.toBeNull())
 
+    // 基线必须在切到 C 之前记录，才能发现切项过程中多余的 A 详情重拉
+    const aCallsBefore = detailCalls['t-a']
     fireEvent.click(must(screen.getAllByText('任务 Gamma')[0]))
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Gamma/ })).toBeTruthy())
-    const aCallsBefore = detailCalls['t-a']
 
     await new Promise((r) => setTimeout(r, 800))
 
@@ -1017,6 +1026,140 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(screen.getByRole('heading', { name: /任务 Gamma/ })).toBeTruthy()
     expect(document.querySelector('.keel-top-progress')).toBeNull()
   })
+
+  it('第 7 条：A 的 POST 在途时轮询发现 gate 变成 revision 2、右栏重挂，POST 返回后仍自动跳到 B', async () => {
+    let resolvePost!: (res: Response) => void
+    let aRevision = 1
+    setupTwoWaitingItems(
+      () =>
+        new Promise<Response>((r) => {
+          resolvePost = r
+        }),
+      (id) => (id === 't-a' ? aRevision : 1),
+    )
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
+
+    // 在途期间服务端把 A 的 gate 升到 revision 2，等一个 5 秒轮询周期让右栏重挂
+    aRevision = 2
+    await new Promise((r) => setTimeout(r, 5600))
+    expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy()
+
+    resolvePost(new Response('{"ok":true}', { status: 200 }))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy(), {
+      timeout: 2000,
+    })
+  }, 12000)
+
+  it('第 5 条：A 拍板后列表确认 A 已处理并自动跳到 B，A 的提交登记随即回收', async () => {
+    let wfRef!: WorkflowRecord
+    setupTwoWaitingItems(
+      () => {
+        // 服务端在 POST 成功时关闭 A 的 gate，随后的列表刷新会投影出 A 已处理
+        const t = (wfRef.tickets as unknown as Record<string, unknown>[])[0]!
+        t.ticket_status = 'DONE'
+        t.decision_status = undefined
+        t.decision_question = undefined
+        t.pending_decision_id = undefined
+        t.pending_decision_revision = undefined
+        return new Response('{"ok":true}', { status: 200 })
+      },
+      () => 1,
+      (wf) => {
+        wfRef = wf
+      },
+    )
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy(), {
+      timeout: 2000,
+    })
+    // 不等 5 秒轮询：跳转本身就应触发回收
+    await waitFor(() => expect(decisionSubmissionCount()).toBe(0), { timeout: 1000 })
+  })
+
+  it('第 3 条：A 的 POST 在途时右栏因 revision 2 重挂，在新右栏取消自动跳转，POST 返回后停在 A', async () => {
+    let resolvePost!: (res: Response) => void
+    let aRevision = 1
+    const detailCalls = setupTwoWaitingItems(
+      () =>
+        new Promise<Response>((r) => {
+          resolvePost = r
+        }),
+      (id) => (id === 't-a' ? aRevision : 1),
+    )
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
+
+    // 在途期间 gate 升到 revision 2，等一个 5 秒轮询让右栏重挂
+    aRevision = 2
+    await new Promise((r) => setTimeout(r, 5600))
+    // 在新右栏上取消勾选：定时器尚未排定，跳转意图也必须失效
+    const box = screen.getByRole('checkbox', {
+      name: /拍板后自动跳至下一待处理项/,
+    }) as HTMLInputElement
+    expect(box.checked).toBe(true)
+    fireEvent.click(box)
+    expect(box.checked).toBe(false)
+
+    resolvePost(new Response('{"ok":true}', { status: 200 }))
+    await new Promise((r) => setTimeout(r, 900))
+    expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy()
+    expect(detailCalls['t-b']).toBe(0)
+  }, 12000)
+
+  it('第 6 条：A 的 POST 在途时轮询发现 B 已处理，提交后的列表刷新返回新待办 C，页面跳到 C', async () => {
+    let resolvePost!: (res: Response) => void
+    let wfRef!: WorkflowRecord
+    setupTwoWaitingItems(
+      () =>
+        new Promise<Response>((r) => {
+          resolvePost = r
+        }),
+      () => 1,
+      (wf) => {
+        wfRef = wf
+      },
+    )
+    const tickets = () => wfRef.tickets as unknown as Record<string, unknown>[]
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
+
+    // 在途期间 B 被处理：轮询后剩余待办降为 0
+    const b = tickets()[1]!
+    b.ticket_status = 'DONE'
+    b.decision_status = undefined
+    b.decision_question = undefined
+    b.pending_decision_id = undefined
+    b.pending_decision_revision = undefined
+    await new Promise((r) => setTimeout(r, 5600))
+    // 剩余数为 0 时右栏不渲染勾选行：以该行消失作为「B 已不在待办」的信号
+    await waitFor(() => expect(screen.queryByText(/拍板后自动跳至下一待处理项/)).toBeNull())
+
+    // 返回前出现新待办 C，只能由提交触发的那次列表刷新带回
+    const c = tickets()[2]!
+    c.ticket_status = 'WAITING_HUMAN'
+    c.decision_status = 'WAITING_HUMAN'
+    c.decision_question = '任务 Gamma 选哪个方案？'
+    c.pending_decision_id = '99999999-9999-4999-8999-999999999999'
+    c.pending_decision_revision = 1
+
+    resolvePost(new Response('{"ok":true}', { status: 200 }))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Gamma/ })).toBeTruthy(), {
+      timeout: 2000,
+    })
+  }, 12000)
 
   it('CenterTimeline 5 步步进条手动收起不被轮询打断，目标 3 行折叠与 Markdown 安全渲染', () => {
     const longGoal = '第1行目标描述\n第2行目标描述\n第3行目标描述\n第4行补充细节\n第5行验收条件'
