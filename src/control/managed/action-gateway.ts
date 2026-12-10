@@ -1107,6 +1107,7 @@ async function executeClaim(
     remoteUrl: claim.intent.remote_url,
     baseBranch: claim.intent.base_branch,
     headBranch: claim.intent.head_branch,
+    expectedHeadSha: claim.intent.head_sha,
     title: claim.intent.pr_title,
     body: claim.intent.pr_body,
   })
@@ -1331,6 +1332,7 @@ async function reconcileClaim(
     remoteUrl: claim.intent.remote_url,
     baseBranch: claim.intent.base_branch,
     headBranch: claim.intent.head_branch,
+    expectedHeadSha: claim.intent.head_sha,
     title: claim.intent.pr_title,
     body: claim.intent.pr_body,
   })

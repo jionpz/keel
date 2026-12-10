@@ -87,7 +87,16 @@ async function githubFixture(headSha: string, branch: string) {
       path === `${apiRepo}/pulls` &&
       url.searchParams.get('head') === `acme:${branch}`
     ) {
-      return reply([{ number: prNumber, html_url: prUrl }])
+      return reply([
+        {
+          number: prNumber,
+          html_url: prUrl,
+          state: pr.mergeSha === null ? 'open' : 'closed',
+          merged_at: pr.mergeSha === null ? null : now,
+          head: { ref: branch, sha: pr.headSha, repo: { full_name: 'acme/replay' } },
+          base: { ref: 'main' },
+        },
+      ])
     }
     if (req.method === 'GET' && path === `${apiRepo}/pulls/${prNumber}`) {
       return reply({

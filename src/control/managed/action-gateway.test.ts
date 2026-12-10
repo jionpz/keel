@@ -4,7 +4,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { afterAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { PullRequestGateway, PullRequestInfo } from '../../contracts/git-provider.js'
 import type {
@@ -309,6 +309,7 @@ describe('managed action gateway', () => {
   it('重验 SHA/diff/授权后推送并幂等创建 PR', async () => {
     const seeded = await seedAction()
     const pullRequests = new FakePullRequests()
+    const create = vi.spyOn(pullRequests, 'createPullRequest')
     const push = new GitCliPushGateway(null)
     const first = requireResult(await runActionGatewayOnce(deps(push, pullRequests)))
     expect(first.status).toBe('SUCCEEDED')
@@ -351,7 +352,8 @@ describe('managed action gateway', () => {
     const second = await runActionGatewayOnce(deps(push, pullRequests, LATER))
     expect(second.ok).toBe(true)
     if (second.ok) expect(second.value).toBeNull()
-    expect(pullRequests.calls).toBe(1)
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ expectedHeadSha: seeded.head }))
+    expect(create).toHaveBeenCalledOnce()
   })
 
   it('授权撤销后阻止动作，不推送', async () => {
@@ -527,6 +529,7 @@ describe('managed action gateway', () => {
     const real = new GitCliPushGateway(null)
     const flaky = new FlakyPush(real)
     const pullRequests = new FakePullRequests()
+    const create = vi.spyOn(pullRequests, 'createPullRequest')
     const first = requireResult(await runActionGatewayOnce(deps(flaky, pullRequests)))
     expect(first.status).toBe('UNCERTAIN')
     const uncertain = await getActionOutbox(seeded.outboxId)
@@ -536,7 +539,8 @@ describe('managed action gateway', () => {
     if (!reconciled.ok) throw new Error(reconciled.error.detail)
     expect(reconciled.value.status).toBe('SUCCEEDED')
     expect(reconciled.value.prNumber).toBe(1)
-    expect(pullRequests.calls).toBe(1)
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ expectedHeadSha: seeded.head }))
+    expect(create).toHaveBeenCalledOnce()
     const task = await getManagedTicket(seeded.taskId)
     expect(task.ok).toBe(true)
     if (task.ok) expect(task.value.status).toBe('PR_OPENED')
