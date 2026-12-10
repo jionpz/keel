@@ -83,6 +83,8 @@ return latest
 
 Claude Code 每次启动都将 `RunSpec.limits.max_turns` 作为正整数传给原生 `--max-turns`。CLI 返回 `result.subtype=error_max_turns` 时，适配器回执保留本次会话标识和已报告的用量，managed 阶段记为 `RUN_TURN_LIMIT`。execute 的后续尝试沿用现有重试次数和工作区恢复检查。
 
+Claude Code 使用 `--include-partial-messages` 输出消息用量。适配器按会话和父工具调用关联 `message_start`、`message_delta` 与 `message_stop`，按原生消息 ID 汇总累计快照。阶段结算对每个维度优先使用终态聚合值，其次使用能归属到具体消息的计数。未报告的费用保持未知。原生费用限额以 `BUDGET_EXCEEDED` 入账。
+
 claude 2.1.300 → 2.1.314 的实测漂移：
 
 | 事实 | 记法 |
