@@ -289,6 +289,43 @@ function sanitizeSingleLineText(raw: string, maxChars: number): string {
   return chars.length <= maxChars ? single : chars.slice(0, maxChars).join('').trim()
 }
 
+/** 返回仓库的标题检查器；未注册可在 header 上执行的规则时返回 undefined。 */
+export function commitSubjectValidator(
+  policy: RepoCommitPolicy,
+): ((subject: string) => string | null) | undefined {
+  const pattern = policy.commit_message_check
+  let regex: RegExp | undefined
+  if (pattern !== undefined && pattern !== 'hook') {
+    try {
+      regex = new RegExp(pattern, 'u')
+    } catch {
+      return () => '的 commit_message_check 正则无效'
+    }
+  }
+  const template = policy.commit_message_template
+  const types = policy.commit_types
+  const scopes = policy.commit_scopes
+  if (template === undefined && types === undefined && scopes === undefined && regex === undefined)
+    return undefined
+
+  return (subject) => {
+    if (template !== undefined) {
+      if (parseCommitHeader(policy, subject) === null)
+        return `标题 "${subject}" 不符合模板 "${template}" 或 type/scope 闭合枚举`
+    } else if (types !== undefined || scopes !== undefined) {
+      const groups = CONVENTIONAL_HEADER_RE.exec(subject)?.groups
+      if (groups?.type === undefined) return `标题 "${subject}" 未采用 type(scope): summary 格式`
+      if (types !== undefined && !types.includes(groups.type))
+        return `的 type "${groups.type}" 不在允许列表 [${types.join(', ')}] 中`
+      if (scopes !== undefined && (groups.scope === undefined || !scopes.includes(groups.scope)))
+        return `的 scope "${groups.scope ?? '(none)'}" 不在允许列表 [${scopes.join(', ')}] 中`
+    }
+    return regex !== undefined && !regex.test(subject)
+      ? `标题 "${subject}" 未通过 commit_message_check 正则 (${pattern})`
+      : null
+  }
+}
+
 /**
  * 校验 managed execute 阶段新增提交是否符合仓库配置的 commit_author 与提交消息约束。
  */
@@ -299,10 +336,7 @@ export function validateManagedCommitList(
   if (commits.length === 0) return ok(null)
   const expectedAuthor =
     policy.commit_author === undefined ? null : parseAuthorIdentity(policy.commit_author)
-  const checkRegex =
-    policy.commit_message_check !== undefined && policy.commit_message_check !== 'hook'
-      ? new RegExp(policy.commit_message_check, 'u')
-      : null
+  const validateSubject = commitSubjectValidator(policy)
 
   for (const commit of commits) {
     const shortSha = commit.sha.slice(0, 8)
@@ -318,50 +352,8 @@ export function validateManagedCommitList(
         )
       }
     }
-    if (policy.commit_message_template !== undefined) {
-      if (parseCommitHeader(policy, commit.subject) === null) {
-        return err(
-          commitMessageRejection(
-            `提交 ${shortSha} 标题 "${commit.subject}" 不符合模板 "${policy.commit_message_template}" 或 type/scope 闭合枚举`,
-          ),
-        )
-      }
-    } else if (policy.commit_types !== undefined || policy.commit_scopes !== undefined) {
-      const matched = CONVENTIONAL_HEADER_RE.exec(commit.subject)?.groups
-      const type = matched?.type
-      const scope = matched?.scope
-      if (type === undefined) {
-        return err(
-          commitMessageRejection(
-            `提交 ${shortSha} 标题 "${commit.subject}" 未采用 type(scope): summary 格式`,
-          ),
-        )
-      }
-      if (policy.commit_types !== undefined && !policy.commit_types.includes(type)) {
-        return err(
-          commitMessageRejection(
-            `提交 ${shortSha} 的 type "${type}" 不在允许列表 [${policy.commit_types.join(', ')}] 中`,
-          ),
-        )
-      }
-      if (
-        policy.commit_scopes !== undefined &&
-        (scope === undefined || !policy.commit_scopes.includes(scope))
-      ) {
-        return err(
-          commitMessageRejection(
-            `提交 ${shortSha} 的 scope "${scope ?? '(none)'}" 不在允许列表 [${policy.commit_scopes.join(', ')}] 中`,
-          ),
-        )
-      }
-    }
-    if (checkRegex !== null && !checkRegex.test(commit.subject)) {
-      return err(
-        commitMessageRejection(
-          `提交 ${shortSha} 标题 "${commit.subject}" 未通过 commit_message_check 正则 (${policy.commit_message_check})`,
-        ),
-      )
-    }
+    const violation = validateSubject?.(commit.subject)
+    if (violation != null) return err(commitMessageRejection(`提交 ${shortSha} ${violation}`))
   }
   return ok(null)
 }

@@ -2,7 +2,7 @@
  * PR 标题与正文的共享生成逻辑。
  *
  * 只消费已经落库的 managed ticket 阶段事实，不在开 PR 时重新向模型要事实：
- * - 没有仓库提交模板时，标题沿用来源 issue / ticket 标题；
+ * - 没有仓库提交模板时，优先沿用来源标题，按仓库约束检查实际提交首行；
  * - 有模板时按同一模板渲染 header，并做 header 正则校验；
  * - 正文按章节呈现问题、改动、验证和交付证据，缺哪类事实就整节省略；
  * - `Keel Task`、`Closes`、`keel:v1` 等兼容标记一并由本模块收口。
@@ -13,6 +13,7 @@ import { parseIssueUrl } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import {
   type CommitMessageFields,
+  commitSubjectValidator,
   parseCommitHeader,
   type RepoCommitPolicy,
 } from '../shared/commit-policy.js'
@@ -146,13 +147,13 @@ function truncate(value: string, max: number): string {
   return chars.length <= max ? value : chars.slice(0, max).join('')
 }
 
-function singleLineTitle(value: string): string {
+function singleLineTitle(value: string, maxLength = 1000): string {
   return truncate(
     value
       .replace(/[\r\n\0]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim(),
-    1000,
+    maxLength,
   )
 }
 
@@ -177,22 +178,28 @@ function truncatedTemplateHeader(
   return `${prefix}${truncate(fields.summary, Math.min(available, 72))}${suffix}`
 }
 
-/**
- * 生成 PR 标题。
- *
- * 未配置提交模板、或提交字段缺失/不合法时沿用来源标题。配置模板后按同一模板
- * 渲染 header：先压缩空白，再截断到 100 个 Unicode 字符，最后仍要过仓库的
- * header 正则；任何一步不满足都退回来源标题，不把不合规的标题送到 GitHub。
- */
+/** 由工单和实际提交生成标题，按目标仓库注册的规则选择来源。 */
 export function pullRequestTitle(input: {
   readonly issueTitle: string
   readonly policy?: RepoCommitPolicy
-  readonly commitMessage?: CommitMessageFields
+  readonly commitMessage?: CommitMessageFields | string | null
 }): string {
   const fallback = singleLineTitle(input.issueTitle)
   const policy = input.policy
-  const fields = input.commitMessage
-  if (policy?.commit_message_template === undefined || fields === undefined) return fallback
+  if (policy === undefined) return fallback
+  const message = input.commitMessage
+  const header = typeof message === 'string' ? (message.split('\n', 1)[0] ?? '').trimEnd() : ''
+  if (policy.commit_message_template === undefined) {
+    const validateSubject = commitSubjectValidator(policy)
+    if (validateSubject === undefined) return fallback
+    for (const candidate of [fallback, header]) {
+      const title = singleLineTitle(candidate, 100).trimEnd()
+      if (title !== '' && validateSubject(title) === null) return title
+    }
+    return fallback
+  }
+  const fields = typeof message === 'string' ? parseCommitHeader(policy, header) : message
+  if (fields == null) return fallback
   const type = collapse(fields.type)
   const scope = collapse(fields.scope)
   const summary = collapse(fields.summary)
@@ -216,16 +223,6 @@ export function pullRequestTitle(input: {
     }
   }
   return title
-}
-
-/** 从已落盘的 commit header 取 PR 标题字段；不符合模板时返回 undefined。 */
-export function commitFieldsFromHeader(
-  policy: RepoCommitPolicy | undefined,
-  message: string | null,
-): CommitMessageFields | undefined {
-  if (policy === undefined || message === null) return undefined
-  const header = message.split('\n')[0] ?? ''
-  return parseCommitHeader(policy, header) ?? undefined
 }
 
 /** 一次完成正文渲染与兼容引用追加。 */
