@@ -995,16 +995,23 @@ function ConsoleWorkspace({
     return true
   }, [])
   useEffect(() => () => void cancelPendingAdvance(), [cancelPendingAdvance])
+  // 离开工作台（总览、流程视图等）时撤销已排定的跳转，避免到点后把用户拉回工作台
+  useEffect(() => {
+    if (viewMode !== 'workspace') cancelPendingAdvance()
+  }, [viewMode, cancelPendingAdvance])
 
   const handleSelectItem = useCallback(
     (item: WorkItem) => {
-      cancelPendingAdvance()
+      // 撤销了跳转且仍点当前项：工作项不变不会触发详情加载，这里补拉一次，本次提交的刷新不能丢
+      if (cancelPendingAdvance() && activeItemRef.current?.id === item.id) {
+        void loadActiveDetail(item, false)
+      }
       setFocusRequest(null)
       setSelectedRepo(item.repo)
       setSelectedItemId(item.id)
       setViewMode('workspace')
     },
-    [cancelPendingAdvance],
+    [cancelPendingAdvance, loadActiveDetail],
   )
 
   const handleJumpToTaskId = useCallback(
@@ -1460,9 +1467,13 @@ function ConsoleWorkspace({
                 onFocusConsumed={handleFocusConsumed}
                 onJumpToTaskId={handleJumpToTaskId}
                 onActionSuccess={() => {
+                  // 与右栏一致：已切走则只刷新列表，不重拉已离开的工作项
+                  const submittedKey = matchedLoadedDetail.itemKey
                   watermarkRef.current = null
                   void loadRecords(false)
-                  void loadActiveDetail(activeItem, false)
+                  const current = activeItemRef.current
+                  if (!current || workItemKey(current) !== submittedKey) return
+                  void loadActiveDetail(current, false)
                 }}
               />
 

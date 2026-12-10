@@ -555,15 +555,16 @@ export function RightInspector({
     setGateJustDecided(false)
     try {
       await submitDecisionGateOnce(itemId, activeGate, selectedOption, note)
-      // 已卸载（用户已切走）：只刷新数据，不再抢占导航
+      // 已卸载（gate 关闭重挂载或用户切走）：仍上报勾选状态，由 App 核对当前项后决定刷新或跳转
       if (!mountedRef.current) {
-        onActionSuccess()
+        onActionSuccess(autoAdvanceRef.current ? { advanceNext: true } : undefined)
         return
       }
       setNote('')
       setGateJustDecided(true)
       setActionMsg({ kind: 'success', text: '已提交，正在同步最新状态…', area: 'gate' })
-      const advanceNext = autoAdvanceRef.current && remainingNeedsCount > 0
+      // 只上报最新勾选状态；目的地由 App 按回调时的最新队列决定，避免 POST 在途期间新增的待处理项被忽略
+      const advanceNext = autoAdvanceRef.current
       if (!advanceNext) {
         onActionSuccess()
         return

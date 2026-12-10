@@ -85,6 +85,19 @@ describe('submitDecisionGateOnce 共享提交登记', () => {
     expect(decisionSubmissionCount()).toBe(before)
   })
 
+  it('gate 关闭时仍在途的登记在 POST 成功后直接回收，不残留 done', async () => {
+    const before = decisionSubmissionCount()
+    let release: () => void = () => {}
+    postAction.mockReturnValueOnce(new Promise<void>((r) => (release = r)))
+    const g = gate()
+    const inflight = submitDecisionGateOnce('t-stale', g, 'a', '')
+    reconcileDecisionSubmissions('t-stale', null)
+    expect(decisionSubmissionCount()).toBe(before + 1)
+    release()
+    await inflight
+    expect(decisionSubmissionCount()).toBe(before)
+  })
+
   it('PR 决策 head_sha 变化视为新决定', () => {
     const base = { kind: 'managed_pr_decision', requestId: 'r', revision: 1 }
     expect(decisionSubmissionKey('t1', gate({ ...base, headSha: 'aaa' }))).not.toBe(
