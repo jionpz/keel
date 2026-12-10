@@ -42,9 +42,11 @@ import type { TextAreaRef } from 'antd/es/input/TextArea'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { postAction } from '../api.js'
 import {
+  decisionSubmissionKey,
   getGateReasonError,
   resolveDefaultGateOption,
-  submitDecisionGate,
+  submitDecisionGateOnce,
+  useDecisionSubmission,
 } from '../utils/decisionGate.js'
 import type {
   NextStepInlineAction,
@@ -401,7 +403,7 @@ export function RightInspector({
     [redlineEvidence],
   )
 
-  const gateKey = `${gate?.requestId ?? ''}:${gate?.revision ?? ''}`
+  const gateKey = `${itemId}:${gate?.kind ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}`
   useEffect(() => {
     void gateKey
     setShowTianwenDetail(false)
@@ -508,17 +510,36 @@ export function RightInspector({
   }
 
   const [gateJustDecided, setGateJustDecided] = useState(false)
-  // 按 gate（requestId:revision）记录已成功提交，防止按钮/快捷键/确认框重复提交
-  const [submittedGateKey, setSubmittedGateKey] = useState<string | null>(null)
-  const gateAlreadySubmitted = submittedGateKey !== null && submittedGateKey === gateKey
+  // 与群聊共用提交登记：任一入口在途或已成功即禁止重复提交，重挂载后仍保留「已提交」
+  const sharedSubmission = useDecisionSubmission(decisionSubmissionKey(itemId, gate))
+  const gateAlreadySubmitted = sharedSubmission !== undefined
   // 自动跳下一项前先让「已拍板」打勾可见；卸载（含手动切项）时取消待执行的跳转
   const advanceTimerRef = useRef<number | null>(null)
-  useEffect(
-    () => () => {
-      if (advanceTimerRef.current !== null) window.clearTimeout(advanceTimerRef.current)
-    },
-    [],
-  )
+  const mountedRef = useRef(true)
+  const autoAdvanceRef = useRef(autoAdvance)
+  autoAdvanceRef.current = autoAdvance
+  const onActionSuccessRef = useRef(onActionSuccess)
+  onActionSuccessRef.current = onActionSuccess
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (advanceTimerRef.current !== null) {
+        window.clearTimeout(advanceTimerRef.current)
+        advanceTimerRef.current = null
+        // 跳转被取消，但本次提交的刷新不能丢
+        onActionSuccessRef.current()
+      }
+    }
+  }, [])
+  useEffect(() => {
+    // 成功后取消勾选「自动跳转」时撤销已排定的跳转，只保留刷新
+    if (!autoAdvance && advanceTimerRef.current !== null) {
+      window.clearTimeout(advanceTimerRef.current)
+      advanceTimerRef.current = null
+      onActionSuccessRef.current()
+    }
+  }, [autoAdvance])
   useEffect(() => {
     if (!gateJustDecided) return undefined
     // 打勾反馈结束后再收起人工覆盖区，避免「已拍板」随覆盖区一起消失
@@ -532,28 +553,36 @@ export function RightInspector({
   const handleSubmitGate = async () => {
     const activeGate = inspector.gate
     if (!activeGate || gateAlreadySubmitted || pendingAction === 'submit') return
-    const submittingKey = gateKey
     setPendingAction('submit')
     setActionMsg(null)
     setGateJustDecided(false)
     try {
-      await submitDecisionGate(itemId, activeGate, selectedOption, note)
+      await submitDecisionGateOnce(itemId, activeGate, selectedOption, note)
+      // 已卸载（用户已切走）：只刷新数据，不再抢占导航
+      if (!mountedRef.current) {
+        onActionSuccess()
+        return
+      }
       setNote('')
-      setSubmittedGateKey(submittingKey)
       setGateJustDecided(true)
       setActionMsg({ kind: 'success', text: '已提交，正在同步最新状态…', area: 'gate' })
-      const advanceNext = autoAdvance && remainingNeedsCount > 0
+      const advanceNext = autoAdvanceRef.current && remainingNeedsCount > 0
+      if (!advanceNext) {
+        onActionSuccess()
+        return
+      }
       const reduceMotion =
         typeof window.matchMedia === 'function' &&
         window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      if (advanceNext && !reduceMotion) {
-        advanceTimerRef.current = window.setTimeout(() => {
+      // 跳转本身会刷新列表；延迟期间被取消时由卸载/开关路径补一次刷新
+      advanceTimerRef.current = window.setTimeout(
+        () => {
           advanceTimerRef.current = null
+          if (!mountedRef.current || !autoAdvanceRef.current) return
           onActionSuccess({ advanceNext: true })
-        }, 600)
-      } else {
-        onActionSuccess({ advanceNext })
-      }
+        },
+        reduceMotion ? 300 : 600,
+      )
     } catch (err) {
       setActionMsg({
         kind: 'error',

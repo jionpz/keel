@@ -1,5 +1,59 @@
+import { useSyncExternalStore } from 'react'
 import { postAction } from '../api.js'
 import type { ActiveDecisionGate } from './detailViewModel.js'
+
+// 右栏与群聊共用的提交登记：同一决定（工作项+类型+请求号+修订号）只允许一次在途/成功提交
+export type DecisionSubmissionState = 'pending' | 'done'
+const submissions = new Map<string, DecisionSubmissionState>()
+const listeners = new Set<() => void>()
+const notify = () => {
+  for (const l of listeners) l()
+}
+
+export function decisionSubmissionKey(itemId: string, gate: ActiveDecisionGate | null): string {
+  return `${itemId}:${gate?.kind ?? ''}:${gate?.requestId ?? ''}:${gate?.revision ?? ''}:${
+    gate?.kind === 'managed_pr_decision' ? (gate.headSha ?? '') : ''
+  }`
+}
+
+export function useDecisionSubmission(key: string): DecisionSubmissionState | undefined {
+  return useSyncExternalStore(
+    (cb) => {
+      listeners.add(cb)
+      return () => listeners.delete(cb)
+    },
+    () => submissions.get(key),
+    () => undefined,
+  )
+}
+
+export class DuplicateDecisionSubmissionError extends Error {
+  constructor() {
+    super('该决定已提交，正在同步最新状态')
+    this.name = 'DuplicateDecisionSubmissionError'
+  }
+}
+
+export async function submitDecisionGateOnce(
+  itemId: string,
+  gate: ActiveDecisionGate,
+  selectedOption: string,
+  note: string,
+): Promise<void> {
+  const key = decisionSubmissionKey(itemId, gate)
+  if (submissions.has(key)) throw new DuplicateDecisionSubmissionError()
+  submissions.set(key, 'pending')
+  notify()
+  try {
+    await submitDecisionGate(itemId, gate, selectedOption, note)
+    submissions.set(key, 'done')
+  } catch (err) {
+    submissions.delete(key)
+    throw err
+  } finally {
+    notify()
+  }
+}
 
 export function getGateReasonError(
   gate: ActiveDecisionGate | null,

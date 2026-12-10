@@ -293,8 +293,18 @@ export function App() {
             // 主按钮文字需 ≥4.5:1：亮色用深陶土底配白字，暗色保留陶土底改深色字
             colorPrimary: isDark ? '#d97757' : '#a44f31',
             colorPrimaryHover: isDark ? '#e58c6e' : '#8f4329',
-            colorPrimaryActive: isDark ? '#c96442' : '#7d3a23',
+            // 暗色按下态改为更亮而非更暗，保持深色字 ≥4.5:1（亦覆盖 primary ghost 前景）
+            colorPrimaryActive: isDark ? '#e08566' : '#7d3a23',
             primaryColor: isDark ? '#1e1c18' : '#ffffff',
+            // 暗色实心危险按钮：白字在可辨识红底上无法达标，改深色字配浅红底
+            ...(isDark
+              ? {
+                  dangerColor: '#1e1c18',
+                  colorError: '#e07a6a',
+                  colorErrorHover: '#ea8d7e',
+                  colorErrorActive: '#f09d8f',
+                }
+              : {}),
             fontWeight: 500,
             borderRadius: 16,
             borderRadiusSM: 13,
@@ -1431,7 +1441,7 @@ function ConsoleWorkspace({
               />
 
               <RightInspector
-                key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}`}
+                key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.kind ?? ''}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}`}
                 itemId={matchedLoadedDetail.targetId}
                 model={detailModel}
                 remainingNeedsCount={remainingNeedsCount}
