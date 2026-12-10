@@ -165,10 +165,16 @@ async function runStructured<T>(
     if (result.value.status !== 'SUCCEEDED') {
       return {
         ok: false,
-        error: makeError(
-          result.value.status === 'TIMEOUT' ? 'RUN_TIMEOUT' : 'PROTOCOL_ERROR',
-          `${label} harness ${result.value.status}`,
-        ),
+        error:
+          result.value.status === 'FAILED' && result.value.exhausted_limit === 'max_turns'
+            ? makeError(
+                'RUN_TURN_LIMIT',
+                `${label} 达到单次执行的 max_turns=${spec.limits.max_turns}`,
+              )
+            : makeError(
+                result.value.status === 'TIMEOUT' ? 'RUN_TIMEOUT' : 'PROTOCOL_ERROR',
+                `${label} harness ${result.value.status}`,
+              ),
         usage: result.value.usage,
         provenance,
       }

@@ -98,9 +98,12 @@ opts.apiRoot               （测试/显式注入，最高）
 | `opts.apiRoot` 空白或非 http(s) | 每次请求 `WORKSPACE_ERROR` |
 | `KEEL_GITHUB_API_ROOT` 空白或非 http(s) | 每次请求 `WORKSPACE_ERROR` |
 | 缺少 token | `AUTH_FAILED` |
-| HTTP 401 / 403 | `AUTH_FAILED` |
+| HTTP 401 / 未带限流标记的 403 | `AUTH_FAILED` |
+| 配额耗尽或带 Retry-After 的 403 | `HARNESS_UNAVAILABLE` |
 | HTTP 404 | `NOT_FOUND` |
 | HTTP 429 / 5xx / 网络失败 | `HARNESS_UNAVAILABLE` |
+
+同一 GitHubProvider 的 Issue GET 遇到明确限流时，列表、单条 Issue 和评论读取共用等待窗口。窗口按主机（含端口）和凭据区分。恢复时间取有效 `Retry-After` 和已耗尽配额的 `X-RateLimit-Reset` 中较晚的时间。两者都缺失或无效时等待一分钟。在等待期内，读取直接返回可重试的 `HARNESS_UNAVAILABLE`；到期后的下一次调用重新访问 GitHub。写动作仍由现有动作网关处理。
 
 ### 5. Good / Base / Bad Cases
 

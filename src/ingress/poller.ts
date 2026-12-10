@@ -181,9 +181,18 @@ export interface ScanRoundResult {
   readonly canAccessRemote?: (remoteUrl: string) => boolean
 }
 
+interface RepoListFailure {
+  readonly repoId: string
+  readonly kind: KeelError['kind']
+}
+
 interface PollerHostCredentials {
   refresh(host: string): Promise<boolean>
-  report(missingHosts: readonly string[], deniedRepoIds: readonly string[]): Promise<void>
+  report(
+    missingHosts: readonly string[],
+    deniedRepoIds: readonly string[],
+    listFailures: readonly RepoListFailure[],
+  ): Promise<void>
 }
 
 export interface PollOnceOptions {
@@ -216,6 +225,7 @@ export async function scanOnce(
   const claimed = new Set<string>()
   const access = new Map<string, boolean>()
   const deniedRepos = new Map<string, string>()
+  const listFailures: RepoListFailure[] = []
 
   for (const repo of repos) {
     if (shouldStop()) {
@@ -276,8 +286,10 @@ export async function scanOnce(
 
     const listed = await deps.listIssues(repo)
     if (!listed.ok) {
-      if (opts.hostCredentials !== undefined && listed.error.kind === 'AUTH_FAILED')
-        deniedRepos.set(repo.remote_url, repo.id)
+      if (opts.hostCredentials !== undefined) {
+        if (listed.error.kind === 'AUTH_FAILED') deniedRepos.set(repo.remote_url, repo.id)
+        else listFailures.push({ repoId: repo.id, kind: listed.error.kind })
+      }
       stats.errors += 1
       deps.log({
         ts: deps.now(),
@@ -409,6 +421,7 @@ export async function scanOnce(
     await opts.hostCredentials.report(
       [...access].filter(([, ready]) => !ready).map(([host]) => host),
       [...deniedRepos.values()],
+      listFailures,
     )
   return {
     stats,

@@ -14,6 +14,7 @@ export const ERROR_KINDS = [
   'PROTOCOL_ERROR',
   'SCHEMA_VIOLATION',
   'RUN_TIMEOUT',
+  'RUN_TURN_LIMIT',
   'RUN_STALLED',
   'RUN_CANCELLED',
   'WORKSPACE_ERROR',
@@ -48,6 +49,8 @@ export const RETRYABLE: Readonly<Record<ErrorKind, boolean>> = {
   SCHEMA_VIOLATION: true,
   /** 超过 wall-clock */
   RUN_TIMEOUT: true,
+  /** 单次执行用完轮数；后续尝试仍受任务总预算约束 */
+  RUN_TURN_LIMIT: true,
   /** 无进展超过 stage 阈值 —— 换个 session 可能继续 */
   RUN_STALLED: true,
   /** 人工取消 / 预算熔断 */

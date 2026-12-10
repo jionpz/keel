@@ -689,7 +689,7 @@ it('无改动恢复必须产生新的实现提交', async () => {
   expect(ran).toBe(true)
 })
 
-it.each(['HARNESS_UNAVAILABLE', 'PROTOCOL_ERROR', 'RUN_TIMEOUT'] as const)(
+it.each(['HARNESS_UNAVAILABLE', 'PROTOCOL_ERROR', 'RUN_TIMEOUT', 'RUN_TURN_LIMIT'] as const)(
   '请求动作的一次批准在执行失败 %s 后不能复用',
   async (kind) => {
     const fixture = await checkpoint('human', undefined, 'requested')

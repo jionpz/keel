@@ -205,6 +205,7 @@ const FIELD_LABELS: Readonly<Record<string, string>> = {
 
 const RUN_ERROR_LABELS: Readonly<Record<string, string>> = {
   RUN_TIMEOUT: '执行超时',
+  RUN_TURN_LIMIT: '单次执行轮数已用尽',
   RUN_FAILED: '执行失败',
   STAGE_TIMEOUT: '阶段超时',
   HARNESS_UNAVAILABLE: 'AI 编程工具暂不可用',

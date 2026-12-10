@@ -604,6 +604,7 @@ async function missingTokenHosts(
 }
 
 export interface BuildPollerRuntimeOptions {
+  readonly maintenanceOwner?: 'poller' | 'outbox'
   readonly shouldStop?: () => boolean
   readonly harness: HarnessId
   readonly model?: string
@@ -645,13 +646,16 @@ export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps
   const now = options.now ?? deps.now ?? (() => new Date().toISOString())
   const log = options.log ?? deps.log ?? ((line) => console.log(JSON.stringify(line)))
   const maintenance = options.shouldStop === undefined ? {} : { shouldStop: options.shouldStop }
+  const maintain =
+    deps.maintain ??
+    (options.maintenanceOwner === 'outbox'
+      ? undefined
+      : async () => {
+          await drainIssueWriteback(provider, now(), maintenance)
+          await syncManagedSpecSupplements(provider, now(), maintenance)
+        })
   return {
-    maintain:
-      deps.maintain ??
-      (async () => {
-        await drainIssueWriteback(provider, now(), maintenance)
-        await syncManagedSpecSupplements(provider, now(), maintenance)
-      }),
+    ...(maintain === undefined ? {} : { maintain }),
     listRepos,
     listIssues:
       deps.listIssues ?? ((repo) => provider.listOpenIssues(repo.remote_url, repo.issue_label)),

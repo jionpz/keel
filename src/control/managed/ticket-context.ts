@@ -1039,7 +1039,7 @@ export async function buildTicketContext(
           section(
             recovery.decisionRequestId === undefined ? 'timeout_recovery' : 'decision_recovery',
             (recovery.decisionRequestId === undefined
-              ? '上一轮 execute 意外中断（RUN_TIMEOUT 或进程租约过期），当前工作区保留了该 ticket 的恢复点'
+              ? '上一轮 execute 已中断，当前工作区保留了该 ticket 的恢复点'
               : '上一轮 execute 等待的恢复决定已接纳，当前工作区与已记录的恢复点一致') +
               `（${recovery.worktreeState}）。` +
               '先检查当前工作区并基于已接纳的边界继续，不要 reset、checkout 或丢弃；' +
