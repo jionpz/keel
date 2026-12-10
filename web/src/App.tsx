@@ -6,6 +6,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -938,17 +939,31 @@ function ConsoleWorkspace({
 
   const matchedLoadedDetail =
     loadedDetail && activeItemKey && loadedDetail.itemKey === activeItemKey ? loadedDetail : null
-
-  const detailModel: WorkspaceDetailModel | null = useMemo(() => {
-    if (!matchedLoadedDetail) return null
-    if (matchedLoadedDetail.kind === 'ticket') {
-      return buildTicketViewModel(matchedLoadedDetail.data, meta)
-    }
-    return buildWorkflowFallbackViewModel(matchedLoadedDetail.data, meta)
-  }, [matchedLoadedDetail, meta])
-
+  // 切换任务时，新详情返回前继续展示上一个任务的详情（半透明、不可操作），避免整块换成骨架屏造成闪烁。
+  // 骨架屏只在还没有任何已加载详情时出现。
+  const shownDetail = matchedLoadedDetail ?? (activeItemKey ? loadedDetail : null)
   const activeDetailError =
     detailError && activeItemKey && detailError.itemKey === activeItemKey ? detailError.message : ''
+  // 新任务加载失败时显示错误提示，不能算作沿用旧详情，否则错误提示会被调暗并设为 inert
+  const detailIsStale = shownDetail !== null && matchedLoadedDetail === null && !activeDetailError
+
+  // 旧详情展示期间让中/右两栏 inert：pointer-events 只挡鼠标，inert 同时挡键盘与读屏，杜绝对上一个任务误操作。
+  useLayoutEffect(() => {
+    const root = workspaceRef.current
+    if (!root) return
+    for (const el of root.querySelectorAll<HTMLElement>('.keel-col-center, .keel-col-right')) {
+      if (detailIsStale) el.setAttribute('inert', '')
+      else el.removeAttribute('inert')
+    }
+  }, [detailIsStale])
+
+  const detailModel: WorkspaceDetailModel | null = useMemo(() => {
+    if (!shownDetail) return null
+    if (shownDetail.kind === 'ticket') {
+      return buildTicketViewModel(shownDetail.data, meta)
+    }
+    return buildWorkflowFallbackViewModel(shownDetail.data, meta)
+  }, [shownDetail, meta])
 
   const matchedGraphDetail =
     graphWorkflowDetail &&
@@ -1404,6 +1419,8 @@ function ConsoleWorkspace({
           className="keel-workspace keel-view-enter"
           style={workspaceStyle}
           data-resizing={resizingSide !== null ? 'true' : undefined}
+          data-detail-stale={detailIsStale ? 'true' : undefined}
+          aria-busy={detailIsStale ? 'true' : undefined}
         >
           <ProjectSidebar
             project={activeProject}
@@ -1470,11 +1487,11 @@ function ConsoleWorkspace({
             >
               <Empty description="当前项目暂无任务" />
             </main>
-          ) : activeDetailError && !detailModel ? (
+          ) : activeDetailError && !matchedLoadedDetail ? (
             <main className="keel-col-center" style={{ gridColumn: '3 / span 3' }}>
               <Alert type="error" showIcon title="加载失败" description={activeDetailError} />
             </main>
-          ) : !detailModel || !matchedLoadedDetail ? (
+          ) : !detailModel || !shownDetail ? (
             <main
               className="keel-col-center"
               aria-label="正在加载工作项事实数据"
@@ -1489,7 +1506,7 @@ function ConsoleWorkspace({
           ) : (
             <>
               <CenterTimeline
-                itemId={matchedLoadedDetail.targetId}
+                itemId={shownDetail.targetId}
                 model={detailModel}
                 focusRequest={focusRequest}
                 onFocusConsumed={handleFocusConsumed}
@@ -1497,7 +1514,7 @@ function ConsoleWorkspace({
                 onActionSuccess={() => {
                   if (!appMountedRef.current) return
                   // 与右栏一致：已切走则只刷新列表，不重拉已离开的工作项
-                  const submittedKey = matchedLoadedDetail.itemKey
+                  const submittedKey = shownDetail.itemKey
                   watermarkRef.current = null
                   void loadRecords(false)
                   const current = activeItemRef.current
@@ -1526,8 +1543,8 @@ function ConsoleWorkspace({
               />
 
               <RightInspector
-                key={`${matchedLoadedDetail.itemKey}:${detailModel.inspector.gate?.kind ?? ''}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}:${detailModel.inspector.gate?.kind === 'managed_pr_decision' ? (detailModel.inspector.gate.headSha ?? '') : ''}`}
-                itemId={matchedLoadedDetail.targetId}
+                key={`${shownDetail.itemKey}:${detailModel.inspector.gate?.kind ?? ''}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}:${detailModel.inspector.gate?.kind === 'managed_pr_decision' ? (detailModel.inspector.gate.headSha ?? '') : ''}`}
+                itemId={shownDetail.targetId}
                 model={detailModel}
                 remainingNeedsCount={remainingNeedsCount}
                 onFocusTimelineEvent={handleFocusTimelineEvent}
@@ -1536,7 +1553,7 @@ function ConsoleWorkspace({
                   // App 已卸载：不再发请求、不排定跳转
                   if (!appMountedRef.current) return
                   // 闭包里的 itemKey 是提交时的那一项；已切走则只刷新列表，不抢导航也不重拉旧项
-                  const submittedKey = matchedLoadedDetail.itemKey
+                  const submittedKey = shownDetail.itemKey
                   watermarkRef.current = null
                   const refresh = loadRecords(false)
                   const current = activeItemRef.current

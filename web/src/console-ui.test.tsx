@@ -881,9 +881,14 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(Number(leftSplit.getAttribute('aria-valuenow'))).toBeGreaterThan(264)
 
     fireEvent.click(must(screen.getAllByText('任务 Beta')[0]))
-    expect(screen.queryByRole('button', { name: /取消/ })).toBeNull()
+    // 慢任务返回前沿用旧详情（不闪烁），但旧动作必须处于 inert 区域，鼠标与键盘都无法触发
+    for (const btn of screen.queryAllByRole('button', { name: /取消/ })) {
+      expect(btn.closest('[inert]')).not.toBeNull()
+    }
     resolveBeta(makeTicketRes({ ticket: { id: 't-b', ticket_title: '任务 Beta', status: 'DONE' } }))
     await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy())
+    expect(screen.queryByRole('button', { name: /取消/ })).toBeNull()
+    expect(document.querySelector('.keel-col-right[inert], .keel-col-center[inert]')).toBeNull()
     expect(fetchSpy).toHaveBeenCalled()
   })
 

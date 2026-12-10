@@ -12,6 +12,7 @@
   "scripts": {
     "generate": "tsx scripts/generate-types.ts",
     "console": "pnpm run build:web && tsx src/cli/console.ts",
+    "console:local": "pnpm run build:web && tsx --env-file=.env.local src/cli/console.ts",
     "dev:web": "vite",
     "build:web": "vite build",
     "build:release": "sh scripts/build-release.sh",
