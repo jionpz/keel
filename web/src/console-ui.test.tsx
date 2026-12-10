@@ -34,7 +34,7 @@ import type {
   WorkflowRecord,
   WorkItem,
 } from './types.js'
-import { resetDecisionSubmissions } from './utils/decisionGate.js'
+import { decisionSubmissionCount, resetDecisionSubmissions } from './utils/decisionGate.js'
 import { groupTimelineByDay, type WorkspaceDetailModel } from './utils/detailViewModel.js'
 import { persistLastViewedMs } from './utils/lastViewed.js'
 import { overviewPeriodLabel, sliceStatsForPeriod } from './utils/overviewStats.js'
@@ -887,46 +887,71 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(fetchSpy).toHaveBeenCalled()
   })
 
-  function setupTwoWaitingItems(onPost: (url: string) => Promise<Response> | Response) {
+  function setupTwoWaitingItems(
+    onPost: (url: string) => Promise<Response> | Response,
+    revisionOf: (id: string) => number = () => 1,
+    // 传入时列表改由 workflows 客户端投影，用例可原地修改 wf 模拟服务端状态变化
+    onWorkflow?: (wf: WorkflowRecord) => void,
+  ) {
     setTokenMeta('tok-p2')
     const ids = ['t-a', 't-b'] as const
-    const titleOf = (id: string): string => (id === 't-a' ? '任务 Alpha' : '任务 Beta')
+    const titleOf = (id: string): string =>
+      id === 't-a' ? '任务 Alpha' : id === 't-b' ? '任务 Beta' : '任务 Gamma'
     const reqId = (id: string) =>
       id === 't-a' ? DECISION_ID : '88888888-8888-4888-8888-888888888888'
+    // C 是普通进行中项：手动切项目标与自动跳转目标（B）不同，过期导航才能被识别
     const wf = makeWorkflowRecord({
       status: 'WAITING_HUMAN',
-      tickets: ids.map((id, i) => ({
-        id: `n${i + 1}`,
-        node_key: id,
-        ticket_task_id: id,
-        ticket_id: `keel-${id}`,
-        ticket_title: titleOf(id),
-        ticket_status: 'WAITING_HUMAN',
-        decision_status: 'WAITING_HUMAN',
-        decision_question: `${titleOf(id)} 选哪个方案？`,
-        pending_decision_id: reqId(id),
-        pending_decision_revision: 1,
-        updated_at: NOW_ISO,
-      })),
+      tickets: [
+        ...ids.map((id, i) => ({
+          id: `n${i + 1}`,
+          node_key: id,
+          ticket_task_id: id,
+          ticket_id: `keel-${id}`,
+          ticket_title: titleOf(id),
+          ticket_status: 'WAITING_HUMAN',
+          decision_status: 'WAITING_HUMAN',
+          decision_question: `${titleOf(id)} 选哪个方案？`,
+          pending_decision_id: reqId(id),
+          pending_decision_revision: 1,
+          updated_at: NOW_ISO,
+        })),
+        {
+          id: 'n3',
+          node_key: 't-c',
+          ticket_task_id: 't-c',
+          ticket_id: 'keel-t-c',
+          ticket_title: titleOf('t-c'),
+          ticket_status: 'RUNNING',
+          updated_at: NOW_ISO,
+        },
+      ],
     })
-    const detailCalls: Record<string, number> = { 't-a': 0, 't-b': 0 }
+    const detailCalls: Record<string, number> = { 't-a': 0, 't-b': 0, 't-c': 0 }
+    onWorkflow?.(wf)
     mockConsoleApi({
       workflows: [wf],
+      ...(onWorkflow ? { includeWorkItems: false } : {}),
       onPost: (url) => onPost(url),
       ticketDetail: (id) => {
         detailCalls[id] = (detailCalls[id] ?? 0) + 1
+        if (id === 't-c') {
+          return makeTicketRes({
+            ticket: { id, ticket_title: titleOf(id), status: 'RUNNING' },
+          })
+        }
         return makeTicketRes({
           ticket: {
             id,
             ticket_title: titleOf(id),
             status: 'WAITING_HUMAN',
             pending_decision_id: reqId(id),
-            pending_decision_revision: 1,
+            pending_decision_revision: revisionOf(id),
           },
           decisions: [
             {
               id: reqId(id),
-              revision: 1,
+              revision: revisionOf(id),
               decision_key: `dk-${id}`,
               kind: 'choice',
               status: 'WAITING_HUMAN',
@@ -942,7 +967,7 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     return detailCalls
   }
 
-  it('P2：A 提交 POST 在途时切到 B，返回后不重拉 A 详情、不抢导航、加载条不残留', async () => {
+  it('P2：A 提交 POST 在途时切到 C，返回后不重拉 A 详情、不抢导航到 B、加载条不残留', async () => {
     let resolvePost!: (res: Response) => void
     const detailCalls = setupTwoWaitingItems(
       () =>
@@ -956,19 +981,32 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
     await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
 
-    fireEvent.click(must(screen.getAllByText('任务 Beta')[0]))
-    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy())
+    // 基线必须在切到 C 之前记录，才能发现切项过程中多余的 A 详情重拉
     const aCallsBefore = detailCalls['t-a']
+    fireEvent.click(must(screen.getAllByText('任务 Gamma')[0]))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Gamma/ })).toBeTruthy())
 
     resolvePost(new Response('{"ok":true}', { status: 200 }))
     await new Promise((r) => setTimeout(r, 800))
 
     expect(detailCalls['t-a']).toBe(aCallsBefore)
-    expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy()
+    expect(detailCalls['t-b']).toBe(0)
+    expect(screen.getByRole('heading', { name: /任务 Gamma/ })).toBeTruthy()
     expect(document.querySelector('.keel-top-progress')).toBeNull()
   })
 
-  it('P2：A 已拍板后在跳转延迟内切到 B，到点不跳回也不重拉 A 详情', async () => {
+  it('P2：无干预时 A 拍板后自动跳到 B', async () => {
+    setupTwoWaitingItems(() => new Response('{"ok":true}', { status: 200 }))
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy(), {
+      timeout: 2000,
+    })
+  })
+
+  it('P2：A 已拍板后在跳转延迟内切到 C，到点不跳到 B 也不重拉 A 详情', async () => {
     const detailCalls = setupTwoWaitingItems(() => new Response('{"ok":true}', { status: 200 }))
     window.location.hash = '#mode=workspace&item=t-a'
     render(<App />)
@@ -976,16 +1014,152 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
     await waitFor(() => expect(document.querySelector('[data-decided="true"]')).not.toBeNull())
 
-    fireEvent.click(must(screen.getAllByText('任务 Beta')[0]))
-    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy())
+    // 基线必须在切到 C 之前记录，才能发现切项过程中多余的 A 详情重拉
     const aCallsBefore = detailCalls['t-a']
+    fireEvent.click(must(screen.getAllByText('任务 Gamma')[0]))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Gamma/ })).toBeTruthy())
 
     await new Promise((r) => setTimeout(r, 800))
 
     expect(detailCalls['t-a']).toBe(aCallsBefore)
-    expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy()
+    expect(detailCalls['t-b']).toBe(0)
+    expect(screen.getByRole('heading', { name: /任务 Gamma/ })).toBeTruthy()
     expect(document.querySelector('.keel-top-progress')).toBeNull()
   })
+
+  it('第 7 条：A 的 POST 在途时轮询发现 gate 变成 revision 2、右栏重挂，POST 返回后仍自动跳到 B', async () => {
+    let resolvePost!: (res: Response) => void
+    let aRevision = 1
+    setupTwoWaitingItems(
+      () =>
+        new Promise<Response>((r) => {
+          resolvePost = r
+        }),
+      (id) => (id === 't-a' ? aRevision : 1),
+    )
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
+
+    // 在途期间服务端把 A 的 gate 升到 revision 2，等一个 5 秒轮询周期让右栏重挂
+    aRevision = 2
+    await new Promise((r) => setTimeout(r, 5600))
+    expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy()
+
+    resolvePost(new Response('{"ok":true}', { status: 200 }))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy(), {
+      timeout: 2000,
+    })
+  }, 12000)
+
+  it('第 5 条：A 拍板后列表确认 A 已处理并自动跳到 B，A 的提交登记随即回收', async () => {
+    let wfRef!: WorkflowRecord
+    setupTwoWaitingItems(
+      () => {
+        // 服务端在 POST 成功时关闭 A 的 gate，随后的列表刷新会投影出 A 已处理
+        const t = (wfRef.tickets as unknown as Record<string, unknown>[])[0]!
+        t.ticket_status = 'DONE'
+        t.decision_status = undefined
+        t.decision_question = undefined
+        t.pending_decision_id = undefined
+        t.pending_decision_revision = undefined
+        return new Response('{"ok":true}', { status: 200 })
+      },
+      () => 1,
+      (wf) => {
+        wfRef = wf
+      },
+    )
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Beta/ })).toBeTruthy(), {
+      timeout: 2000,
+    })
+    // 不等 5 秒轮询：跳转本身就应触发回收
+    await waitFor(() => expect(decisionSubmissionCount()).toBe(0), { timeout: 1000 })
+  })
+
+  it('第 3 条：A 的 POST 在途时右栏因 revision 2 重挂，在新右栏取消自动跳转，POST 返回后停在 A', async () => {
+    let resolvePost!: (res: Response) => void
+    let aRevision = 1
+    const detailCalls = setupTwoWaitingItems(
+      () =>
+        new Promise<Response>((r) => {
+          resolvePost = r
+        }),
+      (id) => (id === 't-a' ? aRevision : 1),
+    )
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
+
+    // 在途期间 gate 升到 revision 2，等一个 5 秒轮询让右栏重挂
+    aRevision = 2
+    await new Promise((r) => setTimeout(r, 5600))
+    // 在新右栏上取消勾选：定时器尚未排定，跳转意图也必须失效
+    const box = screen.getByRole('checkbox', {
+      name: /拍板后自动跳至下一待处理项/,
+    }) as HTMLInputElement
+    expect(box.checked).toBe(true)
+    fireEvent.click(box)
+    expect(box.checked).toBe(false)
+
+    resolvePost(new Response('{"ok":true}', { status: 200 }))
+    await new Promise((r) => setTimeout(r, 900))
+    expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy()
+    expect(detailCalls['t-b']).toBe(0)
+  }, 12000)
+
+  it('第 6 条：A 的 POST 在途时轮询发现 B 已处理，提交后的列表刷新返回新待办 C，页面跳到 C', async () => {
+    let resolvePost!: (res: Response) => void
+    let wfRef!: WorkflowRecord
+    setupTwoWaitingItems(
+      () =>
+        new Promise<Response>((r) => {
+          resolvePost = r
+        }),
+      () => 1,
+      (wf) => {
+        wfRef = wf
+      },
+    )
+    const tickets = () => wfRef.tickets as unknown as Record<string, unknown>[]
+    window.location.hash = '#mode=workspace&item=t-a'
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Alpha/ })).toBeTruthy())
+    fireEvent.click(await screen.findByRole('button', { name: /提交决定/ }))
+    await waitFor(() => expect(resolvePost).toBeTypeOf('function'))
+
+    // 在途期间 B 被处理：轮询后剩余待办降为 0
+    const b = tickets()[1]!
+    b.ticket_status = 'DONE'
+    b.decision_status = undefined
+    b.decision_question = undefined
+    b.pending_decision_id = undefined
+    b.pending_decision_revision = undefined
+    await new Promise((r) => setTimeout(r, 5600))
+    // 剩余数为 0 时右栏不渲染勾选行：以该行消失作为「B 已不在待办」的信号
+    await waitFor(() => expect(screen.queryByText(/拍板后自动跳至下一待处理项/)).toBeNull())
+
+    // 返回前出现新待办 C，只能由提交触发的那次列表刷新带回
+    const c = tickets()[2]!
+    c.ticket_status = 'WAITING_HUMAN'
+    c.decision_status = 'WAITING_HUMAN'
+    c.decision_question = '任务 Gamma 选哪个方案？'
+    c.pending_decision_id = '99999999-9999-4999-8999-999999999999'
+    c.pending_decision_revision = 1
+
+    resolvePost(new Response('{"ok":true}', { status: 200 }))
+    await waitFor(() => expect(screen.getByRole('heading', { name: /任务 Gamma/ })).toBeTruthy(), {
+      timeout: 2000,
+    })
+  }, 12000)
 
   it('CenterTimeline 5 步步进条手动收起不被轮询打断，目标 3 行折叠与 Markdown 安全渲染', () => {
     const longGoal = '第1行目标描述\n第2行目标描述\n第3行目标描述\n第4行补充细节\n第5行验收条件'
@@ -1190,105 +1364,123 @@ describe('三栏工作台、父子树与关键用户交互', () => {
       .fn()
       .mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }))
     vi.spyOn(globalThis, 'fetch').mockImplementation(postSpy)
-    const makePr = (sha: string) =>
-      must(
-        makeTicketRes({
-          ticket: {
+    const makePrRes = (sha: string) =>
+      makeTicketRes({
+        ticket: {
+          status: 'WAITING_HUMAN',
+          pending_decision_id: DECISION_ID,
+          pending_decision_revision: 1,
+        },
+        decisions: [
+          {
+            id: DECISION_ID,
+            revision: 1,
+            decision_key: 'dk-pr-head',
+            kind: 'execution_gate',
+            action_category: 'merge_pr.approval',
             status: 'WAITING_HUMAN',
-            pending_decision_id: DECISION_ID,
-            pending_decision_revision: 1,
+            question: '请裁决 PR #88 是否合并',
+            options: [
+              { id: 'approve', label: '批准合并' },
+              { id: 'rework', label: '退回返工' },
+            ],
+            created_at: NOW_ISO,
+            updated_at: NOW_ISO,
           },
-          decisions: [
-            {
-              id: DECISION_ID,
-              revision: 1,
-              decision_key: 'dk-pr-head',
-              kind: 'execution_gate',
-              action_category: 'merge_pr.approval',
-              status: 'WAITING_HUMAN',
-              question: '请裁决 PR #88 是否合并',
-              options: [
-                { id: 'approve', label: '批准合并' },
-                { id: 'rework', label: '退回返工' },
-              ],
-              created_at: NOW_ISO,
-              updated_at: NOW_ISO,
-            },
-          ],
-          checkTargets: [
-            {
-              id: 'chk-88',
-              pr_number: 88,
-              pr_url: 'https://github.com/jionpz/keel/pull/88',
-              base_branch: 'main',
-              head_branch: 'feat/88',
-              head_sha: sha,
-              required_checks: ['ci'],
-              status: 'READY',
-              attempts: 1,
-              last_observed_at: NOW_ISO,
-              last_error: null,
-              created_at: NOW_ISO,
-              updated_at: NOW_ISO,
-            },
-          ],
-        }).view_model,
-      )
+        ],
+        checkTargets: [
+          {
+            id: 'chk-88',
+            pr_number: 88,
+            pr_url: 'https://github.com/jionpz/keel/pull/88',
+            base_branch: 'main',
+            head_branch: 'feat/88',
+            head_sha: sha,
+            required_checks: ['ci'],
+            status: 'READY',
+            attempts: 1,
+            last_observed_at: NOW_ISO,
+            last_error: null,
+            created_at: NOW_ISO,
+            updated_at: NOW_ISO,
+          },
+        ],
+      })
     const headA = 'a'.repeat(40)
     const headB = 'b'.repeat(40)
-    const prA = makePr(headA)
-    const prB = makePr(headB)
-    const inspectorKey = (m: WorkspaceDetailModel) => {
-      const g = m.inspector.gate
-      return `t-1:${g?.kind ?? ''}:${g?.requestId ?? ''}:${g?.revision ?? ''}:${
-        g?.kind === 'managed_pr_decision' ? (g.headSha ?? '') : ''
-      }`
-    }
+    let head = headA
+    postSpy.mockReset()
+    const wf = makeWorkflowRecord({
+      status: 'WAITING_HUMAN',
+      tickets: [
+        {
+          id: 'n1',
+          node_key: 't-1',
+          ticket_task_id: 't-1',
+          ticket_id: 'keel-180',
+          ticket_title: '控制台交互优化',
+          ticket_status: 'WAITING_HUMAN',
+          decision_status: 'WAITING_HUMAN',
+          decision_question: '请裁决 PR #88 是否合并',
+          pending_decision_id: DECISION_ID,
+          pending_decision_revision: 1,
+          updated_at: NOW_ISO,
+        },
+      ],
+    })
+    mockConsoleApi({
+      workflows: [wf],
+      onPost: (url, body) => {
+        postSpy(url, body)
+        return new Response('{"ok":true}', { status: 200 })
+      },
+      ticketDetail: () => makePrRes(head),
+    })
+    window.location.hash = '#mode=workspace&item=t-1'
+    render(<App />)
+    await waitFor(() =>
+      expect(screen.getAllByRole('button', { name: /批准合并/ }).length).toBeGreaterThan(0),
+    )
 
-    // 右栏：head A 选中批准 → head B 重挂载后必须重新选择
-    const inspector = render(
-      <RightInspector key={inspectorKey(prA)} itemId="t-1" model={prA} onActionSuccess={vi.fn()} />,
-    )
-    fireEvent.click(must(screen.getAllByRole('button', { name: /批准合并/ })[0]))
-    inspector.rerender(
-      <RightInspector key={inspectorKey(prB)} itemId="t-1" model={prB} onActionSuccess={vi.fn()} />,
-    )
-    const dockPrimary = document.querySelector<HTMLButtonElement>(
-      '.keel-gate-dock .ant-btn-primary',
-    )
-    if (dockPrimary) {
-      expect(dockPrimary.disabled).toBe(true)
-      fireEvent.click(dockPrimary)
-    }
-    expect(postSpy).not.toHaveBeenCalled()
-    cleanup()
-
-    // 群聊：同一请求与修订号，仅 head 变化也要清空选择
-    const chat = render(
-      <TeamChatBox
-        itemId="t-1"
-        itemTitle="测试任务"
-        messages={prA.chatMessages}
-        gate={prA.inspector.gate}
-        onActionSuccess={vi.fn()}
-      />,
-    )
+    // 右栏与群聊都在 head A 上选中「批准」；限定到选项按钮，避免点到文案同为「批准合并」的右栏主按钮
+    const rightApprove = screen
+      .getAllByRole('button', { name: /批准合并/ })
+      .find((b) => b.classList.contains('keel-decision-option'))
+    fireEvent.click(must(rightApprove))
+    expect(rightApprove?.getAttribute('aria-pressed')).toBe('true')
     fireEvent.click(screen.getByRole('button', { name: /在群聊中回复/ }))
-    fireEvent.click(must(screen.getAllByRole('button', { name: /批准合并/ })[0]))
-    chat.rerender(
-      <TeamChatBox
-        itemId="t-1"
-        itemTitle="测试任务"
-        messages={prB.chatMessages}
-        gate={prB.inspector.gate}
-        onActionSuccess={vi.fn()}
-      />,
-    )
-    expect(
-      screen.queryByRole('button', { name: /发送回复/ })?.hasAttribute('disabled') ?? true,
-    ).toBe(true)
+    const chatApprove = screen
+      .getAllByRole('button', { name: /批准合并/ })
+      .find(
+        (b) =>
+          b.hasAttribute('aria-pressed') &&
+          !b.classList.contains('keel-decision-option') &&
+          !b.closest('.keel-gate-dock'),
+      )
+    fireEvent.click(must(chatApprove))
+    expect(chatApprove?.getAttribute('aria-pressed')).toBe('true')
     expect(postSpy).not.toHaveBeenCalled()
-  })
+
+    // 经生产 App 轮询拿到 head B：右栏由 App 的 key 重挂载，群聊由自身逻辑清空
+    head = headB
+    await waitFor(
+      () => {
+        const dock = document.querySelector<HTMLButtonElement>('.keel-gate-dock .ant-btn-primary')
+        expect(dock).not.toBeNull()
+        expect(must(dock).disabled).toBe(true)
+      },
+      { timeout: 8000 },
+    )
+    const toggle = screen.queryByRole('button', { name: /在群聊中回复/ })
+    if (toggle) fireEvent.click(toggle)
+    const send = await screen.findByRole('button', { name: /发送回复/ })
+    expect(send.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(
+      must(document.querySelector<HTMLButtonElement>('.keel-gate-dock .ant-btn-primary')),
+    )
+    fireEvent.click(send)
+    expect(postSpy).not.toHaveBeenCalled()
+  }, 15000)
 
   it('OverviewView / HarnessStatusPanel / WorkflowView / TopBar / CommandPalette 与全局 ⌘K 交互一致', async () => {
     setTokenMeta('tok-views')

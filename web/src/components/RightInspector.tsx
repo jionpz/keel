@@ -62,7 +62,12 @@ interface RightInspectorProps {
   readonly itemId: string
   readonly model: WorkspaceDetailModel
   readonly remainingNeedsCount?: number
-  readonly onActionSuccess: (opts?: { readonly advanceNext?: boolean }) => void
+  readonly onActionSuccess: (opts?: {
+    readonly advanceNext?: boolean
+    readonly navToken?: number | undefined
+  }) => void
+  /** 提交开始时向 App 领取导航序号；序号失效则成功后不再跳转 */
+  readonly onBeginSubmit?: () => number
   /** 取消勾选「自动跳转」时撤销 App 里已排定的跳转 */
   readonly onCancelPendingAdvance?: () => void
   readonly onFocusTimelineEvent?: (eventId: string) => void
@@ -371,6 +376,7 @@ export function RightInspector({
   itemId,
   model,
   remainingNeedsCount = 0,
+  onBeginSubmit,
   onActionSuccess,
   onCancelPendingAdvance,
   onFocusTimelineEvent,
@@ -553,22 +559,24 @@ export function RightInspector({
     setPendingAction('submit')
     setActionMsg(null)
     setGateJustDecided(false)
+    const navToken = onBeginSubmit?.()
     try {
       await submitDecisionGateOnce(itemId, activeGate, selectedOption, note)
-      // 已卸载（用户已切走）：只刷新数据，不再抢占导航
+      // 已卸载（gate 关闭重挂载或用户切走）：仍上报勾选状态，由 App 核对当前项后决定刷新或跳转
       if (!mountedRef.current) {
-        onActionSuccess()
+        onActionSuccess(autoAdvanceRef.current ? { advanceNext: true, navToken } : undefined)
         return
       }
       setNote('')
       setGateJustDecided(true)
       setActionMsg({ kind: 'success', text: '已提交，正在同步最新状态…', area: 'gate' })
-      const advanceNext = autoAdvanceRef.current && remainingNeedsCount > 0
+      // 只上报最新勾选状态；目的地由 App 按回调时的最新队列决定，避免 POST 在途期间新增的待处理项被忽略
+      const advanceNext = autoAdvanceRef.current
       if (!advanceNext) {
         onActionSuccess()
         return
       }
-      onActionSuccess({ advanceNext: true })
+      onActionSuccess({ advanceNext: true, navToken })
     } catch (err) {
       setActionMsg({
         kind: 'error',
