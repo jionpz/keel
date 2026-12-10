@@ -225,6 +225,82 @@ describe('parseClaudeStream —— 文档形状 fixture（非 live capture）', 
   })
 })
 
+describe('Claude 执行中的重复只读探测', () => {
+  function exchange(id: number, name: string, input: object, failed = false) {
+    return [
+      {
+        type: 'assistant',
+        session_id: 'session',
+        message: { id: String(id), content: [{ type: 'tool_use', id: `call-${id}`, name, input }] },
+      },
+      {
+        type: 'user',
+        session_id: 'session',
+        message: {
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: `call-${id}`,
+              is_error: failed,
+              content: 'private result',
+            },
+          ],
+        },
+      },
+    ]
+  }
+  function observation(events: readonly unknown[]) {
+    return parseClaudeStream(events.map((e) => JSON.stringify(e)).join('\n')).repeatedProbe
+  }
+  const read = (id: number, offset = 1) =>
+    exchange(id, 'Read', { file_path: '/private/sample', offset })
+  const query = (id: number, command = 'pwd && git status --short') =>
+    exchange(id, 'Bash', { command })
+  it('统计已成功的连续目录查询，后续运行测试仍能看到先前的序列', () => {
+    const events = [
+      ...query(1),
+      ...query(2, 'git status --branch --short; pwd'),
+      ...query(3),
+      ...query(4, 'pnpm test'),
+    ]
+    expect(observation(events)).toEqual({ kind: 'workspace_query', turns: 3 })
+  })
+  it('只记录同一文件范围的计数，重复帧只算一次', () => {
+    const result = observation([...read(1), ...read(1), ...read(2), ...read(3)])
+    expect(result).toEqual({ kind: 'same_read_range', turns: 3 })
+  })
+  it('不同范围、并行工具、失败结果、长时间重复运行验证都不算连续探测', () => {
+    const batch = exchange(2, 'Read', { file_path: '/private/sample', offset: 1 })
+    const mixed = [batch[0], ...exchange(2, 'Bash', { command: 'pnpm test' }), batch[1]]
+    expect(observation([...read(1), ...mixed, ...read(3)])).toBeNull()
+    expect(observation([...read(1), ...read(2, 2), ...read(3, 3)])).toBeNull()
+    expect(
+      observation([...query(1), ...exchange(2, 'Bash', { command: 'pwd' }, true), ...query(3)]),
+    ).toBeNull()
+    expect(observation([1, 2, 3, 4].flatMap((n) => query(n, 'pwd && pnpm run check')))).toBeNull()
+    expect(observation([...read(1), ...read(2), read(3)[0]])).toBeNull()
+    expect(
+      observation(
+        [1, 2, 3].flatMap((n) => exchange(n, 'Bash', { command: 'pwd', run_in_background: true })),
+      ),
+    ).toBeNull()
+  })
+  it('不同会话的请求和子工具回执不能补足根会话的次数', () => {
+    const final = read(3)
+    expect(
+      observation([...read(1), ...read(2), ...final.map((e) => ({ ...e, session_id: 'other' }))]),
+    ).toBeNull()
+    expect(
+      observation([
+        ...read(1),
+        ...read(2),
+        final[0],
+        { ...final[1], parent_tool_use_id: 'nested' },
+      ]),
+    ).toBeNull()
+  })
+})
+
 describe('Claude capability / tier', () => {
   it('声明 L2 所需能力，不声明 STRUCTURED_OUTPUT', () => {
     expect(CLAUDE_CAPABILITIES).toContain('CAP-HEADLESS')

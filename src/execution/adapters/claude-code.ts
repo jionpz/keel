@@ -216,9 +216,13 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       session_refs_observed: parsed.sessionRefsObserved,
       session_ref_changed: parsed.sessionRefChanged,
     }
-    if (state.aborted) return ok({ ...receipt, status: state.timeout ? 'TIMEOUT' : 'CANCELLED' })
+    const probe = parsed.repeatedProbe === null ? {} : { repeated_probe: parsed.repeatedProbe }
+    if (state.aborted)
+      return state.timeout
+        ? ok({ ...receipt, ...probe, status: 'TIMEOUT' })
+        : ok({ ...receipt, status: 'CANCELLED' })
     if (parsed.exhaustedLimit !== null)
-      return ok({ ...receipt, status: 'FAILED', exhausted_limit: parsed.exhaustedLimit })
+      return ok({ ...receipt, ...probe, status: 'FAILED', exhausted_limit: parsed.exhaustedLimit })
 
     if (proc.code !== 0) {
       const stdoutDetail =

@@ -175,6 +175,17 @@ async function runStructured<T>(
         )
       if (limit === 'budget_usd')
         error = makeError('BUDGET_EXCEEDED', `${label} 达到原生执行费用上限`)
+      if (
+        (result.value.status === 'TIMEOUT' || limit === 'max_turns') &&
+        'repeated_probe' in result.value
+      ) {
+        const probe = result.value.repeated_probe
+        const action = probe.kind === 'workspace_query' ? '查询工作区状态' : '读取同一文件范围'
+        error = makeError(
+          error.kind,
+          `${error.detail}。本次执行曾连续 ${probe.turns} 轮成功${action}。`,
+        )
+      }
       return {
         ok: false,
         error,

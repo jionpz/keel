@@ -75,9 +75,19 @@ export interface RunSpec {
 
 export type ExhaustedRunLimit = 'max_turns' | 'budget_usd'
 
+export interface RepeatedProbe {
+  readonly kind: 'workspace_query' | 'same_read_range'
+  readonly turns: number
+}
+
 export type RunResult = (
-  | { readonly status: 'SUCCEEDED' | 'TIMEOUT' | 'CANCELLED' }
-  | { readonly status: 'FAILED'; readonly exhausted_limit?: ExhaustedRunLimit }
+  | { readonly status: 'SUCCEEDED' | 'CANCELLED' }
+  | { readonly status: 'TIMEOUT'; readonly repeated_probe?: RepeatedProbe }
+  | {
+      readonly status: 'FAILED'
+      readonly exhausted_limit?: ExhaustedRunLimit
+      readonly repeated_probe?: RepeatedProbe
+    }
 ) & {
   /**
    * Harness 产出的原始文本。
