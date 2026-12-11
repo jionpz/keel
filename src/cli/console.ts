@@ -313,8 +313,12 @@ const STATS_DAYS_SQL = `
            bool_or(
              status IN ('SUCCEEDED', 'FAILED', 'MUST_STOP')
              AND (
-               usage->>'cost_basis' = 'unavailable'
-               OR NOT (usage ? 'cost_usd' AND usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$')
+               usage IS NULL
+               OR usage->>'cost_basis' = 'unavailable'
+               OR NOT (
+                 COALESCE(usage, '{}'::jsonb) ? 'cost_usd'
+                 AND usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$'
+               )
              )
              AND NOT (
                status = 'FAILED'
@@ -360,8 +364,12 @@ const STATS_TOTALS_SQL = `
            bool_or(
              status IN ('SUCCEEDED', 'FAILED', 'MUST_STOP')
              AND (
-               usage->>'cost_basis' = 'unavailable'
-               OR NOT (usage ? 'cost_usd' AND usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$')
+               usage IS NULL
+               OR usage->>'cost_basis' = 'unavailable'
+               OR NOT (
+                 COALESCE(usage, '{}'::jsonb) ? 'cost_usd'
+                 AND usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$'
+               )
              )
              AND NOT (
                status = 'FAILED'

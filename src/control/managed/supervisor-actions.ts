@@ -344,6 +344,16 @@ export async function executeApprovedSupervisorActionInTx(
   }
 
   const proposal: TianwenProposal = buildTianwenProposal(currentReq, decision)
+  let usageRecorded = false
+  const recordRoundUsageIfNeeded = async () => {
+    if (usageRecorded || input.roundUsage === undefined) return
+    usageRecorded = true
+    await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
+      attemptId,
+      requestId: currentReq.id,
+      usage: input.roundUsage,
+    })
+  }
   const submitted = await submitTianwenProposalInTx(
     c,
     currentReq.id,
@@ -474,6 +484,7 @@ export async function executeApprovedSupervisorActionInTx(
       reason,
       source: 'supervisor',
     })
+    await recordRoundUsageIfNeeded()
     return {
       kind: resolved.ok && resolved.value.disposition === 'denied' ? 'rejected' : 'escalated',
       status: 'WAITING_HUMAN',
@@ -512,6 +523,7 @@ export async function executeApprovedSupervisorActionInTx(
       sqlEpochTag: candidate.task.reeval_epoch_tag,
       attribution: 'missing_or_denied_authority',
     })
+    await recordRoundUsageIfNeeded()
     return { kind: 'rejected', status: 'WAITING_HUMAN', detail: reason }
   }
 
@@ -529,6 +541,7 @@ export async function executeApprovedSupervisorActionInTx(
       sqlEpochTag: candidate.task.reeval_epoch_tag,
       attribution: 'missing_or_denied_authority',
     })
+    await recordRoundUsageIfNeeded()
     return { kind: 'rejected', status: 'WAITING_HUMAN', detail: reason }
   }
 
@@ -570,6 +583,7 @@ export async function executeApprovedSupervisorActionInTx(
           ? 'real_business_tradeoff'
           : 'missing_or_denied_authority',
     })
+    await recordRoundUsageIfNeeded()
     return {
       kind: 'escalated',
       status: 'WAITING_HUMAN',
@@ -646,6 +660,7 @@ export async function executeApprovedSupervisorActionInTx(
       sqlEpochTag: candidate.task.reeval_epoch_tag,
       attribution: 'missing_or_denied_authority',
     })
+    await recordRoundUsageIfNeeded()
     return {
       kind: 'rejected' as const,
       status: 'WAITING_HUMAN',
@@ -1613,13 +1628,7 @@ export async function executeApprovedSupervisorActionInTx(
     )
   }
 
-  if (input.roundUsage !== undefined) {
-    await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
-      attemptId,
-      requestId: currentReq.id,
-      usage: input.roundUsage,
-    })
-  }
+  await recordRoundUsageIfNeeded()
 
   return switchOutcome
 }

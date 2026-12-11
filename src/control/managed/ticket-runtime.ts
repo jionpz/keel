@@ -1682,7 +1682,8 @@ async function runClaimedManagedTicket(
                handoff=COALESCE(handoff,'{}'::jsonb)
                  - 'elevated_review_unavailable' - 'elevated_review_downgrade' - 'redline_downgrade'
                  - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance'
-                 - 'diagnostic_profile_override' - 'execute_checkpoint' - 'active_writer',
+                 - 'diagnostic_profile_override' - 'execute_checkpoint' - 'active_writer'
+                 - 'work_turn_handoff' - 'repeated_failure',
                lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now()
              WHERE id=$1`,
             [claim.task.id, verifyReworkDelta],
@@ -1765,7 +1766,7 @@ async function runClaimedManagedTicket(
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage=$2,
              rework_count=rework_count+$3,
-             handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer') #- '{supervision,active_systemic_fault}') || $4::jsonb,
+             handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer' - 'work_turn_handoff' - 'repeated_failure') #- '{supervision,active_systemic_fault}') || $4::jsonb,
              lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=now() WHERE id=$1`,
           [
@@ -1784,7 +1785,7 @@ async function runClaimedManagedTicket(
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage=$2,
              rework_count=rework_count+$3,
-             handoff=(COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance' - 'diagnostic_profile_override' - 'execute_checkpoint' - 'active_writer') #- '{supervision,active_systemic_fault}',
+             handoff=(COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance' - 'diagnostic_profile_override' - 'execute_checkpoint' - 'active_writer' - 'work_turn_handoff' - 'repeated_failure') #- '{supervision,active_systemic_fault}',
              lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=now() WHERE id=$1`,
           [claim.task.id, nextStage, verifyReworkDelta],
