@@ -77,6 +77,8 @@ export type ExhaustedRunLimit = 'max_turns' | 'budget_usd'
 export interface RepeatedProbe {
   readonly kind: 'workspace_query' | 'same_read_range'
   readonly turns: number
+  /** 连续无进展探测持续时长（毫秒，来自注入单调时钟）；仅诊断用途。 */
+  readonly elapsed_ms?: number
 }
 
 export interface TurnReadRange {
@@ -114,7 +116,11 @@ export interface PartialRunTelemetry {
 
 export type RunResult = (
   | { readonly status: 'SUCCEEDED' | 'CANCELLED' }
-  | { readonly status: 'TIMEOUT'; readonly repeated_probe?: RepeatedProbe }
+  | {
+      readonly status: 'TIMEOUT'
+      readonly repeated_probe?: RepeatedProbe
+      readonly interrupt_reason?: InterruptReason
+    }
   | {
       readonly status: 'FAILED'
       readonly exhausted_limit?: ExhaustedRunLimit

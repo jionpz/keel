@@ -130,7 +130,11 @@ export class ClaudeStreamParser {
     private readonly nowMs: () => number = () => performance.now(),
     workspacePath?: string,
   ) {
-    this.probes = new ClaudeProbeHistory(workspacePath)
+    this.probes = new ClaudeProbeHistory(workspacePath, nowMs)
+  }
+
+  shouldInterruptStalledProbe(limit?: number): boolean {
+    return this.probes.shouldInterruptStalledProbe(limit)
   }
 
   push(chunk: string): ClaudeProgressEvent[] {

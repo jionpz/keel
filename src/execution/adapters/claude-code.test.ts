@@ -31,7 +31,7 @@ import {
   resolveClaudeTools,
   sanitizeClaudeEnv,
 } from './claude-code.js'
-import { parseClaudeStream } from './claude-code-parse.js'
+import { ClaudeStreamParser, parseClaudeStream } from './claude-code-parse.js'
 import { tierOf } from './tier.js'
 
 const FIXTURE = fileURLToPath(
@@ -299,6 +299,124 @@ describe('Claude 执行中的重复只读探测', () => {
         { ...final[1], parent_tool_use_id: 'nested' },
       ]),
     ).toBeNull()
+  })
+
+  it('区分换序与重定向工作区探测、交替重读同一文件，以及持续读取不同文件与正常长验证 (#447)', async () => {
+    // 1. 换序 + 尾随重定向/分号 + 相对/绝对路径归一化交替重读同一 .gitignore -> 记录类别、轮次与单调耗时
+    let clock = 1000
+    const parser = new ClaudeStreamParser(() => {
+      clock += 500
+      return clock
+    }, '/private/ws')
+    const replay = [
+      ...exchange(1, 'Bash', { command: 'pwd; git rev-parse --show-toplevel 2>/dev/null || true' }),
+      ...exchange(2, 'Read', { file_path: '/private/ws/.gitignore' }),
+      ...exchange(3, 'Bash', { command: 'git status --short && pwd && ls -la .' }),
+      ...exchange(4, 'Read', { file_path: '.gitignore' }),
+      ...exchange(5, 'Bash', { command: 'git branch && git symbolic-ref --short HEAD; pwd' }),
+    ]
+    for (const line of replay) parser.push(`${JSON.stringify(line)}\n`)
+    const parsed = parser.end()
+    expect(parsed.repeatedProbe).not.toBeNull()
+    expect(parsed.repeatedProbe?.kind).toBe('workspace_query')
+    expect(parsed.repeatedProbe?.turns).toBe(3)
+    expect(parsed.repeatedProbe?.elapsed_ms).toBeGreaterThan(0)
+
+    // 2. 持续读取不同文件（含相似格式的 sed -n 分范围读取不同文件）-> repeatedProbe 为 null 且写入 read_files
+    const diffReads = new ClaudeStreamParser(() => 0, '/private/ws')
+    const diffEvents = [
+      ...exchange(1, 'Read', { file_path: '/private/ws/src/a.ts', offset: 1, limit: 50 }),
+      ...exchange(2, 'Read', { file_path: '/private/ws/src/b.ts', offset: 1, limit: 50 }),
+      ...exchange(3, 'Bash', { command: "sed -n '1,40p' src/c.ts" }),
+      ...exchange(4, 'Bash', { command: "sed -n '41,80p' src/c.ts" }),
+      ...exchange(5, 'Bash', { command: "sed -n '1,40p' src/d.ts" }),
+    ]
+    for (const line of diffEvents) diffReads.push(`${JSON.stringify(line)}\n`)
+    const diffParsed = diffReads.end()
+    expect(diffParsed.repeatedProbe).toBeNull()
+    expect(diffParsed.turnObservation.read_files).toEqual([
+      { path: 'src/a.ts', range: 'offset=1,limit=50' },
+      { path: 'src/b.ts', range: 'offset=1,limit=50' },
+      { path: 'src/c.ts', range: 'sed:1,40p' },
+      { path: 'src/c.ts', range: 'sed:41,80p' },
+      { path: 'src/d.ts', range: 'sed:1,40p' },
+    ])
+
+    // 3. 连续 12 轮未编辑前的无进展探测流式触发 interrupted('stalled')，保留 partial usage 与 repeated_probe
+    const events12 = [
+      { type: 'system', subtype: 'init', session_id: 'stall-sess' },
+      ...Array.from({ length: 12 }, (_, idx) => {
+        const id = idx + 1
+        return [
+          {
+            type: 'assistant',
+            session_id: 'stall-sess',
+            message: {
+              id: `m-${id}`,
+              usage: { input_tokens: 10, output_tokens: 5 },
+              content: [
+                {
+                  type: 'tool_use',
+                  id: `call-${id}`,
+                  name: 'Bash',
+                  input: { command: id % 2 === 0 ? 'git status && pwd' : 'pwd; ls -la .' },
+                },
+              ],
+            },
+          },
+          {
+            type: 'user',
+            session_id: 'stall-sess',
+            message: {
+              content: [{ type: 'tool_result', tool_use_id: `call-${id}`, content: 'clean' }],
+            },
+          },
+        ]
+      }).flat(),
+    ]
+    let activeChild: (EventEmitter & { pid: number; stdout: Readable; stderr: Readable }) | null =
+      null
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => {
+      const c = activeChild
+      if (c !== null) setImmediate(() => c.emit('close', 143))
+      return true
+    })
+    try {
+      const stalledSpawn = ((_bin: string, _args: readonly string[], _opts: unknown) => {
+        const child = new EventEmitter() as EventEmitter & {
+          pid: number
+          stdout: Readable
+          stderr: Readable
+        }
+        child.pid = 99123
+        child.stdout = new Readable({ read() {} })
+        child.stderr = new Readable({ read() {} })
+        activeChild = child
+        queueMicrotask(() => {
+          for (const e of events12) {
+            child.stdout.push(`${JSON.stringify(e)}\n`)
+          }
+        })
+        return child
+      }) as unknown as typeof spawn
+      const adapter = new ClaudeCodeAdapter({ spawnFn: stalledSpawn, interruptKillTimeoutMs: 5 })
+      const started = await adapter.startRun(spec())
+      if (!started.ok) throw new Error(started.error.detail)
+      const res = await adapter.awaitResult(started.value)
+      expect(res).toMatchObject({
+        ok: true,
+        value: {
+          status: 'TIMEOUT',
+          interrupt_reason: 'stalled',
+          session_ref: 'stall-sess',
+          repeated_probe: { kind: 'workspace_query', turns: 12 },
+          usage: { tokens_in: 120, tokens_out: 60 },
+        },
+      })
+      expect(killSpy).toHaveBeenCalledWith(-99123, 'SIGTERM')
+    } finally {
+      killSpy.mockRestore()
+    }
   })
 })
 

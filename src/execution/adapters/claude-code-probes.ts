@@ -1,46 +1,110 @@
 import type { RepeatedProbe, TurnObservation } from '../../contracts/harness-adapter.js'
-import { sha256Text } from '../../shared/canonical-json.js'
-import { classifyCommandCategory, TurnObservationAccumulator } from './turn-observation.js'
-
-const WORKSPACE_QUERIES = [
-  /^pwd(?:\s+-[LP])?$/,
-  /^ls(?:\s+-[al1]+)?$/,
-  /^git\s+status(?:\s+(?:-[bsu]+|--short|--branch|--porcelain(?:=v[12])?|--untracked-files(?:=(?:no|normal|all))?))*$/,
-  /^git\s+rev-parse\s+(?:--show-toplevel|--show-prefix|--is-inside-work-tree|--abbrev-ref\s+HEAD|HEAD)$/,
-  /^git\s+branch\s+--show-current$/,
-]
+import {
+  buildNormalizedReadSignature,
+  ConsecutiveProbeTracker,
+  classifyCommandCategory,
+  DEFAULT_STALLED_PROBE_TURN_LIMIT,
+  extractShellReadTarget,
+  isWorkspaceQueryCommand,
+  normalizeTurnReadPath,
+  type ProbeTurnClassification,
+  TurnObservationAccumulator,
+} from './turn-observation.js'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function probeKey(block: Record<string, unknown>): string | null {
-  const input = block.input
-  if (!isRecord(input)) return null
-  if (block.name === 'Read' && typeof input.file_path === 'string' && input.file_path !== '') {
+function classifyClaudeToolBlock(
+  block: Record<string, unknown>,
+  atMs: number,
+  workspacePath?: string,
+): Exclude<ProbeTurnClassification, { readonly kind: 'progress' }> | 'progress' | null {
+  const name = typeof block.name === 'string' ? block.name : ''
+  const input = isRecord(block.input) ? block.input : null
+  if (input === null) return null
+
+  if (name === 'Edit' || name === 'Write' || name === 'NotebookEdit') {
+    return 'progress'
+  }
+  if (name === 'Read' && typeof input.file_path === 'string' && input.file_path !== '') {
     const { file_path, offset, limit, pages } = input
     if (offset !== undefined && typeof offset !== 'number') return null
     if (limit !== undefined && typeof limit !== 'number') return null
     if (pages !== undefined && typeof pages !== 'string') return null
-    return sha256Text(JSON.stringify([file_path, offset, limit, pages]))
+    const cleanPath = normalizeTurnReadPath(file_path, workspacePath)
+    if (cleanPath === '') return null
+    return {
+      kind: 'read_or_search',
+      signature: buildNormalizedReadSignature('read', [cleanPath, offset, limit, pages]),
+      atMs,
+    }
   }
-  if (
-    block.name !== 'Bash' ||
-    typeof input.command !== 'string' ||
-    input.run_in_background === true
-  )
-    return null
-  const segments = input.command.trim().split(/&&|;|\n/)
-  return segments.every((part) => WORKSPACE_QUERIES.some((re) => re.test(part.trim())))
-    ? 'workspace'
-    : null
+  if (name === 'Glob' && typeof input.pattern === 'string') {
+    const scope =
+      typeof input.path === 'string' && input.path !== ''
+        ? normalizeTurnReadPath(input.path, workspacePath)
+        : '.'
+    return {
+      kind: 'read_or_search',
+      signature: buildNormalizedReadSignature('glob', [scope, input.pattern]),
+      atMs,
+    }
+  }
+  if (name === 'Grep' && typeof input.pattern === 'string') {
+    const scope =
+      typeof input.path === 'string' && input.path !== ''
+        ? normalizeTurnReadPath(input.path, workspacePath)
+        : typeof input.glob === 'string' && input.glob !== ''
+          ? input.glob
+          : '.'
+    return {
+      kind: 'read_or_search',
+      signature: buildNormalizedReadSignature('grep', [
+        scope,
+        input.pattern,
+        input.output_mode,
+        input['-n'],
+        input.head_limit,
+      ]),
+      atMs,
+    }
+  }
+  if (name === 'Bash' && typeof input.command === 'string' && input.run_in_background !== true) {
+    if (isWorkspaceQueryCommand(input.command)) {
+      return { kind: 'workspace_query', atMs }
+    }
+    const readTarget = extractShellReadTarget(input.command, workspacePath)
+    if (readTarget !== null) {
+      return {
+        kind: 'read_or_search',
+        signature: buildNormalizedReadSignature('read', [readTarget.path, readTarget.range]),
+        atMs,
+      }
+    }
+    return 'progress'
+  }
+  return null
+}
+
+function stableProbeKey(
+  classification:
+    | Exclude<ProbeTurnClassification, { readonly kind: 'progress' }>
+    | 'progress'
+    | null,
+): string | null {
+  if (classification === null || classification === 'progress') return null
+  return classification.kind === 'workspace_query' ? 'workspace' : classification.signature
 }
 
 interface ProbeTurn {
-  session: string
-  call: string
-  key: string | null
+  readonly session: string
+  readonly call: string
+  readonly classification: ReturnType<typeof classifyClaudeToolBlock>
+  readonly createdAtMs: number
+  invalidated: boolean
   succeeded: boolean
+  completedAtMs?: number
 }
 
 export class ClaudeProbeHistory {
@@ -48,7 +112,10 @@ export class ClaudeProbeHistory {
   private readonly calls = new Map<string, ProbeTurn>()
   private readonly observation = new TurnObservationAccumulator()
 
-  constructor(private readonly workspacePath?: string) {}
+  constructor(
+    private readonly workspacePath?: string,
+    private readonly nowMs: () => number = () => 0,
+  ) {}
 
   observeAssistantText(text: string): void {
     this.observation.recordAssistantText(text)
@@ -99,6 +166,10 @@ export class ClaudeProbeHistory {
     }
     if (name === 'Bash' && input !== null && typeof input.command === 'string') {
       this.observation.recordCommandCategory(classifyCommandCategory(input.command))
+      const readTarget = extractShellReadTarget(input.command, this.workspacePath)
+      if (readTarget !== null) {
+        this.observation.recordRead(readTarget.path, readTarget.range, this.workspacePath)
+      }
       return
     }
     if (name !== '') {
@@ -108,18 +179,24 @@ export class ClaudeProbeHistory {
 
   observe(type: string, session: unknown, messageId: unknown, content: unknown): void {
     if (!Array.isArray(content)) return
+    const atMs = this.nowMs()
     for (const block of content) {
       if (!isRecord(block)) continue
       if (type === 'user' && block.type === 'tool_result') {
         const turn = this.calls.get(JSON.stringify([session, block.tool_use_id]))
         if (turn !== undefined) {
-          if (block.is_error === false || block.is_error === undefined) turn.succeeded = true
-          else turn.key = null
+          if (block.is_error === false || block.is_error === undefined) {
+            turn.succeeded = true
+            turn.completedAtMs = atMs
+          } else {
+            turn.invalidated = true
+          }
         }
       } else if (type === 'assistant' && block.type === 'text' && typeof block.text === 'string') {
         this.observation.recordAssistantText(block.text)
       } else if (type === 'assistant' && block.type === 'tool_use') {
         this.recordTurnObservation(block)
+        const classification = classifyClaudeToolBlock(block, atMs, this.workspacePath)
         const message =
           typeof messageId === 'string' && messageId !== ''
             ? JSON.stringify([session, messageId])
@@ -127,7 +204,12 @@ export class ClaudeProbeHistory {
         const call = JSON.stringify([session, block.id])
         const existing = this.turns.get(message)
         if (existing !== undefined) {
-          if (existing.call !== call || existing.key !== probeKey(block)) existing.key = null
+          if (
+            existing.call !== call ||
+            stableProbeKey(existing.classification) !== stableProbeKey(classification)
+          ) {
+            existing.invalidated = true
+          }
           continue
         }
         const known =
@@ -139,15 +221,17 @@ export class ClaudeProbeHistory {
         const turn: ProbeTurn = {
           session: typeof session === 'string' ? session : '',
           call,
-          key: known ? probeKey(block) : null,
+          classification: known ? classification : null,
+          createdAtMs: atMs,
+          invalidated: !known,
           succeeded: false,
         }
         this.turns.set(message, turn)
-        if (turn.key !== null) {
+        if (!turn.invalidated && classification !== null) {
           const previous = this.calls.get(call)
           if (previous !== undefined) {
-            previous.key = null
-            turn.key = null
+            previous.invalidated = true
+            turn.invalidated = true
           }
           this.calls.set(call, turn)
         }
@@ -155,25 +239,42 @@ export class ClaudeProbeHistory {
     }
   }
 
-  longest(): RepeatedProbe | null {
-    let previous: ProbeTurn | undefined
-    let length = 0
-    let best: RepeatedProbe | null = null
+  private evaluate(): {
+    readonly longest: RepeatedProbe | null
+    readonly activeNoProgressTurns: number
+  } {
+    const tracker = new ConsecutiveProbeTracker()
+    let lastSession: string | null = null
     for (const turn of this.turns.values()) {
-      if (turn.key === null || !turn.succeeded) {
-        previous = undefined
+      if (turn.session !== '' && lastSession !== null && turn.session !== lastSession) {
+        tracker.record(lastSession, null)
+      }
+      if (turn.invalidated || !turn.succeeded || turn.classification === null) {
+        tracker.record(turn.session, null)
+        if (turn.session !== '') lastSession = turn.session
         continue
       }
-      length = previous?.key === turn.key && previous.session === turn.session ? length + 1 : 1
-      previous = turn
-      if (length >= 3 && length > (best?.turns ?? 0)) {
-        best = {
-          kind: turn.key === 'workspace' ? 'workspace_query' : 'same_read_range',
-          turns: length,
-        }
+      const eventAt = turn.completedAtMs ?? turn.createdAtMs
+      if (turn.classification === 'progress') {
+        tracker.record(turn.session, { kind: 'progress', atMs: eventAt })
+      } else {
+        tracker.record(turn.session, { ...turn.classification, atMs: eventAt })
       }
+      lastSession = turn.session
     }
-    return best
+    return {
+      longest: tracker.longest(),
+      activeNoProgressTurns: tracker.activeNoProgressTurns(),
+    }
+  }
+
+  shouldInterruptStalledProbe(limit = DEFAULT_STALLED_PROBE_TURN_LIMIT): boolean {
+    if (this.observation.getEditOrWriteCount() > 0) return false
+    return this.evaluate().activeNoProgressTurns >= limit
+  }
+
+  longest(): RepeatedProbe | null {
+    return this.evaluate().longest
   }
 
   snapshot(): TurnObservation {

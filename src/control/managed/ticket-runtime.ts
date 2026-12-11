@@ -677,6 +677,11 @@ async function runClaimedManagedTicket(
       undefined,
       repoCommitPolicy,
       commitPolicyRework,
+      {
+        branch: worktree.value.branch,
+        head: worktree.value.head,
+        clean: worktree.value.clean,
+      },
     ),
   )
   if (context.total_tokens > 60000)
