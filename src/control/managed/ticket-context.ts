@@ -46,6 +46,7 @@ import {
   computeIntakeAutonomyCohortInTx,
   type IntakeAutonomyCohortSnapshot,
 } from './autonomy-evaluation.js'
+import { buildScopedRepoFileMap } from './repo-file-map.js'
 import {
   listWorkflowSpecSupplementsInTx,
   selectActiveSpecSupplementsForContext,
@@ -743,6 +744,14 @@ export async function buildTicketContext(
     inputCommit,
     ...(elevatedReview === undefined ? {} : { elevatedReviewPass: elevatedReview.pass }),
   })
+  const repoFileMap =
+    stage === 'execute'
+      ? await buildScopedRepoFileMap({
+          worktreePath: claim.task.worktree_path,
+          commit: inputCommit,
+          scopePaths: workflowNode?.scope_paths ?? ['*'],
+        })
+      : null
   const snapshot = JSON.stringify({
     ticket: ticketPackage.ticket,
     route: ticketPackage.route,
@@ -1144,6 +1153,18 @@ export async function buildTicketContext(
     ...(ticketPackage.instructions.must_stop === undefined
       ? []
       : [section('must_stop', ticketPackage.instructions.must_stop, 'managed-ticket:must-stop')]),
+    ...(repoFileMap === null
+      ? []
+      : [section('repository_file_map', repoFileMap, 'fixed:ticket/repo-file-map-v1')]),
+    ...(plan.degradations.length === 0
+      ? []
+      : [
+          section(
+            'search_batch_hint',
+            `注意：当前工具规划有 ${plan.degradations.length} 项搜索能力退化为 Shell（如 Bash）；如需检索多关键词或目录，请合并为单次批量 \`rg\` / \`find\` 调用，避免逐文件循环浪费轮次。`,
+            'fixed:ticket/search-batch-hint-v1',
+          ),
+        ]),
     {
       ...section('facts', snapshot, `managed-ticket:${claim.task.id}/attempt:${claim.attempt}`),
       source_kind: 'artifact' as const,

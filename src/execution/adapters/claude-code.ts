@@ -116,7 +116,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       version: 'unknown',
       tier: tierOf(CLAUDE_CAPABILITIES),
       capabilities: CLAUDE_CAPABILITIES,
-      tool_inventory: this.opts.toolInventory ?? CLAUDE_TOOL_INVENTORY_2_1_314,
+      tool_inventory: this.opts.toolInventory ?? CLAUDE_TOOL_INVENTORY_2_1_337,
       cost_basis: 'estimated',
       limits: { max_input_bytes: null, max_wall_clock_s: null },
     }
@@ -146,7 +146,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
 
     const tools = resolveClaudeTools(
       spec.permissions.allowed_tools,
-      this.opts.toolInventory ?? CLAUDE_TOOL_INVENTORY_2_1_314,
+      this.opts.toolInventory ?? CLAUDE_TOOL_INVENTORY_2_1_337,
       this.opts.allowShellFallback ?? false,
     )
     if (!tools.ok) return err(tools.error)
@@ -394,7 +394,7 @@ export function buildClaudeArgv(spec: RunSpec, opts: ClaudeArgvOpts = {}): strin
       ? [...opts.tools]
       : requireClaudeTools(
           spec.permissions.allowed_tools,
-          opts.toolInventory ?? CLAUDE_TOOL_INVENTORY_2_1_314,
+          opts.toolInventory ?? CLAUDE_TOOL_INVENTORY_2_1_337,
           opts.allowShellFallback ?? false,
         )
   if (tools.length === 0) {
@@ -435,7 +435,40 @@ export function buildClaudeArgv(spec: RunSpec, opts: ClaudeArgvOpts = {}): strin
 }
 
 /**
- * claude 2.1.314 实测的可用工具清单（`system.init.tools`）。
+ * claude 2.1.337 实测的可用工具清单（`system.init.tools` 含原生 Grep / Glob，无独立 LS）。
+ */
+export const CLAUDE_TOOL_INVENTORY_2_1_337: readonly string[] = [
+  'Task',
+  'Bash',
+  'CronCreate',
+  'CronDelete',
+  'CronList',
+  'DesignSync',
+  'Edit',
+  'EnterWorktree',
+  'ExitWorktree',
+  'Glob',
+  'Grep',
+  'ListAgents',
+  'LSP',
+  'Monitor',
+  'NotebookEdit',
+  'PushNotification',
+  'Read',
+  'ReportFindings',
+  'ScheduleWakeup',
+  'SendMessage',
+  'Skill',
+  'TaskStop',
+  'ToolSearch',
+  'WebFetch',
+  'WebSearch',
+  'Workflow',
+  'Write',
+]
+
+/**
+ * claude 2.1.314 历史可用工具清单（留作兼容回退基线测试用）。
  *
  * 不含 Grep / Glob / Agent：因此 `grep` / `find` / `ls` 回退 `Bash` 并获得 shell，
  * 不是只读；`delegate` 按清单选 `Task` 或 `Agent`。
@@ -480,7 +513,7 @@ const CLAUDE_TOOL_ALIASES: Readonly<Record<string, string>> = {
 const CLAUDE_SEARCH_ALIASES: Readonly<Record<string, readonly string[]>> = {
   grep: ['Grep'],
   find: ['Glob'],
-  ls: ['LS'],
+  ls: ['LS', 'Glob'],
 }
 
 type ClaudeToolResolution =
@@ -516,7 +549,7 @@ function resolveClaudeToolName(
 
 export function resolveClaudeTools(
   tools: readonly string[],
-  inventory: readonly string[] = CLAUDE_TOOL_INVENTORY_2_1_314,
+  inventory: readonly string[] = CLAUDE_TOOL_INVENTORY_2_1_337,
   allowShellFallback = false,
 ): Result<readonly string[]> {
   const out: string[] = []

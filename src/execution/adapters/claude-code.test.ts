@@ -22,6 +22,7 @@ import {
   CLAUDE_CAPABILITIES,
   CLAUDE_SHELL_FALLBACK_TOOLS,
   CLAUDE_TOOL_INVENTORY_2_1_314,
+  CLAUDE_TOOL_INVENTORY_2_1_337,
   ClaudeCodeAdapter,
   claudeAuthMissingDetail,
   envCredentialName,
@@ -553,12 +554,25 @@ describe('工具清单 toolInventory 与授权边界（2026-11-10 claude 2.1.314
     )
   })
 
-  it('grep / find / ls 默认拒绝，必须显式允许 Bash 回退', () => {
+  it('grep / find / ls 在 2.1.337 默认清单下原生直通 Grep / Glob；旧 2.1.314 清单才需 allowShellFallback 回退 Bash', () => {
+    expect(CLAUDE_TOOL_INVENTORY_2_1_337).toContain('Grep')
+    expect(CLAUDE_TOOL_INVENTORY_2_1_337).toContain('Glob')
+    expect(toolsOf(toolsArgv(['grep', 'find', 'ls'], 'manual'))).toBe('Grep,Glob')
+    expect(toolsArgv(['grep', 'find', 'ls'], 'manual')).not.toContain('Bash')
+
     expect(CLAUDE_SHELL_FALLBACK_TOOLS).toEqual(['grep', 'find', 'ls'])
     for (const tool of CLAUDE_SHELL_FALLBACK_TOOLS) {
-      expect(() => toolsArgv([tool], 'manual')).toThrow(/allowShellFallback/)
-      expect(toolsArgv([tool], 'manual', true)).toContain('Bash')
-      expect(toolsArgv([tool], 'manual', true)).not.toContain(tool)
+      expect(() =>
+        buildClaudeArgv(spec({ permissions: { allowed_tools: [tool], mode: 'manual' } }), {
+          toolInventory: CLAUDE_TOOL_INVENTORY_2_1_314,
+        }),
+      ).toThrow(/allowShellFallback/)
+      const fallbackArgv = buildClaudeArgv(
+        spec({ permissions: { allowed_tools: [tool], mode: 'manual' } }),
+        { toolInventory: CLAUDE_TOOL_INVENTORY_2_1_314, allowShellFallback: true },
+      )
+      expect(fallbackArgv).toContain('Bash')
+      expect(fallbackArgv).not.toContain(tool)
     }
   })
 
