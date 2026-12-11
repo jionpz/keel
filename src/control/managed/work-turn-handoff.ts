@@ -193,6 +193,11 @@ export function readWorkTurnHandoffFromHandoff(handoff: unknown): WorkTurnHandof
         ? {
             kind: raw.repeated_probe.kind,
             turns: raw.repeated_probe.turns,
+            ...(typeof raw.repeated_probe.elapsed_ms === 'number' &&
+            Number.isFinite(raw.repeated_probe.elapsed_ms) &&
+            raw.repeated_probe.elapsed_ms >= 0
+              ? { elapsed_ms: raw.repeated_probe.elapsed_ms }
+              : {}),
           }
         : null,
     read_files: parseReadRangesArray(raw.read_files),

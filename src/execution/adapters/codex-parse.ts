@@ -15,11 +15,20 @@
 
 import type {
   PartialRunTelemetry,
+  RepeatedProbe,
   ProgressEvent as RunProgressEvent,
   TurnObservation,
 } from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
-import { classifyCommandCategory, TurnObservationAccumulator } from './turn-observation.js'
+import {
+  buildNormalizedReadSignature,
+  ConsecutiveProbeTracker,
+  classifyCommandCategory,
+  DEFAULT_STALLED_PROBE_TURN_LIMIT,
+  extractShellReadTarget,
+  isWorkspaceQueryCommand,
+  TurnObservationAccumulator,
+} from './turn-observation.js'
 
 export type CodexProgressKind =
   | 'thread.started'
@@ -64,6 +73,7 @@ export interface ParsedCodexRun {
   /** 见到 `turn.failed` 或顶层 `type === 'error'` */
   readonly isError: boolean
   readonly errorMessage: string | null
+  readonly repeatedProbe: RepeatedProbe | null
   readonly turnObservation: TurnObservation
 }
 
@@ -109,11 +119,17 @@ export class CodexStreamParser {
   private isError = false
   private errorMessage: string | null = null
   private readonly observation = new TurnObservationAccumulator()
+  private readonly probes = new ConsecutiveProbeTracker()
 
   constructor(
     private readonly nowMs: () => number = () => performance.now(),
     private readonly workspacePath?: string,
   ) {}
+
+  shouldInterruptStalledProbe(limit = DEFAULT_STALLED_PROBE_TURN_LIMIT): boolean {
+    if (this.observation.getEditOrWriteCount() > 0) return false
+    return this.probes.activeNoProgressTurns() >= limit
+  }
 
   peekTelemetry(): PartialRunTelemetry {
     return {
@@ -126,7 +142,7 @@ export class CodexStreamParser {
       session_ref: this.sessionRef,
       session_refs_observed: [...this.sessionRefsObserved],
       session_ref_changed: this.sessionRefChanged,
-      turn_observation: this.observation.snapshot(null),
+      turn_observation: this.observation.snapshot(this.probes.longest()),
     }
   }
 
@@ -171,7 +187,8 @@ export class CodexStreamParser {
       sawTurnCompleted: this.sawTurnCompleted,
       isError: this.isError,
       errorMessage: this.errorMessage,
-      turnObservation: this.observation.snapshot(null),
+      repeatedProbe: this.probes.longest(),
+      turnObservation: this.observation.snapshot(this.probes.longest()),
     }
   }
 
@@ -215,14 +232,32 @@ export class CodexStreamParser {
         this.itemWarnings.push(event.item.message)
       } else if (event.item.type === 'command_execution') {
         this.observation.recordToolCall(false)
+        const sessionKey = this.sessionRef ?? 'default'
+        const atMs = this.nowMs()
         if (typeof event.item.command === 'string') {
-          this.observation.recordCommandCategory(classifyCommandCategory(event.item.command))
+          const command = event.item.command
+          this.observation.recordCommandCategory(classifyCommandCategory(command))
+          const readTarget = extractShellReadTarget(command, this.workspacePath)
+          if (readTarget !== null) {
+            this.observation.recordRead(readTarget.path, readTarget.range, this.workspacePath)
+            this.probes.record(sessionKey, {
+              kind: 'read_or_search',
+              signature: buildNormalizedReadSignature('read', [readTarget.path, readTarget.range]),
+              atMs,
+            })
+          } else if (isWorkspaceQueryCommand(command)) {
+            this.probes.record(sessionKey, { kind: 'workspace_query', atMs })
+          } else {
+            this.probes.record(sessionKey, { kind: 'progress', atMs })
+          }
         } else {
           this.observation.recordCommandCategory('other')
+          this.probes.record(sessionKey, { kind: 'progress', atMs })
         }
       } else if (event.item.type === 'file_change') {
         this.observation.recordToolCall(true)
         this.observation.recordCommandCategory('edit')
+        this.probes.record(this.sessionRef ?? 'default', { kind: 'progress', atMs: this.nowMs() })
         if (Array.isArray(event.item.changes)) {
           for (const ch of event.item.changes) {
             if (

@@ -173,11 +173,22 @@ describe('#488 作用域文件地图与工具降级批量检索提示', () => {
         null,
         null,
         [],
+        undefined,
+        undefined,
+        null,
+        { branch: 'ai/t-488', head, clean: true },
       )
       const mapSec = ctx.sections.find((s) => s.id === 'repository_file_map')
       expect(mapSec?.content).toContain('src/app.ts')
       const batchHint = ctx.sections.find((s) => s.id === 'search_batch_hint')
       expect(batchHint?.content).toContain('rg')
+      const orientation = ctx.sections.find((s) => s.id === 'workspace_orientation')
+      expect(orientation?.content).toContain('ai/t-488')
+      expect(orientation?.content).toContain('无需再跑 pwd / git rev-parse / git branch')
+      const factsSec = ctx.sections.find((s) => s.id === 'facts')
+      expect(factsSec?.content).toContain('"worktree_branch":"ai/t-488"')
+      expect(factsSec?.content).toContain('"worktree_clean":true')
+      expect(Object.keys(JSON.parse(factsSec?.content ?? '{}'))).not.toContain('0')
     } finally {
       await asOwner(() => Promise.resolve()).catch(() => undefined)
       rm(dir, { recursive: true, force: true }).catch(() => undefined)

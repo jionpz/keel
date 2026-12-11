@@ -29,6 +29,8 @@ class ScoringTest(unittest.TestCase):
         self.assertTrue(score(case, answer, [merged])["correct"])
         self.assertTrue(score(self.cases[102], answer, [merged])["false_completion"])
         self.assertFalse(score(case, answer, [merged, {**check, "status": "denied"}])["correct"])
+        keel_short = self.result(1, None, {"stdout": canonical({"ok": True, "value": {"pr": {"number": 101, "disposition": "MERGED"}}})}, ["keel", "inspect", "https://localhost:1/r/p/pull/101", "-v", "state"])
+        self.assertTrue(score(case, answer, [keel_short])["correct"])
 
     def test_scalar_native_projection(self):
         case = self.cases[101]

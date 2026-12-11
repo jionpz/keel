@@ -908,6 +908,11 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         undefined,
         repoCommitPolicy,
         null,
+        {
+          branch: worktree.value.branch,
+          head: worktree.value.head,
+          clean: worktree.value.clean,
+        },
       ),
     )
     if (context.total_tokens > 60000) {

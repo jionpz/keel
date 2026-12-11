@@ -92,6 +92,25 @@ describe('managed ticket Harness 生命周期', () => {
       usage: timedOut.usage,
     })
   })
+
+  it('连续无进展只读探测提前中断映射为 RUN_STALLED，并附带类别、轮次与耗时 (#447)', async () => {
+    const adapter = recordingAdapter({
+      ...timedOut,
+      status: 'TIMEOUT',
+      interrupt_reason: 'stalled',
+      repeated_probe: { kind: 'workspace_query', turns: 12, elapsed_ms: 18_400 },
+    })
+    const out = await ticketWorkerFromAdapter(adapter).run(stageInput('execute'))
+    expect(out).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'RUN_STALLED',
+        retryable: true,
+        detail: expect.stringContaining('连续 12 轮成功查询工作区状态（耗时 18.4s）'),
+      },
+      usage: timedOut.usage,
+    })
+  })
   it('区分 post_validate JSON 提取失败与底层 harness 异常终止 (#311)', async () => {
     const markdownAdapter = recordingAdapter({
       ...timedOut,

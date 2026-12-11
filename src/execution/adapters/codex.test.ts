@@ -4,6 +4,7 @@ import { Readable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import type { ProgressEvent, RunSpec } from '../../contracts/harness-adapter.js'
 import { buildCodexArgv, CodexAdapter } from './codex.js'
+import { parseCodexStream } from './codex-parse.js'
 
 function spec(over: Partial<RunSpec> = {}): RunSpec {
   return {
@@ -284,5 +285,51 @@ describe('CodexAdapter', () => {
       last_assistant_text: 'partial progress',
       repeated_probe: null,
     })
+  })
+
+  it('Codex 解析器提取只读命令文件路径，并在重复工作区查询后写入 repeated_probe (#447)', () => {
+    const diffReads = parseCodexStream(
+      [
+        JSON.stringify({ type: 'thread.started', thread_id: 'thr_reads' }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'command_execution', command: "sed -n '1,30p' src/a.ts" },
+        }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'command_execution', command: 'cat src/b.ts' },
+        }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'command_execution', command: 'pnpm run check' },
+        }),
+        JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }),
+      ].join('\n'),
+    )
+    expect(diffReads.repeatedProbe).toBeNull()
+    expect(diffReads.turnObservation.read_files).toEqual([
+      { path: 'src/a.ts', range: 'sed:1,30p' },
+      { path: 'src/b.ts' },
+    ])
+
+    const probed = parseCodexStream(
+      [
+        JSON.stringify({ type: 'thread.started', thread_id: 'thr_loop' }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'command_execution', command: 'pwd && git status --short' },
+        }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'command_execution', command: 'git rev-parse --show-toplevel; pwd' },
+        }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'command_execution', command: 'git branch --show-current' },
+        }),
+        JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }),
+      ].join('\n'),
+    )
+    expect(probed.repeatedProbe).toEqual({ kind: 'workspace_query', turns: 3 })
   })
 })

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import type { GitPushResult } from '../../contracts/git-push.js'
 import type {
   ManagedActionKind,
   ManagedActionOutboxClaim,
@@ -599,6 +600,100 @@ export async function getLastSucceededPushHeadSha(
     return row.rows[0]?.head_sha ?? null
   }
   return client === undefined ? asRole('keel_control', run) : run(client)
+}
+
+const VALID_HEX_SHA40 = /^[a-f0-9]{40}$/
+
+/**
+ * 列出同一 `(taskId, headBranch)` 上本工单已知（已完成推送或经安全漂移采纳）的全部合法远端 HEAD SHA，
+ * 按最近优先去重返回，供 Git 推送守卫校验单向 fast-forward。
+ */
+export async function listKnownBranchPushHeadShas(
+  taskId: string,
+  headBranch: string,
+  excludeIntentId: string | null,
+  client?: PoolClient,
+): Promise<readonly string[]> {
+  const run = async (c: PoolClient): Promise<readonly string[]> => {
+    const outboxRows = await c.query<{ head_sha: string }>(
+      `SELECT i.head_sha
+       FROM managed_action_outbox o
+       JOIN managed_action_intent i ON i.id=o.action_intent_id
+       WHERE i.task_id=$1 AND i.action='push_and_pr' AND i.head_branch=$2
+         AND ($3::uuid IS NULL OR i.id<>$3::uuid)
+         AND (
+           o.status='SUCCEEDED'
+           OR o.result->'push'->>'head_sha' = i.head_sha
+         )
+       ORDER BY o.updated_at DESC, o.created_at DESC`,
+      [taskId, headBranch, excludeIntentId],
+    )
+    const driftRows = await c.query<{ adopted_head: string | null }>(
+      `SELECT payload->>'adoptedHeadSha' AS adopted_head
+       FROM managed_ticket_event
+       WHERE task_id=$1 AND type='ManagedHeadDriftAdopted'
+       ORDER BY seq DESC`,
+      [taskId],
+    )
+    const seen = new Set<string>()
+    for (const row of outboxRows.rows) {
+      if (VALID_HEX_SHA40.test(row.head_sha)) seen.add(row.head_sha)
+    }
+    for (const row of driftRows.rows) {
+      if (typeof row.adopted_head === 'string' && VALID_HEX_SHA40.test(row.adopted_head)) {
+        seen.add(row.adopted_head)
+      }
+    }
+    return [...seen]
+  }
+  return client === undefined ? asRole('keel_control', run) : run(client)
+}
+
+/**
+ * 在 `git push` 成功写入远端分支之后、`createPullRequest` 之前持久化本次推送回执，
+ * 避免 PR 创建失败/超时后后续返工提交无法识别已推送的远端祖先。
+ */
+export async function recordActionPushSucceeded(
+  claim: ManagedActionOutboxClaim,
+  permit: ManagedExecutionPermit,
+  pushResult: GitPushResult,
+  now: string,
+): Promise<Result<ManagedActionOutboxRecord>> {
+  return asRole('keel_control', async (c) => {
+    const updated = await c.query<Record<string, unknown>>(
+      `UPDATE managed_action_outbox
+       SET result = COALESCE(result, '{}'::jsonb) || jsonb_build_object(
+             'push',
+             jsonb_build_object(
+               'head_sha', $2::text,
+               'created', $3::boolean,
+               'pushed_at', $1::text
+             )
+           ),
+           updated_at = $1::timestamptz
+       WHERE id=$4 AND status='EXECUTING' AND permit_id=$5 AND fence=$6
+       RETURNING *`,
+      [
+        now,
+        pushResult.headSha,
+        pushResult.created,
+        claim.outbox.id,
+        permit.id,
+        permit.fencing_token,
+      ],
+    )
+    if (updated.rows[0] === undefined) {
+      return err(makeError('CONFLICT', 'action outbox fence 不匹配，拒绝记录推送回执'))
+    }
+    await ticketEvent(c, claim.intent.task_id, 'ManagedActionPushCompleted', {
+      outboxId: claim.outbox.id,
+      permitId: permit.id,
+      headBranch: claim.intent.head_branch,
+      headSha: pushResult.headSha,
+      created: pushResult.created,
+    })
+    return ok(outboxRow(updated.rows[0]))
+  })
 }
 
 export async function claimActionOutbox(now: string): Promise<ManagedActionOutboxClaim | null> {

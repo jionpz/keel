@@ -153,6 +153,9 @@ export class CodexAdapter extends BaseCliHarnessAdapter<CodexRunState> {
       (p) => progress.onSpawn(p, state, true),
       (chunk) => {
         for (const event of parser.push(chunk)) progress.emit(event)
+        if (!state.aborted && parser.shouldInterruptStalledProbe()) {
+          void this.interrupt(state.handle, 'stalled')
+        }
       },
       this.opts.env,
     )
@@ -161,7 +164,12 @@ export class CodexAdapter extends BaseCliHarnessAdapter<CodexRunState> {
 
     if (state.aborted) {
       const parsed = parser.end()
+      const probe = parsed.repeatedProbe === null ? {} : { repeated_probe: parsed.repeatedProbe }
       return ok({
+        ...probe,
+        ...(state.timeout && state.interruptReason !== undefined
+          ? { interrupt_reason: state.interruptReason }
+          : {}),
         status: state.timeout ? 'TIMEOUT' : 'CANCELLED',
         text: null,
         proposals: [],

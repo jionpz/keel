@@ -2,6 +2,7 @@ import { makeError, type Result, type ResultWithUsage } from '../contracts/error
 import type {
   HarnessAdapter,
   PartialRunTelemetry,
+  RepeatedProbe,
   RunHandle,
   RunHooks,
   RunResult,
@@ -47,6 +48,17 @@ const ROLE_MAP: Readonly<Record<string, RoleId>> = {
 /** managed ticket 的 tool-policy role → RunRef.role；未知值按 Developer 解释。 */
 export function roleForTicketRole(role: string): RoleId {
   return ROLE_MAP[role] ?? 'Developer'
+}
+
+function formatRepeatedProbeDetail(probe: RepeatedProbe): string {
+  const action = probe.kind === 'workspace_query' ? '查询工作区状态' : '读取同一文件范围'
+  const elapsed =
+    typeof probe.elapsed_ms === 'number' &&
+    Number.isFinite(probe.elapsed_ms) &&
+    probe.elapsed_ms > 0
+      ? `（耗时 ${(probe.elapsed_ms / 1000).toFixed(1)}s）`
+      : ''
+  return `本次执行曾连续 ${probe.turns} 轮成功${action}${elapsed}。`
 }
 
 const STAGE_MAP = {
@@ -155,12 +167,15 @@ async function runStructured<T>(
     )
     if (result === null) {
       const telemetry = adapter.peekRunTelemetry?.(started.value) ?? null
+      const baseDetail = signal?.aborted ? `${label} 控制层已撤回执行` : `${label} wall clock`
+      const probe = telemetry?.turn_observation?.repeated_probe ?? null
+      const detail =
+        !signal?.aborted && probe !== null
+          ? `${baseDetail}。${formatRepeatedProbeDetail(probe)}`
+          : baseDetail
       return {
         ok: false,
-        error: makeError(
-          signal?.aborted ? 'PROTOCOL_ERROR' : 'RUN_TIMEOUT',
-          signal?.aborted ? `${label} 控制层已撤回执行` : `${label} wall clock`,
-        ),
+        error: makeError(signal?.aborted ? 'PROTOCOL_ERROR' : 'RUN_TIMEOUT', detail),
         usage: telemetry?.usage ?? ZERO_USAGE,
         provenance: baseProvenance(telemetry),
       }
@@ -177,9 +192,17 @@ async function runStructured<T>(
     const provenance = baseProvenance(result.value)
     if (result.value.status !== 'SUCCEEDED') {
       const limit = result.value.status === 'FAILED' ? result.value.exhausted_limit : undefined
+      const isStalled =
+        result.value.status === 'TIMEOUT' && result.value.interrupt_reason === 'stalled'
       let error = makeError(
-        result.value.status === 'TIMEOUT' ? 'RUN_TIMEOUT' : 'PROTOCOL_ERROR',
-        `${label} harness ${result.value.status}`,
+        isStalled
+          ? 'RUN_STALLED'
+          : result.value.status === 'TIMEOUT'
+            ? 'RUN_TIMEOUT'
+            : 'PROTOCOL_ERROR',
+        isStalled
+          ? `${label} 连续无进展只读探测已提前终止`
+          : `${label} harness ${result.value.status}`,
       )
       if (limit === 'max_turns')
         error = makeError(
@@ -190,16 +213,12 @@ async function runStructured<T>(
         )
       if (limit === 'budget_usd')
         error = makeError('BUDGET_EXCEEDED', `${label} 达到原生执行费用上限`)
-      if (
-        (result.value.status === 'TIMEOUT' || limit === 'max_turns') &&
+      const probe =
         'repeated_probe' in result.value
-      ) {
-        const probe = result.value.repeated_probe
-        const action = probe.kind === 'workspace_query' ? '查询工作区状态' : '读取同一文件范围'
-        error = makeError(
-          error.kind,
-          `${error.detail}。本次执行曾连续 ${probe.turns} 轮成功${action}。`,
-        )
+          ? result.value.repeated_probe
+          : result.value.turn_observation?.repeated_probe
+      if ((result.value.status === 'TIMEOUT' || limit === 'max_turns') && probe != null) {
+        error = makeError(error.kind, `${error.detail}。${formatRepeatedProbeDetail(probe)}`)
       }
       return {
         ok: false,

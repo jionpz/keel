@@ -213,6 +213,9 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       (p) => progress.onSpawn(p, state, true),
       (chunk) => {
         for (const event of parser.push(chunk)) progress.emit(event)
+        if (!state.aborted && parser.shouldInterruptStalledProbe()) {
+          void this.interrupt(state.handle, 'stalled')
+        }
       },
       this.opts.env,
     )
@@ -236,7 +239,14 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
     const probe = parsed.repeatedProbe === null ? {} : { repeated_probe: parsed.repeatedProbe }
     if (state.aborted)
       return state.timeout
-        ? ok({ ...receipt, ...probe, status: 'TIMEOUT' })
+        ? ok({
+            ...receipt,
+            ...probe,
+            status: 'TIMEOUT',
+            ...(state.interruptReason === undefined
+              ? {}
+              : { interrupt_reason: state.interruptReason }),
+          })
         : ok({ ...receipt, status: 'CANCELLED' })
     if (parsed.exhaustedLimit !== null)
       return ok({ ...receipt, ...probe, status: 'FAILED', exhausted_limit: parsed.exhaustedLimit })

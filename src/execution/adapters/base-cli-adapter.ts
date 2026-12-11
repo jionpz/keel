@@ -51,6 +51,8 @@ export interface CliRunState {
   aborted: boolean
   /** reason='timeout' 或 'stalled' 时置为 true —— awaitResult 区分 TIMEOUT 与 CANCELLED */
   timeout: boolean
+  /** 记录 interrupt 触发原因（例如 'timeout' vs 'stalled'）。 */
+  interruptReason?: InterruptReason | undefined
   /** 已 spawn 的子进程 —— interrupt 需要它按进程组整组终止 */
   proc: ChildProcess | null
   /** interrupt 阶段登记的 SIGKILL 兜底定时器，子进程提前退出时立即撤销，防止 PGID 复用误伤。 */
@@ -277,6 +279,7 @@ export abstract class BaseCliHarnessAdapter<TState extends CliRunState = CliRunS
     }
     state.aborted = true
     state.timeout = reason === 'timeout' || reason === 'stalled'
+    state.interruptReason = reason
     const proc = state.proc
     if (proc === null || proc.pid === undefined) return ok(undefined)
     const group = -proc.pid

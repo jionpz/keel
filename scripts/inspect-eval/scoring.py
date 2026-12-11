@@ -84,7 +84,7 @@ def evidence_nodes(event):
 def source_kind(event):
     args = call_args(event)
     argv = args.get("argv", [])
-    if event.get("name") == "keel_inspect_work" or argv[:3] == ["keel", "work", "inspect"]:
+    if event.get("name") == "keel_inspect_work" or argv[:3] == ["keel", "work", "inspect"] or argv[:2] == ["keel", "inspect"]:
         return "keel"
     if argv[:3] == ["gh", "pr", "view"]:
         return "view"

@@ -37,15 +37,16 @@ import {
   getActionIntent,
   getActionOutbox,
   getActionOutboxMergeSlotBinding,
-  getLastSucceededPushHeadSha,
   getManagedActionTask,
   getRepoBinding,
   issuePermit,
+  listKnownBranchPushHeadShas,
   listUncertainActions,
   markActionExecuting,
   markReconciledFailure,
   markReconciledRetry,
   markReconciledSuccess,
+  recordActionPushSucceeded,
   requeueMergeTaskOnLostSlot,
   settleActionFailure,
   settleActionSuccess,
@@ -68,6 +69,7 @@ import {
 import {
   diffDigest,
   inspectTicketWorktree,
+  isAncestor,
   resolveSemanticCommitMessage,
 } from './ticket-workspace.js'
 
@@ -1048,17 +1050,19 @@ async function executeClaim(
   if (!acquired.ok) return acquired.response
   const { permit, worktreePath } = acquired
 
-  const previousHeadSha = await getLastSucceededPushHeadSha(
+  const knownParentShas = await listKnownBranchPushHeadShas(
     claim.intent.task_id,
     claim.intent.head_branch,
     claim.intent.id,
   )
+  const previousHeadSha = knownParentShas[0]
   const push = await deps.push.push({
     worktreePath,
     remoteUrl: claim.intent.remote_url,
     headBranch: claim.intent.head_branch,
     headSha: claim.intent.head_sha,
-    ...(previousHeadSha === null ? {} : { expectedParentSha: previousHeadSha }),
+    ...(previousHeadSha === undefined ? {} : { expectedParentSha: previousHeadSha }),
+    ...(knownParentShas.length === 0 ? {} : { expectedParentShas: knownParentShas }),
   })
   if (!push.ok) {
     const status = definiteFailure(push.error.kind) ? 'FAILED' : 'UNCERTAIN'
@@ -1092,6 +1096,18 @@ async function executeClaim(
     const settled = await settleActionFailure(claim, permit, 'FAILED', detail, now)
     if (!settled.ok) return settled
     return ok(result(claim, settled.value.status, { error: detail }))
+  }
+  const recordedPush = await recordActionPushSucceeded(claim, permit, push.value, now)
+  if (!recordedPush.ok) {
+    const settled = await settleActionFailure(
+      claim,
+      permit,
+      'UNCERTAIN',
+      recordedPush.error.detail,
+      now,
+    )
+    if (!settled.ok) return settled
+    return ok(result(claim, settled.value.status, { error: recordedPush.error.detail }))
   }
 
   const beforePr = await revalidate(claim, now, permit)
@@ -1287,12 +1303,17 @@ async function reconcileClaim(
     if (!retried.ok) return retried
     return ok(result(claim, retried.value.status))
   }
-  const previousHeadSha = await getLastSucceededPushHeadSha(
+  const knownParentShas = await listKnownBranchPushHeadShas(
     claim.intent.task_id,
     claim.intent.head_branch,
     claim.intent.id,
   )
-  if (previousHeadSha !== null && inspect.value.headSha === previousHeadSha) {
+  if (
+    inspect.value.headSha !== null &&
+    inspect.value.headSha !== claim.intent.head_sha &&
+    knownParentShas.includes(inspect.value.headSha) &&
+    (await isAncestor(task.worktree_path, inspect.value.headSha, claim.intent.head_sha))
+  ) {
     const retried = await markReconciledRetry(
       claim,
       '远端分支仍指向前序提交；新提交尚未推送，安全重排',
