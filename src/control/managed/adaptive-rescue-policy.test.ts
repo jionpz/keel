@@ -628,4 +628,167 @@ describe('adaptive-rescue-policy 纯策略单测 (#377)', () => {
     expect(fourthReobserve.kind).toBe('exhausted')
     expect(fourthReobserve.exit_condition).toBe('same_strategy_no_progress_limit')
   })
+
+  it('#485 high_autonomy 经验阈值降为软信号：救援超 6 次且同策略 2 次失败仍有未试策略时允许继续，仅三条底线/策略耗尽终结；conservative 保持硬上限', () => {
+    const fp = 'fp-soft-signal'
+    const history: AdaptiveRescueHistoryEntry[] = [
+      {
+        request_id: 'r1',
+        fault_fingerprint: fp,
+        strategy_fingerprint: computeStrategyFingerprint({
+          faultFingerprint: fp,
+          action: 'rework',
+        }),
+        progress_fingerprint: 'p1',
+        action: 'rework',
+        effective: false,
+      },
+      {
+        request_id: 'r2',
+        fault_fingerprint: fp,
+        strategy_fingerprint: computeStrategyFingerprint({
+          faultFingerprint: fp,
+          action: 'rework',
+        }),
+        progress_fingerprint: 'p2',
+        action: 'rework',
+        effective: false,
+      },
+      {
+        request_id: 'r3',
+        fault_fingerprint: fp,
+        strategy_fingerprint: computeStrategyFingerprint({
+          faultFingerprint: fp,
+          action: 'targeted_investigate',
+        }),
+        progress_fingerprint: 'p3',
+        action: 'targeted_investigate',
+        effective: false,
+      },
+      {
+        request_id: 'r4',
+        fault_fingerprint: fp,
+        strategy_fingerprint: computeStrategyFingerprint({
+          faultFingerprint: fp,
+          action: 'targeted_investigate',
+        }),
+        progress_fingerprint: 'p4',
+        action: 'targeted_investigate',
+        effective: false,
+      },
+      {
+        request_id: 'r5',
+        fault_fingerprint: fp,
+        strategy_fingerprint: computeStrategyFingerprint({
+          faultFingerprint: fp,
+          action: 'cooldown_reschedule',
+        }),
+        progress_fingerprint: 'p5',
+        action: 'cooldown_reschedule',
+        effective: false,
+      },
+      {
+        request_id: 'r6',
+        fault_fingerprint: fp,
+        strategy_fingerprint: computeStrategyFingerprint({
+          faultFingerprint: fp,
+          action: 'cooldown_reschedule',
+        }),
+        progress_fingerprint: 'p6',
+        action: 'cooldown_reschedule',
+        effective: false,
+      },
+      {
+        request_id: 'r7',
+        fault_fingerprint: fp,
+        strategy_fingerprint: computeStrategyFingerprint({
+          faultFingerprint: fp,
+          action: 'switch_diagnostic_profile',
+          diagnosticProfile: 'alt-1',
+        }),
+        progress_fingerprint: 'p7',
+        action: 'switch_diagnostic_profile',
+        effective: false,
+      },
+    ]
+
+    // high_autonomy + >6 rescues + >4h active duration + 仍有未耗尽策略 (switch_diagnostic_profile 第2次 / revise_plan_split) -> allow + soft_signals
+    const highAllow = evaluateAdaptiveRescueBudget({
+      faultClass: 'stalled_execution',
+      faultFingerprint: fp,
+      history,
+      ledger: baseLedger({
+        supervisory_rescue_count: 7,
+        elapsed_ms: 5 * 3_600_000,
+        active_execution_ms: 5 * 3_600_000,
+      }),
+      ownerHardCaps: baseCaps({
+        maxCostUsd: null,
+        maxTokens: null,
+        maxDurationMs: DEFAULT_ADAPTIVE_RESCUE_POLICY.defaultMaxDurationMs,
+        explicitMaxDurationMs: null,
+      }),
+      verifiedExperience: [],
+      priority: 'normal',
+      allowedProfilesCount: 2,
+      canSplitWorkflow: true,
+      autonomyPreset: 'high_autonomy',
+      hasAdoptableCommit: false,
+      worktreeNeedsReset: false,
+    })
+    expect(highAllow.kind).toBe('allow')
+    expect(highAllow.soft_signals?.length).toBeGreaterThanOrEqual(3)
+
+    // 同策略 rework 已连续 2 次无进展，若模型仍执意提议 rework 则确定性拒绝
+    const highRejectDup = evaluateAdaptiveRescueBudget({
+      faultClass: 'stalled_execution',
+      faultFingerprint: fp,
+      history,
+      ledger: baseLedger({ supervisory_rescue_count: 7 }),
+      ownerHardCaps: baseCaps({
+        maxCostUsd: null,
+        maxTokens: null,
+        maxDurationMs: DEFAULT_ADAPTIVE_RESCUE_POLICY.defaultMaxDurationMs,
+        explicitMaxDurationMs: null,
+      }),
+      verifiedExperience: [],
+      priority: 'normal',
+      allowedProfilesCount: 2,
+      canSplitWorkflow: true,
+      autonomyPreset: 'high_autonomy',
+      hasAdoptableCommit: false,
+      worktreeNeedsReset: false,
+      proposedAction: 'rework',
+      proposedStrategyFingerprint: computeStrategyFingerprint({
+        faultFingerprint: fp,
+        action: 'rework',
+      }),
+    })
+    expect(highRejectDup.kind).toBe('exhausted')
+    expect(highRejectDup.exit_condition).toBe('same_strategy_no_progress_limit')
+
+    // conservative 预设保持旧经验硬上限（>4h 立即 exhausted）
+    const conservativeStop = evaluateAdaptiveRescueBudget({
+      faultClass: 'stalled_execution',
+      faultFingerprint: fp,
+      history,
+      ledger: baseLedger({
+        supervisory_rescue_count: 7,
+        elapsed_ms: 5 * 3_600_000,
+        active_execution_ms: 5 * 3_600_000,
+      }),
+      ownerHardCaps: baseCaps({
+        maxCostUsd: null,
+        maxTokens: null,
+        maxDurationMs: DEFAULT_ADAPTIVE_RESCUE_POLICY.defaultMaxDurationMs,
+        explicitMaxDurationMs: null,
+      }),
+      verifiedExperience: [],
+      priority: 'normal',
+      allowedProfilesCount: 2,
+      canSplitWorkflow: true,
+      autonomyPreset: 'conservative',
+    })
+    expect(conservativeStop.kind).toBe('exhausted')
+  })
 })

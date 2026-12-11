@@ -452,6 +452,14 @@ export async function tickTianwenSupervisor(
           ? { exhausted: false as const }
           : evaluateOwnerBudgetGate(ownerBudgetCaps, ownerRootUsage)
 
+      const repoBinding = await getRepoBinding(task.repo_id, c)
+      const autonomyPreset: 'high_autonomy' | 'conservative' =
+        repoBinding?.autonomy_preset === 'high_autonomy' ? 'high_autonomy' : 'conservative'
+      const hasAdoptableCommit = candidate.assessment?.kind === 'adoptable_commit'
+      const worktreeNeedsReset =
+        candidate.assessment?.kind === 'drifted' ||
+        candidate.assessment?.kind === 'adoptable_commit'
+
       const budgetDecision = evaluateAdaptiveRescueBudget({
         faultClass: inferInitialFaultClass(
           candidate.anomaly,
@@ -465,6 +473,8 @@ export async function tickTianwenSupervisor(
         priority,
         allowedProfilesCount: allowedProfiles.length,
         canSplitWorkflow: workflowNode !== null,
+        autonomyPreset,
+        ...(candidate.assessment === null ? {} : { hasAdoptableCommit, worktreeNeedsReset }),
         config: adaptiveCfg,
       })
 
@@ -685,6 +695,13 @@ export async function tickTianwenSupervisor(
           source: 'tianwen_supervisor',
         })
         currentStatus = 'PAUSED'
+      } else if (currentStatus === 'READY') {
+        assertManagedTicketStatusTransition(currentStatus, 'PAUSED', 'PauseTicket')
+        await c.query(
+          `UPDATE managed_ticket_task SET status='PAUSED', lease_token=NULL, lease_until=NULL, updated_at=$2 WHERE id=$1`,
+          [task.id, prepTime],
+        )
+        currentStatus = 'PAUSED'
       }
 
       const originalError = prevFailover?.original_error ?? task.last_error
@@ -813,6 +830,7 @@ export async function tickTianwenSupervisor(
       return {
         kind: 'ready' as const,
         task,
+        autonomyPreset,
         request: opened.value,
         controlGeneration: nextGen,
         currentProgress,

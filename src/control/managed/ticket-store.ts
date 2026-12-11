@@ -10,6 +10,7 @@ import { asRole } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import {
+  deriveRepoExplicitMaxAttempts,
   deriveRepoOwnerBudgetCaps,
   evaluateOwnerBudgetGate,
   OWNER_BUDGET_EXHAUSTED_PREFIX,
@@ -396,6 +397,34 @@ export async function claimManagedTicketTask(
       }
 
       if (task.attempts >= task.max_attempts) {
+        const repoRow = (
+          await c.query<{ autonomy_preset: string }>(
+            'SELECT autonomy_preset FROM repo WHERE id=$1',
+            [task.repo_id],
+          )
+        ).rows[0]
+        const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, now)
+        if (repoRow?.autonomy_preset === 'high_autonomy' && explicitMaxAttempts === null) {
+          assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
+          const pauseError = `ATTEMPT_LIMIT_REACHED: 阶段尝试次数已达当前切片上限（${task.attempts}/${task.max_attempts}），转交天问切换策略`
+          const nextGen = Number(task.control_generation) + 1
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 last_error=$3, updated_at=$4
+             WHERE id=$1`,
+            [task.id, nextGen, pauseError, now],
+          )
+          await ticketEvent(c, task.id, 'ManagedTicketPaused', {
+            code: 'ATTEMPT_LIMIT_REACHED',
+            reason: pauseError,
+            attempts: task.attempts,
+            maxAttempts: task.max_attempts,
+            controlGeneration: nextGen,
+          })
+          if (taskId !== undefined) return null
+          continue
+        }
         assertManagedTicketStatusTransition(task.status, 'FAILED', 'FailTicket')
         await c.query(
           `UPDATE managed_ticket_task SET status='FAILED',last_error='managed ticket attempt budget exhausted',

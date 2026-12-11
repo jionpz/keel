@@ -559,6 +559,14 @@ export interface StatsAutonomyActionableItem {
   readonly reason: string
 }
 
+export interface StatsAutonomyRescueIncident {
+  readonly incident_id: string
+  readonly task_id: string
+  readonly fault_type: string
+  readonly resolved_without_human: boolean
+  readonly causal_chain: string
+}
+
 export interface StatsAutonomyParentDelivery {
   readonly workflows: {
     readonly total: number
@@ -656,6 +664,7 @@ export interface StatsAutonomySummary {
   readonly next_steps: readonly string[]
   readonly improvement_backlog?: readonly StatsAutonomyImprovementItem[]
   readonly actionable_human_items: readonly StatsAutonomyActionableItem[]
+  readonly rescue_incidents?: readonly StatsAutonomyRescueIncident[]
 }
 
 export interface StatsRuntimeIdentity {

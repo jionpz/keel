@@ -22,7 +22,10 @@ import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { ManagedTicketDecisionRunner } from '../contracts/managed.js'
 import { queryRepoQueueStatusWithQuery } from '../control/intake-visibility.js'
-import { evaluateAutonomyWithQuery } from '../control/managed/autonomy-evaluation.js'
+import {
+  evaluateAutonomyWithQuery,
+  formatRescueCausalChain,
+} from '../control/managed/autonomy-evaluation.js'
 import { reconcileManagedPullRequest } from '../control/managed/check-reconcile.js'
 import {
   answerCheckReobservation,
@@ -1576,6 +1579,13 @@ export function createConsoleHandler(
                   next_steps: autonomyReport.next_steps,
                   improvement_backlog: autonomyReport.improvement_backlog.slice(0, 5),
                   actionable_human_items: autonomyReport.actionable_human_items,
+                  rescue_incidents: autonomyReport.rescue_incidents.slice(-10).map((inc) => ({
+                    incident_id: inc.incident_id,
+                    task_id: inc.task_id,
+                    fault_type: inc.fault_type,
+                    resolved_without_human: inc.resolved_without_human,
+                    causal_chain: formatRescueCausalChain(inc),
+                  })),
                 },
               }),
           generated_at: new Date().toISOString(),

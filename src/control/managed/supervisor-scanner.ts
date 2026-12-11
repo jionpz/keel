@@ -155,6 +155,7 @@ export interface CandidateTaskRow extends ManagedTicketTask {
   readonly last_heartbeat_at: unknown
   readonly has_manual_pause_event: boolean
   readonly reeval_epoch_tag: string
+  readonly repo_autonomy_preset?: string
   readonly anomaly_bucket: string
   readonly cursor_updated_at: string
 }
@@ -568,6 +569,18 @@ export async function selectAnomalyCandidates(
             AND pending_decision_id IS NULL
             AND NOT has_inflight_outbox
             AND updated_at <= ref_now - ($11::double precision * interval '1 millisecond') THEN 'pr_ready_stall'
+          WHEN status = 'READY'
+            AND COALESCE(
+              handoff ? 'repeated_failure'
+              AND (handoff->'repeated_failure'->>'detected_at_generation') ~ '^[0-9]+$'
+              AND (handoff->'repeated_failure'->>'detected_at_generation')::int = control_generation,
+              false
+            )
+            AND NOT (
+              pending_decision_id IS NOT NULL
+              AND active_request_status IN ('OPEN', 'PROCESSING', 'WAITING_HUMAN')
+              AND (active_request_expires_at IS NULL OR active_request_expires_at > ref_now)
+            ) THEN 'ready_repeated_failure'
           WHEN status = 'READY' AND attempts >= max_attempts THEN 'ready_budget_exhausted'
           WHEN status = 'PAUSED' AND (
             pending_decision_id IS NULL
@@ -716,12 +729,13 @@ export async function selectAnomalyCandidates(
     let worktreeAnomalyKind: 'adoptable_commit' | 'drifted' | 'missing_worktree' | null = null
     let recentFailedStageCount = 0
 
-    if (row.status === 'PAUSED') {
+    if (row.status === 'PAUSED' || row.anomaly_bucket === 'ready_repeated_failure') {
       assessment = await assessTicketResumeWorktree(c, row)
       if (
-        assessment.kind === 'adoptable_commit' ||
-        assessment.kind === 'drifted' ||
-        assessment.kind === 'missing_worktree'
+        row.status === 'PAUSED' &&
+        (assessment.kind === 'adoptable_commit' ||
+          assessment.kind === 'drifted' ||
+          assessment.kind === 'missing_worktree')
       ) {
         worktreeAnomalyKind = assessment.kind
       }
@@ -767,6 +781,7 @@ export async function selectAnomalyCandidates(
         hasManualPauseEvent: row.has_manual_pause_event,
         worktreeAnomalyKind,
         recentFailedStageCount,
+        controlGeneration: Number(row.control_generation),
         waitingHumanReevalEligible: row.anomaly_bucket === 'waiting_human_reeval',
       },
       refNowIso,

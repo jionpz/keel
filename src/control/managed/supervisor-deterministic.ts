@@ -15,6 +15,8 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import { asRole } from '../../fact/db.js'
 import { reconcileUncertainActions } from './action-gateway.js'
 import { expireExecutingActions } from './action-store.js'
+import { deriveOwnerHardBudgetCaps } from './adaptive-rescue-policy.js'
+import { readRepoDelegationPoliciesInTx } from './budget-evidence.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
 import {
@@ -356,6 +358,17 @@ export async function tryDeterministicRecovery(
           return false
         }
         if (Number(locked.attempts) < Number(locked.max_attempts)) return false
+        if (candidate.task.repo_autonomy_preset === 'high_autonomy' && deps.decide !== undefined) {
+          const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+          const ownerCaps = deriveOwnerHardBudgetCaps({
+            allPolicies: policies,
+            now,
+            taskMaxAttempts: Number(locked.max_attempts),
+          })
+          if (ownerCaps.policyAvailable && (ownerCaps.explicitMaxAttempts ?? null) === null) {
+            return false
+          }
+        }
         assertManagedTicketStatusTransition(locked.status, 'FAILED', 'FailTicket')
         const nextGen = Number(locked.control_generation) + 1
         const detail = 'managed ticket attempt budget exhausted'
@@ -499,6 +512,17 @@ export async function tryDeterministicRecovery(
         Number(locked.attempts) < Number(locked.max_attempts)
       ) {
         return false
+      }
+      if (candidate.task.repo_autonomy_preset === 'high_autonomy' && deps.decide !== undefined) {
+        const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+        const ownerCaps = deriveOwnerHardBudgetCaps({
+          allPolicies: policies,
+          now,
+          taskMaxAttempts: Number(locked.max_attempts),
+        })
+        if (ownerCaps.policyAvailable && (ownerCaps.explicitMaxAttempts ?? null) === null) {
+          return false
+        }
       }
       assertManagedTicketStatusTransition(locked.status, 'FAILED', 'FailTicket')
       const nextGen = Number(locked.control_generation) + 1

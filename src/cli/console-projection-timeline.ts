@@ -2,6 +2,7 @@
  * 控制台服务端纯投影辅助：状态文案、工作流请求拆解、阶段收据、时间线事件与关键节点群聊流。
  */
 
+import { supervisorActionLabel, supervisorTriggerLabel } from '../shared/rescue-causality-labels.js'
 import type {
   ConsoleMeta,
   DecisionRequestRecord,
@@ -1797,15 +1798,78 @@ export function buildTicketChatMessages(
           : {}),
       })
     } else if (ev.type === 'ManagedTicketPaused') {
+      const code = textOf(p.code)
+      const isSystemPause = code !== null && code.trim().length > 0
+      if (isSystemPause) {
+        messages.push({
+          id: `chat-ev-${ev.seq}`,
+          senderKind: 'tianwen',
+          senderName: '天问',
+          stageTag: code === 'OWNER_BUDGET_EXHAUSTED' ? '预算暂停' : '自动暂停',
+          timeIso,
+          text: textOf(p.reason)
+            ? `${supervisorTriggerLabel(code)}：${textOf(p.reason)}`
+            : `已暂停任务（${supervisorTriggerLabel(code)}）。`,
+          tone: 'warning',
+        })
+      } else {
+        messages.push({
+          id: `chat-ev-${ev.seq}`,
+          senderKind: 'human',
+          senderName: '我',
+          stageTag: '人工控制',
+          timeIso,
+          text: textOf(p.reason) ? `暂停执行（${textOf(p.reason)}）` : '已暂停任务执行。',
+          isMe: true,
+          tone: 'neutral',
+        })
+      }
+    } else if (ev.type === 'ManagedSupervisorActionExecuted') {
+      const reqId = textOf(p.requestId)
+      const diagEv = [...events]
+        .reverse()
+        .find(
+          (cand) =>
+            cand.seq < ev.seq &&
+            (cand.type === 'ManagedSupervisorDiagnosed' ||
+              cand.type === 'ManagedSupervisorStarted') &&
+            (reqId === null || textOf(cand.payload?.requestId) === reqId),
+        )
+      const triggerRaw =
+        textOf(p.anomaly) ?? textOf(diagEv?.payload?.anomaly) ?? textOf(p.faultClass)
+      const triggerLabel = supervisorTriggerLabel(triggerRaw)
+      const actionRaw = textOf(p.action)
+      const actionLabel = supervisorActionLabel(actionRaw)
+      const outcomeEv = events.find(
+        (cand) =>
+          cand.seq > ev.seq &&
+          cand.type === 'ManagedSupervisorOutcomeTracked' &&
+          (reqId === null || textOf(cand.payload?.requestId) === reqId),
+      )
+      const terminalStatus = textOf(p.terminalStatus)
+      const completedAfter = events.some(
+        (cand) => cand.seq > ev.seq && cand.type === 'ManagedTicketCompleted',
+      )
+      const outcomeLabel =
+        terminalStatus === 'FAILED'
+          ? '诚实终结 (FAILED)'
+          : terminalStatus === 'CANCELLED'
+            ? '隔离取消 (CANCELLED)'
+            : outcomeEv !== undefined
+              ? outcomeEv.payload?.effective === true
+                ? '确认有效进展'
+                : '暂未见效，继续评估'
+              : completedAfter
+                ? '已恢复交付'
+                : '已派发恢复执行'
       messages.push({
         id: `chat-ev-${ev.seq}`,
-        senderKind: 'human',
-        senderName: '我',
-        stageTag: '人工控制',
+        senderKind: 'tianwen',
+        senderName: '天问',
+        stageTag: '天问换策',
         timeIso,
-        text: textOf(p.reason) ? `暂停执行（${textOf(p.reason)}）` : '已暂停任务执行。',
-        isMe: true,
-        tone: 'neutral',
+        text: `${triggerLabel} → ${actionLabel} → ${outcomeLabel}`,
+        tone: terminalStatus === 'FAILED' || terminalStatus === 'CANCELLED' ? 'danger' : 'warning',
       })
     } else if (ev.type === 'ManagedTicketResumed') {
       messages.push({

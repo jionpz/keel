@@ -21,6 +21,7 @@ import type {
 } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import {
+  type AutonomyPreset,
   effectiveProtectedPaths,
   HIGH_AUTONOMY_SENSITIVE_CODE_PATHS,
   matchesProtectedPath,
@@ -67,6 +68,7 @@ import {
   escalateTaskForHumanInTx,
   invalidateNodeEvidenceIfBound,
   stampSupervisorEscalationAttributionInTx,
+  terminateTaskNonBusinessInTx,
 } from './supervisor-human-reeval.js'
 import {
   type SelectedAnomalyCandidate,
@@ -213,6 +215,12 @@ export function buildSanitizedDiagnosisContext(input: {
             },
             selection_rationale: input.adaptiveGuidance.budget_decision.selection_rationale,
             exit_condition: input.adaptiveGuidance.budget_decision.exit_condition,
+            ...(input.adaptiveGuidance.budget_decision.soft_signals === undefined
+              ? {}
+              : { soft_signals: input.adaptiveGuidance.budget_decision.soft_signals }),
+            exhausted_strategies: input.adaptiveGuidance.budget_decision.ranked_candidates
+              .filter((r) => r.already_exhausted)
+              .map((r) => r.action),
             ranked_candidates: input.adaptiveGuidance.budget_decision.ranked_candidates,
             verified_recovery_experience: input.adaptiveGuidance.verified_recovery_experience,
           },
@@ -276,6 +284,7 @@ export async function executeApprovedSupervisorActionInTx(
     readonly candidate: SelectedAnomalyCandidate
     readonly prepared: {
       readonly task: ManagedTicketTask
+      readonly autonomyPreset: AutonomyPreset
       readonly request: DecisionRequest
       readonly controlGeneration: number
       readonly currentProgress: ProgressEvidenceSnapshot
@@ -350,14 +359,21 @@ export async function executeApprovedSupervisorActionInTx(
     }
   }
 
-  // 若 rework/targeted 需要且策略上限允许 +1 次阶段额度，在 savepoint 内临时提供 1 次额度，若接纳被拒立即回滚
+  // 若非终结/升级动作需要继续运行而 attempts 已达当前 max_attempts：
+  // high_autonomy 无显式 max_attempts 封顶时自动扩展 4 次切片额度；有显式上限或 conservative 时严格受所有者上限约束
   let grantedAttemptWithinPolicy = false
   const policies = await listDelegationPoliciesInTx(c, locked.repo_id)
-  const supervisorRuleMaxAttempts = policies
+  const delegatedSupervisorRules = policies
     .filter((p) => p.revoked_at === undefined && p.superseded_by === undefined)
     .flatMap((p) => p.rules)
     .filter((r) => r.actions.includes(SUPERVISOR_ACTION_CATEGORY) && r.mode === 'delegated')
-    .reduce<number>((max, r) => Math.max(max, r.budget_limits.max_attempts ?? 0), 0)
+  const explicitSupervisorMaxAttempts = delegatedSupervisorRules.reduce<number | null>(
+    (max, r) =>
+      r.budget_limits.max_attempts === undefined
+        ? max
+        : Math.max(max ?? 0, r.budget_limits.max_attempts),
+    null,
+  )
   const classExtraBudget =
     plan === undefined
       ? 0
@@ -366,20 +382,36 @@ export async function executeApprovedSupervisorActionInTx(
     plan === undefined
       ? 0
       : Math.min(plan.rescue_budget.max_extra_stage_attempts ?? 0, classExtraBudget)
+  const isResumableRescueAction =
+    plan !== undefined &&
+    !['isolate_cancel', 'terminate_failed', 'escalate_human'].includes(plan.recommended_action)
 
   await c.query('SAVEPOINT keel_supervisor_before_accept')
-  if (
-    plan !== undefined &&
-    (plan.recommended_action === 'rework' || plan.recommended_action === 'targeted_investigate') &&
-    boundedRequestedExtra > 0 &&
-    locked.attempts >= locked.max_attempts &&
-    supervisorRuleMaxAttempts >= locked.attempts + 1
-  ) {
-    await c.query(`UPDATE managed_ticket_task SET max_attempts=$2 WHERE id=$1`, [
-      locked.id,
-      locked.attempts + 1,
-    ])
-    grantedAttemptWithinPolicy = true
+  if (isResumableRescueAction && locked.attempts >= locked.max_attempts) {
+    let nextMaxAttempts: number | null = null
+    if (prepared.autonomyPreset === 'high_autonomy') {
+      const desired = Math.max(locked.max_attempts, locked.attempts + 4)
+      if (explicitSupervisorMaxAttempts === null) {
+        nextMaxAttempts = desired
+      } else if (explicitSupervisorMaxAttempts >= locked.attempts + 1) {
+        nextMaxAttempts = Math.min(desired, explicitSupervisorMaxAttempts)
+      }
+    } else if (
+      (plan.recommended_action === 'rework' ||
+        plan.recommended_action === 'targeted_investigate') &&
+      boundedRequestedExtra > 0 &&
+      explicitSupervisorMaxAttempts !== null &&
+      explicitSupervisorMaxAttempts >= locked.attempts + 1
+    ) {
+      nextMaxAttempts = locked.attempts + 1
+    }
+    if (nextMaxAttempts !== null && nextMaxAttempts > locked.max_attempts) {
+      await c.query(`UPDATE managed_ticket_task SET max_attempts=$2 WHERE id=$1`, [
+        locked.id,
+        nextMaxAttempts,
+      ])
+      grantedAttemptWithinPolicy = true
+    }
   }
 
   const settleSupervision = readSupervisionState(locked.handoff)
@@ -395,7 +427,8 @@ export async function executeApprovedSupervisorActionInTx(
   const unobservableCap = Math.max(0, prepared.adaptiveCfg.maxUnobservableBudgetRescues ?? 1)
   const effectiveRescuesUsed =
     settleBudgetState.ledger.supervisory_rescue_count + settleBudgetState.ledger.inherited_rescues
-  const allowConservativeUnobservableBudget = effectiveRescuesUsed < unobservableCap
+  const allowConservativeUnobservableBudget =
+    prepared.autonomyPreset === 'high_autonomy' || effectiveRescuesUsed < unobservableCap
 
   const resolved = await resolveTianwenProposalInTx(
     c,
@@ -502,6 +535,7 @@ export async function executeApprovedSupervisorActionInTx(
   await ticketEvent(c, locked.id, 'ManagedSupervisorDiagnosed', {
     requestId: currentReq.id,
     revision: currentReq.revision,
+    anomaly: candidate.anomaly,
     faultClass: plan.fault_class,
     rootCauseCode: plan.root_cause_code,
     recommendedAction: plan.recommended_action,
@@ -562,6 +596,9 @@ export async function executeApprovedSupervisorActionInTx(
       : { replanKeys: plan.replan_spec.sub_tickets.map((s) => s.key) }),
   })
   const settleWorkflowNode = await workflowNodeForTicketInTx(c, locked.id)
+  const hasAdoptableCommit = candidate.assessment?.kind === 'adoptable_commit'
+  const worktreeNeedsReset =
+    candidate.assessment?.kind === 'drifted' || candidate.assessment?.kind === 'adoptable_commit'
   const settleBudget = evaluateAdaptiveRescueBudget({
     faultClass: plan.fault_class,
     faultFingerprint: prepared.stableFaultFingerprint,
@@ -572,6 +609,8 @@ export async function executeApprovedSupervisorActionInTx(
     priority: 'normal',
     allowedProfilesCount: input.allowedProfiles.length,
     canSplitWorkflow: settleWorkflowNode !== null,
+    autonomyPreset: prepared.autonomyPreset,
+    ...(candidate.assessment === null ? {} : { hasAdoptableCommit, worktreeNeedsReset }),
     proposedAction: plan.recommended_action,
     proposedStrategyFingerprint: strategyFingerprint,
     modelRequestedMaxRescues: plan.rescue_budget.max_rescue_attempts,
@@ -1398,6 +1437,24 @@ export async function executeApprovedSupervisorActionInTx(
       case 'isolate_cancel':
       case 'terminate_failed': {
         const targetStatus = plan.recommended_action === 'isolate_cancel' ? 'CANCELLED' : 'FAILED'
+        if (
+          prepared.autonomyPreset === 'high_autonomy' &&
+          plan.recommended_action === 'terminate_failed'
+        ) {
+          const allApplicableExhausted =
+            settleBudget.soft_signals?.includes('all_applicable_strategies_exhausted') === true ||
+            (settleBudget.ranked_candidates.length > 0 &&
+              settleBudget.ranked_candidates.every((r) => r.already_exhausted))
+          const declaredIrrecoverable =
+            /impossible|irrecoverable|contradict|external|不可恢复|不可自动恢复|无法解决|矛盾/i.test(
+              `${plan.diagnosis} ${plan.root_cause_code}`,
+            ) || plan.fault_class === 'business_or_redline_stop'
+          if (!allApplicableExhausted && settleHistory.length === 0 && !declaredIrrecoverable) {
+            return rejectActionWithAudit(
+              '高自治下尚有未尝试恢复策略且未声明不可恢复根因，拒绝首次即终结为 FAILED',
+            )
+          }
+        }
         await blockPendingActionsInTx(
           c,
           locked.id,
@@ -1414,25 +1471,52 @@ export async function executeApprovedSupervisorActionInTx(
           `${targetStatus === 'CANCELLED' ? 'SUPERVISOR_ISOLATED' : 'SUPERVISOR_TERMINATED'}: ${plan.diagnosis}`,
           1500,
         )
-        await c.query(
-          `UPDATE managed_ticket_task
-           SET status=$2, pending_decision_id=NULL, pending_decision_revision=NULL,
-               control_generation=$3, lease_token=NULL, lease_until=NULL, last_error=$4,
-               handoff=$6::jsonb, updated_at=$5
-           WHERE id=$1`,
-          [
-            locked.id,
-            targetStatus,
-            nextGen,
-            terminalError,
-            settleTime,
-            mergeSupervisionHandoffJson(locked.handoff, { clearFailover: true }),
-          ],
-        )
-        await moveWorkflowNodeAndSyncInTx(c, locked.id, targetStatus, terminalError, settleTime)
+        if (targetStatus === 'FAILED') {
+          await terminateTaskNonBusinessInTx(c, locked, {
+            exitMeta: {
+              attribution: 'no_feasible_path',
+              code: 'SUPERVISOR_TERMINATED',
+              reason: terminalError,
+              retry_condition: 'operator_fix_or_new_task_after_root_cause_resolved',
+              next_retry_at: null,
+              cooldown_attempts: 0,
+              exited_at: settleTime,
+            },
+            lastError: terminalError,
+            isolateReason: terminalError,
+            now: settleTime,
+            nextGeneration: nextGen,
+            clearActiveRescue: true,
+            clearFailover: true,
+            trigger: 'supervisor_terminate_failed',
+          })
+        } else {
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status=$2, pending_decision_id=NULL, pending_decision_revision=NULL,
+                 control_generation=$3, lease_token=NULL, lease_until=NULL, last_error=$4,
+                 handoff=$6::jsonb, updated_at=$5
+             WHERE id=$1`,
+            [
+              locked.id,
+              targetStatus,
+              nextGen,
+              terminalError,
+              settleTime,
+              mergeSupervisionHandoffJson(locked.handoff, {
+                clearFailover: true,
+                clearRepeatedFailure: true,
+              }),
+            ],
+          )
+          await moveWorkflowNodeAndSyncInTx(c, locked.id, targetStatus, terminalError, settleTime)
+        }
         await ticketEvent(c, locked.id, 'ManagedSupervisorActionExecuted', {
           action: plan.recommended_action,
           terminalStatus: targetStatus,
+          anomaly: candidate.anomaly,
+          faultClass: plan.fault_class,
+          rootCauseCode: plan.root_cause_code,
           requestId: currentReq.id,
           controlGeneration: nextGen,
         })

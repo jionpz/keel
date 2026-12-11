@@ -15,6 +15,10 @@ import type { PoolClient } from 'pg'
 import { asRole } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import type { AutonomyPreset } from '../../shared/redline-policy.js'
+import {
+  supervisorActionLabel,
+  supervisorTriggerLabel,
+} from '../../shared/rescue-causality-labels.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import {
   type AuditActionIntentRow,
@@ -1002,6 +1006,9 @@ function classifyAsOfCategory(input: {
     const hasWaitHumanReq = input.pendingDecisionId !== null
     if (isSystemicWait || isAdaptiveWait || hasWaitHumanReq) {
       return 'in_progress'
+    }
+    if (errText.startsWith('OWNER_BUDGET_EXHAUSTED:')) {
+      return 'waiting_human'
     }
     return isManualOperatorPauseEvent(input.lastError, input.eventsAsOf)
       ? 'waiting_human'
@@ -2710,6 +2717,25 @@ function formatMergedOriginalIssues(metrics: MergedOriginalIssueMetrics): string
   ]
 }
 
+/** 将单条天问救援故障事件格式化为「触发原因 → 天问动作 → 结果」因果链。 */
+export function formatRescueCausalChain(incident: RescueIncidentRecord): string {
+  const trigger = supervisorTriggerLabel(incident.fault_type)
+  const actions =
+    incident.attempts.length > 0
+      ? incident.attempts.map((a) => supervisorActionLabel(a.action)).join(' → ')
+      : '天问诊断'
+  const result = incident.resolved_without_human
+    ? '已恢复交付'
+    : incident.attempts.some((a) => a.action === 'terminate_failed')
+      ? '诚实终结 (FAILED)'
+      : incident.attempts.some((a) => a.action === 'isolate_cancel')
+        ? '隔离取消 (CANCELLED)'
+        : incident.resolved_at !== null
+          ? '已恢复（含人工）'
+          : '恢复验证中'
+  return `${trigger} → ${actions} → ${result}`
+}
+
 export function formatAutonomyReportText(report: AutonomyEvaluationReport): string {
   const auth = report.cohorts.authorized_cohort
   const all = report.cohorts.all_tasks
@@ -2758,6 +2784,12 @@ export function formatAutonomyReportText(report: AutonomyEvaluationReport): stri
       )
     }
   }
+  if (report.rescue_incidents.length > 0) {
+    lines.push(`天问救援轨迹 (${report.rescue_incidents.length}):`)
+    for (const inc of report.rescue_incidents.slice(-10)) {
+      lines.push(`  - [task=${inc.task_id}] ${formatRescueCausalChain(inc)}`)
+    }
+  }
   return lines.join('\n')
 }
 
@@ -2799,6 +2831,15 @@ export function formatAutonomyTrialReportMarkdown(report: AutonomyEvaluationRepo
     `- **统计说明**：${prov.statistical_note}`,
     `- **按各自接单目标的父工作流与外部 Issue 交付**：workflows=${report.parent_delivery.workflows.delivered_unattended}/${report.parent_delivery.workflows.matured}，external_issues=${report.parent_delivery.external_issues.delivered_unattended}/${report.parent_delivery.external_issues.matured}`,
     `- **救援因果统计**：按故障 incident=${auth.auto_rescue.per_incident.succeeded}/${auth.auto_rescue.per_incident.total}，按次 attempt=${auth.auto_rescue.per_attempt.succeeded}/${auth.auto_rescue.per_attempt.total}，恢复延迟 P50/P95=${auth.recovery_latency_ms.p50_ms ?? '—'}/${auth.recovery_latency_ms.p95_ms ?? '—'} ms`,
+    ...(report.rescue_incidents.length > 0
+      ? [
+          ``,
+          `## 天问救援轨迹`,
+          ...report.rescue_incidents
+            .slice(-10)
+            .map((inc) => `- [task=${inc.task_id}] ${formatRescueCausalChain(inc)}`),
+        ]
+      : []),
     ``,
     `## 阻塞项与下一步`,
     ...(report.blockers.length > 0 ? report.blockers.map((b) => `- [阻塞] ${b}`) : ['- 无阻塞项']),

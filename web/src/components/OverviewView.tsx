@@ -150,9 +150,13 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
     stuckCount === 0 && unauthorizedCount === 0 && bypassCount === 0 && unknownEvidenceCount === 0
   const rescueRateText = cohort.auto_rescue.rate === null ? '—' : fmtPct(cohort.auto_rescue.rate)
   const backlog = autonomy.improvement_backlog ?? []
+  const rescueIncidents = autonomy.rescue_incidents ?? []
   const provenance = autonomy.provenance_and_coverage
   const hasDiagnostics =
-    autonomy.blockers.length > 0 || backlog.length > 0 || autonomy.next_steps.length > 0
+    autonomy.blockers.length > 0 ||
+    backlog.length > 0 ||
+    autonomy.next_steps.length > 0 ||
+    rescueIncidents.length > 0
 
   return (
     <section className="keel-autonomy-panel" data-testid="autonomy-readiness-panel">
@@ -293,6 +297,17 @@ function AutonomyReadinessPanel({ autonomy }: { readonly autonomy: StatsAutonomy
                     <span className="mono">{item.reason_key}</span>（{item.count} 次，可避免{' '}
                     {item.avoidable_count} 次）— {item.suggested_action}
                   </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {rescueIncidents.length > 0 && (
+            <div className="keel-autonomy-detail-col">
+              <div className="keel-autonomy-detail-label">天问自动救援轨迹</div>
+              <ul className="keel-autonomy-list">
+                {rescueIncidents.slice(-10).map((inc) => (
+                  <li key={inc.incident_id}>{inc.causal_chain}</li>
                 ))}
               </ul>
             </div>

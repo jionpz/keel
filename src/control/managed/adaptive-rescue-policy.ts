@@ -11,7 +11,7 @@
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
-import { matchesProtectedPath } from '../../shared/redline-policy.js'
+import { type AutonomyPreset, matchesProtectedPath } from '../../shared/redline-policy.js'
 import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
 import {
   filterActiveDelegationPolicies,
@@ -143,7 +143,9 @@ export interface OwnerHardBudgetCaps {
   readonly maxCostUsd: number | null
   readonly maxTokens: number | null
   readonly maxAttempts: number | null
+  readonly explicitMaxAttempts?: number | null
   readonly maxDurationMs: number | null
+  readonly explicitMaxDurationMs?: number | null
   readonly maxConcurrentRescuesPerRepo: number
   readonly absoluteMaxRescuesPerTask: number
   readonly maxTotalRecoveryActions: number
@@ -290,6 +292,7 @@ export interface AdaptiveBudgetDecision {
   readonly selection_rationale: string
   readonly exit_condition: string
   readonly ranked_candidates: readonly RankedStrategyCandidate[]
+  readonly soft_signals?: readonly string[]
 }
 
 export interface ReplanSubTicketInput {
@@ -712,6 +715,8 @@ export function rankRecoveryStrategies(input: {
   readonly priority: TaskPriorityLevel
   readonly allowedProfilesCount: number
   readonly canSplitWorkflow: boolean
+  readonly hasAdoptableCommit?: boolean
+  readonly worktreeNeedsReset?: boolean
   readonly budgetUnobservable?: boolean
   readonly oscillatingActions?: ReadonlySet<AdaptiveRescueAction>
   readonly config?: AdaptiveRescuePolicyConfig
@@ -736,6 +741,14 @@ export function rankRecoveryStrategies(input: {
       continue
     }
     if (action === 'revise_plan_split' && !input.canSplitWorkflow) {
+      orderIndex += 1
+      continue
+    }
+    if (action === 'adopt_commit' && input.hasAdoptableCommit === false) {
+      orderIndex += 1
+      continue
+    }
+    if (action === 'reset_worktree' && input.worktreeNeedsReset === false) {
       orderIndex += 1
       continue
     }
@@ -808,8 +821,15 @@ export function mergeOwnerHardCaps(
   caps: OwnerHardBudgetCaps,
   policy: AdaptiveRescuePolicyConfig,
 ): OwnerHardBudgetCaps {
+  const explicitMaxDurationMs =
+    caps.explicitMaxDurationMs !== undefined
+      ? caps.explicitMaxDurationMs
+      : caps.maxDurationMs !== null && caps.maxDurationMs !== policy.defaultMaxDurationMs
+        ? caps.maxDurationMs
+        : null
   return {
     ...caps,
+    explicitMaxDurationMs,
     maxDurationMs: caps.maxDurationMs ?? policy.defaultMaxDurationMs,
     maxConcurrentRescuesPerRepo: Math.max(
       1,
@@ -845,11 +865,15 @@ export function evaluateAdaptiveRescueBudget(input: {
   readonly priority: TaskPriorityLevel
   readonly allowedProfilesCount: number
   readonly canSplitWorkflow: boolean
+  readonly autonomyPreset?: AutonomyPreset
+  readonly hasAdoptableCommit?: boolean
+  readonly worktreeNeedsReset?: boolean
   readonly proposedAction?: AdaptiveRescueAction
   readonly proposedStrategyFingerprint?: string
   readonly modelRequestedMaxRescues?: number
   readonly config?: AdaptiveRescuePolicyConfig
 }): AdaptiveBudgetDecision {
+  const isHighAutonomy = input.autonomyPreset === 'high_autonomy'
   const config = input.config ?? DEFAULT_ADAPTIVE_RESCUE_POLICY
   const hardCaps = mergeOwnerHardCaps(input.ownerHardCaps, config)
   const totalCostUsd =
@@ -879,7 +903,7 @@ export function evaluateAdaptiveRescueBudget(input: {
   const costUnobservable =
     hardCaps.maxCostUsd !== null &&
     totalCostUsd === null &&
-    !(hardCaps.maxTokens !== null && totalTokens !== null)
+    !(isHighAutonomy && hardCaps.maxTokens !== null && totalTokens !== null)
   const tokensUnobservable = hardCaps.maxTokens !== null && totalTokens === null
   const budgetUnobservable = costUnobservable || tokensUnobservable
   const zeroBudgetCap =
@@ -897,6 +921,12 @@ export function evaluateAdaptiveRescueBudget(input: {
     priority: input.priority,
     allowedProfilesCount: input.allowedProfilesCount,
     canSplitWorkflow: input.canSplitWorkflow,
+    ...(input.hasAdoptableCommit === undefined
+      ? {}
+      : { hasAdoptableCommit: input.hasAdoptableCommit }),
+    ...(input.worktreeNeedsReset === undefined
+      ? {}
+      : { worktreeNeedsReset: input.worktreeNeedsReset }),
     budgetUnobservable,
     oscillatingActions: new Set(oscillation.oscillatingActions),
     config,
@@ -964,17 +994,44 @@ export function evaluateAdaptiveRescueBudget(input: {
     }
   }
 
-  if (costUnobservable && effectiveRescuesUsed >= unobservableCap) {
+  const softSignals: string[] = []
+
+  if (isHighAutonomy && zeroBudgetCap && hardCaps.maxCostUsd !== null && hardCaps.maxCostUsd <= 0) {
     return rejectExhausted(
-      '所有者配置了成本上限，但当前任务累计成本无法观测且已达到保守救援上界',
-      'owner_cost_unobservable',
+      `所有者配置的成本上限为 $${hardCaps.maxCostUsd.toFixed(4)}，无可用预算`,
+      'owner_cost_cap_exceeded',
     )
   }
-  if (tokensUnobservable && effectiveRescuesUsed >= unobservableCap) {
+  if (isHighAutonomy && zeroBudgetCap && hardCaps.maxTokens !== null && hardCaps.maxTokens <= 0) {
     return rejectExhausted(
-      '所有者配置了 token 上限，但当前任务累计 token 无法观测且已达到保守救援上界',
-      'owner_token_unobservable',
+      `所有者配置的 token 上限为 ${hardCaps.maxTokens}，无可用预算`,
+      'owner_token_cap_exceeded',
     )
+  }
+
+  if (costUnobservable && effectiveRescuesUsed >= unobservableCap) {
+    if (isHighAutonomy) {
+      softSignals.push(
+        `预算观测提示：所有者配置了成本上限，但当前成本不可观测（已救援 ${effectiveRescuesUsed} 次，以可执行预算/token 约束为准）`,
+      )
+    } else {
+      return rejectExhausted(
+        '所有者配置了成本上限，但当前任务累计成本无法观测且已达到保守救援上界',
+        'owner_cost_unobservable',
+      )
+    }
+  }
+  if (tokensUnobservable && effectiveRescuesUsed >= unobservableCap) {
+    if (isHighAutonomy) {
+      softSignals.push(
+        `预算观测提示：所有者配置了 token 上限，但当前 token 不可观测（已救援 ${effectiveRescuesUsed} 次）`,
+      )
+    } else {
+      return rejectExhausted(
+        '所有者配置了 token 上限，但当前任务累计 token 无法观测且已达到保守救援上界',
+        'owner_token_unobservable',
+      )
+    }
   }
   if (
     hardCaps.maxCostUsd !== null &&
@@ -1006,9 +1063,25 @@ export function evaluateAdaptiveRescueBudget(input: {
     }
   }
   if (hardCaps.maxDurationMs !== null && effectiveActiveDurationMs >= hardCaps.maxDurationMs) {
+    if (!isHighAutonomy || (hardCaps.explicitMaxDurationMs ?? null) !== null) {
+      return rejectExhausted(
+        `任务主动执行时长 ${effectiveActiveDurationMs}ms 已达到所有者时间上限 ${hardCaps.maxDurationMs}ms`,
+        'owner_duration_cap_exceeded',
+      )
+    }
+    softSignals.push(
+      `经验时长提示：主动执行时长 ${effectiveActiveDurationMs}ms 已超过默认参考窗口 ${hardCaps.maxDurationMs}ms`,
+    )
+  }
+  if (
+    isHighAutonomy &&
+    hardCaps.explicitMaxAttempts !== null &&
+    hardCaps.explicitMaxAttempts !== undefined &&
+    effectiveRescuesUsed >= hardCaps.explicitMaxAttempts
+  ) {
     return rejectExhausted(
-      `任务主动执行时长 ${effectiveActiveDurationMs}ms 已达到所有者时间上限 ${hardCaps.maxDurationMs}ms`,
-      'owner_duration_cap_exceeded',
+      `累计救援/尝试次数 ${effectiveRescuesUsed} 已达到所有者显式上限 ${hardCaps.explicitMaxAttempts}`,
+      'owner_attempt_cap_exceeded',
     )
   }
   if (
@@ -1030,24 +1103,42 @@ export function evaluateAdaptiveRescueBudget(input: {
     }
   }
   if (totalIndependentActions >= hardCaps.maxTotalRecoveryActions) {
-    return rejectExhausted(
-      `各独立恢复计数总和 ${totalIndependentActions} 已触及硬上限 ${hardCaps.maxTotalRecoveryActions}` +
-        `（ci_reobserve=${input.ledger.ci_reobserve_count}, head_drift=${input.ledger.head_drift_count}, code_rework=${input.ledger.code_rework_count}, supervisory=${input.ledger.supervisory_rescue_count}）`,
-      'total_recovery_actions_cap_exceeded',
-    )
+    if (isHighAutonomy) {
+      softSignals.push(
+        `经验阈值提示：累计独立恢复动作 ${totalIndependentActions} 已超过参考值 ${hardCaps.maxTotalRecoveryActions}（ci_reobserve=${input.ledger.ci_reobserve_count}, head_drift=${input.ledger.head_drift_count}, code_rework=${input.ledger.code_rework_count}, supervisory=${input.ledger.supervisory_rescue_count}）`,
+      )
+    } else {
+      return rejectExhausted(
+        `各独立恢复计数总和 ${totalIndependentActions} 已触及硬上限 ${hardCaps.maxTotalRecoveryActions}` +
+          `（ci_reobserve=${input.ledger.ci_reobserve_count}, head_drift=${input.ledger.head_drift_count}, code_rework=${input.ledger.code_rework_count}, supervisory=${input.ledger.supervisory_rescue_count}）`,
+        'total_recovery_actions_cap_exceeded',
+      )
+    }
   }
   if (effectiveRescuesUsed >= effectiveCap) {
-    return rejectExhausted(
-      `故障类别 ${input.faultClass} 救援次数 ${effectiveRescuesUsed}/${effectiveCap} 已耗尽（继承=${input.ledger.inherited_rescues}，所有者硬上限=${hardCaps.absoluteMaxRescuesPerTask}）`,
-      'adaptive_rescue_budget_exhausted',
-    )
+    if (isHighAutonomy) {
+      softSignals.push(
+        `经验阈值提示：故障类别 ${input.faultClass} 累计救援 ${effectiveRescuesUsed} 已超过参考值 ${effectiveCap}（请优先选择未试过的策略或评估是否可恢复）`,
+      )
+    } else {
+      return rejectExhausted(
+        `故障类别 ${input.faultClass} 救援次数 ${effectiveRescuesUsed}/${effectiveCap} 已耗尽（继承=${input.ledger.inherited_rescues}，所有者硬上限=${hardCaps.absoluteMaxRescuesPerTask}）`,
+        'adaptive_rescue_budget_exhausted',
+      )
+    }
   }
 
   if (oscillation.sustained) {
-    return rejectExhausted(
-      `检测到持续故障震荡回环 (${oscillation.pattern ?? 'A→B→A→B'})，停止继续无进展循环`,
-      'oscillation_cycle_detected',
-    )
+    if (isHighAutonomy) {
+      softSignals.push(
+        `震荡风险提示：检测到历史动作模式 (${oscillation.pattern ?? 'A→B→A→B'})，禁止继续重复振荡策略`,
+      )
+    } else {
+      return rejectExhausted(
+        `检测到持续故障震荡回环 (${oscillation.pattern ?? 'A→B→A→B'})，停止继续无进展循环`,
+        'oscillation_cycle_detected',
+      )
+    }
   }
   if (
     oscillation.detected &&
@@ -1102,46 +1193,76 @@ export function evaluateAdaptiveRescueBudget(input: {
       declaredCap !== undefined &&
       faultNoProgressEntries.length >= declaredCap
     ) {
-      return rejectExhausted(
-        `同一策略 ${lastFaultEntry.action} 已在当前指纹连续无进展失败 ${trailingSameStrategy} 次并触达声明上限 ${declaredCap}`,
-        'same_strategy_declared_cap_exhausted',
-      )
+      if (isHighAutonomy) {
+        softSignals.push(
+          `策略饱和提示：策略 ${lastFaultEntry.action} 已连续无进展 ${trailingSameStrategy} 次，请改选其它未尝试策略`,
+        )
+      } else {
+        return rejectExhausted(
+          `同一策略 ${lastFaultEntry.action} 已在当前指纹连续无进展失败 ${trailingSameStrategy} 次并触达声明上限 ${declaredCap}`,
+          'same_strategy_declared_cap_exhausted',
+        )
+      }
     }
   }
   if (trailingNoProgress >= config.maxConsecutiveNoProgressDistinct) {
-    return rejectExhausted(
-      `已连续尝试 ${trailingNoProgress} 次不同救援方案仍无真实进展（上限 ${config.maxConsecutiveNoProgressDistinct}）`,
-      'consecutive_no_progress_limit',
-    )
+    if (isHighAutonomy) {
+      softSignals.push(
+        `连续无进展提示：已连续尝试 ${trailingNoProgress} 次救援无真实进展（参考值 ${config.maxConsecutiveNoProgressDistinct}）`,
+      )
+    } else {
+      return rejectExhausted(
+        `已连续尝试 ${trailingNoProgress} 次不同救援方案仍无真实进展（上限 ${config.maxConsecutiveNoProgressDistinct}）`,
+        'consecutive_no_progress_limit',
+      )
+    }
   }
 
   const availableNonExhausted = ranked.filter((item) => !item.already_exhausted)
   if (availableNonExhausted.length === 0) {
-    return rejectExhausted(
-      '当前故障指纹下已无可尝试的未耗尽恢复路径',
-      'no_feasible_strategy_remaining',
-    )
+    if (isHighAutonomy) {
+      softSignals.push('all_applicable_strategies_exhausted')
+      if (input.proposedAction !== undefined) {
+        return rejectExhausted(
+          '当前故障下全部适用恢复策略已尝试且无新进展，请使用 terminate_failed 诚实终结任务',
+          'all_applicable_strategies_exhausted',
+        )
+      }
+    } else {
+      return rejectExhausted(
+        '当前故障指纹下已无可尝试的未耗尽恢复路径',
+        'no_feasible_strategy_remaining',
+      )
+    }
   }
 
   const topCandidate = availableNonExhausted[0]
+  const allExhaustedHighAutonomy = isHighAutonomy && availableNonExhausted.length === 0
   return {
     kind: 'allow',
-    reason:
-      topCandidate === undefined
+    reason: allExhaustedHighAutonomy
+      ? '全部已授权适用策略均已尝试且无新事实，建议提议 terminate_failed 诚实终结任务（高自治三条底线外仅保留经验软信号）'
+      : topCandidate === undefined
         ? '在所有者预算内允许继续监督恢复'
-        : `优先推荐 ${topCandidate.action}（${topCandidate.reason}），剩余救援额度 ${remainingRescues}/${effectiveCap}`,
+        : isHighAutonomy
+          ? `优先推荐未耗尽策略 ${topCandidate.action}（${topCandidate.reason}）${softSignals.length > 0 ? `；软信号 ${softSignals.length} 条` : ''}`
+          : `优先推荐 ${topCandidate.action}（${topCandidate.reason}），剩余救援额度 ${remainingRescues}/${effectiveCap}`,
     effective_cap: effectiveCap,
     remaining_rescues: remainingRescues,
     remaining_cost_usd: remainingCostUsd,
     remaining_tokens: remainingTokens,
     remaining_duration_ms: remainingDurationMs,
     total_independent_actions: totalIndependentActions,
-    selection_rationale:
-      topCandidate === undefined
+    selection_rationale: allExhaustedHighAutonomy
+      ? 'all_applicable_strategies_exhausted：所有适用非终结策略均无进展，交由天问核实是否诚实终结 (terminate_failed)'
+      : topCandidate === undefined
         ? '预算可用'
         : `故障类=${input.faultClass}，优先候选=${topCandidate.action}（${topCandidate.reason}）`,
-    exit_condition: `停机条件：累计救援达到 ${effectiveCap}、同策略失败 ${config.maxSameStrategyNoProgress} 次、连续无进展 ${config.maxConsecutiveNoProgressDistinct} 次或触达成本/时间上限`,
+    exit_condition: isHighAutonomy
+      ? '仅受三条硬底线约束：所有者显式总预算/截止期、策略撤销或越权/must_stop 红线、所有者取消；已证明无效策略禁止重复'
+      : `停机条件：累计救援达到 ${effectiveCap}、同策略失败 ${config.maxSameStrategyNoProgress} 次、连续无进展 ${config.maxConsecutiveNoProgressDistinct} 次或触达成本/时间上限`,
     ranked_candidates: ranked,
+    ...(softSignals.length > 0 ? { soft_signals: softSignals } : {}),
   }
 }
 
@@ -1468,12 +1589,35 @@ export function deriveOwnerHardBudgetCaps(input: {
     maxCostUsd: minCost,
     maxTokens: minTokens,
     maxAttempts: maxRuleAttempts ?? input.taskMaxAttempts,
+    explicitMaxAttempts: maxRuleAttempts,
     maxDurationMs: cfg.defaultMaxDurationMs,
+    explicitMaxDurationMs: null,
     maxConcurrentRescuesPerRepo: cfg.defaultMaxConcurrentRescuesPerRepo,
     absoluteMaxRescuesPerTask: cfg.absoluteMaxRescuesPerTask,
     maxTotalRecoveryActions: cfg.defaultMaxTotalRecoveryActions,
     policyAvailable: true,
   }
+}
+
+/** 提取仓库当前有效委托策略中由所有者显式配置的最大尝试次数（未设置返回 null，不强加默认封顶）。 */
+export function deriveRepoExplicitMaxAttempts(
+  allPolicies: readonly DelegationPolicyVersion[],
+  now: string,
+): number | null {
+  const activePolicies = filterActiveDelegationPolicies(allPolicies, now)
+  const delegatedRules = activePolicies
+    .flatMap((p) => p.rules)
+    .filter((r) => r.mode === 'delegated')
+  let maxRuleAttempts: number | null = null
+  for (const r of delegatedRules) {
+    if (r.budget_limits.max_attempts !== undefined) {
+      maxRuleAttempts =
+        maxRuleAttempts === null
+          ? r.budget_limits.max_attempts
+          : Math.max(maxRuleAttempts, r.budget_limits.max_attempts)
+    }
+  }
+  return maxRuleAttempts
 }
 
 export const OWNER_BUDGET_EXHAUSTED_PREFIX = 'OWNER_BUDGET_EXHAUSTED:'

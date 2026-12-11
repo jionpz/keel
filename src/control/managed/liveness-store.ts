@@ -194,6 +194,7 @@ export async function readTicketLivenessInTx(
       hasManualPauseEvent,
       worktreeAnomalyKind: null,
       recentFailedStageCount,
+      controlGeneration: Number(task.control_generation),
     },
     nowIso,
   )

@@ -48,6 +48,7 @@ export type LivenessAnomalyKind =
   | 'expired_supervisor_decision'
   | 'expired_lease_stall'
   | 'heartbeat_only_stall'
+  | 'ready_repeated_failure'
   | 'ready_budget_exhausted'
   | 'worktree_anomaly'
   | 'model_or_harness_fault'
@@ -237,6 +238,7 @@ export interface TicketLivenessFacts {
   readonly hasManualPauseEvent: boolean
   readonly worktreeAnomalyKind: 'adoptable_commit' | 'drifted' | 'missing_worktree' | null
   readonly recentFailedStageCount: number
+  readonly controlGeneration?: number
   readonly waitingHumanReevalEligible?: boolean
 }
 
@@ -508,6 +510,28 @@ export function evaluateTicketLiveness(
 
   switch (facts.status) {
     case 'READY': {
+      const rfObj = asObject(asObject(facts.handoff)?.repeated_failure)
+      if (
+        rfObj !== null &&
+        typeof rfObj.detected_at_generation === 'number' &&
+        (facts.controlGeneration === undefined ||
+          rfObj.detected_at_generation === facts.controlGeneration)
+      ) {
+        const rfStage = typeof rfObj.stage === 'string' ? rfObj.stage : facts.currentStage
+        const rfCount = typeof rfObj.consecutive_count === 'number' ? rfObj.consecutive_count : 2
+        return {
+          status: facts.status,
+          liveness_state: 'anomalous',
+          owner: 'tianwen_supervisor',
+          waiting_reason: `阶段 ${rfStage} 连续 ${rfCount} 次同指纹失败且无新提交，等待天问切换策略`,
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: null,
+          next_eligible_action: 'supervisor_recovery',
+          next_eligible_at: nowIso,
+          anomaly: 'ready_repeated_failure',
+        }
+      }
       if (facts.attempts >= facts.maxAttempts) {
         return {
           status: facts.status,
