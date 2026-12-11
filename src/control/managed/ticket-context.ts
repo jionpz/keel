@@ -802,20 +802,6 @@ export async function buildTicketContext(
       ? {}
       : { commit_policy_rework: commitPolicyRework }),
     ...(elevatedReview === undefined ? {} : { elevated_review: elevatedReview }),
-    ...(stage === 'execute'
-      ? [
-          section(
-            'workspace_orientation',
-            `已核实工作树状态（无需再跑 pwd / git rev-parse / git branch 验证）：` +
-              `cwd 即工单私有 Git 工作树根目录 ${claim.task.worktree_path}` +
-              (worktreeState === undefined
-                ? `，绑定 HEAD=${inputCommit}。`
-                : `，当前已检出分支 ${worktreeState.branch}（禁止切换或新建其他分支），HEAD=${worktreeState.head}，worktree_clean=${String(worktreeState.clean)}。`) +
-              '请直接读取下方文件地图定位待改文件并转入 Edit/Write，仅在改动后或提交前使用 git status --short / git diff 检查。',
-            'fixed:ticket/workspace-orientation-v1',
-          ),
-        ]
-      : []),
     ...(supervisorGuidance === null ? {} : { supervisor_guidance: supervisorGuidance }),
     ...(workTurnHandoff === null
       ? {}

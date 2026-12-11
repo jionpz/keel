@@ -188,6 +188,7 @@ describe('#488 作用域文件地图与工具降级批量检索提示', () => {
       const factsSec = ctx.sections.find((s) => s.id === 'facts')
       expect(factsSec?.content).toContain('"worktree_branch":"ai/t-488"')
       expect(factsSec?.content).toContain('"worktree_clean":true')
+      expect(Object.keys(JSON.parse(factsSec?.content ?? '{}'))).not.toContain('0')
     } finally {
       await asOwner(() => Promise.resolve()).catch(() => undefined)
       rm(dir, { recursive: true, force: true }).catch(() => undefined)
