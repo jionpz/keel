@@ -644,4 +644,237 @@ describe('managed action gateway', () => {
       }),
     ).rejects.toThrow()
   })
+
+  it('push 成功但 PR 失败后推进新提交，后续 push_and_pr 凭已知推送头快进而不误判冲突 (#442)', async () => {
+    const seeded = await seedAction()
+    const real = new GitCliPushGateway(null)
+    const pullRequests = new FakePullRequests()
+    const baseline = await git(seeded.root, 'rev-parse', `${seeded.head}~1`)
+
+    // 第 1 轮 H1：push + PR 成功
+    const first = requireResult(await runActionGatewayOnce(deps(real, pullRequests)))
+    expect(first.status).toBe('SUCCEEDED')
+
+    // 第 2 轮 H2：push 成功写入远端 bare 仓库，但 PR 接口返回 CONFLICT（例如远端 PR head 索引尚未同步）
+    await writeFile(join(seeded.root, 'feature.txt'), 'round 2\n')
+    await git(seeded.root, 'add', '-A')
+    await git(seeded.root, 'commit', '-m', 'h2')
+    const h2 = await git(seeded.root, 'rev-parse', 'HEAD')
+    const diff2 = await diffDigest(seeded.root, baseline, h2)
+    if (!diff2.ok) throw new Error(diff2.error.detail)
+
+    const outbox2 = await asRole('keel_control', async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [seeded.taskId])
+      return enqueueActionIntent(c, {
+        task_id: seeded.taskId,
+        project_id: seeded.repoId,
+        repo_id: seeded.repoId,
+        action: 'push_and_pr',
+        remote_url: seeded.remote,
+        base_branch: 'main',
+        head_branch: 'ai/ticket-gateway',
+        head_sha: h2,
+        diff_digest: diff2.value,
+        environment: 'production',
+        reversibility: 'reversible',
+        affected_resources: [seeded.remote, 'branch:ai/ticket-gateway', 'base:main'],
+        pr_title: 'JT-02D h2',
+        pr_body: 'h2 body',
+        created_at: LATER,
+      })
+    })
+    const conflictingPrs: PullRequestGateway = {
+      async createPullRequest() {
+        return err(makeError('CONFLICT', 'simulated stale PR head index'))
+      },
+    }
+    const second = requireResult(await runActionGatewayOnce(deps(real, conflictingPrs, LATER)))
+    expect(second.status).toBe('FAILED')
+    const row2 = await getActionOutbox(outbox2.outboxId)
+    expect(row2?.result).toMatchObject({ push: { head_sha: h2, created: false } })
+    const remoteAtH2 = await real.inspect({
+      worktreePath: seeded.root,
+      remoteUrl: seeded.remote,
+      headBranch: 'ai/ticket-gateway',
+    })
+    expect(remoteAtH2.ok && remoteAtH2.value.headSha).toBe(h2)
+
+    // 第 3 轮 H3：工单推进到后代提交 H3，即使 H2 对应的 outbox 为 FAILED，仍可合法快进到 H3 并复用 PR
+    await writeFile(join(seeded.root, 'feature.txt'), 'round 3\n')
+    await git(seeded.root, 'add', '-A')
+    await git(seeded.root, 'commit', '-m', 'h3')
+    const h3 = await git(seeded.root, 'rev-parse', 'HEAD')
+    const diff3 = await diffDigest(seeded.root, baseline, h3)
+    if (!diff3.ok) throw new Error(diff3.error.detail)
+
+    await asRole('keel_control', async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [seeded.taskId])
+      return enqueueActionIntent(c, {
+        task_id: seeded.taskId,
+        project_id: seeded.repoId,
+        repo_id: seeded.repoId,
+        action: 'push_and_pr',
+        remote_url: seeded.remote,
+        base_branch: 'main',
+        head_branch: 'ai/ticket-gateway',
+        head_sha: h3,
+        diff_digest: diff3.value,
+        environment: 'production',
+        reversibility: 'reversible',
+        affected_resources: [seeded.remote, 'branch:ai/ticket-gateway', 'base:main'],
+        pr_title: 'JT-02D h3',
+        pr_body: 'h3 body',
+        created_at: LATER,
+      })
+    })
+    const third = requireResult(await runActionGatewayOnce(deps(real, pullRequests, LATER)))
+    expect(third.status).toBe('SUCCEEDED')
+    expect(third.prNumber).toBe(1)
+    const remoteAtH3 = await real.inspect({
+      worktreePath: seeded.root,
+      remoteUrl: seeded.remote,
+      headBranch: 'ai/ticket-gateway',
+    })
+    expect(remoteAtH3.ok && remoteAtH3.value.headSha).toBe(h3)
+  })
+
+  it('reconcile 发现远端已在前序新提交 H2 而当前 intent 为旧提交 H1 时，标记 FAILED 不回退也不重排 (#442)', async () => {
+    const seeded = await seedAction()
+    await git(seeded.root, 'push', seeded.remote, 'main')
+    const real = new GitCliPushGateway(null)
+    const pullRequests = new FakePullRequests()
+    expect(requireResult(await runActionGatewayOnce(deps(real, pullRequests))).status).toBe(
+      'SUCCEEDED',
+    )
+
+    // 再推 H2（SUCCEEDED）后，把一颗陈旧 H1 intent 置于 UNCERTAIN 并从 H2 触发 reconcile
+    await writeFile(join(seeded.root, 'feature.txt'), 'round 2\n')
+    await git(seeded.root, 'add', '-A')
+    await git(seeded.root, 'commit', '-m', 'h2')
+    const h2 = await git(seeded.root, 'rev-parse', 'HEAD')
+    const baseline = await git(seeded.root, 'rev-parse', `${seeded.head}~1`)
+    const diff2 = await diffDigest(seeded.root, baseline, h2)
+    if (!diff2.ok) throw new Error(diff2.error.detail)
+
+    await asRole('keel_control', async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [seeded.taskId])
+      return enqueueActionIntent(c, {
+        task_id: seeded.taskId,
+        project_id: seeded.repoId,
+        repo_id: seeded.repoId,
+        action: 'push_and_pr',
+        remote_url: seeded.remote,
+        base_branch: 'main',
+        head_branch: 'ai/ticket-gateway',
+        head_sha: h2,
+        diff_digest: diff2.value,
+        environment: 'production',
+        reversibility: 'reversible',
+        affected_resources: [seeded.remote, 'branch:ai/ticket-gateway', 'base:main'],
+        pr_title: 'h2',
+        pr_body: 'h2',
+        created_at: LATER,
+      })
+    })
+    expect(requireResult(await runActionGatewayOnce(deps(real, pullRequests, LATER))).status).toBe(
+      'SUCCEEDED',
+    )
+
+    // 对一条较早的 UNCERTAIN 旧祖先 H0 intent 执行 reconcile：远端指向 H2（H0 的后代），必须拒绝重排
+    const h0 = baseline
+    const h0Diff = await diffDigest(seeded.root, h0, h0)
+    if (!h0Diff.ok) throw new Error(h0Diff.error.detail)
+    await git(seeded.root, 'reset', '--hard', h0)
+    const staleOutbox = await asRole('keel_control', async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [seeded.taskId])
+      const enq = await enqueueActionIntent(c, {
+        task_id: seeded.taskId,
+        project_id: seeded.repoId,
+        repo_id: seeded.repoId,
+        action: 'push_and_pr',
+        remote_url: seeded.remote,
+        base_branch: 'main',
+        head_branch: 'ai/ticket-gateway',
+        head_sha: h0,
+        diff_digest: h0Diff.value,
+        environment: 'production',
+        reversibility: 'reversible',
+        affected_resources: [seeded.remote, 'branch:ai/ticket-gateway', 'base:main'],
+        pr_title: 'stale h0',
+        pr_body: 'stale h0',
+        created_at: '2026-11-10T00:00:00.000Z',
+      })
+      await c.query(`UPDATE managed_action_outbox SET status='LEASED' WHERE id=$1`, [enq.outboxId])
+      await c.query(`UPDATE managed_action_outbox SET status='EXECUTING' WHERE id=$1`, [
+        enq.outboxId,
+      ])
+      await c.query(`UPDATE managed_action_outbox SET status='UNCERTAIN' WHERE id=$1`, [
+        enq.outboxId,
+      ])
+      await c.query(`UPDATE managed_ticket_task SET status='PAUSED' WHERE id=$1`, [seeded.taskId])
+      return enq.outboxId
+    })
+    const rec = await reconcileAction(staleOutbox, deps(real, pullRequests, LATER))
+    expect(rec.ok && rec.value.status).toBe('FAILED')
+  })
+
+  it('采纳远端漂移 H2 后本地返工提交 H3，push_and_pr 凭 ManagedHeadDriftAdopted 合法快进 (#442)', async () => {
+    const seeded = await seedAction()
+    const real = new GitCliPushGateway(null)
+    const pullRequests = new FakePullRequests()
+    const baseline = await git(seeded.root, 'rev-parse', `${seeded.head}~1`)
+
+    expect(requireResult(await runActionGatewayOnce(deps(real, pullRequests))).status).toBe(
+      'SUCCEEDED',
+    )
+
+    // 模拟远端漂移 H2 并被采纳写入 ManagedHeadDriftAdopted 事件
+    await writeFile(join(seeded.root, 'feature.txt'), 'drift h2\n')
+    await git(seeded.root, 'add', '-A')
+    await git(seeded.root, 'commit', '-m', 'drift h2')
+    const h2 = await git(seeded.root, 'rev-parse', 'HEAD')
+    await git(seeded.root, 'push', seeded.remote, `${h2}:refs/heads/ai/ticket-gateway`)
+
+    // 本地返工提交 H3
+    await writeFile(join(seeded.root, 'feature.txt'), 'rework h3\n')
+    await git(seeded.root, 'add', '-A')
+    await git(seeded.root, 'commit', '-m', 'rework h3')
+    const h3 = await git(seeded.root, 'rev-parse', 'HEAD')
+    const diff3 = await diffDigest(seeded.root, baseline, h3)
+    if (!diff3.ok) throw new Error(diff3.error.detail)
+
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `INSERT INTO managed_ticket_event(task_id,type,payload)
+         VALUES($1,'ManagedHeadDriftAdopted',$2::jsonb)`,
+        [seeded.taskId, JSON.stringify({ adoptedHeadSha: h2 })],
+      )
+      await c.query(`UPDATE managed_ticket_task SET status='RUNNING' WHERE id=$1`, [seeded.taskId])
+      return enqueueActionIntent(c, {
+        task_id: seeded.taskId,
+        project_id: seeded.repoId,
+        repo_id: seeded.repoId,
+        action: 'push_and_pr',
+        remote_url: seeded.remote,
+        base_branch: 'main',
+        head_branch: 'ai/ticket-gateway',
+        head_sha: h3,
+        diff_digest: diff3.value,
+        environment: 'production',
+        reversibility: 'reversible',
+        affected_resources: [seeded.remote, 'branch:ai/ticket-gateway', 'base:main'],
+        pr_title: 'rework h3',
+        pr_body: 'rework h3',
+        created_at: LATER,
+      })
+    })
+    const res = requireResult(await runActionGatewayOnce(deps(real, pullRequests, LATER)))
+    expect(res.status).toBe('SUCCEEDED')
+    const remoteAtH3 = await real.inspect({
+      worktreePath: seeded.root,
+      remoteUrl: seeded.remote,
+      headBranch: 'ai/ticket-gateway',
+    })
+    expect(remoteAtH3.ok && remoteAtH3.value.headSha).toBe(h3)
+  })
 })

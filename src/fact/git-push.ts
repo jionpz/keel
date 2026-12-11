@@ -161,30 +161,33 @@ export class GitCliPushGateway implements GitPushGateway {
       return ok({ headSha: input.headSha, created: false })
     const created = before.value.state === 'absent'
     if (before.value.state === 'present') {
-      const expectedParent = input.expectedParentSha
-      if (
-        expectedParent === undefined ||
-        !/^[a-f0-9]{40}$/.test(expectedParent) ||
-        before.value.headSha !== expectedParent
-      ) {
+      const allowedParents = new Set<string>()
+      if (input.expectedParentSha !== undefined && /^[a-f0-9]{40}$/.test(input.expectedParentSha)) {
+        allowedParents.add(input.expectedParentSha)
+      }
+      for (const candidate of input.expectedParentShas ?? []) {
+        if (/^[a-f0-9]{40}$/.test(candidate)) allowedParents.add(candidate)
+      }
+      const remoteHead = before.value.headSha
+      if (remoteHead === null || !allowedParents.has(remoteHead)) {
         return err(
           makeError(
             'CONFLICT',
-            `远端分支 ${input.headBranch} 已存在且指向 ${before.value.headSha ?? '未知 SHA'}，拒绝覆盖`,
+            `远端分支 ${input.headBranch} 已存在且指向 ${remoteHead ?? '未知 SHA'}，拒绝覆盖`,
           ),
         )
       }
       try {
         await run(
           'git',
-          ['-C', input.worktreePath, 'merge-base', '--is-ancestor', expectedParent, input.headSha],
+          ['-C', input.worktreePath, 'merge-base', '--is-ancestor', remoteHead, input.headSha],
           { encoding: 'utf8', env: baseEnv(), timeout: 15_000 },
         )
       } catch {
         return err(
           makeError(
             'CONFLICT',
-            `本地提交 ${input.headSha} 不是远端提交 ${expectedParent} 的 fast-forward 后代，拒绝覆盖`,
+            `本地提交 ${input.headSha} 不是远端提交 ${remoteHead} 的 fast-forward 后代，拒绝覆盖`,
           ),
         )
       }
@@ -399,6 +402,11 @@ export type RemoteBranchDriftInspection =
   | { readonly status: 'remote_absent'; readonly remoteBaseSha: string }
   | {
       readonly status: 'up_to_date'
+      readonly remoteHeadSha: string
+      readonly remoteBaseSha: string
+    }
+  | {
+      readonly status: 'local_ahead'
       readonly remoteHeadSha: string
       readonly remoteBaseSha: string
     }
@@ -860,6 +868,10 @@ export async function inspectRemoteBranchDrift(
       latestSyncedBaseSha,
       commits,
     })
+  }
+
+  if (await isGitAncestor(safeArgs, remoteHeadSha, input.localHeadSha)) {
+    return ok({ status: 'local_ahead', remoteHeadSha, remoteBaseSha })
   }
 
   const prev = input.previousPushedHeadSha

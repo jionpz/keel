@@ -25,7 +25,11 @@ import {
 } from '../../shared/managed-limits.js'
 import { effectiveProtectedPaths, matchesProtectedPath } from '../../shared/redline-policy.js'
 import { authorizeAction } from './action-authorization.js'
-import { getRepoBinding, type RepoActionBinding } from './action-store.js'
+import {
+  getRepoBinding,
+  listKnownBranchPushHeadShas,
+  type RepoActionBinding,
+} from './action-store.js'
 import { readTaskBudgetUsage } from './budget-evidence.js'
 import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
 import {
@@ -1276,21 +1280,13 @@ export async function reconcileTicketHeadDrift(
     if (task === undefined) return null
     const stages = await listManagedTicketStagesInTx(c, task.id)
     const workflowNode = await workflowNodeForTicketInTx(c, task.id)
-    const prevPushRow = (
-      await c.query<{ head_sha: string }>(
-        `SELECT i.head_sha FROM managed_action_outbox o
-         JOIN managed_action_intent i ON i.id=o.action_intent_id
-         WHERE i.task_id=$1 AND i.action='push_and_pr' AND i.head_branch=$2 AND o.status='SUCCEEDED'
-         ORDER BY o.updated_at DESC, o.created_at DESC LIMIT 1`,
-        [task.id, input.headBranch],
-      )
-    ).rows[0]
+    const knownPushHeads = await listKnownBranchPushHeadShas(task.id, input.headBranch, null, c)
     const driftStats = await countHeadDriftAdopted(c, task.id)
     return {
       task,
       stages,
       workflowNode,
-      previousPushedHeadSha: prevPushRow?.head_sha ?? null,
+      previousPushedHeadSha: knownPushHeads[0] ?? null,
       driftStats,
     }
   })
@@ -1392,7 +1388,7 @@ export async function reconcileTicketHeadDrift(
   })
   if (!inspected.ok) return inspected
 
-  if (inspected.value.status === 'up_to_date') {
+  if (inspected.value.status === 'up_to_date' || inspected.value.status === 'local_ahead') {
     return ok({ outcome: 'unchanged', status: task.status })
   }
   if (inspected.value.status === 'remote_absent') {
