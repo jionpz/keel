@@ -116,7 +116,7 @@ export const BUILTIN_HARNESS_TOOL_MAPPINGS: Readonly<
     read: { native: ['Read'] },
     grep: { native: ['Grep'], fallback: 'Bash' },
     find: { native: ['Glob'], fallback: 'Bash' },
-    ls: { native: ['LS'], fallback: 'Bash' },
+    ls: { native: ['LS', 'Glob'], fallback: 'Bash' },
     edit: { native: ['Edit'] },
     write: { native: ['Write'] },
     bash: { native: ['Bash'] },
@@ -471,6 +471,9 @@ function resolveCapabilities(input: {
     const candidates = input.mapping[capability]?.native ?? []
     for (const candidate of candidates) {
       if (inventory.has(candidate)) return candidate
+    }
+    if (input.harness === 'claude-code' && capability === 'ls' && inventory.has('Glob')) {
+      return 'Glob'
     }
     return null
   }

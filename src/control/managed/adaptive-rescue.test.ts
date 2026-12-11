@@ -25,6 +25,7 @@ import {
   evaluateAutonomyProductionReadiness,
   formatAutonomyReportText,
 } from './autonomy-evaluation.js'
+import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { listDelegationPolicies, revokeDelegationPolicy } from './decision-store.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
@@ -523,7 +524,7 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     expect(rejectedRepeat.ok && rejectedRepeat.value?.kind).toBe('rejected')
     expect(rejectedRepeat.ok && rejectedRepeat.value?.detail).toContain('rework')
 
-    // 即使改用其它未尝试策略直到触及锁定后的硬上限 effective_cap=4，也必须被严格拦截为 budget_exhausted (FAILED) 且不再调用模型
+    // 即使改用其它未尝试策略直到超过默认类别参考值 effective_cap=4，#485 高自治下经验阈值降为软信号，仍有未尝试策略时不硬终结，直到所有适用策略耗尽并诚实提议 terminate_failed
     for (const [idx, altAction] of (
       ['targeted_investigate', 'reset_worktree'] as const
     ).entries()) {
@@ -562,23 +563,49 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
         [taskId, 'VERIFY_FAIL: vitest broken at /tmp/wt-6/src/a.ts:140 commit 6666ffff'],
       ),
     )
-    let fifthRoundDecideCalls = 0
-    const decideShouldNotRun = makeDecisionRunner(repo.policyId, repo.policyVersion, () => {
-      fifthRoundDecideCalls += 1
+    let fifthRoundSoftSignals: readonly string[] = []
+    const decideFifth = makeDecisionRunner(repo.policyId, repo.policyVersion, (facts) => {
+      const guidance = facts.adaptive_rescue_guidance as
+        | { soft_signals?: readonly string[] }
+        | undefined
+      fifthRoundSoftSignals = guidance?.soft_signals ?? []
       return {
         fault_class: 'repeated_ci_failure',
         root_cause_code: 'verify.same_error_new_sha',
-        diagnosis: '不应再被调用',
+        diagnosis: '超过经验阈值但仍有未试策略，先尝试 cooldown_reschedule',
         recommended_action: 'cooldown_reschedule',
         cooldown_ms: 1000,
-        expected_effect: 'unreachable',
+        expected_effect: '观察冷却重排',
         rescue_budget: { max_rescue_attempts: 10 },
         rollback_method: 'none',
       }
     })
-    const exhausted = await tickTianwenSupervisor({ decide: decideShouldNotRun }, { taskId })
-    expect(fifthRoundDecideCalls).toBe(0)
-    expect(exhausted.ok && exhausted.value?.kind).toBe('budget_exhausted')
+    const fifthRes = await tickTianwenSupervisor({ decide: decideFifth }, { taskId })
+    expect(fifthRes.ok && fifthRes.value?.kind).toBe('rescued')
+    expect(fifthRes.ok && fifthRes.value?.action).toBe('cooldown_reschedule')
+    expect(fifthRoundSoftSignals.length).toBeGreaterThanOrEqual(1)
+
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', current_stage='verify', last_error=$2 WHERE id=$1`,
+        [taskId, 'VERIFY_FAIL: vitest broken at /tmp/wt-7/src/a.ts:141 commit 7777aaaa'],
+      ),
+    )
+    const afterCooldownIso = new Date(Date.now() + 60_000).toISOString()
+    const decideHonestExit = makeDecisionRunner(repo.policyId, repo.policyVersion, () => ({
+      fault_class: 'repeated_ci_failure',
+      root_cause_code: 'verify.irrecoverable_after_exhaustion',
+      diagnosis: '所有已知路径均无有效进展，诚实终结为 FAILED 避免无限循环',
+      recommended_action: 'terminate_failed',
+      expected_effect: '干净终结并释放兄弟票',
+      rescue_budget: { max_rescue_attempts: 10 },
+      rollback_method: 'none',
+    }))
+    const exhausted = await tickTianwenSupervisor(
+      { decide: decideHonestExit, now: () => afterCooldownIso },
+      { taskId },
+    )
+    expect(exhausted.ok && exhausted.value?.kind).toBe('rescued')
     expect(exhausted.ok && exhausted.value?.status).toBe('FAILED')
 
     // 独立计数验证：CI 重观测、head drift、代码返工与监督救援分别独立计数并在总动作达硬上限时拒绝叠加
@@ -773,7 +800,14 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     )
     expect(termRes.ok && termRes.value?.status).toBe('FAILED')
 
-    // 成本达到所有者上限 -> 直接 FAILED，绝不伪造审批
+    // 成本达到所有者显式上限 -> 暂停为可恢复 OWNER_BUDGET_EXHAUSTED（调高后自动恢复），绝不伪造审批
+    const cappedPolicy = await publishHighAutonomyPolicy({
+      projectId: repo.repoId,
+      owner: 'owner-alice',
+      now: new Date().toISOString(),
+      maxCostUsd: 50,
+    })
+    expect(cappedPolicy.ok).toBe(true)
     const { taskIds: costIds } = await createWorkflowWithTasks(repo, { title: '成本上限退出' })
     const costTaskId = mustAt(costIds, 0, 'costIds')
     const expensiveWorker = createScriptedWorker({
@@ -788,26 +822,52 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     )
     const costExit = await tickTianwenSupervisor(
       {
-        decide: makeDecisionRunner(repo.policyId, repo.policyVersion, () => ({
-          fault_class: 'stalled_execution',
-          root_cause_code: 'stall.cost',
-          diagnosis: '不应被调用',
-          recommended_action: 'rework',
-          expected_effect: 'none',
-          rescue_budget: { max_rescue_attempts: 1 },
-          rollback_method: 'none',
-        })),
+        decide: makeDecisionRunner(
+          cappedPolicy.ok ? cappedPolicy.value.id : repo.policyId,
+          cappedPolicy.ok ? cappedPolicy.value.version : repo.policyVersion,
+          () => ({
+            fault_class: 'stalled_execution',
+            root_cause_code: 'stall.cost',
+            diagnosis: '不应被调用',
+            recommended_action: 'rework',
+            expected_effect: 'none',
+            rescue_budget: { max_rescue_attempts: 1 },
+            rollback_method: 'none',
+          }),
+        ),
       },
       { taskId: costTaskId },
     )
     expect(costExit.ok && costExit.value?.kind).toBe('budget_exhausted')
-    expect(costExit.ok && costExit.value?.status).toBe('FAILED')
+    expect(costExit.ok && costExit.value?.status).toBe('PAUSED')
+
+    // 所有者放宽上限后，任务自动恢复 READY 继续推进
+    const raisedPolicy = await publishHighAutonomyPolicy({
+      projectId: repo.repoId,
+      owner: 'owner-alice',
+      now: new Date().toISOString(),
+      maxCostUsd: 100,
+    })
+    expect(raisedPolicy.ok).toBe(true)
+    const resumedCost = await tickTianwenSupervisor({}, { taskId: costTaskId })
+    expect(resumedCost.ok && resumedCost.value?.action).toBe('owner_budget_resumed')
+    expect(resumedCost.ok && resumedCost.value?.status).toBe('READY')
 
     // 策略撤销后必须进入 WAITING_HUMAN，不可静默 FAILED 或越权续跑
     const { taskIds: revIds } = await createWorkflowWithTasks(repo, { title: '策略撤销退出' })
     const revTaskId = mustAt(revIds, 0, 'revIds')
+    const latestPolicyId = raisedPolicy.ok
+      ? raisedPolicy.value.id
+      : cappedPolicy.ok
+        ? cappedPolicy.value.id
+        : repo.policyId
+    const latestPolicyVersion = raisedPolicy.ok
+      ? raisedPolicy.value.version
+      : cappedPolicy.ok
+        ? cappedPolicy.value.version
+        : repo.policyVersion
     await revokeDelegationPolicy(
-      repo.policyId,
+      latestPolicyId,
       'owner-alice',
       'audit freeze',
       new Date().toISOString(),
@@ -820,7 +880,7 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     )
     const revRes = await tickTianwenSupervisor(
       {
-        decide: makeDecisionRunner(repo.policyId, repo.policyVersion, () => ({
+        decide: makeDecisionRunner(latestPolicyId, latestPolicyVersion, () => ({
           fault_class: 'stalled_execution',
           root_cause_code: 'stall.revoked',
           diagnosis: '策略已撤销',
@@ -1396,5 +1456,226 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     const reportText = formatAutonomyReportText(report)
     expect(reportText).toContain('自适应救援=')
     expect(reportText).toContain('CI轮询=')
+  })
+
+  it('5. (#485) 第2次同指纹失败生成 ready_repeated_failure：下一次调度前天问换策略并交付，终结故障票不阻塞同工作流兄弟票', async () => {
+    const repo = await setupHighAutonomyRepo()
+    dirsToClean.push(repo.baseDir)
+    const { taskIds } = await createWorkflowWithTasks(repo, {
+      title: '重复失败换策与隔离兄弟票',
+      scopePaths: ['src'],
+      nodeCount: 3,
+      customPlan: () => {
+        const base = fixtureRoutePlan('M', 3)
+        return {
+          ...base,
+          route_size: 'M',
+          tickets: [
+            {
+              ...mustAt(base.tickets, 0, 'base.tickets'),
+              key: 's1',
+              title: '子票A-重复失败后换策交付',
+              depends_on: [],
+              scope_paths: ['src/a/part1'],
+              acceptance: ['完成 A 实现与验证'],
+            },
+            {
+              ...mustAt(base.tickets, 1, 'base.tickets'),
+              key: 's2',
+              title: '子票B-耗尽后隔离终结不阻塞兄弟',
+              depends_on: [],
+              scope_paths: ['src/a/part2'],
+              acceptance: ['完成 B 实现与验证'],
+            },
+            {
+              ...mustAt(base.tickets, 2, 'base.tickets'),
+              key: 's3',
+              title: '子票C-正常推进交付',
+              depends_on: [],
+              scope_paths: ['src/b'],
+              acceptance: ['完成 C 实现与验证'],
+            },
+          ],
+        }
+      },
+    })
+    const taskA = mustAt(taskIds, 0, 'taskA')
+    const taskB = mustAt(taskIds, 1, 'taskB')
+    const taskC = mustAt(taskIds, 2, 'taskC')
+
+    // 模拟 s1 在 execute 阶段连续 2 次以同一错误签名失败且无新提交，work_turn_handoff + repeated_failure 已落盘（READY）
+    await asOwner(async (c) => {
+      const firstHandoff = {
+        work_turn_handoff: {
+          stage: 'execute',
+          attempt: 1,
+          outcome: 'failed',
+          ended_at: new Date().toISOString(),
+          summary: '首次编译失败：missing symbol foo',
+          error_kind: 'STAGE_ERROR',
+          error_detail: 'tsc failed: missing symbol foo',
+          failure_fingerprint: 'fp-same-exec',
+          failure_class: 'compile',
+          consecutive_same_fingerprint: 1,
+          repeated_failure: false,
+          progress_delta: 'none',
+          changed_files: [],
+          output_commit: null,
+        },
+        repeated_failure: {
+          stage: 'execute',
+          failure_fingerprint: 'fp-same-exec',
+          failure_class: 'compile',
+          consecutive_count: 2,
+          detected_at_attempt: 2,
+          detected_at_generation: 0,
+          error_kind: 'STAGE_ERROR',
+        },
+      }
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET attempts=max_attempts, handoff=$2::jsonb, last_error='STAGE_ERROR: missing symbol foo'
+         WHERE id=$1`,
+        [taskA, JSON.stringify(firstHandoff)],
+      )
+    })
+
+    // 1. 监督扫描优先命中 ready_repeated_failure，并在下一次 worker claim 前由天问切换诊断配置+指导且扩容切片尝试数
+    let seenRepeatedAnomaly = false
+    const decideSwitchForA = makeDecisionRunner(repo.policyId, repo.policyVersion, (facts) => {
+      const ticketFacts = facts.ticket as { attempts?: number; max_attempts?: number }
+      if (ticketFacts.attempts !== undefined && ticketFacts.max_attempts !== undefined) {
+        seenRepeatedAnomaly = true
+      }
+      return {
+        fault_class: 'model_or_harness_fault',
+        root_cause_code: 'execute.repeated_same_fingerprint',
+        diagnosis: '第2次同指纹失败，切换诊断模型配置并补充修复指导后继续执行',
+        recommended_action: 'switch_diagnostic_profile',
+        diagnostic_profile: 'diag-alt-1',
+        guidance: '先导入 symbol foo 再提交验证',
+        expected_effect: '跳出相同错误循环并产出合规提交',
+        rescue_budget: { max_rescue_attempts: 4, max_extra_stage_attempts: 2 },
+        rollback_method: '回退诊断配置覆盖',
+      }
+    })
+    const rescueA = await tickTianwenSupervisor(
+      { decide: decideSwitchForA, allowedProfiles: ['diag-alt-1'] },
+      { taskId: taskA },
+    )
+    expect(seenRepeatedAnomaly).toBe(true)
+    expect(rescueA.ok && rescueA.value?.kind).toBe('rescued')
+    expect(rescueA.ok && rescueA.value?.action).toBe('switch_diagnostic_profile')
+    expect(rescueA.ok && rescueA.value?.status).toBe('READY')
+
+    // worker 认领并跑通 taskA 全阶段至 DONE（全程零人工）
+    const workerA = createScriptedWorker()
+    for (let s = 0; s < 4; s += 1) await tickManagedTicket(workerA, taskA)
+    const afterA = await getManagedTicket(taskA)
+    expect(afterA.ok && afterA.value.status).toBe('DONE')
+
+    // 2. s2 经过 7 次不同救援（>6 次参考值，包含 >2 次不同策略组合）仍无进展，且仍有策略时不被判 FAILED；全部尝试完后天问诚实提议 terminate_failed -> FAILED，但不阻塞 s3
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', current_stage='execute', last_error='ERR_PERSISTENT_FAIL' WHERE id=$1`,
+        [taskB],
+      ),
+    )
+    const actionsSeq = [
+      'targeted_investigate',
+      'targeted_investigate',
+      'rework',
+      'rework',
+      'switch_diagnostic_profile',
+      'switch_diagnostic_profile',
+      'cooldown_reschedule',
+    ] as const
+    for (const act of actionsSeq) {
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', current_stage='execute', pending_decision_id=NULL, pending_decision_revision=NULL, last_error='ERR_PERSISTENT_FAIL'
+           WHERE id=$1`,
+          [taskB],
+        ),
+      )
+      const res = await tickTianwenSupervisor(
+        {
+          allowedProfiles: ['diag-alt-1', 'diag-alt-2'],
+          decide: makeDecisionRunner(repo.policyId, repo.policyVersion, () => ({
+            fault_class: 'stalled_execution',
+            root_cause_code: 'exec.persistent',
+            diagnosis: `尝试策略 ${act}`,
+            recommended_action: act,
+            ...(act === 'targeted_investigate' ? { investigation_focus: 'focus check' } : {}),
+            ...(act === 'rework' ? { guidance: 'retry diff approach' } : {}),
+            ...(act === 'switch_diagnostic_profile' ? { diagnostic_profile: 'diag-alt-1' } : {}),
+            ...(act === 'cooldown_reschedule' ? { cooldown_ms: 1000 } : {}),
+            expected_effect: '推进修复',
+            rescue_budget: { max_rescue_attempts: 4 },
+            rollback_method: 'none',
+          })),
+        },
+        { taskId: taskB },
+      )
+      expect(res.ok).toBe(true)
+      expect(res.ok && res.value?.status).not.toBe('FAILED')
+    }
+
+    // 第 8 轮（>6 次救援之后）：cooldown_reschedule 仍余下 1 次、revise_plan_split 未试，确认仍有软信号并能诚实终结 terminate_failed
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', current_stage='execute', last_error='ERR_PERSISTENT_FAIL' WHERE id=$1`,
+        [taskB],
+      ),
+    )
+    const afterCooldownIso8 = new Date(Date.now() + 60_000).toISOString()
+    let softSignals8: readonly string[] = []
+    const termB = await tickTianwenSupervisor(
+      {
+        allowedProfiles: ['diag-alt-1', 'diag-alt-2'],
+        now: () => afterCooldownIso8,
+        decide: makeDecisionRunner(repo.policyId, repo.policyVersion, (facts) => {
+          const g = facts.adaptive_rescue_guidance as
+            | { soft_signals?: readonly string[] }
+            | undefined
+          softSignals8 = g?.soft_signals ?? []
+          return {
+            fault_class: 'stalled_execution',
+            root_cause_code: 'exec.persistent_irrecoverable',
+            diagnosis: '多次换策仍无法恢复，诚实终结并隔离当前子节点',
+            recommended_action: 'terminate_failed',
+            expected_effect: '诚实 FAILED 终结而不阻塞兄弟票',
+            rescue_budget: { max_rescue_attempts: 4 },
+            rollback_method: 'none',
+          }
+        }),
+      },
+      { taskId: taskB },
+    )
+    expect(softSignals8.length).toBeGreaterThanOrEqual(1)
+    expect(termB.ok && termB.value?.status).toBe('FAILED')
+
+    // 兄弟票 s3（src/index.ts）必须不受 s2 FAILED 影响，正常跑完交付 DONE，且父 workflow 不得因 s2 隔离而进入 WAITING_HUMAN 卡死兄弟
+    for (let s = 0; s < 4; s += 1) await tickManagedTicket(workerA, taskC)
+    const afterC = await getManagedTicket(taskC)
+    expect(afterC.ok && afterC.value.status).toBe('DONE')
+
+    const wfProjRes = await asOwner((c) =>
+      c.query<{ status: string }>(
+        `SELECT status FROM managed_workflow_node WHERE ticket_task_id=$1`,
+        [taskB],
+      ),
+    )
+    expect(wfProjRes.rows[0]?.status).toBe('FAILED')
+
+    const report = await evaluateAutonomyProductionReadiness({
+      repoId: repo.repoId,
+      windowDays: 2,
+      now: () => new Date().toISOString(),
+    })
+    const reportText = formatAutonomyReportText(report)
+    expect(reportText).toContain('天问救援轨迹')
+    expect(reportText).toContain('→')
   })
 })

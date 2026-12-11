@@ -13,7 +13,7 @@ import type {
   ManagedWorkflowTickResult,
 } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
-import type { Context, ContextSection } from '../../contracts/types.js'
+import type { Context, ContextSection, Usage } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
 import { indexCommittedFiles } from '../../fact/git-snapshot.js'
 import { GitWorkspace } from '../../fact/git-workspace.js'
@@ -35,7 +35,16 @@ import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { readRepoVerification } from '../project-verification.js'
+import {
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
+  OWNER_BUDGET_EXHAUSTED_PREFIX,
+} from './adaptive-rescue-policy.js'
 import { computeIntakeAutonomyCohortInTx } from './autonomy-evaluation.js'
+import {
+  readRepoDelegationPoliciesInTx,
+  readRootWorkflowBudgetUsageInTx,
+} from './budget-evidence.js'
 import { ticketHasBoundCheckTarget } from './check-store.js'
 import { computeInfraBackoffSeconds } from './infra-backoff.js'
 import {
@@ -621,6 +630,7 @@ async function commitPlanLocked(
   digest: string,
   allowReplan: boolean,
   replanVerification?: RepoVerificationContract | null,
+  planUsage?: Usage,
 ): Promise<{ readonly version: number; readonly nodeKeys: readonly string[] }> {
   const locked = await c.query<ManagedWorkflow>(
     'SELECT * FROM managed_workflow WHERE id=$1 FOR UPDATE',
@@ -728,6 +738,13 @@ async function commitPlanLocked(
       scopePaths: ticket.scope_paths,
     })),
   })
+  if (planUsage !== undefined) {
+    await workflowEvent(c, workflow.id, 'ManagedWorkflowPlanned', {
+      version,
+      planDigest: digest,
+      usage: planUsage,
+    })
+  }
   return { version, nodeKeys: plan.tickets.map((ticket) => ticket.key) }
 }
 
@@ -767,10 +784,11 @@ async function commitPlanWithClaim(
   routePackage: JstackRoutePackage,
   plan: JstackRoutePlan,
   digest: string,
+  planUsage?: Usage,
 ): Promise<Result<{ readonly version: number; readonly nodeKeys: readonly string[] }>> {
   try {
     const committed = await withManagedWorkflowClaim(claim, async (c) =>
-      commitPlanLocked(c, claim.workflow, routePackage, plan, digest, false),
+      commitPlanLocked(c, claim.workflow, routePackage, plan, digest, false, undefined, planUsage),
     )
     return committed
   } catch (error) {
@@ -945,6 +963,29 @@ export async function tickManagedWorkflow(
           return finish('PAUSED', 'workspace_error', formatWorkflowError(cloned.error))
         }
       }
+      const ownerBudgetPause = await asRole('keel_control', async (c) => {
+        const policies = await readRepoDelegationPoliciesInTx(c, claim.workflow.repo_id)
+        const caps = deriveRepoOwnerBudgetCaps(policies, new Date().toISOString())
+        if (caps.maxCostUsd === null && caps.maxTokens === null) return null
+        const usage = await readRootWorkflowBudgetUsageInTx(c, { workflowId: claim.workflow.id })
+        const gate = evaluateOwnerBudgetGate(caps, usage)
+        return gate.exhausted ? gate : null
+      })
+      if (ownerBudgetPause !== null) {
+        return finish(
+          'PAUSED',
+          'plan_failed',
+          `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${ownerBudgetPause.detail}`,
+          {},
+          {
+            decrementAttempt: true,
+            eventPayload: {
+              code: 'OWNER_BUDGET_EXHAUSTED',
+              dimension: ownerBudgetPause.dimension,
+            },
+          },
+        )
+      }
       const context = await buildPlanContext(claim.workflow, routePackage, planPath)
       if (context.total_tokens > 60000)
         return finish(
@@ -964,6 +1005,7 @@ export async function tickManagedWorkflow(
       })
       if (!planned.ok) {
         const formatted = formatWorkflowError(planned.error)
+        const usagePayload = planned.usage === undefined ? {} : { usage: planned.usage }
         if (planned.error.kind === 'HARNESS_UNAVAILABLE') {
           const consecutive = (await priorConsecutivePlanBackoffs(claim.workflow.id)) + 1
           const nowMs = Date.now()
@@ -975,12 +1017,21 @@ export async function tickManagedWorkflow(
               'plan_backoff',
               formatted,
               {},
-              { decrementAttempt: true, eventPayload: { consecutive, retryAfter } },
+              {
+                decrementAttempt: true,
+                eventPayload: { consecutive, retryAfter, ...usagePayload },
+              },
             )
           }
-          return finish('PAUSED', 'plan_failed', formatted, {}, { decrementAttempt: true })
+          return finish(
+            'PAUSED',
+            'plan_failed',
+            formatted,
+            {},
+            { decrementAttempt: true, eventPayload: usagePayload },
+          )
         }
-        return finish('PAUSED', 'plan_failed', formatted)
+        return finish('PAUSED', 'plan_failed', formatted, {}, { eventPayload: usagePayload })
       }
       const validated = validateRoutePlan(
         planned.value.output,
@@ -988,13 +1039,20 @@ export async function tickManagedWorkflow(
         claim.workflow.scope_paths,
       )
       if (!validated.ok) {
-        return finish('PAUSED', 'plan_rejected', formatWorkflowError(validated.error))
+        return finish(
+          'PAUSED',
+          'plan_rejected',
+          formatWorkflowError(validated.error),
+          {},
+          { eventPayload: { usage: planned.value.usage } },
+        )
       }
       const committed = await commitPlanWithClaim(
         claim,
         routePackage,
         validated.value.plan,
         validated.value.digest,
+        planned.value.usage,
       )
       if (!committed.ok) return releaseClaimOnConflict(committed)
       return ok({

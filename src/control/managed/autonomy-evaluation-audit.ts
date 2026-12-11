@@ -1555,7 +1555,7 @@ export function auditRescueCausality(input: {
 
   interface OpenIncident {
     readonly incident_id: string
-    readonly fault_type: string
+    fault_type: string
     readonly opened_at: string
     readonly opened_ms: number
     readonly attempts: RescueAttemptRecord[]
@@ -1625,6 +1625,14 @@ export function auditRescueCausality(input: {
           }
         }
       }
+      const explicitAnomaly = asString(payload?.anomaly)
+      if (
+        current !== null &&
+        explicitAnomaly !== null &&
+        current.fault_type === 'ManagedTicketStageFailed'
+      ) {
+        current.fault_type = explicitAnomaly
+      }
       if (current === null) {
         const explicitId: string =
           asString(payload?.incidentId) ??
@@ -1633,7 +1641,8 @@ export function auditRescueCausality(input: {
           `${input.taskId}:inc:${seqIdx}`
         current = {
           incident_id: explicitId,
-          fault_type: asString(payload?.code) ?? asString(payload?.faultClass) ?? evType,
+          fault_type:
+            explicitAnomaly ?? asString(payload?.code) ?? asString(payload?.faultClass) ?? evType,
           opened_at: occurredAt,
           opened_ms: tsMs,
           attempts: [],
@@ -1644,7 +1653,24 @@ export function auditRescueCausality(input: {
       }
     }
 
+    if (
+      evType === 'ManagedSupervisorDiagnosed' &&
+      current !== null &&
+      asString(payload?.anomaly) !== null &&
+      current.fault_type === 'ManagedTicketStageFailed'
+    ) {
+      current.fault_type = asString(payload?.anomaly) ?? current.fault_type
+    }
+
     if (ATTEMPT_ACTION_EVENTS.has(evType)) {
+      const explicitAnomaly = asString(payload?.anomaly)
+      if (
+        current !== null &&
+        explicitAnomaly !== null &&
+        current.fault_type === 'ManagedTicketStageFailed'
+      ) {
+        current.fault_type = explicitAnomaly
+      }
       if (current === null) {
         const explicitId: string =
           asString(payload?.incidentId) ??
@@ -1652,7 +1678,7 @@ export function auditRescueCausality(input: {
           `${input.taskId}:inc:${seqIdx}`
         current = {
           incident_id: explicitId,
-          fault_type: asString(payload?.action) ?? evType,
+          fault_type: explicitAnomaly ?? asString(payload?.action) ?? evType,
           opened_at: occurredAt,
           opened_ms: tsMs,
           attempts: [],
@@ -1678,15 +1704,19 @@ export function auditRescueCausality(input: {
           }
         }
       }
+      const terminalStatus = asString(payload?.terminalStatus)
+      const isTerminalClose =
+        evType === 'ManagedSupervisorActionExecuted' &&
+        (terminalStatus === 'FAILED' || terminalStatus === 'CANCELLED')
       current.attempts.push({
         attempt_id: attemptId,
         incident_id: current.incident_id,
         task_id: input.taskId,
         action,
         started_at: occurredAt,
-        verified_at: null,
-        outcome: 'pending',
-        latency_ms: null,
+        verified_at: isTerminalClose ? occurredAt : null,
+        outcome: isTerminalClose ? 'ineffective' : 'pending',
+        latency_ms: isTerminalClose ? 0 : null,
         recurred: false,
         required_human: false,
         quality_regression: input.bypassCount > 0,
@@ -1694,6 +1724,10 @@ export function auditRescueCausality(input: {
       if (evType === 'ManagedSupervisorSystemicIssueReconciled') {
         current.onlyClosedSystemicTicket =
           payload?.delivered !== true && payload?.reconciled !== true
+      }
+      if (isTerminalClose) {
+        closeCurrentIncident(occurredAt, false)
+        continue
       }
     }
 

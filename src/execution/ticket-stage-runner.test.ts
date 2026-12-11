@@ -53,7 +53,7 @@ describe('managed ticket Harness 生命周期', () => {
       error: {
         kind: 'RUN_TURN_LIMIT',
         retryable: true,
-        detail: expect.stringContaining('max_turns=40'),
+        detail: expect.stringContaining('harness 轮数限制'),
       },
       usage: timedOut.usage,
       provenance: { native_session_ref: 'limited-run' },
@@ -235,16 +235,112 @@ describe('managed 阶段墙钟上限', () => {
     expect(wallClocks(adapter)).toEqual([60])
   })
 
-  it('每个阶段按自己的键取上限；天问不受阶段上限影响', async () => {
+  it('每个阶段与天问均按自己的键取墙钟上限 (#483)', async () => {
     const adapter = recordingAdapter({ ...timedOut, status: 'SUCCEEDED', text: '{}' }, PLAN_TOOLS)
-    const seconds = { plan: 1200, execute: 1800, verify: 2400, review: 600, land: 300 }
+    const seconds = {
+      plan: 1200,
+      execute: 1800,
+      verify: 2400,
+      review: 600,
+      land: 300,
+      tianwen: 1500,
+    }
     const worker = ticketWorkerFromAdapter(adapter, (stage) => seconds[stage] * 1000)
     for (const stage of ['execute', 'verify', 'review', 'land'] as const) {
       await worker.run(stageInput(stage))
     }
     await worker.plan(planInput())
     await worker.decide(decisionInput)
-    expect(wallClocks(adapter)).toEqual([1800, 2400, 600, 300, 1200, 900])
+    expect(wallClocks(adapter)).toEqual([1800, 2400, 600, 300, 1200, 1500])
+  })
+
+  it('resume_session_ref 在 CAP-RESUME 支持时传入 RunSpec，会话恢复 0 工具失败时降级重开全新会话 (#484)', async () => {
+    const seenResumes: (string | undefined)[] = []
+    let callIdx = 0
+    const adapter: HarnessAdapter = {
+      describe: () => ({
+        harness_id: 'claude',
+        version: '2.1.337',
+        tier: 'L2',
+        capabilities: ['CAP-HEADLESS', 'CAP-RESUME', 'CAP-STREAM'],
+        tool_inventory: ['Read', 'Edit', 'Write', 'Bash'],
+        cost_basis: 'estimated',
+        limits: { max_input_bytes: null, max_wall_clock_s: null },
+      }),
+      startRun: vi.fn(async (runSpec) => {
+        seenResumes.push(runSpec.resume_session_ref)
+        return ok(handle)
+      }),
+      awaitResult: async () => {
+        callIdx += 1
+        if (callIdx === 1) {
+          return {
+            ok: false,
+            error: {
+              kind: 'HARNESS_UNAVAILABLE',
+              retryable: true,
+              detail: 'session not found',
+            },
+          }
+        }
+        return ok({
+          status: 'SUCCEEDED',
+          text: '{"stage":"execute","status":"completed"}',
+          proposals: [],
+          session_ref: 'fresh-sess-2',
+          usage: { tokens_in: 50, tokens_out: 10, cost_usd: 0.01, cost_basis: 'estimated' },
+        })
+      },
+      peekRunTelemetry: () => ({
+        usage: { tokens_in: 5, tokens_out: 0, cost_usd: null, cost_basis: 'unavailable' },
+        session_ref: null,
+      }),
+      interrupt: async () => ok(undefined),
+      collectChanges: async () =>
+        ok({ files_changed: [], patch: '', commits: [], is_dirty: false }),
+      dispose: vi.fn(async () => ok({ session_ref_retained: true, workspace_cleaned: true })),
+    }
+    const worker = ticketWorkerFromAdapter(adapter)
+    const outcome = await worker.run({
+      ...stageInput('execute'),
+      resume_session_ref: 'stale-sess-1',
+    })
+    expect(seenResumes).toEqual(['stale-sess-1', undefined])
+    expect(outcome.ok).toBe(true)
+    if (outcome.ok) {
+      expect(outcome.value.usage.tokens_in).toBe(55)
+      expect(outcome.value.provenance?.resumed_from_session_ref).toBe('stale-sess-1')
+      expect(outcome.value.provenance?.session_resume_degraded).toBe(true)
+      expect(outcome.value.provenance?.native_session_ref).toBe('fresh-sess-2')
+    }
+  })
+
+  it('#483 托管阶段（execute / verify / review / plan / tianwen）默认不设 max_turns 且天问使用可配置墙钟', async () => {
+    const adapter = recordingAdapter(
+      {
+        ...timedOut,
+        status: 'SUCCEEDED',
+        text: JSON.stringify({ ok: true }),
+      },
+      PLAN_TOOLS,
+    )
+    const worker = ticketWorkerFromAdapter(adapter, (stage) =>
+      stage === 'tianwen' ? 1_800_000 : stage === 'execute' ? 2_400_000 : 900_000,
+    )
+    await worker.run(stageInput('execute'))
+    await worker.decide(decisionInput)
+    await worker.plan(planInput())
+
+    const specs = adapter.startRun.mock.calls.map(
+      (call) => call[0] as { limits: { wall_clock_s: number; max_turns?: number } },
+    )
+    expect(specs).toHaveLength(3)
+    for (const s of specs) {
+      expect(s.limits.max_turns).toBeUndefined()
+    }
+    expect(specs[0]?.limits.wall_clock_s).toBe(2400)
+    expect(specs[1]?.limits.wall_clock_s).toBe(1800)
+    expect(specs[2]?.limits.wall_clock_s).toBe(900)
   })
 })
 

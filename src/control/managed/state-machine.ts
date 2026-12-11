@@ -1045,6 +1045,17 @@ export function projectManagedTicketLifecycle(
         nextAction: '前置恢复/自动返工或天问诊断处理 CI 失败与基线漂移',
       }
     case 'PAUSED':
+      if (
+        typeof input.lastError === 'string' &&
+        input.lastError.startsWith('OWNER_BUDGET_EXHAUSTED:')
+      ) {
+        return {
+          lifecycle: 'NEEDS_OWNER',
+          rawStatus: status,
+          responsibleParty: 'owner',
+          nextAction: '所有者总预算已耗尽，调高或移除预算上限后自动恢复',
+        }
+      }
       if (isExplicitOperatorPauseError(input.lastError, input.hasOperatorPause)) {
         return {
           lifecycle: 'PAUSED',

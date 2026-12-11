@@ -7,12 +7,25 @@ import type {
   ManagedTicketTask,
 } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
+import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
+import {
+  deriveRepoExplicitMaxAttempts,
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
+  OWNER_BUDGET_EXHAUSTED_PREFIX,
+} from './adaptive-rescue-policy.js'
+import {
+  readRepoDelegationPoliciesInTx,
+  readRootWorkflowBudgetUsageInTx,
+  resolveRootWorkflowIdInTx,
+} from './budget-evidence.js'
 import {
   isManagedTicketTerminal,
   type ManagedTicketTrigger,
   resolveTicketTransition,
 } from './state-machine.js'
+import { lockWorkflowForTaskResumeInTx, syncWorkflowOnTaskResumeInTx } from './workflow-store.js'
 
 export function validateManagedTicketStatusTransition(
   from: ManagedTicketStatus,
@@ -143,6 +156,72 @@ export function expectedInputCommit(
   return lastOutput
 }
 
+/** 当所有者调高或移除总预算上限后，自动唤醒因 OWNER_BUDGET_EXHAUSTED 暂停的同仓可恢复任务。 */
+async function wakeOwnerBudgetExhaustedTasksInTx(
+  c: PoolClient,
+  now: string,
+  options: { readonly taskId?: string } = {},
+): Promise<number> {
+  const paused = (
+    await c.query<ManagedTicketTask>(
+      `SELECT *
+       FROM managed_ticket_task
+       WHERE status = 'PAUSED'
+         AND last_error LIKE $1
+         AND ($2::uuid IS NULL OR id = $2)
+       ORDER BY updated_at ASC
+       LIMIT 32`,
+      [`${OWNER_BUDGET_EXHAUSTED_PREFIX}%`, options.taskId ?? null],
+    )
+  ).rows
+  if (paused.length === 0) return 0
+
+  const policiesByRepo = new Map<string, readonly DelegationPolicyVersion[]>()
+  let woken = 0
+  for (const row of paused) {
+    let policies = policiesByRepo.get(row.repo_id)
+    if (policies === undefined) {
+      policies = await readRepoDelegationPoliciesInTx(c, row.repo_id)
+      policiesByRepo.set(row.repo_id, policies)
+    }
+    const caps = deriveRepoOwnerBudgetCaps(policies, now)
+    if (caps.maxCostUsd !== null || caps.maxTokens !== null) {
+      const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: row.id })
+      if (evaluateOwnerBudgetGate(caps, usage).exhausted) continue
+    }
+    const wfLock = await lockWorkflowForTaskResumeInTx(c, row.id)
+    if (!wfLock.ok) continue
+    const locked = (
+      await c.query<ManagedTicketTask>(
+        'SELECT * FROM managed_ticket_task WHERE id=$1 AND status=$2 FOR UPDATE SKIP LOCKED',
+        [row.id, 'PAUSED'],
+      )
+    ).rows[0]
+    if (
+      locked === undefined ||
+      !(locked.last_error ?? '').startsWith(OWNER_BUDGET_EXHAUSTED_PREFIX)
+    ) {
+      continue
+    }
+    assertManagedTicketStatusTransition(locked.status, 'READY', 'ResumeTicket')
+    const nextGen = Number(locked.control_generation) + 1
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET status='READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
+           last_error=NULL, updated_at=$3
+       WHERE id=$1`,
+      [locked.id, nextGen, now],
+    )
+    await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+    await ticketEvent(c, locked.id, 'ManagedTicketResumed', {
+      reason: 'owner_budget_available',
+      controlGeneration: nextGen,
+    })
+    woken++
+  }
+  return woken
+}
+
 /** `leaseSeconds` 必须覆盖认领方单次阶段运行的墙钟上限与清理等待。 */
 export async function claimManagedTicketTask(
   now: string,
@@ -150,151 +229,234 @@ export async function claimManagedTicketTask(
   leaseSeconds: number = managedExecutionLeaseSeconds(),
 ): Promise<ManagedTicketClaim | null> {
   return asRole('keel_control', async (c) => {
-    const candidates = await c.query<ManagedTicketTask>(
-      `SELECT t.* FROM managed_ticket_task t
-       JOIN (
-         SELECT
-           cand.id,
-           ROW_NUMBER() OVER (
-             PARTITION BY cand.repo_id
-             ORDER BY
-               CASE WHEN EXISTS (
-                 SELECT 1
-                 FROM managed_workflow_node n
-                 JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
-                 JOIN managed_systemic_incident si ON si.target_repo_id = w.repo_id
-                 WHERE n.ticket_task_id = cand.id
-                   AND si.status IN ('OPEN', 'FIX_MERGED_PENDING_DEPLOY')
-                   AND si.issue_number IS NOT NULL
-                   AND (
-                     si.fix_workflow_id = w.id
-                     OR w.external_issue LIKE '%#' || si.issue_number::text
-                   )
-               ) THEN 0 ELSE 1 END ASC,
-               CASE cand.current_stage
-                 WHEN 'land' THEN 0
-                 WHEN 'review' THEN 1
-                 WHEN 'verify' THEN 2
-                 ELSE 3
-               END,
-               COALESCE(
-                 CASE
-                   WHEN (cand.handoff->'supervision'->>'scheduling_priority') ~ '^-?[0-9]+$'
-                   THEN (cand.handoff->'supervision'->>'scheduling_priority')::int
-                   ELSE 0
+    await wakeOwnerBudgetExhaustedTasksInTx(c, now, ...(taskId === undefined ? [] : [{ taskId }]))
+
+    for (let skipped = 0; skipped < 16; skipped++) {
+      const candidates = await c.query<ManagedTicketTask>(
+        `SELECT t.* FROM managed_ticket_task t
+         JOIN (
+           SELECT
+             cand.id,
+             ROW_NUMBER() OVER (
+               PARTITION BY cand.repo_id
+               ORDER BY
+                 CASE WHEN EXISTS (
+                   SELECT 1
+                   FROM managed_workflow_node n
+                   JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+                   JOIN managed_systemic_incident si ON si.target_repo_id = w.repo_id
+                   WHERE n.ticket_task_id = cand.id
+                     AND si.status IN ('OPEN', 'FIX_MERGED_PENDING_DEPLOY')
+                     AND si.issue_number IS NOT NULL
+                     AND (
+                       si.fix_workflow_id = w.id
+                       OR w.external_issue LIKE '%#' || si.issue_number::text
+                     )
+                 ) THEN 0 ELSE 1 END ASC,
+                 CASE cand.current_stage
+                   WHEN 'land' THEN 0
+                   WHEN 'review' THEN 1
+                   WHEN 'verify' THEN 2
+                   ELSE 3
                  END,
-                 0
-               ) DESC,
-               cand.updated_at,
-               cand.id
-           ) AS repo_rank
-         FROM managed_ticket_task cand
-         WHERE ($1::uuid IS NULL OR cand.id=$1)
-           AND NOT EXISTS (
-             SELECT 1 FROM managed_runtime_upgrade u
-             WHERE u.component='keel'
-               AND u.status IN ('DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK')
-           )
-           AND (
-             (
-               cand.status='READY'
-               AND (
-                 $1::uuid IS NOT NULL
-                 OR cand.handoff->'infra_backoff'->>'retry_after' IS NULL
-                 OR (cand.handoff->'infra_backoff'->>'retry_after')::timestamptz <= clock_timestamp()
-               )
+                 COALESCE(
+                   CASE
+                     WHEN (cand.handoff->'supervision'->>'scheduling_priority') ~ '^-?[0-9]+$'
+                     THEN (cand.handoff->'supervision'->>'scheduling_priority')::int
+                     ELSE 0
+                   END,
+                   0
+                 ) DESC,
+                 cand.updated_at,
+                 cand.id
+             ) AS repo_rank
+           FROM managed_ticket_task cand
+           WHERE ($1::uuid IS NULL OR cand.id=$1)
+             AND NOT EXISTS (
+               SELECT 1 FROM managed_runtime_upgrade u
+               WHERE u.component='keel'
+                 AND u.status IN ('DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK')
              )
-             OR (cand.status='RUNNING' AND cand.lease_until <= clock_timestamp())
-           )
-       ) fair ON fair.id=t.id
-       WHERE NOT EXISTS (
-         SELECT 1 FROM managed_runtime_upgrade u
-         WHERE u.component='keel'
-           AND u.status IN ('DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK')
-       )
-       AND (
-         (
-           t.status='READY'
-           AND (
-             $1::uuid IS NOT NULL
-             OR t.handoff->'infra_backoff'->>'retry_after' IS NULL
-             OR (t.handoff->'infra_backoff'->>'retry_after')::timestamptz <= clock_timestamp()
-           )
-         )
-         OR (t.status='RUNNING' AND t.lease_until <= clock_timestamp())
-       )
-       ORDER BY
-         CASE WHEN EXISTS (
-           SELECT 1
-           FROM managed_workflow_node n
-           JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
-           JOIN managed_systemic_incident si ON si.target_repo_id = w.repo_id
-           WHERE n.ticket_task_id = t.id
-             AND si.status IN ('OPEN', 'FIX_MERGED_PENDING_DEPLOY')
-             AND si.issue_number IS NOT NULL
              AND (
-               si.fix_workflow_id = w.id
-               OR w.external_issue LIKE '%#' || si.issue_number::text
+               (
+                 cand.status='READY'
+                 AND NOT COALESCE(
+                   cand.handoff ? 'repeated_failure'
+                   AND (cand.handoff->'repeated_failure'->>'detected_at_generation') ~ '^[0-9]+$'
+                   AND (cand.handoff->'repeated_failure'->>'detected_at_generation')::int = cand.control_generation,
+                   false
+                 )
+                 AND (
+                   $1::uuid IS NOT NULL
+                   OR cand.handoff->'infra_backoff'->>'retry_after' IS NULL
+                   OR (cand.handoff->'infra_backoff'->>'retry_after')::timestamptz <= clock_timestamp()
+                 )
+               )
+               OR (cand.status='RUNNING' AND cand.lease_until <= clock_timestamp())
              )
-         ) THEN 0 ELSE 1 END ASC,
-         fair.repo_rank ASC,
-         COALESCE(
-           CASE
-             WHEN (t.handoff->'supervision'->>'scheduling_priority') ~ '^-?[0-9]+$'
-             THEN (t.handoff->'supervision'->>'scheduling_priority')::int
-             ELSE 0
-           END,
-           0
-         ) DESC,
-         t.updated_at,t.id
-       FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
-      [taskId ?? null],
-    )
-    const task = candidates.rows[0]
-    if (task === undefined) return null
-    if (task.status === 'RUNNING') {
-      await c.query(
-        `UPDATE managed_ticket_stage SET status='FAILED',ended_at=$2,error='owner lease expired'
-         WHERE task_id=$1 AND status='RUNNING'`,
-        [task.id, now],
+         ) fair ON fair.id=t.id
+         WHERE NOT EXISTS (
+           SELECT 1 FROM managed_runtime_upgrade u
+           WHERE u.component='keel'
+             AND u.status IN ('DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK')
+         )
+         AND (
+           (
+             t.status='READY'
+             AND NOT COALESCE(
+               t.handoff ? 'repeated_failure'
+               AND (t.handoff->'repeated_failure'->>'detected_at_generation') ~ '^[0-9]+$'
+               AND (t.handoff->'repeated_failure'->>'detected_at_generation')::int = t.control_generation,
+               false
+             )
+             AND (
+               $1::uuid IS NOT NULL
+               OR t.handoff->'infra_backoff'->>'retry_after' IS NULL
+               OR (t.handoff->'infra_backoff'->>'retry_after')::timestamptz <= clock_timestamp()
+             )
+           )
+           OR (t.status='RUNNING' AND t.lease_until <= clock_timestamp())
+         )
+         ORDER BY
+           CASE WHEN EXISTS (
+             SELECT 1
+             FROM managed_workflow_node n
+             JOIN managed_workflow w ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+             JOIN managed_systemic_incident si ON si.target_repo_id = w.repo_id
+             WHERE n.ticket_task_id = t.id
+               AND si.status IN ('OPEN', 'FIX_MERGED_PENDING_DEPLOY')
+               AND si.issue_number IS NOT NULL
+               AND (
+                 si.fix_workflow_id = w.id
+                 OR w.external_issue LIKE '%#' || si.issue_number::text
+               )
+           ) THEN 0 ELSE 1 END ASC,
+           fair.repo_rank ASC,
+           COALESCE(
+             CASE
+               WHEN (t.handoff->'supervision'->>'scheduling_priority') ~ '^-?[0-9]+$'
+               THEN (t.handoff->'supervision'->>'scheduling_priority')::int
+               ELSE 0
+             END,
+             0
+           ) DESC,
+           t.updated_at,t.id
+         FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
+        [taskId ?? null],
       )
-      const activeWriter = objectRecord(objectRecord(task.handoff)?.active_writer)
-      await ticketEvent(c, task.id, 'ManagedTicketLeaseExpired', {
-        token: task.lease_token,
-        ...(activeWriter === null ? {} : { activeWriter }),
+      const task = candidates.rows[0]
+      if (task === undefined) return null
+      if (task.status === 'RUNNING') {
+        await c.query(
+          `UPDATE managed_ticket_stage SET status='FAILED',ended_at=$2,error='owner lease expired'
+           WHERE task_id=$1 AND status='RUNNING'`,
+          [task.id, now],
+        )
+        const activeWriter = objectRecord(objectRecord(task.handoff)?.active_writer)
+        await ticketEvent(c, task.id, 'ManagedTicketLeaseExpired', {
+          token: task.lease_token,
+          ...(activeWriter === null ? {} : { activeWriter }),
+        })
+      }
+
+      // 派发新阶段尝试前先串行校验原始根工作流累计用量与所有者总预算（未配置则不封顶）
+      const rootWfId = await resolveRootWorkflowIdInTx(c, { taskId: task.id })
+      await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+        `owner_budget:${rootWfId ?? task.id}`,
+      ])
+      const policies = await readRepoDelegationPoliciesInTx(c, task.repo_id)
+      const budgetCaps = deriveRepoOwnerBudgetCaps(policies, now)
+      if (budgetCaps.maxCostUsd !== null || budgetCaps.maxTokens !== null) {
+        const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: task.id })
+        const gate = evaluateOwnerBudgetGate(budgetCaps, rootUsage)
+        if (gate.exhausted) {
+          assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
+          const pauseError = `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${gate.detail}`
+          const nextGen = Number(task.control_generation) + 1
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 last_error=$3, updated_at=$4
+             WHERE id=$1`,
+            [task.id, nextGen, pauseError, now],
+          )
+          await ticketEvent(c, task.id, 'ManagedTicketPaused', {
+            reason: pauseError,
+            code: 'OWNER_BUDGET_EXHAUSTED',
+            dimension: gate.dimension,
+            rootWorkflowId: rootUsage.rootWorkflowId,
+            knownCostUsd: rootUsage.knownCostUsd,
+            knownTokens: rootUsage.knownTokens,
+            maxCostUsd: budgetCaps.maxCostUsd,
+            maxTokens: budgetCaps.maxTokens,
+            controlGeneration: nextGen,
+          })
+          if (taskId !== undefined) return null
+          continue
+        }
+      }
+
+      if (task.attempts >= task.max_attempts) {
+        const repoRow = (
+          await c.query<{ autonomy_preset: string }>(
+            'SELECT autonomy_preset FROM repo WHERE id=$1',
+            [task.repo_id],
+          )
+        ).rows[0]
+        const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, now)
+        if (repoRow?.autonomy_preset === 'high_autonomy' && explicitMaxAttempts === null) {
+          assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
+          const pauseError = `ATTEMPT_LIMIT_REACHED: 阶段尝试次数已达当前切片上限（${task.attempts}/${task.max_attempts}），转交天问切换策略`
+          const nextGen = Number(task.control_generation) + 1
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 last_error=$3, updated_at=$4
+             WHERE id=$1`,
+            [task.id, nextGen, pauseError, now],
+          )
+          await ticketEvent(c, task.id, 'ManagedTicketPaused', {
+            code: 'ATTEMPT_LIMIT_REACHED',
+            reason: pauseError,
+            attempts: task.attempts,
+            maxAttempts: task.max_attempts,
+            controlGeneration: nextGen,
+          })
+          if (taskId !== undefined) return null
+          continue
+        }
+        assertManagedTicketStatusTransition(task.status, 'FAILED', 'FailTicket')
+        await c.query(
+          `UPDATE managed_ticket_task SET status='FAILED',last_error='managed ticket attempt budget exhausted',
+             lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE id=$1`,
+          [task.id, now],
+        )
+        await ticketEvent(c, task.id, 'ManagedTicketBudgetExhausted', {})
+        return null
+      }
+      const token = randomUUID()
+      const attempt = task.attempts + 1
+      assertManagedTicketStatusTransition(task.status, 'RUNNING', 'ClaimStage', {
+        allowSameNonTerminal: task.status === 'RUNNING',
       })
-    }
-    if (task.attempts >= task.max_attempts) {
-      assertManagedTicketStatusTransition(task.status, 'FAILED', 'FailTicket')
       await c.query(
-        `UPDATE managed_ticket_task SET status='FAILED',last_error='managed ticket attempt budget exhausted',
-           lease_token=NULL,lease_until=NULL,updated_at=$2 WHERE id=$1`,
-        [task.id, now],
+        `UPDATE managed_ticket_task SET status='RUNNING',lease_token=$2,
+           lease_until=clock_timestamp() + $4 * interval '1 second',
+           attempts=attempts+1,last_error=NULL,updated_at=$3 WHERE id=$1`,
+        [task.id, token, now, leaseSeconds],
       )
-      await ticketEvent(c, task.id, 'ManagedTicketBudgetExhausted', {})
-      return null
+      await ticketEvent(c, task.id, 'ManagedTicketAttemptStarted', {
+        attempt,
+        token,
+        stage: task.current_stage,
+      })
+      return {
+        task: { ...task, status: 'RUNNING', lease_token: token, attempts: attempt },
+        token,
+        attempt,
+      }
     }
-    const token = randomUUID()
-    const attempt = task.attempts + 1
-    assertManagedTicketStatusTransition(task.status, 'RUNNING', 'ClaimStage', {
-      allowSameNonTerminal: task.status === 'RUNNING',
-    })
-    await c.query(
-      `UPDATE managed_ticket_task SET status='RUNNING',lease_token=$2,
-         lease_until=clock_timestamp() + $4 * interval '1 second',
-         attempts=attempts+1,last_error=NULL,updated_at=$3 WHERE id=$1`,
-      [task.id, token, now, leaseSeconds],
-    )
-    await ticketEvent(c, task.id, 'ManagedTicketAttemptStarted', {
-      attempt,
-      token,
-      stage: task.current_stage,
-    })
-    return {
-      task: { ...task, status: 'RUNNING', lease_token: token, attempts: attempt },
-      token,
-      attempt,
-    }
+    return null
   })
 }
 

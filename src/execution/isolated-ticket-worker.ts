@@ -121,10 +121,12 @@ export function createIsolatedTicketWorker(
             continuation === undefined
               ? input.context
               : appendModelFailoverContinuationContext(input.context, continuation)
+          const isFallbackModel = candidate.model !== route.value.model
           return workerFor(adapter).run({
             ...input,
             context: nextContext,
-            ...(input.execution === undefined || candidate.model === route.value.model
+            ...(isFallbackModel ? { resume_session_ref: undefined } : {}),
+            ...(input.execution === undefined || !isFallbackModel
               ? {}
               : {
                   execution: {
@@ -178,7 +180,7 @@ export function createIsolatedTicketWorker(
     harness,
     toolInventory: options.descriptor.tool_inventory ?? [],
     verifyTimeoutMs: stageTimeoutMs('verify'),
-    // 天问固定用缺省上限，所以最长的一次运行不会短于它。
+    // 取所有可配阶段（含 plan / execute / verify / review / land / tianwen）墙钟上限的最大值，保证租约完整覆盖。
     maxRunMs: Math.max(MANAGED_STAGE_TIMEOUT_MS, ...TIMEOUT_STAGES.map(stageTimeoutMs)),
     run,
     decide,
@@ -604,6 +606,15 @@ async function runWithModelFallbacks<
         session_ref_changed: hop.session_ref_changed ?? false,
         failover_trace: hops,
         usage_accumulated: totalUsage,
+        ...(stepProvenance?.turn_observation === undefined
+          ? {}
+          : { turn_observation: stepProvenance.turn_observation }),
+        ...(stepProvenance?.resumed_from_session_ref === undefined
+          ? {}
+          : { resumed_from_session_ref: stepProvenance.resumed_from_session_ref }),
+        ...(stepProvenance?.session_resume_degraded === undefined
+          ? {}
+          : { session_resume_degraded: stepProvenance.session_resume_degraded }),
       }
       return {
         ok: true,
@@ -624,6 +635,15 @@ async function runWithModelFallbacks<
         session_ref_changed: hop.session_ref_changed ?? false,
         failover_trace: hops,
         usage_accumulated: totalUsage,
+        ...(stepProvenance?.turn_observation === undefined
+          ? {}
+          : { turn_observation: stepProvenance.turn_observation }),
+        ...(stepProvenance?.resumed_from_session_ref === undefined
+          ? {}
+          : { resumed_from_session_ref: stepProvenance.resumed_from_session_ref }),
+        ...(stepProvenance?.session_resume_degraded === undefined
+          ? {}
+          : { session_resume_degraded: stepProvenance.session_resume_degraded }),
       }
       return {
         ok: false,

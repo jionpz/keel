@@ -102,12 +102,15 @@ describe('managed 写执行 worker 的阶段上限', () => {
       ['verify', 900_000],
       ['review', 900_000],
       ['land', 900_000],
+      ['tianwen', 900_000],
     ])
   })
 
   it('没有 profile 时每个阶段都是 900 秒', () => {
     const timeouts = stageTimeoutsFor({ allowlist: [] }, 'omp')
-    expect(TIMEOUT_STAGES.map(timeouts)).toEqual([900_000, 900_000, 900_000, 900_000, 900_000])
+    expect(TIMEOUT_STAGES.map(timeouts)).toEqual([
+      900_000, 900_000, 900_000, 900_000, 900_000, 900_000,
+    ])
   })
 
   it('只读所选 harness 的表，不把别的 harness 的上限串过来', () => {
@@ -154,6 +157,44 @@ describe('managed 写执行 worker 的阶段上限', () => {
       '--max-time=1800',
       '--max-time=900',
     ])
+  })
+
+  it('#483 tianwen 可通过 stages.tianwen.timeout_s 配置墙钟上限并进入 maxRunMs 与命令行参数', async () => {
+    const settings = routing({ stages: { tianwen: { timeout_s: 1800 } } })
+    expect(stageTimeoutsFor(settings, 'omp')('tianwen')).toBe(1_800_000)
+    expect(maxRunMs(settings)).toBe(1_800_000)
+
+    const calls: string[][] = []
+    const spawnFn = ((_bin: string, args: readonly string[]) => {
+      calls.push([...args])
+      const child = new EventEmitter() as EventEmitter & { stdout: Readable; stderr: Readable }
+      child.stdout = Readable.from([
+        '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"{}"}]}]}\n',
+      ])
+      child.stderr = Readable.from([])
+      child.stdout.on('end', () => child.emit('close', 0))
+      return child
+    }) as unknown as typeof spawn
+    const worker = ticketWorkerFromAdapter(
+      new OmpAdapter({ spawnFn }),
+      stageTimeoutsFor(settings, 'omp'),
+    )
+    const decRes = await worker.decide({
+      attempt_id: 'tw-1',
+      task_id: 'task-1',
+      repo_id: 'repo-1',
+      workspace_path: '/tmp/ws',
+      context: {
+        context_id: 'c1',
+        recipe_id: 'r1',
+        recipe_version: '1',
+        sections: [],
+        total_tokens: 0,
+        dropped: [],
+      },
+    })
+    expect(decRes.ok).toBe(true)
+    expect(calls[0]?.find((a) => a.startsWith('--max-time='))).toBe('--max-time=1800')
   })
 })
 

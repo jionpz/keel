@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   HarnessDescriptor,
+  PartialRunTelemetry,
   RunHandle,
   RunHooks,
   RunResult,
@@ -76,6 +77,7 @@ export interface ClaudeArgvOpts {
 
 interface ClaudeRunState extends CliRunState {
   readonly effort: ClaudeEffortLevel | undefined
+  parser: ClaudeStreamParser | null
 }
 
 function resolveClaudeEffort(raw: string | undefined): Result<ClaudeEffortLevel | undefined> {
@@ -114,14 +116,17 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       version: 'unknown',
       tier: tierOf(CLAUDE_CAPABILITIES),
       capabilities: CLAUDE_CAPABILITIES,
-      tool_inventory: this.opts.toolInventory ?? CLAUDE_TOOL_INVENTORY_2_1_314,
+      tool_inventory: this.opts.toolInventory ?? CLAUDE_TOOL_INVENTORY_2_1_337,
       cost_basis: 'estimated',
       limits: { max_input_bytes: null, max_wall_clock_s: null },
     }
   }
 
   async startRun(spec: RunSpec, hooks?: RunHooks): Promise<Result<RunHandle>> {
-    if (!Number.isSafeInteger(spec.limits.max_turns) || spec.limits.max_turns < 1)
+    if (
+      spec.limits.max_turns !== undefined &&
+      (!Number.isSafeInteger(spec.limits.max_turns) || spec.limits.max_turns < 1)
+    )
       return err(makeError('CONFIG_INVALID', 'Claude Code max_turns 必须是正整数'))
     if (spec.model !== undefined && spec.model.trim() === '') {
       return err(makeError('CAPABILITY_UNSUPPORTED', 'RunSpec.model 不能为空白；空白不等于未指定'))
@@ -144,7 +149,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
 
     const tools = resolveClaudeTools(
       spec.permissions.allowed_tools,
-      this.opts.toolInventory ?? CLAUDE_TOOL_INVENTORY_2_1_314,
+      this.opts.toolInventory ?? CLAUDE_TOOL_INVENTORY_2_1_337,
       this.opts.allowShellFallback ?? false,
     )
     if (!tools.ok) return err(tools.error)
@@ -156,6 +161,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
         handle,
         spec,
         effort: effort.value,
+        parser: null,
         baseSha,
         aborted: false,
         timeout: false,
@@ -166,6 +172,11 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
     )
   }
 
+  override peekRunTelemetry(handle: RunHandle): PartialRunTelemetry | null {
+    const state = this.find(handle)
+    return state?.parser?.peekTelemetry() ?? null
+  }
+
   private async exec(
     spec: RunSpec,
     state: ClaudeRunState,
@@ -174,15 +185,20 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
   ): Promise<Result<RunResult>> {
     const prompt = renderContextPrompt(spec)
     const requestedModel = spec.model !== undefined ? spec.model.trim() : this.model?.trim()
+    const resumeSessionRef = spec.resume_session_ref?.trim()
     const argvOpts: ClaudeArgvOpts = {
       ...(requestedModel === undefined || requestedModel === '' ? {} : { model: requestedModel }),
       ...(state.effort === undefined ? {} : { effort: state.effort }),
       ...(this.opts.strictMcpConfig === true ? { strictMcpConfig: true } : {}),
+      ...(resumeSessionRef === undefined || resumeSessionRef === ''
+        ? {}
+        : { sessionRef: resumeSessionRef }),
       prompt,
       tools,
     }
     const argv = buildClaudeArgv(spec, argvOpts)
-    const parser = new ClaudeStreamParser()
+    const parser = new ClaudeStreamParser(undefined, spec.workspace.path)
+    state.parser = parser
     const progress = createCliProgressTracker<ClaudeProgressEvent>(
       hooks,
       'message_update',
@@ -215,6 +231,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       session_ref: parsed.sessionRef,
       session_refs_observed: parsed.sessionRefsObserved,
       session_ref_changed: parsed.sessionRefChanged,
+      turn_observation: parsed.turnObservation,
     }
     const probe = parsed.repeatedProbe === null ? {} : { repeated_probe: parsed.repeatedProbe }
     if (state.aborted)
@@ -368,19 +385,17 @@ export function buildClaudeArgv(spec: RunSpec, opts: ClaudeArgvOpts = {}): strin
     '--include-partial-messages',
   ]
 
-  argv.push(
-    '--permission-mode',
-    permissionMode(spec.permissions.mode),
-    '--max-turns',
-    String(spec.limits.max_turns),
-  )
+  argv.push('--permission-mode', permissionMode(spec.permissions.mode))
+  if (spec.limits.max_turns !== undefined) {
+    argv.push('--max-turns', String(spec.limits.max_turns))
+  }
 
   const tools =
     opts.tools !== undefined
       ? [...opts.tools]
       : requireClaudeTools(
           spec.permissions.allowed_tools,
-          opts.toolInventory ?? CLAUDE_TOOL_INVENTORY_2_1_314,
+          opts.toolInventory ?? CLAUDE_TOOL_INVENTORY_2_1_337,
           opts.allowShellFallback ?? false,
         )
   if (tools.length === 0) {
@@ -421,7 +436,40 @@ export function buildClaudeArgv(spec: RunSpec, opts: ClaudeArgvOpts = {}): strin
 }
 
 /**
- * claude 2.1.314 实测的可用工具清单（`system.init.tools`）。
+ * claude 2.1.337 实测的可用工具清单（`system.init.tools` 含原生 Grep / Glob，无独立 LS）。
+ */
+export const CLAUDE_TOOL_INVENTORY_2_1_337: readonly string[] = [
+  'Task',
+  'Bash',
+  'CronCreate',
+  'CronDelete',
+  'CronList',
+  'DesignSync',
+  'Edit',
+  'EnterWorktree',
+  'ExitWorktree',
+  'Glob',
+  'Grep',
+  'ListAgents',
+  'LSP',
+  'Monitor',
+  'NotebookEdit',
+  'PushNotification',
+  'Read',
+  'ReportFindings',
+  'ScheduleWakeup',
+  'SendMessage',
+  'Skill',
+  'TaskStop',
+  'ToolSearch',
+  'WebFetch',
+  'WebSearch',
+  'Workflow',
+  'Write',
+]
+
+/**
+ * claude 2.1.314 历史可用工具清单（留作兼容回退基线测试用）。
  *
  * 不含 Grep / Glob / Agent：因此 `grep` / `find` / `ls` 回退 `Bash` 并获得 shell，
  * 不是只读；`delegate` 按清单选 `Task` 或 `Agent`。
@@ -466,7 +514,7 @@ const CLAUDE_TOOL_ALIASES: Readonly<Record<string, string>> = {
 const CLAUDE_SEARCH_ALIASES: Readonly<Record<string, readonly string[]>> = {
   grep: ['Grep'],
   find: ['Glob'],
-  ls: ['LS'],
+  ls: ['LS', 'Glob'],
 }
 
 type ClaudeToolResolution =
@@ -502,7 +550,7 @@ function resolveClaudeToolName(
 
 export function resolveClaudeTools(
   tools: readonly string[],
-  inventory: readonly string[] = CLAUDE_TOOL_INVENTORY_2_1_314,
+  inventory: readonly string[] = CLAUDE_TOOL_INVENTORY_2_1_337,
   allowShellFallback = false,
 ): Result<readonly string[]> {
   const out: string[] = []

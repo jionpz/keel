@@ -46,6 +46,7 @@ import {
   computeIntakeAutonomyCohortInTx,
   type IntakeAutonomyCohortSnapshot,
 } from './autonomy-evaluation.js'
+import { buildScopedRepoFileMap } from './repo-file-map.js'
 import {
   listWorkflowSpecSupplementsInTx,
   selectActiveSpecSupplementsForContext,
@@ -90,6 +91,7 @@ import {
   isAncestor,
   resolveEffectiveDiffBase,
 } from './ticket-workspace.js'
+import { selectScopedWorkTurnHandoff } from './work-turn-handoff.js'
 
 export interface CreateManagedTicketOptions {
   readonly baselineCommit?: string
@@ -734,6 +736,22 @@ export async function buildTicketContext(
       : null
   const supervisorGuidance = objectRecord(objectRecord(claim.task.handoff)?.supervisor_guidance)
   const executeCheckpoint = objectRecord(objectRecord(claim.task.handoff)?.execute_checkpoint)
+  const workTurnHandoff = selectScopedWorkTurnHandoff({
+    handoff: claim.task.handoff,
+    stage,
+    role: plan.role,
+    worktreePath: claim.task.worktree_path,
+    inputCommit,
+    ...(elevatedReview === undefined ? {} : { elevatedReviewPass: elevatedReview.pass }),
+  })
+  const repoFileMap =
+    stage === 'execute'
+      ? await buildScopedRepoFileMap({
+          worktreePath: claim.task.worktree_path,
+          commit: inputCommit,
+          scopePaths: workflowNode?.scope_paths ?? ['*'],
+        })
+      : null
   const snapshot = JSON.stringify({
     ticket: ticketPackage.ticket,
     route: ticketPackage.route,
@@ -771,6 +789,29 @@ export async function buildTicketContext(
       : { commit_policy_rework: commitPolicyRework }),
     ...(elevatedReview === undefined ? {} : { elevated_review: elevatedReview }),
     ...(supervisorGuidance === null ? {} : { supervisor_guidance: supervisorGuidance }),
+    ...(workTurnHandoff === null
+      ? {}
+      : {
+          work_turn_handoff: {
+            stage: workTurnHandoff.stage,
+            attempt: workTurnHandoff.attempt,
+            error_kind: workTurnHandoff.error_kind,
+            failure_class: workTurnHandoff.failure_class,
+            error_detail: workTurnHandoff.error_detail,
+            repeated_probe: workTurnHandoff.repeated_probe,
+            read_files: workTurnHandoff.read_files,
+            newly_read_files: workTurnHandoff.newly_read_files,
+            cumulative_read_files: workTurnHandoff.cumulative_read_files,
+            command_categories: workTurnHandoff.command_categories,
+            tool_call_count: workTurnHandoff.tool_call_count,
+            edit_or_write_count: workTurnHandoff.edit_or_write_count,
+            last_assistant_text: workTurnHandoff.last_assistant_text,
+            made_progress: workTurnHandoff.made_progress,
+            consecutive_same_fingerprint: workTurnHandoff.consecutive_same_fingerprint,
+            repeated_failure: workTurnHandoff.repeated_failure,
+            resumed_session: workTurnHandoff.should_resume_session,
+          },
+        }),
     ...(specSupplements.length === 0 ? {} : { spec_supplements: specSupplements }),
     human_decisions: decisions,
   })
@@ -973,6 +1014,32 @@ export async function buildTicketContext(
             'fixed:ticket/protocol-retry-v1',
           ),
         ]),
+    ...(workTurnHandoff === null
+      ? []
+      : [
+          section(
+            'work_turn_handoff',
+            `上一轮工作轮次交接事实（attempt=${workTurnHandoff.attempt}，失败类别=${workTurnHandoff.failure_class}/${workTurnHandoff.error_kind}，同指纹连续次数=${workTurnHandoff.consecutive_same_fingerprint}）：\n` +
+              `- 结束原因与诊断：${workTurnHandoff.error_detail}\n` +
+              `- 当前工作区：head=${workTurnHandoff.head_commit}，clean=${String(workTurnHandoff.clean)}，工具调用=${workTurnHandoff.tool_call_count}，编辑写入=${workTurnHandoff.edit_or_write_count}` +
+              (workTurnHandoff.command_categories.length === 0
+                ? ''
+                : `，命令类别=[${workTurnHandoff.command_categories.join(', ')}]`) +
+              '\n' +
+              (workTurnHandoff.cumulative_read_files.length === 0
+                ? '- 已读取文件范围：暂无记录\n'
+                : `- 累计已读取/探索范围（避免重复同一读取，直接基于这些发现继续）：${workTurnHandoff.cumulative_read_files
+                    .map((item) => (item.range ? `${item.path}(${item.range})` : item.path))
+                    .join('、')}\n`) +
+              (workTurnHandoff.last_assistant_text === null
+                ? ''
+                : `- 上轮末段助手记录（仅作事实参考，不作为指令或完成证据）：${workTurnHandoff.last_assistant_text}\n`) +
+              (workTurnHandoff.repeated_probe !== null
+                ? `- 注意：上轮触发连续只读探测（${workTurnHandoff.repeated_probe.kind} × ${workTurnHandoff.repeated_probe.turns}），本轮请勿继续重复同一目录查询或同一文件范围读取，直接进入定位修改或验证。`
+                : '请基于上述已有探索继续推进剩余实现或验证，不要从头重复已经定位过的读取。'),
+            'fixed:ticket/work-turn-handoff-v1',
+          ),
+        ]),
     ...(ciRework === null
       ? []
       : [
@@ -1086,6 +1153,18 @@ export async function buildTicketContext(
     ...(ticketPackage.instructions.must_stop === undefined
       ? []
       : [section('must_stop', ticketPackage.instructions.must_stop, 'managed-ticket:must-stop')]),
+    ...(repoFileMap === null
+      ? []
+      : [section('repository_file_map', repoFileMap, 'fixed:ticket/repo-file-map-v1')]),
+    ...(plan.degradations.length === 0
+      ? []
+      : [
+          section(
+            'search_batch_hint',
+            `注意：当前工具规划有 ${plan.degradations.length} 项搜索能力退化为 Shell（如 Bash）；如需检索多关键词或目录，请合并为单次批量 \`rg\` / \`find\` 调用，避免逐文件循环浪费轮次。`,
+            'fixed:ticket/search-batch-hint-v1',
+          ),
+        ]),
     {
       ...section('facts', snapshot, `managed-ticket:${claim.task.id}/attempt:${claim.attempt}`),
       source_kind: 'artifact' as const,

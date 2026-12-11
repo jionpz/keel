@@ -868,7 +868,7 @@ describe('天问主动自治监督者 (#364)', () => {
     expect(r1.ok && r1.value?.action).toBe('auto_reobserve_checks')
     expect(decideCalls).toBe(0)
 
-    // 第 2 次相同停滞且无进展，进入天问监督救援第 1..MAX 次后触达指纹上限停止循环
+    // 第 2 次相同停滞且无进展，前 2 次 rework 均被接纳，第 3 次模型仍固执提议同一无效 rework 时必须被确定性拒绝，但仍不以经验次数直接判 FAILED；当改提议 terminate_failed 时才干净终结为 FAILED（零人工）
     for (let i = 0; i < MAX_SUPERVISOR_RESCUES_PER_FINGERPRINT; i++) {
       await asOwner((c) =>
         c.query(
@@ -881,20 +881,59 @@ describe('天问主动自治监督者 (#364)', () => {
       expect(rescue.ok && rescue.value?.kind).toBe('rescued')
     }
 
-    // 第 N+1 次同指纹无进展回到 PAUSED：高自治非业务技术故障必须直接预算耗尽终结为 FAILED（不再调天问、不制造 WAITING_HUMAN）
+    // 第 3 次若仍重复提交同一无效 rework 策略 -> 确定性拒绝 (rejected)，禁止重复执行同一无效方案
     await asOwner((c) =>
       c.query(
         `UPDATE managed_ticket_task SET status='PAUSED', current_stage='execute', last_error='CI_LOOP_STALL' WHERE id=$1`,
         [taskId],
       ),
     )
-    const callsBeforeExhaustion = decideCalls
-    const exhausted = await tickTianwenSupervisor({ decide }, { taskId })
-    expect(exhausted.ok).toBe(true)
-    if (!exhausted.ok) return
-    expect(exhausted.value?.kind).toBe('budget_exhausted')
-    expect(exhausted.value?.status).toBe('FAILED')
-    expect(decideCalls).toBe(callsBeforeExhaustion)
+    const dupRejected = await tickTianwenSupervisor({ decide }, { taskId })
+    expect(dupRejected.ok).toBe(true)
+    expect(dupRejected.ok && dupRejected.value?.kind).toBe('rejected')
+
+    // 天问评估后明确提议 terminate_failed -> 高自治干净终结为 FAILED（绝不制造 WAITING_HUMAN）
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+             current_stage='execute', last_error='CI_LOOP_STALL'
+         WHERE id=$1`,
+        [taskId],
+      ),
+    )
+    const decideTerminate: ManagedTicketDecisionRunner = async (input) => {
+      const parsed = JSON.parse(
+        input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+      ) as {
+        request: { options: readonly { readonly id: string; readonly text: string }[] }
+      }
+      return {
+        ok: true,
+        value: {
+          usage: ZERO_USAGE,
+          output: makeSupervisorOptionDecision({
+            requestOptions: parsed.request.options,
+            action: 'terminate_failed',
+            policyId: policy.id,
+            policyVersion: policy.version,
+            plan: {
+              fault_class: 'repeated_ci_failure',
+              root_cause_code: 'ci.repeated_check_fail',
+              diagnosis: '常规返工与候选方案无有效进展，诚实终结为 FAILED',
+              expected_effect: '干净退出计入真实交付分母',
+              rescue_budget: { max_rescue_attempts: 2 },
+              rollback_method: '保留 PR 分支供人工回看',
+            },
+          }),
+        },
+      }
+    }
+    const terminated = await tickTianwenSupervisor({ decide: decideTerminate }, { taskId })
+    expect(terminated.ok).toBe(true)
+    if (!terminated.ok) return
+    expect(terminated.value?.kind).toBe('rescued')
+    expect(terminated.value?.status).toBe('FAILED')
     const finalTask = await getManagedTicket(taskId)
     expect(finalTask.ok && finalTask.value.status).toBe('FAILED')
     expect(finalTask.ok && finalTask.value.pending_decision_id).toBeNull()

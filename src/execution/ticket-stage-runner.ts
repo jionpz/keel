@@ -1,6 +1,7 @@
 import { makeError, type Result, type ResultWithUsage } from '../contracts/errors.js'
 import type {
   HarnessAdapter,
+  PartialRunTelemetry,
   RunHandle,
   RunHooks,
   RunResult,
@@ -15,7 +16,7 @@ import type {
   ManagedTicketToolPlan,
   ManagedWorkflowPlanRunner,
 } from '../contracts/managed.js'
-import { type Usage, ZERO_USAGE } from '../contracts/types.js'
+import { mergeUsage, type Usage, ZERO_USAGE } from '../contracts/types.js'
 import type {
   JstackRoutePlan,
   ManagedTicketStageResult,
@@ -63,7 +64,7 @@ export interface ManagedTicketWorkerAdapter {
   readonly plan: ManagedWorkflowPlanRunner
 }
 
-/** 各 managed 工作流阶段的墙钟上限（毫秒）。天问不在其中，固定用缺省上限。 */
+/** 各 managed 工作流与天问阶段的墙钟上限（毫秒），默认取 MANAGED_STAGE_TIMEOUT_MS。 */
 export type StageTimeoutMs = (stage: TimeoutStage) => number
 
 const defaultStageTimeoutMs: StageTimeoutMs = () => MANAGED_STAGE_TIMEOUT_MS
@@ -117,15 +118,25 @@ async function runStructured<T>(
   }> & { readonly provenance?: ManagedExecutionProvenance }
 > {
   const descriptor = adapter.describe()
-  const baseProvenance = (result?: RunResult): ManagedExecutionProvenance => ({
-    harness_id: descriptor.harness_id === 'claude' ? 'claude-code' : descriptor.harness_id,
-    model: spec.model ?? null,
-    native_session_ref: result?.session_ref ?? null,
-    session_refs_observed:
-      result?.session_refs_observed ?? (result?.session_ref ? [result.session_ref] : []),
-    session_ref_changed: result?.session_ref_changed ?? false,
-    failover_trace: [],
-  })
+  const baseProvenance = (
+    result?: RunResult | PartialRunTelemetry | null,
+  ): ManagedExecutionProvenance => {
+    const turnObservation =
+      result !== undefined && result !== null ? result.turn_observation : undefined
+    return {
+      harness_id: descriptor.harness_id === 'claude' ? 'claude-code' : descriptor.harness_id,
+      model: spec.model ?? null,
+      native_session_ref: result?.session_ref ?? null,
+      session_refs_observed:
+        result?.session_refs_observed ?? (result?.session_ref ? [result.session_ref] : []),
+      session_ref_changed: result?.session_ref_changed ?? false,
+      failover_trace: [],
+      ...(turnObservation === undefined ? {} : { turn_observation: turnObservation }),
+      ...(spec.resume_session_ref === undefined
+        ? {}
+        : { resumed_from_session_ref: spec.resume_session_ref }),
+    }
+  }
   const started = await adapter.startRun(spec, hooks)
   if (!started.ok) {
     return {
@@ -143,22 +154,24 @@ async function runStructured<T>(
       signal,
     )
     if (result === null) {
+      const telemetry = adapter.peekRunTelemetry?.(started.value) ?? null
       return {
         ok: false,
         error: makeError(
           signal?.aborted ? 'PROTOCOL_ERROR' : 'RUN_TIMEOUT',
           signal?.aborted ? `${label} 控制层已撤回执行` : `${label} wall clock`,
         ),
-        usage: ZERO_USAGE,
-        provenance: baseProvenance(),
+        usage: telemetry?.usage ?? ZERO_USAGE,
+        provenance: baseProvenance(telemetry),
       }
     }
     if (!result.ok) {
+      const telemetry = adapter.peekRunTelemetry?.(started.value) ?? null
       return {
         ok: false,
         error: result.error,
-        usage: ZERO_USAGE,
-        provenance: baseProvenance(),
+        usage: telemetry?.usage ?? ZERO_USAGE,
+        provenance: baseProvenance(telemetry),
       }
     }
     const provenance = baseProvenance(result.value)
@@ -171,7 +184,9 @@ async function runStructured<T>(
       if (limit === 'max_turns')
         error = makeError(
           'RUN_TURN_LIMIT',
-          `${label} 达到单次执行的 max_turns=${spec.limits.max_turns}`,
+          spec.limits.max_turns !== undefined
+            ? `${label} 达到单次执行的 max_turns=${spec.limits.max_turns}`
+            : `${label} 达到底层 harness 轮数限制`,
         )
       if (limit === 'budget_usd')
         error = makeError('BUDGET_EXCEEDED', `${label} 达到原生执行费用上限`)
@@ -230,39 +245,90 @@ export function ticketWorkerFromAdapter(
     input: ManagedTicketStageInput,
   ): Promise<ManagedTicketStageOutcome> => {
     const runKey = input.execution?.execution_id ?? input.attempt_id
-    return runStructured<ManagedTicketStageResult>(
-      adapter,
-      {
-        run: {
-          run_id: runKey,
-          task_id: input.task_id,
-          stage: STAGE_MAP[input.stage],
-          role: roleForTicketRole(input.tool_plan.role),
-          attempt: input.execution?.attempt ?? 1,
-        },
-        idempotency_key: runKey,
-        workspace: {
-          path: input.workspace_path,
-          repo_id: input.repo_id,
-          branch: 'managed-ticket',
-          untrusted: true,
-        },
-        context: input.context,
-        output_contract: { schema_ref: 'managed-ticket', mode: 'post_validate' },
-        permissions: {
-          allowed_tools: input.tool_plan.native_tools,
-          mode: 'deny_unlisted',
-        },
-        limits: {
-          wall_clock_s: stageTimeoutMs(input.stage) / 1000,
-          budget_usd: null,
-          max_turns: 40,
-        },
+    const canResume = descriptor.capabilities.includes('CAP-RESUME')
+    const requestedSessionRef =
+      canResume && typeof input.resume_session_ref === 'string' && input.resume_session_ref !== ''
+        ? input.resume_session_ref
+        : undefined
+    const buildRunSpec = (idempotencyKey: string, resumeSessionRef?: string): RunSpec => ({
+      run: {
+        run_id: runKey,
+        task_id: input.task_id,
+        stage: STAGE_MAP[input.stage],
+        role: roleForTicketRole(input.tool_plan.role),
+        attempt: input.execution?.attempt ?? 1,
       },
+      idempotency_key: idempotencyKey,
+      workspace: {
+        path: input.workspace_path,
+        repo_id: input.repo_id,
+        branch: 'managed-ticket',
+        untrusted: true,
+      },
+      context: input.context,
+      output_contract: { schema_ref: 'managed-ticket', mode: 'post_validate' },
+      permissions: {
+        allowed_tools: input.tool_plan.native_tools,
+        mode: 'deny_unlisted',
+      },
+      limits: {
+        wall_clock_s: stageTimeoutMs(input.stage) / 1000,
+        budget_usd: null,
+      },
+      ...(resumeSessionRef === undefined ? {} : { resume_session_ref: resumeSessionRef }),
+    })
+    const hooks = input.onProgress === undefined ? undefined : { onProgress: input.onProgress }
+    const first = await runStructured<ManagedTicketStageResult>(
+      adapter,
+      buildRunSpec(runKey, requestedSessionRef),
       'managed ticket stage',
-      input.onProgress === undefined ? undefined : { onProgress: input.onProgress },
+      hooks,
       input.signal,
     )
+    if (
+      !first.ok &&
+      requestedSessionRef !== undefined &&
+      !input.signal?.aborted &&
+      first.error.kind !== 'RUN_TIMEOUT' &&
+      first.error.kind !== 'RUN_TURN_LIMIT' &&
+      (first.provenance?.turn_observation?.tool_call_count ?? 0) === 0
+    ) {
+      // 原生会话失效或无法恢复时显式降级为全新会话重跑，保留已观测用量与降级标记
+      const fresh = await runStructured<ManagedTicketStageResult>(
+        adapter,
+        buildRunSpec(`${runKey}:fresh-fallback`),
+        'managed ticket stage',
+        hooks,
+        input.signal,
+      )
+      const freshUsage = fresh.ok ? fresh.value.usage : fresh.usage
+      const combinedUsage = mergeUsage(first.usage, freshUsage)
+      const baseFreshProv = fresh.ok ? fresh.value.provenance : fresh.provenance
+      const mergedProv: ManagedExecutionProvenance | undefined =
+        baseFreshProv === undefined
+          ? undefined
+          : {
+              ...baseFreshProv,
+              resumed_from_session_ref: requestedSessionRef,
+              session_resume_degraded: true,
+            }
+      if (fresh.ok) {
+        return {
+          ok: true,
+          value: {
+            ...fresh.value,
+            usage: combinedUsage,
+            ...(mergedProv === undefined ? {} : { provenance: mergedProv }),
+          },
+        }
+      }
+      return {
+        ...fresh,
+        usage: combinedUsage,
+        ...(mergedProv === undefined ? {} : { provenance: mergedProv }),
+      }
+    }
+    return first
   }
   const tianwenReadOnlyTools = resolveTianwenReadOnlyNativeTools(harness, toolInventory)
   const decide: ManagedTicketDecisionRunner = (input) =>
@@ -289,7 +355,7 @@ export function ticketWorkerFromAdapter(
           allowed_tools: tianwenReadOnlyTools,
           mode: 'deny_unlisted',
         },
-        limits: { wall_clock_s: MANAGED_STAGE_TIMEOUT_MS / 1000, budget_usd: null, max_turns: 20 },
+        limits: { wall_clock_s: stageTimeoutMs('tianwen') / 1000, budget_usd: null },
       },
       'managed ticket tianwen',
     )
@@ -336,7 +402,7 @@ export function ticketWorkerFromAdapter(
           allowed_tools: resolved.value.native_tools,
           mode: 'deny_unlisted',
         },
-        limits: { wall_clock_s: stageTimeoutMs('plan') / 1000, budget_usd: null, max_turns: 40 },
+        limits: { wall_clock_s: stageTimeoutMs('plan') / 1000, budget_usd: null },
       },
       'managed route plan',
     )

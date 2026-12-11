@@ -752,6 +752,13 @@ async function priorConsecutiveHarnessUnavailable(
   return count
 }
 
+export interface StageFailureCheckpointOptions {
+  readonly executeCheckpoint?: Readonly<Record<string, unknown>>
+  readonly handoffPatch?: Readonly<Record<string, unknown>>
+  readonly extraEvidence?: Readonly<Record<string, unknown>>
+  readonly clearHandoffKeys?: readonly string[]
+}
+
 export async function failNonVerifyHarnessUnavailable(
   claim: ManagedTicketClaim,
   stage: ManagedTicketStageName,
@@ -760,10 +767,7 @@ export async function failNonVerifyHarnessUnavailable(
   previous: readonly ManagedTicketStageRecord[],
   usage: Usage,
   detail?: string,
-  checkpointOptions?: {
-    readonly executeCheckpoint?: Readonly<Record<string, unknown>>
-    readonly handoffPatch?: Readonly<Record<string, unknown>>
-  },
+  checkpointOptions?: StageFailureCheckpointOptions,
 ): Promise<Result<ManagedTicketTickResult>> {
   const prior = await priorConsecutiveHarnessUnavailable(
     claim.task.id,
@@ -810,10 +814,7 @@ export async function failStage(
     readonly output?: { readonly commit: string; readonly result: ManagedTicketStageResult }
   },
   infraBackoff?: InfraBackoffState,
-  checkpointOptions?: {
-    readonly executeCheckpoint?: Readonly<Record<string, unknown>>
-    readonly handoffPatch?: Readonly<Record<string, unknown>>
-  },
+  checkpointOptions?: StageFailureCheckpointOptions,
 ): Promise<Result<ManagedTicketTickResult>> {
   const status = pause ? 'PAUSED' : 'READY'
   const cleanDetail = detail === undefined ? undefined : sanitizeErrorDetail(detail)
@@ -837,11 +838,15 @@ export async function failStage(
         }
       : undefined
   const baseEvidence = recoveryEvidence?.evidence ?? protocolEvidence
+  const mergedExtra =
+    checkpointOptions?.extraEvidence === undefined
+      ? baseEvidence
+      : { ...(baseEvidence ?? {}), ...checkpointOptions.extraEvidence }
   const storedEvidence =
     checkpointOptions?.executeCheckpoint === undefined
-      ? baseEvidence
+      ? mergedExtra
       : {
-          ...(baseEvidence ?? {}),
+          ...(mergedExtra ?? {}),
           execute_checkpoint: checkpointOptions.executeCheckpoint,
         }
   const persisted = await withManagedTicketClaim(claim, async (c) => {
@@ -875,11 +880,17 @@ export async function failStage(
       ...(!pause && infraBackoff !== undefined ? { infra_backoff: infraBackoff } : {}),
     }
     const patchKeys = Object.keys(handoffPatch)
-    const clearInfraSql =
-      !pause && infraBackoff !== undefined
-        ? `COALESCE(handoff,'{}'::jsonb)`
-        : `COALESCE(handoff,'{}'::jsonb) - 'infra_backoff'`
-    const nextHandoffExpr = patchKeys.length > 0 ? `${clearInfraSql} || $4::jsonb` : clearInfraSql
+    const clearKeys = [
+      ...(!pause && infraBackoff !== undefined ? [] : ['infra_backoff']),
+      ...(checkpointOptions?.clearHandoffKeys ?? []).filter((k) => !(k in handoffPatch)),
+    ]
+    let handoffBaseSql = `COALESCE(handoff,'{}'::jsonb)`
+    for (const key of clearKeys) {
+      if (/^[a-z0-9_]+$/i.test(key)) {
+        handoffBaseSql = `${handoffBaseSql} - '${key}'`
+      }
+    }
+    const nextHandoffExpr = patchKeys.length > 0 ? `${handoffBaseSql} || $4::jsonb` : handoffBaseSql
     const refundInfraAttempt = !pause && infraBackoff !== undefined && infraBackoff.consecutive <= 6
     const maxAttemptsSql = refundInfraAttempt ? ', max_attempts=LEAST(100, max_attempts + 1)' : ''
     await c.query(

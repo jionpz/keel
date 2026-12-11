@@ -10,6 +10,7 @@ import type { HarnessAdapter, RunSpec } from '../../contracts/harness-adapter.js
 import type { ManagedTicketStageRunner } from '../../contracts/managed.js'
 import type { LocalProjectCheck } from '../../contracts/project-verification.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
+import { CLAUDE_TOOL_INVENTORY_2_1_314 } from '../../execution/adapters/claude-code.js'
 import { ticketWorkerFromAdapter } from '../../execution/ticket-stage-runner.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { ManagedTicketStageResult, RepoVerificationContract } from '../../generated/managed.js'
@@ -6247,5 +6248,167 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     expect(conflictTask.ok && conflictTask.value.last_error).toContain(
       '来自本票历史 review finding 要求，存在范围矛盾',
     )
+  })
+
+  it('工作轮次交接：保留有进展的阅读探索并续用原生会话，同指纹两次失败阻断第 3 次原样重跑 (#484)', async () => {
+    // 1. 复现连续回合耗尽零提交场景：第 2 轮收到第 1 轮读取集合和诊断，第 2 次同指纹失败后停止盲目第 3 次重跑
+    const stallSeed = await seed({ files: { 'src/app.ts': 'export const app = 1\n' } })
+    let runCount = 0
+    let secondFacts: Record<string, unknown> | undefined
+    let secondPromptText = ''
+
+    const stallWorker: ManagedTicketWorker = {
+      harness: 'claude-code',
+      toolInventory: [...CLAUDE_TOOL_INVENTORY_2_1_314],
+      run: async (input) => {
+        runCount += 1
+        if (runCount === 2) {
+          const factsRaw = input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}'
+          secondFacts = JSON.parse(factsRaw) as Record<string, unknown>
+          secondPromptText = input.context.sections.map((s) => s.content).join('\n')
+        }
+        return {
+          ok: false,
+          error: makeError(
+            runCount === 1 ? 'RUN_TIMEOUT' : 'RUN_TURN_LIMIT',
+            runCount === 1 ? 'wall clock' : 'max_turns=40',
+          ),
+          usage: { tokens_in: 100, tokens_out: 20, cost_usd: 0.05, cost_basis: 'estimated' },
+          provenance: {
+            harness_id: 'claude-code',
+            model: null,
+            native_session_ref: `sess-${runCount}`,
+            session_refs_observed: [`sess-${runCount}`],
+            session_ref_changed: false,
+            failover_trace: [],
+            turn_observation: {
+              read_files: [{ path: 'src/app.ts', range: 'offset=1,limit=20' }],
+              command_categories: ['read'],
+              tool_call_count: 4,
+              edit_or_write_count: 0,
+              last_assistant_text: '检查过 src/app.ts',
+              repeated_probe: null,
+            },
+          },
+        }
+      },
+    }
+
+    const t1 = await tickManagedTicket(stallWorker, stallSeed.taskId)
+    expect(t1).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+    const t2 = await tickManagedTicket(stallWorker, stallSeed.taskId)
+    expect(t2).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+
+    expect(secondPromptText).toContain('src/app.ts(offset=1,limit=20)')
+    expect(secondPromptText).toContain('wall clock')
+    expect(secondFacts?.work_turn_handoff).toMatchObject({
+      attempt: 1,
+      failure_class: 'slice_exhausted',
+      resumed_session: true,
+    })
+
+    // 第 2 次失败后标记为 repeated_failure，第 3 次普通 worker 调度不再原样重跑
+    const after2 = await getManagedTicket(stallSeed.taskId)
+    expect(after2.ok).toBe(true)
+    if (!after2.ok) return
+    expect((after2.value.handoff as { repeated_failure?: unknown }).repeated_failure).toMatchObject(
+      {
+        stage: 'execute',
+        consecutive_count: 2,
+        failure_class: 'slice_exhausted',
+      },
+    )
+    const t3 = await tickManagedTicket(stallWorker, stallSeed.taskId)
+    expect(t3).toEqual({ ok: true, value: null })
+    expect(runCount).toBe(2)
+
+    // 2. 正常长探索：每轮读取不同文件时传出 resume_session_ref，不触发 repeated_failure，第 3 轮成功完成
+    const exploreSeed = await seed({
+      files: {
+        'src/mod1.ts': 'export const m1 = 1\n',
+        'src/mod2.ts': 'export const m2 = 2\n',
+      },
+    })
+    const observedResumeRefs: (string | undefined)[] = []
+    let exploreStep = 0
+    const exploreWorker: ManagedTicketWorker = {
+      harness: 'claude-code',
+      toolInventory: [...CLAUDE_TOOL_INVENTORY_2_1_314],
+      run: async (input) => {
+        exploreStep += 1
+        observedResumeRefs.push(input.resume_session_ref)
+        if (exploreStep === 1) {
+          return {
+            ok: false,
+            error: makeError('RUN_TURN_LIMIT', 'max_turns=40'),
+            usage: ZERO_USAGE,
+            provenance: {
+              harness_id: 'claude-code',
+              model: null,
+              native_session_ref: 'explore-sess-1',
+              session_refs_observed: ['explore-sess-1'],
+              session_ref_changed: false,
+              failover_trace: [],
+              turn_observation: {
+                read_files: [{ path: 'src/mod1.ts' }],
+                command_categories: ['read'],
+                tool_call_count: 10,
+                edit_or_write_count: 0,
+                last_assistant_text: '看完 mod1',
+                repeated_probe: null,
+              },
+            },
+          }
+        }
+        if (exploreStep === 2) {
+          return {
+            ok: false,
+            error: makeError('RUN_TURN_LIMIT', 'max_turns=40'),
+            usage: ZERO_USAGE,
+            provenance: {
+              harness_id: 'claude-code',
+              model: null,
+              native_session_ref: 'explore-sess-1',
+              session_refs_observed: ['explore-sess-1'],
+              session_ref_changed: false,
+              failover_trace: [],
+              turn_observation: {
+                read_files: [{ path: 'src/mod2.ts' }],
+                command_categories: ['read'],
+                tool_call_count: 12,
+                edit_or_write_count: 0,
+                last_assistant_text: '看完 mod2',
+                repeated_probe: null,
+              },
+            },
+          }
+        }
+        const commit = await commitFile(exploreSeed.root, 'src/mod2.ts', 'export const m2 = 3\n')
+        return {
+          ok: true,
+          value: {
+            usage: ZERO_USAGE,
+            output: success('execute', { commit, worktree_head: commit }),
+          },
+        }
+      },
+    }
+
+    expect(await tickManagedTicket(exploreWorker, exploreSeed.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(await tickManagedTicket(exploreWorker, exploreSeed.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(await tickManagedTicket(exploreWorker, exploreSeed.taskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    expect(observedResumeRefs).toEqual([undefined, 'explore-sess-1', 'explore-sess-1'])
+    const doneExplore = await getManagedTicket(exploreSeed.taskId)
+    expect(doneExplore.ok && doneExplore.value.current_stage).toBe('verify')
+    expect(doneExplore.ok && doneExplore.value.rework_count).toBe(0)
   })
 })

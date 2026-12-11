@@ -22,6 +22,7 @@ import {
   CLAUDE_CAPABILITIES,
   CLAUDE_SHELL_FALLBACK_TOOLS,
   CLAUDE_TOOL_INVENTORY_2_1_314,
+  CLAUDE_TOOL_INVENTORY_2_1_337,
   ClaudeCodeAdapter,
   claudeAuthMissingDetail,
   envCredentialName,
@@ -418,6 +419,47 @@ describe('buildClaudeArgv', () => {
     expect(trustedArgv).not.toContain('--bare')
   })
 
+  it('#483 limits.max_turns 未设置时不传 --max-turns，超过 40 轮输出仍在墙钟内正常完成', async () => {
+    const argv = buildClaudeArgv(spec({ limits: { wall_clock_s: 300, budget_usd: null } }))
+    expect(argv).not.toContain('--max-turns')
+
+    // 回放 45 轮（>40 轮）assistant 工具/思考事件并在墙钟内收敛到 result
+    const lines = [
+      ...Array.from({ length: 45 }, (_, i) =>
+        JSON.stringify({
+          type: 'assistant',
+          message: {
+            id: `m-${i + 1}`,
+            usage: { input_tokens: 10, output_tokens: 5 },
+          },
+        }),
+      ),
+      JSON.stringify({
+        type: 'result',
+        result: '{"ok":true}',
+        usage: { input_tokens: 450, output_tokens: 225 },
+        total_cost_usd: 0.05,
+      }),
+    ].join('\n')
+    const { spawnFn, calls } = recordingSpawn(lines)
+    const adapter = new ClaudeCodeAdapter({ spawnFn })
+    const started = await adapter.startRun(
+      spec({ limits: { wall_clock_s: 300, budget_usd: null } }),
+    )
+    expect(started.ok).toBe(true)
+    if (!started.ok) return
+    expect(calls[0]).not.toContain('--max-turns')
+    const res = await adapter.awaitResult(started.value)
+    expect(res).toMatchObject({
+      ok: true,
+      value: {
+        status: 'SUCCEEDED',
+        text: '{"ok":true}',
+        usage: { tokens_in: 450, tokens_out: 225, cost_usd: 0.05 },
+      },
+    })
+  })
+
   it('固定 -p <prompt> --output-format stream-json --verbose', () => {
     const argv = buildClaudeArgv(spec(), { prompt: '做点什么' })
     expect(argv[0]).toBe('-p')
@@ -553,12 +595,25 @@ describe('工具清单 toolInventory 与授权边界（2026-11-10 claude 2.1.314
     )
   })
 
-  it('grep / find / ls 默认拒绝，必须显式允许 Bash 回退', () => {
+  it('grep / find / ls 在 2.1.337 默认清单下原生直通 Grep / Glob；旧 2.1.314 清单才需 allowShellFallback 回退 Bash', () => {
+    expect(CLAUDE_TOOL_INVENTORY_2_1_337).toContain('Grep')
+    expect(CLAUDE_TOOL_INVENTORY_2_1_337).toContain('Glob')
+    expect(toolsOf(toolsArgv(['grep', 'find', 'ls'], 'manual'))).toBe('Grep,Glob')
+    expect(toolsArgv(['grep', 'find', 'ls'], 'manual')).not.toContain('Bash')
+
     expect(CLAUDE_SHELL_FALLBACK_TOOLS).toEqual(['grep', 'find', 'ls'])
     for (const tool of CLAUDE_SHELL_FALLBACK_TOOLS) {
-      expect(() => toolsArgv([tool], 'manual')).toThrow(/allowShellFallback/)
-      expect(toolsArgv([tool], 'manual', true)).toContain('Bash')
-      expect(toolsArgv([tool], 'manual', true)).not.toContain(tool)
+      expect(() =>
+        buildClaudeArgv(spec({ permissions: { allowed_tools: [tool], mode: 'manual' } }), {
+          toolInventory: CLAUDE_TOOL_INVENTORY_2_1_314,
+        }),
+      ).toThrow(/allowShellFallback/)
+      const fallbackArgv = buildClaudeArgv(
+        spec({ permissions: { allowed_tools: [tool], mode: 'manual' } }),
+        { toolInventory: CLAUDE_TOOL_INVENTORY_2_1_314, allowShellFallback: true },
+      )
+      expect(fallbackArgv).toContain('Bash')
+      expect(fallbackArgv).not.toContain(tool)
     }
   })
 
@@ -799,6 +854,87 @@ describe('renderPrompt —— context 的每个 section 都要真的进提示词
     if (!started.ok) return
     await a.awaitResult(started.value)
     expect(calls[0]).not.toContain('--model')
+  })
+
+  it('spec.resume_session_ref 透传 --resume，并保留读取范围、命令类别与末段助手文本到 turn_observation (#484)', async () => {
+    const stream = [
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-r1' }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          content: [
+            { type: 'text', text: '正在定位关键模块' },
+            {
+              type: 'tool_use',
+              id: 't1',
+              name: 'Read',
+              input: { file_path: '/ws/task-1/src/core.ts', offset: 1, limit: 80 },
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: false }] },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'm2',
+          content: [
+            { type: 'tool_use', id: 't2', name: 'Bash', input: { command: 'pnpm run test' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 't2', is_error: false }] },
+      }),
+      JSON.stringify({
+        type: 'result',
+        subtype: 'error_max_turns',
+        session_id: 'sess-r1',
+        is_error: true,
+        result: '',
+        total_cost_usd: 0.42,
+        usage: { input_tokens: 200, output_tokens: 50 },
+      }),
+    ].join('\n')
+
+    const calls: string[][] = []
+    const spawnFn = ((_bin: string, args: readonly string[]) => {
+      calls.push([...args])
+      const p = new EventEmitter() as EventEmitter & { stdout: Readable; stderr: Readable }
+      p.stdout = Readable.from([stream])
+      p.stderr = Readable.from([])
+      p.stdout.on('end', () => p.emit('close', 0))
+      return p
+    }) as unknown as typeof spawn
+
+    const a = new ClaudeCodeAdapter({ spawnFn })
+    const started = await a.startRun(
+      spec({
+        workspace: { path: '/ws/task-1', repo_id: 'r', branch: 'ai/x', untrusted: true },
+        resume_session_ref: 'sess-prev',
+      }),
+    )
+    expect(started.ok).toBe(true)
+    if (!started.ok) return
+    expect(calls[0]).toContain('--resume')
+    expect(calls[0]?.[calls[0].indexOf('--resume') + 1]).toBe('sess-prev')
+    const res = await a.awaitResult(started.value)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.value.status).toBe('FAILED')
+    expect(res.value.turn_observation).toEqual({
+      read_files: [{ path: 'src/core.ts', range: 'offset=1,limit=80' }],
+      command_categories: ['read', 'test'],
+      tool_call_count: 2,
+      edit_or_write_count: 0,
+      last_assistant_text: '正在定位关键模块',
+      repeated_probe: null,
+    })
   })
 
   it('spec.model 进入 spawn argv（编排器按 stage / role 解析的最终值）', async () => {

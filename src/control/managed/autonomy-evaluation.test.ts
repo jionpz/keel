@@ -860,4 +860,57 @@ describe('生产自治评测与接单队列盖章 (#365)', () => {
     expect(reworkAudit?.actual_risk).toBe('budget_or_retry_limit')
     expect(reworkAudit?.avoidable).toBe(true)
   })
+
+  it('#485 因果链格式与 OWNER_BUDGET_EXHAUSTED 分类：报告显式输出 触发原因 → 天问动作 → 结果，预算暂停归入 waiting_human', async () => {
+    const { formatRescueCausalChain } = await import('./autonomy-evaluation.js')
+    const recoveredChain = formatRescueCausalChain({
+      incident_id: 'inc-1',
+      task_id: 't-1',
+      fault_type: 'ready_repeated_failure',
+      opened_at: NOW,
+      resolved_at: NOW,
+      resolved_without_human: true,
+      attempts: [
+        {
+          attempt_id: 'a-1',
+          incident_id: 'inc-1',
+          task_id: 't-1',
+          action: 'switch_diagnostic_profile',
+          started_at: NOW,
+          verified_at: NOW,
+          outcome: 'effective',
+          latency_ms: 500,
+          recurred: false,
+          required_human: false,
+          quality_regression: false,
+        },
+      ],
+    })
+    expect(recoveredChain).toBe('重复失败 → 切换诊断模型配置 → 已恢复交付')
+
+    const terminatedChain = formatRescueCausalChain({
+      incident_id: 'inc-2',
+      task_id: 't-2',
+      fault_type: 'ATTEMPT_LIMIT_REACHED',
+      opened_at: NOW,
+      resolved_at: null,
+      resolved_without_human: false,
+      attempts: [
+        {
+          attempt_id: 'a-2',
+          incident_id: 'inc-2',
+          task_id: 't-2',
+          action: 'terminate_failed',
+          started_at: NOW,
+          verified_at: NOW,
+          outcome: 'ineffective',
+          latency_ms: 0,
+          recurred: false,
+          required_human: false,
+          quality_regression: false,
+        },
+      ],
+    })
+    expect(terminatedChain).toBe('尝试次数耗尽 → 诚实终结为 FAILED → 诚实终结 (FAILED)')
+  })
 })

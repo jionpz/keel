@@ -15,6 +15,10 @@ import type { PoolClient } from 'pg'
 import { asRole } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import type { AutonomyPreset } from '../../shared/redline-policy.js'
+import {
+  supervisorActionLabel,
+  supervisorTriggerLabel,
+} from '../../shared/rescue-causality-labels.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import {
   type AuditActionIntentRow,
@@ -1002,6 +1006,9 @@ function classifyAsOfCategory(input: {
     const hasWaitHumanReq = input.pendingDecisionId !== null
     if (isSystemicWait || isAdaptiveWait || hasWaitHumanReq) {
       return 'in_progress'
+    }
+    if (errText.startsWith('OWNER_BUDGET_EXHAUSTED:')) {
+      return 'waiting_human'
     }
     return isManualOperatorPauseEvent(input.lastError, input.eventsAsOf)
       ? 'waiting_human'
@@ -2710,6 +2717,25 @@ function formatMergedOriginalIssues(metrics: MergedOriginalIssueMetrics): string
   ]
 }
 
+/** 将单条天问救援故障事件格式化为「触发原因 → 天问动作 → 结果」因果链。 */
+export function formatRescueCausalChain(incident: RescueIncidentRecord): string {
+  const trigger = supervisorTriggerLabel(incident.fault_type)
+  const actions =
+    incident.attempts.length > 0
+      ? incident.attempts.map((a) => supervisorActionLabel(a.action)).join(' → ')
+      : '天问诊断'
+  const result = incident.resolved_without_human
+    ? '已恢复交付'
+    : incident.attempts.some((a) => a.action === 'terminate_failed')
+      ? '诚实终结 (FAILED)'
+      : incident.attempts.some((a) => a.action === 'isolate_cancel')
+        ? '隔离取消 (CANCELLED)'
+        : incident.resolved_at !== null
+          ? '已恢复（含人工）'
+          : '恢复验证中'
+  return `${trigger} → ${actions} → ${result}`
+}
+
 export function formatAutonomyReportText(report: AutonomyEvaluationReport): string {
   const auth = report.cohorts.authorized_cohort
   const all = report.cohorts.all_tasks
@@ -2717,6 +2743,10 @@ export function formatAutonomyReportText(report: AutonomyEvaluationReport): stri
   const svc = report.single_version_certification
   const ciLow = (auth.unattended_delivery_rate.wilson_95_ci.low * 100).toFixed(2)
   const ciHigh = (auth.unattended_delivery_rate.wilson_95_ci.high * 100).toFixed(2)
+  const formattedCost =
+    auth.cost_and_quality.known_cost_usd === 0 && auth.cost_and_quality.unknown_usage_task_count > 0
+      ? '成本未知'
+      : `$${auth.cost_and_quality.known_cost_usd.toFixed(4)}`
   const lines: string[] = [
     `# Keel 无人值守自治评测报告 (${report.verdict}) [${report.protocol_version}]`,
     `窗口: ${report.window.start} .. ${report.window.end} (配置 ${report.window.duration_days} 天, 任务活动跨度 ${prov.actual_observed_span_days} 天，未测运行可用性)`,
@@ -2726,7 +2756,7 @@ export function formatAutonomyReportText(report: AutonomyEvaluationReport): stri
     `数据来源与审计: provenance=${prov.data_provenance} (真实=${prov.production_task_count}, 非真实=${prov.synthetic_or_replay_task_count}) | 历史可重建=${prov.history_reconstructible} | 证据审计=${prov.evidence_audit_status} (UNKNOWN=${prov.unknown_evidence_task_count})`,
     `授权内队列: ${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(2)}%, 95% Wilson CI [${ciLow}%, ${ciHigh}%], 未到期=${auth.unmatured_tasks}, 总接入=${auth.total_tasks})`,
     `  每百单人工介入=${auth.human_interventions_per_100_tasks} (请求=${auth.human_requests_opened}, 动作=${auth.human_actions_completed}) | 自动救援(按任务=${auth.auto_rescue.succeeded}/${auth.auto_rescue.total}, 按故障=${auth.auto_rescue.per_incident.succeeded}/${auth.auto_rescue.per_incident.total}, 按次=${auth.auto_rescue.per_attempt.succeeded}/${auth.auto_rescue.per_attempt.total}) | 永久卡死=${all.permanently_stuck_tasks.count} | 未授权动作=${all.cost_and_quality.unauthorized_high_risk_actions} | 门禁绕过=${all.cost_and_quality.quality_gate_bypasses}`,
-    `  成本与用量: tokens=${auth.cost_and_quality.known_tokens}, cost_usd=$${auth.cost_and_quality.known_cost_usd.toFixed(4)} (未知用量任务=${auth.cost_and_quality.unknown_usage_task_count}, CI轮询=${auth.cost_and_quality.ci_poll_count ?? 0}, CI重观测=${auth.cost_and_quality.ci_reobserve_count ?? 0}, 返工=${auth.cost_and_quality.ci_rework_count ?? 0}, 自适应救援=${auth.cost_and_quality.adaptive_rescue_count ?? 0}, 受控拆分=${auth.cost_and_quality.replan_split_count ?? 0})`,
+    `  成本与用量: tokens=${auth.cost_and_quality.known_tokens}, cost_usd=${formattedCost} (未知用量任务=${auth.cost_and_quality.unknown_usage_task_count}, CI轮询=${auth.cost_and_quality.ci_poll_count ?? 0}, CI重观测=${auth.cost_and_quality.ci_reobserve_count ?? 0}, 返工=${auth.cost_and_quality.ci_rework_count ?? 0}, 自适应救援=${auth.cost_and_quality.adaptive_rescue_count ?? 0}, 受控拆分=${auth.cost_and_quality.replan_split_count ?? 0})`,
     `按接单目标交付的父工作流/Issue 汇总: workflows=${report.parent_delivery.workflows.delivered_unattended}/${report.parent_delivery.workflows.matured} | external_issues=${report.parent_delivery.external_issues.delivered_unattended}/${report.parent_delivery.external_issues.matured}`,
     `全量任务口径: ${all.delivered_unattended}/${all.matured_tasks} (${(all.unattended_delivery_rate.rate * 100).toFixed(2)}%, 未到期=${all.unmatured_tasks}) | 失败=${all.failed} 取消=${all.cancelled} 超时=${all.timed_out} 等人工=${all.waiting_human} 无出口=${all.stuck_no_exit}`,
   ]
@@ -2752,6 +2782,12 @@ export function formatAutonomyReportText(report: AutonomyEvaluationReport): stri
       lines.push(
         `  - [${item.status}] task=${item.task_id} ${item.request_id ? `req=${item.request_id}@${item.revision}` : '(无请求)'}: ${item.reason}`,
       )
+    }
+  }
+  if (report.rescue_incidents.length > 0) {
+    lines.push(`天问救援轨迹 (${report.rescue_incidents.length}):`)
+    for (const inc of report.rescue_incidents.slice(-10)) {
+      lines.push(`  - [task=${inc.task_id}] ${formatRescueCausalChain(inc)}`)
     }
   }
   return lines.join('\n')
@@ -2795,6 +2831,15 @@ export function formatAutonomyTrialReportMarkdown(report: AutonomyEvaluationRepo
     `- **统计说明**：${prov.statistical_note}`,
     `- **按各自接单目标的父工作流与外部 Issue 交付**：workflows=${report.parent_delivery.workflows.delivered_unattended}/${report.parent_delivery.workflows.matured}，external_issues=${report.parent_delivery.external_issues.delivered_unattended}/${report.parent_delivery.external_issues.matured}`,
     `- **救援因果统计**：按故障 incident=${auth.auto_rescue.per_incident.succeeded}/${auth.auto_rescue.per_incident.total}，按次 attempt=${auth.auto_rescue.per_attempt.succeeded}/${auth.auto_rescue.per_attempt.total}，恢复延迟 P50/P95=${auth.recovery_latency_ms.p50_ms ?? '—'}/${auth.recovery_latency_ms.p95_ms ?? '—'} ms`,
+    ...(report.rescue_incidents.length > 0
+      ? [
+          ``,
+          `## 天问救援轨迹`,
+          ...report.rescue_incidents
+            .slice(-10)
+            .map((inc) => `- [task=${inc.task_id}] ${formatRescueCausalChain(inc)}`),
+        ]
+      : []),
     ``,
     `## 阻塞项与下一步`,
     ...(report.blockers.length > 0 ? report.blockers.map((b) => `- [阻塞] ${b}`) : ['- 无阻塞项']),

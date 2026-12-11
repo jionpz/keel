@@ -131,12 +131,12 @@ role / stage 上的 thinking 仍然生效。两处都缺 = 不传，由 harness 
 managed 工作流阶段的墙钟上限和模型写在同一份 profile 里：阶段需要多久取决于给它
 配了哪个 harness、哪个模型，两者一起调。
 
-- `timeout_s` 只接受写在 `stages` 的 `plan` / `execute` / `verify` / `review` / `land`
+- `timeout_s` 只接受写在 `stages` 的 `plan` / `execute` / `verify` / `review` / `land` / `tianwen`
   条目上，值是 60 到 14400 的整数秒。只写 `timeout_s`、不写模型的条目是合法的。
-- 写在其他阶段键（legacy 阶段、`managed_investigate`、`tianwen`）或任何 role 条目上
+- 写在其他阶段键（legacy 阶段、`managed_investigate`）或任何 role 条目上
   会在启动期拒绝。这些位置不会生效，接受它等于让配置看起来有效。
 - 它不参与模型优先级：只按阶段取值，不受 role 与 `--model` / `KEEL_MODEL` 影响。
-- 缺项时用缺省的 900 秒。天问固定 900 秒，只读调查固定 90 秒，两者不可配。
+- 缺项时（包括 `tianwen` 未单独配置 `timeout_s` 时）用缺省的 900 秒。只读调查 `managed_investigate` 固定 90 秒，不可配。
 - `review.timeout_s` 只作用于 managed review。legacy review 的墙钟仍由 ADR-0009 的
   策略表与 `--wall-clock` 决定。
 - 取值范围是为了拦住单位写错：下限挡住把分钟写进秒字段（`30`），上限挡住把毫秒

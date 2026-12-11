@@ -264,6 +264,7 @@ export interface SupervisionHandoffPatch {
   readonly clearHeadDrift?: boolean
   readonly clearExecuteCheckpoint?: boolean
   readonly elevatedReviewSnapshot?: Record<string, unknown>
+  readonly clearRepeatedFailure?: boolean
 }
 
 export function mergeSupervisionHandoffJson(
@@ -271,6 +272,13 @@ export function mergeSupervisionHandoffJson(
   patch: SupervisionHandoffPatch,
 ): string {
   const base: Record<string, unknown> = { ...(asObjectRecord(currentHandoff) ?? {}) }
+  if (
+    patch.clearRepeatedFailure === true ||
+    patch.activeRescue !== undefined ||
+    patch.nonBusinessExit !== undefined
+  ) {
+    delete base.repeated_failure
+  }
   if (patch.clearInfraBackoff === true) {
     delete base.infra_backoff
   }

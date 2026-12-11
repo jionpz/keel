@@ -224,7 +224,8 @@
       },
       "ls": {
         "native": [
-          "LS"
+          "LS",
+          "Glob"
         ],
         "fallback": "Bash"
       },
@@ -315,5 +316,5 @@
       }
     }
   },
-  "content_digest": "a26164a96eef950b3760c8cf3b22dc0fe54f9939850d57da0dedbbfd83d943ef"
+  "content_digest": "50ecb711b3a919ec6daca3f5bd906024d9fac7d951984e70484e5fe1216ea6d2"
 }

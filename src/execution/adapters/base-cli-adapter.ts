@@ -13,6 +13,7 @@ import type {
   HarnessAdapter,
   HarnessDescriptor,
   InterruptReason,
+  PartialRunTelemetry,
   RunHandle,
   RunHooks,
   RunResult,
@@ -248,6 +249,10 @@ export abstract class BaseCliHarnessAdapter<TState extends CliRunState = CliRunS
   abstract describe(): HarnessDescriptor
 
   abstract startRun(spec: RunSpec, hooks?: RunHooks): Promise<Result<RunHandle>>
+
+  peekRunTelemetry(_handle: RunHandle): PartialRunTelemetry | null {
+    return null
+  }
 
   async awaitResult(handle: RunHandle): Promise<Result<RunResult>> {
     const state = this.find(handle)

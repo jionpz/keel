@@ -2511,4 +2511,96 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     render(<App />)
     await waitFor(() => expect(screen.getByTestId('triage-inbox-view')).toBeTruthy())
   })
+
+  it('#487：成本不可观测且累计已知花费为 0 时概览标为「成本未知」而不是 $0.00', async () => {
+    const today = new Date().toISOString().slice(0, 10)
+    const { sliceStatsForPeriod } = await import('./utils/overviewStats.js')
+    const stats = sliceStatsForPeriod(
+      [
+        {
+          date: today,
+          runs: 2,
+          runs_ok: 2,
+          runs_failed: 0,
+          cost_usd: '0',
+          cost_unknown: true,
+          tasks_done: 1,
+          tasks_failed: 0,
+          issues_solved: 1,
+        },
+      ],
+      'today',
+    )
+    expect(stats.costUnknown).toBe(true)
+  })
+
+  it('#485：控制台群聊与概览显示「重复失败 → 天问动作 → 结果」且自动暂停不归属「我」', () => {
+    const model = must(
+      makeTicketRes({
+        ticket: {
+          id: 't-causal',
+          ticket_id: 'T-485',
+          ticket_title: '重复失败换策因果链',
+          current_stage: 'land',
+          status: 'DONE',
+          completion_target: 'merged',
+          attempts: 3,
+          max_attempts: 6,
+          pending_decision_id: null,
+          pending_decision_revision: null,
+          last_error: null,
+        },
+        events: [
+          {
+            seq: 1,
+            task_id: 't-causal',
+            type: 'ManagedTicketPaused',
+            payload: {
+              code: 'ATTEMPT_LIMIT_REACHED',
+              reason: '阶段尝试次数已达当前切片上限，转交天问切换策略',
+            },
+            occurred_at: '2026-12-11T01:00:00.000Z',
+          },
+          {
+            seq: 2,
+            task_id: 't-causal',
+            type: 'ManagedSupervisorDiagnosed',
+            payload: {
+              requestId: 'req-485',
+              anomaly: 'ready_repeated_failure',
+              faultClass: 'model_or_harness_fault',
+              recommendedAction: 'switch_diagnostic_profile',
+            },
+            occurred_at: '2026-12-11T01:01:00.000Z',
+          },
+          {
+            seq: 3,
+            task_id: 't-causal',
+            type: 'ManagedSupervisorActionExecuted',
+            payload: {
+              requestId: 'req-485',
+              action: 'switch_diagnostic_profile',
+              anomaly: 'ready_repeated_failure',
+            },
+            occurred_at: '2026-12-11T01:02:00.000Z',
+          },
+          {
+            seq: 4,
+            task_id: 't-causal',
+            type: 'ManagedTicketCompleted',
+            payload: { handoff: { branch: 'ai/t-485' } },
+            occurred_at: '2026-12-11T01:05:00.000Z',
+          },
+        ],
+      }).view_model,
+    )
+    const pauseMsg = model.chatMessages.find((m) => m.id === 'chat-ev-1')
+    expect(pauseMsg?.senderKind).toBe('tianwen')
+    expect(pauseMsg?.senderName).toBe('天问')
+    expect(pauseMsg?.isMe).toBeUndefined()
+
+    const rescueMsg = model.chatMessages.find((m) => m.id === 'chat-ev-3')
+    expect(rescueMsg?.senderKind).toBe('tianwen')
+    expect(rescueMsg?.text).toBe('重复失败 → 切换诊断模型配置 → 已恢复交付')
+  })
 })
