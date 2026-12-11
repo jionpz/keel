@@ -12,8 +12,10 @@
 
 import type {
   ExhaustedRunLimit,
+  PartialRunTelemetry,
   RepeatedProbe,
   ProgressEvent as RunProgressEvent,
+  TurnObservation,
 } from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
 
@@ -44,6 +46,7 @@ export interface ParsedClaudeRun {
   readonly isError: boolean
   readonly repeatedProbe: RepeatedProbe | null
   readonly exhaustedLimit: ExhaustedRunLimit | null
+  readonly turnObservation: TurnObservation
 }
 
 interface ClaudeUsage {
@@ -107,7 +110,7 @@ function sumAssistantUsage(byMessage: ReadonlyMap<string, MessageUsage>): Usage 
  * 并在不丢失前置 `system/init` 会话 ID 的前提下记录会话变更；`end()` 返回终态结果。
  */
 export class ClaudeStreamParser {
-  private readonly probes = new ClaudeProbeHistory()
+  private readonly probes: ClaudeProbeHistory
   private buffer = ''
   private sessionRef: string | null = null
   private readonly sessionRefsObserved: string[] = []
@@ -123,7 +126,12 @@ export class ClaudeStreamParser {
   private readonly assistantUsage = new Map<string, MessageUsage>()
   private readonly activeMessages = new Map<string, string>()
 
-  constructor(private readonly nowMs: () => number = () => performance.now()) {}
+  constructor(
+    private readonly nowMs: () => number = () => performance.now(),
+    workspacePath?: string,
+  ) {
+    this.probes = new ClaudeProbeHistory(workspacePath)
+  }
 
   push(chunk: string): ClaudeProgressEvent[] {
     this.buffer += chunk
@@ -142,6 +150,22 @@ export class ClaudeStreamParser {
       })
     }
     return events
+  }
+
+  peekTelemetry(): PartialRunTelemetry {
+    const partial = sumAssistantUsage(this.assistantUsage)
+    return {
+      usage: {
+        tokens_in: this.tokensIn ?? partial.tokens_in,
+        tokens_out: this.tokensOut ?? partial.tokens_out,
+        cost_usd: this.costUsd,
+        cost_basis: this.costUsd === null ? 'unavailable' : 'estimated',
+      },
+      session_ref: this.sessionRef,
+      session_refs_observed: [...this.sessionRefsObserved],
+      session_ref_changed: this.sessionRefChanged,
+      turn_observation: this.probes.snapshot(),
+    }
   }
 
   end(): ParsedClaudeRun {
@@ -166,6 +190,7 @@ export class ClaudeStreamParser {
       isError: this.isError,
       exhaustedLimit: this.exhaustedLimit,
       repeatedProbe: this.probes.longest(),
+      turnObservation: this.probes.snapshot(),
     }
   }
 

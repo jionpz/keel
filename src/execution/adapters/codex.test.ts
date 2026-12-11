@@ -174,6 +174,14 @@ describe('CodexAdapter', () => {
       session_ref: 'thr_123',
       session_refs_observed: ['thr_123'],
       session_ref_changed: false,
+      turn_observation: {
+        read_files: [],
+        command_categories: [],
+        tool_call_count: 0,
+        edit_or_write_count: 0,
+        last_assistant_text: 'ok',
+        repeated_probe: null,
+      },
     })
 
     expect(calls[0]?.stdio).toEqual(['ignore', 'pipe', 'pipe'])
@@ -228,5 +236,53 @@ describe('CodexAdapter', () => {
     expect(result.value.status).toBe('FAILED')
     expect(result.value.text).toBe('model error')
     expect(result.value.session_ref).toBe('thr_err')
+  })
+
+  it('将 spec.resume_session_ref 传入 codex exec resume，并在 command_execution / file_change 时收集轮次观测', async () => {
+    const stream = [
+      JSON.stringify({ type: 'thread.started', thread_id: 'thr_resumed' }),
+      JSON.stringify({
+        type: 'item.completed',
+        item: { type: 'command_execution', command: 'pnpm test' },
+      }),
+      JSON.stringify({
+        type: 'item.completed',
+        item: { type: 'file_change', changes: [{ path: '/tmp/ws/src/a.ts' }] },
+      }),
+      JSON.stringify({
+        type: 'item.completed',
+        item: { type: 'agent_message', text: 'partial progress' },
+      }),
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } }),
+    ].join('\n')
+    const { spawnFn, calls } = fakeSpawn(stream, 0)
+    const adapter = new CodexAdapter({ spawnFn, env: { PATH: '/usr/bin' } })
+    const started = await adapter.startRun(
+      spec({
+        workspace: { path: '/tmp/ws', repo_id: 'r', branch: 'main', untrusted: false },
+        resume_session_ref: 'thr_prev',
+      }),
+    )
+    expect(started.ok).toBe(true)
+    if (!started.ok) return
+    expect(calls[0]?.argv.slice(0, 5)).toEqual([
+      'exec',
+      'resume',
+      '--json',
+      '--skip-git-repo-check',
+      '--dangerously-bypass-approvals-and-sandbox',
+    ])
+    expect(calls[0]?.argv[5]).toBe('thr_prev')
+    const res = await adapter.awaitResult(started.value)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.value.turn_observation).toEqual({
+      read_files: [{ path: 'src/a.ts', range: 'edit' }],
+      command_categories: ['test', 'edit'],
+      tool_call_count: 2,
+      edit_or_write_count: 1,
+      last_assistant_text: 'partial progress',
+      repeated_probe: null,
+    })
   })
 })

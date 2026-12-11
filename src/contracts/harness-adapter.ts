@@ -66,11 +66,10 @@ export interface RunSpec {
    * 未设置 = 不覆盖，由 harness 自己的模型配置决定。
    */
   readonly model?: string
-  /**
-   * 本次 run 请求的思考等级。只有支持的 adapter（当前 Pi）消费；
-   * 未设置 = 不覆盖，不用项目缺省值。
-   */
+  /** 本次 run 请求的思考等级。只有支持的 adapter（当前 Pi）消费；未设置 = 不覆盖，不用项目缺省值。 */
   readonly thinking?: string
+  /** 支持 CAP-RESUME 的 adapter 可凭此前会话标识续跑同一角色与工作区会话。 */
+  readonly resume_session_ref?: string | undefined
 }
 
 export type ExhaustedRunLimit = 'max_turns' | 'budget_usd'
@@ -78,6 +77,39 @@ export type ExhaustedRunLimit = 'max_turns' | 'budget_usd'
 export interface RepeatedProbe {
   readonly kind: 'workspace_query' | 'same_read_range'
   readonly turns: number
+}
+
+export interface TurnReadRange {
+  readonly path: string
+  readonly range?: string
+}
+
+export type TurnCommandCategory =
+  | 'workspace_query'
+  | 'search'
+  | 'read'
+  | 'test'
+  | 'build'
+  | 'git'
+  | 'install'
+  | 'edit'
+  | 'other'
+
+export interface TurnObservation {
+  readonly read_files: readonly TurnReadRange[]
+  readonly command_categories: readonly TurnCommandCategory[]
+  readonly tool_call_count: number
+  readonly edit_or_write_count: number
+  readonly last_assistant_text: string | null
+  readonly repeated_probe: RepeatedProbe | null
+}
+
+export interface PartialRunTelemetry {
+  readonly usage: Usage
+  readonly session_ref: string | null
+  readonly session_refs_observed?: readonly string[]
+  readonly session_ref_changed?: boolean
+  readonly turn_observation?: TurnObservation
 }
 
 export type RunResult = (
@@ -105,6 +137,8 @@ export type RunResult = (
   readonly session_refs_observed?: readonly string[]
   /** 同一执行过程中是否发生过原生 session ID 变更 */
   readonly session_ref_changed?: boolean
+  /** 本轮观测到的读取范围、命令类别、编辑计数与末段助手文本（仅作交接事实，不替代结构化产物）。 */
+  readonly turn_observation?: TurnObservation
 }
 
 export interface FileChange {
@@ -194,6 +228,8 @@ export interface HarnessAdapter {
   /** [v0.1 必须] 中断。无 CAP-INTERRUPT 时降级为强杀进程 —— 该次 Run 作废（R-010） */
   interrupt(handle: RunHandle, reason: InterruptReason): Promise<Result<void>>
 
+  /** 终止或清理前读取已观测到的增量用量、会话标识与轮次观测。 */
+  peekRunTelemetry?(handle: RunHandle): PartialRunTelemetry | null
   /** [v0.1 必须] 销毁进程与本地资源 */
   dispose(handle: RunHandle): Promise<Result<DisposeReport>>
 }

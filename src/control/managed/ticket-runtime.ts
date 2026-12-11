@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { makeError, ok, type Result } from '../../contracts/errors.js'
-import type { ManagedTicketStageInput } from '../../contracts/managed.js'
+import type {
+  ManagedExecutionProvenance,
+  ManagedTicketStageInput,
+} from '../../contracts/managed.js'
 import type { ProjectCheck } from '../../contracts/project-verification.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
@@ -124,6 +127,11 @@ import {
   diffDigest,
   inspectTicketWorktree,
 } from './ticket-workspace.js'
+import {
+  buildWorkTurnHandoff,
+  readWorkTurnHandoffFromHandoff,
+  selectSessionRefForResume,
+} from './work-turn-handoff.js'
 import { invalidateNodeEvidence } from './workflow-store.js'
 
 export {
@@ -780,6 +788,14 @@ async function runClaimedManagedTicket(
   let progressClosed = false
   let observedWriter: ActiveWriterProcessInfo | null = null
   const abort = new AbortController()
+  const resumeSessionRef = selectSessionRefForResume({
+    handoff: claim.task.handoff,
+    stage,
+    role: plan.value.role,
+    worktreePath: claim.task.worktree_path,
+    inputCommit,
+    harnessId: stageWorker.harness,
+  })
   const stageInput: ManagedTicketStageInput = {
     signal: abort.signal,
     onProgress: (event) => {
@@ -873,6 +889,7 @@ async function runClaimedManagedTicket(
     ...(diagnosticProfileOverride === undefined
       ? {}
       : { model_profile_override: diagnosticProfileOverride }),
+    ...(resumeSessionRef === undefined ? {} : { resume_session_ref: resumeSessionRef }),
     execution: executionBinding,
   }
   const execution = await runManagedStageExecution({
@@ -904,6 +921,7 @@ async function runClaimedManagedTicket(
     requestedPause: boolean,
     detail: string,
     useHarnessBackoff = false,
+    provenance?: ManagedExecutionProvenance,
   ): Promise<Result<ManagedTicketTickResult>> => {
     const settledWriter =
       observedWriter === null
@@ -914,9 +932,14 @@ async function runClaimedManagedTicket(
       settledWriter === null ? null : { ...settledWriter, exited_confirmed: writerExited }
 
     let executeCheckpoint: ExecuteWorktreeCheckpoint | undefined
-    if (stage === 'execute') {
-      const postWorktree = await inspectTicketWorktree(claim.task.worktree_path)
-      if (postWorktree.ok) {
+    let postWorktreeHead = inputCommit
+    let postWorktreeClean = true
+    let postWorktreeDiffDigest: string | null = null
+    const postWorktree = await inspectTicketWorktree(claim.task.worktree_path)
+    if (postWorktree.ok) {
+      postWorktreeHead = postWorktree.value.head
+      postWorktreeClean = postWorktree.value.clean
+      if (stage === 'execute') {
         executeCheckpoint = await buildExecuteWorktreeCheckpoint({
           task: claim.task,
           stageId,
@@ -931,8 +954,37 @@ async function runClaimedManagedTicket(
           writer: finalWriter,
           writerExitedConfirmed: writerExited,
         })
+        postWorktreeDiffDigest =
+          executeCheckpoint.diff_digest ??
+          (!postWorktreeClean ? executeCheckpoint.checkpoint_digest : null)
+      } else {
+        const diff = await diffDigest(
+          claim.task.worktree_path,
+          claim.task.baseline_commit,
+          postWorktreeHead,
+        )
+        postWorktreeDiffDigest = diff.ok ? diff.value : null
       }
     }
+
+    const workTurnRecord =
+      stage === 'execute' || stage === 'review'
+        ? buildWorkTurnHandoff({
+            prior: readWorkTurnHandoffFromHandoff(claim.task.handoff),
+            stage,
+            role: plan.value.role,
+            attempt: claim.attempt,
+            worktreePath: claim.task.worktree_path,
+            inputCommit,
+            headCommit: postWorktreeHead,
+            clean: postWorktreeClean,
+            effectiveDiffDigest: postWorktreeDiffDigest,
+            errorKind,
+            errorDetail: detail,
+            ...(provenance === undefined ? {} : { provenance }),
+            checkpointDigest: executeCheckpoint?.checkpoint_digest ?? null,
+          })
+        : null
 
     const recoverableCommit =
       executeCheckpoint !== undefined &&
@@ -956,8 +1008,28 @@ async function runClaimedManagedTicket(
       claim.attempt < claim.task.max_attempts
 
     const nextPause = canAutoRecoverReceipt ? false : requestedPause
+    const repeatedFailurePatch =
+      !useHarnessBackoff && workTurnRecord !== null && workTurnRecord.repeated_failure && !nextPause
+        ? {
+            repeated_failure: {
+              stage: workTurnRecord.stage,
+              failure_fingerprint: workTurnRecord.failure_fingerprint,
+              failure_class: workTurnRecord.failure_class,
+              consecutive_count: workTurnRecord.consecutive_same_fingerprint,
+              detected_at_attempt: claim.attempt,
+              detected_at_generation: Number(claim.task.control_generation),
+              error_kind: errorKind,
+              input_commit: inputCommit,
+              head_commit: postWorktreeHead,
+            },
+          }
+        : {}
     const handoffPatch: Record<string, unknown> = {
       ...(finalWriter === null ? {} : { active_writer: finalWriter }),
+      ...(!useHarnessBackoff && workTurnRecord !== null
+        ? { work_turn_handoff: workTurnRecord }
+        : {}),
+      ...repeatedFailurePatch,
       ...(canAutoRecoverReceipt && executeCheckpoint !== undefined
         ? {
             protocol_recovery: {
@@ -969,8 +1041,15 @@ async function runClaimedManagedTicket(
           }
         : {}),
     }
+    const clearHandoffKeys =
+      !useHarnessBackoff && !('repeated_failure' in repeatedFailurePatch)
+        ? (['repeated_failure'] as const)
+        : undefined
     const checkpointOptions =
-      executeCheckpoint === undefined && Object.keys(handoffPatch).length === 0
+      executeCheckpoint === undefined &&
+      Object.keys(handoffPatch).length === 0 &&
+      workTurnRecord === null &&
+      clearHandoffKeys === undefined
         ? undefined
         : {
             ...(executeCheckpoint === undefined
@@ -981,6 +1060,8 @@ async function runClaimedManagedTicket(
                   >,
                 }),
             ...(Object.keys(handoffPatch).length === 0 ? {} : { handoffPatch }),
+            ...(workTurnRecord === null ? {} : { extraEvidence: { work_turn: workTurnRecord } }),
+            ...(clearHandoffKeys === undefined ? {} : { clearHandoffKeys }),
           }
 
     if (useHarnessBackoff) {
@@ -1025,7 +1106,7 @@ async function runClaimedManagedTicket(
     ? undefined
     : undefined
   void synthesizedProvenance
-  const outcomeProvenance = outcome.ok ? outcome.value.provenance : undefined
+  const outcomeProvenance = outcome.ok ? outcome.value.provenance : outcome.provenance
   if (!outcome.ok) {
     if (stage === 'verify')
       return failVerifyRunner(claim, stageId, outcome.error, outcome.usage, binding, verifyHistory)
@@ -1036,6 +1117,7 @@ async function runClaimedManagedTicket(
         true,
         outcome.error.detail,
         true,
+        outcomeProvenance,
       )
     const synthesizedFromOutcomeError =
       stage === 'execute'
@@ -1051,12 +1133,16 @@ async function runClaimedManagedTicket(
     if (synthesizedFromOutcomeError === null) {
       const pause =
         claim.attempt >= claim.task.max_attempts ||
-        !['PROTOCOL_ERROR', 'RUN_TIMEOUT', 'RUN_TURN_LIMIT'].includes(outcome.error.kind)
+        !['PROTOCOL_ERROR', 'RUN_TIMEOUT', 'RUN_TURN_LIMIT', 'RUN_STALLED'].includes(
+          outcome.error.kind,
+        )
       return captureExecuteCheckpointAndFail(
         outcome.error.kind,
         outcome.usage,
         pause,
         outcome.error.detail,
+        false,
+        outcomeProvenance,
       )
     }
     stageUsage = outcome.usage
@@ -1090,7 +1176,14 @@ async function runClaimedManagedTicket(
   if (!parsed.ok)
     return stage === 'verify'
       ? failVerifyRunner(claim, stageId, parsed.error, stageUsage, binding, verifyHistory)
-      : captureExecuteCheckpointAndFail('SCHEMA_VIOLATION', stageUsage, true, parsed.error.detail)
+      : captureExecuteCheckpointAndFail(
+          'SCHEMA_VIOLATION',
+          stageUsage,
+          true,
+          parsed.error.detail,
+          false,
+          outcomeProvenance,
+        )
   const result: typeof parsed.value = {
     ...parsed.value,
     ...(parsed.value.checks === undefined
@@ -1117,6 +1210,8 @@ async function runClaimedManagedTicket(
           stageUsage,
           true,
           `阶段输出声明 stage=${result.stage}，与当前阶段 ${stage} 不一致`,
+          false,
+          outcomeProvenance,
         )
 
   const after = await inspectTicketWorktree(claim.task.worktree_path)
@@ -1474,7 +1569,7 @@ async function runClaimedManagedTicket(
         assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage='execute',rework_count=rework_count+$2,
-             handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer',
+             handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer' - 'work_turn_handoff' - 'repeated_failure',
              lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
           [claim.task.id, 1],
         )
@@ -1627,7 +1722,7 @@ async function runClaimedManagedTicket(
           await c.query(
             `UPDATE managed_ticket_task SET current_stage=$2,
                rework_count=rework_count+$3,
-               handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer') #- '{supervision,active_systemic_fault}') || $4::jsonb,
+               handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer' - 'work_turn_handoff' - 'repeated_failure') #- '{supervision,active_systemic_fault}') || $4::jsonb,
                last_error=NULL,updated_at=now() WHERE id=$1`,
             [
               claim.task.id,
@@ -1644,7 +1739,7 @@ async function runClaimedManagedTicket(
           await c.query(
             `UPDATE managed_ticket_task SET current_stage=$2,
                rework_count=rework_count+$3,
-               handoff=(COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance' - 'diagnostic_profile_override' - 'execute_checkpoint' - 'active_writer') #- '{supervision,active_systemic_fault}',
+               handoff=(COALESCE(handoff,'{}'::jsonb) - 'elevated_review_unavailable' - 'commit_policy_rework' - 'infra_backoff' - 'supervisor_guidance' - 'diagnostic_profile_override' - 'execute_checkpoint' - 'active_writer' - 'work_turn_handoff' - 'repeated_failure') #- '{supervision,active_systemic_fault}',
                last_error=NULL,updated_at=now() WHERE id=$1`,
             [claim.task.id, nextStage, verifyReworkDelta],
           )

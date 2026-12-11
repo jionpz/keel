@@ -9,7 +9,7 @@ import type {
   TianwenDecision,
 } from '../generated/managed.js'
 import type { KeelError, ResultWithUsage } from './errors.js'
-import type { RunHooks } from './harness-adapter.js'
+import type { RunHooks, TurnObservation } from './harness-adapter.js'
 import type { Context, Usage } from './types.js'
 
 export type ManagedCompletionTarget = 'branch_ready' | 'pr_ready' | 'merged'
@@ -114,6 +114,9 @@ export interface ManagedExecutionProvenance {
   readonly session_ref_changed: boolean
   readonly failover_trace: readonly ExecutionFailoverHop[]
   readonly usage_accumulated?: Usage
+  readonly turn_observation?: TurnObservation
+  readonly resumed_from_session_ref?: string | null
+  readonly session_resume_degraded?: boolean
 }
 
 export interface ManagedExecutionBinding {
@@ -153,6 +156,8 @@ export interface ManagedTicketStageInput {
   readonly commit_author?: { readonly name: string; readonly email: string }
   /** 运行时签发的规范执行身份绑定（LLM 不可伪造）；执行面据此传递非凭据身份与状态隔离路径。 */
   readonly execution?: ManagedExecutionBinding
+  /** 上一轮留下的原生会话标识（仅当控制面确认满足续用条件时传入）。 */
+  readonly resume_session_ref?: string | undefined
 }
 
 export type ManagedTicketStageOutcome<

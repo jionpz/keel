@@ -13,8 +13,13 @@
  * - `turn.failed` / 顶层 `error`: 真正的运行失败
  */
 
-import type { ProgressEvent as RunProgressEvent } from '../../contracts/harness-adapter.js'
+import type {
+  PartialRunTelemetry,
+  ProgressEvent as RunProgressEvent,
+  TurnObservation,
+} from '../../contracts/harness-adapter.js'
 import type { Usage } from '../../contracts/types.js'
+import { classifyCommandCategory, TurnObservationAccumulator } from './turn-observation.js'
 
 export type CodexProgressKind =
   | 'thread.started'
@@ -59,6 +64,7 @@ export interface ParsedCodexRun {
   /** 见到 `turn.failed` 或顶层 `type === 'error'` */
   readonly isError: boolean
   readonly errorMessage: string | null
+  readonly turnObservation: TurnObservation
 }
 
 interface CodexUsage {
@@ -70,6 +76,8 @@ interface CodexItem {
   type?: unknown
   text?: unknown
   message?: unknown
+  command?: unknown
+  changes?: unknown
 }
 
 interface CodexEvent {
@@ -100,8 +108,27 @@ export class CodexStreamParser {
   private sawTurnCompleted = false
   private isError = false
   private errorMessage: string | null = null
+  private readonly observation = new TurnObservationAccumulator()
 
-  constructor(private readonly nowMs: () => number = () => performance.now()) {}
+  constructor(
+    private readonly nowMs: () => number = () => performance.now(),
+    private readonly workspacePath?: string,
+  ) {}
+
+  peekTelemetry(): PartialRunTelemetry {
+    return {
+      usage: {
+        tokens_in: this.tokensIn,
+        tokens_out: this.tokensOut,
+        cost_usd: null,
+        cost_basis: 'unavailable',
+      },
+      session_ref: this.sessionRef,
+      session_refs_observed: [...this.sessionRefsObserved],
+      session_ref_changed: this.sessionRefChanged,
+      turn_observation: this.observation.snapshot(null),
+    }
+  }
 
   push(chunk: string): CodexProgressEvent[] {
     this.buffer += chunk
@@ -144,6 +171,7 @@ export class CodexStreamParser {
       sawTurnCompleted: this.sawTurnCompleted,
       isError: this.isError,
       errorMessage: this.errorMessage,
+      turnObservation: this.observation.snapshot(null),
     }
   }
 
@@ -182,8 +210,37 @@ export class CodexStreamParser {
     if (type === 'item.completed' && typeof event.item === 'object' && event.item !== null) {
       if (event.item.type === 'agent_message' && typeof event.item.text === 'string') {
         this.text = event.item.text
+        this.observation.recordAssistantText(event.item.text)
       } else if (event.item.type === 'error' && typeof event.item.message === 'string') {
         this.itemWarnings.push(event.item.message)
+      } else if (event.item.type === 'command_execution') {
+        this.observation.recordToolCall(false)
+        if (typeof event.item.command === 'string') {
+          this.observation.recordCommandCategory(classifyCommandCategory(event.item.command))
+        } else {
+          this.observation.recordCommandCategory('other')
+        }
+      } else if (event.item.type === 'file_change') {
+        this.observation.recordToolCall(true)
+        this.observation.recordCommandCategory('edit')
+        if (Array.isArray(event.item.changes)) {
+          for (const ch of event.item.changes) {
+            if (
+              typeof ch === 'object' &&
+              ch !== null &&
+              'path' in ch &&
+              typeof (ch as { path?: unknown }).path === 'string'
+            ) {
+              this.observation.recordRead((ch as { path: string }).path, 'edit', this.workspacePath)
+            }
+          }
+        }
+      } else if (event.item.type === 'web_search') {
+        this.observation.recordToolCall(false)
+        this.observation.recordCommandCategory('search')
+      } else if (event.item.type === 'mcp_tool_call') {
+        this.observation.recordToolCall(false)
+        this.observation.recordCommandCategory('other')
       }
       return 'item.completed'
     }

@@ -198,6 +198,11 @@ export async function claimManagedTicketTask(
            AND (
              (
                cand.status='READY'
+               AND NOT (
+                 cand.handoff ? 'repeated_failure'
+                 AND (cand.handoff->'repeated_failure'->>'detected_at_generation') ~ '^[0-9]+$'
+                 AND (cand.handoff->'repeated_failure'->>'detected_at_generation')::int = cand.control_generation
+               )
                AND (
                  $1::uuid IS NOT NULL
                  OR cand.handoff->'infra_backoff'->>'retry_after' IS NULL
@@ -215,6 +220,11 @@ export async function claimManagedTicketTask(
        AND (
          (
            t.status='READY'
+           AND NOT (
+             t.handoff ? 'repeated_failure'
+             AND (t.handoff->'repeated_failure'->>'detected_at_generation') ~ '^[0-9]+$'
+             AND (t.handoff->'repeated_failure'->>'detected_at_generation')::int = t.control_generation
+           )
            AND (
              $1::uuid IS NOT NULL
              OR t.handoff->'infra_backoff'->>'retry_after' IS NULL

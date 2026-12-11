@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   HarnessDescriptor,
+  PartialRunTelemetry,
   RunHandle,
   RunHooks,
   RunResult,
@@ -76,6 +77,7 @@ export interface ClaudeArgvOpts {
 
 interface ClaudeRunState extends CliRunState {
   readonly effort: ClaudeEffortLevel | undefined
+  parser: ClaudeStreamParser | null
 }
 
 function resolveClaudeEffort(raw: string | undefined): Result<ClaudeEffortLevel | undefined> {
@@ -156,6 +158,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
         handle,
         spec,
         effort: effort.value,
+        parser: null,
         baseSha,
         aborted: false,
         timeout: false,
@@ -166,6 +169,11 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
     )
   }
 
+  override peekRunTelemetry(handle: RunHandle): PartialRunTelemetry | null {
+    const state = this.find(handle)
+    return state?.parser?.peekTelemetry() ?? null
+  }
+
   private async exec(
     spec: RunSpec,
     state: ClaudeRunState,
@@ -174,15 +182,20 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
   ): Promise<Result<RunResult>> {
     const prompt = renderContextPrompt(spec)
     const requestedModel = spec.model !== undefined ? spec.model.trim() : this.model?.trim()
+    const resumeSessionRef = spec.resume_session_ref?.trim()
     const argvOpts: ClaudeArgvOpts = {
       ...(requestedModel === undefined || requestedModel === '' ? {} : { model: requestedModel }),
       ...(state.effort === undefined ? {} : { effort: state.effort }),
       ...(this.opts.strictMcpConfig === true ? { strictMcpConfig: true } : {}),
+      ...(resumeSessionRef === undefined || resumeSessionRef === ''
+        ? {}
+        : { sessionRef: resumeSessionRef }),
       prompt,
       tools,
     }
     const argv = buildClaudeArgv(spec, argvOpts)
-    const parser = new ClaudeStreamParser()
+    const parser = new ClaudeStreamParser(undefined, spec.workspace.path)
+    state.parser = parser
     const progress = createCliProgressTracker<ClaudeProgressEvent>(
       hooks,
       'message_update',
@@ -215,6 +228,7 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
       session_ref: parsed.sessionRef,
       session_refs_observed: parsed.sessionRefsObserved,
       session_ref_changed: parsed.sessionRefChanged,
+      turn_observation: parsed.turnObservation,
     }
     const probe = parsed.repeatedProbe === null ? {} : { repeated_probe: parsed.repeatedProbe }
     if (state.aborted)

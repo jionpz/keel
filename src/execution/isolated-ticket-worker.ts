@@ -121,10 +121,12 @@ export function createIsolatedTicketWorker(
             continuation === undefined
               ? input.context
               : appendModelFailoverContinuationContext(input.context, continuation)
+          const isFallbackModel = candidate.model !== route.value.model
           return workerFor(adapter).run({
             ...input,
             context: nextContext,
-            ...(input.execution === undefined || candidate.model === route.value.model
+            ...(isFallbackModel ? { resume_session_ref: undefined } : {}),
+            ...(input.execution === undefined || !isFallbackModel
               ? {}
               : {
                   execution: {
@@ -604,6 +606,15 @@ async function runWithModelFallbacks<
         session_ref_changed: hop.session_ref_changed ?? false,
         failover_trace: hops,
         usage_accumulated: totalUsage,
+        ...(stepProvenance?.turn_observation === undefined
+          ? {}
+          : { turn_observation: stepProvenance.turn_observation }),
+        ...(stepProvenance?.resumed_from_session_ref === undefined
+          ? {}
+          : { resumed_from_session_ref: stepProvenance.resumed_from_session_ref }),
+        ...(stepProvenance?.session_resume_degraded === undefined
+          ? {}
+          : { session_resume_degraded: stepProvenance.session_resume_degraded }),
       }
       return {
         ok: true,
@@ -624,6 +635,15 @@ async function runWithModelFallbacks<
         session_ref_changed: hop.session_ref_changed ?? false,
         failover_trace: hops,
         usage_accumulated: totalUsage,
+        ...(stepProvenance?.turn_observation === undefined
+          ? {}
+          : { turn_observation: stepProvenance.turn_observation }),
+        ...(stepProvenance?.resumed_from_session_ref === undefined
+          ? {}
+          : { resumed_from_session_ref: stepProvenance.resumed_from_session_ref }),
+        ...(stepProvenance?.session_resume_degraded === undefined
+          ? {}
+          : { session_resume_degraded: stepProvenance.session_resume_degraded }),
       }
       return {
         ok: false,

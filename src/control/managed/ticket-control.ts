@@ -37,7 +37,7 @@ export interface ResumeManagedTicketOptions {
 }
 
 const RESUME_HANDOFF_CLEANUP_SQL =
-  "handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}'"
+  "handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'repeated_failure') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}'"
 
 function timestamp(value: string): number | null {
   const parsed = Date.parse(value)

@@ -872,6 +872,7 @@ export async function validateReviewStageResult(input: {
           try {
             elevatedOutcome = await stageWorker.run({
               ...stageInput,
+              resume_session_ref: undefined,
               attempt_id:
                 elevatedAttempt === 1
                   ? `${stageId}:elevated:${pass}`

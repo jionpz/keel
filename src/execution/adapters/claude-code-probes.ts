@@ -1,5 +1,6 @@
-import type { RepeatedProbe } from '../../contracts/harness-adapter.js'
+import type { RepeatedProbe, TurnObservation } from '../../contracts/harness-adapter.js'
 import { sha256Text } from '../../shared/canonical-json.js'
+import { classifyCommandCategory, TurnObservationAccumulator } from './turn-observation.js'
 
 const WORKSPACE_QUERIES = [
   /^pwd(?:\s+-[LP])?$/,
@@ -45,6 +46,65 @@ interface ProbeTurn {
 export class ClaudeProbeHistory {
   private readonly turns = new Map<string | symbol, ProbeTurn>()
   private readonly calls = new Map<string, ProbeTurn>()
+  private readonly observation = new TurnObservationAccumulator()
+
+  constructor(private readonly workspacePath?: string) {}
+
+  observeAssistantText(text: string): void {
+    this.observation.recordAssistantText(text)
+  }
+
+  private recordTurnObservation(block: Record<string, unknown>): void {
+    const name = typeof block.name === 'string' ? block.name : ''
+    const input = isRecord(block.input) ? block.input : null
+    if (name === 'Edit' || name === 'Write' || name === 'NotebookEdit') {
+      this.observation.recordToolCall(true)
+      this.observation.recordCommandCategory('edit')
+      if (input !== null && typeof input.file_path === 'string' && input.file_path !== '') {
+        this.observation.recordRead(input.file_path, 'edit', this.workspacePath)
+      }
+      return
+    }
+    this.observation.recordToolCall(false)
+    if (name === 'Read' && input !== null && typeof input.file_path === 'string') {
+      this.observation.recordCommandCategory('read')
+      const rangeParts: string[] = []
+      if (typeof input.offset === 'number') rangeParts.push(`offset=${input.offset}`)
+      if (typeof input.limit === 'number') rangeParts.push(`limit=${input.limit}`)
+      if (typeof input.pages === 'string' && input.pages !== '')
+        rangeParts.push(`pages=${input.pages}`)
+      this.observation.recordRead(
+        input.file_path,
+        rangeParts.length > 0 ? rangeParts.join(',') : undefined,
+        this.workspacePath,
+      )
+      return
+    }
+    if (name === 'Glob' && input !== null && typeof input.pattern === 'string') {
+      this.observation.recordCommandCategory('search')
+      const scope = typeof input.path === 'string' && input.path !== '' ? input.path : '.'
+      this.observation.recordRead(scope, `glob:${input.pattern}`, this.workspacePath)
+      return
+    }
+    if (name === 'Grep' && input !== null && typeof input.pattern === 'string') {
+      this.observation.recordCommandCategory('search')
+      const target =
+        typeof input.path === 'string' && input.path !== ''
+          ? input.path
+          : typeof input.glob === 'string' && input.glob !== ''
+            ? input.glob
+            : '.'
+      this.observation.recordRead(target, `grep:${input.pattern}`, this.workspacePath)
+      return
+    }
+    if (name === 'Bash' && input !== null && typeof input.command === 'string') {
+      this.observation.recordCommandCategory(classifyCommandCategory(input.command))
+      return
+    }
+    if (name !== '') {
+      this.observation.recordCommandCategory('other')
+    }
+  }
 
   observe(type: string, session: unknown, messageId: unknown, content: unknown): void {
     if (!Array.isArray(content)) return
@@ -56,7 +116,10 @@ export class ClaudeProbeHistory {
           if (block.is_error === false || block.is_error === undefined) turn.succeeded = true
           else turn.key = null
         }
+      } else if (type === 'assistant' && block.type === 'text' && typeof block.text === 'string') {
+        this.observation.recordAssistantText(block.text)
       } else if (type === 'assistant' && block.type === 'tool_use') {
+        this.recordTurnObservation(block)
         const message =
           typeof messageId === 'string' && messageId !== ''
             ? JSON.stringify([session, messageId])
@@ -111,5 +174,9 @@ export class ClaudeProbeHistory {
       }
     }
     return best
+  }
+
+  snapshot(): TurnObservation {
+    return this.observation.snapshot(this.longest())
   }
 }

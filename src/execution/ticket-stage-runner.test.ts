@@ -246,6 +246,67 @@ describe('managed 阶段墙钟上限', () => {
     await worker.decide(decisionInput)
     expect(wallClocks(adapter)).toEqual([1800, 2400, 600, 300, 1200, 900])
   })
+
+  it('resume_session_ref 在 CAP-RESUME 支持时传入 RunSpec，会话恢复 0 工具失败时降级重开全新会话 (#484)', async () => {
+    const seenResumes: (string | undefined)[] = []
+    let callIdx = 0
+    const adapter: HarnessAdapter = {
+      describe: () => ({
+        harness_id: 'claude',
+        version: '2.1.337',
+        tier: 'L2',
+        capabilities: ['CAP-HEADLESS', 'CAP-RESUME', 'CAP-STREAM'],
+        tool_inventory: ['Read', 'Edit', 'Write', 'Bash'],
+        cost_basis: 'estimated',
+        limits: { max_input_bytes: null, max_wall_clock_s: null },
+      }),
+      startRun: vi.fn(async (runSpec) => {
+        seenResumes.push(runSpec.resume_session_ref)
+        return ok(handle)
+      }),
+      awaitResult: async () => {
+        callIdx += 1
+        if (callIdx === 1) {
+          return {
+            ok: false,
+            error: {
+              kind: 'HARNESS_UNAVAILABLE',
+              retryable: true,
+              detail: 'session not found',
+            },
+          }
+        }
+        return ok({
+          status: 'SUCCEEDED',
+          text: '{"stage":"execute","status":"completed"}',
+          proposals: [],
+          session_ref: 'fresh-sess-2',
+          usage: { tokens_in: 50, tokens_out: 10, cost_usd: 0.01, cost_basis: 'estimated' },
+        })
+      },
+      peekRunTelemetry: () => ({
+        usage: { tokens_in: 5, tokens_out: 0, cost_usd: null, cost_basis: 'unavailable' },
+        session_ref: null,
+      }),
+      interrupt: async () => ok(undefined),
+      collectChanges: async () =>
+        ok({ files_changed: [], patch: '', commits: [], is_dirty: false }),
+      dispose: vi.fn(async () => ok({ session_ref_retained: true, workspace_cleaned: true })),
+    }
+    const worker = ticketWorkerFromAdapter(adapter)
+    const outcome = await worker.run({
+      ...stageInput('execute'),
+      resume_session_ref: 'stale-sess-1',
+    })
+    expect(seenResumes).toEqual(['stale-sess-1', undefined])
+    expect(outcome.ok).toBe(true)
+    if (outcome.ok) {
+      expect(outcome.value.usage.tokens_in).toBe(55)
+      expect(outcome.value.provenance?.resumed_from_session_ref).toBe('stale-sess-1')
+      expect(outcome.value.provenance?.session_resume_degraded).toBe(true)
+      expect(outcome.value.provenance?.native_session_ref).toBe('fresh-sess-2')
+    }
+  })
 })
 
 const PLAN_TOOLS = ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'Agent']

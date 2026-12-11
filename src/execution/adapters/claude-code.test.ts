@@ -801,6 +801,87 @@ describe('renderPrompt —— context 的每个 section 都要真的进提示词
     expect(calls[0]).not.toContain('--model')
   })
 
+  it('spec.resume_session_ref 透传 --resume，并保留读取范围、命令类别与末段助手文本到 turn_observation (#484)', async () => {
+    const stream = [
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-r1' }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          content: [
+            { type: 'text', text: '正在定位关键模块' },
+            {
+              type: 'tool_use',
+              id: 't1',
+              name: 'Read',
+              input: { file_path: '/ws/task-1/src/core.ts', offset: 1, limit: 80 },
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: false }] },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'm2',
+          content: [
+            { type: 'tool_use', id: 't2', name: 'Bash', input: { command: 'pnpm run test' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 't2', is_error: false }] },
+      }),
+      JSON.stringify({
+        type: 'result',
+        subtype: 'error_max_turns',
+        session_id: 'sess-r1',
+        is_error: true,
+        result: '',
+        total_cost_usd: 0.42,
+        usage: { input_tokens: 200, output_tokens: 50 },
+      }),
+    ].join('\n')
+
+    const calls: string[][] = []
+    const spawnFn = ((_bin: string, args: readonly string[]) => {
+      calls.push([...args])
+      const p = new EventEmitter() as EventEmitter & { stdout: Readable; stderr: Readable }
+      p.stdout = Readable.from([stream])
+      p.stderr = Readable.from([])
+      p.stdout.on('end', () => p.emit('close', 0))
+      return p
+    }) as unknown as typeof spawn
+
+    const a = new ClaudeCodeAdapter({ spawnFn })
+    const started = await a.startRun(
+      spec({
+        workspace: { path: '/ws/task-1', repo_id: 'r', branch: 'ai/x', untrusted: true },
+        resume_session_ref: 'sess-prev',
+      }),
+    )
+    expect(started.ok).toBe(true)
+    if (!started.ok) return
+    expect(calls[0]).toContain('--resume')
+    expect(calls[0]?.[calls[0].indexOf('--resume') + 1]).toBe('sess-prev')
+    const res = await a.awaitResult(started.value)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.value.status).toBe('FAILED')
+    expect(res.value.turn_observation).toEqual({
+      read_files: [{ path: 'src/core.ts', range: 'offset=1,limit=80' }],
+      command_categories: ['read', 'test'],
+      tool_call_count: 2,
+      edit_or_write_count: 0,
+      last_assistant_text: '正在定位关键模块',
+      repeated_probe: null,
+    })
+  })
+
   it('spec.model 进入 spawn argv（编排器按 stage / role 解析的最终值）', async () => {
     const { spawnFn, calls } = recordingSpawn()
     const a = new ClaudeCodeAdapter({ spawnFn })
