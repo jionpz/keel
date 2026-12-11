@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
-import type { Context, ContextSection } from '../../contracts/types.js'
+import type { Context, ContextSection, Usage } from '../../contracts/types.js'
 import type {
   DecisionRequest,
   DecisionResolution,
@@ -291,6 +291,7 @@ export async function executeApprovedSupervisorActionInTx(
     readonly settleTime: string
     readonly failoverSummaryBase: SupervisorFailoverSummary
     readonly settlementComponentVersions: ComponentVersionSnapshot
+    readonly roundUsage?: Usage
   },
 ): Promise<ApprovedSupervisorSettlementResult> {
   const { candidate, prepared, attemptId, decision, settleTime } = input
@@ -1526,6 +1527,14 @@ export async function executeApprovedSupervisorActionInTx(
        WHERE id=$1`,
       [locked.id, JSON.stringify(faultSnapshot)],
     )
+  }
+
+  if (input.roundUsage !== undefined) {
+    await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
+      attemptId,
+      requestId: currentReq.id,
+      usage: input.roundUsage,
+    })
   }
 
   return switchOutcome

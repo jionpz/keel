@@ -505,7 +505,7 @@ export function OverviewView({
                 key={`${period}-cost-${String(periodStats.cost)}`}
                 className="keel-kpi-value keel-num-tick tabular"
               >
-                {fmtCost(periodStats.cost)}
+                {periodStats.costUnknown ? '成本未知' : fmtCost(periodStats.cost)}
               </span>
             </div>
           </div>

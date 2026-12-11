@@ -2511,4 +2511,26 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     render(<App />)
     await waitFor(() => expect(screen.getByTestId('triage-inbox-view')).toBeTruthy())
   })
+
+  it('#487：成本不可观测且累计已知花费为 0 时概览标为「成本未知」而不是 $0.00', async () => {
+    const today = new Date().toISOString().slice(0, 10)
+    const { sliceStatsForPeriod } = await import('./utils/overviewStats.js')
+    const stats = sliceStatsForPeriod(
+      [
+        {
+          date: today,
+          runs: 2,
+          runs_ok: 2,
+          runs_failed: 0,
+          cost_usd: '0',
+          cost_unknown: true,
+          tasks_done: 1,
+          tasks_failed: 0,
+          issues_solved: 1,
+        },
+      ],
+      'today',
+    )
+    expect(stats.costUnknown).toBe(true)
+  })
 })

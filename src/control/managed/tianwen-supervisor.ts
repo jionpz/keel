@@ -24,10 +24,13 @@ import {
   type AdaptiveRescuePolicyConfig,
   computeStableFaultFingerprint,
   DEFAULT_ADAPTIVE_RESCUE_POLICY,
+  deriveRepoOwnerBudgetCaps,
   evaluateAdaptiveRescueBudget,
   evaluateEffectiveProgress,
+  evaluateOwnerBudgetGate,
   type IndependentBudgetLedger,
   normalizeErrorSignature,
+  OWNER_BUDGET_EXHAUSTED_PREFIX,
   type TaskPriorityLevel,
 } from './adaptive-rescue-policy.js'
 import {
@@ -37,7 +40,7 @@ import {
   reconcileProactiveHotspotCoordination,
   reconcileReplanAndAdaptiveWaits,
 } from './adaptive-rescue-store.js'
-import { readTaskObservedFacts } from './budget-evidence.js'
+import { readRootWorkflowBudgetUsageInTx, readTaskObservedFacts } from './budget-evidence.js'
 import {
   escalateDecisionRequestInTx,
   getDecisionRequest,
@@ -439,6 +442,16 @@ export async function tickTianwenSupervisor(
         currentProgress.error_code ?? 'UNKNOWN',
       )
       const priority: TaskPriorityLevel = 'normal'
+      const ownerBudgetCaps = deriveRepoOwnerBudgetCaps(policies, prepTime)
+      const ownerRootUsage =
+        ownerBudgetCaps.maxCostUsd !== null || ownerBudgetCaps.maxTokens !== null
+          ? await readRootWorkflowBudgetUsageInTx(c, { taskId: task.id })
+          : null
+      const ownerBudgetGate =
+        ownerRootUsage === null
+          ? { exhausted: false as const }
+          : evaluateOwnerBudgetGate(ownerBudgetCaps, ownerRootUsage)
+
       const budgetDecision = evaluateAdaptiveRescueBudget({
         faultClass: inferInitialFaultClass(
           candidate.anomaly,
@@ -455,7 +468,7 @@ export async function tickTianwenSupervisor(
         config: adaptiveCfg,
       })
 
-      if (budgetDecision.kind === 'defer_concurrency') {
+      if (budgetDecision.kind === 'defer_concurrency' && !ownerBudgetGate.exhausted) {
         return { kind: 'skip' as const }
       }
 
@@ -463,6 +476,65 @@ export async function tickTianwenSupervisor(
         (entry) => entry.fault_fingerprint === stableFaultFingerprint,
       ).length
       const totalAttempts = history.length
+
+      // 所有者总预算达到上限 -> 暂停为可恢复的 OWNER_BUDGET_EXHAUSTED，调高或取消上限后自动续跑
+      if (
+        ownerBudgetGate.exhausted ||
+        (budgetDecision.kind === 'exhausted' &&
+          (budgetDecision.exit_condition === 'owner_cost_cap_exceeded' ||
+            budgetDecision.exit_condition === 'owner_token_cap_exceeded'))
+      ) {
+        const pauseReason = ownerBudgetGate.exhausted
+          ? `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${ownerBudgetGate.detail}`
+          : `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${budgetDecision.reason}`
+        if (task.status === 'RUNNING') {
+          await c.query(
+            `UPDATE managed_ticket_stage
+             SET status='FAILED', error='owner budget exhausted', ended_at=$2
+             WHERE task_id=$1 AND status='RUNNING'`,
+            [task.id, prepTime],
+          )
+        }
+        if (task.status !== 'PAUSED') {
+          assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
+        }
+        const nextGen = Number(task.control_generation) + 1
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+               control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3,
+               handoff=(COALESCE(handoff,'{}'::jsonb) #- '{supervision,active_rescue}') - 'tianwen_failover'::text,
+               updated_at=$4
+           WHERE id=$1`,
+          [task.id, nextGen, pauseReason, prepTime],
+        )
+        await ticketEvent(c, task.id, 'ManagedTicketPaused', {
+          reason: pauseReason,
+          code: 'OWNER_BUDGET_EXHAUSTED',
+          controlGeneration: nextGen,
+        })
+        await ticketEvent(c, task.id, 'ManagedSupervisorBudgetExhausted', {
+          faultFingerprint: stableFaultFingerprint,
+          attemptsForFingerprint,
+          totalAttempts,
+          exitCondition: ownerBudgetGate.exhausted
+            ? ownerBudgetGate.dimension === 'cost_usd'
+              ? 'owner_cost_cap_exceeded'
+              : 'owner_token_cap_exceeded'
+            : budgetDecision.exit_condition,
+          exhaustionReason: pauseReason,
+          budgetConsumed: ledger,
+          status: 'PAUSED',
+          recoverable: true,
+          controlGeneration: nextGen,
+        })
+        return {
+          kind: 'budget_exhausted' as const,
+          status: 'PAUSED' as const,
+          detail: pauseReason,
+        }
+      }
 
       // 超出自适应预算、策略撤销或硬上限：高自治非业务技术故障干净终结为 FAILED（绝不制造伪成功或无效等待）
       if (budgetDecision.kind === 'exhausted') {
@@ -757,6 +829,16 @@ export async function tickTianwenSupervisor(
     if (prepared.kind === 'error') return err(prepared.error)
     if (prepared.kind === 'budget_exhausted') {
       recordLastServedFairness(options, candidate)
+      if (prepared.status === 'PAUSED') {
+        return ok({
+          kind: 'budget_exhausted',
+          taskId: candidate.task.id,
+          status: 'PAUSED',
+          action: 'owner_budget_paused',
+          detail: prepared.detail,
+          scanStats,
+        })
+      }
       if (prepared.status === 'FAILED') {
         return ok({
           kind: 'budget_exhausted',
@@ -803,6 +885,7 @@ export async function tickTianwenSupervisor(
       outcome: decideOutcome,
       decision: validDecision,
       validationErrorDetail,
+      roundUsage,
       roundCostUsd,
       selectedRoute: finalSelectedRoute,
       switchedFrom: switchedFromSet,
@@ -881,6 +964,11 @@ export async function tickTianwenSupervisor(
             failureError.detail,
             settleTime,
           )
+          await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
+            attemptId,
+            requestId: prepared.request.id,
+            usage: roundUsage,
+          })
           await ticketEvent(c, locked.id, 'ManagedSupervisorProposalRejected', {
             requestId: prepared.request.id,
             revision: prepared.request.revision,
@@ -997,6 +1085,11 @@ export async function tickTianwenSupervisor(
           attemptCount: failoverDecision.nextState.attempt_count,
           costUsd: failoverDecision.nextState.total_cost_usd,
         })
+        await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
+          attemptId,
+          requestId: prepared.request.id,
+          usage: roundUsage,
+        })
         await ticketEvent(c, locked.id, 'ManagedTicketTianwenUnavailable', {
           requestId: prepared.request.id,
           requestRevision: prepared.request.revision,
@@ -1066,6 +1159,7 @@ export async function tickTianwenSupervisor(
         settleTime,
         failoverSummaryBase,
         settlementComponentVersions,
+        roundUsage,
       }),
     )
 

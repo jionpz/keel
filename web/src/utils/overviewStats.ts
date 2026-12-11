@@ -11,6 +11,7 @@ export interface PeriodStats {
   readonly failed: number
   readonly done: number
   readonly cost: number
+  readonly costUnknown: boolean
 }
 
 export const OVERVIEW_PERIOD_OPTIONS: readonly { label: string; value: OverviewPeriod }[] = [
@@ -46,10 +47,19 @@ export function sliceStatsForPeriod(
       failed: acc.failed + Number(day.runs_failed || 0),
       done: acc.done + Number(day.tasks_done || 0),
       cost: acc.cost + (Number(day.cost_usd || 0) || 0),
+      hasUnknown: acc.hasUnknown || day.cost_unknown === true || day.has_unobservable_cost === true,
     }),
-    { runs: 0, ok: 0, failed: 0, done: 0, cost: 0 },
+    { runs: 0, ok: 0, failed: 0, done: 0, cost: 0, hasUnknown: false },
   )
-  return { days: slice, ...totals }
+  return {
+    days: slice,
+    runs: totals.runs,
+    ok: totals.ok,
+    failed: totals.failed,
+    done: totals.done,
+    cost: totals.cost,
+    costUnknown: totals.hasUnknown && totals.cost === 0,
+  }
 }
 
 export function periodCardTitle(

@@ -876,7 +876,10 @@ export function evaluateAdaptiveRescueBudget(input: {
       ? remainingCostUsd / hardCaps.maxCostUsd
       : null
 
-  const costUnobservable = hardCaps.maxCostUsd !== null && totalCostUsd === null
+  const costUnobservable =
+    hardCaps.maxCostUsd !== null &&
+    totalCostUsd === null &&
+    !(hardCaps.maxTokens !== null && totalTokens !== null)
   const tokensUnobservable = hardCaps.maxTokens !== null && totalTokens === null
   const budgetUnobservable = costUnobservable || tokensUnobservable
   const zeroBudgetCap =
@@ -1471,4 +1474,78 @@ export function deriveOwnerHardBudgetCaps(input: {
     maxTotalRecoveryActions: cfg.defaultMaxTotalRecoveryActions,
     policyAvailable: true,
   }
+}
+
+export const OWNER_BUDGET_EXHAUSTED_PREFIX = 'OWNER_BUDGET_EXHAUSTED:'
+
+export interface RepoOwnerBudgetCaps {
+  readonly maxCostUsd: number | null
+  readonly maxTokens: number | null
+}
+
+export type OwnerBudgetGateResult =
+  | { readonly exhausted: false }
+  | {
+      readonly exhausted: true
+      readonly dimension: 'cost_usd' | 'tokens'
+      readonly detail: string
+    }
+
+/** 提取仓库当前有效委托策略中由所有者显式配置的总预算上限（未设置时返回 null，不强加默认封顶）。 */
+export function deriveRepoOwnerBudgetCaps(
+  allPolicies: readonly DelegationPolicyVersion[],
+  now: string,
+): RepoOwnerBudgetCaps {
+  const activePolicies = filterActiveDelegationPolicies(allPolicies, now)
+  const delegatedRules = activePolicies
+    .flatMap((p) => p.rules)
+    .filter((r) => r.mode === 'delegated')
+  let minCost: number | null = null
+  let minTokens: number | null = null
+  for (const r of delegatedRules) {
+    if (r.budget_limits.max_cost_usd !== undefined) {
+      minCost =
+        minCost === null
+          ? r.budget_limits.max_cost_usd
+          : Math.min(minCost, r.budget_limits.max_cost_usd)
+    }
+    if (r.budget_limits.max_tokens !== undefined) {
+      minTokens =
+        minTokens === null
+          ? r.budget_limits.max_tokens
+          : Math.min(minTokens, r.budget_limits.max_tokens)
+    }
+  }
+  return { maxCostUsd: minCost, maxTokens: minTokens }
+}
+
+/** 派发前判定根工作流累计消耗是否达到所有者显式预算上限；订阅席位成本不可观测时退化为按 token 上限执行。 */
+export function evaluateOwnerBudgetGate(
+  caps: RepoOwnerBudgetCaps,
+  usage: {
+    readonly knownCostUsd: number
+    readonly hasObservableCost: boolean
+    readonly knownTokens: number
+    readonly hasObservableTokens: boolean
+  },
+): OwnerBudgetGateResult {
+  if (
+    caps.maxCostUsd !== null &&
+    usage.hasObservableCost &&
+    usage.knownCostUsd >= caps.maxCostUsd
+  ) {
+    return {
+      exhausted: true,
+      dimension: 'cost_usd',
+      detail: `原始工作流累计花费 $${usage.knownCostUsd.toFixed(4)} 已达到所有者总预算上限 $${caps.maxCostUsd.toFixed(4)}`,
+    }
+  }
+  if (caps.maxTokens !== null && usage.hasObservableTokens && usage.knownTokens >= caps.maxTokens) {
+    return {
+      exhausted: true,
+      dimension: 'tokens',
+      detail: `原始工作流累计 token ${usage.knownTokens} 已达到所有者总预算上限 ${caps.maxTokens}`,
+    }
+  }
+  return { exhausted: false }
 }

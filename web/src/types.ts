@@ -705,6 +705,8 @@ export interface StatsResponse {
     readonly runs_ok: number
     readonly runs_failed: number
     readonly cost_usd: string
+    readonly cost_unknown?: boolean
+    readonly has_unobservable_cost?: boolean
     readonly tasks_done: number
     readonly tasks_failed: number
     readonly issues_solved: number
@@ -714,6 +716,8 @@ export interface StatsResponse {
     readonly tasks_done: number
     readonly runs: number
     readonly cost_usd: string
+    readonly cost_unknown?: boolean
+    readonly has_unobservable_cost?: boolean
   }
   readonly funnel?: StatsFunnel
   readonly service_health?: readonly WorkerHealthItem[]

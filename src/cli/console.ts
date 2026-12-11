@@ -292,6 +292,8 @@ const STATS_DAYS_SQL = `
          COALESCE(r.ok, 0)::int AS runs_ok,
          COALESCE(r.failed, 0)::int AS runs_failed,
          COALESCE(r.cost, 0)::text AS cost_usd,
+         (COALESCE(r.has_unobservable_cost, false) AND NOT COALESCE(r.has_observable_cost, false)) AS cost_unknown,
+         COALESCE(r.has_unobservable_cost, false) AS has_unobservable_cost,
          COALESCE(t.done, 0)::int AS tasks_done,
          COALESCE(t.failed, 0)::int AS tasks_failed,
          COALESCE(f.solved, 0)::int AS issues_solved
@@ -301,7 +303,22 @@ const STATS_DAYS_SQL = `
            count(*) FILTER (WHERE status IN ('SUCCEEDED', 'REUSED')) AS ok,
            count(*) FILTER (WHERE status IN ('FAILED', 'MUST_STOP')) AS failed,
            SUM(CASE WHEN usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$'
-                    THEN (usage->>'cost_usd')::numeric ELSE 0 END) AS cost
+                     AND COALESCE(usage->>'cost_basis', '') <> 'unavailable'
+                    THEN (usage->>'cost_usd')::numeric ELSE 0 END) AS cost,
+           bool_or(usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                   AND COALESCE(usage->>'cost_basis', '') <> 'unavailable') AS has_observable_cost,
+           bool_or(
+             status IN ('SUCCEEDED', 'FAILED', 'MUST_STOP')
+             AND (
+               usage->>'cost_basis' = 'unavailable'
+               OR NOT (usage ? 'cost_usd' AND usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$')
+             )
+             AND NOT (
+               status = 'FAILED'
+               AND COALESCE(error, '') IN ('HARNESS_UNAVAILABLE', 'owner lease expired')
+               AND (usage IS NULL OR usage = '{}'::jsonb OR usage->>'tokens_in' IS NULL)
+             )
+           ) AS has_unobservable_cost
     FROM managed_ticket_stage
     WHERE started_at >= d.day AND started_at < d.day + interval '1 day'
   ) r ON true
@@ -328,11 +345,29 @@ const STATS_TOTALS_SQL = `
            WHERE status IN ('DONE', 'MERGED')
               OR (status = 'PR_READY' AND completion_target = 'pr_ready'))::int AS tasks_done,
          (SELECT count(*) FROM managed_ticket_stage)::int AS runs,
-         (SELECT COALESCE(
-            SUM(CASE WHEN usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$'
-                     THEN (usage->>'cost_usd')::numeric ELSE 0 END),
-            0
-          ) FROM managed_ticket_stage)::text AS cost_usd`
+         COALESCE(s.cost, 0)::text AS cost_usd,
+         (COALESCE(s.has_unobservable_cost, false) AND NOT COALESCE(s.has_observable_cost, false)) AS cost_unknown,
+         COALESCE(s.has_unobservable_cost, false) AS has_unobservable_cost
+  FROM (
+    SELECT SUM(CASE WHEN usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                     AND COALESCE(usage->>'cost_basis', '') <> 'unavailable'
+                    THEN (usage->>'cost_usd')::numeric ELSE 0 END) AS cost,
+           bool_or(usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                   AND COALESCE(usage->>'cost_basis', '') <> 'unavailable') AS has_observable_cost,
+           bool_or(
+             status IN ('SUCCEEDED', 'FAILED', 'MUST_STOP')
+             AND (
+               usage->>'cost_basis' = 'unavailable'
+               OR NOT (usage ? 'cost_usd' AND usage->>'cost_usd' ~ '^-?[0-9]+(\\.[0-9]+)?$')
+             )
+             AND NOT (
+               status = 'FAILED'
+               AND COALESCE(error, '') IN ('HARNESS_UNAVAILABLE', 'owner lease expired')
+               AND (usage IS NULL OR usage = '{}'::jsonb OR usage->>'tokens_in' IS NULL)
+             )
+           ) AS has_unobservable_cost
+    FROM managed_ticket_stage
+  ) s`
 
 /** 全量任务实时状态漏斗：支撑千级任务驾驶舱一眼掌握在途分布。 */
 const STATS_FUNNEL_SQL = `

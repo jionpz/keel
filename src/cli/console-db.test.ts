@@ -221,10 +221,21 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
       expect(statsRes.status).toBe(200)
       const statsBody = (await statsRes.json()) as {
         days: unknown[]
-        totals: { tasks: number; tasks_done: number; runs: number; cost_usd: string }
+        totals: {
+          tasks: number
+          tasks_done: number
+          runs: number
+          cost_usd: string
+          cost_unknown?: boolean
+        }
       }
       expect(statsBody.days).toHaveLength(14)
-      expect(statsBody.totals).toMatchObject({ tasks: 2, tasks_done: 0, runs: 3, cost_usd: '0' })
+      expect(statsBody.totals).toMatchObject({
+        tasks: 2,
+        tasks_done: 0,
+        runs: 3,
+        cost_usd: '0',
+      })
       await asOwner(async (client) => {
         await client.query(
           `UPDATE managed_decision_request SET status='WAITING_HUMAN',updated_at='2026-11-13T04:00:00Z'
@@ -258,6 +269,21 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
       expect(Date.parse(String(after.workflows[0]?.activity_at))).toBe(
         Date.parse('2026-11-13T04:00:00Z'),
       )
+      await asOwner(async (client) => {
+        await client.query(
+          `INSERT INTO managed_ticket_stage(
+             id,task_id,stage,attempt,status,package_digest,baseline_commit,input_commit,input_digest,usage
+           ) VALUES ($1,$2,'execute',99,'SUCCEEDED',$3,$4,$4,$3,'{"tokens_in":800,"tokens_out":200,"cost_usd":null,"cost_basis":"unavailable"}'::jsonb)`,
+          [randomUUID(), ticketId, packageDigest, '0'.repeat(40)],
+        )
+      })
+      const unobservableStats = (await (await api('/api/stats')).json()) as {
+        totals: { cost_usd: string; cost_unknown?: boolean }
+      }
+      expect(unobservableStats.totals).toMatchObject({
+        cost_usd: '0',
+        cost_unknown: true,
+      })
 
       const wm = (after as unknown as { watermark: string }).watermark
       expect(typeof wm).toBe('string')

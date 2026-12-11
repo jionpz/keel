@@ -452,6 +452,7 @@ export async function selectAnomalyCandidates(
         AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_ISOLATED:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'SCOPE_FOLLOWUP_WORKFLOW:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'REPLAN_CHILD_WORKFLOW:%')
+        AND NOT (COALESCE(t.last_error, '') LIKE 'OWNER_BUDGET_EXHAUSTED:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'DEPENDENCY_WAIT:%')
         AND NOT (
           t.status = 'PAUSED'

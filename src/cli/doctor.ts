@@ -156,6 +156,13 @@ export interface DoctorDeps {
   readonly githubRepos?: () => Promise<readonly { readonly remote_url: string }[]>
   readonly gitCapability?: () => Promise<GitMergeProofCapability>
   readonly readinessReport?: () => Promise<AutonomyReadinessReport>
+  readonly budgetPolicyRepos?: () => Promise<
+    readonly {
+      readonly remote_url: string
+      readonly max_cost_usd: number | null
+      readonly max_tokens: number | null
+    }[]
+  >
 }
 
 interface HarnessSpec {
@@ -863,6 +870,43 @@ export async function collectDoctorReport(
   }
   if (selected.credentials.status === 'unknown')
     warnings.push(`选定 Harness 凭据未验证：${selected.credentials.method}`)
+  if (selected.id === 'codex' || selected.id === 'pi') {
+    const budgetRepos =
+      deps.budgetPolicyRepos !== undefined
+        ? await deps.budgetPolicyRepos()
+        : database.status === 'ready' && deps.database === undefined
+          ? await asRole('keel_control', async (client) => {
+              const res = await client.query<{
+                remote_url: string
+                max_cost_usd: number | null
+                max_tokens: number | null
+              }>(
+                `SELECT r.remote_url,
+                        MIN((rule->'budget_limits'->>'max_cost_usd')::double precision) AS max_cost_usd,
+                        MIN((rule->'budget_limits'->>'max_tokens')::bigint) AS max_tokens
+                 FROM repo r
+                 LEFT JOIN managed_delegation_policy p
+                   ON p.project_id = r.id
+                  AND p.revoked_at IS NULL
+                  AND p.superseded_by IS NULL
+                 LEFT JOIN LATERAL jsonb_array_elements(COALESCE(p.rules, '[]'::jsonb)) AS rule ON true
+                 WHERE rule IS NULL OR rule->>'mode' = 'delegated'
+                 GROUP BY r.id, r.remote_url`,
+              )
+              return res.rows.map((row) => ({
+                remote_url: row.remote_url,
+                max_cost_usd: row.max_cost_usd === null ? null : Number(row.max_cost_usd),
+                max_tokens: row.max_tokens === null ? null : Number(row.max_tokens),
+              }))
+            }).catch(() => [])
+          : []
+    const missingTokenCapRepos = budgetRepos.filter((r) => r.max_tokens === null)
+    if (budgetRepos.length === 0 || missingTokenCapRepos.length > 0) {
+      warnings.push(
+        `[budget-observability] 当前 Harness（${HARNESS_LABEL[selected.id]}）默认不上报账单美元成本，且未配置 max_tokens，成本与预算封顶均无法按美元/token 执行（报表将显示“成本未知”）；如需总预算封顶请在 register-repo 或 policy-publish 中显式配置 --max-tokens。`,
+      )
+    }
+  }
   if (selected.id === 'pi') warnings.push('Pi 兼容烟测不等同原生 Pi managed 写执行验收。')
   if (run('pg_dump', ['--version']).ok === false) blockers.push('缺少 pg_dump，无法执行一致性备份')
   if (!git) blockers.push('缺少 git，无法执行工作树与 PR 流程')

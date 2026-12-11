@@ -25,6 +25,7 @@ import {
   evaluateAutonomyProductionReadiness,
   formatAutonomyReportText,
 } from './autonomy-evaluation.js'
+import { publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { listDelegationPolicies, revokeDelegationPolicy } from './decision-store.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
@@ -773,7 +774,14 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     )
     expect(termRes.ok && termRes.value?.status).toBe('FAILED')
 
-    // 成本达到所有者上限 -> 直接 FAILED，绝不伪造审批
+    // 成本达到所有者显式上限 -> 暂停为可恢复 OWNER_BUDGET_EXHAUSTED（调高后自动恢复），绝不伪造审批
+    const cappedPolicy = await publishHighAutonomyPolicy({
+      projectId: repo.repoId,
+      owner: 'owner-alice',
+      now: new Date().toISOString(),
+      maxCostUsd: 50,
+    })
+    expect(cappedPolicy.ok).toBe(true)
     const { taskIds: costIds } = await createWorkflowWithTasks(repo, { title: '成本上限退出' })
     const costTaskId = mustAt(costIds, 0, 'costIds')
     const expensiveWorker = createScriptedWorker({
@@ -788,26 +796,52 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     )
     const costExit = await tickTianwenSupervisor(
       {
-        decide: makeDecisionRunner(repo.policyId, repo.policyVersion, () => ({
-          fault_class: 'stalled_execution',
-          root_cause_code: 'stall.cost',
-          diagnosis: '不应被调用',
-          recommended_action: 'rework',
-          expected_effect: 'none',
-          rescue_budget: { max_rescue_attempts: 1 },
-          rollback_method: 'none',
-        })),
+        decide: makeDecisionRunner(
+          cappedPolicy.ok ? cappedPolicy.value.id : repo.policyId,
+          cappedPolicy.ok ? cappedPolicy.value.version : repo.policyVersion,
+          () => ({
+            fault_class: 'stalled_execution',
+            root_cause_code: 'stall.cost',
+            diagnosis: '不应被调用',
+            recommended_action: 'rework',
+            expected_effect: 'none',
+            rescue_budget: { max_rescue_attempts: 1 },
+            rollback_method: 'none',
+          }),
+        ),
       },
       { taskId: costTaskId },
     )
     expect(costExit.ok && costExit.value?.kind).toBe('budget_exhausted')
-    expect(costExit.ok && costExit.value?.status).toBe('FAILED')
+    expect(costExit.ok && costExit.value?.status).toBe('PAUSED')
+
+    // 所有者放宽上限后，任务自动恢复 READY 继续推进
+    const raisedPolicy = await publishHighAutonomyPolicy({
+      projectId: repo.repoId,
+      owner: 'owner-alice',
+      now: new Date().toISOString(),
+      maxCostUsd: 100,
+    })
+    expect(raisedPolicy.ok).toBe(true)
+    const resumedCost = await tickTianwenSupervisor({}, { taskId: costTaskId })
+    expect(resumedCost.ok && resumedCost.value?.action).toBe('owner_budget_resumed')
+    expect(resumedCost.ok && resumedCost.value?.status).toBe('READY')
 
     // 策略撤销后必须进入 WAITING_HUMAN，不可静默 FAILED 或越权续跑
     const { taskIds: revIds } = await createWorkflowWithTasks(repo, { title: '策略撤销退出' })
     const revTaskId = mustAt(revIds, 0, 'revIds')
+    const latestPolicyId = raisedPolicy.ok
+      ? raisedPolicy.value.id
+      : cappedPolicy.ok
+        ? cappedPolicy.value.id
+        : repo.policyId
+    const latestPolicyVersion = raisedPolicy.ok
+      ? raisedPolicy.value.version
+      : cappedPolicy.ok
+        ? cappedPolicy.value.version
+        : repo.policyVersion
     await revokeDelegationPolicy(
-      repo.policyId,
+      latestPolicyId,
       'owner-alice',
       'audit freeze',
       new Date().toISOString(),
@@ -820,7 +854,7 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     )
     const revRes = await tickTianwenSupervisor(
       {
-        decide: makeDecisionRunner(repo.policyId, repo.policyVersion, () => ({
+        decide: makeDecisionRunner(latestPolicyId, latestPolicyVersion, () => ({
           fault_class: 'stalled_execution',
           root_cause_code: 'stall.revoked',
           diagnosis: '策略已撤销',

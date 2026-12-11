@@ -34,8 +34,11 @@ import {
   type AdaptiveRescuePolicyConfig,
   DEPENDENCY_WAIT_ERROR_PREFIX,
   deriveOwnerHardBudgetCaps,
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
   type IndependentBudgetLedger,
   normalizeErrorSignature,
+  OWNER_BUDGET_EXHAUSTED_PREFIX,
   type OwnerHardBudgetCaps,
   type ProgressEvidenceSnapshot,
   REPLAN_CHILD_ERROR_PREFIX,
@@ -47,7 +50,11 @@ import {
   type VerifiedRecoveryExperienceStat,
   validateControlledReplanSpec,
 } from './adaptive-rescue-policy.js'
-import { readTaskBudgetUsage } from './budget-evidence.js'
+import {
+  readRepoDelegationPoliciesInTx,
+  readRootWorkflowBudgetUsageInTx,
+  readTaskBudgetUsage,
+} from './budget-evidence.js'
 import { filterActiveDelegationPolicies, scopePathsOverlap } from './escalation-policy.js'
 import { normalizedErrorCode } from './liveness-policy.js'
 import { buildTicketPackageForNode, routePlanDigest, validateRoutePlan } from './route-protocol.js'
@@ -247,6 +254,7 @@ export async function readIndependentBudgetLedgerInTx(
   readonly ownerHardCaps: OwnerHardBudgetCaps
 }> {
   const usage = await readTaskBudgetUsage(c, task.id)
+  const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: task.id })
   const countsRow = (
     await c.query<{
       ci_reobserve_count: number
@@ -336,11 +344,18 @@ export async function readIndependentBudgetLedgerInTx(
   )
   const externalWaitMs = Math.max(0, elapsedMs - activeExecutionMs - humanWaitMs)
 
+  const useRootUsage = rootUsage.rootWorkflowId !== null
+  const rootExtraCost = useRootUsage
+    ? Number(Math.max(0, rootUsage.knownCostUsd - (usage.cost_usd ?? 0)).toFixed(6))
+    : 0
+  const rootExtraTokens = useRootUsage
+    ? Math.max(0, rootUsage.knownTokens - (usage.tokens ?? 0))
+    : 0
   const ledger: IndependentBudgetLedger = {
     attempts: usage.attempts,
     max_attempts: Number(task.max_attempts),
-    tokens: usage.tokens,
-    cost_usd: usage.cost_usd,
+    tokens: useRootUsage && rootUsage.tokens === null ? null : usage.tokens,
+    cost_usd: useRootUsage && rootUsage.costUsd === null ? null : usage.cost_usd,
     elapsed_ms: elapsedMs,
     active_execution_ms: activeExecutionMs,
     external_wait_ms: externalWaitMs,
@@ -356,8 +371,10 @@ export async function readIndependentBudgetLedgerInTx(
       rescueHistoryCount,
       Number(countsRow?.supervisor_action_count ?? 0),
     ),
-    inherited_cost_usd: inheritance?.inherited_cost_usd ?? 0,
-    inherited_tokens: inheritance?.inherited_tokens ?? 0,
+    inherited_cost_usd: Number(
+      Math.max(inheritance?.inherited_cost_usd ?? 0, rootExtraCost).toFixed(6),
+    ),
+    inherited_tokens: Math.max(inheritance?.inherited_tokens ?? 0, rootExtraTokens),
     inherited_rescues: inheritance?.inherited_rescues ?? 0,
     repo_concurrent_rescues: Number(countsRow?.repo_concurrent_rescues ?? 0),
   }
@@ -1007,6 +1024,7 @@ export async function reconcileReplanAndAdaptiveWaits(
            OR last_error LIKE $4
            OR last_error LIKE $5
            OR last_error LIKE $6
+           OR last_error LIKE $7
          )
        ORDER BY updated_at ASC
        LIMIT 32`,
@@ -1017,6 +1035,7 @@ export async function reconcileReplanAndAdaptiveWaits(
         `${DEPENDENCY_WAIT_ERROR_PREFIX}%`,
         `${REPLAN_CHILD_ERROR_PREFIX}%`,
         `${SCOPE_FOLLOWUP_ERROR_PREFIX}%`,
+        `${OWNER_BUDGET_EXHAUSTED_PREFIX}%`,
       ],
     )
     return res.rows
@@ -1024,6 +1043,63 @@ export async function reconcileReplanAndAdaptiveWaits(
 
   for (const cand of candidates) {
     const errText = cand.last_error ?? ''
+
+    // 0. 所有者调高或移除总预算上限后，自动恢复 OWNER_BUDGET_EXHAUSTED 任务
+    if (errText.startsWith(OWNER_BUDGET_EXHAUSTED_PREFIX)) {
+      const wokeBudget = await asRole('keel_control', async (c) => {
+        const policies = await readRepoDelegationPoliciesInTx(c, cand.repo_id)
+        const caps = deriveRepoOwnerBudgetCaps(policies, now)
+        if (caps.maxCostUsd !== null || caps.maxTokens !== null) {
+          const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: cand.id })
+          if (evaluateOwnerBudgetGate(caps, usage).exhausted) return false
+        }
+        const wfLock = await lockWorkflowForTaskResumeInTx(c, cand.id)
+        if (!wfLock.ok) return false
+        const locked = (
+          await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+            [cand.id],
+          )
+        ).rows[0]
+        if (
+          locked === undefined ||
+          locked.status !== 'PAUSED' ||
+          !(locked.last_error ?? '').startsWith(OWNER_BUDGET_EXHAUSTED_PREFIX)
+        ) {
+          return false
+        }
+        assertManagedTicketStatusTransition('PAUSED', 'READY', 'ResumeTicket')
+        const nextGen = Number(locked.control_generation) + 1
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=NULL, updated_at=$3
+           WHERE id=$1`,
+          [locked.id, nextGen, now],
+        )
+        await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+        await ticketEvent(c, locked.id, 'ManagedTicketResumed', {
+          reason: 'owner_budget_available',
+          controlGeneration: nextGen,
+        })
+        await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+          anomaly: 'owner_budget_restored',
+          action: 'owner_budget_resumed',
+          controlGeneration: nextGen,
+        })
+        return true
+      })
+      if (wokeBudget) {
+        return {
+          kind: 'deterministic_recovery',
+          taskId: cand.id,
+          action: 'owner_budget_resumed',
+          status: 'READY',
+          detail: '所有者总预算已放宽或足够继续，任务自动恢复 READY 续跑',
+        }
+      }
+      continue
+    }
 
     // 1. 冷却调度到期自动唤醒
     if (errText.startsWith(ADAPTIVE_COOLDOWN_ERROR_PREFIX)) {
@@ -1386,6 +1462,77 @@ export async function reconcileReplanAndAdaptiveWaits(
           taskId: cand.id,
           ...replanSettled,
         }
+      }
+    }
+  }
+
+  // 4. 所有者放宽或移除总预算上限后，自动恢复在 ROUTING / 聚合阶段因 OWNER_BUDGET_EXHAUSTED 暂停的工作流
+  const pausedWfs = await asRole('keel_control', async (c) =>
+    c.query<{ id: string; repo_id: string; current_graph_version: number }>(
+      `SELECT id, repo_id, current_graph_version
+       FROM managed_workflow
+       WHERE status='PAUSED'
+         AND last_error LIKE $1
+         AND ($2::uuid IS NULL OR repo_id=$2)
+       ORDER BY updated_at ASC
+       LIMIT 16`,
+      [`${OWNER_BUDGET_EXHAUSTED_PREFIX}%`, options.repoId ?? null],
+    ),
+  )
+  for (const wf of pausedWfs.rows) {
+    const wokeWf = await asRole('keel_control', async (c) => {
+      const policies = await readRepoDelegationPoliciesInTx(c, wf.repo_id)
+      const caps = deriveRepoOwnerBudgetCaps(policies, now)
+      if (caps.maxCostUsd !== null || caps.maxTokens !== null) {
+        const usage = await readRootWorkflowBudgetUsageInTx(c, { workflowId: wf.id })
+        if (evaluateOwnerBudgetGate(caps, usage).exhausted) return null
+      }
+      const lockedWf = (
+        await c.query<{
+          id: string
+          status: string
+          current_graph_version: number
+          last_error: string | null
+          lease_token: string | null
+        }>(
+          'SELECT id, status, current_graph_version, last_error, lease_token FROM managed_workflow WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [wf.id],
+        )
+      ).rows[0]
+      if (
+        lockedWf === undefined ||
+        lockedWf.status !== 'PAUSED' ||
+        lockedWf.lease_token !== null ||
+        !(lockedWf.last_error ?? '').startsWith(OWNER_BUDGET_EXHAUSTED_PREFIX)
+      ) {
+        return null
+      }
+      const targetStatus = Number(lockedWf.current_graph_version) === 0 ? 'ROUTING' : 'READY'
+      const trigger = targetStatus === 'ROUTING' ? 'WorkflowReplan' : 'WorkflowRetry'
+      const { assertManagedWorkflowStatusTransition, workflowEvent } = await import(
+        './workflow-store.js'
+      )
+      assertManagedWorkflowStatusTransition('PAUSED', targetStatus, trigger)
+      await c.query(
+        `UPDATE managed_workflow SET status=$2, last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$3 WHERE id=$1`,
+        [lockedWf.id, targetStatus, now],
+      )
+      await workflowEvent(c, lockedWf.id, 'ManagedWorkflowStatusChanged', {
+        from: 'PAUSED',
+        to: targetStatus,
+        action: 'owner_budget_resumed',
+        error: null,
+      })
+      return targetStatus
+    })
+    if (wokeWf !== null) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: wf.id,
+        workflowId: wf.id,
+        action: 'owner_budget_resumed',
+        status: wokeWf,
+        detail: `所有者总预算已放宽或足够继续，工作流自动恢复 ${wokeWf}`,
       }
     }
   }

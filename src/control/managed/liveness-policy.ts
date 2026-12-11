@@ -1051,6 +1051,23 @@ export function evaluateTicketLiveness(
       const supObj = asObject(asObject(facts.handoff)?.supervision)
       if (
         typeof facts.lastError === 'string' &&
+        facts.lastError.startsWith('OWNER_BUDGET_EXHAUSTED:')
+      ) {
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'human_operator',
+          waiting_reason: '所有者总预算已耗尽并安全暂停，调高或移除预算上限后自动恢复',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: null,
+          next_eligible_action: 'wait_for_owner_budget',
+          next_eligible_at: null,
+          anomaly: null,
+        }
+      }
+      if (
+        typeof facts.lastError === 'string' &&
         facts.lastError.startsWith('SCOPE_FOLLOWUP_WORKFLOW:')
       ) {
         return {

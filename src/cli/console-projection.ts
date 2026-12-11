@@ -377,15 +377,26 @@ function summarizeStageResult(result: Record<string, unknown> | null): string | 
 function summarizeStagesCost(stages: readonly TicketStageRecord[]): string | null {
   let totalCost = 0
   let hasCost = false
+  let hasUnobservableCost = false
   let totalTokens = 0
   let hasTokens = false
   for (const st of stages) {
     const usage = st.usage
     if (!usage) continue
-    const rawCost = Number(usage.cost_usd)
-    if (Number.isFinite(rawCost) && rawCost > 0) {
+    const rawCostValue = usage.cost_usd
+    const rawCost =
+      rawCostValue === null || rawCostValue === undefined || rawCostValue === ''
+        ? Number.NaN
+        : Number(rawCostValue)
+    if (Number.isFinite(rawCost) && rawCost >= 0 && usage.cost_basis !== 'unavailable') {
       totalCost += rawCost
-      hasCost = true
+      if (rawCost > 0) hasCost = true
+    } else if (
+      usage.cost_basis === 'unavailable' ||
+      rawCostValue === null ||
+      st.status === 'SUCCEEDED'
+    ) {
+      hasUnobservableCost = true
     }
     const tokensIn = Number(usage.tokens_in)
     const tokensOut = Number(usage.tokens_out)
@@ -398,7 +409,11 @@ function summarizeStagesCost(stages: readonly TicketStageRecord[]): string | nul
     }
   }
   const parts: string[] = []
-  if (hasCost) parts.push(fmtCost(totalCost))
+  if (hasCost) {
+    parts.push(fmtCost(totalCost))
+  } else if (hasUnobservableCost) {
+    parts.push('成本未知')
+  }
   if (hasTokens) {
     parts.push(
       totalTokens >= 10000
