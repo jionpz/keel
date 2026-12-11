@@ -65,17 +65,20 @@ async function seedWorkflow(): Promise<string> {
 afterAll(closePool)
 
 it('从命令帮助发现唯一 inspect 入口，缺参或多余参数返回结构化错误', async () => {
-  const [root, help, missing, unknownFlag, extra] = await Promise.all([
+  const [root, help, topHelp, missing, unknownFlag, extra] = await Promise.all([
     runCli('--help'),
     runCli('work', 'inspect', '--help'),
+    runCli('inspect', '--help'),
     runCli('work', 'inspect', '--json'),
     runCli('work', 'inspect', 'workflow:bad', '--extra'),
     runCli('work', 'inspect', 'workflow:bad', 'ticket:bad', '--json'),
   ])
   expect(root.code).toBe(0)
   expect(root.stdout).toContain('work inspect <ref> [--json]')
+  expect(root.stdout).toContain('inspect <ref> [-v|--view state|checks] [--json]')
   expect(root.stdout).toContain(tool)
   expect(help.code).toBe(0)
+  expect(topHelp).toEqual(help)
   expect(help.stdout).toContain('ticket:<UUID>')
   expect(help.stdout).toContain('workflow:<UUID>')
   for (const rejected of [missing, unknownFlag, extra]) {
@@ -149,12 +152,17 @@ it('STDIO 保持 CLI 成功和缺失结果一致并在 EOF 后正常退出', asy
   const protocolVersion = '2025-11-25'
   const ref = await seedWorkflow()
   const missingRef = `ticket:${randomUUID()}`
-  const [found, explicit, missing] = await Promise.all([
+  const [found, explicit, topInspect, shortView, longView, missing] = await Promise.all([
     runCli('work', 'inspect', ref),
     runCli('work', 'inspect', ref, '--json'),
+    runCli('inspect', ref, '--json'),
+    runCli('inspect', ref, '-v', 'state', '--json'),
+    runCli('work', 'inspect', ref, '--view', 'state', '--json'),
     runCli('work', 'inspect', missingRef, '--json'),
   ])
   expect(found).toEqual({ code: 0, stdout: explicit.stdout, stderr: '' })
+  expect(topInspect).toEqual(found)
+  expect(shortView).toEqual(longView)
   const expected: unknown = JSON.parse(found.stdout)
   expect(found.stdout).toBe(`${JSON.stringify(expected)}\n`)
   expect(expected).toMatchObject({

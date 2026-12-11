@@ -27,7 +27,7 @@ LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 GITHUB_TOOL = "pull_request_read"
 KEEL_TOOL = "keel_inspect_work"
 GH_HELP_COMMANDS = {(), ("pr",), ("pr", "view"), ("pr", "checks"), ("pr", "diff"), ("api",)}
-KEEL_HELP_COMMANDS = {(), ("work",), ("work", "inspect")}
+KEEL_HELP_COMMANDS = {(), ("work",), ("work", "inspect"), ("inspect",)}
 
 
 class SurfaceStartupError(RuntimeError):
@@ -215,15 +215,29 @@ def gh_argv(args, pr):
 def keel_argv(args, pr):
     if args and args[-1] in {"--help", "-h"} and tuple(args[:-1]) in KEEL_HELP_COMMANDS:
         return args
-    if args[:2] != ["work", "inspect"]:
-        raise Denied("Use keel work inspect or --help")
-    if pr.url not in args[2:]:
+    if args[:2] == ["work", "inspect"]:
+        rest = args[2:]
+    elif args[:1] == ["inspect"]:
+        rest = args[1:]
+    else:
+        raise Denied("Use keel inspect, keel work inspect, or --help")
+    if pr.url not in rest:
         raise Denied("Use the assigned PR URL")
-    options = args[2:].copy()
+    options = rest.copy()
     options.remove(pr.url)
     if "--json" in options:
         options.remove("--json")
-    if options not in ([], ["--view", "checks"], ["--view", "state"], ["--view=checks"], ["--view=state"]):
+    if options not in (
+        [],
+        ["--view", "checks"],
+        ["--view", "state"],
+        ["--view=checks"],
+        ["--view=state"],
+        ["-v", "checks"],
+        ["-v", "state"],
+        ["-v=checks"],
+        ["-v=state"],
+    ):
         raise ValueError("Expected --view state|checks or --json")
     return args
 
@@ -353,7 +367,26 @@ class Surface:
         self.last_status = None
         self.server_info = None
         self.protocol_version = None
+        self.cli_usage = ""
         self.mcp = None
+
+    def start_cli(self):
+        commands = [["pr", "--help"], ["pr", "view", "--help"]] if self.name == "gh" else [["inspect", "--help"]]
+        sections = []
+        for help_args in commands:
+            result = subprocess.run(
+                [*self.prefix, *help_args], cwd=self.cwd, env=self.env, stdin=subprocess.DEVNULL,
+                capture_output=True, timeout=self.timeout,
+            )
+            if result.returncode != 0:
+                raise SurfaceStartupError(
+                    f"CLI --help exited with {result.returncode}: {result.stderr.decode(errors='replace').strip()}"
+                )
+            usage = result.stdout.decode("utf-8").strip()
+            if not usage:
+                raise SurfaceStartupError("CLI --help produced empty stdout")
+            sections.append(usage)
+        self.cli_usage = "\n\n".join(sections)
 
     def start_mcp(self, expected_name):
         self.mcp = StdioMcp(self.prefix, self.env, self.cwd, self.timeout)
@@ -494,6 +527,8 @@ def open_surface(
             surface = Surface(name, pr, prefix, env, cwd, timeout)
             if expected_tool:
                 surface.start_mcp(expected_tool)
+            else:
+                surface.start_cli()
             if name == "github-mcp" and (
                 surface.server_info["name"] != "github-mcp-server"
                 or surface.server_info["version"].removeprefix("v") != "2.3.0"
