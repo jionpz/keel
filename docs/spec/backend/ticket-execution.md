@@ -75,11 +75,9 @@ baseline、输入 commit、输入摘要、输出摘要、证据摘要、结构�
 已结束的阶段行不可改写。
 
 managed 阶段、天问与路线规划的墙钟上限缺省为 15 分钟。`plan` / `execute` / `verify` /
-`review` / `land` 的上限可以由部署方在模型 profile 的阶段条目里用 `timeout_s` 调整
-（60 到 14400 秒，见 [model-routing.md](./model-routing.md)）；天问固定用缺省值，
-只读调查走自己的 90 秒路径，两者不可配。交给 Harness 的 `limits.wall_clock_s` 与
-本进程强制中断的计时器是同一个数。超时会调用 Harness 的
-`interrupt(..., 'timeout')`，最多等待 5 秒收敛并保留已上报 usage，然后才清理执行环境。
+`review` / `land` / `tianwen` 的上限均可在模型 profile 的阶段条目里用 `timeout_s` 调整
+（60 到 14400 秒，见 [model-routing.md](./model-routing.md)）；只读调查走自己的 90 秒路径。
+所有阶段（含天问）不再强加固定回合数上限（仅以墙钟作单次运行切片边界）；超时后将工作轮次状态写入 `work_turn_handoff`，同控制代次下同错误连续 2 次无新提交时标记 `repeated_failure` 优先交天问换策略，并在 `CAP-RESUME` 且工作区/指令版本未漂移时安全复用原生会话（单次平滑回退重建）。交给 Harness 的 `limits.wall_clock_s` 与本进程强制中断的计时器是同一个数。超时会调用 Harness 的 `interrupt(..., 'timeout')`，最多等待 5 秒收敛并保留已上报 usage，然后才清理执行环境。
 
 ticket 与 workflow 的租约由 worker 的最长单次运行派生：
 `max(各阶段上限, 天问的缺省上限) + 5 秒清理等待 + 60 秒余量`，缺省即 965 秒。租约必须

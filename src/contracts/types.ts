@@ -156,7 +156,7 @@ export interface RunRef {
 export interface Limits {
   readonly wall_clock_s: number
   readonly budget_usd: number | null
-  readonly max_turns: number
+  readonly max_turns?: number | undefined
 }
 
 export type { CapabilityId, RoleId, Stage }

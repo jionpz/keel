@@ -72,14 +72,14 @@ export const MODEL_ROLES = [...ROLES, 'Investigator', 'Tianwen'] as const
 export type ModelRole = (typeof MODEL_ROLES)[number]
 
 /**
- * 墙钟上限可配的 managed 工作流阶段。
+ * 墙钟上限可配的 managed 工作流与天问阶段。
  *
- * 只读调查与天问的上限是固定值，不在这里；`timeout_s` 写在这五个阶段之外的
+ * 只读调查的上限是固定值，不在这里；`timeout_s` 写在这六个阶段之外的
  * 条目上会在解析期拒绝，不让配置看起来生效而实际被忽略。`review` 与 legacy
  * 共用阶段键，但 `timeout_s` 只作用于 managed review：legacy 的墙钟由
  * ADR-0009 的策略表与 `--wall-clock` 决定。
  */
-export const TIMEOUT_STAGES = ['plan', 'execute', 'verify', 'review', 'land'] as const
+export const TIMEOUT_STAGES = ['plan', 'execute', 'verify', 'review', 'land', 'tianwen'] as const
 export type TimeoutStage = (typeof TIMEOUT_STAGES)[number]
 
 /** `timeout_s` 的取值范围（秒）：下限挡住误写的分钟数，上限挡住误写的毫秒数。 */

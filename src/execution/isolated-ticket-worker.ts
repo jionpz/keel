@@ -180,7 +180,7 @@ export function createIsolatedTicketWorker(
     harness,
     toolInventory: options.descriptor.tool_inventory ?? [],
     verifyTimeoutMs: stageTimeoutMs('verify'),
-    // 天问固定用缺省上限，所以最长的一次运行不会短于它。
+    // 取所有可配阶段（含 plan / execute / verify / review / land / tianwen）墙钟上限的最大值，保证租约完整覆盖。
     maxRunMs: Math.max(MANAGED_STAGE_TIMEOUT_MS, ...TIMEOUT_STAGES.map(stageTimeoutMs)),
     run,
     decide,

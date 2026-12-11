@@ -64,7 +64,7 @@ export interface ManagedTicketWorkerAdapter {
   readonly plan: ManagedWorkflowPlanRunner
 }
 
-/** 各 managed 工作流阶段的墙钟上限（毫秒）。天问不在其中，固定用缺省上限。 */
+/** 各 managed 工作流与天问阶段的墙钟上限（毫秒），默认取 MANAGED_STAGE_TIMEOUT_MS。 */
 export type StageTimeoutMs = (stage: TimeoutStage) => number
 
 const defaultStageTimeoutMs: StageTimeoutMs = () => MANAGED_STAGE_TIMEOUT_MS
@@ -184,7 +184,9 @@ async function runStructured<T>(
       if (limit === 'max_turns')
         error = makeError(
           'RUN_TURN_LIMIT',
-          `${label} 达到单次执行的 max_turns=${spec.limits.max_turns}`,
+          spec.limits.max_turns !== undefined
+            ? `${label} 达到单次执行的 max_turns=${spec.limits.max_turns}`
+            : `${label} 达到底层 harness 轮数限制`,
         )
       if (limit === 'budget_usd')
         error = makeError('BUDGET_EXCEEDED', `${label} 达到原生执行费用上限`)
@@ -272,7 +274,6 @@ export function ticketWorkerFromAdapter(
       limits: {
         wall_clock_s: stageTimeoutMs(input.stage) / 1000,
         budget_usd: null,
-        max_turns: 40,
       },
       ...(resumeSessionRef === undefined ? {} : { resume_session_ref: resumeSessionRef }),
     })
@@ -354,7 +355,7 @@ export function ticketWorkerFromAdapter(
           allowed_tools: tianwenReadOnlyTools,
           mode: 'deny_unlisted',
         },
-        limits: { wall_clock_s: MANAGED_STAGE_TIMEOUT_MS / 1000, budget_usd: null, max_turns: 20 },
+        limits: { wall_clock_s: stageTimeoutMs('tianwen') / 1000, budget_usd: null },
       },
       'managed ticket tianwen',
     )
@@ -401,7 +402,7 @@ export function ticketWorkerFromAdapter(
           allowed_tools: resolved.value.native_tools,
           mode: 'deny_unlisted',
         },
-        limits: { wall_clock_s: stageTimeoutMs('plan') / 1000, budget_usd: null, max_turns: 40 },
+        limits: { wall_clock_s: stageTimeoutMs('plan') / 1000, budget_usd: null },
       },
       'managed route plan',
     )

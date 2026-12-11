@@ -53,7 +53,7 @@ describe('managed ticket Harness 生命周期', () => {
       error: {
         kind: 'RUN_TURN_LIMIT',
         retryable: true,
-        detail: expect.stringContaining('max_turns=40'),
+        detail: expect.stringContaining('harness 轮数限制'),
       },
       usage: timedOut.usage,
       provenance: { native_session_ref: 'limited-run' },
@@ -235,16 +235,23 @@ describe('managed 阶段墙钟上限', () => {
     expect(wallClocks(adapter)).toEqual([60])
   })
 
-  it('每个阶段按自己的键取上限；天问不受阶段上限影响', async () => {
+  it('每个阶段与天问均按自己的键取墙钟上限 (#483)', async () => {
     const adapter = recordingAdapter({ ...timedOut, status: 'SUCCEEDED', text: '{}' }, PLAN_TOOLS)
-    const seconds = { plan: 1200, execute: 1800, verify: 2400, review: 600, land: 300 }
+    const seconds = {
+      plan: 1200,
+      execute: 1800,
+      verify: 2400,
+      review: 600,
+      land: 300,
+      tianwen: 1500,
+    }
     const worker = ticketWorkerFromAdapter(adapter, (stage) => seconds[stage] * 1000)
     for (const stage of ['execute', 'verify', 'review', 'land'] as const) {
       await worker.run(stageInput(stage))
     }
     await worker.plan(planInput())
     await worker.decide(decisionInput)
-    expect(wallClocks(adapter)).toEqual([1800, 2400, 600, 300, 1200, 900])
+    expect(wallClocks(adapter)).toEqual([1800, 2400, 600, 300, 1200, 1500])
   })
 
   it('resume_session_ref 在 CAP-RESUME 支持时传入 RunSpec，会话恢复 0 工具失败时降级重开全新会话 (#484)', async () => {
@@ -306,6 +313,34 @@ describe('managed 阶段墙钟上限', () => {
       expect(outcome.value.provenance?.session_resume_degraded).toBe(true)
       expect(outcome.value.provenance?.native_session_ref).toBe('fresh-sess-2')
     }
+  })
+
+  it('#483 托管阶段（execute / verify / review / plan / tianwen）默认不设 max_turns 且天问使用可配置墙钟', async () => {
+    const adapter = recordingAdapter(
+      {
+        ...timedOut,
+        status: 'SUCCEEDED',
+        text: JSON.stringify({ ok: true }),
+      },
+      PLAN_TOOLS,
+    )
+    const worker = ticketWorkerFromAdapter(adapter, (stage) =>
+      stage === 'tianwen' ? 1_800_000 : stage === 'execute' ? 2_400_000 : 900_000,
+    )
+    await worker.run(stageInput('execute'))
+    await worker.decide(decisionInput)
+    await worker.plan(planInput())
+
+    const specs = adapter.startRun.mock.calls.map(
+      (call) => call[0] as { limits: { wall_clock_s: number; max_turns?: number } },
+    )
+    expect(specs).toHaveLength(3)
+    for (const s of specs) {
+      expect(s.limits.max_turns).toBeUndefined()
+    }
+    expect(specs[0]?.limits.wall_clock_s).toBe(2400)
+    expect(specs[1]?.limits.wall_clock_s).toBe(1800)
+    expect(specs[2]?.limits.wall_clock_s).toBe(900)
   })
 })
 

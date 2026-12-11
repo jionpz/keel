@@ -1,6 +1,6 @@
 # 后端规范 · 天问主动自治监督者（`#362` / `#364`）
 
-> 本文描述 `src/control/managed/tianwen-supervisor.ts` 的主动异常识别、确定性优先恢复、受控天问监督闭环、跨任务热点错峰协调、跨任务系统根因去重建单与对账恢复边界。架构决策依据见 [ADR-0023](../../adr/0023-autonomy-first-runtime.md) 与 [ADR-0024](../../adr/0024-ai-native-autonomous-cycle.md)。
+> 本文描述 `src/control/managed/tianwen-supervisor.ts` 的主动异常识别、确定性优先恢复、受控天问监督闭环、跨任务热点错峰协调、跨任务系统根因去重建单与对账恢复边界。架构决策依据见 [ADR-0023](../../adr/0023-autonomy-first-runtime.md)、[ADR-0024](../../adr/0024-ai-native-autonomous-cycle.md) 与 [ADR-0026](../../adr/0026-unattended-three-hard-lines.md)。
 
 ---
 
@@ -76,7 +76,8 @@
 
 ## 4. 防死循环与跨任务系统根因去重
 
-- **防死循环与有界预算**：记录救援前后的 `progress_fingerprint`（阶段、最新 `output_commit`、stage 次数、check 次数），下次进入监督时核验是否产生实际推进并写入 `ManagedSupervisorOutcomeTracked`；单故障指纹最多 **2 次**、单任务累计最多 **3 次**监督救援，超限后强制升级 `WAITING_HUMAN`（`ManagedSupervisorBudgetExhausted`）。
+- **防死循环与三条硬底线**：记录救援前后的 `progress_fingerprint`（阶段、最新 `output_commit`、stage 次数、check 次数），下次进入监督时核验是否产生实际推进并写入 `ManagedSupervisorOutcomeTracked`；`high_autonomy` 下高自治仅以「所有者显式总预算/截止期、策略撤销或 `must_stop` 越权红线、所有者取消」三条底线为硬停机，原故障类别次数、救援总次数（6）、同策略连续无进展次数（2）与默认 4 小时窗口均降为 `soft_signals`（仅禁止重复执行已证明无效的同一策略，全部分支耗尽后由天问提议 `terminate_failed` 经 `terminateTaskNonBusinessInTx` 诚实终结为 `FAILED` 而不阻塞兄弟票）；`conservative` 与显式所有者配置维持原有硬上限。
+- **重复失败先换策后继续**：`selectAnomalyCandidates` 新增 `ready_repeated_failure`（`READY` 且当前 `control_generation` 下同指纹连续失败已写入 `handoff.repeated_failure`），优先于 worker 再次认领交天问切换策略；`high_autonomy` 未配置显式 `max_attempts` 时，`claimManagedTicketTask` 在切片次数耗尽后暂停为 `PAUSED (ATTEMPT_LIMIT_REACHED)` 交天问决策与自动扩充切片额度。
 - **跨任务系统根因聚合**：同一仓库内有 `>= 2` 个非终态任务诊断为同一 `systemic: true` 且相同 `root_cause_code` 时，以 `<!-- keel:systemic-root-cause:v1 fingerprint=<sha256> -->` 先查本地再查远端 open issue（每仓库同时挂起的系统修复单上限为 **3** 张），经 `IssueGateway.createIssue` 创建唯一修复单并将受影响任务置为 `PAUSED`（`SYSTEMIC_ISSUE_WAIT:#<N>`）；当修复单关闭且兼容条件满足时，对账自动恢复 `READY`。
 
 ---
@@ -143,9 +144,9 @@
 1. **真实有效进展判定与防假进展（`evaluateEffectiveProgress`）**：
    - `normalizeErrorSignature` 剥离随提交/worktree/轮询漂移的 SHA、UUID、时间戳与本地路径行号；仅 `output_commit` 变化但错误签名相同且无门禁/验收改善，或仅 `check_attempts` 轮询增加但 checks 无改善，以及在历史错误间震荡一律判定为 `effective = false`（绝不延长预算）。
    - 仅已验证阶段前进、verify 命令通过集合改善、required checks 净改善、review open findings 减少、验收进展增加、根因彻底消除或任务最终交付才计为 `effective = true`。
-2. **独立计数与所有者硬预算守卫**：
+2. **独立计数与所有者显式预算守卫**：
    - 主动执行时长按同一任务所有阶段的执行区间并集计算，范围从接单到本次读取账本的时刻。并行的 verify 与 review 只占用一份墙钟时间。成本与 token 仍逐次累加，所有者设定的绝对截止时间继续独立生效。
-   - `readIndependentBudgetLedgerInTx` 严格区分 `ci_reobserve_count`、`head_drift_count`、`code_rework_count` 与 `supervisory_rescue_count` 语义，互不混扣；同时受所有者 `DelegationPolicyVersion`（`max_cost_usd`、`max_tokens`、`max_attempts`）、运行时长 `maxDurationMs`、每仓库并发上限与独立动作总和上限 `maxTotalRecoveryActions` 约束；模型提案只能收敛预算，绝不可抬高硬上限或绕过计数。
+   - `readIndependentBudgetLedgerInTx` 严格区分 `ci_reobserve_count`、`head_drift_count`、`code_rework_count` 与 `supervisory_rescue_count` 语义，互不混扣；`buildHighAutonomyDelegationPolicy` 默认不设金额或 token 封顶，仅当所有者显式配置 `max_cost_usd` / `max_tokens` 时通过 `readRootWorkflowBudgetUsageInTx`（含根工作流家族、`ManagedWorkflowPlanned` 与天问支出，订阅席位无美元成本时按 `max_tokens` 回退）在派发前加 `pg_advisory_xact_lock` 校验；达限转可恢复 `PAUSED (OWNER_BUDGET_EXHAUSTED)`，所有者调高或取消上限后自动唤醒续跑；模型提案绝不可抬高硬上限或绕过计数。
 3. **优先不同恢复路径与已验证历史经验复用**：
    - 除常规 `reobserve_checks`/`reverify`/`rework`/`adopt_commit`/`reset_worktree`/`expand_scope`/`switch_diagnostic_profile` 外，新增 `targeted_investigate`（定向根因调查）、`cooldown_reschedule`（受控退避定时唤醒）、`coordinate_dependency`（无环跨任务依赖等待）与 `revise_plan_split`（受控拆分重规划）。
    - `loadVerifiedRecoveryExperienceInTx` 仅聚合同仓库经 Control 真实门禁验证通过/失败的 `ManagedSupervisorOutcomeTracked` 事实统计，不信任或复制模型自由文本指令，并随排序依据、已试方案、预算消耗与停机条件审计写入 `ManagedSupervisorStrategySelected`。

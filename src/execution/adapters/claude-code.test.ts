@@ -419,6 +419,47 @@ describe('buildClaudeArgv', () => {
     expect(trustedArgv).not.toContain('--bare')
   })
 
+  it('#483 limits.max_turns 未设置时不传 --max-turns，超过 40 轮输出仍在墙钟内正常完成', async () => {
+    const argv = buildClaudeArgv(spec({ limits: { wall_clock_s: 300, budget_usd: null } }))
+    expect(argv).not.toContain('--max-turns')
+
+    // 回放 45 轮（>40 轮）assistant 工具/思考事件并在墙钟内收敛到 result
+    const lines = [
+      ...Array.from({ length: 45 }, (_, i) =>
+        JSON.stringify({
+          type: 'assistant',
+          message: {
+            id: `m-${i + 1}`,
+            usage: { input_tokens: 10, output_tokens: 5 },
+          },
+        }),
+      ),
+      JSON.stringify({
+        type: 'result',
+        result: '{"ok":true}',
+        usage: { input_tokens: 450, output_tokens: 225 },
+        total_cost_usd: 0.05,
+      }),
+    ].join('\n')
+    const { spawnFn, calls } = recordingSpawn(lines)
+    const adapter = new ClaudeCodeAdapter({ spawnFn })
+    const started = await adapter.startRun(
+      spec({ limits: { wall_clock_s: 300, budget_usd: null } }),
+    )
+    expect(started.ok).toBe(true)
+    if (!started.ok) return
+    expect(calls[0]).not.toContain('--max-turns')
+    const res = await adapter.awaitResult(started.value)
+    expect(res).toMatchObject({
+      ok: true,
+      value: {
+        status: 'SUCCEEDED',
+        text: '{"ok":true}',
+        usage: { tokens_in: 450, tokens_out: 225, cost_usd: 0.05 },
+      },
+    })
+  })
+
   it('固定 -p <prompt> --output-format stream-json --verbose', () => {
     const argv = buildClaudeArgv(spec(), { prompt: '做点什么' })
     expect(argv[0]).toBe('-p')

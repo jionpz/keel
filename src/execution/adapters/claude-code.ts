@@ -123,7 +123,10 @@ export class ClaudeCodeAdapter extends BaseCliHarnessAdapter<ClaudeRunState> {
   }
 
   async startRun(spec: RunSpec, hooks?: RunHooks): Promise<Result<RunHandle>> {
-    if (!Number.isSafeInteger(spec.limits.max_turns) || spec.limits.max_turns < 1)
+    if (
+      spec.limits.max_turns !== undefined &&
+      (!Number.isSafeInteger(spec.limits.max_turns) || spec.limits.max_turns < 1)
+    )
       return err(makeError('CONFIG_INVALID', 'Claude Code max_turns 必须是正整数'))
     if (spec.model !== undefined && spec.model.trim() === '') {
       return err(makeError('CAPABILITY_UNSUPPORTED', 'RunSpec.model 不能为空白；空白不等于未指定'))
@@ -382,12 +385,10 @@ export function buildClaudeArgv(spec: RunSpec, opts: ClaudeArgvOpts = {}): strin
     '--include-partial-messages',
   ]
 
-  argv.push(
-    '--permission-mode',
-    permissionMode(spec.permissions.mode),
-    '--max-turns',
-    String(spec.limits.max_turns),
-  )
+  argv.push('--permission-mode', permissionMode(spec.permissions.mode))
+  if (spec.limits.max_turns !== undefined) {
+    argv.push('--max-turns', String(spec.limits.max_turns))
+  }
 
   const tools =
     opts.tools !== undefined

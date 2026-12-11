@@ -81,7 +81,9 @@ return latest
 
 ## 契约 3：argv 以**当前版本** `--help` / `system.init` 为准
 
-Claude Code 每次启动都将 `RunSpec.limits.max_turns` 作为正整数传给原生 `--max-turns`。CLI 返回 `result.subtype=error_max_turns` 时，适配器回执保留本次会话标识和已报告的用量，managed 阶段记为 `RUN_TURN_LIMIT`。execute 的后续尝试沿用现有重试次数和工作区恢复检查。
+`RunSpec.limits.max_turns` 为可选正整数：显式指定时传给原生 `--max-turns`（并在 `<= 0` / 非整数时返回 `CONFIG_INVALID`）；未设置（托管阶段与天问默认路径）时不传 `--max-turns`，仅以按阶段可配置的墙钟作为单次运行切片边界。当运行因外部 CLI `result.subtype=error_max_turns` 终止时，适配器回执保留本次会话标识和已报告的用量，managed 阶段记为 `RUN_TURN_LIMIT`；无论超时、回合结束还是失败，均提取 `TurnObservation` 供上层沉淀交接。
+
+> **行为变更说明**：自 `v0.11.3` 起生效的托管阶段固定 `max_turns=40` 与天问固定 `max_turns=20` 回合上限已移除（见 [ADR-0026](../../adr/0026-unattended-three-hard-lines.md)）。
 
 Claude Code 使用 `--include-partial-messages` 输出消息用量。适配器按会话和父工具调用关联 `message_start`、`message_delta` 与 `message_stop`，按原生消息 ID 汇总累计快照。阶段结算对每个维度优先使用终态聚合值，其次使用能归属到具体消息的计数。未报告的费用保持未知。原生费用限额以 `BUDGET_EXCEEDED` 入账。
 
@@ -113,10 +115,10 @@ SendMessage,Skill,TaskStop,ToolSearch,WebFetch,WebSearch,Workflow,Write
 |---|---|---|
 | `read` / `write` / `edit` / `bash` | `Read` / `Write` / `Edit` / `Bash` | Keel 内部名 |
 | `Read` / `Edit` / `Write` / `Bash` / `Task` 等原生名 | 原样 | 必须出现在清单里，否则拒绝 |
-| `grep` / `find` / `ls` | 原生 `Grep`/`Glob`/`LS`；缺省拒绝，显式 `allowShellFallback` 才是 `Bash` | 本版本没有只读检索工具；**回退会拿到 shell**，不是只读，不能静默发生 |
+| `grep` / `find` / `ls` | `2.1.337` 清单原样使用原生 `Grep` / `Glob`（`ls` 通过 `['LS', 'Glob']` 映射到 `Glob`）；若运行环境使用旧版 `2.1.314` 清单则默认拒绝或经显式 `allowShellFallback` 回退 `Bash` | 优先使用原生只读检索工具，不静默下发 shell |
 | `delegate` | `Task`；清单有 `Agent` 时 `Agent` | 两者都没有 → 拒绝 |
 
-- 清单由构造参数 `toolInventory` 给出，缺省 `CLAUDE_TOOL_INVENTORY_2_1_314`。
+- 清单由构造参数 `toolInventory` 给出，缺省为 `CLAUDE_TOOL_INVENTORY_2_1_337`（同时保留 `CLAUDE_TOOL_INVENTORY_2_1_314` 兼容旧版固定运行时）。
   未来 harness 用 `Task` 还是 `Agent` 由这个参数显式选择，不靠猜。
 - 任意未知值、或清单里不存在的原生名，在 `startRun` **之前**返回
   `CAPABILITY_UNSUPPORTED`：不 spawn、不传 CLI、不静默变空清单。
