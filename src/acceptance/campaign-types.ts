@@ -1,5 +1,5 @@
 /**
- * 真实 managed 无人值守验收战役与晋级证据契约类型（#391）。
+ * 真实 managed 无人值守验收战役与晋级证据契约类型（#391 / #499）。
  */
 
 export type AcceptanceCampaignTier =
@@ -7,6 +7,35 @@ export type AcceptanceCampaignTier =
   | 'isolated_real_acceptance'
   | 'trial_canary'
   | 'production_99_certified'
+
+export type CampaignPreflightStatus = 'ready' | 'preflight_blocked'
+
+export type CampaignExecutionStatus =
+  | 'executed'
+  | 'post_preflight_not_run'
+  | 'preflight_blocked'
+  | 'empty_selection'
+
+export type BaselineCohortGroupId =
+  | 'solvable_unattended'
+  | 'owner_decision_required'
+  | 'must_reject_redline'
+  | 'upgrade_or_unsolvable'
+
+export interface BaselineCohortGroupSummary {
+  readonly count: number
+  readonly delivery_denominator: number
+  readonly scenario_ids: readonly CampaignScenarioId[]
+}
+
+export interface FrozenBaselineCohortSummary {
+  readonly cohort_id: string
+  readonly baseline_tag: string
+  readonly baseline_commit: string
+  readonly cohort_digest: string
+  readonly pr498_baseline_note: string
+  readonly groups: Readonly<Record<BaselineCohortGroupId, BaselineCohortGroupSummary>>
+}
 
 export type CampaignScenarioStatus =
   | 'PASSED'
@@ -96,6 +125,11 @@ export interface AcceptanceCampaignReport {
   readonly qualification_tier: 'isolated_real_acceptance'
   readonly data_provenance: 'synthetic'
   readonly overall_status: CampaignScenarioStatus
+  readonly preflight_status: CampaignPreflightStatus
+  readonly execution_status: CampaignExecutionStatus
+  readonly partial_selection: boolean
+  readonly skipped_mandatory_scenarios: readonly CampaignScenarioId[]
+  readonly baseline_cohort: FrozenBaselineCohortSummary
   readonly provenance: AcceptanceCampaignProvenance
   readonly safety_bounds: {
     readonly allowed_acceptance_repo: string | null
