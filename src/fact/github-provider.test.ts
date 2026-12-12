@@ -2351,6 +2351,35 @@ describe('listOpenIssues —— poller 的扫描入口', () => {
     expect(r.value.truncated).toBe(true)
   })
 
+  it('startPage 与 Link rel=next 支持从后续窗口续扫且不漏单 (#512)', async () => {
+    const pages: number[] = []
+    routes.set(routeKey('GET', '/repos/acme/widget/issues?'), (req) => {
+      const page = Number(new URL(`http://x${req.url}`).searchParams.get('page'))
+      pages.push(page)
+      if (page === 3) {
+        return {
+          status: 200,
+          json: Array.from({ length: 50 }, (_, i) => listed(200 + i + 1)),
+          headers: { Link: '<next>; rel="next"' },
+        }
+      }
+      if (page === 4) {
+        return {
+          status: 200,
+          json: [listed(251), listed(252)],
+        }
+      }
+      return { status: 200, json: [] }
+    })
+
+    const r = await provider().listOpenIssues(REMOTE, 'keel', { startPage: 3, maxPages: 2 })
+    expect(r.ok).toBe(true)
+    if (!r.ok) return
+    expect(pages).toEqual([3, 4])
+    expect(r.value.truncated).toBe(false)
+    expect(r.value.issues.map((i) => i.number)).toContain(252)
+  })
+
   it('label 含空格 / 斜杠 / 中文时 query 正确编码', async () => {
     let requested: string | undefined
     routes.set(routeKey('GET', '/repos/acme/widget/issues?'), (req) => {

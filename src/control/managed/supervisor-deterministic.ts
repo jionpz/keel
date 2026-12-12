@@ -28,15 +28,18 @@ import {
   getDecisionRequest,
   hasHumanConfirmedResolutionInTx,
   openDecisionRequestForTicket,
+  readDecisionResolution,
 } from './decision-store.js'
 import {
   DEFAULT_NON_BUSINESS_COOLDOWN_MS,
+  filterActiveDelegationPolicies,
   MAX_NON_BUSINESS_COOLDOWN_RETRIES,
   type NonBusinessExitMetadata,
   readNonBusinessExitState,
 } from './escalation-policy.js'
 import { DEFAULT_LIVENESS_THRESHOLDS, type LivenessThresholds } from './liveness-policy.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
+import { decisionContinues } from './policy-store.js'
 import { mergeSupervisionHandoffJson, readSupervisionState } from './supervisor-handoff.js'
 import {
   escalateTaskForHumanInTx,
@@ -1022,6 +1025,159 @@ export async function tryDeterministicRecovery(
             : 'recover_expired_supervisor_decision',
         status: 'PAUSED',
         detail: `已释放过期决策等待（${released}）并转为 PAUSED 等待重排`,
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'orphaned_waiting_human') {
+    // 等待登记/决议落盘竞态恢复：若 pending_decision_id 已有持久化 DecisionResolution，
+    // 无论 deps.decide 是否存在都先按重读到的决议收口（绝不误唤醒已拒绝/撤权请求）。
+    const settledResolution = await asRole('keel_control', async (c) => {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+      if (!wfLock.ok) return null
+      const locked = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [candidate.task.id],
+        )
+      ).rows[0]
+      if (
+        locked === undefined ||
+        locked.status !== 'WAITING_HUMAN' ||
+        locked.pending_decision_id === null ||
+        locked.pending_decision_revision === null
+      ) {
+        return null
+      }
+      const req = await getDecisionRequest(
+        locked.pending_decision_id,
+        locked.pending_decision_revision,
+        c,
+      )
+      const resolution = await readDecisionResolution(
+        locked.pending_decision_id,
+        locked.pending_decision_revision,
+        c,
+      )
+      if (req === null || resolution === null) return null
+
+      const option = req.options.find((entry) => entry.id === resolution.answer_option_id)
+      const mustStop =
+        locked.last_error === 'MUST_STOP' || locked.last_error === 'UNAUTHORIZED_ACTION'
+      const shouldContinue = decisionContinues(option?.text ?? resolution.answer ?? '', mustStop)
+      const nextGen = Number(locked.control_generation) + 1
+
+      if (!shouldContinue) {
+        assertManagedTicketStatusTransition(locked.status, 'CANCELLED', 'CancelTicket')
+        const cancelReason = `CANCELLED: 决议已否决或终止（${resolution.id}）`
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='CANCELLED', pending_decision_id=NULL, pending_decision_revision=NULL,
+               control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3, updated_at=$4
+           WHERE id=$1`,
+          [locked.id, nextGen, cancelReason, now],
+        )
+        await moveWorkflowNodeAndSyncInTx(c, locked.id, 'CANCELLED', cancelReason, now)
+        await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+          anomaly: 'orphaned_waiting_human',
+          action: 'settle_answered_decision_cancelled',
+          requestId: req.id,
+          revision: req.revision,
+          resolutionId: resolution.id,
+          controlGeneration: nextGen,
+        })
+        return {
+          action: 'settle_answered_decision_cancelled',
+          status: 'CANCELLED' as const,
+          detail: 'WAITING_HUMAN 关联决策已有终止型答复，确定性收敛为 CANCELLED（不误唤醒）',
+        }
+      }
+
+      if (resolution.disposition === 'delegated') {
+        const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+        const activePolicies = filterActiveDelegationPolicies(policies, now)
+        const revokedBoundPolicy =
+          resolution.delegation_policy_id !== undefined &&
+          policies.some(
+            (p) => p.id === resolution.delegation_policy_id && p.revoked_at !== undefined,
+          )
+        if (revokedBoundPolicy || activePolicies.length === 0) {
+          assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+          const detail = 'POLICY_REVOKED: 委托授权已撤销，停止采纳并发决议并转为 PAUSED'
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+                 control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 last_error=$3, updated_at=$4
+             WHERE id=$1`,
+            [locked.id, nextGen, detail, now],
+          )
+          await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+            code: 'POLICY_REVOKED',
+            detail,
+          })
+          await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+            anomaly: 'orphaned_waiting_human',
+            action: 'pause_revoked_policy_resolution',
+            requestId: req.id,
+            revision: req.revision,
+            resolutionId: resolution.id,
+            controlGeneration: nextGen,
+          })
+          return {
+            action: 'pause_revoked_policy_resolution',
+            status: 'PAUSED' as const,
+            detail: '关联委托策略已撤销，拒绝唤醒并将任务转为 PAUSED',
+          }
+        }
+      }
+
+      assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='READY', pending_decision_id=NULL, pending_decision_revision=NULL,
+             control_generation=$2, lease_token=NULL, lease_until=NULL,
+             handoff=COALESCE(handoff,'{}'::jsonb) || $4::jsonb,
+             last_error=NULL, updated_at=$3
+         WHERE id=$1`,
+        [
+          locked.id,
+          nextGen,
+          now,
+          JSON.stringify({
+            last_decision: {
+              request_id: resolution.request_id,
+              request_revision: resolution.request_revision,
+              resolution_id: resolution.id,
+              digest: resolution.context_digest,
+              control_generation: nextGen,
+            },
+          }),
+        ],
+      )
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: 'orphaned_waiting_human',
+        action: 'settle_answered_decision_ready',
+        requestId: req.id,
+        revision: req.revision,
+        resolutionId: resolution.id,
+        controlGeneration: nextGen,
+      })
+      await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+      return {
+        action: 'settle_answered_decision_ready',
+        status: 'READY' as const,
+        detail: 'WAITING_HUMAN 关联决策已有继续型决议落盘，确定性补齐竞态并恢复为 READY',
+      }
+    })
+    if (settledResolution !== null) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: settledResolution.action,
+        status: settledResolution.status,
+        detail: settledResolution.detail,
       }
     }
   }

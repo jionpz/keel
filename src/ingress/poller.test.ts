@@ -530,4 +530,51 @@ describe('createDriveScheduler / runPollerForever / interruptibleSleep', () => {
     expect(deadRound.stats.errors).toBe(1)
     expect(deadHarness.logs.some((l) => l.event === 'issue_error')).toBe(true)
   })
+
+  it('多窗口续扫突破单窗口截断并在接单前后故障或漏 webhook 后一轮内幂等恢复 (#512)', async () => {
+    const seenStartPages: number[] = []
+    const existingRefs = new Set<string>()
+    let failFirstDrive = true
+
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async (_repo, scanOpts) => {
+        const startPage = scanOpts?.startPage ?? 1
+        seenStartPages.push(startPage)
+        if (startPage === 1) {
+          return issueList([listed(101), listed(102)], true)
+        }
+        return issueList([listed(102), listed(1001)], false)
+      },
+      managed: {
+        preflight: async () => ok({ routePackagePath: '/tmp/route.json', scopePaths: ['*'] }),
+        workflowStatus: async (_repoId, externalRef) =>
+          existingRefs.has(externalRef) ? 'READY' : undefined,
+      },
+      runIssue: async (input) => {
+        h.runCalls.push(input)
+        if (input.managed.externalRef === 'acme/alpha#1001' && failFirstDrive) {
+          failFirstDrive = false
+          return err(makeError('HARNESS_UNAVAILABLE', 'simulated intake write failure'))
+        }
+        existingRefs.add(input.managed.externalRef)
+        return ok({ created: true })
+      },
+    })
+
+    const round1 = await pollOnce(h.deps)
+    expect(seenStartPages).toEqual([1, 11])
+    expect(round1.stats.truncated).toBe(false)
+    expect(round1.stats.scanned).toBe(3)
+    expect(round1.stats.ingested).toBe(2)
+    expect(round1.stats.errors).toBe(1)
+
+    // 漏 webhook / 接单前故障恢复：下一轮 poller 仅重新驱动失败项 #1001，已接单 #101/#102 零重复创建
+    const round2 = await pollOnce(h.deps)
+    expect(round2.stats.ingested).toBe(1)
+    expect(round2.stats.skipped).toBe(2)
+    expect(round2.stats.errors).toBe(0)
+    expect(h.runCalls.filter((c) => c.managed.externalRef === 'acme/alpha#1001')).toHaveLength(2)
+    expect(h.runCalls.filter((c) => c.managed.externalRef === 'acme/alpha#101')).toHaveLength(1)
+  })
 })

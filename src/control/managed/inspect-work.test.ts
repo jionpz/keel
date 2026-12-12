@@ -549,4 +549,64 @@ describe('inspectWork PR 快照与 local binding', () => {
       },
     })
   })
+
+  it('#512 inspectWork 为非终态与暂停工作流/工单展示下一步与最后进展（过滤纯心跳）', async () => {
+    const repo = await seedRepo()
+    const workflow = await seedWorkflow(repo, 'acme/widget#512', 'READY')
+    const task = await seedTicket(repo, 'READY', 'merged')
+    await seedNode(workflow, 2, task, '#512-1', 'PR_READY')
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task SET created_at='2026-10-01T11:00:00.000Z' WHERE id=$1`,
+        [task],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_event(workflow_id,type,payload,occurred_at)
+         VALUES($1,'ManagedWorkflowGraphCommitted','{}'::jsonb,'2026-10-01T11:55:00.000Z')`,
+        [workflow],
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_event(task_id,type,payload,occurred_at)
+         VALUES($1,'ManagedTicketStageCompleted','{"stage":"land"}'::jsonb,'2026-10-01T11:58:00.000Z'),
+               ($1,'ManagedTicketProgress','{"kind":"heartbeat"}'::jsonb,'2026-10-01T11:59:30.000Z')`,
+        [task],
+      )
+    })
+
+    const wfRes = await inspectWork(`workflow:${workflow}`)
+    expect(wfRes).toMatchObject({
+      ok: true,
+      value: {
+        kind: 'workflow',
+        managed: {
+          next_step: expect.stringContaining('归档'),
+          evidence: {
+            last_progress: {
+              at: '2026-10-01T11:58:00.000Z',
+              event: 'ManagedTicketStageCompleted',
+              node_key: 'node',
+            },
+          },
+        },
+      },
+    })
+
+    const tkRes = await inspectWork(`ticket:${task}`)
+    expect(tkRes).toMatchObject({
+      ok: true,
+      value: {
+        kind: 'ticket',
+        managed: {
+          next_step: expect.any(String),
+          evidence: {
+            liveness: {
+              last_progress_at: '2026-10-01T11:58:00.000Z',
+              next_eligible_action: 'claim_stage',
+              owner: 'ticket_worker',
+            },
+          },
+        },
+      },
+    })
+  })
 })

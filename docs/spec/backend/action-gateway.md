@@ -104,8 +104,8 @@ gateway 读取项目内当前有效的 `managed_delegation_policy`，只接受�
 push 或 PR 结果不确定时：
 
 - outbox 进入 `UNCERTAIN`，task `PAUSED`；
-- `action-reconcile` 先查远端分支：不存在则确认无副作用并安全重排；同一 SHA
-  则复用/创建 PR；不同 SHA 则失败；
+- `action-reconcile` 对 `push_and_pr` 先只读调用 `findExistingPullRequest` 回查远端 PR 状态（即使 PR 合并后 `ai/*` 源分支已被删除也能直接找回并结算 `SUCCEEDED`，零重复推送或重复建 PR）；确认远端无对应 PR 后再查分支：不存在则确认无副作用并重排，同一 SHA 则幂等创建 PR，不同 SHA 则触发 head drift 对账或失败；
+- 若任务已人工暂停/取消，或关联 permit / 委托策略已撤销，回查不会把 `UNCERTAIN` 重新排入 `PENDING` 或自动唤醒任务；若远端已确认完成外部动作，仍如实写入 `external_action_completed` 并保持原控制状态；
 - 不盲目重放 push，也不把数据库提交当成 GitHub exactly-once。
 
 ### 5.1 人工暂停、取消、覆盖与权限撤销

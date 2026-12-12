@@ -14,7 +14,7 @@ import {
   readTokenFromEnv,
   redactSecrets,
 } from '../fact/github-auth.js'
-import { type IssueList, issueUrlFor } from '../fact/github-provider.js'
+import { type IssueList, issueUrlFor, type ListedIssue } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
 import { redactSecretsInText } from '../shared/redact.js'
 import {
@@ -26,6 +26,8 @@ import {
 
 export const DEFAULT_INTERVAL_MS = 60_000
 export const DEFAULT_DRIVE_CONCURRENCY = 3
+const LIST_WINDOW_MAX_PAGES = 10
+const MAX_TRUNCATION_CONTINUATION_WINDOWS = 10
 
 /** 扫描所需的仓库元数据；`issue_label`、`issue_dependency_check` 与接入引擎配置均为每仓库各自配置 */
 export interface RepoRow {
@@ -108,10 +110,15 @@ export interface PollIssueOutcome {
   readonly openBlockers?: number
 }
 
+export interface PollerListIssuesOptions {
+  readonly startPage?: number
+  readonly maxPages?: number
+}
+
 export interface PollerDeps {
   readonly maintain?: () => Promise<void>
   readonly listRepos: () => Promise<readonly RepoRow[]>
-  readonly listIssues: (repo: RepoRow) => Promise<Result<IssueList>>
+  readonly listIssues: (repo: RepoRow, opts?: PollerListIssuesOptions) => Promise<Result<IssueList>>
   readonly runIssue: (input: PollIssueInput) => Promise<Result<PollIssueOutcome>>
   /** managed 引擎仓库的配置预检、已有 workflow/占用查重及 PR 未合并重驱动判定 */
   readonly managed: {
@@ -302,19 +309,64 @@ export async function scanOnce(
       continue
     }
 
-    stats.scanned += listed.value.issues.length
-    if (listed.value.truncated) stats.truncated = true
+    const collectedIssues: ListedIssue[] = []
+    const seenIssueNumbers = new Set<number>()
+    for (const item of listed.value.issues) {
+      if (seenIssueNumbers.has(item.number)) continue
+      seenIssueNumbers.add(item.number)
+      collectedIssues.push(item)
+    }
+    let repoTruncated = listed.value.truncated
+    let continuationFailed = false
+    for (
+      let windowIdx = 1;
+      repoTruncated && windowIdx <= MAX_TRUNCATION_CONTINUATION_WINDOWS && !shouldStop();
+      windowIdx++
+    ) {
+      const nextListed = await deps.listIssues(repo, {
+        startPage: 1 + windowIdx * LIST_WINDOW_MAX_PAGES,
+        maxPages: LIST_WINDOW_MAX_PAGES,
+      })
+      if (!nextListed.ok) {
+        continuationFailed = true
+        stats.errors += 1
+        deps.log({
+          ts: deps.now(),
+          event: 'repo_error',
+          repo: slug,
+          label: repo.issue_label,
+          kind: nextListed.error.kind,
+          detail: safeDetail(nextListed.error.detail),
+        })
+        break
+      }
+      let addedInWindow = 0
+      for (const item of nextListed.value.issues) {
+        if (seenIssueNumbers.has(item.number)) continue
+        seenIssueNumbers.add(item.number)
+        collectedIssues.push(item)
+        addedInWindow += 1
+      }
+      repoTruncated = nextListed.value.truncated
+      // 若调用方桩函数忽略分页参数重复返回同一批 truncated 数据，保持 truncated 并停止续扫避免无效循环。
+      if (repoTruncated && addedInWindow === 0) break
+    }
+    if (shouldStop() && repoTruncated) stopped = true
+    if (continuationFailed) repoTruncated = true
+
+    stats.scanned += collectedIssues.length
+    if (repoTruncated) stats.truncated = true
     deps.log({
       ts: deps.now(),
       event: 'repo',
       repo: slug,
       label: repo.issue_label,
-      scanned: listed.value.issues.length,
-      truncated: listed.value.truncated,
+      scanned: collectedIssues.length,
+      truncated: repoTruncated,
     })
 
     const repoOpenIssueNumbers: number[] = []
-    for (const issue of listed.value.issues) {
+    for (const issue of collectedIssues) {
       if (shouldStop()) {
         stopped = true
         break
@@ -399,7 +451,7 @@ export async function scanOnce(
       drives.push(driveReq)
     }
 
-    if (!stopped && !listed.value.truncated) {
+    if (!stopped && !repoTruncated) {
       await safeVisibility(deps, safeDetail, slug, () =>
         deps.intakeVisibility?.onRepoOpenIssuesScanned?.(repo.id, repoOpenIssueNumbers),
       )

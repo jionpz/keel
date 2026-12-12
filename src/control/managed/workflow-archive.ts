@@ -460,36 +460,58 @@ export async function syncNodeFromTicket(
     if (lease.rowCount !== 1) return err(makeError('CONFLICT', '无法确认节点同步的 workflow lease'))
     const mapped = nodeStatusForTicket(ticket)
     if (locked.status === 'FAILED' && mapped.status !== 'READY') {
-      if (locked.last_error?.startsWith('CHECK_FAILED:') !== true) return ok(locked)
-      const hasCiReworkRecovery =
-        ['WAITING_HUMAN', 'WAITING_GATEWAY', 'PR_OPENED', 'CHECKING', 'PR_READY'].includes(
-          ticket.status,
-        ) &&
-        (
-          await c.query(
-            `SELECT seq FROM managed_ticket_event WHERE task_id=$1
-               AND type IN (
-                 'ManagedCiReworkRequested',
-                 'ManagedCiReworkEscalated',
-                 'ManagedHeadDriftAdopted',
-                 'ManagedHeadDriftRejected',
-                 'ManagedBranchSyncReverifyRequested'
-               )
-             LIMIT 1`,
-            [ticket.id],
-          )
-        ).rowCount === 1
-      const hasPendingReobserve =
-        (ticket.status === 'CHECKING' || ticket.status === 'PR_READY') &&
-        (
-          await c.query(
-            `SELECT id FROM managed_check_target WHERE task_id=$1
-               AND reobserve_deadline_at IS NOT NULL AND status IN ('CHECKING','READY')`,
-            [ticket.id],
-          )
-        ).rowCount === 1
-      if (!hasCiReworkRecovery && !hasPendingReobserve) return ok(locked)
-      await setNodeStatus(c, nodeId, 'READY', { lastError: null })
+      const errText = locked.last_error ?? ''
+      const isActionGatewayRecoverable =
+        (errText.startsWith('ACTION_UNCERTAIN:') ||
+          errText.startsWith('ORPHANED_GATEWAY_WAIT:') ||
+          errText.startsWith('ACTION_FAILED:')) &&
+        [
+          'WAITING_GATEWAY',
+          'MERGING',
+          'PR_OPENED',
+          'CHECKING',
+          'PR_READY',
+          'MERGED',
+          'DONE',
+        ].includes(ticket.status)
+      if (mapped.status === 'PR_READY' && !errText.startsWith('archive ')) {
+        // 子票已达到可归档终局态（DONE / MERGED / 非 merged 目标 PR_READY）：满足 node_guard 后步进到 PR_READY
+        await setNodeStatus(c, nodeId, 'READY', { lastError: null })
+      } else if (errText.startsWith('CHECK_FAILED:')) {
+        const hasCiReworkRecovery =
+          ['WAITING_HUMAN', 'WAITING_GATEWAY', 'PR_OPENED', 'CHECKING', 'PR_READY'].includes(
+            ticket.status,
+          ) &&
+          (
+            await c.query(
+              `SELECT seq FROM managed_ticket_event WHERE task_id=$1
+                 AND type IN (
+                   'ManagedCiReworkRequested',
+                   'ManagedCiReworkEscalated',
+                   'ManagedHeadDriftAdopted',
+                   'ManagedHeadDriftRejected',
+                   'ManagedBranchSyncReverifyRequested'
+                 )
+               LIMIT 1`,
+              [ticket.id],
+            )
+          ).rowCount === 1
+        const hasPendingReobserve =
+          (ticket.status === 'CHECKING' || ticket.status === 'PR_READY') &&
+          (
+            await c.query(
+              `SELECT id FROM managed_check_target WHERE task_id=$1
+                 AND reobserve_deadline_at IS NOT NULL AND status IN ('CHECKING','READY')`,
+              [ticket.id],
+            )
+          ).rowCount === 1
+        if (!hasCiReworkRecovery && !hasPendingReobserve) return ok(locked)
+        await setNodeStatus(c, nodeId, 'READY', { lastError: null })
+      } else if (isActionGatewayRecoverable) {
+        await setNodeStatus(c, nodeId, 'READY', { lastError: null })
+      } else {
+        return ok(locked)
+      }
     }
     const nextStatus = mapped.status
     if (nextStatus === locked.status) return ok(locked)
@@ -1066,7 +1088,9 @@ export function summarizeWorkflowNodes(nodes: readonly ManagedWorkflowNode[]): {
   if (nodes.length === 0) return result('PAUSED', 'workflow 当前图没有节点')
   if (nodes.every((node) => node.status === 'ARCHIVED')) return result('DONE')
   const hasReady =
-    nodes.some((node) => node.status === 'READY' || node.status === 'RUNNING') ||
+    nodes.some(
+      (node) => node.status === 'READY' || node.status === 'RUNNING' || node.status === 'PR_READY',
+    ) ||
     nodes.some(
       (node) => node.status === 'PENDING' && node.ticket_task_id === null && depsDone(nodes, node),
     )

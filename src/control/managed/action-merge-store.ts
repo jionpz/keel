@@ -12,12 +12,17 @@ import {
   MANAGED_PURE_BASE_SYNC_LIMIT,
 } from '../../shared/managed-limits.js'
 import type { MergeMethod } from '../../shared/redline-policy.js'
-import { getActionOutboxMergeSlotBinding, outboxRow } from './action-store.js'
+import {
+  getActionOutboxMergeSlotBinding,
+  isTaskControlledOrRevokedOnReconcileInTx,
+  lockBoundWorkflowRowForUpdateInTx,
+  outboxRow,
+} from './action-store.js'
 import { classifyMergeConflict, releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
-import { invalidateNodeEvidence } from './workflow-store.js'
+import { invalidateNodeEvidence, moveWorkflowNodeAndSyncInTx } from './workflow-store.js'
 
 export interface MergeSettlementInput {
   readonly prNumber: number
@@ -50,15 +55,13 @@ async function settleMergeTaskInTx(
     )
   ).rows[0]
   if (task === undefined) return err(makeError('NOT_FOUND', '找不到 managed ticket task'))
-  let permitStatus: string | null = null
-  if (permitId !== null) {
-    const permit = (
-      await c.query<{ status: string }>('SELECT status FROM managed_execution_permit WHERE id=$1', [
-        permitId,
-      ])
-    ).rows[0]
-    permitStatus = permit?.status ?? null
-  }
+  const boundary = await isTaskControlledOrRevokedOnReconcileInTx(
+    c,
+    claim.intent.task_id,
+    task.status,
+    task.last_error,
+    permitId,
+  )
   const mergeGate = {
     pr_number: input.prNumber,
     pr_url: input.prUrl,
@@ -71,10 +74,7 @@ async function settleMergeTaskInTx(
     check_evidence_digest: claim.intent.check_evidence_digest ?? null,
     ...(reconciled ? { reconciled: true } : {}),
   }
-  const humanControlled =
-    task.status === 'CANCELLED' ||
-    (task.status === 'PAUSED' &&
-      (task.last_error?.startsWith('PAUSED:') === true || permitStatus === 'REVOKED'))
+  const humanControlled = boundary.controlled
   if (
     !humanControlled &&
     (task.status === 'MERGING' ||
@@ -104,6 +104,9 @@ async function settleMergeTaskInTx(
         claim.intent.task_id,
       ],
     )
+    if (reconciled) {
+      await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'PR_READY', null, now)
+    }
   } else if (humanControlled) {
     await c.query(
       `UPDATE managed_ticket_task
@@ -210,6 +213,7 @@ export async function markReconciledMergeSuccess(
   now: string,
 ): Promise<Result<ManagedActionOutboxRecord>> {
   return asRole('keel_control', async (c) => {
+    await lockBoundWorkflowRowForUpdateInTx(c, claim.intent.task_id)
     const result = {
       merge: {
         pr_number: input.prNumber,
