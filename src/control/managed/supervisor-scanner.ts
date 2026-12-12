@@ -361,7 +361,7 @@ export async function selectAnomalyCandidates(
         ev.last_heartbeat_at,
         COALESCE(lp.is_manual_pause, false) AS has_manual_pause_event,
         COALESCE(dres.has_human_confirmed, false) AS has_human_confirmed,
-        ${sqlEpochTagExpr('$13')} AS reeval_epoch_tag,
+        ep.reeval_epoch_tag AS reeval_epoch_tag,
         pol.latest_active_policy_at,
         pd.latest_active_decision_at,
         r.autonomy_preset AS repo_autonomy_preset,
@@ -445,12 +445,21 @@ export async function selectAnomalyCandidates(
         ORDER BY e.seq DESC
         LIMIT 1
       ) lp ON true
+      CROSS JOIN LATERAL (
+        SELECT ${sqlEpochTagExpr('$13')} AS reeval_epoch_tag
+      ) ep
       WHERE t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
         AND ($1::uuid IS NULL OR t.id = $1)
         AND ($2::uuid IS NULL OR t.repo_id = $2)
         AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_ISSUE_WAIT:#%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_EXTERNAL_WAIT:%')
-        AND NOT (COALESCE(t.last_error, '') LIKE 'SYSTEMIC_ISOLATED:%')
+        AND NOT (
+          COALESCE(t.last_error, '') LIKE 'SYSTEMIC_ISOLATED:%'
+          AND (
+            NULLIF(t.handoff->'supervision'->'systemic_isolated'->>'sql_epoch_tag', '') IS NULL
+            OR (t.handoff->'supervision'->'systemic_isolated'->>'sql_epoch_tag') = ep.reeval_epoch_tag
+          )
+        )
         AND NOT (COALESCE(t.last_error, '') LIKE 'SCOPE_FOLLOWUP_WORKFLOW:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'REPLAN_CHILD_WORKFLOW:%')
         AND NOT (COALESCE(t.last_error, '') LIKE 'OWNER_BUDGET_EXHAUSTED:%')
@@ -470,6 +479,10 @@ export async function selectAnomalyCandidates(
         AND NOT (
           t.status = 'PAUSED'
           AND NULLIF(t.handoff->'supervision'->'failover'->>'isolated_at', '') IS NOT NULL
+          AND (
+            NULLIF(t.handoff->'supervision'->'failover'->>'isolated_sql_epoch_tag', '') IS NULL
+            OR (t.handoff->'supervision'->'failover'->>'isolated_sql_epoch_tag') = ep.reeval_epoch_tag
+          )
         )
         AND NOT (
           t.status = 'PAUSED'

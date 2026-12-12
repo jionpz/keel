@@ -1010,6 +1010,12 @@ export async function openDecisionRequestForTicket(
         request.created_at,
       ],
     )
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET handoff=COALESCE(handoff, '{}'::jsonb) - 'tianwen_failover'
+       WHERE id=$1 AND handoff ? 'tianwen_failover'`,
+      [input.task_id],
+    )
     const persisted = await requestBody(c, request.id, request.revision)
     if (persisted === null) throw makeError('NOT_FOUND', '新建 ticket decision request 无法回读')
     if (persisted.status === 'WAITING_HUMAN') {

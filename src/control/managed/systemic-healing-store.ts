@@ -21,16 +21,18 @@ import type { ManagedTicketTask } from '../../contracts/managed.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
 import type { RequiredCheckGateway } from '../../contracts/required-checks.js'
 import { asRole } from '../../fact/db.js'
+import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
 import { gitAuthSecrets, readTokenFromEnv } from '../../fact/github-auth.js'
 import { RESIDENT_LOCK_CLASS_ID, RESIDENT_LOCK_OBJ_IDS } from '../../fact/resident-lock.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
-import { readRuntimeIdentity } from '../../shared/runtime-version.js'
+import { readRuntimeIdentity, readRuntimeVersion } from '../../shared/runtime-version.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import { isManualPauseEventRow, PAUSE_LIFECYCLE_EVENT_TYPES } from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
 import { probeHostGitCapability } from './readiness-preflight.js'
 import { findLatestVerifiedAppliedUpgradeForIncident } from './runtime-upgrade-store.js'
+import { computeSqlEpochTagInTx } from './supervisor-scanner.js'
 import {
   type ActiveSystemicFaultSnapshot,
   attributeSystemicFault,
@@ -2208,7 +2210,10 @@ async function isolateIncidentAndWaitingTasks(
   incident: SystemicIncidentRow,
   reason: string,
   now: string,
+  runtimeVersion?: string,
 ): Promise<{ readonly isolatedTaskId: string | null }> {
+  const gitCap = await probeGitMergeProofCapability()
+  const runtimeCapabilityTag = `${runtimeVersion ?? readRuntimeVersion()}:${gitCap.fingerprint}`
   return asRole('keel_control', async (c) => {
     const lockedIncident = (
       await c.query<Record<string, unknown>>(
@@ -2293,6 +2298,12 @@ async function isolateIncidentAndWaitingTasks(
           [locked.id, nextGen, isolatedError, JSON.stringify(baseHandoff), now],
         )
       } else {
+        const isolatedEpochTag = await computeSqlEpochTagInTx(c, locked.id, runtimeCapabilityTag)
+        sup.systemic_isolated = {
+          isolated_at: now,
+          sql_epoch_tag: isolatedEpochTag,
+          incident_id: incident.id,
+        }
         baseHandoff.supervision = sup
         await c.query(
           `UPDATE managed_ticket_task
@@ -2541,6 +2552,7 @@ export async function reconcileSystemicIncidents(input: {
             incident,
             `等待系统修复单 #${incident.issue_number} 超出最长等待截止期，已隔离退出`,
             input.now,
+            input.runtimeVersion,
           )
           return {
             kind: 'systemic_isolated',
@@ -2585,6 +2597,7 @@ export async function reconcileSystemicIncidents(input: {
               ? `预授权升级失败或回滚达到上限 (${nextFailures}/${incident.max_recovery_failures})：${evalRes.upgradeOutcome?.detail ?? decision.reason}`
               : `修复 PR 已合并但等待部署兼容版本超时（${decision.reason}），已隔离退出`,
             input.now,
+            input.runtimeVersion,
           )
           return {
             kind: 'systemic_isolated',
@@ -2692,6 +2705,7 @@ export async function reconcileSystemicIncidents(input: {
           { ...incident, recovery_failures: nextFailures },
           `${decision.verdict} 连续失败 ${nextFailures}/${incident.max_recovery_failures} 次：${decision.reason}`,
           input.now,
+          input.runtimeVersion,
         )
         return {
           kind: 'systemic_isolated',

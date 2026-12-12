@@ -108,6 +108,9 @@ export interface TianwenFailoverState {
   readonly original_error: string | null
   readonly isolated_reason: TianwenIsolationReasonCode | null
   readonly isolated_at: string | null
+  readonly isolated_sql_epoch_tag?: string | null
+  readonly request_id?: string | null
+  readonly request_revision?: number | null
   readonly last_error_fingerprint?: string | null
   readonly same_error_streak?: number
 }
@@ -198,6 +201,15 @@ export function readTianwenFailoverState(raw: unknown): TianwenFailoverState | n
     original_error: optionalString(obj.original_error),
     isolated_reason: rawIso !== null && VALID_ISOLATION_CODES.has(rawIso) ? rawIso : null,
     isolated_at: optionalString(obj.isolated_at),
+    ...(optionalString(obj.isolated_sql_epoch_tag) === null
+      ? {}
+      : { isolated_sql_epoch_tag: optionalString(obj.isolated_sql_epoch_tag) }),
+    ...(optionalString(obj.request_id) === null
+      ? {}
+      : { request_id: optionalString(obj.request_id) }),
+    ...(typeof obj.request_revision === 'number' && Number.isFinite(obj.request_revision)
+      ? { request_revision: Math.max(0, Math.trunc(obj.request_revision)) }
+      : {}),
     ...(optionalString(obj.last_error_fingerprint) === null
       ? {}
       : { last_error_fingerprint: optionalString(obj.last_error_fingerprint) }),

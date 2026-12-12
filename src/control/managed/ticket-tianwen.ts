@@ -298,7 +298,15 @@ async function finalizeUnavailable(
        SET handoff=COALESCE(handoff,'{}'::jsonb) || jsonb_build_object('tianwen_failover', $2::jsonb),
            updated_at=$3
        WHERE id=$1`,
-      [task.id, JSON.stringify(failoverState), now],
+      [
+        task.id,
+        JSON.stringify({
+          ...failoverState,
+          request_id: request.id,
+          request_revision: request.revision,
+        }),
+        now,
+      ],
     )
   }
   if (attemptId !== undefined) {
@@ -563,7 +571,15 @@ export async function runTicketTianwen(
                handoff=COALESCE(handoff,'{}'::jsonb) || jsonb_build_object('tianwen_failover', $2::jsonb),
                updated_at=$3
            WHERE id=$1`,
-          [task.id, JSON.stringify(failoverDecision.nextState), settleNow],
+          [
+            task.id,
+            JSON.stringify({
+              ...failoverDecision.nextState,
+              request_id: request.id,
+              request_revision: request.revision,
+            }),
+            settleNow,
+          ],
         )
         await ticketEvent(c, task.id, 'ManagedTicketTianwenFailoverScheduled', {
           requestId: request.id,
@@ -905,10 +921,24 @@ export async function tickPendingTicketTianwen(
           AND r.action_category <> 'supervisor_recovery'
           AND r.id=t.pending_decision_id AND r.revision=t.pending_decision_revision
           AND (t.lease_token IS NULL OR t.lease_until <= COALESCE($2::timestamptz, clock_timestamp()))
-          AND NULLIF(t.handoff->'tianwen_failover'->>'isolated_at', '') IS NULL
           AND (
-            NULLIF(t.handoff->'tianwen_failover'->>'next_retry_at', '') IS NULL
-            OR (t.handoff->'tianwen_failover'->>'next_retry_at')::timestamptz <= COALESCE($2::timestamptz, clock_timestamp())
+            (
+              NULLIF(t.handoff->'tianwen_failover'->>'request_id', '') IS NOT NULL
+              AND (
+                t.handoff->'tianwen_failover'->>'request_id' <> r.id::text
+                OR (
+                  NULLIF(t.handoff->'tianwen_failover'->>'request_revision', '') IS NOT NULL
+                  AND t.handoff->'tianwen_failover'->>'request_revision' <> r.revision::text
+                )
+              )
+            )
+            OR (
+              NULLIF(t.handoff->'tianwen_failover'->>'isolated_at', '') IS NULL
+              AND (
+                NULLIF(t.handoff->'tianwen_failover'->>'next_retry_at', '') IS NULL
+                OR (t.handoff->'tianwen_failover'->>'next_retry_at')::timestamptz <= COALESCE($2::timestamptz, clock_timestamp())
+              )
+            )
           )
           AND ($1::uuid IS NULL OR t.id=$1)
        ORDER BY r.created_at LIMIT 1`,
