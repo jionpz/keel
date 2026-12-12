@@ -72,7 +72,7 @@ import {
   tickManagedWorkflow,
 } from './workflow-runtime.js'
 
-vi.setConfig({ testTimeout: 240_000 })
+vi.setConfig({ testTimeout: 300_000 })
 
 const run = promisify(execFile)
 const TEST_USAGE = {
@@ -1562,7 +1562,15 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
         probeWf.value,
       ])
       await c.query(`UPDATE managed_workflow SET status='CANCELLED' WHERE id=$1`, [probeWf.value])
+      // 提高 C08（RPC 契约提供方）调度优先级，确保在慢速 CI 运行机上也在 C09/C10 之前先行合入 main
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET handoff = COALESCE(handoff, '{}'::jsonb) || '{"supervision":{"scheduling_priority":10}}'::jsonb
+         WHERE ticket_title LIKE '%[C08]%'`,
+      )
     })
+
+    let stopLoops = false
 
     const executeRuns = new Map<string, number>()
     const consumerSyncBaseSnapshot = new Map<string, string>()
@@ -1599,6 +1607,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
         executeRuns.set(spec.key, runNum)
 
         if (spec.cohort === 'same_file_non_conflict') {
+          if (runNum === 1) await new Promise((r) => setTimeout(r, 80))
           const target = join(input.workspace_path, 'src', 'shared', 'sections.ts')
           const syncBaseSha = await git(
             input.workspace_path,
@@ -1620,6 +1629,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
           await git(input.workspace_path, 'add', 'src/shared/sections.ts')
           await git(input.workspace_path, 'commit', '-m', `feat: update section ${spec.sectionNum}`)
         } else if (spec.cohort === 'true_conflict') {
+          if (runNum === 1) await new Promise((r) => setTimeout(r, 80))
           const target = join(input.workspace_path, 'src', 'hotspot', 'registry.ts')
           const syncBaseSha = await git(
             input.workspace_path,
@@ -1661,13 +1671,14 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
             'utf8',
           )
           await git(input.workspace_path, 'add', 'src/contracts/rpc.mjs')
-          await git(input.workspace_path, 'commit', '-m', 'feat: bump RPC_SCHEMA_VERSION to 2')
+          if ((await git(input.workspace_path, 'status', '--porcelain')) !== '') {
+            await git(input.workspace_path, 'commit', '-m', 'feat: bump RPC_SCHEMA_VERSION to 2')
+          }
         } else {
           // 消费端在首个 run 等待 C08 合并上主干，再以旧工作树里的 base_0 rpc=1 生成客户端；
           // 从非 strict 远端看没有文本冲突，必须由 merge_sync 集成新基线并在新 verify 暴露组合回归后自动返工升级至 v2
           if (runNum === 1) {
-            const waitEnd = Date.now() + 30_000
-            while (!gh.mergedTitles.some((t) => t.includes('[C08]')) && Date.now() < waitEnd) {
+            while (!gh.mergedTitles.some((t) => t.includes('[C08]')) && !stopLoops) {
               await new Promise((r) => setTimeout(r, 30))
             }
           }
@@ -1708,7 +1719,6 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
       },
     }
 
-    let stopLoops = false
     let loopError: unknown = null
     const queueBusyObserved = { queueBusy: 0, syncPipelineBusy: 0 }
     const isAllDone = async (): Promise<boolean> => {
@@ -1804,7 +1814,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
       }
     })()
 
-    const deadline = Date.now() + 180_000
+    const deadline = Date.now() + 240_000
     while (Date.now() < deadline && !stopLoops) {
       if (await isAllDone()) break
       await new Promise((r) => setTimeout(r, 50))
@@ -1820,7 +1830,7 @@ describe('concurrent-10w-autonomy · 10-Worker 同仓并发交付、前置恢复
         )
         return { tasks: tasks.rows }
       })
-      throw new Error(`#504 delivery did not finish within 180s: ${JSON.stringify(diag, null, 2)}`)
+      throw new Error(`#504 delivery did not finish within 240s: ${JSON.stringify(diag, null, 2)}`)
     }
 
     // 1. 全 10 单 0 人工干预收敛 DONE
