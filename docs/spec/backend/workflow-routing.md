@@ -219,3 +219,4 @@ ticket 已达到完成目标时只重试 archive，不改写已结束 ticket、�
 - archive 不自动关闭 GitHub Issue；远程关闭需要后续受控写入口。
 - managed issue claim 通过事务 advisory lock（`lockIssueOwnership` / `claimIssue`）保证唯一认领；不允许新入口绕过 Control 事务直接写 `managed_issue_claim`。
 - 节点级有限可控重规划已支持受控子工作流拆分，仍由 Control 校验范围与预算边界。
+- 全链路需求义务账本（#510）：`src/control/managed/requirement-obligations.ts` 以无损分片事件（`ManagedWorkflowSourceChunk`）持久化超长需求原文（上限 256k 字符，超限显式失败）并维护版本化需求义务账本（`ManagedWorkflowObligationLedgerUpdated`），取消 15 项与 2000 字符截取，严格区分背景清单、`## 验收标准` 与 `## 非目标`，并在直通、多节点拆分、重规划、`spawnControlledReplanWorkflowInTx` / `proposeChildScopeFollowup` 子工作流继承及受信任正文修订/补充间跟踪稳定 `obligation_id` 与 `min_valid_ledger_revision`，拒绝旧版本迟到回执关闭新版需求，同时完全保留 31 张公共表不变。

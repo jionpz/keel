@@ -57,6 +57,7 @@ import {
 } from './budget-evidence.js'
 import { filterActiveDelegationPolicies, scopePathsOverlap } from './escalation-policy.js'
 import { normalizedErrorCode } from './liveness-policy.js'
+import { inheritWorkflowObligationLedgerInTx } from './requirement-obligations.js'
 import { buildTicketPackageForNode, routePlanDigest, validateRoutePlan } from './route-protocol.js'
 import { isAdvisoryPlanningPackage } from './ticket-protocol.js'
 import { findParallelActiveScopeConflictsInTx, workflowNodeForTicketInTx } from './ticket-scope.js'
@@ -744,16 +745,19 @@ export async function spawnControlledReplanWorkflowInTx(
      VALUES($1,1,$2,$3::jsonb,'COMMITTED',NULL)`,
     [childWorkflowId, digest, JSON.stringify(planValidated.value.plan)],
   )
+  const nodesByKey = new Map<string, string>()
   for (const ticket of planValidated.value.plan.tickets) {
     const built = buildTicketPackageForNode(routePackage, ticket)
     if (!built.ok) return built
+    const nodeId = randomUUID()
+    nodesByKey.set(ticket.key, nodeId)
     await c.query(
       `INSERT INTO managed_workflow_node(
          id,workflow_id,graph_version,node_key,ticket_id,external_issue,ticket_title,
          ticket_size,depends_on,scope_paths,acceptance,status
        ) VALUES($1,$2,1,$3,$4,NULL,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,'PENDING')`,
       [
-        randomUUID(),
+        nodeId,
         childWorkflowId,
         ticket.key,
         ticket.ticket_id,
@@ -765,6 +769,17 @@ export async function spawnControlledReplanWorkflowInTx(
       ],
     )
   }
+  await inheritWorkflowObligationLedgerInTx(c, {
+    parentWorkflowId: parentWf.id,
+    parentTaskId: input.task.id,
+    childWorkflowId,
+    childCompletionTarget: parentWf.completion_target,
+    fallbackTitle: input.task.ticket_title,
+    tickets: planValidated.value.plan.tickets,
+    nodesByKey,
+    reason: 'controlled_adaptive_replan',
+    now: input.now,
+  })
 
   assertManagedWorkflowStatusTransition('ROUTING', 'READY', 'CommitPlan')
   await c.query(

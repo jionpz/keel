@@ -30,6 +30,7 @@ import {
   type ParallelTaskScope,
 } from './escalation-policy.js'
 import { listDelegationPoliciesInTx } from './policy-store.js'
+import { inheritWorkflowObligationLedgerInTx } from './requirement-obligations.js'
 import { ticketEvent } from './ticket-store.js'
 import { readParentWorkflowCohortInTx, workflowEvent } from './workflow-store.js'
 
@@ -923,6 +924,16 @@ export async function spawnControlledScopeFollowupWorkflowInTx(
     scopeExpansionPaths: requestedPaths,
     replanBudgetInheritance,
     ...(inheritedCohort === null ? {} : { intakeAutonomyCohort: inheritedCohort }),
+  })
+  await inheritWorkflowObligationLedgerInTx(c, {
+    parentWorkflowId: parentRow.id,
+    parentTaskId: input.task.id,
+    childWorkflowId,
+    childCompletionTarget: parentRow.completion_target,
+    fallbackTitle: input.task.ticket_title,
+    tickets: [],
+    nodesByKey: new Map(),
+    reason: 'child_scope_followup',
   })
   await workflowEvent(c, parentRow.id, 'ManagedWorkflowChildScopeProposed', {
     childWorkflowId,

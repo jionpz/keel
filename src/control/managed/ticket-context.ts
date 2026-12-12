@@ -47,6 +47,7 @@ import {
   type IntakeAutonomyCohortSnapshot,
 } from './autonomy-evaluation.js'
 import { buildScopedRepoFileMap } from './repo-file-map.js'
+import { readLatestObligationLedgerInTx } from './requirement-obligations.js'
 import {
   listWorkflowSpecSupplementsInTx,
   selectActiveSpecSupplementsForContext,
@@ -651,6 +652,20 @@ export async function buildTicketContext(
       : selectActiveSpecSupplementsForContext(
           await listWorkflowSpecSupplementsInTx(c, workflowNodeRow.workflow_id),
         )
+  const obligationLedger =
+    workflowNodeRow === undefined
+      ? null
+      : await readLatestObligationLedgerInTx(c, workflowNodeRow.workflow_id)
+  const activeObligations =
+    obligationLedger === null || workflowNodeRow === undefined
+      ? []
+      : obligationLedger.obligations.filter(
+          (o) =>
+            o.status === 'ACTIVE' &&
+            (o.assigned_node_keys.length === 0 ||
+              o.assigned_node_keys.includes(workflowNodeRow.node_key)),
+        )
+  const obligationNonGoals = obligationLedger?.non_goals ?? []
   const stageDefinition = ticketPackage.stages.find((entry) => entry.stage === stage)
   if (stageDefinition === undefined) throw new Error(`固定包缺少阶段 ${stage}`)
   const history = stages.map((record) => ({
@@ -872,6 +887,20 @@ export async function buildTicketContext(
           },
         }),
     ...(specSupplements.length === 0 ? {} : { spec_supplements: specSupplements }),
+    ...(obligationLedger === null
+      ? {}
+      : {
+          requirement_ledger_revision: obligationLedger.ledger_revision,
+          requirement_obligations: activeObligations.map((obl) => ({
+            obligation_id: obl.obligation_id,
+            text: obl.text.length <= 4000 ? obl.text : `${obl.text.slice(0, 3980)}...`,
+            origin: obl.origin,
+            source_revision: obl.source_revision,
+            min_valid_ledger_revision: obl.min_valid_ledger_revision,
+            source_ref: obl.source_ref,
+          })),
+          ...(obligationNonGoals.length === 0 ? {} : { non_goals: obligationNonGoals }),
+        }),
     human_decisions: decisions,
   })
   const autonomousCycle = isAutonomousCyclePackage(ticketPackage)
@@ -956,6 +985,16 @@ export async function buildTicketContext(
             'fixed:ticket/project-verification-v1',
           ),
           ...projectRuleSections(verification, verificationPaths),
+        ]),
+    ...(obligationNonGoals.length === 0
+      ? []
+      : [
+          section(
+            'non_goals',
+            `明确非目标边界（禁止把下列非目标误实现或擅自改写目标）：\n` +
+              obligationNonGoals.map((ng) => `- [${ng.non_goal_id}] ${ng.text}`).join('\n'),
+            'fixed:ticket/non-goals-v1',
+          ),
         ]),
     ...((stage === 'execute' || stage === 'review') &&
     workflowNode !== undefined &&
