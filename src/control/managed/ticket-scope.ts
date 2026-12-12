@@ -17,7 +17,7 @@ import {
   normalizedScopePaths,
   stripScopePathTrailingSlashes,
 } from '../../shared/scope-paths.js'
-import { getRepoBinding } from './action-store.js'
+import { getRepoBinding, type RepoActionBinding } from './action-store.js'
 import {
   type ReplanBudgetInheritance,
   readReplanBudgetInheritance,
@@ -29,8 +29,25 @@ import {
   type ParallelScopeConflict,
   type ParallelTaskScope,
 } from './escalation-policy.js'
+import { listDelegationPoliciesInTx } from './policy-store.js'
 import { ticketEvent } from './ticket-store.js'
 import { readParentWorkflowCohortInTx, workflowEvent } from './workflow-store.js'
+
+export type ScopeAuthorityOrigin =
+  | 'repo_default_unrestricted'
+  | 'repo_owner_narrow'
+  | 'workflow_explicit'
+  | 'child_scope_followup'
+  | 'legacy_unknown'
+
+export interface EffectiveScopeAuthority {
+  readonly origin: ScopeAuthorityOrigin
+  readonly plannerScopePaths: readonly string[]
+  readonly ownerAuthorizedScopePaths: readonly string[] | null
+  readonly liveRepoDefaultScopePaths: readonly string[] | null
+  readonly ownerCeilingPaths: readonly string[]
+  readonly planHintOnly: boolean
+}
 
 export interface WorkflowNodeReference {
   readonly id: string
@@ -46,6 +63,209 @@ export interface WorkflowNodeReference {
 
 export function scopeAllows(scope: string, path: string): boolean {
   return scope === '*' || path === scope || path.startsWith(`${scope}/`)
+}
+
+/** 计算两组 scope_paths 的精确交集（空数组表示交集为空）。 */
+export function intersectScopePaths(
+  left: readonly string[],
+  right: readonly string[],
+): readonly string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const pushUnique = (path: string) => {
+    if (!seen.has(path)) {
+      seen.add(path)
+      out.push(path)
+    }
+  }
+  for (const l of left) {
+    for (const r of right) {
+      if (scopeAllows(l, r)) {
+        pushUnique(r)
+      } else if (scopeAllows(r, l)) {
+        pushUnique(l)
+      }
+    }
+  }
+  return out
+}
+
+const VALID_SCOPE_ORIGINS = new Set<ScopeAuthorityOrigin>([
+  'repo_default_unrestricted',
+  'repo_owner_narrow',
+  'workflow_explicit',
+  'child_scope_followup',
+  'legacy_unknown',
+])
+
+export function parseScopeAuthorityOrigin(value: unknown): ScopeAuthorityOrigin {
+  return typeof value === 'string' && VALID_SCOPE_ORIGINS.has(value as ScopeAuthorityOrigin)
+    ? (value as ScopeAuthorityOrigin)
+    : 'legacy_unknown'
+}
+
+/**
+ * 区分规划提示（planner `scope_paths`）与真实所有者授权边界：
+ * - 来自仓库接入默认授权（`repo_default_unrestricted` / `repo_owner_narrow`）的工作流，实时以 `repo.default_scope_paths`（未配置则 `['*']`）为所有者上限，`plannerScopePaths` 仅作规划提示；
+ * - 显式工作流绑定（`workflow_explicit`）、跨工作流子流程（`child_scope_followup`）与来源不明旧配置（`legacy_unknown`）保守保留工作流 `scope_paths` 并与实时 `repo.default_scope_paths` 取交集。
+ */
+export function computeEffectiveScopeAuthority(input: {
+  readonly origin?: ScopeAuthorityOrigin | null
+  readonly workflowScopePaths: readonly string[]
+  readonly nodeScopePaths: readonly string[]
+  readonly ownerAuthorizedScopePaths?: readonly string[] | null
+  readonly liveRepoDefaultScopePaths: readonly string[] | null
+}): EffectiveScopeAuthority {
+  const origin = input.origin ?? 'legacy_unknown'
+  const liveRepoScope = input.liveRepoDefaultScopePaths
+  const isRepoBound = origin === 'repo_default_unrestricted' || origin === 'repo_owner_narrow'
+  const ownerCeilingPaths = isRepoBound
+    ? (liveRepoScope ?? ['*'])
+    : liveRepoScope === null
+      ? [...input.workflowScopePaths]
+      : intersectScopePaths(input.workflowScopePaths, liveRepoScope)
+  return {
+    origin,
+    plannerScopePaths: [...input.nodeScopePaths],
+    ownerAuthorizedScopePaths: input.ownerAuthorizedScopePaths ?? null,
+    liveRepoDefaultScopePaths: liveRepoScope,
+    ownerCeilingPaths,
+    planHintOnly: isRepoBound,
+  }
+}
+
+export async function resolveEffectiveScopeAuthorityInTx(
+  c: PoolClient,
+  input: {
+    readonly workflowId: string
+    readonly workflowScopePaths: readonly string[]
+    readonly nodeScopePaths: readonly string[]
+    readonly repoId: string
+    readonly repoDefaultScopePaths?: readonly string[] | null
+  },
+): Promise<EffectiveScopeAuthority> {
+  const boundRow = (
+    await c.query<{ payload: Record<string, unknown> | null }>(
+      `SELECT payload FROM managed_workflow_event
+       WHERE workflow_id=$1 AND type='ManagedWorkflowBound'
+       ORDER BY seq DESC LIMIT 1`,
+      [input.workflowId],
+    )
+  ).rows[0]
+  const payload = boundRow?.payload
+  const origin = parseScopeAuthorityOrigin(payload?.scopeOrigin)
+  const rawOwnerAuth = payload?.ownerAuthorizedScopePaths
+  const ownerAuthorizedScopePaths = Array.isArray(rawOwnerAuth)
+    ? rawOwnerAuth.filter((item): item is string => typeof item === 'string' && item.length > 0)
+    : null
+  let liveRepoDefaultScopePaths = input.repoDefaultScopePaths
+  if (liveRepoDefaultScopePaths === undefined) {
+    const binding = await getRepoBinding(input.repoId, c)
+    liveRepoDefaultScopePaths = binding?.default_scope_paths ?? null
+  }
+  return computeEffectiveScopeAuthority({
+    origin,
+    workflowScopePaths: input.workflowScopePaths,
+    nodeScopePaths: input.nodeScopePaths,
+    ownerAuthorizedScopePaths,
+    liveRepoDefaultScopePaths,
+  })
+}
+
+export interface AutoScopeExpansionVerdict {
+  readonly allowed: boolean
+  readonly reason: string
+  readonly outsideNodePaths: readonly string[]
+  readonly authority: EffectiveScopeAuthority
+  readonly blockedReason?:
+    | 'PROTECTED_PATH_TOUCHED'
+    | 'OUTSIDE_OWNER_SCOPE'
+    | 'CONSERVATIVE_MODE_REQUIRES_APPROVAL'
+    | 'POLICY_MISSING_OR_REVOKED'
+  readonly blockedPaths?: readonly string[]
+}
+
+export async function evaluateAutoScopeExpansionAuthorizationInTx(
+  c: PoolClient,
+  input: {
+    readonly task: ManagedTicketTask
+    readonly workflowNode: WorkflowNodeReference
+    readonly repoBinding: RepoActionBinding | null
+    readonly candidatePaths: readonly string[]
+    readonly now: string
+  },
+): Promise<AutoScopeExpansionVerdict> {
+  const authority = await resolveEffectiveScopeAuthorityInTx(c, {
+    workflowId: input.workflowNode.workflow_id,
+    workflowScopePaths: input.workflowNode.workflow_scope_paths,
+    nodeScopePaths: input.workflowNode.scope_paths,
+    repoId: input.task.repo_id,
+    repoDefaultScopePaths: input.repoBinding?.default_scope_paths ?? null,
+  })
+  const outsideNodePaths = input.candidatePaths.filter(
+    (path) => !input.workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
+  )
+  if (outsideNodePaths.length === 0) {
+    return { allowed: true, reason: 'within_node_scope', outsideNodePaths: [], authority }
+  }
+  const protectedPatterns = effectiveProtectedPaths(input.repoBinding?.protected_paths)
+  const hitProtected = outsideNodePaths.filter((path) =>
+    protectedPatterns.some((pattern) => matchesProtectedPath(path, pattern)),
+  )
+  if (hitProtected.length > 0) {
+    return {
+      allowed: false,
+      reason: 'protected_paths',
+      outsideNodePaths,
+      authority,
+      blockedReason: 'PROTECTED_PATH_TOUCHED',
+      blockedPaths: hitProtected,
+    }
+  }
+  const outsideCeiling = outsideNodePaths.filter(
+    (path) => !authority.ownerCeilingPaths.some((scope) => scopeAllows(scope, path)),
+  )
+  if (outsideCeiling.length > 0) {
+    return {
+      allowed: false,
+      reason: 'outside_owner_ceiling',
+      outsideNodePaths,
+      authority,
+      blockedReason: 'OUTSIDE_OWNER_SCOPE',
+      blockedPaths: outsideCeiling,
+    }
+  }
+  if (input.repoBinding?.autonomy_preset !== 'high_autonomy') {
+    return {
+      allowed: false,
+      reason: 'conservative_preset',
+      outsideNodePaths,
+      authority,
+      blockedReason: 'CONSERVATIVE_MODE_REQUIRES_APPROVAL',
+      blockedPaths: outsideNodePaths,
+    }
+  }
+  const policies = await listDelegationPoliciesInTx(c, input.task.repo_id)
+  if (
+    !hasDelegatedScopeExpansionAuthority(input.task.repo_id, outsideNodePaths, input.now, policies)
+  ) {
+    return {
+      allowed: false,
+      reason: 'policy_missing_or_denied',
+      outsideNodePaths,
+      authority,
+      blockedReason: 'POLICY_MISSING_OR_REVOKED',
+      blockedPaths: outsideNodePaths,
+    }
+  }
+  return {
+    allowed: true,
+    reason: authority.planHintOnly
+      ? 'repo_delegated_scope_auto_expand'
+      : 'delegated_policy_auto_expand',
+    outsideNodePaths,
+    authority,
+  }
 }
 
 export async function effectiveNodeScopePathsInTx(
@@ -124,14 +344,22 @@ export async function expandManagedTicketScopeInTx(
       makeError('SCHEMA_VIOLATION', '--expand-scope 不允许通配符 *，请指定具体目录或文件前缀'),
     )
   }
+  const repoBinding = await getRepoBinding(task.repo_id, c)
+  const authority = await resolveEffectiveScopeAuthorityInTx(c, {
+    workflowId: workflowNode.workflow_id,
+    workflowScopePaths: workflowNode.workflow_scope_paths,
+    nodeScopePaths: workflowNode.scope_paths,
+    repoId: task.repo_id,
+    repoDefaultScopePaths: repoBinding?.default_scope_paths ?? null,
+  })
   const outsideWorkflow = normalized.value.filter(
-    (path) => !workflowNode.workflow_scope_paths.some((wfScope) => scopeAllows(wfScope, path)),
+    (path) => !authority.ownerCeilingPaths.some((wfScope) => scopeAllows(wfScope, path)),
   )
   if (outsideWorkflow.length > 0) {
     return err(
       makeError(
         'STAGE_GATE_FAILED',
-        `SCOPE_VIOLATION: 扩圈路径 [${outsideWorkflow.join(', ')}] 超出 workflow 外层 scope_paths（${workflowNode.workflow_scope_paths.join(', ')}）`,
+        `SCOPE_VIOLATION: 扩圈路径 [${outsideWorkflow.join(', ')}] 超出所有者授权上限 scope_paths（${authority.ownerCeilingPaths.join(', ')}）`,
       ),
     )
   }
@@ -314,6 +542,16 @@ export async function prepareScopeExpansionDecisionInTx(
     workflowNodeForTicketInTx(c, task.id),
     getRepoBinding(task.repo_id, c),
   ])
+  const authority =
+    workflowNode === null
+      ? null
+      : await resolveEffectiveScopeAuthorityInTx(c, {
+          workflowId: workflowNode.workflow_id,
+          workflowScopePaths: workflowNode.workflow_scope_paths,
+          nodeScopePaths: workflowNode.scope_paths,
+          repoId: task.repo_id,
+          repoDefaultScopePaths: repoBinding?.default_scope_paths ?? null,
+        })
   const candidatePaths = extractCandidateScopePaths(input.affectedResources, task.worktree_path)
   const addedPaths =
     workflowNode === null
@@ -322,11 +560,10 @@ export async function prepareScopeExpansionDecisionInTx(
           (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
         )
   const outsideWorkflow =
-    workflowNode === null
+    workflowNode === null || authority === null
       ? candidatePaths
       : addedPaths.filter(
-          (path) =>
-            !workflowNode.workflow_scope_paths.some((wfScope) => scopeAllows(wfScope, path)),
+          (path) => !authority.ownerCeilingPaths.some((wfScope) => scopeAllows(wfScope, path)),
         )
   const protectedPatterns = effectiveProtectedPaths(repoBinding?.protected_paths)
   const protectedPaths = addedPaths.filter((path) =>
@@ -679,6 +916,8 @@ export async function spawnControlledScopeFollowupWorkflowInTx(
     repoConfigDigest: parentRow.repo_config_digest,
     worktreeRoot: parentRow.worktree_root,
     scopePaths: childScopes,
+    scopeOrigin: 'child_scope_followup',
+    ownerAuthorizedScopePaths: childScopes,
     externalIssue: null,
     completionTarget: parentRow.completion_target,
     parentWorkflowId: parentRow.id,

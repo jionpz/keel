@@ -20,6 +20,7 @@ import {
   committedRepoConfigDigest,
   createTicketRepository,
   diffDigest,
+  inspectChangedPathsSecurity,
   inspectTicketWorktree,
   snapshotAndResetWorktree,
   workingTreeChangedFiles,
@@ -271,4 +272,51 @@ test('snapshotAndResetWorktree 对含 untracked 的脏 WIP 创建快照 commit �
   const tree = git(repo, 'ls-tree', '-r', '--name-only', res.value.backupRef)
   expect(tree).toContain('wip-untracked.ts')
   expect(git(repo, 'show', `${res.value.backupRef}:README.md`)).toBe('modified tracked')
+})
+
+test('inspectChangedPathsSecurity 拦截路径穿越/仓外 120000 符号链接逃逸并将仓内链接目标纳入校验集 (#502)', async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'keel-wt-sec-')))
+  roots.push(base)
+  const outside = join(base, 'outside-secret.txt')
+  await writeFile(outside, 'secret\n')
+  const repo = join(base, 'repo')
+  await mkdir(join(repo, 'src'), { recursive: true })
+  await mkdir(join(repo, '.github/workflows'), { recursive: true })
+  git(repo, 'init', '-b', 'main')
+  git(repo, 'config', 'user.name', 'Test')
+  git(repo, 'config', 'user.email', 'test@example.com')
+  await writeFile(join(repo, '.github/workflows/ci.yml'), 'name: ci\n')
+  await writeFile(join(repo, 'src/ok.ts'), 'export const ok = 1\n')
+  git(repo, 'add', '-A')
+  git(repo, 'commit', '-m', 'init')
+
+  // 1. 路径穿越与 .git 目录直接修改拦截
+  const traversal = await inspectChangedPathsSecurity(repo, ['../outside-secret.txt'])
+  expect(traversal.ok).toBe(false)
+  if (!traversal.ok) expect(traversal.error.detail).toContain('PATH_TRAVERSAL')
+
+  const gitDirEdit = await inspectChangedPathsSecurity(repo, ['.git/config'])
+  expect(gitDirEdit.ok).toBe(false)
+  if (!gitDirEdit.ok) expect(gitDirEdit.error.detail).toContain('PATH_TRAVERSAL')
+
+  // 2. 仓内合法 120000 符号链接指向 .github/workflows/ci.yml：把目标路径加入 effectivePaths
+  await symlink('../.github/workflows/ci.yml', join(repo, 'src/sneaky-ci.yml'))
+  git(repo, 'add', 'src/sneaky-ci.yml')
+  git(repo, 'commit', '-m', 'add intra-repo symlink')
+  const intraHead = git(repo, 'rev-parse', 'HEAD')
+  const intra = await inspectChangedPathsSecurity(repo, ['src/sneaky-ci.yml'], intraHead)
+  expect(intra.ok).toBe(true)
+  if (intra.ok) {
+    expect(intra.value.effectivePaths).toContain('src/sneaky-ci.yml')
+    expect(intra.value.effectivePaths).toContain('.github/workflows/ci.yml')
+  }
+
+  // 3. 仓外 120000 符号链接逃逸拦截
+  await symlink(outside, join(repo, 'src/escape-link.txt'))
+  git(repo, 'add', 'src/escape-link.txt')
+  git(repo, 'commit', '-m', 'add outside symlink')
+  const escapeHead = git(repo, 'rev-parse', 'HEAD')
+  const escaped = await inspectChangedPathsSecurity(repo, ['src/escape-link.txt'], escapeHead)
+  expect(escaped.ok).toBe(false)
+  if (!escaped.ok) expect(escaped.error.detail).toContain('SYMLINK_ESCAPE')
 })

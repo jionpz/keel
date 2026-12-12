@@ -508,9 +508,15 @@ export async function runManagedIssue(
   const request = Array.from(rawRequest).slice(0, MAX_REQUEST_CHARS).join('')
 
   const intakeIssueBodyDigest = sha256Text(sanitizeIssueBodyForSpec(issue.value.body))
+  const scopeOrigin =
+    m.scopePaths.length === 1 && m.scopePaths[0] === '*'
+      ? 'repo_default_unrestricted'
+      : 'repo_owner_narrow'
   const created = await createManagedWorkflow(input.repoId, m.routePackagePath, request, {
     baselineSource: 'remote_mirror',
     scopePaths: m.scopePaths,
+    scopeOrigin,
+    ownerAuthorizedScopePaths: m.scopePaths,
     worktreeRoot: m.worktreeRoot ?? join(resolveKeelHome(), 'workflows', input.repoId),
     externalIssue: m.externalRef,
     ...(m.operatorRedrive ? { operatorRedrive: true } : {}),

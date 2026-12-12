@@ -43,7 +43,12 @@ import { recoverFailedPrChecks } from './check-rework.js'
 import { acceptDecision } from './decision-acceptor.js'
 import { decisionRequestDigest } from './decision-protocol.js'
 import { listDelegationPolicies, revokeDelegationPolicy } from './decision-store.js'
+import { hasDelegatedScopeExpansionAuthority } from './escalation-policy.js'
 import { getManagedTicket, type ManagedTicketWorker } from './ticket-runtime.js'
+import {
+  computeEffectiveScopeAuthority,
+  evaluateAutoScopeExpansionAuthorizationInTx,
+} from './ticket-scope.js'
 import { diffDigest } from './ticket-workspace.js'
 import {
   createManagedWorkflow,
@@ -1480,5 +1485,514 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
     expect(authEscalated.ok && authEscalated.value.last_error).toContain(
       'AUTHORIZATION_UNAVAILABLE',
     )
+  })
+
+  it('8. #502 区分仓库授权与规划 scope_paths：全仓高自治允许跨目录原位交付，窄授权/deny/保护路径/符号链接逃逸/撤销/conservative 仍拦截', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'keel-502-scope-'))
+    const { remoteUrl, root, worktreeRoot } = await initGitFixture(base)
+    await mkdir(join(root, 'src/backend'), { recursive: true })
+    await mkdir(join(root, '.github/workflows'), { recursive: true })
+    await writeFile(join(root, 'src/backend/api.ts'), 'export const api = 1\n')
+    await writeFile(join(root, '.github/workflows/ci.yml'), 'name: ci\n')
+    await git(root, 'add', '-A')
+    await git(root, 'commit', '-m', 'seed backend and workflow')
+    await git(root, 'push', 'origin', 'main')
+
+    const register = await runCliRegisterRepo([
+      remoteUrl,
+      '--local-path',
+      root,
+      '--autonomy-preset',
+      'high-autonomy',
+      '--elevated-review-profile',
+      'strong-reviewer',
+      '--owner',
+      'alice',
+      '--confirm',
+    ])
+    expect(register.exitCode).toBeUndefined()
+
+    const repoId = (
+      await asOwner((c) =>
+        c.query<{ id: string }>('SELECT id FROM repo WHERE remote_url=$1', [remoteUrl]),
+      )
+    ).rows[0]?.id
+    if (repoId === undefined) throw new Error('missing repoId')
+
+    // 验证纯函数来源矩阵区分 repo_default_unrestricted / repo_owner_narrow / legacy_unknown
+    expect(
+      computeEffectiveScopeAuthority({
+        origin: 'repo_default_unrestricted',
+        workflowScopePaths: ['*'],
+        nodeScopePaths: ['src/backend'],
+        liveRepoDefaultScopePaths: null,
+      }).ownerCeilingPaths,
+    ).toEqual(['*'])
+    expect(
+      computeEffectiveScopeAuthority({
+        origin: 'repo_owner_narrow',
+        workflowScopePaths: ['src/backend', 'tests'],
+        nodeScopePaths: ['src/backend'],
+        liveRepoDefaultScopePaths: ['src/backend'],
+      }).ownerCeilingPaths,
+    ).toEqual(['src/backend'])
+    expect(
+      computeEffectiveScopeAuthority({
+        origin: 'legacy_unknown',
+        workflowScopePaths: ['src/backend'],
+        nodeScopePaths: ['src/backend'],
+        liveRepoDefaultScopePaths: null,
+      }).ownerCeilingPaths,
+    ).toEqual(['src/backend'])
+
+    // 验证 deny > delegated：即便 deny 规则仅覆盖单路径、max_affected_resources=1、reversibility=reversible，仍否决包含该路径的批量扩圈
+    const activePolicies = await listDelegationPolicies(repoId)
+    const liveNow = new Date(Date.now() + 1000).toISOString()
+    expect(
+      hasDelegatedScopeExpansionAuthority(
+        repoId,
+        ['web/client.ts', 'tests/api.test.ts'],
+        liveNow,
+        activePolicies,
+      ),
+    ).toBe(true)
+    const denyVetoPolicy: DelegationPolicyVersion = {
+      schema_version: '1.0',
+      id: randomUUID(),
+      policy_id: 'deny-web-scope',
+      version: 1,
+      project_id: repoId,
+      approved_by_owner: 'alice',
+      approved_at: liveNow,
+      valid_from: liveNow,
+      created_at: liveNow,
+      rules: [
+        {
+          id: 'deny-web',
+          decision_kinds: ['design'],
+          actions: ['*'],
+          resource_selectors: ['scope:web/*'],
+          environments: ['local'],
+          reversibility: 'reversible',
+          impact_limits: {
+            environments: ['local'],
+            reversibilities: ['reversible'],
+            max_affected_resources: 1,
+          },
+          budget_limits: {},
+          required_evidence: [],
+          required_checks: [],
+          mode: 'deny',
+        },
+      ],
+    }
+    expect(
+      hasDelegatedScopeExpansionAuthority(repoId, ['web/client.ts', 'tests/api.test.ts'], liveNow, [
+        ...activePolicies,
+        denyVetoPolicy,
+      ]),
+    ).toBe(false)
+
+    // 正例：planner 预估 scope_paths=['src/backend']，高自治全仓接入下同时改 src/backend + web/src + tests -> 零子工作流、零人工交付
+    const routePkg = fixtureRoutePackage({
+      completionTarget: 'merged',
+      capabilityMode: 'needs-only',
+    }) as unknown as JstackRoutePackage
+    const pkgPath = join(base, 'route-package.json')
+    await writeFile(pkgPath, JSON.stringify(routePkg))
+
+    const wfCreated = await createManagedWorkflow(repoId, pkgPath, '后端需求需同步前端与测试', {
+      scopePaths: ['*'],
+      scopeOrigin: 'repo_default_unrestricted',
+      ownerAuthorizedScopePaths: ['*'],
+      worktreeRoot,
+      externalIssue: 'acme/app#502',
+    })
+    if (!wfCreated.ok) throw new Error(wfCreated.error.detail)
+
+    const gateway = new FakeAutonomyGitHubGateway()
+    gateway.prFiles = [
+      { filename: 'src/backend/api.ts', previousFilename: null },
+      { filename: 'web/src/client.ts', previousFilename: null },
+      { filename: 'tests/api.test.ts', previousFilename: null },
+    ]
+    const baseTicketWorker: ManagedTicketWorker = {
+      harness: 'pi',
+      toolInventory: [
+        'read',
+        'grep',
+        'find',
+        'ls',
+        'edit',
+        'write',
+        'bash',
+        'Agent',
+        'web_search',
+        'fetch_content',
+      ],
+      run: async (input) => {
+        if (input.stage === 'execute') {
+          await mkdir(join(input.workspace_path, 'web/src'), { recursive: true })
+          await mkdir(join(input.workspace_path, 'tests'), { recursive: true })
+          await writeFile(
+            join(input.workspace_path, 'src/backend/api.ts'),
+            'export const api = 2\n',
+          )
+          await writeFile(
+            join(input.workspace_path, 'web/src/client.ts'),
+            'export const ui = true\n',
+          )
+          await writeFile(
+            join(input.workspace_path, 'tests/api.test.ts'),
+            'export const tested = true\n',
+          )
+          await git(input.workspace_path, 'add', '-A')
+          await git(input.workspace_path, 'commit', '-m', 'feat: cross-dir api, web & tests')
+          const sha = await git(input.workspace_path, 'rev-parse', 'HEAD')
+          return {
+            ok: true,
+            value: {
+              usage: { tokens_in: 20, tokens_out: 10, cost_usd: 0.002, cost_basis: 'billed' },
+              output: {
+                schema_version: '1.0',
+                stage: 'execute',
+                status: 'completed',
+                summary: '已联动更新后端、前端契约与测试',
+                commit: sha,
+              },
+            },
+          }
+        }
+        if (input.stage === 'verify') {
+          return {
+            ok: true,
+            value: {
+              usage: { tokens_in: 10, tokens_out: 5, cost_usd: 0.001, cost_basis: 'billed' },
+              output: {
+                schema_version: '1.0',
+                stage: 'verify',
+                status: 'completed',
+                summary: 'all checks green',
+                worktree_head: input.input_commit,
+                checks: [
+                  {
+                    command: 'pnpm run check',
+                    exit_code: 0,
+                    passed: true,
+                    output_digest: sha256Text('ok'),
+                    output_excerpt: 'ok',
+                  },
+                ],
+              },
+            },
+          }
+        }
+        if (input.stage === 'review') {
+          const digest = await diffDigest(
+            input.workspace_path,
+            input.baseline_commit,
+            input.input_commit,
+          )
+          if (!digest.ok) throw new Error(digest.error.detail)
+          return {
+            ok: true,
+            value: {
+              usage: { tokens_in: 10, tokens_out: 5, cost_usd: 0.001, cost_basis: 'billed' },
+              output: {
+                schema_version: '1.0',
+                stage: 'review',
+                status: 'completed',
+                summary: '0 findings',
+                review: {
+                  reviewed_commit: input.input_commit,
+                  diff_digest: digest.value,
+                  findings: [],
+                },
+              },
+            },
+          }
+        }
+        const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+        return {
+          ok: true,
+          value: {
+            usage: { tokens_in: 10, tokens_out: 5, cost_usd: 0.001, cost_basis: 'billed' },
+            output: {
+              schema_version: '1.0',
+              stage: 'land',
+              status: 'completed',
+              summary: 'ready for autonomous push_and_pr',
+              land: {
+                commit: input.input_commit,
+                branch,
+                action_intent: {
+                  kind: 'push_and_pr',
+                  remote: 'origin',
+                  pr_title: 'Cross-dir scope #502',
+                  pr_body: 'Cross-dir scope #502 body',
+                },
+              },
+            },
+          },
+        }
+      },
+    }
+    const reviewTicketWorker: ManagedTicketWorker = {
+      ...baseTicketWorker,
+      harness: 'claude-code',
+      toolInventory: [...CLAUDE_TOOL_INVENTORY_2_1_314],
+    }
+    const worker: ManagedWorkflowWorker = {
+      ...baseTicketWorker,
+      selectStage: (stage) => (stage === 'review' ? reviewTicketWorker : baseTicketWorker),
+      pullRequests: gateway,
+      plan: async () => ({
+        ok: true,
+        value: {
+          usage: { tokens_in: 10, tokens_out: 10, cost_usd: 0.001, cost_basis: 'billed' },
+          output: {
+            ...fixtureRoutePlan('XS', 1),
+            tickets: [
+              {
+                key: 'api',
+                ticket_id: 'GH-502',
+                title: '实现后端接口',
+                size: 'XS',
+                depends_on: [],
+                scope_paths: ['src/backend'],
+                acceptance: ['接口与前端测试全部通过'],
+              },
+            ],
+          },
+        },
+      }),
+    }
+
+    let lastStepStatus: string | undefined
+    for (let i = 0; i < 12; i += 1) {
+      const step = await tickManagedWorkflow(worker, wfCreated.value)
+      expect(step.ok).toBe(true)
+      if (!step.ok) return
+      lastStepStatus = step.value?.status
+      expect(step.value?.status).not.toBe('WAITING_HUMAN')
+      expect(step.value?.status).not.toBe('PAUSED')
+      expect(step.value?.status).not.toBe('FAILED')
+      if (step.value?.status === 'WAITING_GATEWAY') break
+    }
+    expect(lastStepStatus).toBe('WAITING_GATEWAY')
+    const actionDeps = {
+      push: new GitCliPushGateway(null),
+      pullRequests: gateway,
+      pullRequestStates: gateway,
+      pullRequestMerge: gateway,
+      now: () => liveNow,
+    }
+    expect(await runActionGatewayOnce(actionDeps)).toMatchObject({
+      ok: true,
+      value: { status: 'SUCCEEDED' },
+    })
+    expect(
+      await runCheckGatewayOnce({
+        checks: gateway,
+        pullRequestStates: gateway,
+        now: () => liveNow,
+      }),
+    ).toMatchObject({ ok: true, value: { status: 'READY' } })
+    expect(await runActionGatewayOnce(actionDeps)).toMatchObject({
+      ok: true,
+      value: { status: 'SUCCEEDED' },
+    })
+    expect(await tickManagedWorkflow(worker, wfCreated.value)).toMatchObject({
+      ok: true,
+      value: { status: 'DONE' },
+    })
+
+    const stats = await asOwner(async (c) => ({
+      wfCount: (await c.query<{ n: number }>('SELECT count(*)::int AS n FROM managed_workflow'))
+        .rows[0]?.n,
+      wfStatus: (
+        await c.query<{ status: string }>('SELECT status FROM managed_workflow WHERE id=$1', [
+          wfCreated.value,
+        ])
+      ).rows[0]?.status,
+      decisions: (
+        await c.query<{ n: number }>('SELECT count(*)::int AS n FROM managed_decision_request')
+      ).rows[0]?.n,
+      expandEvents: (
+        await c.query<{ payload: { reason?: string; addedPaths?: string[] } }>(
+          `SELECT payload FROM managed_ticket_event WHERE type='ManagedTicketScopeExpanded'`,
+        )
+      ).rows,
+      taskRow: (
+        await c.query<{ id: string; status: string }>(
+          `SELECT t.id, t.status
+           FROM managed_ticket_task t
+           JOIN managed_workflow_node n ON n.ticket_task_id=t.id
+           WHERE n.workflow_id=$1`,
+          [wfCreated.value],
+        )
+      ).rows[0],
+    }))
+    expect(stats.wfCount).toBe(1)
+    expect(stats.wfStatus).toBe('DONE')
+    expect(stats.decisions).toBe(0)
+    expect(stats.expandEvents.length).toBe(1)
+    expect(stats.expandEvents[0]?.payload.reason).toBe('repo_delegated_scope_auto_expand')
+    expect(stats.expandEvents[0]?.payload.addedPaths).toEqual(
+      expect.arrayContaining(['web/src/client.ts', 'tests/api.test.ts']),
+    )
+
+    // 反例矩阵校验：同一 workflow 切换所有者窄范围 / explicit protected_paths / 撤销策略 / conservative，以及 legacy_unknown 历史工作流
+    const nodeRow = (
+      await asOwner((c) =>
+        c.query<{ id: string }>('SELECT id FROM managed_workflow_node WHERE workflow_id=$1', [
+          wfCreated.value,
+        ]),
+      )
+    ).rows[0]
+    const taskRow = stats.taskRow
+    if (taskRow === undefined || nodeRow === undefined) throw new Error('missing task/node')
+
+    // 先撤销策略并还原为只读校验基线（narrow node_scope = ['src/backend']）
+    await asOwner(async (c) => {
+      await c.query(`UPDATE repo SET default_scope_paths='["src/backend"]'::jsonb WHERE id=$1`, [
+        repoId,
+      ])
+    })
+    const narrowVerdict = await asRole('keel_control', (c) =>
+      evaluateAutoScopeExpansionAuthorizationInTx(c, {
+        task: {
+          id: taskRow.id,
+          repo_id: repoId,
+          workflow_id: wfCreated.value,
+          node_id: nodeRow.id,
+        } as unknown as Parameters<typeof evaluateAutoScopeExpansionAuthorizationInTx>[1]['task'],
+        workflowNode: {
+          id: nodeRow.id,
+          workflow_id: wfCreated.value,
+          graph_version: 1,
+          route_size: 'S',
+          ticket_id: 'GH-502',
+          scope_paths: ['src/backend'],
+          workflow_scope_paths: ['*'],
+          acceptance: ['ok'],
+          external_issue: null,
+        },
+        repoBinding: {
+          id: repoId,
+          default_scope_paths: ['src/backend'],
+          autonomy_preset: 'high_autonomy',
+          protected_paths: [],
+        } as unknown as Parameters<
+          typeof evaluateAutoScopeExpansionAuthorizationInTx
+        >[1]['repoBinding'],
+        candidatePaths: ['web/src/client.ts'],
+        now: liveNow,
+      }),
+    )
+    expect(narrowVerdict.allowed).toBe(false)
+    expect(narrowVerdict.blockedReason).toBe('OUTSIDE_OWNER_SCOPE')
+
+    // 显式 protected_paths（含默认 null 回退 .github/workflows/**）与 conservative 均拦
+    const protectedNullVerdict = await asRole('keel_control', (c) =>
+      evaluateAutoScopeExpansionAuthorizationInTx(c, {
+        task: {
+          id: taskRow.id,
+          repo_id: repoId,
+        } as unknown as Parameters<typeof evaluateAutoScopeExpansionAuthorizationInTx>[1]['task'],
+        workflowNode: {
+          id: nodeRow.id,
+          workflow_id: wfCreated.value,
+          graph_version: 1,
+          route_size: 'S',
+          ticket_id: 'GH-502',
+          scope_paths: ['src/backend'],
+          workflow_scope_paths: ['*'],
+          acceptance: ['ok'],
+          external_issue: null,
+        },
+        repoBinding: {
+          id: repoId,
+          default_scope_paths: ['*'],
+          autonomy_preset: 'high_autonomy',
+          protected_paths: null,
+        } as unknown as Parameters<
+          typeof evaluateAutoScopeExpansionAuthorizationInTx
+        >[1]['repoBinding'],
+        candidatePaths: ['.github/workflows/ci.yml'],
+        now: liveNow,
+      }),
+    )
+    expect(protectedNullVerdict.allowed).toBe(false)
+    expect(protectedNullVerdict.blockedReason).toBe('PROTECTED_PATH_TOUCHED')
+
+    const conservativeVerdict = await asRole('keel_control', (c) =>
+      evaluateAutoScopeExpansionAuthorizationInTx(c, {
+        task: {
+          id: taskRow.id,
+          repo_id: repoId,
+        } as unknown as Parameters<typeof evaluateAutoScopeExpansionAuthorizationInTx>[1]['task'],
+        workflowNode: {
+          id: nodeRow.id,
+          workflow_id: wfCreated.value,
+          graph_version: 1,
+          route_size: 'S',
+          ticket_id: 'GH-502',
+          scope_paths: ['src/backend'],
+          workflow_scope_paths: ['*'],
+          acceptance: ['ok'],
+          external_issue: null,
+        },
+        repoBinding: {
+          id: repoId,
+          default_scope_paths: ['*'],
+          autonomy_preset: 'conservative',
+          protected_paths: [],
+        } as unknown as Parameters<
+          typeof evaluateAutoScopeExpansionAuthorizationInTx
+        >[1]['repoBinding'],
+        candidatePaths: ['web/src/client.ts'],
+        now: liveNow,
+      }),
+    )
+    expect(conservativeVerdict.allowed).toBe(false)
+    expect(conservativeVerdict.blockedReason).toBe('CONSERVATIVE_MODE_REQUIRES_APPROVAL')
+
+    // 策略撤销后立刻拒绝自动扩圈
+    const policy = activePolicies[0]
+    if (policy === undefined) throw new Error('missing policy')
+    const revoked = await revokeDelegationPolicy(policy.id, 'alice', 'revoke scope', liveNow)
+    expect(revoked.ok).toBe(true)
+    const afterRevokeVerdict = await asRole('keel_control', (c) =>
+      evaluateAutoScopeExpansionAuthorizationInTx(c, {
+        task: {
+          id: taskRow.id,
+          repo_id: repoId,
+        } as unknown as Parameters<typeof evaluateAutoScopeExpansionAuthorizationInTx>[1]['task'],
+        workflowNode: {
+          id: nodeRow.id,
+          workflow_id: wfCreated.value,
+          graph_version: 1,
+          route_size: 'S',
+          ticket_id: 'GH-502',
+          scope_paths: ['src/backend'],
+          workflow_scope_paths: ['*'],
+          acceptance: ['ok'],
+          external_issue: null,
+        },
+        repoBinding: {
+          id: repoId,
+          default_scope_paths: ['*'],
+          autonomy_preset: 'high_autonomy',
+          protected_paths: [],
+        } as unknown as Parameters<
+          typeof evaluateAutoScopeExpansionAuthorizationInTx
+        >[1]['repoBinding'],
+        candidatePaths: ['web/src/client.ts'],
+        now: liveNow,
+      }),
+    )
+    expect(afterRevokeVerdict.allowed).toBe(false)
+    expect(afterRevokeVerdict.blockedReason).toBe('POLICY_MISSING_OR_REVOKED')
   })
 })

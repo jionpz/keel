@@ -22,8 +22,6 @@ import {
   formatTestWeakeningDetail,
 } from '../../shared/test-weakening.js'
 import type { RepoActionBinding } from './action-store.js'
-import { hasDelegatedScopeExpansionAuthority } from './autonomy-policy.js'
-import { listDelegationPoliciesInTx } from './decision-store.js'
 import { computeCanonicalExecutionId } from './execution-identity.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
 import { buildTicketContext } from './ticket-context.js'
@@ -49,7 +47,11 @@ import {
   type PrReworkHandoff,
   reverifyApproved,
 } from './ticket-rework.js'
-import { scopeAllows, type WorkflowNodeReference } from './ticket-scope.js'
+import {
+  evaluateAutoScopeExpansionAuthorizationInTx,
+  scopeAllows,
+  type WorkflowNodeReference,
+} from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   type ManagedTicketClaim,
@@ -59,6 +61,7 @@ import {
 } from './ticket-store.js'
 import {
   changedFiles,
+  inspectChangedPathsSecurity,
   isAncestor,
   listCommitsInRange,
   readUnifiedDiff,
@@ -375,7 +378,31 @@ export async function validateExecuteStageResult(input: {
           })
         : failed
     }
-    const outside = changed.value.filter(
+    const security = await inspectChangedPathsSecurity(
+      claim.task.worktree_path,
+      changed.value,
+      after.head,
+    )
+    if (!security.ok) {
+      const failed = await failStage(
+        claim,
+        stageId,
+        'SCOPE_VIOLATION',
+        stageUsage,
+        true,
+        security.error.detail,
+      )
+      return failed.ok
+        ? ok({
+            tickResult: failed.value,
+            reconfirmedCommit: false,
+            verifyReworkDelta: 0,
+            autoExpandExecuteScope: null,
+          })
+        : failed
+    }
+    const effectiveChangedPaths = security.value.effectivePaths
+    const outside = effectiveChangedPaths.filter(
       (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
     )
     if (outside.length > 0) {
@@ -394,25 +421,25 @@ export async function validateExecuteStageResult(input: {
           (path) =>
             isSupportingOnlyPath(path) || reviewFindingPaths.some((ref) => scopeAllows(ref, path)),
         )
-      const delegatedScopeAuthorized =
-        !allAllowableAutoExpand &&
-        allWithinWorkflow &&
-        !hitsProtected &&
-        repoBinding?.autonomy_preset === 'high_autonomy' &&
-        hasDelegatedScopeExpansionAuthority(
-          claim.task.repo_id,
-          outside,
-          new Date().toISOString(),
-          await asRole('keel_control', (c) => listDelegationPoliciesInTx(c, claim.task.repo_id)),
-        )
-      if (allAllowableAutoExpand || delegatedScopeAuthorized) {
+      const authorityVerdict = allAllowableAutoExpand
+        ? null
+        : await asRole('keel_control', (c) =>
+            evaluateAutoScopeExpansionAuthorizationInTx(c, {
+              task: claim.task,
+              workflowNode,
+              repoBinding,
+              candidatePaths: effectiveChangedPaths,
+              now: new Date().toISOString(),
+            }),
+          )
+      if (allAllowableAutoExpand || authorityVerdict?.allowed === true) {
         autoExpandExecuteScope = {
           paths: outside,
           reason: allAllowableAutoExpand
             ? outside.every((path) => isSupportingOnlyPath(path))
               ? 'supporting_only_auto_expand'
               : 'review_finding_auto_expand'
-            : 'delegated_policy_auto_expand',
+            : (authorityVerdict?.reason ?? 'delegated_policy_auto_expand'),
         }
       } else {
         const failed = await failStage(
