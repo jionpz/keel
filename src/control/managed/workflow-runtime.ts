@@ -86,6 +86,11 @@ import {
   workflowSource,
 } from './workflow-archive.js'
 import {
+  type RootIntegrationVerifyHook,
+  reconcileWorkflowRootDelivery,
+  type WorkflowRootVerificationReport,
+} from './workflow-root-verification.js'
+import {
   assertManagedWorkflowStatusTransition,
   claimIssue,
   claimManagedWorkflow,
@@ -120,6 +125,7 @@ export interface ManagedWorkflowProjection {
   readonly nodes: readonly ManagedWorkflowNode[]
   readonly evidence: readonly ManagedWorkflowEvidence[]
   readonly obligations?: WorkflowObligationProjectionSummary
+  readonly rootVerification?: WorkflowRootVerificationReport
 }
 
 export interface ManagedWorkflowRetryResult {
@@ -130,6 +136,7 @@ export interface ManagedWorkflowRetryResult {
 
 export interface ManagedWorkflowWorker extends ManagedTicketWorker {
   readonly pullRequests?: PullRequestStateGateway
+  readonly verifyRootIntegration?: RootIntegrationVerifyHook
 }
 
 async function priorConsecutivePlanBackoffs(workflowId: string): Promise<number> {
@@ -1200,6 +1207,29 @@ export async function tickManagedWorkflow(
   ): Promise<Result<ManagedWorkflowTickResult>> => {
     const reconciled = await reconcileWorkflowNodes(claim, routePackage, worker.pullRequests)
     if (!reconciled.ok) return releaseClaimOnConflict(reconciled)
+    const latestNodes = await listWorkflowNodes(
+      claim.workflow.id,
+      claim.workflow.current_graph_version,
+    )
+    if (latestNodes.length > 0 && latestNodes.every((node) => node.status === 'ARCHIVED')) {
+      const rootChecked = await reconcileWorkflowRootDelivery(claim, routePackage, {
+        ...(worker.pullRequests === undefined ? {} : { pullRequests: worker.pullRequests }),
+        ...(worker.verifyRootIntegration === undefined
+          ? {}
+          : { verifyRootIntegration: worker.verifyRootIntegration }),
+      })
+      if (!rootChecked.ok) return releaseClaimOnConflict(rootChecked)
+      if (rootChecked.value.kind === 'delta_spawned') {
+        return finish('READY', 'planned', null, { nodeKey: rootChecked.value.deltaNodeKey })
+      }
+      if (rootChecked.value.kind === 'blocked') {
+        return finish(
+          'PAUSED',
+          'protocol_error',
+          `${rootChecked.value.code}: ${rootChecked.value.detail}`,
+        )
+      }
+    }
     return finish('aggregate', action, null, extra)
   }
 
@@ -1274,15 +1304,43 @@ export async function getManagedWorkflowProjection(
   if (workflow === null) return err(makeError('NOT_FOUND', '找不到 managed workflow'))
   const nodes = await listWorkflowNodes(workflow.id, workflow.current_graph_version)
   const evidence = await listWorkflowEvidence(workflow.id)
-  const { graph, obligationSummary } = await asRole('keel_control', async (c) => {
+  const { graph, obligationSummary, rootVerification } = await asRole('keel_control', async (c) => {
     const row = await c.query<ManagedWorkflowGraph>(
       'SELECT * FROM managed_workflow_graph WHERE workflow_id=$1 AND version=$2',
       [workflow.id, workflow.current_graph_version],
     )
     const oblQuery = await queryWorkflowObligationLedgerInTx(c, workflow.id)
+    const rootEvent = (
+      await c.query<{ type: string; payload: Record<string, unknown> }>(
+        `SELECT type, payload FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type IN ('ManagedWorkflowRootVerificationPassed','ManagedWorkflowRootVerificationFailed')
+         ORDER BY seq DESC LIMIT 1`,
+        [workflow.id],
+      )
+    ).rows[0]
+    let parsedRoot: WorkflowRootVerificationReport | undefined
+    if (rootEvent !== undefined) {
+      if (rootEvent.type === 'ManagedWorkflowRootVerificationPassed') {
+        parsedRoot = rootEvent.payload as unknown as WorkflowRootVerificationReport
+      } else {
+        parsedRoot = {
+          status: 'FAILED',
+          graph_version: Number(rootEvent.payload.graphVersion ?? workflow.current_graph_version),
+          ledger_revision: oblQuery.ok ? oblQuery.value.ledger_revision : 1,
+          completion_target: workflow.completion_target,
+          integrated_commit: '',
+          reused_single_node: false,
+          failure_code: String(rootEvent.payload.failureCode ?? 'ROOT_VERIFICATION_FAILED'),
+          failure_detail: String(rootEvent.payload.failureDetail ?? ''),
+          items: [],
+          verified_at: workflow.updated_at,
+        }
+      }
+    }
     return {
       graph: row.rows[0] ?? null,
       obligationSummary: oblQuery.ok ? summarizeObligationQuery(oblQuery.value) : undefined,
+      rootVerification: parsedRoot,
     }
   })
   return ok({
@@ -1292,6 +1350,7 @@ export async function getManagedWorkflowProjection(
     nodes,
     evidence,
     ...(obligationSummary === undefined ? {} : { obligations: obligationSummary }),
+    ...(rootVerification === undefined ? {} : { rootVerification }),
   })
 }
 
