@@ -20,11 +20,15 @@ import {
   verifyInstalledReleaseManifest,
 } from '../shared/release-manifest.js'
 import { readRuntimeIdentity } from '../shared/runtime-version.js'
+import { summarizeFrozenBaselineCohort } from './baseline-cohort.js'
 import {
   type AcceptanceAttentionMetrics,
   type AcceptanceCampaignReport,
   type AcceptanceCampaignScenarioResult,
   CAMPAIGN_SCENARIO_CATALOG,
+  type CampaignExecutionStatus,
+  type CampaignPreflightStatus,
+  type CampaignScenarioId,
   type CampaignScenarioSpec,
   type CampaignScenarioStatus,
 } from './campaign-types.js'
@@ -146,6 +150,9 @@ export function selectCampaignScenarios(
   if (requested === undefined || requested === 'all') {
     return CAMPAIGN_SCENARIO_CATALOG
   }
+  if (requested.length === 0) {
+    throw new Error('未选择任何验收场景：禁止空集')
+  }
   const unknown = requested.find((id) => !CAMPAIGN_SCENARIO_CATALOG.some((s) => s.id === id))
   if (unknown !== undefined) throw new Error(`未知验收场景：${unknown}`)
   return CAMPAIGN_SCENARIO_CATALOG.filter((s) => requested.includes(s.id))
@@ -154,9 +161,13 @@ export function selectCampaignScenarios(
 export function computeCampaignOverallStatus(
   scenarios: readonly Pick<AcceptanceCampaignScenarioResult, 'status'>[],
   preflightBlockers: readonly string[],
+  options: { readonly skippedMandatoryCount?: number } = {},
 ): CampaignScenarioStatus {
   if (preflightBlockers.length > 0) {
     return 'BLOCKED_MISSING_PREREQ'
+  }
+  if (scenarios.length === 0) {
+    return 'INSUFFICIENT_SAMPLE'
   }
   if (scenarios.some((s) => s.status === 'FAILED')) {
     return 'FAILED'
@@ -169,6 +180,9 @@ export function computeCampaignOverallStatus(
   }
   if (scenarios.every((s) => s.status === 'NOT_RUN')) {
     return 'NOT_RUN'
+  }
+  if ((options.skippedMandatoryCount ?? 0) > 0) {
+    return 'INSUFFICIENT_SAMPLE'
   }
   return scenarios.every((s) => s.status === 'PASSED') ? 'PASSED' : 'INSUFFICIENT_SAMPLE'
 }
@@ -238,6 +252,12 @@ export async function runAcceptanceCampaign(
   const maxDurationMs = options.maxDurationMs ?? 900_000
   const maxConcurrency = options.maxConcurrency ?? 2
   const selectedSpecs = selectCampaignScenarios(options.scenarios)
+  const selectedIdSet = new Set<CampaignScenarioId>(selectedSpecs.map((s) => s.id))
+  const skippedMandatoryScenarios: readonly CampaignScenarioId[] = CAMPAIGN_SCENARIO_CATALOG.filter(
+    (s) => s.requiresUpgradeAuth !== true && !selectedIdSet.has(s.id),
+  ).map((s) => s.id)
+  const partialSelection = selectedSpecs.length < CAMPAIGN_SCENARIO_CATALOG.length
+  const baselineCohort = summarizeFrozenBaselineCohort()
 
   const runtimeIdentity = readRuntimeIdentity({
     ...(options.installDir === undefined ? {} : { rootDir: options.installDir }),
@@ -255,6 +275,11 @@ export async function runAcceptanceCampaign(
   const unverifiedItems: string[] = [
     '#362 连续 30 天且 >= 300 条同一版本真实生产交付门槛需真实生产运行观测，合成隔离战役样本 (data_provenance=synthetic) 不计入生产样本',
   ]
+  if (skippedMandatoryScenarios.length > 0) {
+    unverifiedItems.push(
+      `跳过必选场景 (${skippedMandatoryScenarios.join(', ')})：不允许宣称全矩阵 PASSED`,
+    )
+  }
 
   // 1. 校验安装产物清单（若指定了安装目录或外部清单，必须验证真实不可变 digest）
   if (options.installDir !== undefined) {
@@ -431,7 +456,19 @@ export async function runAcceptanceCampaign(
     }
   }
 
-  const overallStatus = computeCampaignOverallStatus(scenarioResults, preflightBlockers)
+  const overallStatus = computeCampaignOverallStatus(scenarioResults, preflightBlockers, {
+    skippedMandatoryCount: skippedMandatoryScenarios.length,
+  })
+  const preflightStatus: CampaignPreflightStatus =
+    preflightBlockers.length > 0 ? 'preflight_blocked' : 'ready'
+  const executionStatus: CampaignExecutionStatus =
+    preflightBlockers.length > 0
+      ? 'preflight_blocked'
+      : selectedSpecs.length === 0
+        ? 'empty_selection'
+        : deps.executeScenario === undefined
+          ? 'post_preflight_not_run'
+          : 'executed'
   const per100Interventions =
     tasksTotal > 0 ? Number(((humanInterventions / tasksTotal) * 100).toFixed(2)) : 0
   const per100ActionMs =
@@ -455,6 +492,11 @@ export async function runAcceptanceCampaign(
     qualification_tier: 'isolated_real_acceptance',
     data_provenance: 'synthetic',
     overall_status: overallStatus,
+    preflight_status: preflightStatus,
+    execution_status: executionStatus,
+    partial_selection: partialSelection,
+    skipped_mandatory_scenarios: skippedMandatoryScenarios,
+    baseline_cohort: baselineCohort,
     provenance: {
       release_tag: releaseTag,
       source_commit: sourceCommit,
@@ -492,7 +534,11 @@ export function formatAcceptanceCampaignMarkdown(report: AcceptanceCampaignRepor
   const lines = [
     '# Keel 真实 managed 无人值守隔离验收战役报告',
     '',
-    `- **结论 Status**: \`${report.overall_status}\`（层级 \`${report.qualification_tier}\`，样本来源 \`${report.data_provenance}\`）`,
+    `- **结论 Status**: \`${report.overall_status}\`（层级 \`${report.qualification_tier}\`，样本来源 \`${report.data_provenance}\`，预检 \`${report.preflight_status}\`，执行阶段 \`${report.execution_status}\`）`,
+    `- **冻结对照样本**: \`${report.baseline_cohort.cohort_id}\` (\`${report.baseline_cohort.cohort_digest}\`，基线 \`${report.baseline_cohort.baseline_tag}\` / \`${report.baseline_cohort.baseline_commit.slice(0, 7)}\`)`,
+    ...(report.skipped_mandatory_scenarios.length > 0
+      ? [`- **跳过必选场景**: ${report.skipped_mandatory_scenarios.join(', ')}`]
+      : []),
     `- **版本身份**: tag=\`${p.release_tag ?? '—'}\` version=\`${p.runtime_version}\` commit=\`${p.source_commit ?? '—'}\` runtime_digest=\`${p.runtime_digest ?? '—'}\` archive_sha256=\`${p.archive_sha256 ?? '—'}\` manifest=\`${p.manifest_status}\``,
     `- **工具指纹**: git=\`${p.git_version ?? 'unknown'}\` (preferred=\`${p.git_capability.preferred_method ?? 'none'}\`) | harness=\`${p.harness_fingerprint ?? 'unconfigured'}\` | jstack=\`${p.jstack_fingerprint ?? 'unknown'}\``,
     `- **安全边界**: acceptance_repo=\`${report.safety_bounds.allowed_acceptance_repo ?? 'NONE'}\` max_tasks=${report.safety_bounds.max_tasks} max_cost_usd=$${report.safety_bounds.max_cost_usd} max_concurrency=${report.safety_bounds.max_concurrency}`,

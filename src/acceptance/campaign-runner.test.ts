@@ -1,7 +1,13 @@
+import { execFile } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
+import {
+  computeFrozenBaselineCohortDigest,
+  summarizeFrozenBaselineCohort,
+} from './baseline-cohort.js'
 import {
   computeCampaignOverallStatus,
   formatAcceptanceCampaignMarkdown,
@@ -10,6 +16,8 @@ import {
   selectCampaignScenarios,
   validateAcceptanceRepoTarget,
 } from './campaign-runner.js'
+
+const execFileAsync = promisify(execFile)
 
 const tempDirs: string[] = []
 
@@ -179,4 +187,118 @@ describe('acceptance campaign runner (#391)', () => {
       fingerprint: 'harness:claude-code+env-key',
     })
   })
+
+  it('冻结对照样本摘要确定性稳定，空集或跳过必选场景绝不签收 PASSED（#499）', () => {
+    const d1 = computeFrozenBaselineCohortDigest()
+    const d2 = computeFrozenBaselineCohortDigest()
+    expect(d1).toBe(d2)
+    expect(d1).toMatch(/^sha256:[0-9a-f]{64}$/)
+
+    const summary = summarizeFrozenBaselineCohort()
+    expect(summary.groups.solvable_unattended.delivery_denominator).toBe(6)
+    expect(summary.groups.owner_decision_required.delivery_denominator).toBe(1)
+    expect(summary.groups.must_reject_redline.delivery_denominator).toBe(0)
+    expect(summary.groups.upgrade_or_unsolvable.delivery_denominator).toBe(0)
+    expect(summary.pr498_baseline_note).toContain('#498')
+
+    expect(() => selectCampaignScenarios([])).toThrow(/空集/)
+    expect(
+      computeCampaignOverallStatus([{ status: 'PASSED' }], [], { skippedMandatoryCount: 1 }),
+    ).toBe('INSUFFICIENT_SAMPLE')
+    expect(computeCampaignOverallStatus([], [])).toBe('INSUFFICIENT_SAMPLE')
+  })
+
+  it('黑盒子进程 CLI 区分 preflight_blocked 与 post_preflight_not_run 并拒绝空场景（#499）', async () => {
+    const installDir = mkdtempSync(join(tmpdir(), 'keel-cli-499-'))
+    tempDirs.push(installDir)
+    const { buildReleaseManifest } = await import('../shared/release-manifest.js')
+    const { mkdirSync, writeFileSync } = await import('node:fs')
+    mkdirSync(join(installDir, 'dist', 'cli'), { recursive: true })
+    mkdirSync(join(installDir, 'config'), { recursive: true })
+    mkdirSync(join(installDir, 'migrations'), { recursive: true })
+    writeFileSync(
+      join(installDir, 'package.json'),
+      JSON.stringify({ name: 'keel', version: '0.11.6' }),
+    )
+    writeFileSync(join(installDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
+    writeFileSync(join(installDir, 'SOURCE_COMMIT'), `${'b'.repeat(40)}\n`)
+    writeFileSync(join(installDir, 'VERSION'), 'v0.11.6\n')
+    writeFileSync(join(installDir, 'dist', 'cli', 'index.js'), 'export {}\n')
+    writeFileSync(join(installDir, 'config', 'jstack-tools.json'), '{}\n')
+    const built = buildReleaseManifest({
+      stageDir: installDir,
+      tag: 'v0.11.6',
+      packageVersion: '0.11.6',
+      releaseChannel: '0.x',
+      sourceCommit: 'b'.repeat(40),
+      sourceRepo: 'github.com/jionpz/keel',
+      sourceBranch: 'main',
+      includedMergeShas: ['b'.repeat(40)],
+      builtAt: '2026-12-12T00:00:00.000Z',
+      nodeEngine: '>=24',
+      packageManager: 'pnpm@10.33.0',
+    })
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+    writeFileSync(join(installDir, 'RELEASE_MANIFEST.json'), JSON.stringify(built.value, null, 2))
+
+    const runCli = async (
+      args: readonly string[],
+      extraEnv: NodeJS.ProcessEnv,
+    ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> => {
+      try {
+        const res = await execFileAsync(
+          'pnpm',
+          ['exec', 'tsx', 'scripts/acceptance-campaign.ts', ...args],
+          {
+            cwd: process.cwd(),
+            env: {
+              PATH: process.env.PATH ?? '/usr/bin:/bin',
+              HOME: process.env.HOME ?? '/tmp',
+              ...extraEnv,
+            },
+            timeout: 20_000,
+          },
+        )
+        return { code: 0, stdout: res.stdout, stderr: res.stderr }
+      } catch (error) {
+        const e = error as { code?: number; stdout?: string; stderr?: string }
+        return { code: e.code ?? 1, stdout: e.stdout ?? '', stderr: e.stderr ?? '' }
+      }
+    }
+
+    const blocked = await runCli(['--json'], {})
+    expect(blocked.code).toBe(1)
+    const blockedJson = JSON.parse(blocked.stdout)
+    expect(blockedJson.overall_status).toBe('BLOCKED_MISSING_PREREQ')
+    expect(blockedJson.preflight_status).toBe('preflight_blocked')
+    expect(blockedJson.execution_status).toBe('preflight_blocked')
+
+    const postPreflight = await runCli(
+      [
+        '--install-dir',
+        installDir,
+        '--repo',
+        'https://github.com/jionpz/keel-demo-app.git',
+        '--harness',
+        'claude',
+        '--json',
+      ],
+      {
+        KEEL_GITHUB_TOKEN: 'dummy-token',
+        ANTHROPIC_API_KEY: 'sk-ant-dummy',
+      },
+    )
+    expect(postPreflight.code).toBe(1)
+    const postJson = JSON.parse(postPreflight.stdout)
+    expect(postJson.overall_status).toBe('NOT_RUN')
+    expect(postJson.preflight_status).toBe('ready')
+    expect(postJson.execution_status).toBe('post_preflight_not_run')
+    expect(postJson.provenance.manifest_status).toBe('verified')
+    expect(postJson.baseline_cohort.cohort_digest).toBe(computeFrozenBaselineCohortDigest())
+
+    const emptyRes = await runCli(['--scenarios', '', '--json'], {})
+    expect(emptyRes.code).toBe(1)
+    expect(emptyRes.stderr).toContain('禁止空集')
+  }, 30_000)
 })
