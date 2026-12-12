@@ -25,11 +25,13 @@ import {
 import {
   cancelStaleDecisionRequestForReevalInTx,
   decisionsForProject,
+  escalateDecisionRequestInTx,
   getDecisionRequest,
   hasHumanConfirmedResolutionInTx,
   listDelegationPoliciesInTx,
   readDecisionResolution,
   supersedeDecisionRequestForReevalInTx,
+  supersedeForOwnerEscalationInTx,
 } from './decision-store.js'
 import {
   attributeEscalation,
@@ -56,7 +58,12 @@ import {
   findQualifyingReviewStage,
   verifyElevatedReviewGate,
 } from './merge-controller.js'
-import { mergeSupervisionHandoffJson, readSupervisionState } from './supervisor-handoff.js'
+import {
+  buildCleanOwnerEscalationSpec,
+  isInternalSupervisoryMenuOptions,
+  mergeSupervisionHandoffJson,
+  readSupervisionState,
+} from './supervisor-handoff.js'
 import {
   computeSqlEpochTagInTx,
   type SelectedAnomalyCandidate,
@@ -149,6 +156,56 @@ export async function terminateTaskNonBusinessInTx(
   })
 }
 
+/** 若当前请求携带天问内部恢复菜单，先替代为干净 AskFirst 版本再写入 WAITING_HUMAN，避免 14 项菜单泄漏给所有者。 */
+export async function prepareCleanOwnerEscalationRequestInTx(
+  c: PoolClient,
+  input: {
+    readonly request: DecisionRequest
+    readonly reason: string
+    readonly operatorSummary?: string | null
+    readonly missingAuthority?: readonly string[]
+    readonly alternatives?: readonly string[]
+    readonly ownerEscalation?: {
+      readonly kind: 'business_tradeoff' | 'authorization_or_budget' | 'credential_or_login'
+      readonly question: string
+      readonly options: readonly string[]
+      readonly why_owner_needed: string
+    } | null
+    readonly now: string
+  },
+): Promise<{ readonly request: DecisionRequest; readonly escalated: boolean }> {
+  let targetReq = input.request
+  if (isInternalSupervisoryMenuOptions(targetReq.options)) {
+    const spec = buildCleanOwnerEscalationSpec({
+      currentActionCategory: targetReq.action_category,
+      currentQuestion: targetReq.question,
+      ...(input.operatorSummary === undefined ? {} : { operatorSummary: input.operatorSummary }),
+      rationale: input.reason,
+      ...(input.missingAuthority === undefined ? {} : { missingAuthority: input.missingAuthority }),
+      ...(input.alternatives === undefined ? {} : { alternatives: input.alternatives }),
+      ...(input.ownerEscalation === undefined ? {} : { ownerEscalation: input.ownerEscalation }),
+    })
+    targetReq = await supersedeForOwnerEscalationInTx(c, {
+      current: targetReq,
+      question: spec.question,
+      options: spec.options,
+      kind: spec.kind,
+      actionCategory: spec.actionCategory,
+      whyOwnerNeeded: spec.whyOwnerNeeded,
+      now: input.now,
+    })
+  }
+  const escalated = await escalateDecisionRequestInTx(
+    c,
+    targetReq.id,
+    targetReq.revision,
+    input.operatorSummary ?? input.reason,
+    input.now,
+  )
+  const latest = (await getDecisionRequest(targetReq.id, targetReq.revision, c)) ?? targetReq
+  return { request: latest, escalated: escalated.ok }
+}
+
 export async function escalateTaskForHumanInTx(
   c: PoolClient,
   task: ManagedTicketTask,
@@ -161,8 +218,26 @@ export async function escalateTaskForHumanInTx(
     readonly eventPayload: Record<string, unknown>
     readonly sqlEpochTag?: string
     readonly attribution?: EscalationAttributionClass
+    readonly missingAuthority?: readonly string[]
+    readonly alternatives?: readonly string[]
+    readonly ownerEscalation?: {
+      readonly kind: 'business_tradeoff' | 'authorization_or_budget' | 'credential_or_login'
+      readonly question: string
+      readonly options: readonly string[]
+      readonly why_owner_needed: string
+    } | null
   },
 ): Promise<void> {
+  const cleaned = await prepareCleanOwnerEscalationRequestInTx(c, {
+    request: input.request,
+    reason: input.reason,
+    operatorSummary: input.operatorSummary,
+    ...(input.missingAuthority === undefined ? {} : { missingAuthority: input.missingAuthority }),
+    ...(input.alternatives === undefined ? {} : { alternatives: input.alternatives }),
+    ...(input.ownerEscalation === undefined ? {} : { ownerEscalation: input.ownerEscalation }),
+    now: input.now,
+  })
+  const cleanRequest = cleaned.request
   const errSummary = `${input.operatorSummary}`.slice(0, 2000)
   if (task.status === 'PAUSED') {
     assertManagedTicketStatusTransition(task.status, 'WAITING_HUMAN', 'SupervisorNeedDecision')
@@ -183,8 +258,8 @@ export async function escalateTaskForHumanInTx(
       : mergeSupervisionHandoffJson(task.handoff, {
           humanReeval: buildHumanReevalStamp({
             existing: existingReeval,
-            requestId: input.request.id,
-            revision: input.request.revision,
+            requestId: cleanRequest.id,
+            revision: cleanRequest.revision,
             now: input.now,
             attribution: attributionClass,
             lastReason: errSummary,
@@ -203,33 +278,25 @@ export async function escalateTaskForHumanInTx(
          handoff=COALESCE($7::jsonb, handoff),
          updated_at=$6
      WHERE id=$1`,
-    [
-      task.id,
-      input.request.id,
-      input.request.revision,
-      nextGen,
-      errSummary,
-      input.now,
-      nextHandoff,
-    ],
+    [task.id, cleanRequest.id, cleanRequest.revision, nextGen, errSummary, input.now, nextHandoff],
   )
   await c.query(
     `UPDATE managed_decision_request SET status='WAITING_HUMAN', updated_at=$3
      WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING')`,
-    [input.request.id, input.request.revision, input.now],
+    [cleanRequest.id, cleanRequest.revision, input.now],
   )
   await moveWorkflowNodeAndSyncInTx(c, task.id, 'WAITING_HUMAN', errSummary, input.now)
   await ticketEvent(c, task.id, input.eventType, {
-    requestId: input.request.id,
-    revision: input.request.revision,
+    requestId: cleanRequest.id,
+    revision: cleanRequest.revision,
     reason: input.reason,
     operatorSummary: input.operatorSummary,
     controlGeneration: nextGen,
     ...input.eventPayload,
   })
   await ticketEvent(c, task.id, 'ManagedHumanEscalationAttributed', {
-    requestId: input.request.id,
-    revision: input.request.revision,
+    requestId: cleanRequest.id,
+    revision: cleanRequest.revision,
     attribution: attributionClass,
     ownerOnly: true,
     ownerOnlyReason: input.operatorSummary,

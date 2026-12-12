@@ -50,6 +50,10 @@ import {
   revokeProjectDecision,
   parseDecisionTimestamp as timestamp,
 } from './policy-store.js'
+import {
+  buildCleanOwnerEscalationSpec,
+  isInternalSupervisoryMenuOptions,
+} from './supervisor-handoff.js'
 import { applyApprovedScopeExpansionInTx } from './ticket-scope.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 
@@ -331,7 +335,11 @@ export async function resolveTianwenProposalInTx(
     [requestId, revision, nextStatus, now],
   )
   if (updated.rowCount !== 1) throw new Error('decision request CAS update failed')
-  if (nextStatus === 'WAITING_HUMAN' && request.managed_ticket_task_id !== undefined) {
+  if (
+    nextStatus === 'WAITING_HUMAN' &&
+    request.managed_ticket_task_id !== undefined &&
+    !isInternalSupervisoryMenuOptions(request.options)
+  ) {
     await enqueueManagedTicketWriteback(c, {
       ticketTaskId: request.managed_ticket_task_id,
       event: 'waiting_human',
@@ -656,6 +664,95 @@ async function supersedeRequest(
     ],
   )
   return next
+}
+
+/**
+ * 将包含天问内部恢复菜单的请求版本标记为 `SUPERSEDED`，生成面向所有者的干净 AskFirst 新版本。
+ */
+export async function supersedeForOwnerEscalationInTx(
+  c: PoolClient,
+  input: {
+    readonly current: DecisionRequest
+    readonly question: string
+    readonly options: readonly string[]
+    readonly kind?: DecisionRequest['kind']
+    readonly actionCategory?: string
+    readonly whyOwnerNeeded?: string
+    readonly now: string
+  },
+): Promise<DecisionRequest> {
+  const revision = input.current.revision + 1
+  const cleanOptions = input.options.map((text, index) => ({
+    id: `option-${index + 1}`,
+    text,
+  }))
+  const nextKind = input.kind ?? input.current.kind
+  const nextCategory = input.actionCategory ?? input.current.action_category
+  const nextMissing = input.whyOwnerNeeded
+    ? [input.whyOwnerNeeded]
+    : [...input.current.missing_information]
+  const nextDraft: DecisionRequest = {
+    ...input.current,
+    revision,
+    idempotency_key: `managed-decision:${input.current.id}:r${revision}`,
+    kind: nextKind,
+    question: input.question,
+    options: cleanOptions,
+    missing_information: nextMissing,
+    action_category: nextCategory,
+    status: 'PROCESSING',
+    created_at: input.now,
+  }
+  const normalizedDraft = {
+    ...nextDraft,
+    input_digest: decisionRequestDigest(nextDraft),
+  }
+  await c.query(
+    `UPDATE managed_decision_request SET status='SUPERSEDED',updated_at=$3
+     WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN','RESOLVED')`,
+    [input.current.id, input.current.revision, input.now],
+  )
+  await c.query(
+    `INSERT INTO managed_decision_request(
+      id, revision, idempotency_key, project_id, repo_id,
+      managed_ticket_task_id, node_id, attempt_id,
+      decision_key, kind, question, options,
+      suggested_option_id, constraints, missing_information, impact,
+      action_category, workflow_digest, observed_memory_epoch, input_digest,
+      status, expires_at, created_at, updated_at
+    ) VALUES(
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb,
+      $15::jsonb,$16::jsonb,$17,$18,$19,$20,$21,$22,$23,$23
+    )`,
+    [
+      normalizedDraft.id,
+      normalizedDraft.revision,
+      normalizedDraft.idempotency_key,
+      normalizedDraft.project_id,
+      normalizedDraft.repo_id,
+      normalizedDraft.managed_ticket_task_id ?? null,
+      normalizedDraft.node_id ?? null,
+      normalizedDraft.attempt_id ?? null,
+      normalizedDraft.decision_key,
+      normalizedDraft.kind,
+      normalizedDraft.question,
+      JSON.stringify(normalizedDraft.options),
+      null,
+      JSON.stringify(normalizedDraft.constraints),
+      JSON.stringify(normalizedDraft.missing_information),
+      JSON.stringify(normalizedDraft.impact),
+      normalizedDraft.action_category,
+      normalizedDraft.workflow_digest ?? null,
+      normalizedDraft.observed_memory_epoch ?? null,
+      normalizedDraft.input_digest,
+      normalizedDraft.status,
+      normalizedDraft.expires_at ?? null,
+      normalizedDraft.created_at,
+    ],
+  )
+  const persisted = await requestBody(c, normalizedDraft.id, normalizedDraft.revision)
+  if (persisted === null) throw makeError('NOT_FOUND', '所有者升级 decision request 无法回读')
+  return persisted
 }
 
 export interface ManagedTicketDecisionInput {
@@ -1236,14 +1333,21 @@ export async function escalateDecisionRequestInTx(
   )
   if (updated.rowCount !== 1) throw makeError('CONFLICT', 'decision request 已结束')
   if (request.managed_ticket_task_id !== undefined) {
+    const cleanSpec = isInternalSupervisoryMenuOptions(request.options)
+      ? buildCleanOwnerEscalationSpec({
+          currentActionCategory: request.action_category,
+          currentQuestion: request.question,
+          operatorSummary: reason,
+        })
+      : null
     await enqueueManagedTicketWriteback(c, {
       ticketTaskId: request.managed_ticket_task_id,
       event: 'waiting_human',
       now,
       requestId: request.id,
       revision: request.revision,
-      question: request.question,
-      options: request.options.map((o) => o.text),
+      question: cleanSpec?.question ?? request.question,
+      options: cleanSpec?.options ?? request.options.map((o) => o.text),
       rationale: reason,
     })
   }

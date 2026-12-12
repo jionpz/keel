@@ -124,6 +124,125 @@ export function optionForAction(
   return request.options.find((opt) => opt.text.startsWith(`${action}:`))
 }
 
+const SUPERVISORY_ACTION_PREFIX_SET = new Set<string>(
+  SUPERVISORY_OPTIONS.map((item) => `${item.action}:`),
+)
+
+/** 判断单个选项文本是否属于天问内部 14 个技术恢复菜单项。 */
+export function isInternalSupervisoryOptionText(text: string): boolean {
+  const trimmed = text.trim()
+  for (const prefix of SUPERVISORY_ACTION_PREFIX_SET) {
+    if (trimmed === prefix.slice(0, -1) || trimmed.startsWith(prefix)) {
+      return true
+    }
+  }
+  return false
+}
+
+/** 判断选项列表是否包含天问内部恢复技术菜单，禁止原样暴露给所有者或 UI/写回通道。 */
+export function isInternalSupervisoryMenuOptions(
+  options: ReadonlyArray<string | { readonly text?: string; readonly label?: string }>,
+): boolean {
+  if (options.length === 0) return false
+  let matched = 0
+  for (const item of options) {
+    const text = typeof item === 'string' ? item : (item.text ?? item.label ?? '')
+    if (text !== '' && isInternalSupervisoryOptionText(text)) {
+      matched += 1
+    }
+  }
+  return matched >= 2 || (options.length === 1 && matched === 1)
+}
+
+export interface CleanOwnerEscalationSpec {
+  readonly question: string
+  readonly options: readonly string[]
+  readonly whyOwnerNeeded: string
+  readonly kind: 'clarification' | 'preference' | 'recovery' | 'budget'
+  readonly actionCategory: string
+}
+
+export function buildCleanOwnerEscalationSpec(input: {
+  readonly currentActionCategory: string
+  readonly currentQuestion: string
+  readonly operatorSummary?: string | null
+  readonly rationale?: string | null
+  readonly missingAuthority?: readonly string[]
+  readonly alternatives?: readonly string[]
+  readonly ownerEscalation?: {
+    readonly kind: 'business_tradeoff' | 'authorization_or_budget' | 'credential_or_login'
+    readonly question: string
+    readonly options: readonly string[]
+    readonly why_owner_needed: string
+  } | null
+}): CleanOwnerEscalationSpec {
+  const esc = input.ownerEscalation
+  if (esc !== undefined && esc !== null) {
+    const sanitized = esc.options
+      .map((item) => item.trim())
+      .filter((item) => item !== '' && !isInternalSupervisoryOptionText(item))
+      .slice(0, 4)
+    if (sanitized.length >= 2) {
+      return {
+        question: esc.question.trim(),
+        options: sanitized,
+        whyOwnerNeeded: esc.why_owner_needed.trim(),
+        kind:
+          esc.kind === 'authorization_or_budget'
+            ? 'budget'
+            : esc.kind === 'business_tradeoff'
+              ? 'preference'
+              : 'clarification',
+        actionCategory: `owner_${esc.kind}`,
+      }
+    }
+  }
+
+  const cleanSummary =
+    input.operatorSummary?.trim() ||
+    input.rationale?.trim().split('\n')[0]?.slice(0, 360) ||
+    input.currentQuestion.trim()
+  const missingAuth = (input.missingAuthority ?? []).map((item) => item.trim()).filter(Boolean)
+  const cleanAlts = (input.alternatives ?? [])
+    .map((item) => item.trim())
+    .filter((item) => item !== '' && !isInternalSupervisoryOptionText(item))
+
+  const options: string[] = []
+  for (const alt of cleanAlts) {
+    if (!options.includes(alt)) options.push(alt.slice(0, 480))
+    if (options.length >= 2) break
+  }
+  if (options.length === 0) {
+    options.push(
+      missingAuth.length > 0
+        ? '已补充所需授权或配置，允许继续执行'
+        : '确认已按业务目标完成处置，允许继续执行',
+    )
+  }
+  if (!options.some((opt) => /^(?:停止|取消|放弃|stop|cancel|reject)/i.test(opt))) {
+    options.push('取消并停止当前任务（拒绝本次变更）')
+  }
+
+  const whyOwnerNeeded =
+    missingAuth[0] ??
+    input.operatorSummary?.trim() ??
+    '存在需项目所有者明确授权、补充凭据或拍板的业务取舍。'
+  const category =
+    input.currentActionCategory === 'supervisor_recovery'
+      ? missingAuth.length > 0
+        ? 'owner_authorization_or_budget'
+        : 'owner_decision'
+      : input.currentActionCategory
+
+  return {
+    question: cleanSummary.slice(0, 4000),
+    options: options.slice(0, 4),
+    whyOwnerNeeded: whyOwnerNeeded.slice(0, 1000),
+    kind: missingAuth.length > 0 ? 'budget' : 'clarification',
+    actionCategory: category,
+  }
+}
+
 export function inferInitialFaultClass(
   anomaly: LivenessAnomalyKind,
   errorCode: string,
