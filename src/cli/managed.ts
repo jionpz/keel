@@ -8,6 +8,7 @@ import {
 } from '../control/managed/action-gateway.js'
 import { listActions, retryAction } from '../control/managed/action-store.js'
 import {
+  type ExpectedSourceIssueInput,
   evaluateAutonomyProductionReadiness,
   formatAutonomyReportText,
   formatAutonomyTrialReportMarkdown,
@@ -296,7 +297,7 @@ action-checks [--task TASK_UUID] [--id TARGET_UUID]
 action-check-reobserve TARGET_UUID [--request UUID --revision N --option OPTION]
 rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--statement TEXT] [--valid-from TIME] [--valid-until TIME] [--supersedes UUID]
 supervise-once [--task TASK_UUID] [--repo REPO_UUID] [--harness NAME]
-autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--runtime-version VER] [--runtime-digest DIGEST] [--json] [--markdown]
+autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--runtime-version VER] [--runtime-digest DIGEST] [--source-issues FILE] [--json] [--markdown]
 systemic-list [--active-only]
 upgrade-status [--limit N] [--id UPGRADE_UUID]
 upgrade-run-once [--policy FILE] [--install-root DIR]
@@ -788,6 +789,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
             'runtime-version',
             'runtime-digest',
             'slo-hours',
+            'source-issues',
             'json',
             'markdown',
           ],
@@ -807,6 +809,15 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
           sloHoursRaw === undefined
             ? undefined
             : positiveInteger(sloHoursRaw, '--slo-hours') * 3_600_000
+        const sourceIssuesPath = optional(flags, 'source-issues')
+        let expectedSourceIssues: readonly ExpectedSourceIssueInput[] | undefined
+        if (sourceIssuesPath !== undefined) {
+          const rawJson: unknown = JSON.parse(readFileSync(sourceIssuesPath, 'utf8'))
+          if (!Array.isArray(rawJson)) {
+            throw new Error('--source-issues 文件必须为 JSON 数组')
+          }
+          expectedSourceIssues = rawJson as ExpectedSourceIssueInput[]
+        }
         const report = await evaluateAutonomyProductionReadiness({
           ...(repoId === undefined ? {} : { repoId }),
           ...(since === undefined ? {} : { since }),
@@ -815,6 +826,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
           ...(runtimeVersion === undefined ? {} : { runtimeVersion }),
           ...(runtimeDigest === undefined ? {} : { runtimeDigest }),
           ...(defaultDeliverySloMs === undefined ? {} : { defaultDeliverySloMs }),
+          ...(expectedSourceIssues === undefined ? {} : { expectedSourceIssues }),
         })
         if (flags.has('json')) {
           printJson(report)

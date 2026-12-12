@@ -1181,7 +1181,10 @@ export async function recordObligationEvidenceInTx(
 export function projectObligationCoverage(
   obligation: RequirementObligationEntry,
   currentLedgerRevision: number,
-  validEvidenceByNodeId?: ReadonlyMap<string, readonly ManagedWorkflowEvidence[]>,
+  validEvidenceByNodeId?: ReadonlyMap<
+    string,
+    ReadonlyArray<Pick<ManagedWorkflowEvidence, 'status' | 'evidence_digest'>>
+  >,
 ): RequirementObligationView {
   if (obligation.status === 'SUPERSEDED') {
     return { ...obligation, coverage_status: 'UNCOVERED' }
