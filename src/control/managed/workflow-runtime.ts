@@ -35,16 +35,9 @@ import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { readRepoVerification } from '../project-verification.js'
-import {
-  deriveRepoOwnerBudgetCaps,
-  evaluateOwnerBudgetGate,
-  OWNER_BUDGET_EXHAUSTED_PREFIX,
-} from './adaptive-rescue-policy.js'
+import { OWNER_BUDGET_EXHAUSTED_PREFIX } from './adaptive-rescue-policy.js'
 import { computeIntakeAutonomyCohortInTx } from './autonomy-evaluation.js'
-import {
-  readRepoDelegationPoliciesInTx,
-  readRootWorkflowBudgetUsageInTx,
-} from './budget-evidence.js'
+import { reserveRootDispatchBudgetInTx, settleRootDispatchBudgetInTx } from './budget-evidence.js'
 import { ticketHasBoundCheckTarget } from './check-store.js'
 import { computeInfraBackoffSeconds } from './infra-backoff.js'
 import {
@@ -954,6 +947,7 @@ export async function tickManagedWorkflow(
     if (isMirror && dirname(planPath) !== claim.workflow.worktree_root) {
       return finish('PAUSED', 'workspace_error', 'WORKSPACE_ERROR: 规划临时工作区路径非法')
     }
+    let planBudgetReservationId: string | null = null
     try {
       if (isMirror) {
         await rm(planPath, { recursive: true, force: true })
@@ -970,29 +964,68 @@ export async function tickManagedWorkflow(
           return finish('PAUSED', 'workspace_error', formatWorkflowError(cloned.error))
         }
       }
-      const ownerBudgetPause = await asRole('keel_control', async (c) => {
-        const policies = await readRepoDelegationPoliciesInTx(c, claim.workflow.repo_id)
-        const caps = deriveRepoOwnerBudgetCaps(policies, new Date().toISOString())
-        if (caps.maxCostUsd === null && caps.maxTokens === null) return null
-        const usage = await readRootWorkflowBudgetUsageInTx(c, { workflowId: claim.workflow.id })
-        const gate = evaluateOwnerBudgetGate(caps, usage)
-        return gate.exhausted ? gate : null
+      const planNow = new Date().toISOString()
+      const budgetReservation = await asRole('keel_control', async (c) => {
+        const repoRow = (
+          await c.query<{ autonomy_preset: string }>(
+            'SELECT autonomy_preset FROM repo WHERE id=$1',
+            [claim.workflow.repo_id],
+          )
+        ).rows[0]
+        return reserveRootDispatchBudgetInTx(c, {
+          workflowId: claim.workflow.id,
+          repoId: claim.workflow.repo_id,
+          consumer: 'workflow_plan',
+          leaseToken: claim.token,
+          leaseSeconds: managedExecutionLeaseSeconds(worker.maxRunMs),
+          now: planNow,
+          checkRevocation: repoRow?.autonomy_preset === 'high_autonomy',
+        })
       })
-      if (ownerBudgetPause !== null) {
+      if (budgetReservation.kind === 'policy_revoked') {
         return finish(
           'PAUSED',
           'plan_failed',
-          `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${ownerBudgetPause.detail}`,
+          `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${budgetReservation.reason}`,
           {},
           {
             decrementAttempt: true,
             eventPayload: {
               code: 'OWNER_BUDGET_EXHAUSTED',
-              dimension: ownerBudgetPause.dimension,
+              dimension: 'policy_revoked',
             },
           },
         )
       }
+      if (budgetReservation.kind === 'exhausted') {
+        return finish(
+          'PAUSED',
+          'plan_failed',
+          `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${budgetReservation.gate.detail}`,
+          {},
+          {
+            decrementAttempt: true,
+            eventPayload: {
+              code: 'OWNER_BUDGET_EXHAUSTED',
+              dimension: budgetReservation.gate.dimension,
+            },
+          },
+        )
+      }
+      if (budgetReservation.kind === 'deferred_in_flight') {
+        const retryAfter = new Date(Date.now() + 10_000).toISOString()
+        return finish(
+          'ROUTING',
+          'plan_backoff',
+          budgetReservation.reason,
+          {},
+          {
+            decrementAttempt: true,
+            eventPayload: { retryAfter, budgetDeferredInFlight: true },
+          },
+        )
+      }
+      planBudgetReservationId = budgetReservation.reservationId
       const context = await buildPlanContext(claim.workflow, routePackage, planPath)
       if (context.total_tokens > 60000)
         return finish(
@@ -1068,6 +1101,15 @@ export async function tickManagedWorkflow(
         action: 'planned',
       })
     } finally {
+      if (planBudgetReservationId !== null) {
+        await asRole('keel_control', (c) =>
+          settleRootDispatchBudgetInTx(c, {
+            reservationId: planBudgetReservationId,
+            workflowId: claim.workflow.id,
+            outcome: 'plan_settled',
+          }),
+        ).catch(() => undefined)
+      }
       if (isMirror) await rm(planPath, { recursive: true, force: true }).catch(() => undefined)
     }
   }

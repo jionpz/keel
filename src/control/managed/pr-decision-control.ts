@@ -10,7 +10,7 @@ import { enqueueManagedTicketWriteback } from '../issue-writeback.js'
 import { sanitizeReviewCommentBody } from '../review-marker.js'
 import { authorizeAction } from './action-authorization.js'
 import { enqueueMergeActionIntent, getManagedActionTask, getRepoBinding } from './action-store.js'
-import { readTaskAvailableEvidence, readTaskBudgetUsage } from './budget-evidence.js'
+import { readRootWorkflowBudgetUsageInTx, readTaskAvailableEvidence } from './budget-evidence.js'
 import {
   listDelegationPoliciesInTx,
   openDecisionRequestForTicket,
@@ -418,7 +418,10 @@ export async function resolveManagedPrDecision(
           approvedReviewEvidenceDigest = review.value.evidenceDigest
 
           const policies = await listDelegationPoliciesInTx(c, taskRow.repo_id)
-          const usage = await readTaskBudgetUsage(c, taskRow.id)
+          const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+            taskId: taskRow.id,
+            now: input.now,
+          })
           const availableEvidence = await readTaskAvailableEvidence(c, {
             taskId: taskRow.id,
             headSha: input.headSha,
@@ -432,7 +435,7 @@ export async function resolveManagedPrDecision(
               reversibility: 'partially_reversible',
               affected_resources: [repo.remote_url, `base:${repo.default_branch}`],
               attempts: 0,
-              usage: { tokens: usage.tokens, cost_usd: usage.cost_usd },
+              usage: { tokens: rootUsage.tokens, cost_usd: rootUsage.costUsd },
               available_evidence: availableEvidence,
               now: input.now,
             },

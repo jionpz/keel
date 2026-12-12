@@ -1,7 +1,15 @@
+import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import type { ManagedTicketStageRecord, ManagedTicketTask } from '../../contracts/managed.js'
 import type { Usage } from '../../contracts/types.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
+import {
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
+  hasExplicitOwnerBudgetCap,
+  type OwnerBudgetGateResult,
+  type RepoOwnerBudgetCaps,
+} from './adaptive-rescue-policy.js'
 import type { VerifiedObservedFact } from './decision-acceptor.js'
 import { verifyStageEvidenceRecord } from './execution-identity.js'
 
@@ -21,6 +29,14 @@ export interface RootWorkflowBudgetUsage {
   readonly hasObservableTokens: boolean
   readonly hasUnobservableTokens: boolean
   readonly tokens: number | null
+  readonly knownAttempts: number
+  readonly activeReservedCostUsd: number
+  readonly activeReservedTokens: number
+  readonly activeReservationCount: number
+  readonly expiredReservationCount: number
+  readonly observedSampleCostUsd: number | null
+  readonly observedSampleTokens: number | null
+  readonly ownerHardDeadlineAt: string | null
 }
 
 const SHA256 = /^[a-f0-9]{64}$/
@@ -260,8 +276,10 @@ export async function readRepoDelegationPoliciesInTx(
 /** 汇总原始根工作流及其全部拆票/扩圈子工作流、救援与重规划累计消耗（跨重试/重启/换模型不清零）。 */
 export async function readRootWorkflowBudgetUsageInTx(
   c: PoolClient,
-  input: { readonly taskId?: string; readonly workflowId?: string },
+  input: { readonly taskId?: string; readonly workflowId?: string; readonly now?: string },
 ): Promise<RootWorkflowBudgetUsage> {
+  const nowIso = input.now ?? new Date().toISOString()
+  const nowMs = Date.parse(nowIso)
   const rootWorkflowId = await resolveRootWorkflowIdInTx(c, input)
   let workflowIds: string[] = []
   const taskIdSet = new Set<string>()
@@ -299,7 +317,109 @@ export async function readRootWorkflowBudgetUsageInTx(
 
   const acc = createUsageAccumulator()
   const taskIds = [...taskIdSet]
+  let knownAttempts = 0
+  let ownerHardDeadlineAt: string | null = null
+  let ownerHardDeadlineMs = Number.POSITIVE_INFINITY
+  const liveTaskLeases = new Map<string, string>()
+
+  let maxStageCostSample: number | null = null
+  let maxStageTokenSample: number | null = null
+  let maxOtherCostSample: number | null = null
+  let maxOtherTokenSample: number | null = null
+
+  const trackSample = (usage: unknown, isStage: boolean) => {
+    const rec = objectRecord(usage)
+    if (rec === null) return
+    const typed = rec as Partial<Usage>
+    if (
+      typeof typed.cost_usd === 'number' &&
+      Number.isFinite(typed.cost_usd) &&
+      typed.cost_usd > 0 &&
+      typed.cost_basis !== 'unavailable'
+    ) {
+      if (isStage) {
+        maxStageCostSample =
+          maxStageCostSample === null
+            ? typed.cost_usd
+            : Math.max(maxStageCostSample, typed.cost_usd)
+      } else {
+        maxOtherCostSample =
+          maxOtherCostSample === null
+            ? typed.cost_usd
+            : Math.max(maxOtherCostSample, typed.cost_usd)
+      }
+    }
+    if (
+      typeof typed.tokens_in === 'number' &&
+      Number.isFinite(typed.tokens_in) &&
+      typed.tokens_in >= 0 &&
+      typeof typed.tokens_out === 'number' &&
+      Number.isFinite(typed.tokens_out) &&
+      typed.tokens_out >= 0
+    ) {
+      const total = typed.tokens_in + typed.tokens_out
+      if (total > 0) {
+        if (isStage) {
+          maxStageTokenSample =
+            maxStageTokenSample === null ? total : Math.max(maxStageTokenSample, total)
+        } else {
+          maxOtherTokenSample =
+            maxOtherTokenSample === null ? total : Math.max(maxOtherTokenSample, total)
+        }
+      }
+    }
+  }
+
+  const reservationEvents: Array<{
+    readonly type: string
+    readonly payload: Record<string, unknown>
+    readonly taskId?: string
+    readonly workflowId?: string
+  }> = []
+
   if (taskIds.length > 0) {
+    const taskMetaRows = await c.query<{
+      id: string
+      status: string
+      attempts: number
+      lease_token: string | null
+      lease_until: Date | string | null
+      handoff: unknown
+    }>(
+      `SELECT id, status, attempts, lease_token, lease_until, handoff
+       FROM managed_ticket_task
+       WHERE id = ANY($1::uuid[])`,
+      [taskIds],
+    )
+    for (const row of taskMetaRows.rows) {
+      knownAttempts += Number(row.attempts ?? 0)
+      const leaseUntilMs =
+        row.lease_until instanceof Date
+          ? row.lease_until.getTime()
+          : typeof row.lease_until === 'string'
+            ? Date.parse(row.lease_until)
+            : Number.NaN
+      const leaseAlive =
+        row.status === 'RUNNING' &&
+        typeof row.lease_token === 'string' &&
+        (!Number.isFinite(leaseUntilMs) || !Number.isFinite(nowMs) || leaseUntilMs > nowMs)
+      if (leaseAlive && row.lease_token !== null) {
+        liveTaskLeases.set(row.id, row.lease_token)
+      }
+      const handoffObj = objectRecord(row.handoff)
+      const rawDeadline =
+        typeof handoffObj?.owner_hard_deadline_at === 'string'
+          ? handoffObj.owner_hard_deadline_at.trim()
+          : ''
+      if (rawDeadline !== '') {
+        const ms = Date.parse(rawDeadline)
+        if (Number.isFinite(ms) && ms < ownerHardDeadlineMs) {
+          ownerHardDeadlineMs = ms
+          ownerHardDeadlineAt = rawDeadline
+        }
+      }
+    }
+
     const stageRows = await c.query<{ status: string; error: string | null; usage: unknown }>(
       `SELECT status, error, usage
        FROM managed_ticket_stage
@@ -308,6 +428,9 @@ export async function readRootWorkflowBudgetUsageInTx(
     )
     for (const row of stageRows.rows) {
       accumulateStageUsage(acc, row, { isStageRow: true })
+      if (row.status === 'SUCCEEDED' || row.status === 'FAILED' || row.status === 'MUST_STOP') {
+        trackSample(row.usage, true)
+      }
     }
     const decisionUsageRows = await c.query<{ usage: unknown }>(
       `SELECT payload->'usage' AS usage
@@ -322,10 +445,58 @@ export async function readRootWorkflowBudgetUsageInTx(
     )
     for (const row of decisionUsageRows.rows) {
       accumulateStageUsage(acc, { usage: row.usage }, { isStageRow: false })
+      trackSample(row.usage, false)
+    }
+
+    const ticketBudgetEvRows = await c.query<{
+      task_id: string
+      type: string
+      payload: unknown
+    }>(
+      `SELECT task_id, type, payload
+       FROM managed_ticket_event
+       WHERE task_id = ANY($1::uuid[])
+         AND type IN ('ManagedBudgetReserved', 'ManagedBudgetSettled')
+       ORDER BY seq ASC`,
+      [taskIds],
+    )
+    for (const row of ticketBudgetEvRows.rows) {
+      const payload = objectRecord(row.payload)
+      if (payload !== null) {
+        reservationEvents.push({ type: row.type, payload, taskId: row.task_id })
+      }
     }
   }
 
+  const liveWorkflowLeases = new Map<string, string>()
   if (workflowIds.length > 0) {
+    const wfMetaRows = await c.query<{
+      id: string
+      status: string
+      lease_token: string | null
+      lease_until: Date | string | null
+    }>(
+      `SELECT id, status, lease_token, lease_until
+       FROM managed_workflow
+       WHERE id = ANY($1::uuid[])`,
+      [workflowIds],
+    )
+    for (const row of wfMetaRows.rows) {
+      const leaseUntilMs =
+        row.lease_until instanceof Date
+          ? row.lease_until.getTime()
+          : typeof row.lease_until === 'string'
+            ? Date.parse(row.lease_until)
+            : Number.NaN
+      if (
+        row.status === 'ROUTING' &&
+        typeof row.lease_token === 'string' &&
+        (!Number.isFinite(leaseUntilMs) || !Number.isFinite(nowMs) || leaseUntilMs > nowMs)
+      ) {
+        liveWorkflowLeases.set(row.id, row.lease_token)
+      }
+    }
+
     const planUsageRows = await c.query<{ usage: unknown }>(
       `SELECT payload->'usage' AS usage
        FROM managed_workflow_event
@@ -339,7 +510,84 @@ export async function readRootWorkflowBudgetUsageInTx(
     )
     for (const row of planUsageRows.rows) {
       accumulateStageUsage(acc, { usage: row.usage }, { isStageRow: false })
+      trackSample(row.usage, false)
     }
+
+    const wfBudgetEvRows = await c.query<{
+      workflow_id: string
+      type: string
+      payload: unknown
+    }>(
+      `SELECT workflow_id, type, payload
+       FROM managed_workflow_event
+       WHERE workflow_id = ANY($1::uuid[])
+         AND type IN ('ManagedBudgetReserved', 'ManagedBudgetSettled')
+       ORDER BY seq ASC`,
+      [workflowIds],
+    )
+    for (const row of wfBudgetEvRows.rows) {
+      const payload = objectRecord(row.payload)
+      if (payload !== null) {
+        reservationEvents.push({ type: row.type, payload, workflowId: row.workflow_id })
+      }
+    }
+  }
+
+  const settledIds = new Set<string>()
+  for (const ev of reservationEvents) {
+    if (ev.type === 'ManagedBudgetSettled' && typeof ev.payload.reservationId === 'string') {
+      settledIds.add(ev.payload.reservationId)
+    }
+  }
+
+  let activeReservedCostUsd = 0
+  let activeReservedTokens = 0
+  let activeReservationCount = 0
+  let expiredReservationCount = 0
+
+  for (const ev of reservationEvents) {
+    if (ev.type !== 'ManagedBudgetReserved') continue
+    const reservationId =
+      typeof ev.payload.reservationId === 'string' ? ev.payload.reservationId : null
+    if (reservationId === null || settledIds.has(reservationId)) continue
+
+    const expiresAt = typeof ev.payload.expiresAt === 'string' ? ev.payload.expiresAt : ''
+    const expiresMs = Date.parse(expiresAt)
+    if (Number.isFinite(nowMs) && (!Number.isFinite(expiresMs) || expiresMs <= nowMs)) {
+      expiredReservationCount += 1
+      continue
+    }
+
+    const consumer = typeof ev.payload.consumer === 'string' ? ev.payload.consumer : ''
+    const leaseToken = typeof ev.payload.leaseToken === 'string' ? ev.payload.leaseToken : null
+    if (consumer === 'ticket_stage' && ev.taskId !== undefined && leaseToken !== null) {
+      if (liveTaskLeases.get(ev.taskId) !== leaseToken) {
+        expiredReservationCount += 1
+        continue
+      }
+    }
+    if (consumer === 'workflow_plan' && ev.workflowId !== undefined && leaseToken !== null) {
+      if (liveWorkflowLeases.get(ev.workflowId) !== leaseToken) {
+        expiredReservationCount += 1
+        continue
+      }
+    }
+
+    const holdCost =
+      typeof ev.payload.holdCostUsd === 'number' &&
+      Number.isFinite(ev.payload.holdCostUsd) &&
+      ev.payload.holdCostUsd > 0
+        ? ev.payload.holdCostUsd
+        : 0
+    const holdTokens =
+      typeof ev.payload.holdTokens === 'number' &&
+      Number.isFinite(ev.payload.holdTokens) &&
+      ev.payload.holdTokens > 0
+        ? Math.trunc(ev.payload.holdTokens)
+        : 0
+    activeReservedCostUsd = Number((activeReservedCostUsd + holdCost).toFixed(6))
+    activeReservedTokens += holdTokens
+    activeReservationCount += 1
   }
 
   const knownCostUsd = Number(acc.knownCostUsd.toFixed(6))
@@ -348,11 +596,308 @@ export async function readRootWorkflowBudgetUsageInTx(
     knownCostUsd,
     hasObservableCost: acc.hasObservableCost,
     hasUnobservableCost: acc.hasUnobservableCost,
-    costUsd: acc.hasUnobservableCost ? null : acc.hasObservableCost ? knownCostUsd : null,
+    costUsd: acc.hasUnobservableCost ? null : knownCostUsd,
     knownTokens: acc.knownTokens,
     hasObservableTokens: acc.hasObservableTokens,
     hasUnobservableTokens: acc.hasUnobservableTokens,
-    tokens: acc.hasUnobservableTokens ? null : acc.hasObservableTokens ? acc.knownTokens : null,
+    tokens: acc.hasUnobservableTokens ? null : acc.knownTokens,
+    knownAttempts,
+    activeReservedCostUsd,
+    activeReservedTokens,
+    activeReservationCount,
+    expiredReservationCount,
+    observedSampleCostUsd: maxStageCostSample ?? maxOtherCostSample,
+    observedSampleTokens: maxStageTokenSample ?? maxOtherTokenSample,
+    ownerHardDeadlineAt,
+  }
+}
+
+export type RootBudgetReservationResult =
+  | {
+      readonly kind: 'unbounded'
+      readonly reservationId: null
+      readonly usage: RootWorkflowBudgetUsage
+      readonly caps: RepoOwnerBudgetCaps
+    }
+  | {
+      readonly kind: 'reserved'
+      readonly reservationId: string
+      readonly holdCostUsd: number
+      readonly holdTokens: number
+      readonly expiresAt: string
+      readonly usage: RootWorkflowBudgetUsage
+      readonly caps: RepoOwnerBudgetCaps
+    }
+  | {
+      readonly kind: 'exhausted'
+      readonly gate: Extract<OwnerBudgetGateResult, { exhausted: true }>
+      readonly usage: RootWorkflowBudgetUsage
+      readonly caps: RepoOwnerBudgetCaps
+    }
+  | {
+      readonly kind: 'deferred_in_flight'
+      readonly reason: string
+      readonly usage: RootWorkflowBudgetUsage
+      readonly caps: RepoOwnerBudgetCaps
+    }
+  | {
+      readonly kind: 'policy_revoked'
+      readonly reason: string
+      readonly usage: RootWorkflowBudgetUsage
+      readonly caps: RepoOwnerBudgetCaps
+    }
+
+function computeDispatchHoldAmounts(input: {
+  readonly caps: RepoOwnerBudgetCaps
+  readonly usage: RootWorkflowBudgetUsage
+  readonly defaultCostHoldUsd?: number
+  readonly defaultTokensHold?: number
+}): { readonly holdCostUsd: number; readonly holdTokens: number } {
+  const { caps, usage } = input
+  let holdCostUsd = 0
+  if (caps.maxCostUsd !== null && caps.maxCostUsd > 0) {
+    const baselineCostHold =
+      input.defaultCostHoldUsd !== undefined && input.defaultCostHoldUsd > 0
+        ? input.defaultCostHoldUsd
+        : usage.observedSampleCostUsd !== null
+          ? usage.observedSampleCostUsd
+          : Number(Math.min(0.25, Math.max(0.01, caps.maxCostUsd / 4)).toFixed(6))
+    const remainingCost = Math.max(
+      0,
+      Number((caps.maxCostUsd - usage.knownCostUsd - usage.activeReservedCostUsd).toFixed(6)),
+    )
+    // 若无在途竞争且单次样本仅略高于尾款，保留剩余尾款预留以免最后一次串行调用死锁；有并发预留时严格按基准单价扣减防超发
+    holdCostUsd =
+      usage.activeReservationCount === 0 && remainingCost > 0
+        ? Number(Math.min(baselineCostHold, remainingCost).toFixed(6))
+        : Number(Math.min(baselineCostHold, caps.maxCostUsd).toFixed(6))
+  }
+
+  let holdTokens = 0
+  if (caps.maxTokens !== null && caps.maxTokens > 0) {
+    const baselineTokenHold =
+      input.defaultTokensHold !== undefined && input.defaultTokensHold > 0
+        ? Math.trunc(input.defaultTokensHold)
+        : usage.observedSampleTokens !== null
+          ? usage.observedSampleTokens
+          : Math.min(20_000, Math.max(100, Math.ceil(caps.maxTokens / 4)))
+    const remainingTokens = Math.max(
+      0,
+      caps.maxTokens - usage.knownTokens - usage.activeReservedTokens,
+    )
+    holdTokens =
+      usage.activeReservationCount === 0 && remainingTokens > 0
+        ? Math.min(baselineTokenHold, remainingTokens)
+        : Math.min(baselineTokenHold, caps.maxTokens)
+  }
+
+  return { holdCostUsd, holdTokens }
+}
+
+/**
+ * 派发前在控制面事务内按根工作流串行预留预算（不新增数据表，复用既有事件表记录）：
+ * - 先校验已结算消耗、未知用量（禁止记零）、显式 max_attempts 与 owner_hard_deadline_at；
+ * - 若有在途并发预留导致叠加当前预留将超限，返回 `deferred_in_flight` 暂缓并发竞争者，绝不误停或超额放行；
+ * - 未配置任何所有者硬上限时返回 `unbounded`（零额外预留事件开销）。
+ */
+export async function reserveRootDispatchBudgetInTx(
+  c: PoolClient,
+  input: {
+    readonly taskId?: string
+    readonly workflowId?: string
+    readonly repoId: string
+    readonly consumer: 'ticket_stage' | 'workflow_plan' | 'tianwen_decision'
+    readonly leaseToken: string
+    readonly leaseSeconds: number
+    readonly now: string
+    readonly checkRevocation?: boolean
+    readonly defaultCostHoldUsd?: number
+    readonly defaultTokensHold?: number
+  },
+): Promise<RootBudgetReservationResult> {
+  const rootWfId = await resolveRootWorkflowIdInTx(c, {
+    ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
+    ...(input.workflowId === undefined ? {} : { workflowId: input.workflowId }),
+  })
+  const lockKey = rootWfId ?? input.workflowId ?? input.taskId ?? input.repoId
+  await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`owner_budget:${lockKey}`])
+
+  const policies = await readRepoDelegationPoliciesInTx(c, input.repoId)
+  const usage = await readRootWorkflowBudgetUsageInTx(c, {
+    ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
+    ...(input.workflowId === undefined ? {} : { workflowId: input.workflowId }),
+    now: input.now,
+  })
+  const caps = deriveRepoOwnerBudgetCaps(policies, input.now, {
+    hardDeadlineAt: usage.ownerHardDeadlineAt,
+  })
+
+  if (input.checkRevocation === true && caps.budgetedPolicyRevokedWithoutActive === true) {
+    return {
+      kind: 'policy_revoked',
+      reason: '委托策略已被所有者撤销且无有效替代版本，停止自动派发并等待人工确认',
+      usage,
+      caps,
+    }
+  }
+
+  const gate = evaluateOwnerBudgetGate(caps, usage, input.now)
+  if (gate.exhausted) {
+    return { kind: 'exhausted', gate, usage, caps }
+  }
+
+  if (!hasExplicitOwnerBudgetCap(caps)) {
+    return { kind: 'unbounded', reservationId: null, usage, caps }
+  }
+
+  const { holdCostUsd, holdTokens } = computeDispatchHoldAmounts({
+    caps,
+    usage,
+    ...(input.defaultCostHoldUsd === undefined
+      ? {}
+      : { defaultCostHoldUsd: input.defaultCostHoldUsd }),
+    ...(input.defaultTokensHold === undefined
+      ? {}
+      : { defaultTokensHold: input.defaultTokensHold }),
+  })
+
+  if (usage.activeReservationCount > 0) {
+    const projectedCost = Number(
+      (usage.knownCostUsd + usage.activeReservedCostUsd + holdCostUsd).toFixed(6),
+    )
+    if (caps.maxCostUsd !== null && caps.maxCostUsd > 0 && projectedCost > caps.maxCostUsd) {
+      return {
+        kind: 'deferred_in_flight',
+        reason: `根工作流在途预留 $${usage.activeReservedCostUsd.toFixed(4)} + 已知花费 $${usage.knownCostUsd.toFixed(4)} + 本次预留 $${holdCostUsd.toFixed(4)} 将超出上限 $${caps.maxCostUsd.toFixed(4)}，暂缓并发派发`,
+        usage,
+        caps,
+      }
+    }
+    const projectedTokens = usage.knownTokens + usage.activeReservedTokens + holdTokens
+    if (caps.maxTokens !== null && caps.maxTokens > 0 && projectedTokens > caps.maxTokens) {
+      return {
+        kind: 'deferred_in_flight',
+        reason: `根工作流在途预留 token ${usage.activeReservedTokens} + 已知 token ${usage.knownTokens} + 本次预留 ${holdTokens} 将超出上限 ${caps.maxTokens}，暂缓并发派发`,
+        usage,
+        caps,
+      }
+    }
+  }
+
+  const reservationId = randomUUID()
+  const nowMs = Date.parse(input.now)
+  const expiresAt = new Date(
+    (Number.isFinite(nowMs) ? nowMs : Date.now()) + Math.max(1, input.leaseSeconds) * 1000,
+  ).toISOString()
+  const eventPayload = {
+    reservationId,
+    rootWorkflowId: usage.rootWorkflowId,
+    consumer: input.consumer,
+    leaseToken: input.leaseToken,
+    holdCostUsd,
+    holdTokens,
+    expiresAt,
+  }
+  if (input.taskId !== undefined) {
+    await c.query(
+      `INSERT INTO managed_ticket_event(task_id, type, payload) VALUES($1, 'ManagedBudgetReserved', $2::jsonb)`,
+      [input.taskId, JSON.stringify(eventPayload)],
+    )
+  } else if (input.workflowId !== undefined) {
+    await c.query(
+      `INSERT INTO managed_workflow_event(workflow_id, type, payload) VALUES($1, 'ManagedBudgetReserved', $2::jsonb)`,
+      [input.workflowId, JSON.stringify(eventPayload)],
+    )
+  }
+
+  return {
+    kind: 'reserved',
+    reservationId,
+    holdCostUsd,
+    holdTokens,
+    expiresAt,
+    usage,
+    caps,
+  }
+}
+
+/** 幂等结算并释放指定派发预留（无预留 ID 时直接返回）。 */
+export async function settleRootDispatchBudgetInTx(
+  c: PoolClient,
+  input: {
+    readonly reservationId?: string | null
+    readonly leaseToken?: string | null
+    readonly taskId?: string
+    readonly workflowId?: string
+    readonly outcome: string
+    readonly settledAt?: string
+  },
+): Promise<void> {
+  const settledAt = input.settledAt ?? new Date().toISOString()
+  if (input.taskId !== undefined) {
+    if (input.reservationId !== undefined && input.reservationId !== null) {
+      await c.query(
+        `INSERT INTO managed_ticket_event(task_id, type, payload)
+         SELECT $1, 'ManagedBudgetSettled', $2::jsonb
+         WHERE NOT EXISTS (
+           SELECT 1 FROM managed_ticket_event
+           WHERE task_id=$1 AND type='ManagedBudgetSettled' AND payload->>'reservationId'=$3
+         )`,
+        [
+          input.taskId,
+          JSON.stringify({
+            reservationId: input.reservationId,
+            outcome: input.outcome,
+            settledAt,
+          }),
+          input.reservationId,
+        ],
+      )
+      return
+    }
+    if (input.leaseToken !== undefined && input.leaseToken !== null) {
+      await c.query(
+        `INSERT INTO managed_ticket_event(task_id, type, payload)
+         SELECT $1, 'ManagedBudgetSettled',
+                jsonb_build_object(
+                  'reservationId', r.payload->>'reservationId',
+                  'outcome', $3::text,
+                  'settledAt', $4::text
+                )
+         FROM managed_ticket_event r
+         WHERE r.task_id=$1
+           AND r.type='ManagedBudgetReserved'
+           AND r.payload->>'leaseToken'=$2
+           AND NOT EXISTS (
+             SELECT 1 FROM managed_ticket_event s
+             WHERE s.task_id=$1
+               AND s.type='ManagedBudgetSettled'
+               AND s.payload->>'reservationId' = r.payload->>'reservationId'
+           )`,
+        [input.taskId, input.leaseToken, input.outcome, settledAt],
+      )
+    }
+    return
+  }
+
+  if (input.workflowId !== undefined && input.reservationId) {
+    await c.query(
+      `INSERT INTO managed_workflow_event(workflow_id, type, payload)
+       SELECT $1, 'ManagedBudgetSettled', $2::jsonb
+       WHERE NOT EXISTS (
+         SELECT 1 FROM managed_workflow_event
+         WHERE workflow_id=$1 AND type='ManagedBudgetSettled' AND payload->>'reservationId'=$3
+       )`,
+      [
+        input.workflowId,
+        JSON.stringify({
+          reservationId: input.reservationId,
+          outcome: input.outcome,
+          settledAt,
+        }),
+        input.reservationId,
+      ],
+    )
   }
 }
 

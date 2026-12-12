@@ -441,7 +441,7 @@ export async function resetTaskForMergeBranchSync(
         `UPDATE managed_ticket_task
          SET status='READY',
              current_stage='verify',
-             max_attempts=LEAST(100, max_attempts + 1),
+             max_attempts=max_attempts + 1,
              handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
              lease_token=NULL,
              lease_until=NULL,

@@ -1599,6 +1599,19 @@ export function deriveOwnerHardBudgetCaps(input: {
   }
 }
 
+/** 判断委托规则是否约束根工作流执行/监督总尝试次数，避免把局部动作/扩圈重试上限误作全局封顶。 */
+export function isRootExecutionAttemptRule(
+  rule: DelegationPolicyVersion['rules'][number],
+): boolean {
+  if (rule.mode !== 'delegated') return false
+  return (
+    (rule.actions.includes('*') && rule.resource_selectors.includes('*')) ||
+    rule.actions.includes('supervisor_recovery') ||
+    rule.actions.includes('ticket_stage') ||
+    rule.decision_kinds.includes('budget')
+  )
+}
+
 /** 提取仓库当前有效委托策略中由所有者显式配置的最大尝试次数（未设置返回 null，不强加默认封顶）。 */
 export function deriveRepoExplicitMaxAttempts(
   allPolicies: readonly DelegationPolicyVersion[],
@@ -1607,7 +1620,7 @@ export function deriveRepoExplicitMaxAttempts(
   const activePolicies = filterActiveDelegationPolicies(allPolicies, now)
   const delegatedRules = activePolicies
     .flatMap((p) => p.rules)
-    .filter((r) => r.mode === 'delegated')
+    .filter((r) => isRootExecutionAttemptRule(r))
   let maxRuleAttempts: number | null = null
   for (const r of delegatedRules) {
     if (r.budget_limits.max_attempts !== undefined) {
@@ -1625,20 +1638,41 @@ export const OWNER_BUDGET_EXHAUSTED_PREFIX = 'OWNER_BUDGET_EXHAUSTED:'
 export interface RepoOwnerBudgetCaps {
   readonly maxCostUsd: number | null
   readonly maxTokens: number | null
+  readonly explicitMaxAttempts?: number | null
+  readonly hardDeadlineAt?: string | null
+  readonly policyRevokedWithoutActive?: boolean
+  readonly budgetedPolicyRevokedWithoutActive?: boolean
 }
 
 export type OwnerBudgetGateResult =
   | { readonly exhausted: false }
   | {
       readonly exhausted: true
-      readonly dimension: 'cost_usd' | 'tokens'
+      readonly dimension:
+        | 'cost_usd'
+        | 'tokens'
+        | 'attempts'
+        | 'deadline'
+        | 'unobservable_cost'
+        | 'unobservable_tokens'
       readonly detail: string
     }
+
+/** 返回仓库是否配置了任何需要控制面在派发前执行硬检查或预留的所有者预算边界。 */
+export function hasExplicitOwnerBudgetCap(caps: RepoOwnerBudgetCaps): boolean {
+  return (
+    caps.maxCostUsd !== null ||
+    caps.maxTokens !== null ||
+    (caps.explicitMaxAttempts ?? null) !== null ||
+    (caps.hardDeadlineAt ?? null) !== null
+  )
+}
 
 /** 提取仓库当前有效委托策略中由所有者显式配置的总预算上限（未设置时返回 null，不强加默认封顶）。 */
 export function deriveRepoOwnerBudgetCaps(
   allPolicies: readonly DelegationPolicyVersion[],
   now: string,
+  options?: { readonly hardDeadlineAt?: string | null },
 ): RepoOwnerBudgetCaps {
   const activePolicies = filterActiveDelegationPolicies(allPolicies, now)
   const delegatedRules = activePolicies
@@ -1660,35 +1694,126 @@ export function deriveRepoOwnerBudgetCaps(
           : Math.min(minTokens, r.budget_limits.max_tokens)
     }
   }
-  return { maxCostUsd: minCost, maxTokens: minTokens }
+  const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(allPolicies, now)
+  const rawDeadline = options?.hardDeadlineAt?.trim() ?? ''
+  const hardDeadlineAt = rawDeadline === '' ? null : rawDeadline
+  const policyRevokedWithoutActive =
+    allPolicies.length > 0 &&
+    activePolicies.length === 0 &&
+    allPolicies.some((p) => p.revoked_at !== undefined)
+  const budgetedPolicyRevokedWithoutActive =
+    policyRevokedWithoutActive &&
+    allPolicies.some(
+      (p) =>
+        p.revoked_at !== undefined &&
+        p.rules.some(
+          (r) =>
+            r.budget_limits.max_cost_usd !== undefined ||
+            r.budget_limits.max_tokens !== undefined ||
+            r.budget_limits.max_attempts !== undefined,
+        ),
+    )
+  return {
+    maxCostUsd: minCost,
+    maxTokens: minTokens,
+    explicitMaxAttempts,
+    hardDeadlineAt,
+    policyRevokedWithoutActive,
+    budgetedPolicyRevokedWithoutActive,
+  }
 }
 
-/** 派发前判定根工作流累计消耗是否达到所有者显式预算上限；订阅席位成本不可观测时退化为按 token 上限执行。 */
+/**
+ * 派发前判定根工作流累计消耗（含未知用量、显式尝试上限与显式截止时间）是否达到所有者硬上限；
+ * 当所有者同时配置且仅配置可观测 `max_tokens` 时允许在无 `cost_usd` 的订阅席位上按 token 上限执行，
+ * 否则对未知费用或未知 token 均不记为零，拒绝静默超支。
+ */
 export function evaluateOwnerBudgetGate(
   caps: RepoOwnerBudgetCaps,
   usage: {
     readonly knownCostUsd: number
     readonly hasObservableCost: boolean
+    readonly hasUnobservableCost?: boolean
     readonly knownTokens: number
     readonly hasObservableTokens: boolean
+    readonly hasUnobservableTokens?: boolean
+    readonly knownAttempts?: number
+    readonly activeReservedCostUsd?: number
+    readonly activeReservedTokens?: number
   },
+  nowIso?: string,
 ): OwnerBudgetGateResult {
+  if (caps.hardDeadlineAt !== undefined && caps.hardDeadlineAt !== null && nowIso !== undefined) {
+    const deadlineMs = Date.parse(caps.hardDeadlineAt)
+    const nowMs = Date.parse(nowIso)
+    if (Number.isFinite(deadlineMs) && Number.isFinite(nowMs) && nowMs >= deadlineMs) {
+      return {
+        exhausted: true,
+        dimension: 'deadline',
+        detail: `当前时间 ${nowIso} 已达到所有者显式截止时间 ${caps.hardDeadlineAt}`,
+      }
+    }
+  }
   if (
-    caps.maxCostUsd !== null &&
-    usage.hasObservableCost &&
-    usage.knownCostUsd >= caps.maxCostUsd
+    caps.explicitMaxAttempts !== undefined &&
+    caps.explicitMaxAttempts !== null &&
+    (usage.knownAttempts ?? 0) >= caps.explicitMaxAttempts
   ) {
     return {
       exhausted: true,
-      dimension: 'cost_usd',
-      detail: `原始工作流累计花费 $${usage.knownCostUsd.toFixed(4)} 已达到所有者总预算上限 $${caps.maxCostUsd.toFixed(4)}`,
+      dimension: 'attempts',
+      detail: `原始工作流累计尝试 ${usage.knownAttempts ?? 0} 次已达到所有者显式上限 ${caps.explicitMaxAttempts}`,
     }
   }
-  if (caps.maxTokens !== null && usage.hasObservableTokens && usage.knownTokens >= caps.maxTokens) {
-    return {
-      exhausted: true,
-      dimension: 'tokens',
-      detail: `原始工作流累计 token ${usage.knownTokens} 已达到所有者总预算上限 ${caps.maxTokens}`,
+
+  const effectiveCostUsd = Number(
+    (usage.knownCostUsd + (usage.activeReservedCostUsd ?? 0)).toFixed(6),
+  )
+  const effectiveTokens = usage.knownTokens + (usage.activeReservedTokens ?? 0)
+  const observableTokenFallbackValid =
+    caps.maxTokens !== null &&
+    usage.hasUnobservableTokens !== true &&
+    effectiveTokens < caps.maxTokens
+  const observableCostFallbackValid =
+    caps.maxCostUsd !== null &&
+    usage.hasUnobservableCost !== true &&
+    effectiveCostUsd < caps.maxCostUsd
+
+  if (caps.maxCostUsd !== null) {
+    if (usage.hasUnobservableCost === true && !observableTokenFallbackValid) {
+      return {
+        exhausted: true,
+        dimension: 'unobservable_cost',
+        detail:
+          caps.maxTokens !== null
+            ? '原始工作流存在成本不可观测阶段且替代 max_tokens 预算已耗尽或不可观测，禁止将未知费用记为零继续派发'
+            : '原始工作流存在成本不可观测阶段且未配置可观测的 max_tokens 替代预算，禁止将未知费用记为零继续派发；请补充 --max-tokens 或使用可计费路由',
+      }
+    }
+    if (usage.hasObservableCost && usage.knownCostUsd >= caps.maxCostUsd) {
+      return {
+        exhausted: true,
+        dimension: 'cost_usd',
+        detail: `原始工作流累计花费 $${usage.knownCostUsd.toFixed(4)} 已达到所有者总预算上限 $${caps.maxCostUsd.toFixed(4)}`,
+      }
+    }
+  }
+
+  if (caps.maxTokens !== null) {
+    if (usage.hasUnobservableTokens === true && !observableCostFallbackValid) {
+      return {
+        exhausted: true,
+        dimension: 'unobservable_tokens',
+        detail:
+          '原始工作流存在 token 不可观测阶段且未配置有效的可观测成本上限，禁止将未知用量记为零继续派发',
+      }
+    }
+    if (usage.hasObservableTokens && usage.knownTokens >= caps.maxTokens) {
+      return {
+        exhausted: true,
+        dimension: 'tokens',
+        detail: `原始工作流累计 token ${usage.knownTokens} 已达到所有者总预算上限 ${caps.maxTokens}`,
+      }
     }
   }
   return { exhausted: false }

@@ -30,7 +30,7 @@ import {
   listKnownBranchPushHeadShas,
   type RepoActionBinding,
 } from './action-store.js'
-import { readTaskBudgetUsage } from './budget-evidence.js'
+import { readRootWorkflowBudgetUsageInTx } from './budget-evidence.js'
 import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
 import {
   defaultTechnicalDecisionExpiresAt,
@@ -319,7 +319,7 @@ async function checkDeliveryAuthorizationForDrift(
   }
 
   const policies = await listDelegationPoliciesInTx(c, task.repo_id)
-  const usage = await readTaskBudgetUsage(c, task.id)
+  const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: task.id, now })
   const pushAuth = authorizeAction(
     {
       project_id: task.repo_id,
@@ -332,7 +332,7 @@ async function checkDeliveryAuthorizationForDrift(
         `base:${repoBinding.default_branch}`,
       ],
       attempts: Math.max(1, task.attempts),
-      usage: { tokens: usage.tokens, cost_usd: usage.cost_usd },
+      usage: { tokens: rootUsage.tokens, cost_usd: rootUsage.costUsd },
       available_evidence: ['diff', 'verify', 'review', 'checks'],
       now,
     },
@@ -348,7 +348,7 @@ async function checkDeliveryAuthorizationForDrift(
             reversibility: 'partially_reversible',
             affected_resources: [repoBinding.remote_url, `base:${repoBinding.default_branch}`],
             attempts: Math.max(1, task.attempts),
-            usage: { tokens: usage.tokens, cost_usd: usage.cost_usd },
+            usage: { tokens: rootUsage.tokens, cost_usd: rootUsage.costUsd },
             available_evidence: ['diff', 'verify', 'review', 'checks'],
             now,
           },

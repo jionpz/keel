@@ -15,8 +15,13 @@ import {
 } from '../issue-writeback.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import {
+  deriveRepoExplicitMaxAttempts,
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
+} from './adaptive-rescue-policy.js'
+import {
+  readRootWorkflowBudgetUsageInTx,
   readTaskAvailableEvidence,
-  readTaskBudgetUsage,
   readTaskObservedFacts,
 } from './budget-evidence.js'
 import {
@@ -174,6 +179,7 @@ export async function submitTianwenProposalInTx(
 async function acceptanceEvidenceForRequest(
   c: PoolClient,
   request: DecisionRequest,
+  now?: string,
 ): Promise<{
   readonly observed_facts: readonly VerifiedObservedFact[]
   readonly budget_usage?: DecisionBudgetUsage
@@ -181,30 +187,70 @@ async function acceptanceEvidenceForRequest(
 }> {
   if (request.managed_ticket_task_id === undefined) return { observed_facts: [] }
   const taskId = request.managed_ticket_task_id
-  const [observed_facts, budget_usage, available_evidence] = await Promise.all([
+  const [observed_facts, rootUsage, available_evidence] = await Promise.all([
     readTaskObservedFacts(c, taskId, request.project_id),
-    readTaskBudgetUsage(c, taskId),
+    readRootWorkflowBudgetUsageInTx(c, { taskId, ...(now === undefined ? {} : { now }) }),
     readTaskAvailableEvidence(c, { taskId }),
   ])
-  return { observed_facts, budget_usage, available_evidence }
+  return {
+    observed_facts,
+    budget_usage: {
+      attempts: rootUsage.knownAttempts,
+      tokens: rootUsage.tokens,
+      cost_usd: rootUsage.costUsd,
+    },
+    available_evidence,
+  }
 }
 
 async function controlForRequest(
   c: PoolClient,
   request: DecisionRequest,
+  policies: Awaited<ReturnType<typeof currentPolicies>>,
+  now: string,
+  options?: { readonly forRecheck?: boolean },
 ): Promise<DecisionAcceptanceControl> {
   if (request.managed_ticket_task_id !== undefined) {
     const task = (
-      await c.query<{ status: string; attempts: number; max_attempts: number }>(
-        'SELECT status, attempts, max_attempts FROM managed_ticket_task WHERE id=$1 FOR SHARE',
+      await c.query<{
+        status: string
+        attempts: number
+        max_attempts: number
+        repo_id: string
+      }>(
+        'SELECT status, attempts, max_attempts, repo_id FROM managed_ticket_task WHERE id=$1 FOR SHARE',
         [request.managed_ticket_task_id],
       )
     ).rows[0]
     if (task === undefined) throw new Error('decision request 引用的 managed ticket task 不存在')
+    const repoRow = (
+      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+        task.repo_id,
+      ])
+    ).rows[0]
+    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+    const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+      taskId: request.managed_ticket_task_id,
+      now,
+    })
+    const ownerCaps = deriveRepoOwnerBudgetCaps(policies, now, {
+      hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
+    })
+    const gate = evaluateOwnerBudgetGate(
+      options?.forRecheck === true &&
+        ownerCaps.explicitMaxAttempts !== undefined &&
+        ownerCaps.explicitMaxAttempts !== null
+        ? { ...ownerCaps, explicitMaxAttempts: ownerCaps.explicitMaxAttempts + 1 }
+        : ownerCaps,
+      rootUsage,
+      now,
+    )
+    const ownerAllowsBudget = !gate.exhausted
+    const sliceOrHighAutonomyAvailable = highAutonomy || task.attempts < task.max_attempts
     return {
       state: task.status === 'CANCELLED' ? 'cancelled' : 'active',
       task_active: !['DONE', 'FAILED', 'CANCELLED'].includes(task.status),
-      budget_available: task.attempts < task.max_attempts,
+      budget_available: ownerAllowsBudget && sliceOrHighAutonomyAvailable,
     }
   }
   return { state: 'paused', task_active: false, budget_available: false }
@@ -269,8 +315,8 @@ export async function resolveTianwenProposalInTx(
   await lockDecisionScope(c, request.project_id)
   const decisions = await decisionsForProject(c, request.project_id)
   const policies = await currentPolicies(c, request.project_id)
-  const control = await controlForRequest(c, request)
-  const evidence = await acceptanceEvidenceForRequest(c, request)
+  const control = await controlForRequest(c, request, policies, now)
+  const evidence = await acceptanceEvidenceForRequest(c, request, now)
   const accepted = acceptDecision({
     request,
     proposal,
@@ -335,6 +381,47 @@ export async function resolveTianwenProposalInTx(
     [requestId, revision, nextStatus, now],
   )
   if (updated.rowCount !== 1) throw new Error('decision request CAS update failed')
+  if (
+    nextStatus === 'RESOLVED' &&
+    resolution.disposition === 'delegated' &&
+    request.managed_ticket_task_id !== undefined
+  ) {
+    const taskSlice = (
+      await c.query<{ attempts: number; max_attempts: number; repo_id: string }>(
+        'SELECT attempts, max_attempts, repo_id FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+        [request.managed_ticket_task_id],
+      )
+    ).rows[0]
+    if (taskSlice !== undefined && taskSlice.attempts >= taskSlice.max_attempts) {
+      const repoRow = (
+        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+          taskSlice.repo_id,
+        ])
+      ).rows[0]
+      if (repoRow?.autonomy_preset === 'high_autonomy') {
+        const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+          taskId: request.managed_ticket_task_id,
+          now,
+        })
+        const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, now)
+        const remainingExplicit =
+          explicitMaxAttempts === null ? null : explicitMaxAttempts - rootUsage.knownAttempts
+        if (remainingExplicit === null || remainingExplicit > 0) {
+          const desired = Math.max(taskSlice.max_attempts, taskSlice.attempts + 4)
+          const nextMaxAttempts =
+            remainingExplicit === null
+              ? desired
+              : Math.min(desired, taskSlice.attempts + remainingExplicit)
+          if (nextMaxAttempts > taskSlice.max_attempts) {
+            await c.query('UPDATE managed_ticket_task SET max_attempts=$2 WHERE id=$1', [
+              request.managed_ticket_task_id,
+              nextMaxAttempts,
+            ])
+          }
+        }
+      }
+    }
+  }
   if (
     nextStatus === 'WAITING_HUMAN' &&
     request.managed_ticket_task_id !== undefined &&
@@ -418,7 +505,8 @@ export async function recheckTicketDecisionAuthority(
     )
     const proposal = original.rows[0]?.proposal
     if (original.rowCount !== 1 || proposal === undefined) return false
-    const evidence = await acceptanceEvidenceForRequest(c, request)
+    const recheckPolicies = await currentPolicies(c, request.project_id)
+    const evidence = await acceptanceEvidenceForRequest(c, request, now)
     const checked = recheckDecisionAuthority({
       request,
       proposal,
@@ -430,9 +518,9 @@ export async function recheckTicketDecisionAuthority(
         source: 'model_proposal',
       },
       decisions: await decisionsForProject(c, request.project_id),
-      policies: await currentPolicies(c, request.project_id),
+      policies: recheckPolicies,
       ...evidence,
-      control: await controlForRequest(c, request),
+      control: await controlForRequest(c, request, recheckPolicies, now, { forRecheck: true }),
     })
     return (
       checked.ok &&

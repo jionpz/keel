@@ -28,6 +28,7 @@ import {
   evaluateAdaptiveRescueBudget,
   evaluateEffectiveProgress,
   evaluateOwnerBudgetGate,
+  hasExplicitOwnerBudgetCap,
   type IndependentBudgetLedger,
   normalizeErrorSignature,
   OWNER_BUDGET_EXHAUSTED_PREFIX,
@@ -442,15 +443,16 @@ export async function tickTianwenSupervisor(
         currentProgress.error_code ?? 'UNKNOWN',
       )
       const priority: TaskPriorityLevel = 'normal'
-      const ownerBudgetCaps = deriveRepoOwnerBudgetCaps(policies, prepTime)
-      const ownerRootUsage =
-        ownerBudgetCaps.maxCostUsd !== null || ownerBudgetCaps.maxTokens !== null
-          ? await readRootWorkflowBudgetUsageInTx(c, { taskId: task.id })
-          : null
+      const ownerBudgetCaps = deriveRepoOwnerBudgetCaps(policies, prepTime, {
+        hardDeadlineAt: ledger.owner_hard_deadline_at ?? null,
+      })
+      const ownerRootUsage = hasExplicitOwnerBudgetCap(ownerBudgetCaps)
+        ? await readRootWorkflowBudgetUsageInTx(c, { taskId: task.id, now: prepTime })
+        : null
       const ownerBudgetGate =
         ownerRootUsage === null
           ? { exhausted: false as const }
-          : evaluateOwnerBudgetGate(ownerBudgetCaps, ownerRootUsage)
+          : evaluateOwnerBudgetGate(ownerBudgetCaps, ownerRootUsage, prepTime)
 
       const repoBinding = await getRepoBinding(task.repo_id, c)
       const autonomyPreset: 'high_autonomy' | 'conservative' =
@@ -529,9 +531,14 @@ export async function tickTianwenSupervisor(
           attemptsForFingerprint,
           totalAttempts,
           exitCondition: ownerBudgetGate.exhausted
-            ? ownerBudgetGate.dimension === 'cost_usd'
-              ? 'owner_cost_cap_exceeded'
-              : 'owner_token_cap_exceeded'
+            ? ownerBudgetGate.dimension === 'tokens' ||
+              ownerBudgetGate.dimension === 'unobservable_tokens'
+              ? 'owner_token_cap_exceeded'
+              : ownerBudgetGate.dimension === 'deadline'
+                ? 'owner_hard_deadline_exceeded'
+                : ownerBudgetGate.dimension === 'attempts'
+                  ? 'owner_max_attempts_exceeded'
+                  : 'owner_cost_cap_exceeded'
             : budgetDecision.exit_condition,
           exhaustionReason: pauseReason,
           budgetConsumed: ledger,

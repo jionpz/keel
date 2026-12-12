@@ -35,6 +35,7 @@ import {
   type AdaptiveRescuePolicyConfig,
   computeStrategyFingerprint,
   DEPENDENCY_WAIT_ERROR_PREFIX,
+  deriveRepoExplicitMaxAttempts,
   evaluateAdaptiveRescueBudget,
   type IndependentBudgetLedger,
   type ProgressEvidenceSnapshot,
@@ -46,7 +47,7 @@ import {
   readIndependentBudgetLedgerInTx,
   spawnControlledReplanWorkflowInTx,
 } from './adaptive-rescue-store.js'
-import type { readTaskObservedFacts } from './budget-evidence.js'
+import { readRootWorkflowBudgetUsageInTx, type readTaskObservedFacts } from './budget-evidence.js'
 import {
   getDecisionRequest,
   listDelegationPoliciesInTx,
@@ -370,20 +371,31 @@ export async function executeApprovedSupervisorActionInTx(
   }
 
   // 若非终结/升级动作需要继续运行而 attempts 已达当前 max_attempts：
-  // high_autonomy 无显式 max_attempts 封顶时自动扩展 4 次切片额度；有显式上限或 conservative 时严格受所有者上限约束
+  // high_autonomy 无显式 max_attempts 封顶时自动扩展 4 次切片额度；有显式上限或 conservative 时严格受根工作流剩余显式上限约束
   let grantedAttemptWithinPolicy = false
   const policies = await listDelegationPoliciesInTx(c, locked.repo_id)
+  const explicitRepoMaxAttempts = deriveRepoExplicitMaxAttempts(policies, settleTime)
   const delegatedSupervisorRules = policies
     .filter((p) => p.revoked_at === undefined && p.superseded_by === undefined)
     .flatMap((p) => p.rules)
     .filter((r) => r.actions.includes(SUPERVISOR_ACTION_CATEGORY) && r.mode === 'delegated')
-  const explicitSupervisorMaxAttempts = delegatedSupervisorRules.reduce<number | null>(
-    (max, r) =>
-      r.budget_limits.max_attempts === undefined
-        ? max
-        : Math.max(max ?? 0, r.budget_limits.max_attempts),
-    null,
-  )
+  const explicitSupervisorMaxAttempts =
+    explicitRepoMaxAttempts ??
+    delegatedSupervisorRules.reduce<number | null>(
+      (max, r) =>
+        r.budget_limits.max_attempts === undefined
+          ? max
+          : Math.max(max ?? 0, r.budget_limits.max_attempts),
+      null,
+    )
+  const rootUsageForAttempts = await readRootWorkflowBudgetUsageInTx(c, {
+    taskId: locked.id,
+    now: settleTime,
+  })
+  const remainingExplicitAttempts =
+    explicitSupervisorMaxAttempts === null
+      ? null
+      : explicitSupervisorMaxAttempts - rootUsageForAttempts.knownAttempts
   const classExtraBudget =
     plan === undefined
       ? 0
@@ -401,17 +413,17 @@ export async function executeApprovedSupervisorActionInTx(
     let nextMaxAttempts: number | null = null
     if (prepared.autonomyPreset === 'high_autonomy') {
       const desired = Math.max(locked.max_attempts, locked.attempts + 4)
-      if (explicitSupervisorMaxAttempts === null) {
+      if (remainingExplicitAttempts === null) {
         nextMaxAttempts = desired
-      } else if (explicitSupervisorMaxAttempts >= locked.attempts + 1) {
-        nextMaxAttempts = Math.min(desired, explicitSupervisorMaxAttempts)
+      } else if (remainingExplicitAttempts >= 1) {
+        nextMaxAttempts = Math.min(desired, locked.attempts + remainingExplicitAttempts)
       }
     } else if (
       (plan.recommended_action === 'rework' ||
         plan.recommended_action === 'targeted_investigate') &&
       boundedRequestedExtra > 0 &&
-      explicitSupervisorMaxAttempts !== null &&
-      explicitSupervisorMaxAttempts >= locked.attempts + 1
+      remainingExplicitAttempts !== null &&
+      remainingExplicitAttempts >= 1
     ) {
       nextMaxAttempts = locked.attempts + 1
     }
