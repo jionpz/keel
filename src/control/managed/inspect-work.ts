@@ -20,6 +20,10 @@ import { redactSecretsInText } from '../../shared/redact.js'
 import type { TicketLivenessProjection } from './liveness-policy.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
 import {
+  queryWorkflowObligationLedgerInTx,
+  readLatestObligationLedgerInTx,
+} from './requirement-obligations.js'
+import {
   type ManagedLifecycleProjection,
   projectManagedTicketLifecycle,
   projectManagedWorkflowLifecycle,
@@ -77,6 +81,19 @@ type WorkflowEvidence = {
   readonly updated_at: string
   readonly graph_version: number
   readonly nodes: Readonly<Partial<Record<ManagedWorkflowNode['status'], number>>>
+  readonly obligations?: {
+    readonly ledger_revision: number
+    readonly active: number
+    readonly satisfied: number
+    readonly uncovered: number
+    readonly stale: number
+  }
+  readonly root_verification?: {
+    readonly status: 'PASSED' | 'FAILED'
+    readonly integrated_commit?: string
+    readonly reused_single_node?: boolean
+    readonly failure_code?: string
+  }
 }
 
 type Managed = {
@@ -419,6 +436,16 @@ async function inspectWorkflow(c: PoolClient, ref: LocalRef): Promise<Managed | 
      WHERE workflow_id=$1 AND graph_version=$2 GROUP BY status ORDER BY status`,
     [ref.id, row.current_graph_version],
   )
+  const hasLedger = (await readLatestObligationLedgerInTx(c, ref.id)) !== null
+  const ledgerSummary = hasLedger ? await queryWorkflowObligationLedgerInTx(c, ref.id) : null
+  const rootEvent = (
+    await c.query<{ type: string; payload: Record<string, unknown> }>(
+      `SELECT type, payload FROM managed_workflow_event
+       WHERE workflow_id=$1 AND type IN ('ManagedWorkflowRootVerificationPassed','ManagedWorkflowRootVerificationFailed')
+       ORDER BY seq DESC LIMIT 1`,
+      [ref.id],
+    )
+  ).rows[0]
   return {
     ...project(
       `workflow:${ref.id}`,
@@ -428,6 +455,33 @@ async function inspectWorkflow(c: PoolClient, ref: LocalRef): Promise<Managed | 
         updated_at: row.updated_at.toISOString(),
         graph_version: row.current_graph_version,
         nodes: Object.fromEntries(counts.rows.map(({ status, count }) => [status, count])),
+        ...(ledgerSummary?.ok
+          ? {
+              obligations: {
+                ledger_revision: ledgerSummary.value.ledger_revision,
+                active: ledgerSummary.value.active_count,
+                satisfied: ledgerSummary.value.satisfied_count,
+                uncovered: ledgerSummary.value.uncovered_obligation_ids.length,
+                stale: ledgerSummary.value.stale_obligation_ids.length,
+              },
+            }
+          : {}),
+        ...(rootEvent === undefined
+          ? {}
+          : rootEvent.type === 'ManagedWorkflowRootVerificationPassed'
+            ? {
+                root_verification: {
+                  status: 'PASSED' as const,
+                  integrated_commit: String(rootEvent.payload.integrated_commit ?? ''),
+                  reused_single_node: Boolean(rootEvent.payload.reused_single_node),
+                },
+              }
+            : {
+                root_verification: {
+                  status: 'FAILED' as const,
+                  failure_code: String(rootEvent.payload.failureCode ?? 'ROOT_VERIFICATION_FAILED'),
+                },
+              }),
       },
     ),
     ...(await ownerDecisions(c, ref)),
