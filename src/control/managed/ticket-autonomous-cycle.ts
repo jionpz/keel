@@ -36,6 +36,7 @@ import {
   computeStagePolicyDigest,
 } from './execution-identity.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
+import { checkHighAutonomyRootBudgetInTx, evaluateReviewReworkProgress } from './rework-progress.js'
 import { buildTicketContext, humanDecisions, toolPlan } from './ticket-context.js'
 import {
   failStage,
@@ -45,7 +46,6 @@ import {
   type ManagedTicketStageWorker,
   type ManagedTicketTickResult,
   type ManagedTicketWorker,
-  openFindingEntries,
   openFindings,
   pauseForDecision,
   pauseTicketWithError,
@@ -68,8 +68,10 @@ import {
   validateVerifyStageResult,
 } from './ticket-resume.js'
 import {
+  authorizedVerifyFailures,
   MANAGED_TICKET_REWORK_LIMIT,
   verifyCheckFailure,
+  verifyRecoveryHistory,
   verifyRecoveryRemaining,
 } from './ticket-rework.js'
 import {
@@ -856,20 +858,18 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     .filter((record) => record.status === 'REWORK')
     .flatMap((record) => openFindings(record.result))
 
-  // 高自治下，旧返工计数不能拒绝新发现；已处理过的相同意见仍走原有防循环路径。
+  // 高自治下，旧返工计数不能拒绝新发现；已处理过的相同意见与 diff 回滚仍走防循环阻断。
   const highAutonomy = repoBinding?.autonomy_preset === 'high_autonomy'
-  const findingKeys = (result: unknown) =>
-    openFindingEntries(result).map(({ summary, reason }) =>
-      JSON.stringify([summary, reason].map((text) => text?.trim().replace(/\s+/g, ' '))),
-    )
-  const previousFindings = new Set(
-    previous
-      .filter((record) => record.status === 'REWORK')
-      .flatMap((record) => findingKeys(record.result)),
-  )
-  const mayRework = (result: unknown) =>
-    claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT ||
-    (highAutonomy && findingKeys(result).some((key) => !previousFindings.has(key)))
+  const mayRework = (result: unknown, currentDiffDigest: string) => {
+    if (!highAutonomy) return claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT
+    const verdict = evaluateReviewReworkProgress({
+      previousStages: previous,
+      currentDiffDigest,
+      result,
+    })
+    if (verdict.reason === 'diff_oscillation') return false
+    return claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT || verdict.progressed
+  }
 
   const prepareBranch = async (
     stageName: 'verify' | 'review',
@@ -1571,7 +1571,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       (await resolveCommit(claim.task.worktree_path, reviewForCombinedRework.reviewed_commit)) ===
         after.value.head &&
       reviewForCombinedRework.diff_digest === changedDiff.value &&
-      mayRework(parsedReview.result) &&
+      mayRework(parsedReview.result, changedDiff.value) &&
       (highAutonomy ? claim.attempt : claim.attempt + 1) < claim.task.max_attempts
     ) {
       const reviewGate = await validateReviewStageResult({
@@ -1615,6 +1615,16 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
           recovery: verifyRecovery,
         }
         const combined = await withManagedTicketClaim(claim, async (c) => {
+          if (highAutonomy) {
+            const budgetCheck = await checkHighAutonomyRootBudgetInTx(c, {
+              taskId: claim.task.id,
+              repoId: claim.task.repo_id,
+              now: new Date().toISOString(),
+            })
+            if (!budgetCheck.allowed) {
+              return { paused: true as const, code: budgetCheck.code, detail: budgetCheck.detail }
+            }
+          }
           await c.query(
             `UPDATE managed_ticket_stage
              SET status='REWORK',output_commit=$2,output_digest=$3,
@@ -1671,9 +1681,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
           assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
           await c.query(
             `UPDATE managed_ticket_task SET status='READY',current_stage='execute',rework_count=rework_count+1,
+               max_attempts=CASE WHEN $2::boolean AND max_attempts >= 12 THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
                handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer' - 'work_turn_handoff' - 'repeated_failure',
                lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
-            [claim.task.id],
+            [claim.task.id, highAutonomy],
           )
           await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {
             stageId: reviewBranch.stageId,
@@ -1686,8 +1697,19 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
               ? {}
               : { scopeDelta: reviewGate.value.reviewScopeDelta }),
           })
+          return { paused: false as const }
         })
         if (!combined.ok) return combined
+        if (combined.value.paused) {
+          return failStage(
+            claim,
+            reviewBranch.stageId,
+            combined.value.code,
+            reviewGate.value.stageUsage,
+            true,
+            combined.value.detail,
+          )
+        }
         return ok({ taskId: claim.task.id, status: 'READY', stage: 'review' })
       }
     }
@@ -1704,6 +1726,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
           observedReviewUsage,
         )
       }
+      const authorizedVerifyStages = await asRole('keel_control', (c) =>
+        authorizedVerifyFailures(c, claim.task.id),
+      )
+      const verifyHistory = verifyRecoveryHistory(previous, verifyBinding, authorizedVerifyStages)
       const verifyGate = await validateVerifyStageResult({
         claim,
         ticketPackage,
@@ -1720,9 +1746,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         failedVerifyChecks,
         previous,
         binding: verifyBinding,
-        verifyHistory: [],
+        verifyHistory,
         workflowNode,
         changedDiffDigest: changedDiff.value,
+        repoBinding,
       })
       if (!verifyGate.ok) return verifyGate
       if (verifyGate.value !== null) {
@@ -1730,6 +1757,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       }
     }
 
+    const authorizedVerifyStages = await asRole('keel_control', (c) =>
+      authorizedVerifyFailures(c, claim.task.id),
+    )
+    const verifyHistory = verifyRecoveryHistory(previous, verifyBinding, authorizedVerifyStages)
     const verifyGate = await validateVerifyStageResult({
       claim,
       ticketPackage,
@@ -1746,9 +1777,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       failedVerifyChecks: [],
       previous,
       binding: verifyBinding,
-      verifyHistory: [],
+      verifyHistory,
       workflowNode,
       changedDiffDigest: changedDiff.value,
+      repoBinding,
     })
     if (!verifyGate.ok) {
       if (reviewBranch !== null) {
@@ -2014,7 +2046,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     const { finalResult, stageUsage, finalEvidence, elevatedUnavailable, reviewScopeDelta } =
       reviewGate.value
     const rework = finalResult.status === 'rework'
-    if (rework && !mayRework(finalResult)) {
+    if (rework && !mayRework(finalResult, changedDiff.value)) {
       return failStage(
         claim,
         reviewBranch.stageId,
@@ -2026,6 +2058,16 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     }
 
     const reviewOutcome = await withManagedTicketClaim(claim, async (c) => {
+      if (rework && highAutonomy) {
+        const budgetCheck = await checkHighAutonomyRootBudgetInTx(c, {
+          taskId: claim.task.id,
+          repoId: claim.task.repo_id,
+          now: new Date().toISOString(),
+        })
+        if (!budgetCheck.allowed) {
+          return { paused: true as const, code: budgetCheck.code, detail: budgetCheck.detail }
+        }
+      }
       await c.query(
         `UPDATE managed_ticket_stage SET status=$2,output_commit=$3,output_digest=$4,
            evidence_digest=$5,result=$6::jsonb,evidence=$7::jsonb,usage=$8::jsonb,error=NULL,
@@ -2067,9 +2109,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
         assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage='execute',rework_count=rework_count+1,
+             max_attempts=CASE WHEN $2::boolean AND max_attempts >= 12 THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
              handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer',
              lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
-          [claim.task.id],
+          [claim.task.id, highAutonomy],
         )
         await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {
           stageId: reviewBranch.stageId,
@@ -2192,6 +2235,16 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       return 'CONTINUE_TO_LAND' as const
     })
     if (!reviewOutcome.ok) return reviewOutcome
+    if (typeof reviewOutcome.value !== 'string') {
+      return failStage(
+        claim,
+        reviewBranch.stageId,
+        reviewOutcome.value.code,
+        stageUsage,
+        true,
+        reviewOutcome.value.detail,
+      )
+    }
     if (reviewOutcome.value === 'REWORK_READY') {
       return ok({ taskId: claim.task.id, status: 'READY', stage: 'review' })
     }

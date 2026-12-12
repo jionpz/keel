@@ -408,9 +408,9 @@ export function createOutboxComponent(options: {
       if (options.issues !== undefined && !context.stop.requested && now >= nextSupplementPollAt) {
         const result = await syncManagedSpecSupplements(options.issues, nowIso, {
           shouldStop,
-          ...(options.reviewRework === undefined
-            ? {}
-            : { maxPrReworkRounds: options.reviewRework.maxRounds }),
+          ...(options.reviewRework?.explicitMaxRounds === true
+            ? { maxPrReworkRounds: options.reviewRework.maxRounds }
+            : {}),
         })
         nextSupplementPollAt = Date.parse(context.now()) + supplementPollIntervalMs
         specSupplements = result.applied.filter((item) => item.outcome === 'applied').length

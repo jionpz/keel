@@ -1604,11 +1604,14 @@ export function isRootExecutionAttemptRule(
   rule: DelegationPolicyVersion['rules'][number],
 ): boolean {
   if (rule.mode !== 'delegated') return false
+  const actions = Array.isArray(rule.actions) ? rule.actions : []
+  const selectors = Array.isArray(rule.resource_selectors) ? rule.resource_selectors : []
+  const kinds = Array.isArray(rule.decision_kinds) ? rule.decision_kinds : []
   return (
-    (rule.actions.includes('*') && rule.resource_selectors.includes('*')) ||
-    rule.actions.includes('supervisor_recovery') ||
-    rule.actions.includes('ticket_stage') ||
-    rule.decision_kinds.includes('budget')
+    (actions.includes('*') && selectors.includes('*')) ||
+    actions.includes('supervisor_recovery') ||
+    actions.includes('ticket_stage') ||
+    kinds.includes('budget')
   )
 }
 
@@ -1619,15 +1622,18 @@ export function deriveRepoExplicitMaxAttempts(
 ): number | null {
   const activePolicies = filterActiveDelegationPolicies(allPolicies, now)
   const delegatedRules = activePolicies
-    .flatMap((p) => p.rules)
+    .flatMap((p) => (Array.isArray(p.rules) ? p.rules : []))
     .filter((r) => isRootExecutionAttemptRule(r))
   let maxRuleAttempts: number | null = null
   for (const r of delegatedRules) {
-    if (r.budget_limits.max_attempts !== undefined) {
+    const budget = r.budget_limits as
+      | DelegationPolicyVersion['rules'][number]['budget_limits']
+      | undefined
+    if (budget?.max_attempts !== undefined) {
       maxRuleAttempts =
         maxRuleAttempts === null
-          ? r.budget_limits.max_attempts
-          : Math.max(maxRuleAttempts, r.budget_limits.max_attempts)
+          ? budget.max_attempts
+          : Math.max(maxRuleAttempts, budget.max_attempts)
     }
   }
   return maxRuleAttempts
@@ -1676,22 +1682,19 @@ export function deriveRepoOwnerBudgetCaps(
 ): RepoOwnerBudgetCaps {
   const activePolicies = filterActiveDelegationPolicies(allPolicies, now)
   const delegatedRules = activePolicies
-    .flatMap((p) => p.rules)
+    .flatMap((p) => (Array.isArray(p.rules) ? p.rules : []))
     .filter((r) => r.mode === 'delegated')
   let minCost: number | null = null
   let minTokens: number | null = null
   for (const r of delegatedRules) {
-    if (r.budget_limits.max_cost_usd !== undefined) {
-      minCost =
-        minCost === null
-          ? r.budget_limits.max_cost_usd
-          : Math.min(minCost, r.budget_limits.max_cost_usd)
+    const budget = r.budget_limits as
+      | DelegationPolicyVersion['rules'][number]['budget_limits']
+      | undefined
+    if (budget?.max_cost_usd !== undefined) {
+      minCost = minCost === null ? budget.max_cost_usd : Math.min(minCost, budget.max_cost_usd)
     }
-    if (r.budget_limits.max_tokens !== undefined) {
-      minTokens =
-        minTokens === null
-          ? r.budget_limits.max_tokens
-          : Math.min(minTokens, r.budget_limits.max_tokens)
+    if (budget?.max_tokens !== undefined) {
+      minTokens = minTokens === null ? budget.max_tokens : Math.min(minTokens, budget.max_tokens)
     }
   }
   const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(allPolicies, now)
@@ -1706,12 +1709,16 @@ export function deriveRepoOwnerBudgetCaps(
     allPolicies.some(
       (p) =>
         p.revoked_at !== undefined &&
-        p.rules.some(
-          (r) =>
-            r.budget_limits.max_cost_usd !== undefined ||
-            r.budget_limits.max_tokens !== undefined ||
-            r.budget_limits.max_attempts !== undefined,
-        ),
+        (Array.isArray(p.rules) ? p.rules : []).some((r) => {
+          const budget = r.budget_limits as
+            | DelegationPolicyVersion['rules'][number]['budget_limits']
+            | undefined
+          return (
+            budget?.max_cost_usd !== undefined ||
+            budget?.max_tokens !== undefined ||
+            budget?.max_attempts !== undefined
+          )
+        }),
     )
   return {
     maxCostUsd: minCost,

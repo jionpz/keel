@@ -24,6 +24,7 @@ import {
 import type { RepoActionBinding } from './action-store.js'
 import { computeCanonicalExecutionId } from './execution-identity.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
+import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { buildTicketContext } from './ticket-context.js'
 import {
   combineVerificationUsage,
@@ -496,10 +497,22 @@ export async function validateExecuteStageResult(input: {
     }
     const policyCheck = validateManagedCommitList(repoCommitPolicy, commits.value)
     if (!policyCheck.ok) {
-      if (
-        claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT &&
-        claim.attempt + 1 < claim.task.max_attempts
-      ) {
+      const highAutonomy = repoBinding?.autonomy_preset === 'high_autonomy'
+      const commitPolicySig = sha256CanonicalJson({
+        commits: commits.value.map((entry) => `${entry.subject}\n${entry.body}`.trim()),
+        detail: policyCheck.error.detail,
+      })
+      const priorCommitPolicy = [...previous]
+        .reverse()
+        .find((record) => record.error === 'COMMIT_POLICY_VIOLATION')
+      const repeatedCommitPolicy =
+        priorCommitPolicy !== undefined &&
+        objectRecord(priorCommitPolicy.evidence)?.commit_policy_signature === commitPolicySig
+      const canReworkCommitPolicy = highAutonomy
+        ? !repeatedCommitPolicy && claim.attempt < claim.task.max_attempts
+        : claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT &&
+          claim.attempt + 1 < claim.task.max_attempts
+      if (canReworkCommitPolicy) {
         const handoffPatch = buildReworkHandoffPatch(
           {
             kind: 'commit_policy',
@@ -521,7 +534,18 @@ export async function validateExecuteStageResult(input: {
             },
           },
         )
+        const stageEvidence = { ...evidence, commit_policy_signature: commitPolicySig }
         const persisted = await withManagedTicketClaim(claim, async (c) => {
+          if (highAutonomy) {
+            const budgetCheck = await checkHighAutonomyRootBudgetInTx(c, {
+              taskId: claim.task.id,
+              repoId: claim.task.repo_id,
+              now: new Date().toISOString(),
+            })
+            if (!budgetCheck.allowed) {
+              return { paused: true as const, code: budgetCheck.code, detail: budgetCheck.detail }
+            }
+          }
           await c.query(
             `UPDATE managed_ticket_stage
              SET status='REWORK',output_commit=$2,output_digest=$3,
@@ -532,9 +556,9 @@ export async function validateExecuteStageResult(input: {
               stageId,
               resolvedCommit,
               sha256CanonicalJson(result),
-              sha256CanonicalJson(evidence),
+              sha256CanonicalJson(stageEvidence),
               JSON.stringify(result),
-              JSON.stringify(evidence),
+              JSON.stringify(stageEvidence),
               JSON.stringify(stageUsage),
             ],
           )
@@ -542,6 +566,7 @@ export async function validateExecuteStageResult(input: {
           await c.query(
             `UPDATE managed_ticket_task
              SET status='READY',current_stage='execute',rework_count=rework_count+1,
+                 max_attempts=CASE WHEN $4::boolean AND max_attempts >= 12 THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
                  lease_token=NULL,lease_until=NULL,last_error=$2,
                  handoff=COALESCE(handoff,'{}'::jsonb) || $3::jsonb,
                  updated_at=now()
@@ -550,6 +575,7 @@ export async function validateExecuteStageResult(input: {
               claim.task.id,
               `COMMIT_POLICY_VIOLATION: ${policyCheck.error.detail}`,
               JSON.stringify(handoffPatch),
+              highAutonomy,
             ],
           )
           await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {
@@ -559,8 +585,27 @@ export async function validateExecuteStageResult(input: {
             detail: policyCheck.error.detail,
             reworkCount: claim.task.rework_count + 1,
           })
+          return { paused: false as const }
         })
         if (!persisted.ok) return persisted
+        if (persisted.value.paused) {
+          const failed = await failStage(
+            claim,
+            stageId,
+            persisted.value.code,
+            stageUsage,
+            true,
+            persisted.value.detail,
+          )
+          return failed.ok
+            ? ok({
+                tickResult: failed.value,
+                reconfirmedCommit: false,
+                verifyReworkDelta: 0,
+                autoExpandExecuteScope: null,
+              })
+            : failed
+        }
         return ok({
           tickResult: { taskId: claim.task.id, status: 'READY', stage: 'execute' },
           reconfirmedCommit: false,

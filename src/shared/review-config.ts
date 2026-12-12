@@ -17,12 +17,15 @@ export interface ReviewReworkConfig {
   readonly hmacSecret: string
   /** 每个 PR 允许的最大返工轮数 */
   readonly maxRounds: number
+  /** 调用方是否通过环境变量显式指定了 maxRounds */
+  readonly explicitMaxRounds?: boolean
 }
 
 export const DEFAULT_REVIEW_REWORK_CONFIG: ReviewReworkConfig = {
   trustedReviewers: [],
   hmacSecret: '',
   maxRounds: DEFAULT_REVIEW_MAX_ROUNDS,
+  explicitMaxRounds: false,
 }
 
 /** 只有配置了至少一名可信审核者时，才启用外部 PR 审核返工。 */
@@ -87,5 +90,10 @@ export function parseReviewReworkConfig(
     }
   }
 
-  return ok({ trustedReviewers, hmacSecret, maxRounds })
+  return ok({
+    trustedReviewers,
+    hmacSecret,
+    maxRounds,
+    explicitMaxRounds: rawMax !== undefined,
+  })
 }

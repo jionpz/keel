@@ -21,6 +21,7 @@ import {
 } from '../trusted-comments.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
+import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import { invalidateNodeEvidence, syncManagedWorkflowStatusInTx } from './workflow-store.js'
@@ -317,17 +318,19 @@ export async function syncManagedSpecSupplements(
     readonly shouldStop?: () => boolean
   } = {},
 ): Promise<SpecSupplementSyncResult> {
+  const explicitMaxRounds = options.maxPrReworkRounds !== undefined
   const maxRounds = options.maxPrReworkRounds ?? DEFAULT_REVIEW_MAX_ROUNDS
   const workflows = await asRole('keel_control', async (client) => {
     const res = await client.query<{
       workflow_id: string
       repo_id: string
+      autonomy_preset: string
       remote_url: string
       external_issue: string
       intake_issue_body_digest: string | null
       trusted_spec_authors: unknown
     }>(
-      `SELECT w.id AS workflow_id, w.repo_id, r.remote_url, w.external_issue,
+      `SELECT w.id AS workflow_id, w.repo_id, r.autonomy_preset, r.remote_url, w.external_issue,
               w.intake_issue_body_digest, r.trusted_spec_authors
        FROM managed_workflow w
        JOIN repo r ON r.id = w.repo_id
@@ -399,6 +402,7 @@ export async function syncManagedSpecSupplements(
             bodyDigest: sha256Text(sanitized),
           },
           maxRounds,
+          highAutonomyUnlimited: wf.autonomy_preset === 'high_autonomy' && !explicitMaxRounds,
           now,
         })
         if (item !== null) applied.push(item)
@@ -441,6 +445,7 @@ export async function syncManagedSpecSupplements(
                 bodyDigest,
               },
               maxRounds,
+              highAutonomyUnlimited: wf.autonomy_preset === 'high_autonomy' && !explicitMaxRounds,
               now,
             })
             if (item !== null) applied.push(item)
@@ -482,6 +487,7 @@ async function applySingleSpecSupplement(input: {
   readonly issueNumber: number
   readonly candidate: SupplementCandidate
   readonly maxRounds: number
+  readonly highAutonomyUnlimited: boolean
   readonly now: string
 }): Promise<SpecSupplementApplicationItem | null> {
   // 先只读探测候选阶段，保证后续写事务严格按照 outbox -> ticket_task -> managed_workflow 的全局锁序加锁，避免与 pr-review-poller / decision 死锁。
@@ -639,9 +645,26 @@ async function applySingleSpecSupplement(input: {
           ? '规范补充'
           : `Issue 正文修订（v${actualRevision}）`
       const currentRound = Number(lockedTask.pr_rework_count ?? 0)
-      if (currentRound >= input.maxRounds || lockedTask.attempts >= lockedTask.max_attempts) {
-        const limitMessage =
-          currentRound >= input.maxRounds
+      let budgetVerdict: Awaited<ReturnType<typeof checkHighAutonomyRootBudgetInTx>> = {
+        allowed: true,
+      }
+      if (input.highAutonomyUnlimited) {
+        budgetVerdict = await checkHighAutonomyRootBudgetInTx(client, {
+          taskId: lockedTask.id,
+          repoId: lockedTask.repo_id,
+          now: input.now,
+          requireActiveDelegation: true,
+        })
+      }
+      const exceedsRounds = !input.highAutonomyUnlimited && currentRound >= input.maxRounds
+      if (
+        exceedsRounds ||
+        !budgetVerdict.allowed ||
+        lockedTask.attempts >= lockedTask.max_attempts
+      ) {
+        const limitMessage = !budgetVerdict.allowed
+          ? budgetVerdict.detail
+          : exceedsRounds
             ? `PR_REWORK_LIMIT: 已达 PR 返工上限（${currentRound}/${input.maxRounds}），${sourceDescription}已存档等待人工处理`
             : `ATTEMPT_LIMIT: ticket 尝试预算不足（${lockedTask.attempts}/${lockedTask.max_attempts}），${sourceDescription}已存档`
         const nextGeneration = Number(lockedTask.control_generation) + 1
@@ -777,6 +800,9 @@ async function applySingleSpecSupplement(input: {
       }
 
       const nextRound = currentRound + 1
+      const effectiveLimit = input.highAutonomyUnlimited
+        ? Math.max(input.maxRounds, nextRound)
+        : input.maxRounds
       const nextGeneration = Number(lockedTask.control_generation) + 1
       await client.query(
         `UPDATE managed_check_target
@@ -818,7 +844,7 @@ async function applySingleSpecSupplement(input: {
         pr_url: prUrl,
         head_sha: headSha,
         round: nextRound,
-        limit: input.maxRounds,
+        limit: effectiveLimit,
         source: 'spec_supplement',
         source_kind: input.candidate.sourceKind,
         ...(input.candidate.sourceKind === 'comment'
@@ -834,6 +860,7 @@ async function applySingleSpecSupplement(input: {
              current_stage = 'execute',
              control_generation = $2,
              pr_rework_count = $3,
+             max_attempts = CASE WHEN $6::boolean THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
              pending_decision_id = NULL,
              pending_decision_revision = NULL,
              lease_token = NULL,
@@ -853,7 +880,7 @@ async function applySingleSpecSupplement(input: {
                 base_sha: lockedTask.baseline_commit,
                 head_sha: headSha,
                 round: nextRound,
-                limit: input.maxRounds,
+                limit: effectiveLimit,
                 feedback_facts: prReworkHandoff,
                 requested_at: input.now,
               },
@@ -861,6 +888,7 @@ async function applySingleSpecSupplement(input: {
             ),
           ),
           input.now,
+          input.highAutonomyUnlimited,
         ],
       )
       await ticketEvent(client, lockedTask.id, 'ManagedSpecSupplementRecorded', {

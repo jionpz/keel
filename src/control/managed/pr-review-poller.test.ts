@@ -4,6 +4,7 @@ import { ok, type Result } from '../../contracts/errors.js'
 import type { IssueComment, IssueCommentPage, IssueGateway } from '../../contracts/issue-gateway.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { signReviewMarker } from '../review-marker.js'
+import { recordDelegationPolicy, revokeDelegationPolicy } from './decision-store.js'
 import { pollManagedPrReviewReworkOnce } from './pr-review-poller.js'
 
 const NOW = '2026-12-01T01:00:00.000Z'
@@ -306,5 +307,284 @@ describe('T2 (#245) managed PR 外部 review:v1 轮询', () => {
     expect(dbState.dec?.action_category).toBe('merge_pr.review_rework_limit')
     expect(dbState.rev?.outcome).toBe('limit_reached')
     expect(dbState.wb).toHaveLength(1)
+  })
+
+  it('high_autonomy 未显式设 KEEL_REVIEW_MAX_ROUNDS 时，新提交上的新外部意见可跨过 2 轮返工；重复同意见或回滚 diff 立即停 WAITING_HUMAN (#507)', async () => {
+    const sha3 = 'e'.repeat(40)
+    const sha4 = 'f'.repeat(40)
+    const ctx = await seedManagedPrTask({ status: 'PR_READY', prReworkCount: 2, headSha: sha3 })
+    let policyId = ''
+    await asOwner(async (c) => {
+      await c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [ctx.repoId])
+      const polRow = await c.query<{ id: string }>(
+        'SELECT id FROM managed_delegation_policy WHERE project_id=$1 LIMIT 1',
+        [ctx.repoId],
+      )
+      policyId = polRow.rows[0]?.id ?? ''
+      if (policyId === '') throw new Error('missing policy row')
+      // 写入历史两轮不同提交及对应 check_target（供 diff_digest 震荡校验使用）
+      for (const [idx, priorSha, body] of [
+        [1, '1'.repeat(40), '第一轮：请修复边界校验'],
+        [2, '2'.repeat(40), '第二轮：请补充空指针防护 at 2026-12-01T00:30:00Z (20ms)'],
+      ] as const) {
+        const revIntentId = randomUUID()
+        const revPermitId = randomUUID()
+        await c.query(
+          `INSERT INTO managed_action_intent(
+             id, task_id, project_id, repo_id, action, remote_url, base_branch, head_branch,
+             head_sha, diff_digest, environment, reversibility, affected_resources, pr_title, pr_body, idempotency_key
+           ) VALUES($1,$2,$3,$3,'push_and_pr','https://github.com/acme/widget.git','main','ai/t1',$4,$5,'production','reversible','["repo"]'::jsonb,'t','b',$6)`,
+          [revIntentId, ctx.taskId, ctx.repoId, priorSha, `${idx}`.repeat(64), `rev-int-${idx}`],
+        )
+        await c.query(
+          `INSERT INTO managed_execution_permit(
+             id, action_intent_id, project_id, repo_id, action, authorization_kind,
+             authorization_id, authorization_version, authorization_rule_id, authorization_digest,
+             authorization_epoch, task_control_generation, budget, expected_sha, diff_digest, target_digest,
+             required_checks, environment, idempotency_key, issued_at, expires_at
+           ) VALUES($1,$2,$3,$3,'push_and_pr','delegation_policy',$4,1,'r1',$5,0,0,'{}'::jsonb,$6,$7,$8,'[]'::jsonb,'production',$9,$10,$11)`,
+          [
+            revPermitId,
+            revIntentId,
+            ctx.repoId,
+            policyId,
+            '3'.repeat(64),
+            priorSha,
+            `${idx}`.repeat(64),
+            '4'.repeat(64),
+            `rev-perm-${idx}`,
+            NOW,
+            '2026-12-01T02:00:00.000Z',
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_check_target(
+             id, action_intent_id, permit_id, task_id, project_id, repo_id, remote_url,
+             base_branch, head_branch, head_sha, diff_digest, authorization_id, authorization_version,
+             pr_number, pr_url, required_checks, status, deadline_at, created_at
+           ) VALUES($1,$2,$3,$4,$5,$5,'https://github.com/acme/widget.git','main','ai/t1',$6,$7,$8,1,42,'https://github.com/acme/widget/pull/42','[]'::jsonb,'CHECKING','2026-12-01T02:00:00.000Z'::timestamptz,$9)`,
+          [
+            randomUUID(),
+            revIntentId,
+            revPermitId,
+            ctx.taskId,
+            ctx.repoId,
+            priorSha,
+            `${idx}`.repeat(64),
+            policyId,
+            `2026-12-01T00:${idx}0:00.000Z`,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_pr_review_revision
+           (task_id, repo_id, pr_number, comment_id, head_sha, reviewer, sanitized_body, revision_round, outcome, created_at, updated_at)
+           VALUES ($1,$2,42,$3,$4,'trusted-bot',$5,$6,'revising',$7::timestamptz,$7::timestamptz)`,
+          [ctx.taskId, ctx.repoId, 100 + idx, priorSha, body, idx, `2026-12-01T00:${idx}5:00.000Z`],
+        )
+      }
+    })
+
+    // 1. 正例：第 3 轮出现全新实质意见 -> 在未显式配置 maxRounds 时继续 revising（round=3 > 2），并扩展内部切片 max_attempts
+    const round3Res = await pollManagedPrReviewReworkOnce({
+      issues: fakeIssues([
+        {
+          id: 301,
+          author: 'trusted-bot',
+          body: `第三轮新意见：请补充并发锁重试单测\n<!-- review:v1 verdict=changes sha=${sha3} -->`,
+          createdAt: '2026-12-01T01:05:00.000Z',
+        },
+      ]),
+      reviewRework: {
+        trustedReviewers: ['trusted-bot'],
+        hmacSecret: '',
+        maxRounds: 2,
+        explicitMaxRounds: false,
+      },
+      now: () => NOW,
+    })
+    expect(round3Res.ok).toBe(true)
+    if (!round3Res.ok) return
+    expect(round3Res.value[0]?.outcome).toBe('revising')
+    expect(round3Res.value[0]?.round).toBe(3)
+
+    const afterRound3 = await asRole('keel_control', (c) =>
+      c.query<{ status: string; pr_rework_count: number; max_attempts: number }>(
+        'SELECT status, pr_rework_count, max_attempts FROM managed_ticket_task WHERE id=$1',
+        [ctx.taskId],
+      ),
+    )
+    expect(afterRound3.rows[0]?.status).toBe('READY')
+    expect(afterRound3.rows[0]?.pr_rework_count).toBe(3)
+    expect(afterRound3.rows[0]?.max_attempts).toBeGreaterThanOrEqual(5)
+
+    // 2. 负例：第 4 轮虽产生新 commit(sha4)，但外部意见仅改时间戳/耗时/空白重述第 2 轮意见 -> limit_reached + WAITING_HUMAN，绝不放行合并
+    await asOwner(async (c) => {
+      const i4 = randomUUID()
+      const p4 = randomUUID()
+      await c.query(
+        `INSERT INTO managed_action_intent(
+           id, task_id, project_id, repo_id, action, remote_url, base_branch, head_branch,
+           head_sha, diff_digest, environment, reversibility, affected_resources, pr_title, pr_body, idempotency_key
+         ) VALUES($1,$2,$3,$3,'push_and_pr','https://github.com/acme/widget.git','main','ai/t1',$4,$5,'production','reversible','["repo"]'::jsonb,'t4','b4',$6)`,
+        [i4, ctx.taskId, ctx.repoId, sha4, '9'.repeat(64), `rev-int-4`],
+      )
+      await c.query(
+        `INSERT INTO managed_execution_permit(
+           id, action_intent_id, project_id, repo_id, action, authorization_kind,
+           authorization_id, authorization_version, authorization_rule_id, authorization_digest,
+           authorization_epoch, task_control_generation, budget, expected_sha, diff_digest, target_digest,
+           required_checks, environment, idempotency_key, issued_at, expires_at
+         ) VALUES($1,$2,$3,$3,'push_and_pr','delegation_policy',$4,1,'r1',$5,0,0,'{}'::jsonb,$6,$7,$8,'[]'::jsonb,'production',$9,$10,$11)`,
+        [
+          p4,
+          i4,
+          ctx.repoId,
+          policyId,
+          '3'.repeat(64),
+          sha4,
+          '9'.repeat(64),
+          '4'.repeat(64),
+          'rev-perm-4',
+          NOW,
+          '2026-12-01T02:00:00.000Z',
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_check_target(
+           id, action_intent_id, permit_id, task_id, project_id, repo_id, remote_url,
+           base_branch, head_branch, head_sha, diff_digest, authorization_id, authorization_version,
+           pr_number, pr_url, required_checks, status, deadline_at, created_at
+         ) VALUES($1,$2,$3,$4,$5,$5,'https://github.com/acme/widget.git','main','ai/t1',$6,$7,$8,1,42,'https://github.com/acme/widget/pull/42','[]'::jsonb,'CHECKING','2026-12-01T02:00:00.000Z'::timestamptz,$9)`,
+        [
+          randomUUID(),
+          i4,
+          p4,
+          ctx.taskId,
+          ctx.repoId,
+          sha4,
+          '9'.repeat(64),
+          policyId,
+          '2026-12-01T01:10:00.000Z',
+        ],
+      )
+      await c.query(`UPDATE managed_ticket_task SET status='PR_READY' WHERE id=$1`, [ctx.taskId])
+    })
+
+    const repeatFeedbackRes = await pollManagedPrReviewReworkOnce({
+      issues: fakeIssues([
+        {
+          id: 401,
+          author: 'trusted-bot',
+          body: `  第二轮：请补充空指针防护   at 2026-12-01T01:15:00Z (95ms) \n<!-- review:v1 verdict=changes sha=${sha4} -->`,
+          createdAt: '2026-12-01T01:15:00.000Z',
+        },
+      ]),
+      reviewRework: {
+        trustedReviewers: ['trusted-bot'],
+        hmacSecret: '',
+        maxRounds: 2,
+        explicitMaxRounds: false,
+      },
+      now: () => '2026-12-01T01:16:00.000Z',
+    })
+    expect(repeatFeedbackRes.ok).toBe(true)
+    if (!repeatFeedbackRes.ok) return
+    expect(repeatFeedbackRes.value[0]?.outcome).toBe('limit_reached')
+
+    const halted = await asRole('keel_control', (c) =>
+      c.query<{ status: string; last_error: string | null }>(
+        'SELECT status, last_error FROM managed_ticket_task WHERE id=$1',
+        [ctx.taskId],
+      ),
+    )
+    expect(halted.rows[0]?.status).toBe('WAITING_HUMAN')
+    expect(halted.rows[0]?.last_error).toContain('PR_REWORK_LIMIT')
+
+    // 3. 负例：即使有新意见，若策略被撤销仍阻止返工
+    await asOwner((c) => c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE'))
+    const ctxRevoked = await seedManagedPrTask({
+      status: 'PR_READY',
+      prReworkCount: 0,
+      headSha: '8'.repeat(40),
+    })
+    await asOwner(async (c) => {
+      await c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [
+        ctxRevoked.repoId,
+      ])
+    })
+    await recordDelegationPolicy({
+      schema_version: '1.0',
+      id: randomUUID(),
+      policy_id: 'revoked-pol',
+      version: 1,
+      project_id: ctxRevoked.repoId,
+      approved_by_owner: 'owner-test',
+      approved_at: NOW,
+      valid_from: NOW,
+      created_at: NOW,
+      rules: [
+        {
+          id: 'r-del',
+          decision_kinds: ['approval'],
+          actions: ['push_and_pr'],
+          resource_selectors: ['*'],
+          environments: ['production'],
+          reversibility: 'reversible',
+          impact_limits: {
+            environments: ['production'],
+            reversibilities: ['reversible'],
+            max_affected_resources: 8,
+          },
+          budget_limits: {},
+          required_evidence: [],
+          required_checks: [],
+          mode: 'delegated',
+        },
+      ],
+    } as never)
+    const polRows = await asOwner((c) =>
+      c.query<{ id: string }>(`SELECT id FROM managed_delegation_policy WHERE project_id=$1`, [
+        ctxRevoked.repoId,
+      ]),
+    )
+    for (const row of polRows.rows) {
+      const revoked = await revokeDelegationPolicy(
+        row.id,
+        'owner-test',
+        'revoke during pr review',
+        NOW,
+      )
+      if (!revoked.ok) {
+        await asOwner((c) =>
+          c.query(
+            `UPDATE managed_delegation_policy SET revoked_at=$2, revoked_by='owner-test', revocation_reason='revoke' WHERE id=$1`,
+            [row.id, NOW],
+          ),
+        )
+      }
+    }
+    const revokedPoll = await pollManagedPrReviewReworkOnce({
+      issues: fakeIssues([
+        {
+          id: 501,
+          author: 'trusted-bot',
+          body: `新评审意见\n<!-- review:v1 verdict=changes sha=${'8'.repeat(40)} -->`,
+          createdAt: NOW,
+        },
+      ]),
+      reviewRework: {
+        trustedReviewers: ['trusted-bot'],
+        hmacSecret: '',
+        maxRounds: 2,
+        explicitMaxRounds: false,
+      },
+      now: () => NOW,
+    })
+    if (!revokedPoll.ok) throw new Error(revokedPoll.error.detail)
+    expect(revokedPoll.ok).toBe(true)
+    if (!revokedPoll.ok) return
+    expect(revokedPoll.value.find((item) => item.taskId === ctxRevoked.taskId)?.outcome).toBe(
+      'limit_reached',
+    )
   })
 })

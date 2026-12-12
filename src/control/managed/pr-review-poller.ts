@@ -9,6 +9,10 @@ import { isReviewReworkEnabled, type ReviewReworkConfig } from '../../shared/rev
 import { enqueueManagedTicketWriteback, loadKeelPrCommentIds } from '../issue-writeback.js'
 import { selectLatestValidReviewComment } from '../review-marker.js'
 import { openDecisionRequestForTicket } from './decision-store.js'
+import {
+  checkHighAutonomyRootBudgetInTx,
+  evaluateExternalPrReviewProgress,
+} from './rework-progress.js'
 import { blockPendingActionsInTx } from './ticket-control.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
@@ -35,6 +39,7 @@ export interface ManagedPrReviewPollerDeps {
 interface ManagedPrReviewCandidate {
   readonly task_id: string
   readonly repo_id: string
+  readonly autonomy_preset: string
   readonly remote_url: string
   readonly default_branch: string
   readonly status: string
@@ -82,6 +87,7 @@ export async function pollManagedPrReviewReworkOnce(
         `SELECT DISTINCT ON (t.id)
                 t.id AS task_id,
                 t.repo_id,
+                r.autonomy_preset,
                 r.remote_url,
                 r.default_branch,
                 t.status,
@@ -179,8 +185,8 @@ export async function pollManagedPrReviewReworkOnce(
             }
           }
           const latestCt = (
-            await c.query<{ head_sha: string }>(
-              `SELECT head_sha FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC LIMIT 1`,
+            await c.query<{ head_sha: string; diff_digest: string | null }>(
+              `SELECT head_sha, diff_digest FROM managed_check_target WHERE task_id=$1 ORDER BY created_at DESC LIMIT 1`,
               [task.id],
             )
           ).rows[0]
@@ -215,8 +221,59 @@ export async function pollManagedPrReviewReworkOnce(
           }
 
           const currentRound = Number(task.pr_rework_count ?? 0)
-          const canRework =
-            currentRound < deps.reviewRework.maxRounds && task.attempts < task.max_attempts
+          const highAutonomyUnlimited =
+            candidate.autonomy_preset === 'high_autonomy' &&
+            deps.reviewRework.explicitMaxRounds !== true
+          let budgetVerdict: Awaited<ReturnType<typeof checkHighAutonomyRootBudgetInTx>> = {
+            allowed: true,
+          }
+          let progressVerdict: ReturnType<typeof evaluateExternalPrReviewProgress> | null = null
+          if (highAutonomyUnlimited) {
+            budgetVerdict = await checkHighAutonomyRootBudgetInTx(c, {
+              taskId: task.id,
+              repoId: task.repo_id,
+              now,
+              requireActiveDelegation: true,
+            })
+            if (budgetVerdict.allowed) {
+              const priorRows = (
+                await c.query<{ sanitized_body: string; diff_digest: string | null }>(
+                  `SELECT rv.sanitized_body,
+                          COALESCE(
+                            (SELECT ct2.diff_digest FROM managed_check_target ct2
+                             WHERE ct2.task_id=rv.task_id AND ct2.pr_number=rv.pr_number AND ct2.head_sha=rv.head_sha
+                             ORDER BY ct2.created_at DESC LIMIT 1),
+                            (SELECT ai.diff_digest FROM managed_action_intent ai
+                             WHERE ai.task_id=rv.task_id AND ai.action='push_and_pr' AND ai.head_sha=rv.head_sha
+                             ORDER BY ai.created_at DESC LIMIT 1)
+                          ) AS diff_digest
+                   FROM managed_pr_review_revision rv
+                   WHERE rv.task_id=$1 AND rv.pr_number=$2
+                   ORDER BY rv.revision_round ASC, rv.created_at ASC`,
+                  [task.id, candidate.pr_number],
+                )
+              ).rows
+              const priorReviewedDiffDigests = new Set(
+                priorRows
+                  .map((r) => r.diff_digest)
+                  .filter((d): d is string => typeof d === 'string' && d.length > 0),
+              )
+              progressVerdict = evaluateExternalPrReviewProgress({
+                priorRevisions: priorRows.map((r) => ({ sanitizedBody: r.sanitized_body })),
+                priorReviewedDiffDigests,
+                currentDiffDigest: latestCt.diff_digest,
+                sanitizedBody: selected.sanitizedBody,
+              })
+            }
+          }
+          const canRework = highAutonomyUnlimited
+            ? budgetVerdict.allowed &&
+              (progressVerdict?.progressed ?? false) &&
+              task.attempts < task.max_attempts
+            : currentRound < deps.reviewRework.maxRounds && task.attempts < task.max_attempts
+          const effectiveLimit = highAutonomyUnlimited
+            ? Math.max(deps.reviewRework.maxRounds, currentRound + 1)
+            : deps.reviewRework.maxRounds
           const workflowNode = (
             await c.query<{ id: string; workflow_id: string; status: string }>(
               `SELECT id, workflow_id, status
@@ -294,7 +351,7 @@ export async function pollManagedPrReviewReworkOnce(
               pr_url: candidate.pr_url,
               head_sha: selected.sha,
               round: nextRound,
-              limit: deps.reviewRework.maxRounds,
+              limit: effectiveLimit,
               source: 'review_v1',
               comment_id: selected.commentId,
               reviewer: selected.author,
@@ -307,6 +364,7 @@ export async function pollManagedPrReviewReworkOnce(
                  current_stage='execute',
                  control_generation=$2,
                  pr_rework_count=$3,
+                 max_attempts=CASE WHEN $6::boolean THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
                  pending_decision_id=NULL,
                  pending_decision_revision=NULL,
                  lease_token=NULL,
@@ -326,7 +384,7 @@ export async function pollManagedPrReviewReworkOnce(
                       base_sha: task.baseline_commit,
                       head_sha: selected.sha,
                       round: nextRound,
-                      limit: deps.reviewRework.maxRounds,
+                      limit: effectiveLimit,
                       feedback_facts: prReworkHandoff,
                       requested_at: now,
                     },
@@ -334,6 +392,7 @@ export async function pollManagedPrReviewReworkOnce(
                   ),
                 ),
                 now,
+                highAutonomyUnlimited,
               ],
             )
             await ticketEvent(c, task.id, 'ManagedPrReworkRequested', {
@@ -352,11 +411,14 @@ export async function pollManagedPrReviewReworkOnce(
             }
           }
 
-          // 达到上限：登记 limit_reached 并确保停留在 WAITING_HUMAN 等待人工决定
-          const limitMessage =
-            currentRound >= deps.reviewRework.maxRounds
-              ? `PR_REWORK_LIMIT: 已达外部 review:v1 自动返工上限（${currentRound}/${deps.reviewRework.maxRounds}）`
-              : `ATTEMPT_LIMIT: ticket 尝试预算不足（${task.attempts}/${task.max_attempts}），无法继续外部 review:v1 返工`
+          // 达到上限、无实质进展或预算耗尽：登记 limit_reached 并确保停留在 WAITING_HUMAN 等待人工决定
+          const limitMessage = !budgetVerdict.allowed
+            ? budgetVerdict.detail
+            : highAutonomyUnlimited && progressVerdict?.progressed === false
+              ? `PR_REWORK_LIMIT: 外部 review:v1 verdict=changes 无实质新进展（${progressVerdict.reason}，当前第 ${currentRound} 轮）`
+              : currentRound >= deps.reviewRework.maxRounds
+                ? `PR_REWORK_LIMIT: 已达外部 review:v1 自动返工上限（${currentRound}/${deps.reviewRework.maxRounds}）`
+                : `ATTEMPT_LIMIT: ticket 尝试预算不足（${task.attempts}/${task.max_attempts}），无法继续外部 review:v1 返工`
           await c.query(
             `INSERT INTO managed_pr_review_revision
            (task_id, repo_id, pr_number, comment_id, head_sha, reviewer, sanitized_body, revision_round, outcome, created_at, updated_at)
@@ -489,7 +551,7 @@ export async function pollManagedPrReviewReworkOnce(
             commentId: selected.commentId,
             reviewer: selected.author,
             round: currentRound,
-            limit: deps.reviewRework.maxRounds,
+            limit: effectiveLimit,
             reason: limitMessage,
           })
           return {
