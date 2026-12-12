@@ -62,6 +62,7 @@ import {
   verifyFailureFacts,
 } from './ticket-gates.js'
 import {
+  isAdvisoryPlanningPackage,
   isAutonomousCyclePackage,
   ticketPackageDigest,
   validateTicketPackage,
@@ -140,7 +141,7 @@ function section(id: string, content: string, source: string): ContextSection {
  */
 export function roleInstruction(
   stage: ManagedTicketStageName,
-  options?: { readonly autonomousCycle?: boolean },
+  options?: { readonly autonomousCycle?: boolean; readonly advisoryPlanning?: boolean },
 ): string {
   const common =
     '你是 jstack managed ticket 阶段执行者。只执行当前阶段，不能切换阶段，不能修改固定工作流包。' +
@@ -186,6 +187,9 @@ export function roleInstruction(
         ' 逐条记录 command、exit_code、passed、output_digest、output_excerpt。' +
         ' checks 的每一项都是硬门禁，只列仓库内定义或 ticket 明确要求的确定性验证命令；' +
         '严禁在 /tmp 或仓库外编写临时脚本、monkey-patch 探针或额外推断断言并列入 checks 阻塞交付，辅助观察请写入 summary。' +
+        (options?.advisoryPlanning
+          ? ' 当前已协商 advisory 规划契约，且本会话是由 Keel 控制的独立 verify 上下文：无论 ticket 规模估计是否为 L/XL，都只须运行确定性真实检查并如实汇报 verdict，不要因规模标签或交互式子代理工具缺失而自判 blocked。'
+          : '') +
         ' 检查未通过时仍输出 status=completed 并保留 passed=false 与真实退出码：' +
         'Keel 据此自动回流返工或暂停等待决策；不要改用 status=rework，也不要自行修复。' +
         ' claim 写验证重点与覆盖范围（例如“验证收据投影、窄屏布局与旧数据回退”），不写通过数量、“全部通过”或命令全文。' +
@@ -829,10 +833,11 @@ export async function buildTicketContext(
     human_decisions: decisions,
   })
   const autonomousCycle = isAutonomousCyclePackage(ticketPackage)
+  const advisoryPlanning = isAdvisoryPlanningPackage(ticketPackage)
   const sections = [
     section(
       'role',
-      roleInstruction(stage, { autonomousCycle }),
+      roleInstruction(stage, { autonomousCycle, advisoryPlanning }),
       autonomousCycle ? 'fixed:ticket/roles-v2' : 'fixed:ticket/roles-v1',
     ),
     ...(stage === 'execute' || stage === 'verify'

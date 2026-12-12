@@ -236,6 +236,12 @@ describe('managed ticket protocol', () => {
     if (!pollutedRes.ok) {
       expect(pollutedRes.error.detail).toContain('不得包含作者写权限')
     }
+
+    const v1WithAdvisory = {
+      ...fixtureTicketPackage({ protocolVersion: '1.0' }),
+      planning_contract: 'advisory',
+    }
+    expect(validateTicketPackage(v1WithAdvisory).ok).toBe(false)
   })
 })
 

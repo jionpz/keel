@@ -311,12 +311,30 @@ function resolveRoutePackage(
   }
   const dest = join(workRoot, 'route-package-merged.json')
   try {
-    // 仅从 PATH 中的 jstack 可执行文件导出
-    const out = execFileSync(
-      'jstack',
-      ['managed-export', '--route', '--protocol-version', '2.0', '--completion-target', 'merged'],
-      { encoding: 'utf8', env: context.env, timeout: 15_000 },
-    )
+    // 仅从 PATH 中的 jstack 可执行文件导出：优先协商 advisory 规划契约，旧版 jstack CLI 自动回退 strict 2.0
+    let out: string
+    try {
+      out = execFileSync(
+        'jstack',
+        [
+          'managed-export',
+          '--route',
+          '--protocol-version',
+          '2.0',
+          '--planning-contract',
+          'advisory',
+          '--completion-target',
+          'merged',
+        ],
+        { encoding: 'utf8', env: context.env, timeout: 15_000 },
+      )
+    } catch {
+      out = execFileSync(
+        'jstack',
+        ['managed-export', '--route', '--protocol-version', '2.0', '--completion-target', 'merged'],
+        { encoding: 'utf8', env: context.env, timeout: 15_000 },
+      )
+    }
     const validated = validateRoutePackage(JSON.parse(out))
     if (!validated.ok) {
       return { ok: false, reason: `导出 route 包校验失败: ${validated.error.detail}` }
