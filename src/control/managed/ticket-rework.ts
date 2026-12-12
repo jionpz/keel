@@ -1348,7 +1348,12 @@ export async function interruptedExecuteRecovery(
   // 若已有干净的后代 commit（例如 execute 已提交但回执 SCHEMA_VIOLATION / PROTOCOL_ERROR / 超时 / 崩溃），
   // 优先走严格来源与 checkpoint 核验，确认无误后进入回执补齐/复核而不重复扣代码返工次数。
   if (worktree.clean && worktree.head !== expectedInput) {
-    if (CHECKPOINT_ONLY_EXECUTE_ERRORS.has(errorLabel) && decisionBinding === undefined) {
+    const repoBinding = await getRepoBinding(task.repo_id)
+    if (
+      repoBinding?.autonomy_preset !== 'high_autonomy' &&
+      CHECKPOINT_ONLY_EXECUTE_ERRORS.has(errorLabel) &&
+      decisionBinding === undefined
+    ) {
       const budget = readProtocolRecoveryBudget(task.handoff)
       if (budget.count >= budget.limit) {
         return err(
@@ -1359,7 +1364,6 @@ export async function interruptedExecuteRecovery(
         )
       }
     }
-    const repoBinding = await getRepoBinding(task.repo_id)
     const provenance = await verifyWorktreeCommitProvenance({
       task,
       previous,

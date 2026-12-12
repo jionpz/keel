@@ -512,7 +512,7 @@ export async function selectAnomalyCandidates(
               (handoff->'supervision'->'human_reeval'->>'request_id') IS DISTINCT FROM pending_decision_id::text
               OR COALESCE((handoff->'supervision'->'human_reeval'->>'reeval_count')::int, 0) < $15::int
               OR (
-                COALESCE((handoff->'supervision'->'human_reeval'->>'deterministic_recheck_count')::int, 0) < $16::int
+                (repo_autonomy_preset = 'high_autonomy' OR COALESCE((handoff->'supervision'->'human_reeval'->>'deterministic_recheck_count')::int, 0) < $16::int)
                 AND (handoff->'supervision'->'human_reeval'->>'sql_epoch_tag') IS DISTINCT FROM reeval_epoch_tag
                 AND (
                   NULLIF(handoff->'supervision'->'human_reeval'->>'last_deterministic_recheck_at', '') IS NULL

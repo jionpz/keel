@@ -189,8 +189,6 @@ export function validateRoutePlan(
             `route ${plan.route_size} 的 ticket 必须同为 ${plan.route_size}`,
           ),
         )
-    } else if (SIZE_ORDER.indexOf(ticket.size) > SIZE_ORDER.indexOf(plan.route_size)) {
-      return err(makeError('SCHEMA_VIOLATION', `ticket ${ticket.key} 大于整体路线规模`))
     }
     const scopePaths = new Set<string>()
     for (const rawPath of ticket.scope_paths) {
@@ -223,8 +221,6 @@ export function validateRoutePlan(
   const cyclic = cycleNodes(plan)
   if (cyclic.length > 0)
     return err(makeError('SCHEMA_VIOLATION', `ticket 依赖存在循环：${cyclic.join(',')}`))
-  const roots = plan.tickets.filter((ticket) => ticket.depends_on.length === 0)
-  if (roots.length === 0) return err(makeError('SCHEMA_VIOLATION', 'ticket 图没有可启动的根节点'))
   // 允许无环多依赖汇合（扇入节点）：物化阶段按拓扑序确定性集成分支提交，冲突则显式阻断
   return ok({ plan, digest: routePlanDigest(plan) })
 }
