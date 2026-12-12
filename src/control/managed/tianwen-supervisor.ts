@@ -94,6 +94,7 @@ import {
   sanitizeSystemicText,
 } from './systemic-healing-store.js'
 import {
+  buildHighAutonomyTianwenFailoverPolicy,
   classifyTianwenFailure,
   DEFAULT_TIANWEN_FAILOVER_POLICY,
   decideFailoverAction,
@@ -834,10 +835,39 @@ export async function tickTianwenSupervisor(
         controlGeneration: nextGen,
       })
 
+      const priorFailoverCost = prevFailover?.total_cost_usd ?? 0
+      const knownRootCost = ownerRootUsage?.knownCostUsd ?? initialBudgetState.ledger.cost_usd ?? 0
+      const otherRootCost = Math.max(0, Number((knownRootCost - priorFailoverCost).toFixed(6)))
+      const remainingOwnerCostUsd =
+        ownerBudgetCaps.maxCostUsd === null
+          ? null
+          : Math.max(0, Number((ownerBudgetCaps.maxCostUsd - otherRootCost).toFixed(6)))
+      const remainingOwnerAttempts =
+        ownerBudgetCaps.explicitMaxAttempts === undefined ||
+        ownerBudgetCaps.explicitMaxAttempts === null
+          ? null
+          : Math.max(
+              0,
+              ownerBudgetCaps.explicitMaxAttempts -
+                (ownerRootUsage?.knownAttempts ?? initialBudgetState.ledger.attempts),
+            )
+      const resolvedFailoverPolicy: TianwenFailoverPolicy =
+        autonomyPreset === 'high_autonomy'
+          ? {
+              ...buildHighAutonomyTianwenFailoverPolicy({
+                remainingOwnerCostUsd,
+                remainingOwnerAttempts,
+                allowedProfileCount: allowedProfiles.length,
+              }),
+              ...(deps.failoverPolicy ?? {}),
+            }
+          : failoverPolicy
+
       return {
         kind: 'ready' as const,
         task,
         autonomyPreset,
+        failoverPolicy: resolvedFailoverPolicy,
         request: opened.value,
         controlGeneration: nextGen,
         currentProgress,
@@ -901,7 +931,7 @@ export async function tickTianwenSupervisor(
       ...(prepared.prevFailover === null
         ? {}
         : { priorCostUsd: prepared.prevFailover.total_cost_usd }),
-      failoverPolicy,
+      failoverPolicy: prepared.failoverPolicy,
       enableLeaseRenewal: deps.now === undefined,
       feedbackSourceRef: 'control:tianwen-supervisor:validation-feedback',
     })
@@ -1033,7 +1063,7 @@ export async function tickTianwenSupervisor(
           failedRoutesSet.length > 0 ? [...failedRoutesSet] : [finalSelectedRoute ?? 'primary'],
         originalError: prepared.originalError,
         nowIso: settleTime,
-        policy: failoverPolicy,
+        policy: prepared.failoverPolicy,
       })
 
       const settledFailover = await asRole('keel_control', async (c) => {
@@ -1085,6 +1115,14 @@ export async function tickTianwenSupervisor(
             costUsd: failoverDecision.nextState.total_cost_usd,
             switchedFrom: switchedFromSet,
           })
+          if (roundCostUsd > 0 || (roundUsage.tokens_in ?? 0) + (roundUsage.tokens_out ?? 0) > 0) {
+            await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
+              attemptId,
+              requestId: prepared.request.id,
+              usage: roundUsage,
+              source: 'supervisor_failover_cooldown',
+            })
+          }
           return {
             kind: 'cooldown' as const,
             action: 'supervisor_failover_cooldown',

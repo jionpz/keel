@@ -14,6 +14,8 @@ import { CLAUDE_TOOL_INVENTORY_2_1_314 } from '../../execution/adapters/claude-c
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { JstackRoutePackage, TianwenDecision } from '../../generated/managed.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import { publishHighAutonomyPolicy } from './autonomy-policy.js'
+import { readRootWorkflowBudgetUsageInTx } from './budget-evidence.js'
 import {
   listDelegationPolicies,
   openDecisionRequestForTicket,
@@ -22,11 +24,14 @@ import {
 import { evaluateTicketLiveness } from './liveness-policy.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
 import {
+  buildHighAutonomyTianwenFailoverPolicy,
   classifyTianwenFailure,
   computeFailoverBackoffMs,
+  DEFAULT_TIANWEN_FAILOVER_POLICY,
   decideFailoverAction,
   parseRetryAfterMs,
   selectAuthorizedFailoverProfiles,
+  type TianwenFailoverState,
 } from './tianwen-failover-policy.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
@@ -1106,6 +1111,383 @@ describe('天问监督器自身高可用与故障转移 (#375)', () => {
           },
         }),
       ).rejects.toThrow(/KEEL_MODEL_PROFILE/)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('#506 三组对照：单轮 $0.50、第 4 次瞬断、第 3 次不同格式错误、显式长 Retry-After 及同错热循环隔离', () => {
+    const t0 = '2026-12-08T00:00:00.000Z'
+    const haPolicy = buildHighAutonomyTianwenFailoverPolicy({ allowedProfileCount: 1 })
+    const singleAblationOnlyCost = { ...DEFAULT_TIANWEN_FAILOVER_POLICY, maxCostUsd: null }
+
+    // 1. 单轮花费 $0.50 遇限流：原版直接 TIANWEN_BUDGET_EXHAUSTED；关单阈值在第 4 次仍死于 maxTransientAttempts；#506 仍冷却等待恢复
+    const origDollarCap = decideFailoverAction({
+      previousState: null,
+      idempotencyKey: 'k-cost',
+      category: 'rate_limit_or_quota',
+      detail: '429 temporary limit',
+      roundCostUsd: 0.5,
+      originalError: 'ERR',
+      nowIso: t0,
+      policy: DEFAULT_TIANWEN_FAILOVER_POLICY,
+    })
+    expect(origDollarCap.decision).toBe('isolate_permanent_or_exhausted')
+    if (origDollarCap.decision === 'isolate_permanent_or_exhausted') {
+      expect(origDollarCap.reasonCode).toBe('TIANWEN_BUDGET_EXHAUSTED')
+    }
+
+    const haDollarPass = decideFailoverAction({
+      previousState: null,
+      idempotencyKey: 'k-cost',
+      category: 'rate_limit_or_quota',
+      detail: '429 temporary limit',
+      roundCostUsd: 0.5,
+      originalError: 'ERR',
+      nowIso: t0,
+      policy: haPolicy,
+    })
+    expect(haDollarPass.decision).toBe('retry_after_cooldown')
+
+    // 2. 第 4 次连续瞬断 + 显式 Retry-After: 900s：
+    //    原版直接 TIANWEN_FAILOVER_EXHAUSTED 且旧退避被 300_000ms 截断；#506 严格遵从 900_000ms 且在第 4 次保持冷却
+    expect(
+      computeFailoverBackoffMs('rate_limit_or_quota', 1, 'HTTP 429 Retry-After: 900s', {
+        ...DEFAULT_TIANWEN_FAILOVER_POLICY,
+        maxExplicitRetryAfterMs: 300_000,
+      }),
+    ).toBe(300_000)
+    expect(
+      computeFailoverBackoffMs(
+        'rate_limit_or_quota',
+        4,
+        'HTTP 429 Retry-After: 900s',
+        haPolicy,
+        Date.parse(t0),
+      ),
+    ).toBe(900_000)
+
+    const threePrevTransient: TianwenFailoverState = {
+      idempotency_key: 'k-tr4',
+      attempt_count: 3,
+      format_retry_count: 0,
+      total_cost_usd: 0.6,
+      last_failure_category: 'transient_network',
+      last_error: '503',
+      last_failed_at: t0,
+      next_retry_at: null,
+      cooldown_until_by_route: {},
+      attempted_routes: ['primary'],
+      original_error: 'ERR',
+      isolated_reason: null,
+      isolated_at: null,
+    }
+    const onlyCostOff4th = decideFailoverAction({
+      previousState: threePrevTransient,
+      idempotencyKey: 'k-tr4',
+      category: 'rate_limit_or_quota',
+      detail: 'HTTP 429 Retry-After: 900s',
+      roundCostUsd: 0.05,
+      originalError: 'ERR',
+      nowIso: '2026-12-08T00:10:00.000Z',
+      policy: singleAblationOnlyCost,
+    })
+    expect(onlyCostOff4th.decision).toBe('isolate_permanent_or_exhausted')
+
+    const ha4thTransient = decideFailoverAction({
+      previousState: threePrevTransient,
+      idempotencyKey: 'k-tr4',
+      category: 'rate_limit_or_quota',
+      detail: 'HTTP 429 Retry-After: 900s',
+      roundCostUsd: 0.05,
+      originalError: 'ERR',
+      nowIso: '2026-12-08T00:10:00.000Z',
+      policy: haPolicy,
+    })
+    expect(ha4thTransient.decision).toBe('retry_after_cooldown')
+    if (ha4thTransient.decision === 'retry_after_cooldown') {
+      expect(ha4thTransient.backoffMs).toBe(900_000)
+      expect(ha4thTransient.nextRetryAt).toBe('2026-12-08T00:25:00.000Z')
+    }
+
+    // 3. 第 3 次不同格式错误 vs 连续相同格式错误热循环隔离
+    let origFmtState: TianwenFailoverState | null = null
+    let haDiffFmtState: TianwenFailoverState | null = null
+    for (let i = 1; i <= 3; i++) {
+      const d1 = decideFailoverAction({
+        previousState: origFmtState,
+        idempotencyKey: 'k-fmt-orig',
+        category: 'format_or_schema_invalid',
+        detail: `schema field_${i} invalid json`,
+        roundCostUsd: 0.02,
+        originalError: 'ERR',
+        nowIso: t0,
+        policy: DEFAULT_TIANWEN_FAILOVER_POLICY,
+      })
+      origFmtState = d1.nextState
+
+      const d2 = decideFailoverAction({
+        previousState: haDiffFmtState,
+        idempotencyKey: 'k-fmt-ha',
+        category: 'format_or_schema_invalid',
+        detail: `schema field_${i} invalid json`,
+        roundCostUsd: 0.02,
+        originalError: 'ERR',
+        nowIso: t0,
+        policy: haPolicy,
+      })
+      expect(d2.decision).toBe('retry_after_cooldown')
+      haDiffFmtState = d2.nextState
+    }
+    expect(origFmtState?.isolated_reason).toBe('TIANWEN_FAILOVER_EXHAUSTED')
+    expect(haDiffFmtState?.isolated_reason).toBeNull()
+
+    // 连续完全相同的格式错误指纹耗尽换策后诚实隔离，不无限热循环
+    let stuckSameFmt: TianwenFailoverState | null = null
+    let sameDecision = decideFailoverAction({
+      previousState: stuckSameFmt,
+      idempotencyKey: 'k-fmt-same',
+      category: 'format_or_schema_invalid',
+      detail: 'schema violation: identical unfixable token output',
+      roundCostUsd: 0.01,
+      originalError: 'ERR',
+      nowIso: t0,
+      policy: haPolicy,
+    })
+    for (let i = 0; i < 3 && sameDecision.decision === 'retry_after_cooldown'; i++) {
+      stuckSameFmt = sameDecision.nextState
+      sameDecision = decideFailoverAction({
+        previousState: stuckSameFmt,
+        idempotencyKey: 'k-fmt-same',
+        category: 'format_or_schema_invalid',
+        detail: 'schema violation: identical unfixable token output',
+        roundCostUsd: 0.01,
+        originalError: 'ERR',
+        nowIso: t0,
+        policy: haPolicy,
+      })
+    }
+    expect(sameDecision.decision).toBe('isolate_permanent_or_exhausted')
+  })
+
+  it('#506 端到端回放：跨越 $0.50、第 4 次限流、Retry-After 900s、第 3 次格式纠错后交付 DONE（兄弟不饥饿 + 显式预算保护）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-506-e2e-'))
+    try {
+      const f1 = await initGitFixture(join(dir, 'main-repo'))
+      const { repoId: r1, policy: p1 } = await setupHighAutonomyRepo(f1)
+      const f2 = await initGitFixture(join(dir, 'sibling-repo'))
+      const { repoId: r2 } = await setupHighAutonomyRepo(f2)
+
+      const mainTask = await seedSingleTaskWorkflow({
+        dir: join(dir, 'main-repo'),
+        repoId: r1,
+        worktreeRoot: f1.worktreeRoot,
+        title: '#506 主任务恢复交付',
+      })
+      const sibTask = await seedSingleTaskWorkflow({
+        dir: join(dir, 'sibling-repo'),
+        repoId: r2,
+        worktreeRoot: f2.worktreeRoot,
+        title: '#506 独立兄弟任务',
+      })
+
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task SET status='PAUSED', last_error='TRANSIENT_STALL' WHERE id=$1`,
+          [mainTask.taskId],
+        ),
+      )
+
+      let clockMs = Date.now() + 1_000
+      let mainDecideCalls = 0
+      const mainDecide: ManagedTicketDecisionRunner = async (input) => {
+        mainDecideCalls++
+        const parsed = JSON.parse(
+          input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+        ) as { request: { options: readonly { id: string; text: string }[] } }
+
+        // 第 1 次：单轮花费 $0.50 遇 429
+        if (mainDecideCalls === 1) {
+          return {
+            ok: false,
+            error: makeError('HARNESS_UNAVAILABLE', 'HTTP 429 quota exhausted'),
+            usage: { tokens_in: 500, tokens_out: 100, cost_usd: 0.5, cost_basis: 'billed' },
+          }
+        }
+        // 第 2..3 次：连续瞬态网络故障
+        if (mainDecideCalls <= 3) {
+          return {
+            ok: false,
+            error: makeError('HARNESS_UNAVAILABLE', '503 ECONNRESET upstream glitch'),
+            usage: { tokens_in: 100, tokens_out: 20, cost_usd: 0.05, cost_basis: 'billed' },
+          }
+        }
+        // 第 4 次：超过 3 次阈值后带显式 Retry-After: 900s
+        if (mainDecideCalls === 4) {
+          return {
+            ok: false,
+            error: makeError('HARNESS_UNAVAILABLE', 'HTTP 429 Retry-After: 900s'),
+            usage: { tokens_in: 100, tokens_out: 20, cost_usd: 0.05, cost_basis: 'billed' },
+          }
+        }
+        // 第 5..8 次：4 次（跨 2 轮 × 单轮 1 次纠错）不同 Schema 格式错误
+        if (mainDecideCalls <= 8) {
+          return {
+            ok: false,
+            error: makeError(
+              'PROTOCOL_ERROR',
+              `post_validate schema mismatch variant_${mainDecideCalls}`,
+            ),
+            usage: { tokens_in: 80, tokens_out: 30, cost_usd: 0.02, cost_basis: 'billed' },
+          }
+        }
+        // 第 8 次：恢复并输出合法返工决策
+        return {
+          ok: true,
+          value: {
+            usage: TEST_USAGE,
+            output: makeReworkDecision({
+              requestOptions: parsed.request.options,
+              policyId: p1.id,
+              policyVersion: p1.version,
+              guidance: '恢复后执行交付',
+            }),
+          },
+        }
+      }
+
+      // 跑前 4 轮：命中单轮 $0.50 + 第 4 次 429 Retry-After: 900s
+      for (let i = 0; i < 4; i++) {
+        const res = await tickTianwenSupervisor(
+          {
+            decide: mainDecide,
+            now: () => new Date(clockMs).toISOString(),
+          },
+          { taskId: mainTask.taskId },
+        )
+        expect(res.ok && res.value?.kind).toBe('cooldown')
+        const row = (
+          await asOwner((c) =>
+            c.query<{ lease_token: string | null; next_retry_at: string | null }>(
+              `SELECT lease_token, handoff->'supervision'->'failover'->>'next_retry_at' AS next_retry_at
+               FROM managed_ticket_task WHERE id=$1`,
+              [mainTask.taskId],
+            ),
+          )
+        ).rows[0]
+        // 等待期间必须释放租约
+        expect(row?.lease_token).toBeNull()
+        if (i < 3) {
+          clockMs = Date.parse(row?.next_retry_at ?? '') + 1000
+        } else {
+          // 第 4 次严格遵从 900s Retry-After（不得被 300s 截断），且提前 600s 尝试时零模型调用
+          const targetRetryMs = Date.parse(row?.next_retry_at ?? '')
+          expect(targetRetryMs - clockMs).toBe(900_000)
+          const earlyAttempt = await tickTianwenSupervisor(
+            {
+              decide: mainDecide,
+              now: () => new Date(clockMs + 600_000).toISOString(),
+            },
+            { taskId: mainTask.taskId },
+          )
+          expect(earlyAttempt.ok && earlyAttempt.value).toBeNull()
+          expect(mainDecideCalls).toBe(4)
+
+          // 兄弟仓在主仓冷却期间零阻塞完成 DELIVERED/DONE
+          const sibDelivered = await driveBranchReadyToDone(
+            sibTask.workflowId,
+            sibTask.taskId,
+            sibTask.worker,
+          )
+          expect(sibDelivered.status).toBe('DONE')
+          clockMs = targetRetryMs + 1000
+        }
+      }
+
+      // 第 5..7 轮：跨越 3 次不同格式错误
+      for (let i = 0; i < 2; i++) {
+        const fmtRes = await tickTianwenSupervisor(
+          {
+            decide: mainDecide,
+            now: () => new Date(clockMs).toISOString(),
+          },
+          { taskId: mainTask.taskId },
+        )
+        expect(fmtRes.ok && fmtRes.value?.kind).toBe('cooldown')
+        const nextIso = (
+          await asOwner((c) =>
+            c.query<{ next_retry_at: string | null }>(
+              `SELECT handoff->'supervision'->'failover'->>'next_retry_at' AS next_retry_at
+               FROM managed_ticket_task WHERE id=$1`,
+              [mainTask.taskId],
+            ),
+          )
+        ).rows[0]?.next_retry_at
+        clockMs = Date.parse(nextIso ?? '') + 1000
+      }
+
+      // 第 9 次调用成功恢复 -> REWORK -> 完成 DONE
+      const finalSup = await tickTianwenSupervisor(
+        {
+          decide: mainDecide,
+          now: () => new Date(clockMs).toISOString(),
+        },
+        { taskId: mainTask.taskId },
+      )
+      expect(finalSup.ok).toBe(true)
+      expect(finalSup.ok && finalSup.value?.status).toBe('READY')
+      expect(mainDecideCalls).toBe(9)
+
+      // 冷却轮次费用已持久化写入 #505 根账本（$0.50 + 0.05*3 + 0.02*4 + 0.02 = $0.75）
+      const ledgerDuring = await asRole('keel_control', (c) =>
+        readRootWorkflowBudgetUsageInTx(c, {
+          taskId: mainTask.taskId,
+          now: new Date(clockMs).toISOString(),
+        }),
+      )
+      expect(ledgerDuring.knownCostUsd).toBeGreaterThanOrEqual(0.75)
+
+      const delivered = await driveBranchReadyToDone(
+        mainTask.workflowId,
+        mainTask.taskId,
+        mainTask.worker,
+      )
+      expect(delivered.status).toBe('DONE')
+
+      // 保护反例：若所有者显式设定总预算 $0.72，新子票归属于同一根工作流且已达上限后立即被拦截
+      const strictCap = await publishHighAutonomyPolicy({
+        projectId: r1,
+        owner: 'owner-alice',
+        now: new Date(clockMs).toISOString(),
+        maxCostUsd: 0.72,
+      })
+      expect(strictCap.ok).toBe(true)
+      const capTask = await seedSingleTaskWorkflow({
+        dir: join(dir, 'main-repo'),
+        repoId: r1,
+        worktreeRoot: f1.worktreeRoot,
+        title: '#506 显式预算超限保护反例',
+      })
+      await asOwner(async (c) => {
+        await c.query(
+          `INSERT INTO managed_workflow_event(workflow_id, type, payload)
+           VALUES($1, 'ManagedWorkflowBound', $2::jsonb)`,
+          [capTask.workflowId, JSON.stringify({ parentWorkflowId: mainTask.workflowId })],
+        )
+        await c.query(
+          `UPDATE managed_ticket_task SET status='PAUSED', last_error='OWNER_CAP_CHECK' WHERE id=$1`,
+          [capTask.taskId],
+        )
+      })
+      const blockedByOwnerCap = await tickTianwenSupervisor(
+        {
+          decide: mainDecide,
+          now: () => new Date(clockMs + 1000).toISOString(),
+        },
+        { taskId: capTask.taskId },
+      )
+      expect(blockedByOwnerCap.ok && blockedByOwnerCap.value?.kind).toBe('budget_exhausted')
+      expect(blockedByOwnerCap.ok && blockedByOwnerCap.value?.status).toBe('PAUSED')
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
