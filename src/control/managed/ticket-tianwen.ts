@@ -14,7 +14,16 @@ import type {
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
-import { readTaskObservedFacts } from './budget-evidence.js'
+import {
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
+  hasExplicitOwnerBudgetCap,
+} from './adaptive-rescue-policy.js'
+import {
+  readRepoDelegationPoliciesInTx,
+  readRootWorkflowBudgetUsageInTx,
+  readTaskObservedFacts,
+} from './budget-evidence.js'
 import {
   decisionContinues,
   escalateDecisionRequestInTx,
@@ -29,6 +38,7 @@ import {
   retrieveActiveProjectDecisionsInTx,
 } from './project-decision-query.js'
 import {
+  buildHighAutonomyTianwenFailoverPolicy,
   buildTianwenProposal,
   classifyTianwenFailure,
   DEFAULT_TIANWEN_FAILOVER_POLICY,
@@ -328,6 +338,9 @@ type ClaimedTianwenInput =
       readonly task: ManagedTicketTask
       readonly request: DecisionRequest
       readonly context: Context
+      readonly highAutonomy: boolean
+      readonly remainingOwnerCostUsd: number | null
+      readonly remainingOwnerAttempts: number | null
     }
 
 async function claimTianwenInput(
@@ -386,6 +399,41 @@ async function claimTianwenInput(
       }
       return { kind: 'immediate', result: escalated }
     }
+    const repoRow = (
+      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+        task.repo_id,
+      ])
+    ).rows[0]
+    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+    const policies = await readRepoDelegationPoliciesInTx(c, task.repo_id)
+    const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: task.id, now })
+    const ownerCaps = deriveRepoOwnerBudgetCaps(policies, now, {
+      hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
+    })
+    if (hasExplicitOwnerBudgetCap(ownerCaps)) {
+      const gate = evaluateOwnerBudgetGate(ownerCaps, rootUsage, now)
+      if (gate.exhausted) {
+        const escalated = await finalizeUnavailable(c, task, request, gate.detail, ZERO_USAGE, now)
+        return { kind: 'immediate', result: escalated }
+      }
+    }
+    const failoverKey = sha256CanonicalJson({ request_id: request.id, revision: request.revision })
+    const rawPrevFailover = readTianwenFailoverState(objectRecord(task.handoff)?.tianwen_failover)
+    const prevFailover = rawPrevFailover?.idempotency_key === failoverKey ? rawPrevFailover : null
+    const priorFailoverCost = prevFailover?.total_cost_usd ?? 0
+    const otherRootCost = Math.max(
+      0,
+      Number((rootUsage.knownCostUsd - priorFailoverCost).toFixed(6)),
+    )
+    const remainingOwnerCostUsd =
+      ownerCaps.maxCostUsd === null
+        ? null
+        : Math.max(0, Number((ownerCaps.maxCostUsd - otherRootCost).toFixed(6)))
+    const remainingOwnerAttempts =
+      ownerCaps.explicitMaxAttempts === undefined || ownerCaps.explicitMaxAttempts === null
+        ? null
+        : Math.max(0, ownerCaps.explicitMaxAttempts - rootUsage.knownAttempts)
+
     if (task.lease_token !== null) {
       await ticketEvent(c, task.id, 'ManagedTicketTianwenLeaseExpired', {
         requestId,
@@ -405,7 +453,16 @@ async function claimTianwenInput(
       requestRevision: revision,
       attemptId,
     })
-    return { kind: 'claimed', attemptId, task, request, context: built.context }
+    return {
+      kind: 'claimed',
+      attemptId,
+      task,
+      request,
+      context: built.context,
+      highAutonomy,
+      remainingOwnerCostUsd,
+      remainingOwnerAttempts,
+    }
   })
 }
 
@@ -417,10 +474,6 @@ export async function runTicketTianwen(
 ): Promise<Result<TicketTianwenResult>> {
   const nowFn = options.now ?? (() => new Date().toISOString())
   const now = nowFn()
-  const failoverPolicy: TianwenFailoverPolicy = {
-    ...DEFAULT_TIANWEN_FAILOVER_POLICY,
-    ...(options.failoverPolicy ?? {}),
-  }
   const leaseSeconds = options.leaseSeconds ?? managedExecutionLeaseSeconds()
   let claimed: ClaimedTianwenInput
   try {
@@ -431,6 +484,17 @@ export async function runTicketTianwen(
   if (claimed.kind === 'immediate') return claimed.result
 
   const { attemptId, task, request, context } = claimed
+  const baseFailoverPolicy = claimed.highAutonomy
+    ? buildHighAutonomyTianwenFailoverPolicy({
+        remainingOwnerCostUsd: claimed.remainingOwnerCostUsd,
+        remainingOwnerAttempts: claimed.remainingOwnerAttempts,
+        allowedProfileCount: options.allowedProfiles?.length ?? 0,
+      })
+    : DEFAULT_TIANWEN_FAILOVER_POLICY
+  const failoverPolicy: TianwenFailoverPolicy = {
+    ...baseFailoverPolicy,
+    ...(options.failoverPolicy ?? {}),
+  }
   const failoverKey = sha256CanonicalJson({ request_id: request.id, revision: request.revision })
   const rawPrevFailover = readTianwenFailoverState(objectRecord(task.handoff)?.tianwen_failover)
   const prevFailover = rawPrevFailover?.idempotency_key === failoverKey ? rawPrevFailover : null
@@ -512,6 +576,14 @@ export async function runTicketTianwen(
           costUsd: failoverDecision.nextState.total_cost_usd,
           switchedFrom: switchedFromSet,
         })
+        if (roundCostUsd > 0 || (roundUsage.tokens_in ?? 0) + (roundUsage.tokens_out ?? 0) > 0) {
+          await ticketEvent(c, task.id, 'ManagedSupervisorUsageRecorded', {
+            attemptId,
+            requestId: request.id,
+            usage: roundUsage,
+            source: 'ticket_tianwen_failover_cooldown',
+          })
+        }
         return ok({
           taskId: task.id,
           requestId: request.id,

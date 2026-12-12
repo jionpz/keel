@@ -34,6 +34,11 @@ import { redactSecretsInText } from '../../shared/redact.js'
 import { matchesProtectedPath } from '../../shared/redline-policy.js'
 import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
 import type { RecoveryBinding, RecoveryFailure, RecoverySelection } from '../recovery-policy.js'
+import { deriveRepoExplicitMaxAttempts } from './adaptive-rescue-policy.js'
+import {
+  readRepoDelegationPoliciesInTx,
+  readRootWorkflowBudgetUsageInTx,
+} from './budget-evidence.js'
 import {
   defaultTechnicalDecisionExpiresAt,
   escalateDecisionRequest,
@@ -776,10 +781,42 @@ export async function failNonVerifyHarnessUnavailable(
     previous,
   )
   const consecutive = prior + 1
-  const exhaustedAttempts = claim.attempt >= claim.task.max_attempts
   const nowMs = Date.now()
-  const backoffSeconds = computeInfraBackoffSeconds(consecutive, detail, nowMs)
-  const pause = exhaustedAttempts || backoffSeconds === undefined
+  const nowIso = new Date(nowMs).toISOString()
+  const runtimeLimits = await asRole('keel_control', async (c) => {
+    const repoRow = (
+      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+        claim.task.repo_id,
+      ])
+    ).rows[0]
+    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+    if (!highAutonomy) {
+      return {
+        highAutonomy: false,
+        exhaustedExplicitAttempts: claim.attempt >= claim.task.max_attempts,
+      }
+    }
+    const policies = await readRepoDelegationPoliciesInTx(c, claim.task.repo_id)
+    const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, nowIso)
+    if (explicitMaxAttempts === null) {
+      return { highAutonomy: true, exhaustedExplicitAttempts: false }
+    }
+    const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+      taskId: claim.task.id,
+      now: nowIso,
+    })
+    return {
+      highAutonomy: true,
+      exhaustedExplicitAttempts: rootUsage.knownAttempts >= explicitMaxAttempts,
+    }
+  })
+  const backoffSeconds = computeInfraBackoffSeconds(consecutive, detail, nowMs, {
+    highAutonomy: runtimeLimits.highAutonomy,
+  })
+  const pause =
+    (runtimeLimits.highAutonomy
+      ? runtimeLimits.exhaustedExplicitAttempts
+      : claim.attempt >= claim.task.max_attempts) || backoffSeconds === undefined
   const infraBackoff: InfraBackoffState | undefined = pause
     ? undefined
     : {
@@ -891,7 +928,7 @@ export async function failStage(
       }
     }
     const nextHandoffExpr = patchKeys.length > 0 ? `${handoffBaseSql} || $4::jsonb` : handoffBaseSql
-    const refundInfraAttempt = !pause && infraBackoff !== undefined && infraBackoff.consecutive <= 6
+    const refundInfraAttempt = !pause && infraBackoff !== undefined
     const maxAttemptsSql = refundInfraAttempt ? ', max_attempts=max_attempts + 1' : ''
     await c.query(
       `UPDATE managed_ticket_task SET status=$3,last_error=$2${maxAttemptsSql},

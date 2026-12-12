@@ -5579,6 +5579,62 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     expect(resumed).toMatchObject({ ok: true, value: { status: 'READY' } })
     const task = await getManagedTicket(taskId)
     expect(task.ok && task.value.rework_count).toBe(2)
+
+    // #506：验证第 7 次明确重置不跌崖、Retry-After 解析及 high_autonomy 低频观察退避（保守模式第 4 次仍返回 undefined）
+    expect(parseQuotaResetDelaySeconds('HTTP 429 Retry-After: 900s', nowMs)).toBe(900)
+    expect(computeInfraBackoffSeconds(7, 'reset at 2026-12-06T03:35:00.000Z', nowMs)).toBe(905)
+    expect(computeInfraBackoffSeconds(7, 'generic rate limit', nowMs, { highAutonomy: true })).toBe(
+      900,
+    )
+
+    const { taskId: haTaskId, repoId: haRepoId, root: haRoot } = await seed()
+    await asOwner((c) =>
+      c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [haRepoId]),
+    )
+    const futureReset = new Date(Date.now() + 90_000).toISOString()
+    let failCount = 0
+    const sevenResetsWorker: ManagedTicketWorker = {
+      harness: 'pi',
+      toolInventory: workerTools,
+      run: async () => {
+        failCount += 1
+        if (failCount <= 7) {
+          return {
+            ok: false,
+            error: makeError('HARNESS_UNAVAILABLE', `HTTP 429 reset at ${futureReset}`),
+            usage: ZERO_USAGE,
+          }
+        }
+        const commit = await commitFile(haRoot, 'recovered-7th.txt', 'ok after 7th reset\n')
+        return {
+          ok: true,
+          value: {
+            output: success('execute', { commit, worktree_head: commit }),
+            usage: ZERO_USAGE,
+          },
+        }
+      },
+    }
+    for (let i = 1; i <= 7; i++) {
+      const tick = await tickManagedTicket(sevenResetsWorker, haTaskId)
+      expect(tick).toMatchObject({ ok: true, value: { status: 'READY', stage: 'execute' } })
+    }
+    const after7th = await getManagedTicket(haTaskId)
+    expect(after7th.ok).toBe(true)
+    if (after7th.ok) {
+      expect(after7th.value.status).toBe('READY')
+      expect(after7th.value.lease_token).toBeNull()
+      expect(
+        (after7th.value.handoff as { infra_backoff?: { consecutive?: number } })?.infra_backoff
+          ?.consecutive,
+      ).toBe(7)
+    }
+    expect(await tickManagedTicket(sevenResetsWorker, haTaskId)).toMatchObject({
+      ok: true,
+      value: { status: 'READY', stage: 'execute' },
+    })
+    const completedAfter7 = await getManagedTicket(haTaskId)
+    expect(completedAfter7.ok && completedAfter7.value.current_stage).toBe('verify')
   })
 
   it('控制台扩圈决策批准后真实更新节点 scope_paths 并可完成后续阶段（#327）', async () => {

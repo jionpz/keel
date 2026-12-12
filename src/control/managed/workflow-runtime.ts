@@ -1048,8 +1048,19 @@ export async function tickManagedWorkflow(
         const usagePayload = planned.usage === undefined ? {} : { usage: planned.usage }
         if (planned.error.kind === 'HARNESS_UNAVAILABLE') {
           const consecutive = (await priorConsecutivePlanBackoffs(claim.workflow.id)) + 1
+          const highAutonomy = await asRole('keel_control', async (c) => {
+            const row = (
+              await c.query<{ autonomy_preset: string }>(
+                'SELECT autonomy_preset FROM repo WHERE id=$1',
+                [claim.workflow.repo_id],
+              )
+            ).rows[0]
+            return row?.autonomy_preset === 'high_autonomy'
+          })
           const nowMs = Date.now()
-          const backoffS = computeInfraBackoffSeconds(consecutive, planned.error.detail, nowMs)
+          const backoffS = computeInfraBackoffSeconds(consecutive, planned.error.detail, nowMs, {
+            highAutonomy,
+          })
           if (backoffS !== undefined) {
             const retryAfter = new Date(nowMs + backoffS * 1000).toISOString()
             return finish(
