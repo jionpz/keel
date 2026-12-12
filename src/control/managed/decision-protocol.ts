@@ -11,6 +11,7 @@ import type {
 } from '../../generated/managed.js'
 import { MANAGED_SCHEMAS } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { isInternalSupervisoryOptionText } from './supervisor-handoff.js'
 
 const ajv = new Ajv2020({ allErrors: true })
 const validators = {
@@ -37,7 +38,20 @@ export function validateTianwenProposal(value: unknown): Result<TianwenProposal>
 }
 
 export function validateTianwenDecision(value: unknown): Result<TianwenDecision> {
-  return validated(validators.tianwenDecision, value)
+  const res = validated(validators.tianwenDecision, value)
+  if (!res.ok) return res
+  const ownerEsc = res.value.supervision_plan?.owner_escalation
+  if (ownerEsc !== undefined) {
+    if (ownerEsc.options.some((opt) => isInternalSupervisoryOptionText(opt))) {
+      return err(
+        makeError(
+          'SCHEMA_VIOLATION',
+          'owner_escalation.options 不得包含天问内部恢复菜单动作（reobserve_checks/rework/escalate_human 等）',
+        ),
+      )
+    }
+  }
+  return res
 }
 
 export function validateDecisionResolution(value: unknown): Result<DecisionResolution> {

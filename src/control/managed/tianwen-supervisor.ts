@@ -42,7 +42,6 @@ import {
 } from './adaptive-rescue-store.js'
 import { readRootWorkflowBudgetUsageInTx, readTaskObservedFacts } from './budget-evidence.js'
 import {
-  escalateDecisionRequestInTx,
   getDecisionRequest,
   listDelegationPoliciesInTx,
   openDecisionRequestForTicket,
@@ -65,6 +64,7 @@ import {
 } from './supervisor-handoff.js'
 import {
   escalateTaskForHumanInTx,
+  prepareCleanOwnerEscalationRequestInTx,
   stampSupervisorEscalationAttributionInTx,
   terminateTaskNonBusinessInTx,
   tryReevaluateWaitingHuman,
@@ -954,21 +954,27 @@ export async function tickTianwenSupervisor(
             return
           }
           settledConflict = true
-          const resolved = await escalateDecisionRequestInTx(
-            c,
-            prepared.request.id,
-            prepared.request.revision,
-            `天问监督语义/授权冲突：${failureError.detail}`,
-            settleTime,
-          )
+          const cleanEscalation = await prepareCleanOwnerEscalationRequestInTx(c, {
+            request: prepared.request,
+            reason: `天问监督语义/授权冲突：${failureError.detail}`,
+            operatorSummary: failureError.detail,
+            now: settleTime,
+          })
           await c.query(
             `UPDATE managed_ticket_task
-             SET lease_token=NULL, lease_until=NULL, updated_at=$2
+             SET pending_decision_id=$4, pending_decision_revision=$5,
+                 lease_token=NULL, lease_until=NULL, updated_at=$2
              WHERE id=$1 AND lease_token=$3`,
-            [locked.id, settleTime, attemptId],
+            [
+              locked.id,
+              settleTime,
+              attemptId,
+              cleanEscalation.request.id,
+              cleanEscalation.request.revision,
+            ],
           )
           await stampSupervisorEscalationAttributionInTx(c, locked.id, locked.handoff, {
-            request: prepared.request,
+            request: cleanEscalation.request,
             sqlEpochTag: candidate.task.reeval_epoch_tag,
             attribution: 'missing_or_denied_authority',
             reasonCode: 'semantic_or_authority_violation',
@@ -984,14 +990,14 @@ export async function tickTianwenSupervisor(
           )
           await ticketEvent(c, locked.id, 'ManagedSupervisorUsageRecorded', {
             attemptId,
-            requestId: prepared.request.id,
+            requestId: cleanEscalation.request.id,
             usage: roundUsage,
           })
           await ticketEvent(c, locked.id, 'ManagedSupervisorProposalRejected', {
-            requestId: prepared.request.id,
-            revision: prepared.request.revision,
+            requestId: cleanEscalation.request.id,
+            revision: cleanEscalation.request.revision,
             reason: failureError.detail,
-            escalated: resolved.ok,
+            escalated: cleanEscalation.escalated,
           })
         })
         if (!settledConflict) {
@@ -1002,7 +1008,7 @@ export async function tickTianwenSupervisor(
           kind: 'rejected',
           taskId: prepared.task.id,
           requestId: prepared.request.id,
-          revision: prepared.request.revision,
+          revision: prepared.request.revision + 1,
           status: 'WAITING_HUMAN',
           detail: `提案存在语义或授权冲突，已拒绝并升级人工：${failureError.detail}`,
           scanStats,

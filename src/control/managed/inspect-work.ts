@@ -24,6 +24,10 @@ import {
   projectManagedTicketLifecycle,
   projectManagedWorkflowLifecycle,
 } from './state-machine.js'
+import {
+  buildCleanOwnerEscalationSpec,
+  isInternalSupervisoryMenuOptions,
+} from './supervisor-handoff.js'
 
 type ManagedRef = `ticket:${string}` | `workflow:${string}`
 type PrSnapshot = InspectPullRequestSnapshot
@@ -349,7 +353,17 @@ async function ownerDecisions(
   ].sort((left, right) => right.length - left.length)
   return {
     owner_decisions: result.rows.slice(0, MAX_DECISIONS).map((row) => {
-      const options = row.options.slice(0, MAX_OPTIONS).flatMap((option) => {
+      const sanitized = isInternalSupervisoryMenuOptions(row.options)
+        ? buildCleanOwnerEscalationSpec({
+            currentActionCategory: row.action_category,
+            currentQuestion: row.question,
+          })
+        : null
+      const sourceOptions =
+        sanitized !== null
+          ? sanitized.options.map((text, index) => ({ id: `option-${index + 1}`, text }))
+          : row.options
+      const options = sourceOptions.slice(0, MAX_OPTIONS).flatMap((option) => {
         if (typeof option?.id !== 'string' || typeof option.text !== 'string') return []
         if (option.id.length > 100 || redactDecisionText(option.id, secrets) !== option.id)
           return []
@@ -359,10 +373,10 @@ async function ownerDecisions(
         ticket: `ticket:${row.task_id}`,
         request_id: row.id,
         revision: row.revision,
-        action_category: excerpt(row.action_category, 128, secrets),
-        excerpt: excerpt(row.question, 240, secrets),
+        action_category: excerpt(sanitized?.actionCategory ?? row.action_category, 128, secrets),
+        excerpt: excerpt(sanitized?.question ?? row.question, 240, secrets),
         options,
-        ...(options.length < row.options.length ? { options_truncated: true } : {}),
+        ...(options.length < sourceOptions.length ? { options_truncated: true } : {}),
       }
     }),
     ...(result.rows.length > MAX_DECISIONS ? { owner_decisions_truncated: true } : {}),

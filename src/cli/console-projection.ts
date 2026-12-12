@@ -14,6 +14,10 @@ import {
   projectManagedWorkflowLifecycle,
 } from '../control/managed/state-machine.js'
 import {
+  buildCleanOwnerEscalationSpec,
+  isInternalSupervisoryMenuOptions,
+} from '../control/managed/supervisor-handoff.js'
+import {
   buildTicketChatMessages,
   buildWorkflowChatMessages,
   collapseTimelineProgress,
@@ -1907,14 +1911,19 @@ export function projectTicketViewModel(
   const resByReqRev = new Map(resolutions.map((r) => [`${r.request_id}:${r.request_revision}`, r]))
 
   for (const dec of decisions) {
-    dialogueMessages.push({
-      id: `dec-q-${dec.id}-${dec.revision}`,
-      sender: 'agent',
-      senderLabel: `${currentStageName}代理`,
-      timeIso: isoText(dec.created_at) ?? '',
-      text: dec.question,
-      badge: `v${dec.revision}`,
-    })
+    const hasInternalMenu =
+      dec.action_category === 'supervisor_recovery' &&
+      isInternalSupervisoryMenuOptions(dec.options ?? [])
+    if (!hasInternalMenu) {
+      dialogueMessages.push({
+        id: `dec-q-${dec.id}-${dec.revision}`,
+        sender: 'agent',
+        senderLabel: `${currentStageName}代理`,
+        timeIso: isoText(dec.created_at) ?? '',
+        text: dec.question,
+        badge: `v${dec.revision}`,
+      })
+    }
     const prop = propByReqRev.get(`${dec.id}:${dec.revision}`)
     if (prop) {
       const pPayload = prop.payload ?? {}
@@ -2011,21 +2020,41 @@ export function projectTicketViewModel(
         ],
       }
     } else {
-      const scopePresentation = resolveScopeDecisionPresentation(activeDecision, ticket, node)
+      const sanitizedLegacy = isInternalSupervisoryMenuOptions(activeDecision.options ?? [])
+        ? buildCleanOwnerEscalationSpec({
+            currentActionCategory: activeDecision.action_category,
+            currentQuestion: activeDecision.question,
+            operatorSummary: tianwenNote,
+            rationale: tianwenDetail,
+          })
+        : null
+      const sanitizedDecision: DecisionRequestRecord =
+        sanitizedLegacy === null
+          ? activeDecision
+          : {
+              ...activeDecision,
+              question: sanitizedLegacy.question,
+              action_category: sanitizedLegacy.actionCategory,
+              options: sanitizedLegacy.options.map((text, index) => ({
+                id: `option-${index + 1}`,
+                text,
+              })),
+            }
+      const scopePresentation = resolveScopeDecisionPresentation(sanitizedDecision, ticket, node)
       gate = {
         kind: 'managed_decision',
-        requestId: activeDecision.id,
-        revision: activeDecision.revision,
-        actionCategory: activeDecision.action_category,
-        question: activeDecision.question,
-        suggestedOptionId: activeDecision.suggested_option_id ?? null,
+        requestId: sanitizedDecision.id,
+        revision: sanitizedDecision.revision,
+        actionCategory: sanitizedDecision.action_category,
+        question: sanitizedDecision.question,
+        suggestedOptionId: sanitizedDecision.suggested_option_id ?? null,
         options: scopePresentation.options,
         tianwenNote,
         tianwenDetail,
         scopeGuidance: scopePresentation.guidance,
         redlineEvidence,
         cliCommands: [
-          `pnpm keel managed ticket-answer ${activeDecision.id} --revision ${activeDecision.revision} --option <option_id>`,
+          `pnpm keel managed ticket-answer ${sanitizedDecision.id} --revision ${sanitizedDecision.revision} --option <option_id>`,
           ...scopePresentation.commands,
         ],
       }
@@ -2036,6 +2065,8 @@ export function projectTicketViewModel(
     !isTerminal &&
     ticket.status !== 'MERGING' &&
     activeDecision.action_category !== 'check_reobservation' &&
+    activeDecision.action_category !== 'supervisor_recovery' &&
+    !isInternalSupervisoryMenuOptions(activeDecision.options ?? []) &&
     !activeDecision.action_category?.startsWith('merge_pr.')
   ) {
     gate = {

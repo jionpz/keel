@@ -2,6 +2,10 @@ import { asRole } from '../../fact/db.js'
 import type { DecisionRequest } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import type { QueueQueryFn } from '../intake-visibility.js'
+import {
+  buildCleanOwnerEscalationSpec,
+  isInternalSupervisoryMenuOptions,
+} from './supervisor-handoff.js'
 
 export interface StructuredOwnerDecisionCard {
   /** 同仓库同根因聚合去重键 */
@@ -116,16 +120,29 @@ function projectEscalation(item: RawOwnerEscalationInput) {
             : {}),
         }
       : null
+  const sanitizedLegacy = isInternalSupervisoryMenuOptions(request.options)
+    ? buildCleanOwnerEscalationSpec({
+        currentActionCategory: request.action_category,
+        currentQuestion: request.question,
+        ...(item.operatorSummary === undefined ? {} : { operatorSummary: item.operatorSummary }),
+        ...(item.whyAiCannotProceed === undefined ? {} : { rationale: item.whyAiCannotProceed }),
+      })
+    : null
+  const projectedOptions =
+    sanitizedLegacy !== null
+      ? sanitizedLegacy.options.map((text, index) => ({ id: `option-${index + 1}`, text }))
+      : request.options
+  const projectedQuestion = sanitizedLegacy?.question ?? request.question
   const cause =
     rootCause ??
     (request.action_category.startsWith('merge_pr.')
       ? { request_id: request.id, revision: request.revision }
-      : { decision_key: request.decision_key, question: request.question })
+      : { decision_key: request.decision_key, question: projectedQuestion })
   const fingerprint = sha256CanonicalJson({
     cause,
-    category: request.action_category,
+    category: sanitizedLegacy?.actionCategory ?? request.action_category,
     kind: request.kind,
-    options: request.options,
+    options: projectedOptions,
     constraints: request.constraints,
     missing_information: request.missing_information,
     impact: {
@@ -136,7 +153,15 @@ function projectEscalation(item: RawOwnerEscalationInput) {
     },
   })
   return {
-    item,
+    item: {
+      ...item,
+      request: {
+        ...request,
+        question: projectedQuestion,
+        options: projectedOptions,
+        action_category: sanitizedLegacy?.actionCategory ?? request.action_category,
+      },
+    },
     rootCause,
     fingerprint,
     dedupKey: `${request.repo_id}:${fingerprint}`,
@@ -149,7 +174,7 @@ function projectEscalation(item: RawOwnerEscalationInput) {
       request_revision: request.revision,
       decision_key: request.decision_key,
       created_at: request.created_at,
-      question: request.question,
+      question: projectedQuestion,
       pr_number: bound && typeof downgrade.pr_number === 'number' ? downgrade.pr_number : null,
       pr_url:
         bound && typeof downgrade.pr_url === 'string' && /^https?:\/\//i.test(downgrade.pr_url)
@@ -273,7 +298,7 @@ export async function queryOwnerDecisionCards(
        WHERE tp.request_id = r.id AND tp.request_revision = r.revision
        ORDER BY tp.created_at DESC LIMIT 1
      ) prop ON true
-     WHERE r.status = 'WAITING_HUMAN' AND t.status NOT IN ('DONE','FAILED','CANCELLED','MERGED')
+     WHERE r.status = 'WAITING_HUMAN' AND t.status = 'WAITING_HUMAN'
        AND ($1::uuid IS NULL OR r.repo_id = $1)`,
     [repoId],
   )

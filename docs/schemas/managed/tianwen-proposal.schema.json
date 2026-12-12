@@ -197,7 +197,23 @@
           "enum": ["business_project", "keel", "jstack", "jspace", "external_dependency", "unknown"]
         },
         "component_version": {"type": "string", "minLength": 1, "maxLength": 128},
-        "fix_probe_hint": {"type": "string", "minLength": 1, "maxLength": 500}
+        "fix_probe_hint": {"type": "string", "minLength": 1, "maxLength": 500},
+        "owner_escalation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "question", "options", "why_owner_needed"],
+          "properties": {
+            "kind": {"enum": ["business_tradeoff", "authorization_or_budget", "credential_or_login"]},
+            "question": {"type": "string", "minLength": 1, "maxLength": 4000},
+            "options": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 4,
+              "items": {"type": "string", "minLength": 1, "maxLength": 500}
+            },
+            "why_owner_needed": {"type": "string", "minLength": 1, "maxLength": 1000}
+          }
+        }
       }
     }
   }

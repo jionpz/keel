@@ -48,7 +48,6 @@ import {
 } from './adaptive-rescue-store.js'
 import type { readTaskObservedFacts } from './budget-evidence.js'
 import {
-  escalateDecisionRequestInTx,
   getDecisionRequest,
   listDelegationPoliciesInTx,
   resolveTianwenProposalInTx,
@@ -67,6 +66,7 @@ import {
 import {
   escalateTaskForHumanInTx,
   invalidateNodeEvidenceIfBound,
+  prepareCleanOwnerEscalationRequestInTx,
   stampSupervisorEscalationAttributionInTx,
   terminateTaskNonBusinessInTx,
 } from './supervisor-human-reeval.js'
@@ -454,15 +454,24 @@ export async function executeApprovedSupervisorActionInTx(
       await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_before_accept')
     }
     const reason = !resolved.ok ? resolved.error.detail : resolved.value.rationale
-    if (!resolved.ok) {
-      await escalateDecisionRequestInTx(c, currentReq.id, currentReq.revision, reason, settleTime)
-    }
+    const cleanEscalation = await prepareCleanOwnerEscalationRequestInTx(c, {
+      request: currentReq,
+      reason,
+      operatorSummary: decision.operator_summary ?? reason,
+      missingAuthority: decision.missing_authority,
+      alternatives: decision.alternatives,
+      ...(plan?.owner_escalation === undefined ? {} : { ownerEscalation: plan.owner_escalation }),
+      now: settleTime,
+    })
     await c.query(
-      `UPDATE managed_ticket_task SET lease_token=NULL, lease_until=NULL, updated_at=$2 WHERE id=$1`,
-      [locked.id, settleTime],
+      `UPDATE managed_ticket_task
+       SET pending_decision_id=$3, pending_decision_revision=$4,
+           lease_token=NULL, lease_until=NULL, updated_at=$2
+       WHERE id=$1`,
+      [locked.id, settleTime, cleanEscalation.request.id, cleanEscalation.request.revision],
     )
     await stampSupervisorEscalationAttributionInTx(c, locked.id, locked.handoff, {
-      request: currentReq,
+      request: cleanEscalation.request,
       sqlEpochTag: candidate.task.reeval_epoch_tag,
       attribution:
         proposal.supervision_plan?.fault_class === 'business_or_redline_stop'
@@ -472,13 +481,13 @@ export async function executeApprovedSupervisorActionInTx(
         resolved.ok && resolved.value.disposition === 'denied'
           ? 'proposal_denied'
           : 'proposal_not_delegated',
-      operatorSummary: reason,
+      operatorSummary: decision.operator_summary ?? reason,
       now: settleTime,
     })
     await moveWorkflowNodeAndSyncInTx(c, locked.id, 'WAITING_HUMAN', reason, settleTime)
     await ticketEvent(c, locked.id, 'ManagedTicketDecisionEscalated', {
-      requestId: currentReq.id,
-      requestRevision: currentReq.revision,
+      requestId: cleanEscalation.request.id,
+      requestRevision: cleanEscalation.request.revision,
       proposal,
       resolution: resolved.ok ? resolved.value : null,
       reason,
@@ -499,24 +508,11 @@ export async function executeApprovedSupervisorActionInTx(
     await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_before_accept')
     const reason = '监督提案缺少结构化 supervision_plan，拒绝自动执行并升级人工'
     await escalateTaskForHumanInTx(c, locked, {
-      request: await (async () => {
-        const r = await escalateDecisionRequestInTx(
-          c,
-          currentReq.id,
-          currentReq.revision,
-          reason,
-          settleTime,
-        )
-        return (
-          (await getDecisionRequest(
-            currentReq.id,
-            r.ok ? currentReq.revision : currentReq.revision,
-            c,
-          )) ?? currentReq
-        )
-      })(),
+      request: currentReq,
       reason: 'missing_supervision_plan',
       operatorSummary: decision.operator_summary ?? reason,
+      missingAuthority: decision.missing_authority,
+      alternatives: decision.alternatives,
       now: settleTime,
       eventType: 'ManagedSupervisorProposalRejected',
       eventPayload: {},
@@ -535,6 +531,8 @@ export async function executeApprovedSupervisorActionInTx(
       request: currentReq,
       reason: 'action_option_mismatch',
       operatorSummary: reason,
+      missingAuthority: decision.missing_authority,
+      alternatives: decision.alternatives,
       now: settleTime,
       eventType: 'ManagedSupervisorProposalRejected',
       eventPayload: { recommendedAction: plan.recommended_action },
@@ -563,17 +561,13 @@ export async function executeApprovedSupervisorActionInTx(
   ) {
     await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_before_accept')
     const operatorSummary = decision.operator_summary ?? sanitizeSystemicText(plan.diagnosis, 380)
-    await escalateDecisionRequestInTx(
-      c,
-      currentReq.id,
-      currentReq.revision,
-      operatorSummary,
-      settleTime,
-    )
     await escalateTaskForHumanInTx(c, locked, {
       request: currentReq,
       reason: 'supervisor_escalated_human',
       operatorSummary,
+      missingAuthority: decision.missing_authority,
+      alternatives: decision.alternatives,
+      ...(plan.owner_escalation === undefined ? {} : { ownerEscalation: plan.owner_escalation }),
       now: settleTime,
       eventType: 'ManagedSupervisorProposalRejected',
       eventPayload: { faultClass: plan.fault_class, escalatedByProposal: true },
@@ -646,11 +640,13 @@ export async function executeApprovedSupervisorActionInTx(
 
   const rejectActionWithAudit = async (reason: string) => {
     await c.query('ROLLBACK TO SAVEPOINT keel_supervisor_before_accept')
-    await escalateDecisionRequestInTx(c, currentReq.id, currentReq.revision, reason, settleTime)
     await escalateTaskForHumanInTx(c, locked, {
       request: currentReq,
       reason: 'control_precondition_rejected',
       operatorSummary: reason,
+      missingAuthority: decision.missing_authority,
+      alternatives: decision.alternatives,
+      ...(plan.owner_escalation === undefined ? {} : { ownerEscalation: plan.owner_escalation }),
       now: settleTime,
       eventType: 'ManagedSupervisorProposalRejected',
       eventPayload: {

@@ -407,6 +407,50 @@ export async function drainIssueWriteback(
       )
       const row = pending.rows[0]
       if (row === undefined) return false
+
+      // 投递前二次核验：若 waiting_human 对应的决策请求已在投递前被解决/替代/取消，抑制过期通知不再外推
+      if (row.event_name === 'waiting_human') {
+        const waitingMatch =
+          /^managed-issue:[^:]+:waiting_human:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}):r(\d+):/i.exec(
+            row.dedupe_key,
+          )
+        if (waitingMatch?.[1] !== undefined && waitingMatch[2] !== undefined) {
+          const decisionCheck = await client.query<{
+            req_status: string
+          }>(
+            `SELECT r.status AS req_status
+             FROM managed_decision_request r
+             WHERE r.id=$1 AND r.revision=$2`,
+            [waitingMatch[1], Number(waitingMatch[2])],
+          )
+          const state = decisionCheck.rows[0]
+          const staleOrResolved =
+            state !== undefined &&
+            (state.req_status === 'RESOLVED' || state.req_status === 'SUPERSEDED')
+          if (staleOrResolved) {
+            await client.query(
+              `UPDATE issue_delivery SET attempts=attempts+1, delivered_at=$2::timestamptz WHERE id=$1`,
+              [row.id, now],
+            )
+            await client.query(
+              `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES ($1,$2,$3::jsonb)`,
+              [
+                row.managed_workflow_id,
+                'ManagedWorkflowWritebackApplied',
+                JSON.stringify({
+                  kind: 'IssueWriteback',
+                  event_name: row.event_name,
+                  dedupe_key: row.dedupe_key,
+                  comment_id: null,
+                  suppressed_already_resolved: true,
+                }),
+              ],
+            )
+            return true
+          }
+        }
+      }
+
       await client.query('UPDATE issue_delivery SET attempts=attempts+1 WHERE id=$1', [row.id])
       let commentId = row.comment_id === null ? null : Number(row.comment_id)
       let result: Result<unknown>
