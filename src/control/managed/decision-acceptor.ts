@@ -197,7 +197,8 @@ function policyImpactLimitsMatch(
   return (
     limits.environments.includes(request.impact.environment) &&
     limits.reversibilities.includes(request.impact.reversibility) &&
-    request.impact.affected_resources.length <= limits.max_affected_resources
+    (limits.max_affected_resources === undefined ||
+      request.impact.affected_resources.length <= limits.max_affected_resources)
   )
 }
 

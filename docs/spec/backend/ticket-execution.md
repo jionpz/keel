@@ -203,6 +203,7 @@ HEAD 和分支与输入相同，自报的 `worktree_head` 也须一致。失败�
   确认原提交或空提交会停在 `STAGE_GATE_FAILED`。接纳真实修复时计一轮代码返工，
   随后在新提交上运行 verify。`conservative` 模式下 `rework_count` 与 review 共用三轮上限；
   `high_autonomy` 模式下按 `diff_digest` 变化与归一化故障签名（及 review 未见过 finding）判定实质进展并核对根工作流所有者硬预算，有新进展且未回滚到已失败快照时可跨过 3 轮上限继续（含独立 `verify`、`commit_policy` 与协议 `1.0`/`2.0`），同故障无进展或 `diff_digest` 震荡立即停止（`REWORK_LIMIT`），且同一提交与同一检查点的连续坏回执不重复自动恢复。
+- `high_autonomy` 下若本地线性提交仅存在可确定规范化的作者身份、空白/全角冒号/大小写或单一可判定 `scope` 标题格式问题，`validateExecuteStageResult` / `verifyWorktreeCommitProvenance` 会通过 `tryAutoNormalizeBranchCommitsMetadata` 保持精确文件树摘要重放提交并记录 `ManagedTicketCommitMetadataNormalized`，随后把 `output_commit` 与下游 `verify`/`review`/`land`/PR 证据精确重绑到新 SHA（若规则相互矛盾或无法唯一确定则诚实失败，不伪造通过）；当 `review` 改动文件超过 20 个时，评审上下文额外生成覆盖 100% 文件的分片清单 `review_diff_segments` 以免大 diff 截断漏审。
 - 暂时的 verify 执行基础设施故障只重试一次原阶段。权限和协议错误直接暂停。重验、
   基础设施重试和定向返工从不可变阶段记录和事件读取额度。重启、`resume`、过期租约
   和重复审批保留已用额度。

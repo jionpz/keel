@@ -96,7 +96,8 @@ function ruleMatches(
     resourcesMatch(rule.resource_selectors, request.affected_resources) &&
     limits.environments.includes(request.environment) &&
     limits.reversibilities.includes(request.reversibility) &&
-    request.affected_resources.length <= limits.max_affected_resources
+    (limits.max_affected_resources === undefined ||
+      request.affected_resources.length <= limits.max_affected_resources)
   )
 }
 

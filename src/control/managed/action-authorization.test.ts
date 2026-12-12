@@ -351,4 +351,52 @@ describe('managed action authorization', () => {
       restrictive: true,
     })
   })
+
+  it('#509 省略 max_affected_resources 时不限本地资源数，仍强制显式上限与外部写上界', () => {
+    const resources70 = Array.from({ length: 70 }, (_, i) => `src/mod-${i}.ts`)
+    const localReq = request({
+      action: 'push_and_pr',
+      environment: 'local',
+      reversibility: 'reversible',
+      affected_resources: resources70,
+    })
+    const unboundedLocalRule = policy(
+      { id: '99999999-9999-4999-8999-999999999991' },
+      {
+        id: 'local-unbounded',
+        decision_kinds: ['approval'],
+        actions: ['push_and_pr'],
+        resource_selectors: ['src/*'],
+        environments: ['local'],
+        reversibility: 'reversible',
+        impact_limits: {
+          environments: ['local'],
+          reversibilities: ['reversible'],
+        },
+        required_evidence: [],
+        required_checks: [],
+      },
+    )
+    expect(authorizeAction(localReq, [unboundedLocalRule]).ok).toBe(true)
+
+    const ownerLimitedRule = policy(
+      { id: '99999999-9999-4999-8999-999999999992' },
+      {
+        id: 'local-owner-cap',
+        decision_kinds: ['approval'],
+        actions: ['push_and_pr'],
+        resource_selectors: ['src/*'],
+        environments: ['local'],
+        reversibility: 'reversible',
+        impact_limits: {
+          environments: ['local'],
+          reversibilities: ['reversible'],
+          max_affected_resources: 30,
+        },
+        required_evidence: [],
+        required_checks: [],
+      },
+    )
+    expect(authorizeAction(localReq, [ownerLimitedRule]).ok).toBe(false)
+  })
 })

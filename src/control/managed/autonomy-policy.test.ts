@@ -37,7 +37,11 @@ import { HIGH_AUTONOMY_SENSITIVE_CODE_PATHS } from '../../shared/redline-policy.
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { authorizeAction } from './action-authorization.js'
 import { runActionGatewayOnce } from './action-gateway.js'
-import { HIGH_AUTONOMY_POLICY_ID, publishHighAutonomyPolicy } from './autonomy-policy.js'
+import {
+  buildHighAutonomyDelegationPolicy,
+  HIGH_AUTONOMY_POLICY_ID,
+  publishHighAutonomyPolicy,
+} from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import { acceptDecision } from './decision-acceptor.js'
@@ -1994,5 +1998,43 @@ describe('Autonomy First 统一风险授权策略 (#362 / #363)', () => {
     )
     expect(afterRevokeVerdict.allowed).toBe(false)
     expect(afterRevokeVerdict.blockedReason).toBe('POLICY_MISSING_OR_REVOKED')
+
+    // #509: high_autonomy 内部本地规则不设默认 max_affected_resources，支持 >64 本地资源并允许显式上限覆盖
+    const unlimitedPolicy = buildHighAutonomyDelegationPolicy({
+      projectId: repoId,
+      remoteUrl: 'https://github.com/acme/repo-509.git',
+      defaultBranch: 'main',
+      owner: 'alice',
+      now: liveNow,
+    })
+    const localRuleIds = new Set([
+      'autonomy-reversible-decisions',
+      'autonomy-scope-expansion',
+      'autonomy-verify-targeted-rework',
+      'autonomy-supervisory-recovery',
+    ])
+    for (const r of unlimitedPolicy.rules) {
+      if (localRuleIds.has(r.id)) {
+        expect(r.impact_limits.max_affected_resources).toBeUndefined()
+      } else {
+        expect(r.impact_limits.max_affected_resources).toBeTypeOf('number')
+      }
+    }
+    const scopes65 = Array.from({ length: 65 }, (_, i) => `packages/pkg-${i}/src`)
+    expect(hasDelegatedScopeExpansionAuthority(repoId, scopes65, liveNow, [unlimitedPolicy])).toBe(
+      true,
+    )
+
+    const ownerCappedPolicy = buildHighAutonomyDelegationPolicy({
+      projectId: repoId,
+      remoteUrl: 'https://github.com/acme/repo-509.git',
+      defaultBranch: 'main',
+      owner: 'alice',
+      now: liveNow,
+      maxLocalAffectedResources: 10,
+    })
+    expect(
+      hasDelegatedScopeExpansionAuthority(repoId, scopes65, liveNow, [ownerCappedPolicy]),
+    ).toBe(false)
   })
 })

@@ -16,6 +16,7 @@ import { syncTicketBranchWithBase } from '../../fact/git-push.js'
 import { parseRemoteUrl, pullRequestUrlFor } from '../../fact/github-remote.js'
 import type { ManagedExecutionPermit } from '../../generated/managed.js'
 import {
+  normalizeCommitSubjectForPolicy,
   type RenderedMergeCommitMessage,
   renderMergeCommitMessage,
 } from '../../shared/commit-policy.js'
@@ -1128,13 +1129,23 @@ async function executeClaim(
     return ok(result(claim, settled.value.status, { error: detail }))
   }
 
+  const repoForPr = await getRepoBinding(claim.intent.repo_id)
+  const normalizedPrTitle =
+    repoForPr !== null && Object.keys(repoForPr.commit_policy).length > 0
+      ? normalizeCommitSubjectForPolicy(repoForPr.commit_policy, claim.intent.pr_title, {
+          defaultScope: repoForPr.default_scope_paths?.[0] ?? null,
+        })
+      : null
+  const effectivePrTitle =
+    normalizedPrTitle?.ok === true ? normalizedPrTitle.value.subject : claim.intent.pr_title
+
   const pr = await deps.pullRequests.createPullRequest({
     repoId: claim.intent.repo_id,
     remoteUrl: claim.intent.remote_url,
     baseBranch: claim.intent.base_branch,
     headBranch: claim.intent.head_branch,
     expectedHeadSha: claim.intent.head_sha,
-    title: claim.intent.pr_title,
+    title: effectivePrTitle,
     body: claim.intent.pr_body,
   })
   if (!pr.ok) {
@@ -1358,13 +1369,23 @@ async function reconcileClaim(
       ),
     )
   }
+  const repoForReconcile = await getRepoBinding(claim.intent.repo_id)
+  const reconciledTitle =
+    repoForReconcile !== null && Object.keys(repoForReconcile.commit_policy).length > 0
+      ? normalizeCommitSubjectForPolicy(repoForReconcile.commit_policy, claim.intent.pr_title, {
+          defaultScope: repoForReconcile.default_scope_paths?.[0] ?? null,
+        })
+      : null
+  const effectiveReconcileTitle =
+    reconciledTitle?.ok === true ? reconciledTitle.value.subject : claim.intent.pr_title
+
   const pr = await deps.pullRequests.createPullRequest({
     repoId: claim.intent.repo_id,
     remoteUrl: claim.intent.remote_url,
     baseBranch: claim.intent.base_branch,
     headBranch: claim.intent.head_branch,
     expectedHeadSha: claim.intent.head_sha,
-    title: claim.intent.pr_title,
+    title: effectiveReconcileTitle,
     body: claim.intent.pr_body,
   })
   if (!pr.ok) return ok(result(claim, 'UNCERTAIN', { error: pr.error.detail }))

@@ -119,6 +119,35 @@ export interface ElevatedReviewContextPrompt {
   readonly matchedFiles: readonly string[]
 }
 
+export interface ReviewDiffSegment {
+  readonly index: number
+  readonly total: number
+  readonly files: readonly string[]
+  readonly diffCommand: string
+}
+
+/** 将大 diff 文件列表按确定性分片覆盖，确保评审上下文覆盖 100% 变更文件而非静默截断。 */
+export function buildReviewDiffSegments(
+  files: readonly string[],
+  diffBase: string,
+  headCommit: string,
+  segmentSize = 20,
+): readonly ReviewDiffSegment[] {
+  if (files.length <= segmentSize || segmentSize < 1) return []
+  const total = Math.ceil(files.length / segmentSize)
+  const segments: ReviewDiffSegment[] = []
+  for (let i = 0; i < total; i += 1) {
+    const chunk = files.slice(i * segmentSize, (i + 1) * segmentSize)
+    segments.push({
+      index: i + 1,
+      total,
+      files: chunk,
+      diffCommand: `git diff ${diffBase}..${headCommit} -- ${chunk.map((file) => JSON.stringify(file)).join(' ')}`,
+    })
+  }
+  return segments
+}
+
 function section(id: string, content: string, source: string): ContextSection {
   return {
     id,
@@ -656,6 +685,18 @@ export async function buildTicketContext(
         res.ok ? res.value : [],
       )
     : []
+  const allReviewChangedFiles =
+    stage === 'review'
+      ? hasIsolatedReviewDiff
+        ? isolatedChangedFiles
+        : await changedFiles(claim.task.worktree_path, effectiveDiffBase, inputCommit).then(
+            (res) => (res.ok ? res.value : []),
+          )
+      : []
+  const reviewDiffSegments =
+    stage === 'review'
+      ? buildReviewDiffSegments(allReviewChangedFiles, effectiveDiffBase, inputCommit)
+      : []
   const ciRework = stage === 'execute' ? ciReworkForInput(claim.task.handoff, inputCommit) : null
   const prRework = stage === 'execute' ? prReworkForInput(claim.task.handoff, inputCommit) : null
   const mergeSyncConflict =
@@ -805,6 +846,7 @@ export async function buildTicketContext(
       ? {}
       : { commit_policy_rework: commitPolicyRework }),
     ...(elevatedReview === undefined ? {} : { elevated_review: elevatedReview }),
+    ...(reviewDiffSegments.length === 0 ? {} : { review_diff_segments: reviewDiffSegments }),
     ...(supervisorGuidance === null ? {} : { supervisor_guidance: supervisorGuidance }),
     ...(workTurnHandoff === null
       ? {}
@@ -992,6 +1034,22 @@ export async function buildTicketContext(
                 : '') +
               '发现任何问题必须返回 status="rework" 并列出具体 open finding。',
             'fixed:ticket/elevated-review-v1',
+          ),
+        ]
+      : []),
+    ...(stage === 'review' && reviewDiffSegments.length > 0
+      ? [
+          section(
+            'review_diff_segments',
+            `本次变更共涉及 ${allReviewChangedFiles.length} 个文件，已按每片最多 20 个文件切分为 ${reviewDiffSegments.length} 段以防单次命令输出截断：\n` +
+              reviewDiffSegments
+                .map(
+                  (seg) =>
+                    `- 分片 ${seg.index}/${seg.total}（${seg.files.length} 个文件）：${seg.diffCommand}`,
+                )
+                .join('\n') +
+              '\n请分段审阅全部文件后再给出最终 findings；禁止仅凭前几片差异或文件数估计直接通过。',
+            'fixed:ticket/review-diff-segments-v1',
           ),
         ]
       : []),

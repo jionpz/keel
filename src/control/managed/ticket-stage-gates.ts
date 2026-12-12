@@ -22,6 +22,7 @@ import {
   formatTestWeakeningDetail,
 } from '../../shared/test-weakening.js'
 import type { RepoActionBinding } from './action-store.js'
+import { tryAutoNormalizeBranchCommitsMetadata } from './commit-metadata-repair.js'
 import { computeCanonicalExecutionId } from './execution-identity.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
@@ -74,6 +75,12 @@ export interface ExecuteGateOutcome {
   readonly tickResult?: ManagedTicketTickResult
   readonly reconfirmedCommit: boolean
   readonly verifyReworkDelta: number
+  readonly normalizedHead?: {
+    readonly previousHeadSha: string
+    readonly newHeadSha: string
+    readonly treeSha: string
+    readonly repairs: readonly string[]
+  }
   readonly autoExpandExecuteScope: {
     readonly paths: readonly string[]
     readonly reason: string
@@ -158,7 +165,7 @@ export async function validateExecuteStageResult(input: {
       : failed
   }
 
-  const resolvedCommit = await resolveCommit(claim.task.worktree_path, effectiveResult.commit)
+  let resolvedCommit = await resolveCommit(claim.task.worktree_path, effectiveResult.commit)
   const confirmedRecovery =
     recovery?.worktreeState === 'committed' && recovery.inputCommit !== recovery.previousInputCommit
   const verifyFailure = pendingVerifyRework
@@ -471,12 +478,10 @@ export async function validateExecuteStageResult(input: {
     }
   }
 
+  let normalizedHead: ExecuteGateOutcome['normalizedHead']
   if (Object.keys(repoCommitPolicy).length > 0 && !reconfirmedCommit) {
-    const commits = await listCommitsInRange(
-      claim.task.worktree_path,
-      recovery?.previousInputCommit ?? inputCommit,
-      resolvedCommit,
-    )
+    const commitBase = recovery?.previousInputCommit ?? inputCommit
+    const commits = await listCommitsInRange(claim.task.worktree_path, commitBase, resolvedCommit)
     if (!commits.ok) {
       const failed = await failStage(
         claim,
@@ -495,7 +500,44 @@ export async function validateExecuteStageResult(input: {
           })
         : failed
     }
-    const policyCheck = validateManagedCommitList(repoCommitPolicy, commits.value)
+    let policyCheck = validateManagedCommitList(repoCommitPolicy, commits.value)
+    if (!policyCheck.ok && repoBinding?.autonomy_preset === 'high_autonomy') {
+      const repaired = await tryAutoNormalizeBranchCommitsMetadata({
+        worktreePath: claim.task.worktree_path,
+        baseCommit: commitBase,
+        headCommit: resolvedCommit,
+        policy: repoCommitPolicy,
+        commits: commits.value,
+        defaultScope: repoBinding.default_scope_paths?.[0] ?? null,
+      })
+      if (repaired.ok && repaired.value.repaired) {
+        const previousHeadSha = resolvedCommit
+        resolvedCommit = repaired.value.newHeadSha
+        normalizedHead = {
+          previousHeadSha,
+          newHeadSha: repaired.value.newHeadSha,
+          treeSha: repaired.value.treeSha,
+          repairs: repaired.value.repairs,
+        }
+        await asRole('keel_control', (c) =>
+          ticketEvent(c, claim.task.id, 'ManagedTicketCommitMetadataNormalized', {
+            stageId,
+            previousHeadSha,
+            newHeadSha: repaired.value.repaired ? repaired.value.newHeadSha : resolvedCommit,
+            treeSha: repaired.value.repaired ? repaired.value.treeSha : null,
+            repairs: repaired.value.repaired ? repaired.value.repairs : [],
+          }),
+        )
+        const reloaded = await listCommitsInRange(
+          claim.task.worktree_path,
+          commitBase,
+          resolvedCommit,
+        )
+        if (reloaded.ok) {
+          policyCheck = validateManagedCommitList(repoCommitPolicy, reloaded.value)
+        }
+      }
+    }
     if (!policyCheck.ok) {
       const highAutonomy = repoBinding?.autonomy_preset === 'high_autonomy'
       const commitPolicySig = sha256CanonicalJson({
@@ -661,7 +703,12 @@ export async function validateExecuteStageResult(input: {
     }
   }
 
-  return ok({ reconfirmedCommit, verifyReworkDelta, autoExpandExecuteScope })
+  return ok({
+    reconfirmedCommit,
+    verifyReworkDelta,
+    autoExpandExecuteScope,
+    ...(normalizedHead === undefined ? {} : { normalizedHead }),
+  })
 }
 
 /** 校验并处理 `review` 阶段输出（含红线加审 multi-pass 调度与 `review_gate` 证据）。 */

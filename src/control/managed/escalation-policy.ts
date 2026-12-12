@@ -240,7 +240,8 @@ function policyRuleMatchesRequest(
     resourcesMatch(rule.resource_selectors, request.impact.affected_resources) &&
     rule.impact_limits.environments.includes(request.impact.environment) &&
     rule.impact_limits.reversibilities.includes(request.impact.reversibility) &&
-    request.impact.affected_resources.length <= rule.impact_limits.max_affected_resources
+    (rule.impact_limits.max_affected_resources === undefined ||
+      request.impact.affected_resources.length <= rule.impact_limits.max_affected_resources)
   )
 }
 
@@ -628,7 +629,9 @@ export function hasDelegatedScopeExpansionAuthority(
       const revAllowed =
         REVERSIBILITY_RANK.partially_reversible <= REVERSIBILITY_RANK[rule.reversibility] &&
         rule.impact_limits.reversibilities.includes('partially_reversible')
-      const withinResourceLimit = resources.length <= rule.impact_limits.max_affected_resources
+      const withinResourceLimit =
+        rule.impact_limits.max_affected_resources === undefined ||
+        resources.length <= rule.impact_limits.max_affected_resources
       const allResourcesMatch = resources.every((resource) =>
         rule.resource_selectors.some((selector) => selectorMatches(selector, resource)),
       )
