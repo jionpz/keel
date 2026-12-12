@@ -9,7 +9,7 @@ import type { RequiredCheckFailureSummary } from '../../contracts/required-check
 import { asRole } from '../../fact/db.js'
 import { canonicalJson, sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { parseAuthorIdentity, validateManagedCommitList } from '../../shared/commit-policy.js'
-import { matchesProtectedPath } from '../../shared/redline-policy.js'
+import { effectiveProtectedPaths, matchesProtectedPath } from '../../shared/redline-policy.js'
 import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recovery-policy.js'
 import { selectRecovery } from '../recovery-policy.js'
 import { getRepoBinding, type RepoActionBinding } from './action-store.js'
@@ -23,7 +23,11 @@ import {
   VERIFY_REWORK_ACTION,
   VERIFY_REWORK_DECISION,
 } from './ticket-gates.js'
-import { scopeAllows, type WorkflowNodeReference } from './ticket-scope.js'
+import {
+  evaluateAutoScopeExpansionAuthorizationInTx,
+  scopeAllows,
+  type WorkflowNodeReference,
+} from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   eventPayload,
@@ -39,10 +43,12 @@ import {
   diffDigest,
   getCommitTreeSha,
   changedFiles as gitChangedFiles,
+  inspectChangedPathsSecurity,
   isAncestor,
   listCommitsWithProvenance,
   pinExecuteCheckpointRef,
   readWorktreeConfiguredAuthor,
+  resolveEffectiveDiffBase,
   type TicketWorktreeState,
   workingTreeChangedFiles,
 } from './ticket-workspace.js'
@@ -288,6 +294,8 @@ export interface VerifiedWorktreeCommitProvenance {
   readonly changedFiles: readonly string[]
   readonly diffDigestValue: string
   readonly commits: readonly CommitProvenanceRecord[]
+  readonly autoExpandPaths?: readonly string[]
+  readonly autoExpandReason?: string
 }
 
 function sameIdentity(
@@ -378,35 +386,75 @@ export async function verifyWorktreeCommitProvenance(input: {
     }
   }
 
-  const allChanged = await gitChangedFiles(worktree.path, task.baseline_commit, worktree.head)
-  if (!allChanged.ok) {
-    return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: allChanged.error.detail }
-  }
-
-  if (workflowNode !== null) {
-    const outside = allChanged.value.filter(
-      (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
-    )
-    if (outside.length > 0) {
-      return {
-        ok: false,
-        reasonCode: 'SCOPE_VIOLATION',
-        detail: formatScopeViolationDetail({
-          context: '成品 commit',
-          taskId: task.id,
-          allowedScopes: workflowNode.scope_paths,
-          workflowScopes: workflowNode.workflow_scope_paths,
-          outside,
-          suggestAdoptCommit: true,
-        }),
-      }
+  const deltaSecurity = await inspectChangedPathsSecurity(worktree.path, delta.value, worktree.head)
+  if (!deltaSecurity.ok) {
+    return {
+      ok: false,
+      reasonCode: 'SYMLINK_ESCAPE',
+      detail: deltaSecurity.error.detail,
     }
   }
 
-  const configuredProtected = repoBinding?.protected_paths ?? []
+  const effectiveDiffBase = await resolveEffectiveDiffBase(worktree.path, task, worktree.head)
+  const allChanged = await gitChangedFiles(worktree.path, effectiveDiffBase, worktree.head)
+  if (!allChanged.ok) {
+    return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: allChanged.error.detail }
+  }
+  const allSecurity = await inspectChangedPathsSecurity(
+    worktree.path,
+    allChanged.value,
+    worktree.head,
+  )
+  if (!allSecurity.ok) {
+    return {
+      ok: false,
+      reasonCode: 'SYMLINK_ESCAPE',
+      detail: allSecurity.error.detail,
+    }
+  }
+
+  const runInTx = <T>(fn: (c: PoolClient) => Promise<T>) =>
+    input.dbClient === undefined ? asRole('keel_control', fn) : fn(input.dbClient)
+
+  let autoExpandPaths: readonly string[] | undefined
+  let autoExpandReason: string | undefined
+  if (workflowNode !== null) {
+    const outside = allSecurity.value.effectivePaths.filter(
+      (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
+    )
+    if (outside.length > 0) {
+      const verdict = await runInTx((c) =>
+        evaluateAutoScopeExpansionAuthorizationInTx(c, {
+          task,
+          workflowNode,
+          repoBinding,
+          candidatePaths: allSecurity.value.effectivePaths,
+          now: nowIso,
+        }),
+      )
+      if (!verdict.allowed) {
+        return {
+          ok: false,
+          reasonCode: 'SCOPE_VIOLATION',
+          detail: formatScopeViolationDetail({
+            context: '成品 commit',
+            taskId: task.id,
+            allowedScopes: workflowNode.scope_paths,
+            workflowScopes: verdict.authority.ownerCeilingPaths,
+            outside,
+            suggestAdoptCommit: true,
+          }),
+        }
+      }
+      autoExpandPaths = verdict.outsideNodePaths
+      autoExpandReason = verdict.reason
+    }
+  }
+
+  const configuredProtected = effectiveProtectedPaths(repoBinding?.protected_paths)
   if (configuredProtected.length > 0) {
     const scopePaths = workflowNode?.scope_paths ?? []
-    const blockedProtected = delta.value.filter((filePath) => {
+    const blockedProtected = deltaSecurity.value.effectivePaths.filter((filePath) => {
       const hitsProtected = configuredProtected.some((pattern) =>
         matchesProtectedPath(filePath, pattern),
       )
@@ -538,6 +586,8 @@ export async function verifyWorktreeCommitProvenance(input: {
         changedFiles: delta.value,
         diffDigestValue: diffRes.value,
         commits,
+        ...(autoExpandPaths === undefined ? {} : { autoExpandPaths }),
+        ...(autoExpandReason === undefined ? {} : { autoExpandReason }),
       },
     }
   }
@@ -620,6 +670,8 @@ export async function verifyWorktreeCommitProvenance(input: {
         changedFiles: delta.value,
         diffDigestValue: diffRes.value,
         commits,
+        ...(autoExpandPaths === undefined ? {} : { autoExpandPaths }),
+        ...(autoExpandReason === undefined ? {} : { autoExpandReason }),
       },
     }
   }
@@ -632,6 +684,8 @@ export async function verifyWorktreeCommitProvenance(input: {
       changedFiles: delta.value,
       diffDigestValue: diffRes.value,
       commits,
+      ...(autoExpandPaths === undefined ? {} : { autoExpandPaths }),
+      ...(autoExpandReason === undefined ? {} : { autoExpandReason }),
     },
   }
 }
@@ -1411,23 +1465,42 @@ export async function interruptedExecuteRecovery(
   if (!changed.ok) return changed
   if (changed.value.length === 0)
     return err(makeError('WORKSPACE_ERROR', `${errorLabel} 后没有识别到 ticket 改动`))
-  const outside = changed.value.filter(
+  const security = await inspectChangedPathsSecurity(
+    worktree.path,
+    changed.value,
+    worktree.clean ? worktree.head : undefined,
+  )
+  if (!security.ok) return security
+  const outside = security.value.effectivePaths.filter(
     (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
   )
-  if (outside.length > 0)
-    return err(
-      makeError(
-        'WORKSPACE_ERROR',
-        formatScopeViolationDetail({
-          context: `${errorLabel} 后保留的 WIP`,
-          taskId: task.id,
-          allowedScopes: workflowNode.scope_paths,
-          workflowScopes: workflowNode.workflow_scope_paths,
-          outside,
-          suggestAdoptCommit: false,
-        }),
-      ),
+  if (outside.length > 0) {
+    const repoBinding = await getRepoBinding(task.repo_id, dbClient)
+    const verdict = await queryDb((c) =>
+      evaluateAutoScopeExpansionAuthorizationInTx(c, {
+        task,
+        workflowNode,
+        repoBinding,
+        candidatePaths: security.value.effectivePaths,
+        now: new Date().toISOString(),
+      }),
     )
+    if (!verdict.allowed) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          formatScopeViolationDetail({
+            context: `${errorLabel} 后保留的 WIP`,
+            taskId: task.id,
+            allowedScopes: workflowNode.scope_paths,
+            workflowScopes: verdict.authority.ownerCeilingPaths,
+            outside,
+            suggestAdoptCommit: false,
+          }),
+        ),
+      )
+    }
+  }
   return ok({
     previousAttempt: interrupted.attempt,
     previousError: errorLabel,
@@ -1677,13 +1750,31 @@ export async function decisionRecoveryForExecute(
     return err(makeError('WORKSPACE_ERROR', '恢复决定后的现场与已记录 HEAD/diff 不一致'))
   const changed = await workingTreeChangedFiles(worktree.path, expectedInput)
   if (!changed.ok) return changed
-  if (
-    node === null ||
-    node.scope_paths.length === 0 ||
-    changed.value.length === 0 ||
-    changed.value.some((path) => !node.scope_paths.some((scope) => scopeAllows(scope, path)))
-  )
+  if (node === null || node.scope_paths.length === 0 || changed.value.length === 0) {
     return err(makeError('WORKSPACE_ERROR', 'SCOPE_VIOLATION: 决策恢复点无法证明 scope 边界'))
+  }
+  const security = await inspectChangedPathsSecurity(worktree.path, changed.value, worktree.head)
+  if (!security.ok) return security
+  const outside = security.value.effectivePaths.filter(
+    (path) => !node.scope_paths.some((scope) => scopeAllows(scope, path)),
+  )
+  if (outside.length > 0) {
+    const repoBinding = await getRepoBinding(task.repo_id, dbClient)
+    const queryDb = <T>(fn: (c: PoolClient) => Promise<T>) =>
+      dbClient === undefined ? asRole('keel_control', fn) : fn(dbClient)
+    const verdict = await queryDb((c) =>
+      evaluateAutoScopeExpansionAuthorizationInTx(c, {
+        task,
+        workflowNode: node,
+        repoBinding,
+        candidatePaths: security.value.effectivePaths,
+        now: new Date().toISOString(),
+      }),
+    )
+    if (!verdict.allowed) {
+      return err(makeError('WORKSPACE_ERROR', 'SCOPE_VIOLATION: 决策恢复点无法证明 scope 边界'))
+    }
+  }
   return ok({
     previousAttempt: blocked.attempt,
     previousInputCommit: expectedInput,

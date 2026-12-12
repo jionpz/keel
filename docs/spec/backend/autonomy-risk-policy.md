@@ -77,3 +77,22 @@
 - 协议 2.0 并行验收遇到尚未记录的未结评审意见时，高自治允许继续返工，包括与验证失败合并处理。历史意见的摘要与原因用于避免重复派发，不证明问题已解决。验证、独立评审和提交绑定不变。仅验证失败、旧协议和外部评审仍有各自的恢复条件。
 
 回归见 `checkpoint-recovery.test.ts`、`human-escalation-last.test.ts` 和 `ticket-autonomous-cycle.test.ts`。以上不改变保守模式限额。
+
+---
+
+## 4. 授权范围来源矩阵与跨目录治理（#502）
+
+高自治仓库中，规划器产出的 `managed_workflow_node.scope_paths`（`plan_hint`）与所有者真实授权边界分离，由 `resolveEffectiveScopeAuthorityInTx` / `evaluateAutoScopeExpansionAuthorizationInTx` 与 `inspectChangedPathsSecurity` 统一仲裁：
+
+| 来源标识（`scopeOrigin`） | 典型产生途径 | 真实所有者上限（`ownerCeilingPaths`） | `plan_hint` 越规划跨目录提交（`high_autonomy`） | `conservative` / 显式拒绝 / `protected_paths` / 符号链接逃逸 |
+|---|---|---|---|---|
+| `repo_default_unrestricted` | 仓库未设置窄 `default_scope_paths`（或显式 `*`）接入 `managed-ingress` | 实时 `repo.default_scope_paths ?? ['*']` | **允许原位自动扩圈并交付**（需有效 `DelegationPolicy` 含 `scope:` 委托且无 `deny`/`owner_required` 否决） | **硬拦截**（`SCOPE_VIOLATION` / `PROTECTED_PATH_TOUCHED` / `SYMLINK_ESCAPE`） |
+| `repo_owner_narrow` | 所有者通过 `register-repo --default-scope-paths ...` 声明窄范围接入 | 实时 `repo.default_scope_paths` | 允许在该窄范围内跨节点目录提交，**超出窄范围即拦截** | **硬拦截** |
+| `workflow_explicit` / `child_scope_followup` | 显式绑定工作流 `scope_paths` 或跨工作流受控扩圈子单 | `intersect(workflow.scope_paths, liveRepoDefaultScopePaths)` | 仅在工作流与仓库实时交集内原位扩圈 | **硬拦截** |
+| `legacy_unknown` | 无 `scopeOrigin` 历史存量绑定 | 保守保留 `workflow.scope_paths`（与实时 `repo.default_scope_paths` 取交集） | **保守继承**旧工作流范围不自动放宽，仅在既有绑定范围内生效 | **硬拦截** |
+
+- **规则优先级**：`deny > owner_required > delegated`。任意激活策略的 `deny` / `owner_required` 规则命中任一候选路径即一票否决。
+- **符号链接与路径穿越防护**：所有执行完成、提交采纳、WIP 中断恢复、决策恢复与外部 head-drift 检查均先执行 `inspectChangedPathsSecurity`（校验路径规范、Git `120000` 符号链接目标、工作区真实路径及 `.git` 隔离），并将合法仓内链接目标纳入 `protected_paths` 与范围检查。
+- **迁移与回滚**：
+  - 存量仓库或已运行工作流默认以 `legacy_unknown` 保守保留原边界；重新接入或通过 `keel register-repo <url> --default-scope-paths <paths>` 可随时收敛或调整仓库授权上限；
+  - 若需立即回滚宽授权：执行 `keel register-repo <url> --default-scope-paths <narrow-paths>`（实时收缩已绑定仓库流）或 `keel managed policy-revoke <policy-id> --owner <OWNER> --reason <REASON> --confirm`（秒级收回自动扩圈授权）。

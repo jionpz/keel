@@ -47,6 +47,7 @@ import { isAllowedManagedTicketTransition } from './state-machine.js'
 import { loadTicketPackage, recordWorkflowStageEvidence } from './ticket-gates.js'
 import { stageGateDigest } from './ticket-protocol.js'
 import {
+  evaluateAutoScopeExpansionAuthorizationInTx,
   scopeAllows,
   type WorkflowNodeReference,
   workflowNodeForTicketInTx,
@@ -58,7 +59,12 @@ import {
   objectRecord,
   ticketEvent,
 } from './ticket-store.js'
-import { diffDigest, inspectTicketWorktree, listCommitsInRange } from './ticket-workspace.js'
+import {
+  diffDigest,
+  inspectChangedPathsSecurity,
+  inspectTicketWorktree,
+  listCommitsInRange,
+} from './ticket-workspace.js'
 import {
   invalidateNodeEvidence,
   isolateWorkflowNodeOnNonBusinessExitInTx,
@@ -397,10 +403,12 @@ function isTrustedGitHubProvenance(
 async function verifyExternalCommits(input: {
   readonly task: ManagedTicketTask
   readonly repoBinding: RepoActionBinding
+  readonly workflowNode: WorkflowNodeReference | null
   readonly remoteUrl: string
   readonly scopePaths: readonly string[]
   readonly commits: readonly BranchDriftCommitInfo[]
   readonly pullRequestStates: PullRequestStateGateway | undefined
+  readonly now: string
 }): Promise<
   | { readonly ok: true }
   | {
@@ -487,19 +495,21 @@ async function verifyExternalCommits(input: {
       }
     }
 
-    const outOfScope = commit.changedFiles.filter(
-      (file) => !input.scopePaths.some((scope) => scopeAllows(scope, file)),
+    const security = await inspectChangedPathsSecurity(
+      input.task.worktree_path,
+      commit.changedFiles,
+      commit.sha,
     )
-    if (outOfScope.length > 0) {
+    if (!security.ok) {
       return {
         ok: false,
         transient: false,
         reason: 'SCOPE_VIOLATION',
-        detail: `外部提交 ${commit.sha.slice(0, 7)} 修改了越界路径：[${outOfScope.slice(0, 8).join(', ')}]`,
+        detail: `外部提交 ${commit.sha.slice(0, 7)} 未通过路径与符号链接安全校验：${security.error.detail}`,
       }
     }
 
-    const touchedProtected = commit.changedFiles.filter((file) =>
+    const touchedProtected = security.value.effectivePaths.filter((file) =>
       protectedPatterns.some((pattern) => matchesProtectedPath(file, pattern)),
     )
     if (touchedProtected.length > 0) {
@@ -508,6 +518,33 @@ async function verifyExternalCommits(input: {
         transient: false,
         reason: 'PROTECTED_PATH_TOUCHED',
         detail: `外部提交 ${commit.sha.slice(0, 7)} 触及受保护路径：[${touchedProtected.slice(0, 8).join(', ')}]`,
+      }
+    }
+
+    const outOfScope = security.value.effectivePaths.filter(
+      (file) => !input.scopePaths.some((scope) => scopeAllows(scope, file)),
+    )
+    if (outOfScope.length > 0) {
+      const wfNode = input.workflowNode
+      const verdict =
+        wfNode === null
+          ? null
+          : await asRole('keel_control', (c) =>
+              evaluateAutoScopeExpansionAuthorizationInTx(c, {
+                task: input.task,
+                workflowNode: wfNode,
+                repoBinding: input.repoBinding,
+                candidatePaths: security.value.effectivePaths,
+                now: input.now,
+              }),
+            )
+      if (verdict?.allowed !== true) {
+        return {
+          ok: false,
+          transient: false,
+          reason: 'SCOPE_VIOLATION',
+          detail: `外部提交 ${commit.sha.slice(0, 7)} 修改了越界路径：[${outOfScope.slice(0, 8).join(', ')}]`,
+        }
       }
     }
   }
@@ -1468,10 +1505,12 @@ export async function reconcileTicketHeadDrift(
   const verifiedCommits = await verifyExternalCommits({
     task,
     repoBinding,
+    workflowNode,
     remoteUrl: input.remoteUrl,
     scopePaths,
     commits: drift.commits,
     pullRequestStates: input.pullRequestStates,
+    now,
   })
   if (!verifiedCommits.ok) {
     if (verifiedCommits.transient) {
@@ -1652,10 +1691,12 @@ export async function reconcileLocalStageHeadDrift(
   const verifiedCommits = await verifyExternalCommits({
     task,
     repoBinding,
+    workflowNode,
     remoteUrl: repoBinding.remote_url,
     scopePaths,
     commits: drift.commits,
     pullRequestStates: input.pullRequestStates,
+    now,
   })
   if (!verifiedCommits.ok) {
     if (verifiedCommits.transient) {

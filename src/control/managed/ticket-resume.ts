@@ -52,7 +52,11 @@ import {
   verifyRecoveryRemaining,
   verifyWorktreeCommitProvenance,
 } from './ticket-rework.js'
-import { type WorkflowNodeReference, workflowNodeForTicketInTx } from './ticket-scope.js'
+import {
+  expandManagedTicketScopeInTx,
+  type WorkflowNodeReference,
+  workflowNodeForTicketInTx,
+} from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   expectedInputCommit,
@@ -351,6 +355,28 @@ export async function adoptManagedTicketCommitInTx(
   const stageId = randomUUID()
   const attempt = Math.max(task.attempts, ...previous.map((record) => record.attempt), 0) + 1
   const gateDigest = stageGateDigest(stageDefinition)
+  let effectiveWorkflowNode = workflowNode
+  if (
+    effectiveWorkflowNode !== null &&
+    provenance.value.autoExpandPaths !== undefined &&
+    provenance.value.autoExpandPaths.length > 0
+  ) {
+    const expanded = await expandManagedTicketScopeInTx(
+      c,
+      task,
+      provenance.value.autoExpandPaths,
+      Number(task.control_generation),
+      {
+        autoExpanded: true,
+        reason: provenance.value.autoExpandReason ?? 'commit_adoption_auto_expand',
+      },
+    )
+    if (!expanded.ok) return expanded
+    effectiveWorkflowNode = {
+      ...effectiveWorkflowNode,
+      scope_paths: expanded.value.nextScopePaths,
+    }
+  }
   const inputDigest = sha256CanonicalJson({
     adopted_commit: head,
     expected_input: expectedInput,
@@ -408,18 +434,18 @@ export async function adoptManagedTicketCommitInTx(
       now,
     ],
   )
-  if (workflowNode !== null) {
+  if (effectiveWorkflowNode !== null) {
     await invalidateNodeEvidence(
       c,
-      workflowNode.workflow_id,
-      workflowNode.id,
+      effectiveWorkflowNode.workflow_id,
+      effectiveWorkflowNode.id,
       'execute commit adopted by ticket-resume',
       ['execute', 'verify', 'review', 'land'],
     )
   }
   await recordWorkflowStageEvidence(
     c,
-    workflowNode,
+    effectiveWorkflowNode,
     'execute',
     stageDefinition,
     head,

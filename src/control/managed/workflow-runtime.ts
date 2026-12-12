@@ -64,6 +64,7 @@ import {
   type ManagedTicketWorker,
   tickManagedTicket,
 } from './ticket-runtime.js'
+import type { ScopeAuthorityOrigin } from './ticket-scope.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
   committedRepoConfigDigest,
@@ -101,6 +102,8 @@ export interface CreateManagedWorkflowOptions {
   readonly baselineCommit?: string
   readonly baselineSource?: 'local' | 'remote_mirror'
   readonly scopePaths: readonly string[]
+  readonly scopeOrigin?: ScopeAuthorityOrigin
+  readonly ownerAuthorizedScopePaths?: readonly string[]
   readonly worktreeRoot: string
   readonly externalIssue?: string
   readonly intakeIssueBodyDigest?: string
@@ -376,6 +379,10 @@ export async function createManagedWorkflow(
         elevatedReviewSnapshot,
         worktreeRoot: root.value,
         scopePaths: scopes.value,
+        ...(options.scopeOrigin === undefined ? {} : { scopeOrigin: options.scopeOrigin }),
+        ...(options.ownerAuthorizedScopePaths === undefined
+          ? {}
+          : { ownerAuthorizedScopePaths: options.ownerAuthorizedScopePaths }),
         externalIssue: externalIssue ?? null,
         completionTarget: validated.value.package.completion_target,
         intakeAutonomyCohort,
