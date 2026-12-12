@@ -1,11 +1,15 @@
 #!/usr/bin/env tsx
 /**
- * 真实 managed 无人值守隔离验收战役入口 CLI（#391）。
+ * 真实 managed 无人值守隔离验收战役入口 CLI（#391 / #501）。
  */
 
 import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import {
+  createInstalledAcceptanceScenarioExecutor,
+  verifyExternalAcceptanceDatabaseSafety,
+} from '../src/acceptance/campaign-executor.js'
 import {
   formatAcceptanceCampaignMarkdown,
   runAcceptanceCampaign,
@@ -15,15 +19,23 @@ const { values } = parseArgs({
   args: process.argv.slice(2),
   options: {
     repo: { type: 'string' },
+    'authorized-repo': { type: 'string' },
+    'target-branch': { type: 'string', default: 'main' },
     'install-dir': { type: 'string' },
     manifest: { type: 'string' },
     harness: { type: 'string' },
+    'route-package': { type: 'string' },
+    'required-checks': { type: 'string', default: 'test' },
+    'run-id': { type: 'string' },
+    'state-dir': { type: 'string' },
+    'acceptance-db-url': { type: 'string' },
     scenarios: { type: 'string', default: 'all' },
     'max-tasks': { type: 'string', default: '10' },
     'max-cost-usd': { type: 'string', default: '5' },
     'max-duration-ms': { type: 'string', default: '900000' },
     'max-concurrency': { type: 'string', default: '2' },
     'allow-upgrade-scenario': { type: 'boolean', default: false },
+    'preflight-only': { type: 'boolean', default: false },
     'out-json': { type: 'string' },
     'out-md': { type: 'string' },
     json: { type: 'boolean', default: false },
@@ -38,18 +50,41 @@ const parsedScenarios =
         .map((s) => s.trim())
         .filter((s) => s.length > 0)
 
-const report = await runAcceptanceCampaign({
-  ...(values.repo ? { acceptanceRepo: values.repo } : {}),
-  ...(values['install-dir'] ? { installDir: values['install-dir'] } : {}),
-  ...(values.manifest ? { manifestPath: values.manifest } : {}),
-  ...(values.harness ? { harness: values.harness } : {}),
-  upgradeAuthorized: values['allow-upgrade-scenario'],
-  scenarios: parsedScenarios,
-  maxTasks: Number(values['max-tasks']),
-  maxCostUsd: Number(values['max-cost-usd']),
-  maxDurationMs: Number(values['max-duration-ms']),
-  maxConcurrency: Number(values['max-concurrency']),
-})
+const parsedChecks = values['required-checks']
+  .split(',')
+  .map((s) => s.trim())
+  .filter((s) => s.length > 0)
+
+const preflightOnly = values['preflight-only']
+
+const report = await runAcceptanceCampaign(
+  {
+    ...(values.repo ? { acceptanceRepo: values.repo } : {}),
+    ...(values['authorized-repo'] ? { authorizedRepo: values['authorized-repo'] } : {}),
+    requireExplicitAuthorization: !preflightOnly,
+    targetBranch: values['target-branch'],
+    ...(values['install-dir'] ? { installDir: values['install-dir'] } : {}),
+    ...(values.manifest ? { manifestPath: values.manifest } : {}),
+    ...(values.harness ? { harness: values.harness } : {}),
+    ...(values['route-package'] ? { routePackagePath: values['route-package'] } : {}),
+    requiredChecks: parsedChecks,
+    ...(values['run-id'] ? { runId: values['run-id'] } : {}),
+    ...(values['state-dir'] ? { stateDir: values['state-dir'] } : {}),
+    ...(values['acceptance-db-url'] ? { acceptanceDatabaseUrl: values['acceptance-db-url'] } : {}),
+    upgradeAuthorized: values['allow-upgrade-scenario'],
+    scenarios: parsedScenarios,
+    maxTasks: Number(values['max-tasks']),
+    maxCostUsd: Number(values['max-cost-usd']),
+    maxDurationMs: Number(values['max-duration-ms']),
+    maxConcurrency: Number(values['max-concurrency']),
+  },
+  preflightOnly
+    ? {}
+    : {
+        verifyAcceptanceDatabase: verifyExternalAcceptanceDatabaseSafety,
+        executeScenario: createInstalledAcceptanceScenarioExecutor(),
+      },
+)
 
 const md = formatAcceptanceCampaignMarkdown(report)
 if (values['out-json']) {

@@ -1,13 +1,19 @@
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import { asOwner, closePool } from '../fact/db.js'
 import {
   computeFrozenBaselineCohortDigest,
   summarizeFrozenBaselineCohort,
 } from './baseline-cohort.js'
+import {
+  createInstalledAcceptanceScenarioExecutor,
+  verifyExternalAcceptanceDatabaseSafety,
+} from './campaign-executor.js'
 import {
   computeCampaignOverallStatus,
   formatAcceptanceCampaignMarkdown,
@@ -26,6 +32,8 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+afterAll(closePool)
 
 describe('acceptance campaign runner (#391)', () => {
   it('所选场景全部通过才能签收；未知场景不能被静默忽略', () => {
@@ -280,8 +288,11 @@ describe('acceptance campaign runner (#391)', () => {
         installDir,
         '--repo',
         'https://github.com/jionpz/keel-demo-app.git',
+        '--authorized-repo',
+        'github.com/jionpz/keel-demo-app',
         '--harness',
         'claude',
+        '--preflight-only',
         '--json',
       ],
       {
@@ -297,8 +308,184 @@ describe('acceptance campaign runner (#391)', () => {
     expect(postJson.provenance.manifest_status).toBe('verified')
     expect(postJson.baseline_cohort.cohort_digest).toBe(computeFrozenBaselineCohortDigest())
 
+    const missingAuthCli = await runCli(
+      [
+        '--install-dir',
+        installDir,
+        '--repo',
+        'https://github.com/jionpz/keel-demo-app.git',
+        '--harness',
+        'claude',
+        '--scenarios',
+        'happy_path_merge',
+        '--json',
+      ],
+      {
+        KEEL_GITHUB_TOKEN: 'dummy-token',
+        ANTHROPIC_API_KEY: 'sk-ant-dummy',
+      },
+    )
+    expect(missingAuthCli.code).toBe(1)
+    const missingAuthJson = JSON.parse(missingAuthCli.stdout)
+    expect(missingAuthJson.overall_status).toBe('BLOCKED_MISSING_PREREQ')
+
     const emptyRes = await runCli(['--scenarios', '', '--json'], {})
     expect(emptyRes.code).toBe(1)
     expect(emptyRes.stderr).toContain('禁止空集')
   }, 30_000)
+
+  it('显式授权、生产库拦截、跨场景累计预算止损与 runId 幂等对账（#501）', async () => {
+    const mismatched = validateAcceptanceRepoTarget('https://github.com/jionpz/keel-demo-app.git', {
+      authorizedRepo: 'github.com/other/repo',
+      requireExplicitAuthorization: true,
+    })
+    expect(mismatched.ok).toBe(false)
+
+    const prodAuthBlocked = validateAcceptanceRepoTarget('https://github.com/jionpz/keel.git', {
+      authorizedRepo: 'github.com/jionpz/keel',
+      requireExplicitAuthorization: true,
+    })
+    expect(prodAuthBlocked.ok).toBe(false)
+
+    const installDir = mkdtempSync(join(tmpdir(), 'keel-campaign-501-'))
+    tempDirs.push(installDir)
+    const { buildReleaseManifest } = await import('../shared/release-manifest.js')
+    const { mkdirSync, writeFileSync } = await import('node:fs')
+    mkdirSync(join(installDir, 'dist', 'cli'), { recursive: true })
+    mkdirSync(join(installDir, 'config'), { recursive: true })
+    mkdirSync(join(installDir, 'migrations'), { recursive: true })
+    writeFileSync(
+      join(installDir, 'package.json'),
+      JSON.stringify({ name: 'keel', version: '0.11.6' }),
+    )
+    writeFileSync(join(installDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
+    writeFileSync(join(installDir, 'SOURCE_COMMIT'), `${'c'.repeat(40)}\n`)
+    writeFileSync(join(installDir, 'VERSION'), 'v0.11.6\n')
+    writeFileSync(join(installDir, 'dist', 'cli', 'index.js'), 'export {}\n')
+    writeFileSync(join(installDir, 'config', 'jstack-tools.json'), '{}\n')
+    const built = buildReleaseManifest({
+      stageDir: installDir,
+      tag: 'v0.11.6',
+      packageVersion: '0.11.6',
+      releaseChannel: '0.x',
+      sourceCommit: 'c'.repeat(40),
+      sourceRepo: 'github.com/jionpz/keel',
+      sourceBranch: 'main',
+      includedMergeShas: ['c'.repeat(40)],
+      builtAt: '2026-12-12T00:00:00.000Z',
+      nodeEngine: '>=24',
+      packageManager: 'pnpm@10.33.0',
+    })
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+    writeFileSync(join(installDir, 'RELEASE_MANIFEST.json'), JSON.stringify(built.value, null, 2))
+
+    // 生产库 URL 在预检阶段直接拦截，零派发
+    const prodDbReport = await runAcceptanceCampaign(
+      {
+        acceptanceRepo: 'https://github.com/jionpz/keel-demo-app.git',
+        authorizedRepo: 'github.com/jionpz/keel-demo-app',
+        requireExplicitAuthorization: true,
+        installDir,
+        harness: 'claude',
+        acceptanceDatabaseUrl: 'postgres://localhost/keel_prod',
+        scenarios: ['happy_path_merge'],
+      },
+      {
+        env: { KEEL_GITHUB_TOKEN: 'dummy-token' },
+        checkGitHubToken: async () => true,
+        checkHarnessReady: async () => ({ ready: true, fingerprint: 'claude@test' }),
+      },
+    )
+    expect(prodDbReport.overall_status).toBe('BLOCKED_MISSING_PREREQ')
+
+    // 整场累计任务/费用超限立即停止后续场景派发
+    let executedCount = 0
+    const budgetStopReport = await runAcceptanceCampaign(
+      {
+        acceptanceRepo: 'https://github.com/jionpz/keel-demo-app.git',
+        authorizedRepo: 'github.com/jionpz/keel-demo-app',
+        requireExplicitAuthorization: true,
+        installDir,
+        harness: 'claude',
+        maxTasks: 1,
+        maxCostUsd: 0.5,
+        scenarios: ['happy_path_merge', 'required_checks_recovery'],
+      },
+      {
+        env: { KEEL_GITHUB_TOKEN: 'dummy-token' },
+        checkGitHubToken: async () => true,
+        checkHarnessReady: async () => ({ ready: true, fingerprint: 'claude@test' }),
+        executeScenario: async () => {
+          executedCount += 1
+          return {
+            status: 'PASSED',
+            duration_ms: 100,
+            recovery_latency_ms: null,
+            duplicate_actions: 0,
+            evidence_refs: ['pr#1'],
+            failure_reason: null,
+            tasks_count: 1,
+            delivery_cost_usd: 0.5,
+          }
+        },
+      },
+    )
+    expect(executedCount).toBe(1)
+    expect(budgetStopReport.overall_status).toBe('INSUFFICIENT_SAMPLE')
+    expect(
+      budgetStopReport.scenarios.find((s) => s.id === 'required_checks_recovery')?.status,
+    ).toBe('NOT_RUN')
+  })
+
+  it('外部库存在非目标仓库记录时拒绝写入，且缺 route 包时不产生外部写入（#501）', async () => {
+    await asOwner(async (c) => {
+      await c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE')
+      await c.query(
+        `INSERT INTO repo(id, provider, remote_url, default_branch, local_path)
+         VALUES($1, 'github', 'https://github.com/jionpz/keel.git', 'main', '/tmp/keel-prod-guard')`,
+        [randomUUID()],
+      )
+    })
+    const dbUrl = process.env.KEEL_DATABASE_URL
+    expect(dbUrl).toBeTruthy()
+    if (!dbUrl) return
+
+    const dbCheck = await verifyExternalAcceptanceDatabaseSafety(
+      dbUrl,
+      'github.com/jionpz/keel-demo-app',
+    )
+    expect(dbCheck.ok).toBe(false)
+
+    const emptyRouteExec = createInstalledAcceptanceScenarioExecutor()
+    const installDir = mkdtempSync(join(tmpdir(), 'keel-exec-noroute-'))
+    tempDirs.push(installDir)
+    const { mkdirSync, writeFileSync } = await import('node:fs')
+    mkdirSync(join(installDir, 'dist', 'cli'), { recursive: true })
+    writeFileSync(join(installDir, 'dist', 'cli', 'index.js'), 'export {}\n')
+
+    const noRouteOutcome = await emptyRouteExec(
+      { id: 'happy_path_merge', title: 'happy' },
+      {
+        acceptanceRepo: 'github.com/jionpz/keel-demo-app',
+        remoteUrl: 'https://github.com/jionpz/keel-demo-app.git',
+        authorizedRepo: 'github.com/jionpz/keel-demo-app',
+        targetBranch: 'main',
+        installDir,
+        runtimeDigest: null,
+        harness: 'claude',
+        runId: 'run-noroute',
+        requiredChecks: ['test'],
+        maxCostUsd: 5,
+        maxDurationMs: 60_000,
+        maxConcurrency: 1,
+        remainingTasks: 1,
+        remainingCostUsd: 5,
+        remainingDurationMs: 60_000,
+        env: { KEEL_GITHUB_TOKEN: 'dummy', PATH: '/nonexistent' },
+      },
+    )
+    expect(noRouteOutcome.status).toBe('BLOCKED_MISSING_PREREQ')
+    expect(noRouteOutcome.failure_reason).toContain('route')
+  })
 })

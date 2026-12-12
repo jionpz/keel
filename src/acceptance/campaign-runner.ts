@@ -9,6 +9,7 @@
  */
 
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -107,9 +108,28 @@ export async function probeDefaultHarnessReadiness(
   }
 }
 
+function normalizeAuthorizedRepoSpec(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === '') return ''
+  const parsed = parseRemoteUrl(trimmed)
+  if (parsed.ok) {
+    const authority = parsed.value.authority ?? parsed.value.host
+    return `${authority}/${parsed.value.owner}/${parsed.value.repo}`.toLowerCase()
+  }
+  return trimmed
+    .replace(/^https?:\/\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/\/+$/, '')
+    .toLowerCase()
+}
+
 export function validateAcceptanceRepoTarget(
   rawRepoUrl: string | undefined,
-  options: { readonly blockedSlugs?: ReadonlySet<string> } = {},
+  options: {
+    readonly blockedSlugs?: ReadonlySet<string>
+    readonly authorizedRepo?: string
+    readonly requireExplicitAuthorization?: boolean
+  } = {},
 ):
   | { readonly ok: true; readonly canonicalSlug: string; readonly remoteUrl: string }
   | { readonly ok: false; readonly reason: string } {
@@ -135,6 +155,23 @@ export function validateAcceptanceRepoTarget(
     return {
       ok: false,
       reason: `安全边界拒绝直接对生产仓库 (${parsedSlug}) 运行破坏性验收战役`,
+    }
+  }
+  const rawAuthorized = options.authorizedRepo?.trim() ?? ''
+  if (options.requireExplicitAuthorization === true && rawAuthorized === '') {
+    return {
+      ok: false,
+      reason:
+        '缺少显式授权隔离仓库标识 (--authorized-repo / KEEL_AUTHORIZED_ACCEPTANCE_REPO)，写入前拒绝运行',
+    }
+  }
+  if (rawAuthorized !== '') {
+    const normalizedAuth = normalizeAuthorizedRepoSpec(rawAuthorized)
+    if (blocked.has(normalizedAuth) || normalizedAuth !== parsedSlug.toLowerCase()) {
+      return {
+        ok: false,
+        reason: `验收仓库 (${parsedSlug}) 与显式授权目标 (${rawAuthorized}) 不一致，拒绝写入`,
+      }
     }
   }
   return {
@@ -189,9 +226,17 @@ export function computeCampaignOverallStatus(
 
 export interface RunAcceptanceCampaignOptions {
   readonly acceptanceRepo?: string
+  readonly authorizedRepo?: string
+  readonly requireExplicitAuthorization?: boolean
+  readonly targetBranch?: string
   readonly installDir?: string
   readonly manifestPath?: string
   readonly harness?: string
+  readonly routePackagePath?: string
+  readonly requiredChecks?: readonly string[]
+  readonly runId?: string
+  readonly stateDir?: string
+  readonly acceptanceDatabaseUrl?: string
   readonly jstackFingerprint?: string
   readonly upgradeAuthorized?: boolean
   readonly scenarios?: readonly string[] | 'all'
@@ -201,6 +246,28 @@ export interface RunAcceptanceCampaignOptions {
   readonly maxConcurrency?: number
   readonly attentionSavingsMethodology?: string | null
   readonly now?: () => string
+}
+
+export interface AcceptanceScenarioExecutionContext {
+  readonly acceptanceRepo: string
+  readonly remoteUrl: string
+  readonly authorizedRepo: string | null
+  readonly targetBranch: string
+  readonly installDir: string
+  readonly runtimeDigest: string | null
+  readonly harness: string
+  readonly runId: string
+  readonly stateDir?: string
+  readonly routePackagePath?: string
+  readonly requiredChecks: readonly string[]
+  readonly acceptanceDatabaseUrl?: string
+  readonly maxCostUsd: number
+  readonly maxDurationMs: number
+  readonly maxConcurrency: number
+  readonly remainingTasks: number
+  readonly remainingCostUsd: number
+  readonly remainingDurationMs: number
+  readonly env: NodeJS.ProcessEnv
 }
 
 export interface ScenarioExecutionOutcome {
@@ -228,16 +295,13 @@ export interface AcceptanceCampaignDeps {
     readonly fingerprint: string | null
     readonly reason?: string
   }>
+  readonly verifyAcceptanceDatabase?: (
+    dbUrl: string,
+    authorizedRepoSlug: string,
+  ) => Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }>
   readonly executeScenario?: (
     spec: CampaignScenarioSpec,
-    context: {
-      readonly acceptanceRepo: string
-      readonly installDir: string
-      readonly runtimeDigest: string | null
-      readonly maxCostUsd: number
-      readonly maxDurationMs: number
-      readonly maxConcurrency: number
-    },
+    context: AcceptanceScenarioExecutionContext,
   ) => Promise<ScenarioExecutionOutcome>
 }
 
@@ -251,6 +315,16 @@ export async function runAcceptanceCampaign(
   const maxCostUsd = options.maxCostUsd ?? 5
   const maxDurationMs = options.maxDurationMs ?? 900_000
   const maxConcurrency = options.maxConcurrency ?? 2
+  const runId = options.runId?.trim() || randomUUID()
+  const targetBranch = options.targetBranch?.trim() || 'main'
+  const requiredChecks =
+    options.requiredChecks !== undefined && options.requiredChecks.length > 0
+      ? options.requiredChecks
+      : ['test']
+  const rawAuthorizedRepo = options.authorizedRepo ?? env.KEEL_AUTHORIZED_ACCEPTANCE_REPO
+  const acceptanceDatabaseUrl =
+    options.acceptanceDatabaseUrl ?? env.KEEL_ACCEPTANCE_DATABASE_URL?.trim()
+  const routePackagePath = options.routePackagePath ?? env.KEEL_JSTACK_ROUTE_PACKAGE?.trim()
   const selectedSpecs = selectCampaignScenarios(options.scenarios)
   const selectedIdSet = new Set<CampaignScenarioId>(selectedSpecs.map((s) => s.id))
   const skippedMandatoryScenarios: readonly CampaignScenarioId[] = CAMPAIGN_SCENARIO_CATALOG.filter(
@@ -312,12 +386,46 @@ export async function runAcceptanceCampaign(
     preflightBlockers.push('未指定正式安装包安装目录 (--install-dir / RELEASE_MANIFEST.json)')
   }
 
-  // 2. 校验专用隔离验收仓库（拒绝生产仓库）
+  // 2. 校验专用隔离验收仓库（拒绝生产仓库，并核验显式授权）
   const repoCheck = validateAcceptanceRepoTarget(
     options.acceptanceRepo ?? env.KEEL_ACCEPTANCE_REPO ?? env.KEEL_TEST_REMOTE_REPO,
+    {
+      ...(rawAuthorizedRepo === undefined ? {} : { authorizedRepo: rawAuthorizedRepo }),
+      requireExplicitAuthorization: options.requireExplicitAuthorization ?? false,
+    },
   )
   if (!repoCheck.ok) {
     preflightBlockers.push(repoCheck.reason)
+  }
+
+  // 2.1 校验可选外部验收数据库 URL（严禁直连生产库）
+  if (acceptanceDatabaseUrl !== undefined && acceptanceDatabaseUrl !== '') {
+    let dbValid = true
+    try {
+      const parsedDb = new URL(acceptanceDatabaseUrl)
+      const dbName = decodeURIComponent(parsedDb.pathname.replace(/^\//, '')).toLowerCase()
+      if (
+        (parsedDb.protocol !== 'postgres:' && parsedDb.protocol !== 'postgresql:') ||
+        dbName === '' ||
+        dbName === 'keel' ||
+        dbName.includes('prod')
+      ) {
+        dbValid = false
+        preflightBlockers.push(`验收数据库地址指向保留或疑似生产数据库 (${dbName || 'unknown'})`)
+      }
+    } catch {
+      dbValid = false
+      preflightBlockers.push('验收数据库 URL 格式无效')
+    }
+    if (dbValid && repoCheck.ok && deps.verifyAcceptanceDatabase !== undefined) {
+      const dbSafety = await deps.verifyAcceptanceDatabase(
+        acceptanceDatabaseUrl,
+        repoCheck.canonicalSlug,
+      )
+      if (!dbSafety.ok) {
+        preflightBlockers.push(dbSafety.reason)
+      }
+    }
   }
 
   // 3. 校验 GitHub 凭据
@@ -373,6 +481,8 @@ export async function runAcceptanceCampaign(
   let humanWaitMs = 0
   let totalCostUsd = 0
   let hasKnownCost = false
+  const campaignStartedAtMs = Date.now()
+  let budgetLimitStoppedReason: string | null = null
 
   for (const spec of selectedSpecs) {
     if (preflightBlockers.length > 0) {
@@ -422,14 +532,57 @@ export async function runAcceptanceCampaign(
       continue
     }
 
+    const elapsedMs = Math.max(0, Date.now() - campaignStartedAtMs)
+    if (budgetLimitStoppedReason === null) {
+      if (tasksTotal >= maxTasks) {
+        budgetLimitStoppedReason = `整场任务数上限 (${tasksTotal}/${maxTasks}) 已达，停止新场景派发并对账`
+      } else if (hasKnownCost && totalCostUsd >= maxCostUsd) {
+        budgetLimitStoppedReason = `整场费用上限 ($${totalCostUsd.toFixed(4)}/$${maxCostUsd}) 已达，停止新场景派发并对账`
+      } else if (elapsedMs >= maxDurationMs) {
+        budgetLimitStoppedReason = `整场时长上限 (${elapsedMs}/${maxDurationMs}ms) 已达，停止新场景派发并对账`
+      }
+    }
+    if (budgetLimitStoppedReason !== null) {
+      unverifiedItems.push(`${spec.id}: ${budgetLimitStoppedReason}`)
+      scenarioResults.push({
+        id: spec.id,
+        title: spec.title,
+        status: 'NOT_RUN',
+        duration_ms: 0,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        evidence_refs: [],
+        failure_reason: budgetLimitStoppedReason,
+      })
+      continue
+    }
+
     if (!repoCheck.ok || options.installDir === undefined) continue
+    const remainingTasks = Math.max(1, maxTasks - tasksTotal)
+    const remainingCostUsd = Math.max(0.01, Number((maxCostUsd - totalCostUsd).toFixed(4)))
+    const remainingDurationMs = Math.max(1_000, maxDurationMs - elapsedMs)
     const outcome = await deps.executeScenario(spec, {
       acceptanceRepo: repoCheck.canonicalSlug,
+      remoteUrl: repoCheck.remoteUrl,
+      authorizedRepo: rawAuthorizedRepo?.trim() || null,
+      targetBranch,
       installDir: options.installDir,
       runtimeDigest,
+      harness: harnessName,
+      runId,
+      ...(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
+      ...(routePackagePath === undefined || routePackagePath === '' ? {} : { routePackagePath }),
+      requiredChecks,
+      ...(acceptanceDatabaseUrl === undefined || acceptanceDatabaseUrl === ''
+        ? {}
+        : { acceptanceDatabaseUrl }),
       maxCostUsd,
       maxDurationMs,
       maxConcurrency,
+      remainingTasks,
+      remainingCostUsd,
+      remainingDurationMs,
+      env,
     })
     scenarioResults.push({
       id: spec.id,
@@ -516,6 +669,9 @@ export async function runAcceptanceCampaign(
     },
     safety_bounds: {
       allowed_acceptance_repo: repoCheck.ok ? repoCheck.canonicalSlug : null,
+      authorized_repo: rawAuthorizedRepo?.trim() || null,
+      target_branch: targetBranch,
+      run_id: runId,
       max_tasks: maxTasks,
       max_cost_usd: maxCostUsd,
       max_duration_ms: maxDurationMs,

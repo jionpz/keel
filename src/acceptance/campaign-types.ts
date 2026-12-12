@@ -133,6 +133,9 @@ export interface AcceptanceCampaignReport {
   readonly provenance: AcceptanceCampaignProvenance
   readonly safety_bounds: {
     readonly allowed_acceptance_repo: string | null
+    readonly authorized_repo: string | null
+    readonly target_branch: string
+    readonly run_id: string
     readonly max_tasks: number
     readonly max_cost_usd: number
     readonly max_duration_ms: number
