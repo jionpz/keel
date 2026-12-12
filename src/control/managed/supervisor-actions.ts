@@ -975,12 +975,16 @@ export async function executeApprovedSupervisorActionInTx(
             `expand_scope 路径命中保护/敏感路径 [${hitSensitive.join(', ')}]，禁止自动扩圈`,
           )
         }
-        const parallelConflicts = await findParallelActiveScopeConflictsInTx(
-          c,
-          locked.repo_id,
-          locked.id,
-          normalized.value,
-        )
+        // high_autonomy 下同仓任务各自运行在隔离私有 worktree 并由 merge queue + 新基线重验串行协调，不在节点扩圈前以静态重叠阻断
+        const parallelConflicts =
+          binding?.autonomy_preset === 'high_autonomy'
+            ? []
+            : await findParallelActiveScopeConflictsInTx(
+                c,
+                locked.repo_id,
+                locked.id,
+                normalized.value,
+              )
         if (parallelConflicts.length > 0) {
           const preview = parallelConflicts
             .slice(0, 4)

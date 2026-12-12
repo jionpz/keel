@@ -908,7 +908,12 @@ async function executeMergeClaim(
       pr.value.baseSha !== undefined &&
       pr.value.baseSha !== null &&
       pr.value.baseSha !== claim.intent.base_sha
-    if (pr.value.mergeableState === 'behind' || baseShaDrifted) {
+    const baseNotIntegrated =
+      pr.value.baseSha !== undefined &&
+      pr.value.baseSha !== null &&
+      VALID_SHA.test(pr.value.baseSha) &&
+      !(await isAncestor(worktreePath, pr.value.baseSha, claim.intent.head_sha))
+    if (pr.value.mergeableState === 'behind' || baseShaDrifted || baseNotIntegrated) {
       return handleMergeBranchBehind(
         claim,
         permit,
@@ -916,7 +921,9 @@ async function executeMergeClaim(
         now,
         baseShaDrifted
           ? `PR #${prNumber} base SHA 从 ${claim.intent.base_sha} 漂移至 ${pr.value.baseSha}`
-          : `PR #${prNumber} mergeableState=behind`,
+          : baseNotIntegrated
+            ? `PR #${prNumber} 当前提交 ${claim.intent.head_sha} 尚未集成远端最新基线 ${pr.value.baseSha}`
+            : `PR #${prNumber} mergeableState=behind`,
       )
     }
   }

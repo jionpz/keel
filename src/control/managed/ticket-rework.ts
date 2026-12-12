@@ -1001,7 +1001,7 @@ export function hasExecuteEvidence(
   branch: string,
   diff: string,
 ): boolean {
-  return previous.some((record) => {
+  const directMatch = previous.some((record) => {
     if (
       record.stage !== 'execute' ||
       record.status !== 'SUCCEEDED' ||
@@ -1016,6 +1016,43 @@ export function hasExecuteEvidence(
       git.branch === branch &&
       git.clean === true &&
       git.diff_digest === diff &&
+      record.evidence_digest === sha256CanonicalJson(record.evidence)
+    )
+  })
+  if (directMatch) return true
+
+  // merge_sync 仅向前合并主干并生成新 HEAD，未重跑 execute；若新基线 verify 发现跨文件组合回归，
+  // 允许追溯到 merge_sync 前同一分支上的原始 execute 证据继续自动返工。
+  const mergeSync = objectRecord(objectRecord(claim.task.handoff)?.merge_sync)
+  if (
+    mergeSync === null ||
+    mergeSync.conflict === true ||
+    mergeSync.synced_head_sha !== binding.commit
+  ) {
+    return false
+  }
+  const anchorShas = [mergeSync.execute_commit_sha, mergeSync.previous_head_sha].filter(
+    (sha): sha is string => typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha),
+  )
+  if (anchorShas.length === 0) return false
+  return previous.some((record) => {
+    if (
+      record.stage !== 'execute' ||
+      (record.status !== 'SUCCEEDED' && record.status !== 'REUSED') ||
+      record.output_commit === null ||
+      !anchorShas.includes(record.output_commit) ||
+      record.package_digest !== binding.packageDigest ||
+      record.baseline_commit !== claim.task.baseline_commit
+    ) {
+      return false
+    }
+    const git = objectRecord(objectRecord(record.evidence)?.git)
+    return (
+      git?.output_commit === record.output_commit &&
+      git.branch === branch &&
+      git.clean === true &&
+      typeof git.diff_digest === 'string' &&
+      git.diff_digest.length > 0 &&
       record.evidence_digest === sha256CanonicalJson(record.evidence)
     )
   })
