@@ -892,7 +892,7 @@ export async function failStage(
     }
     const nextHandoffExpr = patchKeys.length > 0 ? `${handoffBaseSql} || $4::jsonb` : handoffBaseSql
     const refundInfraAttempt = !pause && infraBackoff !== undefined && infraBackoff.consecutive <= 6
-    const maxAttemptsSql = refundInfraAttempt ? ', max_attempts=LEAST(100, max_attempts + 1)' : ''
+    const maxAttemptsSql = refundInfraAttempt ? ', max_attempts=max_attempts + 1' : ''
     await c.query(
       `UPDATE managed_ticket_task SET status=$3,last_error=$2${maxAttemptsSql},
          handoff=${nextHandoffExpr},

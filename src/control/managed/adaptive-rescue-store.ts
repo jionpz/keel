@@ -1048,11 +1048,12 @@ export async function reconcileReplanAndAdaptiveWaits(
     if (errText.startsWith(OWNER_BUDGET_EXHAUSTED_PREFIX)) {
       const wokeBudget = await asRole('keel_control', async (c) => {
         const policies = await readRepoDelegationPoliciesInTx(c, cand.repo_id)
-        const caps = deriveRepoOwnerBudgetCaps(policies, now)
-        if (caps.maxCostUsd !== null || caps.maxTokens !== null) {
-          const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: cand.id })
-          if (evaluateOwnerBudgetGate(caps, usage).exhausted) return false
-        }
+        const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: cand.id, now })
+        const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+          hardDeadlineAt: usage.ownerHardDeadlineAt,
+        })
+        if (caps.policyRevokedWithoutActive === true) return false
+        if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) return false
         const wfLock = await lockWorkflowForTaskResumeInTx(c, cand.id)
         if (!wfLock.ok) return false
         const locked = (
@@ -1482,11 +1483,12 @@ export async function reconcileReplanAndAdaptiveWaits(
   for (const wf of pausedWfs.rows) {
     const wokeWf = await asRole('keel_control', async (c) => {
       const policies = await readRepoDelegationPoliciesInTx(c, wf.repo_id)
-      const caps = deriveRepoOwnerBudgetCaps(policies, now)
-      if (caps.maxCostUsd !== null || caps.maxTokens !== null) {
-        const usage = await readRootWorkflowBudgetUsageInTx(c, { workflowId: wf.id })
-        if (evaluateOwnerBudgetGate(caps, usage).exhausted) return null
-      }
+      const usage = await readRootWorkflowBudgetUsageInTx(c, { workflowId: wf.id, now })
+      const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+        hardDeadlineAt: usage.ownerHardDeadlineAt,
+      })
+      if (caps.policyRevokedWithoutActive === true) return null
+      if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) return null
       const lockedWf = (
         await c.query<{
           id: string

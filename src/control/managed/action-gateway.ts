@@ -51,7 +51,7 @@ import {
   settleActionFailure,
   settleActionSuccess,
 } from './action-store.js'
-import { readTaskAvailableEvidence, readTaskBudgetUsage } from './budget-evidence.js'
+import { readRootWorkflowBudgetUsageInTx, readTaskAvailableEvidence } from './budget-evidence.js'
 import { listDelegationPoliciesInTx } from './decision-store.js'
 import { verifyStageEvidenceRecord } from './execution-identity.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
@@ -538,7 +538,10 @@ async function authorize(
 ): Promise<Result<Extract<ActionAuthorization, { ok: true }>>> {
   return asRole('keel_control', async (c) => {
     const policies = await listDelegationPoliciesInTx(c, claim.intent.project_id)
-    const usage = await readTaskBudgetUsage(c, claim.intent.task_id)
+    const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+      taskId: claim.intent.task_id,
+      now,
+    })
     const availableEvidence = await readTaskAvailableEvidence(c, {
       taskId: claim.intent.task_id,
       headSha: claim.intent.head_sha,
@@ -555,7 +558,7 @@ async function authorize(
           ? {}
           : { project_required_checks: claim.intent.project_required_checks }),
         attempts: claim.outbox.attempts,
-        usage: { tokens: usage.tokens, cost_usd: usage.cost_usd },
+        usage: { tokens: rootUsage.tokens, cost_usd: rootUsage.costUsd },
         available_evidence: availableEvidence,
         now,
       },

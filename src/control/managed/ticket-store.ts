@@ -18,7 +18,9 @@ import {
 import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
+  reserveRootDispatchBudgetInTx,
   resolveRootWorkflowIdInTx,
+  settleRootDispatchBudgetInTx,
 } from './budget-evidence.js'
 import {
   isManagedTicketTerminal,
@@ -58,6 +60,7 @@ export interface ManagedTicketClaim {
   readonly task: ManagedTicketTask
   readonly token: string
   readonly attempt: number
+  readonly budgetReservationId?: string | null
 }
 
 export async function ticketEvent(
@@ -184,11 +187,12 @@ async function wakeOwnerBudgetExhaustedTasksInTx(
       policies = await readRepoDelegationPoliciesInTx(c, row.repo_id)
       policiesByRepo.set(row.repo_id, policies)
     }
-    const caps = deriveRepoOwnerBudgetCaps(policies, now)
-    if (caps.maxCostUsd !== null || caps.maxTokens !== null) {
-      const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: row.id })
-      if (evaluateOwnerBudgetGate(caps, usage).exhausted) continue
-    }
+    const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: row.id, now })
+    const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+      hardDeadlineAt: usage.ownerHardDeadlineAt,
+    })
+    if (caps.policyRevokedWithoutActive === true) continue
+    if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) continue
     const wfLock = await lockWorkflowForTaskResumeInTx(c, row.id)
     if (!wfLock.ok) continue
     const locked = (
@@ -231,7 +235,8 @@ export async function claimManagedTicketTask(
   return asRole('keel_control', async (c) => {
     await wakeOwnerBudgetExhaustedTasksInTx(c, now, ...(taskId === undefined ? [] : [{ taskId }]))
 
-    for (let skipped = 0; skipped < 16; skipped++) {
+    const deferredIds: string[] = []
+    for (let skipped = 0; skipped < 64; skipped++) {
       const candidates = await c.query<ManagedTicketTask>(
         `SELECT t.* FROM managed_ticket_task t
          JOIN (
@@ -272,6 +277,7 @@ export async function claimManagedTicketTask(
              ) AS repo_rank
            FROM managed_ticket_task cand
            WHERE ($1::uuid IS NULL OR cand.id=$1)
+             AND NOT (cand.id = ANY($2::uuid[]))
              AND NOT EXISTS (
                SELECT 1 FROM managed_runtime_upgrade u
                WHERE u.component='keel'
@@ -295,7 +301,8 @@ export async function claimManagedTicketTask(
                OR (cand.status='RUNNING' AND cand.lease_until <= clock_timestamp())
              )
          ) fair ON fair.id=t.id
-         WHERE NOT EXISTS (
+         WHERE NOT (t.id = ANY($2::uuid[]))
+           AND NOT EXISTS (
            SELECT 1 FROM managed_runtime_upgrade u
            WHERE u.component='keel'
              AND u.status IN ('DRAINING','APPLYING','MIGRATING','VERIFYING','ROLLING_BACK')
@@ -342,7 +349,7 @@ export async function claimManagedTicketTask(
            ) DESC,
            t.updated_at,t.id
          FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
-        [taskId ?? null],
+        [taskId ?? null, deferredIds],
       )
       const task = candidates.rows[0]
       if (task === undefined) return null
@@ -357,54 +364,91 @@ export async function claimManagedTicketTask(
           token: task.lease_token,
           ...(activeWriter === null ? {} : { activeWriter }),
         })
+        if (task.lease_token !== null) {
+          await settleRootDispatchBudgetInTx(c, {
+            taskId: task.id,
+            leaseToken: task.lease_token,
+            outcome: 'lease_expired',
+            settledAt: now,
+          })
+        }
       }
 
-      // 派发新阶段尝试前先串行校验原始根工作流累计用量与所有者总预算（未配置则不封顶）
+      const repoRow = (
+        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+          task.repo_id,
+        ])
+      ).rows[0]
+      const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+
+      // 派发新阶段尝试前先串行校验原始根工作流累计用量、撤销/截止期与所有者总预算（未配置则不封顶）
       const rootWfId = await resolveRootWorkflowIdInTx(c, { taskId: task.id })
       await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
         `owner_budget:${rootWfId ?? task.id}`,
       ])
       const policies = await readRepoDelegationPoliciesInTx(c, task.repo_id)
-      const budgetCaps = deriveRepoOwnerBudgetCaps(policies, now)
-      if (budgetCaps.maxCostUsd !== null || budgetCaps.maxTokens !== null) {
-        const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: task.id })
-        const gate = evaluateOwnerBudgetGate(budgetCaps, rootUsage)
-        if (gate.exhausted) {
-          assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
-          const pauseError = `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${gate.detail}`
-          const nextGen = Number(task.control_generation) + 1
-          await c.query(
-            `UPDATE managed_ticket_task
-             SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
-                 last_error=$3, updated_at=$4
-             WHERE id=$1`,
-            [task.id, nextGen, pauseError, now],
-          )
-          await ticketEvent(c, task.id, 'ManagedTicketPaused', {
-            reason: pauseError,
-            code: 'OWNER_BUDGET_EXHAUSTED',
-            dimension: gate.dimension,
-            rootWorkflowId: rootUsage.rootWorkflowId,
-            knownCostUsd: rootUsage.knownCostUsd,
-            knownTokens: rootUsage.knownTokens,
-            maxCostUsd: budgetCaps.maxCostUsd,
-            maxTokens: budgetCaps.maxTokens,
-            controlGeneration: nextGen,
-          })
-          if (taskId !== undefined) return null
-          continue
-        }
+      const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: task.id, now })
+      const budgetCaps = deriveRepoOwnerBudgetCaps(policies, now, {
+        hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
+      })
+
+      if (highAutonomy && budgetCaps.budgetedPolicyRevokedWithoutActive === true) {
+        assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
+        const pauseError = `${OWNER_BUDGET_EXHAUSTED_PREFIX} 委托策略已被所有者撤销且无有效替代版本，停止自动派发`
+        const nextGen = Number(task.control_generation) + 1
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3, updated_at=$4
+           WHERE id=$1`,
+          [task.id, nextGen, pauseError, now],
+        )
+        await ticketEvent(c, task.id, 'ManagedTicketPaused', {
+          reason: pauseError,
+          code: 'OWNER_BUDGET_EXHAUSTED',
+          dimension: 'policy_revoked',
+          rootWorkflowId: rootUsage.rootWorkflowId,
+          controlGeneration: nextGen,
+        })
+        if (taskId !== undefined) return null
+        continue
+      }
+
+      const gate = evaluateOwnerBudgetGate(budgetCaps, rootUsage, now)
+      if (gate.exhausted) {
+        assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
+        const pauseError = `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${gate.detail}`
+        const nextGen = Number(task.control_generation) + 1
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3, updated_at=$4
+           WHERE id=$1`,
+          [task.id, nextGen, pauseError, now],
+        )
+        await ticketEvent(c, task.id, 'ManagedTicketPaused', {
+          reason: pauseError,
+          code: 'OWNER_BUDGET_EXHAUSTED',
+          dimension: gate.dimension,
+          rootWorkflowId: rootUsage.rootWorkflowId,
+          knownCostUsd: rootUsage.knownCostUsd,
+          knownTokens: rootUsage.knownTokens,
+          knownAttempts: rootUsage.knownAttempts,
+          maxCostUsd: budgetCaps.maxCostUsd,
+          maxTokens: budgetCaps.maxTokens,
+          explicitMaxAttempts: budgetCaps.explicitMaxAttempts ?? null,
+          hardDeadlineAt: budgetCaps.hardDeadlineAt ?? null,
+          controlGeneration: nextGen,
+        })
+        if (taskId !== undefined) return null
+        continue
       }
 
       if (task.attempts >= task.max_attempts) {
-        const repoRow = (
-          await c.query<{ autonomy_preset: string }>(
-            'SELECT autonomy_preset FROM repo WHERE id=$1',
-            [task.repo_id],
-          )
-        ).rows[0]
         const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, now)
-        if (repoRow?.autonomy_preset === 'high_autonomy' && explicitMaxAttempts === null) {
+        const remainingExplicitAttempts =
+          explicitMaxAttempts === null ? null : explicitMaxAttempts - rootUsage.knownAttempts
+        if (highAutonomy && (remainingExplicitAttempts === null || remainingExplicitAttempts > 0)) {
           assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
           const pauseError = `ATTEMPT_LIMIT_REACHED: 阶段尝试次数已达当前切片上限（${task.attempts}/${task.max_attempts}），转交天问切换策略`
           const nextGen = Number(task.control_generation) + 1
@@ -420,6 +464,8 @@ export async function claimManagedTicketTask(
             reason: pauseError,
             attempts: task.attempts,
             maxAttempts: task.max_attempts,
+            knownRootAttempts: rootUsage.knownAttempts,
+            explicitMaxAttempts,
             controlGeneration: nextGen,
           })
           if (taskId !== undefined) return null
@@ -434,7 +480,47 @@ export async function claimManagedTicketTask(
         await ticketEvent(c, task.id, 'ManagedTicketBudgetExhausted', {})
         return null
       }
+
       const token = randomUUID()
+      const reservation = await reserveRootDispatchBudgetInTx(c, {
+        taskId: task.id,
+        repoId: task.repo_id,
+        consumer: 'ticket_stage',
+        leaseToken: token,
+        leaseSeconds,
+        now,
+      })
+      if (reservation.kind === 'deferred_in_flight') {
+        if (taskId !== undefined) return null
+        deferredIds.push(task.id)
+        continue
+      }
+      if (reservation.kind === 'exhausted' || reservation.kind === 'policy_revoked') {
+        assertManagedTicketStatusTransition(task.status, 'PAUSED', 'PauseTicket')
+        const pauseError =
+          reservation.kind === 'policy_revoked'
+            ? `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${reservation.reason}`
+            : `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${reservation.gate.detail}`
+        const nextGen = Number(task.control_generation) + 1
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3, updated_at=$4
+           WHERE id=$1`,
+          [task.id, nextGen, pauseError, now],
+        )
+        await ticketEvent(c, task.id, 'ManagedTicketPaused', {
+          reason: pauseError,
+          code: 'OWNER_BUDGET_EXHAUSTED',
+          dimension:
+            reservation.kind === 'policy_revoked' ? 'policy_revoked' : reservation.gate.dimension,
+          rootWorkflowId: reservation.usage.rootWorkflowId,
+          controlGeneration: nextGen,
+        })
+        if (taskId !== undefined) return null
+        continue
+      }
+
       const attempt = task.attempts + 1
       assertManagedTicketStatusTransition(task.status, 'RUNNING', 'ClaimStage', {
         allowSameNonTerminal: task.status === 'RUNNING',
@@ -449,11 +535,15 @@ export async function claimManagedTicketTask(
         attempt,
         token,
         stage: task.current_stage,
+        ...(reservation.reservationId === null
+          ? {}
+          : { budgetReservationId: reservation.reservationId }),
       })
       return {
         task: { ...task, status: 'RUNNING', lease_token: token, attempts: attempt },
         token,
         attempt,
+        budgetReservationId: reservation.reservationId,
       }
     }
     return null
@@ -479,7 +569,27 @@ export async function withManagedTicketClaim<T>(
           'managed ticket lease 或 control_generation 已过期或被其他 worker 替代',
         ),
       )
-    return ok(await fn(c))
+    const value = await fn(c)
+    if (claim.budgetReservationId !== undefined && claim.budgetReservationId !== null) {
+      const current = (
+        await c.query<{ status: string; lease_token: string | null }>(
+          'SELECT status, lease_token FROM managed_ticket_task WHERE id=$1',
+          [claim.task.id],
+        )
+      ).rows[0]
+      if (
+        current === undefined ||
+        current.status !== 'RUNNING' ||
+        current.lease_token !== claim.token
+      ) {
+        await settleRootDispatchBudgetInTx(c, {
+          reservationId: claim.budgetReservationId,
+          taskId: claim.task.id,
+          outcome: current?.status ?? 'settled',
+        })
+      }
+    }
+    return ok(value)
   })
 }
 
