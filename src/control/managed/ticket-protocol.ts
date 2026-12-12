@@ -191,6 +191,14 @@ export function isAutonomousCyclePackage(pkg: {
   return pkg.protocol_version === '2.0' && pkg.execution_model === 'autonomous_cycle'
 }
 
+export function isAdvisoryPlanningPackage(pkg: {
+  readonly protocol_version: string
+  readonly execution_model?: string
+  readonly planning_contract?: string
+}): boolean {
+  return isAutonomousCyclePackage(pkg) && pkg.planning_contract === 'advisory'
+}
+
 export function checkProtocolVersionEnvelope(value: unknown, scopePrefix = ''): Result<true> {
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
     const rawVersion = (value as Record<string, unknown>).protocol_version
@@ -215,9 +223,10 @@ export function validateProtocolVersionSemantics(
   pkg: {
     readonly protocol_version: '1.0' | '2.0'
     readonly execution_model?: 'autonomous_cycle'
+    readonly planning_contract?: 'strict' | 'advisory'
     readonly completion_target: 'branch_ready' | 'pr_ready' | 'merged'
     readonly obligations?: JstackTicketPackage['obligations']
-    readonly direct_single_ticket_sizes?: readonly ('XS' | 'S' | 'M')[]
+    readonly direct_single_ticket_sizes?: readonly ('XS' | 'S' | 'M' | 'L' | 'XL')[]
   },
   stages: readonly PackageStageLike[],
   policy: ToolPolicyDocument | null,
@@ -227,13 +236,14 @@ export function validateProtocolVersionSemantics(
   if (pkg.protocol_version === '1.0') {
     if (
       pkg.execution_model !== undefined ||
+      pkg.planning_contract !== undefined ||
       pkg.obligations !== undefined ||
       pkg.direct_single_ticket_sizes !== undefined
     ) {
       return err(
         makeError(
           'SCHEMA_VIOLATION',
-          `${scopePrefix}protocol_version=1.0 不允许携带 2.0 自治契约字段（execution_model / obligations / direct_single_ticket_sizes）`,
+          `${scopePrefix}protocol_version=1.0 不允许携带 2.0 自治契约字段（execution_model / planning_contract / obligations / direct_single_ticket_sizes）`,
         ),
       )
     }
@@ -256,6 +266,18 @@ export function validateProtocolVersionSemantics(
       makeError(
         'SCHEMA_VIOLATION',
         `${scopePrefix}protocol_version=2.0 的 route 包必须声明 direct_single_ticket_sizes`,
+      ),
+    )
+  }
+  if (
+    options.isRoute === true &&
+    pkg.planning_contract !== 'advisory' &&
+    pkg.direct_single_ticket_sizes?.some((size) => size === 'L' || size === 'XL') === true
+  ) {
+    return err(
+      makeError(
+        'SCHEMA_VIOLATION',
+        `${scopePrefix}未声明 planning_contract="advisory" 时 direct_single_ticket_sizes 只接受 XS/S/M`,
       ),
     )
   }

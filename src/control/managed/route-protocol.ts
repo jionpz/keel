@@ -11,6 +11,7 @@ import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { isRelativeScopePath, stripScopePathTrailingSlashes } from '../../shared/scope-paths.js'
 import {
   checkProtocolVersionEnvelope,
+  isAdvisoryPlanningPackage,
   TICKET_STAGE_ORDER,
   ticketPackageDigest,
   validateManagedPackageCore,
@@ -54,7 +55,10 @@ function sourceFor(
   return sources.find((source) => source.path === path)
 }
 
-function validateRouteRules(rules: JstackRoutePackage['route_rules']): Result<true> {
+function validateRouteRules(
+  rules: JstackRoutePackage['route_rules'],
+  advisory: boolean,
+): Result<true> {
   const seen = new Set<string>()
   for (const rule of rules) {
     if (seen.has(rule.size))
@@ -63,6 +67,11 @@ function validateRouteRules(rules: JstackRoutePackage['route_rules']): Result<tr
     if (rule.min_tickets > rule.max_tickets) {
       return err(
         makeError('SCHEMA_VIOLATION', `route ${rule.size} 的 min_tickets 大于 max_tickets`),
+      )
+    }
+    if (advisory && (rule.min_tickets < 1 || rule.max_tickets > 20)) {
+      return err(
+        makeError('SCHEMA_VIOLATION', `advisory route ${rule.size} 的票数建议范围必须落入 1..20`),
       )
     }
     if (rule.stage_path.join(',') !== TICKET_STAGE_ORDER.join(',')) {
@@ -90,7 +99,8 @@ export function validateRoutePackage(value: unknown): Result<ValidatedRoutePacka
   if (routePackageDigest(routePackage) !== routePackage.content_digest) {
     return err(makeError('SCHEMA_VIOLATION', 'route package content_digest 不一致'))
   }
-  const rules = validateRouteRules(routePackage.route_rules)
+  const advisory = isAdvisoryPlanningPackage(routePackage)
+  const rules = validateRouteRules(routePackage.route_rules, advisory)
   if (!rules.ok) return rules
   if (
     routePackage.stage_templates.map((stage) => stage.stage).join(',') !==
@@ -107,7 +117,8 @@ export function validateRoutePackage(value: unknown): Result<ValidatedRoutePacka
     { isRoute: true, scopePrefix: 'route ' },
   )
   if (!sem.ok) return sem
-  const planSource = sourceFor(routePackage.sources, 'src/managed/plan.md')
+  const expectedPlanPath = advisory ? 'src/managed/plan-advisory.md' : 'src/managed/plan.md'
+  const planSource = sourceFor(routePackage.sources, expectedPlanPath)
   if (
     planSource === undefined ||
     planSource.sha256 !== sha256Text(routePackage.instructions.plan)
@@ -149,11 +160,15 @@ export function validateRoutePlan(
   if (!routePlanValidator(value)) {
     return err(makeError('SCHEMA_VIOLATION', ajv.errorsText(routePlanValidator.errors)))
   }
+  const advisory = isAdvisoryPlanningPackage(routePackage)
   const plan = structuredClone(value)
   const rule = routePackage.route_rules.find((entry) => entry.size === plan.route_size)
   if (rule === undefined)
     return err(makeError('SCHEMA_VIOLATION', `route 包没有规模 ${plan.route_size}`))
-  if (plan.tickets.length < rule.min_tickets || plan.tickets.length > rule.max_tickets) {
+  if (
+    !advisory &&
+    (plan.tickets.length < rule.min_tickets || plan.tickets.length > rule.max_tickets)
+  ) {
     return err(
       makeError(
         'SCHEMA_VIOLATION',
@@ -178,17 +193,19 @@ export function validateRoutePlan(
         return err(makeError('SCHEMA_VIOLATION', `external_issue 重复：${ticket.external_issue}`))
       issues.add(ticket.external_issue)
     }
-    if (!PER_TICKET_SIZES.has(ticket.size)) {
-      return err(makeError('SCHEMA_VIOLATION', `ticket ${ticket.key} 必须拆到 XS/S/M`))
-    }
-    if (plan.route_size === 'XS' || plan.route_size === 'S') {
-      if (ticket.size !== plan.route_size)
-        return err(
-          makeError(
-            'SCHEMA_VIOLATION',
-            `route ${plan.route_size} 的 ticket 必须同为 ${plan.route_size}`,
-          ),
-        )
+    if (!advisory) {
+      if (!PER_TICKET_SIZES.has(ticket.size)) {
+        return err(makeError('SCHEMA_VIOLATION', `ticket ${ticket.key} 必须拆到 XS/S/M`))
+      }
+      if (plan.route_size === 'XS' || plan.route_size === 'S') {
+        if (ticket.size !== plan.route_size)
+          return err(
+            makeError(
+              'SCHEMA_VIOLATION',
+              `route ${plan.route_size} 的 ticket 必须同为 ${plan.route_size}`,
+            ),
+          )
+      }
     }
     const scopePaths = new Set<string>()
     for (const rawPath of ticket.scope_paths) {
@@ -234,6 +251,9 @@ export function buildTicketPackageForNode(
     ...(routePackage.execution_model === undefined
       ? {}
       : { execution_model: routePackage.execution_model }),
+    ...(routePackage.planning_contract === undefined
+      ? {}
+      : { planning_contract: routePackage.planning_contract }),
     ...(routePackage.obligations === undefined
       ? {}
       : {

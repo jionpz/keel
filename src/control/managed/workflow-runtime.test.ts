@@ -3512,4 +3512,155 @@ describe('managed ingress remote mirror baseline', () => {
       value: { workflowId: wfId, status: 'READY', action: 'planned' },
     })
   })
+
+  it('#508 协商 planning_contract=advisory 时支持超长单交付直通、单节点 L/XL、动态重排并保留旧包严格边界与越权拒绝', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5079',
+    })
+    const strictV2 = fixtureRoutePackage({
+      protocolVersion: '2.0',
+      completionTarget: 'branch_ready',
+    })
+    const advisoryV2 = fixtureRoutePackage({
+      protocolVersion: '2.0',
+      planningContract: 'advisory',
+      completionTarget: 'branch_ready',
+    })
+    const strictPath = join(dirname(seeded.repo), 'route-strict-508.json')
+    const advisoryPath = join(dirname(seeded.repo), 'route-advisory-508.json')
+    await writeFile(strictPath, JSON.stringify(strictV2), 'utf8')
+    await writeFile(advisoryPath, JSON.stringify(advisoryV2), 'utf8')
+    const longSingleRequest = `实现跨模块导出规范 ${' detail'.repeat(1300)}` // > 8000 chars
+
+    // 1. new × old: strict 2.0 (>6000 字符) 不会直通，仍等待 planner；advisory 则可直接单节点 L 直达 READY 且落库 ticket_size='L'
+    const strictCreated = await createManagedWorkflow(
+      seeded.repoId,
+      strictPath,
+      longSingleRequest,
+      {
+        scopePaths: ['src', 'docs'],
+        worktreeRoot: join(seeded.worktreeRoot, 'strict-508'),
+        externalIssue: 'acme/widget#5080',
+      },
+    )
+    expect(strictCreated.ok).toBe(true)
+    if (!strictCreated.ok) throw new Error(strictCreated.error.detail)
+    const strictWfId = strictCreated.value
+    const { plan: _omittedPlan, ...noPlanWorker } = happyWorker()
+    void _omittedPlan
+    const strictTick = await tickManagedWorkflow(noPlanWorker, strictWfId)
+    expect(strictTick).toMatchObject({
+      ok: true,
+      value: { status: 'PAUSED', action: 'plan_required' },
+    })
+
+    const advisoryCreated = await createManagedWorkflow(
+      seeded.repoId,
+      advisoryPath,
+      longSingleRequest,
+      {
+        scopePaths: ['src', 'docs'],
+        worktreeRoot: join(seeded.worktreeRoot, 'advisory-508'),
+        externalIssue: 'acme/widget#5081',
+      },
+    )
+    expect(advisoryCreated.ok).toBe(true)
+    if (!advisoryCreated.ok) throw new Error(advisoryCreated.error.detail)
+    const advisoryWfId = advisoryCreated.value
+    const directTick = await tickManagedWorkflow(happyWorker(), advisoryWfId, {
+      inlineTicket: false,
+    })
+    expect(directTick).toMatchObject({ ok: true, value: { status: 'READY' } })
+    const directProj = await getManagedWorkflowProjection(advisoryWfId)
+    expect(directProj.ok).toBe(true)
+    if (directProj.ok) {
+      expect(directProj.value.nodes).toHaveLength(1)
+      expect(directProj.value.nodes[0]?.ticket_size).toBe('L')
+    }
+
+    // 2. 动态重排（未物化工作流允许 replan 为 L->多节点并行图；narrow scope 越权仍拒绝）
+    const manualCreated = await createManagedWorkflow(
+      seeded.repoId,
+      advisoryPath,
+      '[Epic] 自主动态重排验证',
+      {
+        scopePaths: ['src/app'],
+        worktreeRoot: join(seeded.worktreeRoot, 'replan-508'),
+        externalIssue: 'acme/widget#5082',
+      },
+    )
+    if (!manualCreated.ok) throw new Error(manualCreated.error.detail)
+    const manualWfId = manualCreated.value
+    const initialPlan: JstackRoutePlan = {
+      schema_version: '1.0',
+      route_size: 'XL',
+      summary: 'initial single XL node',
+      tickets: [
+        {
+          key: 'n1',
+          ticket_id: 'JT-5082-1',
+          title: 'single XL node',
+          size: 'XL',
+          depends_on: [],
+          scope_paths: ['src/app'],
+          acceptance: ['done'],
+        },
+      ],
+    }
+    expect((await commitManagedWorkflowPlan(manualWfId, initialPlan)).ok).toBe(true)
+
+    const unauthorizedReplan: JstackRoutePlan = {
+      schema_version: '1.0',
+      route_size: 'M',
+      summary: 'outside scope',
+      tickets: [
+        {
+          key: 'n1',
+          ticket_id: 'JT-5082-1',
+          title: 'outside',
+          size: 'L',
+          depends_on: [],
+          scope_paths: ['docs/other'],
+          acceptance: ['no'],
+        },
+      ],
+    }
+    expect((await commitManagedWorkflowPlan(manualWfId, unauthorizedReplan, true)).ok).toBe(false)
+
+    const validReplan: JstackRoutePlan = {
+      schema_version: '1.0',
+      route_size: 'XS',
+      summary: 'replanned parallel two nodes',
+      tickets: [
+        {
+          key: 'p1',
+          ticket_id: 'JT-5082-A',
+          title: 'parallel A',
+          size: 'L',
+          depends_on: [],
+          scope_paths: ['src/app'],
+          acceptance: ['A done'],
+        },
+        {
+          key: 'p2',
+          ticket_id: 'JT-5082-B',
+          title: 'parallel B',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src/app'],
+          acceptance: ['B done'],
+        },
+      ],
+    }
+    expect(await commitManagedWorkflowPlan(manualWfId, validReplan, true)).toMatchObject({
+      ok: true,
+      value: { version: 2, nodeKeys: ['p1', 'p2'] },
+    })
+    const replannedProj = await getManagedWorkflowProjection(manualWfId)
+    expect(replannedProj.ok && replannedProj.value.nodes.map((n) => n.ticket_size)).toEqual([
+      'L',
+      'S',
+    ])
+  })
 })

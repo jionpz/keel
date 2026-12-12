@@ -51,7 +51,7 @@ import {
   listWorkflowSpecSupplementsInTx,
   selectActiveSpecSupplementsForContext,
 } from './spec-supplement-sync.js'
-import { isAutonomousCyclePackage } from './ticket-protocol.js'
+import { isAdvisoryPlanningPackage, isAutonomousCyclePackage } from './ticket-protocol.js'
 import {
   assessTicketResumeWorktree,
   type ManagedTicketWorker,
@@ -473,28 +473,42 @@ export function tryBuildDirectAutonomousPlan(
   routePackage: JstackRoutePackage,
 ): Result<{ readonly plan: JstackRoutePlan; readonly digest: string }> | null {
   if (!isAutonomousCyclePackage(routePackage)) return null
+  const advisory = isAdvisoryPlanningPackage(routePackage)
   const allowedSizes = routePackage.direct_single_ticket_sizes ?? []
   if (allowedSizes.length === 0) return null
   const request = workflow.request.trim()
-  if (request.length > 6000) return null
+  if (!advisory && request.length > 6000) return null
   if (MULTI_TICKET_SIGNAL_RE.test(request)) return null
   const subTicketMatches = request.match(SUB_TICKET_HEADING_RE)
   if (subTicketMatches !== null && subTicketMatches.length >= 2) return null
 
-  const preferredSize: 'XS' | 'S' =
-    request.length <= 400 &&
-    workflow.scope_paths.length === 1 &&
-    workflow.scope_paths[0] !== '*' &&
-    allowedSizes.includes('XS')
+  const fallbackSize = allowedSizes[0] ?? 'S'
+  const pickSize = (...candidates: readonly JstackRoutePlan['route_size'][]) =>
+    candidates.find((candidate) => (allowedSizes as readonly string[]).includes(candidate)) ??
+    fallbackSize
+  const preferredSize: JstackRoutePlan['route_size'] = !advisory
+    ? request.length <= 400 &&
+      workflow.scope_paths.length === 1 &&
+      workflow.scope_paths[0] !== '*' &&
+      allowedSizes.includes('XS')
       ? 'XS'
       : allowedSizes.includes('S')
         ? 'S'
         : 'XS'
+    : request.length <= 400 && workflow.scope_paths.length === 1 && workflow.scope_paths[0] !== '*'
+      ? pickSize('XS', 'S', 'M', 'L', 'XL')
+      : request.length <= 3000
+        ? pickSize('S', 'M', 'L', 'XL', 'XS')
+        : request.length <= 8000
+          ? pickSize('M', 'L', 'XL', 'S', 'XS')
+          : pickSize('L', 'XL', 'M', 'S', 'XS')
   const title = extractDirectAutonomousTitle(request)
   const rawPlan: JstackRoutePlan = {
     schema_version: '1.0',
     route_size: preferredSize,
-    summary: `协议 2.0 单任务直达自主轮次（跳过独立 planner 会话）：${title}`,
+    summary: advisory
+      ? `协议 2.0 advisory 单交付直达自主轮次（跳过独立 planner 会话）：${title}`
+      : `协议 2.0 单任务直达自主轮次（跳过独立 planner 会话）：${title}`,
     tickets: [
       {
         key: 'main',
@@ -548,6 +562,19 @@ async function buildPlanContext(
     section('workflow', routePackage.instructions.route, 'managed-route:route'),
     section('stages', routePackage.instructions.stages, 'managed-route:stages'),
     section('plan', routePackage.instructions.plan, 'managed-route:plan'),
+    ...(isAdvisoryPlanningPackage(routePackage)
+      ? [
+          section(
+            'plan_advisory_contract',
+            [
+              '当前工作流已协商 `planning_contract="advisory"`：`route_size` 与 ticket `size`（XS/S/M/L/XL）仅是估计标签，不再绑定固定票数或禁止单个 L/XL 节点。',
+              '若请求对应单一内聚交付（即使正文很长或需要在已授权范围内跨目录改动），保持 1 个节点即可；仅在存在真实独立交付切缝、并行模块或明确前后阻塞依赖时拆分为 2..20 个节点。',
+              '所有节点的 `scope_paths` 必须落入 `facts.scope_paths` 已授权边界内；不得借扩大规划提示要求人工扩权。',
+            ].join('\n'),
+            'fixed:managed/route-plan-advisory-v1',
+          ),
+        ]
+      : []),
     section(
       'plan_ticket_identity',
       [

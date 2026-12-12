@@ -19,6 +19,7 @@
   "properties": {
     "protocol_version": {"enum": ["1.0", "2.0"]},
     "execution_model": {"const": "autonomous_cycle"},
+    "planning_contract": {"enum": ["strict", "advisory"]},
     "obligations": {
       "type": "object",
       "additionalProperties": false,

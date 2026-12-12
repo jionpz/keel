@@ -58,6 +58,7 @@ import {
 import { filterActiveDelegationPolicies, scopePathsOverlap } from './escalation-policy.js'
 import { normalizedErrorCode } from './liveness-policy.js'
 import { buildTicketPackageForNode, routePlanDigest, validateRoutePlan } from './route-protocol.js'
+import { isAdvisoryPlanningPackage } from './ticket-protocol.js'
 import { findParallelActiveScopeConflictsInTx, workflowNodeForTicketInTx } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
@@ -477,6 +478,9 @@ function chooseRouteSizeForCount(
   routePackage: JstackRoutePackage,
   count: number,
 ): JstackRoutePlan['route_size'] | null {
+  if (isAdvisoryPlanningPackage(routePackage) && count >= 1 && count <= 20) {
+    return count === 1 ? 'S' : count <= 3 ? 'M' : count <= 12 ? 'L' : 'XL'
+  }
   const orderedSizes: readonly JstackRoutePlan['route_size'][] = ['XS', 'S', 'M', 'L', 'XL']
   for (const size of orderedSizes) {
     const rule = routePackage.route_rules.find((r) => r.size === size)
