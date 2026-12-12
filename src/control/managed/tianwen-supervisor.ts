@@ -17,7 +17,9 @@ import { randomUUID } from 'node:crypto'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
 import type { ManagedTicketTask } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
+import { probeGitMergeProofCapability } from '../../fact/git-merge-proof.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { readRuntimeVersion } from '../../shared/runtime-version.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import { getRepoBinding } from './action-store.js'
 import {
@@ -71,6 +73,7 @@ import {
   tryReevaluateWaitingHuman,
 } from './supervisor-human-reeval.js'
 import {
+  computeSqlEpochTagInTx,
   DEFAULT_SUPERVISOR_PAGE_SIZE,
   MAX_SUPERVISOR_PAGE_SIZE,
   MAX_SUPERVISOR_RESCUES_PER_FINGERPRINT,
@@ -200,6 +203,8 @@ export async function tickTianwenSupervisor(
   }
 
   // Step B: 扫描非正常推进/非人工暂停/无活跃 DecisionRequest 的异常任务（SQL 下推 + 公平有界可续扫）
+  const gitCap = await probeGitMergeProofCapability()
+  const runtimeCapabilityTag = `${deps.runtimeVersion ?? readRuntimeVersion()}:${gitCap.fingerprint}`
   const { candidates, scanStats } = await asRole('keel_control', (c) =>
     selectAnomalyCandidates(c, deps, options),
   )
@@ -279,13 +284,23 @@ export async function tickTianwenSupervisor(
         return { kind: 'skip' as const }
       }
       const supervision0 = readSupervisionState(task.handoff)
-      const prevFailover =
+      const prevFailoverRaw =
         supervision0.failover?.idempotency_key === failoverIdempotencyKey
           ? supervision0.failover
           : null
+      let isolatedEpochChanged = false
       if (supervision0.failover?.isolated_at) {
-        return { kind: 'skip' as const }
+        const savedIsoEpoch = supervision0.failover.isolated_sql_epoch_tag ?? null
+        if (savedIsoEpoch === null) {
+          return { kind: 'skip' as const }
+        }
+        const currentIsoEpoch = await computeSqlEpochTagInTx(c, task.id, runtimeCapabilityTag)
+        if (currentIsoEpoch === null || currentIsoEpoch === savedIsoEpoch) {
+          return { kind: 'skip' as const }
+        }
+        isolatedEpochChanged = true
       }
+      const prevFailover = isolatedEpochChanged ? null : prevFailoverRaw
       if (
         prevFailover !== null &&
         prevFailover.next_retry_at !== null &&
@@ -712,7 +727,8 @@ export async function tickTianwenSupervisor(
         currentStatus = 'PAUSED'
       }
 
-      const originalError = prevFailover?.original_error ?? task.last_error
+      const originalError =
+        prevFailoverRaw?.original_error ?? supervision0.failover?.original_error ?? task.last_error
       const leaseUntil = new Date(
         (Date.parse(prepTime) || Date.now()) + failoverPolicy.leaseSeconds * 1000,
       ).toISOString()
@@ -1090,8 +1106,19 @@ export async function tickTianwenSupervisor(
         )
         assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
         const nextGen = Number(locked.control_generation) + 1
+        const isolatedSqlEpochTag =
+          failoverDecision.decision === 'retry_after_cooldown'
+            ? null
+            : await computeSqlEpochTagInTx(c, locked.id, runtimeCapabilityTag)
+        const settledFailoverState =
+          failoverDecision.decision === 'retry_after_cooldown'
+            ? failoverDecision.nextState
+            : {
+                ...failoverDecision.nextState,
+                isolated_sql_epoch_tag: isolatedSqlEpochTag,
+              }
         const nextHandoff = mergeSupervisionHandoffJson(locked.handoff, {
-          failover: failoverDecision.nextState,
+          failover: settledFailoverState,
         })
 
         if (failoverDecision.decision === 'retry_after_cooldown') {

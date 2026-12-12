@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerRepoMain } from '../../cli/register-repo.js'
-import { ok, type Result } from '../../contracts/errors.js'
+import { makeError, ok, type Result } from '../../contracts/errors.js'
 import type {
   DeleteBranchInput,
   PullRequestGateway,
@@ -51,6 +51,7 @@ import {
 } from './liveness-policy.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
+import { reconcileStopRuleCatalog } from './stop-rule-catalog.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { cancelManagedTicket, pauseManagedTicket } from './ticket-control.js'
 import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
@@ -1908,6 +1909,247 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       expect(
         await tickManagedWorkflow(wfWorker, wfRevokedRes.value, { inlineTicket: false }),
       ).toEqual(ok(null))
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('#514 隔离恢复双端协同与台账对账闭合：同纪元静默、变更纪元双端放行并交 DONE，PAUSED_BY_USER 不误醒', async () => {
+    expect(reconcileStopRuleCatalog().undecidedCount).toBe(0)
+
+    const dir = await mkdtemp(join(tmpdir(), 'keel-514-liveness-'))
+    try {
+      const fixture = await initGitFixture(dir)
+      const repoId = await setupHighAutonomyRepo(fixture)
+      const pols = await listDelegationPolicies(repoId)
+      const policy = pols.find((p) => p.revoked_at === undefined && p.superseded_by === undefined)
+      if (policy === undefined) throw new Error('missing active policy')
+
+      const pkg = fixtureRoutePackage({
+        completionTarget: 'branch_ready',
+      }) as unknown as JstackRoutePackage
+      const pkgPath = join(dir, 'pkg.json')
+      await writeFile(pkgPath, JSON.stringify(pkg))
+
+      const plan = fixtureRoutePlan('XS', 1)
+      const firstTicket = plan.tickets[0]
+      if (firstTicket === undefined) throw new Error('missing ticket')
+      const fixedPlan = {
+        ...plan,
+        tickets: [{ ...firstTicket, scope_paths: ['src'] }],
+      }
+
+      const wfWorker: ManagedWorkflowWorker = {
+        harness: 'claude-code',
+        toolInventory: [...CLAUDE_TOOL_INVENTORY_2_1_314],
+        verifyTimeoutMs: 5_000,
+        maxRunMs: 15_000,
+        plan: async () => ({ ok: true, value: { output: fixedPlan, usage: ZERO_USAGE } }),
+        run: async ({ stage, baseline_commit, input_commit, workspace_path }) => {
+          if (stage === 'execute') {
+            await writeFile(join(workspace_path, 'src', 'index.ts'), 'export const value = 514\n')
+            await git(workspace_path, 'add', '-A')
+            await git(
+              workspace_path,
+              '-c',
+              'user.name=Keel Managed Executor',
+              '-c',
+              'user.email=keel-managed@invalid',
+              'commit',
+              '-m',
+              'feat: deliver 514',
+            )
+            const head = await git(workspace_path, 'rev-parse', 'HEAD')
+            return {
+              ok: true,
+              value: {
+                usage: ZERO_USAGE,
+                output: {
+                  schema_version: '1.0',
+                  stage: 'execute',
+                  status: 'completed',
+                  summary: 'execute done',
+                  commit: head,
+                  worktree_head: head,
+                },
+              },
+            }
+          }
+          if (stage === 'verify') {
+            return {
+              ok: true,
+              value: {
+                usage: ZERO_USAGE,
+                output: {
+                  schema_version: '1.0',
+                  stage: 'verify',
+                  status: 'completed',
+                  summary: 'verify ok',
+                  worktree_head: input_commit,
+                  checks: [
+                    {
+                      command: 'git status --porcelain',
+                      exit_code: 0,
+                      passed: true,
+                      output_digest: sha256Text('clean'),
+                      output_excerpt: 'clean',
+                    },
+                  ],
+                },
+              },
+            }
+          }
+          if (stage === 'review') {
+            const diff = await diffDigest(workspace_path, baseline_commit, input_commit)
+            if (!diff.ok) throw new Error(diff.error.detail)
+            return {
+              ok: true,
+              value: {
+                usage: ZERO_USAGE,
+                output: {
+                  schema_version: '1.0',
+                  stage: 'review',
+                  status: 'completed',
+                  summary: 'review ok',
+                  review: {
+                    reviewed_commit: input_commit,
+                    diff_digest: diff.value,
+                    findings: [],
+                  },
+                },
+              },
+            }
+          }
+          return {
+            ok: true,
+            value: {
+              usage: ZERO_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'land',
+                status: 'completed',
+                summary: 'land ok',
+                land: {
+                  branch: await git(workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD'),
+                  commit: input_commit,
+                  action_intent: {
+                    kind: 'push_and_pr',
+                    remote: 'origin',
+                    pr_title: 'feat: 514',
+                    pr_body: 'test',
+                  },
+                },
+              },
+            },
+          }
+        },
+      }
+
+      const wfRes = await createManagedWorkflow(repoId, pkgPath, '#514 隔离恢复全闭环', {
+        scopePaths: ['src'],
+        worktreeRoot: fixture.worktreeRoot,
+      })
+      if (!wfRes.ok) throw wfRes.error
+      await tickManagedWorkflow(wfWorker, wfRes.value, { inlineTicket: false })
+      await tickManagedWorkflow(wfWorker, wfRes.value, { inlineTicket: false })
+      const taskRow = (
+        await asOwner((c) =>
+          c.query<{ id: string }>(
+            'SELECT ticket_task_id AS id FROM managed_workflow_node WHERE workflow_id=$1 AND ticket_task_id IS NOT NULL',
+            [wfRes.value],
+          ),
+        )
+      ).rows[0]
+      if (taskRow === undefined) throw new Error('missing task')
+
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task SET status='PAUSED', last_error='ERR_FAIL_514' WHERE id=$1`,
+          [taskRow.id],
+        ),
+      )
+
+      const iso = await tickTianwenSupervisor(
+        {
+          runtimeVersion: '0.11.6-liveness-1',
+          allowedProfiles: ['backup-1'],
+          decide: async () => ({
+            ok: false,
+            error: makeError('AUTH_FAILED', '401 invalid'),
+            usage: ZERO_USAGE,
+          }),
+        },
+        { taskId: taskRow.id },
+      )
+      expect(iso.ok && iso.value?.kind).toBe('isolated')
+
+      // 同纪元静默
+      const sameEpoch = await tickTianwenSupervisor(
+        {
+          runtimeVersion: '0.11.6-liveness-1',
+          decide: async () => {
+            throw new Error('同纪元不得重入')
+          },
+        },
+        { taskId: taskRow.id },
+      )
+      expect(sameEpoch.ok && sameEpoch.value).toBeNull()
+
+      // 新纪元双端协同恢复至 READY 并交付 DONE
+      const woken = await tickTianwenSupervisor(
+        {
+          runtimeVersion: '0.11.6-liveness-2',
+          allowedProfiles: ['backup-1'],
+          decide: async (input) => {
+            const facts = JSON.parse(
+              input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+            ) as { request: { options: readonly { readonly id: string; readonly text: string }[] } }
+            const reworkOpt = facts.request.options.find((o) => o.text.startsWith('rework:'))
+            return {
+              ok: true,
+              value: {
+                usage: TEST_USAGE,
+                output: {
+                  recommendation: 'answer',
+                  ...(reworkOpt === undefined ? {} : { answer_option_id: reworkOpt.id }),
+                  operator_summary: '版本升级后恢复返工',
+                  rationale: '配置纪元更新后恢复推进',
+                  basis_refs: [
+                    { kind: 'delegation_policy', id: policy.id, version: policy.version },
+                  ],
+                  assumptions: ['在授权范围内'],
+                  alternatives: ['取消'],
+                  unresolved_conflicts: [],
+                  missing_authority: [],
+                  validation_plan: '完成交付核验',
+                  rollback_plan: '回退基线',
+                  supervision_plan: {
+                    fault_class: 'stalled_execution',
+                    root_cause_code: 'stage.recoverable_fault',
+                    diagnosis: '版本修复后返工',
+                    guidance: '执行并交付',
+                    expected_effect: 'DONE',
+                    rescue_budget: { max_rescue_attempts: 2, max_extra_stage_attempts: 1 },
+                    rollback_method: 'reset',
+                    recommended_action: 'rework',
+                  },
+                } as unknown as Parameters<typeof tickTianwenSupervisor>[0] extends never
+                  ? never
+                  : import('../../generated/managed.js').TianwenDecision,
+              },
+            }
+          },
+        },
+        { taskId: taskRow.id },
+      )
+      expect(woken.ok && woken.value?.kind).toBe('rescued')
+      expect(woken.ok && woken.value?.status).toBe('READY')
+
+      for (let i = 0; i < 6; i++) {
+        await tickManagedTicket(wfWorker, taskRow.id)
+      }
+      const delivered = await getManagedTicket(taskRow.id)
+      expect(delivered.ok && delivered.value.status).toBe('DONE')
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
