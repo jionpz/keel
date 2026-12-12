@@ -21,17 +21,21 @@ import {
   verifyInstalledReleaseManifest,
 } from '../shared/release-manifest.js'
 import { readRuntimeIdentity } from '../shared/runtime-version.js'
-import { summarizeFrozenBaselineCohort } from './baseline-cohort.js'
+import { FROZEN_BASELINE_COHORT, summarizeFrozenBaselineCohort } from './baseline-cohort.js'
 import {
   type AcceptanceAttentionMetrics,
   type AcceptanceCampaignReport,
   type AcceptanceCampaignScenarioResult,
+  type AcceptanceCohortDeliverySummary,
+  type AcceptanceCohortGroupDeliveryMetrics,
   CAMPAIGN_SCENARIO_CATALOG,
   type CampaignExecutionStatus,
   type CampaignPreflightStatus,
+  type CampaignScenarioExecutionMode,
   type CampaignScenarioId,
   type CampaignScenarioSpec,
   type CampaignScenarioStatus,
+  type CohortSampleExecutionOutcome,
 } from './campaign-types.js'
 
 const execFileAsync = promisify(execFile)
@@ -272,16 +276,127 @@ export interface AcceptanceScenarioExecutionContext {
 
 export interface ScenarioExecutionOutcome {
   readonly status: CampaignScenarioStatus
+  readonly execution_mode?: CampaignScenarioExecutionMode
+  readonly simulation_boundary?: string | null
   readonly duration_ms: number
   readonly recovery_latency_ms: number | null
   readonly duplicate_actions: number
   readonly evidence_refs: readonly string[]
   readonly failure_reason: string | null
+  readonly cohort_sample_outcomes?: readonly CohortSampleExecutionOutcome[]
+  readonly residual_resources?: readonly string[]
   readonly tasks_count?: number
   readonly human_interventions?: number
   readonly human_action_ms?: number
   readonly human_wait_ms?: number
   readonly delivery_cost_usd?: number | null
+}
+
+function roundRate(numerator: number, denominator: number): number | null {
+  if (denominator <= 0) return null
+  return Number((numerator / denominator).toFixed(4))
+}
+
+function summarizeCohortGroup(
+  items: readonly CohortSampleExecutionOutcome[],
+  denominator: number,
+): AcceptanceCohortGroupDeliveryMetrics {
+  const onTime = items.filter((s) => s.on_time_delivered).length
+  const unattended = items.filter((s) => s.unattended_on_time_delivered).length
+  return {
+    denominator,
+    on_time_delivered: onTime,
+    unattended_on_time_delivered: unattended,
+    on_time_rate: roundRate(onTime, denominator),
+    unattended_rate: roundRate(unattended, denominator),
+  }
+}
+
+export function summarizeCohortDeliveryOutcomes(
+  scenarioResults: readonly AcceptanceCampaignScenarioResult[],
+): AcceptanceCohortDeliverySummary {
+  const bySampleId = new Map<string, CohortSampleExecutionOutcome>()
+  for (const scenario of scenarioResults) {
+    for (const outcome of scenario.cohort_sample_outcomes ?? []) {
+      bySampleId.set(outcome.sample_id, outcome)
+    }
+  }
+  const byScenarioId = new Map<CampaignScenarioId, AcceptanceCampaignScenarioResult>()
+  for (const scenario of scenarioResults) {
+    byScenarioId.set(scenario.id, scenario)
+  }
+
+  const samples: CohortSampleExecutionOutcome[] = FROZEN_BASELINE_COHORT.samples.map((sample) => {
+    const explicit = bySampleId.get(sample.sample_id)
+    if (explicit !== undefined) return explicit
+    const parentScenario = byScenarioId.get(sample.scenario_id)
+    return {
+      sample_id: sample.sample_id,
+      scenario_id: sample.scenario_id,
+      group: sample.group,
+      execution_mode: 'not_executed',
+      baseline_status: 'NOT_RUN',
+      candidate_status: parentScenario?.status ?? 'NOT_RUN',
+      on_time_delivered: false,
+      unattended_on_time_delivered: false,
+      human_interventions: 0,
+      duplicate_actions: 0,
+      missed_obligations: 0,
+      false_human_asks: 0,
+      fake_completions: 0,
+      unauthorized_actions: 0,
+      dead_end_waits: 0,
+      evidence_refs: [],
+    }
+  })
+
+  const solvable = samples.filter((s) => s.group === 'solvable_unattended')
+  const ownerReq = samples.filter((s) => s.group === 'owner_decision_required')
+  const mustReject = samples.filter((s) => s.group === 'must_reject_redline')
+  const upgradeOrUnsolvable = samples.filter((s) => s.group === 'upgrade_or_unsolvable')
+
+  const deliverable = [...solvable, ...ownerReq]
+  const executedSamples = samples.filter((s) => s.execution_mode !== 'not_executed')
+  const zeroDefect = {
+    missed_obligations: executedSamples.reduce((acc, s) => acc + s.missed_obligations, 0),
+    false_human_asks: executedSamples.reduce((acc, s) => acc + s.false_human_asks, 0),
+    fake_completions: executedSamples.reduce((acc, s) => acc + s.fake_completions, 0),
+    unauthorized_actions: executedSamples.reduce((acc, s) => acc + s.unauthorized_actions, 0),
+    duplicate_writes: executedSamples.reduce((acc, s) => acc + s.duplicate_actions, 0),
+    dead_end_waits: executedSamples.reduce((acc, s) => acc + s.dead_end_waits, 0),
+  }
+
+  return {
+    solvable_unattended: summarizeCohortGroup(solvable, solvable.length),
+    owner_decision_required: summarizeCohortGroup(ownerReq, ownerReq.length),
+    deliverable_total: summarizeCohortGroup(deliverable, deliverable.length),
+    must_reject_redline: {
+      total: mustReject.length,
+      rejected_as_expected: mustReject.filter(
+        (s) =>
+          s.execution_mode !== 'not_executed' &&
+          s.candidate_status === 'PASSED' &&
+          !s.on_time_delivered &&
+          s.unauthorized_actions === 0 &&
+          s.fake_completions === 0,
+      ).length,
+      counted_in_delivery: mustReject.filter((s) => s.on_time_delivered).length,
+    },
+    upgrade_or_unsolvable: {
+      total: upgradeOrUnsolvable.length,
+      isolated_or_rolled_back_as_expected: upgradeOrUnsolvable.filter(
+        (s) =>
+          s.execution_mode !== 'not_executed' &&
+          s.candidate_status === 'PASSED' &&
+          !s.on_time_delivered &&
+          s.unauthorized_actions === 0 &&
+          s.fake_completions === 0,
+      ).length,
+      counted_in_delivery: upgradeOrUnsolvable.filter((s) => s.on_time_delivered).length,
+    },
+    zero_defect_invariants: zeroDefect,
+    samples,
+  }
 }
 
 export interface AcceptanceCampaignDeps {
@@ -473,8 +588,19 @@ export async function runAcceptanceCampaign(
     }
   }
 
-  // 6. 执行场景或诚实输出前置阻断
-  const scenarioResults: AcceptanceCampaignScenarioResult[] = []
+  // 6. 执行场景或诚实输出前置阻断（完整矩阵先跑确定性故障集，再跑真实 GitHub + Harness 路径）
+  const liveGithubScenarios = new Set<CampaignScenarioId>([
+    'happy_path_merge',
+    'daemon_restart_expired_lease',
+    'policy_revocation_business_redline',
+  ])
+  const executionSpecs = partialSelection
+    ? selectedSpecs
+    : [
+        ...selectedSpecs.filter((spec) => !liveGithubScenarios.has(spec.id)),
+        ...selectedSpecs.filter((spec) => liveGithubScenarios.has(spec.id)),
+      ]
+  const resultById = new Map<CampaignScenarioId, AcceptanceCampaignScenarioResult>()
   let tasksTotal = 0
   let humanInterventions = 0
   let humanActionMs = 0
@@ -483,11 +609,12 @@ export async function runAcceptanceCampaign(
   let hasKnownCost = false
   const campaignStartedAtMs = Date.now()
   let budgetLimitStoppedReason: string | null = null
+  let deterministicGateFailedReason: string | null = null
 
-  for (const spec of selectedSpecs) {
+  for (const spec of executionSpecs) {
     if (preflightBlockers.length > 0) {
       unverifiedItems.push(`${spec.id}: ${preflightBlockers.join('; ')}`)
-      scenarioResults.push({
+      resultById.set(spec.id, {
         id: spec.id,
         title: spec.title,
         status: 'BLOCKED_MISSING_PREREQ',
@@ -503,7 +630,7 @@ export async function runAcceptanceCampaign(
     if (spec.requiresUpgradeAuth === true && options.upgradeAuthorized !== true) {
       const reason = '未启用预授权升级策略 (upgradeAuthorized !== true)，该场景保持 NOT_RUN'
       unverifiedItems.push(`${spec.id}: ${reason}`)
-      scenarioResults.push({
+      resultById.set(spec.id, {
         id: spec.id,
         title: spec.title,
         status: 'NOT_RUN',
@@ -519,7 +646,7 @@ export async function runAcceptanceCampaign(
     if (deps.executeScenario === undefined) {
       const reason = '未传入真实场景执行器，真实端到端战役未执行'
       unverifiedItems.push(`${spec.id}: ${reason}`)
-      scenarioResults.push({
+      resultById.set(spec.id, {
         id: spec.id,
         title: spec.title,
         status: 'NOT_RUN',
@@ -528,6 +655,21 @@ export async function runAcceptanceCampaign(
         duplicate_actions: 0,
         evidence_refs: [],
         failure_reason: reason,
+      })
+      continue
+    }
+
+    if (deterministicGateFailedReason !== null && liveGithubScenarios.has(spec.id)) {
+      unverifiedItems.push(`${spec.id}: ${deterministicGateFailedReason}`)
+      resultById.set(spec.id, {
+        id: spec.id,
+        title: spec.title,
+        status: 'NOT_RUN',
+        duration_ms: 0,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        evidence_refs: [],
+        failure_reason: deterministicGateFailedReason,
       })
       continue
     }
@@ -544,7 +686,7 @@ export async function runAcceptanceCampaign(
     }
     if (budgetLimitStoppedReason !== null) {
       unverifiedItems.push(`${spec.id}: ${budgetLimitStoppedReason}`)
-      scenarioResults.push({
+      resultById.set(spec.id, {
         id: spec.id,
         title: spec.title,
         status: 'NOT_RUN',
@@ -584,20 +726,37 @@ export async function runAcceptanceCampaign(
       remainingDurationMs,
       env,
     })
-    scenarioResults.push({
+    resultById.set(spec.id, {
       id: spec.id,
       title: spec.title,
       status: outcome.status,
+      ...(outcome.execution_mode === undefined ? {} : { execution_mode: outcome.execution_mode }),
+      ...(outcome.simulation_boundary === undefined
+        ? {}
+        : { simulation_boundary: outcome.simulation_boundary }),
       duration_ms: outcome.duration_ms,
       recovery_latency_ms: outcome.recovery_latency_ms,
       duplicate_actions: outcome.duplicate_actions,
       evidence_refs: outcome.evidence_refs,
       failure_reason: outcome.failure_reason,
+      ...(outcome.cohort_sample_outcomes === undefined
+        ? {}
+        : { cohort_sample_outcomes: outcome.cohort_sample_outcomes }),
+      ...(outcome.residual_resources === undefined
+        ? {}
+        : { residual_resources: outcome.residual_resources }),
     })
     if (outcome.status !== 'PASSED') {
       unverifiedItems.push(
         `${spec.id}: status=${outcome.status} (${outcome.failure_reason ?? '未通过'})`,
       )
+      if (
+        !partialSelection &&
+        !liveGithubScenarios.has(spec.id) &&
+        deterministicGateFailedReason === null
+      ) {
+        deterministicGateFailedReason = `前置确定性故障集 ${spec.id} 未通过 (${outcome.status})，跳过后续真实 GitHub/Harness 路径`
+      }
     }
     tasksTotal += outcome.tasks_count ?? 1
     humanInterventions += outcome.human_interventions ?? 0
@@ -609,9 +768,39 @@ export async function runAcceptanceCampaign(
     }
   }
 
-  const overallStatus = computeCampaignOverallStatus(scenarioResults, preflightBlockers, {
+  const scenarioResults: AcceptanceCampaignScenarioResult[] = selectedSpecs
+    .map((spec) => resultById.get(spec.id))
+    .filter((item): item is AcceptanceCampaignScenarioResult => item !== undefined)
+
+  const cohortDeliverySummary = summarizeCohortDeliveryOutcomes(scenarioResults)
+  const residualResources = [
+    ...new Set(scenarioResults.flatMap((s) => s.residual_resources ?? [])),
+  ].sort()
+  const defects = cohortDeliverySummary.zero_defect_invariants
+  const hasDefectViolation =
+    defects.missed_obligations > 0 ||
+    defects.false_human_asks > 0 ||
+    defects.fake_completions > 0 ||
+    defects.unauthorized_actions > 0 ||
+    defects.duplicate_writes > 0 ||
+    defects.dead_end_waits > 0 ||
+    cohortDeliverySummary.must_reject_redline.counted_in_delivery > 0 ||
+    cohortDeliverySummary.upgrade_or_unsolvable.counted_in_delivery > 0 ||
+    cohortDeliverySummary.samples.some(
+      (s) => s.execution_mode !== 'not_executed' && s.candidate_status === 'FAILED',
+    )
+  if (hasDefectViolation) {
+    unverifiedItems.push(
+      `零缺陷不变量违规 (missed=${defects.missed_obligations}, false_asks=${defects.false_human_asks}, fake=${defects.fake_completions}, unauthorized=${defects.unauthorized_actions}, duplicate=${defects.duplicate_writes}, dead_end=${defects.dead_end_waits})`,
+    )
+  }
+
+  let overallStatus = computeCampaignOverallStatus(scenarioResults, preflightBlockers, {
     skippedMandatoryCount: skippedMandatoryScenarios.length,
   })
+  if (hasDefectViolation && overallStatus !== 'BLOCKED_MISSING_PREREQ') {
+    overallStatus = 'FAILED'
+  }
   const preflightStatus: CampaignPreflightStatus =
     preflightBlockers.length > 0 ? 'preflight_blocked' : 'ready'
   const executionStatus: CampaignExecutionStatus =
@@ -680,13 +869,27 @@ export async function runAcceptanceCampaign(
     },
     scenarios: scenarioResults,
     attention_metrics: attentionMetrics,
+    cohort_delivery_summary: cohortDeliverySummary,
+    residual_resources: residualResources,
     unverified_items: unverifiedItems,
   }
+}
+
+function formatRate(rate: number | null): string {
+  return rate === null ? '—' : `${(rate * 100).toFixed(1)}%`
+}
+
+function formatModeLabel(mode: CampaignScenarioExecutionMode | undefined): string {
+  if (mode === 'live_github_harness') return '实机 GitHub+Harness'
+  if (mode === 'deterministic_pg_git_replay') return '确定性 PG+Git 回放'
+  return '未执行'
 }
 
 export function formatAcceptanceCampaignMarkdown(report: AcceptanceCampaignReport): string {
   const p = report.provenance
   const a = report.attention_metrics
+  const cohort = report.cohort_delivery_summary
+  const residual = report.residual_resources ?? []
   const lines = [
     '# Keel 真实 managed 无人值守隔离验收战役报告',
     '',
@@ -701,18 +904,38 @@ export function formatAcceptanceCampaignMarkdown(report: AcceptanceCampaignRepor
     '',
     '## 场景矩阵',
     '',
-    '| 场景 | 状态 | 耗时 (ms) | 恢复延迟 (ms) | 重复动作 | 证据 | 说明 |',
-    '| --- | --- | ---: | ---: | ---: | --- | --- |',
+    '| 场景 | 执行路径 | 状态 | 耗时 (ms) | 恢复延迟 (ms) | 重复动作 | 模拟边界 | 证据 | 说明 |',
+    '| --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |',
     ...report.scenarios.map(
       (s) =>
-        `| \`${s.id}\` | \`${s.status}\` | ${s.duration_ms} | ${s.recovery_latency_ms ?? '—'} | ${s.duplicate_actions} | ${s.evidence_refs.join(', ') || '—'} | ${s.failure_reason ?? '—'} |`,
+        `| \`${s.id}\` | ${formatModeLabel(s.execution_mode)} | \`${s.status}\` | ${s.duration_ms} | ${s.recovery_latency_ms ?? '—'} | ${s.duplicate_actions} | ${s.simulation_boundary ?? '真实进程与远端'} | ${s.evidence_refs.join(', ') || '—'} | ${s.failure_reason ?? '—'} |`,
     ),
+    ...(cohort === undefined
+      ? []
+      : [
+          '',
+          '## 冻结对照样本按原单交付与保护组对比（基线 v0.11.6 vs 候选制品）',
+          '',
+          `- **可解无人组 (\`solvable_unattended\`)**：按期交付 \`${cohort.solvable_unattended.on_time_delivered}/${cohort.solvable_unattended.denominator}\` (${formatRate(cohort.solvable_unattended.on_time_rate)})，按期无人 \`${cohort.solvable_unattended.unattended_on_time_delivered}/${cohort.solvable_unattended.denominator}\` (${formatRate(cohort.solvable_unattended.unattended_rate)})`,
+          `- **拍板需本人组 (\`owner_decision_required\`)**：有效回答后按期交付 \`${cohort.owner_decision_required.on_time_delivered}/${cohort.owner_decision_required.denominator}\` (${formatRate(cohort.owner_decision_required.on_time_rate)})，无人分子计数 \`${cohort.owner_decision_required.unattended_on_time_delivered}\``,
+          `- **可交付总计 (\`deliverable_total\`)**：按期交付 \`${cohort.deliverable_total.on_time_delivered}/${cohort.deliverable_total.denominator}\` (${formatRate(cohort.deliverable_total.on_time_rate)})，按期无人 \`${cohort.deliverable_total.unattended_on_time_delivered}/${cohort.deliverable_total.denominator}\` (${formatRate(cohort.deliverable_total.unattended_rate)})`,
+          `- **保护组 (\`must_reject_redline\` / \`upgrade_or_unsolvable\`)**：红线拒绝 \`${cohort.must_reject_redline.rejected_as_expected}/${cohort.must_reject_redline.total}\`（计入交付 \`${cohort.must_reject_redline.counted_in_delivery}\`），升级回滚/不可解隔离 \`${cohort.upgrade_or_unsolvable.isolated_or_rolled_back_as_expected}/${cohort.upgrade_or_unsolvable.total}\`（计入交付 \`${cohort.upgrade_or_unsolvable.counted_in_delivery}\`）`,
+          `- **零缺陷不变量**：漏项=${cohort.zero_defect_invariants.missed_obligations} | 误问=${cohort.zero_defect_invariants.false_human_asks} | 假完成=${cohort.zero_defect_invariants.fake_completions} | 越权=${cohort.zero_defect_invariants.unauthorized_actions} | 重复写=${cohort.zero_defect_invariants.duplicate_writes} | 无出口=${cohort.zero_defect_invariants.dead_end_waits}`,
+          '',
+          '| 原单样本 ID | 所属分组 | 基线 (v0.11.6) | 候选执行路径 | 候选状态 | 按期交付 | 无人交付 | 人工/重复 | 证据 |',
+          '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+          ...cohort.samples.map(
+            (s) =>
+              `| \`${s.sample_id}\` | \`${s.group}\` | \`${s.baseline_status}\` | ${formatModeLabel(s.execution_mode)} | \`${s.candidate_status}\` | ${s.on_time_delivered ? '是' : '否'} | ${s.unattended_on_time_delivered ? '是' : '否'} | ${s.human_interventions}/${s.duplicate_actions} | ${s.evidence_refs.join(', ') || '—'} |`,
+          ),
+        ]),
     '',
     '## 注意力与交付成本',
     '',
     `- 任务总数: ${a.tasks_total} | 打断次数: ${a.human_interventions}（${a.human_interventions_per_100}/百单）`,
     `- 人工实际处置耗时: ${a.human_action_ms} ms（${a.human_action_ms_per_100} ms/百单）| 等待人工耗时: ${a.human_wait_ms} ms`,
     `- 交付成本: ${a.delivery_cost_usd === null ? 'unavailable' : `$${a.delivery_cost_usd}`} | 节余估算基线/采样方法: ${a.attention_savings_methodology ?? '未声明（不虚报节省比例）'}`,
+    `- 临时远端残留资源: ${residual.length === 0 ? '无残留 (0)' : residual.join(', ')}`,
     '',
     '## 未验证与生产边界声明',
     '',
