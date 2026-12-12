@@ -41,6 +41,16 @@ import { reserveRootDispatchBudgetInTx, settleRootDispatchBudgetInTx } from './b
 import { ticketHasBoundCheckTarget } from './check-store.js'
 import { computeInfraBackoffSeconds } from './infra-backoff.js'
 import {
+  bindWorkflowPlanObligationsInTx,
+  buildBoundedRequestPreview,
+  extractRequirementObligations,
+  initializeWorkflowObligationLedgerInTx,
+  queryWorkflowObligationLedgerInTx,
+  readWorkflowSourceInTx,
+  summarizeObligationQuery,
+  type WorkflowObligationProjectionSummary,
+} from './requirement-obligations.js'
+import {
   buildTicketPackageForNode,
   routePackageDigest,
   type ValidatedRoutePackage,
@@ -109,6 +119,7 @@ export interface ManagedWorkflowProjection {
   readonly graph: ManagedWorkflowGraph | null
   readonly nodes: readonly ManagedWorkflowNode[]
   readonly evidence: readonly ManagedWorkflowEvidence[]
+  readonly obligations?: WorkflowObligationProjectionSummary
 }
 
 export interface ManagedWorkflowRetryResult {
@@ -212,8 +223,10 @@ export async function createManagedWorkflow(
       makeError('SCHEMA_VIOLATION', 'remote_mirror 基线由默认分支决定，不接受 baselineCommit'),
     )
   }
-  if (!request.trim() || request.length > 16000)
-    return err(makeError('SCHEMA_VIOLATION', 'workflow request 必须为 1..16000 字符'))
+  const boundedRequest = buildBoundedRequestPreview(request)
+  if (!boundedRequest.ok) return boundedRequest
+  const normalizedFullRequest = request.trim()
+  const requestPreview = boundedRequest.value
   let raw: unknown
   try {
     const bytes = await readFile(packagePath)
@@ -305,7 +318,7 @@ export async function createManagedWorkflow(
           resolvedBaseline,
           baselineSource,
           root.value,
-          request.trim(),
+          requestPreview,
           options.intakeIssueBodyDigest ?? null,
           JSON.stringify(scopes.value),
           externalIssue ?? null,
@@ -313,6 +326,12 @@ export async function createManagedWorkflow(
           JSON.stringify(verification.value),
         ],
       )
+      await initializeWorkflowObligationLedgerInTx(c, {
+        workflowId: id,
+        fullRequest: normalizedFullRequest,
+        fallbackTitle: extractDirectAutonomousTitle(requestPreview),
+        completionTarget: validated.value.package.completion_target,
+      })
       if (externalIssue !== undefined) {
         const claimed = await claimIssue(c, {
           repo_id: repoId,
@@ -430,38 +449,21 @@ function extractDirectAutonomousAcceptance(
   request: string,
   fallbackTitle: string,
 ): readonly string[] {
-  const checklist: string[] = []
-  for (const rawLine of request.split(/\r?\n/)) {
-    const match = /^\s*[-*]\s+\[[ xX]\]\s+(.+)$/.exec(rawLine)
-    const item = match?.[1]?.trim()
-    if (item !== undefined && item.length > 0) {
-      checklist.push(item.slice(0, 2000))
-      if (checklist.length >= 15) break
-    }
-  }
-  if (checklist.length > 0) return checklist
-
-  const lines = request.split(/\r?\n/)
-  let inAcceptanceSection = false
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim()
-    if (/^#{1,4}\s*(?:acceptance|acceptance criteria|dod|验收|验收标准|完成标准)/i.test(trimmed)) {
-      inAcceptanceSection = true
-      continue
-    }
-    if (inAcceptanceSection && /^#{1,4}\s+/.test(trimmed)) {
-      break
-    }
-    if (inAcceptanceSection) {
-      const bullet = /^(?:[-*]|\d+\.)\s+(.+)$/.exec(trimmed)?.[1]?.trim()
-      if (bullet !== undefined && bullet.length > 0) {
-        checklist.push(bullet.slice(0, 2000))
-        if (checklist.length >= 15) break
-      }
-    }
-  }
-  if (checklist.length > 0) return checklist
-  return [`完成需求并通过独立验证与独立评审：${fallbackTitle}`]
+  const extracted = extractRequirementObligations({
+    text: request,
+    fallbackTitle,
+    sourceKind: 'intake',
+    sourceRevision: 1,
+    ledgerRevision: 1,
+  })
+  const formatted = extracted.obligations.map((obl) =>
+    obl.text.length <= 16000 ? obl.text : `[${obl.obligation_id}] ${obl.text.slice(0, 15970)}`,
+  )
+  if (formatted.length <= 200) return formatted
+  return [
+    ...formatted.slice(0, 199),
+    `[${extracted.obligations[199]?.obligation_id ?? 'obl-overflow'}] 其余 ${formatted.length - 199} 条需求义务已保存在 workflow obligation ledger 中`,
+  ]
 }
 
 /**
@@ -471,12 +473,13 @@ function extractDirectAutonomousAcceptance(
 export function tryBuildDirectAutonomousPlan(
   workflow: ManagedWorkflow,
   routePackage: JstackRoutePackage,
+  fullRequest?: string,
 ): Result<{ readonly plan: JstackRoutePlan; readonly digest: string }> | null {
   if (!isAutonomousCyclePackage(routePackage)) return null
   const advisory = isAdvisoryPlanningPackage(routePackage)
   const allowedSizes = routePackage.direct_single_ticket_sizes ?? []
   if (allowedSizes.length === 0) return null
-  const request = workflow.request.trim()
+  const request = (fullRequest ?? workflow.request).trim()
   if (!advisory && request.length > 6000) return null
   if (MULTI_TICKET_SIGNAL_RE.test(request)) return null
   const subTicketMatches = request.match(SUB_TICKET_HEADING_RE)
@@ -514,7 +517,7 @@ export function tryBuildDirectAutonomousPlan(
         key: 'main',
         ticket_id: deriveDirectAutonomousTicketId(workflow),
         title,
-        description: request.slice(0, 20000),
+        description: request.slice(0, 64000),
         size: preferredSize,
         depends_on: [],
         scope_paths: [...workflow.scope_paths],
@@ -533,14 +536,43 @@ async function buildPlanContext(
 ): Promise<Context> {
   const indexed = await indexCommittedFiles(repoPath, workflow.baseline_commit)
   const files = indexed.ok ? indexed.value.slice(0, 2000) : []
-  const { specSupplements, previousRejection } = await asRole('keel_control', async (c) => ({
-    specSupplements: selectActiveSpecSupplementsForContext(
-      await listWorkflowSpecSupplementsInTx(c, workflow.id),
-    ),
-    previousRejection: await latestWorkflowPlanRejectionInTx(c, workflow.id),
-  }))
+  const { specSupplements, previousRejection, fullSource, obligationLedger } = await asRole(
+    'keel_control',
+    async (c) => ({
+      specSupplements: selectActiveSpecSupplementsForContext(
+        await listWorkflowSpecSupplementsInTx(c, workflow.id),
+      ),
+      previousRejection: await latestWorkflowPlanRejectionInTx(c, workflow.id),
+      fullSource: await readWorkflowSourceInTx(c, workflow.id),
+      obligationLedger: await queryWorkflowObligationLedgerInTx(c, workflow.id),
+    }),
+  )
+  const activeObligations = obligationLedger.ok
+    ? obligationLedger.value.obligations.filter((o) => o.status === 'ACTIVE')
+    : []
+  const nonGoals = obligationLedger.ok ? obligationLedger.value.non_goals : []
   const snapshot = JSON.stringify({
-    request: workflow.request,
+    request:
+      fullSource.text.length <= 64_000
+        ? fullSource.text
+        : `${workflow.request}\n\n[完整需求正文共 ${fullSource.totalChars} 字符，分 ${fullSource.chunkCount} 片存储在 ManagedWorkflowSourceChunk]`,
+    total_source_chars: fullSource.totalChars,
+    source_chunks_count: fullSource.chunkCount,
+    ...(activeObligations.length === 0
+      ? {}
+      : {
+          requirement_ledger_revision: obligationLedger.ok
+            ? obligationLedger.value.ledger_revision
+            : 1,
+          requirement_obligations: activeObligations.map((obl) => ({
+            obligation_id: obl.obligation_id,
+            text: obl.text.length <= 4000 ? obl.text : `${obl.text.slice(0, 3980)}...`,
+            origin: obl.origin,
+            source_revision: obl.source_revision,
+            source_ref: obl.source_ref,
+          })),
+        }),
+    ...(nonGoals.length === 0 ? {} : { non_goals: nonGoals }),
     repo_path: repoPath,
     baseline_commit: workflow.baseline_commit,
     scope_paths: workflow.scope_paths,
@@ -700,10 +732,12 @@ async function commitPlanLocked(
       oldVersion > 0 ? 'supersedes previous graph version' : null,
     ],
   )
+  const nodesByKey = new Map<string, string>()
   for (const ticket of plan.tickets) {
     const built = buildTicketPackageForNode(routePackage, ticket)
     if (!built.ok) throw built.error
     const nodeId = randomUUID()
+    nodesByKey.set(ticket.key, nodeId)
     await c.query(
       `INSERT INTO managed_workflow_node(
         id,workflow_id,graph_version,node_key,ticket_id,external_issue,ticket_title,
@@ -733,6 +767,14 @@ async function commitPlanLocked(
       if (!claimed.ok) throw claimed.error
     }
   }
+  await bindWorkflowPlanObligationsInTx(c, {
+    workflowId: workflow.id,
+    completionTarget: current.completion_target,
+    fallbackTitle: extractDirectAutonomousTitle(current.request),
+    tickets: plan.tickets,
+    nodesByKey,
+    reason: allowReplan ? `replan_v${version}` : `plan_v${version}`,
+  })
   assertManagedWorkflowStatusTransition(current.status, 'READY', 'CommitPlan', {
     allowSameNonTerminal: current.status === 'READY',
   })
@@ -920,13 +962,13 @@ export async function tickManagedWorkflow(
   }
   const routePackage = loaded.value.package
   if (claim.workflow.current_graph_version === 0) {
-    const hasPriorRejection = await asRole('keel_control', async (c) => {
-      const rejection = await latestWorkflowPlanRejectionInTx(c, claim.workflow.id)
-      return rejection !== null
-    })
+    const { hasPriorRejection, fullRequestText } = await asRole('keel_control', async (c) => ({
+      hasPriorRejection: (await latestWorkflowPlanRejectionInTx(c, claim.workflow.id)) !== null,
+      fullRequestText: (await readWorkflowSourceInTx(c, claim.workflow.id)).text,
+    }))
     const directPlan = hasPriorRejection
       ? null
-      : tryBuildDirectAutonomousPlan(claim.workflow, routePackage)
+      : tryBuildDirectAutonomousPlan(claim.workflow, routePackage, fullRequestText)
     if (directPlan?.ok) {
       const committed = await commitPlanWithClaim(
         claim,
@@ -1232,12 +1274,16 @@ export async function getManagedWorkflowProjection(
   if (workflow === null) return err(makeError('NOT_FOUND', '找不到 managed workflow'))
   const nodes = await listWorkflowNodes(workflow.id, workflow.current_graph_version)
   const evidence = await listWorkflowEvidence(workflow.id)
-  const graph = await asRole('keel_control', async (c) => {
+  const { graph, obligationSummary } = await asRole('keel_control', async (c) => {
     const row = await c.query<ManagedWorkflowGraph>(
       'SELECT * FROM managed_workflow_graph WHERE workflow_id=$1 AND version=$2',
       [workflow.id, workflow.current_graph_version],
     )
-    return row.rows[0] ?? null
+    const oblQuery = await queryWorkflowObligationLedgerInTx(c, workflow.id)
+    return {
+      graph: row.rows[0] ?? null,
+      obligationSummary: oblQuery.ok ? summarizeObligationQuery(oblQuery.value) : undefined,
+    }
   })
   return ok({
     projection: 'jstack-managed-v1',
@@ -1245,6 +1291,7 @@ export async function getManagedWorkflowProjection(
     graph,
     nodes,
     evidence,
+    ...(obligationSummary === undefined ? {} : { obligations: obligationSummary }),
   })
 }
 

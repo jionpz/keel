@@ -24,6 +24,10 @@ import {
 } from './check-reconcile.js'
 import { listCheckEvidence, listCheckEvidenceInTx } from './check-store.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
+import {
+  readLatestObligationLedgerInTx,
+  recordObligationEvidenceInTx,
+} from './requirement-obligations.js'
 import { buildTicketPackageForNode } from './route-protocol.js'
 import { createManagedTicketTaskFromPackage } from './ticket-context.js'
 import { stageGateDigest } from './ticket-protocol.js'
@@ -383,6 +387,15 @@ export async function materializeOneNode(
            SET handoff = COALESCE(handoff, '{}'::jsonb) || jsonb_build_object('replan_budget_inheritance', $2::jsonb)
            WHERE id=$1`,
           [created.value, JSON.stringify(boundRow.inheritance)],
+        )
+      }
+      const initialLedger = await readLatestObligationLedgerInTx(c, claim.workflow.id)
+      if (initialLedger !== null) {
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET handoff = COALESCE(handoff, '{}'::jsonb) || jsonb_build_object('requirement_ledger_revision', $2::int)
+           WHERE id=$1`,
+          [created.value, initialLedger.ledger_revision],
         )
       }
       await attachNodeTicket(c, node.id, {
@@ -942,11 +955,28 @@ async function archiveNode(
           })
         }
       }
+      const finalOutputCommit =
+        workflow.completion_target === 'merged' && resolvedOutputMergeCommit !== null
+          ? resolvedOutputMergeCommit
+          : head
+      const observedLedgerRevision =
+        typeof handoff.requirement_ledger_revision === 'number' &&
+        Number.isInteger(handoff.requirement_ledger_revision) &&
+        handoff.requirement_ledger_revision >= 1
+          ? handoff.requirement_ledger_revision
+          : 1
+      await recordObligationEvidenceInTx(c, {
+        workflowId: workflow.id,
+        nodeId: node.id,
+        nodeKey: node.node_key,
+        stage: 'archive',
+        commitSha: finalOutputCommit,
+        evidenceDigest: sha256CanonicalJson(evidence),
+        evidenceLedgerRevision: observedLedgerRevision,
+        verifiedAt: new Date().toISOString(),
+      })
       await setNodeStatus(c, node.id, 'ARCHIVED', {
-        outputCommit:
-          workflow.completion_target === 'merged' && resolvedOutputMergeCommit !== null
-            ? resolvedOutputMergeCommit
-            : head,
+        outputCommit: finalOutputCommit,
         lastError: null,
       })
       await workflowEvent(c, workflow.id, 'ManagedWorkflowNodeArchived', {

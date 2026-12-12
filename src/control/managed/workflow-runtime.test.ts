@@ -28,6 +28,15 @@ import { listCheckEvidence } from './check-store.js'
 import { answerManagedTicketDecision, recordDelegationPolicy } from './decision-store.js'
 import { computeStagePolicyDigest } from './execution-identity.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
+import {
+  applySourceRevisionToObligationLedgerInTx,
+  applyTrustedCommentToObligationLedgerInTx,
+  inheritWorkflowObligationLedgerInTx,
+  MAX_RAW_REQUEST_CHARS,
+  queryWorkflowObligationLedger,
+  readWorkflowSourceInTx,
+  recordObligationEvidenceInTx,
+} from './requirement-obligations.js'
 import { elevatedReviewSnapshotFromHandoff } from './ticket-context.js'
 import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import { loadTicketPackage, workflowEvidenceTarget } from './ticket-gates.js'
@@ -3662,5 +3671,304 @@ describe('managed ingress remote mirror baseline', () => {
       'L',
       'S',
     ])
+  })
+
+  it('#510 全链路需求义务账本：覆盖 16+ 项、>2000/>16000 字符、背景清单分离、纯正文抽取与重规划/修订/迟到回执隔离', async () => {
+    const seeded = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5100',
+    })
+    const baselineCommit = await head(seeded.repo)
+    const advisoryV2 = fixtureRoutePackage({
+      protocolVersion: '2.0',
+      planningContract: 'advisory',
+      completionTarget: 'branch_ready',
+    })
+    const advisoryPath = join(dirname(seeded.repo), 'route-advisory-510.json')
+    await writeFile(advisoryPath, JSON.stringify(advisoryV2), 'utf8')
+
+    // 1. 类 A + B：18 条清单 + 单项超过 2500 字符 + 总正文超过 18500 字符，均无lossy截断
+    const filler2500 = 'x'.repeat(2300)
+    const longItem17 = `第17项条件头部 ${filler2500} CRITICAL_AFTER_2300_CONDITION`
+    const paddingBlock = `补充上下文细节：${'p'.repeat(16500)}`
+    const items1To18 = [
+      ...Array.from({ length: 16 }, (_, idx) => `- [ ] 交付条件 #${idx + 1}`),
+      `- [ ] ${longItem17}`,
+      `- [ ] 尾部超越16000字符的关键要求 TAIL_AFTER_16000`,
+    ]
+    const reqAB = [
+      'GitHub issue acme/widget#5101：超长多清单完整保留测试',
+      '',
+      '## 交付目标',
+      paddingBlock,
+      '',
+      '## 验收标准',
+      ...items1To18,
+      '',
+      '来源：https://github.com/acme/widget/issues/5101',
+    ].join('\n')
+    expect(reqAB.length).toBeGreaterThan(18_500)
+
+    const createdAB = await createManagedWorkflow(seeded.repoId, advisoryPath, reqAB, {
+      scopePaths: ['src/app'],
+      worktreeRoot: join(seeded.worktreeRoot, 'obl-ab'),
+      externalIssue: 'acme/widget#5101',
+    })
+    if (!createdAB.ok) throw new Error(createdAB.error.detail)
+    const wfAB = createdAB.value
+
+    // 超过 MAX_RAW_REQUEST_CHARS 时 fail-closed，绝不静默丢尾
+    const oversize = await createManagedWorkflow(
+      seeded.repoId,
+      advisoryPath,
+      'A'.repeat(MAX_RAW_REQUEST_CHARS + 1),
+      {
+        scopePaths: ['src/app'],
+        worktreeRoot: join(seeded.worktreeRoot, 'obl-oversize'),
+        externalIssue: 'acme/widget#5109',
+      },
+    )
+    expect(oversize.ok).toBe(false)
+    if (!oversize.ok) expect(oversize.error.kind).toBe('CONTEXT_BUDGET_EXCEEDED')
+
+    const restoredSource = await asRole('keel_control', (c) => readWorkflowSourceInTx(c, wfAB))
+    expect(restoredSource.chunkCount).toBeGreaterThanOrEqual(3)
+    expect(restoredSource.text).toContain('CRITICAL_AFTER_2300_CONDITION')
+    expect(restoredSource.text).toContain('TAIL_AFTER_16000')
+
+    // 直通接单保留全部 18 条，且不截断第 17 条 2300 字符后条件与第 18 条
+    const tickedAB = await tickManagedWorkflow(happyWorker(), wfAB, { inlineTicket: false })
+    expect(tickedAB).toMatchObject({ ok: true, value: { action: 'materialized' } })
+    const projAB = await getManagedWorkflowProjection(wfAB)
+    if (!projAB.ok) throw new Error(projAB.error.detail)
+    expect(projAB.value.nodes[0]?.acceptance).toHaveLength(18)
+    expect(projAB.value.nodes[0]?.acceptance[16]).toContain('CRITICAL_AFTER_2300_CONDITION')
+    expect(projAB.value.nodes[0]?.acceptance[17]).toContain('TAIL_AFTER_16000')
+    expect(projAB.value.obligations?.total_active).toBe(18)
+    expect(projAB.value.obligations?.uncovered_obligation_ids).toEqual([])
+
+    // 2. 类 C：背景 checklist 混入 + 独立验收段 + 明确非目标；拆分漏掉第 16 项时可在账本精确定位未覆盖项
+    const checklist16 = Array.from({ length: 16 }, (_, idx) => `- [ ] 核心交付条目 ${idx + 1}`)
+    const reqC = [
+      '# 多阶段交付任务',
+      '',
+      '## 背景与历史上下文',
+      '- [x] 背景调研已完成（历史步骤，非本票验收项）',
+      '- [ ] 背景补充材料待归档',
+      '',
+      '## 非目标',
+      '- 不修改数据库表结构（严格保留 31 张表）',
+      '',
+      '## 验收标准',
+      ...checklist16,
+    ].join('\n')
+    const createdC = await createManagedWorkflow(seeded.repoId, advisoryPath, reqC, {
+      scopePaths: ['src/app'],
+      worktreeRoot: join(seeded.worktreeRoot, 'obl-c'),
+      externalIssue: 'acme/widget#5102',
+    })
+    if (!createdC.ok) throw new Error(createdC.error.detail)
+    const wfC = createdC.value
+    const ledgerC1 = await queryWorkflowObligationLedger(wfC)
+    if (!ledgerC1.ok) throw new Error(ledgerC1.error.detail)
+    expect(ledgerC1.value.active_count).toBe(16)
+    expect(ledgerC1.value.non_goals.map((n) => n.text)).toEqual([
+      '不修改数据库表结构（严格保留 31 张表）',
+    ])
+    expect(ledgerC1.value.obligations.some((o) => o.text.includes('背景调研已完成'))).toBe(false)
+
+    // 拆分图故意漏掉第 16 条：plan 允许提交，但账本精确报告仅第 16 条处于 UNCOVERED
+    const splitMissing16: JstackRoutePlan = {
+      schema_version: '1.0',
+      route_size: 'M',
+      summary: 'split two nodes missing item 16',
+      tickets: [
+        {
+          key: 'part-a',
+          ticket_id: 'JT-5102-A',
+          title: '前半交付',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src/app'],
+          acceptance: checklist16.slice(0, 8).map((s) => s.replace('- [ ] ', '')),
+        },
+        {
+          key: 'part-b',
+          ticket_id: 'JT-5102-B',
+          title: '后半交付（遗漏第16条）',
+          size: 'S',
+          depends_on: ['part-a'],
+          scope_paths: ['src/app'],
+          acceptance: checklist16.slice(8, 15).map((s) => s.replace('- [ ] ', '')),
+        },
+      ],
+    }
+    expect((await commitManagedWorkflowPlan(wfC, splitMissing16)).ok).toBe(true)
+    const afterSplitLedger = await queryWorkflowObligationLedger(wfC)
+    if (!afterSplitLedger.ok) throw new Error(afterSplitLedger.error.detail)
+    expect(afterSplitLedger.value.uncovered_obligation_ids).toHaveLength(1)
+    const missing16 = afterSplitLedger.value.obligations.find((o) =>
+      afterSplitLedger.value.uncovered_obligation_ids.includes(o.obligation_id),
+    )
+    expect(missing16?.text).toBe('核心交付条目 16')
+
+    // 重规划继承未完成项 + 受控正文修订仅令改动项失效 + 旧版迟到回执不得关闭新增条目
+    const replanWith16: JstackRoutePlan = {
+      schema_version: '1.0',
+      route_size: 'L',
+      summary: 'replan with all 16 items',
+      tickets: [
+        {
+          key: 'full-node',
+          ticket_id: 'JT-5102-ALL',
+          title: '补齐第 16 项后的全量节点',
+          size: 'L',
+          depends_on: [],
+          scope_paths: ['src/app'],
+          acceptance: checklist16.map((s) => s.replace('- [ ] ', '')),
+        },
+      ],
+    }
+    expect((await commitManagedWorkflowPlan(wfC, replanWith16, true)).ok).toBe(true)
+    const childWfId = randomUUID()
+    const inherited = await asRole('keel_control', async (c) => {
+      await c.query(
+        `INSERT INTO managed_workflow(
+           id,repo_id,package_digest,repo_config_digest,baseline_commit,baseline_source,
+           worktree_root,request,scope_paths,external_issue,completion_target,status
+         )
+         SELECT $1,repo_id,package_digest,repo_config_digest,baseline_commit,baseline_source,
+                worktree_root,'replan child',scope_paths,NULL,completion_target,'READY'
+         FROM managed_workflow WHERE id=$2`,
+        [childWfId, wfC],
+      )
+      return inheritWorkflowObligationLedgerInTx(c, {
+        parentWorkflowId: wfC,
+        childWorkflowId: childWfId,
+        childCompletionTarget: 'branch_ready',
+        fallbackTitle: 'replan child',
+        tickets: replanWith16.tickets,
+        nodesByKey: new Map([['full-node', '00000000-0000-4000-8000-000000000510']]),
+        reason: 'test_inheritance',
+      })
+    })
+    expect(inherited.obligations.filter((o) => o.status === 'ACTIVE')).toHaveLength(16)
+
+    // 先按 ledger_revision=2 为条目 1..15 绑定验证证据，随后注入正文修订（保留 1..15，新增条目 17）与可信评论（新增条目 18）
+    const projC = await getManagedWorkflowProjection(wfC)
+    const nodeFull = projC.ok ? projC.value.nodes[0] : undefined
+    expect(nodeFull).toBeDefined()
+    const ledgerBeforeEdit = await queryWorkflowObligationLedger(wfC)
+    if (!ledgerBeforeEdit.ok || nodeFull === undefined) throw new Error('expected ledgerBeforeEdit')
+    const first15Ids = ledgerBeforeEdit.value.obligations.slice(0, 15).map((o) => o.obligation_id)
+    const evAccepted = await asRole('keel_control', async (c) => {
+      await insertWorkflowEvidence(c, {
+        workflow_id: wfC,
+        graph_version: 2,
+        node_id: nodeFull.id,
+        stage: 'verify',
+        input_commit: baselineCommit,
+        diff_digest: 'd'.repeat(64),
+        stage_digest: 'e'.repeat(64),
+        branch: '',
+        target_digest: 'f'.repeat(64),
+        result_digest: 'c'.repeat(64),
+        evidence_digest: 'a'.repeat(64),
+        result: { ok: true },
+        evidence: { verified: 15 },
+      })
+      return recordObligationEvidenceInTx(c, {
+        workflowId: wfC,
+        nodeId: nodeFull.id,
+        nodeKey: nodeFull.node_key,
+        obligationIds: first15Ids,
+        stage: 'verify',
+        commitSha: baselineCommit,
+        evidenceDigest: 'a'.repeat(64),
+        evidenceLedgerRevision: ledgerBeforeEdit.value.ledger_revision,
+        verifiedAt: new Date().toISOString(),
+      })
+    })
+    expect(evAccepted.acceptedIds).toHaveLength(15)
+
+    // 正文修订：保留前 16 条，新增第 17 条
+    await asRole('keel_control', async (c) => {
+      const nodes = (
+        await c.query(
+          'SELECT * FROM managed_workflow_node WHERE workflow_id=$1 AND graph_version=2',
+          [wfC],
+        )
+      ).rows
+      await applySourceRevisionToObligationLedgerInTx(c, {
+        workflowId: wfC,
+        completionTarget: 'branch_ready',
+        fallbackTitle: '多阶段交付任务',
+        bodyRevision: 1,
+        sanitizedBody: `${reqC}\n- [ ] 核心交付条目 17（修订新增）`,
+        author: 'maintainer',
+        nodes,
+        now: new Date().toISOString(),
+      })
+      await applyTrustedCommentToObligationLedgerInTx(c, {
+        workflowId: wfC,
+        completionTarget: 'branch_ready',
+        fallbackTitle: '多阶段交付任务',
+        commentId: 9901,
+        sanitizedBody: '- [ ] 维护者评论补充条款 18',
+        author: 'maintainer',
+        nodes,
+        now: new Date().toISOString(),
+      })
+    })
+    const ledgerAfterRevision = await queryWorkflowObligationLedger(wfC)
+    if (!ledgerAfterRevision.ok) throw new Error(ledgerAfterRevision.error.detail)
+    const added17 = ledgerAfterRevision.value.obligations.find((o) =>
+      o.text.includes('核心交付条目 17（修订新增）'),
+    )
+    const added18 = ledgerAfterRevision.value.obligations.find((o) =>
+      o.text.includes('维护者评论补充条款 18'),
+    )
+    if (added17 === undefined || added18 === undefined) {
+      throw new Error('expected added17 and added18')
+    }
+    expect(added17.min_valid_ledger_revision).toBeGreaterThan(
+      ledgerBeforeEdit.value.ledger_revision,
+    )
+    // 未修改的前 15 条仍保留 SATISFIED；用旧版本 ledger_revision 试图核销新增的 17/18 号项必须被拒绝！
+    expect(ledgerAfterRevision.value.satisfied_count).toBe(15)
+    const lateOldReceipt = await asRole('keel_control', (c) =>
+      recordObligationEvidenceInTx(c, {
+        workflowId: wfC,
+        nodeId: nodeFull.id,
+        nodeKey: nodeFull.node_key,
+        obligationIds: [added17.obligation_id, added18.obligation_id],
+        stage: 'verify',
+        commitSha: baselineCommit,
+        evidenceDigest: 'b'.repeat(64),
+        evidenceLedgerRevision: ledgerBeforeEdit.value.ledger_revision,
+        verifiedAt: new Date().toISOString(),
+      }),
+    )
+    expect(lateOldReceipt.acceptedIds).toEqual([])
+    expect(lateOldReceipt.rejectedStaleIds).toEqual([added17.obligation_id, added18.obligation_id])
+
+    // 3. 类 D：无 checklist 纯正文分段抽取出可观察需求义务（直接直通，也不用标题笼统兜底）
+    const reqD = [
+      '## 实现目标',
+      '系统需要在用户上传导出任务后生成唯一追踪号并持久化任务状态。当后台导出服务重启时自动恢复未完成作业并补发完成通知。',
+      '',
+      '## 示例参考',
+      '例如订单号 ORD-1001 仅用于演示说明。',
+    ].join('\n')
+    const createdD = await createManagedWorkflow(seeded.repoId, advisoryPath, reqD, {
+      scopePaths: ['src/app'],
+      worktreeRoot: join(seeded.worktreeRoot, 'obl-d'),
+      externalIssue: 'acme/widget#5103',
+    })
+    if (!createdD.ok) throw new Error(createdD.error.detail)
+    const ledgerD = await queryWorkflowObligationLedger(createdD.value)
+    if (!ledgerD.ok) throw new Error(ledgerD.error.detail)
+    expect(ledgerD.value.obligations.map((o) => o.origin)).toEqual(['prose_clause', 'prose_clause'])
+    expect(ledgerD.value.obligations.some((o) => o.text.includes('ORD-1001'))).toBe(false)
   })
 })
