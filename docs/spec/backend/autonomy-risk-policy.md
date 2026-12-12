@@ -1,6 +1,6 @@
 # 后端规范 · Autonomy First 风险授权与人工停止点治理（`#362` / `#363`）
 
-> 本文描述当前 `jstack managed` 运行时的风险授权边界、高自治预设（`high_autonomy`）与全部人工停止点分类台账；架构决策背景见 [ADR-0023](../../adr/0023-autonomy-first-runtime.md)。
+> 本文描述当前 `jstack managed` 运行时的风险授权边界、高自治预设（`high_autonomy`）与全部人工停止点分类台账；架构决策背景见 [ADR-0023](../../adr/0023-autonomy-first-runtime.md)，跨层可追溯停机规则清单见 [停机规则全量台账](./stop-rule-catalog.md)。
 
 ---
 
