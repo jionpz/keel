@@ -586,12 +586,10 @@ export async function prepareScopeExpansionDecisionInTx(
     outsideWorkflow.length === 0 &&
     protectedPaths.length === 0
   ) {
-    const conflicts = await findParallelActiveScopeConflictsInTx(
-      c,
-      task.repo_id,
-      task.id,
-      addedPaths,
-    )
+    const conflicts =
+      repoBinding?.autonomy_preset === 'high_autonomy'
+        ? []
+        : await findParallelActiveScopeConflictsInTx(c, task.repo_id, task.id, addedPaths)
     if (conflicts.length > 0) {
       const conflictSummary = conflicts
         .slice(0, 4)
