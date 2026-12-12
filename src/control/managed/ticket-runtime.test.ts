@@ -1701,7 +1701,7 @@ describe('managed ticket runtime', () => {
     const sections = contexts.get('execute')?.sections ?? []
     const guidance = sections.find((entry) => entry.id === 'verify_rework')?.content ?? ''
     expect(guidance).toContain(`上一轮 verify 在提交 ${failedCommit} 上运行完整检查，有 1 条未通过`)
-    expect(guidance).toContain('已用 0/3 轮代码返工')
+    expect(guidance).toContain('已用 0 轮代码返工')
     expect(guidance).toContain('修复根因并提交新 commit')
     expect(guidance).toContain('不是代码造成')
     expect(guidance).toContain('先判断失败原因，再决定做什么')
@@ -2147,7 +2147,7 @@ describe('managed ticket runtime', () => {
     const sections = contexts.get('execute')?.sections ?? []
     const guidance = sections.find((entry) => entry.id === 'verify_rework')?.content ?? ''
     expect(guidance).toContain(`上一轮 verify 在提交 ${failedCommit} 上运行完整检查，有 1 条未通过`)
-    expect(guidance).toContain('已用 0/3 轮代码返工')
+    expect(guidance).toContain('已用 0 轮代码返工')
     expect(guidance).toContain('修复根因并提交新 commit')
     expect(guidance).toContain('不是代码造成')
     expect(guidance).toContain('先判断失败原因，再决定做什么')

@@ -1009,7 +1009,8 @@ async function runClaimedManagedTicket(
     const protocolBudget = readProtocolRecoveryBudget(claim.task.handoff)
     const canAutoRecoverReceipt =
       recoverableCommit &&
-      protocolBudget.count < protocolBudget.limit &&
+      (repoBinding?.autonomy_preset === 'high_autonomy' ||
+        protocolBudget.count < protocolBudget.limit) &&
       claim.attempt < claim.task.max_attempts
 
     const nextPause = canAutoRecoverReceipt ? false : requestedPause

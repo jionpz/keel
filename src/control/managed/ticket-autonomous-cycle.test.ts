@@ -694,7 +694,15 @@ describe('protocol 2.0 default autonomous cycle', () => {
     expect(blockedTask.ok && blockedTask.value.last_error).toContain('SCOPE_VIOLATION')
   })
 
-  it('combines parallel verify failure and review rework findings into a single rework round', async () => {
+  const cases = [
+    { prior: 0 },
+    { prior: 3 },
+    { prior: 8 },
+    { prior: 3, blocked: 'stale' },
+    { prior: 3, blocked: 'repeat' },
+    { prior: 3, blocked: 'budget' },
+  ]
+  it.each(cases)('并行返工 %j', async ({ prior, blocked }) => {
     const seeded = await seedRepoAndWorkflow({
       protocolVersion: '2.0',
       completionTarget: 'branch_ready',
@@ -737,7 +745,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         }
         if (input.stage === 'verify') {
           const current = await head(input.workspace_path)
-          const pass = executeRound >= 2
+          const pass = executeRound >= 2 && blocked !== 'repeat'
           return okUsage({
             usage: ZERO_USAGE,
             output: {
@@ -745,7 +753,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
               stage: 'verify',
               status: 'completed',
               summary: pass ? 'all green' : 'unit test failed',
-              worktree_head: current,
+              worktree_head: blocked === 'stale' ? input.baseline_commit : current,
               checks: [
                 {
                   command: 'npm test',
@@ -761,7 +769,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         const current = await head(input.workspace_path)
         const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
         if (!digest.ok) throw new Error(digest.error.detail)
-        const pass = executeRound >= 2
+        const pass = executeRound >= 2 && blocked !== 'repeat'
         return okUsage({
           usage: ZERO_USAGE,
           output: {
@@ -779,7 +787,10 @@ describe('protocol 2.0 default autonomous cycle', () => {
                       id: 'F-1',
                       severity: 'high',
                       disposition: 'open',
-                      summary: 'src/calc.ts: missing null guard',
+                      summary:
+                        executeRound === 1
+                          ? 'src/calc.ts: missing null guard'
+                          : 'src/calc.ts:   missing null guard ',
                       reason: 'edge case throws TypeError',
                     },
                   ],
@@ -795,22 +806,44 @@ describe('protocol 2.0 default autonomous cycle', () => {
     const taskId = proj.value.nodes[0]?.ticket_task_id
     if (!taskId) throw new Error('missing task')
 
+    if (prior > 0) {
+      await asOwner((c) =>
+        c.query('UPDATE managed_ticket_task SET rework_count=$2,max_attempts=$3 WHERE id=$1', [
+          taskId,
+          prior,
+          blocked === 'budget' ? 1 : blocked === 'repeat' ? 5 : 2,
+        ]),
+      )
+    }
     // Round 1: execute -> parallel verify (fails) + review (rework) -> combined single rework!
     const round1 = await tickManagedTicket(worker, taskId)
+    if (blocked === 'stale' || blocked === 'budget') {
+      const stopped = await getManagedTicket(taskId)
+      if (!stopped.ok) throw new Error(stopped.error.detail)
+      expect(stopped.value.status).toBe('PAUSED')
+      expect(stopped.value.rework_count).toBe(prior)
+      if (blocked === 'stale') expect(stopped.value.last_error).toContain('STALE_EVIDENCE')
+      return
+    }
     expect(round1.ok && round1.value?.status).toBe('READY')
     const afterRound1 = await getManagedTicket(taskId)
     if (!afterRound1.ok) throw new Error(afterRound1.error.detail)
     expect(afterRound1.value.current_stage).toBe('execute')
-    expect(afterRound1.value.rework_count).toBe(1)
+    expect(afterRound1.value.rework_count).toBe(prior + 1)
 
     // Round 2: execute fixes both -> parallel verify + review pass -> deterministic land -> DONE!
     const round2 = await tickManagedTicket(worker, taskId)
+    if (blocked === 'repeat') {
+      expect(round2.ok && round2.value?.status).toBe('PAUSED')
+      expect(executeRound).toBe(2)
+      return
+    }
     expect(round2.ok && round2.value?.status).toBe('DONE')
     expect(secondExecuteSawVerifyRework).toBe(true)
     expect(secondExecuteSawReviewFinding).toBe(true)
     const afterRound2 = await getManagedTicket(taskId)
     if (!afterRound2.ok) throw new Error(afterRound2.error.detail)
-    expect(afterRound2.value.rework_count).toBe(1)
+    expect(afterRound2.value.rework_count).toBe(prior + 1)
     expect(afterRound2.value.attempts).toBe(2)
   })
 

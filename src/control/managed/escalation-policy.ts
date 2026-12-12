@@ -1278,8 +1278,10 @@ export function evaluateHumanReevalTrigger(input: {
   readonly maxReevals?: number
   readonly hasHumanConfirmed?: boolean
   readonly maxDeterministicRechecks?: number
+  readonly highAutonomy?: boolean
   readonly deterministicCooldownMs?: number
 }): HumanReevalTriggerMode {
+  if (input.hasHumanConfirmed === true) return 'none'
   const maxReevals = input.maxReevals ?? MAX_HUMAN_REEVALS_PER_REQUEST
   const prior = input.prior
   if (prior === null || prior.request_id !== input.requestId) {
@@ -1302,17 +1304,10 @@ export function evaluateHumanReevalTrigger(input: {
     }
     return 'none'
   }
-  if (input.hasHumanConfirmed === true) {
-    return 'none'
-  }
   const deterministicCount = prior.deterministic_recheck_count ?? 0
   const maxDeterministic =
     input.maxDeterministicRechecks ?? MAX_DETERMINISTIC_FACT_RECHECKS_PER_REQUEST
-  if (deterministicCount >= maxDeterministic) {
-    return 'none'
-  }
-  const seen = new Set(prior.seen_fact_fingerprints ?? [])
-  if (prior.fact_epoch_tag === input.factEpochTag || seen.has(input.factEpochTag)) {
+  if (!input.highAutonomy && deterministicCount >= maxDeterministic) {
     return 'none'
   }
   const lastDeterministicMs = parseMs(prior.last_deterministic_recheck_at ?? null)
@@ -1321,6 +1316,18 @@ export function evaluateHumanReevalTrigger(input: {
   if (lastDeterministicMs !== null && nowMs !== null && nowMs - lastDeterministicMs < cooldownMs) {
     return 'none'
   }
+  // 新委托需要按新权限重新判定。只有事实变化时仍限于确定性复查。
+  if (
+    input.highAutonomy &&
+    (prior.repo_config_tag !== input.repoConfigTag ||
+      prior.policy_epoch_tag !== input.policyEpochTag)
+  )
+    return 'full_reeval'
+  if (
+    prior.fact_epoch_tag === input.factEpochTag ||
+    prior.seen_fact_fingerprints?.includes(input.factEpochTag)
+  )
+    return 'none'
   return 'deterministic_fact_recheck'
 }
 

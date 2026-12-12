@@ -78,7 +78,7 @@ outbox 并撤销 `VALID` permit。详细约束见
 
 `review` 有 open finding 时回 `execute`。`verify` 失败须有符合
 [恢复策略](spec/backend/ticket-execution.md#4-阶段门禁)的证据才能回 `execute`。
-review 回退和接纳的实际代码修复共用三轮上限。同一提交最多派发一次定向返工。
+review 回退和接纳的实际代码修复默认共用三轮上限。高自治协议 2.0 的并行评审发现新问题时可继续返工。同一提交最多派发一次定向返工。
 失败证据留在阶段记录，相关尝试收到脱敏、限长的摘录。新提交会改变 verify 和 review
 的证据绑定。升级前记录为 `REWORK` 的 verify 回退继续沿用原有恢复规则。
 managed XS/S 同样经过 review。

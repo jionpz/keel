@@ -682,6 +682,7 @@ export async function tryReevaluateWaitingHuman(
       factEpochTag: ctx.factEpochTag,
       nowIso: now,
       hasHumanConfirmed,
+      highAutonomy: ctx.repoBinding?.autonomy_preset === 'high_autonomy',
     })
     if (triggerMode === 'none') {
       if (priorReeval !== null) {

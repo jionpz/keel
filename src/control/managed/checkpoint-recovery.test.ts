@@ -26,6 +26,7 @@ import {
   type HumanEscalationReevalState,
 } from './escalation-policy.js'
 import { applyManagedRecovery, diagnoseManagedRecovery } from './recovery-diagnosis.js'
+import { loadEscalationContextInTx } from './supervisor-human-reeval.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { adoptManagedTicketCommitInTx } from './ticket-resume.js'
 import {
@@ -183,7 +184,7 @@ beforeEach(async () => {
 afterAll(closePool)
 
 describe('execute checkpoint decoupling, stale decision recheck, and controlled recovery (#397)', () => {
-  it('execute 提交但回执损坏后记录 checkpoint 且 output_commit 仍为空，并在后续 tick 自动恢复到 verify -> land（rework_count=0）', async () => {
+  it.each([0, 2, 3, 12])('已恢复 %i 次仍可核验干净提交并交付', async (count) => {
     const dir = await mkdtemp(join(tmpdir(), 'keel-cp-recover-'))
     const fixture = await initGitFixture(dir)
     const repoId = await setupHighAutonomyRepo(fixture)
@@ -194,6 +195,14 @@ describe('execute checkpoint decoupling, stale decision recheck, and controlled 
       title: 'execute 回执损坏 checkpoint 自动恢复',
     })
 
+    if (count > 0) {
+      await asOwner((c) =>
+        c.query(
+          "UPDATE managed_ticket_task SET handoff = COALESCE(handoff, '{}'::jsonb) || $2::jsonb WHERE id=$1",
+          [taskId, JSON.stringify({ protocol_recovery: { count, limit: 3 } })],
+        ),
+      )
+    }
     let executeCalls = 0
     const badExecuteWorker: ManagedTicketWorker = {
       harness: 'claude-code',
@@ -534,7 +543,7 @@ describe('execute checkpoint decoupling, stale decision recheck, and controlled 
     expect(afterCpDrift.ok).toBe(false)
   })
 
-  it('超过 3 次重估上限的陈旧技术等待在事实升级时零 LLM 确定性恢复，且不因 checkUpdatedAt 抖动也不覆盖 human_confirmed/owner_only', async () => {
+  it.each([0, 9, 10, 21])('已确定性复查 %i 次仍可零模型恢复，保护人工裁决', async (count) => {
     // 1. 纯策略属性单元测试：checkUpdatedAt 不参与 factEpochTag，exceeding 3 reevals 只放行未见过的 factEpochTag 且受冷却约束
     const baseFacts = {
       controlGeneration: 2,
@@ -592,6 +601,37 @@ describe('execute checkpoint decoupling, stale decision recheck, and controlled 
         nowIso: NOW,
       }),
     ).toBe('deterministic_fact_recheck')
+
+    const trigger = {
+      prior: { ...priorState, deterministic_recheck_count: count },
+      requestId: priorState.request_id,
+      repoConfigTag: 'repo-1',
+      policyEpochTag: 'pol-1',
+      factEpochTag: upgradedTag,
+      nowIso: NOW,
+      highAutonomy: true,
+    }
+    expect(evaluateHumanReevalTrigger(trigger)).toBe('deterministic_fact_recheck')
+    expect(evaluateHumanReevalTrigger({ ...trigger, highAutonomy: false })).toBe(
+      count < 10 ? 'deterministic_fact_recheck' : 'none',
+    )
+    expect(evaluateHumanReevalTrigger({ ...trigger, factEpochTag: tag1 })).toBe('none')
+    expect(
+      evaluateHumanReevalTrigger({ ...trigger, factEpochTag: tag1, policyEpochTag: 'pol-2' }),
+    ).toBe('full_reeval')
+    expect(evaluateHumanReevalTrigger({ ...trigger, hasHumanConfirmed: true })).toBe('none')
+    expect(
+      evaluateHumanReevalTrigger({
+        ...trigger,
+        prior: { ...trigger.prior, seen_fact_fingerprints: [upgradedTag] },
+      }),
+    ).toBe('none')
+    expect(
+      evaluateHumanReevalTrigger({
+        ...trigger,
+        prior: { ...trigger.prior, last_deterministic_recheck_at: NOW },
+      }),
+    ).toBe('none')
 
     // TTL 防误伤测试：纯技术 recovery 给 24h TTL，而 redline / approval / owner_only 不自动设过期时间
     expect(
@@ -697,6 +737,7 @@ describe('execute checkpoint decoupling, stale decision recheck, and controlled 
         c,
       )
       if (!reqTech.ok) throw reqTech.error
+      const ctx = await loadEscalationContextInTx(c, techTask.value, reqTech.value, NOW)
       await c.query(
         `UPDATE managed_ticket_task
          SET status='WAITING_HUMAN', pending_decision_id=$2, pending_decision_revision=$3,
@@ -713,11 +754,12 @@ describe('execute checkpoint decoupling, stale decision recheck, and controlled 
               human_reeval: {
                 request_id: reqTech.value.id,
                 last_evaluated_revision: 1,
-                repo_config_tag: 'old-repo-tag',
-                policy_epoch_tag: 'old-policy-tag',
+                repo_config_tag: ctx.repoConfigTag,
+                policy_epoch_tag: ctx.policyEpochTag,
                 fact_epoch_tag: 'old-fact-tag',
                 sql_epoch_tag: 'stale-sql-epoch',
                 reeval_count: 3,
+                deterministic_recheck_count: count,
                 last_evaluated_at: '2026-12-07T00:00:00.000Z',
                 recheck_after: null,
                 last_attribution: 'missing_or_denied_authority',
@@ -787,6 +829,7 @@ describe('execute checkpoint decoupling, stale decision recheck, and controlled 
                 fact_epoch_tag: 'old',
                 sql_epoch_tag: 'stale-sql-epoch',
                 reeval_count: 3,
+                deterministic_recheck_count: count,
                 last_evaluated_at: '2026-12-07T00:00:00.000Z',
                 recheck_after: null,
                 last_attribution: 'real_business_tradeoff',
@@ -817,6 +860,14 @@ describe('execute checkpoint decoupling, stale decision recheck, and controlled 
     expect(techAfter.value.status).toBe('READY')
     expect(techAfter.value.current_stage).toBe('verify')
     expect(techAfter.value.pending_decision_id).toBeNull()
+
+    const events = await asOwner((c) =>
+      c.query(
+        "SELECT payload FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedHumanEscalationReevaluated'",
+        [tech.taskId],
+      ),
+    )
+    expect(events.rows.map((row) => row.payload.deterministicRecheck)).toEqual([true])
 
     const supOwner = await tickTianwenSupervisor(
       { decide: countingDecide, now: () => NOW },

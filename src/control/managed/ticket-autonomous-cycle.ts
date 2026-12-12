@@ -45,6 +45,7 @@ import {
   type ManagedTicketStageWorker,
   type ManagedTicketTickResult,
   type ManagedTicketWorker,
+  openFindingEntries,
   openFindings,
   pauseForDecision,
   pauseTicketWithError,
@@ -855,6 +856,21 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     .filter((record) => record.status === 'REWORK')
     .flatMap((record) => openFindings(record.result))
 
+  // 高自治下，旧返工计数不能拒绝新发现；已处理过的相同意见仍走原有防循环路径。
+  const highAutonomy = repoBinding?.autonomy_preset === 'high_autonomy'
+  const findingKeys = (result: unknown) =>
+    openFindingEntries(result).map(({ summary, reason }) =>
+      JSON.stringify([summary, reason].map((text) => text?.trim().replace(/\s+/g, ' '))),
+    )
+  const previousFindings = new Set(
+    previous
+      .filter((record) => record.status === 'REWORK')
+      .flatMap((record) => findingKeys(record.result)),
+  )
+  const mayRework = (result: unknown) =>
+    claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT ||
+    (highAutonomy && findingKeys(result).some((key) => !previousFindings.has(key)))
+
   const prepareBranch = async (
     stageName: 'verify' | 'review',
     stageDefinition: JstackTicketPackage['stages'][number],
@@ -1539,17 +1555,24 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       reviewForCombinedRework?.findings.some((f) => f.disposition === 'open') === true
     if (
       verificationFailed &&
+      verifyResult.status === 'completed' &&
+      after.value.head === inputCommit &&
+      after.value.branch === worktree.value.branch &&
+      (verifyResult.worktree_head === undefined ||
+        (await resolveCommit(claim.task.worktree_path, verifyResult.worktree_head)) ===
+          after.value.head) &&
       !isVerifyEnvMissingToolsFailure(failedVerifyChecks) &&
       reviewBranch !== null &&
       parsedReview !== null &&
       parsedReview.result.status === 'rework' &&
+      parsedReview.result.requested_action === undefined &&
       reviewForCombinedRework !== undefined &&
       hasCombinedReviewOpenFindings &&
       (await resolveCommit(claim.task.worktree_path, reviewForCombinedRework.reviewed_commit)) ===
         after.value.head &&
       reviewForCombinedRework.diff_digest === changedDiff.value &&
-      claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT &&
-      claim.attempt + 1 < claim.task.max_attempts
+      mayRework(parsedReview.result) &&
+      (highAutonomy ? claim.attempt : claim.attempt + 1) < claim.task.max_attempts
     ) {
       const reviewGate = await validateReviewStageResult({
         stageWorker: reviewBranch.stageWorker,
@@ -1579,7 +1602,11 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
           binding: verifyBinding,
           failure,
           history: [],
-          remaining: verifyRecoveryRemaining(claim),
+          // 已由实际发现确认需要返工，仍受本次派发剩余额度约束。
+          remaining: {
+            ...verifyRecoveryRemaining(claim),
+            code: claim.task.max_attempts - claim.attempt,
+          },
         })
         const verifyRecovery = { binding: verifyBinding, failure, selection }
         const verifyReworkEvidence = {
@@ -1987,7 +2014,7 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     const { finalResult, stageUsage, finalEvidence, elevatedUnavailable, reviewScopeDelta } =
       reviewGate.value
     const rework = finalResult.status === 'rework'
-    if (rework && claim.task.rework_count >= MANAGED_TICKET_REWORK_LIMIT) {
+    if (rework && !mayRework(finalResult)) {
       return failStage(
         claim,
         reviewBranch.stageId,
