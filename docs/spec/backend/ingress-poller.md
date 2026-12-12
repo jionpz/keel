@@ -64,7 +64,7 @@ keel register-repo <remoteUrl> --local-path <dir> --issue-label <name>
 // src/fact/github-provider.ts
 export interface ListedIssue { number; title; state; isPullRequest; labels; openBlockers?: number | null }
 export interface IssueList { issues: readonly ListedIssue[]; truncated: boolean }
-listOpenIssues(remoteUrl: string, label: string, opts?: { maxPages?: number }): Promise<Result<IssueList>>
+listOpenIssues(remoteUrl: string, label: string, opts?: { maxPages?: number; startPage?: number }): Promise<Result<IssueList>>
 export function issueUrlFor(parsed: ParsedRemote, number: number): string
 
 // src/ingress/poller.ts
@@ -132,7 +132,7 @@ export function cancelClosedIssue(task, issue, now): Promise<Result<CancelOutcom
 
 - `GET /repos/<slug>/issues?state=open&labels=<label>&sort=created&direction=asc&per_page=100&page=<n>`，
   按创建时间升序扫描（老单优先，避免新开 issue 把早期单长期压在队尾或挤出分页上限），一并过滤 `pull_request !== undefined`。
-- 不足 100 条即停；最多 `maxPages`（默认 10）页；触顶且末页仍满 → `truncated: true`。
+- 既无 `Link: rel="next"` 又不足 100 条即停；每次调用最多 `maxPages`（默认 10）页、支持 `startPage` 续扫；触顶且仍有下一页或末页仍满 → `truncated: true`。`scanOnce` 遇 `truncated: true` 会自动续扫后续分页窗口（最多 10 个窗口，跨页按 `number` 去重），避免早期未接单因分页上限饥饿漏接。
 - 跨页按 `number` 去重；label 用 `URLSearchParams` 编码，不手拼 query。
 - **空 label 直接拒绝**：GitHub 在 `labels=` 为空时会列出全部 open issue，等于跨过闸门。
 

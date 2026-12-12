@@ -877,4 +877,111 @@ describe('managed action gateway', () => {
     })
     expect(remoteAtH3.ok && remoteAtH3.value.headSha).toBe(h3)
   })
+
+  it('push_and_pr 已合并删分支但回执丢失入 UNCERTAIN：优先只读查远端 PR 直接核销且零重复推送 (#512)', async () => {
+    const seeded = await seedAction()
+    const claim = await claimActionOutbox(NOW)
+    if (claim === null) throw new Error('missing action claim')
+    const policies = await listDelegationPolicies(seeded.repoId)
+    const authorization = authorizeAction(actionRequestFor(seeded), policies)
+    if (!authorization.ok) throw new Error(authorization.reason)
+    const permit = await issuePermit(
+      claim,
+      authorization as Extract<ActionAuthorization, { ok: true }>,
+      NOW,
+    )
+    expect((await markActionExecuting(claim, permit, NOW)).ok).toBe(true)
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `UPDATE managed_action_outbox SET status='UNCERTAIN', last_error='lost receipt after remote merge' WHERE id=$1`,
+        [seeded.outboxId],
+      )
+      await c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', last_error='ACTION_UNCERTAIN: lost receipt' WHERE id=$1`,
+        [seeded.taskId],
+      )
+    })
+
+    // 远端分支因合并后删分支已不存在（push.inspect -> absent），但只读 PR 查询能找回已合并 PR #88
+    const findPr = vi.fn(async () =>
+      ok({ number: 88, url: 'https://example.test/pull/88', created: false }),
+    )
+    const createPr = vi.fn(async () =>
+      ok({ number: 99, url: 'https://example.test/pull/99', created: true }),
+    )
+    const real = new GitCliPushGateway(null)
+    const pushSpy = vi.spyOn(real, 'push')
+    const prGateway: PullRequestGateway = {
+      findExistingPullRequest: findPr,
+      createPullRequest: createPr,
+    }
+
+    const reconciled = await reconcileAction(seeded.outboxId, deps(real, prGateway, LATER))
+    expect(reconciled.ok).toBe(true)
+    expect(reconciled.ok && reconciled.value.status).toBe('SUCCEEDED')
+    expect(reconciled.ok && reconciled.value.prNumber).toBe(88)
+    expect(findPr).toHaveBeenCalledOnce()
+    expect(createPr).not.toHaveBeenCalled()
+    expect(pushSpy).not.toHaveBeenCalled()
+
+    const taskAfter = await getManagedTicket(seeded.taskId)
+    expect(taskAfter.ok && taskAfter.value.status).toBe('PR_OPENED')
+  })
+
+  it('UNCERTAIN 负向护栏：人工暂停或策略撤销后不得自动重排 PENDING 或唤醒任务 (#512)', async () => {
+    const manualSeed = await seedAction()
+    const c1 = await claimActionOutbox(NOW)
+    if (c1 === null) throw new Error('missing claim 1')
+    const pols1 = await listDelegationPolicies(manualSeed.repoId)
+    const auth1 = authorizeAction(actionRequestFor(manualSeed), pols1)
+    if (!auth1.ok) throw new Error(auth1.reason)
+    const p1 = await issuePermit(c1, auth1 as Extract<ActionAuthorization, { ok: true }>, NOW)
+    expect((await markActionExecuting(c1, p1, NOW)).ok).toBe(true)
+    await pauseManagedTicket(manualSeed.taskId, 'owner explicit pause before reconcile', LATER)
+    await asRole('keel_control', (c) =>
+      c.query(
+        `UPDATE managed_action_outbox SET status='UNCERTAIN', last_error='lost' WHERE id=$1`,
+        [manualSeed.outboxId],
+      ),
+    )
+
+    const real = new GitCliPushGateway(null)
+    const noRemotePr: PullRequestGateway = {
+      findExistingPullRequest: async () => ok(null),
+      createPullRequest: async () =>
+        ok({ number: 1, url: 'https://example.test/pull/1', created: true }),
+    }
+    const manualRec = await reconcileAction(manualSeed.outboxId, deps(real, noRemotePr, LATER))
+    expect(manualRec.ok).toBe(true)
+    expect(manualRec.ok && manualRec.value.status).toBe('FAILED')
+    const manualTask = await getManagedTicket(manualSeed.taskId)
+    expect(manualTask.ok && manualTask.value.status).toBe('PAUSED')
+    expect(manualTask.ok && manualTask.value.last_error).toContain('PAUSED:')
+
+    // 另一任务：委托策略撤销后 UNCERTAIN 亦禁止自动重排 PENDING
+    const revokedSeed = await seedAction()
+    const c2 = await claimActionOutbox(NOW)
+    if (c2 === null) throw new Error('missing claim 2')
+    const pols2 = await listDelegationPolicies(revokedSeed.repoId)
+    const auth2 = authorizeAction(actionRequestFor(revokedSeed), pols2)
+    if (!auth2.ok) throw new Error(auth2.reason)
+    const p2 = await issuePermit(c2, auth2 as Extract<ActionAuthorization, { ok: true }>, NOW)
+    expect((await markActionExecuting(c2, p2, NOW)).ok).toBe(true)
+    expect(
+      (await revokeDelegationPolicy(revokedSeed.policyId, 'owner-alice', 'revoke for audit', LATER))
+        .ok,
+    ).toBe(true)
+    await asRole('keel_control', (c) =>
+      c.query(
+        `UPDATE managed_action_outbox SET status='UNCERTAIN', last_error='lost' WHERE id=$1`,
+        [revokedSeed.outboxId],
+      ),
+    )
+
+    const revokedRec = await reconcileAction(revokedSeed.outboxId, deps(real, noRemotePr, LATER))
+    expect(revokedRec.ok).toBe(true)
+    expect(revokedRec.ok && revokedRec.value.status).toBe('FAILED')
+    const outboxAfterRevoke = await getActionOutbox(revokedSeed.outboxId)
+    expect(outboxAfterRevoke?.status).toBe('FAILED')
+  })
 })

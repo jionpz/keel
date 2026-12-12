@@ -42,6 +42,7 @@ import {
   type ManagedRedriveCandidate,
   type PollerDeps,
   type PollerIntakeVisibilityHooks,
+  type PollerListIssuesOptions,
   type PollerSignalSource,
   type PollIssueInput,
   type PollIssueOutcome,
@@ -553,7 +554,10 @@ export async function loadGithubRepos(): Promise<readonly RepoRow[]> {
 
 export interface PollerMainDeps {
   readonly listRepos?: () => Promise<readonly RepoRow[]>
-  readonly listIssues?: (repo: RepoRow) => Promise<Result<IssueList>>
+  readonly listIssues?: (
+    repo: RepoRow,
+    opts?: PollerListIssuesOptions,
+  ) => Promise<Result<IssueList>>
   readonly managedPreflight?: (repo: RepoRow) => Promise<Result<ManagedIngressConfig>>
   readonly managedWorkflowStatus?: (
     repoId: string,
@@ -663,7 +667,8 @@ export function createPollerDeps(options: BuildPollerRuntimeOptions): PollerDeps
     ...(maintain === undefined ? {} : { maintain }),
     listRepos,
     listIssues:
-      deps.listIssues ?? ((repo) => provider.listOpenIssues(repo.remote_url, repo.issue_label)),
+      deps.listIssues ??
+      ((repo, scanOpts) => provider.listOpenIssues(repo.remote_url, repo.issue_label, scanOpts)),
     managed: {
       preflight: deps.managedPreflight ?? ((repo) => managedIngressPreflight(repo)),
       workflowStatus: deps.managedWorkflowStatus ?? findManagedIssueWorkflowStatus,

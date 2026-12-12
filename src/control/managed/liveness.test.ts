@@ -34,11 +34,15 @@ import { CLAUDE_TOOL_INVENTORY_2_1_314 } from '../../execution/adapters/claude-c
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { JstackRoutePackage } from '../../generated/managed.js'
-import { sha256Text } from '../../shared/canonical-json.js'
+import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
-import { openDecisionRequestForTicket } from './decision-store.js'
+import {
+  listDelegationPolicies,
+  openDecisionRequestForTicket,
+  revokeDelegationPolicy,
+} from './decision-store.js'
 import {
   computeMeaningfulProgressFromRecords,
   evaluateTicketLiveness,
@@ -53,8 +57,10 @@ import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
 import { claimManagedTicketTask, withManagedTicketClaim } from './ticket-store.js'
 import { tickPendingTicketTianwen } from './ticket-tianwen.js'
 import { diffDigest } from './ticket-workspace.js'
+import { summarizeWorkflowNodes } from './workflow-archive.js'
 import {
   createManagedWorkflow,
+  getManagedWorkflowProjection,
   type ManagedWorkflowWorker,
   tickManagedWorkflow,
 } from './workflow-runtime.js'
@@ -1545,6 +1551,363 @@ describe('全生命周期活性策略与监督活性保证 (#373)', () => {
       const terminalProj = await asRole('keel_control', (c) => readTicketLivenessInTx(c, taskId))
       expect(terminalProj?.liveness_state).toBe('terminal')
       expect(terminalProj?.owner).toBe('none')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('#512 PR_READY 汇总、子票完成唤醒卡在 PAUSED 的父工作流、规划期孤儿唤醒与负向保护', async () => {
+    // 1. 纯函数 summarizeWorkflowNodes 遇到 PR_READY 节点必须返回 READY 而非 PAUSED
+    expect(
+      summarizeWorkflowNodes([
+        {
+          id: randomUUID(),
+          workflow_id: randomUUID(),
+          graph_version: 1,
+          node_key: 'n1',
+          ticket_id: 'T-1',
+          external_issue: null,
+          ticket_title: 'done child',
+          ticket_size: 'XS',
+          depends_on: [],
+          scope_paths: ['src'],
+          acceptance: ['ok'],
+          ticket_task_id: randomUUID(),
+          status: 'PR_READY',
+          base_commit: null,
+          worktree_path: null,
+          output_commit: null,
+          last_error: null,
+          created_at: NOW,
+          updated_at: NOW,
+        },
+      ]),
+    ).toEqual({ status: 'READY', lastError: null })
+
+    const dir = await mkdtemp(join(tmpdir(), 'keel-512-wf-'))
+    try {
+      const fixture = await initGitFixture(dir)
+      const repoId = await setupHighAutonomyRepo(fixture)
+      const gateway = new StubGitHubGateway(fixture.remote)
+      const pkg = fixtureRoutePackage({
+        completionTarget: 'branch_ready',
+      }) as unknown as JstackRoutePackage
+      const pkgPath = join(dir, 'route-pkg.json')
+      await writeFile(pkgPath, JSON.stringify(pkg))
+
+      const plan = fixtureRoutePlan('XS', 1)
+      const firstTicket = plan.tickets[0]
+      if (firstTicket === undefined) throw new Error('missing ticket in plan')
+      const fixedPlan = {
+        ...plan,
+        tickets: [{ ...firstTicket, scope_paths: ['src'] }],
+      }
+
+      const healthyCalls = 0
+      const wfWorker: ManagedWorkflowWorker = {
+        harness: 'claude-code',
+        toolInventory: [...CLAUDE_TOOL_INVENTORY_2_1_314],
+        verifyTimeoutMs: 5_000,
+        maxRunMs: 15_000,
+        pullRequests: gateway,
+        plan: async () => ({ ok: true, value: { output: fixedPlan, usage: ZERO_USAGE } }),
+        run: async ({ stage, baseline_commit, input_commit, workspace_path }) => {
+          if (stage === 'execute') {
+            await writeFile(join(workspace_path, 'src', 'index.ts'), 'export const value = 512\n')
+            await git(workspace_path, 'add', '-A')
+            await git(
+              workspace_path,
+              '-c',
+              'user.name=Keel Managed Executor',
+              '-c',
+              'user.email=keel-managed@invalid',
+              'commit',
+              '-m',
+              'feat: child done parent pause',
+            )
+            const head = await git(workspace_path, 'rev-parse', 'HEAD')
+            return {
+              ok: true,
+              value: {
+                usage: TEST_USAGE,
+                output: {
+                  schema_version: '1.0',
+                  stage: 'execute',
+                  status: 'completed',
+                  summary: 'done',
+                  commit: head,
+                  worktree_head: head,
+                },
+              },
+            }
+          }
+          if (stage === 'verify') {
+            return {
+              ok: true,
+              value: {
+                usage: TEST_USAGE,
+                output: {
+                  schema_version: '1.0',
+                  stage: 'verify',
+                  status: 'completed',
+                  summary: 'verified',
+                  worktree_head: input_commit,
+                  checks: [
+                    {
+                      command: 'git status --porcelain',
+                      exit_code: 0,
+                      passed: true,
+                      output_digest: sha256Text('clean'),
+                      output_excerpt: 'clean',
+                    },
+                  ],
+                },
+              },
+            }
+          }
+          if (stage === 'review') {
+            const diff = await diffDigest(workspace_path, baseline_commit, input_commit)
+            if (!diff.ok) throw new Error(diff.error.detail)
+            return {
+              ok: true,
+              value: {
+                usage: TEST_USAGE,
+                output: {
+                  schema_version: '1.0',
+                  stage: 'review',
+                  status: 'completed',
+                  summary: 'reviewed',
+                  review: {
+                    reviewed_commit: input_commit,
+                    diff_digest: diff.value,
+                    findings: [],
+                  },
+                },
+              },
+            }
+          }
+          return {
+            ok: true,
+            value: {
+              usage: TEST_USAGE,
+              output: {
+                schema_version: '1.0',
+                stage: 'land',
+                status: 'completed',
+                summary: 'landed',
+                land: {
+                  branch: await git(workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD'),
+                  commit: input_commit,
+                  action_intent: {
+                    kind: 'push_and_pr',
+                    remote: 'origin',
+                    pr_title: 'feat: 512',
+                    pr_body: 'test',
+                  },
+                },
+              },
+            },
+          }
+        },
+      }
+
+      // 2. 子票已完成但父单因历史 ACTION_UNCERTAIN 卡在 PAUSED，且节点卡在 FAILED -> 自动唤醒归档 DONE
+      const wfRes = await createManagedWorkflow(repoId, pkgPath, '子票完成父单归档恢复', {
+        scopePaths: ['src'],
+        worktreeRoot: fixture.worktreeRoot,
+      })
+      if (!wfRes.ok) throw wfRes.error
+      const wfId = wfRes.value
+      await tickManagedWorkflow(wfWorker, wfId, { inlineTicket: false })
+      await tickManagedWorkflow(wfWorker, wfId, { inlineTicket: false })
+      const taskRow = (
+        await asOwner((c) =>
+          c.query<{ id: string }>(
+            'SELECT ticket_task_id AS id FROM managed_workflow_node WHERE workflow_id=$1 AND ticket_task_id IS NOT NULL',
+            [wfId],
+          ),
+        )
+      ).rows[0]
+      if (taskRow === undefined) throw new Error('missing task')
+      for (let i = 0; i < 4; i++) {
+        await tickManagedTicket(wfWorker, taskRow.id)
+      }
+      const doneChild = await getManagedTicket(taskRow.id)
+      expect(doneChild.ok && doneChild.value.status).toBe('DONE')
+
+      // 人工制造卡在 PAUSED (ACTION_UNCERTAIN:) + 节点卡在 FAILED (ACTION_UNCERTAIN:) 的失联态
+      await asRole('keel_control', async (c) => {
+        await c.query(
+          `UPDATE managed_workflow_node SET status='FAILED', last_error='ACTION_UNCERTAIN: transient gateway pause' WHERE workflow_id=$1`,
+          [wfId],
+        )
+        await c.query(
+          `UPDATE managed_workflow SET status='PAUSED', last_error='ACTION_UNCERTAIN: transient gateway pause' WHERE id=$1`,
+          [wfId],
+        )
+      })
+      const woken = await tickManagedWorkflow(wfWorker, undefined, { inlineTicket: false })
+      expect(woken.ok).toBe(true)
+      expect(woken.ok && woken.value?.workflowId).toBe(wfId)
+      expect(woken.ok && woken.value?.status).toBe('DONE')
+
+      // 3. 规划期 PAUSED 孤儿在冷却期过后自动唤醒并建图 READY；人工 PAUSED_BY_USER 不被唤醒；健康 RUNNING 不被抢占
+      const wfOrphanRes = await createManagedWorkflow(repoId, pkgPath, '规划期 PAUSED 孤儿恢复', {
+        scopePaths: ['src'],
+        worktreeRoot: fixture.worktreeRoot,
+      })
+      const wfManualRes = await createManagedWorkflow(repoId, pkgPath, '人工暂停规划保护反例', {
+        scopePaths: ['src'],
+        worktreeRoot: fixture.worktreeRoot,
+      })
+      const wfHealthyRes = await createManagedWorkflow(repoId, pkgPath, '健康运行中保护反例', {
+        scopePaths: ['src'],
+        worktreeRoot: fixture.worktreeRoot,
+      })
+      if (!wfOrphanRes.ok || !wfManualRes.ok || !wfHealthyRes.ok)
+        throw new Error('wf create failed')
+      await asRole('keel_control', async (c) => {
+        await c.query(
+          `UPDATE managed_workflow SET status='PAUSED', last_error='PLAN_TRANSIENT: interrupted', updated_at=now() - interval '60 seconds' WHERE id=$1`,
+          [wfOrphanRes.value],
+        )
+        await c.query(
+          `UPDATE managed_workflow SET status='PAUSED', last_error='PAUSED_BY_USER: manual pause', updated_at=now() - interval '60 seconds' WHERE id=$1`,
+          [wfManualRes.value],
+        )
+        await c.query(
+          `UPDATE managed_workflow SET status='RUNNING', lease_token=$2, lease_until=now() + interval '5 minutes' WHERE id=$1`,
+          [wfHealthyRes.value, randomUUID()],
+        )
+      })
+      const orphanTick = await tickManagedWorkflow(wfWorker, undefined, { inlineTicket: false })
+      expect(orphanTick.ok && orphanTick.value?.workflowId).toBe(wfOrphanRes.value)
+      expect(orphanTick.ok && orphanTick.value?.status).toBe('READY')
+      // 显式人工暂停与健康 RUNNING 工作流未被认领抢占
+      expect(
+        await tickManagedWorkflow(wfWorker, wfManualRes.value, { inlineTicket: false }),
+      ).toEqual(ok(null))
+      expect(
+        await tickManagedWorkflow(wfWorker, wfHealthyRes.value, { inlineTicket: false }),
+      ).toEqual(ok(null))
+      expect(healthyCalls).toBe(0)
+
+      // 4. 等人竞态与已答复请求保护反例：WAITING_HUMAN 下已落盘拒绝决议时确定性收口 CANCELLED（不误唤醒 READY）
+      await tickManagedWorkflow(wfWorker, wfOrphanRes.value, { inlineTicket: false })
+      const raceTaskRow = (
+        await asOwner((c) =>
+          c.query<{ id: string }>(
+            'SELECT ticket_task_id AS id FROM managed_workflow_node WHERE workflow_id=$1 AND ticket_task_id IS NOT NULL',
+            [wfOrphanRes.value],
+          ),
+        )
+      ).rows[0]
+      if (raceTaskRow === undefined) throw new Error('missing race task')
+      const opened = await openDecisionRequestForTicket(
+        {
+          task_id: raceTaskRow.id,
+          repo_id: repoId,
+          stage: 'execute',
+          attempt: 1,
+          decision_key: 'ticket.race.reject',
+          kind: 'approval',
+          question: '竞态拒绝测试',
+          options: ['继续执行', '停止并取消任务'],
+          action_category: 'ticket.resume',
+          impact: {
+            environment: 'production',
+            reversibility: 'reversible',
+            affected_resources: ['src'],
+          },
+          workflow_digest: (await getManagedWorkflowProjection(wfOrphanRes.value)).ok
+            ? (
+                (await getManagedWorkflowProjection(wfOrphanRes.value)) as {
+                  ok: true
+                  value: { workflow: { package_digest: string } }
+                }
+              ).value.workflow.package_digest
+            : sha256Text('fallback'),
+          initial_status: 'WAITING_HUMAN',
+        },
+        NOW,
+      )
+      if (!opened.ok) throw opened.error
+      await asRole('keel_control', (c) =>
+        c.query(
+          `UPDATE managed_ticket_task SET status='WAITING_HUMAN', pending_decision_id=$2, pending_decision_revision=1 WHERE id=$1`,
+          [raceTaskRow.id, opened.value.id],
+        ),
+      )
+      // 模拟登记等待竞态：决议已落盘 RESOLVED，但 ticket 滞留在 WAITING_HUMAN
+      await asOwner(async (c) => {
+        const resDigest = sha256CanonicalJson({
+          request_id: opened.value.id,
+          request_revision: 1,
+          input_digest: opened.value.input_digest,
+          answer_option_id: 'option-2',
+          answer: '停止并取消任务',
+          actor: 'human:local-operator',
+          now: NOW,
+        })
+        await c.query(
+          `INSERT INTO managed_decision_resolution(
+             id, request_id, request_revision, input_digest, disposition,
+             answer_option_id, answer, rationale, evidence_grade, basis_refs, actor,
+             authority_refs, validity_conditions, memory_epoch, delegation_policy_id,
+             delegation_policy_version, context_digest, resolved_at
+           ) VALUES(
+             $1,$2,1,$3,'human_confirmed','option-2','停止并取消任务','竞态测试拒绝',
+             'E3','[]'::jsonb,'{"type":"human","authenticated_id":"local-operator"}'::jsonb,
+             '[]'::jsonb,'["human answer"]'::jsonb,$4,NULL,NULL,$5,$6
+           )`,
+          [
+            randomUUID(),
+            opened.value.id,
+            opened.value.input_digest,
+            opened.value.observed_memory_epoch ?? null,
+            resDigest,
+            NOW,
+          ],
+        )
+        await c.query(
+          `UPDATE managed_decision_request SET status='RESOLVED', updated_at=$2 WHERE id=$1 AND revision=1`,
+          [opened.value.id, NOW],
+        )
+      })
+      const raceRec = await tickTianwenSupervisor(
+        {
+          now: () => '2026-12-07T12:10:00.000Z',
+          decide: async () => {
+            throw new Error('已答复请求不得再触发 decide')
+          },
+        },
+        { taskId: raceTaskRow.id },
+      )
+      expect(raceRec.ok && raceRec.value?.status).toBe('CANCELLED')
+      const finalRaceTask = await getManagedTicket(raceTaskRow.id)
+      expect(finalRaceTask.ok && finalRaceTask.value.status).toBe('CANCELLED')
+
+      // 5. 策略撤销负向保护：规划期 PAUSED 在策略全部撤销后不被自动唤醒
+      const pols = await listDelegationPolicies(repoId)
+      for (const p of pols) {
+        if (p.revoked_at === undefined) {
+          await revokeDelegationPolicy(p.id, 'owner-alice', 'revoke all policies', NOW)
+        }
+      }
+      const wfRevokedRes = await createManagedWorkflow(repoId, pkgPath, '撤权规划暂停保护', {
+        scopePaths: ['src'],
+        worktreeRoot: fixture.worktreeRoot,
+      })
+      if (!wfRevokedRes.ok) throw wfRevokedRes.error
+      await asRole('keel_control', (c) =>
+        c.query(
+          `UPDATE managed_workflow SET status='PAUSED', last_error='PLAN_TRANSIENT: waiting', updated_at=now() - interval '60 seconds' WHERE id=$1`,
+          [wfRevokedRes.value],
+        ),
+      )
+      expect(
+        await tickManagedWorkflow(wfWorker, wfRevokedRes.value, { inlineTicket: false }),
+      ).toEqual(ok(null))
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

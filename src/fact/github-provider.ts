@@ -940,6 +940,19 @@ export class GitHubProvider
     return err(makeError('STALE_EVIDENCE', `无法核实目标分支是否包含 PR #${number} 的合并提交`))
   }
 
+  /**
+   * 按来源仓库、head 分支、base 分支与可选 `expectedHeadSha` 只读回查远端是否已存在对应 PR
+   * （含已合并且目标基线仍包含其合并提交的历史 PR）；不发起 `POST /pulls` 写请求。
+   */
+  async findExistingPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo | null>> {
+    if (!input.headBranch.startsWith('ai/')) {
+      return err(makeError('PERMISSION_DENIED', `只允许查询 ai/* 分支 PR,收到:${input.headBranch}`))
+    }
+    const parsed = parseRemoteUrl(input.remoteUrl)
+    if (!parsed.ok) return parsed
+    return this.findExistingPr(parsed.value, input)
+  }
+
   async createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>> {
     if (!input.headBranch.startsWith('ai/')) {
       return err(
@@ -2331,7 +2344,7 @@ export class GitHubProvider
   async listOpenIssues(
     remoteUrl: string,
     label: string,
-    opts: { readonly maxPages?: number } = {},
+    opts: { readonly maxPages?: number; readonly startPage?: number } = {},
   ): Promise<Result<IssueList>> {
     const trimmedLabel = label.trim()
     if (trimmedLabel === '') {
@@ -2346,6 +2359,10 @@ export class GitHubProvider
     if (!Number.isInteger(maxPages) || maxPages < 1) {
       return err(makeError('WORKSPACE_ERROR', `maxPages 必须是正整数，收到:${maxPages}`))
     }
+    const startPage = opts.startPage ?? 1
+    if (!Number.isInteger(startPage) || startPage < 1) {
+      return err(makeError('WORKSPACE_ERROR', `startPage 必须是正整数，收到:${startPage}`))
+    }
 
     const parsed = parseRemoteUrl(remoteUrl)
     if (!parsed.ok) return parsed
@@ -2355,8 +2372,9 @@ export class GitHubProvider
     /** 跨页按 number 去重；Map 保留首次出现的顺序 */
     const byNumber = new Map<number, ListedIssue>()
     let truncated = false
+    const endPage = startPage + maxPages - 1
 
-    for (let page = 1; page <= maxPages; page++) {
+    for (let page = startPage; page <= endPage; page++) {
       // URLSearchParams 负责编码 label 里的空格 / 中文 / 斜杠 —— 手拼 query 会在这里出错；
       // 按创建时间升序扫描（老单优先），避免新开 issue 把早期治理单长期压在尾部或挤出分页上限
       const query = new URLSearchParams({
@@ -2383,9 +2401,11 @@ export class GitHubProvider
         if (!byNumber.has(issue.value.number)) byNumber.set(issue.value.number, issue.value)
       }
 
-      // 不足一页 = 没有下一页。满页且已到上限 = 可能还有，如实标 truncated。
-      if (r.value.json.length < LIST_PAGE_SIZE) break
-      if (page === maxPages) truncated = true
+      // 既无 Link rel="next" 又不足一页 = 没有下一页。
+      if (!r.value.hasNextPage && r.value.json.length < LIST_PAGE_SIZE) break
+      if (page === endPage) {
+        truncated = r.value.hasNextPage || r.value.json.length >= LIST_PAGE_SIZE
+      }
     }
 
     return ok({ issues: [...byNumber.values()], truncated })
