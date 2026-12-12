@@ -919,6 +919,13 @@ export function classifyHumanRiskPure(
       reason: '命中保护路径、红线阈值或固定包 must_stop 红线',
     }
   }
+  if (actionCategory === 'external_irreversible') {
+    return {
+      risk: 'redline',
+      avoidable: false,
+      reason: '涉及外部不可逆副作用，需所有者显式批准',
+    }
+  }
   if (actionCategory === 'merge_pr.elevated_review') {
     return {
       risk: 'elevated_review',
@@ -971,6 +978,17 @@ export function classifyHumanRiskPure(
       risk: 'protocol_or_stall',
       avoidable: true,
       reason: '执行停滞或协议/工具错误升级人工',
+    }
+  }
+  if (
+    actionCategory === 'owner_budget' ||
+    actionCategory.startsWith('owner_decision') ||
+    combined.includes('OWNER_BUDGET_EXHAUSTED')
+  ) {
+    return {
+      risk: 'policy_revoked_or_missing',
+      avoidable: false,
+      reason: '涉及所有者预算上限或显式保留决策，需本人确认',
     }
   }
   if (combined.includes('撤销') || combined.includes('PERMISSION_DENIED')) {

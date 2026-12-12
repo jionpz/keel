@@ -107,12 +107,19 @@ function printRepoQueueStatus(
     const merges = autonomy.merged_original_issues.production_all_issues
     const mergeRate =
       merges.on_time_rate === null ? '无到期样本' : `${(merges.on_time_rate * 100).toFixed(1)}%`
+    const origAll = autonomy.original_issue_delivery.all_original_issues
+    const origAuth = autonomy.original_issue_delivery.authorized_original_issues
+    const fmtOrig = (r: { readonly rate: number | null }) =>
+      r.rate === null ? '样本不足' : `${(r.rate * 100).toFixed(1)}%`
     const rtId = readRuntimeIdentity()
     console.log(
       `  runtime: version=${rtId.version} commit=${rtId.sourceCommit?.slice(0, 8) ?? '—'} digest=${rtId.runtimeDigest ?? '—'} manifest=${rtId.manifestStatus}`,
     )
     console.log(
       `  production_issue_merges: on_time_unattended=${merges.on_time_unattended}/${merges.matured} (${mergeRate}) unmatured=${merges.unmatured}`,
+    )
+    console.log(
+      `  original_issues: all_due=${origAll.due_issues} on_time=${origAll.on_time_delivered}/${origAll.due_issues} (${fmtOrig(origAll.on_time_delivery_rate)}) unattended=${origAll.unattended_on_time_delivered}/${origAll.due_issues} (${fmtOrig(origAll.unattended_on_time_delivery_rate)}) | authorized_due=${origAuth.due_issues} on_time=${origAuth.on_time_delivered}/${origAuth.due_issues} unattended=${origAuth.unattended_on_time_delivered}/${origAuth.due_issues}`,
     )
     console.log(
       `  autonomy: verdict=${autonomy.verdict} scope=${autonomy.verdict_scope} release=${svc.target_release ?? '—'} certified=${svc.certified} authorized=${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(1)}%) interventions_per_100=${auth.human_interventions_per_100_tasks} stuck=${allStuck} actionable_human=${autonomy.actionable_human_items.length}`,

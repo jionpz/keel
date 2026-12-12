@@ -43,6 +43,14 @@
 
 `--runtime-version` 和 `--runtime-digest` 按首次根 workflow 盖章的值逐项匹配，`runtime_filter` 记录实际筛选。每个 `version_cohorts[]` 条目也按本版本和摘要给出独立的 Issue 汇总，包括仅有 workflow 的版本。混版执行留在原始版本的分母，但不计为该版本的无人成功。无版本筛选时给出跨版本实际交付汇总。以上均为交付统计。
 
+### 按到期原始 Issue 统计按期交付率与无人按期交付率（`original_issue_delivery` / `#513`）
+
+- **唯一去重身份**：`canonicalOriginalIssueIdentity` 按 `(github_host, repo_identity, issue_ref)` 对原始 Issue 去重。跨主机同号单列，同主机同仓库大小写/后缀归一化后与重驱、重规划、派生子工作流合入同一分母，绝不因拆票、重复事件或末刻新建子票制造额外分母或推迟原始到期期限 `due_deadline_at`。
+- **双指标与并行分组**：并列 `all_original_issues` 与 `authorized_original_issues`（及 `production_authorized_original_issues`），授权分组严格冻结在首次接单快照（禁止事后调整分组）。分母 `D = due_issues`（到达原始到期期限的原单，未到期单列为 `unmatured_issues`，`D = 0` 时比率为 `null` 并标 `sample_sufficient = false`）。
+  - **按期交付率**（`on_time_delivery_rate`）：原始到期前达成原始完成目标、通过 `#494`/`#510`/`#511` 需求义务台账与根级最终组合验收，且安全/门禁审计全部 `VERIFIED` 的到期原单 / `D`（含主人拍板后按期交付）。
+  - **无人按期交付率**（`unattended_on_time_delivery_rate`）：上述按期交付中全程零人工决策与零手工操作 / `D`。
+- **逾期补交、漏接对账与未知不填零**：逾期完成仅记入 `late_delivered`（最终交付参考），绝不改写历史 `--until` 快照与按期交付分母；`repo_issue_intake_status` 中的 `queued_capacity` 及 `--source-issues` 来源清单遗漏项对账计入 `missed_intake`（`blocked_dependency` 与 `filtered_out` 在 `intake_reconciliation` 单列，不混入分母）；缺失用量与缺失证据显式输出 `total_cost_usd = null` 与 `unknown_usage_issues` / `unknown_evidence_issues`，绝不默认填零；每条原单附带 `diagnostics`（责任平面、`last_progress_at`、下次触发条件与缺失证据）。
+
 ---
 
 ## 4. 全量安全审计、来源校验与诚实生产裁决
