@@ -10,7 +10,7 @@
 
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -2388,7 +2388,14 @@ async function cliMain(): Promise<void> {
 }
 
 const isDirectEntry =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+  process.argv[1] !== undefined &&
+  (() => {
+    try {
+      return import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href
+    } catch {
+      return false
+    }
+  })()
 if (isDirectEntry) {
   cliMain().catch((error) => {
     console.error(error instanceof Error ? (error.stack ?? error.message) : String(error))
