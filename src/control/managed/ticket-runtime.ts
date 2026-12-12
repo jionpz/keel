@@ -1227,10 +1227,10 @@ async function runClaimedManagedTicket(
           outcomeProvenance,
         )
 
-  const after = await inspectTicketWorktree(claim.task.worktree_path)
+  let after = await inspectTicketWorktree(claim.task.worktree_path)
   if (!after.ok)
     return failStage(claim, stageId, after.error.kind, stageUsage, true, after.error.detail)
-  const changedDiff = await diffDigest(
+  let changedDiff = await diffDigest(
     claim.task.worktree_path,
     claim.task.baseline_commit,
     after.value.head,
@@ -1298,7 +1298,7 @@ async function runClaimedManagedTicket(
       (result.decision.impact.environment === 'local' ||
         result.decision.impact.environment === 'test')) ||
       (result.status === 'completed' && result.commit !== undefined))
-  const effectiveResult: ManagedTicketStageResult =
+  let effectiveResult: ManagedTicketStageResult =
     autoProvenFlakeReverify && result.status === 'blocked'
       ? {
           schema_version: '1.0',
@@ -1319,7 +1319,7 @@ async function runClaimedManagedTicket(
     fallbackHarnessId: plan.value.harness,
     ...(outcomeProvenance === undefined ? {} : { provenance: outcomeProvenance }),
   })
-  const evidence = {
+  let evidence: Record<string, unknown> = {
     execution_identity: stageExecutionIdentity,
     git: {
       baseline_commit: claim.task.baseline_commit,
@@ -1420,6 +1420,46 @@ async function runClaimedManagedTicket(
     reconfirmedCommit = executeGate.value.reconfirmedCommit
     verifyReworkDelta = executeGate.value.verifyReworkDelta
     autoExpandExecuteScope = executeGate.value.autoExpandExecuteScope
+    if (executeGate.value.normalizedHead !== undefined) {
+      const { previousHeadSha, newHeadSha } = executeGate.value.normalizedHead
+      const refreshedDiff = await diffDigest(
+        claim.task.worktree_path,
+        claim.task.baseline_commit,
+        newHeadSha,
+      )
+      after = {
+        ...after,
+        value: { ...after.value, head: newHeadSha },
+      }
+      if (refreshedDiff.ok) {
+        changedDiff = refreshedDiff
+      }
+      if (effectiveResult.commit !== undefined || effectiveResult.worktree_head !== undefined) {
+        effectiveResult = {
+          ...effectiveResult,
+          ...(effectiveResult.commit === undefined ? {} : { commit: newHeadSha }),
+          ...(effectiveResult.worktree_head === undefined ? {} : { worktree_head: newHeadSha }),
+        }
+      }
+      const prevGit =
+        typeof evidence.git === 'object' && evidence.git !== null
+          ? (evidence.git as Record<string, unknown>)
+          : {}
+      evidence = {
+        ...evidence,
+        git: {
+          ...prevGit,
+          output_commit: newHeadSha,
+          diff_digest: changedDiff.ok ? changedDiff.value : (prevGit.diff_digest ?? null),
+        },
+        commit_metadata_normalized: {
+          previous_head_sha: previousHeadSha,
+          new_head_sha: newHeadSha,
+          tree_sha: executeGate.value.normalizedHead.treeSha,
+          repairs: executeGate.value.normalizedHead.repairs,
+        },
+      }
+    }
   }
   if (stage === 'verify') {
     const verifyGate = await validateVerifyStageResult({

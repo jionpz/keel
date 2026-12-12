@@ -279,6 +279,21 @@ export interface ManagedBranchCommitRecord {
 
 const CONVENTIONAL_HEADER_RE =
   /^(?<type>[a-z][a-z0-9-]*)(?:\((?<scope>[a-z0-9/_-]+)\))?:\s+(?<summary>.+)$/
+const TOLERANT_CONVENTIONAL_HEADER_RE =
+  /^(?<type>[A-Za-z][A-Za-z0-9-]*)(?:\(\s*(?<scope>[A-Za-z0-9/_-]+)\s*\))?\s*:\s*(?<summary>.+)$/
+const DEFAULT_CONVENTIONAL_TYPES = new Set([
+  'feat',
+  'fix',
+  'docs',
+  'refactor',
+  'test',
+  'chore',
+  'perf',
+  'build',
+  'ci',
+  'style',
+  'revert',
+])
 
 function sanitizeSingleLineText(raw: string, maxChars: number): string {
   const single = raw
@@ -287,6 +302,158 @@ function sanitizeSingleLineText(raw: string, maxChars: number): string {
     .trim()
   const chars = [...single]
   return chars.length <= maxChars ? single : chars.slice(0, maxChars).join('').trim()
+}
+
+function deterministicScopeFromFiles(
+  allowedScopes: readonly string[],
+  changedFiles: readonly string[],
+): string | null {
+  if (changedFiles.length === 0 || allowedScopes.length === 0) return null
+  const matching = allowedScopes.filter((scope) =>
+    changedFiles.every((file) => {
+      const normalized = file.replace(/^\/+/, '')
+      return (
+        normalized === scope ||
+        normalized.startsWith(`${scope}/`) ||
+        normalized.split('/').includes(scope)
+      )
+    }),
+  )
+  return matching.length === 1 ? (matching[0] ?? null) : null
+}
+
+function resolveDeterministicScope(
+  policy: RepoCommitPolicy,
+  rawScope: string | undefined,
+  options?: { readonly defaultScope?: string | null; readonly changedFiles?: readonly string[] },
+): string | null | undefined {
+  const scopes = policy.commit_scopes
+  if (rawScope !== undefined && rawScope !== '') {
+    if (scopes === undefined) return rawScope
+    if (scopes.includes(rawScope)) return rawScope
+    const lower = rawScope.toLowerCase()
+    const ciMatch = scopes.find((s) => s.toLowerCase() === lower)
+    return ciMatch ?? null
+  }
+  if (scopes === undefined && policy.commit_message_template?.includes('{scope}') !== true) {
+    return undefined
+  }
+  if (scopes !== undefined && scopes.length === 1) {
+    return scopes[0] ?? null
+  }
+  if (scopes !== undefined && options?.changedFiles !== undefined) {
+    const inferred = deterministicScopeFromFiles(scopes, options.changedFiles)
+    if (inferred !== null) return inferred
+  }
+  const def = options?.defaultScope?.trim()
+  if (def !== undefined && def !== '' && def !== '*') {
+    if (scopes === undefined || scopes.includes(def)) return def
+  }
+  return null
+}
+
+/**
+ * 确定性规范化提交/PR 标题元数据（格式清理、大小写规范、单一可判定 scope 补全与摘要收缩）：
+ * 仅在结果能通过仓库全部规则（`commitSubjectValidator`）时返回 `ok`；规则矛盾或无法唯一确定时诚实失败，不伪造通过。
+ */
+export function normalizeCommitSubjectForPolicy(
+  policy: RepoCommitPolicy,
+  rawSubject: string,
+  options?: {
+    readonly defaultScope?: string | null
+    readonly changedFiles?: readonly string[]
+    readonly maxLength?: number
+  },
+): Result<{
+  readonly subject: string
+  readonly changed: boolean
+  readonly fields?: CommitMessageFields
+}> {
+  const cleaned = rawSubject
+    .replace(/[\r\n\t\0]+/g, ' ')
+    .replace(/（\s*([A-Za-z0-9/_-]+)\s*）/g, '($1)')
+    .replace(/：/g, ': ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (cleaned === '') {
+    return err(commitMessageRejection('提交标题为空，无法规范化'))
+  }
+
+  const validator = commitSubjectValidator(policy)
+  if (validator === undefined) {
+    return ok({ subject: cleaned, changed: cleaned !== rawSubject })
+  }
+
+  const maxLength =
+    options?.maxLength ??
+    (policy.commit_message_template !== undefined
+      ? 100
+      : (policy.merge_commit_title_max_length ?? DEFAULT_MERGE_COMMIT_TITLE_MAX_LENGTH))
+  const summaryCap = policy.commit_message_template !== undefined ? 72 : maxLength
+
+  const match = TOLERANT_CONVENTIONAL_HEADER_RE.exec(cleaned)?.groups
+  if (match?.type === undefined || match.summary === undefined) {
+    return err(
+      commitMessageRejection(`标题 "${cleaned}" 不包含可确定规范化的 conventional type 前缀`),
+    )
+  }
+
+  const lowerType = match.type.toLowerCase()
+  const resolvedType =
+    policy.commit_types !== undefined
+      ? policy.commit_types.find((t) => t.toLowerCase() === lowerType)
+      : DEFAULT_CONVENTIONAL_TYPES.has(lowerType)
+        ? lowerType
+        : undefined
+  if (resolvedType === undefined) {
+    return err(
+      commitMessageRejection(`标题 type "${match.type}" 不在可确定允许枚举中，拒绝猜测改写`),
+    )
+  }
+
+  const resolvedScope = resolveDeterministicScope(policy, match.scope, options)
+  if (resolvedScope === null) {
+    return err(commitMessageRejection(`标题 "${cleaned}" 缺少或存在无法唯一判定的 scope`))
+  }
+
+  const normalizedSummaryBase = sanitizeSingleLineText(match.summary, Number.MAX_SAFE_INTEGER)
+  const makeCandidate = (summaryText: string): string =>
+    policy.commit_message_template !== undefined && resolvedScope !== undefined
+      ? policy.commit_message_template.replace(
+          /\{(type|scope|summary)\}/g,
+          (_m, key: 'type' | 'scope' | 'summary') =>
+            key === 'type' ? resolvedType : key === 'scope' ? resolvedScope : summaryText,
+        )
+      : resolvedScope !== undefined
+        ? `${resolvedType}(${resolvedScope}): ${summaryText}`
+        : `${resolvedType}: ${summaryText}`
+
+  let summaryText = sanitizeSingleLineText(normalizedSummaryBase, summaryCap)
+  let candidate = makeCandidate(summaryText)
+  if ([...candidate].length > maxLength) {
+    const overhead = [...makeCandidate('x')].length - 1
+    const budget = Math.max(0, maxLength - overhead)
+    if (budget < 1) {
+      return err(commitMessageRejection(`模板固定长度超出上限 ${maxLength}，无法收缩`))
+    }
+    summaryText = [...normalizedSummaryBase].slice(0, budget).join('').trim()
+    candidate = makeCandidate(summaryText)
+  }
+  if (summaryText === '') {
+    return err(commitMessageRejection('规范化后的提交摘要为空'))
+  }
+
+  const errMsg = validator(candidate)
+  if (errMsg !== null) {
+    return err(commitMessageRejection(errMsg))
+  }
+  return ok({
+    subject: candidate,
+    changed: candidate !== rawSubject,
+    ...(resolvedScope === undefined
+      ? {}
+      : { fields: { type: resolvedType, scope: resolvedScope, summary: summaryText } }),
+  })
 }
 
 /** 返回仓库的标题检查器；未注册可在 header 上执行的规则时返回 undefined。 */
@@ -560,7 +727,23 @@ export function renderMergeCommitMessage(
     policy.commit_scopes !== undefined ||
     policy.merge_commit_title_max_length !== undefined
   ) {
-    commitTitle = sanitizeSingleLineText(ctx.prTitle, Number.MAX_SAFE_INTEGER)
+    const normalizedPr = normalizeCommitSubjectForPolicy(policy, ctx.prTitle, {
+      ...(ctx.defaultScope === undefined ? {} : { defaultScope: ctx.defaultScope }),
+      maxLength,
+    })
+    if (normalizedPr.ok) {
+      commitTitle = normalizedPr.value.subject
+    } else if (ctx.latestCommitSubject !== undefined) {
+      const normalizedLatest = normalizeCommitSubjectForPolicy(policy, ctx.latestCommitSubject, {
+        ...(ctx.defaultScope === undefined ? {} : { defaultScope: ctx.defaultScope }),
+        maxLength,
+      })
+      commitTitle = normalizedLatest.ok
+        ? normalizedLatest.value.subject
+        : sanitizeSingleLineText(ctx.prTitle, Number.MAX_SAFE_INTEGER)
+    } else {
+      commitTitle = sanitizeSingleLineText(ctx.prTitle, Number.MAX_SAFE_INTEGER)
+    }
   }
 
   if (commitTitle !== undefined) {

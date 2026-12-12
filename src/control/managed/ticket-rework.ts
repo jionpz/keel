@@ -13,6 +13,7 @@ import { effectiveProtectedPaths, matchesProtectedPath } from '../../shared/redl
 import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recovery-policy.js'
 import { selectRecovery } from '../recovery-policy.js'
 import { getRepoBinding, type RepoActionBinding } from './action-store.js'
+import { tryAutoNormalizeBranchCommitsMetadata } from './commit-metadata-repair.js'
 import { decisionContinues, recheckTicketDecisionAuthority } from './decision-store.js'
 import {
   failedChecks,
@@ -292,10 +293,17 @@ export async function buildExecuteWorktreeCheckpoint(input: {
 
 export interface VerifiedWorktreeCommitProvenance {
   readonly provenance: 'runtime_checkpoint' | 'legacy_event_provenance' | 'operator_verified'
+  readonly headCommit: string
   readonly checkpoint: ExecuteWorktreeCheckpoint | null
   readonly changedFiles: readonly string[]
   readonly diffDigestValue: string
   readonly commits: readonly CommitProvenanceRecord[]
+  readonly normalizedCommitMetadata?: {
+    readonly previousHeadSha: string
+    readonly newHeadSha: string
+    readonly treeSha: string
+    readonly repairs: readonly string[]
+  }
   readonly autoExpandPaths?: readonly string[]
   readonly autoExpandReason?: string
 }
@@ -475,7 +483,8 @@ export async function verifyWorktreeCommitProvenance(input: {
     }
   }
 
-  const commitsRes = await listCommitsWithProvenance(worktree.path, expectedInput, worktree.head)
+  let effectiveHead = worktree.head
+  const commitsRes = await listCommitsWithProvenance(worktree.path, expectedInput, effectiveHead)
   if (!commitsRes.ok || commitsRes.value.length === 0) {
     return {
       ok: false,
@@ -483,11 +492,44 @@ export async function verifyWorktreeCommitProvenance(input: {
       detail: commitsRes.ok ? '无法读取成品提交历史，拒绝采纳' : commitsRes.error.detail,
     }
   }
-  const commits = commitsRes.value
+  let commits = commitsRes.value
+  let normalizedCommitMetadata: VerifiedWorktreeCommitProvenance['normalizedCommitMetadata']
 
   const repoCommitPolicy = repoBinding?.commit_policy ?? {}
   if (Object.keys(repoCommitPolicy).length > 0) {
-    const policyCheck = validateManagedCommitList(repoCommitPolicy, commits)
+    let policyCheck = validateManagedCommitList(repoCommitPolicy, commits)
+    if (
+      !policyCheck.ok &&
+      input.mode === 'autonomous' &&
+      repoBinding?.autonomy_preset === 'high_autonomy'
+    ) {
+      const repaired = await tryAutoNormalizeBranchCommitsMetadata({
+        worktreePath: worktree.path,
+        baseCommit: expectedInput,
+        headCommit: effectiveHead,
+        policy: repoCommitPolicy,
+        commits,
+        defaultScope: repoBinding.default_scope_paths?.[0] ?? null,
+      })
+      if (repaired.ok && repaired.value.repaired) {
+        normalizedCommitMetadata = {
+          previousHeadSha: repaired.value.previousHeadSha,
+          newHeadSha: repaired.value.newHeadSha,
+          treeSha: repaired.value.treeSha,
+          repairs: repaired.value.repairs,
+        }
+        effectiveHead = repaired.value.newHeadSha
+        const reloaded = await listCommitsWithProvenance(
+          worktree.path,
+          expectedInput,
+          effectiveHead,
+        )
+        if (reloaded.ok && reloaded.value.length > 0) {
+          commits = reloaded.value
+          policyCheck = validateManagedCommitList(repoCommitPolicy, commits)
+        }
+      }
+    }
     if (!policyCheck.ok) {
       return {
         ok: false,
@@ -497,11 +539,11 @@ export async function verifyWorktreeCommitProvenance(input: {
     }
   }
 
-  const diffRes = await diffDigest(worktree.path, task.baseline_commit, worktree.head)
+  const diffRes = await diffDigest(worktree.path, task.baseline_commit, effectiveHead)
   if (!diffRes.ok) {
     return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: diffRes.error.detail }
   }
-  const liveTreeSha = await getCommitTreeSha(worktree.path, worktree.head)
+  const liveTreeSha = await getCommitTreeSha(worktree.path, effectiveHead)
   if (liveTreeSha === null) {
     return { ok: false, reasonCode: 'WORKSPACE_ERROR', detail: '无法读取工作区 HEAD 树摘要' }
   }
@@ -568,7 +610,8 @@ export async function verifyWorktreeCommitProvenance(input: {
         )) ||
       !expectedInputMatches ||
       checkpoint.branch !== worktree.branch ||
-      checkpoint.head_commit !== worktree.head ||
+      (checkpoint.head_commit !== effectiveHead &&
+        checkpoint.head_commit !== normalizedCommitMetadata?.previousHeadSha) ||
       checkpoint.tree_sha !== liveTreeSha ||
       checkpoint.diff_digest !== diffRes.value ||
       !checkpoint.writer_exited_confirmed ||
@@ -577,17 +620,19 @@ export async function verifyWorktreeCommitProvenance(input: {
       return {
         ok: false,
         reasonCode: 'CHECKPOINT_MISMATCH',
-        detail: `工作区现场（${worktree.head.slice(0, 7)}）与受信任运行时 checkpoint（${checkpoint.head_commit.slice(0, 7)}）不一致，可能存在后续未授权修改`,
+        detail: `工作区现场（${effectiveHead.slice(0, 7)}）与受信任运行时 checkpoint（${checkpoint.head_commit.slice(0, 7)}）不一致，可能存在后续未授权修改`,
       }
     }
     return {
       ok: true,
       value: {
         provenance: 'runtime_checkpoint',
+        headCommit: effectiveHead,
         checkpoint,
         changedFiles: delta.value,
         diffDigestValue: diffRes.value,
         commits,
+        ...(normalizedCommitMetadata === undefined ? {} : { normalizedCommitMetadata }),
         ...(autoExpandPaths === undefined ? {} : { autoExpandPaths }),
         ...(autoExpandReason === undefined ? {} : { autoExpandReason }),
       },
@@ -668,10 +713,12 @@ export async function verifyWorktreeCommitProvenance(input: {
       ok: true,
       value: {
         provenance: 'legacy_event_provenance',
+        headCommit: effectiveHead,
         checkpoint: null,
         changedFiles: delta.value,
         diffDigestValue: diffRes.value,
         commits,
+        ...(normalizedCommitMetadata === undefined ? {} : { normalizedCommitMetadata }),
         ...(autoExpandPaths === undefined ? {} : { autoExpandPaths }),
         ...(autoExpandReason === undefined ? {} : { autoExpandReason }),
       },
@@ -682,10 +729,12 @@ export async function verifyWorktreeCommitProvenance(input: {
     ok: true,
     value: {
       provenance: 'operator_verified',
+      headCommit: effectiveHead,
       checkpoint: null,
       changedFiles: delta.value,
       diffDigestValue: diffRes.value,
       commits,
+      ...(normalizedCommitMetadata === undefined ? {} : { normalizedCommitMetadata }),
       ...(autoExpandPaths === undefined ? {} : { autoExpandPaths }),
       ...(autoExpandReason === undefined ? {} : { autoExpandReason }),
     },
@@ -1474,7 +1523,7 @@ export async function interruptedExecuteRecovery(
       previousAttempt: interrupted.attempt,
       previousError: errorLabel,
       previousInputCommit: expectedInput,
-      inputCommit: worktree.head,
+      inputCommit: provenance.value.headCommit,
       worktreeState: 'committed',
       changedFiles: provenance.value.changedFiles,
       dirtyDigest: provenance.value.diffDigestValue,
