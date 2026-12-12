@@ -1197,4 +1197,57 @@ describe('execute checkpoint decoupling, stale decision recheck, and controlled 
       }
     }
   })
+
+  it('同一提交与同一检查点连续两次回执损坏未推进时停止自动恢复（防坏回执无限空转 #507）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-cp-repeat-stop-'))
+    const fixture = await initGitFixture(dir)
+    const repoId = await setupHighAutonomyRepo(fixture)
+    const { taskId } = await createWorkflowTask({
+      baseDir: dir,
+      repoId,
+      worktreeRoot: fixture.worktreeRoot,
+      title: '同提交连续坏回执停止保护',
+    })
+
+    let executeCalls = 0
+    const repeatBadWorker: ManagedTicketWorker = {
+      harness: 'claude-code',
+      toolInventory: [...CLAUDE_TOOL_INVENTORY_2_1_314],
+      run: async (input) => {
+        executeCalls += 1
+        if (executeCalls === 1) {
+          await writeFile(join(input.workspace_path, 'src', 'index.ts'), 'export const c = 1\n')
+          await git(input.workspace_path, 'add', '-A')
+          await git(
+            input.workspace_path,
+            '-c',
+            'user.name=Keel Managed Executor',
+            '-c',
+            'user.email=keel-managed@local',
+            'commit',
+            '-m',
+            'feat: single commit then broken receipt',
+          )
+        }
+        return {
+          ok: true,
+          value: {
+            usage: ZERO_USAGE,
+            output: { broken: true } as never,
+          },
+        }
+      },
+    }
+
+    const tick1 = await tickManagedTicket(repeatBadWorker, taskId)
+    expect(tick1.ok && tick1.value?.status).toBe('READY')
+    const afterTick1 = await getManagedTicket(taskId)
+    const cp1 = afterTick1.ok ? extractExecuteCheckpoint(afterTick1.value, []) : null
+    expect(cp1?.head_commit).toMatch(/^[a-f0-9]{40}$/)
+
+    // 第 2 轮在同一个提交上再次损坏回执(SCHEMA_VIOLATION)且无新提交，必须停在 PAUSED 而非无限恢复
+    const tick2 = await tickManagedTicket(repeatBadWorker, taskId)
+    expect(tick2.ok && tick2.value?.status).toBe('PAUSED')
+    expect(executeCalls).toBe(2)
+  })
 })

@@ -127,6 +127,7 @@ export interface ProtocolRecoveryBudgetState {
   readonly count: number
   readonly limit: number
   readonly last_checkpoint_digest: string | null
+  readonly last_head_commit: string | null
   readonly last_recovered_at: string | null
 }
 
@@ -145,6 +146,7 @@ export function readProtocolRecoveryBudget(handoff: unknown): ProtocolRecoveryBu
     limit: rawLimit,
     last_checkpoint_digest:
       typeof rec?.last_checkpoint_digest === 'string' ? rec.last_checkpoint_digest : null,
+    last_head_commit: typeof rec?.last_head_commit === 'string' ? rec.last_head_commit : null,
     last_recovered_at: typeof rec?.last_recovered_at === 'string' ? rec.last_recovered_at : null,
   }
 }

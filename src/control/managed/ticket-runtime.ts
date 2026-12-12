@@ -30,6 +30,7 @@ import {
 } from './execution-identity.js'
 import { reconcileLocalStageHeadDrift } from './head-drift.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
+import { checkHighAutonomyRootBudgetInTx, evaluateReviewReworkProgress } from './rework-progress.js'
 import {
   runAutonomousVerifyReviewLandCycle,
   runDeterministicLandStage,
@@ -1007,8 +1008,13 @@ async function runClaimedManagedTicket(
         'RUN_STALLED',
       ].includes(errorKind)
     const protocolBudget = readProtocolRecoveryBudget(claim.task.handoff)
+    const repeatedSameCheckpointReceipt =
+      executeCheckpoint !== undefined &&
+      protocolBudget.last_head_commit !== null &&
+      protocolBudget.last_head_commit === executeCheckpoint.head_commit
     const canAutoRecoverReceipt =
       recoverableCommit &&
+      !repeatedSameCheckpointReceipt &&
       (repoBinding?.autonomy_preset === 'high_autonomy' ||
         protocolBudget.count < protocolBudget.limit) &&
       claim.attempt < claim.task.max_attempts
@@ -1042,6 +1048,7 @@ async function runClaimedManagedTicket(
               count: protocolBudget.count + 1,
               limit: protocolBudget.limit,
               last_checkpoint_digest: executeCheckpoint.checkpoint_digest,
+              last_head_commit: executeCheckpoint.head_commit,
               last_recovered_at: executeCheckpoint.observed_at,
             },
           }
@@ -1434,6 +1441,7 @@ async function runClaimedManagedTicket(
       verifyHistory,
       workflowNode,
       changedDiffDigest: changedDiff.value,
+      repoBinding,
     })
     if (!verifyGate.ok) return verifyGate
     if (verifyGate.value !== null) {
@@ -1522,17 +1530,51 @@ async function runClaimedManagedTicket(
 
   const nextStage = ticketStageAt(ticketStageIndex(stage) + 1)
   const rework = finalResult.status === 'rework'
-  if ((rework || verifyReworkDelta > 0) && claim.task.rework_count >= MANAGED_TICKET_REWORK_LIMIT)
-    return failStage(
-      claim,
-      stageId,
-      'REWORK_LIMIT',
-      stageUsage,
-      true,
-      `返工次数已达上限（${claim.task.rework_count}/${MANAGED_TICKET_REWORK_LIMIT}）`,
-    )
+  const highAutonomy = repoBinding?.autonomy_preset === 'high_autonomy'
+  if (!highAutonomy) {
+    if (
+      (rework || verifyReworkDelta > 0) &&
+      claim.task.rework_count >= MANAGED_TICKET_REWORK_LIMIT
+    ) {
+      return failStage(
+        claim,
+        stageId,
+        'REWORK_LIMIT',
+        stageUsage,
+        true,
+        `返工次数已达上限（${claim.task.rework_count}/${MANAGED_TICKET_REWORK_LIMIT}）`,
+      )
+    }
+  } else if (rework) {
+    const reviewProgress = evaluateReviewReworkProgress({
+      previousStages: previous,
+      currentDiffDigest: changedDiff.value,
+      result: finalResult,
+    })
+    const overLimit = claim.task.rework_count >= MANAGED_TICKET_REWORK_LIMIT
+    if (reviewProgress.reason === 'diff_oscillation' || (overLimit && !reviewProgress.progressed)) {
+      return failStage(
+        claim,
+        stageId,
+        'REWORK_LIMIT',
+        stageUsage,
+        true,
+        `返工无实质新进展（${reviewProgress.reason}，当前返工 ${claim.task.rework_count} 轮）`,
+      )
+    }
+  }
   try {
     const persisted = await withManagedTicketClaim(claim, async (c) => {
+      if (rework && highAutonomy) {
+        const budgetCheck = await checkHighAutonomyRootBudgetInTx(c, {
+          taskId: claim.task.id,
+          repoId: claim.task.repo_id,
+          now: new Date().toISOString(),
+        })
+        if (!budgetCheck.allowed) {
+          return { paused: true as const, code: budgetCheck.code, detail: budgetCheck.detail }
+        }
+      }
       await c.query(
         `UPDATE managed_ticket_stage SET status=$2,output_commit=$3,output_digest=$4,
            evidence_digest=$5,result=$6::jsonb,evidence=$7::jsonb,usage=$8::jsonb,error=$9,
@@ -1575,9 +1617,10 @@ async function runClaimedManagedTicket(
         assertManagedTicketStatusTransition(claim.task.status, 'READY', 'AdvanceStage')
         await c.query(
           `UPDATE managed_ticket_task SET status='READY',current_stage='execute',rework_count=rework_count+$2,
+             max_attempts=CASE WHEN $3::boolean AND max_attempts >= 12 THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
              handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'execute_checkpoint' - 'active_writer' - 'work_turn_handoff' - 'repeated_failure',
              lease_token=NULL,lease_until=NULL,last_error=NULL,updated_at=now() WHERE id=$1`,
-          [claim.task.id, 1],
+          [claim.task.id, 1, highAutonomy],
         )
         await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {
           stageId,
@@ -1811,6 +1854,16 @@ async function runClaimedManagedTicket(
       return 'READY'
     })
     if (!persisted.ok) return persisted
+    if (typeof persisted.value !== 'string') {
+      return failStage(
+        claim,
+        stageId,
+        persisted.value.code,
+        stageUsage,
+        true,
+        persisted.value.detail,
+      )
+    }
     if (persisted.value === 'CONTINUE_VERIFY_REVIEW') {
       const updatedTask = await getManagedTicket(claim.task.id)
       const nextClaim: ManagedTicketClaim = updatedTask.ok
