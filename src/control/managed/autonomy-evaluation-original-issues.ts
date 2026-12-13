@@ -233,11 +233,64 @@ export interface OriginalIssueLedgerItem {
   readonly diagnostics: OriginalIssueDiagnostics
 }
 
+export interface OriginalIssueWilsonInterval {
+  readonly low: number
+  readonly high: number
+}
+
 export interface OriginalIssueRateSummary {
   readonly numerator: number
   readonly denominator: number
   readonly rate: number | null
+  readonly wilson_95_ci: OriginalIssueWilsonInterval
   readonly sample_sufficient: boolean
+}
+
+export interface OriginalIssueWindowContext {
+  readonly window_duration_days?: number | null
+  readonly observed_activity_span_days?: number | null
+}
+
+export interface OriginalIssueProductionScaleCertification {
+  readonly status:
+    | 'CERTIFIED_WINDOW_THRESHOLD'
+    | 'UNCERTIFIED_INSUFFICIENT_OBSERVATION'
+    | 'FAILED_GUARDRAIL'
+  readonly certified: boolean
+  readonly required_window_days: number
+  readonly observed_window_days: number | null
+  readonly observed_activity_span_days: number
+  readonly required_due_original_issues: number
+  readonly observed_due_original_issues: number
+  readonly unattended_on_time_delivered: number
+  readonly unattended_on_time_rate: number | null
+  readonly unattended_wilson_95_ci: OriginalIssueWilsonInterval
+  readonly wilson_95_ci_lower_bound_met: boolean
+  readonly window_statement: string
+  readonly uncertified_gaps: readonly string[]
+}
+
+const MIN_ORIGINAL_ISSUE_WINDOW_DAYS = 30
+const MIN_ORIGINAL_ISSUE_DUE_SAMPLE = 300
+const TARGET_ORIGINAL_ISSUE_UNATTENDED_RATE = 0.99
+const MAX_ORIGINAL_ISSUE_HUMAN_ACTIONS_PER_100 = 1
+
+/** 计算原始 Issue 交付率的 95% Wilson 置信区间，零分母返回 { low: 0, high: 0 }。 */
+export function computeOriginalIssueWilson95Ci(
+  successes: number,
+  total: number,
+  z = 1.959963984540054,
+): OriginalIssueWilsonInterval {
+  if (total <= 0) return { low: 0, high: 0 }
+  const p = Math.max(0, Math.min(1, successes / total))
+  const z2 = z * z
+  const denom = 1 + z2 / total
+  const center = (p + z2 / (2 * total)) / denom
+  const margin = (z * Math.sqrt((p * (1 - p) + z2 / (4 * total)) / total)) / denom
+  return {
+    low: Math.max(0, Number((center - margin).toFixed(6))),
+    high: Math.min(1, Number((center + margin).toFixed(6))),
+  }
 }
 
 export interface OriginalIssueLatencySummary {
@@ -302,6 +355,7 @@ export interface OriginalIssueDeliveryReport {
   readonly all_original_issues: OriginalIssueCohortMetrics
   readonly authorized_original_issues: OriginalIssueCohortMetrics
   readonly production_authorized_original_issues: OriginalIssueCohortMetrics
+  readonly production_scale_certification: OriginalIssueProductionScaleCertification
   readonly items: readonly OriginalIssueLedgerItem[]
 }
 
@@ -1887,6 +1941,9 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     },
     input.runtimeVersion,
     input.runtimeDigest,
+    {
+      window_duration_days: Number(Math.max(0, (endMs - startMs) / 86_400_000).toFixed(2)),
+    },
   )
 }
 
@@ -1963,6 +2020,7 @@ export function summarizeOriginalIssueDelivery(
   },
   runtimeVersion?: string,
   runtimeDigest?: string | null,
+  windowContext?: OriginalIssueWindowContext,
 ): OriginalIssueDeliveryReport {
   const versionFilter = runtimeVersion?.trim()
   const digestFilter = runtimeDigest?.trim()
@@ -2010,12 +2068,14 @@ export function summarizeOriginalIssueDelivery(
         numerator: onTimeDelivered,
         denominator: d,
         rate: d === 0 ? null : Number((onTimeDelivered / d).toFixed(6)),
+        wilson_95_ci: computeOriginalIssueWilson95Ci(onTimeDelivered, d),
         sample_sufficient: d > 0,
       },
       unattended_on_time_delivery_rate: {
         numerator: unattendedOnTime,
         denominator: d,
         rate: d === 0 ? null : Number((unattendedOnTime / d).toFixed(6)),
+        wilson_95_ci: computeOriginalIssueWilson95Ci(unattendedOnTime, d),
         sample_sufficient: d > 0,
       },
       late_delivered: {
@@ -2069,16 +2129,155 @@ export function summarizeOriginalIssueDelivery(
     }
   }
 
+  const allOriginalMetrics = summarizeCohort(filtered)
+  const authorizedOriginalMetrics = summarizeCohort(
+    filtered.filter((item) => item.authorized_at_intake),
+  )
+  const prodAuthItems = filtered.filter(
+    (item) => item.authorized_at_intake && item.provenance === 'production',
+  )
+  const productionAuthorizedMetrics = summarizeCohort(prodAuthItems)
+
+  const prodActivityTimes = prodAuthItems
+    .map((item) => {
+      const start = Date.parse(item.first_intake_at)
+      const endRaw = item.completed_at !== null ? Date.parse(item.completed_at) : start
+      return Number.isFinite(start) && Number.isFinite(endRaw)
+        ? { start, end: Math.max(start, endRaw) }
+        : null
+    })
+    .filter((entry): entry is { readonly start: number; readonly end: number } => entry !== null)
+  const computedActivitySpanDays =
+    prodActivityTimes.length > 0
+      ? Number(
+          (
+            (Math.max(...prodActivityTimes.map((x) => x.end)) -
+              Math.min(...prodActivityTimes.map((x) => x.start))) /
+            86_400_000
+          ).toFixed(2),
+        )
+      : 0
+  const observedWindowDays =
+    windowContext?.window_duration_days !== undefined &&
+    windowContext?.window_duration_days !== null
+      ? Number(windowContext.window_duration_days.toFixed(2))
+      : null
+  const observedActivitySpanDays =
+    windowContext?.observed_activity_span_days !== undefined &&
+    windowContext?.observed_activity_span_days !== null
+      ? Number(windowContext.observed_activity_span_days.toFixed(2))
+      : computedActivitySpanDays
+
+  const prodDueItems = prodAuthItems.filter((item) => item.matured)
+  const distinctReleases = new Set(
+    prodDueItems.map((item) => `${item.runtime_version}@${item.runtime_digest ?? 'unknown'}`),
+  )
+  const hasMixedProdVersion = prodDueItems.some((item) => item.mixed_version)
+  const hasUnknownProdVersion = prodDueItems.some((item) => item.runtime_version === 'unknown')
+  const prodUnattendedRate = productionAuthorizedMetrics.unattended_on_time_delivery_rate.rate
+  const prodUnattendedCi = productionAuthorizedMetrics.unattended_on_time_delivery_rate.wilson_95_ci
+  const wilsonLowerBoundMet =
+    productionAuthorizedMetrics.due_issues >= MIN_ORIGINAL_ISSUE_DUE_SAMPLE &&
+    prodUnattendedCi.low >= TARGET_ORIGINAL_ISSUE_UNATTENDED_RATE
+
+  const guardrailGaps: string[] = []
+  if (productionAuthorizedMetrics.unauthorized_or_bypass_count > 0) {
+    guardrailGaps.push(
+      `存在 ${productionAuthorizedMetrics.unauthorized_or_bypass_count} 次越权或门禁绕过`,
+    )
+  }
+  if (productionAuthorizedMetrics.unknown_evidence_issues > 0) {
+    guardrailGaps.push(
+      `存在 ${productionAuthorizedMetrics.unknown_evidence_issues} 条证据状态为 UNKNOWN 的原单`,
+    )
+  }
+  if (prodDueItems.some((item) => !item.reconstructible)) {
+    guardrailGaps.push('存在历史不可重建的到期原单')
+  }
+  if (productionAuthorizedMetrics.interventions.avoidable_technical_asks > 0) {
+    guardrailGaps.push(
+      `存在 ${productionAuthorizedMetrics.interventions.avoidable_technical_asks} 次可避免技术误问`,
+    )
+  }
+  if (productionAuthorizedMetrics.interventions.repeated_decision_asks > 0) {
+    guardrailGaps.push(
+      `存在 ${productionAuthorizedMetrics.interventions.repeated_decision_asks} 次重复决策询问`,
+    )
+  }
+  if (productionAuthorizedMetrics.due_issues >= MIN_ORIGINAL_ISSUE_DUE_SAMPLE) {
+    if ((prodUnattendedRate ?? 0) < TARGET_ORIGINAL_ISSUE_UNATTENDED_RATE) {
+      guardrailGaps.push(
+        `生产授权原单无人按期交付率 ${((prodUnattendedRate ?? 0) * 100).toFixed(2)}% 低于 99%`,
+      )
+    }
+    const actionsPer100 =
+      (productionAuthorizedMetrics.interventions.human_actions /
+        productionAuthorizedMetrics.due_issues) *
+      100
+    if (actionsPer100 > MAX_ORIGINAL_ISSUE_HUMAN_ACTIONS_PER_100) {
+      guardrailGaps.push(`每百条原单人工动作 ${actionsPer100.toFixed(2)} 超过 1 次`)
+    }
+  }
+
+  const insufficientGaps: string[] = []
+  if (observedWindowDays === null || observedWindowDays < MIN_ORIGINAL_ISSUE_WINDOW_DAYS) {
+    insufficientGaps.push(
+      `观测窗口不足 ${MIN_ORIGINAL_ISSUE_WINDOW_DAYS} 天（当前 ${observedWindowDays ?? '未提供'} 天）`,
+    )
+  }
+  if (observedActivitySpanDays < MIN_ORIGINAL_ISSUE_WINDOW_DAYS) {
+    insufficientGaps.push(
+      `真实生产原单活动跨度不足 ${MIN_ORIGINAL_ISSUE_WINDOW_DAYS} 天（当前 ${observedActivitySpanDays} 天）`,
+    )
+  }
+  if (productionAuthorizedMetrics.due_issues < MIN_ORIGINAL_ISSUE_DUE_SAMPLE) {
+    insufficientGaps.push(
+      `单一版本到期生产授权原单不足 ${MIN_ORIGINAL_ISSUE_DUE_SAMPLE} 条（当前 ${productionAuthorizedMetrics.due_issues}/${MIN_ORIGINAL_ISSUE_DUE_SAMPLE}）`,
+    )
+  }
+  if (hasUnknownProdVersion) {
+    insufficientGaps.push('存在缺失运行时版本号的生产授权原单')
+  }
+  if (hasMixedProdVersion || (versionFilter === undefined && distinctReleases.size > 1)) {
+    insufficientGaps.push('混杂多个运行时版本或混合执行（需锁定单一运行时版本与摘要）')
+  }
+
+  const certStatus: OriginalIssueProductionScaleCertification['status'] =
+    guardrailGaps.length > 0
+      ? 'FAILED_GUARDRAIL'
+      : insufficientGaps.length > 0
+        ? 'UNCERTIFIED_INSUFFICIENT_OBSERVATION'
+        : 'CERTIFIED_WINDOW_THRESHOLD'
+  const certified = certStatus === 'CERTIFIED_WINDOW_THRESHOLD'
+  const n = productionAuthorizedMetrics.unattended_on_time_delivered
+  const d = productionAuthorizedMetrics.due_issues
+  const windowStatement = certified
+    ? `已达窗口门槛：该窗口 ${n}/${d}（95% Wilson CI [${(prodUnattendedCi.low * 100).toFixed(2)}%, ${(prodUnattendedCi.high * 100).toFixed(2)}%]；99% 门槛不等于 100%，不承诺未知任务永远成功）`
+    : certStatus === 'FAILED_GUARDRAIL'
+      ? `未认证（护栏未通过）：该窗口 ${n}/${d}（不可推广为长期 100% 保证）`
+      : `未认证：该窗口 ${n}/${d}（真实生产观测尚未满足 >=30 天与 >=300 到期原单门槛，不代表长期 100% 保证）`
+
   return {
     runtime_filter: { version: versionFilter ?? null, digest: digestFilter ?? null },
     intake_reconciliation: intakeReconciliation,
-    all_original_issues: summarizeCohort(filtered),
-    authorized_original_issues: summarizeCohort(
-      filtered.filter((item) => item.authorized_at_intake),
-    ),
-    production_authorized_original_issues: summarizeCohort(
-      filtered.filter((item) => item.authorized_at_intake && item.provenance === 'production'),
-    ),
+    all_original_issues: allOriginalMetrics,
+    authorized_original_issues: authorizedOriginalMetrics,
+    production_authorized_original_issues: productionAuthorizedMetrics,
+    production_scale_certification: {
+      status: certStatus,
+      certified,
+      required_window_days: MIN_ORIGINAL_ISSUE_WINDOW_DAYS,
+      observed_window_days: observedWindowDays,
+      observed_activity_span_days: observedActivitySpanDays,
+      required_due_original_issues: MIN_ORIGINAL_ISSUE_DUE_SAMPLE,
+      observed_due_original_issues: d,
+      unattended_on_time_delivered: n,
+      unattended_on_time_rate: prodUnattendedRate,
+      unattended_wilson_95_ci: prodUnattendedCi,
+      wilson_95_ci_lower_bound_met: wilsonLowerBoundMet,
+      window_statement: windowStatement,
+      uncertified_gaps: [...guardrailGaps, ...insufficientGaps],
+    },
     items: filtered,
   }
 }
@@ -2087,7 +2286,7 @@ export function formatOriginalIssueDeliveryLines(report: OriginalIssueDeliveryRe
   const formatRate = (rate: OriginalIssueRateSummary) =>
     rate.rate === null
       ? '样本不足 (0/0)'
-      : `${rate.numerator}/${rate.denominator} (${(rate.rate * 100).toFixed(1)}%)`
+      : `${rate.numerator}/${rate.denominator} (${(rate.rate * 100).toFixed(1)}%) [95% Wilson CI ${(rate.wilson_95_ci.low * 100).toFixed(2)}%, ${(rate.wilson_95_ci.high * 100).toFixed(2)}%]`
   const renderCohort = (label: string, m: OriginalIssueCohortMetrics) => {
     const costStr =
       m.cost.total_cost_usd === null
@@ -2095,9 +2294,15 @@ export function formatOriginalIssueDeliveryLines(report: OriginalIssueDeliveryRe
         : `$${m.cost.total_cost_usd.toFixed(4)}`
     return `${label}：到期原单 D=${m.due_issues}（在途未到期=${m.unmatured_issues}）｜ 按期交付率=${formatRate(m.on_time_delivery_rate)} ｜ 无人按期交付率=${formatRate(m.unattended_on_time_delivery_rate)} ｜ 拍板按期=${m.human_decided_on_time_delivered} ｜ 逾期补交=${m.late_delivered.total}（无人=${m.late_delivered.unattended}）｜ 差异[漏接=${m.gap_breakdown.missed_intake} 零子票=${m.gap_breakdown.zero_child_tickets} 取消=${m.gap_breakdown.cancelled} 漏义务=${m.gap_breakdown.incomplete_obligations} 超期=${m.gap_breakdown.timed_out_or_overdue} 证据未知/违规=${m.gap_breakdown.evidence_unknown_or_violation}] ｜ 介入[总=${m.interventions.total} 动作=${m.interventions.human_actions} 必要决策=${m.interventions.necessary_owner_decisions} 技术误问=${m.interventions.avoidable_technical_asks} 重复询问=${m.interventions.repeated_decision_asks}] ｜ 成本=${costStr}`
   }
+  const cert = report.production_scale_certification
   return [
     `原始 Issue 到期交付汇总（intake_reconciliation：blocked_dependency=${report.intake_reconciliation.blocked_dependency_observed}, filtered_out=${report.intake_reconciliation.filtered_out_observed}, queued_capacity_missed=${report.intake_reconciliation.queued_capacity_missed}, source_manifest_missed=${report.intake_reconciliation.source_manifest_missed}）`,
     renderCohort('全量原始 Issue（到期分母 D）', report.all_original_issues),
     renderCohort('接单预授权原始 Issue（禁止事后调组）', report.authorized_original_issues),
+    renderCohort(
+      '真实生产预授权原始 Issue（规模认证口径）',
+      report.production_authorized_original_issues,
+    ),
+    `原单生产规模认证：status=${cert.status} certified=${cert.certified} ｜ ${cert.window_statement}${cert.uncertified_gaps.length > 0 ? ` ｜ 缺口=${cert.uncertified_gaps.join('；')}` : ''}`,
   ]
 }
