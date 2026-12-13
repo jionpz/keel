@@ -122,6 +122,7 @@ interface GitFixture {
 }
 
 async function initGitFixture(baseDir: string): Promise<GitFixture> {
+  await mkdir(baseDir, { recursive: true })
   const realBase = await realpath(baseDir)
   const remote = join(realBase, 'remote.git')
   const remoteUrl = `file://${remote}`
