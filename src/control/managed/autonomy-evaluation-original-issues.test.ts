@@ -226,6 +226,7 @@ interface SeedOriginalIssueOptions {
   readonly updatedAt?: string
   readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
   readonly status?: string
+  readonly initialWorkflowStatus?: string
   readonly currentGraphVersion?: number
   readonly withRootPassed?: boolean
   readonly uncoveredObligationCount?: number
@@ -300,7 +301,7 @@ async function seedOriginalIssueWorkflow(opts: SeedOriginalIssueOptions) {
         `交付 ${opts.externalIssue}`,
         opts.externalIssue,
         target,
-        wfStatus,
+        opts.initialWorkflowStatus ?? wfStatus,
         graphVersion,
         opts.createdAt,
         updatedAt,
@@ -1107,5 +1108,82 @@ describe('#513: 按到期原始 Issue 计算交付率和无人交付率', () => 
     expect(authM.interventions.repeated_decision_asks).toBe(1)
     expect(authM.cost.total_cost_usd).toBeNull()
     expect(authM.cost.unknown_usage_issues).toBeGreaterThanOrEqual(3)
+  })
+
+  it('delta-repair 升版图沿用 v1 已归档节点（v2 节点 ticket_task_id=NULL）时，双口径均正确回溯实体任务与归档证据 (#515)', async () => {
+    const repo = await seedRepoAndPolicy({
+      remoteUrl: 'https://github.com/acme/delta-carry.git',
+      preset: 'high_autonomy',
+      policyAt: '2026-10-01T00:00:00.000Z',
+    })
+    const t0 = '2026-10-10T00:00:00.000Z'
+    const doneAt = '2026-10-10T02:00:00.000Z'
+    const wfId = await seedOriginalIssueWorkflow({
+      repo,
+      externalIssue: 'acme/delta-carry#88',
+      createdAt: t0,
+      updatedAt: doneAt,
+      status: 'DONE',
+      initialWorkflowStatus: 'RUNNING',
+      withRootPassed: false,
+      currentGraphVersion: 1,
+      childCount: 1,
+      runtimeVersion: '0.11.6',
+      prNumberStart: 101,
+    })
+
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `UPDATE managed_workflow_graph SET status='SUPERSEDED' WHERE workflow_id=$1 AND version=1`,
+        [wfId],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_graph (workflow_id, version, plan_digest, plan, status, created_at)
+         VALUES ($1, 2, $2, '{}'::jsonb, 'COMMITTED', $3)`,
+        [wfId, sha256Text('plan-v2'), doneAt],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_node (
+           id, workflow_id, graph_version, node_key, ticket_id, ticket_title, ticket_size,
+           depends_on, scope_paths, acceptance, status, ticket_task_id, output_commit, created_at, updated_at
+         ) VALUES ($1,$2,2,'n1','T-1','子任务 1','XS','[]'::jsonb,'["src"]'::jsonb,'["ok"]'::jsonb,'ARCHIVED',NULL,$3,$4,$4)`,
+        [randomUUID(), wfId, repo.headSha, doneAt],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
+         VALUES
+           ($1, 'ManagedWorkflowGraphCommitted', '{"version":2}'::jsonb, $2),
+           ($1, 'ManagedWorkflowRootVerificationPassed', $3::jsonb, $2)`,
+        [
+          wfId,
+          doneAt,
+          JSON.stringify({
+            status: 'PASSED',
+            graph_version: 2,
+            ledger_revision: 1,
+            completion_target: 'merged',
+            integrated_commit: repo.headSha,
+            reused_single_node: true,
+            items: [],
+            verified_at: doneAt,
+          }),
+        ],
+      )
+      await c.query(
+        `UPDATE managed_workflow SET status='DONE', current_graph_version=2, updated_at=$2 WHERE id=$1`,
+        [wfId, doneAt],
+      )
+    })
+
+    const rep = await evaluateAutonomyProductionReadiness({
+      repoId: repo.repoId,
+      since: '2026-10-09T00:00:00.000Z',
+      until: '2026-10-11T12:00:00.000Z',
+      now: () => '2026-10-11T12:00:00.000Z',
+    })
+    expect(rep.original_issue_delivery.all_original_issues.due_issues).toBe(1)
+    expect(rep.original_issue_delivery.all_original_issues.on_time_delivered).toBe(1)
+    expect(rep.original_issue_delivery.all_original_issues.unattended_on_time_delivered).toBe(1)
+    expect(rep.merged_original_issues.authorized_cohort.on_time_unattended).toBe(1)
   })
 })

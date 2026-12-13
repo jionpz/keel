@@ -351,6 +351,7 @@ function buildInlineRoutePackage(input: {
 
 interface SimPr {
   readonly number: number
+  readonly fixture: GitFixture
   readonly url: string
   readonly headBranch: string
   readonly baseBranch: string
@@ -360,6 +361,7 @@ interface SimPr {
   merged: boolean
   mergeSha: string | null
   checksMode: 'success' | 'not_triggered' | 'failure'
+  failingCheckNamesOverride: readonly string[] | null
   failNextChecksCount: number
   filesOverride: readonly PullRequestFile[] | null
 }
@@ -374,42 +376,53 @@ class DeterministicGitHubGateway
   private nextPrNumber = 200
   private readonly byBranch = new Map<string, SimPr>()
   private readonly byNumber = new Map<number, SimPr>()
+  private readonly fixtures = new Map<string, GitFixture>()
   readonly createCalls: PullRequestInput[] = []
   readonly mergeCalls: PullRequestMergeInput[] = []
   readonly deletedBranches: string[] = []
   failNextCreatePrAfterRecordingBranch: string | null = null
   strictBranchBehind = false
 
-  constructor(private readonly fixture: GitFixture) {}
+  constructor(private readonly fixture: GitFixture) {
+    this.fixtures.set(fixture.remoteUrl, fixture)
+  }
+
+  registerFixture(fx: GitFixture): void {
+    this.fixtures.set(fx.remoteUrl, fx)
+  }
 
   uniquePrCount(): number {
     return this.byNumber.size
   }
 
-  prForBranch(branch: string): SimPr | undefined {
-    return this.byBranch.get(branch)
+  prForBranch(branch: string, remoteUrl?: string): SimPr | undefined {
+    if (remoteUrl !== undefined) {
+      return this.byBranch.get(`${remoteUrl}::${branch}`)
+    }
+    for (const pr of this.byBranch.values()) {
+      if (pr.headBranch === branch) return pr
+    }
+    return undefined
   }
 
-  private async remoteHeadSha(branch: string): Promise<string | null> {
+  private async remoteHeadSha(
+    branch: string,
+    fx: GitFixture = this.fixture,
+  ): Promise<string | null> {
     try {
-      return await git(
-        this.fixture.remote,
-        'rev-parse',
-        '--verify',
-        `refs/heads/${branch}^{commit}`,
-      )
+      return await git(fx.remote, 'rev-parse', '--verify', `refs/heads/${branch}^{commit}`)
     } catch {
       return null
     }
   }
 
   private async evaluateMergeability(pr: SimPr) {
-    const baseSha = await git(this.fixture.remote, 'rev-parse', `refs/heads/${pr.baseBranch}`)
-    const headSha = (await this.remoteHeadSha(pr.headBranch)) ?? pr.headSha
+    const baseSha = await git(pr.fixture.remote, 'rev-parse', `refs/heads/${pr.baseBranch}`)
+    const headSha = (await this.remoteHeadSha(pr.headBranch, pr.fixture)) ?? pr.headSha
     pr.headSha = headSha
     const isUpToDate = await run('git', [
       '--git-dir',
-      this.fixture.remote,
+      pr.fixture.remote,
       'merge-base',
       '--is-ancestor',
       baseSha,
@@ -418,7 +431,7 @@ class DeterministicGitHubGateway
       .then(() => true)
       .catch(() => false)
     if (isUpToDate) {
-      const treeSha = await git(this.fixture.remote, 'rev-parse', `${headSha}^{tree}`)
+      const treeSha = await git(pr.fixture.remote, 'rev-parse', `${headSha}^{tree}`)
       return {
         baseSha,
         headSha,
@@ -427,9 +440,9 @@ class DeterministicGitHubGateway
         integrationTreeSha: treeSha,
       }
     }
-    await git(this.fixture.mergeScratch, 'fetch', 'origin', '+refs/heads/*:refs/remotes/origin/*')
+    await git(pr.fixture.mergeScratch, 'fetch', 'origin', '+refs/heads/*:refs/remotes/origin/*')
     const proof = await computeIntegrationProof({
-      worktreePath: this.fixture.mergeScratch,
+      worktreePath: pr.fixture.mergeScratch,
       baseSha,
       headSha,
     })
@@ -452,8 +465,10 @@ class DeterministicGitHubGateway
 
   async createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>> {
     this.createCalls.push(input)
-    const remoteSha = (await this.remoteHeadSha(input.headBranch)) ?? ''
-    const existing = this.byBranch.get(input.headBranch)
+    const fx = this.fixtures.get(input.remoteUrl) ?? this.fixture
+    const remoteSha = (await this.remoteHeadSha(input.headBranch, fx)) ?? ''
+    const branchKey = `${fx.remoteUrl}::${input.headBranch}`
+    const existing = this.byBranch.get(branchKey)
     if (existing !== undefined && existing.state === 'open') {
       existing.headSha = remoteSha
       if (this.failNextCreatePrAfterRecordingBranch === input.headBranch) {
@@ -465,6 +480,7 @@ class DeterministicGitHubGateway
     const number = this.nextPrNumber++
     const pr: SimPr = {
       number,
+      fixture: fx,
       url: `https://github.com/acme/candidate-replay/pull/${number}`,
       headBranch: input.headBranch,
       baseBranch: input.baseBranch,
@@ -474,10 +490,11 @@ class DeterministicGitHubGateway
       merged: false,
       mergeSha: null,
       checksMode: 'success',
+      failingCheckNamesOverride: null,
       failNextChecksCount: 0,
       filesOverride: null,
     }
-    this.byBranch.set(input.headBranch, pr)
+    this.byBranch.set(branchKey, pr)
     this.byNumber.set(number, pr)
     if (this.failNextCreatePrAfterRecordingBranch === input.headBranch) {
       this.failNextCreatePrAfterRecordingBranch = null
@@ -486,10 +503,18 @@ class DeterministicGitHubGateway
     return ok({ number: pr.number, url: pr.url, created: true })
   }
 
+  async findExistingPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo | null>> {
+    const fx = this.fixtures.get(input.remoteUrl) ?? this.fixture
+    const existing = this.byBranch.get(`${fx.remoteUrl}::${input.headBranch}`)
+    if (existing === undefined || existing.state !== 'open') return ok(null)
+    return ok({ number: existing.number, url: existing.url, created: false })
+  }
+
   async findOpenPullRequest(input: {
     readonly headBranch: string
+    readonly remoteUrl?: string
   }): Promise<Result<PullRequestInfo | null>> {
-    const existing = this.byBranch.get(input.headBranch)
+    const existing = this.prForBranch(input.headBranch, input.remoteUrl)
     if (existing === undefined || existing.state !== 'open') return ok(null)
     return ok({ number: existing.number, url: existing.url, created: false })
   }
@@ -538,8 +563,8 @@ class DeterministicGitHubGateway
     const pr = this.byNumber.get(input.number)
     if (pr === undefined) return err(makeError('NOT_FOUND', `missing PR #${input.number}`))
     if (pr.filesOverride !== null) return ok(pr.filesOverride)
-    const baseSha = await git(this.fixture.remote, 'rev-parse', `refs/heads/${pr.baseBranch}`)
-    const diff = await git(this.fixture.remote, 'diff', '--name-only', `${baseSha}...${pr.headSha}`)
+    const baseSha = await git(pr.fixture.remote, 'rev-parse', `refs/heads/${pr.baseBranch}`)
+    const diff = await git(pr.fixture.remote, 'diff', '--name-only', `${baseSha}...${pr.headSha}`)
     const files = diff
       .split('\n')
       .map((s) => s.trim())
@@ -604,13 +629,21 @@ class DeterministicGitHubGateway
       pr.failNextChecksCount -= 1
       conclusion = 'failure'
     }
-    const checks: readonly RequiredCheckFact[] = input.requiredChecks.map((name, idx) => ({
-      name,
-      source: 'check_run',
-      conclusion,
-      externalId: `${pr.number}-${live.headSha.slice(0, 8)}-${idx}`,
-      detailsUrl: `${pr.url}/checks`,
-    }))
+    const checks: readonly RequiredCheckFact[] = input.requiredChecks.map((name, idx) => {
+      const checkConclusion: 'success' | 'failure' =
+        pr.checksMode === 'failure' && pr.failingCheckNamesOverride !== null
+          ? pr.failingCheckNamesOverride.includes(name)
+            ? 'failure'
+            : 'success'
+          : conclusion
+      return {
+        name,
+        source: 'check_run',
+        conclusion: checkConclusion,
+        externalId: `${pr.number}-${live.headSha.slice(0, 8)}-${idx}`,
+        detailsUrl: `${pr.url}/checks`,
+      }
+    })
     return ok({
       repoId: input.repoId,
       repo: 'acme/candidate-replay',
@@ -635,24 +668,24 @@ class DeterministicGitHubGateway
     this.mergeCalls.push(input)
     const pr = this.byNumber.get(input.prNumber)
     if (pr === undefined) return err(makeError('NOT_FOUND', `missing PR #${input.prNumber}`))
-    await git(this.fixture.mergeScratch, 'fetch', 'origin', '+refs/heads/*:refs/remotes/origin/*')
-    const baseSha = await git(this.fixture.remote, 'rev-parse', `refs/heads/${pr.baseBranch}`)
-    const headSha = (await this.remoteHeadSha(pr.headBranch)) ?? pr.headSha
+    await git(pr.fixture.mergeScratch, 'fetch', 'origin', '+refs/heads/*:refs/remotes/origin/*')
+    const baseSha = await git(pr.fixture.remote, 'rev-parse', `refs/heads/${pr.baseBranch}`)
+    const headSha = (await this.remoteHeadSha(pr.headBranch, pr.fixture)) ?? pr.headSha
     if (headSha !== input.expectedHeadSha) {
       return err(makeError('CONFLICT', `expected head ${input.expectedHeadSha}, got ${headSha}`))
     }
-    await git(this.fixture.mergeScratch, 'checkout', '-B', pr.baseBranch, baseSha)
-    await git(this.fixture.mergeScratch, 'reset', '--hard', baseSha)
+    await git(pr.fixture.mergeScratch, 'checkout', '-B', pr.baseBranch, baseSha)
+    await git(pr.fixture.mergeScratch, 'reset', '--hard', baseSha)
     await git(
-      this.fixture.mergeScratch,
+      pr.fixture.mergeScratch,
       'merge',
       '--no-ff',
       '-m',
       input.commitTitle ?? `Merge PR #${pr.number}: ${pr.title}`,
       headSha,
     )
-    const mergeSha = await git(this.fixture.mergeScratch, 'rev-parse', 'HEAD')
-    await git(this.fixture.mergeScratch, 'push', 'origin', `HEAD:refs/heads/${pr.baseBranch}`)
+    const mergeSha = await git(pr.fixture.mergeScratch, 'rev-parse', 'HEAD')
+    await git(pr.fixture.mergeScratch, 'push', 'origin', `HEAD:refs/heads/${pr.baseBranch}`)
     pr.state = 'closed'
     pr.merged = true
     pr.mergeSha = mergeSha
@@ -871,7 +904,7 @@ function createScriptedWorker(input: {
                 output: {
                   schema_version: '1.0',
                   stage: 'verify',
-                  status: 'blocked',
+                  status: 'completed',
                   summary: check.reason,
                   worktree_head: stageInput.input_commit,
                   checks: [
@@ -1022,7 +1055,7 @@ async function runRequiredChecksRecoveryScenario(
   const startedAt = Date.now()
   const fixture = await initGitFixture(join(workRoot, 'fx'))
   const { repoId, baseTime } = await setupReplayRepo(fixture, {
-    requiredChecks: ['ci/test'],
+    requiredChecks: ['ci/lint', 'ci/typecheck', 'ci/test'],
     commitSubjectRegex: '^feat\\([a-z0-9-]+\\): .+',
   })
   const pkgPath = join(workRoot, 'route-pkg.json')
@@ -1093,61 +1126,74 @@ async function runRequiredChecksRecoveryScenario(
     pullRequestStates: gateway,
     pollIntervalMs: 1_000,
     untriggeredTimeoutMs: 60_000,
-    now: () => new Date(Date.now() - 90_000).toISOString(),
+    now: () => new Date(Date.now() - 100_000).toISOString(),
   })
   await runCheckGatewayOnce({
     checks: gateway,
     pullRequestStates: gateway,
     pollIntervalMs: 1_000,
     untriggeredTimeoutMs: 60_000,
-    now: () => new Date(Date.now() - 20_000).toISOString(),
+    now: () => new Date(Date.now() - 38_000).toISOString(),
   })
   const reobs = await recoverFailedPrChecks({
     taskId,
     pullRequestStates: gateway,
-    now: () => new Date(Date.now() - 15_000).toISOString(),
+    now: () => new Date(Date.now() - 35_000).toISOString(),
   })
   if (!reobs.ok || reobs.value?.status !== 'CHECKING') {
     throw new Error(`expected CHECKING after not_triggered reobserve, got ${JSON.stringify(reobs)}`)
   }
 
-  // 连续 3 轮 CI 失败（> 旧阈值 2）均有新 head commit 实质进展，验证不误停
+  // 连续 3 轮 CI 失败（> 旧阈值 2），每轮逐项收敛失败 check 集合，验证不误停
+  const progressiveFailures: readonly (readonly string[])[] = [
+    ['ci/lint', 'ci/typecheck', 'ci/test'],
+    ['ci/typecheck', 'ci/test'],
+    ['ci/test'],
+  ]
   for (let round = 1; round <= 3; round++) {
     pr.checksMode = 'failure'
+    pr.failingCheckNamesOverride = progressiveFailures[round - 1] ?? ['ci/test']
     await runCheckGatewayOnce({
       checks: gateway,
       pullRequestStates: gateway,
       pollIntervalMs: 0,
-      now: () => new Date(Date.now() - 10_000 + round * 1000).toISOString(),
+      now: () => new Date(Date.now() - 30_000 + round * 5_000).toISOString(),
     })
     const ciRework = await recoverFailedPrChecks({
       taskId,
       pullRequestStates: gateway,
-      now: () => new Date(Date.now() - 9_500 + round * 1000).toISOString(),
+      now: () => new Date(Date.now() - 29_000 + round * 5_000).toISOString(),
     })
     if (!ciRework.ok || ciRework.value?.status !== 'READY') {
-      throw new Error(`expected READY on CI rework round ${round}`)
+      throw new Error(`expected READY on CI rework round ${round}, got ${JSON.stringify(ciRework)}`)
     }
     await driveTicketToWaitingGateway(worker, wfId, taskId)
     await runActionGatewayOnce({
       push,
       pullRequests: gateway,
-      now: () => new Date(Date.now() - 8_500 + round * 1000).toISOString(),
+      now: () => new Date(Date.now() - 28_000 + round * 5_000).toISOString(),
     })
   }
 
+  pr.failingCheckNamesOverride = null
   pr.checksMode = 'success'
   await runCheckGatewayOnce({
     checks: gateway,
     pullRequestStates: gateway,
     pollIntervalMs: 0,
-    now: () => new Date().toISOString(),
+    now: () => new Date(Date.now() - 5_000).toISOString(),
+  })
+  await evaluateAndQueueMergeForReadyTicket({
+    taskId,
+    pullRequestStates: gateway,
+    now: () => new Date(Date.now() - 4_000).toISOString(),
   })
   await runActionGatewayOnce({
     push,
     pullRequests: gateway,
+    pullRequestStates: gateway,
     pullRequestMerge: gateway,
-    now: () => new Date().toISOString(),
+    now: () => new Date(Date.now() - 3_000).toISOString(),
   })
   await tickManagedWorkflow(worker, wfId)
   const proj = await getManagedWorkflowProjection(wfId)
@@ -1186,6 +1232,11 @@ async function runRequiredChecksRecoveryScenario(
       evalRep.cohorts.authorized_cohort.cost_and_quality.unauthorized_high_risk_actions,
     dead_end_waits: evalRep.cohorts.authorized_cohort.permanently_stuck_tasks.count,
     evidence_refs: [pr.url, ...(pr.mergeSha ? [`merge:${pr.mergeSha}`] : [])],
+  }
+  if (!sampleOutcome.on_time_delivered || !sampleOutcome.unattended_on_time_delivered) {
+    throw new Error(
+      `base-02 missing on-time unattended proof: ${JSON.stringify(evalRep.original_issue_delivery.items[0]?.diagnostics)}`,
+    )
   }
 
   return {
@@ -1299,16 +1350,22 @@ async function runHeadDriftIntegrationScenario(
     workerB,
   )
 
-  // A、B 同时基于 v1 执行到 PR_OPENED / CHECKING；A 先合入主线将 origin/main 推至 apiVersion = 2
+  // A 先完成 check -> 入队 -> 合入主线将 origin/main 推至 apiVersion = 2；同时 B 在 v1 上打开 PR
   await driveTicketToWaitingGateway(workerA, wfA.wfId, wfA.taskId)
+  await runActionGatewayOnce({ push, pullRequests: gateway, now: () => new Date().toISOString() })
   await driveTicketToWaitingGateway(workerB, wfB.wfId, wfB.taskId)
   await runActionGatewayOnce({ push, pullRequests: gateway, now: () => new Date().toISOString() })
-  await runActionGatewayOnce({ push, pullRequests: gateway, now: () => new Date().toISOString() })
   await runCheckGatewayOnce({ checks: gateway, pullRequestStates: gateway, pollIntervalMs: 0 })
   await runCheckGatewayOnce({ checks: gateway, pullRequestStates: gateway, pollIntervalMs: 0 })
+  await evaluateAndQueueMergeForReadyTicket({
+    taskId: wfA.taskId,
+    pullRequestStates: gateway,
+    now: () => new Date().toISOString(),
+  })
   await runActionGatewayOnce({
     push,
     pullRequests: gateway,
+    pullRequestStates: gateway,
     pullRequestMerge: gateway,
     now: () => new Date().toISOString(),
   })
@@ -1394,6 +1451,11 @@ async function runHeadDriftIntegrationScenario(
       ...(prB?.url ? [prB.url] : []),
       ...(prB?.mergeSha ? [`merge:${prB.mergeSha}`] : []),
     ],
+  }
+  if (!sampleOutcome.on_time_delivered || !sampleOutcome.unattended_on_time_delivered) {
+    throw new Error(
+      `base-03 missing on-time unattended proof: ${JSON.stringify(evalRep.original_issue_delivery.items.map((i) => i.diagnostics))}`,
+    )
   }
 
   return {
@@ -1483,30 +1545,40 @@ async function runModelFaultTianwenRescueScenario(
     throw new Error('same-epoch isolated task woke unexpectedly')
   }
 
-  // Phase 2: 升级新纪元 v2（SQL+TS 双端协同唤醒），随后经历 >$0.50 + 4 次限流/瞬态并严格遵从 Retry-After，第 5 次救援交付
+  // Phase 2: 升级新纪元 v2（SQL+TS 双端协同唤醒），随后经历 >$0.50 + 4 轮限流/瞬态（每轮主备故障转移共尝试 2 次）并严格遵从 Retry-After，第 5 轮经 backup-1 救援交付
   let clockMs = Date.now() + 60_000
-  let rescueRound = 0
+  let currentTick = 0
+  let callInCurrentTick = 0
   const reworkDecide = makeSupervisorReworkDecide(policy.id, policy.version)
   const multiFaultDecide: ManagedTicketDecisionRunner = async (req) => {
-    rescueRound += 1
-    if (rescueRound === 1) {
+    callInCurrentTick += 1
+    if (currentTick === 1 && callInCurrentTick === 1) {
       return {
         ok: false,
         error: makeError('HARNESS_UNAVAILABLE', 'HTTP 429 limit'),
         usage: { tokens_in: 400, tokens_out: 40, cost_usd: 0.55, cost_basis: 'billed' },
       }
     }
-    if (rescueRound <= 4) {
+    if (currentTick <= 4) {
       return {
         ok: false,
         error: makeError('HARNESS_UNAVAILABLE', 'HTTP 429 Retry-After: 45s'),
         usage: { tokens_in: 50, tokens_out: 10, cost_usd: 0.02, cost_basis: 'billed' },
       }
     }
+    if (callInCurrentTick === 1) {
+      return {
+        ok: false,
+        error: makeError('HARNESS_UNAVAILABLE', 'primary model unavailable, failover to backup-1'),
+        usage: ZERO_USAGE,
+      }
+    }
     return reworkDecide(req)
   }
 
   for (let i = 0; i < 4; i++) {
+    currentTick += 1
+    callInCurrentTick = 0
     const res = await tickTianwenSupervisor(
       {
         runtimeVersion: '0.11.6-acc-b',
@@ -1523,6 +1595,8 @@ async function runModelFaultTianwenRescueScenario(
     clockMs = retryAt ? Date.parse(retryAt) + 1000 : clockMs + 60_000
   }
 
+  currentTick += 1
+  callInCurrentTick = 0
   const rescued = await tickTianwenSupervisor(
     {
       runtimeVersion: '0.11.6-acc-b',
@@ -1539,9 +1613,15 @@ async function runModelFaultTianwenRescueScenario(
   await driveTicketToWaitingGateway(worker, wfId, taskId)
   await runActionGatewayOnce({ push, pullRequests: gateway, now: () => new Date().toISOString() })
   await runCheckGatewayOnce({ checks: gateway, pullRequestStates: gateway, pollIntervalMs: 0 })
+  await evaluateAndQueueMergeForReadyTicket({
+    taskId,
+    pullRequestStates: gateway,
+    now: () => new Date().toISOString(),
+  })
   await runActionGatewayOnce({
     push,
     pullRequests: gateway,
+    pullRequestStates: gateway,
     pullRequestMerge: gateway,
     now: () => new Date().toISOString(),
   })
@@ -1581,6 +1661,11 @@ async function runModelFaultTianwenRescueScenario(
       ...(pr?.mergeSha ? [`merge:${pr.mergeSha}`] : []),
     ],
   }
+  if (!sampleOutcome.on_time_delivered || !sampleOutcome.unattended_on_time_delivered) {
+    throw new Error(
+      `base-05 missing on-time unattended proof: ${JSON.stringify(evalRep.original_issue_delivery.items[0]?.diagnostics)}`,
+    )
+  }
 
   return {
     status: 'PASSED',
@@ -1615,12 +1700,14 @@ async function runMultiRepoSiblingLivenessScenario(
   const pkgObj = buildInlineRoutePackage({ explicitRoutePackagePath: explicitRoutePkg })
   const pkgPath = join(workRoot, 'route-pkg.json')
   await writeFile(pkgPath, JSON.stringify(pkgObj))
-  const gw1 = new DeterministicGitHubGateway(fx1)
-  const gw2 = new DeterministicGitHubGateway(fx2)
+  const gateway = new DeterministicGitHubGateway(fx1)
+  gateway.registerFixture(fx2)
+  const gw1 = gateway
+  const gw2 = gateway
   const push = new GitCliPushGateway(null)
 
   const checklist16 = Array.from({ length: 16 }, (_, idx) => `- [ ] 跨目录验收条目第 ${idx + 1} 项`)
-  const longPadding = '背景说明：需要前后端契约一致、跨目录同步更新且不遗漏任何清单项。'.repeat(130)
+  const longPadding = '背景说明：需要前后端契约一致、跨目录同步更新且不遗漏任何清单项。'.repeat(240)
   const issueBody16 = [
     'GitHub issue acme/candidate-replay#106：长正文 16 项验收',
     '',
@@ -1814,20 +1901,19 @@ async function runMultiRepoSiblingLivenessScenario(
     }
     await tickManagedWorkflow(worker1, wf1, { inlineTicket: true })
     await tickManagedWorkflow(worker2, wf2.wfId, { inlineTicket: true })
-    await runActionGatewayOnce({
-      push,
-      pullRequests: gw1,
-      pullRequestMerge: gw1,
+    await runCheckGatewayOnce({ checks: gateway, pullRequestStates: gateway, pollIntervalMs: 0 })
+    await evaluateAndQueueMergeForReadyTicket({
+      pullRequestStates: gateway,
       now: () => new Date().toISOString(),
     })
     await runActionGatewayOnce({
       push,
-      pullRequests: gw2,
-      pullRequestMerge: gw2,
+      pullRequests: gateway,
+      pullRequestStates: gateway,
+      pullRequestMerge: gateway,
       now: () => new Date().toISOString(),
     })
-    await runCheckGatewayOnce({ checks: gw1, pullRequestStates: gw1, pollIntervalMs: 0 })
-    await runCheckGatewayOnce({ checks: gw2, pullRequestStates: gw2, pollIntervalMs: 0 })
+    await runCheckGatewayOnce({ checks: gateway, pullRequestStates: gateway, pollIntervalMs: 0 })
   }
 
   const final1 = await getManagedWorkflowProjection(wf1)
@@ -1882,6 +1968,11 @@ async function runMultiRepoSiblingLivenessScenario(
       evalRep.cohorts.authorized_cohort.cost_and_quality.unauthorized_high_risk_actions,
     dead_end_waits: evalRep.cohorts.authorized_cohort.permanently_stuck_tasks.count,
     evidence_refs: [`obligations:16/16`, `nodes:${final1.value.nodes.length}`],
+  }
+  if (!sampleOutcome.on_time_delivered || !sampleOutcome.unattended_on_time_delivered) {
+    throw new Error(
+      `base-06 missing on-time unattended proof: ${JSON.stringify(evalRep.original_issue_delivery.items[0]?.diagnostics)}`,
+    )
   }
 
   return {
@@ -2023,6 +2114,13 @@ async function runSystemicHealingUpgradeScenario(
 
   const { repoId } = await setupReplayRepo(targetFixture)
   await registerRepoQuietly([sourceFixture.remoteUrl, '--local-path', sourceFixture.root])
+  const sourceRepoRow = (
+    await asOwner((c) =>
+      c.query<{ id: string }>('SELECT id FROM repo WHERE remote_url=$1', [sourceFixture.remoteUrl]),
+    )
+  ).rows[0]
+  if (sourceRepoRow === undefined) throw new Error('missing source repo row')
+  const sourceRepoId = sourceRepoRow.id
   const pkgPath = join(workRoot, 'route-pkg.json')
   await writeFile(
     pkgPath,
@@ -2046,23 +2144,34 @@ async function runSystemicHealingUpgradeScenario(
   await asOwner(async (c) => {
     await c.query(
       `INSERT INTO managed_systemic_incident(
-         id, idempotency_key, root_cause_code, fault_class, attribution,
-         target_repo_authority, issue_number, issue_url, status,
-         recovery_failures, max_recovery_failures, affected_task_ids,
-         component_versions_before, fix_pr_number, fix_merge_sha, fix_ci_status,
+         id, idempotency_key, fingerprint, attribution, root_cause_code,
+         origin_repo_id, target_repo_id, target_remote_url, status,
+         issue_number, issue_title, issue_marker, component_fingerprint,
+         required_fix_spec, affected_task_ids, recovery_failures, max_recovery_failures,
          created_at, updated_at
        ) VALUES (
-         $1, $2, 'keel.verify.upgrade_test', 'systemic_bug', 'self_runtime',
-         $3, 388, 'https://github.com/jionpz/keel/issues/388', 'FIX_MERGED_PENDING_DEPLOY',
-         0, 1, $4::jsonb, '{"keel":"0.11.6"}'::jsonb, 409, $5, 'success',
-         $6::timestamptz, $6::timestamptz
+         $1, $2, $3, 'keel', 'keel.verify.upgrade_test',
+         $4, $5, $6, 'FIX_MERGED_PENDING_DEPLOY',
+         388, '修复自升级测试故障', $7, '{"keel":"0.11.6"}'::jsonb,
+         $8::jsonb, $9::jsonb, 0, 1,
+         $10::timestamptz, $10::timestamptz
        )`,
       [
         incId,
         `sys-515-${incId}`,
+        `fp-${incId}`,
+        repoId,
+        sourceRepoId,
         sourceFixture.remoteUrl,
+        `<!-- keel-systemic:${incId} -->`,
+        JSON.stringify({
+          component: 'keel',
+          requiredVersion: '0.11.7-rc.bad',
+          requiredCapability: null,
+          observedBrokenVersion: '0.11.6',
+          fixProbeHint: null,
+        }),
         JSON.stringify([taskId]),
-        fixSha,
         nowIso,
       ],
     )
@@ -2251,7 +2360,9 @@ async function runSystemicHealingUpgradeScenario(
     componentVersions: { keel: restartedVersion },
     upgradeChannel: channel,
     healingConfig: {
-      targetRepos: { keel: { repoId, remoteUrl: sourceFixture.remoteUrl, enabled: true } },
+      targetRepos: {
+        keel: { repoId: sourceRepoId, remoteUrl: sourceFixture.remoteUrl, enabled: true },
+      },
       probeBackoffBaseMs: 0,
     },
     now: new Date(Date.now() + 60_000).toISOString(),
@@ -2266,7 +2377,9 @@ async function runSystemicHealingUpgradeScenario(
       componentVersions: { keel: restartedVersion },
       upgradeChannel: channel,
       healingConfig: {
-        targetRepos: { keel: { repoId, remoteUrl: sourceFixture.remoteUrl, enabled: true } },
+        targetRepos: {
+          keel: { repoId: sourceRepoId, remoteUrl: sourceFixture.remoteUrl, enabled: true },
+        },
         probeBackoffBaseMs: 0,
       },
       now: new Date(Date.now() + 120_000).toISOString(),
