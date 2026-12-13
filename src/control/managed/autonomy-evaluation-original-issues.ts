@@ -75,6 +75,7 @@ export interface OriginalIssueWorkflowRow {
 export interface OriginalIssueWorkflowNodeRow {
   readonly workflow_id: string
   readonly node_id: string
+  readonly origin_node_id?: string | null
   readonly node_key: string
   readonly graph_version: number
   readonly ticket_task_id: string | null
@@ -511,8 +512,9 @@ export async function readOriginalIssueFamilyData(
     wfIds.length === 0
       ? Promise.resolve([] as readonly Record<string, unknown>[])
       : query(
-          `SELECT n.workflow_id, n.id AS node_id, n.node_key, n.graph_version,
-                  n.ticket_task_id, n.status, n.created_at::text AS created_at,
+          `SELECT n.workflow_id, n.id AS node_id, n_origin.id AS origin_node_id, n.node_key, n.graph_version,
+                  COALESCE(n.ticket_task_id, n_origin.ticket_task_id) AS ticket_task_id,
+                  n.status, n.created_at::text AS created_at,
                   n.updated_at::text AS updated_at,
                   t.status AS task_status, t.created_at::text AS task_created_at,
                   t.updated_at::text AS task_updated_at,
@@ -534,7 +536,11 @@ export async function readOriginalIssueFamilyData(
                       AND p.status = 'CONSUMED' AND p.issued_at <= o.updated_at
                     WHERE t.id IS NOT NULL
                       AND t.completion_target = 'merged'
-                      AND a.node_id = n.id AND a.workflow_id = n.workflow_id AND a.graph_version = n.graph_version
+                      AND a.workflow_id = n.workflow_id
+                      AND (
+                        (a.node_id = n.id AND a.graph_version = n.graph_version)
+                        OR (n_origin.id IS NOT NULL AND a.node_id = n_origin.id AND a.graph_version = n_origin.graph_version)
+                      )
                       AND a.stage = 'archive' AND a.created_at <= $2::timestamptz
                       AND (a.status = 'VALID' OR a.invalidated_at > $2::timestamptz)
                       AND a.evidence->>'ticket_task_id' = t.id::text
@@ -549,8 +555,12 @@ export async function readOriginalIssueFamilyData(
                   (
                     EXISTS (
                       SELECT 1 FROM public.managed_workflow_evidence a
-                      WHERE a.workflow_id = n.workflow_id AND a.node_id = n.id
-                        AND a.graph_version = n.graph_version AND a.stage = 'archive'
+                      WHERE a.workflow_id = n.workflow_id
+                        AND (
+                          (a.node_id = n.id AND a.graph_version = n.graph_version)
+                          OR (n_origin.id IS NOT NULL AND a.node_id = n_origin.id AND a.graph_version = n_origin.graph_version)
+                        )
+                        AND a.stage = 'archive'
                         AND a.created_at <= $2::timestamptz
                         AND (a.status = 'VALID' OR a.invalidated_at > $2::timestamptz)
                         AND (
@@ -574,7 +584,7 @@ export async function readOriginalIssueFamilyData(
                     JOIN public.managed_workflow_event b ON b.workflow_id::text = e.payload->>'childWorkflowId'
                       AND b.type = 'ManagedWorkflowBound'
                       AND b.payload->>'parentWorkflowId' = n.workflow_id::text
-                      AND b.payload->>'parentTaskId' = n.ticket_task_id::text
+                      AND b.payload->>'parentTaskId' = COALESCE(n.ticket_task_id, n_origin.ticket_task_id)::text
                       AND b.occurred_at <= $2::timestamptz
                     WHERE t.id IS NOT NULL
                       AND e.task_id = t.id
@@ -586,8 +596,21 @@ export async function readOriginalIssueFamilyData(
                   ) AS replaced_by_child_workflow_id
            FROM public.managed_workflow_node n
            JOIN public.managed_workflow w ON w.id = n.workflow_id
+           LEFT JOIN LATERAL (
+             SELECT prev.id, prev.graph_version, prev.ticket_task_id
+             FROM public.managed_workflow_node prev
+             WHERE n.ticket_task_id IS NULL
+               AND n.status = 'ARCHIVED'
+               AND prev.workflow_id = n.workflow_id
+               AND prev.node_key = n.node_key
+               AND prev.graph_version < n.graph_version
+               AND prev.ticket_task_id IS NOT NULL
+               AND prev.created_at <= $2::timestamptz
+             ORDER BY prev.graph_version DESC
+             LIMIT 1
+           ) n_origin ON TRUE
            LEFT JOIN public.managed_ticket_task t
-             ON t.id = n.ticket_task_id AND t.created_at <= $2::timestamptz
+             ON t.id = COALESCE(n.ticket_task_id, n_origin.ticket_task_id) AND t.created_at <= $2::timestamptz
            WHERE n.workflow_id = ANY($1::uuid[])
              AND n.created_at <= $2::timestamptz
            ORDER BY n.workflow_id ASC, n.graph_version ASC, n.created_at ASC, n.id ASC`,
@@ -650,6 +673,10 @@ export async function readOriginalIssueFamilyData(
     nodes: nodeRows.map((row) => ({
       workflow_id: String(row.workflow_id),
       node_id: String(row.node_id),
+      origin_node_id:
+        row.origin_node_id === null || row.origin_node_id === undefined
+          ? null
+          : String(row.origin_node_id),
       node_key: String(row.node_key),
       graph_version: Number(row.graph_version ?? 1),
       ticket_task_id: row.ticket_task_id === null ? null : String(row.ticket_task_id),
@@ -817,7 +844,13 @@ function reconstructWorkflowAsOf(input: {
   )
   if (
     activeNodes.length > 0 &&
-    activeNodes.every((n) => archivedNodeIds.has(n.node_id)) &&
+    activeNodes.every(
+      (n) =>
+        archivedNodeIds.has(n.node_id) ||
+        (n.origin_node_id !== undefined &&
+          n.origin_node_id !== null &&
+          archivedNodeIds.has(n.origin_node_id)),
+    ) &&
     latestRootVerificationType !== 'ManagedWorkflowRootVerificationFailed' &&
     status !== 'CANCELLED' &&
     status !== 'FAILED'
@@ -949,7 +982,11 @@ function isNodeArchivedAsOf(
     .reverse()
     .find(
       (ev) =>
-        ev.type === 'ManagedWorkflowNodeArchived' && asString(ev.payload?.nodeId) === node.node_id,
+        ev.type === 'ManagedWorkflowNodeArchived' &&
+        (asString(ev.payload?.nodeId) === node.node_id ||
+          (node.origin_node_id !== undefined &&
+            node.origin_node_id !== null &&
+            asString(ev.payload?.nodeId) === node.origin_node_id)),
     )
   if (archivedEv !== undefined) {
     const ms = Date.parse(archivedEv.occurred_at)

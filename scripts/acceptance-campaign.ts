@@ -15,8 +15,11 @@ import {
   runAcceptanceCampaign,
 } from '../src/acceptance/campaign-runner.js'
 
+const rawArgs = process.argv.slice(2)
+const cliArgs = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
+
 const { values } = parseArgs({
-  args: process.argv.slice(2),
+  args: cliArgs,
   options: {
     repo: { type: 'string' },
     'authorized-repo': { type: 'string' },

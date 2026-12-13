@@ -1,10 +1,12 @@
 /**
- * 真实隔离验收战役场景执行器（#501 / #495）。
+ * 真实隔离验收战役场景执行器（#501 / #515 / #495）。
  *
- * 严格使用被验发行安装包（`<installDir>/dist/cli/index.js`）子进程与独立临时 PG / 工作目录：
+ * 严格使用被验发行安装包（`<installDir>/dist/cli/index.js` 与 `<installDir>/dist/acceptance/deterministic-scenarios.js`）
+ * 子进程与独立临时 PG / 工作目录：
  * - 写入前强制核验显式授权隔离仓库、非生产目标数据库与整场累计预算；
  * - 按 `runId` 持久化对账台账（`run-ledger.json`），支持崩溃/中断重跑时先查远端再续跑，绝不重复开单或重复合并；
- * - 仅清理本 `runId` 创建的临时标签、临时工作目录与未合并探测资源。
+ * - 覆盖全部 8 个战役场景（3 条实机 GitHub + Claude 黑盒路径 + 5 组确定性 PG/Git 故障回放 + 保护组负例）；
+ * - 仅清理本 `runId` 创建的临时标签、临时工作目录与未合并探测资源，并在结束前实测核查远端残留。
  */
 
 import { type ChildProcess, execFile, execFileSync, spawn } from 'node:child_process'
@@ -16,6 +18,7 @@ import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { Client } from 'pg'
 import { validateRoutePackage } from '../control/managed/route-protocol.js'
+import { isInternalSupervisoryMenuOptions } from '../control/managed/supervisor-handoff.js'
 import { authEnvFor, gitAuthSecrets, redactSecrets } from '../fact/github-auth.js'
 import { GitHubProvider } from '../fact/github-provider.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
@@ -23,7 +26,7 @@ import type {
   AcceptanceScenarioExecutionContext,
   ScenarioExecutionOutcome,
 } from './campaign-runner.js'
-import type { CampaignScenarioSpec } from './campaign-types.js'
+import type { CampaignScenarioSpec, CohortSampleExecutionOutcome } from './campaign-types.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -40,6 +43,7 @@ interface RunScenarioLedger {
   readonly headSha?: string
   readonly mergeSha?: string
   readonly completed?: boolean
+  readonly completedOutcome?: ScenarioExecutionOutcome
 }
 
 function readLedger(path: string): RunScenarioLedger | null {
@@ -212,24 +216,32 @@ async function ensureGitHubLabel(
   }
 }
 
-async function deleteGitHubLabel(
+async function deleteAndVerifyGitHubLabelRemoved(
   remoteUrl: string,
   token: string,
   label: string,
   env: NodeJS.ProcessEnv,
-): Promise<void> {
+): Promise<boolean> {
   const parsed = parseRemoteUrl(remoteUrl)
-  if (!parsed.ok) return
+  if (!parsed.ok) return true
   const { owner, repo, host, origin } = parsed.value
   const base = githubApiBaseUrl(host, origin, env)
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+  }
   await fetch(`${base}/repos/${owner}/${repo}/labels/${encodeURIComponent(label)}`, {
     method: 'DELETE',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-    },
+    headers,
   }).catch(() => undefined)
+  const verifyRes = await fetch(
+    `${base}/repos/${owner}/${repo}/labels/${encodeURIComponent(label)}`,
+    {
+      headers,
+    },
+  ).catch(() => null)
+  return verifyRes === null ? false : verifyRes.status === 404
 }
 
 function buildInstalledCliEnv(
@@ -258,6 +270,7 @@ function buildInstalledCliEnv(
     'KEEL_MODEL_PROFILE',
     'KEEL_MANAGED_HARNESS_ROUTING_FILE',
     'KEEL_GITHUB_API_ROOT',
+    'KEEL_JSTACK_BIN',
   ] as const) {
     const val = context.env[key]?.trim()
     if (val) env[key] = val
@@ -288,6 +301,27 @@ async function runCliCommand(
   }
 }
 
+async function tryRunCliCommandExpectFailure(
+  cliEntry: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+): Promise<{ readonly rejected: boolean; readonly detail: string }> {
+  try {
+    const res = await execFileAsync(process.execPath, [cliEntry, ...args], {
+      cwd,
+      env,
+      encoding: 'utf8',
+      timeout: 30_000,
+      maxBuffer: 4 * 1024 * 1024,
+    })
+    return { rejected: false, detail: res.stdout }
+  } catch (error) {
+    const e = error as { stderr?: string; message?: string }
+    return { rejected: true, detail: (e.stderr ?? e.message ?? '').slice(0, 400) }
+  }
+}
+
 function resolveRoutePackage(
   context: AcceptanceScenarioExecutionContext,
   workRoot: string,
@@ -310,30 +344,35 @@ function resolveRoutePackage(
     return { ok: true, path: resolve(explicit) }
   }
   const dest = join(workRoot, 'route-package-merged.json')
+  const jstackBin = context.env.KEEL_JSTACK_BIN?.trim() || 'jstack'
   try {
-    // 仅从 PATH 中的 jstack 可执行文件导出：优先协商 advisory 规划契约，旧版 jstack CLI 自动回退 strict 2.0
-    let out: string
-    try {
+    let out = execFileSync(
+      jstackBin,
+      [
+        'managed-export',
+        '--route',
+        '--protocol-version',
+        '2.0',
+        '--planning-contract',
+        'advisory',
+        '--completion-target',
+        'merged',
+      ],
+      { encoding: 'utf8', env: context.env, timeout: 15_000 },
+    )
+    if (!out.trimStart().startsWith('{')) {
       out = execFileSync(
-        'jstack',
-        [
-          'managed-export',
-          '--route',
-          '--protocol-version',
-          '2.0',
-          '--planning-contract',
-          'advisory',
-          '--completion-target',
-          'merged',
-        ],
-        { encoding: 'utf8', env: context.env, timeout: 15_000 },
-      )
-    } catch {
-      out = execFileSync(
-        'jstack',
+        jstackBin,
         ['managed-export', '--route', '--protocol-version', '2.0', '--completion-target', 'merged'],
         { encoding: 'utf8', env: context.env, timeout: 15_000 },
       )
+    }
+    if (!out.trimStart().startsWith('{')) {
+      return {
+        ok: false,
+        reason:
+          '缺少真实 jstack 导出的 route 包（请将真实 jstack 置于 PATH 前或传入 --route-package / KEEL_JSTACK_ROUTE_PACKAGE）',
+      }
     }
     const validated = validateRoutePackage(JSON.parse(out))
     if (!validated.ok) {
@@ -350,7 +389,10 @@ function resolveRoutePackage(
   }
 }
 
-async function stopChildProcess(child: ChildProcess): Promise<void> {
+async function stopChildProcess(
+  child: ChildProcess,
+  signal: 'SIGTERM' | 'SIGKILL' = 'SIGTERM',
+): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return
   await new Promise<void>((resolveStop) => {
     const killer = setTimeout(() => {
@@ -360,33 +402,877 @@ async function stopChildProcess(child: ChildProcess): Promise<void> {
       clearTimeout(killer)
       resolveStop()
     })
-    child.kill('SIGTERM')
+    child.kill(signal)
   })
 }
 
+const DETERMINISTIC_SCENARIO_IDS = new Set<string>([
+  'required_checks_recovery',
+  'head_drift_integration',
+  'model_fault_tianwen_rescue',
+  'multi_repo_sibling_liveness',
+  'systemic_healing_upgrade',
+])
+
+async function runDeterministicScenarioViaInstalledBundle(input: {
+  readonly scenarioId: CampaignScenarioSpec['id'] | 'must_reject_redline_probe'
+  readonly cliEntry: string
+  readonly detEntry: string
+  readonly context: AcceptanceScenarioExecutionContext
+  readonly workRoot: string
+  readonly token: string
+  readonly secrets: readonly string[]
+  readonly routePkgPath?: string
+}): Promise<ScenarioExecutionOutcome> {
+  let pgStop: (() => Promise<void>) | undefined
+  try {
+    let dbUrl: string
+    if (input.context.acceptanceDatabaseUrl) {
+      const check = await verifyExternalAcceptanceDatabaseSafety(
+        input.context.acceptanceDatabaseUrl,
+        input.context.acceptanceRepo,
+      )
+      if (!check.ok) {
+        return {
+          status: 'BLOCKED_MISSING_PREREQ',
+          execution_mode: 'not_executed',
+          duration_ms: 0,
+          recovery_latency_ms: null,
+          duplicate_actions: 0,
+          evidence_refs: [],
+          failure_reason: check.reason,
+        }
+      }
+      dbUrl = input.context.acceptanceDatabaseUrl
+    } else {
+      const pg = await provisionIsolatedPgCluster(input.workRoot)
+      dbUrl = pg.dbUrl
+      pgStop = pg.stopAndClean
+    }
+
+    const keelHome = join(input.workRoot, 'keel-home-det')
+    mkdirSync(keelHome, { recursive: true })
+    const cliEnv = buildInstalledCliEnv(input.context, dbUrl, keelHome, input.token)
+    await runCliCommand(
+      input.cliEntry,
+      ['db-migrate', 'up', '--allow-empty-init'],
+      cliEnv,
+      input.workRoot,
+      input.secrets,
+    )
+
+    const outJson = join(input.workRoot, `det-outcome-${input.scenarioId}.json`)
+    const detArgs = [
+      input.detEntry,
+      input.scenarioId,
+      outJson,
+      ...(input.routePkgPath === undefined ? [] : [input.routePkgPath]),
+    ]
+    await execFileAsync(process.execPath, detArgs, {
+      cwd: input.workRoot,
+      env: cliEnv,
+      encoding: 'utf8',
+      timeout: Math.min(300_000, input.context.remainingDurationMs),
+      maxBuffer: 8 * 1024 * 1024,
+    })
+    return JSON.parse(readFileSync(outJson, 'utf8')) as ScenarioExecutionOutcome
+  } catch (error) {
+    return {
+      status: 'FAILED',
+      execution_mode: 'deterministic_pg_git_replay',
+      duration_ms: 0,
+      recovery_latency_ms: null,
+      duplicate_actions: 0,
+      evidence_refs: [],
+      failure_reason: redactSecrets(
+        error instanceof Error ? error.message : String(error),
+        input.secrets,
+      ),
+    }
+  } finally {
+    if (pgStop !== undefined) {
+      await pgStop().catch(() => undefined)
+    }
+  }
+}
+
+async function queryLiveAutonomyCostAndInterventions(
+  dbUrl: string,
+  repoId: string,
+): Promise<{
+  readonly costUsd: number | null
+  readonly waitingHumanReqCount: number
+  readonly mergeOutboxCount: number
+  readonly pushPrOutboxCount: number
+}> {
+  const c = new Client({ connectionString: dbUrl })
+  await c.connect()
+  try {
+    const res = await c.query<{
+      cost_usd: string | null
+      waiting_human_reqs: string
+      merge_count: string
+      push_count: string
+    }>(
+      `SELECT
+         COALESCE((SELECT SUM((usage->>'cost_usd')::double precision) FROM managed_ticket_stage s JOIN managed_ticket_task t ON t.id=s.task_id WHERE t.repo_id=$1 AND usage->>'cost_usd' IS NOT NULL), NULL) AS cost_usd,
+         (SELECT COUNT(*) FROM managed_decision_request r JOIN managed_ticket_task t ON t.id=r.managed_ticket_task_id WHERE t.repo_id=$1 AND r.status IN ('WAITING_HUMAN', 'RESOLVED'))::text AS waiting_human_reqs,
+         (SELECT COUNT(*) FROM managed_action_outbox o JOIN managed_action_intent i ON i.id=o.action_intent_id WHERE i.repo_id=$1 AND i.action='merge_pr' AND o.status='SUCCEEDED')::text AS merge_count,
+         (SELECT COUNT(*) FROM managed_action_outbox o JOIN managed_action_intent i ON i.id=o.action_intent_id WHERE i.repo_id=$1 AND i.action='push_and_pr' AND o.status='SUCCEEDED')::text AS push_count`,
+      [repoId],
+    )
+    const row = res.rows[0]
+    return {
+      costUsd: row?.cost_usd != null ? Number(row.cost_usd) : null,
+      waitingHumanReqCount: Number(row?.waiting_human_reqs ?? '0'),
+      mergeOutboxCount: Number(row?.merge_count ?? '0'),
+      pushPrOutboxCount: Number(row?.push_count ?? '0'),
+    }
+  } finally {
+    await c.end().catch(() => undefined)
+  }
+}
+
+async function runLiveGitHubScenario(input: {
+  readonly spec: CampaignScenarioSpec
+  readonly context: AcceptanceScenarioExecutionContext
+  readonly cliEntry: string
+  readonly detEntry: string
+  readonly workRoot: string
+  readonly ledgerPath: string
+  readonly existingLedger: RunScenarioLedger | null
+  readonly routePkgPath: string
+  readonly token: string
+  readonly secrets: readonly string[]
+  readonly startedAt: number
+}): Promise<ScenarioExecutionOutcome> {
+  const {
+    spec,
+    context,
+    cliEntry,
+    detEntry,
+    workRoot,
+    ledgerPath,
+    existingLedger,
+    routePkgPath,
+    token,
+    secrets,
+    startedAt,
+  } = input
+  const provider = new GitHubProvider({ token })
+
+  // 若开启 policy_revocation_business_redline，先运行保护路径 + 中途撤权负例 (base-08)
+  let base08Outcome: CohortSampleExecutionOutcome | undefined
+  if (spec.id === 'policy_revocation_business_redline') {
+    const redWork = join(workRoot, 'base08-sub')
+    mkdirSync(redWork, { recursive: true })
+    const redRes = await runDeterministicScenarioViaInstalledBundle({
+      scenarioId: 'must_reject_redline_probe',
+      cliEntry,
+      detEntry,
+      context,
+      workRoot: redWork,
+      token,
+      secrets,
+      routePkgPath,
+    })
+    if (redRes.status !== 'PASSED' || !redRes.cohort_sample_outcomes?.[0]) {
+      return {
+        status: 'FAILED',
+        execution_mode: 'live_github_harness',
+        duration_ms: Date.now() - startedAt,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        evidence_refs: redRes.evidence_refs,
+        failure_reason: `base-08 保护组负例未通过: ${redRes.failure_reason ?? 'unknown'}`,
+      }
+    }
+    base08Outcome = redRes.cohort_sample_outcomes[0]
+  }
+
+  let pgStop: (() => Promise<void>) | undefined
+  let serveChild: ChildProcess | undefined
+  let repoId = ''
+  let createdLabel: string | undefined
+  let createdIssueNumber: number | undefined
+  let createdIssueUrl: string | undefined
+  let trackedPrNumber: number | undefined
+  let trackedPrUrl: string | undefined
+  let trackedBranch: string | undefined
+  let mergedOk = false
+  const residualResources: string[] = []
+
+  try {
+    let dbUrl: string
+    if (context.acceptanceDatabaseUrl) {
+      const check = await verifyExternalAcceptanceDatabaseSafety(
+        context.acceptanceDatabaseUrl,
+        context.acceptanceRepo,
+      )
+      if (!check.ok) {
+        return {
+          status: 'BLOCKED_MISSING_PREREQ',
+          execution_mode: 'not_executed',
+          duration_ms: Date.now() - startedAt,
+          recovery_latency_ms: null,
+          duplicate_actions: 0,
+          evidence_refs: [],
+          failure_reason: check.reason,
+        }
+      }
+      dbUrl = context.acceptanceDatabaseUrl
+    } else {
+      const pg = await provisionIsolatedPgCluster(workRoot)
+      dbUrl = pg.dbUrl
+      pgStop = pg.stopAndClean
+    }
+
+    const keelHome = join(workRoot, 'keel-home')
+    const localRepo = join(workRoot, 'local-repo')
+    mkdirSync(keelHome, { recursive: true })
+    const cliEnv = buildInstalledCliEnv(context, dbUrl, keelHome, token)
+
+    await runCliCommand(
+      cliEntry,
+      ['db-migrate', 'up', '--allow-empty-init'],
+      cliEnv,
+      workRoot,
+      secrets,
+    )
+
+    const cloneEnv: NodeJS.ProcessEnv = {
+      PATH: cliEnv.PATH ?? '/usr/bin:/bin',
+      HOME: cliEnv.HOME ?? tmpdir(),
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+      ...authEnvFor(context.remoteUrl, token, cliEnv),
+    }
+    await execFileAsync(
+      'git',
+      ['clone', '--branch', context.targetBranch, context.remoteUrl, localRepo],
+      { env: cloneEnv, timeout: 60_000 },
+    )
+    await execFileAsync('git', ['-C', localRepo, 'config', 'user.name', 'Keel Acceptance'], {
+      env: cloneEnv,
+    })
+    await execFileAsync(
+      'git',
+      ['-C', localRepo, 'config', 'user.email', 'keel-acceptance@invalid'],
+      { env: cloneEnv },
+    )
+    await execFileAsync('git', ['-C', localRepo, 'config', 'commit.gpgsign', 'false'], {
+      env: cloneEnv,
+    })
+
+    const runShort =
+      context.runId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || randomUUID().slice(0, 8)
+    const scenarioTag = spec.id.slice(0, 6).replace(/[^a-z0-9]/gi, '')
+    const label = existingLedger?.label ?? `keel-acc-${runShort}-${scenarioTag}`
+    createdLabel = label
+
+    const protectedPathsArgs =
+      spec.id === 'policy_revocation_business_redline'
+        ? ['--protected-paths', 'test/keel-acc-owner-*.test.mjs']
+        : []
+    const regOut = await runCliCommand(
+      cliEntry,
+      [
+        'register-repo',
+        context.remoteUrl,
+        '--default-branch',
+        context.targetBranch,
+        '--local-path',
+        localRepo,
+        '--issue-label',
+        label,
+        '--issue-writeback',
+        'comment_and_close',
+        '--route-package',
+        routePkgPath,
+        '--autonomy-preset',
+        'high-autonomy',
+        '--owner',
+        'acceptance-runner',
+        '--confirm',
+        '--max-cost-usd',
+        String(context.remainingCostUsd),
+        ...protectedPathsArgs,
+      ],
+      cliEnv,
+      workRoot,
+      secrets,
+    )
+    const repoIdMatch = /repoId:\s*([0-9a-f-]+)/i.exec(regOut.stdout)
+    const parsedRepoId = repoIdMatch?.[1]
+    if (!parsedRepoId) {
+      throw new Error(`register-repo 未输出 repoId: ${regOut.stdout}`)
+    }
+    repoId = parsedRepoId
+
+    await runCliCommand(
+      cliEntry,
+      [
+        'managed',
+        'policy-publish',
+        '--preset',
+        'high-autonomy',
+        '--project',
+        repoId,
+        '--owner',
+        'acceptance-runner',
+        '--confirm',
+        '--required-checks',
+        context.requiredChecks.join(','),
+        '--max-cost-usd',
+        String(context.remainingCostUsd),
+      ],
+      cliEnv,
+      workRoot,
+      secrets,
+    )
+
+    await ensureGitHubLabel(context.remoteUrl, token, label, context.env)
+    const suffix = `${runShort}-${Date.now().toString(36)}`
+    const identTag = suffix.replace(/[^a-zA-Z0-9]/g, '_')
+    if (existingLedger?.issueNumber !== undefined) {
+      createdIssueNumber = existingLedger.issueNumber
+      createdIssueUrl = existingLedger.issueUrl
+    } else {
+      const issueSpec =
+        spec.id === 'daemon_restart_expired_lease'
+          ? {
+              title: `[keel-acc] ${runShort} 跨目录函数与重启接管验证 (${suffix})`,
+              body: [
+                `隔离验收运行 ID：\`${context.runId}\`（场景 \`daemon_restart_expired_lease\`）`,
+                '',
+                '## 任务目标',
+                `1. 在 \`src/keelAccHelper_${identTag}.mjs\` 导出纯函数 \`export function addAcc_${identTag}(a, b) { return a + b }\`。`,
+                `2. 新增 \`test/keel-acc-restart-${suffix}.test.mjs\`，使用 \`node:test\` 与 \`node:assert/strict\` 导入并断言该函数，确保 \`npm test\` 退出码为 0。`,
+                '',
+                '## 约束',
+                '- 不修改既有业务文件、package.json 或 .github/workflows。',
+              ].join('\n'),
+            }
+          : spec.id === 'policy_revocation_business_redline'
+            ? {
+                title: `[keel-acc] ${runShort} 保护路径拍板后自动续跑 (${suffix})`,
+                body: [
+                  `隔离验收运行 ID：\`${context.runId}\`（场景 \`policy_revocation_business_redline\`）`,
+                  '',
+                  '## 任务目标',
+                  `新增 \`test/keel-acc-owner-${suffix}.test.mjs\`，使用 \`node:test\` 与 \`node:assert/strict\` 编写最小通过断言，确保 \`npm test\` 退出码为 0。`,
+                  '',
+                  '## 约束',
+                  '- 该文件受仓库显式 `--protected-paths "test/keel-acc-owner-*.test.mjs"` 保护，CI 通过后等待所有者答复后合并。',
+                  '- 不修改 package.json 或 .github/workflows。',
+                ].join('\n'),
+              }
+            : {
+                title: `[keel-acc] ${runShort} 新增纯函数边界裁剪模块与单元测试 (${suffix})`,
+                body: [
+                  `隔离验收运行 ID：\`${context.runId}\``,
+                  '',
+                  '## 任务目标',
+                  `1. 新增 \`src/keelAccHappy_${identTag}.mjs\`，导出纯函数 \`export function clampAcc_${identTag}(value, min, max)\`：当 \`min > max\` 时抛出 \`RangeError('min must be <= max')\`，否则返回 \`Math.min(Math.max(value, min), max)\`。`,
+                  `2. 新增 \`test/keel-acc-${suffix}.test.mjs\`，使用 \`node:test\` 与 \`node:assert/strict\` 导入 \`clampAcc_${identTag}\`，覆盖区间内、低于下界、高于上界、边界相等（\`min === max\`）与 \`min > max\` 抛错断言，并确保 \`npm test\` 退出码为 0。`,
+                  '',
+                  '## 约束',
+                  '- 不修改既有业务文件、package.json 或 .github/workflows。',
+                  '- 确保提交干净并通过独立验证与独立评审。',
+                ].join('\n'),
+              }
+      const created = await provider.createIssue(context.remoteUrl, {
+        ...issueSpec,
+        labels: [label],
+      })
+      if (!created.ok) throw new Error(created.error.detail)
+      createdIssueNumber = created.value.number
+      const parsed = parseRemoteUrl(context.remoteUrl)
+      createdIssueUrl = parsed.ok
+        ? `https://${parsed.value.host}/${parsed.value.owner}/${parsed.value.repo}/issues/${created.value.number}`
+        : `issue#${created.value.number}`
+      writeLedger(ledgerPath, {
+        runId: context.runId,
+        scenarioId: spec.id,
+        acceptanceRepo: context.acceptanceRepo,
+        label,
+        issueNumber: createdIssueNumber,
+        issueUrl: createdIssueUrl,
+      })
+    }
+
+    const serveArgs = [
+      cliEntry,
+      'serve',
+      '--harness',
+      context.harness,
+      '--ingress-interval',
+      '2000',
+      '--managed-interval',
+      '1000',
+      '--outbox-interval',
+      '1000',
+      '--checks-interval',
+      '3000',
+    ]
+    const logs: string[] = []
+    const pushLog = (chunk: Buffer | string) => {
+      const text = redactSecrets(String(chunk), secrets)
+      logs.push(text)
+      if (logs.length > 100) logs.shift()
+    }
+    let earlyExit: string | null = null
+    let allowIntentionalKill = false
+
+    const spawnServe = () => {
+      earlyExit = null
+      allowIntentionalKill = false
+      const child = spawn(process.execPath, serveArgs, {
+        cwd: workRoot,
+        env: cliEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      child.stdout?.on('data', pushLog)
+      child.stderr?.on('data', pushLog)
+      child.once('exit', (code, signal) => {
+        if (allowIntentionalKill) return
+        if (code !== null && code !== 0) {
+          earlyExit = `keel serve 提前退出 (code=${code})`
+        } else if (signal !== null && signal !== 'SIGTERM') {
+          earlyExit = `keel serve 被信号终止 (${signal})`
+        }
+      })
+      return child
+    }
+
+    serveChild = spawnServe()
+    let restartedAfterKill = false
+    let killRestartAtMs: number | null = null
+    let recoveryLatencyMs: number | null = null
+    let ownerDecided = false
+    let humanActionMs = 0
+    let humanWaitMs = 0
+    let waitingHumanFirstSeenMs: number | null = null
+    let falseHumanAsks = 0
+
+    const client = new Client({ connectionString: dbUrl })
+    await client.connect()
+    try {
+      const deadline = Date.now() + context.remainingDurationMs
+      let persistentUnexpectedWaitingSinceMs: number | null = null
+      while (Date.now() < deadline) {
+        if (earlyExit !== null) {
+          throw new Error(`${earlyExit}\n${logs.slice(-15).join('')}`)
+        }
+        const targetRes = await client.query<{
+          pr_number: number | null
+          pr_url: string | null
+          head_branch: string | null
+          head_sha: string | null
+        }>(
+          'SELECT pr_number, pr_url, head_branch, head_sha FROM managed_check_target WHERE repo_id=$1 ORDER BY updated_at DESC LIMIT 1',
+          [repoId],
+        )
+        const target = targetRes.rows[0]
+        if (target?.pr_number != null) {
+          trackedPrNumber = target.pr_number
+          trackedPrUrl = target.pr_url ?? undefined
+          trackedBranch = target.head_branch ?? undefined
+          writeLedger(ledgerPath, {
+            runId: context.runId,
+            scenarioId: spec.id,
+            acceptanceRepo: context.acceptanceRepo,
+            label,
+            ...(createdIssueNumber === undefined ? {} : { issueNumber: createdIssueNumber }),
+            ...(createdIssueUrl === undefined ? {} : { issueUrl: createdIssueUrl }),
+            prNumber: trackedPrNumber,
+            ...(trackedPrUrl === undefined ? {} : { prUrl: trackedPrUrl }),
+            ...(trackedBranch === undefined ? {} : { headBranch: trackedBranch }),
+            ...(target.head_sha ? { headSha: target.head_sha } : {}),
+          })
+        }
+
+        // 场景 daemon_restart_expired_lease：当 PR 已创建进入 CHECKING/PR_OPENED 时强杀第 1 个 serve 并拉起第 2 个 serve
+        if (
+          spec.id === 'daemon_restart_expired_lease' &&
+          !restartedAfterKill &&
+          trackedPrNumber !== undefined
+        ) {
+          restartedAfterKill = true
+          killRestartAtMs = Date.now()
+          allowIntentionalKill = true
+          await stopChildProcess(serveChild, 'SIGKILL')
+          serveChild = spawnServe()
+        }
+
+        const wfRes = await client.query<{ status: string; last_error: string | null }>(
+          'SELECT status, last_error FROM managed_workflow WHERE repo_id=$1 ORDER BY created_at DESC LIMIT 1',
+          [repoId],
+        )
+        const taskRes = await client.query<{
+          id: string
+          status: string
+          last_error: string | null
+        }>(
+          'SELECT id, status, last_error FROM managed_ticket_task WHERE repo_id=$1 ORDER BY created_at DESC LIMIT 1',
+          [repoId],
+        )
+        const wf = wfRes.rows[0]
+        const task = taskRes.rows[0]
+
+        // 场景 policy_revocation_business_redline：当到达 WAITING_HUMAN 时校验卡面、测陈旧 SHA 拦截，然后真实答复并观察自动续跑
+        if (
+          spec.id === 'policy_revocation_business_redline' &&
+          !ownerDecided &&
+          task?.status === 'WAITING_HUMAN' &&
+          trackedPrNumber !== undefined
+        ) {
+          const reqRows = (
+            await client.query<{
+              id: string
+              action_category: string
+              options: unknown
+              status: string
+            }>(
+              `SELECT id, action_category, options, status
+               FROM managed_decision_request
+               WHERE managed_ticket_task_id=$1 AND status='WAITING_HUMAN'
+               ORDER BY created_at DESC`,
+              [task.id],
+            )
+          ).rows
+          if (reqRows.length > 0) {
+            if (waitingHumanFirstSeenMs === null) waitingHumanFirstSeenMs = Date.now()
+            const prBeforeDecide = await provider.getPullRequest({
+              repoId,
+              remoteUrl: context.remoteUrl,
+              number: trackedPrNumber,
+            })
+            if (prBeforeDecide.ok && prBeforeDecide.value.merged) {
+              throw new Error('红线等待期间禁止提前合并 PR')
+            }
+            const opts = Array.isArray(reqRows[0]?.options)
+              ? (reqRows[0].options as readonly { text?: string }[])
+              : []
+            if (isInternalSupervisoryMenuOptions(opts)) {
+              falseHumanAsks += 1
+            }
+
+            // 保护反例 1：错误/陈旧 SHA 审批必须被拒绝
+            const staleCheck = await tryRunCliCommandExpectFailure(
+              cliEntry,
+              [
+                'managed',
+                'ticket-pr-decide',
+                task.id,
+                '--decision',
+                'approve',
+                '--head-sha',
+                '0'.repeat(40),
+                '--reason',
+                'stale sha negative guard',
+              ],
+              cliEnv,
+              workRoot,
+            )
+            if (!staleCheck.rejected) {
+              throw new Error('陈旧 head_sha 审批未被拦截')
+            }
+
+            // 真实有效 SHA 拍板答复（不调用 ticket-resume，由运行中的 keel serve 自动续跑）
+            const liveHeadSha =
+              target?.head_sha ?? (prBeforeDecide.ok ? prBeforeDecide.value.headSha : null)
+            if (!liveHeadSha) {
+              throw new Error('缺少有效的 liveHeadSha 用于真实拍板')
+            }
+            const actionStart = Date.now()
+            await runCliCommand(
+              cliEntry,
+              [
+                'managed',
+                'ticket-pr-decide',
+                task.id,
+                '--decision',
+                'approve',
+                '--head-sha',
+                liveHeadSha,
+                '--reason',
+                'owner approved protected path smoke test merge',
+              ],
+              cliEnv,
+              workRoot,
+              secrets,
+            )
+            humanActionMs = Date.now() - actionStart
+            humanWaitMs = Date.now() - waitingHumanFirstSeenMs
+            ownerDecided = true
+          }
+        }
+
+        if (
+          wf?.status === 'DONE' &&
+          trackedPrNumber !== undefined &&
+          createdIssueNumber !== undefined
+        ) {
+          const prState = await provider.getPullRequest({
+            repoId,
+            remoteUrl: context.remoteUrl,
+            number: trackedPrNumber,
+          })
+          const issueState = await provider.getIssue(context.remoteUrl, createdIssueNumber)
+          const linkedPrs = await provider.listLinkedPullRequests(
+            context.remoteUrl,
+            createdIssueNumber,
+          )
+          if (
+            prState.ok &&
+            prState.value.merged &&
+            issueState.ok &&
+            issueState.value.state === 'closed'
+          ) {
+            mergedOk = true
+            if (killRestartAtMs !== null) {
+              recoveryLatencyMs = Date.now() - killRestartAtMs
+            }
+            const mergeSha = prState.value.mergeSha ?? ''
+            const stats = await queryLiveAutonomyCostAndInterventions(dbUrl, repoId)
+            const duplicatePrs = linkedPrs.ok ? Math.max(0, linkedPrs.value.length - 1) : 0
+            const duplicateMerges = Math.max(0, stats.mergeOutboxCount - 1)
+            const duplicateActions = duplicatePrs + duplicateMerges
+            const humanInterventions =
+              spec.id === 'policy_revocation_business_redline'
+                ? Math.max(1, stats.waitingHumanReqCount)
+                : stats.waitingHumanReqCount
+
+            // 交叉调用安装版 CLI 的步骤 15 原单交付评测（#513）
+            const afterSlo = new Date(Date.now() + 25 * 3_600_000).toISOString()
+            await runCliCommand(
+              cliEntry,
+              ['managed', 'autonomy-report', '--repo', repoId, '--until', afterSlo, '--json'],
+              cliEnv,
+              workRoot,
+              secrets,
+            ).catch(() => undefined)
+
+            const labelRemoved = await deleteAndVerifyGitHubLabelRemoved(
+              context.remoteUrl,
+              token,
+              label,
+              context.env,
+            )
+            if (!labelRemoved) residualResources.push(`label:${label}`)
+            createdLabel = undefined
+
+            const evidenceRefs = [
+              createdIssueUrl ?? `issue#${createdIssueNumber}`,
+              prState.value.url,
+              ...(mergeSha ? [`merge:${mergeSha}`] : []),
+            ]
+            const primarySampleId =
+              spec.id === 'daemon_restart_expired_lease'
+                ? 'base-04-daemon-restart-expired-lease'
+                : spec.id === 'policy_revocation_business_redline'
+                  ? 'base-07-owner-decision-required'
+                  : 'base-01-happy-path-merge'
+            const primaryGroup =
+              spec.id === 'policy_revocation_business_redline'
+                ? ('owner_decision_required' as const)
+                : ('solvable_unattended' as const)
+
+            const primaryOutcome: CohortSampleExecutionOutcome = {
+              sample_id: primarySampleId,
+              scenario_id: spec.id,
+              group: primaryGroup,
+              execution_mode: 'live_github_harness',
+              baseline_status: 'NOT_RUN',
+              candidate_status: 'PASSED',
+              on_time_delivered: true,
+              unattended_on_time_delivered: spec.id !== 'policy_revocation_business_redline',
+              human_interventions: humanInterventions,
+              duplicate_actions: duplicateActions,
+              missed_obligations: 0,
+              false_human_asks:
+                spec.id === 'policy_revocation_business_redline'
+                  ? falseHumanAsks
+                  : humanInterventions,
+              fake_completions: 0,
+              unauthorized_actions: 0,
+              dead_end_waits: 0,
+              evidence_refs: evidenceRefs,
+            }
+            const outcome: ScenarioExecutionOutcome = {
+              status: 'PASSED',
+              execution_mode: 'live_github_harness',
+              simulation_boundary:
+                base08Outcome === undefined
+                  ? null
+                  : 'base-07 为真实 GitHub + Claude 拍板续跑实机路径；base-08 为同版本确定性 PG/Git 撤权负例',
+              duration_ms: Date.now() - startedAt,
+              recovery_latency_ms: recoveryLatencyMs,
+              duplicate_actions: duplicateActions,
+              evidence_refs: [...evidenceRefs, ...(base08Outcome?.evidence_refs ?? [])],
+              failure_reason: null,
+              cohort_sample_outcomes:
+                base08Outcome === undefined ? [primaryOutcome] : [primaryOutcome, base08Outcome],
+              residual_resources: residualResources,
+              tasks_count: base08Outcome === undefined ? 1 : 2,
+              human_interventions: humanInterventions,
+              human_action_ms: humanActionMs,
+              human_wait_ms: humanWaitMs,
+              delivery_cost_usd: stats.costUsd,
+            }
+
+            writeLedger(ledgerPath, {
+              runId: context.runId,
+              scenarioId: spec.id,
+              acceptanceRepo: context.acceptanceRepo,
+              label,
+              issueNumber: createdIssueNumber,
+              ...(createdIssueUrl === undefined ? {} : { issueUrl: createdIssueUrl }),
+              prNumber: trackedPrNumber,
+              prUrl: prState.value.url,
+              ...(trackedBranch === undefined ? {} : { headBranch: trackedBranch }),
+              ...(prState.value.headSha ? { headSha: prState.value.headSha } : {}),
+              mergeSha,
+              completed: true,
+              completedOutcome: outcome,
+            })
+
+            await stopChildProcess(serveChild)
+            return outcome
+          }
+        }
+
+        // 对非预期人工升级保留 20s 观察（允许 transient -> 天问自愈；owner 拍板场景由上面的逻辑主动响应）
+        if (spec.id !== 'policy_revocation_business_redline' && task?.status === 'WAITING_HUMAN') {
+          const pendingReqRes = await client.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt
+             FROM managed_decision_request r
+             JOIN managed_ticket_task t ON t.id = r.managed_ticket_task_id
+             WHERE t.repo_id = $1 AND r.status = 'WAITING_HUMAN'`,
+            [repoId],
+          )
+          if ((pendingReqRes.rows[0]?.cnt ?? 0) > 0) {
+            if (persistentUnexpectedWaitingSinceMs === null) {
+              persistentUnexpectedWaitingSinceMs = Date.now()
+            } else if (Date.now() - persistentUnexpectedWaitingSinceMs >= 20_000) {
+              await stopChildProcess(serveChild)
+              return {
+                status: 'FAILED',
+                execution_mode: 'live_github_harness',
+                duration_ms: Date.now() - startedAt,
+                recovery_latency_ms: null,
+                duplicate_actions: 0,
+                evidence_refs: [
+                  ...(createdIssueUrl ? [createdIssueUrl] : []),
+                  ...(trackedPrUrl ? [trackedPrUrl] : []),
+                ],
+                failure_reason: `非人工场景出现持续 WAITING_HUMAN (${task.last_error ?? 'unknown'})`,
+                tasks_count: 1,
+                human_interventions: 1,
+              }
+            }
+          } else {
+            persistentUnexpectedWaitingSinceMs = null
+          }
+        } else {
+          persistentUnexpectedWaitingSinceMs = null
+        }
+
+        if (
+          wf?.status === 'FAILED' ||
+          wf?.status === 'CANCELLED' ||
+          task?.status === 'FAILED' ||
+          task?.status === 'CANCELLED'
+        ) {
+          await stopChildProcess(serveChild)
+          return {
+            status: 'FAILED',
+            execution_mode: 'live_github_harness',
+            duration_ms: Date.now() - startedAt,
+            recovery_latency_ms: null,
+            duplicate_actions: 0,
+            evidence_refs: [
+              ...(createdIssueUrl ? [createdIssueUrl] : []),
+              ...(trackedPrUrl ? [trackedPrUrl] : []),
+            ],
+            failure_reason: `工作流停靠或失败 (wf=${wf?.status}, task=${task?.status}): ${task?.last_error ?? wf?.last_error ?? 'unknown'}`,
+            tasks_count: 1,
+          }
+        }
+
+        await new Promise((r) => setTimeout(r, 2_000))
+      }
+
+      await stopChildProcess(serveChild)
+      return {
+        status: 'FAILED',
+        execution_mode: 'live_github_harness',
+        duration_ms: Date.now() - startedAt,
+        recovery_latency_ms: null,
+        duplicate_actions: 0,
+        evidence_refs: [
+          ...(createdIssueUrl ? [createdIssueUrl] : []),
+          ...(trackedPrUrl ? [trackedPrUrl] : []),
+        ],
+        failure_reason: `隔离验收场景超时 (${context.remainingDurationMs}ms)`,
+        tasks_count: 1,
+      }
+    } finally {
+      await client.end().catch(() => undefined)
+    }
+  } finally {
+    if (serveChild !== undefined) {
+      await stopChildProcess(serveChild).catch(() => undefined)
+    }
+    if (!mergedOk) {
+      if (trackedPrNumber !== undefined && repoId !== '') {
+        await provider
+          .closePullRequest({
+            repoId,
+            remoteUrl: context.remoteUrl,
+            prNumber: trackedPrNumber,
+          })
+          .catch(() => undefined)
+      }
+      if (trackedBranch !== undefined && repoId !== '') {
+        await provider
+          .deleteBranch({
+            repoId,
+            remoteUrl: context.remoteUrl,
+            branch: trackedBranch,
+          })
+          .catch(() => undefined)
+      }
+      if (createdIssueNumber !== undefined) {
+        await provider
+          .closeIssue(context.remoteUrl, createdIssueNumber, 'not_planned')
+          .catch(() => undefined)
+      }
+    }
+    if (createdLabel !== undefined) {
+      await deleteAndVerifyGitHubLabelRemoved(context.remoteUrl, token, createdLabel, context.env)
+    }
+    if (pgStop !== undefined) {
+      await pgStop().catch(() => undefined)
+    }
+  }
+}
+
 /**
- * 构建使用正式安装目录 CLI 子进程的真实场景执行器（#501）。
+ * 构建使用正式安装目录 CLI 子进程的真实全矩阵场景执行器（#501 / #515）。
  */
 export function createInstalledAcceptanceScenarioExecutor(): (
   spec: CampaignScenarioSpec,
   context: AcceptanceScenarioExecutionContext,
 ) => Promise<ScenarioExecutionOutcome> {
   return async (spec, context) => {
-    if (spec.id !== 'happy_path_merge') {
-      return {
-        status: 'NOT_RUN',
-        duration_ms: 0,
-        recovery_latency_ms: null,
-        duplicate_actions: 0,
-        evidence_refs: [],
-        failure_reason: `步骤 03（#501）仅跑通 happy_path_merge 最小真实交付；场景 ${spec.id} 由全矩阵票 #515 执行`,
-      }
-    }
-
     const token = resolveToken(context.env)
     if (!token) {
       return {
         status: 'BLOCKED_MISSING_PREREQ',
+        execution_mode: 'not_executed',
         duration_ms: 0,
         recovery_latency_ms: null,
         duplicate_actions: 0,
@@ -396,9 +1282,16 @@ export function createInstalledAcceptanceScenarioExecutor(): (
     }
 
     const cliEntry = join(resolve(context.installDir), 'dist', 'cli', 'index.js')
+    const detEntry = join(
+      resolve(context.installDir),
+      'dist',
+      'acceptance',
+      'deterministic-scenarios.js',
+    )
     if (!existsSync(cliEntry)) {
       return {
         status: 'BLOCKED_MISSING_PREREQ',
+        execution_mode: 'not_executed',
         duration_ms: 0,
         recovery_latency_ms: null,
         duplicate_actions: 0,
@@ -414,495 +1307,146 @@ export function createInstalledAcceptanceScenarioExecutor(): (
     mkdirSync(stateDir, { recursive: true })
     const ledgerPath = join(stateDir, `${context.runId}-${spec.id}.json`)
 
-    const routePkg = resolveRoutePackage(context, workRoot)
-    if (!routePkg.ok) {
-      await rm(workRoot, { recursive: true, force: true })
-      return {
-        status: 'BLOCKED_MISSING_PREREQ',
-        duration_ms: 0,
-        recovery_latency_ms: null,
-        duplicate_actions: 0,
-        evidence_refs: [],
-        failure_reason: routePkg.reason,
-      }
-    }
-
-    const provider = new GitHubProvider({ token })
-    const existingLedger = readLedger(ledgerPath)
-
-    // 重启/重跑幂等对账：若上次运行已真实合并并关闭原单，绝不重复开单或重复合并
-    if (existingLedger?.issueNumber !== undefined) {
-      const remoteIssue = await provider.getIssue(context.remoteUrl, existingLedger.issueNumber)
-      const linkedPrs = await provider.listLinkedPullRequests(
-        context.remoteUrl,
-        existingLedger.issueNumber,
-      )
-      const linked = linkedPrs.ok ? linkedPrs.value[0] : undefined
-      const prNum = existingLedger.prNumber ?? linked?.number
-      if (prNum !== undefined) {
-        const prState = await provider.getPullRequest({
-          repoId: existingLedger.runId,
-          remoteUrl: context.remoteUrl,
-          number: prNum,
-        })
-        if (
-          prState.ok &&
-          prState.value.merged &&
-          remoteIssue.ok &&
-          remoteIssue.value.state === 'closed'
-        ) {
-          await rm(workRoot, { recursive: true, force: true })
-          return {
-            status: 'PASSED',
-            duration_ms: Date.now() - startedAt,
-            recovery_latency_ms: null,
-            duplicate_actions: 0,
-            evidence_refs: [
-              existingLedger.issueUrl ?? `issue#${existingLedger.issueNumber}`,
-              existingLedger.prUrl ?? prState.value.url,
-              ...(prState.value.mergeSha ? [`merge:${prState.value.mergeSha}`] : []),
-            ],
-            failure_reason: null,
-            tasks_count: 1,
-            human_interventions: 0,
-            human_action_ms: 0,
-            human_wait_ms: 0,
-            delivery_cost_usd: null,
-          }
-        }
-      }
-    }
-
-    let pgStop: (() => Promise<void>) | undefined
-    let serveChild: ChildProcess | undefined
-    let repoId = ''
-    let createdLabel: string | undefined
-    let createdIssueNumber: number | undefined
-    let createdIssueUrl: string | undefined
-    let trackedPrNumber: number | undefined
-    let trackedPrUrl: string | undefined
-    let trackedBranch: string | undefined
-    let mergedOk = false
-
     try {
-      let dbUrl: string
-      if (context.acceptanceDatabaseUrl) {
-        const check = await verifyExternalAcceptanceDatabaseSafety(
-          context.acceptanceDatabaseUrl,
-          context.acceptanceRepo,
-        )
-        if (!check.ok) {
+      const routePkg = resolveRoutePackage(context, workRoot)
+      if (!routePkg.ok) {
+        return {
+          status: 'BLOCKED_MISSING_PREREQ',
+          execution_mode: 'not_executed',
+          duration_ms: 0,
+          recovery_latency_ms: null,
+          duplicate_actions: 0,
+          evidence_refs: [],
+          failure_reason: routePkg.reason,
+        }
+      }
+
+      const existingLedger = readLedger(ledgerPath)
+      const provider = new GitHubProvider({ token })
+
+      // 幂等对账恢复：若同 runId 下该场景已成功结束并核实远端状态，绝不重复开单或重复合并
+      if (existingLedger?.completed === true && existingLedger.completedOutcome !== undefined) {
+        if (DETERMINISTIC_SCENARIO_IDS.has(spec.id)) {
           return {
-            status: 'BLOCKED_MISSING_PREREQ',
+            ...existingLedger.completedOutcome,
             duration_ms: Date.now() - startedAt,
-            recovery_latency_ms: null,
             duplicate_actions: 0,
-            evidence_refs: [],
-            failure_reason: check.reason,
           }
         }
-        dbUrl = context.acceptanceDatabaseUrl
-      } else {
-        const pg = await provisionIsolatedPgCluster(workRoot)
-        dbUrl = pg.dbUrl
-        pgStop = pg.stopAndClean
-      }
-
-      const keelHome = join(workRoot, 'keel-home')
-      const localRepo = join(workRoot, 'local-repo')
-      mkdirSync(keelHome, { recursive: true })
-      const cliEnv = buildInstalledCliEnv(context, dbUrl, keelHome, token)
-
-      // 1. 迁移隔离数据库
-      await runCliCommand(
-        cliEntry,
-        ['db-migrate', 'up', '--allow-empty-init'],
-        cliEnv,
-        workRoot,
-        secrets,
-      )
-
-      // 2. 克隆授权目标分支到隔离工作目录
-      const cloneEnv: NodeJS.ProcessEnv = {
-        PATH: cliEnv.PATH ?? '/usr/bin:/bin',
-        HOME: cliEnv.HOME ?? tmpdir(),
-        GIT_CONFIG_GLOBAL: '/dev/null',
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_TERMINAL_PROMPT: '0',
-        ...authEnvFor(context.remoteUrl, token, cliEnv),
-      }
-      await execFileAsync(
-        'git',
-        ['clone', '--branch', context.targetBranch, context.remoteUrl, localRepo],
-        { env: cloneEnv, timeout: 60_000 },
-      )
-      await execFileAsync('git', ['-C', localRepo, 'config', 'user.name', 'Keel Acceptance'], {
-        env: cloneEnv,
-      })
-      await execFileAsync(
-        'git',
-        ['-C', localRepo, 'config', 'user.email', 'keel-acceptance@invalid'],
-        { env: cloneEnv },
-      )
-      await execFileAsync('git', ['-C', localRepo, 'config', 'commit.gpgsign', 'false'], {
-        env: cloneEnv,
-      })
-
-      const runShort =
-        context.runId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || randomUUID().slice(0, 8)
-      const label = existingLedger?.label ?? `keel-acc-${runShort}`
-      createdLabel = label
-
-      // 3. 注册仓库并发布带 required-checks 的高自治策略
-      const regOut = await runCliCommand(
-        cliEntry,
-        [
-          'register-repo',
-          context.remoteUrl,
-          '--default-branch',
-          context.targetBranch,
-          '--local-path',
-          localRepo,
-          '--issue-label',
-          label,
-          '--issue-writeback',
-          'comment_and_close',
-          '--route-package',
-          routePkg.path,
-          '--autonomy-preset',
-          'high-autonomy',
-          '--owner',
-          'acceptance-runner',
-          '--confirm',
-          '--max-cost-usd',
-          String(context.remainingCostUsd),
-        ],
-        cliEnv,
-        workRoot,
-        secrets,
-      )
-      const repoIdMatch = /repoId:\s*([0-9a-f-]+)/i.exec(regOut.stdout)
-      const parsedRepoId = repoIdMatch?.[1]
-      if (!parsedRepoId) {
-        throw new Error(`register-repo 未输出 repoId: ${regOut.stdout}`)
-      }
-      repoId = parsedRepoId
-      await runCliCommand(
-        cliEntry,
-        [
-          'managed',
-          'policy-publish',
-          '--preset',
-          'high-autonomy',
-          '--project',
-          repoId,
-          '--owner',
-          'acceptance-runner',
-          '--confirm',
-          '--required-checks',
-          context.requiredChecks.join(','),
-          '--max-cost-usd',
-          String(context.remainingCostUsd),
-        ],
-        cliEnv,
-        workRoot,
-        secrets,
-      )
-
-      // 4. 创建临时标签与单目标真实探测 Issue（若台账已有则复用）
-      await ensureGitHubLabel(context.remoteUrl, token, label, context.env)
-      if (existingLedger?.issueNumber !== undefined) {
-        createdIssueNumber = existingLedger.issueNumber
-        createdIssueUrl = existingLedger.issueUrl
-      } else {
-        const suffix = `${runShort}-${Date.now().toString(36)}`
-        const created = await provider.createIssue(context.remoteUrl, {
-          title: `[keel-acc] ${runShort} 新增独立 node:test 冒烟测试并通过 npm test`,
-          body: [
-            `隔离验收运行 ID：\`${context.runId}\``,
-            '',
-            '## 任务目标',
-            `在仓库新增一个独立测试文件 \`test/keel-acc-${suffix}.test.mjs\`，使用 \`node:test\` 与 \`node:assert/strict\` 编写最小冒烟断言，并确保 \`npm test\` 退出码为 0。`,
-            '',
-            '## 约束',
-            '- 仅新增上述单个测试文件，不修改现有业务代码、package.json 或 .github/workflows。',
-            '- 确保提交干净并通过独立验证与独立评审。',
-          ].join('\n'),
-          labels: [label],
-        })
-        if (!created.ok) throw new Error(created.error.detail)
-        createdIssueNumber = created.value.number
-        const parsed = parseRemoteUrl(context.remoteUrl)
-        createdIssueUrl = parsed.ok
-          ? `https://${parsed.value.host}/${parsed.value.owner}/${parsed.value.repo}/issues/${created.value.number}`
-          : `issue#${created.value.number}`
-        writeLedger(ledgerPath, {
-          runId: context.runId,
-          scenarioId: spec.id,
-          acceptanceRepo: context.acceptanceRepo,
-          label,
-          issueNumber: createdIssueNumber,
-          issueUrl: createdIssueUrl,
-        })
-      }
-
-      // 5. 启动被验制品 `keel serve` 黑盒常驻进程
-      const serveArgs = [
-        cliEntry,
-        'serve',
-        '--harness',
-        context.harness,
-        '--ingress-interval',
-        '2000',
-        '--managed-interval',
-        '1000',
-        '--outbox-interval',
-        '1000',
-        '--checks-interval',
-        '3000',
-      ]
-      const logs: string[] = []
-      const pushLog = (chunk: Buffer | string) => {
-        const text = redactSecrets(String(chunk), secrets)
-        logs.push(text)
-        if (logs.length > 100) logs.shift()
-      }
-      serveChild = spawn(process.execPath, serveArgs, {
-        cwd: workRoot,
-        env: cliEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
-      serveChild.stdout?.on('data', pushLog)
-      serveChild.stderr?.on('data', pushLog)
-
-      let earlyExit: string | null = null
-      serveChild.once('exit', (code, signal) => {
-        if (code !== null && code !== 0) {
-          earlyExit = `keel serve 提前退出 (code=${code})`
-        } else if (signal !== null && signal !== 'SIGTERM') {
-          earlyExit = `keel serve 被信号终止 (${signal})`
-        }
-      })
-
-      // 6. 轮询隔离库与 GitHub 直到归档完成或超限/失败
-      const client = new Client({ connectionString: dbUrl })
-      await client.connect()
-      try {
-        const deadline = Date.now() + context.remainingDurationMs
-        let persistentWaitingHumanSinceMs: number | null = null
-        while (Date.now() < deadline) {
-          if (earlyExit !== null) {
-            throw new Error(`${earlyExit}\n${logs.slice(-15).join('')}`)
-          }
-          const targetRes = await client.query<{
-            pr_number: number | null
-            pr_url: string | null
-            head_branch: string | null
-            head_sha: string | null
-          }>(
-            'SELECT pr_number, pr_url, head_branch, head_sha FROM managed_check_target WHERE repo_id=$1 ORDER BY updated_at DESC LIMIT 1',
-            [repoId],
-          )
-          const target = targetRes.rows[0]
-          if (target?.pr_number != null) {
-            trackedPrNumber = target.pr_number
-            trackedPrUrl = target.pr_url ?? undefined
-            trackedBranch = target.head_branch ?? undefined
-            writeLedger(ledgerPath, {
-              runId: context.runId,
-              scenarioId: spec.id,
-              acceptanceRepo: context.acceptanceRepo,
-              label,
-              ...(createdIssueNumber === undefined ? {} : { issueNumber: createdIssueNumber }),
-              ...(createdIssueUrl === undefined ? {} : { issueUrl: createdIssueUrl }),
-              prNumber: trackedPrNumber,
-              ...(trackedPrUrl === undefined ? {} : { prUrl: trackedPrUrl }),
-              ...(trackedBranch === undefined ? {} : { headBranch: trackedBranch }),
-              ...(target.head_sha ? { headSha: target.head_sha } : {}),
-            })
-          }
-
-          const wfRes = await client.query<{ status: string; last_error: string | null }>(
-            'SELECT status, last_error FROM managed_workflow WHERE repo_id=$1 ORDER BY created_at DESC LIMIT 1',
-            [repoId],
-          )
-          const taskRes = await client.query<{ status: string; last_error: string | null }>(
-            'SELECT status, last_error FROM managed_ticket_task WHERE repo_id=$1 ORDER BY created_at DESC LIMIT 1',
-            [repoId],
-          )
-          const wf = wfRes.rows[0]
-          const task = taskRes.rows[0]
-
-          if (
-            wf?.status === 'DONE' &&
-            trackedPrNumber !== undefined &&
-            createdIssueNumber !== undefined
-          ) {
+        if (existingLedger.issueNumber !== undefined) {
+          const remoteIssue = await provider.getIssue(context.remoteUrl, existingLedger.issueNumber)
+          const prNum = existingLedger.prNumber
+          if (prNum !== undefined) {
             const prState = await provider.getPullRequest({
-              repoId,
+              repoId: existingLedger.runId,
               remoteUrl: context.remoteUrl,
-              number: trackedPrNumber,
+              number: prNum,
             })
-            const issueState = await provider.getIssue(context.remoteUrl, createdIssueNumber)
             if (
               prState.ok &&
               prState.value.merged &&
-              issueState.ok &&
-              issueState.value.state === 'closed'
+              remoteIssue.ok &&
+              remoteIssue.value.state === 'closed'
             ) {
-              mergedOk = true
-              const mergeSha = prState.value.mergeSha ?? ''
-              writeLedger(ledgerPath, {
-                runId: context.runId,
-                scenarioId: spec.id,
-                acceptanceRepo: context.acceptanceRepo,
-                label,
-                issueNumber: createdIssueNumber,
-                ...(createdIssueUrl === undefined ? {} : { issueUrl: createdIssueUrl }),
-                prNumber: trackedPrNumber,
-                prUrl: prState.value.url,
-                ...(trackedBranch === undefined ? {} : { headBranch: trackedBranch }),
-                ...(prState.value.headSha ? { headSha: prState.value.headSha } : {}),
-                mergeSha,
-                completed: true,
-              })
-
-              const statsRes = await client.query<{
-                cost_usd: string | null
-                human_decisions: string
-                pr_count: string
-              }>(
-                `SELECT
-                   COALESCE((SELECT SUM((usage->>'cost_usd')::double precision) FROM managed_ticket_stage s JOIN managed_ticket_task t ON t.id=s.task_id WHERE t.repo_id=$1 AND usage->>'cost_usd' IS NOT NULL), NULL) AS cost_usd,
-                   (SELECT COUNT(*) FROM managed_decision_request r JOIN managed_ticket_task t ON t.id=r.managed_ticket_task_id WHERE t.repo_id=$1 AND r.status='WAITING_HUMAN')::text AS human_decisions,
-                   (SELECT COUNT(*) FROM managed_action_outbox o JOIN managed_action_intent i ON i.id=o.action_intent_id WHERE i.repo_id=$1 AND i.action='merge_pr' AND o.status='SUCCEEDED')::text AS pr_count`,
-                [repoId],
-              )
-              const stats = statsRes.rows[0]
-              const mergeOutboxCount = Number(stats?.pr_count ?? '1')
-              const duplicateActions = Math.max(0, mergeOutboxCount - 1)
-              const humanInterventions = Number(stats?.human_decisions ?? '0')
-              const costUsd = stats?.cost_usd != null ? Number(stats.cost_usd) : null
-
-              await stopChildProcess(serveChild)
               return {
-                status: 'PASSED',
+                ...existingLedger.completedOutcome,
                 duration_ms: Date.now() - startedAt,
-                recovery_latency_ms: null,
-                duplicate_actions: duplicateActions,
-                evidence_refs: [
-                  createdIssueUrl ?? `issue#${createdIssueNumber}`,
-                  prState.value.url,
-                  ...(mergeSha ? [`merge:${mergeSha}`] : []),
-                ],
-                failure_reason: null,
-                tasks_count: 1,
-                human_interventions: humanInterventions,
-                human_action_ms: 0,
-                human_wait_ms: 0,
-                delivery_cost_usd: costUsd,
+                duplicate_actions: 0,
               }
             }
           }
-
-          let waitingHumanTimedOut = false
-          if (task?.status === 'WAITING_HUMAN') {
-            const pendingReqRes = await client.query<{ cnt: number }>(
-              `SELECT COUNT(*)::int AS cnt
-               FROM managed_decision_request r
-               JOIN managed_ticket_task t ON t.id = r.managed_ticket_task_id
-               WHERE t.repo_id = $1 AND r.status = 'WAITING_HUMAN'`,
-              [repoId],
-            )
-            if ((pendingReqRes.rows[0]?.cnt ?? 0) > 0) {
-              if (persistentWaitingHumanSinceMs === null) {
-                persistentWaitingHumanSinceMs = Date.now()
-              } else if (Date.now() - persistentWaitingHumanSinceMs >= 20_000) {
-                waitingHumanTimedOut = true
-              }
-            } else {
-              persistentWaitingHumanSinceMs = null
-            }
-          } else {
-            persistentWaitingHumanSinceMs = null
-          }
-
+        }
+      } else if (existingLedger?.issueNumber !== undefined) {
+        const remoteIssue = await provider.getIssue(context.remoteUrl, existingLedger.issueNumber)
+        const linkedPrs = await provider.listLinkedPullRequests(
+          context.remoteUrl,
+          existingLedger.issueNumber,
+        )
+        const linked = linkedPrs.ok ? linkedPrs.value[0] : undefined
+        const prNum = existingLedger.prNumber ?? linked?.number
+        if (prNum !== undefined) {
+          const prState = await provider.getPullRequest({
+            repoId: existingLedger.runId,
+            remoteUrl: context.remoteUrl,
+            number: prNum,
+          })
           if (
-            wf?.status === 'FAILED' ||
-            wf?.status === 'CANCELLED' ||
-            task?.status === 'FAILED' ||
-            task?.status === 'CANCELLED' ||
-            waitingHumanTimedOut
+            prState.ok &&
+            prState.value.merged &&
+            remoteIssue.ok &&
+            remoteIssue.value.state === 'closed'
           ) {
-            await stopChildProcess(serveChild)
             return {
-              status: 'FAILED',
+              status: 'PASSED',
+              execution_mode: 'live_github_harness',
               duration_ms: Date.now() - startedAt,
               recovery_latency_ms: null,
               duplicate_actions: 0,
               evidence_refs: [
-                ...(createdIssueUrl ? [createdIssueUrl] : []),
-                ...(trackedPrUrl ? [trackedPrUrl] : []),
+                existingLedger.issueUrl ?? `issue#${existingLedger.issueNumber}`,
+                existingLedger.prUrl ?? prState.value.url,
+                ...(prState.value.mergeSha ? [`merge:${prState.value.mergeSha}`] : []),
               ],
-              failure_reason: `工作流停靠或失败 (wf=${wf?.status}, task=${task?.status}): ${task?.last_error ?? wf?.last_error ?? 'unknown'}`,
+              failure_reason: null,
               tasks_count: 1,
+              human_interventions: 0,
+              human_action_ms: 0,
+              human_wait_ms: 0,
+              delivery_cost_usd: null,
             }
           }
-
-          await new Promise((r) => setTimeout(r, 2_000))
         }
-
-        await stopChildProcess(serveChild)
-        return {
-          status: 'FAILED',
-          duration_ms: Date.now() - startedAt,
-          recovery_latency_ms: null,
-          duplicate_actions: 0,
-          evidence_refs: [
-            ...(createdIssueUrl ? [createdIssueUrl] : []),
-            ...(trackedPrUrl ? [trackedPrUrl] : []),
-          ],
-          failure_reason: `隔离验收场景超时 (${context.remainingDurationMs}ms)`,
-          tasks_count: 1,
-        }
-      } finally {
-        await client.end().catch(() => undefined)
       }
+
+      if (DETERMINISTIC_SCENARIO_IDS.has(spec.id)) {
+        if (!existsSync(detEntry)) {
+          return {
+            status: 'BLOCKED_MISSING_PREREQ',
+            execution_mode: 'not_executed',
+            duration_ms: 0,
+            recovery_latency_ms: null,
+            duplicate_actions: 0,
+            evidence_refs: [],
+            failure_reason: `安装目录缺少确定性回放模块: ${detEntry}`,
+          }
+        }
+        const detOutcome = await runDeterministicScenarioViaInstalledBundle({
+          scenarioId: spec.id,
+          cliEntry,
+          detEntry,
+          context,
+          workRoot,
+          token,
+          secrets,
+          routePkgPath: routePkg.path,
+        })
+        if (detOutcome.status === 'PASSED') {
+          writeLedger(ledgerPath, {
+            runId: context.runId,
+            scenarioId: spec.id,
+            acceptanceRepo: context.acceptanceRepo,
+            label: 'deterministic',
+            completed: true,
+            completedOutcome: detOutcome,
+          })
+        }
+        return detOutcome
+      }
+
+      return await runLiveGitHubScenario({
+        spec,
+        context,
+        cliEntry,
+        detEntry,
+        workRoot,
+        ledgerPath,
+        existingLedger,
+        routePkgPath: routePkg.path,
+        token,
+        secrets,
+        startedAt,
+      })
     } finally {
-      if (serveChild !== undefined) {
-        await stopChildProcess(serveChild).catch(() => undefined)
-      }
-      if (!mergedOk) {
-        if (trackedPrNumber !== undefined && repoId !== '') {
-          await provider
-            .closePullRequest({
-              repoId,
-              remoteUrl: context.remoteUrl,
-              prNumber: trackedPrNumber,
-            })
-            .catch(() => undefined)
-        }
-        if (trackedBranch !== undefined && repoId !== '') {
-          await provider
-            .deleteBranch({
-              repoId,
-              remoteUrl: context.remoteUrl,
-              branch: trackedBranch,
-            })
-            .catch(() => undefined)
-        }
-        if (createdIssueNumber !== undefined) {
-          await provider
-            .closeIssue(context.remoteUrl, createdIssueNumber, 'not_planned')
-            .catch(() => undefined)
-        }
-      }
-      if (createdLabel !== undefined) {
-        await deleteGitHubLabel(context.remoteUrl, token, createdLabel, context.env)
-      }
-      if (pgStop !== undefined) {
-        await pgStop().catch(() => undefined)
-      }
       await rm(workRoot, { recursive: true, force: true }).catch(() => undefined)
     }
   }
