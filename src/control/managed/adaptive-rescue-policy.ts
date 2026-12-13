@@ -1702,7 +1702,7 @@ export function deriveRepoOwnerBudgetCaps(
   const hardDeadlineAt = rawDeadline === '' ? null : rawDeadline
   const policyRevokedWithoutActive =
     allPolicies.length > 0 &&
-    activePolicies.length === 0 &&
+    delegatedRules.length === 0 &&
     allPolicies.some((p) => p.revoked_at !== undefined)
   const budgetedPolicyRevokedWithoutActive =
     policyRevokedWithoutActive &&
@@ -1745,6 +1745,7 @@ export function evaluateOwnerBudgetGate(
     readonly hasObservableTokens: boolean
     readonly hasUnobservableTokens?: boolean
     readonly knownAttempts?: number
+    readonly rawAttempts?: number
     readonly activeReservedCostUsd?: number
     readonly activeReservedTokens?: number
   },
@@ -1761,30 +1762,31 @@ export function evaluateOwnerBudgetGate(
       }
     }
   }
+  const effectiveAttempts = usage.knownAttempts ?? 0
   if (
     caps.explicitMaxAttempts !== undefined &&
     caps.explicitMaxAttempts !== null &&
-    (usage.knownAttempts ?? 0) >= caps.explicitMaxAttempts
+    effectiveAttempts >= caps.explicitMaxAttempts
   ) {
+    const rawSuffix =
+      usage.rawAttempts !== undefined && usage.rawAttempts > effectiveAttempts
+        ? `（原始派发 ${usage.rawAttempts} 次）`
+        : ''
     return {
       exhausted: true,
       dimension: 'attempts',
-      detail: `原始工作流累计尝试 ${usage.knownAttempts ?? 0} 次已达到所有者显式上限 ${caps.explicitMaxAttempts}`,
+      detail: `原始工作流累计尝试 ${effectiveAttempts} 次${rawSuffix}已达到所有者显式上限 ${caps.explicitMaxAttempts}`,
     }
   }
 
-  const effectiveCostUsd = Number(
-    (usage.knownCostUsd + (usage.activeReservedCostUsd ?? 0)).toFixed(6),
-  )
-  const effectiveTokens = usage.knownTokens + (usage.activeReservedTokens ?? 0)
   const observableTokenFallbackValid =
     caps.maxTokens !== null &&
     usage.hasUnobservableTokens !== true &&
-    effectiveTokens < caps.maxTokens
+    usage.knownTokens < caps.maxTokens
   const observableCostFallbackValid =
     caps.maxCostUsd !== null &&
     usage.hasUnobservableCost !== true &&
-    effectiveCostUsd < caps.maxCostUsd
+    usage.knownCostUsd < caps.maxCostUsd
 
   if (caps.maxCostUsd !== null) {
     if (usage.hasUnobservableCost === true && !observableTokenFallbackValid) {

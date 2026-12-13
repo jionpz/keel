@@ -18,9 +18,19 @@ import type {
   ManagedWorkflowStatus,
 } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
+import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import { managedExecutionLeaseSeconds } from '../../shared/managed-limits.js'
 import { lockIssueOwnership } from '../issue-ownership.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
+import {
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
+  OWNER_BUDGET_EXHAUSTED_PREFIX,
+} from './adaptive-rescue-policy.js'
+import {
+  readRepoDelegationPoliciesInTx,
+  readRootWorkflowBudgetUsageInTx,
+} from './budget-evidence.js'
 import { isManualPauseError } from './liveness-policy.js'
 import {
   isManagedWorkflowTerminal,
@@ -225,7 +235,7 @@ function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
         AND (
           $1::uuid IS NOT NULL
           OR COALESCE((
-            SELECT (e.payload->>'retryAfter')::timestamptz <= clock_timestamp()
+            SELECT (e.payload->>'retryAfter')::timestamptz <= $4::timestamptz
             FROM managed_workflow_event e
             WHERE e.workflow_id = ${alias}.id
               AND e.type IN ('ManagedWorkflowStatusChanged', 'ManagedWorkflowRetryRequested')
@@ -247,6 +257,10 @@ function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
                 AND n.graph_version=${alias}.current_graph_version
                 AND n.status='READY'
                 AND t.status='READY'
+                AND (
+                  t.handoff->'infra_backoff'->>'retry_after' IS NULL
+                  OR (t.handoff->'infra_backoff'->>'retry_after')::timestamptz <= $4::timestamptz
+                )
             )
           )
         )
@@ -381,6 +395,123 @@ function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
     )`
 }
 
+/** 当所有者放宽或移除总预算上限后，自动恢复在规划期或聚合期因 OWNER_BUDGET_EXHAUSTED 暂停的可恢复工作流。 */
+export async function wakeOwnerBudgetExhaustedWorkflowsInTx(
+  c: PoolClient,
+  now: string,
+  options: { readonly workflowId?: string; readonly repoId?: string } = {},
+): Promise<{ readonly workflowId: string; readonly status: 'ROUTING' | 'READY' } | null> {
+  const pausedWfs = await c.query<{ id: string; repo_id: string }>(
+    `SELECT id, repo_id
+     FROM managed_workflow
+     WHERE status='PAUSED'
+       AND last_error LIKE $1
+       AND ($2::uuid IS NULL OR id=$2)
+       AND ($3::uuid IS NULL OR repo_id=$3)
+     ORDER BY updated_at ASC
+     LIMIT 16`,
+    [`${OWNER_BUDGET_EXHAUSTED_PREFIX}%`, options.workflowId ?? null, options.repoId ?? null],
+  )
+  if (pausedWfs.rows.length === 0) return null
+
+  const policiesByRepo = new Map<string, readonly DelegationPolicyVersion[]>()
+  for (const wf of pausedWfs.rows) {
+    let policies = policiesByRepo.get(wf.repo_id)
+    if (policies === undefined) {
+      policies = await readRepoDelegationPoliciesInTx(c, wf.repo_id)
+      policiesByRepo.set(wf.repo_id, policies)
+    }
+    const usage = await readRootWorkflowBudgetUsageInTx(c, { workflowId: wf.id, now })
+    const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+      hardDeadlineAt: usage.ownerHardDeadlineAt,
+    })
+    if (
+      caps.policyRevokedWithoutActive === true ||
+      caps.budgetedPolicyRevokedWithoutActive === true
+    ) {
+      continue
+    }
+    if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) continue
+    const lockedWf = (
+      await c.query<{
+        id: string
+        repo_id: string
+        status: ManagedWorkflowStatus
+        current_graph_version: number
+        attempts: number
+        max_attempts: number
+        last_error: string | null
+        lease_token: string | null
+      }>(
+        `SELECT id, repo_id, status, current_graph_version, attempts, max_attempts, last_error, lease_token
+         FROM managed_workflow WHERE id=$1 FOR UPDATE SKIP LOCKED`,
+        [wf.id],
+      )
+    ).rows[0]
+    if (
+      lockedWf === undefined ||
+      lockedWf.status !== 'PAUSED' ||
+      lockedWf.lease_token !== null ||
+      isManualPauseError(lockedWf.last_error) ||
+      !(lockedWf.last_error ?? '').startsWith(OWNER_BUDGET_EXHAUSTED_PREFIX)
+    ) {
+      continue
+    }
+    const graphVer = Number(lockedWf.current_graph_version)
+    if (graphVer > 0) {
+      const failedNodes = (
+        await c.query<{ id: string; last_error: string | null }>(
+          `SELECT id, last_error FROM managed_workflow_node
+           WHERE workflow_id=$1 AND graph_version=$2 AND status='FAILED'`,
+          [lockedWf.id, graphVer],
+        )
+      ).rows
+      if (
+        failedNodes.some(
+          (node) => !(node.last_error ?? '').startsWith(OWNER_BUDGET_EXHAUSTED_PREFIX),
+        )
+      ) {
+        continue
+      }
+      for (const node of failedNodes) {
+        await c.query(
+          `UPDATE managed_workflow_node SET status='READY', last_error=NULL, updated_at=$2 WHERE id=$1`,
+          [node.id, now],
+        )
+      }
+    }
+    let nextMaxAttempts: number | null = null
+    if (graphVer === 0 && lockedWf.attempts >= lockedWf.max_attempts) {
+      const repoRow = (
+        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+          lockedWf.repo_id,
+        ])
+      ).rows[0]
+      if (repoRow?.autonomy_preset !== 'high_autonomy') continue
+      nextMaxAttempts = Math.max(lockedWf.max_attempts, lockedWf.attempts + 4)
+    }
+    const targetStatus: 'ROUTING' | 'READY' = graphVer === 0 ? 'ROUTING' : 'READY'
+    const trigger = targetStatus === 'ROUTING' ? 'WorkflowReplan' : 'WorkflowRetry'
+    assertManagedWorkflowStatusTransition('PAUSED', targetStatus, trigger)
+    await c.query(
+      `UPDATE managed_workflow
+       SET status=$2, last_error=NULL, max_attempts=COALESCE($4, max_attempts),
+           lease_token=NULL, lease_until=NULL, updated_at=$3
+       WHERE id=$1`,
+      [lockedWf.id, targetStatus, now, nextMaxAttempts],
+    )
+    await workflowEvent(c, lockedWf.id, 'ManagedWorkflowStatusChanged', {
+      from: 'PAUSED',
+      to: targetStatus,
+      action: 'owner_budget_resumed',
+      error: null,
+      ...(nextMaxAttempts === null ? {} : { budgetExtendedTo: nextMaxAttempts }),
+    })
+    return { workflowId: lockedWf.id, status: targetStatus }
+  }
+  return null
+}
+
 /** `leaseSeconds` 必须覆盖认领方内联执行的路线规划或 ticket 阶段。 */
 export async function claimManagedWorkflow(
   now: string,
@@ -390,6 +521,11 @@ export async function claimManagedWorkflow(
 ): Promise<ManagedWorkflowClaim | null> {
   const skipInlineTicket = Boolean(options.skipInlineTicket) && workflowId === undefined
   return asRole('keel_control', async (c) => {
+    await wakeOwnerBudgetExhaustedWorkflowsInTx(
+      c,
+      now,
+      ...(workflowId === undefined ? [] : [{ workflowId }]),
+    )
     const candidates = await c.query<ManagedWorkflow>(
       `SELECT w.* FROM managed_workflow w
        JOIN (
@@ -424,7 +560,7 @@ export async function claimManagedWorkflow(
          w.updated_at,w.id
        FOR UPDATE OF w SKIP LOCKED
        LIMIT 1`,
-      [workflowId ?? null, JSON.stringify(TICKET_NODE_STATUS), skipInlineTicket],
+      [workflowId ?? null, JSON.stringify(TICKET_NODE_STATUS), skipInlineTicket, now],
     )
     const workflow = candidates.rows[0]
     if (workflow === undefined) return null

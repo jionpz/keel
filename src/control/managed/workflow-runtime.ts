@@ -35,11 +35,26 @@ import { readRuntimeIdentity } from '../../shared/runtime-version.js'
 import { normalizedScopePaths } from '../../shared/scope-paths.js'
 import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { readRepoVerification } from '../project-verification.js'
-import { OWNER_BUDGET_EXHAUSTED_PREFIX } from './adaptive-rescue-policy.js'
+import {
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
+  OWNER_BUDGET_EXHAUSTED_PREFIX,
+} from './adaptive-rescue-policy.js'
 import { computeIntakeAutonomyCohortInTx } from './autonomy-evaluation.js'
-import { reserveRootDispatchBudgetInTx, settleRootDispatchBudgetInTx } from './budget-evidence.js'
+import {
+  checkRootBudgetForExplicitResumeInTx,
+  readRepoDelegationPoliciesInTx,
+  readRootWorkflowBudgetUsageInTx,
+  reserveRootDispatchBudgetInTx,
+  resolveRootWorkflowIdInTx,
+  settleRootDispatchBudgetInTx,
+} from './budget-evidence.js'
 import { ticketHasBoundCheckTarget } from './check-store.js'
-import { computeInfraBackoffSeconds } from './infra-backoff.js'
+import {
+  computeInfraBackoffSeconds,
+  isPermanentHarnessConfigError,
+  isUpstreamTransientAdmissionSignal,
+} from './infra-backoff.js'
 import {
   bindWorkflowPlanObligationsInTx,
   buildBoundedRequestPreview,
@@ -875,11 +890,14 @@ async function commitPlanWithClaim(
 export async function tickManagedWorkflow(
   worker: ManagedWorkflowWorker,
   workflowId?: string,
-  options: { readonly inlineTicket?: boolean } = {},
+  options: { readonly inlineTicket?: boolean; readonly now?: string } = {},
 ): Promise<Result<ManagedWorkflowTickResult | null>> {
   const inlineTicket = options.inlineTicket ?? true
+  const tickNow = options.now ?? new Date().toISOString()
+  const parsedTickNowMs = Date.parse(tickNow)
+  const tickNowMs = Number.isFinite(parsedTickNowMs) ? parsedTickNowMs : Date.now()
   const claim = await claimManagedWorkflow(
-    new Date().toISOString(),
+    tickNow,
     workflowId,
     managedExecutionLeaseSeconds(worker.maxRunMs),
     { skipInlineTicket: !inlineTicket },
@@ -1040,7 +1058,7 @@ export async function tickManagedWorkflow(
           return finish('PAUSED', 'workspace_error', formatWorkflowError(cloned.error))
         }
       }
-      const planNow = new Date().toISOString()
+      const planNow = tickNow
       const budgetReservation = await asRole('keel_control', async (c) => {
         const repoRow = (
           await c.query<{ autonomy_preset: string }>(
@@ -1089,7 +1107,7 @@ export async function tickManagedWorkflow(
         )
       }
       if (budgetReservation.kind === 'deferred_in_flight') {
-        const retryAfter = new Date(Date.now() + 10_000).toISOString()
+        const retryAfter = new Date(tickNowMs + 10_000).toISOString()
         return finish(
           'ROUTING',
           'plan_backoff',
@@ -1122,22 +1140,125 @@ export async function tickManagedWorkflow(
       if (!planned.ok) {
         const formatted = formatWorkflowError(planned.error)
         const usagePayload = planned.usage === undefined ? {} : { usage: planned.usage }
+        if (planBudgetReservationId !== null) {
+          const settledId = planBudgetReservationId
+          planBudgetReservationId = null
+          await asRole('keel_control', (c) =>
+            settleRootDispatchBudgetInTx(c, {
+              reservationId: settledId,
+              workflowId: claim.workflow.id,
+              outcome: 'plan_failed',
+            }),
+          ).catch(() => undefined)
+        }
         if (planned.error.kind === 'HARNESS_UNAVAILABLE') {
           const consecutive = (await priorConsecutivePlanBackoffs(claim.workflow.id)) + 1
-          const highAutonomy = await asRole('keel_control', async (c) => {
+          const permanentConfig = isPermanentHarnessConfigError(planned.error.detail)
+          const hasPositivePlanUsage =
+            planned.usage !== undefined &&
+            ((typeof planned.usage.tokens_in === 'number' &&
+              Number.isFinite(planned.usage.tokens_in) &&
+              planned.usage.tokens_in > 0) ||
+              (typeof planned.usage.tokens_out === 'number' &&
+                Number.isFinite(planned.usage.tokens_out) &&
+                planned.usage.tokens_out > 0) ||
+              (typeof planned.usage.cost_usd === 'number' &&
+                Number.isFinite(planned.usage.cost_usd) &&
+                planned.usage.cost_usd > 0 &&
+                planned.usage.cost_basis !== 'unavailable'))
+          const planAdmissionExempt =
+            !permanentConfig &&
+            isUpstreamTransientAdmissionSignal(planned.error.detail, tickNowMs) &&
+            !hasPositivePlanUsage
+          const planBudgetSettlement = {
+            attempt: claim.attempt,
+            billable_attempt: !planAdmissionExempt,
+            exempt_reason: planAdmissionExempt ? 'upstream_admission_rejected' : null,
+            verified_zero_execution: planAdmissionExempt,
+          } as const
+          const planGateCheck = await asRole('keel_control', async (c) => {
+            const rootWfId = await resolveRootWorkflowIdInTx(c, { workflowId: claim.workflow.id })
+            await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+              `owner_budget:${rootWfId ?? claim.workflow.id}`,
+            ])
             const row = (
               await c.query<{ autonomy_preset: string }>(
                 'SELECT autonomy_preset FROM repo WHERE id=$1',
                 [claim.workflow.repo_id],
               )
             ).rows[0]
-            return row?.autonomy_preset === 'high_autonomy'
+            const highAutonomy = row?.autonomy_preset === 'high_autonomy'
+            const policies = await readRepoDelegationPoliciesInTx(c, claim.workflow.repo_id)
+            const usageNow = tickNow
+            const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+              workflowId: claim.workflow.id,
+              now: usageNow,
+            })
+            const caps = deriveRepoOwnerBudgetCaps(policies, usageNow, {
+              hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
+            })
+            const plannedCost =
+              planned.usage !== undefined &&
+              planned.usage.cost_usd !== null &&
+              planned.usage.cost_basis !== 'unavailable'
+                ? planned.usage.cost_usd
+                : 0
+            const plannedTokens =
+              planned.usage !== undefined &&
+              planned.usage.tokens_in !== null &&
+              planned.usage.tokens_out !== null
+                ? planned.usage.tokens_in + planned.usage.tokens_out
+                : 0
+            const plannedCostUnobservable =
+              !planAdmissionExempt &&
+              (planned.usage === undefined ||
+                planned.usage.cost_usd === null ||
+                planned.usage.cost_basis === 'unavailable')
+            const plannedTokensUnobservable =
+              !planAdmissionExempt &&
+              (planned.usage === undefined ||
+                planned.usage.tokens_in === null ||
+                planned.usage.tokens_out === null)
+            const mergedUsage = {
+              ...rootUsage,
+              knownAttempts: rootUsage.knownAttempts + (planAdmissionExempt ? 0 : 1),
+              knownCostUsd: Number((rootUsage.knownCostUsd + plannedCost).toFixed(6)),
+              hasObservableCost: rootUsage.hasObservableCost || plannedCost > 0,
+              hasUnobservableCost: rootUsage.hasUnobservableCost || plannedCostUnobservable,
+              knownTokens: rootUsage.knownTokens + plannedTokens,
+              hasObservableTokens: rootUsage.hasObservableTokens || plannedTokens > 0,
+              hasUnobservableTokens: rootUsage.hasUnobservableTokens || plannedTokensUnobservable,
+            }
+            const policyRevoked = highAutonomy && caps.budgetedPolicyRevokedWithoutActive === true
+            const gate = evaluateOwnerBudgetGate(caps, mergedUsage, usageNow)
+            return { highAutonomy, policyRevoked, gate }
           })
-          const nowMs = Date.now()
+          if (planGateCheck.policyRevoked || planGateCheck.gate.exhausted) {
+            const budgetDetail = planGateCheck.policyRevoked
+              ? `${OWNER_BUDGET_EXHAUSTED_PREFIX} 委托策略已被所有者撤销且无有效替代版本，停止自动派发`
+              : `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${
+                  planGateCheck.gate.exhausted ? planGateCheck.gate.detail : ''
+                }`
+            return finish(
+              'PAUSED',
+              'plan_failed',
+              permanentConfig ? formatted : budgetDetail,
+              {},
+              {
+                decrementAttempt: planAdmissionExempt,
+                eventPayload: {
+                  ...usagePayload,
+                  budgetSettlement: planBudgetSettlement,
+                  ...(permanentConfig ? {} : { code: 'OWNER_BUDGET_EXHAUSTED' }),
+                },
+              },
+            )
+          }
+          const nowMs = tickNowMs
           const backoffS = computeInfraBackoffSeconds(consecutive, planned.error.detail, nowMs, {
-            highAutonomy,
+            highAutonomy: planGateCheck.highAutonomy,
           })
-          if (backoffS !== undefined) {
+          if (!permanentConfig && backoffS !== undefined) {
             const retryAfter = new Date(nowMs + backoffS * 1000).toISOString()
             return finish(
               'ROUTING',
@@ -1145,8 +1266,13 @@ export async function tickManagedWorkflow(
               formatted,
               {},
               {
-                decrementAttempt: true,
-                eventPayload: { consecutive, retryAfter, ...usagePayload },
+                decrementAttempt: planAdmissionExempt,
+                eventPayload: {
+                  consecutive,
+                  retryAfter,
+                  ...usagePayload,
+                  budgetSettlement: planBudgetSettlement,
+                },
               },
             )
           }
@@ -1155,7 +1281,10 @@ export async function tickManagedWorkflow(
             'plan_failed',
             formatted,
             {},
-            { decrementAttempt: true, eventPayload: usagePayload },
+            {
+              decrementAttempt: planAdmissionExempt,
+              eventPayload: { ...usagePayload, budgetSettlement: planBudgetSettlement },
+            },
           )
         }
         return finish('PAUSED', 'plan_failed', formatted, {}, { eventPayload: usagePayload })
@@ -1276,14 +1405,38 @@ export async function tickManagedWorkflow(
   }
 
   const nodes = await listWorkflowNodes(claim.workflow.id, claim.workflow.current_graph_version)
-  const ready = nodes.find((node) => node.status === 'READY' && node.ticket_task_id !== null)
+  const readyCandidates = nodes.filter(
+    (node) => node.status === 'READY' && node.ticket_task_id !== null,
+  )
+  const ready = await (async () => {
+    if (readyCandidates.length === 0) return undefined
+    const candidateIds = readyCandidates
+      .map((node) => node.ticket_task_id)
+      .filter((id): id is string => id !== null)
+    const eligibleRows = await asRole('keel_control', (c) =>
+      c.query<{ id: string }>(
+        `SELECT id FROM managed_ticket_task
+         WHERE id = ANY($1::uuid[])
+           AND status='READY'
+           AND (
+             handoff->'infra_backoff'->>'retry_after' IS NULL
+             OR (handoff->'infra_backoff'->>'retry_after')::timestamptz <= $2::timestamptz
+           )`,
+        [candidateIds, tickNow],
+      ),
+    )
+    const eligibleSet = new Set(eligibleRows.rows.map((r) => r.id))
+    return readyCandidates.find(
+      (node) => node.ticket_task_id !== null && eligibleSet.has(node.ticket_task_id),
+    )
+  })()
   if (ready !== undefined && ready.ticket_task_id !== null) {
     // ticket 阶段完成后可能内联调用一次天问，两次推理不得让外层 workflow lease 过期。
     const ticketId = ready.ticket_task_id
     const guarded = await withManagedWorkflowHeartbeat(
       claim,
       managedExecutionLeaseSeconds(worker.maxRunMs),
-      () => tickManagedTicket(worker, ticketId),
+      () => tickManagedTicket(worker, ticketId, { now: tickNow, respectInfraBackoff: true }),
     )
     if (!guarded.ok) return releaseClaimOnConflict(guarded)
     const ticked = guarded.value
@@ -1374,8 +1527,10 @@ function isRecoverableMaterializePause(workflow: ManagedWorkflow): boolean {
 export async function retryManagedWorkflow(
   workflowId: string,
   nodeKey?: string,
+  options: { readonly now?: string } = {},
 ): Promise<Result<ManagedWorkflowRetryResult>> {
   try {
+    const retryNowIso = options.now ?? new Date().toISOString()
     return await asRole('keel_control', async (c) => {
       const locked = await c.query<ManagedWorkflow>(
         'SELECT * FROM managed_workflow WHERE id=$1 FOR UPDATE',
@@ -1385,7 +1540,7 @@ export async function retryManagedWorkflow(
       if (workflow === undefined) return err(makeError('NOT_FOUND', '找不到 managed workflow'))
       if (['DONE', 'FAILED', 'CANCELLED'].includes(workflow.status))
         return err(makeError('CONFLICT', `workflow 已终止：${workflow.status}`))
-      const nowMs = Date.now()
+      const nowMs = Date.parse(retryNowIso)
       const hasActiveLease =
         workflow.lease_token !== null &&
         workflow.lease_until !== null &&
@@ -1402,8 +1557,24 @@ export async function retryManagedWorkflow(
             ),
           )
         }
-        const extendedMaxAttempts =
-          workflow.attempts >= workflow.max_attempts ? workflow.attempts + 5 : null
+        const budgetCheck = await checkRootBudgetForExplicitResumeInTx(c, {
+          workflowId: workflow.id,
+          repoId: workflow.repo_id,
+          now: retryNowIso,
+        })
+        if (!budgetCheck.ok) {
+          return err(makeError('CONFLICT', budgetCheck.reason))
+        }
+        let extendedMaxAttempts: number | null = null
+        if (workflow.attempts >= workflow.max_attempts) {
+          if (
+            budgetCheck.remainingExplicitAttempts !== null &&
+            budgetCheck.remainingExplicitAttempts <= 0
+          ) {
+            return err(makeError('CONFLICT', '已达所有者显式尝试上限，无法重置回 ROUTING'))
+          }
+          extendedMaxAttempts = workflow.attempts + 5
+        }
         assertManagedWorkflowStatusTransition(workflow.status, 'ROUTING', 'WorkflowReplan')
         await c.query(
           `UPDATE managed_workflow SET status='ROUTING',last_error=NULL,
@@ -1487,8 +1658,6 @@ export async function retryManagedWorkflow(
             blockReason = `ticket ${foundTicket.ticket_id} 已绑定 PR，请使用检查对账或原因对应的恢复入口`
           } else if (!archiveOnly && !['READY', 'PAUSED'].includes(foundTicket.status)) {
             blockReason = `ticket ${foundTicket.ticket_id} 当前是 ${foundTicket.status}，无法就地重试`
-          } else if (!archiveOnly && foundTicket.attempts >= foundTicket.max_attempts) {
-            blockReason = `ticket ${foundTicket.ticket_id} 尝试预算已耗尽，需人工调整预算`
           }
         }
         if (blockReason !== null) {
@@ -1505,8 +1674,63 @@ export async function retryManagedWorkflow(
       if (prepared.length === 0 && pendingToMaterialize.length === 0) {
         return err(makeError('CONFLICT', firstBlockedReason ?? '没有可重试的 FAILED 节点'))
       }
+
+      const needsExecutionBudget =
+        pendingToMaterialize.length > 0 || prepared.some((entry) => !entry.archiveOnly)
+      const budgetCheck = needsExecutionBudget
+        ? await checkRootBudgetForExplicitResumeInTx(c, {
+            workflowId: workflow.id,
+            repoId: workflow.repo_id,
+            now: retryNowIso,
+          })
+        : null
+      if (budgetCheck !== null && !budgetCheck.ok) {
+        return err(makeError('CONFLICT', budgetCheck.reason))
+      }
+
+      const readyPrepared: Array<{
+        node: ManagedWorkflowNode
+        ticket: ManagedTicketTask
+        archiveOnly: boolean
+        extendedSliceMaxAttempts: number | null
+      }> = []
+      for (const entry of prepared) {
+        if (!entry.archiveOnly && entry.ticket.attempts >= entry.ticket.max_attempts) {
+          if (budgetCheck === null || !budgetCheck.ok || !budgetCheck.highAutonomy) {
+            const msg = `ticket ${entry.ticket.ticket_id} 尝试预算已耗尽，需人工调整预算`
+            if (nodeKey !== undefined) return err(makeError('CONFLICT', msg))
+            firstBlockedReason ??= msg
+            continue
+          }
+          if (
+            budgetCheck.remainingExplicitAttempts !== null &&
+            budgetCheck.remainingExplicitAttempts <= 0
+          ) {
+            const msg = `ticket ${entry.ticket.ticket_id} 已达所有者显式尝试上限，无法继续重试`
+            if (nodeKey !== undefined) return err(makeError('CONFLICT', msg))
+            firstBlockedReason ??= msg
+            continue
+          }
+          const step =
+            budgetCheck.remainingExplicitAttempts === null
+              ? 4
+              : Math.min(4, budgetCheck.remainingExplicitAttempts)
+          readyPrepared.push({
+            ...entry,
+            extendedSliceMaxAttempts: Math.max(
+              entry.ticket.max_attempts,
+              entry.ticket.attempts + step,
+            ),
+          })
+          continue
+        }
+        readyPrepared.push({ ...entry, extendedSliceMaxAttempts: null })
+      }
+      if (readyPrepared.length === 0 && pendingToMaterialize.length === 0) {
+        return err(makeError('CONFLICT', firstBlockedReason ?? '没有可重试的 FAILED 节点'))
+      }
+
       const retried: string[] = []
-      const retryNowIso = new Date().toISOString()
       for (const node of pendingToMaterialize) {
         await workflowEvent(c, workflow.id, 'ManagedWorkflowNodeRetryRequested', {
           nodeId: node.id,
@@ -1516,7 +1740,7 @@ export async function retryManagedWorkflow(
         })
         retried.push(node.node_key)
       }
-      for (const { node, ticket, archiveOnly } of prepared) {
+      for (const { node, ticket, archiveOnly, extendedSliceMaxAttempts } of readyPrepared) {
         if (!archiveOnly && ticket.status === 'PAUSED') {
           const assessment = await assessTicketResumeWorktree(c, ticket)
           if (assessment.kind === 'adoptable_commit' || assessment.kind === 'drifted') {
@@ -1536,9 +1760,22 @@ export async function retryManagedWorkflow(
         if (ticket.status === 'PAUSED') {
           assertManagedTicketStatusTransition(ticket.status, 'READY', 'ResumeTicket')
           await c.query(
-            `UPDATE managed_ticket_task SET status='READY',last_error=NULL,
-               lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1`,
-            [ticket.id],
+            `UPDATE managed_ticket_task
+             SET status='READY', last_error=NULL,
+                 max_attempts=COALESCE($2, max_attempts),
+                 handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
+                 lease_token=NULL, lease_until=NULL, updated_at=now()
+             WHERE id=$1`,
+            [ticket.id, extendedSliceMaxAttempts],
+          )
+        } else if (extendedSliceMaxAttempts !== null) {
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET max_attempts=GREATEST(max_attempts, $2),
+                 handoff=COALESCE(handoff,'{}'::jsonb) - 'infra_backoff',
+                 updated_at=now()
+             WHERE id=$1`,
+            [ticket.id, extendedSliceMaxAttempts],
           )
         }
         await c.query(
@@ -1552,6 +1789,9 @@ export async function retryManagedWorkflow(
           ticketTaskId: ticket.id,
           ticketStatus: ticket.status,
           currentStage: ticket.current_stage,
+          ...(extendedSliceMaxAttempts === null
+            ? {}
+            : { sliceExtendedTo: extendedSliceMaxAttempts }),
         })
         retried.push(node.node_key)
       }

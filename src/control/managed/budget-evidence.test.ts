@@ -4,11 +4,20 @@
  * 而对 RUNNING / REUSED 阶段的空 {} 保持豁免。
  */
 
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { afterAll, beforeEach, describe, expect, it } from 'vitest'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { makeError } from '../../contracts/errors.js'
+import type { ManagedTicketStageRunner } from '../../contracts/managed.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
 import { asOwner, asRole, closePool } from '../../fact/db.js'
 import type { DecisionRequest, TianwenDecision, TianwenProposal } from '../../generated/managed.js'
+import { sha256Text } from '../../shared/canonical-json.js'
+import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { fixtureTicketPackage } from '../../test-support/ticket-test-utils.js'
 import { authorizeAction } from './action-authorization.js'
 import {
@@ -36,7 +45,287 @@ import {
 } from './decision-store.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
 import { tickTianwenSupervisor } from './tianwen-supervisor.js'
+import { resumeManagedTicket } from './ticket-control.js'
+import {
+  createManagedTicketTask,
+  getManagedTicket,
+  type ManagedTicketWorker,
+  tickManagedTicket,
+} from './ticket-runtime.js'
 import { claimManagedTicketTask, withManagedTicketClaim } from './ticket-store.js'
+import { diffDigest } from './ticket-workspace.js'
+import {
+  commitManagedWorkflowPlan,
+  createManagedWorkflow,
+  getManagedWorkflowProjection,
+  type ManagedWorkflowWorker,
+  retryManagedWorkflow,
+  tickManagedWorkflow,
+} from './workflow-runtime.js'
+import { claimManagedWorkflow } from './workflow-store.js'
+
+vi.setConfig({ testTimeout: 30_000 })
+
+const execFileAsync = promisify(execFile)
+
+async function runGit537(cwd: string, ...args: string[]): Promise<string> {
+  const result = await execFileAsync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    },
+  })
+  return result.stdout.trim()
+}
+
+async function commitGitFile537(cwd: string, path: string, body: string): Promise<string> {
+  await mkdir(dirname(join(cwd, path)), { recursive: true })
+  await writeFile(join(cwd, path), body)
+  await runGit537(cwd, 'add', path)
+  await runGit537(cwd, 'commit', '-m', `update ${path}`)
+  return runGit537(cwd, 'rev-parse', 'HEAD')
+}
+
+const TEST_TOOLS_537 = [
+  'read',
+  'grep',
+  'find',
+  'ls',
+  'edit',
+  'write',
+  'bash',
+  'Agent',
+  'web_search',
+  'fetch_content',
+]
+
+function buildHappyWorker537(): ManagedTicketWorker {
+  return {
+    harness: 'pi',
+    toolInventory: TEST_TOOLS_537,
+    run: async (input) => {
+      if (input.stage === 'execute') {
+        const safe = input.package.ticket.id.replace(/[^A-Za-z0-9._-]/g, '-')
+        const commit = await commitGitFile537(input.workspace_path, `src/${safe}.txt`, `${safe}\n`)
+        return {
+          ok: true as const,
+          value: {
+            output: {
+              schema_version: '1.0',
+              stage: 'execute',
+              status: 'completed',
+              summary: 'execute completed',
+              commit,
+              worktree_head: commit,
+            },
+            usage: { tokens_in: 120, tokens_out: 30, cost_usd: 0.02, cost_basis: 'billed' },
+          },
+        }
+      }
+      const current = await runGit537(input.workspace_path, 'rev-parse', 'HEAD')
+      if (input.stage === 'verify') {
+        return {
+          ok: true as const,
+          value: {
+            output: {
+              schema_version: '1.0',
+              stage: 'verify',
+              status: 'completed',
+              summary: 'verify completed',
+              worktree_head: current,
+              checks: [
+                {
+                  command: 'git status --porcelain',
+                  exit_code: 0,
+                  passed: true,
+                  output_digest: sha256Text('clean'),
+                  output_excerpt: 'clean',
+                },
+              ],
+            },
+            usage: ZERO_USAGE,
+          },
+        }
+      }
+      if (input.stage === 'review') {
+        const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+        if (!digest.ok) throw new Error(digest.error.detail)
+        return {
+          ok: true as const,
+          value: {
+            output: {
+              schema_version: '1.0',
+              stage: 'review',
+              status: 'completed',
+              summary: 'review completed',
+              review: {
+                reviewed_commit: current,
+                diff_digest: digest.value,
+                findings: [],
+              },
+            },
+            usage: ZERO_USAGE,
+          },
+        }
+      }
+      const branch = await runGit537(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+      return {
+        ok: true as const,
+        value: {
+          output: {
+            schema_version: '1.0',
+            stage: 'land',
+            status: 'completed',
+            summary: 'land completed',
+            land: {
+              branch,
+              commit: current,
+              action_intent: {
+                kind: 'push_and_pr',
+                remote: 'origin',
+                pr_title: `ticket ${input.package.ticket.id}`,
+                pr_body: '537 fixture',
+              },
+            },
+            requested_action: {
+              action: 'push fixture branch to origin and open a pull request',
+              reason: 'branch_ready test completion',
+            },
+          },
+          usage: ZERO_USAGE,
+        },
+      }
+    },
+  }
+}
+
+async function seedGitTicketFor537(options: {
+  readonly ticketId: string
+  readonly maxAttempts?: number
+  readonly withWorkflow?: boolean
+  readonly importPlan?: boolean
+}): Promise<{
+  base: string
+  repoDir: string
+  repoId: string
+  taskId: string
+  workflowId?: string
+  headSha: string
+  pkgDigest: string
+}> {
+  const base = await mkdtemp(join(tmpdir(), 'keel-537-'))
+  const repoDir = join(base, 'repo')
+  await runGit537(base, 'init', '-b', 'main', repoDir)
+  await runGit537(repoDir, 'config', 'user.name', 'Keel Test')
+  await runGit537(repoDir, 'config', 'user.email', 'keel@example.test')
+  await mkdir(join(repoDir, 'src'), { recursive: true })
+  await writeFile(join(repoDir, 'src', 'README.md'), '# fixture\n')
+  await runGit537(repoDir, 'add', '-A')
+  await runGit537(repoDir, 'commit', '-m', 'initial')
+  const headSha = await runGit537(repoDir, 'rev-parse', 'HEAD')
+
+  const repoId = randomUUID()
+  await asOwner((c) =>
+    c.query(
+      `INSERT INTO repo(id, provider, remote_url, default_branch, local_path, autonomy_preset)
+       VALUES($1, 'local', $2, 'main', $3, 'high_autonomy')`,
+      [repoId, `file://${repoDir}`, repoDir],
+    ),
+  )
+
+  if (options.withWorkflow === true) {
+    const worktreeRoot = join(base, 'worktrees')
+    const routePackagePath = join(base, 'route-package.json')
+    await writeFile(
+      routePackagePath,
+      JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' })),
+    )
+    const createdWf = await createManagedWorkflow(repoId, routePackagePath, 'deliver 537 fixture', {
+      scopePaths: ['src'],
+      worktreeRoot,
+    })
+    if (!createdWf.ok) throw new Error(createdWf.error.detail)
+    if (options.importPlan !== false) {
+      const committed = await commitManagedWorkflowPlan(createdWf.value, fixtureRoutePlan('S', 1))
+      if (!committed.ok) throw new Error(committed.error.detail)
+      const wfRow = await asRole('keel_control', (c) =>
+        c.query<{ id: string }>('SELECT id FROM managed_workflow WHERE id=$1', [createdWf.value]),
+      )
+      expect(wfRow.rowCount).toBe(1)
+      // 物化单节点以便同时覆盖 workflow-level 与 ticket-level 预算恢复
+      const happy = buildHappyWorker537()
+      const mat = await tickManagedWorkflow(happy, createdWf.value, { inlineTicket: false })
+      if (!mat.ok) throw new Error(mat.error.detail)
+      const nodeRow = (
+        await asRole('keel_control', (c) =>
+          c.query<{ ticket_task_id: string; base_commit: string; package_digest: string }>(
+            `SELECT n.ticket_task_id, t.baseline_commit AS base_commit, t.package_digest
+             FROM managed_workflow_node n
+             JOIN managed_ticket_task t ON t.id = n.ticket_task_id
+             WHERE n.workflow_id=$1 AND n.graph_version=1 LIMIT 1`,
+            [createdWf.value],
+          ),
+        )
+      ).rows[0]
+      if (nodeRow === undefined) throw new Error('expected materialized workflow node')
+      if (options.maxAttempts !== undefined) {
+        await asOwner((c) =>
+          c.query('UPDATE managed_ticket_task SET max_attempts=$2 WHERE id=$1', [
+            nodeRow.ticket_task_id,
+            options.maxAttempts,
+          ]),
+        )
+      }
+      return {
+        base,
+        repoDir,
+        repoId,
+        taskId: nodeRow.ticket_task_id,
+        workflowId: createdWf.value,
+        headSha: nodeRow.base_commit,
+        pkgDigest: nodeRow.package_digest,
+      }
+    }
+    return {
+      base,
+      repoDir,
+      repoId,
+      taskId: '',
+      workflowId: createdWf.value,
+      headSha,
+      pkgDigest: PKG_DIGEST,
+    }
+  }
+
+  await runGit537(repoDir, 'checkout', '-b', `ai/${options.ticketId.toLowerCase()}`)
+  const packagePath = join(base, 'ticket-package.json')
+  const pkg = fixtureTicketPackage({
+    ticketId: options.ticketId,
+    completionTarget: 'branch_ready',
+  })
+  await writeFile(packagePath, JSON.stringify(pkg))
+  const created = await createManagedTicketTask(repoId, packagePath, repoDir)
+  if (!created.ok) throw new Error(created.error.detail)
+  if (options.maxAttempts !== undefined) {
+    await asOwner((c) =>
+      c.query('UPDATE managed_ticket_task SET max_attempts=$2 WHERE id=$1', [
+        created.value,
+        options.maxAttempts,
+      ]),
+    )
+  }
+  return {
+    base,
+    repoDir,
+    repoId,
+    taskId: created.value,
+    headSha,
+    pkgDigest: pkg.content_digest,
+  }
+}
 
 const PKG_DIGEST = 'a'.repeat(64)
 const BASE_SHA = '0123456789abcdef0123456789abcdef01234567'
@@ -1163,6 +1452,1044 @@ describe('#505 统一根任务预算、并发预留与内部切片解耦', () =>
     )
     for (const r of postRevokeRows.rows) {
       expect(r.status).toBe('PAUSED')
+    }
+  })
+})
+
+describe('#537 瞬态未接纳不扣业务尝试、最后一格先结算、retry 与自动唤醒', () => {
+  it('显式 max_attempts=6，23 次已证实未接纳 429 后恢复成功，最后一格先结算且 4 类负例不越权', async () => {
+    const tBase = Date.parse('2026-12-01T08:00:00.000Z')
+    const dirsToCleanup: string[] = []
+    try {
+      // 1) 正例：显式 max_attempts=6，连续 23 次零执行 429 后第 24 次完成 4 阶段直到 DONE，0 人工决策
+      const fixA = await seedGitTicketFor537({ ticketId: 'S537-23X', maxAttempts: 6 })
+      dirsToCleanup.push(fixA.base)
+      await publishHighAutonomyPolicy({
+        projectId: fixA.repoId,
+        owner: 'owner-alice',
+        now: new Date(tBase).toISOString(),
+        maxAttempts: 6,
+      })
+
+      let clockMs = tBase
+      let executeCalls = 0
+      const happy = buildHappyWorker537()
+      const recoveryWorker: ManagedTicketWorker = {
+        ...happy,
+        run: async (input: Parameters<ManagedTicketStageRunner>[0]) => {
+          if (input.stage === 'execute') {
+            executeCalls += 1
+            if (executeCalls <= 23) {
+              return {
+                ok: false as const,
+                error: makeError(
+                  'HARNESS_UNAVAILABLE',
+                  'HTTP 429 rate limit exceeded, Retry-After: 5',
+                ),
+                usage: ZERO_USAGE,
+              }
+            }
+          }
+          return happy.run(input)
+        },
+      }
+
+      for (let i = 0; i < 32; i += 1) {
+        const res = await tickManagedTicket(recoveryWorker, fixA.taskId, {
+          now: new Date(clockMs).toISOString(),
+        })
+        expect(res.ok).toBe(true)
+        if (res.ok && res.value?.status === 'DONE') break
+        clockMs += 360_000
+      }
+
+      const taskA = await getManagedTicket(fixA.taskId)
+      expect(taskA.ok ? taskA.value : null).toMatchObject({ status: 'DONE', last_error: null })
+      expect(taskA.ok && taskA.value.status).toBe('DONE')
+      expect(executeCalls).toBe(24)
+      expect(taskA.ok ? taskA.value.attempts : 0).toBe(27)
+      await asRole('keel_control', async (c) => {
+        const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: fixA.taskId })
+        expect(usage.rawAttempts).toBe(27)
+        expect(usage.exemptedAttempts).toBe(23)
+        expect(usage.knownAttempts).toBe(4)
+        const decisions = await c.query(
+          'SELECT id FROM managed_decision_request WHERE managed_ticket_task_id=$1',
+          [fixA.taskId],
+        )
+        expect(decisions.rowCount).toBe(0)
+      })
+
+      // 2) 最后一格对照（5/6 已结算真实尝试）：
+      // 2a) 第 6 格遇已证实未接纳 429 -> 先结算豁免再判门禁，退避后第 7 次（第 6 个有效槽）仍能恢复推进
+      const seedFiveRealAttempts = async (taskId: string, pkgDigest: string, headSha: string) => {
+        await asOwner(async (c) => {
+          await c.query('UPDATE managed_ticket_task SET attempts=5, max_attempts=6 WHERE id=$1', [
+            taskId,
+          ])
+          for (let att = 1; att <= 5; att += 1) {
+            await c.query(
+              `INSERT INTO managed_ticket_stage(
+                 id, task_id, stage, attempt, status, error, package_digest, baseline_commit,
+                 input_commit, input_digest, usage
+               ) VALUES ($1, $2, 'execute', $3, 'FAILED', 'RUN_TIMEOUT', $4, $5, $5, $4,
+                 '{"tokens_in":10,"tokens_out":5,"cost_usd":0.01,"cost_basis":"billed"}'::jsonb)`,
+              [randomUUID(), taskId, att, pkgDigest, headSha],
+            )
+          }
+        })
+      }
+
+      const lastSlotPass = await seedGitTicketFor537({ ticketId: 'S537-L6-PASS', maxAttempts: 6 })
+      dirsToCleanup.push(lastSlotPass.base)
+      await publishHighAutonomyPolicy({
+        projectId: lastSlotPass.repoId,
+        owner: 'owner-alice',
+        now: new Date(tBase).toISOString(),
+        maxAttempts: 6,
+      })
+      await seedFiveRealAttempts(lastSlotPass.taskId, lastSlotPass.pkgDigest, lastSlotPass.headSha)
+
+      let slot6PassCalls = 0
+      const slot6PassWorker: ManagedTicketWorker = {
+        ...happy,
+        run: async (input) => {
+          slot6PassCalls += 1
+          if (slot6PassCalls === 1) {
+            return {
+              ok: false as const,
+              error: makeError(
+                'HARNESS_UNAVAILABLE',
+                'HTTP 429 rate limit exceeded, Retry-After: 5',
+              ),
+              usage: ZERO_USAGE,
+            }
+          }
+          return happy.run(input)
+        },
+      }
+      const firstTrySlot6 = await tickManagedTicket(slot6PassWorker, lastSlotPass.taskId, {
+        now: '2026-12-01T08:10:00.000Z',
+      })
+      expect(firstTrySlot6).toMatchObject({
+        ok: true,
+        value: { status: 'READY', stage: 'execute' },
+      })
+      const secondTrySlot7 = await tickManagedTicket(slot6PassWorker, lastSlotPass.taskId, {
+        now: '2026-12-01T08:16:00.000Z',
+      })
+      expect(secondTrySlot7).toMatchObject({
+        ok: true,
+        value: { status: 'READY', stage: 'execute' },
+      })
+      const slot6Proj = await getManagedTicket(lastSlotPass.taskId)
+      expect(slot6Proj.ok && slot6Proj.value.current_stage).toBe('verify')
+
+      // 2b) 最后一格 4 类负例 + 6 次真实执行耗尽后第 7 次不可继续：
+      //     (1) 真实业务失败 RUN_TIMEOUT
+      //     (2) 通用 HARNESS_UNAVAILABLE: worker socket closed
+      //     (3) 带未提交工作区修改后才报 429
+      //     (4) 有 tool call 或正 token 消耗后才报 429
+      const negCases: Array<{
+        readonly tag: string
+        readonly setup: (input: Parameters<ManagedTicketStageRunner>[0]) => Promise<{
+          error: ReturnType<typeof makeError>
+          usage:
+            | typeof ZERO_USAGE
+            | { tokens_in: number; tokens_out: number; cost_usd: number; cost_basis: 'billed' }
+          provenance?: {
+            turn_observation: {
+              tool_call_count: number
+              edit_or_write_count: number
+              read_files: Array<{ readonly path: string; readonly range?: string }>
+              command_categories: string[]
+              degraded_after_progress: boolean
+            }
+          }
+        }>
+      }> = [
+        {
+          tag: 'NEG-REAL',
+          setup: async () => ({ error: makeError('RUN_TIMEOUT', 'timed out'), usage: ZERO_USAGE }),
+        },
+        {
+          tag: 'NEG-GENERIC',
+          setup: async () => ({
+            error: makeError('HARNESS_UNAVAILABLE', 'worker socket closed'),
+            usage: ZERO_USAGE,
+          }),
+        },
+        {
+          tag: 'NEG-DIRTY',
+          setup: async (input) => {
+            await writeFile(join(input.workspace_path, 'dirty.txt'), 'mutated\n')
+            return {
+              error: makeError(
+                'HARNESS_UNAVAILABLE',
+                'HTTP 429 rate limit exceeded, Retry-After: 5',
+              ),
+              usage: ZERO_USAGE,
+            }
+          },
+        },
+        {
+          tag: 'NEG-TOKENS',
+          setup: async () => ({
+            error: makeError('HARNESS_UNAVAILABLE', 'HTTP 429 rate limit exceeded, Retry-After: 5'),
+            usage: { tokens_in: 120, tokens_out: 15, cost_usd: 0.01, cost_basis: 'billed' },
+            provenance: {
+              turn_observation: {
+                tool_call_count: 1,
+                edit_or_write_count: 0,
+                read_files: [{ path: 'src/README.md', range: '1-10' }],
+                command_categories: [],
+                degraded_after_progress: false,
+              },
+            },
+          }),
+        },
+      ]
+
+      for (const neg of negCases) {
+        const negFix = await seedGitTicketFor537({ ticketId: `S537-${neg.tag}`, maxAttempts: 6 })
+        dirsToCleanup.push(negFix.base)
+        await publishHighAutonomyPolicy({
+          projectId: negFix.repoId,
+          owner: 'owner-alice',
+          now: '2026-12-01T08:00:00.000Z',
+          maxAttempts: 6,
+        })
+        await seedFiveRealAttempts(negFix.taskId, negFix.pkgDigest, negFix.headSha)
+        const negWorker: ManagedTicketWorker = {
+          harness: 'pi',
+          toolInventory: TEST_TOOLS_537,
+          run: async (input) => {
+            const built = await neg.setup(input)
+            return {
+              ok: false as const,
+              error: built.error,
+              usage: built.usage,
+              ...(built.provenance === undefined ? {} : { provenance: built.provenance as never }),
+            }
+          },
+        }
+        const settled = await tickManagedTicket(negWorker, negFix.taskId, {
+          now: '2026-12-01T08:10:00.000Z',
+        })
+        expect(settled).toMatchObject({ ok: true, value: { status: 'PAUSED', stage: 'execute' } })
+        const pausedTask = await getManagedTicket(negFix.taskId)
+        expect(pausedTask.ok && pausedTask.value.last_error).toContain('OWNER_BUDGET_EXHAUSTED:')
+        expect(await claimManagedTicketTask('2026-12-01T08:12:00.000Z', negFix.taskId)).toBeNull()
+      }
+
+      // 2c) 尝试跑满 23 次真实执行（execute 提交 + verify 真实失败返工循环）在 max_attempts=6 下严格于第 6 次暂停，绝不越权执行到第 7..23 次
+      const real23Fix = await seedGitTicketFor537({ ticketId: 'S537-23REAL', maxAttempts: 6 })
+      dirsToCleanup.push(real23Fix.base)
+      await publishHighAutonomyPolicy({
+        projectId: real23Fix.repoId,
+        owner: 'owner-alice',
+        now: '2026-12-01T08:00:00.000Z',
+        maxAttempts: 6,
+      })
+      let real23Calls = 0
+      const real23Worker: ManagedTicketWorker = {
+        harness: 'pi',
+        toolInventory: TEST_TOOLS_537,
+        run: async (input) => {
+          real23Calls += 1
+          if (input.stage === 'execute') {
+            const commit = await commitGitFile537(
+              input.workspace_path,
+              `src/real-${real23Calls}.txt`,
+              `try ${real23Calls}\n`,
+            )
+            return {
+              ok: true as const,
+              value: {
+                output: {
+                  schema_version: '1.0',
+                  stage: 'execute',
+                  status: 'completed',
+                  summary: `real attempt ${real23Calls}`,
+                  commit,
+                  worktree_head: commit,
+                },
+                usage: { tokens_in: 50, tokens_out: 10, cost_usd: 0.01, cost_basis: 'billed' },
+              },
+            }
+          }
+          const current = await runGit537(input.workspace_path, 'rev-parse', 'HEAD')
+          return {
+            ok: true as const,
+            value: {
+              output: {
+                schema_version: '1.0',
+                stage: 'verify',
+                status: 'completed',
+                summary: `real verify failed #${real23Calls}`,
+                worktree_head: current,
+                checks: [
+                  {
+                    command: `pnpm test --case=${real23Calls}`,
+                    exit_code: 1,
+                    passed: false,
+                    output_digest: sha256Text(`fail-${real23Calls}`),
+                    output_excerpt: `fail-${real23Calls}`,
+                  },
+                ],
+              },
+              usage: { tokens_in: 50, tokens_out: 10, cost_usd: 0.01, cost_basis: 'billed' },
+            },
+          }
+        },
+      }
+      let realClockMs = Date.parse('2026-12-01T09:00:00.000Z')
+      for (let i = 0; i < 23; i += 1) {
+        const res = await tickManagedTicket(real23Worker, real23Fix.taskId, {
+          now: new Date(realClockMs).toISOString(),
+        })
+        expect(res.ok).toBe(true)
+        if (res.ok && res.value === null) break
+        realClockMs += 60_000
+      }
+      expect(real23Calls).toBeLessThanOrEqual(6)
+      const real23Task = await getManagedTicket(real23Fix.taskId)
+      expect(real23Task.ok && real23Task.value.status).toBe('PAUSED')
+      expect(
+        await claimManagedTicketTask(new Date(realClockMs).toISOString(), real23Fix.taskId),
+      ).toBeNull()
+    } finally {
+      for (const dir of dirsToCleanup) {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      }
+    }
+  })
+
+  it('10 并发竞争、同 attempt 去重不双退、未知成本不记零、重置窗口禁提前重试及永久配置错误拦截', async () => {
+    const now = '2026-12-01T10:00:00.000Z'
+    const dirsToCleanup: string[] = []
+    try {
+      // 1) 10 并发 worker 竞争 maxAttempts=6 + 同 attempt 重复失败结算不双退 + owner lease expired 不豁免
+      const repoRaceId = randomUUID()
+      const wfRaceId = randomUUID()
+      const raceTaskIds = Array.from({ length: 10 }, () => randomUUID())
+      await asOwner(async (c) => {
+        await c.query(
+          `INSERT INTO repo(id, provider, remote_url, default_branch, issue_label, autonomy_preset)
+           VALUES ($1, 'github', 'https://github.com/acme/keel-537-10race.git', 'main', 'keel', 'high_autonomy')`,
+          [repoRaceId],
+        )
+        await c.query(`INSERT INTO managed_package(digest, body) VALUES ($1, '{}'::jsonb)`, [
+          PKG_DIGEST,
+        ])
+        await c.query(
+          `INSERT INTO managed_workflow(
+             id, repo_id, package_digest, repo_config_digest, baseline_commit, worktree_root,
+             request, scope_paths, completion_target, status, current_graph_version
+           ) VALUES ($1, $2, $3, $3, $4, '/tmp/wt-537-race', 'race 537', '["*"]'::jsonb, 'branch_ready', 'READY', 1)`,
+          [wfRaceId, repoRaceId, PKG_DIGEST, BASE_SHA],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_graph(workflow_id, version, plan_digest, plan, status)
+           VALUES ($1, 1, $2, '{}'::jsonb, 'COMMITTED')`,
+          [wfRaceId, PKG_DIGEST],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_event(workflow_id, type, payload)
+           VALUES ($1, 'ManagedWorkflowBound', '{}'::jsonb)`,
+          [wfRaceId],
+        )
+        for (const [idx, tid] of raceTaskIds.entries()) {
+          // task[0] 已有 2 次已证实未接纳 429（且 attempt 2 有 2 条重复 FAILED 行）+ 1 次真实 crash ('owner lease expired')
+          // -> 原始 attempts=3，豁免去重后为 2，有效已用=1（剩 5 个槽位）；task[0] 与 task[1] 为历史样本或已 DONE
+          const isSeedZero = idx === 0
+          const isSeedDone = idx === 1
+          await c.query(
+            `INSERT INTO managed_ticket_task(
+               id, repo_id, package_digest, ticket_id, ticket_title, baseline_commit,
+               worktree_path, current_stage, status, completion_target, attempts, max_attempts, updated_at
+             ) VALUES ($1, $2, $3, $4, $4, $5, '/tmp/wt-537-race', 'execute', $6, 'branch_ready', $7, 10, $8)`,
+            [
+              tid,
+              repoRaceId,
+              PKG_DIGEST,
+              `R537-${idx}`,
+              BASE_SHA,
+              isSeedDone ? 'DONE' : 'READY',
+              isSeedZero ? 3 : 0,
+              `2026-12-01T09:59:${String(idx).padStart(2, '0')}Z`,
+            ],
+          )
+          await c.query(
+            `INSERT INTO managed_workflow_node(
+               id, workflow_id, graph_version, node_key, ticket_id, ticket_title, ticket_size,
+               depends_on, scope_paths, acceptance, status, ticket_task_id
+             ) VALUES ($1, $2, 1, $3, $3, $3, 'S', '[]'::jsonb, '["*"]'::jsonb, '["ok"]'::jsonb, $4, $5)`,
+            [randomUUID(), wfRaceId, `r537-${idx}`, isSeedDone ? 'ARCHIVED' : 'READY', tid],
+          )
+        }
+        const seedTid = raceTaskIds[0]
+        if (seedTid === undefined) throw new Error('missing seed task')
+        const exemptSettlement = (att: number, sid: string) =>
+          JSON.stringify({
+            budget_settlement: {
+              attempt: att,
+              stage_id: sid,
+              billable_attempt: false,
+              exempt_reason: 'upstream_admission_rejected',
+              verified_zero_execution: true,
+            },
+          })
+        // attempt 1: owner lease expired (崩溃失联，不可豁免 -> 计 1 次有效尝试)
+        await c.query(
+          `INSERT INTO managed_ticket_stage(
+             id, task_id, stage, attempt, status, error, package_digest, baseline_commit, input_commit, input_digest, usage
+           ) VALUES ($1, $2, 'execute', 1, 'FAILED', 'owner lease expired', $3, $4, $4, $3, '{}'::jsonb)`,
+          [randomUUID(), seedTid, PKG_DIGEST, BASE_SHA],
+        )
+        // attempt 2: 同一个 attempt=2 下插入 execute 与 verify 两条已证实未接纳 429 行，按 (task_id, attempt) 去重不得双退
+        for (const stageName of ['execute', 'verify'] as const) {
+          const sid = randomUUID()
+          await c.query(
+            `INSERT INTO managed_ticket_stage(
+               id, task_id, stage, attempt, status, error, package_digest, baseline_commit, input_commit, input_digest, usage, evidence
+             ) VALUES ($1, $2, $3, 2, 'FAILED', 'HARNESS_UNAVAILABLE', $4, $5, $5, $4, $6::jsonb, $7::jsonb)`,
+            [
+              sid,
+              seedTid,
+              stageName,
+              PKG_DIGEST,
+              BASE_SHA,
+              JSON.stringify(ZERO_USAGE),
+              exemptSettlement(2, sid),
+            ],
+          )
+        }
+        // attempt 3: 单条已证实未接纳 429
+        const sid3 = randomUUID()
+        await c.query(
+          `INSERT INTO managed_ticket_stage(
+             id, task_id, stage, attempt, status, error, package_digest, baseline_commit, input_commit, input_digest, usage, evidence
+           ) VALUES ($1, $2, 'execute', 3, 'FAILED', 'HARNESS_UNAVAILABLE', $3, $4, $4, $3, $5::jsonb, $6::jsonb)`,
+          [
+            sid3,
+            seedTid,
+            PKG_DIGEST,
+            BASE_SHA,
+            JSON.stringify(ZERO_USAGE),
+            exemptSettlement(3, sid3),
+          ],
+        )
+      })
+
+      await publishHighAutonomyPolicy({
+        projectId: repoRaceId,
+        owner: 'owner-alice',
+        now,
+        maxAttempts: 6,
+      })
+
+      await asRole('keel_control', async (c) => {
+        const usageBefore = await readRootWorkflowBudgetUsageInTx(c, {
+          workflowId: wfRaceId,
+          now,
+        })
+        expect(usageBefore.rawAttempts).toBe(3)
+        expect(usageBefore.exemptedAttempts).toBe(2)
+        expect(usageBefore.knownAttempts).toBe(1)
+      })
+
+      // 10 并发认领（含对同一任务重叠认领与跨任务并发） -> 仅剩 5 个真实槽位，总有效尝试封顶为 6
+      const raceClaims = await Promise.all(
+        raceTaskIds
+          .filter((_, idx) => idx !== 1)
+          .flatMap((tid) => [claimManagedTicketTask(now, tid, 300)]),
+      )
+      // 第一个任务 + 4 个并发 = 5 个新增认领（总共 1 + 5 = 6）
+      const extraClaim = await claimManagedTicketTask(now, raceTaskIds[9], 300)
+      const wonClaims = raceClaims.filter((item) => item !== null)
+      expect(wonClaims).toHaveLength(5)
+      expect(extraClaim).toBeNull()
+
+      await asRole('keel_control', async (c) => {
+        const usageAfter = await readRootWorkflowBudgetUsageInTx(c, {
+          workflowId: wfRaceId,
+          now,
+        })
+        expect(usageAfter.knownAttempts + usageAfter.activeInFlightAttempts).toBe(6)
+      })
+
+      // 2) 未知成本/Token（通用 HARNESS_UNAVAILABLE 且 usage={}）：不得记为 0，在 maxCostUsd/maxTokens 下阻断
+      const unobsRepoId = randomUUID()
+      const unobsTaskId = randomUUID()
+      await asOwner(async (c) => {
+        await c.query(
+          `INSERT INTO repo(id, provider, remote_url, default_branch, issue_label, autonomy_preset)
+           VALUES ($1, 'github', 'https://github.com/acme/keel-537-unobs.git', 'main', 'keel', 'high_autonomy')`,
+          [unobsRepoId],
+        )
+        await c.query(
+          `INSERT INTO managed_ticket_task(
+             id, repo_id, package_digest, ticket_id, ticket_title, baseline_commit,
+             worktree_path, current_stage, status, completion_target, attempts, max_attempts
+           ) VALUES ($1, $2, $3, 'UNOBS-537', 'unobs', $4, '/tmp/wt-unobs', 'execute', 'READY', 'branch_ready', 1, 5)`,
+          [unobsTaskId, unobsRepoId, PKG_DIGEST, BASE_SHA],
+        )
+        await c.query(
+          `INSERT INTO managed_ticket_stage(
+             id, task_id, stage, attempt, status, error, package_digest, baseline_commit, input_commit, input_digest, usage
+           ) VALUES ($1, $2, 'execute', 1, 'FAILED', 'HARNESS_UNAVAILABLE', $3, $4, $4, $3, '{}'::jsonb)`,
+          [randomUUID(), unobsTaskId, PKG_DIGEST, BASE_SHA],
+        )
+      })
+      await publishHighAutonomyPolicy({
+        projectId: unobsRepoId,
+        owner: 'owner-alice',
+        now,
+        maxCostUsd: 2.0,
+      })
+      await asRole('keel_control', async (c) => {
+        const u = await readRootWorkflowBudgetUsageInTx(c, { taskId: unobsTaskId, now })
+        expect(u.hasUnobservableCost).toBe(true)
+        expect(u.hasUnobservableTokens).toBe(true)
+      })
+      expect(await claimManagedTicketTask(now, unobsTaskId)).toBeNull()
+      const pausedUnobs = await getManagedTicket(unobsTaskId)
+      expect(pausedUnobs.ok && pausedUnobs.value.status).toBe('PAUSED')
+      expect(pausedUnobs.ok ? pausedUnobs.value.last_error : '').toContain(
+        'OWNER_BUDGET_EXHAUSTED:',
+      )
+
+      // 3) 重置时间窗保护：普通 claim 与 tickManagedWorkflow 内联调度在 reset_at 前绝不提前重试，过窗恢复
+      const wfFix = await seedGitTicketFor537({
+        ticketId: 'S537-WIN',
+        maxAttempts: 6,
+        withWorkflow: true,
+      })
+      dirsToCleanup.push(wfFix.base)
+      expect(wfFix.workflowId).toBeDefined()
+      if (wfFix.workflowId === undefined) throw new Error('missing workflowId')
+      await publishHighAutonomyPolicy({
+        projectId: wfFix.repoId,
+        owner: 'owner-alice',
+        now: '2026-12-01T10:00:00.000Z',
+        maxAttempts: 6,
+      })
+      let windowCalls = 0
+      const happy = buildHappyWorker537()
+      const windowWorker: ManagedWorkflowWorker = {
+        ...happy,
+        run: async (input) => {
+          windowCalls += 1
+          if (windowCalls === 1) {
+            return {
+              ok: false as const,
+              error: makeError(
+                'HARNESS_UNAVAILABLE',
+                'HTTP 429 quota exceeded, reset at 2026-12-01T10:15:00Z',
+              ),
+              usage: ZERO_USAGE,
+            }
+          }
+          return happy.run(input)
+        },
+      }
+      const wfFirst = await tickManagedWorkflow(windowWorker, wfFix.workflowId, {
+        now: '2026-12-01T10:00:00.000Z',
+      })
+      expect(wfFirst.ok).toBe(true)
+      expect(windowCalls).toBe(1)
+
+      // 窗口未到：worker 直接 poll（含无指定 taskId 与 respectInfraBackoff=true）与 workflow 内联调度均不得触发 worker.run
+      expect(await claimManagedTicketTask('2026-12-01T10:10:00.000Z')).toBeNull()
+      expect(
+        await claimManagedTicketTask('2026-12-01T10:10:00.000Z', wfFix.taskId, 300, {
+          respectInfraBackoff: true,
+        }),
+      ).toBeNull()
+      await tickManagedWorkflow(windowWorker, wfFix.workflowId, {
+        now: '2026-12-01T10:10:00.000Z',
+        inlineTicket: true,
+      })
+      expect(windowCalls).toBe(1)
+
+      // 越过 reset 窗口（+5s 缓冲 = 10:15:05Z）后恢复派发
+      await tickManagedWorkflow(windowWorker, wfFix.workflowId, {
+        now: '2026-12-01T10:16:00.000Z',
+        inlineTicket: true,
+      })
+      expect(windowCalls).toBe(2)
+
+      // 4) 永久配置错误第 1 次即停 PAUSED，不写退避、不热循环
+      const permFix = await seedGitTicketFor537({ ticketId: 'S537-PERM', maxAttempts: 6 })
+      dirsToCleanup.push(permFix.base)
+      await publishHighAutonomyPolicy({
+        projectId: permFix.repoId,
+        owner: 'owner-alice',
+        now,
+        maxAttempts: 6,
+      })
+      const permWorker: ManagedTicketWorker = {
+        harness: 'pi',
+        toolInventory: TEST_TOOLS_537,
+        run: async () => ({
+          ok: false as const,
+          error: makeError(
+            'HARNESS_UNAVAILABLE',
+            '[claude-code:unrecognized_model] model foo invalid',
+          ),
+          usage: ZERO_USAGE,
+        }),
+      }
+      const permRes = await tickManagedTicket(permWorker, permFix.taskId, { now })
+      expect(permRes).toMatchObject({ ok: true, value: { status: 'PAUSED', stage: 'execute' } })
+      const permTask = await getManagedTicket(permFix.taskId)
+      expect(permTask.ok && permTask.value.handoff).not.toHaveProperty('infra_backoff')
+      expect(permTask.ok && permTask.value.attempts).toBe(1)
+    } finally {
+      for (const dir of dirsToCleanup) {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      }
+    }
+  })
+
+  it('retry/resume 真耗尽阻断、内部切片区分、提高预算唤醒（含无图 ROUTING）及人工暂停/撤销保护与只读对账豁免', async () => {
+    const now = '2026-12-01T12:00:00.000Z'
+    const dirsToCleanup: string[] = []
+    try {
+      // 1) 无图 & 有图真耗尽 retry/resume 返回精确 CONFLICT，绝不制造 READY/ROUTING -> PAUSED 空转
+      const graphedExhausted = await seedGitTicketFor537({
+        ticketId: 'S537-EXH-G',
+        maxAttempts: 2,
+        withWorkflow: true,
+      })
+      dirsToCleanup.push(graphedExhausted.base)
+      const graphlessExhausted = await seedGitTicketFor537({
+        ticketId: 'S537-EXH-R',
+        withWorkflow: true,
+        importPlan: false,
+      })
+      dirsToCleanup.push(graphlessExhausted.base)
+
+      expect(graphedExhausted.workflowId).toBeDefined()
+      expect(graphlessExhausted.workflowId).toBeDefined()
+      if (!graphedExhausted.workflowId || !graphlessExhausted.workflowId)
+        throw new Error('missing wf')
+
+      const polG = await publishHighAutonomyPolicy({
+        projectId: graphedExhausted.repoId,
+        owner: 'owner-alice',
+        now,
+        maxAttempts: 2,
+      })
+      const polR = await publishHighAutonomyPolicy({
+        projectId: graphlessExhausted.repoId,
+        owner: 'owner-alice',
+        now,
+        maxAttempts: 2,
+      })
+      expect(polG.ok && polR.ok).toBe(true)
+
+      await asOwner(async (c) => {
+        await c.query(
+          `UPDATE managed_ticket_task SET status='PAUSED', attempts=2, max_attempts=2,
+             last_error='OWNER_BUDGET_EXHAUSTED: attempts exhausted' WHERE id=$1`,
+          [graphedExhausted.taskId],
+        )
+        for (const att of [1, 2]) {
+          await c.query(
+            `INSERT INTO managed_ticket_stage(
+               id, task_id, stage, attempt, status, error, package_digest, baseline_commit,
+               input_commit, input_digest, usage
+             ) VALUES ($1, $2, 'execute', $3, 'FAILED', 'RUN_TIMEOUT', $4, $5, $5, $4, '{}'::jsonb)`,
+            [
+              randomUUID(),
+              graphedExhausted.taskId,
+              att,
+              graphedExhausted.pkgDigest,
+              graphedExhausted.headSha,
+            ],
+          )
+        }
+        await c.query(
+          `UPDATE managed_workflow_node SET status='FAILED', last_error='OWNER_BUDGET_EXHAUSTED: attempts exhausted'
+           WHERE workflow_id=$1 AND graph_version=1`,
+          [graphedExhausted.workflowId],
+        )
+        await c.query(
+          `UPDATE managed_workflow SET status='PAUSED', last_error='OWNER_BUDGET_EXHAUSTED: attempts exhausted'
+           WHERE id=$1`,
+          [graphedExhausted.workflowId],
+        )
+
+        // 无图 workflow：2 次 plan_backoff/dispatch 耗尽（通过两次消耗了 1 次/每次的有效记录或 ManagedWorkflowAttemptStarted）
+        await c.query(
+          `UPDATE managed_workflow SET status='PAUSED', attempts=2, max_attempts=2,
+             last_error='OWNER_BUDGET_EXHAUSTED: plan attempts exhausted' WHERE id=$1`,
+          [graphlessExhausted.workflowId],
+        )
+        for (const att of [1, 2]) {
+          await c.query(
+            `INSERT INTO managed_workflow_event(workflow_id, type, payload)
+             VALUES ($1, 'ManagedWorkflowAttemptStarted', $2::jsonb)`,
+            [graphlessExhausted.workflowId, JSON.stringify({ attempt: att, token: randomUUID() })],
+          )
+        }
+      })
+
+      const resumeBlocked = await resumeManagedTicket(graphedExhausted.taskId, now)
+      expect(resumeBlocked).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+      const retryGraphedBlocked = await retryManagedWorkflow(
+        graphedExhausted.workflowId,
+        undefined,
+        {
+          now,
+        },
+      )
+      expect(retryGraphedBlocked).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+      const retryGraphlessBlocked = await retryManagedWorkflow(
+        graphlessExhausted.workflowId,
+        undefined,
+        { now },
+      )
+      expect(retryGraphlessBlocked).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+      expect((await getManagedWorkflowProjection(graphlessExhausted.workflowId)).ok).toBe(true)
+
+      const graphlessEventsBefore = await asRole('keel_control', (c) =>
+        c.query(`SELECT count(*)::int AS cnt FROM managed_workflow_event WHERE workflow_id=$1`, [
+          graphlessExhausted.workflowId,
+        ]),
+      )
+      expect(graphlessEventsBefore.rows[0]?.cnt).toBeGreaterThanOrEqual(2)
+
+      // 真耗尽下的只读 liveness 与 archiveOnly retry 不应被执行额度阻断
+      const roLiv = await asRole('keel_control', (c) =>
+        readTicketLivenessInTx(c, graphedExhausted.taskId, now),
+      )
+      expect(roLiv?.liveness_state).toBeDefined()
+
+      const archiveOnlyFix = await seedGitTicketFor537({
+        ticketId: 'S537-ARCH',
+        maxAttempts: 2,
+        withWorkflow: true,
+      })
+      dirsToCleanup.push(archiveOnlyFix.base)
+      if (!archiveOnlyFix.workflowId) throw new Error('missing archive wf')
+      await publishHighAutonomyPolicy({
+        projectId: archiveOnlyFix.repoId,
+        owner: 'owner-alice',
+        now,
+        maxAttempts: 2,
+      })
+      await asOwner(async (c) => {
+        await c.query(
+          `UPDATE managed_ticket_task SET status='DONE', attempts=2, max_attempts=2 WHERE id=$1`,
+          [archiveOnlyFix.taskId],
+        )
+        for (const att of [1, 2]) {
+          await c.query(
+            `INSERT INTO managed_ticket_stage(
+               id, task_id, stage, attempt, status, package_digest, baseline_commit, input_commit, input_digest, usage
+             ) VALUES ($1, $2, 'land', $3, 'SUCCEEDED', $4, $5, $5, $4, '{}'::jsonb)`,
+            [
+              randomUUID(),
+              archiveOnlyFix.taskId,
+              att,
+              archiveOnlyFix.pkgDigest,
+              archiveOnlyFix.headSha,
+            ],
+          )
+        }
+        await c.query(
+          `UPDATE managed_workflow_node SET status='FAILED', last_error='archive transient failure' WHERE workflow_id=$1`,
+          [archiveOnlyFix.workflowId],
+        )
+        await c.query(
+          `UPDATE managed_workflow SET status='PAUSED', last_error='archive transient failure' WHERE id=$1`,
+          [archiveOnlyFix.workflowId],
+        )
+      })
+      const archiveRetry = await retryManagedWorkflow(archiveOnlyFix.workflowId, undefined, { now })
+      expect(archiveRetry).toMatchObject({ ok: true, value: { status: 'READY' } })
+
+      // 2) 提高/取消委托策略预算后，有图 READY 与无图 ROUTING 自动唤醒；手动暂停保持 PAUSED
+      const manualPausedFix = await seedGitTicketFor537({
+        ticketId: 'S537-MANUAL',
+        withWorkflow: true,
+        importPlan: false,
+      })
+      dirsToCleanup.push(manualPausedFix.base)
+      if (!manualPausedFix.workflowId) throw new Error('missing manual wf')
+      await publishHighAutonomyPolicy({
+        projectId: manualPausedFix.repoId,
+        owner: 'owner-alice',
+        now,
+      })
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_workflow SET status='PAUSED', last_error='MANUALLY_PAUSED: operator hold' WHERE id=$1`,
+          [manualPausedFix.workflowId],
+        ),
+      )
+
+      // 上调 graphedExhausted & graphlessExhausted 预算上限到 10
+      await publishHighAutonomyPolicy({
+        projectId: graphedExhausted.repoId,
+        owner: 'owner-alice',
+        now: '2026-12-01T12:05:00.000Z',
+        maxAttempts: 10,
+      })
+      await publishHighAutonomyPolicy({
+        projectId: graphlessExhausted.repoId,
+        owner: 'owner-alice',
+        now: '2026-12-01T12:05:00.000Z',
+        maxAttempts: 10,
+      })
+
+      // 内部切片 attempts=2, max_attempts=2 但 owner 硬上限 10 -> 显式 resumeManagedTicket 允许顺延切片并恢复！
+      const resumedWithinOwnerCap = await resumeManagedTicket(
+        graphedExhausted.taskId,
+        '2026-12-01T12:05:01.000Z',
+      )
+      expect(resumedWithinOwnerCap).toMatchObject({ ok: true, value: { status: 'READY' } })
+      const sliceExtendedTask = await getManagedTicket(graphedExhausted.taskId)
+      expect(sliceExtendedTask.ok ? sliceExtendedTask.value.max_attempts : 0).toBeGreaterThan(2)
+
+      // 无图 OWNER_BUDGET_EXHAUSTED: 在 claimManagedWorkflow 下自动唤醒至 ROUTING 并在当前 claim 进入 RUNNING
+      const wokenGraphless = await claimManagedWorkflow(
+        '2026-12-01T12:05:02.000Z',
+        graphlessExhausted.workflowId,
+      )
+      expect(wokenGraphless).not.toBeNull()
+      expect(wokenGraphless?.workflow.id).toBe(graphlessExhausted.workflowId)
+      expect(wokenGraphless?.workflow.max_attempts).toBeGreaterThan(2)
+
+      // 手动暂停工作流即使活跃委托无上限也不误唤醒
+      expect(
+        await claimManagedWorkflow('2026-12-01T12:05:03.000Z', manualPausedFix.workflowId),
+      ).toBeNull()
+      const manualProj = await getManagedWorkflowProjection(manualPausedFix.workflowId)
+      expect(manualProj.ok && manualProj.value.workflow.status).toBe('PAUSED')
+
+      // 3) 策略撤销后：无有效替代策略时 retry/resume 均返回 CONFLICT 且不会自动唤醒
+      const revokedFix = await seedGitTicketFor537({ ticketId: 'S537-REVOKED', withWorkflow: true })
+      dirsToCleanup.push(revokedFix.base)
+      if (!revokedFix.workflowId) throw new Error('missing revoked wf')
+      const revokedPol = await publishHighAutonomyPolicy({
+        projectId: revokedFix.repoId,
+        owner: 'owner-alice',
+        now,
+        maxAttempts: 10,
+      })
+      expect(revokedPol.ok).toBe(true)
+      if (!revokedPol.ok) throw new Error(revokedPol.error.detail)
+      await revokeDelegationPolicy(
+        revokedPol.value.id,
+        'owner-alice',
+        'pause all delegation',
+        '2026-12-01T12:06:00.000Z',
+      )
+      await asOwner(async (c) => {
+        await c.query(
+          `UPDATE managed_ticket_task SET status='PAUSED', last_error='OWNER_BUDGET_EXHAUSTED: revoked' WHERE id=$1`,
+          [revokedFix.taskId],
+        )
+        await c.query(
+          `UPDATE managed_workflow_node SET status='FAILED', last_error='OWNER_BUDGET_EXHAUSTED: revoked' WHERE workflow_id=$1`,
+          [revokedFix.workflowId],
+        )
+        await c.query(
+          `UPDATE managed_workflow SET status='PAUSED', last_error='OWNER_BUDGET_EXHAUSTED: revoked' WHERE id=$1`,
+          [revokedFix.workflowId],
+        )
+      })
+      expect(
+        await resumeManagedTicket(revokedFix.taskId, '2026-12-01T12:06:01.000Z'),
+      ).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+      expect(
+        await retryManagedWorkflow(revokedFix.workflowId, undefined, {
+          now: '2026-12-01T12:06:01.000Z',
+        }),
+      ).toMatchObject({ ok: false, error: { kind: 'CONFLICT' } })
+      expect(
+        await claimManagedWorkflow('2026-12-01T12:06:02.000Z', revokedFix.workflowId),
+      ).toBeNull()
+    } finally {
+      for (const dir of dirsToCleanup) {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      }
+    }
+  })
+
+  it('无图 ROUTING 规划失败对照：瞬态 429 免扣且不污染未知用量，永久配置与通用失败保留 attempts 并正确阻断', async () => {
+    const now = '2026-12-01T13:00:00.000Z'
+    const dirsToCleanup: string[] = []
+    try {
+      // 场景 A（正例）：显式 maxAttempts=2, maxCostUsd=2 下，连续两次 429 准入拒绝（ZERO_USAGE）
+      // 走 plan_backoff 且不污染 hasUnobservableCost，越过退避窗后第 3 次规划成功进入 READY
+      const fixPass = await seedGitTicketFor537({
+        ticketId: 'S537-PLAN-429',
+        withWorkflow: true,
+        importPlan: false,
+      })
+      dirsToCleanup.push(fixPass.base)
+      if (!fixPass.workflowId) throw new Error('missing wf')
+      const fixPassWfId = fixPass.workflowId
+      await publishHighAutonomyPolicy({
+        projectId: fixPass.repoId,
+        owner: 'owner-alice',
+        now,
+        maxAttempts: 2,
+        maxCostUsd: 2.0,
+      })
+      let planPassCalls = 0
+      const happy = buildHappyWorker537()
+      const passPlanWorker: ManagedWorkflowWorker = {
+        ...happy,
+        plan: async () => {
+          planPassCalls += 1
+          if (planPassCalls <= 2) {
+            return {
+              ok: false,
+              error: makeError(
+                'HARNESS_UNAVAILABLE',
+                'HTTP 429 rate limit exceeded, Retry-After: 5',
+              ),
+              usage: ZERO_USAGE,
+            }
+          }
+          return {
+            ok: true,
+            value: {
+              output: fixtureRoutePlan('S', 1),
+              usage: { tokens_in: 80, tokens_out: 20, cost_usd: 0.01, cost_basis: 'billed' },
+            },
+          }
+        },
+      }
+      const b1 = await tickManagedWorkflow(passPlanWorker, fixPass.workflowId, {
+        now: '2026-12-01T13:00:00.000Z',
+        inlineTicket: false,
+      })
+      expect(b1).toMatchObject({
+        ok: true,
+        value: { workflowId: fixPass.workflowId, status: 'ROUTING', action: 'plan_backoff' },
+      })
+      const b2 = await tickManagedWorkflow(passPlanWorker, fixPass.workflowId, {
+        now: '2026-12-01T13:05:00.000Z',
+        inlineTicket: false,
+      })
+      expect(b2).toMatchObject({
+        ok: true,
+        value: { workflowId: fixPass.workflowId, status: 'ROUTING', action: 'plan_backoff' },
+      })
+      await asRole('keel_control', async (c) => {
+        const u = await readRootWorkflowBudgetUsageInTx(c, {
+          workflowId: fixPassWfId,
+          now: '2026-12-01T13:05:01.000Z',
+        })
+        expect(u.hasUnobservableCost).toBe(false)
+        expect(u.hasUnobservableTokens).toBe(false)
+        expect(u.knownAttempts).toBe(0)
+        const ev = await c.query<{ settlement: unknown }>(
+          `SELECT payload->'budgetSettlement' AS settlement
+           FROM managed_workflow_event
+           WHERE workflow_id=$1
+             AND type='ManagedWorkflowStatusChanged'
+             AND payload->>'action'='plan_backoff'
+           ORDER BY seq DESC LIMIT 1`,
+          [fixPass.workflowId],
+        )
+        expect(ev.rows[0]?.settlement).toMatchObject({
+          billable_attempt: false,
+          exempt_reason: 'upstream_admission_rejected',
+          verified_zero_execution: true,
+        })
+      })
+      const plannedOk = await tickManagedWorkflow(passPlanWorker, fixPass.workflowId, {
+        now: '2026-12-01T13:10:00.000Z',
+        inlineTicket: false,
+      })
+      expect(plannedOk).toMatchObject({
+        ok: true,
+        value: { workflowId: fixPass.workflowId, status: 'READY', action: 'planned' },
+      })
+      expect(planPassCalls).toBe(3)
+
+      // 场景 B（负例 1）：无图 workflow 规划遇到永久配置错误立即 PAUSED，且 attempts === 1（不回退清零）
+      const fixPerm = await seedGitTicketFor537({
+        ticketId: 'S537-PLAN-PERM',
+        withWorkflow: true,
+        importPlan: false,
+      })
+      dirsToCleanup.push(fixPerm.base)
+      if (!fixPerm.workflowId) throw new Error('missing perm wf')
+      await publishHighAutonomyPolicy({
+        projectId: fixPerm.repoId,
+        owner: 'owner-alice',
+        now,
+        maxAttempts: 4,
+      })
+      const permPlanWorker: ManagedWorkflowWorker = {
+        ...happy,
+        plan: async () => ({
+          ok: false,
+          error: makeError(
+            'HARNESS_UNAVAILABLE',
+            '[claude-code:unrecognized_model] model foo invalid',
+          ),
+          usage: ZERO_USAGE,
+        }),
+      }
+      const permPlanRes = await tickManagedWorkflow(permPlanWorker, fixPerm.workflowId, {
+        now,
+        inlineTicket: false,
+      })
+      expect(permPlanRes).toMatchObject({
+        ok: true,
+        value: { workflowId: fixPerm.workflowId, status: 'PAUSED', action: 'plan_failed' },
+      })
+      const permProj = await getManagedWorkflowProjection(fixPerm.workflowId)
+      expect(permProj.ok && permProj.value.workflow.attempts).toBe(1)
+
+      // 场景 B（负例 2）：显式 maxCostUsd=2 下通用 HARNESS_UNAVAILABLE（未知用量）不得豁免，
+      // 直接因未知成本转 PAUSED (OWNER_BUDGET_EXHAUSTED) 且 attempts === 1
+      const fixGeneric = await seedGitTicketFor537({
+        ticketId: 'S537-PLAN-GEN',
+        withWorkflow: true,
+        importPlan: false,
+      })
+      dirsToCleanup.push(fixGeneric.base)
+      if (!fixGeneric.workflowId) throw new Error('missing generic wf')
+      await publishHighAutonomyPolicy({
+        projectId: fixGeneric.repoId,
+        owner: 'owner-alice',
+        now,
+        maxCostUsd: 2.0,
+      })
+      const genericPlanWorker: ManagedWorkflowWorker = {
+        ...happy,
+        plan: async () => ({
+          ok: false,
+          error: makeError('HARNESS_UNAVAILABLE', 'worker socket closed'),
+          usage: ZERO_USAGE,
+        }),
+      }
+      const genericPlanRes = await tickManagedWorkflow(genericPlanWorker, fixGeneric.workflowId, {
+        now,
+        inlineTicket: false,
+      })
+      expect(genericPlanRes).toMatchObject({
+        ok: true,
+        value: { workflowId: fixGeneric.workflowId, status: 'PAUSED', action: 'plan_failed' },
+      })
+      expect(genericPlanRes.ok && genericPlanRes.value?.error).toContain('OWNER_BUDGET_EXHAUSTED:')
+      const genericProj = await getManagedWorkflowProjection(fixGeneric.workflowId)
+      expect(genericProj.ok && genericProj.value.workflow.attempts).toBe(1)
+    } finally {
+      for (const dir of dirsToCleanup) {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      }
     }
   })
 })

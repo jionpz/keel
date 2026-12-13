@@ -22,6 +22,7 @@ import {
   resolveRootWorkflowIdInTx,
   settleRootDispatchBudgetInTx,
 } from './budget-evidence.js'
+import { isManualPauseError } from './liveness-policy.js'
 import {
   isManagedTicketTerminal,
   type ManagedTicketTrigger,
@@ -191,10 +192,33 @@ async function wakeOwnerBudgetExhaustedTasksInTx(
     const caps = deriveRepoOwnerBudgetCaps(policies, now, {
       hardDeadlineAt: usage.ownerHardDeadlineAt,
     })
-    if (caps.policyRevokedWithoutActive === true) continue
+    if (
+      caps.policyRevokedWithoutActive === true ||
+      caps.budgetedPolicyRevokedWithoutActive === true
+    ) {
+      continue
+    }
     if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) continue
     const wfLock = await lockWorkflowForTaskResumeInTx(c, row.id)
     if (!wfLock.ok) continue
+    const parentWf = (
+      await c.query<{ status: string; last_error: string | null }>(
+        `SELECT w.status, w.last_error
+         FROM managed_workflow_node n
+         JOIN managed_workflow w
+           ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+         WHERE n.ticket_task_id = $1
+         LIMIT 1`,
+        [row.id],
+      )
+    ).rows[0]
+    if (
+      parentWf !== undefined &&
+      (['DONE', 'FAILED', 'CANCELLED'].includes(parentWf.status) ||
+        (parentWf.status === 'PAUSED' && isManualPauseError(parentWf.last_error)))
+    ) {
+      continue
+    }
     const locked = (
       await c.query<ManagedTicketTask>(
         'SELECT * FROM managed_ticket_task WHERE id=$1 AND status=$2 FOR UPDATE SKIP LOCKED',
@@ -207,19 +231,38 @@ async function wakeOwnerBudgetExhaustedTasksInTx(
     ) {
       continue
     }
+    const repoRow = (
+      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+        locked.repo_id,
+      ])
+    ).rows[0]
+    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+    let nextMaxAttempts: number | null = null
+    if (locked.attempts >= locked.max_attempts) {
+      if (!highAutonomy) continue
+      const remainingExplicit =
+        caps.explicitMaxAttempts === undefined || caps.explicitMaxAttempts === null
+          ? null
+          : Math.max(0, caps.explicitMaxAttempts - usage.knownAttempts)
+      if (remainingExplicit !== null && remainingExplicit <= 0) continue
+      const step = remainingExplicit === null ? 4 : Math.min(4, remainingExplicit)
+      nextMaxAttempts = Math.max(locked.max_attempts, locked.attempts + step)
+    }
     assertManagedTicketStatusTransition(locked.status, 'READY', 'ResumeTicket')
     const nextGen = Number(locked.control_generation) + 1
     await c.query(
       `UPDATE managed_ticket_task
        SET status='READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
+           max_attempts=COALESCE($4, max_attempts),
            last_error=NULL, updated_at=$3
        WHERE id=$1`,
-      [locked.id, nextGen, now],
+      [locked.id, nextGen, now, nextMaxAttempts],
     )
     await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
     await ticketEvent(c, locked.id, 'ManagedTicketResumed', {
       reason: 'owner_budget_available',
       controlGeneration: nextGen,
+      ...(nextMaxAttempts === null ? {} : { sliceExtendedTo: nextMaxAttempts }),
     })
     woken++
   }
@@ -231,9 +274,11 @@ export async function claimManagedTicketTask(
   now: string,
   taskId?: string,
   leaseSeconds: number = managedExecutionLeaseSeconds(),
+  options: { readonly respectInfraBackoff?: boolean } = {},
 ): Promise<ManagedTicketClaim | null> {
   return asRole('keel_control', async (c) => {
     await wakeOwnerBudgetExhaustedTasksInTx(c, now, ...(taskId === undefined ? [] : [{ taskId }]))
+    const respectInfraBackoff = Boolean(options.respectInfraBackoff)
 
     const deferredIds: string[] = []
     for (let skipped = 0; skipped < 64; skipped++) {
@@ -293,9 +338,9 @@ export async function claimManagedTicketTask(
                    false
                  )
                  AND (
-                   $1::uuid IS NOT NULL
+                   ($1::uuid IS NOT NULL AND NOT $4::boolean)
                    OR cand.handoff->'infra_backoff'->>'retry_after' IS NULL
-                   OR (cand.handoff->'infra_backoff'->>'retry_after')::timestamptz <= clock_timestamp()
+                   OR (cand.handoff->'infra_backoff'->>'retry_after')::timestamptz <= $3::timestamptz
                  )
                )
                OR (cand.status='RUNNING' AND cand.lease_until <= clock_timestamp())
@@ -317,9 +362,9 @@ export async function claimManagedTicketTask(
                false
              )
              AND (
-               $1::uuid IS NOT NULL
+               ($1::uuid IS NOT NULL AND NOT $4::boolean)
                OR t.handoff->'infra_backoff'->>'retry_after' IS NULL
-               OR (t.handoff->'infra_backoff'->>'retry_after')::timestamptz <= clock_timestamp()
+               OR (t.handoff->'infra_backoff'->>'retry_after')::timestamptz <= $3::timestamptz
              )
            )
            OR (t.status='RUNNING' AND t.lease_until <= clock_timestamp())
@@ -349,7 +394,7 @@ export async function claimManagedTicketTask(
            ) DESC,
            t.updated_at,t.id
          FOR UPDATE OF t SKIP LOCKED LIMIT 1`,
-        [taskId ?? null, deferredIds],
+        [taskId ?? null, deferredIds, now, respectInfraBackoff],
       )
       const task = candidates.rows[0]
       if (task === undefined) return null

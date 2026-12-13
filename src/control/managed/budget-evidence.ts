@@ -7,16 +7,26 @@ import {
   deriveRepoOwnerBudgetCaps,
   evaluateOwnerBudgetGate,
   hasExplicitOwnerBudgetCap,
+  OWNER_BUDGET_EXHAUSTED_PREFIX,
   type OwnerBudgetGateResult,
   type RepoOwnerBudgetCaps,
 } from './adaptive-rescue-policy.js'
 import type { VerifiedObservedFact } from './decision-acceptor.js'
 import { verifyStageEvidenceRecord } from './execution-identity.js'
+import { isUpstreamTransientAdmissionSignal } from './infra-backoff.js'
 
 export interface TaskBudgetUsage {
   readonly attempts: number
   readonly tokens: number | null
   readonly cost_usd: number | null
+}
+
+export interface StageAttemptBudgetSettlement {
+  readonly attempt: number
+  readonly stage_id: string
+  readonly billable_attempt: boolean
+  readonly exempt_reason: 'upstream_admission_rejected' | null
+  readonly verified_zero_execution: boolean
 }
 
 export interface RootWorkflowBudgetUsage {
@@ -30,6 +40,9 @@ export interface RootWorkflowBudgetUsage {
   readonly hasUnobservableTokens: boolean
   readonly tokens: number | null
   readonly knownAttempts: number
+  readonly rawAttempts: number
+  readonly exemptedAttempts: number
+  readonly activeInFlightAttempts: number
   readonly activeReservedCostUsd: number
   readonly activeReservedTokens: number
   readonly activeReservationCount: number
@@ -58,6 +71,94 @@ function hasOpenFindings(result: unknown): boolean {
   })
 }
 
+function hasPositiveStageUsage(usage: unknown): boolean {
+  const rec = objectRecord(usage)
+  if (rec === null) return false
+  const typed = rec as Partial<Usage>
+  if (
+    typeof typed.tokens_in === 'number' &&
+    Number.isFinite(typed.tokens_in) &&
+    typed.tokens_in > 0
+  ) {
+    return true
+  }
+  if (
+    typeof typed.tokens_out === 'number' &&
+    Number.isFinite(typed.tokens_out) &&
+    typed.tokens_out > 0
+  ) {
+    return true
+  }
+  return (
+    typeof typed.cost_usd === 'number' &&
+    Number.isFinite(typed.cost_usd) &&
+    typed.cost_usd > 0 &&
+    typed.cost_basis !== 'unavailable'
+  )
+}
+
+function hasZeroOrNullUsageValues(usage: unknown): boolean {
+  if (usage === null || usage === undefined) return true
+  const rec = objectRecord(usage)
+  if (rec === null) return false
+  if (Object.keys(rec).length === 0) return true
+  const typed = rec as Partial<Usage>
+  const tokenInOk =
+    typed.tokens_in === null || typed.tokens_in === undefined || typed.tokens_in === 0
+  const tokenOutOk =
+    typed.tokens_out === null || typed.tokens_out === undefined || typed.tokens_out === 0
+  const costOk = typed.cost_usd === null || typed.cost_usd === undefined || typed.cost_usd === 0
+  return tokenInOk && tokenOutOk && costOk && !hasPositiveStageUsage(rec)
+}
+
+/**
+ * 仅当结构化阶段证据明确证实上游未接纳且零业务执行时，才可免扣业务尝试额度与未知用量。
+ * 通用 `HARNESS_UNAVAILABLE`、未知用量、部分执行或无充分证据旧记录一律返回 `false`。
+ */
+export function isVerifiedAdmissionRejectedStageRow(row: {
+  readonly status?: string
+  readonly error?: string | null
+  readonly output_commit?: string | null
+  readonly usage: unknown
+  readonly evidence?: unknown
+}): boolean {
+  if (row.status !== 'FAILED' || row.error !== 'HARNESS_UNAVAILABLE') return false
+  if ((row.output_commit ?? null) !== null) return false
+  if (!hasZeroOrNullUsageValues(row.usage)) return false
+  const evidence = objectRecord(row.evidence)
+  if (evidence === null) return false
+  const settlement = objectRecord(evidence.budget_settlement)
+  if (settlement !== null) {
+    return (
+      settlement.billable_attempt === false &&
+      settlement.exempt_reason === 'upstream_admission_rejected' &&
+      settlement.verified_zero_execution === true
+    )
+  }
+  // 存量历史记录：仅在 work_turn 携带充分零执行 + 上游瞬态准入拒绝证据时纠正，否则保持非豁免
+  const wt = objectRecord(evidence.work_turn)
+  if (wt === null) return false
+  if (
+    wt.clean !== true ||
+    typeof wt.head_commit !== 'string' ||
+    typeof wt.input_commit !== 'string' ||
+    wt.head_commit !== wt.input_commit ||
+    wt.error_kind !== 'HARNESS_UNAVAILABLE' ||
+    typeof wt.error_detail !== 'string' ||
+    !isUpstreamTransientAdmissionSignal(wt.error_detail) ||
+    wt.session_ref_changed === true ||
+    wt.tool_call_count !== 0 ||
+    wt.edit_or_write_count !== 0 ||
+    !Array.isArray(wt.read_files) ||
+    wt.read_files.length > 0 ||
+    !Array.isArray(wt.command_categories) ||
+    wt.command_categories.length > 0
+  ) {
+    return false
+  }
+  return true
+}
+
 export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promise<TaskBudgetUsage> {
   const taskRow = (
     await c.query<{ attempts: number }>('SELECT attempts FROM managed_ticket_task WHERE id=$1', [
@@ -67,8 +168,14 @@ export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promis
   if (taskRow === undefined) {
     return { attempts: 0, tokens: null, cost_usd: null }
   }
-  const stages = await c.query<{ status: string; error: string | null; usage: unknown }>(
-    'SELECT status, error, usage FROM managed_ticket_stage WHERE task_id=$1',
+  const stages = await c.query<{
+    status: string
+    error: string | null
+    output_commit: string | null
+    usage: unknown
+    evidence: unknown
+  }>(
+    'SELECT status, error, output_commit, usage, evidence FROM managed_ticket_stage WHERE task_id=$1',
     [taskId],
   )
   let totalTokens = 0
@@ -76,6 +183,9 @@ export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promis
   let tokensAvailable = true
   let costAvailable = true
   for (const row of stages.rows) {
+    if (isVerifiedAdmissionRejectedStageRow(row)) {
+      continue
+    }
     const usage = objectRecord(row.usage)
     if (usage === null || Object.keys(usage).length === 0) {
       if (
@@ -93,9 +203,7 @@ export async function readTaskBudgetUsage(c: PoolClient, taskId: string): Promis
     if (
       row.status === 'FAILED' &&
       typeof row.error === 'string' &&
-      (row.error === 'HARNESS_UNAVAILABLE' ||
-        row.error === 'owner lease expired' ||
-        row.error.startsWith('SUPERSEDED_BY_')) &&
+      (row.error === 'owner lease expired' || row.error.startsWith('SUPERSEDED_BY_')) &&
       typed.tokens_in === null &&
       typed.tokens_out === null &&
       typed.cost_usd === null
@@ -154,9 +262,18 @@ function createUsageAccumulator(): UsageAccumulator {
 
 function accumulateStageUsage(
   acc: UsageAccumulator,
-  row: { readonly status?: string; readonly error?: string | null; readonly usage: unknown },
+  row: {
+    readonly status?: string
+    readonly error?: string | null
+    readonly output_commit?: string | null
+    readonly usage: unknown
+    readonly evidence?: unknown
+  },
   options: { readonly isStageRow: boolean },
 ): void {
+  if (options.isStageRow && isVerifiedAdmissionRejectedStageRow(row)) {
+    return
+  }
   const usage = objectRecord(row.usage)
   if (usage === null || Object.keys(usage).length === 0) {
     if (
@@ -176,9 +293,7 @@ function accumulateStageUsage(
     options.isStageRow &&
     row.status === 'FAILED' &&
     typeof row.error === 'string' &&
-    (row.error === 'HARNESS_UNAVAILABLE' ||
-      row.error === 'owner lease expired' ||
-      row.error.startsWith('SUPERSEDED_BY_')) &&
+    (row.error === 'owner lease expired' || row.error.startsWith('SUPERSEDED_BY_')) &&
     typed.tokens_in === null &&
     typed.tokens_out === null &&
     typed.cost_usd === null
@@ -276,7 +391,15 @@ export async function readRepoDelegationPoliciesInTx(
 /** 汇总原始根工作流及其全部拆票/扩圈子工作流、救援与重规划累计消耗（跨重试/重启/换模型不清零）。 */
 export async function readRootWorkflowBudgetUsageInTx(
   c: PoolClient,
-  input: { readonly taskId?: string; readonly workflowId?: string; readonly now?: string },
+  input: {
+    readonly taskId?: string
+    readonly workflowId?: string
+    readonly now?: string
+    /** 指定正在结算释放租约的 taskId，使其当前 attempt 计入已结算集合而非在途占坑。 */
+    readonly settlingTaskId?: string
+    /** 指定正在校验自身派发预算的 leaseToken，不将自身当成并发他人在途占坑。 */
+    readonly ignoreLeaseToken?: string
+  },
 ): Promise<RootWorkflowBudgetUsage> {
   const nowIso = input.now ?? new Date().toISOString()
   const nowMs = Date.parse(nowIso)
@@ -317,6 +440,9 @@ export async function readRootWorkflowBudgetUsageInTx(
 
   const acc = createUsageAccumulator()
   const taskIds = [...taskIdSet]
+  let rawAttempts = 0
+  let exemptedAttempts = 0
+  let activeInFlightAttempts = 0
   let knownAttempts = 0
   let ownerHardDeadlineAt: string | null = null
   let ownerHardDeadlineMs = Number.POSITIVE_INFINITY
@@ -391,8 +517,57 @@ export async function readRootWorkflowBudgetUsageInTx(
        WHERE id = ANY($1::uuid[])`,
       [taskIds],
     )
+    const stageRows = await c.query<{
+      task_id: string
+      attempt: number
+      status: string
+      error: string | null
+      output_commit: string | null
+      usage: unknown
+      evidence: unknown
+    }>(
+      `SELECT task_id, attempt, status, error, output_commit, usage, evidence
+       FROM managed_ticket_stage
+       WHERE task_id = ANY($1::uuid[])`,
+      [taskIds],
+    )
+    const stagesByTaskAndAttempt = new Map<
+      string,
+      Map<
+        number,
+        Array<{
+          readonly task_id: string
+          readonly attempt: number
+          readonly status: string
+          readonly error: string | null
+          readonly output_commit: string | null
+          readonly usage: unknown
+          readonly evidence: unknown
+        }>
+      >
+    >()
+    for (const row of stageRows.rows) {
+      accumulateStageUsage(acc, row, { isStageRow: true })
+      if (row.status === 'SUCCEEDED' || row.status === 'FAILED' || row.status === 'MUST_STOP') {
+        trackSample(row.usage, true)
+      }
+      let byAttempt = stagesByTaskAndAttempt.get(row.task_id)
+      if (byAttempt === undefined) {
+        byAttempt = new Map()
+        stagesByTaskAndAttempt.set(row.task_id, byAttempt)
+      }
+      let list = byAttempt.get(row.attempt)
+      if (list === undefined) {
+        list = []
+        byAttempt.set(row.attempt, list)
+      }
+      list.push(row)
+    }
+
     for (const row of taskMetaRows.rows) {
-      knownAttempts += Number(row.attempts ?? 0)
+      const taskRawAttempts = Math.max(0, Number(row.attempts ?? 0))
+      rawAttempts += taskRawAttempts
+
       const leaseUntilMs =
         row.lease_until instanceof Date
           ? row.lease_until.getTime()
@@ -406,6 +581,57 @@ export async function readRootWorkflowBudgetUsageInTx(
       if (leaseAlive && row.lease_token !== null) {
         liveTaskLeases.set(row.id, row.lease_token)
       }
+
+      const byAttempt = stagesByTaskAndAttempt.get(row.id)
+      const exemptSet = new Set<number>()
+      const billableSet = new Set<number>()
+      if (byAttempt !== undefined) {
+        for (const [attemptNum, rows] of byAttempt.entries()) {
+          const hasExemptProof = rows.some((r) => isVerifiedAdmissionRejectedStageRow(r))
+          const hasBillableActivity = rows.some(
+            (r) =>
+              r.status === 'SUCCEEDED' ||
+              r.status === 'REWORK' ||
+              r.status === 'MUST_STOP' ||
+              (r.status === 'FAILED' && !isVerifiedAdmissionRejectedStageRow(r)) ||
+              hasPositiveStageUsage(r.usage),
+          )
+          const hasRunningRow = rows.some((r) => r.status === 'RUNNING')
+          if (hasBillableActivity) {
+            billableSet.add(attemptNum)
+          }
+          if (
+            hasExemptProof &&
+            !hasBillableActivity &&
+            !hasRunningRow &&
+            attemptNum >= 1 &&
+            attemptNum <= taskRawAttempts
+          ) {
+            exemptSet.add(attemptNum)
+          }
+        }
+      }
+
+      const isActiveInFlightAttempt =
+        leaseAlive &&
+        row.id !== input.settlingTaskId &&
+        (input.ignoreLeaseToken === undefined || row.lease_token !== input.ignoreLeaseToken) &&
+        taskRawAttempts >= 1 &&
+        !billableSet.has(taskRawAttempts) &&
+        !exemptSet.has(taskRawAttempts)
+      if (isActiveInFlightAttempt) {
+        activeInFlightAttempts += 1
+        let settledExempt = 0
+        for (const attemptNum of exemptSet) {
+          if (attemptNum < taskRawAttempts) settledExempt += 1
+        }
+        exemptedAttempts += settledExempt
+        knownAttempts += Math.max(0, taskRawAttempts - 1 - settledExempt)
+      } else {
+        exemptedAttempts += exemptSet.size
+        knownAttempts += Math.max(0, taskRawAttempts - exemptSet.size)
+      }
+
       const handoffObj = objectRecord(row.handoff)
       const rawDeadline =
         typeof handoffObj?.owner_hard_deadline_at === 'string'
@@ -417,19 +643,6 @@ export async function readRootWorkflowBudgetUsageInTx(
           ownerHardDeadlineMs = ms
           ownerHardDeadlineAt = rawDeadline
         }
-      }
-    }
-
-    const stageRows = await c.query<{ status: string; error: string | null; usage: unknown }>(
-      `SELECT status, error, usage
-       FROM managed_ticket_stage
-       WHERE task_id = ANY($1::uuid[])`,
-      [taskIds],
-    )
-    for (const row of stageRows.rows) {
-      accumulateStageUsage(acc, row, { isStageRow: true })
-      if (row.status === 'SUCCEEDED' || row.status === 'FAILED' || row.status === 'MUST_STOP') {
-        trackSample(row.usage, true)
       }
     }
     const decisionUsageRows = await c.query<{ usage: unknown }>(
@@ -473,10 +686,12 @@ export async function readRootWorkflowBudgetUsageInTx(
     const wfMetaRows = await c.query<{
       id: string
       status: string
+      current_graph_version: number
+      attempts: number
       lease_token: string | null
       lease_until: Date | string | null
     }>(
-      `SELECT id, status, lease_token, lease_until
+      `SELECT id, status, current_graph_version, attempts, lease_token, lease_until
        FROM managed_workflow
        WHERE id = ANY($1::uuid[])`,
       [workflowIds],
@@ -488,27 +703,51 @@ export async function readRootWorkflowBudgetUsageInTx(
           : typeof row.lease_until === 'string'
             ? Date.parse(row.lease_until)
             : Number.NaN
-      if (
-        row.status === 'ROUTING' &&
+      const wfLeaseAlive =
+        (row.status === 'ROUTING' || row.status === 'RUNNING') &&
         typeof row.lease_token === 'string' &&
         (!Number.isFinite(leaseUntilMs) || !Number.isFinite(nowMs) || leaseUntilMs > nowMs)
-      ) {
+      if (wfLeaseAlive && row.lease_token !== null) {
         liveWorkflowLeases.set(row.id, row.lease_token)
+      }
+      if (Number(row.current_graph_version ?? 0) === 0) {
+        const wfRaw = Math.max(0, Number(row.attempts ?? 0))
+        rawAttempts += wfRaw
+        if (wfLeaseAlive) {
+          knownAttempts += Math.max(0, wfRaw - 1)
+          if (
+            wfRaw >= 1 &&
+            (input.ignoreLeaseToken === undefined || row.lease_token !== input.ignoreLeaseToken)
+          ) {
+            activeInFlightAttempts += 1
+          }
+        } else {
+          knownAttempts += wfRaw
+        }
       }
     }
 
-    const planUsageRows = await c.query<{ usage: unknown }>(
-      `SELECT payload->'usage' AS usage
+    const planUsageRows = await c.query<{ usage: unknown; budget_settlement: unknown }>(
+      `SELECT payload->'usage' AS usage, payload->'budgetSettlement' AS budget_settlement
        FROM managed_workflow_event
        WHERE workflow_id = ANY($1::uuid[])
          AND (
            type = 'ManagedWorkflowPlanned'
-           OR (type = 'ManagedWorkflowStatusChanged' AND payload->>'action' IN ('plan_rejected', 'plan_failed'))
+           OR (type = 'ManagedWorkflowStatusChanged' AND payload->>'action' IN ('plan_rejected', 'plan_failed', 'plan_backoff'))
          )
          AND payload ? 'usage'`,
       [workflowIds],
     )
     for (const row of planUsageRows.rows) {
+      const settlement = objectRecord(row.budget_settlement)
+      if (
+        settlement !== null &&
+        settlement.billable_attempt === false &&
+        settlement.exempt_reason === 'upstream_admission_rejected' &&
+        settlement.verified_zero_execution === true
+      ) {
+        continue
+      }
       accumulateStageUsage(acc, { usage: row.usage }, { isStageRow: false })
       trackSample(row.usage, false)
     }
@@ -602,6 +841,9 @@ export async function readRootWorkflowBudgetUsageInTx(
     hasUnobservableTokens: acc.hasUnobservableTokens,
     tokens: acc.hasUnobservableTokens ? null : acc.knownTokens,
     knownAttempts,
+    rawAttempts,
+    exemptedAttempts,
+    activeInFlightAttempts,
     activeReservedCostUsd,
     activeReservedTokens,
     activeReservationCount,
@@ -727,6 +969,7 @@ export async function reserveRootDispatchBudgetInTx(
     ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
     ...(input.workflowId === undefined ? {} : { workflowId: input.workflowId }),
     now: input.now,
+    ignoreLeaseToken: input.leaseToken,
   })
   const caps = deriveRepoOwnerBudgetCaps(policies, input.now, {
     hardDeadlineAt: usage.ownerHardDeadlineAt,
@@ -760,6 +1003,20 @@ export async function reserveRootDispatchBudgetInTx(
       ? {}
       : { defaultTokensHold: input.defaultTokensHold }),
   })
+
+  if (
+    caps.explicitMaxAttempts !== undefined &&
+    caps.explicitMaxAttempts !== null &&
+    usage.activeInFlightAttempts > 0 &&
+    usage.knownAttempts + usage.activeInFlightAttempts >= caps.explicitMaxAttempts
+  ) {
+    return {
+      kind: 'deferred_in_flight',
+      reason: `根工作流在途尝试 ${usage.activeInFlightAttempts} 次 + 已结算有效尝试 ${usage.knownAttempts} 次已达显式上限 ${caps.explicitMaxAttempts}，暂缓并发派发`,
+      usage,
+      caps,
+    }
+  }
 
   if (usage.activeReservationCount > 0) {
     const projectedCost = Number(
@@ -898,6 +1155,83 @@ export async function settleRootDispatchBudgetInTx(
         input.reservationId,
       ],
     )
+  }
+}
+
+export type ExplicitResumeBudgetCheckResult =
+  | {
+      readonly ok: true
+      readonly highAutonomy: boolean
+      readonly caps: RepoOwnerBudgetCaps
+      readonly rootUsage: RootWorkflowBudgetUsage
+      readonly remainingExplicitAttempts: number | null
+    }
+  | {
+      readonly ok: false
+      readonly reason: string
+    }
+
+/**
+ * 在显式 `workflow-retry` / `ticket-resume` 事务内加根预算锁核验真实所有者预算、撤销状态与截止期，
+ * 防止在预算未解除耗尽前把任务/工作流误置 `READY`/`ROUTING` 造成空转。
+ */
+export async function checkRootBudgetForExplicitResumeInTx(
+  c: PoolClient,
+  input: {
+    readonly taskId?: string
+    readonly workflowId?: string
+    readonly repoId: string
+    readonly now: string
+  },
+): Promise<ExplicitResumeBudgetCheckResult> {
+  const rootWfId = await resolveRootWorkflowIdInTx(c, {
+    ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
+    ...(input.workflowId === undefined ? {} : { workflowId: input.workflowId }),
+  })
+  const lockKey = rootWfId ?? input.workflowId ?? input.taskId ?? input.repoId
+  await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`owner_budget:${lockKey}`])
+
+  const repoRow = (
+    await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+      input.repoId,
+    ])
+  ).rows[0]
+  const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+  const policies = await readRepoDelegationPoliciesInTx(c, input.repoId)
+  const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+    ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
+    ...(input.workflowId === undefined ? {} : { workflowId: input.workflowId }),
+    now: input.now,
+  })
+  const caps = deriveRepoOwnerBudgetCaps(policies, input.now, {
+    hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
+  })
+  if (
+    caps.budgetedPolicyRevokedWithoutActive === true ||
+    (highAutonomy && caps.policyRevokedWithoutActive === true)
+  ) {
+    return {
+      ok: false,
+      reason: `${OWNER_BUDGET_EXHAUSTED_PREFIX} 委托策略已被所有者撤销且无有效替代版本，无法恢复执行`,
+    }
+  }
+  const gate = evaluateOwnerBudgetGate(caps, rootUsage, input.now)
+  if (gate.exhausted) {
+    return {
+      ok: false,
+      reason: `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${gate.detail}`,
+    }
+  }
+  const remainingExplicitAttempts =
+    caps.explicitMaxAttempts === undefined || caps.explicitMaxAttempts === null
+      ? null
+      : Math.max(0, caps.explicitMaxAttempts - rootUsage.knownAttempts)
+  return {
+    ok: true,
+    highAutonomy,
+    caps,
+    rootUsage,
+    remainingExplicitAttempts,
   }
 }
 
