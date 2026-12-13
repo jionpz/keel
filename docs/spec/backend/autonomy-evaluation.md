@@ -49,6 +49,7 @@
 - **双指标与并行分组**：并列 `all_original_issues` 与 `authorized_original_issues`（及 `production_authorized_original_issues`），授权分组严格冻结在首次接单快照（禁止事后调整分组）。分母 `D = due_issues`（到达原始到期期限的原单，未到期单列为 `unmatured_issues`，`D = 0` 时比率为 `null` 并标 `sample_sufficient = false`）。
   - **按期交付率**（`on_time_delivery_rate`）：原始到期前达成原始完成目标、通过 `#494`/`#510`/`#511` 需求义务台账与根级最终组合验收，且安全/门禁审计全部 `VERIFIED` 的到期原单 / `D`（含主人拍板后按期交付）。
   - **无人按期交付率**（`unattended_on_time_delivery_rate`）：上述按期交付中全程零人工决策与零手工操作 / `D`。
+  - **Wilson 95% 区间与生产规模诚实裁决（`wilson_95_ci` / `production_scale_certification` / `#516`）**：两项原单交付率均随附 95% Wilson 置信区间 `wilson_95_ci`；`production_scale_certification` 对 `production_authorized_original_issues` 独立校验观测窗口 `>= 30` 天、真实生产原单活动跨度 `>= 30` 天、单一运行版本下到期生产授权原单 `>= 300` 条、零越权/零 `UNKNOWN` 证据/零技术误问/无人按期交付率 `>= 99%`。真实观测不足时明确标为 `UNCERTIFIED_INSUFFICIENT_OBSERVATION`（未认证）与具体缺口，`window_statement` 始终严格表述为 `该窗口 N/D`，不把 99% 门槛或小样本 `N/N` 写成长期 100% 保证。
 - **逾期补交、漏接对账与未知不填零**：逾期完成仅记入 `late_delivered`（最终交付参考），绝不改写历史 `--until` 快照与按期交付分母；`repo_issue_intake_status` 中的 `queued_capacity` 及 `--source-issues` 来源清单遗漏项对账计入 `missed_intake`（`blocked_dependency` 与 `filtered_out` 在 `intake_reconciliation` 单列，不混入分母）；缺失用量与缺失证据显式输出 `total_cost_usd = null` 与 `unknown_usage_issues` / `unknown_evidence_issues`，绝不默认填零；每条原单附带 `diagnostics`（责任平面、`last_progress_at`、下次触发条件与缺失证据）。
 
 ---

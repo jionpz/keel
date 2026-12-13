@@ -63,6 +63,7 @@ import {
 import {
   type CanonicalOriginalIssueIdentity,
   canonicalOriginalIssueIdentity,
+  computeOriginalIssueWilson95Ci,
   type ExpectedSourceIssueInput,
   evaluateOriginalIssueDelivery,
   formatOriginalIssueDeliveryLines,
@@ -73,8 +74,11 @@ import {
   type OriginalIssueLatencySummary,
   type OriginalIssueLedgerItem,
   type OriginalIssueLedgerOutcome,
+  type OriginalIssueProductionScaleCertification,
   type OriginalIssueRateSummary,
   type OriginalIssueTaskAudit,
+  type OriginalIssueWilsonInterval,
+  type OriginalIssueWindowContext,
   readOriginalIssueFamilyData,
   summarizeOriginalIssueDelivery,
 } from './autonomy-evaluation-original-issues.js'
@@ -94,7 +98,10 @@ export type {
   OriginalIssueLatencySummary,
   OriginalIssueLedgerItem,
   OriginalIssueLedgerOutcome,
+  OriginalIssueProductionScaleCertification,
   OriginalIssueRateSummary,
+  OriginalIssueWilsonInterval,
+  OriginalIssueWindowContext,
   ParentDeliveryMetrics,
   QueryRunner,
   RescueIncidentRecord,
@@ -102,6 +109,7 @@ export type {
 }
 export {
   canonicalOriginalIssueIdentity,
+  computeOriginalIssueWilson95Ci,
   formatOriginalIssueDeliveryLines,
   summarizeOriginalIssueDelivery,
 }
@@ -1229,6 +1237,7 @@ export async function evaluateAutonomyWithQuery(
         undefined,
         requestedVersion,
         requestedDigest,
+        { window_duration_days: durationDays, observed_activity_span_days: 0 },
       ),
       parent_delivery: { workflows: emptyParent, external_issues: emptyParent },
       provenance_and_coverage: {
@@ -2173,15 +2182,6 @@ export async function evaluateAutonomyWithQuery(
     endMs,
     defaultDeliverySloMs,
   })
-  const originalIssueDelivery =
-    requestedVersion === undefined && requestedDigest === undefined
-      ? allOriginalIssueDelivery
-      : summarizeOriginalIssueDelivery(
-          allOriginalIssueDelivery.items,
-          allOriginalIssueDelivery.intake_reconciliation,
-          requestedVersion,
-          requestedDigest,
-        )
   const authorizedRecords = evaluated.filter((item) => item.cohort.auto_delivery_eligible)
   const authorizedMetrics = aggregateCohort(authorizedRecords)
   const allMetrics = aggregateCohort(evaluated)
@@ -2433,6 +2433,7 @@ export async function evaluateAutonomyWithQuery(
         allOriginalIssueDelivery.intake_reconciliation,
         runtimeVersion,
         runtimeDigest,
+        { window_duration_days: durationDays, observed_activity_span_days: spanDays },
       ),
       parent_delivery: relParent,
       single_version_clean_unattended_rate: cleanRate,
@@ -2514,6 +2515,18 @@ export async function evaluateAutonomyWithQuery(
       : 0
 
   const targetObservedSpanDays = targetCohort?.observed_span_days ?? 0
+  const originalIssueDelivery = summarizeOriginalIssueDelivery(
+    allOriginalIssueDelivery.items,
+    allOriginalIssueDelivery.intake_reconciliation,
+    requestedVersion,
+    requestedDigest,
+    {
+      window_duration_days: durationDays,
+      observed_activity_span_days: hasTargetFilter
+        ? targetObservedSpanDays
+        : actualObservedSpanDays,
+    },
+  )
   const targetAuthMetrics = targetCohort?.authorized_cohort ?? emptyCohortMetrics()
   const targetParentDelivery = targetCohort?.parent_delivery ?? parentDelivery
   const targetCleanRate = targetCohort?.single_version_clean_unattended_rate ?? 0
