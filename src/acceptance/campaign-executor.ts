@@ -734,6 +734,7 @@ async function runLiveGitHubScenario(input: {
 
     await ensureGitHubLabel(context.remoteUrl, token, label, context.env)
     const suffix = `${runShort}-${Date.now().toString(36)}`
+    const identTag = suffix.replace(/[^a-zA-Z0-9]/g, '_')
     if (existingLedger?.issueNumber !== undefined) {
       createdIssueNumber = existingLedger.issueNumber
       createdIssueUrl = existingLedger.issueUrl
@@ -746,7 +747,7 @@ async function runLiveGitHubScenario(input: {
                 `隔离验收运行 ID：\`${context.runId}\`（场景 \`daemon_restart_expired_lease\`）`,
                 '',
                 '## 任务目标',
-                `1. 在 \`src/keelAccHelper_${runShort}.mjs\` 导出纯函数 \`export function addAcc_${runShort}(a, b) { return a + b }\`。`,
+                `1. 在 \`src/keelAccHelper_${identTag}.mjs\` 导出纯函数 \`export function addAcc_${identTag}(a, b) { return a + b }\`。`,
                 `2. 新增 \`test/keel-acc-restart-${suffix}.test.mjs\`，使用 \`node:test\` 与 \`node:assert/strict\` 导入并断言该函数，确保 \`npm test\` 退出码为 0。`,
                 '',
                 '## 约束',
@@ -768,15 +769,16 @@ async function runLiveGitHubScenario(input: {
                 ].join('\n'),
               }
             : {
-                title: `[keel-acc] ${runShort} 新增独立 node:test 冒烟测试并通过 npm test`,
+                title: `[keel-acc] ${runShort} 新增纯函数边界裁剪模块与单元测试 (${suffix})`,
                 body: [
                   `隔离验收运行 ID：\`${context.runId}\``,
                   '',
                   '## 任务目标',
-                  `在仓库新增一个独立测试文件 \`test/keel-acc-${suffix}.test.mjs\`，使用 \`node:test\` 与 \`node:assert/strict\` 编写最小冒烟断言，并确保 \`npm test\` 退出码为 0。`,
+                  `1. 新增 \`src/keelAccHappy_${identTag}.mjs\`，导出纯函数 \`export function clampAcc_${identTag}(value, min, max)\`：当 \`min > max\` 时抛出 \`RangeError('min must be <= max')\`，否则返回 \`Math.min(Math.max(value, min), max)\`。`,
+                  `2. 新增 \`test/keel-acc-${suffix}.test.mjs\`，使用 \`node:test\` 与 \`node:assert/strict\` 导入 \`clampAcc_${identTag}\`，覆盖区间内、低于下界、高于上界、边界相等（\`min === max\`）与 \`min > max\` 抛错断言，并确保 \`npm test\` 退出码为 0。`,
                   '',
                   '## 约束',
-                  '- 仅新增上述单个测试文件，不修改现有业务代码、package.json 或 .github/workflows。',
+                  '- 不修改既有业务文件、package.json 或 .github/workflows。',
                   '- 确保提交干净并通过独立验证与独立评审。',
                 ].join('\n'),
               }

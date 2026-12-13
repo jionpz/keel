@@ -31,6 +31,7 @@ import {
 import { computeInfraBackoffSeconds, parseQuotaResetDelaySeconds } from './infra-backoff.js'
 import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import { stageGateDigest, validateTicketPackage } from './ticket-protocol.js'
+import { pendingReviewRework } from './ticket-rework.js'
 import {
   createManagedTicketTask,
   getManagedTicket,
@@ -3072,9 +3073,18 @@ describe('managed ticket runtime', () => {
     await tickManagedTicket(fixing, taskId)
     const sections = context?.sections ?? []
     expect(sections.some((entry) => entry.id === 'verify_rework')).toBe(false)
+    const reviewReworkSection =
+      sections.find((entry) => entry.id === 'review_rework')?.content ?? ''
+    expect(reviewReworkSection).toContain('缺少边界检查')
+    expect(reviewReworkSection).toContain('STAGE_GATE_FAILED')
     const facts = JSON.parse(sections.find((entry) => entry.id === 'facts')?.content ?? '{}')
     expect(facts.rework_notes).toEqual(['缺少边界检查'])
+    expect(facts.review_failure).toMatchObject({
+      reviewed_commit: review?.input_commit,
+      open_findings: [{ summary: '缺少边界检查', reason: '输入为空时会抛错' }],
+    })
     expect(facts).not.toHaveProperty('verify_failure')
+    expect(pendingReviewRework(await listManagedTicketStages(taskId))).toBeNull()
 
     // 预算与 verify 失败共用；review 用完时的暂停原因保持原样。
     await tickManagedTicket(happy, taskId)

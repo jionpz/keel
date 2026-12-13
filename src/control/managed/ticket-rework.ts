@@ -1013,6 +1013,21 @@ export function pendingVerifyFailure(
   return pending
 }
 
+/**
+ * 仍待 execute 回应的内部 review 返工记录：最近一次成功的 execute 之后那条 REWORK 的 review。
+ * execute 成功产出新提交后即清零，由新一轮 verify + review 在新提交上重新判定。
+ */
+export function pendingReviewRework(
+  stages: readonly ManagedTicketStageRecord[],
+): ManagedTicketStageRecord | null {
+  let pending: ManagedTicketStageRecord | null = null
+  for (const record of stages) {
+    if (record.stage === 'execute' && record.status === 'SUCCEEDED') pending = null
+    else if (record.stage === 'review' && record.status === 'REWORK') pending = record
+  }
+  return pending
+}
+
 export function verifyRecoveryHistory(
   previous: readonly ManagedTicketStageRecord[],
   binding: RecoveryBinding,
