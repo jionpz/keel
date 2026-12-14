@@ -116,10 +116,16 @@ type WorkflowEvidence = {
     }[]
   }
   readonly root_verification?: {
-    readonly status: 'PASSED' | 'FAILED'
+    readonly status: 'PASSED' | 'FAILED' | 'DEFERRED'
     readonly integrated_commit?: string
     readonly reused_single_node?: boolean
     readonly failure_code?: string
+    readonly failure_class?: string
+    readonly progress_fingerprint?: string
+    readonly used_repair_rounds?: number
+    readonly next_retry_at?: string | null
+    readonly responsibility?: string
+    readonly next_step?: string
   }
 }
 
@@ -471,7 +477,8 @@ async function inspectWorkflow(c: PoolClient, ref: LocalRef): Promise<Managed | 
   const rootEvent = (
     await c.query<{ type: string; payload: Record<string, unknown> }>(
       `SELECT type, payload FROM managed_workflow_event
-       WHERE workflow_id=$1 AND type IN ('ManagedWorkflowRootVerificationPassed','ManagedWorkflowRootVerificationFailed')
+       WHERE workflow_id=$1
+         AND type IN ('ManagedWorkflowRootVerificationPassed','ManagedWorkflowRootVerificationFailed','ManagedWorkflowRootVerificationDeferred')
        ORDER BY seq DESC LIMIT 1`,
       [ref.id],
     )
@@ -506,18 +513,28 @@ async function inspectWorkflow(c: PoolClient, ref: LocalRef): Promise<Managed | 
     )
   ).rows[0]
   const baseLifecycle = projectManagedWorkflowLifecycle(row.status, row.last_error)
+  const rootNextStep =
+    rootEvent !== undefined &&
+    rootEvent.type !== 'ManagedWorkflowRootVerificationPassed' &&
+    typeof rootEvent.payload.next_step === 'string'
+      ? rootEvent.payload.next_step
+      : null
   const refinedNextAction =
     row.status === 'PAUSED' && (row.last_error ?? '').startsWith('OWNER_BUDGET_EXHAUSTED:')
       ? '所有者总预算已耗尽或授权已撤销，更新预算/策略后恢复'
-      : row.status === 'PAUSED' &&
-          row.current_graph_version === 0 &&
-          baseLifecycle.lifecycle !== 'PAUSED'
-        ? '规划期暂态暂停，等待冷却后自动重规划或执行 workflow-retry'
-        : !['DONE', 'FAILED', 'CANCELLED'].includes(row.status) &&
-            baseLifecycle.lifecycle !== 'PAUSED' &&
-            (nodeCounts.PR_READY ?? 0) > 0
-          ? '子节点已达交付目标，等待工作流协调器认领完成归档与根验证'
-          : baseLifecycle.nextAction
+      : row.status === 'PAUSED' && (row.last_error ?? '').startsWith('AUTH_BLOCKED:')
+        ? '授权或委托策略不可用，重新授权后恢复工作流'
+        : row.status === 'PAUSED' && rootNextStep !== null
+          ? rootNextStep
+          : row.status === 'PAUSED' &&
+              row.current_graph_version === 0 &&
+              baseLifecycle.lifecycle !== 'PAUSED'
+            ? '规划期暂态暂停，等待冷却后自动重规划或执行 workflow-retry'
+            : !['DONE', 'FAILED', 'CANCELLED'].includes(row.status) &&
+                baseLifecycle.lifecycle !== 'PAUSED' &&
+                (nodeCounts.PR_READY ?? 0) > 0
+              ? '子节点已达交付目标，等待工作流协调器认领完成归档与根验证'
+              : baseLifecycle.nextAction
   const lifecycle: ManagedLifecycleProjection = {
     ...baseLifecycle,
     nextAction: refinedNextAction,
@@ -581,8 +598,29 @@ async function inspectWorkflow(c: PoolClient, ref: LocalRef): Promise<Managed | 
             }
           : {
               root_verification: {
-                status: 'FAILED' as const,
+                status:
+                  rootEvent.type === 'ManagedWorkflowRootVerificationDeferred'
+                    ? ('DEFERRED' as const)
+                    : ('FAILED' as const),
                 failure_code: String(rootEvent.payload.failureCode ?? 'ROOT_VERIFICATION_FAILED'),
+                ...(typeof rootEvent.payload.failure_class === 'string'
+                  ? { failure_class: rootEvent.payload.failure_class }
+                  : {}),
+                ...(typeof rootEvent.payload.progress_fingerprint === 'string'
+                  ? { progress_fingerprint: rootEvent.payload.progress_fingerprint }
+                  : {}),
+                ...(typeof rootEvent.payload.used_repair_rounds === 'number'
+                  ? { used_repair_rounds: rootEvent.payload.used_repair_rounds }
+                  : {}),
+                ...(typeof rootEvent.payload.next_retry_at === 'string'
+                  ? { next_retry_at: rootEvent.payload.next_retry_at }
+                  : {}),
+                ...(typeof rootEvent.payload.responsibility === 'string'
+                  ? { responsibility: rootEvent.payload.responsibility }
+                  : {}),
+                ...(typeof rootEvent.payload.next_step === 'string'
+                  ? { next_step: rootEvent.payload.next_step }
+                  : {}),
               },
             }),
     }),

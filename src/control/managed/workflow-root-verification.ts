@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { PoolClient } from 'pg'
-import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import { err, makeError, ok, RETRYABLE, type ErrorKind, type Result } from '../../contracts/errors.js'
 import type {
+  ManagedTicketDecisionRunner,
   ManagedTicketStageRecord,
   ManagedWorkflow,
   ManagedWorkflowEvidence,
@@ -18,6 +19,7 @@ import type {
   ProjectVerificationBinding,
 } from '../../contracts/project-verification.js'
 import type { PullRequestStateGateway } from '../../contracts/pull-request-state.js'
+import type { Context, ContextSection } from '../../contracts/types.js'
 import { asRole } from '../../fact/db.js'
 import { fetchMergedBaseIntoWorktree } from '../../fact/git-push.js'
 import type { JstackRoutePackage, JstackRoutePlan } from '../../generated/managed.js'
@@ -29,9 +31,16 @@ import {
   parseRepoVerification,
   projectVerificationDigest,
 } from '../../shared/project-verification.js'
+import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { verifyProjectCommit } from '../project-verification.js'
-import { REPLAN_DELIVERED_ERROR_PREFIX } from './adaptive-rescue-policy.js'
+import {
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
+  REPLAN_DELIVERED_ERROR_PREFIX,
+} from './adaptive-rescue-policy.js'
+import { readRepoDelegationPoliciesInTx, readRootWorkflowBudgetUsageInTx } from './budget-evidence.js'
 import { listCheckEvidenceInTx } from './check-store.js'
+import { isManualPauseError } from './liveness-policy.js'
 import {
   bindWorkflowPlanObligationsInTx,
   extractExplicitRepoFilePaths,
@@ -41,6 +50,8 @@ import {
   type RequirementObligationView,
 } from './requirement-obligations.js'
 import { routePlanDigest } from './route-protocol.js'
+import { DEFAULT_TIANWEN_FAILOVER_POLICY } from './tianwen-failover-policy.js'
+import { runTianwenDecisionWithFailover } from './tianwen-runner.js'
 import {
   changedFiles,
   commitExists,
@@ -51,6 +62,7 @@ import {
 } from './ticket-workspace.js'
 import { cloneFromManagedSource, repoLocation, workflowSource } from './workflow-archive.js'
 import {
+  assertManagedWorkflowStatusTransition,
   listWorkflowNodesInTx,
   type ManagedWorkflowClaim,
   workflowEvent,
@@ -59,7 +71,22 @@ import {
 const runExecFile = promisify(execFile)
 
 export const MAX_ROOT_DELTA_ROUNDS = 3
+export const MAX_AUTONOMOUS_ROOT_DELTA_ROUNDS = 12
+export const MAX_ROOT_VERIFY_TRANSIENT_ATTEMPTS = 6
+export const MAX_ROOT_STRATEGY_SWITCHES = 2
+export const ROOT_VERIFY_TRANSIENT_PREFIX = 'ROOT_VERIFY_TRANSIENT:'
+export const ROOT_VERIFY_NO_PROGRESS_PREFIX = 'ROOT_VERIFY_NO_PROGRESS:'
+export const ROOT_DELTA_REPAIR_LIMIT_PREFIX = 'ROOT_DELTA_REPAIR_LIMIT:'
+export const ROOT_VERIFY_INFRA_EXHAUSTED_PREFIX = 'ROOT_VERIFY_INFRA_EXHAUSTED:'
+export const AUTH_BLOCKED_PREFIX = 'AUTH_BLOCKED:'
 const DELTA_NODE_PREFIX = 'delta-repair-r'
+
+export type RootVerificationFailureClass =
+  | 'transient_infra'
+  | 'code_defect'
+  | 'auth_blocked'
+  | 'owner_budget_exhausted'
+  | 'evidence_invalid'
 
 export interface RootVerifiedObligationItem {
   readonly obligation_id: string
@@ -71,7 +98,7 @@ export interface RootVerifiedObligationItem {
 }
 
 export interface WorkflowRootVerificationReport {
-  readonly status: 'PASSED' | 'FAILED'
+  readonly status: 'PASSED' | 'FAILED' | 'DEFERRED'
   readonly graph_version: number
   readonly ledger_revision: number
   readonly completion_target: ManagedWorkflow['completion_target']
@@ -84,6 +111,12 @@ export interface WorkflowRootVerificationReport {
   readonly reused_single_node: boolean
   readonly failure_code?: string
   readonly failure_detail?: string
+  readonly failure_class?: RootVerificationFailureClass
+  readonly progress_fingerprint?: string
+  readonly used_repair_rounds?: number
+  readonly next_retry_at?: string | null
+  readonly responsibility?: string
+  readonly next_step?: string
   readonly items: readonly RootVerifiedObligationItem[]
   readonly verified_at: string
 }
@@ -95,6 +128,15 @@ interface RootVerificationFailureMetadata {
   readonly checks?: readonly ProjectCheckResult[]
   readonly conflictFiles?: readonly string[]
   readonly conflictFingerprint?: string
+  readonly errorKind?: ErrorKind
+  readonly retryable?: boolean
+  readonly failureClass?: RootVerificationFailureClass
+  readonly progressFingerprint?: string
+  readonly missingObligationIds?: readonly string[]
+  readonly responsibility?: string
+  readonly nextStep?: string
+  readonly usedRepairRounds?: number
+  readonly nextRetryAt?: string | null
 }
 
 export type RootIntegrationVerifyHook = (input: {
@@ -134,6 +176,17 @@ export type RootDeliveryReconcileResult =
       readonly deltaNodeKey: string
       readonly failureCode: string
       readonly failureDetail: string
+    }
+  | {
+      readonly kind: 'deferred_backoff'
+      readonly code: 'ROOT_VERIFY_TRANSIENT'
+      readonly detail: string
+      readonly retryAfter: string
+      readonly attempt: number
+      readonly backoffSeconds: number
+      readonly integratedCommit: string
+      readonly errorKind: ErrorKind
+      readonly usedRepairRounds: number
     }
   | { readonly kind: 'blocked'; readonly code: string; readonly detail: string }
 
@@ -718,11 +771,157 @@ type CombinedCandidateVerificationOutcome =
     }
   | {
       readonly ok: false
-      readonly kind: 'recoverable' | 'blocked'
+      readonly kind: 'recoverable' | 'blocked' | 'transient_infra' | 'auth_blocked'
       readonly code: string
       readonly detail: string
       readonly metadata?: RootVerificationFailureMetadata
     }
+
+function classifyRootFailureClass(
+  code: string,
+  failureClass?: RootVerificationFailureClass,
+): RootVerificationFailureClass {
+  if (failureClass !== undefined) return failureClass
+  if (
+    code === 'ROOT_VERIFY_TRANSIENT' ||
+    code === 'ROOT_VERIFY_INFRA_EXHAUSTED' ||
+    code === 'CANDIDATE_COMMIT_UNAVAILABLE'
+  ) {
+    return 'transient_infra'
+  }
+  if (code === 'AUTH_BLOCKED' || code === 'PERMISSION_DENIED' || code === 'SCOPE_VIOLATION') {
+    return 'auth_blocked'
+  }
+  if (code === 'OWNER_BUDGET_EXHAUSTED') {
+    return 'owner_budget_exhausted'
+  }
+  if (
+    code === 'STALE_EVIDENCE' ||
+    code === 'FAKE_OR_MISSING_EVIDENCE' ||
+    code === 'INVALID_VERIFICATION_CONTRACT' ||
+    code === 'UNAUTHORIZED_ROLLBACK' ||
+    code === 'TEST_WEAKENING_DETECTED' ||
+    code === 'PR_NOT_MERGED'
+  ) {
+    return 'evidence_invalid'
+  }
+  return 'code_defect'
+}
+
+function defaultRootResponsibility(code: string, highAutonomy = false): string {
+  const cls = classifyRootFailureClass(code)
+  if (code === 'ROOT_VERIFY_TRANSIENT') return 'service'
+  if (cls === 'auth_blocked' || cls === 'owner_budget_exhausted' || cls === 'evidence_invalid') {
+    return 'owner'
+  }
+  if (
+    code === 'ROOT_VERIFY_NO_PROGRESS' ||
+    code === 'INTEGRATION_CONFLICT_NO_PROGRESS' ||
+    code === 'ROOT_VERIFY_INFRA_EXHAUSTED'
+  ) {
+    return highAutonomy ? 'tianwen_supervisor' : 'owner'
+  }
+  if (code === 'ROOT_DELTA_REPAIR_LIMIT') {
+    return highAutonomy ? 'tianwen_supervisor' : 'owner'
+  }
+  return 'workflow_runtime'
+}
+
+function defaultRootNextStep(code: string, highAutonomy = false, retryAfter?: string | null): string {
+  if (code === 'ROOT_VERIFY_TRANSIENT') {
+    return retryAfter
+      ? `检查基础设施暂障，等待退避至 ${retryAfter} 后自动重观测`
+      : '等待检查基础设施恢复后自动重观测'
+  }
+  if (code === 'AUTH_BLOCKED') return '检查并重新授权委托策略或凭据后恢复工作流'
+  if (code === 'OWNER_BUDGET_EXHAUSTED') return '调高或解除所有者预算上限后将自动或显式恢复工作流'
+  if (code === 'ROOT_VERIFY_NO_PROGRESS' || code === 'INTEGRATION_CONFLICT_NO_PROGRESS') {
+    return highAutonomy
+      ? '等待天问监督诊断重复无进展并切换处置策略'
+      : '人工排查重复失败根因并恢复或取消工作流'
+  }
+  if (code === 'ROOT_VERIFY_INFRA_EXHAUSTED') {
+    return highAutonomy
+      ? '连续暂障达重试上限，等待天问监督决策重观测或升级处理'
+      : '检查基础设施持续不可用，修复后执行 workflow retry'
+  }
+  if (code === 'ROOT_DELTA_REPAIR_LIMIT') {
+    return '确认累计返工进展后可执行 retry 续跑新一轮切片，或启用 high_autonomy'
+  }
+  return '等待最小增量修复或执行 workflow retry 复验根门'
+}
+
+function normalizeDetailForProgressFingerprint(detail: string): string {
+  return detail
+    .replace(/\b[0-9a-f]{7,40}\b/gi, '<sha>')
+    .replace(/keel-root-verify-[A-Za-z0-9_-]+/g, '<temp>')
+    .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, '<ts>')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function computeRootDefectProgressFingerprint(input: {
+  readonly failureCode: string
+  readonly failureDetail: string
+  readonly metadata?: RootVerificationFailureMetadata
+}): string {
+  const failedChecks = (input.metadata?.checks ?? [])
+    .filter((ch) => ch.exit_code !== 0)
+    .map((ch) => `${ch.id}:${ch.exit_code}`)
+    .sort()
+  const missingObls = [...(input.metadata?.missingObligationIds ?? [])].sort()
+  return sha256CanonicalJson({
+    failure_code: input.failureCode,
+    error_kind: input.metadata?.errorKind ?? null,
+    missing_obligation_ids: missingObls,
+    failed_checks: failedChecks,
+    conflict_fingerprint: input.metadata?.conflictFingerprint ?? null,
+    normalized_detail: normalizeDetailForProgressFingerprint(input.failureDetail),
+  })
+}
+
+function classifyRootExecutionError(
+  error: {
+    readonly kind: ErrorKind
+    readonly retryable?: boolean
+  },
+  source: 'local_check' | 'verify_hook',
+): {
+  readonly outcomeKind: 'auth_blocked' | 'transient_infra' | 'recoverable'
+  readonly failureCode:
+    | 'AUTH_BLOCKED'
+    | 'ROOT_VERIFY_TRANSIENT'
+    | 'INTEGRATION_VERIFICATION_FAILED'
+  readonly failureClass: RootVerificationFailureClass
+  readonly retryable: boolean
+} {
+  if (error.kind === 'AUTH_FAILED' || error.kind === 'PERMISSION_DENIED') {
+    return {
+      outcomeKind: 'auth_blocked',
+      failureCode: 'AUTH_BLOCKED',
+      failureClass: 'auth_blocked',
+      retryable: false,
+    }
+  }
+  const isTransient =
+    source === 'local_check'
+      ? error.kind === 'HARNESS_UNAVAILABLE' || error.kind === 'WORKSPACE_ERROR'
+      : error.retryable === true || RETRYABLE[error.kind] === true
+  if (isTransient) {
+    return {
+      outcomeKind: 'transient_infra',
+      failureCode: 'ROOT_VERIFY_TRANSIENT',
+      failureClass: 'transient_infra',
+      retryable: true,
+    }
+  }
+  return {
+    outcomeKind: 'recoverable',
+    failureCode: 'INTEGRATION_VERIFICATION_FAILED',
+    failureClass: 'code_defect',
+    retryable: false,
+  }
+}
 
 async function runCombinedCandidateVerification(
   claim: ManagedWorkflowClaim,
@@ -1163,12 +1362,20 @@ async function runCombinedCandidateVerification(
             timeoutMs,
           })
           if (!verifiedChecks.ok) {
+            const classified = classifyRootExecutionError(verifiedChecks.error, 'local_check')
             return ok({
               ok: false,
-              kind: 'recoverable',
-              code: 'INTEGRATION_VERIFICATION_FAILED',
+              kind: classified.outcomeKind,
+              code: classified.failureCode,
               detail: `组合集成候选检查异常（${verifiedChecks.error.kind}）：${verifiedChecks.error.detail}`,
-              metadata: { integratedCommit, treeSha, contractDigest },
+              metadata: {
+                integratedCommit,
+                treeSha,
+                contractDigest,
+                errorKind: verifiedChecks.error.kind,
+                retryable: classified.retryable,
+                failureClass: classified.failureClass,
+              },
             })
           }
           executedChecks = verifiedChecks.value
@@ -1184,6 +1391,9 @@ async function runCombinedCandidateVerification(
                 treeSha,
                 contractDigest,
                 checks: executedChecks,
+                errorKind: 'STAGE_GATE_FAILED',
+                retryable: false,
+                failureClass: 'code_defect',
               },
             })
           }
@@ -1199,16 +1409,20 @@ async function runCombinedCandidateVerification(
         integratedCommit,
       })
       if (!hooked.ok) {
+        const classified = classifyRootExecutionError(hooked.error, 'verify_hook')
         return ok({
           ok: false,
-          kind: 'recoverable',
-          code: 'INTEGRATION_VERIFICATION_FAILED',
+          kind: classified.outcomeKind,
+          code: classified.failureCode,
           detail: hooked.error.detail,
           metadata: {
             integratedCommit,
             treeSha,
             contractDigest,
             checks: executedChecks,
+            errorKind: hooked.error.kind,
+            retryable: classified.retryable,
+            failureClass: classified.failureClass,
           },
         })
       }
@@ -1327,6 +1541,48 @@ export async function verifyRootSettlementSnapshotInTx(
   return ok(true)
 }
 
+async function recordRootVerificationFailedEventInTx(
+  c: PoolClient,
+  workflowId: string,
+  snapshot: RootVerificationPrecheckSnapshot,
+  failureCode: string,
+  failureDetail: string,
+  metadata?: RootVerificationFailureMetadata,
+  extra?: { readonly deltaNodeKey?: string; readonly nextGraphVersion?: number },
+): Promise<void> {
+  const failureClass = classifyRootFailureClass(failureCode, metadata?.failureClass)
+  await workflowEvent(c, workflowId, 'ManagedWorkflowRootVerificationFailed', {
+    graphVersion: snapshot.graphVersion,
+    ledgerRevision: snapshot.ledgerRevision,
+    failureCode,
+    failureDetail,
+    failure_class: failureClass,
+    ...(extra?.deltaNodeKey !== undefined ? { deltaNodeKey: extra.deltaNodeKey } : {}),
+    ...(extra?.nextGraphVersion !== undefined ? { nextGraphVersion: extra.nextGraphVersion } : {}),
+    ...(metadata?.integratedCommit !== undefined
+      ? { integrated_commit: metadata.integratedCommit }
+      : {}),
+    ...(metadata?.treeSha !== undefined ? { tree_sha: metadata.treeSha } : {}),
+    ...(metadata?.contractDigest !== undefined ? { contract_digest: metadata.contractDigest } : {}),
+    ...(metadata?.checks !== undefined ? { checks: metadata.checks } : {}),
+    ...(metadata?.conflictFiles !== undefined ? { conflictFiles: metadata.conflictFiles } : {}),
+    ...(metadata?.conflictFingerprint !== undefined
+      ? { conflictFingerprint: metadata.conflictFingerprint }
+      : {}),
+    ...(metadata?.errorKind !== undefined ? { error_kind: metadata.errorKind } : {}),
+    ...(metadata?.retryable !== undefined ? { retryable: metadata.retryable } : {}),
+    ...(metadata?.progressFingerprint !== undefined
+      ? { progress_fingerprint: metadata.progressFingerprint }
+      : {}),
+    ...(metadata?.usedRepairRounds !== undefined
+      ? { used_repair_rounds: metadata.usedRepairRounds }
+      : {}),
+    ...(metadata?.nextRetryAt !== undefined ? { next_retry_at: metadata.nextRetryAt } : {}),
+    ...(metadata?.responsibility !== undefined ? { responsibility: metadata.responsibility } : {}),
+    ...(metadata?.nextStep !== undefined ? { next_step: metadata.nextStep } : {}),
+  })
+}
+
 async function recordRootVerificationBlockedWithLease(
   claim: ManagedWorkflowClaim,
   snapshot: RootVerificationPrecheckSnapshot,
@@ -1337,24 +1593,26 @@ async function recordRootVerificationBlockedWithLease(
   const res = await asRole('keel_control', async (c) => {
     const verified = await verifyRootSettlementSnapshotInTx(c, claim, snapshot)
     if (!verified.ok) return verified
-    await workflowEvent(c, claim.workflow.id, 'ManagedWorkflowRootVerificationFailed', {
-      graphVersion: snapshot.graphVersion,
-      ledgerRevision: snapshot.ledgerRevision,
+    const repoRow = (
+      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+        claim.workflow.repo_id,
+      ])
+    ).rows[0]
+    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+    const enrichedMeta: RootVerificationFailureMetadata = {
+      ...metadata,
+      failureClass: classifyRootFailureClass(failureCode, metadata?.failureClass),
+      responsibility: metadata?.responsibility ?? defaultRootResponsibility(failureCode, highAutonomy),
+      nextStep: metadata?.nextStep ?? defaultRootNextStep(failureCode, highAutonomy),
+    }
+    await recordRootVerificationFailedEventInTx(
+      c,
+      claim.workflow.id,
+      snapshot,
       failureCode,
       failureDetail,
-      ...(metadata?.integratedCommit !== undefined
-        ? { integrated_commit: metadata.integratedCommit }
-        : {}),
-      ...(metadata?.treeSha !== undefined ? { tree_sha: metadata.treeSha } : {}),
-      ...(metadata?.contractDigest !== undefined
-        ? { contract_digest: metadata.contractDigest }
-        : {}),
-      ...(metadata?.checks !== undefined ? { checks: metadata.checks } : {}),
-      ...(metadata?.conflictFiles !== undefined ? { conflictFiles: metadata.conflictFiles } : {}),
-      ...(metadata?.conflictFingerprint !== undefined
-        ? { conflictFingerprint: metadata.conflictFingerprint }
-        : {}),
-    })
+      enrichedMeta,
+    )
     return ok<RootDeliveryReconcileResult>({
       kind: 'blocked',
       code: failureCode,
@@ -1363,6 +1621,200 @@ async function recordRootVerificationBlockedWithLease(
   })
   return res
 }
+
+async function recordRootVerificationDeferredWithLease(
+  claim: ManagedWorkflowClaim,
+  snapshot: RootVerificationPrecheckSnapshot,
+  nodes: readonly ManagedWorkflowNode[],
+  _failureCode: string,
+  failureDetail: string,
+  now: string,
+  metadata?: RootVerificationFailureMetadata,
+): Promise<Result<RootDeliveryReconcileResult>> {
+  const integratedCommit =
+    metadata?.integratedCommit ??
+    nodes.find((n) => n.output_commit !== null)?.output_commit ??
+    ''
+  const priorRoundCount = nodes.filter((n) => n.node_key.startsWith(DELTA_NODE_PREFIX)).length
+  const errorKind: ErrorKind = metadata?.errorKind ?? 'HARNESS_UNAVAILABLE'
+
+  return asRole('keel_control', async (c) => {
+    const verified = await verifyRootSettlementSnapshotInTx(c, claim, snapshot)
+    if (!verified.ok) return verified
+
+    const resetSeqRow = (
+      await c.query<{ seq: number }>(
+        `SELECT seq FROM managed_workflow_event
+         WHERE workflow_id=$1
+           AND (
+             type='ManagedWorkflowRootStrategySwitched'
+             OR (type='ManagedWorkflowRetryRequested' AND payload->>'reason'='retry_root_verification')
+           )
+         ORDER BY seq DESC LIMIT 1`,
+        [claim.workflow.id],
+      )
+    ).rows[0]
+    const sinceSeq = resetSeqRow?.seq ?? 0
+    const deferredRows = (
+      await c.query<{ payload: Record<string, unknown> }>(
+        `SELECT payload FROM managed_workflow_event
+         WHERE workflow_id=$1
+           AND seq > $2
+           AND type='ManagedWorkflowRootVerificationDeferred'
+           AND (payload->>'graphVersion')::int = $3
+           AND COALESCE(payload->>'integrated_commit', '') = $4
+         ORDER BY seq ASC`,
+        [claim.workflow.id, sinceSeq, snapshot.graphVersion, integratedCommit],
+      )
+    ).rows
+
+    const attempt = deferredRows.length + 1
+    if (attempt > MAX_ROOT_VERIFY_TRANSIENT_ATTEMPTS) {
+      const repoRow = (
+        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+          claim.workflow.repo_id,
+        ])
+      ).rows[0]
+      const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+      const exhaustedDetail = `检查基础设施持续暂障已达重试上限（${deferredRows.length}/${MAX_ROOT_VERIFY_TRANSIENT_ATTEMPTS}）：${failureDetail}`
+      await recordRootVerificationFailedEventInTx(
+        c,
+        claim.workflow.id,
+        snapshot,
+        'ROOT_VERIFY_INFRA_EXHAUSTED',
+        exhaustedDetail,
+        {
+          ...metadata,
+          integratedCommit,
+          errorKind,
+          retryable: false,
+          failureClass: 'transient_infra',
+          usedRepairRounds: priorRoundCount,
+          responsibility: defaultRootResponsibility('ROOT_VERIFY_INFRA_EXHAUSTED', highAutonomy),
+          nextStep: defaultRootNextStep('ROOT_VERIFY_INFRA_EXHAUSTED', highAutonomy),
+        },
+      )
+      return ok<RootDeliveryReconcileResult>({
+        kind: 'blocked',
+        code: 'ROOT_VERIFY_INFRA_EXHAUSTED',
+        detail: exhaustedDetail,
+      })
+    }
+
+    const backoffSeconds = Math.min(300, 5 * 2 ** (attempt - 1))
+    const baseMs = Date.parse(now)
+    const retryAfter = new Date(
+      (Number.isFinite(baseMs) ? baseMs : Date.now()) + backoffSeconds * 1000,
+    ).toISOString()
+    const nextStep = defaultRootNextStep('ROOT_VERIFY_TRANSIENT', false, retryAfter)
+
+    await workflowEvent(c, claim.workflow.id, 'ManagedWorkflowRootVerificationDeferred', {
+      graphVersion: snapshot.graphVersion,
+      ledgerRevision: snapshot.ledgerRevision,
+      failureCode: 'ROOT_VERIFY_TRANSIENT',
+      failureDetail,
+      failure_class: 'transient_infra',
+      error_kind: errorKind,
+      retryable: true,
+      integrated_commit: integratedCommit,
+      attempt,
+      backoffSeconds,
+      next_retry_at: retryAfter,
+      used_repair_rounds: priorRoundCount,
+      responsibility: 'service',
+      next_step: nextStep,
+      ...(metadata?.treeSha !== undefined ? { tree_sha: metadata.treeSha } : {}),
+      ...(metadata?.contractDigest !== undefined ? { contract_digest: metadata.contractDigest } : {}),
+    })
+
+    return ok<RootDeliveryReconcileResult>({
+      kind: 'deferred_backoff',
+      code: 'ROOT_VERIFY_TRANSIENT',
+      detail: failureDetail,
+      retryAfter,
+      attempt,
+      backoffSeconds,
+      integratedCommit,
+      errorKind,
+      usedRepairRounds: priorRoundCount,
+    })
+  })
+}
+
+async function checkRootAuthorityAndOwnerBudgetOnFailure(
+  claim: ManagedWorkflowClaim,
+  snapshot: RootVerificationPrecheckSnapshot,
+  now: string,
+  failureCode: string,
+  failureDetail: string,
+  metadata?: RootVerificationFailureMetadata,
+): Promise<Result<RootDeliveryReconcileResult | null>> {
+  return asRole('keel_control', async (c) => {
+    const verified = await verifyRootSettlementSnapshotInTx(c, claim, snapshot)
+    if (!verified.ok) return verified
+
+    const policies = await readRepoDelegationPoliciesInTx(c, claim.workflow.repo_id)
+    const usage = await readRootWorkflowBudgetUsageInTx(c, {
+      workflowId: claim.workflow.id,
+      now,
+    })
+    const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+      hardDeadlineAt: usage.ownerHardDeadlineAt,
+    })
+    const revoked =
+      caps.budgetedPolicyRevokedWithoutActive === true || caps.policyRevokedWithoutActive === true
+
+    if (revoked || metadata?.failureClass === 'auth_blocked' || failureCode === 'AUTH_BLOCKED') {
+      const authDetail = revoked ? `委托策略已撤销或授权不可用：${failureDetail}` : failureDetail
+      await recordRootVerificationFailedEventInTx(
+        c,
+        claim.workflow.id,
+        snapshot,
+        'AUTH_BLOCKED',
+        authDetail,
+        {
+          ...metadata,
+          failureClass: 'auth_blocked',
+          responsibility: 'owner',
+          nextStep: defaultRootNextStep('AUTH_BLOCKED'),
+        },
+      )
+      return ok<RootDeliveryReconcileResult>({
+        kind: 'blocked',
+        code: 'AUTH_BLOCKED',
+        detail: authDetail,
+      })
+    }
+
+    const budgetGate = evaluateOwnerBudgetGate(caps, usage, now)
+    if (budgetGate.exhausted) {
+      await recordRootVerificationFailedEventInTx(
+        c,
+        claim.workflow.id,
+        snapshot,
+        'OWNER_BUDGET_EXHAUSTED',
+        budgetGate.detail,
+        {
+          ...metadata,
+          failureClass: 'owner_budget_exhausted',
+          responsibility: 'owner',
+          nextStep: defaultRootNextStep('OWNER_BUDGET_EXHAUSTED'),
+        },
+      )
+      return ok<RootDeliveryReconcileResult>({
+        kind: 'blocked',
+        code: 'OWNER_BUDGET_EXHAUSTED',
+        detail: budgetGate.detail,
+      })
+    }
+
+    return ok(null)
+  })
+}
+
+type SpawnDeltaRepairOutcome =
+  | { readonly kind: 'spawned'; readonly newGraphVersion: number; readonly deltaNodeKey: string }
+  | { readonly kind: 'blocked'; readonly code: string; readonly detail: string }
 
 async function spawnRootDeltaRepairInTx(
   c: PoolClient,
@@ -1375,13 +1827,35 @@ async function spawnRootDeltaRepairInTx(
   now: string,
   unlockToReady: boolean,
   metadata?: RootVerificationFailureMetadata,
-): Promise<Result<{ readonly newGraphVersion: number; readonly deltaNodeKey: string }>> {
+): Promise<Result<SpawnDeltaRepairOutcome>> {
   const verified = await verifyRootSettlementSnapshotInTx(c, claim, snapshot)
   if (!verified.ok) {
     return verified
   }
   const workflow = claim.workflow
   const currentVersion = snapshot.graphVersion
+  const priorRoundCount = nodes.filter((n) => n.node_key.startsWith(DELTA_NODE_PREFIX)).length
+  const progressFingerprint =
+    metadata?.progressFingerprint ??
+    computeRootDefectProgressFingerprint({
+      failureCode,
+      failureDetail,
+      ...(metadata === undefined ? {} : { metadata }),
+    })
+  const enrichedMetadata: RootVerificationFailureMetadata = {
+    ...metadata,
+    failureClass: classifyRootFailureClass(failureCode, metadata?.failureClass),
+    progressFingerprint,
+    usedRepairRounds: priorRoundCount,
+  }
+
+  const repoRow = (
+    await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+      workflow.repo_id,
+    ])
+  ).rows[0]
+  const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+
   if (
     failureCode === 'INTEGRATION_MERGE_CONFLICT' &&
     metadata?.conflictFingerprint !== undefined &&
@@ -1397,22 +1871,136 @@ async function spawnRootDeltaRepairInTx(
       [workflow.id, metadata.conflictFingerprint],
     )
     if ((repeatedConflict.rows[0]?.count ?? 0) > 0) {
-      return err(
-        makeError(
-          'STAGE_GATE_FAILED',
-          `INTEGRATION_CONFLICT_NO_PROGRESS: 合流冲突指纹（${metadata.conflictFingerprint.slice(0, 12)}）无新进展，停止重复派单并切换处置策略`,
-        ),
+      const conflictNoProgDetail = `INTEGRATION_CONFLICT_NO_PROGRESS: 合流冲突指纹（${metadata.conflictFingerprint.slice(0, 12)}）无新进展，停止重复派单并切换处置策略`
+      await recordRootVerificationFailedEventInTx(
+        c,
+        workflow.id,
+        snapshot,
+        'INTEGRATION_CONFLICT_NO_PROGRESS',
+        conflictNoProgDetail,
+        {
+          ...enrichedMetadata,
+          responsibility: defaultRootResponsibility('INTEGRATION_CONFLICT_NO_PROGRESS', highAutonomy),
+          nextStep: defaultRootNextStep('INTEGRATION_CONFLICT_NO_PROGRESS', highAutonomy),
+        },
       )
+      return ok({
+        kind: 'blocked',
+        code: 'INTEGRATION_CONFLICT_NO_PROGRESS',
+        detail: conflictNoProgDetail,
+      })
     }
   }
-  const priorRoundCount = nodes.filter((n) => n.node_key.startsWith(DELTA_NODE_PREFIX)).length
-  if (priorRoundCount >= MAX_ROOT_DELTA_ROUNDS) {
-    return err(
-      makeError(
-        'BUDGET_EXCEEDED',
-        `ROOT_DELTA_REPAIR_LIMIT: 已达根集成最小返工上限（${priorRoundCount}/${MAX_ROOT_DELTA_ROUNDS}），最后失败：${failureCode} - ${failureDetail}`,
-      ),
+
+  const rootHistory = (
+    await c.query<{ seq: number; type: string; payload: Record<string, unknown> }>(
+      `SELECT seq, type, payload
+       FROM managed_workflow_event
+       WHERE workflow_id=$1
+         AND type IN (
+           'ManagedWorkflowRootVerificationFailed',
+           'ManagedWorkflowRetryRequested',
+           'ManagedWorkflowRootGateAutoResumed',
+           'ManagedWorkflowRootStrategySwitched'
+         )
+       ORDER BY seq ASC`,
+      [workflow.id],
     )
+  ).rows
+
+  const deltaSpawnFailures = rootHistory.filter(
+    (ev) =>
+      ev.type === 'ManagedWorkflowRootVerificationFailed' &&
+      typeof ev.payload.deltaNodeKey === 'string' &&
+      ev.payload.deltaNodeKey !== '',
+  )
+  const lastDeltaSpawnFail = deltaSpawnFailures.at(-1)
+  const lastResetSeq = rootHistory
+    .filter(
+      (ev) =>
+        ev.type === 'ManagedWorkflowRootGateAutoResumed' ||
+        ev.type === 'ManagedWorkflowRootStrategySwitched' ||
+        (ev.type === 'ManagedWorkflowRetryRequested' &&
+          ev.payload.reason === 'retry_root_verification'),
+    )
+    .reduce((maxSeq, ev) => Math.max(maxSeq, ev.seq), 0)
+  const roundsSinceSliceReset = deltaSpawnFailures.filter((ev) => ev.seq > lastResetSeq).length
+
+  const latestSwitch = rootHistory
+    .filter((ev) => ev.type === 'ManagedWorkflowRootStrategySwitched')
+    .at(-1)
+  const unlockedByStrategySwitch =
+    latestSwitch !== undefined &&
+    latestSwitch.seq > (lastDeltaSpawnFail?.seq ?? 0) &&
+    latestSwitch.payload.strategy === 'guided_repair'
+  const repairGuidance = unlockedByStrategySwitch
+    ? typeof latestSwitch.payload.repairGuidance === 'string'
+      ? latestSwitch.payload.repairGuidance
+      : undefined
+    : undefined
+
+  const lastFailFingerprint =
+    typeof lastDeltaSpawnFail?.payload.progress_fingerprint === 'string'
+      ? lastDeltaSpawnFail.payload.progress_fingerprint
+      : null
+  const lastFailTreeSha =
+    typeof lastDeltaSpawnFail?.payload.tree_sha === 'string'
+      ? lastDeltaSpawnFail.payload.tree_sha
+      : null
+  const sameFingerprint =
+    lastFailFingerprint !== null && lastFailFingerprint === progressFingerprint
+  const sameTreeSha =
+    metadata?.treeSha !== undefined &&
+    lastFailTreeSha !== null &&
+    lastFailTreeSha === metadata.treeSha
+  const hasNewProgress =
+    lastDeltaSpawnFail === undefined || (!sameFingerprint && !sameTreeSha)
+
+  if (!hasNewProgress && !unlockedByStrategySwitch) {
+    const noProgressDetail = `已连续遇到重复无进展根验证失败（${failureCode}，已用修复轮次 ${priorRoundCount}），停止空转派生增量修复票：${failureDetail}`
+    await recordRootVerificationFailedEventInTx(
+      c,
+      workflow.id,
+      snapshot,
+      'ROOT_VERIFY_NO_PROGRESS',
+      noProgressDetail,
+      {
+        ...enrichedMetadata,
+        responsibility: defaultRootResponsibility('ROOT_VERIFY_NO_PROGRESS', highAutonomy),
+        nextStep: defaultRootNextStep('ROOT_VERIFY_NO_PROGRESS', highAutonomy),
+      },
+    )
+    return ok({
+      kind: 'blocked',
+      code: 'ROOT_VERIFY_NO_PROGRESS',
+      detail: noProgressDetail,
+    })
+  }
+
+  const canContinueHighAutonomyWithProgress =
+    highAutonomy && hasNewProgress && priorRoundCount < MAX_AUTONOMOUS_ROOT_DELTA_ROUNDS
+  if (
+    priorRoundCount >= MAX_AUTONOMOUS_ROOT_DELTA_ROUNDS ||
+    (roundsSinceSliceReset >= MAX_ROOT_DELTA_ROUNDS && !canContinueHighAutonomyWithProgress)
+  ) {
+    const limitDetail = `已达当前切片最小返工上限（累计 ${priorRoundCount} 轮，本切片 ${roundsSinceSliceReset}/${MAX_ROOT_DELTA_ROUNDS}），最后失败：${failureCode} - ${failureDetail}`
+    await recordRootVerificationFailedEventInTx(
+      c,
+      workflow.id,
+      snapshot,
+      'ROOT_DELTA_REPAIR_LIMIT',
+      limitDetail,
+      {
+        ...enrichedMetadata,
+        responsibility: defaultRootResponsibility('ROOT_DELTA_REPAIR_LIMIT', highAutonomy),
+        nextStep: defaultRootNextStep('ROOT_DELTA_REPAIR_LIMIT', highAutonomy),
+      },
+    )
+    return ok({
+      kind: 'blocked',
+      code: 'ROOT_DELTA_REPAIR_LIMIT',
+      detail: limitDetail,
+    })
   }
 
   const graphRow = (
@@ -1431,7 +2019,8 @@ async function spawnRootDeltaRepairInTx(
     .filter((candidate) => !nodes.some((other) => other.depends_on.includes(candidate.node_key)))
     .map((n) => n.node_key)
   const deltaTicketId = `${workflow.id.slice(0, 8)}-DELTA-${round}`
-  const dedupedAcceptance = [...new Set(acceptanceItems.map((s) => s.trim()).filter(Boolean))]
+  const guidedItems = repairGuidance ? [`[天问策略指导] ${repairGuidance}`, ...acceptanceItems] : acceptanceItems
+  const dedupedAcceptance = [...new Set(guidedItems.map((s) => s.trim()).filter(Boolean))]
   if (dedupedAcceptance.length === 0) {
     dedupedAcceptance.push(
       `修复并验证根工作流交付缺口（${failureCode}）：${failureDetail.slice(0, 600)}`,
@@ -1444,6 +2033,7 @@ async function spawnRootDeltaRepairInTx(
     description:
       `[Root Integration Delta Repair R${round}]\n` +
       `Failure: ${failureCode} - ${failureDetail}\n` +
+      (repairGuidance ? `Supervisor Guidance: ${repairGuidance}\n` : '') +
       `Scope boundary preserved: [${workflow.scope_paths.join(', ')}]`,
     size: 'S',
     depends_on: leafKeys.length > 0 ? leafKeys : nodes.slice(-1).map((n) => n.node_key),
@@ -1554,24 +2144,20 @@ async function spawnRootDeltaRepairInTx(
     now,
   })
 
-  await workflowEvent(c, workflow.id, 'ManagedWorkflowRootVerificationFailed', {
-    graphVersion: currentVersion,
-    ledgerRevision: snapshot.ledgerRevision,
+  await recordRootVerificationFailedEventInTx(
+    c,
+    workflow.id,
+    snapshot,
     failureCode,
     failureDetail,
-    deltaNodeKey,
-    nextGraphVersion: nextVersion,
-    ...(metadata?.integratedCommit !== undefined
-      ? { integrated_commit: metadata.integratedCommit }
-      : {}),
-    ...(metadata?.treeSha !== undefined ? { tree_sha: metadata.treeSha } : {}),
-    ...(metadata?.contractDigest !== undefined ? { contract_digest: metadata.contractDigest } : {}),
-    ...(metadata?.checks !== undefined ? { checks: metadata.checks } : {}),
-    ...(metadata?.conflictFiles !== undefined ? { conflictFiles: metadata.conflictFiles } : {}),
-    ...(metadata?.conflictFingerprint !== undefined
-      ? { conflictFingerprint: metadata.conflictFingerprint }
-      : {}),
-  })
+    {
+      ...enrichedMetadata,
+      usedRepairRounds: round,
+      responsibility: defaultRootResponsibility(failureCode, highAutonomy),
+      nextStep: defaultRootNextStep(failureCode, highAutonomy),
+    },
+    { deltaNodeKey, nextGraphVersion: nextVersion },
+  )
   await workflowEvent(c, workflow.id, 'ManagedWorkflowDeltaRepairSpawned', {
     round,
     fromGraphVersion: currentVersion,
@@ -1580,6 +2166,8 @@ async function spawnRootDeltaRepairInTx(
     deltaTicketId,
     acceptance: dedupedAcceptance,
     failureCode,
+    failure_class: enrichedMetadata.failureClass,
+    progress_fingerprint: progressFingerprint,
     ...(metadata?.conflictFiles !== undefined ? { conflictFiles: metadata.conflictFiles } : {}),
     ...(metadata?.conflictFingerprint !== undefined
       ? { conflictFingerprint: metadata.conflictFingerprint }
@@ -1594,7 +2182,67 @@ async function spawnRootDeltaRepairInTx(
     })
   }
 
-  return ok({ newGraphVersion: nextVersion, deltaNodeKey })
+  return ok({ kind: 'spawned', newGraphVersion: nextVersion, deltaNodeKey })
+}
+
+async function executeRootDeltaRepairOrPause(
+  claim: ManagedWorkflowClaim,
+  snapshot: RootVerificationPrecheckSnapshot,
+  nodes: readonly ManagedWorkflowNode[],
+  failureCode: string,
+  failureDetail: string,
+  acceptanceItems: readonly string[],
+  now: string,
+  unlockDeltaToReady: boolean,
+  metadata?: RootVerificationFailureMetadata,
+): Promise<Result<RootDeliveryReconcileResult>> {
+  const authOrBudget = await checkRootAuthorityAndOwnerBudgetOnFailure(
+    claim,
+    snapshot,
+    now,
+    failureCode,
+    failureDetail,
+    metadata,
+  )
+  if (!authOrBudget.ok) return err(authOrBudget.error)
+  if (authOrBudget.value !== null) return ok(authOrBudget.value)
+
+  const spawned = await asRole('keel_control', (c) =>
+    spawnRootDeltaRepairInTx(
+      c,
+      claim,
+      snapshot,
+      nodes,
+      failureCode,
+      failureDetail,
+      acceptanceItems,
+      now,
+      unlockDeltaToReady,
+      metadata,
+    ),
+  )
+  if (!spawned.ok) {
+    if (spawned.error.kind === 'CONFLICT') return err(spawned.error)
+    return ok({
+      kind: 'blocked',
+      code: spawned.error.kind,
+      detail: spawned.error.detail,
+    })
+  }
+  if (spawned.value.kind === 'blocked') {
+    return ok({
+      kind: 'blocked',
+      code: spawned.value.code,
+      detail: spawned.value.detail,
+    })
+  }
+  return ok({
+    kind: 'delta_spawned',
+    newGraphVersion: spawned.value.newGraphVersion,
+    deltaNodeKey: spawned.value.deltaNodeKey,
+    failureCode,
+    failureDetail,
+  })
 }
 
 /**
@@ -1610,10 +2258,11 @@ export async function reconcileWorkflowRootDelivery(
     readonly deferPassedSettlement?: boolean
     readonly unlockDeltaToReady?: boolean
     readonly verificationTimeoutMs?: number
+    readonly now?: string
   } = {},
 ): Promise<Result<RootDeliveryReconcileResult>> {
   const workflow = claim.workflow
-  const now = new Date().toISOString()
+  const now = options.now ?? new Date().toISOString()
 
   const precheck = await asRole('keel_control', async (c) => {
     const wfRow = (
@@ -1748,34 +2397,16 @@ export async function reconcileWorkflowRootDelivery(
           verifiedVal.detail,
         )
       }
-      const spawned = await asRole('keel_control', (c) =>
-        spawnRootDeltaRepairInTx(
-          c,
-          claim,
-          precheckSnapshot,
-          nodes,
-          verifiedVal.code,
-          verifiedVal.detail,
-          node.acceptance,
-          now,
-          unlockDeltaToReady,
-        ),
+      return executeRootDeltaRepairOrPause(
+        claim,
+        precheckSnapshot,
+        nodes,
+        verifiedVal.code,
+        verifiedVal.detail,
+        node.acceptance,
+        now,
+        unlockDeltaToReady,
       )
-      if (!spawned.ok) {
-        if (spawned.error.kind === 'CONFLICT') return err(spawned.error)
-        return ok({
-          kind: 'blocked',
-          code: spawned.error.kind,
-          detail: spawned.error.detail,
-        })
-      }
-      return ok({
-        kind: 'delta_spawned',
-        newGraphVersion: spawned.value.newGraphVersion,
-        deltaNodeKey: spawned.value.deltaNodeKey,
-        failureCode: verifiedVal.code,
-        failureDetail: verifiedVal.detail,
-      })
     }
     nodeEvidenceMap.set(node.node_key, verifiedVal)
     if (verifiedVal.childLeafNodes.length > 0) {
@@ -1892,34 +2523,22 @@ export async function reconcileWorkflowRootDelivery(
         ? `补验或补齐 [${o.obligation_id}] ${o.text}`
         : `[${o.obligation_id}] ${o.text}`,
     )
-    const spawned = await asRole('keel_control', (c) =>
-      spawnRootDeltaRepairInTx(
-        c,
-        claim,
-        precheckSnapshot,
-        nodes,
-        failureCode,
-        failureDetail,
-        acceptanceForMissing,
-        now,
-        unlockDeltaToReady,
-      ),
-    )
-    if (!spawned.ok) {
-      if (spawned.error.kind === 'CONFLICT') return err(spawned.error)
-      return ok({
-        kind: 'blocked',
-        code: spawned.error.kind,
-        detail: spawned.error.detail,
-      })
-    }
-    return ok({
-      kind: 'delta_spawned',
-      newGraphVersion: spawned.value.newGraphVersion,
-      deltaNodeKey: spawned.value.deltaNodeKey,
+    return executeRootDeltaRepairOrPause(
+      claim,
+      precheckSnapshot,
+      nodes,
       failureCode,
       failureDetail,
-    })
+      acceptanceForMissing,
+      now,
+      unlockDeltaToReady,
+      {
+        errorKind: hasStaleOrUncovered ? 'STALE_EVIDENCE' : 'STAGE_GATE_FAILED',
+        retryable: false,
+        failureClass: hasStaleOrUncovered ? 'evidence_invalid' : 'code_defect',
+        missingObligationIds: missingOrStale.map((o) => o.obligation_id),
+      },
+    )
   }
 
   const combined = await runCombinedCandidateVerification(
@@ -1933,6 +2552,37 @@ export async function reconcileWorkflowRootDelivery(
   if (!combined.ok) return combined
   const combinedVal = combined.value
   if (!combinedVal.ok) {
+    const authOrBudget = await checkRootAuthorityAndOwnerBudgetOnFailure(
+      claim,
+      precheckSnapshot,
+      now,
+      combinedVal.code,
+      combinedVal.detail,
+      combinedVal.metadata,
+    )
+    if (!authOrBudget.ok) return err(authOrBudget.error)
+    if (authOrBudget.value !== null) return ok(authOrBudget.value)
+
+    if (combinedVal.kind === 'auth_blocked') {
+      return recordRootVerificationBlockedWithLease(
+        claim,
+        precheckSnapshot,
+        combinedVal.code,
+        combinedVal.detail,
+        combinedVal.metadata,
+      )
+    }
+    if (combinedVal.kind === 'transient_infra') {
+      return recordRootVerificationDeferredWithLease(
+        claim,
+        precheckSnapshot,
+        nodes,
+        combinedVal.code,
+        combinedVal.detail,
+        now,
+        combinedVal.metadata,
+      )
+    }
     if (combinedVal.kind === 'blocked') {
       return recordRootVerificationBlockedWithLease(
         claim,
@@ -1945,45 +2595,17 @@ export async function reconcileWorkflowRootDelivery(
     const acceptanceForIntegration = [
       `修复并复验组合集成失败（${combinedVal.code}）：${combinedVal.detail.slice(0, 600)}`,
     ]
-    const spawned = await asRole('keel_control', (c) =>
-      spawnRootDeltaRepairInTx(
-        c,
-        claim,
-        precheckSnapshot,
-        nodes,
-        combinedVal.code,
-        combinedVal.detail,
-        acceptanceForIntegration,
-        now,
-        unlockDeltaToReady,
-        combinedVal.metadata,
-      ),
+    return executeRootDeltaRepairOrPause(
+      claim,
+      precheckSnapshot,
+      nodes,
+      combinedVal.code,
+      combinedVal.detail,
+      acceptanceForIntegration,
+      now,
+      unlockDeltaToReady,
+      combinedVal.metadata,
     )
-    if (!spawned.ok) {
-      if (spawned.error.kind === 'CONFLICT') return err(spawned.error)
-      const isNoProgress = spawned.error.detail.startsWith('INTEGRATION_CONFLICT_NO_PROGRESS:')
-      if (isNoProgress) {
-        return recordRootVerificationBlockedWithLease(
-          claim,
-          precheckSnapshot,
-          'INTEGRATION_CONFLICT_NO_PROGRESS',
-          spawned.error.detail,
-          combinedVal.metadata,
-        )
-      }
-      return ok({
-        kind: 'blocked',
-        code: spawned.error.kind,
-        detail: spawned.error.detail,
-      })
-    }
-    return ok({
-      kind: 'delta_spawned',
-      newGraphVersion: spawned.value.newGraphVersion,
-      deltaNodeKey: spawned.value.deltaNodeKey,
-      failureCode: combinedVal.code,
-      failureDetail: combinedVal.detail,
-    })
   }
 
   // 最终提交内容核查：若条款显式声明仓库交付文件但无法读取集成树或树中缺失，拒绝 PASSED
@@ -2013,42 +2635,28 @@ export async function reconcileWorkflowRootDelivery(
       const failureDetail = `集成提交 ${combinedVal.integratedCommit.slice(0, 7)} 缺少需求条款要求的交付文件：${missingFilesByObl
         .map(({ obl, missing }) => `[${obl.obligation_id}] ${missing.join(', ')}`)
         .join('；')}`
-      const spawned = await asRole('keel_control', (c) =>
-        spawnRootDeltaRepairInTx(
-          c,
-          claim,
-          precheckSnapshot,
-          nodes,
-          'MISSING_DELIVERABLE_FILES',
-          failureDetail,
-          missingFilesByObl.map(
-            ({ obl, missing }) =>
-              `[${obl.obligation_id}] 交付缺失文件 (${missing.join(', ')})：${obl.text}`,
-          ),
-          now,
-          unlockDeltaToReady,
-          {
-            integratedCommit: combinedVal.integratedCommit,
-            treeSha: combinedVal.treeSha,
-            contractDigest: combinedVal.contractDigest,
-          },
-        ),
-      )
-      if (!spawned.ok) {
-        if (spawned.error.kind === 'CONFLICT') return err(spawned.error)
-        return ok({
-          kind: 'blocked',
-          code: spawned.error.kind,
-          detail: spawned.error.detail,
-        })
-      }
-      return ok({
-        kind: 'delta_spawned',
-        newGraphVersion: spawned.value.newGraphVersion,
-        deltaNodeKey: spawned.value.deltaNodeKey,
-        failureCode: 'MISSING_DELIVERABLE_FILES',
+      return executeRootDeltaRepairOrPause(
+        claim,
+        precheckSnapshot,
+        nodes,
+        'MISSING_DELIVERABLE_FILES',
         failureDetail,
-      })
+        missingFilesByObl.map(
+          ({ obl, missing }) =>
+            `[${obl.obligation_id}] 交付缺失文件 (${missing.join(', ')})：${obl.text}`,
+        ),
+        now,
+        unlockDeltaToReady,
+        {
+          integratedCommit: combinedVal.integratedCommit,
+          treeSha: combinedVal.treeSha,
+          contractDigest: combinedVal.contractDigest,
+          errorKind: 'STAGE_GATE_FAILED',
+          retryable: false,
+          failureClass: 'code_defect',
+          missingObligationIds: missingFilesByObl.map(({ obl }) => obl.obligation_id),
+        },
+      )
     }
   }
 
@@ -2101,4 +2709,508 @@ export async function reconcileWorkflowRootDelivery(
   })
   if (!settled.ok) return settled
   return ok({ kind: 'passed', report, precheckSnapshot })
+}
+
+export interface PausedRootGateWakeResult {
+  readonly workflowId: string
+  readonly status: 'READY'
+  readonly action: 'root_verify_backoff_resumed' | 'root_gate_auto_resumed'
+  readonly detail: string
+}
+
+/**
+ * 在天问监督 Step A2 中恢复全归档但因暂态基础设施退避（到期）或旧版固定上限滞留的 PAUSED 工作流。
+ */
+export async function reconcilePausedRootVerificationWorkflowsInTx(
+  c: PoolClient,
+  now: string,
+  options: { readonly workflowId?: string; readonly repoId?: string } = {},
+): Promise<PausedRootGateWakeResult | null> {
+  const candidates = await c.query<{
+    id: string
+    repo_id: string
+    current_graph_version: number
+    last_error: string | null
+    autonomy_preset: string
+  }>(
+    `SELECT w.id, w.repo_id, w.current_graph_version, w.last_error, r.autonomy_preset
+     FROM managed_workflow w
+     JOIN repo r ON r.id = w.repo_id
+     WHERE w.status='PAUSED'
+       AND w.lease_token IS NULL
+       AND w.current_graph_version > 0
+       AND ($1::uuid IS NULL OR w.id=$1)
+       AND ($2::uuid IS NULL OR w.repo_id=$2)
+       AND (
+         starts_with(COALESCE(w.last_error, ''), $3)
+         OR COALESCE(w.last_error, '') LIKE '%ROOT_DELTA_REPAIR_LIMIT%'
+       )
+       AND EXISTS (
+         SELECT 1 FROM managed_workflow_node n
+         WHERE n.workflow_id=w.id AND n.graph_version=w.current_graph_version
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM managed_workflow_node n
+         WHERE n.workflow_id=w.id AND n.graph_version=w.current_graph_version
+           AND n.status <> 'ARCHIVED'
+       )
+     ORDER BY w.updated_at ASC
+     LIMIT 16`,
+    [options.workflowId ?? null, options.repoId ?? null, ROOT_VERIFY_TRANSIENT_PREFIX],
+  )
+
+  for (const wf of candidates.rows) {
+    if (wf.last_error === null || isManualPauseError(wf.last_error)) continue
+
+    const isTransient = wf.last_error.startsWith(ROOT_VERIFY_TRANSIENT_PREFIX)
+    const isLegacyBudgetMisclassified = wf.last_error.includes('ROOT_DELTA_REPAIR_LIMIT') && wf.last_error.startsWith('BUDGET_EXCEEDED:')
+    const isHighAutonomyLimit =
+      wf.autonomy_preset === 'high_autonomy' && wf.last_error.startsWith(ROOT_DELTA_REPAIR_LIMIT_PREFIX)
+
+    if (!isTransient && !isLegacyBudgetMisclassified && !isHighAutonomyLimit) continue
+
+    const lockedWf = (
+      await c.query<ManagedWorkflow>(
+        'SELECT * FROM managed_workflow WHERE id=$1 FOR UPDATE SKIP LOCKED',
+        [wf.id],
+      )
+    ).rows[0]
+    if (
+      lockedWf === undefined ||
+      lockedWf.status !== 'PAUSED' ||
+      lockedWf.lease_token !== null ||
+      lockedWf.last_error === null ||
+      isManualPauseError(lockedWf.last_error)
+    ) {
+      continue
+    }
+
+    const policies = await readRepoDelegationPoliciesInTx(c, lockedWf.repo_id)
+    const usage = await readRootWorkflowBudgetUsageInTx(c, { workflowId: lockedWf.id, now })
+    const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+      hardDeadlineAt: usage.ownerHardDeadlineAt,
+    })
+    if (
+      caps.budgetedPolicyRevokedWithoutActive === true ||
+      caps.policyRevokedWithoutActive === true
+    ) {
+      continue
+    }
+    if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) continue
+
+    if (isTransient) {
+      const deferredEv = (
+        await c.query<{ payload: Record<string, unknown> }>(
+          `SELECT payload FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationDeferred'
+           ORDER BY seq DESC LIMIT 1`,
+          [lockedWf.id],
+        )
+      ).rows[0]
+      const retryAtRaw =
+        typeof deferredEv?.payload.next_retry_at === 'string' ? deferredEv.payload.next_retry_at : null
+      if (retryAtRaw !== null) {
+        const retryAtMs = Date.parse(retryAtRaw)
+        const nowMs = Date.parse(now)
+        if (Number.isFinite(retryAtMs) && Number.isFinite(nowMs) && retryAtMs > nowMs) {
+          continue
+        }
+      }
+      assertManagedWorkflowStatusTransition('PAUSED', 'READY', 'WorkflowRetry')
+      await c.query(
+        `UPDATE managed_workflow
+         SET status='READY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
+         WHERE id=$1`,
+        [lockedWf.id, now],
+      )
+      await workflowEvent(c, lockedWf.id, 'ManagedWorkflowRootGateAutoResumed', {
+        graphVersion: lockedWf.current_graph_version,
+        reason: 'root_verify_transient_backoff_elapsed',
+      })
+      await workflowEvent(c, lockedWf.id, 'ManagedWorkflowStatusChanged', {
+        from: 'PAUSED',
+        to: 'READY',
+        action: 'root_verify_backoff_resumed',
+        error: null,
+      })
+      return {
+        workflowId: lockedWf.id,
+        status: 'READY',
+        action: 'root_verify_backoff_resumed',
+        detail: `根验证基础设施暂障退避到期，自动恢复 READY 等待重观测`,
+      }
+    }
+
+    const alreadyAutoResumed = (
+      await c.query(
+        `SELECT 1 FROM managed_workflow_event
+         WHERE workflow_id=$1
+           AND type='ManagedWorkflowRootGateAutoResumed'
+           AND (payload->>'graphVersion')::int = $2
+           AND payload->>'reason' = 'legacy_root_delta_repair_limit_resumed'
+         LIMIT 1`,
+        [lockedWf.id, lockedWf.current_graph_version],
+      )
+    ).rowCount
+    if ((alreadyAutoResumed ?? 0) > 0) continue
+
+    assertManagedWorkflowStatusTransition('PAUSED', 'READY', 'WorkflowRetry')
+    await c.query(
+      `UPDATE managed_workflow
+       SET status='READY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
+       WHERE id=$1`,
+      [lockedWf.id, now],
+    )
+    await workflowEvent(c, lockedWf.id, 'ManagedWorkflowRootGateAutoResumed', {
+      graphVersion: lockedWf.current_graph_version,
+      reason: 'legacy_root_delta_repair_limit_resumed',
+      previousError: lockedWf.last_error,
+    })
+    await workflowEvent(c, lockedWf.id, 'ManagedWorkflowStatusChanged', {
+      from: 'PAUSED',
+      to: 'READY',
+      action: 'root_gate_auto_resumed',
+      error: null,
+    })
+    return {
+      workflowId: lockedWf.id,
+      status: 'READY',
+      action: 'root_gate_auto_resumed',
+      detail: `全归档存量暂停工作流自动解除旧固定轮次滞留并恢复根门重验`,
+    }
+  }
+
+  return null
+}
+
+export interface StalledRootSupervisorResult {
+  readonly kind: 'rescued' | 'escalated' | 'cooldown'
+  readonly workflowId: string
+  readonly status: 'READY' | 'PAUSED' | 'WAITING_HUMAN' | 'FAILED'
+  readonly action: string
+  readonly detail: string
+}
+
+/**
+ * 在 `high_autonomy` 下由天问监督对重复无进展或连续暂障耗尽的根验证暂停单进行策略切换或干净终止。
+ */
+export async function reconcileStalledRootVerificationWithTianwen(
+  deps: {
+    readonly decide?: ManagedTicketDecisionRunner
+    readonly allowedProfiles?: readonly string[]
+  },
+  now: string,
+  options: { readonly repoId?: string } = {},
+): Promise<StalledRootSupervisorResult | null> {
+  if (deps.decide === undefined) return null
+  const decideFn = deps.decide
+
+  const candidate = await asRole('keel_control', async (c) => {
+    const rows = (
+      await c.query<{
+        id: string
+        repo_id: string
+        current_graph_version: number
+        last_error: string | null
+        request: string
+        local_path: string | null
+      }>(
+        `SELECT w.id, w.repo_id, w.current_graph_version, w.last_error, w.request, r.local_path
+         FROM managed_workflow w
+         JOIN repo r ON r.id = w.repo_id
+         WHERE w.status='PAUSED'
+           AND w.lease_token IS NULL
+           AND w.current_graph_version > 0
+           AND r.autonomy_preset='high_autonomy'
+           AND ($1::uuid IS NULL OR w.repo_id=$1)
+           AND (
+             starts_with(COALESCE(w.last_error, ''), $2)
+             OR starts_with(COALESCE(w.last_error, ''), $3)
+             OR starts_with(COALESCE(w.last_error, ''), $4)
+           )
+           AND EXISTS (
+             SELECT 1 FROM managed_workflow_node n
+             WHERE n.workflow_id=w.id AND n.graph_version=w.current_graph_version
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM managed_workflow_node n
+             WHERE n.workflow_id=w.id AND n.graph_version=w.current_graph_version
+               AND n.status <> 'ARCHIVED'
+           )
+         ORDER BY w.updated_at ASC
+         LIMIT 8`,
+        [
+          options.repoId ?? null,
+          ROOT_VERIFY_NO_PROGRESS_PREFIX,
+          'INTEGRATION_CONFLICT_NO_PROGRESS:',
+          ROOT_VERIFY_INFRA_EXHAUSTED_PREFIX,
+        ],
+      )
+    ).rows
+
+    for (const row of rows) {
+      if (row.last_error === null || isManualPauseError(row.last_error)) continue
+      const locked = (
+        await c.query<ManagedWorkflow>(
+          'SELECT * FROM managed_workflow WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [row.id],
+        )
+      ).rows[0]
+      if (locked === undefined || locked.status !== 'PAUSED' || locked.lease_token !== null) continue
+
+      const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+      const usage = await readRootWorkflowBudgetUsageInTx(c, { workflowId: locked.id, now })
+      const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+        hardDeadlineAt: usage.ownerHardDeadlineAt,
+      })
+      if (caps.budgetedPolicyRevokedWithoutActive === true || caps.policyRevokedWithoutActive === true) {
+        continue
+      }
+      if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) continue
+
+      const switchRows = (
+        await c.query<{ seq: number; payload: Record<string, unknown> }>(
+          `SELECT seq, payload FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowRootStrategySwitched'
+           ORDER BY seq ASC`,
+          [locked.id],
+        )
+      ).rows
+      if (switchRows.length >= MAX_ROOT_STRATEGY_SWITCHES) {
+        const exhaustedReason = `ROOT_VERIFY_STALLED_EXHAUSTED: 已达根验证策略切换上限（${switchRows.length}/${MAX_ROOT_STRATEGY_SWITCHES}），无法继续自动切换`
+        assertManagedWorkflowStatusTransition('PAUSED', 'FAILED', 'SupervisorWorkflowFailed')
+        await c.query(
+          `UPDATE managed_workflow
+           SET status='FAILED', last_error=$2, lease_token=NULL, lease_until=NULL, updated_at=$3
+           WHERE id=$1`,
+          [locked.id, exhaustedReason, now],
+        )
+        await workflowEvent(c, locked.id, 'ManagedWorkflowStatusChanged', {
+          from: 'PAUSED',
+          to: 'FAILED',
+          action: 'root_strategy_exhausted',
+          error: exhaustedReason,
+        })
+        await enqueueManagedWorkflowWriteback(c, {
+          workflowId: locked.id,
+          event: 'failed',
+          state: 'FAILED',
+          now,
+          reason: exhaustedReason,
+        })
+        return { kind: 'exhausted' as const, workflowId: locked.id, detail: exhaustedReason }
+      }
+
+      const recentEvents = (
+        await c.query<{ seq: number; type: string; payload: Record<string, unknown> }>(
+          `SELECT seq, type, payload FROM managed_workflow_event
+           WHERE workflow_id=$1
+             AND type IN ('ManagedWorkflowRootVerificationFailed','ManagedWorkflowRootVerificationDeferred','ManagedWorkflowDeltaRepairSpawned','ManagedWorkflowRootStrategySwitched')
+           ORDER BY seq DESC LIMIT 12`,
+          [locked.id],
+        )
+      ).rows
+
+      return {
+        kind: 'ready_for_decide' as const,
+        workflow: locked,
+        localPath: row.local_path ?? '',
+        recentEvents,
+      }
+    }
+    return null
+  })
+
+  if (candidate === null) return null
+  if (candidate.kind === 'exhausted') {
+    return {
+      kind: 'escalated',
+      workflowId: candidate.workflowId,
+      status: 'FAILED',
+      action: 'root_strategy_exhausted',
+      detail: candidate.detail,
+    }
+  }
+
+  const wf = candidate.workflow
+  const summaryText = canonicalJson({
+    workflow_id: wf.id,
+    graph_version: wf.current_graph_version,
+    status: wf.status,
+    last_error: wf.last_error,
+    request_excerpt: wf.request.slice(0, 600),
+    recent_root_events: candidate.recentEvents.map((e) => ({ type: e.type, payload: e.payload })),
+  })
+  const section: ContextSection = {
+    id: 'root_verification_stall',
+    source_ref: `artifact:workflow:${wf.id}`,
+    source_kind: 'artifact',
+    priority: 'required',
+    content: summaryText,
+    tokens: Math.ceil(summaryText.length / 4),
+  }
+  const context: Context = {
+    context_id: `root-stall:${wf.id}:${wf.current_graph_version}`,
+    recipe_id: 'root-verification-supervisor',
+    recipe_version: '1.0',
+    sections: [section],
+    total_tokens: section.tokens,
+    dropped: [],
+  }
+
+  const runResult = await runTianwenDecisionWithFailover({
+    decide: decideFn,
+    attemptId: randomUUID(),
+    taskId: wf.id,
+    repoId: wf.repo_id,
+    workspacePath: candidate.localPath,
+    context,
+    nowIso: now,
+    allowedProfiles: deps.allowedProfiles ?? [],
+    failoverPolicy: DEFAULT_TIANWEN_FAILOVER_POLICY,
+    enableLeaseRenewal: false,
+    feedbackSourceRef: 'control:root-verification:validation-feedback',
+  })
+
+  if (!runResult.outcome.ok || runResult.decision === null) {
+    return {
+      kind: 'cooldown',
+      workflowId: wf.id,
+      status: 'PAUSED',
+      action: 'root_strategy_decide_failed',
+      detail: runResult.validationErrorDetail ?? '天问根验证监督诊断调用失败',
+    }
+  }
+
+  const decision = runResult.decision
+  const plan = decision.supervision_plan
+  const recAction = plan?.recommended_action
+  const guidance = (plan?.guidance ?? decision.rationale).slice(0, 2000)
+
+  return asRole('keel_control', async (c) => {
+    const locked = (
+      await c.query<ManagedWorkflow>(
+        'SELECT * FROM managed_workflow WHERE id=$1 FOR UPDATE',
+        [wf.id],
+      )
+    ).rows[0]
+    if (
+      locked === undefined ||
+      locked.status !== 'PAUSED' ||
+      locked.current_graph_version !== wf.current_graph_version ||
+      locked.last_error !== wf.last_error
+    ) {
+      return null
+    }
+
+    if (
+      recAction === 'escalate_human' ||
+      decision.recommendation === 'defer' ||
+      plan?.fault_class === 'business_or_redline_stop'
+    ) {
+      const reason = `ROOT_VERIFY_ESCALATED: ${guidance}`
+      assertManagedWorkflowStatusTransition('PAUSED', 'WAITING_HUMAN', 'AggregateWaitingHuman')
+      await c.query(
+        `UPDATE managed_workflow
+         SET status='WAITING_HUMAN', last_error=$2, lease_token=NULL, lease_until=NULL, updated_at=$3
+         WHERE id=$1`,
+        [locked.id, reason, now],
+      )
+      await workflowEvent(c, locked.id, 'ManagedWorkflowRootStrategySwitched', {
+        graphVersion: locked.current_graph_version,
+        strategy: 'escalate_human',
+        recommendedAction: recAction ?? 'escalate_human',
+        repairGuidance: guidance,
+      })
+      await workflowEvent(c, locked.id, 'ManagedWorkflowStatusChanged', {
+        from: 'PAUSED',
+        to: 'WAITING_HUMAN',
+        action: 'root_strategy_escalate_human',
+        error: reason,
+      })
+      return {
+        kind: 'escalated' as const,
+        workflowId: locked.id,
+        status: 'WAITING_HUMAN' as const,
+        action: 'root_strategy_escalate_human',
+        detail: reason,
+      }
+    }
+
+    if (
+      recAction === 'terminate_failed' ||
+      recAction === 'isolate_cancel' ||
+      decision.recommendation === 'reject'
+    ) {
+      const reason = `ROOT_VERIFY_UNRECOVERABLE: ${guidance}`
+      assertManagedWorkflowStatusTransition('PAUSED', 'FAILED', 'SupervisorWorkflowFailed')
+      await c.query(
+        `UPDATE managed_workflow
+         SET status='FAILED', last_error=$2, lease_token=NULL, lease_until=NULL, updated_at=$3
+         WHERE id=$1`,
+        [locked.id, reason, now],
+      )
+      await workflowEvent(c, locked.id, 'ManagedWorkflowRootStrategySwitched', {
+        graphVersion: locked.current_graph_version,
+        strategy: 'terminate_failed',
+        recommendedAction: recAction ?? 'terminate_failed',
+        repairGuidance: guidance,
+      })
+      await workflowEvent(c, locked.id, 'ManagedWorkflowStatusChanged', {
+        from: 'PAUSED',
+        to: 'FAILED',
+        action: 'root_strategy_terminate_failed',
+        error: reason,
+      })
+      await enqueueManagedWorkflowWriteback(c, {
+        workflowId: locked.id,
+        event: 'failed',
+        state: 'FAILED',
+        now,
+        reason,
+      })
+      return {
+        kind: 'escalated' as const,
+        workflowId: locked.id,
+        status: 'FAILED' as const,
+        action: 'root_strategy_terminate_failed',
+        detail: reason,
+      }
+    }
+
+    const isReobserve =
+      recAction === 'reobserve_checks' ||
+      recAction === 'reverify' ||
+      (recAction === undefined && decision.recommendation === 'approve')
+    const strategy = isReobserve ? 'reobserve_root_gate' : 'guided_repair'
+    const actionName = isReobserve ? 'root_strategy_reobserve' : 'root_strategy_guided_repair'
+
+    assertManagedWorkflowStatusTransition('PAUSED', 'READY', 'WorkflowRetry')
+    await c.query(
+      `UPDATE managed_workflow
+       SET status='READY', last_error=NULL, lease_token=NULL, lease_until=NULL, updated_at=$2
+       WHERE id=$1`,
+      [locked.id, now],
+    )
+    await workflowEvent(c, locked.id, 'ManagedWorkflowRootStrategySwitched', {
+      graphVersion: locked.current_graph_version,
+      strategy,
+      recommendedAction: recAction ?? (isReobserve ? 'reobserve_checks' : 'rework'),
+      repairGuidance: guidance,
+    })
+    await workflowEvent(c, locked.id, 'ManagedWorkflowStatusChanged', {
+      from: 'PAUSED',
+      to: 'READY',
+      action: actionName,
+      error: null,
+      strategy,
+    })
+    return {
+      kind: 'rescued' as const,
+      workflowId: locked.id,
+      status: 'READY' as const,
+      action: actionName,
+      detail: guidance,
+    }
+  })
 }

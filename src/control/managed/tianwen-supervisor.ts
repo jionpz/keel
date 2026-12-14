@@ -103,6 +103,7 @@ import {
   decideFailoverAction,
   type TianwenFailoverPolicy,
 } from './tianwen-failover-policy.js'
+import { reconcileStalledRootVerificationWithTianwen } from './workflow-root-verification.js'
 import { runTianwenDecisionWithFailover } from './tianwen-runner.js'
 import { validateTicketPackage } from './ticket-protocol.js'
 import { workflowNodeForTicketInTx } from './ticket-scope.js'
@@ -200,6 +201,29 @@ export async function tickTianwenSupervisor(
       status: hotspotOutcome.status,
       detail: hotspotOutcome.detail,
     })
+  }
+
+  // Step A4: high_autonomy 下对重复无进展/暂障耗尽的全归档根门暂停单由天问切换策略（#547）
+  if (options.taskId === undefined && deps.decide !== undefined) {
+    const rootStallOutcome = await reconcileStalledRootVerificationWithTianwen(
+      {
+        decide: deps.decide,
+        ...(deps.allowedProfiles === undefined ? {} : { allowedProfiles: deps.allowedProfiles }),
+      },
+      nowFn(),
+      {
+        ...(options.repoId === undefined ? {} : { repoId: options.repoId }),
+      },
+    )
+    if (rootStallOutcome !== null) {
+      return ok({
+        kind: rootStallOutcome.kind,
+        workflowId: rootStallOutcome.workflowId,
+        action: rootStallOutcome.action,
+        status: rootStallOutcome.status,
+        detail: rootStallOutcome.detail,
+      })
+    }
   }
 
   // Step B: 扫描非正常推进/非人工暂停/无活跃 DecisionRequest 的异常任务（SQL 下推 + 公平有界可续扫）

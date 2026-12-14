@@ -359,6 +359,7 @@ export interface ManagedWorkflowTickResult {
     | 'waiting'
     | 'plan_required'
     | 'plan_backoff'
+    | 'root_verify_backoff'
     | 'plan_failed'
     | 'plan_rejected'
     | 'context_budget'

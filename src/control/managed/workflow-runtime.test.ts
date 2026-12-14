@@ -16,7 +16,7 @@ import { runProjectChecks } from '../../execution/project-verification.js'
 import { asOwner, asOwnerTx, asRole, closePool, getPool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import { GitWorkspace, managedBaselineBranch } from '../../fact/git-workspace.js'
-import type { DelegationPolicyVersion, JstackRoutePlan } from '../../generated/managed.js'
+import type { DelegationPolicyVersion, JstackRoutePlan, TianwenDecision } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { MANAGED_STAGE_CLEANUP_MS } from '../../shared/managed-limits.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
@@ -26,7 +26,9 @@ import { claimActionOutbox, enqueueActionIntent, issuePermit, retryAction } from
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { answerCheckReobservation, requestCheckReobservation } from './check-recovery.js'
 import { listCheckEvidence } from './check-store.js'
-import { answerManagedTicketDecision, recordDelegationPolicy } from './decision-store.js'
+import { answerManagedTicketDecision, recordDelegationPolicy, revokeDelegationPolicy } from './decision-store.js'
+import { publishHighAutonomyPolicy } from './autonomy-policy.js'
+import { tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { computeStagePolicyDigest } from './execution-identity.js'
 import { inspectWork } from './inspect-work.js'
 import { resolveManagedPrDecision } from './pr-decision-control.js'
@@ -338,13 +340,14 @@ async function seedWorkflow(
 
 async function tickUntil(
   workflowId: string,
-  worker: ManagedTicketWorker,
+  worker: ManagedWorkflowWorker,
   predicate: (result: ManagedWorkflowTickResult) => boolean,
   maxTicks = 40,
+  options: { readonly now?: string } = {},
 ): Promise<ManagedWorkflowTickResult[]> {
   const results: ManagedWorkflowTickResult[] = []
   for (let index = 0; index < maxTicks; index += 1) {
-    const ticked = await tickManagedWorkflow(worker, workflowId)
+    const ticked = await tickManagedWorkflow(worker, workflowId, options)
     if (!ticked.ok) throw new Error(ticked.error.detail)
     if (ticked.value === null) break
     results.push(ticked.value)
@@ -6636,5 +6639,695 @@ describe('managed ingress remote mirror baseline', () => {
     expect(oosProj.value.workflow.last_error).toContain('DEPENDENCY_CONFLICT_OUT_OF_SCOPE')
     expect(leaf1.node_key).toBe('ticket-1')
     expect(leaf2.node_key).toBe('ticket-2')
+  })
+
+  it('#547 / #556 根验证结构化分类：同文案按暂障退避自动重观测、真实缺陷派修与撤销授权阻断分流', async () => {
+    const SHARED_PROSE = 'external root verification service returned anomalous payload'
+    const basePlan = fixtureRoutePlan('S', 1)
+    const t0 = '2026-12-10T10:00:00.000Z'
+    const tBeforeBackoff = '2026-12-10T10:00:03.000Z'
+    const tAfterBackoff = '2026-12-10T10:00:06.000Z'
+
+    // 路径 1：HARNESS_UNAVAILABLE（retryable transient）-> 退避暂停 -> 普通 non-inline serve 到期自动重观测收敛 DONE（0 额外修复票）
+    const seededTransient = await seedWorkflow(basePlan, {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5471',
+    })
+    let transientHealthy = false
+    const transientWorker: ManagedWorkflowWorker = {
+      ...obligationVerifyingWorker(happyWorker()),
+      verifyRootIntegration: async () =>
+        transientHealthy ? ok(undefined) : err(makeError('HARNESS_UNAVAILABLE', SHARED_PROSE)),
+    }
+    const deferredTicks = await tickUntil(
+      seededTransient.workflowId,
+      transientWorker,
+      (r) => r.status === 'PAUSED' && r.action === 'root_verify_backoff',
+      20,
+      { now: t0 },
+    )
+    expect(deferredTicks.at(-1)).toMatchObject({
+      workflowId: seededTransient.workflowId,
+      status: 'PAUSED',
+      action: 'root_verify_backoff',
+    })
+
+    const projDeferred = await getManagedWorkflowProjection(seededTransient.workflowId)
+    if (!projDeferred.ok) throw new Error(projDeferred.error.detail)
+    expect(projDeferred.value.nodes).toHaveLength(1)
+    expect(projDeferred.value.workflow.last_error).toContain('ROOT_VERIFY_TRANSIENT:')
+    expect(projDeferred.value.rootVerification).toMatchObject({
+      status: 'DEFERRED',
+      failure_class: 'transient_infra',
+      responsibility: 'service',
+    })
+
+    const inspectDeferred = await inspectWork(`workflow:${seededTransient.workflowId}`)
+    expect(inspectDeferred.ok).toBe(true)
+    if (
+      inspectDeferred.ok &&
+      'managed' in inspectDeferred.value &&
+      inspectDeferred.value.kind === 'workflow' &&
+      'root_verification' in inspectDeferred.value.managed.evidence
+    ) {
+      expect(inspectDeferred.value.managed.evidence.root_verification).toMatchObject({
+        status: 'DEFERRED',
+        failure_code: 'ROOT_VERIFY_TRANSIENT',
+        failure_class: 'transient_infra',
+        responsibility: 'service',
+      })
+      expect(inspectDeferred.value.managed.evidence.root_verification?.next_retry_at).toBeTruthy()
+    } else {
+      throw new Error('expected inspectWork workflow result with root_verification')
+    }
+
+    // 退避窗内普通 non-inline serve tick 返回 null（不提前重跑也不多开修复票）
+    const beforeDue = await tickManagedWorkflow(transientWorker, undefined, {
+      inlineTicket: false,
+      now: tBeforeBackoff,
+    })
+    expect(beforeDue).toEqual(ok(null))
+
+    // 暂障恢复且退避到期后，普通 non-inline serve tick 自动认领并重验通过 -> DONE
+    transientHealthy = true
+    const afterDue = await tickManagedWorkflow(transientWorker, undefined, {
+      inlineTicket: false,
+      now: tAfterBackoff,
+    })
+    expect(afterDue).toMatchObject({
+      ok: true,
+      value: { workflowId: seededTransient.workflowId, status: 'DONE' },
+    })
+    const projDoneTransient = await getManagedWorkflowProjection(seededTransient.workflowId)
+    if (!projDoneTransient.ok) throw new Error(projDoneTransient.error.detail)
+    expect(projDoneTransient.value.nodes).toHaveLength(1)
+
+    // 路径 2：同错误文案 + STAGE_GATE_FAILED -> 真实代码缺陷派生 delta-repair-r1 -> DONE
+    const seededDefect = await seedWorkflow(basePlan, {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5472',
+    })
+    let defectFixed = false
+    let defectHookCalls = 0
+    const defectWorker: ManagedWorkflowWorker = {
+      ...obligationVerifyingWorker(happyWorker()),
+      verifyRootIntegration: async () => {
+        defectHookCalls += 1
+        if (defectHookCalls === 1 || !defectFixed) {
+          defectFixed = true
+          return err(makeError('STAGE_GATE_FAILED', SHARED_PROSE))
+        }
+        return ok(undefined)
+      },
+    }
+    const defectTrace = await tickUntil(
+      seededDefect.workflowId,
+      defectWorker,
+      (r) => r.status === 'DONE',
+      25,
+      { now: t0 },
+    )
+    expect(defectTrace.at(-1)?.status).toBe('DONE')
+    const projDefect = await getManagedWorkflowProjection(seededDefect.workflowId)
+    if (!projDefect.ok) throw new Error(projDefect.error.detail)
+    expect(projDefect.value.nodes.map((n) => n.node_key).sort()).toEqual([
+      'delta-repair-r1',
+      'ticket-1',
+    ])
+    expect(projDefect.value.rootVerification?.status).toBe('PASSED')
+
+    // 路径 3：同错误文案 + 委托策略已撤销 -> 立即阻断 AUTH_BLOCKED（0 退避/0 修复票），重建策略后可 retry 收敛
+    const seededRevoked = await seedWorkflow(basePlan, {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5473',
+    })
+    const initialPolicy = fixtureDeliveryPolicy(seededRevoked.repoId)
+    expect(await recordDelegationPolicy(initialPolicy)).toMatchObject({ ok: true })
+    expect(
+      await revokeDelegationPolicy(initialPolicy.id, 'owner', 'revoke for 547 auth test', t0),
+    ).toMatchObject({ ok: true })
+
+    let allowAuthRetryPass = false
+    const authBlockedWorker: ManagedWorkflowWorker = {
+      ...obligationVerifyingWorker(happyWorker()),
+      verifyRootIntegration: async () =>
+        allowAuthRetryPass ? ok(undefined) : err(makeError('STAGE_GATE_FAILED', SHARED_PROSE)),
+    }
+    const authPausedTrace = await tickUntil(
+      seededRevoked.workflowId,
+      authBlockedWorker,
+      (r) => r.status === 'PAUSED',
+      20,
+      { now: t0 },
+    )
+    expect(authPausedTrace.at(-1)?.status).toBe('PAUSED')
+    const projAuthPaused = await getManagedWorkflowProjection(seededRevoked.workflowId)
+    if (!projAuthPaused.ok) throw new Error(projAuthPaused.error.detail)
+    expect(projAuthPaused.value.workflow.last_error).toContain('AUTH_BLOCKED:')
+    expect(projAuthPaused.value.nodes).toHaveLength(1)
+    expect(projAuthPaused.value.rootVerification).toMatchObject({
+      status: 'FAILED',
+      failure_code: 'AUTH_BLOCKED',
+      failure_class: 'auth_blocked',
+      responsibility: 'owner',
+    })
+
+    // 策略未恢复前禁止显式 retry
+    expect(await retryManagedWorkflow(seededRevoked.workflowId, undefined, { now: tAfterBackoff })).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+
+    // 重新授权后显式 retry 仅重验根门并收敛 DONE
+    const replacementPolicy: DelegationPolicyVersion = {
+      ...fixtureDeliveryPolicy(seededRevoked.repoId),
+      id: randomUUID(),
+      policy_id: 'fixture-delivery-renewed',
+      version: 1,
+      valid_from: tAfterBackoff,
+      approved_at: tAfterBackoff,
+      created_at: tAfterBackoff,
+    }
+    expect(await recordDelegationPolicy(replacementPolicy)).toMatchObject({ ok: true })
+    allowAuthRetryPass = true
+    expect(await retryManagedWorkflow(seededRevoked.workflowId, undefined, { now: tAfterBackoff })).toMatchObject({
+      ok: true,
+      value: { workflowId: seededRevoked.workflowId, status: 'READY', retriedNodes: [] },
+    })
+    const authDoneTick = await tickManagedWorkflow(authBlockedWorker, undefined, {
+      inlineTicket: false,
+      now: tAfterBackoff,
+    })
+    expect(authDoneTick).toMatchObject({
+      ok: true,
+      value: { workflowId: seededRevoked.workflowId, status: 'DONE' },
+    })
+  })
+
+  it('#547 真实缺陷第 4 次仍有进展继续派修 vs 重复无进展由天问切换策略与安全终止', async () => {
+    const basePlan = fixtureRoutePlan('S', 1)
+    const now = '2026-12-10T11:00:00.000Z'
+
+    // 路径 A：high_autonomy 连续 4 次不同故障（每轮有新进展），第 5 次通过 -> 成功派生 delta-repair-r4 并收敛 DONE
+    const seededProgress = await seedWorkflow(basePlan, {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5474',
+    })
+    await asOwner((c) =>
+      c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [
+        seededProgress.repoId,
+      ]),
+    )
+    const haPolA = await publishHighAutonomyPolicy({
+      projectId: seededProgress.repoId,
+      owner: 'owner-547',
+      now,
+      maxAttempts: 40,
+    })
+    if (!haPolA.ok) throw new Error(haPolA.error.detail)
+
+    let progressAttempt = 0
+    const progressWorker: ManagedWorkflowWorker = {
+      ...obligationVerifyingWorker(happyWorker()),
+      verifyRootIntegration: async () => {
+        progressAttempt += 1
+        if (progressAttempt <= 4) {
+          return err(
+            makeError('STAGE_GATE_FAILED', `distinct regression defect phase-${progressAttempt}`),
+          )
+        }
+        return ok(undefined)
+      },
+    }
+    const progressTrace = await tickUntil(
+      seededProgress.workflowId,
+      progressWorker,
+      (r) => r.status === 'DONE',
+      60,
+      { now },
+    )
+    const projProgress = await getManagedWorkflowProjection(seededProgress.workflowId)
+    if (!projProgress.ok) throw new Error(projProgress.error.detail)
+    if (progressTrace.at(-1)?.status !== 'DONE') {
+      throw new Error(
+        `progressTrace ended at ${progressTrace.at(-1)?.status} (${progressTrace.at(-1)?.action}): last_error=${projProgress.value.workflow.last_error} root=${JSON.stringify(projProgress.value.rootVerification)}`,
+      )
+    }
+    expect(progressTrace.at(-1)?.status).toBe('DONE')
+    expect(projProgress.value.nodes.map((n) => n.node_key).sort()).toEqual([
+      'delta-repair-r1',
+      'delta-repair-r2',
+      'delta-repair-r3',
+      'delta-repair-r4',
+      'ticket-1',
+    ])
+    expect(projProgress.value.rootVerification?.status).toBe('PASSED')
+
+    // 路径 B1：重复无进展直接收敛 ROOT_VERIFY_NO_PROGRESS -> 天问切换策略 guided_repair -> 指导 r2 收敛 DONE
+    const seededNoProg = await seedWorkflow(basePlan, {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5475',
+    })
+    await asOwner((c) =>
+      c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [
+        seededNoProg.repoId,
+      ]),
+    )
+    const haPolB = await publishHighAutonomyPolicy({
+      projectId: seededNoProg.repoId,
+      owner: 'owner-547',
+      now,
+      maxAttempts: 40,
+    })
+    if (!haPolB.ok) throw new Error(haPolB.error.detail)
+
+    let guidedFixed = false
+    let noProgVerifyCalls = 0
+    let seenGuidancePrompt = false
+    const guidedBase = obligationVerifyingWorker(happyWorker())
+    const noProgWorker: ManagedWorkflowWorker = {
+      ...guidedBase,
+      run: async (input) => {
+        if (input.package.ticket.id.includes('DELTA-2')) {
+          seenGuidancePrompt =
+            input.package.ticket.description?.includes('修正集成导出签名') === true
+          guidedFixed = true
+        }
+        return guidedBase.run(input)
+      },
+      verifyRootIntegration: async () => {
+        noProgVerifyCalls += 1
+        if (guidedFixed) return ok(undefined)
+        return err(makeError('STAGE_GATE_FAILED', 'persistent identical root defect'))
+      },
+    }
+    const noProgTrace = await tickUntil(
+      seededNoProg.workflowId,
+      noProgWorker,
+      (r) => r.status === 'PAUSED',
+      25,
+      { now },
+    )
+    expect(noProgTrace.at(-1)?.status).toBe('PAUSED')
+    const projNoProg = await getManagedWorkflowProjection(seededNoProg.workflowId)
+    if (!projNoProg.ok) throw new Error(projNoProg.error.detail)
+    expect(noProgVerifyCalls).toBe(2)
+    expect(projNoProg.value.workflow.last_error).toContain('ROOT_VERIFY_NO_PROGRESS:')
+    expect(projNoProg.value.nodes.map((n) => n.node_key).sort()).toEqual([
+      'delta-repair-r1',
+      'ticket-1',
+    ])
+    expect(projNoProg.value.rootVerification).toMatchObject({
+      status: 'FAILED',
+      failure_code: 'ROOT_VERIFY_NO_PROGRESS',
+      used_repair_rounds: 1,
+      responsibility: 'tianwen_supervisor',
+    })
+
+    const decideGuided: NonNullable<Parameters<typeof tickTianwenSupervisor>[0]['decide']> = async () => ({
+      ok: true,
+      value: {
+        usage: ZERO_USAGE,
+        output: {
+          recommendation: 'approve',
+          operator_summary: '改用天问指导策略重新生成 delta repair 修复根本缺陷',
+          rationale: '连续两次同一报错无新进展，切换 guided_repair 明确修复目标',
+          basis_refs: [{ kind: 'delegation_policy', id: haPolB.value.id, version: haPolB.value.version }],
+          assumptions: ['在限定 scope 内执行最小指导修复'],
+          alternatives: ['直接失败退出'],
+          unresolved_conflicts: [],
+          missing_authority: [],
+          validation_plan: '重新运行根集成验证',
+          rollback_plan: '保留原已归档提交',
+          supervision_plan: {
+            fault_class: 'repeated_ci_failure',
+            root_cause_code: 'root.verify.no_progress',
+            diagnosis: 'r1 未消除同一根级断言失败，需要定向修复指令',
+            recommended_action: 'rework',
+            guidance: '修正集成导出签名后再触发根验证',
+            expected_effect: '生成 delta-repair-r2 并通过根验证',
+            rescue_budget: { max_rescue_attempts: 2, max_extra_stage_attempts: 1 },
+            rollback_method: '保留 baseline_commit',
+          },
+        } satisfies TianwenDecision,
+      },
+    })
+    const supGuided = await tickTianwenSupervisor(
+      { decide: decideGuided },
+      { repoId: seededNoProg.repoId },
+    )
+    expect(supGuided).toMatchObject({
+      ok: true,
+      value: {
+        kind: 'rescued',
+        workflowId: seededNoProg.workflowId,
+        status: 'READY',
+        action: 'root_strategy_guided_repair',
+      },
+    })
+    const guidedDone = await tickUntil(
+      seededNoProg.workflowId,
+      noProgWorker,
+      (r) => r.status === 'DONE',
+      25,
+      { now },
+    )
+    expect(guidedDone.at(-1)?.status).toBe('DONE')
+    expect(seenGuidancePrompt).toBe(true)
+
+    // 路径 B2：不可解故障由天问判定 reject/terminate_failed -> 干净收敛 FAILED（MW-035），绝不误报 DONE
+    const seededUnrecoverable = await seedWorkflow(basePlan, {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5476',
+    })
+    await asOwner((c) =>
+      c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [
+        seededUnrecoverable.repoId,
+      ]),
+    )
+    const haPolC = await publishHighAutonomyPolicy({
+      projectId: seededUnrecoverable.repoId,
+      owner: 'owner-547',
+      now,
+      maxAttempts: 40,
+    })
+    if (!haPolC.ok) throw new Error(haPolC.error.detail)
+    const unrecWorker: ManagedWorkflowWorker = {
+      ...obligationVerifyingWorker(happyWorker()),
+      verifyRootIntegration: async () =>
+        err(makeError('STAGE_GATE_FAILED', 'unsolvable external contract mismatch')),
+    }
+    await tickUntil(seededUnrecoverable.workflowId, unrecWorker, (r) => r.status === 'PAUSED', 25, {
+      now,
+    })
+    const decideReject: NonNullable<Parameters<typeof tickTianwenSupervisor>[0]['decide']> = async () => ({
+      ok: true,
+      value: {
+        usage: ZERO_USAGE,
+        output: {
+          recommendation: 'reject',
+          operator_summary: '确认底层依赖契约不可解，干净终止',
+          rationale: '无可行修复路径，终止避免空转消耗预算',
+          basis_refs: [{ kind: 'delegation_policy', id: haPolC.value.id, version: haPolC.value.version }],
+          assumptions: ['外部契约无法由本仓单方面满足'],
+          alternatives: ['升级人工确认'],
+          unresolved_conflicts: [],
+          missing_authority: [],
+          validation_plan: '终止并记录原因',
+          rollback_plan: '无远端变更需回滚',
+          supervision_plan: {
+            fault_class: 'repeated_ci_failure',
+            root_cause_code: 'root.verify.unresolvable',
+            diagnosis: '重复无进展且无替代修复方向',
+            recommended_action: 'terminate_failed',
+            guidance: '安全终结为 FAILED',
+            expected_effect: '收敛为终态 FAILED',
+            rescue_budget: { max_rescue_attempts: 1, max_extra_stage_attempts: 0 },
+            rollback_method: '保留现状',
+          },
+        } satisfies TianwenDecision,
+      },
+    })
+    const supFailed = await tickTianwenSupervisor(
+      { decide: decideReject },
+      { repoId: seededUnrecoverable.repoId },
+    )
+    expect(supFailed).toMatchObject({
+      ok: true,
+      value: {
+        kind: 'escalated',
+        workflowId: seededUnrecoverable.workflowId,
+        status: 'FAILED',
+        action: 'root_strategy_terminate_failed',
+      },
+    })
+    const projFailed = await getManagedWorkflowProjection(seededUnrecoverable.workflowId)
+    if (!projFailed.ok) throw new Error(projFailed.error.detail)
+    expect(projFailed.value.workflow.status).toBe('FAILED')
+  })
+
+  it('#547 全归档暂停单显式与无人恢复、并发重试幂等、外部动作零重复及安全护栏', async () => {
+    const now = '2026-12-10T12:00:00.000Z'
+
+    // 路径 A：pr_ready 全归档且已执行 1 次 push_and_pr 外部动作，显式并发 retry 不重复执行外部动作并检验所有护栏
+    const seededPr = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'pr_ready',
+      externalIssue: 'acme/widget#5477',
+    })
+    const baseDeliveryPol = fixtureDeliveryPolicy(seededPr.repoId)
+    expect(await recordDelegationPolicy(baseDeliveryPol)).toMatchObject({
+      ok: true,
+    })
+    const prStageWorker = obligationVerifyingWorker(
+      workerWith(async (input) => {
+        const result = await happyWorker().run(input)
+        if (!result.ok) throw new Error(result.error.detail)
+        const output = { ...result.value.output } as Record<string, unknown>
+        delete output.requested_action
+        return output
+      }),
+    )
+    await tickUntil(seededPr.workflowId, prStageWorker, (r) => r.status === 'WAITING_GATEWAY', 20, {
+      now,
+    })
+    const prNode = await nodeRow(seededPr.workflowId, 'ticket-1')
+    const prWorktree = join(seededPr.worktreeRoot, `${seededPr.workflowId.slice(0, 8)}-ticket-1`)
+    const prHead = await head(prWorktree)
+    const prBranch = await git(prWorktree, 'branch', '--show-current')
+    const prUrl = 'https://example.test/pull/5477'
+    let prCreateCount = 0
+    const actionRes = await runActionGatewayOnce({
+      push: new GitCliPushGateway(),
+      pullRequests: {
+        async createPullRequest() {
+          prCreateCount += 1
+          return ok({ number: 5477, url: prUrl, created: true })
+        },
+      },
+    })
+    expect(actionRes).toMatchObject({ ok: true, value: { status: 'SUCCEEDED' } })
+    expect(prCreateCount).toBe(1)
+
+    await runCheckGatewayOnce({
+      checks: {
+        async observeRequiredChecks(input) {
+          return ok({
+            ...input,
+            repo: 'acme/widget',
+            prUrl,
+            prState: 'open',
+            headBranch: prBranch,
+            baseBranch: 'main',
+            headSha: prHead,
+            checks: [
+              {
+                name: 'test',
+                source: 'check_run',
+                conclusion: 'success',
+                externalId: 'ok-5477',
+                detailsUrl: null,
+              },
+            ],
+          })
+        },
+      },
+    })
+
+    let failPrRoot = true
+    const prPullRequests: NonNullable<ManagedWorkflowWorker['pullRequests']> = {
+      async getPullRequest(input) {
+        return ok({
+          number: input.number,
+          url: prUrl,
+          state: 'open',
+          merged: false,
+          mergedAt: null,
+          mergeSha: null,
+          closedAt: null,
+          headBranch: prBranch,
+          baseBranch: 'main',
+          headSha: prHead,
+        })
+      },
+    }
+    const prFullWorker: ManagedWorkflowWorker = {
+      ...prStageWorker,
+      pullRequests: prPullRequests,
+      verifyRootIntegration: async () =>
+        failPrRoot
+          ? err(makeError('HARNESS_UNAVAILABLE', 'initial transient pr check outage'))
+          : ok(undefined),
+    }
+
+    // 推动 ticket-1 真实经过 land/archive 并因暂态根门故障停入 PAUSED，随后验证手动暂停/安全拦截/超预算护栏
+    const archivedPrTick = await tickManagedWorkflow(prFullWorker, seededPr.workflowId, { now })
+    expect(archivedPrTick).toMatchObject({
+      ok: true,
+      value: { workflowId: seededPr.workflowId, status: 'PAUSED', action: 'root_verify_backoff' },
+    })
+    await asOwner((c) =>
+      c.query(`UPDATE managed_workflow SET status='PAUSED', lease_token=NULL, lease_until=NULL, last_error='MANUALLY_PAUSED: operator hold' WHERE id=$1`, [
+        seededPr.workflowId,
+      ]),
+    )
+    // 护栏 1：手动暂停禁止 retry
+    expect(await retryManagedWorkflow(seededPr.workflowId, undefined, { now })).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+
+    // 护栏 2：TEST_WEAKENING_DETECTED 等安全拦截禁止 retry
+    await asOwner((c) =>
+      c.query(`UPDATE managed_workflow SET last_error='TEST_WEAKENING_DETECTED: assertions removed' WHERE id=$1`, [
+        seededPr.workflowId,
+      ]),
+    )
+    expect(await retryManagedWorkflow(seededPr.workflowId, undefined, { now })).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+
+    // 护栏 3：超出所有者真实 max_attempts 硬预算禁止 retry（必须包含 root execution attempt 规则并高于已用 attempts）
+    expect(
+      await revokeDelegationPolicy(baseDeliveryPol.id, 'owner', 'replace with capped', now),
+    ).toMatchObject({ ok: true })
+    const budgetCapPolicy: DelegationPolicyVersion = {
+      ...baseDeliveryPol,
+      id: randomUUID(),
+      policy_id: 'cap-547',
+      version: 2,
+      valid_from: now,
+      approved_at: now,
+      created_at: now,
+      rules: [
+        {
+          id: 'cap-root-exec',
+          decision_kinds: ['recovery', 'budget', 'approval'],
+          actions: ['*'],
+          resource_selectors: ['*'],
+          environments: ['local', 'test', 'production'],
+          reversibility: 'reversible',
+          impact_limits: {
+            environments: ['local', 'test', 'production'],
+            reversibilities: ['reversible'],
+            max_affected_resources: 8,
+          },
+          budget_limits: { max_attempts: 1 },
+          required_evidence: [],
+          required_checks: [],
+          mode: 'delegated',
+        },
+      ],
+    }
+    expect(await recordDelegationPolicy(budgetCapPolicy)).toMatchObject({ ok: true })
+    await asOwner((c) =>
+      c.query(`UPDATE managed_workflow SET last_error='ROOT_DELTA_REPAIR_LIMIT: capped' WHERE id=$1`, [
+        seededPr.workflowId,
+      ]),
+    )
+    expect(await retryManagedWorkflow(seededPr.workflowId, undefined, { now })).toMatchObject({
+      ok: false,
+      error: { kind: 'CONFLICT' },
+    })
+
+    // 放宽预算后并发显式 retry：仅一个成功重置根门（retriedNodes: []），另一个返回 CONFLICT，外部动作零重复
+    const liftedPolicy: DelegationPolicyVersion = {
+      ...budgetCapPolicy,
+      id: randomUUID(),
+      policy_id: 'cap-547',
+      version: 3,
+      supersedes_id: budgetCapPolicy.id,
+      rules: [{ ...budgetCapPolicy.rules[0]!, budget_limits: { max_attempts: 20 } }],
+    }
+    expect(await recordDelegationPolicy(liftedPolicy)).toMatchObject({ ok: true })
+
+    const [r1, r2] = await Promise.all([
+      retryManagedWorkflow(seededPr.workflowId, undefined, { now }),
+      retryManagedWorkflow(seededPr.workflowId, undefined, { now }),
+    ])
+    const successes = [r1, r2].filter((r) => r.ok)
+    const conflicts = [r1, r2].filter((r) => !r.ok)
+    expect(successes).toHaveLength(1)
+    expect(conflicts).toHaveLength(1)
+    expect(successes[0]).toMatchObject({
+      ok: true,
+      value: { workflowId: seededPr.workflowId, status: 'READY', retriedNodes: [] },
+    })
+
+    failPrRoot = false
+    const prPassWorker: ManagedWorkflowWorker = {
+      ...prFullWorker,
+      verifyRootIntegration: async () => ok(undefined),
+    }
+    const prDoneTick = await tickManagedWorkflow(prPassWorker, undefined, {
+      inlineTicket: false,
+      now,
+    })
+    expect(prDoneTick).toMatchObject({
+      ok: true,
+      value: { workflowId: seededPr.workflowId, status: 'DONE' },
+    })
+    const outboxCount = await asRole('keel_control', async (c) => {
+      const r = await c.query<{ cnt: number }>(
+        `SELECT count(*)::int AS cnt FROM managed_action_outbox o
+         JOIN managed_action_intent i ON i.id=o.action_intent_id
+         WHERE i.task_id=$1`,
+        [prNode.ticket_task_id],
+      )
+      return r.rows[0]?.cnt ?? 0
+    })
+    expect(outboxCount).toBe(1)
+    expect(prCreateCount).toBe(1)
+
+    // 路径 B：无人手工 retry 的存量全归档滞留单（旧 BUDGET_EXCEEDED: ROOT_DELTA_REPAIR_LIMIT）由天问 Step A2 自动唤醒并收敛 DONE
+    const seededLegacy = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5478',
+    })
+    let legacyFailCount = 0
+    const legacyWorker: ManagedWorkflowWorker = {
+      ...obligationVerifyingWorker(happyWorker()),
+      verifyRootIntegration: async () => {
+        legacyFailCount += 1
+        return legacyFailCount <= 4
+          ? err(makeError('STAGE_GATE_FAILED', `legacy distinct defect ${legacyFailCount}`))
+          : ok(undefined)
+      },
+    }
+    const legacyPaused = await tickUntil(
+      seededLegacy.workflowId,
+      legacyWorker,
+      (r) => r.status === 'PAUSED',
+      50,
+      { now },
+    )
+    expect(legacyPaused.at(-1)?.status).toBe('PAUSED')
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_workflow
+         SET last_error='BUDGET_EXCEEDED: ROOT_DELTA_REPAIR_LIMIT: 已达根集成最小返工上限（3/3）'
+         WHERE id=$1`,
+        [seededLegacy.workflowId],
+      ),
+    )
+
+    const autoResumed = await tickTianwenSupervisor({}, { repoId: seededLegacy.repoId })
+    expect(autoResumed).toMatchObject({
+      ok: true,
+      value: {
+        kind: 'deterministic_recovery',
+        workflowId: seededLegacy.workflowId,
+        action: 'root_gate_auto_resumed',
+        status: 'READY',
+      },
+    })
+    const legacyDone = await tickManagedWorkflow(legacyWorker, undefined, {
+      inlineTicket: false,
+      now,
+    })
+    expect(legacyDone).toMatchObject({
+      ok: true,
+      value: { workflowId: seededLegacy.workflowId, status: 'DONE' },
+    })
   })
 })

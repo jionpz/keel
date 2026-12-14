@@ -55,6 +55,7 @@ import {
   isPermanentHarnessConfigError,
   isUpstreamTransientAdmissionSignal,
 } from './infra-backoff.js'
+import { isManualPauseError } from './liveness-policy.js'
 import {
   bindWorkflowPlanObligationsInTx,
   buildBoundedRequestPreview,
@@ -102,6 +103,7 @@ import {
 } from './workflow-archive.js'
 import {
   type RootIntegrationVerifyHook,
+  type RootVerificationFailureClass,
   type RootVerificationPrecheckSnapshot,
   reconcileWorkflowRootDelivery,
   verifyRootSettlementSnapshotInTx,
@@ -1535,6 +1537,7 @@ export async function tickManagedWorkflow(
               : { verifyRootIntegration: worker.verifyRootIntegration }),
             deferPassedSettlement: true,
             unlockDeltaToReady: true,
+            now: tickNow,
           }),
       )
       if (!guardedRoot.ok) return releaseClaimOnConflict(guardedRoot)
@@ -1547,6 +1550,29 @@ export async function tickManagedWorkflow(
           action: 'planned',
           nodeKey: rootChecked.value.deltaNodeKey,
         })
+      }
+      if (rootChecked.value.kind === 'deferred_backoff') {
+        const backoff = rootChecked.value
+        return finish(
+          'PAUSED',
+          'root_verify_backoff',
+          `${backoff.code}: ${backoff.detail}`,
+          {},
+          {
+            ...(claim.attempt > claim.workflow.attempts ? { decrementAttempt: true } : {}),
+            eventPayload: {
+              failureCode: backoff.code,
+              failureClass: 'transient_infra',
+              errorKind: backoff.errorKind,
+              retryAfter: backoff.retryAfter,
+              attempt: backoff.attempt,
+              backoffSeconds: backoff.backoffSeconds,
+              integratedCommit: backoff.integratedCommit,
+              usedRepairRounds: backoff.usedRepairRounds,
+              responsibility: 'service',
+            },
+          },
+        )
       }
       if (rootChecked.value.kind === 'blocked') {
         return finish(
@@ -1674,7 +1700,8 @@ export async function getManagedWorkflowProjection(
     const rootEvent = (
       await c.query<{ type: string; payload: Record<string, unknown> }>(
         `SELECT type, payload FROM managed_workflow_event
-         WHERE workflow_id=$1 AND type IN ('ManagedWorkflowRootVerificationPassed','ManagedWorkflowRootVerificationFailed')
+         WHERE workflow_id=$1
+           AND type IN ('ManagedWorkflowRootVerificationPassed','ManagedWorkflowRootVerificationFailed','ManagedWorkflowRootVerificationDeferred')
          ORDER BY seq DESC LIMIT 1`,
         [workflow.id],
       )
@@ -1684,15 +1711,39 @@ export async function getManagedWorkflowProjection(
       if (rootEvent.type === 'ManagedWorkflowRootVerificationPassed') {
         parsedRoot = rootEvent.payload as unknown as WorkflowRootVerificationReport
       } else {
+        const failureClassRaw = rootEvent.payload.failure_class
+        const failureClass =
+          typeof failureClassRaw === 'string'
+            ? (failureClassRaw as RootVerificationFailureClass)
+            : undefined
         parsedRoot = {
-          status: 'FAILED',
+          status: rootEvent.type === 'ManagedWorkflowRootVerificationDeferred' ? 'DEFERRED' : 'FAILED',
           graph_version: Number(rootEvent.payload.graphVersion ?? workflow.current_graph_version),
           ledger_revision: oblQuery.ok ? oblQuery.value.ledger_revision : 1,
           completion_target: workflow.completion_target,
-          integrated_commit: '',
+          integrated_commit:
+            typeof rootEvent.payload.integrated_commit === 'string'
+              ? rootEvent.payload.integrated_commit
+              : '',
           reused_single_node: false,
           failure_code: String(rootEvent.payload.failureCode ?? 'ROOT_VERIFICATION_FAILED'),
           failure_detail: String(rootEvent.payload.failureDetail ?? ''),
+          ...(failureClass === undefined ? {} : { failure_class: failureClass }),
+          ...(typeof rootEvent.payload.progress_fingerprint === 'string'
+            ? { progress_fingerprint: rootEvent.payload.progress_fingerprint }
+            : {}),
+          ...(typeof rootEvent.payload.used_repair_rounds === 'number'
+            ? { used_repair_rounds: rootEvent.payload.used_repair_rounds }
+            : {}),
+          ...(typeof rootEvent.payload.next_retry_at === 'string'
+            ? { next_retry_at: rootEvent.payload.next_retry_at }
+            : {}),
+          ...(typeof rootEvent.payload.responsibility === 'string'
+            ? { responsibility: rootEvent.payload.responsibility }
+            : {}),
+          ...(typeof rootEvent.payload.next_step === 'string'
+            ? { next_step: rootEvent.payload.next_step }
+            : {}),
           items: [],
           verified_at: workflow.updated_at,
         }
@@ -1817,6 +1868,80 @@ export async function retryManagedWorkflow(
           pendingToMaterialize.push(
             ...nodes.filter((node) => isMaterializablePendingNode(nodes, node)),
           )
+        }
+        if (
+          pendingToMaterialize.length === 0 &&
+          nodes.length > 0 &&
+          nodes.every((node) => node.status === 'ARCHIVED')
+        ) {
+          if (
+            workflow.last_error === null ||
+            workflow.last_error.trim() === '' ||
+            isManualPauseError(workflow.last_error)
+          ) {
+            return err(makeError('CONFLICT', '工作流为显式人工暂停状态，请解除暂停后再恢复'))
+          }
+          const nonRecoverableRootPrefixes = [
+            'UNAUTHORIZED_ROLLBACK:',
+            'TEST_WEAKENING_DETECTED:',
+            'FAKE_OR_MISSING_EVIDENCE:',
+            'INVALID_VERIFICATION_CONTRACT:',
+            'PERMISSION_DENIED:',
+            'SCOPE_VIOLATION:',
+          ]
+          if (
+            nonRecoverableRootPrefixes.some((prefix) =>
+              (workflow.last_error ?? '').startsWith(prefix),
+            )
+          ) {
+            return err(
+              makeError(
+                'CONFLICT',
+                `根验收阻断原因不可通过就地重试跳过：${workflow.last_error.slice(0, 200)}`,
+              ),
+            )
+          }
+          const budgetCheck = await checkRootBudgetForExplicitResumeInTx(c, {
+            workflowId: workflow.id,
+            repoId: workflow.repo_id,
+            now: retryNowIso,
+          })
+          if (!budgetCheck.ok) {
+            return err(makeError('CONFLICT', budgetCheck.reason))
+          }
+          if (budgetCheck.caps.policyRevokedWithoutActive === true) {
+            return err(
+              makeError('CONFLICT', 'AUTH_BLOCKED: 委托策略已被所有者撤销且无有效替代版本，无法重试根验证门'),
+            )
+          }
+          let extendedMaxAttempts: number | null = null
+          if (workflow.attempts >= workflow.max_attempts) {
+            if (
+              budgetCheck.remainingExplicitAttempts !== null &&
+              budgetCheck.remainingExplicitAttempts <= 0
+            ) {
+              return err(makeError('CONFLICT', '已达所有者显式尝试上限，无法重试根验证门'))
+            }
+            extendedMaxAttempts = workflow.attempts + 5
+          }
+          assertManagedWorkflowStatusTransition(workflow.status, 'READY', 'WorkflowRetry')
+          await c.query(
+            `UPDATE managed_workflow
+             SET status='READY', last_error=NULL,
+                 max_attempts=COALESCE($2, max_attempts),
+                 lease_token=NULL, lease_until=NULL, updated_at=now()
+             WHERE id=$1`,
+            [workflow.id, extendedMaxAttempts],
+          )
+          await workflowEvent(c, workflow.id, 'ManagedWorkflowRetryRequested', {
+            nodeKey: null,
+            status: 'READY',
+            retriedNodes: [],
+            reason: 'retry_root_verification',
+            previousError: workflow.last_error,
+            ...(extendedMaxAttempts === null ? {} : { budgetExtendedTo: extendedMaxAttempts }),
+          })
+          return ok({ workflowId: workflow.id, status: 'READY', retriedNodes: [] })
         }
       }
       if (candidates.length === 0 && pendingToMaterialize.length === 0)

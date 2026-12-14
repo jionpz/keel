@@ -433,6 +433,29 @@ function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
               AND n.graph_version=${alias}.current_graph_version
               AND n.status IN ('READY','RUNNING','PR_READY','WAITING_HUMAN','WAITING_GATEWAY','FAILED')
           ))
+      OR (${alias}.status = 'PAUSED'
+          AND ${nonManual}
+          AND ${alias}.current_graph_version > 0
+          AND starts_with(COALESCE(${alias}.last_error, ''), 'ROOT_VERIFY_TRANSIENT:')
+          AND EXISTS (
+            SELECT 1 FROM managed_workflow_node n
+            WHERE n.workflow_id=${alias}.id
+              AND n.graph_version=${alias}.current_graph_version
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM managed_workflow_node n
+            WHERE n.workflow_id=${alias}.id
+              AND n.graph_version=${alias}.current_graph_version
+              AND n.status <> 'ARCHIVED'
+          )
+          AND COALESCE((
+            SELECT (e.payload->>'next_retry_at')::timestamptz <= $4::timestamptz
+            FROM managed_workflow_event e
+            WHERE e.workflow_id = ${alias}.id
+              AND e.type = 'ManagedWorkflowRootVerificationDeferred'
+            ORDER BY e.seq DESC
+            LIMIT 1
+          ), true))
     )`
 }
 
