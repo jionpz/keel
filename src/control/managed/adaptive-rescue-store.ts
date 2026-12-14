@@ -1168,9 +1168,10 @@ export async function reconcileProactiveHotspotCoordination(
          AND t.lease_token IS NULL
          AND t.current_stage = 'execute'
          AND t.attempts = 0
+         AND NOT COALESCE(t.handoff->'supervision' ? 'hotspot_coordination', false)
          AND ($1::uuid IS NULL OR t.id = $1)
          AND ($2::uuid IS NULL OR t.repo_id = $2)
-       ORDER BY t.created_at ASC
+       ORDER BY t.created_at ASC, t.id ASC
        LIMIT 32`,
       [options.taskId ?? null, options.repoId ?? null],
     )
@@ -1306,9 +1307,234 @@ export async function reconcileProactiveHotspotCoordination(
   })
 }
 
+interface AdaptiveWaitScanCursor {
+  readonly updatedAt: string
+  readonly taskId: string
+}
+
+type AdaptiveWaitCategory = 'owner_budget' | 'cooldown' | 'dependency_wait' | 'child_workflow'
+
+type DedicatedWaitCandidateRow = ManagedTicketTask & {
+  readonly cursor_updated_at: string
+  readonly wait_category: AdaptiveWaitCategory
+}
+
+const adaptiveWaitCursors = new Map<string, AdaptiveWaitScanCursor>()
+const lastServedAdaptiveWait = new Map<
+  string,
+  { readonly repoId: string; readonly category: string }
+>()
+
+export function resetAdaptiveWaitScanCursor(): void {
+  adaptiveWaitCursors.clear()
+  lastServedAdaptiveWait.clear()
+}
+
+function hasActiveTaskLease(task: ManagedTicketTask, nowIso: string): boolean {
+  if (task.lease_token === null || task.lease_until === null) return false
+  const leaseMs = Date.parse(task.lease_until)
+  const nowMs = Date.parse(nowIso)
+  return Number.isFinite(leaseMs) && (!Number.isFinite(nowMs) || leaseMs > nowMs)
+}
+
+function adaptiveWaitBucketKey(options: {
+  readonly taskId?: string
+  readonly repoId?: string
+}): string {
+  return `${options.repoId ?? '*'}:${options.taskId ?? '*'}`
+}
+
+async function selectDedicatedWaitCandidatesInTx(
+  c: PoolClient,
+  now: string,
+  options: { readonly taskId?: string; readonly repoId?: string },
+): Promise<{
+  readonly candidates: readonly DedicatedWaitCandidateRow[]
+  readonly seqIds: ReadonlySet<string>
+  readonly endCursor: AdaptiveWaitScanCursor | null
+}> {
+  const pageSize = 32
+  const bucketKey = adaptiveWaitBucketKey(options)
+  const activeCursor =
+    options.taskId === undefined ? (adaptiveWaitCursors.get(bucketKey) ?? null) : null
+  const lastServed =
+    options.taskId === undefined ? (lastServedAdaptiveWait.get(bucketKey) ?? null) : null
+
+  const cteSql = `WITH base_waits AS (
+      SELECT t.*,
+             to_char(t.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_updated_at,
+             CASE
+               WHEN t.last_error LIKE $7 THEN 'owner_budget'
+               WHEN t.last_error LIKE $3 THEN 'cooldown'
+               WHEN t.last_error LIKE $5 OR t.last_error LIKE $6 THEN 'child_workflow'
+               ELSE 'dependency_wait'
+             END AS wait_category,
+             NULLIF(t.handoff->'supervision'->'dependency_wait'->>'target_task_id', '') AS dep_target_id,
+             NULLIF(t.handoff->'supervision'->'dependency_wait'->>'wait_deadline_at', '') AS dep_deadline_at,
+             NULLIF(t.handoff->'supervision'->'adaptive_cooldown'->>'next_retry_at', '') AS cooldown_retry_at,
+             CASE
+               WHEN t.last_error LIKE $5 THEN split_part(substr(t.last_error, length($9::text) + 1), ':', 1)
+               WHEN t.last_error LIKE $6 THEN split_part(substr(t.last_error, length($10::text) + 1), ':', 1)
+               ELSE NULL
+             END AS child_wf_id
+      FROM managed_ticket_task t
+      WHERE t.status='PAUSED'
+        AND (t.lease_token IS NULL OR t.lease_until IS NULL OR t.lease_until <= $11::timestamptz)
+        AND ($1::uuid IS NULL OR t.id=$1)
+        AND ($2::uuid IS NULL OR t.repo_id=$2)
+        AND (
+          t.last_error LIKE $3
+          OR (t.last_error LIKE $4 AND NOT COALESCE(t.handoff->'supervision' ? 'dependency_wait_legacy_gap', false))
+          OR t.last_error LIKE $5
+          OR t.last_error LIKE $6
+          OR t.last_error LIKE $7
+          OR (t.last_error LIKE $8 AND NOT COALESCE(t.handoff->'supervision' ? 'dependency_wait_legacy_gap', false))
+        )
+    ),
+    eligible_waits AS (
+      SELECT b.*
+      FROM base_waits b
+      LEFT JOIN managed_ticket_task dep_t
+        ON b.dep_target_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+       AND dep_t.id = b.dep_target_id::uuid
+      LEFT JOIN managed_workflow child_wf
+        ON b.child_wf_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+       AND child_wf.id = b.child_wf_id::uuid
+      WHERE (
+        b.wait_category = 'owner_budget'
+        OR (
+          b.wait_category = 'cooldown'
+          AND (b.cooldown_retry_at IS NULL OR b.cooldown_retry_at::timestamptz <= $11::timestamptz)
+        )
+        OR (
+          b.wait_category = 'child_workflow'
+          AND (child_wf.id IS NULL OR child_wf.status IN ('DONE', 'FAILED', 'CANCELLED'))
+        )
+        OR (
+          b.wait_category = 'dependency_wait'
+          AND (
+            b.last_error LIKE $8
+            OR b.dep_target_id IS NULL
+            OR NOT (b.dep_target_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+            OR dep_t.id IS NULL
+            OR dep_t.status IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
+            OR (
+              dep_t.status IN ('PAUSED', 'WAITING_HUMAN')
+              AND (dep_t.lease_token IS NULL OR dep_t.lease_until IS NULL OR dep_t.lease_until <= $11::timestamptz)
+            )
+            OR b.dep_deadline_at IS NULL
+            OR b.dep_deadline_at::timestamptz <= $11::timestamptz
+          )
+        )
+      )
+    )`
+
+  const baseParams = [
+    options.taskId ?? null,
+    options.repoId ?? null,
+    `${ADAPTIVE_COOLDOWN_ERROR_PREFIX}%`,
+    `${DEPENDENCY_WAIT_ERROR_PREFIX}%`,
+    `${REPLAN_CHILD_ERROR_PREFIX}%`,
+    `${SCOPE_FOLLOWUP_ERROR_PREFIX}%`,
+    `${OWNER_BUDGET_EXHAUSTED_PREFIX}%`,
+    `${DEPENDENCY_WAIT_TIMEOUT_ERROR_PREFIX}%`,
+    REPLAN_CHILD_ERROR_PREFIX,
+    SCOPE_FOLLOWUP_ERROR_PREFIX,
+    now,
+  ]
+
+  const probeLimit = options.taskId === undefined ? 8 : 0
+  const probeRows =
+    probeLimit > 0
+      ? (
+          await c.query<DedicatedWaitCandidateRow>(
+            `${cteSql},
+             fair_heads AS (
+               SELECT DISTINCT ON (repo_id, wait_category) *
+               FROM eligible_waits
+               ORDER BY repo_id, wait_category, updated_at ASC, id ASC
+             )
+             SELECT * FROM fair_heads
+             ORDER BY
+               CASE WHEN $12::uuid IS NOT NULL AND repo_id = $12 THEN 1 ELSE 0 END ASC,
+               CASE WHEN $13::text IS NOT NULL AND wait_category = $13 THEN 1 ELSE 0 END ASC,
+               updated_at ASC, id ASC
+             LIMIT $14`,
+            [...baseParams, lastServed?.repoId ?? null, lastServed?.category ?? null, probeLimit],
+          )
+        ).rows
+      : []
+
+  const seqLimit = Math.max(1, pageSize - probeRows.length)
+  const seqRows = (
+    await c.query<DedicatedWaitCandidateRow>(
+      `${cteSql}
+       SELECT * FROM eligible_waits
+       WHERE ($12::timestamptz IS NULL OR (updated_at, id) > ($12::timestamptz, $13::uuid))
+       ORDER BY updated_at ASC, id ASC
+       LIMIT $14`,
+      [...baseParams, activeCursor?.updatedAt ?? null, activeCursor?.taskId ?? null, seqLimit],
+    )
+  ).rows
+
+  let wrappedAround = false
+  let wrapRows: DedicatedWaitCandidateRow[] = []
+  if (activeCursor !== null && seqRows.length < seqLimit) {
+    wrappedAround = true
+    const remaining = seqLimit - seqRows.length
+    if (remaining > 0) {
+      wrapRows = (
+        await c.query<DedicatedWaitCandidateRow>(
+          `${cteSql}
+           SELECT * FROM eligible_waits
+           WHERE (updated_at, id) <= ($12::timestamptz, $13::uuid)
+           ORDER BY updated_at ASC, id ASC
+           LIMIT $14`,
+          [...baseParams, activeCursor.updatedAt, activeCursor.taskId, remaining],
+        )
+      ).rows
+    }
+  } else if (activeCursor === null && seqRows.length < seqLimit) {
+    wrappedAround = true
+  }
+
+  let endCursor: AdaptiveWaitScanCursor | null = null
+  if (activeCursor === null) {
+    if (seqRows.length === seqLimit && seqRows.length > 0) {
+      const tail = seqRows.at(-1)
+      if (tail !== undefined) {
+        endCursor = { updatedAt: tail.cursor_updated_at, taskId: tail.id }
+      }
+    }
+  } else if (wrappedAround) {
+    if (wrapRows.length > 0 && seqRows.length + wrapRows.length >= seqLimit) {
+      const tail = wrapRows.at(-1)
+      if (tail !== undefined) {
+        endCursor = { updatedAt: tail.cursor_updated_at, taskId: tail.id }
+      }
+    }
+  } else if (seqRows.length > 0) {
+    const tail = seqRows.at(-1)
+    if (tail !== undefined) {
+      endCursor = { updatedAt: tail.cursor_updated_at, taskId: tail.id }
+    }
+  }
+
+  const seen = new Set<string>()
+  const merged: DedicatedWaitCandidateRow[] = []
+  const seqIds = new Set<string>()
+  for (const r of [...seqRows, ...wrapRows]) seqIds.add(r.id)
+  for (const r of [...probeRows, ...seqRows, ...wrapRows]) {
+    if (seen.has(r.id)) continue
+    seen.add(r.id)
+    merged.push(r)
+  }
+  return { candidates: merged, seqIds, endCursor }
+}
+
 /**
- * 有界对账（LIMIT 32）：
- *   1. 到期的 ADAPTIVE_RESCUE_COOLDOWN 自动恢复 READY；
+ * 有界公平对账（按 SQL 就绪下推 + 跨仓公平探针 + 微秒游标续扫）：
+ *   1. 到期的 ADAPTIVE_RESCUE_COOLDOWN 自动恢复 READY（含锁内停机/撤销/预算复核）；
  *   2. DEPENDENCY_WAIT 目标已 DONE/MERGED 时恢复 READY，目标 FAILED/CANCELLED 或超时时释放进入重估；
  *   3. REPLAN_CHILD_WORKFLOW 子工作流已 DONE 时将父任务与父节点收敛为受控取代完成（REPLAN_SUPERSEDED_DELIVERED），
  *      子工作流 FAILED/CANCELLED 时将父任务安全退出 FAILED 并释放兄弟节点。
@@ -1317,45 +1543,73 @@ export async function reconcileReplanAndAdaptiveWaits(
   now: string,
   options: { readonly taskId?: string; readonly repoId?: string } = {},
 ): Promise<AdaptiveWaitReconcileResult | null> {
-  const candidates = await asRole('keel_control', async (c) => {
-    const res = await c.query<ManagedTicketTask>(
-      `SELECT *
-       FROM managed_ticket_task
-       WHERE status='PAUSED'
-         AND ($1::uuid IS NULL OR id=$1)
-         AND ($2::uuid IS NULL OR repo_id=$2)
-         AND (
-           last_error LIKE $3
-           OR (last_error LIKE $4 AND NOT COALESCE(handoff->'supervision' ? 'dependency_wait_legacy_gap', false))
-           OR last_error LIKE $5
-           OR last_error LIKE $6
-           OR last_error LIKE $7
-           OR (last_error LIKE $8 AND NOT COALESCE(handoff->'supervision' ? 'dependency_wait_legacy_gap', false))
-         )
-       ORDER BY updated_at ASC
-       LIMIT 32`,
-      [
-        options.taskId ?? null,
-        options.repoId ?? null,
-        `${ADAPTIVE_COOLDOWN_ERROR_PREFIX}%`,
-        `${DEPENDENCY_WAIT_ERROR_PREFIX}%`,
-        `${REPLAN_CHILD_ERROR_PREFIX}%`,
-        `${SCOPE_FOLLOWUP_ERROR_PREFIX}%`,
-        `${OWNER_BUDGET_EXHAUSTED_PREFIX}%`,
-        `${DEPENDENCY_WAIT_TIMEOUT_ERROR_PREFIX}%`,
-      ],
-    )
-    return res.rows
-  })
+  const bucketKey = adaptiveWaitBucketKey(options)
+  const { candidates, seqIds, endCursor } = await asRole('keel_control', (c) =>
+    selectDedicatedWaitCandidatesInTx(c, now, options),
+  )
+
+  const recordServedAndAdvance = (cand: DedicatedWaitCandidateRow) => {
+    if (options.taskId !== undefined) return
+    lastServedAdaptiveWait.set(bucketKey, {
+      repoId: cand.repo_id,
+      category: cand.wait_category,
+    })
+    if (seqIds.has(cand.id)) {
+      adaptiveWaitCursors.set(bucketKey, {
+        updatedAt: cand.cursor_updated_at,
+        taskId: cand.id,
+      })
+    } else if (endCursor !== null) {
+      adaptiveWaitCursors.set(bucketKey, endCursor)
+    } else {
+      adaptiveWaitCursors.delete(bucketKey)
+    }
+  }
 
   for (const cand of candidates) {
     const errText = cand.last_error ?? ''
 
-    // 0. 所有者调高或移除总预算上限后，自动恢复 OWNER_BUDGET_EXHAUSTED 任务
+    // 0. 所有者调高或移除总预算上限后，自动恢复 OWNER_BUDGET_EXHAUSTED 任务（持锁复核）
     if (errText.startsWith(OWNER_BUDGET_EXHAUSTED_PREFIX)) {
       const wokeBudget = await asRole('keel_control', async (c) => {
-        const policies = await readRepoDelegationPoliciesInTx(c, cand.repo_id)
-        const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: cand.id, now })
+        const wfLock = await lockWorkflowForTaskResumeInTx(c, cand.id)
+        if (!wfLock.ok) return false
+        const locked = (
+          await c.query<ManagedTicketTask>(
+            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+            [cand.id],
+          )
+        ).rows[0]
+        if (
+          locked === undefined ||
+          locked.status !== 'PAUSED' ||
+          hasActiveTaskLease(locked, now) ||
+          isManualPauseError(locked.last_error) ||
+          !(locked.last_error ?? '').startsWith(OWNER_BUDGET_EXHAUSTED_PREFIX) ||
+          (await hasManualPauseEventInTx(c, locked.id))
+        ) {
+          return false
+        }
+        const parentWf = (
+          await c.query<{ status: string; last_error: string | null }>(
+            `SELECT w.status, w.last_error
+             FROM managed_workflow_node n
+             JOIN managed_workflow w
+               ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+             WHERE n.ticket_task_id = $1
+             LIMIT 1`,
+            [locked.id],
+          )
+        ).rows[0]
+        if (
+          parentWf !== undefined &&
+          (['DONE', 'FAILED', 'CANCELLED'].includes(parentWf.status) ||
+            (parentWf.status === 'PAUSED' && isManualPauseError(parentWf.last_error)))
+        ) {
+          return false
+        }
+        const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+        const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: locked.id, now })
         const caps = deriveRepoOwnerBudgetCaps(policies, now, {
           hardDeadlineAt: usage.ownerHardDeadlineAt,
         })
@@ -1366,39 +1620,6 @@ export async function reconcileReplanAndAdaptiveWaits(
           return false
         }
         if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) return false
-        const wfLock = await lockWorkflowForTaskResumeInTx(c, cand.id)
-        if (!wfLock.ok) return false
-        const parentWf = (
-          await c.query<{ status: string; last_error: string | null }>(
-            `SELECT w.status, w.last_error
-             FROM managed_workflow_node n
-             JOIN managed_workflow w
-               ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
-             WHERE n.ticket_task_id = $1
-             LIMIT 1`,
-            [cand.id],
-          )
-        ).rows[0]
-        if (
-          parentWf !== undefined &&
-          (['DONE', 'FAILED', 'CANCELLED'].includes(parentWf.status) ||
-            (parentWf.status === 'PAUSED' && isManualPauseError(parentWf.last_error)))
-        ) {
-          return false
-        }
-        const locked = (
-          await c.query<ManagedTicketTask>(
-            'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
-            [cand.id],
-          )
-        ).rows[0]
-        if (
-          locked === undefined ||
-          locked.status !== 'PAUSED' ||
-          !(locked.last_error ?? '').startsWith(OWNER_BUDGET_EXHAUSTED_PREFIX)
-        ) {
-          return false
-        }
         const repoRow = (
           await c.query<{ autonomy_preset: string }>(
             'SELECT autonomy_preset FROM repo WHERE id=$1',
@@ -1441,6 +1662,7 @@ export async function reconcileReplanAndAdaptiveWaits(
         return true
       })
       if (wokeBudget) {
+        recordServedAndAdvance(cand)
         return {
           kind: 'deterministic_recovery',
           taskId: cand.id,
@@ -1452,7 +1674,7 @@ export async function reconcileReplanAndAdaptiveWaits(
       continue
     }
 
-    // 1. 冷却调度到期自动唤醒
+    // 1. 冷却调度到期自动唤醒（持锁复核冷却前缀、到期时间、租约、人工暂停与策略/预算门禁）
     if (errText.startsWith(ADAPTIVE_COOLDOWN_ERROR_PREFIX)) {
       const supObj = objectRecord(objectRecord(cand.handoff)?.supervision)
       const cooldown = objectRecord(supObj?.adaptive_cooldown)
@@ -1460,18 +1682,56 @@ export async function reconcileReplanAndAdaptiveWaits(
         typeof cooldown?.next_retry_at === 'string' ? cooldown.next_retry_at : null
       if (nextRetryAt !== null && Date.parse(nextRetryAt) > Date.parse(now)) continue
 
-      const woke = await asRole('keel_control', async (c) => {
+      const cooldownOutcome = await asRole('keel_control', async (c) => {
         const wfLock = await lockWorkflowForTaskResumeInTx(c, cand.id)
-        if (!wfLock.ok) return false
+        if (!wfLock.ok) return null
         const locked = (
           await c.query<ManagedTicketTask>(
             'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
             [cand.id],
           )
         ).rows[0]
-        if (locked === undefined || locked.status !== 'PAUSED') return false
-        assertManagedTicketStatusTransition('PAUSED', 'READY', 'ResumeTicket')
+        if (
+          locked === undefined ||
+          locked.status !== 'PAUSED' ||
+          hasActiveTaskLease(locked, now) ||
+          !(locked.last_error ?? '').startsWith(ADAPTIVE_COOLDOWN_ERROR_PREFIX)
+        ) {
+          return null
+        }
+        const lockedSup = { ...(objectRecord(objectRecord(locked.handoff)?.supervision) ?? {}) }
+        const lockedCooldown = objectRecord(lockedSup.adaptive_cooldown)
+        const lockedNextRetry =
+          typeof lockedCooldown?.next_retry_at === 'string' ? lockedCooldown.next_retry_at : null
+        if (lockedNextRetry !== null && Date.parse(lockedNextRetry) > Date.parse(now)) return null
+
+        const stopGuard = await checkDependencyWaiterStopGuardsInTx(c, locked, now)
+        if (stopGuard.kind === 'stop_silent') return null
         const nextGen = Number(locked.control_generation) + 1
+        if (stopGuard.kind === 'budget_exhausted') {
+          const budgetErr = `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${stopGuard.detail}`.slice(0, 1000)
+          const baseHandoff = { ...(objectRecord(locked.handoff) ?? {}) }
+          delete lockedSup.adaptive_cooldown
+          baseHandoff.supervision = lockedSup
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET control_generation=$2, last_error=$3, handoff=$4::jsonb, updated_at=$5
+             WHERE id=$1`,
+            [locked.id, nextGen, budgetErr, JSON.stringify(baseHandoff), now],
+          )
+          await ticketEvent(c, locked.id, 'ManagedTicketBudgetExhausted', {
+            source: 'adaptive_cooldown_reconcile',
+            dimension: stopGuard.dimension ?? null,
+            detail: stopGuard.detail,
+            controlGeneration: nextGen,
+          })
+          return {
+            action: 'cooldown_budget_exhausted' as const,
+            status: 'PAUSED' as const,
+            detail: stopGuard.detail,
+          }
+        }
+        assertManagedTicketStatusTransition('PAUSED', 'READY', 'ResumeTicket')
         await c.query(
           `UPDATE managed_ticket_task
            SET status='READY', control_generation=$2, lease_token=NULL, lease_until=NULL,
@@ -1487,17 +1747,21 @@ export async function reconcileReplanAndAdaptiveWaits(
           action: 'cooldown_reschedule_wakeup',
           controlGeneration: nextGen,
         })
-        return true
+        return {
+          action: 'cooldown_reschedule_wakeup' as const,
+          status: 'READY' as const,
+          detail: '自适应冷却窗口到期，任务恢复 READY 重新调度',
+        }
       })
-      if (woke) {
+      if (cooldownOutcome !== null) {
+        recordServedAndAdvance(cand)
         return {
           kind: 'deterministic_recovery',
           taskId: cand.id,
-          action: 'cooldown_reschedule_wakeup',
-          status: 'READY',
-          detail: '自适应冷却窗口到期，任务恢复 READY 重新调度',
+          ...cooldownOutcome,
         }
       }
+      continue
     }
 
     // 2. 依赖/热点等待对账与超时重观测（#377 / #557）
@@ -1514,7 +1778,9 @@ export async function reconcileReplanAndAdaptiveWaits(
             [cand.id],
           )
         ).rows[0]
-        if (locked === undefined || locked.status !== 'PAUSED') return null
+        if (locked === undefined || locked.status !== 'PAUSED' || hasActiveTaskLease(locked, now)) {
+          return null
+        }
         const lockedErr = locked.last_error ?? ''
         if (
           !lockedErr.startsWith(DEPENDENCY_WAIT_ERROR_PREFIX) &&
@@ -1873,6 +2139,7 @@ export async function reconcileReplanAndAdaptiveWaits(
         }
       })
       if (depOutcome !== null) {
+        recordServedAndAdvance(cand)
         return {
           kind: 'deterministic_recovery',
           taskId: cand.id,
@@ -1893,16 +2160,6 @@ export async function reconcileReplanAndAdaptiveWaits(
       if (!childWfId) continue
 
       const replanSettled = await asRole('keel_control', async (c) => {
-        const childWf = (
-          await c.query<{ status: string; last_error: string | null }>(
-            'SELECT status, last_error FROM managed_workflow WHERE id=$1',
-            [childWfId],
-          )
-        ).rows[0]
-        if (childWf === undefined || !['DONE', 'FAILED', 'CANCELLED'].includes(childWf.status)) {
-          return null
-        }
-
         const wfLock = await lockWorkflowForTaskResumeInTx(c, cand.id)
         if (!wfLock.ok) return null
         const locked = (
@@ -1914,8 +2171,18 @@ export async function reconcileReplanAndAdaptiveWaits(
         if (
           locked === undefined ||
           locked.status !== 'PAUSED' ||
+          hasActiveTaskLease(locked, now) ||
           !(locked.last_error ?? '').startsWith(childPrefix)
         ) {
+          return null
+        }
+        const childWf = (
+          await c.query<{ status: string; last_error: string | null }>(
+            'SELECT status, last_error FROM managed_workflow WHERE id=$1',
+            [childWfId],
+          )
+        ).rows[0]
+        if (childWf === undefined || !['DONE', 'FAILED', 'CANCELLED'].includes(childWf.status)) {
           return null
         }
 
@@ -2065,12 +2332,22 @@ export async function reconcileReplanAndAdaptiveWaits(
       })
 
       if (replanSettled !== null) {
+        recordServedAndAdvance(cand)
         return {
           kind: 'deterministic_recovery',
           taskId: cand.id,
           ...replanSettled,
         }
       }
+    }
+  }
+
+  // 本页扫描均未就绪或被 #557 让步：仍然保存游标到页尾，保证下轮按 (updated_at, id) 继续向后覆盖而不饥饿
+  if (options.taskId === undefined && candidates.length > 0) {
+    if (endCursor !== null) {
+      adaptiveWaitCursors.set(bucketKey, endCursor)
+    } else {
+      adaptiveWaitCursors.delete(bucketKey)
     }
   }
 

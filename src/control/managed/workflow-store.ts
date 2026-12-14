@@ -459,43 +459,169 @@ function workflowClaimEligibilitySql(alias: 'candidate' | 'w'): string {
     )`
 }
 
+interface WorkflowWaitScanCursor {
+  readonly updatedAt: string
+  readonly workflowId: string
+}
+
+type WorkflowWaitCandidateRow = {
+  readonly id: string
+  readonly repo_id: string
+  readonly cursor_updated_at: string
+}
+
+const workflowWaitCursors = new Map<string, WorkflowWaitScanCursor>()
+const lastServedWorkflowWait = new Map<string, string>()
+
+export function resetWorkflowWaitScanCursor(): void {
+  workflowWaitCursors.clear()
+  lastServedWorkflowWait.clear()
+}
+
+function hasActiveWorkflowLease(
+  leaseToken: string | null,
+  leaseUntil: string | null,
+  nowIso: string,
+): boolean {
+  if (leaseToken === null || leaseUntil === null) return false
+  const leaseMs = Date.parse(leaseUntil)
+  const nowMs = Date.parse(nowIso)
+  return Number.isFinite(leaseMs) && (!Number.isFinite(nowMs) || leaseMs > nowMs)
+}
+
 /** 当所有者放宽或移除总预算上限后，自动恢复在规划期或聚合期因 OWNER_BUDGET_EXHAUSTED 暂停的可恢复工作流。 */
 export async function wakeOwnerBudgetExhaustedWorkflowsInTx(
   c: PoolClient,
   now: string,
   options: { readonly workflowId?: string; readonly repoId?: string } = {},
 ): Promise<{ readonly workflowId: string; readonly status: 'ROUTING' | 'READY' } | null> {
-  const pausedWfs = await c.query<{ id: string; repo_id: string }>(
-    `SELECT id, repo_id
-     FROM managed_workflow
-     WHERE status='PAUSED'
-       AND last_error LIKE $1
-       AND ($2::uuid IS NULL OR id=$2)
-       AND ($3::uuid IS NULL OR repo_id=$3)
-     ORDER BY updated_at ASC
-     LIMIT 16`,
-    [`${OWNER_BUDGET_EXHAUSTED_PREFIX}%`, options.workflowId ?? null, options.repoId ?? null],
-  )
-  if (pausedWfs.rows.length === 0) return null
+  const pageSize = 16
+  const bucketKey = `${options.repoId ?? '*'}:${options.workflowId ?? '*'}`
+  const activeCursor =
+    options.workflowId === undefined ? (workflowWaitCursors.get(bucketKey) ?? null) : null
+  const lastServedRepo =
+    options.workflowId === undefined ? (lastServedWorkflowWait.get(bucketKey) ?? null) : null
+
+  const cteSql = `WITH eligible_wf AS (
+    SELECT id, repo_id, updated_at,
+           to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_updated_at
+    FROM managed_workflow
+    WHERE status='PAUSED'
+      AND (lease_token IS NULL OR lease_until IS NULL OR lease_until <= $4::timestamptz)
+      AND last_error LIKE $1
+      AND ($2::uuid IS NULL OR id=$2)
+      AND ($3::uuid IS NULL OR repo_id=$3)
+  )`
+  const baseParams = [
+    `${OWNER_BUDGET_EXHAUSTED_PREFIX}%`,
+    options.workflowId ?? null,
+    options.repoId ?? null,
+    now,
+  ]
+
+  const probeLimit = options.workflowId === undefined ? 4 : 0
+  const probeRows =
+    probeLimit > 0
+      ? (
+          await c.query<WorkflowWaitCandidateRow>(
+            `${cteSql},
+             fair_heads AS (
+               SELECT DISTINCT ON (repo_id) *
+               FROM eligible_wf
+               ORDER BY repo_id, updated_at ASC, id ASC
+             )
+             SELECT id, repo_id, cursor_updated_at FROM fair_heads
+             ORDER BY CASE WHEN $5::uuid IS NOT NULL AND repo_id = $5 THEN 1 ELSE 0 END ASC,
+                      updated_at ASC, id ASC
+             LIMIT $6`,
+            [...baseParams, lastServedRepo, probeLimit],
+          )
+        ).rows
+      : []
+
+  const seqLimit = Math.max(1, pageSize - probeRows.length)
+  const seqRows = (
+    await c.query<WorkflowWaitCandidateRow>(
+      `${cteSql}
+       SELECT id, repo_id, cursor_updated_at FROM eligible_wf
+       WHERE ($5::timestamptz IS NULL OR (updated_at, id) > ($5::timestamptz, $6::uuid))
+       ORDER BY updated_at ASC, id ASC
+       LIMIT $7`,
+      [...baseParams, activeCursor?.updatedAt ?? null, activeCursor?.workflowId ?? null, seqLimit],
+    )
+  ).rows
+
+  let wrappedAround = false
+  let wrapRows: WorkflowWaitCandidateRow[] = []
+  if (activeCursor !== null && seqRows.length < seqLimit) {
+    wrappedAround = true
+    const remaining = seqLimit - seqRows.length
+    if (remaining > 0) {
+      wrapRows = (
+        await c.query<WorkflowWaitCandidateRow>(
+          `${cteSql}
+           SELECT id, repo_id, cursor_updated_at FROM eligible_wf
+           WHERE (updated_at, id) <= ($5::timestamptz, $6::uuid)
+           ORDER BY updated_at ASC, id ASC
+           LIMIT $7`,
+          [...baseParams, activeCursor.updatedAt, activeCursor.workflowId, remaining],
+        )
+      ).rows
+    }
+  } else if (activeCursor === null && seqRows.length < seqLimit) {
+    wrappedAround = true
+  }
+
+  let endCursor: WorkflowWaitScanCursor | null = null
+  if (activeCursor === null) {
+    if (seqRows.length === seqLimit && seqRows.length > 0) {
+      const tail = seqRows.at(-1)
+      if (tail !== undefined) {
+        endCursor = { updatedAt: tail.cursor_updated_at, workflowId: tail.id }
+      }
+    }
+  } else if (wrappedAround) {
+    if (wrapRows.length > 0 && seqRows.length + wrapRows.length >= seqLimit) {
+      const tail = wrapRows.at(-1)
+      if (tail !== undefined) {
+        endCursor = { updatedAt: tail.cursor_updated_at, workflowId: tail.id }
+      }
+    }
+  } else if (seqRows.length > 0) {
+    const tail = seqRows.at(-1)
+    if (tail !== undefined) {
+      endCursor = { updatedAt: tail.cursor_updated_at, workflowId: tail.id }
+    }
+  }
+
+  const seenIds = new Set<string>()
+  const merged: WorkflowWaitCandidateRow[] = []
+  const seqIds = new Set<string>()
+  for (const r of [...seqRows, ...wrapRows]) seqIds.add(r.id)
+  for (const r of [...probeRows, ...seqRows, ...wrapRows]) {
+    if (seenIds.has(r.id)) continue
+    seenIds.add(r.id)
+    merged.push(r)
+  }
+  if (merged.length === 0) return null
+
+  const recordWorkflowServedAndAdvance = (wf: WorkflowWaitCandidateRow) => {
+    if (options.workflowId !== undefined) return
+    lastServedWorkflowWait.set(bucketKey, wf.repo_id)
+    if (seqIds.has(wf.id)) {
+      workflowWaitCursors.set(bucketKey, {
+        updatedAt: wf.cursor_updated_at,
+        workflowId: wf.id,
+      })
+    } else if (endCursor !== null) {
+      workflowWaitCursors.set(bucketKey, endCursor)
+    } else {
+      workflowWaitCursors.delete(bucketKey)
+    }
+  }
 
   const policiesByRepo = new Map<string, readonly DelegationPolicyVersion[]>()
-  for (const wf of pausedWfs.rows) {
-    let policies = policiesByRepo.get(wf.repo_id)
-    if (policies === undefined) {
-      policies = await readRepoDelegationPoliciesInTx(c, wf.repo_id)
-      policiesByRepo.set(wf.repo_id, policies)
-    }
-    const usage = await readRootWorkflowBudgetUsageInTx(c, { workflowId: wf.id, now })
-    const caps = deriveRepoOwnerBudgetCaps(policies, now, {
-      hardDeadlineAt: usage.ownerHardDeadlineAt,
-    })
-    if (
-      caps.policyRevokedWithoutActive === true ||
-      caps.budgetedPolicyRevokedWithoutActive === true
-    ) {
-      continue
-    }
-    if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) continue
+  for (const wf of merged) {
     const lockedWf = (
       await c.query<{
         id: string
@@ -506,8 +632,9 @@ export async function wakeOwnerBudgetExhaustedWorkflowsInTx(
         max_attempts: number
         last_error: string | null
         lease_token: string | null
+        lease_until: string | null
       }>(
-        `SELECT id, repo_id, status, current_graph_version, attempts, max_attempts, last_error, lease_token
+        `SELECT id, repo_id, status, current_graph_version, attempts, max_attempts, last_error, lease_token, lease_until
          FROM managed_workflow WHERE id=$1 FOR UPDATE SKIP LOCKED`,
         [wf.id],
       )
@@ -515,12 +642,28 @@ export async function wakeOwnerBudgetExhaustedWorkflowsInTx(
     if (
       lockedWf === undefined ||
       lockedWf.status !== 'PAUSED' ||
-      lockedWf.lease_token !== null ||
+      hasActiveWorkflowLease(lockedWf.lease_token, lockedWf.lease_until, now) ||
       isManualPauseError(lockedWf.last_error) ||
       !(lockedWf.last_error ?? '').startsWith(OWNER_BUDGET_EXHAUSTED_PREFIX)
     ) {
       continue
     }
+    let policies = policiesByRepo.get(lockedWf.repo_id)
+    if (policies === undefined) {
+      policies = await readRepoDelegationPoliciesInTx(c, lockedWf.repo_id)
+      policiesByRepo.set(lockedWf.repo_id, policies)
+    }
+    const usage = await readRootWorkflowBudgetUsageInTx(c, { workflowId: lockedWf.id, now })
+    const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+      hardDeadlineAt: usage.ownerHardDeadlineAt,
+    })
+    if (
+      caps.policyRevokedWithoutActive === true ||
+      caps.budgetedPolicyRevokedWithoutActive === true
+    ) {
+      continue
+    }
+    if (evaluateOwnerBudgetGate(caps, usage, now).exhausted) continue
     const graphVer = Number(lockedWf.current_graph_version)
     if (graphVer > 0) {
       const failedNodes = (
@@ -571,7 +714,15 @@ export async function wakeOwnerBudgetExhaustedWorkflowsInTx(
       error: null,
       ...(nextMaxAttempts === null ? {} : { budgetExtendedTo: nextMaxAttempts }),
     })
+    recordWorkflowServedAndAdvance(wf)
     return { workflowId: lockedWf.id, status: targetStatus }
+  }
+  if (options.workflowId === undefined) {
+    if (endCursor !== null) {
+      workflowWaitCursors.set(bucketKey, endCursor)
+    } else {
+      workflowWaitCursors.delete(bucketKey)
+    }
   }
   return null
 }
