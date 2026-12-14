@@ -272,20 +272,24 @@ function isLegacySingleFixtureCompatible(
   nodes: readonly ManagedWorkflowNode[],
   activeObligations: readonly RequirementObligationView[],
 ): boolean {
+  if (routePackage.protocol_version !== '1.0') {
+    return false
+  }
   const allUnrevisedIntake = activeObligations.every(
     (o) => o.min_valid_ledger_revision === 1 && o.source_kind === 'intake',
   )
   if (!allUnrevisedIntake) {
     return false
   }
+  if (activeObligations.some((o) => extractExplicitRepoFilePaths(o.text).length > 0)) {
+    return false
+  }
   if (
-    routePackage.protocol_version === '1.0' &&
     nodes.length >= 1 &&
     nodes.every((n) => n.acceptance.length === 1 && n.acceptance[0] === 'tests pass') &&
     activeObligations.length === 1 &&
     (activeObligations[0]?.origin === 'fallback_title' ||
-      activeObligations[0]?.origin === 'prose_clause') &&
-    activeObligations.every((o) => extractExplicitRepoFilePaths(o.text).length === 0)
+      activeObligations[0]?.origin === 'prose_clause')
   ) {
     return true
   }
@@ -298,9 +302,7 @@ function isLegacySingleFixtureCompatible(
   }
   if (
     single.origin === 'fallback_title' ||
-    (single.origin === 'prose_clause' &&
-      single.text.length <= 160 &&
-      workflow.request.length <= 320)
+    (single.origin === 'prose_clause' && single.text.length <= 60 && workflow.request.length <= 240)
   ) {
     return true
   }
@@ -1892,9 +1894,25 @@ export async function reconcileWorkflowRootDelivery(
     })
   }
 
-  // 最终提交内容核查：若条款显式声明仓库交付文件但集成树中缺失，拒绝 PASSED
+  // 最终提交内容核查：若条款显式声明仓库交付文件但无法读取集成树或树中缺失，拒绝 PASSED
+  const obligationsRequiringFiles = activeObligations.filter(
+    (obl) => extractExplicitRepoFilePaths(obl.text).length > 0,
+  )
+  if (obligationsRequiringFiles.length > 0 && combinedVal.treeFiles === null) {
+    return recordRootVerificationBlockedWithLease(
+      claim,
+      precheckSnapshot,
+      'CANDIDATE_COMMIT_UNAVAILABLE',
+      `需求条款声明了仓库交付文件，但无法读取集成提交 ${combinedVal.integratedCommit.slice(0, 7)} 的 Git 文件树`,
+      {
+        integratedCommit: combinedVal.integratedCommit,
+        treeSha: combinedVal.treeSha,
+        contractDigest: combinedVal.contractDigest,
+      },
+    )
+  }
   if (combinedVal.treeFiles !== null) {
-    const missingFilesByObl = activeObligations.flatMap((obl) => {
+    const missingFilesByObl = obligationsRequiringFiles.flatMap((obl) => {
       const expectedFiles = extractExplicitRepoFilePaths(obl.text)
       const missing = expectedFiles.filter((filePath) => !combinedVal.treeFiles!.has(filePath))
       return missing.length === 0 ? [] : [{ obl, missing }]

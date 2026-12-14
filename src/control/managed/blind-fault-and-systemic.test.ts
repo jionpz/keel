@@ -56,6 +56,7 @@ import { recordDelegationPolicy } from './decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
 import { getActiveMergeQueueSlot } from './merge-queue-store.js'
 import { queryOwnerAttentionProjection } from './owner-decision-card.js'
+import { extractStageObligationSnapshot } from './requirement-obligations.js'
 import { projectManagedTicketLifecycle } from './state-machine.js'
 import { evaluateSystemicRecoveryEvidence } from './systemic-healing-policy.js'
 import { getManagedTicket, type ManagedTicketWorker, tickManagedTicket } from './ticket-runtime.js'
@@ -785,6 +786,7 @@ test('deduplicates trimmed idempotencyKey per tenant across windows while keepin
           const current = await git(input.workspace_path, 'rev-parse', 'HEAD')
           const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
           if (!digest.ok) throw new Error(digest.error.detail)
+          const snap = extractStageObligationSnapshot(input.context)
           return {
             ok: true,
             value: {
@@ -800,6 +802,15 @@ test('deduplicates trimmed idempotencyKey per tenant across windows while keepin
                   diff_digest: digest.value,
                   findings: [],
                 },
+                ...(snap.obligations.length === 0
+                  ? {}
+                  : {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied',
+                        basis: `reviewed ${o.obligation_id}`,
+                      })),
+                    }),
               } as never,
             },
           }
@@ -1315,6 +1326,7 @@ test('escapes commas, double quotes, and newlines per RFC 4180 while keeping pla
           const current = await git(input.workspace_path, 'rev-parse', 'HEAD')
           const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
           if (!digest.ok) throw new Error(digest.error.detail)
+          const snap = extractStageObligationSnapshot(input.context)
           return {
             ok: true,
             value: {
@@ -1329,6 +1341,15 @@ test('escapes commas, double quotes, and newlines per RFC 4180 while keeping pla
                   diff_digest: digest.value,
                   findings: [],
                 },
+                ...(snap.obligations.length === 0
+                  ? {}
+                  : {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied',
+                        basis: `reviewed ${o.obligation_id}`,
+                      })),
+                    }),
               } as never,
             },
           }
@@ -1629,6 +1650,7 @@ test('escapes commas, double quotes, and newlines per RFC 4180 while keeping pla
         }
         if (input.stage === 'verify') {
           const current = await git(input.workspace_path, 'rev-parse', 'HEAD')
+          const snap = extractStageObligationSnapshot(input.context)
           return {
             ok: true,
             value: {
@@ -1648,6 +1670,16 @@ test('escapes commas, double quotes, and newlines per RFC 4180 while keeping pla
                     output_excerpt: 'ok',
                   },
                 ],
+                ...(snap.obligations.length === 0
+                  ? {}
+                  : {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied',
+                        basis: `verified ${o.obligation_id}`,
+                        check_commands: ['git status'],
+                      })),
+                    }),
               } as never,
             },
           }
@@ -1656,6 +1688,7 @@ test('escapes commas, double quotes, and newlines per RFC 4180 while keeping pla
           const current = await git(input.workspace_path, 'rev-parse', 'HEAD')
           const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
           if (!digest.ok) throw new Error(digest.error.detail)
+          const snap = extractStageObligationSnapshot(input.context)
           return {
             ok: true,
             value: {
@@ -1670,6 +1703,15 @@ test('escapes commas, double quotes, and newlines per RFC 4180 while keeping pla
                   diff_digest: digest.value,
                   findings: [],
                 },
+                ...(snap.obligations.length === 0
+                  ? {}
+                  : {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied',
+                        basis: `reviewed ${o.obligation_id}`,
+                      })),
+                    }),
               } as never,
             },
           }

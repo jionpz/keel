@@ -24,6 +24,7 @@ import {
   parseProjectVerificationBinding,
   projectVerificationDigest,
 } from '../../shared/project-verification.js'
+import { normalizeIssueReferenceKey } from '../pr-description.js'
 import { type ActionAuthorization, authorizeAction } from './action-authorization.js'
 import {
   markReconciledMergeSuccess,
@@ -304,8 +305,16 @@ async function resolveMergeCommitForIntent(
     const workflowIssueNumber = parseIssueNumberFromRef(nodeRow?.workflow_external_issue)
     const claimedIssueNumber = parseIssueNumberFromRef(claimRow?.issue_ref)
     const issueNumber = nodeIssueNumber ?? claimedIssueNumber ?? workflowIssueNumber ?? null
+    const normNodeIssue = normalizeIssueReferenceKey(nodeRow?.node_external_issue, repo.remote_url)
+    const normWfIssue = normalizeIssueReferenceKey(
+      nodeRow?.workflow_external_issue,
+      repo.remote_url,
+    )
     const hasDistinctNodeIssue =
-      nodeIssueNumber !== null && nodeRow?.node_external_issue !== nodeRow?.workflow_external_issue
+      nodeIssueNumber !== null &&
+      (normNodeIssue !== null && normWfIssue !== null
+        ? normNodeIssue !== normWfIssue
+        : nodeRow?.node_external_issue !== nodeRow?.workflow_external_issue)
     const suppressRootAutoClose =
       issueNumber !== null &&
       !hasDistinctNodeIssue &&

@@ -1157,6 +1157,7 @@ export async function validateStageObligationVerifications(input: {
       if (entry.check_commands !== undefined && entry.check_commands.length > 0) {
         const allMatched = entry.check_commands.every((cmd) => {
           const trimmed = cmd.trim()
+          if (trimmed === '') return false
           return (
             executedPassingCommands.has(trimmed) ||
             [...executedPassingCommands].some(

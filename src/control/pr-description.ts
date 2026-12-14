@@ -87,6 +87,19 @@ function issueReference(
   }
 }
 
+/** 归一化外部 Issue 引用身份键（用于比较 `#n` / `owner/repo#n` / Issue URL 是否指向同一条目）。 */
+export function normalizeIssueReferenceKey(
+  externalRef: string | null | undefined,
+  remoteUrl: string | null | undefined,
+): string | null {
+  if (externalRef === null || externalRef === undefined) return null
+  const sameRepo = repoSlug(remoteUrl)
+  const parsed = issueReference(externalRef, sameRepo)
+  if (parsed !== null) return parsed.key
+  const rel = RELATIVE_REF.exec(externalRef.trim())
+  return rel !== null ? `#${rel[1]}` : null
+}
+
 /** 把来源 issue 转成 PR 正文行；非法引用忽略，重复 external_ref 只保留一条。 */
 export function issueReferenceLines(
   externalRefs: readonly (string | IssueReferenceItem)[],
