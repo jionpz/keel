@@ -264,7 +264,11 @@ async function controlForRequest(
       now,
     )
     const ownerAllowsBudget = !gate.exhausted
-    const sliceOrHighAutonomyAvailable = highAutonomy || task.attempts < task.max_attempts
+    const sliceOrHighAutonomyAvailable =
+      highAutonomy ||
+      (options?.forRecheck === true
+        ? task.attempts <= task.max_attempts
+        : task.attempts < task.max_attempts)
     return {
       state: task.status === 'CANCELLED' ? 'cancelled' : 'active',
       task_active: !['DONE', 'FAILED', 'CANCELLED'].includes(task.status),
@@ -1132,7 +1136,8 @@ export async function openDecisionRequestForTicket(
   client?: PoolClient,
 ): Promise<Result<DecisionRequest>> {
   if (timestamp(now) === null) return err(makeError('SCHEMA_VIOLATION', 'created_at 不是合法时间'))
-  if (input.options.length < 2 || input.options.length > 16)
+  const effectiveOptionCount = input.option_specs?.length ?? input.options.length
+  if (effectiveOptionCount < 2 || effectiveOptionCount > 16)
     return err(makeError('SCHEMA_VIOLATION', 'ticket decision 选项必须是 2..16 个'))
   const run = async (c: PoolClient): Promise<Result<DecisionRequest>> => {
     const idempotencyKey = `managed-ticket:${input.task_id}:${input.stage}:${input.attempt}:${input.decision_key}`
@@ -1697,6 +1702,7 @@ export async function tryFulfillDecisionDeterministicallyInTx(
     readonly now: string
     readonly modelUsed?: boolean
     readonly rejectedProposal?: TianwenProposal
+    readonly usage?: unknown
   },
 ): Promise<Result<DeterministicDecisionFulfillmentResult | null>> {
   if (timestamp(input.now) === null)
@@ -1751,6 +1757,7 @@ export async function tryFulfillDecisionDeterministicallyInTx(
   const shouldContinue = optionContinues(answerOption, mustStop)
   const nextGeneration = Number(task.control_generation) + 1
 
+  await c.query('SAVEPOINT keel_det_fulfill')
   const inserted = await c.query<{ id: string }>(
     `INSERT INTO managed_decision_resolution(
       id, request_id, request_revision, input_digest, disposition,
@@ -1784,6 +1791,7 @@ export async function tryFulfillDecisionDeterministicallyInTx(
     ],
   )
   if (inserted.rowCount !== 1) {
+    await c.query('ROLLBACK TO SAVEPOINT keel_det_fulfill')
     return err(makeError('CONFLICT', '同一 request revision 已有其他决议'))
   }
   const updated = await c.query(
@@ -1802,7 +1810,10 @@ export async function tryFulfillDecisionDeterministicallyInTx(
       answerOption,
       nextGeneration,
     )
-    if (!expanded.ok) return expanded
+    if (!expanded.ok) {
+      await c.query('ROLLBACK TO SAVEPOINT keel_det_fulfill')
+      return expanded
+    }
     expandedScopePaths = expanded.value
     await maybeExtendHighAutonomyAttemptsInTx(c, task.id, policies, input.now)
   }
@@ -1843,6 +1854,7 @@ export async function tryFulfillDecisionDeterministicallyInTx(
     deterministicFulfillment: true,
     modelUsed: input.modelUsed ?? false,
     modelNecessary: false,
+    ...(input.usage === undefined ? {} : { usage: input.usage }),
     ...(expandedScopePaths === null ? {} : { expandedScopePaths }),
     ...(input.rejectedProposal === undefined
       ? {}

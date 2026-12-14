@@ -471,7 +471,6 @@ export function evaluateRequestPolicyCoverage(
   let hasDeny = false
   let hasOwnerRequired = false
   let hasDelegatedCoverage = false
-  let hasExactScopeDelegatedPolicy = false
   const matchedPolicyIds: string[] = []
   const deniedReasons: string[] = []
   const ownerRequiredReasons: string[] = []
@@ -481,10 +480,6 @@ export function evaluateRequestPolicyCoverage(
     request.constraints.some((c) => c.startsWith('scope_expansion:')) ||
     SCOPE_EXPANSION_CATEGORY_RE.test(request.action_category) ||
     SCOPE_EXPANSION_CATEGORY_RE.test(request.decision_key)
-  const isExpandableScopeExpansion =
-    isScopeExpansion &&
-    (request.constraints.includes('scope_expansion:expandable') ||
-      request.constraints.includes('scope_expansion:repo_followup_eligible'))
 
   for (const policy of activePolicies) {
     const matchedRules = policy.rules.filter((rule) => policyRuleMatchesRequest(rule, request))
@@ -507,12 +502,6 @@ export function evaluateRequestPolicyCoverage(
         if (approvalOk && scopeOk) {
           hasDelegatedCoverage = true
         }
-        if (
-          isExpandableScopeExpansion &&
-          rule.resource_selectors.every((s) => s.startsWith('scope:') && s.length > 6)
-        ) {
-          hasExactScopeDelegatedPolicy = true
-        }
       }
     }
   }
@@ -523,11 +512,7 @@ export function evaluateRequestPolicyCoverage(
     hasDelegatedCoverage: !hasDeny && !hasOwnerRequired && hasDelegatedCoverage,
     hasLiteralDecisionCoverage: matchingLiteralDecision,
     hasDeterministicDecisionCoverage:
-      !hasDeny &&
-      !hasOwnerRequired &&
-      !isApproval &&
-      (!isScopeExpansion || (isExpandableScopeExpansion && hasExactScopeDelegatedPolicy)) &&
-      matchingLiteralDecision,
+      !hasDeny && !hasOwnerRequired && !isApproval && !isScopeExpansion && matchingLiteralDecision,
     hasRevokedPolicy,
     matchedPolicyIds,
     deniedReasons,

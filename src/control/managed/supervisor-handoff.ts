@@ -11,6 +11,7 @@ import type {
   AdaptiveRescueHistoryEntry,
   ProgressEvidenceSnapshot,
 } from './adaptive-rescue-policy.js'
+import { isStopDecisionOption } from './decision-applicability.js'
 import {
   type HumanEscalationReevalState,
   type NonBusinessExitMetadata,
@@ -211,10 +212,11 @@ export function buildCleanOwnerEscalationSpec(input: {
     if (sanitized.length >= 2) {
       const specs: CleanOwnerOptionSpec[] = sanitized.map((text) => ({
         text,
-        control_effect:
-          /^(?:停止|取消|放弃|stop|cancel|reject)/i.test(text) && esc.kind !== 'business_tradeoff'
-            ? 'stop_and_wait'
-            : 'business_choice',
+        control_effect: isStopDecisionOption(text)
+          ? 'stop_and_wait'
+          : esc.kind === 'business_tradeoff'
+            ? 'business_choice'
+            : 'approve_once',
       }))
       return {
         question: esc.question.trim(),
@@ -246,9 +248,7 @@ export function buildCleanOwnerEscalationSpec(input: {
     if (!optionSpecs.some((entry) => entry.text === alt)) {
       optionSpecs.push({
         text: alt.slice(0, 480),
-        control_effect: /^(?:停止|取消|放弃|stop|cancel|reject)/i.test(alt)
-          ? 'stop_and_wait'
-          : 'business_choice',
+        control_effect: isStopDecisionOption(alt) ? 'stop_and_wait' : 'business_choice',
       })
     }
     if (optionSpecs.length >= 2) break

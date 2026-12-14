@@ -747,6 +747,7 @@ export async function runTicketTianwen(
         now: settleNow,
         modelUsed: true,
         rejectedProposal: proposal,
+        usage: roundUsage,
       })
       if (fulfilled.ok && fulfilled.value !== null) {
         return ok({

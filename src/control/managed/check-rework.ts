@@ -553,6 +553,10 @@ export async function recoverFailedPrChecks(
                   15000,
                 ),
               options: ['人工确认后继续或重观测 checks', '停止并保留检查失败现场'],
+              option_specs: [
+                { text: '人工确认后继续或重观测 checks', control_effect: 'approve_once' },
+                { text: '停止并保留检查失败现场', control_effect: 'stop_and_wait' },
+              ],
               action_category: 'ticket.check.reobserve-exhausted',
               impact: {
                 environment: 'local',
@@ -1228,6 +1232,10 @@ export async function recoverFailedPrChecks(
             `PR #${target.pr_number}（${target.head_sha}）${target.failure_kind === 'PR_CONFLICT' ? '存在合并冲突' : 'required checks 失败'}，${reasonPrefix}。` +
             `失败摘要：${summaryText}`.slice(0, 15000),
           options: ['人工修复或调整后继续后续流程', '停止并保留 CI 失败现场'],
+          option_specs: [
+            { text: '人工修复或调整后继续后续流程', control_effect: 'approve_once' },
+            { text: '停止并保留 CI 失败现场', control_effect: 'stop_and_wait' },
+          ],
           action_category: 'ticket.ci.rework-limit',
           impact: {
             environment: 'local',

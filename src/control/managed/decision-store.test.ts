@@ -10,10 +10,12 @@ import type {
 import { decisionRequestDigest } from './decision-protocol.js'
 import {
   answerManagedTicketDecision,
+  isStopDecisionOption,
   openDecisionRequestForTicket,
   overrideManagedTicketDecision,
   publishDelegationPolicy,
   readDecisionResolution,
+  recheckTicketDecisionAuthority,
   recordDelegationPolicy,
   recordProjectDecision,
   resolveTianwenProposal,
@@ -21,6 +23,8 @@ import {
   revokeProjectDecision,
   submitTianwenProposal,
 } from './decision-store.js'
+import { buildCleanOwnerEscalationSpec } from './supervisor-handoff.js'
+import { VERIFY_REWORK_DECISION } from './ticket-gates.js'
 
 const NOW = '2026-11-11T00:00:00.000Z'
 const PAST = '2026-11-01T00:00:00.000Z'
@@ -726,5 +730,93 @@ describe('决策台账 store', () => {
       '2026-11-11T00:05:00.000Z',
     )
     expect(overridden.ok && overridden.value.taskStatus).toBe('CANCELLED')
+
+    // #552：VERIFY_REWORK_DECISION 与清理/前缀标签对齐；并保留现场停止选项识别；clean owner spec 不误杀业务前缀
+    expect(isStopDecisionOption('停止并保留检查失败现场')).toBe(true)
+    expect(isStopDecisionOption('停止并保留现场')).toBe(true)
+    expect(isStopDecisionOption('取消旧配置并切换到 OAuth')).toBe(false)
+    const ownerAuthSpec = buildCleanOwnerEscalationSpec({
+      currentActionCategory: 'authorization',
+      currentQuestion: '需要 OAuth 配置授权',
+      ownerEscalation: {
+        kind: 'authorization_or_budget',
+        question: '请选择授权配置处理方式',
+        options: ['取消旧配置并切换到 OAuth', '停止并等待人工处理'],
+        why_owner_needed: '需确认切换 OAuth',
+      },
+    })
+    expect(ownerAuthSpec.optionSpecs).toEqual([
+      { text: '取消旧配置并切换到 OAuth', control_effect: 'approve_once' },
+      { text: '停止并等待人工处理', control_effect: 'stop_and_wait' },
+    ])
+
+    const verifyReworkSeed = await seedQuestion()
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+         SET status='WAITING_HUMAN', pending_decision_revision=1, last_error='MUST_STOP'
+         WHERE id=$1`,
+        [verifyReworkSeed.taskId],
+      ),
+    )
+    const verifyReworkReq = await openDecisionRequestForTicket(
+      {
+        ...ticketDecisionInput(
+          verifyReworkSeed,
+          '验证失败返工确认',
+          VERIFY_REWORK_DECISION.options,
+        ),
+        option_specs: [
+          { text: VERIFY_REWORK_DECISION.options[0], control_effect: 'stop_and_wait' },
+          { text: VERIFY_REWORK_DECISION.options[1], control_effect: 'approve_once' },
+        ],
+        initial_status: 'WAITING_HUMAN',
+      },
+      NOW,
+    )
+    if (!verifyReworkReq.ok) throw new Error(verifyReworkReq.error.detail)
+    await asOwner((c) =>
+      c.query(`UPDATE managed_ticket_task SET pending_decision_id=$2 WHERE id=$1`, [
+        verifyReworkSeed.taskId,
+        verifyReworkReq.value.id,
+      ]),
+    )
+    const stopReworkAns = await answerManagedTicketDecision(
+      verifyReworkReq.value.id,
+      1,
+      'option-1',
+      NOW,
+    )
+    expect(stopReworkAns.ok && stopReworkAns.value.taskStatus).toBe('CANCELLED')
+
+    // #551：保守模式 RUNNING 最后一次允许尝试（attempts === max_attempts）重验仍应返回 true
+    const finalAttemptSeed = await seedQuestion()
+    const finalPolicy = policy(finalAttemptSeed.repoId)
+    expect((await recordDelegationPolicy(finalPolicy)).ok).toBe(true)
+    const finalReq = await openRequest(finalAttemptSeed)
+    const finalProp = proposal(finalReq, [
+      { kind: 'delegation_policy', id: finalPolicy.id, version: 1 },
+    ])
+    const finalResolved = await submitAndResolve(finalReq, finalProp)
+    expect(finalResolved.ok).toBe(true)
+    if (!finalResolved.ok) return
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='RUNNING', attempts=max_attempts WHERE id=$1`,
+        [finalAttemptSeed.taskId],
+      ),
+    )
+    expect(
+      await recheckTicketDecisionAuthority(
+        finalAttemptSeed.taskId,
+        {
+          request_id: finalReq.id,
+          request_revision: finalReq.revision,
+          resolution_id: finalResolved.value.id,
+          digest: finalResolved.value.context_digest,
+        },
+        NOW,
+      ),
+    ).toBe(true)
   })
 })

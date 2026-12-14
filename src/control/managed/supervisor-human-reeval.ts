@@ -24,6 +24,7 @@ import {
 } from './check-store.js'
 import {
   cancelStaleDecisionRequestForReevalInTx,
+  type DecisionOptionLike,
   decisionsForProject,
   escalateDecisionRequestInTx,
   getDecisionRequest,
@@ -782,6 +783,7 @@ export async function tryReevaluateWaitingHuman(
       | {
           readonly question?: string
           readonly options?: readonly string[]
+          readonly option_specs?: readonly DecisionOptionLike[]
           readonly constraints?: readonly string[]
           readonly impact?: DecisionRequest['impact']
         }
@@ -877,6 +879,9 @@ export async function tryReevaluateWaitingHuman(
         scopeOverrides = {
           question: preparedScope.question,
           options: preparedScope.options,
+          ...(preparedScope.optionSpecs === undefined
+            ? {}
+            : { option_specs: preparedScope.optionSpecs }),
           constraints: preparedScope.constraints,
           ...(preparedScope.scopedResources === undefined
             ? {}
@@ -1262,6 +1267,38 @@ export async function tryReevaluateWaitingHuman(
       })
       if (!fulfilled.ok || fulfilled.value === null) {
         await c.query('ROLLBACK TO SAVEPOINT keel_reeval_fulfill_decision')
+        const blockedReason =
+          '当前存在唯一项目决定但暂不满足策略证据或预算门禁，保留 WAITING_HUMAN。'
+        const fallbackStamped = mergeSupervisionHandoffJson(locked.handoff, {
+          humanReeval: buildHumanReevalStamp({
+            existing: priorReeval,
+            requestId: request.id,
+            revision: request.revision,
+            now,
+            attribution: 'missing_or_denied_authority',
+            lastReason: blockedReason,
+            ownerOnly: true,
+            repoConfigTag: ctx.repoConfigTag,
+            policyEpochTag: ctx.policyEpochTag,
+            factEpochTag: ctx.factEpochTag,
+            sqlEpochTag: candidate.task.reeval_epoch_tag,
+            reevalCount: nextCount,
+          }),
+        })
+        await c.query(
+          `UPDATE managed_ticket_task SET handoff=$2::jsonb,updated_at=$3 WHERE id=$1`,
+          [locked.id, fallbackStamped, now],
+        )
+        await ticketEvent(c, locked.id, 'ManagedHumanEscalationAttributed', {
+          requestId: request.id,
+          revision: request.revision,
+          attribution: 'missing_or_denied_authority',
+          ownerOnly: true,
+          ownerOnlyReason: blockedReason,
+          evidenceSummary: ctx.attribution.evidenceSummary,
+          recommendedExit: 'keep_waiting_human',
+          reevalCount: nextCount,
+        })
         return { kind: 'noop' as const }
       }
       await moveWorkflowNodeAndSyncInTx(

@@ -622,6 +622,23 @@ async function runClaimedManagedTicket(
       output_digest: record.output_digest,
     })),
   })
+  const preExecRecheck = await withManagedTicketClaim(claim, (c) =>
+    recheckAndReopenInvalidatedStageDecisionsInTx(c, {
+      taskId: claim.task.id,
+      stage,
+      claimToken: claim.token,
+      now: new Date().toISOString(),
+    }),
+  )
+  if (!preExecRecheck.ok) return preExecRecheck
+  if (preExecRecheck.value.invalidated) {
+    return resumeAfterDecision(
+      worker,
+      ok({ taskId: claim.task.id, status: 'WAITING_HUMAN', stage }),
+      claim.task.id,
+    )
+  }
+
   if (
     !flowVerify &&
     recovery === null &&
@@ -677,23 +694,6 @@ async function runClaimedManagedTicket(
     policyDigest,
     jstackStateDir: join(dirname(claim.task.worktree_path), '.keel-jstack-state', stageId),
   })
-
-  const preExecRecheck = await withManagedTicketClaim(claim, (c) =>
-    recheckAndReopenInvalidatedStageDecisionsInTx(c, {
-      taskId: claim.task.id,
-      stage,
-      claimToken: claim.token,
-      now: new Date().toISOString(),
-    }),
-  )
-  if (!preExecRecheck.ok) return preExecRecheck
-  if (preExecRecheck.value.invalidated) {
-    return resumeAfterDecision(
-      worker,
-      ok({ taskId: claim.task.id, status: 'WAITING_HUMAN', stage }),
-      claim.task.id,
-    )
-  }
 
   const context = await asRole('keel_control', (c) =>
     buildTicketContext(

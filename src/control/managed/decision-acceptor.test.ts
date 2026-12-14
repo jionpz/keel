@@ -1257,5 +1257,56 @@ describe('确定性决策接纳器', () => {
       control: { state: 'active', task_active: true, budget_available: true },
     })
     expect(blockedApproval).toEqual({ ok: true, value: null })
+
+    const acceptWildcardApproval = acceptDecision(
+      input({
+        request: approvalReq,
+        proposal: proposal(approvalReq, {
+          basis_refs: [{ kind: 'project_decision', id: DECISION_ID, version: 1 }],
+        }),
+        decisions: [
+          decision({
+            id: DECISION_ID,
+            selected_option_id: 'zh',
+            scope: {
+              ...baseScope,
+              decision_kinds: ['approval'],
+              actions: ['merge_pr'],
+            },
+          }),
+        ],
+      }),
+    )
+    expect(acceptWildcardApproval.ok && acceptWildcardApproval.value.disposition).toBe(
+      'owner_required',
+    )
+
+    const scopeFollowupReq = request({
+      kind: 'design',
+      decision_key: 'ticket.execute.scope_expansion',
+      action_category: 'workflow_scope_expansion',
+      constraints: ['scope_expansion:expandable', 'scope_expansion:repo_followup_eligible'],
+    })
+    expect(
+      evaluateDeterministicDecisionFulfillment({
+        request: scopeFollowupReq,
+        resolution_id: RESOLUTION_ID,
+        now: NOW,
+        decisions: [
+          decision({
+            id: DECISION_ID,
+            decision_key: 'ticket.execute.scope_expansion',
+            selected_option_id: 'zh',
+            scope: {
+              ...baseScope,
+              decision_kinds: ['design'],
+              actions: ['workflow_scope_expansion'],
+            },
+          }),
+        ],
+        policies: [policy()],
+        control: { state: 'active', task_active: true, budget_available: true },
+      }),
+    ).toEqual({ ok: true, value: null })
   })
 })
