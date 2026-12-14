@@ -666,6 +666,44 @@ export interface StatsAutonomySummary {
     }
   }
   readonly single_version_certification?: StatsSingleVersionCertification
+  readonly original_issue_delivery?: {
+    readonly all_original_issues?: {
+      readonly due_issues: number
+      readonly unattended_on_time_delivered: number
+    }
+    readonly authorized_original_issues?: {
+      readonly due_issues: number
+      readonly unattended_on_time_delivered: number
+      readonly owner_outreaches_per_100: number | null
+      readonly human_interventions_per_100: number | null
+    }
+    readonly production_scale_certification?: {
+      readonly status: string
+      readonly certified: boolean
+      readonly owner_outreaches_per_100?: number | null
+      readonly human_interventions_per_100?: number | null
+      readonly blocking_issues?: readonly {
+        readonly canonical_key: string
+        readonly authorized_at_intake: boolean
+        readonly matured: boolean
+        readonly reasons: readonly string[]
+      }[]
+      readonly uncertified_gaps?: readonly string[]
+    }
+  }
+  readonly continuous_observation?: {
+    readonly status: string
+    readonly certified: boolean
+    readonly active_coverage_ratio: number
+    readonly max_unobserved_gap_ms: number
+    readonly cumulative_downtime_ms: number
+    readonly affected_original_issues: readonly string[]
+    readonly blocking_reasons: readonly string[]
+    readonly active_consumers_as_of_until?: {
+      readonly known: boolean
+      readonly inactive_roles: readonly string[]
+    }
+  }
   readonly version_cohorts?: readonly StatsVersionCohortSummary[]
   readonly window: {
     readonly start: string

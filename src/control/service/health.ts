@@ -220,6 +220,10 @@ export async function assertServiceSchema(): Promise<void> {
       `SELECT status,reason_code,detail,checkpoint,instance_id,pid,started_at,last_success_at
        FROM worker_health LIMIT 0`,
     )
+    await c.query(
+      `SELECT observation_key,role,instance_id,observation_kind,status,scan_completed,consume_completed
+       FROM managed_service_observation LIMIT 0`,
+    )
   })
 }
 

@@ -2245,6 +2245,30 @@ describe('三栏工作台、父子树与关键用户交互', () => {
             blockers: ['全量任务中存在 1 个永久无出口滞留任务'],
             next_steps: [],
             actionable_human_items: [],
+            original_issue_delivery: {
+              production_scale_certification: {
+                status: 'FAILED_GUARDRAIL',
+                certified: false,
+                blocking_issues: [
+                  {
+                    canonical_key: 'github.com/acme/demo#88',
+                    authorized_at_intake: false,
+                    matured: true,
+                    reasons: ['越权或门禁绕过(count=1, evidence=VIOLATION)'],
+                  },
+                ],
+              },
+            },
+            continuous_observation: {
+              status: 'GAP_OR_STARVATION',
+              certified: false,
+              active_coverage_ratio: 0.91,
+              max_unobserved_gap_ms: 120_000,
+              cumulative_downtime_ms: 120_000,
+              affected_original_issues: ['github.com/acme/demo#88'],
+              blocking_reasons: ['职责 outbox 存在盲区'],
+              active_consumers_as_of_until: { known: true, inactive_roles: ['outbox'] },
+            },
           },
           generated_at: NOW_ISO,
         }}
@@ -2264,6 +2288,9 @@ describe('三栏工作台、父子树与关键用户交互', () => {
     expect(redlinePanel.textContent).toContain('3 项阻断')
     expect(redlinePanel.textContent).toContain('卡死 1 · 越权 1 · 门禁绕过 1')
     expect(redlinePanel.textContent).toContain('0.9.0 · 点估计≥99% · CI下界未达99%')
+    expect(redlinePanel.textContent).toContain('原单规模认证阻断与连续观测 (#566/#567)')
+    expect(redlinePanel.textContent).toContain('github.com/acme/demo#88')
+    expect(redlinePanel.textContent).toContain('失联职责 outbox')
     cleanup()
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(

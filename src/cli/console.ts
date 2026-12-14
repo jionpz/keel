@@ -1687,6 +1687,52 @@ export function createConsoleHandler(
                   verdict_scope: autonomyReport.verdict_scope,
                   merged_original_issues: autonomyReport.merged_original_issues,
                   single_version_certification: autonomyReport.single_version_certification,
+                  original_issue_delivery: {
+                    all_original_issues: {
+                      due_issues:
+                        autonomyReport.original_issue_delivery.all_original_issues.due_issues,
+                      unattended_on_time_delivered:
+                        autonomyReport.original_issue_delivery.all_original_issues
+                          .unattended_on_time_delivered,
+                    },
+                    authorized_original_issues: {
+                      due_issues:
+                        autonomyReport.original_issue_delivery.authorized_original_issues
+                          .due_issues,
+                      unattended_on_time_delivered:
+                        autonomyReport.original_issue_delivery.authorized_original_issues
+                          .unattended_on_time_delivered,
+                      owner_outreaches_per_100:
+                        autonomyReport.original_issue_delivery.authorized_original_issues
+                          .interventions.owner_outreaches_per_100,
+                      human_interventions_per_100:
+                        autonomyReport.original_issue_delivery.authorized_original_issues
+                          .interventions.human_interventions_per_100,
+                    },
+                    production_scale_certification: {
+                      ...autonomyReport.original_issue_delivery.production_scale_certification,
+                      continuous_observation: undefined,
+                    },
+                  },
+                  ...(autonomyReport.continuous_observation === undefined
+                    ? {}
+                    : {
+                        continuous_observation: {
+                          status: autonomyReport.continuous_observation.status,
+                          certified: autonomyReport.continuous_observation.certified,
+                          active_coverage_ratio:
+                            autonomyReport.continuous_observation.active_coverage_ratio,
+                          max_unobserved_gap_ms:
+                            autonomyReport.continuous_observation.max_unobserved_gap_ms,
+                          cumulative_downtime_ms:
+                            autonomyReport.continuous_observation.cumulative_downtime_ms,
+                          affected_original_issues:
+                            autonomyReport.continuous_observation.affected_original_issues,
+                          blocking_reasons: autonomyReport.continuous_observation.blocking_reasons,
+                          active_consumers_as_of_until:
+                            autonomyReport.continuous_observation.active_consumers_as_of_until,
+                        },
+                      }),
                   version_cohorts: autonomyReport.version_cohorts.map((v) => ({
                     release_key: v.release_key,
                     runtime_version: v.runtime_version,

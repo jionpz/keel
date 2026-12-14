@@ -217,6 +217,8 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
           detail,
           checkpoint: degradedCheckpoint,
           worked,
+          scanCompleted: false,
+          consumeCompleted: worked,
         })
       } else {
         await context.heartbeat(degradedCheckpoint)
@@ -230,6 +232,8 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
         detail: null,
         checkpoint,
         worked,
+        scanCompleted: true,
+        consumeCompleted: worked,
       })
     } else {
       await context.heartbeat(checkpoint)
@@ -251,6 +255,7 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
     context: ServiceComponentContext,
     phase: ManagedPhase,
   ): Promise<void> => {
+    let lastIdleReportAt = 0
     while (!context.stop.requested) {
       let didWork = false
       try {
@@ -264,13 +269,18 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
           const recovered = failures.delete(phase)
           if (result.value !== null) {
             didWork = true
+            lastIdleReportAt = Date.now()
             await syncPoolHealth(
               context,
               { ...result.value.checkpoint, workers: ticketWorkers },
               true,
             )
-          } else if (recovered) {
-            await syncPoolHealth(context, { phase, workers: ticketWorkers }, false)
+          } else {
+            const nowMs = Date.now()
+            if (recovered || nowMs - lastIdleReportAt >= 15_000) {
+              lastIdleReportAt = nowMs
+              await syncPoolHealth(context, { phase, workers: ticketWorkers }, false)
+            }
           }
         }
       } catch (error) {
@@ -291,6 +301,7 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
 
   const runTicketSlot = async (context: ServiceComponentContext, slot: number): Promise<void> => {
     const key = `ticket:${slot}`
+    let lastIdleReportAt = 0
     while (!context.stop.requested) {
       let didWork = false
       try {
@@ -305,13 +316,22 @@ export function createManagedPoolComponent(options: ManagedPoolComponentOptions)
           const recovered = failures.delete(key)
           if (result.value !== null) {
             didWork = true
+            lastIdleReportAt = Date.now()
             await syncPoolHealth(
               context,
               { ...result.value.checkpoint, slot, workers: ticketWorkers },
               true,
             )
-          } else if (recovered) {
-            await syncPoolHealth(context, { phase: 'ticket', slot, workers: ticketWorkers }, false)
+          } else {
+            const nowMs = Date.now()
+            if (recovered || nowMs - lastIdleReportAt >= 15_000) {
+              lastIdleReportAt = nowMs
+              await syncPoolHealth(
+                context,
+                { phase: 'ticket', slot, workers: ticketWorkers },
+                false,
+              )
+            }
           }
         }
       } catch (error) {

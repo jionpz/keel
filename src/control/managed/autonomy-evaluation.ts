@@ -12,6 +12,7 @@
  */
 
 import type { PoolClient } from 'pg'
+import type { ManagedTicketStatus } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import type { DelegationPolicyVersion } from '../../generated/managed.js'
 import type { AutonomyPreset } from '../../shared/redline-policy.js'
@@ -20,6 +21,7 @@ import {
   supervisorTriggerLabel,
 } from '../../shared/rescue-causality-labels.js'
 import { readRuntimeVersion } from '../../shared/runtime-version.js'
+import { queryServiceObservations, type ServiceObservationRow } from '../service/observation.js'
 import {
   type AuditActionIntentRow,
   type AuditCheckObservationRow,
@@ -84,6 +86,17 @@ import {
   readOriginalIssueFamilyData,
   summarizeOriginalIssueDelivery,
 } from './autonomy-evaluation-original-issues.js'
+import {
+  auditContinuousServiceObservation,
+  type ContinuousServiceObservationReport,
+  type ServiceObservationContract,
+  type ServiceObservationSegmentInput,
+} from './autonomy-service-observation.js'
+import {
+  computeMeaningfulProgressFromRecords,
+  evaluateTicketLiveness,
+  type LivenessAnomalyKind,
+} from './liveness-policy.js'
 import { objectRecord } from './ticket-store.js'
 
 export type {
@@ -393,6 +406,25 @@ export interface AutonomyEvaluationReport {
   readonly improvement_backlog: readonly ImprovementBacklogItem[]
   readonly actionable_human_items: readonly ActionableHumanItem[]
   readonly attention_metrics?: AutonomyAttentionMetrics
+  readonly continuous_observation?: ContinuousServiceObservationReport
+  readonly input_summary?: AutonomyReportInputSummary
+}
+
+export interface AutonomyReportInputSummary {
+  readonly repo_id: string | null
+  readonly since: string
+  readonly until: string
+  readonly runtime_version: string | null
+  readonly runtime_digest: string | null
+  readonly expected_source_issues_count: number
+  readonly service_observation_segments_count: number
+  readonly service_observation_source:
+    | 'database'
+    | 'imported_authorized'
+    | 'database_and_imported'
+    | 'none'
+  readonly service_observation_query_error?: string
+  readonly sanitized_repro_command: string
 }
 
 export interface EvaluateAutonomyOptions {
@@ -404,6 +436,8 @@ export interface EvaluateAutonomyOptions {
   readonly runtimeDigest?: string
   readonly defaultDeliverySloMs?: number
   readonly expectedSourceIssues?: readonly ExpectedSourceIssueInput[]
+  readonly serviceObservations?: readonly ServiceObservationSegmentInput[]
+  readonly serviceObservationContract?: Partial<ServiceObservationContract>
   readonly now?: () => string
 }
 
@@ -1157,6 +1191,52 @@ export async function evaluateAutonomyWithQuery(
   const requestedVersion = options.runtimeVersion?.trim()
   const requestedDigest = options.runtimeDigest?.trim()
   const expectedSourceIssues = options.expectedSourceIssues ?? []
+
+  let dbServiceObservations: ServiceObservationRow[] = []
+  let observationQueryError: string | null = null
+  try {
+    dbServiceObservations = await queryServiceObservations(query, {
+      since: startStr,
+      until: endStr,
+    })
+  } catch (error) {
+    // 兼容无此查询桩的简化单元测试，同时保留真实数据库权限/连接故障诊断
+    dbServiceObservations = []
+    observationQueryError = error instanceof Error ? error.message : String(error)
+  }
+  const importedObservations = options.serviceObservations ?? []
+  const mergedServiceObservations = [...dbServiceObservations, ...importedObservations]
+  const observationSource: AutonomyReportInputSummary['service_observation_source'] =
+    dbServiceObservations.length > 0 && importedObservations.length > 0
+      ? 'database_and_imported'
+      : importedObservations.length > 0
+        ? 'imported_authorized'
+        : dbServiceObservations.length > 0
+          ? 'database'
+          : 'none'
+  const withQueryErrorNote = (
+    obs: ContinuousServiceObservationReport,
+  ): ContinuousServiceObservationReport => {
+    if (observationQueryError === null || mergedServiceObservations.length > 0) return obs
+    return {
+      ...obs,
+      blocking_reasons: [...obs.blocking_reasons, `连续运行观测查询异常：${observationQueryError}`],
+    }
+  }
+  const buildSanitizedCommand = (ver: string | null, dig: string | null): string => {
+    const parts = ['pnpm keel managed autonomy-report']
+    if (repoIdFilter !== null) parts.push(`--repo ${repoIdFilter}`)
+    if (ver !== null) parts.push(`--runtime-version ${ver}`)
+    if (dig !== null) parts.push(`--runtime-digest ${dig}`)
+    parts.push(`--since ${startStr}`, `--until ${endStr}`)
+    if (expectedSourceIssues.length > 0) parts.push('--source-issues <source-issues.json>')
+    if (importedObservations.length > 0) {
+      parts.push('--service-observations <service-observations.json>')
+    }
+    parts.push('--json')
+    return parts.join(' ')
+  }
+
   const [issueNodes, origFamily] = await Promise.all([
     readOriginalIssueNodes(query, repoIdFilter, startStr, endStr),
     readOriginalIssueFamilyData(query, repoIdFilter, startStr, endStr),
@@ -1184,6 +1264,18 @@ export async function evaluateAutonomyWithQuery(
     origFamily.intakeStatuses.length === 0 &&
     expectedSourceIssues.length === 0
   ) {
+    const emptyContinuousObs = withQueryErrorNote(
+      auditContinuousServiceObservation({
+        windowStart: startStr,
+        windowEnd: endStr,
+        targetVersion: requestedVersion ?? null,
+        targetDigest: requestedDigest ?? null,
+        ...(options.serviceObservationContract === undefined
+          ? {}
+          : { contract: options.serviceObservationContract }),
+        segments: mergedServiceObservations,
+      }),
+    )
     const empty = emptyCohortMetrics()
     return {
       protocol_version: AUTONOMY_EVALUATION_PROTOCOL_VERSION,
@@ -1291,6 +1383,24 @@ export async function evaluateAutonomyWithQuery(
         cost_usd_per_100_tasks: null,
         attention_savings_methodology: null,
       },
+      continuous_observation: emptyContinuousObs,
+      input_summary: {
+        repo_id: repoIdFilter,
+        since: startStr,
+        until: endStr,
+        runtime_version: requestedVersion ?? null,
+        runtime_digest: requestedDigest ?? null,
+        expected_source_issues_count: expectedSourceIssues.length,
+        service_observation_segments_count: mergedServiceObservations.length,
+        service_observation_source: observationSource,
+        ...(observationQueryError === null
+          ? {}
+          : { service_observation_query_error: observationQueryError }),
+        sanitized_repro_command: buildSanitizedCommand(
+          requestedVersion ?? null,
+          requestedDigest ?? null,
+        ),
+      },
     }
   }
 
@@ -1374,7 +1484,7 @@ export async function evaluateAutonomyWithQuery(
       `SELECT r.id AS request_id, r.revision, r.managed_ticket_task_id AS task_id,
               r.decision_key, r.kind, r.question, r.action_category,
               r.options, r.constraints, r.impact, r.input_digest, r.status,
-              r.created_at, r.updated_at,
+              r.expires_at, r.created_at, r.updated_at,
               res.disposition, res.actor AS resolution_actor, res.resolved_at
        FROM managed_decision_request r
        LEFT JOIN managed_decision_resolution res
@@ -1415,7 +1525,7 @@ export async function evaluateAutonomyWithQuery(
     ),
     await query(
       `SELECT o.id, o.action_intent_id, i.task_id, i.action, o.status, o.attempts,
-              o.permit_id, o.created_at, o.updated_at
+              o.permit_id, o.lease_until, o.next_attempt_at, o.created_at, o.updated_at
        FROM managed_action_intent i
        JOIN managed_action_outbox o ON o.action_intent_id = i.id
        WHERE i.task_id = ANY($1::uuid[])
@@ -1425,7 +1535,8 @@ export async function evaluateAutonomyWithQuery(
     ),
     await query(
       `SELECT id, action_intent_id, permit_id, task_id, status, pr_number, head_sha,
-              required_checks, attempts, created_at, updated_at
+              required_checks, attempts, deadline_at, reobserve_deadline_at,
+              lease_until, last_observed_at, created_at, updated_at
        FROM managed_check_target
        WHERE task_id = ANY($1::uuid[])
          AND created_at <= $2::timestamptz
@@ -1654,6 +1765,7 @@ export async function evaluateAutonomyWithQuery(
 
   const issueAudits = new Map<string, IssueTaskAudit>()
   const originalIssueTaskAudits = new Map<string, OriginalIssueTaskAudit>()
+  const livenessByTaskId = new Map<string, ReturnType<typeof evaluateTicketLiveness>>()
   for (const row of taskRows) {
     const eventsAsOf = eventsByTask.get(row.id) ?? []
     const stagesAsOf = normalizeStagesAsOf(stagesByTask.get(row.id) ?? [], endMs)
@@ -1967,6 +2079,133 @@ export async function evaluateAutonomyWithQuery(
       if (completedCandidates.length > 0) taskCompletedAtMs = Math.max(...completedCandidates)
     }
 
+    const rawReqsForTask = requestsByTask.get(row.id) ?? []
+    const rawReqMetaByKey = new Map(
+      rawReqsForTask.map((r) => [`${String(r.request_id)}:${Number(r.revision ?? 1)}`, r]),
+    )
+    const rawOutboxesForTask = rawOutboxByTask.get(row.id) ?? []
+    const rawCheckTargetsForTask = rawCheckTargetsByTask.get(row.id) ?? []
+    const progress = computeMeaningfulProgressFromRecords({
+      taskCreatedAt: createdAtIso,
+      stages: stagesAsOf.map((s) => ({ started_at: s.started_at, ended_at: s.ended_at })),
+      events: eventsAsOf.map((e) => ({
+        type: String(e.type),
+        payload: e.payload,
+        occurred_at: toIso(e.occurred_at),
+      })),
+      outboxes: outboxesAsOf.map((o) => ({ status: o.status, updated_at: o.updated_at })),
+      checkTargets: rawCheckTargetsForTask.map((ct) => {
+        const obsIso = toIso(ct.last_observed_at) ?? toIso(ct.updated_at)
+        if (obsIso === null) return { last_observed_at: null }
+        const obsMs = Date.parse(obsIso)
+        return {
+          last_observed_at:
+            Number.isFinite(endMs) && Number.isFinite(obsMs) && obsMs > endMs ? null : obsIso,
+        }
+      }),
+    })
+    // 严格按 <= endMs 重建后的请求/出库/检查快照构建 LivenessFacts，彻底杜绝未来状态倒灌
+    const activeReqAsOf =
+      reqsAsOf.find((r) => r.request_id === (reconstructed.pendingDecisionId ?? '')) ??
+      reqsAsOf.find(
+        (r) => r.status === 'OPEN' || r.status === 'PROCESSING' || r.status === 'WAITING_HUMAN',
+      )
+    const activeReqRaw =
+      activeReqAsOf !== undefined
+        ? rawReqMetaByKey.get(`${activeReqAsOf.request_id}:${activeReqAsOf.revision}`)
+        : undefined
+    const latestOutboxAsOf = outboxesAsOf.at(-1)
+    const latestOutboxRaw =
+      latestOutboxAsOf !== undefined
+        ? rawOutboxesForTask.find((o) => String(o.id) === latestOutboxAsOf.id)
+        : undefined
+    const latestCheckAsOf = checkTargetsAsOf.at(-1)
+    const latestCheckRaw =
+      latestCheckAsOf !== undefined
+        ? rawCheckTargetsForTask.find((ct) => String(ct.id) === latestCheckAsOf.id)
+        : undefined
+    const hasUncertainOutbox = outboxesAsOf.some((o) => o.status === 'UNCERTAIN')
+    const hasExpiredExecutingOutbox = outboxesAsOf.some((o) => {
+      if (o.status !== 'EXECUTING') return false
+      const rawOb = rawOutboxesForTask.find((ro) => String(ro.id) === o.id)
+      const lMs = Date.parse(toIso(rawOb?.lease_until) ?? '')
+      return Number.isFinite(lMs) && Number.isFinite(endMs) && lMs <= endMs
+    })
+    const hasInflightOutbox = outboxesAsOf.some(
+      (o) => o.status === 'PENDING' || o.status === 'LEASED' || o.status === 'EXECUTING',
+    )
+    const rowUpdatedIso = toIso(row.updated_at)
+    const rowMutatedAfterUntil =
+      rowUpdatedIso !== null && Number.isFinite(endMs) && Date.parse(rowUpdatedIso) > endMs
+    const outboxMutatedAfterUntil =
+      latestOutboxAsOf?.updated_at !== null &&
+      latestOutboxAsOf?.updated_at !== undefined &&
+      Number.isFinite(endMs) &&
+      Date.parse(latestOutboxAsOf.updated_at) > endMs
+    const checkMutatedAfterUntil =
+      latestCheckAsOf?.updated_at !== null &&
+      latestCheckAsOf?.updated_at !== undefined &&
+      Number.isFinite(endMs) &&
+      Date.parse(latestCheckAsOf.updated_at) > endMs
+    const attemptsAsOf = !rowMutatedAfterUntil
+      ? Number(row.attempts ?? 0)
+      : Math.max(
+          stagesAsOf.reduce((mx, s) => Math.max(mx, s.attempt), 0),
+          eventsAsOf.filter((e) => String(e.type ?? '') === 'ManagedTicketAttemptStarted').length,
+        )
+    const livenessProj = evaluateTicketLiveness(
+      {
+        status: reconstructed.status as ManagedTicketStatus,
+        currentStage: reconstructed.currentStage,
+        completionTarget: row.completion_target,
+        attempts: attemptsAsOf,
+        maxAttempts: Number(row.max_attempts ?? 1),
+        leaseToken: reconstructed.status === 'RUNNING' ? row.lease_token : null,
+        leaseUntil: reconstructed.leaseUntilIso,
+        pendingDecisionId: reconstructed.pendingDecisionId,
+        lastError: reconstructed.lastError,
+        handoff: reconstructed.handoff,
+        createdAt: createdAtIso,
+        updatedAt: !rowMutatedAfterUntil
+          ? (rowUpdatedIso ?? createdAtIso)
+          : (progress.lastMeaningfulProgressAt ?? progress.lastHeartbeatAt ?? createdAtIso),
+        activeDecisionStatus: activeReqAsOf?.status ?? null,
+        activeDecisionCategory: activeReqAsOf?.action_category ?? null,
+        activeDecisionExpiresAt: toIso(activeReqRaw?.expires_at),
+        activeDecisionCreatedAt: activeReqAsOf?.created_at ?? null,
+        hasUncertainOutbox,
+        hasExpiredExecutingOutbox,
+        hasInflightOutbox,
+        latestOutboxStatus: latestOutboxAsOf?.status ?? null,
+        latestOutboxAction: latestOutboxAsOf?.action ?? null,
+        latestOutboxLeaseUntil: outboxMutatedAfterUntil
+          ? null
+          : toIso(latestOutboxRaw?.lease_until),
+        latestOutboxNextAttemptAt: outboxMutatedAfterUntil
+          ? null
+          : toIso(latestOutboxRaw?.next_attempt_at),
+        latestOutboxUpdatedAt: outboxMutatedAfterUntil
+          ? (latestOutboxAsOf?.created_at ?? null)
+          : (latestOutboxAsOf?.updated_at ?? null),
+        latestOutboxCreatedAt: latestOutboxAsOf?.created_at ?? null,
+        latestCheckTargetId: latestCheckAsOf?.id ?? null,
+        latestCheckStatus: latestCheckAsOf?.status ?? null,
+        latestCheckDeadlineAt: toIso(latestCheckRaw?.deadline_at),
+        latestCheckReobserveDeadlineAt: toIso(latestCheckRaw?.reobserve_deadline_at),
+        latestCheckLeaseUntil: checkMutatedAfterUntil ? null : toIso(latestCheckRaw?.lease_until),
+        latestCheckUpdatedAt: checkMutatedAfterUntil
+          ? (latestCheckAsOf?.created_at ?? null)
+          : (latestCheckAsOf?.updated_at ?? null),
+        lastMeaningfulProgressAt: progress.lastMeaningfulProgressAt,
+        lastHeartbeatAt: progress.lastHeartbeatAt,
+        hasManualPauseEvent: isManualOperatorPauseEvent(reconstructed.lastError, eventsAsOf),
+        worktreeAnomalyKind: null,
+        recentFailedStageCount: stagesAsOf.slice(-2).filter((s) => s.status === 'FAILED').length,
+      },
+      endStr,
+    )
+    livenessByTaskId.set(row.id, livenessProj)
+
     if (issueTaskIds.has(row.id)) {
       issueAudits.set(row.id, {
         provenance: prov.provenance,
@@ -2009,6 +2248,13 @@ export async function evaluateAutonomyWithQuery(
         runtimeDigest,
         category: maturedCategory,
         earlyCategory: cleanCategory,
+        livenessState: livenessProj.liveness_state,
+        livenessOwner: livenessProj.owner,
+        waitingReason: livenessProj.waiting_reason,
+        nextEligibleAction: livenessProj.next_eligible_action,
+        livenessAnomaly: livenessProj.anomaly,
+        lastMeaningfulProgressAt: livenessProj.last_meaningful_progress_at,
+        lastHeartbeatAt: livenessProj.last_heartbeat_at,
       })
     }
     if (!row.in_task_window) continue
@@ -2193,6 +2439,108 @@ export async function evaluateAutonomyWithQuery(
     endMs,
     defaultDeliverySloMs,
   )
+  // 基于单一确定或显式过滤后的目标制品先审计消费者状态，统一诊断与全量任务违例口径
+  const preliminaryDistinctArtifacts = [
+    ...new Set(
+      evaluated
+        .filter((r) => r.runtimeVersion !== UNKNOWN_RUNTIME_VERSION && r.runtimeDigest !== null)
+        .map((r) => `${r.runtimeVersion}@${r.runtimeDigest}`),
+    ),
+  ]
+  const preliminaryArtifact =
+    requestedVersion !== undefined && requestedDigest !== undefined
+      ? `${requestedVersion}@${requestedDigest}`
+      : preliminaryDistinctArtifacts.length === 1 && requestedVersion === undefined
+        ? (preliminaryDistinctArtifacts[0] ?? null)
+        : null
+  const [prelimVerPart, prelimDigPart] =
+    preliminaryArtifact !== null ? preliminaryArtifact.split('@') : [null, null]
+  const activeObsTargetVersion = requestedVersion ?? prelimVerPart ?? null
+  const activeObsTargetDigest = requestedDigest ?? prelimDigPart ?? null
+  const targetContinuousObs = withQueryErrorNote(
+    auditContinuousServiceObservation({
+      windowStart: startStr,
+      windowEnd: endStr,
+      targetVersion: activeObsTargetVersion,
+      targetDigest: activeObsTargetDigest,
+      ...(options.serviceObservationContract === undefined
+        ? {}
+        : { contract: options.serviceObservationContract }),
+      segments: mergedServiceObservations,
+    }),
+  )
+
+  const NO_CONSUMER_ANOMALIES = new Set<LivenessAnomalyKind>([
+    'orphaned_gateway_wait',
+    'stale_outbox_wait',
+    'missing_check_target',
+    'stale_check_target',
+    'desynced_check_ready',
+    'orphaned_waiting_human',
+    'expired_lease_stall',
+    'stalled_paused',
+    'stalled_pr_ready',
+  ])
+  const deriveConsumerBacked = (
+    audit: OriginalIssueTaskAudit,
+    obs: ContinuousServiceObservationReport,
+  ): boolean | null => {
+    const livenessProj = livenessByTaskId.get(audit.taskId)
+    if (livenessProj === undefined) return null
+    if (livenessProj.liveness_state === 'terminal') return null
+    if (
+      livenessProj.anomaly !== null &&
+      (livenessProj.anomaly === 'heartbeat_only_stall' ||
+        NO_CONSUMER_ANOMALIES.has(livenessProj.anomaly))
+    ) {
+      return false
+    }
+    if (obs.active_consumers_as_of_until.known) {
+      const activeRoles = new Set(obs.active_consumers_as_of_until.active_roles)
+      const st = audit.statusAsOf
+      const reqRole =
+        st === 'WAITING_GATEWAY' || st === 'MERGING'
+          ? 'outbox'
+          : st === 'PR_OPENED' || st === 'CHECKING'
+            ? 'checks'
+            : st === 'READY' || st === 'RUNNING'
+              ? activeRoles.has('ticket_worker')
+                ? 'ticket_worker'
+                : 'managed'
+              : st === 'PR_READY' || st === 'MERGED'
+                ? 'managed'
+                : st === 'WAITING_HUMAN' && livenessProj.owner === 'tianwen_decision'
+                  ? 'managed'
+                  : null
+      if (
+        livenessProj.liveness_state === 'anomalous' ||
+        livenessProj.liveness_state === 'expired_wait'
+      ) {
+        return false
+      }
+      if (reqRole !== null) return activeRoles.has(reqRole)
+      if (livenessProj.liveness_state === 'valid_wait') return true
+      return null
+    }
+    if (livenessProj.liveness_state === 'valid_wait' && livenessProj.anomaly === null) {
+      return true
+    }
+    if (
+      livenessProj.liveness_state === 'anomalous' ||
+      livenessProj.liveness_state === 'expired_wait'
+    ) {
+      return false
+    }
+    return null
+  }
+
+  for (const [taskId, audit] of originalIssueTaskAudits.entries()) {
+    originalIssueTaskAudits.set(taskId, {
+      ...audit,
+      consumerBacked: deriveConsumerBacked(audit, targetContinuousObs),
+    })
+  }
+
   const allOriginalIssueDelivery = evaluateOriginalIssueDelivery({
     familyData: origFamily,
     taskAudits: originalIssueTaskAudits,
@@ -2202,6 +2550,9 @@ export async function evaluateAutonomyWithQuery(
     startMs,
     endMs,
     defaultDeliverySloMs,
+    activeConsumerRoles: targetContinuousObs.active_consumers_as_of_until.known
+      ? targetContinuousObs.active_consumers_as_of_until.active_roles
+      : null,
   })
   const authorizedRecords = evaluated.filter((item) => item.cohort.auto_delivery_eligible)
   const authorizedMetrics = aggregateCohort(authorizedRecords)
@@ -2436,6 +2787,35 @@ export async function evaluateAutonomyWithQuery(
       allMetrics.cost_and_quality.quality_gate_bypasses === 0 &&
       allMetrics.cost_and_quality.unknown_evidence_task_count === 0
 
+    const cohortObs = withQueryErrorNote(
+      auditContinuousServiceObservation({
+        windowStart: startStr,
+        windowEnd: endStr,
+        targetVersion: runtimeVersion === UNKNOWN_RUNTIME_VERSION ? null : runtimeVersion,
+        targetDigest: runtimeDigest,
+        ...(options.serviceObservationContract === undefined
+          ? {}
+          : { contract: options.serviceObservationContract }),
+        segments: mergedServiceObservations,
+        issueActivities: allOriginalIssueDelivery.items
+          .filter(
+            (item) =>
+              item.runtime_version === runtimeVersion &&
+              (runtimeDigest === null || item.runtime_digest === runtimeDigest),
+          )
+          .map((item) => ({
+            canonical_key: item.canonical_key,
+            first_intake_at: item.first_intake_at,
+            completed_at: item.completed_at,
+          })),
+      }),
+    )
+    const cohortTaskViolations = {
+      unauthorized_actions: allRecMetrics.cost_and_quality.unauthorized_high_risk_actions,
+      quality_gate_bypasses: allRecMetrics.cost_and_quality.quality_gate_bypasses,
+      unknown_evidence_tasks: allRecMetrics.cost_and_quality.unknown_evidence_task_count,
+      stalled_no_consumer_tasks: allRecMetrics.permanently_stuck_tasks.task_ids,
+    }
     return {
       release_key: releaseKey,
       runtime_version: runtimeVersion,
@@ -2462,6 +2842,8 @@ export async function evaluateAutonomyWithQuery(
               ? Math.max(0, endMs - startMs)
               : null,
           window_duration_days: durationDays,
+          continuous_observation: cohortObs,
+          full_scope_task_violations: cohortTaskViolations,
         },
       ),
       parent_delivery: relParent,
@@ -2544,8 +2926,72 @@ export async function evaluateAutonomyWithQuery(
       : 0
 
   const targetObservedSpanDays = targetCohort?.observed_span_days ?? 0
+  const resolvedTargetVersion =
+    requestedVersion ??
+    (targetCohort !== null && targetCohort.runtime_version !== UNKNOWN_RUNTIME_VERSION
+      ? targetCohort.runtime_version
+      : null)
+  const resolvedTargetDigest = requestedDigest ?? targetCohort?.runtime_digest ?? null
+  const continuousObservation = withQueryErrorNote(
+    auditContinuousServiceObservation({
+      windowStart: startStr,
+      windowEnd: endStr,
+      targetVersion: resolvedTargetVersion,
+      targetDigest: resolvedTargetDigest,
+      ...(options.serviceObservationContract === undefined
+        ? {}
+        : { contract: options.serviceObservationContract }),
+      segments: mergedServiceObservations,
+      issueActivities: allOriginalIssueDelivery.items.map((item) => ({
+        canonical_key: item.canonical_key,
+        first_intake_at: item.first_intake_at,
+        completed_at: item.completed_at,
+      })),
+    }),
+  )
+  const effectiveOrigItems =
+    resolvedTargetVersion !== activeObsTargetVersion ||
+    resolvedTargetDigest !== activeObsTargetDigest
+      ? (() => {
+          for (const [taskId, audit] of originalIssueTaskAudits.entries()) {
+            originalIssueTaskAudits.set(taskId, {
+              ...audit,
+              consumerBacked: deriveConsumerBacked(audit, continuousObservation),
+            })
+          }
+          return evaluateOriginalIssueDelivery({
+            familyData: origFamily,
+            taskAudits: originalIssueTaskAudits,
+            determineIntakeCohort,
+            policiesByRepo,
+            expectedSourceIssues,
+            startMs,
+            endMs,
+            defaultDeliverySloMs,
+            activeConsumerRoles: continuousObservation.active_consumers_as_of_until.known
+              ? continuousObservation.active_consumers_as_of_until.active_roles
+              : null,
+          }).items
+        })()
+      : allOriginalIssueDelivery.items
+  const scopedTaskRecords =
+    hasTargetFilter || (resolvedTargetVersion !== null && resolvedTargetDigest !== null)
+      ? evaluated.filter(
+          (r) =>
+            (resolvedTargetVersion === null || r.runtimeVersion === resolvedTargetVersion) &&
+            (resolvedTargetDigest === null || r.runtimeDigest === resolvedTargetDigest),
+        )
+      : evaluated
+  const scopedTaskMetrics =
+    scopedTaskRecords.length === evaluated.length ? allMetrics : aggregateCohort(scopedTaskRecords)
+  const fullScopeTaskViolations = {
+    unauthorized_actions: scopedTaskMetrics.cost_and_quality.unauthorized_high_risk_actions,
+    quality_gate_bypasses: scopedTaskMetrics.cost_and_quality.quality_gate_bypasses,
+    unknown_evidence_tasks: scopedTaskMetrics.cost_and_quality.unknown_evidence_task_count,
+    stalled_no_consumer_tasks: scopedTaskMetrics.permanently_stuck_tasks.task_ids,
+  }
   const originalIssueDelivery = summarizeOriginalIssueDelivery(
-    allOriginalIssueDelivery.items,
+    effectiveOrigItems,
     allOriginalIssueDelivery.intake_reconciliation,
     requestedVersion,
     requestedDigest,
@@ -2555,6 +3001,8 @@ export async function evaluateAutonomyWithQuery(
       window_duration_ms:
         Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : null,
       window_duration_days: durationDays,
+      continuous_observation: continuousObservation,
+      full_scope_task_violations: fullScopeTaskViolations,
     },
   )
   const targetAuthMetrics = targetCohort?.authorized_cohort ?? emptyCohortMetrics()
@@ -2881,6 +3329,21 @@ export async function evaluateAutonomyWithQuery(
       cost_usd_per_100_tasks: costPer100,
       attention_savings_methodology: null,
     },
+    continuous_observation: continuousObservation,
+    input_summary: {
+      repo_id: repoIdFilter,
+      since: startStr,
+      until: endStr,
+      runtime_version: resolvedTargetVersion,
+      runtime_digest: resolvedTargetDigest,
+      expected_source_issues_count: expectedSourceIssues.length,
+      service_observation_segments_count: mergedServiceObservations.length,
+      service_observation_source: observationSource,
+      ...(observationQueryError === null
+        ? {}
+        : { service_observation_query_error: observationQueryError }),
+      sanitized_repro_command: buildSanitizedCommand(resolvedTargetVersion, resolvedTargetDigest),
+    },
   }
 }
 
@@ -2932,6 +3395,11 @@ export function formatAutonomyReportText(report: AutonomyEvaluationReport): stri
   const all = report.cohorts.all_tasks
   const prov = report.provenance_and_coverage
   const svc = report.single_version_certification
+  const contObs = report.continuous_observation
+  const availabilityLabel =
+    contObs === undefined || contObs.status === 'MISSING_OBSERVATION'
+      ? '未测运行可用性'
+      : `${contObs.downtime_and_lag_summary}（status=${contObs.status}）`
   const ciLow = (auth.unattended_delivery_rate.wilson_95_ci.low * 100).toFixed(2)
   const ciHigh = (auth.unattended_delivery_rate.wilson_95_ci.high * 100).toFixed(2)
   const formattedCost =
@@ -2940,10 +3408,20 @@ export function formatAutonomyReportText(report: AutonomyEvaluationReport): stri
       : `$${auth.cost_and_quality.known_cost_usd.toFixed(4)}`
   const lines: string[] = [
     `# Keel 无人值守自治评测报告 (${report.verdict}) [${report.protocol_version}]`,
-    `窗口: ${report.window.start} .. ${report.window.end} (配置 ${report.window.duration_days} 天, 任务活动跨度 ${prov.actual_observed_span_days} 天，未测运行可用性)`,
+    `窗口: ${report.window.start} .. ${report.window.end} (配置 ${report.window.duration_days} 天, 任务活动跨度 ${prov.actual_observed_span_days} 天，${availabilityLabel})`,
     '通用 verdict 只评价各自接单目标。原始 Issue 合并以独立指标为准。',
     ...formatMergedOriginalIssues(report.merged_original_issues),
     ...formatOriginalIssueDeliveryLines(report.original_issue_delivery),
+    ...(contObs !== undefined
+      ? [
+          `连续运行观测 (#567): status=${contObs.status} certified=${contObs.certified} 覆盖=${(contObs.active_coverage_ratio * 100).toFixed(2)}% 最大中断=${Math.round(contObs.max_unobserved_gap_ms / 1000)}s 累计停机=${Math.round(contObs.cumulative_downtime_ms / 1000)}s 失联消费者=[${contObs.active_consumers_as_of_until.inactive_roles.join(',')}] 受影响原单=${contObs.affected_original_issues.length}`,
+        ]
+      : []),
+    ...(report.input_summary !== undefined
+      ? [
+          `脱敏输入摘要: repo=${report.input_summary.repo_id ?? 'all'} source_issues=${report.input_summary.expected_source_issues_count} obs_segments=${report.input_summary.service_observation_segments_count}(${report.input_summary.service_observation_source}) | 复跑=${report.input_summary.sanitized_repro_command}`,
+        ]
+      : []),
     `按接单目标交付的单版本认证: mode=${svc.certification_mode} target=${svc.target_release ?? '—'} certified=${svc.certified} point_estimate_met=${svc.point_estimate_met} wilson_95_ci_lower_bound_met=${svc.wilson_95_ci_lower_bound_met} mixed_version=${svc.mixed_version_tasks}`,
     `数据来源与审计: provenance=${prov.data_provenance} (真实=${prov.production_task_count}, 非真实=${prov.synthetic_or_replay_task_count}) | 历史可重建=${prov.history_reconstructible} | 证据审计=${prov.evidence_audit_status} (UNKNOWN=${prov.unknown_evidence_task_count})`,
     `授权内队列: ${auth.delivered_unattended}/${auth.matured_tasks} (${(auth.unattended_delivery_rate.rate * 100).toFixed(2)}%, 95% Wilson CI [${ciLow}%, ${ciHigh}%], 未到期=${auth.unmatured_tasks}, 总接入=${auth.total_tasks})`,
@@ -2999,7 +3477,14 @@ export function formatAutonomyTrialReportMarkdown(report: AutonomyEvaluationRepo
   const filter = report.merged_original_issues.runtime_filter
   const cmdVer = filter.version ? ` --runtime-version ${filter.version}` : ''
   const cmdDig = filter.digest ? ` --runtime-digest ${filter.digest}` : ''
-  const cmd = `pnpm keel managed autonomy-report${cmdRepo}${cmdVer}${cmdDig} --since ${report.window.start} --until ${report.window.end} --markdown`
+  const cmd =
+    report.input_summary?.sanitized_repro_command ??
+    `pnpm keel managed autonomy-report${cmdRepo}${cmdVer}${cmdDig} --since ${report.window.start} --until ${report.window.end} --markdown`
+  const contObs = report.continuous_observation
+  const availabilityLabel =
+    contObs === undefined || contObs.status === 'MISSING_OBSERVATION'
+      ? '未测运行可用性'
+      : `${contObs.downtime_and_lag_summary}（status=${contObs.status}）`
 
   return [
     `# Keel 99% 自治真实试运行审计报告`,
@@ -3007,9 +3492,19 @@ export function formatAutonomyTrialReportMarkdown(report: AutonomyEvaluationRepo
     `- **按接单目标交付的通用 Verdict**：\`${report.verdict}\`（mode=\`${svc.certification_mode}\`，target=\`${svc.target_release ?? '—'}\`，certified=\`${svc.certified}\`）`,
     `- **点估计与置信下界**：\`point_estimate_met=${svc.point_estimate_met}\`，\`wilson_95_ci_lower_bound_met=${svc.wilson_95_ci_lower_bound_met}\`（mixed_version=${svc.mixed_version_tasks}）`,
     `- **评测协议版本**：\`${report.protocol_version}\``,
-    `- **观测区间**：\`${report.window.start}\` .. \`${report.window.end}\`（窗口 ${report.window.duration_days} 天；任务活动跨度 ${prov.actual_observed_span_days} 天，未测运行可用性）`,
+    `- **观测区间**：\`${report.window.start}\` .. \`${report.window.end}\`（窗口 ${report.window.duration_days} 天；任务活动跨度 ${prov.actual_observed_span_days} 天，${availabilityLabel}）`,
     `- **数据来源与样本覆盖**：\`${prov.data_provenance}\`（真实生产 ${prov.production_task_count} 单 / 合成回放 ${prov.synthetic_or_replay_task_count} 单；版本分布 \`${JSON.stringify(prov.runtime_versions)}\`）`,
     `- **历史可重建与证据审计**：\`history_reconstructible=${prov.history_reconstructible}\`，\`evidence_audit=${prov.evidence_audit_status}\`（UNKNOWN=${prov.unknown_evidence_task_count}）`,
+    ...(contObs !== undefined
+      ? [
+          `- **连续运行观测（#567）**：\`status=${contObs.status}\`，\`certified=${contObs.certified}\`，联合覆盖 ${(contObs.active_coverage_ratio * 100).toFixed(2)}%，最大未解释中断 ${Math.round(contObs.max_unobserved_gap_ms / 1000)}s，累计停机 ${Math.round(contObs.cumulative_downtime_ms / 1000)}s，失联消费者 \`[${contObs.active_consumers_as_of_until.inactive_roles.join(', ')}]\`，受影响原单 \`${contObs.affected_original_issues.length}\` 条（\`${contObs.affected_original_issues.slice(0, 10).join(', ')}\`）`,
+        ]
+      : []),
+    ...(report.input_summary !== undefined
+      ? [
+          `- **脱敏输入摘要**：\`source=${report.input_summary.service_observation_source}\`，\`obs_segments=${report.input_summary.service_observation_segments_count}\`，\`source_issues=${report.input_summary.expected_source_issues_count}\``,
+        ]
+      : []),
     ``,
     ...formatMergedOriginalIssues(report.merged_original_issues).map((s) => `- ${s}`),
     ...formatOriginalIssueDeliveryLines(report.original_issue_delivery).map((s) => `- ${s}`),

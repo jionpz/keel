@@ -1,5 +1,6 @@
 /** managed 控制面人工排障、授权与运维 CLI。 */
 
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import {
   type ManagedActionGatewayDeps,
@@ -14,6 +15,7 @@ import {
   formatAutonomyTrialReportMarkdown,
 } from '../control/managed/autonomy-evaluation.js'
 import { publishHighAutonomyPolicy } from '../control/managed/autonomy-policy.js'
+import type { ServiceObservationSegmentInput } from '../control/managed/autonomy-service-observation.js'
 import {
   answerCheckReobservation,
   requestCheckReobservation,
@@ -63,6 +65,7 @@ import {
   listManagedWorkflowProjections,
   retryManagedWorkflow,
 } from '../control/managed/workflow-runtime.js'
+import { ServiceObservationRecorder } from '../control/service/observation.js'
 import { asRole } from '../fact/db.js'
 import { GitCliPushGateway } from '../fact/git-push.js'
 import { GitHubProvider, issueUrlFor, parseIssueUrl } from '../fact/github-provider.js'
@@ -305,7 +308,7 @@ rule-promote REQUEST_UUID --revision N --key DECISION_KEY [--polarity select|exc
 rule-list --project REPO_UUID [--active-only]
 rule-revoke DECISION_UUID --owner OWNER --reason TEXT --confirm
 supervise-once [--task TASK_UUID] [--repo REPO_UUID] [--harness NAME]
-autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--runtime-version VER] [--runtime-digest DIGEST] [--source-issues FILE] [--json] [--markdown]
+autonomy-report [--repo REPO_UUID] [--since ISO] [--until ISO] [--window-days N] [--runtime-version VER] [--runtime-digest DIGEST] [--source-issues FILE] [--service-observations FILE] [--json] [--markdown]
 systemic-list [--active-only]
 upgrade-status [--limit N] [--id UPGRADE_UUID]
 upgrade-run-once [--policy FILE] [--install-root DIR]
@@ -883,6 +886,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
             'runtime-digest',
             'slo-hours',
             'source-issues',
+            'service-observations',
             'json',
             'markdown',
           ],
@@ -911,6 +915,23 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
           }
           expectedSourceIssues = rawJson as ExpectedSourceIssueInput[]
         }
+        const serviceObservationsPath = optional(flags, 'service-observations')
+        let serviceObservations: readonly ServiceObservationSegmentInput[] | undefined
+        if (serviceObservationsPath !== undefined) {
+          const rawObs: unknown = JSON.parse(readFileSync(serviceObservationsPath, 'utf8'))
+          const obsArray = Array.isArray(rawObs)
+            ? rawObs
+            : rawObs !== null &&
+                typeof rawObs === 'object' &&
+                'observations' in rawObs &&
+                Array.isArray((rawObs as { observations?: unknown }).observations)
+              ? (rawObs as { observations: unknown[] }).observations
+              : null
+          if (obsArray === null) {
+            throw new Error('--service-observations 文件必须为 JSON 数组或包含 observations 数组')
+          }
+          serviceObservations = obsArray as ServiceObservationSegmentInput[]
+        }
         const report = await evaluateAutonomyProductionReadiness({
           ...(repoId === undefined ? {} : { repoId }),
           ...(since === undefined ? {} : { since }),
@@ -920,6 +941,7 @@ policy-* 是本机 owner 的显式授权入口；天问和执行 worker 没有�
           ...(runtimeDigest === undefined ? {} : { runtimeDigest }),
           ...(defaultDeliverySloMs === undefined ? {} : { defaultDeliverySloMs }),
           ...(expectedSourceIssues === undefined ? {} : { expectedSourceIssues }),
+          ...(serviceObservations === undefined ? {} : { serviceObservations }),
         })
         if (flags.has('json')) {
           printJson(report)
@@ -1047,9 +1069,52 @@ async function runExternalTicketWorker(argv: readonly string[]): Promise<void> {
     ...(model === undefined ? {} : { model }),
   })
   const ownIdentity = readRuntimeIdentity({ bypassCache: true })
+  const observationRecorder = new ServiceObservationRecorder({
+    instanceId: randomUUID(),
+    pid: process.pid,
+    runtimeVersion: ownIdentity.version,
+    runtimeDigest: ownIdentity.runtimeDigest,
+    enabledRoles: ['ticket_worker'],
+  })
+  let obsWarned = false
+  const recordWorkerObs = async (
+    kind: 'running_scan' | 'shutdown_downtime',
+    status: 'RUNNING' | 'STOPPED',
+    worked: boolean,
+    reasonCode?: string,
+  ): Promise<void> => {
+    await observationRecorder
+      .record({
+        role: 'ticket_worker',
+        now: new Date().toISOString(),
+        observationKind: kind,
+        status,
+        scanCompleted: kind === 'running_scan',
+        consumeCompleted: kind === 'running_scan' && worked,
+        idleScan: kind === 'running_scan' && !worked,
+        workPerformed: worked,
+        samplingIntervalMs: intervalMs,
+        ...(reasonCode === undefined ? {} : { reasonCode }),
+        ...(kind === 'shutdown_downtime' ? { sourceOrigin: 'service_shutdown' as const } : {}),
+      })
+      .catch((error: unknown) => {
+        // 独立观测持久化失败不得阻塞 ticket-worker 主循环退出，但首轮即记录脱敏告警以便排障
+        if (!obsWarned) {
+          obsWarned = true
+          console.warn(
+            JSON.stringify({
+              event: 'ticket_worker_observation_write_failed',
+              detail: redactError(error),
+            }),
+          )
+        }
+      })
+  }
   const runOnce = async (): Promise<boolean> => {
     const res = await tickManagedTicket(worker, taskId)
     if (!res.ok) throw new Error(res.error.detail)
+    const worked = res.value !== null
+    await recordWorkerObs('running_scan', 'RUNNING', worked)
     if (res.value !== null) {
       printJson(res.value)
       return true
@@ -1057,7 +1122,11 @@ async function runExternalTicketWorker(argv: readonly string[]): Promise<void> {
     return false
   }
   if (once) {
-    await runOnce()
+    try {
+      await runOnce()
+    } finally {
+      await recordWorkerObs('shutdown_downtime', 'STOPPED', false, 'PLANNED_SHUTDOWN')
+    }
     return
   }
   const stop = createStopToken()
@@ -1108,6 +1177,12 @@ async function runExternalTicketWorker(argv: readonly string[]): Promise<void> {
       }
     }
   } finally {
+    await recordWorkerObs(
+      'shutdown_downtime',
+      'STOPPED',
+      false,
+      stop.requested ? 'PLANNED_SHUTDOWN' : 'WORKER_EXIT',
+    )
     process.off('SIGINT', onSignal)
     process.off('SIGTERM', onSignal)
   }
