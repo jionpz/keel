@@ -75,8 +75,30 @@ export type RootIntegrationVerifyHook = (input: {
   readonly integratedCommit: string
 }) => Promise<Result<void>>
 
+export interface RootVerificationPrecheckSnapshot {
+  readonly graphVersion: number
+  readonly ledgerRevision: number
+  readonly completionTarget: ManagedWorkflow['completion_target']
+  readonly nodeSnapshots: Readonly<
+    Record<
+      string,
+      {
+        readonly outputCommit: string | null
+        readonly archiveDigest: string | null
+        readonly verifyDigest: string | null
+        readonly reviewDigest: string | null
+      }
+    >
+  >
+}
+
 export type RootDeliveryReconcileResult =
-  | { readonly kind: 'passed'; readonly report: WorkflowRootVerificationReport }
+  | {
+      readonly kind: 'passed'
+      readonly report: WorkflowRootVerificationReport
+      readonly alreadySettled?: boolean
+      readonly precheckSnapshot?: RootVerificationPrecheckSnapshot
+    }
   | {
       readonly kind: 'delta_spawned'
       readonly newGraphVersion: number
@@ -743,28 +765,138 @@ async function runCombinedCandidateVerification(
   }
 }
 
+export async function verifyRootSettlementSnapshotInTx(
+  c: PoolClient,
+  claim: ManagedWorkflowClaim,
+  snapshot: RootVerificationPrecheckSnapshot,
+): Promise<Result<true>> {
+  const wfRes = await c.query<{
+    current_graph_version: number
+    completion_target: ManagedWorkflow['completion_target']
+  }>(
+    `SELECT current_graph_version, completion_target
+     FROM managed_workflow
+     WHERE id=$1 AND status='RUNNING' AND lease_token=$2 AND lease_until>clock_timestamp()
+     FOR UPDATE`,
+    [claim.workflow.id, claim.token],
+  )
+  const lockedWf = wfRes.rows[0]
+  if (lockedWf === undefined) {
+    return err(makeError('CONFLICT', 'workflow lease 已失效或已被接管，拒绝写入根验收结算结果'))
+  }
+  if (
+    lockedWf.current_graph_version !== snapshot.graphVersion ||
+    lockedWf.completion_target !== snapshot.completionTarget
+  ) {
+    return err(
+      makeError(
+        'CONFLICT',
+        `workflow 图版本或交付目标已漂移 (v${lockedWf.current_graph_version}/${lockedWf.completion_target} !== v${snapshot.graphVersion}/${snapshot.completionTarget})`,
+      ),
+    )
+  }
+  const ledgerQuery = await queryWorkflowObligationLedgerInTx(c, claim.workflow.id)
+  if (!ledgerQuery.ok) return ledgerQuery
+  if (ledgerQuery.value.ledger_revision !== snapshot.ledgerRevision) {
+    return err(
+      makeError(
+        'CONFLICT',
+        `需求修订版本已漂移 (r${ledgerQuery.value.ledger_revision} !== r${snapshot.ledgerRevision})，拒绝结算过期根验收`,
+      ),
+    )
+  }
+  const latestNodes = await listWorkflowNodesInTx(c, claim.workflow.id, snapshot.graphVersion)
+  const expectedKeys = Object.keys(snapshot.nodeSnapshots).sort()
+  const actualKeys = latestNodes.map((n) => n.node_key).sort()
+  if (
+    expectedKeys.length !== actualKeys.length ||
+    expectedKeys.some((k, idx) => k !== actualKeys[idx])
+  ) {
+    return err(makeError('CONFLICT', '工作流图节点集合已变化，拒绝结算过期根验收'))
+  }
+  const validEvidence = (
+    await c.query<ManagedWorkflowEvidence>(
+      `SELECT * FROM managed_workflow_evidence
+       WHERE workflow_id=$1 AND status='VALID'
+       ORDER BY created_at ASC`,
+      [claim.workflow.id],
+    )
+  ).rows
+  for (const node of latestNodes) {
+    const snap = snapshot.nodeSnapshots[node.node_key]
+    if (snap === undefined || node.status !== 'ARCHIVED' || node.output_commit !== snap.outputCommit) {
+      return err(
+        makeError('CONFLICT', `节点 ${node.node_key} 状态或交付提交已漂移，拒绝结算过期根验收`),
+      )
+    }
+    const archiveEv = resolveNodeArchiveEvidence(node, validEvidence)
+    const stageHead =
+      asNonEmptyString(objectRecord(archiveEv?.evidence)?.head_sha) ??
+      node.output_commit ??
+      archiveEv?.input_commit ??
+      null
+    const verifyEv =
+      archiveEv !== undefined && stageHead !== null
+        ? resolveStageEvidenceForArchive(archiveEv, 'verify', stageHead, validEvidence)
+        : undefined
+    const reviewEv =
+      archiveEv !== undefined && stageHead !== null
+        ? resolveStageEvidenceForArchive(archiveEv, 'review', stageHead, validEvidence)
+        : undefined
+    if (
+      (archiveEv?.evidence_digest ?? null) !== snap.archiveDigest ||
+      (verifyEv?.evidence_digest ?? null) !== snap.verifyDigest ||
+      (reviewEv?.evidence_digest ?? null) !== snap.reviewDigest
+    ) {
+      return err(
+        makeError('CONFLICT', `节点 ${node.node_key} 的有效阶段证据摘要已变更，拒绝结算过期根验收`),
+      )
+    }
+  }
+  return ok(true)
+}
+
+async function recordRootVerificationBlockedWithLease(
+  claim: ManagedWorkflowClaim,
+  snapshot: RootVerificationPrecheckSnapshot,
+  failureCode: string,
+  failureDetail: string,
+): Promise<Result<RootDeliveryReconcileResult>> {
+  const res = await asRole('keel_control', async (c) => {
+    const verified = await verifyRootSettlementSnapshotInTx(c, claim, snapshot)
+    if (!verified.ok) return verified
+    await workflowEvent(c, claim.workflow.id, 'ManagedWorkflowRootVerificationFailed', {
+      graphVersion: snapshot.graphVersion,
+      ledgerRevision: snapshot.ledgerRevision,
+      failureCode,
+      failureDetail,
+    })
+    return ok<RootDeliveryReconcileResult>({
+      kind: 'blocked',
+      code: failureCode,
+      detail: failureDetail,
+    })
+  })
+  return res
+}
+
 async function spawnRootDeltaRepairInTx(
   c: PoolClient,
   claim: ManagedWorkflowClaim,
+  snapshot: RootVerificationPrecheckSnapshot,
   nodes: readonly ManagedWorkflowNode[],
   failureCode: string,
   failureDetail: string,
   acceptanceItems: readonly string[],
   now: string,
+  unlockToReady: boolean,
 ): Promise<Result<{ readonly newGraphVersion: number; readonly deltaNodeKey: string }>> {
-  const workflow = claim.workflow
-  const leaseCheck = await c.query(
-    `SELECT current_graph_version FROM managed_workflow
-     WHERE id=$1 AND status='RUNNING' AND lease_token=$2 AND lease_until>clock_timestamp()
-     FOR UPDATE`,
-    [workflow.id, claim.token],
-  )
-  const lockedVersion = (leaseCheck.rows[0] as { current_graph_version: number } | undefined)
-    ?.current_graph_version
-  if (lockedVersion === undefined) {
-    return err(makeError('CONFLICT', 'workflow lease 已失效，放弃写入增量返工节点'))
+  const verified = await verifyRootSettlementSnapshotInTx(c, claim, snapshot)
+  if (!verified.ok) {
+    return verified
   }
-  const currentVersion = lockedVersion
+  const workflow = claim.workflow
+  const currentVersion = snapshot.graphVersion
   const priorRoundCount = nodes.filter((n) => n.node_key.startsWith(DELTA_NODE_PREFIX)).length
   if (priorRoundCount >= MAX_ROOT_DELTA_ROUNDS) {
     return err(
@@ -886,11 +1018,21 @@ async function spawnRootDeltaRepairInTx(
   )
 
   await c.query(
-    `UPDATE managed_workflow
-     SET current_graph_version=$2,
-         max_attempts=GREATEST(max_attempts, attempts + 6),
-         updated_at=$3
-     WHERE id=$1`,
+    unlockToReady
+      ? `UPDATE managed_workflow
+         SET current_graph_version=$2,
+             status='READY',
+             last_error=NULL,
+             lease_token=NULL,
+             lease_until=NULL,
+             max_attempts=GREATEST(max_attempts, attempts + 6),
+             updated_at=$3
+         WHERE id=$1`
+      : `UPDATE managed_workflow
+         SET current_graph_version=$2,
+             max_attempts=GREATEST(max_attempts, attempts + 6),
+             updated_at=$3
+         WHERE id=$1`,
     [workflow.id, nextVersion, now],
   )
 
@@ -906,6 +1048,7 @@ async function spawnRootDeltaRepairInTx(
 
   await workflowEvent(c, workflow.id, 'ManagedWorkflowRootVerificationFailed', {
     graphVersion: currentVersion,
+    ledgerRevision: snapshot.ledgerRevision,
     failureCode,
     failureDetail,
     deltaNodeKey,
@@ -920,6 +1063,14 @@ async function spawnRootDeltaRepairInTx(
     acceptance: dedupedAcceptance,
     failureCode,
   })
+  if (unlockToReady) {
+    await workflowEvent(c, workflow.id, 'ManagedWorkflowStatusChanged', {
+      from: workflow.status,
+      to: 'READY',
+      action: 'planned',
+      error: null,
+    })
+  }
 
   return ok({ newGraphVersion: nextVersion, deltaNodeKey })
 }
@@ -934,13 +1085,29 @@ export async function reconcileWorkflowRootDelivery(
   options: {
     readonly pullRequests?: PullRequestStateGateway
     readonly verifyRootIntegration?: RootIntegrationVerifyHook
+    readonly deferPassedSettlement?: boolean
+    readonly unlockDeltaToReady?: boolean
   } = {},
 ): Promise<Result<RootDeliveryReconcileResult>> {
   const workflow = claim.workflow
   const now = new Date().toISOString()
 
   const precheck = await asRole('keel_control', async (c) => {
-    const nodes = await listWorkflowNodesInTx(c, workflow.id, workflow.current_graph_version)
+    const wfRow = (
+      await c.query<{
+        status: ManagedWorkflow['status']
+        current_graph_version: number
+        completion_target: ManagedWorkflow['completion_target']
+      }>(
+        `SELECT status, current_graph_version, completion_target
+         FROM managed_workflow WHERE id=$1`,
+        [workflow.id],
+      )
+    ).rows[0]
+    if (wfRow === undefined) {
+      return { skip: false as const, error: makeError('NOT_FOUND', '找不到 managed workflow') }
+    }
+    const nodes = await listWorkflowNodesInTx(c, workflow.id, wfRow.current_graph_version)
     if (nodes.length === 0 || !nodes.every((n) => n.status === 'ARCHIVED')) {
       return { skip: true as const }
     }
@@ -957,10 +1124,12 @@ export async function reconcileWorkflowRootDelivery(
       )
     ).rows[0]?.payload
     if (
+      wfRow.status === 'DONE' &&
       existingPassed !== undefined &&
       existingPassed.status === 'PASSED' &&
-      existingPassed.graph_version === workflow.current_graph_version &&
-      existingPassed.ledger_revision === ledgerQuery.value.ledger_revision
+      existingPassed.graph_version === wfRow.current_graph_version &&
+      existingPassed.ledger_revision === ledgerQuery.value.ledger_revision &&
+      existingPassed.completion_target === wfRow.completion_target
     ) {
       return { skip: false as const, idempotentReport: existingPassed }
     }
@@ -974,11 +1143,49 @@ export async function reconcileWorkflowRootDelivery(
       )
     ).rows
 
+    const nodeSnapshots: Record<
+      string,
+      {
+        readonly outputCommit: string | null
+        readonly archiveDigest: string | null
+        readonly verifyDigest: string | null
+        readonly reviewDigest: string | null
+      }
+    > = {}
+    for (const node of nodes) {
+      const archiveEv = resolveNodeArchiveEvidence(node, validEvidence)
+      const stageHead =
+        asNonEmptyString(objectRecord(archiveEv?.evidence)?.head_sha) ??
+        node.output_commit ??
+        archiveEv?.input_commit ??
+        null
+      const verifyEv =
+        archiveEv !== undefined && stageHead !== null
+          ? resolveStageEvidenceForArchive(archiveEv, 'verify', stageHead, validEvidence)
+          : undefined
+      const reviewEv =
+        archiveEv !== undefined && stageHead !== null
+          ? resolveStageEvidenceForArchive(archiveEv, 'review', stageHead, validEvidence)
+          : undefined
+      nodeSnapshots[node.node_key] = {
+        outputCommit: node.output_commit,
+        archiveDigest: archiveEv?.evidence_digest ?? null,
+        verifyDigest: verifyEv?.evidence_digest ?? null,
+        reviewDigest: reviewEv?.evidence_digest ?? null,
+      }
+    }
+
     return {
       skip: false as const,
       nodes,
       ledger: ledgerQuery.value,
       validEvidence,
+      precheckSnapshot: {
+        graphVersion: wfRow.current_graph_version,
+        ledgerRevision: ledgerQuery.value.ledger_revision,
+        completionTarget: wfRow.completion_target,
+        nodeSnapshots,
+      } satisfies RootVerificationPrecheckSnapshot,
     }
   })
 
@@ -991,10 +1198,15 @@ export async function reconcileWorkflowRootDelivery(
   }
   if ('error' in precheck && precheck.error !== undefined) return err(precheck.error)
   if ('idempotentReport' in precheck && precheck.idempotentReport !== undefined) {
-    return ok({ kind: 'passed', report: precheck.idempotentReport })
+    return ok({
+      kind: 'passed',
+      report: precheck.idempotentReport,
+      alreadySettled: true,
+    })
   }
 
-  const { nodes, ledger, validEvidence } = precheck
+  const { nodes, ledger, validEvidence, precheckSnapshot } = precheck
+  const unlockDeltaToReady = options.unlockDeltaToReady === true
 
   const nodeEvidenceMap = new Map<
     string,
@@ -1017,31 +1229,28 @@ export async function reconcileWorkflowRootDelivery(
     const verifiedVal = verified.value
     if (!verifiedVal.ok) {
       if (verifiedVal.kind === 'blocked') {
-        await asRole('keel_control', (c) =>
-          workflowEvent(c, workflow.id, 'ManagedWorkflowRootVerificationFailed', {
-            graphVersion: workflow.current_graph_version,
-            failureCode: verifiedVal.code,
-            failureDetail: verifiedVal.detail,
-          }),
+        return recordRootVerificationBlockedWithLease(
+          claim,
+          precheckSnapshot,
+          verifiedVal.code,
+          verifiedVal.detail,
         )
-        return ok({
-          kind: 'blocked',
-          code: verifiedVal.code,
-          detail: verifiedVal.detail,
-        })
       }
       const spawned = await asRole('keel_control', (c) =>
         spawnRootDeltaRepairInTx(
           c,
           claim,
+          precheckSnapshot,
           nodes,
           verifiedVal.code,
           verifiedVal.detail,
           node.acceptance,
           now,
+          unlockDeltaToReady,
         ),
       )
       if (!spawned.ok) {
+        if (spawned.error.kind === 'CONFLICT') return err(spawned.error)
         return ok({
           kind: 'blocked',
           code: spawned.error.kind,
@@ -1124,14 +1333,17 @@ export async function reconcileWorkflowRootDelivery(
       spawnRootDeltaRepairInTx(
         c,
         claim,
+        precheckSnapshot,
         nodes,
         failureCode,
         failureDetail,
         missingOrStale.map((o) => `[${o.obligation_id}] ${o.text}`),
         now,
+        unlockDeltaToReady,
       ),
     )
     if (!spawned.ok) {
+      if (spawned.error.kind === 'CONFLICT') return err(spawned.error)
       return ok({
         kind: 'blocked',
         code: spawned.error.kind,
@@ -1157,18 +1369,12 @@ export async function reconcileWorkflowRootDelivery(
   const combinedVal = combined.value
   if (!combinedVal.ok) {
     if (combinedVal.kind === 'blocked') {
-      await asRole('keel_control', (c) =>
-        workflowEvent(c, workflow.id, 'ManagedWorkflowRootVerificationFailed', {
-          graphVersion: workflow.current_graph_version,
-          failureCode: combinedVal.code,
-          failureDetail: combinedVal.detail,
-        }),
+      return recordRootVerificationBlockedWithLease(
+        claim,
+        precheckSnapshot,
+        combinedVal.code,
+        combinedVal.detail,
       )
-      return ok({
-        kind: 'blocked',
-        code: combinedVal.code,
-        detail: combinedVal.detail,
-      })
     }
     const acceptanceForIntegration = [
       `修复并复验组合集成失败（${combinedVal.code}）：${combinedVal.detail.slice(0, 600)}`,
@@ -1177,14 +1383,17 @@ export async function reconcileWorkflowRootDelivery(
       spawnRootDeltaRepairInTx(
         c,
         claim,
+        precheckSnapshot,
         nodes,
         combinedVal.code,
         combinedVal.detail,
         acceptanceForIntegration,
         now,
+        unlockDeltaToReady,
       ),
     )
     if (!spawned.ok) {
+      if (spawned.error.kind === 'CONFLICT') return err(spawned.error)
       return ok({
         kind: 'blocked',
         code: spawned.error.kind,
@@ -1222,16 +1431,23 @@ export async function reconcileWorkflowRootDelivery(
   })
   const report: WorkflowRootVerificationReport = {
     status: 'PASSED',
-    graph_version: workflow.current_graph_version,
+    graph_version: precheckSnapshot.graphVersion,
     ledger_revision: ledger.ledger_revision,
-    completion_target: workflow.completion_target,
+    completion_target: precheckSnapshot.completionTarget,
     integrated_commit: combinedVal.integratedCommit,
     reused_single_node: combinedVal.reusedSingleNode,
     items: verifiedItems,
     verified_at: now,
   }
-  await asRole('keel_control', (c) =>
-    workflowEvent(c, workflow.id, 'ManagedWorkflowRootVerificationPassed', report),
-  )
-  return ok({ kind: 'passed', report })
+  if (options.deferPassedSettlement === true) {
+    return ok({ kind: 'passed', report, precheckSnapshot })
+  }
+  const settled = await asRole('keel_control', async (c) => {
+    const check = await verifyRootSettlementSnapshotInTx(c, claim, precheckSnapshot)
+    if (!check.ok) return check
+    await workflowEvent(c, workflow.id, 'ManagedWorkflowRootVerificationPassed', report)
+    return ok(true)
+  })
+  if (!settled.ok) return settled
+  return ok({ kind: 'passed', report, precheckSnapshot })
 }
