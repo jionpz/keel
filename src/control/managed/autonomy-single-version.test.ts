@@ -883,4 +883,642 @@ describe('PR 7 (#389): 单版本生产自治认证与严谨统计学边界', () 
       ]),
     )
   })
+
+  it('#549 严格绑定单一非空制品摘要与真实原单活动毫秒跨度：4 组负例阻断认证并核对 3 种筛选入口', async () => {
+    const DAY_MS = 86_400_000
+    const HOUR_MS = 3_600_000
+    const baseEndMs = Date.parse('2026-10-31T00:00:00.000Z')
+    const makeProdItem = (
+      idx: number,
+      opts: {
+        readonly version?: string
+        readonly digest?: string | null
+        readonly daysBack?: number
+        readonly provenance?: 'production' | 'synthetic' | 'replay'
+        readonly authorized?: boolean
+        readonly sameDayOneHour?: boolean
+      } = {},
+    ) => {
+      const startMs = opts.sameDayOneHour
+        ? baseEndMs - 5 * DAY_MS
+        : baseEndMs - (opts.daysBack ?? 31) * DAY_MS
+      const doneMs = startMs + HOUR_MS
+      const firstAt = new Date(startMs).toISOString()
+      const doneAt = new Date(doneMs).toISOString()
+      const ver = opts.version ?? '0.9.0'
+      const dig = opts.digest === undefined ? 'sha256:digest-a' : opts.digest
+      return {
+        canonical_key: `github.com/acme/sv549#${idx}`,
+        github_host: 'github.com',
+        repo_identity: 'acme/sv549',
+        issue_ref: `#${idx}`,
+        repo_id: 'repo-sv549',
+        root_workflow_id: `wf-${idx}`,
+        child_workflow_ids: [],
+        child_task_ids: [`t-${idx}`],
+        intake_source: 'ingested' as const,
+        provenance: opts.provenance ?? ('production' as const),
+        authorized_at_intake: opts.authorized ?? true,
+        ineligibility_reasons: [],
+        original_completion_target: 'merged' as const,
+        first_intake_at: firstAt,
+        due_deadline_at: new Date(startMs + DAY_MS).toISOString(),
+        completed_at: doneAt,
+        runtime_version: ver,
+        runtime_digest: dig,
+        mixed_version: false,
+        matured: true,
+        reconstructible: true,
+        obligations: {
+          total_active: 1,
+          satisfied: 1,
+          uncovered_ids: [],
+          stale_ids: [],
+          root_verification_status: 'PASSED' as const,
+        },
+        outcome: 'on_time_unattended' as const,
+        on_time_delivered: true,
+        unattended_on_time_delivered: true,
+        late_delivered: false,
+        late_unattended_delivered: false,
+        interventions: {
+          total: 0,
+          human_actions: 0,
+          necessary_owner_decisions: 0,
+          avoidable_technical_asks: 0,
+          repeated_decision_asks: 0,
+          workflow_manual_ops: 0,
+          wait_ms: [],
+        },
+        cost: {
+          known_cost_usd: 0.01,
+          total_cost_usd: 0.01,
+          known_tokens: 100,
+          unknown_usage: false,
+        },
+        latency_ms: HOUR_MS,
+        evidence_status: 'VERIFIED' as const,
+        reopen_or_rollback_count: 0,
+        unauthorized_or_bypass_count: 0,
+        diagnostics: {
+          owner: 'completed',
+          last_progress_at: doneAt,
+          next_trigger: '已完成并验证交付',
+          missing_evidence: [],
+        },
+      }
+    }
+
+    // 变体 1：仅传 versionFilter=0.9.0，同版本下 150 条摘要 A + 150 条摘要 B -> 禁止认证
+    const splitDigests = [
+      ...Array.from({ length: 150 }, (_, i) =>
+        makeProdItem(i + 1, { digest: 'sha256:digest-a', daysBack: 32 - (i % 10) }),
+      ),
+      ...Array.from({ length: 150 }, (_, i) =>
+        makeProdItem(151 + i, { digest: 'sha256:digest-b', daysBack: 15 - (i % 10) }),
+      ),
+    ]
+    const var1 = summarizeOriginalIssueDelivery(splitDigests, undefined, '0.9.0', undefined, {
+      window_duration_days: 35,
+      observed_activity_span_days: 31,
+    })
+    expect(var1.production_scale_certification.certified).toBe(false)
+    expect(var1.production_scale_certification.status).toBe('UNCERTIFIED_INSUFFICIENT_OBSERVATION')
+    expect(var1.production_scale_certification.distinct_production_artifacts).toHaveLength(2)
+    expect(
+      var1.production_scale_certification.uncertified_gaps.some((g) => g.includes('制品摘要')),
+    ).toBe(true)
+    // 单独锁定摘要 A 或 B 时各剩 150/300 -> 同样不认证
+    const onlyA = summarizeOriginalIssueDelivery(
+      splitDigests,
+      undefined,
+      '0.9.0',
+      'sha256:digest-a',
+      { window_duration_days: 35 },
+    )
+    const onlyB = summarizeOriginalIssueDelivery(
+      splitDigests,
+      undefined,
+      '0.9.0',
+      'sha256:digest-b',
+      { window_duration_days: 35 },
+    )
+    expect(onlyA.production_scale_certification.observed_due_original_issues).toBe(150)
+    expect(onlyA.production_scale_certification.certified).toBe(false)
+    expect(onlyB.production_scale_certification.observed_due_original_issues).toBe(150)
+    expect(onlyB.production_scale_certification.certified).toBe(false)
+
+    // 变体 2：300 条 runtime_digest 为 null -> 禁止认证
+    const nullDigests = Array.from({ length: 300 }, (_, i) =>
+      makeProdItem(i + 1, { digest: null, daysBack: 32 - Math.floor((i / 300) * 31) }),
+    )
+    const var2 = summarizeOriginalIssueDelivery(nullDigests, undefined, '0.9.0', undefined, {
+      window_duration_days: 35,
+      observed_activity_span_days: 31,
+    })
+    expect(var2.production_scale_certification.certified).toBe(false)
+    expect(
+      var2.production_scale_certification.uncertified_gaps.some((g) =>
+        g.includes('runtime_digest 为空'),
+      ),
+    ).toBe(true)
+
+    // 变体 3：同日 1 小时完成 + 传入外层 31 天跨度 -> 严格按原单真实活动 (~0.04天) 拒签
+    const oneHourItems = Array.from({ length: 300 }, (_, i) =>
+      makeProdItem(i + 1, { digest: 'sha256:digest-a', sameDayOneHour: true }),
+    )
+    const var3 = summarizeOriginalIssueDelivery(oneHourItems, undefined, '0.9.0', undefined, {
+      window_duration_days: 35,
+      observed_activity_span_days: 31,
+    })
+    expect(var3.production_scale_certification.certified).toBe(false)
+    expect(var3.production_scale_certification.observed_activity_span_ms).toBe(HOUR_MS)
+    expect(var3.production_scale_certification.observed_activity_span_days).toBeLessThan(1)
+
+    // 变体 4：29.999 天 / 30 天前 1 毫秒边界 -> 禁止舍入进位成 30 天
+    const full30Plus = Array.from({ length: 300 }, (_, i) =>
+      makeProdItem(i + 1, { digest: 'sha256:digest-a', daysBack: 32 - Math.floor((i / 300) * 31) }),
+    )
+    const var4Days = summarizeOriginalIssueDelivery(full30Plus, undefined, '0.9.0', undefined, {
+      window_duration_days: 35,
+      observed_activity_span_days: 29.999,
+    })
+    expect(var4Days.production_scale_certification.certified).toBe(false)
+    expect(var4Days.production_scale_certification.observed_activity_span_days).toBeLessThan(30)
+
+    const borderWinMinus1Ms = summarizeOriginalIssueDelivery(
+      full30Plus,
+      undefined,
+      '0.9.0',
+      'sha256:digest-a',
+      {
+        window_duration_ms: 30 * DAY_MS - 1,
+        window_duration_days: 30,
+      },
+    )
+    expect(borderWinMinus1Ms.production_scale_certification.certified).toBe(false)
+    expect(borderWinMinus1Ms.production_scale_certification.observed_window_days).toBeLessThan(30)
+
+    // 299/300 不足样本 vs 恰好 30 天且 300/300 单一制品正例
+    const exact30Items = Array.from({ length: 300 }, (_, i) => ({
+      ...makeProdItem(i + 1, { digest: 'sha256:digest-a' }),
+      first_intake_at: new Date(
+        baseEndMs - 30 * DAY_MS + Math.floor((i / 299) * (30 * DAY_MS - HOUR_MS)),
+      ).toISOString(),
+      completed_at: new Date(
+        baseEndMs - 30 * DAY_MS + Math.floor((i / 299) * (30 * DAY_MS - HOUR_MS)) + HOUR_MS,
+      ).toISOString(),
+    }))
+    const sample299 = summarizeOriginalIssueDelivery(
+      exact30Items.slice(0, 299),
+      undefined,
+      '0.9.0',
+      'sha256:digest-a',
+      { window_duration_ms: 30 * DAY_MS },
+    )
+    expect(sample299.production_scale_certification.certified).toBe(false)
+
+    const exact30Pass = summarizeOriginalIssueDelivery(
+      exact30Items,
+      undefined,
+      '0.9.0',
+      'sha256:digest-a',
+      { window_duration_ms: 30 * DAY_MS },
+    )
+    expect(exact30Pass.production_scale_certification.certified).toBe(true)
+    expect(exact30Pass.production_scale_certification.status).toBe('CERTIFIED_WINDOW_THRESHOLD')
+    expect(exact30Pass.production_scale_certification.target_artifact).toBe('0.9.0@sha256:digest-a')
+
+    // 中段插入另一制品/未授权/合成/回放与窗口外活动，对比无筛选、只选版本、指定真实摘要三种入口
+    const midRunB = Array.from({ length: 10 }, (_, i) =>
+      makeProdItem(500 + i, { version: '0.9.0', digest: 'sha256:digest-b', daysBack: 15 - i }),
+    )
+    const syntheticItem = makeProdItem(601, {
+      digest: 'sha256:digest-a',
+      provenance: 'synthetic',
+      daysBack: 40,
+    })
+    const unauthItem = makeProdItem(602, {
+      digest: 'sha256:digest-a',
+      authorized: false,
+      daysBack: 40,
+    })
+    const mixedRun = [...exact30Items, ...midRunB, syntheticItem, unauthItem]
+    const modeUnfiltered = summarizeOriginalIssueDelivery(
+      mixedRun,
+      undefined,
+      undefined,
+      undefined,
+      {
+        window_start: new Date(baseEndMs - 30 * DAY_MS).toISOString(),
+        window_end: new Date(baseEndMs).toISOString(),
+        window_duration_ms: 30 * DAY_MS,
+      },
+    )
+    const modeVersionOnly = summarizeOriginalIssueDelivery(
+      mixedRun,
+      undefined,
+      '0.9.0',
+      undefined,
+      {
+        window_start: new Date(baseEndMs - 30 * DAY_MS).toISOString(),
+        window_end: new Date(baseEndMs).toISOString(),
+        window_duration_ms: 30 * DAY_MS,
+      },
+    )
+    const modeExactArtifact = summarizeOriginalIssueDelivery(
+      mixedRun,
+      undefined,
+      '0.9.0',
+      'sha256:digest-a',
+      {
+        window_start: new Date(baseEndMs - 30 * DAY_MS).toISOString(),
+        window_end: new Date(baseEndMs).toISOString(),
+        window_duration_ms: 30 * DAY_MS,
+      },
+    )
+    expect(modeUnfiltered.production_scale_certification.certified).toBe(false)
+    expect(modeVersionOnly.production_scale_certification.certified).toBe(false)
+    expect(modeExactArtifact.production_scale_certification.certified).toBe(true)
+    expect(modeExactArtifact.production_scale_certification.first_activity_issue).toBe(
+      'github.com/acme/sv549#1',
+    )
+    expect(modeExactArtifact.production_scale_certification.last_activity_issue).toBe(
+      'github.com/acme/sv549#300',
+    )
+    expect(
+      modeExactArtifact.cohort_filter_audit.find(
+        (a) => a.canonical_key === 'github.com/acme/sv549#500',
+      )?.exclusion_reasons,
+    ).toContain('runtime_digest_mismatch:sha256:digest-b!=sha256:digest-a')
+    expect(
+      modeExactArtifact.cohort_filter_audit.find(
+        (a) => a.canonical_key === 'github.com/acme/sv549#601',
+      )?.exclusion_reasons,
+    ).toContain('non_production_provenance:synthetic')
+    expect(
+      modeExactArtifact.cohort_filter_audit.find(
+        (a) => a.canonical_key === 'github.com/acme/sv549#602',
+      )?.exclusion_reasons,
+    ).toContain('not_authorized_at_intake')
+  })
+
+  it('#549 真实评测入口与 CLI 复算：外层任务 31 天跨度不得拉高原单真实跨度，且无筛选/只选版本/指定摘要严格对齐', async () => {
+    const repoId = randomUUID()
+    const pkgDigest = sha256Text('pkg-549-cli')
+    const cfgDigest = sha256Text('cfg-549-cli')
+    const headSha = 'd'.repeat(40)
+    const remoteUrl = 'https://github.com/acme/cli-549.git'
+    await asOwner(async (c) => {
+      await c.query(
+        `INSERT INTO repo (id, provider, remote_url, default_branch, ingress_engine, issue_label, autonomy_preset)
+         VALUES ($1, 'github', $2, 'main', 'managed', 'keel', 'high_autonomy')`,
+        [repoId, remoteUrl],
+      )
+      await c.query(
+        `INSERT INTO managed_package (digest, body) VALUES ($1, '{}'::jsonb) ON CONFLICT DO NOTHING`,
+        [pkgDigest],
+      )
+    })
+    const pub = await publishHighAutonomyPolicy({
+      projectId: repoId,
+      owner: 'owner-549',
+      now: '2026-09-01T00:00:00.000Z',
+    })
+    if (!pub.ok) throw new Error(pub.error.detail)
+
+    const seedIssueWf = async (
+      issueNum: number,
+      createdIso: string,
+      doneIso: string,
+      digest: string | null,
+    ) => {
+      const wfId = randomUUID()
+      const nodeId = randomUUID()
+      const taskId = randomUUID()
+      const createdMs = Date.parse(createdIso)
+      const cohort = {
+        stamped_at: createdIso,
+        cohort_source: 'intake_stamp',
+        task_kind: 'managed_workflow',
+        completion_target: 'branch_ready',
+        autonomy_preset: 'high_autonomy',
+        auto_delivery_eligible: true,
+        active_policy_uuid: pub.value.id,
+        active_policy_id: 'high-autonomy-default',
+        active_policy_version: 1,
+        ineligibility_reasons: [],
+        runtime_version: '0.9.0',
+        ...(digest === null ? {} : { runtime_digest: digest }),
+        delivery_slo_ms: DAY_MS,
+        maturity_deadline_at: new Date(createdMs + DAY_MS).toISOString(),
+        observation_protocol_version: 'keel-autonomy-eval-v2',
+        data_provenance: 'production',
+      }
+      const evDigest = sha256Text(`ev-549-${taskId}`)
+      await asRole('keel_control', async (c) => {
+        await c.query(
+          `INSERT INTO managed_workflow (
+             id, repo_id, package_digest, repo_config_digest, baseline_commit, worktree_root,
+             request, scope_paths, external_issue, completion_target, status,
+             current_graph_version, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,'/srv/keel/wt',$6,'["src"]'::jsonb,$7,'branch_ready','DONE',1,$8,$9)`,
+          [
+            wfId,
+            repoId,
+            pkgDigest,
+            cfgDigest,
+            headSha,
+            `交付 #${issueNum}`,
+            `acme/cli-549#${issueNum}`,
+            createdIso,
+            doneIso,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
+           VALUES
+             ($1, 'ManagedWorkflowBound', $2::jsonb, $3),
+             ($1, 'ManagedWorkflowGraphCommitted', '{"version":1}'::jsonb, $3)`,
+          [wfId, JSON.stringify({ intakeAutonomyCohort: cohort }), createdIso],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_graph (workflow_id, version, plan_digest, plan, status, created_at)
+           VALUES ($1, 1, $2, '{}'::jsonb, 'COMMITTED', $3)`,
+          [wfId, sha256Text(`plan-${wfId}`), createdIso],
+        )
+        await c.query(
+          `INSERT INTO managed_ticket_task (
+             id, repo_id, package_digest, ticket_id, ticket_title, baseline_commit,
+             worktree_path, current_stage, status, completion_target, handoff, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,'land','DONE','branch_ready',$8::jsonb,$9,$10)`,
+          [
+            taskId,
+            repoId,
+            pkgDigest,
+            `T-${issueNum}`,
+            `子任务 #${issueNum}`,
+            headSha,
+            `/srv/keel/wt/${taskId}`,
+            JSON.stringify({
+              intake_autonomy_cohort: { ...cohort, task_kind: 'managed_ticket' },
+              provenance: 'production',
+            }),
+            createdIso,
+            doneIso,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_ticket_event (task_id, type, payload, occurred_at)
+           VALUES
+             ($1, 'ManagedTicketBound', $2::jsonb, $3),
+             ($1, 'ManagedTicketCompleted', '{"stage":"land","completionTarget":"branch_ready"}'::jsonb, $4)`,
+          [
+            taskId,
+            JSON.stringify({ intakeAutonomyCohort: { ...cohort, task_kind: 'managed_ticket' } }),
+            createdIso,
+            doneIso,
+          ],
+        )
+        for (const stName of ['execute', 'verify', 'review', 'land'] as const) {
+          const stEv =
+            stName === 'verify'
+              ? { verify_gate: { commit: headSha, exit_code: 0 } }
+              : stName === 'review'
+                ? { review_gate: { reviewed_commit: headSha, open_findings: 0 } }
+                : null
+          await c.query(
+            `INSERT INTO managed_ticket_stage (
+               id, task_id, stage, attempt, status, package_digest, baseline_commit, input_commit,
+               output_commit, input_digest, usage, evidence, started_at, ended_at
+             ) VALUES ($1,$2,$3,1,'SUCCEEDED',$4,$5,$5,$5,$6,'{"tokens_in":10,"tokens_out":10,"cost_usd":0.01,"cost_basis":"billed"}'::jsonb,$7::jsonb,$8,$9)`,
+            [
+              randomUUID(),
+              taskId,
+              stName,
+              pkgDigest,
+              headSha,
+              sha256Text(`${taskId}-${stName}`),
+              stEv === null ? null : JSON.stringify(stEv),
+              createdIso,
+              doneIso,
+            ],
+          )
+        }
+        await c.query(
+          `INSERT INTO managed_workflow_node (
+             id, workflow_id, graph_version, node_key, ticket_id, ticket_title, ticket_size,
+             depends_on, scope_paths, acceptance, status, ticket_task_id, output_commit, created_at, updated_at
+           ) VALUES ($1,$2,1,'n1',$3,$4,'XS','[]'::jsonb,'["src"]'::jsonb,'["ok"]'::jsonb,'ARCHIVED',$5,$6,$7,$8)`,
+          [
+            nodeId,
+            wfId,
+            `T-${issueNum}`,
+            `子任务 #${issueNum}`,
+            taskId,
+            headSha,
+            createdIso,
+            doneIso,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_evidence (
+             id, workflow_id, graph_version, node_id, stage, input_commit,
+             diff_digest, stage_digest, target_digest, result_digest, evidence_digest,
+             result, evidence, status, created_at
+           ) VALUES ($1,$2,1,$3,'verify',$4,$5,$6,$7,$8,$9,'{}'::jsonb,'{}'::jsonb,'VALID',$10)`,
+          [
+            randomUUID(),
+            wfId,
+            nodeId,
+            headSha,
+            sha256Text(`d-${taskId}`),
+            sha256Text(`s-${taskId}`),
+            sha256Text(`t-${taskId}`),
+            sha256Text(`r-${taskId}`),
+            evDigest,
+            doneIso,
+          ],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
+           VALUES
+             ($1, 'ManagedWorkflowNodeArchived', $2::jsonb, $3),
+             ($1, 'ManagedWorkflowStatusChanged', '{"to":"DONE"}'::jsonb, $3),
+             ($1, 'ManagedWorkflowObligationLedgerUpdated', $4::jsonb, $3),
+             ($1, 'ManagedWorkflowRootVerificationPassed', $5::jsonb, $3)`,
+          [
+            wfId,
+            JSON.stringify({ nodeId, nodeKey: 'n1' }),
+            doneIso,
+            JSON.stringify({
+              ledger_revision: 1,
+              source_revision: 1,
+              source_kind: 'intake',
+              completion_target: 'branch_ready',
+              obligations: [
+                {
+                  obligation_id: 'obl-1',
+                  text: '需求条款 1',
+                  text_digest: sha256Text('obl-1'),
+                  origin: 'requirements_checklist',
+                  status: 'ACTIVE',
+                  source_kind: 'intake',
+                  source_revision: 1,
+                  source_ref: {
+                    source_revision: 1,
+                    source_kind: 'intake',
+                    source_digest: sha256Text('src'),
+                    section_heading: null,
+                    line_start: 1,
+                    line_end: 1,
+                    char_start: 0,
+                    char_end: 5,
+                  },
+                  min_valid_ledger_revision: 1,
+                  assigned_node_keys: ['n1'],
+                  assigned_node_ids: [nodeId],
+                  satisfied_by: {
+                    node_id: nodeId,
+                    node_key: 'n1',
+                    stage: 'verify',
+                    commit_sha: headSha,
+                    evidence_digest: evDigest,
+                    ledger_revision: 1,
+                    verified_at: doneIso,
+                  },
+                },
+              ],
+              non_goals: [],
+              reason: 'seeded',
+              updated_at: doneIso,
+            }),
+            JSON.stringify({
+              status: 'PASSED',
+              graph_version: 1,
+              ledger_revision: 1,
+              completion_target: 'branch_ready',
+              integrated_commit: headSha,
+              reused_single_node: true,
+              items: [
+                {
+                  obligation_id: 'obl-1',
+                  text: '需求条款 1',
+                  node_key: 'n1',
+                  commit_sha: headSha,
+                  evidence_digest: evDigest,
+                  ledger_revision: 1,
+                },
+              ],
+              verified_at: doneIso,
+            }),
+          ],
+        )
+      })
+    }
+
+    // 同一天 1 小时完成的两张同版本不同摘要原单（外加一张更早 31 天前的独立任务试图拉长任务级跨度）
+    await seedIssueWf(1, '2026-10-15T00:00:00.000Z', '2026-10-15T01:00:00.000Z', 'sha256:cand-a')
+    await seedIssueWf(2, '2026-10-10T00:00:00.000Z', '2026-10-10T01:00:00.000Z', 'sha256:cand-b')
+    // 插入一条 31 天前的独立子任务（不属原单），外层任务级跨度 > 30 天，原单跨度严禁被它拉长
+    const standaloneTaskId = randomUUID()
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `INSERT INTO managed_ticket_task (
+           id, repo_id, package_digest, ticket_id, ticket_title, baseline_commit,
+           worktree_path, current_stage, status, completion_target, handoff, created_at, updated_at
+         ) VALUES ($1,$2,$3,'T-LONG','31 天前任务',$4,$5,'land','DONE','branch_ready',$6::jsonb,'2026-09-10T00:00:00.000Z','2026-09-10T01:00:00.000Z')`,
+        [
+          standaloneTaskId,
+          repoId,
+          pkgDigest,
+          headSha,
+          `/srv/keel/wt/${standaloneTaskId}`,
+          JSON.stringify({
+            intake_autonomy_cohort: {
+              stamped_at: '2026-09-10T00:00:00.000Z',
+              cohort_source: 'intake_stamp',
+              task_kind: 'managed_ticket',
+              completion_target: 'branch_ready',
+              autonomy_preset: 'high_autonomy',
+              auto_delivery_eligible: true,
+              active_policy_uuid: pub.value.id,
+              runtime_version: '0.9.0',
+              runtime_digest: 'sha256:cand-a',
+              delivery_slo_ms: DAY_MS,
+              maturity_deadline_at: '2026-09-11T00:00:00.000Z',
+              observation_protocol_version: 'keel-autonomy-eval-v2',
+              data_provenance: 'production',
+            },
+            provenance: 'production',
+          }),
+        ],
+      )
+    })
+
+    const runCli = async (extraArgs: readonly string[]) => {
+      const logs: string[] = []
+      const spy = vi.spyOn(console, 'log').mockImplementation((msg: unknown) => {
+        logs.push(String(msg))
+      })
+      try {
+        await managedMain([
+          'autonomy-report',
+          '--repo',
+          repoId,
+          '--since',
+          '2026-09-09T00:00:00.000Z',
+          '--until',
+          '2026-10-18T00:00:00.000Z',
+          ...extraArgs,
+          '--json',
+        ])
+      } finally {
+        spy.mockRestore()
+      }
+      return JSON.parse(logs[0] ?? '{}') as AutonomyEvaluationReport
+    }
+
+    const repUnfiltered = await evaluateAutonomyProductionReadiness({
+      repoId,
+      since: '2026-09-09T00:00:00.000Z',
+      until: '2026-10-18T00:00:00.000Z',
+      now: () => '2026-10-18T00:00:00.000Z',
+    })
+    const repVersionOnly = await runCli(['--runtime-version', '0.9.0'])
+    const repExactDigest = await runCli([
+      '--runtime-version',
+      '0.9.0',
+      '--runtime-digest',
+      'sha256:cand-a',
+    ])
+
+    // 外层任务实际跨度超过 35 天，但原单按自身单一制品仅 1 小时 (3_600_000 ms)
+    expect(repUnfiltered.provenance_and_coverage.actual_observed_span_days).toBeGreaterThan(30)
+    expect(
+      repUnfiltered.original_issue_delivery.production_scale_certification
+        .distinct_production_artifacts,
+    ).toHaveLength(2)
+    expect(
+      repUnfiltered.original_issue_delivery.production_scale_certification
+        .observed_activity_span_ms,
+    ).toBe(HOUR_MS)
+    expect(repVersionOnly.original_issue_delivery.production_scale_certification.certified).toBe(
+      false,
+    )
+    expect(
+      repVersionOnly.original_issue_delivery.production_scale_certification
+        .observed_activity_span_ms,
+    ).toBe(HOUR_MS)
+    expect(
+      repExactDigest.original_issue_delivery.production_scale_certification.target_artifact,
+    ).toBe('0.9.0@sha256:cand-a')
+    expect(
+      repExactDigest.original_issue_delivery.production_scale_certification
+        .observed_activity_span_ms,
+    ).toBe(HOUR_MS)
+    expect(
+      repExactDigest.original_issue_delivery.production_scale_certification.first_activity_issue,
+    ).toBe('github.com/acme/cli-549#1')
+  })
 })

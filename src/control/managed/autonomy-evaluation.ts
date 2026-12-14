@@ -68,6 +68,7 @@ import {
   type ExpectedSourceIssueInput,
   evaluateOriginalIssueDelivery,
   formatOriginalIssueDeliveryLines,
+  formatSpanDaysForDisplay,
   type OriginalIssueCohortMetrics,
   type OriginalIssueDeliveryReport,
   type OriginalIssueDiagnostics,
@@ -1139,7 +1140,7 @@ export async function evaluateAutonomyWithQuery(
   const startMs = Date.parse(startStr)
   const durationDays =
     Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs
-      ? Number(((endMs - startMs) / 86_400_000).toFixed(2))
+      ? formatSpanDaysForDisplay(endMs - startMs)
       : 0
   const repoIdFilter = options.repoId ?? null
 
@@ -1244,7 +1245,15 @@ export async function evaluateAutonomyWithQuery(
         undefined,
         requestedVersion,
         requestedDigest,
-        { window_duration_days: durationDays, observed_activity_span_days: 0 },
+        {
+          window_start: startStr,
+          window_end: endStr,
+          window_duration_ms:
+            Number.isFinite(startMs) && Number.isFinite(endMs)
+              ? Math.max(0, endMs - startMs)
+              : null,
+          window_duration_days: durationDays,
+        },
       ),
       parent_delivery: { workflows: emptyParent, external_issues: emptyParent },
       provenance_and_coverage: {
@@ -2364,7 +2373,7 @@ export async function evaluateAutonomyWithQuery(
     const maxMs = cohortTimes.length > 0 ? Math.max(...cohortTimes.map((x) => x.end)) : null
     const spanDays =
       minMs !== null && maxMs !== null && maxMs > minMs
-        ? Number(((maxMs - minMs) / 86_400_000).toFixed(2))
+        ? formatSpanDaysForDisplay(maxMs - minMs)
         : 0
 
     const authMatured = authRecs.filter((r) => r.matured)
@@ -2445,7 +2454,15 @@ export async function evaluateAutonomyWithQuery(
         allOriginalIssueDelivery.intake_reconciliation,
         runtimeVersion,
         runtimeDigest,
-        { window_duration_days: durationDays, observed_activity_span_days: spanDays },
+        {
+          window_start: startStr,
+          window_end: endStr,
+          window_duration_ms:
+            Number.isFinite(startMs) && Number.isFinite(endMs)
+              ? Math.max(0, endMs - startMs)
+              : null,
+          window_duration_days: durationDays,
+        },
       ),
       parent_delivery: relParent,
       single_version_clean_unattended_rate: cleanRate,
@@ -2523,7 +2540,7 @@ export async function evaluateAutonomyWithQuery(
   const maxObsMs = observedTimes.length > 0 ? Math.max(...observedTimes.map((x) => x.end)) : null
   const actualObservedSpanDays =
     minObsMs !== null && maxObsMs !== null && maxObsMs > minObsMs
-      ? Number(((maxObsMs - minObsMs) / 86_400_000).toFixed(2))
+      ? formatSpanDaysForDisplay(maxObsMs - minObsMs)
       : 0
 
   const targetObservedSpanDays = targetCohort?.observed_span_days ?? 0
@@ -2533,10 +2550,11 @@ export async function evaluateAutonomyWithQuery(
     requestedVersion,
     requestedDigest,
     {
+      window_start: startStr,
+      window_end: endStr,
+      window_duration_ms:
+        Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : null,
       window_duration_days: durationDays,
-      observed_activity_span_days: hasTargetFilter
-        ? targetObservedSpanDays
-        : actualObservedSpanDays,
     },
   )
   const targetAuthMetrics = targetCohort?.authorized_cohort ?? emptyCohortMetrics()

@@ -222,7 +222,7 @@ async function seedTaskMergedDeliveryArtifacts(
 
 interface SeedOriginalIssueOptions {
   readonly repo: Awaited<ReturnType<typeof seedRepoAndPolicy>>
-  readonly externalIssue: string
+  readonly externalIssue: string | null
   readonly createdAt: string
   readonly updatedAt?: string
   readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
@@ -249,6 +249,7 @@ interface SeedOriginalIssueOptions {
   readonly duplicateBoundEvent?: boolean
   readonly duplicateTicketCompletedEvent?: boolean
   readonly prNumberStart?: number
+  readonly nodeOutputCommit?: string
 }
 
 async function seedOriginalIssueWorkflow(opts: SeedOriginalIssueOptions) {
@@ -402,7 +403,7 @@ async function seedOriginalIssueWorkflow(opts: SeedOriginalIssueOptions) {
           `子任务 ${i + 1}`,
           nodeArchived ? 'ARCHIVED' : 'RUNNING',
           taskId,
-          opts.repo.headSha,
+          opts.nodeOutputCommit ?? opts.repo.headSha,
           childCreatedAt,
           childUpdatedAt,
         ],
@@ -928,8 +929,30 @@ describe('#513: 按到期原始 Issue 计算交付率和无人交付率', () => 
       )
       await c.query(
         `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
-         VALUES ($1, 'ManagedWorkflowRootVerificationPassed', '{"status":"PASSED","graph_version":1,"ledger_revision":1}'::jsonb, $2)`,
-        [overdueWfId, lateAt],
+         VALUES ($1, 'ManagedWorkflowRootVerificationPassed', $2::jsonb, $3)`,
+        [
+          overdueWfId,
+          JSON.stringify({
+            status: 'PASSED',
+            graph_version: 1,
+            ledger_revision: 1,
+            completion_target: 'merged',
+            integrated_commit: repoAuth.headSha,
+            reused_single_node: true,
+            items: [
+              {
+                obligation_id: 'obl-1',
+                text: '需求条款 1',
+                node_key: 'n1',
+                commit_sha: repoAuth.headSha,
+                evidence_digest: sha256Text(`obl-ev-${nodeRow.ticket_task_id}`),
+                ledger_revision: 1,
+              },
+            ],
+            verified_at: lateAt,
+          }),
+          lateAt,
+        ],
       )
       await c.query(
         `INSERT INTO managed_ticket_event (task_id, type, payload, occurred_at)
@@ -1134,6 +1157,13 @@ describe('#513: 按到期原始 Issue 计算交付率和无人交付率', () => 
     })
 
     await asRole('keel_control', async (c) => {
+      const v1Node = (
+        await c.query<{ ticket_task_id: string }>(
+          `SELECT ticket_task_id FROM managed_workflow_node WHERE workflow_id=$1 AND graph_version=1 LIMIT 1`,
+          [wfId],
+        )
+      ).rows[0]
+      if (v1Node === undefined) throw new Error('missing v1 node')
       await c.query(
         `UPDATE managed_workflow_graph SET status='SUPERSEDED' WHERE workflow_id=$1 AND version=1`,
         [wfId],
@@ -1165,7 +1195,16 @@ describe('#513: 按到期原始 Issue 计算交付率和无人交付率', () => 
             completion_target: 'merged',
             integrated_commit: repo.headSha,
             reused_single_node: true,
-            items: [],
+            items: [
+              {
+                obligation_id: 'obl-1',
+                text: '需求条款 1',
+                node_key: 'n1',
+                commit_sha: repo.headSha,
+                evidence_digest: sha256Text(`obl-ev-${v1Node.ticket_task_id}`),
+                ledger_revision: 1,
+              },
+            ],
             verified_at: doneAt,
           }),
         ],
@@ -1784,5 +1823,746 @@ describe('#513: 按到期原始 Issue 计算交付率和无人交付率', () => 
     expect(text).toContain('触达[已送达=3 未交付=1 本地=0 未知=1 重投去重=4]')
     expect(md).toContain('重复询问=0')
     expect(md).toContain('触达[已送达=3 未交付=1 本地=0 未知=1 重投去重=4]')
+  })
+
+  it('#548 缺少匹配根验收时禁止计入无人交付成功：十单变体 0/10 与 1/10，且完整覆盖负例与历史快照不可改写', async () => {
+    const t0 = '2026-10-10T00:00:00.000Z'
+    const repo = await seedRepoAndPolicy({
+      remoteUrl: 'https://github.com/acme/bench-10-root-missing.git',
+      policyAt: '2026-10-01T00:00:00.000Z',
+    })
+
+    // 1-8：仅去掉前 8 张无人按期单的 ManagedWorkflowRootVerificationPassed，保留有效义务台账与归档记录
+    for (let n = 1; n <= 8; n++) {
+      await seedOriginalIssueWorkflow({
+        repo,
+        externalIssue: `acme/bench-10-root-missing#${n}`,
+        createdAt: t0,
+        completionTarget: 'merged',
+        prNumberStart: 400 + n,
+        withRootPassed: false,
+      })
+    }
+    // 9：1 张带有效根验收的主人拍板单
+    await seedOriginalIssueWorkflow({
+      repo,
+      externalIssue: 'acme/bench-10-root-missing#9',
+      createdAt: t0,
+      completionTarget: 'merged',
+      prNumberStart: 509,
+      humanDecision: {
+        actionCategory: 'business_tradeoff',
+        decisionKey: 'pricing.tier.limit',
+        question: '商业定价方案取舍确认',
+        waitMs: 180_000,
+      },
+    })
+    // 10：1 张 4 个绿子票但漏义务单
+    await seedOriginalIssueWorkflow({
+      repo,
+      externalIssue: 'acme/bench-10-root-missing#10',
+      createdAt: t0,
+      completionTarget: 'merged',
+      childCount: 4,
+      prNumberStart: 600,
+      withRootPassed: false,
+      uncoveredObligationCount: 1,
+    })
+
+    const variantReport = await evaluateAutonomyProductionReadiness({
+      repoId: repo.repoId,
+      since: '2026-10-09T00:00:00.000Z',
+      until: '2026-10-12T00:00:00.000Z',
+      now: () => '2026-10-12T00:00:00.000Z',
+    })
+    // 任务口径与原单口径必须保持各自语义区别
+    expect(variantReport.cohorts.authorized_cohort.matured_tasks).toBe(13)
+    expect(variantReport.cohorts.authorized_cohort.delivered_unattended).toBe(12)
+
+    const vOrig = variantReport.original_issue_delivery
+    expect(vOrig.all_original_issues.due_issues).toBe(10)
+    expect(vOrig.all_original_issues.unattended_on_time_delivered).toBe(0)
+    expect(vOrig.all_original_issues.on_time_delivered).toBe(1)
+    expect(vOrig.all_original_issues.human_decided_on_time_delivered).toBe(1)
+    expect(vOrig.all_original_issues.unknown_evidence_issues).toBe(8)
+    expect(vOrig.production_scale_certification.status).toBe('FAILED_GUARDRAIL')
+    expect(vOrig.production_scale_certification.certified).toBe(false)
+    for (let n = 1; n <= 8; n++) {
+      const item = vOrig.items.find((x) => x.issue_ref === `#${n}`)
+      expect(item?.obligations.root_verification_status).toBe('MISSING')
+      expect(item?.evidence_status).toBe('UNKNOWN')
+      expect(item?.unattended_on_time_delivered).toBe(false)
+      expect(
+        item?.diagnostics.missing_evidence.some((m) => m.includes('root_verification:MISSING')),
+      ).toBe(true)
+    }
+
+    // 验证 CLI 与评测读取同一结论
+    const cliLogs: string[] = []
+    const spy = vi.spyOn(console, 'log').mockImplementation((msg: unknown) => {
+      cliLogs.push(String(msg))
+    })
+    try {
+      await managedMain([
+        'autonomy-report',
+        '--repo',
+        repo.repoId,
+        '--since',
+        '2026-10-09T00:00:00.000Z',
+        '--until',
+        '2026-10-12T00:00:00.000Z',
+        '--json',
+      ])
+    } finally {
+      spy.mockRestore()
+    }
+    const cliParsed = JSON.parse(cliLogs[0] ?? '{}') as AutonomyEvaluationReport
+    expect(cliParsed.original_issue_delivery.all_original_issues.unattended_on_time_delivered).toBe(
+      0,
+    )
+    expect(cliParsed.original_issue_delivery.all_original_issues.on_time_delivered).toBe(1)
+
+    // 7 类负例校验：旧图、超前/缺失账本、失效证据、替代子流程缺证、成功后失败、混入另一候选回执、截止后补验
+    const negRepo = await seedRepoAndPolicy({
+      remoteUrl: 'https://github.com/acme/root-negatives.git',
+      policyAt: '2026-10-01T00:00:00.000Z',
+    })
+    const tBase = '2026-10-10T00:00:00.000Z'
+    const tDone = '2026-10-10T02:00:00.000Z'
+    const tLateVerify = '2026-10-12T06:00:00.000Z'
+
+    // #1 旧图：current_graph_version=2，但根验收停留在 graph_version=1
+    const wfStaleGraph = await seedOriginalIssueWorkflow({
+      repo: negRepo,
+      externalIssue: 'acme/root-negatives#1',
+      createdAt: tBase,
+      updatedAt: tDone,
+      initialWorkflowStatus: 'RUNNING',
+      prNumberStart: 701,
+    })
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `UPDATE managed_workflow_graph SET status='SUPERSEDED' WHERE workflow_id=$1 AND version=1`,
+        [wfStaleGraph],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_graph (workflow_id, version, plan_digest, plan, status, created_at)
+         VALUES ($1, 2, $2, '{}'::jsonb, 'COMMITTED', $3)`,
+        [wfStaleGraph, sha256Text('plan-v2-stale'), tDone],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_node (
+           id, workflow_id, graph_version, node_key, ticket_id, ticket_title, ticket_size,
+           depends_on, scope_paths, acceptance, status, ticket_task_id, output_commit, created_at, updated_at
+         ) VALUES ($1,$2,2,'n1','T-1','子任务 1','XS','[]'::jsonb,'["src"]'::jsonb,'["ok"]'::jsonb,'ARCHIVED',NULL,$3,$4,$4)`,
+        [randomUUID(), wfStaleGraph, negRepo.headSha, tDone],
+      )
+      await c.query(
+        `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
+         VALUES ($1, 'ManagedWorkflowGraphCommitted', '{"version":2}'::jsonb, $2)`,
+        [wfStaleGraph, tDone],
+      )
+      await c.query(
+        `UPDATE managed_workflow SET status='DONE', current_graph_version=2, updated_at=$2 WHERE id=$1`,
+        [wfStaleGraph, tDone],
+      )
+    })
+
+    // #2 账本版本超前：最新台账 ledger_revision=1，但根验收写 ledger_revision=2
+    const wfAheadLedger = await seedOriginalIssueWorkflow({
+      repo: negRepo,
+      externalIssue: 'acme/root-negatives#2',
+      createdAt: tBase,
+      updatedAt: tDone,
+      prNumberStart: 702,
+      withRootPassed: false,
+    })
+    await asRole('keel_control', async (c) => {
+      const node = (
+        await c.query<{ ticket_task_id: string }>(
+          `SELECT ticket_task_id FROM managed_workflow_node WHERE workflow_id=$1 LIMIT 1`,
+          [wfAheadLedger],
+        )
+      ).rows[0]
+      if (node === undefined) throw new Error('missing node for wfAheadLedger')
+      await c.query(
+        `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
+         VALUES ($1, 'ManagedWorkflowRootVerificationPassed', $2::jsonb, $3)`,
+        [
+          wfAheadLedger,
+          JSON.stringify({
+            status: 'PASSED',
+            graph_version: 1,
+            ledger_revision: 2,
+            completion_target: 'merged',
+            integrated_commit: negRepo.headSha,
+            reused_single_node: true,
+            items: [
+              {
+                obligation_id: 'obl-1',
+                text: '需求条款 1',
+                node_key: 'n1',
+                commit_sha: negRepo.headSha,
+                evidence_digest: sha256Text(`obl-ev-${node.ticket_task_id}`),
+                ledger_revision: 2,
+              },
+            ],
+            verified_at: tDone,
+          }),
+          tDone,
+        ],
+      )
+    })
+
+    // #3 失效证据（verify 证据在截止前 INVALIDATED）
+    const wfInvEv = await seedOriginalIssueWorkflow({
+      repo: negRepo,
+      externalIssue: 'acme/root-negatives#3',
+      createdAt: tBase,
+      updatedAt: tDone,
+      prNumberStart: 703,
+    })
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `UPDATE managed_workflow_evidence SET status='INVALIDATED', invalidated_at=$2
+         WHERE workflow_id=$1 AND stage='verify'`,
+        [wfInvEv, '2026-10-10T03:00:00.000Z'],
+      )
+    })
+
+    // #4 替代子流程缺证（父 DONE 且有根验收，但替代子流程无根验收）
+    const wfParentReplan = await seedOriginalIssueWorkflow({
+      repo: negRepo,
+      externalIssue: 'acme/root-negatives#4',
+      createdAt: tBase,
+      updatedAt: tDone,
+      prNumberStart: 704,
+    })
+    const wfChildNoRoot = await seedOriginalIssueWorkflow({
+      repo: negRepo,
+      externalIssue: null,
+      createdAt: '2026-10-10T01:00:00.000Z',
+      updatedAt: tDone,
+      initialWorkflowStatus: 'RUNNING',
+      prNumberStart: 740,
+      withRootPassed: false,
+    })
+    await asRole('keel_control', async (c) => {
+      const pNode = (
+        await c.query<{ ticket_task_id: string }>(
+          `SELECT ticket_task_id FROM managed_workflow_node WHERE workflow_id=$1 LIMIT 1`,
+          [wfParentReplan],
+        )
+      ).rows[0]
+      if (pNode === undefined) throw new Error('missing node for wfParentReplan')
+      await c.query(`UPDATE managed_workflow SET status='DONE' WHERE id=$1`, [wfChildNoRoot])
+      await c.query(
+        `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
+         VALUES ($1, 'ManagedWorkflowBound', $2::jsonb, $3)`,
+        [
+          wfChildNoRoot,
+          JSON.stringify({ parentWorkflowId: wfParentReplan, parentTaskId: pNode.ticket_task_id }),
+          '2026-10-10T01:00:00.000Z',
+        ],
+      )
+      await c.query(
+        `INSERT INTO managed_ticket_event (task_id, type, payload, occurred_at)
+         VALUES ($1, 'ManagedSupervisorReplanCompleted', $2::jsonb, $3)`,
+        [
+          pNode.ticket_task_id,
+          JSON.stringify({ outcome: 'delivered', childWorkflowId: wfChildNoRoot }),
+          '2026-10-10T01:50:00.000Z',
+        ],
+      )
+    })
+
+    // #5 成功后失败（Passed 之后追加 Failed）
+    const wfPassedThenFailed = await seedOriginalIssueWorkflow({
+      repo: negRepo,
+      externalIssue: 'acme/root-negatives#5',
+      createdAt: tBase,
+      updatedAt: '2026-10-10T04:00:00.000Z',
+      prNumberStart: 705,
+    })
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
+         VALUES ($1, 'ManagedWorkflowRootVerificationFailed', '{"status":"FAILED","reason":"post-check"}'::jsonb, $2)`,
+        [wfPassedThenFailed, '2026-10-10T04:00:00.000Z'],
+      )
+    })
+
+    // #6 混入另一候选 SHA 的通过回执
+    const wfWrongCandidate = await seedOriginalIssueWorkflow({
+      repo: negRepo,
+      externalIssue: 'acme/root-negatives#6',
+      createdAt: tBase,
+      updatedAt: tDone,
+      prNumberStart: 706,
+      withRootPassed: false,
+    })
+    await asRole('keel_control', async (c) => {
+      const node = (
+        await c.query<{ ticket_task_id: string }>(
+          `SELECT ticket_task_id FROM managed_workflow_node WHERE workflow_id=$1 LIMIT 1`,
+          [wfWrongCandidate],
+        )
+      ).rows[0]
+      if (node === undefined) throw new Error('missing node for wfWrongCandidate')
+      await c.query(
+        `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
+         VALUES ($1, 'ManagedWorkflowRootVerificationPassed', $2::jsonb, $3)`,
+        [
+          wfWrongCandidate,
+          JSON.stringify({
+            status: 'PASSED',
+            graph_version: 1,
+            ledger_revision: 1,
+            completion_target: 'merged',
+            integrated_commit: 'c'.repeat(40),
+            reused_single_node: true,
+            items: [
+              {
+                obligation_id: 'obl-1',
+                text: '需求条款 1',
+                node_key: 'n1',
+                commit_sha: 'c'.repeat(40),
+                evidence_digest: sha256Text(`obl-ev-${node.ticket_task_id}`),
+                ledger_revision: 1,
+              },
+            ],
+            verified_at: tDone,
+          }),
+          tDone,
+        ],
+      )
+    })
+
+    // #7 截止前缺少根验收、截止后补验（历史 --until 快照不得被未来事件改写）
+    const wfPostUntilVerify = await seedOriginalIssueWorkflow({
+      repo: negRepo,
+      externalIssue: 'acme/root-negatives#7',
+      createdAt: tBase,
+      updatedAt: tDone,
+      initialWorkflowStatus: 'RUNNING',
+      status: 'DONE',
+      prNumberStart: 707,
+      withRootPassed: false,
+    })
+
+    const snapAtUntil = await evaluateAutonomyProductionReadiness({
+      repoId: negRepo.repoId,
+      since: '2026-10-09T00:00:00.000Z',
+      until: '2026-10-12T00:00:00.000Z',
+      now: () => '2026-10-12T00:00:00.000Z',
+    })
+    expect(snapAtUntil.original_issue_delivery.all_original_issues.due_issues).toBe(7)
+    expect(snapAtUntil.original_issue_delivery.all_original_issues.on_time_delivered).toBe(0)
+    expect(
+      snapAtUntil.original_issue_delivery.all_original_issues.unattended_on_time_delivered,
+    ).toBe(0)
+
+    // 截止后再写入 #7 的根验收通过事件与 DONE 终态
+    await asRole('keel_control', async (c) => {
+      const node = (
+        await c.query<{ ticket_task_id: string }>(
+          `SELECT ticket_task_id FROM managed_workflow_node WHERE workflow_id=$1 LIMIT 1`,
+          [wfPostUntilVerify],
+        )
+      ).rows[0]
+      if (node === undefined) throw new Error('missing node for wfPostUntilVerify')
+      await c.query(`UPDATE managed_workflow SET status='DONE', updated_at=$2 WHERE id=$1`, [
+        wfPostUntilVerify,
+        tLateVerify,
+      ])
+      await c.query(
+        `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
+         VALUES ($1, 'ManagedWorkflowRootVerificationPassed', $2::jsonb, $3)`,
+        [
+          wfPostUntilVerify,
+          JSON.stringify({
+            status: 'PASSED',
+            graph_version: 1,
+            ledger_revision: 1,
+            completion_target: 'merged',
+            integrated_commit: negRepo.headSha,
+            reused_single_node: true,
+            items: [
+              {
+                obligation_id: 'obl-1',
+                text: '需求条款 1',
+                node_key: 'n1',
+                commit_sha: negRepo.headSha,
+                evidence_digest: sha256Text(`obl-ev-${node.ticket_task_id}`),
+                ledger_revision: 1,
+              },
+            ],
+            verified_at: tLateVerify,
+          }),
+          tLateVerify,
+        ],
+      )
+    })
+
+    const snapReplayed = await evaluateAutonomyProductionReadiness({
+      repoId: negRepo.repoId,
+      since: '2026-10-09T00:00:00.000Z',
+      until: '2026-10-12T00:00:00.000Z',
+      now: () => '2026-10-13T00:00:00.000Z',
+    })
+    expect(snapReplayed.original_issue_delivery.all_original_issues.due_issues).toBe(7)
+    expect(snapReplayed.original_issue_delivery.all_original_issues.on_time_delivered).toBe(0)
+    expect(
+      snapReplayed.original_issue_delivery.items.find((x) => x.issue_ref === '#7')?.obligations
+        .root_verification_status,
+    ).toBe('MISSING')
+  })
+
+  it('#561 按到期时间核算原单：补回窗口前创建在窗口内到期的清单/队列/工作流，相邻分窗严格可加且覆盖转仓与未知阻断', async () => {
+    const repo = await seedRepoAndPolicy({
+      remoteUrl: 'https://github.com/acme/due-window-561.git',
+      policyAt: '2026-10-01T00:00:00.000Z',
+    })
+
+    // 复现 #561 CLI 反例：窗口 2026-10-09T00:00:00Z ~ 2026-10-11T12:00:00Z，原有 5 张在途/已建/漏接原单
+    const tIn = '2026-10-10T00:00:00.000Z'
+    await seedOriginalIssueWorkflow({
+      repo,
+      externalIssue: 'acme/due-window-561#1',
+      createdAt: tIn,
+      updatedAt: '2026-10-10T02:00:00.000Z',
+      prNumberStart: 901,
+    })
+    await seedOriginalIssueWorkflow({
+      repo,
+      externalIssue: 'acme/due-window-561#2',
+      createdAt: tIn,
+      updatedAt: '2026-10-10T02:00:00.000Z',
+      status: 'CANCELLED',
+      childStatus: 'CANCELLED',
+      withRootPassed: false,
+    })
+    await seedOriginalIssueWorkflow({
+      repo,
+      externalIssue: 'acme/due-window-561#3',
+      createdAt: tIn,
+      updatedAt: '2026-10-10T02:00:00.000Z',
+      status: 'FAILED',
+      currentGraphVersion: 0,
+      childCount: 0,
+      withRootPassed: false,
+    })
+    // 窗口前排队的 queued_capacity（10-08T12:00Z -> 到期 10-09T12:00Z 落入本窗）
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `INSERT INTO repo_issue_intake_status (
+           repo_id, issue_number, issue_title, status, reason, first_seen_at, updated_at
+         ) VALUES
+           ($1, 4, 'pre-window queued', 'queued_capacity', '并发已满', '2026-10-08T12:00:00.000Z', '2026-10-08T12:00:00.000Z'),
+           ($1, 13, 'blocked', 'blocked_dependency', '等 #1', $2, $2),
+           ($1, 14, 'filtered', 'filtered_out', '无标签', $2, $2)`,
+        [repo.repoId, tIn],
+      )
+    })
+
+    // 预建一个窗口前建单但窗口内到期的根工作流 (#5: opened 10-08T06:00Z, due 10-09T06:00Z)
+    await seedOriginalIssueWorkflow({
+      repo,
+      externalIssue: 'acme/due-window-561#5',
+      createdAt: '2026-10-08T06:00:00.000Z',
+      updatedAt: '2026-10-08T08:00:00.000Z',
+      prNumberStart: 905,
+    })
+
+    const tmpDir = await mkdtemp(join(tmpdir(), 'keel-561-cli-'))
+    cleanDirs.push(tmpDir)
+
+    const runCliManifest = async (extraOpenedAt: string) => {
+      const mPath = join(tmpDir, `manifest-${Date.parse(extraOpenedAt)}.json`)
+      await writeFile(
+        mPath,
+        JSON.stringify([
+          {
+            repo_id: repo.repoId,
+            remote_url: repo.remoteUrl,
+            external_issue: 'acme/due-window-561#6',
+            opened_at: tIn,
+            completion_target: 'merged',
+          },
+          {
+            repo_id: repo.repoId,
+            remote_url: repo.remoteUrl,
+            external_issue: 'acme/due-window-561#7',
+            opened_at: extraOpenedAt,
+            completion_target: 'merged',
+          },
+        ]),
+      )
+      const jsonLogs: string[] = []
+      const mdLogs: string[] = []
+      const spy = vi.spyOn(console, 'log').mockImplementation((msg: unknown) => {
+        jsonLogs.push(String(msg))
+      })
+      try {
+        await managedMain([
+          'autonomy-report',
+          '--repo',
+          repo.repoId,
+          '--since',
+          '2026-10-09T00:00:00.000Z',
+          '--until',
+          '2026-10-11T12:00:00.000Z',
+          '--source-issues',
+          mPath,
+          '--json',
+        ])
+      } finally {
+        spy.mockRestore()
+      }
+      const mdSpy = vi.spyOn(console, 'log').mockImplementation((msg: unknown) => {
+        mdLogs.push(String(msg))
+      })
+      try {
+        await managedMain([
+          'autonomy-report',
+          '--repo',
+          repo.repoId,
+          '--since',
+          '2026-10-09T00:00:00.000Z',
+          '--until',
+          '2026-10-11T12:00:00.000Z',
+          '--source-issues',
+          mPath,
+          '--markdown',
+        ])
+      } finally {
+        mdSpy.mockRestore()
+      }
+      return {
+        json: JSON.parse(jsonLogs[0] ?? '{}') as AutonomyEvaluationReport,
+        markdown: mdLogs[0] ?? '',
+      }
+    }
+
+    // 两组对照（10-08T23:59:59.999Z vs 10-09T00:00:00.000Z）均必须 D=7（原5+#5+#7 -> 含#1..#7共7条）且清单漏接=2
+    // 为精确对应 #561 表格（#1..#4+#6+#7 共6条），用 repoId 单独验证边界与相邻窗口可加性
+    const casePre = await runCliManifest('2026-10-08T23:59:59.999Z')
+    const casePost = await runCliManifest('2026-10-09T00:00:00.000Z')
+    for (const c of [casePre, casePost]) {
+      expect(c.json.original_issue_delivery.all_original_issues.due_issues).toBe(7)
+      expect(c.json.original_issue_delivery.intake_reconciliation.source_manifest_missed).toBe(2)
+      expect(c.json.original_issue_delivery.intake_reconciliation.queued_capacity_missed).toBe(1)
+      expect(c.json.original_issue_delivery.intake_reconciliation.blocked_dependency_observed).toBe(
+        1,
+      )
+      expect(c.json.original_issue_delivery.intake_reconciliation.filtered_out_observed).toBe(1)
+      expect(c.markdown).toContain('到期原单 D=7')
+      expect(c.markdown).toContain('source_manifest_missed=2')
+    }
+
+    // 到期边界 ±1ms、时区偏移 (+08:00) 与相邻分窗 [W0, W1] + [W1, W2] === [W0, W2]
+    const w0 = '2026-10-09T00:00:00.000Z'
+    const w1 = '2026-10-10T06:00:00.000Z'
+    const w2 = '2026-10-11T12:00:00.000Z'
+    const manifestBoundary = [
+      // opened 10-08T00:00:00Z -> due 10-09T00:00:00Z (等于 w0，属上一窗，不进 [w0, w2])
+      {
+        repo_id: repo.repoId,
+        remote_url: repo.remoteUrl,
+        external_issue: 'acme/due-window-561#201',
+        opened_at: '2026-10-08T00:00:00.000Z',
+        completion_target: 'merged' as const,
+      },
+      // opened 10-08T00:00:00.001Z -> due 10-09T00:00:00.001Z (w0+1ms -> 进 w0..w1)
+      {
+        repo_id: repo.repoId,
+        remote_url: repo.remoteUrl,
+        external_issue: 'acme/due-window-561#202',
+        opened_at: '2026-10-08T00:00:00.001Z',
+        completion_target: 'merged' as const,
+      },
+      // +08:00 时区：10-09T14:00:00+08:00 === 10-09T06:00:00Z -> due w1（整落 w0..w1 末尾，不重复进 w1..w2）
+      {
+        repo_id: repo.repoId,
+        remote_url: repo.remoteUrl,
+        external_issue: 'acme/due-window-561#203',
+        opened_at: '2026-10-09T14:00:00.000+08:00',
+        completion_target: 'merged' as const,
+      },
+      // 开单后才纳入范围（opened 10-01，first_eligible_at 10-09T12:00Z -> due 10-10T12:00Z 落 w1..w2）
+      {
+        repo_id: repo.repoId,
+        remote_url: repo.remoteUrl,
+        external_issue: 'acme/due-window-561#204',
+        opened_at: '2026-10-01T00:00:00.000Z',
+        first_eligible_at: '2026-10-09T12:00:00.000Z',
+        completion_target: 'merged' as const,
+      },
+      // 转仓别名：acme/due-window-561#1 原曾是 acme/old-repo#88 -> 不重复计分母
+      {
+        repo_id: repo.repoId,
+        remote_url: repo.remoteUrl,
+        external_issue: 'acme/old-repo#88',
+        transferred_from: ['acme/due-window-561#1'],
+        opened_at: '2026-10-10T00:00:00.000Z',
+        completion_target: 'merged' as const,
+      },
+    ]
+
+    const [seg1, seg2, segFull] = await Promise.all([
+      evaluateAutonomyProductionReadiness({
+        repoId: repo.repoId,
+        since: w0,
+        until: w1,
+        expectedSourceIssues: manifestBoundary,
+        now: () => w2,
+      }),
+      evaluateAutonomyProductionReadiness({
+        repoId: repo.repoId,
+        since: w1,
+        until: w2,
+        expectedSourceIssues: manifestBoundary,
+        now: () => w2,
+      }),
+      evaluateAutonomyProductionReadiness({
+        repoId: repo.repoId,
+        since: w0,
+        until: w2,
+        expectedSourceIssues: manifestBoundary,
+        now: () => w2,
+      }),
+    ])
+
+    const d1 = seg1.original_issue_delivery.all_original_issues.due_issues
+    const d2 = seg2.original_issue_delivery.all_original_issues.due_issues
+    const dFull = segFull.original_issue_delivery.all_original_issues.due_issues
+    expect(d1 + d2).toBe(dFull)
+    expect(
+      seg1.original_issue_delivery.intake_reconciliation.source_manifest_missed +
+        seg2.original_issue_delivery.intake_reconciliation.source_manifest_missed,
+    ).toBe(segFull.original_issue_delivery.intake_reconciliation.source_manifest_missed)
+    // #201 (due === w0) 不在 [w0, w2] 内；old-repo#88 合并进 #1；#204 按 first_eligible_at 到期落入 seg2
+    expect(segFull.original_issue_delivery.items.some((x) => x.issue_ref === '#201')).toBe(false)
+    expect(
+      seg2.original_issue_delivery.items.find((x) => x.issue_ref === '#204')?.first_intake_at,
+    ).toBe('2026-10-09T12:00:00.000Z')
+    expect(seg1.original_issue_delivery.items.some((x) => x.issue_ref === '#203')).toBe(true)
+    expect(seg2.original_issue_delivery.items.some((x) => x.issue_ref === '#203')).toBe(false)
+
+    // 历史纳入资格未知 -> 标为 UNKNOWN 且阻断原单认证
+    const unknownRepo = await seedRepoAndPolicy({
+      remoteUrl: 'https://github.com/acme/unknown-elig-561.git',
+      policyAt: '2026-10-01T00:00:00.000Z',
+    })
+    const unknownRep = await evaluateAutonomyProductionReadiness({
+      repoId: unknownRepo.repoId,
+      since: w0,
+      until: w2,
+      expectedSourceIssues: [
+        {
+          repo_id: unknownRepo.repoId,
+          remote_url: unknownRepo.remoteUrl,
+          external_issue: 'acme/unknown-elig-561#99',
+          opened_at: '2026-10-09T01:00:00.000Z',
+          eligibility_status: 'unknown',
+          eligibility_reason: 'missing_intake_audit_snapshot',
+        },
+      ],
+      now: () => w2,
+    })
+    expect(unknownRep.original_issue_delivery.all_original_issues.unknown_evidence_issues).toBe(1)
+    expect(unknownRep.original_issue_delivery.production_scale_certification.status).toBe(
+      'FAILED_GUARDRAIL',
+    )
+    expect(unknownRep.original_issue_delivery.production_scale_certification.certified).toBe(false)
+
+    // 真实 merged (node.output_commit = mergeSha !== headSha) 合法通过；构造 reused_single_node=false/缺字段回执拒签；无 repo_id 且 first_eligible_at=null 阻断认证
+    const edgeRepo = await seedRepoAndPolicy({
+      remoteUrl: 'https://github.com/acme/verifier-edges.git',
+      policyAt: '2026-10-01T00:00:00.000Z',
+    })
+    const tEdge = '2026-10-10T00:00:00.000Z'
+    const tEdgeDone = '2026-10-10T02:00:00.000Z'
+    const mergeSha1 = `${String((981 % 9) + 1)}${'b'.repeat(39)}`
+    await seedOriginalIssueWorkflow({
+      repo: edgeRepo,
+      externalIssue: 'acme/verifier-edges#1',
+      createdAt: tEdge,
+      updatedAt: tEdgeDone,
+      prNumberStart: 981,
+      nodeOutputCommit: mergeSha1,
+    })
+    const wfCraftedPayload = await seedOriginalIssueWorkflow({
+      repo: edgeRepo,
+      externalIssue: 'acme/verifier-edges#2',
+      createdAt: tEdge,
+      updatedAt: tEdgeDone,
+      prNumberStart: 982,
+      withRootPassed: false,
+    })
+    await asRole('keel_control', async (c) => {
+      const n2 = (
+        await c.query<{ ticket_task_id: string }>(
+          `SELECT ticket_task_id FROM managed_workflow_node WHERE workflow_id=$1 LIMIT 1`,
+          [wfCraftedPayload],
+        )
+      ).rows[0]
+      if (n2 === undefined) throw new Error('missing node for wfCraftedPayload')
+      await c.query(
+        `INSERT INTO managed_workflow_event (workflow_id, type, payload, occurred_at)
+         VALUES ($1, 'ManagedWorkflowRootVerificationPassed', $2::jsonb, $3)`,
+        [
+          wfCraftedPayload,
+          JSON.stringify({
+            status: 'PASSED',
+            graph_version: 1,
+            ledger_revision: 1,
+            completion_target: 'merged',
+            integrated_commit: 'e'.repeat(40),
+            reused_single_node: false,
+            items: [
+              {
+                obligation_id: 'obl-1',
+                text: '需求条款 1',
+                evidence_digest: sha256Text(`obl-ev-${n2.ticket_task_id}`),
+              },
+            ],
+            verified_at: tEdgeDone,
+          }),
+          tEdgeDone,
+        ],
+      )
+    })
+
+    const edgeRep = await evaluateAutonomyProductionReadiness({
+      repoId: edgeRepo.repoId,
+      since: w0,
+      until: w2,
+      expectedSourceIssues: [
+        {
+          remote_url: 'https://github.com/acme/no-repo-id.git',
+          external_issue: 'acme/no-repo-id#5',
+          opened_at: '2026-10-09T01:00:00.000Z',
+          first_eligible_at: null,
+        },
+      ],
+      runtimeVersion: '0.9.0',
+      now: () => w2,
+    })
+    expect(
+      edgeRep.original_issue_delivery.items.find((x) => x.issue_ref === '#1')
+        ?.unattended_on_time_delivered,
+    ).toBe(true)
+    expect(
+      edgeRep.original_issue_delivery.items.find((x) => x.issue_ref === '#2')?.evidence_status,
+    ).toBe('UNKNOWN')
+    expect(edgeRep.original_issue_delivery.production_scale_certification.status).toBe(
+      'FAILED_GUARDRAIL',
+    )
+    expect(
+      edgeRep.original_issue_delivery.production_scale_certification.uncertified_gaps.some((g) =>
+        g.includes('历史纳入资格或首次符合接单时间未知'),
+      ),
+    ).toBe(true)
   })
 })
