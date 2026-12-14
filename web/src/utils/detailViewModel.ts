@@ -148,11 +148,35 @@ export interface SpecSupplementItem {
   readonly appliedAt: string
 }
 
+export interface DecisionGateOutreach {
+  readonly status:
+    | 'delivered'
+    | 'pending'
+    | 'undelivered'
+    | 'local_only'
+    | 'unknown_needs_reconcile'
+  readonly label: string
+  readonly commentId?: string | null
+  readonly attempts?: number
+}
+
+export interface DecisionGateImpactView {
+  readonly environment?: string | null
+  readonly reversibility?: string | null
+  readonly affectedResources: readonly string[]
+}
+
 export interface ActiveDecisionGate {
   readonly kind: 'managed_decision' | 'managed_pr_decision' | 'managed_override'
   readonly requestId?: string
   readonly revision?: number
+  readonly decisionKey?: string | null
+  readonly decisionKind?: string | null
   readonly actionCategory?: string | null
+  readonly impact?: DecisionGateImpactView | null
+  readonly promotable?: boolean
+  readonly unpromotableReason?: string | null
+  readonly outreach?: DecisionGateOutreach | null
   readonly headSha?: string | null
   readonly prNumber?: number | null
   readonly question?: string
@@ -163,6 +187,18 @@ export interface ActiveDecisionGate {
   readonly scopeGuidance?: ScopeDecisionGuidance | null
   readonly redlineEvidence?: RedlineEvidenceModel | null
   readonly cliCommands: readonly string[]
+}
+
+export interface LatestResolutionSummary {
+  readonly requestId: string
+  readonly revision: number
+  readonly conclusionLabel: string
+  readonly disposition: string
+  readonly chosenOptionText: string | null
+  readonly rationale: string | null
+  readonly actorLabel: string
+  readonly resolvedAt: string
+  readonly downstreamStatusText: string
 }
 
 export interface NextStepInlineAction {
@@ -225,6 +261,7 @@ export interface InspectorModel {
   readonly dialogueHint: string
   readonly dialogueMessages: readonly DialogueMessage[]
   readonly gate: ActiveDecisionGate | null
+  readonly latestResolutionSummary?: LatestResolutionSummary | null
   readonly canPause: boolean
   readonly canResume: boolean
   readonly canCancel: boolean
@@ -248,6 +285,7 @@ export interface WorkspaceDetailModel {
   readonly issueBodyMarkdown?: string | null
   readonly specSupplements?: readonly SpecSupplementItem[]
   readonly sourceUrl?: string | null
+  readonly sourceIssueLabel?: string | null
   readonly timeline: readonly TimelineEntry[]
   readonly chatMessages: readonly TeamChatMessage[]
   readonly inspector: InspectorModel

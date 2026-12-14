@@ -4,7 +4,7 @@ import type { IssueGateway } from '../contracts/issue-gateway.js'
 import type { ManagedWorkflowStatus } from '../contracts/managed.js'
 import { asRole } from '../fact/db.js'
 import { parseRemoteUrl } from '../fact/github-remote.js'
-import { sha256Text } from '../shared/canonical-json.js'
+import { sha256CanonicalJson, sha256Text } from '../shared/canonical-json.js'
 
 export type ManagedWorkflowWritebackEvent =
   | 'accepted'
@@ -25,6 +25,52 @@ export interface ManagedPrGovernanceWritebackContext {
   readonly matchedFiles?: readonly string[]
 }
 
+export interface WaitingHumanImpactDigestInput {
+  readonly environment: string
+  readonly reversibility: string
+  readonly affected_resources: readonly string[]
+}
+
+/**
+ * 计算 `waiting_human` 外部通知的实质内容摘要（忽略 `revision`、`rationale` 与纯表述润色）：
+ * 同义换版（如旧菜单清洗或无实质变化的监督重评）与重连重试命中相同 `dedupe_key` 只打扰一次；
+ * 新 `headSha`、变更选项集或变更影响范围则生成新摘要以允许显式重授权通知。
+ */
+export function computeWaitingHumanMaterialDigest(input: {
+  readonly decisionKey?: string
+  readonly kind?: string
+  readonly actionCategory?: string
+  readonly question: string
+  readonly options: readonly string[]
+  readonly impact?: WaitingHumanImpactDigestInput
+  readonly governanceContext?: ManagedPrGovernanceWritebackContext
+}): string {
+  const gov = input.governanceContext
+  return sha256CanonicalJson({
+    key: input.decisionKey?.trim() || input.question.trim(),
+    kind: input.kind ?? null,
+    category: input.actionCategory ?? null,
+    options: [...input.options].map((opt) => opt.trim()).sort(),
+    impact:
+      input.impact === undefined
+        ? null
+        : {
+            env: input.impact.environment,
+            rev: input.impact.reversibility,
+            res: [...input.impact.affected_resources].sort(),
+          },
+    governance:
+      gov === undefined
+        ? null
+        : {
+            tier: gov.tier,
+            pr: gov.prNumber,
+            head: gov.headSha,
+            files: [...(gov.matchedFiles ?? [])].sort(),
+          },
+  }).slice(0, 16)
+}
+
 export type ManagedWorkflowWritebackInput =
   | {
       readonly workflowId: string
@@ -39,6 +85,10 @@ export type ManagedWorkflowWritebackInput =
       readonly now: string
       readonly requestId: string
       readonly revision: number
+      readonly decisionKey?: string
+      readonly kind?: string
+      readonly actionCategory?: string
+      readonly impact?: WaitingHumanImpactDigestInput
       readonly question: string
       readonly options: readonly string[]
       readonly rationale?: string
@@ -95,6 +145,10 @@ export type ManagedTicketWritebackInput =
       readonly now: string
       readonly requestId: string
       readonly revision: number
+      readonly decisionKey?: string
+      readonly kind?: string
+      readonly actionCategory?: string
+      readonly impact?: WaitingHumanImpactDigestInput
       readonly question: string
       readonly options: readonly string[]
       readonly rationale?: string
@@ -175,6 +229,7 @@ function managedWritebackDetails(
   workflowId: string,
   externalRef: string,
   input: ManagedWorkflowWritebackInput,
+  options?: { readonly isMaterialUpdate?: boolean },
 ): { readonly state: ManagedWorkflowStatus; readonly dedupeKey: string; readonly message: string } {
   switch (input.event) {
     case 'accepted':
@@ -213,8 +268,20 @@ function managedWritebackDetails(
           govLines.push(`- **命中路径**：${preview}${suffix}`)
         }
       }
+      const materialDigest = computeWaitingHumanMaterialDigest({
+        ...(input.decisionKey === undefined ? {} : { decisionKey: input.decisionKey }),
+        ...(input.kind === undefined ? {} : { kind: input.kind }),
+        ...(input.actionCategory === undefined ? {} : { actionCategory: input.actionCategory }),
+        question: input.question,
+        options: input.options,
+        ...(input.impact === undefined ? {} : { impact: input.impact }),
+        ...(gov === undefined ? {} : { governanceContext: gov }),
+      })
+      const headline = options?.isMaterialUpdate
+        ? `Keel 工作流 \`${workflowId}\` 决策事项发生实质变更，需要重新确认：`
+        : `Keel 工作流 \`${workflowId}\` 需要人工决策：`
       const message = [
-        `Keel 工作流 \`${workflowId}\` 需要人工决策：`,
+        headline,
         input.question,
         ...govLines,
         ...input.options.map((opt, index) => `${index + 1}. ${opt}`),
@@ -223,7 +290,7 @@ function managedWritebackDetails(
       ].join('\n\n')
       return {
         state: input.state ?? 'WAITING_HUMAN',
-        dedupeKey: `managed-issue:${workflowId}:waiting_human:${input.requestId}:r${input.revision}:${externalRef}`,
+        dedupeKey: `managed-issue:${workflowId}:waiting_human:${input.requestId}:m-${materialDigest}:${externalRef}`,
         message,
       }
     }
@@ -309,10 +376,80 @@ export async function enqueueManagedWorkflowWriteback(
   const target = resolveManagedTarget(row.remote_url, row.external_issue)
   if (target === null) return
 
+  let isMaterialUpdate = false
+  if (input.event === 'waiting_human') {
+    const materialDigest = computeWaitingHumanMaterialDigest({
+      ...(input.decisionKey === undefined ? {} : { decisionKey: input.decisionKey }),
+      ...(input.kind === undefined ? {} : { kind: input.kind }),
+      ...(input.actionCategory === undefined ? {} : { actionCategory: input.actionCategory }),
+      question: input.question,
+      options: input.options,
+      ...(input.impact === undefined ? {} : { impact: input.impact }),
+      ...(input.governanceContext === undefined
+        ? {}
+        : { governanceContext: input.governanceContext }),
+    })
+    const existingRows = await client.query<{ dedupe_key: string }>(
+      `SELECT dedupe_key
+       FROM issue_delivery
+       WHERE managed_workflow_id = $1
+         AND target_kind = 'issue'
+         AND event_name = 'waiting_human'
+       ORDER BY id DESC
+       LIMIT 20`,
+      [input.workflowId],
+    )
+    const digestSuffix = `:m-${materialDigest}:${row.external_issue}`
+    const reqPrefix = `managed-issue:${input.workflowId}:waiting_human:${input.requestId}:`
+    const sameReqRows = existingRows.rows.filter((r) => r.dedupe_key.startsWith(reqPrefix))
+    if (sameReqRows.some((r) => r.dedupe_key.endsWith(digestSuffix))) {
+      return
+    }
+    if (sameReqRows.length > 0) {
+      isMaterialUpdate = true
+    } else {
+      const siblingRow = existingRows.rows.find((r) => r.dedupe_key.endsWith(digestSuffix))
+      if (siblingRow !== undefined) {
+        const siblingMatch =
+          /^managed-issue:[^:]+:waiting_human:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}):/i.exec(
+            siblingRow.dedupe_key,
+          )
+        if (siblingMatch?.[1] !== undefined) {
+          const activeSibling = await client.query<{ active: boolean }>(
+            `SELECT EXISTS(
+               SELECT 1 FROM managed_decision_request
+               WHERE id=$1 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN')
+             ) AS active`,
+            [siblingMatch[1]],
+          )
+          if (activeSibling.rows[0]?.active === true) {
+            await client.query(
+              `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES ($1,$2,$3::jsonb)`,
+              [
+                input.workflowId,
+                'ManagedWorkflowWritebackApplied',
+                JSON.stringify({
+                  kind: 'IssueWriteback',
+                  event_name: 'waiting_human',
+                  dedupe_key: siblingRow.dedupe_key,
+                  request_id: input.requestId,
+                  comment_id: null,
+                  suppressed_duplicate_logical_decision: true,
+                }),
+              ],
+            )
+            return
+          }
+        }
+      }
+    }
+  }
+
   const { state, dedupeKey, message } = managedWritebackDetails(
     input.workflowId,
     row.external_issue,
     input,
+    { isMaterialUpdate },
   )
   const body =
     `${message}\n\n<!-- keel:delivery=${dedupeKey} -->\n` +
@@ -422,25 +559,43 @@ export async function drainIssueWriteback(
           return 'failed'
         }
 
-        // 投递前二次核验：若 waiting_human 对应的决策请求已在投递前被解决/替代/取消，抑制过期通知不再外推
+        // 投递前二次核验：若 waiting_human 对应的逻辑决策已在投递前被解决、替代、完成或所属任务/工作流已退出等待，抑制过期通知不再外推
         if (row.event_name === 'waiting_human') {
           const waitingMatch =
-            /^managed-issue:[^:]+:waiting_human:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}):r(\d+):/i.exec(
+            /^managed-issue:[^:]+:waiting_human:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?::[A-Za-z0-9._-]+)?:(?:r(\d+)|m-([0-9a-f]+)):/i.exec(
               row.dedupe_key,
             )
-          if (waitingMatch?.[1] !== undefined && waitingMatch[2] !== undefined) {
+          if (waitingMatch?.[1] !== undefined) {
             const decisionCheck = await client.query<{
               req_status: string
+              has_solved: boolean
+              wf_status: string | null
+              task_status: string | null
             }>(
-              `SELECT r.status AS req_status
-             FROM managed_decision_request r
-             WHERE r.id=$1 AND r.revision=$2`,
-              [waitingMatch[1], Number(waitingMatch[2])],
+              `SELECT r.status AS req_status,
+                      EXISTS(
+                        SELECT 1 FROM managed_decision_resolution res
+                        WHERE res.request_id = r.id
+                          AND res.disposition IN ('human_confirmed', 'delegated')
+                      ) AS has_solved,
+                      w.status AS wf_status,
+                      t.status AS task_status
+               FROM managed_decision_request r
+               LEFT JOIN managed_workflow w ON w.id = $2
+               LEFT JOIN managed_ticket_task t ON t.id = r.managed_ticket_task_id
+               WHERE r.id=$1
+               ORDER BY r.revision DESC
+               LIMIT 1`,
+              [waitingMatch[1], row.managed_workflow_id],
             )
             const state = decisionCheck.rows[0]
             const staleOrResolved =
               state !== undefined &&
-              (state.req_status === 'RESOLVED' || state.req_status === 'SUPERSEDED')
+              (state.has_solved ||
+                state.req_status === 'RESOLVED' ||
+                state.req_status === 'SUPERSEDED' ||
+                ['DONE', 'CANCELLED', 'FAILED'].includes(state.wf_status ?? '') ||
+                ['DONE', 'CANCELLED', 'FAILED'].includes(state.task_status ?? ''))
             if (staleOrResolved) {
               await client.query(
                 `UPDATE issue_delivery SET attempts=attempts+1, delivered_at=$2::timestamptz WHERE id=$1`,

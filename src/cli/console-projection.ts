@@ -3,7 +3,11 @@
  */
 
 import type { ManagedTicketStatus, ManagedWorkflowStatus } from '../contracts/managed.js'
-import { resolveValidatedRecommendedOption } from '../control/managed/decision-applicability.js'
+import {
+  effectiveOptionControlEffect,
+  evaluateRequestPromotionEligibility,
+  resolveValidatedRecommendedOption,
+} from '../control/managed/decision-applicability.js'
 import {
   computeMeaningfulProgressFromRecords,
   evaluateTicketLiveness,
@@ -52,9 +56,12 @@ import type {
   CheckObservationRecord,
   CheckTargetRecord,
   ConsoleMeta,
+  DecisionGateImpactView,
+  DecisionGateOutreach,
   DecisionOption,
   DecisionRequestRecord,
   DialogueMessage,
+  LatestResolutionSummary,
   NextStepModel,
   PrCheckRunItem,
   PrGovernanceModel,
@@ -112,6 +119,243 @@ function isRedlineCategory(category: string | null | undefined): boolean {
     category.includes('redline') ||
     category.includes('must_stop')
   )
+}
+
+function deriveExternalIssueUrl(
+  repoRemote: string | null | undefined,
+  externalIssue: string | null | undefined,
+): { readonly sourceUrl: string | null; readonly sourceIssueLabel: string | null } {
+  const trimmed = externalIssue?.trim() ?? ''
+  if (!trimmed) return { sourceUrl: null, sourceIssueLabel: null }
+  const match = /^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)#([1-9]\d*)$/.exec(trimmed)
+  if (!match) {
+    return { sourceUrl: null, sourceIssueLabel: extractIssueRefNumber(trimmed) }
+  }
+  const owner = match[1]
+  const repo = match[2]
+  const num = match[3]
+  let host = 'github.com'
+  const remote = repoRemote?.trim() ?? ''
+  if (remote.startsWith('https://') || remote.startsWith('http://')) {
+    try {
+      host = new URL(remote).host || host
+    } catch {
+      // 保留默认 host
+    }
+  } else if (remote.startsWith('ssh://')) {
+    try {
+      host = new URL(remote).host || host
+    } catch {
+      // 保留默认 host
+    }
+  } else {
+    const scpMatch = /^[^@]+@([^:]+):/.exec(remote)
+    if (scpMatch?.[1]) host = scpMatch[1]
+  }
+  const scheme = remote.startsWith('http://') ? 'http' : 'https'
+  return {
+    sourceUrl: `${scheme}://${host}/${owner}/${repo}/issues/${num}`,
+    sourceIssueLabel: `#${num}`,
+  }
+}
+
+function buildGateImpactView(impact: Record<string, unknown> | undefined): DecisionGateImpactView {
+  const resourcesRaw = impact?.affected_resources
+  const affectedResources = Array.isArray(resourcesRaw)
+    ? resourcesRaw.filter((item): item is string => typeof item === 'string')
+    : []
+  return {
+    environment: textOf(impact?.environment),
+    reversibility: textOf(impact?.reversibility),
+    affectedResources,
+  }
+}
+
+function enrichDecisionOptionsForGate(
+  options: readonly DecisionOption[],
+  mustStop: boolean,
+): readonly DecisionOption[] {
+  return options.map((opt) => {
+    const labelOrText = opt.text ?? opt.label ?? opt.id
+    const effect = effectiveOptionControlEffect({
+      text: labelOrText,
+      ...(opt.control_effect === undefined ? {} : { control_effect: opt.control_effect }),
+    })
+    return {
+      ...opt,
+      controlEffect: effect,
+      promotable: effect === 'business_choice' && !mustStop,
+    }
+  })
+}
+
+function computeGateOutreach(
+  data: TicketDetailInput,
+  requestId: string,
+  externalIssue: string | null | undefined,
+): DecisionGateOutreach {
+  const writebackMode = data.ticket.issue_writeback ?? 'comment'
+  const hasExternalIssue = Boolean(externalIssue?.trim())
+  if (writebackMode === 'off' || !hasExternalIssue) {
+    return {
+      status: 'local_only',
+      label: '仅本地待办（外部回写已关闭）',
+    }
+  }
+  const deliveries = data.issueDeliveries ?? []
+  const reqRows = deliveries.filter((d) => d.dedupe_key.includes(`waiting_human:${requestId}:`))
+  // 严格按当前 requestId 过滤外推记录，避免同工作流兄弟请求的评论回执串台到独立审批上。
+  if (reqRows.length === 0) {
+    const appliedShared = (data.writebackEvents ?? []).find(
+      (ev) =>
+        ev.type === 'ManagedWorkflowWritebackApplied' &&
+        ev.payload?.suppressed_duplicate_logical_decision === true &&
+        ev.payload?.request_id === requestId,
+    )
+    if (appliedShared) {
+      return {
+        status: 'delivered',
+        label: '已并入同逻辑原单通知',
+      }
+    }
+    return {
+      status: 'pending',
+      label: '待投递原单通知',
+    }
+  }
+  const delivered = reqRows.find((d) => d.delivered_at !== null && d.comment_id !== null)
+  if (delivered) {
+    return {
+      status: 'delivered',
+      label: `已通知原单（评论 #${delivered.comment_id}）`,
+      commentId: delivered.comment_id,
+      attempts: delivered.attempts,
+    }
+  }
+  const totalAttempts = reqRows.reduce((sum, d) => sum + Math.max(0, d.attempts), 0)
+  const hasFailedEvent = (data.writebackEvents ?? []).some(
+    (ev) =>
+      ev.type === 'ManagedWorkflowWritebackFailed' &&
+      ev.payload?.event_name === 'waiting_human' &&
+      (ev.payload?.dedupe_key === undefined ||
+        String(ev.payload.dedupe_key).includes(`waiting_human:${requestId}:`)),
+  )
+  if (totalAttempts > 0 || hasFailedEvent) {
+    return {
+      status: 'unknown_needs_reconcile',
+      label: '外部通知回执未知或待重连对账',
+      attempts: totalAttempts,
+    }
+  }
+  return {
+    status: 'pending',
+    label: '待投递原单通知',
+    attempts: totalAttempts,
+  }
+}
+
+function evaluateDecisionGateEligibility(
+  decision: DecisionRequestRecord,
+  affectedResources: readonly string[],
+  mustStop: boolean,
+  protectedPaths: readonly string[] | null,
+) {
+  return evaluateRequestPromotionEligibility({
+    kind: (decision.kind || 'clarification') as
+      | 'clarification'
+      | 'preference'
+      | 'design'
+      | 'approval'
+      | 'recovery'
+      | 'budget',
+    decisionKey: decision.decision_key ?? '',
+    actionCategory: decision.action_category ?? '',
+    constraints: (decision.constraints ?? []).filter(
+      (item): item is string => typeof item === 'string',
+    ),
+    affectedResources,
+    mustStop,
+    protectedPaths,
+  })
+}
+
+function buildLatestResolutionSummary(
+  data: TicketDetailInput,
+  ticketStatusLabel: string,
+  decisions: readonly DecisionRequestRecord[],
+  resByReqRev: ReadonlyMap<string, TicketDetailInput['resolutions'][number]>,
+): LatestResolutionSummary | null {
+  const solvedReqs = decisions.filter((d) => {
+    const res = resByReqRev.get(`${d.id}:${d.revision}`)
+    return (
+      res !== undefined &&
+      (res.disposition === 'human_confirmed' ||
+        res.disposition === 'delegated' ||
+        res.disposition === 'denied')
+    )
+  })
+  const latestSolvedReq = solvedReqs[solvedReqs.length - 1]
+  if (latestSolvedReq !== undefined) {
+    const res = resByReqRev.get(`${latestSolvedReq.id}:${latestSolvedReq.revision}`)
+    if (res !== undefined) {
+      const isHuman = res.disposition === 'human_confirmed' || res.actor?.type === 'human'
+      const chosenOption =
+        res.answer_option_id !== null
+          ? latestSolvedReq.options.find((opt) => opt.id === res.answer_option_id)
+          : undefined
+      const chosenOptionText = res.answer ?? chosenOption?.text ?? chosenOption?.label ?? null
+      const stopped = data.ticket.status === 'CANCELLED' || res.disposition === 'denied'
+      const conclusionLabel =
+        latestSolvedReq.status === 'SUPERSEDED'
+          ? '旧版本决定已由新修订替代'
+          : stopped
+            ? '已按决定停止执行'
+            : res.disposition === 'human_confirmed'
+              ? '已采纳本人决定并自动续跑'
+              : '已由项目决定自动兑现'
+      const downstreamStatusText =
+        data.ticket.status === 'DONE'
+          ? '已完成交付'
+          : data.ticket.status === 'PR_READY'
+            ? 'PR 检查已通过，待合并'
+            : data.ticket.status === 'WAITING_GATEWAY'
+              ? 'PR 等待网关检查中'
+              : data.ticket.status === 'CANCELLED'
+                ? '已按决定终止任务，未续跑'
+                : data.ticket.status === 'FAILED'
+                  ? `执行失败（${data.ticket.last_error ?? '详见日志'}）`
+                  : `当前状态：${ticketStatusLabel}`
+      return {
+        requestId: latestSolvedReq.id,
+        revision: latestSolvedReq.revision,
+        conclusionLabel,
+        disposition: res.disposition,
+        chosenOptionText,
+        rationale: res.rationale,
+        actorLabel: isHuman ? '我' : '系统控制面 / 天问',
+        resolvedAt: isoText(res.resolved_at) ?? '',
+        downstreamStatusText,
+      }
+    }
+  }
+  const latestInactive = decisions
+    .filter((d) => d.status === 'CANCELLED' || d.status === 'SUPERSEDED')
+    .at(-1)
+  if (latestInactive !== undefined && data.ticket.status !== 'WAITING_HUMAN') {
+    return {
+      requestId: latestInactive.id,
+      revision: latestInactive.revision,
+      conclusionLabel:
+        latestInactive.status === 'SUPERSEDED' ? '已由新版请求替代' : '待决请求已失效或取消',
+      disposition: latestInactive.status,
+      chosenOptionText: null,
+      rationale: null,
+      actorLabel: '控制面',
+      resolvedAt: isoText(latestInactive.updated_at) ?? '',
+      downstreamStatusText: `当前状态：${ticketStatusLabel}`,
+    }
+  }
+  return null
 }
 
 /** 按 ADR-0013 把工作流及节点投影为平铺强类型 WorkItem 列表。 */
@@ -2079,14 +2323,30 @@ export function projectTicketViewModel(
         proposalInputDigest: textOf(prop?.payload?.input_digest) ?? textOf(prop?.input_digest),
         fallbackSummary: tianwenNote,
       })
+      const impactView = buildGateImpactView(sanitizedDecision.impact)
+      const mustStopGate =
+        ticket.last_error === 'MUST_STOP' || ticket.last_error === 'UNAUTHORIZED_ACTION'
+      const reqEligibility = evaluateDecisionGateEligibility(
+        sanitizedDecision,
+        impactView.affectedResources,
+        mustStopGate,
+        ticket.protected_paths ?? null,
+      )
+      const extIssueRef = node?.workflow_external_issue ?? node?.external_issue ?? null
       gate = {
         kind: 'managed_decision',
         requestId: sanitizedDecision.id,
         revision: sanitizedDecision.revision,
+        decisionKey: sanitizedDecision.decision_key,
+        decisionKind: sanitizedDecision.kind,
         actionCategory: sanitizedDecision.action_category,
+        impact: impactView,
+        promotable: reqEligibility.promotable,
+        unpromotableReason: reqEligibility.reason,
+        outreach: computeGateOutreach(data, sanitizedDecision.id, extIssueRef),
         question: sanitizedDecision.question,
         suggestedOptionId: validatedRec?.option_id ?? null,
-        options: scopePresentation.options,
+        options: enrichDecisionOptionsForGate(scopePresentation.options, mustStopGate),
         tianwenNote,
         tianwenDetail,
         scopeGuidance: scopePresentation.guidance,
@@ -2122,14 +2382,28 @@ export function projectTicketViewModel(
       proposalInputDigest:
         textOf(overrideProp?.payload?.input_digest) ?? textOf(overrideProp?.input_digest),
     })
+    const overrideImpactView = buildGateImpactView(activeDecision.impact)
+    const overrideMustStop =
+      ticket.last_error === 'MUST_STOP' || ticket.last_error === 'UNAUTHORIZED_ACTION'
+    const overrideEligibility = evaluateDecisionGateEligibility(
+      activeDecision,
+      overrideImpactView.affectedResources,
+      overrideMustStop,
+      ticket.protected_paths ?? null,
+    )
     gate = {
       kind: 'managed_override',
       requestId: activeDecision.id,
       revision: activeDecision.revision,
+      decisionKey: activeDecision.decision_key,
+      decisionKind: activeDecision.kind,
       actionCategory: activeDecision.action_category,
+      impact: overrideImpactView,
+      promotable: overrideEligibility.promotable,
+      unpromotableReason: overrideEligibility.reason,
       question: activeDecision.question,
       suggestedOptionId: overrideRec?.option_id ?? null,
-      options: overrideOptions,
+      options: enrichDecisionOptionsForGate(overrideOptions, overrideMustStop),
       cliCommands: [
         `pnpm keel managed ticket-override ${activeDecision.id} --revision ${activeDecision.revision} --option <option_id> --reason "<原因>"`,
       ],
@@ -2151,7 +2425,18 @@ export function projectTicketViewModel(
     : (parsedReq?.body ?? cleanTicketTitle)
   const objectiveMarkdown = hasAcceptance ? acceptanceMarkdown : (parsedReq?.body ?? null)
   const issueBodyMarkdown = hasAcceptance ? (parsedReq?.body ?? null) : null
-  const sourceUrl = safeHttpUrl(parsedReq?.sourceUrl) ?? parsedReq?.sourceUrl ?? null
+  const rawExternalIssue = node?.workflow_external_issue ?? node?.external_issue ?? null
+  const derivedIssue = deriveExternalIssueUrl(ticket.repo, rawExternalIssue)
+  const sourceUrl =
+    safeHttpUrl(parsedReq?.sourceUrl) ?? parsedReq?.sourceUrl ?? derivedIssue.sourceUrl
+  const sourceIssueLabel =
+    extractIssueRefNumber(rawExternalIssue ?? sourceUrl) ?? derivedIssue.sourceIssueLabel
+  const latestResolutionSummary = buildLatestResolutionSummary(
+    data,
+    statusLabel,
+    decisions,
+    resByReqRev,
+  )
 
   const specSupplements: SpecSupplementItem[] = (data.specSupplements ?? []).map((sup) => ({
     id: sup.id,
@@ -2210,6 +2495,7 @@ export function projectTicketViewModel(
     issueBodyMarkdown,
     ...(specSupplements.length > 0 ? { specSupplements } : {}),
     sourceUrl,
+    sourceIssueLabel,
     timeline: groupedTimeline,
     chatMessages,
     relations,
@@ -2260,6 +2546,7 @@ export function projectTicketViewModel(
                 : '当前无需人工介入；任务自动执行期间不支持直接发消息，如需调整可先暂停。',
       dialogueMessages,
       gate,
+      latestResolutionSummary,
       canPause: !isTerminal && ticket.status !== 'PAUSED' && ticket.status !== 'PR_CHECKS_FAILED',
       canResume: ticket.status === 'PAUSED' && !hasBoundPr,
       canCancel: !isTerminal,
@@ -2285,6 +2572,7 @@ export function projectWorkflowFallbackViewModel(
   const wf = data.workflow
   const nodes = data.nodes ?? []
   const parsed = parseWorkflowRequest(wf.request, '托管工作流')
+  const derivedWfIssue = deriveExternalIssueUrl(wf.repo, wf.external_issue)
   const ref = extractIssueRefNumber(wf.external_issue) ?? `WF-${shortId(wf.id)}`
   const title = `${ref} ${parsed.title}`.trim()
 
@@ -2442,7 +2730,10 @@ export function projectWorkflowFallbackViewModel(
     objectiveText: parsed.body ?? '正在拆解任务并生成执行计划',
     objectiveMarkdown: parsed.body,
     issueBodyMarkdown: null,
-    sourceUrl: parsed.sourceUrl,
+    sourceUrl: safeHttpUrl(parsed.sourceUrl) ?? parsed.sourceUrl ?? derivedWfIssue.sourceUrl,
+    sourceIssueLabel:
+      extractIssueRefNumber(wf.external_issue ?? parsed.sourceUrl) ??
+      derivedWfIssue.sourceIssueLabel,
     timeline,
     chatMessages: buildWorkflowChatMessages(data, meta),
     relations: [],

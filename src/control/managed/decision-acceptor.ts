@@ -677,9 +677,16 @@ function evaluateDecision(
   const literalDecisionRefs = mergedLiteralDecisions.map((decision) =>
     authorityRef('project_decision', decision.id, decision.version),
   )
-  const supportingDecisionRefs = refs.value.supportingDecisions.map((decision) =>
-    authorityRef('project_decision', decision.id, decision.version),
+  const seenSupportingKeys = new Set<string>(
+    literalDecisionRefs.map((ref) => `${ref.id}@${ref.version}`),
   )
+  const supportingDecisionRefs: DecisionResolution['authority_refs'][number][] = []
+  for (const decision of [...refs.value.supportingDecisions, ...applicable.excludeDecisions]) {
+    const key = `${decision.id}@${decision.version}`
+    if (seenSupportingKeys.has(key)) continue
+    seenSupportingKeys.add(key)
+    supportingDecisionRefs.push(authorityRef('project_decision', decision.id, decision.version))
+  }
   const allDecisionRefs = [...literalDecisionRefs, ...supportingDecisionRefs]
   const policyRefs =
     refs.value.policy === null
@@ -969,7 +976,11 @@ export function evaluateDeterministicDecisionFulfillment(
       GIT_SHA.test(fact.commit_sha) &&
       SHA256.test(fact.digest),
   )
-  const literalDecisionRefs = applicable.selectedDecisions.map((decision) =>
+  const literalDecisionMap = new Map<string, ProjectDecision>()
+  for (const decision of [...applicable.selectedDecisions, ...applicable.excludeDecisions]) {
+    literalDecisionMap.set(`${decision.id}:${decision.version}`, decision)
+  }
+  const literalDecisionRefs = [...literalDecisionMap.values()].map((decision) =>
     authorityRef('project_decision', decision.id, decision.version),
   )
   const effectiveEvidence = new Set([

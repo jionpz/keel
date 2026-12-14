@@ -14,13 +14,16 @@ import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
 import { drainIssueWriteback, enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
+import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import {
+  answerManagedTicketDecision,
   escalateDecisionRequestInTx,
   openDecisionRequestForTicket,
   recordDelegationPolicy,
   resolveTianwenProposalInTx,
   submitTianwenProposal,
+  supersedeDecisionRequestForReevalInTx,
 } from './decision-store.js'
 import type { ManagedTicketWorker } from './ticket-runtime.js'
 import { diffDigest } from './ticket-workspace.js'
@@ -761,5 +764,374 @@ describe('managed workflow GitHub issue 回写（T4 / #217）', () => {
     )
     expect(await drainIssueWriteback(gw.api, NOW, { workflowId: seededPr.workflowId })).toBe(1) // accepted 发送，merged 被抑制
     expect(gw.close).not.toHaveBeenCalled()
+  })
+
+  it('#560：同义换版/回执丢失/3次重试/重启/同原单兄弟请求仅打扰1次且不连累其他仓，实质变更与预答复抑制准确，并对齐 #555 共享触达审计', async () => {
+    // A 仓（主验证仓）：2 个关联同一原单 acme/widget#88 的兄弟任务 + 有效 writeback
+    const seededA = await seedWorkflow('comment', {
+      completionTarget: 'pr_ready',
+      externalIssue: 'acme/widget#88',
+      commitPlan: false,
+    })
+    // 提交包含 2 个节点的路由计划，生成真实 managed_ticket_task 与 managed_workflow_node
+    const planM: ReturnType<typeof fixtureRoutePlan> = {
+      ...fixtureRoutePlan('M', 2),
+      tickets: [
+        {
+          key: 'ticket-1',
+          ticket_id: 'JT-560-1',
+          title: 'Sibling Task 1',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src'],
+          acceptance: ['tests pass'],
+        },
+        {
+          key: 'ticket-2',
+          ticket_id: 'JT-560-2',
+          title: 'Sibling Task 2',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src'],
+          acceptance: ['tests pass'],
+        },
+      ],
+    } as ReturnType<typeof fixtureRoutePlan>
+    const committed = await commitManagedWorkflowPlan(seededA.workflowId, planM)
+    expect(committed.ok).toBe(true)
+
+    const taskAId = randomUUID()
+    const taskBId = randomUUID()
+    const pkgDigest = 'd'.repeat(64)
+    await asOwner(async (c) => {
+      await c.query(
+        'INSERT INTO managed_package(digest,body) VALUES($1,$2::jsonb) ON CONFLICT DO NOTHING',
+        [pkgDigest, '{}'],
+      )
+      for (const [tid, nKey, label] of [
+        [taskAId, 'ticket-1', 'JT-560-1'],
+        [taskBId, 'ticket-2', 'JT-560-2'],
+      ] as const) {
+        await c.query(
+          `INSERT INTO managed_ticket_task(
+            id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
+            worktree_path,current_stage,status
+          ) VALUES($1,$2,$3,$4,$4,$5,'/tmp/wt-560','execute','RUNNING')`,
+          [tid, seededA.repoId, pkgDigest, label, 'a'.repeat(40)],
+        )
+        await c.query(
+          `UPDATE managed_workflow_node
+           SET ticket_task_id=$3
+           WHERE workflow_id=$1 AND node_key=$2`,
+          [seededA.workflowId, nKey, tid],
+        )
+      }
+    })
+
+    // 模拟回执丢失场景：先排空 accepted（第 1 次写 comment 时远端实际成功写进了 comments[]，但返回网络错误；
+    // 第 2 次排空时通过 <!-- keel:delivery=... --> 标记补录 comment_id，不发第二条评论！）
+    const commentsA: IssueComment[] = []
+    let simulateLostReceipt = true
+    const gwA: IssueGateway = {
+      createIssueComment: vi.fn<IssueGateway['createIssueComment']>(async (_remote, _num, body) => {
+        const c: IssueComment = {
+          id: 500 + commentsA.length + 1,
+          body,
+          author: 'keel-bot',
+          createdAt: NOW,
+        }
+        commentsA.push(c)
+        if (simulateLostReceipt) {
+          simulateLostReceipt = false
+          return err(makeError('HARNESS_UNAVAILABLE', '网络超时导致回执丢失'))
+        }
+        return ok(c)
+      }),
+      closeIssue: vi.fn(async () => ok(undefined)),
+      listIssueComments: vi.fn(async () => ok({ comments: [...commentsA], truncated: false })),
+      issueActor: async () => ok('keel-bot'),
+    }
+
+    await drainIssueWriteback(gwA, NOW, { workflowId: seededA.workflowId })
+    await drainIssueWriteback(gwA, NOW, { workflowId: seededA.workflowId })
+    const acceptedComments = commentsA.length
+    expect(acceptedComments).toBe(1)
+
+    // 让任务 A 打开 waiting_human 请求（rev 1），再升级为 WAITING_HUMAN，并追加同义换版 Rev 2
+    const reqA = await openDecisionRequestForTicket(
+      {
+        task_id: taskAId,
+        repo_id: seededA.repoId,
+        stage: 'execute',
+        attempt: 1,
+        decision_key: 'export.format.shared',
+        kind: 'preference',
+        question: '导出默认用 CSV 还是 Parquet？',
+        options: ['CSV', 'Parquet'],
+        action_category: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['src/export.ts'],
+        },
+        workflow_digest: 'a'.repeat(64),
+        initial_status: 'PROCESSING',
+      },
+      NOW,
+    )
+    expect(reqA.ok).toBe(true)
+    if (!reqA.ok) return
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='WAITING_HUMAN', pending_decision_id=$2, pending_decision_revision=1
+         WHERE id=$1`,
+        [taskAId, reqA.value.id],
+      )
+      await escalateDecisionRequestInTx(c, reqA.value.id, 1, '需要业务偏好确认', NOW)
+    })
+
+    // 同义换版 Rev 2（仅 revision 与 rationale 不同，materialDigest 一致）
+    await asRole('keel_control', async (c) => {
+      const sup = await supersedeDecisionRequestForReevalInTx(c, {
+        requestId: reqA.value.id,
+        revision: 1,
+        now: '2026-12-04T09:01:00Z',
+        nextStatus: 'PROCESSING',
+      })
+      if (!sup.ok) throw new Error(sup.error.detail)
+      await escalateDecisionRequestInTx(
+        c,
+        reqA.value.id,
+        sup.value.revision,
+        '同义换版仍待人工确认',
+        '2026-12-04T09:01:00Z',
+      )
+      await c.query('UPDATE managed_ticket_task SET pending_decision_revision=$2 WHERE id=$1', [
+        taskAId,
+        sup.value.revision,
+      ])
+      await enqueueManagedWorkflowWriteback(c, {
+        workflowId: seededA.workflowId,
+        event: 'waiting_human',
+        state: 'WAITING_HUMAN',
+        now: '2026-12-04T09:01:00Z',
+        requestId: reqA.value.id,
+        revision: 2,
+        decisionKey: 'export.format.shared',
+        kind: 'preference',
+        actionCategory: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['src/export.ts'],
+        },
+        question: '导出默认用 CSV 还是 Parquet？',
+        options: ['CSV', 'Parquet'],
+        rationale: '同义润色，选项未变',
+      })
+    })
+
+    // 兄弟任务 B 也提出相同逻辑取舍请求
+    const reqB = await openDecisionRequestForTicket(
+      {
+        task_id: taskBId,
+        repo_id: seededA.repoId,
+        stage: 'execute',
+        attempt: 1,
+        decision_key: 'export.format.shared',
+        kind: 'preference',
+        question: '导出默认用 CSV 还是 Parquet？',
+        options: ['CSV', 'Parquet'],
+        action_category: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['src/export.ts'],
+        },
+        workflow_digest: 'b'.repeat(64),
+        initial_status: 'PROCESSING',
+      },
+      '2026-12-04T09:02:00Z',
+    )
+    expect(reqB.ok).toBe(true)
+    if (!reqB.ok) return
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='WAITING_HUMAN', pending_decision_id=$2, pending_decision_revision=1
+         WHERE id=$1`,
+        [taskBId, reqB.value.id],
+      )
+      await escalateDecisionRequestInTx(
+        c,
+        reqB.value.id,
+        1,
+        '同原单兄弟单同逻辑取舍',
+        '2026-12-04T09:02:00Z',
+      )
+      await enqueueManagedWorkflowWriteback(c, {
+        workflowId: seededA.workflowId,
+        event: 'waiting_human',
+        state: 'WAITING_HUMAN',
+        now: '2026-12-04T09:02:00Z',
+        requestId: reqB.value.id,
+        revision: 1,
+        decisionKey: 'export.format.shared',
+        kind: 'preference',
+        actionCategory: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['src/export.ts'],
+        },
+        question: '导出默认用 CSV 还是 Parquet？',
+        options: ['CSV', 'Parquet'],
+      })
+    })
+
+    // 3 次重试排空（包含一次回执丢失 + 模拟重启后再跑一次 drainIssueWriteback）
+    simulateLostReceipt = true
+    await drainIssueWriteback(gwA, '2026-12-04T09:03:00Z', { workflowId: seededA.workflowId })
+    await drainIssueWriteback(gwA, '2026-12-04T09:04:00Z', { workflowId: seededA.workflowId })
+    await drainIssueWriteback(gwA, '2026-12-04T09:05:00Z', { workflowId: seededA.workflowId })
+
+    // waiting_human 对外评论严格仅有 1 条！
+    const waitingComments = commentsA.slice(acceptedComments)
+    expect(waitingComments).toHaveLength(1)
+    expect(waitingComments[0]?.body).toContain('导出默认用 CSV 还是 Parquet？')
+
+    // 核对 suppressed_duplicate_logical_decision 审计事件已落库，且 #555 审计将兄弟请求共享视为已触达（0 未知）
+    const suppressedEv = await asRole('keel_control', (c) =>
+      c.query<{
+        payload: { request_id?: string; suppressed_duplicate_logical_decision?: boolean }
+      }>(
+        `SELECT payload FROM managed_workflow_event
+         WHERE workflow_id=$1
+           AND type='ManagedWorkflowWritebackApplied'
+           AND (payload->>'suppressed_duplicate_logical_decision')::boolean IS TRUE`,
+        [seededA.workflowId],
+      ),
+    )
+    expect(suppressedEv.rows.length).toBeGreaterThanOrEqual(1)
+    expect(suppressedEv.rows.every((r) => r.payload.request_id === reqB.value.id)).toBe(true)
+
+    const report = await evaluateAutonomyProductionReadiness({
+      repoId: seededA.repoId,
+      since: new Date(Date.now() - 86_400_000).toISOString(),
+      until: new Date(Date.now() + 86_400_000).toISOString(),
+      now: () => new Date(Date.now() + 86_400_000).toISOString(),
+    })
+    expect(
+      report.original_issue_delivery.all_original_issues.interventions.outreach
+        ?.reachability_unknown,
+    ).toBe(0)
+    expect(
+      report.original_issue_delivery.all_original_issues.interventions.outreach
+        ?.delivered_notifications,
+    ).toBe(1)
+
+    // 第二仓正常投递不受仓 A 人工等待或重试影响
+    const seededOther = await seedWorkflow('comment', {
+      externalIssue: 'acme/widget#99',
+      commitPlan: false,
+    })
+    const gwOther = makeGateway()
+    expect(
+      await drainIssueWriteback(gwOther.api, NOW, { workflowId: seededOther.workflowId }),
+    ).toBe(1)
+
+    // 实质变化（如选项集合新增第 3 项 Arrow）生成新的 materialDigest，允许发出带“实质变更”说明的重授权通知
+    await asRole('keel_control', async (c) => {
+      await enqueueManagedWorkflowWriteback(c, {
+        workflowId: seededA.workflowId,
+        event: 'waiting_human',
+        state: 'WAITING_HUMAN',
+        now: '2026-12-04T09:10:00Z',
+        requestId: reqA.value.id,
+        revision: 3,
+        decisionKey: 'export.format.shared',
+        kind: 'preference',
+        actionCategory: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['src/export.ts'],
+        },
+        question: '导出默认用 CSV、Parquet 还是 Arrow？',
+        options: ['CSV', 'Parquet', 'Arrow'],
+      })
+    })
+    await drainIssueWriteback(gwA, '2026-12-04T09:11:00Z', { workflowId: seededA.workflowId })
+    expect(commentsA.slice(acceptedComments)).toHaveLength(2)
+    expect(commentsA[commentsA.length - 1]?.body).toContain('实质变更')
+
+    // 投递前人工已答复的任务：待发送的 waiting_human 必须被抑制且不发外部评论
+    const taskPreId = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `INSERT INTO managed_ticket_task(
+          id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
+          worktree_path,current_stage,status
+        ) VALUES($1,$2,$3,'JT-560-PRE','Pre Answered Task',$4,'/tmp/wt-560-pre','verify','WAITING_HUMAN')`,
+        [taskPreId, seededA.repoId, pkgDigest, 'a'.repeat(40)],
+      ),
+    )
+    const preAnsReq = await openDecisionRequestForTicket(
+      {
+        task_id: taskPreId,
+        repo_id: seededA.repoId,
+        stage: 'verify',
+        attempt: 1,
+        decision_key: 'pre.answered.gate',
+        kind: 'preference',
+        question: '预答复抑制测试？',
+        options: ['是', '否'],
+        action_category: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['src/a.ts'],
+        },
+        workflow_digest: 'c'.repeat(64),
+        initial_status: 'PROCESSING',
+      },
+      '2026-12-04T09:15:00Z',
+    )
+    expect(preAnsReq.ok).toBe(true)
+    if (!preAnsReq.ok) return
+    await asRole('keel_control', async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='WAITING_HUMAN', pending_decision_id=$2, pending_decision_revision=1
+         WHERE id=$1`,
+        [taskPreId, preAnsReq.value.id],
+      )
+      await escalateDecisionRequestInTx(c, preAnsReq.value.id, 1, '待确认', '2026-12-04T09:15:00Z')
+      await enqueueManagedWorkflowWriteback(c, {
+        workflowId: seededA.workflowId,
+        event: 'waiting_human',
+        state: 'WAITING_HUMAN',
+        now: '2026-12-04T09:15:00Z',
+        requestId: preAnsReq.value.id,
+        revision: 1,
+        decisionKey: 'pre.answered.gate',
+        question: '预答复抑制测试？',
+        options: ['是', '否'],
+      })
+    })
+    // 在 drain 之前从控制台/CLI 提前答复 preAnsReq
+    const answeredPre = await answerManagedTicketDecision(
+      preAnsReq.value.id,
+      1,
+      'option-1',
+      '2026-12-04T09:16:00Z',
+    )
+    expect(answeredPre.ok).toBe(true)
+    const commentCountBeforeDrain = commentsA.length
+    expect(
+      await drainIssueWriteback(gwA, '2026-12-04T09:17:00Z', { workflowId: seededA.workflowId }),
+    ).toBe(0)
+    expect(commentsA).toHaveLength(commentCountBeforeDrain)
   })
 })

@@ -18,6 +18,7 @@ import { HarnessStatusPanel } from './components/HarnessStatusPanel.js'
 import { LoginView } from './components/LoginView.js'
 import { MarkdownContent } from './components/MarkdownContent.js'
 import { OverviewView } from './components/OverviewView.js'
+import { ProjectDecisionsDrawer } from './components/ProjectDecisionsDrawer.js'
 import { ProjectSidebar } from './components/ProjectSidebar.js'
 import { RightInspector } from './components/RightInspector.js'
 import { TeamChatBox } from './components/TeamChatBox.js'
@@ -141,7 +142,7 @@ function makeWorkflowRecord(overrides: Partial<WorkflowRecord> = {}): WorkflowRe
 
 function makeTicketRes(
   overrides: {
-    readonly ticket?: Partial<TicketDetailResponse['ticket']>
+    readonly ticket?: Partial<TicketDetailInput['ticket']>
     readonly node?: TicketDetailResponse['node']
     readonly siblings?: TicketDetailResponse['siblings']
     readonly stages?: TicketDetailResponse['stages']
@@ -151,6 +152,8 @@ function makeTicketRes(
     readonly resolutions?: TicketDetailResponse['resolutions']
     readonly actions?: TicketDetailResponse['actions']
     readonly checkTargets?: TicketDetailResponse['checkTargets']
+    readonly issueDeliveries?: TicketDetailInput['issueDeliveries']
+    readonly writebackEvents?: TicketDetailInput['writebackEvents']
     readonly evidence?: TicketDetailResponse['evidence']
   } = {},
 ): TicketDetailResponse {
@@ -196,6 +199,12 @@ function makeTicketRes(
     resolutions: (overrides.resolutions ?? []) as TicketDetailInput['resolutions'],
     actions: (overrides.actions ?? []) as TicketDetailInput['actions'],
     checkTargets: (overrides.checkTargets ?? []) as TicketDetailInput['checkTargets'],
+    ...(overrides.issueDeliveries === undefined
+      ? {}
+      : { issueDeliveries: overrides.issueDeliveries }),
+    ...(overrides.writebackEvents === undefined
+      ? {}
+      : { writebackEvents: overrides.writebackEvents }),
     evidence: overrides.evidence ?? [],
   }
   const vm = projectTicketViewModel(raw) as unknown as WorkspaceDetailModel
@@ -3040,5 +3049,517 @@ describe('三栏工作台、父子树与关键用户交互', () => {
 
     expect(screen.getByTestId('triage-row-T-3').textContent).toContain('当前请求暂无推荐选项')
     expect(screen.getByTestId('triage-row-T-3').textContent).toContain('无授权项目决定')
+  })
+
+  it('#558 & #560：RightInspector 作用域选择/排除预览/部分失败恢复/触达与原单回跳，TriageInboxView 已处理结论及 ProjectDecisionsDrawer 撤销', async () => {
+    setTokenMeta('tok-4b2')
+    const onSuccess = vi.fn()
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.includes('/api/tickets/t-partial/decision') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          mode?: string
+          rule_polarity?: string
+          excluded_option_id?: string
+          retry_scope_promotion?: boolean
+        }
+        if (body.retry_scope_promotion) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              mode: body.mode,
+              applied_scope: 'promote_same_scope',
+              promotion_status: 'promoted',
+              promoted_decision: { id: 'pd-retry-1', decision_key: 'export.format', version: 1 },
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            applied_scope: 'this_time_only',
+            promotion_status: 'partial_failed',
+            resolution: { request_revision: 1 },
+            promotion_error: '同范围规则版本冲突',
+            recovery_command:
+              'pnpm keel managed rule-promote --request-id req-partial --revision 1',
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('/api/repos/r1/decisions/pd-1/revoke') && method === 'POST') {
+        return new Response(JSON.stringify({ ok: true, revoked: 'pd-1' }), { status: 200 })
+      }
+      if (url.includes('/api/repos/r1/decisions')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            repo_id: 'r1',
+            decisions: [
+              {
+                status: 'active',
+                polarity: 'exclude',
+                target_option_text: '旧格式 CSV',
+                decision: {
+                  id: 'pd-1',
+                  project_id: 'r1',
+                  decision_key: 'export.format',
+                  version: 1,
+                  statement: '本项目导出一律不用旧格式 CSV',
+                  selected_option_id: 'csv',
+                  options: [
+                    { id: 'csv', text: '旧格式 CSV' },
+                    { id: 'parquet', text: '新格式 Parquet' },
+                    { id: 'arrow', text: '新格式 Arrow' },
+                  ],
+                  scope: {
+                    decision_kinds: ['preference'],
+                    actions: ['write_file'],
+                    resource_selectors: ['exports/*'],
+                    environments: ['local'],
+                    reversibilities: ['reversible'],
+                    polarity: 'exclude',
+                  },
+                  source_type: 'owner_confirmed',
+                  source_ref: 'managed_decision_resolution:req-1@1',
+                  created_by: 'owner',
+                  valid_from: NOW_ISO,
+                  created_at: NOW_ISO,
+                },
+                source_trace: {
+                  request_id: 'req-src-1',
+                  request_revision: 1,
+                  ticket_task_id: 't-1',
+                  ticket_id: 'JT-42',
+                  question: '导出默认用哪种格式？',
+                  action_category: 'write_file',
+                  resolved_at: NOW_ISO,
+                },
+                citing_resolutions: [
+                  {
+                    resolution_id: 'res-cit-1',
+                    request_id: 'req-2',
+                    request_revision: 1,
+                    ticket_task_id: 't-2',
+                    ticket_id: 'JT-43',
+                    disposition: 'delegated',
+                    answer: '新格式 Parquet',
+                    task_status: 'DONE',
+                    resolved_at: NOW_ISO,
+                  },
+                ],
+                change_history: [],
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          applied_scope: 'promote_same_scope',
+          promotion_status: 'promoted',
+        }),
+        { status: 200 },
+      )
+    })
+    vi.spyOn(globalThis, 'fetch').mockImplementation(fetchMock)
+
+    // 1. RightInspector：原单回跳 + 触达徽章 + 同范围以后沿用（exclude）+ 3 选 1 提示 + 幂等 client_request_id
+    const prefRes = makeTicketRes({
+      ticket: {
+        id: 't-1',
+        status: 'WAITING_HUMAN',
+        issue_writeback: 'comment',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 1,
+      },
+      node: { node_key: 'n1', external_issue: 'jionpz/keel#180' },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'export.format',
+          kind: 'preference',
+          action_category: 'write_file',
+          status: 'WAITING_HUMAN',
+          question: '导出默认格式选择？',
+          options: [
+            { id: 'csv', label: '旧格式 CSV', text: '旧格式 CSV' },
+            { id: 'parquet', label: '新格式 Parquet', text: '新格式 Parquet' },
+            { id: 'arrow', label: '新格式 Arrow', text: '新格式 Arrow' },
+          ],
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['exports/a.parquet'],
+          },
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        },
+      ],
+      issueDeliveries: [
+        {
+          id: '1',
+          dedupe_key: `managed-issue:wf-1:waiting_human:${DECISION_ID}:m-abc:jionpz/keel#180`,
+          comment_id: '9001',
+          attempts: 1,
+          delivered_at: NOW_ISO,
+          created_at: NOW_ISO,
+        },
+      ],
+    })
+    render(
+      <RightInspector itemId="t-1" model={must(prefRes.view_model)} onActionSuccess={onSuccess} />,
+    )
+    const backLink = screen.getByRole('link', { name: /返回原单 \(#180\)/ })
+    expect(backLink.getAttribute('href')).toBe('https://github.com/jionpz/keel/issues/180')
+    expect(screen.getByTestId('gate-outreach-badge').textContent).toContain('已通知')
+
+    // 切换至“同范围以后沿用” + “记录为排除规则”
+    const scopeControls = screen.getByTestId('decision-scope-controls')
+    fireEvent.click(within(scopeControls).getByText('同范围以后沿用'))
+    const preview = screen.getByTestId('decision-scope-preview')
+    expect(preview.textContent).toContain('export.format')
+    expect(preview.textContent).toContain('exports/a.parquet')
+    fireEvent.click(within(scopeControls).getByLabelText('记录为排除规则'))
+    expect(screen.getByTestId('decision-scope-preview').textContent).toContain(
+      '存在多个剩余选项时不会擅自推定唯一答案',
+    )
+    // 选择本次执行的选项（新格式 Parquet），再点提交决定
+    fireEvent.click(screen.getByRole('button', { name: /新格式 Parquet/ }))
+    fireEvent.click(screen.getByRole('button', { name: /提交决定/ }))
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([u]) => String(u).includes('/api/tickets/t-1/decision')),
+      ).toBe(true),
+    )
+    const submitCall = fetchMock.mock.calls.find(([u]) =>
+      String(u).includes('/api/tickets/t-1/decision'),
+    )
+    const sentPayload = JSON.parse(String((submitCall?.[1] as RequestInit)?.body ?? '{}')) as {
+      answer_scope?: string
+      rule_polarity?: string
+      excluded_option_id?: string
+      client_request_id?: string
+    }
+    expect(sentPayload.answer_scope).toBe('promote_same_scope')
+    expect(sentPayload.rule_polarity).toBe('exclude')
+    expect(sentPayload.excluded_option_id).toBeTruthy()
+    expect(typeof sentPayload.client_request_id).toBe('string')
+    cleanup()
+
+    // 2. 部分失败恢复：即使父组件刷新为 READY（gate 变为 managed_override / null），partial-promotion-alert 仍保留，
+    //    并按排除规则与原 resolved revision 通过 mode='answer' + retry_scope_promotion=true 补写规则。
+    const partialRes = makeTicketRes({
+      ticket: {
+        id: 't-partial',
+        status: 'WAITING_HUMAN',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 1,
+      },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'export.format',
+          kind: 'preference',
+          action_category: 'write_file',
+          status: 'WAITING_HUMAN',
+          question: '部分失败测试？',
+          options: [
+            { id: 'csv', label: 'CSV' },
+            { id: 'parquet', label: 'Parquet' },
+          ],
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['exports/a.parquet'],
+          },
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        },
+      ],
+    })
+    const partialAfterAnswerRes = makeTicketRes({
+      ticket: {
+        id: 't-partial',
+        status: 'READY',
+        pending_decision_id: null,
+      },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'export.format',
+          kind: 'preference',
+          action_category: 'write_file',
+          status: 'RESOLVED',
+          question: '部分失败测试？',
+          options: [
+            { id: 'csv', label: 'CSV' },
+            { id: 'parquet', label: 'Parquet' },
+          ],
+          impact: {
+            environment: 'local',
+            reversibility: 'reversible',
+            affected_resources: ['exports/a.parquet'],
+          },
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        },
+      ],
+      resolutions: [
+        {
+          id: 'res-partial-1',
+          request_id: DECISION_ID,
+          request_revision: 1,
+          disposition: 'human_confirmed',
+          answer_option_id: 'parquet',
+          answer: 'Parquet',
+          rationale: '本次采用 Parquet',
+          evidence_grade: 'E0',
+          actor: { type: 'human', authenticated_id: 'owner' },
+          resolved_at: NOW_ISO,
+        },
+      ],
+    })
+    let currentPartialState: Parameters<typeof RightInspector>[0]['partialPromote'] = null
+    let renderView!: ReturnType<typeof render>
+    const handlePartialActionSuccess = () => {
+      onSuccess()
+      renderView.rerender(
+        <RightInspector
+          itemId="t-partial"
+          model={must(partialAfterAnswerRes.view_model)}
+          partialPromote={currentPartialState}
+          onPartialPromoteChange={(next) => {
+            currentPartialState = next
+          }}
+          onActionSuccess={handlePartialActionSuccess}
+        />,
+      )
+    }
+    renderView = render(
+      <RightInspector
+        itemId="t-partial"
+        model={must(partialRes.view_model)}
+        partialPromote={currentPartialState}
+        onPartialPromoteChange={(next) => {
+          currentPartialState = next
+        }}
+        onActionSuccess={handlePartialActionSuccess}
+      />,
+    )
+    const partialScope = screen.getByTestId('decision-scope-controls')
+    fireEvent.click(within(partialScope).getByText('同范围以后沿用'))
+    fireEvent.click(within(partialScope).getByLabelText('记录为排除规则'))
+    fireEvent.click(screen.getByRole('button', { name: /Parquet/ }))
+    fireEvent.click(screen.getByRole('button', { name: /提交决定/ }))
+    const alert = await screen.findByTestId('partial-promotion-alert')
+    expect(alert.textContent).toContain('同范围规则版本冲突')
+    expect(alert.textContent).toContain('keel managed rule-promote')
+    expect(screen.getByTestId('latest-resolution-conclusion')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /重试写入规则/ }))
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(
+          ([u, init]) =>
+            String(u).includes('/api/tickets/t-partial/decision') &&
+            String(init?.body ?? '').includes('"retry_scope_promotion":true') &&
+            String(init?.body ?? '').includes('"mode":"answer"') &&
+            String(init?.body ?? '').includes('"excluded_option_id":"csv"'),
+        ),
+      ).toBe(true),
+    )
+    cleanup()
+
+    // 3. approval 类门禁严格禁用“同范围以后沿用”，且不借用同工作流兄弟请求的已通知评论徽章；已答复单原处展示 conclusion
+    const approvalRes = makeTicketRes({
+      ticket: {
+        id: 't-app',
+        status: 'WAITING_HUMAN',
+        issue_writeback: 'comment',
+        pending_decision_id: DECISION_ID,
+        pending_decision_revision: 1,
+      },
+      node: { node_key: 'n-c', external_issue: 'jionpz/keel#180' },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'release.approval',
+          kind: 'approval',
+          action_category: 'deploy_release',
+          status: 'WAITING_HUMAN',
+          question: '确认发布？',
+          options: [
+            { id: 'approve', label: '批准发布', control_effect: 'approve_once' },
+            { id: 'stop', label: '停止并等待人工处理', control_effect: 'stop_and_wait' },
+          ],
+          impact: {
+            environment: 'production',
+            reversibility: 'irreversible',
+            affected_resources: ['deploy/prod.yml'],
+          },
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        },
+      ],
+      issueDeliveries: [
+        {
+          id: '99',
+          dedupe_key:
+            'managed-issue:wf-1:waiting_human:00000000-0000-4000-8000-000000000099:m-other:jionpz/keel#180',
+          comment_id: '991',
+          attempts: 1,
+          delivered_at: NOW_ISO,
+          created_at: NOW_ISO,
+        },
+      ],
+    })
+    render(
+      <RightInspector
+        itemId="t-app"
+        model={must(approvalRes.view_model)}
+        onActionSuccess={onSuccess}
+      />,
+    )
+    expect(screen.getByTestId('decision-scope-controls').textContent).toContain('审批类请求')
+    expect(screen.getByTestId('gate-outreach-badge').textContent).toBe('待投递原单通知')
+    cleanup()
+
+    const resolvedRes = makeTicketRes({
+      ticket: { id: 't-done', status: 'READY', pending_decision_id: null },
+      node: { node_key: 'n1', external_issue: 'jionpz/keel#180' },
+      decisions: [
+        {
+          id: DECISION_ID,
+          revision: 1,
+          decision_key: 'export.format',
+          kind: 'preference',
+          action_category: 'write_file',
+          status: 'RESOLVED',
+          question: '导出格式？',
+          options: [
+            { id: 'csv', label: 'CSV' },
+            { id: 'parquet', label: 'Parquet' },
+          ],
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        },
+      ],
+      resolutions: [
+        {
+          id: 'res-done-1',
+          request_id: DECISION_ID,
+          request_revision: 1,
+          disposition: 'human_confirmed',
+          answer_option_id: 'parquet',
+          answer: 'Parquet',
+          rationale: '确认使用 Parquet',
+          evidence_grade: 'E0',
+          actor: { type: 'human', authenticated_id: 'owner' },
+          resolved_at: NOW_ISO,
+        },
+      ],
+    })
+    render(
+      <RightInspector
+        itemId="t-done"
+        model={must(resolvedRes.view_model)}
+        onActionSuccess={onSuccess}
+      />,
+    )
+    const conclusionCard = screen.getByTestId('latest-resolution-conclusion')
+    expect(conclusionCard.textContent).toContain('Parquet')
+    expect(conclusionCard.textContent).toContain('已采纳本人决定并自动续跑')
+    expect(within(conclusionCard).getByRole('link', { name: /返回原单 \(#180\)/ })).toBeTruthy()
+    cleanup()
+
+    // 4. TriageInboxView：原处展示本次已处理结论，同时独立审批卡继续保持待办
+    const pendingApprovalItem: WorkItem = {
+      id: 't-app-2',
+      shortRef: 'T-APP',
+      title: '独立发布审批',
+      repo: REPO_URL,
+      repo_id: 'r1',
+      repo_provider: 'github',
+      item_type: 'ticket',
+      status: 'WAITING_HUMAN',
+      current_stage: 'land',
+      decision_status: 'WAITING_HUMAN',
+      decision_question: '是否授权独立发布？',
+      updated_at: NOW_ISO,
+      raw: { pending_decision_id: 'req-app-2', pending_decision_revision: 1 },
+    }
+    const resolvedItem: WorkItem = {
+      id: 't-1',
+      shortRef: 'T-PREF',
+      title: '导出格式偏好',
+      repo: REPO_URL,
+      repo_id: 'r1',
+      repo_provider: 'github',
+      external_issue: 'jionpz/keel#180',
+      item_type: 'ticket',
+      status: 'READY',
+      current_stage: 'execute',
+      updated_at: NOW_ISO,
+      raw: {},
+    }
+    render(
+      <TriageInboxView
+        items={[pendingApprovalItem]}
+        resolvedInSession={[resolvedItem]}
+        meta={null}
+        doctor={null}
+        onSelectItem={vi.fn()}
+        onOpenOverview={vi.fn()}
+        onActionSuccess={vi.fn()}
+      />,
+    )
+    const sessionCard = screen.getByTestId('triage-resolved-in-session')
+    expect(sessionCard.textContent).toContain('已采纳·自动续跑中')
+    expect(sessionCard.textContent).toContain('T-PREF')
+    expect(
+      within(sessionCard)
+        .getByRole('link', { name: /返回原单/ })
+        .getAttribute('href'),
+    ).toBe('https://github.com/jionpz/keel/issues/180')
+    expect(screen.getByText('独立发布审批')).toBeTruthy()
+    cleanup()
+
+    // 5. ProjectDecisionsDrawer：查看原话/排除项/引用记录并确认撤销
+    const onMutated = vi.fn()
+    render(
+      <ProjectDecisionsDrawer
+        open={true}
+        repos={[{ id: 'r1', repo: REPO_URL, provider: 'github', default_branch: 'main' }]}
+        repoId="r1"
+        onChangeRepo={vi.fn()}
+        onClose={vi.fn()}
+        onDecisionMutated={onMutated}
+      />,
+    )
+    const drawerCard = await screen.findByTestId('project-decision-card-pd-1')
+    expect(drawerCard.textContent).toContain('排除项')
+    expect(drawerCard.textContent).toContain('本项目导出一律不用旧格式 CSV')
+    expect(drawerCard.textContent).toContain('后续引用记录（1）')
+    expect(drawerCard.textContent).toContain('JT-43')
+    fireEvent.change(within(drawerCard).getByPlaceholderText(/输入撤销理由/), {
+      target: { value: '不再限制 CSV 格式' },
+    })
+    fireEvent.click(within(drawerCard).getByRole('button', { name: /撤销决定/ }))
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([u]) =>
+          String(u).includes('/api/repos/r1/decisions/pd-1/revoke'),
+        ),
+      ).toBe(true),
+    )
+    expect(onMutated).toHaveBeenCalled()
   })
 })

@@ -32,15 +32,19 @@ import {
   requestCheckReobservation,
 } from '../control/managed/check-recovery.js'
 import {
+  type AnswerDecisionScopeOptions,
   answerManagedTicketDecision,
   CHECK_REOBSERVATION_CATEGORY,
+  type DecisionAnswerScopeMode,
   overrideManagedTicketDecision,
+  revokeProjectDecision,
 } from '../control/managed/decision-store.js'
 import { queryOwnerDecisionCards } from '../control/managed/owner-decision-card.js'
 import {
   type ManagedPrDecisionKind,
   resolveManagedPrDecision,
 } from '../control/managed/pr-decision-control.js'
+import { queryProjectDecisionDetails } from '../control/managed/project-decision-query.js'
 import {
   type CollectAutonomyReadinessOptions,
   collectAutonomyReadinessWithQuery,
@@ -440,6 +444,9 @@ const WORKFLOWS_WATERMARK_SQL = `
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_check_target),
     (SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') FROM public.managed_action_outbox),
     (SELECT count(*)::text || ':' || COALESCE(max(created_at)::text, '') FROM public.managed_tianwen_proposal),
+    (SELECT count(*)::text || ':' || COALESCE(max(created_at)::text, '') || ':' || COALESCE(max(revoked_at)::text, '') || ':' || count(superseded_by)::text FROM public.managed_project_decision),
+    (SELECT COALESCE(max(seq)::text, '0') FROM public.managed_decision_change),
+    (SELECT count(*)::text || ':' || COALESCE(max(delivered_at)::text, '') || ':' || COALESCE(sum(attempts)::text, '0') FROM public.issue_delivery),
     (SELECT count(*)::text FROM public.repo)
   ) AS watermark`
 
@@ -477,6 +484,7 @@ export interface ConsoleActions {
     optionId: string,
     mode: 'answer' | 'override',
     reason: string | undefined,
+    scopeOptions?: AnswerDecisionScopeOptions,
   ): Promise<ActionReply>
   ticketControl?(
     ticketTaskId: string,
@@ -539,6 +547,8 @@ const controlQuery: QueryFn = async (sql, params) =>
 const ACTION_STATUS: Record<string, number> = {
   NOT_FOUND: 404,
   CONFLICT: 409,
+  PERMISSION_DENIED: 403,
+  SCHEMA_VIOLATION: 400,
   CAPABILITY_UNSUPPORTED: 400,
   CONFIG_INVALID: 400,
 }
@@ -634,7 +644,7 @@ async function resolveTicketCheckTargetContext(
 }
 
 const defaultActions: ConsoleActions = {
-  async ticketDecision(ticketTaskId, requestId, revision, optionId, mode, reason) {
+  async ticketDecision(ticketTaskId, requestId, revision, optionId, mode, reason, scopeOptions) {
     const ownerCheck = await asRole('keel_control', async (c) =>
       c.query<{
         managed_ticket_task_id: string | null
@@ -705,15 +715,39 @@ const defaultActions: ConsoleActions = {
     }
     const res =
       mode === 'override'
-        ? await overrideManagedTicketDecision(requestId, revision, optionId, reason ?? '', now)
-        : await answerManagedTicketDecision(requestId, revision, optionId, now)
+        ? await overrideManagedTicketDecision(
+            requestId,
+            revision,
+            optionId,
+            reason ?? '',
+            now,
+            scopeOptions,
+          )
+        : await answerManagedTicketDecision(requestId, revision, optionId, now, scopeOptions)
     if (!res.ok) {
       return {
         status: ACTION_STATUS[res.error.kind] ?? 400,
         body: { ok: false, kind: res.error.kind, error: res.error.detail },
       }
     }
-    return { status: 200, body: { ok: true, ...res.value } }
+    const val = res.value
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        ...val,
+        task_status: val.taskStatus,
+        applied_scope: val.appliedScope,
+        promotion_status: val.promotionStatus,
+        ...(val.idempotentReplay === undefined ? {} : { idempotent_replay: val.idempotentReplay }),
+        ...(val.promotedDecision === undefined ? {} : { promoted_decision: val.promotedDecision }),
+        ...(val.promotionError === undefined ? {} : { promotion_error: val.promotionError }),
+        ...(val.recoveryCommand === undefined ? {} : { recovery_command: val.recoveryCommand }),
+        ...(val.autoResumedSiblingTaskIds === undefined
+          ? {}
+          : { auto_resumed_sibling_task_ids: val.autoResumedSiblingTaskIds }),
+      },
+    }
   },
   async ticketControl(ticketTaskId, action, reason) {
     const now = new Date().toISOString()
@@ -1369,10 +1403,97 @@ export function createConsoleHandler(
       return
     }
 
+    const repoDecisionRevokeMatch = /^\/api\/repos\/([^/]+)\/decisions\/([^/]+)\/revoke$/.exec(path)
+    if (repoDecisionRevokeMatch !== null) {
+      if (!session.valid && !adminBearerOk) {
+        sendJson(res, 403, { ok: false, error: '当前令牌缺少 admin 写权限' })
+        return
+      }
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '该端点只接受 POST' })
+        return
+      }
+      const repoId = decodeURIComponent(repoDecisionRevokeMatch[1] ?? '')
+      const decisionId = decodeURIComponent(repoDecisionRevokeMatch[2] ?? '')
+      if (!UUID_RE.test(repoId) || !UUID_RE.test(decisionId)) {
+        sendJson(res, 404, {
+          ok: false,
+          error: 'not found',
+          detail: 'repo_id 或 decision_id 不是合法 UUID',
+        })
+        return
+      }
+      const rejected = writeRejection(
+        req,
+        session.valid ? session.csrfToken : '',
+        boundHost,
+        adminBearerOk,
+      )
+      if (rejected !== undefined) {
+        sendJson(res, rejected.status, { ok: false, error: rejected.error })
+        return
+      }
+      let bodyPayload: Record<string, unknown> | undefined
+      try {
+        bodyPayload = parseBody(await readBody(req))
+      } catch (e) {
+        if (!res.headersSent) sendJson(res, 413, { ok: false, error: message(e) })
+        return
+      }
+      if (bodyPayload === undefined) {
+        sendJson(res, 400, { ok: false, error: '请求体必须是 JSON 对象' })
+        return
+      }
+      const revokeReason = optionalText(bodyPayload.reason, 2000)
+      if (revokeReason === undefined || revokeReason === '') {
+        sendJson(res, 400, { ok: false, error: '撤销项目决定必须填写 reason' })
+        return
+      }
+      const owner = optionalText(bodyPayload.owner, 200) || 'console-owner'
+      try {
+        const ownership = await deps.query(
+          'SELECT project_id FROM managed_project_decision WHERE id=$1',
+          [decisionId],
+        )
+        const ownedRow = ownership[0]
+        if (ownedRow === undefined || ownedRow.project_id !== repoId) {
+          sendJson(res, 404, {
+            ok: false,
+            error: 'decision not found',
+            detail: `找不到归属于仓库 ${repoId} 的项目决定 ${decisionId}`,
+          })
+          return
+        }
+        const revoked = await revokeProjectDecision(
+          decisionId,
+          owner,
+          revokeReason,
+          new Date().toISOString(),
+        )
+        if (!revoked.ok) {
+          sendJson(res, ACTION_STATUS[revoked.error.kind] ?? 400, {
+            ok: false,
+            kind: revoked.error.kind,
+            error: revoked.error.detail,
+          })
+          return
+        }
+        sendJson(res, 200, { ok: true, revoked: decisionId })
+      } catch (e) {
+        sendJson(res, 503, {
+          ok: false,
+          error: '数据库不可用',
+          detail: message(e),
+          connection: redactedConnectionString(),
+        })
+      }
+      return
+    }
+
     if (method !== 'GET' && method !== 'HEAD') {
       sendJson(res, 405, {
         error:
-          '只接受 GET；写操作仅有 /api/tickets/:id/decision|control|pr-decision|reconcile-pr|reobserve-checks|supervise|recover 与 /api/workflows/:id/retry',
+          '只接受 GET；写操作仅有 /api/tickets/:id/decision|control|pr-decision|reconcile-pr|reobserve-checks|supervise|recover、/api/workflows/:id/retry 与 /api/repos/:id/decisions/:decisionId/revoke',
       })
       return
     }
@@ -1739,6 +1860,49 @@ export function createConsoleHandler(
         })
       } catch (e) {
         sendJson(res, 503, {
+          error: '数据库不可用',
+          detail: message(e),
+          connection: redactedConnectionString(),
+        })
+      }
+      return
+    }
+
+    const repoDecisionsMatch = /^\/api\/repos\/([^/]+)\/decisions$/.exec(path)
+    if (repoDecisionsMatch !== null) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: '该端点只接受 GET' })
+        return
+      }
+      const id = decodeURIComponent(repoDecisionsMatch[1] ?? '')
+      if (!UUID_RE.test(id)) {
+        sendJson(res, 404, {
+          ok: false,
+          error: 'repo not found',
+          detail: `不是合法的 repo id：${id}`,
+        })
+        return
+      }
+      try {
+        const repoRows = await deps.query('SELECT id FROM repo WHERE id=$1', [id])
+        if (repoRows[0] === undefined) {
+          sendJson(res, 404, { ok: false, error: 'repo not found', detail: `找不到 repo ${id}` })
+          return
+        }
+        const activeOnly = url.searchParams.get('activeOnly') === '1'
+        const details = await queryProjectDecisionDetails(id, { includeInactive: !activeOnly })
+        if (!details.ok) {
+          sendJson(res, ACTION_STATUS[details.error.kind] ?? 400, {
+            ok: false,
+            kind: details.error.kind,
+            error: details.error.detail,
+          })
+          return
+        }
+        sendJson(res, 200, { ok: true, repo_id: id, decisions: details.value })
+      } catch (e) {
+        sendJson(res, 503, {
+          ok: false,
           error: '数据库不可用',
           detail: message(e),
           connection: redactedConnectionString(),
@@ -2165,6 +2329,98 @@ async function handleTicketAction(
       sendJson(res, 400, { ok: false, error: '覆盖决策必须填写 reason' })
       return
     }
+    const rawAnswerScope = payload.answer_scope
+    if (
+      rawAnswerScope !== undefined &&
+      rawAnswerScope !== 'this_time_only' &&
+      rawAnswerScope !== 'promote_same_scope'
+    ) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'answer_scope 必须是 this_time_only / promote_same_scope',
+      })
+      return
+    }
+    const rawPolarity = payload.rule_polarity
+    if (rawPolarity !== undefined && rawPolarity !== 'select' && rawPolarity !== 'exclude') {
+      sendJson(res, 400, { ok: false, error: 'rule_polarity 必须是 select / exclude' })
+      return
+    }
+    if (
+      payload.excluded_option_id !== undefined &&
+      typeof payload.excluded_option_id !== 'string'
+    ) {
+      sendJson(res, 400, { ok: false, error: 'excluded_option_id 必须是字符串' })
+      return
+    }
+    if (
+      payload.statement !== undefined &&
+      (typeof payload.statement !== 'string' || payload.statement.length > 16000)
+    ) {
+      sendJson(res, 400, { ok: false, error: 'statement 必须是最多 16000 字的字符串' })
+      return
+    }
+    if (payload.valid_until !== undefined && typeof payload.valid_until !== 'string') {
+      sendJson(res, 400, { ok: false, error: 'valid_until 必须是 ISO 时间字符串' })
+      return
+    }
+    if (
+      payload.supersedes_id !== undefined &&
+      (typeof payload.supersedes_id !== 'string' || !UUID_RE.test(payload.supersedes_id))
+    ) {
+      sendJson(res, 400, { ok: false, error: 'supersedes_id 必须是合法 UUID' })
+      return
+    }
+    if (
+      payload.client_request_id !== undefined &&
+      (typeof payload.client_request_id !== 'string' || payload.client_request_id.length > 128)
+    ) {
+      sendJson(res, 400, { ok: false, error: 'client_request_id 必须是最多 128 字符的字符串' })
+      return
+    }
+    if (
+      payload.retry_scope_promotion !== undefined &&
+      typeof payload.retry_scope_promotion !== 'boolean'
+    ) {
+      sendJson(res, 400, { ok: false, error: 'retry_scope_promotion 必须是布尔值' })
+      return
+    }
+    const statementText =
+      optionalText(payload.statement, 16000) ??
+      (rawAnswerScope === 'promote_same_scope' && mode === 'answer' ? reason : undefined)
+    const clientReqId = optionalText(payload.client_request_id, 128)
+    const excludedOptId = optionalText(payload.excluded_option_id, 100)
+    const hasScopeOptions =
+      rawAnswerScope !== undefined ||
+      rawPolarity !== undefined ||
+      excludedOptId !== undefined ||
+      statementText !== undefined ||
+      payload.valid_until !== undefined ||
+      payload.supersedes_id !== undefined ||
+      clientReqId !== undefined ||
+      payload.retry_scope_promotion === true
+    const scopeOptions: AnswerDecisionScopeOptions | undefined = hasScopeOptions
+      ? {
+          answerScope: (rawAnswerScope ?? 'this_time_only') as DecisionAnswerScopeMode,
+          ...(rawPolarity === undefined ? {} : { rulePolarity: rawPolarity }),
+          ...(excludedOptId === undefined || excludedOptId === ''
+            ? {}
+            : { excludedOptionId: excludedOptId }),
+          ...(statementText === undefined || statementText === ''
+            ? {}
+            : { statement: statementText }),
+          ...(typeof payload.valid_until === 'string' && payload.valid_until.trim() !== ''
+            ? { validUntil: payload.valid_until.trim() }
+            : {}),
+          ...(typeof payload.supersedes_id === 'string'
+            ? { supersedesDecisionId: payload.supersedes_id }
+            : {}),
+          ...(clientReqId === undefined || clientReqId === ''
+            ? {}
+            : { clientRequestId: clientReqId }),
+          ...(payload.retry_scope_promotion === true ? { retryScopePromotion: true } : {}),
+        }
+      : undefined
     const fn = act.ticketDecision ?? defaultActions.ticketDecision
     if (fn === undefined) throw new Error('ticketDecision 未配置')
     const reply = await fn(
@@ -2174,6 +2430,7 @@ async function handleTicketAction(
       optionId.trim(),
       mode,
       reason === '' ? undefined : reason,
+      scopeOptions,
     )
     sendJson(res, reply.status, reply.body)
   } catch (e) {
@@ -2252,6 +2509,7 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
             t.last_error, t.handoff, t.created_at, t.updated_at,
             r.remote_url AS repo, r.provider AS repo_provider, r.default_branch,
             r.default_scope_paths AS repo_default_scope_paths,
+            r.issue_writeback,
             r.merge_method, r.delete_branch_on_merge, r.protected_paths,
             r.max_auto_merge_files, r.elevated_review, r.elevated_paths,
             r.elevated_review_profile, r.elevated_review_passes
@@ -2381,34 +2639,55 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
   let siblings: readonly Row[] = []
   let evidence: readonly Row[] = []
   let specSupplements: readonly Row[] = []
+  let issueDeliveries: readonly Row[] = []
+  let writebackEvents: readonly Row[] = []
   if (node !== null && node.workflow_id !== undefined) {
-    const [siblingRows, evidenceRows, supplementRows] = await Promise.all([
-      query(
-        `SELECT to_jsonb(nodes) AS node FROM (${WORKFLOW_NODE_SELECT}
-         WHERE n.workflow_id = $1 AND n.graph_version = $2
-         ORDER BY n.node_key) nodes`,
-        [node.workflow_id, node.current_graph_version],
-      ),
-      query(
-        `SELECT id, stage, input_commit, target_digest, status, invalidated_reason, created_at
-         FROM managed_workflow_evidence
-         WHERE node_id = $1
-         ORDER BY created_at DESC`,
-        [node.id],
-      ),
-      query(
-        `SELECT id, issue_number, comment_id, source_kind, revision,
-                author_login, author_association, body, phase_applied,
-                comment_created_at, applied_at
-         FROM public.managed_spec_supplement
-         WHERE workflow_id = $1
-         ORDER BY applied_at ASC, id ASC`,
-        [node.workflow_id],
-      ),
-    ])
+    const [siblingRows, evidenceRows, supplementRows, deliveryRows, wbEventRows] =
+      await Promise.all([
+        query(
+          `SELECT to_jsonb(nodes) AS node FROM (${WORKFLOW_NODE_SELECT}
+           WHERE n.workflow_id = $1 AND n.graph_version = $2
+           ORDER BY n.node_key) nodes`,
+          [node.workflow_id, node.current_graph_version],
+        ),
+        query(
+          `SELECT id, stage, input_commit, target_digest, status, invalidated_reason, created_at
+           FROM managed_workflow_evidence
+           WHERE node_id = $1
+           ORDER BY created_at DESC`,
+          [node.id],
+        ),
+        query(
+          `SELECT id, issue_number, comment_id, source_kind, revision,
+                  author_login, author_association, body, phase_applied,
+                  comment_created_at, applied_at
+           FROM public.managed_spec_supplement
+           WHERE workflow_id = $1
+           ORDER BY applied_at ASC, id ASC`,
+          [node.workflow_id],
+        ),
+        query(
+          `SELECT id::text AS id, dedupe_key, attempts, delivered_at::text AS delivered_at,
+                  comment_id::text AS comment_id, created_at::text AS created_at
+           FROM public.issue_delivery
+           WHERE managed_workflow_id = $1 AND target_kind = 'issue' AND event_name = 'waiting_human'
+           ORDER BY id DESC LIMIT 20`,
+          [node.workflow_id],
+        ).catch(() => [] as readonly Row[]),
+        query(
+          `SELECT type, payload, occurred_at::text AS occurred_at
+           FROM public.managed_workflow_event
+           WHERE workflow_id = $1
+             AND type IN ('ManagedWorkflowWritebackApplied', 'ManagedWorkflowWritebackFailed')
+           ORDER BY seq DESC LIMIT 20`,
+          [node.workflow_id],
+        ).catch(() => [] as readonly Row[]),
+      ])
     siblings = siblingRows.map((row) => row.node as Row)
     evidence = evidenceRows
     specSupplements = supplementRows
+    issueDeliveries = deliveryRows
+    writebackEvents = wbEventRows
   }
 
   return {
@@ -2425,6 +2704,8 @@ async function loadTicketDetail(query: QueryFn, id: string): Promise<unknown | u
     checkObservations,
     prReviewRevisions,
     specSupplements,
+    issueDeliveries,
+    writebackEvents,
     evidence,
   }
 }

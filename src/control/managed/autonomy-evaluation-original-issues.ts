@@ -1671,6 +1671,7 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     }
 
     const suppressedDedupeKeys = new Set<string>()
+    const sharedDedupeKeyByReqId = new Map<string, string>()
     const familyDeliveries: OriginalIssueDeliveryRow[] = []
     for (const wfId of allFamilyWorkflowIds) {
       for (const d of deliveriesByWfId.get(wfId) ?? []) {
@@ -1679,16 +1680,28 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       for (const ev of eventsByWfId.get(wfId) ?? []) {
         if (
           ev.type === 'ManagedWorkflowWritebackApplied' &&
-          ev.payload?.event_name === 'waiting_human' &&
-          ev.payload?.suppressed_already_resolved === true &&
-          typeof ev.payload?.dedupe_key === 'string'
+          ev.payload?.event_name === 'waiting_human'
         ) {
-          suppressedDedupeKeys.add(ev.payload.dedupe_key)
+          if (
+            ev.payload?.suppressed_already_resolved === true &&
+            typeof ev.payload?.dedupe_key === 'string'
+          ) {
+            suppressedDedupeKeys.add(ev.payload.dedupe_key)
+          }
+          if (
+            ev.payload?.suppressed_duplicate_logical_decision === true &&
+            typeof ev.payload?.request_id === 'string' &&
+            typeof ev.payload?.dedupe_key === 'string'
+          ) {
+            sharedDedupeKeyByReqId.set(ev.payload.request_id, ev.payload.dedupe_key)
+          }
         }
       }
     }
     const deliveriesByReqId = new Map<string, OriginalIssueDeliveryRow[]>()
+    const deliveriesByDedupeKey = new Map<string, OriginalIssueDeliveryRow>()
     for (const d of familyDeliveries) {
+      deliveriesByDedupeKey.set(d.dedupe_key, d)
       const m =
         /waiting_human:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?::|$)/i.exec(
           d.dedupe_key,
@@ -1705,6 +1718,7 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     let localOnlyPrompts = 0
     let reachabilityUnknown = 0
     let deduplicatedRetryAttempts = 0
+    const countedDeliveryKeys = new Set<string>()
     const episodeAudits: OriginalIssueEpisodeAudit[] = []
     const issueWritebackMode = firstRoot.issue_writeback ?? 'off'
 
@@ -1720,7 +1734,11 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       let outreachAttempts = 0
 
       if (item.episode_kind === 'human_ask' && item.request_id !== null) {
-        const rowsForReq = deliveriesByReqId.get(item.request_id) ?? []
+        const directRows = deliveriesByReqId.get(item.request_id) ?? []
+        const sharedKey = sharedDedupeKeyByReqId.get(item.request_id)
+        const sharedRow = sharedKey === undefined ? undefined : deliveriesByDedupeKey.get(sharedKey)
+        const rowsForReq =
+          directRows.length > 0 ? directRows : sharedRow !== undefined ? [sharedRow] : []
         if (rowsForReq.length > 0) {
           outreachAttempts = rowsForReq.reduce((sum, r) => sum + Math.max(0, r.attempts), 0)
           const deliveredRow = rowsForReq.find((r) => {
@@ -1733,16 +1751,22 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
           if (deliveredRow !== undefined) {
             outreachStatus = 'delivered'
             outreachDedupeKey = deliveredRow.dedupe_key
-            deliveredNotifications += 1
-            deduplicatedRetryAttempts += Math.max(0, outreachAttempts - 1)
+            if (!countedDeliveryKeys.has(deliveredRow.dedupe_key)) {
+              countedDeliveryKeys.add(deliveredRow.dedupe_key)
+              deliveredNotifications += 1
+              deduplicatedRetryAttempts += Math.max(0, outreachAttempts - 1)
+            }
           } else {
             outreachStatus = 'undelivered'
             outreachDedupeKey = rowsForReq[rowsForReq.length - 1]?.dedupe_key ?? null
-            undeliveredNotifications += 1
-            deduplicatedRetryAttempts += rowsForReq.reduce(
-              (sum, r) => sum + Math.max(0, r.attempts - 1),
-              0,
-            )
+            if (outreachDedupeKey !== null && !countedDeliveryKeys.has(outreachDedupeKey)) {
+              countedDeliveryKeys.add(outreachDedupeKey)
+              undeliveredNotifications += 1
+              deduplicatedRetryAttempts += rowsForReq.reduce(
+                (sum, r) => sum + Math.max(0, r.attempts - 1),
+                0,
+              )
+            }
           }
         } else if (issueWritebackMode === 'off' || firstRoot.external_issue === null) {
           outreachStatus = 'local_only'

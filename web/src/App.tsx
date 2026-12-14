@@ -16,8 +16,9 @@ import { CenterTimeline, type TimelineFocusRequest } from './components/CenterTi
 import { CommandPalette } from './components/CommandPalette.js'
 import { LoginView } from './components/LoginView.js'
 import { OverviewView } from './components/OverviewView.js'
+import { ProjectDecisionsDrawer } from './components/ProjectDecisionsDrawer.js'
 import { ProjectSidebar } from './components/ProjectSidebar.js'
-import { RightInspector } from './components/RightInspector.js'
+import { type PartialPromotionState, RightInspector } from './components/RightInspector.js'
 import { TopBar } from './components/TopBar.js'
 import { TriageInboxView } from './components/TriageInboxView.js'
 import { WorkflowView } from './components/WorkflowView.js'
@@ -377,6 +378,13 @@ function ConsoleWorkspace({
   const [viewMode, setViewMode] = useState<ViewMode>(initial.mode)
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [searchOpen, setSearchOpen] = useState(false)
+  const [decisionsDrawerOpen, setDecisionsDrawerOpen] = useState(false)
+  const [decisionsDrawerRepoId, setDecisionsDrawerRepoId] = useState<string | null>(null)
+  const [resolvedTriageItems, setResolvedTriageItems] = useState<readonly WorkItem[]>([])
+  const [partialPromotionsByItemId, setPartialPromotionsByItemId] = useState<
+    Readonly<Record<string, PartialPromotionState>>
+  >({})
+  const seenWaitingKeysRef = useRef<Set<string>>(new Set())
 
   const [meta, setMeta] = useState<ConsoleMeta | null>(null)
   const [doctor, setDoctor] = useState<DoctorReportResponse | null>(null)
@@ -683,7 +691,30 @@ function ConsoleWorkspace({
           const page = Array.isArray(res.work_items)
             ? applyLastViewedLiveness(res.work_items, lastViewedMs, Date.now(), sessionStartMs)
             : workItems(res.workflows ?? [], lastViewedMs, sessionStartMs)
-          setItems(withOwnerDecisionCards(page, res.owner_decision_cards ?? [], res.repos ?? []))
+          const mergedItems = withOwnerDecisionCards(
+            page,
+            res.owner_decision_cards ?? [],
+            res.repos ?? [],
+          )
+          setItems(mergedItems)
+          for (const it of mergedItems) {
+            if (
+              it.status === 'WAITING_HUMAN' ||
+              it.decision_status === 'WAITING_HUMAN' ||
+              it.is_redline === true
+            ) {
+              seenWaitingKeysRef.current.add(workItemKey(it))
+            }
+          }
+          setResolvedTriageItems(
+            mergedItems.filter(
+              (it) =>
+                seenWaitingKeysRef.current.has(workItemKey(it)) &&
+                it.status !== 'WAITING_HUMAN' &&
+                it.decision_status !== 'WAITING_HUMAN' &&
+                it.is_redline !== true,
+            ),
+          )
         }
         setWorkflowsError('')
         const nowClock = new Date().toLocaleTimeString('zh-CN', { hour12: false })
@@ -1369,6 +1400,11 @@ function ConsoleWorkspace({
           meta={meta}
           doctor={doctor}
           serviceHealth={stats?.service_health ?? []}
+          resolvedInSession={resolvedTriageItems}
+          onOpenDecisionsDrawer={(repoIdArg) => {
+            setDecisionsDrawerRepoId(repoIdArg ?? activeRepoId ?? repos[0]?.id ?? null)
+            setDecisionsDrawerOpen(true)
+          }}
           onSelectItem={handleSelectItem}
           onOpenOverview={() => setViewMode('overview')}
           onActionSuccess={() => {
@@ -1546,7 +1582,29 @@ function ConsoleWorkspace({
                 key={`${shownDetail.itemKey}:${detailModel.inspector.gate?.kind ?? ''}:${detailModel.inspector.gate?.requestId ?? ''}:${detailModel.inspector.gate?.revision ?? ''}:${detailModel.inspector.gate?.kind === 'managed_pr_decision' ? (detailModel.inspector.gate.headSha ?? '') : ''}`}
                 itemId={shownDetail.targetId}
                 model={detailModel}
+                repoId={
+                  shownDetail.kind === 'ticket'
+                    ? shownDetail.data.ticket.repo_id
+                    : (shownDetail.data.workflow.repo_id ?? activeRepoId)
+                }
                 remainingNeedsCount={remainingNeedsCount}
+                partialPromote={partialPromotionsByItemId[shownDetail.targetId] ?? null}
+                onPartialPromoteChange={(next) => {
+                  const targetKey = shownDetail.targetId
+                  setPartialPromotionsByItemId((prev) => {
+                    if (next === null) {
+                      if (!(targetKey in prev)) return prev
+                      const copy = { ...prev }
+                      delete copy[targetKey]
+                      return copy
+                    }
+                    return { ...prev, [targetKey]: next }
+                  })
+                }}
+                onOpenDecisionsDrawer={(rid) => {
+                  setDecisionsDrawerRepoId(rid)
+                  setDecisionsDrawerOpen(true)
+                }}
                 onFocusTimelineEvent={handleFocusTimelineEvent}
                 onBeginSubmit={() => navSeqRef.current}
                 onActionSuccess={(opts) => {
@@ -1581,6 +1639,19 @@ function ConsoleWorkspace({
           )}
         </div>
       )}
+
+      <ProjectDecisionsDrawer
+        open={decisionsDrawerOpen}
+        repos={repos}
+        repoId={decisionsDrawerRepoId ?? activeRepoId ?? repos[0]?.id ?? null}
+        onChangeRepo={(rid) => setDecisionsDrawerRepoId(rid)}
+        onClose={() => setDecisionsDrawerOpen(false)}
+        onJumpToTaskId={(tid) => handleJumpToTaskId(tid)}
+        onDecisionMutated={() => {
+          watermarkRef.current = null
+          void loadRecords(false)
+        }}
+      />
 
       <CommandPalette
         open={searchOpen}

@@ -257,6 +257,9 @@ export interface DecisionOption {
   readonly text?: string
   readonly label?: string
   readonly consequence?: string
+  readonly control_effect?: 'business_choice' | 'approve_once' | 'stop_and_wait'
+  readonly controlEffect?: 'business_choice' | 'approve_once' | 'stop_and_wait'
+  readonly promotable?: boolean
 }
 
 export interface DecisionRequestRecord {
@@ -854,4 +857,76 @@ export interface DoctorReportResponse {
     readonly detail: string
   }
   readonly harnesses: readonly DoctorHarnessReadiness[]
+}
+
+export interface ProjectDecisionCitationItem {
+  readonly resolution_id: string
+  readonly request_id: string
+  readonly request_revision: number
+  readonly disposition: string
+  readonly answer_option_id: string | null
+  readonly answer: string | null
+  readonly resolved_at: string
+  readonly ticket_task_id: string | null
+  readonly ticket_id: string | null
+  readonly task_status: string | null
+}
+
+export interface ProjectDecisionChangeItem {
+  readonly seq: number
+  readonly change_type: 'superseded' | 'revoked'
+  readonly actor: string
+  readonly reason: string | null
+  readonly changed_at: string
+}
+
+export interface ProjectDecisionDetailItem {
+  readonly decision: {
+    readonly id: string
+    readonly project_id: string
+    readonly decision_key: string
+    readonly version: number
+    readonly statement: string
+    readonly selected_option_id: string
+    readonly options: readonly DecisionOption[]
+    readonly scope: {
+      readonly decision_kinds: readonly string[]
+      readonly actions: readonly string[]
+      readonly resource_selectors: readonly string[]
+      readonly environments: readonly string[]
+      readonly reversibilities: readonly string[]
+      readonly polarity?: 'select' | 'exclude'
+    }
+    readonly source_type: string
+    readonly source_ref: string
+    readonly created_by: string
+    readonly valid_from: string
+    readonly valid_until?: string
+    readonly supersedes_id?: string
+    readonly superseded_by?: string
+    readonly revoked_at?: string
+    readonly revoked_by?: string
+    readonly revocation_reason?: string
+    readonly created_at: string
+  }
+  readonly status: 'active' | 'revoked' | 'superseded' | 'expired'
+  readonly polarity: 'select' | 'exclude'
+  readonly target_option_text: string
+  readonly source_trace: {
+    readonly request_id: string | null
+    readonly request_revision: number | null
+    readonly question: string | null
+    readonly action_category: string | null
+    readonly ticket_task_id: string | null
+    readonly ticket_id: string | null
+    readonly answered_at: string | null
+  }
+  readonly citing_resolutions: readonly ProjectDecisionCitationItem[]
+  readonly change_history: readonly ProjectDecisionChangeItem[]
+}
+
+export interface RepoDecisionsResponse {
+  readonly ok: boolean
+  readonly repo_id: string
+  readonly decisions: readonly ProjectDecisionDetailItem[]
 }

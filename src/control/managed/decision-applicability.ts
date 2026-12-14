@@ -3,6 +3,7 @@
  */
 
 import type { DecisionRequest, ProjectDecision } from '../../generated/managed.js'
+import { evaluateRedline } from '../../shared/redline-policy.js'
 
 export type DecisionOptionControlEffect = 'business_choice' | 'approve_once' | 'stop_and_wait'
 
@@ -40,6 +41,14 @@ function isContinueDecisionOption(text: string): boolean {
     normalized.includes('allow') ||
     normalized.includes('proceed')
   )
+}
+
+/** 解析决策选项实际生效的控制语义：显式 control_effect 优先，缺省时按保守停机文本规则回退。 */
+export function effectiveOptionControlEffect(
+  option: DecisionOptionLike,
+): DecisionOptionControlEffect {
+  if (option.control_effect !== undefined) return option.control_effect
+  return isStopDecisionOption(option.text) ? 'stop_and_wait' : 'business_choice'
 }
 
 /** 结合受控绑定的 `control_effect`（优先）与历史兼容回退，精确区分任务控制与普通业务选项。 */
@@ -319,6 +328,38 @@ export function evaluateApplicableProjectDecisions(
       reason: '同一 decision_key 的排除决定已排除全部可用选项',
     }
   }
+  const survivingBusiness = surviving.filter(
+    (option) => effectiveOptionControlEffect(option) === 'business_choice',
+  )
+  if (request.kind !== 'approval') {
+    if (survivingBusiness.length === 0) {
+      return {
+        status: 'conflict',
+        matchingDecisions: matching,
+        selectedDecisions: [],
+        excludeDecisions,
+        excludedOptionIds,
+        conflictingDecisionIds: [...new Set(excludeDecisions.map((item) => item.id))],
+        driftedDecisionIds: [],
+        reason: '同一 decision_key 的排除决定已排除全部可用业务选项',
+      }
+    }
+    const [onlyBusiness] = survivingBusiness
+    if (survivingBusiness.length === 1 && onlyBusiness !== undefined) {
+      return {
+        status: 'unique_select',
+        matchingDecisions: matching,
+        selectedOptionId: onlyBusiness.id,
+        selectedOptionText: onlyBusiness.text,
+        selectedDecisions: excludeDecisions,
+        excludeDecisions,
+        excludedOptionIds,
+        conflictingDecisionIds: [],
+        driftedDecisionIds: [],
+        reason: '仍有效且作用域匹配的排除决定在排除其余业务选项后唯一确定当前选项',
+      }
+    }
+  }
 
   return {
     status: 'constrained',
@@ -330,6 +371,102 @@ export function evaluateApplicableProjectDecisions(
     driftedDecisionIds: [],
     reason: '同一 decision_key 存在有效的排除型项目决定约束',
   }
+}
+
+export interface PromotionEligibilityResult {
+  readonly promotable: boolean
+  readonly reason: string | null
+}
+
+/** 校验请求是否允许提升为长期同范围项目决定（一次性审批、红线/保护路径与扩圈硬阻断）。 */
+export function evaluateRequestPromotionEligibility(input: {
+  readonly kind: DecisionRequest['kind']
+  readonly decisionKey?: string | null | undefined
+  readonly actionCategory?: string | null | undefined
+  readonly constraints?: readonly string[] | null | undefined
+  readonly affectedResources?: readonly string[] | null | undefined
+  readonly mustStop?: boolean
+  readonly protectedPaths?: readonly string[] | null
+}): PromotionEligibilityResult {
+  if (input.mustStop === true) {
+    return {
+      promotable: false,
+      reason: '当前请求处于必须人工停机确认门禁，仅限本次批准或停止',
+    }
+  }
+  if (input.kind === 'approval') {
+    return {
+      promotable: false,
+      reason: '审批类请求仅限单次授权，不能转为长期项目决定',
+    }
+  }
+  const cat = (input.actionCategory ?? '').trim().toLowerCase()
+  const key = (input.decisionKey ?? '').trim().toLowerCase()
+  const constraints = input.constraints ?? []
+  const affectedResources = input.affectedResources ?? []
+  if (
+    cat === 'check_reobservation' ||
+    cat === 'supervisor_recovery' ||
+    cat.startsWith('merge_pr.')
+  ) {
+    return {
+      promotable: false,
+      reason: 'PR 合并、检查重观测与监督恢复操作不能转为长期项目决定',
+    }
+  }
+  const isScopeExpansion =
+    constraints.some((item) => item.startsWith('scope_expansion:')) ||
+    /(?:^|[._:/-])scope[._:/-]?expan/i.test(cat) ||
+    /(?:^|[._:/-])scope[._:/-]?expan/i.test(key)
+  if (
+    isScopeExpansion ||
+    cat.includes('redline') ||
+    cat.includes('owner_only') ||
+    cat.includes('must_stop') ||
+    key.includes('redline') ||
+    key.includes('owner_only') ||
+    key.includes('must_stop')
+  ) {
+    return {
+      promotable: false,
+      reason: '受保护红线或扩圈操作不能转为长期项目决定',
+    }
+  }
+  if (affectedResources.length === 0) {
+    return {
+      promotable: false,
+      reason: '缺少明确受影响资源，不能生成同范围项目决定',
+    }
+  }
+  const redline = evaluateRedline({
+    changedFiles: affectedResources,
+    protectedPaths: input.protectedPaths,
+    maxAutoMergeFiles: 0,
+  })
+  if (redline.triggered) {
+    return {
+      promotable: false,
+      reason: '受影响资源命中仓库受保护路径红线，不能转为长期项目决定',
+    }
+  }
+  return { promotable: true, reason: null }
+}
+
+/** 校验单个选项是否允许转为长期项目规则（一次性批准与终止/停止任务控制项不可提升）。 */
+export function evaluateOptionPromotionEligibility(
+  option: DecisionOptionLike,
+  mustStop = false,
+): PromotionEligibilityResult {
+  if (
+    effectiveOptionControlEffect(option) !== 'business_choice' ||
+    !optionContinues(option, mustStop)
+  ) {
+    return {
+      promotable: false,
+      reason: '一次性批准或终止/停止任务选项不能转为长期项目规则',
+    }
+  }
+  return { promotable: true, reason: null }
 }
 
 export type OwnerRecommendationSource = 'tianwen_proposal' | 'request_suggested'

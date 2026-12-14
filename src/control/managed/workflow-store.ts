@@ -1435,8 +1435,8 @@ export async function syncWorkflowOnTaskResumeInTx(
   ).rows[0]
   if (bound === undefined) return
 
-  // 数据库触发器要求 FAILED 节点必须先回到 READY，再由协调器推进至 WAITING_GATEWAY 等下游状态。
-  if (bound.node_status === 'FAILED') {
+  // 数据库触发器要求 FAILED 节点必须先回到 READY，再由协调器推进至 WAITING_GATEWAY 等下游状态；直接从人工等待恢复时也同步置回 READY。
+  if (bound.node_status === 'FAILED' || bound.node_status === 'WAITING_HUMAN') {
     await c.query(
       `UPDATE managed_workflow_node
        SET status='READY', last_error=NULL, updated_at=$2
@@ -1446,14 +1446,16 @@ export async function syncWorkflowOnTaskResumeInTx(
   }
 
   const wfErr = bound.workflow_last_error ?? ''
-  // resumeManagedTicket 需唤醒因子节点 PAUSED: <reason> 聚合挂起的工作流，仅显式工作流人工暂停保持阻塞
   if (
-    bound.workflow_status !== 'PAUSED' ||
+    (bound.workflow_status !== 'WAITING_HUMAN' && bound.workflow_status !== 'PAUSED') ||
     wfErr.startsWith('PAUSED_BY_USER') ||
     wfErr.startsWith('MANUALLY_PAUSED')
   ) {
     return
   }
+  const currentWfStatus: 'WAITING_HUMAN' | 'PAUSED' =
+    bound.workflow_status === 'WAITING_HUMAN' ? 'WAITING_HUMAN' : 'PAUSED'
+  const isWaitingHuman = currentWfStatus === 'WAITING_HUMAN'
 
   const siblings = (
     await c.query<{
@@ -1467,16 +1469,28 @@ export async function syncWorkflowOnTaskResumeInTx(
       [bound.workflow_id, bound.graph_version],
     )
   ).rows
-  const stillBlocked = siblings.some(
-    (entry) =>
-      entry.status === 'FAILED' ||
-      (entry.status === 'PENDING' && entry.ticket_task_id === null && entry.last_error !== null),
-  )
-  if (stillBlocked) return
+  if (isWaitingHuman) {
+    // 兄弟节点可能仍在等另一独立人工审批，但当前节点已 READY 即允许工作流回到 READY 继续推进。
+    const hasReadyWork = siblings.some(
+      (entry) =>
+        ['READY', 'RUNNING', 'WAITING_GATEWAY', 'PR_READY'].includes(entry.status) ||
+        (entry.status === 'PENDING' &&
+          !(entry.ticket_task_id === null && entry.last_error !== null)),
+    )
+    if (!hasReadyWork) return
+  } else {
+    const stillBlocked = siblings.some(
+      (entry) =>
+        entry.status === 'FAILED' ||
+        (entry.status === 'PENDING' && entry.ticket_task_id === null && entry.last_error !== null),
+    )
+    if (stillBlocked) return
+  }
 
   const extendedMaxAttempts =
     bound.workflow_attempts >= bound.workflow_max_attempts ? bound.workflow_attempts + 5 : null
-  assertManagedWorkflowStatusTransition(bound.workflow_status, 'READY', 'WorkflowRetry')
+  const wfEvent = isWaitingHuman ? 'ResumeReady' : 'WorkflowRetry'
+  assertManagedWorkflowStatusTransition(currentWfStatus, 'READY', wfEvent)
   await c.query(
     `UPDATE managed_workflow
      SET status='READY', last_error=NULL,

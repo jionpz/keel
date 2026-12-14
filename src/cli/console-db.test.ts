@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ManagedTicketTask } from '../contracts/managed.js'
-import { answerManagedTicketDecision } from '../control/managed/decision-store.js'
+import {
+  answerManagedTicketDecision,
+  openDecisionRequestForTicket,
+} from '../control/managed/decision-store.js'
 import { downgradeTaskOnRedlineInTx } from '../control/managed/merge-controller.js'
 import {
   queryOwnerAttentionProjection,
@@ -14,6 +17,7 @@ import { sha256Text } from '../shared/canonical-json.js'
 import { evaluateRedline } from '../shared/redline-policy.js'
 import { listenTestServer } from '../test-support/http-server.js'
 import { createConsoleHandler } from './console.js'
+import { managedMain } from './managed.js'
 import { statusMain } from './status.js'
 
 const token = 'console-database-test-token'
@@ -54,10 +58,15 @@ async function withConsole(
     })
     expect(login.status).toBe(200)
     const cookie = login.headers.get('set-cookie')?.split(';')[0] ?? ''
+    const csrf = login.headers.get('x-keel-csrf-token') ?? token
     await use((path, body) =>
       fetch(`${base}${path}`, {
         method: body === undefined ? 'GET' : 'POST',
-        headers: { cookie, 'content-type': 'application/json', 'x-keel-console': token },
+        headers: {
+          cookie,
+          'content-type': 'application/json',
+          'x-keel-console': body === undefined ? token : csrf,
+        },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }),
     )
@@ -831,5 +840,302 @@ describe('控制台真实 PostgreSQL 与 HTTP', () => {
     )
     expect(noneCard?.recommendation.status).toBe('none')
     expect(noneCard?.recommendation.option_id).toBeNull()
+  })
+
+  it('#558 & #560：HTTP 决策作用范围（默认仅本次/同范围沿用/排除）、403 不可提升拦截、幂等与 409、stop_and_wait、台账读取/撤销及 CLI 一致性', async () => {
+    const digest = 'f'.repeat(64)
+    const now = '2026-12-04T10:00:00Z'
+    const taskOnceId = randomUUID()
+    const taskExcludeId = randomUUID()
+    const taskStopId = randomUUID()
+    const taskApprovalId = randomUUID()
+    await asOwner(async (c) => {
+      await c.query(`INSERT INTO managed_package(digest,body) VALUES($1,'{}'::jsonb)`, [digest])
+      for (const [tid, label] of [
+        [taskOnceId, 't-once'],
+        [taskExcludeId, 't-exclude'],
+        [taskStopId, 't-stop'],
+        [taskApprovalId, 't-approval'],
+      ] as const) {
+        await c.query(
+          `INSERT INTO managed_ticket_task(
+            id,repo_id,package_digest,ticket_id,ticket_title,baseline_commit,
+            worktree_path,current_stage,status
+          ) VALUES($1,$2,$3,$4,$4,$5,'/tmp/wt','execute','WAITING_HUMAN')`,
+          [tid, repoId, digest, label, 'a'.repeat(40)],
+        )
+      }
+    })
+
+    const reqOnce = await openDecisionRequestForTicket(
+      {
+        task_id: taskOnceId,
+        repo_id: repoId,
+        stage: 'execute',
+        attempt: 1,
+        decision_key: 'http.once.pref',
+        kind: 'preference',
+        question: '一次性选择编码？',
+        options: ['UTF-8', 'GBK'],
+        action_category: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['docs/a.md'],
+        },
+        workflow_digest: digest,
+      },
+      now,
+    )
+    const reqExclude = await openDecisionRequestForTicket(
+      {
+        task_id: taskExcludeId,
+        repo_id: repoId,
+        stage: 'execute',
+        attempt: 1,
+        decision_key: 'http.export.format',
+        kind: 'preference',
+        question: '导出默认格式选哪种？',
+        options: ['旧格式 CSV', '新格式 Parquet'],
+        action_category: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['exports/out.parquet'],
+        },
+        workflow_digest: digest,
+      },
+      now,
+    )
+    const reqStop = await openDecisionRequestForTicket(
+      {
+        task_id: taskStopId,
+        repo_id: repoId,
+        stage: 'execute',
+        attempt: 1,
+        decision_key: 'http.stop.pref',
+        kind: 'preference',
+        question: '是否继续执行？',
+        options: ['继续实现', '停止并等待人工处理'],
+        action_category: 'write_file',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['src/app.ts'],
+        },
+        workflow_digest: digest,
+      },
+      now,
+    )
+    const reqApproval = await openDecisionRequestForTicket(
+      {
+        task_id: taskApprovalId,
+        repo_id: repoId,
+        stage: 'land',
+        attempt: 1,
+        decision_key: 'http.release.approval',
+        kind: 'approval',
+        question: '是否授权合并高危路径？',
+        options: ['批准合入', '退回修改'],
+        action_category: 'deploy_release',
+        impact: {
+          environment: 'production',
+          reversibility: 'irreversible',
+          affected_resources: ['.github/workflows/ci.yml'],
+        },
+        workflow_digest: digest,
+      },
+      now,
+    )
+    if (!reqOnce.ok || !reqExclude.ok || !reqStop.ok || !reqApproval.ok) {
+      throw new Error('创建测试决策请求失败')
+    }
+
+    await asOwner(async (c) => {
+      for (const [tid, rid] of [
+        [taskOnceId, reqOnce.value.id],
+        [taskExcludeId, reqExclude.value.id],
+        [taskStopId, reqStop.value.id],
+        [taskApprovalId, reqApproval.value.id],
+      ] as const) {
+        await c.query(
+          'UPDATE managed_ticket_task SET pending_decision_id=$2, pending_decision_revision=1 WHERE id=$1',
+          [tid, rid],
+        )
+      }
+    })
+
+    let promotedId = ''
+    await withConsole(async (api) => {
+      // 1. 默认仅本次（不传 answer_scope）
+      const onceRes = await api(`/api/tickets/${taskOnceId}/decision`, {
+        request_id: reqOnce.value.id,
+        revision: 1,
+        option_id: 'option-1',
+        client_request_id: 'http-once-req-1',
+      })
+      expect(onceRes.status).toBe(200)
+      const onceJson = (await onceRes.json()) as {
+        ok: boolean
+        applied_scope: string
+        promotion_status: string
+      }
+      expect(onceJson.ok).toBe(true)
+      expect(onceJson.applied_scope).toBe('this_time_only')
+      expect(onceJson.promotion_status).toBe('not_requested')
+
+      // 2. 尝试对 approval/受保护路径请求提升：严格返回 403 且任务仍停在 WAITING_HUMAN
+      const forbiddenRes = await api(`/api/tickets/${taskApprovalId}/decision`, {
+        request_id: reqApproval.value.id,
+        revision: 1,
+        option_id: 'option-1',
+        answer_scope: 'promote_same_scope',
+      })
+      expect(forbiddenRes.status).toBe(403)
+
+      // 3. stop_and_wait 仅执行约定取消停止，不得提升规则
+      const stopRes = await api(`/api/tickets/${taskStopId}/decision`, {
+        request_id: reqStop.value.id,
+        revision: 1,
+        option_id: 'option-2',
+        client_request_id: 'http-stop-1',
+      })
+      expect(stopRes.status).toBe(200)
+      const stopJson = (await stopRes.json()) as { task_status: string; promotion_status: string }
+      expect(stopJson.task_status).toBe('CANCELLED')
+      expect(stopJson.promotion_status).toBe('not_requested')
+
+      // 4. promote_same_scope + exclude 极性：幂等重放 200 idempotent_replay=true，不同客户端并发返回 409
+      const promoteRes = await api(`/api/tickets/${taskExcludeId}/decision`, {
+        request_id: reqExclude.value.id,
+        revision: 1,
+        option_id: 'option-2',
+        answer_scope: 'promote_same_scope',
+        rule_polarity: 'exclude',
+        excluded_option_id: 'option-1',
+        statement: '本项目导出一律不用旧格式 CSV',
+        client_request_id: 'http-excl-1',
+      })
+      expect(promoteRes.status).toBe(200)
+      const promoteJson = (await promoteRes.json()) as {
+        applied_scope: string
+        promotion_status: string
+        promoted_decision?: { id: string }
+      }
+      expect(promoteJson.applied_scope).toBe('promote_same_scope')
+      expect(promoteJson.promotion_status).toBe('promoted')
+      promotedId = promoteJson.promoted_decision?.id ?? ''
+      expect(promotedId).not.toBe('')
+
+      const replayRes = await api(`/api/tickets/${taskExcludeId}/decision`, {
+        request_id: reqExclude.value.id,
+        revision: 1,
+        option_id: 'option-2',
+        answer_scope: 'promote_same_scope',
+        rule_polarity: 'exclude',
+        excluded_option_id: 'option-1',
+        client_request_id: 'http-excl-1',
+      })
+      expect(replayRes.status).toBe(200)
+      const replayJson = (await replayRes.json()) as { idempotent_replay?: boolean }
+      expect(replayJson.idempotent_replay).toBe(true)
+
+      const conflictRes = await api(`/api/tickets/${taskExcludeId}/decision`, {
+        request_id: reqExclude.value.id,
+        revision: 1,
+        option_id: 'option-1',
+        client_request_id: 'http-excl-other-client',
+      })
+      expect(conflictRes.status).toBe(409)
+
+      // 5. GET /api/repos/:id/decisions 查询台账原话与排除项
+      const listRes = await api(`/api/repos/${repoId}/decisions?activeOnly=1`)
+      expect(listRes.status).toBe(200)
+      const listJson = (await listRes.json()) as {
+        decisions: Array<{
+          status: string
+          polarity: string
+          target_option_text: string
+          decision: { id: string; statement: string }
+          source_trace: { question: string | null }
+        }>
+      }
+      expect(listJson.decisions).toHaveLength(1)
+      expect(listJson.decisions[0]?.decision.id).toBe(promotedId)
+      expect(listJson.decisions[0]?.polarity).toBe('exclude')
+      expect(listJson.decisions[0]?.target_option_text).toBe('旧格式 CSV')
+      expect(listJson.decisions[0]?.source_trace.question).toBe('导出默认格式选哪种？')
+
+      // 6. CLI rule-list 与 Web 返回一致，随后通过 Web revoke 并用 CLI rule-list 全量核验撤销历史
+      const cliOut = vi.spyOn(console, 'log').mockImplementation(() => {})
+      try {
+        await managedMain(['rule-list', '--project', repoId, '--active-only'])
+        const parsed = JSON.parse(String(cliOut.mock.calls[0]?.[0])) as Array<{
+          decision: { id: string }
+          status: string
+        }>
+        expect(parsed.map((d) => d.decision.id)).toEqual([promotedId])
+      } finally {
+        cliOut.mockRestore()
+      }
+
+      const revokeRes = await api(`/api/repos/${repoId}/decisions/${promotedId}/revoke`, {
+        reason: '控制台撤销确认',
+        owner: 'owner',
+      })
+      expect(revokeRes.status).toBe(200)
+
+      const activeAfterRevoke = await api(`/api/repos/${repoId}/decisions?activeOnly=1`)
+      const activeJson = (await activeAfterRevoke.json()) as { decisions: unknown[] }
+      expect(activeJson.decisions).toHaveLength(0)
+
+      const cliAfterOut = vi.spyOn(console, 'log').mockImplementation(() => {})
+      try {
+        await managedMain(['rule-list', '--project', repoId])
+        const allParsed = JSON.parse(String(cliAfterOut.mock.calls[0]?.[0])) as Array<{
+          decision: { id: string }
+          status: string
+          change_history: Array<{ change_type: string }>
+        }>
+        expect(allParsed[0]?.status).toBe('revoked')
+        expect(allParsed[0]?.change_history.some((c) => c.change_type === 'revoked')).toBe(true)
+      } finally {
+        cliAfterOut.mockRestore()
+      }
+
+      // 7. mode=override + promote_same_scope 成功写入规则，且同 client_request_id 在旧 revision(SUPERSEDED) 重放幂等
+      const overridePromoteRes = await api(`/api/tickets/${taskOnceId}/decision`, {
+        request_id: reqOnce.value.id,
+        revision: 1,
+        option_id: 'option-2',
+        mode: 'override',
+        reason: '改用长期规则 GBK',
+        answer_scope: 'promote_same_scope',
+        client_request_id: 'http-override-promote-1',
+      })
+      expect(overridePromoteRes.status).toBe(200)
+      const overridePromoteJson = (await overridePromoteRes.json()) as {
+        applied_scope: string
+        promotion_status: string
+        promoted_decision?: { id: string; decision_key: string; selected_option_id: string }
+      }
+      expect(overridePromoteJson.applied_scope).toBe('promote_same_scope')
+      expect(overridePromoteJson.promotion_status).toBe('promoted')
+      expect(overridePromoteJson.promoted_decision?.decision_key).toBe('http.once.pref')
+      expect(overridePromoteJson.promoted_decision?.selected_option_id).toBe('option-2')
+
+      const overrideReplayRes = await api(`/api/tickets/${taskOnceId}/decision`, {
+        request_id: reqOnce.value.id,
+        revision: 1,
+        option_id: 'option-2',
+        mode: 'override',
+        reason: '改用长期规则 GBK',
+        answer_scope: 'promote_same_scope',
+        client_request_id: 'http-override-promote-1',
+      })
+      expect(overrideReplayRes.status).toBe(200)
+      const overrideReplayJson = (await overrideReplayRes.json()) as { idempotent_replay?: boolean }
+      expect(overrideReplayJson.idempotent_replay).toBe(true)
+    })
   })
 })
