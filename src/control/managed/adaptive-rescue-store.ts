@@ -70,6 +70,7 @@ import {
   toIsoString,
 } from './ticket-store.js'
 import { inspectTicketWorktree } from './ticket-workspace.js'
+import { reconcilePausedRootVerificationWorkflowsInTx } from './workflow-root-verification.js'
 import {
   assertManagedWorkflowStatusTransition,
   isolateWorkflowNodeOnNonBusinessExitInTx,
@@ -2087,6 +2088,25 @@ export async function reconcileReplanAndAdaptiveWaits(
       action: 'owner_budget_resumed',
       status: wokeWf.status,
       detail: `所有者总预算已放宽或足够继续，工作流自动恢复 ${wokeWf.status}`,
+    }
+  }
+
+  // 5. 根验证基础设施暂障退避到期与旧版 ROOT_DELTA_REPAIR_LIMIT 全归档滞留单确定性唤醒（#547）
+  if (options.taskId === undefined) {
+    const wokeRootWf = await asRole('keel_control', (c) =>
+      reconcilePausedRootVerificationWorkflowsInTx(c, now, {
+        ...(options.repoId === undefined ? {} : { repoId: options.repoId }),
+      }),
+    )
+    if (wokeRootWf !== null) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: wokeRootWf.workflowId,
+        workflowId: wokeRootWf.workflowId,
+        action: wokeRootWf.action,
+        status: wokeRootWf.status,
+        detail: wokeRootWf.detail,
+      }
     }
   }
 
