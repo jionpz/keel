@@ -37,7 +37,8 @@
         "required": ["id", "text"],
         "properties": {
           "id": {"type": "string", "minLength": 1, "maxLength": 100},
-          "text": {"type": "string", "minLength": 1, "maxLength": 4000}
+          "text": {"type": "string", "minLength": 1, "maxLength": 4000},
+          "control_effect": {"enum": ["business_choice", "approve_once", "stop_and_wait"]}
         }
       }
     },
@@ -75,7 +76,8 @@
           "minItems": 1,
           "uniqueItems": true,
           "items": {"enum": ["*", "reversible", "partially_reversible", "irreversible"]}
-        }
+        },
+        "polarity": {"enum": ["select", "exclude"]}
       }
     },
     "source_type": {"enum": ["owner_confirmed", "imported_candidate", "policy_default"]},

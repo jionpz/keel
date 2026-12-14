@@ -29,6 +29,7 @@ import {
   type ParallelScopeConflict,
   type ParallelTaskScope,
 } from './escalation-policy.js'
+import type { DecisionOptionControlEffect } from './policy-store.js'
 import { listDelegationPoliciesInTx } from './policy-store.js'
 import { inheritWorkflowObligationLedgerInTx } from './requirement-obligations.js'
 import { ticketEvent } from './ticket-store.js'
@@ -486,6 +487,10 @@ export function extractCandidateScopePaths(
 export interface PreparedScopeExpansionDecision {
   readonly question: string
   readonly options: readonly string[]
+  readonly optionSpecs: ReadonlyArray<{
+    readonly text: string
+    readonly control_effect: DecisionOptionControlEffect
+  }>
   readonly constraints: readonly string[]
   readonly expandable: boolean
   readonly repoFollowupEligible?: boolean
@@ -623,11 +628,16 @@ export async function prepareScopeExpansionDecisionInTx(
         nonExpansionAlternatives.length > 0
           ? nonExpansionAlternatives.slice(0, 8)
           : [fallbackContinue]
+      const options = ['停止并等待人工处理（并行写冲突）', ...secondary]
       return {
         question:
           `${input.question}\n\n控制面核验：目标路径 [${addedPaths.join(', ')}] 与活跃并行任务 [${conflictSummary}] ` +
           '写入范围存在重叠冲突，受并行写隔离约束禁止自动扩圈，需由人工协调后处理。',
-        options: ['停止并等待人工处理（并行写冲突）', ...secondary],
+        options,
+        optionSpecs: [
+          { text: '停止并等待人工处理（并行写冲突）', control_effect: 'stop_and_wait' },
+          ...secondary.map((text) => ({ text, control_effect: 'business_choice' as const })),
+        ],
         constraints: [
           'scope_expansion:parallel_write_conflict',
           `parallel_write_conflicts:${JSON.stringify(conflicts)}`,
@@ -643,12 +653,14 @@ export async function prepareScopeExpansionDecisionInTx(
       nonExpansionAlternatives.length > 0
         ? nonExpansionAlternatives.slice(0, 8)
         : [fallbackContinue]
+    const primaryOption = `批准将当前节点 scope_paths 扩展至 [${addedPaths.join(', ')}] 并继续执行`
     return {
       question: input.question,
-      options: [
-        `批准将当前节点 scope_paths 扩展至 [${addedPaths.join(', ')}] 并继续执行`,
-        ...secondary,
-        '停止并等待人工处理',
+      options: [primaryOption, ...secondary, '停止并等待人工处理'],
+      optionSpecs: [
+        { text: primaryOption, control_effect: 'approve_once' },
+        ...secondary.map((text) => ({ text, control_effect: 'business_choice' as const })),
+        { text: '停止并等待人工处理', control_effect: 'stop_and_wait' },
       ],
       constraints: [
         'scope_expansion:expandable',
@@ -688,14 +700,16 @@ export async function prepareScopeExpansionDecisionInTx(
           nonExpansionAlternatives.length > 0
             ? nonExpansionAlternatives.slice(0, 8)
             : [fallbackContinue]
+        const primaryFollowup = `提出受控跨工作流技术扩圈子流程（范围 [${outsideWorkflow.join(', ')}]）并暂停当前工单等待衔接`
         return {
           question:
             `${input.question}\n\n控制面核验：路径 [${outsideWorkflow.join(', ')}] 超出当前工作流图，但已落入所有者预授权的 ` +
             `repo.default_scope_paths=[${repoDefaultScopes.join(', ')}] 且无并行写冲突；可提出受控后续子工作流继续交付。`,
-          options: [
-            `提出受控跨工作流技术扩圈子流程（范围 [${outsideWorkflow.join(', ')}]）并暂停当前工单等待衔接`,
-            ...secondary,
-            '停止并等待人工处理',
+          options: [primaryFollowup, ...secondary, '停止并等待人工处理'],
+          optionSpecs: [
+            { text: primaryFollowup, control_effect: 'approve_once' },
+            ...secondary.map((text) => ({ text, control_effect: 'business_choice' as const })),
+            { text: '停止并等待人工处理', control_effect: 'stop_and_wait' },
           ],
           constraints: [
             'scope_expansion:repo_followup_eligible',
@@ -731,9 +745,14 @@ export async function prepareScopeExpansionDecisionInTx(
   const secondary =
     nonExpansionAlternatives.length > 0 ? nonExpansionAlternatives.slice(0, 8) : [fallbackContinue]
 
+  const stopLead = '停止当前工单，调整仓库或工作流 scope_paths 后重新派单（推荐）'
   return {
     question: `${input.question}\n\n${boundaryNotice}`,
-    options: ['停止当前工单，调整仓库或工作流 scope_paths 后重新派单（推荐）', ...secondary],
+    options: [stopLead, ...secondary],
+    optionSpecs: [
+      { text: stopLead, control_effect: 'stop_and_wait' },
+      ...secondary.map((text) => ({ text, control_effect: 'business_choice' as const })),
+    ],
     constraints: [
       parallelConflicts.length > 0
         ? 'scope_expansion:parallel_write_conflict'
