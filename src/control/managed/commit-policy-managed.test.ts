@@ -485,7 +485,7 @@ describe('managed 分支提交规范闭环与合并提交模板校验 (#247)', (
     await runActionGatewayOnce(actionDeps)
     expect(gateway.mergeCalls).toHaveLength(1)
     expect(gateway.mergeCalls[0]?.commitTitle).toBe('feat(control): add template support (#247)')
-    expect(gateway.mergeCalls[0]?.commitMessage).toBe('Closes #247 · PR #77')
+    expect(gateway.mergeCalls[0]?.commitMessage).toBe('Refs #247 · PR #77')
     const mergedTask = await getManagedTicket(taskId)
     expect(mergedTask.ok && mergedTask.value.status).toBe('MERGED')
   })

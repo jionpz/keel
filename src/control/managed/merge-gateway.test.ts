@@ -32,9 +32,11 @@ import { GitCliPushGateway } from '../../fact/git-push.js'
 import type { DelegationPolicyVersion, JstackRoutePackage } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import { drainIssueWriteback } from '../issue-writeback.js'
 import { reconcileAction, runActionGatewayOnce } from './action-gateway.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { recordDelegationPolicy, revokeDelegationPolicy } from './decision-store.js'
+import { extractStageObligationSnapshot } from './requirement-obligations.js'
 import { pauseManagedTicket } from './ticket-control.js'
 import { getManagedTicket, type ManagedTicketWorker } from './ticket-runtime.js'
 import { diffDigest } from './ticket-workspace.js'
@@ -978,5 +980,183 @@ describe('T1 可选加审档（elevated_review）与改名/重读门禁', () => 
     if (!intercepted.ok) return
     expect(intercepted.value?.status).toBe('BLOCKED')
     expect(remoteRename.gateway.mergeCalls).toHaveLength(0)
+  })
+
+  it('#545 merged+comment_and_close 在根组合验收失败时绝不写回或关闭原单，补齐修复并在根 DONE 结算后才唯一关闭一次', async () => {
+    const ctx = await setupZeroTouchWorkflow({
+      files: { 'src/feature.ts': 'export const feature = 1\n' },
+      heterogeneousReview: true,
+    })
+
+    // 1. merged 模式下推送生成的 PR 正文只能包含 Refs 引用，绝不能用 Closes 提前关单
+    expect(ctx.gateway.createCalls).toHaveLength(1)
+    expect(ctx.gateway.createCalls[0]?.body).toContain('Refs acme/widget#234')
+    expect(ctx.gateway.createCalls[0]?.body).not.toContain('Closes')
+
+    // 2. 首轮自动合并后进入 verifyRootIntegration：即使在钩子内部立即清空 issue_delivery，也绝不能出现 state=DONE/merged 回写或关单调用
+    const firstMerge = await runActionGatewayOnce(ctx.actionDeps)
+    expect(firstMerge.ok && firstMerge.value?.status).toBe('SUCCEEDED')
+
+    const issueComments: string[] = []
+    const closeCalls: Array<{ readonly issueNumber: number; readonly reason: string }> = []
+    const issueGw = {
+      async listIssueComments() {
+        return ok({ comments: [], truncated: false })
+      },
+      async issueActor() {
+        return ok('keel-bot')
+      },
+      async createIssueComment(_remote: string, _num: number, body: string) {
+        issueComments.push(body)
+        return ok({ id: 900 + issueComments.length, body, author: 'keel-bot', createdAt: LATER })
+      },
+      async closeIssue(_remote: string, issueNumber: number, reason: 'completed' | 'not_planned') {
+        closeCalls.push({ issueNumber, reason })
+        return ok(undefined)
+      },
+    }
+
+    let rootVerifyAttempt = 0
+    let mergedRowsDuringFailedRootVerify = -1
+    const baseRun = ctx.worker.run
+    const customRun: ManagedWorkflowWorker['run'] = async (input) => {
+      if (input.stage === 'execute' && input.package.ticket.id.includes('DELTA')) {
+        const filePath = join(input.workspace_path, 'src', 'repair.ts')
+        await mkdir(dirname(filePath), { recursive: true })
+        await writeFile(filePath, 'export const repaired = true\n')
+        await git(input.workspace_path, 'add', 'src/repair.ts')
+        await git(input.workspace_path, 'commit', '-m', 'fix: add missing integration file')
+        const commit = await git(input.workspace_path, 'rev-parse', 'HEAD')
+        return {
+          ok: true,
+          value: {
+            usage: { tokens_in: 10, tokens_out: 10, cost_usd: 0.001, cost_basis: 'billed' },
+            output: {
+              schema_version: '1.0',
+              stage: 'execute',
+              status: 'completed',
+              summary: 'added repair file',
+              commit,
+              worktree_head: commit,
+            } as never,
+          },
+        }
+      }
+      if (input.stage === 'verify' && input.package.ticket.id.includes('DELTA')) {
+        const res = await baseRun(input)
+        if (!res.ok) return res
+        const snap = extractStageObligationSnapshot(input.context)
+        if (snap.obligations.length === 0) return res
+        const out = res.value.output as unknown as Record<string, unknown>
+        return {
+          ok: true,
+          value: {
+            ...res.value,
+            output: {
+              ...out,
+              obligation_verifications: snap.obligations.map((o) => ({
+                obligation_id: o.obligation_id,
+                status: 'satisfied',
+                basis: `verified ${o.obligation_id} after delta repair`,
+                check_commands: ['pnpm test'],
+              })),
+            } as never,
+          },
+        }
+      }
+      return baseRun(input)
+    }
+    const origSelectStage = ctx.worker.selectStage
+    const repairableWorker: ManagedWorkflowWorker = {
+      ...ctx.worker,
+      run: customRun,
+      ...(origSelectStage === undefined
+        ? {}
+        : {
+            selectStage: (stage) => {
+              const chosen = origSelectStage(stage)
+              return stage === 'execute' || stage === 'verify'
+                ? { ...chosen, run: customRun }
+                : chosen
+            },
+          }),
+      verifyRootIntegration: async () => {
+        rootVerifyAttempt += 1
+        if (rootVerifyAttempt === 1) {
+          const rows = await asRole('keel_control', (c) =>
+            c.query<{ id: string }>(
+              `SELECT id FROM issue_delivery WHERE managed_workflow_id=$1 AND event_name='merged'`,
+              [ctx.workflowId],
+            ),
+          )
+          mergedRowsDuringFailedRootVerify = rows.rowCount ?? 0
+          await drainIssueWriteback(issueGw, LATER, { workflowId: ctx.workflowId })
+          return err(makeError('STAGE_GATE_FAILED', '组合集成检查未通过，需触发 delta-repair-r1'))
+        }
+        return ok(undefined)
+      },
+    }
+
+    // 触发归档与根验收：返回失败并派生 delta-repair-r1，工作流保持 READY
+    const failedRootTick = await tickManagedWorkflow(repairableWorker, ctx.workflowId)
+    expect(failedRootTick.ok).toBe(true)
+    if (!failedRootTick.ok) return
+    expect(failedRootTick.value?.status).toBe('READY')
+    expect(failedRootTick.value?.nodeKey).toBe('delta-repair-r1')
+    expect(mergedRowsDuringFailedRootVerify).toBe(0)
+    expect(closeCalls).toHaveLength(0)
+    expect(issueComments.some((b) => b.includes('event=merged'))).toBe(false)
+
+    // 3. 运行 delta-repair-r1 到 WAITING_GATEWAY -> push -> check -> merge -> 第二次根验收 PASSED + DONE
+    ctx.gateway.prNumber = 43
+    ctx.gateway.prUrl = 'https://github.com/acme/widget/pull/43'
+    ctx.gateway.merged = false
+    ctx.gateway.mergeSha = null
+    for (let i = 0; i < 8; i += 1) {
+      const step = await tickManagedWorkflow(repairableWorker, ctx.workflowId)
+      expect(step.ok).toBe(true)
+      if (step.ok && (step.value?.status === 'PAUSED' || step.value?.status === 'FAILED')) {
+        throw new Error(
+          `delta repair paused unexpectedly: ${step.value.error ?? step.value.status}`,
+        )
+      }
+      if (step.ok && step.value?.status === 'WAITING_GATEWAY') break
+    }
+    const pushDelta = await runActionGatewayOnce(ctx.actionDeps)
+    expect(pushDelta.ok && pushDelta.value?.status).toBe('SUCCEEDED')
+    const deltaTaskRow = await asRole(
+      'keel_control',
+      async (c) =>
+        (
+          await c.query<{ id: string; worktree_path: string }>(
+            `SELECT t.id, t.worktree_path FROM managed_workflow_node n
+           JOIN managed_ticket_task t ON t.id = n.ticket_task_id
+           WHERE n.workflow_id=$1 AND n.node_key='delta-repair-r1' ORDER BY n.graph_version DESC LIMIT 1`,
+            [ctx.workflowId],
+          )
+        ).rows[0],
+    )
+    ctx.gateway.headSha = await git(deltaTaskRow!.worktree_path, 'rev-parse', 'HEAD')
+    expect(await runCheckGatewayOnce({ checks: ctx.gateway, now: () => LATER })).toMatchObject({
+      ok: true,
+      value: { status: 'READY' },
+    })
+    expect(await runActionGatewayOnce(ctx.actionDeps)).toMatchObject({
+      ok: true,
+      value: { status: 'SUCCEEDED' },
+    })
+
+    const settledDone = await tickManagedWorkflow(repairableWorker, ctx.workflowId)
+    expect(settledDone.ok && settledDone.value?.status).toBe('DONE')
+
+    await drainIssueWriteback(issueGw, LATER, { workflowId: ctx.workflowId })
+    expect(closeCalls).toEqual([{ issueNumber: 234, reason: 'completed' }])
+    const mergedComments = issueComments.filter((b) => b.includes('event=merged'))
+    expect(mergedComments).toHaveLength(1)
+    expect(mergedComments[0]).toContain('PR #43')
+
+    // 重复调用 drain 不再发第二条评论或第二次关闭
+    await drainIssueWriteback(issueGw, LATER, { workflowId: ctx.workflowId })
+    expect(closeCalls).toHaveLength(1)
   })
 })

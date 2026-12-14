@@ -61,6 +61,11 @@ export interface WorkflowNodeReference {
   readonly workflow_scope_paths: readonly string[]
   readonly acceptance: readonly string[]
   readonly external_issue: string | null
+  readonly node_external_issue?: string | null
+  readonly workflow_external_issue?: string | null
+  readonly parent_workflow_id?: string | null
+  readonly workflow_completion_target?: 'branch_ready' | 'pr_ready' | 'merged'
+  readonly graph_node_count?: number
 }
 
 export function scopeAllows(scope: string, path: string): boolean {
@@ -304,7 +309,21 @@ export async function workflowNodeForTicketInTx(
     `SELECT n.id,n.workflow_id,n.graph_version,n.node_key,n.ticket_id,n.scope_paths,n.acceptance,
        g.plan->>'route_size' AS route_size,
        w.scope_paths AS workflow_scope_paths,
-       COALESCE(w.external_issue,n.external_issue) AS external_issue
+       COALESCE(n.external_issue,w.external_issue) AS external_issue,
+       n.external_issue AS node_external_issue,
+       w.external_issue AS workflow_external_issue,
+       (
+         SELECT NULLIF(b.payload->>'parentWorkflowId', '')
+         FROM managed_workflow_event b
+         WHERE b.workflow_id=w.id AND b.type='ManagedWorkflowBound'
+         ORDER BY b.seq ASC LIMIT 1
+       ) AS parent_workflow_id,
+       w.completion_target AS workflow_completion_target,
+       (
+         SELECT count(*)::int
+         FROM managed_workflow_node n2
+         WHERE n2.workflow_id=n.workflow_id AND n2.graph_version=n.graph_version
+       ) AS graph_node_count
      FROM managed_workflow_node n
      JOIN managed_workflow w ON w.id=n.workflow_id
      JOIN managed_workflow_graph g ON g.workflow_id=n.workflow_id AND g.version=n.graph_version

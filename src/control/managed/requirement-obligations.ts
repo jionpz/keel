@@ -988,7 +988,18 @@ export async function listCommittedTreeFiles(
   try {
     const res = await runExecFile(
       'git',
-      ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', workspacePath, 'ls-tree', '-rz', '--name-only', commitSha],
+      [
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-C',
+        workspacePath,
+        'ls-tree',
+        '-rz',
+        '--name-only',
+        commitSha,
+      ],
       {
         encoding: 'utf8',
         timeout: 15_000,
@@ -1000,7 +1011,12 @@ export async function listCommittedTreeFiles(
         },
       },
     )
-    return new Set(res.stdout.split('\0').map((s) => s.trim()).filter(Boolean))
+    return new Set(
+      res.stdout
+        .split('\0')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    )
   } catch {
     return null
   }
@@ -1133,7 +1149,7 @@ export async function validateStageObligationVerifications(input: {
       if (executedPassingCommands.size === 0) {
         return err(
           makeError(
-            'VERIFICATION_EVIDENCE_MISSING',
+            'STAGE_GATE_FAILED',
             `verify 对需求 ${entry.obligation_id} 声明 satisfied，但缺少通过的检查命令证据`,
           ),
         )
@@ -1143,7 +1159,9 @@ export async function validateStageObligationVerifications(input: {
           const trimmed = cmd.trim()
           return (
             executedPassingCommands.has(trimmed) ||
-            [...executedPassingCommands].some((execCmd) => execCmd === trimmed || execCmd.includes(trimmed))
+            [...executedPassingCommands].some(
+              (execCmd) => execCmd === trimmed || execCmd.includes(trimmed),
+            )
           )
         })
         if (!allMatched) {
@@ -1205,9 +1223,7 @@ export function collectTransitiveDependentNodeIds(
   let changed = true
   while (changed) {
     changed = false
-    const affectedKeys = new Set(
-      nodes.filter((n) => affected.has(n.id)).map((n) => n.node_key),
-    )
+    const affectedKeys = new Set(nodes.filter((n) => affected.has(n.id)).map((n) => n.node_key))
     for (const node of nodes) {
       if (affected.has(node.id)) continue
       if (node.depends_on.some((depKey) => affectedKeys.has(depKey))) {
@@ -1491,8 +1507,7 @@ export async function recordObligationEvidenceInTx(
   const isDeltaNode = input.nodeKey.startsWith('delta-repair-r')
   const anyAssignedInLedger = current.obligations.some(
     (o) =>
-      o.status === 'ACTIVE' &&
-      (o.assigned_node_ids.length > 0 || o.assigned_node_keys.length > 0),
+      o.status === 'ACTIVE' && (o.assigned_node_ids.length > 0 || o.assigned_node_keys.length > 0),
   )
   const acceptedIds: string[] = []
   const rejectedStaleIds: string[] = []
@@ -1504,8 +1519,7 @@ export async function recordObligationEvidenceInTx(
     const hasExplicitAssignment =
       obl.assigned_node_ids.length > 0 || obl.assigned_node_keys.length > 0
     const assignedToThisNode =
-      obl.assigned_node_ids.includes(input.nodeId) ||
-      obl.assigned_node_keys.includes(input.nodeKey)
+      obl.assigned_node_ids.includes(input.nodeId) || obl.assigned_node_keys.includes(input.nodeKey)
     if (hasExplicitAssignment && !assignedToThisNode && !isDeltaNode) {
       return obl
     }

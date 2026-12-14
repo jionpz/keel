@@ -558,7 +558,9 @@ async function inspectWorkflow(c: PoolClient, ref: LocalRef): Promise<Managed | 
                         stage: o.satisfied_by.stage,
                         evidence_digest: o.satisfied_by.evidence_digest,
                         ledger_revision: o.satisfied_by.ledger_revision,
-                        ...(o.satisfied_by.basis === undefined ? {} : { basis: o.satisfied_by.basis }),
+                        ...(o.satisfied_by.basis === undefined
+                          ? {}
+                          : { basis: o.satisfied_by.basis }),
                         ...(o.satisfied_by.check_commands === undefined
                           ? {}
                           : { check_commands: o.satisfied_by.check_commands }),

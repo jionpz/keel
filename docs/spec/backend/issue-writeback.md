@@ -121,8 +121,9 @@ PR 评论回写复用 `issue_delivery`（`target_kind='pr'`，不触发 `closeIs
 
 - `accepted`（`ROUTING`）：`createManagedWorkflow` 绑定入库后入队，附带 Workflow ID。
 - `waiting_human`（`WAITING_HUMAN`）：`openDecisionRequestForTicket`、`acceptProposalInTx` 与 `escalateDecisionRequestInTx` 真正落入 `WAITING_HUMAN` 时入队，包含 `question`、编号列出的 `options`、可选 `rationale` 与 `requestId`。处于 `PROCESSING` 等待天问自动代决时不提前入队打扰。
-- `pr_opened`（`WAITING_GATEWAY`）：`insertCheckTarget` 创建并绑定 PR 后入队，包含 PR 编号与链接。
+- `pr_opened`（`WAITING_GATEWAY`）：`insertCheckTarget` 创建并绑定 PR 后入队，包含 PR 编号与链接。对 `merged`、多节点及子工作流中的根 Issue 引用在 PR 正文与合并提交消息中使用 `Refs #n`，仅独立子单（`node.external_issue`）与顶层单节点 `pr_ready` 保留 `Closes #n`。
 - `checks_passed`（`PR_READY`）：`finalizeCheckReady` 确认 required checks 全部通过后入队，包含 PR 编号、链接与 7 位提交短 SHA。
+- `merged`（`DONE`）：仅当根工作流全部叶子满足原单义务、完成根验证并权威结算为 `DONE` 时唯一入队（节点单独归档不触发 `merged` 关单）；`comment_and_close` 仓库附带 `close_reason='completed'`。投递前再次核验工作流仍处于 `DONE` 且最近 `ManagedWorkflowRootVerificationPassed` 与当前 `graph_version` / 义务账本 `ledger_revision` 一致，否则抑制外写；若前次关单已成功但网络回执丢失，重启后先检查远端 Issue 状态为 `closed` 时跳过重复 `closeIssue`。
 - `paused`（`PAUSED`）：`tickManagedWorkflow` 暂停时入队（含 `attempt` 与原因摘要去重键，避免同原因重复刷屏）。
 - `failed`（`FAILED`）：`tickManagedWorkflow` 失败或 `claimManagedWorkflow` 耗尽 `max_attempts` 时入队。
 - `cancelled`（`CANCELLED`）：`cancelManagedWorkflow` 取消工作流时入队。
@@ -134,7 +135,7 @@ PR 评论回写复用 `issue_delivery`（`target_kind='pr'`，不触发 `closeIs
 <!-- keel:v1 event=<event> workflow=<workflowId> state=<ManagedWorkflowStatus> -->
 ```
 
-与 legacy 的 `task=<taskId> state=S-...` 明确区分；即使仓库设置为 `comment_and_close`，`close_reason` 也固定为 `NULL`，由 PR 合并时的 `Closes #n` 负责关闭远端 issue。
+与 legacy 的 `task=<taskId> state=S-...` 明确区分；仅在根工作流 `completion_target='merged'` 权威结算 `DONE` 且仓库为 `comment_and_close` 时才带 `close_reason='completed'`，单节点 `pr_ready` 则继续由 PR `Closes #n` 在合入后关闭远端 issue。
 
 ### 投递解耦与审计事件
 

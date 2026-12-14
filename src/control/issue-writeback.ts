@@ -451,6 +451,77 @@ export async function drainIssueWriteback(
         }
       }
 
+      // 投递前二次核验：若 merged / 完成关单在投递时尚未达到权威 DONE 结算（或账本修订已领先于最近 PASSED 结论），抑制提前外写/关单
+      if (
+        row.target_kind === 'issue' &&
+        (row.event_name === 'merged' || row.close_reason === 'completed')
+      ) {
+        const wfRes = await client.query<{
+          status: string
+          completion_target: string
+          current_graph_version: number
+        }>(
+          'SELECT status, completion_target, current_graph_version FROM managed_workflow WHERE id=$1',
+          [row.managed_workflow_id],
+        )
+        const wfRow = wfRes.rows[0]
+        const passedRes = await client.query<{ payload: Record<string, unknown> }>(
+          `SELECT payload FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'
+           ORDER BY seq DESC LIMIT 1`,
+          [row.managed_workflow_id],
+        )
+        const passed = passedRes.rows[0]?.payload
+        const ledgerRes = await client.query<{ payload: Record<string, unknown> }>(
+          `SELECT payload FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowObligationLedgerUpdated'
+           ORDER BY seq DESC LIMIT 1`,
+          [row.managed_workflow_id],
+        )
+        const ledgerPayload = ledgerRes.rows[0]?.payload
+        const latestLedgerRev =
+          ledgerPayload !== undefined &&
+          typeof ledgerPayload.ledger_revision === 'number' &&
+          Number.isInteger(ledgerPayload.ledger_revision)
+            ? ledgerPayload.ledger_revision
+            : null
+        const passedGraphVer =
+          passed !== undefined && typeof passed.graph_version === 'number'
+            ? passed.graph_version
+            : null
+        const passedLedgerRev =
+          passed !== undefined && typeof passed.ledger_revision === 'number'
+            ? passed.ledger_revision
+            : null
+        const authoritativeDone =
+          wfRow?.status === 'DONE' &&
+          wfRow.completion_target === 'merged' &&
+          passed?.status === 'PASSED' &&
+          passedGraphVer === wfRow.current_graph_version &&
+          (latestLedgerRev === null || passedLedgerRev === latestLedgerRev)
+        if (!authoritativeDone) {
+          await client.query(
+            `UPDATE issue_delivery SET attempts=attempts+1, delivered_at=$2::timestamptz WHERE id=$1`,
+            [row.id, now],
+          )
+          await client.query(
+            `INSERT INTO managed_workflow_event(workflow_id,type,payload) VALUES ($1,$2,$3::jsonb)`,
+            [
+              row.managed_workflow_id,
+              'ManagedWorkflowWritebackApplied',
+              JSON.stringify({
+                kind: 'IssueWriteback',
+                event_name: row.event_name,
+                dedupe_key: row.dedupe_key,
+                comment_id: null,
+                suppressed_unsettled_root: true,
+              }),
+            ],
+          )
+          return true
+        }
+      }
+
       await client.query('UPDATE issue_delivery SET attempts=attempts+1 WHERE id=$1', [row.id])
       let commentId = row.comment_id === null ? null : Number(row.comment_id)
       let result: Result<unknown>
@@ -483,8 +554,18 @@ export async function drainIssueWriteback(
               row.target_kind === 'issue' &&
               row.close_reason !== null &&
               row.issue_writeback === 'comment_and_close'
-            )
-              result = await gateway.closeIssue(row.remote_url, row.issue_number, row.close_reason)
+            ) {
+              const alreadyClosed =
+                gateway.getIssue !== undefined
+                  ? await gateway
+                      .getIssue(row.remote_url, row.issue_number)
+                      .then((snap) => snap.ok && snap.value.state === 'closed')
+                      .catch(() => false)
+                  : false
+              result = alreadyClosed
+                ? { ok: true, value: undefined }
+                : await gateway.closeIssue(row.remote_url, row.issue_number, row.close_reason)
+            }
           }
         }
       } catch {

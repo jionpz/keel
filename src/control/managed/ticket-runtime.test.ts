@@ -248,6 +248,10 @@ async function bindWorkflowIssue(
   workflowSize?: 'L' | 'XL',
   workflowScopePaths: readonly string[] = scopePaths,
   acceptance: readonly string[] = ['fixture'],
+  options?: {
+    readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
+    readonly nodeExternalIssue?: string | null
+  },
 ): Promise<void> {
   const workflowId = randomUUID()
   const nodeId = randomUUID()
@@ -273,7 +277,7 @@ async function bindWorkflowIssue(
       `INSERT INTO managed_workflow(
         id,repo_id,package_digest,repo_config_digest,baseline_commit,worktree_root,
         request,scope_paths,external_issue,completion_target,status,current_graph_version
-      ) VALUES($1,$2,$3,$4,$5,$6,'fixture workflow',$8::jsonb,$7,'pr_ready','READY',1)`,
+      ) VALUES($1,$2,$3,$4,$5,$6,'fixture workflow',$8::jsonb,$7,$9,'READY',1)`,
       [
         workflowId,
         repoId,
@@ -283,6 +287,7 @@ async function bindWorkflowIssue(
         task.worktree_path,
         externalIssue,
         JSON.stringify(workflowScopePaths),
+        options?.completionTarget ?? 'pr_ready',
       ],
     )
     await c.query(
@@ -294,7 +299,7 @@ async function bindWorkflowIssue(
       `INSERT INTO managed_workflow_node(
         id,workflow_id,graph_version,node_key,ticket_id,external_issue,ticket_title,
         ticket_size,depends_on,scope_paths,acceptance,status,ticket_task_id
-      ) VALUES($1,$2,1,'ticket',$3,NULL,$4,'S','[]'::jsonb,$6::jsonb,
+      ) VALUES($1,$2,1,'ticket',$3,$8,$4,'S','[]'::jsonb,$6::jsonb,
         $7::jsonb,'RUNNING',$5)`,
       [
         nodeId,
@@ -304,6 +309,7 @@ async function bindWorkflowIssue(
         taskId,
         JSON.stringify(scopePaths),
         JSON.stringify(acceptance),
+        options?.nodeExternalIssue ?? null,
       ],
     )
   })
@@ -1382,6 +1388,40 @@ describe('managed ticket runtime', () => {
     expect(intent?.pr_body).toContain('## 交付证据')
     expect(intent?.pr_body).toContain('来源：managed-ticket-stage:')
     expect(intent?.pr_body).toContain(`Closes #129\n<!-- keel:v1 task=${taskId} -->`)
+  })
+
+  it('land 时对 merged 根单或带独立子单节点的 PR 使用 Refs 避免提前自动关闭根单', async () => {
+    const { repoId, root, taskId } = await seed()
+    // 赋予该节点独立子单 jionpz/keel#130 且将工作流置为 merged：PR 只能关闭独立子单 #130，根单 #129 写 Refs
+    await bindWorkflowIssue(
+      repoId,
+      taskId,
+      'jionpz/keel#129',
+      ['*'],
+      undefined,
+      ['*'],
+      ['fixture'],
+      {
+        completionTarget: 'merged',
+        nodeExternalIssue: 'jionpz/keel#130',
+      },
+    )
+    const worker = happyWorker(root)
+    for (let index = 0; index < 4; index++) {
+      const tick = await tickManagedTicket(worker, taskId)
+      expect(tick.ok).toBe(true)
+    }
+
+    const intent = (
+      await asRole('keel_control', (c) =>
+        c.query<{ pr_body: string }>('SELECT pr_body FROM managed_action_intent WHERE task_id=$1', [
+          taskId,
+        ]),
+      )
+    ).rows[0]
+    expect(intent?.pr_body).toContain('Closes #130')
+    expect(intent?.pr_body).toContain('Refs #129')
+    expect(intent?.pr_body).not.toContain('Closes #129')
   })
 
   it.each([

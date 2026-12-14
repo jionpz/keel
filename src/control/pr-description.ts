@@ -21,6 +21,13 @@ import {
 const ABSOLUTE_REF = /^([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)\/([A-Za-z0-9._-]+)#([1-9]\d*)$/
 const RELATIVE_REF = /^#([1-9]\d*)$/
 
+export type IssueReferenceClosingMode = 'closes' | 'refs'
+
+export interface IssueReferenceItem {
+  readonly ref: string
+  readonly closingMode?: IssueReferenceClosingMode
+}
+
 interface IssueReference {
   readonly key: string
   readonly line: string
@@ -37,7 +44,9 @@ function repoSlug(remoteUrl: string | null | undefined): { host: string; slug: s
 function issueReference(
   externalRef: string,
   sameRepo: { host: string; slug: string } | null,
+  closingMode: IssueReferenceClosingMode = 'closes',
 ): IssueReference | null {
+  const keyword = closingMode === 'refs' ? 'Refs' : 'Closes'
   const ref = externalRef.trim()
   if (/^https?:\/\//i.test(ref)) {
     const issue = parseIssueUrl(ref)
@@ -51,7 +60,7 @@ function issueReference(
       key: `${source.host}/${source.slug}#${number}`,
       line:
         sameHost && source.slug === sameRepo?.slug
-          ? `Closes #${number}`
+          ? `${keyword} #${number}`
           : `Refs ${sameHost ? `${source.slug}#${number}` : `https://${source.host}/${source.slug}/issues/${number}`}`,
     }
   }
@@ -60,7 +69,7 @@ function issueReference(
     if (sameRepo === null) return null
     const number = relative[1] as string
     if (!Number.isSafeInteger(Number(number))) return null
-    return { key: `${sameRepo.host}/${sameRepo.slug}#${number}`, line: `Closes #${number}` }
+    return { key: `${sameRepo.host}/${sameRepo.slug}#${number}`, line: `${keyword} #${number}` }
   }
 
   const absolute = ABSOLUTE_REF.exec(ref)
@@ -73,20 +82,25 @@ function issueReference(
   const key = `${sameRepo?.host ?? ''}/${slug.toLowerCase()}#${number}`
   return {
     key,
-    line: sameRepo?.slug === slug.toLowerCase() ? `Closes #${number}` : `Refs ${slug}#${number}`,
+    line:
+      sameRepo?.slug === slug.toLowerCase() ? `${keyword} #${number}` : `Refs ${slug}#${number}`,
   }
 }
 
 /** 把来源 issue 转成 PR 正文行；非法引用忽略，重复 external_ref 只保留一条。 */
 export function issueReferenceLines(
-  externalRefs: readonly string[],
+  externalRefs: readonly (string | IssueReferenceItem)[],
   remoteUrl: string | null | undefined,
+  defaultClosingMode: IssueReferenceClosingMode = 'closes',
 ): readonly string[] {
   const sameRepo = repoSlug(remoteUrl)
   const seen = new Set<string>()
   const lines: string[] = []
-  for (const externalRef of externalRefs) {
-    const parsed = issueReference(externalRef, sameRepo)
+  for (const entry of externalRefs) {
+    const externalRef = typeof entry === 'string' ? entry : entry.ref
+    const closingMode =
+      typeof entry === 'string' ? defaultClosingMode : (entry.closingMode ?? defaultClosingMode)
+    const parsed = issueReference(externalRef, sameRepo, closingMode)
     if (parsed === null || seen.has(parsed.key)) continue
     seen.add(parsed.key)
     lines.push(parsed.line)
@@ -101,9 +115,14 @@ export function prBodyWithIssueReferences(input: {
   readonly body: string
   readonly taskId: string
   readonly remoteUrl: string | null | undefined
-  readonly externalRefs: readonly string[]
+  readonly externalRefs: readonly (string | IssueReferenceItem)[]
+  readonly closingMode?: IssueReferenceClosingMode
 }): string {
-  const lines = issueReferenceLines(input.externalRefs, input.remoteUrl)
+  const lines = issueReferenceLines(
+    input.externalRefs,
+    input.remoteUrl,
+    input.closingMode ?? 'closes',
+  )
   if (lines.length === 0) return input.body
   return `${input.body.trimEnd()}\n\n${lines.join('\n')}\n<!-- keel:v1 task=${input.taskId} -->`
 }
@@ -230,7 +249,8 @@ export function pullRequestBody(input: {
   readonly taskId: string
   readonly sections: readonly PullRequestSection[]
   readonly remoteUrl: string | null | undefined
-  readonly externalRefs: readonly string[]
+  readonly externalRefs: readonly (string | IssueReferenceItem)[]
+  readonly closingMode?: IssueReferenceClosingMode
   /** 截断正文主体，引用与机器标记仍在截断之后追加。 */
   readonly maxBodyLength?: number
 }): string {
@@ -240,6 +260,7 @@ export function pullRequestBody(input: {
     taskId: input.taskId,
     remoteUrl: input.remoteUrl,
     externalRefs: input.externalRefs,
+    ...(input.closingMode === undefined ? {} : { closingMode: input.closingMode }),
   })
 }
 
@@ -334,12 +355,23 @@ export function ticketPrBody(input: {
   readonly stages: readonly ManagedTicketStageRecord[]
   readonly remoteUrl: string
   readonly externalIssue: string | null
+  readonly closingMode?: IssueReferenceClosingMode
+  readonly additionalRefs?: readonly IssueReferenceItem[]
 }): string {
+  const primaryRefs: readonly IssueReferenceItem[] =
+    input.externalIssue === null
+      ? []
+      : [
+          {
+            ref: input.externalIssue,
+            ...(input.closingMode === undefined ? {} : { closingMode: input.closingMode }),
+          },
+        ]
   return pullRequestBody({
     taskId: input.taskId,
     sections: managedPullRequestSections(input),
     remoteUrl: input.remoteUrl,
-    externalRefs: input.externalIssue === null ? [] : [input.externalIssue],
+    externalRefs: [...primaryRefs, ...(input.additionalRefs ?? [])],
     maxBodyLength: PULL_REQUEST_BODY_MAX_LENGTH,
   })
 }

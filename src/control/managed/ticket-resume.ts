@@ -1203,17 +1203,44 @@ export async function persistLandCompletionInTx(
         `base:${repoBinding.default_branch}`,
       ],
       pr_title: prTitle,
-      pr_body: ticketPrBody({
-        taskId: claim.task.id,
-        ticketId: claim.task.ticket_id,
-        ticketTitle: claim.task.ticket_title,
-        baselineCommit: claim.task.baseline_commit,
-        headCommit: head,
-        diffDigest: changedDiffDigest,
-        stages: stageRecords,
-        remoteUrl: repoBinding.remote_url,
-        externalIssue: workflowNode?.external_issue ?? null,
-      }),
+      pr_body: (() => {
+        const nodeIssue = workflowNode?.node_external_issue ?? null
+        const workflowIssue = workflowNode?.workflow_external_issue ?? null
+        const hasDistinctNodeIssue = nodeIssue !== null && nodeIssue !== workflowIssue
+        const singleTopLevelPrReady =
+          ticketPackage.completion_target === 'pr_ready' &&
+          (workflowNode?.graph_node_count ?? 1) <= 1 &&
+          (workflowNode?.parent_workflow_id ?? null) === null
+        if (hasDistinctNodeIssue) {
+          return ticketPrBody({
+            taskId: claim.task.id,
+            ticketId: claim.task.ticket_id,
+            ticketTitle: claim.task.ticket_title,
+            baselineCommit: claim.task.baseline_commit,
+            headCommit: head,
+            diffDigest: changedDiffDigest,
+            stages: stageRecords,
+            remoteUrl: repoBinding.remote_url,
+            externalIssue: nodeIssue,
+            closingMode: 'closes',
+            ...(workflowIssue === null
+              ? {}
+              : { additionalRefs: [{ ref: workflowIssue, closingMode: 'refs' as const }] }),
+          })
+        }
+        return ticketPrBody({
+          taskId: claim.task.id,
+          ticketId: claim.task.ticket_id,
+          ticketTitle: claim.task.ticket_title,
+          baselineCommit: claim.task.baseline_commit,
+          headCommit: head,
+          diffDigest: changedDiffDigest,
+          stages: stageRecords,
+          remoteUrl: repoBinding.remote_url,
+          externalIssue: workflowNode?.external_issue ?? null,
+          closingMode: singleTopLevelPrReady ? 'closes' : 'refs',
+        })
+      })(),
       ...(decision === undefined ? {} : { decision }),
       created_at: new Date().toISOString(),
     })

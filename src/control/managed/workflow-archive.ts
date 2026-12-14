@@ -16,7 +16,6 @@ import type { JstackRoutePackage, JstackRoutePlan } from '../../generated/manage
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { parseRepoVerification } from '../../shared/project-verification.js'
 import type { RepoElevatedReviewPolicy } from '../../shared/redline-policy.js'
-import { enqueueManagedWorkflowWriteback } from '../issue-writeback.js'
 import {
   type BoundPullRequest,
   checkGateMatchesEvidence,
@@ -811,7 +810,6 @@ async function archiveNode(
         handoff.check_gate !== null && typeof handoff.check_gate === 'object'
           ? (handoff.check_gate as Record<string, unknown>)
           : null
-      let boundPrUrl = remote?.url ?? null
       let boundPrNumber = remote?.number ?? null
       if (remoteTargetId !== null) {
         const [bound] = await listCheckEvidenceInTx(c, {
@@ -827,7 +825,6 @@ async function archiveNode(
           return err(
             makeError('STALE_EVIDENCE', 'archive 缺少与当前 PR、分支及提交匹配的持久 check 证据'),
           )
-        boundPrUrl = bound.target.pr_url
         boundPrNumber = bound.target.pr_number
         const repo = await c.query(
           `SELECT id FROM repo WHERE id=$1 AND remote_url=$2 AND default_branch=$3`,
@@ -989,24 +986,6 @@ async function archiveNode(
         ...(remote?.mergeSha ? { mergeSha: remote.mergeSha } : {}),
         targetDigest: target,
       })
-      if (
-        workflow.completion_target === 'merged' &&
-        remote?.mergeSha &&
-        boundPrNumber !== null &&
-        boundPrUrl !== null
-      ) {
-        await enqueueManagedWorkflowWriteback(c, {
-          workflowId: workflow.id,
-          event: 'merged',
-          state: 'DONE',
-          now: new Date().toISOString(),
-          pullRequest: { number: boundPrNumber, url: boundPrUrl },
-          mergeSha: remote.mergeSha,
-          ...(typeof mergeGate?.branch_deleted === 'boolean'
-            ? { branchDeleted: mergeGate.branch_deleted }
-            : {}),
-        })
-      }
       return ok(true)
     })
     if (!archived.ok && archived.error.kind !== 'CONFLICT' && remote?.disposition === 'MERGED')
