@@ -197,4 +197,129 @@ describe('project-decision-query', () => {
     expect(conflict.ok).toBe(false)
     if (!conflict.ok) expect(conflict.error.kind).toBe('CONFLICT')
   })
+
+  it('#553：两阶段检索不被无关 preference 规则挤出预算，且预算外冲突仍可检测并追踪审计字段', async () => {
+    const { repoId } = await seedRepoAndTicket()
+    const exactMatch = makeDecision(repoId, {
+      decision_key: 'ticket.e2e.style',
+      statement: 'E2E 文档使用中文',
+      selected_option_id: 'option-1',
+      options: [
+        { id: 'option-1', text: '使用中文' },
+        { id: 'option-2', text: '使用英文' },
+      ],
+      scope: {
+        decision_kinds: ['preference'],
+        actions: ['ticket_stage'],
+        resource_selectors: ['*'],
+        environments: ['local'],
+        reversibilities: ['reversible'],
+      },
+    })
+    const sameKeyDifferentEnv = makeDecision(repoId, {
+      decision_key: 'ticket.e2e.style',
+      version: 2,
+      statement: '生产环境使用英文',
+      selected_option_id: 'option-2',
+      scope: {
+        decision_kinds: ['preference'],
+        actions: ['ticket_stage'],
+        resource_selectors: ['*'],
+        environments: ['production'],
+        reversibilities: ['reversible'],
+      },
+    })
+    expect((await recordProjectDecision(exactMatch)).ok).toBe(true)
+    expect((await recordProjectDecision(sameKeyDifferentEnv)).ok).toBe(true)
+
+    for (let i = 1; i <= 20; i += 1) {
+      const unrelated = makeDecision(repoId, {
+        decision_key: `other.rule.${i}`,
+        statement: `其他排版偏好 ${i}：使用文档模板 ${i}`,
+        scope: {
+          decision_kinds: ['preference'],
+          actions: ['ticket_stage'],
+          resource_selectors: ['*'],
+          environments: ['local'],
+          reversibilities: ['reversible'],
+        },
+      })
+      expect((await recordProjectDecision(unrelated)).ok).toBe(true)
+    }
+
+    const res = await retrieveActiveProjectDecisions({
+      project_id: repoId,
+      query: 'E2E 文档使用哪种语言\nticket.e2e.style\n文档排版偏好',
+      decision_key: 'ticket.e2e.style',
+      kind: 'preference',
+      action_category: 'ticket_stage',
+      impact: {
+        environment: 'local',
+        reversibility: 'reversible',
+        affected_resources: ['fixture'],
+      },
+      options: [
+        { id: 'option-1', text: '使用中文' },
+        { id: 'option-2', text: '使用英文' },
+      ],
+      budget_entries: 8,
+      budget_tokens: 4000,
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.value.escalation_reason).toBeNull()
+    expect(res.value.required_decision_ids).toEqual([exactMatch.id])
+    expect(res.value.decision_ids).toContain(exactMatch.id)
+    expect(res.value.decision_ids).not.toContain(sameKeyDifferentEnv.id)
+    expect(res.value.used_entries).toBeLessThanOrEqual(8)
+    expect(res.value.omitted_count).toBeGreaterThan(0)
+    expect(res.value.omitted_reasons.length).toBeGreaterThan(0)
+    expect(res.value.has_conflict).toBe(false)
+
+    // 新增同作用域冲突决定，即使预算条数只有 1，仍全量检测到冲突并记录两条依据 ID
+    const conflicting = makeDecision(repoId, {
+      decision_key: 'ticket.e2e.style',
+      version: 3,
+      statement: 'E2E 文档改用英文',
+      selected_option_id: 'option-2',
+      options: [
+        { id: 'option-1', text: '使用中文' },
+        { id: 'option-2', text: '使用英文' },
+      ],
+      scope: {
+        decision_kinds: ['preference'],
+        actions: ['ticket_stage'],
+        resource_selectors: ['*'],
+        environments: ['local'],
+        reversibilities: ['reversible'],
+      },
+    })
+    expect((await recordProjectDecision(conflicting)).ok).toBe(true)
+
+    const conflictTight = await retrieveActiveProjectDecisions({
+      project_id: repoId,
+      query: 'E2E 文档使用哪种语言',
+      decision_key: 'ticket.e2e.style',
+      kind: 'preference',
+      action_category: 'ticket_stage',
+      impact: {
+        environment: 'local',
+        reversibility: 'reversible',
+        affected_resources: ['fixture'],
+      },
+      options: [
+        { id: 'option-1', text: '使用中文' },
+        { id: 'option-2', text: '使用英文' },
+      ],
+      budget_entries: 1,
+      budget_tokens: 4000,
+    })
+    expect(conflictTight.ok).toBe(true)
+    if (!conflictTight.ok) return
+    expect(conflictTight.value.has_conflict).toBe(true)
+    expect(conflictTight.value.conflicting_decision_ids).toEqual(
+      expect.arrayContaining([exactMatch.id, conflicting.id]),
+    )
+    expect(conflictTight.value.escalation_reason).not.toBeNull()
+  })
 })

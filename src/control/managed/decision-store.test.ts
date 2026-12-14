@@ -9,7 +9,9 @@ import type {
 } from '../../generated/managed.js'
 import { decisionRequestDigest } from './decision-protocol.js'
 import {
+  answerManagedTicketDecision,
   openDecisionRequestForTicket,
+  overrideManagedTicketDecision,
   publishDelegationPolicy,
   readDecisionResolution,
   recordDelegationPolicy,
@@ -576,5 +578,153 @@ describe('决策台账 store', () => {
       c.query('SELECT id FROM managed_project_decision WHERE id=$1', [explicit.id]),
     )
     expect(visible.rowCount).toBe(1)
+  })
+
+  it('#551：相反 owner_confirmed 决定存在时，仅引用相反 E1 委托策略的提案仍被升级人工', async () => {
+    const seed = await seedQuestion()
+    const req = await openRequest(seed)
+    const explicitEn = decision(seed.repoId, {
+      selected_option_id: 'option-2',
+      statement: '报告使用英文。',
+    })
+    const zhDefaultPolicy = policy(seed.repoId)
+    expect((await recordProjectDecision(explicitEn)).ok).toBe(true)
+    expect((await recordDelegationPolicy(zhDefaultPolicy)).ok).toBe(true)
+
+    const p = proposal(req, [{ kind: 'delegation_policy', id: zhDefaultPolicy.id, version: 1 }], {
+      answer_option_id: 'option-1',
+    })
+    const res = await submitAndResolve(req, p)
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.value.disposition).toBe('owner_required')
+    expect(res.value.answer).toBeUndefined()
+  })
+
+  it('#552：受信任 control_effect 区分业务继续与任务停止，must_stop 仅 approve_once 可放行', async () => {
+    const businessCases = [
+      '停止支持旧格式，继续实现新格式',
+      '继续实现新格式，停止支持旧格式',
+      '取消默认勾选',
+      '放弃旧接口，改用新接口',
+      'Drop legacy v1 format and implement v2',
+    ]
+
+    for (const label of businessCases) {
+      const seed = await seedQuestion()
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task
+           SET status='WAITING_HUMAN', pending_decision_revision=1
+           WHERE id=$1`,
+          [seed.taskId],
+        ),
+      )
+      const opened = await openDecisionRequestForTicket(
+        {
+          ...ticketDecisionInput(seed, '请选择兼容策略', [
+            '同时支持两种格式',
+            label,
+            '停止并等待人工处理',
+          ]),
+          option_specs: [
+            { text: '同时支持两种格式', control_effect: 'business_choice' },
+            { text: label, control_effect: 'business_choice' },
+            { text: '停止并等待人工处理', control_effect: 'stop_and_wait' },
+          ],
+          initial_status: 'WAITING_HUMAN',
+        },
+        NOW,
+      )
+      if (!opened.ok) throw new Error(opened.error.detail)
+      await asOwner((c) =>
+        c.query(`UPDATE managed_ticket_task SET pending_decision_id=$2 WHERE id=$1`, [
+          seed.taskId,
+          opened.value.id,
+        ]),
+      )
+      const answered = await answerManagedTicketDecision(opened.value.id, 1, 'option-2', NOW)
+      expect(answered.ok, label).toBe(true)
+      if (answered.ok) {
+        expect(answered.value.taskStatus).toBe('READY')
+      }
+
+      // 第三项显式绑定 stop_and_wait -> CANCELLED
+      const stopSeed = await seedQuestion()
+      await asOwner((c) =>
+        c.query(
+          `UPDATE managed_ticket_task SET status='WAITING_HUMAN', pending_decision_revision=1 WHERE id=$1`,
+          [stopSeed.taskId],
+        ),
+      )
+      const stopReq = await openDecisionRequestForTicket(
+        {
+          ...ticketDecisionInput(stopSeed, '请选择兼容策略', [
+            '同时支持两种格式',
+            label,
+            '停止并等待人工处理',
+          ]),
+          option_specs: [
+            { text: '同时支持两种格式', control_effect: 'business_choice' },
+            { text: label, control_effect: 'business_choice' },
+            { text: '停止并等待人工处理', control_effect: 'stop_and_wait' },
+          ],
+          initial_status: 'WAITING_HUMAN',
+        },
+        NOW,
+      )
+      if (!stopReq.ok) throw new Error(stopReq.error.detail)
+      await asOwner((c) =>
+        c.query(`UPDATE managed_ticket_task SET pending_decision_id=$2 WHERE id=$1`, [
+          stopSeed.taskId,
+          stopReq.value.id,
+        ]),
+      )
+      const stopAns = await answerManagedTicketDecision(stopReq.value.id, 1, 'option-3', NOW)
+      expect(stopAns.ok && stopAns.value.taskStatus).toBe('CANCELLED')
+    }
+
+    // must_stop 下仅有 approve_once 允许恢复 READY，stop_and_wait 与普通未授权文本保持 CANCELLED / override 兼容
+    const stopSeed = await seedQuestion()
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+         SET status='WAITING_HUMAN', pending_decision_revision=1, last_error='MUST_STOP'
+         WHERE id=$1`,
+        [stopSeed.taskId],
+      ),
+    )
+    const mustStopReq = await openDecisionRequestForTicket(
+      {
+        ...ticketDecisionInput(stopSeed, '确认是否继续高风险步骤？', [
+          '停止并等待人工处理（推荐）',
+          '批准本次继续（仅一次）',
+        ]),
+        option_specs: [
+          { text: '停止并等待人工处理（推荐）', control_effect: 'stop_and_wait' },
+          { text: '批准本次继续（仅一次）', control_effect: 'approve_once' },
+        ],
+        initial_status: 'WAITING_HUMAN',
+      },
+      NOW,
+    )
+    if (!mustStopReq.ok) throw new Error(mustStopReq.error.detail)
+    await asOwner((c) =>
+      c.query(`UPDATE managed_ticket_task SET pending_decision_id=$2 WHERE id=$1`, [
+        stopSeed.taskId,
+        mustStopReq.value.id,
+      ]),
+    )
+    const approved = await answerManagedTicketDecision(mustStopReq.value.id, 1, 'option-2', NOW)
+    expect(approved.ok && approved.value.taskStatus).toBe('READY')
+
+    const overridden = await overrideManagedTicketDecision(
+      mustStopReq.value.id,
+      1,
+      'option-1',
+      '改为停止等待',
+      '2026-11-11T00:05:00.000Z',
+    )
+    expect(overridden.ok && overridden.value.taskStatus).toBe('CANCELLED')
   })
 })
