@@ -14,6 +14,7 @@ import type {
   DecisionResolution,
   ProjectDecision,
 } from '../../generated/managed.js'
+import { evaluateApplicableProjectDecisions } from './decision-applicability.js'
 import { validateProjectDecision } from './decision-protocol.js'
 import { getDecisionRequest, recordProjectDecisionInTx } from './decision-store.js'
 
@@ -39,6 +40,7 @@ export interface RetrieveProjectDecisionsInput {
   readonly kind?: DecisionRequest['kind']
   readonly action_category?: string
   readonly impact?: DecisionRequest['impact']
+  readonly options?: DecisionRequest['options']
   readonly budget_entries?: number
   readonly budget_tokens?: number
 }
@@ -64,6 +66,12 @@ export interface ProjectDecisionRetrieval {
   readonly entries: readonly ProjectDecisionEntry[]
   readonly decision_ids: readonly string[]
   readonly referenced_decision_ids: readonly string[]
+  readonly required_decision_ids: readonly string[]
+  readonly auxiliary_decision_ids: readonly string[]
+  readonly omitted_count: number
+  readonly omitted_reasons: readonly string[]
+  readonly has_conflict: boolean
+  readonly conflicting_decision_ids: readonly string[]
   readonly escalation_reason: string | null
   readonly budget_entries: number
   readonly used_entries: number
@@ -150,6 +158,66 @@ function searchTerms(text: string): readonly string[] {
   ]
 }
 
+function detectFallbackConflicts(decisions: readonly ProjectDecision[]): readonly string[] {
+  const selectAnswers = new Map<string, ProjectDecision[]>()
+  const excludedIds = new Map<string, ProjectDecision[]>()
+  for (const d of decisions) {
+    const opt = d.options.find((o) => o.id === d.selected_option_id)
+    const sig = JSON.stringify([d.selected_option_id, opt?.text ?? ''])
+    if ((d.scope.polarity ?? 'select') === 'exclude') {
+      const list = excludedIds.get(d.selected_option_id) ?? []
+      list.push(d)
+      excludedIds.set(d.selected_option_id, list)
+    } else {
+      const list = selectAnswers.get(sig) ?? []
+      list.push(d)
+      selectAnswers.set(sig, list)
+    }
+  }
+  const conflictIds = new Set<string>()
+  if (selectAnswers.size > 1) {
+    for (const group of selectAnswers.values()) {
+      for (const d of group) conflictIds.add(d.id)
+    }
+  }
+  for (const [sig, group] of selectAnswers.entries()) {
+    const [optionId] = JSON.parse(sig) as [string, string]
+    const excluded = excludedIds.get(optionId)
+    if (excluded !== undefined && excluded.length > 0) {
+      for (const d of group) conflictIds.add(d.id)
+      for (const d of excluded) conflictIds.add(d.id)
+    }
+  }
+  return [...conflictIds]
+}
+
+function buildEntry(
+  d: ProjectDecision,
+  applicable: boolean,
+  exactKey: boolean,
+  matched: number,
+): ProjectDecisionEntry {
+  return {
+    decision_id: d.id,
+    decision_key: d.decision_key,
+    decision_version: d.version,
+    statement: d.statement,
+    selected_option_id: d.selected_option_id,
+    options: d.options,
+    scope: d.scope,
+    source_type: d.source_type,
+    source_ref: d.source_ref,
+    valid_from: d.valid_from,
+    ...(d.valid_until === undefined ? {} : { valid_until: d.valid_until }),
+    applicable,
+    match_reason: exactKey
+      ? 'exact_key'
+      : applicable
+        ? `scope_match(terms=${matched})`
+        : `keyword_match(terms=${matched})`,
+  }
+}
+
 function scoreAndSelect(
   decisions: readonly ProjectDecision[],
   input: RetrieveProjectDecisionsInput,
@@ -158,50 +226,103 @@ function scoreAndSelect(
   const budgetEntries = input.budget_entries ?? DEFAULT_BUDGET_ENTRIES
   const budgetTokens = input.budget_tokens ?? DEFAULT_BUDGET_TOKENS
   const terms = searchTerms(input.query)
+  const observedMs = Date.parse(observedAt)
 
-  const scored = decisions
-    .map((d) => {
-      const exactKey = input.decision_key !== undefined && d.decision_key === input.decision_key
-      const applicable = scopeMatches(d, input)
-      const haystack =
-        `${d.decision_key} ${d.statement} ${d.scope.actions.join(' ')} ${d.scope.resource_selectors.join(' ')}`.toLowerCase()
-      const matched = terms.filter((t) => haystack.includes(t)).length
-      const entry: ProjectDecisionEntry = {
-        decision_id: d.id,
-        decision_key: d.decision_key,
-        decision_version: d.version,
-        statement: d.statement,
-        selected_option_id: d.selected_option_id,
-        options: d.options,
-        scope: d.scope,
-        source_type: d.source_type,
-        source_ref: d.source_ref,
-        valid_from: d.valid_from,
-        ...(d.valid_until === undefined ? {} : { valid_until: d.valid_until }),
-        applicable,
-        match_reason: exactKey
-          ? 'exact_key'
-          : applicable
-            ? `scope_match(terms=${matched})`
-            : `keyword_match(terms=${matched})`,
-      }
-      const tokens = Math.ceil(JSON.stringify(entry).length / 4)
-      const critical = exactKey || (applicable && (matched > 0 || input.decision_key === undefined))
-      const score = (exactKey ? 1000 : 0) + (applicable ? 100 : 0) + matched * 10
-      return { entry, tokens, critical, score, version: d.version, id: d.id }
-    })
-    .filter((c) => c.score > 0 || decisions.length <= budgetEntries)
+  // 阶段 1：全量识别必须参与裁决的 owner_confirmed 决定，并在预算裁剪前完成冲突检测。
+  const evaluated = decisions.map((d) => {
+    const exactKey = input.decision_key !== undefined && d.decision_key === input.decision_key
+    const applicable = scopeMatches(d, input)
+    const haystack =
+      `${d.decision_key} ${d.statement} ${d.scope.resource_selectors.join(' ')}`.toLowerCase()
+    const matched = terms.filter((t) => haystack.includes(t)).length
+    const entry = buildEntry(d, applicable, exactKey, matched)
+    const tokens = Math.ceil(JSON.stringify(entry).length / 4)
+    const required =
+      d.source_type === 'owner_confirmed' &&
+      (input.decision_key !== undefined ? exactKey && applicable : applicable)
+    const score = (exactKey ? 1000 : 0) + (applicable ? 100 : 0) + matched * 10
+    return {
+      decision: d,
+      entry,
+      tokens,
+      required,
+      exactKey,
+      applicable,
+      matched,
+      score,
+      version: d.version,
+      id: d.id,
+    }
+  })
+
+  const requiredCandidates = evaluated
+    .filter((c) => c.required)
     .sort((a, b) => b.score - a.score || b.version - a.version || a.id.localeCompare(b.id))
 
-  const critical = scored.filter((c) => c.critical)
-  const criticalTokens = critical.reduce((sum, c) => sum + c.tokens, 0)
-  if (critical.length > budgetEntries || criticalTokens > budgetTokens) {
+  let hasConflict = false
+  let conflictingDecisionIds: readonly string[] = []
+  if (
+    input.options !== undefined &&
+    input.decision_key !== undefined &&
+    input.kind !== undefined &&
+    input.action_category !== undefined &&
+    input.impact !== undefined
+  ) {
+    const applicableEval = evaluateApplicableProjectDecisions(
+      {
+        schema_version: '1.0',
+        id: '00000000-0000-4000-8000-000000000000',
+        revision: 1,
+        idempotency_key: 'query-eval',
+        project_id: input.project_id,
+        repo_id: input.project_id,
+        decision_key: input.decision_key,
+        kind: input.kind,
+        question: input.query || input.decision_key,
+        options: input.options,
+        constraints: [],
+        missing_information: [],
+        impact: input.impact,
+        action_category: input.action_category,
+        input_digest: '0'.repeat(64),
+        status: 'OPEN',
+        created_at: observedAt,
+      },
+      decisions,
+      Number.isFinite(observedMs) ? observedMs : 0,
+    )
+    if (applicableEval.status === 'conflict') {
+      hasConflict = true
+      conflictingDecisionIds = applicableEval.conflictingDecisionIds
+    } else if (applicableEval.status === 'drifted') {
+      hasConflict = true
+      conflictingDecisionIds = applicableEval.driftedDecisionIds
+    }
+  } else {
+    const fallbackConflicts = detectFallbackConflicts(requiredCandidates.map((c) => c.decision))
+    if (fallbackConflicts.length > 0) {
+      hasConflict = true
+      conflictingDecisionIds = fallbackConflicts
+    }
+  }
+
+  const requiredIds = requiredCandidates.map((c) => c.id)
+  const requiredTokens = requiredCandidates.reduce((sum, c) => sum + c.tokens, 0)
+  if (requiredCandidates.length > budgetEntries || requiredTokens > budgetTokens) {
     return {
       project_id: input.project_id,
       entries: [],
       decision_ids: [],
       referenced_decision_ids: [],
-      escalation_reason: `关键项目规则超出预算（需要 ${critical.length} 条 / ${criticalTokens} tokens，上限 ${budgetEntries} 条 / ${budgetTokens} tokens）`,
+      required_decision_ids: requiredIds,
+      auxiliary_decision_ids: [],
+      omitted_count: evaluated.length,
+      omitted_reasons: [
+        `required_rules_exceed_budget:${requiredCandidates.length}/${budgetEntries},tokens:${requiredTokens}/${budgetTokens}`,
+      ],
+      has_conflict: hasConflict,
+      conflicting_decision_ids: conflictingDecisionIds,
+      escalation_reason: `关键项目规则超出预算（需要 ${requiredCandidates.length} 条 / ${requiredTokens} tokens，上限 ${budgetEntries} 条 / ${budgetTokens} tokens）`,
       budget_entries: budgetEntries,
       used_entries: 0,
       budget_tokens: budgetTokens,
@@ -210,20 +331,59 @@ function scoreAndSelect(
     }
   }
 
-  const selected = [...critical]
-  let usedTokens = criticalTokens
-  for (const cand of scored.filter((c) => !c.critical)) {
-    if (selected.length >= budgetEntries || usedTokens + cand.tokens > budgetTokens) continue
-    selected.push(cand)
+  // 阶段 2：必要规则不受无关偏好数量干扰，同键但作用域不匹配（如跨环境/跨资源）不混入，剩余预算确定性装填辅助背景。
+  const auxiliaryPool = evaluated
+    .filter(
+      (c) =>
+        !c.required &&
+        !(c.exactKey && !c.applicable) &&
+        (c.matched > 0 ||
+          (terms.length === 0 && c.applicable) ||
+          evaluated.length <= budgetEntries),
+    )
+    .sort((a, b) => b.score - a.score || b.version - a.version || a.id.localeCompare(b.id))
+
+  const selectedAuxiliary: typeof auxiliaryPool = []
+  const omittedReasons: string[] = []
+  let usedEntries = requiredCandidates.length
+  let usedTokens = requiredTokens
+  let omittedCount = 0
+
+  for (const cand of auxiliaryPool) {
+    if (usedEntries >= budgetEntries) {
+      omittedCount += 1
+      omittedReasons.push(`${cand.id}:entry_budget_reached`)
+      continue
+    }
+    if (usedTokens + cand.tokens > budgetTokens) {
+      omittedCount += 1
+      omittedReasons.push(`${cand.id}:token_budget_reached`)
+      continue
+    }
+    selectedAuxiliary.push(cand)
+    usedEntries += 1
     usedTokens += cand.tokens
   }
-  const entries = selected.map((c) => c.entry)
+  const excludedUnmatchedCount = evaluated.length - requiredCandidates.length - auxiliaryPool.length
+  if (excludedUnmatchedCount > 0) {
+    omittedCount += excludedUnmatchedCount
+    omittedReasons.push(`unmatched_auxiliary:${excludedUnmatchedCount}`)
+  }
+
+  const combined = [...requiredCandidates, ...selectedAuxiliary]
+  const entries = combined.map((c) => c.entry)
   const decisionIds = entries.map((e) => e.decision_id)
   return {
     project_id: input.project_id,
     entries,
     decision_ids: decisionIds,
     referenced_decision_ids: decisionIds,
+    required_decision_ids: requiredIds,
+    auxiliary_decision_ids: selectedAuxiliary.map((c) => c.id),
+    omitted_count: omittedCount,
+    omitted_reasons: omittedReasons,
+    has_conflict: hasConflict,
+    conflicting_decision_ids: conflictingDecisionIds,
     escalation_reason: null,
     budget_entries: budgetEntries,
     used_entries: entries.length,
