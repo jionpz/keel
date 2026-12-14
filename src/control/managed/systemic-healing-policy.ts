@@ -34,6 +34,7 @@ export const DEFAULT_EXTERNAL_DEPENDENCY_COOLDOWN_MS = 15 * 60 * 1000
 export const DEFAULT_MAX_DIAGNOSIS_AGE_MS = 24 * 60 * 60 * 1000
 export const DEFAULT_SYSTEMIC_PROBE_BACKOFF_BASE_MS = 5 * 60 * 1000
 export const DEFAULT_SYSTEMIC_PROBE_BACKOFF_MAX_MS = 60 * 60 * 1000
+export const DEFAULT_MAX_SYSTEMIC_INCIDENT_EPOCHS_PER_FINGERPRINT = 2
 
 export type SystemicFaultAttribution =
   | 'business_project'
@@ -104,6 +105,8 @@ export interface SystemicHealingConfig {
   readonly maxDiagnosisAgeMs?: number
   readonly probeBackoffBaseMs?: number
   readonly probeBackoffMaxMs?: number
+  /** 同一 fingerprint 允许连续建单升级的最大轮次（含复发 `e2`，默认 2）。 */
+  readonly maxIncidentEpochsPerFingerprint?: number
 }
 
 export interface ActiveSystemicFaultSnapshot {
@@ -140,13 +143,41 @@ export interface SystemicWaitMetadata {
   readonly linked_at: string
 }
 
+export interface SystemicRecurrenceLineage {
+  readonly previousIncidentId: string
+  readonly priorEpochs: number
+  readonly previousStatus: SystemicIncidentStatus
+  readonly previousFixMergeSha: string | null
+}
+
 export interface SystemicFixRequirement {
   readonly component: SystemicFaultAttribution
   readonly requiredVersion: string | null
   readonly requiredCapability: string | null
   readonly observedBrokenVersion: string | null
   readonly fixProbeHint: string | null
+  readonly recurrence_lineage?: SystemicRecurrenceLineage
 }
+
+export interface PriorSystemicIncidentSnapshot {
+  readonly id: string
+  readonly status: SystemicIncidentStatus
+  readonly component_fingerprint: ComponentVersionSnapshot
+  readonly attribution: SystemicFaultAttribution
+  readonly fix_merge_sha?: string | null
+}
+
+export type SystemicRecurrenceVerdict =
+  | {
+      readonly allowed: true
+      readonly nextEpoch: number
+      readonly lineage: SystemicRecurrenceLineage | null
+    }
+  | {
+      readonly allowed: false
+      readonly reasonCode: 'recurrence_budget_exhausted' | 'unchanged_isolated_component'
+      readonly detail: string
+    }
 
 export interface SystemicFaultProbeInput {
   readonly incidentId: string
@@ -508,10 +539,14 @@ export function parseRequiredFixSpec(
   let requiredCapability: string | null = null
 
   if (hint !== '') {
-    const colonIdx = hint.indexOf(':')
-    if (colonIdx > 0) {
-      const prefix = hint.slice(0, colonIdx).trim().toLowerCase()
-      const value = hint.slice(colonIdx + 1).trim()
+    const normalizedHint = hint.replace(/:\s*(?:>=\s*)?/g, ':')
+    for (const rawToken of normalizedHint.split(/[\s,;]+/)) {
+      const token = rawToken.trim()
+      if (token === '') continue
+      const colonIdx = token.indexOf(':')
+      if (colonIdx <= 0) continue
+      const prefix = token.slice(0, colonIdx).trim().toLowerCase()
+      const value = token.slice(colonIdx + 1).trim()
       if (prefix === 'capability' && value !== '') {
         requiredCapability = value
       } else if (
@@ -1009,22 +1044,34 @@ export function evaluateSystemicRecoveryEvidence(
         loadedVersion,
       }
     }
-  } else if (reqVer !== null) {
-    if (!isVersionKnown(loadedVersion)) {
-      return {
-        verdict: 'blocked_unknown_version',
-        reason: `已声明兼容版本要求 ${reqVer}，但当前运行版本未知`,
-        fixPrNumber,
-        fixPrUrl,
-        mergeSha,
-        loadedVersion: null,
+  } else {
+    if (reqVer !== null) {
+      if (!isVersionKnown(loadedVersion)) {
+        return {
+          verdict: 'blocked_unknown_version',
+          reason: `已声明兼容版本要求 ${reqVer}，但当前运行版本未知`,
+          fixPrNumber,
+          fixPrUrl,
+          mergeSha,
+          loadedVersion: null,
+        }
+      }
+      const cmp = compareSemver(loadedVersion, reqVer)
+      if (cmp !== null ? cmp < 0 : loadedVersion !== reqVer) {
+        return {
+          verdict: 'pending_deploy',
+          reason: `兼容运行版本尚未达到要求 ${reqVer}（当前 ${loadedVersion}）`,
+          fixPrNumber,
+          fixPrUrl,
+          mergeSha,
+          loadedVersion,
+        }
       }
     }
-    const cmp = compareSemver(loadedVersion, reqVer)
-    if (cmp !== null ? cmp < 0 : loadedVersion !== reqVer) {
+    if (!capOk) {
       return {
         verdict: 'pending_deploy',
-        reason: `兼容运行版本尚未达到要求 ${reqVer}（当前 ${loadedVersion}）`,
+        reason: `修复 PR #${fixPrNumber} 已合并，但所需能力指纹 ${reqCap} 尚未在当前运行时生效`,
         fixPrNumber,
         fixPrUrl,
         mergeSha,
@@ -1132,6 +1179,76 @@ export function shouldIsolateSystemicIncident(input: {
     }
   }
   return false
+}
+
+function componentSignatureForRecurrence(
+  attribution: SystemicFaultAttribution,
+  snap: ComponentVersionSnapshot,
+): string {
+  if (attribution === 'keel') {
+    return `${snap.keel ?? ''}|${snap.keelCommit ?? ''}|${snap.keelDigest ?? ''}`
+  }
+  if (attribution === 'jstack') {
+    return `${snap.jstack ?? ''}|${snap.jstackCommit ?? ''}|${snap.jstackPackageDigest ?? ''}`
+  }
+  if (attribution === 'jspace') {
+    return `${snap.jspace ?? ''}|${snap.jspaceCommit ?? ''}|${snap.jspaceDigest ?? ''}`
+  }
+  return [
+    snap.keel ?? '',
+    snap.keelCommit ?? '',
+    snap.jstack ?? '',
+    snap.jstackCommit ?? '',
+    snap.jspace ?? '',
+    snap.jspaceCommit ?? '',
+  ].join('|')
+}
+
+/** 评估同一系统故障 fingerprint 在终态历史后是否允许进入下一轮修复（如 `e1 -> e2`）及血缘信息。 */
+export function evaluateSystemicRecurrenceEligibility(input: {
+  readonly priors: readonly PriorSystemicIncidentSnapshot[]
+  readonly currentComponents: ComponentVersionSnapshot
+  readonly config?: SystemicHealingConfig
+}): SystemicRecurrenceVerdict {
+  const { priors } = input
+  if (priors.length === 0) {
+    return { allowed: true, nextEpoch: 1, lineage: null }
+  }
+  const maxEpochs = Math.max(
+    1,
+    input.config?.maxIncidentEpochsPerFingerprint ??
+      DEFAULT_MAX_SYSTEMIC_INCIDENT_EPOCHS_PER_FINGERPRINT,
+  )
+  const last = priors[priors.length - 1]
+  if (priors.length >= maxEpochs || last === undefined) {
+    return {
+      allowed: false,
+      reasonCode: 'recurrence_budget_exhausted',
+      detail: `同指纹系统故障已达最大修复轮次上限（${priors.length}/${maxEpochs}），禁止无限重复建单`,
+    }
+  }
+  const lineage: SystemicRecurrenceLineage = {
+    previousIncidentId: last.id,
+    priorEpochs: priors.length,
+    previousStatus: last.status,
+    previousFixMergeSha: last.fix_merge_sha ?? null,
+  }
+  if (last.status === 'ISOLATED' || last.status === 'CLOSED_UNFIXED') {
+    const prevSig = componentSignatureForRecurrence(last.attribution, last.component_fingerprint)
+    const currSig = componentSignatureForRecurrence(last.attribution, input.currentComponents)
+    if (prevSig === currSig) {
+      return {
+        allowed: false,
+        reasonCode: 'unchanged_isolated_component',
+        detail: `上一轮系统故障台账（${last.status}）至今组件版本与构建指纹未变化，拒绝无效复发建单`,
+      }
+    }
+  }
+  return {
+    allowed: true,
+    nextEpoch: priors.length + 1,
+    lineage,
+  }
 }
 
 const CODE_ATTRIBUTION_KEYS: readonly SystemicCodeRepoAttribution[] = ['keel', 'jstack', 'jspace']

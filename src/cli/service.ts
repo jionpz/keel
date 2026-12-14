@@ -10,6 +10,7 @@ import {
   collectAutonomyReadiness,
   probeHostGitCapability,
 } from '../control/managed/readiness-preflight.js'
+import type { SystemicFaultProbe } from '../control/managed/systemic-healing-policy.js'
 import type { ManagedWorkflowWorker } from '../control/managed/workflow-runtime.js'
 import {
   createChecksComponent,
@@ -166,6 +167,8 @@ export interface ServiceMainDeps {
   readonly push?: GitPushGateway
   readonly provider?: GitHubProvider
   readonly reviewRework?: ReviewReworkConfig
+  readonly systemicSettings?: SystemicRuntimeSettings
+  readonly systemicFaultProbe?: SystemicFaultProbe
   readonly pollerDeps?: PollerMainDeps
   readonly closePool?: () => Promise<void>
 }
@@ -199,7 +202,7 @@ SIGTERM/SIGINT 停止新认领，等待当前动作到达安全边界后退出�
   KEEL_MODEL_PROFILES_FILE / KEEL_MODEL_PROFILE 提供部署方模型路由；项目不预设模型。
   同一数据库只允许一个 serve；启用 ingress 时还会与独立 poller 互斥。`
 
-function buildDefaultComponents(options: {
+export function buildDefaultComponents(options: {
   readonly worker: ManagedWorkflowWorker
   readonly push?: GitPushGateway
   readonly provider: GitHubProvider
@@ -208,6 +211,7 @@ function buildDefaultComponents(options: {
   readonly now: () => string
   readonly ticketWorkers: number
   readonly systemicSettings?: SystemicRuntimeSettings
+  readonly systemicFaultProbe?: SystemicFaultProbe
   readonly intervals: {
     readonly managed: number
     readonly issueScan: number
@@ -250,6 +254,9 @@ function buildDefaultComponents(options: {
           ...(systemic.upgradeChannel === undefined
             ? {}
             : { upgradeChannel: systemic.upgradeChannel }),
+          ...(options.systemicFaultProbe === undefined
+            ? {}
+            : { systemicFaultProbe: options.systemicFaultProbe }),
           now: options.now,
         },
       }),
@@ -453,7 +460,7 @@ export async function serveMain(
     if (!model.ok) throw new Error(model.error.detail)
     const routing = loadModelRoutingSettings(process.env)
     if (!routing.ok) throw new Error(routing.error.detail)
-    const systemicSettings = loadSystemicRuntimeSettings(process.env)
+    const systemicSettings = deps.systemicSettings ?? loadSystemicRuntimeSettings(process.env)
     if (ingressHarness !== null) {
       const preflight = preflightModelRouting({
         harness: ingressHarness,
@@ -590,6 +597,9 @@ export async function serveMain(
         now,
         ticketWorkers,
         systemicSettings,
+        ...(deps.systemicFaultProbe === undefined
+          ? {}
+          : { systemicFaultProbe: deps.systemicFaultProbe }),
         intervals: {
           managed: positiveInteger(flags, 'managed-interval', 1_000),
           issueScan: ingressInterval,

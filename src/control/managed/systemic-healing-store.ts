@@ -28,7 +28,20 @@ import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import { sanitizeCiDiagnosticText } from '../../shared/ci.js'
 import { readRuntimeIdentity, readRuntimeVersion } from '../../shared/runtime-version.js'
 import { blockPendingActionsInTx } from './action-control.js'
-import { isManualPauseEventRow, PAUSE_LIFECYCLE_EVENT_TYPES } from './liveness-policy.js'
+import {
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
+  OWNER_BUDGET_EXHAUSTED_PREFIX,
+} from './adaptive-rescue-policy.js'
+import {
+  readRepoDelegationPoliciesInTx,
+  readRootWorkflowBudgetUsageInTx,
+} from './budget-evidence.js'
+import {
+  isManualPauseError,
+  isManualPauseEventRow,
+  PAUSE_LIFECYCLE_EVENT_TYPES,
+} from './liveness-policy.js'
 import { hasManualPauseEventInTx } from './liveness-store.js'
 import { probeHostGitCapability } from './readiness-preflight.js'
 import { findLatestVerifiedAppliedUpgradeForIncident } from './runtime-upgrade-store.js'
@@ -47,6 +60,7 @@ import {
   DEFAULT_SYSTEMIC_MAX_WAIT_MS,
   DEFAULT_SYSTEMIC_MIN_AFFECTED_TASKS,
   evaluateSystemicRecoveryEvidence,
+  evaluateSystemicRecurrenceEligibility,
   extractComponentVersionFor,
   isCandidateTaskEligibleForSystemicLink,
   parseRequiredFixSpec,
@@ -356,6 +370,38 @@ interface CandidateTaskQueryRow extends ManagedTicketTask {
   readonly latest_pause_payload: unknown
 }
 
+const SYSTEMIC_FIX_WORKFLOW_MATCH_SQL = `EXISTS (
+  SELECT 1
+  FROM managed_workflow_node n_sys
+  JOIN managed_workflow w_sys ON w_sys.id = n_sys.workflow_id
+  JOIN managed_systemic_incident si_sys
+    ON si_sys.fix_workflow_id = w_sys.id
+    OR (
+      si_sys.target_repo_id = w_sys.repo_id
+      AND si_sys.issue_number IS NOT NULL
+      AND (
+        w_sys.external_issue = '#' || si_sys.issue_number::text
+        OR w_sys.external_issue LIKE '%#' || si_sys.issue_number::text
+      )
+    )
+    OR (
+      si_sys.target_repo_id = w_sys.repo_id
+      AND COALESCE(si_sys.issue_marker, '') <> ''
+      AND w_sys.request LIKE ('%' || si_sys.issue_marker || '%')
+    )
+  WHERE n_sys.ticket_task_id = t.id
+)`
+
+async function isTaskInSystemicFixWorkflowInTx(c: PoolClient, taskId: string): Promise<boolean> {
+  const res = await c.query<{ matched: boolean }>(
+    `SELECT ${SYSTEMIC_FIX_WORKFLOW_MATCH_SQL} AS matched
+     FROM managed_ticket_task t
+     WHERE t.id = $1`,
+    [taskId],
+  )
+  return res.rows[0]?.matched === true
+}
+
 export async function findActiveSystemicCandidatesInTx(
   c: PoolClient,
   input: {
@@ -388,6 +434,7 @@ export async function findActiveSystemicCandidatesInTx(
        WHERE t.handoff->'supervision'->'active_systemic_fault'->>'fingerprint' = $1
          AND ($2::uuid IS NULL OR t.repo_id = $2)
          AND t.status NOT IN ('DONE', 'MERGED', 'FAILED', 'CANCELLED')
+         AND NOT (${SYSTEMIC_FIX_WORKFLOW_MATCH_SQL})
        ORDER BY t.id ASC`,
       [
         input.fingerprint,
@@ -607,6 +654,9 @@ async function stampSystemicWaitInTx(
       affectedTaskCount: input.tasks.length,
       controlGeneration: nextGen,
       diagnosis: sanitizeSystemicText(input.diagnosis, 300),
+      ...(input.incident.required_fix_spec.recurrence_lineage === undefined
+        ? {}
+        : { lineage: input.incident.required_fix_spec.recurrence_lineage }),
     })
 
     // 隔离故障节点同时放行同工作流独立兄弟节点
@@ -697,6 +747,28 @@ export async function aggregateAndLinkSystemicFault(input: {
       : null
 
   const preflight = await asRole('keel_control', async (c) => {
+    const recursion = await isTaskInSystemicFixWorkflowInTx(c, input.latestTaskId)
+    if (recursion) {
+      const existingRec = await c.query(
+        `SELECT 1 FROM managed_ticket_event
+         WHERE task_id=$1 AND type='ManagedSupervisorSystemicRecursionBlocked'
+           AND payload->>'fingerprint' = $2
+         LIMIT 1`,
+        [input.latestTaskId, initialFingerprint],
+      )
+      if (existingRec.rowCount === 0) {
+        await ticketEvent(c, input.latestTaskId, 'ManagedSupervisorSystemicRecursionBlocked', {
+          fingerprint: initialFingerprint,
+          rootCauseCode: input.rootCauseCode,
+          attribution: attributed.attribution,
+        })
+      }
+      return {
+        recursionBlocked: true as const,
+        candidates: [] as ManagedTicketTask[],
+        registeredRepos: [] as RegisteredRepoSnapshot[],
+      }
+    }
     const candidates = await findActiveSystemicCandidatesInTx(c, {
       fingerprint: initialFingerprint,
       scopeRepoId: scopeRepoForQuery,
@@ -704,8 +776,16 @@ export async function aggregateAndLinkSystemicFault(input: {
       ...(cfg.maxDiagnosisAgeMs === undefined ? {} : { maxDiagnosisAgeMs: cfg.maxDiagnosisAgeMs }),
     })
     const registeredRepos = await loadRegisteredReposInTx(c)
-    return { candidates, registeredRepos }
+    return { recursionBlocked: false as const, candidates, registeredRepos }
   })
+
+  if (preflight.recursionBlocked) {
+    return {
+      outcome: 'not_ready',
+      issueNumber: null,
+      reason: '系统修复工作流自身发生故障，禁止递归衍生新的系统修复单',
+    }
+  }
 
   if (preflight.candidates.length < minAffected) {
     return { outcome: 'not_ready', issueNumber: null, reason: '受影响活跃任务数尚未达到聚合阈值' }
@@ -916,16 +996,52 @@ export async function aggregateAndLinkSystemicFault(input: {
       }
     }
 
-    const priorCount =
-      (
-        await c.query<{ cnt: number }>(
-          'SELECT count(*)::int AS cnt FROM managed_systemic_incident WHERE fingerprint=$1',
-          [fingerprint],
-        )
-      ).rows[0]?.cnt ?? 0
+    const priorRows = (
+      await c.query<{
+        id: string
+        status: SystemicIncidentStatus
+        component_fingerprint: ComponentVersionSnapshot
+        attribution: SystemicFaultAttribution
+        fix_evidence: SystemicFixEvidence | null
+      }>(
+        `SELECT id, status, component_fingerprint, attribution, fix_evidence
+         FROM managed_systemic_incident
+         WHERE fingerprint=$1
+         ORDER BY created_at ASC, id ASC`,
+        [fingerprint],
+      )
+    ).rows
+    const recurrence = evaluateSystemicRecurrenceEligibility({
+      priors: priorRows.map((p) => ({
+        id: p.id,
+        status: p.status,
+        component_fingerprint: (p.component_fingerprint ?? {}) as ComponentVersionSnapshot,
+        attribution: p.attribution,
+        fix_merge_sha: p.fix_evidence?.mergeSha ?? null,
+      })),
+      currentComponents: input.componentVersions,
+      config: cfg,
+    })
+    if (!recurrence.allowed) {
+      await ticketEvent(c, input.latestTaskId, 'ManagedSupervisorSystemicRecurrenceBlocked', {
+        fingerprint,
+        rootCauseCode: input.rootCauseCode,
+        reasonCode: recurrence.reasonCode,
+        detail: recurrence.detail,
+        priorEpochs: priorRows.length,
+      })
+      return {
+        mode: 'recurrence_blocked' as const,
+        detail: recurrence.detail,
+      }
+    }
+    const specForInsert =
+      recurrence.lineage === null
+        ? requiredSpec
+        : { ...requiredSpec, recurrence_lineage: recurrence.lineage }
     const idempotencyKey = buildSystemicIdempotencyKey({
       fingerprint,
-      epoch: priorCount + 1,
+      epoch: recurrence.nextEpoch,
     })
     const issueMarker = buildSystemicIssueMarker(idempotencyKey, fingerprint)
     const incidentId = randomUUID()
@@ -953,7 +1069,7 @@ export async function aggregateAndLinkSystemicFault(input: {
             input.originRepoId,
             issueMarker,
             JSON.stringify(input.componentVersions),
-            JSON.stringify(requiredSpec),
+            JSON.stringify(specForInsert),
             JSON.stringify(candidateTaskIds),
             maxRecoveryFailures,
             waitDeadlineAt,
@@ -1002,7 +1118,7 @@ export async function aggregateAndLinkSystemicFault(input: {
             input.originRepoId,
             issueMarker,
             JSON.stringify(input.componentVersions),
-            JSON.stringify(requiredSpec),
+            JSON.stringify(specForInsert),
             JSON.stringify(candidateTaskIds),
             maxRecoveryFailures,
             nextProbeAt,
@@ -1053,7 +1169,7 @@ export async function aggregateAndLinkSystemicFault(input: {
           resolution.targetRepo.remote_url,
           issueMarker,
           JSON.stringify(input.componentVersions),
-          JSON.stringify(requiredSpec),
+          JSON.stringify(specForInsert),
           JSON.stringify(candidateTaskIds),
           maxRecoveryFailures,
           waitDeadlineAt,
@@ -1068,6 +1184,14 @@ export async function aggregateAndLinkSystemicFault(input: {
       incident: mapIncidentRow(inserted as Record<string, unknown>),
     }
   })
+
+  if (claimed.mode === 'recurrence_blocked') {
+    return {
+      outcome: 'budget_exhausted',
+      issueNumber: null,
+      reason: claimed.detail,
+    }
+  }
 
   if (claimed.mode === 'budget_exhausted') {
     return {
@@ -1204,6 +1328,11 @@ function buildSanitizedSystemicIssueBody(input: {
     ...(spec.fixProbeHint
       ? [`- 定向验证提示：${sanitizeSystemicText(spec.fixProbeHint, 240)}`]
       : []),
+    ...(spec.recurrence_lineage === undefined
+      ? []
+      : [
+          `- 历史复发渊源：epoch ${spec.recurrence_lineage.priorEpochs + 1}（前序台账 \`${spec.recurrence_lineage.previousIncidentId}\`，前态 \`${spec.recurrence_lineage.previousStatus}\`）`,
+        ]),
     `- 诊断摘要：${sanitizeSystemicText(input.diagnosis, 800)}`,
     '',
     '### 受影响任务（已脱敏）',
@@ -1473,7 +1602,7 @@ async function loadLocalFixWorkflowPrFacts(
   })
 }
 
-async function defaultSystemicFaultProbe(
+export async function defaultSystemicFaultProbe(
   input: SystemicFaultProbeInput,
 ): Promise<SystemicFaultProbeResult> {
   if (input.attribution === 'external_dependency') {
@@ -1620,6 +1749,22 @@ async function defaultSystemicFaultProbe(
         'service_lock_and_heartbeat_live',
       ],
       summary: `定向探针通过（targeted）：service 心跳与常驻锁活跃（${loadedVer ?? 'repo-fix'}）`,
+      checkedAt: input.now,
+    }
+  }
+
+  const rawReqCap = (input.requiredSpec.requiredCapability ?? '').trim()
+  if (
+    rawReqCap !== '' &&
+    input.componentVersions.capabilities?.[rawReqCap] !== true &&
+    input.componentVersions.capabilities?.[reqCap] !== true
+  ) {
+    return {
+      passed: false,
+      probeKind: 'not_configured',
+      faultEliminationVerified: false,
+      summary: `定向探针未通过：所需能力 ${rawReqCap} 未配置专用探针且未在运行时 capabilities 中确认生效`,
+      detail: `requiredCapability=${rawReqCap} unverified`,
       checkedAt: input.now,
     }
   }
@@ -2114,15 +2259,60 @@ async function resumeWaitingTasksForVerifiedIncident(
       )
     ).rows
 
+    const protectPausedSystemicWaiterInTx = async (
+      c: PoolClient,
+      locked: ManagedTicketTask,
+      guardReason:
+        | 'manual_pause'
+        | 'workflow_stopped_or_paused'
+        | 'policy_revoked'
+        | 'owner_budget_exhausted'
+        | 'attempt_limit_exhausted',
+      detail: string,
+      nextLastError: string,
+    ) => {
+      const nextGen = Number(locked.control_generation) + 1
+      const baseHandoff: Record<string, unknown> = { ...(objectRecord(locked.handoff) ?? {}) }
+      delete baseHandoff.infra_backoff
+      const sup: Record<string, unknown> = { ...(objectRecord(baseHandoff.supervision) ?? {}) }
+      delete sup.systemic_wait
+      delete sup.active_systemic_fault
+      sup.systemic_resume_protected = {
+        incident_id: incident.id,
+        idempotency_key: incident.idempotency_key,
+        fingerprint: incident.fingerprint,
+        guard_reason: guardReason,
+        detail: detail.slice(0, 300),
+        protected_at: now,
+      }
+      baseHandoff.supervision = sup
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET control_generation=$2,
+             lease_token=NULL,
+             lease_until=NULL,
+             last_error=$3,
+             handoff=$4::jsonb,
+             updated_at=$5
+         WHERE id=$1`,
+        [locked.id, nextGen, nextLastError.slice(0, 1000), JSON.stringify(baseHandoff), now],
+      )
+      await ticketEvent(c, locked.id, 'ManagedSupervisorSystemicResumeProtected', {
+        incidentId: incident.id,
+        idempotencyKey: incident.idempotency_key,
+        attribution: incident.attribution,
+        issueNumber: incident.issue_number,
+        fingerprint: incident.fingerprint,
+        rootCauseCode: incident.root_cause_code,
+        guardReason,
+        detail: detail.slice(0, 300),
+        controlGeneration: nextGen,
+      })
+    }
+
     let firstResumedTaskId: string | null = null
     const orderedWaitingRows = await orderTasksByWorkflowLockOrderInTx(c, waitingRows)
     for (const row of orderedWaitingRows) {
-      if (
-        row.last_error?.startsWith(SYSTEMIC_ISSUE_WAIT_PREFIX) !== true &&
-        row.last_error?.startsWith(SYSTEMIC_EXTERNAL_WAIT_PREFIX) !== true
-      ) {
-        continue
-      }
       const wfLock = await lockWorkflowForTaskResumeInTx(c, row.id)
       if (!wfLock.ok) continue
       const locked = (
@@ -2132,6 +2322,147 @@ async function resumeWaitingTasksForVerifiedIncident(
         )
       ).rows[0]
       if (locked === undefined || locked.status !== 'PAUSED') continue
+      const lockedErr = locked.last_error ?? ''
+      const manualTaskPaused =
+        isManualPauseError(locked.last_error) || (await hasManualPauseEventInTx(c, locked.id))
+      if (manualTaskPaused) {
+        await protectPausedSystemicWaiterInTx(
+          c,
+          locked,
+          'manual_pause',
+          '人工显式暂停，系统自愈恢复守卫保持 PAUSED',
+          isManualPauseError(locked.last_error)
+            ? lockedErr
+            : 'PAUSED_BY_USER: 人工显式暂停，系统自愈恢复守卫拒绝越权唤醒',
+        )
+        continue
+      }
+      if (
+        !lockedErr.startsWith(SYSTEMIC_ISSUE_WAIT_PREFIX) &&
+        !lockedErr.startsWith(SYSTEMIC_EXTERNAL_WAIT_PREFIX)
+      ) {
+        const lockedSup = objectRecord(objectRecord(locked.handoff)?.supervision)
+        const lockedWait = objectRecord(lockedSup?.systemic_wait)
+        if (lockedWait?.incident_id === incident.id) {
+          const nextGen = Number(locked.control_generation) + 1
+          const baseHandoff: Record<string, unknown> = { ...(objectRecord(locked.handoff) ?? {}) }
+          const nextSup: Record<string, unknown> = { ...(lockedSup ?? {}) }
+          delete nextSup.systemic_wait
+          delete nextSup.active_systemic_fault
+          baseHandoff.supervision = nextSup
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET control_generation=$2, handoff=$3::jsonb, updated_at=$4
+             WHERE id=$1`,
+            [locked.id, nextGen, JSON.stringify(baseHandoff), now],
+          )
+        }
+        continue
+      }
+
+      const parentWf = (
+        await c.query<{ id: string; status: string; last_error: string | null }>(
+          `SELECT w.id, w.status, w.last_error
+           FROM managed_workflow_node n
+           JOIN managed_workflow w
+             ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+           WHERE n.ticket_task_id=$1
+           LIMIT 1`,
+          [locked.id],
+        )
+      ).rows[0]
+      const manualWfPaused =
+        parentWf !== undefined &&
+        parentWf.status === 'PAUSED' &&
+        (isManualPauseError(parentWf.last_error) ||
+          (
+            await c.query(
+              `SELECT 1 FROM managed_workflow_event
+               WHERE workflow_id=$1 AND type='ManagedWorkflowPaused'
+                 AND payload->>'reason'='manual'
+               ORDER BY seq DESC LIMIT 1`,
+              [parentWf.id],
+            )
+          ).rowCount !== 0)
+      if (
+        parentWf !== undefined &&
+        (['DONE', 'FAILED', 'CANCELLED'].includes(parentWf.status) || manualWfPaused)
+      ) {
+        await protectPausedSystemicWaiterInTx(
+          c,
+          locked,
+          'workflow_stopped_or_paused',
+          `所属工作流处于 ${parentWf.status}，系统自愈恢复守卫保持 PAUSED`,
+          `PAUSED: 所属工作流处于 ${parentWf.status}，系统自愈不再唤醒`,
+        )
+        continue
+      }
+
+      const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+      const usage = await readRootWorkflowBudgetUsageInTx(c, { taskId: locked.id, now })
+      const caps = deriveRepoOwnerBudgetCaps(policies, now, {
+        hardDeadlineAt: usage.ownerHardDeadlineAt,
+      })
+      if (
+        policies.every((p) => p.revoked_at !== undefined || p.superseded_by !== undefined) ||
+        caps.policyRevokedWithoutActive === true ||
+        caps.budgetedPolicyRevokedWithoutActive === true
+      ) {
+        await protectPausedSystemicWaiterInTx(
+          c,
+          locked,
+          'policy_revoked',
+          '仓库授权委托策略已撤销或缺失，系统自愈禁止唤醒任务',
+          'PAUSED_POLICY_REVOKED: 仓库授权委托策略已撤销或缺失，系统自愈禁止唤醒',
+        )
+        continue
+      }
+      const gate = evaluateOwnerBudgetGate(caps, usage, now)
+      if (gate.exhausted) {
+        await protectPausedSystemicWaiterInTx(
+          c,
+          locked,
+          'owner_budget_exhausted',
+          gate.detail,
+          `${OWNER_BUDGET_EXHAUSTED_PREFIX} ${gate.detail}`,
+        )
+        continue
+      }
+      const repoRow = (
+        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+          locked.repo_id,
+        ])
+      ).rows[0]
+      const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+      let nextMaxAttempts: number | null = null
+      if (locked.attempts >= locked.max_attempts) {
+        if (!highAutonomy) {
+          await protectPausedSystemicWaiterInTx(
+            c,
+            locked,
+            'attempt_limit_exhausted',
+            `任务尝试额度已达上限（${locked.attempts}/${locked.max_attempts}），保持 PAUSED`,
+            `ATTEMPT_LIMIT_REACHED: 任务尝试额度已达上限（${locked.attempts}/${locked.max_attempts}）`,
+          )
+          continue
+        }
+        const remainingExplicit =
+          caps.explicitMaxAttempts === undefined || caps.explicitMaxAttempts === null
+            ? null
+            : Math.max(0, caps.explicitMaxAttempts - usage.knownAttempts)
+        if (remainingExplicit !== null && remainingExplicit <= 0) {
+          await protectPausedSystemicWaiterInTx(
+            c,
+            locked,
+            'owner_budget_exhausted',
+            `显式尝试额度已用尽（${usage.knownAttempts}/${caps.explicitMaxAttempts}）`,
+            `${OWNER_BUDGET_EXHAUSTED_PREFIX} 显式尝试额度已用尽`,
+          )
+          continue
+        }
+        const step = remainingExplicit === null ? 4 : Math.min(4, remainingExplicit)
+        nextMaxAttempts = Math.max(locked.max_attempts, locked.attempts + step)
+      }
 
       assertManagedTicketStatusTransition(locked.status, 'READY', 'ResumeTicket')
       const nextGen = Number(locked.control_generation) + 1
@@ -2146,13 +2477,14 @@ async function resumeWaitingTasksForVerifiedIncident(
         `UPDATE managed_ticket_task
          SET status='READY',
              control_generation=$2,
+             max_attempts=COALESCE($5, max_attempts),
              lease_token=NULL,
              lease_until=NULL,
              last_error=NULL,
              handoff=$4::jsonb,
              updated_at=$3
          WHERE id=$1`,
-        [locked.id, nextGen, now, JSON.stringify(baseHandoff)],
+        [locked.id, nextGen, now, JSON.stringify(baseHandoff), nextMaxAttempts],
       )
       await ticketEvent(c, locked.id, 'ManagedSupervisorSystemicIssueReconciled', {
         incidentId: incident.id,
