@@ -19,6 +19,7 @@ import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-
 import { computeStableFaultFingerprint, normalizeErrorSignature } from './adaptive-rescue-policy.js'
 import {
   readIndependentBudgetLedgerInTx,
+  reconcileReplanAndAdaptiveWaits,
   spawnControlledReplanWorkflowInTx,
 } from './adaptive-rescue-store.js'
 import {
@@ -1699,5 +1700,433 @@ describe('自适应救援预算、有效进展与受控重规划 E2E（#377）',
     const reportText = formatAutonomyReportText(report)
     expect(reportText).toContain('天问救援轨迹')
     expect(reportText).toContain('→')
+  })
+
+  it('#543 专属等待饥饿治理：32 个长等待 DEPENDENCY_WAIT 不饿死第 33 个就绪任务，并发唤醒幂等且守卫人工暂停/撤销/超预算', async () => {
+    const repo = await setupHighAutonomyRepo({ scope: ['src'] })
+    dirsToClean.push(repo.baseDir)
+    const now = '2026-12-11T09:00:00.000Z'
+    const futureDeadline = '2026-12-11T10:00:00.000Z'
+
+    const checkingWf = await createWorkflowWithTasks(repo, { title: '目标依赖任务-checking' })
+    const doneWf = await createWorkflowWithTasks(repo, { title: '目标依赖任务-done' })
+    const checkingTargetId = mustAt(checkingWf.taskIds, 0, 'checkingTargetId')
+    const doneTargetId = mustAt(doneWf.taskIds, 0, 'doneTargetId')
+    await asOwner(async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='CHECKING' WHERE id=$1`, [
+        checkingTargetId,
+      ])
+      await c.query(`UPDATE managed_ticket_task SET status='DONE' WHERE id=$1`, [doneTargetId])
+    })
+
+    // 写入 33 个同 updated_at 的 DEPENDENCY_WAIT：前 32 个等 CHECKING（将来截止），第 33 个等 DONE
+    const waiterIds: string[] = []
+    for (let i = 0; i < 33; i += 1) {
+      const { taskIds } = await createWorkflowWithTasks(repo, { title: `dep-wait-${i}` })
+      const wId = mustAt(taskIds, 0, `waiter-${i}`)
+      waiterIds.push(wId)
+    }
+    const readyTaskId = mustAt(waiterIds, 32, 'readyTask33')
+    await asOwner(async (c) => {
+      for (let i = 0; i < 33; i += 1) {
+        const wId = mustAt(waiterIds, i, `waiter-upd-${i}`)
+        const target = i === 32 ? doneTargetId : checkingTargetId
+        const handoff = {
+          supervision: {
+            dependency_wait: {
+              target_task_id: target,
+              reason: 'wait target delivery',
+              wait_deadline_at: futureDeadline,
+              created_at: now,
+            },
+          },
+        }
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', last_error=$2, handoff=$3::jsonb, updated_at=$4
+           WHERE id=$1`,
+          [wId, `DEPENDENCY_WAIT:${target}:wait`, JSON.stringify(handoff), now],
+        )
+      }
+    })
+
+    // 不传 taskId 的普通监督入口必须在第 1 轮直接唤醒第 33 项，前 32 项保持 PAUSED
+    const wake33 = await tickTianwenSupervisor({ now: () => now }, { repoId: repo.repoId })
+    expect(wake33).toMatchObject({
+      ok: true,
+      value: {
+        kind: 'deterministic_recovery',
+        taskId: readyTaskId,
+        action: 'coordinate_dependency_wakeup',
+        status: 'READY',
+      },
+    })
+    const stillPaused32 = await asRole('keel_control', (c) =>
+      c.query<{ cnt: number }>(
+        `SELECT count(*)::int AS cnt FROM managed_ticket_task
+         WHERE id = ANY($1::uuid[]) AND status='PAUSED'`,
+        [waiterIds.slice(0, 32)],
+      ),
+    )
+    expect(stillPaused32.rows[0]?.cnt).toBe(32)
+
+    // 并发竞争同一就绪等待：两位 worker 同时 reconcile 只产生 1 次唤醒（control_generation +1）
+    const { taskIds: raceIds } = await createWorkflowWithTasks(repo, { title: '并发竞争唤醒' })
+    const raceTaskId = mustAt(raceIds, 0, 'raceTaskId')
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', last_error=$2,
+             handoff=$3::jsonb, updated_at=$4
+         WHERE id=$1`,
+        [
+          raceTaskId,
+          `DEPENDENCY_WAIT:${doneTargetId}:race`,
+          JSON.stringify({
+            supervision: {
+              dependency_wait: {
+                target_task_id: doneTargetId,
+                reason: 'race',
+                wait_deadline_at: futureDeadline,
+              },
+            },
+          }),
+          now,
+        ],
+      ),
+    )
+    const [raceA, raceB] = await Promise.all([
+      reconcileReplanAndAdaptiveWaits(now, { repoId: repo.repoId }),
+      reconcileReplanAndAdaptiveWaits(now, { repoId: repo.repoId }),
+    ])
+    const raceSuccesses = [raceA, raceB].filter((r) => r?.taskId === raceTaskId)
+    expect(raceSuccesses).toHaveLength(1)
+    const raceEvs = await asRole('keel_control', (c) =>
+      c.query<{ cnt: number }>(
+        `SELECT count(*)::int AS cnt FROM managed_ticket_event
+         WHERE task_id=$1 AND type='ManagedSupervisorDeterministicRecovery'`,
+        [raceTaskId],
+      ),
+    )
+    expect(raceEvs.rows[0]?.cnt).toBe(1)
+
+    // 守卫反例：到期冷却遇到 1) 人工暂停、2) 超出 owner 预算、3) 策略撤销 时绝不误唤醒且零业务 attempts / 零人工单
+    const budgetRepo = await setupHighAutonomyRepo({ scope: ['src'] })
+    dirsToClean.push(budgetRepo.baseDir)
+    const publishedBudget = await publishHighAutonomyPolicy({
+      projectId: budgetRepo.repoId,
+      owner: 'owner-alice',
+      now,
+      maxCostUsd: 5,
+    })
+    expect(publishedBudget.ok).toBe(true)
+    if (!publishedBudget.ok) throw new Error(publishedBudget.error.detail)
+
+    const manualGuardWf = await createWorkflowWithTasks(repo, { title: '冷却守卫-人工暂停' })
+    const budgetGuardWf = await createWorkflowWithTasks(budgetRepo, { title: '冷却守卫-超预算' })
+    const manualCoolId = mustAt(manualGuardWf.taskIds, 0, 'manualCoolId')
+    const budgetCoolId = mustAt(budgetGuardWf.taskIds, 0, 'budgetCoolId')
+    await asOwner(async (c) => {
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', attempts=0,
+             last_error='ADAPTIVE_RESCUE_COOLDOWN:2026-12-11T08:00:00.000Z:cooldown',
+             handoff=$2::jsonb, updated_at=$3
+         WHERE id=$1`,
+        [
+          manualCoolId,
+          JSON.stringify({
+            supervision: { adaptive_cooldown: { next_retry_at: '2026-12-11T08:00:00.000Z' } },
+          }),
+          now,
+        ],
+      )
+      await ticketEvent(c, manualCoolId, 'ManagedTicketPaused', {
+        reason: 'manual',
+        action: 'pause_ticket',
+      })
+      await c.query(
+        `INSERT INTO managed_ticket_stage(
+           id, task_id, stage, attempt, status, package_digest, baseline_commit, input_commit, input_digest, usage
+         )
+         SELECT $1,$2,'execute',1,'FAILED',t.package_digest,t.baseline_commit,t.baseline_commit,repeat('a',64),$3::jsonb
+         FROM managed_ticket_task t WHERE t.id=$2`,
+        [
+          randomUUID(),
+          budgetCoolId,
+          JSON.stringify({ tokens_in: 10, tokens_out: 10, cost_usd: 10 }),
+        ],
+      )
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', attempts=1, max_attempts=30,
+             last_error='ADAPTIVE_RESCUE_COOLDOWN:2026-12-11T08:00:00.000Z:cooldown',
+             handoff=$2::jsonb, updated_at=$3
+         WHERE id=$1`,
+        [
+          budgetCoolId,
+          JSON.stringify({
+            supervision: { adaptive_cooldown: { next_retry_at: '2026-12-11T08:00:00.000Z' } },
+          }),
+          now,
+        ],
+      )
+    })
+    // 人工暂停保持 PAUSED
+    expect(await reconcileReplanAndAdaptiveWaits(now, { taskId: manualCoolId })).toBeNull()
+    // 超出 owner 硬上限 max_cost_usd=5 的冷却转为 OWNER_BUDGET_EXHAUSTED，不恢复 READY 也不烧 attempts
+    const guardBudgetRes = await reconcileReplanAndAdaptiveWaits(now, { taskId: budgetCoolId })
+    expect(guardBudgetRes).toMatchObject({
+      kind: 'deterministic_recovery',
+      taskId: budgetCoolId,
+      action: 'cooldown_budget_exhausted',
+      status: 'PAUSED',
+    })
+    const budgetTaskAfter = await getManagedTicket(budgetCoolId)
+    expect(budgetTaskAfter.ok && budgetTaskAfter.value.attempts).toBe(1)
+    expect(budgetTaskAfter.ok && budgetTaskAfter.value.pending_decision_id).toBeNull()
+
+    // 策略撤销后冷却与 OWNER_BUDGET_EXHAUSTED 均保持 PAUSED 不误唤醒
+    expect(
+      await revokeDelegationPolicy(
+        publishedBudget.value.id,
+        'owner-alice',
+        'revoke for 543 guard',
+        now,
+      ),
+    ).toMatchObject({ ok: true })
+    expect(await reconcileReplanAndAdaptiveWaits(now, { taskId: budgetCoolId })).toBeNull()
+  })
+
+  it('#543 / #556 16+1 个预算暂停工作流与混合专属等待在多仓流量、同时间戳与重启下有界恢复', async () => {
+    const repoA = await setupHighAutonomyRepo({ scope: ['src'] })
+    const repoB = await setupHighAutonomyRepo({ scope: ['src'] })
+    dirsToClean.push(repoA.baseDir, repoB.baseDir)
+    const now = '2026-12-11T11:00:00.000Z'
+
+    // 把 repoA 策略调整为 max_cost_usd = 5：前 16 个同时间戳 PAUSED(OWNER_BUDGET_EXHAUSTED) 工作流成本=10（仍超），第 17 个成本=1（已足）
+    await publishHighAutonomyPolicy({
+      projectId: repoA.repoId,
+      owner: 'owner-alice',
+      now,
+      maxCostUsd: 5,
+    })
+
+    const rawEntries: Array<{ readonly workflowId: string; readonly taskId: string }> = []
+    for (let i = 0; i < 17; i += 1) {
+      const { workflowId, taskIds } = await createWorkflowWithTasks(repoA, {
+        title: `wf-budget-${i}`,
+      })
+      const taskId = mustAt(taskIds, 0, `wf-task-${i}`)
+      rawEntries.push({ workflowId, taskId })
+    }
+    const sortedEntries = [...rawEntries].sort((a, b) => a.workflowId.localeCompare(b.workflowId))
+    const budgetWfIds = sortedEntries.map((entry) => entry.workflowId)
+    for (let i = 0; i < 17; i += 1) {
+      const entry = mustAt(sortedEntries, i, `sorted-wf-${i}`)
+      const cost = i === 16 ? 1 : 10
+      await asOwner(async (c) => {
+        await c.query(
+          `INSERT INTO managed_ticket_stage(
+             id, task_id, stage, attempt, status, package_digest, baseline_commit, input_commit, input_digest, usage
+           )
+           SELECT $1,$2,'execute',1,'FAILED',t.package_digest,t.baseline_commit,t.baseline_commit,repeat('a',64),$3::jsonb
+           FROM managed_ticket_task t WHERE t.id=$2`,
+          [
+            randomUUID(),
+            entry.taskId,
+            JSON.stringify({ tokens_in: 10, tokens_out: 10, cost_usd: cost }),
+          ],
+        )
+        await c.query(
+          `UPDATE managed_workflow_node SET status='FAILED', last_error='OWNER_BUDGET_EXHAUSTED: cap reached'
+           WHERE workflow_id=$1`,
+          [entry.workflowId],
+        )
+        await c.query(
+          `UPDATE managed_workflow
+           SET status='PAUSED', last_error='OWNER_BUDGET_EXHAUSTED: cap reached', updated_at=$2
+           WHERE id=$1`,
+          [entry.workflowId, now],
+        )
+      })
+    }
+    const wf17Id = mustAt(budgetWfIds, 16, 'wf17Id')
+
+    // 先测 repoA（16 个超预算 + 第 17 个足额，全同 updated_at 且 wf17 处于最坏第 17 位 UUID）：
+    // pageSize=16 + 游标续扫下最多 ceil(17 / 12)=2 轮必唤醒第 17 个，且前 16 个仍安全处于 PAUSED
+    let wf17WokenRound = -1
+    for (let round = 1; round <= 3; round += 1) {
+      const resA = await reconcileReplanAndAdaptiveWaits(now, { repoId: repoA.repoId })
+      if (resA?.workflowId === wf17Id) {
+        wf17WokenRound = round
+        break
+      }
+    }
+    expect(wf17WokenRound).toBeGreaterThanOrEqual(1)
+    expect(wf17WokenRound).toBeLessThanOrEqual(2)
+    const proj17 = await getManagedWorkflowProjection(wf17Id)
+    expect(proj17.ok && proj17.value.workflow.status).toBe('READY')
+    const paused16 = await asRole('keel_control', (c) =>
+      c.query<{ cnt: number }>(
+        `SELECT count(*)::int AS cnt FROM managed_workflow
+         WHERE id = ANY($1::uuid[]) AND status='PAUSED'`,
+        [budgetWfIds.slice(0, 16)],
+      ),
+    )
+    expect(paused16.rows[0]?.cnt).toBe(16)
+
+    // 再注入多仓混合专属等待 + #557 不健康持有人到期重观测 + 同时间戳扫描中途插入，验证跨仓公平与游标重启有界恢复
+    const checkingTarget = await createWorkflowWithTasks(repoA, { title: 'repoA-checking-target' })
+    const unhealthyHolder = await createWorkflowWithTasks(repoA, {
+      title: 'repoA-unhealthy-holder',
+    })
+    const unhealthyDepWait = await createWorkflowWithTasks(repoA, { title: 'repoA-dep-wait-557' })
+    const checkingTargetId = mustAt(checkingTarget.taskIds, 0, 'checkingTargetId')
+    const unhealthyHolderId = mustAt(unhealthyHolder.taskIds, 0, 'unhealthyHolderId')
+    const unhealthyDepWaitId = mustAt(unhealthyDepWait.taskIds, 0, 'unhealthyDepWaitId')
+    const unreadyWaitIds: string[] = []
+    for (let i = 0; i < 4; i += 1) {
+      const { taskIds } = await createWorkflowWithTasks(repoA, { title: `repoA-unready-${i}` })
+      unreadyWaitIds.push(mustAt(taskIds, 0, `repoA-unready-${i}`))
+    }
+
+    const { taskIds: coolBIds } = await createWorkflowWithTasks(repoB, {
+      title: 'repoB-cooldown',
+    })
+    const { taskIds: scopeBIds, workflowId: doneChildWf } = await createWorkflowWithTasks(repoB, {
+      title: 'repoB-child-done',
+    })
+    const coolTaskB = mustAt(coolBIds, 0, 'coolTaskB')
+    const scopeTaskB = mustAt(scopeBIds, 0, 'scopeTaskB')
+    await asOwner(async (c) => {
+      await c.query(`UPDATE managed_ticket_task SET status='CHECKING', updated_at=$2 WHERE id=$1`, [
+        checkingTargetId,
+        now,
+      ])
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='RUNNING', lease_token=$2, lease_until='2026-12-11T10:00:00.000Z', updated_at=$3
+         WHERE id=$1`,
+        [unhealthyHolderId, randomUUID(), now],
+      )
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', last_error=$2, handoff=$3::jsonb, updated_at=$4
+         WHERE id=$1`,
+        [
+          unhealthyDepWaitId,
+          `DEPENDENCY_WAIT:${unhealthyHolderId}:557-unhealthy`,
+          JSON.stringify({
+            supervision: {
+              dependency_wait: {
+                target_task_id: unhealthyHolderId,
+                reason: 'wait unhealthy holder',
+                wait_deadline_at: '2026-12-11T10:30:00.000Z',
+                created_at: now,
+              },
+            },
+          }),
+          now,
+        ],
+      )
+      for (const unreadyId of unreadyWaitIds) {
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='PAUSED', last_error=$2, handoff=$3::jsonb, updated_at=$4
+           WHERE id=$1`,
+          [
+            unreadyId,
+            `DEPENDENCY_WAIT:${checkingTargetId}:future`,
+            JSON.stringify({
+              supervision: {
+                dependency_wait: {
+                  target_task_id: checkingTargetId,
+                  reason: 'wait checking target',
+                  wait_deadline_at: '2026-12-11T12:00:00.000Z',
+                  created_at: now,
+                },
+              },
+            }),
+            now,
+          ],
+        )
+      }
+      await c.query(`UPDATE managed_workflow SET status='DONE', updated_at=$2 WHERE id=$1`, [
+        doneChildWf,
+        now,
+      ])
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', last_error='ADAPTIVE_RESCUE_COOLDOWN:2026-12-11T10:30:00.000Z:ready',
+             handoff=$2::jsonb, updated_at=$3
+         WHERE id=$1`,
+        [
+          coolTaskB,
+          JSON.stringify({
+            supervision: { adaptive_cooldown: { next_retry_at: '2026-12-11T10:30:00.000Z' } },
+          }),
+          now,
+        ],
+      )
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='PAUSED', last_error=$2, updated_at=$3
+         WHERE id=$1`,
+        [scopeTaskB, `SCOPE_FOLLOWUP_WORKFLOW:${doneChildWf}:expanded`, now],
+      )
+    })
+
+    const actions: string[] = []
+    for (let step = 0; step < 5; step += 1) {
+      const res = await reconcileReplanAndAdaptiveWaits(now, {})
+      if (res !== null) actions.push(`${res.taskId}:${res.action}`)
+      if (step === 1) {
+        resetSupervisorScanCursor()
+        const midInsert = await createWorkflowWithTasks(repoA, { title: 'repoA-mid-scan-unready' })
+        const midWaitId = mustAt(midInsert.taskIds, 0, 'midWaitId')
+        await asOwner((c) =>
+          c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED', last_error=$2, handoff=$3::jsonb, updated_at=$4
+             WHERE id=$1`,
+            [
+              midWaitId,
+              `DEPENDENCY_WAIT:${checkingTargetId}:mid-scan`,
+              JSON.stringify({
+                supervision: {
+                  dependency_wait: {
+                    target_task_id: checkingTargetId,
+                    reason: 'mid-scan wait',
+                    wait_deadline_at: '2026-12-11T12:00:00.000Z',
+                    created_at: now,
+                  },
+                },
+              }),
+              now,
+            ],
+          ),
+        )
+      }
+      if (
+        actions.includes(`${coolTaskB}:cooldown_reschedule_wakeup`) &&
+        actions.includes(`${scopeTaskB}:replan_child_delivered`)
+      ) {
+        break
+      }
+    }
+    expect(actions).toContain(`${coolTaskB}:cooldown_reschedule_wakeup`)
+    expect(actions).toContain(`${scopeTaskB}:replan_child_delivered`)
+    const dep557After = await getManagedTicket(unhealthyDepWaitId)
+    expect(dep557After.ok && dep557After.value.status).toBe('PAUSED')
+    expect(
+      dep557After.ok
+        ? ((
+            dep557After.value.handoff as {
+              supervision?: { dependency_wait?: { wait_deadline_at?: string } }
+            }
+          )?.supervision?.dependency_wait?.wait_deadline_at ?? '') > now
+        : false,
+    ).toBe(true)
   })
 })

@@ -42,6 +42,7 @@ import {
   readIndependentBudgetLedgerInTx,
   reconcileProactiveHotspotCoordination,
   reconcileReplanAndAdaptiveWaits,
+  resetAdaptiveWaitScanCursor,
 } from './adaptive-rescue-store.js'
 import { readRootWorkflowBudgetUsageInTx, readTaskObservedFacts } from './budget-evidence.js'
 import {
@@ -78,7 +79,7 @@ import {
   MAX_SUPERVISOR_PAGE_SIZE,
   MAX_SUPERVISOR_RESCUES_PER_FINGERPRINT,
   recordLastServedFairness,
-  resetSupervisorScanCursor,
+  resetSupervisorScanCursor as resetScannerCursor,
   SUPERVISOR_ACTION_CATEGORY,
   SUPERVISOR_DECISION_KEY,
   type SupervisorFailoverSummary,
@@ -116,11 +117,17 @@ import {
   isolateWorkflowNodeOnNonBusinessExitInTx,
   lockWorkflowForTaskResumeInTx,
   moveWorkflowNodeAndSyncInTx,
+  resetWorkflowWaitScanCursor,
 } from './workflow-store.js'
+
+export function resetSupervisorScanCursor(): void {
+  resetScannerCursor()
+  resetAdaptiveWaitScanCursor()
+  resetWorkflowWaitScanCursor()
+}
 
 export {
   MAX_SUPERVISOR_RESCUES_PER_FINGERPRINT,
-  resetSupervisorScanCursor,
   SUPERVISOR_ACTION_CATEGORY,
   SUPERVISOR_DECISION_KEY,
   type SupervisorFailoverSummary,
