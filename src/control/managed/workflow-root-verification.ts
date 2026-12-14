@@ -46,8 +46,8 @@ import {
   commitExists,
   getCommitTreeSha,
   inspectTicketWorktree,
-  integrateDependencyCommits,
   isAncestor,
+  probeAndIntegrateDependencyCommits,
 } from './ticket-workspace.js'
 import { cloneFromManagedSource, repoLocation, workflowSource } from './workflow-archive.js'
 import {
@@ -77,6 +77,8 @@ export interface WorkflowRootVerificationReport {
   readonly completion_target: ManagedWorkflow['completion_target']
   readonly integrated_commit: string
   readonly tree_sha?: string
+  readonly baseline_commit?: string
+  readonly input_commits?: readonly { readonly node_key: string; readonly commit_sha: string }[]
   readonly contract_digest?: string | null
   readonly checks?: readonly ProjectCheckResult[]
   readonly reused_single_node: boolean
@@ -91,6 +93,8 @@ interface RootVerificationFailureMetadata {
   readonly treeSha?: string
   readonly contractDigest?: string | null
   readonly checks?: readonly ProjectCheckResult[]
+  readonly conflictFiles?: readonly string[]
+  readonly conflictFingerprint?: string
 }
 
 export type RootIntegrationVerifyHook = (input: {
@@ -646,6 +650,7 @@ function createRootVerifyTempRoot(): Promise<string> {
 async function canReuseSingleLeafContractEvidence(input: {
   readonly gitDir: string
   readonly workflow: ManagedWorkflow
+  readonly leafNode: ManagedWorkflowNode
   readonly candidateCommit: string
   readonly leafEvidence: VerifiedNodeEvidenceRecord
   readonly contract: NonNullable<ProjectVerificationBinding['contract']>
@@ -655,6 +660,22 @@ async function canReuseSingleLeafContractEvidence(input: {
 > {
   const binding = input.leafEvidence.taskProjectVerification
   if (binding === null || binding.contract === null) return { matched: false }
+  if (binding.baseline !== input.workflow.baseline_commit) return { matched: false }
+  if (
+    input.leafNode.node_key.startsWith(DELTA_NODE_PREFIX) &&
+    input.leafNode.depends_on.length >= 2
+  ) {
+    return { matched: false }
+  }
+  const conflictProvenance = objectRecord(
+    objectRecord(input.leafEvidence.verifyEv.evidence)?.conflict_resolution_provenance,
+  )
+  if (
+    typeof conflictProvenance?.workflow_baseline_commit === 'string' &&
+    conflictProvenance.workflow_baseline_commit !== input.workflow.baseline_commit
+  ) {
+    return { matched: false }
+  }
   if (canonicalJson(binding.contract) !== canonicalJson(input.contract)) return { matched: false }
   const pv = objectRecord(objectRecord(input.leafEvidence.verifyEv.evidence)?.project_verification)
   if (pv?.status !== 'executed' || pv.contract_digest !== projectVerificationDigest(binding)) {
@@ -891,6 +912,7 @@ async function runCombinedCandidateVerification(
     const contractReuse = await canReuseSingleLeafContractEvidence({
       gitDir: inspectionGitDir,
       workflow,
+      leafNode: firstLeaf,
       candidateCommit: firstLeaf.output_commit,
       leafEvidence: firstLeafEvidence,
       contract,
@@ -997,10 +1019,16 @@ async function runCombinedCandidateVerification(
           sourcePath: (await commitExists(candidateWorkspace, cSha)) ? candidateWorkspace : sPath,
         })
       }
-      const integrated = await integrateDependencyCommits(candidateWorkspace, deps)
+      const integrated = await probeAndIntegrateDependencyCommits(candidateWorkspace, deps)
       if (!integrated.ok) {
         const detail = integrated.error.detail
-        if (detail.includes('不可达') || detail.includes('无效')) {
+        if (
+          integrated.error.kind === 'WORKSPACE_ERROR' ||
+          detail.includes('不可达') ||
+          detail.includes('无效') ||
+          detail.includes('DEPENDENCY_OBJECT_MISSING') ||
+          detail.includes('DEPENDENCY_FETCH_FAILED')
+        ) {
           return ok({
             ok: false,
             kind: 'recoverable',
@@ -1009,13 +1037,32 @@ async function runCombinedCandidateVerification(
             metadata: { integratedCommit, contractDigest },
           })
         }
-        const isConflict = detail.includes('CONFLICT') || integrated.error.kind === 'CONFLICT'
         return ok({
           ok: false,
-          kind: isConflict ? 'recoverable' : 'blocked',
-          code: isConflict ? 'INTEGRATION_MERGE_CONFLICT' : integrated.error.kind,
+          kind: 'blocked',
+          code: integrated.error.kind,
           detail,
           metadata: { integratedCommit, contractDigest },
+        })
+      }
+      if (integrated.value.kind === 'conflict') {
+        const conflictFiles = integrated.value.conflictFiles
+        const filesNote = conflictFiles.length > 0 ? conflictFiles.join(', ') : '未知冲突文件'
+        const conflictFingerprint = sha256CanonicalJson({
+          inputs: deps.map((d) => [d.key, d.commit]),
+          conflict_files: conflictFiles,
+        })
+        return ok({
+          ok: false,
+          kind: 'recoverable',
+          code: 'INTEGRATION_MERGE_CONFLICT',
+          detail: `DEPENDENCY_HANDOFF_CONFLICT: 依赖节点 ${integrated.value.firstConflictDepKey} 与当前汇聚基线存在合并冲突（${filesNote}）`,
+          metadata: {
+            integratedCommit,
+            contractDigest,
+            conflictFiles,
+            conflictFingerprint,
+          },
         })
       }
       integratedCommit = integrated.value.commit
@@ -1303,6 +1350,10 @@ async function recordRootVerificationBlockedWithLease(
         ? { contract_digest: metadata.contractDigest }
         : {}),
       ...(metadata?.checks !== undefined ? { checks: metadata.checks } : {}),
+      ...(metadata?.conflictFiles !== undefined ? { conflictFiles: metadata.conflictFiles } : {}),
+      ...(metadata?.conflictFingerprint !== undefined
+        ? { conflictFingerprint: metadata.conflictFingerprint }
+        : {}),
     })
     return ok<RootDeliveryReconcileResult>({
       kind: 'blocked',
@@ -1331,6 +1382,29 @@ async function spawnRootDeltaRepairInTx(
   }
   const workflow = claim.workflow
   const currentVersion = snapshot.graphVersion
+  if (
+    failureCode === 'INTEGRATION_MERGE_CONFLICT' &&
+    metadata?.conflictFingerprint !== undefined &&
+    metadata.conflictFingerprint !== ''
+  ) {
+    const repeatedConflict = await c.query<{ count: number }>(
+      `SELECT count(*)::int AS count
+       FROM managed_workflow_event
+       WHERE workflow_id=$1
+         AND type='ManagedWorkflowDeltaRepairSpawned'
+         AND payload->>'failureCode'='INTEGRATION_MERGE_CONFLICT'
+         AND payload->>'conflictFingerprint'=$2`,
+      [workflow.id, metadata.conflictFingerprint],
+    )
+    if ((repeatedConflict.rows[0]?.count ?? 0) > 0) {
+      return err(
+        makeError(
+          'STAGE_GATE_FAILED',
+          `INTEGRATION_CONFLICT_NO_PROGRESS: 合流冲突指纹（${metadata.conflictFingerprint.slice(0, 12)}）无新进展，停止重复派单并切换处置策略`,
+        ),
+      )
+    }
+  }
   const priorRoundCount = nodes.filter((n) => n.node_key.startsWith(DELTA_NODE_PREFIX)).length
   if (priorRoundCount >= MAX_ROOT_DELTA_ROUNDS) {
     return err(
@@ -1493,6 +1567,10 @@ async function spawnRootDeltaRepairInTx(
     ...(metadata?.treeSha !== undefined ? { tree_sha: metadata.treeSha } : {}),
     ...(metadata?.contractDigest !== undefined ? { contract_digest: metadata.contractDigest } : {}),
     ...(metadata?.checks !== undefined ? { checks: metadata.checks } : {}),
+    ...(metadata?.conflictFiles !== undefined ? { conflictFiles: metadata.conflictFiles } : {}),
+    ...(metadata?.conflictFingerprint !== undefined
+      ? { conflictFingerprint: metadata.conflictFingerprint }
+      : {}),
   })
   await workflowEvent(c, workflow.id, 'ManagedWorkflowDeltaRepairSpawned', {
     round,
@@ -1502,6 +1580,10 @@ async function spawnRootDeltaRepairInTx(
     deltaTicketId,
     acceptance: dedupedAcceptance,
     failureCode,
+    ...(metadata?.conflictFiles !== undefined ? { conflictFiles: metadata.conflictFiles } : {}),
+    ...(metadata?.conflictFingerprint !== undefined
+      ? { conflictFingerprint: metadata.conflictFingerprint }
+      : {}),
   })
   if (unlockToReady) {
     await workflowEvent(c, workflow.id, 'ManagedWorkflowStatusChanged', {
@@ -1879,6 +1961,16 @@ export async function reconcileWorkflowRootDelivery(
     )
     if (!spawned.ok) {
       if (spawned.error.kind === 'CONFLICT') return err(spawned.error)
+      const isNoProgress = spawned.error.detail.startsWith('INTEGRATION_CONFLICT_NO_PROGRESS:')
+      if (isNoProgress) {
+        return recordRootVerificationBlockedWithLease(
+          claim,
+          precheckSnapshot,
+          'INTEGRATION_CONFLICT_NO_PROGRESS',
+          spawned.error.detail,
+          combinedVal.metadata,
+        )
+      }
       return ok({
         kind: 'blocked',
         code: spawned.error.kind,
@@ -1986,6 +2078,10 @@ export async function reconcileWorkflowRootDelivery(
     graph_version: precheckSnapshot.graphVersion,
     ledger_revision: ledger.ledger_revision,
     completion_target: precheckSnapshot.completionTarget,
+    baseline_commit: workflow.baseline_commit,
+    input_commits: nodes
+      .filter((n): n is ManagedWorkflowNode & { readonly output_commit: string } => n.output_commit !== null)
+      .map((n) => ({ node_key: n.node_key, commit_sha: n.output_commit })),
     integrated_commit: combinedVal.integratedCommit,
     tree_sha: combinedVal.treeSha,
     contract_digest: combinedVal.contractDigest,

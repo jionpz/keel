@@ -1063,6 +1063,253 @@ export interface DependencyCommitInput {
   readonly sourcePath: string
 }
 
+export type ProbeDependencyIntegrationOutcome =
+  | {
+      readonly kind: 'integrated'
+      readonly commit: string
+      readonly integrated: readonly { readonly key: string; readonly commit: string }[]
+    }
+  | {
+      readonly kind: 'conflict'
+      readonly prefixCommit: string
+      readonly firstConflictDepKey: string
+      readonly conflictFiles: readonly string[]
+      readonly integratedPrefix: readonly { readonly key: string; readonly commit: string }[]
+    }
+
+function sanitizeConflictRefSegment(key: string): string {
+  return key.replace(/[^A-Za-z0-9._-]/g, '-') || 'dep'
+}
+
+export function conflictInputRefName(nodeKey: string): string {
+  return `refs/keel/conflict-inputs/${sanitizeConflictRefSegment(nodeKey)}`
+}
+
+async function fetchAndVerifyDependencyCommit(
+  targetPath: string,
+  dep: DependencyCommitInput,
+  remoteSlot: number,
+): Promise<Result<void>> {
+  if (!VALID_HEX_SHA.test(dep.commit)) {
+    return err(
+      makeError('WORKSPACE_ERROR', `DEPENDENCY_OBJECT_MISSING: 依赖 ${dep.key} 输出 commit 无效：${dep.commit}`),
+    )
+  }
+  let branchFetchError: string | null = null
+  // 先拉取引用分支以确保 Git 2.34 在关闭 allowTipSHA1InWant 时仍可完整获取上游对象
+  try {
+    await git(targetPath, [
+      'fetch',
+      '--no-tags',
+      dep.sourcePath,
+      `+refs/heads/*:refs/remotes/keel-dep-${remoteSlot}/*`,
+    ])
+  } catch (error) {
+    branchFetchError = error instanceof Error ? error.message : String(error)
+  }
+  if (!(await commitExists(targetPath, dep.commit))) {
+    try {
+      await git(targetPath, ['fetch', '--no-tags', dep.sourcePath, dep.commit])
+    } catch {
+      // 若分支引用已成功拉取而指定 SHA 仍无法取回，则属于源仓缺少该提交对象
+    }
+  }
+  if (!(await commitExists(targetPath, dep.commit))) {
+    if (branchFetchError !== null) {
+      return err(
+        makeError(
+          'WORKSPACE_ERROR',
+          `DEPENDENCY_FETCH_FAILED: 无法从源工作区获取依赖 ${dep.key} 提交 ${dep.commit}：${branchFetchError}`,
+        ),
+      )
+    }
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `DEPENDENCY_OBJECT_MISSING: 依赖 ${dep.key} 提交 ${dep.commit} 在源仓库不可达`,
+      ),
+    )
+  }
+  return ok(undefined)
+}
+
+/**
+ * 探测并尝试合入多前置依赖产出：
+ * - 若可无冲突汇聚，返回集成后的 `integrated` 提交；
+ * - 若对象缺失或拉取失败，返回 `WORKSPACE_ERROR`（`DEPENDENCY_OBJECT_MISSING` / `DEPENDENCY_FETCH_FAILED`）；
+ * - 若发生确定性内容合并冲突，中止脏合并保持干净前缀提交并收集全部冲突文件路径与全部依赖对象。
+ */
+export async function probeAndIntegrateDependencyCommits(
+  targetPath: string,
+  dependencies: readonly DependencyCommitInput[],
+): Promise<Result<ProbeDependencyIntegrationOutcome>> {
+  const firstDep = dependencies[0]
+  if (firstDep === undefined) {
+    return err(makeError('SCHEMA_VIOLATION', '依赖集成缺少上游提交'))
+  }
+  if (!VALID_HEX_SHA.test(firstDep.commit)) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `DEPENDENCY_OBJECT_MISSING: 依赖 ${firstDep.key} 输出 commit 无效：${firstDep.commit}`,
+      ),
+    )
+  }
+  if (!(await commitExists(targetPath, firstDep.commit))) {
+    const fetchedFirst = await fetchAndVerifyDependencyCommit(targetPath, firstDep, 0)
+    if (!fetchedFirst.ok) return fetchedFirst
+  }
+  const integrated: { readonly key: string; readonly commit: string }[] = [
+    { key: firstDep.key, commit: firstDep.commit },
+  ]
+  try {
+    let prefixCommit = await git(targetPath, ['rev-parse', 'HEAD'])
+    const conflictFileSet = new Set<string>()
+    let firstConflictDepKey: string | null = null
+
+    for (let i = 1; i < dependencies.length; i++) {
+      const dep = dependencies[i]
+      if (dep === undefined) continue
+      const fetched = await fetchAndVerifyDependencyCommit(targetPath, dep, i)
+      if (!fetched.ok) return fetched
+
+      if (firstConflictDepKey !== null) {
+        if (!(await isAncestor(targetPath, dep.commit, prefixCommit))) {
+          try {
+            await git(targetPath, [
+              'merge',
+              '--no-ff',
+              '--no-edit',
+              '-m',
+              `chore(workflow): probe dependency ${dep.key} (${dep.commit.slice(0, 7)})`,
+              dep.commit,
+            ])
+            await git(targetPath, ['reset', '--hard', prefixCommit])
+          } catch {
+            const conflictRaw = await git(targetPath, [
+              'diff',
+              '--name-only',
+              '--diff-filter=U',
+            ]).catch(() => '')
+            for (const file of conflictRaw
+              .split('\n')
+              .map((s) => s.trim())
+              .filter(Boolean)) {
+              conflictFileSet.add(file)
+            }
+            await git(targetPath, ['merge', '--abort']).catch(() => undefined)
+          }
+        }
+        continue
+      }
+
+      if (await isAncestor(targetPath, dep.commit, prefixCommit)) {
+        integrated.push({ key: dep.key, commit: dep.commit })
+        continue
+      }
+      try {
+        await git(targetPath, [
+          'merge',
+          '--no-ff',
+          '--no-edit',
+          '-m',
+          `chore(workflow): integrate dependency ${dep.key} (${dep.commit.slice(0, 7)})`,
+          dep.commit,
+        ])
+        prefixCommit = await git(targetPath, ['rev-parse', 'HEAD'])
+        integrated.push({ key: dep.key, commit: dep.commit })
+      } catch {
+        const conflictRaw = await git(targetPath, ['diff', '--name-only', '--diff-filter=U']).catch(
+          () => '',
+        )
+        for (const file of conflictRaw
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean)) {
+          conflictFileSet.add(file)
+        }
+        await git(targetPath, ['merge', '--abort']).catch(() => undefined)
+        firstConflictDepKey = dep.key
+      }
+    }
+
+    if (firstConflictDepKey !== null) {
+      return ok({
+        kind: 'conflict',
+        prefixCommit,
+        firstConflictDepKey,
+        conflictFiles: [...conflictFileSet].sort(),
+        integratedPrefix: integrated,
+      })
+    }
+    return ok({ kind: 'integrated', commit: prefixCommit, integrated })
+  } catch (error) {
+    return err(
+      makeError(
+        'WORKSPACE_ERROR',
+        `DEPENDENCY_FETCH_FAILED: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    )
+  }
+}
+
+/**
+ * 为私有工作区写入冲突修复输入分支引用并提取摘要（仅做只读本地引用管理）。
+ */
+export async function populateConflictInputRefsAndSummary(
+  targetPath: string,
+  workflowBaselineCommit: string,
+  dependencies: readonly DependencyCommitInput[],
+): Promise<
+  Result<
+    readonly {
+      readonly node_key: string
+      readonly commit_sha: string
+      readonly ref: string
+      readonly changed_files: readonly string[]
+      readonly diff_stat: string
+    }[]
+  >
+> {
+  const inputs: {
+    readonly node_key: string
+    readonly commit_sha: string
+    readonly ref: string
+    readonly changed_files: readonly string[]
+    readonly diff_stat: string
+  }[] = []
+  const hasWorkflowBaseline =
+    VALID_HEX_SHA.test(workflowBaselineCommit) &&
+    (await commitExists(targetPath, workflowBaselineCommit))
+  for (let i = 0; i < dependencies.length; i++) {
+    const dep = dependencies[i]
+    if (dep === undefined) continue
+    const fetched = await fetchAndVerifyDependencyCommit(targetPath, dep, i)
+    if (!fetched.ok) return fetched
+    const ref = conflictInputRefName(dep.key)
+    await git(targetPath, ['update-ref', ref, dep.commit])
+    const baseRef = hasWorkflowBaseline ? `${workflowBaselineCommit}..${dep.commit}` : dep.commit
+    const changed = hasWorkflowBaseline
+      ? await changedFiles(targetPath, workflowBaselineCommit, dep.commit).then((r) =>
+          r.ok ? r.value.slice(0, 64) : [],
+        )
+      : []
+    const stat = hasWorkflowBaseline
+      ? await git(targetPath, ['diff', '--stat', baseRef])
+          .then((s) => s.slice(0, 600))
+          .catch(() => '')
+      : ''
+    inputs.push({
+      node_key: dep.key,
+      commit_sha: dep.commit,
+      ref,
+      changed_files: changed,
+      diff_stat: stat,
+    })
+  }
+  return ok(inputs)
+}
+
 /**
  * 为多前置依赖汇聚节点生成确定性集成基线（按 `depends_on` 顺序在隔离工作区执行 `--no-ff` 合并）；
  * 发生行级文件冲突时立即中止合并并返回带冲突文件列表的 `DEPENDENCY_HANDOFF_CONFLICT`。
@@ -1076,81 +1323,17 @@ export async function integrateDependencyCommits(
     readonly integrated: readonly { readonly key: string; readonly commit: string }[]
   }>
 > {
-  const firstDep = dependencies[0]
-  if (firstDep === undefined) {
-    return err(makeError('SCHEMA_VIOLATION', '依赖集成缺少上游提交'))
-  }
-  const integrated: { readonly key: string; readonly commit: string }[] = [
-    { key: firstDep.key, commit: firstDep.commit },
-  ]
-  try {
-    let currentHead = await git(targetPath, ['rev-parse', 'HEAD'])
-    for (let i = 1; i < dependencies.length; i++) {
-      const dep = dependencies[i]
-      if (dep === undefined) continue
-      if (!VALID_HEX_SHA.test(dep.commit)) {
-        return err(makeError('CONFLICT', `依赖 ${dep.key} 输出 commit 无效：${dep.commit}`))
-      }
-      // 先拉取引用分支以确保 Git 2.34 在关闭 allowTipSHA1InWant 时仍可完整获取上游对象
-      await git(targetPath, [
-        'fetch',
-        '--no-tags',
-        dep.sourcePath,
-        `+refs/heads/*:refs/remotes/keel-dep-${i}/*`,
-      ])
-      if (!(await commitExists(targetPath, dep.commit))) {
-        await git(targetPath, ['fetch', '--no-tags', dep.sourcePath, dep.commit]).catch(
-          () => undefined,
-        )
-      }
-      if (!(await commitExists(targetPath, dep.commit))) {
-        return err(
-          makeError(
-            'CONFLICT',
-            `DEPENDENCY_HANDOFF_CONFLICT: 依赖 ${dep.key} 提交 ${dep.commit} 在源仓库不可达`,
-          ),
-        )
-      }
-      if (await isAncestor(targetPath, dep.commit, currentHead)) {
-        integrated.push({ key: dep.key, commit: dep.commit })
-        continue
-      }
-      try {
-        await git(targetPath, [
-          'merge',
-          '--no-ff',
-          '--no-edit',
-          '-m',
-          `chore(workflow): integrate dependency ${dep.key} (${dep.commit.slice(0, 7)})`,
-          dep.commit,
-        ])
-      } catch {
-        const conflictRaw = await git(targetPath, ['diff', '--name-only', '--diff-filter=U']).catch(
-          () => '',
-        )
-        const conflictFiles = conflictRaw
-          .split('\n')
-          .map((s) => s.trim())
-          .filter(Boolean)
-        await git(targetPath, ['merge', '--abort']).catch(() => undefined)
-        const filesNote = conflictFiles.length > 0 ? conflictFiles.join(', ') : '未知冲突文件'
-        return err(
-          makeError(
-            'CONFLICT',
-            `DEPENDENCY_HANDOFF_CONFLICT: 依赖节点 ${dep.key} 与当前汇聚基线存在合并冲突（${filesNote}）`,
-          ),
-        )
-      }
-      currentHead = await git(targetPath, ['rev-parse', 'HEAD'])
-      integrated.push({ key: dep.key, commit: dep.commit })
-    }
-    return ok({ commit: currentHead, integrated })
-  } catch (error) {
+  const probed = await probeAndIntegrateDependencyCommits(targetPath, dependencies)
+  if (!probed.ok) return probed
+  if (probed.value.kind === 'conflict') {
+    const filesNote =
+      probed.value.conflictFiles.length > 0 ? probed.value.conflictFiles.join(', ') : '未知冲突文件'
     return err(
       makeError(
         'CONFLICT',
-        `DEPENDENCY_HANDOFF_CONFLICT: ${error instanceof Error ? error.message : String(error)}`,
+        `DEPENDENCY_HANDOFF_CONFLICT: 依赖节点 ${probed.value.firstConflictDepKey} 与当前汇聚基线存在合并冲突（${filesNote}）`,
       ),
     )
   }
+  return ok({ commit: probed.value.commit, integrated: probed.value.integrated })
 }

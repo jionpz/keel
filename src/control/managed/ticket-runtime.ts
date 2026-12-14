@@ -87,6 +87,7 @@ import {
 } from './ticket-resume.js'
 import {
   authorizedVerifyFailures,
+  buildConflictResolutionProvenance,
   buildExecuteWorktreeCheckpoint,
   type CommitPolicyReworkHandoff,
   ciReworkForInput,
@@ -1381,6 +1382,10 @@ async function runClaimedManagedTicket(
             remote: remoteChecks,
           },
         }),
+    ...buildConflictResolutionProvenance(
+      claim.task.handoff,
+      workflowNode?.workflow_baseline_commit,
+    ),
   }
   if (
     !autoProvenFlakeReverify &&

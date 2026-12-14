@@ -12,6 +12,7 @@ import type {
   ManagedWorkflowTickResult,
 } from '../../contracts/managed.js'
 import { ZERO_USAGE } from '../../contracts/types.js'
+import { runProjectChecks } from '../../execution/project-verification.js'
 import { asOwner, asOwnerTx, asRole, closePool, getPool } from '../../fact/db.js'
 import { GitCliPushGateway } from '../../fact/git-push.js'
 import { GitWorkspace, managedBaselineBranch } from '../../fact/git-workspace.js'
@@ -46,8 +47,14 @@ import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './
 import { loadTicketPackage, workflowEvidenceTarget } from './ticket-gates.js'
 import { stageGateDigest } from './ticket-protocol.js'
 import { type ManagedTicketWorker, tickManagedTicket } from './ticket-runtime.js'
-import { claimManagedTicketTask, ticketEvent, withManagedTicketClaim } from './ticket-store.js'
-import { diffDigest } from './ticket-workspace.js'
+import {
+  claimManagedTicketTask,
+  integrationConflictForTask,
+  ticketEvent,
+  withManagedTicketClaim,
+} from './ticket-store.js'
+import { diffDigest, probeAndIntegrateDependencyCommits } from './ticket-workspace.js'
+import { materializeOneNode, validateConflictRepairScope } from './workflow-archive.js'
 import { cancelManagedWorkflow, releaseDoneWorkflowIssueClaims } from './workflow-control.js'
 import { reconcileWorkflowRootDelivery } from './workflow-root-verification.js'
 import {
@@ -6029,5 +6036,605 @@ describe('managed ingress remote mirror baseline', () => {
         (n) => n.node_key === 'delta-repair-r1' && n.status === 'ARCHIVED',
       ),
     ).toBe(true)
+  })
+
+  it('#546 合流冲突修复票自动物化执行、双独立行为断言防 -s ours、基线前移防旧证据复用并保留输入映射', async () => {
+    const plan = fixtureRoutePlan('M', 2)
+    const parallelConflictPlan: JstackRoutePlan = {
+      ...plan,
+      summary: 'two independent leaves editing same file for conflict repair',
+      tickets: plan.tickets.map((t) => ({
+        ...t,
+        depends_on: [],
+        scope_paths: ['src'],
+        acceptance: [`实现 ${t.key} 行为并在 src/shared.txt 保留标记`],
+      })),
+    }
+    const seeded = await seedWorkflow(parallelConflictPlan, {
+      completionTarget: 'branch_ready',
+      importPlan: false,
+    })
+    const advisoryPath = join(dirname(seeded.repo), 'route-546-advisory.json')
+    await writeFile(
+      advisoryPath,
+      JSON.stringify(
+        fixtureRoutePackage({
+          protocolVersion: '2.0',
+          planningContract: 'advisory',
+          completionTarget: 'branch_ready',
+          capabilityMode: 'needs-only',
+        }),
+      ),
+    )
+    // 提前在 repo 写入两条互相独立的本地行为断言（仅当某侧分支出现在祖先历史时检查该侧成果，不依赖事先硬编码 SHA）
+    const dualIndependentChecks = {
+      version: '1',
+      checks: [
+        {
+          id: 'preserve-p1',
+          kind: 'local',
+          argv: [
+            'node',
+            '-e',
+            "const {execFileSync}=require('child_process'),fs=require('fs');const log=execFileSync('git',['log','--format=%s','-n','20','HEAD'],{encoding:'utf8'});if(log.includes('part-1-commit')&&!fs.readFileSync('src/shared.txt','utf8').includes('FROM_P1'))process.exit(1)",
+          ],
+          paths: ['.'],
+        },
+        {
+          id: 'preserve-p2',
+          kind: 'local',
+          argv: [
+            'node',
+            '-e',
+            "const {execFileSync}=require('child_process'),fs=require('fs');const log=execFileSync('git',['log','--format=%s','-n','20','HEAD'],{encoding:'utf8'});if(log.includes('part-2-commit')&&!fs.readFileSync('src/shared.txt','utf8').includes('FROM_P2'))process.exit(1)",
+          ],
+          paths: ['.'],
+        },
+      ],
+    }
+    await asOwner((c) =>
+      c.query('UPDATE repo SET verification_contract=$2::jsonb WHERE id=$1', [
+        seeded.repoId,
+        JSON.stringify(dualIndependentChecks),
+      ]),
+    )
+    const wfRes = await createManagedWorkflow(
+      seeded.repoId,
+      advisoryPath,
+      [
+        'GitHub issue acme/widget#546：双并行叶节点写同一文件合流修复',
+        '',
+        '## 验收标准',
+        '- [ ] part-1 在 src/shared.txt 写入 FROM_P1',
+        '- [ ] part-2 在 src/shared.txt 写入 FROM_P2',
+      ].join('\n'),
+      { scopePaths: ['src'], worktreeRoot: join(seeded.worktreeRoot, 'run-546') },
+    )
+    if (!wfRes.ok) throw new Error(wfRes.error.detail)
+    const wfId = wfRes.value
+    expect((await commitManagedWorkflowPlan(wfId, parallelConflictPlan)).ok).toBe(true)
+
+    const branchCommits = new Map<string, string>()
+    let repairMode: 'drop_side' | 'merge_ours' | 'proper' = 'drop_side'
+    let sawIntegrationConflictContext = false
+    let driftedBase: string | null = null
+    let injectDriftOnDeltaReview = false
+    const makeConflictWorker = (): ManagedWorkflowWorker => {
+      const ticketWorker: ManagedTicketWorker = {
+        harness: 'pi',
+        toolInventory: workerTools,
+        verifyProject: runProjectChecks,
+        run: async (input) => {
+          if (input.stage === 'execute') {
+            if (input.package.ticket.id === parallelConflictPlan.tickets[0]!.ticket_id) {
+              await mkdir(join(input.workspace_path, 'src'), { recursive: true })
+              await writeFile(join(input.workspace_path, 'src', 'shared.txt'), 'FROM_P1\n')
+              await git(input.workspace_path, 'add', 'src/shared.txt')
+              await git(input.workspace_path, 'commit', '-m', 'part-1-commit')
+              const sha = await head(input.workspace_path)
+              branchCommits.set('ticket-1', sha)
+              return { ok: true, value: { output: success('execute', { commit: sha, worktree_head: sha }) as never, usage: ZERO_USAGE } }
+            }
+            if (input.package.ticket.id === parallelConflictPlan.tickets[1]!.ticket_id) {
+              await mkdir(join(input.workspace_path, 'src'), { recursive: true })
+              await writeFile(join(input.workspace_path, 'src', 'shared.txt'), 'FROM_P2\n')
+              await git(input.workspace_path, 'add', 'src/shared.txt')
+              await git(input.workspace_path, 'commit', '-m', 'part-2-commit')
+              const sha = await head(input.workspace_path)
+              branchCommits.set('ticket-2', sha)
+              return { ok: true, value: { output: success('execute', { commit: sha, worktree_head: sha }) as never, usage: ZERO_USAGE } }
+            }
+            // delta-repair-r1：确认上下文收到 integration_conflict 事实 JSON 与提示段
+            const hasSection = input.context.sections.some((s) => s.id === 'integration_conflict')
+            const factsSection = input.context.sections.find((s) => s.id === 'facts')
+            if (hasSection && factsSection?.content.includes('"integration_conflict"')) {
+              sawIntegrationConflictContext = true
+            }
+            if (repairMode === 'drop_side') {
+              const sha = await commitFile(input.workspace_path, 'src/shared.txt', 'FROM_P1\nONLY_ONE\n')
+              return { ok: true, value: { output: success('execute', { commit: sha, worktree_head: sha }) as never, usage: ZERO_USAGE } }
+            }
+            if (repairMode === 'merge_ours') {
+              await git(input.workspace_path, 'merge', '--no-edit', '-s', 'ours', 'refs/keel/conflict-inputs/ticket-2')
+              const sha = await head(input.workspace_path)
+              return { ok: true, value: { output: success('execute', { commit: sha, worktree_head: sha }) as never, usage: ZERO_USAGE } }
+            }
+            // proper：合并两侧并发提交并合并前移基线（若已注入 merge_sync），同时在 src/shared.txt 保留双方需求
+            try {
+              await git(input.workspace_path, 'merge', '--no-edit', 'refs/keel/conflict-inputs/ticket-2')
+            } catch {
+              // 解决内容冲突：保留 FROM_P1 与 FROM_P2
+            }
+            if (driftedBase !== null) {
+              await git(input.workspace_path, 'fetch', '--no-tags', seeded.repo, driftedBase).catch(() => undefined)
+              const baseMerged = await git(input.workspace_path, 'merge-base', '--is-ancestor', driftedBase, 'HEAD')
+                .then(() => true)
+                .catch(() => false)
+              if (!baseMerged) {
+                await git(input.workspace_path, 'merge', '--no-edit', driftedBase)
+              }
+            }
+            await mkdir(join(input.workspace_path, 'src'), { recursive: true })
+            await writeFile(join(input.workspace_path, 'src', 'shared.txt'), 'FROM_P1\nFROM_P2\n')
+            await git(input.workspace_path, 'add', 'src/shared.txt')
+            if ((await git(input.workspace_path, 'status', '--porcelain')).trim() !== '') {
+              await git(input.workspace_path, 'commit', '--no-edit', '-m', 'fix(integration): merge both sides cleanly')
+            }
+            const sha = await head(input.workspace_path)
+            return { ok: true, value: { output: success('execute', { commit: sha, worktree_head: sha }) as never, usage: ZERO_USAGE } }
+          }
+          const current = await head(input.workspace_path)
+          if (input.stage === 'verify') {
+            const snap = extractStageObligationSnapshot(input.context)
+            return {
+              ok: true,
+              value: {
+                output: success('verify', {
+                  worktree_head: current,
+                  checks: [
+                    {
+                      command: 'node -e "check-both"',
+                      exit_code: 0,
+                      passed: true,
+                      output_digest: sha256Text('ok'),
+                      output_excerpt: 'ok',
+                    },
+                  ],
+                  ...(snap.obligations.length > 0
+                    ? {
+                        obligation_verifications: snap.obligations.map((o) => ({
+                          obligation_id: o.obligation_id,
+                          status: 'satisfied',
+                          basis: `verified obligation ${o.obligation_id}`,
+                          check_commands: ['node -e "check-both"'],
+                        })),
+                      }
+                    : {}),
+                }) as never,
+                usage: ZERO_USAGE,
+              },
+            }
+          }
+          if (input.stage === 'review') {
+            if (injectDriftOnDeltaReview && driftedBase === null && input.package.ticket.id.includes('DELTA')) {
+              injectDriftOnDeltaReview = false
+              driftedBase = await commitFile(seeded.repo, 'src/upstream_546.txt', 'upstream main advance\n')
+              const deltaRow = (
+                await asRole('keel_control', (c) =>
+                  c.query<{ id: string }>(
+                    `SELECT ticket_task_id AS id FROM managed_workflow_node WHERE workflow_id=$1 AND node_key='delta-repair-r1' ORDER BY graph_version DESC LIMIT 1`,
+                    [wfId],
+                  ),
+                )
+              ).rows[0]
+              if (deltaRow?.id) {
+                await asOwner((c) =>
+                  c.query(
+                    `UPDATE managed_ticket_task
+                     SET handoff = COALESCE(handoff, '{}'::jsonb) || jsonb_build_object('merge_sync', jsonb_build_object('base_sha', $2::text, 'synced_head_sha', $3::text, 'conflict', false))
+                     WHERE id=$1`,
+                    [deltaRow.id, driftedBase, current],
+                  ),
+                )
+              }
+            }
+            const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+            if (!digest.ok) throw new Error(digest.error.detail)
+            const snap = extractStageObligationSnapshot(input.context)
+            return {
+              ok: true,
+              value: {
+                output: success('review', {
+                  review: { reviewed_commit: current, diff_digest: digest.value, findings: [] },
+                  ...(snap.obligations.length > 0
+                    ? {
+                        obligation_verifications: snap.obligations.map((o) => ({
+                          obligation_id: o.obligation_id,
+                          status: 'satisfied',
+                          basis: `reviewed obligation ${o.obligation_id}`,
+                        })),
+                      }
+                    : {}),
+                }) as never,
+                usage: ZERO_USAGE,
+              },
+            }
+          }
+          const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+          return {
+            ok: true,
+            value: {
+              output: success('land', {
+                land: {
+                  branch,
+                  commit: current,
+                  action_intent: { kind: 'push_and_pr', remote: 'origin', pr_title: '546', pr_body: '546' },
+                },
+              }) as never,
+              usage: ZERO_USAGE,
+            },
+          }
+        },
+      }
+      return obligationVerifyingWorker(ticketWorker, 'git status --porcelain')
+    }
+
+    // 1. 先运行到 delta-repair-r1 自动生成并物化（无需人工 workflow-retry）
+    const untilDeltaMat = await tickUntil(
+      wfId,
+      makeConflictWorker(),
+      (r) => r.action === 'materialized' && r.nodeKey === 'delta-repair-r1',
+      25,
+    )
+    expect(untilDeltaMat.at(-1)?.status).toBe('READY')
+    expect(untilDeltaMat.some((r) => r.status === 'PAUSED')).toBe(false)
+
+    const p1Sha = branchCommits.get('ticket-1')!
+    const p2Sha = branchCommits.get('ticket-2')!
+    expect(p1Sha).toMatch(/^[a-f0-9]{40}$/)
+    expect(p2Sha).toMatch(/^[a-f0-9]{40}$/)
+
+    // 校验重复物化 / 重启幂等：仅有一张 delta-repair-r1 且 integration_conflict 与双侧本地 ref 已就绪
+    const projMat = await getManagedWorkflowProjection(wfId)
+    if (!projMat.ok) throw new Error(projMat.error.detail)
+    const deltaNode = projMat.value.nodes.find((n) => n.node_key === 'delta-repair-r1')!
+    expect(deltaNode.ticket_task_id).toBeTruthy()
+    expect(projMat.value.nodes.filter((n) => n.node_key.startsWith('delta-repair-'))).toHaveLength(1)
+    const deltaTask = await asRole('keel_control', (c) =>
+      c.query<{ id: string; handoff: unknown; worktree_path: string }>(
+        'SELECT id, handoff, worktree_path FROM managed_ticket_task WHERE id=$1',
+        [deltaNode.ticket_task_id],
+      ),
+    )
+    const parsedConflict = integrationConflictForTask(deltaTask.rows[0]!.handoff)
+    expect(parsedConflict).not.toBeNull()
+    expect(parsedConflict?.conflict_files).toEqual(['src/shared.txt'])
+    expect(parsedConflict?.inputs.map((i) => `${i.node_key}:${i.commit_sha}`)).toEqual([
+      `ticket-1:${p1Sha}`,
+      `ticket-2:${p2Sha}`,
+    ])
+    expect(
+      (await git(deltaTask.rows[0]!.worktree_path, 'rev-parse', 'refs/keel/conflict-inputs/ticket-1')).trim(),
+    ).toBe(p1Sha)
+    expect(
+      (await git(deltaTask.rows[0]!.worktree_path, 'rev-parse', 'refs/keel/conflict-inputs/ticket-2')).trim(),
+    ).toBe(p2Sha)
+    // 再次物化同一工作流无新节点产生（持锁重入或二次物化均幂等）
+    const rematToken = randomUUID()
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_workflow SET status='RUNNING', lease_token=$2, lease_until=now() + interval '5 minutes' WHERE id=$1`,
+        [wfId, rematToken],
+      ),
+    )
+    const wfRunningProj = await getManagedWorkflowProjection(wfId)
+    if (!wfRunningProj.ok) throw new Error(wfRunningProj.error.detail)
+    const remat = await materializeOneNode(
+      {
+        workflow: wfRunningProj.value.workflow,
+        token: rematToken,
+        attempt: 1,
+      },
+      JSON.parse(
+        JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready', capabilityMode: 'needs-only' })),
+      ),
+    )
+    expect(remat).toEqual({ ok: true, value: null })
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_workflow SET status='READY', lease_token=NULL, lease_until=NULL WHERE id=$1`,
+        [wfId],
+      ),
+    )
+
+    // 2. 反例 A：丢弃一侧提交未合并 ticket-2 -> execute 阶段门禁直接拒绝
+    repairMode = 'drop_side'
+    await tickManagedTicket(makeConflictWorker(), deltaNode.ticket_task_id!)
+    expect(sawIntegrationConflictContext).toBe(true)
+    const afterDrop = await asRole('keel_control', (c) =>
+      c.query<{ status: string; last_error: string | null }>(
+        'SELECT status, last_error FROM managed_ticket_task WHERE id=$1',
+        [deltaNode.ticket_task_id],
+      ),
+    )
+    expect(afterDrop.rows[0]?.status).toBe('PAUSED')
+    expect(afterDrop.rows[0]?.last_error).toContain('未合入并行依赖节点 ticket-2')
+
+    // 重置工作区到 clean prefix 后测试反例 B（-s ours）：祖先满足但丢失 FROM_P2 -> verify 独立行为断言失败
+    await git(deltaTask.rows[0]!.worktree_path, 'reset', '--hard', parsedConflict!.base_commit)
+    const resumedForOurs = await resumeManagedTicket(
+      deltaNode.ticket_task_id!,
+      new Date().toISOString(),
+    )
+    if (!resumedForOurs.ok) throw new Error(resumedForOurs.error.detail)
+    repairMode = 'merge_ours'
+    await tickManagedTicket(makeConflictWorker(), deltaNode.ticket_task_id!)
+    const verifyOursStages = await asRole('keel_control', (c) =>
+      c.query<{ status: string; error: string | null; evidence: { project_verification?: { local?: { id: string; exit_code: number }[] } } | null }>(
+        `SELECT status, error, evidence FROM managed_ticket_stage
+         WHERE task_id=$1 AND stage='verify' ORDER BY attempt DESC, started_at DESC LIMIT 1`,
+        [deltaNode.ticket_task_id],
+      ),
+    )
+    expect(
+      verifyOursStages.rows[0]?.evidence?.project_verification?.local?.find(
+        (c) => c.id === 'preserve-p2',
+      )?.exit_code,
+    ).toBe(1)
+
+    // 3. 正确解决冲突并通过旧基线 verify -> 在同轮 review 前触发基线前移 -> 拒绝旧基线结果并重验后收敛 DONE
+    await asOwner((c) =>
+      c.query(`UPDATE managed_ticket_task SET max_attempts=16 WHERE id=$1`, [
+        deltaNode.ticket_task_id,
+      ]),
+    )
+    repairMode = 'proper'
+    injectDriftOnDeltaReview = true
+    await tickManagedTicket(makeConflictWorker(), deltaNode.ticket_task_id!)
+    expect(driftedBase).toMatch(/^[a-f0-9]{40}$/)
+    const afterStaleReview = await asRole('keel_control', (c) =>
+      c.query<{ status: string; last_error: string | null }>(
+        'SELECT status, last_error FROM managed_ticket_task WHERE id=$1',
+        [deltaNode.ticket_task_id],
+      ),
+    )
+    expect(afterStaleReview.rows[0]?.status).toBe('PAUSED')
+    expect(afterStaleReview.rows[0]?.last_error).toContain('STALE_EVIDENCE')
+
+    // 让 delta-repair-r1 通过正规恢复入口继续 execute（在已有冲突解基础上 merge 最新 B1）-> verify -> review -> root -> DONE
+    await asOwner((c) =>
+      c.query(`UPDATE managed_ticket_task SET max_attempts=16 WHERE id=$1`, [
+        deltaNode.ticket_task_id,
+      ]),
+    )
+    const resumedAfterDrift = await resumeManagedTicket(
+      deltaNode.ticket_task_id!,
+      new Date().toISOString(),
+    )
+    if (!resumedAfterDrift.ok) throw new Error(resumedAfterDrift.error.detail)
+    await asOwner((c) =>
+      c.query(`UPDATE managed_ticket_task SET current_stage='execute' WHERE id=$1`, [
+        deltaNode.ticket_task_id,
+      ]),
+    )
+    const converged = await tickUntil(wfId, makeConflictWorker(), (r) => r.status === 'DONE', 25)
+    const endProj = await getManagedWorkflowProjection(wfId)
+    if (!endProj.ok) throw new Error(endProj.error.detail)
+    if (converged.at(-1)?.status !== 'DONE') {
+      throw new Error(
+        `#546 convergence failed: status=${endProj.value.workflow.status} last_error=${endProj.value.workflow.last_error} node=${JSON.stringify(endProj.value.nodes.map((n) => [n.node_key, n.status, n.last_error]))}`,
+      )
+    }
+    expect(converged.at(-1)?.status).toBe('DONE')
+    expect(endProj.value.nodes.find((n) => n.node_key === 'ticket-1')?.status).toBe('ARCHIVED')
+    expect(endProj.value.nodes.find((n) => n.node_key === 'ticket-2')?.status).toBe('ARCHIVED')
+    expect(endProj.value.nodes.find((n) => n.node_key === 'delta-repair-r1')?.status).toBe('ARCHIVED')
+
+    const passedEventRow = (
+      await asRole('keel_control', (c) =>
+        c.query<{ payload: unknown }>(
+          `SELECT payload FROM managed_workflow_event
+           WHERE workflow_id=$1 AND type='ManagedWorkflowRootVerificationPassed'
+           ORDER BY seq DESC LIMIT 1`,
+          [wfId],
+        ),
+      )
+    ).rows[0]
+    expect(passedEventRow).toBeDefined()
+    const report = passedEventRow?.payload as {
+      baseline_commit?: string
+      integrated_commit?: string
+      input_commits?: { node_key: string; commit_sha: string }[]
+    }
+    expect(report.baseline_commit).toBe(endProj.value.workflow.baseline_commit)
+    const reviewStageEv = await asRole('keel_control', (c) =>
+      c.query<{ evidence: { conflict_resolution_provenance?: { synced_base_commit?: string } } | null }>(
+        `SELECT evidence FROM managed_ticket_stage
+         WHERE task_id=$1 AND stage='review' AND status='SUCCEEDED'
+         ORDER BY attempt DESC LIMIT 1`,
+        [deltaNode.ticket_task_id],
+      ),
+    )
+    expect(reviewStageEv.rows[0]?.evidence?.conflict_resolution_provenance?.synced_base_commit).toBe(
+      driftedBase!,
+    )
+    expect(report.input_commits).toEqual(
+      expect.arrayContaining([
+        { node_key: 'ticket-1', commit_sha: p1Sha },
+        { node_key: 'ticket-2', commit_sha: p2Sha },
+      ]),
+    )
+    const finalWorktree = endProj.value.nodes.find((n) => n.node_key === 'delta-repair-r1')?.worktree_path
+    expect(finalWorktree).toBeTruthy()
+    expect(await head(finalWorktree!)).toBe(report.integrated_commit)
+  })
+
+  it('#546 冲突保护矩阵：同指纹无进展切换处置、越界冲突拒绝、缺失对象分离以及取消收敛', async () => {
+    // 1. 缺失对象 vs 内容冲突分离
+    const tmpRepo = await mkdtemp(join(tmpdir(), 'keel-546-matrix-'))
+    await run('git', ['init', '-b', 'main', tmpRepo])
+    await git(tmpRepo, 'config', 'user.name', 'Keel Test')
+    await git(tmpRepo, 'config', 'user.email', 'keel@example.test')
+    const baseSha = await commitFile(tmpRepo, 'src/a.txt', 'base\n')
+    const fakeMissingSha = 'f'.repeat(40)
+    const missingRes = await probeAndIntegrateDependencyCommits(tmpRepo, [
+      { key: 'p1', commit: baseSha, sourcePath: tmpRepo },
+      { key: 'p2', commit: fakeMissingSha, sourcePath: tmpRepo },
+    ])
+    expect(missingRes.ok).toBe(false)
+    if (!missingRes.ok) {
+      expect(missingRes.error.kind).toBe('WORKSPACE_ERROR')
+      expect(missingRes.error.detail).toContain('DEPENDENCY_OBJECT_MISSING')
+    }
+    await rm(tmpRepo, { recursive: true, force: true })
+
+    // 2. 同指纹无进展切换处置（不再重复生成第 2 轮冲突修复）+ 越界冲突拒绝 + 取消收敛
+    const plan = fixtureRoutePlan('M', 2)
+    const parallelPlan: JstackRoutePlan = {
+      ...plan,
+      tickets: plan.tickets.map((t) => ({
+        ...t,
+        depends_on: [],
+        scope_paths: ['src'],
+        acceptance: [`实现 ${t.key}`],
+      })),
+    }
+    const seeded = await seedWorkflow(parallelPlan, { completionTarget: 'branch_ready' })
+    const p1SharedWorker = workerWith(async (input) => {
+      if (input.stage === 'execute') {
+        const isFirst = input.package.ticket.id === parallelPlan.tickets[0]!.ticket_id
+        const commit = await commitFile(
+          input.workspace_path,
+          'src/shared.txt',
+          isFirst ? 'SIDE_A\n' : 'SIDE_B\n',
+        )
+        return success('execute', { commit, worktree_head: commit })
+      }
+      const current = await head(input.workspace_path)
+      if (input.stage === 'verify') {
+        return success('verify', {
+          worktree_head: current,
+          checks: [
+            {
+              command: 'git status --porcelain',
+              exit_code: 0,
+              passed: true,
+              output_digest: sha256Text('clean'),
+              output_excerpt: 'clean',
+            },
+          ],
+        })
+      }
+      if (input.stage === 'review') {
+        const digest = await diffDigest(input.workspace_path, input.baseline_commit, current)
+        if (!digest.ok) throw new Error(digest.error.detail)
+        return success('review', {
+          review: { reviewed_commit: current, diff_digest: digest.value, findings: [] },
+        })
+      }
+      const branch = await git(input.workspace_path, 'rev-parse', '--abbrev-ref', 'HEAD')
+      return success('land', {
+        land: { branch, commit: current, action_intent: { kind: 'push_and_pr', remote: 'origin', pr_title: 'x', pr_body: 'x' } },
+      })
+    })
+    // 运行到 delta-repair-r1 物化前停下或物化后测试取消 & 越界
+    const matTrace = await tickUntil(
+      seeded.workflowId,
+      obligationVerifyingWorker(p1SharedWorker),
+      (r) => r.action === 'materialized' && r.nodeKey === 'delta-repair-r1',
+      25,
+    )
+    expect(matTrace.at(-1)?.status).toBe('READY')
+
+    // 测试重复同一冲突指纹触发 INTEGRATION_CONFLICT_NO_PROGRESS 阻断（禁止反复派单空转）
+    const projNow = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!projNow.ok) throw new Error(projNow.error.detail)
+    const leaf1 = projNow.value.nodes.find((n) => n.node_key === 'ticket-1')!
+    const leaf2 = projNow.value.nodes.find((n) => n.node_key === 'ticket-2')!
+    const pkgObj = JSON.parse(
+      JSON.stringify(fixtureRoutePackage({ completionTarget: 'branch_ready' })),
+    )
+    const leaseToken546 = randomUUID()
+    const probeSecond = await asOwnerTx(async (c) => {
+      const claimRes = await c.query(
+        `UPDATE managed_workflow SET status='RUNNING', lease_token=$2, lease_until=now() + interval '5 minutes' WHERE id=$1 RETURNING *`,
+        [seeded.workflowId, leaseToken546],
+      )
+      return claimRes.rows[0]
+    })
+    expect(probeSecond).toBeDefined()
+    // 构造仅有相同冲突两叶且已生成过一次相同 fingerprint 的归档快照测试 no-progress 切换
+    await asOwner(async (c) => {
+      await c.query(
+        `DELETE FROM managed_workflow_node WHERE workflow_id=$1 AND graph_version=$2 AND node_key='delta-repair-r1'`,
+        [seeded.workflowId, projNow.value.workflow.current_graph_version],
+      )
+    })
+    const latestWf = await getManagedWorkflowProjection(seeded.workflowId)
+    if (!latestWf.ok) throw new Error(latestWf.error.detail)
+    const noProgRoot = await reconcileWorkflowRootDelivery(
+      { workflow: latestWf.value.workflow, token: leaseToken546, attempt: 1 },
+      pkgObj,
+    )
+    expect(noProgRoot.ok).toBe(true)
+    if (noProgRoot.ok) {
+      expect(noProgRoot.value.kind).toBe('blocked')
+      if (noProgRoot.value.kind === 'blocked') {
+        expect(noProgRoot.value.code).toBe('INTEGRATION_CONFLICT_NO_PROGRESS')
+      }
+    }
+
+    // 取消冲突修复工作流收敛到 CANCELLED
+    const seededCancel = await seedWorkflow(parallelPlan, { completionTarget: 'branch_ready' })
+    await tickUntil(
+      seededCancel.workflowId,
+      obligationVerifyingWorker(p1SharedWorker),
+      (r) => r.action === 'materialized' && r.nodeKey === 'delta-repair-r1',
+      25,
+    )
+    const cancelProj = await getManagedWorkflowProjection(seededCancel.workflowId)
+    if (!cancelProj.ok) throw new Error(cancelProj.error.detail)
+    const canceled = await cancelManagedWorkflow(
+      seededCancel.workflowId,
+      cancelProj.value.workflow.current_graph_version,
+      'stop 546',
+      new Date().toISOString(),
+    )
+    if (!canceled.ok) throw new Error(canceled.error.detail)
+    expect(canceled.value.status).toBe('CANCELLED')
+
+    // 3. 冲突越界拒绝：scope_paths 校验拦截非授权目录，且受保护路径拦截碰撞到受保护文件
+    const oosScopeRes = validateConflictRepairScope(['outside/shared.txt'], ['src'], ['src'])
+    expect(oosScopeRes.ok).toBe(false)
+    if (!oosScopeRes.ok) {
+      expect(oosScopeRes.error.kind).toBe('PERMISSION_DENIED')
+      expect(oosScopeRes.error.detail).toContain('DEPENDENCY_CONFLICT_OUT_OF_SCOPE')
+    }
+    const seededOos = await seedWorkflow(parallelPlan, { completionTarget: 'branch_ready' })
+    await tickUntil(
+      seededOos.workflowId,
+      obligationVerifyingWorker(p1SharedWorker),
+      (r) => r.action === 'planned' && r.nodeKey === 'delta-repair-r1',
+      25,
+    )
+    await asOwner((c) =>
+      c.query('UPDATE repo SET protected_paths=$2::jsonb WHERE id=$1', [
+        seededOos.repoId,
+        JSON.stringify(['src/shared.txt']),
+      ]),
+    )
+    const oosTick = await tickUntil(
+      seededOos.workflowId,
+      obligationVerifyingWorker(p1SharedWorker),
+      (r) => r.status === 'PAUSED' || r.status === 'DONE',
+      10,
+    )
+    expect(oosTick.at(-1)?.status).toBe('PAUSED')
+    const oosProj = await getManagedWorkflowProjection(seededOos.workflowId)
+    if (!oosProj.ok) throw new Error(oosProj.error.detail)
+    expect(oosProj.value.workflow.status).toBe('PAUSED')
+    expect(oosProj.value.workflow.last_error).toContain('DEPENDENCY_CONFLICT_OUT_OF_SCOPE')
+    expect(leaf1.node_key).toBe('ticket-1')
+    expect(leaf2.node_key).toBe('ticket-2')
   })
 })
