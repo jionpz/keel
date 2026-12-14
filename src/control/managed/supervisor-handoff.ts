@@ -60,6 +60,21 @@ export interface SupervisionHandoffState {
     readonly target_task_id: string
     readonly wait_deadline_at: string
     readonly reason: string
+    readonly overlapping_paths?: readonly string[]
+    readonly created_at?: string
+    readonly reobserved_at?: string
+    readonly reobserve_count?: number
+    readonly holder_control_generation?: number
+    readonly holder_status?: string
+    readonly holder_liveness_state?: string
+    readonly holder_anomaly?: string | null
+    readonly reconstructed_from_legacy_timeout?: boolean
+  }
+  readonly dependency_wait_legacy_gap?: {
+    readonly detected_at: string
+    readonly missing_evidence: string
+    readonly owner: 'human_operator'
+    readonly next_trigger: string
   }
   readonly replan_followup?: {
     readonly child_workflow_id: string
@@ -295,6 +310,7 @@ export function readSupervisionState(handoff: unknown): SupervisionHandoffState 
   const rawSystemicIsolated = asObjectRecord(raw.systemic_isolated)
   const rawCooldown = asObjectRecord(raw.adaptive_cooldown)
   const rawDepWait = asObjectRecord(raw.dependency_wait)
+  const rawDepLegacyGap = asObjectRecord(raw.dependency_wait_legacy_gap)
   const rawReplanFollowup = asObjectRecord(raw.replan_followup)
   return {
     ...(asObjectRecord(raw.active_rescue) !== null
@@ -356,6 +372,55 @@ export function readSupervisionState(handoff: unknown): SupervisionHandoffState 
             target_task_id: rawDepWait.target_task_id,
             wait_deadline_at: String(rawDepWait.wait_deadline_at ?? ''),
             reason: String(rawDepWait.reason ?? ''),
+            ...(Array.isArray(rawDepWait.overlapping_paths)
+              ? {
+                  overlapping_paths: rawDepWait.overlapping_paths.filter(
+                    (v): v is string => typeof v === 'string',
+                  ),
+                }
+              : {}),
+            ...(typeof rawDepWait.created_at === 'string'
+              ? { created_at: rawDepWait.created_at }
+              : {}),
+            ...(typeof rawDepWait.reobserved_at === 'string'
+              ? { reobserved_at: rawDepWait.reobserved_at }
+              : {}),
+            ...(typeof rawDepWait.reobserve_count === 'number'
+              ? { reobserve_count: rawDepWait.reobserve_count }
+              : {}),
+            ...(typeof rawDepWait.holder_control_generation === 'number'
+              ? { holder_control_generation: rawDepWait.holder_control_generation }
+              : {}),
+            ...(typeof rawDepWait.holder_status === 'string'
+              ? { holder_status: rawDepWait.holder_status }
+              : {}),
+            ...(typeof rawDepWait.holder_liveness_state === 'string'
+              ? { holder_liveness_state: rawDepWait.holder_liveness_state }
+              : {}),
+            ...('holder_anomaly' in rawDepWait &&
+            (rawDepWait.holder_anomaly === null || typeof rawDepWait.holder_anomaly === 'string')
+              ? { holder_anomaly: rawDepWait.holder_anomaly }
+              : {}),
+            ...(typeof rawDepWait.reconstructed_from_legacy_timeout === 'boolean'
+              ? {
+                  reconstructed_from_legacy_timeout: rawDepWait.reconstructed_from_legacy_timeout,
+                }
+              : {}),
+          },
+        }
+      : {}),
+    ...(rawDepLegacyGap !== null &&
+    typeof rawDepLegacyGap.detected_at === 'string' &&
+    typeof rawDepLegacyGap.missing_evidence === 'string'
+      ? {
+          dependency_wait_legacy_gap: {
+            detected_at: rawDepLegacyGap.detected_at,
+            missing_evidence: rawDepLegacyGap.missing_evidence,
+            owner: 'human_operator' as const,
+            next_trigger: String(
+              rawDepLegacyGap.next_trigger ??
+                'explicit_ticket_resume_or_cancel_after_verifying_dependency',
+            ),
           },
         }
       : {}),
