@@ -95,7 +95,11 @@ async function attemptManagedPhase(
       }
     }
     case 'ticket': {
-      const result = await tickManagedTicket(options.worker, options.ticketTaskId)
+      const nowIso = options.supervisorDeps?.now?.()
+      const result =
+        nowIso === undefined
+          ? await tickManagedTicket(options.worker, options.ticketTaskId)
+          : await tickManagedTicket(options.worker, options.ticketTaskId, { now: nowIso })
       if (!result.ok) return result
       if (result.value === null) return { ok: true, value: null }
       return {
@@ -112,8 +116,10 @@ async function attemptManagedPhase(
       }
     }
     case 'workflow': {
+      const nowIso = options.supervisorDeps?.now?.()
       const result = await tickManagedWorkflow(options.worker, options.workflowId, {
         inlineTicket,
+        ...(nowIso === undefined ? {} : { now: nowIso }),
       })
       if (!result.ok) return result
       if (result.value === null) return { ok: true, value: null }
