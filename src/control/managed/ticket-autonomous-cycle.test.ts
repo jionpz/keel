@@ -17,6 +17,7 @@ import { runCheckGatewayOnce } from './check-gateway.js'
 import { listCheckEvidence } from './check-store.js'
 import { recordDelegationPolicy } from './decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
+import { extractStageObligationSnapshot } from './requirement-obligations.js'
 import { getManagedTicket, listManagedTicketStages, tickManagedTicket } from './ticket-runtime.js'
 import { diffDigest } from './ticket-workspace.js'
 import {
@@ -33,6 +34,55 @@ const tempDirs: string[] = []
 
 function okUsage<T>(value: T): { readonly ok: true; readonly value: T } {
   return { ok: true, value }
+}
+
+function withObligationVerifications<T extends ManagedWorkflowWorker>(worker: T): T {
+  return {
+    ...worker,
+    run: async (input) => {
+      const res = await worker.run(input)
+      if (!res.ok) return res
+      const out = res.value.output as unknown as Record<string, unknown>
+      if (
+        (input.stage !== 'verify' && input.stage !== 'review') ||
+        out.status !== 'completed' ||
+        out.obligation_verifications !== undefined
+      ) {
+        return res
+      }
+      const snap = extractStageObligationSnapshot(input.context)
+      if (snap.obligations.length === 0) return res
+      const checks = Array.isArray(out.checks)
+        ? (out.checks as Array<{ command?: string; passed?: boolean; exit_code?: number }>)
+        : []
+      const firstCmd = checks.find(
+        (c) => c.passed === true && c.exit_code === 0 && typeof c.command === 'string',
+      )?.command
+      return {
+        ...res,
+        value: {
+          ...res.value,
+          output: {
+            ...out,
+            obligation_verifications: snap.obligations.map((o) =>
+              input.stage === 'verify'
+                ? {
+                    obligation_id: o.obligation_id,
+                    status: 'satisfied',
+                    basis: `verified ${o.obligation_id}`,
+                    ...(firstCmd !== undefined ? { check_commands: [firstCmd] } : {}),
+                  }
+                : {
+                    obligation_id: o.obligation_id,
+                    status: 'satisfied',
+                    basis: `reviewed ${o.obligation_id}`,
+                  },
+            ),
+          } as never,
+        },
+      }
+    },
+  }
 }
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
@@ -180,7 +230,7 @@ async function seedRepoAndWorkflow(options: {
     repoId,
     pkgPath,
     options.request ??
-      '# feat: add health endpoint\n\n- [ ] implement src/health.ts\n- [ ] keep output deterministic',
+      '# feat: deliver target module\n\n- [ ] implement target module\n- [ ] keep output deterministic',
     {
       scopePaths: options.scopePaths ?? ['src'],
       worktreeRoot,
@@ -211,6 +261,8 @@ describe('protocol 2.0 default autonomous cycle', () => {
     const seeded = await seedRepoAndWorkflow({
       protocolVersion: '2.0',
       completionTarget: 'branch_ready',
+      request:
+        '# feat: add health endpoint\n\n- [ ] implement src/health.ts\n- [ ] keep output deterministic',
       externalIssue: 'https://github.com/example/demo/issues/42',
     })
 
@@ -235,7 +287,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
     const verifyWorkspacePaths: string[] = []
     const reviewWorkspacePaths: string[] = []
 
-    const worker: ManagedWorkflowWorker = {
+    const worker: ManagedWorkflowWorker = withObligationVerifications({
       harness: 'pi',
       toolInventory: workerTools,
       plan: async () => {
@@ -311,7 +363,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         }
         throw new Error('land stage must not invoke LLM worker in protocol 2.0')
       },
-    }
+    })
 
     // 1. Daemon-mode coordinator tick (inlineTicket: false): direct intake + immediate materialization in 1 tick!
     const intake = await tickManagedWorkflow(worker, seeded.workflowId, { inlineTicket: false })
@@ -393,7 +445,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
             mergeableState: 'clean',
           }),
       }
-      const worker: ManagedWorkflowWorker = {
+      const worker: ManagedWorkflowWorker = withObligationVerifications({
         harness: 'pi',
         toolInventory: workerTools,
         pullRequests: prStates,
@@ -457,7 +509,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
           }
           throw new Error('land must be deterministic')
         },
-      }
+      })
 
       await tickManagedWorkflow(worker, seeded.workflowId, { inlineTicket: false })
       const proj = await getManagedWorkflowProjection(seeded.workflowId)
@@ -585,7 +637,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
       scopePaths: ['src'],
     })
 
-    const noisyAuthorWorker: ManagedWorkflowWorker = {
+    const noisyAuthorWorker: ManagedWorkflowWorker = withObligationVerifications({
       harness: 'pi',
       toolInventory: workerTools,
       run: async (input) => {
@@ -643,7 +695,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
           } as never,
         })
       },
-    }
+    })
 
     await tickManagedWorkflow(noisyAuthorWorker, seeded.workflowId, { inlineTicket: false })
     const proj = await getManagedWorkflowProjection(seeded.workflowId)
@@ -712,7 +764,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
     let secondExecuteSawVerifyRework = false
     let secondExecuteSawReviewFinding = false
 
-    const worker: ManagedWorkflowWorker = {
+    const worker: ManagedWorkflowWorker = withObligationVerifications({
       harness: 'pi',
       toolInventory: workerTools,
       run: async (input) => {
@@ -798,7 +850,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
           } as never,
         })
       },
-    }
+    })
 
     await tickManagedWorkflow(worker, seeded.workflowId, { inlineTicket: false })
     const proj = await getManagedWorkflowProjection(seeded.workflowId)
@@ -882,7 +934,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
     })
     let v1PlanCalls = 0
     let v1LandCalls = 0
-    const v1Worker: ManagedWorkflowWorker = {
+    const v1Worker: ManagedWorkflowWorker = withObligationVerifications({
       harness: 'pi',
       toolInventory: workerTools,
       plan: async () => {
@@ -970,7 +1022,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
           } as never,
         })
       },
-    }
+    })
     for (let i = 0; i < 8; i++) {
       const res = await tickManagedWorkflow(v1Worker, v1Seeded.workflowId, { inlineTicket: true })
       if (!res.ok) throw new Error(res.error.detail)
@@ -994,7 +1046,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         completionTarget: 'branch_ready',
       })
       let round = 0
-      const verifyOnlyWorker: ManagedWorkflowWorker = {
+      const verifyOnlyWorker: ManagedWorkflowWorker = withObligationVerifications({
         harness: 'pi',
         toolInventory: workerTools,
         plan: async () => okUsage({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) }),
@@ -1060,7 +1112,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
             } as never,
           })
         },
-      }
+      })
       await tickManagedWorkflow(verifyOnlyWorker, seeded.workflowId, {
         inlineTicket: false,
       })
@@ -1085,7 +1137,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
         completionTarget: 'branch_ready',
       })
       let round = 0
-      const v1ReworkWorker: ManagedWorkflowWorker = {
+      const v1ReworkWorker: ManagedWorkflowWorker = withObligationVerifications({
         harness: 'pi',
         toolInventory: workerTools,
         plan: async () => okUsage({ usage: ZERO_USAGE, output: fixtureRoutePlan('S', 1) }),
@@ -1181,7 +1233,7 @@ describe('protocol 2.0 default autonomous cycle', () => {
             } as never,
           })
         },
-      }
+      })
       for (let i = 0; i < 20; i += 1) {
         const res = await tickManagedWorkflow(v1ReworkWorker, seeded.workflowId, {
           inlineTicket: true,

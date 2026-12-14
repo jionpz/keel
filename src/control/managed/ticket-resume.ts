@@ -27,7 +27,7 @@ import {
   parseProjectVerificationBinding,
   projectVerificationDigest,
 } from '../../shared/project-verification.js'
-import { pullRequestTitle, ticketPrBody } from '../pr-description.js'
+import { normalizeIssueReferenceKey, pullRequestTitle, ticketPrBody } from '../pr-description.js'
 import { verifyProjectCommit } from '../project-verification.js'
 import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recovery-policy.js'
 import { selectRecovery } from '../recovery-policy.js'
@@ -1206,7 +1206,11 @@ export async function persistLandCompletionInTx(
       pr_body: (() => {
         const nodeIssue = workflowNode?.node_external_issue ?? null
         const workflowIssue = workflowNode?.workflow_external_issue ?? null
-        const hasDistinctNodeIssue = nodeIssue !== null && nodeIssue !== workflowIssue
+        const normNode = normalizeIssueReferenceKey(nodeIssue, repoBinding.remote_url)
+        const normWf = normalizeIssueReferenceKey(workflowIssue, repoBinding.remote_url)
+        const hasDistinctNodeIssue =
+          nodeIssue !== null &&
+          (normNode !== null && normWf !== null ? normNode !== normWf : nodeIssue !== workflowIssue)
         const singleTopLevelPrReady =
           ticketPackage.completion_target === 'pr_ready' &&
           (workflowNode?.graph_node_count ?? 1) <= 1 &&

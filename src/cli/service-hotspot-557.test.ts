@@ -27,6 +27,7 @@ import { publishHighAutonomyPolicy } from '../control/managed/autonomy-policy.js
 import { readRootWorkflowBudgetUsageInTx } from '../control/managed/budget-evidence.js'
 import { openDecisionRequestForTicket } from '../control/managed/decision-store.js'
 import { resolveManagedPrDecision } from '../control/managed/pr-decision-control.js'
+import { extractStageObligationSnapshot } from '../control/managed/requirement-obligations.js'
 import { claimManagedTicketTask } from '../control/managed/ticket-store.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
 import {
@@ -348,6 +349,7 @@ describe('#557 / #556 / #536 serveMain 热点重观测、释放唤醒与三单�
           }
         }
         const current = await runGit(input.workspace_path, 'rev-parse', 'HEAD')
+        const snap = extractStageObligationSnapshot(input.context)
         if (input.stage === 'verify') {
           return {
             ok: true as const,
@@ -367,6 +369,16 @@ describe('#557 / #556 / #536 serveMain 热点重观测、释放唤醒与三单�
                     output_excerpt: 'ok',
                   },
                 ],
+                ...(snap.obligations.length === 0
+                  ? {}
+                  : {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied',
+                        basis: `verified ${o.obligation_id}`,
+                        check_commands: ['pnpm test'],
+                      })),
+                    }),
               },
               usage: BILLED_STAGE_USAGE,
             },
@@ -388,6 +400,15 @@ describe('#557 / #556 / #536 serveMain 热点重观测、释放唤醒与三单�
                   diff_digest: digest.value,
                   findings: [],
                 },
+                ...(snap.obligations.length === 0
+                  ? {}
+                  : {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied',
+                        basis: `reviewed ${o.obligation_id}`,
+                      })),
+                    }),
               },
               usage: BILLED_STAGE_USAGE,
             },
@@ -883,6 +904,7 @@ describe('#557 / #556 / #536 serveMain 热点重观测、释放唤醒与三单�
           }
         }
         const current = await runGit(input.workspace_path, 'rev-parse', 'HEAD')
+        const snap = extractStageObligationSnapshot(input.context)
         if (input.stage === 'verify') {
           return {
             ok: true as const,
@@ -902,6 +924,16 @@ describe('#557 / #556 / #536 serveMain 热点重观测、释放唤醒与三单�
                     output_excerpt: 'ok',
                   },
                 ],
+                ...(snap.obligations.length === 0
+                  ? {}
+                  : {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied',
+                        basis: `verified ${o.obligation_id}`,
+                        check_commands: ['pnpm test'],
+                      })),
+                    }),
               },
               usage: BILLED_STAGE_USAGE,
             },
@@ -923,6 +955,15 @@ describe('#557 / #556 / #536 serveMain 热点重观测、释放唤醒与三单�
                   diff_digest: digest.value,
                   findings: [],
                 },
+                ...(snap.obligations.length === 0
+                  ? {}
+                  : {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied',
+                        basis: `reviewed ${o.obligation_id}`,
+                      })),
+                    }),
               },
               usage: BILLED_STAGE_USAGE,
             },

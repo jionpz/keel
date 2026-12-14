@@ -57,6 +57,7 @@ import {
   revokeDelegationPolicy,
 } from '../control/managed/decision-store.js'
 import { evaluateAndQueueMergeForReadyTicket } from '../control/managed/merge-controller.js'
+import { extractStageObligationSnapshot } from '../control/managed/requirement-obligations.js'
 import {
   type RouteSize,
   routePackageDigest,
@@ -921,6 +922,7 @@ function createScriptedWorker(input: {
             }
           }
         }
+        const snap = extractStageObligationSnapshot(stageInput.context)
         return {
           ok: true,
           value: {
@@ -940,6 +942,16 @@ function createScriptedWorker(input: {
                   output_excerpt: 'clean',
                 },
               ],
+              ...(snap.obligations.length === 0
+                ? {}
+                : {
+                    obligation_verifications: snap.obligations.map((o) => ({
+                      obligation_id: o.obligation_id,
+                      status: 'satisfied',
+                      basis: `verified ${o.obligation_id}`,
+                      check_commands: ['git status --porcelain'],
+                    })),
+                  }),
             },
           },
         }
@@ -951,6 +963,7 @@ function createScriptedWorker(input: {
           stageInput.input_commit,
         )
         if (!digest.ok) throw new Error(digest.error.detail)
+        const snap = extractStageObligationSnapshot(stageInput.context)
         return {
           ok: true,
           value: {
@@ -965,6 +978,15 @@ function createScriptedWorker(input: {
                 diff_digest: digest.value,
                 findings: [],
               },
+              ...(snap.obligations.length === 0
+                ? {}
+                : {
+                    obligation_verifications: snap.obligations.map((o) => ({
+                      obligation_id: o.obligation_id,
+                      status: 'satisfied',
+                      basis: `reviewed ${o.obligation_id}`,
+                    })),
+                  }),
             },
           },
         }
@@ -1765,6 +1787,7 @@ async function runMultiRepoSiblingLivenessScenario(
         }
       }
       if (stageInput.stage === 'verify') {
+        const snap = extractStageObligationSnapshot(stageInput.context)
         return {
           ok: true,
           value: {
@@ -1784,6 +1807,16 @@ async function runMultiRepoSiblingLivenessScenario(
                   output_excerpt: 'ok',
                 },
               ],
+              ...(snap.obligations.length === 0
+                ? {}
+                : {
+                    obligation_verifications: snap.obligations.map((o) => ({
+                      obligation_id: o.obligation_id,
+                      status: 'satisfied',
+                      basis: `verified ${o.obligation_id}`,
+                      check_commands: ['test'],
+                    })),
+                  }),
             },
           },
         }
@@ -1795,6 +1828,7 @@ async function runMultiRepoSiblingLivenessScenario(
           stageInput.input_commit,
         )
         if (!d.ok) throw new Error(d.error.detail)
+        const snap = extractStageObligationSnapshot(stageInput.context)
         return {
           ok: true,
           value: {
@@ -1809,6 +1843,15 @@ async function runMultiRepoSiblingLivenessScenario(
                 diff_digest: d.value,
                 findings: [],
               },
+              ...(snap.obligations.length === 0
+                ? {}
+                : {
+                    obligation_verifications: snap.obligations.map((o) => ({
+                      obligation_id: o.obligation_id,
+                      status: 'satisfied',
+                      basis: `reviewed ${o.obligation_id}`,
+                    })),
+                  }),
             },
           },
         }
