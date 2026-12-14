@@ -10,7 +10,12 @@ import type {
   ManagedTicketTask,
 } from '../../contracts/managed.js'
 import type { ProjectCheck, ProjectCheckResult } from '../../contracts/project-verification.js'
-import { DETERMINISTIC_STAGE_ZERO_USAGE, type Usage, ZERO_USAGE } from '../../contracts/types.js'
+import {
+  type Context,
+  DETERMINISTIC_STAGE_ZERO_USAGE,
+  type Usage,
+  ZERO_USAGE,
+} from '../../contracts/types.js'
 import type { ToolPolicyDocument } from '../../execution/tool-policy.js'
 import { asRole } from '../../fact/db.js'
 import type { JstackTicketPackage, ManagedTicketStageResult } from '../../generated/managed.js'
@@ -27,6 +32,10 @@ import { verifyProjectCommit } from '../project-verification.js'
 import type { RecoveryAttempt, RecoveryBinding, RecoveryFailure } from '../recovery-policy.js'
 import { selectRecovery } from '../recovery-policy.js'
 import { enqueueActionIntent, getRepoBinding, type RepoActionBinding } from './action-store.js'
+import {
+  extractStageObligationSnapshot,
+  validateStageObligationVerifications,
+} from './requirement-obligations.js'
 import { checkHighAutonomyRootBudgetInTx, evaluateVerifyReworkProgress } from './rework-progress.js'
 import {
   failedChecks,
@@ -756,6 +765,7 @@ export async function validateVerifyStageResult(input: {
   readonly workflowNode: WorkflowNodeReference | null
   readonly changedDiffDigest: string
   readonly repoBinding?: RepoActionBinding | null
+  readonly stageContext?: Context
 }): Promise<Result<ManagedTicketTickResult | null>> {
   const {
     claim,
@@ -838,7 +848,39 @@ export async function validateVerifyStageResult(input: {
     }
   }
 
-  if (!verificationFailed) return ok(null)
+  if (!verificationFailed) {
+    if (result.obligation_verifications !== undefined) {
+      const snapshot =
+        input.stageContext !== undefined
+          ? extractStageObligationSnapshot(input.stageContext)
+          : { ledgerRevision: null, obligations: [] }
+      const checkedObl = await validateStageObligationVerifications({
+        stage: 'verify',
+        result,
+        afterHead: after.head,
+        worktreePath: claim.task.worktree_path,
+        projectResults,
+        snapshot,
+      })
+      if (!checkedObl.ok) {
+        return failStage(
+          claim,
+          stageId,
+          checkedObl.error.kind,
+          stageUsage,
+          true,
+          checkedObl.error.detail,
+        )
+      }
+      if (checkedObl.value.satisfied.length > 0) {
+        evidence.obligation_verifications = {
+          ledger_revision: snapshot.ledgerRevision ?? 1,
+          items: checkedObl.value.satisfied,
+        }
+      }
+    }
+    return ok(null)
+  }
 
   if (isVerifyEnvMissingToolsFailure(failedVerifyChecks)) {
     const failure = verifyCheckFailure(stageId, failedVerifyChecks)

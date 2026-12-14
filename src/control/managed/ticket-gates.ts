@@ -41,6 +41,10 @@ import {
   OWNER_BUDGET_EXHAUSTED_PREFIX,
 } from './adaptive-rescue-policy.js'
 import {
+  recordObligationEvidenceInTx,
+  type ValidatedObligationVerificationItem,
+} from './requirement-obligations.js'
+import {
   readRepoDelegationPoliciesInTx,
   readRootWorkflowBudgetUsageInTx,
   resolveRootWorkflowIdInTx,
@@ -623,6 +627,7 @@ export async function recordWorkflowStageEvidence(
 ): Promise<void> {
   if (node === null) return
   const stageDigest = stageGateDigest(stageDefinition)
+  const evidenceDigest = sha256CanonicalJson(evidence)
   await insertWorkflowEvidence(c, {
     workflow_id: node.workflow_id,
     graph_version: node.graph_version,
@@ -643,10 +648,44 @@ export async function recordWorkflowStageEvidence(
       ...(policyDigest === undefined ? {} : { policyDigest }),
     }),
     result_digest: sha256CanonicalJson(result),
-    evidence_digest: sha256CanonicalJson(evidence),
+    evidence_digest: evidenceDigest,
     result,
     evidence,
   })
+  if (stage === 'verify' || stage === 'review') {
+    const evObj =
+      evidence !== null && typeof evidence === 'object' && !Array.isArray(evidence)
+        ? (evidence as Record<string, unknown>)
+        : null
+    const oblVerif =
+      evObj?.obligation_verifications !== null &&
+      typeof evObj?.obligation_verifications === 'object' &&
+      !Array.isArray(evObj?.obligation_verifications)
+        ? (evObj.obligation_verifications as Record<string, unknown>)
+        : null
+    const items = Array.isArray(oblVerif?.items)
+      ? (oblVerif.items as readonly ValidatedObligationVerificationItem[])
+      : []
+    const ledgerRevision =
+      typeof oblVerif?.ledger_revision === 'number' &&
+      Number.isInteger(oblVerif.ledger_revision) &&
+      oblVerif.ledger_revision >= 1
+        ? oblVerif.ledger_revision
+        : 1
+    if (items.length > 0) {
+      await recordObligationEvidenceInTx(c, {
+        workflowId: node.workflow_id,
+        nodeId: node.id,
+        nodeKey: node.node_key ?? node.ticket_id,
+        verifications: items,
+        stage,
+        commitSha: inputCommit,
+        evidenceDigest,
+        evidenceLedgerRevision: ledgerRevision,
+        verifiedAt: new Date().toISOString(),
+      })
+    }
+  }
 }
 
 export function isMustStopAction(

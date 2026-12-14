@@ -54,6 +54,7 @@ export interface WorkflowNodeReference {
   readonly id: string
   readonly workflow_id: string
   readonly graph_version: number
+  readonly node_key?: string
   readonly route_size: JstackTicketPackage['route']['size']
   readonly ticket_id: string
   readonly scope_paths: readonly string[]
@@ -300,7 +301,7 @@ export async function workflowNodeForTicketInTx(
   taskId: string,
 ): Promise<WorkflowNodeReference | null> {
   const row = await c.query<WorkflowNodeReference>(
-    `SELECT n.id,n.workflow_id,n.graph_version,n.ticket_id,n.scope_paths,n.acceptance,
+    `SELECT n.id,n.workflow_id,n.graph_version,n.node_key,n.ticket_id,n.scope_paths,n.acceptance,
        g.plan->>'route_size' AS route_size,
        w.scope_paths AS workflow_scope_paths,
        COALESCE(w.external_issue,n.external_issue) AS external_issue

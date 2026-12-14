@@ -25,6 +25,10 @@ import type { RepoActionBinding } from './action-store.js'
 import { tryAutoNormalizeBranchCommitsMetadata } from './commit-metadata-repair.js'
 import { computeCanonicalExecutionId } from './execution-identity.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
+import {
+  extractStageObligationSnapshot,
+  validateStageObligationVerifications,
+} from './requirement-obligations.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { buildTicketContext } from './ticket-context.js'
 import {
@@ -170,10 +174,19 @@ export async function validateExecuteStageResult(input: {
     recovery?.worktreeState === 'committed' && recovery.inputCommit !== recovery.previousInputCommit
   const verifyFailure = pendingVerifyRework
   const reverify = reverifyApproved(recovery, verifyFailure) || autoProvenFlakeReverify
+  const reverifyOnlyObligationDelta =
+    verifyFailure === null &&
+    !reverify &&
+    workflowNode !== null &&
+    workflowNode.node_key?.startsWith('delta-repair-r') === true &&
+    workflowNode.acceptance.some((item) => item.includes('[OBL-') || item.includes('补验'))
   if (
     resolvedCommit === null ||
     resolvedCommit !== after.head ||
-    (resolvedCommit === inputCommit && !confirmedRecovery && !reverify) ||
+    (resolvedCommit === inputCommit &&
+      !confirmedRecovery &&
+      !reverify &&
+      !reverifyOnlyObligationDelta) ||
     !(await isAncestor(claim.task.worktree_path, inputCommit, resolvedCommit))
   ) {
     const reason =
@@ -1150,6 +1163,54 @@ export async function validateReviewStageResult(input: {
 
   const rework = finalResult.status === 'rework'
   const reviewOutput = finalResult.review
+  let validatedObligationEv:
+    | {
+        readonly ledger_revision: number
+        readonly items: readonly {
+          readonly obligationId: string
+          readonly basis: string
+          readonly checkCommands?: readonly string[]
+        }[]
+      }
+    | undefined
+  if (!rework && finalResult.obligation_verifications !== undefined) {
+    const snapshot = extractStageObligationSnapshot(stageInput.context)
+    const checkedObl = await validateStageObligationVerifications({
+      stage: 'review',
+      result: finalResult,
+      afterHead: after.head,
+      worktreePath: claim.task.worktree_path,
+      projectResults: null,
+      snapshot,
+      openReviewFindingsCount: openFindingEntries(finalResult).length,
+    })
+    if (!checkedObl.ok) {
+      const failed = await failStage(
+        claim,
+        stageId,
+        checkedObl.error.kind,
+        stageUsage,
+        true,
+        checkedObl.error.detail,
+      )
+      return failed.ok
+        ? ok({
+            tickResult: failed.value,
+            finalResult,
+            stageUsage,
+            finalEvidence: evidence,
+            elevatedUnavailable,
+            reviewScopeDelta: [],
+          })
+        : failed
+    }
+    if (checkedObl.value.satisfied.length > 0) {
+      validatedObligationEv = {
+        ledger_revision: snapshot.ledgerRevision ?? 1,
+        items: checkedObl.value.satisfied,
+      }
+    }
+  }
   const finalEvidence: Record<string, unknown> =
     !rework && reviewOutput !== undefined
       ? await (async () => {
@@ -1208,6 +1269,9 @@ export async function validateReviewStageResult(input: {
               total_findings: reviewOutput.findings.length,
             },
             ...(elevatedGate === null ? {} : { elevated_review_gate: elevatedGate }),
+            ...(validatedObligationEv === undefined
+              ? {}
+              : { obligation_verifications: validatedObligationEv }),
           }
         })()
       : evidence

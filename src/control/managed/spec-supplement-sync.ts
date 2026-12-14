@@ -24,6 +24,7 @@ import { openDecisionRequestForTicket } from './decision-store.js'
 import {
   applySourceRevisionToObligationLedgerInTx,
   applyTrustedCommentToObligationLedgerInTx,
+  applyTrustedCommentWithImpactToObligationLedgerInTx,
 } from './requirement-obligations.js'
 import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { buildReworkHandoffPatch } from './ticket-rework.js'
@@ -1022,7 +1023,13 @@ async function applySingleSpecSupplement(input: {
         lockedPreTickets.push({ task: locked, nodeId: t.node_id })
       }
     }
-    if (lockedPreTickets.length === 0 && !snapshot.hasUnmaterializedWork) return null
+    if (
+      lockedPreTickets.length === 0 &&
+      !snapshot.hasUnmaterializedWork &&
+      snapshot.tickets.length === 0
+    ) {
+      return null
+    }
 
     const wfRow = (
       await client.query<{
@@ -1068,7 +1075,7 @@ async function applySingleSpecSupplement(input: {
       ledgerRevision = updated.snapshot.ledger_revision
       affectedNodeIds = updated.affectedNodeIds
     } else {
-      const updated = await applyTrustedCommentToObligationLedgerInTx(client, {
+      const updated = await applyTrustedCommentWithImpactToObligationLedgerInTx(client, {
         workflowId: input.workflowId,
         completionTarget: wfRow.completion_target,
         fallbackTitle: wfRow.request.split('\n')[0]?.slice(0, 120) ?? `Issue #${input.issueNumber}`,
@@ -1078,7 +1085,8 @@ async function applySingleSpecSupplement(input: {
         nodes: currentNodes,
         now: input.now,
       })
-      ledgerRevision = updated.ledger_revision
+      ledgerRevision = updated.snapshot.ledger_revision
+      affectedNodeIds = updated.affectedNodeIds
     }
 
     await client.query(
@@ -1133,10 +1141,7 @@ async function applySingleSpecSupplement(input: {
         : `受信任维护者 @${input.candidate.author} 修订了 Issue #${input.issueNumber} 正文（v${actualRevision}）`
 
     const affectedSet = new Set(affectedNodeIds)
-    const selectiveBodyEditRewind =
-      lockedPreTickets.length > 1 &&
-      input.candidate.sourceKind === 'issue_body_edit' &&
-      affectedSet.size > 0
+    const selectiveRewind = snapshot.tickets.length > 1 && affectedSet.size > 0
     for (const { task: locked, nodeId } of lockedPreTickets) {
       const supplementMeta = {
         requirement_ledger_revision: ledgerRevision,
@@ -1151,10 +1156,11 @@ async function applySingleSpecSupplement(input: {
           received_at: input.now,
         },
       }
+      const isAffectedNode = !selectiveRewind || affectedSet.has(nodeId)
       const shouldInvalidateAndRewind =
         locked.status === 'READY' &&
         locked.current_stage !== 'execute' &&
-        (!selectiveBodyEditRewind || affectedSet.has(nodeId))
+        isAffectedNode
       if (shouldInvalidateAndRewind) {
         const nextGen = Number(locked.control_generation) + 1
         await invalidateNodeEvidence(client, input.workflowId, nodeId, sourceReason, [
@@ -1173,6 +1179,13 @@ async function applySingleSpecSupplement(input: {
           [locked.id, nextGen, JSON.stringify(supplementMeta), input.now],
         )
       } else {
+        if (locked.status === 'RUNNING' && isAffectedNode) {
+          await invalidateNodeEvidence(client, input.workflowId, nodeId, sourceReason, [
+            'verify',
+            'review',
+            'land',
+          ])
+        }
         await client.query(
           `UPDATE managed_ticket_task
            SET handoff = COALESCE(handoff, '{}'::jsonb) || $2::jsonb,

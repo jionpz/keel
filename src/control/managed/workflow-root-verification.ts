@@ -34,6 +34,9 @@ import { REPLAN_DELIVERED_ERROR_PREFIX } from './adaptive-rescue-policy.js'
 import { listCheckEvidenceInTx } from './check-store.js'
 import {
   bindWorkflowPlanObligationsInTx,
+  extractExplicitRepoFilePaths,
+  listCommittedTreeFiles,
+  type ObligationEvidenceBinding,
   queryWorkflowObligationLedgerInTx,
   type RequirementObligationView,
 } from './requirement-obligations.js'
@@ -259,9 +262,6 @@ function isLegacySingleFixtureCompatible(
   nodes: readonly ManagedWorkflowNode[],
   activeObligations: readonly RequirementObligationView[],
 ): boolean {
-  if (nodes.length === 0) {
-    return false
-  }
   const allUnrevisedIntake = activeObligations.every(
     (o) => o.min_valid_ledger_revision === 1 && o.source_kind === 'intake',
   )
@@ -270,13 +270,16 @@ function isLegacySingleFixtureCompatible(
   }
   if (
     routePackage.protocol_version === '1.0' &&
-    nodes.length === 1 &&
-    nodes[0]?.acceptance.length === 1 &&
-    nodes[0].acceptance[0] === 'tests pass'
+    nodes.length >= 1 &&
+    nodes.every((n) => n.acceptance.length === 1 && n.acceptance[0] === 'tests pass') &&
+    activeObligations.length === 1 &&
+    (activeObligations[0]?.origin === 'fallback_title' ||
+      activeObligations[0]?.origin === 'prose_clause') &&
+    activeObligations.every((o) => extractExplicitRepoFilePaths(o.text).length === 0)
   ) {
     return true
   }
-  if (activeObligations.length !== 1) {
+  if (nodes.length !== 1 || activeObligations.length !== 1) {
     return false
   }
   const single = activeObligations[0]
@@ -285,7 +288,9 @@ function isLegacySingleFixtureCompatible(
   }
   if (
     single.origin === 'fallback_title' ||
-    (single.origin === 'prose_clause' && single.text.length <= 60 && workflow.request.length <= 240)
+    (single.origin === 'prose_clause' &&
+      single.text.length <= 160 &&
+      workflow.request.length <= 320)
   ) {
     return true
   }
@@ -666,6 +671,7 @@ type CombinedCandidateVerificationOutcome =
       readonly ok: true
       readonly integratedCommit: string
       readonly treeSha: string
+      readonly treeFiles: ReadonlySet<string> | null
       readonly contractDigest: string | null
       readonly checks: readonly ProjectCheckResult[]
       readonly reusedSingleNode: boolean
@@ -851,11 +857,13 @@ async function runCombinedCandidateVerification(
         },
       })
     }
+    const treeFiles = await listCommittedTreeFiles(inspectionGitDir, firstLeaf.output_commit)
     if (contract === null) {
       return ok({
         ok: true,
         integratedCommit: firstLeaf.output_commit,
         treeSha,
+        treeFiles,
         contractDigest: null,
         checks: [],
         reusedSingleNode: nodes.length === 1,
@@ -873,6 +881,7 @@ async function runCombinedCandidateVerification(
         ok: true,
         integratedCommit: firstLeaf.output_commit,
         treeSha,
+        treeFiles,
         contractDigest,
         checks: contractReuse.checks,
         reusedSingleNode: nodes.length === 1,
@@ -1139,10 +1148,13 @@ async function runCombinedCandidateVerification(
       }
     }
 
+    const isolatedTreeFiles = await listCommittedTreeFiles(candidateWorkspace, integratedCommit)
+
     return ok({
       ok: true,
       integratedCommit,
       treeSha,
+      treeFiles: isolatedTreeFiles,
       contractDigest,
       checks: executedChecks,
       reusedSingleNode: false,
@@ -1668,7 +1680,7 @@ export async function reconcileWorkflowRootDelivery(
     }
   }
 
-  // 逐条核对需求义务覆盖与修订版本号（防止遗漏第 16 项或旧版本迟到回执）
+  // 逐条核对需求义务覆盖、阶段细粒度验证结论与修订版本号（禁止未单独核验直接放行）
   const activeObligations = ledger.obligations.filter((o) => o.status === 'ACTIVE')
   const legacyCompatible = isLegacySingleFixtureCompatible(
     workflow,
@@ -1677,55 +1689,106 @@ export async function reconcileWorkflowRootDelivery(
     activeObligations,
   )
   const missingOrStale: RequirementObligationView[] = []
+  const supersededVerifiedBinding = new Map<string, ObligationEvidenceBinding>()
   if (!legacyCompatible) {
+    const childLedgerCache = new Map<
+      string,
+      Awaited<ReturnType<typeof queryWorkflowObligationLedgerInTx>>
+    >()
+    const nodeByKey = new Map(nodes.map((n) => [n.node_key, n]))
     for (const obl of activeObligations) {
-      const boundToSupersededChild = obl.assigned_node_keys.some(
+      const supersededKey = obl.assigned_node_keys.find(
         (key) => nodeEvidenceMap.get(key)?.supersededChildDelivered === true,
       )
-      if (boundToSupersededChild) {
+      if (supersededKey !== undefined) {
+        const parentNode = nodeByKey.get(supersededKey)
+        const childWfId = (parentNode?.last_error ?? '')
+          .slice(REPLAN_DELIVERED_ERROR_PREFIX.length)
+          .trim()
+        if (childWfId === '') {
+          missingOrStale.push(obl)
+          continue
+        }
+        let childLedgerRes = childLedgerCache.get(childWfId)
+        if (childLedgerRes === undefined) {
+          childLedgerRes = await asRole('keel_control', (c) =>
+            queryWorkflowObligationLedgerInTx(c, childWfId),
+          )
+          childLedgerCache.set(childWfId, childLedgerRes)
+        }
+        if (!childLedgerRes.ok) {
+          missingOrStale.push(obl)
+          continue
+        }
+        const childObl = childLedgerRes.value.obligations.find(
+          (co) =>
+            co.status === 'ACTIVE' &&
+            (co.obligation_id === obl.obligation_id || co.text_digest === obl.text_digest),
+        )
+        if (
+          childObl === undefined ||
+          childObl.coverage_status !== 'SATISFIED' ||
+          childObl.satisfied_by === null ||
+          childObl.satisfied_by.ledger_revision < obl.min_valid_ledger_revision
+        ) {
+          missingOrStale.push(obl)
+          continue
+        }
+        supersededVerifiedBinding.set(obl.obligation_id, childObl.satisfied_by)
         continue
       }
       if (obl.coverage_status === 'UNCOVERED' || obl.coverage_status === 'STALE_REVISION') {
         missingOrStale.push(obl)
         continue
       }
-      if (obl.satisfied_by !== null) {
-        const boundNodeEv = nodeEvidenceMap.get(obl.satisfied_by.node_key)
-        if (
-          boundNodeEv === undefined ||
-          obl.satisfied_by.ledger_revision < obl.min_valid_ledger_revision ||
-          (obl.satisfied_by.commit_sha !== boundNodeEv.outputCommit &&
-            obl.satisfied_by.commit_sha !== boundNodeEv.stageHeadSha)
-        ) {
-          missingOrStale.push(obl)
-        }
-        continue
-      }
-      // 修订后新增/改写的义务（min_valid_ledger_revision > 1）必须有真实绑定后的新证据，不能仅靠未重跑前节点归档状态放行
-      if (obl.min_valid_ledger_revision > 1) {
+      if (obl.satisfied_by === null) {
         missingOrStale.push(obl)
         continue
       }
-      const matchingKey = obl.assigned_node_keys.find((key) => nodeEvidenceMap.has(key))
-      if (matchingKey === undefined) {
+      const boundNodeEv = nodeEvidenceMap.get(obl.satisfied_by.node_key)
+      const expectedStageDigest =
+        obl.satisfied_by.stage === 'review'
+          ? boundNodeEv?.reviewEv.evidence_digest
+          : obl.satisfied_by.stage === 'verify'
+            ? boundNodeEv?.verifyEv.evidence_digest
+            : undefined
+      if (
+        boundNodeEv === undefined ||
+        expectedStageDigest === undefined ||
+        obl.satisfied_by.evidence_digest !== expectedStageDigest ||
+        obl.satisfied_by.ledger_revision < obl.min_valid_ledger_revision ||
+        (obl.satisfied_by.commit_sha !== boundNodeEv.outputCommit &&
+          obl.satisfied_by.commit_sha !== boundNodeEv.stageHeadSha)
+      ) {
         missingOrStale.push(obl)
       }
     }
   }
 
   if (missingOrStale.length > 0) {
-    const failureCode = missingOrStale.some(
+    const hasStaleOrUncovered = missingOrStale.some(
       (o) =>
         o.coverage_status === 'STALE_REVISION' ||
         o.min_valid_ledger_revision > 1 ||
         (o.satisfied_by !== null && o.satisfied_by.ledger_revision < o.min_valid_ledger_revision),
     )
+    const hasOnlyMissingReceipt =
+      !hasStaleOrUncovered &&
+      missingOrStale.every((o) => o.satisfied_by === null && o.assigned_node_keys.length > 0)
+    const failureCode = hasStaleOrUncovered
       ? 'STALE_EVIDENCE'
-      : 'UNCOVERED_OBLIGATIONS'
-    const failureDetail = `需求账本仍有 ${missingOrStale.length} 条未覆盖或证据过期条款：[${missingOrStale
+      : hasOnlyMissingReceipt
+        ? 'OBLIGATION_VERIFICATION_MISSING'
+        : 'UNCOVERED_OBLIGATIONS'
+    const failureDetail = `需求账本仍有 ${missingOrStale.length} 条未覆盖、缺失逐项验证或证据过期条款：[${missingOrStale
       .slice(0, 5)
       .map((o) => o.text)
       .join('；')}]`
+    const acceptanceForMissing = missingOrStale.map((o) =>
+      o.satisfied_by === null && o.assigned_node_keys.length > 0
+        ? `补验或补齐 [${o.obligation_id}] ${o.text}`
+        : `[${o.obligation_id}] ${o.text}`,
+    )
     const spawned = await asRole('keel_control', (c) =>
       spawnRootDeltaRepairInTx(
         c,
@@ -1734,7 +1797,7 @@ export async function reconcileWorkflowRootDelivery(
         nodes,
         failureCode,
         failureDetail,
-        missingOrStale.map((o) => `[${o.obligation_id}] ${o.text}`),
+        acceptanceForMissing,
         now,
         unlockDeltaToReady,
       ),
@@ -1810,24 +1873,72 @@ export async function reconcileWorkflowRootDelivery(
     })
   }
 
+  // 最终提交内容核查：若条款显式声明仓库交付文件但集成树中缺失，拒绝 PASSED
+  if (combinedVal.treeFiles !== null) {
+    const missingFilesByObl = activeObligations.flatMap((obl) => {
+      const expectedFiles = extractExplicitRepoFilePaths(obl.text)
+      const missing = expectedFiles.filter((filePath) => !combinedVal.treeFiles!.has(filePath))
+      return missing.length === 0 ? [] : [{ obl, missing }]
+    })
+    if (missingFilesByObl.length > 0) {
+      const failureDetail = `集成提交 ${combinedVal.integratedCommit.slice(0, 7)} 缺少需求条款要求的交付文件：${missingFilesByObl
+        .map(({ obl, missing }) => `[${obl.obligation_id}] ${missing.join(', ')}`)
+        .join('；')}`
+      const spawned = await asRole('keel_control', (c) =>
+        spawnRootDeltaRepairInTx(
+          c,
+          claim,
+          precheckSnapshot,
+          nodes,
+          'MISSING_DELIVERABLE_FILES',
+          failureDetail,
+          missingFilesByObl.map(
+            ({ obl, missing }) => `[${obl.obligation_id}] 交付缺失文件 (${missing.join(', ')})：${obl.text}`,
+          ),
+          now,
+          unlockDeltaToReady,
+          {
+            integratedCommit: combinedVal.integratedCommit,
+            treeSha: combinedVal.treeSha,
+            contractDigest: combinedVal.contractDigest,
+          },
+        ),
+      )
+      if (!spawned.ok) {
+        if (spawned.error.kind === 'CONFLICT') return err(spawned.error)
+        return ok({
+          kind: 'blocked',
+          code: spawned.error.kind,
+          detail: spawned.error.detail,
+        })
+      }
+      return ok({
+        kind: 'delta_spawned',
+        newGraphVersion: spawned.value.newGraphVersion,
+        deltaNodeKey: spawned.value.deltaNodeKey,
+        failureCode: 'MISSING_DELIVERABLE_FILES',
+        failureDetail,
+      })
+    }
+  }
+
   const firstNodeFallback = nodes[0]
   const firstEvidenceFallback = [...nodeEvidenceMap.values()][0]
   const verifiedItems: RootVerifiedObligationItem[] = activeObligations.map((obl) => {
-    const key =
-      obl.satisfied_by?.node_key ??
-      obl.assigned_node_keys[0] ??
-      firstNodeFallback?.node_key ??
-      'main'
+    const binding = obl.satisfied_by ?? supersededVerifiedBinding.get(obl.obligation_id) ?? null
+    const key = binding?.node_key ?? obl.assigned_node_keys[0] ?? firstNodeFallback?.node_key ?? 'main'
     const bound = nodeEvidenceMap.get(key) ?? firstEvidenceFallback
+    const fallbackDigest = bound?.verifyEv.evidence_digest ?? firstEvidenceFallback?.verifyEv.evidence_digest
+    if (binding === null && fallbackDigest === undefined) {
+      throw makeError('FAKE_OR_MISSING_EVIDENCE', `需求 ${obl.obligation_id} 缺少阶段验证证据摘要`)
+    }
     return {
       obligation_id: obl.obligation_id,
       text: obl.text.length <= 2000 ? obl.text : `${obl.text.slice(0, 1980)}...`,
       node_key: key,
-      commit_sha:
-        obl.satisfied_by?.commit_sha ?? bound?.outputCommit ?? combinedVal.integratedCommit,
-      evidence_digest:
-        obl.satisfied_by?.evidence_digest ?? bound?.verifyEv.evidence_digest ?? '0'.repeat(64),
-      ledger_revision: obl.satisfied_by?.ledger_revision ?? ledger.ledger_revision,
+      commit_sha: binding?.commit_sha ?? bound?.outputCommit ?? combinedVal.integratedCommit,
+      evidence_digest: binding?.evidence_digest ?? fallbackDigest!,
+      ledger_revision: binding?.ledger_revision ?? ledger.ledger_revision,
     }
   })
   const report: WorkflowRootVerificationReport = {

@@ -31,12 +31,16 @@ import { resolveManagedPrDecision } from './pr-decision-control.js'
 import {
   applySourceRevisionToObligationLedgerInTx,
   applyTrustedCommentToObligationLedgerInTx,
+  extractStageObligationSnapshot,
   inheritWorkflowObligationLedgerInTx,
   MAX_RAW_REQUEST_CHARS,
   queryWorkflowObligationLedger,
   readWorkflowSourceInTx,
   recordObligationEvidenceInTx,
+  validateStageObligationVerifications,
 } from './requirement-obligations.js'
+import { inspectWork } from './inspect-work.js'
+import { syncManagedSpecSupplements } from './spec-supplement-sync.js'
 import { elevatedReviewSnapshotFromHandoff } from './ticket-context.js'
 import { cancelManagedTicket, pauseManagedTicket, resumeManagedTicket } from './ticket-control.js'
 import { loadTicketPackage, workflowEvidenceTarget } from './ticket-gates.js'
@@ -191,6 +195,47 @@ function happyWorker(reworkRound = 0): ManagedTicketWorker {
       },
     })
   })
+}
+
+function obligationVerifyingWorker(
+  base: ManagedTicketWorker,
+  checkCommand = 'git status --porcelain',
+): ManagedTicketWorker {
+  return {
+    ...base,
+    run: async (input) => {
+      const res = await base.run(input)
+      if (!res.ok) return res
+      if (input.stage !== 'verify' && input.stage !== 'review') return res
+      const snap = extractStageObligationSnapshot(input.context)
+      if (snap.obligations.length === 0) return res
+      const out = res.value.output as unknown as Record<string, unknown>
+      if (out.obligation_verifications !== undefined) return res
+      return {
+        ...res,
+        value: {
+          ...res.value,
+          output: {
+            ...out,
+            obligation_verifications: snap.obligations.map((o) =>
+              input.stage === 'verify'
+                ? {
+                    obligation_id: o.obligation_id,
+                    status: 'satisfied',
+                    basis: `verified obligation ${o.obligation_id} at stage check`,
+                    check_commands: [checkCommand],
+                  }
+                : {
+                    obligation_id: o.obligation_id,
+                    status: 'satisfied',
+                    basis: `reviewed obligation ${o.obligation_id} against diff`,
+                  },
+            ),
+          } as never,
+        },
+      }
+    },
+  }
 }
 
 interface SeededWorkflow {
@@ -4028,7 +4073,12 @@ describe('managed ingress remote mirror baseline', () => {
     }
     expect((await commitManagedWorkflowPlan(wfA, splitMissing16)).ok).toBe(true)
 
-    const traceA = await tickUntil(wfA, happyWorker(), (res) => res.status === 'DONE', 40)
+    const traceA = await tickUntil(
+      wfA,
+      obligationVerifyingWorker(happyWorker()),
+      (res) => res.status === 'DONE',
+      40,
+    )
     expect(traceA.at(-1)?.status).toBe('DONE')
     const projA = await getManagedWorkflowProjection(wfA)
     if (!projA.ok) throw new Error(projA.error.detail)
@@ -4200,7 +4250,12 @@ describe('managed ingress remote mirror baseline', () => {
         },
       })
     })
-    const traceB = await tickUntil(wfB, integrationWorker, (res) => res.status === 'DONE', 40)
+    const traceB = await tickUntil(
+      wfB,
+      obligationVerifyingWorker(integrationWorker, contractCheckArgv.join(' ')),
+      (res) => res.status === 'DONE',
+      40,
+    )
     expect(traceB.at(-1)?.status).toBe('DONE')
     const projB = await getManagedWorkflowProjection(wfB)
     if (!projB.ok) throw new Error(projB.error.detail)
@@ -4635,7 +4690,10 @@ describe('managed ingress remote mirror baseline', () => {
     expect(staleFailedCall.ok && staleFailedCall.value.kind).toBe('blocked')
   })
 
-  it('#542 在隔离精确提交上运行根组合检查：工作树与 TMPDIR 零污染、覆盖串行单叶/单父多子叶/已合并差异/候选缺失/单叶复用', async () => {
+  it(
+    '#542 在隔离精确提交上运行根组合检查：工作树与 TMPDIR 零污染、覆盖串行单叶/单父多子叶/已合并差异/候选缺失/单叶复用',
+    { timeout: 60_000 },
+    async () => {
     const baseWorker = happyWorker()
 
     // 1. 串行双节点 (n1 -> n2，单叶) + 合同检查向 cwd 写 check-output.txt、向 $TMPDIR 写同名临时文件、且核对 HEAD
@@ -4727,14 +4785,8 @@ describe('managed ingress remote mirror baseline', () => {
     const committedSerial = await commitManagedWorkflowPlan(wfSerialId, serialPlan)
     if (!committedSerial.ok) throw new Error(committedSerial.error.detail)
 
-    // 先把两个串行节点走完并仅让 worker.run 返回 clean（在 verify/review 前不执行根检查）
-    const serialWorker: ManagedTicketWorker = {
-      ...baseWorker,
-      run: async (input) => {
-        const res = await baseWorker.run(input)
-        return res
-      },
-    }
+    // 先把两个串行节点走完，使用带逐项核验声明的 worker（在 verify/review 前不执行根检查）
+    const serialWorker = obligationVerifyingWorker(baseWorker)
     const settledSerial = await tickUntil(
       wfSerialId,
       serialWorker,
@@ -4930,7 +4982,7 @@ describe('managed ingress remote mirror baseline', () => {
     const parentWfRes = await createManagedWorkflow(
       parentSeed.repoId,
       parentPkgPath,
-      ['GitHub issue acme/widget#5423：单父多子叶根合流', '', '## 验收标准', '- [ ] 完成双叶子工作流合流'].join('\n'),
+      ['GitHub issue acme/widget#5423：单父多子叶根合流', '', '## 验收标准', '- [ ] 完成子叶 1', '- [ ] 完成子叶 2'].join('\n'),
       { scopePaths: ['src'], worktreeRoot: join(parentSeed.worktreeRoot, 'parent') },
     )
     if (!parentWfRes.ok) throw new Error(parentWfRes.error.detail)
@@ -4972,7 +5024,7 @@ describe('managed ingress remote mirror baseline', () => {
     if (!commitChild.ok) throw new Error(commitChild.error.detail)
     const childDone = await tickUntil(
       childWfId,
-      baseWorker,
+      obligationVerifyingWorker(baseWorker),
       (r) => r.status === 'DONE' || r.status === 'PAUSED' || r.status === 'FAILED',
       30,
     )
@@ -4990,7 +5042,7 @@ describe('managed ingress remote mirror baseline', () => {
           size: 'S',
           depends_on: [],
           scope_paths: ['src'],
-          acceptance: ['完成双叶子工作流合流'],
+          acceptance: ['完成子叶 1', '完成子叶 2'],
         },
       ],
     }
@@ -5321,5 +5373,547 @@ describe('managed ingress remote mirror baseline', () => {
         code: 'INVALID_VERIFICATION_CONTRACT',
       })
     }
+  })
+
+  it('#541 逐项核验原始需求：拦截仅凭节点归档判定全部满足、支持 1-to-many 与受信补充定向重验及 work inspect 追溯', async () => {
+    const baseWorker = happyWorker()
+    const seed = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5410',
+      importPlan: false,
+    })
+    await asOwner((c) =>
+      c.query(`UPDATE repo SET provider='github', trusted_spec_authors='["maintainer"]'::jsonb WHERE id=$1`, [
+        seed.repoId,
+      ]),
+    )
+    const advPkg = fixtureRoutePackage({
+      protocolVersion: '2.0',
+      planningContract: 'advisory',
+      completionTarget: 'branch_ready',
+    })
+    const advPath = join(dirname(seed.repo), 'pkg-541.json')
+    await writeFile(advPath, JSON.stringify(advPkg), 'utf8')
+
+    // 1. 复现原单现象：要求创建 src/red.txt 与 src/blue.txt，raw happyWorker 只提交 JT-TEST-1.txt 且无 obligation_verifications
+    // 禁止 DONE / SATISFIED / PASSED，且会在缺口处转增量返工（若未产出则最终 PAUSED，绝不假绿）
+    const wfReproRes = await createManagedWorkflow(
+      seed.repoId,
+      advPath,
+      ['GitHub issue acme/widget#5411：红蓝交付校验', '', '## 验收标准', '- [ ] 创建 src/red.txt', '- [ ] 创建 src/blue.txt'].join('\n'),
+      {
+        scopePaths: ['src'],
+        worktreeRoot: join(seed.worktreeRoot, 'repro'),
+        externalIssue: 'acme/widget#5411',
+      },
+    )
+    if (!wfReproRes.ok) throw new Error(wfReproRes.error.detail)
+    const reproPlan: JstackRoutePlan = {
+      schema_version: '1.0',
+      route_size: 'S',
+      summary: 'single node listing red and blue',
+      tickets: [
+        {
+          key: 'main',
+          ticket_id: 'JT-TEST-1',
+          title: '红蓝文件交付',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src'],
+          acceptance: ['创建 src/red.txt', '创建 src/blue.txt'],
+        },
+      ],
+    }
+    expect((await commitManagedWorkflowPlan(wfReproRes.value, reproPlan)).ok).toBe(true)
+    const rawTicks = await tickUntil(
+      wfReproRes.value,
+      baseWorker,
+      (r) => r.status === 'DONE' || r.status === 'PAUSED' || r.status === 'FAILED',
+      45,
+    )
+    expect(rawTicks.at(-1)?.status).not.toBe('DONE')
+    const reproLedger = await queryWorkflowObligationLedger(wfReproRes.value)
+    if (!reproLedger.ok) throw new Error(reproLedger.error.detail)
+    expect(reproLedger.value.obligations.some((o) => o.coverage_status === 'SATISFIED')).toBe(false)
+
+    // 2. 部分实现（只交付 src/red.txt 并只验证第 1 项）-> 仅第 1 项 SATISFIED，第 2 项触发 delta-repair-r1 补做，且补做后第 1 项复用原证据提交
+    const wfPartialRes = await createManagedWorkflow(
+      seed.repoId,
+      advPath,
+      ['GitHub issue acme/widget#5412：部分交付收敛', '', '## 验收标准', '- [ ] 创建 src/red.txt', '- [ ] 创建 src/blue.txt'].join('\n'),
+      {
+        scopePaths: ['src'],
+        worktreeRoot: join(seed.worktreeRoot, 'partial'),
+        externalIssue: 'acme/widget#5412',
+      },
+    )
+    if (!wfPartialRes.ok) throw new Error(wfPartialRes.error.detail)
+    expect((await commitManagedWorkflowPlan(wfPartialRes.value, reproPlan)).ok).toBe(true)
+    const partialWorker = workerWith(async (input) => {
+      const snap = extractStageObligationSnapshot(input.context)
+      if (input.stage === 'execute') {
+        const isDelta = input.package.ticket.id.includes('DELTA')
+        const commit = isDelta
+          ? await commitFile(input.workspace_path, 'src/blue.txt', 'blue\n')
+          : await commitFile(input.workspace_path, 'src/red.txt', 'red\n')
+        return success('execute', { commit, worktree_head: commit })
+      }
+      const current = await head(input.workspace_path)
+      if (input.stage === 'verify') {
+        const redObl = snap.obligations.find((o) => o.text.includes('src/red.txt'))
+        const blueObl = snap.obligations.find((o) => o.text.includes('src/blue.txt'))
+        const isDelta = input.package.ticket.id.includes('DELTA')
+        const checks = [
+          {
+            command: 'node -e "process.exit(0)"',
+            exit_code: 0,
+            passed: true,
+            output_digest: sha256Text('ok'),
+            output_excerpt: 'ok',
+          },
+        ]
+        if (!isDelta && redObl !== undefined) {
+          return success('verify', {
+            worktree_head: current,
+            checks,
+            obligation_verifications: [
+              {
+                obligation_id: redObl.obligation_id,
+                status: 'satisfied',
+                basis: 'created src/red.txt and verified on commit',
+                check_commands: ['node -e "process.exit(0)"'],
+              },
+            ],
+          })
+        }
+        return success('verify', {
+          worktree_head: current,
+          checks,
+          obligation_verifications: [
+            ...(blueObl === undefined
+              ? []
+              : [
+                  {
+                    obligation_id: blueObl.obligation_id,
+                    status: 'satisfied' as const,
+                    basis: 'created src/blue.txt in delta repair',
+                    check_commands: ['node -e "process.exit(0)"'],
+                  },
+                ]),
+          ],
+        })
+      }
+      const res = await baseWorker.run(input)
+      if (!res.ok) throw new Error(res.error.detail)
+      return res.value.output as unknown as Record<string, unknown>
+    })
+    const partialTicks = await tickUntil(
+      wfPartialRes.value,
+      partialWorker,
+      (r) => r.status === 'DONE' || r.status === 'PAUSED' || r.status === 'FAILED',
+      30,
+    )
+    expect(partialTicks.at(-1)?.status).toBe('DONE')
+    const partialProj = await getManagedWorkflowProjection(wfPartialRes.value)
+    if (!partialProj.ok) throw new Error(partialProj.error.detail)
+    const mainNode = partialProj.value.nodes.find((n) => n.node_key === 'main')!
+    const deltaNode = partialProj.value.nodes.find((n) => n.node_key === 'delta-repair-r1')!
+    expect(mainNode.status).toBe('ARCHIVED')
+    expect(deltaNode.status).toBe('ARCHIVED')
+
+    // inspectWork 对每条义务均可回查到准确 commit_sha、node_key、evidence_digest 与 basis
+    const inspected = await inspectWork(`workflow:${wfPartialRes.value}`)
+    expect(inspected.ok).toBe(true)
+    if (inspected.ok && inspected.value.kind === 'workflow') {
+      const items = inspected.value.managed.evidence.obligations?.items ?? []
+      expect(items).toHaveLength(2)
+      const itemRed = items.find((i) => i.node_key === 'main')
+      const itemBlue = items.find((i) => i.node_key === 'delta-repair-r1')
+      expect(itemRed?.commit_sha).toBe(mainNode.output_commit)
+      expect(itemRed?.basis).toContain('src/red.txt')
+      expect(itemBlue?.commit_sha).toBe(deltaNode.output_commit)
+      expect(itemBlue?.basis).toContain('src/blue.txt')
+    }
+
+    // 3. 校验器直测：1-to-many 通过、重复 ID / 伪造 ID / 缺失交付文件 declaratively 拒绝、旧修订迟到回执被拦
+    const ledgerPartial = await queryWorkflowObligationLedger(wfPartialRes.value)
+    if (!ledgerPartial.ok) throw new Error(ledgerPartial.error.detail)
+    const twoObls = ledgerPartial.value.obligations.slice(0, 2).map((o) => ({
+      obligation_id: o.obligation_id,
+      text: o.text,
+      min_valid_ledger_revision: o.min_valid_ledger_revision,
+    }))
+    const oneToManyRes = await validateStageObligationVerifications({
+      stage: 'verify',
+      result: {
+        schema_version: '1.0',
+        stage: 'verify',
+        status: 'completed',
+        summary: 'single command verifies both',
+        checks: [
+          {
+            command: 'pnpm test:red-blue',
+            exit_code: 0,
+            passed: true,
+            output_digest: sha256Text('pass'),
+            output_excerpt: 'pass',
+          },
+        ],
+        obligation_verifications: twoObls.map((o) => ({
+          obligation_id: o.obligation_id,
+          status: 'satisfied',
+          basis: 'verified by pnpm test:red-blue',
+          check_commands: ['pnpm test:red-blue'],
+        })),
+      },
+      afterHead: deltaNode.output_commit!,
+      worktreePath: deltaNode.worktree_path!,
+      projectResults: null,
+      snapshot: { ledgerRevision: ledgerPartial.value.ledger_revision, obligations: twoObls },
+    })
+    expect(oneToManyRes.ok && oneToManyRes.value.satisfied).toHaveLength(2)
+
+    const dupRes = await validateStageObligationVerifications({
+      stage: 'verify',
+      result: {
+        schema_version: '1.0',
+        stage: 'verify',
+        status: 'completed',
+        summary: 'dup',
+        checks: [
+          {
+            command: 'pnpm test',
+            exit_code: 0,
+            passed: true,
+            output_digest: sha256Text('pass'),
+            output_excerpt: 'pass',
+          },
+        ],
+        obligation_verifications: [
+          { obligation_id: twoObls[0]!.obligation_id, status: 'satisfied', basis: 'ok' },
+          { obligation_id: twoObls[0]!.obligation_id, status: 'satisfied', basis: 'dup' },
+        ],
+      },
+      afterHead: deltaNode.output_commit!,
+      worktreePath: deltaNode.worktree_path!,
+      projectResults: null,
+      snapshot: { ledgerRevision: 1, obligations: twoObls },
+    })
+    expect(dupRes.ok).toBe(false)
+
+    const fakeIdRes = await validateStageObligationVerifications({
+      stage: 'verify',
+      result: {
+        schema_version: '1.0',
+        stage: 'verify',
+        status: 'completed',
+        summary: 'fake id',
+        checks: [
+          {
+            command: 'pnpm test',
+            exit_code: 0,
+            passed: true,
+            output_digest: sha256Text('pass'),
+            output_excerpt: 'pass',
+          },
+        ],
+        obligation_verifications: [
+          { obligation_id: 'OBL-FABRICATED-999', status: 'satisfied', basis: 'fake' },
+        ],
+      },
+      afterHead: deltaNode.output_commit!,
+      worktreePath: deltaNode.worktree_path!,
+      projectResults: null,
+      snapshot: { ledgerRevision: 1, obligations: twoObls },
+    })
+    expect(fakeIdRes.ok).toBe(false)
+
+    // 声明 satisfied 但实际提交未包含该文件 -> 拒绝假绿
+    const missingFileClaimRes = await validateStageObligationVerifications({
+      stage: 'verify',
+      result: {
+        schema_version: '1.0',
+        stage: 'verify',
+        status: 'completed',
+        summary: 'fake file',
+        checks: [
+          {
+            command: 'git status --porcelain',
+            exit_code: 0,
+            passed: true,
+            output_digest: sha256Text('clean'),
+            output_excerpt: 'clean',
+          },
+        ],
+        obligation_verifications: [
+          { obligation_id: twoObls[1]!.obligation_id, status: 'satisfied', basis: 'falsely claimed' },
+        ],
+      },
+      afterHead: mainNode.output_commit!,
+      worktreePath: mainNode.worktree_path!,
+      projectResults: null,
+      snapshot: { ledgerRevision: 1, obligations: twoObls },
+    })
+    expect(missingFileClaimRes.ok).toBe(false)
+
+    // 4. 在 verify 完成后通过受信补充变更第 2 项（未受信评论无效），注入旧修订晚到回执被拦，且不受影响第 1 项保留有效
+    await asOwner((c) => c.query(`UPDATE repo SET provider = 'github' WHERE id = $1`, [seed.repoId]))
+    const suppPkgPath = join(dirname(seed.repo), 'pkg-541-supp.json')
+    await writeFile(
+      suppPkgPath,
+      JSON.stringify(fixtureRoutePackage({ protocolVersion: '1.0', completionTarget: 'branch_ready' })),
+      'utf8',
+    )
+    const wfSuppRes = await createManagedWorkflow(
+      seed.repoId,
+      suppPkgPath,
+      ['GitHub issue acme/widget#5414：受信补充定向重验', '', '## 验收标准', '- [ ] 创建 src/item1.txt', '- [ ] 创建 src/item2.txt'].join('\n'),
+      {
+        scopePaths: ['src'],
+        worktreeRoot: join(seed.worktreeRoot, 'supp'),
+        externalIssue: 'acme/widget#5414',
+      },
+    )
+    if (!wfSuppRes.ok) throw new Error(wfSuppRes.error.detail)
+    const wfSuppId = wfSuppRes.value
+    const suppPlan: JstackRoutePlan = {
+      schema_version: '1.0',
+      route_size: 'M',
+      summary: 'two independent nodes for selective supplement test',
+      tickets: [
+        {
+          key: 'part-1',
+          ticket_id: 'JT-5414-1',
+          title: '实现 item1',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src'],
+          acceptance: ['创建 src/item1.txt'],
+        },
+        {
+          key: 'part-2',
+          ticket_id: 'JT-5414-2',
+          title: '实现 item2',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src'],
+          acceptance: ['创建 src/item2.txt'],
+        },
+      ],
+    }
+    expect((await commitManagedWorkflowPlan(wfSuppId, suppPlan)).ok).toBe(true)
+    let part1ExecuteCount = 0
+    const suppWorkerV1 = workerWith(async (input) => {
+      const snap = extractStageObligationSnapshot(input.context)
+      if (input.stage === 'execute') {
+        if (input.package.ticket.id === 'JT-5414-1') {
+          part1ExecuteCount += 1
+          const c1 = await commitFile(input.workspace_path, 'src/item1.txt', 'item1\n')
+          return success('execute', { commit: c1, worktree_head: c1 })
+        }
+        const c2 = await commitFile(
+          input.workspace_path,
+          snap.obligations.some((o) => o.text.includes('src/item2b.txt'))
+            ? 'src/item2b.txt'
+            : 'src/item2.txt',
+          'item2\n',
+        )
+        return success('execute', { commit: c2, worktree_head: c2 })
+      }
+      const current = await head(input.workspace_path)
+      if (input.stage === 'verify') {
+        return success('verify', {
+          worktree_head: current,
+          checks: [
+            {
+              command: 'pnpm test:items',
+              exit_code: 0,
+              passed: true,
+              output_digest: sha256Text('ok'),
+              output_excerpt: 'ok',
+            },
+          ],
+          obligation_verifications: snap.obligations.map((o) => ({
+            obligation_id: o.obligation_id,
+            status: 'satisfied',
+            basis: `verified ${o.obligation_id}`,
+            check_commands: ['pnpm test:items'],
+          })),
+        })
+      }
+      const res = await baseWorker.run(input)
+      if (!res.ok) throw new Error(res.error.detail)
+      return res.value.output as unknown as Record<string, unknown>
+    })
+    // 推进到 part-1 已归档、part-2 的 verify 刚完成（两项均 SATISFIED 且工作流未 DONE）
+    for (let i = 0; i < 12; i += 1) {
+      await tickManagedWorkflow(suppWorkerV1, wfSuppId)
+      const checkLedger = await queryWorkflowObligationLedger(wfSuppId)
+      if (checkLedger.ok && checkLedger.value.obligations.every((o) => o.coverage_status === 'SATISFIED')) {
+        break
+      }
+    }
+    const ledgerBeforeSupp = await queryWorkflowObligationLedger(wfSuppId)
+    if (!ledgerBeforeSupp.ok) throw new Error(ledgerBeforeSupp.error.detail)
+    const obl1Id = ledgerBeforeSupp.value.obligations.find((o) => o.text.includes('src/item1.txt'))!
+      .obligation_id
+    const obl2Before = ledgerBeforeSupp.value.obligations.find((o) => o.text.includes('src/item2.txt'))!
+    expect(ledgerBeforeSupp.value.obligations.every((o) => o.coverage_status === 'SATISFIED')).toBe(true)
+
+    // 先同步一条未受信用户评论与一条受信补充（点名替换第 2 项为 src/item2b.txt）
+    const suppSync = await syncManagedSpecSupplements(
+      {
+        async getIssue() {
+          return ok({
+            number: 5414,
+            title: '受信补充定向重验',
+            body: ['GitHub issue acme/widget#5414：受信补充定向重验', '', '## 验收标准', '- [ ] 创建 src/item1.txt', '- [ ] 创建 src/item2.txt'].join('\n'),
+            state: 'open',
+            author: 'maintainer',
+            labels: ['managed'],
+          })
+        },
+        async listIssueComments() {
+          return ok({
+            comments: [
+              {
+                id: 77001,
+                body: '- [ ] 冒充补充：创建 src/untrusted.txt',
+                author: 'random-stranger',
+                authorAssociation: 'NONE',
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              },
+              {
+                id: 77002,
+                body: `修改 [${obl2Before.obligation_id}]：\n- [ ] 创建 src/item2b.txt`,
+                author: 'maintainer',
+                authorAssociation: 'OWNER',
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              },
+            ],
+            truncated: false,
+          })
+        },
+      },
+      new Date().toISOString(),
+      { workflowId: wfSuppId },
+    )
+    expect(suppSync.applied.filter((a) => a.author === 'maintainer')).toHaveLength(1)
+    expect(suppSync.applied.filter((a) => a.author === 'random-stranger')).toHaveLength(0)
+
+    const ledgerAfterSupp = await queryWorkflowObligationLedger(wfSuppId)
+    if (!ledgerAfterSupp.ok) throw new Error(ledgerAfterSupp.error.detail)
+    // 第 1 项保留原 SATISFIED；未受信项未入账；新 item2b 要求更高 revision
+    const item1After = ledgerAfterSupp.value.obligations.find((o) => o.obligation_id === obl1Id)
+    const item2bAfter = ledgerAfterSupp.value.obligations.find((o) => o.text.includes('src/item2b.txt'))
+    const untrustedAfter = ledgerAfterSupp.value.obligations.find((o) =>
+      o.text.includes('untrusted.txt'),
+    )
+    expect(item1After?.coverage_status).toBe('SATISFIED')
+    expect(untrustedAfter).toBeUndefined()
+    expect(item2bAfter).toBeDefined()
+    expect(item2bAfter!.min_valid_ledger_revision).toBeGreaterThan(1)
+
+    // 注入旧修订（r1）迟到回执：必须被 rejectedStaleIds 拒绝，不得标绿新项 item2b
+    const projSuppNow = await getManagedWorkflowProjection(wfSuppId)
+    if (!projSuppNow.ok) throw new Error(projSuppNow.error.detail)
+    const nodeSupp = projSuppNow.value.nodes.find((n) => n.node_key === 'part-2')!
+    const lateReceiptRes = await asRole('keel_control', (c) =>
+      recordObligationEvidenceInTx(c, {
+        workflowId: wfSuppId,
+        nodeId: nodeSupp.id,
+        nodeKey: nodeSupp.node_key,
+        obligationIds: [item2bAfter!.obligation_id],
+        stage: 'verify',
+        commitSha: '1'.repeat(40),
+        evidenceDigest: '2'.repeat(64),
+        evidenceLedgerRevision: 1,
+        verifiedAt: new Date().toISOString(),
+      }),
+    )
+    expect(lateReceiptRes.acceptedIds).toEqual([])
+    expect(lateReceiptRes.rejectedStaleIds).toEqual([item2bAfter!.obligation_id])
+
+    // 跑完工作流：仅 part-2 自动重跑并交付 src/item2b.txt -> DONE（part-1 未被重复执行），同时原 external_issue 等主记录保持可追溯
+    const suppDone = await tickUntil(wfSuppId, suppWorkerV1, (r) => r.status === 'DONE', 30)
+    expect(suppDone.at(-1)?.status).toBe('DONE')
+    expect(part1ExecuteCount).toBe(1)
+    const projSuppFinal = await getManagedWorkflowProjection(wfSuppId)
+    if (!projSuppFinal.ok) throw new Error(projSuppFinal.error.detail)
+    expect(projSuppFinal.value.workflow.external_issue).toBe('acme/widget#5414')
+
+    // 5. 旧 1.0 包已有实现代码但初始 verify 缺细粒度回执时：delta-repair-r1 可直接补验并通过，无需伪造新提交
+    const legacySeed = await seedWorkflow(fixtureRoutePlan('S', 1), {
+      completionTarget: 'branch_ready',
+      externalIssue: 'acme/widget#5415',
+      importPlan: false,
+    })
+    const legacyPkg = fixtureRoutePackage({ protocolVersion: '1.0', completionTarget: 'branch_ready' })
+    const legacyPkgPath = join(dirname(legacySeed.repo), 'pkg-541-legacy.json')
+    await writeFile(legacyPkgPath, JSON.stringify(legacyPkg), 'utf8')
+    const wfLegacyRes = await createManagedWorkflow(
+      legacySeed.repoId,
+      legacyPkgPath,
+      ['GitHub issue acme/widget#5415：旧包补验路径', '', '## 验收标准', '- [ ] 导出模块 alpha', '- [ ] 导出模块 beta'].join('\n'),
+      { scopePaths: ['src'], worktreeRoot: join(legacySeed.worktreeRoot, 'legacy') },
+    )
+    if (!wfLegacyRes.ok) throw new Error(wfLegacyRes.error.detail)
+    const legacyPlan: JstackRoutePlan = {
+      schema_version: '1.0',
+      route_size: 'S',
+      summary: 'legacy v1 node',
+      tickets: [
+        {
+          key: 'main',
+          ticket_id: 'JT-5415',
+          title: '实现 alpha 与 beta',
+          size: 'S',
+          depends_on: [],
+          scope_paths: ['src'],
+          acceptance: ['导出模块 alpha', '导出模块 beta'],
+        },
+      ],
+    }
+    expect((await commitManagedWorkflowPlan(wfLegacyRes.value, legacyPlan)).ok).toBe(true)
+    const legacyReverifyWorker = workerWith(async (input) => {
+      if (input.stage === 'execute' && input.package.ticket.id.includes('DELTA')) {
+        // 代码已在前序实现：补验首轮允许直接确认 inputCommit（无需新文件改动）
+        return success('execute', { commit: input.baseline_commit, worktree_head: input.baseline_commit })
+      }
+      if (input.stage === 'verify' && input.package.ticket.id.includes('DELTA')) {
+        const snap = extractStageObligationSnapshot(input.context)
+        const current = await head(input.workspace_path)
+        return success('verify', {
+          worktree_head: current,
+          checks: [
+            {
+              command: 'pnpm test:legacy-reverify',
+              exit_code: 0,
+              passed: true,
+              output_digest: sha256Text('ok'),
+              output_excerpt: 'ok',
+            },
+          ],
+          obligation_verifications: snap.obligations.map((o) => ({
+            obligation_id: o.obligation_id,
+            status: 'satisfied',
+            basis: 're-verified existing implementation for legacy package',
+            check_commands: ['pnpm test:legacy-reverify'],
+          })),
+        })
+      }
+      const res = await baseWorker.run(input)
+      if (!res.ok) throw new Error(res.error.detail)
+      return res.value.output as unknown as Record<string, unknown>
+    })
+    const legacyDone = await tickUntil(wfLegacyRes.value, legacyReverifyWorker, (r) => r.status === 'DONE', 30)
+    expect(legacyDone.at(-1)?.status).toBe('DONE')
+    const legacyProj = await getManagedWorkflowProjection(wfLegacyRes.value)
+    if (!legacyProj.ok) throw new Error(legacyProj.error.detail)
+    expect(legacyProj.value.nodes.some((n) => n.node_key === 'delta-repair-r1' && n.status === 'ARCHIVED')).toBe(
+      true,
+    )
   })
 })
