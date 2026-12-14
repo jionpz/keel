@@ -877,5 +877,86 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
         }),
       ).toBeUndefined()
     })
+
+    it('#565 runManagedIssue 补接参数在 ManagedWorkflowBound 与来源台账永久保留 firstEligibleAt 与 backfilled 事实', async () => {
+      const f = await seedFixture({ completionTarget: 'pr_ready', attachLocalPath: true })
+      const firstElig = '2026-10-01T00:00:00.000Z'
+      const nowBackfill = '2026-10-02T10:00:00.000Z'
+      const res = await runManagedIssue(
+        {
+          issueUrl: 'https://github.com/acme/demo/issues/565',
+          repoId: f.repoId,
+          label: 'keel',
+          managed: {
+            externalRef: 'acme/demo#565',
+            issueNumber: 565,
+            remoteUrl: f.row.remote_url,
+            routePackagePath: f.routePkg,
+            scopePaths: ['*'],
+            worktreeRoot: join(f.keelHome, 'workflows', f.repoId),
+            firstEligibleAt: firstElig,
+            backfill: true,
+          },
+        },
+        {
+          getIssue: async () =>
+            ok({
+              number: 565,
+              title: 'Backfill preservation test',
+              body: 'backfill issue body',
+              labels: ['keel'],
+              state: 'open',
+              isPullRequest: false,
+              closedAt: null,
+              openBlockers: 0,
+            }),
+          now: () => nowBackfill,
+        },
+      )
+      expect(res).toEqual(ok({ created: true }))
+      if (!res.ok) return
+
+      const wfRow = await asRole('keel_control', (c) =>
+        c.query<{ id: string }>(
+          `SELECT id FROM managed_workflow WHERE repo_id = $1 AND external_issue = 'acme/demo#565'`,
+          [f.repoId],
+        ),
+      )
+      const wfId = wfRow.rows[0]?.id
+      expect(wfId).toBeTruthy()
+
+      const boundEv = await asRole('keel_control', (c) =>
+        c.query<{ payload: Record<string, unknown> }>(
+          `SELECT payload FROM managed_workflow_event
+           WHERE workflow_id = $1 AND type = 'ManagedWorkflowBound'
+           ORDER BY seq ASC LIMIT 1`,
+          [wfId],
+        ),
+      )
+      const cohort = boundEv.rows[0]?.payload?.intakeAutonomyCohort as Record<string, unknown>
+      expect(cohort?.first_eligible_at).toBe(firstElig)
+      expect(boundEv.rows[0]?.payload?.backfillOfMissedIntake).toBe(true)
+
+      const ledger = await asRole('keel_control', (c) =>
+        c.query<{
+          disposition: string
+          was_missed: boolean
+          first_eligible_at: Date
+          original_due_deadline_at: Date
+          disposed_workflow_id: string
+        }>(
+          `SELECT disposition, was_missed, first_eligible_at, original_due_deadline_at, disposed_workflow_id
+           FROM managed_source_issue_ledger WHERE repo_id = $1 AND issue_number = 565`,
+          [f.repoId],
+        ),
+      )
+      expect(ledger.rows[0]?.disposition).toBe('backfilled')
+      expect(ledger.rows[0]?.was_missed).toBe(true)
+      expect(ledger.rows[0]?.first_eligible_at.toISOString()).toBe(firstElig)
+      expect(ledger.rows[0]?.original_due_deadline_at.toISOString()).toBe(
+        '2026-10-02T00:00:00.000Z',
+      )
+      expect(ledger.rows[0]?.disposed_workflow_id).toBe(wfId)
+    })
   })
 })

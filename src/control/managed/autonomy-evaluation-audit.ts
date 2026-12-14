@@ -55,6 +55,7 @@ export interface IntakeCohortLike {
   readonly execution_runtime_version?: string
   readonly execution_runtime_digest?: string
   readonly delivery_slo_ms?: number
+  readonly first_eligible_at?: string
   readonly maturity_deadline_at?: string
   readonly observation_protocol_version?: string
   readonly data_provenance?: DataProvenance

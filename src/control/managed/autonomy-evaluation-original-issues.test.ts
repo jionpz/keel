@@ -2564,5 +2564,10 @@ describe('#513: 按到期原始 Issue 计算交付率和无人交付率', () => 
         g.includes('历史纳入资格或首次符合接单时间未知'),
       ),
     ).toBe(true)
+    expect(edgeRep.original_issue_delivery.source_reconciliation).toBeDefined()
+    expect(edgeRep.original_issue_delivery.source_reconciliation?.read_only_guarantee).toBe(true)
+    expect(edgeRep.original_issue_delivery.source_reconciliation?.manifest_digest).toMatch(
+      /^[0-9a-f]{64}$/,
+    )
   })
 })

@@ -13,6 +13,13 @@
 
 import type { ManagedWorkflowEvidence } from '../../contracts/managed.js'
 import { normalizeRemoteUrl } from '../../fact/remote-url.js'
+import { sha256CanonicalJson } from '../../shared/canonical-json.js'
+import { redactSecretsInText } from '../../shared/redact.js'
+import type {
+  SourceIssueDisposition,
+  SourceIssueLedgerRow,
+  SourceScanRecordRow,
+} from '../source-intake-reconciliation.js'
 import {
   asIso,
   asNum,
@@ -171,6 +178,8 @@ export interface OriginalIssueFamilyData {
   readonly intakeStatuses: readonly OriginalIssueIntakeStatusRow[]
   readonly deliveries?: readonly OriginalIssueDeliveryRow[]
   readonly repos?: readonly OriginalIssueRepoRow[]
+  readonly sourceLedger?: readonly SourceIssueLedgerRow[]
+  readonly sourceScans?: readonly SourceScanRecordRow[]
 }
 
 export interface OriginalIssueTaskAudit {
@@ -361,6 +370,7 @@ export interface OriginalIssueWindowContext {
         readonly stalled_no_consumer_tasks: readonly string[]
       }
     | undefined
+  readonly source_reconciliation?: OriginalIssueSourceReconciliationReport | undefined
 }
 
 export interface OriginalIssueBlockingIssue {
@@ -414,6 +424,7 @@ export interface OriginalIssueProductionScaleCertification {
   readonly human_interventions_per_100?: number | null | undefined
   readonly blocking_issues?: readonly OriginalIssueBlockingIssue[] | undefined
   readonly continuous_observation?: ContinuousServiceObservationReport | undefined
+  readonly source_reconciliation?: OriginalIssueSourceReconciliationReport | undefined
   readonly window_statement: string
   readonly uncertified_gaps: readonly string[]
 }
@@ -503,9 +514,83 @@ export interface OriginalIssueIntakeReconciliation {
   readonly source_manifest_missed: number
 }
 
+export type SourceReconciliationItemCategory =
+  | 'expected_eligible_ingested'
+  | 'backfilled'
+  | 'pending_intake'
+  | 'missed_unrecovered'
+  | 'excluded'
+  | 'unknown'
+
+export interface OriginalIssueSourceReconciliationItem {
+  readonly canonical_key: string
+  readonly repo_id: string
+  readonly issue_number: number
+  readonly transferred_from: string | null
+  readonly category: SourceReconciliationItemCategory
+  readonly disposition: SourceIssueDisposition
+  readonly disposition_reason: string
+  readonly first_eligible_at: string | null
+  readonly original_due_deadline_at: string | null
+  readonly due_in_window: boolean
+  readonly was_missed: boolean
+  readonly missed_detected_at: string | null
+  readonly backfilled_at: string | null
+  readonly backfilled_overdue: boolean
+  readonly disposed_workflow_id: string | null
+  readonly history_reconstructible: boolean
+  readonly exclusion_basis: string | null
+}
+
+export interface OriginalIssueSourceIncompleteScope {
+  readonly repo_id: string
+  readonly repo_canonical: string
+  readonly reason_kind: 'MISSING_SOURCE_SCAN' | 'INCOMPLETE_SCAN_COVERAGE' | 'HISTORY_UNKNOWN'
+  readonly detail: string
+  readonly affected_issue_refs: readonly string[]
+  readonly scan_seq: number | null
+}
+
+export interface OriginalIssueControlledImportDiscrepancy {
+  readonly canonical_key: string
+  readonly mismatch_kind: 'MISSING_LOCALLY' | 'ELIGIBILITY_MISMATCH' | 'DUE_DEADLINE_MISMATCH'
+  readonly detail: string
+}
+
+export interface OriginalIssueSourceReconciliationReport {
+  readonly read_only_guarantee: true
+  readonly scan_coverage_complete: boolean
+  readonly scans_evaluated: number
+  readonly incomplete_scopes: readonly OriginalIssueSourceIncompleteScope[]
+  readonly controlled_import_compared: boolean
+  readonly controlled_import_discrepancies: readonly OriginalIssueControlledImportDiscrepancy[]
+  readonly observed_total_count: number
+  readonly expected_eligible_count: number
+  readonly ingested_timely_count: number
+  readonly backfilled_count: number
+  readonly backfilled_overdue_count: number
+  readonly originally_missed_count: number
+  readonly pending_intake_count: number
+  readonly missed_unrecovered_count: number
+  readonly excluded_count: number
+  readonly unknown_count: number
+  readonly window_due_summary: {
+    readonly expected_eligible_due: number
+    readonly ingested_timely_due: number
+    readonly backfilled_due: number
+    readonly backfilled_overdue_due: number
+    readonly pending_due: number
+    readonly missed_unrecovered_due: number
+    readonly unknown_due: number
+  }
+  readonly manifest_digest: string
+  readonly items: readonly OriginalIssueSourceReconciliationItem[]
+}
+
 export interface OriginalIssueDeliveryReport {
   readonly runtime_filter: { readonly version: string | null; readonly digest: string | null }
   readonly intake_reconciliation: OriginalIssueIntakeReconciliation
+  readonly source_reconciliation?: OriginalIssueSourceReconciliationReport | undefined
   readonly all_original_issues: OriginalIssueCohortMetrics
   readonly authorized_original_issues: OriginalIssueCohortMetrics
   readonly production_authorized_original_issues: OriginalIssueCohortMetrics
@@ -628,6 +713,21 @@ export function canonicalOriginalIssueIdentity(
     }
   }
 
+  const suffixNumMatch = /^(.+)#([1-9][0-9]*)$/.exec(trimmedIssue)
+  if (
+    suffixNumMatch !== null &&
+    (normalizeRemoteUrl(suffixNumMatch[1] ?? '') === normalizeRemoteUrl(remoteUrl) ||
+      repoLoc.host === 'local')
+  ) {
+    const issueRef = `#${suffixNumMatch[2] ?? ''}`
+    return {
+      github_host: repoLoc.host,
+      repo_identity: repoLoc.repoIdentity,
+      issue_ref: issueRef,
+      canonical_key: `${repoLoc.host}/${repoLoc.repoIdentity}${issueRef}`,
+    }
+  }
+
   const fallbackRef = trimmedIssue.toLowerCase()
   const sep = fallbackRef.startsWith('#') ? '' : ':'
   return {
@@ -718,12 +818,21 @@ export async function readOriginalIssueFamilyData(
 
   const wfIds = workflows.map((w) => w.id)
 
-  const [nodeRows, eventRows, postUntilRows, evidenceRows, intakeRows, deliveryRows, repoRows] =
-    await Promise.all([
-      wfIds.length === 0
-        ? Promise.resolve([] as readonly Record<string, unknown>[])
-        : query(
-            `SELECT n.workflow_id, n.id AS node_id, n_origin.id AS origin_node_id, n.node_key, n.graph_version,
+  const [
+    nodeRows,
+    eventRows,
+    postUntilRows,
+    evidenceRows,
+    intakeRows,
+    deliveryRows,
+    repoRows,
+    sourceLedgerRows,
+    sourceScanRows,
+  ] = await Promise.all([
+    wfIds.length === 0
+      ? Promise.resolve([] as readonly Record<string, unknown>[])
+      : query(
+          `SELECT n.workflow_id, n.id AS node_id, n_origin.id AS origin_node_id, n.node_key, n.graph_version,
                   COALESCE(n.ticket_task_id, n_origin.ticket_task_id) AS ticket_task_id,
                   n.status,
                   COALESCE(n.output_commit, n_origin.output_commit) AS output_commit,
@@ -828,41 +937,41 @@ export async function readOriginalIssueFamilyData(
            WHERE n.workflow_id = ANY($1::uuid[])
              AND n.created_at <= $2::timestamptz
            ORDER BY n.workflow_id ASC, n.graph_version ASC, n.created_at ASC, n.id ASC`,
-            [wfIds, until],
-          ),
-      wfIds.length === 0
-        ? Promise.resolve([] as readonly Record<string, unknown>[])
-        : query(
-            `SELECT seq, workflow_id, type, payload, occurred_at::text AS occurred_at
+          [wfIds, until],
+        ),
+    wfIds.length === 0
+      ? Promise.resolve([] as readonly Record<string, unknown>[])
+      : query(
+          `SELECT seq, workflow_id, type, payload, occurred_at::text AS occurred_at
            FROM public.managed_workflow_event
            WHERE workflow_id = ANY($1::uuid[])
              AND occurred_at <= $2::timestamptz
            ORDER BY seq ASC`,
-            [wfIds, until],
-          ),
-      wfIds.length === 0
-        ? Promise.resolve([] as readonly Record<string, unknown>[])
-        : query(
-            `SELECT DISTINCT workflow_id
+          [wfIds, until],
+        ),
+    wfIds.length === 0
+      ? Promise.resolve([] as readonly Record<string, unknown>[])
+      : query(
+          `SELECT DISTINCT workflow_id
            FROM public.managed_workflow_event
            WHERE workflow_id = ANY($1::uuid[])
              AND occurred_at > $2::timestamptz`,
-            [wfIds, until],
-          ),
-      wfIds.length === 0
-        ? Promise.resolve([] as readonly Record<string, unknown>[])
-        : query(
-            `SELECT id, workflow_id, graph_version, node_id, stage, input_commit,
+          [wfIds, until],
+        ),
+    wfIds.length === 0
+      ? Promise.resolve([] as readonly Record<string, unknown>[])
+      : query(
+          `SELECT id, workflow_id, graph_version, node_id, stage, input_commit,
                   evidence_digest, status,
                   created_at::text AS created_at, invalidated_at::text AS invalidated_at
            FROM public.managed_workflow_evidence
            WHERE workflow_id = ANY($1::uuid[])
              AND created_at <= $2::timestamptz
            ORDER BY created_at ASC, id ASC`,
-            [wfIds, until],
-          ),
-      query(
-        `SELECT s.repo_id, s.issue_number, s.issue_title, s.status, s.reason,
+          [wfIds, until],
+        ),
+    query(
+      `SELECT s.repo_id, s.issue_number, s.issue_title, s.status, s.reason,
               s.first_seen_at::text AS first_seen_at, s.updated_at::text AS updated_at,
               r.autonomy_preset, r.remote_url, r.default_branch,
               COALESCE(
@@ -878,12 +987,12 @@ export async function readOriginalIssueFamilyData(
        WHERE ($1::uuid IS NULL OR s.repo_id = $1)
          AND s.first_seen_at <= $2::timestamptz
        ORDER BY s.first_seen_at ASC, s.issue_number ASC`,
-        [repoId, until],
-      ),
-      wfIds.length === 0
-        ? Promise.resolve([] as readonly Record<string, unknown>[])
-        : query(
-            `SELECT id::text AS id, managed_workflow_id::text AS workflow_id,
+      [repoId, until],
+    ),
+    wfIds.length === 0
+      ? Promise.resolve([] as readonly Record<string, unknown>[])
+      : query(
+          `SELECT id::text AS id, managed_workflow_id::text AS workflow_id,
                   dedupe_key, attempts, delivered_at::text AS delivered_at,
                   comment_id::text AS comment_id, created_at::text AS created_at
            FROM public.issue_delivery
@@ -892,15 +1001,40 @@ export async function readOriginalIssueFamilyData(
              AND event_name = 'waiting_human'
              AND created_at <= $2::timestamptz
            ORDER BY id ASC`,
-            [wfIds, until],
-          ),
-      query(
-        `SELECT id, autonomy_preset, remote_url, default_branch
+          [wfIds, until],
+        ),
+    query(
+      `SELECT id, autonomy_preset, remote_url, default_branch
          FROM public.repo
          WHERE ($1::uuid IS NULL OR id = $1)`,
-        [repoId],
-      ),
-    ])
+      [repoId],
+    ),
+    query(
+      `SELECT repo_id, issue_number, canonical_key, transferred_from, issue_title,
+                remote_state, has_target_label, open_blockers, opened_at, closed_at,
+                first_seen_at, first_eligible_at, original_due_deadline_at,
+                original_completion_target, authorized_at_first_eligible, frozen_cohort,
+                runtime_version, runtime_digest, disposition, disposition_reason,
+                was_missed, missed_detected_at, backfilled_at, disposed_workflow_id,
+                history_reconstructible, evidence, updated_at
+         FROM public.managed_source_issue_ledger
+         WHERE ($1::uuid IS NULL OR repo_id = $1)
+           AND first_seen_at <= $2::timestamptz
+         ORDER BY repo_id ASC, issue_number ASC`,
+      [repoId, until],
+    ),
+    query(
+      `SELECT seq, repo_id, scan_kind, window_since, window_until,
+                started_at, completed_at, pages_scanned, issues_observed,
+                truncated, coverage_complete, affected_scope,
+                error_kind, error_detail, runtime_version, runtime_digest, manifest_digest
+         FROM public.managed_source_scan_record
+         WHERE ($1::uuid IS NULL OR repo_id = $1)
+           AND completed_at <= $2::timestamptz
+         ORDER BY completed_at ASC, seq ASC`,
+      [repoId, until],
+    ),
+  ])
 
   return {
     workflows,
@@ -988,6 +1122,82 @@ export async function readOriginalIssueFamilyData(
       autonomy_preset: row.autonomy_preset === 'high_autonomy' ? 'high_autonomy' : 'conservative',
       remote_url: String(row.remote_url ?? ''),
       default_branch: String(row.default_branch ?? 'main'),
+    })),
+    sourceLedger: sourceLedgerRows.map((row) => ({
+      repo_id: String(row.repo_id),
+      issue_number: Number(row.issue_number ?? 0),
+      canonical_key: String(row.canonical_key ?? ''),
+      transferred_from:
+        row.transferred_from === null || row.transferred_from === undefined
+          ? null
+          : String(row.transferred_from),
+      issue_title: String(row.issue_title ?? ''),
+      remote_state: row.remote_state === 'closed' ? 'closed' : 'open',
+      has_target_label: row.has_target_label === true,
+      open_blockers:
+        row.open_blockers === null || row.open_blockers === undefined
+          ? null
+          : Number(row.open_blockers),
+      opened_at: asIso(row.opened_at),
+      closed_at: asIso(row.closed_at),
+      first_seen_at: asIso(row.first_seen_at) ?? until,
+      first_eligible_at: asIso(row.first_eligible_at),
+      original_due_deadline_at: asIso(row.original_due_deadline_at),
+      original_completion_target: normalizeCompletionTarget(row.original_completion_target),
+      authorized_at_first_eligible:
+        typeof row.authorized_at_first_eligible === 'boolean'
+          ? row.authorized_at_first_eligible
+          : null,
+      frozen_cohort: asObject(row.frozen_cohort),
+      runtime_version:
+        row.runtime_version === null || row.runtime_version === undefined
+          ? null
+          : String(row.runtime_version),
+      runtime_digest:
+        row.runtime_digest === null || row.runtime_digest === undefined
+          ? null
+          : String(row.runtime_digest),
+      disposition: String(row.disposition ?? 'history_unknown') as SourceIssueDisposition,
+      disposition_reason: String(row.disposition_reason ?? ''),
+      was_missed: row.was_missed === true,
+      missed_detected_at: asIso(row.missed_detected_at),
+      backfilled_at: asIso(row.backfilled_at),
+      disposed_workflow_id:
+        row.disposed_workflow_id === null || row.disposed_workflow_id === undefined
+          ? null
+          : String(row.disposed_workflow_id),
+      history_reconstructible: row.history_reconstructible !== false,
+      evidence: asObject(row.evidence) ?? {},
+      updated_at: asIso(row.updated_at) ?? until,
+    })),
+    sourceScans: sourceScanRows.map((row) => ({
+      seq: Number(row.seq ?? 0),
+      repo_id: String(row.repo_id),
+      scan_kind:
+        row.scan_kind === 'poller_open' || row.scan_kind === 'controlled_import'
+          ? row.scan_kind
+          : 'window_reconcile',
+      window_since: asIso(row.window_since),
+      window_until: asIso(row.window_until),
+      started_at: asIso(row.started_at) ?? until,
+      completed_at: asIso(row.completed_at) ?? until,
+      pages_scanned: Number(row.pages_scanned ?? 0),
+      issues_observed: Number(row.issues_observed ?? 0),
+      truncated: row.truncated === true,
+      coverage_complete: row.coverage_complete === true,
+      affected_scope: asObject(row.affected_scope) ?? {},
+      error_kind:
+        row.error_kind === null || row.error_kind === undefined ? null : String(row.error_kind),
+      error_detail:
+        row.error_detail === null || row.error_detail === undefined
+          ? null
+          : String(row.error_detail),
+      runtime_version: String(row.runtime_version ?? 'unknown'),
+      runtime_digest:
+        row.runtime_digest === null || row.runtime_digest === undefined
+          ? null
+          : String(row.runtime_digest),
+      manifest_digest: String(row.manifest_digest ?? ''),
     })),
   }
 }
@@ -2184,6 +2394,54 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     }
   }
 
+  const workflowIdsAsOfUntil = new Set(familyData.workflows.map((w) => w.id))
+  const sourceLedgerRaw = (familyData.sourceLedger ?? []).filter((row) => {
+    if (!Number.isFinite(endMs)) return true
+    const seenMs = Date.parse(row.first_seen_at)
+    return Number.isFinite(seenMs) && seenMs <= endMs
+  })
+  const canonicalIdentityForLedgerRow = (
+    row: SourceIssueLedgerRow,
+  ): CanonicalOriginalIssueIdentity => {
+    const repoMeta = repoById.get(row.repo_id)
+    if (repoMeta !== undefined) {
+      return canonicalOriginalIssueIdentity(
+        repoMeta.remote_url,
+        row.repo_id,
+        `#${row.issue_number}`,
+      )
+    }
+    const rawKey = row.canonical_key.trim()
+    const hashIdx = rawKey.lastIndexOf('#')
+    const issueRef = hashIdx >= 0 ? rawKey.slice(hashIdx) : `#${row.issue_number}`
+    const repoPart = hashIdx >= 0 ? rawKey.slice(0, hashIdx) : row.repo_id
+    const slashIdx = repoPart.indexOf('/')
+    const host = slashIdx > 0 ? repoPart.slice(0, slashIdx) : 'github.com'
+    const repoIdentity = slashIdx > 0 ? repoPart.slice(slashIdx + 1) : row.repo_id
+    return {
+      github_host: host,
+      repo_identity: repoIdentity,
+      issue_ref: issueRef,
+      canonical_key: rawKey !== '' ? rawKey : `${host}/${repoIdentity}#${row.issue_number}`,
+    }
+  }
+  for (const row of sourceLedgerRaw) {
+    const rawId = canonicalIdentityForLedgerRow(row)
+    const targetKey = resolveCanonicalKey(rawId.canonical_key)
+    if (row.transferred_from !== null && row.transferred_from.trim() !== '') {
+      const repoMeta = repoById.get(row.repo_id)
+      const remoteForAlias =
+        repoMeta?.remote_url ?? `https://${rawId.github_host}/${rawId.repo_identity}.git`
+      for (const alias of normalizeSourceAliasIdentities(
+        remoteForAlias,
+        row.repo_id,
+        row.transferred_from,
+      )) {
+        aliasToCanonicalKey.set(alias.canonical_key, targetKey)
+      }
+    }
+  }
+
   // 按唯一原始 Issue 身份聚合并保留历史上所有已接单原单（含窗口前创建但在窗口内到期的原单），避免重驱或转仓重复计分母
   const rootGroups = new Map<
     string,
@@ -2225,6 +2483,188 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     allIngestedKeys.add(k)
     for (const ak of g.aliasKeys) allIngestedKeys.add(ak)
   }
+
+  interface AsOfSourceLedgerEntry {
+    readonly row: SourceIssueLedgerRow
+    readonly identity: CanonicalOriginalIssueIdentity
+    readonly resolvedKey: string
+    readonly hasWorkflowAsOf: boolean
+    readonly effectiveFirstEligible: string | null
+    readonly effectiveDueDeadline: string | null
+    readonly effectiveWasMissed: boolean
+    readonly effectiveMissedDetectedAt: string | null
+    readonly effectiveBackfilledAt: string | null
+    readonly effectiveHistoryReconstructible: boolean
+    readonly effectiveDisposition: SourceIssueDisposition
+    readonly effectiveDispositionReason: string
+    readonly effectiveExclusionBasis: string | null
+  }
+  const firstRootCreatedMsByKey = new Map<string, number>()
+  for (const [k, g] of rootGroups.entries()) {
+    const earliestMs = g.roots
+      .map((r) => Date.parse(r.created_at))
+      .filter((ms) => Number.isFinite(ms))
+      .sort((a, b) => a - b)[0]
+    if (earliestMs !== undefined) {
+      firstRootCreatedMsByKey.set(k, earliestMs)
+      for (const ak of g.aliasKeys) firstRootCreatedMsByKey.set(ak, earliestMs)
+    }
+  }
+  const sourceLedgerAsOfList: AsOfSourceLedgerEntry[] = sourceLedgerRaw.map((row) => {
+    const rawId = canonicalIdentityForLedgerRow(row)
+    const resolvedKey = resolveCanonicalKey(rawId.canonical_key)
+    const firstEligMs =
+      row.first_eligible_at === null ? Number.NaN : Date.parse(row.first_eligible_at)
+    const effectiveFirstEligible =
+      row.first_eligible_at !== null &&
+      Number.isFinite(firstEligMs) &&
+      (!Number.isFinite(endMs) || firstEligMs <= endMs)
+        ? row.first_eligible_at
+        : null
+    const cohortSloMs = asNum(asObject(row.frozen_cohort)?.delivery_slo_ms)
+    const sloMs = cohortSloMs !== null && cohortSloMs > 0 ? cohortSloMs : defaultDeliverySloMs
+    const effectiveDueDeadline =
+      effectiveFirstEligible === null
+        ? null
+        : (row.original_due_deadline_at ??
+          new Date(Date.parse(effectiveFirstEligible) + sloMs).toISOString())
+    const dueMs = effectiveDueDeadline === null ? Number.NaN : Date.parse(effectiveDueDeadline)
+    const hasWorkflowAsOf =
+      (row.disposed_workflow_id !== null && workflowIdsAsOfUntil.has(row.disposed_workflow_id)) ||
+      allIngestedKeys.has(resolvedKey) ||
+      allIngestedKeys.has(rawId.canonical_key)
+    const effectiveBackfilledAt =
+      hasWorkflowAsOf &&
+      row.backfilled_at !== null &&
+      (!Number.isFinite(endMs) || Date.parse(row.backfilled_at) <= endMs)
+        ? row.backfilled_at
+        : null
+    const effectiveMissedDetectedAt =
+      row.missed_detected_at !== null &&
+      (!Number.isFinite(endMs) || Date.parse(row.missed_detected_at) <= endMs)
+        ? row.missed_detected_at
+        : null
+    const effectiveWasMissed =
+      effectiveFirstEligible !== null &&
+      ((row.was_missed &&
+        (effectiveMissedDetectedAt !== null ||
+          effectiveBackfilledAt !== null ||
+          (Number.isFinite(dueMs) && Number.isFinite(endMs) && dueMs <= endMs))) ||
+        (!hasWorkflowAsOf && Number.isFinite(dueMs) && Number.isFinite(endMs) && dueMs <= endMs))
+
+    const evidenceObj = asObject(row.evidence)
+    const unblockedIso = asIso(evidenceObj?.first_unblocked_at)
+    const unblockedAfterEnd =
+      unblockedIso !== null &&
+      Number.isFinite(endMs) &&
+      Number.isFinite(Date.parse(unblockedIso)) &&
+      Date.parse(unblockedIso) > endMs
+    const exclusionObservedIso = asIso(evidenceObj?.exclusion_observed_at)
+    const exclusionAfterEnd =
+      exclusionObservedIso !== null &&
+      Number.isFinite(endMs) &&
+      Number.isFinite(Date.parse(exclusionObservedIso)) &&
+      Date.parse(exclusionObservedIso) > endMs
+    const closedMs = row.closed_at === null ? Number.NaN : Date.parse(row.closed_at)
+    const closedByEnd =
+      row.closed_at !== null &&
+      Number.isFinite(closedMs) &&
+      (!Number.isFinite(endMs) || closedMs <= endMs)
+    const closedAfterEnd =
+      row.closed_at !== null &&
+      Number.isFinite(closedMs) &&
+      Number.isFinite(endMs) &&
+      closedMs > endMs
+
+    let effectiveDisposition: SourceIssueDisposition
+    let effectiveDispositionReason: string
+    let effectiveExclusionBasis: string | null = null
+
+    if (!row.history_reconstructible) {
+      effectiveDisposition = 'history_unknown'
+      effectiveDispositionReason = row.disposition_reason
+    } else if (effectiveFirstEligible === null) {
+      const stillExcludedInCurrentRow =
+        row.first_eligible_at === null &&
+        (row.disposition === 'blocked_dependency' ||
+          row.disposition === 'filtered_out' ||
+          row.disposition === 'closed_before_eligible' ||
+          row.disposition === 'revoked_or_unauthorized')
+      if (stillExcludedInCurrentRow && !closedAfterEnd) {
+        effectiveDisposition = row.disposition
+        effectiveDispositionReason = row.disposition_reason
+        effectiveExclusionBasis = asString(evidenceObj?.exclusion_basis) ?? row.disposition_reason
+      } else if (closedByEnd) {
+        effectiveDisposition = 'closed_before_eligible'
+        effectiveDispositionReason = 'Issue 在合资格接单前已关闭'
+        effectiveExclusionBasis = effectiveDispositionReason
+      } else if (
+        evidenceObj?.ever_blocked === true &&
+        (unblockedIso === null || unblockedAfterEnd)
+      ) {
+        effectiveDisposition = 'blocked_dependency'
+        effectiveDispositionReason =
+          asString(evidenceObj?.last_blocked_reason) ?? '截至窗口末存在未关闭前置依赖阻塞'
+        effectiveExclusionBasis = effectiveDispositionReason
+      } else {
+        effectiveDisposition = 'filtered_out'
+        effectiveDispositionReason =
+          asString(evidenceObj?.exclusion_basis) ?? '截至窗口末尚未携带目标标签或尚未符合接单条件'
+        effectiveExclusionBasis = effectiveDispositionReason
+      }
+    } else if (hasWorkflowAsOf) {
+      effectiveDisposition = effectiveWasMissed ? 'backfilled' : 'ingested'
+      effectiveDispositionReason =
+        row.disposition === effectiveDisposition
+          ? row.disposition_reason
+          : effectiveWasMissed
+            ? '历史漏接原单已自动补接并绑定工作流'
+            : '已在正常流程接单并绑定工作流'
+    } else if (
+      effectiveWasMissed ||
+      (Number.isFinite(dueMs) && Number.isFinite(endMs) && dueMs <= endMs)
+    ) {
+      effectiveDisposition = 'missed_unrecovered'
+      effectiveDispositionReason =
+        exclusionAfterEnd || closedAfterEnd
+          ? '截至窗口末合资格原单尚未接单（missed）'
+          : row.disposition === 'missed_unrecovered'
+            ? row.disposition_reason
+            : '截至窗口末合资格原单尚未接单（missed）'
+    } else {
+      effectiveDisposition = 'queued_capacity'
+      effectiveDispositionReason =
+        exclusionAfterEnd || closedAfterEnd || row.disposition !== 'queued_capacity'
+          ? '截至窗口末排队等待接单'
+          : row.disposition_reason
+    }
+
+    return {
+      row,
+      identity: expectedByKey.get(resolvedKey)?.identity ?? rawId,
+      resolvedKey,
+      hasWorkflowAsOf,
+      effectiveFirstEligible,
+      effectiveDueDeadline,
+      effectiveWasMissed,
+      effectiveMissedDetectedAt,
+      effectiveBackfilledAt,
+      effectiveHistoryReconstructible: row.history_reconstructible,
+      effectiveDisposition,
+      effectiveDispositionReason,
+      effectiveExclusionBasis,
+    }
+  })
+  const sourceLedgerAsOfByKey = new Map<string, AsOfSourceLedgerEntry>()
+  for (const entry of sourceLedgerAsOfList) {
+    if (!sourceLedgerAsOfByKey.has(entry.resolvedKey)) {
+      sourceLedgerAsOfByKey.set(entry.resolvedKey, entry)
+    }
+    if (!sourceLedgerAsOfByKey.has(entry.identity.canonical_key)) {
+      sourceLedgerAsOfByKey.set(entry.identity.canonical_key, entry)
+    }
+  }
+
   const items: OriginalIssueLedgerItem[] = []
   let blockedDependencyObserved = 0
   let filteredOutObserved = 0
@@ -2248,6 +2688,9 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     const matchingIntake =
       intakeByKey.get(groupKey) ??
       [...group.aliasKeys].map((k) => intakeByKey.get(k)).find((x) => x !== undefined)
+    const matchingLedger =
+      sourceLedgerAsOfByKey.get(groupKey) ??
+      [...group.aliasKeys].map((k) => sourceLedgerAsOfByKey.get(k)).find((x) => x !== undefined)
 
     const rootCreatedMs = Date.parse(firstRoot.created_at)
     const stampRec = firstRoot.stamp as Record<string, unknown> | null
@@ -2256,8 +2699,11 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       matchingSrc === undefined
         ? null
         : asIso(matchingSrc.first_eligible_at ?? matchingSrc.eligible_at)
+    const explicitLedgerEligibleIso = matchingLedger?.effectiveFirstEligible ?? null
 
-    let eligibilityUnknown = matchingSrc?.eligibility_status === 'unknown'
+    let eligibilityUnknown =
+      matchingSrc?.eligibility_status === 'unknown' ||
+      matchingLedger?.effectiveHistoryReconstructible === false
     const candidateEligibleInstants: Array<{ readonly iso: string; readonly ms: number }> = []
     if (Number.isFinite(rootCreatedMs)) {
       candidateEligibleInstants.push({ iso: firstRoot.created_at, ms: rootCreatedMs })
@@ -2266,6 +2712,11 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       const ms = Date.parse(explicitStampEligibleIso)
       if (Number.isFinite(ms)) candidateEligibleInstants.push({ iso: explicitStampEligibleIso, ms })
       else eligibilityUnknown = true
+    }
+    if (explicitLedgerEligibleIso !== null) {
+      const ms = Date.parse(explicitLedgerEligibleIso)
+      if (Number.isFinite(ms))
+        candidateEligibleInstants.push({ iso: explicitLedgerEligibleIso, ms })
     }
     if (matchingIntake !== undefined && matchingIntake.status === 'queued_capacity') {
       const ms = Date.parse(matchingIntake.first_seen_at)
@@ -2302,13 +2753,19 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     const firstMs = firstEligibleAnchor.ms
     const firstEligibleIso = firstEligibleAnchor.iso
 
+    const explicitStampEligibleMs =
+      explicitStampEligibleIso === null ? Number.NaN : Date.parse(explicitStampEligibleIso)
+    const stampMatchesFirstAnchor =
+      Number.isFinite(explicitStampEligibleMs) &&
+      Number.isFinite(firstMs) &&
+      Math.abs(explicitStampEligibleMs - firstMs) <= 1000
     const lateWorkflowAnchor =
       Number.isFinite(firstMs) && Number.isFinite(rootCreatedMs) && firstMs < rootCreatedMs
     const stampAtAnchor = firstRoot.stamp
-    const cohort: IntakeAutonomyCohortSnapshot =
+    const rebuiltOrPreservedCohort: IntakeAutonomyCohortSnapshot =
       stampAtAnchor !== null &&
       typeof stampAtAnchor.auto_delivery_eligible === 'boolean' &&
-      !lateWorkflowAnchor
+      (!lateWorkflowAnchor || stampMatchesFirstAnchor)
         ? stampAtAnchor
         : buildCohortAtTime({
             stampedAt: firstEligibleIso,
@@ -2320,11 +2777,28 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
             determineCohort: input.determineIntakeCohort,
             defaultDeliverySloMs,
           })
+    const cohort: IntakeAutonomyCohortSnapshot =
+      rebuiltOrPreservedCohort.runtime_version !== undefined
+        ? rebuiltOrPreservedCohort
+        : {
+            ...rebuiltOrPreservedCohort,
+            ...(stampAtAnchor?.runtime_version === undefined
+              ? {}
+              : { runtime_version: stampAtAnchor.runtime_version }),
+            ...(stampAtAnchor?.runtime_digest === undefined
+              ? {}
+              : { runtime_digest: stampAtAnchor.runtime_digest }),
+          }
 
     const explicitDueIso =
       matchingSrc?.due_deadline_at !== undefined && matchingSrc.due_deadline_at !== null
         ? asIso(matchingSrc.due_deadline_at)
-        : null
+        : lateWorkflowAnchor &&
+            !stampMatchesFirstAnchor &&
+            matchingLedger?.effectiveDueDeadline !== null &&
+            matchingLedger?.effectiveDueDeadline !== undefined
+          ? matchingLedger.effectiveDueDeadline
+          : null
     const maturity = evaluateTaskMaturity({
       createdAtIso: firstEligibleIso,
       cohort:
@@ -2916,8 +3390,33 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     }
     const matchingSrc =
       expectedByKey.get(resolvedKey)?.src ?? expectedByKey.get(rawIdentity.canonical_key)?.src
+    const matchingLedger =
+      sourceLedgerAsOfByKey.get(resolvedKey) ?? sourceLedgerAsOfByKey.get(rawIdentity.canonical_key)
     const firstSeenMs = Date.parse(s.first_seen_at)
     const updatedMs = Date.parse(s.updated_at)
+
+    if (
+      matchingLedger !== undefined &&
+      matchingLedger.effectiveHistoryReconstructible &&
+      matchingLedger.effectiveFirstEligible === null &&
+      matchingSrc?.eligibility_status !== 'eligible'
+    ) {
+      if (
+        (!Number.isFinite(endMs) || (Number.isFinite(firstSeenMs) && firstSeenMs <= endMs)) &&
+        (!Number.isFinite(startMs) ||
+          (Number.isFinite(Math.max(firstSeenMs, updatedMs)) &&
+            Math.max(firstSeenMs, updatedMs) >= startMs))
+      ) {
+        if (matchingLedger.effectiveDisposition === 'blocked_dependency') {
+          blockedDependencyObserved += 1
+        } else {
+          filteredOutObserved += 1
+        }
+      }
+      handledIntakeKeys.add(resolvedKey)
+      handledIntakeKeys.add(rawIdentity.canonical_key)
+      continue
+    }
 
     if (
       (s.status === 'blocked_dependency' && matchingSrc?.eligibility_status !== 'eligible') ||
@@ -2957,9 +3456,17 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
         ? null
         : asIso(matchingSrc.first_eligible_at ?? matchingSrc.eligible_at)
     let firstEligibleIso = s.first_seen_at
-    let eligibilityUnknown = matchingSrc?.eligibility_status === 'unknown'
+    let eligibilityUnknown =
+      matchingSrc?.eligibility_status === 'unknown' ||
+      matchingLedger?.effectiveHistoryReconstructible === false
     if (explicitSrcIso !== null) {
       firstEligibleIso = explicitSrcIso
+    } else if (matchingLedger?.effectiveFirstEligible !== null && matchingLedger !== undefined) {
+      const ledgerMs = Date.parse(matchingLedger.effectiveFirstEligible)
+      const curMs = Date.parse(firstEligibleIso)
+      if (Number.isFinite(ledgerMs) && (!Number.isFinite(curMs) || ledgerMs <= curMs)) {
+        firstEligibleIso = matchingLedger.effectiveFirstEligible
+      }
     } else if (
       matchingSrc !== undefined &&
       matchingSrc.first_eligible_at === undefined &&
@@ -2989,7 +3496,7 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     const explicitDueIso =
       matchingSrc?.due_deadline_at !== undefined && matchingSrc.due_deadline_at !== null
         ? asIso(matchingSrc.due_deadline_at)
-        : null
+        : (matchingLedger?.effectiveDueDeadline ?? null)
     const maturity = evaluateTaskMaturity({
       createdAtIso: Number.isFinite(firstEligibleMs) ? firstEligibleIso : s.first_seen_at,
       cohort:
@@ -3215,7 +3722,600 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
     )
   }
 
+  // 对账持久化来源台账中尚未被根工作流/排队表/受控清单处理的遗漏、待接与排除项（按 as-of <= until 还原）
+  for (const entry of sourceLedgerAsOfList) {
+    if (
+      handledIntakeKeys.has(entry.resolvedKey) ||
+      handledIntakeKeys.has(entry.identity.canonical_key)
+    ) {
+      continue
+    }
+    handledIntakeKeys.add(entry.resolvedKey)
+    handledIntakeKeys.add(entry.identity.canonical_key)
+    const row = entry.row
+    const repoMeta = repoById.get(row.repo_id)
+    const remoteUrl =
+      repoMeta?.remote_url ??
+      `https://${entry.identity.github_host}/${entry.identity.repo_identity}.git`
+    const seenMs = Date.parse(row.first_seen_at)
+    const updatedMs = Date.parse(row.updated_at)
+
+    if (!entry.effectiveHistoryReconstructible) {
+      if (Number.isFinite(endMs) && Number.isFinite(seenMs) && seenMs > endMs) {
+        continue
+      }
+      const fallbackCohort = buildCohortAtTime({
+        stampedAt: row.first_seen_at,
+        completionTarget: row.original_completion_target ?? 'pr_ready',
+        autonomyPreset: repoMeta?.autonomy_preset ?? 'conservative',
+        remoteUrl,
+        defaultBranch: repoMeta?.default_branch ?? 'main',
+        policiesAtIntake: input.policiesByRepo.get(row.repo_id) ?? [],
+        determineCohort: input.determineIntakeCohort,
+        defaultDeliverySloMs,
+      })
+      const unknownMaturity = evaluateTaskMaturity({
+        createdAtIso: row.first_seen_at,
+        cohort: fallbackCohort as IntakeCohortLike,
+        endMs,
+        defaultDeliverySloMs,
+      })
+      const reasonText =
+        asString(asObject(row.evidence)?.unknown_reason) ??
+        (row.disposition_reason || '来源生命周期事件缺失或分页截断')
+      items.push(
+        buildUnIngestedItem({
+          identity: entry.identity,
+          repoKey: row.repo_id,
+          intakeSource: 'source_manifest_missed',
+          firstEligibleIso: row.first_seen_at,
+          target: row.original_completion_target ?? 'pr_ready',
+          cohort: fallbackCohort,
+          maturity: unknownMaturity,
+          provenance: detectTaskProvenance({ cohort: fallbackCohort, remoteUrl }).provenance,
+          authorizedAtIntake:
+            row.authorized_at_first_eligible ?? fallbackCohort.auto_delivery_eligible,
+          ineligibilityReasons: fallbackCohort.ineligibility_reasons,
+          runtimeVersion:
+            row.runtime_version ?? intakeLabel(fallbackCohort.runtime_version) ?? 'unknown',
+          runtimeDigest: row.runtime_digest ?? intakeLabel(fallbackCohort.runtime_digest),
+          evidenceStatus: 'UNKNOWN',
+          reconstructible: false,
+          eligibilityUnknown: true,
+          outcome: 'evidence_unknown_or_violation',
+          owner: 'security_and_evidence_audit',
+          lastProgressAt: row.opened_at,
+          nextTrigger: '重新完整分页扫描并补齐生命周期事件时间线',
+          missingEvidence: [`source_history:UNKNOWN (${redactSecretsInText(reasonText)})`],
+        }),
+      )
+      continue
+    }
+
+    if (entry.effectiveFirstEligible === null) {
+      const inObsWindow =
+        (!Number.isFinite(endMs) || (Number.isFinite(seenMs) && seenMs <= endMs)) &&
+        (!Number.isFinite(startMs) ||
+          (Number.isFinite(Math.max(seenMs, updatedMs)) && Math.max(seenMs, updatedMs) >= startMs))
+      if (inObsWindow) {
+        if (entry.effectiveDisposition === 'blocked_dependency') {
+          blockedDependencyObserved += 1
+        } else {
+          filteredOutObserved += 1
+        }
+      }
+      continue
+    }
+
+    const firstEligibleMs = Date.parse(entry.effectiveFirstEligible)
+    const frozenObj = asObject(row.frozen_cohort)
+    const target =
+      row.original_completion_target ??
+      normalizeCompletionTarget(frozenObj?.completion_target) ??
+      'pr_ready'
+    const baseCohort = buildCohortAtTime({
+      stampedAt: entry.effectiveFirstEligible,
+      completionTarget: target,
+      autonomyPreset:
+        frozenObj?.autonomy_preset === 'high_autonomy'
+          ? 'high_autonomy'
+          : (repoMeta?.autonomy_preset ?? 'conservative'),
+      remoteUrl,
+      defaultBranch: repoMeta?.default_branch ?? 'main',
+      policiesAtIntake: input.policiesByRepo.get(row.repo_id) ?? [],
+      determineCohort: input.determineIntakeCohort,
+      defaultDeliverySloMs,
+    })
+    const cohort: IntakeAutonomyCohortSnapshot = {
+      ...baseCohort,
+      ...(typeof row.authorized_at_first_eligible === 'boolean'
+        ? { auto_delivery_eligible: row.authorized_at_first_eligible }
+        : {}),
+      ...(entry.effectiveDueDeadline === null
+        ? {}
+        : { maturity_deadline_at: entry.effectiveDueDeadline }),
+      ...(row.runtime_version === null ? {} : { runtime_version: row.runtime_version }),
+      ...(row.runtime_digest === null ? {} : { runtime_digest: row.runtime_digest }),
+    }
+    const maturity = evaluateTaskMaturity({
+      createdAtIso: entry.effectiveFirstEligible,
+      cohort: cohort as IntakeCohortLike,
+      endMs,
+      defaultDeliverySloMs,
+    })
+    const dueMs = Date.parse(maturity.maturityDeadlineAt)
+    if (!isWithinDueWindow(firstEligibleMs, dueMs, startMs, endMs)) {
+      continue
+    }
+
+    const isQueuedPending =
+      !entry.effectiveWasMissed && !maturity.isMatured && row.disposition === 'queued_capacity'
+    if (maturity.isMatured) {
+      if (row.disposition === 'queued_capacity') queuedCapacityMissed += 1
+      else sourceManifestMissed += 1
+    }
+    items.push(
+      buildUnIngestedItem({
+        identity: entry.identity,
+        repoKey: row.repo_id,
+        intakeSource: isQueuedPending ? 'intake_queue_missed' : 'source_manifest_missed',
+        firstEligibleIso: entry.effectiveFirstEligible,
+        target,
+        cohort,
+        maturity,
+        provenance: detectTaskProvenance({ cohort, remoteUrl }).provenance,
+        authorizedAtIntake: cohort.auto_delivery_eligible,
+        ineligibilityReasons: cohort.ineligibility_reasons,
+        runtimeVersion: row.runtime_version ?? intakeLabel(cohort.runtime_version) ?? 'unknown',
+        runtimeDigest: row.runtime_digest ?? intakeLabel(cohort.runtime_digest),
+        evidenceStatus: 'VERIFIED',
+        reconstructible: true,
+        outcome: maturity.isMatured ? 'missed_intake' : 'in_flight_unmatured',
+        owner: 'intake_poller',
+        lastProgressAt: row.opened_at ?? entry.effectiveFirstEligible,
+        nextTrigger: maturity.isMatured
+          ? row.remote_state === 'closed' || !row.has_target_label
+            ? '历史合资格原单已关闭或移除目标标签，保留漏接审计记录不误执行'
+            : '下轮来源独立对账有界补接并保留原始截止时间'
+          : '等待当前容量排队原单认领接单',
+        missingEvidence: maturity.isMatured
+          ? [
+              redactSecretsInText(
+                row.disposition_reason ||
+                  `来源台账记录 ${entry.identity.canonical_key} 在截止前未完成接单`,
+              ),
+            ]
+          : [],
+      }),
+    )
+  }
+
   items.sort((a, b) => a.canonical_key.localeCompare(b.canonical_key))
+
+  const scansAsOf = (familyData.sourceScans ?? []).filter((s) => {
+    if (!Number.isFinite(endMs)) return true
+    const compMs = Date.parse(s.completed_at)
+    return Number.isFinite(compMs) && compMs <= endMs
+  })
+  const itemsByResolvedKey = new Map<string, OriginalIssueLedgerItem>()
+  for (const item of items) {
+    itemsByResolvedKey.set(resolveCanonicalKey(item.canonical_key), item)
+    itemsByResolvedKey.set(item.canonical_key, item)
+  }
+  const repoIdsInScope = new Set<string>([
+    ...(familyData.repos ?? []).map((r) => r.id),
+    ...sourceLedgerAsOfList.map((e) => e.row.repo_id),
+    ...scansAsOf.map((s) => s.repo_id),
+  ])
+  const incompleteScopes: OriginalIssueSourceIncompleteScope[] = []
+  for (const repoId of [...repoIdsInScope].sort()) {
+    const repoMeta = repoById.get(repoId)
+    const repoCanon =
+      repoMeta !== undefined
+        ? canonicalOriginalIssueIdentity(repoMeta.remote_url, repoId, '#1').canonical_key.replace(
+            /#1$/,
+            '',
+          )
+        : repoId
+    const repoScans = scansAsOf
+      .filter((s) => s.repo_id === repoId)
+      .sort((a, b) => Date.parse(a.completed_at) - Date.parse(b.completed_at) || a.seq - b.seq)
+    const latestScan = repoScans.at(-1)
+    const unknownInRepo = sourceLedgerAsOfList.filter(
+      (e) => e.row.repo_id === repoId && !e.effectiveHistoryReconstructible,
+    )
+    if (latestScan === undefined) {
+      incompleteScopes.push({
+        repo_id: repoId,
+        repo_canonical: repoCanon,
+        reason_kind: 'MISSING_SOURCE_SCAN',
+        detail: `仓库 ${repoCanon} 截至当前窗口末尚未写入独立来源扫描覆盖记录`,
+        affected_issue_refs: [],
+        scan_seq: null,
+      })
+    } else if (!latestScan.coverage_complete) {
+      incompleteScopes.push({
+        repo_id: repoId,
+        repo_canonical: repoCanon,
+        reason_kind: 'INCOMPLETE_SCAN_COVERAGE',
+        detail: redactSecretsInText(
+          latestScan.error_detail ??
+            `仓库 ${repoCanon} 最近一次来源扫描覆盖不完整 (${latestScan.error_kind ?? 'TRUNCATED'})`,
+        ),
+        affected_issue_refs: [],
+        scan_seq: latestScan.seq,
+      })
+    }
+    if (unknownInRepo.length > 0) {
+      incompleteScopes.push({
+        repo_id: repoId,
+        repo_canonical: repoCanon,
+        reason_kind: 'HISTORY_UNKNOWN',
+        detail: `仓库 ${repoCanon} 有 ${unknownInRepo.length} 条原单历史资格时间线不可还原`,
+        affected_issue_refs: unknownInRepo.map((u) => u.identity.canonical_key),
+        scan_seq: latestScan?.seq ?? null,
+      })
+    }
+  }
+  if (repoIdsInScope.size === 0 && scansAsOf.length === 0) {
+    incompleteScopes.push({
+      repo_id: 'all',
+      repo_canonical: 'all',
+      reason_kind: 'MISSING_SOURCE_SCAN',
+      detail: '尚未产生任何仓库独立来源扫描记录',
+      affected_issue_refs: [],
+      scan_seq: null,
+    })
+  }
+
+  const reconItems: OriginalIssueSourceReconciliationItem[] = []
+  const reconSeenKeys = new Set<string>()
+  let ingestedTimelyCount = 0
+  let backfilledCount = 0
+  let backfilledOverdueCount = 0
+  let originallyMissedCount = 0
+  let pendingIntakeCount = 0
+  let missedUnrecoveredCount = 0
+  let excludedCount = 0
+  let unknownCount = 0
+  let expectedEligibleDue = 0
+  let ingestedTimelyDue = 0
+  let backfilledDue = 0
+  let backfilledOverdueDue = 0
+  let pendingDue = 0
+  let missedUnrecoveredDue = 0
+  let unknownDue = 0
+
+  for (const entry of sourceLedgerAsOfList) {
+    reconSeenKeys.add(entry.resolvedKey)
+    reconSeenKeys.add(entry.identity.canonical_key)
+    const row = entry.row
+    const item =
+      itemsByResolvedKey.get(entry.resolvedKey) ??
+      itemsByResolvedKey.get(entry.identity.canonical_key)
+    const dueMs =
+      entry.effectiveDueDeadline === null ? Number.NaN : Date.parse(entry.effectiveDueDeadline)
+    const dueInWindow =
+      Number.isFinite(dueMs) &&
+      (!Number.isFinite(startMs) || dueMs > startMs) &&
+      (!Number.isFinite(endMs) || dueMs <= endMs)
+    const rootCreatedMs =
+      firstRootCreatedMsByKey.get(entry.resolvedKey) ??
+      firstRootCreatedMsByKey.get(entry.identity.canonical_key) ??
+      Number.NaN
+    const backfilledOverdue =
+      entry.hasWorkflowAsOf &&
+      entry.effectiveWasMissed &&
+      ((entry.effectiveBackfilledAt !== null &&
+        Number.isFinite(dueMs) &&
+        Date.parse(entry.effectiveBackfilledAt) > dueMs) ||
+        (Number.isFinite(rootCreatedMs) && Number.isFinite(dueMs) && rootCreatedMs > dueMs) ||
+        item?.late_delivered === true ||
+        item?.outcome === 'overdue_incomplete')
+
+    let category: SourceReconciliationItemCategory
+    if (!entry.effectiveHistoryReconstructible) {
+      category = 'unknown'
+      unknownCount += 1
+      if (dueInWindow) unknownDue += 1
+    } else if (entry.effectiveFirstEligible === null) {
+      category = 'excluded'
+      excludedCount += 1
+    } else if (entry.hasWorkflowAsOf) {
+      if (entry.effectiveWasMissed) {
+        category = 'backfilled'
+        backfilledCount += 1
+        if (backfilledOverdue) backfilledOverdueCount += 1
+        if (dueInWindow) {
+          expectedEligibleDue += 1
+          backfilledDue += 1
+          if (backfilledOverdue) backfilledOverdueDue += 1
+        }
+      } else {
+        category = 'expected_eligible_ingested'
+        ingestedTimelyCount += 1
+        if (dueInWindow) {
+          expectedEligibleDue += 1
+          ingestedTimelyDue += 1
+        }
+      }
+    } else if (entry.effectiveWasMissed || (dueInWindow && !entry.hasWorkflowAsOf)) {
+      category = 'missed_unrecovered'
+      missedUnrecoveredCount += 1
+      if (dueInWindow) {
+        expectedEligibleDue += 1
+        missedUnrecoveredDue += 1
+      }
+    } else {
+      category = 'pending_intake'
+      pendingIntakeCount += 1
+      if (dueInWindow) {
+        expectedEligibleDue += 1
+        pendingDue += 1
+      }
+    }
+
+    if (entry.effectiveWasMissed) originallyMissedCount += 1
+    const exclusionBasis =
+      category === 'excluded' && entry.effectiveExclusionBasis !== null
+        ? redactSecretsInText(entry.effectiveExclusionBasis)
+        : null
+    reconItems.push({
+      canonical_key: entry.identity.canonical_key,
+      repo_id: row.repo_id,
+      issue_number: row.issue_number,
+      transferred_from: row.transferred_from,
+      category,
+      disposition: entry.effectiveDisposition,
+      disposition_reason: redactSecretsInText(entry.effectiveDispositionReason),
+      first_eligible_at: entry.effectiveFirstEligible,
+      original_due_deadline_at: entry.effectiveDueDeadline,
+      due_in_window: dueInWindow,
+      was_missed: entry.effectiveWasMissed,
+      missed_detected_at: entry.effectiveMissedDetectedAt,
+      backfilled_at: entry.effectiveBackfilledAt,
+      backfilled_overdue: backfilledOverdue,
+      disposed_workflow_id: entry.hasWorkflowAsOf ? row.disposed_workflow_id : null,
+      history_reconstructible: entry.effectiveHistoryReconstructible,
+      exclusion_basis: exclusionBasis,
+    })
+  }
+
+  for (const item of items) {
+    const resolved = resolveCanonicalKey(item.canonical_key)
+    if (reconSeenKeys.has(resolved) || reconSeenKeys.has(item.canonical_key)) continue
+    reconSeenKeys.add(resolved)
+    reconSeenKeys.add(item.canonical_key)
+    const dueMs = Date.parse(item.due_deadline_at)
+    const dueInWindow =
+      Number.isFinite(dueMs) &&
+      (!Number.isFinite(startMs) || dueMs > startMs) &&
+      (!Number.isFinite(endMs) || dueMs <= endMs)
+    const issueNumMatch = /#([1-9][0-9]*)$/.exec(item.issue_ref)
+    const issueNumber = issueNumMatch?.[1] !== undefined ? Number(issueNumMatch[1]) : 0
+    if (item.eligibility_unknown === true || !item.reconstructible) {
+      unknownCount += 1
+      if (dueInWindow) unknownDue += 1
+      reconItems.push({
+        canonical_key: item.canonical_key,
+        repo_id: item.repo_id,
+        issue_number: issueNumber,
+        transferred_from: null,
+        category: 'unknown',
+        disposition: 'history_unknown',
+        disposition_reason: redactSecretsInText(
+          item.diagnostics.missing_evidence.join('; ') || '历史资格或证据无法重建',
+        ),
+        first_eligible_at: item.first_intake_at,
+        original_due_deadline_at: item.due_deadline_at,
+        due_in_window: dueInWindow,
+        was_missed: false,
+        missed_detected_at: null,
+        backfilled_at: null,
+        backfilled_overdue: false,
+        disposed_workflow_id: item.root_workflow_id,
+        history_reconstructible: false,
+        exclusion_basis: null,
+      })
+    } else if (item.root_workflow_id !== null) {
+      ingestedTimelyCount += 1
+      if (dueInWindow) {
+        expectedEligibleDue += 1
+        ingestedTimelyDue += 1
+      }
+      reconItems.push({
+        canonical_key: item.canonical_key,
+        repo_id: item.repo_id,
+        issue_number: issueNumber,
+        transferred_from: null,
+        category: 'expected_eligible_ingested',
+        disposition: 'ingested',
+        disposition_reason: '已有根工作流归属',
+        first_eligible_at: item.first_intake_at,
+        original_due_deadline_at: item.due_deadline_at,
+        due_in_window: dueInWindow,
+        was_missed: false,
+        missed_detected_at: null,
+        backfilled_at: null,
+        backfilled_overdue: false,
+        disposed_workflow_id: item.root_workflow_id,
+        history_reconstructible: true,
+        exclusion_basis: null,
+      })
+    } else if (item.matured) {
+      missedUnrecoveredCount += 1
+      originallyMissedCount += 1
+      if (dueInWindow) {
+        expectedEligibleDue += 1
+        missedUnrecoveredDue += 1
+      }
+      reconItems.push({
+        canonical_key: item.canonical_key,
+        repo_id: item.repo_id,
+        issue_number: issueNumber,
+        transferred_from: null,
+        category: 'missed_unrecovered',
+        disposition: 'missed_unrecovered',
+        disposition_reason: redactSecretsInText(
+          item.diagnostics.missing_evidence.join('; ') || '到期尚未创建根工作流',
+        ),
+        first_eligible_at: item.first_intake_at,
+        original_due_deadline_at: item.due_deadline_at,
+        due_in_window: dueInWindow,
+        was_missed: true,
+        missed_detected_at: null,
+        backfilled_at: null,
+        backfilled_overdue: false,
+        disposed_workflow_id: null,
+        history_reconstructible: true,
+        exclusion_basis: null,
+      })
+    } else {
+      pendingIntakeCount += 1
+      if (dueInWindow) {
+        expectedEligibleDue += 1
+        pendingDue += 1
+      }
+      reconItems.push({
+        canonical_key: item.canonical_key,
+        repo_id: item.repo_id,
+        issue_number: issueNumber,
+        transferred_from: null,
+        category: 'pending_intake',
+        disposition: 'queued_capacity',
+        disposition_reason: '排队或尚未到期等待接单',
+        first_eligible_at: item.first_intake_at,
+        original_due_deadline_at: item.due_deadline_at,
+        due_in_window: dueInWindow,
+        was_missed: false,
+        missed_detected_at: null,
+        backfilled_at: null,
+        backfilled_overdue: false,
+        disposed_workflow_id: null,
+        history_reconstructible: true,
+        exclusion_basis: null,
+      })
+    }
+  }
+
+  const controlledImportDiscrepancies: OriginalIssueControlledImportDiscrepancy[] = []
+  const expectedSourceList = input.expectedSourceIssues ?? []
+  const controlledImportCompared = expectedSourceList.length > 0
+  if (controlledImportCompared) {
+    for (const src of expectedSourceList) {
+      const repoKey = src.repo_id ?? normalizeRemoteUrl(src.remote_url)
+      const rawId = canonicalOriginalIssueIdentity(src.remote_url, repoKey, src.external_issue)
+      const resolvedKey = resolveCanonicalKey(rawId.canonical_key)
+      const ledgerEntry =
+        sourceLedgerAsOfByKey.get(resolvedKey) ?? sourceLedgerAsOfByKey.get(rawId.canonical_key)
+      const hasRootWf = allIngestedKeys.has(resolvedKey) || allIngestedKeys.has(rawId.canonical_key)
+      const intakeMatch = intakeByKey.get(resolvedKey) ?? intakeByKey.get(rawId.canonical_key)
+      const scansForRepo =
+        src.repo_id !== undefined ? scansAsOf.filter((s) => s.repo_id === src.repo_id) : scansAsOf
+      const openedBeforeEnd =
+        !Number.isFinite(endMs) ||
+        (Number.isFinite(Date.parse(src.opened_at)) && Date.parse(src.opened_at) <= endMs)
+
+      if (ledgerEntry === undefined && !hasRootWf && intakeMatch === undefined) {
+        if (scansForRepo.length > 0 && openedBeforeEnd) {
+          controlledImportDiscrepancies.push({
+            canonical_key: resolvedKey,
+            mismatch_kind: 'MISSING_LOCALLY',
+            detail: `受控导入清单包含 ${resolvedKey}，但已完成扫描的来源台账与工作流中均缺失该条记录`,
+          })
+        }
+        continue
+      }
+      if (ledgerEntry !== undefined && src.eligibility_status !== undefined) {
+        const srcEligible = src.eligibility_status === 'eligible'
+        const localEligible = ledgerEntry.effectiveFirstEligible !== null
+        if (
+          src.eligibility_status !== 'unknown' &&
+          ledgerEntry.effectiveHistoryReconstructible &&
+          srcEligible !== localEligible
+        ) {
+          controlledImportDiscrepancies.push({
+            canonical_key: resolvedKey,
+            mismatch_kind: 'ELIGIBILITY_MISMATCH',
+            detail: `受控导入标记 eligibility=${src.eligibility_status}，与来源台账 first_eligible_at=${ledgerEntry.effectiveFirstEligible ?? 'null'} 不一致`,
+          })
+        }
+      }
+      if (
+        ledgerEntry !== undefined &&
+        src.due_deadline_at !== undefined &&
+        src.due_deadline_at !== null
+      ) {
+        const srcDueMs = Date.parse(src.due_deadline_at)
+        const localDueMs =
+          ledgerEntry.effectiveDueDeadline === null
+            ? Number.NaN
+            : Date.parse(ledgerEntry.effectiveDueDeadline)
+        if (
+          Number.isFinite(srcDueMs) &&
+          Number.isFinite(localDueMs) &&
+          Math.abs(srcDueMs - localDueMs) > 1000
+        ) {
+          controlledImportDiscrepancies.push({
+            canonical_key: resolvedKey,
+            mismatch_kind: 'DUE_DEADLINE_MISMATCH',
+            detail: `受控导入截止时间 ${src.due_deadline_at} 与来源台账 ${ledgerEntry.effectiveDueDeadline} 不一致`,
+          })
+        }
+      }
+    }
+  }
+
+  reconItems.sort((a, b) => a.canonical_key.localeCompare(b.canonical_key))
+  const expectedEligibleCount =
+    ingestedTimelyCount + backfilledCount + pendingIntakeCount + missedUnrecoveredCount
+  const scanCoverageComplete =
+    scansAsOf.length > 0 &&
+    incompleteScopes.length === 0 &&
+    controlledImportDiscrepancies.length === 0
+  const manifestDigest = sha256CanonicalJson({
+    window_start: Number.isFinite(startMs) ? new Date(startMs).toISOString() : null,
+    window_end: Number.isFinite(endMs) ? new Date(endMs).toISOString() : null,
+    scans_evaluated: scansAsOf.length,
+    items: reconItems.map((i) => ({
+      canonical_key: i.canonical_key,
+      category: i.category,
+      disposition: i.disposition,
+      first_eligible_at: i.first_eligible_at,
+      original_due_deadline_at: i.original_due_deadline_at,
+      was_missed: i.was_missed,
+      history_reconstructible: i.history_reconstructible,
+    })),
+  })
+  const sourceReconciliation: OriginalIssueSourceReconciliationReport = {
+    read_only_guarantee: true,
+    scan_coverage_complete: scanCoverageComplete,
+    scans_evaluated: scansAsOf.length,
+    incomplete_scopes: incompleteScopes,
+    controlled_import_compared: controlledImportCompared,
+    controlled_import_discrepancies: controlledImportDiscrepancies,
+    observed_total_count: expectedEligibleCount + excludedCount + unknownCount,
+    expected_eligible_count: expectedEligibleCount,
+    ingested_timely_count: ingestedTimelyCount,
+    backfilled_count: backfilledCount,
+    backfilled_overdue_count: backfilledOverdueCount,
+    originally_missed_count: originallyMissedCount,
+    pending_intake_count: pendingIntakeCount,
+    missed_unrecovered_count: missedUnrecoveredCount,
+    excluded_count: excludedCount,
+    unknown_count: unknownCount,
+    window_due_summary: {
+      expected_eligible_due: expectedEligibleDue,
+      ingested_timely_due: ingestedTimelyDue,
+      backfilled_due: backfilledDue,
+      backfilled_overdue_due: backfilledOverdueDue,
+      pending_due: pendingDue,
+      missed_unrecovered_due: missedUnrecoveredDue,
+      unknown_due: unknownDue,
+    },
+    manifest_digest: manifestDigest,
+    items: reconItems,
+  }
 
   const windowDurationMs =
     Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : null
@@ -3241,6 +4341,7 @@ export function evaluateOriginalIssueDelivery<TPolicy = unknown>(input: {
       ...(input.fullScopeTaskViolations === undefined
         ? {}
         : { full_scope_task_violations: input.fullScopeTaskViolations }),
+      source_reconciliation: sourceReconciliation,
     },
   )
 }
@@ -4083,6 +5184,25 @@ export function summarizeOriginalIssueDelivery(
     }
   }
 
+  const sourceRecon = windowContext?.source_reconciliation
+  if (sourceRecon !== undefined) {
+    if (sourceRecon.unknown_count > 0) {
+      guardrailGaps.push(
+        `来源独立对账发现 ${sourceRecon.unknown_count} 条历史资格或生命周期不可还原的未知项 (#565)`,
+      )
+    }
+    for (const scope of sourceRecon.incomplete_scopes) {
+      if (scope.reason_kind === 'MISSING_SOURCE_SCAN') {
+        insufficientGaps.push(scope.detail)
+      } else {
+        guardrailGaps.push(scope.detail)
+      }
+    }
+    for (const disc of sourceRecon.controlled_import_discrepancies) {
+      guardrailGaps.push(`受控导入交叉对账不一致 [${disc.canonical_key}]：${disc.detail}`)
+    }
+  }
+
   const certStatus: OriginalIssueProductionScaleCertification['status'] =
     guardrailGaps.length > 0
       ? 'FAILED_GUARDRAIL'
@@ -4101,6 +5221,7 @@ export function summarizeOriginalIssueDelivery(
   return {
     runtime_filter: { version: versionFilter ?? null, digest: digestFilter ?? null },
     intake_reconciliation: intakeReconciliation,
+    ...(sourceRecon === undefined ? {} : { source_reconciliation: sourceRecon }),
     all_original_issues: allOriginalMetrics,
     authorized_original_issues: authorizedOriginalMetrics,
     production_authorized_original_issues: productionAuthorizedMetrics,
@@ -4128,6 +5249,7 @@ export function summarizeOriginalIssueDelivery(
       human_interventions_per_100: prodHumanActionsPer100,
       blocking_issues: blockingIssues,
       ...(continuousObs === undefined ? {} : { continuous_observation: continuousObs }),
+      ...(sourceRecon === undefined ? {} : { source_reconciliation: sourceRecon }),
       window_statement: windowStatement,
       uncertified_gaps: [...guardrailGaps, ...insufficientGaps],
     },
@@ -4163,6 +5285,12 @@ export function formatOriginalIssueDeliveryLines(report: OriginalIssueDeliveryRe
             .join('；')}`,
         ]
       : []
+  const sourceReconLine =
+    report.source_reconciliation === undefined
+      ? []
+      : [
+          `来源独立对账（#565）：覆盖完整=${report.source_reconciliation.scan_coverage_complete} ｜ 扫描=${report.source_reconciliation.scans_evaluated} ｜ 总观测=${report.source_reconciliation.observed_total_count} ｜ 应接=${report.source_reconciliation.expected_eligible_count}（实接=${report.source_reconciliation.ingested_timely_count} 补接=${report.source_reconciliation.backfilled_count}[逾期=${report.source_reconciliation.backfilled_overdue_count}] 待接=${report.source_reconciliation.pending_intake_count} 未补漏接=${report.source_reconciliation.missed_unrecovered_count}）｜ 排除=${report.source_reconciliation.excluded_count} ｜ 未知=${report.source_reconciliation.unknown_count} ｜ 窗口到期应接=${report.source_reconciliation.window_due_summary.expected_eligible_due} ｜ digest=${report.source_reconciliation.manifest_digest.slice(0, 16)}`,
+        ]
   return [
     `原始 Issue 到期交付汇总（intake_reconciliation：blocked_dependency=${report.intake_reconciliation.blocked_dependency_observed}, filtered_out=${report.intake_reconciliation.filtered_out_observed}, queued_capacity_missed=${report.intake_reconciliation.queued_capacity_missed}, source_manifest_missed=${report.intake_reconciliation.source_manifest_missed}）`,
     renderCohort('全量原始 Issue（到期分母 D）', report.all_original_issues),
@@ -4173,5 +5301,6 @@ export function formatOriginalIssueDeliveryLines(report: OriginalIssueDeliveryRe
     ),
     `原单生产规模认证：status=${cert.status} certified=${cert.certified}${spanSummary} ｜ ${cert.window_statement}${cert.uncertified_gaps.length > 0 ? ` ｜ 缺口=${cert.uncertified_gaps.join('；')}` : ''}`,
     ...blockingLine,
+    ...sourceReconLine,
   ]
 }

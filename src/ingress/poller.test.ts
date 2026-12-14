@@ -577,4 +577,70 @@ describe('createDriveScheduler / runPollerForever / interruptibleSleep', () => {
     expect(h.runCalls.filter((c) => c.managed.externalRef === 'acme/alpha#1001')).toHaveLength(2)
     expect(h.runCalls.filter((c) => c.managed.externalRef === 'acme/alpha#101')).toHaveLength(1)
   })
+
+  it('#565 reconcileSources 合并漏接有界补接驱动、注入 firstEligibleAt 并拦截已撤销/已关闭驱动', async () => {
+    const h = harness({
+      listRepos: async () => [REPO_A],
+      listIssues: async () =>
+        issueList([
+          {
+            number: 1,
+            title: 'Normal drive',
+            state: 'open',
+            isPullRequest: false,
+            labels: ['keel'],
+          },
+          {
+            number: 2,
+            title: 'Blocked drive',
+            state: 'open',
+            isPullRequest: false,
+            labels: ['keel'],
+          },
+        ]),
+      reconcileSources: async ({ plannedDriveUrls }) => {
+        expect([...plannedDriveUrls]).toEqual([
+          'https://github.com/acme/alpha/issues/1',
+          'https://github.com/acme/alpha/issues/2',
+        ])
+        return {
+          backfillDrives: [
+            {
+              externalRef: 'acme/alpha#99',
+              priority: 'work',
+              input: {
+                issueUrl: 'https://github.com/acme/alpha/issues/99',
+                repoId: REPO_A.id,
+                label: 'keel',
+                managed: {
+                  externalRef: 'acme/alpha#99',
+                  issueNumber: 99,
+                  remoteUrl: REPO_A.remote_url,
+                  routePackagePath: '/tmp/route.json',
+                  scopePaths: ['*'],
+                  firstEligibleAt: '2026-10-01T00:00:00.000Z',
+                  backfill: true,
+                },
+              },
+            },
+          ],
+          blockedDriveUrls: new Set(['https://github.com/acme/alpha/issues/2']),
+          enrichByIssueUrl: new Map([
+            [
+              'https://github.com/acme/alpha/issues/1',
+              { firstEligibleAt: '2026-10-02T00:00:00.000Z', backfill: false },
+            ],
+          ]),
+        }
+      },
+    })
+
+    const res = await pollOnce(h.deps)
+    expect(res.stats.ingested).toBe(2)
+    expect(h.runCalls.map((c) => c.managed.externalRef)).toEqual(['acme/alpha#1', 'acme/alpha#99'])
+    expect(h.runCalls[0]?.managed.firstEligibleAt).toBe('2026-10-02T00:00:00.000Z')
+    expect(h.runCalls[0]?.managed.backfill).toBeUndefined()
+    expect(h.runCalls[1]?.managed.firstEligibleAt).toBe('2026-10-01T00:00:00.000Z')
+    expect(h.runCalls[1]?.managed.backfill).toBe(true)
+  })
 })

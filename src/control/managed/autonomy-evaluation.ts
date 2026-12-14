@@ -531,6 +531,7 @@ function hasDelegatedApprovalRule(
 
 export function determineIntakeCohort(input: {
   readonly stampedAt: string
+  readonly firstEligibleAt?: string
   readonly source: 'intake_stamp' | 'reconstructed_at_intake'
   readonly taskKind: 'managed_workflow' | 'managed_ticket'
   readonly completionTarget: 'branch_ready' | 'pr_ready' | 'merged'
@@ -544,7 +545,13 @@ export function determineIntakeCohort(input: {
   readonly dataProvenance?: DataProvenance
   readonly packageDigest?: string | null
 }): IntakeAutonomyCohortSnapshot {
-  const timeMs = Date.parse(input.stampedAt)
+  const stampedMs = Date.parse(input.stampedAt)
+  const eligibleMsRaw =
+    input.firstEligibleAt !== undefined ? Date.parse(input.firstEligibleAt) : Number.NaN
+  const eligibleIso = Number.isFinite(eligibleMsRaw)
+    ? new Date(eligibleMsRaw).toISOString()
+    : undefined
+  const timeMs = Number.isFinite(eligibleMsRaw) ? eligibleMsRaw : stampedMs
   const supersededAtMap = buildSupersededAtMap(input.policiesAtIntake)
   const active = Number.isFinite(timeMs)
     ? input.policiesAtIntake.filter((p) => policyActiveAtTime(p, timeMs, supersededAtMap))
@@ -554,7 +561,7 @@ export function determineIntakeCohort(input: {
   const sloMs = input.deliverySloMs ?? DEFAULT_DELIVERY_SLO_MS
   const maturityDeadlineAt = Number.isFinite(timeMs)
     ? new Date(timeMs + sloMs).toISOString()
-    : input.stampedAt
+    : (eligibleIso ?? input.stampedAt)
 
   if (input.completionTarget === 'branch_ready') {
     const hasLocalPolicy = active.some((policy) =>
@@ -607,6 +614,7 @@ export function determineIntakeCohort(input: {
     ineligibility_reasons: reasons,
     runtime_version: resolvedRuntimeVersion,
     ...(resolvedRuntimeDigest === undefined ? {} : { runtime_digest: resolvedRuntimeDigest }),
+    ...(eligibleIso === undefined ? {} : { first_eligible_at: eligibleIso }),
     delivery_slo_ms: sloMs,
     maturity_deadline_at: maturityDeadlineAt,
     observation_protocol_version: AUTONOMY_EVALUATION_PROTOCOL_VERSION,
@@ -625,6 +633,7 @@ export async function computeIntakeAutonomyCohortInTx(
     readonly taskKind: 'managed_workflow' | 'managed_ticket'
     readonly completionTarget: 'branch_ready' | 'pr_ready' | 'merged'
     readonly now: string
+    readonly firstEligibleAt?: string
     readonly runtimeVersion?: string
     readonly runtimeDigest?: string
     readonly deliverySloMs?: number
@@ -679,6 +688,7 @@ export async function computeIntakeAutonomyCohortInTx(
 
   return determineIntakeCohort({
     stampedAt: input.now,
+    ...(input.firstEligibleAt === undefined ? {} : { firstEligibleAt: input.firstEligibleAt }),
     source: 'intake_stamp',
     taskKind: input.taskKind,
     completionTarget: input.completionTarget,
@@ -1159,9 +1169,16 @@ function reconstructWorkflowStatusAsOf(input: {
 }
 
 export async function evaluateAutonomyWithQuery(
-  query: QueryRunner,
+  rawQuery: QueryRunner,
   options: EvaluateAutonomyOptions = {},
 ): Promise<AutonomyEvaluationReport> {
+  // 同一单连接 PoolClient 禁止并发 query()，序列化所有只读 SQL 以彻底消除 pg@8 DeprecationWarning
+  let queryChain: Promise<unknown> = Promise.resolve()
+  const query: QueryRunner = (sql, params) => {
+    const next = queryChain.then(() => rawQuery(sql, params))
+    queryChain = next.catch(() => undefined)
+    return next
+  }
   const nowStr = (options.now ?? (() => new Date().toISOString()))()
   const nowMs = Date.parse(nowStr)
   const windowDays = options.windowDays ?? MIN_PRODUCTION_WINDOW_DAYS
@@ -1262,6 +1279,8 @@ export async function evaluateAutonomyWithQuery(
     issueNodes.length === 0 &&
     origFamily.workflows.length === 0 &&
     origFamily.intakeStatuses.length === 0 &&
+    (origFamily.sourceLedger?.length ?? 0) === 0 &&
+    (origFamily.sourceScans?.length ?? 0) === 0 &&
     expectedSourceIssues.length === 0
   ) {
     const emptyContinuousObs = withQueryErrorNote(
@@ -2844,6 +2863,9 @@ export async function evaluateAutonomyWithQuery(
           window_duration_days: durationDays,
           continuous_observation: cohortObs,
           full_scope_task_violations: cohortTaskViolations,
+          ...(allOriginalIssueDelivery.source_reconciliation === undefined
+            ? {}
+            : { source_reconciliation: allOriginalIssueDelivery.source_reconciliation }),
         },
       ),
       parent_delivery: relParent,
@@ -3003,6 +3025,9 @@ export async function evaluateAutonomyWithQuery(
       window_duration_days: durationDays,
       continuous_observation: continuousObservation,
       full_scope_task_violations: fullScopeTaskViolations,
+      ...(allOriginalIssueDelivery.source_reconciliation === undefined
+        ? {}
+        : { source_reconciliation: allOriginalIssueDelivery.source_reconciliation }),
     },
   )
   const targetAuthMetrics = targetCohort?.authorized_cohort ?? emptyCohortMetrics()
