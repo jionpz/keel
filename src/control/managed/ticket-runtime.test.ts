@@ -7096,7 +7096,7 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     expect(advancedB.ok && advancedB.value.current_stage).toBe('verify')
     expect(observedAnswerB).toBe('使用中文')
 
-    // C 遇到天问模型短时不可用（HARNESS_UNAVAILABLE），仍由确定性 E3 兜底兑现 READY
+    // C 遇到天问模型短时不可用（HARNESS_UNAVAILABLE），先内部冷却不打扰人工；故障转移耗尽后由确定性 E3 兜底兑现 READY
     const workerC: ManagedTicketWorker = {
       ...workerWith(async () => decisionPromptB),
       decide: async () => ({
@@ -7107,8 +7107,29 @@ describe('T1 加审档（elevated_review）阶段执行与降级信号', () => {
     }
     expect(await tickManagedTicket(workerC, taskC.value)).toMatchObject({
       ok: true,
-      value: { status: 'READY', stage: 'execute' },
+      value: { status: 'WAITING_HUMAN', stage: 'execute' },
     })
+    const decideC = workerC.decide
+    if (decideC === undefined) throw new Error('missing decideC')
+    const fulfilledC = await tickPendingTicketTianwen(decideC, taskC.value, {
+      now: () => new Date(Date.now() + 10 * 60_000).toISOString(),
+      failoverPolicy: { maxTransientAttempts: 1 },
+    })
+    expect(fulfilledC.ok).toBe(true)
+    if (fulfilledC.ok) {
+      expect(fulfilledC.value).toMatchObject({
+        taskId: taskC.value,
+        status: 'READY',
+        disposition: 'delegated',
+      })
+    }
+    const escEventsC = await asRole('keel_control', (c) =>
+      c.query(
+        `SELECT 1 FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedTicketDecisionEscalated'`,
+        [taskC.value],
+      ),
+    )
+    expect(escEventsC.rowCount).toBe(0)
 
     // 监督器无需 decide runner 即可确定性重评等待中的 A 并推进 READY，下一轮 execute 收到“使用中文”
     const supA = await tickTianwenSupervisor({}, { taskId: taskA.value })
