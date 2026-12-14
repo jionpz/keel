@@ -59,6 +59,7 @@ export interface WorkflowNodeReference {
   readonly ticket_id: string
   readonly scope_paths: readonly string[]
   readonly workflow_scope_paths: readonly string[]
+  readonly workflow_baseline_commit?: string
   readonly acceptance: readonly string[]
   readonly external_issue: string | null
   readonly node_external_issue?: string | null
@@ -309,6 +310,7 @@ export async function workflowNodeForTicketInTx(
     `SELECT n.id,n.workflow_id,n.graph_version,n.node_key,n.ticket_id,n.scope_paths,n.acceptance,
        g.plan->>'route_size' AS route_size,
        w.scope_paths AS workflow_scope_paths,
+       w.baseline_commit AS workflow_baseline_commit,
        COALESCE(n.external_issue,w.external_issue) AS external_issue,
        n.external_issue AS node_external_issue,
        w.external_issue AS workflow_external_issue,

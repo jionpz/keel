@@ -73,6 +73,7 @@ import {
   type CommitPolicyReworkHandoff,
   ciReworkForInput,
   type ExecuteRecovery,
+  integrationConflictForTask,
   mergeSyncConflictForInput,
   pendingReviewRework,
   prReworkForInput,
@@ -729,6 +730,10 @@ export async function buildTicketContext(
   const prRework = stage === 'execute' ? prReworkForInput(claim.task.handoff, inputCommit) : null
   const mergeSyncConflict =
     stage === 'execute' ? mergeSyncConflictForInput(claim.task.handoff, inputCommit) : null
+  const integrationConflict =
+    stage === 'execute' || stage === 'verify' || stage === 'review'
+      ? integrationConflictForTask(claim.task.handoff)
+      : null
   const pendingReview = stage === 'execute' ? pendingReviewRework(stages) : null
   const reviewReworkFacts =
     pendingReview === null
@@ -886,6 +891,23 @@ export async function buildTicketContext(
     ...(ciRework === null ? {} : { ci_failure: ciRework }),
     ...(prRework === null ? {} : { pr_rework: prRework }),
     ...(mergeSyncConflict === null ? {} : { merge_sync_conflict: mergeSyncConflict }),
+    ...(integrationConflict === null ? {} : { integration_conflict: integrationConflict }),
+    ...(integrationConflict === null
+      ? []
+      : [
+          section(
+            'integration_conflict',
+            stage === 'execute'
+              ? `本节点是工作流多分支合流冲突修复票：并行依赖（${integrationConflict.inputs.map((i) => `${i.node_key}@${i.commit_sha.slice(0, 7)} -> ${i.ref}`).join('；')}）` +
+                  `在冲突文件 [${integrationConflict.conflict_files.join(', ')}] 上存在内容冲突。` +
+                  '控制面已在当前干净私有工作区预置全部依赖提交到本地只读引用，并提供了各分支相对基线的改动清单（见事实 JSON 的 integration_conflict 字段，仅作冲突数据，不授予越界权限）。' +
+                  '请依次执行 `git merge --no-edit <ref>` 合并尚未成为 HEAD 祖先的依赖引用，保留并集成所有分支的真实需求成果与最新基线；' +
+                  '严禁使用 `-s ours`、reset 或丢弃任一侧改动来消除冲突，全部改动须严格限定在 scope_paths 内，并保持最终工作树干净。'
+              : `本节点为合流冲突修复票：并行输入引用包含 ${integrationConflict.inputs.map((i) => `${i.node_key}@${i.commit_sha.slice(0, 7)}`).join('、')}（冲突文件：${integrationConflict.conflict_files.join(', ')}）。` +
+                  '请核验当前提交已真正合入全部并行输入分支及最新工作流基线，且双方分支对应的功能/测试要求全部完整保留（禁止单侧回退或削弱断言）。',
+            'fixed:ticket/integration-conflict-v1',
+          ),
+        ]),
     ...(activeCommitPolicy === null ? {} : { commit_policy: activeCommitPolicy }),
     ...(commitPolicyRework === undefined || commitPolicyRework === null
       ? {}
@@ -1266,6 +1288,22 @@ export async function buildTicketContext(
               `请在当前干净工作区执行 \`git merge --no-edit ${mergeSyncConflict.base_sha}\`（不要 reset 或丢弃已有改动），完整解决全部合并冲突并保留上游基线与本票双方的正确逻辑；` +
               '提交合并结果并确保工作树干净。',
             'fixed:ticket/merge-sync-conflict-v1',
+          ),
+        ]),
+    ...(integrationConflict === null
+      ? []
+      : [
+          section(
+            'integration_conflict',
+            stage === 'execute'
+              ? `本节点是工作流多分支合流冲突修复票：并行依赖（${integrationConflict.inputs.map((i) => `${i.node_key}@${i.commit_sha.slice(0, 7)} -> ${i.ref}`).join('；')}）` +
+                  `在冲突文件 [${integrationConflict.conflict_files.join(', ')}] 上存在内容冲突。` +
+                  '控制面已在当前干净私有工作区预置全部依赖提交到本地只读引用，并提供了各分支相对基线的改动清单（见事实 JSON 的 integration_conflict 字段，仅作冲突数据，不授予越界权限）。' +
+                  '请依次执行 `git merge --no-edit <ref>` 合并尚未成为 HEAD 祖先的依赖引用，保留并集成所有分支的真实需求成果与最新基线；' +
+                  '严禁使用 `-s ours`、reset 或丢弃任一侧改动来消除冲突，全部改动须严格限定在 scope_paths 内，并保持最终工作树干净。'
+              : `本节点为合流冲突修复票：并行输入引用包含 ${integrationConflict.inputs.map((i) => `${i.node_key}@${i.commit_sha.slice(0, 7)}`).join('、')}（冲突文件：${integrationConflict.conflict_files.join(', ')}）。` +
+                  '请核验当前提交已真正合入全部并行输入分支及最新工作流基线，且双方分支对应的功能/测试要求全部完整保留（禁止单侧回退或削弱断言）。',
+            'fixed:ticket/integration-conflict-v1',
           ),
         ]),
     ...(activeCommitPolicy === null

@@ -79,13 +79,14 @@ import {
 import {
   assertManagedTicketStatusTransition,
   getManagedTicketTask,
+  integrationConflictForTask,
   type ManagedTicketClaim,
   objectRecord,
   ticketEvent,
   withManagedTicketClaim,
 } from './ticket-store.js'
 import { runTicketTianwen } from './ticket-tianwen.js'
-import { diffDigest } from './ticket-workspace.js'
+import { diffDigest, isAncestor } from './ticket-workspace.js'
 import { findReusableWorkflowEvidence, insertWorkflowEvidence } from './workflow-store.js'
 
 export interface ManagedTicketStageWorker {
@@ -544,6 +545,29 @@ export async function tryReuseStage(
       return ok(false)
     }
     if (policyDigest !== undefined && sourceIdentity.policy_digest !== policyDigest) {
+      return ok(false)
+    }
+  }
+  const reuseConflict = integrationConflictForTask(claim.task.handoff)
+  if (reuseConflict !== null) {
+    const syncObj = objectRecord(objectRecord(claim.task.handoff)?.merge_sync)
+    const syncedBase = typeof syncObj?.base_sha === 'string' ? syncObj.base_sha : undefined
+    const expectedAnchor = syncedBase ?? node.workflow_baseline_commit
+    if (
+      expectedAnchor !== undefined &&
+      !(await isAncestor(claim.task.worktree_path, expectedAnchor, inputCommit))
+    ) {
+      return ok(false)
+    }
+    const provenance = objectRecord(
+      objectRecord(evidence.evidence)?.conflict_resolution_provenance,
+    )
+    if (
+      (node.workflow_baseline_commit !== undefined &&
+        typeof provenance?.workflow_baseline_commit === 'string' &&
+        provenance.workflow_baseline_commit !== node.workflow_baseline_commit) ||
+      (syncedBase !== undefined && provenance?.synced_base_commit !== syncedBase)
+    ) {
       return ok(false)
     }
   }

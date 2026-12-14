@@ -58,6 +58,7 @@ import {
   commitPolicyReworkForTask,
   decisionRecoveryForExecute,
   hasExecuteEvidence,
+  integrationConflictForTask,
   interruptedExecuteRecovery,
   MANAGED_TICKET_REWORK_LIMIT,
   verifyCheckFailure,
@@ -74,11 +75,13 @@ import {
   expectedInputCommit,
   listManagedTicketStagesInTx,
   type ManagedTicketClaim,
+  readLiveConflictBaselineAnchor,
   ticketEvent,
   withManagedTicketClaim,
 } from './ticket-store.js'
 import {
   inspectTicketWorktree,
+  isAncestor,
   resolveCommit,
   resolveSemanticCommitMessage,
   type TicketWorktreeState,
@@ -849,6 +852,40 @@ export async function validateVerifyStageResult(input: {
   }
 
   if (!verificationFailed) {
+    const verifyIntegrationConflict = integrationConflictForTask(claim.task.handoff)
+    if (verifyIntegrationConflict !== null) {
+      for (const conflictInput of verifyIntegrationConflict.inputs) {
+        if (!(await isAncestor(claim.task.worktree_path, conflictInput.commit_sha, after.head))) {
+          return failStage(
+            claim,
+            stageId,
+            'STALE_EVIDENCE',
+            stageUsage,
+            true,
+            `verify 目标提交 ${after.head} 未包含冲突输入节点 ${conflictInput.node_key} 的提交 ${conflictInput.commit_sha}`,
+          )
+        }
+      }
+      const baselineAnchor = await readLiveConflictBaselineAnchor(
+        claim.task.handoff,
+        workflowNode,
+        claim.task.id,
+      )
+      const requiredAnchor = baselineAnchor.syncedBaseCommit ?? baselineAnchor.workflowBaselineCommit
+      if (
+        requiredAnchor !== undefined &&
+        !(await isAncestor(claim.task.worktree_path, requiredAnchor, after.head))
+      ) {
+        return failStage(
+          claim,
+          stageId,
+          'STALE_EVIDENCE',
+          stageUsage,
+          true,
+          `工作流基线已前移至 ${requiredAnchor.slice(0, 7)}，verify 目标提交 ${after.head.slice(0, 7)} 未包含最新基线，禁止复用旧结果`,
+        )
+      }
+    }
     if (result.obligation_verifications !== undefined) {
       const snapshot =
         input.stageContext !== undefined

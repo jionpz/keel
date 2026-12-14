@@ -660,3 +660,145 @@ export async function renewManagedTicketLease(
     return renewed.rowCount === 1
   })
 }
+
+export async function readLiveConflictBaselineAnchor(
+  handoff: unknown,
+  workflowNode: {
+    readonly workflow_id: string
+    readonly workflow_baseline_commit?: string
+  } | null,
+  taskId?: string,
+): Promise<{
+  readonly workflowBaselineCommit?: string
+  readonly syncedBaseCommit?: string
+}> {
+  const extractSyncedBase = (h: unknown): string | undefined => {
+    const handoffObj = objectRecord(h)
+    const mergeSyncObj = objectRecord(handoffObj?.merge_sync)
+    const mergeSyncConflictObj = objectRecord(handoffObj?.merge_sync_conflict)
+    return typeof mergeSyncConflictObj?.base_sha === 'string' &&
+      /^[a-f0-9]{40}$/.test(mergeSyncConflictObj.base_sha)
+      ? mergeSyncConflictObj.base_sha
+      : typeof mergeSyncObj?.base_sha === 'string' && /^[a-f0-9]{40}$/.test(mergeSyncObj.base_sha)
+        ? mergeSyncObj.base_sha
+        : undefined
+  }
+  let syncedBaseCommit = extractSyncedBase(handoff)
+  if (workflowNode === null && taskId === undefined) {
+    return syncedBaseCommit === undefined ? {} : { syncedBaseCommit }
+  }
+  const dbAnchor = await asRole('keel_control', async (c) => {
+    const wfBaseline =
+      workflowNode === null
+        ? undefined
+        : (
+            await c.query<{ baseline_commit: string }>(
+              'SELECT baseline_commit FROM managed_workflow WHERE id=$1',
+              [workflowNode.workflow_id],
+            )
+          ).rows[0]?.baseline_commit
+    const liveTaskHandoff =
+      taskId === undefined
+        ? undefined
+        : (
+            await c.query<{ handoff: unknown }>('SELECT handoff FROM managed_ticket_task WHERE id=$1', [
+              taskId,
+            ])
+          ).rows[0]?.handoff
+    return { wfBaseline, liveTaskHandoff }
+  })
+  syncedBaseCommit = extractSyncedBase(dbAnchor.liveTaskHandoff) ?? syncedBaseCommit
+  const workflowBaselineCommit = dbAnchor.wfBaseline ?? workflowNode?.workflow_baseline_commit
+  return {
+    ...(workflowBaselineCommit === undefined ? {} : { workflowBaselineCommit }),
+    ...(syncedBaseCommit === undefined ? {} : { syncedBaseCommit }),
+  }
+}
+
+export interface IntegrationConflictInputEntry {
+  readonly node_key: string
+  readonly commit_sha: string
+  readonly ref: string
+  readonly changed_files: readonly string[]
+  readonly diff_stat: string
+}
+
+export interface IntegrationConflictHandoff {
+  readonly failure_code: 'INTEGRATION_MERGE_CONFLICT'
+  readonly base_commit: string
+  readonly workflow_baseline_commit: string
+  readonly conflict_files: readonly string[]
+  readonly conflict_fingerprint: string
+  readonly inputs: readonly IntegrationConflictInputEntry[]
+}
+
+export function integrationConflictForTask(handoff: unknown): IntegrationConflictHandoff | null {
+  const entry = objectRecord(objectRecord(handoff)?.integration_conflict)
+  if (
+    entry === null ||
+    entry.failure_code !== 'INTEGRATION_MERGE_CONFLICT' ||
+    typeof entry.base_commit !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(entry.base_commit) ||
+    !Array.isArray(entry.conflict_files) ||
+    !Array.isArray(entry.inputs)
+  ) {
+    return null
+  }
+  const inputs: IntegrationConflictInputEntry[] = []
+  for (const raw of entry.inputs) {
+    const rec = objectRecord(raw)
+    if (
+      rec === null ||
+      typeof rec.node_key !== 'string' ||
+      typeof rec.commit_sha !== 'string' ||
+      !/^[a-f0-9]{40}$/.test(rec.commit_sha) ||
+      typeof rec.ref !== 'string'
+    ) {
+      return null
+    }
+    inputs.push({
+      node_key: rec.node_key,
+      commit_sha: rec.commit_sha,
+      ref: rec.ref,
+      changed_files: Array.isArray(rec.changed_files)
+        ? rec.changed_files.filter((x): x is string => typeof x === 'string')
+        : [],
+      diff_stat: typeof rec.diff_stat === 'string' ? rec.diff_stat : '',
+    })
+  }
+  if (inputs.length === 0) return null
+  return {
+    failure_code: 'INTEGRATION_MERGE_CONFLICT',
+    base_commit: entry.base_commit,
+    workflow_baseline_commit:
+      typeof entry.workflow_baseline_commit === 'string' &&
+      /^[a-f0-9]{40}$/.test(entry.workflow_baseline_commit)
+        ? entry.workflow_baseline_commit
+        : entry.base_commit,
+    conflict_files: entry.conflict_files.filter((x): x is string => typeof x === 'string'),
+    conflict_fingerprint:
+      typeof entry.conflict_fingerprint === 'string' ? entry.conflict_fingerprint : '',
+    inputs,
+  }
+}
+
+export function buildConflictResolutionProvenance(
+  handoff: unknown,
+  workflowBaselineCommit?: string,
+): Record<string, unknown> {
+  const stageConflict = integrationConflictForTask(handoff)
+  if (stageConflict === null) return {}
+  const syncObj = objectRecord(objectRecord(handoff)?.merge_sync)
+  const syncedBaseSha = typeof syncObj?.base_sha === 'string' ? syncObj.base_sha : null
+  return {
+    conflict_resolution_provenance: {
+      conflict_fingerprint: stageConflict.conflict_fingerprint,
+      workflow_baseline_commit: workflowBaselineCommit ?? stageConflict.workflow_baseline_commit,
+      ...(syncedBaseSha === null ? {} : { synced_base_commit: syncedBaseSha }),
+      inputs: stageConflict.inputs.map((entry) => ({
+        node_key: entry.node_key,
+        commit_sha: entry.commit_sha,
+      })),
+    },
+  }
+}

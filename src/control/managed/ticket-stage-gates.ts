@@ -48,6 +48,7 @@ import {
   buildReworkHandoffPatch,
   type CiReworkHandoff,
   type ExecuteRecovery,
+  integrationConflictForTask,
   MANAGED_TICKET_REWORK_LIMIT,
   type MergeSyncConflictHandoff,
   type PrReworkHandoff,
@@ -62,6 +63,7 @@ import {
   assertManagedTicketStatusTransition,
   type ManagedTicketClaim,
   objectRecord,
+  readLiveConflictBaselineAnchor,
   ticketEvent,
   withManagedTicketClaim,
 } from './ticket-store.js'
@@ -368,6 +370,58 @@ export async function validateExecuteStageResult(input: {
           autoExpandExecuteScope: null,
         })
       : failed
+  }
+
+  const pendingIntegrationConflict = integrationConflictForTask(claim.task.handoff)
+  if (pendingIntegrationConflict !== null) {
+    for (const conflictInput of pendingIntegrationConflict.inputs) {
+      if (!(await isAncestor(claim.task.worktree_path, conflictInput.commit_sha, resolvedCommit))) {
+        const failed = await failStage(
+          claim,
+          stageId,
+          'STAGE_GATE_FAILED',
+          stageUsage,
+          true,
+          `冲突修复提交 ${resolvedCommit} 未合入并行依赖节点 ${conflictInput.node_key} 的提交 ${conflictInput.commit_sha}（禁止丢弃任一侧提交）`,
+        )
+        return failed.ok
+          ? ok({
+              tickResult: failed.value,
+              reconfirmedCommit: false,
+              verifyReworkDelta: 0,
+              autoExpandExecuteScope: null,
+            })
+          : failed
+      }
+    }
+    const baselineAnchor = await readLiveConflictBaselineAnchor(
+      claim.task.handoff,
+      workflowNode,
+      claim.task.id,
+    )
+    const requiredAnchor = baselineAnchor.syncedBaseCommit ?? baselineAnchor.workflowBaselineCommit
+    if (
+      requiredAnchor !== undefined &&
+      requiredAnchor !== claim.task.baseline_commit &&
+      !(await isAncestor(claim.task.worktree_path, requiredAnchor, resolvedCommit))
+    ) {
+      const failed = await failStage(
+        claim,
+        stageId,
+        'STAGE_GATE_FAILED',
+        stageUsage,
+        true,
+        `冲突修复提交 ${resolvedCommit} 尚未合入已前移的工作流基线 ${requiredAnchor}`,
+      )
+      return failed.ok
+        ? ok({
+            tickResult: failed.value,
+            reconfirmedCommit: false,
+            verifyReworkDelta: 0,
+            autoExpandExecuteScope: null,
+          })
+        : failed
+    }
   }
 
   let autoExpandExecuteScope: {
@@ -859,6 +913,60 @@ export async function validateReviewStageResult(input: {
         : failed
     }
   } else if (finalResult.status === 'completed') {
+    const reviewIntegrationConflict = integrationConflictForTask(claim.task.handoff)
+    if (reviewIntegrationConflict !== null) {
+      for (const conflictInput of reviewIntegrationConflict.inputs) {
+        if (!(await isAncestor(claim.task.worktree_path, conflictInput.commit_sha, after.head))) {
+          const failed = await failStage(
+            claim,
+            stageId,
+            'STAGE_GATE_FAILED',
+            stageUsage,
+            true,
+            `review 目标提交 ${after.head} 未包含冲突输入节点 ${conflictInput.node_key} 的提交 ${conflictInput.commit_sha}`,
+          )
+          return failed.ok
+            ? ok({
+                tickResult: failed.value,
+                finalResult,
+                stageUsage,
+                finalEvidence: evidence,
+                elevatedUnavailable,
+                reviewScopeDelta: [],
+              })
+            : failed
+        }
+      }
+      const baselineAnchor = await readLiveConflictBaselineAnchor(
+      claim.task.handoff,
+      workflowNode,
+      claim.task.id,
+    )
+      const requiredAnchor = baselineAnchor.syncedBaseCommit ?? baselineAnchor.workflowBaselineCommit
+      if (
+        requiredAnchor !== undefined &&
+        !(await isAncestor(claim.task.worktree_path, requiredAnchor, after.head))
+      ) {
+        const failed = await failStage(
+          claim,
+          stageId,
+          'STALE_EVIDENCE',
+          stageUsage,
+          true,
+          `工作流基线已前移至 ${requiredAnchor.slice(0, 7)}，review 目标提交 ${after.head.slice(0, 7)} 未包含最新基线，禁止复用旧结果`,
+        )
+        return failed.ok
+          ? ok({
+              tickResult: failed.value,
+              finalResult,
+              stageUsage,
+              finalEvidence: evidence,
+              elevatedUnavailable,
+              reviewScopeDelta: [],
+            })
+          : failed
+      }
+    }
     if (open.length > 0) {
       const failed = await failStage(
         claim,

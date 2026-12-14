@@ -69,6 +69,8 @@ import {
 } from './ticket-resume.js'
 import {
   authorizedVerifyFailures,
+  buildConflictResolutionProvenance,
+  integrationConflictForTask,
   MANAGED_TICKET_REWORK_LIMIT,
   verifyCheckFailure,
   verifyRecoveryHistory,
@@ -208,6 +210,8 @@ export async function trySynthesizeCleanCommitExecuteReceipt(input: {
 }
 
 async function hasValidStageEvidenceForCommit(input: {
+  readonly worktreePath: string
+  readonly handoff: unknown
   readonly previous: readonly ManagedTicketStageRecord[]
   readonly workflowNode: WorkflowNodeReference | null
   readonly stage: 'verify' | 'review'
@@ -222,6 +226,8 @@ async function hasValidStageEvidenceForCommit(input: {
   readonly remoteChecks: readonly string[]
 }): Promise<boolean> {
   const {
+    worktreePath,
+    handoff,
     previous,
     workflowNode,
     stage,
@@ -262,6 +268,23 @@ async function hasValidStageEvidenceForCommit(input: {
       canonicalJson(proof.remote ?? null) !== canonicalJson(remoteChecks) ||
       canonicalJson(proof.required_check_ids ?? null) !==
         canonicalJson(checks.map((check) => check.id))
+    ) {
+      return false
+    }
+  }
+  if (workflowNode !== null && integrationConflictForTask(handoff) !== null) {
+    const syncObj = objectRecord(objectRecord(handoff)?.merge_sync)
+    const syncedBase = typeof syncObj?.base_sha === 'string' ? syncObj.base_sha : undefined
+    const expectedAnchor = syncedBase ?? workflowNode.workflow_baseline_commit
+    if (expectedAnchor !== undefined && !(await isAncestor(worktreePath, expectedAnchor, inputCommit))) {
+      return false
+    }
+    const provenance = objectRecord(objectRecord(latest.evidence)?.conflict_resolution_provenance)
+    if (
+      (workflowNode.workflow_baseline_commit !== undefined &&
+        typeof provenance?.workflow_baseline_commit === 'string' &&
+        provenance.workflow_baseline_commit !== workflowNode.workflow_baseline_commit) ||
+      (syncedBase !== undefined && provenance?.synced_base_commit !== syncedBase)
     ) {
       return false
     }
@@ -373,6 +396,8 @@ export async function runDeterministicLandStage(input: {
     elevatedReview: elevatedSnapshot,
   })
   const hasVerify = await hasValidStageEvidenceForCommit({
+    worktreePath: claim.task.worktree_path,
+    handoff: claim.task.handoff,
     previous,
     workflowNode,
     stage: 'verify',
@@ -394,6 +419,8 @@ export async function runDeterministicLandStage(input: {
     )
   }
   const hasReview = await hasValidStageEvidenceForCommit({
+    worktreePath: claim.task.worktree_path,
+    handoff: claim.task.handoff,
     previous,
     workflowNode,
     stage: 'review',
@@ -776,6 +803,8 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
     })
 
   let verifySatisfied = await hasValidStageEvidenceForCommit({
+    worktreePath: claim.task.worktree_path,
+    handoff: claim.task.handoff,
     previous,
     workflowNode,
     stage: 'verify',
@@ -807,6 +836,8 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
   }
 
   let reviewSatisfied = await hasValidStageEvidenceForCommit({
+    worktreePath: claim.task.worktree_path,
+    handoff: claim.task.handoff,
     previous,
     workflowNode,
     stage: 'review',
@@ -1326,6 +1357,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
               output_digest: sha256Text(check.output_excerpt),
             })),
           }),
+      ...buildConflictResolutionProvenance(
+        claim.task.handoff,
+        workflowNode?.workflow_baseline_commit,
+      ),
     }
     const evidence: Record<string, unknown> = {
       execution_identity: buildCanonicalExecutionIdentity({
@@ -1350,6 +1385,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
       review: normalized.review ?? null,
       land: null,
       ...(repairs === null ? {} : { receipt_repair: repairs }),
+      ...buildConflictResolutionProvenance(
+        claim.task.handoff,
+        workflowNode?.workflow_baseline_commit,
+      ),
     }
     return {
       result: normalized,
@@ -1491,6 +1530,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
               output_digest: sha256Text(check.output_excerpt),
             })),
           }),
+      ...buildConflictResolutionProvenance(
+        claim.task.handoff,
+        workflowNode?.workflow_baseline_commit,
+      ),
     }
     const verifyUsage: Usage = verifyRun.outcome.value.usage
     const verifyEvidence: Record<string, unknown> = {
@@ -1527,6 +1570,10 @@ export async function runAutonomousVerifyReviewLandCycle(input: {
               remote: remoteChecks,
             },
           }),
+      ...buildConflictResolutionProvenance(
+        claim.task.handoff,
+        workflowNode?.workflow_baseline_commit,
+      ),
     }
 
     const verifyReqAction = verifyResult.requested_action?.action ?? null

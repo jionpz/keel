@@ -15,7 +15,11 @@ import { GitWorkspace, managedBaselineBranch } from '../../fact/git-workspace.js
 import type { JstackRoutePackage, JstackRoutePlan } from '../../generated/managed.js'
 import { sha256CanonicalJson, sha256Text } from '../../shared/canonical-json.js'
 import { parseRepoVerification } from '../../shared/project-verification.js'
-import type { RepoElevatedReviewPolicy } from '../../shared/redline-policy.js'
+import {
+  effectiveProtectedPaths,
+  matchesProtectedPath,
+  type RepoElevatedReviewPolicy,
+} from '../../shared/redline-policy.js'
 import {
   type BoundPullRequest,
   checkGateMatchesEvidence,
@@ -27,6 +31,7 @@ import { readLatestObligationLedgerInTx } from './requirement-obligations.js'
 import { buildTicketPackageForNode } from './route-protocol.js'
 import { createManagedTicketTaskFromPackage } from './ticket-context.js'
 import { stageGateDigest } from './ticket-protocol.js'
+import { scopeAllows } from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   getManagedTicketTask,
@@ -39,6 +44,8 @@ import {
   inspectTicketWorktree,
   integrateDependencyCommits,
   isAncestor,
+  populateConflictInputRefsAndSummary,
+  probeAndIntegrateDependencyCommits,
 } from './ticket-workspace.js'
 import {
   attachNodeTicket,
@@ -215,6 +222,92 @@ export async function cloneFromManagedSource(
   )
 }
 
+interface IntegrationConflictHandoff {
+  readonly failure_code: 'INTEGRATION_MERGE_CONFLICT'
+  readonly base_commit: string
+  readonly workflow_baseline_commit: string
+  readonly conflict_files: readonly string[]
+  readonly conflict_fingerprint: string
+  readonly inputs: readonly {
+    readonly node_key: string
+    readonly commit_sha: string
+    readonly ref: string
+    readonly changed_files: readonly string[]
+    readonly diff_stat: string
+  }[]
+}
+
+async function buildIntegrationConflictHandoff(
+  worktreePath: string,
+  workflowBaselineCommit: string,
+  baseCommit: string,
+  conflictFiles: readonly string[],
+  fanInDependencies: readonly {
+    readonly key: string
+    readonly commit: string
+    readonly sourcePath: string
+  }[],
+): Promise<Result<IntegrationConflictHandoff>> {
+  const inputsRes = await populateConflictInputRefsAndSummary(
+    worktreePath,
+    workflowBaselineCommit,
+    fanInDependencies,
+  )
+  if (!inputsRes.ok) return inputsRes
+  const sortedConflicts = [...new Set(conflictFiles)].sort()
+  const conflictFingerprint = sha256CanonicalJson({
+    inputs: fanInDependencies.map((dep) => [dep.key, dep.commit]),
+    conflict_files: sortedConflicts,
+  })
+  return ok({
+    failure_code: 'INTEGRATION_MERGE_CONFLICT',
+    base_commit: baseCommit,
+    workflow_baseline_commit: workflowBaselineCommit,
+    conflict_files: sortedConflicts,
+    conflict_fingerprint: conflictFingerprint,
+    inputs: inputsRes.value,
+  })
+}
+
+export function validateConflictRepairScope(
+  conflictFiles: readonly string[],
+  nodeScopePaths: readonly string[],
+  workflowScopePaths: readonly string[],
+  protectedPaths?: readonly string[] | null,
+): Result<void> {
+  if (conflictFiles.length === 0) {
+    return err(
+      makeError('CONFLICT', 'DEPENDENCY_HANDOFF_CONFLICT: 冲突修复无法识别具体冲突文件路径'),
+    )
+  }
+  const outsideFiles = conflictFiles.filter(
+    (file) =>
+      !nodeScopePaths.some((scope) => scopeAllows(scope, file)) ||
+      !workflowScopePaths.some((scope) => scopeAllows(scope, file)),
+  )
+  if (outsideFiles.length > 0) {
+    return err(
+      makeError(
+        'PERMISSION_DENIED',
+        `SCOPE_VIOLATION: DEPENDENCY_CONFLICT_OUT_OF_SCOPE: 合流冲突文件超出工作流授权范围（${outsideFiles.join(', ')}）`,
+      ),
+    )
+  }
+  const effectiveProtected = effectiveProtectedPaths(protectedPaths)
+  const hitProtected = conflictFiles.filter((file) =>
+    effectiveProtected.some((pattern) => matchesProtectedPath(file, pattern)),
+  )
+  if (hitProtected.length > 0) {
+    return err(
+      makeError(
+        'PERMISSION_DENIED',
+        `SCOPE_VIOLATION: DEPENDENCY_CONFLICT_OUT_OF_SCOPE: 合流冲突文件命中受保护路径（${hitProtected.join(', ')}）`,
+      ),
+    )
+  }
+  return ok(undefined)
+}
+
 async function ensureWorktree(
   repoPath: string,
   workflow: ManagedWorkflow,
@@ -226,11 +319,32 @@ async function ensureWorktree(
     readonly commit: string
     readonly sourcePath: string
   }[] = [],
+  allowConflictRepair?: {
+    readonly nodeScopePaths: readonly string[]
+    readonly workflowScopePaths: readonly string[]
+    readonly workflowBaselineCommit: string
+    readonly protectedPaths?: readonly string[] | null
+  },
 ): Promise<
-  Result<{ readonly path: string; readonly branch: string; readonly baseCommit: string }>
+  Result<{
+    readonly path: string
+    readonly branch: string
+    readonly baseCommit: string
+    readonly integrationConflict?: IntegrationConflictHandoff
+  }>
 > {
   const path = join(workflow.worktree_root, `${workflow.id.slice(0, 8)}-${node.node_key}`)
   const branch = nodeBranch(workflow, node)
+  const validateConflictFilesScope = (conflictFiles: readonly string[]): Result<void> =>
+    allowConflictRepair === undefined
+      ? validateConflictRepairScope(conflictFiles, ['*'], ['*'])
+      : validateConflictRepairScope(
+          conflictFiles,
+          allowConflictRepair.nodeScopePaths,
+          allowConflictRepair.workflowScopePaths,
+          allowConflictRepair.protectedPaths,
+        )
+
   try {
     const existing = await inspectTicketWorktree(path)
     if (existing.ok) {
@@ -248,6 +362,36 @@ async function ensureWorktree(
         }
         if (allIncluded) {
           return ok({ path: existing.value.path, branch, baseCommit: existing.value.head })
+        }
+        if (allowConflictRepair !== undefined && existing.value.head === baseCommit) {
+          const probed = await probeAndIntegrateDependencyCommits(
+            existing.value.path,
+            fanInDependencies,
+          )
+          if (!probed.ok) return probed
+          if (probed.value.kind === 'integrated') {
+            return ok({
+              path: existing.value.path,
+              branch,
+              baseCommit: probed.value.commit,
+            })
+          }
+          const scopeCheck = validateConflictFilesScope(probed.value.conflictFiles)
+          if (!scopeCheck.ok) return scopeCheck
+          const conflictHandoff = await buildIntegrationConflictHandoff(
+            existing.value.path,
+            allowConflictRepair.workflowBaselineCommit,
+            probed.value.prefixCommit,
+            probed.value.conflictFiles,
+            fanInDependencies,
+          )
+          if (!conflictHandoff.ok) return conflictHandoff
+          return ok({
+            path: existing.value.path,
+            branch,
+            baseCommit: probed.value.prefixCommit,
+            integrationConflict: conflictHandoff.value,
+          })
         }
       }
       if (
@@ -273,19 +417,55 @@ async function ensureWorktree(
   )
   if (!cloned.ok) return cloned
   let resolvedBaseCommit = baseCommit
+  let integrationConflict: IntegrationConflictHandoff | undefined
   if (fanInDependencies.length >= 2) {
-    const integrated = await integrateDependencyCommits(path, fanInDependencies)
-    if (!integrated.ok) {
-      await rm(path, { recursive: true, force: true }).catch(() => undefined)
-      return integrated
+    if (allowConflictRepair !== undefined) {
+      const probed = await probeAndIntegrateDependencyCommits(path, fanInDependencies)
+      if (!probed.ok) {
+        await rm(path, { recursive: true, force: true }).catch(() => undefined)
+        return probed
+      }
+      if (probed.value.kind === 'integrated') {
+        resolvedBaseCommit = probed.value.commit
+      } else {
+        const scopeCheck = validateConflictFilesScope(probed.value.conflictFiles)
+        if (!scopeCheck.ok) {
+          await rm(path, { recursive: true, force: true }).catch(() => undefined)
+          return scopeCheck
+        }
+        const conflictHandoff = await buildIntegrationConflictHandoff(
+          path,
+          allowConflictRepair.workflowBaselineCommit,
+          probed.value.prefixCommit,
+          probed.value.conflictFiles,
+          fanInDependencies,
+        )
+        if (!conflictHandoff.ok) {
+          await rm(path, { recursive: true, force: true }).catch(() => undefined)
+          return conflictHandoff
+        }
+        resolvedBaseCommit = probed.value.prefixCommit
+        integrationConflict = conflictHandoff.value
+      }
+    } else {
+      const integrated = await integrateDependencyCommits(path, fanInDependencies)
+      if (!integrated.ok) {
+        await rm(path, { recursive: true, force: true }).catch(() => undefined)
+        return integrated
+      }
+      resolvedBaseCommit = integrated.value.commit
     }
-    resolvedBaseCommit = integrated.value.commit
   }
   const inspect = await inspectTicketWorktree(path)
   if (!inspect.ok) return inspect
   if (inspect.value.head !== resolvedBaseCommit)
     return err(makeError('WORKSPACE_ERROR', '新建 ticket worktree 的 HEAD 与图基线不一致'))
-  return ok({ path: inspect.value.path, branch, baseCommit: resolvedBaseCommit })
+  return ok({
+    path: inspect.value.path,
+    branch,
+    baseCommit: resolvedBaseCommit,
+    ...(integrationConflict === undefined ? {} : { integrationConflict }),
+  })
 }
 
 export async function materializeOneNode(
@@ -310,6 +490,27 @@ export async function materializeOneNode(
       if (!base.ok) throw base.error
       if (!(await commitExists(base.value.sourcePath, base.value.commit)))
         throw makeError('CONFLICT', '图节点基线 commit 不存在')
+      const deltaConflictEvent = await c.query<{ failure_code: string | null }>(
+        `SELECT payload->>'failureCode' AS failure_code
+         FROM managed_workflow_event
+         WHERE workflow_id=$1
+           AND type='ManagedWorkflowDeltaRepairSpawned'
+           AND (payload->>'toGraphVersion')::int=$2
+           AND payload->>'deltaNodeKey'=$3
+         ORDER BY seq DESC
+         LIMIT 1`,
+        [claim.workflow.id, claim.workflow.current_graph_version, node.node_key],
+      )
+      const isConflictRepairDelta =
+        deltaConflictEvent.rows[0]?.failure_code === 'INTEGRATION_MERGE_CONFLICT'
+      const repoProtectedPaths = isConflictRepairDelta
+        ? (
+            await c.query<{ protected_paths: readonly string[] | null }>(
+              'SELECT protected_paths FROM repo WHERE id=$1',
+              [claim.workflow.repo_id],
+            )
+          ).rows[0]?.protected_paths ?? null
+        : null
       const worktree = await ensureWorktree(
         base.value.sourcePath,
         claim.workflow,
@@ -317,6 +518,14 @@ export async function materializeOneNode(
         base.value.commit,
         base.value.sourcePath === source.value.path ? source.value.sourceBranch : undefined,
         base.value.fanInDependencies,
+        isConflictRepairDelta
+          ? {
+              nodeScopePaths: node.scope_paths,
+              workflowScopePaths: claim.workflow.scope_paths,
+              workflowBaselineCommit: claim.workflow.baseline_commit,
+              protectedPaths: repoProtectedPaths,
+            }
+          : undefined,
       )
       if (!worktree.ok) throw worktree.error
       const resolvedBaselineCommit = worktree.value.baseCommit
@@ -394,6 +603,14 @@ export async function materializeOneNode(
           [created.value, initialLedger.ledger_revision],
         )
       }
+      if (worktree.value.integrationConflict !== undefined) {
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET handoff = COALESCE(handoff, '{}'::jsonb) || jsonb_build_object('integration_conflict', $2::jsonb)
+           WHERE id=$1`,
+          [created.value, JSON.stringify(worktree.value.integrationConflict)],
+        )
+      }
       await attachNodeTicket(c, node.id, {
         task_id: created.value,
         base_commit: resolvedBaselineCommit,
@@ -414,6 +631,19 @@ export async function materializeOneNode(
               })),
             }
           : {}),
+        ...(worktree.value.integrationConflict === undefined
+          ? {}
+          : {
+              integrationConflict: {
+                conflictFiles: worktree.value.integrationConflict.conflict_files,
+                conflictFingerprint: worktree.value.integrationConflict.conflict_fingerprint,
+                inputs: worktree.value.integrationConflict.inputs.map((entry) => ({
+                  nodeKey: entry.node_key,
+                  commitSha: entry.commit_sha,
+                  ref: entry.ref,
+                })),
+              },
+            }),
       })
       return { nodeKey: node.node_key }
     })
@@ -876,12 +1106,34 @@ async function archiveNode(
         ...(workflow.completion_target === 'merged' ? { merge_sha: remote?.mergeSha ?? null } : {}),
         archive_gate: gateDigest,
       })
+      const ticketHandoffObj =
+        typeof ticket.handoff === 'object' && ticket.handoff !== null && !Array.isArray(ticket.handoff)
+          ? (ticket.handoff as Record<string, unknown>)
+          : null
+      const integrationConflictObj =
+        typeof ticketHandoffObj?.integration_conflict === 'object' &&
+        ticketHandoffObj.integration_conflict !== null &&
+        !Array.isArray(ticketHandoffObj.integration_conflict)
+          ? (ticketHandoffObj.integration_conflict as {
+              readonly inputs?: readonly { readonly node_key?: string; readonly commit_sha?: string }[]
+            })
+          : null
+      const archivedConflictInputs = Array.isArray(integrationConflictObj?.inputs)
+        ? integrationConflictObj.inputs
+            .filter(
+              (entry) =>
+                typeof entry?.node_key === 'string' && typeof entry?.commit_sha === 'string',
+            )
+            .map((entry) => ({ node_key: entry.node_key!, commit_sha: entry.commit_sha! }))
+        : []
       const evidence = {
         projection: 'jstack-managed-v1',
         node_key: node.node_key,
         ticket_id: node.ticket_id,
         ticket_task_id: ticket.id,
         head_sha: head,
+        workflow_baseline_commit: workflow.baseline_commit,
+        ...(archivedConflictInputs.length === 0 ? {} : { conflict_inputs: archivedConflictInputs }),
         pr: checkGate ?? null,
         ...(mergeGate === null ? {} : { merge_gate: mergeGate }),
         ...(remote === null ? {} : { remote_pr: remote }),

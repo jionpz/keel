@@ -912,6 +912,13 @@ export function ciReworkForInput(handoff: unknown, inputCommit: string): CiRewor
   return entry as unknown as CiReworkHandoff
 }
 
+export {
+  buildConflictResolutionProvenance,
+  type IntegrationConflictHandoff,
+  type IntegrationConflictInputEntry,
+  integrationConflictForTask,
+} from './ticket-store.js'
+
 export function mergeSyncConflictForInput(
   handoff: unknown,
   inputCommit: string,
