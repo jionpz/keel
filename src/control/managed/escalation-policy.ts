@@ -25,6 +25,7 @@ import {
   matchesProtectedPath,
   type RepoElevatedReviewPolicy,
 } from '../../shared/redline-policy.js'
+import { evaluateApplicableProjectDecisions } from './decision-applicability.js'
 import { isManualPauseError } from './liveness-policy.js'
 
 export const MAX_HUMAN_REEVALS_PER_REQUEST = 3
@@ -45,6 +46,7 @@ export type EscalationAttributionClass =
 
 export type EscalationRecommendedExit =
   | 'keep_waiting_human'
+  | 'fulfill_project_decision'
   | 'reevaluate_with_tianwen'
   | 'requeue_merge_gate'
   | 'requeue_elevated_review'
@@ -99,6 +101,7 @@ export interface RequestPolicyCoverage {
   readonly hasOwnerRequired: boolean
   readonly hasDelegatedCoverage: boolean
   readonly hasLiteralDecisionCoverage: boolean
+  readonly hasDeterministicDecisionCoverage: boolean
   readonly hasRevokedPolicy: boolean
   readonly matchedPolicyIds: readonly string[]
   readonly deniedReasons: readonly string[]
@@ -462,22 +465,13 @@ export function evaluateRequestPolicyCoverage(
     (p) => p.project_id === request.project_id && p.revoked_at !== undefined,
   )
 
-  const matchingLiteralDecision = activeDecisions.some(
-    (d) =>
-      d.project_id === request.project_id &&
-      d.source_type === 'owner_confirmed' &&
-      d.decision_key === request.decision_key &&
-      isRecordActiveAt(d.valid_from, d.valid_until, d.revoked_at, d.superseded_by, nowMs) &&
-      fieldMatches(d.scope.decision_kinds, request.kind) &&
-      fieldMatches(d.scope.actions, request.action_category) &&
-      fieldMatches(d.scope.environments, request.impact.environment) &&
-      fieldMatches(d.scope.reversibilities, request.impact.reversibility) &&
-      resourcesMatch(d.scope.resource_selectors, request.impact.affected_resources),
-  )
+  const applicableDecision = evaluateApplicableProjectDecisions(request, activeDecisions, nowMs)
+  const matchingLiteralDecision = applicableDecision.status === 'unique_select'
 
   let hasDeny = false
   let hasOwnerRequired = false
   let hasDelegatedCoverage = false
+  let hasExactScopeDelegatedPolicy = false
   const matchedPolicyIds: string[] = []
   const deniedReasons: string[] = []
   const ownerRequiredReasons: string[] = []
@@ -487,6 +481,10 @@ export function evaluateRequestPolicyCoverage(
     request.constraints.some((c) => c.startsWith('scope_expansion:')) ||
     SCOPE_EXPANSION_CATEGORY_RE.test(request.action_category) ||
     SCOPE_EXPANSION_CATEGORY_RE.test(request.decision_key)
+  const isExpandableScopeExpansion =
+    isScopeExpansion &&
+    (request.constraints.includes('scope_expansion:expandable') ||
+      request.constraints.includes('scope_expansion:repo_followup_eligible'))
 
   for (const policy of activePolicies) {
     const matchedRules = policy.rules.filter((rule) => policyRuleMatchesRequest(rule, request))
@@ -509,6 +507,12 @@ export function evaluateRequestPolicyCoverage(
         if (approvalOk && scopeOk) {
           hasDelegatedCoverage = true
         }
+        if (
+          isExpandableScopeExpansion &&
+          rule.resource_selectors.every((s) => s.startsWith('scope:') && s.length > 6)
+        ) {
+          hasExactScopeDelegatedPolicy = true
+        }
       }
     }
   }
@@ -518,6 +522,12 @@ export function evaluateRequestPolicyCoverage(
     hasOwnerRequired,
     hasDelegatedCoverage: !hasDeny && !hasOwnerRequired && hasDelegatedCoverage,
     hasLiteralDecisionCoverage: matchingLiteralDecision,
+    hasDeterministicDecisionCoverage:
+      !hasDeny &&
+      !hasOwnerRequired &&
+      !isApproval &&
+      (!isScopeExpansion || (isExpandableScopeExpansion && hasExactScopeDelegatedPolicy)) &&
+      matchingLiteralDecision,
     hasRevokedPolicy,
     matchedPolicyIds,
     deniedReasons,
@@ -1093,6 +1103,20 @@ export function attributeEscalation(
     }
   }
 
+  // 6.5 唯一有效且作用域精确匹配的 owner_confirmed 项目决定可由控制面确定性兑现（先于通用业务取舍分流）
+  if (coverage.hasDeterministicDecisionCoverage) {
+    return {
+      attribution: 'delegatable_within_policy',
+      ownerOnly: false,
+      reevaluatable: true,
+      recommendedExit: 'fulfill_project_decision',
+      ownerOnlyReason:
+        '当前存在唯一有效且作用域精确匹配的 owner_confirmed 项目决定，可由控制面确定性兑现（E3）。',
+      recheckAfter: null,
+      evidenceSummary,
+    }
+  }
+
   // 7. 真实业务取舍（结构化类别、irreversible、unresolved_conflicts 或业务 missing_authority）
   if (
     request.action_category === 'business_tradeoff' ||
@@ -1290,6 +1314,7 @@ export function evaluateHumanReevalTrigger(input: {
   readonly hasHumanConfirmed?: boolean
   readonly maxDeterministicRechecks?: number
   readonly highAutonomy?: boolean
+  readonly hasDeterministicDecision?: boolean
   readonly deterministicCooldownMs?: number
 }): HumanReevalTriggerMode {
   if (input.hasHumanConfirmed === true) return 'none'
@@ -1315,6 +1340,14 @@ export function evaluateHumanReevalTrigger(input: {
     }
     return 'none'
   }
+  // 已有唯一确定性项目决定可立即兑现时，允许突破常规次数与保守冷却直接完整重评
+  if (
+    input.hasDeterministicDecision === true &&
+    (prior.repo_config_tag !== input.repoConfigTag ||
+      prior.policy_epoch_tag !== input.policyEpochTag)
+  ) {
+    return 'full_reeval'
+  }
   const deterministicCount = prior.deterministic_recheck_count ?? 0
   const maxDeterministic =
     input.maxDeterministicRechecks ?? MAX_DETERMINISTIC_FACT_RECHECKS_PER_REQUEST
@@ -1332,8 +1365,9 @@ export function evaluateHumanReevalTrigger(input: {
     input.highAutonomy &&
     (prior.repo_config_tag !== input.repoConfigTag ||
       prior.policy_epoch_tag !== input.policyEpochTag)
-  )
+  ) {
     return 'full_reeval'
+  }
   if (
     prior.fact_epoch_tag === input.factEpochTag ||
     prior.seen_fact_fingerprints?.includes(input.factEpochTag)

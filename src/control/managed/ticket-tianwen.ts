@@ -25,12 +25,13 @@ import {
   readTaskObservedFacts,
 } from './budget-evidence.js'
 import {
-  decisionContinues,
   escalateDecisionRequestInTx,
   getDecisionRequest,
   listDelegationPoliciesInTx,
+  optionContinues,
   resolveTianwenProposalInTx,
   submitTianwenProposalInTx,
+  tryFulfillDecisionDeterministicallyInTx,
 } from './decision-store.js'
 import { SCOPE_FOLLOWUP_ERROR_PREFIX } from './escalation-policy.js'
 import {
@@ -162,7 +163,6 @@ async function buildTianwenContext(
     query: [
       request.question,
       request.decision_key,
-      request.action_category,
       ...request.constraints,
       ...request.missing_information,
     ].join('\n'),
@@ -170,6 +170,7 @@ async function buildTianwenContext(
     kind: request.kind,
     action_category: request.action_category,
     impact: request.impact,
+    options: request.options,
     budget_entries: 8,
     budget_tokens: 4000,
   })
@@ -389,6 +390,25 @@ async function claimTianwenInput(
       throw makeError('CONTEXT_BUDGET_EXCEEDED', 'ticket 天问上下文超预算')
     }
     if (built.memory.escalation_reason !== null) {
+      const fulfilled = await tryFulfillDecisionDeterministicallyInTx(c, {
+        requestId,
+        revision,
+        now,
+        modelUsed: false,
+      })
+      if (fulfilled.ok && fulfilled.value !== null) {
+        return {
+          kind: 'immediate',
+          result: ok({
+            taskId: task.id,
+            requestId: request.id,
+            revision: request.revision,
+            status: fulfilled.value.taskStatus,
+            disposition: fulfilled.value.resolution.disposition,
+            rationale: fulfilled.value.resolution.rationale,
+          }),
+        }
+      }
       const escalated = await finalizeUnavailable(
         c,
         task,
@@ -555,6 +575,40 @@ export async function runTicketTianwen(
       policy: failoverPolicy,
     })
 
+    const fallbackAttempt = await asRole('keel_control', async (c) => {
+      const claimedLock = await lockClaimedTianwenTask(
+        c,
+        task.id,
+        request.id,
+        request.revision,
+        attemptId,
+      )
+      if (!claimedLock.ok) return claimedLock
+      return tryFulfillDecisionDeterministicallyInTx(c, {
+        requestId: request.id,
+        revision: request.revision,
+        now: settleNow,
+        modelUsed: true,
+      })
+    })
+    if (fallbackAttempt.ok && fallbackAttempt.value !== null) {
+      return ok({
+        taskId: task.id,
+        requestId: request.id,
+        revision: request.revision,
+        status: fallbackAttempt.value.taskStatus,
+        disposition: fallbackAttempt.value.resolution.disposition,
+        rationale: fallbackAttempt.value.resolution.rationale,
+        failover: {
+          deferred: false,
+          attemptCount: (prevFailover?.attempt_count ?? 0) + 1,
+          costUsd: Number(((prevFailover?.total_cost_usd ?? 0) + roundCostUsd).toFixed(6)),
+          ...(finalSelectedRoute === undefined ? {} : { selectedRoute: finalSelectedRoute }),
+          ...(switchedFromSet.length === 0 ? {} : { switchedFrom: switchedFromSet }),
+        },
+      })
+    }
+
     if (failoverDecision.decision === 'retry_after_cooldown') {
       return asRole('keel_control', async (c) => {
         const claimedLock = await lockClaimedTianwenTask(
@@ -659,12 +713,13 @@ export async function runTicketTianwen(
         attemptId,
       )
     await c.query('SAVEPOINT keel_ticket_before_resolve')
-    const resolved = await resolveTianwenProposalInTx(
+    const resolutionId = randomUUID()
+    let resolved = await resolveTianwenProposalInTx(
       c,
       currentRequest.id,
       currentRequest.revision,
       submitted.value,
-      randomUUID(),
+      resolutionId,
       settleNow,
     )
     if (!resolved.ok)
@@ -677,7 +732,6 @@ export async function runTicketTianwen(
         settleNow,
         attemptId,
       )
-    const resolution = resolved.value
     const failoverMeta: TicketTianwenFailoverSummary = {
       deferred: false,
       attemptCount: (prevFailover?.attempt_count ?? 0) + 1,
@@ -685,13 +739,52 @@ export async function runTicketTianwen(
       ...(finalSelectedRoute === undefined ? {} : { selectedRoute: finalSelectedRoute }),
       ...(switchedFromSet.length === 0 ? {} : { switchedFrom: switchedFromSet }),
     }
+    if (resolved.value.disposition === 'owner_required') {
+      await c.query('ROLLBACK TO SAVEPOINT keel_ticket_before_resolve')
+      const fulfilled = await tryFulfillDecisionDeterministicallyInTx(c, {
+        requestId: currentRequest.id,
+        revision: currentRequest.revision,
+        now: settleNow,
+        modelUsed: true,
+        rejectedProposal: proposal,
+      })
+      if (fulfilled.ok && fulfilled.value !== null) {
+        return ok({
+          taskId: task.id,
+          requestId: currentRequest.id,
+          revision: currentRequest.revision,
+          status: fulfilled.value.taskStatus,
+          disposition: fulfilled.value.resolution.disposition,
+          rationale: fulfilled.value.resolution.rationale,
+          failover: failoverMeta,
+        })
+      }
+      resolved = await resolveTianwenProposalInTx(
+        c,
+        currentRequest.id,
+        currentRequest.revision,
+        submitted.value,
+        resolutionId,
+        settleNow,
+      )
+      if (!resolved.ok)
+        return finalizeUnavailable(
+          c,
+          task,
+          currentRequest,
+          resolved.error.detail,
+          roundUsage,
+          settleNow,
+          attemptId,
+        )
+    }
+    const resolution = resolved.value
     if (resolution.disposition === 'delegated' || resolution.disposition === 'human_confirmed') {
       const answerOption = currentRequest.options.find(
         (option) => option.id === resolution.answer_option_id,
       )
       const mustStop = task.last_error === 'MUST_STOP' || task.last_error === 'UNAUTHORIZED_ACTION'
-      const shouldContinue =
-        answerOption !== undefined && decisionContinues(answerOption.text, mustStop)
+      const shouldContinue = answerOption !== undefined && optionContinues(answerOption, mustStop)
       const nextGeneration = Number(task.control_generation) + 1
       const boundScopeOption = currentRequest.constraints.find((cEntry) =>
         cEntry.startsWith('scope_expansion_option_id:'),

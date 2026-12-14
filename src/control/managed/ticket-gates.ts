@@ -47,10 +47,12 @@ import {
   type StageAttemptBudgetSettlement,
 } from './budget-evidence.js'
 import {
+  type DecisionOptionLike,
   defaultTechnicalDecisionExpiresAt,
   escalateDecisionRequest,
   getDecisionRequest,
   openDecisionRequestForTicket,
+  tryFulfillDecisionDeterministically,
 } from './decision-store.js'
 import { extractExecutionIdentity } from './execution-identity.js'
 import {
@@ -1244,6 +1246,24 @@ export async function pauseForDecision(
       : mustStop || requestedAction !== null || decision === undefined
         ? ['停止并等待人工处理（推荐）', '批准本次继续（仅一次）']
         : [...decision.options.slice(0, 11), '停止并等待人工处理']
+  const baseOptionSpecs: readonly DecisionOptionLike[] | undefined =
+    verifyRecovery !== undefined
+      ? [
+          { text: VERIFY_REWORK_DECISION.options[0], control_effect: 'approve_once' },
+          { text: VERIFY_REWORK_DECISION.options[1], control_effect: 'stop_and_wait' },
+        ]
+      : mustStop || requestedAction !== null || decision === undefined
+        ? [
+            { text: '停止并等待人工处理（推荐）', control_effect: 'stop_and_wait' },
+            { text: '批准本次继续（仅一次）', control_effect: 'approve_once' },
+          ]
+        : [
+            ...decision.options.slice(0, 11).map((text) => ({
+              text,
+              control_effect: 'business_choice' as const,
+            })),
+            { text: '停止并等待人工处理', control_effect: 'stop_and_wait' as const },
+          ]
   const code = mustStop
     ? 'MUST_STOP'
     : requestedAction !== null
@@ -1267,6 +1287,7 @@ export async function pauseForDecision(
           : null
       const effectiveQuestion = preparedScope?.question ?? question
       const effectiveOptions = preparedScope?.options ?? options
+      const effectiveOptionSpecs = preparedScope?.optionSpecs ?? baseOptionSpecs
       const effectiveConstraints =
         verifyRecovery === undefined
           ? (preparedScope?.constraints ?? [])
@@ -1330,6 +1351,7 @@ export async function pauseForDecision(
           kind: resolvedKind,
           question: effectiveQuestion,
           options: effectiveOptions,
+          option_specs: effectiveOptionSpecs,
           action_category: actionCategory,
           impact: resolvedImpact,
           workflow_digest: claim.task.package_digest,
@@ -1395,6 +1417,16 @@ export async function resumeAfterDecision(
   const request = await getDecisionRequest(task.pending_decision_id, task.pending_decision_revision)
   if (request === null || request.status !== 'PROCESSING') return paused
   if (worker.decide === undefined) {
+    const fulfilled = await tryFulfillDecisionDeterministically(
+      request.id,
+      request.revision,
+      new Date().toISOString(),
+      { modelUsed: false },
+    )
+    if (!fulfilled.ok) return fulfilled
+    if (fulfilled.value !== null) {
+      return ok({ taskId, status: fulfilled.value.taskStatus, stage: paused.value.stage })
+    }
     const escalated = await escalateDecisionRequest(
       request.id,
       request.revision,

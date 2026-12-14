@@ -8,6 +8,16 @@ import type {
 } from '../../generated/managed.js'
 import { sha256CanonicalJson } from '../../shared/canonical-json.js'
 import {
+  type ApplicableProjectDecisionResult,
+  isDecisionRecordActiveAt as activeAt,
+  decisionScopeCovers,
+  decisionScopeMatchesRequest,
+  evaluateApplicableProjectDecisions,
+  decisionFieldMatches as fieldMatches,
+  resolveProjectDecisionOption,
+  decisionResourcesMatch as resourcesMatch,
+} from './decision-applicability.js'
+import {
   decisionRequestDigest,
   validateDecisionRequest,
   validateDecisionResolution,
@@ -15,6 +25,8 @@ import {
   validateProjectDecision,
   validateTianwenProposal,
 } from './decision-protocol.js'
+
+export { type ApplicableProjectDecisionResult, evaluateApplicableProjectDecisions }
 
 export type DecisionControlState = 'active' | 'paused' | 'cancelled'
 
@@ -71,108 +83,6 @@ function timestamp(value: string): number | null {
   return Number.isFinite(parsed) ? parsed : null
 }
 
-function activeAt(
-  validFrom: string,
-  validUntil: string | undefined,
-  revokedAt: string | undefined,
-  supersededBy: string | undefined,
-  now: number,
-): boolean {
-  const from = timestamp(validFrom)
-  if (from === null || from > now || revokedAt !== undefined || supersededBy !== undefined)
-    return false
-  if (validUntil === undefined) return true
-  const until = timestamp(validUntil)
-  return until !== null && now < until
-}
-
-function fieldMatches(values: readonly string[], value: string): boolean {
-  return values.includes('*') || values.includes(value)
-}
-
-function validSelector(selector: string): boolean {
-  if (selector === '*') return true
-  if (!selector.includes('*')) return selector.length > 0
-  return selector.length > 1 && selector.endsWith('*') && !selector.slice(0, -1).includes('*')
-}
-
-function selectorMatches(selector: string, resource: string): boolean {
-  if (!validSelector(selector)) return false
-  if (selector === '*') return true
-  return selector.endsWith('*') ? resource.startsWith(selector.slice(0, -1)) : resource === selector
-}
-
-function resourcesMatch(selectors: readonly string[], resources: readonly string[]): boolean {
-  return (
-    resources.length > 0 &&
-    resources.every((resource) => selectors.some((selector) => selectorMatches(selector, resource)))
-  )
-}
-
-function decisionScopeCovers(decision: ProjectDecision, request: DecisionRequest): boolean {
-  return (
-    decision.project_id === request.project_id &&
-    fieldMatches(decision.scope.decision_kinds, request.kind) &&
-    fieldMatches(decision.scope.actions, request.action_category) &&
-    fieldMatches(decision.scope.environments, request.impact.environment) &&
-    fieldMatches(decision.scope.reversibilities, request.impact.reversibility) &&
-    resourcesMatch(decision.scope.resource_selectors, request.impact.affected_resources)
-  )
-}
-
-function decisionScopeMatchesRequest(decision: ProjectDecision, request: DecisionRequest): boolean {
-  return decision.decision_key === request.decision_key && decisionScopeCovers(decision, request)
-}
-
-function selectedDecisionAnswer(
-  decision: ProjectDecision,
-  request: DecisionRequest,
-): string | null {
-  const decisionOption = decision.options.find(
-    (option) => option.id === decision.selected_option_id,
-  )
-  const requestOption = request.options.find((option) => option.id === decision.selected_option_id)
-  if (decisionOption === undefined || requestOption === undefined) return null
-  return decisionOption.text === requestOption.text ? decisionOption.text : null
-}
-
-function decisionMatchesRequest(
-  decision: ProjectDecision,
-  request: DecisionRequest,
-  answerOptionId: string,
-): boolean {
-  const selectedAnswer = selectedDecisionAnswer(decision, request)
-  const requestOption = request.options.find((option) => option.id === answerOptionId)
-  return (
-    decisionScopeMatchesRequest(decision, request) &&
-    decision.selected_option_id === answerOptionId &&
-    selectedAnswer !== null &&
-    requestOption !== undefined &&
-    selectedAnswer === requestOption.text
-  )
-}
-
-function hasConflictingDecisions(input: DecisionAcceptanceInput, now: number): boolean {
-  const answers = new Set<string>()
-  for (const decision of input.decisions) {
-    if (
-      decision.source_type !== 'owner_confirmed' ||
-      !activeAt(
-        decision.valid_from,
-        decision.valid_until,
-        decision.revoked_at,
-        decision.superseded_by,
-        now,
-      ) ||
-      !decisionScopeMatchesRequest(decision, input.request)
-    )
-      continue
-    const answer = selectedDecisionAnswer(decision, input.request)
-    if (answer !== null) answers.add(JSON.stringify([decision.selected_option_id, answer]))
-  }
-  return answers.size > 1
-}
-
 const REVERSIBILITY_RANK = { reversible: 0, partially_reversible: 1, irreversible: 2 } as const
 
 function policyRuleMatches(
@@ -214,7 +124,10 @@ function exactApprovalRule(rule: DelegationPolicyVersion['rules'][number]): bool
 
 function delegatedRuleGateError(
   rule: DelegationPolicyVersion['rules'][number],
-  input: DecisionAcceptanceInput,
+  input: Pick<
+    DecisionAcceptanceInput,
+    'request' | 'budget_usage' | 'allow_conservative_unobservable_budget'
+  >,
   effectiveEvidence: ReadonlySet<string>,
 ): string | null {
   if (rule.mode !== 'delegated') return null
@@ -330,7 +243,9 @@ function verifyObservedFacts(input: DecisionAcceptanceInput): ObservedFactCheck 
   return { ok: true, facts: verified }
 }
 
-function candidatePolicies(input: DecisionAcceptanceInput): readonly DelegationPolicyVersion[] {
+function candidatePolicies(
+  input: Pick<DecisionAcceptanceInput, 'policy' | 'policies'>,
+): readonly DelegationPolicyVersion[] {
   if (input.policies !== undefined) return input.policies
   return input.policy == null ? [] : [input.policy]
 }
@@ -533,8 +448,49 @@ function verifyReferences(
             `项目决定 ${ref.id}@${ref.version} 已失效、撤销或被替代`,
           ),
         }
-      if (decisionMatchesRequest(decision, input.request, answerOptionId)) {
-        literalDecisions.push(decision)
+      if (decision.decision_key === input.request.decision_key) {
+        if (!decisionScopeMatchesRequest(decision, input.request)) {
+          return {
+            ok: false,
+            resolution: ownerRequiredResolution(
+              input,
+              `项目决定 ${ref.id}@${ref.version} 的作用域不匹配当前请求`,
+            ),
+          }
+        }
+        const resolved = resolveProjectDecisionOption(decision, input.request)
+        if (resolved.kind === 'drifted') {
+          return {
+            ok: false,
+            resolution: ownerRequiredResolution(
+              input,
+              `项目决定 ${ref.id}@${ref.version} 的选项文案漂移或无法匹配当前请求选项`,
+            ),
+          }
+        }
+        if (resolved.polarity === 'select') {
+          if (resolved.option.id !== answerOptionId) {
+            return {
+              ok: false,
+              resolution: ownerRequiredResolution(
+                input,
+                `项目决定 ${ref.id}@${ref.version} 选择了 ${resolved.option.id}，不能用来支持相反选项 ${answerOptionId}`,
+              ),
+            }
+          }
+          literalDecisions.push(decision)
+        } else {
+          if (resolved.option.id === answerOptionId) {
+            return {
+              ok: false,
+              resolution: ownerRequiredResolution(
+                input,
+                `项目决定 ${ref.id}@${ref.version} 已排除选项 ${answerOptionId}`,
+              ),
+            }
+          }
+          supportingDecisions.push(decision)
+        }
       } else if (hasVerifiedFacts && decisionScopeCovers(decision, input.request)) {
         supportingDecisions.push(decision)
       } else {
@@ -686,12 +642,39 @@ function evaluateDecision(
   if (answerOptionId === undefined) return ownerRequired(input, '提案没有指向请求选项')
   const answerOption = input.request.options.find((option) => option.id === answerOptionId)
   if (answerOption === undefined) return ownerRequired(input, '提案选项不在请求选项内')
-  if (hasConflictingDecisions(input, now))
-    return ownerRequired(input, '同一 decision_key 存在多个仍有效但答案冲突的项目决定')
+  const applicable = evaluateApplicableProjectDecisions(input.request, input.decisions, now)
+  const applicableRefs = applicable.matchingDecisions.map((decision) =>
+    authorityRef('project_decision', decision.id, decision.version),
+  )
+  if (applicable.status === 'drifted' || applicable.status === 'conflict') {
+    return ownerRequired(input, applicable.reason, applicableRefs)
+  }
+  if (applicable.status === 'unique_select' && answerOption.id !== applicable.selectedOptionId) {
+    return ownerRequired(
+      input,
+      `存在仍有效且作用域精确匹配的明确项目决定（要求 ${applicable.selectedOptionId}：${applicable.selectedOptionText}），提案不能违背或绕过`,
+      applicableRefs,
+    )
+  }
+  if (applicable.excludedOptionIds.includes(answerOption.id)) {
+    return ownerRequired(
+      input,
+      `选项 ${answerOption.id}（${answerOption.text}）已被仍有效的项目决定排除，必须由人工确认`,
+      applicableRefs,
+    )
+  }
 
   const refs = verifyReferences(input, answerOptionId, verifiedFacts.length > 0)
   if (!refs.ok) return finish(refs.resolution)
-  const literalDecisionRefs = refs.value.literalDecisions.map((decision) =>
+  const seenLiteralKeys = new Set<string>()
+  const mergedLiteralDecisions: ProjectDecision[] = []
+  for (const decision of [...refs.value.literalDecisions, ...applicable.selectedDecisions]) {
+    const key = `${decision.id}@${decision.version}`
+    if (seenLiteralKeys.has(key)) continue
+    seenLiteralKeys.add(key)
+    mergedLiteralDecisions.push(decision)
+  }
+  const literalDecisionRefs = mergedLiteralDecisions.map((decision) =>
     authorityRef('project_decision', decision.id, decision.version),
   )
   const supportingDecisionRefs = refs.value.supportingDecisions.map((decision) =>
@@ -912,4 +895,159 @@ function evaluateDecision(
   }
 
   return ownerRequired(input, '没有可验证的 E3/E2 决定或 E1 委托策略依据')
+}
+
+export interface DeterministicFulfillmentInput
+  extends Omit<DecisionAcceptanceInput, 'proposal' | 'authenticated_caller'> {
+  readonly forRecheck?: boolean
+}
+
+/**
+ * 纯函数确定性 E3 兑现检查：当且仅当存在唯一有效且作用域精确匹配的 `owner_confirmed`
+ * 项目决定、策略门禁不阻塞且满足控制状态与预算时，直接生成 `delegated / E3 / actor.type='policy'`
+ * 决议，无需等待或依赖模型提案。
+ */
+export function evaluateDeterministicDecisionFulfillment(
+  input: DeterministicFulfillmentInput,
+): Result<DecisionResolution | null> {
+  const request = validateDecisionRequest(input.request)
+  if (!request.ok) return request
+  for (const trustedDecision of input.decisions) {
+    const checkedDecision = validateProjectDecision(trustedDecision)
+    if (!checkedDecision.ok) return checkedDecision
+  }
+  for (const candidate of candidatePolicies(input)) {
+    const checkedPolicy = validateDelegationPolicy(candidate)
+    if (!checkedPolicy.ok) return checkedPolicy
+  }
+  if (!UUID.test(input.resolution_id))
+    return err(makeError('SCHEMA_VIOLATION', 'resolution_id 不是 UUID'))
+  const now = timestamp(input.now)
+  if (now === null) return err(makeError('SCHEMA_VIOLATION', '接纳时间不是合法时间'))
+
+  const forRecheck = input.forRecheck === true
+  if (
+    forRecheck
+      ? input.request.status !== 'RESOLVED'
+      : input.request.status !== 'OPEN' && input.request.status !== 'PROCESSING'
+  )
+    return { ok: true, value: null }
+  if (decisionRequestDigest(input.request) !== input.request.input_digest)
+    return { ok: true, value: null }
+  if (!forRecheck && input.request.expires_at !== undefined) {
+    const expiresAt = timestamp(input.request.expires_at)
+    if (expiresAt === null) return err(makeError('SCHEMA_VIOLATION', 'expires_at 不是合法时间'))
+    if (now >= expiresAt) return { ok: true, value: null }
+  }
+  if (
+    input.control.state !== 'active' ||
+    !input.control.task_active ||
+    !input.control.budget_available
+  )
+    return { ok: true, value: null }
+
+  if (input.request.kind === 'approval') return { ok: true, value: null }
+  const isScopeExpansion =
+    input.request.constraints.some((item) => item.startsWith('scope_expansion:')) ||
+    /(?:^|[._:/-])scope[._:/-]?expan/i.test(input.request.action_category) ||
+    /(?:^|[._:/-])scope[._:/-]?expan/i.test(input.request.decision_key)
+  const isExpandableScopeExpansion =
+    isScopeExpansion &&
+    (input.request.constraints.includes('scope_expansion:expandable') ||
+      input.request.constraints.includes('scope_expansion:repo_followup_eligible'))
+  if (isScopeExpansion && !isExpandableScopeExpansion) return { ok: true, value: null }
+
+  const applicable = evaluateApplicableProjectDecisions(input.request, input.decisions, now)
+  if (
+    applicable.status !== 'unique_select' ||
+    applicable.selectedOptionId === undefined ||
+    applicable.selectedOptionText === undefined
+  ) {
+    return { ok: true, value: null }
+  }
+
+  const verifiedFacts = (input.observed_facts ?? []).filter(
+    (fact) =>
+      fact.fresh &&
+      fact.project_id === input.request.project_id &&
+      GIT_SHA.test(fact.commit_sha) &&
+      SHA256.test(fact.digest),
+  )
+  const literalDecisionRefs = applicable.selectedDecisions.map((decision) =>
+    authorityRef('project_decision', decision.id, decision.version),
+  )
+  const effectiveEvidence = new Set([
+    ...(input.available_evidence ?? []),
+    ...(verifiedFacts.length > 0 ? ['observed_facts'] : []),
+    'project_decision',
+  ])
+
+  const activePolicies = candidatePolicies(input)
+    .filter((candidate) => usablePolicy(candidate, input.request.project_id, now) !== null)
+    .filter((candidate) => candidate.project_id === input.request.project_id)
+  const gateMatches = activePolicies.map((candidate) => ({
+    policy: candidate,
+    rules: candidate.rules.filter((rule) => policyRuleMatches(rule, input.request)),
+  }))
+  if (gateMatches.some((entry) => strictestMode(entry.rules) === 'deny' && entry.rules.length > 0))
+    return { ok: true, value: null }
+  if (
+    gateMatches.some(
+      (entry) => strictestMode(entry.rules) === 'owner_required' && entry.rules.length > 0,
+    )
+  )
+    return { ok: true, value: null }
+  for (const entry of gateMatches) {
+    for (const rule of entry.rules) {
+      if (delegatedRuleGateError(rule, input, effectiveEvidence) !== null) {
+        return { ok: true, value: null }
+      }
+    }
+  }
+  if (isExpandableScopeExpansion) {
+    const hasExactScopePolicy = gateMatches.some((entry) =>
+      entry.rules.some(
+        (rule) =>
+          rule.mode === 'delegated' &&
+          rule.resource_selectors.every(
+            (selector) => selector.startsWith('scope:') && selector.length > 6,
+          ),
+      ),
+    )
+    if (!hasExactScopePolicy) return { ok: true, value: null }
+  }
+
+  const resolution: DecisionResolution = {
+    schema_version: '1.0',
+    id: input.resolution_id,
+    request_id: input.request.id,
+    request_revision: input.request.revision,
+    input_digest: input.request.input_digest,
+    disposition: 'delegated',
+    answer_option_id: applicable.selectedOptionId,
+    answer: applicable.selectedOptionText,
+    rationale: '仍有效且作用域精确匹配的唯一 owner_confirmed 项目决定已由控制面确定性兑现（E3）',
+    evidence_grade: 'E3',
+    basis_refs: literalDecisionRefs.map((ref) => ({ ...ref })),
+    actor: { type: 'policy', authenticated_id: 'keel.decision-acceptor' },
+    authority_refs: literalDecisionRefs.map((ref) => ({ ...ref })),
+    validity_conditions: literalDecisionRefs.map(
+      (ref) => `project_decision:${ref.id}@${ref.version} remains active`,
+    ),
+    ...(input.request.observed_memory_epoch === undefined
+      ? {}
+      : { memory_epoch: input.request.observed_memory_epoch }),
+    context_digest: sha256CanonicalJson({
+      request_id: input.request.id,
+      request_revision: input.request.revision,
+      input_digest: input.request.input_digest,
+      authority_refs: literalDecisionRefs,
+      answer_option_id: applicable.selectedOptionId,
+      deterministic: true,
+      control: input.control,
+      now: input.now,
+    }),
+    resolved_at: input.now,
+  }
+  return validateDecisionResolution(resolution)
 }

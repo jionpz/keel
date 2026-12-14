@@ -32,8 +32,10 @@
 
 不会采信模型自报的 `claimed_evidence_grade`：
 
-- **E3**：只接受 `owner_confirmed`、仍有效、作用域匹配的项目决定；选项 ID 与文案都必须匹配。
-- 同一 `decision_key` 存在多条仍有效、作用域匹配但答案不同的决定时一律 `owner_required`。
+- **E3**：只接受 `owner_confirmed`、仍有效、作用域精确匹配的项目决定；选项需按 ID+文案匹配或唯一重排文案映射，文案漂移时 fail closed。支持 `scope.polarity`（`select` / `exclude`）：`evaluateApplicableProjectDecisions` 在完整有效决定集合上求值，即使提案未在 `basis_refs` 中列出或附带 E1 委托 / E2 观测事实，也不得选择与有效决定相反或被排除的选项；`verifyReferences` 对同 `decision_key` 的不匹配决定不得降级为支持依据。
+- 同一 `decision_key` 存在多条仍有效、作用域匹配但答案冲突（或同时选择与排除同一选项、或排除全部选项）的决定时一律 `owner_required`。
+- **执行前权威重验**：阶段执行前重验当前阶段已委派的 `RESOLVED` 决议；若关联决定或策略已撤销、替代、过期或出现新冲突，控制面把旧 revision 标为 `SUPERSEDED`、打开 `revision + 1` 并重走决策路径（`humanDecisions` 查询仅包含 `status = 'RESOLVED'` 的有效决议）。
+- **E3 确定性兑现**：对于非 `approval`、非受保护扩圈的待决请求，若完整集合存在唯一有效且作用域精确匹配的 `owner_confirmed` 项目决定且无 `deny`/`owner_required`/缺失证据阻断，控制面可在无天问 runner、记忆预算不足、模型暂障或模型给出 `owner_required` 提案时直接以 `actor.type = 'policy'` 写入 `delegated / E3` 决议并推进任务；执行前若权威失效则自动重开 `revision + 1`。
 - **E2**：支持 `observed_fact_refs` 引用校验（需与控制平面核验的 `observed_facts` 匹配、所属当前项目、`fresh === true` 且精确绑定 `commit_sha` / `digest`，伪造或过期一律拒绝或升级人工），并可结合作用域匹配的项目决定或有效可逆策略完成确定性接纳；证据等级按实时事实支撑提升为 `E2`。
 - **E1 / 可逆免写死默认**：只接受 owner 确认、仍有效且显式覆盖当前动作、环境、资源与可逆性的策略规则；不可逆影响一律不能自动放行。若策略规则未写死单个 `default_option_id`，非审批类可逆工程决策在提供可验证假设或 `validation_plan` 与明确 `rollback_plan` 时可确定性放行，否则 `owner_required`。
 - `approval` 类请求及受管 `scope_paths` 扩圈请求（`action_category` / `decision_key` 属扩圈类或约束含 `scope_expansion:`）一律 `owner_required`，必须由人工显式确认；
@@ -87,8 +89,7 @@ request 的 `attempt_id` 指向产生问题的 `managed_attempt`，把决策尝�
 `UNIQUE (request_id, request_revision)`；只有插入成功的事务能继续更新 request 状态。
 并发提交同一 revision 时一个成功，其余返回 `CONFLICT`，不会产生第二条决议。
 人工答复与 worker 都先锁 request 和 task；同一问题只有一个事务能完成状态迁移。
-答复选项按文案语义判断：停止类选项转 `CANCELLED`；must-stop 只有明确批准/允许/
-继续的选项才回到 `READY`，未知文案 fail closed，不按固定选项 ID 放行。
+答复选项优先消费受信任 `DecisionRequest.options[].control_effect`（`business_choice` / `approve_once` / `stop_and_wait`）；仅当旧记录缺少该字段时才按保守文案语义兜底判断：停止类选项转 `CANCELLED`；must-stop 只有明确批准/允许/继续的选项才回到 `READY`，未知文案与缺少明确继续信号时 fail closed，不按固定选项 ID 放行。
 
 ## 集中拍板
 
