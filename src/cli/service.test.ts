@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import { ok } from '../contracts/errors.js'
 import { ZERO_USAGE } from '../contracts/types.js'
 import { recordDelegationPolicy } from '../control/managed/decision-store.js'
+import { extractStageObligationSnapshot } from '../control/managed/requirement-obligations.js'
 import type { ManagedTicketWorker } from '../control/managed/ticket-runtime.js'
 import { diffDigest } from '../control/managed/ticket-workspace.js'
 import {
@@ -827,6 +828,7 @@ describe('serveMain', () => {
         }
         const sha = await git(input.workspace_path, 'rev-parse', 'HEAD')
         if (input.stage === 'verify') {
+          const snap = extractStageObligationSnapshot(input.context)
           return {
             ok: true,
             value: {
@@ -845,6 +847,16 @@ describe('serveMain', () => {
                     output_excerpt: 'ok',
                   },
                 ],
+                ...(snap.obligations.length > 0
+                  ? {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied' as const,
+                        basis: `verified obligation ${o.obligation_id}`,
+                        check_commands: ['npm test'],
+                      })),
+                    }
+                  : {}),
               } as never,
               usage: ZERO_USAGE,
             },
@@ -853,6 +865,7 @@ describe('serveMain', () => {
         if (input.stage === 'review') {
           const digest = await diffDigest(input.workspace_path, input.baseline_commit, sha)
           if (!digest.ok) throw new Error(digest.error.detail)
+          const snap = extractStageObligationSnapshot(input.context)
           return {
             ok: true,
             value: {
@@ -866,6 +879,15 @@ describe('serveMain', () => {
                   diff_digest: digest.value,
                   findings: [],
                 },
+                ...(snap.obligations.length > 0
+                  ? {
+                      obligation_verifications: snap.obligations.map((o) => ({
+                        obligation_id: o.obligation_id,
+                        status: 'satisfied' as const,
+                        basis: `reviewed obligation ${o.obligation_id}`,
+                      })),
+                    }
+                  : {}),
               } as never,
               usage: ZERO_USAGE,
             },

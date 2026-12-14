@@ -4869,7 +4869,7 @@ describe('managed ingress remote mirror baseline', () => {
       void worktreeRoot
       // 走完 execute -> verify -> review -> land/archive，并在首次进入 verifyRootIntegration 时令租约过期以停在非终态 READY/ARCHIVED
       const parkWorker: ManagedWorkflowWorker = {
-        ...baseWorker,
+        ...obligationVerifyingWorker(baseWorker),
         verifyRootIntegration: async () => {
           await asOwner((c) =>
             c.query(
