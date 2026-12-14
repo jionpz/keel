@@ -25,8 +25,12 @@ import {
 } from '../../shared/managed-limits.js'
 import { effectiveProtectedPaths, matchesProtectedPath } from '../../shared/redline-policy.js'
 import { authorizeAction } from './action-authorization.js'
-import { getRepoBinding, type RepoActionBinding } from './action-store.js'
-import { readTaskBudgetUsage } from './budget-evidence.js'
+import {
+  getRepoBinding,
+  listKnownBranchPushHeadShas,
+  type RepoActionBinding,
+} from './action-store.js'
+import { readRootWorkflowBudgetUsageInTx } from './budget-evidence.js'
 import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
 import {
   defaultTechnicalDecisionExpiresAt,
@@ -39,10 +43,12 @@ import {
   type NonBusinessExitMetadata,
   readNonBusinessExitState,
 } from './escalation-policy.js'
+import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { isAllowedManagedTicketTransition } from './state-machine.js'
 import { loadTicketPackage, recordWorkflowStageEvidence } from './ticket-gates.js'
 import { stageGateDigest } from './ticket-protocol.js'
 import {
+  evaluateAutoScopeExpansionAuthorizationInTx,
   scopeAllows,
   type WorkflowNodeReference,
   workflowNodeForTicketInTx,
@@ -54,7 +60,12 @@ import {
   objectRecord,
   ticketEvent,
 } from './ticket-store.js'
-import { diffDigest, inspectTicketWorktree, listCommitsInRange } from './ticket-workspace.js'
+import {
+  diffDigest,
+  inspectChangedPathsSecurity,
+  inspectTicketWorktree,
+  listCommitsInRange,
+} from './ticket-workspace.js'
 import {
   invalidateNodeEvidence,
   isolateWorkflowNodeOnNonBusinessExitInTx,
@@ -309,7 +320,7 @@ async function checkDeliveryAuthorizationForDrift(
   }
 
   const policies = await listDelegationPoliciesInTx(c, task.repo_id)
-  const usage = await readTaskBudgetUsage(c, task.id)
+  const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: task.id, now })
   const pushAuth = authorizeAction(
     {
       project_id: task.repo_id,
@@ -322,7 +333,7 @@ async function checkDeliveryAuthorizationForDrift(
         `base:${repoBinding.default_branch}`,
       ],
       attempts: Math.max(1, task.attempts),
-      usage: { tokens: usage.tokens, cost_usd: usage.cost_usd },
+      usage: { tokens: rootUsage.tokens, cost_usd: rootUsage.costUsd },
       available_evidence: ['diff', 'verify', 'review', 'checks'],
       now,
     },
@@ -338,7 +349,7 @@ async function checkDeliveryAuthorizationForDrift(
             reversibility: 'partially_reversible',
             affected_resources: [repoBinding.remote_url, `base:${repoBinding.default_branch}`],
             attempts: Math.max(1, task.attempts),
-            usage: { tokens: usage.tokens, cost_usd: usage.cost_usd },
+            usage: { tokens: rootUsage.tokens, cost_usd: rootUsage.costUsd },
             available_evidence: ['diff', 'verify', 'review', 'checks'],
             now,
           },
@@ -393,10 +404,12 @@ function isTrustedGitHubProvenance(
 async function verifyExternalCommits(input: {
   readonly task: ManagedTicketTask
   readonly repoBinding: RepoActionBinding
+  readonly workflowNode: WorkflowNodeReference | null
   readonly remoteUrl: string
   readonly scopePaths: readonly string[]
   readonly commits: readonly BranchDriftCommitInfo[]
   readonly pullRequestStates: PullRequestStateGateway | undefined
+  readonly now: string
 }): Promise<
   | { readonly ok: true }
   | {
@@ -483,19 +496,21 @@ async function verifyExternalCommits(input: {
       }
     }
 
-    const outOfScope = commit.changedFiles.filter(
-      (file) => !input.scopePaths.some((scope) => scopeAllows(scope, file)),
+    const security = await inspectChangedPathsSecurity(
+      input.task.worktree_path,
+      commit.changedFiles,
+      commit.sha,
     )
-    if (outOfScope.length > 0) {
+    if (!security.ok) {
       return {
         ok: false,
         transient: false,
         reason: 'SCOPE_VIOLATION',
-        detail: `外部提交 ${commit.sha.slice(0, 7)} 修改了越界路径：[${outOfScope.slice(0, 8).join(', ')}]`,
+        detail: `外部提交 ${commit.sha.slice(0, 7)} 未通过路径与符号链接安全校验：${security.error.detail}`,
       }
     }
 
-    const touchedProtected = commit.changedFiles.filter((file) =>
+    const touchedProtected = security.value.effectivePaths.filter((file) =>
       protectedPatterns.some((pattern) => matchesProtectedPath(file, pattern)),
     )
     if (touchedProtected.length > 0) {
@@ -504,6 +519,33 @@ async function verifyExternalCommits(input: {
         transient: false,
         reason: 'PROTECTED_PATH_TOUCHED',
         detail: `外部提交 ${commit.sha.slice(0, 7)} 触及受保护路径：[${touchedProtected.slice(0, 8).join(', ')}]`,
+      }
+    }
+
+    const outOfScope = security.value.effectivePaths.filter(
+      (file) => !input.scopePaths.some((scope) => scopeAllows(scope, file)),
+    )
+    if (outOfScope.length > 0) {
+      const wfNode = input.workflowNode
+      const verdict =
+        wfNode === null
+          ? null
+          : await asRole('keel_control', (c) =>
+              evaluateAutoScopeExpansionAuthorizationInTx(c, {
+                task: input.task,
+                workflowNode: wfNode,
+                repoBinding: input.repoBinding,
+                candidatePaths: security.value.effectivePaths,
+                now: input.now,
+              }),
+            )
+      if (verdict?.allowed !== true) {
+        return {
+          ok: false,
+          transient: false,
+          reason: 'SCOPE_VIOLATION',
+          detail: `外部提交 ${commit.sha.slice(0, 7)} 修改了越界路径：[${outOfScope.slice(0, 8).join(', ')}]`,
+        }
       }
     }
   }
@@ -936,6 +978,8 @@ async function adoptHeadDriftCommitsInTx(input: {
       backoffSeconds: input.backoffSeconds,
       previousHeadSha: input.previousHeadSha,
       adoptedHeadSha: input.newHeadSha,
+      diffDigest: input.newDiffDigest,
+      syncedBaseSha: input.syncedBaseSha ?? null,
       pureBaseOnly: false,
       conflictFiles: input.conflictFiles,
       nextStage: 'execute',
@@ -1139,6 +1183,8 @@ async function adoptHeadDriftCommitsInTx(input: {
     backoffSeconds: input.backoffSeconds,
     previousHeadSha: input.previousHeadSha,
     adoptedHeadSha: input.newHeadSha,
+    diffDigest: input.newDiffDigest,
+    syncedBaseSha: input.syncedBaseSha ?? null,
     pureBaseOnly: input.pureBaseOnly,
     nextStage: 'verify',
     targetId: input.targetId ?? null,
@@ -1245,16 +1291,51 @@ async function runLockedWorkflowAction<T>(
 async function countHeadDriftAdopted(
   c: PoolClient,
   taskId: string,
-): Promise<{ readonly count: number; readonly lastAdoptedHeadSha: string | null }> {
-  const res = await c.query<{ count: string; last_head: string | null }>(
-    `SELECT
-       (SELECT count(*)::int FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedHeadDriftAdopted') AS count,
-       (SELECT payload->>'adoptedHeadSha' FROM managed_ticket_event WHERE task_id=$1 AND type='ManagedHeadDriftAdopted' ORDER BY seq DESC LIMIT 1) AS last_head`,
+): Promise<{
+  readonly count: number
+  readonly lastAdoptedHeadSha: string | null
+  readonly seenHeadShas: ReadonlySet<string>
+  readonly seenDiffDigests: ReadonlySet<string>
+  readonly seenPureBaseShas: ReadonlySet<string>
+}> {
+  const res = await c.query<{ payload: unknown }>(
+    `SELECT payload
+     FROM managed_ticket_event
+     WHERE task_id=$1 AND type='ManagedHeadDriftAdopted'
+     ORDER BY seq ASC`,
     [taskId],
   )
+  const seenHeadShas = new Set<string>()
+  const seenDiffDigests = new Set<string>()
+  const seenPureBaseShas = new Set<string>()
+  let lastAdoptedHeadSha: string | null = null
+  for (const row of res.rows) {
+    const payload = objectRecord(row.payload)
+    if (payload === null) continue
+    if (typeof payload.adoptedHeadSha === 'string' && VALID_SHA.test(payload.adoptedHeadSha)) {
+      lastAdoptedHeadSha = payload.adoptedHeadSha
+      seenHeadShas.add(payload.adoptedHeadSha)
+    }
+    if (typeof payload.previousHeadSha === 'string' && VALID_SHA.test(payload.previousHeadSha)) {
+      seenHeadShas.add(payload.previousHeadSha)
+    }
+    if (typeof payload.diffDigest === 'string' && payload.diffDigest.length > 0) {
+      seenDiffDigests.add(payload.diffDigest)
+    }
+    if (
+      payload.pureBaseOnly === true &&
+      typeof payload.syncedBaseSha === 'string' &&
+      VALID_SHA.test(payload.syncedBaseSha)
+    ) {
+      seenPureBaseShas.add(payload.syncedBaseSha)
+    }
+  }
   return {
-    count: Number(res.rows[0]?.count ?? 0),
-    lastAdoptedHeadSha: res.rows[0]?.last_head ?? null,
+    count: res.rows.length,
+    lastAdoptedHeadSha,
+    seenHeadShas,
+    seenDiffDigests,
+    seenPureBaseShas,
   }
 }
 
@@ -1262,7 +1343,8 @@ export async function reconcileTicketHeadDrift(
   input: ReconcileRemoteHeadDriftInput,
 ): Promise<Result<ReconcileHeadDriftResult>> {
   const now = input.now ?? new Date().toISOString()
-  const limit = input.headDriftLimit ?? MANAGED_TICKET_HEAD_DRIFT_LIMIT
+  const explicitLimit = input.headDriftLimit
+  const limit = explicitLimit ?? MANAGED_TICKET_HEAD_DRIFT_LIMIT
   if (!Number.isSafeInteger(limit) || limit < 0) {
     return err(makeError('SCHEMA_VIOLATION', 'headDriftLimit 必须是非负整数'))
   }
@@ -1276,21 +1358,13 @@ export async function reconcileTicketHeadDrift(
     if (task === undefined) return null
     const stages = await listManagedTicketStagesInTx(c, task.id)
     const workflowNode = await workflowNodeForTicketInTx(c, task.id)
-    const prevPushRow = (
-      await c.query<{ head_sha: string }>(
-        `SELECT i.head_sha FROM managed_action_outbox o
-         JOIN managed_action_intent i ON i.id=o.action_intent_id
-         WHERE i.task_id=$1 AND i.action='push_and_pr' AND i.head_branch=$2 AND o.status='SUCCEEDED'
-         ORDER BY o.updated_at DESC, o.created_at DESC LIMIT 1`,
-        [task.id, input.headBranch],
-      )
-    ).rows[0]
+    const knownPushHeads = await listKnownBranchPushHeadShas(task.id, input.headBranch, null, c)
     const driftStats = await countHeadDriftAdopted(c, task.id)
     return {
       task,
       stages,
       workflowNode,
-      previousPushedHeadSha: prevPushRow?.head_sha ?? null,
+      previousPushedHeadSha: knownPushHeads[0] ?? null,
       driftStats,
     }
   })
@@ -1392,7 +1466,7 @@ export async function reconcileTicketHeadDrift(
   })
   if (!inspected.ok) return inspected
 
-  if (inspected.value.status === 'up_to_date') {
+  if (inspected.value.status === 'up_to_date' || inspected.value.status === 'local_ahead') {
     return ok({ outcome: 'unchanged', status: task.status })
   }
   if (inspected.value.status === 'remote_absent') {
@@ -1472,10 +1546,12 @@ export async function reconcileTicketHeadDrift(
   const verifiedCommits = await verifyExternalCommits({
     task,
     repoBinding,
+    workflowNode,
     remoteUrl: input.remoteUrl,
     scopePaths,
     commits: drift.commits,
     pullRequestStates: input.pullRequestStates,
+    now,
   })
   if (!verifiedCommits.ok) {
     if (verifiedCommits.transient) {
@@ -1497,7 +1573,75 @@ export async function reconcileTicketHeadDrift(
     )
   }
 
-  if (driftStats.count >= limit) {
+  const highAutonomyUnlimited =
+    repoBinding.autonomy_preset === 'high_autonomy' && explicitLimit === undefined
+  const effectiveLimit = highAutonomyUnlimited ? Math.max(limit, driftStats.count + 1) : limit
+
+  if (highAutonomyUnlimited) {
+    const budgetCheck = await asRole('keel_control', (c) =>
+      checkHighAutonomyRootBudgetInTx(c, {
+        taskId: task.id,
+        repoId: task.repo_id,
+        now,
+        requireActiveDelegation: true,
+      }),
+    )
+    if (!budgetCheck.allowed) {
+      return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+        rejectHeadDriftInTx({
+          c,
+          task,
+          reason:
+            budgetCheck.code === 'PERMISSION_DENIED' ? 'AUTHORIZATION_CHANGED' : 'HEAD_DRIFT_LIMIT',
+          detail: budgetCheck.detail,
+          localHeadSha,
+          observedHeadSha: drift.remoteHeadSha,
+          ...(input.prNumber === undefined ? {} : { prNumber: input.prNumber }),
+          ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
+          trigger: input.trigger,
+          now,
+        }),
+      )
+    }
+
+    const baseOscillating =
+      drift.pureBaseOnly &&
+      drift.latestSyncedBaseSha !== null &&
+      driftStats.seenPureBaseShas.has(drift.latestSyncedBaseSha)
+    const headAlreadySeen = driftStats.seenHeadShas.has(drift.remoteHeadSha)
+    let diffOscillating = false
+    if (!drift.pureBaseOnly) {
+      const [localDiff, remoteDiff] = await Promise.all([
+        diffDigest(task.worktree_path, task.baseline_commit, localHeadSha),
+        diffDigest(task.worktree_path, task.baseline_commit, drift.remoteHeadSha),
+      ])
+      if (
+        remoteDiff.ok &&
+        (driftStats.seenDiffDigests.has(remoteDiff.value) ||
+          (localDiff.ok && remoteDiff.value === localDiff.value))
+      ) {
+        diffOscillating = true
+      }
+    }
+    if (baseOscillating || headAlreadySeen || diffOscillating) {
+      return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
+        rejectHeadDriftInTx({
+          c,
+          task,
+          reason: 'HEAD_DRIFT_LIMIT',
+          detail: baseOscillating
+            ? `PR 基线已回绕或重复同步在同一基线 SHA（${drift.latestSyncedBaseSha}），停止无进展头漂移追随`
+            : `远端分支头 ${drift.remoteHeadSha.slice(0, 8)} 未带来新的净改动（已见提交或 diff 回滚震荡），停止无进展追随`,
+          localHeadSha,
+          observedHeadSha: drift.remoteHeadSha,
+          ...(input.prNumber === undefined ? {} : { prNumber: input.prNumber }),
+          ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
+          trigger: input.trigger,
+          now,
+        }),
+      )
+    }
+  } else if (driftStats.count >= limit) {
     return runLockedWorkflowAction(task.id, input.skipWorkflowLock === true, (c) =>
       rejectHeadDriftInTx({
         c,
@@ -1551,7 +1695,7 @@ export async function reconcileTicketHeadDrift(
         ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
         trigger: input.trigger,
         round: nextRound,
-        limit,
+        limit: effectiveLimit,
         backoffSeconds,
         commits: drift.commits,
         conflictFiles: conflictOutcome.conflictFiles,
@@ -1583,7 +1727,7 @@ export async function reconcileTicketHeadDrift(
       ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
       trigger: input.trigger,
       round: nextRound,
-      limit,
+      limit: effectiveLimit,
       backoffSeconds,
       commits: drift.commits,
       now,
@@ -1595,7 +1739,8 @@ export async function reconcileLocalStageHeadDrift(
   input: ReconcileLocalHeadDriftInput,
 ): Promise<Result<ReconcileHeadDriftResult>> {
   const now = input.now ?? new Date().toISOString()
-  const limit = input.headDriftLimit ?? MANAGED_TICKET_HEAD_DRIFT_LIMIT
+  const explicitLimit = input.headDriftLimit
+  const limit = explicitLimit ?? MANAGED_TICKET_HEAD_DRIFT_LIMIT
   if (!Number.isSafeInteger(limit) || limit < 0) {
     return err(makeError('SCHEMA_VIOLATION', 'headDriftLimit 必须是非负整数'))
   }
@@ -1656,10 +1801,12 @@ export async function reconcileLocalStageHeadDrift(
   const verifiedCommits = await verifyExternalCommits({
     task,
     repoBinding,
+    workflowNode,
     remoteUrl: repoBinding.remote_url,
     scopePaths,
     commits: drift.commits,
     pullRequestStates: input.pullRequestStates,
+    now,
   })
   if (!verifiedCommits.ok) {
     if (verifiedCommits.transient) {
@@ -1680,7 +1827,62 @@ export async function reconcileLocalStageHeadDrift(
   }
 
   const driftStats = await asRole('keel_control', (c) => countHeadDriftAdopted(c, task.id))
-  if (driftStats.count >= limit) {
+  const highAutonomyUnlimited =
+    repoBinding.autonomy_preset === 'high_autonomy' && explicitLimit === undefined
+  const effectiveLimit = highAutonomyUnlimited ? Math.max(limit, driftStats.count + 1) : limit
+
+  const newDigest = await diffDigest(task.worktree_path, task.baseline_commit, actualHeadSha)
+  if (!newDigest.ok) return newDigest
+
+  if (highAutonomyUnlimited) {
+    const budgetCheck = await asRole('keel_control', (c) =>
+      checkHighAutonomyRootBudgetInTx(c, {
+        taskId: task.id,
+        repoId: task.repo_id,
+        now,
+        requireActiveDelegation: true,
+      }),
+    )
+    if (!budgetCheck.allowed) {
+      return runLockedWorkflowAction(task.id, false, (c) =>
+        rejectHeadDriftInTx({
+          c,
+          task,
+          reason:
+            budgetCheck.code === 'PERMISSION_DENIED' ? 'AUTHORIZATION_CHANGED' : 'HEAD_DRIFT_LIMIT',
+          detail: budgetCheck.detail,
+          localHeadSha: actualHeadSha,
+          observedHeadSha: actualHeadSha,
+          trigger: 'local_stage',
+          now,
+        }),
+      )
+    }
+    const localDiff = await diffDigest(task.worktree_path, task.baseline_commit, expectedHeadSha)
+    const baseOscillating =
+      drift.pureBaseOnly &&
+      drift.latestSyncedBaseSha !== null &&
+      driftStats.seenPureBaseShas.has(drift.latestSyncedBaseSha)
+    const headAlreadySeen = driftStats.seenHeadShas.has(actualHeadSha)
+    const diffOscillating =
+      !drift.pureBaseOnly &&
+      (driftStats.seenDiffDigests.has(newDigest.value) ||
+        (localDiff.ok && newDigest.value === localDiff.value))
+    if (baseOscillating || headAlreadySeen || diffOscillating) {
+      return runLockedWorkflowAction(task.id, false, (c) =>
+        rejectHeadDriftInTx({
+          c,
+          task,
+          reason: 'HEAD_DRIFT_LIMIT',
+          detail: '本地分支头变更未带来新的净改动（已见提交或 diff 回滚震荡），停止无进展追随',
+          localHeadSha: actualHeadSha,
+          observedHeadSha: actualHeadSha,
+          trigger: 'local_stage',
+          now,
+        }),
+      )
+    }
+  } else if (driftStats.count >= limit) {
     return runLockedWorkflowAction(task.id, false, (c) =>
       rejectHeadDriftInTx({
         c,
@@ -1694,9 +1896,6 @@ export async function reconcileLocalStageHeadDrift(
       }),
     )
   }
-
-  const newDigest = await diffDigest(task.worktree_path, task.baseline_commit, actualHeadSha)
-  if (!newDigest.ok) return newDigest
 
   const nextRound = driftStats.count + 1
   const backoffSeconds =
@@ -1718,7 +1917,7 @@ export async function reconcileLocalStageHeadDrift(
       syncedBaseSha: drift.latestSyncedBaseSha,
       trigger: 'local_stage',
       round: nextRound,
-      limit,
+      limit: effectiveLimit,
       backoffSeconds,
       commits: drift.commits,
       now,

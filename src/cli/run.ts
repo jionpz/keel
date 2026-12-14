@@ -36,6 +36,7 @@ export const HELP = `keel — AI Engineering Runtime CLI
   console                          观测与人工控制面板(默认 http://127.0.0.1:4321)
   register-repo <remoteUrl> [--default-branch <name>] [--local-path <dir>] [--issue-label <name>] [--route-package <file>]   注册 managed 仓库；可配置本地目录、扫描 label 与策略
   status [--repo <id|url>] [--json]            只读查询仓库队列、等人工与阻塞/过滤可见性（省略 --repo 自动推断当前或已注册仓库）
+  inspect <ref> [-v|--view state|checks] [--json]   只读检查 managed 工作和 PR 证据（等价 work inspect）
   work inspect <ref> [--json] [--view state|checks]   只读检查 managed 工作和 PR 证据
   mcp                                          通过 stdio 提供 keel_inspect_work
 
@@ -79,6 +80,11 @@ export async function dispatch(argv: readonly string[]): Promise<void> {
     case 'status':
       await statusMain(rest)
       return
+    case 'inspect': {
+      const { workMain } = await import('./work.js')
+      await workMain(['inspect', ...rest])
+      return
+    }
     case 'work': {
       const { workMain } = await import('./work.js')
       await workMain(rest)

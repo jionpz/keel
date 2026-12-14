@@ -70,8 +70,10 @@ export interface DeleteBranchInput {
  * 创建 PR 的网关。
  *
  * 必须幂等：同一 head 分支已有 PR 时返回已有 PR，而不是再建一个。
+ * `findExistingPullRequest` 为可选只读回查接口，供 UNCERTAIN 恢复先查远端再决定是否重推。
  */
 export interface PullRequestGateway {
+  findExistingPullRequest?(input: PullRequestInput): Promise<Result<PullRequestInfo | null>>
   createPullRequest(input: PullRequestInput): Promise<Result<PullRequestInfo>>
 }
 

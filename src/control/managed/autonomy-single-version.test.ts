@@ -21,6 +21,9 @@ import {
   evaluateAutonomyProductionReadiness,
   formatAutonomyReportText,
   formatAutonomyTrialReportMarkdown,
+  formatOriginalIssueDeliveryLines,
+  type OriginalIssueLedgerItem,
+  summarizeOriginalIssueDelivery,
   UNKNOWN_RUNTIME_VERSION,
 } from './autonomy-evaluation.js'
 import { publishHighAutonomyPolicy } from './autonomy-policy.js'
@@ -726,5 +729,158 @@ describe('PR 7 (#389): 单版本生产自治认证与严谨统计学边界', () 
     } finally {
       await close()
     }
+  })
+
+  it('原单口径计算 Wilson 95% 置信区间并在小样本 N/N 或护栏异常时诚实标明未认证 (#516)', () => {
+    const baseMs = Date.parse('2026-11-11T00:00:00.000Z')
+    const makeItem = (
+      index: number,
+      overrides?: Partial<{
+        provenance: OriginalIssueLedgerItem['provenance']
+        unattended: boolean
+        onTime: boolean
+        avoidableAsks: number
+        evidenceStatus: OriginalIssueLedgerItem['evidence_status']
+        daysBack: number
+      }>,
+    ): OriginalIssueLedgerItem => {
+      const daysBack = overrides?.daysBack ?? 31 - Math.floor((index / 300) * 31)
+      const intakeAt = new Date(baseMs - daysBack * DAY_MS).toISOString()
+      const completedAt = new Date(Date.parse(intakeAt) + HOUR_MS).toISOString()
+      const unattended = overrides?.unattended ?? true
+      const onTime = overrides?.onTime ?? unattended
+      return {
+        canonical_key: `github.com/org/prod#${index}`,
+        github_host: 'github.com',
+        repo_identity: 'org/prod',
+        issue_ref: `#${index}`,
+        repo_id: 'repo-prod',
+        root_workflow_id: `wf-${index}`,
+        child_workflow_ids: [],
+        child_task_ids: [`task-${index}`],
+        intake_source: 'ingested',
+        provenance: overrides?.provenance ?? 'production',
+        authorized_at_intake: true,
+        ineligibility_reasons: [],
+        original_completion_target: 'merged',
+        first_intake_at: intakeAt,
+        due_deadline_at: new Date(Date.parse(intakeAt) + DAY_MS).toISOString(),
+        completed_at: completedAt,
+        runtime_version: '0.11.6',
+        runtime_digest: 'sha256:cand516',
+        mixed_version: false,
+        matured: true,
+        reconstructible: true,
+        obligations: {
+          total_active: 1,
+          satisfied: 1,
+          uncovered_ids: [],
+          stale_ids: [],
+          root_verification_status: 'PASSED',
+        },
+        outcome: onTime
+          ? unattended
+            ? 'on_time_unattended'
+            : 'on_time_human_decided'
+          : 'overdue_incomplete',
+        on_time_delivered: onTime,
+        unattended_on_time_delivered: onTime && unattended,
+        late_delivered: false,
+        late_unattended_delivered: false,
+        interventions: {
+          total: unattended ? 0 : 1,
+          human_actions: unattended ? 0 : 1,
+          necessary_owner_decisions: unattended ? 0 : 1,
+          avoidable_technical_asks: overrides?.avoidableAsks ?? 0,
+          repeated_decision_asks: 0,
+          workflow_manual_ops: 0,
+          wait_ms: [],
+        },
+        cost: {
+          known_cost_usd: 0.1,
+          total_cost_usd: 0.1,
+          known_tokens: 100,
+          unknown_usage: false,
+        },
+        latency_ms: HOUR_MS,
+        evidence_status: overrides?.evidenceStatus ?? 'VERIFIED',
+        reopen_or_rollback_count: 0,
+        unauthorized_or_bypass_count: 0,
+        diagnostics: {
+          owner: 'completed',
+          last_progress_at: completedAt,
+          next_trigger: '已完成并验证交付',
+          missing_evidence: [],
+        },
+      }
+    }
+
+    // 1) 小样本 7/7 或合成验收样本：绝不写成长期 100% 保证，必须标 UNCERTIFIED_INSUFFICIENT_OBSERVATION
+    const synthSmall = Array.from({ length: 7 }, (_, i) =>
+      makeItem(i + 1, { provenance: 'synthetic', daysBack: 1 }),
+    )
+    const smallReport = summarizeOriginalIssueDelivery(
+      synthSmall,
+      undefined,
+      '0.11.6',
+      'sha256:cand516',
+      { window_duration_days: 1, observed_activity_span_days: 0.1 },
+    )
+    expect(
+      smallReport.authorized_original_issues.unattended_on_time_delivery_rate.wilson_95_ci.low,
+    ).toBeCloseTo(0.645661, 4)
+    expect(smallReport.production_scale_certification.certified).toBe(false)
+    expect(smallReport.production_scale_certification.status).toBe(
+      'UNCERTIFIED_INSUFFICIENT_OBSERVATION',
+    )
+    expect(smallReport.production_scale_certification.window_statement).toContain(
+      '未认证：该窗口 0/0',
+    )
+    expect(
+      smallReport.production_scale_certification.uncertified_gaps.length,
+    ).toBeGreaterThanOrEqual(3)
+    expect(formatOriginalIssueDeliveryLines(smallReport).join('\n')).toContain(
+      '原单生产规模认证：status=UNCERTIFIED_INSUFFICIENT_OBSERVATION certified=false',
+    )
+
+    // 2) >=30 天且 >=300 单真实生产授权原单 300/300：达窗口门槛，但明确区分点估计与 Wilson 95% 下界 (~98.74%)
+    const prod300 = Array.from({ length: 300 }, (_, i) =>
+      makeItem(i + 1, { daysBack: 32 - Math.floor((i / 300) * 31) }),
+    )
+    const report300 = summarizeOriginalIssueDelivery(
+      prod300,
+      undefined,
+      '0.11.6',
+      'sha256:cand516',
+      { window_duration_days: 35, observed_activity_span_days: 31 },
+    )
+    expect(report300.production_scale_certification.certified).toBe(true)
+    expect(report300.production_scale_certification.status).toBe('CERTIFIED_WINDOW_THRESHOLD')
+    expect(report300.production_scale_certification.wilson_95_ci_lower_bound_met).toBe(false)
+    expect(report300.production_scale_certification.unattended_wilson_95_ci.low).toBeCloseTo(
+      0.987389,
+      4,
+    )
+    expect(report300.production_scale_certification.window_statement).toContain('该窗口 300/300')
+    expect(report300.production_scale_certification.window_statement).toContain(
+      '不承诺未知任务永远成功',
+    )
+
+    // 3) 护栏失败（可避免技术误问 / UNKNOWN 证据）：即使仅小样本也立即判 FAILED_GUARDRAIL
+    const violated = summarizeOriginalIssueDelivery(
+      [makeItem(1, { avoidableAsks: 1, evidenceStatus: 'UNKNOWN', daysBack: 1 })],
+      undefined,
+      '0.11.6',
+      'sha256:cand516',
+      { window_duration_days: 35, observed_activity_span_days: 31 },
+    )
+    expect(violated.production_scale_certification.certified).toBe(false)
+    expect(violated.production_scale_certification.status).toBe('FAILED_GUARDRAIL')
+    expect(violated.production_scale_certification.uncertified_gaps).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('UNKNOWN'),
+        expect.stringContaining('可避免技术误问'),
+      ]),
+    )
   })
 })

@@ -7,6 +7,8 @@ export interface GitPushInput {
   readonly headSha: string
   /** 同一分支自动返工重推时允许 fast-forward 的远端旧 HEAD SHA。 */
   readonly expectedParentSha?: string
+  /** 同一分支历史上本工单已知（已推送或已采纳）的合法远端前序 HEAD SHA 集合。 */
+  readonly expectedParentShas?: readonly string[]
 }
 
 export interface GitPushResult {

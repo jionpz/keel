@@ -32,7 +32,7 @@ pnpm run check:package
 
 ### 2. 隔离环境无人值守验收战役
 
-下面的 CLI 校验隔离验收仓、安装目录中的 `RELEASE_MANIFEST.json`、GitHub 写凭据与真实 Harness，并输出报告。当前 CLI 尚未绑定场景执行器，前置条件满足后场景仍会显示 `NOT_RUN`。可独立执行的真实验收用例见上面的 `test:acceptance`。
+下面的 CLI 校验隔离验收仓、安装目录中的 `RELEASE_MANIFEST.json`、GitHub 写凭据、真实 Harness 与可用数据库，并在已安装候选制品上执行全部 8 个战役场景（其中 3 个场景走真实隔离 GitHub + Claude CLI + Postgres，5 个高故障率/并发/回滚场景走真实候选制品 `dist/` + 隔离 Postgres + 本地 bare Git 仓库确定性重放），同时记录 `execution_mode`、模拟边界、冻结对照样本 `base-01`..`base-09` 对比与 `residual_resources`。
 
 ```bash
 export KEEL_GITHUB_TOKEN="$(gh auth token)"
@@ -40,14 +40,20 @@ export KEEL_ACCEPTANCE_REPO="https://github.com/your-org/keel-acceptance-sandbox
 export KEEL_HARNESS="claude"
 
 pnpm run acceptance:campaign -- \
-  --install-dir "$HOME/.local/share/keel/current" \
+  --install-dir "<install-dir>" \
   --repo "$KEEL_ACCEPTANCE_REPO" \
+  --authorized-repo "github.com/your-org/keel-acceptance-sandbox" \
   --harness "$KEEL_HARNESS" \
-  --max-tasks 10 \
+  --allow-upgrade-scenario \
+  --run-id "acc-run-01" \
+  --state-dir "<state-dir>" \
+  --max-tasks 16 \
   --max-cost-usd 5 \
-  --out-json campaign-report.json \
-  --out-md campaign-report.md
+  --out-json "<state-dir>/campaign-report.json" \
+  --out-md "<state-dir>/campaign-report.md"
 ```
+
+使用相同 `--run-id` 与 `--state-dir` 重复执行同一命令时，执行器从账本对账已终结场景并返回幂等结果（`duplicate_actions: 0`）。若仅需校验前置条件而不触发真实执行，可追加 `--preflight-only`（此时输出 `NOT_RUN`）。
 
 ### 诚实状态说明
 

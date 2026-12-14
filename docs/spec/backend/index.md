@@ -23,6 +23,7 @@
 | [Decision Acceptance](./decision-acceptance.md) | 项目决定/委托版本、E3/E1 确定性接纳、request revision CAS、唯一决议与角色权限 |
 | [Tianwen Supervisor](./tianwen-supervisor.md) | 天问主动自治监督：停滞识别、确定性优先恢复、受控救援预算与跨任务系统修复单对账 |
 | [Autonomy Risk Policy](./autonomy-risk-policy.md) | Autonomy First 风险授权预设、停止点全量台账、敏感代码加强评审与单次自动重观测 |
+| [Stop Rule Catalog](./stop-rule-catalog.md) | 停机与拦截规则全量台账（`#500` / `#497`）：跨层消费点、双端遮挡与执行票归属 |
 | [Autonomy Evaluation](./autonomy-evaluation.md) | 接单资格不可篡改盖章、双口径生产自治评测指标、95% Wilson CI 与 10 场景故障回放 |
 | [Ticket Execution](./ticket-execution.md) | jstack 单 ticket 固定包、阶段门禁、阶段墙钟与租约、execute/verify 检查分工、verify/review 证据绑定、must-stop DecisionRequest、scope 检查与 branch_ready/pr_ready 边界 |
 | [Workflow Routing](./workflow-routing.md) | jstack XS/S/M/L/XL route 包、依赖图校验、节点调度、scope、证据复用、archive 与双投影 |

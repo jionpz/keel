@@ -48,6 +48,7 @@ export type LivenessAnomalyKind =
   | 'expired_supervisor_decision'
   | 'expired_lease_stall'
   | 'heartbeat_only_stall'
+  | 'ready_repeated_failure'
   | 'ready_budget_exhausted'
   | 'worktree_anomaly'
   | 'model_or_harness_fault'
@@ -237,6 +238,7 @@ export interface TicketLivenessFacts {
   readonly hasManualPauseEvent: boolean
   readonly worktreeAnomalyKind: 'adoptable_commit' | 'drifted' | 'missing_worktree' | null
   readonly recentFailedStageCount: number
+  readonly controlGeneration?: number
   readonly waitingHumanReevalEligible?: boolean
 }
 
@@ -508,6 +510,28 @@ export function evaluateTicketLiveness(
 
   switch (facts.status) {
     case 'READY': {
+      const rfObj = asObject(asObject(facts.handoff)?.repeated_failure)
+      if (
+        rfObj !== null &&
+        typeof rfObj.detected_at_generation === 'number' &&
+        (facts.controlGeneration === undefined ||
+          rfObj.detected_at_generation === facts.controlGeneration)
+      ) {
+        const rfStage = typeof rfObj.stage === 'string' ? rfObj.stage : facts.currentStage
+        const rfCount = typeof rfObj.consecutive_count === 'number' ? rfObj.consecutive_count : 2
+        return {
+          status: facts.status,
+          liveness_state: 'anomalous',
+          owner: 'tianwen_supervisor',
+          waiting_reason: `阶段 ${rfStage} 连续 ${rfCount} 次同指纹失败且无新提交，等待天问切换策略`,
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: null,
+          next_eligible_action: 'supervisor_recovery',
+          next_eligible_at: nowIso,
+          anomaly: 'ready_repeated_failure',
+        }
+      }
       if (facts.attempts >= facts.maxAttempts) {
         return {
           status: facts.status,
@@ -1051,6 +1075,23 @@ export function evaluateTicketLiveness(
       const supObj = asObject(asObject(facts.handoff)?.supervision)
       if (
         typeof facts.lastError === 'string' &&
+        facts.lastError.startsWith('OWNER_BUDGET_EXHAUSTED:')
+      ) {
+        return {
+          status: facts.status,
+          liveness_state: 'valid_wait',
+          owner: 'human_operator',
+          waiting_reason: '所有者总预算已耗尽并安全暂停，调高或移除预算上限后自动恢复',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: null,
+          next_eligible_action: 'wait_for_owner_budget',
+          next_eligible_at: null,
+          anomaly: null,
+        }
+      }
+      if (
+        typeof facts.lastError === 'string' &&
         facts.lastError.startsWith('SCOPE_FOLLOWUP_WORKFLOW:')
       ) {
         return {
@@ -1085,19 +1126,87 @@ export function evaluateTicketLiveness(
       }
       if (typeof facts.lastError === 'string' && facts.lastError.startsWith('DEPENDENCY_WAIT:')) {
         const depWait = asObject(supObj?.dependency_wait)
+        const targetId =
+          typeof depWait?.target_task_id === 'string' && depWait.target_task_id.trim().length > 0
+            ? depWait.target_task_id
+            : null
+        if (targetId === null) {
+          return {
+            status: facts.status,
+            liveness_state: 'anomalous',
+            owner: 'human_operator',
+            waiting_reason: 'DEPENDENCY_WAIT 缺少结构化目标任务引用，无法安全自动重观测或唤醒',
+            last_meaningful_progress_at: lastMeaningful,
+            last_heartbeat_at: facts.lastHeartbeatAt,
+            deadline_at: null,
+            next_eligible_action: 'explicit_ticket_resume_or_cancel_after_verifying_dependency',
+            next_eligible_at: null,
+            anomaly: 'stalled_paused',
+          }
+        }
         const deadlineAt =
           typeof depWait?.wait_deadline_at === 'string' ? depWait.wait_deadline_at : null
+        const deadlineMs = parseMs(deadlineAt)
+        if (deadlineMs !== null && deadlineMs <= nowMs) {
+          return {
+            status: facts.status,
+            liveness_state: 'expired_wait',
+            owner: 'tianwen_supervisor',
+            waiting_reason: '依赖/热点等待到达重新观测期限，待复核持有者进展、租约与占用状态',
+            last_meaningful_progress_at: lastMeaningful,
+            last_heartbeat_at: facts.lastHeartbeatAt,
+            deadline_at: deadlineAt,
+            next_eligible_action: 'reobserve_dependency_wait',
+            next_eligible_at: nowIso,
+            anomaly: null,
+          }
+        }
         return {
           status: facts.status,
           liveness_state: 'valid_wait',
           owner: 'tianwen_supervisor',
-          waiting_reason: '正在等待同仓前置依赖任务交付完成',
+          waiting_reason: '正在等待同仓前置依赖/热点持有任务交付或释放',
           last_meaningful_progress_at: lastMeaningful,
           last_heartbeat_at: facts.lastHeartbeatAt,
           deadline_at: deadlineAt,
           next_eligible_action: 'reconcile_dependency_wait',
           next_eligible_at: deadlineAt,
           anomaly: null,
+        }
+      }
+      if (
+        typeof facts.lastError === 'string' &&
+        facts.lastError.startsWith('DEPENDENCY_WAIT_TIMEOUT:')
+      ) {
+        const legacyGap = asObject(supObj?.dependency_wait_legacy_gap)
+        if (legacyGap !== null) {
+          return {
+            status: facts.status,
+            liveness_state: 'anomalous',
+            owner: 'human_operator',
+            waiting_reason: `旧 DEPENDENCY_WAIT_TIMEOUT 缺少可靠结构化依赖证据（${String(legacyGap.missing_evidence ?? 'unknown')}），保守拒绝自动唤醒`,
+            last_meaningful_progress_at: lastMeaningful,
+            last_heartbeat_at: facts.lastHeartbeatAt,
+            deadline_at: null,
+            next_eligible_action: String(
+              legacyGap.next_trigger ??
+                'explicit_ticket_resume_or_cancel_after_verifying_dependency',
+            ),
+            next_eligible_at: null,
+            anomaly: 'stalled_paused',
+          }
+        }
+        return {
+          status: facts.status,
+          liveness_state: 'expired_wait',
+          owner: 'tianwen_supervisor',
+          waiting_reason: '旧 DEPENDENCY_WAIT_TIMEOUT 等待记录，待保守核验来源后重建或安全移交',
+          last_meaningful_progress_at: lastMeaningful,
+          last_heartbeat_at: facts.lastHeartbeatAt,
+          deadline_at: null,
+          next_eligible_action: 'reconstruct_legacy_dependency_wait',
+          next_eligible_at: nowIso,
+          anomaly: 'stalled_paused',
         }
       }
       if (

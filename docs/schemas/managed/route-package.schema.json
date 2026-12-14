@@ -19,11 +19,12 @@
   "properties": {
     "protocol_version": {"enum": ["1.0", "2.0"]},
     "execution_model": {"const": "autonomous_cycle"},
+    "planning_contract": {"enum": ["strict", "advisory"]},
     "direct_single_ticket_sizes": {
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
-      "items": {"enum": ["XS", "S", "M"]}
+      "items": {"enum": ["XS", "S", "M", "L", "XL"]}
     },
     "obligations": {
       "type": "object",

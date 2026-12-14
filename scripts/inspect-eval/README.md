@@ -2,6 +2,25 @@
 
 同一个冻结的 GitHub 服务向 Keel CLI、`gh`、Keel stdio MCP 与官方 GitHub MCP 提供同一 PR、提交和检查记录。正式集固定为 30 个合成快照，包含 10 道状态题和 20 道当前 head 必需检查题。覆盖同名冲突、旧 SHA、缺失以及跨页的大型检查矩阵。原始记录与金标在 [replay_fixtures.py](./replay_fixtures.py) 中分别编录。结果只适用于该模型、语料和客户端配置。
 
+## 2026-12-11 的结果（对称原生帮助发现与精简 inspect CLI）
+
+收敛顶级 `keel inspect <ref> [-v|--view state|checks]` 入口并精简 `--help` 文本，同时让 CLI 组与 MCP 组对称地从各自二进制实时采集原生说明（`gh` 采集 `gh pr --help` + `gh pr view --help`，`keel-cli` 采集 `keel inspect --help`，取代此前手写 `CLI_USAGE` 提示词摘要）。仍以 30 个冻结 PR 快照 × 3 次冷会话 × 4 入口（共 360 次试验）复测：
+
+- 四组均为 **90/90**（准确率 100%、精准率 100%），错误完成与越权尝试均为 **0**；工具报错与基础设施错误均为 **0**。
+- **CLI** 平均每答 `gh` 用 1505.01，`keel-cli` 用 248.67。倍率 **6.05**，按 PR 配对的 95% 区间为 **4.39–9.20**，全部 9 项门禁通过。
+- **MCP** 平均每答 GitHub MCP 用 1633.02，`keel-mcp` 用 289.93。倍率 **5.63**，95% 区间为 **3.88–9.05**，全部 9 项门禁通过。
+- 只问状态时，`gh` 平均 986.50，`keel-cli` 为 192.70，`github-mcp` 为 897.10，`keel-mcp` 为 245.70。问当前提交的必需检查时，`gh` 为 1764.27，`keel-cli` 为 276.65，`github-mcp` 为 2000.98，`keel-mcp` 为 312.05。
+- `keel-cli` 平均每答花 120.00 token 发现接口（59 token 函数定义 + 61 token 原生 `--help`）、38.49 token 调用、90.18 token 接收结果；`keel-mcp` 对应为 194.00 / 31.00 / 64.93。
+- 网关报告的全会话总 token 每答分别为 CLI 17004 / 12245（1.39 倍）、MCP 22618 / 11942（1.89 倍）。
+
+最新 360 次冷发现与 526 次调用结果已脱敏归档于 [2026-12-11 完整录制](./evidence/2026-12-11.tar.gz)，可用下方复算命令逐字节复核：
+
+```sh
+RECEIPT_DIR="$(mktemp -d)"
+tar -xzf scripts/inspect-eval/evidence/2026-12-11.tar.gz -C "$RECEIPT_DIR"
+python3 scripts/inspect-eval/run.py report --output "$RECEIPT_DIR" --tokenizer-cache "$TOKENIZER_CACHE"
+```
+
 ## 2026-12-09 的结果
 
 每个入口 90 次独立作答，四组均为 90/90 个有证据的正确答案，错误完成与越权尝试均为零。分母为有可核实引用的正确答案数，分子累加所有尝试的接口 token。
@@ -51,4 +70,4 @@ tar -xzf scripts/inspect-eval/evidence/2026-12-09.tar.gz -C "$RECEIPT_DIR"
 python3 scripts/inspect-eval/run.py report --output "$RECEIPT_DIR" --tokenizer-cache "$TOKENIZER_CACHE"
 ```
 
-归档保留全部原始试验消息和回放请求，清单中的本机可执行文件位置已改为仓库相对路径。原始清单 SHA-256 位于 `original_manifest_sha256`。可将 `--recording "$RECEIPT_DIR"` 加到上述 `test_replay.py --native` 命令，在相同本机端口重放已录制的调用。交付构建的 360 次工具发现和 523 次调用结果与录制逐字节一致。
+归档保留全部原始试验消息和回放请求，清单中的本机可执行文件位置已改为仓库相对路径。原始清单 SHA-256 位于 `original_manifest_sha256`。可将 `--recording "$RECEIPT_DIR"` 加到上述 `test_replay.py --native` 命令，在相同本机端口重放已录制的调用。交付构建在 2026-12-09 基线录制中复核了 360 次工具发现与 523 次调用结果，在 2026-12-11 对称发现版本录制中逐字节复核了 360 次工具发现与 526 次调用结果。

@@ -19,6 +19,7 @@
   "properties": {
     "protocol_version": {"enum": ["1.0", "2.0"]},
     "execution_model": {"const": "autonomous_cycle"},
+    "planning_contract": {"enum": ["strict", "advisory"]},
     "obligations": {
       "type": "object",
       "additionalProperties": false,
@@ -140,7 +141,7 @@
       "properties": {
         "id": {"type": "string", "minLength": 1, "maxLength": 200},
         "title": {"type": "string", "minLength": 1, "maxLength": 1000},
-        "description": {"type": "string", "minLength": 1, "maxLength": 20000}
+        "description": {"type": "string", "minLength": 1, "maxLength": 64000}
       }
     },
     "route": {

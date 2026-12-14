@@ -6,6 +6,7 @@ import type {
 } from '../../contracts/managed.js'
 import { asRole } from '../../fact/db.js'
 import { blockPendingActionsInTx, type ManagedActionControlBoundary } from './action-control.js'
+import { checkRootBudgetForExplicitResumeInTx } from './budget-evidence.js'
 import { ticketHasBoundCheckTarget } from './check-store.js'
 import { adoptManagedTicketCommitInTx, assessTicketResumeWorktree } from './ticket-resume.js'
 import { expandManagedTicketScopeInTx } from './ticket-scope.js'
@@ -37,7 +38,7 @@ export interface ResumeManagedTicketOptions {
 }
 
 const RESUME_HANDOFF_CLEANUP_SQL =
-  "handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}'"
+  "handoff=((COALESCE(handoff,'{}'::jsonb) - 'infra_backoff' - 'work_turn_handoff' - 'repeated_failure') #- '{supervision,active_systemic_fault}') #- '{supervision,failover}'"
 
 function timestamp(value: string): number | null {
   const parsed = Date.parse(value)
@@ -172,6 +173,39 @@ export async function resumeManagedTicket(
         ),
       )
 
+    const budgetCheck = await checkRootBudgetForExplicitResumeInTx(c, {
+      taskId,
+      repoId: row.repo_id,
+      now,
+    })
+    if (!budgetCheck.ok) {
+      return err(makeError('CONFLICT', budgetCheck.reason))
+    }
+    let extendedSliceMaxAttempts: number | null = null
+    if (row.attempts >= row.max_attempts) {
+      if (!budgetCheck.highAutonomy) {
+        return err(
+          makeError(
+            'CONFLICT',
+            `ticket ${row.ticket_id} 尝试预算已耗尽（${row.attempts}/${row.max_attempts}），需人工调整预算`,
+          ),
+        )
+      }
+      if (
+        budgetCheck.remainingExplicitAttempts !== null &&
+        budgetCheck.remainingExplicitAttempts <= 0
+      ) {
+        return err(
+          makeError('CONFLICT', `ticket ${row.ticket_id} 已达所有者显式尝试上限，无法恢复执行`),
+        )
+      }
+      const step =
+        budgetCheck.remainingExplicitAttempts === null
+          ? 4
+          : Math.min(4, budgetCheck.remainingExplicitAttempts)
+      extendedSliceMaxAttempts = Math.max(row.max_attempts, row.attempts + step)
+    }
+
     const generation = Number(row.control_generation) + 1
     let expandedScopePaths: readonly string[] | undefined
     let hasExpandSavepoint = false
@@ -205,11 +239,12 @@ export async function resumeManagedTicket(
       await c.query(
         `UPDATE managed_ticket_task
          SET status='READY',current_stage='verify',attempts=GREATEST(attempts,$4),
+             max_attempts=GREATEST(max_attempts, COALESCE($5, max_attempts)),
              ${RESUME_HANDOFF_CLEANUP_SQL},
              control_generation=$2,lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=$1
          WHERE id=$3`,
-        [now, generation, taskId, adopted.value.attempt],
+        [now, generation, taskId, adopted.value.attempt, extendedSliceMaxAttempts],
       )
       await ticketEvent(c, taskId, 'ManagedTicketResumed', {
         controlGeneration: generation,
@@ -254,10 +289,11 @@ export async function resumeManagedTicket(
       await c.query(
         `UPDATE managed_ticket_task
          SET status='READY',${RESUME_HANDOFF_CLEANUP_SQL},
+             max_attempts=COALESCE($4, max_attempts),
              control_generation=$2,lease_token=NULL,lease_until=NULL,
              last_error=NULL,updated_at=$1
          WHERE id=$3`,
-        [now, generation, taskId],
+        [now, generation, taskId, extendedSliceMaxAttempts],
       )
       await ticketEvent(c, taskId, 'ManagedTicketResumed', {
         controlGeneration: generation,
@@ -313,16 +349,18 @@ export async function resumeManagedTicket(
       grantReworkHeadroom
         ? `UPDATE managed_ticket_task
            SET status='READY',rework_count=LEAST(rework_count, 2),
+               max_attempts=COALESCE($4, max_attempts),
                ${RESUME_HANDOFF_CLEANUP_SQL},
                control_generation=$2,lease_token=NULL,lease_until=NULL,
                last_error=NULL,updated_at=$1
            WHERE id=$3`
         : `UPDATE managed_ticket_task
            SET status='READY',${RESUME_HANDOFF_CLEANUP_SQL},
+               max_attempts=COALESCE($4, max_attempts),
                control_generation=$2,lease_token=NULL,lease_until=NULL,
                last_error=NULL,updated_at=$1
            WHERE id=$3`,
-      [now, generation, taskId],
+      [now, generation, taskId, extendedSliceMaxAttempts],
     )
     await ticketEvent(c, taskId, 'ManagedTicketResumed', {
       controlGeneration: generation,

@@ -795,5 +795,87 @@ describe('managed-ingress CLI 接线与数据库集成', () => {
       expect(created).toEqual(ok({ created: true }))
       expect(await findManagedIssueWorkflowStatus(f.repoId, 'acme/demo#8')).toBe('ROUTING')
     })
+
+    it('#538/#556 明确 reject 终止的 workflow 即使处于 PAUSED/CANCELLED 且 PR 未合并关闭也不得被重驱动', async () => {
+      const f = await seedFixture()
+      await runManagedIssue(issueInput(f), { getIssue: async () => ok(openIssue()) })
+      const [wfRow] = (
+        await asRole('keel_control', (c) =>
+          c.query<{ id: string }>('SELECT id FROM managed_workflow WHERE repo_id=$1', [f.repoId]),
+        )
+      ).rows
+      const wfId = wfRow?.id ?? ''
+      expect(wfId).not.toBe('')
+
+      const fakeTarget: ManagedCheckTargetRecord = {
+        id: randomUUID(),
+        action_intent_id: randomUUID(),
+        permit_id: randomUUID(),
+        task_id: randomUUID(),
+        project_id: f.repoId,
+        repo_id: f.repoId,
+        remote_url: f.row.remote_url,
+        pr_number: 5,
+        pr_url: 'https://github.com/acme/demo/pull/5',
+        head_branch: 'ai/wf-5',
+        base_branch: 'main',
+        head_sha: 'a'.repeat(40),
+      } as never
+      const closedUnmergedGateway = {
+        getPullRequest: async () =>
+          ok({
+            number: 5,
+            url: 'https://github.com/acme/demo/pull/5',
+            state: 'closed' as const,
+            merged: false,
+            mergedAt: null,
+            mergeSha: null,
+            closedAt: '2026-12-06T00:00:00Z',
+            headSha: 'a'.repeat(40),
+            headBranch: 'ai/wf-5',
+            baseBranch: 'main',
+          }),
+      }
+
+      // 1) 多节点中某一节点被 PR reject（node=CANCELLED）且另一节点 FAILED 致父 workflow 为 PAUSED：不得重驱动
+      await asOwner(async (c) => {
+        await c.query(
+          `INSERT INTO managed_workflow_graph(workflow_id, version, plan_digest, plan, status)
+           VALUES ($1, 1, $2, '{}'::jsonb, 'COMMITTED')`,
+          [wfId, 'c'.repeat(64)],
+        )
+        await c.query(
+          "UPDATE managed_workflow SET status='PAUSED', current_graph_version=1, last_error='RUN_TIMEOUT' WHERE id=$1",
+          [wfId],
+        )
+        await c.query(
+          `INSERT INTO managed_workflow_node(
+             id, workflow_id, graph_version, node_key, ticket_id, ticket_title, ticket_size,
+             depends_on, scope_paths, acceptance, status, last_error
+           ) VALUES ($1, $2, 1, 'ticket-1', 'T-1', 'n1', 'S', '[]'::jsonb, '["src"]'::jsonb, '["ok"]'::jsonb, 'CANCELLED', 'PR_REJECTED: rejected')`,
+          [randomUUID(), wfId],
+        )
+      })
+      expect(
+        await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+          gateway: closedUnmergedGateway,
+          listBoundTargets: async () => [fakeTarget],
+        }),
+      ).toBeUndefined()
+
+      // 2) 单节点 reject 收敛为 CANCELLED（带 PR_REJECTED）：绝不重驱动
+      await asOwner((c) =>
+        c.query(
+          "UPDATE managed_workflow SET status='CANCELLED', last_error='PR_REJECTED: rejected' WHERE id=$1",
+          [wfId],
+        ),
+      )
+      expect(
+        await findManagedRedriveCandidate(f.repoId, 'acme/demo#7', {
+          gateway: closedUnmergedGateway,
+          listBoundTargets: async () => [fakeTarget],
+        }),
+      ).toBeUndefined()
+    })
   })
 })

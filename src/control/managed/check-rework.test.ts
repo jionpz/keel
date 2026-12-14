@@ -27,7 +27,11 @@ import { runActionGatewayOnce } from './action-gateway.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import { listCheckEvidence } from './check-store.js'
-import { recordDelegationPolicy } from './decision-store.js'
+import {
+  listDelegationPolicies,
+  recordDelegationPolicy,
+  revokeDelegationPolicy,
+} from './decision-store.js'
 import {
   createManagedTicketTask,
   getManagedTicket,
@@ -858,5 +862,181 @@ describe('PR_CHECKS_FAILED 自动返工与重推闭环（T3 #232）', () => {
       ok: true,
       value: { taskId: seeded.taskId, status: 'CHECKING', stage: 'land' },
     })
+  })
+
+  it('high_autonomy 下远端 CI 有新进展可跨过 2 次上限交付 PR_READY；同指纹重复故障与撤权立即停机 (#507)', async () => {
+    // 1. 正例：3 个失败 check 逐轮修复递减（3 -> 2 -> 1 -> 0），第 4 次推送后绿灯 PR_READY
+    {
+      const seeded = await setupRepoAndTask()
+      await asOwner((c) =>
+        c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [seeded.repoId]),
+      )
+      const pullRequests = new TrackingPullRequestGateway()
+      const checks = new DynamicChecksGateway()
+      const push = new GitCliPushGateway(null)
+      const worker = makeWorker({ root: seeded.root, baseline: seeded.baseline })
+
+      const setFailedChecks = (sha: string, round: number) => {
+        const names = ['ci/test', 'ci/lint', 'ci/unit'] as const
+        if (round > 3) {
+          checks.bySha.set(
+            sha,
+            names.map((name) => ({
+              name,
+              source: 'check_run' as const,
+              conclusion: 'success',
+              externalId: `run-${sha.slice(0, 6)}-${name}`,
+              detailsUrl: null,
+            })),
+          )
+          return
+        }
+        // round 1..3 每轮暴露不同的根因故障（非仅 SHA/耗时抖动）
+        const failureMessages: Record<number, string> = {
+          1: 'ESLint error: unused export in app.ts',
+          2: 'TypeScript TS2322: missing return type on handler',
+          3: 'Integration test timeout asserting /health response schema',
+        }
+        const failCount = 4 - round
+        checks.bySha.set(
+          sha,
+          names.map((name, idx) => ({
+            name,
+            source: 'check_run' as const,
+            conclusion: idx < failCount ? 'failure' : 'success',
+            externalId: `run-${sha.slice(0, 6)}-${name}`,
+            detailsUrl: null,
+            ...(idx < failCount
+              ? { failureSummary: `${name}: ${failureMessages[round] ?? `step-${round}`}` }
+              : {}),
+          })),
+        )
+      }
+
+      let currentSha = await driveTicketToGateway(seeded.taskId, worker)
+      for (let round = 1; round <= 3; round += 1) {
+        const stepNow = `2026-11-11T00:1${round}:00.000Z`
+        const stepLater = `2026-11-11T00:1${round}:30.000Z`
+        setFailedChecks(currentSha, round)
+        expect((await runActionGatewayOnce({ push, pullRequests, now: () => stepNow })).ok).toBe(
+          true,
+        )
+        const checked = await runCheckGatewayOnce({ checks, now: () => stepLater })
+        expect(checked.ok && checked.value?.status).toBe('FAILED')
+        const reworked = await recoverFailedPrChecks({
+          taskId: seeded.taskId,
+          now: () => stepLater,
+        })
+        expect(reworked).toEqual({
+          ok: true,
+          value: { taskId: seeded.taskId, status: 'READY', stage: 'land' },
+        })
+        currentSha = await driveTicketToGateway(seeded.taskId, worker)
+      }
+
+      // 第 4 次推送全绿 -> PR_READY（累计 3 轮 CI 返工 > 默认 2）
+      setFailedChecks(currentSha, 4)
+      expect(
+        (await runActionGatewayOnce({ push, pullRequests, now: () => '2026-11-11T00:20:00.000Z' }))
+          .ok,
+      ).toBe(true)
+      const finalCheck = await runCheckGatewayOnce({
+        checks,
+        now: () => '2026-11-11T00:20:30.000Z',
+      })
+      expect(finalCheck.ok && finalCheck.value?.status).toBe('READY')
+      const doneTask = await getManagedTicket(seeded.taskId)
+      expect(doneTask.ok && doneTask.value.status).toBe('PR_READY')
+    }
+
+    // 2. 负例 A：相同归一化 CI 故障（仅运行时间戳、run id 与耗时变动）-> 第 2 轮立即 PAUSED(CI_REWORK_LIMIT) 不空转
+    {
+      const seeded = await setupRepoAndTask()
+      await asOwner((c) =>
+        c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [seeded.repoId]),
+      )
+      const pullRequests = new TrackingPullRequestGateway()
+      const checks = new DynamicChecksGateway()
+      const push = new GitCliPushGateway(null)
+      const worker = makeWorker({ root: seeded.root, baseline: seeded.baseline })
+
+      const sha1 = await driveTicketToGateway(seeded.taskId, worker)
+      checks.bySha.set(sha1, [
+        {
+          name: 'ci/test',
+          source: 'check_run',
+          conclusion: 'failure',
+          externalId: 'run-100',
+          detailsUrl: 'https://github.com/acme/widget/runs/100',
+          failureSummary: 'AssertionError in test_calc at 2026-12-12T01:00:00.000Z (42ms) run 100',
+        },
+      ])
+      expect((await runActionGatewayOnce({ push, pullRequests, now: () => NOW })).ok).toBe(true)
+      expect((await runCheckGatewayOnce({ checks, now: () => LATER })).ok).toBe(true)
+      const firstRework = await recoverFailedPrChecks({ taskId: seeded.taskId, now: () => LATER })
+      expect(firstRework.ok && firstRework.value?.status).toBe('READY')
+
+      const sha2 = await driveTicketToGateway(seeded.taskId, worker)
+      checks.bySha.set(sha2, [
+        {
+          name: 'ci/test',
+          source: 'check_run',
+          conclusion: 'failure',
+          externalId: 'run-209',
+          detailsUrl: 'https://github.com/acme/widget/runs/209',
+          failureSummary: 'AssertionError in test_calc at 2026-12-12T01:09:12.000Z (185ms) run 209',
+        },
+      ])
+      expect(
+        (await runActionGatewayOnce({ push, pullRequests, now: () => '2026-11-11T00:02:00.000Z' }))
+          .ok,
+      ).toBe(true)
+      expect(
+        (await runCheckGatewayOnce({ checks, now: () => '2026-11-11T00:03:00.000Z' })).ok,
+      ).toBe(true)
+      const repeatedStop = await recoverFailedPrChecks({
+        taskId: seeded.taskId,
+        now: () => '2026-11-11T00:03:00.000Z',
+      })
+      expect(repeatedStop.ok && repeatedStop.value?.status).toBe('PAUSED')
+      const stopped = await getManagedTicket(seeded.taskId)
+      expect(stopped.ok && stopped.value.last_error).toContain('CI_REWORK_LIMIT')
+    }
+
+    // 3. 负例 B：策略被撤销后立即阻断 CI 自动返工
+    {
+      const seeded = await setupRepoAndTask()
+      await asOwner((c) =>
+        c.query(`UPDATE repo SET autonomy_preset='high_autonomy' WHERE id=$1`, [seeded.repoId]),
+      )
+      const pullRequests = new TrackingPullRequestGateway()
+      const checks = new DynamicChecksGateway()
+      const push = new GitCliPushGateway(null)
+      const worker = makeWorker({ root: seeded.root, baseline: seeded.baseline })
+
+      const sha1 = await driveTicketToGateway(seeded.taskId, worker)
+      checks.bySha.set(sha1, [
+        {
+          name: 'ci/test',
+          source: 'check_run',
+          conclusion: 'failure',
+          externalId: 'run-revoked',
+          detailsUrl: null,
+          failureSummary: 'failing test before revocation',
+        },
+      ])
+      expect((await runActionGatewayOnce({ push, pullRequests, now: () => NOW })).ok).toBe(true)
+      expect((await runCheckGatewayOnce({ checks, now: () => LATER })).ok).toBe(true)
+
+      const policies = await listDelegationPolicies(seeded.repoId)
+      const policy = policies[0]
+      if (!policy) throw new Error('missing policy')
+      await revokeDelegationPolicy(policy.id, 'owner-test', 'revoke before ci rework', LATER)
+
+      const revokedRes = await recoverFailedPrChecks({ taskId: seeded.taskId, now: () => LATER })
+      expect(revokedRes.ok && revokedRes.value?.status).toBe('PAUSED')
+      const stopped = await getManagedTicket(seeded.taskId)
+      expect(stopped.ok && stopped.value.last_error).toContain('撤销')
+    }
   })
 })

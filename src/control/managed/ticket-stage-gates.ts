@@ -22,10 +22,10 @@ import {
   formatTestWeakeningDetail,
 } from '../../shared/test-weakening.js'
 import type { RepoActionBinding } from './action-store.js'
-import { hasDelegatedScopeExpansionAuthority } from './autonomy-policy.js'
-import { listDelegationPoliciesInTx } from './decision-store.js'
+import { tryAutoNormalizeBranchCommitsMetadata } from './commit-metadata-repair.js'
 import { computeCanonicalExecutionId } from './execution-identity.js'
 import { effectiveRedlineBaseline } from './merge-controller.js'
+import { checkHighAutonomyRootBudgetInTx } from './rework-progress.js'
 import { buildTicketContext } from './ticket-context.js'
 import {
   combineVerificationUsage,
@@ -49,7 +49,11 @@ import {
   type PrReworkHandoff,
   reverifyApproved,
 } from './ticket-rework.js'
-import { scopeAllows, type WorkflowNodeReference } from './ticket-scope.js'
+import {
+  evaluateAutoScopeExpansionAuthorizationInTx,
+  scopeAllows,
+  type WorkflowNodeReference,
+} from './ticket-scope.js'
 import {
   assertManagedTicketStatusTransition,
   type ManagedTicketClaim,
@@ -59,6 +63,7 @@ import {
 } from './ticket-store.js'
 import {
   changedFiles,
+  inspectChangedPathsSecurity,
   isAncestor,
   listCommitsInRange,
   readUnifiedDiff,
@@ -70,6 +75,12 @@ export interface ExecuteGateOutcome {
   readonly tickResult?: ManagedTicketTickResult
   readonly reconfirmedCommit: boolean
   readonly verifyReworkDelta: number
+  readonly normalizedHead?: {
+    readonly previousHeadSha: string
+    readonly newHeadSha: string
+    readonly treeSha: string
+    readonly repairs: readonly string[]
+  }
   readonly autoExpandExecuteScope: {
     readonly paths: readonly string[]
     readonly reason: string
@@ -154,7 +165,7 @@ export async function validateExecuteStageResult(input: {
       : failed
   }
 
-  const resolvedCommit = await resolveCommit(claim.task.worktree_path, effectiveResult.commit)
+  let resolvedCommit = await resolveCommit(claim.task.worktree_path, effectiveResult.commit)
   const confirmedRecovery =
     recovery?.worktreeState === 'committed' && recovery.inputCommit !== recovery.previousInputCommit
   const verifyFailure = pendingVerifyRework
@@ -375,7 +386,31 @@ export async function validateExecuteStageResult(input: {
           })
         : failed
     }
-    const outside = changed.value.filter(
+    const security = await inspectChangedPathsSecurity(
+      claim.task.worktree_path,
+      changed.value,
+      after.head,
+    )
+    if (!security.ok) {
+      const failed = await failStage(
+        claim,
+        stageId,
+        'SCOPE_VIOLATION',
+        stageUsage,
+        true,
+        security.error.detail,
+      )
+      return failed.ok
+        ? ok({
+            tickResult: failed.value,
+            reconfirmedCommit: false,
+            verifyReworkDelta: 0,
+            autoExpandExecuteScope: null,
+          })
+        : failed
+    }
+    const effectiveChangedPaths = security.value.effectivePaths
+    const outside = effectiveChangedPaths.filter(
       (path) => !workflowNode.scope_paths.some((scope) => scopeAllows(scope, path)),
     )
     if (outside.length > 0) {
@@ -394,25 +429,25 @@ export async function validateExecuteStageResult(input: {
           (path) =>
             isSupportingOnlyPath(path) || reviewFindingPaths.some((ref) => scopeAllows(ref, path)),
         )
-      const delegatedScopeAuthorized =
-        !allAllowableAutoExpand &&
-        allWithinWorkflow &&
-        !hitsProtected &&
-        repoBinding?.autonomy_preset === 'high_autonomy' &&
-        hasDelegatedScopeExpansionAuthority(
-          claim.task.repo_id,
-          outside,
-          new Date().toISOString(),
-          await asRole('keel_control', (c) => listDelegationPoliciesInTx(c, claim.task.repo_id)),
-        )
-      if (allAllowableAutoExpand || delegatedScopeAuthorized) {
+      const authorityVerdict = allAllowableAutoExpand
+        ? null
+        : await asRole('keel_control', (c) =>
+            evaluateAutoScopeExpansionAuthorizationInTx(c, {
+              task: claim.task,
+              workflowNode,
+              repoBinding,
+              candidatePaths: effectiveChangedPaths,
+              now: new Date().toISOString(),
+            }),
+          )
+      if (allAllowableAutoExpand || authorityVerdict?.allowed === true) {
         autoExpandExecuteScope = {
           paths: outside,
           reason: allAllowableAutoExpand
             ? outside.every((path) => isSupportingOnlyPath(path))
               ? 'supporting_only_auto_expand'
               : 'review_finding_auto_expand'
-            : 'delegated_policy_auto_expand',
+            : (authorityVerdict?.reason ?? 'delegated_policy_auto_expand'),
         }
       } else {
         const failed = await failStage(
@@ -443,12 +478,10 @@ export async function validateExecuteStageResult(input: {
     }
   }
 
+  let normalizedHead: ExecuteGateOutcome['normalizedHead']
   if (Object.keys(repoCommitPolicy).length > 0 && !reconfirmedCommit) {
-    const commits = await listCommitsInRange(
-      claim.task.worktree_path,
-      recovery?.previousInputCommit ?? inputCommit,
-      resolvedCommit,
-    )
+    const commitBase = recovery?.previousInputCommit ?? inputCommit
+    const commits = await listCommitsInRange(claim.task.worktree_path, commitBase, resolvedCommit)
     if (!commits.ok) {
       const failed = await failStage(
         claim,
@@ -467,12 +500,61 @@ export async function validateExecuteStageResult(input: {
           })
         : failed
     }
-    const policyCheck = validateManagedCommitList(repoCommitPolicy, commits.value)
+    let policyCheck = validateManagedCommitList(repoCommitPolicy, commits.value)
+    if (!policyCheck.ok && repoBinding?.autonomy_preset === 'high_autonomy') {
+      const repaired = await tryAutoNormalizeBranchCommitsMetadata({
+        worktreePath: claim.task.worktree_path,
+        baseCommit: commitBase,
+        headCommit: resolvedCommit,
+        policy: repoCommitPolicy,
+        commits: commits.value,
+        defaultScope: repoBinding.default_scope_paths?.[0] ?? null,
+      })
+      if (repaired.ok && repaired.value.repaired) {
+        const previousHeadSha = resolvedCommit
+        resolvedCommit = repaired.value.newHeadSha
+        normalizedHead = {
+          previousHeadSha,
+          newHeadSha: repaired.value.newHeadSha,
+          treeSha: repaired.value.treeSha,
+          repairs: repaired.value.repairs,
+        }
+        await asRole('keel_control', (c) =>
+          ticketEvent(c, claim.task.id, 'ManagedTicketCommitMetadataNormalized', {
+            stageId,
+            previousHeadSha,
+            newHeadSha: repaired.value.repaired ? repaired.value.newHeadSha : resolvedCommit,
+            treeSha: repaired.value.repaired ? repaired.value.treeSha : null,
+            repairs: repaired.value.repaired ? repaired.value.repairs : [],
+          }),
+        )
+        const reloaded = await listCommitsInRange(
+          claim.task.worktree_path,
+          commitBase,
+          resolvedCommit,
+        )
+        if (reloaded.ok) {
+          policyCheck = validateManagedCommitList(repoCommitPolicy, reloaded.value)
+        }
+      }
+    }
     if (!policyCheck.ok) {
-      if (
-        claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT &&
-        claim.attempt + 1 < claim.task.max_attempts
-      ) {
+      const highAutonomy = repoBinding?.autonomy_preset === 'high_autonomy'
+      const commitPolicySig = sha256CanonicalJson({
+        commits: commits.value.map((entry) => `${entry.subject}\n${entry.body}`.trim()),
+        detail: policyCheck.error.detail,
+      })
+      const priorCommitPolicy = [...previous]
+        .reverse()
+        .find((record) => record.error === 'COMMIT_POLICY_VIOLATION')
+      const repeatedCommitPolicy =
+        priorCommitPolicy !== undefined &&
+        objectRecord(priorCommitPolicy.evidence)?.commit_policy_signature === commitPolicySig
+      const canReworkCommitPolicy = highAutonomy
+        ? !repeatedCommitPolicy && claim.attempt < claim.task.max_attempts
+        : claim.task.rework_count < MANAGED_TICKET_REWORK_LIMIT &&
+          claim.attempt + 1 < claim.task.max_attempts
+      if (canReworkCommitPolicy) {
         const handoffPatch = buildReworkHandoffPatch(
           {
             kind: 'commit_policy',
@@ -494,7 +576,18 @@ export async function validateExecuteStageResult(input: {
             },
           },
         )
+        const stageEvidence = { ...evidence, commit_policy_signature: commitPolicySig }
         const persisted = await withManagedTicketClaim(claim, async (c) => {
+          if (highAutonomy) {
+            const budgetCheck = await checkHighAutonomyRootBudgetInTx(c, {
+              taskId: claim.task.id,
+              repoId: claim.task.repo_id,
+              now: new Date().toISOString(),
+            })
+            if (!budgetCheck.allowed) {
+              return { paused: true as const, code: budgetCheck.code, detail: budgetCheck.detail }
+            }
+          }
           await c.query(
             `UPDATE managed_ticket_stage
              SET status='REWORK',output_commit=$2,output_digest=$3,
@@ -505,9 +598,9 @@ export async function validateExecuteStageResult(input: {
               stageId,
               resolvedCommit,
               sha256CanonicalJson(result),
-              sha256CanonicalJson(evidence),
+              sha256CanonicalJson(stageEvidence),
               JSON.stringify(result),
-              JSON.stringify(evidence),
+              JSON.stringify(stageEvidence),
               JSON.stringify(stageUsage),
             ],
           )
@@ -515,6 +608,7 @@ export async function validateExecuteStageResult(input: {
           await c.query(
             `UPDATE managed_ticket_task
              SET status='READY',current_stage='execute',rework_count=rework_count+1,
+                 max_attempts=CASE WHEN $4::boolean AND max_attempts >= 12 THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
                  lease_token=NULL,lease_until=NULL,last_error=$2,
                  handoff=COALESCE(handoff,'{}'::jsonb) || $3::jsonb,
                  updated_at=now()
@@ -523,6 +617,7 @@ export async function validateExecuteStageResult(input: {
               claim.task.id,
               `COMMIT_POLICY_VIOLATION: ${policyCheck.error.detail}`,
               JSON.stringify(handoffPatch),
+              highAutonomy,
             ],
           )
           await ticketEvent(c, claim.task.id, 'ManagedTicketReworkRequested', {
@@ -532,8 +627,27 @@ export async function validateExecuteStageResult(input: {
             detail: policyCheck.error.detail,
             reworkCount: claim.task.rework_count + 1,
           })
+          return { paused: false as const }
         })
         if (!persisted.ok) return persisted
+        if (persisted.value.paused) {
+          const failed = await failStage(
+            claim,
+            stageId,
+            persisted.value.code,
+            stageUsage,
+            true,
+            persisted.value.detail,
+          )
+          return failed.ok
+            ? ok({
+                tickResult: failed.value,
+                reconfirmedCommit: false,
+                verifyReworkDelta: 0,
+                autoExpandExecuteScope: null,
+              })
+            : failed
+        }
         return ok({
           tickResult: { taskId: claim.task.id, status: 'READY', stage: 'execute' },
           reconfirmedCommit: false,
@@ -589,7 +703,12 @@ export async function validateExecuteStageResult(input: {
     }
   }
 
-  return ok({ reconfirmedCommit, verifyReworkDelta, autoExpandExecuteScope })
+  return ok({
+    reconfirmedCommit,
+    verifyReworkDelta,
+    autoExpandExecuteScope,
+    ...(normalizedHead === undefined ? {} : { normalizedHead }),
+  })
 }
 
 /** 校验并处理 `review` 阶段输出（含红线加审 multi-pass 调度与 `review_gate` 证据）。 */
@@ -872,6 +991,7 @@ export async function validateReviewStageResult(input: {
           try {
             elevatedOutcome = await stageWorker.run({
               ...stageInput,
+              resume_session_ref: undefined,
               attempt_id:
                 elevatedAttempt === 1
                   ? `${stageId}:elevated:${pass}`

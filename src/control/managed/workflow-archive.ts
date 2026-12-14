@@ -24,6 +24,10 @@ import {
 } from './check-reconcile.js'
 import { listCheckEvidence, listCheckEvidenceInTx } from './check-store.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
+import {
+  readLatestObligationLedgerInTx,
+  recordObligationEvidenceInTx,
+} from './requirement-obligations.js'
 import { buildTicketPackageForNode } from './route-protocol.js'
 import { createManagedTicketTaskFromPackage } from './ticket-context.js'
 import { stageGateDigest } from './ticket-protocol.js'
@@ -385,6 +389,15 @@ export async function materializeOneNode(
           [created.value, JSON.stringify(boundRow.inheritance)],
         )
       }
+      const initialLedger = await readLatestObligationLedgerInTx(c, claim.workflow.id)
+      if (initialLedger !== null) {
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET handoff = COALESCE(handoff, '{}'::jsonb) || jsonb_build_object('requirement_ledger_revision', $2::int)
+           WHERE id=$1`,
+          [created.value, initialLedger.ledger_revision],
+        )
+      }
       await attachNodeTicket(c, node.id, {
         task_id: created.value,
         base_commit: resolvedBaselineCommit,
@@ -447,36 +460,58 @@ export async function syncNodeFromTicket(
     if (lease.rowCount !== 1) return err(makeError('CONFLICT', '无法确认节点同步的 workflow lease'))
     const mapped = nodeStatusForTicket(ticket)
     if (locked.status === 'FAILED' && mapped.status !== 'READY') {
-      if (locked.last_error?.startsWith('CHECK_FAILED:') !== true) return ok(locked)
-      const hasCiReworkRecovery =
-        ['WAITING_HUMAN', 'WAITING_GATEWAY', 'PR_OPENED', 'CHECKING', 'PR_READY'].includes(
-          ticket.status,
-        ) &&
-        (
-          await c.query(
-            `SELECT seq FROM managed_ticket_event WHERE task_id=$1
-               AND type IN (
-                 'ManagedCiReworkRequested',
-                 'ManagedCiReworkEscalated',
-                 'ManagedHeadDriftAdopted',
-                 'ManagedHeadDriftRejected',
-                 'ManagedBranchSyncReverifyRequested'
-               )
-             LIMIT 1`,
-            [ticket.id],
-          )
-        ).rowCount === 1
-      const hasPendingReobserve =
-        (ticket.status === 'CHECKING' || ticket.status === 'PR_READY') &&
-        (
-          await c.query(
-            `SELECT id FROM managed_check_target WHERE task_id=$1
-               AND reobserve_deadline_at IS NOT NULL AND status IN ('CHECKING','READY')`,
-            [ticket.id],
-          )
-        ).rowCount === 1
-      if (!hasCiReworkRecovery && !hasPendingReobserve) return ok(locked)
-      await setNodeStatus(c, nodeId, 'READY', { lastError: null })
+      const errText = locked.last_error ?? ''
+      const isActionGatewayRecoverable =
+        (errText.startsWith('ACTION_UNCERTAIN:') ||
+          errText.startsWith('ORPHANED_GATEWAY_WAIT:') ||
+          errText.startsWith('ACTION_FAILED:')) &&
+        [
+          'WAITING_GATEWAY',
+          'MERGING',
+          'PR_OPENED',
+          'CHECKING',
+          'PR_READY',
+          'MERGED',
+          'DONE',
+        ].includes(ticket.status)
+      if (mapped.status === 'PR_READY' && !errText.startsWith('archive ')) {
+        // 子票已达到可归档终局态（DONE / MERGED / 非 merged 目标 PR_READY）：满足 node_guard 后步进到 PR_READY
+        await setNodeStatus(c, nodeId, 'READY', { lastError: null })
+      } else if (errText.startsWith('CHECK_FAILED:')) {
+        const hasCiReworkRecovery =
+          ['WAITING_HUMAN', 'WAITING_GATEWAY', 'PR_OPENED', 'CHECKING', 'PR_READY'].includes(
+            ticket.status,
+          ) &&
+          (
+            await c.query(
+              `SELECT seq FROM managed_ticket_event WHERE task_id=$1
+                 AND type IN (
+                   'ManagedCiReworkRequested',
+                   'ManagedCiReworkEscalated',
+                   'ManagedHeadDriftAdopted',
+                   'ManagedHeadDriftRejected',
+                   'ManagedBranchSyncReverifyRequested'
+                 )
+               LIMIT 1`,
+              [ticket.id],
+            )
+          ).rowCount === 1
+        const hasPendingReobserve =
+          (ticket.status === 'CHECKING' || ticket.status === 'PR_READY') &&
+          (
+            await c.query(
+              `SELECT id FROM managed_check_target WHERE task_id=$1
+                 AND reobserve_deadline_at IS NOT NULL AND status IN ('CHECKING','READY')`,
+              [ticket.id],
+            )
+          ).rowCount === 1
+        if (!hasCiReworkRecovery && !hasPendingReobserve) return ok(locked)
+        await setNodeStatus(c, nodeId, 'READY', { lastError: null })
+      } else if (isActionGatewayRecoverable) {
+        await setNodeStatus(c, nodeId, 'READY', { lastError: null })
+      } else {
+        return ok(locked)
+      }
     }
     const nextStatus = mapped.status
     if (nextStatus === locked.status) return ok(locked)
@@ -942,11 +977,28 @@ async function archiveNode(
           })
         }
       }
+      const finalOutputCommit =
+        workflow.completion_target === 'merged' && resolvedOutputMergeCommit !== null
+          ? resolvedOutputMergeCommit
+          : head
+      const observedLedgerRevision =
+        typeof handoff.requirement_ledger_revision === 'number' &&
+        Number.isInteger(handoff.requirement_ledger_revision) &&
+        handoff.requirement_ledger_revision >= 1
+          ? handoff.requirement_ledger_revision
+          : 1
+      await recordObligationEvidenceInTx(c, {
+        workflowId: workflow.id,
+        nodeId: node.id,
+        nodeKey: node.node_key,
+        stage: 'archive',
+        commitSha: finalOutputCommit,
+        evidenceDigest: sha256CanonicalJson(evidence),
+        evidenceLedgerRevision: observedLedgerRevision,
+        verifiedAt: new Date().toISOString(),
+      })
       await setNodeStatus(c, node.id, 'ARCHIVED', {
-        outputCommit:
-          workflow.completion_target === 'merged' && resolvedOutputMergeCommit !== null
-            ? resolvedOutputMergeCommit
-            : head,
+        outputCommit: finalOutputCommit,
         lastError: null,
       })
       await workflowEvent(c, workflow.id, 'ManagedWorkflowNodeArchived', {
@@ -1020,6 +1072,81 @@ export async function reconcileWorkflowNodes(
         })
         if (!failed.ok) return failed
       }
+    } else if (
+      (synced.value?.status === 'CANCELLED' || node.status === 'CANCELLED') &&
+      node.ticket_task_id !== null &&
+      pullRequests !== undefined
+    ) {
+      const taskId = node.ticket_task_id
+      const pendingReceipt = await asRole('keel_control', async (c) => {
+        const taskRes = await c.query<{ handoff: Record<string, unknown> | null }>(
+          'SELECT handoff FROM managed_ticket_task WHERE id=$1',
+          [taskId],
+        )
+        const rejection = taskRes.rows[0]?.handoff?.pr_decision_rejection as
+          | {
+              readonly pr_number?: number
+              readonly head_sha?: string
+              readonly actor_id?: string
+            }
+          | undefined
+        if (
+          rejection === undefined ||
+          typeof rejection.pr_number !== 'number' ||
+          typeof rejection.head_sha !== 'string'
+        ) {
+          return null
+        }
+        const closedEv = await c.query(
+          `SELECT 1 FROM managed_ticket_event
+           WHERE task_id=$1
+             AND type='ManagedPrClosedOnReject'
+             AND (payload->>'prNumber')::int=$2
+             AND payload->>'headSha'=$3
+           LIMIT 1`,
+          [taskId, rejection.pr_number, rejection.head_sha],
+        )
+        if (closedEv.rowCount === 1) return null
+        return {
+          taskId,
+          prNumber: rejection.pr_number,
+          headSha: rejection.head_sha,
+          actorId: typeof rejection.actor_id === 'string' ? rejection.actor_id : 'local-operator',
+        }
+      })
+      if (pendingReceipt !== null) {
+        const evidences = await listCheckEvidence({ taskId: pendingReceipt.taskId })
+        const target =
+          evidences.find((e) => e.target.pr_number === pendingReceipt.prNumber)?.target ??
+          evidences[0]?.target
+        if (target !== undefined) {
+          const observed = await observeBoundPullRequest(target, pullRequests, {
+            allowMergedHeadMismatch: true,
+          })
+          if (observed.ok && observed.value.disposition === 'CLOSED_UNMERGED') {
+            const recorded = await withManagedWorkflowClaim(claim, async (c) => {
+              const dup = await c.query(
+                `SELECT 1 FROM managed_ticket_event
+                 WHERE task_id=$1
+                   AND type='ManagedPrClosedOnReject'
+                   AND (payload->>'prNumber')::int=$2
+                   AND payload->>'headSha'=$3
+                 LIMIT 1`,
+                [pendingReceipt.taskId, pendingReceipt.prNumber, pendingReceipt.headSha],
+              )
+              if (dup.rowCount === 0) {
+                await ticketEvent(c, pendingReceipt.taskId, 'ManagedPrClosedOnReject', {
+                  prNumber: pendingReceipt.prNumber,
+                  headSha: pendingReceipt.headSha,
+                  actorId: pendingReceipt.actorId,
+                  reconciled: true,
+                })
+              }
+            })
+            if (!recorded.ok) return recorded
+          }
+        }
+      }
     }
   }
   return ok(undefined)
@@ -1036,7 +1163,9 @@ export function summarizeWorkflowNodes(nodes: readonly ManagedWorkflowNode[]): {
   if (nodes.length === 0) return result('PAUSED', 'workflow 当前图没有节点')
   if (nodes.every((node) => node.status === 'ARCHIVED')) return result('DONE')
   const hasReady =
-    nodes.some((node) => node.status === 'READY' || node.status === 'RUNNING') ||
+    nodes.some(
+      (node) => node.status === 'READY' || node.status === 'RUNNING' || node.status === 'PR_READY',
+    ) ||
     nodes.some(
       (node) => node.status === 'PENDING' && node.ticket_task_id === null && depsDone(nodes, node),
     )
@@ -1045,6 +1174,7 @@ export function summarizeWorkflowNodes(nodes: readonly ManagedWorkflowNode[]): {
   if (nodes.some((node) => node.status === 'WAITING_GATEWAY')) return result('WAITING_GATEWAY')
   const failed = nodes.find((node) => node.status === 'FAILED')
   if (failed !== undefined) return result('PAUSED', failed.last_error)
-  if (nodes.some((node) => node.status === 'CANCELLED')) return result('CANCELLED')
+  const cancelled = nodes.find((node) => node.status === 'CANCELLED')
+  if (cancelled !== undefined) return result('CANCELLED', cancelled.last_error)
   return result('PAUSED', 'workflow 有未归档节点但没有可调度节点')
 }

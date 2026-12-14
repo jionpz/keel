@@ -30,6 +30,8 @@ export interface BuildHighAutonomyPolicyInput {
   readonly maxAttempts?: number
   readonly maxTokens?: number
   readonly maxCostUsd?: number
+  /** 仅在所有者显式要求限制本地内部规则影响资源数时传入；缺省不设代理人数上限。 */
+  readonly maxLocalAffectedResources?: number
 }
 
 /**
@@ -39,9 +41,17 @@ export interface BuildHighAutonomyPolicyInput {
 export function buildHighAutonomyDelegationPolicy(
   input: BuildHighAutonomyPolicyInput,
 ): DelegationPolicyVersion {
-  const maxAttempts = input.maxAttempts ?? HIGH_AUTONOMY_MAX_ATTEMPTS
-  const maxTokens = input.maxTokens ?? HIGH_AUTONOMY_MAX_TOKENS
-  const maxCostUsd = input.maxCostUsd ?? HIGH_AUTONOMY_MAX_COST_USD
+  const attemptBudgetLimits =
+    input.maxAttempts === undefined ? {} : { max_attempts: input.maxAttempts }
+  const fullBudgetLimits = {
+    ...attemptBudgetLimits,
+    ...(input.maxTokens === undefined ? {} : { max_tokens: input.maxTokens }),
+    ...(input.maxCostUsd === undefined ? {} : { max_cost_usd: input.maxCostUsd }),
+  }
+  const localResourceLimit =
+    input.maxLocalAffectedResources === undefined
+      ? {}
+      : { max_affected_resources: input.maxLocalAffectedResources }
   const requiredChecks = [...new Set(input.requiredChecks ?? [])]
 
   return {
@@ -65,13 +75,9 @@ export function buildHighAutonomyDelegationPolicy(
         impact_limits: {
           environments: ['local', 'test', 'staging'],
           reversibilities: ['reversible'],
-          max_affected_resources: 64,
+          ...localResourceLimit,
         },
-        budget_limits: {
-          max_attempts: maxAttempts,
-          max_tokens: maxTokens,
-          max_cost_usd: maxCostUsd,
-        },
+        budget_limits: fullBudgetLimits,
         required_evidence: [],
         required_checks: [],
         mode: 'delegated',
@@ -86,11 +92,9 @@ export function buildHighAutonomyDelegationPolicy(
         impact_limits: {
           environments: ['local', 'test'],
           reversibilities: ['reversible', 'partially_reversible'],
-          max_affected_resources: 32,
+          ...localResourceLimit,
         },
-        budget_limits: {
-          max_attempts: maxAttempts,
-        },
+        budget_limits: attemptBudgetLimits,
         required_evidence: [],
         required_checks: [],
         mode: 'delegated',
@@ -105,11 +109,9 @@ export function buildHighAutonomyDelegationPolicy(
         impact_limits: {
           environments: ['local', 'test'],
           reversibilities: ['reversible'],
-          max_affected_resources: 8,
+          ...localResourceLimit,
         },
-        budget_limits: {
-          max_attempts: maxAttempts,
-        },
+        budget_limits: attemptBudgetLimits,
         required_evidence: [],
         required_checks: [],
         mode: 'delegated',
@@ -124,13 +126,9 @@ export function buildHighAutonomyDelegationPolicy(
         impact_limits: {
           environments: ['local', 'test', 'staging'],
           reversibilities: ['reversible', 'partially_reversible'],
-          max_affected_resources: 16,
+          ...localResourceLimit,
         },
-        budget_limits: {
-          max_attempts: maxAttempts,
-          max_tokens: maxTokens,
-          max_cost_usd: maxCostUsd,
-        },
+        budget_limits: fullBudgetLimits,
         required_evidence: [],
         required_checks: [],
         mode: 'delegated',
@@ -147,11 +145,7 @@ export function buildHighAutonomyDelegationPolicy(
           reversibilities: ['reversible'],
           max_affected_resources: 8,
         },
-        budget_limits: {
-          max_attempts: maxAttempts,
-          max_tokens: maxTokens,
-          max_cost_usd: maxCostUsd,
-        },
+        budget_limits: fullBudgetLimits,
         required_evidence: ['diff', 'verify', 'review'],
         required_checks: requiredChecks,
         mode: 'delegated',
@@ -168,11 +162,7 @@ export function buildHighAutonomyDelegationPolicy(
           reversibilities: ['reversible', 'partially_reversible'],
           max_affected_resources: 4,
         },
-        budget_limits: {
-          max_attempts: maxAttempts,
-          max_tokens: maxTokens,
-          max_cost_usd: maxCostUsd,
-        },
+        budget_limits: fullBudgetLimits,
         required_evidence: ['diff', 'verify', 'review', 'checks'],
         required_checks: requiredChecks,
         mode: 'delegated',
@@ -192,6 +182,7 @@ export interface PublishHighAutonomyPolicyInput {
   readonly maxAttempts?: number
   readonly maxTokens?: number
   readonly maxCostUsd?: number
+  readonly maxLocalAffectedResources?: number
 }
 
 /** 按仓库绑定信息发布或滚动升级高自治预设 `DelegationPolicyVersion`。 */
@@ -242,6 +233,9 @@ export async function publishHighAutonomyPolicy(
     ...(input.maxAttempts === undefined ? {} : { maxAttempts: input.maxAttempts }),
     ...(input.maxTokens === undefined ? {} : { maxTokens: input.maxTokens }),
     ...(input.maxCostUsd === undefined ? {} : { maxCostUsd: input.maxCostUsd }),
+    ...(input.maxLocalAffectedResources === undefined
+      ? {}
+      : { maxLocalAffectedResources: input.maxLocalAffectedResources }),
   })
 
   return publishDelegationPolicy(policy, input.owner, input.now)

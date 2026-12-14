@@ -10,13 +10,8 @@ export const inspectInput = z.strictObject({
   view: z.enum(['state', 'checks']).optional(),
 })
 
-const USAGE = 'keel work inspect <ref> [--json] [--view state|checks]'
-const HELP = `${USAGE}
-
-  <ref>   ${WORK_REF_DESCRIPTION}
-  --view  state 返回 PR 状态；checks 同时返回状态、head SHA 和必需检查的 check run 与 commit status 证据。省略时包含 managed 工作项。
-  --json  输出紧凑 JSON（默认）
-`
+const USAGE = 'keel inspect <ref> [-v|--view state|checks] [--json]'
+const HELP = `${USAGE}\nref: ${WORK_REF_DESCRIPTION}\nview: state (disposition) | checks (disposition, head SHA, check runs & commit statuses).\n`
 
 export function invalidInspectInput(): Extract<InspectWorkResult, { ok: false }> {
   return {
@@ -45,7 +40,7 @@ export async function workMain(args: readonly string[]): Promise<void> {
       const { positionals, values } = parseArgs({
         args: args.slice(1),
         allowPositionals: true,
-        options: { json: { type: 'boolean' }, view: { type: 'string' } },
+        options: { json: { type: 'boolean' }, view: { type: 'string', short: 'v' } },
       })
       if (positionals.length === 1)
         input = inspectInput.safeParse({ ref: positionals[0], view: values.view }).data

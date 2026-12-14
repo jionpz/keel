@@ -75,7 +75,7 @@
           "impact_limits": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["environments", "reversibilities", "max_affected_resources"],
+            "required": ["environments", "reversibilities"],
             "properties": {
               "environments": {
                 "type": "array",
@@ -89,7 +89,7 @@
                 "uniqueItems": true,
                 "items": {"enum": ["reversible", "partially_reversible", "irreversible"]}
               },
-              "max_affected_resources": {"type": "integer", "minimum": 1, "maximum": 64}
+              "max_affected_resources": {"type": "integer", "minimum": 1, "maximum": 10000}
             }
           },
           "budget_limits": {

@@ -58,6 +58,7 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
       )
       expect(lines.join('\n')).toContain('ready:')
       expect(lines.join('\n')).toContain('production_issue_merges: on_time_unattended=')
+      expect(lines.join('\n')).toContain('original_issues: all_due=')
       expect(lines.join('\n')).toContain('scope=per_completion_target')
       expect(lines.join('\n')).toContain('#11 blocked issue [等待前置关闭 blockers=#9]')
 
@@ -78,6 +79,12 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
           human_confirmed_decisions: number
           uncertain_or_failed_actions: number
         }
+        autonomy?: {
+          original_issue_delivery?: {
+            intake_reconciliation: { blocked_dependency_observed: number }
+            all_original_issues: { due_issues: number }
+          }
+        }
       }
       expect(parsed.repo.id).toBe(repoId)
       expect(parsed.repo.ingress_engine).toBe('managed')
@@ -94,6 +101,10 @@ describe('keel status --repo（只读队列与接入可见性）', () => {
         human_confirmed_decisions: 0,
         uncertain_or_failed_actions: 0,
       })
+      expect(parsed.autonomy?.original_issue_delivery?.all_original_issues.due_issues).toBe(1)
+      expect(
+        parsed.autonomy?.original_issue_delivery?.intake_reconciliation.blocked_dependency_observed,
+      ).toBe(1)
     } finally {
       spy.mockRestore()
     }

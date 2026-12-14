@@ -467,4 +467,32 @@ describe('JT-07 doctor', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('#487：使用 codex 且委托策略缺少 max_tokens 时给出 budget-observability 提示，已配 max_tokens 则不误报', async () => {
+    const warnReport = await collectDoctorReport(
+      'codex',
+      deps({
+        budgetPolicyRepos: async () => [
+          { remote_url: 'https://github.com/acme/sub.git', max_cost_usd: null, max_tokens: null },
+        ],
+      }),
+    )
+    expect(warnReport.ok).toBe(true)
+    expect(warnReport.warnings.join('\n')).toContain('[budget-observability]')
+
+    const okReport = await collectDoctorReport(
+      'codex',
+      deps({
+        budgetPolicyRepos: async () => [
+          {
+            remote_url: 'https://github.com/acme/sub.git',
+            max_cost_usd: null,
+            max_tokens: 500_000,
+          },
+        ],
+      }),
+    )
+    expect(okReport.ok).toBe(true)
+    expect(okReport.warnings.join('\n')).not.toContain('[budget-observability]')
+  })
 })

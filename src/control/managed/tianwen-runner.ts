@@ -180,6 +180,9 @@ export async function runTianwenDecisionWithFailover(
       })
       recordOutcome(outcome)
 
+      const withinCostCap = (costUsd: number): boolean =>
+        input.failoverPolicy.maxCostUsd === null || costUsd < input.failoverPolicy.maxCostUsd
+
       if (outcome.ok) {
         validatedDecision = validateTianwenDecision(outcome.value.output)
         if (validatedDecision.ok) break
@@ -188,7 +191,7 @@ export async function runTianwenDecisionWithFailover(
         const projectedCost = priorCostUsd + roundCostUsd
         if (
           formatRetriesThisTurn < input.failoverPolicy.maxFormatRetriesPerTurn &&
-          projectedCost < input.failoverPolicy.maxCostUsd
+          withinCostCap(projectedCost)
         ) {
           formatRetriesThisTurn++
           switchedFromSet.push(finalSelectedRoute ?? 'primary(schema_retry)')
@@ -210,7 +213,7 @@ export async function runTianwenDecisionWithFailover(
         !hasRouteMeta &&
         isTransientTianwenFailure(category) &&
         profileCursor < authorizedProfiles.length &&
-        projectedCost < input.failoverPolicy.maxCostUsd
+        withinCostCap(projectedCost)
       ) {
         const nextProfile = authorizedProfiles[profileCursor++]
         if (nextProfile !== undefined) {
@@ -228,7 +231,7 @@ export async function runTianwenDecisionWithFailover(
         !hasRouteMeta &&
         category === 'format_or_schema_invalid' &&
         formatRetriesThisTurn < input.failoverPolicy.maxFormatRetriesPerTurn &&
-        projectedCost < input.failoverPolicy.maxCostUsd
+        withinCostCap(projectedCost)
       ) {
         formatRetriesThisTurn++
         switchedFromSet.push(finalSelectedRoute ?? 'primary(protocol_retry)')

@@ -27,6 +27,7 @@ const ROUTE_RULES: readonly {
 export function fixtureRoutePackage(
   overrides: {
     readonly protocolVersion?: '1.0' | '2.0'
+    readonly planningContract?: 'strict' | 'advisory'
     readonly completionTarget?: 'branch_ready' | 'pr_ready' | 'merged'
     readonly archiveGate?: string
     readonly capabilityMode?: PackageCapabilityMode
@@ -37,6 +38,8 @@ export function fixtureRoutePackage(
   } = {},
 ): JstackRoutePackage {
   const protocolVersion = overrides.protocolVersion ?? '1.0'
+  const planningContract = overrides.planningContract
+  const isAdvisory = protocolVersion === '2.0' && planningContract === 'advisory'
   const capabilityMode = overrides.capabilityMode ?? 'legacy'
   const includeMustStop = overrides.includeMustStop ?? capabilityMode !== 'needs-only'
   const includeMustStopSource =
@@ -81,7 +84,10 @@ export function fixtureRoutePackage(
     ...(includeMustStopSource
       ? ([['src/flow/skills/route/must-stop.md', mustStopText]] as Array<[string, string]>)
       : []),
-    ['src/managed/plan.md', instructions.plan],
+    [
+      'src/managed/plan.md'.replace('plan.md', isAdvisory ? 'plan-advisory.md' : 'plan.md'),
+      instructions.plan,
+    ],
     ...TICKET_PROVIDERS.map((provider): [string, string] => [
       provider.provider_path,
       stageText[provider.stage] ?? '',
@@ -93,7 +99,10 @@ export function fixtureRoutePackage(
     ...(protocolVersion === '2.0'
       ? {
           execution_model: 'autonomous_cycle' as const,
-          direct_single_ticket_sizes: ['XS', 'S'] as const,
+          ...(planningContract === undefined ? {} : { planning_contract: planningContract }),
+          direct_single_ticket_sizes: isAdvisory
+            ? (['XS', 'S', 'M', 'L', 'XL'] as const)
+            : (['XS', 'S'] as const),
           obligations: fixtureAutonomousObligations(stageTemplates, completionTarget),
         }
       : {}),
@@ -103,6 +112,7 @@ export function fixtureRoutePackage(
     completion_target: completionTarget,
     route_rules: ROUTE_RULES.map((rule) => ({
       ...rule,
+      ...(isAdvisory ? { min_tickets: 1, max_tickets: 20 } : {}),
       stage_path: ['execute', 'verify', 'review', 'land'],
     })) as JstackRoutePackage['route_rules'],
     stage_templates: stageTemplates,

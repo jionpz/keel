@@ -37,6 +37,7 @@ import {
   changedFiles,
   diffDigest,
   inspectTicketWorktree,
+  isAncestor,
   resolveEffectiveDiffBase,
 } from './ticket-workspace.js'
 
@@ -844,6 +845,27 @@ export async function evaluateAndQueueMergeForReadyTicket(
       )
       if (!governance.ok) return governance
 
+      const verifiedLocalBaseSha = await resolveEffectiveDiffBase(
+        taskPreview.worktree_path,
+        taskPreview,
+        candidate.head_sha,
+      )
+      const candidateBaseIntegrated =
+        candidate.base_sha !== null &&
+        /^[a-f0-9]{40}$/.test(candidate.base_sha) &&
+        (await isAncestor(taskPreview.worktree_path, candidate.base_sha, candidate.head_sha))
+      const liveBaseIntegrated =
+        livePrBaseSha !== null &&
+        /^[a-f0-9]{40}$/.test(livePrBaseSha) &&
+        (await isAncestor(taskPreview.worktree_path, livePrBaseSha, candidate.head_sha))
+      const resolvedEffectiveBaseSha = candidateBaseIntegrated
+        ? candidate.base_sha
+        : liveBaseIntegrated
+          ? livePrBaseSha
+          : /^[a-f0-9]{40}$/.test(verifiedLocalBaseSha)
+            ? verifiedLocalBaseSha
+            : (candidate.base_sha ?? livePrBaseSha)
+
       const now = nowFn()
       const settled = await asRole(
         'keel_control',
@@ -1030,7 +1052,7 @@ export async function evaluateAndQueueMergeForReadyTicket(
             })
           }
 
-          const effectiveBaseSha = candidate.base_sha ?? livePrBaseSha
+          const effectiveBaseSha = resolvedEffectiveBaseSha
           const slot = await acquireMergeQueueSlotInTx(c, {
             repoId: task.repo_id,
             baseBranch: repo.default_branch,

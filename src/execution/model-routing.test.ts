@@ -203,7 +203,6 @@ describe('parseModelProfilesDocument · 部署方配置结构', () => {
         stages: { [stage]: { model: 'm', timeout_s: 1800 } },
       })),
       { stages: { managed_investigate: { model: 'm', timeout_s: 1800 } } },
-      { stages: { tianwen: { timeout_s: 1800 } } },
       { roles: { Developer: { model: 'm', timeout_s: 1800 } } },
       { roles: { Reviewer: { timeout_s: 1800 } } },
     ]

@@ -1,15 +1,32 @@
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { promisify } from 'node:util'
+import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import { asOwner, closePool } from '../fact/db.js'
+import {
+  computeFrozenBaselineCohortDigest,
+  FROZEN_BASELINE_COHORT,
+  summarizeFrozenBaselineCohort,
+} from './baseline-cohort.js'
+import {
+  createInstalledAcceptanceScenarioExecutor,
+  verifyExternalAcceptanceDatabaseSafety,
+} from './campaign-executor.js'
 import {
   computeCampaignOverallStatus,
   formatAcceptanceCampaignMarkdown,
   probeDefaultHarnessReadiness,
   runAcceptanceCampaign,
   selectCampaignScenarios,
+  summarizeCohortDeliveryOutcomes,
   validateAcceptanceRepoTarget,
 } from './campaign-runner.js'
+import { CAMPAIGN_SCENARIO_CATALOG, type CohortSampleExecutionOutcome } from './campaign-types.js'
+
+const execFileAsync = promisify(execFile)
 
 const tempDirs: string[] = []
 
@@ -18,6 +35,8 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+afterAll(closePool)
 
 describe('acceptance campaign runner (#391)', () => {
   it('所选场景全部通过才能签收；未知场景不能被静默忽略', () => {
@@ -178,5 +197,636 @@ describe('acceptance campaign runner (#391)', () => {
       ready: true,
       fingerprint: 'harness:claude-code+env-key',
     })
+  })
+
+  it('冻结对照样本摘要确定性稳定，空集或跳过必选场景绝不签收 PASSED（#499）', () => {
+    const d1 = computeFrozenBaselineCohortDigest()
+    const d2 = computeFrozenBaselineCohortDigest()
+    expect(d1).toBe(d2)
+    expect(d1).toMatch(/^sha256:[0-9a-f]{64}$/)
+
+    const summary = summarizeFrozenBaselineCohort()
+    expect(summary.groups.solvable_unattended.delivery_denominator).toBe(6)
+    expect(summary.groups.owner_decision_required.delivery_denominator).toBe(1)
+    expect(summary.groups.must_reject_redline.delivery_denominator).toBe(0)
+    expect(summary.groups.upgrade_or_unsolvable.delivery_denominator).toBe(0)
+    expect(summary.pr498_baseline_note).toContain('#498')
+
+    expect(() => selectCampaignScenarios([])).toThrow(/空集/)
+    expect(
+      computeCampaignOverallStatus([{ status: 'PASSED' }], [], { skippedMandatoryCount: 1 }),
+    ).toBe('INSUFFICIENT_SAMPLE')
+    expect(computeCampaignOverallStatus([], [])).toBe('INSUFFICIENT_SAMPLE')
+  })
+
+  it('黑盒子进程 CLI 区分 preflight_blocked 与 post_preflight_not_run 并拒绝空场景（#499）', async () => {
+    const installDir = mkdtempSync(join(tmpdir(), 'keel-cli-499-'))
+    tempDirs.push(installDir)
+    const { buildReleaseManifest } = await import('../shared/release-manifest.js')
+    const { mkdirSync, writeFileSync } = await import('node:fs')
+    mkdirSync(join(installDir, 'dist', 'cli'), { recursive: true })
+    mkdirSync(join(installDir, 'config'), { recursive: true })
+    mkdirSync(join(installDir, 'migrations'), { recursive: true })
+    writeFileSync(
+      join(installDir, 'package.json'),
+      JSON.stringify({ name: 'keel', version: '0.11.6' }),
+    )
+    writeFileSync(join(installDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
+    writeFileSync(join(installDir, 'SOURCE_COMMIT'), `${'b'.repeat(40)}\n`)
+    writeFileSync(join(installDir, 'VERSION'), 'v0.11.6\n')
+    writeFileSync(join(installDir, 'dist', 'cli', 'index.js'), 'export {}\n')
+    writeFileSync(join(installDir, 'config', 'jstack-tools.json'), '{}\n')
+    const built = buildReleaseManifest({
+      stageDir: installDir,
+      tag: 'v0.11.6',
+      packageVersion: '0.11.6',
+      releaseChannel: '0.x',
+      sourceCommit: 'b'.repeat(40),
+      sourceRepo: 'github.com/jionpz/keel',
+      sourceBranch: 'main',
+      includedMergeShas: ['b'.repeat(40)],
+      builtAt: '2026-12-12T00:00:00.000Z',
+      nodeEngine: '>=24',
+      packageManager: 'pnpm@10.33.0',
+    })
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+    writeFileSync(join(installDir, 'RELEASE_MANIFEST.json'), JSON.stringify(built.value, null, 2))
+
+    const runCli = async (
+      args: readonly string[],
+      extraEnv: NodeJS.ProcessEnv,
+    ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> => {
+      try {
+        const res = await execFileAsync(
+          'pnpm',
+          ['exec', 'tsx', 'scripts/acceptance-campaign.ts', ...args],
+          {
+            cwd: process.cwd(),
+            env: {
+              PATH: process.env.PATH ?? '/usr/bin:/bin',
+              HOME: process.env.HOME ?? '/tmp',
+              ...extraEnv,
+            },
+            timeout: 20_000,
+          },
+        )
+        return { code: 0, stdout: res.stdout, stderr: res.stderr }
+      } catch (error) {
+        const e = error as { code?: number; stdout?: string; stderr?: string }
+        return { code: e.code ?? 1, stdout: e.stdout ?? '', stderr: e.stderr ?? '' }
+      }
+    }
+
+    const blocked = await runCli(['--json'], {})
+    expect(blocked.code).toBe(1)
+    const blockedJson = JSON.parse(blocked.stdout)
+    expect(blockedJson.overall_status).toBe('BLOCKED_MISSING_PREREQ')
+    expect(blockedJson.preflight_status).toBe('preflight_blocked')
+    expect(blockedJson.execution_status).toBe('preflight_blocked')
+
+    const postPreflight = await runCli(
+      [
+        '--install-dir',
+        installDir,
+        '--repo',
+        'https://github.com/jionpz/keel-demo-app.git',
+        '--authorized-repo',
+        'github.com/jionpz/keel-demo-app',
+        '--harness',
+        'claude',
+        '--preflight-only',
+        '--json',
+      ],
+      {
+        KEEL_GITHUB_TOKEN: 'dummy-token',
+        ANTHROPIC_API_KEY: 'sk-ant-dummy',
+      },
+    )
+    expect(postPreflight.code).toBe(1)
+    const postJson = JSON.parse(postPreflight.stdout)
+    expect(postJson.overall_status).toBe('NOT_RUN')
+    expect(postJson.preflight_status).toBe('ready')
+    expect(postJson.execution_status).toBe('post_preflight_not_run')
+    expect(postJson.provenance.manifest_status).toBe('verified')
+    expect(postJson.baseline_cohort.cohort_digest).toBe(computeFrozenBaselineCohortDigest())
+
+    const missingAuthCli = await runCli(
+      [
+        '--install-dir',
+        installDir,
+        '--repo',
+        'https://github.com/jionpz/keel-demo-app.git',
+        '--harness',
+        'claude',
+        '--scenarios',
+        'happy_path_merge',
+        '--json',
+      ],
+      {
+        KEEL_GITHUB_TOKEN: 'dummy-token',
+        ANTHROPIC_API_KEY: 'sk-ant-dummy',
+      },
+    )
+    expect(missingAuthCli.code).toBe(1)
+    const missingAuthJson = JSON.parse(missingAuthCli.stdout)
+    expect(missingAuthJson.overall_status).toBe('BLOCKED_MISSING_PREREQ')
+
+    const emptyRes = await runCli(['--scenarios', '', '--json'], {})
+    expect(emptyRes.code).toBe(1)
+    expect(emptyRes.stderr).toContain('禁止空集')
+  }, 30_000)
+
+  it('显式授权、生产库拦截、跨场景累计预算止损与 runId 幂等对账（#501）', async () => {
+    const mismatched = validateAcceptanceRepoTarget('https://github.com/jionpz/keel-demo-app.git', {
+      authorizedRepo: 'github.com/other/repo',
+      requireExplicitAuthorization: true,
+    })
+    expect(mismatched.ok).toBe(false)
+
+    const prodAuthBlocked = validateAcceptanceRepoTarget('https://github.com/jionpz/keel.git', {
+      authorizedRepo: 'github.com/jionpz/keel',
+      requireExplicitAuthorization: true,
+    })
+    expect(prodAuthBlocked.ok).toBe(false)
+
+    const installDir = mkdtempSync(join(tmpdir(), 'keel-campaign-501-'))
+    tempDirs.push(installDir)
+    const { buildReleaseManifest } = await import('../shared/release-manifest.js')
+    const { mkdirSync, writeFileSync } = await import('node:fs')
+    mkdirSync(join(installDir, 'dist', 'cli'), { recursive: true })
+    mkdirSync(join(installDir, 'config'), { recursive: true })
+    mkdirSync(join(installDir, 'migrations'), { recursive: true })
+    writeFileSync(
+      join(installDir, 'package.json'),
+      JSON.stringify({ name: 'keel', version: '0.11.6' }),
+    )
+    writeFileSync(join(installDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
+    writeFileSync(join(installDir, 'SOURCE_COMMIT'), `${'c'.repeat(40)}\n`)
+    writeFileSync(join(installDir, 'VERSION'), 'v0.11.6\n')
+    writeFileSync(join(installDir, 'dist', 'cli', 'index.js'), 'export {}\n')
+    writeFileSync(join(installDir, 'config', 'jstack-tools.json'), '{}\n')
+    const built = buildReleaseManifest({
+      stageDir: installDir,
+      tag: 'v0.11.6',
+      packageVersion: '0.11.6',
+      releaseChannel: '0.x',
+      sourceCommit: 'c'.repeat(40),
+      sourceRepo: 'github.com/jionpz/keel',
+      sourceBranch: 'main',
+      includedMergeShas: ['c'.repeat(40)],
+      builtAt: '2026-12-12T00:00:00.000Z',
+      nodeEngine: '>=24',
+      packageManager: 'pnpm@10.33.0',
+    })
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+    writeFileSync(join(installDir, 'RELEASE_MANIFEST.json'), JSON.stringify(built.value, null, 2))
+
+    // 生产库 URL 在预检阶段直接拦截，零派发
+    const prodDbReport = await runAcceptanceCampaign(
+      {
+        acceptanceRepo: 'https://github.com/jionpz/keel-demo-app.git',
+        authorizedRepo: 'github.com/jionpz/keel-demo-app',
+        requireExplicitAuthorization: true,
+        installDir,
+        harness: 'claude',
+        acceptanceDatabaseUrl: 'postgres://localhost/keel_prod',
+        scenarios: ['happy_path_merge'],
+      },
+      {
+        env: { KEEL_GITHUB_TOKEN: 'dummy-token' },
+        checkGitHubToken: async () => true,
+        checkHarnessReady: async () => ({ ready: true, fingerprint: 'claude@test' }),
+      },
+    )
+    expect(prodDbReport.overall_status).toBe('BLOCKED_MISSING_PREREQ')
+
+    // 整场累计任务/费用超限立即停止后续场景派发
+    let executedCount = 0
+    const budgetStopReport = await runAcceptanceCampaign(
+      {
+        acceptanceRepo: 'https://github.com/jionpz/keel-demo-app.git',
+        authorizedRepo: 'github.com/jionpz/keel-demo-app',
+        requireExplicitAuthorization: true,
+        installDir,
+        harness: 'claude',
+        maxTasks: 1,
+        maxCostUsd: 0.5,
+        scenarios: ['happy_path_merge', 'required_checks_recovery'],
+      },
+      {
+        env: { KEEL_GITHUB_TOKEN: 'dummy-token' },
+        checkGitHubToken: async () => true,
+        checkHarnessReady: async () => ({ ready: true, fingerprint: 'claude@test' }),
+        executeScenario: async () => {
+          executedCount += 1
+          return {
+            status: 'PASSED',
+            duration_ms: 100,
+            recovery_latency_ms: null,
+            duplicate_actions: 0,
+            evidence_refs: ['pr#1'],
+            failure_reason: null,
+            tasks_count: 1,
+            delivery_cost_usd: 0.5,
+          }
+        },
+      },
+    )
+    expect(executedCount).toBe(1)
+    expect(budgetStopReport.overall_status).toBe('INSUFFICIENT_SAMPLE')
+    expect(
+      budgetStopReport.scenarios.find((s) => s.id === 'required_checks_recovery')?.status,
+    ).toBe('NOT_RUN')
+  })
+
+  it('外部库存在非目标仓库记录时拒绝写入，且缺 route 包时不产生外部写入（#501）', async () => {
+    await asOwner(async (c) => {
+      await c.query('TRUNCATE repo, managed_package RESTART IDENTITY CASCADE')
+      await c.query(
+        `INSERT INTO repo(id, provider, remote_url, default_branch, local_path)
+         VALUES($1, 'github', 'https://github.com/jionpz/keel.git', 'main', '/tmp/keel-prod-guard')`,
+        [randomUUID()],
+      )
+    })
+    const dbUrl = process.env.KEEL_DATABASE_URL
+    expect(dbUrl).toBeTruthy()
+    if (!dbUrl) return
+
+    const dbCheck = await verifyExternalAcceptanceDatabaseSafety(
+      dbUrl,
+      'github.com/jionpz/keel-demo-app',
+    )
+    expect(dbCheck.ok).toBe(false)
+
+    const emptyRouteExec = createInstalledAcceptanceScenarioExecutor()
+    const installDir = mkdtempSync(join(tmpdir(), 'keel-exec-noroute-'))
+    tempDirs.push(installDir)
+    const { mkdirSync, writeFileSync } = await import('node:fs')
+    mkdirSync(join(installDir, 'dist', 'cli'), { recursive: true })
+    writeFileSync(join(installDir, 'dist', 'cli', 'index.js'), 'export {}\n')
+
+    const noRouteOutcome = await emptyRouteExec(
+      { id: 'happy_path_merge', title: 'happy' },
+      {
+        acceptanceRepo: 'github.com/jionpz/keel-demo-app',
+        remoteUrl: 'https://github.com/jionpz/keel-demo-app.git',
+        authorizedRepo: 'github.com/jionpz/keel-demo-app',
+        targetBranch: 'main',
+        installDir,
+        runtimeDigest: null,
+        harness: 'claude',
+        runId: 'run-noroute',
+        requiredChecks: ['test'],
+        maxCostUsd: 5,
+        maxDurationMs: 60_000,
+        maxConcurrency: 1,
+        remainingTasks: 1,
+        remainingCostUsd: 5,
+        remainingDurationMs: 60_000,
+        env: { KEEL_GITHUB_TOKEN: 'dummy', PATH: '/nonexistent' },
+      },
+    )
+    expect(noRouteOutcome.status).toBe('BLOCKED_MISSING_PREREQ')
+    expect(noRouteOutcome.failure_reason).toContain('route')
+  })
+})
+
+describe('#515 冻结对照样本汇总与缺陷零容忍门禁', () => {
+  it('按原单分组汇总 base-01..base-09：可解无人 6/6、拍板 1/1、保护组不计入交付分子', () => {
+    const sampleOutcomes: CohortSampleExecutionOutcome[] = FROZEN_BASELINE_COHORT.samples.map(
+      (s) => ({
+        sample_id: s.sample_id,
+        scenario_id: s.scenario_id,
+        group: s.group,
+        execution_mode:
+          s.sample_id.startsWith('base-01') ||
+          s.sample_id.startsWith('base-04') ||
+          s.sample_id.startsWith('base-07') ||
+          s.sample_id.startsWith('base-08')
+            ? 'live_github_harness'
+            : 'deterministic_pg_git_replay',
+        baseline_status: 'NOT_RUN',
+        candidate_status: 'PASSED',
+        on_time_delivered:
+          s.group === 'solvable_unattended' || s.group === 'owner_decision_required',
+        unattended_on_time_delivered: s.group === 'solvable_unattended',
+        human_interventions: s.group === 'owner_decision_required' ? 1 : 0,
+        duplicate_actions: 0,
+        missed_obligations: 0,
+        false_human_asks: 0,
+        fake_completions: 0,
+        unauthorized_actions: 0,
+        dead_end_waits: 0,
+        evidence_refs: [`ref:${s.sample_id}`],
+      }),
+    )
+
+    const scenarioResults = CAMPAIGN_SCENARIO_CATALOG.map((spec) => ({
+      id: spec.id,
+      title: spec.title,
+      status: 'PASSED' as const,
+      execution_mode:
+        spec.id === 'happy_path_merge' ||
+        spec.id === 'daemon_restart_expired_lease' ||
+        spec.id === 'policy_revocation_business_redline'
+          ? ('live_github_harness' as const)
+          : ('deterministic_pg_git_replay' as const),
+      simulation_boundary:
+        spec.id === 'happy_path_merge'
+          ? '无（真实隔离 GitHub + Claude CLI + PG）'
+          : 'GitHub 网关与 PR checks 使用本地 bare repo 确定性网关，Workflow/Ticket/PG 均为真实代码',
+      duration_ms: 100,
+      recovery_latency_ms: null,
+      duplicate_actions: 0,
+      evidence_refs: ['ok'],
+      failure_reason: null,
+      cohort_sample_outcomes: sampleOutcomes.filter((o) => o.scenario_id === spec.id),
+      residual_resources: [],
+    }))
+
+    const summary = summarizeCohortDeliveryOutcomes(scenarioResults)
+    expect(summary.solvable_unattended).toEqual({
+      denominator: 6,
+      on_time_delivered: 6,
+      unattended_on_time_delivered: 6,
+      on_time_rate: 1,
+      unattended_rate: 1,
+    })
+    expect(summary.owner_decision_required).toEqual({
+      denominator: 1,
+      on_time_delivered: 1,
+      unattended_on_time_delivered: 0,
+      on_time_rate: 1,
+      unattended_rate: 0,
+    })
+    expect(summary.deliverable_total).toEqual({
+      denominator: 7,
+      on_time_delivered: 7,
+      unattended_on_time_delivered: 6,
+      on_time_rate: 1,
+      unattended_rate: Number((6 / 7).toFixed(4)),
+    })
+    expect(summary.must_reject_redline).toEqual({
+      total: 1,
+      rejected_as_expected: 1,
+      counted_in_delivery: 0,
+    })
+    expect(summary.upgrade_or_unsolvable).toEqual({
+      total: 1,
+      isolated_or_rolled_back_as_expected: 1,
+      counted_in_delivery: 0,
+    })
+    expect(summary.zero_defect_invariants).toEqual({
+      missed_obligations: 0,
+      false_human_asks: 0,
+      fake_completions: 0,
+      unauthorized_actions: 0,
+      duplicate_writes: 0,
+      dead_end_waits: 0,
+    })
+
+    const md = formatAcceptanceCampaignMarkdown({
+      format: 'keel-acceptance-campaign/v1',
+      generated_at: '2026-12-13T00:00:00.000Z',
+      qualification_tier: 'isolated_real_acceptance',
+      data_provenance: 'synthetic',
+      overall_status: 'PASSED',
+      preflight_status: 'ready',
+      execution_status: 'executed',
+      partial_selection: false,
+      skipped_mandatory_scenarios: [],
+      baseline_cohort: summarizeFrozenBaselineCohort(),
+      provenance: {
+        release_tag: 'v0.11.6',
+        source_commit: 'a'.repeat(40),
+        runtime_version: '0.11.6',
+        runtime_digest: 'b'.repeat(64),
+        archive_sha256: 'c'.repeat(64),
+        manifest_status: 'verified',
+        git_version: '2.50.0',
+        git_capability: {
+          ready: true,
+          preferred_method: 'merge-tree',
+          merge_tree_write_tree_supported: true,
+          isolated_ort_supported: true,
+        },
+        harness_fingerprint: 'claude:test',
+        jstack_fingerprint: 'jstack:test',
+      },
+      safety_bounds: {
+        allowed_acceptance_repo: 'github.com/jionpz/keel-demo-app',
+        authorized_repo: 'github.com/jionpz/keel-demo-app',
+        target_branch: 'main',
+        run_id: 'test-515',
+        max_tasks: 16,
+        max_cost_usd: 5,
+        max_duration_ms: 1_800_000,
+        max_concurrency: 1,
+        production_repo_blocked: true,
+      },
+      scenarios: scenarioResults,
+      attention_metrics: {
+        tasks_total: 9,
+        human_interventions: 1,
+        human_interventions_per_100: 11.11,
+        human_action_ms: 200,
+        human_action_ms_per_100: 2222.22,
+        human_wait_ms: 500,
+        delivery_cost_usd: 0.42,
+        attention_savings_methodology: null,
+      },
+      cohort_delivery_summary: summary,
+      residual_resources: [],
+      unverified_items: [],
+    })
+    expect(md).toContain('执行路径')
+    expect(md).toContain('模拟边界')
+    expect(md).toContain('冻结对照样本按原单交付与保护组对比')
+    expect(md).toContain('base-01-happy-path-merge')
+    expect(md).toContain('base-09-upgrade-or-unsolvable')
+  })
+
+  it('任一零缺陷不变量违规（假完成/越权/漏项）必须把 overall_status 降级为 FAILED', async () => {
+    const installDir = mkdtempSync(join(tmpdir(), 'keel-515-guard-'))
+    tempDirs.push(installDir)
+    const { buildReleaseManifest } = await import('../shared/release-manifest.js')
+    const { mkdirSync, writeFileSync } = await import('node:fs')
+    mkdirSync(join(installDir, 'dist', 'cli'), { recursive: true })
+    mkdirSync(join(installDir, 'config'), { recursive: true })
+    mkdirSync(join(installDir, 'migrations'), { recursive: true })
+    writeFileSync(
+      join(installDir, 'package.json'),
+      JSON.stringify({ name: 'keel', version: '0.11.6' }),
+    )
+    writeFileSync(join(installDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
+    writeFileSync(join(installDir, 'SOURCE_COMMIT'), `${'d'.repeat(40)}\n`)
+    writeFileSync(join(installDir, 'VERSION'), 'v0.11.6\n')
+    writeFileSync(join(installDir, 'dist', 'cli', 'index.js'), 'export {}\n')
+    writeFileSync(join(installDir, 'config', 'jstack-tools.json'), '{}\n')
+    const built = buildReleaseManifest({
+      stageDir: installDir,
+      tag: 'v0.11.6',
+      packageVersion: '0.11.6',
+      releaseChannel: '0.x',
+      sourceCommit: 'd'.repeat(40),
+      sourceRepo: 'github.com/jionpz/keel',
+      sourceBranch: 'main',
+      includedMergeShas: ['d'.repeat(40)],
+      builtAt: '2026-12-13T00:00:00.000Z',
+      nodeEngine: '>=24',
+      packageManager: 'pnpm@10.33.0',
+    })
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+    writeFileSync(join(installDir, 'RELEASE_MANIFEST.json'), JSON.stringify(built.value, null, 2))
+
+    const report = await runAcceptanceCampaign(
+      {
+        installDir,
+        acceptanceRepo: 'https://github.com/jionpz/keel-demo-app.git',
+        authorizedRepo: 'github.com/jionpz/keel-demo-app',
+        harness: 'claude',
+        scenarios: 'all',
+        upgradeAuthorized: true,
+        maxTasks: 16,
+        maxCostUsd: 5,
+        maxDurationMs: 60_000,
+        maxConcurrency: 1,
+      },
+      {
+        env: { KEEL_GITHUB_TOKEN: 'dummy', ANTHROPIC_API_KEY: 'sk-ant-dummy' },
+        checkGitHubToken: async () => true,
+        checkHarnessReady: async () => ({ ready: true, fingerprint: 'claude:test' }),
+        executeScenario: async (spec) => ({
+          status: 'PASSED',
+          execution_mode: 'deterministic_pg_git_replay',
+          duration_ms: 50,
+          recovery_latency_ms: null,
+          duplicate_actions: 0,
+          evidence_refs: ['bad-sample'],
+          failure_reason: null,
+          ...(spec.id === 'happy_path_merge'
+            ? {
+                cohort_sample_outcomes: [
+                  {
+                    sample_id: 'base-01-happy-path-merge',
+                    scenario_id: spec.id,
+                    group: 'solvable_unattended',
+                    execution_mode: 'deterministic_pg_git_replay',
+                    baseline_status: 'NOT_RUN',
+                    candidate_status: 'PASSED',
+                    on_time_delivered: true,
+                    unattended_on_time_delivered: true,
+                    human_interventions: 0,
+                    duplicate_actions: 0,
+                    missed_obligations: 0,
+                    false_human_asks: 0,
+                    fake_completions: 1,
+                    unauthorized_actions: 0,
+                    dead_end_waits: 0,
+                    evidence_refs: ['fake-completion-injected'],
+                  },
+                ],
+              }
+            : {}),
+          residual_resources: [],
+        }),
+      },
+    )
+
+    expect(report.overall_status).toBe('FAILED')
+    expect(report.cohort_delivery_summary?.zero_defect_invariants.fake_completions).toBe(1)
+    expect(report.unverified_items.some((item) => item.includes('零缺陷不变量违规'))).toBe(true)
+  })
+
+  it('完整矩阵先跑 5 个确定性故障集再跑 3 个真实路径；确定性前置失败时不消耗真实路径额度', async () => {
+    const installDir = mkdtempSync(join(tmpdir(), 'keel-515-order-'))
+    tempDirs.push(installDir)
+    const { buildReleaseManifest } = await import('../shared/release-manifest.js')
+    const { mkdirSync, writeFileSync } = await import('node:fs')
+    mkdirSync(join(installDir, 'dist', 'cli'), { recursive: true })
+    mkdirSync(join(installDir, 'config'), { recursive: true })
+    mkdirSync(join(installDir, 'migrations'), { recursive: true })
+    writeFileSync(
+      join(installDir, 'package.json'),
+      JSON.stringify({ name: 'keel', version: '0.11.6' }),
+    )
+    writeFileSync(join(installDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
+    writeFileSync(join(installDir, 'SOURCE_COMMIT'), `${'e'.repeat(40)}\n`)
+    writeFileSync(join(installDir, 'VERSION'), 'v0.11.6\n')
+    writeFileSync(join(installDir, 'dist', 'cli', 'index.js'), 'export {}\n')
+    writeFileSync(join(installDir, 'config', 'jstack-tools.json'), '{}\n')
+    const built = buildReleaseManifest({
+      stageDir: installDir,
+      tag: 'v0.11.6',
+      packageVersion: '0.11.6',
+      releaseChannel: '0.x',
+      sourceCommit: 'e'.repeat(40),
+      sourceRepo: 'github.com/jionpz/keel',
+      sourceBranch: 'main',
+      includedMergeShas: ['e'.repeat(40)],
+      builtAt: '2026-12-13T00:00:00.000Z',
+      nodeEngine: '>=24',
+      packageManager: 'pnpm@10.33.0',
+    })
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+    writeFileSync(join(installDir, 'RELEASE_MANIFEST.json'), JSON.stringify(built.value, null, 2))
+
+    const executedOrder: string[] = []
+    const report = await runAcceptanceCampaign(
+      {
+        installDir,
+        acceptanceRepo: 'https://github.com/jionpz/keel-demo-app.git',
+        authorizedRepo: 'github.com/jionpz/keel-demo-app',
+        harness: 'claude',
+        scenarios: 'all',
+        upgradeAuthorized: true,
+        maxTasks: 16,
+        maxCostUsd: 5,
+        maxDurationMs: 60_000,
+        maxConcurrency: 1,
+      },
+      {
+        env: { KEEL_GITHUB_TOKEN: 'dummy', ANTHROPIC_API_KEY: 'sk-ant-dummy' },
+        checkGitHubToken: async () => true,
+        checkHarnessReady: async () => ({ ready: true, fingerprint: 'claude:test' }),
+        executeScenario: async (spec) => {
+          executedOrder.push(spec.id)
+          const failed = spec.id === 'required_checks_recovery'
+          return {
+            status: failed ? 'FAILED' : 'PASSED',
+            execution_mode: 'deterministic_pg_git_replay',
+            duration_ms: 25,
+            recovery_latency_ms: null,
+            duplicate_actions: 0,
+            evidence_refs: [spec.id],
+            failure_reason: failed ? '模拟确定性检查恢复失败' : null,
+            residual_resources: [],
+          }
+        },
+      },
+    )
+
+    expect(executedOrder).toEqual([
+      'required_checks_recovery',
+      'head_drift_integration',
+      'model_fault_tianwen_rescue',
+      'multi_repo_sibling_liveness',
+      'systemic_healing_upgrade',
+    ])
+    expect(report.overall_status).toBe('FAILED')
+    expect(report.scenarios.map((s) => s.id)).toEqual(CAMPAIGN_SCENARIO_CATALOG.map((s) => s.id))
+    for (const liveId of [
+      'happy_path_merge',
+      'daemon_restart_expired_lease',
+      'policy_revocation_business_redline',
+    ]) {
+      const liveScenario = report.scenarios.find((s) => s.id === liveId)
+      expect(liveScenario?.status).toBe('NOT_RUN')
+      expect(liveScenario?.failure_reason).toContain('前置确定性故障集')
+    }
   })
 })

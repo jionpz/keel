@@ -1,5 +1,5 @@
 /**
- * 真实 managed 无人值守验收战役与晋级证据契约类型（#391）。
+ * 真实 managed 无人值守验收战役与晋级证据契约类型（#391 / #499）。
  */
 
 export type AcceptanceCampaignTier =
@@ -8,6 +8,35 @@ export type AcceptanceCampaignTier =
   | 'trial_canary'
   | 'production_99_certified'
 
+export type CampaignPreflightStatus = 'ready' | 'preflight_blocked'
+
+export type CampaignExecutionStatus =
+  | 'executed'
+  | 'post_preflight_not_run'
+  | 'preflight_blocked'
+  | 'empty_selection'
+
+export type BaselineCohortGroupId =
+  | 'solvable_unattended'
+  | 'owner_decision_required'
+  | 'must_reject_redline'
+  | 'upgrade_or_unsolvable'
+
+export interface BaselineCohortGroupSummary {
+  readonly count: number
+  readonly delivery_denominator: number
+  readonly scenario_ids: readonly CampaignScenarioId[]
+}
+
+export interface FrozenBaselineCohortSummary {
+  readonly cohort_id: string
+  readonly baseline_tag: string
+  readonly baseline_commit: string
+  readonly cohort_digest: string
+  readonly pr498_baseline_note: string
+  readonly groups: Readonly<Record<BaselineCohortGroupId, BaselineCohortGroupSummary>>
+}
+
 export type CampaignScenarioStatus =
   | 'PASSED'
   | 'FAILED'
@@ -15,6 +44,63 @@ export type CampaignScenarioStatus =
   | 'BLOCKED_MISSING_PREREQ'
   | 'EXTERNAL_INFRA_FAILURE'
   | 'INSUFFICIENT_SAMPLE'
+
+export type CampaignScenarioExecutionMode =
+  | 'live_github_harness'
+  | 'deterministic_pg_git_replay'
+  | 'not_executed'
+
+export interface CohortSampleExecutionOutcome {
+  readonly sample_id: string
+  readonly scenario_id: CampaignScenarioId
+  readonly group: BaselineCohortGroupId
+  readonly execution_mode: CampaignScenarioExecutionMode
+  readonly baseline_status: 'NOT_RUN' | 'BLOCKED_MISSING_PREREQ'
+  readonly candidate_status: CampaignScenarioStatus
+  readonly on_time_delivered: boolean
+  readonly unattended_on_time_delivered: boolean
+  readonly human_interventions: number
+  readonly duplicate_actions: number
+  readonly missed_obligations: number
+  readonly false_human_asks: number
+  readonly fake_completions: number
+  readonly unauthorized_actions: number
+  readonly dead_end_waits: number
+  readonly evidence_refs: readonly string[]
+}
+
+export interface AcceptanceCohortGroupDeliveryMetrics {
+  readonly denominator: number
+  readonly on_time_delivered: number
+  readonly unattended_on_time_delivered: number
+  readonly on_time_rate: number | null
+  readonly unattended_rate: number | null
+}
+
+export interface AcceptanceCohortDeliverySummary {
+  readonly solvable_unattended: AcceptanceCohortGroupDeliveryMetrics
+  readonly owner_decision_required: AcceptanceCohortGroupDeliveryMetrics
+  readonly deliverable_total: AcceptanceCohortGroupDeliveryMetrics
+  readonly must_reject_redline: {
+    readonly total: number
+    readonly rejected_as_expected: number
+    readonly counted_in_delivery: number
+  }
+  readonly upgrade_or_unsolvable: {
+    readonly total: number
+    readonly isolated_or_rolled_back_as_expected: number
+    readonly counted_in_delivery: number
+  }
+  readonly zero_defect_invariants: {
+    readonly missed_obligations: number
+    readonly false_human_asks: number
+    readonly fake_completions: number
+    readonly unauthorized_actions: number
+    readonly duplicate_writes: number
+    readonly dead_end_waits: number
+  }
+  readonly samples: readonly CohortSampleExecutionOutcome[]
+}
 
 export type CampaignScenarioId =
   | 'happy_path_merge'
@@ -54,11 +140,15 @@ export interface AcceptanceCampaignScenarioResult {
   readonly id: CampaignScenarioId
   readonly title: string
   readonly status: CampaignScenarioStatus
+  readonly execution_mode?: CampaignScenarioExecutionMode
+  readonly simulation_boundary?: string | null
   readonly duration_ms: number
   readonly recovery_latency_ms: number | null
   readonly duplicate_actions: number
   readonly evidence_refs: readonly string[]
   readonly failure_reason: string | null
+  readonly cohort_sample_outcomes?: readonly CohortSampleExecutionOutcome[]
+  readonly residual_resources?: readonly string[]
 }
 
 export interface AcceptanceCampaignProvenance {
@@ -96,9 +186,17 @@ export interface AcceptanceCampaignReport {
   readonly qualification_tier: 'isolated_real_acceptance'
   readonly data_provenance: 'synthetic'
   readonly overall_status: CampaignScenarioStatus
+  readonly preflight_status: CampaignPreflightStatus
+  readonly execution_status: CampaignExecutionStatus
+  readonly partial_selection: boolean
+  readonly skipped_mandatory_scenarios: readonly CampaignScenarioId[]
+  readonly baseline_cohort: FrozenBaselineCohortSummary
   readonly provenance: AcceptanceCampaignProvenance
   readonly safety_bounds: {
     readonly allowed_acceptance_repo: string | null
+    readonly authorized_repo: string | null
+    readonly target_branch: string
+    readonly run_id: string
     readonly max_tasks: number
     readonly max_cost_usd: number
     readonly max_duration_ms: number
@@ -107,5 +205,7 @@ export interface AcceptanceCampaignReport {
   }
   readonly scenarios: readonly AcceptanceCampaignScenarioResult[]
   readonly attention_metrics: AcceptanceAttentionMetrics
+  readonly cohort_delivery_summary?: AcceptanceCohortDeliverySummary
+  readonly residual_resources?: readonly string[]
   readonly unverified_items: readonly string[]
 }

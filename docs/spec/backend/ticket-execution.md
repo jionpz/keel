@@ -75,11 +75,9 @@ baseline、输入 commit、输入摘要、输出摘要、证据摘要、结构�
 已结束的阶段行不可改写。
 
 managed 阶段、天问与路线规划的墙钟上限缺省为 15 分钟。`plan` / `execute` / `verify` /
-`review` / `land` 的上限可以由部署方在模型 profile 的阶段条目里用 `timeout_s` 调整
-（60 到 14400 秒，见 [model-routing.md](./model-routing.md)）；天问固定用缺省值，
-只读调查走自己的 90 秒路径，两者不可配。交给 Harness 的 `limits.wall_clock_s` 与
-本进程强制中断的计时器是同一个数。超时会调用 Harness 的
-`interrupt(..., 'timeout')`，最多等待 5 秒收敛并保留已上报 usage，然后才清理执行环境。
+`review` / `land` / `tianwen` 的上限均可在模型 profile 的阶段条目里用 `timeout_s` 调整
+（60 到 14400 秒，见 [model-routing.md](./model-routing.md)）；只读调查走自己的 90 秒路径。
+所有阶段（含天问）不再强加固定回合数上限（仅以墙钟作单次运行切片边界）；`execute` 阶段上下文直接注入控制面已核实的工作树根目录、当前分支名、HEAD 与干净状态，引导模型跳过首轮冗余目录探测并在读取后直接转入编辑。运行中若出现连续无进展只读探测（尚未编辑且连续 12 轮工作区确认或重复同一读取），适配器流式触发 `RUN_STALLED` 提前收束；超时或停滞后将工作轮次状态（含 `repeated_probe` 类别、轮次与耗时）写入 `work_turn_handoff`，同控制代次下同错误连续 2 次无新提交时标记 `repeated_failure` 优先交天问换策略，并在 `CAP-RESUME` 且工作区/指令版本未漂移时安全复用原生会话（无重复探测停滞前提下，单次平滑回退重建）。交给 Harness 的 `limits.wall_clock_s` 与本进程强制中断的计时器是同一个数。超时会调用 Harness 的 `interrupt(..., 'timeout')`，最多等待 5 秒收敛并保留已上报 usage，然后才清理执行环境。
 
 ticket 与 workflow 的租约由 worker 的最长单次运行派生：
 `max(各阶段上限, 天问的缺省上限) + 5 秒清理等待 + 60 秒余量`，缺省即 965 秒。租约必须
@@ -203,15 +201,15 @@ HEAD 和分支与输入相同，自报的 `worktree_head` 也须一致。失败�
   `decision.kind=recovery` 申请环境恢复决定；缺少独立证据时，任务按约定暂停等待人工。
 - verify 自动返工与定向返工均绑定同一恢复门禁，只允许带有实际代码改动的提交继续；
   确认原提交或空提交会停在 `STAGE_GATE_FAILED`。接纳真实修复时计一轮代码返工，
-  随后在新提交上运行 verify。`rework_count` 与 review 共用三轮上限。
+  随后在新提交上运行 verify。`conservative` 模式下 `rework_count` 与 review 共用三轮上限；
+  `high_autonomy` 模式下按 `diff_digest` 变化与归一化故障签名（及 review 未见过 finding）判定实质进展并核对根工作流所有者硬预算，有新进展且未回滚到已失败快照时可跨过 3 轮上限继续（含独立 `verify`、`commit_policy` 与协议 `1.0`/`2.0`），同故障无进展或 `diff_digest` 震荡立即停止（`REWORK_LIMIT`），且同一提交与同一检查点的连续坏回执不重复自动恢复。
+- `high_autonomy` 下若本地线性提交仅存在可确定规范化的作者身份、空白/全角冒号/大小写或单一可判定 `scope` 标题格式问题，`validateExecuteStageResult` / `verifyWorktreeCommitProvenance` 会通过 `tryAutoNormalizeBranchCommitsMetadata` 保持精确文件树摘要重放提交并记录 `ManagedTicketCommitMetadataNormalized`，随后把 `output_commit` 与下游 `verify`/`review`/`land`/PR 证据精确重绑到新 SHA（若规则相互矛盾或无法唯一确定则诚实失败，不伪造通过）；当 `review` 改动文件超过 20 个时，评审上下文额外生成覆盖 100% 文件的分片清单 `review_diff_segments` 以免大 diff 截断漏审。
 - 暂时的 verify 执行基础设施故障只重试一次原阶段。权限和协议错误直接暂停。重验、
   基础设施重试和定向返工从不可变阶段记录和事件读取额度。重启、`resume`、过期租约
   和重复审批保留已用额度。
 - 远端 PR required checks 明确失败（`PR_CHECKS_FAILED` 且 `failure_kind='CHECK_RED'`）时，
-  在 `MANAGED_TICKET_CI_REWORK_LIMIT`（默认 2 轮）与尝试预算内，Keel 提取脱敏后的 CI
-  失败摘要并自动回流 `execute → verify → review → land`，基于新 `head_sha` 排队新一轮
-  `push_and_pr` 复用原 `ai/*` PR 进行 fast-forward 推送与新 `head_sha` check 观测；
-  达到上限后停留在 `WAITING_HUMAN`（`CI_REWORK_LIMIT`）保留诊断现场等待人工处理。
+  在 `conservative` 模式或显式传入 `ciReworkLimit` 时受 `MANAGED_TICKET_CI_REWORK_LIMIT`（默认 2 轮）约束；
+  在 `high_autonomy` 且未显式覆盖上限时，按归一化 CI 故障签名、失败数量减少/集合缩小、未回滚 `diff_digest` 及根工作流所有者硬预算决定是否继续自动回流 `execute → verify → review → land`，基于新 `head_sha` 排队新一轮 `push_and_pr` 复用原 `ai/*` PR 进行 fast-forward 推送与新 `head_sha` check 观测，无进展/超预算/撤权时停在 `PAUSED`（保留诊断现场；`conservative` 升 `WAITING_HUMAN`）。
 - `facts.verify_failure` 将失败事实交给同提交重验或定向返工。上下文最多带 8 条，
   每条命令保留开头 500 字符，摘录保留末尾 4000 字符，按转义后长度计数并先脱敏。
   阶段记录保留原始失败证据。

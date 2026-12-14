@@ -33,6 +33,11 @@ import {
   readNonBusinessExitState,
 } from './escalation-policy.js'
 import { reconcileTicketHeadDrift } from './head-drift.js'
+import {
+  checkHighAutonomyRootBudgetInTx,
+  evaluateCiReworkProgress,
+  type PriorCiReworkRecord,
+} from './rework-progress.js'
 import { buildReworkHandoffPatch, type CiReworkHandoff } from './ticket-rework.js'
 import { assertManagedTicketStatusTransition, objectRecord, ticketEvent } from './ticket-store.js'
 import {
@@ -264,7 +269,8 @@ async function claimRecoverableTarget(
 export async function recoverFailedPrChecks(
   options: RecoverFailedPrChecksOptions = {},
 ): Promise<Result<RecoverFailedPrChecksResult | null>> {
-  const limit = options.ciReworkLimit ?? MANAGED_TICKET_CI_REWORK_LIMIT
+  const explicitCiLimit = options.ciReworkLimit
+  const limit = explicitCiLimit ?? MANAGED_TICKET_CI_REWORK_LIMIT
   if (!Number.isSafeInteger(limit) || limit < 0)
     return err(makeError('SCHEMA_VIOLATION', 'ciReworkLimit 必须是非负整数'))
   const recoveryLeaseToken = randomUUID()
@@ -277,6 +283,9 @@ export async function recoverFailedPrChecks(
     claimedTargetId = candidate.targetId
 
     const nowFn = options.now ?? (() => new Date().toISOString())
+    const preflightRepoBinding = await getRepoBinding(candidate.task.repo_id)
+    const preflightHighAutonomy =
+      preflightRepoBinding?.autonomy_preset === 'high_autonomy' && explicitCiLimit === undefined
     const previewTarget = await asRole('keel_control', (c) =>
       lockCheckTargetForRecovery(c, candidate.targetId),
     )
@@ -370,7 +379,8 @@ export async function recoverFailedPrChecks(
           if (!synced.ok) return synced
           if (
             synced.value.status === 'synced' ||
-            (synced.value.status === 'conflict' && candidate.ciReworkCount < limit)
+            (synced.value.status === 'conflict' &&
+              (preflightHighAutonomy || candidate.ciReworkCount < limit))
           ) {
             behindSyncedOutcome = synced.value
           }
@@ -629,7 +639,7 @@ export async function recoverFailedPrChecks(
 
     const willRework =
       behindSyncedOutcome === null &&
-      candidate.ciReworkCount < limit &&
+      (preflightHighAutonomy || candidate.ciReworkCount < limit) &&
       candidate.task.attempts < candidate.task.max_attempts
     if (willRework) {
       const worktree = await validateCheckWorktree(candidate.task, previewTarget)
@@ -712,13 +722,90 @@ export async function recoverFailedPrChecks(
       const ciReworkCount = Number(countRow?.count ?? 0)
       const checkedAt = nowFn()
       const failedChecks = await failedChecksForTarget(c, task, target)
+      const repoBinding = await getRepoBinding(task.repo_id, c)
+      const highAutonomy =
+        repoBinding?.autonomy_preset === 'high_autonomy' && explicitCiLimit === undefined
 
       const pureMechanicalSync =
         syncedOutcome !== null &&
         syncedOutcome.status === 'synced' &&
         (target.failure_kind === 'PR_CONFLICT' || isBehindSyncRecovery)
 
-      if ((ciReworkCount < limit || pureMechanicalSync) && task.attempts < task.max_attempts) {
+      let budgetVerdict: Awaited<ReturnType<typeof checkHighAutonomyRootBudgetInTx>> = {
+        allowed: true,
+      }
+      let ciProgress: ReturnType<typeof evaluateCiReworkProgress> | null = null
+      if (highAutonomy) {
+        budgetVerdict = await checkHighAutonomyRootBudgetInTx(c, {
+          taskId: task.id,
+          repoId: task.repo_id,
+          now: checkedAt,
+          requireActiveDelegation: true,
+        })
+        if (budgetVerdict.allowed && !pureMechanicalSync) {
+          const priorEventRows = (
+            await c.query<{ payload: unknown }>(
+              `SELECT payload FROM managed_ticket_event
+               WHERE task_id=$1 AND type='ManagedCiReworkRequested'
+               ORDER BY seq ASC`,
+              [task.id],
+            )
+          ).rows
+          const priorTargetRows = (
+            await c.query<{ diff_digest: string | null }>(
+              `SELECT diff_digest FROM managed_check_target
+               WHERE task_id=$1 AND id<>$2 AND status='FAILED'`,
+              [task.id, target.id],
+            )
+          ).rows
+          const priorFailedDiffDigests = new Set(
+            priorTargetRows
+              .map((row) => row.diff_digest)
+              .filter(
+                (digest): digest is string => typeof digest === 'string' && digest.length > 0,
+              ),
+          )
+          const priorCiEvents: PriorCiReworkRecord[] = priorEventRows.map((row) => {
+            const payload = asRecord(row.payload)
+            return {
+              reason: typeof payload?.reason === 'string' ? payload.reason : null,
+              baseSha: typeof payload?.baseSha === 'string' ? payload.baseSha : null,
+              conflictFiles: Array.isArray(payload?.conflictFiles)
+                ? payload.conflictFiles.filter((f): f is string => typeof f === 'string')
+                : [],
+              failedChecks: Array.isArray(payload?.failedChecks)
+                ? (payload.failedChecks as readonly RequiredCheckFailureSummary[])
+                : [],
+            }
+          })
+          ciProgress = evaluateCiReworkProgress({
+            priorCiEvents,
+            priorFailedDiffDigests,
+            currentDiffDigest: target.diff_digest,
+            failureKind: target.failure_kind ?? 'CHECK_RED',
+            baseSha:
+              syncedOutcome !== null && syncedOutcome.status === 'conflict'
+                ? syncedOutcome.baseSha
+                : (target.base_sha ?? null),
+            conflictFiles:
+              syncedOutcome !== null && syncedOutcome.status === 'conflict'
+                ? syncedOutcome.conflictFiles
+                : [],
+            failedChecks,
+            ciReworkCount,
+            defaultLimit: limit,
+          })
+        }
+      }
+
+      const canContinueCiRework = highAutonomy
+        ? budgetVerdict.allowed &&
+          (pureMechanicalSync || (ciProgress?.progressed ?? false)) &&
+          task.attempts < task.max_attempts
+        : (ciReworkCount < limit || pureMechanicalSync) && task.attempts < task.max_attempts
+      const effectiveLimit = highAutonomy ? Math.max(limit, ciReworkCount + 1) : limit
+
+      if (canContinueCiRework) {
         if (!(await checkAuthorizationAvailable(c, target, task.control_generation, checkedAt)))
           return err(makeError('PERMISSION_DENIED', '原 PR 绑定、授权或控制代次已失效'))
 
@@ -802,7 +889,7 @@ export async function recoverFailedPrChecks(
               `UPDATE managed_ticket_task
                SET status='READY',
                    current_stage='verify',
-                   max_attempts=LEAST(100, max_attempts + 1),
+                   max_attempts=max_attempts + 1,
                    handoff=(COALESCE(handoff,'{}'::jsonb) - 'merge_sync_conflict') || $2::jsonb,
                    lease_token=NULL,
                    lease_until=NULL,
@@ -884,6 +971,7 @@ export async function recoverFailedPrChecks(
             `UPDATE managed_ticket_task
              SET status='READY',
                  current_stage='execute',
+                 max_attempts=CASE WHEN $4::boolean THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
                  handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
                  lease_token=NULL,
                  lease_until=NULL,
@@ -899,7 +987,7 @@ export async function recoverFailedPrChecks(
                     base_sha: syncedOutcome.baseSha,
                     head_sha: target.head_sha,
                     round: nextSyncCount,
-                    limit,
+                    limit: effectiveLimit,
                     feedback_facts: {
                       base_branch: target.base_branch,
                       pr_number: target.pr_number,
@@ -930,6 +1018,7 @@ export async function recoverFailedPrChecks(
                 ),
               ),
               checkedAt,
+              highAutonomy,
             ],
           )
           await ticketEvent(c, task.id, 'ManagedMergeBranchSyncConflict', {
@@ -946,7 +1035,7 @@ export async function recoverFailedPrChecks(
             prUrl: target.pr_url,
             headSha: target.head_sha,
             round: ciReworkCount + 1,
-            limit,
+            limit: effectiveLimit,
             reason: 'pr_conflict_rework',
             baseSha: syncedOutcome.baseSha,
             conflictFiles: [...syncedOutcome.conflictFiles],
@@ -961,7 +1050,7 @@ export async function recoverFailedPrChecks(
           pr_url: target.pr_url,
           head_sha: target.head_sha,
           round: ciReworkCount + 1,
-          limit,
+          limit: effectiveLimit,
           failed_checks: failedChecks,
         }
         if (workflowNode !== undefined) {
@@ -999,6 +1088,7 @@ export async function recoverFailedPrChecks(
           `UPDATE managed_ticket_task
            SET status='READY',
                current_stage='execute',
+               max_attempts=CASE WHEN $4::boolean THEN GREATEST(max_attempts, attempts + 4) ELSE max_attempts END,
                handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,
                lease_token=NULL,
                lease_until=NULL,
@@ -1014,7 +1104,7 @@ export async function recoverFailedPrChecks(
                   base_sha: task.baseline_commit,
                   head_sha: target.head_sha,
                   round: ciReworkCount + 1,
-                  limit,
+                  limit: effectiveLimit,
                   feedback_facts: {
                     target_id: target.id,
                     pr_number: target.pr_number,
@@ -1027,6 +1117,7 @@ export async function recoverFailedPrChecks(
               ),
             ),
             checkedAt,
+            highAutonomy,
           ],
         )
         await ticketEvent(c, task.id, 'ManagedCiReworkRequested', {
@@ -1035,7 +1126,7 @@ export async function recoverFailedPrChecks(
           prUrl: target.pr_url,
           headSha: target.head_sha,
           round: ciReworkCount + 1,
-          limit,
+          limit: effectiveLimit,
           failedChecks,
         })
         return ok({ taskId: task.id, status: 'READY', stage: 'land' })
@@ -1045,14 +1136,25 @@ export async function recoverFailedPrChecks(
         failedChecks.length === 0 && target.failure_kind === 'PR_CONFLICT'
           ? (target.last_error ?? 'PR 与基线存在合并冲突')
           : summarizeFailedChecksText(failedChecks)
-      const repoBinding = await getRepoBinding(task.repo_id, c)
       if (repoBinding?.autonomy_preset === 'high_autonomy') {
-        const code = ciReworkCount >= limit ? 'CI_REWORK_LIMIT' : 'ATTEMPT_LIMIT'
+        const budgetBlocked = !budgetVerdict.allowed ? budgetVerdict : null
+        const code =
+          budgetBlocked !== null
+            ? budgetBlocked.code
+            : ciProgress?.progressed === false || ciReworkCount >= limit
+              ? 'CI_REWORK_LIMIT'
+              : 'ATTEMPT_LIMIT'
         const reasonPrefix =
-          ciReworkCount >= limit
-            ? `CI_REWORK_LIMIT: 已达 CI 自动返工上限（${ciReworkCount}/${limit}）`
-            : `ATTEMPT_LIMIT: ticket 尝试预算不足，无法继续 CI 自动返工`
-        const exitDetail = `${reasonPrefix}：${summaryText}`.slice(0, 2000)
+          budgetBlocked !== null
+            ? budgetBlocked.detail
+            : ciProgress?.progressed === false
+              ? `CI_REWORK_LIMIT: CI 自动返工无实质新进展（${ciProgress.reason}，已返工 ${ciReworkCount} 轮）`
+              : ciReworkCount >= limit
+                ? `CI_REWORK_LIMIT: 已达 CI 自动返工上限（${ciReworkCount}/${limit}）`
+                : `ATTEMPT_LIMIT: ticket 尝试预算不足，无法继续 CI 自动返工`
+        const exitDetail = (
+          budgetBlocked !== null ? budgetBlocked.detail : `${reasonPrefix}：${summaryText}`
+        ).slice(0, 2000)
         const exitMeta: NonBusinessExitMetadata = {
           attribution: 'no_feasible_path',
           code,

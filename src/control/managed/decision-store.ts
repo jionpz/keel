@@ -15,8 +15,13 @@ import {
 } from '../issue-writeback.js'
 import { blockPendingActionsInTx } from './action-control.js'
 import {
+  deriveRepoExplicitMaxAttempts,
+  deriveRepoOwnerBudgetCaps,
+  evaluateOwnerBudgetGate,
+} from './adaptive-rescue-policy.js'
+import {
+  readRootWorkflowBudgetUsageInTx,
   readTaskAvailableEvidence,
-  readTaskBudgetUsage,
   readTaskObservedFacts,
 } from './budget-evidence.js'
 import {
@@ -50,6 +55,10 @@ import {
   revokeProjectDecision,
   parseDecisionTimestamp as timestamp,
 } from './policy-store.js'
+import {
+  buildCleanOwnerEscalationSpec,
+  isInternalSupervisoryMenuOptions,
+} from './supervisor-handoff.js'
 import { applyApprovedScopeExpansionInTx } from './ticket-scope.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 
@@ -170,6 +179,7 @@ export async function submitTianwenProposalInTx(
 async function acceptanceEvidenceForRequest(
   c: PoolClient,
   request: DecisionRequest,
+  now?: string,
 ): Promise<{
   readonly observed_facts: readonly VerifiedObservedFact[]
   readonly budget_usage?: DecisionBudgetUsage
@@ -177,30 +187,70 @@ async function acceptanceEvidenceForRequest(
 }> {
   if (request.managed_ticket_task_id === undefined) return { observed_facts: [] }
   const taskId = request.managed_ticket_task_id
-  const [observed_facts, budget_usage, available_evidence] = await Promise.all([
+  const [observed_facts, rootUsage, available_evidence] = await Promise.all([
     readTaskObservedFacts(c, taskId, request.project_id),
-    readTaskBudgetUsage(c, taskId),
+    readRootWorkflowBudgetUsageInTx(c, { taskId, ...(now === undefined ? {} : { now }) }),
     readTaskAvailableEvidence(c, { taskId }),
   ])
-  return { observed_facts, budget_usage, available_evidence }
+  return {
+    observed_facts,
+    budget_usage: {
+      attempts: rootUsage.knownAttempts,
+      tokens: rootUsage.tokens,
+      cost_usd: rootUsage.costUsd,
+    },
+    available_evidence,
+  }
 }
 
 async function controlForRequest(
   c: PoolClient,
   request: DecisionRequest,
+  policies: Awaited<ReturnType<typeof currentPolicies>>,
+  now: string,
+  options?: { readonly forRecheck?: boolean },
 ): Promise<DecisionAcceptanceControl> {
   if (request.managed_ticket_task_id !== undefined) {
     const task = (
-      await c.query<{ status: string; attempts: number; max_attempts: number }>(
-        'SELECT status, attempts, max_attempts FROM managed_ticket_task WHERE id=$1 FOR SHARE',
+      await c.query<{
+        status: string
+        attempts: number
+        max_attempts: number
+        repo_id: string
+      }>(
+        'SELECT status, attempts, max_attempts, repo_id FROM managed_ticket_task WHERE id=$1 FOR SHARE',
         [request.managed_ticket_task_id],
       )
     ).rows[0]
     if (task === undefined) throw new Error('decision request 引用的 managed ticket task 不存在')
+    const repoRow = (
+      await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+        task.repo_id,
+      ])
+    ).rows[0]
+    const highAutonomy = repoRow?.autonomy_preset === 'high_autonomy'
+    const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+      taskId: request.managed_ticket_task_id,
+      now,
+    })
+    const ownerCaps = deriveRepoOwnerBudgetCaps(policies, now, {
+      hardDeadlineAt: rootUsage.ownerHardDeadlineAt,
+    })
+    const gate = evaluateOwnerBudgetGate(
+      options?.forRecheck === true &&
+        ownerCaps.explicitMaxAttempts !== undefined &&
+        ownerCaps.explicitMaxAttempts !== null
+        ? { ...ownerCaps, explicitMaxAttempts: ownerCaps.explicitMaxAttempts + 1 }
+        : ownerCaps,
+      rootUsage,
+      now,
+    )
+    const ownerAllowsBudget = !gate.exhausted
+    const sliceOrHighAutonomyAvailable = highAutonomy || task.attempts < task.max_attempts
     return {
       state: task.status === 'CANCELLED' ? 'cancelled' : 'active',
       task_active: !['DONE', 'FAILED', 'CANCELLED'].includes(task.status),
-      budget_available: task.attempts < task.max_attempts,
+      budget_available: ownerAllowsBudget && sliceOrHighAutonomyAvailable,
     }
   }
   return { state: 'paused', task_active: false, budget_available: false }
@@ -265,8 +315,8 @@ export async function resolveTianwenProposalInTx(
   await lockDecisionScope(c, request.project_id)
   const decisions = await decisionsForProject(c, request.project_id)
   const policies = await currentPolicies(c, request.project_id)
-  const control = await controlForRequest(c, request)
-  const evidence = await acceptanceEvidenceForRequest(c, request)
+  const control = await controlForRequest(c, request, policies, now)
+  const evidence = await acceptanceEvidenceForRequest(c, request, now)
   const accepted = acceptDecision({
     request,
     proposal,
@@ -331,7 +381,52 @@ export async function resolveTianwenProposalInTx(
     [requestId, revision, nextStatus, now],
   )
   if (updated.rowCount !== 1) throw new Error('decision request CAS update failed')
-  if (nextStatus === 'WAITING_HUMAN' && request.managed_ticket_task_id !== undefined) {
+  if (
+    nextStatus === 'RESOLVED' &&
+    resolution.disposition === 'delegated' &&
+    request.managed_ticket_task_id !== undefined
+  ) {
+    const taskSlice = (
+      await c.query<{ attempts: number; max_attempts: number; repo_id: string }>(
+        'SELECT attempts, max_attempts, repo_id FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+        [request.managed_ticket_task_id],
+      )
+    ).rows[0]
+    if (taskSlice !== undefined && taskSlice.attempts >= taskSlice.max_attempts) {
+      const repoRow = (
+        await c.query<{ autonomy_preset: string }>('SELECT autonomy_preset FROM repo WHERE id=$1', [
+          taskSlice.repo_id,
+        ])
+      ).rows[0]
+      if (repoRow?.autonomy_preset === 'high_autonomy') {
+        const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+          taskId: request.managed_ticket_task_id,
+          now,
+        })
+        const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, now)
+        const remainingExplicit =
+          explicitMaxAttempts === null ? null : explicitMaxAttempts - rootUsage.knownAttempts
+        if (remainingExplicit === null || remainingExplicit > 0) {
+          const desired = Math.max(taskSlice.max_attempts, taskSlice.attempts + 4)
+          const nextMaxAttempts =
+            remainingExplicit === null
+              ? desired
+              : Math.min(desired, taskSlice.attempts + remainingExplicit)
+          if (nextMaxAttempts > taskSlice.max_attempts) {
+            await c.query('UPDATE managed_ticket_task SET max_attempts=$2 WHERE id=$1', [
+              request.managed_ticket_task_id,
+              nextMaxAttempts,
+            ])
+          }
+        }
+      }
+    }
+  }
+  if (
+    nextStatus === 'WAITING_HUMAN' &&
+    request.managed_ticket_task_id !== undefined &&
+    !isInternalSupervisoryMenuOptions(request.options)
+  ) {
     await enqueueManagedTicketWriteback(c, {
       ticketTaskId: request.managed_ticket_task_id,
       event: 'waiting_human',
@@ -410,7 +505,8 @@ export async function recheckTicketDecisionAuthority(
     )
     const proposal = original.rows[0]?.proposal
     if (original.rowCount !== 1 || proposal === undefined) return false
-    const evidence = await acceptanceEvidenceForRequest(c, request)
+    const recheckPolicies = await currentPolicies(c, request.project_id)
+    const evidence = await acceptanceEvidenceForRequest(c, request, now)
     const checked = recheckDecisionAuthority({
       request,
       proposal,
@@ -422,9 +518,9 @@ export async function recheckTicketDecisionAuthority(
         source: 'model_proposal',
       },
       decisions: await decisionsForProject(c, request.project_id),
-      policies: await currentPolicies(c, request.project_id),
+      policies: recheckPolicies,
       ...evidence,
-      control: await controlForRequest(c, request),
+      control: await controlForRequest(c, request, recheckPolicies, now, { forRecheck: true }),
     })
     return (
       checked.ok &&
@@ -658,6 +754,95 @@ async function supersedeRequest(
   return next
 }
 
+/**
+ * 将包含天问内部恢复菜单的请求版本标记为 `SUPERSEDED`，生成面向所有者的干净 AskFirst 新版本。
+ */
+export async function supersedeForOwnerEscalationInTx(
+  c: PoolClient,
+  input: {
+    readonly current: DecisionRequest
+    readonly question: string
+    readonly options: readonly string[]
+    readonly kind?: DecisionRequest['kind']
+    readonly actionCategory?: string
+    readonly whyOwnerNeeded?: string
+    readonly now: string
+  },
+): Promise<DecisionRequest> {
+  const revision = input.current.revision + 1
+  const cleanOptions = input.options.map((text, index) => ({
+    id: `option-${index + 1}`,
+    text,
+  }))
+  const nextKind = input.kind ?? input.current.kind
+  const nextCategory = input.actionCategory ?? input.current.action_category
+  const nextMissing = input.whyOwnerNeeded
+    ? [input.whyOwnerNeeded]
+    : [...input.current.missing_information]
+  const nextDraft: DecisionRequest = {
+    ...input.current,
+    revision,
+    idempotency_key: `managed-decision:${input.current.id}:r${revision}`,
+    kind: nextKind,
+    question: input.question,
+    options: cleanOptions,
+    missing_information: nextMissing,
+    action_category: nextCategory,
+    status: 'PROCESSING',
+    created_at: input.now,
+  }
+  const normalizedDraft = {
+    ...nextDraft,
+    input_digest: decisionRequestDigest(nextDraft),
+  }
+  await c.query(
+    `UPDATE managed_decision_request SET status='SUPERSEDED',updated_at=$3
+     WHERE id=$1 AND revision=$2 AND status IN ('OPEN','PROCESSING','WAITING_HUMAN','RESOLVED')`,
+    [input.current.id, input.current.revision, input.now],
+  )
+  await c.query(
+    `INSERT INTO managed_decision_request(
+      id, revision, idempotency_key, project_id, repo_id,
+      managed_ticket_task_id, node_id, attempt_id,
+      decision_key, kind, question, options,
+      suggested_option_id, constraints, missing_information, impact,
+      action_category, workflow_digest, observed_memory_epoch, input_digest,
+      status, expires_at, created_at, updated_at
+    ) VALUES(
+      $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14::jsonb,
+      $15::jsonb,$16::jsonb,$17,$18,$19,$20,$21,$22,$23,$23
+    )`,
+    [
+      normalizedDraft.id,
+      normalizedDraft.revision,
+      normalizedDraft.idempotency_key,
+      normalizedDraft.project_id,
+      normalizedDraft.repo_id,
+      normalizedDraft.managed_ticket_task_id ?? null,
+      normalizedDraft.node_id ?? null,
+      normalizedDraft.attempt_id ?? null,
+      normalizedDraft.decision_key,
+      normalizedDraft.kind,
+      normalizedDraft.question,
+      JSON.stringify(normalizedDraft.options),
+      null,
+      JSON.stringify(normalizedDraft.constraints),
+      JSON.stringify(normalizedDraft.missing_information),
+      JSON.stringify(normalizedDraft.impact),
+      normalizedDraft.action_category,
+      normalizedDraft.workflow_digest ?? null,
+      normalizedDraft.observed_memory_epoch ?? null,
+      normalizedDraft.input_digest,
+      normalizedDraft.status,
+      normalizedDraft.expires_at ?? null,
+      normalizedDraft.created_at,
+    ],
+  )
+  const persisted = await requestBody(c, normalizedDraft.id, normalizedDraft.revision)
+  if (persisted === null) throw makeError('NOT_FOUND', '所有者升级 decision request 无法回读')
+  return persisted
+}
+
 export interface ManagedTicketDecisionInput {
   readonly task_id: string
   readonly repo_id: string
@@ -824,6 +1009,12 @@ export async function openDecisionRequestForTicket(
         request.expires_at ?? null,
         request.created_at,
       ],
+    )
+    await c.query(
+      `UPDATE managed_ticket_task
+       SET handoff=COALESCE(handoff, '{}'::jsonb) - 'tianwen_failover'
+       WHERE id=$1 AND handoff ? 'tianwen_failover'`,
+      [input.task_id],
     )
     const persisted = await requestBody(c, request.id, request.revision)
     if (persisted === null) throw makeError('NOT_FOUND', '新建 ticket decision request 无法回读')
@@ -1236,14 +1427,21 @@ export async function escalateDecisionRequestInTx(
   )
   if (updated.rowCount !== 1) throw makeError('CONFLICT', 'decision request 已结束')
   if (request.managed_ticket_task_id !== undefined) {
+    const cleanSpec = isInternalSupervisoryMenuOptions(request.options)
+      ? buildCleanOwnerEscalationSpec({
+          currentActionCategory: request.action_category,
+          currentQuestion: request.question,
+          operatorSummary: reason,
+        })
+      : null
     await enqueueManagedTicketWriteback(c, {
       ticketTaskId: request.managed_ticket_task_id,
       event: 'waiting_human',
       now,
       requestId: request.id,
       revision: request.revision,
-      question: request.question,
-      options: request.options.map((o) => o.text),
+      question: cleanSpec?.question ?? request.question,
+      options: cleanSpec?.options ?? request.options.map((o) => o.text),
       rationale: reason,
     })
   }

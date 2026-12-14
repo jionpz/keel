@@ -15,6 +15,12 @@ import type { PullRequestStateGateway } from '../../contracts/pull-request-state
 import { asRole } from '../../fact/db.js'
 import { reconcileUncertainActions } from './action-gateway.js'
 import { expireExecutingActions } from './action-store.js'
+import { deriveRepoExplicitMaxAttempts } from './adaptive-rescue-policy.js'
+import {
+  readRepoDelegationPoliciesInTx,
+  readRootWorkflowBudgetUsageInTx,
+  settleRootDispatchBudgetInTx,
+} from './budget-evidence.js'
 import { recoverFailedPrChecks } from './check-rework.js'
 import { checkAuthorizationAvailable, lockCheckTargetForRecovery } from './check-store.js'
 import {
@@ -22,15 +28,18 @@ import {
   getDecisionRequest,
   hasHumanConfirmedResolutionInTx,
   openDecisionRequestForTicket,
+  readDecisionResolution,
 } from './decision-store.js'
 import {
   DEFAULT_NON_BUSINESS_COOLDOWN_MS,
+  filterActiveDelegationPolicies,
   MAX_NON_BUSINESS_COOLDOWN_RETRIES,
   type NonBusinessExitMetadata,
   readNonBusinessExitState,
 } from './escalation-policy.js'
 import { DEFAULT_LIVENESS_THRESHOLDS, type LivenessThresholds } from './liveness-policy.js'
 import { evaluateAndQueueMergeForReadyTicket } from './merge-controller.js'
+import { decisionContinues } from './policy-store.js'
 import { mergeSupervisionHandoffJson, readSupervisionState } from './supervisor-handoff.js'
 import {
   escalateTaskForHumanInTx,
@@ -338,24 +347,72 @@ export async function tryDeterministicRecovery(
 
   if (candidate.anomaly === 'expired_lease_stall') {
     if (Number(candidate.task.attempts) >= Number(candidate.task.max_attempts)) {
-      const failed = await asRole('keel_control', async (c) => {
+      const outcome = await asRole('keel_control', async (c) => {
         const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
-        if (!wfLock.ok) return false
+        if (!wfLock.ok) return null
         const locked = (
           await c.query<ManagedTicketTask>(
             'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
             [candidate.task.id],
           )
         ).rows[0]
-        if (locked === undefined || locked.status !== 'RUNNING') return false
+        if (locked === undefined || locked.status !== 'RUNNING') return null
         if (
           locked.lease_token !== null &&
           locked.lease_until !== null &&
           Date.parse(toIsoString(locked.lease_until) ?? '') > Date.parse(now)
         ) {
-          return false
+          return null
         }
-        if (Number(locked.attempts) < Number(locked.max_attempts)) return false
+        if (Number(locked.attempts) < Number(locked.max_attempts)) return null
+        if (candidate.task.repo_autonomy_preset === 'high_autonomy') {
+          const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+          const rootUsage = await readRootWorkflowBudgetUsageInTx(c, {
+            taskId: locked.id,
+            now,
+          })
+          const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, now)
+          if (explicitMaxAttempts === null || rootUsage.knownAttempts < explicitMaxAttempts) {
+            if (deps.decide !== undefined) return null
+            await c.query(
+              `UPDATE managed_ticket_stage
+               SET status='FAILED', error='owner lease expired', ended_at=$2
+               WHERE task_id=$1 AND status='RUNNING'`,
+              [locked.id, now],
+            )
+            if (locked.lease_token !== null) {
+              await settleRootDispatchBudgetInTx(c, {
+                taskId: locked.id,
+                leaseToken: locked.lease_token,
+                outcome: 'lease_expired',
+                settledAt: now,
+              })
+            }
+            const nextGen = Number(locked.control_generation) + 1
+            const pauseDetail = `ATTEMPT_LIMIT_REACHED: 租约过期且当前切片已达上限（${locked.attempts}/${locked.max_attempts}），转交恢复而非误杀终结`
+            await c.query(
+              `UPDATE managed_ticket_task
+               SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                   last_error=$3, updated_at=$4
+               WHERE id=$1`,
+              [locked.id, nextGen, pauseDetail, now],
+            )
+            await ticketEvent(c, locked.id, 'ManagedTicketLeaseExpired', {
+              previousToken: locked.lease_token,
+              source: 'tianwen_supervisor',
+            })
+            await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+              code: 'ATTEMPT_LIMIT_REACHED',
+              reason: pauseDetail,
+              attempts: locked.attempts,
+              maxAttempts: locked.max_attempts,
+              knownRootAttempts: rootUsage.knownAttempts,
+              explicitMaxAttempts,
+              controlGeneration: nextGen,
+            })
+            return 'PAUSED' as const
+          }
+        }
         assertManagedTicketStatusTransition(locked.status, 'FAILED', 'FailTicket')
         const nextGen = Number(locked.control_generation) + 1
         const detail = 'managed ticket attempt budget exhausted'
@@ -365,6 +422,14 @@ export async function tryDeterministicRecovery(
            WHERE task_id=$1 AND status='RUNNING'`,
           [locked.id, now],
         )
+        if (locked.lease_token !== null) {
+          await settleRootDispatchBudgetInTx(c, {
+            taskId: locked.id,
+            leaseToken: locked.lease_token,
+            outcome: 'lease_expired',
+            settledAt: now,
+          })
+        }
         await c.query(
           `UPDATE managed_ticket_task
            SET status='FAILED', control_generation=$2, lease_token=NULL, lease_until=NULL,
@@ -386,15 +451,24 @@ export async function tryDeterministicRecovery(
           action: 'fail_budget_exhausted',
           controlGeneration: nextGen,
         })
-        return true
+        return 'FAILED' as const
       })
-      if (failed) {
+      if (outcome === 'PAUSED') {
+        return {
+          kind: 'deterministic_recovery',
+          taskId: candidate.task.id,
+          action: 'pause_slice_limit_expired_lease',
+          status: 'PAUSED',
+          detail: '租约过期但仅耗尽内部尝试切片，已安全暂停等待恢复而非终结 FAILED',
+        }
+      }
+      if (outcome === 'FAILED') {
         return {
           kind: 'deterministic_recovery',
           taskId: candidate.task.id,
           action: 'fail_expired_lease_budget_exhausted',
           status: 'FAILED',
-          detail: '租约过期且阶段尝试次数已耗尽，已安全终结为 FAILED',
+          detail: '租约过期且所有者显式尝试次数已耗尽，已安全终结为 FAILED',
         }
       }
     } else if (deps.decide === undefined) {
@@ -421,6 +495,14 @@ export async function tryDeterministicRecovery(
            WHERE task_id=$1 AND status='RUNNING'`,
           [locked.id, now],
         )
+        if (locked.lease_token !== null) {
+          await settleRootDispatchBudgetInTx(c, {
+            taskId: locked.id,
+            leaseToken: locked.lease_token,
+            outcome: 'lease_expired',
+            settledAt: now,
+          })
+        }
         await ticketEvent(c, locked.id, 'ManagedTicketLeaseExpired', {
           previousToken: locked.lease_token,
           source: 'tianwen_supervisor',
@@ -484,9 +566,9 @@ export async function tryDeterministicRecovery(
   }
 
   if (candidate.anomaly === 'ready_budget_exhausted') {
-    const failedReady = await asRole('keel_control', async (c) => {
+    const outcome = await asRole('keel_control', async (c) => {
       const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
-      if (!wfLock.ok) return false
+      if (!wfLock.ok) return null
       const locked = (
         await c.query<ManagedTicketTask>(
           'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
@@ -498,7 +580,35 @@ export async function tryDeterministicRecovery(
         locked.status !== 'READY' ||
         Number(locked.attempts) < Number(locked.max_attempts)
       ) {
-        return false
+        return null
+      }
+      if (candidate.task.repo_autonomy_preset === 'high_autonomy') {
+        const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+        const rootUsage = await readRootWorkflowBudgetUsageInTx(c, { taskId: locked.id, now })
+        const explicitMaxAttempts = deriveRepoExplicitMaxAttempts(policies, now)
+        if (explicitMaxAttempts === null || rootUsage.knownAttempts < explicitMaxAttempts) {
+          if (deps.decide !== undefined) return null
+          assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+          const nextGen = Number(locked.control_generation) + 1
+          const pauseDetail = `ATTEMPT_LIMIT_REACHED: READY 任务仅耗尽内部尝试切片（${locked.attempts}/${locked.max_attempts}），转交恢复`
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED', control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 last_error=$3, updated_at=$4
+             WHERE id=$1`,
+            [locked.id, nextGen, pauseDetail, now],
+          )
+          await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+            code: 'ATTEMPT_LIMIT_REACHED',
+            reason: pauseDetail,
+            attempts: locked.attempts,
+            maxAttempts: locked.max_attempts,
+            knownRootAttempts: rootUsage.knownAttempts,
+            explicitMaxAttempts,
+            controlGeneration: nextGen,
+          })
+          return 'PAUSED' as const
+        }
       }
       assertManagedTicketStatusTransition(locked.status, 'FAILED', 'FailTicket')
       const nextGen = Number(locked.control_generation) + 1
@@ -520,15 +630,24 @@ export async function tryDeterministicRecovery(
         action: 'fail_budget_exhausted_ready',
         controlGeneration: nextGen,
       })
-      return true
+      return 'FAILED' as const
     })
-    if (failedReady) {
+    if (outcome === 'PAUSED') {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: 'pause_slice_limit_ready',
+        status: 'PAUSED',
+        detail: 'READY 任务仅耗尽内部尝试切片，已安全暂停等待恢复而非终结 FAILED',
+      }
+    }
+    if (outcome === 'FAILED') {
       return {
         kind: 'deterministic_recovery',
         taskId: candidate.task.id,
         action: 'fail_budget_exhausted_ready',
         status: 'FAILED',
-        detail: 'READY 任务已耗尽尝试预算，已确定性终结为 FAILED',
+        detail: 'READY 任务已耗尽所有者显式尝试预算，已确定性终结为 FAILED',
       }
     }
   }
@@ -906,6 +1025,159 @@ export async function tryDeterministicRecovery(
             : 'recover_expired_supervisor_decision',
         status: 'PAUSED',
         detail: `已释放过期决策等待（${released}）并转为 PAUSED 等待重排`,
+      }
+    }
+  }
+
+  if (candidate.anomaly === 'orphaned_waiting_human') {
+    // 等待登记/决议落盘竞态恢复：若 pending_decision_id 已有持久化 DecisionResolution，
+    // 无论 deps.decide 是否存在都先按重读到的决议收口（绝不误唤醒已拒绝/撤权请求）。
+    const settledResolution = await asRole('keel_control', async (c) => {
+      const wfLock = await lockWorkflowForTaskResumeInTx(c, candidate.task.id)
+      if (!wfLock.ok) return null
+      const locked = (
+        await c.query<ManagedTicketTask>(
+          'SELECT * FROM managed_ticket_task WHERE id=$1 FOR UPDATE SKIP LOCKED',
+          [candidate.task.id],
+        )
+      ).rows[0]
+      if (
+        locked === undefined ||
+        locked.status !== 'WAITING_HUMAN' ||
+        locked.pending_decision_id === null ||
+        locked.pending_decision_revision === null
+      ) {
+        return null
+      }
+      const req = await getDecisionRequest(
+        locked.pending_decision_id,
+        locked.pending_decision_revision,
+        c,
+      )
+      const resolution = await readDecisionResolution(
+        locked.pending_decision_id,
+        locked.pending_decision_revision,
+        c,
+      )
+      if (req === null || resolution === null) return null
+
+      const option = req.options.find((entry) => entry.id === resolution.answer_option_id)
+      const mustStop =
+        locked.last_error === 'MUST_STOP' || locked.last_error === 'UNAUTHORIZED_ACTION'
+      const shouldContinue = decisionContinues(option?.text ?? resolution.answer ?? '', mustStop)
+      const nextGen = Number(locked.control_generation) + 1
+
+      if (!shouldContinue) {
+        assertManagedTicketStatusTransition(locked.status, 'CANCELLED', 'CancelTicket')
+        const cancelReason = `CANCELLED: 决议已否决或终止（${resolution.id}）`
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET status='CANCELLED', pending_decision_id=NULL, pending_decision_revision=NULL,
+               control_generation=$2, lease_token=NULL, lease_until=NULL,
+               last_error=$3, updated_at=$4
+           WHERE id=$1`,
+          [locked.id, nextGen, cancelReason, now],
+        )
+        await moveWorkflowNodeAndSyncInTx(c, locked.id, 'CANCELLED', cancelReason, now)
+        await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+          anomaly: 'orphaned_waiting_human',
+          action: 'settle_answered_decision_cancelled',
+          requestId: req.id,
+          revision: req.revision,
+          resolutionId: resolution.id,
+          controlGeneration: nextGen,
+        })
+        return {
+          action: 'settle_answered_decision_cancelled',
+          status: 'CANCELLED' as const,
+          detail: 'WAITING_HUMAN 关联决策已有终止型答复，确定性收敛为 CANCELLED（不误唤醒）',
+        }
+      }
+
+      if (resolution.disposition === 'delegated') {
+        const policies = await readRepoDelegationPoliciesInTx(c, locked.repo_id)
+        const activePolicies = filterActiveDelegationPolicies(policies, now)
+        const revokedBoundPolicy =
+          resolution.delegation_policy_id !== undefined &&
+          policies.some(
+            (p) => p.id === resolution.delegation_policy_id && p.revoked_at !== undefined,
+          )
+        if (revokedBoundPolicy || activePolicies.length === 0) {
+          assertManagedTicketStatusTransition(locked.status, 'PAUSED', 'PauseTicket')
+          const detail = 'POLICY_REVOKED: 委托授权已撤销，停止采纳并发决议并转为 PAUSED'
+          await c.query(
+            `UPDATE managed_ticket_task
+             SET status='PAUSED', pending_decision_id=NULL, pending_decision_revision=NULL,
+                 control_generation=$2, lease_token=NULL, lease_until=NULL,
+                 last_error=$3, updated_at=$4
+             WHERE id=$1`,
+            [locked.id, nextGen, detail, now],
+          )
+          await ticketEvent(c, locked.id, 'ManagedTicketPaused', {
+            code: 'POLICY_REVOKED',
+            detail,
+          })
+          await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+            anomaly: 'orphaned_waiting_human',
+            action: 'pause_revoked_policy_resolution',
+            requestId: req.id,
+            revision: req.revision,
+            resolutionId: resolution.id,
+            controlGeneration: nextGen,
+          })
+          return {
+            action: 'pause_revoked_policy_resolution',
+            status: 'PAUSED' as const,
+            detail: '关联委托策略已撤销，拒绝唤醒并将任务转为 PAUSED',
+          }
+        }
+      }
+
+      assertManagedTicketStatusTransition(locked.status, 'READY', 'DecisionAccepted')
+      await c.query(
+        `UPDATE managed_ticket_task
+         SET status='READY', pending_decision_id=NULL, pending_decision_revision=NULL,
+             control_generation=$2, lease_token=NULL, lease_until=NULL,
+             handoff=COALESCE(handoff,'{}'::jsonb) || $4::jsonb,
+             last_error=NULL, updated_at=$3
+         WHERE id=$1`,
+        [
+          locked.id,
+          nextGen,
+          now,
+          JSON.stringify({
+            last_decision: {
+              request_id: resolution.request_id,
+              request_revision: resolution.request_revision,
+              resolution_id: resolution.id,
+              digest: resolution.context_digest,
+              control_generation: nextGen,
+            },
+          }),
+        ],
+      )
+      await ticketEvent(c, locked.id, 'ManagedSupervisorDeterministicRecovery', {
+        anomaly: 'orphaned_waiting_human',
+        action: 'settle_answered_decision_ready',
+        requestId: req.id,
+        revision: req.revision,
+        resolutionId: resolution.id,
+        controlGeneration: nextGen,
+      })
+      await syncWorkflowOnTaskResumeInTx(c, locked.id, now)
+      return {
+        action: 'settle_answered_decision_ready',
+        status: 'READY' as const,
+        detail: 'WAITING_HUMAN 关联决策已有继续型决议落盘，确定性补齐竞态并恢复为 READY',
+      }
+    })
+    if (settledResolution !== null) {
+      return {
+        kind: 'deterministic_recovery',
+        taskId: candidate.task.id,
+        action: settledResolution.action,
+        status: settledResolution.status,
+        detail: settledResolution.detail,
       }
     }
   }

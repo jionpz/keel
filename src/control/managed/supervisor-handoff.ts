@@ -42,6 +42,11 @@ export interface SupervisionHandoffState {
   readonly rescue_history?: readonly RescueHistoryEntry[]
   readonly deterministic_fingerprints?: readonly string[]
   readonly systemic_wait?: SystemicWaitMetadata
+  readonly systemic_isolated?: {
+    readonly isolated_at: string
+    readonly sql_epoch_tag: string | null
+    readonly incident_id: string
+  }
   readonly failover?: TianwenFailoverState
   readonly human_reeval?: HumanEscalationReevalState
   readonly non_business_exit?: NonBusinessExitMetadata
@@ -55,6 +60,21 @@ export interface SupervisionHandoffState {
     readonly target_task_id: string
     readonly wait_deadline_at: string
     readonly reason: string
+    readonly overlapping_paths?: readonly string[]
+    readonly created_at?: string
+    readonly reobserved_at?: string
+    readonly reobserve_count?: number
+    readonly holder_control_generation?: number
+    readonly holder_status?: string
+    readonly holder_liveness_state?: string
+    readonly holder_anomaly?: string | null
+    readonly reconstructed_from_legacy_timeout?: boolean
+  }
+  readonly dependency_wait_legacy_gap?: {
+    readonly detected_at: string
+    readonly missing_evidence: string
+    readonly owner: 'human_operator'
+    readonly next_trigger: string
   }
   readonly replan_followup?: {
     readonly child_workflow_id: string
@@ -124,6 +144,125 @@ export function optionForAction(
   return request.options.find((opt) => opt.text.startsWith(`${action}:`))
 }
 
+const SUPERVISORY_ACTION_PREFIX_SET = new Set<string>(
+  SUPERVISORY_OPTIONS.map((item) => `${item.action}:`),
+)
+
+/** 判断单个选项文本是否属于天问内部 14 个技术恢复菜单项。 */
+export function isInternalSupervisoryOptionText(text: string): boolean {
+  const trimmed = text.trim()
+  for (const prefix of SUPERVISORY_ACTION_PREFIX_SET) {
+    if (trimmed === prefix.slice(0, -1) || trimmed.startsWith(prefix)) {
+      return true
+    }
+  }
+  return false
+}
+
+/** 判断选项列表是否包含天问内部恢复技术菜单，禁止原样暴露给所有者或 UI/写回通道。 */
+export function isInternalSupervisoryMenuOptions(
+  options: ReadonlyArray<string | { readonly text?: string; readonly label?: string }>,
+): boolean {
+  if (options.length === 0) return false
+  let matched = 0
+  for (const item of options) {
+    const text = typeof item === 'string' ? item : (item.text ?? item.label ?? '')
+    if (text !== '' && isInternalSupervisoryOptionText(text)) {
+      matched += 1
+    }
+  }
+  return matched >= 2 || (options.length === 1 && matched === 1)
+}
+
+export interface CleanOwnerEscalationSpec {
+  readonly question: string
+  readonly options: readonly string[]
+  readonly whyOwnerNeeded: string
+  readonly kind: 'clarification' | 'preference' | 'recovery' | 'budget'
+  readonly actionCategory: string
+}
+
+export function buildCleanOwnerEscalationSpec(input: {
+  readonly currentActionCategory: string
+  readonly currentQuestion: string
+  readonly operatorSummary?: string | null
+  readonly rationale?: string | null
+  readonly missingAuthority?: readonly string[]
+  readonly alternatives?: readonly string[]
+  readonly ownerEscalation?: {
+    readonly kind: 'business_tradeoff' | 'authorization_or_budget' | 'credential_or_login'
+    readonly question: string
+    readonly options: readonly string[]
+    readonly why_owner_needed: string
+  } | null
+}): CleanOwnerEscalationSpec {
+  const esc = input.ownerEscalation
+  if (esc !== undefined && esc !== null) {
+    const sanitized = esc.options
+      .map((item) => item.trim())
+      .filter((item) => item !== '' && !isInternalSupervisoryOptionText(item))
+      .slice(0, 4)
+    if (sanitized.length >= 2) {
+      return {
+        question: esc.question.trim(),
+        options: sanitized,
+        whyOwnerNeeded: esc.why_owner_needed.trim(),
+        kind:
+          esc.kind === 'authorization_or_budget'
+            ? 'budget'
+            : esc.kind === 'business_tradeoff'
+              ? 'preference'
+              : 'clarification',
+        actionCategory: `owner_${esc.kind}`,
+      }
+    }
+  }
+
+  const cleanSummary =
+    input.operatorSummary?.trim() ||
+    input.rationale?.trim().split('\n')[0]?.slice(0, 360) ||
+    input.currentQuestion.trim()
+  const missingAuth = (input.missingAuthority ?? []).map((item) => item.trim()).filter(Boolean)
+  const cleanAlts = (input.alternatives ?? [])
+    .map((item) => item.trim())
+    .filter((item) => item !== '' && !isInternalSupervisoryOptionText(item))
+
+  const options: string[] = []
+  for (const alt of cleanAlts) {
+    if (!options.includes(alt)) options.push(alt.slice(0, 480))
+    if (options.length >= 2) break
+  }
+  if (options.length === 0) {
+    options.push(
+      missingAuth.length > 0
+        ? '已补充所需授权或配置，允许继续执行'
+        : '确认已按业务目标完成处置，允许继续执行',
+    )
+  }
+  if (!options.some((opt) => /^(?:停止|取消|放弃|stop|cancel|reject)/i.test(opt))) {
+    options.push('取消并停止当前任务（拒绝本次变更）')
+  }
+
+  const whyOwnerNeeded =
+    missingAuth[0] ??
+    input.operatorSummary?.trim() ??
+    '存在需项目所有者明确授权、补充凭据或拍板的业务取舍。'
+  const category =
+    input.currentActionCategory === 'supervisor_recovery'
+      ? missingAuth.length > 0
+        ? 'owner_authorization_or_budget'
+        : 'owner_decision'
+      : input.currentActionCategory
+
+  return {
+    question: cleanSummary.slice(0, 4000),
+    options: options.slice(0, 4),
+    whyOwnerNeeded: whyOwnerNeeded.slice(0, 1000),
+    kind: missingAuth.length > 0 ? 'budget' : 'clarification',
+    actionCategory: category,
+  }
+}
+
 export function inferInitialFaultClass(
   anomaly: LivenessAnomalyKind,
   errorCode: string,
@@ -168,8 +307,10 @@ export function readSupervisionState(handoff: unknown): SupervisionHandoffState 
       : undefined
   const nonBusinessExit = readNonBusinessExitState(handoff)
   const rawScopeFollowup = asObjectRecord(raw.scope_followup)
+  const rawSystemicIsolated = asObjectRecord(raw.systemic_isolated)
   const rawCooldown = asObjectRecord(raw.adaptive_cooldown)
   const rawDepWait = asObjectRecord(raw.dependency_wait)
+  const rawDepLegacyGap = asObjectRecord(raw.dependency_wait_legacy_gap)
   const rawReplanFollowup = asObjectRecord(raw.replan_followup)
   return {
     ...(asObjectRecord(raw.active_rescue) !== null
@@ -187,6 +328,21 @@ export function readSupervisionState(handoff: unknown): SupervisionHandoffState 
       : {}),
     ...(asObjectRecord(raw.systemic_wait) !== null
       ? { systemic_wait: raw.systemic_wait as unknown as SystemicWaitMetadata }
+      : {}),
+    ...(rawSystemicIsolated !== null &&
+    typeof rawSystemicIsolated.isolated_at === 'string' &&
+    typeof rawSystemicIsolated.incident_id === 'string'
+      ? {
+          systemic_isolated: {
+            isolated_at: rawSystemicIsolated.isolated_at,
+            sql_epoch_tag:
+              typeof rawSystemicIsolated.sql_epoch_tag === 'string' &&
+              rawSystemicIsolated.sql_epoch_tag.trim().length > 0
+                ? rawSystemicIsolated.sql_epoch_tag
+                : null,
+            incident_id: rawSystemicIsolated.incident_id,
+          },
+        }
       : {}),
     ...(failover !== null ? { failover } : {}),
     ...(humanReeval !== null
@@ -216,6 +372,55 @@ export function readSupervisionState(handoff: unknown): SupervisionHandoffState 
             target_task_id: rawDepWait.target_task_id,
             wait_deadline_at: String(rawDepWait.wait_deadline_at ?? ''),
             reason: String(rawDepWait.reason ?? ''),
+            ...(Array.isArray(rawDepWait.overlapping_paths)
+              ? {
+                  overlapping_paths: rawDepWait.overlapping_paths.filter(
+                    (v): v is string => typeof v === 'string',
+                  ),
+                }
+              : {}),
+            ...(typeof rawDepWait.created_at === 'string'
+              ? { created_at: rawDepWait.created_at }
+              : {}),
+            ...(typeof rawDepWait.reobserved_at === 'string'
+              ? { reobserved_at: rawDepWait.reobserved_at }
+              : {}),
+            ...(typeof rawDepWait.reobserve_count === 'number'
+              ? { reobserve_count: rawDepWait.reobserve_count }
+              : {}),
+            ...(typeof rawDepWait.holder_control_generation === 'number'
+              ? { holder_control_generation: rawDepWait.holder_control_generation }
+              : {}),
+            ...(typeof rawDepWait.holder_status === 'string'
+              ? { holder_status: rawDepWait.holder_status }
+              : {}),
+            ...(typeof rawDepWait.holder_liveness_state === 'string'
+              ? { holder_liveness_state: rawDepWait.holder_liveness_state }
+              : {}),
+            ...('holder_anomaly' in rawDepWait &&
+            (rawDepWait.holder_anomaly === null || typeof rawDepWait.holder_anomaly === 'string')
+              ? { holder_anomaly: rawDepWait.holder_anomaly }
+              : {}),
+            ...(typeof rawDepWait.reconstructed_from_legacy_timeout === 'boolean'
+              ? {
+                  reconstructed_from_legacy_timeout: rawDepWait.reconstructed_from_legacy_timeout,
+                }
+              : {}),
+          },
+        }
+      : {}),
+    ...(rawDepLegacyGap !== null &&
+    typeof rawDepLegacyGap.detected_at === 'string' &&
+    typeof rawDepLegacyGap.missing_evidence === 'string'
+      ? {
+          dependency_wait_legacy_gap: {
+            detected_at: rawDepLegacyGap.detected_at,
+            missing_evidence: rawDepLegacyGap.missing_evidence,
+            owner: 'human_operator' as const,
+            next_trigger: String(
+              rawDepLegacyGap.next_trigger ??
+                'explicit_ticket_resume_or_cancel_after_verifying_dependency',
+            ),
           },
         }
       : {}),
@@ -245,6 +450,11 @@ export interface SupervisionHandoffPatch {
   readonly rescueHistory?: readonly RescueHistoryEntry[]
   readonly deterministicFingerprints?: readonly string[]
   readonly systemicWait?: SystemicWaitMetadata
+  readonly systemicIsolated?: {
+    readonly isolated_at: string
+    readonly sql_epoch_tag: string | null
+    readonly incident_id: string
+  }
   readonly failover?: TianwenFailoverState
   readonly clearFailover?: boolean
   readonly supervisorGuidance?: Record<string, unknown>
@@ -264,6 +474,7 @@ export interface SupervisionHandoffPatch {
   readonly clearHeadDrift?: boolean
   readonly clearExecuteCheckpoint?: boolean
   readonly elevatedReviewSnapshot?: Record<string, unknown>
+  readonly clearRepeatedFailure?: boolean
 }
 
 export function mergeSupervisionHandoffJson(
@@ -271,6 +482,13 @@ export function mergeSupervisionHandoffJson(
   patch: SupervisionHandoffPatch,
 ): string {
   const base: Record<string, unknown> = { ...(asObjectRecord(currentHandoff) ?? {}) }
+  if (
+    patch.clearRepeatedFailure === true ||
+    patch.activeRescue !== undefined ||
+    patch.nonBusinessExit !== undefined
+  ) {
+    delete base.repeated_failure
+  }
   if (patch.clearInfraBackoff === true) {
     delete base.infra_backoff
   }
@@ -299,6 +517,9 @@ export function mergeSupervisionHandoffJson(
   if (patch.clearSystemicWait === true) delete sup.systemic_wait
   if (patch.clearActiveRescue === true) delete sup.active_rescue
   if (patch.clearFailover === true) delete sup.failover
+  if (patch.clearFailover === true || patch.clearInfraBackoff === true) {
+    delete sup.systemic_isolated
+  }
   if (patch.clearHumanReeval === true) delete sup.human_reeval
   if (patch.clearNonBusinessExit === true) delete sup.non_business_exit
   if (patch.clearScopeFollowup === true) delete sup.scope_followup
@@ -310,6 +531,7 @@ export function mergeSupervisionHandoffJson(
     sup.deterministic_fingerprints = patch.deterministicFingerprints
   }
   if (patch.systemicWait !== undefined) sup.systemic_wait = patch.systemicWait
+  if (patch.systemicIsolated !== undefined) sup.systemic_isolated = patch.systemicIsolated
   if (patch.failover !== undefined) sup.failover = patch.failover
   if (patch.humanReeval !== undefined) sup.human_reeval = patch.humanReeval
   if (patch.nonBusinessExit !== undefined) sup.non_business_exit = patch.nonBusinessExit

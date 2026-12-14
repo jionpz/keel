@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from surfaces import Denied, PullRequest, SurfaceStartupError, cli_status, gh_argv, mcp_content, open_surface
+from surfaces import Denied, PullRequest, SurfaceStartupError, cli_status, gh_argv, keel_argv, mcp_content, open_surface
 
 
 HOST = "localhost:1"
@@ -54,6 +54,14 @@ class SurfaceBoundaries(unittest.TestCase):
             ["pr", "view", "113", f"--repo={HOST}/{SLUG}", "--json=state,headRefOid", "--jq={state,headRefOid}"],
         )
         self.assertIn("--required", gh_argv(["pr", "checks", "113", "--required"], self.pr))
+        self.assertEqual(
+            keel_argv(["inspect", PR_URL, "-v", "checks", "--json"], self.pr),
+            ["inspect", PR_URL, "-v", "checks", "--json"],
+        )
+        self.assertEqual(
+            keel_argv(["work", "inspect", PR_URL, "--view", "state"], self.pr),
+            ["work", "inspect", PR_URL, "--view", "state"],
+        )
 
     def test_blocks_scope_escape_and_cli_side_effects(self):
         pull = f"repos/{SLUG}/pulls/113"
@@ -110,6 +118,7 @@ class NativeSurfaceSmoke(unittest.TestCase):
     @unittest.skipUnless(shutil.which("gh"), "requires gh on PATH")
     def test_gh_help_and_denials_are_model_visible(self):
         with TemporaryDirectory() as home, open_surface("gh", replay_config(home), case=CASE) as surface:
+            self.assertIn("gh pr view", surface.cli_usage)
             help_result = json.loads(surface.call("cli", {"argv": ["gh", "api", "--help"]}))
             self.assertEqual(surface.last_status, "ok")
             self.assertEqual(help_result["exit_code"], 0)
@@ -129,7 +138,8 @@ class NativeSurfaceSmoke(unittest.TestCase):
         with TemporaryDirectory() as home:
             replay = replay_config(home)
             with open_surface("keel-cli", replay, db, case=CASE, keel=keel) as cli:
-                stdout = cli.call("cli", {"argv": ["keel", "work", "inspect", PR_URL]})
+                self.assertIn("keel inspect <ref>", cli.cli_usage)
+                stdout = cli.call("cli", {"argv": ["keel", "inspect", PR_URL]})
                 self.assertEqual(cli.last_status, "error")
             result = json.loads(stdout)
             self.assertEqual(result["exit_code"], 1)

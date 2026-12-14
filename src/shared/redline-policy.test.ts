@@ -360,4 +360,67 @@ describe('redline-policy', () => {
       fileCount: 1,
     })
   })
+
+  it('#509 high_autonomy 取消默认 30 文件数量限制，同时保留 conservative 默认、显式上限与单保护文件拦截', () => {
+    const ordinary31 = Array.from({ length: 31 }, (_, i) => `src/mod-${i}.ts`)
+    const ordinary65 = Array.from({ length: 65 }, (_, i) => `src/mod-${i}.ts`)
+
+    // high_autonomy（maxAutoMergeFiles=0）允许 31/65 普通文件直接 normal
+    expect(
+      evaluateMergeGovernance({
+        changedFiles: ordinary31,
+        autonomyPreset: 'high_autonomy',
+        redline: { protectedPaths: [], maxAutoMergeFiles: 0 },
+        elevated: {
+          mode: 'on',
+          paths: [...HIGH_AUTONOMY_SENSITIVE_CODE_PATHS],
+          profile: 'rev',
+          passes: 1,
+        },
+      }),
+    ).toEqual({ tier: 'normal', fileCount: 31 })
+    expect(
+      evaluateMergeGovernance({
+        changedFiles: ordinary65,
+        autonomyPreset: 'high_autonomy',
+        redline: { protectedPaths: [], maxAutoMergeFiles: 0 },
+        elevated: {
+          mode: 'on',
+          paths: [...HIGH_AUTONOMY_SENSITIVE_CODE_PATHS],
+          profile: 'rev',
+          passes: 1,
+        },
+      }),
+    ).toEqual({ tier: 'normal', fileCount: 65 })
+
+    // 显式 owner maxAutoMergeFiles=30 与 conservative 默认 30 仍拦截 31 个文件
+    expect(
+      evaluateMergeGovernance({
+        changedFiles: ordinary31,
+        autonomyPreset: 'high_autonomy',
+        redline: { protectedPaths: [], maxAutoMergeFiles: DEFAULT_MAX_AUTO_MERGE_FILES },
+        elevated: {
+          mode: 'on',
+          paths: [...HIGH_AUTONOMY_SENSITIVE_CODE_PATHS],
+          profile: 'rev',
+          passes: 1,
+        },
+      }).tier,
+    ).toBe('redline')
+
+    // 单个 protected_paths 文件仍触发 redline
+    expect(
+      evaluateMergeGovernance({
+        changedFiles: ['infra/prod.yaml'],
+        autonomyPreset: 'high_autonomy',
+        redline: { protectedPaths: ['infra/**'], maxAutoMergeFiles: 0 },
+        elevated: {
+          mode: 'on',
+          paths: [...HIGH_AUTONOMY_SENSITIVE_CODE_PATHS],
+          profile: 'rev',
+          passes: 1,
+        },
+      }).tier,
+    ).toBe('redline')
+  })
 })

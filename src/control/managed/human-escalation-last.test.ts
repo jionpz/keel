@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { projectTicketViewModel } from '../../cli/console-projection.js'
 import { registerRepoMain } from '../../cli/register-repo.js'
 import { ok, type Result } from '../../contracts/errors.js'
 import type {
@@ -40,12 +41,14 @@ import type {
 } from '../../generated/managed.js'
 import { sha256Text } from '../../shared/canonical-json.js'
 import { fixtureRoutePackage, fixtureRoutePlan } from '../../test-support/route-test-utils.js'
+import { drainIssueWriteback } from '../issue-writeback.js'
 import { runActionGatewayOnce } from './action-gateway.js'
 import { evaluateAutonomyProductionReadiness } from './autonomy-evaluation.js'
 import { buildHighAutonomyDelegationPolicy, publishHighAutonomyPolicy } from './autonomy-policy.js'
 import { runCheckGatewayOnce } from './check-gateway.js'
-import { decisionRequestDigest } from './decision-protocol.js'
+import { decisionRequestDigest, validateTianwenDecision } from './decision-protocol.js'
 import {
+  answerManagedTicketDecision,
   listDelegationPolicies,
   openDecisionRequestForTicket,
   resolveDecisionRequestByHumanInTx,
@@ -58,10 +61,13 @@ import {
   MAX_HUMAN_REEVALS_PER_REQUEST,
   shouldTriggerHumanReeval,
 } from './escalation-policy.js'
+import { inspectWork } from './inspect-work.js'
 import {
   evaluateAndQueueMergeForReadyTicket,
   verifyElevatedReviewGate,
 } from './merge-controller.js'
+import { queryOwnerAttentionProjection } from './owner-decision-card.js'
+import { isInternalSupervisoryMenuOptions, SUPERVISORY_OPTIONS } from './supervisor-handoff.js'
 import { resetSupervisorScanCursor, tickTianwenSupervisor } from './tianwen-supervisor.js'
 import { getManagedTicket, tickManagedTicket } from './ticket-runtime.js'
 import { spawnControlledScopeFollowupWorkflowInTx } from './ticket-scope.js'
@@ -2194,5 +2200,515 @@ describe('Human Escalation Last (#374)', () => {
     )
     expect(tickAfterRestart.ok && tickAfterRestart.value).toBeNull()
     expect(decideCalls).toBe(0)
+  })
+
+  it('9. #503 人离线混合队列：天问内部恢复 0 误问、真实业务升级替代 14 项菜单、投递前已解决不推送、答复自动续跑与存量清洗', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keel-503-askfirst-'))
+    const fixture = await initGitFixture(dir)
+    const { repoId } = await createRepoWorkflowTask({
+      baseDir: dir,
+      remoteUrl: fixture.remoteUrl,
+      root: fixture.root,
+      worktreeRoot: fixture.worktreeRoot,
+      scopePaths: ['src'],
+      highAutonomy: true,
+      elevatedProfile: 'strong-reviewer',
+    })
+    await asOwner((c) => c.query(`UPDATE repo SET issue_writeback='comment' WHERE id=$1`, [repoId]))
+    const pkgPath = join(dir, 'pkg-503.json')
+    await writeFile(
+      pkgPath,
+      JSON.stringify(
+        fixtureRoutePackage({ completionTarget: 'merged', capabilityMode: 'needs-only' }),
+      ),
+    )
+
+    // 1. validateTianwenDecision 禁止在 owner_escalation 中夹带内部 14 项菜单动作
+    const badEsc = validateTianwenDecision({
+      recommendation: 'answer',
+      answer_option_id: 'option-14',
+      rationale: 'illegal leak test',
+      basis_refs: [],
+      assumptions: [],
+      alternatives: [],
+      unresolved_conflicts: [],
+      missing_authority: ['need owner'],
+      supervision_plan: {
+        fault_class: 'business_or_redline_stop',
+        root_cause_code: 'biz.choice',
+        diagnosis: 'choice',
+        recommended_action: 'escalate_human',
+        expected_effect: 'ask owner',
+        rescue_budget: { max_rescue_attempts: 1 },
+        rollback_method: 'hold',
+        owner_escalation: {
+          kind: 'business_tradeoff',
+          question: '请选择计费策略',
+          options: ['rework: 内部恢复动作泄漏', '按月计费（推荐）'],
+          why_owner_needed: '业务定价',
+        },
+      },
+    })
+    expect(badEsc.ok).toBe(false)
+
+    // 构造 3 个离线任务：techTask (技术恢复，0卡片)、bizTaskA (真实业务取舍)、legacyTask (存量 14 项菜单行)
+    const wfTech = await createManagedWorkflow(repoId, pkgPath, '技术恢复任务', {
+      scopePaths: ['src'],
+      worktreeRoot: fixture.worktreeRoot,
+      externalIssue: 'acme/demo#5031',
+    })
+    const wfBiz = await createManagedWorkflow(repoId, pkgPath, '真实业务定价取舍', {
+      scopePaths: ['src'],
+      worktreeRoot: fixture.worktreeRoot,
+      externalIssue: 'acme/demo#5032',
+    })
+    const wfLegacy = await createManagedWorkflow(repoId, pkgPath, '存量旧菜单清洗验证', {
+      scopePaths: ['src'],
+      worktreeRoot: fixture.worktreeRoot,
+      externalIssue: 'acme/demo#5033',
+    })
+    if (!wfTech.ok || !wfBiz.ok || !wfLegacy.ok) throw new Error('workflow init failed')
+
+    const dummyWorker: ManagedWorkflowWorker = {
+      harness: 'pi',
+      toolInventory: [
+        'read',
+        'grep',
+        'find',
+        'ls',
+        'edit',
+        'write',
+        'bash',
+        'Agent',
+        'web_search',
+        'fetch_content',
+      ],
+      plan: async () => ({
+        ok: true,
+        value: {
+          usage: ZERO_USAGE,
+          output: {
+            ...fixtureRoutePlan('XS', 1),
+            tickets: [
+              {
+                key: 'main',
+                ticket_id: 'JT-503',
+                title: '单节点',
+                size: 'XS',
+                depends_on: [],
+                scope_paths: ['src'],
+                acceptance: ['完成'],
+              },
+            ],
+          },
+        },
+      }),
+      run: async () => ({
+        ok: true,
+        value: {
+          usage: ZERO_USAGE,
+          output: {
+            schema_version: '1.0',
+            stage: 'execute',
+            status: 'completed',
+            summary: 'ok',
+            commit: fixture.root,
+          },
+        },
+      }),
+    }
+    for (const wfId of [wfTech.value, wfBiz.value, wfLegacy.value]) {
+      const s1 = await tickManagedWorkflow(dummyWorker, wfId)
+      expect(s1.ok).toBe(true)
+      const s2 = await tickManagedWorkflow(dummyWorker, wfId)
+      expect(s2.ok).toBe(true)
+    }
+    const rawIds = await asOwner(async (c) => {
+      const getTid = async (wfId: string) =>
+        (
+          await c.query<{ ticket_task_id: string }>(
+            'SELECT ticket_task_id FROM managed_workflow_node WHERE workflow_id=$1 LIMIT 1',
+            [wfId],
+          )
+        ).rows[0]?.ticket_task_id
+      return {
+        techId: await getTid(wfTech.value),
+        bizId: await getTid(wfBiz.value),
+        legacyId: await getTid(wfLegacy.value),
+      }
+    })
+    if (!rawIds.techId || !rawIds.bizId || !rawIds.legacyId) throw new Error('missing tasks')
+    const taskIds = {
+      techId: rawIds.techId,
+      bizId: rawIds.bizId,
+      legacyId: rawIds.legacyId,
+    }
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='PAUSED', last_error='VERIFY_BUG: need fix' WHERE id=$1 OR id=$2`,
+        [taskIds.techId, taskIds.bizId],
+      ),
+    )
+
+    const policies = (await listDelegationPolicies(repoId)).filter(
+      (p) => p.revoked_at === undefined && p.superseded_by === undefined,
+    )
+    const activePolicy = policies[0]
+    if (activePolicy === undefined) throw new Error('missing active policy')
+
+    // Case 1: techTask 由天问自动选 rework 恢复 -> status=READY，无 owner 卡片，无 waiting_human 外推
+    const decideTech: ManagedTicketDecisionRunner = async (input) => {
+      const parsed = JSON.parse(
+        input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+      ) as {
+        request: { options: readonly { readonly id: string; readonly text: string }[] }
+      }
+      const reworkOpt = parsed.request.options.find((o) => o.text.startsWith('rework:'))
+      return {
+        ok: true,
+        value: {
+          usage: ZERO_USAGE,
+          output: {
+            recommendation: 'answer',
+            answer_option_id: reworkOpt?.id ?? 'option-3',
+            rationale: '测试断言缺失，自动回到 execute 补齐',
+            basis_refs: [
+              { kind: 'delegation_policy', id: activePolicy.id, version: activePolicy.version },
+            ],
+            assumptions: [],
+            alternatives: [],
+            unresolved_conflicts: [],
+            missing_authority: [],
+            validation_plan: 'pnpm run check',
+            rollback_plan: 'git reset',
+            supervision_plan: {
+              fault_class: 'stalled_execution',
+              root_cause_code: 'verify.assertion_fix',
+              diagnosis: '修复单元测试即可恢复',
+              recommended_action: 'rework',
+              guidance: '补充缺失边界断言后重跑 verify',
+              expected_effect: '进入 READY 继续 execute',
+              rescue_budget: { max_rescue_attempts: 2 },
+              rollback_method: '保留分支快照',
+            },
+          } as unknown as TianwenDecision,
+        },
+      }
+    }
+    resetSupervisorScanCursor()
+    const techRes = await tickTianwenSupervisor({ decide: decideTech }, { taskId: taskIds.techId })
+    expect(techRes.ok && techRes.value?.status).toBe('READY')
+
+    // Case 2: bizTaskA 需要真实业务定夺 -> rev 1 (14 项菜单) 被 SUPERSEDED，rev 2 (干净 3 项 AskFirst) 为 WAITING_HUMAN
+    const decideBiz: ManagedTicketDecisionRunner = async (input) => {
+      const parsed = JSON.parse(
+        input.context.sections.find((s) => s.id === 'facts')?.content ?? '{}',
+      ) as {
+        request: { options: readonly { readonly id: string; readonly text: string }[] }
+      }
+      const escOpt = parsed.request.options.find((o) => o.text.startsWith('escalate_human:'))
+      return {
+        ok: true,
+        value: {
+          usage: ZERO_USAGE,
+          output: {
+            recommendation: 'answer',
+            answer_option_id: escOpt?.id ?? 'option-14',
+            operator_summary: '计费口径存在两种合法方案，请确认采用按量阶梯或包月固定收费。',
+            rationale: '两种计费模式对应不同商业合同，AI 无法代为决定。',
+            basis_refs: [
+              { kind: 'delegation_policy', id: activePolicy.id, version: activePolicy.version },
+            ],
+            assumptions: [],
+            alternatives: ['按量阶梯计费（推荐）', '包月固定额度计费'],
+            unresolved_conflicts: [],
+            missing_authority: ['计费商业策略需项目所有者亲自拍板'],
+            validation_plan: '人工选择后继续实现并跑通测试',
+            rollback_plan: '停止并保留现状',
+            supervision_plan: {
+              fault_class: 'business_or_redline_stop',
+              root_cause_code: 'business.billing_model',
+              diagnosis: '按量计费与包月固定额度均合理且互斥',
+              recommended_action: 'escalate_human',
+              expected_effect: '仅呈报一张干净的业务二选一 AskFirst 决策卡',
+              rescue_budget: { max_rescue_attempts: 1 },
+              rollback_method: '保留现场等待所有者裁决',
+              owner_escalation: {
+                kind: 'business_tradeoff',
+                question: '计费接口应采用哪种商业定价模型？（不依赖计费的其他任务继续交付）',
+                options: [
+                  '采用按量阶梯计费并继续执行（推荐）',
+                  '采用包月固定额度并继续执行',
+                  '取消并停止当前计费需求开发',
+                ],
+                why_owner_needed: '两种商业定价模型均合法且无法从代码/文档推断。',
+              },
+            },
+          } as unknown as TianwenDecision,
+        },
+      }
+    }
+    resetSupervisorScanCursor()
+    const bizRes = await tickTianwenSupervisor({ decide: decideBiz }, { taskId: taskIds.bizId })
+    expect(bizRes.ok && bizRes.value?.status).toBe('WAITING_HUMAN')
+
+    const bizTaskRow = await getManagedTicket(taskIds.bizId)
+    if (!bizTaskRow.ok || !bizTaskRow.value.pending_decision_id)
+      throw new Error('missing biz decision')
+    expect(bizTaskRow.value.pending_decision_revision).toBe(2)
+
+    const revRows = (
+      await asOwner((c) =>
+        c.query<{
+          revision: number
+          status: string
+          action_category: string
+          options: ReadonlyArray<{ readonly id: string; readonly text: string }>
+        }>(
+          'SELECT revision, status, action_category, options FROM managed_decision_request WHERE id=$1 ORDER BY revision',
+          [bizTaskRow.value.pending_decision_id],
+        ),
+      )
+    ).rows
+    expect(revRows.map((r) => ({ revision: r.revision, status: r.status }))).toEqual([
+      { revision: 1, status: 'SUPERSEDED' },
+      { revision: 2, status: 'WAITING_HUMAN' },
+    ])
+    expect(isInternalSupervisoryMenuOptions(revRows[0]?.options ?? [])).toBe(true)
+    expect(isInternalSupervisoryMenuOptions(revRows[1]?.options ?? [])).toBe(false)
+    expect(revRows[1]?.options.map((o) => o.text)).toEqual([
+      '采用按量阶梯计费并继续执行（推荐）',
+      '采用包月固定额度并继续执行',
+      '取消并停止当前计费需求开发',
+    ])
+
+    // 存量兼容性验证：注入一条遗留的带 14 项菜单且 status='WAITING_HUMAN' 的行，验证查询卡、inspectWork 和 UI projection 均自动清洗
+    const legacyTask = await getManagedTicket(taskIds.legacyId)
+    if (!legacyTask.ok) throw new Error('missing legacy task')
+    const legacyOpen = await asRole('keel_control', (c) =>
+      openDecisionRequestForTicket(
+        {
+          task_id: taskIds.legacyId,
+          repo_id: repoId,
+          stage: 'execute',
+          attempt: 1,
+          decision_key: 'managed.supervisor_recovery.legacy',
+          kind: 'recovery',
+          question: '存量测试：遇到依赖或验证问题，请决定。',
+          options: SUPERVISORY_OPTIONS.map((o) => o.text),
+          action_category: 'supervisor_recovery',
+          impact: {
+            environment: 'local',
+            reversibility: 'partially_reversible',
+            affected_resources: [`supervisor:task:${taskIds.legacyId}`],
+          },
+          workflow_digest: legacyTask.value.package_digest,
+          initial_status: 'WAITING_HUMAN',
+        },
+        NOW,
+        c,
+      ),
+    )
+    if (!legacyOpen.ok) throw legacyOpen.error
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='WAITING_HUMAN', pending_decision_id=$2, pending_decision_revision=$3 WHERE id=$1`,
+        [taskIds.legacyId, legacyOpen.value.id, legacyOpen.value.revision],
+      ),
+    )
+
+    // 检查 owner_decision_card（仅 2 张 WAITING_HUMAN 卡：bizTaskA 干净 + legacy 清洗；techTask 0 张）
+    const attention = await queryOwnerAttentionProjection({ repoId })
+    expect(attention.needs_owner).toHaveLength(2)
+    for (const card of attention.needs_owner) {
+      expect(isInternalSupervisoryMenuOptions(card.options)).toBe(false)
+      expect(card.options.length).toBeLessThanOrEqual(4)
+      expect(card.why_ai_cannot_proceed.trim().length).toBeGreaterThan(0)
+    }
+    // inspectWork 清洗存量行 & 呈现干净 biz 卡
+    const inspectedBiz = await inspectWork(`ticket:${taskIds.bizId}`)
+    expect(inspectedBiz.ok).toBe(true)
+    if (
+      inspectedBiz.ok &&
+      'owner_decisions' in inspectedBiz.value &&
+      Array.isArray(inspectedBiz.value.owner_decisions)
+    ) {
+      expect(inspectedBiz.value.owner_decisions[0]?.options.length).toBe(3)
+      expect(
+        isInternalSupervisoryMenuOptions(inspectedBiz.value.owner_decisions[0]?.options ?? []),
+      ).toBe(false)
+    }
+    const inspectedLegacy = await inspectWork(`ticket:${taskIds.legacyId}`)
+    expect(inspectedLegacy.ok).toBe(true)
+    if (
+      inspectedLegacy.ok &&
+      'owner_decisions' in inspectedLegacy.value &&
+      Array.isArray(inspectedLegacy.value.owner_decisions)
+    ) {
+      expect(
+        isInternalSupervisoryMenuOptions(inspectedLegacy.value.owner_decisions[0]?.options ?? []),
+      ).toBe(false)
+    }
+
+    // UI 投影：PROCESSING supervisor_recovery 不露出 managed_override；WAITING_HUMAN 存量 14 项不漏到 UI gate 或 dialogue
+    const legacyDetailBase = {
+      ...legacyTask.value,
+      handoff: null,
+      status: 'WAITING_HUMAN',
+      pending_decision_id: legacyOpen.value.id,
+      pending_decision_revision: legacyOpen.value.revision,
+      repo: fixture.remoteUrl,
+      repo_provider: 'github' as const,
+    }
+    const processingUi = projectTicketViewModel({
+      ticket: legacyDetailBase,
+      node: null,
+      siblings: [],
+      stages: [],
+      events: [],
+      decisions: [{ ...legacyOpen.value, status: 'PROCESSING', updated_at: NOW }],
+      proposals: [],
+      resolutions: [],
+      actions: [],
+      checkTargets: [],
+      evidence: [],
+      specSupplements: [],
+    })
+    expect(processingUi.inspector.gate).toBeNull()
+    expect(processingUi.inspector.dialogueMessages.some((m) => m.sender === 'agent')).toBe(false)
+
+    const sanitizedLegacyUi = projectTicketViewModel({
+      ticket: legacyDetailBase,
+      node: null,
+      siblings: [],
+      stages: [],
+      events: [],
+      decisions: [{ ...legacyOpen.value, updated_at: NOW }],
+      proposals: [],
+      resolutions: [],
+      actions: [],
+      checkTargets: [],
+      evidence: [],
+      specSupplements: [],
+    })
+    expect(sanitizedLegacyUi.inspector.gate?.kind).toBe('managed_decision')
+    expect(isInternalSupervisoryMenuOptions(sanitizedLegacyUi.inspector.gate?.options ?? [])).toBe(
+      false,
+    )
+
+    // 过期 rev 1 回答被拒绝；回答 clean rev 2 自动续跑（READY），再重复回答 rev 2 被拒绝（CONFLICT）
+    const staleAns = await answerManagedTicketDecision(
+      bizTaskRow.value.pending_decision_id,
+      1,
+      'option-1',
+      currentIso(),
+    )
+    expect(staleAns.ok).toBe(false)
+
+    const ownerAns = await answerManagedTicketDecision(
+      bizTaskRow.value.pending_decision_id,
+      2,
+      'option-1',
+      currentIso(),
+    )
+    expect(ownerAns.ok).toBe(true)
+    expect(ownerAns.ok && ownerAns.value.taskStatus).toBe('READY')
+    const resumedBiz = await getManagedTicket(taskIds.bizId)
+    expect(resumedBiz.ok && resumedBiz.value.status).toBe('READY')
+    expect(resumedBiz.ok && resumedBiz.value.pending_decision_id).toBeNull()
+
+    const dupAns = await answerManagedTicketDecision(
+      bizTaskRow.value.pending_decision_id,
+      2,
+      'option-1',
+      currentIso(),
+    )
+    expect(dupAns.ok).toBe(false)
+
+    // 投递前核验：bizTaskA 已被 owner 答复为 READY，drainIssueWriteback 跳过推送该 waiting_human 评论！
+    let createCommentCalls = 0
+    await drainIssueWriteback(
+      {
+        listIssueComments: async () => ok({ comments: [], truncated: false }),
+        issueActor: async () => ok('keel-bot'),
+        createIssueComment: async (_u, _n, body) => {
+          createCommentCalls += 1
+          return ok({
+            id: createCommentCalls,
+            url: `https://example.invalid/${body.length}`,
+            body,
+            author: 'keel-bot',
+            createdAt: currentIso(),
+          })
+        },
+        closeIssue: async () => ok(undefined),
+      },
+      currentIso(),
+      { workflowId: wfBiz.value },
+    )
+    // wfBiz 只应发送 accepted，等待人工卡片因为投递前已解决被抑制（suppressed_already_resolved）
+    const bizDeliveries = (
+      await asOwner((c) =>
+        c.query<{ event_name: string; comment_id: string | null }>(
+          `SELECT event_name, comment_id FROM issue_delivery WHERE managed_workflow_id=$1 ORDER BY id`,
+          [wfBiz.value],
+        ),
+      )
+    ).rows
+    expect(
+      bizDeliveries.some((d) => d.event_name === 'waiting_human' && d.comment_id === null),
+    ).toBe(true)
+    expect(createCommentCalls).toBe(1) // 仅 accepted 评论，waiting_human 0 推送
+
+    // 所有者选择拒绝（option-2 on legacyTask）-> 干净取消（CANCELLED），不反悔续跑
+    const cleanLegacyAns = await answerManagedTicketDecision(
+      legacyOpen.value.id,
+      1,
+      'option-14',
+      currentIso(),
+    )
+    expect(cleanLegacyAns.ok).toBe(true) // legacy test note: option-14 is escalate_human on raw row; now test explicit reject option
+    await asOwner((c) =>
+      c.query(`UPDATE managed_ticket_task SET status='READY' WHERE id=$1 AND status='CANCELLED'`, [
+        taskIds.legacyId,
+      ]),
+    )
+    const cancelTaskReq = await openDecisionRequestForTicket(
+      {
+        task_id: taskIds.legacyId,
+        repo_id: repoId,
+        stage: 'execute',
+        attempt: 2,
+        decision_key: 'biz.reject_check',
+        kind: 'preference',
+        question: '是否继续实施？',
+        options: ['继续（推荐）', '取消并停止当前计费需求开发'],
+        action_category: 'owner_business_tradeoff',
+        impact: {
+          environment: 'local',
+          reversibility: 'reversible',
+          affected_resources: ['src/billing.ts'],
+        },
+        workflow_digest: legacyTask.value.package_digest,
+        initial_status: 'WAITING_HUMAN',
+      },
+      NOW,
+    )
+    if (!cancelTaskReq.ok) throw cancelTaskReq.error
+    await asOwner((c) =>
+      c.query(
+        `UPDATE managed_ticket_task SET status='WAITING_HUMAN', pending_decision_id=$2, pending_decision_revision=$3 WHERE id=$1`,
+        [taskIds.legacyId, cancelTaskReq.value.id, cancelTaskReq.value.revision],
+      ),
+    )
+    const rejectedAns = await answerManagedTicketDecision(
+      cancelTaskReq.value.id,
+      1,
+      'option-2',
+      currentIso(),
+    )
+    expect(rejectedAns.ok && rejectedAns.value.taskStatus).toBe('CANCELLED')
+    const afterReject = await getManagedTicket(taskIds.legacyId)
+    expect(afterReject.ok && afterReject.value.status).toBe('CANCELLED')
   })
 })

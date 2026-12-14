@@ -17,13 +17,25 @@ import {
 import type { DecisionRequest } from '../../generated/managed.js'
 import { parseRepoVerification } from '../../shared/project-verification.js'
 import { redactSecretsInText } from '../../shared/redact.js'
-import type { TicketLivenessProjection } from './liveness-policy.js'
+import {
+  MEANINGFUL_PROGRESS_EVENT_TYPES,
+  PURE_HEARTBEAT_PROGRESS_KINDS,
+  type TicketLivenessProjection,
+} from './liveness-policy.js'
 import { readTicketLivenessInTx } from './liveness-store.js'
+import {
+  queryWorkflowObligationLedgerInTx,
+  readLatestObligationLedgerInTx,
+} from './requirement-obligations.js'
 import {
   type ManagedLifecycleProjection,
   projectManagedTicketLifecycle,
   projectManagedWorkflowLifecycle,
 } from './state-machine.js'
+import {
+  buildCleanOwnerEscalationSpec,
+  isInternalSupervisoryMenuOptions,
+} from './supervisor-handoff.js'
 
 type ManagedRef = `ticket:${string}` | `workflow:${string}`
 type PrSnapshot = InspectPullRequestSnapshot
@@ -66,13 +78,37 @@ type TicketEvidence = {
     readonly status: ManagedWorkflowNode['status']
   }
   readonly check_target?: CheckEvidence
-  readonly liveness?: Pick<TicketLivenessProjection, 'liveness_state' | 'deadline_at' | 'anomaly'>
+  readonly liveness?: Pick<
+    TicketLivenessProjection,
+    'liveness_state' | 'deadline_at' | 'anomaly' | 'owner'
+  > & {
+    readonly last_progress_at?: string | null
+    readonly next_eligible_action?: string
+  }
 }
 
 type WorkflowEvidence = {
   readonly updated_at: string
   readonly graph_version: number
   readonly nodes: Readonly<Partial<Record<ManagedWorkflowNode['status'], number>>>
+  readonly last_progress?: {
+    readonly at: string
+    readonly event: string
+    readonly node_key?: string
+  }
+  readonly obligations?: {
+    readonly ledger_revision: number
+    readonly active: number
+    readonly satisfied: number
+    readonly uncovered: number
+    readonly stale: number
+  }
+  readonly root_verification?: {
+    readonly status: 'PASSED' | 'FAILED'
+    readonly integrated_commit?: string
+    readonly reused_single_node?: boolean
+    readonly failure_code?: string
+  }
 }
 
 type Managed = {
@@ -349,7 +385,17 @@ async function ownerDecisions(
   ].sort((left, right) => right.length - left.length)
   return {
     owner_decisions: result.rows.slice(0, MAX_DECISIONS).map((row) => {
-      const options = row.options.slice(0, MAX_OPTIONS).flatMap((option) => {
+      const sanitized = isInternalSupervisoryMenuOptions(row.options)
+        ? buildCleanOwnerEscalationSpec({
+            currentActionCategory: row.action_category,
+            currentQuestion: row.question,
+          })
+        : null
+      const sourceOptions =
+        sanitized !== null
+          ? sanitized.options.map((text, index) => ({ id: `option-${index + 1}`, text }))
+          : row.options
+      const options = sourceOptions.slice(0, MAX_OPTIONS).flatMap((option) => {
         if (typeof option?.id !== 'string' || typeof option.text !== 'string') return []
         if (option.id.length > 100 || redactDecisionText(option.id, secrets) !== option.id)
           return []
@@ -359,10 +405,10 @@ async function ownerDecisions(
         ticket: `ticket:${row.task_id}`,
         request_id: row.id,
         revision: row.revision,
-        action_category: excerpt(row.action_category, 128, secrets),
-        excerpt: excerpt(row.question, 240, secrets),
+        action_category: excerpt(sanitized?.actionCategory ?? row.action_category, 128, secrets),
+        excerpt: excerpt(sanitized?.question ?? row.question, 240, secrets),
         options,
-        ...(options.length < row.options.length ? { options_truncated: true } : {}),
+        ...(options.length < sourceOptions.length ? { options_truncated: true } : {}),
       }
     }),
     ...(result.rows.length > MAX_DECISIONS ? { owner_decisions_truncated: true } : {}),
@@ -405,17 +451,107 @@ async function inspectWorkflow(c: PoolClient, ref: LocalRef): Promise<Managed | 
      WHERE workflow_id=$1 AND graph_version=$2 GROUP BY status ORDER BY status`,
     [ref.id, row.current_graph_version],
   )
+  const nodeCounts = Object.fromEntries(
+    counts.rows.map(({ status, count }) => [status, count]),
+  ) as Partial<Record<ManagedWorkflowNode['status'], number>>
+  const hasLedger = (await readLatestObligationLedgerInTx(c, ref.id)) !== null
+  const ledgerSummary = hasLedger ? await queryWorkflowObligationLedgerInTx(c, ref.id) : null
+  const rootEvent = (
+    await c.query<{ type: string; payload: Record<string, unknown> }>(
+      `SELECT type, payload FROM managed_workflow_event
+       WHERE workflow_id=$1 AND type IN ('ManagedWorkflowRootVerificationPassed','ManagedWorkflowRootVerificationFailed')
+       ORDER BY seq DESC LIMIT 1`,
+      [ref.id],
+    )
+  ).rows[0]
+  const latestProgress = (
+    await c.query<{ occurred_at: Date; event: string; node_key: string | null }>(
+      `SELECT occurred_at, event, node_key FROM (
+         SELECT occurred_at, type AS event, NULL::text AS node_key
+         FROM managed_workflow_event
+         WHERE workflow_id=$1
+         UNION ALL
+         SELECT e.occurred_at, e.type AS event, n.node_key
+         FROM managed_workflow_node n
+         JOIN managed_ticket_event e ON e.task_id=n.ticket_task_id
+         WHERE n.workflow_id=$1 AND n.graph_version=$2
+           AND (
+             e.type = ANY($3::text[])
+             OR (
+               e.type = 'ManagedTicketProgress'
+               AND LOWER(COALESCE(e.payload->>'kind', '')) <> ALL($4::text[])
+             )
+           )
+       ) progress
+       ORDER BY occurred_at DESC
+       LIMIT 1`,
+      [
+        ref.id,
+        row.current_graph_version,
+        [...MEANINGFUL_PROGRESS_EVENT_TYPES],
+        [...PURE_HEARTBEAT_PROGRESS_KINDS],
+      ],
+    )
+  ).rows[0]
+  const baseLifecycle = projectManagedWorkflowLifecycle(row.status, row.last_error)
+  const refinedNextAction =
+    row.status === 'PAUSED' && (row.last_error ?? '').startsWith('OWNER_BUDGET_EXHAUSTED:')
+      ? '所有者总预算已耗尽或授权已撤销，更新预算/策略后恢复'
+      : row.status === 'PAUSED' &&
+          row.current_graph_version === 0 &&
+          baseLifecycle.lifecycle !== 'PAUSED'
+        ? '规划期暂态暂停，等待冷却后自动重规划或执行 workflow-retry'
+        : !['DONE', 'FAILED', 'CANCELLED'].includes(row.status) &&
+            baseLifecycle.lifecycle !== 'PAUSED' &&
+            (nodeCounts.PR_READY ?? 0) > 0
+          ? '子节点已达交付目标，等待工作流协调器认领完成归档与根验证'
+          : baseLifecycle.nextAction
+  const lifecycle: ManagedLifecycleProjection = {
+    ...baseLifecycle,
+    nextAction: refinedNextAction,
+  }
   return {
-    ...project(
-      `workflow:${ref.id}`,
-      row.completion_target,
-      projectManagedWorkflowLifecycle(row.status, row.last_error),
-      {
-        updated_at: row.updated_at.toISOString(),
-        graph_version: row.current_graph_version,
-        nodes: Object.fromEntries(counts.rows.map(({ status, count }) => [status, count])),
-      },
-    ),
+    ...project(`workflow:${ref.id}`, row.completion_target, lifecycle, {
+      updated_at: row.updated_at.toISOString(),
+      graph_version: row.current_graph_version,
+      nodes: nodeCounts,
+      ...(latestProgress === undefined
+        ? {}
+        : {
+            last_progress: {
+              at: latestProgress.occurred_at.toISOString(),
+              event: latestProgress.event,
+              ...(latestProgress.node_key === null ? {} : { node_key: latestProgress.node_key }),
+            },
+          }),
+      ...(ledgerSummary?.ok
+        ? {
+            obligations: {
+              ledger_revision: ledgerSummary.value.ledger_revision,
+              active: ledgerSummary.value.active_count,
+              satisfied: ledgerSummary.value.satisfied_count,
+              uncovered: ledgerSummary.value.uncovered_obligation_ids.length,
+              stale: ledgerSummary.value.stale_obligation_ids.length,
+            },
+          }
+        : {}),
+      ...(rootEvent === undefined
+        ? {}
+        : rootEvent.type === 'ManagedWorkflowRootVerificationPassed'
+          ? {
+              root_verification: {
+                status: 'PASSED' as const,
+                integrated_commit: String(rootEvent.payload.integrated_commit ?? ''),
+                reused_single_node: Boolean(rootEvent.payload.reused_single_node),
+              },
+            }
+          : {
+              root_verification: {
+                status: 'FAILED' as const,
+                failure_code: String(rootEvent.payload.failureCode ?? 'ROOT_VERIFICATION_FAILED'),
+              },
+            }),
+    }),
     ...(await ownerDecisions(c, ref)),
   }
 }
@@ -520,6 +656,9 @@ async function inspectTicket(
             liveness_state: live.liveness_state,
             deadline_at: live.deadline_at,
             anomaly: live.anomaly,
+            owner: live.owner,
+            last_progress_at: live.last_meaningful_progress_at,
+            next_eligible_action: live.next_eligible_action,
           },
         }),
         stage: {

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { err, makeError, ok, type Result } from '../../contracts/errors.js'
+import type { GitPushResult } from '../../contracts/git-push.js'
 import type {
   ManagedActionKind,
   ManagedActionOutboxClaim,
@@ -26,10 +27,13 @@ import { normalizeTrustedSpecAuthors } from '../trusted-comments.js'
 import type { ActionAuthorization } from './action-authorization.js'
 import { actionTargetDigest } from './action-protocol.js'
 import { insertCheckTarget } from './check-store.js'
+import { isManualPauseError } from './liveness-policy.js'
+import { hasManualPauseEventInTx } from './liveness-store.js'
 import { releaseMergeQueueSlotInTx } from './merge-queue-store.js'
 import { assertManagedTicketStatusTransition, ticketEvent } from './ticket-store.js'
 import {
   lockWorkflowForTaskResumeInTx,
+  moveWorkflowNodeAndSyncInTx,
   syncManagedWorkflowStatusInTx,
   syncWorkflowOnTaskResumeInTx,
 } from './workflow-store.js'
@@ -601,6 +605,100 @@ export async function getLastSucceededPushHeadSha(
   return client === undefined ? asRole('keel_control', run) : run(client)
 }
 
+const VALID_HEX_SHA40 = /^[a-f0-9]{40}$/
+
+/**
+ * 列出同一 `(taskId, headBranch)` 上本工单已知（已完成推送或经安全漂移采纳）的全部合法远端 HEAD SHA，
+ * 按最近优先去重返回，供 Git 推送守卫校验单向 fast-forward。
+ */
+export async function listKnownBranchPushHeadShas(
+  taskId: string,
+  headBranch: string,
+  excludeIntentId: string | null,
+  client?: PoolClient,
+): Promise<readonly string[]> {
+  const run = async (c: PoolClient): Promise<readonly string[]> => {
+    const outboxRows = await c.query<{ head_sha: string }>(
+      `SELECT i.head_sha
+       FROM managed_action_outbox o
+       JOIN managed_action_intent i ON i.id=o.action_intent_id
+       WHERE i.task_id=$1 AND i.action='push_and_pr' AND i.head_branch=$2
+         AND ($3::uuid IS NULL OR i.id<>$3::uuid)
+         AND (
+           o.status='SUCCEEDED'
+           OR o.result->'push'->>'head_sha' = i.head_sha
+         )
+       ORDER BY o.updated_at DESC, o.created_at DESC`,
+      [taskId, headBranch, excludeIntentId],
+    )
+    const driftRows = await c.query<{ adopted_head: string | null }>(
+      `SELECT payload->>'adoptedHeadSha' AS adopted_head
+       FROM managed_ticket_event
+       WHERE task_id=$1 AND type='ManagedHeadDriftAdopted'
+       ORDER BY seq DESC`,
+      [taskId],
+    )
+    const seen = new Set<string>()
+    for (const row of outboxRows.rows) {
+      if (VALID_HEX_SHA40.test(row.head_sha)) seen.add(row.head_sha)
+    }
+    for (const row of driftRows.rows) {
+      if (typeof row.adopted_head === 'string' && VALID_HEX_SHA40.test(row.adopted_head)) {
+        seen.add(row.adopted_head)
+      }
+    }
+    return [...seen]
+  }
+  return client === undefined ? asRole('keel_control', run) : run(client)
+}
+
+/**
+ * 在 `git push` 成功写入远端分支之后、`createPullRequest` 之前持久化本次推送回执，
+ * 避免 PR 创建失败/超时后后续返工提交无法识别已推送的远端祖先。
+ */
+export async function recordActionPushSucceeded(
+  claim: ManagedActionOutboxClaim,
+  permit: ManagedExecutionPermit,
+  pushResult: GitPushResult,
+  now: string,
+): Promise<Result<ManagedActionOutboxRecord>> {
+  return asRole('keel_control', async (c) => {
+    const updated = await c.query<Record<string, unknown>>(
+      `UPDATE managed_action_outbox
+       SET result = COALESCE(result, '{}'::jsonb) || jsonb_build_object(
+             'push',
+             jsonb_build_object(
+               'head_sha', $2::text,
+               'created', $3::boolean,
+               'pushed_at', $1::text
+             )
+           ),
+           updated_at = $1::timestamptz
+       WHERE id=$4 AND status='EXECUTING' AND permit_id=$5 AND fence=$6
+       RETURNING *`,
+      [
+        now,
+        pushResult.headSha,
+        pushResult.created,
+        claim.outbox.id,
+        permit.id,
+        permit.fencing_token,
+      ],
+    )
+    if (updated.rows[0] === undefined) {
+      return err(makeError('CONFLICT', 'action outbox fence 不匹配，拒绝记录推送回执'))
+    }
+    await ticketEvent(c, claim.intent.task_id, 'ManagedActionPushCompleted', {
+      outboxId: claim.outbox.id,
+      permitId: permit.id,
+      headBranch: claim.intent.head_branch,
+      headSha: pushResult.headSha,
+      created: pushResult.created,
+    })
+    return ok(outboxRow(updated.rows[0]))
+  })
+}
+
 export async function claimActionOutbox(now: string): Promise<ManagedActionOutboxClaim | null> {
   return asRole('keel_control', async (c) => {
     const candidates = await c.query<Record<string, unknown>>(
@@ -1050,12 +1148,125 @@ export async function listUncertainActions(
   })
 }
 
+/** 严格按 workflow -> task 顺序加锁，防止 UNCERTAIN 恢复与工作流协调器交叉锁序死锁。 */
+export async function lockBoundWorkflowRowForUpdateInTx(
+  c: PoolClient,
+  taskId: string,
+): Promise<void> {
+  await c.query(
+    `SELECT w.id
+     FROM managed_workflow_node n
+     JOIN managed_workflow w
+       ON w.id = n.workflow_id AND w.current_graph_version = n.graph_version
+     WHERE n.ticket_task_id=$1
+     ORDER BY w.id
+     LIMIT 1
+     FOR UPDATE OF w`,
+    [taskId],
+  )
+}
+
+/** 对账恢复负向护栏：显式人工暂停/取消或关联许可/授权策略已撤销时禁止自动重排或唤醒。 */
+export async function isTaskControlledOrRevokedOnReconcileInTx(
+  c: PoolClient,
+  taskId: string,
+  taskStatus: ManagedTicketStatus,
+  taskLastError: string | null,
+  permitId: string | null,
+): Promise<{
+  readonly controlled: boolean
+  readonly permitStatus: string | null
+  readonly policyRevoked: boolean
+}> {
+  let permitStatus: string | null = null
+  let policyRevoked = false
+  if (permitId !== null) {
+    const row = (
+      await c.query<{
+        status: string
+        policy_revoked: boolean
+      }>(
+        `SELECT p.status,
+                EXISTS (
+                  SELECT 1 FROM managed_delegation_policy dp
+                  WHERE dp.id = p.authorization_id AND dp.revoked_at IS NOT NULL
+                ) AS policy_revoked
+         FROM managed_execution_permit p
+         WHERE p.id=$1`,
+        [permitId],
+      )
+    ).rows[0]
+    permitStatus = row?.status ?? null
+    policyRevoked = row?.policy_revoked === true
+  }
+  const isManualPause =
+    taskStatus === 'PAUSED' &&
+    (isManualPauseError(taskLastError) || (await hasManualPauseEventInTx(c, taskId)))
+  const controlled =
+    taskStatus === 'CANCELLED' || isManualPause || permitStatus === 'REVOKED' || policyRevoked
+  return { controlled, permitStatus, policyRevoked }
+}
+
 export async function markReconciledRetry(
   claim: ManagedActionOutboxClaim,
   reason: string,
   now: string,
 ): Promise<Result<ManagedActionOutboxRecord>> {
   return asRole('keel_control', async (c) => {
+    await lockBoundWorkflowRowForUpdateInTx(c, claim.intent.task_id)
+    const taskRow = (
+      await c.query<{ status: ManagedTicketStatus; last_error: string | null }>(
+        'SELECT status,last_error FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+        [claim.intent.task_id],
+      )
+    ).rows[0]
+    if (taskRow !== undefined) {
+      const boundary = await isTaskControlledOrRevokedOnReconcileInTx(
+        c,
+        claim.intent.task_id,
+        taskRow.status,
+        taskRow.last_error,
+        claim.outbox.permit_id,
+      )
+      if (boundary.controlled) {
+        const stopReason = boundary.policyRevoked
+          ? '授权策略已撤销，停止自动重排 UNCERTAIN 动作'
+          : '任务处于人工控制或许可已撤销状态，停止自动重排 UNCERTAIN 动作'
+        const halted = await c.query<Record<string, unknown>>(
+          `UPDATE managed_action_outbox SET status='FAILED',last_error=$2,lease_token=NULL,
+             lease_until=NULL,updated_at=$1
+           WHERE id=$3 AND status='UNCERTAIN'
+           RETURNING *`,
+          [now, stopReason, claim.outbox.id],
+        )
+        if (halted.rows[0] === undefined)
+          return err(makeError('CONFLICT', 'action outbox 已不在 UNCERTAIN 状态'))
+        if (claim.outbox.permit_id !== null) {
+          await c.query(
+            `UPDATE managed_execution_permit SET status='REVOKED'
+             WHERE id=$1 AND status='VALID'`,
+            [claim.outbox.permit_id],
+          )
+        }
+        if (claim.intent.action === 'merge_pr') {
+          const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
+          await releaseMergeQueueSlotInTx(c, {
+            repoId: claim.intent.repo_id,
+            baseBranch: claim.intent.base_branch,
+            holderTaskId: claim.intent.task_id,
+            ...(slotBinding.leaseToken !== null
+              ? { leaseToken: slotBinding.leaseToken }
+              : { holderIntentId: claim.intent.id }),
+          })
+        }
+        await ticketEvent(c, claim.intent.task_id, 'ManagedActionReconciledFailure', {
+          outboxId: claim.outbox.id,
+          error: stopReason,
+          controlledBoundary: true,
+        })
+        return ok(outboxRow(halted.rows[0]))
+      }
+    }
     const updated = await c.query<Record<string, unknown>>(
       `UPDATE managed_action_outbox SET status='PENDING',last_error=$2,lease_token=NULL,
          lease_until=NULL,next_attempt_at=$1,updated_at=$1
@@ -1073,12 +1284,6 @@ export async function markReconciledRetry(
       )
     }
     const resumeStatus = claim.intent.action === 'merge_pr' ? 'MERGING' : 'WAITING_GATEWAY'
-    const taskRow = (
-      await c.query<{ status: ManagedTicketStatus }>(
-        'SELECT status FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
-        [claim.intent.task_id],
-      )
-    ).rows[0]
     if (taskRow?.status === 'PAUSED') {
       assertManagedTicketStatusTransition(
         taskRow.status,
@@ -1090,6 +1295,7 @@ export async function markReconciledRetry(
          WHERE id=$2`,
         [now, claim.intent.task_id, resumeStatus],
       )
+      await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'WAITING_GATEWAY', null, now)
     }
     if (claim.intent.action === 'merge_pr') {
       const slotBinding = await getActionOutboxMergeSlotBinding(claim.outbox.id, c)
@@ -1172,6 +1378,7 @@ export async function markReconciledSuccess(
   deadlineAt = new Date(Date.parse(now) + 30 * 60_000).toISOString(),
 ): Promise<Result<ManagedActionOutboxRecord>> {
   return asRole('keel_control', async (c) => {
+    await lockBoundWorkflowRowForUpdateInTx(c, claim.intent.task_id)
     const result = {
       pull_request: {
         number: pullRequest.number,
@@ -1203,32 +1410,70 @@ export async function markReconciledSuccess(
       )
     }
     const task = (
-      await c.query<{ status: ManagedTicketStatus; completion_target: string }>(
-        'SELECT status,completion_target FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
+      await c.query<{
+        status: ManagedTicketStatus
+        completion_target: string
+        last_error: string | null
+      }>(
+        'SELECT status,completion_target,last_error FROM managed_ticket_task WHERE id=$1 FOR UPDATE',
         [claim.intent.task_id],
       )
     ).rows[0]
     const completionTarget = task?.completion_target ?? 'pr_ready'
-    if (task !== undefined && (task.status === 'WAITING_GATEWAY' || task.status === 'PAUSED')) {
-      assertManagedTicketStatusTransition(
+    if (task !== undefined) {
+      const boundary = await isTaskControlledOrRevokedOnReconcileInTx(
+        c,
+        claim.intent.task_id,
         task.status,
-        'PR_OPENED',
-        task.status === 'PAUSED' ? 'ReconcilePrOpened' : 'PushAndPrSucceeded',
+        task.last_error,
+        claim.outbox.permit_id,
       )
-      await c.query(
-        `UPDATE managed_ticket_task SET status='PR_OPENED',
-           handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,last_error=NULL,updated_at=$1
-         WHERE id=$3`,
-        [
-          now,
-          JSON.stringify({
-            pull_request: result.pull_request,
-            completion_target: completionTarget,
-            reconciled: true,
-          }),
-          claim.intent.task_id,
-        ],
-      )
+      if (boundary.controlled) {
+        await c.query(
+          `UPDATE managed_ticket_task
+           SET handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,updated_at=$1
+           WHERE id=$3`,
+          [
+            now,
+            JSON.stringify({
+              pull_request: result.pull_request,
+              completion_target: completionTarget,
+              external_action_completed: true,
+              external_action_completed_at: now,
+              reconciled: true,
+            }),
+            claim.intent.task_id,
+          ],
+        )
+        await ticketEvent(c, claim.intent.task_id, 'ManagedActionSucceededWhileControlled', {
+          outboxId: claim.outbox.id,
+          permitId: claim.outbox.permit_id,
+          pullRequest: result.pull_request,
+          taskStatus: task.status,
+          boundary: 'remote action completed while controlled or policy revoked; task preserved',
+        })
+      } else if (task.status === 'WAITING_GATEWAY' || task.status === 'PAUSED') {
+        assertManagedTicketStatusTransition(
+          task.status,
+          'PR_OPENED',
+          task.status === 'PAUSED' ? 'ReconcilePrOpened' : 'PushAndPrSucceeded',
+        )
+        await c.query(
+          `UPDATE managed_ticket_task SET status='PR_OPENED',
+             handoff=COALESCE(handoff,'{}'::jsonb) || $2::jsonb,last_error=NULL,updated_at=$1
+           WHERE id=$3`,
+          [
+            now,
+            JSON.stringify({
+              pull_request: result.pull_request,
+              completion_target: completionTarget,
+              reconciled: true,
+            }),
+            claim.intent.task_id,
+          ],
+        )
+        await moveWorkflowNodeAndSyncInTx(c, claim.intent.task_id, 'WAITING_GATEWAY', null, now)
+      }
     }
     await ticketEvent(c, claim.intent.task_id, 'ManagedActionReconciledSuccess', {
       outboxId: claim.outbox.id,
